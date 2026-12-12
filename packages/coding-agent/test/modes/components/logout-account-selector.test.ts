@@ -2,11 +2,7 @@ import { afterAll, describe, expect, it, spyOn } from "bun:test";
 import * as registry from "@oh-my-pi/pi-ai/registry";
 import * as authRules from "@oh-my-pi/pi-catalog/compat/auth";
 import type { LogoutAccount } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/logout-account-selector";
-import {
-	AuthStorage,
-	REMOTE_REFRESH_SENTINEL,
-	type StoredAuthCredential,
-} from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { AuthStorage, type StoredAuthCredential } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { logoutCredential, toLogoutAccounts } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/logout";
 import { bubbleEvent, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -171,93 +167,5 @@ describe("logout account selector", () => {
 			provider.mockRestore();
 			authStorage.close();
 		}
-	});
-
-	it("omits broker-held Kilo rows, keeps Disconnect only for real UTS grants, and plain Sign out for legacy rows", () => {
-		const kiloRow = (id: number, refresh: string, accountId: string): StoredAuthCredential => ({
-			id,
-			provider: "kilo",
-			disabledCause: null,
-			credential: {
-				type: "oauth",
-				access: "synthetic-access",
-				refresh,
-				expires: Date.now() + 60_000,
-				accountId,
-				email: "person@example.com",
-			},
-		});
-		const accounts = toLogoutAccounts("kilo", [
-			kiloRow(1, REMOTE_REFRESH_SENTINEL, "broker-user"),
-			kiloRow(2, "rt-real", "real-user"),
-			kiloRow(3, "", "legacy-user"),
-		]);
-		const byId = new Map(accounts.map(account => [account.credentialId, account]));
-		// Broker-held rows are not actionable at all.
-		expect(byId.has(1)).toBe(false);
-		expect(byId.get(2)?.connection?.disconnectLabel).toBe("Disconnect Kilo Gateway");
-		expect(byId.get(2)?.connection?.manage).toEqual({
-			label: "Manage access",
-			url: "https://uts.kiloapps.io/signin/apps",
-		});
-		// Legacy refresh-less rows get plain local Sign out: no connection.
-		expect(byId.get(3)?.connection).toBeUndefined();
-		expect(byId.get(3)?.label).toBe("person@example.com (legacy)");
-
-		// The picker offers no Disconnect action for the legacy row.
-		const legacyAccounts = toLogoutAccounts("kilo", [kiloRow(3, "", "legacy-user")]);
-		const actions: string[] = [];
-		const term = mountOverlay(
-			() =>
-				LogoutAccountSelector({
-					provider: "Kilo Gateway",
-					accounts: legacyAccounts,
-					onSelect: (account, action) => actions.push(`${account.credentialId}:${action}`),
-					onOpenConnection: () => {},
-					onCancel: () => {},
-				}),
-			{ columns: 100 },
-		);
-		try {
-			const layers = term.surface.layer();
-			const picker = findKind(layers[0]!, "picker")!;
-			const native = picker.props() as TspPickerProps;
-			expect(native.actions?.map(action => action.label)).toEqual(["Sign out", "Close"]);
-			term.press("enter");
-		} finally {
-			term.dispose();
-		}
-		expect(actions).toEqual(["3:disconnect"]);
-	});
-
-	it("labels Kilo logins with account and org, distinguishing Personal from org logins", () => {
-		const kiloRow = (id: number, overrides: Record<string, string | undefined>): StoredAuthCredential => ({
-			id,
-			provider: "kilo",
-			disabledCause: null,
-			credential: {
-				type: "oauth",
-				access: "synthetic-access",
-				refresh: "synthetic-refresh",
-				expires: Date.now() + 60_000,
-				accountId: "user-123",
-				...overrides,
-			},
-		});
-		const accounts = toLogoutAccounts("kilo", [
-			kiloRow(1, { email: "person@example.com" }),
-			kiloRow(2, { email: "person@example.com", orgId: "org-9", orgName: "Org Nine" }),
-			kiloRow(3, { orgId: "org-10" }),
-			kiloRow(4, { email: "person@example.com", orgId: "org-11", orgName: "Personal" }),
-			kiloRow(5, { email: "person@example.com", orgId: "org-12", orgName: "Org Nine" }),
-		]);
-		const byId = new Map(accounts.map(account => [account.credentialId, account.label]));
-		expect(byId.get(1)).toBe("person@example.com (Personal)");
-		expect(byId.get(2)).toBe("person@example.com (Organization: Org Nine [org-9])");
-		expect(byId.get(3)).toBe("user-123 (Organization: [org-10])");
-		// An org actually named Personal never collides with the Personal marker.
-		expect(byId.get(4)).toBe("person@example.com (Organization: Personal [org-11])");
-		// Duplicate org names stay distinct by org id.
-		expect(byId.get(5)).toBe("person@example.com (Organization: Org Nine [org-12])");
 	});
 });

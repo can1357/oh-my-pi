@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import type { ApiKeyResolution, ApiKeyResolveContext } from "@oh-my-pi/pi-ai";
-import { registerCustomApi, resolveApiKeyOnce, seedApiKeyResolver, unregisterCustomApis, withAuth } from "@oh-my-pi/pi-ai";
+import { registerCustomApi, resolveApiKeyOnce, seedApiKeyResolver, unregisterCustomApis } from "@oh-my-pi/pi-ai";
 import { isModelScopedLimit, OAuthError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { classify } from "@oh-my-pi/pi-ai/error/flags";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
@@ -400,108 +400,5 @@ describe("streamSimple resolver auth retry", () => {
 		const { thrown } = await run(async () => undefined);
 		expect(thrown).toMatchObject({ message: expect.stringMatching(/No API key for provider/) });
 		expect(attempts).toHaveLength(0);
-	});
-
-	describe("account-bound Kilo auth retry", () => {
-		const kiloModel = { ...model, provider: "kilo" };
-		const rowA = { apiKey: "key-a", credentialId: 11, oauthAccess: "access-a" };
-		const rowB = { apiKey: "key-b", credentialId: 12, oauthAccess: "access-b" };
-		/** Initial resolve serves row A; every error resolve hands back `onError(ctx)`. */
-		const kiloResolver =
-			(onError: (ctx: ApiKeyResolveContext) => ApiKeyResolution) =>
-			(ctx: ApiKeyResolveContext): ApiKeyResolution =>
-				ctx.error === undefined ? rowA : onError(ctx);
-
-		it("does not invoke the resolver again on a quota-worded 403", async () => {
-			const attempts = provider(() =>
-				errorMessage("403 usage_limit_reached: you have hit your Kilo usage limit, insufficient_quota", 403),
-			);
-			const { contexts, result } = await run(
-				kiloResolver(() => rowB),
-				kiloModel,
-			);
-			expect(contexts.filter(ctx => ctx.error !== undefined)).toHaveLength(0);
-			expect(keysOf(attempts)).toEqual(["key-a"]);
-			expect(result?.stopReason).toBe("error");
-			expect(result?.errorMessage).toContain("403");
-		});
-
-		it("allows one exact-row refresh on 401 and replays only with the fresh bearer", async () => {
-			const attempts = provider((key, attempt) => (attempt === 1 ? errorMessage("401 unauthorized", 401) : "ok"));
-			const { contexts, result } = await run(
-				kiloResolver(() => ({ apiKey: "key-a2", credentialId: 11, oauthAccess: "access-a2" })),
-				kiloModel,
-			);
-			expect(keysOf(attempts)).toEqual(["key-a", "key-a2"]);
-			expect(result?.stopReason).toBe("stop");
-			const retryContext = contexts.find(ctx => ctx.error !== undefined);
-			expect(retryContext?.lastChance).toBe(false);
-			expect(retryContext?.exactCredentialId).toBe(11);
-			expect(retryContext?.rejectedAccessToken).toBe("access-a");
-		});
-
-		it("never rotates to a sibling when the exact-row refresh fails", async () => {
-			const attempts = provider(() => errorMessage("401 unauthorized", 401));
-			const { contexts, result } = await run(
-				kiloResolver(() => rowB),
-				kiloModel,
-			);
-			expect(keysOf(attempts)).toEqual(["key-a"]);
-			expect(result?.stopReason).toBe("error");
-			expect(contexts.filter(ctx => ctx.error !== undefined)).toHaveLength(1);
-			expect(contexts.find(ctx => ctx.error !== undefined)?.lastChance).toBe(false);
-		});
-
-		it("rejects an unchanged bearer from the exact-row refresh", async () => {
-			const attempts = provider(() => errorMessage("401 unauthorized", 401));
-			const { result } = await run(
-				kiloResolver(() => ({ apiKey: "key-a2", credentialId: 11, oauthAccess: "access-a" })),
-				kiloModel,
-			);
-			expect(keysOf(attempts)).toEqual(["key-a"]);
-			expect(result?.stopReason).toBe("error");
-		});
-
-		it("surfaces the original 401 when the exact-row refresh throws", async () => {
-			const attempts = provider(() => errorMessage("401 unauthorized", 401));
-			const { result } = await run(
-				kiloResolver(() => {
-					throw new Error("refresh unavailable");
-				}),
-				kiloModel,
-			);
-			expect(keysOf(attempts)).toEqual(["key-a"]);
-			expect(result?.stopReason).toBe("error");
-			expect(result?.errorMessage).toContain("401");
-		});
-
-		it("preserves credential provenance across non-streaming withAuth 401 retries", async () => {
-			const seenContexts: ApiKeyResolveContext[] = [];
-			const resolver = async (ctx: ApiKeyResolveContext): Promise<ApiKeyResolution> => {
-				seenContexts.push(ctx);
-				if (ctx.error === undefined) return rowA;
-				if (ctx.exactCredentialId === 11 && ctx.rejectedAccessToken === "access-a") {
-					return { apiKey: "key-a2", credentialId: 11, oauthAccess: "access-a2" };
-				}
-				return undefined;
-			};
-			const usedKeys: string[] = [];
-			const result = await withAuth(
-				resolver,
-				async bearer => {
-					usedKeys.push(bearer);
-					if (bearer === "key-a") throw new ProviderHttpError("401 unauthorized", 401);
-					return `ok:${bearer}`;
-				},
-				{ provider: "kilo" },
-			);
-			expect(result).toBe("ok:key-a2");
-			expect(usedKeys).toEqual(["key-a", "key-a2"]);
-			expect(seenContexts[1]).toMatchObject({
-				lastChance: false,
-				exactCredentialId: 11,
-				rejectedAccessToken: "access-a",
-			});
-		});
 	});
 });

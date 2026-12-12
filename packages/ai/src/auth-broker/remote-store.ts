@@ -779,7 +779,6 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 				provider: entry.provider,
 				credential: entry.credential as AuthCredential,
 				disabledCause: null,
-				identityKey: entry.identityKey,
 			});
 		}
 		return out;

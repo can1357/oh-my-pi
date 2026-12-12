@@ -2,16 +2,14 @@
  * E2E for the UTS Kilo login: spawns the real `cli.ts` with a Bun `--preload`
  * that routes the production UTS/Gateway hosts to a loopback fixture, with
  * disposable agent dirs. Covers the
- * loopback login, the SSH device flow, `token --list` / `--force-refresh`, an
- * inference request carrying the bearer and no organization header, and RPC
- * logout (revoke with the stored refresh token only).
+ * loopback login, the SSH device flow, `token --list` / `--force-refresh`, and
+ * an inference request carrying the bearer and no organization header.
  */
 import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { readLines, TempDir } from "@oh-my-pi/pi-utils";
 import { encodeTestJwt as jwt } from "../../ai/test/helpers/jwt";
-import { startTestBroker } from "./helpers/t-coding-agen-41";
 
 const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
 const kiloPreload = path.resolve(import.meta.dir, "fixtures/kilo-oauth-e2e-preload.ts");
@@ -305,29 +303,6 @@ function spawnCli(agentDir: string, args: string[], env: Record<string, string>)
 	);
 }
 
-interface RpcLogoutResponse {
-	success?: boolean;
-	error?: string;
-	data?: { accounts?: Array<Record<string, unknown>> };
-}
-
-/** Read the next RPC response frame by parsed id, never by substring. */
-async function rpcLine(
-	reader: { nextLine(predicate: (line: string) => boolean): Promise<string> },
-	id: number,
-): Promise<RpcLogoutResponse> {
-	const line = await reader.nextLine(candidate => {
-		try {
-			const parsed: unknown = JSON.parse(candidate);
-			return typeof parsed === "object" && parsed !== null && "id" in parsed && parsed.id === id;
-		} catch {
-			return false;
-		}
-	});
-	const parsed: unknown = JSON.parse(line);
-	return typeof parsed === "object" && parsed !== null ? (parsed as RpcLogoutResponse) : {};
-}
-
 async function runToExit(proc: Bun.Subprocess<"pipe", "pipe", "pipe">): Promise<{ stdout: string; stderr: string }> {
 	try {
 		proc.stdin.end();
@@ -407,7 +382,7 @@ describe.skipIf(process.platform === "win32")("kilo UTS CLI end-to-end", () => {
 		expect(code, stderr).toBe(0);
 		expect(stdout).toContain("fetch-attempted: false");
 	});
-	it("logs in via loopback, lists and force-refreshes the token, sends inference without an org header, and logs out over RPC", async () => {
+	it("logs in via loopback, lists and force-refreshes the token, and sends inference without an org header", async () => {
 		const fixture = startFixture();
 		const root = TempDir.createSync("omp-kilo-e2e-");
 		const agentDir = root.join("agent");
@@ -487,37 +462,6 @@ describe.skipIf(process.platform === "win32")("kilo UTS CLI end-to-end", () => {
 		expect(inference?.authorization).toBe(`Bearer ${access}`);
 		expect(JSON.parse(inference?.body ?? "{}")).toMatchObject({ model: "kilo-oauth-fixture" });
 		expect(inference?.orgHeader).toBeNull();
-
-		// RPC logout revokes the currently stored (rotated) refresh token.
-		const rpc = spawnCli(agentDir, ["--mode", "rpc", "--no-ui"], { ...baseEnv, CI: "true" });
-		const rpcLines = lineReader(rpc.stdout);
-		rpc.stdin.write(`${JSON.stringify({ id: 1, type: "get_logout_accounts", providerId: "kilo" })}\n`);
-		await rpc.stdin.flush();
-		const accounts = await rpcLine(rpcLines, 1);
-		// Baseline wire contract: a present `connection` always carries a
-		// string `disconnectLabel` (older SDKs reject anything else).
-		for (const account of accounts.data?.accounts ?? []) {
-			const connection: unknown = account.connection;
-			if (typeof connection === "object" && connection !== null && "disconnectLabel" in connection) {
-				expect(connection.disconnectLabel).toBeTypeOf("string");
-			} else if (connection !== undefined) {
-				throw new Error("logout account connection lacks disconnectLabel");
-			}
-		}
-		const credentialId = accounts.data?.accounts?.[0]?.credentialId;
-		expect(credentialId).toBeTypeOf("number");
-		rpc.stdin.write(`${JSON.stringify({ id: 2, type: "logout", providerId: "kilo", credentialId })}\n`);
-		await rpc.stdin.flush();
-		const logout = await rpcLine(rpcLines, 2);
-		expect(logout.success).toBe(true);
-		rpc.kill("SIGKILL");
-		await rpc.exited;
-
-		const revoke = fixture.requests.find(r => r.path === "/revoke");
-		expect(revoke).toBeTruthy();
-		expect(new URLSearchParams(revoke?.body ?? "").get("token")).toBe("rt-rotated");
-		expect(revoke?.authorization).toBeNull();
-		expect(revoke?.body).not.toContain(access);
 	}, 240_000);
 
 	it("uses the device flow over SSH (no loopback callback advertised)", async () => {
@@ -581,53 +525,4 @@ describe.skipIf(process.platform === "win32")("kilo UTS CLI end-to-end", () => {
 		expect(liveChildren.size).toBe(0);
 	}, 30_000);
 
-	it("omits the broker-held Kilo row from logout accounts and rejects direct logout by id", async () => {
-		const root = TempDir.createSync("omp-kilo-e2e-broker-");
-		const agentDir = root.join("agent");
-		const token = "broker-e2e-bearer";
-		const broker = await startTestBroker(root.join("broker.db"), token, store =>
-			store.upsertAuthCredential("kilo", {
-				type: "oauth",
-				access: inferenceAccess("broker"),
-				refresh: "rt-broker",
-				expires: Date.now() + 3_600_000,
-				accountId: SUB,
-				orgId: "org-9",
-				orgName: "Org Nine",
-				email: "broker@example.com",
-				scope: "kilo-gateway:inference kilo-gateway:profile.read",
-			}),
-		);
-		cleanup = async () => {
-			await broker[Symbol.asyncDispose]();
-			await root.remove();
-		};
-		const [brokerRow] = broker.store.listAuthCredentials("kilo");
-		if (!brokerRow) throw new Error("missing broker kilo row");
-		const rpc = spawnCli(agentDir, ["--mode", "rpc", "--no-ui"], {
-			...childEnv(root.join("home"), { PI_CODING_AGENT_DIR: agentDir }),
-			CI: "true",
-			OMP_AUTH_BROKER_URL: broker.url,
-			OMP_AUTH_BROKER_TOKEN: token,
-			OMP_AUTH_BROKER_SNAPSHOT_TTL_MS: "0",
-		});
-		const rpcLines = lineReader(rpc.stdout);
-		rpc.stdin.write(`${JSON.stringify({ id: 1, type: "get_logout_accounts", providerId: "kilo" })}\n`);
-		await rpc.stdin.flush();
-		const accounts = await rpcLine(rpcLines, 1);
-		expect(accounts.success).toBe(true);
-		// The broker-held row is omitted from the actionable list entirely.
-		expect((accounts.data?.accounts ?? []).some(account => account.credentialId === brokerRow.id)).toBe(false);
-		rpc.stdin.write(`${JSON.stringify({ id: 2, type: "logout", providerId: "kilo", credentialId: brokerRow.id })}\n`);
-		await rpc.stdin.flush();
-		const logout = await rpcLine(rpcLines, 2);
-		expect(logout.success).toBe(false);
-		expect(logout.error).toContain("https://uts.kiloapps.io/signin/apps");
-		rpc.kill("SIGKILL");
-		await rpc.exited;
-		// The authoritative broker row remains active and untouched.
-		const [remaining] = broker.store.listAuthCredentials("kilo");
-		expect(remaining?.id).toBe(brokerRow.id);
-		expect(remaining?.credential).toMatchObject({ refresh: "rt-broker" });
-	}, 120_000);
 });

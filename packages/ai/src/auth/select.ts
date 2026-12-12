@@ -98,8 +98,6 @@ export type TryOAuthOptions = {
 	onTransientRefreshFailure?: (error: unknown) => void;
 	/** The session's sticky when selection began; see {@link SessionAffinity.recordSelection}. */
 	sessionBasis?: SessionCredential;
-	/** Durable row ID that `selection` must still refer to when preparing/refreshing. */
-	expectedCredentialId?: number;
 };
 
 /** Services consulted by CredentialSelector for policy, usage, blocks, refresh, and session affinity. */
@@ -737,19 +735,12 @@ export class CredentialSelector {
 		);
 		// A session restriction drops every other account before ranking, pins,
 		// and the fallback passes below, so none of them can route back to it.
-		let credentials = stored.filter(entry => this.#deps.affinity.allows(provider, sessionId, entry.credential));
+		const credentials = stored.filter(entry => this.#deps.affinity.allows(provider, sessionId, entry.credential));
 
 		if (credentials.length === 0) return undefined;
 		// Ranking and preflight both await provider work; preserve the row each
 		// selection started with even if a peer reorders the live pool.
 		const credentialIds = this.#deps.pool.entries(provider).map(entry => entry.id);
-		// Exact-row mode (account-bound auth recovery): intersect with the
-		// session restriction above, then force only the failed row — never a
-		// sibling, even if the session pin moved since the failure.
-		if (options?.exactCredentialId !== undefined) {
-			credentials = credentials.filter(entry => credentialIds[entry.index] === options.exactCredentialId);
-			if (credentials.length === 0) return undefined;
-		}
 		this.#deps.policies.validateUsageCapability(provider, this.#deps.usage.canFetchOAuthUsage(provider));
 
 		const providerKey = providerTypeKey(provider, "oauth");
@@ -892,11 +883,6 @@ export class CredentialSelector {
 		const explicitPin = sessionPinIsExplicit
 			? candidates.find(candidate => candidate.selection.index === sessionPreferredIndex)
 			: undefined;
-		const candidateIds = new WeakMap<OAuthCandidate, number>();
-		for (const candidate of candidates) {
-			const id = credentialIds[candidate.selection.index];
-			if (id !== undefined) candidateIds.set(candidate, id);
-		}
 		const preflightFailures = new Set<OAuthCandidate>();
 		// The last retryable refresh error (network, timeout, 5xx) that removed a candidate.
 		// When no candidate resolves, it is rethrown so callers retry instead of reporting
@@ -976,13 +962,9 @@ export class CredentialSelector {
 		// the session-preferred credential (or the first candidate when no
 		// session preference exists yet) even if its cached token still looks
 		// valid — a peer/broker may have rotated it out from under us.
-		const forceRefreshIndex =
-			options?.exactCredentialId !== undefined
-				? candidates.find(candidate => credentialIds[candidate.selection.index] === options.exactCredentialId)
-						?.selection.index
-				: options?.forceRefresh
-					? (sessionPreferredIndex ?? candidates[0]?.selection.index)
-					: undefined;
+		const forceRefreshIndex = options?.forceRefresh
+			? (sessionPreferredIndex ?? candidates[0]?.selection.index)
+			: undefined;
 		// Candidate IDs were captured before ranking. Their synchronous rebinds
 		// share one provider re-list; resyncs after refresh await re-read the store.
 		let preflightRows: StoredAuthCredential[] | undefined;
@@ -1026,9 +1008,7 @@ export class CredentialSelector {
 					candidate.selection.credential = latestCredential;
 					return;
 				}
-				// Rebind by the captured row id: a concurrent disable may have
-				// compacted the pool, so the live index can name a sibling.
-				const credentialId = initialCredentialId;
+				const credentialId = this.#deps.pool.entries(provider)[candidate.selection.index]?.id;
 				try {
 					// Hand the refresher a stale clone (expires:0) so its
 					// not-yet-expired short-circuit doesn't suppress the forced
@@ -1056,11 +1036,12 @@ export class CredentialSelector {
 						return;
 					}
 					candidate.selection.credential = updated;
-					const idx = this.#deps.pool.replaceById(provider, credentialId, updated);
-					if (idx !== -1) {
-						candidate.selection.index = idx;
-					} else if (!this.#syncOAuthSelectionFromStore(provider, candidate.selection, credentialId)) {
-						preflightFailures.add(candidate);
+					if (credentialId !== undefined) {
+						const idx = this.#deps.pool.replaceById(provider, credentialId, updated);
+						if (idx !== -1) candidate.selection.index = idx;
+					} else {
+						const rowId = this.#deps.pool.entries(provider)[candidate.selection.index]?.id;
+						if (rowId !== undefined) this.#deps.pool.replaceById(provider, rowId, updated);
 					}
 				} catch (error) {
 					// A failed preflight already exercised the provider refresh path.
@@ -1193,7 +1174,6 @@ export class CredentialSelector {
 					blockScopes,
 					onTransientRefreshFailure: recordTransientRefreshFailure,
 					sessionBasis: sessionCredential,
-					expectedCredentialId: options?.exactCredentialId ?? candidateIds.get(candidate),
 				});
 				if (!resolved) continue;
 				// A dead grant makes `tryOAuth` re-resolve onto a sibling, whose own
@@ -1264,21 +1244,10 @@ export class CredentialSelector {
 		provider: string,
 		selection: { credential: OAuthCredential; index: number },
 		options: AuthApiKeyOptions | undefined,
-		expectedCredentialId?: number,
 	): Promise<boolean> {
-		const targetId = options?.exactCredentialId ?? expectedCredentialId;
-		let stored = this.#deps.pool.entries(provider);
-		let selected = targetId !== undefined ? stored.find(entry => entry.id === targetId) : stored[selection.index];
-		if (targetId !== undefined && selected === undefined) {
-			if (!this.#syncOAuthSelectionFromStore(provider, selection, targetId)) return false;
-			stored = this.#deps.pool.entries(provider);
-			selected = stored[selection.index];
-		} else if (targetId !== undefined && selected !== undefined) {
-			selection.index = stored.indexOf(selected);
-			if (selected.credential.type === "oauth") selection.credential = selected.credential;
-		}
+		const stored = this.#deps.pool.entries(provider);
+		const selected = stored[selection.index];
 		if (selected?.credential.type !== "oauth") return false;
-		if (targetId !== undefined && selected.id !== targetId) return false;
 
 		const prepare = this.#deps.store.prepareForRequest?.bind(this.#deps.store);
 		if (prepare) {
@@ -1308,21 +1277,7 @@ export class CredentialSelector {
 			blockScope,
 			blockScopes,
 			allowFallback = true,
-			expectedCredentialId,
 		} = usageOptions;
-		const targetCredentialId = options?.exactCredentialId ?? expectedCredentialId;
-		if (targetCredentialId !== undefined) {
-			const liveEntries = this.#deps.pool.entries(provider);
-			const liveIndex = liveEntries.findIndex(entry => entry.id === targetCredentialId);
-			if (liveIndex !== -1) {
-				const liveEntry = liveEntries[liveIndex];
-				if (liveEntry?.credential.type !== "oauth") return undefined;
-				selection.index = liveIndex;
-				selection.credential = liveEntry.credential;
-			} else if (!this.#syncOAuthSelectionFromStore(provider, selection, targetCredentialId)) {
-				return undefined;
-			}
-		}
 		if (
 			!allowBlocked &&
 			this.#deps.blocks.isBlocked(provider, providerKey, selection.index, blockScopes ?? blockScope)
@@ -1330,7 +1285,7 @@ export class CredentialSelector {
 			return undefined;
 		}
 
-		if (!(await this.#prepareOAuthCredentialForRequest(provider, selection, options, targetCredentialId))) {
+		if (!(await this.#prepareOAuthCredentialForRequest(provider, selection, options))) {
 			return undefined;
 		}
 		if (
@@ -1422,7 +1377,7 @@ export class CredentialSelector {
 				if (rejectsUsage(usage)) return undefined;
 			}
 			this.#deps.pool.noteBearer(provider, result.apiKey, credentialId);
-			if (options?.recordAffinity !== false && options?.exactCredentialId === undefined) {
+			if (options?.recordAffinity !== false) {
 				this.#deps.affinity.recordSelection(
 					provider,
 					sessionId,

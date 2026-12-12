@@ -39,7 +39,6 @@ import type {
 	AuthCredentialStore,
 	CredentialBlockStore,
 	CredentialCacheStore,
-	CredentialRefreshCheckpointStore,
 	CredentialRefreshLeaseFence,
 	CredentialRefreshLeaseStore,
 	CredentialRowStore,
@@ -474,9 +473,6 @@ export class SourcedCredentialStore implements AuthCredentialStore {
 	readonly getCredentialRefreshLeaseHolder?: CredentialRefreshLeaseStore["getCredentialRefreshLeaseHolder"];
 	readonly handBackCredentialRefreshLease?: CredentialRefreshLeaseStore["handBackCredentialRefreshLease"];
 
-	readonly reserveRefreshCheckpoint?: CredentialRefreshCheckpointStore["reserveRefreshCheckpoint"];
-	readonly recordRefreshCheckpointRetry?: CredentialRefreshCheckpointStore["recordRefreshCheckpointRetry"];
-
 	readonly recordUsageSnapshots?: UsageLedgerStore["recordUsageSnapshots"];
 	readonly listUsageHistory?: UsageLedgerStore["listUsageHistory"];
 	readonly recordObservedUsage?: UsageLedgerStore["recordObservedUsage"];
@@ -535,15 +531,6 @@ export class SourcedCredentialStore implements AuthCredentialStore {
 			if (has(base, "handBackCredentialRefreshLease")) {
 				this.handBackCredentialRefreshLease = (...args) => base.handBackCredentialRefreshLease(...args);
 			}
-		}
-
-		// Refresh checkpoints serve base rows only, like leases: lent rows hold
-		// the remote sentinel and never reach a token exchange.
-		if (has(base, "reserveRefreshCheckpoint")) {
-			this.reserveRefreshCheckpoint = (...args) => base.reserveRefreshCheckpoint(...args);
-		}
-		if (has(base, "recordRefreshCheckpointRetry")) {
-			this.recordRefreshCheckpointRetry = (...args) => base.recordRefreshCheckpointRetry(...args);
 		}
 
 		if (has(base, "tryUpdateAuthCredentialIfMatches")) {

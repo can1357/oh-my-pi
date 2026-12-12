@@ -22,7 +22,6 @@ import {
 } from "@oh-my-pi/pi-ai";
 import { openLocalAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-broker";
 import { readCredentialMasterKey } from "@oh-my-pi/pi-ai/auth/credential-cipher";
-import { providerAccountFirstIdentity } from "@oh-my-pi/pi-catalog/compat/auth";
 import { getAgentDbPath, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Args, CliUsageError, Command } from "@oh-my-pi/pi-utils/cli";
@@ -137,9 +136,6 @@ export function parseAuthExport(text: string, source = "credential file"): AuthE
 function replacesCredential(provider: string, existing: AuthCredential, incoming: AuthCredential): boolean {
 	if (incoming.type === "api_key") return existing.type === "api_key";
 	if (existing.type !== "oauth") return false;
-	if (providerAccountFirstIdentity(provider) && Boolean(existing.refresh) !== Boolean(incoming.refresh)) {
-		return false;
-	}
 	return (
 		matchesReplacementCredential(provider, existing, resolveCredentialIdentityKey(provider, existing), incoming) ||
 		isSameOAuthAccount(existing, incoming)

@@ -1,4 +1,4 @@
-import { authPolicyFor, providerAccountBoundAuthDenial } from "@oh-my-pi/pi-catalog/compat/auth";
+import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { $env, $envExact, logger } from "@oh-my-pi/pi-utils";
 import {
 	type ApiKeyResolver,
@@ -540,11 +540,8 @@ export class KeyCascade implements KeysApi {
 		// runtime, models.yml, stored, env or broker.
 		if (providerPauseReason(provider) !== undefined) return undefined;
 		const restricted = this.#deps.affinity.isRestricted(provider, sessionId);
-		// Exact-row recovery resolves only the named OAuth row: no runtime,
-		// config, env or API-key leg may substitute for it.
-		const exactRow = options?.exactCredentialId !== undefined;
 		// Runtime override takes highest priority
-		const runtimeKey = restricted || exactRow ? undefined : this.#deps.overrides.runtimeKey(provider);
+		const runtimeKey = restricted ? undefined : this.#deps.overrides.runtimeKey(provider);
 		if (runtimeKey) {
 			return this.#unstoredKey(provider, runtimeKey, options);
 		}
@@ -560,7 +557,7 @@ export class KeyCascade implements KeysApi {
 				`No API key for provider: ${provider} (session ${sessionId} is restricted to its OAuth account pool, but models.yml configures an apiKey for this provider, and pooled OAuth tokens are never sent past it)`,
 			);
 		}
-		const configKey = restricted || exactRow ? undefined : this.#deps.overrides.configKey(provider);
+		const configKey = restricted ? undefined : this.#deps.overrides.configKey(provider);
 		if (configKey !== undefined) {
 			return this.#unstoredKey(provider, await this.#deps.overrides.resolve(configKey), options);
 		}
@@ -588,12 +585,12 @@ export class KeyCascade implements KeysApi {
 		}
 		if (oauthResolved) {
 			const serviceTierUnavailable = oauthResolved.serviceTierOffered === false;
-			if (serviceTierUnavailable && !restricted && !exactRow) {
+			if (serviceTierUnavailable && !restricted) {
 				const tierApiKey = await this.#resolveServiceTierApiKey(provider, sessionId, options, sessionBasis);
 				if (tierApiKey) return tierApiKey;
 			}
 			const { credentialId, credential } = oauthResolved;
-			if (tierPreferring && !exactRow && options?.recordAffinity !== false && credentialId !== undefined) {
+			if (tierPreferring && options?.recordAffinity !== false && credentialId !== undefined) {
 				const index = this.#deps.pool.entries(provider).findIndex(entry => entry.id === credentialId);
 				if (index !== -1) this.#deps.affinity.recordSelection(provider, sessionId, "oauth", index, sessionBasis);
 			}
@@ -610,10 +607,6 @@ export class KeyCascade implements KeysApi {
 				...(credentialId !== undefined ? { oauthIdentity } : {}),
 				...(serviceTierUnavailable ? { serviceTierUnavailable: true } : {}),
 			};
-		}
-		if (exactRow) {
-			if (oauthRefreshFailure) throw oauthRefreshFailure;
-			return undefined;
 		}
 		if (restricted) {
 			if (oauthRefreshFailure) throw oauthRefreshFailure;
@@ -674,30 +667,10 @@ export class KeyCascade implements KeysApi {
 			provenance.record(resolved);
 			return resolved;
 		};
-		return async ({
-			lastChance,
-			error,
-			signal,
-			previousKey,
-			serviceTier,
-			exactCredentialId,
-			rejectedAccessToken: ctxRejected,
-		}) => {
-			const rejectedAccessToken = ctxRejected ?? provenance.accessFor(previousKey);
+		return async ({ lastChance, error, signal, previousKey, serviceTier }) => {
+			const rejectedAccessToken = provenance.accessFor(previousKey);
 			if (error === undefined) {
 				return resolve({ signal, serviceTier });
-			}
-			// Account-bound providers never rotate siblings on a covered denial.
-			if (providerAccountBoundAuthDenial(provider, AIError.status(error))) {
-				if (AIError.status(error) === 403 || lastChance || exactCredentialId === undefined) return undefined;
-				return resolve({
-					forceRefresh: true,
-					refreshReason: refreshReasonFor(error),
-					rejectedAccessToken,
-					exactCredentialId,
-					signal,
-					serviceTier,
-				});
 			}
 			if (lastChance) {
 				const rotation = await this.#deps.rotate(provider, sessionId, {

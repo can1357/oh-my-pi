@@ -1,18 +1,8 @@
 import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
-import {
-	authPolicyFor,
-	providerAccessOff,
-	providerAccountFirstIdentity,
-	providerSignOutPolicy,
-} from "@oh-my-pi/pi-catalog/compat/auth";
+import { authPolicyFor, providerAccessOff } from "@oh-my-pi/pi-catalog/compat/auth";
 import { connectedProviderName } from "../../modes/view-model/chrome/format";
 import type { AgentSession } from "../../session/agent-session";
-import {
-	REMOTE_REFRESH_SENTINEL,
-	type AuthStorage,
-	type OAuthAccountIdentity,
-	type StoredAuthCredential,
-} from "../../session/auth-storage";
+import type { AuthStorage, OAuthAccountIdentity, StoredAuthCredential } from "../../session/auth-storage";
 
 import type { LogoutAccount, LogoutAccountAction } from "../../modes/view-model/overlays/logout-account-selector";
 
@@ -27,7 +17,7 @@ function nonEmpty(value: string | undefined): string | undefined {
 	return trimmed && trimmed.length > 0 ? trimmed : undefined;
 }
 
-function oauthLabel(row: StoredAuthCredential, accountFirst = false): string {
+function oauthLabel(row: StoredAuthCredential): string {
 	const credential = row.credential;
 	if (credential.type !== "oauth") return `API key #${row.id}`;
 	const base =
@@ -38,24 +28,7 @@ function oauthLabel(row: StoredAuthCredential, accountFirst = false): string {
 		`OAuth credential #${row.id}`;
 	// Two subscriptions (orgs) can share one email — the org is the only
 	// user-visible way to tell which row a logout will remove.
-	const orgName = nonEmpty(credential.orgName);
-	const orgId = nonEmpty(credential.orgId);
-	const org = orgName ?? orgId;
-	if (accountFirst) {
-		// Account-first providers bound each login per account+org. Label
-		// Personal explicitly, orgs as `Organization: <name> [<orgId>]` (ID
-		// alone when unnamed), and refresh-less legacy rows as legacy — so
-		// Personal and an org actually named "Personal" never collide, and
-		// duplicate org names stay distinct.
-		if (credential.refresh.length === 0) return `${base} (legacy)`;
-		if (orgId !== undefined) {
-			return orgName !== undefined
-				? `${base} (Organization: ${orgName} [${orgId}])`
-				: `${base} (Organization: [${orgId}])`;
-		}
-		if (orgName !== undefined) return `${base} (Organization: ${orgName})`;
-		return `${base} (Personal)`;
-	}
+	const org = nonEmpty(credential.orgName) ?? nonEmpty(credential.orgId);
 	return org && org !== base ? `${base} (${org})` : base;
 }
 
@@ -128,41 +101,13 @@ export function toLogoutAccounts(
 						? { manage: { label: policy.manageLabel ?? "Manage access", url: policy.manageUrl } }
 						: {}),
 				};
-	// Compiled KDL sign-out policy (`sign-out` attributes), resolved for the
-	// login provider and falling back to the stored provider alias.
-	const signOutPolicy = providerSignOutPolicy(loginProvider) ?? providerSignOutPolicy(provider);
-	const accountFirst = providerAccountFirstIdentity(loginProvider) || providerAccountFirstIdentity(provider);
 	return credentials
-		.flatMap(row => {
+		.map(row => {
 			const credential = row.credential;
-			// Broker/lent sentinel rows hold no grant this client can revoke
-			// and must never appear as actionable: removing one would disable
-			// the shared broker credential for every client. Direct/stale
-			// logout by id is rejected in `logoutCredential` with the manage URL.
-			if (
-				signOutPolicy?.forbidBrokerRemoval === true &&
-				credential.type === "oauth" &&
-				credential.refresh === REMOTE_REFRESH_SENTINEL
-			)
-				return [];
-			const legacyWithoutRefresh =
-				signOutPolicy?.requireRefreshToken === true &&
-				credential.type === "oauth" &&
-				credential.refresh.length === 0;
-			// Only a real locally held grant (a refresh token this client
-			// holds) may offer Disconnect; a refresh-less legacy row gets the
-			// plain local Sign out and never calls the revoke endpoint.
-			const oauthCred = credential.type === "oauth" ? credential : undefined;
-			const rowConnection: LogoutAccount["connection"] =
-				oauthCred !== undefined && connection !== undefined && !legacyWithoutRefresh ? connection : undefined;
-			const linked = rowConnection !== undefined && oauthCred !== undefined;
-			const label = accountFirst
-				? oauthLabel(row, true)
-				: linked
-					? (nonEmpty(oauthCred.email) ?? "Account")
-					: oauthLabel(row);
+			const linked = credential.type === "oauth" && connection !== undefined;
+			const label = linked ? (nonEmpty(credential.email) ?? "Account") : oauthLabel(row);
 			const detail = linked
-				? providerAccessOff(loginProvider, oauthCred.scope)
+				? providerAccessOff(loginProvider, credential.scope)
 					? `Connected · ${connectedProviderName(loginProvider)} off`
 					: "Connected"
 				: oauthDetail(provider, row, label);
@@ -170,17 +115,15 @@ export function toLogoutAccounts(
 				credential.type === "oauth"
 					? oauthMatchesActiveIdentity(row, options.activeIdentity)
 					: options.activeApiKey === true;
-			return [
-				{
-					credentialId: row.id,
-					provider,
-					label,
-					detail,
-					type: credential.type,
-					active,
-					...(rowConnection ? { connection: rowConnection } : {}),
-				} satisfies LogoutAccount,
-			];
+			return {
+				credentialId: row.id,
+				provider,
+				label,
+				detail,
+				type: credential.type,
+				active,
+				...(linked ? { connection } : {}),
+			} satisfies LogoutAccount;
 		})
 		.sort((left, right) => {
 			if (left.active !== right.active) return left.active ? -1 : 1;
@@ -224,30 +167,8 @@ export async function logoutCredential(
 	const authStorage = modelRegistry.authStorage;
 	// Reload so an id stored by another process is found, not reported missing.
 	await authStorage.credentials.reload();
-	const row = authStorage.credentials.list(provider).find(entry => entry.id === credentialId);
-	const signOutPolicy = providerSignOutPolicy(loginProvider) ?? providerSignOutPolicy(provider);
-	// Broker/lent sentinel rows are never removed from here: `removeById`
-	// would forward a broker-wide disable. Reject before either removal call
-	// and point at the manage page.
-	if (
-		signOutPolicy?.forbidBrokerRemoval === true &&
-		row?.credential.type === "oauth" &&
-		row.credential.refresh === REMOTE_REFRESH_SENTINEL
-	) {
-		const policy = authPolicyFor(loginProvider) ?? authPolicyFor(provider);
-		return {
-			removed: false,
-			signOutError: `${policy?.name ?? provider} grant is stored on the auth broker, so this client cannot sign it out. Manage or revoke access at ${policy?.manageUrl}.`,
-		};
-	}
-	// A refresh-less legacy row holds no grant to revoke: remove it locally
-	// only, never through the revoke endpoint.
-	const legacyWithoutRefresh =
-		signOutPolicy?.requireRefreshToken === true &&
-		row?.credential.type === "oauth" &&
-		row.credential.refresh.length === 0;
 	const { removed, signOutError } =
-		action === "sign-out-local" || legacyWithoutRefresh
+		action === "sign-out-local"
 			? { removed: await authStorage.credentials.removeById(provider, credentialId), signOutError: undefined }
 			: await authStorage.oauth.signOut(provider, credentialId);
 	if (!removed) return { removed: false };

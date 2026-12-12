@@ -772,16 +772,6 @@ function provider(node: KdlNodeView): CompiledAuthProvider {
 			case "org-scoped-identity":
 				result.orgScopedIdentity = singleBool(child);
 				break;
-			case "account-first-identity":
-				result.accountFirstIdentity = singleBool(child);
-				break;
-			case "auth-retry": {
-				leaf(child, []);
-				const policy = singleString(child);
-				if (policy !== "account-bound") malformed(child);
-				result.authRetry = policy;
-				break;
-			}
 			case "login-subscription":
 				result.loginSubscription = singleBool(child);
 				break;
@@ -877,17 +867,10 @@ function provider(node: KdlNodeView): CompiledAuthProvider {
 				result.deviceBound = singleBool(child);
 				break;
 			case "sign-out": {
-				leaf(child, ["hook", "label", "require-refresh-token", "forbid-broker-removal"]);
+				leaf(child, ["hook", "label"]);
 				const label = propString(child, "label");
 				if (label !== undefined && !label.trim()) malformed(child);
-				const requireRefreshToken = propBool(child, "require-refresh-token");
-				const forbidBrokerRemoval = propBool(child, "forbid-broker-removal");
-				result.signOut = {
-					hook: hookName(child, "hook"),
-					...(label === undefined ? {} : { label }),
-					...(requireRefreshToken === undefined ? {} : { requireRefreshToken }),
-					...(forbidBrokerRemoval === undefined ? {} : { forbidBrokerRemoval }),
-				};
+				result.signOut = { hook: hookName(child, "hook"), ...(label === undefined ? {} : { label }) };
 				break;
 			}
 			case "api-key-format": {

@@ -3,8 +3,7 @@ import type { AssistantMessage, UserContentBlock } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
 import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
-import { providerAccountBoundAuthDenial } from "@oh-my-pi/pi-catalog/compat/auth";
-import { extractRetryHint, extractHttpStatusFromError, logger } from "@oh-my-pi/pi-utils";
+import { extractRetryHint, logger } from "@oh-my-pi/pi-utils";
 import { isEvalStateContext } from "../eval/state";
 import {
 	collectNativeReplayRegexSecretValues,
@@ -1583,26 +1582,14 @@ export class AdvisorRuntime {
 					const contextOverflow =
 						(terminalFailureId !== undefined && AIError.is(terminalFailureId, AIError.Flag.ContextOverflow)) ||
 						AIError.is(rawErrorId, AIError.Flag.ContextOverflow);
-					// Account-bound providers (KDL `auth-retry "account-bound"`): a
-					// covered 401/403 binds to this credential's account/org, so
-					// neither quota parking nor a generic same-model retry may
-					// follow when the host declines recovery.
-					const accountBoundDenial = providerAccountBoundAuthDenial(
-						(this.host.getModelIdentity?.() ?? this.#modelIdentity ?? "").split("/")[0] ?? "",
-						terminalFailure?.errorStatus ??
-							(terminalFailure ? AIError.status({ message: terminalFailure.errorMessage ?? "" }) : undefined) ??
-							AIError.status(err) ??
-							extractHttpStatusFromError(err),
-					);
 					// A terminal provider failure that is neither retriable nor an
 					// overflow (e.g. a blocked prompt) will fail identically on every
 					// retry — classify it before rollback so the batch is dropped after
 					// one attempt instead of burning the 3-attempt budget (#5468).
 					const terminalFailureRetriable =
-						!accountBoundDenial &&
-						(terminalFailureId === undefined ||
-							AIError.retriable(terminalFailureId) ||
-							AIError.is(terminalFailureId, AIError.Flag.ContextOverflow));
+						terminalFailureId === undefined ||
+						AIError.retriable(terminalFailureId) ||
+						AIError.is(terminalFailureId, AIError.Flag.ContextOverflow);
 					this.#rollbackFailedTurn(failedStart);
 					logger.debug("advisor turn failed", { err: String(err) });
 					if (classifierRefusal) {
@@ -1733,7 +1720,7 @@ export class AdvisorRuntime {
 						});
 						continue;
 					}
-					if (AIError.isUsageLimit(err) && !accountBoundDenial) {
+					if (AIError.isUsageLimit(err)) {
 						// Host recovery declined. Keep the failed review queued without
 						// spending more retries until a credential can serve it.
 						logger.warn("advisor quota exhausted", { err: String(err) });

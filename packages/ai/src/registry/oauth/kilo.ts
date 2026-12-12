@@ -81,9 +81,6 @@ function oauthProblem(
 	return new AIError.OAuthError(message, { provider: "kilo", ...options });
 }
 
-/** Transient refresh failure carrying the provider's Retry-After window. */
-export const KiloRetryAfterError = AIError.OAuthRetryAfterError;
-
 function retryAfterMsFrom(response: Response): number {
 	const parsed = getRetryAfterMsFromHeaders(response.headers);
 	if (parsed !== undefined) return parsed;
@@ -501,7 +498,7 @@ export async function loginKilo(callbacks: OAuthController): Promise<OAuthCreden
 		// and exchange outcomes are terminal for this attempt).
 		if (!advertised && !callbacks.signal?.aborted && isBindFailure(error)) {
 			callbacks.onProgress?.(
-				"Local callback unavailable; switching to device sign-in. If the browser cannot reach this machine, run `omp login kilo-device` there.",
+				"Local callback unavailable; switching to device sign-in. If the browser cannot reach this machine, run `omp login kilo` there.",
 			);
 			return loginKiloDevice(callbacks);
 		}
@@ -548,7 +545,10 @@ export async function refreshKiloToken(credentials: OAuthCredentials, signal?: A
 	if (!response.ok) {
 		const codeValue = await errorCodeOf(response);
 		if (response.status === 429 && codeValue === "temporarily_unavailable") {
-			throw new KiloRetryAfterError(retryAfterMsFrom(response));
+			throw oauthProblem(
+				`Kilo refresh failed: temporarily_unavailable; retry after ${Math.ceil(retryAfterMsFrom(response) / 1000)}s`,
+				{ kind: "token-refresh", status: response.status, code: codeValue, definitive: false },
+			);
 		}
 		throw oauthProblem(`Kilo refresh failed: ${codeValue ?? response.status}`, {
 			kind: "token-refresh",

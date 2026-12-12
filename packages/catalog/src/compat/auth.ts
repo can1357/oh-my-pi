@@ -87,39 +87,7 @@ export function providerRequiredScope(provider: string): string | undefined {
 }
 
 /**
- * Whether `provider`'s refresh-holding OAuth rows take the account-first
- * identity key (`account-first-identity #true`): account id (org-qualified
- * when present) independent of email, so Personal, each org, and
- * refresh-less legacy rows stay distinct logins.
- */
-export function providerAccountFirstIdentity(provider: string): boolean {
-	return byId[provider]?.accountFirstIdentity === true;
-}
-
-/** Compiled sign-out capability flags for `provider` (`sign-out` attributes), when it declares a sign-out hook. */
-export function providerSignOutPolicy(
-	provider: string,
-): { requireRefreshToken: boolean; forbidBrokerRemoval: boolean } | undefined {
-	const signOut = byId[provider]?.signOut;
-	if (signOut === undefined) return undefined;
-	return {
-		requireRefreshToken: signOut.requireRefreshToken === true,
-		forbidBrokerRemoval: signOut.forbidBrokerRemoval === true,
-	};
-}
-
-/**
- * Whether `status` is an account-bound auth denial for `provider`: the
- * provider declares `auth-retry "account-bound"`, so a covered 401/403 must
- * never rotate to a sibling credential (which would silently switch the
- * account/org the request is billed under) — a 403 stops, a 401 may retry
- * only after refreshing the exact row that failed.
- */
-export function providerAccountBoundAuthDenial(provider: string, status: number | undefined): boolean {
-	return byId[provider]?.authRetry === "account-bound" && (status === 401 || status === 403);
-}
-
-/** Whether a `provider` login granted `scope` leaves the provider off: it
+ * Whether a `provider` login granted `scope` leaves the provider off: it
  * declares a `required-scope` the grant lacks. An unknown grant (`scope`
  * undefined) is not off.
  */

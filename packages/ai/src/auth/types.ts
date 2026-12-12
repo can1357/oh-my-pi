@@ -96,8 +96,6 @@ export interface StoredAuthCredential {
 	provider: string;
 	credential: AuthCredential;
 	disabledCause: string | null;
-	/** Authoritative host identity key when supplied by a remote broker snapshot. */
-	identityKey?: string | null;
 }
 
 /** One persisted rate-limit block: credential row id + provider-type key + optional scope. */
@@ -543,12 +541,6 @@ export type AuthApiKeyOptions = {
 	 * tokens every needless exchange revokes the token its peers are using.
 	 */
 	rejectedAccessToken?: string;
-	/**
-	 * Force resolution of exactly this stored OAuth row (account-bound auth
-	 * recovery): intersected with any session restriction, but never a
-	 * sibling, config, env or API-key fallback. Internal to auth resolution.
-	 */
-	exactCredentialId?: number;
 	/** When false, select as `sessionId` would without recording the choice as that session's sticky credential. */
 	recordAffinity?: boolean;
 };

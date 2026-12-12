@@ -24,7 +24,6 @@ import { calculateRateLimitBackoffMs, isBillingCapUsageLimit, parseRateLimitReas
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { shouldDropTruncatedThinkingOnlyAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
-import { providerAccountBoundAuthDenial } from "@oh-my-pi/pi-catalog/compat/auth";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-credit";
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
@@ -971,19 +970,6 @@ export class TurnRecovery {
 		const id = this.#classifyRetryMessage(message);
 		const activeModel = this.#host.model();
 		if (!activeModel || !AIError.is(id, AIError.Flag.UsageLimit)) return false;
-		// Account-bound providers (KDL `auth-retry "account-bound"`): a covered
-		// 401/403 binds to the credential's account/org choice, even when its
-		// wording sounds like a usage/rate limit: recording it as a rotatable
-		// quota failure would rotate to a sibling login and silently switch
-		// account/org. Fail closed before any quota mutation.
-		if (
-			providerAccountBoundAuthDenial(
-				activeModel.provider,
-				message.errorStatus ?? AIError.status({ message: message.errorMessage ?? "" }),
-			)
-		) {
-			return false;
-		}
 		if (AIError.isSignedContentRejection(activeModel.api, message)) return false;
 		// Only the request-time provider proves a delayed error belongs to the old pool.
 		const requestProvider = (message as IssuedProviderAssistantMessage)[kUsageLimitRequestProvider];
@@ -3200,16 +3186,7 @@ export class TurnRecovery {
 		const currentSelector = currentModel
 			? formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel())
 			: undefined;
-		// Account-bound denials never rotate to a sibling credential (see
-		// `recordUsageLimitOutcome`): an account-policy classification of one
-		// must not switch logins either.
-		const accountBoundDenial =
-			currentModel !== undefined &&
-			providerAccountBoundAuthDenial(
-				currentModel.provider,
-				message.errorStatus ?? AIError.status({ message: message.errorMessage ?? "" }),
-			);
-		if (accountPolicyDenial && currentModel && !accountBoundDenial) {
+		if (accountPolicyDenial && currentModel) {
 			const accountPolicyKey = `${currentModel.provider}/${currentModel.id}`;
 			const rotationsRemaining =
 				this.#accountPolicyRotationsRemaining.get(accountPolicyKey) ??
@@ -3383,10 +3360,7 @@ export class TurnRecovery {
 			if (
 				allowModelFallback &&
 				retrySettings.modelFallback &&
-				retryFallbackAdmits(
-					retrySettings.fallbackOn,
-					AIError.is(id, AIError.Flag.UsageLimit) && !accountBoundDenial,
-				) &&
+				retryFallbackAdmits(retrySettings.fallbackOn, AIError.is(id, AIError.Flag.UsageLimit)) &&
 				!staleUsageLimit &&
 				!thinkingLoop &&
 				!sameModelSteerReplay &&
@@ -3406,7 +3380,7 @@ export class TurnRecovery {
 					this.noteRetryFallbackCooldown(currentSelector, usageCooldownMs ?? parsedRetryAfterMs, errorMessage);
 				}
 				switchedModel = await this.#tryRetryModelFallback(currentSelector, message, {
-					excludeProvider: accountBoundDenial || longUsageLimitFallback ? currentModel.provider : undefined,
+					excludeProvider: longUsageLimitFallback ? currentModel.provider : undefined,
 					pinFallback: classifierRefusal,
 					refusalWalk: classifierRefusal,
 					preserveFailedTurn,
@@ -3423,7 +3397,6 @@ export class TurnRecovery {
 						!sourceRateLimited &&
 						!classifierRefusal &&
 						!accountPolicyDenial &&
-						!accountBoundDenial &&
 						!(
 							(options?.fireworksFastFallback || options?.hardErrorFallback) &&
 							!this.isRetryableError(message)
@@ -3531,7 +3504,7 @@ export class TurnRecovery {
 			}
 		}
 		if (
-			(classifierRefusal || accountPolicyDenial || accountBoundDenial) &&
+			(classifierRefusal || accountPolicyDenial) &&
 			!switchedCredential &&
 			!switchedModel &&
 			!stripDemotedReasoning &&

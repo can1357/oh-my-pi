@@ -3,12 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { AuthBrokerClient, RemoteAuthCredentialStore, startAuthBroker } from "@oh-my-pi/pi-ai/auth-broker";
-import {
-	type ApiKeyResolver,
-	createAuthRetryKeyState,
-	resolveApiKeyOnce,
-	resolveNextAuthRetryKey,
-} from "@oh-my-pi/pi-ai/auth-retry";
+import type { ApiKeyResolver } from "@oh-my-pi/pi-ai/auth-retry";
 import * as oauthRegistry from "@oh-my-pi/pi-ai/registry/oauth";
 import { registerOAuthProvider, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/registry/oauth";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -93,16 +88,8 @@ describe("exact security OAuth resolver", () => {
 		).toThrow("provider mismatch");
 		expect(accessById).not.toHaveBeenCalled();
 		const exact = resolver(model()) as ApiKeyResolver;
-		expect(await exact({ lastChance: false, error: undefined })).toEqual({
-			apiKey: "initial-key",
-			credentialId: 42,
-			oauthAccess: "initial-access",
-		});
-		expect(await exact({ lastChance: false, error: unauthorized, previousKey: "initial-key" })).toEqual({
-			apiKey: "refreshed-key",
-			credentialId: 42,
-			oauthAccess: "refreshed-access",
-		});
+		expect(await exact({ lastChance: false, error: undefined })).toBe("initial-key");
+		expect(await exact({ lastChance: false, error: unauthorized, previousKey: "initial-key" })).toBe("refreshed-key");
 		expect(await exact({ lastChance: true, error: unauthorized })).toBeUndefined();
 		expect(accessById.mock.calls.map(call => call[1])).toEqual([42, 42]);
 		// Broker auth recovery must name the access token the rejected bearer wrapped.
@@ -203,19 +190,11 @@ describe("exact security OAuth resolver", () => {
 				account: { provider, credentialId, accountId: "workspace-a" },
 			});
 			const exact = resolver({ ...model(), provider }) as ApiKeyResolver;
-			expect(await exact({ lastChance: false, error: unauthorized })).toEqual({
-				apiKey: "access-1",
-				credentialId,
-				oauthAccess: "access-1",
-			});
+			expect(await exact({ lastChance: false, error: unauthorized })).toBe("access-1");
 			expect(mints).toBe(1);
 			// Any other forced refresh still mints.
 			const serverError = Object.assign(new Error("500 server_error"), { status: 500 });
-			expect(await exact({ lastChance: false, error: serverError })).toEqual({
-				apiKey: "access-2",
-				credentialId,
-				oauthAccess: "access-2",
-			});
+			expect(await exact({ lastChance: false, error: serverError })).toBe("access-2");
 			expect(mints).toBe(2);
 		} finally {
 			clientStorage?.close();
@@ -227,49 +206,5 @@ describe("exact security OAuth resolver", () => {
 			unregisterOAuthProviders(sourceId);
 			await removeWithRetries(tempDir);
 		}
-	});
-
-	test("preserves credentialId and oauthAccess so account-bound Kilo 401 retry refreshes the pinned row", async () => {
-		const accessById = vi.fn(
-			async (_provider: string, credentialId: number, options?: { forceRefresh?: boolean }) => {
-				const stage = options?.forceRefresh ? "refreshed" : "initial";
-				return {
-					ok: true as const,
-					accessToken: `kilo-${stage}-access`,
-					apiKey: `kilo-${stage}-bearer`,
-					credentialId,
-					accountId: "user-123",
-				};
-			},
-		);
-		const kiloAccount = { provider: "kilo", credentialId: 77, accountId: "user-123" };
-		const resolver = exactResolver(accessById, kiloAccount);
-		const exact = resolver({ ...model(), provider: "kilo" }) as ApiKeyResolver;
-
-		let initialCredentialId: number | undefined;
-		let initialOAuthAccess: string | undefined;
-		const initialKey = await resolveApiKeyOnce(exact, undefined, resolved => {
-			if (resolved && typeof resolved === "object") {
-				initialCredentialId = resolved.credentialId;
-				initialOAuthAccess = resolved.oauthAccess;
-			}
-		});
-		expect(initialKey).toBe("kilo-initial-bearer");
-		expect(initialCredentialId).toBe(77);
-		expect(initialOAuthAccess).toBe("kilo-initial-access");
-
-		const retryState = createAuthRetryKeyState(initialKey!);
-		const refreshedKey = await resolveNextAuthRetryKey(retryState, exact, unauthorized, undefined, undefined, {
-			provider: "kilo",
-			exactCredentialId: initialCredentialId,
-			rejectedAccessToken: initialOAuthAccess,
-		});
-		expect(refreshedKey).toBe("kilo-refreshed-bearer");
-		expect(accessById).toHaveBeenCalledTimes(2);
-		expect(accessById.mock.calls[1]?.[2]).toMatchObject({
-			forceRefresh: true,
-			refreshReason: "auth-recovery",
-			rejectedAccessToken: "kilo-initial-access",
-		});
 	});
 });

@@ -18,7 +18,7 @@ import {
 	resolveWireModelId,
 	withoutUnverifiedThinking,
 } from "@oh-my-pi/pi-catalog/model-thinking";
-import { authPolicyFor, providerAccountBoundAuthDenial } from "@oh-my-pi/pi-catalog/compat/auth";
+import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
 import { resolveSamplingParameters } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { $env, logger } from "@oh-my-pi/pi-utils";
@@ -757,10 +757,6 @@ type AuthRetryFailure = {
 	error: unknown;
 	bufferedEvents: AssistantMessageEvent[];
 	terminalEvent?: Extract<AssistantMessageEvent, { type: "error" }>;
-	/** Stored OAuth row that served the failed attempt, when known. */
-	credentialId?: number;
-	/** OAuth access token behind the failed attempt's bearer, when known. */
-	rejectedAccess?: string;
 };
 
 function extractStatusFromAssistantError(message: AssistantMessage): number | undefined {
@@ -769,7 +765,7 @@ function extractStatusFromAssistantError(message: AssistantMessage): number | un
 	return AIError.status({ message: message.errorMessage });
 }
 
-export function isRetryableUpstreamError(
+function isRetryableUpstreamError(
 	model: Model<Api>,
 	error: unknown,
 	status: number | undefined,
@@ -777,11 +773,6 @@ export function isRetryableUpstreamError(
 ): boolean {
 	// A signed-content rejection replays identically on any credential, whatever quota wording rides along.
 	if (AIError.isSignedContentRejection(model.api, { errorStatus: status, errorMessage: message })) return false;
-	// Account-bound providers (KDL `auth-retry "account-bound"`): a covered
-	// 403 never rotates to a sibling credential (that would silently switch
-	// account/org); a covered 401 may retry only after refreshing the exact
-	// row that failed, decided in `resolveNextAuthRetryKey`.
-	if (providerAccountBoundAuthDenial(model.provider, status)) return status === 401;
 	if (AIError.isAuthRetryableError(error)) return true;
 	if (AIError.isClientAccessDisabledMessage(message)) return false;
 	// Zen's free tier serves only the OpenCode app: every key 403s identically (#12306).
@@ -1011,8 +1002,6 @@ function streamSimpleRequest<TApi extends Api>(
 							error: contextualizeAuthRetryError(model, createAssistantAuthError(event.error)),
 							bufferedEvents,
 							terminalEvent: event,
-							credentialId,
-							rejectedAccess: credential?.oauthAccess,
 						};
 					}
 					flushBuffered();
@@ -1037,12 +1026,7 @@ function streamSimpleRequest<TApi extends Api>(
 						error instanceof Error ? error.message : undefined,
 					)
 				) {
-					return {
-						error: contextualizeAuthRetryError(model, error),
-						bufferedEvents,
-						credentialId,
-						rejectedAccess: credential?.oauthAccess,
-					};
+					return { error: contextualizeAuthRetryError(model, error), bufferedEvents };
 				}
 				flushBuffered();
 				outer.fail(error);
@@ -1100,11 +1084,6 @@ function streamSimpleRequest<TApi extends Api>(
 					signal,
 					resolved => {
 						nextResolved = resolved;
-					},
-					{
-						provider: model.provider,
-						exactCredentialId: failure.credentialId,
-						rejectedAccessToken: failure.rejectedAccess,
 					},
 				);
 				if (nextKey === undefined) break;

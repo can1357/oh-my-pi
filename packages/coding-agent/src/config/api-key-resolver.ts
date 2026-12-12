@@ -5,9 +5,7 @@ import {
 	refreshReasonFor,
 	resolveAfterRotation,
 } from "@oh-my-pi/pi-ai/auth-retry";
-import * as AIError from "@oh-my-pi/pi-ai/error";
 import type { AuthApiKeyOptions, AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
-import { providerAccountBoundAuthDenial } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { Api, Model } from "@oh-my-pi/pi-ai/types";
 
 /** Model slice accepted by the model-form `resolver(model, sessionId)` overload. */
@@ -73,31 +71,10 @@ export function createApiKeyResolver(
 		provenance.record(resolved);
 		return resolved;
 	};
-	return async ({
-		lastChance,
-		error,
-		signal,
-		previousKey,
-		serviceTier,
-		exactCredentialId,
-		rejectedAccessToken: ctxRejected,
-	}) => {
-		const rejectedAccessToken = ctxRejected ?? provenance.accessFor(previousKey);
+	return async ({ lastChance, error, signal, previousKey, serviceTier }) => {
+		const rejectedAccessToken = provenance.accessFor(previousKey);
 		if (error === undefined) {
 			return resolveKey({ serviceTier });
-		}
-		// Account-bound providers never rotate siblings on a covered denial:
-		// a 403 stops, a 401 refreshes only the exact row that failed.
-		if (providerAccountBoundAuthDenial(provider, AIError.status(error))) {
-			if (AIError.status(error) === 403 || lastChance || exactCredentialId === undefined) return undefined;
-			return resolveKey({
-				forceRefresh: true,
-				signal,
-				refreshReason: refreshReasonFor(error),
-				rejectedAccessToken,
-				exactCredentialId,
-				serviceTier,
-			});
 		}
 		if (lastChance) {
 			// Account constraint (401 / usage / account-rate-limit): rotate to a

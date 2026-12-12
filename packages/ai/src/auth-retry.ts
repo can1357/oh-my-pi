@@ -1,4 +1,3 @@
-import { providerAccountBoundAuthDenial } from "@oh-my-pi/pi-catalog/compat/auth";
 import { extractHttpStatusFromError } from "@oh-my-pi/pi-utils";
 import type {
 	CredentialRotation,
@@ -39,13 +38,6 @@ export interface ApiKeyResolveContext {
 	error: unknown;
 	/** Bearer used by the failed attempt, when the caller can expose it. */
 	previousKey?: string;
-	/**
-	 * Account-bound recovery only: refresh exactly this stored OAuth row
-	 * (the one whose bearer failed), never a sibling credential.
-	 */
-	exactCredentialId?: number;
-	/** OAuth access token the provider rejected, for exact-row recovery. */
-	rejectedAccessToken?: string;
 	/** Caller cancel signal, threaded into any credential refresh / rotation work. */
 	signal?: AbortSignal;
 	/**
@@ -288,30 +280,15 @@ export async function resolveRetryKey(
 	signal?: AbortSignal,
 	previousKey?: string,
 	onResolved?: (resolved: ApiKeyResolution) => void,
-	exact?: { exactCredentialId?: number; rejectedAccessToken?: string },
 ): Promise<string | undefined> {
 	try {
 		const rotateSibling = lastChance || (!lastChance && isDirectCredentialRotationError(error));
-		const resolved = await resolver({
-			lastChance: rotateSibling && exact?.exactCredentialId === undefined,
-			error,
-			signal,
-			previousKey,
-			exactCredentialId: exact?.exactCredentialId,
-			rejectedAccessToken: exact?.rejectedAccessToken,
-		});
+		const resolved = await resolver({ lastChance: rotateSibling, error, signal, previousKey });
 		onResolved?.(resolved);
 		return resolvedApiKeyBearer(resolved);
 	} catch {
 		return undefined;
 	}
-}
-
-/** Account-bound retry context: the provider policy plus the exact failed row. */
-export interface AuthRetryAccountBoundContext {
-	provider: string;
-	exactCredentialId?: number;
-	rejectedAccessToken?: string;
 }
 
 export interface AuthRetryKeyState {
@@ -359,45 +336,9 @@ export async function resolveNextAuthRetryKey(
 	error: unknown,
 	signal?: AbortSignal,
 	onResolved?: (resolved: ApiKeyResolution) => void,
-	accountBound?: AuthRetryAccountBoundContext,
 ): Promise<string | undefined> {
 	if (signal?.aborted) return undefined;
 	if (state.attempts >= AUTH_RETRY_MAX_ATTEMPTS) return undefined;
-	// Account-bound providers (KDL `auth-retry "account-bound"`): a covered
-	// 403 stops without invoking the resolver at all; a covered 401 allows
-	// exactly one refresh of the exact OAuth row that failed — never a
-	// sibling (`lastChance`) rotation, which would switch account/org.
-	if (accountBound && providerAccountBoundAuthDenial(accountBound.provider, AIError.status(error))) {
-		if (AIError.status(error) === 403) return undefined;
-		if (state.refreshedCurrent || accountBound.exactCredentialId === undefined) return undefined;
-		const captured: { value: ApiKeyResolution } = { value: undefined };
-		const refreshed = await resolveRetryKey(
-			resolver,
-			false,
-			error,
-			signal,
-			state.lastKey,
-			resolved => {
-				captured.value = resolved;
-				onResolved?.(resolved);
-			},
-			accountBound,
-		);
-		state.refreshedCurrent = true;
-		const resolvedObject = captured.value;
-		if (signal?.aborted || refreshed === undefined || !resolvedObject || typeof resolvedObject !== "object") {
-			return undefined;
-		}
-		if (resolvedObject.credentialId !== accountBound.exactCredentialId) return undefined;
-		if (
-			accountBound.rejectedAccessToken !== undefined &&
-			resolvedObject.oauthAccess !== undefined &&
-			resolvedObject.oauthAccess === accountBound.rejectedAccessToken
-		) {
-			return undefined;
-		}
-		return acceptRetryKey(state, refreshed, true);
-	}
 	if (error instanceof AIError.OAuthError && error.kind === "token-refresh") {
 		if (state.tokenRefreshReplayUsed) return undefined;
 		state.tokenRefreshReplayUsed = true;
@@ -450,8 +391,6 @@ export type WithAuthOptions = {
 	isAuthError?: (error: unknown) => boolean;
 	signal?: AbortSignal;
 	missingKeyMessage?: string;
-	/** Provider for KDL account-bound auth-retry policy, when known. */
-	provider?: string;
 };
 
 /**
@@ -490,19 +429,8 @@ export async function withAuth<T>(
 	const resolver = key;
 	const signal = opts?.signal;
 	let initialKey: string | undefined;
-	let currentCredentialId: number | undefined;
-	let currentOAuthAccess: string | undefined;
-	const captureResolved = (resolved: ApiKeyResolution): void => {
-		if (resolved && typeof resolved === "object") {
-			currentCredentialId = resolved.credentialId;
-			currentOAuthAccess = resolved.oauthAccess;
-		} else {
-			currentCredentialId = undefined;
-			currentOAuthAccess = undefined;
-		}
-	};
 	try {
-		initialKey = await resolveApiKeyOnce(resolver, signal, captureResolved);
+		initialKey = await resolveApiKeyOnce(resolver, signal);
 	} catch (error) {
 		// A resolver that deliberately reports a missing key keeps that type.
 		if (error instanceof AIError.MissingApiKeyError) throw error;
@@ -527,20 +455,7 @@ export async function withAuth<T>(
 	}
 
 	while (true) {
-		const nextKey = await resolveNextAuthRetryKey(
-			state,
-			resolver,
-			lastError,
-			signal,
-			captureResolved,
-			opts?.provider === undefined
-				? undefined
-				: {
-						provider: opts.provider,
-						exactCredentialId: currentCredentialId,
-						rejectedAccessToken: currentOAuthAccess,
-					},
-		);
+		const nextKey = await resolveNextAuthRetryKey(state, resolver, lastError, signal);
 		if (nextKey === undefined) break;
 		try {
 			return await attempt(nextKey);
@@ -630,42 +545,6 @@ export async function withOAuthAccess<T>(
 	while (true) {
 		let next: OAuthAccess | undefined;
 		if (signal?.aborted || attemptCount >= AUTH_RETRY_MAX_ATTEMPTS) break;
-		// Account-bound providers: a covered 403 stops; a covered 401 allows
-		// one exact-row refresh of the credential that failed, never a sibling.
-		if (providerAccountBoundAuthDenial(provider, AIError.status(lastError))) {
-			if (AIError.status(lastError) === 403 || refreshedCurrent) break;
-			refreshedCurrent = true;
-			if (lastAccess.credentialId === undefined) break;
-			try {
-				next = await storage.oauth.access(provider, sessionId, {
-					forceRefresh: true,
-					refreshReason: "auth-recovery",
-					rejectedAccessToken: lastAccess.accessToken,
-					exactCredentialId: lastAccess.credentialId,
-					signal,
-				});
-			} catch {
-				next = undefined;
-			}
-			if (signal?.aborted) break;
-			if (
-				next &&
-				next.credentialId === lastAccess.credentialId &&
-				next.accessToken !== lastAccess.accessToken &&
-				!attemptedBearers.has(next.accessToken)
-			) {
-				attemptedCredentialIdentities.add(oauthCredentialIdentity(next));
-				attemptedBearers.add(next.accessToken);
-				attemptCount += 1;
-				lastAccess = next;
-				attemptResult = await runOAuthAttempt(next, attempt, isAuthError);
-				if (attemptResult.ok) return attemptResult.result;
-				lastError = attemptResult.error;
-				reportedError = preferAuthRetryError(reportedError, attemptResult.error);
-				continue;
-			}
-			break;
-		}
 		const tokenRefreshReplay = lastError instanceof AIError.OAuthError && lastError.kind === "token-refresh";
 		if (tokenRefreshReplay) {
 			if (tokenRefreshReplayUsed) break;

@@ -76,25 +76,3 @@ export class OAuthError extends Error {
 		);
 	}
 }
-
-/**
- * A `429 temporarily_unavailable` token-endpoint refusal carrying the
- * provider's Retry-After window. Explicitly transient: the grant survives,
- * so initial and persisted Retry-After windows share this classification
- * instead of relying on message heuristics.
- */
-export class OAuthRetryAfterError extends OAuthError {
-	readonly retryAfterMs: number;
-	constructor(retryAfterMs: number, provider?: string) {
-		super(`Kilo token endpoint temporarily unavailable; retry after ${Math.ceil(retryAfterMs / 1000)}s`, {
-			kind: "token-refresh",
-			provider,
-			status: 429,
-			code: "temporarily_unavailable",
-			definitive: false,
-		});
-		this.name = "OAuthRetryAfterError";
-		this.retryAfterMs = retryAfterMs;
-		attach(this, create(Flag.Transient));
-	}
-}

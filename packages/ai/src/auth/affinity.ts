@@ -101,26 +101,12 @@ export class SessionAffinity implements SessionsApi {
 	 * True when `credential` may serve `sessionId`: always for an unrestricted
 	 * session, otherwise only an OAuth credential whose identity key is allowed.
 	 */
-	allows(
-		provider: string,
-		sessionId: string | undefined,
-		credential: AuthCredential,
-		identityKey?: string | null,
-	): boolean {
+	allows(provider: string, sessionId: string | undefined, credential: AuthCredential): boolean {
 		const allowed = sessionId === undefined ? undefined : this.#restrictions.get(provider)?.get(sessionId)?.allowed;
 		if (allowed === undefined) return true;
 		if (credential.type !== "oauth") return false;
-		const poolEntry =
-			identityKey === undefined
-				? this.#pool.entries(provider).find(entry => entry.credential === credential)
-				: undefined;
-		const resolvedKey =
-			identityKey !== undefined
-				? identityKey
-				: poolEntry?.identityKey !== undefined
-					? poolEntry.identityKey
-					: resolveCredentialIdentityKey(provider, credential);
-		return resolvedKey !== null && allowed.has(resolvedKey);
+		const identityKey = resolveCredentialIdentityKey(provider, credential);
+		return identityKey !== null && allowed.has(identityKey);
 	}
 
 	/** Whether the stored row at `index` may serve `sessionId` (see {@link allows}). */

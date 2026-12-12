@@ -103,14 +103,6 @@ function tokenFingerprint(token: unknown): string {
 	return new Bun.CryptoHasher("sha256").update(token).digest("hex").slice(0, 8);
 }
 
-function retryAfterMsOf(error: unknown): number | undefined {
-	if (error instanceof Error && "retryAfterMs" in error) {
-		const value = error.retryAfterMs;
-		return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
-	}
-	return undefined;
-}
-
 type LeasedExchangeOutcome<T extends OAuthCredential> = { result: StoredOAuthRefreshResult<T> } | { failure: unknown };
 /** The credential a stored refresh targets, or the result it settles on without refreshing. */
 type RefreshTarget<T extends OAuthCredential> =
@@ -522,61 +514,6 @@ export class OAuthRefresher {
 		return { row, current };
 	}
 
-	/** Record a safe 429 cooldown, retrying only the SQLite write while busy. */
-	async #recordCheckpointRetry(
-		store: AuthCredentialStore,
-		credentialId: number,
-		fingerprint: string,
-		owner: string,
-		retryAfterMs: number,
-	): Promise<void> {
-		const deadlineMs = Date.now() + retryAfterMs;
-		const persistDeadline = Date.now() + OAUTH_REFRESH_PERSIST_TIMEOUT_MS;
-		for (let attempt = 0; ; attempt++) {
-			try {
-				const now = Date.now();
-				store.recordRefreshCheckpointRetry?.(credentialId, fingerprint, owner, Math.max(0, deadlineMs - now), now);
-				return;
-			} catch (error) {
-				if (!isSqliteBusyError(error)) throw error;
-				if (Date.now() >= persistDeadline) {
-					logger.warn("OAuth refresh checkpoint retry could not be recorded before the save deadline", {
-						credentialId,
-						attempt,
-					});
-					return;
-				}
-			}
-			await Bun.sleep(Math.min(OAUTH_REFRESH_PERSIST_RETRY_MAX_MS, OAUTH_REFRESH_LEASE_POLL_MS * 2 ** attempt));
-		}
-	}
-
-	/**
-	 * Outcome after a stale checkpoint fence: adopt only a fresh same-row
-	 * successor that differs from the rejected bearer. The unchanged row is
-	 * never adoption-worthy — it may be the very token a peer already spent.
-	 */
-	async #staleCheckpointOutcome<T extends OAuthCredential>(
-		provider: string,
-		credentialId: number,
-		options: StoredOAuthRefreshOptions<T>,
-		current: T,
-	): Promise<LeasedExchangeOutcome<T>> {
-		await this.#deps.pool.reload();
-		const latest = this.#deps.pool.entries(provider).find(entry => entry.id === credentialId)?.credential;
-		const adopted = latest?.type === "oauth" ? options.credentialFromRow(latest) : undefined;
-		const rejected = options.rejectedAccess ?? current.access;
-		if (adopted && adopted.access !== rejected && adopted.access !== current.access && Date.now() < adopted.expires) {
-			return { result: { credential: adopted, refreshed: false, removed: false } };
-		}
-		return {
-			failure: new AIError.OAuthError(
-				`OAuth refresh for ${provider} lost ownership before reserving its token; retry`,
-				{ kind: "token-refresh", provider, definitive: false },
-			),
-		};
-	}
-
 	/** Reloads the pool and reports the row's stored credential as an unrefreshed outcome. */
 	async #storedOutcome<T extends OAuthCredential>(
 		provider: string,
@@ -773,58 +710,6 @@ export class OAuthRefresher {
 		let keepLease = false;
 		let saved = false;
 		try {
-			// Strict single-use rotation (Kilo/UTS): durably reserve this exact
-			// refresh token before POSTing it. Only a provider
-			// `429 temporarily_unavailable` converts the reservation to a retry
-			// window; an unresolved reservation blocks any replay. Reserve
-			// BEFORE arming the lease-renewal loop or the backstop timer: if
-			// the reservation throws (e.g. SQLITE_BUSY), no timer exists yet
-			// to leak and no backstop rejection is left unhandled; the outer
-			// `finally` still leaves the lease.
-			const checkpointStore = this.#deps.store;
-			const strictSingleUse = provider === "kilo" && current.refresh.length > 0 && current.refresh !== "__remote__";
-			// A local Kilo exchange with a real refresh token must hold a live
-			// lease and the durable reservation capability; missing either must
-			// never fall through to an unshared POST. Broker/lent sentinel rows
-			// are exempt (they delegate, above).
-			if (
-				strictSingleUse &&
-				(leasedCredentialId === undefined ||
-					typeof checkpointStore.reserveRefreshCheckpoint !== "function" ||
-					typeof checkpointStore.recordRefreshCheckpointRetry !== "function")
-			) {
-				return {
-					failure: new AIError.OAuthError(
-						`OAuth refresh for ${provider} requires a durable refresh lease; refusing an unshared token exchange`,
-						{ kind: "token-refresh", provider, definitive: false },
-					),
-				};
-			}
-			const checkpointFingerprint = strictSingleUse
-				? new Bun.CryptoHasher("sha256").update(current.refresh).digest("hex")
-				: undefined;
-			let checkpointReserved = false;
-			let checkpointBlocked = false;
-			if (checkpointFingerprint !== undefined) {
-				const reservation = checkpointStore.reserveRefreshCheckpoint!(
-					row.id,
-					checkpointFingerprint,
-					owner,
-					Date.now(),
-				);
-				if (reservation.state === "stale") {
-					// The credential rotated/was disabled or this caller lost
-					// the lease since it read the row. Adopt only a fresh
-					// successor that differs from the rejected bearer instead
-					// of POSTing a possibly-spent token.
-					return await this.#staleCheckpointOutcome(provider, row.id, options, current);
-				}
-				if (reservation.state === "retry") {
-					return { failure: new AIError.OAuthRetryAfterError(reservation.retryAfterMs, provider) };
-				}
-				if (reservation.state === "blocked") checkpointBlocked = true;
-				else checkpointReserved = true;
-			}
 			const leaseRenewalStop = new AbortController();
 			let leaseRenewalError: unknown;
 			const leaseRenewal =
@@ -888,24 +773,8 @@ export class OAuthRefresher {
 
 			let refreshed: OAuthCredentials;
 			try {
-				if (checkpointBlocked) {
-					throw new AIError.OAuthError(
-						"Kilo refresh token was already reserved by an earlier exchange whose outcome is unknown; refusing to replay it. Run `omp login kilo` to sign in again.",
-						{ kind: "token-refresh", provider, definitive: true },
-					);
-				}
 				refreshed = await Promise.race([options.refresh(current, refreshAbort.signal), backstopReached.promise]);
 			} catch (error) {
-				const retryMs = retryAfterMsOf(error);
-				if (checkpointFingerprint !== undefined && checkpointReserved && retryMs !== undefined) {
-					// The provider left the token valid: record the safe window,
-					// retrying only this SQLite write on contention (never the
-					// HTTP exchange) while the lease renewal is alive.
-					await this.#recordCheckpointRetry(checkpointStore, row.id, checkpointFingerprint, owner, retryMs);
-					return { failure: error };
-				}
-				// A late terminal failure writes nothing to the marker: the
-				// reservation stays unresolved so this token can never replay.
 				if (!options.isDefinitiveFailure?.(error)) return { failure: error };
 				if (takenOverFrom && leaseStore && leasedCredentialId !== undefined) {
 					// The owner whose lease lapsed may have spent this token and still be
@@ -1007,10 +876,6 @@ export class OAuthRefresher {
 				this.#deps.store.updateAuthCredential(row.id, merged);
 			}
 			saved = true;
-			// The checkpoint is not cleared here: the next reservation observes
-			// the persisted successor's fingerprint and supersedes it. A crash
-			// that rolls back this save therefore cannot expose the old token
-			// without its marker.
 			this.#deps.blocks.clearOAuthRefreshFailure(provider, row.id);
 			if (this.#mintsLocally(row.id)) {
 				this.#rememberMint(provider, row.id, merged);
@@ -1229,20 +1094,6 @@ export class OAuthRefresher {
 		reason?: OAuthRefreshReason,
 		rejectedAccess?: string,
 	): Promise<OAuthCredentials> {
-		// Strict single-use Kilo tokens never exchange outside the leased,
-		// checkpointed path: a missing row id or lease capability must not
-		// fall through to the direct POST below. Sentinel rows delegate.
-		if (
-			provider === "kilo" &&
-			credential.refresh.length > 0 &&
-			credential.refresh !== "__remote__" &&
-			(credentialId === undefined || !hasRefreshLeases(this.#deps.store, credentialId))
-		) {
-			throw new AIError.OAuthError(
-				`OAuth refresh for ${provider} requires a stored credential with a durable refresh lease; refusing an unshared token exchange`,
-				{ kind: "token-refresh", provider, definitive: false },
-			);
-		}
 		if (credentialId !== undefined && hasRefreshLeases(this.#deps.store, credentialId)) {
 			const forceRefresh = credential.expires === 0;
 			const result = await this.refreshStored(provider, {
@@ -1263,12 +1114,6 @@ export class OAuthRefresher {
 				disabledCause: error => `oauth refresh failed: ${String(error)}`,
 			});
 			if (result.credential) {
-				if (rejectedAccess !== undefined && result.credential.access === rejectedAccess) {
-					throw new AIError.OAuthError(
-						`OAuth refresh for ${provider} returned the rejected bearer unchanged; retry`,
-						{ kind: "token-refresh", provider, definitive: false },
-					);
-				}
 				if (result.refreshed) {
 					// We performed this refresh ourselves — trust the provider's new token
 					// even when its lifetime is shorter than the refresh skew (some grants

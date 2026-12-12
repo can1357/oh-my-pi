@@ -1,5 +1,6 @@
 import { afterEach, expect, it, mock, vi } from "bun:test";
 import { REMOTE_REFRESH_SENTINEL } from "@oh-my-pi/pi-ai/auth-storage";
+import { isDefinitiveOAuthFailure, OAuthError } from "@oh-my-pi/pi-ai/error";
 import { refreshKiloToken, signOutKilo } from "../src/registry/oauth/kilo";
 import type { OAuthAuthInfo, OAuthCredentials } from "../src/registry/oauth/types";
 import { encodeTestJwt as jwt } from "./helpers/jwt";
@@ -82,6 +83,12 @@ function asCredentials(value: OAuthCredentials | string): OAuthCredentials {
 	return value;
 }
 
+/** `loginKilo` selects the device flow in a headless (CI/SSH) environment. */
+function loginViaDeviceFlow(callbacks: Parameters<typeof loginWith>[1]) {
+	process.env.CI = "true";
+	return loginWith("kilo", callbacks);
+}
+
 const originalEnv: Record<string, string | undefined> = {
 	DISPLAY: process.env.DISPLAY,
 	SSH_CONNECTION: process.env.SSH_CONNECTION,
@@ -106,7 +113,7 @@ it("runs the device flow: fixed device page, first-poll delay, issued_tokens sel
 		if (call === 1) return Response.json({ error: "authorization_pending" }, { status: 400 });
 		return Response.json(tokenResponse());
 	});
-	const credential = asCredentials(await loginWith("kilo-device", { onAuth, fetch }));
+	const credential = asCredentials(await loginViaDeviceFlow({ onAuth, fetch }));
 	// First poll waits one interval (1s), pending waits another.
 	expect(Date.now() - startedAt).toBeGreaterThanOrEqual(1_900);
 	expect(credential).toMatchObject({
@@ -137,13 +144,13 @@ it("runs the device flow: fixed device page, first-poll delay, issued_tokens sel
 
 it("terminates the device flow on denial without re-polling", async () => {
 	const { fetch, requests } = utsFetch(() => Response.json({ error: "access_denied" }, { status: 400 }));
-	await expect(loginWith("kilo-device", { fetch })).rejects.toThrow("Authorization was denied");
+	await expect(loginViaDeviceFlow({ fetch })).rejects.toThrow("Authorization was denied");
 	expect(requests.filter(request => request.url === TOKEN_URL)).toHaveLength(1);
 });
 
 it("fails closed when a device poll returns HTTP 500 carrying authorization_pending", async () => {
 	const { fetch, requests } = utsFetch(() => Response.json({ error: "authorization_pending" }, { status: 500 }));
-	await expect(loginWith("kilo-device", { fetch })).rejects.toThrow("Kilo device authorization failed: 500");
+	await expect(loginViaDeviceFlow({ fetch })).rejects.toThrow("Kilo device authorization failed: 500");
 	expect(requests.filter(request => request.url === TOKEN_URL)).toHaveLength(1);
 });
 
@@ -153,7 +160,7 @@ it("ignores profile labels when the nested profile organization does not match t
 		organization: { id: "org-other", name: "Org Other" },
 		balance: { credits: 100, isDepleted: false },
 	});
-	const credential = asCredentials(await loginWith("kilo-device", { fetch }));
+	const credential = asCredentials(await loginViaDeviceFlow({ fetch }));
 	expect(credential.email).toBe("jwt@example.com");
 	expect(credential.orgName).toBeUndefined();
 	expect(credential.orgId).toBe("org-9");
@@ -161,7 +168,7 @@ it("ignores profile labels when the nested profile organization does not match t
 
 it("rejects a token response whose refresh_token_expires_in is not positive", async () => {
 	const { fetch } = utsFetch(() => Response.json({ ...tokenResponse(), refresh_token_expires_in: 0 }));
-	await expect(loginWith("kilo-device", { fetch })).rejects.toThrow("failed validation");
+	await expect(loginViaDeviceFlow({ fetch })).rejects.toThrow("failed validation");
 });
 
 it("selects no top-level fallback when the inference token is missing", async () => {
@@ -179,7 +186,7 @@ it("selects no top-level fallback when the inference token is missing", async ()
 			],
 		}),
 	);
-	await expect(loginWith("kilo-device", { fetch })).rejects.toThrow("no unique kilo-gateway:inference");
+	await expect(loginViaDeviceFlow({ fetch })).rejects.toThrow("no unique kilo-gateway:inference");
 });
 
 it("runs the loopback flow and ignores callbacks with a wrong issuer", async () => {
@@ -236,7 +243,7 @@ it("runs the loopback flow and ignores callbacks with a wrong issuer", async () 
 	expect(tokenPost?.headers.get("authorization")).toBeNull();
 });
 
-it("refresh classifies 429 temporarily_unavailable with Retry-After and never posts legacy logins", async () => {
+it("refresh classifies 429 temporarily_unavailable as a transient OAuthError and never posts legacy logins", async () => {
 	const originalFetch = globalThis.fetch;
 	let calls = 0;
 	globalThis.fetch = (async (_input: string | URL | Request, _init?: RequestInit) => {
@@ -249,11 +256,12 @@ it("refresh classifies 429 temporarily_unavailable with Retry-After and never po
 	try {
 		const stored: OAuthCredentials = { refresh: "rt-1", access: "old", expires: 0, accountId: SUB, orgId: "org-9" };
 		const error = await refreshKiloToken(stored).catch((caught: unknown) => caught);
-		expect(error).toBeInstanceOf(Error);
-		if (error instanceof Error && "retryAfterMs" in error) {
-			expect(error.retryAfterMs).toBe(7000);
-		} else {
-			throw new Error("Expected a retry-after refresh error");
+		expect(error).toBeInstanceOf(OAuthError);
+		expect(isDefinitiveOAuthFailure(error)).toBe(false);
+		if (error instanceof OAuthError) {
+			expect(error.status).toBe(429);
+			expect(error.code).toBe("temporarily_unavailable");
+			expect(error.message).toContain("retry after 7s");
 		}
 		calls = 0;
 		await expect(refreshKiloToken({ ...stored, refresh: "" })).rejects.toThrow("omp login kilo");
@@ -419,7 +427,7 @@ it("a slow profile cannot extend the recorded bearer lifetime", async () => {
 			if (url === "https://ai-gateway.kilo.ai/api/v1/profile") now += 60_000;
 			return fetch(input, init);
 		}) as typeof fetch;
-		const credential = asCredentials(await loginWith("kilo-device", { fetch: clockedFetch }));
+		const credential = asCredentials(await loginViaDeviceFlow({ fetch: clockedFetch }));
 		expect(receivedAt).toBeGreaterThan(0);
 		expect(credential.expires).toBe(receivedAt + 3600_000);
 	} finally {
@@ -449,7 +457,7 @@ it("propagates caller cancellation during profile enrichment instead of persisti
 		}
 		throw new Error(`Unexpected UTS request: ${url}`);
 	}) as unknown as typeof fetch;
-	await expect(loginWith("kilo-device", { fetch: fetchImpl, signal: controller.signal })).rejects.toThrow(
+	await expect(loginViaDeviceFlow({ fetch: fetchImpl, signal: controller.signal })).rejects.toThrow(
 		"Login cancelled",
 	);
 });
@@ -486,7 +494,7 @@ it("keeps device tokens when profile enrichment finishes after the device-code d
 		}
 		throw new Error(`Unexpected UTS request: ${url}`);
 	}) as unknown as typeof fetch;
-	const credential = asCredentials(await loginWith("kilo-device", { fetch: fetchImpl }));
+	const credential = asCredentials(await loginViaDeviceFlow({ fetch: fetchImpl }));
 	expect(credential.access).toBe(inferenceAccess);
 	expect(credential.refresh).toBe("refresh-1");
 	expect(credential.email).toBe("profile@example.com");

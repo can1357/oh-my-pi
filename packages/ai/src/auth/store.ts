@@ -136,43 +136,6 @@ export interface CredentialRefreshLeaseStore {
 	handBackCredentialRefreshLease?(credentialId: number, owner: string, holder: CredentialRefreshLeaseHolder): boolean;
 }
 
-/**
- * Outcome of reserving a strict single-use refresh token for one exchange.
- * `stale` means the fence failed — the credential row rotated, was disabled,
- * or the caller no longer holds a live lease since it read the token — so no
- * checkpoint was written and the caller must reload rather than POST.
- */
-export type RefreshCheckpointReservation =
-	| { state: "reserved" }
-	| { state: "retry"; retryAfterMs: number }
-	| { state: "blocked" }
-	| { state: "stale" };
-
-/**
- * Durable no-replay checkpoint for strict single-use rotating refresh tokens
- * (Kilo/UTS). A reservation is recorded before the token is POSTed; only a
- * provider `429 temporarily_unavailable` converts it to a safe retry window.
- * A successful fenced save need not clear it: the next reservation observes
- * the persisted successor's fingerprint and supersedes it. An unresolved
- * reservation (no retry deadline) blocks any re-POST of that token.
- */
-export interface CredentialRefreshCheckpointStore {
-	reserveRefreshCheckpoint(
-		credentialId: number,
-		refreshFingerprint: string,
-		owner: string,
-		nowMs: number,
-	): RefreshCheckpointReservation;
-	/** Record the provider Retry-After deadline for a `429 temporarily_unavailable`. */
-	recordRefreshCheckpointRetry(
-		credentialId: number,
-		refreshFingerprint: string,
-		owner: string,
-		retryAfterMs: number,
-		nowMs: number,
-	): void;
-}
-
 /** Owner and expiry of a stored refresh lease row. */
 export interface CredentialRefreshLeaseHolder {
 	owner: string;
@@ -309,7 +272,6 @@ export interface AuthCredentialStore
 		CredentialCacheStore,
 		Partial<CredentialBlockStore>,
 		Partial<CredentialRefreshLeaseStore>,
-		Partial<CredentialRefreshCheckpointStore>,
 		Partial<UsageLedgerStore>,
 		Partial<CredentialUpstream> {}
 
