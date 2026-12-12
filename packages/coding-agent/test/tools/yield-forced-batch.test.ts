@@ -41,6 +41,15 @@ describe("workpool yields under the forced last reminder", () => {
 		return { ends, requests };
 	}
 
+	it("keeps a reservation when a later run reuses its call id for a rejected duplicate", async () => {
+		// Providers make call ids unique within one run only; reservations outlive the run.
+		const tool = new YieldTool(toolSession({}, 2));
+		await tool.execute("x", { key: 1, data: "one" });
+		await expect(tool.execute("x", { key: 1, data: "again" })).rejects.toThrow(/already submitted/);
+		tool.releaseRejected("x");
+		await expect(tool.execute("y", { key: 1, data: "again" })).rejects.toThrow(/already submitted/);
+	});
+
 	it("accepts every keyed yield of one message, then ends the run", async () => {
 		const { ends, requests } = await runForced(2, [
 			[yieldCall("a", { key: 1, data: "one" }), yieldCall("b", { key: 2, data: "two" })],

@@ -361,8 +361,11 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	readonly #session: ToolSession;
 	readonly #parameters: TSchema;
 	#workPoolBatchKey = "";
-	/** Item id → id of the tool call whose accepted yield reserved it. Cleared when the batch is replaced. */
-	readonly #workPoolReservations = new Map<string, string>();
+	/**
+	 * Item id → id of the tool call whose accepted yield reserved it, or a private token once a later call
+	 * reuses that id. Cleared when the batch is replaced.
+	 */
+	readonly #workPoolReservations = new Map<string, string | symbol>();
 
 	get strict(): boolean {
 		return this.#workPoolItems().length === 0 && this.#schemaStrict;
@@ -502,6 +505,11 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<YieldDetails>> {
 		signal?.throwIfAborted();
+		// Call ids are unique within one run only, and reservations outlive it: a call that reuses an earlier
+		// run's id must not own (and so release) what that finished call reserved.
+		for (const [itemId, owner] of this.#workPoolReservations) {
+			if (owner === toolCallId) this.#workPoolReservations.set(itemId, Symbol(toolCallId));
+		}
 		const result = this.#submit(toolCallId, params);
 		const forcedFinal = this.#runEndsOnForcedYield();
 		const forcedBatchYield = forcedFinal && this.#workPoolBatchKey !== "";
@@ -560,7 +568,6 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	 * own. A replaced batch has no reservations left.
 	 */
 	releaseRejected(toolCallId: string): void {
-		this.#workPoolItems();
 		for (const [itemId, owner] of this.#workPoolReservations) {
 			if (owner === toolCallId) this.#workPoolReservations.delete(itemId);
 		}
