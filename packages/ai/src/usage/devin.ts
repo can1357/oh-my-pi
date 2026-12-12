@@ -131,6 +131,8 @@ function devinAcuLimit(
 				: undefined;
 	if (limit === undefined && used === 0) return undefined;
 	const remaining = limit !== undefined ? Math.max(0, limit - used) : undefined;
+	// ACUs use `credits` (unlike `devinCreditLimit`'s `unknown`) so the CLI renders
+	// absolute `used / limit` counts and uncapped `used` totals instead of hiding them.
 	const amount = buildUsageAmount({ used, limit, remaining, unit: "credits" });
 	const status = usageStatus(amount.usedFraction);
 	return {
@@ -204,15 +206,18 @@ function buildDevinReport(response: GetUserStatusResponse): UsageReport | null {
 	const userStatus = response.userStatus;
 	if (!userStatus) return null;
 	const planStatus = userStatus.planStatus;
-	// `GetUserStatusResponse.plan_info` is the authoritative copy; the one nested
-	// under `plan_status` is the same message and only fills in for older servers.
+	// `GetUserStatusResponse.plan_info` is the authoritative top-level copy, while
+	// `user_status.plan_status.plan_info` fills in on older servers and also carries
+	// `devin_info` on current enterprise responses whose top-level `plan_info` omits
+	// it. Only `orgName` falls back to the nested `devin_info` so `orgId` stays
+	// aligned with existing OAuth credentials saved under `user_status.team_id`.
 	const plan = response.planInfo ?? planStatus?.planInfo;
-	const topDevinInfo = plan?.devinInfo;
+	const devinInfo = plan?.devinInfo;
 	const nestedDevinInfo = planStatus?.planInfo?.devinInfo;
 	const email = userStatus.email.trim() || undefined;
 	const accountId = userStatus.userId.trim() || undefined;
-	const orgId = topDevinInfo?.orgId.trim() || nestedDevinInfo?.orgId.trim() || userStatus.teamId.trim() || undefined;
-	const orgName = topDevinInfo?.accountDisplayName.trim() || nestedDevinInfo?.accountDisplayName.trim() || undefined;
+	const orgId = devinInfo?.orgId.trim() || userStatus.teamId.trim() || undefined;
+	const orgName = devinInfo?.accountDisplayName.trim() || nestedDevinInfo?.accountDisplayName.trim() || undefined;
 	const planName = plan?.planName.trim() || devinTierLabel(plan?.teamsTier ?? userStatus.teamsTier);
 
 	const scope: UsageScope = {
@@ -346,7 +351,7 @@ async function fetchDevinUsage(params: UsageFetchParams, ctx: UsageFetchContext)
 
 export const devinUsageProvider: UsageProvider = {
 	id: PROVIDER,
-	// v2: ACU-billed accounts report devin:acu and fall back to planStatus.planInfo.devinInfo.
+	// v2: ACU-billed accounts report devin:acu and fall back to nested devinInfo for orgName.
 	cacheVersion: 2,
 	fetchUsage: fetchDevinUsage,
 	supports: params => params.provider === PROVIDER && devinCredential(params.credential) !== undefined,
