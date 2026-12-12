@@ -451,6 +451,10 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		const to = remote ? named : resolveRecipient(registry, senderId, named);
 		const progress = url.searchParams.has("progress");
 		if (progress && to === "all") throw new Error("agent://all broadcasts cannot be ?progress updates.");
+		const notice = url.searchParams.has("notice");
+		if (notice && to === "all") throw new Error("agent://all broadcasts draw no reply already; drop ?notice.");
+		if (notice && progress) throw new Error("agent:// messages cannot be both ?progress and ?notice.");
+		if (notice && remote) throw new Error("agent:// ?notice reaches only agents of this instance.");
 		if (!content.trim()) throw new Error("agent:// messages require non-empty content.");
 		// A spawn waiting for a slot (or still opening its session) has a job but
 		// no live session yet: hold the message for its run to take on start. An
@@ -461,7 +465,13 @@ export class AgentProtocolHandler implements ProtocolHandler {
 				? undefined
 				: session.asyncJobManager?.getJob(to);
 		if (startingJob?.agentId === to && startingJob.status === "running") {
-			IrcBus.global().park({ from: senderId, to, body: content, ...(progress ? { progress: true } : {}) });
+			IrcBus.global().park({
+				from: senderId,
+				to,
+				body: content,
+				...(progress ? { progress: true } : {}),
+				...(notice ? { notice: true } : {}),
+			});
 			return {
 				content: [{ type: "text", text: `Queued for ${to} (not started yet; delivered when it starts).` }],
 				details: { message: { op: "send", from: senderId, to } },
@@ -469,7 +479,7 @@ export class AgentProtocolHandler implements ProtocolHandler {
 		}
 		const result = await executeSend(
 			{ registry, senderId, sessionFileHint: session.getSessionFile?.() },
-			{ to, message: content, progress, remote },
+			{ to, message: content, progress, notice, remote },
 		);
 		const toLabel = remote ? agentMesh()?.label(pid.address) : undefined;
 		const message = result.details;

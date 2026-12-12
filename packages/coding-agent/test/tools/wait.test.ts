@@ -19,6 +19,7 @@ import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { stalledWaiters } from "@oh-my-pi/pi-coding-agent/session/stalled-waiters";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { cfgWaitIdleTimeout } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
@@ -1024,6 +1025,36 @@ describe("wait", () => {
 			expect(await received(waiting, child)).toMatchObject([answered, { from: "Main", body: "vermilion" }]);
 		});
 
+		test("a question sent in the same millisecond as the asked agent's wait began ends that wait: the asker's wait blocks", async () => {
+			const { registry, main } = registerParentAndChild();
+			vi.spyOn(Date, "now").mockReturnValue(1_000);
+			// Child's wait for Main, still held: only the question Main sends next releases it.
+			const release = registry.awaits.hold("Child", ["Main"], { interruptible: true, message: true });
+			await send("Main", "Child", "which codeword?");
+			const waiting = waitAs("Main");
+			expect(await stillPending(waiting)).toBe(true);
+			await send("Child", "Main", "heliotrope");
+			expect(await received(waiting, main)).toMatchObject([{ from: "Child", body: "heliotrope" }]);
+			release();
+		});
+
+		test("a reply-only wait still awaits the original answer after a notice ends the recipient's wait", async () => {
+			const { registry, main } = registerParentAndChild({ subagent: true });
+			vi.spyOn(Date, "now").mockReturnValue(1_000);
+			await send("Main", "Child", "which codeword?");
+			const release = registry.awaits.hold("Child", ["Main"], { interruptible: true, message: true });
+			expect(await idleText(waitAs("Main"))).toContain("`Child` is waiting on you");
+
+			await send("Main", "Child", "watcher: job ended", { notice: true });
+			expect(IrcBus.global().unansweredSends("Main", 0)).toMatchObject([{ to: "Child", ask: "which codeword?" }]);
+			const waiting = waitAs("Main");
+			expect(registry.awaits.blocksOn("Main", "Child", 0)).toBe(true);
+			release();
+			await send("Child", "Main", "heliotrope");
+			expect(await received(waiting, main)).toMatchObject([{ from: "Child", body: "heliotrope" }]);
+			expect(IrcBus.global().unansweredSends("Main", 0)).toEqual([]);
+		});
+
 		test("a wait on the result of a subagent waiting for the caller's reply returns at once, naming it", async () => {
 			const { child } = registerParentAndChild();
 			const manager = quietManager();
@@ -1034,6 +1065,27 @@ describe("wait", () => {
 			// The subagent's question stays owed: answering it ends its wait.
 			expect(await blocksUntilAnswer(waiting, child)).toMatchObject([answered]);
 			childRun.resolve("done");
+		});
+
+		test("a parent's notice ends its subagent's wait for it: the parent's wait on the subagent's job blocks, and no stall is reported", async () => {
+			const { registry } = registerParentAndChild({ subagent: true });
+			const manager = quietManager();
+			const childRun = registerChildJob(manager);
+			const clock = vi.spyOn(Date, "now").mockReturnValue(1_000);
+			// The subagent's wait for its parent's next message, still held: it is released only once that wait wakes.
+			const release = registry.awaits.hold("Child", ["Main"], { interruptible: true, message: true });
+			expect(await idleText(waitAs("Main", manager))).toContain("`Child` is waiting on you");
+			expect(stalledWaiters(registry, "Main").map(waiter => waiter.id)).toEqual(["Child"]);
+			// In the same millisecond as the hold: the notice still comes after it.
+			await send("Main", "Child", "watcher: job ended", { notice: true });
+			clock.mockRestore();
+			// The notice is no answer, but it ends the subagent's wait: neither reader sees it blocked any more.
+			expect(stalledWaiters(registry, "Main")).toEqual([]);
+			const parentWait = waitAs("Main", manager);
+			expect(await stillPending(parentWait)).toBe(true);
+			childRun.resolve("done");
+			expect((await parentWait).details?.jobs?.[0]).toMatchObject({ id: "Child", status: "completed" });
+			release();
 		});
 
 		test("keeps waiting while the agent asked waits on the caller or other work, whichever ends first", async () => {
@@ -1119,7 +1171,14 @@ describe("wait", () => {
 			await send("Child", "Main", "checking", { progress: true });
 			IrcBus.recordReply("Child", "Main");
 			expect(IrcBus.global().unansweredSends("Main", 0)).toEqual([
-				{ to: "Child", sentAt: expect.any(Number), promised: true, ask: "which codeword?", promise: "checking" },
+				{
+					to: "Child",
+					sentAt: expect.any(Number),
+					sentOrder: expect.any(Number),
+					promised: true,
+					ask: "which codeword?",
+					promise: "checking",
+				},
 			]);
 		});
 

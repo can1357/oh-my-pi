@@ -6,6 +6,7 @@
 
 - Choose `/effort persistent` or `--thinking persistent` on supported Codex models such as GPT-6.3 Astra for long-running work with a renewable task deadline.
 - Read a file or directory at a Git revision with `git://show/<rev>:<path>`, without checking it out.
+- Added `agent://<id>?notice` for automatic notices, such as a watcher's report written from a tool: the message wakes the agent like any other, but owes no reply, answers no question the agent asked, and never has the agent's turn output relayed back to the sender ([#21868](https://github.com/can1357/oh-my-pi/pull/21868) by [@itskaism](https://github.com/itskaism)).
 
 ### Changed
 

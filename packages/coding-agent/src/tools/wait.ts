@@ -180,7 +180,7 @@ function pendingReplies(messaging: WaitMessaging): PendingReplies {
 	const since = registry.get(senderId)?.session?.runStartedAt ?? 0;
 	const asked = new Set<string>();
 	const mesh = agentMesh();
-	for (const { to, sentAt, promised } of IrcBus.global().unansweredSends(senderId, since)) {
+	for (const { to, sentOrder, promised } of IrcBus.global().unansweredSends(senderId, since)) {
 		asked.add(to);
 		const peer = mesh && parsePeerAddress(to);
 		if (mesh && peer && !registry.get(to) && mesh.peer(peer.pid)) {
@@ -194,10 +194,10 @@ function pendingReplies(messaging: WaitMessaging): PendingReplies {
 			continue;
 		}
 		const session = ref?.session;
-		const via = session ? registry.awaits.blockedVia(to, senderId, sentAt) : undefined;
+		const via = session ? registry.awaits.blockedVia(to, senderId, sentOrder) : undefined;
 		if (!ref || !session) replies.stopped.push(to);
 		else if (via) replies.blocked.push({ id: to, via });
-		else if (registry.awaits.blocksOn(to, USER_AWAIT_ID, sentAt)) replies.onUser.push(to);
+		else if (registry.awaits.blocksOn(to, USER_AWAIT_ID, sentOrder)) replies.onUser.push(to);
 		else if (session.isStreaming || session.hasQueuedIrcFrom(senderId)) replies.from.push(to);
 		else if (!promised) replies.stopped.push(to);
 		else if (session.hasPendingWake) replies.from.push(to);

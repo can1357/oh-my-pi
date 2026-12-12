@@ -32,8 +32,7 @@ interface PendingIrc {
 export class IrcBridge {
 	/** Tracks parent IRC steers by object identity without trusting prompt text or publication on receipt. */
 	readonly #parentSteers = new WeakSet<AgentMessage>();
-	/** A subagent's records from anyone but its parent: answered in their own turn, never by
-	 *  extending a finished one (whose text is the subagent's result). */
+	/** Records that must not extend a subagent's finished turn: its text is the task result. */
 	readonly #peerMessages = new WeakSet<AgentMessage>();
 	/** Queued peer broadcast legs and progress notes: they ask nothing of the recipient, so
 	 *  they inject at the next step boundary like any record but never cut a `wait` short.
@@ -64,7 +63,7 @@ export class IrcBridge {
 		return this.#parentSteers.has(message);
 	}
 
-	/** Whether `record` came to a subagent from anyone but its parent, or as a broadcast leg. */
+	/** Whether `record` needs its own wake turn if it misses the last work boundary. */
 	isPeerMessage(record: AgentMessage): boolean {
 		return this.#peerMessages.has(record);
 	}
@@ -133,8 +132,7 @@ export class IrcBridge {
 		void pending.finally(() => this.#pendingReplies.delete(pending));
 	}
 
-	/** Takes queued IRC records in interrupt-before-aside order; `keepPeerMessages` leaves a
-	 *  subagent's non-parent messages queued for their own wake turn. */
+	/** Takes interrupts before asides, optionally keeping peer messages, broadcasts and notices for a wake turn. */
 	drainPending(options?: { keepPeerMessages?: boolean }): AgentMessage[] {
 		if (options?.keepPeerMessages) {
 			const isPeer = (record: AgentMessage) => this.isPeerMessage(record);
@@ -223,9 +221,8 @@ export class IrcBridge {
 		const parentId = registry.get(msg.to)?.parentId;
 		const fromParent = parentId === msg.from;
 		// A subagent's result answers its parent, and its run may be waiting on its
-		// own descendants, whose questions it must see in-run. Anyone else's
-		// message, or a broadcast leg, gets a turn of its own: a broadcast asks
-		// everyone, so answering it must never replace a finished report.
+		// own descendants, whose questions it must see in-run. Broadcasts and
+		// notices from either can interrupt work but must not replace a finished report.
 		let fromDescendant = false;
 		const seen = new Set<string>();
 		for (
@@ -252,7 +249,8 @@ export class IrcBridge {
 			}
 			walked.add(id);
 		}
-		const peerMessage = parentId !== undefined && (msg.broadcast === true || (!fromParent && !fromDescendant));
+		const peerMessage =
+			parentId !== undefined && (msg.broadcast === true || msg.notice === true || (!fromParent && !fromDescendant));
 		// An idle subagent runs a monitored wake turn whose output is relayed
 		// back to the sender (task executor `relayWakeTurnOutput`); the main
 		// agent, mid-turn asides, relays, broadcast legs and progress notes have no such relay.
@@ -262,11 +260,15 @@ export class IrcBridge {
 			msg.to !== MAIN_AGENT_ID &&
 			msg.wakeRelay !== true &&
 			msg.broadcast !== true &&
-			msg.progress !== true;
+			msg.progress !== true &&
+			msg.notice !== true;
 		// A progress note, or a broadcast leg from a peer rather than the
 		// recipient's ancestor, asks nothing of the recipient, so a busy one reads
 		// it at its next step boundary without being interrupted.
 		const quiet = msg.progress === true || (msg.broadcast === true && !fromAncestor);
+		// A direct message from the parent steers a busy child as a request the parent waits on; a notice from the
+		// parent asks nothing, so it interrupts like a peer's message and is never such a request.
+		const parentRequest = fromParent && !peerMessage;
 		// The body is agent-authored (a peer's message, or a wake relay's
 		// `<task-result>` around a subagent's output), so it must not close the
 		// harness envelope it is rendered into or open a forged one, e.g. a parent
@@ -280,12 +282,13 @@ export class IrcBridge {
 				message: envelopeBody,
 				replyTo: msg.replyTo ?? "",
 				progress: msg.progress === true,
+				notice: msg.notice === true,
 				interrupting: streaming && !quiet,
 				relayOnStop,
 			}),
 			// The parent steer becomes the transcript card when consumed; keep this
 			// observation available to listeners without also painting a live card.
-			display: !(streaming && fromParent && !peerMessage),
+			display: !(streaming && parentRequest),
 			details: {
 				id: msg.id,
 				from: msg.from,
@@ -295,7 +298,9 @@ export class IrcBridge {
 				...(msg.wakeRelay ? { wakeRelay: true } : {}),
 				...(msg.broadcast ? { broadcast: true } : {}),
 				...(msg.progress ? { progress: true } : {}),
-				...(fromParent ? { fromParent: true } : {}),
+				...(msg.notice ? { notice: true } : {}),
+				// Marks a request of the parent's, which a rebuilt context keeps (session-context `isRolloverRequestEntry`).
+				...(fromParent && msg.notice !== true ? { fromParent: true } : {}),
 			},
 			attribution: "agent",
 			timestamp: msg.ts,
@@ -303,7 +308,7 @@ export class IrcBridge {
 		if (peerMessage) this.#peerMessages.add(record);
 		void this.#host.emitSessionEvent({ type: "irc_message", message: record });
 		if (streaming) {
-			if (fromParent && !peerMessage) {
+			if (parentRequest) {
 				const steer: AgentMessage = {
 					role: "user",
 					content: prompt.render(parentIrcSteerTemplate, { from: msg.from, message: envelopeBody }),
