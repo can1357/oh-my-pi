@@ -12,11 +12,12 @@
 - In Tern, `/tan` shows its card as soon as you send it, with animated dots until the tangent is named, instead of "Naming background tan…" and "Dispatched background tan …" lines in chat.
 - `omp usage` and `/usage` now show one Google AI Ultra monthly allowance and list each model's share below it. The status line shows the account total.
 - `/fast` and `/ultrafast` autocomplete now indicate when the current model has no matching speed tier
-- `omp --resume <id> --cwd <dir>` now fails when the session was recorded in another directory omp can enter, instead of quietly working in that directory. The error suggests `--fork <id>` with the same `--cwd` to continue the conversation there. `--fork` is now listed in `omp --help` ([#22669](https://github.com/can1357/oh-my-pi/pull/22669) by [@Dangerboi](https://github.com/Dangerboi)).
+- `omp --resume <id> --cwd <dir>` now fails when the session was recorded in another directory omp can enter, instead of quietly working in that directory. The error suggests `--fork <id>` with the same `--cwd` to continue the conversation there; `--restore` resumes in `--cwd` instead. `--fork` is now listed in `omp --help` ([#22669](https://github.com/can1357/oh-my-pi/pull/22669) by [@Dangerboi](https://github.com/Dangerboi)).
 - Switching models with `/switch` or Alt+P now applies immediately, even when the context exceeds the new model's window. Compaction runs before your next message, starting with spotlight → shake (even below the idle compaction threshold when the new model would compact anyway), and you can dismiss it from the composer. Cancelling compaction no longer cancels the switch.
 
 ### Fixed
 
+- Startup notices in `--mode rpc`, `rpc-ui` and `acp`, such as "Could not switch to resumed project", now go to stderr instead of putting plain text on the protocol's stdout ([#22669](https://github.com/can1357/oh-my-pi/pull/22669) by [@Dangerboi](https://github.com/Dangerboi)).
 - In Tern, consecutive reasoning summaries now share one timeline and timer instead of starting another “Thinking…” section.
 - Shake no longer leaves `[shaken ~N tokens …]` placeholders inside past tool calls, which led models to repeat those calls with the placeholder as their input. A large tool input is now dropped together with its output, and sessions shaken by earlier versions show those inputs intact again.
 - Shake, spotlight, smolscan, and per-turn pruning now trim history behind an OpenAI remote compaction when the active model reads that history instead of replaying the remote compaction.

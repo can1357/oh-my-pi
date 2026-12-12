@@ -15,10 +15,11 @@ import * as pluginHelpers from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { createSessionManager, runRootCommand, SessionResolutionError } from "@oh-my-pi/pi-coding-agent/main";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import type { SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
+import type { SessionContinuation, SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import * as sessionListingModule from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import * as dirsModule from "@oh-my-pi/pi-utils/dirs";
 import {
 	__resetDirsFromEnvForTests,
 	getProjectDir,
@@ -220,28 +221,52 @@ describe("runRootCommand — cross-project --resume", () => {
 	}, 15_000);
 
 	it.each([
-		["the open", 1, true],
-		["the switch", 3, false],
+		["the open", 1, true, []],
+		["the switch", 3, false, []],
+		// The protocol's stdout carries frames only: the notice goes to stderr.
+		["the open in --mode rpc", 1, true, ["--mode", "rpc"]],
 	] as const)(
 		"stays in an explicit --cwd when access to the recorded directory returns before %s",
-		async (_name, denials, openedInRecorded) => {
+		async (_name, denials, openedInRecorded, modeArgs) => {
 			vi.spyOn(pluginHelpers, "preloadPluginRoots").mockResolvedValue(undefined);
-			const stdout = vi.spyOn(process.stdout, "write");
+			const streams = [vi.spyOn(process.stdout, "write"), vi.spyOn(process.stderr, "write")];
 			const denied = denyProbe("access", target => path.basename(target) === "resumed", denials);
-			const { parsed, managerCwd } = await resume(isolatedSettings(), ["--cwd", launchProject]);
+			const { parsed, managerCwd } = await resume(isolatedSettings(), [...modeArgs, "--cwd", launchProject]);
 			expect(denied.remaining).toBe(0);
 			expect(getProjectDir()).toBe(launchProject);
 			expect([managerCwd, parsed.cwd]).toEqual([launchProject, launchProject]);
+			const [stdoutMentions, stderrMentions] = streams.map(spy =>
+				spy.mock.calls.map(([chunk]) => String(chunk)).filter(text => text.includes(resumedProject)),
+			);
 			// Only an open that landed in the recorded directory has something to tell the user.
-			const notices = stdout.mock.calls
-				.map(([chunk]) => String(chunk))
-				.filter(text => text.includes(resumedProject));
+			const protocolMode = modeArgs.length > 0;
+			const notices = protocolMode ? stderrMentions : stdoutMentions;
 			if (openedInRecorded) {
 				expect(notices).toHaveLength(1);
 				expect(notices[0]).toContain(launchProject);
 			} else {
 				expect(notices).toEqual([]);
 			}
+			if (protocolMode) expect(stdoutMentions).toEqual([]);
+		},
+		15_000,
+	);
+
+	it.skipIf(process.platform === "win32")(
+		"keeps the --cwd path when it names the recorded directory under another spelling",
+		async () => {
+			vi.spyOn(pluginHelpers, "preloadPluginRoots").mockResolvedValue(undefined);
+			// A bind mount: one device and inode under two paths that canonical paths keep apart.
+			const mount = path.join(root, "mount");
+			await fsp.symlink(resumedProject, mount);
+			vi.spyOn(dirsModule, "normalizePathForComparison").mockImplementation(target => path.resolve(target));
+			const stdout = vi.spyOn(process.stdout, "write");
+			const { parsed, managerCwd } = await resume(isolatedSettings(), ["--cwd", mount]);
+			expect(getProjectDir()).toBe(mount);
+			expect([managerCwd, parsed.cwd]).toEqual([mount, mount]);
+			expect(
+				stdout.mock.calls.map(([chunk]) => String(chunk)).filter(text => text.includes(resumedProject)),
+			).toEqual([]);
 		},
 		15_000,
 	);
@@ -349,6 +374,41 @@ describe("createSessionManager — --resume beside an explicit --cwd", () => {
 		denyProbe("access", target => samePath(target, recordedProject));
 		const result = await createSessionManager(
 			buildArgs("019e84ed", undefined, otherProject),
+			otherProject,
+			stubSettings,
+		);
+		if (!result) throw new Error("expected the resumed session");
+		try {
+			expect(result.getSessionFile()).toBe(session.path);
+		} finally {
+			await result.close();
+		}
+	});
+
+	it.each(["path", "id"] as const)(
+		"names the continuation that holds the newest turns in the --fork hint, resuming by %s",
+		async kind => {
+			const original = await mockGlobalMatch(recordedProject);
+			const newer: SessionInfo = { ...original, path: path.join(recordedProject, "newer.jsonl") };
+			const continuation: SessionContinuation = { session: newer, from: original.path, copies: 2 };
+			if (kind === "path") vi.spyOn(sessionListingModule, "findSessionContinuation").mockResolvedValue(continuation);
+			else vi.spyOn(sessionListingModule, "resolveResumeTarget").mockResolvedValue({ session: newer, continuation });
+			const arg = kind === "path" ? original.path : "019e84ed";
+			const caught = await createSessionManager(
+				buildArgs(arg, undefined, otherProject),
+				otherProject,
+				stubSettings,
+			).catch((err: unknown) => err);
+			if (!(caught instanceof SessionResolutionError))
+				throw new Error(`expected SessionResolutionError, got ${caught}`);
+			expect(caught.hint).toContain(`--fork ${newer.path}`);
+		},
+	);
+
+	it("resumes --restore in place beside a --cwd that is not the recorded directory", async () => {
+		const session = await mockGlobalMatch(recordedProject);
+		const result = await createSessionManager(
+			{ ...buildArgs("019e84ed", undefined, otherProject), restore: true },
 			otherProject,
 			stubSettings,
 		);
