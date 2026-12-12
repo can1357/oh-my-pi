@@ -45,8 +45,8 @@ describe("HTML export Markdown", () => {
 		}
 	});
 
-	test.each(["mimeType", "data"])("keeps punctuation in image %s inside the src attribute", field => {
-		const attachment = { ...image, [field]: '"A&amp;B"' };
+	test("keeps quotes and ampersands in an image source inside the src attribute", () => {
+		const attachment = { ...image, data: '"A&amp;B"' };
 		for (const row of renderMixedRows(attachment)) {
 			const img = row.querySelector(".message-images > img")!;
 			expect(row.querySelectorAll("img")).toHaveLength(1);

@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as fsPromises from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { isFsError } from "./fs-error";
 
 /**
  * Owned temporary directory, removed via `remove()` or `using`/`await using`.
@@ -119,15 +120,10 @@ export function removeSyncWithRetries(target: string): void {
 }
 
 function shouldRetryRemove(err: unknown, attempt: number): boolean {
-	return attempt < kRemoveRetries && process.platform === "win32" && isRetryableRemoveError(err);
-}
-
-function isRetryableRemoveError(err: unknown): boolean {
 	return (
-		typeof err === "object" &&
-		err !== null &&
-		"code" in err &&
-		typeof err.code === "string" &&
+		attempt < kRemoveRetries &&
+		process.platform === "win32" &&
+		isFsError(err) &&
 		kRetryableRemoveErrorCodes.has(err.code)
 	);
 }
@@ -148,18 +144,15 @@ export async function renameWithRetries(from: string, to: string): Promise<void>
 			return;
 		} catch (err) {
 			const delay = kRenameRetryDelaysMs[attempt];
-			if (delay === undefined || process.platform !== "win32" || !isRetryableRenameError(err)) throw err;
+			if (
+				delay === undefined ||
+				process.platform !== "win32" ||
+				!isFsError(err) ||
+				!kRetryableRenameErrorCodes.has(err.code)
+			) {
+				throw err;
+			}
 			await Bun.sleep(delay);
 		}
 	}
-}
-
-function isRetryableRenameError(err: unknown): boolean {
-	return (
-		typeof err === "object" &&
-		err !== null &&
-		"code" in err &&
-		typeof err.code === "string" &&
-		kRetryableRenameErrorCodes.has(err.code)
-	);
 }

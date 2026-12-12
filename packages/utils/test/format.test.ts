@@ -1,5 +1,5 @@
 import { describe, expect, it } from "bun:test";
-import { formatAge, formatBytes, formatDuration, formatNumber } from "@oh-my-pi/pi-utils/format";
+import { formatAge, formatBytes, formatDuration, formatNumber, truncate } from "@oh-my-pi/pi-utils/format";
 
 describe("formatDuration", () => {
 	// Codex's wham/usage endpoint returns the prior window's reset_at until the
@@ -73,5 +73,13 @@ describe("formatBytes", () => {
 		expect(formatBytes(1536)).toBe("1.5KB");
 		expect(formatBytes(2.3 * 1024 * 1024)).toBe("2.3MB");
 		expect(formatBytes(5 * 1024 ** 4)).toBe("5120.0GB");
+	});
+});
+
+describe("truncate", () => {
+	it("drops a whole surrogate pair rather than splitting it at the cut", () => {
+		expect(truncate("ab😀cd", 4)).toBe("ab…");
+		expect(truncate("😀😀😀", 4)).toBe("😀…");
+		expect(truncate("x𠮷yz", 3, "")).toBe("x𠮷");
 	});
 });
