@@ -2035,7 +2035,11 @@ impl placement::Placement for AppPlacement {
 	}
 
 	fn web_content(&self, element: &Node) -> bool {
-		process::is_chromium(self.pid) || text_surface(&element.0) == TextSurface::Web
+		self.chromium() || text_surface(&element.0) == TextSurface::Web
+	}
+
+	fn chromium(&self) -> bool {
+		process::is_chromium(self.pid)
 	}
 
 	fn actions(&self, element: &Node) -> Vec<String> {

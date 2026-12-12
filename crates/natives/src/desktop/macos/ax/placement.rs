@@ -12,7 +12,9 @@
 //! controls outside the sheet's frame still hit-test to themselves, so a
 //! control the window itself draws is refused first, wherever the sheet is
 //! drawn. Controls the sheet, a popover or another process draw are in other
-//! window-server windows and pass, as do the window's title-bar buttons.
+//! window-server windows and pass, as do the window's title-bar buttons. A web
+//! page's controls take the same rule; no control of a Chromium-based app
+//! does, its own native ones included.
 //!
 //! Otherwise the test asks the element's own application what it would route
 //! a click at the element's place to (`AXUIElementCopyElementAtPosition` on
@@ -32,7 +34,7 @@
 //! [`CLICK_ACTIONS`]), since nothing else would act on the click. A different
 //! control that covers the element is refused, naming it; an element whose
 //! center alone is covered passes when another point of it reaches it, or when
-//! it is scrolled out of view. Web content is not judged: an
+//! it is scrolled out of view. A hit-test does not refuse web content: an
 //! element hidden there leaves the tree, while Chromium answers a hit-test
 //! from a cache that lags behind the page (a visible dialog button hit-tested
 //! to the web area once), clips the frame of an element scrolled out of view
@@ -82,6 +84,8 @@ pub(super) trait Placement {
 	fn label(&self, element: &Self::Element) -> Option<String>;
 	/// Whether `element` is web content, or its app draws through Chromium.
 	fn web_content(&self, element: &Self::Element) -> bool;
+	/// Whether the app draws through Chromium.
+	fn chromium(&self) -> bool;
 	/// The names of the actions `element` offers.
 	fn actions(&self, element: &Self::Element) -> Vec<String>;
 	/// A column's place among its table's columns (`AXIndex`).
@@ -103,7 +107,7 @@ pub(super) fn require_shown<P: Placement>(
 	let Some(window) = app.window(element) else {
 		return Ok(());
 	};
-	if behind_sheet(app, element, &window) && !app.web_content(element) {
+	if behind_sheet(app, element, &window) && !app.chromium() {
 		return Err(DesktopError::ax_failed(
 			"the element's window shows a sheet, which takes every click in the window outside it \
 			 until it closes, so a person could not click the element and nothing was sent; act in \
@@ -332,6 +336,7 @@ mod tests {
 	struct App {
 		nodes:    Vec<Node>,
 		hittable: Vec<usize>,
+		chromium: bool,
 	}
 
 	const fn rect(x: f64, y: f64, width: f64, height: f64) -> AxBounds {
@@ -453,6 +458,10 @@ mod tests {
 				current = self.nodes[node].parent;
 			}
 			false
+		}
+
+		fn chromium(&self) -> bool {
+			self.chromium
 		}
 
 		fn actions(&self, element: &usize) -> Vec<String> {
@@ -652,16 +661,26 @@ mod tests {
 	}
 
 	#[test]
-	fn web_content_is_not_judged() {
-		let (mut app, window, _) = App::window_with_button();
+	fn web_content_passes_the_hit_test_but_not_a_sheet_outside_chromium() {
+		let (mut app, window, button) = App::window_with_button();
 		let web = app.add(Some(window), "AXWebArea", "page", rect(0.0, 0.0, 400.0, 300.0));
 		let page_button = app.add(Some(web), "AXButton", "OK", rect(100.0, 100.0, 80.0, 20.0));
 		app.hittable.push(web);
 		app.hide(page_button);
 		assert_eq!(app.check(page_button), Ok(()));
+		// Shown again, so the sheet alone refuses it.
+		app.nodes[page_button].hidden = false;
+		app.hittable.push(page_button);
 		let sheet = app.add(Some(window), "AXSheet", "", rect(50.0, 150.0, 300.0, 140.0));
-		app.hittable.push(sheet);
+		let cancel = app.add(Some(sheet), "AXButton", "Cancel", rect(90.0, 200.0, 100.0, 30.0));
+		app.hittable.extend([sheet, cancel]);
+		assert_eq!(app.check(page_button).unwrap_err().0, ErrorCode::AxFailed);
+		assert_eq!(app.check(cancel), Ok(()));
+		assert!(require_shown(&app, &button, false).is_err());
+		// A Chromium app's own native controls pass the sheet rule too.
+		app.chromium = true;
 		assert_eq!(app.check(page_button), Ok(()));
+		assert!(require_shown(&app, &button, false).is_ok());
 	}
 
 	#[test]

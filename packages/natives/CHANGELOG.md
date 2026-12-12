@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- On macOS, `press()` or a background `el.click()` on a web page's control outside Chromium-based apps (such as a WKWebView page) now refuses with nothing sent while its window shows a sheet, as native controls do, instead of acting behind the sheet ([#22654](https://github.com/can1357/oh-my-pi/pull/22654) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.5.1] - 2026-12-11
 
 ### Added
