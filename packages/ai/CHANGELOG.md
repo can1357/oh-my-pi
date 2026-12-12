@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `isLocalOrMetadataHost` now delegates its numeric-address and localhost-name checks to `isPrivateNetworkHost` in `@oh-my-pi/pi-wire`, removing the duplicate range tables; behavior is unchanged.
+
+
 ### Added
 
 - Codex requests and the OpenAI-compatible gateway now accept `persistent` reasoning on supported models such as GPT-6.3 Astra.

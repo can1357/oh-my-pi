@@ -1,4 +1,5 @@
 import * as net from "node:net";
+import { isPrivateNetworkHost } from "@oh-my-pi/pi-wire";
 import * as tls from "node:tls";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { AbortError } from "../error/abort";
@@ -22,38 +23,11 @@ function proxyLogTarget(proxyUrl: string): string {
  * (e.g. localhost, 127/8, ::1, 169.254.169.254, metadata.google.internal).
  */
 export function isLocalOrMetadataHost(host: string): boolean {
-	const lowerHost = host.toLowerCase();
-
-	// Hostnames: localhost and the cloud metadata service.
-	if (lowerHost === "localhost" || lowerHost.endsWith(".localhost") || lowerHost === "metadata.google.internal") {
-		return true;
-	}
-
-	// Strip IPv6 brackets before numeric checks.
-	const ip = lowerHost.replace(/^\[|\]$/g, "");
-
-	// IPv4 loopback (127/8), unspecified (0/8), RFC1918 private (10/8, 172.16/12,
-	// 192.168/16) and link-local (169.254/16 — covers IMDS 169.254.169.254 and
-	// ECS credentials 169.254.170.2). None are reachable through a remote egress
-	// proxy, and credential/metadata probes must never leak to one.
-	const v4 = ip.match(/^(\d{1,3})\.(\d{1,3})\.\d{1,3}\.\d{1,3}$/);
-	if (v4) {
-		const a = Number(v4[1]);
-		const b = Number(v4[2]);
-		if (a === 127 || a === 10 || a === 0) return true;
-		if (a === 169 && b === 254) return true;
-		if (a === 192 && b === 168) return true;
-		if (a === 172 && b >= 16 && b <= 31) return true;
-		return false;
-	}
-
-	// IPv6 loopback (::1), unspecified (::), link-local (fe80::/10) and
-	// unique-local (fc00::/7 — covers EC2 IPv6 IMDS fd00:ec2::254).
-	if (ip === "::1" || ip === "::") return true;
-	if (/^fe[89ab][0-9a-f]:/.test(ip)) return true;
-	if (/^f[cd][0-9a-f]{2}:/.test(ip)) return true;
-
-	return false;
+	// Numeric ranges and localhost names are owned by isPrivateNetworkHost in
+	// pi-wire, which also backs collab relay validation; the metadata hostname
+	// is the only proxy-bypass-specific addition.
+	if (host.toLowerCase() === "metadata.google.internal") return true;
+	return isPrivateNetworkHost(host);
 }
 
 /**

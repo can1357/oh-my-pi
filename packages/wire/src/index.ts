@@ -587,6 +587,49 @@ export function isLocalRelayHostname(hostname: string): boolean {
 	return LOCAL_HOSTNAMES[hostname] === true;
 }
 
+/**
+ * Numeric-address and localhost-name classification shared by collab relay
+ * validation and the proxy bypass in pi-ai: IPv4/IPv6 loopback (127/8, ::1),
+ * unspecified (0/8, ::), RFC1918 private (10/8, 172.16/12, 192.168/16),
+ * link-local (169.254/16, fe80::/10) and unique-local (fc00::/7) literals,
+ * plus `localhost` and `*.localhost` names. One matcher owns these ranges:
+ * the same connection may pass through both validation layers, and drift
+ * between parallel tables is a bug even when each copy is internally correct.
+ */
+export function isPrivateNetworkHost(host: string): boolean {
+	const lowerHost = host.toLowerCase();
+	if (lowerHost === "localhost" || lowerHost.endsWith(".localhost")) return true;
+	const ip = lowerHost.replace(/^\[|\]$/g, "");
+	const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(ip);
+	if (v4) {
+		const a = Number(v4[1]);
+		const b = Number(v4[2]);
+		if (a === 127 || a === 10 || a === 0) return true;
+		if (a === 169 && b === 254) return true;
+		if (a === 192 && b === 168) return true;
+		if (a === 172 && b >= 16 && b <= 31) return true;
+		return false;
+	}
+	if (ip === "::1" || ip === "::") return true;
+	if (/^fe[89ab][0-9a-f]:/.test(ip)) return true;
+	if (/^f[cd][0-9a-f]{2}:/.test(ip)) return true;
+	return false;
+}
+
+/**
+ * Private-network literals a self-hosted relay may listen on. Collab payloads
+ * are end-to-end encrypted and the relay is blind to content, so plain ws://
+ * inside a private segment does not expose session data; requiring wss://
+ * there would force self-signed certificate plumbing onto every LAN install.
+ * Deliberately NOT used for browser-page URLs: the page that receives the room
+ * key in its fragment needs a secure context, which non-loopback http:// is not.
+ */
+export function isPrivateRelayHostname(hostname: string): boolean {
+	return isPrivateNetworkHost(hostname);
+}
+
+
+
 /** Unpadded base64url through btoa, so browsers and Bun share one codec. */
 export function encodeBase64Url(bytes: Uint8Array): string {
 	let binary = "";
@@ -638,8 +681,8 @@ export function normalizeRelayOrigin(relayUrl: string): { origin: string } | { e
 		default:
 			return { error: `Unsupported relay URL scheme: ${url.protocol}` };
 	}
-	if (scheme === "ws:" && !isLocalRelayHostname(url.hostname)) {
-		return { error: "relay link must be wss:// (plain ws:// is only allowed for localhost)" };
+	if (scheme === "ws:" && !isLocalRelayHostname(url.hostname) && !isPrivateRelayHostname(url.hostname)) {
+		return { error: "relay link must be wss:// (plain ws:// is only allowed for localhost/private networks)" };
 	}
 	const port = url.port ? `:${url.port}` : "";
 	return { origin: `${scheme}//${url.hostname}${port}` };
