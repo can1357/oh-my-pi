@@ -214,6 +214,9 @@ pub(crate) struct Host {
 	async_out:             Option<AsyncStreams>,
 	/// Stdin as an async [`Source`], opened by the first [`Host::read_stdin`].
 	stdin_source:          Option<Source>,
+	/// One invocation-local action at a filesystem race boundary.
+	#[cfg(all(test, unix, feature = "util.rm"))]
+	test_hook: Option<(PathBuf, Box<dyn FnOnce() + Send + Sync>)>,
 }
 
 /// The two [`AsyncOut`]s of an async utility; one buffer when stdout and
@@ -2758,6 +2761,8 @@ fn build_host(invocation: Opened, spec: Spec) -> Result<Host, i32> {
 		source_snapshot,
 		async_out,
 		stdin_source: None,
+		#[cfg(all(test, unix, feature = "util.rm"))]
+		test_hook: None,
 	})
 }
 
@@ -3273,6 +3278,8 @@ mod testing {
 				source_snapshot:       None,
 				async_out,
 				stdin_source:          None,
+				#[cfg(all(unix, feature = "util.rm"))]
+				test_hook: None,
 			};
 			(host, capture)
 		}
@@ -3304,6 +3311,26 @@ mod testing {
 			self.stdin.fd = super::pollable_fd(&file);
 			self.stdin.file = file;
 			self.stdin_source = None;
+		}
+
+		/// Replaces the filesystem for a provider-backed utility test.
+		#[cfg(all(unix, feature = "util.rm"))]
+		pub(crate) fn set_test_filesystem(&mut self, filesystem: omp_vfs::BlockingFs) {
+			self.paths.filesystem = filesystem;
+		}
+
+		/// Runs `hook` once when this invocation reaches `path`.
+		#[cfg(all(unix, feature = "util.rm"))]
+		pub(crate) fn hook_at(&mut self, path: impl Into<PathBuf>, hook: impl FnOnce() + Send + Sync + 'static) {
+			assert!(self.test_hook.is_none(), "a filesystem hook is already installed");
+			self.test_hook = Some((path.into(), Box::new(hook)));
+		}
+
+		#[cfg(all(unix, feature = "util.rm"))]
+		pub(crate) fn run_hook(&mut self, path: &std::path::Path) {
+			if let Some((_, hook)) = self.test_hook.take_if(|(at, _)| at == path) {
+				hook();
+			}
 		}
 
 		/// Sets an exported variable on a test host.

@@ -19,6 +19,7 @@
 - Fixed a regression in 19.4.8 where X11 background clicks could land at the user's pointer instead of in the target window after an input device was re-registered ([#22379](https://github.com/can1357/oh-my-pi/pull/22379) by [@will-bogusz](https://github.com/will-bogusz)).
 - Fixed incorrect Latin-1 glyphs in snapcompact frames rendered with Menlo on macOS and similar fonts ([#22390](https://github.com/can1357/oh-my-pi/pull/22390) by [@will-bogusz](https://github.com/will-bogusz)).
 - Fixed Windows WPF scrolling with both `dx` and `dy`: when one axis is at its limit and the other has no scrollable container at the target, background scrolling now reports `BackgroundUnavailable` instead of `InputFailed`, allowing the default takeover fallback to retry with a real wheel event ([#22377](https://github.com/can1357/oh-my-pi/pull/22377) by [@will-bogusz](https://github.com/will-bogusz)).
+- Fixed built-in `rm -f` silently ignoring errors other than nonexistent names, such as `Permission denied`, and `rm` without `-f` reporting every failed lookup as `No such file or directory`. `rm -r` no longer empties a directory swapped in while it runs ([#22560](https://github.com/can1357/oh-my-pi/pull/22560) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.4.11] - 2026-12-10
 
