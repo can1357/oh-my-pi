@@ -109,6 +109,7 @@ import { SKILL_PROMPT_MESSAGE_TYPE, usageContextTokens } from "../session/messag
 import type { CompletionJournal } from "../session/model-usage-journal";
 import { canArmPrewalkHandoff } from "../session/prewalk";
 import { hasConversationalHistory, SessionManager } from "../session/session-manager";
+import { EMPTY_SKILL_VISIBILITY, type SkillVisibilitySnapshot } from "../session/session-tools";
 import { remapMovePath } from "../session/move-control";
 import type { SessionStorage } from "../session/session-storage";
 import { truncateTail } from "../tools/streaming-output";
@@ -5166,6 +5167,7 @@ interface WarmReviveCapture {
 	 * fresh manager the reviver opens from disk.
 	 */
 	pendingCacheCandidate: string | undefined;
+	skillVisibility?: SkillVisibilitySnapshot;
 }
 
 /** Keeps `capture.pendingCacheCandidate` current with `session`'s manager stash until it is disposed. */
@@ -5177,6 +5179,12 @@ function trackSubagentPendingCandidate(session: AgentSession, capture: WarmReviv
 		// (a deliberate drop of persisted affinity) cannot resurrect it.
 		capture.pendingCacheCandidate =
 			manager.getHeader()?.taskPromptCacheKey === undefined ? manager.getTaskSiblingCandidate() : undefined;
+	});
+}
+
+function trackSubagentSkillVisibility(session: AgentSession, capture: WarmReviveCapture): void {
+	session.addDisposer(() => {
+		capture.skillVisibility = session.snapshotSkillVisibility();
 	});
 }
 
@@ -5335,6 +5343,7 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 				);
 				({ session: revived } = await createAgentSession({
 					...options,
+					initialSkillVisibility: capture.skillVisibility ?? EMPTY_SKILL_VISIBILITY,
 					...(sessionLocalModel
 						? {
 								model: undefined,
@@ -5363,6 +5372,7 @@ function createWarmSubagentReviver(capture: WarmReviveCapture): AgentReviver {
 			trackSubagentSettings(revived, capture);
 			trackSubagentPendingCandidate(revived, capture);
 			trackSubagentIrcRoster(revived, capture.spec.prompt);
+			trackSubagentSkillVisibility(revived, capture);
 			const withoutParentOwnedTools = (toolNames: string[]): string[] =>
 				capture.keepTodo ? toolNames : toolNames.filter(name => name !== "todo");
 			// Strip what the spawn stripped, before extensions start: the rebuilt session enables its defaults again.
@@ -6277,6 +6287,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 				trackSubagentSettings(session, reviveCapture);
 				trackSubagentPendingCandidate(session, reviveCapture);
 				trackSubagentIrcRoster(session, sessionSpec.prompt);
+				trackSubagentSkillVisibility(session, reviveCapture);
 				reviveSession = createWarmSubagentReviver(reviveCapture);
 			}
 
