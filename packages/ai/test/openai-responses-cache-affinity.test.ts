@@ -338,12 +338,25 @@ describe("openai-responses cache affinity", () => {
 		expect(side.headers.get("thread-id")).toBe("side");
 	});
 
-	it("keeps a side request on its own route when it uses a different cache key or disables caching", async () => {
-		const side = { sessionId: "side", parentSessionId: "main", promptCacheKey: "other" };
-		for (const options of [side, { ...side, promptCacheKey: "main", cacheRetention: "none" as const }]) {
-			const { headers } = await capture(options);
-			expect(headers.get("session-id")).toBe("side");
-		}
+	it("routes a fork by its parent even when both requests use an explicit cache key", async () => {
+		const promptCacheKey = "shared-prefix";
+		const main = await capture({ sessionId: "main", promptCacheKey });
+		const side = await capture({ sessionId: "side", parentSessionId: "main", promptCacheKey }, { via: "simple" });
+		expect(side.body.prompt_cache_key).toBe(promptCacheKey);
+		expect(side.headers.get("session-id")).toBe(main.headers.get("session-id"));
+		expect(side.headers.get("thread-id")).toBe("side");
+		expect(side.headers.get("x-client-request-id")).toBe("side");
+	});
+
+	it("keeps a fork on its own route when caching is disabled", async () => {
+		const { headers, body } = await capture({
+			sessionId: "side",
+			parentSessionId: "main",
+			promptCacheKey: "main",
+			cacheRetention: "none",
+		});
+		expect(headers.get("session-id")).toBe("side");
+		expect(body).not.toHaveProperty("prompt_cache_key");
 	});
 
 	it("forwards textVerbosity through streamSimple to the text config", async () => {

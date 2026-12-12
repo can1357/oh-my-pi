@@ -221,7 +221,7 @@ export interface OpenAIRequestSetupOptions {
 	};
 	sessionId?: string;
 	promptCacheSessionId?: string;
-	/** Parent conversation of a side request; routes OpenCode's `x-opencode-session` (see `applyInferenceHeaders`). */
+	/** Parent conversation for side-request routing (see `applyInferenceHeaders`). */
 	parentSessionId?: string;
 	/**
 	 * Explicit prompt-cache identity only, never the sessionId fallback:
@@ -388,8 +388,8 @@ export function resolveOpenAIRequestSetup(
 		query = { "api-version": options.azureChatCompletions.apiVersion };
 	}
 
-	// Only a Responses fork sharing its parent's cache key routes by the parent.
-	// The socket pool and append-only state stay scoped to the fork's own session.
+	// A Responses fork can share an explicit cache key unrelated to either session id.
+	// Route by the parent while keeping the socket and continuation state on the fork.
 	// On Go lanes opted into KDL `shared-prompt-cache`, `x-opencode-session`
 	// carries the explicit shared cache key instead (see
 	// resolveOpenCodeGoCacheAffinity).
@@ -399,10 +399,8 @@ export function resolveOpenAIRequestSetup(
 		providerType: model.providerType,
 		protocol: "openai",
 		sessionId,
-		responsesSessionId:
-			model.api === "openai-responses" &&
-			options.promptCacheSessionId !== undefined &&
-			options.promptCacheSessionId === normalizeOpenAIPromptCacheKey(options.parentSessionId)
+		affinitySessionId:
+			model.api === "openai-responses" && options.promptCacheSessionId !== undefined
 				? options.parentSessionId
 				: undefined,
 		cacheAffinity: resolveOpenCodeGoCacheAffinity(model, options.promptCacheAffinityKey),
