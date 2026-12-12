@@ -37,6 +37,33 @@ it.each([
 	expect(parseCollabLink(link)).toEqual(parsed(relay));
 });
 
+it.each([
+	["ws://10.0.0.5:7466"],
+	["ws://172.16.0.1:7466"],
+	["ws://172.31.255.1:7466"],
+	["ws://192.168.1.1:7466"],
+	["ws://169.254.1.1:7466"],
+	["ws://127.10.0.1:7466"],
+	["ws://[fd00::1]:7466"],
+	["ws://[fe80::1]:7466"],
+	["ws://[::1]:7466"],
+])("accepts private-network ws relay %s", relay => {
+	const roomId = generateRoomId();
+	const link = formatCollabLink(relay, roomId, KEY);
+	expect(parseCollabLink(link)).toEqual(parsed(relay, roomId));
+});
+
+it.each([
+	["ws://8.8.8.8:7466"],
+	["ws://172.15.0.1:7466"],
+	["ws://172.32.0.1:7466"],
+	["ws://192.167.0.1:7466"],
+	["ws://203.0.113.1:7466"],
+	["ws://[2001:db8::1]:7466"],
+])("rejects public-network ws relay %s", relay => {
+	expect(() => formatCollabLink(relay, generateRoomId(), KEY)).toThrow(/wss:\/\//);
+});
+
 it("rejects insecure remote relays, bad key lengths, and invalid wrapper fragments", () => {
 	expect(parseCollabLink(`ws://${CUSTOM}/r/${LEGACY}`)).toHaveProperty("error");
 	for (const length of [16, 40]) {
