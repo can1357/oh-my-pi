@@ -3,6 +3,7 @@ import type { FetchImpl } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { searchZai, ZaiProvider } from "@oh-my-pi/pi-coding-agent/web/search/providers/zai";
 import { createInMemoryAuthStorage } from "../../helpers/agent-session-setup";
+import { withEnv } from "../../helpers/Ucodingagen4";
 
 const authStorage = createInMemoryAuthStorage();
 authStorage.keys.setRuntime("zai", "zai-test-key");
@@ -14,6 +15,7 @@ afterAll(() => {
 });
 
 interface CapturedRequest {
+	url: string;
 	headers: Headers;
 	body: { id?: number; method?: string; params?: { arguments?: { query?: unknown } } };
 }
@@ -21,8 +23,12 @@ interface CapturedRequest {
 /** A Streamable HTTP MCP server that answers `tools/call` with `content`, recording requests. */
 function mcpServer(content: unknown[]) {
 	const requests: CapturedRequest[] = [];
-	const fetch: FetchImpl = async (_input, init) => {
-		const request: CapturedRequest = { headers: new Headers(init?.headers), body: JSON.parse(String(init?.body)) };
+	const fetch: FetchImpl = async (input, init) => {
+		const request: CapturedRequest = {
+			url: String(input),
+			headers: new Headers(init?.headers),
+			body: JSON.parse(String(init?.body)),
+		};
 		requests.push(request);
 		const { method, id } = request.body;
 		if (method === "initialize") {
@@ -90,5 +96,29 @@ describe("Z.AI web search provider", () => {
 		expect(toolCall?.body.params?.arguments?.query).toBe(
 			'pytest "fixture scope" site:docs.pytest.org -inurl:changelog filetype:html',
 		);
+	});
+
+	it("sends every MCP request to ZAI_SEARCH_BASE_URL when it is set", async () => {
+		const { fetch, requests } = mcpServer([{ type: "text", text: JSON.stringify({ search_result: [] }) }]);
+		await withEnv({ ZAI_SEARCH_BASE_URL: "  https://gateway.example/zai/mcp  " }, () =>
+			searchZai({ query: "gateway", authStorage, fetch }),
+		);
+		expect(requests.map(request => request.url)).toEqual([
+			"https://gateway.example/zai/mcp",
+			"https://gateway.example/zai/mcp",
+			"https://gateway.example/zai/mcp",
+		]);
+	});
+
+	it("uses Z.AI's endpoint when ZAI_SEARCH_BASE_URL is unset or blank", async () => {
+		for (const value of [undefined, "   "]) {
+			const { fetch, requests } = mcpServer([{ type: "text", text: JSON.stringify({ search_result: [] }) }]);
+			await withEnv({ ZAI_SEARCH_BASE_URL: value }, () => searchZai({ query: "default", authStorage, fetch }));
+			expect(requests.map(request => request.url)).toEqual([
+				"https://api.z.ai/api/mcp/web_search_prime/mcp",
+				"https://api.z.ai/api/mcp/web_search_prime/mcp",
+				"https://api.z.ai/api/mcp/web_search_prime/mcp",
+			]);
+		}
 	});
 });

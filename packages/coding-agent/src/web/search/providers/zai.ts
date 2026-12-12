@@ -5,7 +5,7 @@
  * the unified SearchResponse shape used by the web search tool.
  */
 import { type ApiKey, type AuthStorage, type FetchImpl, getEnvApiKey, withAuth } from "@oh-my-pi/pi-ai";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { $env, isRecord } from "@oh-my-pi/pi-utils";
 import type { SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
 import { formatQuery, parseSearchQuery, type QuerySyntax } from "../query";
@@ -142,7 +142,9 @@ async function postZaiMcp(
 		body.id = crypto.randomUUID();
 	}
 
-	const response = await fetchImpl(ZAI_MCP_URL, {
+	// `ZAI_SEARCH_BASE_URL` routes the call elsewhere, e.g. through a gateway
+	// that holds the real key. Read per request so a changed env applies.
+	const response = await fetchImpl($env.ZAI_SEARCH_BASE_URL?.trim() || ZAI_MCP_URL, {
 		method: "POST",
 		headers,
 		body: JSON.stringify(body),

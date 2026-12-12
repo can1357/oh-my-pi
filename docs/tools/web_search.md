@@ -194,7 +194,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
       - Output may include `answer`, `sources`, `citations`, `usage`, `model`, `requestId`, `authMode: "api_key" | "oauth"`.
    - **Z.AI** — `packages/coding-agent/src/web/search/providers/zai.ts`
       - Availability: env or `agent.db` credential for `zai`.
-      - Querying: JSON-RPC `tools/call` against `https://api.z.ai/api/mcp/web_search_prime/mcp` for remote MCP tool `web_search_prime`.
+      - Querying: JSON-RPC `tools/call` against `ZAI_SEARCH_BASE_URL` (full MCP endpoint URL, e.g. a gateway that holds the key) or, by default, `https://api.z.ai/api/mcp/web_search_prime/mcp` for remote MCP tool `web_search_prime`.
       - Fallback chain inside the provider: tries `{query,count}`, then `{search_query,count}`, then `{search_query, search_engine:"search-prime", count}` when earlier attempts fail with argument-shape errors.
       - `limit` and `num_search_results` are collapsed together before dispatch.
       - Output may include parsed free-text `answer`, `sources`, `requestId`.

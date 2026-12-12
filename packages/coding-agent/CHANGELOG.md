@@ -6,6 +6,7 @@
 
 - Choose `/effort persistent` or `--thinking persistent` on supported Codex models such as GPT-6.3 Astra for long-running work with a renewable task deadline.
 - Read a file or directory at a Git revision with `git://show/<rev>:<path>`, without checking it out.
+- Route Z.AI web search through your own endpoint, such as a gateway that holds the Z.AI key, by setting `ZAI_SEARCH_BASE_URL` to its MCP URL.
 
 ### Changed
 
