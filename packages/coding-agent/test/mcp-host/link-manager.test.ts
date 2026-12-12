@@ -369,13 +369,14 @@ describe("MCPManager on a scripted host", () => {
 
 			// `/mcp reauth` in another terminal binds the login to the server URL.
 			await loginProcess.credentials.reload();
-			await loginProcess.credentials.set(oauthFlow.mcpOAuthCredentialId(URL), {
+			const login: oauthFlow.MCPStoredOAuthCredential = {
 				type: "oauth",
 				access: "access-1",
 				refresh: "refresh-1",
 				expires: Date.now() + 3_600_000,
 				tokenUrl: "https://auth.example.test/token",
-			});
+			};
+			await loginProcess.credentials.set(oauthFlow.mcpOAuthCredentialId(URL), login);
 			expect(await manager.reconnectServer(SERVER)).not.toBeNull();
 			const second = host.tunnel;
 			expect(authorization(second)).toBe("Bearer access-1");

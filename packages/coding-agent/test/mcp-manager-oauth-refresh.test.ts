@@ -204,18 +204,13 @@ describe("MCPManager credential pool freshness", () => {
 
 	it("sends it from every resolution running alongside the one that reloads the pool", async () => {
 		await withPeerProcess(async (manager, session, peer) => {
-			await session.credentials.set("example-provider", [
-				{ type: "api_key", key: "key-1" },
-				{ type: "api_key", key: "key-2" },
-			]);
 			await peer.credentials.set(oauthFlow.mcpOAuthCredentialId(URL_), { ...FRESH, expires: Date.now() + 3_600_000 });
-			// A provider with two accounts is where a reload yields; hold it there until the other resolution had
-			// every chance to finish.
+			// Hold the session's reload until the other resolution had every chance to finish.
 			const gate = Promise.withResolvers<void>();
-			const prune = session.credentials.pruneDuplicates.bind(session.credentials);
-			vi.spyOn(session.credentials, "pruneDuplicates").mockImplementation(async (provider, entries) => {
+			const reload = session.credentials.reload.bind(session.credentials);
+			vi.spyOn(session.credentials, "reload").mockImplementation(async () => {
 				await gate.promise;
-				return prune(provider, entries);
+				await reload();
 			});
 
 			const resolutions = Promise.all([
