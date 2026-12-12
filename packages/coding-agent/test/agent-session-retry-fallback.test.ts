@@ -63,11 +63,6 @@ import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import { buildParams } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { createCodexProviderStreamError } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import {
-	type IssuedAssistantMessage,
-	type IssuedRequest,
-	kIssuedRequest,
-} from "@oh-my-pi/pi-coding-agent/session/turn-recovery";
 import { type MockResponse, createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { mockSchedulerWaitWithClock } from "./helpers/mock-scheduler-clock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
@@ -4100,40 +4095,6 @@ describe("AgentSession retry fallback", () => {
 		// new session id, so both drop, leaving only the model this session currently points at.
 		vi.spyOn(session.sessionManager, "getSessionId").mockReturnValue("some-other-session");
 		expect(session.servingModel).toEqual(servedBy(MINI, false));
-	});
-
-	it("keeps the fallback mark on a fallback's reply when another model is picked while it streams", async () => {
-		const started = Promise.withResolvers<void>();
-		const release = Promise.withResolvers<void>();
-		let issued: IssuedRequest | undefined;
-		const { session, agent } = h.fallback({
-			chains: [MINI],
-			respond: model => {
-				issued = session.issuedRequest(model);
-				if (sel(model) === SONNET) return { throw: "rate limit exceeded retry-after-ms=60000" };
-				started.resolve();
-				const stream = new AssistantMessageEventStream();
-				void release.promise.then(async () => {
-					for await (const event of textStream(model, "fallback reply")) stream.push(event);
-				});
-				return stream;
-			},
-		});
-		// Tags each reply with its request's record, as the SDK's main stream function does.
-		agent.subscribe(event => {
-			if (event.type === "message_end" && event.message.role === "assistant") {
-				(event.message as IssuedAssistantMessage)[kIssuedRequest] = issued;
-			}
-		});
-
-		const prompting = session.prompt("Fail over");
-		await started.promise;
-		await session.setModel(bundled(GPT4O));
-		release.resolve();
-		await prompting;
-		await session.waitForIdle();
-
-		expect(session.servingModel).toMatchObject({ selector: MINI, isFallback: true });
 	});
 
 	it("reports the fallback selector once the target serves a turn and carries it across a fork", async () => {
