@@ -4,6 +4,7 @@
 
 ### Added
 
+- Sign in to bf16.ai with `/login bf16` and choose from its models in the model picker ([#22418](https://github.com/can1357/oh-my-pi/pull/22418) by [@FiendSaws](https://github.com/FiendSaws)).
 - Choose `/effort persistent` or `--thinking persistent` on supported Codex models such as GPT-6.3 Astra for long-running work with a renewable task deadline.
 - Read a file or directory at a Git revision with `git://show/<rev>:<path>`, without checking it out.
 

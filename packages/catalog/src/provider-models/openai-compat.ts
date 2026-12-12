@@ -447,16 +447,20 @@ function mapWithFeatureListMetadata<TApi extends Api>(
 
 /**
  * Rates from an OpenRouter-shaped `pricing` object (USD per token unless the row declares
- * its unit). Missing or non-positive legs (`-1` = router-priced) map to 0 for later fill.
+ * its unit). Missing or invalid legs (`-1` = router-priced) keep the fallback.
  */
-export function perTokenPricingCost(pricing: unknown): TokenCost {
-	if (isRecord(pricing) && pricing.unit === "per_million_tokens") return perMillionPricingCost(pricing);
+export function perTokenPricingCost(pricing: unknown, fallback?: TokenCost): TokenCost {
+	if (isRecord(pricing) && pricing.unit === "per_million_tokens") {
+		return perMillionPricingCost(pricing, fallback, fallback ? toNonNegativeRate : toPositiveNumber);
+	}
 	const rates = isRecord(pricing) && (pricing.unit === undefined || pricing.unit === "per_token") ? pricing : {};
+	const perToken = (value: unknown, fallbackRate: number | undefined) =>
+		toNonNegativeRate(value, fallbackRate, 1_000_000);
 	return {
-		input: toPositiveNumber(rates.prompt, 0) * 1_000_000,
-		output: toPositiveNumber(rates.completion, 0) * 1_000_000,
-		cacheRead: toPositiveNumber(rates.input_cache_read ?? rates.input_cache_reads, 0) * 1_000_000,
-		cacheWrite: toPositiveNumber(rates.input_cache_write ?? rates.input_cache_writes, 0) * 1_000_000,
+		input: perToken(rates.prompt, fallback?.input),
+		output: perToken(rates.completion, fallback?.output),
+		cacheRead: perToken(rates.input_cache_read ?? rates.input_cache_reads, fallback?.cacheRead),
+		cacheWrite: perToken(rates.input_cache_write ?? rates.input_cache_writes, fallback?.cacheWrite),
 	};
 }
 
@@ -464,22 +468,23 @@ export function perTokenPricingCost(pricing: unknown): TokenCost {
 function perMillionPricingCost(
 	pricing: unknown,
 	fallback: TokenCost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+	readRate: (value: unknown, fallbackRate: number) => number = toPositiveNumber,
 ): TokenCost {
 	if (!isRecord(pricing) || pricing.unit !== "per_million_tokens") return fallback;
 	const perThousand = (value: unknown, fallbackRate: number): number => {
-		const rate = toPositiveNumber(value, 0);
-		return rate > 0 ? rate * 1_000 : fallbackRate;
+		const rate = readRate(value, Number.NaN) * 1_000;
+		return Number.isFinite(rate) ? rate : fallbackRate;
 	};
 	return {
-		input: toPositiveNumber(pricing.prompt, fallback.input),
-		output: toPositiveNumber(pricing.completion, fallback.output),
+		input: readRate(pricing.prompt, fallback.input),
+		output: readRate(pricing.completion, fallback.output),
 		cacheRead: perThousand(
 			pricing.cacheReadInputPer1kTokens,
-			toPositiveNumber(pricing.input_cache_read ?? pricing.input_cache_reads, fallback.cacheRead),
+			readRate(pricing.input_cache_read ?? pricing.input_cache_reads, fallback.cacheRead),
 		),
 		cacheWrite: perThousand(
 			pricing.cacheWriteInputPer1kTokens,
-			toPositiveNumber(pricing.input_cache_write ?? pricing.input_cache_writes, fallback.cacheWrite),
+			readRate(pricing.input_cache_write ?? pricing.input_cache_writes, fallback.cacheWrite),
 		),
 	};
 }
@@ -5518,10 +5523,10 @@ export function commandCodeModelManagerOptions(config?: ProviderConfig): ModelMa
 	};
 }
 
-/** Zero is a legitimate rate (free tiers, `cache_create: 0`); only missing or negative legs become 0. */
-function toNonNegativeRate(value: unknown): number {
-	const parsed = toNumber(value);
-	return parsed !== undefined && parsed >= 0 ? parsed : 0;
+/** Zero is a legitimate rate (free tiers, `cache_create: 0`). */
+function toNonNegativeRate(value: unknown, fallback = 0, multiplier = 1): number {
+	const rate = (toNumber(value) ?? Number.NaN) * multiplier;
+	return Number.isFinite(rate) && rate >= 0 ? rate : fallback;
 }
 
 /** Charm Hyper's public, authoritative gateway catalog; rows carry their own capabilities and per-million tariff. */
@@ -5677,6 +5682,61 @@ export function verdaModelManagerOptions(config?: SimpleProviderConfig): ModelMa
 		dynamicModelsAuthoritative: true,
 		requireApiKey: true,
 		mapModel: mapWithBundledReference,
+	});
+}
+
+const BF16_SEED_BY_ID = new Map(seedModels<"openai-completions">("bf16").map(model => [model.id, model] as const));
+
+/** BF16 rows carry context/output limits, modalities, reasoning support, and per-1M pricing in `bf16.pricing_usd_per_1m` (with per-token `pricing` fallback). */
+function mapBf16Model(
+	entry: OpenAICompatibleModelRecord,
+	defaults: ModelSpec<"openai-completions">,
+	reference: ModelSpec<"openai-completions"> | undefined,
+): ModelSpec<"openai-completions"> {
+	const model = mapWithBundledReference(entry, defaults, reference ?? BF16_SEED_BY_ID.get(defaults.id));
+	const bf16Meta = isRecord(entry.bf16) ? entry.bf16 : undefined;
+	const perMillion = bf16Meta && isRecord(bf16Meta.pricing_usd_per_1m) ? bf16Meta.pricing_usd_per_1m : undefined;
+	const fallbackCost = perTokenPricingCost(entry.pricing, model.cost);
+	const input: ModelSpec<"openai-completions">["input"] = Array.isArray(entry.input_modalities)
+		? toInputCapabilities(entry.input_modalities)
+		: typeof entry.supports_vision === "boolean"
+			? entry.supports_vision
+				? ["text", "image"]
+				: ["text"]
+			: model.input;
+	return {
+		...model,
+		name: toModelName(entry.name, model.name),
+		reasoning: toBoolean(entry.supports_reasoning) ?? model.reasoning,
+		thinking: entry.supports_reasoning === false ? undefined : model.thinking,
+		input,
+		cost: {
+			input: toNonNegativeRate(perMillion?.input, fallbackCost.input),
+			output: toNonNegativeRate(perMillion?.output, fallbackCost.output),
+			cacheRead: toNonNegativeRate(perMillion?.cached_input, fallbackCost.cacheRead),
+			cacheWrite: 0,
+		},
+		contextWindow: toPositiveNumber(entry.context_window ?? entry.context_length, model.contextWindow),
+		maxTokens: toPositiveNumber(entry.max_output_tokens ?? entry.max_tokens, model.maxTokens),
+	};
+}
+
+/** BF16: live `/v1/models` carries pricing, modalities, and limits for all models and smart routers. */
+export function bf16ModelManagerOptions(config?: SimpleProviderConfig): ModelManagerOptions<"openai-completions"> {
+	const defaultBaseUrl = getDefaultModelDiscoveryBaseUrl("bf16")!;
+	return createOpenAICompatibleModelManagerOptions({
+		api: "openai-completions",
+		providerId: "bf16",
+		defaultBaseUrl,
+		config,
+		requireApiKey: true,
+		dynamicModelsAuthoritative: true,
+		dynamicReasoningAuthoritative: true,
+		dynamicInputAuthoritative: true,
+		dynamicCostAuthoritative: true,
+		cacheProviderId: resolveModelCacheProviderId("bf16", { apiKey: config?.apiKey, baseUrl: config?.baseUrl }),
+		mapModel: mapBf16Model,
+		staticModels: seedModels<"openai-completions">("bf16"),
 	});
 }
 

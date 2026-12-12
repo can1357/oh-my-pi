@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added bf16.ai API-key authentication via `BF16_API_KEY` or an interactive login that verifies the key before saving it ([#22418](https://github.com/can1357/oh-my-pi/pull/22418) by [@FiendSaws](https://github.com/FiendSaws)).
 - Codex requests and the OpenAI-compatible gateway now accept `persistent` reasoning on supported models such as GPT-6.3 Astra.
 
 ### Changed
