@@ -96,6 +96,8 @@ export interface StoredAuthCredential {
 	provider: string;
 	credential: AuthCredential;
 	disabledCause: string | null;
+	/** Authoritative host identity key when supplied by a remote broker snapshot. */
+	identityKey?: string | null;
 }
 
 /** One persisted rate-limit block: credential row id + provider-type key + optional scope. */

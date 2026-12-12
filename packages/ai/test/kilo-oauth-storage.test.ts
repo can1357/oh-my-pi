@@ -1,6 +1,8 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it, vi } from "bun:test";
-import { type OAuthCredential, REMOTE_REFRESH_SENTINEL } from "@oh-my-pi/pi-ai/auth-storage";
+import { type AuthBrokerClient, RemoteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-broker";
+import { AuthStorage, type OAuthCredential, REMOTE_REFRESH_SENTINEL } from "@oh-my-pi/pi-ai/auth-storage";
+import { redactCredentialForWire } from "../src/auth/pool";
 import { encodeTestJwt as jwt } from "./helpers/jwt";
 import { diskAuthFixture, oauthCredential } from "./helpers/uai1";
 
@@ -93,6 +95,48 @@ describe("kilo UTS credential identity", () => {
 			expect.objectContaining({ access: "access-legacy-renewed", refresh: "" }),
 			expect.objectContaining({ access: "access-personal", refresh: "rt-personal" }),
 		]);
+	});
+
+	it("preserves both redacted legacy and Personal UTS rows on broker reload using host identityKey", async () => {
+		const legacyRedacted = redactCredentialForWire(kiloCredential("legacy", { refresh: "", orgId: undefined }));
+		const personalRedacted = redactCredentialForWire(kiloCredential("personal", { orgId: undefined }));
+		const disableCredential = vi.fn(async () => ({ ok: true }));
+		const now = Date.now();
+		const remote = new RemoteAuthCredentialStore({
+			client: { disableCredential } as unknown as AuthBrokerClient,
+			initialSnapshot: {
+				generation: 1,
+				generatedAt: now,
+				serverNowMs: now,
+				refresher: { enabled: false, intervalMs: 60_000, skewMs: 60_000, nextSweepInMs: 60_000 },
+				credentials: [
+					{
+						id: 10,
+						provider: "kilo",
+						credential: legacyRedacted,
+						identityKey: `account:${SUB}`,
+						rotatesInMs: null,
+					},
+					{
+						id: 11,
+						provider: "kilo",
+						credential: personalRedacted,
+						identityKey: `oauth:account:${SUB}`,
+						rotatesInMs: null,
+					},
+				],
+			},
+			streamSnapshots: false,
+		});
+		const storage = new AuthStorage(remote);
+		try {
+			await storage.credentials.reload();
+			expect(disableCredential).not.toHaveBeenCalled();
+			expect(storage.credentials.list("kilo")).toHaveLength(2);
+		} finally {
+			storage.close();
+			remote.close();
+		}
 	});
 });
 

@@ -43,7 +43,7 @@ export function redactCredentialForWire(credential: AuthCredential): SnapshotCre
 }
 
 /** One stored credential row as cached in memory. */
-export type StoredCredential = { id: number; credential: AuthCredential };
+export type StoredCredential = { id: number; credential: AuthCredential; identityKey?: string | null };
 
 /** {@link CredentialDisabledEvent} for a torn-down row, carrying the account identity it was signed in as. */
 export function credentialDisabledEvent(
@@ -325,7 +325,11 @@ export class CredentialPool implements CredentialsApi {
 		const grouped = new Map<string, StoredCredential[]>();
 		for (const record of records) {
 			const list = grouped.get(record.provider) ?? [];
-			list.push({ id: record.id, credential: record.credential });
+			list.push({
+				id: record.id,
+				credential: record.credential,
+				...(record.identityKey !== undefined ? { identityKey: record.identityKey } : {}),
+			});
 			grouped.set(record.provider, list);
 		}
 
@@ -475,7 +479,10 @@ export class CredentialPool implements CredentialsApi {
 				kept.push(entry);
 				continue;
 			}
-			const identityKey = this.#resolveOAuthDedupeIdentityKey(provider, credential);
+			const identityKey =
+				entry.identityKey !== undefined
+					? entry.identityKey
+					: this.#resolveOAuthDedupeIdentityKey(provider, credential);
 			if (!identityKey) {
 				kept.push(entry);
 				continue;

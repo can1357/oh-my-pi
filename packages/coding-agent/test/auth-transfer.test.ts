@@ -58,3 +58,36 @@ it("rejects a credential with a broker-owned refresh token", () => {
 	expect(() => parseAuthExport(doc)).toThrow(AuthTransferError);
 	expect(() => parseAuthExport(doc)).toThrow(/credentials\[0\] \(anthropic\).*refresh token/);
 });
+
+it("keeps a legacy refresh-less Kilo row when importing a Personal UTS credential for the same account", async () => {
+	using dir = TempDir.createSync("omp-auth-transfer-kilo-");
+	const store = await SqliteAuthCredentialStore.open(dir.join("target.db"));
+	try {
+		const legacyKilo: OAuthCredential = {
+			type: "oauth",
+			access: "legacy-kilo-token",
+			refresh: "",
+			expires: 1_900_000_000_000,
+			email: "dev@example.com",
+			accountId: "user-123",
+		};
+		const utsKilo: OAuthCredential = {
+			type: "oauth",
+			access: "uts-kilo-token",
+			refresh: "rt-uts-kilo",
+			expires: 1_900_000_000_000,
+			email: "dev@example.com",
+			accountId: "user-123",
+			scope: "kilo-gateway:inference kilo-gateway:profile.read",
+		};
+		await store.upsertAuthCredential("kilo", legacyKilo);
+		const doc = parseAuthExport(
+			JSON.stringify({ version: 1, credentials: [{ provider: "kilo", credential: utsKilo }] }),
+		);
+		expect((await importAuthCredentials(store, doc)).imported).toBe(1);
+		const stored = store.listAuthCredentials("kilo").map(row => row.credential);
+		expect(stored).toEqual([legacyKilo, utsKilo]);
+	} finally {
+		store.close();
+	}
+});
