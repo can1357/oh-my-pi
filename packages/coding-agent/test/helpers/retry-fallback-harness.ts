@@ -35,12 +35,20 @@ export function bundled(selector: string): Model<Api> {
 	return model;
 }
 
-/** Isolated settings with compaction off, a 5ms retry base delay, and the given roles assigned. */
+/**
+ * Isolated settings with compaction off, a 5ms retry base delay, a 100ms cap on waits (a longer retry-after
+ * walks the chain instead of parking), and the given roles assigned.
+ */
 export function retrySettings(
 	overrides: Readonly<Record<string, unknown>> = {},
 	roles: Readonly<Record<string, string>> = {},
 ): Settings {
-	const settings = Settings.isolated({ "compaction.enabled": false, "retry.baseDelayMs": 5, ...overrides });
+	const settings = Settings.isolated({
+		"compaction.enabled": false,
+		"retry.baseDelayMs": 5,
+		"retry.maxDelayMs": 100,
+		...overrides,
+	});
 	for (const role in roles) settings.setModelRole(role, roles[role]);
 	return settings;
 }
