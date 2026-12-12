@@ -226,6 +226,26 @@ provider "openai-codex" {
 		}
 	}
 	class "openai" {
+		// residue: a revision range would also verify unmeasured siblings.
+		// verified: Codex billed these readers at the GPT-5.6 patch rate.
+		models "gpt-6.2-astra" "gpt-6.2-sol" "gpt-6.3-astra" {
+			image-tokenization {
+				regime "openai-patch"
+				verified #true
+				multiplier 1.2
+				auto "original"
+				low {
+					max-edge 512
+				}
+				high {
+					max-edge 2048
+					patch-budget 2500
+				}
+				original {
+					max-edge 65535
+				}
+			}
+		}
 		revision ">=5.3 <5.7" {
 			thinking-mode "effort"
 		}
