@@ -9,14 +9,14 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { thinkingColor } from "@oh-my-pi/pi-tui/theme/schema";
 import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
-import type { StatusLineSegmentId } from "../../config/status-line-schema";
+import type { StatusLineSegmentId, UsageAccountLabelMode } from "../../config/status-line-schema";
 import { STATUS_LINE_PRESETS } from "../../modes/view-model/status-line/presets";
 import type { StatusLineSegmentOptions, StatusLineSettings } from "../../modes/view-model/status-line/types";
 import { sanitizeStatusText } from "../../modes/view-model/chrome/shared";
 import { truncateToWidth } from "../../utils/text-width";
 import type { SessionSpend } from "../../session/session-entries";
 import { sessionSpend, spendSinceFork } from "../../session/session-spend";
-import type { StatusFacts } from "./facts";
+import type { StatusAccountQuota, StatusFacts } from "./facts";
 import {
 	billingSummary,
 	clampStart,
@@ -547,10 +547,101 @@ function resetSpan(value: number, unit: "m" | "h"): string {
 	return hours > 0 ? `${Math.floor(value / 24)}d ${hours}h` : `${Math.floor(value / 24)}d`;
 }
 
+function formatStatusAccountLabel(
+	account: StatusAccountQuota,
+	index: number,
+	mode: UsageAccountLabelMode,
+	peers: readonly StatusAccountQuota[],
+): string {
+	if (mode === "index") return `#${index + 1}`;
+	const clean = sanitizeStatusText(account.label);
+	if (mode === "email") return clean || `#${index + 1}`;
+	if (!clean) return `#${index + 1}`;
+	const atIndex = clean.indexOf("@");
+	if (atIndex > 0) {
+		const local = clean.slice(0, atIndex);
+		const hasDuplicateLocal = peers.some(peer => {
+			if (peer === account) return false;
+			const peerClean = sanitizeStatusText(peer.label);
+			const peerAt = peerClean.indexOf("@");
+			return peerAt > 0 && peerClean.slice(0, peerAt) === local;
+		});
+		const short = hasDuplicateLocal ? clean : local;
+		return short.length > 16 ? `${short.slice(0, 15)}…` : short;
+	}
+	return clean.length > 12 ? `${clean.slice(0, 11)}…` : clean;
+}
+
+function appendResetCreditsGroup(
+	input: SegInput,
+	resets: NonNullable<NonNullable<StatusFacts["quota"]>["resetCredits"]>,
+	groups: TspSpan[][],
+): void {
+	let text = `✦ ${resets.bankedCount}`;
+	if (resets.redeemableCount !== resets.bankedCount) text += ` (${resets.redeemableCount} usable)`;
+	if (resets.expiryHours !== undefined) {
+		text += ` ${resets.expiring ? `▲ ${resets.expiring.count} ` : ""}exp ${resetSpan(resets.expiryHours, "h")}`;
+	} else if (resets.expired) text += " expired";
+	if (resets.redeemableCount === 0 && resets.unavailableReason) {
+		const reason = sanitizeStatusText(resets.unavailableReason);
+		if (reason) text += ` ${reason}`;
+	}
+	const color = resets.expiring
+		? resets.expiring.tier === "imminent"
+			? "error"
+			: "warning"
+		: resets.redeemableCount > 0
+			? "success"
+			: "warning";
+	groups.push([span(text, color)]);
+}
+
 function usageSeg(input: SegInput): SegView | null {
 	const quota = input.facts.quota;
-	const resets = input.options.usage?.showResetCredits === false ? undefined : quota?.resetCredits;
+	const usageOpts = input.options.usage;
+	const resets = usageOpts?.showResetCredits === false ? undefined : quota?.resetCredits;
 	const limited = quota?.limitedAccounts;
+	const multiAccounts =
+		usageOpts?.multiAccount === true && quota?.accounts && quota.accounts.length > 1 ? quota.accounts : undefined;
+	if (multiAccounts) {
+		const maxAccounts =
+			typeof usageOpts?.maxAccounts === "number" &&
+			Number.isFinite(usageOpts.maxAccounts) &&
+			usageOpts.maxAccounts >= 0
+				? Math.floor(usageOpts.maxAccounts)
+				: 3;
+		const labelMode = usageOpts?.accountLabel ?? "short";
+		const visible = multiAccounts.slice(0, maxAccounts);
+		const hiddenCount = multiAccounts.length - visible.length;
+		const accountSpans: TspSpan[] = [];
+		for (const [index, account] of visible.entries()) {
+			if (index > 0) accountSpans.push(span(" "));
+			const label = formatStatusAccountLabel(account, index, labelMode, visible);
+			const prefix = account.active ? "*" : "";
+			const labelColor = account.active ? nativeAccent(input, "accent") : "muted";
+			const pct = Math.max(0, Math.min(100, Math.round(account.remainingPercent)));
+			const pctColor = account.exhausted || pct <= 10 ? "error" : pct <= 30 ? "warning" : "success";
+			accountSpans.push(span(`${prefix}${label}:`, labelColor), span(`${pct}%`, pctColor));
+		}
+		if (hiddenCount > 0) {
+			if (accountSpans.length > 0) accountSpans.push(span(" "));
+			accountSpans.push(span(`+${hiddenCount}`, "dim"));
+		}
+		const groups: TspSpan[][] = [accountSpans];
+		if (resets) appendResetCreditsGroup(input, resets, groups);
+		const spans: TspSpan[] = [];
+		const pieces: LookPiece[] = [{ icon: "time" }];
+		for (const group of groups) {
+			if (spans.length > 0) {
+				spans.push(span(glyph(input, "sep.dot"), "dim"));
+				pieces.push({ icon: "sep.dot", space: "none" });
+			}
+			spans.push(...group);
+			for (const part of group)
+				pieces.push({ t: part.t, s: part.s === "accent" ? lookAccent(input, "accent") : part.s });
+		}
+		return view(input, spans, pieces, "time");
+	}
 	if (!quota || (!quota.fiveHour && !quota.daily && !quota.sevenDay && !quota.monthly && !limited && !resets)) {
 		return null;
 	}
@@ -583,25 +674,7 @@ function usageSeg(input: SegInput): SegView | null {
 		if (limited.resetMinutes !== undefined) spans.push(span(` (${resetSpan(limited.resetMinutes, "m")})`, "muted"));
 		groups.push(spans);
 	}
-	if (resets) {
-		let text = `✦ ${resets.bankedCount}`;
-		if (resets.redeemableCount !== resets.bankedCount) text += ` (${resets.redeemableCount} usable)`;
-		if (resets.expiryHours !== undefined) {
-			text += ` ${resets.expiring ? `▲ ${resets.expiring.count} ` : ""}exp ${resetSpan(resets.expiryHours, "h")}`;
-		} else if (resets.expired) text += " expired";
-		if (resets.redeemableCount === 0 && resets.unavailableReason) {
-			const reason = sanitizeStatusText(resets.unavailableReason);
-			if (reason) text += ` ${reason}`;
-		}
-		const color = resets.expiring
-			? resets.expiring.tier === "imminent"
-				? "error"
-				: "warning"
-			: resets.redeemableCount > 0
-				? "success"
-				: "warning";
-		groups.push([span(text, color)]);
-	}
+	if (resets) appendResetCreditsGroup(input, resets, groups);
 	const spans: TspSpan[] = [];
 	const pieces: LookPiece[] = [{ icon: "time" }];
 	for (const group of groups) {

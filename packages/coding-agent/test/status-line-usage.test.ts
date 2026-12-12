@@ -546,6 +546,77 @@ describe("usage status-line segment", () => {
 			for (const part of ["spark", "5h", "42%"]) expect(sparkContent).toContain(part);
 		});
 	});
+
+	it("preserves single-account output by default and renders compact multi-account entries when enabled", () => {
+		const reports = [
+			{
+				provider: "anthropic",
+				metadata: { email: "alice@example.com", accountId: "acct-a" },
+				limits: [lim("5h", 0.18, { provider: "anthropic" })],
+			},
+			{
+				provider: "anthropic",
+				metadata: { email: "bob@example.com", accountId: "acct-b" },
+				limits: [lim("5h", 0.55, { provider: "anthropic" })],
+			},
+			{
+				provider: "anthropic",
+				metadata: { email: "carol@example.com", accountId: "acct-c" },
+				limits: [lim("5h", 0.92, { provider: "anthropic" })],
+			},
+			{
+				provider: "anthropic",
+				metadata: { email: "dave@example.com", accountId: "acct-d" },
+				limits: [lim("5h", 0.1, { provider: "anthropic" })],
+			},
+		];
+		const quota = quotaFromReports(
+			reports,
+			{ provider: "anthropic", identity: { accountId: "acct-b" } },
+			statusLineHost,
+			Date.now(),
+		);
+		expect(quota?.accounts?.map(a => [a.label, a.remainingPercent, a.active])).toEqual([
+			["bob@example.com", 45, true],
+			["alice@example.com", 82, false],
+			["carol@example.com", 8, false],
+			["dave@example.com", 90, false],
+		]);
+
+		// Default (multiAccount unset/false) keeps existing single-account snapshot verbatim.
+		const defaultText = segmentText("usage", statusFacts({ quota }));
+		expect(defaultText).toContain("5h 55%");
+		expect(defaultText).not.toContain("*bob");
+		expect(defaultText).not.toContain("+1");
+
+		// Multi-account short mode (maxAccounts: 3) puts active first + +1 overflow badge.
+		const multiShort = segmentText("usage", statusFacts({ quota }), {
+			preset: "custom",
+			segmentOptions: { usage: { multiAccount: true, maxAccounts: 3, accountLabel: "short" } },
+		});
+		expect(multiShort).toBe("*bob:45% alice:82% carol:8% +1");
+
+		// Email label mode.
+		const multiEmail = segmentText("usage", statusFacts({ quota }), {
+			preset: "custom",
+			segmentOptions: { usage: { multiAccount: true, maxAccounts: 2, accountLabel: "email" } },
+		});
+		expect(multiEmail).toBe("*bob@example.com:45% alice@example.com:82% +2");
+
+		// Index label mode.
+		const multiIndex = segmentText("usage", statusFacts({ quota }), {
+			preset: "custom",
+			segmentOptions: { usage: { multiAccount: true, maxAccounts: 2, accountLabel: "index" } },
+		});
+		expect(multiIndex).toBe("*#1:45% #2:82% +2");
+
+		// maxAccounts: 0 honors explicit zero (shows only +N overflow rather than falling back to 3).
+		const multiZero = segmentText("usage", statusFacts({ quota }), {
+			preset: "custom",
+			segmentOptions: { usage: { multiAccount: true, maxAccounts: 0, accountLabel: "short" } },
+		});
+		expect(multiZero).toBe("+4");
+	});
 });
 
 describe("cost segment after a fork", () => {

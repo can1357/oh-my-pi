@@ -1,4 +1,4 @@
-import type { AuthStorage, UsageReport } from "@oh-my-pi/pi-ai";
+import type { AuthStorage, UsageReport, UsageUnavailableDetail } from "@oh-my-pi/pi-ai";
 
 /** Identity slice of a stored credential, for "every account" coverage. */
 export interface UsageAccountIdentity {
@@ -19,6 +19,8 @@ export interface UsageAccountIdentity {
 	expires?: number;
 	/** HTTP status (401/403) of this credential's latest rejected usage fetch; a re-login restores usage. */
 	usageAuthRejected?: number;
+	/** Diagnostic detail when this credential's latest usage fetch was unavailable. */
+	usageUnavailable?: UsageUnavailableDetail;
 }
 
 /** Re-login hint for an account whose usage fetch the provider rejected as unauthorized. */
@@ -27,10 +29,35 @@ export function usageAuthRejectedHint(account: UsageAccountIdentity): string | u
 	return `usage auth rejected (${account.usageAuthRejected}); re-login to restore usage`;
 }
 
+/** Human-readable diagnostic reason for a recorded usage-unavailable detail. */
+export function formatUsageUnavailableReason(detail: UsageUnavailableDetail | undefined): string | undefined {
+	if (!detail) return undefined;
+	switch (detail.code) {
+		case "empty-payload":
+			return detail.reason || "Empty quota payload (HTTP 200 {}): account has no active AI Ultra quota data";
+		case "http-error":
+			if (detail.httpStatus !== undefined) {
+				return detail.reason === `HTTP ${detail.httpStatus}`
+					? `HTTP ${detail.httpStatus} (usage endpoint error)`
+					: detail.reason;
+			}
+			return detail.reason;
+		case "auth-rejected":
+			return detail.httpStatus !== undefined ? `HTTP ${detail.httpStatus} (auth rejected)` : detail.reason;
+		case "network-error":
+			return detail.reason.startsWith("Network error") ? detail.reason : `Network error: ${detail.reason}`;
+		case "parse-error":
+			return detail.reason.startsWith("Parse error") ? detail.reason : `Parse error: ${detail.reason}`;
+		case "unsupported":
+			return detail.reason;
+	}
+}
+
 /** Flatten every stored credential (OAuth and API key) into identity rows for unreported-account detection. */
 export function collectStoredAccounts(authStorage: AuthStorage): UsageAccountIdentity[] {
 	return authStorage.credentials.snapshot().credentials.map(({ provider, id, credential }) => {
 		const usageAuthRejected = authStorage.usage.authRejection(provider, id);
+		const usageUnavailable = authStorage.usage.unavailableDetail?.(provider, id);
 		return {
 			provider,
 			type: credential.type,
@@ -46,6 +73,7 @@ export function collectStoredAccounts(authStorage: AuthStorage): UsageAccountIde
 				expires: credential.expires,
 			}),
 			...(usageAuthRejected !== undefined && { usageAuthRejected }),
+			...(usageUnavailable !== undefined && { usageUnavailable }),
 		};
 	});
 }
@@ -112,7 +140,12 @@ export function collectUnreportedAccounts(
 	}
 	return accounts.filter(account => {
 		const providerReports = byProvider.get(account.provider) ?? [];
-		if (account.usageAuthRejected !== undefined || providerReports.length === 0) return true;
+		if (
+			account.usageAuthRejected !== undefined ||
+			account.usageUnavailable !== undefined ||
+			providerReports.length === 0
+		)
+			return true;
 		if (account.type === "api_key") return false;
 		// Org-decisive attribution when EITHER side carries an org (Anthropic
 		// multi-subscription): two orgs share every other identifier, so an

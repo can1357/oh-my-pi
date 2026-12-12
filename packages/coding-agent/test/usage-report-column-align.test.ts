@@ -2,6 +2,11 @@ import { beforeAll, describe, expect, it } from "bun:test";
 import { stripVTControlCharacters } from "node:util";
 import type { UsageReport } from "@oh-my-pi/pi-ai";
 import { renderUsageReports } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
+import {
+	chunkUsageColumns,
+	formatRemainingPercentTag,
+	READABLE_COLUMN_WIDTH_MIN,
+} from "@oh-my-pi/pi-coding-agent/modes/controllers/usage-column-layout";
 import { initTheme } from "../src/ui/theme/service";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
@@ -104,5 +109,44 @@ describe("renderUsageReports multi-account column alignment (#6067)", () => {
 			for (const cell of cells) expect(Bun.stringWidth(cell)).toBeLessThanOrEqual(4);
 			expect(Bun.stringWidth(amounts)).toBeLessThanOrEqual(width);
 		}
+	});
+
+	it("keeps 2 accounts side-by-side in narrow widths while wrapping 3+ accounts into readable chunks (#22003)", () => {
+		const two = ["a", "b"];
+		expect(chunkUsageColumns(two, 20)).toHaveLength(1);
+		expect(chunkUsageColumns(two, 11)).toHaveLength(1);
+
+		const five = ["a", "b", "c", "d", "e"];
+		const wrapped = chunkUsageColumns(five, 50);
+		expect(wrapped.length).toBeGreaterThan(1);
+		for (const chunk of wrapped) {
+			expect(chunk.columnWidth).toBeGreaterThanOrEqual(READABLE_COLUMN_WIDTH_MIN);
+		}
+		expect(wrapped.flatMap(chunk => chunk.items)).toEqual(five);
+	});
+
+	it("renders 5 accounts in a narrow terminal across multiple readable row chunks with per-account % left", () => {
+		const reports = [0.1, 0.25, 0.5, 0.75, 0.95].map((used, i) => acct(`u${i}@example.test`, used, used));
+		const lines = rows(reports, 52);
+		const headerIndex = lines.findIndex(line => line.includes("Total quota"));
+		expect(headerIndex).toBeGreaterThanOrEqual(0);
+		// Five accounts at width 52 cannot fit in 1 row at >=14 cols each, so it wraps cleanly.
+		const nextSection = lines.findIndex((line, i) => i > headerIndex && line.includes("5h limit"));
+		const block = lines.slice(headerIndex + 1, nextSection);
+		expect(block.length).toBeGreaterThan(2);
+		const joined = block.join("\n");
+		for (const label of ["u0@example.test", "u4@example.test", "90% left", "5% left"]) {
+			expect(joined).toContain(label);
+		}
+		for (const line of lines) expect(Bun.stringWidth(line)).toBeLessThanOrEqual(52);
+	});
+
+	it("omits remaining percent tag for spend-only USD amounts and very narrow columns", () => {
+		const spendOnly = spendAcct("spend@example.test", 42).limits[0]!;
+		expect(formatRemainingPercentTag(spendOnly, 40)).toBeUndefined();
+		const bounded = acct("a@example.test", 0.18, 0.18).limits[0]!;
+		expect(formatRemainingPercentTag(bounded, 4)).toBeUndefined();
+		expect(formatRemainingPercentTag(bounded, 12)).toBe("82%");
+		expect(formatRemainingPercentTag(bounded, 20)).toBe("82% left");
 	});
 });

@@ -62,3 +62,15 @@ export const STATUS_LINE_SEPARATOR_VALUES = [
 ] as const;
 
 export type StatusLineSeparatorStyle = (typeof STATUS_LINE_SEPARATOR_VALUES)[number];
+
+export const USAGE_ACCOUNT_LABEL_VALUES = ["short", "email", "index"] as const;
+
+export type UsageAccountLabelMode = (typeof USAGE_ACCOUNT_LABEL_VALUES)[number];
+
+export interface UsageSegmentSchemaOptions {
+	showResetCredits?: boolean;
+	multiAccount?: boolean;
+	/** Maximum per-account entries rendered before folding the rest into `+N` (`0` renders only `+N`). */
+	maxAccounts?: number;
+	accountLabel?: UsageAccountLabelMode;
+}

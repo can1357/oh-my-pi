@@ -7,9 +7,9 @@
  * remaining model/tier scopes, exact-model groups outrank provider-wide ones
  * and untiered groups outrank tiered ones.
  */
-import { RETRY_AFTER_WINDOW_ID, type UsageReport, usageSubscriptionPlan } from "@oh-my-pi/pi-ai";
+import { resolveUsedFraction, RETRY_AFTER_WINDOW_ID, type UsageReport, usageSubscriptionPlan } from "@oh-my-pi/pi-ai";
 import { summarizeUsageResetCredits } from "../../session/usage-display";
-import type { StatusQuota } from "../../ui/status/facts";
+import type { StatusAccountQuota, StatusQuota } from "../../ui/status/facts";
 import type { CodexResetUsageSnapshot } from "../view-model/overlays/codex-reset-fireworks";
 import type { StatusAccountIdentity, StatusLineHost } from "../view-model/status-line/host";
 
@@ -199,7 +199,10 @@ export function quotaFromReports(
 		}
 	}
 	const limitedAccounts = limitedAccountsOf(providerReports, activeModelId, now);
-	if (!fiveHour && !daily && !sevenDay && !monthly && !resetCredits && !limitedAccounts) return undefined;
+	const accounts = accountQuotasOf(providerReports, activeModelId, context.identity, host);
+	if (!fiveHour && !daily && !sevenDay && !monthly && !resetCredits && !limitedAccounts && accounts.length <= 1) {
+		return undefined;
+	}
 	return {
 		...(selected?.tier ? { tier: selected.tier } : {}),
 		...(fiveHour ? { fiveHour } : {}),
@@ -208,7 +211,79 @@ export function quotaFromReports(
 		...(monthly ? { monthly } : {}),
 		...(resetCredits ? { resetCredits } : {}),
 		...(limitedAccounts ? { limitedAccounts } : {}),
+		...(accounts.length > 0 ? { accounts } : {}),
 	};
+}
+
+function accountQuotasOf(
+	reports: readonly UsageReport[],
+	activeModelId: string | undefined,
+	identity: StatusAccountIdentity | undefined,
+	host: Pick<StatusLineHost, "limitMatchesActiveAccount">,
+): StatusAccountQuota[] {
+	const deduped = new Map<string, StatusAccountQuota>();
+	for (const [index, report] of reports.entries()) {
+		const matchingLimits = report.limits.filter(limit => {
+			if (!limit?.amount || limit.window?.id === RETRY_AFTER_WINDOW_ID) return false;
+			const modelId = normalizeScopeValue(limit.scope?.modelId);
+			if (modelId && modelId !== activeModelId) return false;
+			const fraction = resolveUsedFraction(limit);
+			return fraction !== undefined && Number.isFinite(fraction);
+		});
+		if (matchingLimits.length === 0) continue;
+		const usedFractions = matchingLimits
+			.map(limit => resolveUsedFraction(limit))
+			.filter((value): value is number => value !== undefined && Number.isFinite(value));
+		if (usedFractions.length === 0) continue;
+		const worstUsed = Math.max(...usedFractions);
+		const usedPercent = Math.max(0, Math.round(worstUsed * 100));
+		const remainingPercent = Math.max(0, Math.min(100, Math.round((1 - worstUsed) * 100)));
+		const exhausted = matchingLimits.some(limit => limit.status === "exhausted") || worstUsed >= 1;
+		const resetTimes = matchingLimits
+			.map(limit => limit.window?.resetsAt)
+			.filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+		const resetsAt = resetTimes.length > 0 ? Math.min(...resetTimes) : undefined;
+		const metadata = report.metadata ?? {};
+		const credId = typeof metadata.credentialId === "number" ? metadata.credentialId : undefined;
+		const orgId = normalizeScopeValue(metadata.orgId) ?? normalizeScopeValue(matchingLimits[0]?.scope?.orgId);
+		const acctId =
+			normalizeScopeValue(metadata.accountId) ?? normalizeScopeValue(matchingLimits[0]?.scope?.accountId);
+		const email = normalizeScopeValue(metadata.email);
+		const projectId =
+			normalizeScopeValue(metadata.projectId) ?? normalizeScopeValue(matchingLimits[0]?.scope?.projectId);
+		const id =
+			credId !== undefined
+				? `cred:${credId}`
+				: [orgId, acctId, email, projectId].filter(Boolean).join("|") || `report:${index}`;
+		const rawEmail = typeof metadata.email === "string" && metadata.email.trim() ? metadata.email.trim() : undefined;
+		const rawAcct =
+			typeof metadata.accountId === "string" && metadata.accountId.trim()
+				? metadata.accountId.trim()
+				: matchingLimits[0]?.scope?.accountId?.trim() || undefined;
+		const rawProj =
+			typeof metadata.projectId === "string" && metadata.projectId.trim()
+				? metadata.projectId.trim()
+				: matchingLimits[0]?.scope?.projectId?.trim() || undefined;
+		const label = rawEmail ?? rawAcct ?? rawProj ?? (credId !== undefined ? `acct-${credId}` : `acct-${index + 1}`);
+		const active = identity
+			? reportMatchesExactIdentity(report, identity) ||
+				matchingLimits.some(limit => host.limitMatchesActiveAccount(report, limit, identity))
+			: false;
+		const entry: StatusAccountQuota = {
+			id,
+			label,
+			usedPercent,
+			remainingPercent,
+			active,
+			...(exhausted ? { exhausted: true } : {}),
+			...(resetsAt !== undefined ? { resetsAt } : {}),
+		};
+		const existing = deduped.get(id);
+		if (!existing || (!existing.active && entry.active)) {
+			deduped.set(id, entry);
+		}
+	}
+	return [...deduped.values()].sort((a, b) => Number(b.active) - Number(a.active));
 }
 
 /**

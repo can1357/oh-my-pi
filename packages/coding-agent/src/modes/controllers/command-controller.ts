@@ -14,6 +14,7 @@ import {
 	resolveUsedFraction,
 	type UsageLimit,
 	type UsageReport,
+	type UsageUnavailableDetail,
 	usageSubscriptionPlan,
 } from "@oh-my-pi/pi-ai";
 import { createRoot, type JSXNode, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
@@ -122,8 +123,15 @@ import {
 } from "../../session/usage-display";
 import { formatAiuCredits } from "../../session/aiu-billing";
 import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "../../slash-commands/helpers/usage-amounts";
+import { formatUsageUnavailableReason } from "../../slash-commands/helpers/usage-accounts";
 import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import type { UnavailableUsageAccount } from "../view-model/overlays/usage-dashboard";
+import {
+	chunkUsageColumns,
+	COLUMN_WIDTH_MIN,
+	formatRemainingPercentTag,
+	remainingPercentColor,
+} from "./usage-column-layout";
 
 import { cfgTerminalShowImages } from "../settings";
 import { cfgProviderAppendOnlyContext } from "../../session/settings";
@@ -2501,7 +2509,6 @@ export class CommandController {
 }
 
 const BAR_WIDTH_MAX = 24;
-const COLUMN_WIDTH_MIN = 4;
 
 function renderJobLine(job: AsyncJobSnapshotItem, now: number): string {
 	const duration = formatDuration(Math.max(0, (job.endTime ?? now) - job.startTime));
@@ -2645,12 +2652,13 @@ function formatAccountHeaderRow(
 	columnWidth: number,
 	uiTheme: Theme,
 	activeAccount?: OAuthAccountIdentity,
+	indexOffset = 0,
 ): string[] {
 	const parts = limits.map((limit, index) => {
 		const reset = formatResetShort(limit, nowMs);
 		const report = reports[index];
 		const active = report !== undefined && limitMatchesActiveAccount(report, limit, activeAccount);
-		const label = formatAccountLabel(limit, report, peers, index);
+		const label = formatAccountLabel(limit, report, peers, index + indexOffset);
 		return {
 			label: active ? `● ${label}` : label,
 			suffix: reset ? `(${reset})` : "",
@@ -2805,6 +2813,20 @@ function renderUsageBar(limit: UsageLimit, uiTheme: Theme, barWidth: number): st
 	return `${uiTheme.fg(color, leading)}${uiTheme.fg("dim", empty)}`;
 }
 
+function renderUsageBarCell(limit: UsageLimit, uiTheme: Theme, columnWidth: number): string {
+	const tag = formatRemainingPercentTag(limit, columnWidth);
+	if (tag) {
+		const tagWidth = visibleWidth(tag);
+		const barWidth = Math.min(BAR_WIDTH_MAX, columnWidth - tagWidth - 1);
+		if (barWidth >= COLUMN_WIDTH_MIN) {
+			const bar = renderUsageBar(limit, uiTheme, barWidth);
+			const coloredTag = uiTheme.fg(remainingPercentColor(limit), tag);
+			return padColumn(`${bar} ${coloredTag}`, columnWidth);
+		}
+	}
+	return padColumn(renderUsageBar(limit, uiTheme, Math.min(columnWidth, BAR_WIDTH_MAX)), columnWidth);
+}
+
 /**
  * Pick a per-account column width so the columns and trailing amount fit in `available`.
  * Falls back to the minimum when the terminal is too narrow rather than wrapping.
@@ -2826,7 +2848,7 @@ export function renderUsageReports(
 	availableWidth: number,
 	resolveActiveAccount?: (provider: string) => OAuthAccountIdentity | undefined,
 	usageModelSelectors: readonly string[] = [],
-	unavailableAccounts: readonly UnavailableUsageAccount[] = [],
+	unavailableAccounts: readonly (UnavailableUsageAccount & { detail?: UsageUnavailableDetail })[] = [],
 ): string {
 	const displayReports = bindExhaustedUsageWindows(collapseSharedUsageReports(reports));
 	const lines: string[] = [];
@@ -2932,7 +2954,14 @@ export function renderUsageReports(
 		for (const account of unavailableAccounts) {
 			if (account.provider !== provider) continue;
 			const label = replaceTabs(sanitizeText(account.label.replace(/[\r\n]+/g, " ")));
-			const status = ` — ${provider === "google-ai-ultra" ? usageUnavailable(provider) : "usage unavailable"}`;
+			const detailText = formatUsageUnavailableReason(account.detail);
+			if (detailText && label.endsWith(` — ${detailText}`)) {
+				lines.push(`  ${uiTheme.fg("dim", truncateToWidth(label, availableWidth - 2))}`);
+				continue;
+			}
+			const reasonText =
+				detailText ?? (provider === "google-ai-ultra" ? usageUnavailable(provider) : "usage unavailable");
+			const status = ` — ${reasonText}`;
 			const boundedLabel = truncateToWidth(label, Math.max(0, availableWidth - 2 - visibleWidth(status)));
 			lines.push(`  ${uiTheme.fg("dim", truncateToWidth(`${boundedLabel}${status}`, availableWidth - 2))}`);
 		}
@@ -3046,8 +3075,21 @@ export function renderUsageReports(
 
 		const sectionCount = renderableGroups.reduce((max, g) => Math.max(max, g.sortedLimits.length), 0);
 		const sectionTrailing = renderableGroups.reduce((max, g) => Math.max(max, visibleWidth(g.amountText)), 0);
-		const sectionColumnWidth = resolveColumnWidth(sectionCount, availableWidth, sectionTrailing);
-		const sectionBarWidth = Math.min(sectionColumnWidth, BAR_WIDTH_MAX);
+		const contentWidth = Math.max(
+			COLUMN_WIDTH_MIN,
+			availableWidth - 2 - (sectionTrailing > 0 ? sectionTrailing + 1 : 0),
+		);
+		const sectionChunks = chunkUsageColumns(
+			Array.from({ length: sectionCount }, (_, idx) => idx),
+			contentWidth,
+			undefined,
+			1,
+		);
+		const sectionColsPerRow = sectionChunks.length > 0 ? sectionChunks[0]!.items.length : Math.max(1, sectionCount);
+		const sectionColumnWidth =
+			sectionChunks.length > 0
+				? sectionChunks[0]!.columnWidth
+				: resolveColumnWidth(sectionCount, availableWidth, sectionTrailing);
 
 		for (const { group, sortedLimits, sortedReports, amountText } of renderableGroups) {
 			const status = resolveAggregateStatus(sortedLimits);
@@ -3078,20 +3120,24 @@ export function renderUsageReports(
 				}
 				continue;
 			}
-			const accountLabels = formatAccountHeaderRow(
-				sortedLimits,
-				sortedReports,
-				providerReports,
-				nowMs,
-				sectionColumnWidth,
-				uiTheme,
-				activeAccount,
-			);
-			lines.push(`  ${accountLabels.join(" ")}`.trimEnd());
-			const bars = sortedLimits.map(limit =>
-				padColumn(renderUsageBar(limit, uiTheme, sectionBarWidth), sectionColumnWidth),
-			);
-			lines.push(`  ${bars.join(" ")} ${amountText}`.trimEnd());
+			for (let start = 0; start < sortedLimits.length; start += sectionColsPerRow) {
+				const chunkLimits = sortedLimits.slice(start, start + sectionColsPerRow);
+				const chunkReports = sortedReports.slice(start, start + sectionColsPerRow);
+				const accountLabels = formatAccountHeaderRow(
+					chunkLimits,
+					chunkReports,
+					providerReports,
+					nowMs,
+					sectionColumnWidth,
+					uiTheme,
+					activeAccount,
+					start,
+				);
+				lines.push(`  ${accountLabels.join(" ")}`.trimEnd());
+				const bars = chunkLimits.map(limit => renderUsageBarCell(limit, uiTheme, sectionColumnWidth));
+				const trailing = start === 0 ? amountText : "";
+				lines.push(`  ${bars.join(" ")}${trailing ? ` ${trailing}` : ""}`.trimEnd());
+			}
 			const resetText = sortedLimits.length <= 1 ? resolveResetRange(sortedLimits, nowMs) : null;
 			if (resetText) {
 				lines.push(`  ${uiTheme.fg("dim", resetText)}`.trimEnd());

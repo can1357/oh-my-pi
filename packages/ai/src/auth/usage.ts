@@ -5,7 +5,7 @@ import {
 	rememberCopilotTokenBilling,
 	resolveCopilotTokenBilling,
 } from "@oh-my-pi/pi-catalog/wire/github-copilot";
-import { $pickenv, logger } from "@oh-my-pi/pi-utils";
+import { $pickenv, isRecord, logger } from "@oh-my-pi/pi-utils";
 import { getEnvApiKey } from "../env-api-key";
 import * as AIError from "../error";
 import type { OAuthCredentials } from "../registry/oauth/types";
@@ -24,6 +24,8 @@ import type {
 	UsageLogger,
 	UsageProvider,
 	UsageReport,
+	UsageUnavailableCode,
+	UsageUnavailableDetail,
 } from "../usage";
 import { githubApiBaseUrlFor } from "../usage/github-copilot";
 import { DEFAULT_USAGE_PROVIDERS } from "../usage/registry";
@@ -121,6 +123,45 @@ export interface UsageServiceDeps {
 
 type UsageReportsOptions = NonNullable<Parameters<UsageApi["reports"]>[0]>;
 
+interface CachedFailureRecord {
+	readonly status: number | null;
+	readonly detail?: UsageUnavailableDetail;
+}
+
+type CachedFailureValue = number | null | CachedFailureRecord;
+
+type UncachedUsageOutcome =
+	| { readonly report: UsageReport; readonly status?: never; readonly detail?: never }
+	| { readonly report?: never; readonly status: 401 | 403 | null; readonly detail?: UsageUnavailableDetail };
+
+const USAGE_UNAVAILABLE_CODES = new Set<UsageUnavailableCode>([
+	"empty-payload",
+	"http-error",
+	"network-error",
+	"auth-rejected",
+	"parse-error",
+	"unsupported",
+]);
+
+function isUsageUnavailableDetail(value: unknown): value is UsageUnavailableDetail {
+	if (!isRecord(value)) return false;
+	if (typeof value.code !== "string" || !USAGE_UNAVAILABLE_CODES.has(value.code as UsageUnavailableCode)) return false;
+	if (value.httpStatus !== undefined && typeof value.httpStatus !== "number") return false;
+	return typeof value.reason === "string";
+}
+
+function parseCachedFailureValue(value: CachedFailureValue | undefined): CachedFailureRecord {
+	if (value === undefined || value === null || typeof value === "number") {
+		return { status: value ?? null };
+	}
+	if (isRecord(value)) {
+		const status = typeof value.status === "number" ? value.status : null;
+		const detail = isUsageUnavailableDetail(value.detail) ? value.detail : undefined;
+		return { status, ...(detail ? { detail } : {}) };
+	}
+	return { status: null };
+}
+
 /**
  * Copy of `report` carrying the durable row id of the stored credential the
  * probe ran as (`metadata.credentialId`). API-key accounts have no OAuth
@@ -168,10 +209,18 @@ export class UsageService implements UsageApi {
 	authRejection(provider: Provider, credentialId: number): number | undefined {
 		const key = this.#rowFailureKeys.get(`${provider}:${credentialId}`);
 		if (!key) return undefined;
-		const failure = this.#deps.cache.get<number | null>(key);
-		return failure && failure.expiresAt > Date.now() && (failure.value === 401 || failure.value === 403)
-			? failure.value
-			: undefined;
+		const failure = this.#deps.cache.get<CachedFailureValue>(key);
+		if (!failure || failure.expiresAt <= Date.now()) return undefined;
+		const { status } = parseCachedFailureValue(failure.value);
+		return status === 401 || status === 403 ? status : undefined;
+	}
+
+	unavailableDetail(provider: Provider, credentialId: number): UsageUnavailableDetail | undefined {
+		const key = this.#rowFailureKeys.get(`${provider}:${credentialId}`);
+		if (!key) return undefined;
+		const failure = this.#deps.cache.get<CachedFailureValue>(key);
+		if (!failure || failure.expiresAt <= Date.now()) return undefined;
+		return parseCachedFailureValue(failure.value).detail;
 	}
 
 	/** Whether OAuth usage can be fetched via a provider or the store hook. */
@@ -350,12 +399,9 @@ export class UsageService implements UsageApi {
 	}
 
 	/** Probe a provider endpoint, refreshing near-expiry OAuth tokens when possible. */
-	async #fetchUsageUncached(
-		request: UsageRequestDescriptor,
-		timeoutMs?: number,
-	): Promise<UsageReport | 401 | 403 | null> {
+	async #fetchUsageUncached(request: UsageRequestDescriptor, timeoutMs?: number): Promise<UncachedUsageOutcome> {
 		const providerImpl = this.providerFor(request.provider);
-		if (!providerImpl) return null;
+		if (!providerImpl) return { status: null };
 
 		const timeoutSignal =
 			typeof timeoutMs === "number" && Number.isFinite(timeoutMs) && timeoutMs > 0
@@ -422,8 +468,17 @@ export class UsageService implements UsageApi {
 			}
 		}
 
-		if (providerImpl.supports && !providerImpl.supports(params)) return null;
+		if (providerImpl.supports && !providerImpl.supports(params)) {
+			return {
+				status: null,
+				detail: {
+					code: "unsupported",
+					reason: "Credential not supported by usage provider",
+				},
+			};
+		}
 
+		let unavailableDetail: UsageUnavailableDetail | undefined;
 		try {
 			const previousReport = this.#deps.cache.getStale<UsageReport | null>(
 				this.#deps.cache.reportKey(request),
@@ -432,6 +487,9 @@ export class UsageService implements UsageApi {
 				fetch: this.fetch,
 				logger: this.logger,
 				onRateLimit: retryAfter => this.#recordRateLimit(request, retryAfter),
+				onUnavailable: detail => {
+					unavailableDetail = detail;
+				},
 				...(previousReport ? { previousReport } : {}),
 			});
 			// Attribute the report to the credential's organization. The orgId and
@@ -452,8 +510,11 @@ export class UsageService implements UsageApi {
 					};
 				}
 			}
-			if (report) this.#recordBillingMode(request.provider, params.credential, report);
-			return report;
+			if (report) {
+				this.#recordBillingMode(request.provider, params.credential, report);
+				return { report };
+			}
+			return { status: null, ...(unavailableDetail ? { detail: unavailableDetail } : {}) };
 		} catch (error) {
 			logger.debug("AuthStorage usage fetch failed", {
 				provider: request.provider,
@@ -468,9 +529,32 @@ export class UsageService implements UsageApi {
 					value: null,
 					expiresAt: 0,
 				});
-				return error.status;
+				return {
+					status: error.status,
+					detail: unavailableDetail ?? {
+						code: "auth-rejected",
+						httpStatus: error.status,
+						reason: `HTTP ${error.status}`,
+					},
+				};
 			}
-			return null;
+			if (error instanceof AIError.ProviderHttpError) {
+				return {
+					status: null,
+					detail: unavailableDetail ?? {
+						code: "http-error",
+						httpStatus: error.status,
+						reason: `HTTP ${error.status}`,
+					},
+				};
+			}
+			return {
+				status: null,
+				detail: unavailableDetail ?? {
+					code: "network-error",
+					reason: error instanceof Error ? error.message : String(error),
+				},
+			};
 		}
 	}
 
@@ -543,7 +627,7 @@ export class UsageService implements UsageApi {
 			if (!this.#offProbeDue(request.provider, cacheKey, lastGood, now)) return lastGood;
 		}
 
-		const failure = this.#deps.cache.get<number | null>(failureKey);
+		const failure = this.#deps.cache.get<CachedFailureValue>(failureKey);
 		if (failure && failure.expiresAt > now) {
 			return this.#deps.cache.lastGood(cacheKey);
 		}
@@ -566,13 +650,13 @@ export class UsageService implements UsageApi {
 		const refreshEpoch = this.#deps.cache.refreshEpoch(request.provider);
 		const recoveryEpoch = this.#deps.cache.recoveryEpoch(request.provider);
 		const promise = (async () => {
-			const result = await this.#fetchUsageUncached(request, timeoutMs);
+			const outcome = await this.#fetchUsageUncached(request, timeoutMs);
 			// Block marks bump the generation too: a report racing a fresh 429 may
 			// predate it, so it answers this probe but is neither cached nor used
 			// to heal blocks.
 			const invalidated = usageCacheEpoch !== this.#deps.cache.probeEpoch(floor > 0);
-			if (result !== null && typeof result !== "number") {
-				const report = result;
+			if (outcome.report) {
+				const report = outcome.report;
 				if (invalidated) return floor > 0 ? null : report;
 				this.#deps.blocks.reconcileRequest(request, report);
 				// Success: stagger per-credential cache expiry so all accounts don't
@@ -586,6 +670,9 @@ export class UsageService implements UsageApi {
 					value: report,
 					expiresAt: Date.now() + Math.max(floor, ttlMs * (1 - Math.random() * 0.25)),
 				});
+				if (this.#deps.cache.get<CachedFailureValue>(failureKey)) {
+					this.#deps.cache.set(failureKey, { value: null, expiresAt: 0 });
+				}
 				this.#recordUsageHistory(request, report);
 				return report;
 			}
@@ -605,7 +692,10 @@ export class UsageService implements UsageApi {
 			if (recoveryEpoch === this.#deps.cache.recoveryEpoch(request.provider)) {
 				// The cooldown owns its reason. A subsequent process can explain a cached
 				// rejection without resolving the stored reference again for display.
-				this.#deps.cache.set(failureKey, { value: result, expiresAt: coolDown });
+				const failureValue: CachedFailureValue = outcome.detail
+					? { status: outcome.status, detail: outcome.detail }
+					: outcome.status;
+				this.#deps.cache.set(failureKey, { value: failureValue, expiresAt: coolDown });
 			}
 			if (!invalidated) this.#deps.cache.set(cacheKey, { value: lastGood, expiresAt: coolDown });
 			return lastGood;
