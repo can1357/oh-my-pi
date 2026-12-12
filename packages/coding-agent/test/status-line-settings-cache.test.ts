@@ -76,6 +76,27 @@ describe("effective status-line settings", () => {
 });
 
 describe("status-line live state", () => {
+	it("reads the session tree only while the active preset shows its position", () => {
+		cfgGitEnabled.override(Settings.instance, false);
+		const getTreePosition = vi.fn(() => ({ ahead: 2 }));
+		const session = statusSession({ sessionManager: { getTreePosition } });
+		const line = statusLine(session, { preset: "minimal", leftSegments: [], rightSegments: ["tree"] });
+		lineText(line);
+		expect(getTreePosition).not.toHaveBeenCalled();
+
+		line.previewSettings({ preset: "custom", leftSegments: [], rightSegments: ["tree"] });
+		expect(lineText(line)).toContain("2 ahead");
+
+		getTreePosition.mockClear();
+		line.setSession(session, "child");
+		expect(lineText(line)).not.toContain("2 ahead");
+		expect(getTreePosition).not.toHaveBeenCalled();
+
+		line.setSession(session);
+		line.previewSettings({ preset: "custom", leftSegments: ["tree"], rightSegments: [] });
+		expect(lineText(line)).toContain("2 ahead");
+	});
+
 	it("reports running-subagent changes by count, ignoring reordered ids", () => {
 		const line = makeLine({ preset: "custom", leftSegments: [], rightSegments: [] });
 		expect(line.setRunningSubagents([])).toBe(false);
