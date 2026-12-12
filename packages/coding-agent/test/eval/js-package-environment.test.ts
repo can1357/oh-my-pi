@@ -122,6 +122,33 @@ describe("persistent JavaScript package environments", () => {
 		expect(JSON.parse(retained.output.trim())).toEqual([13, await fs.realpath(workspace.path()), 2]);
 	});
 
+	it("does not recommend a worker reset when an installed package's export cannot resolve", async () => {
+		using workspace = TempDir.createSync("omp-js-package-export-");
+		const { root } = resolveJsPackageEnvironment(workspace.path());
+		managedRoots.push(root);
+		const specifier = "@omp-eval-test/import-only";
+		const pkg = path.join(root, "node_modules", specifier);
+		await Bun.write(
+			path.join(pkg, "package.json"),
+			JSON.stringify({
+				name: specifier,
+				type: "module",
+				exports: { ".": { import: "./missing.js" }, "./working": "./working.js" },
+			}),
+		);
+		await Bun.write(path.join(pkg, "working.js"), "export const value = 42;");
+
+		const options = evalOptions(workspace.path(), "js-package-export");
+		const failed = await executeJs(`import { value } from "${specifier}"; value;`, options);
+		expect(failed.exitCode).toBe(1);
+		expect(failed.output).toMatch(/also failed: Cannot find (?:package|module).*@omp-eval-test\/import-only/);
+		expect(failed.output).not.toContain("reset: true");
+
+		const loaded = await executeJs(`(await import("${specifier}/working")).value`, options);
+		expect(loaded.exitCode).toBe(0);
+		expect(loaded.output.trim()).toBe("42");
+	});
+
 	it("does not resolve a missing project package from OMP's own dependencies", async () => {
 		// Dynamic import is the behavior under test: a static import would be
 		// resolved by this test module's own dependency graph.
