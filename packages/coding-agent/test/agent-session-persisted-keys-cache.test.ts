@@ -35,17 +35,19 @@ it("does not duplicate a message on re-persist attempts", async () => {
 	expect(await persist(msg)).toHaveLength(1);
 });
 
-it("skips the old prefix on appends but reindexes it on compaction and rewind", async () => {
-	const { sessionManager, persist } = setup(SessionManager.inMemory(h.dir.path()));
+it("deduplicates compacted history without rescanning it on new messages", async () => {
+	const { sessionManager, persist } = setup();
+	const text = "root".repeat(1024);
 	let reads = 0;
 	const root = sessionManager.appendMessage({
-		...user("root", 1000),
+		...user(text, 1000),
 		get timestamp() {
 			reads++;
 			return 1000;
 		},
 	});
-	await persist(user("warm", 1001));
+	const [, kept] = await persist(createAssistantMessage("warm"));
+	await sessionManager.flush();
 	reads = 0;
 	for (let i = 0; i < 25; i++) {
 		if (i % 2 === 0) sessionManager.appendCustomEntry("tool-execution-start");
@@ -53,11 +55,11 @@ it("skips the old prefix on appends but reindexes it on compaction and rewind", 
 	}
 	expect(reads).toBe(0);
 
-	sessionManager.appendCompaction("summary", undefined, root, 100);
-	reads = 0;
-	await persist(user("after compaction", 4000));
-	expect(reads).toBeGreaterThan(0);
-	expect(await persist(user("root", 1000))).toHaveLength(28);
+	sessionManager.appendCompaction("summary", undefined, kept.id, 100);
+	const after = await persist(user("after compaction", 4000));
+	expect(reads).toBe(0);
+	expect(after.at(-1)?.message.timestamp).toBe(4000);
+	expect(await persist(user(text, 1000))).toHaveLength(after.length);
 
 	sessionManager.branch(root);
 	reads = 0;

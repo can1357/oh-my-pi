@@ -1578,7 +1578,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#pendingMessageEndPersistence = new Map<string, Promise<void>>();
 	#persistedMessageKeys = new WeakMap<
 		readonly SessionEntry[],
-		{ revision: number; compactions: number; scanned: number; keys: Set<string> }
+		{ revision: number; scanned: number; keys: Set<string> }
 	>();
 
 	// Custom commands (TypeScript slash commands)
@@ -5360,14 +5360,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * SessionManager extends a branch view in place only for new children of
 	 * the current leaf. A rewind, switch or reload gives us a different view,
 	 * even if the file and leaf id are unchanged. Weak keys let the old history
-	 * go when the manager drops it. Rewrites and compactions can keep the view.
+	 * go when the manager drops it. In-place rewrites bump bodyRevision.
 	 */
 	#ensurePersistedMessageKeys(branch: readonly SessionEntry[]): ReadonlySet<string> {
 		const revision = this.sessionManager.bodyRevision;
-		const compactions = this.sessionManager.getCompactionCount();
 		let cache = this.#persistedMessageKeys.get(branch);
-		if (!cache || cache.revision !== revision || cache.compactions !== compactions) {
-			cache = { revision, compactions, scanned: 0, keys: new Set() };
+		if (!cache || cache.revision !== revision) {
+			cache = { revision, scanned: 0, keys: new Set() };
 			this.#persistedMessageKeys.set(branch, cache);
 		}
 		for (; cache.scanned < branch.length; cache.scanned++) {
