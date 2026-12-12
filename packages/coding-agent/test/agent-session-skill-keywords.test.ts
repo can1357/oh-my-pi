@@ -1,4 +1,4 @@
-import { expect, it } from "bun:test";
+import { afterEach, expect, it, vi } from "bun:test";
 import type { Args } from "@oh-my-pi/pi-coding-agent/cli/args";
 import { buildInitialMessage } from "@oh-my-pi/pi-coding-agent/cli/initial-message";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -6,8 +6,13 @@ import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { renderWorkflowNotice } from "@oh-my-pi/pi-coding-agent/modes/magic-keywords";
 import { submitCliPrompt } from "@oh-my-pi/pi-coding-agent/modes/skill-command";
 import { SessionSecrets } from "@oh-my-pi/pi-coding-agent/secrets/session-secrets";
+import * as memoryBackend from "@oh-my-pi/pi-coding-agent/memory-backend";
 import { SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { stubTool, useSessionHarness } from "./helpers/agent-session-9";
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
 
 const h = useSessionHarness();
 
@@ -42,6 +47,31 @@ it("runs a positional CLI /skill:<name> as the skill, even one hidden from the m
 			.getEntries()
 			.some(entry => entry.type === "custom_message" && entry.customType === SKILL_PROMPT_MESSAGE_TYPE),
 	).toBe(true);
+});
+
+// #22543: first-turn memory recall searched the injected skill body, not what the user asked.
+it("recalls memory for a /skill:<name> prompt with the user's args, not the skill body", async () => {
+	const queries: string[] = [];
+	vi.spyOn(memoryBackend, "resolveMemoryBackend").mockResolvedValue({
+		id: "hindsight",
+		async start() {},
+		async buildDeveloperInstructions() {
+			return undefined;
+		},
+		async clear() {},
+		async enqueue() {},
+		async beforeAgentStartPrompt(_session, promptText) {
+			queries.push(promptText);
+			return undefined;
+		},
+	});
+	const { session, mock } = h.create({ settings: { "compaction.enabled": false } });
+	const host = { skillCommands: new Map([await skillCommand("triage", "SKILL BODY 22543")]), session };
+
+	await submitCliPrompt(host, "/skill:triage what did we decide about X?");
+
+	expect(JSON.stringify(mock.calls[0].context.messages)).toContain("SKILL BODY 22543");
+	expect(queries).toEqual(["/skill:triage what did we decide about X?"]);
 });
 
 it("selects a skill only from positional text, passing stdin and @file text to it as context", async () => {
@@ -134,6 +164,7 @@ it("injects magic keyword notices and turn budgets from user-authored skill args
 	const request = JSON.stringify(mock.calls[0].context.messages);
 	expect(request).toContain(JSON.stringify(content));
 	const notice = renderWorkflowNotice({
+		tools: ["task", "eval"],
 		scoutAvailable: true,
 		evalTools: true,
 		py: false,

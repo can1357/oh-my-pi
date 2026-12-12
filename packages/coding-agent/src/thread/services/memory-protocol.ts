@@ -100,7 +100,7 @@ export type HindsightSessionStateProtocol = {
 	"banks.list": RpcMethod<[], string[]>;
 };
 
-/** A parent Mnemopi state's fields (read live) and its scoped-bank operations; sync ones are `callSync`. */
+/** A parent Mnemopi state's fields (read live) and its scoped-bank operations; bank targets resolve with `callSync`. */
 export type MnemopiSessionStateProtocol = {
 	sessionId: RpcMethod<[], string>;
 	config: RpcMethod<[], MnemopiBackendConfig>;

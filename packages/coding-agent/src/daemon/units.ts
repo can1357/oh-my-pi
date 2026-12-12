@@ -71,10 +71,7 @@ const INHERITED_FDS_META = "inherited_fds";
 const LOG_FILE = "output.log";
 const PREVIOUS_LOG_FILE = "output.previous.log";
 const SERVICE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$/;
-const DAEMON_SPAWN_OPTIONS = resolveDaemonSpawnOptions({
-	platform: process.platform,
-	hostHasInheritableConsole: hostHasInheritableConsole(),
-});
+const HOST_HAS_INHERITABLE_CONSOLE = hostHasInheritableConsole();
 
 const SIGNAL_NUMBER: Record<DaemonSignal, number> = {
 	SIGINT: os.constants.signals.SIGINT,
@@ -530,6 +527,12 @@ export class UnitTable {
 		const caps: Record<string, number> = {};
 		for (const [kind, module] of this.#modules) caps[kind] = module.version;
 		return caps;
+	}
+
+	/** Whether a module still owns live state it cannot transfer to the next daemon image. */
+	blocksUpgrade(): boolean {
+		for (const module of this.#modules.values()) if (module.blocksUpgrade?.()) return true;
+		return false;
 	}
 
 	/** Initialize every module; a module whose init throws is logged and left serving without it. */
@@ -1976,7 +1979,11 @@ export class UnitTable {
 				cwd: proc.cwd,
 				env: proc.env,
 				stdio: ["ignore", output.fd, output.fd],
-				...DAEMON_SPAWN_OPTIONS,
+				...resolveDaemonSpawnOptions({
+					platform: process.platform,
+					hostHasInheritableConsole: HOST_HAS_INHERITABLE_CONSOLE,
+					window: proc.window,
+				}),
 			});
 			child.unref();
 			const state = { exited: false };

@@ -596,6 +596,8 @@ describe("compact() Anthropic native lane", () => {
 		expect(cause).toBeInstanceOf(AIError.ProviderHttpError);
 		expect((cause as AIError.ProviderHttpError).status).toBe(401);
 		expect(AIError.is(AIError.classify(cause), AIError.Flag.AuthFailed)).toBe(true);
+		// The Anthropic Messages provider loop owns transport retries; callers must not replay on top of it.
+		expect((failure as NativeCompactionError).transportRetried).toBe(true);
 	});
 
 	test("honors the caller's oneshot retry opt-out: one full-context attempt, then the native failure", async () => {

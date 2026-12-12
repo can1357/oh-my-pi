@@ -134,6 +134,7 @@ Types: `OpenAICompat` / `ResolvedOpenAISharedCompat` in `packages/catalog/src/ty
 | `supportsPromptCacheKey`                       | Kimi Code                                                                                                                    | Emits the normalized top-level `prompt_cache_key`                                                                                                                    |
 | `nativeKimiK3Reasoning`                        | K3 on native Kimi/Moonshot routes                                                                                            | Preserves native effort with forced `"required"`                                                                                                                     |
 | `zaiReasoningEffortDialect`                    | GLM-5.2 on Z.AI/Zhipu                                                                                                        | Adds `tool_stream: true` with tools and uses the model output ceiling                                                                                                |
+| `zaiPreservedThinking`                         | GLM 4.7+ on Z.AI/Zhipu hosts                                                                                                 | Adds `thinking.clear_thinking: false` while thinking is enabled                                                                                                      |
 
 ### Responses-only flags (`ResolvedOpenAIResponsesCompat`)
 
@@ -166,7 +167,9 @@ or any other official-only behavior. Chaining requires `sessionId` and
 
 ### The effort model
 
-The canonical intensity scale is the `Effort` enum (`packages/catalog/src/effort.ts`): `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
+The ordinary reasoning depths are `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
+`persistent` is a separate, opt-in mode. On supported Codex models it maps to wire effort
+`disabled`, not `none`. Neither automatic selection nor a request for the greatest depth activates it.
 
 Per-model capabilities live in `ThinkingConfig` (`packages/catalog/src/types.ts`), resolved at build time by `resolveModelPolicy` (`packages/catalog/src/compat/resolve.ts`). Explicit spec metadata wins; KDL rules and identity/API fallbacks fill absent fields:
 

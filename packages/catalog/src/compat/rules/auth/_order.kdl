@@ -2,9 +2,9 @@
 // (and does not set `show-in-login-list #false`) must appear here; providers
 // without a login flow sort alphabetically after this list. Keep a group's
 // members together, in menu order.
-login-order "openai-codex" "openai-codex-device" "anthropic" "anthropic-long-lived" \
+login-order "google-ai-ultra" "google" "openai-codex" "openai-codex-device" "anthropic" "anthropic-long-lived" \
 	"zai" "zai-coding-plan" "zhipu-coding-plan" "kimi-code-global" "kimi-code" "moonshot" "openrouter" "github-copilot" \
-	"cursor" "devin" "devin-cli" "devin-windsurf" "antigravity-cli" "google" "xai" "xai-oauth" "kiro" "gitlab-duo" "gitlab-duo-agent" \
+	"cursor" "devin" "devin-cli" "devin-windsurf" "antigravity-cli" "xai" "xai-oauth" "kiro" "gitlab-duo" "gitlab-duo-agent" \
 	"alibaba-coding-plan" "alibaba-token-plan" "qwen-portal" "aiand" "abliteration" "arkanecloud" "refuseless" "umans" "sakana" \
 	"sambanova" "minimax-code" "minimax-code-cn" "xiaomi" "xiaomi-token-plan-sgp" "xiaomi-token-plan-ams" "xiaomi-token-plan-cn" \
 	"firepass" "fireworks" "cline-pass" "factory-droid" "commandcode" "charm-hyper" "deepseek" "stepfun" "muse-code" "meta" \
@@ -12,12 +12,13 @@ login-order "openai-codex" "openai-codex-device" "anthropic" "anthropic-long-liv
 	"modal" "qianfan" "venice" "siliconflow" "siliconflow-cn" "synthetic" "nanogpt" "wafer-serverless" "coreweave" \
 	"vercel-ai-gateway" "cloudflare-ai-gateway" "cloudflare-workers-ai" "snowflake" "litellm" "bifrost" "kilo" "zenmux" \
 	"opencode-zen" "opencode-go" "yolo-auto" "tavily" "kagi" "exa" "parallel" "typesafe" "liquid" "nace" "ollama" "ollama-cloud" \
-	"lm-studio" "llama.cpp" "vllm" "gmi-cloud" "stencil" "singularityapi-dev" "singularityapi-tech" "coralbricks" "modular" \
+	"lm-studio" "llama.cpp" "vllm" "gmi-cloud" "stencil" "singularityapi-dev" "singularityapi-tech" "coralbricks" "coralbricks-subscription" "modular" \
 	"mistral" "scaleway" "otari" "verda"
 
 // One vendor's sign-in methods, regions and plans share a row in the interactive
 // `/login` picker, placed where the first member sits in login-order; opening it
 // lists the members in the order given.
+login-group "google-ai-ultra" "google" title="Google" label="Google (Google AI Ultra plan or Gemini API key)"
 login-group "openai-codex" "openai-codex-device" title="OpenAI" label="OpenAI (ChatGPT Plus/Pro subscription)"
 login-group "anthropic" "anthropic-long-lived" title="Anthropic" label="Anthropic (Claude Pro/Max)"
 login-group "zai" "zai-coding-plan" "zhipu-coding-plan" title="Z.AI" label="Z.AI / Zhipu (GLM Coding Plan)"
@@ -35,3 +36,4 @@ login-group "cloudflare-ai-gateway" "cloudflare-workers-ai" title="Cloudflare" l
 login-group "opencode-zen" "opencode-go" title="OpenCode" label="OpenCode (Console or Go)"
 login-group "ollama" "ollama-cloud" title="Ollama" label="Ollama (local or Cloud)"
 login-group "singularityapi-dev" "singularityapi-tech" title="SingularityAPI" label="SingularityAPI (gateway or Reserved Lanes)"
+login-group "coralbricks" "coralbricks-subscription" title="CoralBricks" label="CoralBricks (API key or Subscription)"

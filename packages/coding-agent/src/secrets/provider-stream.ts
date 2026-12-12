@@ -54,11 +54,18 @@ interface LiveBlock {
  * so a secret split across frames or JSON-escaped in one can survive.
  */
 export function obfuscateRawSseEvent(obfuscator: SecretObfuscator, event: RawSseEvent): RawSseEvent {
-	return obfuscator.withOutputRedaction(() => ({
-		event: event.event === null ? null : obfuscator.obfuscate(event.event),
-		data: obfuscator.obfuscate(event.data),
-		raw: event.raw.map(line => obfuscator.obfuscate(line)),
-	}));
+	return obfuscator.withOutputRedaction(() =>
+		obfuscator.batch(() => {
+			const masked: RawSseEvent = {
+				event: event.event === null ? null : obfuscator.obfuscate(event.event),
+				data: obfuscator.obfuscate(event.data),
+				raw: event.raw.map(line => obfuscator.obfuscate(line)),
+			};
+			if (event.requestId !== undefined) masked.requestId = event.requestId;
+			if (event.comment !== undefined) masked.comment = obfuscator.obfuscate(event.comment);
+			return masked;
+		}),
+	);
 }
 
 /** Mask a transport rejection without forwarding its potentially raw stack, body or cause. */
@@ -287,13 +294,24 @@ class StreamProjector {
 					content.push(block);
 			}
 		}
-		return this.obfuscator.withOutputRedaction(() =>
+		const masked = this.obfuscator.withOutputRedaction(() =>
 			maskAssistantMessage(
 				this.obfuscator,
 				{ ...message, content, providerPayload: undefined, fallbackCreditHandle: undefined },
 				this.canonicalize,
 			),
 		);
+		// Masking drops a call's raw streamed JSON. A call still streaming carries the redacted prefix
+		// sent so far instead: consumers read a call without one as holding its final arguments.
+		let streaming: Block[] | undefined;
+		for (let index = 0; index < masked.content.length; index++) {
+			const block = masked.content[index];
+			if (block?.type !== "toolCall" || this.#complete.has(index)) continue;
+			const call = { ...block };
+			setStreamingPartialJson(call, this.#live.get(index)?.sent ?? "");
+			(streaming ??= masked.content.slice())[index] = call;
+		}
+		return streaming ? { ...masked, content: streaming } : masked;
 	}
 
 	#completeBlock(message: AssistantMessage, index: number, block: Block): AssistantMessage {
@@ -491,7 +509,7 @@ export function maskAssistantMessage(
 				}
 				case "toolCall": {
 					let { providerMetadata } = block;
-					if (providerMetadata !== undefined) {
+					if (providerMetadata?.type === "computer") {
 						const actions = mapChanged(providerMetadata.actions, action =>
 							action.type === "type" ? maskTextFields(action, ["text"], redact) : action,
 						);

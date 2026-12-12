@@ -19,6 +19,7 @@ import {
 	bindExhaustedUsageWindows,
 	collapseSharedUsageReports,
 	formatLimitTitle,
+	shownWindowLabel,
 	summarizeUsageResetCredits,
 } from "../../../session/usage-display";
 import "../../styles/panels/usage-dashboard";
@@ -644,12 +645,8 @@ function DetailReport(props: { readonly model: UsageDashboardModel; readonly car
 			const key = bucketKey(label, limit);
 			let bucket = buckets.get(key);
 			if (!bucket) {
-				const windowLabel = limit.window?.label ?? limit.window?.id ?? limit.scope.windowId;
-				const named =
-					!windowLabel ||
-					windowLabel.toLowerCase() === "quota window" ||
-					label.toLowerCase().includes(windowLabel.toLowerCase());
-				bucket = { label, window: named ? undefined : sanitizeDisplayLine(windowLabel), rows: [] };
+				const window = shownWindowLabel(label, limit.window?.label ?? limit.window?.id ?? limit.scope.windowId);
+				bucket = { label, window: window === undefined ? undefined : sanitizeDisplayLine(window), rows: [] };
 				buckets.set(key, bucket);
 			}
 			const fraction = resolveUsedFraction(limit);

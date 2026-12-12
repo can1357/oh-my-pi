@@ -43,6 +43,46 @@ describe("CatalogMetricsIndex", () => {
 		expect(scored.resolve(model(provider, id))?.int).toBe(int);
 	});
 
+	describe("provider aliases of a scored model", () => {
+		const served = new CatalogMetricsIndex([
+			model("deepinfra", "deepseek-ai/DeepSeek-V4.1-Flash-1017", { int: 32.4, tps: 159.4 }),
+			model("moonshot", "kimi-k3.1-pro", { int: 46.6, tps: 41.2 }),
+			// Other hosts' `deepseek-v4-flash` is still V4 Flash and must not shadow DeepSeek's own row.
+			model("fireworks", "deepseek-v4-flash", { tps: 159.3 }),
+			// DeepSeek's own row carries a baked speed but no Int; its logical id supplies the score.
+			model("deepseek", "deepseek-v4-flash", { tps: 159.3 }),
+		]);
+
+		test.each([
+			["DeepSeek's bare Flash alias", "deepseek", "deepseek-flash", 32.4],
+			["DeepSeek's retired V4 Flash name", "deepseek", "deepseek-v4-flash", 32.4],
+			["DeepSeek's retired V4 Flash vision preview", "deepseek", "deepseek-v4-flash-vision-exp", 32.4],
+			["another host's V4 Flash", "opencode-go", "deepseek-v4-flash", undefined],
+			["Verda's dash-spelled Flash 1017", "verda", "deepseek-4-1-flash-1017", 32.4],
+			["Kimi Code's bare K3.1 Pro id", "kimi-code", "k3.1-pro", 46.6],
+			["Kimi Code global's bare K3.1 Pro id", "kimi-code-global", "k3.1-pro", 46.6],
+			["OpenRouter's TEE lane", "openrouter", "deepseek/deepseek-v4.1-flash-1017:tee", 32.4],
+			["Chutes' TEE lane", "chutes", "deepseek-ai/DeepSeek-V4.1-Flash-1017-TEE", 32.4],
+			["a Vertex AI MaaS endpoint", "google-vertex", "deepseek-ai/deepseek-v4.1-flash-1017-maas", 32.4],
+			["an unreviewed host's bare Flash alias", "custom", "deepseek-flash", undefined],
+		] as const)("%s", (_label, provider, id, int) => {
+			expect(served.resolve(model(provider, id))?.int).toBe(int);
+		});
+
+		test("rows that share an id but not a model never fill each other, in either order", () => {
+			const v41 = model("deepseek", "deepseek-v4-flash", { int: 32.4 });
+			const v4 = model("fireworks", "deepseek-v4-flash", { tps: 159.3 });
+			for (const rows of [
+				[v4, v41],
+				[v41, v4],
+			]) {
+				const index = new CatalogMetricsIndex(rows);
+				const resolved = index.resolve(model("openrouter", "deepseek/deepseek-v4-flash"));
+				expect([resolved?.int, resolved?.tps]).toEqual([undefined, 159.3]);
+			}
+		});
+	});
+
 	test("an incompatible first canonical key falls through to wire candidates before the logical id", () => {
 		const base = model("openai", "gpt-5.5", { int: 10 });
 		const logical = "gpt-5.5-logical";
@@ -69,6 +109,18 @@ describe("CatalogMetricsIndex", () => {
 		expect(index.resolve({ ...row, id: "opaque", identity: { class: "unknown" } })?.int).toBe(10);
 	});
 
+	test("an unknown row sharing a canonical key never absorbs or fills a classified row, in either order", () => {
+		const classified = model("openai", "gpt-5.5", { int: 10 });
+		const unknown = { ...model("custom", "GPT-5.5", { int: 5, tps: 50 }), identity: { class: "unknown" } };
+		for (const rows of [
+			[unknown, classified],
+			[classified, unknown],
+		]) {
+			const resolved = new CatalogMetricsIndex(rows).resolve(model("openrouter", "openai/gpt-5.5"));
+			expect([resolved?.int, resolved?.tps]).toEqual([10, undefined]);
+		}
+	});
+
 	test("a dated snapshot fills only fields the bare id lacks, and two snapshots fill nothing", () => {
 		const index = new CatalogMetricsIndex([
 			model("deepseek", "deepseek-v4.1-flash", { tps: 204.3 }),
@@ -79,7 +131,20 @@ describe("CatalogMetricsIndex", () => {
 		expect(index.resolve(model("opencode-go", "deepseek-v4.1-flash"))).toEqual({ int: 32.4, tps: 204.3 });
 		expect(index.resolve(model("openrouter", "openai/gpt-5.5"))).toBeUndefined();
 		// A different revision never borrows the snapshot.
-		expect(index.resolve(model("deepseek", "deepseek-v4-flash"))).toBeUndefined();
+		expect(index.resolve(model("deepinfra", "deepseek-ai/DeepSeek-V4-Flash"))).toBeUndefined();
+	});
+
+	test("an explicitly dated id never inherits a different dated snapshot's metrics", () => {
+		const index = new CatalogMetricsIndex([
+			model("openai", "gpt-5.5-0423", { int: 50, tps: 70 }),
+			model("anthropic", "claude-opus-4-1-20250805", { int: 40 }),
+		]);
+		expect(index.resolve(model("openai", "gpt-5.5-0813"))).toBeUndefined();
+		expect(index.resolve(model("amazon-bedrock", "us.anthropic.claude-opus-4-1-20250901-v1:0"))).toBeUndefined();
+		expect(index.resolve(model("amazon-bedrock", "us.anthropic.claude-opus-4-1-20250805-v1:0"))?.int).toBe(40);
+		const alias = model("openai", "gpt-5.5");
+		expect(index.resolve(alias)).toEqual({ int: 50, tps: 70 });
+		expect(index.resolve({ ...alias, identity: { ...alias.identity, logicalId: "gpt-5.5-0813" } })).toBeUndefined();
 	});
 
 	test("exact id wins over dialect matching and merges partial rows", () => {

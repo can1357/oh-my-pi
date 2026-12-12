@@ -55,6 +55,7 @@ type PromiseCombinator = (this: PromiseConstructor, values: Iterable<unknown>) =
 interface PromiseCombinatorTrackingContext {
 	owner: object;
 	onFloatingRejection: FloatingRejectionHandler;
+	promise: PromiseConstructor;
 }
 
 const PROMISE_COMBINATORS: readonly PromiseCombinatorName[] = ["all", "race", "allSettled", "any"];
@@ -82,7 +83,8 @@ export async function withBrowserPromiseCombinatorTracking<T>(
 ): Promise<T> {
 	installPromiseCombinatorTracking();
 	try {
-		return await promiseCombinatorTracking.run({ owner, onFloatingRejection }, run);
+		const scope = { owner, onFloatingRejection, promise: createTrackedPromiseConstructor() };
+		return await promiseCombinatorTracking.run(scope, run);
 	} finally {
 		restorePromiseCombinatorTracking();
 	}
@@ -95,8 +97,28 @@ function installPromiseCombinatorTracking(): void {
 	}
 	const descriptor = Object.getOwnPropertyDescriptor(globalThis, "Promise");
 	if (!descriptor) throw new Error("Global Promise descriptor is unavailable");
-	const trackedPromise = createTrackedPromiseConstructor();
-	Object.defineProperty(globalThis, "Promise", { ...descriptor, value: trackedPromise });
+	// Only evaluated browser code gets the tracking constructor. A sibling model request
+	// must still recognize the intrinsic promise returned by an async stream factory.
+	Object.defineProperty(globalThis, "Promise", {
+		configurable: descriptor.configurable,
+		enumerable: descriptor.enumerable,
+		get() {
+			const scope = promiseCombinatorTracking.getStore();
+			return scope ? scope.promise : descriptor.value;
+		},
+		set(this: unknown, value: PromiseConstructor) {
+			// JavaScriptCore calls this setter without a receiver for a bare `Promise = …` and with the global for
+			// `globalThis.Promise = …`. Any other receiver inherits from the global, and the data property this
+			// accessor stands in for would have given that object its own `Promise`.
+			if (this !== undefined && this !== globalThis) {
+				Object.defineProperty(this, "Promise", { value, writable: true, enumerable: true, configurable: true });
+				return;
+			}
+			const scope = promiseCombinatorTracking.getStore();
+			if (scope) scope.promise = value;
+			else descriptor.value = value;
+		},
+	});
 	previousPromiseDescriptor = descriptor;
 	promiseCombinatorTrackingScopes = 1;
 }
@@ -117,7 +139,11 @@ function restorePromiseCombinatorTracking(): void {
 }
 
 function createTrackedPromiseConstructor(): PromiseConstructor {
-	class TrackedPromise<T> extends NativePromise<T> {}
+	class TrackedPromise<T> extends NativePromise<T> {
+		static override [Symbol.hasInstance](value: unknown): boolean {
+			return this === TrackedPromise ? value instanceof NativePromise : super[Symbol.hasInstance](value);
+		}
+	}
 	for (const name of PROMISE_COMBINATORS) {
 		const original = nativePromiseCombinators[name];
 		Object.defineProperty(TrackedPromise, name, {

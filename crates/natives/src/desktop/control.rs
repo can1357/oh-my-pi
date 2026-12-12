@@ -41,9 +41,9 @@ pub(crate) use macos::{
 pub(crate) const DEADLINE_MARGIN: Duration = Duration::from_millis(250);
 
 /// How long the user leaves the keyboard and pointer alone before a takeover
-/// brings its target in front of them (X11 and macOS), and leaves an app alone
-/// before a read of it shows what they left there (macOS).
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+/// brings its target in front of them (X11, macOS and Windows), and leaves an
+/// app alone before a read of it shows what they left there (macOS).
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) const USER_QUIET: Duration = Duration::from_secs(5);
 
 /// The refusal of a takeover whose user was still active shortly before the
@@ -428,6 +428,14 @@ pub(crate) fn time_left() -> Option<Duration> {
 				.saturating_duration_since(Instant::now())
 				.saturating_sub(DEADLINE_MARGIN)
 		})
+}
+
+/// The operation's absolute cutoff, leaving time for its reply.
+#[cfg(target_os = "windows")]
+pub(crate) fn reply_deadline() -> Option<Instant> {
+	CURRENT
+		.with_borrow(|token| token.as_ref().and_then(OperationToken::deadline))
+		.and_then(|deadline| deadline.checked_sub(DEADLINE_MARGIN))
 }
 
 /// [`check`] for a step that would send new input from inside [`cleanup`],

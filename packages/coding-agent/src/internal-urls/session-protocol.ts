@@ -11,6 +11,7 @@
  */
 import * as fs from "node:fs/promises";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
+import { readerIncludesThinking } from "@oh-my-pi/snapcompact";
 import sessionPromptDoc from "../prompts/internal-urls/session.md" with { type: "text" };
 import {
 	listAllSessionsForPicker,
@@ -28,6 +29,7 @@ import {
 	type TranscriptDetailRequest,
 	type TranscriptDetails,
 	type TranscriptViewOptions,
+	withoutThinkingDetail,
 } from "../session/transcript-view";
 import type {
 	InternalResource,
@@ -173,7 +175,17 @@ export class SessionProtocolHandler implements ProtocolHandler {
 
 		const messages = await loadSessionMessagesReadOnly(found.path);
 		const title = sessionDisplayName(found);
-		const content = renderTranscriptMessages(messages, sessionViewOptions(url, `# ${title} (${found.id})`)).text;
+		const options = sessionViewOptions(url, `# ${title} (${found.id})`);
+		const reader = context?.session?.getActiveModel?.();
+		// Global detail/budget does not opt into reasoning. Only an explicit per-kind request can do so.
+		if (
+			typeof options.detail === "string" ||
+			!options.detail.thinking ||
+			(context?.session && (!reader || !readerIncludesThinking(reader)))
+		) {
+			options.detail = withoutThinkingDetail(options.detail);
+		}
+		const content = renderTranscriptMessages(messages, options).text;
 		return {
 			url: url.href,
 			content,
