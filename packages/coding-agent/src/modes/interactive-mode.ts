@@ -1714,6 +1714,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	readonly #wordCompletion = new WordCompletionProvider(textPredictionBackend);
 	/** Bumped when state the composer hint reads may have changed. */
 	readonly #composerHintRevision = signal(0);
+	/** The Spotlight access probe whose answer re-syncs the composer's pending-compaction chip. */
+	#watchedSpotlightProbe: Promise<void> | undefined;
 	/** Agents the hub can show, running or not. */
 	#inspectableSubagentCount = 0;
 	#agentRegistryUnsubscribe?: () => void;
@@ -4131,6 +4133,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		const viewing = this.#viewingLineage();
 		const tangent = untrack(this.#tangents.focused);
 		const pendingCompaction = this.viewSession.getPendingColdCompaction?.();
+		// The preview may have started a Spotlight access probe; its answer can change the chip's method.
+		const probe = this.viewSession.spotlightAccessProbe?.();
+		if (probe && probe !== this.#watchedSpotlightProbe) {
+			this.#watchedSpotlightProbe = probe;
+			void probe.then(() => this.syncComposerState());
+		}
 		this.composer.setState({
 			running: this.#working.kind !== undefined || this.session.isStreaming,
 			...(this.isBashMode
