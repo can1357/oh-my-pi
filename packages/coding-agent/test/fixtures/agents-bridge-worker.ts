@@ -87,6 +87,8 @@ export interface AgentsProbe {
 	 * `holdRelease` its release hook, with `holdRevive` its reviver, waits for {@link releaseTeardown}.
 	 */
 	adopt(id: string, options?: { holdRelease?: boolean; holdRevive?: boolean }): Promise<void>;
+	/** Release `id` through the worker's lifecycle proxy; resolves once its release hook has run. */
+	release(id: string): Promise<boolean>;
 	/** Held disposes, release hooks and revives waiting for {@link releaseTeardown}. */
 	held(): Promise<number>;
 	/** How many held release hooks and revives saw the `wait` main passed them abort. */
@@ -306,6 +308,7 @@ const probe: AgentsProbe = {
 			ref,
 		);
 	},
+	release: id => AgentLifecycleManager.global().release(id),
 	held: async () => heldTeardowns,
 	abortsSeen: async () => abortsSeen,
 	holdDispose: async id => {
