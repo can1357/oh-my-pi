@@ -555,6 +555,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#lastUsageHistoryStmt: Statement;
 	#listUsageHistoryStmt: Statement;
 	#updateUsageHistoryStmt: Statement;
+	#writeUsageSnapshots?: (entries: UsageHistoryEntry[]) => void;
 	#dataVersion: number;
 	#authRevision: number;
 	#localAuthRevision: number;
@@ -1070,8 +1071,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	 * DDL. Uses the centralized timeout so headless hosts keep their bounded
 	 * busy wait instead of the interactive 5s value. See issues #2421, #7298.
 	 */
-	static #installBusyTimeout(db: Database): void {
-		db.run(`PRAGMA busy_timeout = ${getDbBusyTimeoutMs()}`);
+	static #installBusyTimeout(db: Database, timeoutMs = getDbBusyTimeoutMs()): void {
+		db.run(`PRAGMA busy_timeout = ${timeoutMs}`);
 	}
 
 	#initializeSchema(): void {
@@ -2294,7 +2295,25 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	recordUsageSnapshots(entries: UsageHistoryEntry[]): void {
+		if (entries.length === 0) return;
 		try {
+			// SQLite sleeps on the calling thread. Try the writer lock once for the whole
+			// report, then restore the connection's timeout before any credential writes.
+			const previous = this.#db.query<{ timeout: number }, []>("PRAGMA busy_timeout").get();
+			try {
+				SqliteAuthCredentialStore.#installBusyTimeout(this.#db, 0);
+				this.#writeUsageSnapshots ??= this.#createUsageHistoryWriter();
+				this.#writeUsageSnapshots(entries);
+			} finally {
+				SqliteAuthCredentialStore.#installBusyTimeout(this.#db, previous?.timeout);
+			}
+		} catch {
+			// History is best-effort; never break the usage fetch path.
+		}
+	}
+
+	#createUsageHistoryWriter(): (entries: UsageHistoryEntry[]) => void {
+		const write = this.#db.transaction((entries: UsageHistoryEntry[]) => {
 			for (const entry of entries) {
 				const bucket = Math.floor(entry.recordedAt / USAGE_HISTORY_BUCKET_MS);
 				const last = this.#lastUsageHistoryStmt.get(entry.provider, entry.accountKey, entry.limitId) as
@@ -2328,9 +2347,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 					entry.resetsAt ?? null,
 				);
 			}
-		} catch {
-			// History is best-effort; never break the usage fetch path.
-		}
+		});
+		return write.immediate;
 	}
 
 	listUsageHistory(query?: UsageHistoryQuery): UsageHistoryEntry[] {
