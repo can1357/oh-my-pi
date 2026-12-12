@@ -238,3 +238,42 @@ it.each([
 	expect(requestCount).toBe(1);
 	expect(result.stopReason).toBe("error");
 });
+
+it("keeps the tool-call markup refusal when the retry resumes the turn (issue 8495)", async () => {
+	let requestCount = 0;
+	await withServer(
+		providerStream => {
+			requestCount++;
+			let handled = false;
+			providerStream.on("data", () => {
+				if (handled) return;
+				handled = true;
+				providerStream.respond({ ":status": 200, "content-type": "application/connect+proto" });
+				if (requestCount === 1) {
+					// The markup, a fresh checkpoint, then a cut before turnEnded.
+					providerStream.end(
+						Buffer.concat([textDeltaFrame('<|open|>toolscall tool="Shell" index="1"<|sep|>'), checkpointFrame()]),
+					);
+					return;
+				}
+				providerStream.end(Buffer.concat([textDeltaFrame(" after"), turnEndedFrame()]));
+			});
+		},
+		async model => {
+			const response = streamCursor(model, context, {
+				apiKey: "test-token",
+				providerRetryWait: async () => {},
+			});
+			const eventTypes: string[] = [];
+			for await (const event of response) eventTypes.push(event.type);
+			const result = await response.result();
+			const storedText = result.content.map(block => (block.type === "text" ? block.text : "")).join("");
+
+			expect(requestCount).toBe(2);
+			expect(eventTypes).not.toContain("done");
+			expect(result.stopReason).toBe("error");
+			expect(result.errorMessage).toContain("tool-call markup");
+			expect(storedText).not.toContain(" after");
+		},
+	);
+});

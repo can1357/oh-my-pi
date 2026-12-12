@@ -164,6 +164,7 @@
 - Classify `EPROTO` and TLS handshake failures as transient transport errors so provider streams and OAuth refreshes retry instead of failing immediately ([#21689](https://github.com/can1357/oh-my-pi/pull/21689) by [@adao-max](https://github.com/adao-max)).
 - `/login openai-codex` no longer fails when port 1455 is in use: it binds the second callback port OpenAI registers for this client, 1457, the same fallback the Codex CLI uses. `auth-broker login --via` stays on the one port it tunnels. Auth rules declare such a port with `fallback-port` on `callback` ([#21434](https://github.com/can1357/oh-my-pi/pull/21434) by [@Xytronix](https://github.com/Xytronix))
 - Claude Code-mode requests to a custom Anthropic `baseUrl` no longer send the top-level `diagnostics` field that strict gateways reject with 400 "Extra inputs are not permitted" ([#21756](https://github.com/can1357/oh-my-pi/issues/21756))
+- Cursor tool-call markup (`<|open|>toolscall`) that cursor-agent returns as text now ends the turn with an error saying the call did not run, instead of being stored as assistant text ([#8495](https://github.com/can1357/oh-my-pi/issues/8495), [#20421](https://github.com/can1357/oh-my-pi/pull/20421) by [@JamieJ5926](https://github.com/JamieJ5926))
 
 ## [19.4.3] - 2026-12-04
 
