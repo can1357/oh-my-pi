@@ -6,7 +6,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type Agent, AgentBusyError, type AgentMessage, agentPauseGate, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AudioContent, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { execReplace } from "@oh-my-pi/pi-natives";
 import type { AutocompleteProvider, SlashCommand } from "../autocomplete/autocomplete";
@@ -306,11 +306,11 @@ import type {
 	RenderInitialMessagesOptions,
 	RenderSessionContextOptions,
 	ResumeSessionOptions,
-	ShowStatusOptions,
 	SubmittedUserInput,
 	YieldCompaction,
 } from "./types";
 import type { ConversationPosition } from "./utils/conversation-position";
+import { feedback, type ShowStatusOptions } from "./view-model/chrome/status-notice";
 import { DEFAULT_FIGURE_CELL, type FigureCell, figureMaxRows } from "../ui/transcript/figures/svg";
 import { setImageBlobWriter } from "../ui/transcript/image-links";
 import { followInlineImageLimits } from "../ui/transcript/messages/image";
@@ -2005,7 +2005,7 @@ export class InteractiveMode implements InteractiveModeContext {
 					this.#recordFleetRow({ customType: TAN_RESULT_MESSAGE_TYPE, content: details.work, details }),
 				copy: text =>
 					void copyToClipboard(replaceTabs(text).trim()).then(
-						() => this.showStatus("Copied the tangent's report to clipboard"),
+						() => this.showStatus("Copied the tangent's report to clipboard", feedback.receipt),
 						(error: unknown) => this.showError(error instanceof Error ? error.message : String(error)),
 					),
 			},
@@ -2315,7 +2315,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		switch (act) {
 			case "copy-message":
 				void this.#inputController.copyRichText(prompt.richText, prompt.images).then(
-					() => this.showStatus("Copied to clipboard"),
+					() => this.showStatus("Copied to clipboard", feedback.receipt),
 					(error: unknown) => this.showWarning(`Copy failed: ${errorMessage(error)}`),
 				);
 				return;
@@ -2337,7 +2337,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.invalidatePendingFocus();
 			return;
 		}
-		this.focusAgentSession(id).catch((error: unknown) => this.showStatus(errorMessage(error)));
+		this.focusAgentSession(id).catch((error: unknown) => this.showWarning(errorMessage(error)));
 	}
 
 	#togglePinnedHudExpanded(): void {
@@ -2395,11 +2395,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			connectedServers: named("connected"),
 			failedServers: entries.flatMap(([, value]) => (typeof value === "object" ? [value] : [])),
 		});
-		// A toast per change is noise on Tern, so it stays in the transcript; keyed to update in place.
 		if (message) {
-			this.showStatus(message, { toast: false, key: "mcp-status" });
+			this.showStatus(message, { key: "mcp-status" });
 		} else if (this.#uiHelpers.clearKeyedStatus("mcp-status") === "retired") {
-			this.showStatus("MCP connections cancelled.", { toast: false, key: "mcp-status" });
+			this.showStatus("MCP connections cancelled.", { kind: "state", key: "mcp-status" });
 		}
 	}
 
@@ -3011,13 +3010,16 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 	}
 
-	disableGoalMode(message = "Goal mode disabled."): void {
+	disableGoalMode(message?: string): void {
 		const was = this.goalModeEnabled;
 		this.goalModeEnabled = false;
 		this.goalModePaused = false;
 		this.cancelGoalContinuation();
 		this.#updateGoalModeStatus();
-		if (was) this.showStatus(message);
+		if (was) {
+			if (message) this.showStatus(message);
+			else this.showStatus("Goal mode disabled.", feedback.state);
+		}
 	}
 
 	/** Loop iterations and goal continuations hold off; an open (even paused) run counts, its `agent_end` re-arms them. */
@@ -3155,7 +3157,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#notifyModeChanged();
 	}
 
-	disableLoopMode(message = "Loop mode disabled."): void {
+	disableLoopMode(message?: string): void {
 		const wasEnabled = this.loopModeEnabled;
 		this.loopModeEnabled = false;
 		this.loopModePaused = false;
@@ -3165,7 +3167,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#cancelLoopAutoSubmit();
 		this.#abortLoopCondition();
 		this.#syncLoopModeStatus();
-		if (wasEnabled) this.showStatus(message);
+		if (wasEnabled) {
+			if (message) this.showStatus(message);
+			else this.showStatus("Loop mode disabled.", feedback.state);
+		}
 	}
 
 	setLoopPrompt(prompt: string): void {
@@ -3229,6 +3234,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const tail = hasPrompt ? "Repeating it after each turn." : "Your next prompt will repeat after each turn.";
 		this.showStatus(
 			`Loop mode enabled.${limitSuffix}${remainingSuffix}${conditionSuffix} ${tail} ${actionKey("app.interrupt", this.keybindings)} suspends the ongoing loop; /loop again to disable.`,
+			feedback.state,
 		);
 	}
 
@@ -3528,6 +3534,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			richText?: readonly RichTextPart[];
 			images?: ImageContent[];
 			imageLinks?: (string | undefined)[];
+			audios?: AudioContent[];
 			customType?: string;
 			display?: boolean;
 			streamingBehavior?: "steer" | "followUp";
@@ -3541,6 +3548,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			richText: input.richText,
 			images: input.images,
 			imageLinks: input.imageLinks,
+			audios: input.audios,
 			customType: input.customType,
 			display: input.display,
 			streamingBehavior: input.streamingBehavior,
@@ -4773,7 +4781,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (!options?.preserveRestoredModel) await this.#applyPlanModeModel();
 		this.#updatePlanModeStatus();
 		this.sessionManager.appendModeChange("plan", this.#planModeJournalData(planFilePath));
-		this.showStatus(`Plan mode enabled. Plan file: ${planFilePath}`);
+		this.showStatus(`Plan mode enabled. Plan file: ${planFilePath}`, feedback.state);
 	}
 
 	#planModeJournalData(planFilePath: string): Record<string, unknown> {
@@ -4820,7 +4828,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		} else {
 			await this.#tearDownPlanMode();
 		}
-		this.showStatus("Plan mode disabled.");
+		this.showStatus("Plan mode disabled.", feedback.state);
 	}
 
 	async #tearDownPlanMode(approval?: { deferModelRestore: boolean }): Promise<void> {
@@ -4922,7 +4930,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#resetGoalContinuationSuppression();
 		this.#updateGoalModeStatus();
 		if (this.session.isStreaming) await this.session.sendGoalModeContext({ deliverAs: "steer" });
-		if (!options.silent) this.showStatus(options.resume ? "Goal mode resumed." : "Goal mode enabled.");
+		if (!options.silent)
+			this.showStatus(options.resume ? "Goal mode resumed." : "Goal mode enabled.", feedback.state);
 	}
 
 	/** Undo only goal mode's own tool change; tools registered or enabled after entry stay live. */
@@ -4955,9 +4964,9 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		this.#resetGoalMode(options?.paused ?? false);
 		if (options?.silent) return;
-		if (options?.reason === "completed") this.showStatus("Goal mode completed.");
-		else if (options?.reason === "dropped") this.showStatus("Goal dropped.");
-		else this.showStatus(options?.paused ? "Goal mode paused." : "Goal mode disabled.");
+		if (options?.reason === "completed") this.showStatus("Goal mode completed.", feedback.receipt);
+		else if (options?.reason === "dropped") this.showStatus("Goal dropped.", feedback.state);
+		else this.showStatus(options?.paused ? "Goal mode paused." : "Goal mode disabled.", feedback.state);
 	}
 
 	/** Leave goal mode (optionally paused): continuation state cleared, status refreshed. */
@@ -5257,7 +5266,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	async #copyPlanToClipboard(content: string): Promise<void> {
 		try {
 			await copyToClipboard(content);
-			this.showStatus("Copied plan to clipboard");
+			this.showStatus("Copied plan to clipboard", feedback.receipt);
 		} catch (error) {
 			this.showWarning(`Failed to copy plan to clipboard: ${errorMessage(error)}`);
 		}
@@ -5319,7 +5328,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		const message = `Saved plan to ${shortenPath(destination)}`;
 		if (review && this.#planReview === review && !this.shell.native()) review.setSaveNotice(message);
-		this.showStatus(message);
+		this.showStatus(message, feedback.receipt);
 	}
 
 	async #openPlanInExternalEditor(planFilePath: string): Promise<void> {
@@ -5352,7 +5361,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			if (result !== null) {
 				await Bun.write(resolvedPath, result);
 				this.#planReview?.setPlanContent(result);
-				this.showStatus("Plan updated in external editor.");
+				this.showStatus("Plan updated in external editor.", feedback.state);
 			}
 		} catch (error) {
 			this.showWarning(`Failed to open external editor: ${errorMessage(error)}`);
@@ -5472,7 +5481,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			});
 			if (autosaved) {
 				const displayPath = truncateToWidth(replaceTabs(shortenPath(autosaved)), TRUNCATE_LENGTHS.CONTENT);
-				this.showStatus(`Saved plan to ${displayPath}.`);
+				this.showStatus(`Saved plan to ${displayPath}.`, feedback.receipt);
 			}
 		} catch (error) {
 			const detail = truncateToWidth(
@@ -5710,6 +5719,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			if (options?.persistModeChange !== false) this.sessionManager.appendModeChange("vibe", { previousTools });
 			this.showStatus(
 				"Vibe mode enabled. You direct fast/good worker sessions; toolset is read + optional parent Todo + vibe tools.",
+				feedback.state,
 			);
 		})();
 		this.#vibeModeEntry = entry;
@@ -5739,6 +5749,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			killed > 0
 				? `Vibe mode disabled. Killed ${killed} worker session${killed === 1 ? "" : "s"}.`
 				: "Vibe mode disabled.",
+			killed > 0 ? feedback.hint : feedback.state,
 		);
 	}
 
@@ -5952,7 +5963,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			return;
 		}
 		await this.#enterGoalMode({ resume: true, silent: true });
-		this.showStatus("Goal mode resumed.");
+		this.showStatus("Goal mode resumed.", feedback.state);
 		this.#scheduleGoalContinuation();
 	}
 
@@ -6601,7 +6612,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		// Reversible decisions first: a refusal leaves the session exactly as it was.
 		if (options?.cancellable !== false && !(await this.session.confirmClose(signal))) {
 			this.#abandonClose();
-			this.showStatus("Session close cancelled");
+			this.showStatus("Session close cancelled", feedback.state);
 			// The refusal covers only this quit, not a pending `ctx.shutdown()`.
 			if (this.shutdownRequested) void this.checkShutdownRequested();
 			return;
@@ -7121,7 +7132,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	async #copyToClipboardWithStatus(text: string): Promise<void> {
 		try {
 			await copyToClipboard(text);
-			this.showStatus("Copied to clipboard");
+			this.showStatus("Copied to clipboard", feedback.receipt);
 		} catch (error) {
 			this.showWarning(`Failed to copy: ${errorMessage(error)}`);
 		}
@@ -7645,8 +7656,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	#dictationCallbacks(target: DictationTarget): SttCallbacks {
 		return {
 			showWarning: (msg: string) => this.showWarning(msg),
-			showStatus: (msg: string) => this.showStatus(msg),
-			clearStatus: () => this.#uiHelpers.clearStatus(),
+			showStatus: (msg: string) => this.showStatus(msg, { key: "dictation" }),
+			clearStatus: () => this.#uiHelpers.clearKeyedStatus("dictation"),
 			onLevel: level => this.#frame.dictationLevel.set(meterValue(voiceEnergy(level))),
 			onStateChange: (state: SttState) => {
 				// Duck assistant speech while the user is talking.
@@ -8019,7 +8030,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		try {
 			const result = await this.session.branchFromBtw(question, assistantMessage, leafId, sessionId, images);
 			if (result.cancelled) {
-				this.showStatus("/btw branch cancelled", { dim: true });
+				this.showStatus("/btw branch cancelled", feedback.state);
 				return;
 			}
 			await this.#disposeSideRequests();

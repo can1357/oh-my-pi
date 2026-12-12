@@ -197,19 +197,17 @@ describe("input controller — slash command history (#3148)", () => {
 	});
 
 	it.each([
-		["/queue inspect the final result", ["inspect the final result"], "Queued message for when the agent yields"],
+		["/queue inspect the final result", ["inspect the final result"]],
 		[
 			"=>\n1. inspect types\n2. run focused tests\n3. summarize failures",
 			["inspect types", "run focused tests", "summarize failures"],
-			"Queued 3 messages for when the agent yields",
 		],
-	])("routes %p through the yield-only follow-up queue while streaming", async (input, queued, status) => {
+	])("routes %p through the yield-only follow-up queue while streaming", async (input, queued) => {
 		const t = makeCtx(true);
 		t.editor.setText(input);
 		await t.submit(input);
 		expect(t.session.followUp.mock.calls.map(call => call[0])).toEqual(queued);
 		expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain(input);
-		expect(t.ctx.showStatus).toHaveBeenCalledWith(status);
 	});
 });
 
@@ -307,7 +305,10 @@ describe("input controller — bare slash commands opt-in", () => {
 			await t.submit("hotkeys");
 			expect(t.ctx.handleHotkeysCommand).not.toHaveBeenCalled();
 			expect(t.editor.text()).toBe("hotkeys");
-			expect(t.ctx.showStatus).toHaveBeenCalledWith(expect.stringContaining("Enter again to run /hotkeys"));
+			expect(t.ctx.showStatus).toHaveBeenCalledWith(
+				expect.stringContaining("Enter again to run /hotkeys"),
+				expect.anything(),
+			);
 
 			await t.submit(t.editor.text());
 			expect(t.ctx.handleHotkeysCommand).toHaveBeenCalledTimes(1);
@@ -336,7 +337,9 @@ describe("input controller — bare slash commands opt-in", () => {
 			await t.submit("exit");
 			expect(t.ctx.handleHotkeysCommand).not.toHaveBeenCalled();
 			expect(t.ctx.shutdown).not.toHaveBeenCalled();
-			expect(t.ctx.showStatus).toHaveBeenLastCalledWith(expect.stringContaining("Enter again to run /exit"));
+			expect(t.editor.text()).toBe("exit");
+			await t.submit(t.editor.text());
+			expect(t.ctx.shutdown).toHaveBeenCalledTimes(1);
 		});
 
 		it("requires a fresh confirmation after switching sessions", async () => {

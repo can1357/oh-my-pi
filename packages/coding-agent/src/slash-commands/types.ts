@@ -1,7 +1,8 @@
 import type { AutocompleteItem } from "../autocomplete/autocomplete";
 import type { Settings } from "../config/settings";
 import type { SlashCommandIconName } from "../modes/view-model/theme/symbols";
-import type { InteractiveModeContext, ShowStatusOptions, SubmittedUserInput } from "../modes/types";
+import type { InteractiveModeContext, SubmittedUserInput } from "../modes/types";
+import type { ShowStatusOptions } from "../modes/view-model/chrome/status-notice";
 import type { ConversationPosition } from "../modes/utils/conversation-position";
 import type { MCPManager } from "../mcp/manager";
 import type { MCPServerConfig } from "../mcp/types";

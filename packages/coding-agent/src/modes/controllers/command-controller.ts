@@ -104,6 +104,7 @@ import {
 	selectChangelogEntries,
 } from "../../utils/changelog";
 import { copyToClipboard } from "../../utils/clipboard";
+import { feedback } from "../view-model/chrome/status-notice";
 import { formatDumpArchiveReport, type SessionDumpArchive } from "../../session/session-dump-format";
 import { openPath } from "../../utils/open";
 import { resumeCommand } from "../../utils/resume-command";
@@ -424,7 +425,7 @@ export class CommandController {
 			// The viewed session: the focused subagent's transcript (plus its own
 			// subagents) from a focused view, otherwise the main session.
 			const filePath = await this.ctx.viewSession.exportToHtml(outputPath, useUserThemes);
-			this.ctx.showStatus(`Session exported to: ${filePath}`);
+			this.ctx.showStatus(`Session exported to: ${filePath}`, feedback.receipt);
 			this.openInBrowser(filePath);
 		} catch (error: unknown) {
 			this.ctx.showError(`Failed to export session: ${error instanceof Error ? error.message : "Unknown error"}`);
@@ -502,7 +503,7 @@ export class CommandController {
 		}
 	}
 
-	handleAdvisorDumpCommand(isRaw = false) {
+	async handleAdvisorDumpCommand(isRaw = false): Promise<void> {
 		try {
 			const advisorHistory = this.ctx.session.formatAdvisorHistoryAsText({ compact: !isRaw });
 			if (advisorHistory === null) {
@@ -513,8 +514,8 @@ export class CommandController {
 				this.ctx.showError("Advisor has no history yet.");
 				return;
 			}
-			copyToClipboard(advisorHistory);
-			this.ctx.showStatus("Advisor history copied to clipboard");
+			await copyToClipboard(advisorHistory);
+			this.ctx.showStatus("Advisor history copied to clipboard", feedback.receipt);
 		} catch (error: unknown) {
 			this.ctx.showError(
 				`Failed to copy advisor history: ${error instanceof Error ? error.message : "Unknown error"}`,
@@ -562,7 +563,7 @@ export class CommandController {
 			loaderView("Sharing session...", () => {
 				loader.abort();
 				restoreEditor();
-				this.ctx.showStatus("Share cancelled");
+				this.ctx.showStatus("Share cancelled", feedback.state);
 			}),
 		);
 		const restoreEditor = () => dialog.close();
@@ -587,7 +588,7 @@ export class CommandController {
 					if (parts.length > 0) this.ctx.showStatus(parts.join("\n"));
 					if (result.url) this.openInBrowser(result.url);
 				} else {
-					this.ctx.showStatus("Session shared");
+					this.ctx.showStatus("Session shared", feedback.receipt);
 				}
 			} catch (err) {
 				if (!loader.signal.aborted) {
@@ -1179,7 +1180,7 @@ export class CommandController {
 		if (action === "sync") {
 			try {
 				await backend.enqueue(agentDir, this.ctx.sessionManager.getCwd(), this.ctx.session);
-				this.ctx.showStatus("Memory consolidation ran.");
+				this.ctx.showStatus("Memory consolidation ran.", feedback.receipt);
 			} catch (error) {
 				this.ctx.showError(`Memory sync failed: ${error instanceof Error ? error.message : String(error)}`);
 			}
@@ -2004,7 +2005,7 @@ export class CommandController {
 				return;
 			}
 			const name = sessionManager.getSessionName()!;
-			this.ctx.showStatus(`Session renamed to "${name}".`);
+			this.ctx.showStatus(`Session renamed to "${name}".`, feedback.state);
 		} catch (err) {
 			if (!isCurrent()) return;
 			this.ctx.showError(`Rename failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -2378,13 +2379,17 @@ export class CommandController {
 			}
 			if (inView()) {
 				const method = completedCompactionMethod(result, effectiveMode);
-				if (method !== "shake" && method !== "spotlight") {
+				const hasDivider = method !== "shake" && method !== "spotlight";
+				if (hasDivider) {
 					this.ctx.rebuildChatFromMessages();
 					// Rebuilding resets the transcript's emission ledger (#12140).
 					this.ctx.shell.host?.replayHistory({ preserveDock: true });
 				}
 				this.ctx.statusLine.refresh();
-				this.ctx.showStatus(compactionLabel(method, "done", currentTheme().symbols));
+				this.ctx.showStatus(
+					compactionLabel(method, "done", currentTheme().symbols),
+					hasDivider ? feedback.state : undefined,
+				);
 			}
 		} catch (error) {
 			if (error instanceof ManualCompactionNoOpError) {

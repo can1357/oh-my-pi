@@ -901,6 +901,16 @@ export class SessionMaintenance {
 		return this.#host.agent.tokenizer;
 	}
 
+	/**
+	 * First entry the active model reads past the compaction it reads (see `buildSessionContext`), or
+	 * undefined when it reads the whole branch. Pruning, shake and smolscan skip entries before it: they
+	 * are summarized away, so rewriting them only churns persisted history. A model that cannot replay a
+	 * newer native compaction reads the raw history behind it, so that history stays in reach.
+	 */
+	#readBoundaryId(entries: readonly SessionEntry[]): string | undefined {
+		return getReadableCompactionEntry(entries, this.#model)?.firstKeptEntryId;
+	}
+
 	/** Frame budget, blob resolution and reading model that rebuild a branch's context as the live session sends it. */
 	get #contextBuildOptions(): BuildSessionContextOptions {
 		return {
@@ -1047,7 +1057,7 @@ export class SessionMaintenance {
 
 	async #pruneToolOutputs(): Promise<{ prunedCount: number; tokensSaved: number } | undefined> {
 		const branchEntries = this.#host.sessionManager.getBranchView();
-		const keepBoundaryId = getLatestCompactionEntry(branchEntries)?.firstKeptEntryId;
+		const keepBoundaryId = this.#readBoundaryId(branchEntries);
 		const model = this.#host.model();
 		const result = pruneToolOutputs(
 			branchEntries,
@@ -1089,7 +1099,7 @@ export class SessionMaintenance {
 		const { supersedeReads, dropUseless } = this.#compactionSettings;
 		if (!supersedeReads && !dropUseless) return undefined;
 		const branchEntries = this.#host.sessionManager.getBranchView();
-		const keepBoundaryId = getLatestCompactionEntry(branchEntries)?.firstKeptEntryId;
+		const keepBoundaryId = this.#readBoundaryId(branchEntries);
 		const model = this.#host.model();
 		const result = pruneSupersededToolResults(
 			branchEntries,
@@ -1223,7 +1233,6 @@ export class SessionMaintenance {
 		};
 		assertCurrent();
 		const branchEntries = manager.getModelBranch();
-		const latestCompaction = getLatestCompactionEntry(branchEntries);
 		const savings: [entryIndex: number, tokens: number][] = [];
 		if (mode === "images") {
 			const delta: ShakeDelta = { ops: [], at: Date.now() };
@@ -1312,11 +1321,7 @@ export class SessionMaintenance {
 		const wire = this.#thinkingWire();
 		const config = this.#withPlanProtection<ShakeConfig>({
 			...(opts.config ?? AGGRESSIVE_SHAKE_CONFIG),
-			// Skip entries summarized away by the latest compaction — shaking them
-			// only churns persisted history with no prompt/cache effect. The cut is
-			// unconditional on the wire (see `buildSessionContext`), so a compaction
-			// the active model cannot replay still hides its prefix from the prompt.
-			keepBoundaryId: latestCompaction?.firstKeptEntryId,
+			keepBoundaryId: this.#readBoundaryId(branchEntries),
 			// A natively replayed turn measures 0 and keeps its thinking, as `/shake thinking` keeps it.
 			thinkingSavings: message => this.#thinkingSavings(message, wire) ?? 0,
 		});
@@ -1819,7 +1824,6 @@ export class SessionMaintenance {
 
 			if (selectedMethod === "spotlight" || selectedMethod === "shake") {
 				const pathEntries = snapshot?.entries ?? manager.getModelBranch();
-				const latestCompaction = getLatestCompactionEntry(pathEntries);
 				const beforeTokens = this.#projectCurrentBranchContextTokens();
 				const targetTokens = compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS;
 				const result =
@@ -1857,7 +1861,7 @@ export class SessionMaintenance {
 				}
 				const compactionResult: CompactionResult = {
 					summary: formatShakeSummary(result),
-					firstKeptEntryId: latestCompaction?.firstKeptEntryId ?? pathEntries[0]?.id ?? "",
+					firstKeptEntryId: this.#readBoundaryId(pathEntries) ?? pathEntries[0]?.id ?? "",
 					tokensBefore: beforeTokens,
 					details: {
 						method: selectedMethod,
@@ -7974,7 +7978,6 @@ export class SessionMaintenance {
 		if (!apiKey) {
 			throw new Error(`smolscan: no API key available for ${smolModel.provider}/${smolModel.id}`);
 		}
-		const latestCompaction = getLatestCompactionEntry(branchEntries);
 		const journal = journalCompletion(this.#host.sessionManager, {
 			purpose: "compaction:smolscan",
 			usageOnly: true,
@@ -7986,7 +7989,7 @@ export class SessionMaintenance {
 			smolModel,
 			apiKey,
 			reasoning: toReasoningEffort(concreteThinkingLevel(resolved.thinkingLevel)),
-			keepBoundaryId: latestCompaction?.firstKeptEntryId,
+			keepBoundaryId: this.#readBoundaryId(branchEntries),
 			query,
 			targetTokens,
 			saveArtifact: text => this.#host.sessionManager.saveArtifact(text),

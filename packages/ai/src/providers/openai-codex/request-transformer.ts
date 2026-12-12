@@ -1,7 +1,7 @@
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { minimumSupportedEffort, requireSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { $env } from "@oh-my-pi/pi-utils";
-import type { Model } from "../../types";
+import type { Model, ReasoningSummary } from "../../types";
 import { stripOpenAIResponsesInternalMetadataForReplay } from "../../utils";
 import {
 	mapOpenAIReasoningEffort,
@@ -29,7 +29,7 @@ const EFFORT_BY_NAME: Record<CodexCallerEffort, Effort> = {
 
 export interface ReasoningConfig {
 	effort: "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "disabled";
-	summary?: "auto" | "concise" | "detailed";
+	summary?: ReasoningSummary;
 	context?: CodexReasoningContext;
 	/** Pro reasoning serving mode (gpt-5.6+ catalog pro aliases). */
 	mode?: "pro";
@@ -59,6 +59,8 @@ export interface InputItem {
 	content?: unknown;
 	internal_chat_message_metadata_passthrough?: unknown;
 	call_id?: string | null;
+	execution?: "client" | "server" | string | null;
+	status?: string | null;
 	name?: string;
 	output?: unknown;
 	arguments?: unknown;
@@ -197,7 +199,12 @@ function filterInput(input: InputItem[] | undefined): InputItem[] | undefined {
 		.map(item =>
 			stripOpenAIResponsesInternalMetadataForReplay(
 				item,
-				item.type !== "computer_call" && item.id != null ? "drop-id" : "preserve",
+				item.type !== "computer_call" &&
+					item.type !== "video_metadata_call" &&
+					item.type !== "video_read_call" &&
+					item.id != null
+					? "drop-id"
+					: "preserve",
 			),
 		);
 }
@@ -303,6 +310,25 @@ function repairToolCallPairs(input: InputItem[]): InputItem[] {
 					type: "message",
 					role: "assistant",
 					content: `[Computer call interrupted before a screenshot was recorded; call_id=${callId}]`,
+				});
+				continue;
+			}
+			if (callKind === "video_metadata") {
+				repaired.push(item, {
+					type: "video_metadata_call_output",
+					execution: "client",
+					call_id: callId,
+					output: CODEX_INTERRUPTED_TOOL_OUTPUT,
+				});
+				continue;
+			}
+			if (callKind === "video_read") {
+				repaired.push(item, {
+					type: "video_read_call_output",
+					execution: "client",
+					call_id: callId,
+					status: "completed",
+					output: CODEX_INTERRUPTED_TOOL_OUTPUT,
 				});
 				continue;
 			}
@@ -530,12 +556,15 @@ export async function transformRequestBody(
 		applyCodexResponsesLiteShape(body);
 	}
 
-	if (options.reasoningOff || options.reasoningEffort !== undefined || responsesLite) {
+	const summary = model.compat.supportsReasoningSummary ? options.reasoningSummary : undefined;
+	if (options.reasoningOff || options.reasoningEffort !== undefined || summary || responsesLite) {
 		const reasoningConfig: Partial<ReasoningConfig> = options.reasoningOff
 			? { effort: "none" }
 			: options.reasoningEffort !== undefined
 				? getReasoningConfig(model, options.reasoningEffort, options)
-				: {};
+				: summary
+					? { summary }
+					: {};
 		body.reasoning = {
 			...body.reasoning,
 			...reasoningConfig,
