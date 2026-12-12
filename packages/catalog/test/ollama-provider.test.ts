@@ -90,6 +90,16 @@ describe("ollama local provider discovery", () => {
 		const { byId } = await discover(["mystery:1b"], () => new Response(null, { status: 500 }));
 		expect(byId.get("mystery:1b")?.contextWindow).toBe(128_000);
 	});
+
+	test("preserves audio and video capabilities from /api/show on local Ollama discovery", async () => {
+		const { byId } = await discover(["qwen-omni:latest", "audio-only:latest"], id => ({
+			capabilities:
+				id === "qwen-omni:latest" ? ["completion", "vision", "audio", "video"] : { completion: true, audio: true },
+			model_info: {},
+		}));
+		expect(byId.get("qwen-omni:latest")?.input).toEqual(["text", "image", "audio", "video"]);
+		expect(byId.get("audio-only:latest")?.input).toEqual(["text", "audio"]);
+	});
 });
 
 test("ollama tool forcing limits named forced tool requests to the selected tool", async () => {

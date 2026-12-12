@@ -3,6 +3,7 @@
  */
 
 import { scheduler } from "node:timers/promises";
+import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { fetchWithRetry, readSseJson, type SseEventObserver } from "@oh-my-pi/pi-utils";
 import { renderDemotedThinking } from "../dialect/demotion";
@@ -13,7 +14,7 @@ import type {
 	AssistantMessage,
 	Context,
 	FetchImpl,
-	ImageContent,
+	MediaContent,
 	Model,
 	ServiceTier,
 	StopReason,
@@ -25,6 +26,7 @@ import type {
 	Usage,
 } from "../types";
 import { shouldSendServiceTier } from "../types";
+import { isUnresolvedBlobRef, unresolvedBlobPlaceholder } from "../utils/blob-ref";
 import { normalizeSystemPrompts, normalizeToolCallId } from "../utils";
 import { transportExhaustedMessages, withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
@@ -48,7 +50,14 @@ import type {
 	UsageMetadata,
 } from "./google-types";
 import { transformMessages } from "./transform-messages";
-import { flattenFallbackMediaBlocks, NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
+import {
+	NON_AUDIO_PLACEHOLDER,
+	NON_VIDEO_PLACEHOLDER,
+	NON_VISION_IMAGE_PLACEHOLDER,
+	sendsAudioInputOnWire,
+	sendsImageInputOnWire,
+	sendsVideoInputOnWire,
+} from "./vision-guard";
 import { assertStreamSucceeded, failStream, finishStream } from "./assistant-stream";
 
 export type {
@@ -62,13 +71,52 @@ export { normalizeSchemaForGoogle };
 
 type GoogleApiType = "google-generative-ai" | "google-vertex";
 
-function convertGoogleImagePart(image: ImageContent): Part {
-	if (image.providerFile?.provider === "google" && image.providerFile.uri) {
-		return { fileData: { fileUri: image.providerFile.uri, mimeType: image.mimeType } };
+/** Format clip offset seconds into the `<s>s` duration string Google APIs expect. */
+export function formatGoogleOffsetSeconds(seconds: number): string {
+	const rounded = Math.round(seconds * 1000) / 1000;
+	return `${rounded}s`;
+}
+
+function isUnresolvedGoogleMediaRef(item: MediaContent): boolean {
+	return (
+		isUnresolvedBlobRef(item.data) &&
+		!item.url &&
+		!(item.providerFile?.provider === "google" && item.providerFile.uri)
+	);
+}
+
+function convertGoogleMediaPart(item: MediaContent, includeVideoMetadata = true): Part {
+	if (isUnresolvedGoogleMediaRef(item)) {
+		return { text: unresolvedBlobPlaceholder(item.type) };
 	}
-	return image.url
-		? { fileData: { fileUri: image.url, mimeType: image.mimeType } }
-		: { inlineData: { mimeType: image.mimeType, data: image.data } };
+	const basePart: Part =
+		item.providerFile?.provider === "google" && item.providerFile.uri
+			? { fileData: { fileUri: item.providerFile.uri, mimeType: item.mimeType } }
+			: item.url
+				? { fileData: { fileUri: item.url, mimeType: item.mimeType } }
+				: { inlineData: { mimeType: item.mimeType, data: item.data } };
+	if (
+		includeVideoMetadata &&
+		item.type === "video_data" &&
+		(item.startOffsetSec !== undefined || item.endOffsetSec !== undefined || item.fps !== undefined)
+	) {
+		basePart.videoMetadata = {
+			...(item.startOffsetSec !== undefined ? { startOffset: formatGoogleOffsetSeconds(item.startOffsetSec) } : {}),
+			...(item.endOffsetSec !== undefined ? { endOffset: formatGoogleOffsetSeconds(item.endOffsetSec) } : {}),
+			...(item.fps !== undefined ? { fps: item.fps } : {}),
+		};
+	}
+	return basePart;
+}
+
+function attachedMediaSummary(items: readonly MediaContent[]): string {
+	const first = items[0]?.type;
+	if (items.every(item => item.type === first)) {
+		if (first === "audio") return "(see attached audio)";
+		if (first === "video_data") return "(see attached video)";
+		return "(see attached image)";
+	}
+	return "(see attached media)";
 }
 
 /**
@@ -218,9 +266,10 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 	const contents: Content[] = [];
 	const emittedToolCallNames = new Map<string, string>();
 	const callOrder = new FunctionCallOrder();
-
+	const supportsImages = sendsImageInputOnWire(model);
+	const supportsAudio = sendsAudioInputOnWire(model);
+	const supportsVideo = sendsVideoInputOnWire(model);
 	const transformedMessages = transformMessages(context.messages, model, id => normalizeToolCallId(id));
-
 	// Gemini < 3 image tool results go in a separate user turn, but parallel tool results must
 	// stay a single contiguous functionResponse turn ("number of function response parts is not
 	// equal to number of function call parts"). Buffer image turns and flush them only after the
@@ -244,23 +293,48 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 					parts: [{ text: msg.content.toWellFormed() }],
 				});
 			} else {
-				const supportsImages = model.input.includes("image");
 				const parts: Part[] = [];
 				let omittedImages = false;
-				for (const item of flattenFallbackMediaBlocks(msg.content)) {
-					if (item.type === "text") {
-						const text = item.text.toWellFormed();
-						if (text.trim().length === 0) continue;
-						parts.push({ text });
-					} else if (supportsImages) {
-						parts.push(convertGoogleImagePart(item));
-					} else {
-						omittedImages = true;
+				let omittedAudio = false;
+				let omittedVideo = false;
+				for (const item of msg.content) {
+					switch (item.type) {
+						case "text": {
+							const text = item.text.toWellFormed();
+							if (text.trim().length === 0) continue;
+							parts.push({ text });
+							break;
+						}
+						case "image":
+							if (supportsImages) parts.push(convertGoogleMediaPart(item));
+							else omittedImages = true;
+							break;
+						case "audio":
+							if (supportsAudio) parts.push(convertGoogleMediaPart(item));
+							else omittedAudio = true;
+							break;
+						case "video_data":
+							if (supportsVideo) parts.push(convertGoogleMediaPart(item));
+							else if (item.preview) {
+								if (supportsImages) parts.push(convertGoogleMediaPart(item.preview));
+								else omittedImages = true;
+							} else {
+								omittedVideo = true;
+							}
+							break;
+						case "video":
+							if (item.preview) {
+								if (supportsImages) parts.push(convertGoogleMediaPart(item.preview));
+								else omittedImages = true;
+							} else {
+								omittedVideo = true;
+							}
+							break;
 					}
 				}
-				if (omittedImages) {
-					parts.push({ text: NON_VISION_IMAGE_PLACEHOLDER });
-				}
+				if (omittedImages) parts.push({ text: NON_VISION_IMAGE_PLACEHOLDER });
+				if (omittedAudio) parts.push({ text: NON_AUDIO_PLACEHOLDER });
+				if (omittedVideo) parts.push({ text: NON_VIDEO_PLACEHOLDER });
 				if (parts.length === 0) continue;
 				contents.push({
 					role: "user",
@@ -338,38 +412,106 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 				parts,
 			});
 		} else if (msg.role === "toolResult") {
-			// Extract text and image content
-			const supportsImages = model.input.includes("image");
-			const textContent = msg.content.filter((c): c is TextContent => c.type === "text");
-			const textResult = textContent.map(c => c.text).join("\n");
-			const imageContent = supportsImages ? msg.content.filter((c): c is ImageContent => c.type === "image") : [];
-			const omittedImages = !supportsImages && msg.content.some((c): c is ImageContent => c.type === "image");
-
+			// Extract text and media content
+			const textParts: string[] = [];
+			const mediaContent: MediaContent[] = [];
+			const unresolvedPlaceholders: string[] = [];
+			const addUnresolvedPlaceholder = (type: MediaContent["type"]) => {
+				const placeholder = unresolvedBlobPlaceholder(type);
+				if (!unresolvedPlaceholders.includes(placeholder)) unresolvedPlaceholders.push(placeholder);
+			};
+			let omittedImages = false;
+			let omittedAudio = false;
+			let omittedVideo = false;
+			for (const item of msg.content) {
+				switch (item.type) {
+					case "text":
+						textParts.push(item.text);
+						break;
+					case "image":
+						if (!supportsImages) omittedImages = true;
+						else if (isUnresolvedGoogleMediaRef(item)) addUnresolvedPlaceholder(item.type);
+						else mediaContent.push(item);
+						break;
+					case "audio":
+						if (!supportsAudio) omittedAudio = true;
+						else if (isUnresolvedGoogleMediaRef(item)) addUnresolvedPlaceholder(item.type);
+						else mediaContent.push(item);
+						break;
+					case "video_data":
+						if (!supportsVideo) {
+							if (item.preview) {
+								if (!supportsImages) omittedImages = true;
+								else if (isUnresolvedGoogleMediaRef(item.preview)) addUnresolvedPlaceholder("image");
+								else mediaContent.push(item.preview);
+							} else {
+								omittedVideo = true;
+							}
+						} else if (isUnresolvedGoogleMediaRef(item)) {
+							addUnresolvedPlaceholder(item.type);
+						} else {
+							mediaContent.push(item);
+						}
+						break;
+					case "video":
+						if (item.preview) {
+							if (!supportsImages) omittedImages = true;
+							else if (isUnresolvedGoogleMediaRef(item.preview)) addUnresolvedPlaceholder("image");
+							else mediaContent.push(item.preview);
+						} else {
+							omittedVideo = true;
+						}
+						break;
+				}
+			}
+			const textResult = textParts.join("\n").toWellFormed();
 			const hasText = textResult.length > 0;
-			const hasImages = imageContent.length > 0;
+			const hasMedia = mediaContent.length > 0;
 
-			// Gemini 3+ models support multimodal function responses with images nested inside
-			// functionResponse.parts. Gemini < 3 still needs a separate user image turn.
+			// Gemini 3+ nests images in functionResponse.parts; audio and video require
+			// Gemini 4+ (`multimodal-function-response-media`) without videoMetadata.
 			const modelSupportsMultimodalFunctionResponse = model.compat.multimodalFunctionResponse;
+			const supportsFunctionResponseMedia =
+				modelSupportsMultimodalFunctionResponse &&
+				resolveCatalogPolicy(model).multimodalFunctionResponseMedia === true;
+			const nestedMedia: MediaContent[] = [];
+			const followUpMedia: MediaContent[] = [];
+			for (const item of mediaContent) {
+				const hasVideoMeta =
+					item.type === "video_data" &&
+					(item.startOffsetSec !== undefined || item.endOffsetSec !== undefined || item.fps !== undefined);
+				const canNest =
+					modelSupportsMultimodalFunctionResponse &&
+					(item.type === "image" || (supportsFunctionResponseMedia && !hasVideoMeta));
+				if (canNest) nestedMedia.push(item);
+				else followUpMedia.push(item);
+			}
 
+			const placeholderList = [
+				...(omittedImages ? [NON_VISION_IMAGE_PLACEHOLDER] : []),
+				...(omittedAudio ? [NON_AUDIO_PLACEHOLDER] : []),
+				...(omittedVideo ? [NON_VIDEO_PLACEHOLDER] : []),
+				...unresolvedPlaceholders,
+			];
 			// Use "output" key for success, "error" key for errors as per SDK documentation
-			const responseValue = omittedImages
-				? [hasText ? textResult.toWellFormed() : "", NON_VISION_IMAGE_PLACEHOLDER].filter(Boolean).join("\n")
-				: hasText
-					? textResult.toWellFormed()
-					: hasImages
-						? "(see attached image)"
-						: "";
+			const responseValue =
+				placeholderList.length > 0
+					? [hasText ? textResult : "", ...placeholderList].filter(Boolean).join("\n")
+					: hasText
+						? textResult
+						: hasMedia
+							? attachedMediaSummary(mediaContent)
+							: "";
 
-			const imageParts = imageContent.map(convertGoogleImagePart);
-
+			const nestedMediaParts = nestedMedia.map(item => convertGoogleMediaPart(item, false));
+			const followUpMediaParts = followUpMedia.map(item => convertGoogleMediaPart(item, true));
 			const includeId = model.compat.supportsFunctionPartId;
 			const emittedName = emittedToolCallNames.get(msg.toolCallId);
 			const functionResponsePart: Part = {
 				functionResponse: {
 					name: emittedName ?? msg.toolName,
 					response: msg.isError ? { error: responseValue } : { output: responseValue },
-					...(hasImages && modelSupportsMultimodalFunctionResponse && { parts: imageParts }),
+					...(nestedMediaParts.length > 0 && { parts: nestedMediaParts }),
 					...(includeId ? { id: msg.toolCallId } : {}),
 				},
 			};
@@ -387,11 +529,13 @@ export function convertMessages<T extends GoogleApiType>(model: Model<T>, contex
 				});
 			}
 
-			// For Gemini < 3, buffer images for a separate user message after the functionResponse turn
-			if (hasImages && !modelSupportsMultimodalFunctionResponse) {
+			// Buffer un-nested tool media (Gemini < 3, Gemini 3 audio/video, or clips carrying videoMetadata)
+			// into a follow-up user message after the functionResponse turn.
+			if (followUpMediaParts.length > 0) {
+				const allImages = followUpMedia.every(item => item.type === "image");
 				pendingToolImages.push({
 					ordinal: callOrder.ordinal(msg.toolCallId),
-					parts: [{ text: "Tool result image:" }, ...imageParts],
+					parts: [{ text: allImages ? "Tool result image:" : "Tool result media:" }, ...followUpMediaParts],
 				});
 			}
 		}

@@ -7,7 +7,7 @@ import {
 	inheritReferenceThinking,
 	resolveModelReference,
 } from "@oh-my-pi/pi-catalog/identity";
-import { runnerApiKind } from "@oh-my-pi/pi-catalog/types";
+import { type InputModality, runnerApiKind } from "@oh-my-pi/pi-catalog/types";
 import { logger } from "@oh-my-pi/pi-utils";
 import { type ConfigHeaderResolver, type ConfigHeaderSource, createConfigHeaderResolver } from "./resolve-config-value";
 import { type ModelPatch, mergeCompat, mergeRemoteCompactionConfig } from "./model-patch";
@@ -159,7 +159,7 @@ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: 
 			reference,
 			resolvedModel.providerType ?? resolvedModel.provider,
 		),
-		input: input as ("text" | "image" | "audio")[],
+		input: input as InputModality[],
 		imageInputDecoder: resolvedModel.imageInputDecoder,
 		imageCountBudget: resolvedModel.imageCountBudget,
 		snapcompactShape: resolvedModel.snapcompactShape,
@@ -196,6 +196,8 @@ export function finalizeCustomModel(resolvedModel: CustomModelOverlay, options: 
 	// Explicit custom limits outrank the catalog `limits-patch` buildModel applied.
 	if (resolvedModel.contextWindow !== undefined) built.contextWindow = resolvedModel.contextWindow;
 	if (resolvedModel.maxTokens !== undefined) built.maxTokens = resolvedModel.maxTokens;
+	// Explicit custom input modalities outrank catalog `input-modalities` rules, matching `applyModelPatch`.
+	if (resolvedModel.input !== undefined) built.input = [...resolvedModel.input];
 	return built;
 }
 

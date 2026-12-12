@@ -2796,6 +2796,8 @@ export interface ResponseInputAudio {
 	 * The type of the input item. Always `input_audio`.
 	 */
 	type: "input_audio";
+	/** Explicit OpenAI prompt-cache breakpoint. */
+	prompt_cache_breakpoint?: { mode: "explicit"; ttl?: "30m" | "12h" } | null;
 }
 export declare namespace ResponseInputAudio {
 	interface InputAudio {
@@ -2806,7 +2808,7 @@ export declare namespace ResponseInputAudio {
 		/**
 		 * The format of the audio data. Currently supported formats are `mp3` and `wav`.
 		 */
-		format: "mp3" | "wav";
+		format: string;
 	}
 }
 export type ResponseInputAudioFormat =
@@ -2940,14 +2942,27 @@ export interface VideoReadTool {
 }
 
 /**
- * A text, image, file, audio, or video reference input to the model.
+ * A video input part (OpenRouter Responses extension).
+ */
+export interface ResponseInputVideo {
+	/** Always `input_video`. */
+	type: "input_video";
+	/** URL or base64 data URL of the video. */
+	video_url: string;
+	/** Explicit OpenAI prompt-cache breakpoint. */
+	prompt_cache_breakpoint?: { mode: "explicit" };
+}
+/**
+ * A text, image, file, audio, or video input to the model.
  */
 export type ResponseInputContent =
 	| ResponseInputText
 	| ResponseInputImage
 	| ResponseInputFile
+	| ResponseInputAudio
 	| ResponseInputAudioURL
 	| ResponseInputAudioFile
+	| ResponseInputVideo
 	| ResponseInputVideoReference;
 /**
  * A file input to the model.

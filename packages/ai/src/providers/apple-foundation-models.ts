@@ -29,7 +29,7 @@ import { clearStreamingPartialJson, kStreamingLastParseLen, kStreamingPartialJso
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { decodeFoundationModelsArguments, toFoundationModelsSchema, toolWireSchema } from "../utils/schema";
 import { transformMessages } from "./transform-messages";
-import { joinTextWithImagePlaceholder, partitionVisionContent } from "./vision-guard";
+import { joinTextWithMediaPlaceholders, partitionVisionContent } from "./vision-guard";
 import { createInitialAssistantMessage, failStream, finishStream } from "./assistant-stream";
 
 /** Options for the `apple-foundation-models` API. */
@@ -132,7 +132,7 @@ function toParts(
 ): Part[] {
 	if (typeof content === "string") return [{ type: "text", text: content }];
 	const { textBlocks, imageBlocks, omittedImages } = partitionVisionContent(content, supportsImages);
-	const text = joinTextWithImagePlaceholder(textBlocks.map(block => block.text).join("\n"), omittedImages);
+	const text = joinTextWithMediaPlaceholders(textBlocks.map(block => block.text).join("\n"), { omittedImages });
 	const parts: Part[] = text ? [{ type: "text", text }] : [];
 	for (const image of imageBlocks) parts.push({ type: "image", data: image.data, label: `image-${++images.count}` });
 	return parts;

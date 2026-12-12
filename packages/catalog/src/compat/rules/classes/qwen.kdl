@@ -76,4 +76,21 @@ class "qwen" {
 			strip-image-input #true
 		}
 	}
+	family "omni" {
+		media-tokenization {
+			audio-tokens-per-sec 25
+			video-tokens-per-sec 256
+			video-audio-tokens-per-sec 25
+		}
+	}
+	on "vllm" "sglang" {
+		family "omni" {
+			input-modalities "text" "image" "audio" "video"
+			use-audio-in-video #true
+			models "*captioner*" {
+				input-modalities "text" "audio"
+				use-audio-in-video #false
+			}
+		}
+	}
 }

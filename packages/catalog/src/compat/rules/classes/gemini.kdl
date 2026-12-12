@@ -191,6 +191,9 @@ class "gemini" {
 		// Replaces the Gemini 3+ mandatory-reasoning fallback.
 		thinking-requires-effort #true
 	}
+	revision ">=4" {
+		multimodal-function-response-media #true
+	}
 	// Gemini 3+ takes `thinkingLevel` on the native Google transports; Gemini 4
 	// rejects `thinkingBudget` outright (400 "Use thinking level instead").
 	on-api "google-generative-ai" "google-vertex" {
@@ -253,4 +256,22 @@ class "gemini" {
 	snapcompact-variant "8on22-bw"
 	snapcompact-dense-max-frame-size 1568
 	snapcompact-frame-size 2048
+}
+
+// Gemini chat models natively accept text, image, audio, and video across Gemini transports.
+class "gemini" {
+	on-api "google-generative-ai" "google-vertex" "google-interactions" "openrouter" {
+		input-modalities "text" "image" "audio" "video"
+		models "*image*" "*banana*" "*computer-use*" {
+			input-modalities "text" "image"
+		}
+		models "*tts*" {
+			input-modalities "text"
+		}
+	}
+	media-tokenization {
+		audio-tokens-per-sec 32
+		video-tokens-per-sec 263
+		video-audio-tokens-per-sec 32
+	}
 }

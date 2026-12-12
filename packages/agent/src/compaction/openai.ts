@@ -29,17 +29,26 @@ import {
 	applySessionHeader,
 	resolveOpenCodeGoCacheAffinity,
 } from "@oh-my-pi/pi-ai/providers/inference-headers";
+import type { ResponseInputContent } from "@oh-my-pi/pi-ai/providers/openai-responses-wire";
 import {
 	convertResponsesInputAudio,
+	convertResponsesInputVideo,
 	convertResponsesInputVideoReference,
 	encodeResponsesToolResultOutput,
 	getOpenAIPromptCacheKey,
 	hoistInterleavedResponsesToolBatchMessages,
+	isOpenAIAudioFormatAllowed,
 	modelSupportsVideoRead,
 	parseAzureDeploymentNameMap,
 	parseTextSignature,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
+import {
+	NON_AUDIO_PLACEHOLDER,
+	NON_VIDEO_PLACEHOLDER,
+	sendsAudioInputOnWire,
+	sendsVideoInputOnWire,
+} from "@oh-my-pi/pi-ai/providers/vision-guard";
 import type {
 	AssistantMessage,
 	CodexCompactionContext,
@@ -692,8 +701,15 @@ export function buildOpenAiNativeHistory(
 	previousReplacementHistory?: Array<Record<string, unknown>>,
 	supportsImageDetailOriginal = false,
 ): Array<Record<string, unknown>> {
-	const supportsAudio = model.input.includes("audio");
+	const supportsAudio = sendsAudioInputOnWire(model);
+	const supportsVideo = sendsVideoInputOnWire(model);
 	const supportsVideoRead = modelSupportsVideoRead(model);
+	const audioInputFormat =
+		model.compat !== undefined && "openaiAudioInputFormat" in model.compat
+			? model.compat.openaiAudioInputFormat
+			: undefined;
+	const allowedAudioFormats =
+		model.compat !== undefined && "openaiAudioFormats" in model.compat ? model.compat.openaiAudioFormats : undefined;
 	const input: Array<Record<string, unknown>> = previousReplacementHistory
 		? adaptComputerHistoryForCompaction(
 				[...degradeUnresolvedBlobHistoryItems(previousReplacementHistory)],
@@ -711,7 +727,17 @@ export function buildOpenAiNativeHistory(
 	const videoReadCallIds = new Set<string>();
 	const demotedComputerCallIds = new Set<string>();
 	addOpenAiCallIds(input, knownCallIds, customCallIds, computerCallIds, videoMetadataCallIds, videoReadCallIds);
+	const pendingToolResultMedia: ResponseInputContent[] = [];
+	const flushPendingToolResultMedia = (): void => {
+		if (pendingToolResultMedia.length === 0) return;
+		input.push({
+			type: "message",
+			role: "user",
+			content: pendingToolResultMedia.splice(0) as unknown as Array<Record<string, unknown>>,
+		});
+	};
 	for (const message of transformedMessages) {
+		if (message.role !== "toolResult") flushPendingToolResultMedia();
 		if (message.role === "user" || message.role === "developer") {
 			const providerPayload = (message as { providerPayload?: AssistantMessage["providerPayload"] }).providerPayload;
 			const rawHistoryItems = getOpenAIResponsesHistoryItems(providerPayload, model.provider);
@@ -770,8 +796,28 @@ export function buildOpenAiNativeHistory(
 						});
 						continue;
 					}
-					if (block.type === "audio" && supportsAudio) {
-						contentBlocks.push(convertResponsesInputAudio(block) as unknown as Record<string, unknown>);
+					if (block.type === "audio") {
+						if (supportsAudio && isOpenAIAudioFormatAllowed(allowedAudioFormats, block.mimeType)) {
+							contentBlocks.push(
+								convertResponsesInputAudio(block, audioInputFormat) as unknown as Record<string, unknown>,
+							);
+						} else {
+							contentBlocks.push({ type: "input_text", text: NON_AUDIO_PLACEHOLDER });
+						}
+						continue;
+					}
+					if (block.type === "video_data") {
+						if (supportsVideo) {
+							contentBlocks.push(convertResponsesInputVideo(block) as unknown as Record<string, unknown>);
+						} else if (block.preview && !isUnresolvedBlobRef(block.preview.data)) {
+							contentBlocks.push({
+								type: "input_image",
+								detail: "auto",
+								image_url: block.preview.url ?? `data:${block.preview.mimeType};base64,${block.preview.data}`,
+							});
+						} else {
+							contentBlocks.push({ type: "input_text", text: NON_VIDEO_PLACEHOLDER });
+						}
 						continue;
 					}
 					if (block.type === "video") {
@@ -785,7 +831,10 @@ export function buildOpenAiNativeHistory(
 								detail: "auto",
 								image_url: block.preview.url ?? `data:${block.preview.mimeType};base64,${block.preview.data}`,
 							});
+						} else {
+							contentBlocks.push({ type: "input_text", text: NON_VIDEO_PLACEHOLDER });
 						}
+						continue;
 					}
 				}
 			}
@@ -992,7 +1041,12 @@ export function buildOpenAiNativeHistory(
 
 		if (message.role === "toolResult") {
 			const normalized = normalizeResponsesToolCallId(message.toolCallId);
-			const { output, outputText } = encodeResponsesToolResultOutput(message, model, supportsImageDetailOriginal);
+			const { output, outputText } = encodeResponsesToolResultOutput(
+				message,
+				model,
+				supportsImageDetailOriginal,
+				pendingToolResultMedia,
+			);
 			if (demotedComputerCallIds.has(normalized.callId)) {
 				const resultItem =
 					message.providerMetadata?.type === "computer"
@@ -1077,7 +1131,7 @@ export function buildOpenAiNativeHistory(
 
 		msgIndex++;
 	}
-
+	flushPendingToolResultMedia();
 	for (let index = 0; index < input.length; index++) {
 		input[index] = stripOpenAIResponsesInternalMetadataForReplay(input[index]!);
 	}

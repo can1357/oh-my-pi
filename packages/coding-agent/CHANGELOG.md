@@ -6,6 +6,8 @@
 
 - Choose `/effort persistent` or `--thinking persistent` on supported Codex models such as GPT-6.3 Astra for long-running work with a renewable task deadline.
 - Read a file or directory at a Git revision with `git://show/<rev>:<path>`, without checking it out.
+- Custom model definitions in `models.yml` now accept `audio` and `video` input modalities without dropping them ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715)).
+- Native audio and video files work directly in `read` (including `:start-end` clip slicing and `:grid` fallback), container remuxing, and automatic audio format transcoding ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715)).
 
 ### Changed
 
