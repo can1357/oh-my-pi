@@ -53,28 +53,44 @@ describe("figure series colors", () => {
 	});
 });
 
-/** The six series colors Tern computes from {@link FIGURE_SERIES_CSS} for a theme whose accent is `accent`. */
+/** The six series colors Tern computes from {@link FIGURE_SERIES_CSS} for a figure whose accent is `accent`. */
 function sheetSeries(accent: string): string[] {
 	const declared = new Map([...FIGURE_SERIES_CSS.matchAll(/--fig-c(\d):([^;}]+)/g)].map(m => [Number(m[1]), m[2]!]));
 	const base = hexToOklch(accent);
 	const hue = Number.isFinite(base.h) ? base.h : 0;
 	return [1, 2, 3, 4, 5, 6].map(i => {
 		const value = declared.get(i) ?? "";
-		if (value.startsWith("var(--omp-accent")) return accent;
-		const turned = /^oklch\(from var\(--fig-c1\) l max\(c,([\d.]+)\) calc\(h \+ (\d+)\)\)$/.exec(value);
+		if (value === "var(--fig-accent)") return accent;
+		const turned =
+			/^oklch\(from var\(--fig-c1\) clamp\(([\d.]+),l,([\d.]+)\) max\(c,([\d.]+)\) calc\(h \+ (\d+)\)\)$/.exec(
+				value,
+			);
 		if (!turned) throw new Error(`--fig-c${i}: ${value}`);
-		return oklchToHex({ l: base.l, c: Math.max(base.c, Number(turned[1])), h: (hue + Number(turned[2])) % 360 });
+		const [low, high, chroma, turn] = turned.slice(1).map(Number) as [number, number, number, number];
+		return oklchToHex({
+			l: Math.min(high, Math.max(low, base.l)),
+			c: Math.max(base.c, chroma),
+			h: (hue + turn) % 360,
+		});
 	});
+}
+
+/** Whether two of `colors` are less than OKLab 0.05 apart: hard to tell apart in a chart. */
+function crowded(colors: readonly string[]): boolean {
+	return colors.some((color, at) => colors.slice(at + 1).some(other => oklabDistance(color, other) < 0.05));
 }
 
 describe("Tern figure series sheet", () => {
 	// Tern took `--c1`…`--c6` from the theme's six syntax colors, which repeat in 41 built-in themes (titanium drew
 	// series 1 and 4 in one blue); the sheet turns the accent instead.
 	it("gives six visibly distinct series colors in every built-in theme", () => {
-		const close = Object.keys(builtinThemes()).filter(name => {
-			const colors = sheetSeries(loadThemeSync(name).hex("accent"));
-			return colors.some((color, at) => colors.slice(at + 1).some(other => oklabDistance(color, other) < 0.05));
-		});
+		const close = Object.keys(builtinThemes()).filter(name =>
+			crowded(sheetSeries(loadThemeSync(name).hex("accent"))),
+		);
 		expect(close).toEqual([]);
+	});
+
+	it("keeps series apart for a white or black accent, which a Tern CSS theme may set", () => {
+		expect(["#ffffff", "#000000", "#f0f0f0", "#101010"].filter(accent => crowded(sheetSeries(accent)))).toEqual([]);
 	});
 });
