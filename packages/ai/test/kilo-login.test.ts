@@ -1,4 +1,5 @@
 import { afterEach, expect, it, mock } from "bun:test";
+import { REMOTE_REFRESH_SENTINEL } from "@oh-my-pi/pi-ai/auth-storage";
 import { refreshKiloToken, signOutKilo } from "../src/registry/oauth/kilo";
 import type { OAuthAuthInfo, OAuthCredentials } from "../src/registry/oauth/types";
 import { captureFetch, loginWith } from "./helpers/uai9";
@@ -121,8 +122,10 @@ it("runs the device flow: fixed device page, first-poll delay, issued_tokens sel
 		orgName: "Org Nine",
 		scope: "kilo-gateway:inference kilo-gateway:profile.read",
 	});
-	expect(credential.refreshExpires).toBeGreaterThan(Date.now());
-	expect(credential.refreshExpires).toBeLessThanOrEqual(Date.now() + 86_400_000 + 5_000);
+	// UTS enforces a sliding idle expiry server-side, so the client must not
+	// record the login-time deadline as `refreshExpires` (a later rotation
+	// would be clamped to it by `mergeRefreshedCredential`).
+	expect(credential.refreshExpires).toBeUndefined();
 	const tokenPosts = requests.filter(request => request.url === TOKEN_URL);
 	expect(tokenPosts).toHaveLength(2);
 	for (const request of requests.filter(r => r.url !== "https://ai-gateway.kilo.ai/api/v1/profile")) {
@@ -158,6 +161,11 @@ it("ignores profile labels when the nested profile organization does not match t
 	expect(credential.email).toBe("jwt@example.com");
 	expect(credential.orgName).toBeUndefined();
 	expect(credential.orgId).toBe("org-9");
+});
+
+it("rejects a token response whose refresh_token_expires_in is not positive", async () => {
+	const { fetch } = utsFetch(() => Response.json({ ...tokenResponse(), refresh_token_expires_in: 0 }));
+	await expect(loginWith("kilo-device", { fetch })).rejects.toThrow("failed validation");
 });
 
 it("selects no top-level fallback when the inference token is missing", async () => {
@@ -312,6 +320,24 @@ it("sign-out revokes with the stored refresh token only, and legacy rows revoke 
 
 	await signOutKilo({ ...stored, refresh: "" }, { fetch: fetchImpl });
 	expect(calls).toHaveLength(1);
+});
+
+it("sign-out refuses broker-redacted sentinel rows without posting a revoke", async () => {
+	let posts = 0;
+	const fetchImpl = (async () => {
+		posts += 1;
+		return new Response(null, { status: 200 });
+	}) as unknown as typeof fetch;
+	const stored: OAuthCredentials = {
+		refresh: REMOTE_REFRESH_SENTINEL,
+		access: "access-secret",
+		expires: Date.now() + 1000,
+		accountId: SUB,
+	};
+	await expect(signOutKilo(stored, { fetch: fetchImpl })).rejects.toThrow(
+		"Kilo grant is stored on the auth broker, so this client cannot revoke it remotely. Revoke access at https://uts.kiloapps.io/signin/apps.",
+	);
+	expect(posts).toBe(0);
 });
 
 it("sign-out failure warns toward the UTS apps page", async () => {

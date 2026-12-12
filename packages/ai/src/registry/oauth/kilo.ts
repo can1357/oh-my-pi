@@ -39,7 +39,7 @@ const tokenResponseSchema = type({
 	"scope?": "string",
 	"expires_in?": "number",
 	"refresh_token?": "string",
-	"refresh_token_expires_in?": "number",
+	"refresh_token_expires_in?": "number.integer",
 });
 const deviceAuthorizationSchema = type({
 	device_code: "string",
@@ -191,6 +191,9 @@ async function credentialsFromTokenResponse(
 ): Promise<OAuthCredentials> {
 	const parsed = tokenResponseSchema(raw);
 	if (parsed instanceof type.errors) throw schemaMalformed("token");
+	if (parsed.refresh_token_expires_in !== undefined && !(parsed.refresh_token_expires_in > 0)) {
+		throw schemaMalformed("token");
+	}
 	const inference = selectIssuedToken(parsed.issued_tokens, INFERENCE_SCOPE);
 	if (!inference) {
 		throw oauthProblem("Kilo token response has no unique kilo-gateway:inference bearer", {
@@ -240,13 +243,13 @@ async function credentialsFromTokenResponse(
 				? claims.expSeconds * 1000
 				: Date.now();
 	const grantedScopes = [INFERENCE_SCOPE, ...(profileToken ? [PROFILE_SCOPE] : [])];
-	const refreshExpires =
-		typeof parsed.refresh_token_expires_in === "number" && parsed.refresh_token_expires_in > 0
-			? Date.now() + parsed.refresh_token_expires_in * 1000
-			: undefined;
 	return {
+		// Deliberately no `refreshExpires`: UTS enforces a sliding idle expiry
+		// (with a hard ceiling) server-side, so recording the initial login's
+		// deadline would let `mergeRefreshedCredential` clamp every later
+		// rotation to that first timestamp. The field is still validated
+		// above (positive integer when present) as part of the token schema.
 		refresh: parsed.refresh_token,
-		...(refreshExpires !== undefined ? { refreshExpires } : {}),
 		access: inference.access_token,
 		expires,
 		accountId: claims.sub,
@@ -542,9 +545,18 @@ export async function refreshKiloToken(credentials: OAuthCredentials, signal?: A
 
 export async function signOutKilo(credentials: OAuthCredentials, options: SignOutOptions = {}): Promise<void> {
 	const storedRefresh = credentials.refresh;
-	// Legacy logins (and broker-redacted rows) are removed locally only; the
-	// authoritative refresh token never leaves this machine for them.
-	if (!storedRefresh || storedRefresh === REMOTE_REFRESH_SENTINEL) return;
+	// Refresh-less legacy logins hold no UTS grant and are removed locally only.
+	if (!storedRefresh) return;
+	// Broker-redacted rows carry only the sentinel here; the authoritative
+	// grant lives on the broker host, so this client cannot revoke it. Fail
+	// loudly (the caller still removes the row and surfaces `signOutError`)
+	// instead of silently reporting Disconnect as a successful revocation.
+	if (storedRefresh === REMOTE_REFRESH_SENTINEL) {
+		throw oauthProblem(
+			`Kilo grant is stored on the auth broker, so this client cannot revoke it remotely. Revoke access at ${KILO_MANAGE_URL}.`,
+			{ kind: "configuration" },
+		);
+	}
 	const fetchImpl: FetchImpl = options.fetch ?? fetch;
 	let response: Response;
 	try {

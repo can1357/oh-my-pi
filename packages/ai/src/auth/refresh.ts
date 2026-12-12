@@ -733,6 +733,37 @@ export class OAuthRefresher {
 		let keepLease = false;
 		let saved = false;
 		try {
+			// Strict single-use rotation (Kilo/UTS): durably reserve this exact
+			// refresh token before POSTing it. Only a provider
+			// `429 temporarily_unavailable` converts the reservation to a retry
+			// window; an unresolved reservation blocks any replay. Reserve
+			// BEFORE arming the lease-renewal loop or the backstop timer: if
+			// the reservation throws (e.g. SQLITE_BUSY), no timer exists yet
+			// to leak and no backstop rejection is left unhandled; the outer
+			// `finally` still leaves the lease.
+			const checkpointStore = this.#deps.store;
+			const checkpointFingerprint =
+				provider === "kilo" &&
+				current.refresh.length > 0 &&
+				current.refresh !== "__remote__" &&
+				typeof checkpointStore.reserveRefreshCheckpoint === "function"
+					? new Bun.CryptoHasher("sha256").update(current.refresh).digest("hex")
+					: undefined;
+			let checkpointReserved = false;
+			let checkpointBlocked = false;
+			if (checkpointFingerprint !== undefined) {
+				const reservation = checkpointStore.reserveRefreshCheckpoint!(
+					row.id,
+					checkpointFingerprint,
+					owner,
+					Date.now(),
+				);
+				if (reservation.state === "retry") {
+					return { failure: new CheckpointRetryError(reservation.retryAfterMs) };
+				}
+				if (reservation.state === "blocked") checkpointBlocked = true;
+				else checkpointReserved = true;
+			}
 			const leaseRenewalStop = new AbortController();
 			let leaseRenewalError: unknown;
 			const leaseRenewal =
@@ -794,37 +825,7 @@ export class OAuthRefresher {
 				OAUTH_REFRESH_EXCHANGE_BACKSTOP_MS,
 			);
 
-			// Strict single-use rotation (Kilo/UTS): durably reserve this exact
-			// refresh token before POSTing it. Only a provider
-			// `429 temporarily_unavailable` converts the reservation to a retry
-			// window; an unresolved reservation blocks any replay.
-			const checkpointStore = this.#deps.store;
-			const checkpointFingerprint =
-				provider === "kilo" &&
-				current.refresh.length > 0 &&
-				current.refresh !== "__remote__" &&
-				typeof checkpointStore.reserveRefreshCheckpoint === "function"
-					? new Bun.CryptoHasher("sha256").update(current.refresh).digest("hex")
-					: undefined;
 			let refreshed: OAuthCredentials;
-			let checkpointReserved = false;
-			let checkpointBlocked = false;
-			if (checkpointFingerprint !== undefined) {
-				const reservation = checkpointStore.reserveRefreshCheckpoint!(
-					row.id,
-					checkpointFingerprint,
-					owner,
-					Date.now(),
-				);
-				if (reservation.state === "retry") {
-					leaseRenewalStop.abort();
-					clearTimeout(backstop);
-					await leaseRenewal;
-					return { failure: new CheckpointRetryError(reservation.retryAfterMs) };
-				}
-				if (reservation.state === "blocked") checkpointBlocked = true;
-				else checkpointReserved = true;
-			}
 			try {
 				if (checkpointBlocked) {
 					throw new AIError.OAuthError(

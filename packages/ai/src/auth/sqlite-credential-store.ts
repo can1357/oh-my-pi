@@ -294,12 +294,14 @@ function resolveProviderCredentialIdentityKey(orgScoped: boolean, identifiers: s
  */
 /**
  * Stable identity key for a UTS Kilo login: the JWT `sub` (and `org` when an
- * organization login was chosen), independent of email. Legacy Kilo rows
- * (`refresh: ""`, no UTS grant) never take this key, so they stay separate.
+ * organization login was chosen), independent of email. Broker-redacted rows
+ * (`refresh: "__remote__"`) take the same key as the broker host's row with
+ * the real grant, so only refresh-less legacy rows (`refresh: ""`, no UTS
+ * grant) fall through to the legacy identity and stay separate.
  */
 export function utsKiloIdentityKey(provider: string, credential: AuthCredential): string | null {
 	if (provider !== "kilo" || credential.type !== "oauth") return null;
-	if (!credential.refresh || credential.refresh === "__remote__") return null;
+	if (!credential.refresh) return null;
 	const sub = normalizeStoredAccountId(credential.accountId);
 	if (!sub) return null;
 	const org = normalizeStoredAccountId(credential.orgId);

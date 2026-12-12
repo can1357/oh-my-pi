@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
-import { afterEach, describe, expect, it } from "bun:test";
-import type { OAuthCredential } from "@oh-my-pi/pi-ai/auth-storage";
+import { afterEach, describe, expect, it, vi } from "bun:test";
+import { type OAuthCredential, REMOTE_REFRESH_SENTINEL } from "@oh-my-pi/pi-ai/auth-storage";
 import { diskAuthFixture, oauthCredential } from "./helpers/uai1";
 
 const SUB = "user-123";
@@ -51,6 +51,20 @@ describe("kilo UTS credential identity", () => {
 		expectIdentities(`account:${SUB}|org:org-a`);
 		const [row] = fixture.store.listAuthCredentials("kilo");
 		expect(row?.credential).toMatchObject({ access: "access-org-a-renewed", email: "other@example.com" });
+	});
+
+	it("gives broker-redacted sentinel rows the same account identity as real UTS rows", async () => {
+		await save("org-real", { orgId: "org-a" });
+		// The broker snapshot row for the same account+org carries only the
+		// sentinel refresh; it must land on the same identity key (in place),
+		// not a second legacy row.
+		await save("org-broker", { orgId: "org-a", refresh: REMOTE_REFRESH_SENTINEL });
+		expectIdentities(`account:${SUB}|org:org-a`);
+		const [row] = fixture.store.listAuthCredentials("kilo");
+		expect(row?.credential).toMatchObject({ refresh: REMOTE_REFRESH_SENTINEL });
+
+		await save("personal-broker", { refresh: REMOTE_REFRESH_SENTINEL });
+		expectIdentities(`account:${SUB}|org:org-a`, `account:${SUB}`);
 	});
 
 	it("keeps a legacy refresh-less row separate from UTS rows", async () => {
@@ -187,4 +201,74 @@ describe("kilo UTS refresh no-replay through AuthStorage", () => {
 		const checkpoint = db.query("SELECT COUNT(*) AS n FROM auth_refresh_checkpoints").get() as { n: number };
 		expect(checkpoint.n).toBe(0);
 	});
+
+	it("a throwing checkpoint reservation leaks no renewal timer or rejection", async () => {
+		await fixture.store.upsertAuthCredential(
+			"kilo",
+			kiloCredential("personal", { orgId: "org-9", expires: Date.now() - 1000 }),
+		);
+		await fixture.auth.credentials.reload();
+		const [row] = fixture.store.listAuthCredentials("kilo");
+		if (!row) throw new Error("missing kilo row");
+
+		let tokenPosts = 0;
+		globalThis.fetch = (async () => {
+			tokenPosts += 1;
+			return Response.json({
+				refresh_token: "rt-rotated",
+				issued_tokens: [
+					{
+						access_token: jwt({ sub: SUB, org: "org-9", exp: 4_102_444_800 }),
+						token_type: "Bearer",
+						scope: "kilo-gateway:inference",
+						audience: "kilo-gateway",
+						expires_in: 3600,
+					},
+				],
+			});
+		}) as unknown as typeof fetch;
+
+		let renewCalls = 0;
+		const originalRenew = fixture.store.renewCredentialRefreshLease.bind(fixture.store);
+		const renewSpy = vi.spyOn(fixture.store, "renewCredentialRefreshLease").mockImplementation((...args) => {
+			renewCalls += 1;
+			return originalRenew(...args);
+		});
+		const reserveSpy = vi.spyOn(fixture.store, "reserveRefreshCheckpoint").mockImplementation(() => {
+			throw new Error("database is locked");
+		});
+		const rejections: unknown[] = [];
+		const onUnhandled = (reason: unknown) => {
+			rejections.push(reason);
+		};
+		process.on("unhandledRejection", onUnhandled);
+		try {
+			let caught: unknown;
+			try {
+				await fixture.auth.oauth.refresh(row.id);
+			} catch (error) {
+				caught = error;
+			}
+			expect(String(caught)).toContain("database is locked");
+			// The exchange never started: the failing reservation is the only checkpoint touch.
+			expect(tokenPosts).toBe(0);
+			// The lease was left/released by the outer finally, not held by a leaked loop.
+			expect(fixture.store.getCredentialRefreshLeaseHolder?.(row.id)).toBeUndefined();
+			// Wait past the first renewal interval (5s): a leaked renewal loop would
+			// have renewed by now; a leaked backstop would reject unhandled at 60s
+			// (same un-armed-timer defect, here proven via the renewal loop and the
+			// clean, immediate unwind). This one real wall-clock wait is deliberate:
+			// lease renewal delays through `node:timers/promises` `scheduler.wait`,
+			// which does not use the global `setTimeout` that fake timers replace,
+			// so fake time cannot advance it to the renewal point. The asserted
+			// condition is the renewal call count, not elapsed time itself.
+			await Bun.sleep(5_200);
+			expect(renewCalls).toBe(0);
+			expect(rejections).toEqual([]);
+		} finally {
+			process.off("unhandledRejection", onUnhandled);
+			reserveSpy.mockRestore();
+			renewSpy.mockRestore();
+		}
+	}, 15_000);
 });
