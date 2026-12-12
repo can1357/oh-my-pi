@@ -124,25 +124,39 @@ async function runStep(
 	}
 	implicitKey ??= `${account}:request:${crypto.randomUUID()}`;
 	const retained = implicitSessions.get(implicitKey);
-	clearTimeout(retained?.idle);
-	delete retained?.idleSince;
 	const host = retained?.host ?? new AgyHost(directory);
 	const entry = retained ?? { host, account };
-	// Register before publishing any terminal event: callers can immediately
-	// start the next stream when toolUse resolves, before our finally runs.
-	implicitSessions.set(implicitKey, entry);
+	// A rejected overlapping step does not own the host's idle deadline. In
+	// particular, it must not arm retirement for the request still streaming.
+	const overlapping = host.hasActiveStep;
+	if (!overlapping) {
+		clearTimeout(retained?.idle);
+		delete retained?.idleSince;
+		// Register before publishing any terminal event: callers can immediately
+		// start the next stream when toolUse resolves, before our finally runs.
+		implicitSessions.set(implicitKey, entry);
+	}
 	try {
 		await host.step(model, context, stepOptions, writer);
 	} finally {
-		if (host.hasPendingTurn || options.sessionId) {
-			retireWhenIdle(implicitKey, entry);
-		} else {
-			implicitSessions.delete(implicitKey);
-			await host.dispose();
+		if (!overlapping) {
+			if (host.hasPendingTurn || options.sessionId) {
+				retireWhenIdle(implicitKey, entry);
+			} else {
+				implicitSessions.delete(implicitKey);
+				await host.dispose();
+			}
 		}
 	}
 }
 
+/**
+ * Close and forget an implicit host once its idle deadline passes. A parked
+ * tool renews that deadline until MAX_PENDING_MS, then the host is closed
+ * even if the tool is still unanswered. Closing settles the held call and
+ * stops the process without deleting on-disk history. A stale timer does not
+ * retire a replacement session.
+ */
 function retireWhenIdle(key: string, entry: RetainedHost): void {
 	const idleSince = (entry.idleSince ??= Date.now());
 	entry.idle = setTimeout(() => {
