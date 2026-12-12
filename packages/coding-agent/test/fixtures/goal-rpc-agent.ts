@@ -17,7 +17,6 @@ import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-hub-type
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { cfgAsyncEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 
 // Real SDK session (goal tool registered as in production), RPC dispatch and goal
 // runtime; only the model is scripted.
@@ -43,7 +42,6 @@ const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
 authStorage.keys.setRuntime("anthropic", "test-key");
 const modelRegistry = new ModelRegistry(authStorage, path.join(cwd, "models.yml"));
 const settings = await Settings.init({ inMemory: true, cwd });
-cfgAsyncEnabled.set(settings, false);
 cfgGoalContinuationModes.set(settings, Bun.env.GOAL_RPC_CONTINUATION === "1" ? ["rpc"] : ["interactive"]);
 if (Bun.env.GOAL_RPC_MEMORY === "mnemopi") {
 	cfgMemoryBackend.set(settings, "mnemopi");

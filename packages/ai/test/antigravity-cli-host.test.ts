@@ -141,6 +141,19 @@ it("rejects an oversized UTF-8 replay before starting a new conversation", async
 	}
 });
 
+it("prices a turn's reported usage at the model's list rates", () => {
+	const model = testModel("antigravity-acp", "antigravity-cli", "gemini-4-neon", {
+		cost: { input: 3, output: 15, cacheRead: 0.15, cacheWrite: 0 },
+	});
+	const writer = new StepWriter(model, new AssistantMessageEventStream());
+	writer.usage(32_148, { inputTokens: 21_851, outputTokens: 297, cachedReadTokens: 10_000, totalTokens: 32_148 });
+	const { cost } = writer.output.usage;
+	expect(cost.input).toBeCloseTo(0.065553, 9);
+	expect(cost.output).toBeCloseTo(0.004455, 9);
+	expect(cost.cacheRead).toBeCloseTo(0.0015, 9);
+	expect(cost.total).toBeCloseTo(0.071508, 9);
+});
+
 describe("AgyHost idle stop", () => {
 	it("stops the transport on the idle timer and reloads the same conversation on the next turn", async () => {
 		const harness = new Harness();

@@ -109,6 +109,8 @@ import { conversationTip, lastModelChangeRole, SessionEntryIndex } from "../sess
 import type { AgentDefinition } from "../task/types";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
 import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
+import { RawSseMirror } from "../debug/raw-sse-buffer";
+import { RequestMonitor, type RequestTraceState } from "../session/request-trace";
 import { TokenRateMirror, type TokenRateSnapshot } from "../utils/token-rate";
 import type { ThreadId } from "./identity";
 import { type RemoteObject, RpcClosedError, rpcSync } from "./rpc";
@@ -216,6 +218,7 @@ function emptyViewState(): SessionViewState {
 		contextUsageRevision: 0,
 		contextUsage: undefined,
 		isRetrying: false,
+		isRetryRequestInFlight: false,
 		retryAttempt: 0,
 		isTtsrAbortPending: false,
 		hasInterruptibleInput: false,
@@ -276,8 +279,10 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly sessionManager: AgentViewSessionManager;
 	/** The worker session's tok/s meter, replicated while watched (seeded from the transcript otherwise). */
 	readonly tokenRate: TokenRateMirror;
-	/** Request traces stay on the worker that sends the requests. */
-	readonly requests = undefined;
+	/** Mirrors the home thread's request trace, kept current whether watched or not (see {@link applyRequest}). */
+	readonly requests = new RequestMonitor();
+	/** Mirrors the home thread's raw SSE capture while its viewer is open. */
+	readonly rawSseDebugBuffer = new RawSseMirror(sink => this.#command("watchRawSse", sink));
 	readonly #host: SessionHostClient | undefined;
 	readonly #modelRegistry: ModelRegistry | undefined;
 	readonly #asyncJobs: AsyncJobManagerApi | undefined;
@@ -311,6 +316,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly #ruleSource: AgentViewRuleSource;
 	readonly #listeners = new Set<AgentSessionEventListener>();
 	readonly #runStateListeners = new Set<(state: SessionRunState) => void>();
+	readonly #speculationStateListeners = new Set<() => void>();
 	#closed: string | undefined;
 
 	constructor(init: RemoteAgentSessionInit) {
@@ -372,6 +378,7 @@ export class RemoteAgentSession implements AgentViewSession {
 			getBranch: fromId => this.#entryIndex.pathTo(fromId),
 			getLeafId: () => this.#entryIndex.leafId(),
 			getCompactionCount: () => this.#entryIndex.compactionCount(),
+			getAssistantCacheStatistics: () => this.#entryIndex.assistantCacheUsage(),
 			getConversationTip: () => conversationTip(this.#entries, this.#entryIndex.branchView()),
 			appendCustomEntry: (customType, data) => this.#appendCustomEntry(customType, data),
 			flush: () => this.#command("flushSession"),
@@ -494,6 +501,10 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#view.systemPrompt;
 	}
 
+	get activeRepoRoot(): string | undefined {
+		return this.#view.activeRepoRoot;
+	}
+
 	get skills(): readonly Skill[] {
 		return this.#view.skills;
 	}
@@ -516,6 +527,10 @@ export class RemoteAgentSession implements AgentViewSession {
 
 	get isRetrying(): boolean {
 		return this.#view.isRetrying;
+	}
+
+	get isRetryRequestInFlight(): boolean {
+		return this.#view.isRetryRequestInFlight;
 	}
 
 	get retryAttempt(): number {
@@ -868,6 +883,13 @@ export class RemoteAgentSession implements AgentViewSession {
 		};
 	}
 
+	subscribeSpeculationState(listener: () => void): () => void {
+		this.#speculationStateListeners.add(listener);
+		return () => {
+			this.#speculationStateListeners.delete(listener);
+		};
+	}
+
 	deliverIrcMessage(msg: IrcMessage): Promise<"injected" | "woken"> {
 		return this.#command("deliverIrcMessage", msg);
 	}
@@ -915,6 +937,20 @@ export class RemoteAgentSession implements AgentViewSession {
 		if (patch.pendingToolCalls) this.#pendingToolCalls = new Set(patch.pendingToolCalls);
 	}
 
+	#emitSpeculationChange(): void {
+		// oxlint-disable-next-line unicorn/no-useless-spread -- snapshot: the loop body may add or remove listeners
+		for (const listener of [...this.#speculationStateListeners]) {
+			try {
+				listener();
+			} catch (error) {
+				logger.warn("RemoteAgentSession speculation listener threw", {
+					key: this.instanceKey,
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+	}
+
 	/** Bridge only: apply a message-list change in place (the array identity is stable). */
 	applyMessages(delta: SessionMessagesDelta): void {
 		if (this.#closed !== undefined) return;
@@ -928,6 +964,7 @@ export class RemoteAgentSession implements AgentViewSession {
 	 */
 	applyView(state: SessionViewState, entries: SessionEntriesDelta | undefined, tokenRate: TokenRateSnapshot): void {
 		if (this.#closed !== undefined) return;
+		const prevSpeculation = this.#view.compactionSpeculation;
 		this.#view = state;
 		this.#pruneSettled(state.restorableQueue);
 		this.#activeUpdates.clear();
@@ -936,15 +973,22 @@ export class RemoteAgentSession implements AgentViewSession {
 		this.#entryIndex.setLeaf(state.leafId);
 		this.#syncViewDerived(state);
 		this.tokenRate.apply(tokenRate);
+		if (this.#view.compactionSpeculation !== prevSpeculation) {
+			this.#emitSpeculationChange();
+		}
 	}
 
 	/** Bridge only: merge a view-state patch from the publisher. */
 	applyViewPatch(patch: Partial<SessionViewState>): void {
 		if (this.#closed !== undefined) return;
+		const prevSpeculation = this.#view.compactionSpeculation;
 		this.#view = { ...this.#view, ...patch };
 		if (patch.restorableQueue) this.#pruneSettled(patch.restorableQueue);
 		if (patch.leafId !== undefined) this.#entryIndex.setLeaf(patch.leafId);
 		this.#syncViewDerived(patch);
+		if (this.#view.compactionSpeculation !== prevSpeculation) {
+			this.#emitSpeculationChange();
+		}
 	}
 
 	/** Bridge only: apply an entry-list change; locally appended entries give way to the worker's. */
@@ -982,6 +1026,20 @@ export class RemoteAgentSession implements AgentViewSession {
 		}
 	}
 
+	/**
+	 * Bridge only: a request's facts at home. Mirrors the live trace (or the one
+	 * that just ended) and routes its restart back to the worker.
+	 */
+	applyRequest(state: RequestTraceState): void {
+		if (this.#closed !== undefined) return;
+		this.requests.mirror(state, () => this.#notify("restartRequest"));
+	}
+
+	/** The home thread's captured raw SSE stream as text; a live view reads {@link rawSseDebugBuffer} instead. */
+	rawSseText(): Promise<string> {
+		return this.#command("rawSseText");
+	}
+
 	/** Bridge only: report a run-state transition to run-state subscribers. */
 	applyRunState(state: SessionRunState): void {
 		if (this.#closed !== undefined) return;
@@ -1015,10 +1073,13 @@ export class RemoteAgentSession implements AgentViewSession {
 		};
 		if (wasRunning) this.applyRunState("idle");
 		this.#closed = reason;
+		this.requests.dispose();
+		this.rawSseDebugBuffer.close();
 		this.#settledQueued.clear();
 		this.#withdrawnQueued.clear();
 		this.#listeners.clear();
 		this.#runStateListeners.clear();
+		this.#speculationStateListeners.clear();
 	}
 
 	/** A forwarded event as it happened at home: a stream patch applies to the message received last. */

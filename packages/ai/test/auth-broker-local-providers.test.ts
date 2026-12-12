@@ -88,6 +88,37 @@ describe("logins an auth broker stores but does not serve", () => {
 		await temp.remove();
 	});
 
+	test("a device-bound login's usage is probed on this machine, not left to the broker", async () => {
+		const usageUrls: string[] = [];
+		const usageFetch = Object.assign(
+			async (input: string | URL | Request) => {
+				const url = String(input);
+				usageUrls.push(url);
+				return url.includes(":getUsagePerUserQuota")
+					? Response.json({ quotaItems: [{ type: "TOKENS", resetTime: "2026-12-09T08:00:00Z" }] })
+					: new Response("Not Found", { status: 404 });
+			},
+			{ preconnect: fetch.preconnect },
+		);
+		const storage = new AuthStorage(
+			new HybridAuthCredentialStore({ broker: await brokerClientStore(), local: await openAgentDb() }),
+			{ usageFetch },
+		);
+		try {
+			await storage.credentials.reload();
+			const login = { type: "oauth" as const, ...LOGIN, accountId: "sub-1", expires: Date.now() + 3_600_000 };
+			await storage.credentials.set("google-ai-ultra", [login]);
+
+			const reports = await storage.usage.reports({ provider: "google-ai-ultra" });
+
+			// The broker never sees this login; only a local probe can have produced the spent allowance.
+			expect(usageUrls.some(url => url.includes("/v1alpha/models/"))).toBe(true);
+			expect(new Set(reports?.[0]?.limits.map(limit => limit.status))).toEqual(new Set(["exhausted"]));
+		} finally {
+			storage.close();
+		}
+	});
+
 	test("a broker-only client fails the upload instead of reporting a login that vanishes", async () => {
 		stopServing();
 		const remote = await brokerClientStore();

@@ -112,7 +112,7 @@ import type { AsyncJobManagerApi } from "../../async/job-manager";
 import type { AsyncJobSnapshot, SendUserMessageOptions } from "../../session/agent-session";
 import type { ExtensionAgentAccess } from "./agent-run";
 import type { EphemeralTurnOptions, EphemeralTurnResult } from "../../session/agent-session-types";
-import type { CompactMode } from "../../session/compact-modes";
+import type { CompactMode } from "../../session/compaction";
 import type { CustomMessagePayload } from "../../session/messages";
 import type { ReadonlySessionManager, SessionManager } from "../../session/session-manager";
 import type { BashToolInput, GlobToolInput, GrepToolInput, ReadToolInput, WriteToolInput } from "../../tools";
@@ -289,6 +289,11 @@ export interface ExtensionUIDialogOptions {
 	markableCount?: number;
 	/** Allow image pastes in rich ask-dialog custom-answer prompts and in `formDialog` notes and free-text answers (text fields, Other). */
 	acceptImages?: boolean;
+	/**
+	 * Select dialogs: the prompt asks for permission (such as a tool approval) rather than a plain
+	 * answer, so hosts can render it as one. Forwarded on RPC `select` requests as `approval: true`.
+	 */
+	approval?: boolean;
 }
 
 /** Raw terminal input listener for extensions. */
@@ -1238,6 +1243,8 @@ export interface ToolRenderResultOptions {
 	expanded: boolean;
 	/** Whether this is a partial/streaming result */
 	isPartial: boolean;
+	/** Whether the tool call was cancelled */
+	cancelled?: boolean;
 	/** Current spinner frame index for animated elements (optional) */
 	spinnerFrame?: number;
 }
@@ -2610,11 +2617,13 @@ export interface ExtensionAPI {
  * `stream`, `generateImage`, `webSearch`, `discoverModels`, and `rules` take
  * over a built-in provider without redefining its models: they replace its
  * request adapter, image generation, grounded web search request, and roster
- * fetch, and set KDL rule directives for its models. Removed again when the extension unloads.
+ * fetch, and set KDL rule directives for its models. `credentials` lends its
+ * pool OAuth logins kept fresh elsewhere, beside the stored ones. Removed again
+ * when the extension unloads.
  */
 export interface ProviderConfig extends Pick<
 	ProviderConfigInput,
-	"stream" | "generateImage" | "webSearch" | "discoverModels" | "rules"
+	"stream" | "generateImage" | "webSearch" | "discoverModels" | "rules" | "credentials"
 > {
 	/** Base URL for the API endpoint. Required when defining models. */
 	baseUrl?: string;
@@ -2680,7 +2689,7 @@ export interface ProviderModelConfig {
 	/** Optional canonical thinking capability metadata for per-model effort support. */
 	thinking?: Model["thinking"];
 	/** Supported input types. */
-	input: ("text" | "image")[];
+	input: ("text" | "image" | "audio")[];
 	/** Snapcompact frame shape for this model, replacing the model line's default (see `Model.snapcompactShape`). */
 	snapcompactShape?: Model["snapcompactShape"];
 	/** Cost per million tokens. */

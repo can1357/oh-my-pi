@@ -222,7 +222,7 @@ export class TanCommandController {
 		const agentRegistry = AgentRegistry.global();
 		const label = `/tan ${previewWork(trimmedWork)}`;
 		const naming = generateTanName(session, trimmedWork);
-		this.ctx.showStatus("Naming background tan…");
+		this.ctx.showStatus("Naming background tan…", { until: naming });
 
 		await this.ctx.sessionManager.ensureOnDisk();
 		await this.ctx.sessionManager.flush();
@@ -281,6 +281,8 @@ export class TanCommandController {
 							const created = await sdk.createAgentSession({
 								cwd,
 								costGate: session.costGate,
+								backgroundLifecycle: session.backgroundLifecycle,
+								timedPromotion: session.timedPromotion,
 								sessionManager: cloneManager,
 								model,
 								thinkingLevel,
@@ -344,12 +346,15 @@ export class TanCommandController {
 						// its reminders would drag the tan back onto the parent's task.
 						// Replace it with the assignment as the only item, so todo
 						// reminders point at the tan's own work, and persist the edit so
-						// reloads agree.
-						const assignment: TodoPhase[] = [
-							{ name: "Assignment", tasks: [{ content: previewWork(trimmedWork), status: "in_progress" }] },
-						];
-						clone.setTodoPhases(assignment);
-						cloneManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases: assignment });
+						// reloads agree. Without the `todo` tool (e.g. `todo.enabled: false`)
+						// the tan could never close that item, so only drop the inherited list.
+						const phases: TodoPhase[] = clone.getEnabledToolNames().includes("todo")
+							? [{ name: "Assignment", tasks: [{ content: previewWork(trimmedWork), status: "in_progress" }] }]
+							: [];
+						if (phases.length > 0 || clone.getTodoPhases().length > 0) {
+							clone.setTodoPhases(phases);
+							cloneManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases });
+						}
 						const injectContextSwitch = () => {
 							const fork = clone;
 							if (!fork) return;
@@ -503,9 +508,9 @@ export class TanCommandController {
 			display: true,
 			excludeFromContext: true,
 			attribution: "agent",
-			details: { jobId, work: trimmedWork, sessionFile: cloneFile },
+			details: { jobId, agentId: cloneId, work: trimmedWork, sessionFile: cloneFile },
 		});
-		this.ctx.showStatus(`Dispatched background tan ${jobId}`);
+		this.ctx.showStatus(`Dispatched background tan ${cloneId}`);
 		return true;
 	}
 }

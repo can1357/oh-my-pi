@@ -719,7 +719,8 @@ describe("ModelHub", () => {
 		// no reasoning surface (STT: first chip dictation) completes without a strip (#13111).
 		test.each([
 			[GPT_55, ["inherit", "xhigh"], ["max"]],
-			[GPT_56, ["xhigh", "max"], []],
+			[GPT_56, ["xhigh", "max"], ["persistent"]],
+			[bundled("openai-codex", "gpt-6.3-astra"), ["max", "persistent"], ["ultra"]],
 			[bundled("xai", "grok-code-fast-1"), ["inherit", "off", "auto"], ["high"]],
 			[STT, [], ["inherit", "auto"]],
 		])("thinking strip for %#  follows the model's ladder", (model, shown, hidden) => {
