@@ -14,6 +14,9 @@ afterAll(() => {
 	authStorage.close();
 });
 
+const ZAI_URL = "https://api.z.ai/api/mcp/web_search_prime/mcp";
+const GATEWAY = "https://gateway.example/zai/mcp";
+
 interface CapturedRequest {
 	url: string;
 	headers: Headers;
@@ -43,6 +46,11 @@ function mcpServer(content: unknown[]) {
 		return Response.json({ jsonrpc: "2.0", id, result: { content } });
 	};
 	return { fetch, requests };
+}
+
+/** An MCP server whose `tools/call` finds nothing. */
+function noResults() {
+	return mcpServer([{ type: "text", text: JSON.stringify({ search_result: [] }) }]);
 }
 
 describe("Z.AI web search provider", () => {
@@ -98,27 +106,74 @@ describe("Z.AI web search provider", () => {
 		);
 	});
 
-	it("sends every MCP request to ZAI_SEARCH_BASE_URL when it is set", async () => {
-		const { fetch, requests } = mcpServer([{ type: "text", text: JSON.stringify({ search_result: [] }) }]);
-		await withEnv({ ZAI_SEARCH_BASE_URL: "  https://gateway.example/zai/mcp  " }, () =>
-			searchZai({ query: "gateway", authStorage, fetch }),
-		);
-		expect(requests.map(request => request.url)).toEqual([
-			"https://gateway.example/zai/mcp",
-			"https://gateway.example/zai/mcp",
-			"https://gateway.example/zai/mcp",
-		]);
+	it("sends a search to ZAI_SEARCH_BASE_URL with ZAI_SEARCH_API_KEY, never a Z.AI credential", async () => {
+		const loggedIn = createInMemoryAuthStorage();
+		try {
+			await loggedIn.credentials.set("zai", {
+				type: "oauth",
+				access: "zai-oauth-access",
+				refresh: "zai-oauth-refresh",
+				expires: Date.now() + 3_600_000,
+			});
+			const cases: [string | undefined, string | undefined, string | null][] = [
+				// Without the override, the stored login is what Z.AI gets.
+				[undefined, undefined, "Bearer zai-oauth-access"],
+				[`  ${GATEWAY}  `, "  gateway-token  ", "Bearer gateway-token"],
+				[GATEWAY, undefined, null],
+			];
+			for (const [baseUrl, gatewayKey, authorization] of cases) {
+				const { fetch, requests } = noResults();
+				await withEnv(
+					{ ZAI_SEARCH_BASE_URL: baseUrl, ZAI_SEARCH_API_KEY: gatewayKey, ZAI_API_KEY: "zai-env-key" },
+					() => searchZai({ query: "gateway", authStorage: loggedIn, fetch }),
+				);
+				const url = baseUrl ? GATEWAY : ZAI_URL;
+				expect(requests.map(request => [request.url, request.headers.get("Authorization")])).toEqual([
+					[url, authorization],
+					[url, authorization],
+					[url, authorization],
+				]);
+			}
+		} finally {
+			loggedIn.close();
+		}
 	});
 
-	it("uses Z.AI's endpoint when ZAI_SEARCH_BASE_URL is unset or blank", async () => {
+	it("keeps a search on the endpoint it started with when ZAI_SEARCH_BASE_URL changes mid-search", async () => {
+		const server = noResults();
+		const fetch: FetchImpl = async (input, init) => {
+			const response = await server.fetch(input, init);
+			process.env.ZAI_SEARCH_BASE_URL = "https://other.example/mcp";
+			return response;
+		};
+		await withEnv({ ZAI_SEARCH_BASE_URL: GATEWAY }, () => searchZai({ query: "pinned", authStorage, fetch }));
+		expect(server.requests.map(request => request.url)).toEqual([GATEWAY, GATEWAY, GATEWAY]);
+	});
+
+	it("uses Z.AI's endpoint and credential when ZAI_SEARCH_BASE_URL is unset or blank", async () => {
 		for (const value of [undefined, "   "]) {
-			const { fetch, requests } = mcpServer([{ type: "text", text: JSON.stringify({ search_result: [] }) }]);
+			const { fetch, requests } = noResults();
 			await withEnv({ ZAI_SEARCH_BASE_URL: value }, () => searchZai({ query: "default", authStorage, fetch }));
-			expect(requests.map(request => request.url)).toEqual([
-				"https://api.z.ai/api/mcp/web_search_prime/mcp",
-				"https://api.z.ai/api/mcp/web_search_prime/mcp",
-				"https://api.z.ai/api/mcp/web_search_prime/mcp",
+			expect(requests.map(request => [request.url, request.headers.get("Authorization")])).toEqual([
+				[ZAI_URL, "Bearer zai-test-key"],
+				[ZAI_URL, "Bearer zai-test-key"],
+				[ZAI_URL, "Bearer zai-test-key"],
 			]);
+		}
+	});
+
+	it("is available without Z.AI credentials once ZAI_SEARCH_BASE_URL is set", async () => {
+		const noCredentials = createInMemoryAuthStorage();
+		try {
+			const provider = new ZaiProvider();
+			await withEnv({ ZAI_SEARCH_BASE_URL: undefined, ZAI_API_KEY: undefined }, () =>
+				expect(provider.isAvailable(noCredentials)).toBe(false),
+			);
+			await withEnv({ ZAI_SEARCH_BASE_URL: GATEWAY, ZAI_API_KEY: undefined }, () =>
+				expect(provider.isAvailable(noCredentials)).toBe(true),
+			);
+		} finally {
+			noCredentials.close();
 		}
 	});
 });

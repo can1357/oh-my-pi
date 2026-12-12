@@ -193,8 +193,9 @@ Each provider search transport receives a hard timeout from `providers.webSearch
       - `max_tokens` and `temperature` pass through. `num_search_results` (or `limit`) only caps parsed sources/citations locally via `clampNumResults(...)`, default `10`, max `30`; it is not sent as an upstream search-count parameter.
       - Output may include `answer`, `sources`, `citations`, `usage`, `model`, `requestId`, `authMode: "api_key" | "oauth"`.
    - **Z.AI** — `packages/coding-agent/src/web/search/providers/zai.ts`
-      - Availability: env or `agent.db` credential for `zai`.
-      - Querying: JSON-RPC `tools/call` against `ZAI_SEARCH_BASE_URL` (full MCP endpoint URL, e.g. a gateway that holds the key) or, by default, `https://api.z.ai/api/mcp/web_search_prime/mcp` for remote MCP tool `web_search_prime`.
+      - Availability: env or `agent.db` credential for `zai`, or `ZAI_SEARCH_BASE_URL` alone.
+      - Querying: JSON-RPC `tools/call` against `https://api.z.ai/api/mcp/web_search_prime/mcp` for remote MCP tool `web_search_prime`.
+      - `ZAI_SEARCH_BASE_URL` sends the search to another MCP endpoint instead, such as a gateway that holds the Z.AI key. Z.AI credentials never go there: it receives `ZAI_SEARCH_API_KEY` as its bearer, or no `Authorization` header when that is unset. Each search reads the URL once, so its `initialize`, `notifications/initialized`, and `tools/call` share one endpoint.
       - Fallback chain inside the provider: tries `{query,count}`, then `{search_query,count}`, then `{search_query, search_engine:"search-prime", count}` when earlier attempts fail with argument-shape errors.
       - `limit` and `num_search_results` are collapsed together before dispatch.
       - Output may include parsed free-text `answer`, `sources`, `requestId`.

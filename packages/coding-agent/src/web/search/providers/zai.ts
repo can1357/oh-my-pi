@@ -4,7 +4,7 @@
  * Calls Z.AI's remote MCP server (`webSearchPrime`) and adapts results into
  * the unified SearchResponse shape used by the web search tool.
  */
-import { type ApiKey, type AuthStorage, type FetchImpl, getEnvApiKey, withAuth } from "@oh-my-pi/pi-ai";
+import { type AuthStorage, type FetchImpl, getEnvApiKey, withAuth } from "@oh-my-pi/pi-ai";
 import { $env, isRecord } from "@oh-my-pi/pi-utils";
 import type { SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
@@ -77,6 +77,17 @@ interface ZaiMcpPostResult {
 	sessionId?: string;
 }
 
+/**
+ * Where one search sends its MCP requests, and the bearer it sends there.
+ * Fixed for the whole search: `notifications/initialized` and `tools/call`
+ * carry the session ID `initialize` got from this URL.
+ */
+interface ZaiEndpoint {
+	url: string;
+	/** No Authorization header when absent. */
+	apiKey: string | undefined;
+}
+
 const ZAI_MCP_PROTOCOL_VERSION = "2025-03-26";
 const ZAI_MCP_CLIENT_INFO = {
 	name: "omp-coding-agent",
@@ -115,7 +126,7 @@ function parseZaiMcpResponse(rawText: string): unknown {
 }
 
 async function postZaiMcp(
-	apiKey: string,
+	endpoint: ZaiEndpoint,
 	method: string,
 	params: Record<string, unknown>,
 	sessionId: string | undefined,
@@ -125,10 +136,12 @@ async function postZaiMcp(
 	timeoutMs?: number,
 ): Promise<ZaiMcpPostResult> {
 	const headers: Record<string, string> = {
-		Authorization: `Bearer ${apiKey}`,
 		"Content-Type": "application/json",
 		Accept: "application/json, text/event-stream",
 	};
+	if (endpoint.apiKey) {
+		headers.Authorization = `Bearer ${endpoint.apiKey}`;
+	}
 	if (sessionId) {
 		headers["Mcp-Session-Id"] = sessionId;
 	}
@@ -142,9 +155,7 @@ async function postZaiMcp(
 		body.id = crypto.randomUUID();
 	}
 
-	// `ZAI_SEARCH_BASE_URL` routes the call elsewhere, e.g. through a gateway
-	// that holds the real key. Read per request so a changed env applies.
-	const response = await fetchImpl($env.ZAI_SEARCH_BASE_URL?.trim() || ZAI_MCP_URL, {
+	const response = await fetchImpl(endpoint.url, {
 		method: "POST",
 		headers,
 		body: JSON.stringify(body),
@@ -202,14 +213,14 @@ function readJsonRpcPayload(parsed: unknown): JsonRpcPayload {
 }
 
 async function callZaiTool(
-	apiKey: string,
+	endpoint: ZaiEndpoint,
 	args: Record<string, unknown>,
 	signal: AbortSignal | undefined,
 	fetchImpl: FetchImpl,
 	timeoutMs?: number,
 ): Promise<unknown> {
 	const initialized = await postZaiMcp(
-		apiKey,
+		endpoint,
 		"initialize",
 		{
 			protocolVersion: ZAI_MCP_PROTOCOL_VERSION,
@@ -227,7 +238,7 @@ async function callZaiTool(
 	}
 
 	await postZaiMcp(
-		apiKey,
+		endpoint,
 		"notifications/initialized",
 		{},
 		initialized.sessionId,
@@ -238,7 +249,7 @@ async function callZaiTool(
 	);
 
 	const toolCall = await postZaiMcp(
-		apiKey,
+		endpoint,
 		"tools/call",
 		{
 			name: ZAI_TOOL_NAME,
@@ -274,7 +285,7 @@ async function callZaiTool(
 	return toolCall.parsed;
 }
 
-async function callZaiSearch(apiKey: string, params: ZaiSearchParams): Promise<unknown> {
+async function callZaiSearch(endpoint: ZaiEndpoint, params: ZaiSearchParams): Promise<unknown> {
 	const count = params.num_results ?? DEFAULT_NUM_RESULTS;
 	const fetchImpl = params.fetch ?? fetch;
 	const attempts: Record<string, unknown>[] = [
@@ -286,7 +297,7 @@ async function callZaiSearch(apiKey: string, params: ZaiSearchParams): Promise<u
 	let lastError: unknown;
 	for (let i = 0; i < attempts.length; i++) {
 		try {
-			return await callZaiTool(apiKey, attempts[i], params.signal, fetchImpl, params.timeoutMs);
+			return await callZaiTool(endpoint, attempts[i], params.signal, fetchImpl, params.timeoutMs);
 		} catch (error) {
 			lastError = error;
 			const isLastAttempt = i === attempts.length - 1;
@@ -402,16 +413,26 @@ function toSources(results: ZaiSearchResult[]): SearchSource[] {
 	return sources;
 }
 
-/** Execute Z.AI web search via remote MCP endpoint. */
+/**
+ * Execute Z.AI web search via remote MCP endpoint.
+ *
+ * `ZAI_SEARCH_BASE_URL` sends the search to another MCP endpoint, such as a
+ * gateway that holds the Z.AI key. Z.AI credentials (a stored login,
+ * `ZAI_API_KEY`) never go there: it gets `ZAI_SEARCH_API_KEY` as its bearer,
+ * or no Authorization header without one.
+ */
 export async function searchZai(params: ZaiSearchParams): Promise<SearchResponse> {
-	const keyOrResolver: ApiKey = params.authStorage.keys.resolver("zai", {
-		sessionId: params.sessionId,
-	});
-
-	const rawResult = await withAuth(keyOrResolver, key => callZaiSearch(key, params), {
-		signal: params.signal,
-		missingKeyMessage: "Z.AI credentials not found. Set ZAI_API_KEY or login with 'omp /login zai'.",
-	});
+	const customUrl = $env.ZAI_SEARCH_BASE_URL?.trim();
+	const rawResult = customUrl
+		? await callZaiSearch({ url: customUrl, apiKey: $env.ZAI_SEARCH_API_KEY?.trim() || undefined }, params)
+		: await withAuth(
+				params.authStorage.keys.resolver("zai", { sessionId: params.sessionId }),
+				key => callZaiSearch({ url: ZAI_MCP_URL, apiKey: key }, params),
+				{
+					signal: params.signal,
+					missingKeyMessage: "Z.AI credentials not found. Set ZAI_API_KEY or login with 'omp /login zai'.",
+				},
+			);
 	const payload = parseSearchPayload(rawResult);
 	let sources = toSources(payload.results);
 
@@ -435,7 +456,9 @@ export class ZaiProvider extends SearchProvider {
 	readonly label = "Z.AI";
 
 	isAvailable(authStorage: AuthStorage): Promise<boolean> | boolean {
-		return authStorage.keys.source("zai") !== undefined || !!getEnvApiKey("zai");
+		return (
+			!!$env.ZAI_SEARCH_BASE_URL?.trim() || authStorage.keys.source("zai") !== undefined || !!getEnvApiKey("zai")
+		);
 	}
 
 	search(params: SearchParams): Promise<SearchResponse> {
