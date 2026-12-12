@@ -53,15 +53,23 @@ describe("sealed credential rows", () => {
 		dir.removeSync();
 	});
 
+	function storedIdentityKey(): string | null {
+		using db = new Database(dbPath, { readonly: true });
+		const row = db.query<{ identity_key: string | null }, []>("SELECT identity_key FROM auth_credentials").get();
+		if (!row) throw new Error("expected one auth_credentials row, found none");
+		return row.identity_key;
+	}
+
 	/** Seals `login` with no identity key recorded, like a row written before identity keys existed. */
 	async function sealLoginWithoutIdentityKey(): Promise<string> {
 		const sealing = open({ cipher, encrypt: true });
 		await sealing.upsertAuthCredential(PROVIDER, login);
 		sealing.close();
+		const identityKey = storedIdentityKey();
+		if (identityKey === null) throw new Error("upserting a login with an account id stored no identity key");
 		using db = new Database(dbPath);
-		const { identity_key } = db.query("SELECT identity_key FROM auth_credentials").get() as { identity_key: string };
 		db.run("UPDATE auth_credentials SET identity_key = NULL");
-		return identity_key;
+		return identityKey;
 	}
 
 	const UNOPENABLE_WARNING = "sealed under a master key";
@@ -76,8 +84,58 @@ describe("sealed credential rows", () => {
 		store.close();
 
 		expect(warn.mock.calls.filter(([message]) => String(message).includes(UNOPENABLE_WARNING))).toEqual([]);
-		using db = new Database(dbPath, { readonly: true });
-		expect(db.query("SELECT identity_key FROM auth_credentials").get()).toEqual({ identity_key: identityKey });
+		expect(storedIdentityKey()).toBe(identityKey);
+	});
+
+	it("keeps a peer's rewrite of a sealed row the backfill read before it", async () => {
+		const staleIdentityKey = await sealLoginWithoutIdentityKey();
+		let peerIdentityKey: string | null = null;
+		// The backfill opens each row between reading it and writing its identity key: a peer commits there.
+		const racingCipher = new (class extends vault.CredentialCipher {
+			override open(sealed: vault.SealedCredential): string {
+				const plaintext = super.open(sealed);
+				if (peerIdentityKey === null) {
+					const peer = open({ cipher, encrypt: true });
+					const [stored] = peer.listAuthCredentials(PROVIDER);
+					peer.updateAuthCredential(stored.id, {
+						...login,
+						accountId: "peer-account",
+						email: "peer@example.com",
+						access: "ya29.peer",
+					});
+					peer.close();
+					peerIdentityKey = storedIdentityKey();
+				}
+				return plaintext;
+			}
+		})(new Uint8Array(32).fill(7));
+		vi.spyOn(vault, "loadCredentialCipher").mockResolvedValue(racingCipher);
+
+		const store = await SqliteAuthCredentialStore.open(dbPath, { encrypt: true });
+		store.close();
+
+		expect(peerIdentityKey).toEqual(expect.any(String));
+		expect(peerIdentityKey).not.toBe(staleIdentityKey);
+		expect(storedIdentityKey()).toBe(peerIdentityKey);
+	});
+
+	it("opens while a peer holds the write lock and backfills on the next open", async () => {
+		const identityKey = await sealLoginWithoutIdentityKey();
+		vi.spyOn(vault, "loadCredentialCipher").mockResolvedValue(cipher);
+		const writer = new Database(dbPath);
+		writer.run("BEGIN IMMEDIATE");
+		try {
+			const store = await SqliteAuthCredentialStore.open(dbPath, { encrypt: true });
+			expect(store.listAuthCredentials(PROVIDER).map(row => row.credential)).toEqual([login]);
+			store.close();
+		} finally {
+			writer.run("ROLLBACK");
+			writer.close();
+		}
+		expect(storedIdentityKey()).toBeNull();
+
+		(await SqliteAuthCredentialStore.open(dbPath, { encrypt: true })).close();
+		expect(storedIdentityKey()).toBe(identityKey);
 	});
 
 	it("warns once when the vault key does not open a sealed row", async () => {

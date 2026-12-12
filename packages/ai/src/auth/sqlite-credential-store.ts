@@ -519,6 +519,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#encrypt: boolean;
 	/** One warning per store for rows sealed under a key this machine does not hold. */
 	#warnedUnopenable = false;
+	/** Sealed OAuth rows still owe their identity key: the constructor reads them only with a cipher. */
+	#sealedIdentityKeysPending: boolean;
 	#listActiveStmt: Statement;
 	#listActiveByProviderStmt: Statement;
 	#listDisabledStmt: Statement;
@@ -564,6 +566,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		this.#db = db;
 		this.#borrowConnection = options.borrowConnection === true;
 		this.#cipher = options.cipher;
+		this.#sealedIdentityKeysPending = options.cipher === undefined;
 		this.#encrypt = options.encrypt === true && options.cipher !== undefined;
 		this.#initializeSchema();
 		this.#dataVersion = this.#readDataVersion();
@@ -723,7 +726,12 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			},
 		);
 		if (preservedPath) store.salvageQuarantinedCredentials(preservedPath);
-		await store.unlock(options);
+		try {
+			await store.unlock(options);
+		} catch (error) {
+			store.close();
+			throw error;
+		}
 		return store;
 	}
 
@@ -748,10 +756,26 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		}
 		if (!this.#cipher && (encrypt || sealedRows)) {
 			this.#cipher = await loadCredentialCipher({ create: encrypt });
-			if (this.#cipher && sealedRows) this.#backfillCredentialIdentityKeys("sealed");
 		}
+		if (this.#cipher && this.#sealedIdentityKeysPending) this.#backfillSealedIdentityKeys();
 		this.#encrypt = encrypt && this.#cipher !== undefined;
 		if (options.encrypt === false && sealedRows && this.#cipher) this.#unseal(this.#cipher);
+	}
+
+	/**
+	 * Identity keys of sealed rows, once a key can open them. A busy writer only postpones
+	 * this: a row without an identity key still resolves it from its data, and the next
+	 * unlock retries.
+	 */
+	#backfillSealedIdentityKeys(): void {
+		try {
+			this.#backfillCredentialIdentityKeys("sealed");
+		} catch (error) {
+			if (!isSqliteBusyError(error)) throw error;
+			logger.debug("Postponed the identity-key backfill of sealed credentials: the database is busy");
+			return;
+		}
+		this.#sealedIdentityKeysPending = false;
 	}
 
 	/** Rewrite every row `cipher` opens in plaintext; rows sealed under another key stay sealed. */
@@ -1742,32 +1766,37 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		}
 	}
 
+	/**
+	 * Records the identity key of OAuth rows stored without one. Rows are read without a write lock;
+	 * each update then applies only while the row still holds the data it was derived from, so a
+	 * peer's concurrent rewrite never receives an identity computed from the data it replaced. The
+	 * updates share one write transaction, taken only when one is due.
+	 */
 	#backfillCredentialIdentityKeys(rows: "plaintext" | "sealed" | "all"): void {
 		const saltFilter = { plaintext: " AND salt IS NULL", sealed: " AND salt IS NOT NULL", all: "" }[rows];
-		const selectRowsStmt = this.#db.prepare(
-			`SELECT id, provider, credential_type, data, salt, disabled_cause, identity_key FROM auth_credentials WHERE credential_type = 'oauth' AND identity_key IS NULL${saltFilter} ORDER BY id ASC`,
-		);
-		let pending: AuthRow[];
-		try {
-			pending = (selectRowsStmt.all() as AuthRow[]).map(row => this.#reveal(row));
-		} finally {
-			selectRowsStmt.finalize();
+		const pending = this.#db
+			.query<AuthRow, []>(
+				`SELECT id, provider, credential_type, data, salt, disabled_cause, identity_key FROM auth_credentials WHERE credential_type = 'oauth' AND identity_key IS NULL${saltFilter} ORDER BY id ASC`,
+			)
+			.all();
+		const updates: Array<{ id: number; storedData: string; identityKey: string }> = [];
+		for (const row of pending) {
+			const identityKey = resolveRowCredentialIdentityKey(row.provider, this.#reveal(row));
+			// Rows whose identity cannot be derived stay NULL; writing NULL over
+			// NULL would just burn a write transaction on every boot.
+			if (identityKey !== null) updates.push({ id: row.id, storedData: row.data, identityKey });
 		}
-		if (pending.length === 0) return;
-
-		let updateIdentity: Statement | null = null;
-		try {
-			for (const row of pending) {
-				const identityKey = resolveRowCredentialIdentityKey(row.provider, row);
-				// Rows whose identity cannot be derived stay NULL; writing NULL over
-				// NULL would just burn a write transaction on every boot.
-				if (identityKey === null) continue;
-				updateIdentity ??= this.#db.prepare("UPDATE auth_credentials SET identity_key = ? WHERE id = ?");
-				updateIdentity.run(identityKey, row.id);
-			}
-		} finally {
-			updateIdentity?.finalize();
-		}
+		if (updates.length === 0) return;
+		this.#db
+			.transaction(() => {
+				for (const { id, storedData, identityKey } of updates) {
+					this.#db.run(
+						"UPDATE auth_credentials SET identity_key = ? WHERE id = ? AND identity_key IS NULL AND data = ?",
+						[identityKey, id, storedData],
+					);
+				}
+			})
+			.immediate();
 	}
 
 	// ─── AuthCredentialStore interface ──────────────────────────────────────
