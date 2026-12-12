@@ -993,6 +993,7 @@ export const cfgDisplayUsageItems = register({
 		label: "Usage Items",
 		description:
 			"Turn items draw one line under the answer that ends a turn; request items draw a row under each request",
+		condition: "usageLinesShown",
 		options: [
 			{ value: "turn.time", label: "Turn time", description: "Prompt to yield, tool calls included" },
 			{ value: "turn.tokens", label: "Turn tokens", description: "Prompt and output tokens of every request" },
