@@ -102,8 +102,11 @@ export interface AdoptOptions {
 	maxIdleAgents?: number;
 	/** Recreates a live AgentSession from the ref's sessionFile after parking. */
 	revive?: AgentReviver;
-	/** Releases resources that must survive parking but end with the agent lifecycle. */
-	onRelease?: () => Promise<void>;
+	/**
+	 * Releases resources that must survive parking but end with the agent lifecycle. `wait`
+	 * aborts when the caller stops waiting for it (a teardown deadline); the release goes on.
+	 */
+	onRelease?: (wait?: AbortSignal) => Promise<void>;
 	/**
 	 * Called once when this adoption stops holding `revive` — released, replaced by
 	 * a re-adopt, removed from the registry, or its reviver forgotten — so whoever
@@ -118,7 +121,7 @@ interface AdoptedAgent {
 	/** Idle-clock tick of the agent's latest transition to idle; lower = idle longer. */
 	idleSince: number;
 	revive?: AgentReviver;
-	onRelease?: () => Promise<void>;
+	onRelease?: (wait?: AbortSignal) => Promise<void>;
 	onReviverDropped?: () => void;
 	timer?: NodeJS.Timeout;
 }
@@ -172,6 +175,11 @@ export interface AgentReleaseOptions {
 	tombstone?: boolean;
 	/** Forwarded to the live session's dispose (e.g. the reason its `session_exit` record carries). */
 	dispose?: AgentSessionDisposeOptions;
+	/**
+	 * Aborts when the caller stops waiting for the release (a teardown deadline): the dispose
+	 * and `onRelease` go on, but stop holding a subagent worker alive for their answer.
+	 */
+	wait?: AbortSignal;
 }
 
 /** Public surface of the process-global agent lifecycle, implemented locally on main and by a proxy in workers. */
@@ -790,13 +798,13 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			// dispose the captured session, even when tombstone persistence fails.
 			if (live) {
 				try {
-					await live.dispose(options?.dispose);
+					await live.dispose(options?.dispose, options?.wait);
 				} catch (error) {
 					logger.warn("AgentLifecycleManager.release: session dispose failed", { id, error: String(error) });
 				}
 			}
 			try {
-				await onRelease?.();
+				await onRelease?.(options?.wait);
 			} catch (error) {
 				logger.warn("AgentLifecycleManager.release: owned resource cleanup failed", {
 					id,
@@ -816,13 +824,14 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		// A turn still running (a revived or woken agent) is cut off by this
 		// teardown, not stopped: its session records a process exit, so
 		// `omp --restore` goes on with it.
-		const cutOff: AgentReleaseOptions = { dispose: { reason: postmortem.Reason.EXIT } };
+		const cutOff: AgentSessionDisposeOptions = { reason: postmortem.Reason.EXIT };
 		await Promise.all(
 			ids.map(async id => {
 				const running = this.#registry.get(id)?.status === "running";
-				const release = this.release(id, undefined, running ? cutOff : undefined).then(() => {});
+				const wait = AbortSignal.timeout(Math.max(0, deadlineAt - Date.now()));
+				const release = this.release(id, undefined, { dispose: running ? cutOff : undefined, wait }).then(() => {});
 				try {
-					await untilAborted(AbortSignal.timeout(Math.max(0, deadlineAt - Date.now())), () => release);
+					await untilAborted(wait, () => release);
 				} catch (error) {
 					if (Date.now() >= deadlineAt) {
 						trackLateCleanup(release, { id, resource: "adopted-agent" });

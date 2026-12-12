@@ -402,6 +402,35 @@ describe("agent bridging across subagent workers", () => {
 		expect(worker.load).toBe(0);
 	});
 
+	it("stops holding the home worker when lifecycle teardown stops waiting for a dispose", async () => {
+		const { worker, probe } = await startWorker();
+		await probe.open("Stuck", {});
+		await probe.adopt("Stuck");
+		const lifecycle = AgentLifecycleManager.global();
+		await waitFor(() => lifecycle.has("Stuck"));
+		await probe.holdDispose("Stuck");
+
+		await lifecycle.dispose(Date.now() + 50);
+
+		// The worker's dispose is still held: its answer may never come, so it no longer keeps the worker.
+		expect(worker.load).toBe(0);
+		await probe.releaseTeardown();
+	});
+
+	it("stops holding the home worker when lifecycle teardown stops waiting for a release hook", async () => {
+		const { worker, probe } = await startWorker();
+		await probe.open("Owned", {});
+		await probe.adopt("Owned", { holdRelease: true });
+		const lifecycle = AgentLifecycleManager.global();
+		await waitFor(() => lifecycle.has("Owned"));
+
+		await lifecycle.dispose(Date.now() + 50);
+		await waitFor(() => probe.releasing());
+
+		expect(worker.load).toBe(0);
+		await probe.releaseTeardown();
+	});
+
 	it("detaches refs and rejects in-flight commands when the worker dies", async () => {
 		const { worker, probe } = await startWorker();
 		await probe.open("Parked", { sessionFile: "/tmp/agents-bridge-parked.jsonl", gated: true });

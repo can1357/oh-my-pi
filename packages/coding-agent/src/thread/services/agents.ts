@@ -64,19 +64,22 @@ export interface AgentsThreadGlobals {
 	readonly bridge: MainSessionBridge;
 }
 
-/** `fn`, holding `peer`'s worker (and its idle shutdown off) while each call runs there. */
-function holdingWorker<A extends unknown[], R>(
-	peer: WorkerPeer,
-	fn: (...args: A) => Promise<R>,
-): (...args: A) => Promise<R> {
-	return async (...args) => {
-		const release = peer.retain?.();
-		try {
-			return await fn(...args);
-		} finally {
-			release?.();
-		}
-	};
+/**
+ * Run `call`, holding `peer`'s worker (and its idle shutdown off) until it settles, or until
+ * `wait` aborts: the caller stopped waiting, and the answer may never come.
+ */
+async function holdingWorker<R>(peer: WorkerPeer, call: () => Promise<R>, wait?: AbortSignal): Promise<R> {
+	const release = peer.retain?.();
+	if (release && wait) {
+		if (wait.aborted) release();
+		else wait.addEventListener("abort", release, { once: true });
+	}
+	try {
+		return await call();
+	} finally {
+		if (release) wait?.removeEventListener("abort", release);
+		release?.();
+	}
 }
 
 function registerSessionErrors(): void {
@@ -192,13 +195,14 @@ export class MainSessionBridge {
 	 */
 	adopted(lifecycle: AgentLifecycleManager, id: string, opts: AdoptOptions): AdoptOptions {
 		const peer = this.#peer;
+		const onRelease = opts.onRelease;
 		const held =
-			opts.onRelease && isRpcProxy(opts.onRelease)
-				? { ...opts, onRelease: holdingWorker(peer, opts.onRelease) }
+			onRelease && isRpcProxy(onRelease)
+				? { ...opts, onRelease: (wait?: AbortSignal) => holdingWorker(peer, () => onRelease(), wait) }
 				: opts;
 		const revive = held.revive;
 		if (!revive) return held;
-		const heldRevive: AgentReviver = holdingWorker(peer, revive);
+		const heldRevive: AgentReviver = expected => holdingWorker(peer, () => revive(expected));
 		const entry = { lifecycle, id, revive: heldRevive };
 		this.#revivers.add(entry);
 		const revivers = this.#revivers;

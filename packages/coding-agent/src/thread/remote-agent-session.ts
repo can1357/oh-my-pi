@@ -287,6 +287,8 @@ export class RemoteAgentSession implements AgentViewSession {
 	readonly rawSseDebugBuffer = new RawSseMirror(sink => this.#command("watchRawSse", sink));
 	readonly #host: SessionHostClient | undefined;
 	readonly #retainHome: (() => () => void) | undefined;
+	/** Releases of the home-worker holds of commands in flight. */
+	readonly #holds = new Set<() => void>();
 	readonly #modelRegistry: ModelRegistry | undefined;
 	readonly #asyncJobs: AsyncJobManagerApi | undefined;
 	#state: PublishedSessionState;
@@ -924,13 +926,25 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#command("setWorkPoolYieldItems", items);
 	}
 
-	/** Dispose on the home worker; a session that is already gone counts as disposed. */
-	async dispose(options?: AgentSessionDisposeOptions): Promise<void> {
+	/**
+	 * Dispose on the home worker; a session that is already gone counts as disposed. Once `wait`
+	 * aborts, the commands in flight here stop holding the home worker: their answer may never come.
+	 */
+	async dispose(options?: AgentSessionDisposeOptions, wait?: AbortSignal): Promise<void> {
 		if (this.#closed !== undefined) return;
+		const disposing = this.#command("dispose", options);
+		const drop = (): void => {
+			for (const release of this.#holds) release();
+			this.#holds.clear();
+		};
+		if (wait?.aborted) drop();
+		else wait?.addEventListener("abort", drop, { once: true });
 		try {
-			await this.#command("dispose", options);
+			await disposing;
 		} catch (error) {
 			if (!(error instanceof RpcClosedError)) throw error;
+		} finally {
+			wait?.removeEventListener("abort", drop);
 		}
 	}
 
@@ -1276,13 +1290,17 @@ export class RemoteAgentSession implements AgentViewSession {
 		// reply always comes after it: without a hold of its own, the last session's dispose leaves
 		// the worker unref'd and the process exits with the call pending.
 		const release = this.#retainHome?.();
+		if (release) this.#holds.add(release);
 		try {
 			return await this.#host.remote.call(method, ...args);
 		} catch (error) {
 			if (error instanceof RpcClosedError) throw this.#goneError();
 			throw error;
 		} finally {
-			release?.();
+			if (release) {
+				this.#holds.delete(release);
+				release();
+			}
 		}
 	}
 }
