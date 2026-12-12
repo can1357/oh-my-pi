@@ -68,6 +68,7 @@
 - See each turn's time, tokens and cost under the answer that ends it in the terminal UI too (`4.0s · 3K tok · $0.02 this turn`), the same line Tern shows.
 - Pick what usage lines show with `display.usage.items`: turn time, tokens and cost under a turn's last answer (the default), and each request's time, Δ, duration, input, output, cache, time to first token, speed and cost under it. Turn them all off with `display.usage.enabled`.
 - Extension providers can declare `liveSteering: true` in `registerProvider` to receive messages typed while their response streams, independent of `providers.openaiLiveSteering`.
+- Extension providers can declare `liveSteering: true` in `registerProvider` to receive messages typed while their response streams, independent of `providers.openaiLiveSteering` ([#22620](https://github.com/can1357/oh-my-pi/pull/22620) by [@b1scoito](https://github.com/b1scoito)).
 
 ### Changed
 
