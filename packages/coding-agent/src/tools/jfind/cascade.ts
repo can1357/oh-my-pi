@@ -482,23 +482,26 @@ class Cascade {
 			? []
 			: candidates.filter(candidate => singleFile || candidate.score >= CUTOFF).slice(0, FULL_LIMIT);
 		if (!deadlineHit) this.stats.windowsPruned += cards.length - survivors.length;
-		const chosen = new Map<number, number[]>();
-		for (const { f, p } of survivors) {
-			const list = chosen.get(f);
-			if (list) list.push(p);
-			else chosen.set(f, [p]);
-		}
 
-		// Wave 3: verify the strongest candidates first, even if the last jobs miss the deadline.
-		const verifyJobs: { f: number; passages: Passage[]; request: Request }[] = [];
-		for (const [f, ps] of chosen) {
-			const rel = entries[files[f]!.node]!.rel;
-			for (const group of chunks(ps, Math.max(1, Math.floor(VERIFY_STATE_BYTES / WINDOW_BYTES)))) {
-				const passages = group.sort((a, b) => a - b).map(p => files[f]!.passages[p]!);
-				verifyJobs.push({ f, passages, request: passageBatch(query, rel, passages) });
+		// Wave 3: queue each batch at its strongest survivor's rank, then fill it in place.
+		const batchSize = Math.max(1, Math.floor(VERIFY_STATE_BYTES / WINDOW_BYTES));
+		const lastBatch = new Map<number, Passage[]>();
+		const batches: { f: number; passages: Passage[] }[] = [];
+		for (const { f, p } of survivors) {
+			let passages = lastBatch.get(f);
+			if (!passages || passages.length === batchSize) {
+				passages = [];
+				lastBatch.set(f, passages);
+				batches.push({ f, passages });
 			}
+			passages.push(files[f]!.passages[p]!);
 		}
-		if (!deadlineHit) onProgress?.(`verifying ${survivors.length} passages in ${chosen.size} files`);
+		const verifyJobs = batches.map(({ f, passages }) => {
+			const rel = entries[files[f]!.node]!.rel;
+			passages.sort((a, b) => a.start - b.start);
+			return { f, passages, request: passageBatch(query, rel, passages) };
+		});
+		if (!deadlineHit) onProgress?.(`verifying ${survivors.length} passages in ${lastBatch.size} files`);
 		const results = new Map<number, { score: number; heat: HeatRange[]; lines: number; bytes: number }>();
 		let timeout: FindTimeout | undefined = deadlineHit ? { verified: 0, passages: 0 } : undefined;
 		const verifier = this.#options.verifyJudge ?? this.#options.judge;

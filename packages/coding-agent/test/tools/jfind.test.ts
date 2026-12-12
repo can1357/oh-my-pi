@@ -592,10 +592,15 @@ describe("jfind cascade", () => {
 	it("keeps streamed keyword counts when a stalled scan reaches its share of the deadline", async () => {
 		const dir = await fillerTree();
 		const expire = stubPhaseTimeout();
+		const finish = Promise.withResolvers<void>();
 		vi.spyOn(natives, "grep").mockImplementation(async options => {
 			options.onMatches!([{ path: fillerName(29), lineNumber: 1, line: "token" }]);
+			await Promise.resolve();
 			expire();
 			options.onMatches!([{ path: fillerName(28), lineNumber: 1, line: "token token" }]);
+			// Ignore cancellation until verification has finished, then deliver one last batch.
+			await finish.promise;
+			options.onMatches!([{ path: fillerName(27), lineNumber: 1, line: "token" }]);
 			throw new Error("scan cancelled");
 		});
 		const result = await cascade(dir, {
@@ -603,6 +608,8 @@ describe("jfind cascade", () => {
 			deadline: new AbortController().signal,
 			deadlineAt: performance.now() + 20_000,
 		});
+		finish.resolve();
+		await macrotask();
 		expect(result.coverage).toBe("partial");
 		expect(result.ranking.read[0]).toBe(fillerName(29));
 		expect(result.hits[0]?.rel).toBe(fillerName(29));
@@ -630,12 +637,41 @@ describe("jfind cascade", () => {
 		expect(result.timeout).toBeUndefined();
 	});
 
+	/** Only the named file can finish before the deadline, and only if it gets a worker immediately. */
+	function verifyBeforeDeadline(dir: string, judge: Judge, fastFile: string) {
+		const deadline = new AbortController();
+		const verifyJudge = new FakeJudge(() => 1);
+		const verify = verifyJudge.judge.bind(verifyJudge);
+		vi.spyOn(verifyJudge, "judge").mockImplementation(async request => {
+			if (stateOf(request).file === fastFile) return verify(request);
+			await macrotask();
+			deadline.abort();
+			throw new Error("interrupted");
+		});
+		return cascade(dir, { judge, verifyJudge, deadline: deadline.signal });
+	}
+
+	it("verifies a strong match before weaker batches from the top file occupy all 16 workers", async () => {
+		// Eight batches from large.ts would put the ninth other file in slot 17.
+		const padding = "x".repeat(4096);
+		const files: Record<string, string> = { "large.ts": `${padding}\n`.repeat(23) + `best${padding}` };
+		for (let i = 0; i < 9; i++) files[fillerName(i)] = "strong";
+		const judge = new FakeJudge((request, key) => {
+			if (waveOf(request) === "tree") return 0.5;
+			const [, text] = (stateOf(request).passages as Record<string, [string, string]>)[key]!;
+			if (text.includes("best")) return 0.99;
+			return text.includes("strong") ? 0.9 : 0.45;
+		});
+		const result = await verifyBeforeDeadline(await tree(files), judge, fillerName(8));
+		expect(result.hits.map(hit => hit.rel)).toEqual([fillerName(8)]);
+		expect(result.timeout).toEqual({ verified: 1, passages: 33 });
+	});
+
 	it("verifies strong sketches before an unanswered batch can exhaust the deadline or passage cap", async () => {
 		// 60 windows. The first 46 lose their sketch request, including the first 15 files.
 		const files: Record<string, string> = {};
 		for (let i = 0; i < 20; i++) files[fillerName(i)] = `${"x".repeat(4095)}\n`.repeat(3);
 		const dir = await tree(files);
-		const deadline = new AbortController();
 		const judge = new FakeJudge((request, key) => {
 			if (waveOf(request) === "tree") return 0.5;
 			const state = stateOf(request);
@@ -644,15 +680,7 @@ describe("jfind cascade", () => {
 			const [id] = (state.passages as Record<string, [string, string]>)[key]!;
 			return names[id] === fillerName(19) ? 0.95 : 0.6;
 		});
-		const verifyJudge = new FakeJudge(() => 1);
-		const verify = verifyJudge.judge.bind(verifyJudge);
-		vi.spyOn(verifyJudge, "judge").mockImplementation(async request => {
-			if (stateOf(request).file === fillerName(19)) return verify(request);
-			await macrotask();
-			deadline.abort();
-			throw new Error("interrupted");
-		});
-		const result = await cascade(dir, { judge, verifyJudge, deadline: deadline.signal });
+		const result = await verifyBeforeDeadline(dir, judge, fillerName(19));
 		expect(result.hits.map(hit => hit.rel)).toEqual([fillerName(19)]);
 		expect(result.timeout).toEqual({ verified: 3, passages: 40 });
 	});
