@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, vi } fr
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
+import { IpcConnection, IpcServer, Process } from "@oh-my-pi/pi-natives";
 import { procmgr, withTimeout } from "@oh-my-pi/pi-utils";
 import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
 import { SESSION_LEASES_CAPABILITY } from "../../src/session/move-control";
@@ -422,6 +422,14 @@ describe("daemon client", () => {
 		} finally {
 			await fs.rm(project, { recursive: true, force: true });
 		}
+	});
+
+	it.skipIf(process.platform === "win32")("starts the daemon outside the spawning process's tree", async () => {
+		// PPID-walking tree killers (`pgrep -P`) would otherwise take the shared daemon down with one session (#22618).
+		const { pid } = (await client()).welcome.daemon;
+		const ppid = Process.fromPid(pid)?.ppid;
+		expect(ppid).toBeNumber();
+		expect(ppid).not.toBe(process.pid);
 	});
 
 	it("rejects a client holding the wrong token at once instead of retrying until the start timeout", async () => {

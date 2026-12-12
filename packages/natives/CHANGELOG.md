@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- `spawnBreakaway` now also works on Linux and macOS: it double-forks so the child is reparented away from the calling process ([#22618](https://github.com/can1357/oh-my-pi/issues/22618))
+
 ## [19.5.1] - 2026-12-11
 
 ### Added
