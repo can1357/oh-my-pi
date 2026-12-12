@@ -390,7 +390,7 @@ export type SessionHostProtocol = {
 		RoleModelCycleResult | undefined
 	>;
 	applyRoleModel: RpcMethod<[entry: ResolvedRoleModel], void>;
-	fetchUsageReports: RpcMethod<[signal?: AbortSignal], UsageReport[] | null>;
+	fetchUsageReports: RpcMethod<[signal?: AbortSignal, background?: boolean], UsageReport[] | null>;
 	runEphemeralTurn: RpcMethod<[args: EphemeralTurnOptions], EphemeralTurnResult>;
 	exportToHtml: RpcMethod<[outputPath?: string, useUserThemes?: boolean], string>;
 	enableIdleMaintenance: RpcMethod<[options: IdleMaintenanceOptions], void>;

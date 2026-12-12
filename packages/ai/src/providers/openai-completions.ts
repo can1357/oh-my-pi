@@ -150,13 +150,13 @@ import {
 import {
 	collectDeclaredToolNames,
 	completionsSendsOwnThinking,
-	type DemotedReasoningOptions,
 	isSameModelTurn,
 	transformMessages,
 } from "./transform-messages";
 import {
 	isOpenAICompletionsVisionSupported,
 	joinTextWithImagePlaceholder,
+	flattenFallbackMediaBlocks,
 	NON_VISION_IMAGE_PLACEHOLDER,
 } from "./vision-guard";
 import { applyFinalizeResult, createInitialAssistantMessage, failStream, finishStream } from "./assistant-stream";
@@ -798,7 +798,7 @@ export function isOpenAICompletionsProgressChunk(chunk: unknown): boolean {
 
 export interface OpenAICompletionsOptions extends StreamOptions {
 	toolChoice?: ToolChoice;
-	reasoning?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
+	reasoning?: `${Effort}`;
 	/** Force-disable reasoning where supported, or request the lowest effort on generic effort endpoints. */
 	disableReasoning?: boolean;
 	serviceTier?: ServiceTier;
@@ -1485,7 +1485,7 @@ const streamOpenAICompletionsOnce = (
 			};
 			const streamMarkupHealingPattern = policy.stream.markupHealingPattern;
 			const streamMarkupHealing = streamMarkupHealingPattern
-				? new StreamMarkupHealing({ pattern: streamMarkupHealingPattern })
+				? new StreamMarkupHealing({ pattern: streamMarkupHealingPattern, tools: context.tools })
 				: undefined;
 			const explicitReasoningDeltasMayBeCumulative = policy.stream.reasoningDeltasMayBeCumulative;
 			let suppressHealedThinking = false;
@@ -2572,10 +2572,7 @@ function buildParams(
 				.filter((tool): tool is Extract<ChatCompletionTool, { type: "function" }> => tool.type === "function")
 				.map(tool => tool.function)
 		: [];
-	const messages = convertMessages(model, context, compat, emittedTools, {
-		omitDemotedReasoning: options?.omitDemotedReasoning,
-		relocateDemotedReasoning: options?.relocateDemotedReasoning,
-	});
+	const messages = convertMessages(model, context, compat, emittedTools);
 	maybeAddAnthropicCacheControl(compat, messages);
 	params.messages = messages;
 	const outputToken = resolveOpenAIOutputTokenParam({
@@ -2806,7 +2803,6 @@ export function convertMessages(
 	context: Context,
 	compat: ResolvedOpenAICompat,
 	declaredTools: readonly Pick<Tool, "name">[] | undefined = context.tools,
-	options?: DemotedReasoningOptions,
 ): ChatCompletionMessageParam[] {
 	const params: ChatCompletionMessageParam[] = [];
 
@@ -2826,7 +2822,6 @@ export function convertMessages(
 			duplicateToolCallIdSuffixPrefix,
 			targetCompat: compat,
 			declaredToolNames,
-			...options,
 		},
 	);
 
@@ -2916,7 +2911,7 @@ export function convertMessages(
 				const supportsImages = isOpenAICompletionsVisionSupported(model);
 				const content: ChatCompletionContentPart[] = [];
 				let omittedImages = false;
-				for (const item of msg.content) {
+				for (const item of flattenFallbackMediaBlocks(msg.content)) {
 					if (item.type === "text") {
 						const text = item.text.toWellFormed();
 						if (text.trim().length === 0) continue;

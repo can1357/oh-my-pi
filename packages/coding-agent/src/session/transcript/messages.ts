@@ -1,4 +1,11 @@
-import type { AssistantMessage, ImageContent, MessageAttribution, TextContent } from "@oh-my-pi/pi-ai";
+import type {
+	AssistantMessage,
+	AudioContent,
+	ImageContent,
+	MessageAttribution,
+	TextContent,
+	VideoReferenceContent,
+} from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { COLLAB_PROMPT_MESSAGE_TYPE, type RichTextPart } from "@oh-my-pi/pi-wire";
 import type { BranchSummaryMessage, CompactionSummaryMessage } from "@oh-my-pi/pi-agent-core/compaction/messages";
@@ -72,6 +79,8 @@ export type NormalizedCustomMessagePayload<T = unknown> = Pick<CustomMessage<T>,
 /** Details persisted on a `/tan` background-dispatch breadcrumb. */
 export interface BackgroundTanDispatchDetails {
 	jobId: string;
+	/** The clone's agent id: the name its rows, its tray card and its receipt show. */
+	agentId: string;
 	work: string;
 	/** Forked clone session file, named `<agentId>.jsonl`; the Agent Hub reads its transcript. */
 	sessionFile: string;
@@ -80,15 +89,23 @@ export interface BackgroundTanDispatchDetails {
 /**
  * Details on the rows a finished `/tan` leaves in its owner's session: a
  * breadcrumb the user sees (kept out of context) and a hidden record that
- * links the clone's output for the model.
+ * links the clone's output for the model. A tangent's reply to a message the
+ * user sent it from Main leaves a breadcrumb alone.
  */
 export interface TanResultDetails {
-	jobId: string;
+	/** The `/tan` job; absent on the card of a reply to a message the user sent the tangent. */
+	jobId?: string;
 	/** The clone's agent id; `agent://` and `history://` resolve its output and transcript. */
 	agentId: string;
+	/** What it was asked: the `/tan` request, or the message the user sent it. */
 	work: string;
 	failed: boolean;
 	durationMs: number;
+	/** On the user's breadcrumb: its report (or reply) in full, or why it failed; empty when it said nothing. */
+	report?: string;
+	/** On the user's breadcrumb: what its run cost and the tokens it used, when known. */
+	cost?: number;
+	tokens?: number;
 }
 
 export interface SkillPromptDetails {
@@ -323,6 +340,8 @@ export interface FileMentionMessage {
 		/** Why the file contents were omitted from auto-read. */
 		skippedReason?: "tooLarge" | "binary";
 		image?: ImageContent;
+		audio?: AudioContent;
+		video?: VideoReferenceContent;
 	}>;
 	timestamp: number;
 }

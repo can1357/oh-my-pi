@@ -9,7 +9,7 @@
  * as one-liners. No system prompt, no tool catalog, no config sections.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ToolResultMessage, UserContentBlock } from "@oh-my-pi/pi-ai";
 import { countNewlines, escapeXmlText, isRecord } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import type {
@@ -22,9 +22,14 @@ import type {
 	PythonExecutionMessage,
 } from "./messages";
 import { PLAN_MODE_CONTEXT_MESSAGE_TYPE } from "./messages";
+import { compactionLabel, IDLE_COMPACTION_MARKER_MESSAGE_TYPE } from "./compaction/labels";
+import { compactionMarkerLabel } from "./compaction/transcript-label";
+import { portableCompactionSymbols } from "./compaction/portable-symbols";
 import { truncateMiddle } from "../tools/streaming-output";
 
 export interface HistoryFormatOptions {
+	/** Human histories show portable action labels and display-only maintenance events; advisor input defaults to model text. */
+	audience?: "human" | "model";
 	/** Optional H1 prepended to the transcript. */
 	title?: string;
 	/** Render assistant thinking blocks (default: elided). */
@@ -153,12 +158,14 @@ export function formatExecutionSourcePreview(source: string, transform?: ToolIOT
 	return previewLine(source, transform);
 }
 
-/** Join the text blocks of a string-or-blocks content field. Images become `[image]`. */
-export function contentToText(content: string | readonly (TextContent | ImageContent)[]): string {
+/** Join the text blocks of a string-or-blocks content field. Non-text media becomes `[image]`/`[audio]`/`[video]`. */
+export function contentToText(content: string | readonly UserContentBlock[]): string {
 	if (typeof content === "string") return content;
 	const parts: string[] = [];
 	for (const block of content) {
 		if (block.type === "text") parts.push(block.text);
+		else if (block.type === "audio") parts.push("[audio]");
+		else if (block.type === "video") parts.push("[video]");
 		else parts.push("[image]");
 	}
 	return parts.join("\n");
@@ -242,7 +249,7 @@ export function formatToolCallIntentPreview(
 	return typeof intent === "string" && intent.trim() ? previewLine(intent, transform, 80) : undefined;
 }
 
-export function formatToolResultErrorPreview(content: string | readonly (TextContent | ImageContent)[]): string {
+export function formatToolResultErrorPreview(content: string | readonly UserContentBlock[]): string {
 	return oneLine(contentToText(content).split("\n", 1)[0] ?? "");
 }
 
@@ -510,7 +517,11 @@ function customOneLiner(msg: CustomMessage | HookMessage, transform?: ToolIOTran
  * hide. Shared by this serializer and the budgeted transcript view
  * (`transcript-view.ts`).
  */
-export function formatHistoryEventLine(msg: AgentMessage, transform?: ToolIOTransform): string | undefined {
+export function formatHistoryEventLine(
+	msg: AgentMessage,
+	transform?: ToolIOTransform,
+	audience: "human" | "model" = "human",
+): string | undefined {
 	switch (msg.role) {
 		case "bashExecution": {
 			const bashMsg = msg as BashExecutionMessage;
@@ -525,6 +536,9 @@ export function formatHistoryEventLine(msg: AgentMessage, transform?: ToolIOTran
 		case "custom":
 		case "hookMessage": {
 			const custom = msg as CustomMessage | HookMessage;
+			if (audience === "human" && custom.display && custom.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE) {
+				return compactionMarkerLabel(custom.details, portableCompactionSymbols);
+			}
 			if (custom.role === "custom" && custom.excludeFromContext) return undefined;
 			if (
 				custom.display === false &&
@@ -533,14 +547,21 @@ export function formatHistoryEventLine(msg: AgentMessage, transform?: ToolIOTran
 			) {
 				return undefined;
 			}
+			if (audience === "human" && custom.customType === "handoff") {
+				return `[${compactionLabel("handoff", "done", portableCompactionSymbols)}] ${previewLine(contentToText(custom.content), transform)}`;
+			}
 			return customOneLiner(custom, transform);
 		}
 		case "branchSummary": {
 			const branchMsg = msg as BranchSummaryMessage;
 			return `[branch] from ${branchMsg.fromId}: ${previewLine(branchMsg.summary, transform)}`;
 		}
-		case "compactionSummary":
-			return `[compaction] ${previewLine((msg as CompactionSummaryMessage).summary, transform)}`;
+		case "compactionSummary": {
+			const summary = msg as CompactionSummaryMessage;
+			const label =
+				audience === "model" ? "compaction" : compactionLabel(summary.method, "done", portableCompactionSymbols);
+			return `[${label}] ${previewLine(summary.summary, transform)}`;
+		}
 		case "fileMention": {
 			const fileMsg = msg as FileMentionMessage;
 			return `[file-mention] ${previewLine(fileMsg.files.map(f => f.path).join(", "), transform)}`;
@@ -559,6 +580,7 @@ export function formatHistoryEventLine(msg: AgentMessage, transform?: ToolIOTran
  */
 export function formatSessionHistoryMarkdown(messages: unknown[], opts?: HistoryFormatOptions): string {
 	const typed = messages as AgentMessage[];
+	const audience = opts?.audience ?? "model";
 	const lines: string[] = [];
 	if (opts?.title) {
 		lines.push(`# ${opts.title}`, "");
@@ -676,7 +698,7 @@ export function formatSessionHistoryMarkdown(messages: unknown[], opts?: History
 			}
 			case "bashExecution":
 			case "pythonExecution": {
-				const line = formatHistoryEventLine(msg, opts?.transformExpandedToolIO);
+				const line = formatHistoryEventLine(msg, opts?.transformExpandedToolIO, audience);
 				if (line === undefined) break;
 				if (opts?.watchedRoles) {
 					pushWatchedRole("**user**:", line);
@@ -689,7 +711,7 @@ export function formatSessionHistoryMarkdown(messages: unknown[], opts?: History
 			case "custom":
 			case "hookMessage": {
 				const custom = msg as CustomMessage | HookMessage;
-				const line = formatHistoryEventLine(custom, opts?.transformExpandedToolIO);
+				const line = formatHistoryEventLine(custom, opts?.transformExpandedToolIO, audience);
 				if (line === undefined) break;
 				if (opts?.expandPrimaryContext && PRIMARY_CONTEXT_CUSTOM_TYPES.has(custom.customType)) {
 					const text = contentToText(custom.content).trim();
@@ -710,7 +732,7 @@ export function formatSessionHistoryMarkdown(messages: unknown[], opts?: History
 			case "branchSummary":
 			case "compactionSummary":
 			case "fileMention": {
-				const line = formatHistoryEventLine(msg, opts?.transformExpandedToolIO);
+				const line = formatHistoryEventLine(msg, opts?.transformExpandedToolIO, audience);
 				if (line !== undefined) lines.push(line, "");
 				lastWatchedLabel = undefined;
 				break;

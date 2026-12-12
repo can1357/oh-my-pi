@@ -1,8 +1,10 @@
 /**
  * Durable outbox for tool-initiated memory writes (`retain`, `learn`), shared by the
- * remote memory backends. One immutable file per memory under
- * `<root>/<destinationKey>/`; a backend supplies the event shape and the send step.
+ * remote memory backends, plus Hindsight's session-end transcript snapshots. One file
+ * per memory or snapshot under `<root>/<destinationKey>/`; a backend supplies the event
+ * shape and the send step.
  */
+import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { shortenPath } from "../utils/render-utils";
@@ -19,23 +21,48 @@ const QUARANTINE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 /** Undelivered events per destination; past it, writes fail instead of evicting. */
 const MAX_EVENTS = 1000;
 const EVENT_FILE = /^omp-retain-[a-f0-9]{32}\.json$/;
+/** The destination's next publication sequence, written under the queue lock before the events it numbers. */
+const SEQUENCE_FILE = "sequence";
 /** Statuses that refuse the request body itself; every other failure is retried. */
 const REJECTED_PAYLOAD_STATUSES = new Set([400, 413, 422]);
 const FLUSH_INTERVAL_MS = 5_000;
 const RETRY_MAX_MS = 30 * 60 * 1000;
 
-/** Fields every published event carries. Never rewritten: its file mtime is its enqueue time, which its TTL counts from. */
+/**
+ * Per destination directory, this process's delivery in flight (a drain's, or a direct send's that
+ * supersedes a snapshot); it settles without throwing. Shared by every outbox, since subagents'
+ * queues drain the destination their parent sends to.
+ */
+const deliveries = new Map<string, Promise<void>>();
+
+/**
+ * Fields every published event carries. Its file mtime is its enqueue time, which its TTL counts from.
+ * A tool event is never rewritten; a snapshot (an event carrying `documentId`) is replaced in place by
+ * a newer one for the same document, which restarts its TTL.
+ */
 export interface MemoryOutboxEvent {
 	version: 1;
-	/** Also the server-side document id, so a resend of the same event lands in the same server document instead of a new one. */
+	/** Also the server-side document id unless `documentId` overrides it, so a resend replaces instead of duplicating. */
 	id: string;
 	/**
-	 * Its place in the destination's publication order: one past the highest pending event's when it
-	 * was published, under the queue lock. Delivery within a group follows it, never a file time:
+	 * The server document id this event replaces; set only on snapshots, which the outbox may rewrite.
+	 * Absent for tool writes and older events, which use `id`.
+	 */
+	documentId?: string;
+	/**
+	 * Its place in the destination's publication order, taken from the destination's sequence record
+	 * under the queue lock. Delivery within a group follows it, never a file time:
 	 * events written in one tick of a filesystem's clock share an mtime, and a directory lists them in
 	 * an order of its own. An event an older release published has none.
 	 */
 	sequence?: number;
+}
+
+/** A persisted snapshot, as its direct send must acknowledge it. */
+export interface SnapshotReceipt {
+	readonly id: string;
+	/** The exact file written; a discard removes the file only while it still holds this snapshot. */
+	readonly body: string;
 }
 
 export type OutboxSendOutcome = "accepted" | "rejected" | { error: string };
@@ -73,6 +100,8 @@ export interface MemoryOutboxOptions<E extends MemoryOutboxEvent> {
 
 interface Pending<E> {
 	file: string;
+	/** The file's text as read, so a delivered snapshot is deleted only while unreplaced. */
+	body: string;
 	event: E;
 	/** Publication time (mtime): the TTL counts from it, and it orders an older release's unsequenced events. */
 	published: number;
@@ -105,8 +134,10 @@ export function sendFailure(error: unknown, status: number | undefined): OutboxS
  * publication, and the drainer takes it for the instant it lists and reads
  * events, so a snapshot never lands inside a batch that may still roll back; a
  * per-destination drain lease, released by the OS when its process exits, lets
- * exactly one holder send and delete events. Event files are never rewritten,
- * so writers and the drainer never contend for one file.
+ * exactly one holder send and delete events. Tool events are never rewritten. A
+ * snapshot is replaced atomically (temp file, then rename) under the queue lock by
+ * a newer one for the same document, so acknowledging one compares the file with
+ * what was delivered under that lock and keeps a newer replacement.
  */
 export class MemoryOutbox<E extends MemoryOutboxEvent> {
 	readonly #root: string;
@@ -129,39 +160,104 @@ export class MemoryOutbox<E extends MemoryOutboxEvent> {
 	 * are new: a retried call has the same ids and publishes nothing again.
 	 */
 	async enqueue(events: E[]): Promise<number> {
+		return (await this.#publish(events)).length;
+	}
+
+	/**
+	 * Persists one snapshot (an event carrying `documentId`), replacing a pending one with the same id:
+	 * the newest snapshot supersedes a stale one.
+	 */
+	async enqueueSnapshot(event: E): Promise<SnapshotReceipt> {
+		const [body] = await this.#publish([event], true);
+		return { id: event.id, body };
+	}
+
+	/** Removes a snapshot its direct send delivered. One a drain already took is fine; one a newer snapshot has replaced since stays for delivery. */
+	async discard(receipt: SnapshotReceipt): Promise<void> {
+		const file = path.join(this.#dir, eventFile(receipt.id));
+		await withFileLock(path.join(this.#dir, "queue"), () => removeIfUnchanged(file, receipt.body));
+	}
+
+	/**
+	 * Removes the pending event `id` whatever it holds: a direct send of the live document supersedes
+	 * any snapshot of it, which a later replay would overwrite with older content.
+	 */
+	async discardEvent(id: string): Promise<void> {
+		const file = path.join(this.#dir, eventFile(id));
+		// Almost every call finds nothing: one stat, no lock or directory.
+		if (!existsSync(file)) return;
+		await withFileLock(path.join(this.#dir, "queue"), () => fs.rm(file, { force: true }));
+	}
+
+	/**
+	 * Publishes `events` under the queue lock, all or none, and returns the bodies written. A pending
+	 * event with the same id is skipped, or with `replace` (one snapshot at a time) overwritten by the
+	 * rename, which leaves either the old or the new file whole.
+	 */
+	async #publish(events: E[], replace = false): Promise<string[]> {
 		const { label } = this.#options;
 		await fs.mkdir(this.#dir, { recursive: true, mode: 0o700 });
 		return withFileLock(path.join(this.#dir, "queue"), async () => {
 			const names = await eventFiles(this.#dir);
 			const existing = new Set(names);
-			const fresh = events.filter(event => !existing.has(eventFile(event.id)));
-			if (existing.size + fresh.length > MAX_EVENTS) {
+			const fresh = replace ? events : events.filter(event => !existing.has(eventFile(event.id)));
+			const added = replace ? fresh.filter(event => !existing.has(eventFile(event.id))).length : fresh.length;
+			if (existing.size + added > MAX_EVENTS) {
 				throw new Error(`${label} outbox full (${existing.size} undelivered memories); memory NOT queued.`);
 			}
 			const written: string[] = [];
+			const bodies: string[] = [];
 			try {
 				// The queue lock serializes publication, so this call's events follow every pending one, in item order.
-				let sequence = fresh.length > 0 ? await nextSequence(this.#dir, names) : 0;
-				// Only a damaged event holds a sequence this high; once a drain sends it, the sequence starts over.
-				// The bound is checked without adding to `sequence`, which past 2^53 would round back into range.
-				if (
-					fresh.length > 0 &&
-					(!isSequence(sequence) || sequence > Number.MAX_SAFE_INTEGER - (fresh.length - 1))
-				) {
-					throw new Error("no safe integer sequence is left for this call's events");
-				}
+				let sequence =
+					fresh.length > 0
+						? await this.#reserveSequences(
+								names,
+								fresh.map(event => eventFile(event.id)),
+							)
+						: 0;
 				for (const event of fresh) {
-					const file = path.join(this.#dir, eventFile(event.id));
-					await writeFileAtomically(file, JSON.stringify({ ...event, sequence: sequence++ }));
-					written.push(file);
+					const name = eventFile(event.id);
+					const file = path.join(this.#dir, name);
+					const body = JSON.stringify({ ...event, sequence: sequence++ });
+					await writeFileAtomically(file, body);
+					// A replaced snapshot is not rolled back: the newer one superseded it.
+					if (!existing.has(name)) written.push(file);
+					bodies.push(body);
 				}
 				await syncDirectory(this.#dir);
 			} catch (error) {
 				await Promise.all(written.map(file => fs.rm(file, { force: true })));
 				throw new Error(`${label} outbox write failed; memory NOT queued.`, { cause: error });
 			}
-			return fresh.length;
+			return bodies;
 		});
+	}
+
+	/**
+	 * Reserves sequences for the events named `added`, under the queue lock, by advancing the destination's
+	 * record before any of them is written: a write that fails afterwards leaves a gap, never a reused number.
+	 * The record also lists the events it numbered. A release before it numbers by scanning the pending
+	 * events and may share the outbox, so the pending events the record does not list are read; a missing
+	 * or damaged record, or one with no room left, is rebuilt from every pending event.
+	 */
+	async #reserveSequences(names: string[], added: string[]): Promise<number> {
+		const file = path.join(this.#dir, SEQUENCE_FILE);
+		const count = added.length;
+		const fits = (next: number) => isSequence(next) && next <= Number.MAX_SAFE_INTEGER - (count - 1);
+		const record = await readSequenceRecord(file);
+		let next: number;
+		// Only a damaged event holds a sequence this high; once a drain sends it, the rebuilt sequence starts over.
+		// The bound is checked without adding to `next`, which past 2^53 would round back into range.
+		if (record === undefined || !fits(record.next)) next = await scanSequence(this.#dir, names);
+		else {
+			const unlisted = names.filter(name => !record.events.has(name));
+			next = Math.max(record.next, await scanSequence(this.#dir, unlisted));
+		}
+		if (!fits(next)) throw new Error("no safe integer sequence is left for this call's events");
+		const events = [...new Set([...names, ...added])];
+		await writeFileAtomically(file, JSON.stringify({ next: next + count, events } satisfies SequenceRecord));
+		return next;
 	}
 
 	/**
@@ -181,13 +277,14 @@ export class MemoryOutbox<E extends MemoryOutboxEvent> {
 			throw error;
 		}
 		for (const dir of destinations) {
-			const lease = tryAcquireFileLock(path.join(dir, "drain"));
+			const own = dir === this.#dir;
+			const lease = own && deliveries.has(dir) ? null : tryAcquireFileLock(path.join(dir, "drain"));
 			if (!lease) {
-				if (dir === this.#dir) result.busy = true;
+				if (own) result.busy = true;
 				continue;
 			}
 			try {
-				if (dir === this.#dir) await this.#deliver(result);
+				if (own) await this.deliverExclusively(() => this.#deliver(result));
 				else await this.#expire(dir, result);
 			} finally {
 				lease.release();
@@ -201,6 +298,27 @@ export class MemoryOutbox<E extends MemoryOutboxEvent> {
 			});
 		}
 		return result;
+	}
+
+	/**
+	 * Runs `deliver` once this process's delivery to the destination settles; drains starting meanwhile
+	 * defer as if contended. A direct send of a document a pending snapshot may also hold goes through
+	 * here: a drain in flight could otherwise overwrite it with that older snapshot. Another process's
+	 * drain stays best-effort (see {@link #current}).
+	 */
+	async deliverExclusively<T>(deliver: () => Promise<T>): Promise<T> {
+		for (let prior = deliveries.get(this.#dir); prior; prior = deliveries.get(this.#dir)) await prior;
+		const run = deliver();
+		const settled = run.then(
+			() => {},
+			() => {},
+		);
+		deliveries.set(this.#dir, settled);
+		try {
+			return await run;
+		} finally {
+			if (deliveries.get(this.#dir) === settled) deliveries.delete(this.#dir);
+		}
 	}
 
 	async #deliver(result: DrainResult): Promise<void> {
@@ -248,11 +366,30 @@ export class MemoryOutbox<E extends MemoryOutboxEvent> {
 		}
 	}
 
-	/** Returns false when a retryable failure should stop this drain. */
-	async #deliverBatch(batch: Pending<E>[], result: DrainResult): Promise<boolean> {
+	/**
+	 * Drops the snapshots in `batch` that changed since this drain read them: a direct send discarded
+	 * one it delivered or superseded, or a newer snapshot replaced it. Sending it now would overwrite
+	 * that newer document with older content; a replacement goes out with the next drain. The lock is
+	 * released before the request, so a direct send in another process can still land first and be
+	 * overwritten; in this process, {@link deliverExclusively} keeps them apart.
+	 */
+	async #current(batch: Pending<E>[]): Promise<Pending<E>[]> {
+		if (batch.every(({ event }) => event.documentId === undefined)) return batch;
+		const unchanged = await withFileLock(path.join(this.#dir, "queue"), () =>
+			Promise.all(
+				batch.map(async ({ file, body, event }) => event.documentId === undefined || (await holds(file, body))),
+			),
+		);
+		return batch.filter((_, index) => unchanged[index]);
+	}
+
+	/** Sends the still-current events of `batch`; returns false when a retryable failure should stop this drain. */
+	async #deliverBatch(read: Pending<E>[], result: DrainResult): Promise<boolean> {
+		const batch = await this.#current(read);
+		if (batch.length === 0) return true;
 		const outcome = await this.#options.send(batch.map(({ event }) => event));
 		if (outcome === "accepted") {
-			await Promise.all(batch.map(({ file }) => fs.rm(file, { force: true })));
+			await this.#acknowledge(batch);
 			result.delivered += batch.length;
 			return true;
 		}
@@ -269,6 +406,18 @@ export class MemoryOutbox<E extends MemoryOutboxEvent> {
 			if (!(await this.#deliverBatch([pending], result))) return false;
 		}
 		return true;
+	}
+
+	/** Deletes delivered events. A snapshot may have been replaced by a newer one while its send was in flight; that replacement stays. */
+	async #acknowledge(batch: Pending<E>[]): Promise<void> {
+		const snapshots = batch.filter(({ event }) => event.documentId !== undefined);
+		await Promise.all(
+			batch.filter(({ event }) => event.documentId === undefined).map(({ file }) => fs.rm(file, { force: true })),
+		);
+		if (snapshots.length === 0) return;
+		await withFileLock(path.join(this.#dir, "queue"), async () => {
+			await Promise.all(snapshots.map(({ file, body }) => removeIfUnchanged(file, body)));
+		});
 	}
 
 	/** Quarantines another destination's expired events; their owner may never drain again. */
@@ -327,13 +476,15 @@ export class MemoryOutbox<E extends MemoryOutboxEvent> {
 		const published = (await fs.stat(file)).mtimeMs;
 		if (published < now - EVENT_TTL_MS) return undefined;
 		try {
-			const event = (await Bun.file(file).json()) as E;
+			const body = await Bun.file(file).text();
+			const event = JSON.parse(body) as E;
 			const valid =
 				event.version === 1 &&
 				eventFile(event.id) === path.basename(file) &&
+				(event.documentId === undefined || typeof event.documentId === "string") &&
 				(event.sequence === undefined || isSequence(event.sequence)) &&
 				this.#options.isEvent(event);
-			return valid ? { file, event, published } : undefined;
+			return valid ? { file, body, event, published } : undefined;
 		} catch {
 			return undefined;
 		}
@@ -363,7 +514,8 @@ export class MemoryOutboxQueue<E extends MemoryOutboxEvent, I> {
 	readonly #options: MemoryOutboxQueueOptions<E, I>;
 	#outbox?: MemoryOutbox<E>;
 	#timer?: NodeJS.Timeout;
-	#flushing?: Promise<void>;
+	/** The in-flight drain; resolves `true` when it ended without a retryable failure or contention. */
+	#flushing?: Promise<boolean>;
 	#closed = false;
 	/** Events this queue published since its last drain started. */
 	#pending = 0;
@@ -395,6 +547,32 @@ export class MemoryOutboxQueue<E extends MemoryOutboxEvent, I> {
 		this.#schedule(FLUSH_INTERVAL_MS);
 	}
 
+	/**
+	 * Persists a snapshot before its direct send, replacing a pending one of the same document.
+	 * Deliberately not gated on {@link dispose}: a session-end send runs on a disposed state. Not
+	 * counted as pending: the direct send owns delivery, and a snapshot it leaves behind (aborted at
+	 * the shutdown deadline) waits for the next start's drain, so a flush already in flight must not
+	 * re-drain it alongside that send.
+	 */
+	persistSnapshot(event: E): Promise<SnapshotReceipt> {
+		return this.#box.enqueueSnapshot(event);
+	}
+
+	/** Drops the durable copy of a snapshot its direct send delivered, unless a newer snapshot replaced it. */
+	discardSnapshot(receipt: SnapshotReceipt): Promise<void> {
+		return this.#box.discard(receipt);
+	}
+
+	/** Drops a pending event whatever it holds, e.g. a snapshot a direct send just replaced with the live document. */
+	discardEvent(id: string): Promise<void> {
+		return this.#box.discardEvent(id);
+	}
+
+	/** Runs a direct send that supersedes a pending snapshot apart from this process's drains of the destination. */
+	deliverExclusively<T>(deliver: () => Promise<T>): Promise<T> {
+		return this.#box.deliverExclusively(deliver);
+	}
+
 	#schedule(delay: number): void {
 		if (!this.#closed && !this.#timer) {
 			this.#timer = setTimeout(() => {
@@ -413,24 +591,31 @@ export class MemoryOutboxQueue<E extends MemoryOutboxEvent, I> {
 			this.#timer = undefined;
 		}
 		if (this.#flushing) {
-			// Coalesce: wait for the in-flight drain, then drain anything that
-			// landed after it started so we don't strand items.
-			await this.#flushing;
-			if (this.#pending > 0) await this.flush();
+			// Coalesce: wait for the in-flight drain and any re-drain its owner starts, then
+			// drain anything that landed after them so we don't strand items.
+			let drained = true;
+			while (this.#flushing) drained = await this.#flushing;
+			if (drained && this.#pending > 0) await this.flush();
 			return;
 		}
 		if (this.#closed) return;
 
 		this.#pending = 0;
 		this.#flushing = this.#drain();
+		let drained: boolean;
 		try {
-			await this.#flushing;
+			drained = await this.#flushing;
 		} finally {
 			this.#flushing = undefined;
 		}
+		// An event published after this drain took its outbox snapshot missed it. Drain it now
+		// instead of waiting for another caller to flush, unless the drain failed or met
+		// contention: the retry it scheduled picks the event up without bypassing its backoff.
+		if (drained && this.#pending > 0) await this.flush();
 	}
 
-	async #drain(): Promise<void> {
+	/** Returns whether the drain ended without a retryable failure or contention; otherwise it scheduled a retry. */
+	async #drain(): Promise<boolean> {
 		const { label, notice, destination } = this.#options;
 		let outbox: MemoryOutbox<E>;
 		let result: DrainResult;
@@ -442,7 +627,7 @@ export class MemoryOutboxQueue<E extends MemoryOutboxEvent, I> {
 			logger.warn(`${label} outbox drain failed`, { destination, error: errorText });
 			notice(`${label} outbox unavailable: ${memoryNoticeErrorText(errorText)}. Undelivered memories stay on disk.`);
 			this.#schedule(FLUSH_INTERVAL_MS);
-			return;
+			return false;
 		}
 		if (result.quarantined > 0) {
 			notice(
@@ -451,10 +636,13 @@ export class MemoryOutboxQueue<E extends MemoryOutboxEvent, I> {
 		}
 		if (result.error === undefined) {
 			this.#failures = 0;
-			// Another holder owns this destination (draining it, or enqueueing a batch
-			// that may still roll back); events it did not list wait for us.
-			if (result.busy) this.#schedule(FLUSH_INTERVAL_MS);
-			return;
+			// Another holder owns this destination (draining it, sending a snapshot directly, or
+			// enqueueing a batch that may still roll back); events it did not list wait for us.
+			if (result.busy) {
+				this.#schedule(FLUSH_INTERVAL_MS);
+				return false;
+			}
+			return true;
 		}
 		logger.warn(`${label} retain delivery failed`, { destination, kept: result.kept, error: result.error });
 		// One notice per outage, not per retry.
@@ -466,6 +654,7 @@ export class MemoryOutboxQueue<E extends MemoryOutboxEvent, I> {
 		// Exponential backoff from the debounce interval; ±20% jitter spreads processes sharing an outage.
 		const backoff = Math.min(RETRY_MAX_MS, FLUSH_INTERVAL_MS * 2 ** (this.#failures - 1));
 		this.#schedule(Math.round(backoff * (0.8 + Math.random() * 0.4)));
+		return false;
 	}
 
 	dispose(): void {
@@ -485,13 +674,56 @@ async function eventFiles(dir: string): Promise<string[]> {
 	return (await fs.readdir(dir)).filter(name => EVENT_FILE.test(name));
 }
 
+/** Whether `file` still holds `body`; a file already gone does not. */
+async function holds(file: string, body: string): Promise<boolean> {
+	try {
+		return (await fs.readFile(file, "utf8")) === body;
+	} catch (error) {
+		if (isEnoent(error)) return false;
+		throw error;
+	}
+}
+
+/** Deletes `file` while it still holds `body`; a file a newer write replaced, or one already gone, stays as is. */
+async function removeIfUnchanged(file: string, body: string): Promise<void> {
+	if (await holds(file, body)) await fs.rm(file, { force: true });
+}
+
+/** The destination's next sequence and the pending events numbered from the record. */
+interface SequenceRecord {
+	next: number;
+	events: string[];
+}
+
+/** The sequence record, or undefined when it is missing or damaged. */
+async function readSequenceRecord(file: string): Promise<{ next: number; events: Set<string> } | undefined> {
+	let text: string;
+	try {
+		text = await fs.readFile(file, "utf8");
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	}
+	let record: Partial<SequenceRecord> | null;
+	try {
+		record = JSON.parse(text);
+	} catch {
+		return undefined;
+	}
+	const events = record?.events;
+	if (!isSequence(record?.next) || !Array.isArray(events) || !events.every(name => typeof name === "string")) {
+		return undefined;
+	}
+	return { next: record.next, events: new Set(events) };
+}
+
 /**
  * One past the highest sequence among the pending events `names` lists. A file that vanished was delivered
  * or quarantined by a drain. One that is not JSON, or has no sequence (an older release's), adds nothing:
  * a drain quarantines the first and sends the second before every sequenced event. Any other read failure
  * is thrown, since skipping a pending event could place this call before it.
  */
-async function nextSequence(dir: string, names: string[]): Promise<number> {
+async function scanSequence(dir: string, names: string[]): Promise<number> {
 	const sequences = await Promise.all(
 		names.map(async name => {
 			let text: string;

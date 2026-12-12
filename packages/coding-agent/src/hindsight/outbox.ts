@@ -4,7 +4,10 @@ import {
 	cleanOutboxText,
 	MemoryOutbox,
 	type MemoryOutboxEvent,
+	MemoryOutboxQueue,
+	type MemoryOutboxQueueOptions,
 	outboxEventId,
+	type SnapshotReceipt,
 	sendFailure,
 } from "../memory-backend/outbox";
 import { type HindsightClientApi, HindsightError } from "./client";
@@ -19,7 +22,9 @@ export interface RetainInput {
 
 /**
  * A Hindsight outbox event (`<agentDir>/hindsight-outbox/<destination>/omp-retain-*.json`); its `id` is
- * also the server `document_id`, so a resend replaces instead of duplicating.
+ * also the server `document_id` unless `documentId` overrides it, so a resend replaces instead of
+ * duplicating. A remaining-turn transcript records the `documentId` its direct send used, so a replay
+ * after an aborted send overwrites that document instead of adding a second copy of the same turns.
  */
 export interface OutboxEvent extends MemoryOutboxEvent {
 	scope: MemoryWriteScope;
@@ -37,6 +42,21 @@ export interface RetainCall {
 	context: string;
 	/** Tags of project-scoped items; global items are retained untagged. */
 	tags: string[] | undefined;
+}
+
+/**
+ * A remaining-turn transcript persisted before its direct delivery. The event is keyed by
+ * `(sessionId, documentId)`, independently of its content: one pending snapshot per document,
+ * which a newer snapshot for the same document replaces.
+ */
+export interface TranscriptRetain {
+	sessionId: string;
+	/** Server document the direct attempt writes; a replay must replace this same document. */
+	documentId: string;
+	content: string;
+	context: string;
+	tags: string[];
+	timestamp: Date | string;
 }
 
 export interface HindsightOutboxOptions {
@@ -77,7 +97,7 @@ export function createHindsightOutbox(options: HindsightOutboxOptions): MemoryOu
 						timestamp: new Date(event.timestamp),
 						metadata: { session_id: event.sessionId },
 						tags: event.tags.length > 0 ? event.tags : undefined,
-						documentId: event.id,
+						documentId: event.documentId ?? event.id,
 						updateMode: "replace",
 					})),
 					{ async: true },
@@ -110,4 +130,54 @@ export function hindsightRetainEvents(call: RetainCall, items: RetainInput[], ap
 			sessionId: cleanOutboxText(call.sessionId, apiToken),
 		};
 	});
+}
+
+/**
+ * Tool-initiated retains plus session-end transcript snapshots, which the session persists
+ * before their direct send so a shutdown deadline can abort the send without losing the turns.
+ */
+export class HindsightRetainQueue extends MemoryOutboxQueue<OutboxEvent, RetainInput> {
+	readonly #apiToken: () => string | null;
+
+	constructor(options: MemoryOutboxQueueOptions<OutboxEvent, RetainInput>, apiToken: () => string | null) {
+		super(options);
+		this.#apiToken = apiToken;
+	}
+
+	/**
+	 * Persists one remaining-turn transcript, replacing a pending snapshot of the same document:
+	 * the newest snapshot supersedes a stale one, and a replay addresses the document the direct
+	 * attempt wrote.
+	 */
+	async persistTranscript(retain: TranscriptRetain): Promise<SnapshotReceipt> {
+		if (!retain.sessionId || !retain.documentId) {
+			throw new Error("Hindsight transcript retain requires a session and document id.");
+		}
+		const apiToken = this.#apiToken();
+		return this.persistSnapshot({
+			version: 1,
+			id: transcriptEventId(retain.sessionId, retain.documentId),
+			// Never sanitized: it must stay byte-identical to the direct send's document_id, or a
+			// replay would add a second document instead of replacing that one.
+			documentId: retain.documentId,
+			scope: "project",
+			tags: retain.tags.map(tag => cleanOutboxText(tag, apiToken)),
+			timestamp: typeof retain.timestamp === "string" ? retain.timestamp : retain.timestamp.toISOString(),
+			content: cleanOutboxText(retain.content, apiToken),
+			context: cleanOutboxText(retain.context, apiToken),
+			sessionId: cleanOutboxText(retain.sessionId, apiToken),
+		});
+	}
+
+	/**
+	 * Removes the pending transcript snapshot of `(sessionId, documentId)` whatever it holds. A direct
+	 * `full-session` send of the live transcript supersedes any snapshot of that document.
+	 */
+	discardDocument(sessionId: string, documentId: string): Promise<void> {
+		return this.discardEvent(transcriptEventId(sessionId, documentId));
+	}
+}
+
+function transcriptEventId(sessionId: string, documentId: string): string {
+	return outboxEventId([sessionId, "transcript", documentId]);
 }
