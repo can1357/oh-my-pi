@@ -1,4 +1,4 @@
-import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent, VideoDataContent } from "@oh-my-pi/pi-ai";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import type { RichTextPixelSize } from "@oh-my-pi/pi-wire";
 
@@ -19,6 +19,8 @@ export interface DraftAttachments<Hole extends undefined = never> {
 	imageLinks?: (string | undefined)[];
 	audios?: (AudioContent | Hole)[];
 	audioLinks?: (string | undefined)[];
+	/** Inline video clips sent as-is (RPC, ACP); the composer keeps video as image slots instead. */
+	videos?: VideoDataContent[];
 }
 
 /** A draft image's blob id, riding on the image so its bytes are hashed and registered once. */

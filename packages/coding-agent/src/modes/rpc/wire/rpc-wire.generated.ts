@@ -746,8 +746,14 @@ export interface RemoveQueuedMessageResult {
 	removed: boolean;
 	/** The removed message's images, so the client can restore them with its text. */
 	images?: ImageContent[];
+	/** The removed message's audio attachments, so the client can restore them with its text. */
+	audios?: AudioContent[];
+	/** The removed message's inline video attachments, so the client can restore them with its text. */
+	videos?: VideoDataContent[];
 	/** Only ever `true`: the images exceeded the transport limit and were omitted; the removal still happened. */
 	imagesDropped?: boolean;
+	/** Only ever `true`: the audio or video attachments exceeded the transport limit and were omitted; the removal still happened. */
+	audioVideoDropped?: boolean;
 }
 
 export interface PromoteQueuedMessageResult {
@@ -760,6 +766,7 @@ export interface RestoredQueuedMessage {
 	richText?: unknown;
 	images?: ImageContent[];
 	audios?: AudioContent[];
+	videos?: VideoDataContent[];
 }
 
 /** User-authored queued input withdrawn before the abort, oldest first. */
@@ -768,6 +775,8 @@ export interface AbortAndRestoreQueueResult {
 	followUp: RestoredQueuedMessage[];
 	/** Only ever `true`: the full result exceeded the transport limit and every `images` was omitted. */
 	imagesDropped?: boolean;
+	/** Only ever `true`: the full result exceeded the transport limit and every `audios` and `videos` was omitted. */
+	audioVideoDropped?: boolean;
 	/** Only ever `true`: even the text-only result exceeded the limit, so only an oldest-first prefix is listed. */
 	truncated?: boolean;
 }
@@ -1778,6 +1787,10 @@ export interface PromptParams {
 	message: string;
 	/** Images attached to the message. */
 	images?: ImageContent[];
+	/** Audio clips attached to the message. */
+	audios?: AudioContent[];
+	/** Inline or URL video clips attached to the message. */
+	videos?: VideoDataContent[];
 	streamingBehavior?: StreamingBehavior;
 }
 
@@ -1785,12 +1798,20 @@ export interface SteerParams {
 	message: string;
 	/** Images attached to the message. */
 	images?: ImageContent[];
+	/** Audio clips attached to the message. */
+	audios?: AudioContent[];
+	/** Inline or URL video clips attached to the message. */
+	videos?: VideoDataContent[];
 }
 
 export interface FollowUpParams {
 	message: string;
 	/** Images attached to the message. */
 	images?: ImageContent[];
+	/** Audio clips attached to the message. */
+	audios?: AudioContent[];
+	/** Inline or URL video clips attached to the message. */
+	videos?: VideoDataContent[];
 }
 
 export interface RemoveQueuedMessageParams {
@@ -1806,6 +1827,10 @@ export interface AbortAndPromptParams {
 	message: string;
 	/** Images attached to the message. */
 	images?: ImageContent[];
+	/** Audio clips attached to the message. */
+	audios?: AudioContent[];
+	/** Inline or URL video clips attached to the message. */
+	videos?: VideoDataContent[];
 }
 
 export interface AbortAndDeliverQueueResult {

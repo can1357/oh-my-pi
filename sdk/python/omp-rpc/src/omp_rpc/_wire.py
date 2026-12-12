@@ -923,8 +923,14 @@ class RemoveQueuedMessageResult:
     removed: bool
     images: tuple[ImageContent, ...] | None = None
     """The removed message's images, so the client can restore them with its text."""
+    audios: tuple[AudioContent, ...] | None = None
+    """The removed message's audio attachments, so the client can restore them with its text."""
+    videos: tuple[VideoDataContent, ...] | None = None
+    """The removed message's inline video attachments, so the client can restore them with its text."""
     images_dropped: bool | None = None
     """Only ever `true`: the images exceeded the transport limit and were omitted; the removal still happened."""
+    audio_video_dropped: bool | None = None
+    """Only ever `true`: the audio or video attachments exceeded the transport limit and were omitted; the removal still happened."""
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -939,6 +945,7 @@ class RestoredQueuedMessage:
     rich_text: JsonValue | None = None
     images: tuple[ImageContent, ...] | None = None
     audios: tuple[AudioContent, ...] | None = None
+    videos: tuple[VideoDataContent, ...] | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -948,6 +955,8 @@ class AbortAndRestoreQueueResult:
     follow_up: tuple[RestoredQueuedMessage, ...]
     images_dropped: bool | None = None
     """Only ever `true`: the full result exceeded the transport limit and every `images` was omitted."""
+    audio_video_dropped: bool | None = None
+    """Only ever `true`: the full result exceeded the transport limit and every `audios` and `videos` was omitted."""
     truncated: bool | None = None
     """Only ever `true`: even the text-only result exceeded the limit, so only an oldest-first prefix is listed."""
 
@@ -2512,7 +2521,10 @@ def parse_remove_queued_message_result(value: object, path: str = "RemoveQueuedM
     return RemoveQueuedMessageResult(
         removed=required(payload, "removed", decode_bool, path),
         images=optional(payload, "images", array(parse_image_content), path),
+        audios=optional(payload, "audios", array(parse_audio_content), path),
+        videos=optional(payload, "videos", array(parse_video_data_content), path),
         images_dropped=optional(payload, "imagesDropped", decode_bool, path),
+        audio_video_dropped=optional(payload, "audioVideoDropped", decode_bool, path),
     )
 
 
@@ -2530,6 +2542,7 @@ def parse_restored_queued_message(value: object, path: str = "RestoredQueuedMess
         rich_text=optional(payload, "richText", decode_json, path),
         images=optional(payload, "images", array(parse_image_content), path),
         audios=optional(payload, "audios", array(parse_audio_content), path),
+        videos=optional(payload, "videos", array(parse_video_data_content), path),
     )
 
 
@@ -2539,6 +2552,7 @@ def parse_abort_and_restore_queue_result(value: object, path: str = "AbortAndRes
         steering=required(payload, "steering", array(parse_restored_queued_message), path),
         follow_up=required(payload, "followUp", array(parse_restored_queued_message), path),
         images_dropped=optional(payload, "imagesDropped", decode_bool, path),
+        audio_video_dropped=optional(payload, "audioVideoDropped", decode_bool, path),
         truncated=optional(payload, "truncated", decode_bool, path),
     )
 
@@ -3786,20 +3800,28 @@ class WireClient:
     def _listen(self, frame_type: str, listener: Callable[..., None]) -> Callable[[], None]:
         raise NotImplementedError
 
-    def steer(self, message: str, *, images: Sequence[ImageContent] | None = None) -> None:
+    def steer(self, message: str, *, images: Sequence[ImageContent] | None = None, audios: Sequence[AudioContent] | None = None, videos: Sequence[VideoDataContent] | None = None) -> None:
         """Queue a steering message."""
         params: dict[str, object] = {}
         params["message"] = message
         if images is not None:
             params["images"] = list(images)
+        if audios is not None:
+            params["audios"] = list(audios)
+        if videos is not None:
+            params["videos"] = list(videos)
         self._command("steer", params)
 
-    def follow_up(self, message: str, *, images: Sequence[ImageContent] | None = None) -> None:
+    def follow_up(self, message: str, *, images: Sequence[ImageContent] | None = None, audios: Sequence[AudioContent] | None = None, videos: Sequence[VideoDataContent] | None = None) -> None:
         """Queue a follow-up message."""
         params: dict[str, object] = {}
         params["message"] = message
         if images is not None:
             params["images"] = list(images)
+        if audios is not None:
+            params["audios"] = list(audios)
+        if videos is not None:
+            params["videos"] = list(videos)
         self._command("follow_up", params)
 
     def remove_queued_message(self, message: str, queue: QueuedMessageQueue) -> RemoveQueuedMessageResult:

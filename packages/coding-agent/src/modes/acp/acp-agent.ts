@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import { AgentBusyError, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AudioContent, ImageContent, Model, VideoDataContent } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { stripRawHttpRequestDiagnostics } from "@oh-my-pi/pi-ai/utils/http-inspector";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
@@ -122,6 +122,10 @@ import {
 	TTS_SPEED_OPTIONS,
 } from "../../tts/models";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
+import { isDirectNativeVideoMime, MediaSizeLimitError } from "../../utils/video";
+import { AudioError, audioInputTargetForModel, prepareAudioBytes } from "../../utils/audio";
+import { isGeminiFilesUploadEnabled } from "../../blob-broker/settings";
+import { sendsAudioInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 import { createAcpClientBridge } from "./acp-client-bridge";
 import {
@@ -140,6 +144,7 @@ import {
 import { cfgPlanEnabled } from "../../plan-mode/settings";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { extensionTheme } from "../../ui/extensions/render-output";
+import type { DraftAttachments } from "../../ui/composer/attachments";
 
 const ACP_DEFAULT_MODE_ID = "default";
 const ACP_PLAN_MODE_ID = "plan";
@@ -201,12 +206,6 @@ async function readAcpSessionHandles(): Promise<Record<string, string>> {
 		return {};
 	}
 }
-
-type AgentImageContent = {
-	type: "image";
-	data: string;
-	mimeType: string;
-};
 
 type PromptQueueState = {
 	promise: Promise<void>;
@@ -1122,6 +1121,7 @@ export class AcpAgent implements Agent {
 				promptCapabilities: {
 					embeddedContext: true,
 					image: true,
+					audio: true,
 				},
 				sessionCapabilities: {
 					list: {},
@@ -1335,9 +1335,10 @@ export class AcpAgent implements Agent {
 					await previousTurn.cleanup;
 				}
 				if (record.planModelSync) await record.planModelSync;
+				// Audio preparation may run ffmpeg; check for a close that landed meanwhile.
+				const converted = await this.#convertPromptBlocks(record, params.prompt);
 				this.#throwIfRecordClosed(record);
 
-				const converted = this.#convertPromptBlocks(params.prompt);
 				const pendingPrompt = Promise.withResolvers<PromptResponse>();
 				record.promptTurn = {
 					abortController: new AbortController(),
@@ -1385,7 +1386,7 @@ export class AcpAgent implements Agent {
 				// failure for the wire instead of letting transport.ts wrap it as a generic
 				// -32603 internal error.
 				const owningTurn = record.promptTurn;
-				this.#runPromptOrCommand(record, converted.text, converted.images).catch((error: unknown) => {
+				this.#runPromptOrCommand(record, converted.text, converted).catch((error: unknown) => {
 					if (!this.#ownsSettlement(record, owningTurn)) {
 						logger.debug("ACP prompt run rejected after cancel/supersede", { error });
 						return;
@@ -1495,9 +1496,9 @@ export class AcpAgent implements Agent {
 		}
 	}
 
-	async #runPromptOrCommand(record: ManagedSessionRecord, text: string, images: AgentImageContent[]): Promise<void> {
+	async #runPromptOrCommand(record: ManagedSessionRecord, text: string, attachments: DraftAttachments): Promise<void> {
 		const promptTurn = record.promptTurn;
-		const skillResult = await this.#tryRunSkillCommand(record, text, images);
+		const skillResult = await this.#tryRunSkillCommand(record, text, attachments);
 		if (skillResult || !this.#ownsSettlement(record, promptTurn)) {
 			return;
 		}
@@ -1570,10 +1571,16 @@ export class AcpAgent implements Agent {
 			},
 		});
 		if (!this.#ownsSettlement(record, promptTurn)) return;
+		const { images, audios, videos } = attachments;
+		const promptOptions = {
+			images,
+			...(audios?.length ? { audios } : {}),
+			...(videos?.length ? { videos } : {}),
+		};
 		if (builtinResult !== false) {
 			if ("prompt" in builtinResult) {
 				const residualBaseline = new Set(record.extensionUserMessageTasks);
-				const residualAgentInvoked = await record.session.prompt(builtinResult.prompt, { images });
+				const residualAgentInvoked = await record.session.prompt(builtinResult.prompt, promptOptions);
 				// A residual prompt can itself resolve locally (extension command,
 				// custom-TS command, file prompt template). No agent turn means no
 				// `agent_end`, so the prompt turn must be settled here — same pairing
@@ -1595,7 +1602,7 @@ export class AcpAgent implements Agent {
 		}
 
 		const extensionPromptBaseline = new Set(record.extensionUserMessageTasks);
-		const agentInvoked = await record.session.prompt(text, { images });
+		const agentInvoked = await record.session.prompt(text, promptOptions);
 		// Extension and custom-TS commands are handled locally inside session.prompt().
 		// An ACP extension command can still call pi.sendUserMessage(), which starts
 		// an async nested prompt through the extension runtime. Keep the ACP turn
@@ -1612,7 +1619,7 @@ export class AcpAgent implements Agent {
 	async #tryRunSkillCommand(
 		record: ManagedSessionRecord,
 		text: string,
-		images: AgentImageContent[],
+		attachments: DraftAttachments,
 	): Promise<boolean> {
 		if (!record.session.skillsSettings?.enableSkillCommands) {
 			return false;
@@ -1626,7 +1633,7 @@ export class AcpAgent implements Agent {
 			return false;
 		}
 		const built = await record.session.buildUserSkillPrompt(skill, parsed);
-		await record.session.promptCustomMessage(createSkillPromptMessage(built, { images }), {
+		await record.session.promptCustomMessage(createSkillPromptMessage(built, attachments), {
 			streamingBehavior: "steer",
 		});
 		return true;
@@ -1912,14 +1919,23 @@ export class AcpAgent implements Agent {
 		this.#throwIfRecordClosed(record);
 
 		const promptBlocks = toSteeringPromptBlocks(params.prompt);
-		const converted = this.#convertPromptBlocks(promptBlocks);
-		if (converted.text.length === 0 && converted.images.length === 0) {
+		const converted = await this.#convertPromptBlocks(record, promptBlocks);
+		if (
+			converted.text.length === 0 &&
+			converted.images.length === 0 &&
+			converted.audios.length === 0 &&
+			converted.videos.length === 0
+		) {
 			throw RequestError.invalidParams({ method: SESSION_STEERING_METHOD }, "prompt is empty");
 		}
 		const queue = steeringQueueFromMeta(params._meta);
 
 		try {
-			const admitted = await record.session.joinActiveTurn(converted.text, converted.images, { queue });
+			const admitted = await record.session.joinActiveTurn(converted.text, converted.images, {
+				queue,
+				...(converted.audios.length > 0 ? { audios: converted.audios } : {}),
+				...(converted.videos.length > 0 ? { videos: converted.videos } : {}),
+			});
 			if (!admitted) {
 				// Not admitted only when no client prompt owns the turn:
 				// idle (nothing to inject into — the host resubmits
@@ -2624,9 +2640,24 @@ export class AcpAgent implements Agent {
 		}
 	}
 
-	#convertPromptBlocks(blocks: PromptRequest["prompt"]): { text: string; images: AgentImageContent[] } {
+	/**
+	 * Split ACP prompt blocks into text and media. Audio is prepared for the active model's audio contract
+	 * (accepted formats, duration cap, inline budget) like `read` audio; a clip that cannot be prepared is
+	 * replaced by a note naming why, and a model without audio input keeps the blocks as sent.
+	 */
+	async #convertPromptBlocks(
+		record: ManagedSessionRecord,
+		blocks: PromptRequest["prompt"],
+	): Promise<{
+		text: string;
+		images: ImageContent[];
+		audios: AudioContent[];
+		videos: VideoDataContent[];
+	}> {
 		const textParts: string[] = [];
-		const images: AgentImageContent[] = [];
+		const images: ImageContent[] = [];
+		const audios: AudioContent[] = [];
+		const videos: VideoDataContent[] = [];
 		for (const block of blocks) {
 			switch (block.type) {
 				case "text":
@@ -2640,7 +2671,7 @@ export class AcpAgent implements Agent {
 					// blocks reach here without the `_session/steering`
 					// validation, and a mixed shape (a string blob plus a
 					// non-string text key) would otherwise inject the raw
-					// field value as text instead of the image. The `in`
+					// field value as text instead of the media payload. The `in`
 					// checks narrow the union; the typeof checks keep a
 					// malformed arm from winning it.
 					if ("text" in block.resource && typeof block.resource.text === "string") {
@@ -2648,14 +2679,22 @@ export class AcpAgent implements Agent {
 					} else if (
 						"blob" in block.resource &&
 						typeof block.resource.blob === "string" &&
-						typeof block.resource.mimeType === "string" &&
-						block.resource.mimeType.startsWith("image/")
+						typeof block.resource.mimeType === "string"
 					) {
-						// `embeddedContext: true` covers both text and blob resources, but
-						// blobs aren't directly consumable by the LLM. Route image blobs
-						// to the images array so the user's intent survives; everything
-						// else falls back to the URI placeholder below.
-						images.push({ type: "image", data: block.resource.blob, mimeType: block.resource.mimeType });
+						const baseMime = block.resource.mimeType.split(";", 1)[0].trim().toLowerCase();
+						if (baseMime.startsWith("image/")) {
+							// `embeddedContext: true` covers both text and blob resources, but
+							// blobs aren't directly consumable by the LLM. Route supported
+							// image/audio/video blobs to their attachment arrays so the user's
+							// intent survives; everything else falls back to the URI placeholder.
+							images.push({ type: "image", data: block.resource.blob, mimeType: baseMime });
+						} else if (baseMime.startsWith("audio/")) {
+							audios.push({ type: "audio", data: block.resource.blob, mimeType: baseMime });
+						} else if (isDirectNativeVideoMime(baseMime)) {
+							videos.push({ type: "video_data", data: block.resource.blob, mimeType: baseMime });
+						} else {
+							textParts.push(`[embedded resource: ${block.resource.uri}]`);
+						}
 					} else {
 						textParts.push(`[embedded resource: ${block.resource.uri}]`);
 					}
@@ -2664,14 +2703,29 @@ export class AcpAgent implements Agent {
 					textParts.push(block.title ?? block.name ?? block.uri);
 					break;
 				case "audio":
-					textParts.push("[audio omitted]");
+					audios.push({ type: "audio", data: block.data, mimeType: block.mimeType });
 					break;
 			}
 		}
-		return {
-			text: textParts.join("\n\n").trim(),
-			images,
-		};
+		const model = record.session.model;
+		if (!model || audios.length === 0 || !sendsAudioInputOnWire(model)) {
+			return { text: textParts.join("\n\n").trim(), images, audios, videos };
+		}
+		const target = audioInputTargetForModel(model, {
+			allowGeminiFilesUpload: isGeminiFilesUploadEnabled(record.session.settings),
+		});
+		const prepared: AudioContent[] = [];
+		for (const audio of audios) {
+			try {
+				prepared.push(
+					(await prepareAudioBytes(Buffer.from(audio.data, "base64"), audio.mimeType, { target })).audio,
+				);
+			} catch (error) {
+				if (!(error instanceof AudioError || error instanceof MediaSizeLimitError)) throw error;
+				textParts.push(`[audio omitted: ${error.message}]`);
+			}
+		}
+		return { text: textParts.join("\n\n").trim(), images, audios: prepared, videos };
 	}
 
 	async #pushConfigOptionUpdate(record: ManagedSessionRecord): Promise<void> {
