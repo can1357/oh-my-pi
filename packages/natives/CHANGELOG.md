@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed macOS `setValue` and `type` into a field that names itself by its content, such as a spreadsheet's Name Box, throwing `AxUnconfirmed` ("may have gone to that control") after a correct write: such a field is confirmed when it keeps its role and its label and value both read the expected final text.
+- Fixed macOS `setValue` and `type` into a field that names itself by its content, such as a spreadsheet's Name Box, throwing `AxUnconfirmed` ("may have gone to that control") after a correct write: such a field is confirmed when it keeps its role and its label and value both read the expected final text ([#22658](https://github.com/can1357/oh-my-pi/pull/22658) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.5.1] - 2026-12-11
 
