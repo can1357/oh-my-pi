@@ -490,8 +490,19 @@ export async function withAuth<T>(
 	const resolver = key;
 	const signal = opts?.signal;
 	let initialKey: string | undefined;
+	let currentCredentialId: number | undefined;
+	let currentOAuthAccess: string | undefined;
+	const captureResolved = (resolved: ApiKeyResolution): void => {
+		if (resolved && typeof resolved === "object") {
+			currentCredentialId = resolved.credentialId;
+			currentOAuthAccess = resolved.oauthAccess;
+		} else {
+			currentCredentialId = undefined;
+			currentOAuthAccess = undefined;
+		}
+	};
 	try {
-		initialKey = await resolveApiKeyOnce(resolver, signal);
+		initialKey = await resolveApiKeyOnce(resolver, signal, captureResolved);
 	} catch (error) {
 		// A resolver that deliberately reports a missing key keeps that type.
 		if (error instanceof AIError.MissingApiKeyError) throw error;
@@ -521,8 +532,14 @@ export async function withAuth<T>(
 			resolver,
 			lastError,
 			signal,
-			undefined,
-			opts?.provider === undefined ? undefined : { provider: opts.provider },
+			captureResolved,
+			opts?.provider === undefined
+				? undefined
+				: {
+						provider: opts.provider,
+						exactCredentialId: currentCredentialId,
+						rejectedAccessToken: currentOAuthAccess,
+					},
 		);
 		if (nextKey === undefined) break;
 		try {

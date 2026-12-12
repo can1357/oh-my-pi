@@ -5720,6 +5720,7 @@ export class ModelRegistry {
 			forceRefresh: options?.forceRefresh,
 			refreshReason: options?.refreshReason,
 			rejectedAccessToken: options?.rejectedAccessToken,
+			exactCredentialId: options?.exactCredentialId,
 			signal: options?.signal,
 		});
 	}

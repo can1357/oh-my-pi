@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import type { ApiKeyResolution, ApiKeyResolveContext } from "@oh-my-pi/pi-ai";
-import { registerCustomApi, resolveApiKeyOnce, seedApiKeyResolver, unregisterCustomApis } from "@oh-my-pi/pi-ai";
+import { registerCustomApi, resolveApiKeyOnce, seedApiKeyResolver, unregisterCustomApis, withAuth } from "@oh-my-pi/pi-ai";
 import { isModelScopedLimit, OAuthError, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
 import { classify } from "@oh-my-pi/pi-ai/error/flags";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
@@ -473,6 +473,35 @@ describe("streamSimple resolver auth retry", () => {
 			expect(keysOf(attempts)).toEqual(["key-a"]);
 			expect(result?.stopReason).toBe("error");
 			expect(result?.errorMessage).toContain("401");
+		});
+
+		it("preserves credential provenance across non-streaming withAuth 401 retries", async () => {
+			const seenContexts: ApiKeyResolveContext[] = [];
+			const resolver = async (ctx: ApiKeyResolveContext): Promise<ApiKeyResolution> => {
+				seenContexts.push(ctx);
+				if (ctx.error === undefined) return rowA;
+				if (ctx.exactCredentialId === 11 && ctx.rejectedAccessToken === "access-a") {
+					return { apiKey: "key-a2", credentialId: 11, oauthAccess: "access-a2" };
+				}
+				return undefined;
+			};
+			const usedKeys: string[] = [];
+			const result = await withAuth(
+				resolver,
+				async bearer => {
+					usedKeys.push(bearer);
+					if (bearer === "key-a") throw new ProviderHttpError("401 unauthorized", 401);
+					return `ok:${bearer}`;
+				},
+				{ provider: "kilo" },
+			);
+			expect(result).toBe("ok:key-a2");
+			expect(usedKeys).toEqual(["key-a", "key-a2"]);
+			expect(seenContexts[1]).toMatchObject({
+				lastChance: false,
+				exactCredentialId: 11,
+				rejectedAccessToken: "access-a",
+			});
 		});
 	});
 });
