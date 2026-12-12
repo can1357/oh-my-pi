@@ -32,7 +32,7 @@ function quotaBody(tokenBasedBilling: boolean | undefined) {
 function githubFetch(tokenBasedBilling: boolean | undefined, internal = 200) {
 	const calls = { internal: 0, urls: [] as string[], proxy: undefined as Bun.FetchProxyOption | undefined };
 	const fetchImpl = Object.assign(
-		async (input: string | URL | Request, init?: Parameters<typeof fetch>[1]) => {
+		async (input: string | URL | Request, init?: RequestInit) => {
 			const url = String(input);
 			calls.urls.push(url);
 			if (!url.endsWith("/copilot_internal/user")) return Response.json({ login: "octocat" });
