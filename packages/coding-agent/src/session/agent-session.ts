@@ -1576,6 +1576,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#turnIndex = 0;
 	#messageEndPersistenceTail: Promise<void> = Promise.resolve();
 	#pendingMessageEndPersistence = new Map<string, Promise<void>>();
+	#assistantResponseSettlements = new Map<string, Promise<void>>();
 	#persistedMessageKeys: { anchor: string; keys: Set<string> } | undefined;
 
 	// Custom commands (TypeScript slash commands)
@@ -2952,6 +2953,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			promptGeneration: () => this.#promptGeneration,
 			promptSequence: () => this.#promptSequence,
 			unexpectedStopAbortSignal: () => this.#postPromptTasksAbortController.signal,
+			sessionGeneration: () => this.#sessionGeneration,
 			sessionId: () => this.sessionId,
 			emitSessionEvent: (event, options) => this.#emitSessionEvent(event, options),
 			scheduleAgentContinue: options => this.#scheduleAgentContinue(options),
@@ -3096,6 +3098,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.#applyRewind(rewindReport, messages, context);
 			}
 			this.#loopGuards.recordTurn(messages, context);
+			const response = context?.message;
+			if (
+				response?.role === "assistant" &&
+				this.#recovery.hasRequestScopedRetryFallback() &&
+				!(context?.continuesTurn && response.stopDetails?.type === "pause_turn")
+			) {
+				// The fallback captures its restore policy when installed. Its
+				// response's persistence and bookkeeping must settle before the
+				// model swap, but unrelated event and extension notifications are
+				// not part of that ownership boundary.
+				await this.#waitForAssistantResponseSettlement(response);
+				if (signal?.aborted) return;
+				// Steering and follow-ups can dispatch before agent_end maintenance.
+				// Settle eligibility now, but leave recovery scheduling to agent_end.
+				await this.#recovery.handleUnexpectedAssistantStop(response, { beforeContinuation: true, signal });
+				if (signal?.aborted) return;
+				await this.#recovery.maybeRestoreRetryFallbackPrimary({ afterSuccessOnly: true, signal });
+			}
 			await this.#prewalk.advanceAtTurnEnd(messages, context);
 			// A tool loop reaches neither a new prompt nor a scheduled continuation, where a fallback's
 			// primary is otherwise restored once its cooldown ends. So check where a tool batch leads into
@@ -3104,7 +3124,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// reply, a cut-off reply), nor during an open retry saga, as for an automatic-retry
 			// continuation. An abort cancels the check's wait and leaves the model as it is.
 			if (context?.willContinue && !context.continuesTurn && !this.#recovery.isRetrying) {
-				await this.#recovery.maybeRestoreRetryFallbackPrimary(signal);
+				await this.#recovery.maybeRestoreRetryFallbackPrimary({ signal });
 			}
 			if (context?.willContinue) this.#steerAnthropicWrapUp();
 			await this.#advisors.onPrimaryTurnEnd(messages, context?.willContinue, signal);
@@ -3606,7 +3626,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			thinkingLevel: () => this.thinkingLevel,
 			isDisposed: () => this.#isDisposed,
 			modelFallbackDisabled: () => this.#disableModelFallback,
-			retryFallbackPrimary: () => this.#recovery.retryFallbackPrimary(),
+			canReplayRetryFallbackCompaction: model => this.#recovery.canReplayRetryFallbackCompaction(model),
 			isStreaming: () => this.isStreaming,
 			isSessionTransitioning: () => this.isSessionTransitioning,
 			waitForIdle: () => this.waitForIdle(),
@@ -5347,6 +5367,65 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return pending;
 	}
 
+	/**
+	 * Queue the one response-settlement pass that owns serving attribution and
+	 * retry completion for an assistant message. It follows that message's
+	 * persistence, not extension notification delivery, so a fallback turn can
+	 * await exactly its own durable response before restoring the primary.
+	 */
+	#queueAssistantResponseSettlement(
+		message: AssistantMessage,
+		persistence: Promise<void>,
+		promptGeneration: number,
+	): Promise<void> {
+		// Event snapshots and turn-end originals share a persistence key, not identity.
+		const key = sessionMessagePersistenceKey(message);
+		const existing = key !== undefined ? this.#assistantResponseSettlements.get(key) : undefined;
+		if (existing) return existing;
+		const settlement = persistence
+			.then(async () => {
+				if (this.#promptGeneration !== promptGeneration) return;
+				await this.#settleAssistantResponse(message);
+			})
+			.finally(() => {
+				if (key !== undefined && this.#assistantResponseSettlements.get(key) === settlement) {
+					this.#assistantResponseSettlements.delete(key);
+				}
+			});
+		if (key !== undefined) this.#assistantResponseSettlements.set(key, settlement);
+		void settlement.catch(error => {
+			logger.warn("Failed to settle assistant response", { error: String(error) });
+		});
+		return settlement;
+	}
+
+	async #waitForAssistantResponseSettlement(message: AssistantMessage): Promise<void> {
+		const key = sessionMessagePersistenceKey(message);
+		if (key !== undefined) await this.#assistantResponseSettlements.get(key);
+	}
+
+	async #settleAssistantResponse(assistantMsg: AssistantMessage): Promise<void> {
+		await this.#recovery.onAssistantSettledSuccessfully(assistantMsg);
+		// Broker deployments: report this request's burn so the broker can
+		// attribute token usage per install. No-op with a local auth store.
+		this.#modelRegistry.authStorage.usage.observe({
+			provider: assistantMsg.provider,
+			model: assistantMsg.model,
+			at: assistantMsg.timestamp,
+			usage: {
+				input: assistantMsg.usage.input,
+				output: assistantMsg.usage.output,
+				cacheRead: assistantMsg.usage.cacheRead,
+				cacheWrite: assistantMsg.usage.cacheWrite,
+			},
+			costUsd: assistantMsg.usage.cost.total,
+		});
+		// Persist which account served this turn so a resumed process can
+		// re-pin it and keep the provider's account-scoped prompt cache
+		// warm (broker-mode sticky routing is process-local).
+		recordCredentialPin(this.#modelRegistry.authStorage, this.sessionManager, this.sessionId, assistantMsg.provider);
+	}
+
 	async #waitForSessionMessagePersistence(message: AgentMessage): Promise<void> {
 		const key = sessionMessagePersistenceKey(message);
 		if (!key) return;
@@ -5988,6 +6067,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			event.type === "message_end"
 				? this.#queueMessageEndPersistence(event.message, eventPromptGeneration)
 				: undefined;
+		const assistantResponseSettlement =
+			event.type === "message_end" && event.message.role === "assistant"
+				? this.#queueAssistantResponseSettlement(
+						event.message as AssistantMessage,
+						messageEndPersistence!,
+						eventPromptGeneration,
+					)
+				: undefined;
 
 		if (event.type !== "agent_end") {
 			try {
@@ -6091,30 +6178,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					this.#maintenance.skipPostTurnMaintenanceAssistantTimestamp = assistantMsg.timestamp;
 					this.#skippedPostTurnSpeculationCompletion = speculativeHandoff;
 				}
-				await this.#recovery.onAssistantSettledSuccessfully(assistantMsg);
-				// Broker deployments: report this request's burn so the broker can
-				// attribute token usage per install. No-op with a local auth store.
-				this.#modelRegistry.authStorage.usage.observe({
-					provider: assistantMsg.provider,
-					model: assistantMsg.model,
-					at: assistantMsg.timestamp,
-					usage: {
-						input: assistantMsg.usage.input,
-						output: assistantMsg.usage.output,
-						cacheRead: assistantMsg.usage.cacheRead,
-						cacheWrite: assistantMsg.usage.cacheWrite,
-					},
-					costUsd: assistantMsg.usage.cost.total,
-				});
-				// Persist which account served this turn so a resumed process can
-				// re-pin it and keep the provider's account-scoped prompt cache
-				// warm (broker-mode sticky routing is process-local).
-				recordCredentialPin(
-					this.#modelRegistry.authStorage,
-					this.sessionManager,
-					this.sessionId,
-					assistantMsg.provider,
-				);
+				await assistantResponseSettlement;
 			}
 			if (event.message.role === "toolResult") {
 				const { toolName, toolCallId, isError, content } = event.message;
@@ -6400,6 +6464,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				endLoop({ continuing: true });
 				return;
 			}
+			// A terminal fallback response can restore only after unexpected-stop
+			// recovery accepts completion, never while its continuation is pending.
+			if (this.#recovery.hasRequestScopedRetryFallback()) {
+				await this.#recovery.maybeRestoreRetryFallbackPrimary({ afterSuccessOnly: true });
+			}
 
 			const resolvedInterruptedToolTurn = this.#recovery.classifyResolvedInterruptedToolTurn(msg);
 			if (this.#recovery.isRetryableReasonlessAbort(msg) || resolvedInterruptedToolTurn === "reasonless-abort") {
@@ -6666,7 +6735,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			let reverted = false;
 			if (!isAutomaticRetry) {
 				try {
-					reverted = await this.#recovery.maybeRestoreRetryFallbackPrimary(signal);
+					reverted = await this.#recovery.maybeRestoreRetryFallbackPrimary({ signal });
 				} catch (error) {
 					// The abort that cancelled the primary's key lookup ends this continuation quietly.
 					if (!signal.aborted) throw error;
@@ -11425,7 +11494,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptSetupAbortController = setupAbort;
 		try {
 			options?.onPromptAdmitted?.();
-			await this.#recovery.maybeRestoreRetryFallbackPrimary(setupAbort.signal);
+			await this.#recovery.maybeRestoreRetryFallbackPrimary({ signal: setupAbort.signal });
 			// Auto-prewalk: return from the previous task's handoff before the usage preflight checks the model,
 			// then judge this task alongside the rest of setup; the decision is applied right before dispatch.
 			// When `escalate` can move the task to its planner, that settles first, so setup runs on the planner.
@@ -14597,6 +14666,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			await this.sessionManager.assertSessionIdAvailable(options.sessionId, options.sessionDir);
 		}
 		const previousSessionFile = this.sessionFile;
+		const previousSessionId = this.sessionManager.getSessionId();
 
 		// Emit session_before_switch event with reason "new" (can be cancelled)
 		if (this.#extensionRunner?.hasHandlers("session_before_switch")) {
@@ -14697,7 +14767,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#queuedMessageDrainBlocked = false;
 			this.#usagePreflightReadyForNextModelCall = false;
 
-			this.sessionManager.appendThinkingLevelChange(this.thinkingLevel, this.configuredThinkingLevel());
 			this.sessionManager.appendServiceTierChange(this.#models.serviceTierEntry());
 
 			this.#todo.resetCycle();
@@ -14709,6 +14778,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			advisorRecordersDetached = false;
 			this.#reconnectToAgent(disconnectGeneration);
 			await this.#reconcileModeAfterTransition();
+			// Match SDK startup: persist the selected model before a fallback response
+			// can become the legacy-inferred default on resume. Mode teardown may
+			// restore the pre-plan model, so record the baseline after it settles.
+			this.#recovery.persistNewSessionModelState(previousSessionId);
 			// Drop the process-lifetime context-file cache so the rebuild re-reads
 			// AGENTS.md and friends from disk: the user may have edited them since
 			// the previous session started, and refreshBaseSystemPrompt() re-runs
@@ -16672,7 +16745,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * run and any in-flight turn has already been aborted (the target's models are
 	 * only known once its file is loaded). A session created with `allowSessionModelFallback` (and
 	 * `retry.modelFallback` on) instead keeps its current model and reports a
-	 * warning. Reloading the current session keeps the current model.
+	 * warning. Reloading the current session keeps the current model when its
+	 * saved models cannot be restored.
 	 *
 	 * A target whose recorded directory is missing or cannot be entered resumes in the
 	 * current cwd (the session manager keeps it there, runtime-only until relocated);
@@ -17042,6 +17116,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (claimTaken) this.sessionManager.commitSessionClaim(previousSessionClaim);
 			uiTeardown?.commit();
 			await this.#finishBashTransition(bashTransition, true);
+			// A saved selection owns the transcript even on a same-file reload;
+			// keepModel or an unavailable saved model retains the live fallback.
+			// Clear only after commit so rollback retains restoration ownership.
+			if (switchingToDifferentSession || targetModel) {
+				this.#recovery.clearActiveRetryFallback();
+			}
 			return true;
 		} catch (error) {
 			// Before restoreState, so a throw there cannot leave the outgoing lease detached. The claim goes back

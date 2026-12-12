@@ -1,12 +1,10 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
+import { streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { type AnthropicOptions, convertAnthropicMessages, streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { AnthropicMessages, type AnthropicRequestOptions } from "@oh-my-pi/pi-ai/providers/anthropic-client";
-import type {
-	ToolSearchToolResultBlockParam,
-	WebSearchToolResultBlockParam,
-} from "@oh-my-pi/pi-ai/providers/anthropic-wire";
+import type { ToolSearchToolResultBlockParam, WebSearchToolResultBlockParam } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import type {
 	AnthropicFallbackCreditHandle,
 	AssistantMessage,
@@ -1227,17 +1225,15 @@ describe("anthropic stream envelope handling", () => {
 	});
 
 	describe("fallback credit redemption", () => {
-		it("redeems with the frozen request body and continuation prefill", async () => {
+		it("redeems fallback credit through simple streaming with frozen history and prefill", async () => {
 			const bodies = stubCreate(() => textEvents("Resumed seamlessly"));
 
-			const { result } = await run(
-				{
-					fallbackCreditRedemption: redemption({
-						refusedContent: [{ type: "text", text: "Partial before refusal  " }],
-					}),
-				},
-				fallbackModel,
-			);
+			const result = await streamSimple(fallbackModel, context, {
+				apiKey: "sk-ant-test",
+				fallbackCreditRedemption: redemption({
+					refusedContent: [{ type: "text", text: "Partial before refusal  " }],
+				}),
+			}).result();
 
 			expect(result.stopReason).toBe("stop");
 			expect(bodies[0]).toMatchObject({ model: "claude-opus-4-8", fallback_credit_token: "fct_test" });

@@ -562,8 +562,8 @@ export interface SessionMaintenanceHost {
 	isDisposed(): boolean;
 	/** Model fallback is disabled (a per-call `model` subagent): no context promotion. */
 	modelFallbackDisabled?(): boolean;
-	/** The primary model an active retry fallback stands in for; compaction must stay readable by it. */
-	retryFallbackPrimary?(): Model | undefined;
+	/** Whether every retained retry primary can replay this model's native compaction. */
+	canReplayRetryFallbackCompaction?(compactor: Model): boolean;
 	isStreaming(): boolean;
 	isSessionTransitioning(): boolean;
 	waitForIdle(): Promise<void>;
@@ -892,8 +892,7 @@ export class SessionMaintenance {
 		const order = resolveCompactionMethodOrder(settings.methodOrder);
 		const model = this.#model;
 		if (!model || !order.includes("remote")) return settings;
-		const primary = this.#host.retryFallbackPrimary?.();
-		if (!primary || canReplayRemoteCompactionFrom(model, primary)) return settings;
+		if (this.#host.canReplayRetryFallbackCompaction?.(model) !== false) return settings;
 		const methodOrder = order.filter(method => method !== "remote");
 		return { ...settings, methodOrder: methodOrder.length > 0 ? methodOrder : ["soft"] };
 	}
