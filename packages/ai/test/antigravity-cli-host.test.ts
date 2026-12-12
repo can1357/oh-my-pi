@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import * as AIError from "@oh-my-pi/pi-ai/error";
 import {
 	AgyHost,
 	type AgyConnection,
@@ -12,7 +13,7 @@ import { StepWriter } from "@oh-my-pi/pi-ai/providers/antigravity-cli/step-write
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { Context, Message, Model, ToolResultMessage, UserMessage } from "@oh-my-pi/pi-ai/types";
 import type { McpToolOutput } from "@oh-my-pi/pi-ai/providers/antigravity-cli/mcp-bridge";
-import { assistantMessage, testModel } from "./helpers/uai2";
+import { assistantMessage, testModel, toolResultMessage } from "./helpers/uai2";
 
 interface FakeTimer {
 	delayMs: number;
@@ -123,23 +124,60 @@ function readResult(writer: StepWriter, text: string): ToolResultMessage {
 	};
 }
 
-it("rejects an oversized UTF-8 replay before starting a new conversation", async () => {
-	const harness = new Harness();
-	const host = new AgyHost(harness.geminiDir, {
-		schedule: harness.schedule,
-		startTransport: harness.startTransport,
-	});
-	try {
-		const history = assistantMessage([{ type: "text", text: "é".repeat(75_000) }], { stopReason: "stop" });
-		await expect(harness.step([user("earlier request"), history, user("latest request")], host)).rejects.toThrow(
-			/Antigravity CLI conversation replay.*byte limit.*prompt was not sent/,
-		);
-		expect(harness.sessions).toEqual([]);
-	} finally {
-		host.close();
-		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
-	}
-});
+it.each([
+	{ oversized: "history", compact: true },
+	{ oversized: "new input", compact: false },
+	{ oversized: "tool results plus steering", compact: false },
+])(
+	"rejects oversized UTF-8 $oversized before dispatch and only requests useful compaction",
+	async ({ oversized, compact }) => {
+		const harness = new Harness();
+		const host = new AgyHost(harness.geminiDir, {
+			schedule: harness.schedule,
+			startTransport: harness.startTransport,
+		});
+		try {
+			const messages: Message[] = [user("first")];
+			if (oversized === "tool results plus steering") {
+				const output = "é".repeat(30_000);
+				messages.push(
+					assistantMessage([
+						{ type: "toolCall", id: "a", name: "read", arguments: { path: "a" } },
+						{ type: "toolCall", id: "b", name: "read", arguments: { path: "b" } },
+					]),
+					toolResultMessage("a", output),
+					toolResultMessage("b", output),
+					user("x".repeat(20_000)),
+					// The combined text fits without the checkpoint framing.
+					{ role: "developer", content: "y".repeat(9_800), timestamp: 0 },
+				);
+			} else {
+				const large = "é".repeat(75_000);
+				messages.push(
+					assistantMessage([{ type: "text", text: compact ? large : "done" }], { stopReason: "stop" }),
+					user(compact ? "latest request" : large),
+				);
+			}
+			const writer = harness.writer();
+			try {
+				await host.step(harness.model, { messages }, {}, writer);
+			} catch (error) {
+				writer.fail(await AIError.finalize(error));
+			}
+			expect(writer.output.errorMessage).toMatch(
+				/Antigravity CLI conversation replay.*byte limit.*prompt was not sent/,
+			);
+			expect(AIError.isPayloadRejection(writer.output)).toBe(compact);
+			expect(AIError.isContextOverflow(writer.output)).toBe(false);
+			expect(AIError.retriable(writer.output.errorId!)).toBe(false);
+			expect(writer.output.errorStatus).toBeUndefined();
+			expect(harness.sessions).toEqual([]);
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	},
+);
 
 it("prices a turn's reported usage at the model's list rates", () => {
 	const model = testModel("antigravity-acp", "antigravity-cli", "gemini-4-neon", {

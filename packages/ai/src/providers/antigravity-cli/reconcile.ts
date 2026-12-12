@@ -2,6 +2,7 @@
 import { prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import { matchesShakenText } from "@oh-my-pi/pi-utils/shake-text";
+import * as AIError from "../../error/flags";
 import { PROVIDER_IMAGE_OMISSION_TEXT, parseProviderImageOmission } from "../../images/shared";
 import type {
 	AntigravityCliCheckpoint,
@@ -154,6 +155,8 @@ function holds(entry: LedgerEntry, message: Message): boolean {
 export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 	let split = replay.length;
 	while (split > 0 && isInputMessage(replay[split - 1]!)) split--;
+	const hasToolTail = replay[split - 1]?.role === "toolResult";
+	let inputStart = 0;
 	const blocks: ContentBlock[] = [];
 	if (split > 0) {
 		blocks.push({ type: "text", text: prompt.render(transcriptTemplate, {}) });
@@ -186,21 +189,33 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 					}
 				}
 			blocks.push({ type: "text", text: `</${tag}>` });
+			// Unanswered results and steering after the last assistant are still live input.
+			if (message.role === "assistant") inputStart = blocks.length;
 		}
 		blocks.push({ type: "text", text: "</conversation-checkpoint>" });
 		if (split === replay.length) blocks.push({ type: "text", text: prompt.render(resumeTurnTemplate, {}) });
 	}
+	if (!hasToolTail) inputStart = blocks.length;
 	for (const message of replay.slice(split)) {
 		if (isInputMessage(message)) blocks.push(...inputBlocks(message));
 	}
 	let bytes = 0;
-	for (const block of blocks) {
-		if (block.type === "text") bytes += Buffer.byteLength(block.text, "utf8") + 2;
+	let inputBytes = 0;
+	for (let index = 0; index < blocks.length; index++) {
+		const block = blocks[index]!;
+		if (block.type !== "text") continue;
+		const size = Buffer.byteLength(block.text, "utf8") + 2;
+		bytes += size;
+		// A tool continuation also needs the opening checkpoint, even with no older history.
+		if (index >= inputStart || (hasToolTail && index === 0)) inputBytes += size;
 	}
 	if (bytes > REPLAY_TEXT_LIMIT) {
-		throw new Error(
+		const error = new Error(
 			`Antigravity CLI conversation replay is ${bytes} bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
 		);
+		// Compacting history cannot help if the new input alone exceeds agy's byte budget.
+		if (inputBytes > REPLAY_TEXT_LIMIT) throw error;
+		throw AIError.attach(error, AIError.create(AIError.Flag.PayloadRejected));
 	}
 	return blocks;
 }
