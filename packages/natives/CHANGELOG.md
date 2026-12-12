@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed Linux `press()` reporting success on a disabled button or check box while nothing ran (GTK 3, Chrome) and running a Qt button in a hidden part of its window, and `setValue` writing into a disabled GTK or Qt field or slider; these now throw `AxFailed` with nothing sent.
+- Fixed Linux `press()` reporting success on a disabled button or check box while nothing ran (GTK 3, Chrome) and running a Qt button in a hidden part of its window, and `setValue` writing into a disabled GTK or Qt field or slider; these now throw `AxFailed` with nothing sent ([#22650](https://github.com/can1357/oh-my-pi/pull/22650) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.5.1] - 2026-12-11
 
