@@ -437,6 +437,26 @@ describe("agent bridging across subagent workers", () => {
 		},
 	);
 
+	it("keeps the hold until the latest deadline when two lifecycle teardowns run at once", async () => {
+		const { worker, probe } = await startWorker();
+		await probe.open("Stuck", {});
+		await probe.adopt("Stuck");
+		const lifecycle = AgentLifecycleManager.global();
+		await waitFor(() => lifecycle.has("Stuck"));
+		await probe.holdDispose("Stuck");
+
+		// The first teardown owns the release and gives up on it at its own 50 ms deadline; the
+		// second, started at once with a later deadline, still counts.
+		const early = lifecycle.dispose(Date.now() + 50);
+		const later = lifecycle.dispose(Date.now() + 1_000);
+		await early;
+
+		expect(worker.load).toBe(1);
+		await later;
+		await waitFor(() => worker.load === 0, 2_000);
+		await probe.releaseTeardown();
+	});
+
 	it("detaches refs and rejects in-flight commands when the worker dies", async () => {
 		const { worker, probe } = await startWorker();
 		await probe.open("Parked", { sessionFile: "/tmp/agents-bridge-parked.jsonl", gated: true });

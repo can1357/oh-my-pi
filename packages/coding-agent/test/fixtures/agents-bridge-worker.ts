@@ -131,7 +131,8 @@ let heldTeardowns = 0;
 let abortsSeen = 0;
 
 async function heldUntilReleased(wait?: AbortSignal): Promise<void> {
-	wait?.addEventListener("abort", () => abortsSeen++, { once: true });
+	if (wait?.aborted) abortsSeen++;
+	else wait?.addEventListener("abort", () => abortsSeen++, { once: true });
 	heldTeardowns++;
 	try {
 		await teardownGate.promise;

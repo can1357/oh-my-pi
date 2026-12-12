@@ -38,7 +38,7 @@ import {
 } from "./agent-registry";
 import { getAgentTombstonePath } from "./agent-tombstone";
 
-/** `wait` aborts at the lifecycle's teardown deadline; a revive still running then goes on unwaited. */
+/** `wait` aborts at the lifecycle's teardown deadline: a revive still running then stops holding a subagent worker. */
 export type AgentReviver = (expected: AgentRef, wait?: AbortSignal) => Promise<AgentSessionHandle>;
 
 const AGENT_RELEASE_GRACE_MS = 5000;
@@ -283,7 +283,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * must stop holding a subagent worker (and the process) alive.
 	 */
 	readonly #teardown = new AbortController();
-	/** Latest deadline a {@link dispose} call asked for; {@link #teardown} aborts once it passes. */
+	/** Latest deadline a {@link dispose} call asked for; {@link #teardown} aborts when it is reached. */
 	#teardownAt = 0;
 	/** Cap on idle adopted agents holding a live session (see {@link AdoptOptions.maxIdleAgents}); <= 0 disables. */
 	#maxIdleAgents = 0;
@@ -829,13 +829,13 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		// teardown, not stopped: its session records a process exit, so
 		// `omp --restore` goes on with it.
 		const cutOff: AgentReleaseOptions = { dispose: { reason: postmortem.Reason.EXIT } };
-		// A concurrent dispose (two hosts closing at once) may ask for a later deadline: the calls
-		// still pending stop being waited on only once no dispose waits for them any more.
+		// Several disposes (two hosts closing at once): the holds go at the latest deadline any of
+		// them asked for, when that dispose's own timer fires.
 		this.#teardownAt = Math.max(this.#teardownAt, deadlineAt);
 		// Unref'd: a teardown that finished early must not keep the process alive until its deadline.
 		setTimeout(
 			() => {
-				if (Date.now() >= this.#teardownAt) this.#teardown.abort();
+				if (deadlineAt === this.#teardownAt) this.#teardown.abort();
 			},
 			Math.max(0, deadlineAt - Date.now()),
 		).unref();
