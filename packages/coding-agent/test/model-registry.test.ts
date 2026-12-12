@@ -2003,7 +2003,7 @@ describe("ModelRegistry", () => {
 			};
 			const cached = row("cached-compact-proxy", "cached-compact-model", "openai-responses", base);
 			writeModelCache(
-				"cached-compact-proxy:openai-models-list-context-v10",
+				"cached-compact-proxy:openai-models-list-context-v11",
 				Date.now(),
 				[cached],
 				true,

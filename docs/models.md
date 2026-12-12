@@ -654,9 +654,13 @@ An explicit model `cost` in `models.yml`, including `modelOverrides`, is a flat-
 A new custom model in `models.yml` that omits `cost` inherits its bundled reference row's card,
 schedule included. References are matched by model id and prefer larger context/output limits,
 then complete cache pricing and first-party OpenAI rows. A same-provider, same-id custom entry
-instead preserves the existing model's pricing when `cost` is omitted. Generic proxy and
-OpenAI-model-list discovery keeps pricing local-unknown (zero) rather than borrowing upstream
-prices; rich provider discovery such as LiteLLM can supply its own prices.
+instead preserves the existing model's pricing when `cost` is omitted. Generic proxy discovery keeps pricing local-unknown (zero) rather than borrowing upstream prices.
+For each OpenAI-model-list row, discovery first honours a `pricing` object, converting its USD-per-token
+rates to per-million figures, or reading them as per-million when it declares `unit: per_million_tokens`; an
+unrecognised unit reads as zero. Failing that, it falls back to
+the row's `min_prompt_price` and `min_completion_price` fields, which it takes as per-million-token
+prices as they are. When the endpoint reports neither, the price stays at zero; rich provider discovery
+such as LiteLLM can supply its own prices.
 
 ## Runtime discovery integration
 

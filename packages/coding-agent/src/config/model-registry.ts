@@ -3745,11 +3745,14 @@ export class ModelRegistry {
 			// was read (warm v9 rows kept the 128K default for ids absent from the
 			// bundled catalog) and rows that borrowed another provider's
 			// `supportsReasoningEffort` pin.
+			// context-v11 invalidates rows cached before a row's flat
+			// `min_prompt_price` / `min_completion_price` were read; warm v10 rows
+			// kept $0 cost for every row that advertised only those fields.
 			// `injectV1: false` additionally splits off its own namespace: rows
 			// cached from the `/v1`-injected URL can hold a different (smaller)
 			// model set and must never satisfy a bare provider's cache read.
 			const bare = providerConfig.discovery.injectV1 === false ? "bare-" : "";
-			return `${providerConfig.provider}:openai-models-list-${bare}${reasoning}context-v10`;
+			return `${providerConfig.provider}:openai-models-list-${bare}${reasoning}context-v11`;
 		}
 		if (providerConfig.discovery.type === "proxy") {
 			// proxy-v2 invalidates rows cached before a proxy row's advertised

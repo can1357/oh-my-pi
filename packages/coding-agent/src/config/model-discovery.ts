@@ -1227,6 +1227,27 @@ function extractReasoningEffortMap(value: unknown): Partial<Record<Effort, Effor
 	return effortMap;
 }
 
+/**
+ * One `/v1/models` row's own advertised price. An OpenRouter-style `pricing`
+ * object is read as `perTokenPricingCost` does; otherwise the flat
+ * `min_prompt_price` / `min_completion_price` fields count, in the catalog's
+ * per-million-token units. A row that reports neither stays at zero, the
+ * local-unknown value.
+ */
+function extractOpenAIModelsListCost(item: {
+	pricing?: unknown;
+	min_prompt_price?: unknown;
+	min_completion_price?: unknown;
+}) {
+	if (isRecord(item.pricing)) return perTokenPricingCost(item.pricing);
+	return {
+		input: toPositiveNumberOrUndefined(item.min_prompt_price) ?? 0,
+		output: toPositiveNumberOrUndefined(item.min_completion_price) ?? 0,
+		cacheRead: 0,
+		cacheWrite: 0,
+	};
+}
+
 export async function discoverOpenAIModelsList(
 	providerConfig: DiscoveryProviderConfig,
 	ctx: DiscoveryContext,
@@ -1292,6 +1313,8 @@ export async function discoverOpenAIModelsList(
 						reasoning_effort_map?: unknown;
 						reasoning_required?: unknown;
 						service_tiers?: unknown;
+						min_prompt_price?: unknown;
+						min_completion_price?: unknown;
 					}>;
 				};
 			})(),
@@ -1374,7 +1397,10 @@ export async function discoverOpenAIModelsList(
 				reasoning: false,
 				input,
 				supportsTools: false,
-				cost: perTokenPricingCost(task.kind === "embedding" ? item.pricing : undefined),
+				cost:
+					task.kind === "embedding"
+						? extractOpenAIModelsListCost(item)
+						: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 				// Embeddings, judges, speech and transcription cap their input by
 				// context; image jobs carry no token window. None produces output tokens.
 				contextWindow: task.kind === "image" ? null : reportedContextWindow,
@@ -1413,7 +1439,7 @@ export async function discoverOpenAIModelsList(
 			// Proxy/gateway pricing is provider-specific and rarely matches
 			// upstream bundled catalogs, so never inherit the reference cost;
 			// only the row's own advertised rates count.
-			cost: perTokenPricingCost(item.pricing),
+			cost: extractOpenAIModelsListCost(item),
 			contextWindow,
 			// Cap a provider-advertised output limit or the reference's output limit at
 			// the discovered context window so a larger limit can never request more
