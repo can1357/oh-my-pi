@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Clarified that adding another worktree to a bare repository still leaves it subject to the Git guard ([#22662](https://github.com/can1357/oh-my-pi/pull/22662) by [@egg666rafa](https://github.com/egg666rafa)).
+
 ## [19.5.1] - 2026-12-11
 
 ### Added
