@@ -63,7 +63,7 @@
 - ACP sessions now pick up rule and context-file edits made while `omp acp` runs; each `session/new`, `session/load` and `session/fork` reads them from disk ([#22627](https://github.com/can1357/oh-my-pi/pull/22627) by [@nick-maderight](https://github.com/nick-maderight))
 - A session no longer keeps running after the `yield` that completes a workpool batch: it ends the run, as the task executor already did ([#22554](https://github.com/can1357/oh-my-pi/pull/22554) by [@Dangerboi](https://github.com/Dangerboi))
 - In `/btw` questions and follow-ups, you can see pasted images instead of raw attachment tags and local file paths ([#22724](https://github.com/can1357/oh-my-pi/pull/22724) by [@wolfiesch](https://github.com/wolfiesch))
-- In Tern, charts and ```svg figures in replies now draw their series in distinct colors in every theme. Tern colored them from the theme's six syntax colors, which repeat in many built-in themes (`titanium` drew its first and fourth series in one blue)
+- In Tern, charts and ```svg figures in replies now draw their series in distinct colors in every theme. Tern colored them from the theme's six syntax colors, which repeat in many built-in themes (`titanium` drew its first and fourth series in one blue) ([#22731](https://github.com/can1357/oh-my-pi/pull/22731) by [@Xytronix](https://github.com/Xytronix))
 
 ### Removed
 
