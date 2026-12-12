@@ -3654,6 +3654,60 @@ mod tests {
 	}
 
 	#[test]
+	fn a_field_named_by_its_text_confirms_a_write_only_when_its_value_reads_it() {
+		use super::{
+			MacAx, SINGLE_ATTRIBUTE_READS, WalkBounds, element_props, read_as_values, require_read_as,
+		};
+		use crate::desktop::ax::{AxHandle, AxRegistry, Uniqueness, confirm_read_as};
+		let role = CFString::from_static_str("AXTextField");
+		let before = CFString::from_static_str("A1");
+		let written = CFString::from_static_str("E1");
+		let other = CFString::from_static_str("E2");
+		let element = create_system_wide();
+		let batch = |title: &CFType, value: &CFType| {
+			// SAFETY: kCFNull is a process-lifetime constant.
+			let null = unsafe { kCFNull }.unwrap();
+			let entries: Vec<&CFType> = NodeRead::Props
+				.attributes()
+				.map(|index| match index {
+					ROLE => &role,
+					TITLE => title,
+					VALUE => value,
+					_ => null,
+				})
+				.collect();
+			NodeValues::from_batch(
+				Ok(CFArray::from_objects(&entries)),
+				NodeRead::Props.attributes(),
+				|_| unreachable!("an answered batch needs no lone reads"),
+			)
+		};
+		let read = batch(&before, &before);
+		let registered = element_props(&read, 0, WalkBounds::Skip).unwrap();
+		// The value reads the written text; another text; an AX element,
+		// which is not decoded.
+		for (value, confirmed) in [(&*written as &CFType, true), (&other, false), (&element, false)] {
+			let mut registry = AxRegistry::default();
+			let reference = registry.register(
+				&mut MacAx,
+				"fixture",
+				1,
+				AxHandle::Test(1),
+				&registered,
+				Uniqueness::Unknown,
+			);
+			let _scope = registry.expect_read_as(&reference).unwrap();
+			require_read_as(|| read_as_values(&read, None)).unwrap();
+			let after = batch(&written, value);
+			SINGLE_ATTRIBUTE_READS.with(|reads| reads.set(0));
+			let result =
+				confirm_read_as("the text", Some("E1"), |holds| read_as_values(&after, holds));
+			assert_eq!(result.is_ok(), confirmed, "{result:?}");
+			assert_eq!(SINGLE_ATTRIBUTE_READS.with(|reads| reads.get()), 0);
+		}
+	}
+
+	#[test]
 	fn a_control_without_a_label_of_its_own_is_named_by_its_linked_label() {
 		use super::linked_label;
 

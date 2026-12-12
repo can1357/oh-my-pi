@@ -555,28 +555,28 @@ fn label_fingerprint(role: &str, label: Option<&str>) -> u64 {
 #[cfg(any(target_os = "macos", test))]
 #[derive(Debug)]
 pub(crate) struct AxReadAs {
-	role:  String,
-	label: Option<String>,
+	role:             String,
+	label:            Option<String>,
 	/// Whether the element's value reads the text a write left in it; only
 	/// a read after a write compares it.
-	holds: bool,
+	value_is_written: bool,
 }
 
 #[cfg(any(target_os = "macos", test))]
 impl AxReadAs {
 	/// Callers pass only an answered role and fully answered chosen labels;
-	/// `holds` reads, given the chosen label, whether the value reads the
-	/// text a write left.
+	/// `value_is_written` reads, given the chosen label, whether the value
+	/// reads the text a write left.
 	pub(crate) fn from_labels(
 		role: String,
 		labels: [Option<String>; 3],
-		holds: impl FnOnce(&str) -> bool,
+		value_is_written: impl FnOnce(&str) -> bool,
 	) -> Self {
 		let label = labels
 			.into_iter()
 			.flatten()
 			.find(|label| !label.trim().is_empty());
-		Self { holds: label.as_deref().is_some_and(holds), role, label }
+		Self { value_is_written: label.as_deref().is_some_and(value_is_written), role, label }
 	}
 
 	#[cfg(test)]
@@ -657,7 +657,7 @@ fn check_read_as(props: Option<AxReadAs>, holds: Option<&str>) -> Option<String>
 			read_as.role = Some(props.role);
 			return None;
 		}
-		if props.holds
+		if props.value_is_written
 			&& holds.is_some_and(|holds| props.label.as_deref() == Some(holds))
 			&& read_as.role.as_ref() == Some(&props.role)
 		{
