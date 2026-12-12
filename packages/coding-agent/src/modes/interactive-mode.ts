@@ -1348,6 +1348,29 @@ export class InteractiveMode implements InteractiveModeContext {
 	/** Settles the `working` reported when the pending submission was accepted; see {@link holdAcceptedRun}. */
 	#settleAcceptedRun: (() => void) | undefined;
 	#pendingSubmissionPreservesDraft = false;
+
+	get #pendingSubmittedInput(): (SubmittedUserInput & { submittedAt: number }) | undefined {
+		return this.#pendingSubmission;
+	}
+
+	/**
+	 * Taking a pending submission reports `working` through the accepted-run hold; clearing it
+	 * settles the hold and resets the draft flag, so no clear path can leave either behind. A
+	 * run that started reported its own status, so the settle only returns a submission that
+	 * never started to `idle`.
+	 */
+	set #pendingSubmittedInput(submission: (SubmittedUserInput & { submittedAt: number }) | undefined) {
+		this.#pendingSubmission = submission;
+		if (submission) {
+			this.#settleAcceptedRun ??= holdAcceptedRun();
+			return;
+		}
+		this.#pendingSubmissionPreservesDraft = false;
+		const settle = this.#settleAcceptedRun;
+		this.#settleAcceptedRun = undefined;
+		settle?.();
+	}
+
 	#disposeImageBlobWriter: (() => void) | undefined;
 	#disposeInlineImageLimits: (() => void) | undefined;
 	#optimisticUserMessageBlocks: TranscriptBlock[] = [];
@@ -3602,7 +3625,6 @@ export class InteractiveMode implements InteractiveModeContext {
 
 		submission.cancelled = true;
 		this.#pendingSubmittedInput = undefined;
-		this.#pendingSubmissionPreservesDraft = false;
 		this.clearOptimisticUserMessage();
 		this.#working.setMessage(undefined);
 		if (submission.customType === "goal-continuation") this.#releaseGoalContinuationTurn();
@@ -3703,7 +3725,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		if (this.#pendingSubmittedInput !== input) return;
 		this.#pendingSubmittedInput = undefined;
-		this.#pendingSubmissionPreservesDraft = false;
 		if (this.session.isStreaming || this.streaming) {
 			this.#pendingSubmissionDispose = undefined;
 			return;
@@ -3711,26 +3732,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.clearOptimisticUserMessage();
 		this.#working.setMessage(undefined);
 		this.clearWorking("turn");
-	}
-
-	get #pendingSubmittedInput(): (SubmittedUserInput & { submittedAt: number }) | undefined {
-		return this.#pendingSubmission;
-	}
-
-	/**
-	 * The accepted-run hold lives exactly as long as a pending submission: taking one reports
-	 * `working`, clearing it settles the hold. A run that started reported its own status, so
-	 * the settle only returns a submission that never started to `idle`.
-	 */
-	set #pendingSubmittedInput(submission: (SubmittedUserInput & { submittedAt: number }) | undefined) {
-		this.#pendingSubmission = submission;
-		if (submission) {
-			this.#settleAcceptedRun ??= holdAcceptedRun();
-			return;
-		}
-		const settle = this.#settleAcceptedRun;
-		this.#settleAcceptedRun = undefined;
-		settle?.();
 	}
 
 	#releaseGoalContinuationTurn(): void {
@@ -7268,7 +7269,6 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	showError(message: string): void {
 		this.#pendingSubmittedInput = undefined;
-		this.#pendingSubmissionPreservesDraft = false;
 		this.clearOptimisticUserMessage();
 		this.#working.setMessage();
 		this.clearWorking("turn");
