@@ -9,6 +9,7 @@ export const USAGE_ITEMS = [
 	"turn.cost",
 	"request.stamp",
 	"request.delta",
+	"request.duration",
 	"request.input",
 	"request.output",
 	"request.cache",

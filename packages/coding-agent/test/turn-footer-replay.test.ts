@@ -128,6 +128,24 @@ describe("rebuilt transcript turn footers", () => {
 		expect(screen).toContain(`${symbols.symbol("icon.input")} 1.5K  ${symbols.symbol("icon.output")} 15`);
 	});
 
+	it("shows how long each API call took when request.duration is selected", () => {
+		const ctx = createInteractiveModeContext({
+			settings: Settings.isolated({ "display.usage.items": ["request.duration"] }),
+		});
+		const helpers = new UiHelpers(ctx);
+		ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
+		const answer = { ...(assistant("Done.", 1_000, 10, AT + 9_000) as AssistantMessage), duration: 8_200 };
+		helpers.renderSessionContext({ messages: [user("go", AT), answer] } as unknown as SessionContext);
+
+		const screen = createTestTerminal(() => ({ main: ctx.shell.transcript.blocks().map(block => block.node) }), {
+			columns: 120,
+			rows: 200,
+		})
+			.screen()
+			.map(line => line.trim());
+		expect(screen).toContain("took 8.2s");
+	});
+
 	it("shows each request's own cost when request.cost is selected", () => {
 		const ctx = createInteractiveModeContext({
 			settings: Settings.isolated({ "display.usage.items": ["turn.cost", "request.cost"] }),

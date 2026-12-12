@@ -1000,6 +1000,7 @@ export const cfgDisplayUsageItems = register({
 			{ value: "turn.cost", label: "Turn cost" },
 			{ value: "request.stamp", label: "Request time", description: "When the request finished" },
 			{ value: "request.delta", label: "Request delta", description: "Prompt to this request (Δ)" },
+			{ value: "request.duration", label: "Request duration", description: "How long this API call took" },
 			{ value: "request.input", label: "Request input", description: "Prompt tokens, cache writes included" },
 			{ value: "request.output", label: "Request output" },
 			{ value: "request.cache", label: "Request cache", description: "Cache-read tokens" },

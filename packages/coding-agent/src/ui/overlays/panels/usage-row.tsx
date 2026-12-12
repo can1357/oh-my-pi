@@ -67,6 +67,8 @@ function sharedMetrics(props: RequestUsage): (UsageMetric & { readonly label?: s
 	const metrics: (UsageMetric & { readonly label?: string })[] = [];
 	if (items.has("request.delta") && turnElapsedMs !== undefined && turnElapsedMs > 0)
 		metrics.push({ value: `Δ ${formatDuration(Math.round(turnElapsedMs))}` });
+	if (items.has("request.duration") && props.durationMs !== undefined && props.durationMs > 0)
+		metrics.push({ value: `took ${formatDuration(Math.round(props.durationMs))}` });
 	if (items.has("request.input"))
 		metrics.push({ label: "in", icon: "icon.input", value: formatNumber(billedInput(usage)) });
 	if (items.has("request.output"))
