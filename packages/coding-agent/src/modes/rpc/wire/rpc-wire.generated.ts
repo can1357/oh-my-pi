@@ -457,6 +457,48 @@ export interface ToolDescriptor {
 	examples?: unknown[];
 }
 
+/** What produced a span of the system prompt: omp's templates (`base`, `template`, `custom-prompt`, `project-context`, `eval-prelude`), a context file, skill or rule, generated parts, the append prompt and its `@`-imports, memory recall, an extension's `before_agent_start` edit, an SDK replacement, or `unattributed` text. */
+export type SystemPromptSourceKind = "base" | "template" | "custom-prompt" | "project-context" | "eval-prelude" | "instruction-files" | "skills" | "rules" | "tool-inventory" | "tool-commands" | "memory-instructions" | "auto-learn" | "mcp-tool-routes" | "mcp-instructions" | "append-prompt" | "at-import" | "memory-recall" | "extension" | "sdk" | "unattributed";
+
+/** A labelled range of one system-prompt block; the innermost span containing a character labels it (for equal ranges, the later one). */
+export interface SystemPromptSpan {
+	kind: SystemPromptSourceKind;
+	/** File path, skill or rule name, MCP server name, extension path, or omp part name. */
+	label: string;
+	/** UTF-16 offset of the span in its block. */
+	start: number;
+	end: number;
+	/** File the text came from, when it came from one. */
+	path?: string;
+}
+
+/** Spans of one block, sorted by start, outer before inner; the first covers the whole block. */
+export interface SystemPromptBlockSources {
+	spans: SystemPromptSpan[];
+}
+
+export type ToolOrigin = "builtin" | "extension" | "mcp" | "sdk" | "unknown";
+
+/** Where one tool definition sent beside the prompt came from. */
+export interface ToolSource {
+	name: string;
+	origin: ToolOrigin;
+	/** Extension file that registered the tool. */
+	path?: string;
+	/** MCP server (as configured) the tool fronts. */
+	mcpServer?: string;
+}
+
+/** Provenance of the system prompt blocks and tool definitions `get_state` reports. */
+export interface SystemPromptSources {
+	/** Currently 1; bumped only when a reader of the previous version would misread the document. */
+	schemaVersion: number;
+	/** `blocks[i]` labels `systemPrompt[i]`. */
+	blocks: SystemPromptBlockSources[];
+	/** `tools[i]` names the origin of `dumpTools[i]`. */
+	tools: ToolSource[];
+}
+
 /** A tracked goal: its objective, lifecycle status, and resource accounting. */
 export interface Goal {
 	id: string;
@@ -547,6 +589,8 @@ export interface SessionState {
 	/** System prompt sections, for session dumps. */
 	systemPrompt?: string[];
 	dumpTools?: ToolDescriptor[];
+	/** Where each `systemPrompt` block's text and each `dumpTools` entry came from; absent from hosts that predate it. */
+	systemPromptSources?: SystemPromptSources;
 	contextUsage?: ContextUsage;
 	/** Current goal mode; null when the session has no goal. */
 	goal?: GoalModeState | null;

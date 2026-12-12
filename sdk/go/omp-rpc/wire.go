@@ -2344,6 +2344,174 @@ func (v *ToolDescriptor) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+// What produced a span of the system prompt: omp's templates (`base`, `template`, `custom-prompt`, `project-context`, `eval-prelude`), a context file, skill or rule, generated parts, the append prompt and its `@`-imports, memory recall, an extension's `before_agent_start` edit, an SDK replacement, or `unattributed` text.
+type SystemPromptSourceKind string
+
+const (
+	SystemPromptSourceKindBase               SystemPromptSourceKind = "base"
+	SystemPromptSourceKindTemplate           SystemPromptSourceKind = "template"
+	SystemPromptSourceKindCustomPrompt       SystemPromptSourceKind = "custom-prompt"
+	SystemPromptSourceKindProjectContext     SystemPromptSourceKind = "project-context"
+	SystemPromptSourceKindEvalPrelude        SystemPromptSourceKind = "eval-prelude"
+	SystemPromptSourceKindInstructionFiles   SystemPromptSourceKind = "instruction-files"
+	SystemPromptSourceKindSkills             SystemPromptSourceKind = "skills"
+	SystemPromptSourceKindRules              SystemPromptSourceKind = "rules"
+	SystemPromptSourceKindToolInventory      SystemPromptSourceKind = "tool-inventory"
+	SystemPromptSourceKindToolCommands       SystemPromptSourceKind = "tool-commands"
+	SystemPromptSourceKindMemoryInstructions SystemPromptSourceKind = "memory-instructions"
+	SystemPromptSourceKindAutoLearn          SystemPromptSourceKind = "auto-learn"
+	SystemPromptSourceKindMcpToolRoutes      SystemPromptSourceKind = "mcp-tool-routes"
+	SystemPromptSourceKindMcpInstructions    SystemPromptSourceKind = "mcp-instructions"
+	SystemPromptSourceKindAppendPrompt       SystemPromptSourceKind = "append-prompt"
+	SystemPromptSourceKindAtImport           SystemPromptSourceKind = "at-import"
+	SystemPromptSourceKindMemoryRecall       SystemPromptSourceKind = "memory-recall"
+	SystemPromptSourceKindExtension          SystemPromptSourceKind = "extension"
+	SystemPromptSourceKindSdk                SystemPromptSourceKind = "sdk"
+	SystemPromptSourceKindUnattributed       SystemPromptSourceKind = "unattributed"
+)
+
+func (v *SystemPromptSourceKind) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "SystemPromptSourceKind")
+	if err != nil {
+		return err
+	}
+	switch value := SystemPromptSourceKind(s); value {
+	case SystemPromptSourceKindBase, SystemPromptSourceKindTemplate, SystemPromptSourceKindCustomPrompt, SystemPromptSourceKindProjectContext, SystemPromptSourceKindEvalPrelude, SystemPromptSourceKindInstructionFiles, SystemPromptSourceKindSkills, SystemPromptSourceKindRules, SystemPromptSourceKindToolInventory, SystemPromptSourceKindToolCommands, SystemPromptSourceKindMemoryInstructions, SystemPromptSourceKindAutoLearn, SystemPromptSourceKindMcpToolRoutes, SystemPromptSourceKindMcpInstructions, SystemPromptSourceKindAppendPrompt, SystemPromptSourceKindAtImport, SystemPromptSourceKindMemoryRecall, SystemPromptSourceKindExtension, SystemPromptSourceKindSdk, SystemPromptSourceKindUnattributed:
+		*v = value
+		return nil
+	}
+	return unknownValue("SystemPromptSourceKind", s)
+}
+
+// A labelled range of one system-prompt block; the innermost span containing a character labels it (for equal ranges, the later one).
+type SystemPromptSpan struct {
+	Kind SystemPromptSourceKind `json:"kind"`
+	// File path, skill or rule name, MCP server name, extension path, or omp part name.
+	Label string `json:"label"`
+	// UTF-16 offset of the span in its block.
+	Start int64 `json:"start"`
+	End   int64 `json:"end"`
+	// File the text came from, when it came from one.
+	Path *string `json:"path,omitempty"`
+}
+
+func (v *SystemPromptSpan) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "SystemPromptSpan", v.decodeFrom)
+}
+
+func (v *SystemPromptSpan) decodeFrom(raw map[string]json.RawMessage) error {
+	var out SystemPromptSpan
+	d := fieldDecoder{raw: raw, owner: "SystemPromptSpan"}
+	d.required("kind", &out.Kind)
+	d.required("label", &out.Label)
+	d.required("start", &out.Start)
+	d.required("end", &out.End)
+	d.optional("path", &out.Path)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+// Spans of one block, sorted by start, outer before inner; the first covers the whole block.
+type SystemPromptBlockSources struct {
+	Spans []SystemPromptSpan `json:"spans"`
+}
+
+func (v *SystemPromptBlockSources) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "SystemPromptBlockSources", v.decodeFrom)
+}
+
+func (v *SystemPromptBlockSources) decodeFrom(raw map[string]json.RawMessage) error {
+	var out SystemPromptBlockSources
+	d := fieldDecoder{raw: raw, owner: "SystemPromptBlockSources"}
+	d.required("spans", &out.Spans)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+type ToolOrigin string
+
+const (
+	ToolOriginBuiltin   ToolOrigin = "builtin"
+	ToolOriginExtension ToolOrigin = "extension"
+	ToolOriginMcp       ToolOrigin = "mcp"
+	ToolOriginSdk       ToolOrigin = "sdk"
+	ToolOriginUnknown   ToolOrigin = "unknown"
+)
+
+func (v *ToolOrigin) UnmarshalJSON(data []byte) error {
+	s, err := decodeString(data, "ToolOrigin")
+	if err != nil {
+		return err
+	}
+	switch value := ToolOrigin(s); value {
+	case ToolOriginBuiltin, ToolOriginExtension, ToolOriginMcp, ToolOriginSdk, ToolOriginUnknown:
+		*v = value
+		return nil
+	}
+	return unknownValue("ToolOrigin", s)
+}
+
+// Where one tool definition sent beside the prompt came from.
+type ToolSource struct {
+	Name   string     `json:"name"`
+	Origin ToolOrigin `json:"origin"`
+	// Extension file that registered the tool.
+	Path *string `json:"path,omitempty"`
+	// MCP server (as configured) the tool fronts.
+	McpServer *string `json:"mcpServer,omitempty"`
+}
+
+func (v *ToolSource) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "ToolSource", v.decodeFrom)
+}
+
+func (v *ToolSource) decodeFrom(raw map[string]json.RawMessage) error {
+	var out ToolSource
+	d := fieldDecoder{raw: raw, owner: "ToolSource"}
+	d.required("name", &out.Name)
+	d.required("origin", &out.Origin)
+	d.optional("path", &out.Path)
+	d.optional("mcpServer", &out.McpServer)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+// Provenance of the system prompt blocks and tool definitions `get_state` reports.
+type SystemPromptSources struct {
+	// Currently 1; bumped only when a reader of the previous version would misread the document.
+	SchemaVersion int64 `json:"schemaVersion"`
+	// `blocks[i]` labels `systemPrompt[i]`.
+	Blocks []SystemPromptBlockSources `json:"blocks"`
+	// `tools[i]` names the origin of `dumpTools[i]`.
+	Tools []ToolSource `json:"tools"`
+}
+
+func (v *SystemPromptSources) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "SystemPromptSources", v.decodeFrom)
+}
+
+func (v *SystemPromptSources) decodeFrom(raw map[string]json.RawMessage) error {
+	var out SystemPromptSources
+	d := fieldDecoder{raw: raw, owner: "SystemPromptSources"}
+	d.required("schemaVersion", &out.SchemaVersion)
+	d.required("blocks", &out.Blocks)
+	d.required("tools", &out.Tools)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 // A tracked goal: its objective, lifecycle status, and resource accounting.
 type Goal struct {
 	ID              string     `json:"id"`
@@ -2629,7 +2797,9 @@ type SessionState struct {
 	// System prompt sections, for session dumps.
 	SystemPrompt []string         `json:"systemPrompt"`
 	DumpTools    []ToolDescriptor `json:"dumpTools"`
-	ContextUsage *ContextUsage    `json:"contextUsage,omitempty"`
+	// Where each `systemPrompt` block's text and each `dumpTools` entry came from; absent from hosts that predate it.
+	SystemPromptSources *SystemPromptSources `json:"systemPromptSources,omitempty"`
+	ContextUsage        *ContextUsage        `json:"contextUsage,omitempty"`
 	// Current goal mode; null when the session has no goal.
 	Goal *GoalModeState `json:"goal"`
 }
@@ -2671,6 +2841,7 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	d.scalarOrArray("systemPrompt")
 	d.defaulted("systemPrompt", &out.SystemPrompt, `[]`)
 	d.defaulted("dumpTools", &out.DumpTools, `[]`)
+	d.optional("systemPromptSources", &out.SystemPromptSources)
 	d.optional("contextUsage", &out.ContextUsage)
 	d.defaulted("goal", &out.Goal, `null`)
 	if d.err != nil {

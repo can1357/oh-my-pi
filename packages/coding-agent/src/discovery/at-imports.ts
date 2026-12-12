@@ -75,6 +75,39 @@ interface Expansion {
 	remaining: number;
 }
 
+/** An `@`-imported file and the UTF-16 range its expanded text occupies in the expanded document. */
+export interface AtImportRange {
+	/** Absolute path of the imported file. */
+	readonly path: string;
+	readonly start: number;
+	readonly end: number;
+}
+
+/** Expanded text and every import it holds, nested imports included, outer before inner. */
+export interface ExpandedAtImports {
+	readonly text: string;
+	readonly imports: readonly AtImportRange[];
+}
+
+/** Concatenates expanded pieces, shifting their import ranges to the joined text. */
+class ExpandedTextBuilder {
+	readonly #parts: string[] = [];
+	readonly #imports: AtImportRange[] = [];
+	#length = 0;
+
+	push(text: string, imports: readonly AtImportRange[] = []): void {
+		for (const range of imports) {
+			this.#imports.push({ path: range.path, start: range.start + this.#length, end: range.end + this.#length });
+		}
+		this.#parts.push(text);
+		this.#length += text.length;
+	}
+
+	finish(): ExpandedAtImports {
+		return { text: this.#parts.join(""), imports: this.#imports };
+	}
+}
+
 /**
  * Expand `@path/to/file` references in `content` against `filePath`'s directory.
  *
@@ -86,6 +119,15 @@ export async function expandAtImports(
 	filePath: string,
 	options: ExpandAtImportsOptions = {},
 ): Promise<string> {
+	return (await expandAtImportsTracked(content, filePath, options)).text;
+}
+
+/** {@link expandAtImports} that also reports where each imported file landed in the expanded text. */
+export async function expandAtImportsTracked(
+	content: string,
+	filePath: string,
+	options: ExpandAtImportsOptions = {},
+): Promise<ExpandedAtImports> {
 	const source = path.resolve(filePath);
 	const expansion: Expansion = {
 		maxDepth: options.maxDepth ?? MAX_AT_IMPORT_DEPTH,
@@ -101,19 +143,19 @@ async function expand(
 	baseDir: string,
 	chain: readonly string[],
 	expansion: Expansion,
-): Promise<string> {
-	if (chain.length - 1 >= expansion.maxDepth) return content;
+): Promise<ExpandedAtImports> {
+	if (chain.length - 1 >= expansion.maxDepth) return { text: content, imports: [] };
 
 	const segments = splitMarkdownSegments(content);
-	const out: string[] = [];
+	const out = new ExpandedTextBuilder();
 	for (const segment of segments) {
 		if (segment.kind === "code") {
 			out.push(segment.text);
 			continue;
 		}
-		out.push(await expandTextSegment(segment.text, baseDir, chain, expansion));
+		await expandTextSegment(segment.text, baseDir, chain, expansion, out);
 	}
-	return out.join("");
+	return out.finish();
 }
 
 async function expandTextSegment(
@@ -121,12 +163,13 @@ async function expandTextSegment(
 	baseDir: string,
 	chain: readonly string[],
 	expansion: Expansion,
-): Promise<string> {
+	out: ExpandedTextBuilder,
+): Promise<void> {
 	const lines = text.split("\n");
 	for (let i = 0; i < lines.length; i++) {
-		lines[i] = await expandLine(lines[i], baseDir, chain, expansion);
+		if (i > 0) out.push("\n");
+		await expandLine(lines[i], baseDir, chain, expansion, out);
 	}
-	return lines.join("\n");
 }
 
 async function expandLine(
@@ -134,8 +177,12 @@ async function expandLine(
 	baseDir: string,
 	chain: readonly string[],
 	expansion: Expansion,
-): Promise<string> {
-	if (!line.includes("@")) return line;
+	out: ExpandedTextBuilder,
+): Promise<void> {
+	if (!line.includes("@")) {
+		out.push(line);
+		return;
+	}
 
 	const matches: Array<{ start: number; end: number; importPath: string }> = [];
 	for (const m of line.matchAll(AT_IMPORT_REGEX)) {
@@ -155,18 +202,18 @@ async function expandLine(
 		});
 	}
 
-	if (matches.length === 0) return line;
-
-	const parts: string[] = [];
 	let cursor = 0;
 	for (const m of matches) {
-		parts.push(line.slice(cursor, m.start));
+		out.push(line.slice(cursor, m.start));
 		const expanded = await resolveAndExpand(m.importPath, baseDir, chain, expansion);
-		parts.push(expanded ?? line.slice(m.start, m.end));
+		if (expanded) {
+			out.push(expanded.text, [{ path: expanded.path, start: 0, end: expanded.text.length }, ...expanded.imports]);
+		} else {
+			out.push(line.slice(m.start, m.end));
+		}
 		cursor = m.end;
 	}
-	parts.push(line.slice(cursor));
-	return parts.join("");
+	out.push(line.slice(cursor));
 }
 
 async function resolveAndExpand(
@@ -174,7 +221,7 @@ async function resolveAndExpand(
 	baseDir: string,
 	chain: readonly string[],
 	expansion: Expansion,
-): Promise<string | null> {
+): Promise<(ExpandedAtImports & { path: string }) | null> {
 	if (expansion.remaining <= 0) {
 		logger.debug("@-import: expansion budget exhausted", { remaining: expansion.remaining });
 		return null;
@@ -194,7 +241,7 @@ async function resolveAndExpand(
 	}
 
 	expansion.remaining--;
-	return await expand(content, path.dirname(resolved), [...chain, resolved], expansion);
+	return { path: resolved, ...(await expand(content, path.dirname(resolved), [...chain, resolved], expansion)) };
 }
 
 function resolveImportPath(importPath: string, baseDir: string, home: string): string {

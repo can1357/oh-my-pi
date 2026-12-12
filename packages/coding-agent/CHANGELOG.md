@@ -6,6 +6,7 @@
 
 - Choose `/effort persistent` or `--thinking persistent` on supported Codex models such as GPT-6.3 Astra for long-running work with a renewable task deadline.
 - Read a file or directory at a Git revision with `git://show/<rev>:<path>`, without checking it out.
+- RPC `get_state` returns `systemPromptSources`: every part of each `systemPrompt` block is labelled by where it came from (omp's templates or your template file, each context file, skill and rule, each MCP server's instructions, the appended prompt and every file it `@`-imports, memory recall, text an extension's `before_agent_start` handler injected), and each `dumpTools` entry by its origin (built-in, extension file, MCP server, SDK) ([#22665](https://github.com/can1357/oh-my-pi/pull/22665) by [@loup-peluso](https://github.com/loup-peluso)).
 
 ### Changed
 

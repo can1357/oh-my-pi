@@ -143,10 +143,18 @@ import {
 	cfgExtensionTranscriptPresenters,
 } from "../settings";
 
+/** One `before_agent_start` handler's system prompt replacement and the extension it came from. */
+export interface SystemPromptEdit {
+	extensionPath: string;
+	systemPrompt: string[];
+}
+
 /** Combined result from all before_agent_start handlers */
 interface BeforeAgentStartCombinedResult {
 	messages?: NonNullable<BeforeAgentStartEventResult["message"]>[];
 	systemPrompt?: string[];
+	/** Every replacement in handler order; the last one is `systemPrompt`. */
+	systemPromptEdits?: SystemPromptEdit[];
 }
 
 export type ExtensionErrorListener = (error: ExtensionError) => void;
@@ -3117,7 +3125,7 @@ export class ExtensionRunner {
 		const ctx = this.createContext();
 		const messages: NonNullable<BeforeAgentStartEventResult["message"]>[] = [];
 		let currentSystemPrompt = systemPrompt;
-		let systemPromptModified = false;
+		const systemPromptEdits: SystemPromptEdit[] = [];
 
 		for (const ext of this.extensions) {
 			const handlers = ext.handlers.get("before_agent_start");
@@ -3147,16 +3155,18 @@ export class ExtensionRunner {
 					if (result.systemPrompt !== undefined) {
 						currentSystemPrompt =
 							typeof result.systemPrompt === "string" ? [result.systemPrompt] : result.systemPrompt;
-						systemPromptModified = true;
+						// A snapshot: the next handler receives this array and may edit it in place.
+						systemPromptEdits.push({ extensionPath: ext.resolvedPath, systemPrompt: [...currentSystemPrompt] });
 					}
 				}
 			}
 		}
 
-		if (messages.length > 0 || systemPromptModified) {
+		if (messages.length > 0 || systemPromptEdits.length > 0) {
 			return {
 				messages: messages.length > 0 ? messages : undefined,
-				systemPrompt: systemPromptModified ? currentSystemPrompt : undefined,
+				systemPrompt: systemPromptEdits.length > 0 ? currentSystemPrompt : undefined,
+				systemPromptEdits: systemPromptEdits.length > 0 ? systemPromptEdits : undefined,
 			};
 		}
 

@@ -33,6 +33,7 @@ import type { SubagentEventPayload, SubagentLifecyclePayload, SubagentProgressPa
 import type { TodoPhase } from "../../tools/details/todo";
 import type { LogoutAccount } from "../view-model/overlays/logout-account-selector";
 import type { LivePhase } from "../view-model/apps/live-visualizer";
+import type { SystemPromptSourceKind } from "../../session/context-usage";
 import type { RpcMessagesPage } from "./rpc-messages";
 import type { GoalModeState } from "../../goals/state";
 import type { RpcGoalOp, RpcGoalResult } from "./rpc-goal";
@@ -198,6 +199,38 @@ export type RpcCommand =
 // RPC State
 // ============================================================================
 
+/** A labelled UTF-16 range of one system-prompt block; the innermost span containing a character labels it. */
+export interface RpcSystemPromptSpan {
+	kind: SystemPromptSourceKind;
+	label: string;
+	/** File the text came from, when it came from one. */
+	path?: string;
+	start: number;
+	end: number;
+}
+
+/** Where one tool definition sent beside the prompt came from. */
+export interface RpcToolSource {
+	name: string;
+	/** `unknown`: the tool is active but absent from the session's tool registry. */
+	origin: "builtin" | "extension" | "mcp" | "sdk" | "unknown";
+	/** Extension file that registered the tool. */
+	path?: string;
+	/** MCP server (as configured) the tool fronts. */
+	mcpServer?: string;
+}
+
+/**
+ * Provenance of everything `get_state` reports the model receives: `blocks[i]` labels `systemPrompt[i]`
+ * (its first span covers the whole block), `tools[i]` names the origin of `dumpTools[i]`.
+ */
+export interface RpcSystemPromptSources {
+	/** Bumped only when a reader of the previous version would misread the document. */
+	schemaVersion: 1;
+	blocks: Array<{ spans: RpcSystemPromptSpan[] }>;
+	tools: RpcToolSource[];
+}
+
 export interface RpcSessionState {
 	model?: Model;
 	thinkingLevel: ThinkingLevel | undefined;
@@ -248,6 +281,8 @@ export interface RpcSessionState {
 	/** For session dump / export (plain-text parity with /dump). */
 	systemPrompt?: string[];
 	dumpTools?: Array<{ name: string; description: string; parameters: unknown; examples?: readonly ToolExample[] }>;
+	/** Where each `systemPrompt` block's text and each `dumpTools` entry came from. */
+	systemPromptSources?: RpcSystemPromptSources;
 	/** Current context window usage. */
 	contextUsage?: ContextUsage;
 	/** Current goal-mode state; `null` when the session has no goal. */

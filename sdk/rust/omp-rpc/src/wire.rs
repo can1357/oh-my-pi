@@ -3094,6 +3094,151 @@ pub struct ToolDescriptor {
 	pub examples: Option<Vec<Value>>,
 }
 
+/// What produced a span of the system prompt: omp's templates (`base`, `template`, `custom-prompt`, `project-context`, `eval-prelude`), a context file, skill or rule, generated parts, the append prompt and its `@`-imports, memory recall, an extension's `before_agent_start` edit, an SDK replacement, or `unattributed` text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum SystemPromptSourceKind {
+	#[serde(rename = "base")]
+	Base,
+	#[serde(rename = "template")]
+	Template,
+	#[serde(rename = "custom-prompt")]
+	CustomPrompt,
+	#[serde(rename = "project-context")]
+	ProjectContext,
+	#[serde(rename = "eval-prelude")]
+	EvalPrelude,
+	#[serde(rename = "instruction-files")]
+	InstructionFiles,
+	#[serde(rename = "skills")]
+	Skills,
+	#[serde(rename = "rules")]
+	Rules,
+	#[serde(rename = "tool-inventory")]
+	ToolInventory,
+	#[serde(rename = "tool-commands")]
+	ToolCommands,
+	#[serde(rename = "memory-instructions")]
+	MemoryInstructions,
+	#[serde(rename = "auto-learn")]
+	AutoLearn,
+	#[serde(rename = "mcp-tool-routes")]
+	McpToolRoutes,
+	#[serde(rename = "mcp-instructions")]
+	McpInstructions,
+	#[serde(rename = "append-prompt")]
+	AppendPrompt,
+	#[serde(rename = "at-import")]
+	AtImport,
+	#[serde(rename = "memory-recall")]
+	MemoryRecall,
+	#[serde(rename = "extension")]
+	Extension,
+	#[serde(rename = "sdk")]
+	Sdk,
+	#[serde(rename = "unattributed")]
+	Unattributed,
+}
+
+impl SystemPromptSourceKind {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Base => "base",
+			Self::Template => "template",
+			Self::CustomPrompt => "custom-prompt",
+			Self::ProjectContext => "project-context",
+			Self::EvalPrelude => "eval-prelude",
+			Self::InstructionFiles => "instruction-files",
+			Self::Skills => "skills",
+			Self::Rules => "rules",
+			Self::ToolInventory => "tool-inventory",
+			Self::ToolCommands => "tool-commands",
+			Self::MemoryInstructions => "memory-instructions",
+			Self::AutoLearn => "auto-learn",
+			Self::McpToolRoutes => "mcp-tool-routes",
+			Self::McpInstructions => "mcp-instructions",
+			Self::AppendPrompt => "append-prompt",
+			Self::AtImport => "at-import",
+			Self::MemoryRecall => "memory-recall",
+			Self::Extension => "extension",
+			Self::Sdk => "sdk",
+			Self::Unattributed => "unattributed",
+		}
+	}
+}
+
+/// A labelled range of one system-prompt block; the innermost span containing a character labels it (for equal ranges, the later one).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SystemPromptSpan {
+	pub kind: SystemPromptSourceKind,
+	/// File path, skill or rule name, MCP server name, extension path, or omp part name.
+	pub label: String,
+	/// UTF-16 offset of the span in its block.
+	pub start: i64,
+	pub end: i64,
+	/// File the text came from, when it came from one.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub path: Option<String>,
+}
+
+/// Spans of one block, sorted by start, outer before inner; the first covers the whole block.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SystemPromptBlockSources {
+	pub spans: Vec<SystemPromptSpan>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ToolOrigin {
+	#[serde(rename = "builtin")]
+	Builtin,
+	#[serde(rename = "extension")]
+	Extension,
+	#[serde(rename = "mcp")]
+	Mcp,
+	#[serde(rename = "sdk")]
+	Sdk,
+	#[serde(rename = "unknown")]
+	Unknown,
+}
+
+impl ToolOrigin {
+	/// Wire value.
+	pub fn as_str(self) -> &'static str {
+		match self {
+			Self::Builtin => "builtin",
+			Self::Extension => "extension",
+			Self::Mcp => "mcp",
+			Self::Sdk => "sdk",
+			Self::Unknown => "unknown",
+		}
+	}
+}
+
+/// Where one tool definition sent beside the prompt came from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolSource {
+	pub name: String,
+	pub origin: ToolOrigin,
+	/// Extension file that registered the tool.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub path: Option<String>,
+	/// MCP server (as configured) the tool fronts.
+	#[serde(rename = "mcpServer", default, skip_serializing_if = "Option::is_none")]
+	pub mcp_server: Option<String>,
+}
+
+/// Provenance of the system prompt blocks and tool definitions `get_state` reports.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SystemPromptSources {
+	/// Currently 1; bumped only when a reader of the previous version would misread the document.
+	#[serde(rename = "schemaVersion")]
+	pub schema_version: i64,
+	/// `blocks[i]` labels `systemPrompt[i]`.
+	pub blocks: Vec<SystemPromptBlockSources>,
+	/// `tools[i]` names the origin of `dumpTools[i]`.
+	pub tools: Vec<ToolSource>,
+}
+
 /// A tracked goal: its objective, lifecycle status, and resource accounting.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Goal {
@@ -3280,6 +3425,9 @@ pub struct SessionState {
 	pub system_prompt: Vec<String>,
 	#[serde(rename = "dumpTools", default = "default_session_state_dump_tools")]
 	pub dump_tools: Vec<ToolDescriptor>,
+	/// Where each `systemPrompt` block's text and each `dumpTools` entry came from; absent from hosts that predate it.
+	#[serde(rename = "systemPromptSources", default, skip_serializing_if = "Option::is_none")]
+	pub system_prompt_sources: Option<SystemPromptSources>,
 	#[serde(rename = "contextUsage", default, skip_serializing_if = "Option::is_none")]
 	pub context_usage: Option<ContextUsage>,
 	/// Current goal mode; null when the session has no goal.

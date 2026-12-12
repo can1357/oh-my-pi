@@ -39,6 +39,8 @@ import { deduplicateMCPToolsByName, resolveMCPToolAlias } from "../mcp/tool-brid
 import { resolveMemoryBackend } from "../memory-backend/resolve";
 import { MEMORY_BACKEND_TOOL_NAMES } from "../memory-backend/tool-names";
 import { invalidateToolSchemaMetadata, type SystemPromptSources } from "./context-usage";
+import type { SystemPromptEdit } from "../extensibility/extensions/runner";
+import { rebaseSystemPromptSources, UNATTRIBUTED_PROMPT_TEXT } from "./system-prompt-sources";
 import type { MemoryBackendStartOptions, MemoryPromptPreparation } from "../memory-backend/types";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "../task/model-approval";
 import type { AgentDefinition } from "../task/types";
@@ -225,6 +227,8 @@ interface SessionToolsOptions {
 	presentationPinnedToolNames?: ReadonlySet<string>;
 	/** MCP tool names whose current registry entries came from the manager snapshot. */
 	mcpManagerToolNames?: Iterable<string>;
+	/** Tools the SDK caller supplied (`customTools`, `mcpTools`); they keep precedence over extension tools. */
+	sdkCustomToolNames?: Iterable<string>;
 	/** Registers the hidden `goal` tool when goal mode is enabled at runtime. */
 	ensureGoalRegistered?: () => Promise<boolean>;
 	/**
@@ -532,6 +536,7 @@ export class SessionTools {
 	#hasNativeTool: SessionToolsOptions["hasNativeTool"];
 	#rpcHostToolNames = new Set<string>();
 	#mcpManagerToolNames = new Set<string>();
+	#sdkCustomToolNames = new Set<string>();
 	#extensionMcpTools = new Map<string, AgentTool>();
 	#toolCommands: ToolCommandState | undefined;
 	#pendingToolRosterDelta: { added: Set<string>; removed: Set<string> } | undefined;
@@ -584,8 +589,14 @@ export class SessionTools {
 	 * drop it before the request. Cleared when the turn ends.
 	 */
 	#turnSystemPromptOverride: string[] | undefined;
-	/** The latest per-turn override and the base its hook was given; kept after the turn ends. */
-	#lastTurnSystemPromptOverride: { prompt: string[]; base: string[] } | undefined;
+	/**
+	 * The latest per-turn override, the base its hook was given with that base's sources as of the commit (a
+	 * later rebuild replaces {@link #systemPromptSources}, not the text the override still holds), and each
+	 * extension's edit; kept after the turn ends.
+	 */
+	#lastTurnSystemPromptOverride:
+		| { prompt: string[]; base: string[]; baseSources: SystemPromptSources; edits: readonly SystemPromptEdit[] }
+		| undefined;
 	#lastAppliedToolSignature: string | undefined;
 	/** Tool signature matching the startup `baseSystemPrompt`, used by no-op reconciles before the first commit. */
 	#initialToolSignature: string | undefined;
@@ -696,6 +707,7 @@ export class SessionTools {
 		this.#builtInToolNames = new Set(options.builtInToolNames ?? []);
 		this.#hasNativeTool = options.hasNativeTool;
 		this.#mcpManagerToolNames = new Set(options.mcpManagerToolNames ?? []);
+		this.#sdkCustomToolNames = new Set(options.sdkCustomToolNames ?? []);
 		if (options.mcpManagerToolNames === undefined) {
 			for (const name of this.#toolRegistry.keys()) {
 				if (isMCPToolName(name)) this.#mcpManagerToolNames.add(name);
@@ -797,6 +809,28 @@ export class SessionTools {
 	}
 
 	/**
+	 * Labelled spans of the prompt the agent sends now, one list per block: the base prompt's sources, replayed
+	 * through the active turn override's extension edits; text neither accounts for is `unattributed`.
+	 */
+	get effectiveSystemPromptSources(): SystemPromptSources {
+		const effective = this.#host.agent.state.systemPrompt;
+		let sources = this.#systemPromptSources;
+		const override = this.#lastTurnSystemPromptOverride;
+		if (override && effective === override.prompt) {
+			sources = override.baseSources;
+			for (const edit of override.edits) {
+				sources = rebaseSystemPromptSources(sources, edit.systemPrompt, {
+					kind: "extension",
+					label: edit.extensionPath,
+					// Inline factories have a synthetic `<inline-N>` id, not a file.
+					path: edit.extensionPath.startsWith("<") ? undefined : edit.extensionPath,
+				});
+			}
+		}
+		return rebaseSystemPromptSources(sources, effective, UNATTRIBUTED_PROMPT_TEXT);
+	}
+
+	/**
 	 * Pushes `base` to the agent as the effective system prompt, unless an active
 	 * per-turn {@link #turnSystemPromptOverride} takes precedence. Every base
 	 * rebuild applies its result through here so a mid-turn rebuild preserves the
@@ -811,9 +845,10 @@ export class SessionTools {
 	 * applies it to the agent. Base rebuilds during the turn preserve it until
 	 * {@link clearTurnSystemPromptOverride}.
 	 */
-	setTurnSystemPromptOverride(prompt: string[], base: string[]): void {
+	setTurnSystemPromptOverride(prompt: string[], base: string[], edits: readonly SystemPromptEdit[]): void {
 		this.#turnSystemPromptOverride = prompt;
-		this.#lastTurnSystemPromptOverride = { prompt, base };
+		const baseSources = rebaseSystemPromptSources(this.#systemPromptSources, base, UNATTRIBUTED_PROMPT_TEXT);
+		this.#lastTurnSystemPromptOverride = { prompt, base, baseSources, edits };
 		this.#host.agent.setSystemPrompt(prompt);
 	}
 
@@ -1252,11 +1287,14 @@ export class SessionTools {
 				? "builtin"
 				: isMCPToolName(name)
 					? "mcp"
-					: this.#rpcHostToolNames.has(name)
+					: this.#rpcHostToolNames.has(name) || this.#sdkCustomToolNames.has(name)
 						? "sdk"
 						: "extension";
 			const sourceInfo: SourceInfo = {
-				path: registeredFilesystemSourcePath(this.#host.extensionRunner(), name) ?? `<${source}:${name}>`,
+				// An SDK tool outranks any extension registering its name, so the runner's file is not its origin.
+				path:
+					(source === "sdk" ? undefined : registeredFilesystemSourcePath(this.#host.extensionRunner(), name)) ??
+					`<${source}:${name}>`,
 				source,
 				scope: "temporary",
 				origin: "top-level",
@@ -3267,6 +3305,11 @@ export class SessionTools {
 					const currentBase = this.#baseSystemPrompt;
 					this.#host.captureMemoryPromotionSnapshot(currentBase);
 					this.#baseSystemPrompt = currentBase === preparedBase ? stablePrompt : [...currentBase, injected];
+					this.#systemPromptSources = rebaseSystemPromptSources(
+						this.#systemPromptSources,
+						this.#baseSystemPrompt,
+						{ kind: "memory-recall", label: backend.id },
+					);
 					this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
 					return true;
 				},

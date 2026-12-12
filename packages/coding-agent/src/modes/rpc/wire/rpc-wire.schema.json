@@ -2569,6 +2569,140 @@
 				"description"
 			]
 		},
+		"SystemPromptSourceKind": {
+			"enum": [
+				"base",
+				"template",
+				"custom-prompt",
+				"project-context",
+				"eval-prelude",
+				"instruction-files",
+				"skills",
+				"rules",
+				"tool-inventory",
+				"tool-commands",
+				"memory-instructions",
+				"auto-learn",
+				"mcp-tool-routes",
+				"mcp-instructions",
+				"append-prompt",
+				"at-import",
+				"memory-recall",
+				"extension",
+				"sdk",
+				"unattributed"
+			],
+			"type": "string",
+			"description": "What produced a span of the system prompt: omp's templates (`base`, `template`, `custom-prompt`, `project-context`, `eval-prelude`), a context file, skill or rule, generated parts, the append prompt and its `@`-imports, memory recall, an extension's `before_agent_start` edit, an SDK replacement, or `unattributed` text."
+		},
+		"SystemPromptSpan": {
+			"type": "object",
+			"properties": {
+				"kind": {
+					"$ref": "#/$defs/SystemPromptSourceKind"
+				},
+				"label": {
+					"type": "string",
+					"description": "File path, skill or rule name, MCP server name, extension path, or omp part name."
+				},
+				"start": {
+					"type": "integer",
+					"description": "UTF-16 offset of the span in its block."
+				},
+				"end": {
+					"type": "integer"
+				},
+				"path": {
+					"type": "string",
+					"description": "File the text came from, when it came from one."
+				}
+			},
+			"required": [
+				"kind",
+				"label",
+				"start",
+				"end"
+			],
+			"description": "A labelled range of one system-prompt block; the innermost span containing a character labels it (for equal ranges, the later one)."
+		},
+		"SystemPromptBlockSources": {
+			"type": "object",
+			"properties": {
+				"spans": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/SystemPromptSpan"
+					}
+				}
+			},
+			"required": [
+				"spans"
+			],
+			"description": "Spans of one block, sorted by start, outer before inner; the first covers the whole block."
+		},
+		"ToolOrigin": {
+			"enum": [
+				"builtin",
+				"extension",
+				"mcp",
+				"sdk",
+				"unknown"
+			],
+			"type": "string"
+		},
+		"ToolSource": {
+			"type": "object",
+			"properties": {
+				"name": {
+					"type": "string"
+				},
+				"origin": {
+					"$ref": "#/$defs/ToolOrigin"
+				},
+				"path": {
+					"type": "string",
+					"description": "Extension file that registered the tool."
+				},
+				"mcpServer": {
+					"type": "string",
+					"description": "MCP server (as configured) the tool fronts."
+				}
+			},
+			"required": [
+				"name",
+				"origin"
+			],
+			"description": "Where one tool definition sent beside the prompt came from."
+		},
+		"SystemPromptSources": {
+			"type": "object",
+			"properties": {
+				"schemaVersion": {
+					"type": "integer",
+					"description": "Currently 1; bumped only when a reader of the previous version would misread the document."
+				},
+				"blocks": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/SystemPromptBlockSources"
+					},
+					"description": "`blocks[i]` labels `systemPrompt[i]`."
+				},
+				"tools": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/ToolSource"
+					},
+					"description": "`tools[i]` names the origin of `dumpTools[i]`."
+				}
+			},
+			"required": [
+				"schemaVersion",
+				"blocks",
+				"tools"
+			],
+			"description": "Provenance of the system prompt blocks and tool definitions `get_state` reports."
+		},
 		"Goal": {
 			"type": "object",
 			"properties": {
@@ -2871,6 +3005,10 @@
 						"$ref": "#/$defs/ToolDescriptor"
 					},
 					"default": []
+				},
+				"systemPromptSources": {
+					"$ref": "#/$defs/SystemPromptSources",
+					"description": "Where each `systemPrompt` block's text and each `dumpTools` entry came from; absent from hosts that predate it."
 				},
 				"contextUsage": {
 					"$ref": "#/$defs/ContextUsage"

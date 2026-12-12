@@ -443,20 +443,21 @@ export interface ItemRange {
 
 export interface TrackedRender {
 	readonly text: string;
-	/** Ranges of `items[i]`, one per tracked iteration that rendered it. */
+	/** Ranges of `items[i]`, one per tracked iteration or interpolation that rendered it. */
 	readonly ranges: readonly (readonly ItemRange[])[];
 }
 
 /**
  * {@link render} that also reports where each of `items` was rendered; the text always equals
- * `render(template, context, options)`. A `{% for %}` iteration over an item is reported when it
- * covers whole lines; its range spans its first to its last non-blank line. An iteration nested
- * inside a reported one is not reported.
+ * `render(template, context, options)`. A `{% for %}` iteration over an object item is reported when it
+ * covers whole lines, and so is each output tag that stands alone on its line and renders a string item;
+ * a range spans the first to the last non-blank line. A rendering nested inside a reported one is not
+ * reported. Items must be distinct; string items must be non-empty.
  */
 export function renderTracked<T extends string>(
 	template: T,
 	context: Params<NoInfer<T>>,
-	items: readonly object[],
+	items: readonly unknown[],
 	options?: RenderOptions,
 ): TrackedRender {
 	return trackedRanges(
@@ -465,12 +466,12 @@ export function renderTracked<T extends string>(
 	);
 }
 
-/** Attribute tracked objects across an assembled document, including its inserted fragments. */
-export function renderDocumentTracked(document: PromptDocument, items: readonly object[]): TrackedRender {
+/** Attribute tracked items across an assembled document, including its inserted fragments. */
+export function renderDocumentTracked(document: PromptDocument, items: readonly unknown[]): TrackedRender {
 	return trackedRanges(document.renderMarked(new Set(items)), items);
 }
 
-function trackedRanges({ text, marks }: Rendered, items: readonly object[]): TrackedRender {
+function trackedRanges({ text, marks }: Rendered, items: readonly unknown[]): TrackedRender {
 	const itemIndex = new Map<unknown, number>(items.map((item, index) => [item, index]));
 	const ranges: ItemRange[][] = items.map(() => []);
 	let cursor = 0;

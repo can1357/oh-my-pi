@@ -53,6 +53,45 @@ export const stateDefs = {
 		"Displayable queue-chip text for pending user-authored messages; accepted verbatim by `remove_queued_message`. Input the agent already took leads its list until the transcript records it.",
 	),
 	ToolDescriptor: { name: "string", description: "string", "parameters?": "unknown", "examples?": "unknown[]" },
+	SystemPromptSourceKind: doc(
+		"'base' | 'template' | 'custom-prompt' | 'project-context' | 'eval-prelude' | 'instruction-files' | 'skills' | 'rules' | 'tool-inventory' | 'tool-commands' | 'memory-instructions' | 'auto-learn' | 'mcp-tool-routes' | 'mcp-instructions' | 'append-prompt' | 'at-import' | 'memory-recall' | 'extension' | 'sdk' | 'unattributed'",
+		"What produced a span of the system prompt: omp's templates (`base`, `template`, `custom-prompt`, `project-context`, `eval-prelude`), a context file, skill or rule, generated parts, the append prompt and its `@`-imports, memory recall, an extension's `before_agent_start` edit, an SDK replacement, or `unattributed` text.",
+	),
+	SystemPromptSpan: doc(
+		{
+			kind: "SystemPromptSourceKind",
+			label: doc("string", "File path, skill or rule name, MCP server name, extension path, or omp part name."),
+			"path?": doc("string", "File the text came from, when it came from one."),
+			start: doc("number.integer", "UTF-16 offset of the span in its block."),
+			end: "number.integer",
+		},
+		"A labelled range of one system-prompt block; the innermost span containing a character labels it (for equal ranges, the later one).",
+	),
+	SystemPromptBlockSources: doc(
+		{ spans: "SystemPromptSpan[]" },
+		"Spans of one block, sorted by start, outer before inner; the first covers the whole block.",
+	),
+	ToolOrigin: "'builtin' | 'extension' | 'mcp' | 'sdk' | 'unknown'",
+	ToolSource: doc(
+		{
+			name: "string",
+			origin: "ToolOrigin",
+			"path?": doc("string", "Extension file that registered the tool."),
+			"mcpServer?": doc("string", "MCP server (as configured) the tool fronts."),
+		},
+		"Where one tool definition sent beside the prompt came from.",
+	),
+	SystemPromptSources: doc(
+		{
+			schemaVersion: doc(
+				"number.integer",
+				"Currently 1; bumped only when a reader of the previous version would misread the document.",
+			),
+			blocks: doc("SystemPromptBlockSources[]", "`blocks[i]` labels `systemPrompt[i]`."),
+			tools: doc("ToolSource[]", "`tools[i]` names the origin of `dumpTools[i]`."),
+		},
+		"Provenance of the system prompt blocks and tool definitions `get_state` reports.",
+	),
 	Goal: doc(
 		{
 			id: "string",
@@ -155,6 +194,10 @@ export const stateDefs = {
 		todoPhases: absentAs("TodoPhase[]", []),
 		systemPrompt: absentAs(doc("string[]", "System prompt sections, for session dumps."), []),
 		dumpTools: absentAs("ToolDescriptor[]", []),
+		"systemPromptSources?": doc(
+			"SystemPromptSources",
+			"Where each `systemPrompt` block's text and each `dumpTools` entry came from; absent from hosts that predate it.",
+		),
 		"contextUsage?": "ContextUsage",
 		goal: absentAs(doc("GoalModeState | null", "Current goal mode; null when the session has no goal."), null),
 	},

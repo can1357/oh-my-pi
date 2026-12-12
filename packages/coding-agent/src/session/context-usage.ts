@@ -137,10 +137,46 @@ export const EMPTY_STRING_PARTS: string[] = [];
 
 const EMPTY_TOOLS: readonly ContextTool[] = [];
 
-/** A context file or skill located in a built system-prompt block. */
+/**
+ * Where a span of the system prompt came from. A block's first source covers the whole block; the
+ * innermost source containing a character labels it.
+ * - `base`: omp's bundled system prompt template. `template`: a system prompt template file.
+ *   `custom-prompt`: a custom system prompt (`--system-prompt`, SYSTEM.md). `project-context`: omp's
+ *   project template (workstation, context files, append slot). `eval-prelude`: an eval prelude's guidance.
+ * - `instruction-files`, `skills`, `rules`: one context file, skill catalog entry, or rule.
+ * - `tool-inventory`: tool descriptions inlined in the prompt. `tool-commands`: the mounted tool-command catalog.
+ * - `memory-instructions`, `auto-learn`, `mcp-tool-routes`, `mcp-instructions` (one per MCP server): generated append parts.
+ * - `append-prompt`: `--append-system-prompt` / APPEND_SYSTEM.md text; `at-import`: a file `@`-imported into it.
+ * - `memory-recall`: the memory backend's per-turn recall block. `extension`: text an extension's
+ *   `before_agent_start` handler injected. `sdk`: an SDK `systemPrompt` replacement.
+ * - `unattributed`: text no recorded source accounts for.
+ */
+export type SystemPromptSourceKind =
+	| "base"
+	| "template"
+	| "custom-prompt"
+	| "project-context"
+	| "eval-prelude"
+	| "instruction-files"
+	| "skills"
+	| "rules"
+	| "tool-inventory"
+	| "tool-commands"
+	| "memory-instructions"
+	| "auto-learn"
+	| "mcp-tool-routes"
+	| "mcp-instructions"
+	| "append-prompt"
+	| "at-import"
+	| "memory-recall"
+	| "extension"
+	| "sdk"
+	| "unattributed";
+
+/** A labelled span of a built system-prompt block. */
 export interface SystemPromptSource {
 	readonly id: string;
-	readonly kind: "instruction-files" | "skills";
+	readonly kind: SystemPromptSourceKind;
 	readonly label: string;
 	readonly path?: string;
 	/** Index of the built block holding this source. */
@@ -156,26 +192,31 @@ export interface SystemPromptSources {
 	readonly sources: readonly SystemPromptSource[];
 }
 
+/** An instruction file or skill: the sources counted in a context category of their own. */
+export type ClaimedPromptSource = SystemPromptSource & { readonly kind: "instruction-files" | "skills" };
+
 /** Attribution of built sources in an effective system prompt. */
 export interface PromptSourceClaims {
 	/** Sources of each block the effective prompt holds unchanged at its built index, in block order. */
-	readonly byBlock: ReadonlyMap<number, readonly SystemPromptSource[]>;
+	readonly byBlock: ReadonlyMap<number, readonly ClaimedPromptSource[]>;
 	/** Sources left in their block because it changed or moved after the build. */
-	readonly left: readonly SystemPromptSource[];
+	readonly left: readonly ClaimedPromptSource[];
 }
 
 /**
- * Attributes each source whose built block the effective prompt still holds unchanged at the same
- * index. The status line and the `/context` viewer both count sources through this, so they agree.
+ * Attributes each instruction file and skill whose built block the effective prompt still holds unchanged
+ * at the same index. The status line and the `/context` viewer both count sources through this, so they agree.
+ * Other kinds are not counted in a category of their own, and these two never overlap each other.
  */
 export function claimPromptSources(
 	effective: readonly (string | undefined)[],
 	metadata: SystemPromptSources | undefined,
 ): PromptSourceClaims {
-	const byBlock = new Map<number, SystemPromptSource[]>();
-	const left: SystemPromptSource[] = [];
+	const byBlock = new Map<number, ClaimedPromptSource[]>();
+	const left: ClaimedPromptSource[] = [];
 	if (!metadata) return { byBlock, left };
 	for (const source of metadata.sources) {
+		if (!isClaimedPromptSource(source)) continue;
 		if (effective[source.block] !== metadata.blocks[source.block]) {
 			left.push(source);
 			continue;
@@ -186,6 +227,10 @@ export function claimPromptSources(
 	}
 	for (const sources of byBlock.values()) sources.sort((a, b) => a.start - b.start);
 	return { byBlock, left };
+}
+
+function isClaimedPromptSource(source: SystemPromptSource): source is ClaimedPromptSource {
+	return source.kind === "instruction-files" || source.kind === "skills";
 }
 
 type ToolSchemaSource = readonly ContextTool[];

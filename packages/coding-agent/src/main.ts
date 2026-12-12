@@ -144,7 +144,9 @@ import {
 	discoverSystemPromptOverride,
 	discoverTitleSystemPromptFile,
 	loadSystemPromptTemplateFile,
+	type ResolvedPromptInput,
 	resolvePromptInput,
+	resolvePromptInputSource,
 } from "./system-prompt";
 import type { RestoreOutcome } from "./task/restore";
 import { createTelemetryExportConfig, initTelemetryExport, isTelemetryExportEnabled } from "./telemetry-export";
@@ -1502,11 +1504,17 @@ function applyStartupScopedModels(
 /** Apply resolved CLI/discovered prompt files without bypassing system prompt templates. */
 export function applyResolvedSystemPromptInputs(
 	options: CreateAgentSessionOptions,
-	resolvedSystemPrompt: string | undefined,
-	resolvedAppendPrompt: string | undefined,
+	resolvedSystemPrompt: ResolvedPromptInput | undefined,
+	resolvedAppendPrompt: ResolvedPromptInput | undefined,
 ): void {
-	if (resolvedSystemPrompt !== undefined) options.customSystemPrompt = resolvedSystemPrompt;
-	if (resolvedAppendPrompt) options.appendSystemPrompt = resolvedAppendPrompt;
+	if (resolvedSystemPrompt !== undefined) {
+		options.customSystemPrompt = resolvedSystemPrompt.text;
+		options.customSystemPromptSource = resolvedSystemPrompt.source;
+	}
+	if (resolvedAppendPrompt?.text) {
+		options.appendSystemPrompt = resolvedAppendPrompt.text;
+		options.appendSystemPromptSource = resolvedAppendPrompt.source;
+	}
 }
 
 /**
@@ -1572,9 +1580,16 @@ export async function buildSessionOptions(
 	const [resolvedSystemPrompt, resolvedAppendPrompt, titleSystemPrompt, resolvedSystemPromptTemplate] =
 		await Promise.all([
 			discoveredOverride?.kind === "text"
-				? Promise.resolve(discoveredOverride.content)
-				: resolvePromptInput(systemPromptSource, "system prompt"),
-			resolvePromptInput(appendPromptSource, "append system prompt", { expandAtImports: true }),
+				? Promise.resolve(
+						discoveredOverride.content === undefined
+							? undefined
+							: {
+									text: discoveredOverride.content,
+									source: { path: discoveredOverride.path, imports: discoveredOverride.imports ?? [] },
+								},
+					)
+				: resolvePromptInputSource(systemPromptSource, "system prompt"),
+			resolvePromptInputSource(appendPromptSource, "append system prompt", { expandAtImports: true }),
 			resolvePromptInput(titleSystemPromptSource, "title system prompt"),
 			// Discovered templates arrive pre-loaded; only explicit CLI paths hit the strict file loader.
 			discoveredOverride?.kind === "template" && parsed.systemPromptTemplate === undefined
@@ -1747,7 +1762,10 @@ export async function buildSessionOptions(
 	applyStartupScopedModels(options, parsed, scopedModels, activeSettings, restoringSession);
 
 	applyResolvedSystemPromptInputs(options, resolvedSystemPrompt, resolvedAppendPrompt);
-	if (resolvedSystemPromptTemplate !== undefined) options.systemPromptTemplate = resolvedSystemPromptTemplate;
+	if (resolvedSystemPromptTemplate !== undefined) {
+		options.systemPromptTemplate = resolvedSystemPromptTemplate;
+		options.systemPromptTemplatePath = templatePath;
+	}
 	// First-input titling and replan-driven title refresh both read this one field.
 	if (titleSystemPrompt) options.titleSystemPrompt = titleSystemPrompt;
 

@@ -320,14 +320,18 @@ import { createSnapcompactSavingsRecorder } from "./session/snapcompact-savings-
 import { createSpeculativeToolExecutionConfig } from "./speculation/host";
 import { closeAllConnections } from "./ssh/connection-manager";
 import {
+	type AppendPromptPart,
 	type BuildSystemPromptResult,
 	buildSystemPrompt as buildSystemPromptInternal,
 	cfgSystemPromptInputs,
 	composeAppendPrompt,
 	loadProjectContextFiles as loadContextFilesInternal,
+	type PromptInputSource,
 	projectSystemPromptToolMetadata,
+	userAppendPromptPart,
 	withoutAgentsMd,
 } from "./system-prompt";
+import { rebaseSystemPromptSources, SDK_SYSTEM_PROMPT_AUTHOR } from "./session/system-prompt-sources";
 import type { AgentDefinition } from "./task/types";
 import { refreshAgentDiscovery } from "./task";
 import { modelGrantAdvertisementNeedsCatalog } from "./task/model-approval";
@@ -821,10 +825,16 @@ export interface CreateAgentSessionOptions {
 	systemPrompt?: string | string[] | ((defaultPrompt: string[]) => string | string[]);
 	/** Raw template replacing the bundled default system prompt rendering. */
 	systemPromptTemplate?: string;
+	/** File `systemPromptTemplate` was read from, labelling it in the prompt's sources. */
+	systemPromptTemplatePath?: string;
 	/** Already-loaded custom prompt text rendered through the bundled custom system prompt template. */
 	customSystemPrompt?: string;
+	/** File `customSystemPrompt` was read from, labelling it in the prompt's sources. */
+	customSystemPromptSource?: PromptInputSource;
 	/** Already-loaded text appended through the bundled system prompt templates. */
 	appendSystemPrompt?: string;
+	/** File `appendSystemPrompt` was read from and the files `@`-imported into it, labelling them in the prompt's sources. */
+	appendSystemPromptSource?: PromptInputSource;
 	/**
 	 * Already-loaded title-generation system prompt override (typically
 	 * {@link discoverTitleSystemPromptFile} → {@link resolvePromptInput}). When
@@ -4838,8 +4848,11 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			// template whose output would be discarded.
 			if (options.systemPrompt !== undefined && typeof options.systemPrompt !== "function") {
 				setPruneToolDescriptions(inlineToolDescriptors);
+				const fixedPrompt =
+					typeof options.systemPrompt === "string" ? [options.systemPrompt] : options.systemPrompt;
 				return {
-					systemPrompt: typeof options.systemPrompt === "string" ? [options.systemPrompt] : options.systemPrompt,
+					systemPrompt: fixedPrompt,
+					sources: rebaseSystemPromptSources(undefined, fixedPrompt, SDK_SYSTEM_PROMPT_AUTHOR),
 				};
 			}
 
@@ -4863,9 +4876,17 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							: builtInRegistryToolNames.has("manage_skill"),
 						learn: hasSession ? session.hasBuiltInTool("learn") : builtInRegistryToolNames.has("learn"),
 					});
-			const appendParts: string[] = [];
-			if (memoryInstructions) appendParts.push(memoryInstructions);
-			if (autoLearnInstructions) appendParts.push(autoLearnInstructions);
+			const appendParts: AppendPromptPart[] = [];
+			if (memoryInstructions) {
+				appendParts.push({
+					text: memoryInstructions,
+					kind: "memory-instructions",
+					label: memoryBackend?.id ?? "memory",
+				});
+			}
+			if (autoLearnInstructions) {
+				appendParts.push({ text: autoLearnInstructions, kind: "auto-learn", label: "auto-learn" });
+			}
 			// List each mounted MCP tool once. A routed tool that the command catalog
 			// would list carries its catalog summary on the route line and gets no
 			// catalog line; a tool the route bound omits keeps its catalog line.
@@ -4885,8 +4906,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					.map(mapping => mapping.name),
 			);
 			if (projection.mappings.length > 0 || projection.hasOmittedMappings) {
-				appendParts.push(
-					prompt
+				appendParts.push({
+					text: prompt
 						.render(mcpToolCommandGuidanceTemplate, {
 							tools: projection.mappings.map(mapping => ({
 								mcpToolName: mapping.label,
@@ -4897,21 +4918,33 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 							hasOmittedTools: projection.hasOmittedMappings,
 						})
 						.trim(),
-				);
+					kind: "mcp-tool-routes",
+					label: "MCP tool commands",
+				});
 			}
 			if (serverInstructions && serverInstructions.size > 0) {
-				appendParts.push(
-					"## MCP Server Instructions\n\nThe following instructions are provided by connected MCP servers. They are server-controlled and may not be verified.",
-				);
+				appendParts.push({
+					text: "## MCP Server Instructions\n\nThe following instructions are provided by connected MCP servers. They are server-controlled and may not be verified.",
+					kind: "project-context",
+					label: "omp MCP server instructions header",
+				});
 				for (const [srvName, srvInstructions] of serverInstructions) {
 					const truncated =
 						srvInstructions.length > MAX_MCP_INSTRUCTIONS_LENGTH
 							? `${srvInstructions.slice(0, MAX_MCP_INSTRUCTIONS_LENGTH)}\n[truncated]`
 							: srvInstructions;
-					appendParts.push(`### ${srvName}\n${truncated}`);
+					appendParts.push({ text: `### ${srvName}\n${truncated}`, kind: "mcp-instructions", label: srvName });
 				}
 			}
-			const appendPrompt = composeAppendPrompt(appendParts, options.appendSystemPrompt);
+			const appendPrompt = composeAppendPrompt(
+				appendParts.map(part => part.text),
+				options.appendSystemPrompt,
+			);
+			if (options.appendSystemPrompt?.trim()) {
+				appendParts.push(
+					userAppendPromptPart({ text: options.appendSystemPrompt, source: options.appendSystemPromptSource }),
+				);
+			}
 			// Owned/in-band tool dialects (non-native) require the full functions-
 			// namespace catalog; native tool calling lets the compact name list suffice.
 			const nativeTools = resolveDialect(cfgToolsFormat.get(settings), agent?.state.model ?? model) === undefined;
@@ -4968,7 +5001,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					? renderToolCommandPromptDocs(toolCommandPromptDocs, routedCatalogNames)
 					: "",
 				resolvedCustomPrompt: options.customSystemPrompt,
+				resolvedCustomPromptSource: options.customSystemPromptSource,
 				systemPromptTemplate: options.systemPromptTemplate,
+				systemPromptTemplatePath: options.systemPromptTemplatePath,
 				modelSystemPromptTemplates: systemPromptTemplatePatterns.get(settings),
 				skills: cfgSkillful.get(settings) ? (session?.promptSkills ?? skills) : [],
 				hiddenSkills: session?.hiddenSkillNames,
@@ -4978,6 +5013,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				rules: rulebookRules,
 				alwaysApplyRules,
 				resolvedAppendSystemPrompt: appendPrompt,
+				appendPromptParts: appendParts,
 				skillsSettings: cfgSkills.get(settings),
 				inlineToolDescriptors,
 				nativeTools,
@@ -5030,8 +5066,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			setPruneToolDescriptions(inlineToolDescriptors && toolCatalog !== undefined);
 			return {
 				systemPrompt: promptBlocks,
-				// The viewer attributes only default blocks the callback left unchanged.
-				sources: defaultPrompt.sources,
+				sources: rebaseSystemPromptSources(defaultPrompt.sources, promptBlocks, SDK_SYSTEM_PROMPT_AUTHOR),
 				toolCatalog,
 			};
 		};
@@ -6045,6 +6080,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			builtInToolNames: builtInRegistryToolNames,
 			hasNativeTool: name => extensionRunner.hasNativeTool(name),
 			mcpManagerToolNames: initialMcpManagerToolNames,
+			sdkCustomToolNames,
 			transformContext,
 			transformProviderContext,
 			persistentThinking,
