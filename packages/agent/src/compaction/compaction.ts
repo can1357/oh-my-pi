@@ -27,6 +27,7 @@ import {
 	withAuth,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { planTurn, replayPrompt } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
 import type { OpenAICodexCompactionBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import type { InputItem as CodexInputItem } from "@oh-my-pi/pi-ai/providers/openai-codex/request-transformer";
@@ -931,6 +932,40 @@ function clampConversationToBudget(text: string, budgetTokens: number, tokens: n
 	return `${text.slice(0, keep)}\n\n[... ${text.length - keep} more characters truncated]`;
 }
 
+// A single user text block leaves 5 kB for framing under replayPrompt's 150 kB ceiling.
+const ACP_SUMMARY_BYTES = 145_000;
+const MIN_ACP_HISTORY_BYTES = 1024;
+const CONVERSATION_OPEN = "<conversation>\n";
+const CONVERSATION_CLOSE = "\n</conversation>\n\n";
+
+function clampReplayText(text: string, bytes: number): string {
+	if (Buffer.byteLength(text) <= bytes) return text;
+	const marker = "\n\n[... truncated]";
+	if (bytes < marker.length) throw new Error("Not enough room for Antigravity CLI summary input");
+	const { read } = new TextEncoder().encodeInto(text, new Uint8Array(bytes - marker.length));
+	return text.slice(0, read) + marker;
+}
+
+/** Size the rendered frame before packing messages, including the escaped answer from the last window. */
+function summaryFrame(instructions: string, previous: string | undefined, bounded: boolean) {
+	let summary = previous && escapeSummaryBoundaryTags(previous);
+	const before = CONVERSATION_CLOSE + (summary ? "<previous-summary>\n" : "");
+	const after = (summary ? "\n</previous-summary>\n\n" : "") + instructions;
+	let bytes = Infinity;
+	if (bounded) {
+		bytes = ACP_SUMMARY_BYTES - Buffer.byteLength(CONVERSATION_OPEN + before + after);
+		// Preserve the instructions and reserve space for new input even with a very large prior summary.
+		if (bytes < MIN_ACP_HISTORY_BYTES) {
+			throw new Error("Shorten the compaction instructions to leave room for Antigravity CLI history");
+		}
+		if (summary) {
+			summary = clampReplayText(summary, bytes - MIN_ACP_HISTORY_BYTES);
+			bytes -= Buffer.byteLength(summary);
+		}
+	}
+	return { summary, suffix: before + (summary ?? "") + after, bytes };
+}
+
 export async function generateSummary(
 	currentMessages: AgentMessage[],
 	model: Model,
@@ -946,6 +981,32 @@ export async function generateSummary(
 	// Serialize conversation to text so model doesn't try to continue it
 	// Convert to LLM messages first (handles custom app messages when caller provides a transformer).
 	const llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(currentMessages);
+	return summarizeWindows(
+		llmMessages,
+		model,
+		maxTokens,
+		signal,
+		previousSummary,
+		model.api === "antigravity-acp" && !options?.remoteEndpoint,
+		updating => {
+			let base = options?.promptOverride || (updating ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT);
+			if (customInstructions) base += `\n\nAdditional focus: ${customInstructions}`;
+			return formatAdditionalContext(options?.extraContext) + base;
+		},
+		promptText => summarizeConversationWindow(promptText, model, maxTokens, apiKey, signal, options),
+	);
+}
+
+async function summarizeWindows(
+	llmMessages: Message[],
+	model: Model,
+	maxTokens: number,
+	signal: AbortSignal | undefined,
+	previousSummary: string | undefined,
+	bounded: boolean,
+	instructions: (updating: boolean) => string,
+	complete: (promptText: string) => Promise<string>,
+): Promise<string> {
 	const dialect = preferredDialect(model.id);
 	const dropThinking = resolveCatalogPolicy(model).classifierCotExtraction === true;
 	const tokenizer = new Tokenizer(model);
@@ -954,21 +1015,29 @@ export async function generateSummary(
 	const catalogBudget = summaryInputBudgetTokens(model, maxTokens);
 	let inputBudget = catalogBudget;
 	let messageTokens: number[] | undefined;
+	// A UTF-8 byte is also a conservative token upper bound. On ACP this avoids
+	// tokenizing each message just to fit a much smaller transport window.
+	function checkBudget(text: string, budget: number) {
+		if (!bounded) return tokenizer.checkTokenBudget(text, budget);
+		const tokens = Buffer.byteLength(text);
+		return { fits: tokens <= budget, tokens, exact: false };
+	}
 	function nextWindow(budgetTokens: number) {
 		// Most histories fit without a per-message sizing pass.
 		if (start === 0 && inputBudget === catalogBudget) {
 			const text = serializeConversationForSummary(llmMessages, dialect, dropThinking);
-			const budget = tokenizer.checkTokenBudget(text, budgetTokens);
+			const budget = checkBudget(text, budgetTokens);
 			if (budget.fits || llmMessages.length <= 1) return { text, budget, end: llmMessages.length };
 		}
 		messageTokens ??= [];
 		let tokens = 0;
 		let end = start;
 		while (end < llmMessages.length) {
-			const count = (messageTokens[end] ??= tokenizer.countTokens(
-				serializeConversationForSummary([llmMessages[end]], dialect, dropThinking),
-				"strict",
-			));
+			let count = messageTokens[end];
+			if (count === undefined) {
+				const text = serializeConversationForSummary([llmMessages[end]], dialect, dropThinking);
+				count = messageTokens[end] = bounded ? Buffer.byteLength(text) : tokenizer.countTokens(text, "strict");
+			}
 			if (end > start && tokens + count > budgetTokens) break;
 			tokens += count;
 			end++;
@@ -977,7 +1046,7 @@ export async function generateSummary(
 		// its parts. Split at a message boundary rather than discard its tail.
 		for (;;) {
 			const text = serializeConversationForSummary(llmMessages.slice(start, end), dialect, dropThinking);
-			const budget = tokenizer.checkTokenBudget(text, budgetTokens);
+			const budget = checkBudget(text, budgetTokens);
 			if (budget.fits || end <= start + 1) return { text, budget, end };
 			end--;
 		}
@@ -987,21 +1056,18 @@ export async function generateSummary(
 		if (signal?.aborted) throw new AIError.AbortError("Summarization aborted", { cause: signal.reason });
 		// The previous call's actual output is input to this one. Pack only
 		// this window, not the remaining windows against a hypothetical cap.
-		const escapedSummary = carriedSummary && escapeSummaryBoundaryTags(carriedSummary);
-		const carriedTokens = escapedSummary ? tokenizer.countTokens(escapedSummary, "strict") : 0;
+		const frame = summaryFrame(instructions(!!carriedSummary), carriedSummary, bounded);
+		const carriedTokens = frame.summary ? tokenizer.countTokens(frame.summary, "strict") : 0;
 		const budgetTokens = Math.max(1, inputBudget - carriedTokens);
-		const { text, budget, end } = nextWindow(budgetTokens);
+		const windowBudget = Math.min(frame.bytes, budgetTokens);
+		const { text, budget, end } = nextWindow(windowBudget);
+		const conversation = budget.fits
+			? text
+			: bounded
+				? clampReplayText(text, windowBudget)
+				: clampConversationToBudget(text, budgetTokens, budget.tokens);
 		try {
-			carriedSummary = await summarizeConversationWindow(
-				budget.fits ? text : clampConversationToBudget(text, budgetTokens, budget.tokens),
-				escapedSummary,
-				model,
-				maxTokens,
-				apiKey,
-				signal,
-				customInstructions,
-				options,
-			);
+			carriedSummary = await complete(CONVERSATION_OPEN + conversation + frame.suffix);
 		} catch (error) {
 			// The catalog window can overstate what the provider actually accepts:
 			// `claude-sonnet-4-5` advertises 1M but is beta-gated to 200k on OAuth
@@ -1013,7 +1079,9 @@ export async function generateSummary(
 			// cap must not spend a call per level of an imaginary ladder. The cheap
 			// fit path never counted this window, so pay for the exact size here —
 			// one tokenization is nothing against the provider round trip already lost.
-			const sentTokens = budget.exact ? budget.tokens : tokenizer.countTokens(text, "strict");
+			const sentTokens = budget.exact
+				? budget.tokens
+				: tokenizer.countTokens(bounded ? conversation : text, "strict");
 			const sent = Math.min(budgetTokens, sentTokens);
 			if (
 				!AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow) ||
@@ -1093,32 +1161,13 @@ function completeSummaryPrompt(
 
 /** One summarization call over a single conversation window. */
 async function summarizeConversationWindow(
-	conversationText: string,
-	escapedPreviousSummary: string | undefined,
+	promptText: string,
 	model: Model,
 	maxTokens: number,
 	apiKey: ApiKey,
 	signal: AbortSignal | undefined,
-	customInstructions: string | undefined,
 	options: SummaryOptions | undefined,
 ): Promise<string> {
-	// Use update prompt if we have a previous summary, otherwise initial prompt
-	let basePrompt = escapedPreviousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
-	if (options?.promptOverride) {
-		basePrompt = options.promptOverride;
-	}
-	if (customInstructions) {
-		basePrompt = `${basePrompt}\n\nAdditional focus: ${customInstructions}`;
-	}
-
-	// Build the prompt with conversation wrapped in tags
-	let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
-	if (escapedPreviousSummary) {
-		promptText += `<previous-summary>\n${escapedPreviousSummary}\n</previous-summary>\n\n`;
-	}
-	promptText += formatAdditionalContext(options?.extraContext);
-	promptText += basePrompt;
-
 	if (options?.remoteEndpoint) {
 		return requestRemoteSummary(options.remoteEndpoint, promptText, model, maxTokens, apiKey, signal, options);
 	}
@@ -1205,6 +1254,18 @@ export interface HandoffFromContextOptions {
 	thinkingLevel?: ThinkingLevel;
 }
 
+/** Only the provider encoder knows the framing cost of a handoff's replayable tail. */
+function handoffReplayTooLarge(messages: Message[]): boolean {
+	const plan = planTurn(messages, undefined);
+	try {
+		replayPrompt(plan.kind === "restore" ? plan.replay : messages);
+		return false;
+	} catch (error) {
+		if (error instanceof Error && error.message.startsWith("Antigravity CLI conversation replay is ")) return true;
+		throw error;
+	}
+}
+
 /**
  * Run the handoff oneshot against a fully-built provider {@link Context}.
  *
@@ -1223,6 +1284,25 @@ export async function generateHandoffFromContext(
 	model: Model,
 	options: HandoffFromContextOptions,
 ): Promise<string> {
+	if (model.api === "antigravity-acp" && handoffReplayTooLarge(context.messages)) {
+		const last = context.messages.at(-1);
+		if (last?.role !== "user") throw new Error("Missing handoff instructions");
+		const instructions = typeof last.content === "string" ? last.content : joinTextContent(last.content);
+		return summarizeWindows(
+			context.messages.slice(0, -1),
+			model,
+			MAX_SUMMARY_TOKENS,
+			options.streamOptions.signal,
+			undefined,
+			true,
+			() => instructions,
+			content => completeHandoff({ ...context, messages: [{ ...last, content }] }, model, options),
+		);
+	}
+	return completeHandoff(context, model, options);
+}
+
+async function completeHandoff(context: Context, model: Model, options: HandoffFromContextOptions): Promise<string> {
 	const overrun = countContextOverrun(context, model, new Tokenizer(model));
 	if (overrun !== undefined) {
 		throw new Error(
@@ -1324,15 +1404,15 @@ async function generateShortSummary(
 		resolveCatalogPolicy(model).classifierCotExtraction === true,
 	);
 
-	let promptText = `<conversation>\n${conversationText}\n</conversation>\n\n`;
-	if (historySummary) {
-		promptText += `<previous-summary>\n${escapeSummaryBoundaryTags(historySummary)}\n</previous-summary>\n\n`;
-	}
-	promptText += formatAdditionalContext(options?.extraContext);
-	promptText += SHORT_SUMMARY_PROMPT;
-
 	let outcome: ShortSummaryOutcome;
 	try {
+		const frame = summaryFrame(
+			formatAdditionalContext(options?.extraContext) + SHORT_SUMMARY_PROMPT,
+			historySummary,
+			model.api === "antigravity-acp" && !options?.remoteEndpoint,
+		);
+		const text = frame.bytes === Infinity ? conversationText : clampReplayText(conversationText, frame.bytes);
+		const promptText = CONVERSATION_OPEN + text + frame.suffix;
 		if (options?.remoteEndpoint) {
 			const text = await requestRemoteSummary(
 				options.remoteEndpoint,
@@ -2628,12 +2708,42 @@ async function generateTurnPrefixSummary(
 	const maxTokens = Math.min(Math.floor(0.5 * reserveTokens), MAX_SUMMARY_TOKENS); // Smaller budget for turn prefix
 
 	const llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(messages);
+	const instructions = formatAdditionalContext(options?.extraContext) + TURN_PREFIX_SUMMARIZATION_PROMPT;
+	if (model.api === "antigravity-acp") {
+		return summarizeWindows(
+			llmMessages,
+			model,
+			maxTokens,
+			signal,
+			undefined,
+			true,
+			() => instructions,
+			text => completeTurnPrefix(text, model, maxTokens, apiKey, signal, options),
+		);
+	}
 	const conversationText = serializeConversationForSummary(
 		llmMessages,
 		preferredDialect(model.id),
 		resolveCatalogPolicy(model).classifierCotExtraction === true,
 	);
-	const promptText = `<conversation>\n${conversationText}\n</conversation>\n\n${formatAdditionalContext(options?.extraContext)}${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
+	return completeTurnPrefix(
+		CONVERSATION_OPEN + conversationText + CONVERSATION_CLOSE + instructions,
+		model,
+		maxTokens,
+		apiKey,
+		signal,
+		options,
+	);
+}
+
+async function completeTurnPrefix(
+	promptText: string,
+	model: Model,
+	maxTokens: number,
+	apiKey: ApiKey,
+	signal: AbortSignal | undefined,
+	options: SummaryOptions | undefined,
+): Promise<string> {
 	const response = await completeSummaryPrompt(
 		promptText,
 		model,

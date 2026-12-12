@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Fixed long conversations failing to compact with Antigravity CLI when a summary or handoff exceeded the replay limit ([#PRNUM](https://github.com/can1357/oh-my-pi/pull/PRNUM) by [@itskaism](https://github.com/itskaism)).
 - Shake no longer rewrites tool-call arguments with placeholders or compacted excerpts, which models copied into new calls; an oversized call input is reclaimed by collapsing its whole exchange into an emptied call plus a note in its result.
 
 ## [19.5.1] - 2026-12-11
