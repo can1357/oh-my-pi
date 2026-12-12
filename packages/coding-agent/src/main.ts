@@ -272,12 +272,12 @@ export function writeStartupNotice(parsedArgs: Pick<Args, "mode" | "outputSchema
 }
 
 function startupNoticeStream(parsedArgs: Pick<Args, "mode" | "outputSchema">): NodeJS.WriteStream {
-	const structuredStdout =
-		parsedArgs.mode === "json" ||
-		parsedArgs.mode === "acp" ||
-		isRpcMode(parsedArgs.mode) ||
-		parsedArgs.outputSchema !== undefined;
-	return structuredStdout ? process.stderr : process.stdout;
+	return parsedArgs.mode === "acp" || isRpcMode(parsedArgs.mode) ? process.stderr : commandOutputStream(parsedArgs);
+}
+
+/** Where a command's own result (`--version`, `--export`) goes: stdout, unless it carries `--mode json` or a schema result. */
+function commandOutputStream(parsedArgs: Pick<Args, "mode" | "outputSchema">): NodeJS.WriteStream {
+	return parsedArgs.mode === "json" || parsedArgs.outputSchema !== undefined ? process.stderr : process.stdout;
 }
 
 /** An RPC startup failing closed on a saved model exits before `ready`: deliver the reason as a stdout `notice`. */
@@ -1899,7 +1899,7 @@ export async function runRootCommand(
 		const notifs: (InteractiveModeNotify | null)[] = [];
 
 		if (parsedArgs.version) {
-			writeStartupNotice(parsedArgs, `${VERSION}\n`);
+			commandOutputStream(parsedArgs).write(`${VERSION}\n`);
 			process.exit(0);
 		}
 
@@ -1913,7 +1913,7 @@ export async function runRootCommand(
 			} catch (error: unknown) {
 				exitWithError(`Error: ${error instanceof Error ? error.message : "Failed to export session"}`);
 			}
-			writeStartupNotice(parsedArgs, `Exported to: ${result}\n`);
+			commandOutputStream(parsedArgs).write(`Exported to: ${result}\n`);
 			process.exit(0);
 		}
 

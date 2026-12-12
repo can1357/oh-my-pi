@@ -14,6 +14,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as pluginHelpers from "@oh-my-pi/pi-coding-agent/discovery/helpers";
 import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/omp-extension-roots";
 import { createSessionManager, runRootCommand, SessionResolutionError } from "@oh-my-pi/pi-coding-agent/main";
+import * as rpcInputModule from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-input";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type { SessionContinuation, SessionInfo } from "@oh-my-pi/pi-coding-agent/session/session-listing";
 import * as sessionListingModule from "@oh-my-pi/pi-coding-agent/session/session-listing";
@@ -29,7 +30,10 @@ import {
 } from "@oh-my-pi/pi-utils";
 
 const SESSION_ID = "019e84ed-b4cc-7000-9c87-5afe6df992c1";
-const savedEnv = ["PI_CODING_AGENT_DIR", "PI_PROFILE", "OMP_PROFILE"].map(key => [key, process.env[key]] as const);
+// `runRootCommand` sets PI_NO_TITLE for protocol modes.
+const savedEnv = ["PI_CODING_AGENT_DIR", "PI_PROFILE", "OMP_PROFILE", "PI_NO_TITLE"].map(
+	key => [key, process.env[key]] as const,
+);
 const stubSettings = { get: () => undefined } as unknown as Settings;
 const tempRoots: string[] = [];
 const samePath = (a: string, b: string) => normalizePathForComparison(a) === normalizePathForComparison(b);
@@ -229,6 +233,8 @@ describe("runRootCommand — cross-project --resume", () => {
 		"stays in an explicit --cwd when access to the recorded directory returns before %s",
 		async (_name, denials, openedInRecorded, modeArgs) => {
 			vi.spyOn(pluginHelpers, "preloadPluginRoots").mockResolvedValue(undefined);
+			// RPC startup claims the process's one stdin stream, which a test process can do only once.
+			vi.spyOn(rpcInputModule, "claimRpcInput").mockImplementation(() => new ReadableStream<Uint8Array>());
 			const streams = [vi.spyOn(process.stdout, "write"), vi.spyOn(process.stderr, "write")];
 			const denied = denyProbe("access", target => path.basename(target) === "resumed", denials);
 			const { parsed, managerCwd } = await resume(isolatedSettings(), [...modeArgs, "--cwd", launchProject]);
@@ -405,7 +411,7 @@ describe("createSessionManager — --resume beside an explicit --cwd", () => {
 		},
 	);
 
-	it("resumes --restore in place beside a --cwd that is not the recorded directory", async () => {
+	it("opens --restore beside a --cwd that is not the recorded directory", async () => {
 		const session = await mockGlobalMatch(recordedProject);
 		const result = await createSessionManager(
 			{ ...buildArgs("019e84ed", undefined, otherProject), restore: true },
