@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Fixed Windows `setValue` writing a WinForms or classic Win32 text field or combo box whose top-level window is disabled (a form behind its modal dialog, for instance): the app's handler ran and the call returned success. It now throws `InputFailed` with nothing written.
+- Fixed Windows `setValue` writing a WinForms or classic Win32 text field or combo box whose top-level window is disabled (a form behind its modal dialog, for instance): the app's handler ran and the call returned success. It now throws `InputFailed` with nothing written ([#22660](https://github.com/can1357/oh-my-pi/pull/22660) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.5.1] - 2026-12-11
 
