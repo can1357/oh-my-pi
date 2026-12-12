@@ -13,7 +13,7 @@ import { getDiagnosticsForFile } from "../../src/lsp/diagnostics";
 import { getDiagnosticsLedger } from "../../src/lsp/diagnostics-ledger";
 import { LspSession } from "../../src/lsp/session";
 import { LspTool } from "../../src/lsp/tool";
-import type { Diagnostic, LinterClient, ServerConfig } from "../../src/lsp/types";
+import type { Diagnostic, DiagnosticSeverity, LinterClient, ServerConfig } from "../../src/lsp/types";
 import type { DeferredDiagnosticsEntry, ToolSession } from "../../src/tools";
 import { type FileDiagnosticsResult, FileFormatResult } from "../../src/tools/details/lsp";
 import { formatOutputNotice } from "../../src/tools/output-meta-format";
@@ -48,7 +48,8 @@ function server(lint: LinterClient["lint"]): ServerConfig {
 	};
 }
 
-function sessionFixture() {
+/** A tool session; `mutationVersions` adds the SDK's per-path mutation counter. */
+function sessionFixture({ mutationVersions = false } = {}) {
 	const queued: DeferredDiagnosticsEntry[] = [];
 	const changes: Array<() => void> = [];
 	const disposers: Array<() => void> = [];
@@ -70,6 +71,15 @@ function sessionFixture() {
 			disposers.push(callback);
 		},
 	};
+	if (mutationVersions) {
+		const versions = new Map<string, number>();
+		session.bumpFileMutationVersion = file => {
+			const version = (versions.get(file) ?? 0) + 1;
+			versions.set(file, version);
+			return version;
+		};
+		session.getFileMutationVersion = file => versions.get(file) ?? 0;
+	}
 	return { session, queued, changes, disposers };
 }
 
@@ -77,6 +87,23 @@ function selectServers(servers: Array<[string, ServerConfig]>): void {
 	vi.spyOn(lspConfig, "getConfig").mockReturnValue({ servers: Object.fromEntries(servers) });
 	vi.spyOn(lspConfig, "getServersForFile").mockReturnValue(servers);
 	vi.spyOn(lspClient, "notifyWorkspaceWatchedFiles").mockResolvedValue();
+}
+
+const BIOME_KILLED = { incomplete: [{ server: "biome", reason: "killed" }] };
+
+/** A report whose messages name the server that reported each one. */
+function attributed(
+	reports: Array<[message: string, server: string]>,
+	status: Pick<FileDiagnosticsResult, "incomplete" | "unreported"> = {},
+): FileDiagnosticsResult {
+	const messages = reports.map(([message]) => message);
+	return {
+		messages,
+		messageServers: reports.map(([, server]) => server),
+		summary: `${messages.length} diagnostic(s)`,
+		errored: messages.some(message => message.includes("[error]")),
+		...status,
+	};
 }
 
 describe("incomplete diagnostic outcomes", () => {
@@ -277,9 +304,9 @@ describe("incomplete diagnostic outcomes", () => {
 		vi.spyOn(biomeProcess, "runBiome").mockImplementation(async (_args, _cwd, _command, signal) => {
 			if (!signal) throw new Error("Owned Biome scan requires a cancellation signal");
 			started.resolve();
-			await new Promise((_, reject) =>
-				signal.addEventListener("abort", () => reject(signal.reason), { once: true }),
-			);
+			const aborted = Promise.withResolvers<never>();
+			signal.addEventListener("abort", () => aborted.reject(signal.reason), { once: true });
+			await aborted.promise;
 			throw new Error("unreachable");
 		});
 		const owner = new LspSession();
@@ -421,26 +448,73 @@ describe("shared diagnostic ownership and freshness", () => {
 		},
 	);
 
-	test("incomplete attempts cannot clear old findings or lose their reason during deduplication", () => {
-		const { session } = sessionFixture();
-		const ledger = getDiagnosticsLedger(session);
+	test("a completed server's reintroduced finding is reported while another server stays incomplete", () => {
+		const ledger = getDiagnosticsLedger(sessionFixture().session);
+		const existing = "a.ts:1:1 [error] existing";
+		ledger.reduce("a.ts", attributed([[existing, "typescript"]]));
+		// typescript's report arrived without the finding; only biome left the file unverified.
+		ledger.reduce("a.ts", attributed([], BIOME_KILLED));
+		const reduced = ledger.reduce("a.ts", attributed([[existing, "typescript"]], BIOME_KILLED));
+		expect(reduced.messages).toEqual([existing]);
+		expect(reduced.errored).toBe(true);
+	});
+
+	test("an incomplete server's earlier finding stays known, with its reason shown, until that server completes", () => {
+		const ledger = getDiagnosticsLedger(sessionFixture().session);
+		const existing = "a.ts:1:1 [error] existing";
+		const unused = "a.ts:3:7 [warning] [biome] This variable is unused. (lint/correctness/noUnusedVariables)";
+		const both = attributed([
+			[existing, "typescript"],
+			[unused, "biome"],
+		]);
+		ledger.reduce("a.ts", both);
+		const incomplete = ledger.reduce("a.ts", attributed([[existing, "typescript"]], BIOME_KILLED));
+		expect(incomplete.messages).toEqual([]);
+		expect(incomplete.summary).toContain("biome: killed");
+		// biome's finding was never shown to have disappeared, so it is not new.
+		expect(ledger.reduce("a.ts", both).messages).toEqual([]);
+		// A complete biome report without the finding clears it.
+		ledger.reduce("a.ts", attributed([[existing, "typescript"]]));
+		const reintroduced = ledger.reduce("a.ts", both);
+		expect(reintroduced.messages).toEqual([unused]);
+		expect(reintroduced.messageServers).toEqual(["biome"]);
+	});
+
+	test("a finding of unknown server stays known while any server is unverified", () => {
+		const ledger = getDiagnosticsLedger(sessionFixture().session);
 		const report: FileDiagnosticsResult = {
 			messages: ["a.ts:1:1 [error] existing"],
 			summary: "1 error(s)",
 			errored: true,
 		};
 		ledger.reduce("a.ts", report);
-		ledger.reduce("a.ts", {
-			messages: [],
-			summary: "incomplete",
-			errored: false,
-			incomplete: [{ server: "biome", reason: "killed" }],
+		ledger.reduce("a.ts", attributed([], BIOME_KILLED));
+		expect(ledger.reduce("a.ts", report).messages).toEqual([]);
+	});
+
+	test("names each message's server through deduplication, sorting and the message limit", async () => {
+		const at = (message: string, line: number, severity: DiagnosticSeverity): Diagnostic => ({
+			message,
+			severity,
+			range: { start: { line, character: 0 }, end: { line, character: 1 } },
 		});
-		const reduced = ledger.reduce("a.ts", { ...report, incomplete: [{ server: "biome", reason: "killed" }] });
-		expect(reduced.messages).toEqual([]);
-		expect(reduced.summary).toContain("biome: killed");
-		ledger.reduce("a.ts", { messages: [], summary: "OK", errored: false });
-		expect(ledger.reduce("a.ts", report).messages).toEqual(report.messages);
+		const hints = Array.from({ length: 60 }, (_, index) => at(`hint ${index}`, 20 + index, 4));
+		const result = await getDiagnosticsForFile(path.join(cwd, "a.ts"), cwd, [
+			["first", server(async () => [at("shared", 4, 2), at("first only", 9, 1)])],
+			["second", server(async () => [at("shared", 4, 2), at("second only", 1, 1), ...hints])],
+		]);
+		expect(result?.messages.slice(0, 3)).toEqual([
+			"a.ts:2:1 [error] second only",
+			"a.ts:10:1 [error] first only",
+			"a.ts:5:1 [warning] shared",
+		]);
+		expect(result?.messages).toHaveLength(50);
+		expect(result?.messageServers).toEqual([
+			"second",
+			"first",
+			"first",
+			...Array.from({ length: 47 }, () => "second"),
+		]);
 	});
 
 	test.each(["pending", "queued"] as const)(
@@ -476,6 +550,44 @@ describe("shared diagnostic ownership and freshness", () => {
 				automatic.onDeferredDiagnostics(oldReport);
 				expect(queued).toHaveLength(0);
 			} else expect(queued[0]?.isStale()).toBe(true);
+		},
+	);
+
+	test.each(["before", "during"] as const)(
+		"an explicit refresh supersedes automatic work registered before it began, not during it (%s)",
+		async registered => {
+			const target = path.join(cwd, "concurrent.ts");
+			await Bun.write(target, "export const value = 1;\n");
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<Diagnostic[]>();
+			selectServers([
+				[
+					"test",
+					server(() => {
+						entered.resolve();
+						return release.promise;
+					}),
+				],
+			]);
+			const { session, queued } = sessionFixture({ mutationVersions: true });
+			const earlier = registered === "before" ? new DeferredDiagnostics(session).begin(target) : undefined;
+			const explicit = new LspTool(session).execute("explicit-refresh", { action: "diagnostics", file: target });
+			await entered.promise;
+			// "during": a mutation outside the tool batch registers while the explicit request waits.
+			const automatic = earlier ?? new DeferredDiagnostics(session).begin(target);
+			release.resolve([]);
+			expect((await explicit).details?.success).toBe(true);
+			automatic.onDeferredDiagnostics({
+				messages: ["concurrent.ts:1:1 [error] finding the explicit request never saw"],
+				summary: "1 error(s)",
+				errored: true,
+			});
+			if (registered === "before") {
+				expect(queued).toHaveLength(0);
+			} else {
+				expect(queued).toHaveLength(1);
+				expect(queued[0]?.isStale()).toBe(false);
+			}
 		},
 	);
 

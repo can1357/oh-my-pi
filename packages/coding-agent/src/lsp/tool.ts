@@ -48,7 +48,7 @@ import {
 import { clearLinterClientCache, runLinterRequest } from "./clients";
 import { locationsNotMentioning, missingOccurrencesNote } from "./completeness";
 import { configCache, describeMissingServers, getConfig, getServersForFile } from "./config";
-import { invalidateDeferredDiagnostics } from "./deferred-diagnostics";
+import { deferredDiagnosticsVersion, invalidateDeferredDiagnostics } from "./deferred-diagnostics";
 import {
 	formatLocationWithContext,
 	hasRustWorkspaceAncestor,
@@ -604,6 +604,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				const unreportedServers: string[] = [];
 				// Servers still importing/indexing the project when they answered, with their progress.
 				const indexingServers = new Map<string, string>();
+				// Automatic work registered after this point may report newer state than this refresh sees.
+				const startVersion = deferredDiagnosticsVersion(this.session, resolved);
 
 				// Query all applicable servers for this file
 				for (const [serverName, serverConfig] of servers) {
@@ -709,7 +711,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 					}
 				}
 				// A failed/cancelled explicit consumer must not invalidate an automatic
-				// consumer still awaiting their coalesced scan.
+				// consumer still awaiting their coalesced scan, nor may a refresh invalidate
+				// automatic work registered after it began.
 				if (
 					succeededServers > 0 &&
 					failedServers.length === 0 &&
@@ -717,7 +720,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 					indexingServers.size === 0 &&
 					!signal?.aborted
 				) {
-					invalidateDeferredDiagnostics(this.session, resolved);
+					invalidateDeferredDiagnostics(this.session, resolved, startVersion);
 				}
 
 				const uniqueDiagnostics = uniqueSortedDiagnostics(allDiagnostics);

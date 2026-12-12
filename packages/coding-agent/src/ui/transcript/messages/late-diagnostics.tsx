@@ -13,6 +13,7 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import type { LateDiagnosticsFile } from "../../../session/transcript/late-diagnostics-message";
 import { hasUnverifiedDiagnostics, type IncompleteDiagnostics } from "../../../tools/details/lsp";
+import { shortenEmbeddedPaths } from "../../../utils/render-utils";
 import type { FileDiagnostics } from "../../tools/file-common";
 import { cleanText } from "../../tools/agent-common";
 import { cardExpansion } from "../expansion";
@@ -54,7 +55,7 @@ export function LateDiagnostics(props: {
 		{ t: `${icon} `, s: errored ? "error" : "warning" },
 		{ t: "Late diagnostics", s: "toolTitle" },
 	];
-	if (report?.summary) head.push({ t: ` (${cleanText(report.summary)})`, s: "dim" });
+	if (report?.summary) head.push({ t: ` (${shortenEmbeddedPaths(cleanText(report.summary))})`, s: "dim" });
 	return (
 		<card
 			role="omp.diagnostics.late"

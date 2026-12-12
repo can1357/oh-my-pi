@@ -264,6 +264,8 @@ function mergeDiagnosticsWithWarnings(
 	return {
 		...diagnostics,
 		messages: [...warningMessages, ...diagnostics.messages],
+		// The warnings have no reporting server: drop the per-message servers, which would no longer line up.
+		messageServers: undefined,
 		summary: `${diagnostics.summary}; Patch warnings: ${warnings.length}`,
 	};
 }

@@ -120,8 +120,12 @@ export function scheduleBiomeScan(
 	if (stopping || cleanupFailure) {
 		return Promise.reject(new Error(cleanupFailure ?? "Biome diagnostics cancelled: shutting down"));
 	}
+	// A changed target state supersedes requests for the target's older states,
+	// regardless of which client or mutation tool requested them. A request for
+	// the same state under another identity (project, executable or arguments)
+	// queues behind them instead.
 	for (const scan of [...queue, ...(active ? [active] : [])]) {
-		if (scan.target !== target || (scan.state === state && scan.identity === identity)) continue;
+		if (scan.target !== target || scan.state === state) continue;
 		for (const consumer of scan.consumers) {
 			cancel(scan, consumer, new Error("Biome diagnostics cancelled: superseded by a newer target state"));
 		}

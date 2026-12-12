@@ -4,6 +4,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
 import { createLspWritethrough } from "@oh-my-pi/pi-coding-agent/lsp";
 import * as lspClient from "@oh-my-pi/pi-coding-agent/lsp/client";
+import { BiomeClient } from "@oh-my-pi/pi-coding-agent/lsp/clients/biome-client";
 import * as lspConfig from "@oh-my-pi/pi-coding-agent/lsp/config";
 import {
 	formatContent,
@@ -374,6 +375,42 @@ describe("LSP diagnostics freshness", () => {
 		const result = await writethroughOf(true, true)(file("formatted.ts"), UNFORMATTED);
 		expect(result?.diagnostics?.formatter).toBe(FileFormatResult.FORMATTED);
 		expect(result?.diagnostics?.summary).not.toBe("OK");
+	});
+
+	it("formats with the LSP server when the only custom formatter is an unresolved, target-discovered Biome", async () => {
+		const filePath = file("formatted.ts");
+		await Bun.write(file("biome.json"), "{}\n");
+		installVirtualTime();
+		const client = createClient(cwd, TEST_SERVER);
+		client.serverCapabilities = { documentFormattingProvider: true };
+		// The definition `getServersForFile` adds for an ancestor biome.json: no resolved executable.
+		const biome: ServerConfig = {
+			command: "omp-test-unresolvable-biome",
+			fileTypes: ["ts"],
+			rootMarkers: ["biome.json"],
+			createClient: BiomeClient.create,
+		};
+		mockServers([
+			["test-lsp", TEST_SERVER],
+			["biome", biome],
+		]);
+		vi.spyOn(lspClient, "getOrCreateClient").mockResolvedValue(client);
+		vi.spyOn(lspClient, "syncContent").mockImplementation(async (mockClient, target) =>
+			openFile(mockClient, fileToUri(target)),
+		);
+		vi.spyOn(lspClient, "notifySaved").mockImplementation(async (mockClient, target) =>
+			publishDiagnostics(mockClient, fileToUri(target), [], 1),
+		);
+		vi.spyOn(lspClient, "sendRequest").mockResolvedValue([
+			{ range: { start: { line: 0, character: 0 }, end: { line: 1, character: 0 } }, newText: FORMATTED },
+		]);
+		const result = await writethroughOf(true, true)(filePath, UNFORMATTED);
+		expect(result?.diagnostics?.formatter).toBe(FileFormatResult.FORMATTED);
+		expect(await Bun.file(filePath).text()).toBe(FORMATTED);
+		// Diagnostics still select the unresolved Biome and report why it could not run.
+		expect(result?.diagnostics?.incomplete).toEqual([
+			{ server: "biome", reason: expect.stringContaining("Biome executable not found") },
+		]);
 	});
 
 	it("announces batched sibling writes before syncing the diagnostic target", async () => {

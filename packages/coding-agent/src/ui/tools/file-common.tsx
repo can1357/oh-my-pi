@@ -10,6 +10,7 @@ import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { shortenHome } from "@oh-my-pi/pi-tui/text/sanitize";
 import { parseArchivePathCandidates } from "@oh-my-pi/pi-utils/ar";
 import { tryFileUri } from "../../utils/file-links";
+import { shortenEmbeddedPaths } from "../../utils/render-utils";
 import { hasUnverifiedDiagnostics, type IncompleteDiagnostics } from "../../tools/details/lsp";
 import { cleanText } from "./agent-common";
 
@@ -207,7 +208,7 @@ export function DiagnosticsSection(props: {
 			term={{ diagnostics }}
 		>
 			{hasUnverifiedDiagnostics(diagnostics) ? (
-				<text spans={[{ t: cleanText(diagnostics.summary), s: "warning" }]} wrap="word" />
+				<text spans={[{ t: shortenEmbeddedPaths(cleanText(diagnostics.summary)), s: "warning" }]} wrap="word" />
 			) : undefined}
 			{shown}
 		</section>

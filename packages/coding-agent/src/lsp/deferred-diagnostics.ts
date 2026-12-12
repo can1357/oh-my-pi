@@ -29,8 +29,18 @@ export function disposeDeferredDiagnostics(session: ToolSession): void {
 	cancelDeferredDiagnostics(session);
 }
 
-/** Only a successful explicit refresh supersedes older automatic reports. */
-export function invalidateDeferredDiagnostics(session: ToolSession, path: string): void {
+/** The mutation version of `path` that delivery checks automatic reports against. */
+export function deferredDiagnosticsVersion(session: ToolSession, path: string): number {
+	return session.getFileMutationVersion?.(path) ?? states.get(session)?.versions.get(path) ?? 0;
+}
+
+/**
+ * Only a successful explicit refresh supersedes older automatic reports. `startVersion` is
+ * {@link deferredDiagnosticsVersion} before the refresh began: work registered since then may
+ * report newer state, so a moved version keeps it.
+ */
+export function invalidateDeferredDiagnostics(session: ToolSession, path: string, startVersion: number): void {
+	if (deferredDiagnosticsVersion(session, path) !== startVersion) return;
 	const state = states.get(session);
 	const version = session.bumpFileMutationVersion?.(path) ?? (state?.versions.get(path) ?? 0) + 1;
 	if (!state) return;
@@ -94,10 +104,10 @@ export class DeferredDiagnostics {
 	}
 
 	#isStale(path: string, mutationVersion: number, generation: number): boolean {
-		return this.#state.disposed || this.#state.generation !== generation || this.#version(path) !== mutationVersion;
-	}
-
-	#version(path: string): number {
-		return this.session.getFileMutationVersion?.(path) ?? this.#state.versions.get(path) ?? 0;
+		return (
+			this.#state.disposed ||
+			this.#state.generation !== generation ||
+			deferredDiagnosticsVersion(this.session, path) !== mutationVersion
+		);
 	}
 }

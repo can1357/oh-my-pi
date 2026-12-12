@@ -46,6 +46,11 @@ export interface FileDiagnosticsResult {
 	server?: string;
 	/** Formatted diagnostic messages */
 	messages: string[];
+	/**
+	 * Server whose report produced each entry of `messages`, index for index. Absent when the
+	 * producer does not know which server reported each message.
+	 */
+	messageServers?: string[];
 	/** Summary string (e.g., "2 error(s), 1 warning(s)") */
 	summary: string;
 	/** Whether there are any errors (severity 1) */

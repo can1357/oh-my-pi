@@ -634,6 +634,8 @@ export async function getDiagnosticsForFile(
 	const uri = fileToUri(absolutePath);
 	const relPath = formatPathRelativeToCwd(absolutePath, cwd);
 	const allDiagnostics: Diagnostic[] = [];
+	/** The server whose report produced each collected diagnostic. */
+	const diagnosticServers = new Map<Diagnostic, string>();
 	const serverNames: string[] = [];
 
 	// Wait for diagnostics from all servers in parallel. Each server's whole
@@ -695,14 +697,16 @@ export async function getDiagnosticsForFile(
 			continue;
 		}
 		serverNames.push(result.value.serverName);
-		allDiagnostics.push(
-			...filterOrphanProjectDiagnostics(
-				absolutePath,
-				result.value.serverName,
-				result.value.serverConfig,
-				result.value.diagnostics,
-			),
+		const diagnostics = filterOrphanProjectDiagnostics(
+			absolutePath,
+			result.value.serverName,
+			result.value.serverConfig,
+			result.value.diagnostics,
 		);
+		allDiagnostics.push(...diagnostics);
+		for (const diagnostic of diagnostics) {
+			if (!diagnosticServers.has(diagnostic)) diagnosticServers.set(diagnostic, result.value.serverName);
+		}
 	}
 
 	if (serverNames.length === 0 && unreported.length === 0 && incomplete.length === 0) return undefined;
@@ -724,12 +728,16 @@ export async function getDiagnosticsForFile(
 	const uniqueDiagnostics = uniqueSortedDiagnostics(allDiagnostics);
 	const formatted = uniqueDiagnostics.map(d => formatDiagnostic(d, relPath));
 	const limited = limitDiagnosticMessages(formatted);
+	// `limited` is a prefix of `formatted`, which follows `uniqueDiagnostics` entry for entry.
+	// A duplicate kept its first report, so that report's server is the one recorded.
+	const messageServers = uniqueDiagnostics.slice(0, limited.length).map(d => diagnosticServers.get(d)!);
 	const summary = formatDiagnosticsSummary(uniqueDiagnostics);
 	const hasErrors = uniqueDiagnostics.some(d => d.severity === 1);
 
 	return {
 		server,
 		messages: limited,
+		messageServers,
 		summary: unreportedSummary(unreported, summary, incomplete),
 		errored: hasErrors,
 		unreported: unreportedField,

@@ -12,6 +12,7 @@ import {
 	sendRequest,
 	workspaceDocumentPath,
 } from "./client";
+import { isBiomeServer } from "./clients";
 import { DEFAULT_LSP_SOURCE_POLICY, getConfig, getServersForFile, type LspSourcePolicy } from "./config";
 import {
 	captureDiagnosticVersions,
@@ -477,7 +478,13 @@ async function runLspWritethrough(
 		return { finalContent, diagnostics: undefined };
 	}
 	const { lspServers, customLinterServers } = splitServers(servers);
-	const useCustomFormatter = enableFormat && customLinterServers.length > 0;
+	// A Biome entry selected only for target discovery has no resolved executable: it
+	// still reports diagnostics (and their incomplete status), but it must not take
+	// formatting away from a usable formatter.
+	const customFormatters = customLinterServers.filter(
+		([, serverConfig]) => !isBiomeServer(serverConfig) || serverConfig.resolvedCommand !== undefined,
+	);
+	const useCustomFormatter = enableFormat && customFormatters.length > 0;
 
 	// Capture diagnostic versions BEFORE syncing to detect stale diagnostics
 	// Bound client creation by the writethrough budget: a hung/broken server
@@ -526,7 +533,7 @@ async function runLspWritethrough(
 						documentPath,
 						content,
 						cwd,
-						customLinterServers,
+						customFormatters,
 						operationSignal,
 						options.lspSession,
 						options.sourcePolicy,

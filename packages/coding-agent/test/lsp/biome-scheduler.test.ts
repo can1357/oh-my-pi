@@ -128,6 +128,37 @@ describe("Biome process-wide scheduling", () => {
 		}
 	});
 
+	test("a same-state request under another identity queues behind the active scan instead of cancelling it", async () => {
+		const owner = {};
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const events: string[] = [];
+		// Two configurations resolve different executables or arguments for the same unchanged bytes.
+		const first = scheduleBiomeScan(owner, "identity.ts", "unchanged", "identity-a", async signal => {
+			events.push("a started");
+			signal.addEventListener("abort", () => events.push("a aborted"), { once: true });
+			started.resolve();
+			await release.promise;
+			events.push("a finished");
+			return [{ ...finding, message: "a" }];
+		});
+		await started.promise;
+		const second = scheduleBiomeScan(owner, "identity.ts", "unchanged", "identity-b", async () => {
+			events.push("b started");
+			return [{ ...finding, message: "b" }];
+		});
+		try {
+			release.resolve();
+			expect((await first)[0]?.message).toBe("a");
+			expect((await second)[0]?.message).toBe("b");
+			expect(events).toEqual(["a started", "a finished", "b started"]);
+		} finally {
+			release.resolve();
+			await Promise.allSettled([first, second]);
+			await disposeBiomeScans(owner);
+		}
+	});
+
 	test("session disposal joins its cancelled work while another session's queued request survives", async () => {
 		const session = new LspSession();
 		const started = Promise.withResolvers<void>();
