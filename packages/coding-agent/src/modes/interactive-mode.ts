@@ -114,6 +114,7 @@ import type { AgentHubRegistry } from "../registry/agent-hub-types";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { isSessionTreeRef } from "../registry/persisted-agents";
 import type { AgentTreeSpend } from "./view-model/overlays/agent-hub-projection";
+import { DEFAULT_USAGE_ITEMS, type UsageItem } from "./view-model/overlays/usage-row";
 import {
 	type AgentSession,
 	type AgentSessionEvent,
@@ -333,9 +334,9 @@ import {
 	cfgDisplayCollapseCompacted,
 	cfgDisplayPinnedAgents,
 	cfgDisplayShellVisualization,
-	cfgDisplayShowTokenUsage,
-	cfgDisplayShowTurnTime,
 	cfgDisplayStepSummaries,
+	cfgDisplayUsageEnabled,
+	cfgDisplayUsageItems,
 	cfgDisplaySubagentLivePreview,
 	cfgDisplayToolActivity,
 	cfgGitChildRepoDiscovery,
@@ -395,6 +396,7 @@ import {
 	cfgTuiVimYankToClipboard,
 	cfgCompletionNotify,
 	type ToolActivityMode,
+	usageItems,
 } from "./settings";
 import { pickTableChart } from "../auto-graph/planner";
 import { hasNativeJudge } from "../judgment";
@@ -572,9 +574,9 @@ const cfgLiveUiSettings = combine({
 	"display.advisorCollapsedLines": cfgDisplayAdvisorCollapsedLines,
 	"display.cacheMissMarker": cfgDisplayCacheMissMarker,
 	"display.collapseCompacted": cfgDisplayCollapseCompacted,
-	"display.showTokenUsage": cfgDisplayShowTokenUsage,
-	"display.showTurnTime": cfgDisplayShowTurnTime,
 	"display.stepSummaries": cfgDisplayStepSummaries,
+	"display.usage.enabled": cfgDisplayUsageEnabled,
+	"display.usage.items": cfgDisplayUsageItems,
 	"tui.colorfulMarkdown": cfgTuiColorfulMarkdown,
 	"tui.showLinkUrl": cfgTuiShowLinkUrl,
 	"tui.renderMermaid": cfgTuiRenderMermaid,
@@ -849,6 +851,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		shellVisualization: signal(true),
 		mcpMarkdown: signal(false),
 		readPreview: signal(true),
+		usageItems: signal<ReadonlySet<UsageItem>>(new Set(DEFAULT_USAGE_ITEMS)),
 	};
 
 	isInitialized = false;
@@ -1548,7 +1551,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#focusController.target ?? this.session;
 	}
 	get assistantImagesVisible(): boolean {
-		return cfgTerminalShowImages.get(this.settings);
+		return this.#display.showImages();
 	}
 	get tableChartsVisible(): boolean {
 		return this.#focusController.target === undefined;
@@ -1714,6 +1717,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	readonly #wordCompletion = new WordCompletionProvider(textPredictionBackend);
 	/** Bumped when state the composer hint reads may have changed. */
 	readonly #composerHintRevision = signal(0);
+	/** The Spotlight access probe whose answer re-syncs the composer's pending-compaction chip. */
+	#watchedSpotlightProbe: Promise<void> | undefined;
 	/** Agents the hub can show, running or not. */
 	#inspectableSubagentCount = 0;
 	#agentRegistryUnsubscribe?: () => void;
@@ -3788,6 +3793,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		display.shellVisualization.set(cfgDisplayShellVisualization.get(this.settings));
 		display.mcpMarkdown.set(cfgMcpRenderMarkdownResults.get(this.settings));
 		display.readPreview.set(cfgReadToolResultPreview.get(this.settings));
+		display.usageItems.set(usageItems(this.settings));
 		setMarkdownLook({
 			colorful: cfgTuiColorfulMarkdown.get(this.settings),
 			mermaid: cfgTuiRenderMermaid.get(this.settings),
@@ -3857,7 +3863,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.toolOutputExpanded = false;
 			resetDisplay = true;
 		}
-		if (any("terminal.showImages", "display.shellVisualization")) this.#syncTranscriptDisplaySettings();
+		if (any("terminal.showImages", "display.shellVisualization", "display.usage.enabled", "display.usage.items")) {
+			this.#syncTranscriptDisplaySettings();
+		}
 		if (any("tui.autoGraph")) {
 			this.#applyAutoGraphSetting();
 			rebuildChat = true;
@@ -3883,9 +3891,9 @@ export class InteractiveMode implements InteractiveModeContext {
 				"display.shellVisualization",
 				"display.cacheMissMarker",
 				"display.collapseCompacted",
-				"display.showTokenUsage",
-				"display.showTurnTime",
 				"display.stepSummaries",
+				"display.usage.enabled",
+				"display.usage.items",
 			)
 		) {
 			rebuildChat = true;
@@ -4131,6 +4139,12 @@ export class InteractiveMode implements InteractiveModeContext {
 		const viewing = this.#viewingLineage();
 		const tangent = untrack(this.#tangents.focused);
 		const pendingCompaction = this.viewSession.getPendingColdCompaction?.();
+		// The preview may have started a Spotlight access probe; its answer can change the chip's method.
+		const probe = this.viewSession.spotlightAccessProbe?.();
+		if (probe && probe !== this.#watchedSpotlightProbe) {
+			this.#watchedSpotlightProbe = probe;
+			void probe.then(() => this.syncComposerState());
+		}
 		this.composer.setState({
 			running: this.#working.kind !== undefined || this.session.isStreaming,
 			...(this.isBashMode

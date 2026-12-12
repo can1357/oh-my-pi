@@ -7,6 +7,7 @@
 - Added Muse Ember 1.1 to Muse Code and corrected its Meta Model API limits, image input, and pricing ([#22576](https://github.com/can1357/oh-my-pi/pull/22576) by [@iliaal](https://github.com/iliaal))
 - Added GPT-6.3 Astra to the bundled `openai`, `openai-codex`, `opencode-zen`, `openrouter`, and `vercel-ai-gateway` models with its long-context pricing above 272K input, plus Codex pricing, 922K max input, and paid-plan gating
 - Added opt-in `persistent` thinking for Codex GPT-6.3 Astra and other Codex models that advertise it
+- Added GitHub Copilot decision models (`github-copilot/gpt-6-luna-decisions`, `github-copilot/microsoft-decision-1-1`) as judges, discovered from the account's model list ([#22722](https://github.com/can1357/oh-my-pi/pull/22722) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
 
@@ -18,6 +19,7 @@
 - Removed OpenRouter models that OpenRouter no longer serves: `openai/o3`, `openai/o3-pro`, `openai/gpt-5-pro`, `openai/gpt-5-nano:batch`, `tencent/hy3`, `tencent/hy4-preview` (use `tencent/hy4` or `tencent/hy4-flash`), and `particle-ai/particle-1:free` (use `particle-ai/particle-1`)
 ### Fixed
 
+- GPT-6.3 Astra can now reuse cached system prompts through third-party Responses proxies ([#22716](https://github.com/can1357/oh-my-pi/pull/22716) by [@TatsukiMeng](https://github.com/TatsukiMeng))
 - `generate_image` with an OpenAI API key no longer fails with "The requested model 'gpt-5-search-api' is not supported with the Responses API": OpenAI discovery no longer lists the Chat-Completions-only search models (`gpt-5-search-api`, `*-search-preview`) as Responses models ([#22594](https://github.com/can1357/oh-my-pi/issues/22594))
 - Snapcompact keeps more history on Codex GPT-6.3 Astra, GPT-6.2 Astra and GPT-6.2 Sol when the available context limits the archive ([#22642](https://github.com/can1357/oh-my-pi/pull/22642) by [@will-bogusz](https://github.com/will-bogusz))
 

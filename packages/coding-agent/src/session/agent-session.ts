@@ -3731,6 +3731,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			getContextUsage: options => this.getContextUsage(options),
 			getPromptCacheStatus: nowMs => this.getPromptCacheStatus(nowMs),
 			isSpotlightCompactionAvailable: () => this.isSpotlightCompactionAvailable(),
+			offersSpotlightCompaction: () => this.offersSpotlightCompaction(),
 			shake: (mode, options) => this.shake(mode, options),
 			dropImages: () => this.dropImages(),
 			generateHandoffDocument: (customInstructions, options) =>
@@ -9376,6 +9377,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Cancel any deferred cold-resume or model-switch compaction queued for the next user turn; returns whether one was cleared. */
 	cancelPendingColdCompaction(): boolean {
 		return this.#maintenance.cancelPendingColdCompaction();
+	}
+
+	/** The Spotlight access probe in flight, if any: its answer can change {@link getPendingColdCompaction}. */
+	spotlightAccessProbe(): Promise<void> | undefined {
+		return this.#maintenance.spotlightAccessProbe;
 	}
 
 	/**

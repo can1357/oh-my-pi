@@ -133,6 +133,7 @@ export const getModelsConfigSchemaBundle = once(() => {
 		"supportsImageDetailOriginal?": "boolean",
 		"supportsConfigurationUpdate?": "boolean",
 		"supportsSteering?": "boolean",
+		"uncachedInstructions?": "boolean",
 		"stripImageInput?": "boolean",
 		"neutralizeDeepseekSpecialTokens?": "boolean",
 		// anthropic-messages compat flags (same `compat` slot, per-api interpretation)

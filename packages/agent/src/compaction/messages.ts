@@ -46,6 +46,12 @@ export interface BranchSummaryMessage {
 	timestamp: number;
 }
 
+/** Why an idle compaction ran, for the transcript divider rather than provider replay. */
+export interface IdleCompactionInfo {
+	readonly trigger: "idle-timer" | "cold-resume" | "model-switch";
+	readonly fallbackFrom?: string;
+}
+
 export interface CompactionSummaryMessage {
 	role: "compactionSummary";
 	/** Runtime replay state: a spoken delegation was still open at the retained-history boundary. */
@@ -57,6 +63,7 @@ export interface CompactionSummaryMessage {
 	tokensAfter?: number;
 	/** Harness compaction method that produced this summary (display metadata). */
 	method?: string;
+	idle?: IdleCompactionInfo;
 	providerPayload?: ProviderPayload;
 	/** Runtime-only ordered archive blocks for snapcompact: old text region,
 	 *  imaged middle, then new text region. When present, `summary` is already
@@ -146,6 +153,7 @@ export interface CompactionSummaryMessageOptions {
 	warning?: string;
 	/** Harness compaction method that produced this summary (e.g. "remote", "soft", "handoff"). */
 	method?: string;
+	idle?: IdleCompactionInfo;
 	/** Estimated context tokens after the rewrite, for display alongside `tokensBefore`. */
 	tokensAfter?: number;
 	/** See {@link CompactionSummaryMessage.historyRewriteAt}. */
@@ -166,6 +174,7 @@ export function createCompactionSummaryMessage(
 		retainedPrompts,
 		warning,
 		method,
+		idle,
 		tokensAfter,
 		historyRewriteAt,
 	} = options;
@@ -179,6 +188,7 @@ export function createCompactionSummaryMessage(
 		tokensBefore,
 		tokensAfter,
 		method,
+		idle,
 		providerPayload,
 		blocks: blocks && blocks.length > 0 ? blocks : undefined,
 		retainedPrompts: retainedPrompts && retainedPrompts.length > 0 ? retainedPrompts : undefined,
