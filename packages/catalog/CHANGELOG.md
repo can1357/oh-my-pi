@@ -8,6 +8,10 @@
 - Added GPT-6.3 Astra to the bundled `openai`, `openai-codex`, `opencode-zen`, `openrouter`, and `vercel-ai-gateway` models with its long-context pricing above 272K input, plus Codex pricing, 922K max input, and paid-plan gating
 - Added opt-in `persistent` thinking for Codex GPT-6.3 Astra and other Codex models that advertise it
 
+### Changed
+
+- Gemini 4 cache writes are priced at 1.25x the input rate from 2027-01-12 on the Gemini API (and for Neon and Hydrogen on Vertex), so usage estimates show the paid-write rate from that date; cache reads stay at a 95% discount. Google-hosted Gemini 4 models also record their five-minute cache-entry lifetime, so expiry-aware compaction no longer plans on a hit past it
+
 ### Removed
 
 - Removed OpenRouter models that OpenRouter no longer serves: `openai/o3`, `openai/o3-pro`, `openai/gpt-5-pro`, `openai/gpt-5-nano:batch`, `tencent/hy3`, `tencent/hy4-preview` (use `tencent/hy4` or `tencent/hy4-flash`), and `particle-ai/particle-1:free` (use `particle-ai/particle-1`)

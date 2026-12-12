@@ -152,7 +152,14 @@ class "gemini" {
 	// https://aistudio.google.com/docs/pricing
 	// https://cloud.google.com/vertex-ai/generative-ai/pricing
 	// https://blog.google/innovation-and-ai/models-and-research/gemini-models/gemini-4-carbon-now-available/
-	on "google" "google-vertex" {
+	// From 2027-01-12 the Gemini API bills Gemini 4 cache writes at 1.25x the
+	// service tier's base input rate (the $4 tier here writes at $5), with the
+	// 95% cache-read discount unchanged; Vertex's price page lists no
+	// cache-write rate for Argon or Carbon, so the paid-write card is
+	// Gemini-API-only below.
+	// https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes
+	// https://cloud.google.com/model-garden/pricing
+	on "google-vertex" {
 		models "gemini-4-argon" "gemini-4-carbon" {
 			cost-patch {
 				input 2
@@ -171,16 +178,80 @@ class "gemini" {
 			}
 		}
 	}
+	on "google" {
+		models "gemini-4-argon" "gemini-4-carbon" {
+			cost-patch {
+				input 2
+				output 10
+				cache-read 0.1
+				cache-write 0
+				effective-rates {
+					list-price {
+						effective-from "2026-12-01T08:00:00Z"
+						input 4
+						output 20
+						cache-read 0.2
+						cache-write 0
+					}
+					paid-cache-writes {
+						effective-from "2027-01-12T08:00:00Z"
+						input 4
+						output 20
+						cache-read 0.2
+						cache-write 5
+					}
+				}
+			}
+		}
+	}
 
 	// Gemini 4 Neon: $3/$15, cache read $0.15 on the paid Gemini API tier.
+	// Both price pages list its cache write at $3.75 (1.25x input) effective
+	// 2027-01-12, on the Gemini API and the Vertex global endpoint alike.
 	// https://aistudio.google.com/docs/pricing
-	on "google" {
+	// https://cloud.google.com/model-garden/pricing
+	on "google" "google-vertex" {
 		models "gemini-4-neon" {
 			cost-patch {
 				input 3
 				output 15
 				cache-read 0.15
 				cache-write 0
+				effective-rates {
+					paid-cache-writes {
+						effective-from "2027-01-12T08:00:00Z"
+						cache-write 3.75
+					}
+				}
+			}
+		}
+	}
+
+	// Gemini 4 Hydrogen: both price pages list its cache write at $1.875
+	// (1.25x the $1.50 Standard input rate) effective 2027-01-12. Its base
+	// price tracks upstream, so only the dated write leg is pinned.
+	on "google" "google-vertex" {
+		models "gemini-4-hydrogen" {
+			cost-patch {
+				effective-rates {
+					paid-cache-writes {
+						effective-from "2027-01-12T08:00:00Z"
+						cache-write 1.875
+					}
+				}
+			}
+		}
+	}
+
+	// Gemini 4 cache entries carry a documented 5-minute minimum window from
+	// 2027-01-12 (see the paid-cache-write cards above); omp records that as
+	// the entry lifetime so expiry accounting never plans on a hit past it.
+	// No `prompt-cache-refresh` is declared: Google offers no rent-the-entry
+	// request, so the warmer stays off for these models.
+	on "google" "google-vertex" {
+		revision ">=4 <5" {
+			prompt-cache {
+				short 300
 			}
 		}
 	}
