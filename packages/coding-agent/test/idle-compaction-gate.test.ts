@@ -148,6 +148,17 @@ describe("idle compaction gate", () => {
 		});
 	}
 
+	it("runs a switched submission below the idle threshold once the model's own compaction trigger is crossed", () => {
+		const under = { ...resume, contextTokens: 99, compactionTriggerTokens: 50 };
+		expect(evaluateIdleCompactionGate({ ...under, modelSwitched: true })).toMatchObject({
+			shouldRun: true,
+			methods: ["shake"],
+			coldReason: "model-switch",
+			thresholdTokens: 50,
+		});
+		expect(evaluateIdleCompactionGate(under)).toEqual({ shouldRun: false, reason: "below-threshold" });
+	});
+
 	it("runs only prefix-free methods on a switched user submission, even before a persistent target has cached anything", () => {
 		const switched = { ...resume, model: persistent, lastAssistantTimestamp: nowMs, modelSwitched: true };
 		expect(evaluateIdleCompactionGate(switched)).toMatchObject({

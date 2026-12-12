@@ -92,9 +92,9 @@ export interface PendingColdCompaction {
 	readonly reason: PendingIdleCompactionReason;
 	/** Target token budget when the method trims to a target (`spotlight`, `shake`, `smolscan`). */
 	readonly targetTokens?: number;
-	/** Current context tokens that exceeded the idle compaction threshold. */
+	/** Current context tokens, at or over `thresholdTokens`. */
 	readonly contextTokens: number;
-	/** Idle compaction threshold that triggered this pass. */
+	/** Token count this pass runs from: the idle threshold, or after a switch the model's lower compaction trigger. */
 	readonly thresholdTokens: number;
 }
 

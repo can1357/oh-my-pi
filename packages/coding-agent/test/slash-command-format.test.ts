@@ -3,13 +3,13 @@ import { renderAsciiBar } from "@oh-my-pi/pi-coding-agent/modes/view-model/chrom
 
 describe("renderAsciiBar", () => {
 	it("preserves the visible progress-bar contract", () => {
-		expect(renderAsciiBar(0.5, 4)).toBe("[██░░] 50%");
+		expect(renderAsciiBar(0.5, { width: 4 })).toBe("[██░░] 50%");
 	});
 
 	it("clamps the fraction and draws a dotted placeholder without a label when unknown", () => {
-		expect(renderAsciiBar(1.7, 4)).toBe("[████] 100%");
-		expect(renderAsciiBar(-1, 4)).toBe("[░░░░] 0%");
-		expect(renderAsciiBar(undefined, 4)).toBe("[····]");
-		expect(renderAsciiBar(Number.NaN, 4)).toBe("[····]");
+		expect(renderAsciiBar(1.7, { width: 4 })).toBe("[████] 100%");
+		expect(renderAsciiBar(-1, { width: 4 })).toBe("[░░░░] 0%");
+		expect(renderAsciiBar(undefined, { width: 4 })).toBe("[····]");
+		expect(renderAsciiBar(Number.NaN, { width: 4 })).toBe("[····]");
 	});
 });

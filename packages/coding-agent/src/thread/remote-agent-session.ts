@@ -701,8 +701,8 @@ export class RemoteAgentSession implements AgentViewSession {
 		return this.#view.advisorUsingSubscription;
 	}
 
-	fetchUsageReports(signal?: AbortSignal): Promise<UsageReport[] | null> {
-		return this.#command("fetchUsageReports", signal);
+	fetchUsageReports(signal?: AbortSignal, background?: boolean): Promise<UsageReport[] | null> {
+		return this.#command("fetchUsageReports", signal, background);
 	}
 
 	getAsyncJobSnapshot(options?: { recentLimit?: number }): AsyncJobSnapshot | null {
