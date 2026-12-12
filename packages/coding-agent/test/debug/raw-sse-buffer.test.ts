@@ -65,6 +65,7 @@ it("frees an evicted raw SSE record at once", async () => {
 
 it("does not retain large backing strings through short raw SSE lines", async () => {
 	const count = 48;
+	const eventLength = 32;
 	const lineLength = 256;
 	const chunkLength = 2 * 1024 * 1024;
 	const buffer = new RawSseDebugBuffer();
@@ -72,8 +73,8 @@ it("does not retain large backing strings through short raw SSE lines", async ()
 	const before = heapStats().heapSize;
 	for (let i = 0; i < count; i++) {
 		const chunk = Buffer.alloc(chunkLength, 65 + (i % 26)).toString("latin1");
-		const eventName = chunk.slice(0, 32);
-		const line = chunk.slice(32, 32 + lineLength);
+		const eventName = chunk.slice(0, eventLength);
+		const line = chunk.slice(eventLength, eventLength + lineLength);
 		buffer.recordEvent({ event: eventName, data: "{}", raw: [line] });
 	}
 	await Bun.sleep(0);
@@ -82,6 +83,9 @@ it("does not retain large backing strings through short raw SSE lines", async ()
 	expect(heapStats().heapSize - before).toBeLessThan(16 * 1024 * 1024);
 	const snapshot = buffer.snapshot();
 	expect(snapshot.droppedRecords).toBe(0);
+	expect(snapshot.records.map(record => (record.kind === "event" ? record.event : null))).toEqual(
+		Array.from({ length: count }, (_, i) => String.fromCharCode(65 + (i % 26)).repeat(eventLength)),
+	);
 	expect(snapshot.records.flatMap(rawSseRecordLines)).toEqual(
 		Array.from({ length: count }, (_, i) => String.fromCharCode(65 + (i % 26)).repeat(lineLength)),
 	);
