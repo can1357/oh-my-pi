@@ -143,6 +143,24 @@ fn state_enabled(states: StateSet) -> bool {
 	states.contains(State::Enabled) || states.contains(State::Sensitive)
 }
 
+/// The refusal of a press or value write on an element that reports itself
+/// disabled: GTK 3 and Chromium answer a disabled control's action with
+/// success and do nothing, while GTK and Qt take a disabled field's text or
+/// value.
+const DISABLED: &str = "the element reports itself disabled, so nothing was sent: wait for it to \
+                        become enabled, or do what enables it first";
+
+/// The states of an element still in its application: `None` when they
+/// cannot be read or include `Defunct` (Chrome reports only that for a node
+/// that left the page).
+async fn live_states(accessible: &AccessibleProxy<'_>) -> Option<StateSet> {
+	accessible
+		.get_state()
+		.await
+		.ok()
+		.filter(|states| !states.contains(State::Defunct))
+}
+
 fn unanswered(who: &str, within: Duration) -> DesktopError {
 	DesktopError::timeout(format!(
 		"AT-SPI: {who} did not answer within {} s. An app answers no accessibility request while it \
@@ -1859,6 +1877,22 @@ impl AxBackend for AtSpiAx {
 						return Err(self.combo_press_refusal(&object).await?);
 					}
 				}
+				// Qt drops `Visible` and `Showing` from a control in a hidden part
+				// of its window and still runs its action; a control scrolled out
+				// of view stays `Visible`.
+				if action.eq_ignore_ascii_case("press")
+					&& let Some(states) = live_states(&accessible).await
+				{
+					if !state_enabled(states) {
+						return Err(DesktopError::ax_failed(DISABLED));
+					}
+					if !states.contains(State::Visible) && !states.contains(State::Showing) {
+						return Err(DesktopError::ax_failed(
+							"the element is not shown, so a person could not click it and nothing was \
+							 sent: read the window again",
+						));
+					}
+				}
 				proxy
 					.do_action(index)
 					.await
@@ -1909,6 +1943,12 @@ impl AxBackend for AtSpiAx {
 					.as_accessible_proxy(&self.connection)
 					.await
 					.map_err(|err| DesktopError::ax_failed(err.to_string()))?;
+				if live_states(&accessible)
+					.await
+					.is_some_and(|states| !state_enabled(states))
+				{
+					return Err(DesktopError::ax_failed(DISABLED));
+				}
 				let interfaces = accessible
 					.get_interfaces()
 					.await
@@ -4855,7 +4895,10 @@ mod tests {
 
 			fn get_state(&self) -> Vec<u32> {
 				let state = if self.enabled {
-					State::Enabled as u64 | State::Sensitive as u64
+					State::Enabled as u64
+						| State::Sensitive as u64
+						| State::Visible as u64
+						| State::Showing as u64
 				} else {
 					0
 				};
@@ -5140,6 +5183,66 @@ mod tests {
 			let disabled = message(ax.set_value(&combo, "Two"));
 			assert!(disabled.contains("disabled"), "{disabled}");
 			assert!(performed(&log).is_empty());
+		}
+
+		/// A button reporting `states`.
+		struct Button(u64);
+
+		#[interface(name = "org.a11y.atspi.Accessible")]
+		impl Button {
+			#[allow(clippy::unused_self, reason = "every fake button is a button")]
+			fn get_role(&self) -> u32 {
+				Role::Button as u32
+			}
+
+			fn get_state(&self) -> Vec<u32> {
+				vec![self.0 as u32, (self.0 >> 32) as u32]
+			}
+		}
+
+		#[test]
+		fn a_press_reaches_only_an_enabled_button_a_person_could_see() {
+			const ENABLED: u64 = State::Enabled as u64 | State::Sensitive as u64;
+			const VISIBLE: u64 = State::Visible as u64;
+			let button = AxHandle::AtSpi(ObjectRefOwned::from_static_str_unchecked(PEER, "/button"));
+			// Disabled; in a hidden part of a Qt window; scrolled out of view.
+			for (states, refusal) in [
+				(VISIBLE | State::Showing as u64, Some("disabled")),
+				(ENABLED, Some("not shown")),
+				(ENABLED | VISIBLE, None),
+			] {
+				let log = ComboLog::default();
+				let served = log.clone();
+				let (mut ax, _server) = backend(HUNG_CALL_TIMEOUT, move |server| {
+					server
+						.serve_at("/button", Button(states))
+						.unwrap()
+						.serve_at("/button", ComboAction {
+							names:   &["click"],
+							title:   "Save",
+							applies: false,
+							log:     served,
+						})
+						.unwrap()
+				});
+				let pressed = ax.perform(&button, "press");
+				let performed = log.performed.lock().unwrap().clone();
+				let Some(reason) = refusal else {
+					pressed.unwrap();
+					assert_eq!(performed, ["Save"]);
+					continue;
+				};
+				let error = pressed.unwrap_err();
+				assert_eq!(error.code, ErrorCode::AxFailed, "{}", error.message);
+				assert!(error.message.contains(reason), "{}", error.message);
+				assert!(performed.is_empty());
+				// A value write is refused too; a named action still goes.
+				if reason == "disabled" {
+					assert_eq!(error.message, ax.set_value(&button, "x").unwrap_err().message);
+					ax.perform(&button, "click").unwrap();
+					assert_eq!(*log.performed.lock().unwrap(), ["Save"]);
+				}
+			}
 		}
 	}
 
