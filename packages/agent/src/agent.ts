@@ -1045,6 +1045,11 @@ export class Agent {
 		return context;
 	}
 
+	/**
+	 * Apply changes for the next model request synchronously or return the promise that applies them.
+	 * The agent gives pending listeners one event-loop turn but does not await them or track detached work.
+	 * Use {@link Agent.addBeforeModelCallHook} for async changes that must finish before dispatch.
+	 */
 	subscribe(fn: (e: AgentEvent) => void): () => void {
 		this.#listeners.add(fn);
 		return () => this.#listeners.delete(fn);
