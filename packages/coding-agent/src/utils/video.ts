@@ -10,7 +10,8 @@
 import * as path from "node:path";
 import { type Model, reachesBudgetedHost, type TextContent } from "@oh-my-pi/pi-ai";
 import { resolveAudioInputRule } from "@oh-my-pi/pi-catalog/compat/audio-input";
-import { resolveInlineMediaByteBudget } from "@oh-my-pi/pi-catalog/compat/request-size";
+import { resolveInlineMediaByteBudget, resolveMediaUploadByteLimit } from "@oh-my-pi/pi-catalog/compat/request-size";
+import { isOfficialGeminiModel } from "./gemini-endpoint";
 import { rasterizeSvg } from "@oh-my-pi/pi-natives";
 import { isVideoPath } from "./video-preview";
 import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
@@ -24,6 +25,17 @@ export const DIRECT_NATIVE_VIDEO_MIMES = new Set(["video/mp4", "video/webm", "vi
 /** True when `mimeType` is directly accepted as an inline native video container without MP4 remuxing. */
 export function isDirectNativeVideoMime(mimeType: string | undefined): boolean {
 	return mimeType !== undefined && DIRECT_NATIVE_VIDEO_MIMES.has(mimeType);
+}
+
+export interface MediaLimitOptions {
+	/** The request path uploads what does not fit inline to the Gemini Files API. */
+	readonly allowGeminiFilesUpload?: boolean;
+}
+
+/** Largest file in raw bytes that is uploaded for `model`; undefined when its media only goes inline. */
+export function mediaUploadLimitForModel(model?: Model, options?: MediaLimitOptions): number | undefined {
+	if (!model || options?.allowGeminiFilesUpload !== true) return undefined;
+	return resolveMediaUploadByteLimit(model, isOfficialGeminiModel(model));
 }
 
 /** Inline audio and video limits, in base64 characters. */
@@ -57,8 +69,10 @@ export function omittedInlineMedia(kind: "audio" | "video"): TextContent {
 }
 
 /** Maximum raw media payload size accepted for `model` before base64 encoding exceeds the inline wire budget. */
-export function mediaCeilingBytesForModel(model?: Model): number {
-	return Math.floor((inlineMediaBudgetForModel(model).perClipChars * 3) / 4);
+export function mediaCeilingBytesForModel(model?: Model, options?: MediaLimitOptions): number {
+	return (
+		mediaUploadLimitForModel(model, options) ?? Math.floor((inlineMediaBudgetForModel(model).perClipChars * 3) / 4)
+	);
 }
 
 const VIDEO_MIME_BY_EXT: Record<string, string> = {

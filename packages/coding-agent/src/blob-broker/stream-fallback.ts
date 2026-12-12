@@ -5,7 +5,7 @@
  */
 
 import type { StreamFn } from "@oh-my-pi/pi-agent-core";
-import type { Context } from "@oh-my-pi/pi-ai";
+import type { Context, Model } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { logger } from "@oh-my-pi/pi-utils";
@@ -20,6 +20,11 @@ function imageSource(context: Context): ImageSource {
 	return contextHasImageUrls(context) ? "url" : "inline";
 }
 
+/** The fallback surface the stream wrapper needs; `LiveImageUrlService` adds Gemini large-media invalidation. */
+export interface BlobUrlFallbackBroker extends Pick<ImageUrlService, "quarantine"> {
+	fallbackContext(context: Context, model: Model, signal?: AbortSignal, errorMessage?: string): Promise<Context>;
+}
+
 /**
  * Wrap `base` with provider-file then URL then inline recovery. `resolveBroker`
  * is consulted per request so live settings changes swap the service;
@@ -28,7 +33,7 @@ function imageSource(context: Context): ImageSource {
  */
 export function wrapStreamFnWithBlobUrlFallback(
 	base: StreamFn,
-	resolveBroker: () => ImageUrlService | undefined,
+	resolveBroker: () => BlobUrlFallbackBroker | undefined,
 	evictionStepPercent?: () => number,
 ): StreamFn {
 	return (model, context, options) => {
@@ -42,6 +47,8 @@ export function wrapStreamFnWithBlobUrlFallback(
 		const run = async (): Promise<void> => {
 			let attemptContext = context;
 			let failedSourceAwaitingProof: ImageSource | undefined;
+			// Rejected files are uploaded again once; a second rejection is not about the file.
+			let uploadedAgain = false;
 			for (;;) {
 				const source = imageSource(attemptContext);
 				const inner = await base(model, attemptContext, options);
@@ -61,13 +68,15 @@ export function wrapStreamFnWithBlobUrlFallback(
 					if (
 						event.type === "error" &&
 						!sawAttemptContent &&
+						!uploadedAgain &&
 						event.error.stopReason === "error" &&
-						!AIError.isContextOverflow(event.error, model.contextWindow ?? undefined)
+						!AIError.isContextOverflow(event.error, model.contextWindow ?? undefined) &&
+						!(source === "provider-file" && AIError.retriable(AIError.classifyMessage(event.error)))
 					) {
 						// Same byte budgets as the first request: a fallback restores inline image, audio, and video bytes.
 						const fallback = clampProviderContextImageBytes(
 							clampProviderContextMediaBytes(
-								await broker.fallbackContext(attemptContext, model),
+								await broker.fallbackContext(attemptContext, model, options?.signal, event.error.errorMessage),
 								model,
 								evictionStepPercent?.(),
 							),
@@ -75,7 +84,9 @@ export function wrapStreamFnWithBlobUrlFallback(
 							evictionStepPercent?.(),
 						);
 						const fallbackSource = imageSource(fallback);
-						if (source !== "inline" && fallbackSource !== source) {
+						const newUploads =
+							source === "provider-file" && fallbackSource === source && fallback !== attemptContext;
+						if (source !== "inline" && (fallbackSource !== source || newUploads)) {
 							logger.warn("blob-broker: provider rejected image source; retrying with fallback", {
 								provider: model.provider,
 								model: model.id,
@@ -84,6 +95,7 @@ export function wrapStreamFnWithBlobUrlFallback(
 								error: event.error.errorMessage?.slice(0, 200),
 							});
 							attemptContext = fallback;
+							uploadedAgain = newUploads;
 							failedSourceAwaitingProof = source;
 							retry = true;
 							break;

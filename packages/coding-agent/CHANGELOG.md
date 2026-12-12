@@ -9,6 +9,8 @@
 - Inline audio and video that would push a request past the provider's limit is dropped oldest first, with a note telling the model how to read it again ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 - Google AI Ultra takes up to 90 MiB of inline audio and video per request, and M4A and WebM audio without conversion ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 - `read` reports the exact length of raw `.aac` files, so ranges near their end work ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
+- `media.geminiFilesAutoUpload` (off by default) uploads audio and video too large to send inline through the Gemini Files API on Google AI Studio ([#22569](https://github.com/can1357/oh-my-pi/pull/22569) by [@qt715](https://github.com/qt715))
+- A failed Gemini Files upload is reported to you and the model, and not repeated for five minutes ([#22569](https://github.com/can1357/oh-my-pi/pull/22569) by [@qt715](https://github.com/qt715))
 
 ### Changed
 

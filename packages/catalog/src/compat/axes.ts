@@ -590,6 +590,8 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 * Unassigned: the coding agent's default inline media budget.
 	 */
 	"inline-media-byte-budget": { key: "inlineMediaByteBudget", set: "catalog", shape: "scalar" },
+	/** Largest audio or video file, in raw bytes, uploaded to the host's file store instead of sent inline. */
+	"media-upload-byte-limit": { key: "mediaUploadByteLimit", set: "catalog", shape: "scalar" },
 	/**
 	 * Largest request body the host accepts. Where set, the inline-image byte clamp keeps images within what the
 	 * request's other bytes leave of it, and keeps the newest user message's and newest tool result's images past

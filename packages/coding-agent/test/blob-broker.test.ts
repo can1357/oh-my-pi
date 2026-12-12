@@ -17,6 +17,17 @@ import { createCommandUploader, extractUploadUrl, splitCommandTemplate } from ".
 import { BlobStore as SessionBlobStore } from "../src/session/blob-store";
 import { writeFakeExecutable } from "./helpers/fake-executable";
 
+/** A manager attaching files as `decorateContext` says, with no upload failing. */
+function fakeFileManager(files: { decorateContext(context: Context): Promise<object> }): ProviderFileManager {
+	return {
+		...files,
+		decorateContext: async (context: Context) => ({
+			context: await files.decorateContext(context),
+			failed: new Map(),
+		}),
+	} as unknown as ProviderFileManager;
+}
+
 const PNG_B64 = Buffer.from("blob-broker-test-bytes-1").toString("base64");
 const DIRECT = { kind: "direct", options: {}, credentials: {}, bindHost: "127.0.0.1" } as const;
 const PAYLOAD = { bytes: new Uint8Array(Buffer.from("payload")), mimeType: "image/png", extension: "png" };
@@ -250,7 +261,7 @@ describe("ImageUrlService", () => {
 		/** A service whose provider-file upload lands once `upload.landed` flips, attaching `FILE` to every image. */
 		const uploadingService = () => {
 			const upload = { landed: false };
-			const providerFiles = {
+			const providerFiles = fakeFileManager({
 				decorateContext: async (context: Context) =>
 					upload.landed
 						? {
@@ -267,7 +278,7 @@ describe("ImageUrlService", () => {
 								),
 							}
 						: context,
-			} as unknown as ProviderFileManager;
+			});
 			const service = new ImageUrlService(process.cwd(), [], { daemon: false, providerFiles });
 			cleanups.push(() => service.stop());
 			return { service, upload };
@@ -331,7 +342,7 @@ describe("ImageUrlService", () => {
 		it("keeps the forms of a byte-budget switch in the epoch the switch opens", async () => {
 			// Uploads land per image: one is attached once its first four base64 characters are in `landed`.
 			const landed = new Set<string>();
-			const providerFiles = {
+			const providerFiles = fakeFileManager({
 				decorateContext: async (context: Context) => ({
 					...context,
 					messages: context.messages.map(message =>
@@ -347,7 +358,7 @@ describe("ImageUrlService", () => {
 							: message,
 					),
 				}),
-			} as unknown as ProviderFileManager;
+			});
 			const service = new ImageUrlService(process.cwd(), [], { daemon: false, providerFiles });
 			cleanups.push(() => service.stop());
 			const official = buildModel({ ...anthropicModel, baseUrl: "https://api.anthropic.com", compat: undefined });
@@ -411,7 +422,7 @@ describe("ImageUrlService", () => {
 
 		it("sends a re-issued provider file, not the one first sent", async () => {
 			let handle: { provider: "anthropic"; id: string } = FILE;
-			const providerFiles = {
+			const providerFiles = fakeFileManager({
 				decorateContext: async (context: Context) => ({
 					...context,
 					messages: context.messages.map(message =>
@@ -425,7 +436,7 @@ describe("ImageUrlService", () => {
 							: message,
 					),
 				}),
-			} as unknown as ProviderFileManager;
+			});
 			const service = new ImageUrlService(process.cwd(), [], { daemon: false, providerFiles });
 			cleanups.push(() => service.stop());
 			expect(imageAt(await service.decorateContext(makeContext(), anthropicModel, 0), 0, 1).providerFile).toEqual(

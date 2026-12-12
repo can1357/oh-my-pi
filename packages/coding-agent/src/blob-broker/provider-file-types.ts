@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { OmpErrors, type } from "@oh-my-pi/omptype";
-import type { ProviderFileReference } from "@oh-my-pi/pi-ai";
+import type { MediaContent, ProviderFileReference } from "@oh-my-pi/pi-ai";
 import { errorMessage, isEnoent } from "@oh-my-pi/pi-utils";
 import type { RemoteDeleteAction } from "./publication";
 
@@ -42,6 +42,8 @@ export interface ProviderFileHandle {
 export interface ProviderFileClient {
 	/** Provider implemented by this client. */
 	readonly provider: ProviderFileProvider;
+	/** Media types consumed by the provider's wire format (defaults to images only). */
+	readonly supportedMediaTypes?: readonly MediaContent["type"][];
 	/** Upload bytes once and return their durable provider-native handle. */
 	upload(request: ProviderFileUploadRequest): Promise<ProviderFileHandle>;
 	/** Delete a handle previously produced by this provider client. */

@@ -38,6 +38,16 @@ export function resolveInlineMediaByteBudget(model: Model, budgetedHost: boolean
 }
 
 /**
+ * Largest audio or video file uploaded to the deployment's file store (`media-upload-byte-limit`), or `undefined`
+ * when no rule names it. Same gate as {@link resolveInlineImageByteBudget}.
+ */
+export function resolveMediaUploadByteLimit(model: Model, budgetedHost: boolean): number | undefined {
+	if (!budgetedHost) return undefined;
+	const value = resolveCatalogPolicy(model).mediaUploadByteLimit;
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+/**
  * Largest request body the deployment accepts (`request-body-byte-limit`), or `undefined` when no rule names it.
  * Same gate as {@link resolveInlineImageByteBudget}.
  */

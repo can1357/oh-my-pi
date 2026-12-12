@@ -9,6 +9,10 @@ provider "google" {
 	}
 	web-search "gemini"
 	image-count-budget 200
+	on-api "google-generative-ai" {
+		// The Files API takes 2 GB per file; uploads are read into memory whole, so 100 MiB.
+		media-upload-byte-limit 104857600
+	}
 
 	seed api="google-decisions" base-url="https://generativelanguage.googleapis.com/v1beta" bundle="always" {
 		// Decisions API (`POST /v1beta/decisions`, Gemini Developer API only,

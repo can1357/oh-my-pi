@@ -256,7 +256,7 @@ describe("provider-native file clients", () => {
 		expect(wire.requests).toHaveLength(3);
 		expect(wire.requests[2]).toEqual({
 			url: "https://generativelanguage.googleapis.com/v1beta/files/gemini-1",
-			init: { method: "DELETE", headers: { "x-goog-api-key": "gemini-secret" } },
+			init: { method: "DELETE", headers: { "x-goog-api-key": "gemini-secret" }, signal: expect.any(AbortSignal) },
 		});
 	});
 
@@ -410,11 +410,11 @@ describe("ProviderFileManager", () => {
 		await started.promise;
 		expect(uploads()).toBe(1);
 		release.resolve();
-		const [first, second] = await Promise.all([firstDecoration, secondDecoration]);
+		const [{ context: first }, { context: second }] = await Promise.all([firstDecoration, secondDecoration]);
 		expect(first).toEqual(repeatedImages(openAIImage("file-1")));
 		expect(second).toEqual(first);
 		expect(original).toEqual(repeatedImages(image));
-		expect(await manager.decorateContext(original, openAIModel)).toEqual(first);
+		expect((await manager.decorateContext(original, openAIModel)).context).toEqual(first);
 		expect(uploads()).toBe(1);
 		expect(manager.status()).toMatchObject({
 			entries: 1,
@@ -440,16 +440,37 @@ describe("ProviderFileManager", () => {
 			...image,
 			providerFile: { provider: "google", uri: "https://generativelanguage.googleapis.com/v1beta/files/stale" },
 		});
-		const decorated = await manager.decorateContext(context, openAIModel);
+		const { context: decorated } = await manager.decorateContext(context, openAIModel);
 		expect(decorated).toEqual(userImages(openAIImage("file-1")));
-		expect(await manager.decorateContext(context, unsupportedModel)).toBe(context);
+		expect((await manager.decorateContext(context, unsupportedModel)).context).toBe(context);
 		expect(uploads()).toBe(1);
 
 		await manager.invalidateContext(decorated, openAIModel);
 		expect(manager.status().entries).toBe(0);
-		expect(await manager.decorateContext(context, openAIModel)).toEqual(userImages(openAIImage("file-2")));
+		expect((await manager.decorateContext(context, openAIModel)).context).toEqual(userImages(openAIImage("file-2")));
 		expect(uploads()).toBe(2);
 		expect(deleted).toEqual([]);
 		manager.save();
+	});
+
+	test("reports a cancelled decoration as an abort and deletes the upload it abandoned", async () => {
+		using dir = TempDir.createSync("omp-provider-file-abandoned-");
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		// The upload ignores its signal, so it still finishes after the only waiter aborted.
+		const { manager, deleted } = fileManager(dir, async () => {
+			started.resolve();
+			await release.promise;
+		});
+		const controller = new AbortController();
+		const decoration = manager.decorateContext(userImages(image), openAIModel, { signal: controller.signal });
+		await started.promise;
+		controller.abort();
+		await expect(decoration).rejects.toMatchObject({ name: "AbortError" });
+
+		release.resolve();
+		await Bun.sleep(0);
+		expect(deleted).toEqual(["file-1"]);
+		expect(manager.status().entries).toBe(0);
 	});
 });

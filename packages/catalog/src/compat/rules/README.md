@@ -239,6 +239,8 @@ One object axis carries a computed form: `long-context-cost` accepts either the 
 
 `inline-media-byte-budget` is the most base64 characters of inline audio and video one request may carry (Google AI Ultra: 94,371,840), under the same gate. The coding agent reads it through `resolveInlineMediaByteBudget` for the size of one clip and of all clips in a request; unassigned hosts get its default of 20 MiB.
 
+`media-upload-byte-limit` is the largest audio or video file, in raw bytes, uploaded to the host's file store when it does not fit inline (Gemini Files API: 104,857,600), under the same gate. The coding agent reads it through `resolveMediaUploadByteLimit`.
+
 `catalog-endpoint-budgets #true` makes these host budgets apply whenever a request reaches the provider's own catalog endpoint (an unset `baseUrl`, or an `endpoint-hosts` host; see `isCatalogEndpointUrl`), for a hosted gateway whose compat names no official endpoint, or a first-party provider such as DeepSeek whose `openai-completions` compat resolves no `officialEndpoint`. Unassigned, they apply only on the official endpoint.
 
 `image-count-budget` is the most images one request may carry, archive frames, screenshots and imaged tool results combined. The coding agent reads it through `resolveImageCountBudget`, drops the oldest images past it, and caps snapcompact frames at it; unassigned hosts get a floor of 5. `official-image-count-budget` replaces it while the request reaches the host the rules describe (same gate as `inline-image-byte-budget`), for limits established on the host's own endpoint (Anthropic: 600, 100 on 200k-window models; Codex: 2,000; DeepSeek: 600); a custom or rerouted endpoint keeps `image-count-budget` (Anthropic 90, Codex 200, DeepSeek 5).

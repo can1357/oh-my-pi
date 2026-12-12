@@ -21,6 +21,8 @@ import {
 	formatByteSize,
 	formatDurationLong,
 	inlineMediaBudgetForModel,
+	type MediaLimitOptions,
+	mediaUploadLimitForModel,
 	omittedInlineMedia,
 	parseMediaTimeRange,
 	runFfmpeg,
@@ -503,11 +505,16 @@ function isAudioEncodingName(format: string): format is AudioEncodingName {
 
 /**
  * The audio contract `model`'s wire enforces: a host's `openaiAudioFormats` allowlist (which carries no duration
- * cap), else its API's `audio-input` rule. Undefined for an API neither describes.
+ * cap), else its API's `audio-input` rule. Undefined for an API neither describes. A recording the request path may
+ * upload can be as long as the upload limit.
  */
-function describedAudioInputTarget(model: Model): AudioInputTarget | undefined {
+function describedAudioInputTarget(model: Model, options?: MediaLimitOptions): AudioInputTarget | undefined {
 	const rule = resolveAudioInputRule(model);
-	const maxEncodedBytes = rule?.maxEncodedBytes ?? inlineMediaBudgetForModel(model).perClipChars;
+	const uploadLimit = mediaUploadLimitForModel(model, options);
+	const maxEncodedBytes =
+		uploadLimit !== undefined
+			? Math.ceil((uploadLimit * 4) / 3)
+			: (rule?.maxEncodedBytes ?? inlineMediaBudgetForModel(model).perClipChars);
 	const allowed = model.compat && "openaiAudioFormats" in model.compat ? model.compat.openaiAudioFormats : undefined;
 	if (allowed && allowed.length > 0) {
 		return {
@@ -528,8 +535,8 @@ function describedAudioInputTarget(model: Model): AudioInputTarget | undefined {
 }
 
 /** {@link describedAudioInputTarget}, or OpenAI Responses' contract for an API no rule describes. */
-export function audioInputTargetForModel(model: Model): AudioInputTarget {
-	return describedAudioInputTarget(model) ?? DEFAULT_AUDIO_INPUT_TARGET;
+export function audioInputTargetForModel(model: Model, options?: MediaLimitOptions): AudioInputTarget {
+	return describedAudioInputTarget(model, options) ?? DEFAULT_AUDIO_INPUT_TARGET;
 }
 
 /**

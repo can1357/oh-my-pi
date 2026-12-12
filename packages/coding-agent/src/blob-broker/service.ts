@@ -9,7 +9,13 @@
  */
 
 import * as path from "node:path";
-import { type Context, type ImageContent, type Model, messageImageBlocks } from "@oh-my-pi/pi-ai/types";
+import {
+	type Context,
+	type ImageContent,
+	type Model,
+	messageImageBlocks,
+	messageMediaBlocks,
+} from "@oh-my-pi/pi-ai/types";
 import { errorMessage, getBlobsDir, logger } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import * as snapcompact from "@oh-my-pi/snapcompact";
@@ -23,7 +29,6 @@ import type * as LocalBroker from "./broker";
 import type { BlobBackend } from "./broker";
 import { isServeKind } from "./destinations";
 import {
-	contextHasImages,
 	contextHasImageUrls,
 	contextHasProviderFiles,
 	decorateContextImages,
@@ -598,8 +603,14 @@ export class ImageUrlService {
 		model: Model,
 		sentFormEpoch?: number,
 		onSentFormsMoved?: () => number,
+		signal?: AbortSignal,
 	): Promise<Context> {
-		if (!contextHasImages(context)) return context;
+		let hasMedia = false;
+		for (const _ of messageMediaBlocks(context.messages)) {
+			hasMedia = true;
+			break;
+		}
+		if (!hasMedia) return context;
 		const position = Math.min(this.#providerFilePosition, this.#configs.length);
 		let decorated = context;
 		if (position > 0) {
@@ -610,7 +621,9 @@ export class ImageUrlService {
 				`range:0:${position}`,
 			);
 		}
-		if (this.#providerFiles) decorated = await this.#providerFiles.decorateContext(decorated, model);
+		if (this.#providerFiles) {
+			decorated = (await this.#providerFiles.decorateContext(decorated, model, { signal })).context;
+		}
 		if (position < this.#configs.length) {
 			decorated = await this.#decorateUrls(
 				decorated,
@@ -921,6 +934,11 @@ export class ImageUrlService {
 		}
 	}
 
+	/** Whether the `provider-files` backend is configured, so this service uploads media and drops rejected handles. */
+	get usesProviderFiles(): boolean {
+		return this.#providerFiles !== undefined;
+	}
+
 	/**
 	 * Advance one rejected image source. Provider-file rejection starts the
 	 * URL chain from its beginning. URL rejection resumes strictly after the
@@ -1050,6 +1068,9 @@ export function createImageUrlServiceFromSettings(
 	settings: Settings,
 	projectDir: string,
 	resolveCredential: ProviderFileCredentialResolver,
+	/** The file manager to share, asked for only when the `provider-files` backend is configured. */
+	providerFileManager: () => ProviderFileManager = () =>
+		createProviderFileManager(settings, projectDir, resolveCredential),
 ): ImageUrlService | undefined {
 	if (!cfgImagesUrlsEnabled.get(settings)) return undefined;
 	const configs = resolveBlobBrokerConfigs(settings, projectDir);
@@ -1064,16 +1085,21 @@ export function createImageUrlServiceFromSettings(
 		return undefined;
 	}
 	const savingsJournal = new BlobBrokerSavingsJournal(blobBrokerSavingsJournalPath(settings, projectDir));
-	const providerFiles =
-		providerFilePosition === undefined
-			? undefined
-			: new ProviderFileManager(
-					new ProviderFileCache(providerFileCachePath(settings, projectDir)),
-					resolveCredential,
-				);
 	return new ImageUrlService(projectDir, configs, {
-		providerFiles,
+		providerFiles: providerFilePosition === undefined ? undefined : providerFileManager(),
 		providerFilePosition: providerFilePosition ?? configs.length,
 		savingsJournal,
 	});
+}
+
+/** Build a {@link ProviderFileManager} over the settings' handle cache. */
+export function createProviderFileManager(
+	settings: Settings,
+	projectDir: string,
+	resolveCredential: ProviderFileCredentialResolver,
+): ProviderFileManager {
+	return new ProviderFileManager(
+		new ProviderFileCache(providerFileCachePath(settings, projectDir)),
+		resolveCredential,
+	);
 }
