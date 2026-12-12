@@ -1,3 +1,6 @@
+#[cfg(unix)]
+use std::env::var_os;
+
 use super::*;
 
 /// A session over the native filesystem that starts in `cwd` with exactly
@@ -110,6 +113,7 @@ async fn session_env_short_temp_matches_pwd_after_cd() {
 		.collect();
 	let config = ShellConfig {
 		session_env:   Some(env),
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -317,6 +321,7 @@ async fn session_env_does_not_export_git_repo_location_overrides() {
 	env.insert("OMP_GIT_ENV_PROBE".to_string(), "kept".to_string());
 	let config = ShellConfig {
 		session_env:   Some(env),
+		env_remove:    Vec::new(),
 		snapshot_path: None,
 		minimizer:     None,
 		filesystem:    Fs::native(),
@@ -335,6 +340,46 @@ async fn session_env_does_not_export_git_repo_location_overrides() {
 		.expect("run probe");
 
 	assert_eq!(fs::read_to_string(&out).expect("probe output"), "unset|kept");
+}
+
+/// A name in `env_remove` is absent from the environment the session starts
+/// from: the shell and a grandchild it starts see it unset, though the host
+/// process has it, while `session_env` can still set it. The probe name is
+/// one the test runner sets in the host and the shell never fills in itself
+/// (as it does `HOME`).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn env_remove_drops_host_names_from_the_shell_and_its_children() {
+	assert!(
+		var_os("CARGO_MANIFEST_DIR").is_some(),
+		"the probe needs CARGO_MANIFEST_DIR in the host environment"
+	);
+	let dir = tempfile::tempdir().expect("probe directory");
+	let out = dir.path().join("probe");
+	let out = quote_arg(out.to_str().expect("utf8 probe path"));
+	let cases = [(None, "unset|unset"), (Some("/session"), "/session|/session")];
+	for (session_value, expected) in cases {
+		let config = ShellConfig {
+			session_env:   session_value
+				.map(|value| HashMap::from([("CARGO_MANIFEST_DIR".to_owned(), value.to_owned())])),
+			env_remove:    vec!["CARGO_MANIFEST_DIR".to_owned()],
+			snapshot_path: None,
+			minimizer:     None,
+			filesystem:    Fs::native(),
+			seed:          None,
+			extras:        None,
+		};
+		let mut session = create_session(&config).await.expect("create_session");
+		let command = format!(
+			"printf '%s|' \"${{CARGO_MANIFEST_DIR-unset}}\" > {out}; sh -c 'sh -c \"printf %s \
+			 \\${{CARGO_MANIFEST_DIR-unset}}\"' >> {out}"
+		);
+		session
+			.run_test(command, &TestStdio::null())
+			.await
+			.expect("run probe");
+		assert_eq!(fs::read_to_string(dir.path().join("probe")).expect("probe output"), expected);
+	}
 }
 
 /// The per-run env is the command's only: exported to what it runs, then

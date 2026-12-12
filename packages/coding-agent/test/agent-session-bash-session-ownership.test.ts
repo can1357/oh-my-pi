@@ -106,6 +106,7 @@ describe("AgentSession bash session ownership", () => {
 			shell,
 			args: isWindows ? ["/c"] : ["-c"],
 			env: { PATH: Bun.env.PATH ?? "", HOME: tempDir.path(), SHELL: shell },
+			envRemove: [],
 			prefix: undefined,
 		};
 		vi.spyOn(Settings.prototype, "getShellConfig").mockReturnValue(shellConfig);

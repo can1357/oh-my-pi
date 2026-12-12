@@ -187,6 +187,9 @@ export async function runInteractiveBashPty(
 							cwd: options.cwd,
 							timeoutMs: options.timeoutMs,
 							env: terminalEnv(options.env),
+							// The program is an omp process: without this it would inherit, and its shell
+							// copy, the denied names this process was launched with.
+							envRemove: settings.getShellConfig().envRemove,
 							signal: options.signal,
 							cols: grid.cols,
 							rows: grid.rows,

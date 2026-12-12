@@ -4,6 +4,7 @@
 
 ### Added
 
+- Added `bash.deniedEnvVars`, opt-in and empty by default: the names you list (the provider API keys are the recommended value in docs/settings.md) no longer reach bash tool commands (named services and commands run in an ACP client's terminal excepted), `!` commands or the programs they start, even when omp was launched with them ([#22325](https://github.com/can1357/oh-my-pi/pull/22325) by [@itskaism](https://github.com/itskaism)).
 - Choose `/effort persistent` or `--thinking persistent` on supported Codex models such as GPT-6.3 Astra for long-running work with a renewable task deadline.
 - Read a file or directory at a Git revision with `git://show/<rev>:<path>`, without checking it out.
 

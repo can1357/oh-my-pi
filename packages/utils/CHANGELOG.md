@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added an `envRemove` option to `getShellConfig()`: the listed names (none when omitted) are left out of the returned env and reported as `ShellConfig.envRemove`; `removeEnvNames()` drops names from a copied env, and `DEFAULT_ENV_DENYLIST` exports the provider API keys the Python kernel withholds ([#22325](https://github.com/can1357/oh-my-pi/pull/22325) by [@itskaism](https://github.com/itskaism)).
+
 ### Fixed
 
 - Truncated text no longer ends in a broken character (`�`) when the cut falls inside an emoji or other character outside the Basic Multilingual Plane ([#22589](https://github.com/can1357/oh-my-pi/pull/22589) by [@sarankumar1325](https://github.com/sarankumar1325)).

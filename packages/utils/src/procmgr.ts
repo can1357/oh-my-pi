@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { getAgentDir, MAIN_CONFIG_FILENAMES } from "./dirs";
 import { getDotenvProjectDir } from "./dotenv-pin";
-import { $env, filterChildShellEnv } from "./env";
+import { $env, filterChildShellEnv, removeEnvNames } from "./env";
 import { isExecutable } from "./executable";
 import { $which, $whichAll } from "./which";
 
@@ -11,6 +11,11 @@ export interface ShellConfig {
 	shell: string;
 	args: string[];
 	env: Record<string, string>;
+	/**
+	 * Variable names absent from `env`. A native shell or PTY start passes them as `envRemove`,
+	 * so they are also dropped from the environment it inherits from this process.
+	 */
+	envRemove: string[];
 	prefix: string | undefined;
 }
 
@@ -18,7 +23,11 @@ export interface ShellConfig {
 export interface ShellConfigOptions {
 	/** File path or runtime layer that supplied the active shell setting. */
 	configSource?: string;
+	/** Variable names child shells must not inherit; none when omitted. */
+	envRemove?: readonly string[];
 }
+/** {@link ShellConfigOptions.envRemove} when omitted: no names removed. */
+const NO_ENV_REMOVE: readonly string[] = [];
 /** Auto-resolved shell (no custom path); kept until {@link refreshShellConfigCache}. */
 let cachedDefaultShellConfig: ShellConfig | null = null;
 /** Config for the most recent custom `shellPath`; never served once the path is cleared. */
@@ -32,10 +41,12 @@ let capturedChildShellEnv: Record<string, string> | undefined;
 /**
  * Build the spawn environment (cached).
  */
-function buildSpawnEnv(shell: string): Record<string, string> {
+function buildSpawnEnv(shell: string, envRemove: readonly string[]): Record<string, string> {
 	const noCI = $env.PI_BASH_NO_CI || $env.CLAUDE_BASH_NO_CI;
+	const env = { ...(capturedChildShellEnv ?? filterChildShellEnv(Bun.env, getDotenvProjectDir())) };
+	removeEnvNames(env, envRemove);
 	return {
-		...(capturedChildShellEnv ?? filterChildShellEnv(Bun.env, getDotenvProjectDir())),
+		...env,
 		SHELL: shell,
 		GIT_EDITOR: "true",
 		GPG_TTY: "not a tty",
@@ -43,6 +54,11 @@ function buildSpawnEnv(shell: string): Record<string, string> {
 		CLAUDECODE: "1",
 		...(noCI ? {} : { CI: "true" }),
 	} as Record<string, string>;
+}
+
+/** Whether `config` was built for exactly these removed names, in this order. */
+function removesSameNames(config: ShellConfig, envRemove: readonly string[]): boolean {
+	return config.envRemove.length === envRemove.length && config.envRemove.every((name, i) => name === envRemove[i]);
 }
 
 /**
@@ -96,11 +112,12 @@ function getShellPrefix(): string | undefined {
 /**
  * Build full shell config from a shell path.
  */
-function buildConfig(shell: string): ShellConfig {
+function buildConfig(shell: string, envRemove: readonly string[]): ShellConfig {
 	return {
 		shell,
 		args: getShellArgs(shell),
-		env: buildSpawnEnv(shell),
+		env: buildSpawnEnv(shell, envRemove),
+		envRemove: [...envRemove],
 		prefix: getShellPrefix(),
 	};
 }
@@ -193,9 +210,11 @@ export function resolveWindowsShell(env: Record<string, string | undefined> = Bu
  *
  * Custom and auto-resolved configs are cached separately, so clearing
  * `shellPath` mid-process immediately falls back to the platform default.
+ * Either cache is rebuilt when `options.envRemove` names other variables.
  */
 export function getShellConfig(customShellPath?: string, options: ShellConfigOptions = {}): ShellConfig {
 	const configSource = options.configSource ?? path.join(getAgentDir(), MAIN_CONFIG_FILENAMES[0]);
+	const envRemove = options.envRemove ?? NO_ENV_REMOVE;
 	// 1. Check user-specified shell path. Validated even on the cached path so a
 	// broken shellPath surfaces its guidance error instead of being masked by an
 	// earlier successful resolution in the same process.
@@ -203,12 +222,14 @@ export function getShellConfig(customShellPath?: string, options: ShellConfigOpt
 		if (!fs.existsSync(customShellPath)) {
 			throw new Error(`Custom shell path not found: ${customShellPath}\nPlease update shellPath in ${configSource}`);
 		}
-		if (cachedCustomShellConfig?.shell !== customShellPath) {
-			cachedCustomShellConfig = buildConfig(customShellPath);
+		if (cachedCustomShellConfig?.shell !== customShellPath || !removesSameNames(cachedCustomShellConfig, envRemove)) {
+			cachedCustomShellConfig = buildConfig(customShellPath, envRemove);
 		}
 		return cachedCustomShellConfig;
 	}
-	cachedDefaultShellConfig ??= buildConfig(resolveDefaultShell());
+	if (!cachedDefaultShellConfig || !removesSameNames(cachedDefaultShellConfig, envRemove)) {
+		cachedDefaultShellConfig = buildConfig(resolveDefaultShell(), envRemove);
+	}
 	return cachedDefaultShellConfig;
 }
 

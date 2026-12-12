@@ -126,6 +126,39 @@ describe("refreshShellConfigCache", () => {
 		]);
 		expect(result).toEqual({ first: "from-home", afterMove: "from-home" });
 	});
+
+	// Utils removes nothing on its own: the caller's list (the coding agent's `bash.deniedEnvVars`) decides.
+	it("removes no names unless listed and rebuilds a cached config when the list changes", async () => {
+		const project = tempProject("");
+		const result = await probe(project, { OPENAI_API_KEY: "fake-key", OMP_DENY_PROBE_EXTRA: "fake-extra" }, [
+			"const pick = env => [env.OPENAI_API_KEY ?? null, env.OMP_DENY_PROBE_EXTRA ?? null];",
+			"const byDefault = pick(getShellConfig().env);",
+			'const listed = pick(getShellConfig(undefined, { envRemove: ["OMP_DENY_PROBE_EXTRA"] }).env);',
+			'const relisted = pick(getShellConfig(undefined, { envRemove: ["OPENAI_API_KEY"] }).env);',
+			"refreshShellConfigCache();",
+			"const refreshed = pick(getShellConfig().env);",
+			"process.stdout.write(JSON.stringify({ byDefault, listed, relisted, refreshed }));",
+		]);
+		expect(result).toEqual({
+			byDefault: ["fake-key", "fake-extra"],
+			listed: ["fake-key", null],
+			relisted: [null, "fake-extra"],
+			refreshed: ["fake-key", "fake-extra"],
+		});
+	});
+
+	it("rebuilds a cached custom shell config when the list changes", async () => {
+		const project = tempProject("");
+		const customShell = path.join(project, "sh");
+		fs.writeFileSync(customShell, "");
+		const result = await probe(project, { OPENAI_API_KEY: "fake-key", OMP_DENY_PROBE_EXTRA: "fake-extra" }, [
+			"const pick = env => [env.OPENAI_API_KEY ?? null, env.OMP_DENY_PROBE_EXTRA ?? null];",
+			`const byDefault = pick(getShellConfig(${JSON.stringify(customShell)}).env);`,
+			`const listed = pick(getShellConfig(${JSON.stringify(customShell)}, { envRemove: ["OMP_DENY_PROBE_EXTRA"] }).env);`,
+			"process.stdout.write(JSON.stringify({ byDefault, listed }));",
+		]);
+		expect(result).toEqual({ byDefault: ["fake-key", "fake-extra"], listed: ["fake-key", null] });
+	});
 });
 
 it.each([

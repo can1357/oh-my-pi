@@ -53,6 +53,7 @@ function hideActivePythonEnv(): () => void {
 		shell: "/bin/sh",
 		args: ["-c"],
 		env: { PATH: Bun.env.PATH ?? "", HOME: Bun.env.HOME ?? "" },
+		envRemove: [],
 		prefix: undefined,
 	});
 	return () => {

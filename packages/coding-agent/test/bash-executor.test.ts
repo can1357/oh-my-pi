@@ -83,6 +83,7 @@ function mockShellConfig(shell: string, env: Record<string, string>, args = ["-l
 		shell,
 		args,
 		env: { PATH: Bun.env.PATH ?? "", ...env },
+		envRemove: [],
 		prefix: undefined,
 	});
 }

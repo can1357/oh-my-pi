@@ -7,7 +7,7 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { $env, getPythonEnvDir } from "@oh-my-pi/pi-utils";
+import { $env, DEFAULT_ENV_DENYLIST, getPythonEnvDir } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../../config/settings";
 import { evalEnvPassthrough } from "../settings";
 import { systemPythonCandidates } from "./venv";
@@ -69,19 +69,6 @@ const WINDOWS_ENV_ALLOWLIST = new Set([
 	"USERPROFILE",
 	"USERNAME",
 	"WINDIR",
-]);
-
-const DEFAULT_ENV_DENYLIST = new Set([
-	"OPENAI_API_KEY",
-	"ANTHROPIC_API_KEY",
-	"GOOGLE_API_KEY",
-	"GEMINI_API_KEY",
-	"OPENROUTER_API_KEY",
-	"PERPLEXITY_API_KEY",
-	"PERPLEXITY_COOKIES",
-	"EXA_API_KEY",
-	"AZURE_OPENAI_API_KEY",
-	"MISTRAL_API_KEY",
 ]);
 
 const DEFAULT_ENV_ALLOW_PREFIXES = ["LC_", "XDG_", "PI_"];

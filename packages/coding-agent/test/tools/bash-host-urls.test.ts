@@ -224,6 +224,7 @@ describe("bash internal URLs outside the embedded shell", () => {
 			shell: "/bin/bash",
 			args: ["-c"],
 			env: { PATH: Bun.env.PATH ?? "", HOME: tempDir, TERM: "dumb" },
+			envRemove: [],
 			prefix: undefined,
 		});
 		return new BashTool({ ...session, hasUI: true });

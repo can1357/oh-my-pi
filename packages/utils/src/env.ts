@@ -85,28 +85,55 @@ const GIT_REPO_LOCATION_ENV_NAMES = [
 ] as const;
 
 /**
- * Removes {@link GIT_REPO_LOCATION_ENV_NAMES} from a copied child env in place.
+ * Provider credentials the Python kernel always drops; also the recommended
+ * value of the coding agent's `bash.deniedEnvVars` setting for child shells,
+ * which withholds nothing by default.
+ */
+export const DEFAULT_ENV_DENYLIST: readonly string[] = [
+	"OPENAI_API_KEY",
+	"ANTHROPIC_API_KEY",
+	"GOOGLE_API_KEY",
+	"GEMINI_API_KEY",
+	"OPENROUTER_API_KEY",
+	"PERPLEXITY_API_KEY",
+	"PERPLEXITY_COOKIES",
+	"EXA_API_KEY",
+	"AZURE_OPENAI_API_KEY",
+	"MISTRAL_API_KEY",
+];
+
+/**
+ * Removes every variable named in `names` from a copied child env in place.
  *
  * Windows environment lookups are case-insensitive, so a block that spells a
  * variable `git_dir` is just as binding there; match case-insensitively on
  * win32 and exactly elsewhere (POSIX env names are case-sensitive).
  */
-export function stripGitRepoLocationEnv(
+export function removeEnvNames(
 	env: Record<string, string>,
+	names: readonly string[],
 	platform: NodeJS.Platform = process.platform,
 ): void {
 	if (platform !== "win32") {
-		for (const name of GIT_REPO_LOCATION_ENV_NAMES) {
+		for (const name of names) {
 			delete env[name];
 		}
 		return;
 	}
-	const folded = new Set<string>(GIT_REPO_LOCATION_ENV_NAMES.map(name => name.toLowerCase()));
+	const folded = new Set<string>(names.map(name => name.toLowerCase()));
 	for (const key of Object.keys(env)) {
 		if (folded.has(key.toLowerCase())) {
 			delete env[key];
 		}
 	}
+}
+
+/** Removes {@link GIT_REPO_LOCATION_ENV_NAMES} from a copied child env in place ({@link removeEnvNames}). */
+export function stripGitRepoLocationEnv(
+	env: Record<string, string>,
+	platform: NodeJS.Platform = process.platform,
+): void {
+	removeEnvNames(env, GIT_REPO_LOCATION_ENV_NAMES, platform);
 }
 
 // Bun autoloads the project's dotenv files into `process.env` before user code
