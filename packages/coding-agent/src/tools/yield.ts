@@ -544,7 +544,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		return result;
 	}
 
-	/** True while the last reminder has pinned `toolChoice` to `yield`: the next accepted yield ends the run. */
+	/** True while the last reminder has pinned `toolChoice` to `yield`: the next accepted yield ends the run, unless it is a `batchOpen` workpool yield with a later yield in its message. */
 	#runEndsOnForcedYield(): boolean {
 		const owner = this.#session.getAgentSession?.();
 		return owner !== undefined && isLocalAgentSession(owner) && owner.forcedFinalYield;

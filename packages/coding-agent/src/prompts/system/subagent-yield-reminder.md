@@ -2,9 +2,9 @@
 {% if structured %}
 {% if workPool %}
 <system-reminder>
-Request budget crossed; in-flight turn stopped → forced wrap-up. MUST call `yield` NOW; the run ends after this one message.
+Request budget crossed; in-flight turn stopped → forced wrap-up. MUST call `yield` NOW; the run ends after this one message unless a `yield` is rejected, then resend that `key`.
 
-- Send every item you can complete in ONE message: one `yield` call per numbered `key`, in parallel, each report in `data`, `type` omitted. If blocked on an item, `yield` its `key` with `error`. Items not sent are not submitted.
+- Send one `yield` per remaining numbered `key` in ONE message, in parallel: the report in `data` (`type` omitted) for a finished item, `error` saying what is missing for an unfinished one. A key left out fails the whole batch, the items already sent included.
 - Do NOT call another tool or resume assignment; do not investigate further.
 </system-reminder>
 {% else %}
@@ -29,9 +29,9 @@ Last turn had no tool call → session idle. Reminder {{retryCount}} of {{maxRet
 {% if retryCount >= maxRetries %}
 {% if workPool %}
 
-This is the last reminder. Call `yield` now; do not call any other tool. Send every item you can in ONE message: one `yield` call per numbered `key`, in parallel. The run ends after that message; items you do not send are not submitted. First applicable:
-1. **Yield the items you can complete** — `yield` per numbered `key` with its report in `data`, `type` omitted. If it is incomplete, yield what you have and say what is missing.
-2. **Yield error** — only for a real, concrete, nameable blocker (missing file, unavailable API, contradictory spec): `yield` that item's `key` with `error` describing attempts and exact blocker. NEVER fabricate a "forced immediate-yield" or "system reminder required termination" reason; reminder not a blocker.
+This is the last reminder. Call `yield` now; do not call any other tool. Send one `yield` per remaining numbered `key` in ONE message, in parallel: a key left out fails the whole batch, the items already sent included. The run ends after that message unless a `yield` is rejected; then resend that `key`. For each key, first applicable:
+1. **Yield the item** — `yield` its numbered `key` with its report in `data`, `type` omitted. If it is incomplete, yield what you have and say what is missing.
+2. **Yield error** — only for a real, concrete, nameable blocker (missing file, unavailable API, contradictory spec): `yield` that `key` with `error` describing attempts and exact blocker. NEVER fabricate a "forced immediate-yield" or "system reminder required termination" reason; reminder not a blocker.
 
 {% else %}
 

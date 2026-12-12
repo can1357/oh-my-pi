@@ -4,6 +4,7 @@ import type { ToolCall } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { YieldTool } from "@oh-my-pi/pi-coding-agent/tools/yield";
 import { useSessionHarness } from "../helpers/agent-session-8";
 
@@ -53,5 +54,67 @@ describe("workpool yields under the forced last reminder", () => {
 			["b", false],
 		]);
 		expect(requests).toBe(1);
+	});
+
+	function toolSession(owner: { session?: AgentSession }, workPool: boolean): ToolSession {
+		return {
+			cwd: harness.cwd,
+			hasUI: false,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated({ "lsp.enabled": false, "edit.mode": "replace", "edit.enforceSeenLines": false }),
+			...(workPool
+				? {
+						getWorkPoolYieldItems: () => [
+							{ id: "p#1", index: 1 },
+							{ id: "p#2", index: 2 },
+						],
+					}
+				: {}),
+			getAgentSession: () => owner.session,
+		};
+	}
+
+	it.each([
+		[
+			"a later call that is not a yield",
+			true,
+			"w",
+			[
+				yieldCall("a", { key: 1, data: "one" }),
+				{
+					type: "toolCall",
+					id: "w",
+					name: "write",
+					arguments: { path: "marker", content: "x" },
+				} satisfies ToolCall,
+			],
+		],
+		[
+			"a later incremental section outside a workpool",
+			false,
+			"b",
+			[yieldCall("a", { type: ["a"], data: "one" }), yieldCall("b", { type: ["b"], data: "two" })],
+		],
+	])("ends the run on the first yield with %s", async (_name, workPool, later, content) => {
+		const owner: { session?: AgentSession } = {};
+		const tools = toolSession(owner, workPool);
+		const { session } = harness.create({
+			tools: [new YieldTool(tools), new WriteTool(tools)],
+			mock: { responses: [{ content }] },
+			agent: { getToolContext: toolCall => ({ toolCall }) as AgentToolContext },
+		});
+		owner.session = session;
+		session.forcedFinalYield = true;
+		const ends: Array<[string, boolean | undefined]> = [];
+		session.subscribe(event => {
+			if (event.type === "tool_execution_end") ends.push([event.toolCallId, event.isError]);
+		});
+		await session.prompt("go");
+		// The run ends on `a`, so the call after it is cancelled instead of running.
+		expect(ends).toEqual([
+			["a", false],
+			[later, true],
+		]);
 	});
 });

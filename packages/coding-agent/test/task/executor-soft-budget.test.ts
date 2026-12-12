@@ -10,6 +10,7 @@ import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { registerPersistedSubagents } from "@oh-my-pi/pi-coding-agent/registry/persisted-agents";
 import type { CreateAgentSessionOptions } from "@oh-my-pi/pi-coding-agent/sdk";
+import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { INTERRUPTED_TURN_ERROR } from "@oh-my-pi/pi-coding-agent/session/exit-diagnostics";
 import type { CustomMessage } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -263,6 +264,57 @@ describe("runSubprocess soft request budget", () => {
 		expect(fake.prompts[1]?.options).toMatchObject({ synthetic: true, toolChoice: { type: "tool", name: "yield" } });
 		expect(fake.prompts[1]?.text).toContain(expected);
 		expect(fake.prompts[1]?.text).not.toContain(absent);
+		if (workPool) expect(fake.prompts[1]?.text).toContain("`error` saying what is missing for an unfinished one");
+	});
+
+	it("a forced message's earlier keyed yield does not run the budget check while a later yield is pending", async () => {
+		const keyedEnd = (id: string, key: number, batchOpen: boolean) =>
+			({
+				type: "tool_execution_end",
+				toolCallId: id,
+				toolName: "yield",
+				result: {
+					content: [{ type: "text", text: "Result submitted." }],
+					details: {
+						status: "success",
+						key,
+						data: `item ${key}`,
+						type: ["notes"],
+						...(batchOpen ? { batchOpen } : {}),
+					},
+				},
+				isError: false,
+			}) as unknown as AgentSessionEvent;
+		const fake = scoutSession((handle, index) => {
+			if (index === 1) {
+				for (let i = 1; i <= 3; i++) handle.say(assistantText(`exploring ${i}`, i === 3 ? "aborted" : "stop"));
+				return;
+			}
+			// Requests 4-7 sit inside the grace window; the forced message's own request is the 8th,
+			// where the hard abort (3 + 5) fires once nothing it carries is still pending.
+			burn(handle, 4, "extra request");
+			handle.say({
+				role: "assistant",
+				content: [
+					{ type: "toolCall", id: "first", name: "yield", arguments: { key: 1, data: "item 1" } },
+					{ type: "toolCall", id: "second", name: "yield", arguments: { key: 2, data: "item 2" } },
+				],
+				stopReason: "toolUse",
+			});
+			handle.emit(keyedEnd("first", 1, true));
+			handle.emit(keyedEnd("second", 2, false));
+		});
+		Object.assign(fake.session, {
+			getWorkPoolYieldItems: () => [
+				{ id: "batch#1", index: 1 },
+				{ id: "batch#2", index: 2 },
+			],
+		});
+
+		const result = await runScout("BatchBudgetScout", fake, { outputSchema: {} });
+
+		expect(result.abortReason).toBeUndefined();
+		expect(result.extractedToolData?.yield).toHaveLength(2);
 	});
 
 	it("a budget hard-abort keeps the kept-alive agent adopted and messageable via irc", async () => {
