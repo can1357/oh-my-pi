@@ -865,9 +865,6 @@ function resolveOpenAIResponsesPolicy(
 	};
 	applyWireAxes(compat, axes.wire, api);
 	applyCompatOverrides(compat, spec.compat);
-	// An explicit endpoint opt-out takes precedence over the model's cache workaround.
-	// Unknown proxies also default to false, so check the supplied override here.
-	if (spec.compat?.supportsDeveloperRole === false) compat.uncachedInstructions = false;
 	overlayEffortMapAxis(compat, axes, spec.compat);
 	if (isXaiHost && "reasoningEffortMap" in axes.wire) {
 		// The rules carry the canonical first-party xAI effort map; re-assert it

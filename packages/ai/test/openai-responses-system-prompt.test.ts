@@ -60,9 +60,18 @@ it.each([
 		undefined,
 		DEVELOPER,
 	],
+	// Discovery seeds `supportsDeveloperRole: false` on proxies it cannot vouch for (LiteLLM);
+	// that default must not send the uncached field.
 	[
-		"GPT-6.3 Astra respects a proxy that explicitly rejects developer messages",
-		onProxy(bundled("gpt-6.3-astra"), { supportsDeveloperRole: false }),
+		"GPT-6.2 keeps developer messages when discovery defaults the developer role off",
+		onProxy(bundled("gpt-6.2-sol"), { supportsDeveloperRole: false }),
+		["First.", "Second."],
+		undefined,
+		DEVELOPER,
+	],
+	[
+		"a proxy opts GPT-6.3 Astra out with uncachedInstructions: false",
+		onProxy(bundled("gpt-6.3-astra"), { uncachedInstructions: false }),
 		["First.", "Second."],
 		"First.\n\nSecond.",
 		[],
