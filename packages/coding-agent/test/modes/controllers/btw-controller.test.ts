@@ -15,6 +15,7 @@ import { Shell, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { replaceTabs } from "@oh-my-pi/pi-coding-agent/utils/text-width";
 import { isUiNode, jsx, signal, type UiNode } from "@oh-my-pi/pi-tui";
+import { KITTY_PLACEHOLDER } from "@oh-my-pi/pi-tui/driver/images/kitty";
 import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
 import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
@@ -344,7 +345,8 @@ describe("BtwController", () => {
 		const panel = ctx.shell.dock.slot("btw").view();
 		if (!isUiNode(panel)) throw new Error("Expected a mounted /btw panel");
 		const capabilities = () => KITTY;
-		const images = driverImages(new TerminalImages({ capabilities }), capabilities);
+		const placeholders = signal(false);
+		const images = driverImages(new TerminalImages({ capabilities, placeholders }), capabilities);
 		const env = staticEnvironment(currentTheme(), { images });
 		const natural = paintNode(env, panel, 100);
 		expect(natural.fittable).toBe(true);
@@ -358,6 +360,10 @@ describe("BtwController", () => {
 		// Kitty places each row separately. Count the starts of the two pictures.
 		expect(fitted.filter((row, i) => fitted[i - 1] === "" && row.includes("\x1b_Ga=p"))).toHaveLength(2);
 		expect(paintNode(env, panel, 100, plain.length + 1).rows).toEqual(plain);
+		placeholders.set(true);
+		const grid = paintNode(env, panel, 100, height).rows;
+		expect(grid.length).toBeLessThanOrEqual(height);
+		expect(grid.slice(plain.length).join("")).toContain(KITTY_PLACEHOLDER);
 	});
 
 	it("keeps labels compact without graphics, with previews hidden and in terminal history", async () => {

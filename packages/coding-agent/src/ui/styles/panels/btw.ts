@@ -1,7 +1,7 @@
 /** Side-answer looks: the `<inject>` card and the `/btw` sheet. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { holdsImage } from "@oh-my-pi/pi-tui/driver/images/anchor";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { imageRows } from "@oh-my-pi/pi-tui/term/painters/image";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { wrap } from "@oh-my-pi/pi-tui/text/width";
@@ -75,8 +75,9 @@ export function paintSheet(node: UiNode, cx: PaintContext): Block {
 		const room = cx.height === undefined ? undefined : cx.height - rows.length;
 		if (room !== undefined && room < 2) break;
 		const height = room === undefined ? undefined : Math.max(1, Math.floor(room / (pictures.length - index)) - 1);
-		const preview = cx.paint(image, width, height).rows;
-		if (preview.some(holdsImage)) rows.push("", ...preview);
+		const area: PaintContext = height === undefined ? cx : Object.create(cx, { height: { value: height } });
+		const preview = imageRows(image, area, "");
+		if (preview && preview.state !== "fallback") rows.push("", ...preview.rows);
 	}
 	return { rows, fittable: true };
 }
