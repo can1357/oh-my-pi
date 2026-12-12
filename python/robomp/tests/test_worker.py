@@ -8,6 +8,7 @@ whether the workspace's omp session directory already holds a JSONL transcript.
 from __future__ import annotations
 
 import asyncio
+import os
 import stat
 from collections.abc import Callable
 from functools import partial
@@ -340,6 +341,32 @@ def test_build_extra_env_stages_agent_home(tmp_path: Path, settings: Settings, m
     assert (agent_home / ".agent" / "rules" / "rule.md").stat().st_mode & 0o777 == 0o644
     assert (agent_home / ".omp" / "agent").stat().st_mode & 0o777 == 0o755
     assert (agent_home / ".omp" / "agent" / "models.yml").stat().st_mode & 0o777 == 0o644
+
+
+def test_ensure_agent_run_dir_never_follows_a_planted_link(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Runs unprivileged: the grant uses the test user's own group, so the real
+    # chown/chmod calls succeed on files the test owns. Root takes the same
+    # path with group `omp`, so a mode change on `secret` here is a group
+    # grant root would make on whatever file a slot linked into ~/.omp/run.
+    agent_home = tmp_path / "agent-home"
+    clients = agent_home / ".omp" / "run" / "daemons" / "abc" / "clients"
+    clients.mkdir(parents=True)
+    presence = clients / "client.json"
+    presence.write_text("{}\n", encoding="utf-8")
+    secret = tmp_path / "outside" / "secret"
+    secret.parent.mkdir()
+    secret.write_text("secret\n", encoding="utf-8")
+    secret.chmod(0o600)
+    (agent_home / ".omp" / "run" / "planted").symlink_to(secret)
+    monkeypatch.setattr(worker, "_AGENT_HOME", agent_home)
+    monkeypatch.setattr(worker.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(worker.grp, "getgrnam", lambda _name: SimpleNamespace(gr_gid=os.getgid()))
+
+    worker._ensure_agent_run_dir()
+
+    assert oct(stat.S_IMODE(secret.stat().st_mode)) == "0o600"
+    assert oct(stat.S_IMODE(presence.stat().st_mode)) == "0o660"
+    assert oct(stat.S_IMODE(clients.stat().st_mode)) == "0o2770"
 
 
 @pytest.mark.asyncio

@@ -45,7 +45,13 @@ from robomp.host_tools import AbortController, ReleaseToolContext, ToolBindings,
 from robomp.issue_index import duplicate_candidates
 from robomp.natives_cache import NativesCache
 from robomp.natives_cache import compute_key as natives_compute_key
-from robomp.sandbox import GitTransport, Workspace, _prepare_slot_runtime_env, _safe_directory_env
+from robomp.sandbox import (
+    GitTransport,
+    Workspace,
+    _grant_group_tree,
+    _prepare_slot_runtime_env,
+    _safe_directory_env,
+)
 
 log = logging.getLogger(__name__)
 
@@ -208,6 +214,10 @@ def _ensure_agent_run_dir() -> None:
     must be able to create or enter regardless of which slot made them first.
     The tree stays group ``omp``, setgid, group-writable; slot subprocesses
     spawn with umask 0002 so their entries inherit group write.
+
+    Slots write this tree while root walks it, so the walk follows no link
+    (see ``_grant_group_tree``). Sockets, FIFOs and hard-linked files keep
+    their group and mode.
     """
     if os.geteuid() != 0:
         return
@@ -218,14 +228,7 @@ def _ensure_agent_run_dir() -> None:
         return
     try:
         run_dir.mkdir(parents=True, exist_ok=True)
-        for root, _dirs, files in os.walk(run_dir):
-            root_path = Path(root)
-            os.chown(root_path, -1, gid)
-            root_path.chmod(0o2770)
-            for name in files:
-                file_path = root_path / name
-                os.chown(file_path, -1, gid)
-                file_path.chmod(0o660)
+        _grant_group_tree(run_dir, dir_fd=None, gid=gid, dir_mode=lambda _mode: 0o2770, file_mode=lambda _mode: 0o660)
     except OSError as exc:
         log.warning("Failed to prepare agent run dir %s: %s", run_dir, exc)
 
@@ -943,6 +946,7 @@ def _capture_natives_cache(inputs: TaskInputs) -> None:
             workspace.repo_full_name,
             key,
             native_dir,
+            trusted_root=workspace.root.parent,
             source_workspace=workspace.workspace_key,
             expected_uid=inputs.slot_uid
             if inputs.slot_uid is not None and os.geteuid() == 0 and sys.platform == "linux"
