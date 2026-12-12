@@ -3472,6 +3472,40 @@ export class Settings {
 			raw.display = { ...displayObj, toolActivity: legacyHideToolActivity ? "hidden" : "detailed" };
 		}
 
+		// display.showTokenUsage / display.showTurnTime (booleans) -> display.usage.items. The
+		// turn footer always showed, so its items stay; `showTokenUsage` added the request row's
+		// metrics and `showTurnTime` its Δ. Nested values win over quoted-dotted ones; an explicit
+		// item list wins over both.
+		const usageDisplayObj = isRecord(raw.display) ? raw.display : undefined;
+		const legacyUsageFlag = (leaf: string): boolean | undefined => {
+			const nested = usageDisplayObj?.[leaf];
+			const flat = raw[`display.${leaf}`];
+			if (usageDisplayObj) delete usageDisplayObj[leaf];
+			delete raw[`display.${leaf}`];
+			return typeof nested === "boolean" ? nested : typeof flat === "boolean" ? flat : undefined;
+		};
+		const legacyShowTokenUsage = legacyUsageFlag("showTokenUsage");
+		const legacyShowTurnTime = legacyUsageFlag("showTurnTime");
+		const usageObj = isRecord(usageDisplayObj?.usage) ? usageDisplayObj.usage : undefined;
+		// An explicit `false` writes the turn defaults so it still overrides a lower layer's `true`.
+		// Without request rows, Δ never showed: `showTurnTime` alone changes nothing.
+		const hasExplicitItems = usageObj?.items !== undefined || raw["display.usage.items"] !== undefined;
+		if (legacyShowTokenUsage !== undefined && !hasExplicitItems) {
+			const items = ["turn.time", "turn.tokens", "turn.cost"];
+			if (legacyShowTokenUsage) {
+				items.push(
+					"request.stamp",
+					"request.input",
+					"request.output",
+					"request.cache",
+					"request.ttft",
+					"request.rate",
+				);
+				if (legacyShowTurnTime) items.push("request.delta");
+			}
+			raw.display = { ...usageDisplayObj, usage: { ...usageObj, items } };
+		}
+
 		// inlineToolDescriptors: boolean -> enum (auto | on | off). The old
 		// `true`/`false` mapped directly onto inline-on/inline-off, so preserve
 		// the user's explicit choice; new installs get the `auto` default that

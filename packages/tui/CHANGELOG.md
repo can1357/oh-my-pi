@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Persistent thinking now uses a single infinity symbol in the Unicode and Nerd Font presets.
+### Fixed
+
+- Fixed long sessions in Tern losing recent prompts and replies while keeping old tool cards ([#22592](https://github.com/can1357/oh-my-pi/pull/22592) by [@kevcube](https://github.com/kevcube)).
+
+## [19.5.1] - 2026-12-11
+
+### Added
+
+- Set `TERN_TSP=0` to use omp’s text interface instead of Tern’s native surfaces for a single run, even when `PI_TUI_NATIVE=1` is set. This has the same effect as setting `PI_TUI_NATIVE=0`.
+
 ## [19.5.0] - 2026-12-11
 
 ### Added

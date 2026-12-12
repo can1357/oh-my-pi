@@ -2,13 +2,15 @@
 
 ## [Unreleased]
 
+## [19.5.1] - 2026-12-11
+
 ### Changed
 
-- `readerImagesReadResults()` now supports `"catalog-endpoint"` rules from `snapcompact-image-reads`, restricting host-scoped `read`-result imaging to direct requests against the provider's own catalog endpoint ([#22401](https://github.com/can1357/oh-my-pi/pull/22401) by [@will-bogusz](https://github.com/will-bogusz))
+- `readerImagesReadResults()` now supports `"catalog-endpoint"` rules in `snapcompact-image-reads`, allowing host-scoped `read` results to be rendered as images only for requests sent directly to the provider’s own catalog endpoint ([#22401](https://github.com/can1357/oh-my-pi/pull/22401) by [@will-bogusz](https://github.com/will-bogusz)).
 
 ### Fixed
 
-- Foveated snapcompact archives now respect per-reader maximum frame-size limits for dense middle frames, keeping 2048px Gemini middle frames legible (`256x93`) instead of rendering `8on16-bw` (`256x128`) grids ([#22399](https://github.com/can1357/oh-my-pi/pull/22399) by [@will-bogusz](https://github.com/will-bogusz))
+- Foveated archives now honor each reader’s maximum frame size when rendering dense middle frames, keeping them legible at Gemini’s 2048 px limit ([#22399](https://github.com/can1357/oh-my-pi/pull/22399) by [@will-bogusz](https://github.com/will-bogusz)).
 
 ## [19.4.5] - 2026-12-05
 

@@ -509,7 +509,7 @@ export function maskAssistantMessage(
 				}
 				case "toolCall": {
 					let { providerMetadata } = block;
-					if (providerMetadata !== undefined) {
+					if (providerMetadata?.type === "computer") {
 						const actions = mapChanged(providerMetadata.actions, action =>
 							action.type === "type" ? maskTextFields(action, ["text"], redact) : action,
 						);

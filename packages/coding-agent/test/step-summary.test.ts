@@ -6,7 +6,8 @@ import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-regis
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { getSettingsForTab } from "@oh-my-pi/pi-coding-agent/config/settings-defs";
 import { createSettingsHost } from "@oh-my-pi/pi-coding-agent/config/settings-ui";
-import { cfgDisplayShowTokenUsage } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgDisplayUsageItems } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { DEFAULT_USAGE_ITEMS } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/usage-row";
 import { SecretObfuscator } from "@oh-my-pi/pi-coding-agent/secrets/obfuscator";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { journalCompletion } from "@oh-my-pi/pi-coding-agent/session/model-usage-journal";
@@ -185,10 +186,10 @@ describe("step summaries setting", () => {
 
 		expect(stepSummaries.condition()).toBe(false);
 
-		cfgDisplayShowTokenUsage.set(Settings.instance, true);
+		cfgDisplayUsageItems.set(Settings.instance, [...DEFAULT_USAGE_ITEMS, "request.input"]);
 		expect(stepSummaries.condition()).toBe(true);
 
-		cfgDisplayShowTokenUsage.set(Settings.instance, false);
+		cfgDisplayUsageItems.set(Settings.instance, [...DEFAULT_USAGE_ITEMS]);
 		expect(stepSummaries.condition()).toBe(false);
 	});
 });

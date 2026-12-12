@@ -823,7 +823,9 @@ describe("AgentSession message pipeline", () => {
 
 		expect(contexts).toHaveLength(1);
 		const outboundImages = contexts[0]!.messages
-			.flatMap(message => (typeof message.content === "string" ? [] : message.content))
+			.flatMap((message): readonly { type: string }[] =>
+				typeof message.content === "string" ? [] : message.content,
+			)
 			.filter((part): part is ImageContent => part.type === "image");
 		expect(outboundImages).toHaveLength(1);
 		expect(outboundImages[0]!.mimeType).not.toBe("image/webp");

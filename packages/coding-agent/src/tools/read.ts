@@ -1,7 +1,7 @@
 import { isReadableUrlPath, type ReadToolDetails } from "./details/read";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { notebookToEditableText, VcsTreeNodeKind } from "@oh-my-pi/pi-natives";
+import { notebookToEditableText } from "@oh-my-pi/pi-natives";
 import { type } from "@oh-my-pi/omptype";
 import type {
 	AgentTool,
@@ -10,7 +10,7 @@ import type {
 	AgentToolUpdateCallback,
 	ToolTier,
 } from "@oh-my-pi/pi-agent-core";
-import { completeSimple, type ImageContent, type TextContent } from "@oh-my-pi/pi-ai";
+import { completeSimple, type ImageContent, type TextContent, type UserContentBlock } from "@oh-my-pi/pi-ai";
 import {
 	BINARY_SNIFF_BYTES,
 	type ImageMetadata,
@@ -30,13 +30,7 @@ import { peekFile } from "@oh-my-pi/pi-utils/peek-file";
 import { cfgDisasmBackend, databaseOwner, isExecutableFile } from "../disasm";
 import { normalizeToLF } from "../edit/normalize";
 import { isRemoteTextWritable, writeRemoteMirror } from "../edit/remote-mirror";
-import {
-	contentTypeForPath,
-	formatDirectoryListing,
-	writeResourceBackingFile,
-} from "../internal-urls/filesystem-resource";
-import { archiveFormatFromPath } from "@oh-my-pi/pi-utils/ar";
-import { rejectNonLocalPathsForRev, resolveGitRev, toRepoRelPath } from "./git-rev";
+import { writeResourceBackingFile } from "../internal-urls/filesystem-resource";
 import { getEditStore, recordFullySeenRows } from "../edit/store";
 import { extractUriScheme, InternalUrlRouter, type SchemeSpec, sessionResolveContext } from "../internal-urls";
 import { elicitHandler } from "../mcp/elicitation";
@@ -92,7 +86,7 @@ import { executeReadUrl, fetchReadUrl, parseReadUrlTarget, type ReadUrlEntry } f
 import { earlierCalls, type FileTouchingTool, fileOrder } from "./earlier-calls";
 import { truncateForPrompt } from "./approval";
 import { approvalDirectoryKey } from "./approval-cache";
-import { approvalRevKey, approvalTargetKey, approvalTargetNamesFile, isApprovalPublicUrl } from "./approval-targets";
+import { approvalTargetKey, approvalTargetNamesFile, isApprovalPublicUrl } from "./approval-targets";
 import { resolveArtifactSpillThreshold, resolveInlineByteCapBudget, resolveOutputMaxColumns } from "./output-meta";
 import {
 	expandPath,
@@ -117,7 +111,6 @@ import {
 	buildInMemoryTextResult,
 	contiguousLineNumbers,
 	countTextLines,
-	decodeUtf8Text,
 	formatLineEntriesWithMode,
 	formatReadHashlineHeader,
 	formatSummaryElisionFooter,
@@ -162,6 +155,8 @@ import {
 	type VideoMetadata,
 	type VideoPng,
 } from "../utils/video";
+import { AudioError, type AudioMetadata, formatAudioDetails, prepareAudioContent, probeAudio } from "../utils/audio";
+import { audioMimeForPath, isAudioPath } from "../utils/audio-preview";
 import { isVideoPath } from "../utils/video-preview";
 import {
 	isMultiRange,
@@ -427,7 +422,7 @@ function blockContextLineText(
 
 /** Prefix the suffix-match notice to the first text block of `content` when the path was suffix-resolved. */
 function noteSuffixResolution(
-	content: ReadonlyArray<TextContent | ImageContent>,
+	content: ReadonlyArray<UserContentBlock>,
 	suffixResolution: ReadToolDetails["suffixResolution"],
 ): void {
 	if (!suffixResolution) return;
@@ -911,12 +906,6 @@ interface LocatedRead {
 
 interface FilesystemReadOptions {
 	located?: LocatedRead;
-	/** Explicit selector for virtual backing files (e.g. git-rev) without a registered URL scheme. */
-	sel?: string;
-	/** Marks the backing file as immutable even without a `located` URL. */
-	immutable?: boolean;
-	/** Model-facing path naming a temp backing file without a `located` URL in messages; hints never use it. */
-	displayPath?: string;
 	question?: string;
 	/** Model-facing path for `?q=` hints; defaults to the displayed file path. */
 	questionPath?: string;
@@ -971,14 +960,7 @@ const MAX_IMAGE_SIZE = MAX_IMAGE_INPUT_BYTES;
 
 const readSchema = type({
 	path: type("string").describe("Local path, internal URI, or URL; selectors inline."),
-	"rev?": type("string").describe(
-		"Git revision (branch, tag, or commit SHA) to read from instead of the working tree.",
-	),
 });
-
-const MAX_READ_TREE_BLOB_BYTES = 32 * 1024 * 1024;
-/** A symlink blob holds only its target path; anything larger is not a target worth loading. */
-const MAX_SYMLINK_TARGET_BYTES = 4096;
 
 /** Range and display arguments other harnesses' read tools take, translated into inline `path` selectors. */
 const RANGE_ARGUMENT_KEYS = [
@@ -1386,8 +1368,8 @@ function joinReadList(
 	list: ReadList,
 	resultOf: (part: ShapePart<ReadToolDetails>) => AgentToolResult<ReadToolDetails>,
 	hints?: ReadonlyMap<ShapePart<ReadToolDetails>, string>,
-): { content: Array<TextContent | ImageContent>; layout: (string | number)[]; parts: ShapePart<ReadToolDetails>[] } {
-	const content: Array<TextContent | ImageContent> = [];
+): { content: Array<UserContentBlock>; layout: (string | number)[]; parts: ShapePart<ReadToolDetails>[] } {
+	const content: Array<UserContentBlock> = [];
 	const layout: (string | number)[] = [];
 	const parts: ShapePart<ReadToolDetails>[] = [];
 	let block: (string | number)[] = [];
@@ -1562,15 +1544,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	readonly approvalCacheTargets = (args: unknown): readonly string[] | undefined => {
 		const rawPath = args && typeof args === "object" && "path" in args ? String(args.path ?? "") : "";
 		if (rawPath.length === 0) return undefined;
-		const rawRev =
-			args && typeof args === "object" && "rev" in args && typeof args.rev === "string" ? args.rev.trim() : "";
 		const withoutImageQuestion = splitImageQuestionTarget(rawPath).path;
-		if (rawRev) {
-			// At a revision a selector-shaped suffix is always a selector (no literal `notes:1` entry is
-			// probed), so one grant on the base path covers every range of that file at that revision.
-			const key = approvalTargetKey(this.session.cwd, splitPathAndSel(withoutImageQuestion).path);
-			return key === undefined ? undefined : [approvalRevKey(rawRev, key)];
-		}
 		const router = InternalUrlRouter.instance();
 		// Authorization must key what execution reads: an existing literal file like `notes:1` is
 		// read literally, so its grant belongs to `notes:1`, not to `notes`.
@@ -1593,11 +1567,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	};
 	readonly formatApprovalDetails = (args: unknown): string[] => {
 		const rawPath = args && typeof args === "object" && "path" in args ? String(args.path ?? "") : "";
-		const rawRev =
-			args && typeof args === "object" && "rev" in args && typeof args.rev === "string" ? args.rev.trim() : "";
-		const details = [`Path: ${rawPath.length > 0 ? truncateForPrompt(rawPath) : "(missing)"}`];
-		if (rawRev) details.push(`Revision: ${truncateForPrompt(rawRev)}`);
-		return details;
+		return [`Path: ${rawPath.length > 0 ? truncateForPrompt(rawPath) : "(missing)"}`];
 	};
 	/**
 	 * The file or folder this read looks at, keyed as {@link approvalCacheTargets} keys it; none for one web URL;
@@ -1605,9 +1575,6 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	 * stay ordered with writes to that file and its conflict URLs; `undefined` when the handler cannot name it.
 	 */
 	touchedFiles(args: unknown): readonly string[] | undefined {
-		if (args && typeof args === "object" && "rev" in args && typeof args.rev === "string" && args.rev.trim()) {
-			return [];
-		}
 		const readPath = args && typeof args === "object" && "path" in args ? String(args.path ?? "") : "";
 		if (isSingleWebUrl(readPath)) return [];
 		if (readPath.includes(";")) return undefined;
@@ -1787,6 +1754,61 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	 * frame (`:412` frame index, `:1h5m42s`/`:90s` timestamp). Both ride the
 	 * image pipeline so model context sees real pixels plus a metadata block.
 	 */
+	async #readAudioFile(
+		absolutePath: string,
+		fileSize: number,
+		suffixResolution: { from: string; to: string } | undefined,
+		signal?: AbortSignal,
+	): Promise<AgentToolResult<ReadToolDetails>> {
+		const resolvedDisplayPath = formatPathRelativeToCwd(absolutePath, this.session.cwd);
+		const mimeType = audioMimeForPath(absolutePath);
+		const applySuffix = (text: string): string =>
+			suffixResolution ? prependSuffixResolutionNotice(text, suffixResolution) : text;
+		let meta: AudioMetadata;
+		try {
+			meta = await probeAudio(absolutePath, signal);
+		} catch (error) {
+			if (error instanceof AudioError) throw new ToolError(error.message);
+			throw error;
+		}
+		const detailsLine = formatAudioDetails(resolvedDisplayPath, meta, fileSize, mimeType);
+		const activeModel = this.session.getActiveModel?.();
+		const supportsAudio = activeModel?.input.includes("audio") === true;
+		if (!supportsAudio) {
+			return toolResult<ReadToolDetails>({
+				resolvedPath: absolutePath,
+				contentType: mimeType,
+				fileSize,
+				suffixResolution,
+			})
+				.text(applySuffix(`${detailsLine}\n(active model does not support native audio input)`))
+				.sourcePath(absolutePath)
+				.done();
+		}
+		const kept = await this.session.keepMediaFile?.(absolutePath, "audio");
+		try {
+			const prepared = await prepareAudioContent(absolutePath, {
+				signal,
+				sourcePath: kept?.url ?? absolutePath,
+				meta,
+				mimeType,
+			});
+			const note = prepared.transcoded ? "\n(transcoded to audio/mp4 for inline Responses input)" : "";
+			return toolResult<ReadToolDetails>({
+				resolvedPath: absolutePath,
+				contentType: prepared.audio.mimeType,
+				fileSize,
+				suffixResolution,
+			})
+				.content([{ type: "text", text: applySuffix(`${detailsLine}${note}`) }, prepared.audio])
+				.sourcePath(absolutePath)
+				.done();
+		} catch (error) {
+			if (error instanceof AudioError) throw new ToolError(error.message);
+			throw error;
+		}
+	}
+
 	async #readVideoFile(
 		absolutePath: string,
 		sel: string | undefined,
@@ -1813,7 +1835,56 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			if (error instanceof VideoError) throw new ToolError(error.message);
 			throw error;
 		}
-		if (!(this.session.getActiveModel?.()?.input.includes("image") ?? true)) {
+		// Audio-only WebM containers share the `.webm` extension with video.
+		if (!meta.videoCodec && meta.audioCodec && selector === null) {
+			return this.#readAudioFile(absolutePath, fileSize, suffixResolution, signal);
+		}
+		const activeModel = this.session.getActiveModel?.();
+		const supportsVideoRead =
+			activeModel?.compat !== undefined &&
+			"supportsVideoRead" in activeModel.compat &&
+			activeModel.compat.supportsVideoRead === true;
+		if (supportsVideoRead && selector === null) {
+			const kept = await this.session.keepMediaFile?.(absolutePath, "video");
+			const sourcePath = kept?.url ?? absolutePath;
+			const videoId = `vid_r_${Bun.hash(sourcePath).toString(36).slice(0, 12)}`;
+			let preview: ImageContent | undefined;
+			try {
+				const sheet = await buildVideoContactSheetPng(absolutePath, meta, signal);
+				preview = { type: "image", data: sheet.png.data, mimeType: sheet.png.mimeType };
+			} catch {
+				// Contact sheet is only needed as a fallback when switching to a non-video_read model.
+			}
+			const text = applySuffix(
+				`Video: ${formatVideoDetails(resolvedDisplayPath, meta, fileSize, mimeType)}\nAttached for native video_read inspection (video_id: ${videoId}).`,
+			);
+			return toolResult<ReadToolDetails>({
+				resolvedPath: absolutePath,
+				contentType: mimeType,
+				fileSize,
+				suffixResolution,
+			})
+				.content([
+					{ type: "text", text },
+					{
+						type: "video",
+						videoId,
+						sourcePath,
+						mimeType: mimeType ?? "video/mp4",
+						...(preview ? { preview } : {}),
+						metadata: {
+							...(meta.durationSec !== undefined ? { durationSeconds: meta.durationSec } : {}),
+							...(meta.width !== undefined ? { width: meta.width } : {}),
+							...(meta.height !== undefined ? { height: meta.height } : {}),
+							...(meta.fps !== undefined ? { sourceFps: meta.fps } : {}),
+							hasAudio: meta.audioCodec !== undefined,
+						},
+					},
+				])
+				.sourcePath(absolutePath)
+				.done();
+		}
+		if (!(activeModel?.input.includes("image") ?? true)) {
 			const hint =
 				"\n\nIf you want to see the video, read a frame with " +
 				`${resolvedDisplayPath}:<timestamp> (e.g. :0:05) or ${resolvedDisplayPath}:<frame> (e.g. :412).`;
@@ -2047,7 +2118,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const rawSelector = isRawSelector(parsed);
 
 		// ACP bridge first — the editor's in-memory buffer is source of truth.
-		const bridgePromise = allowBridge && !immutable ? routeReadThroughBridge(this.session, absolutePath) : undefined;
+		const bridgePromise = allowBridge ? routeReadThroughBridge(this.session, absolutePath) : undefined;
 		if (bridgePromise !== undefined) {
 			try {
 				const bridgeText = await bridgePromise;
@@ -2293,8 +2364,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				);
 		const displayTarget = InternalUrlRouter.instance().locateSync(effectiveParams.path);
 		if (displayTarget && result.details) result.details.displayTarget = displayTarget;
-		const repeatReadKey = params.rev ? `${effectiveParams.path}@${params.rev}` : effectiveParams.path;
-		appendRepeatReadHint(this.session, repeatReadKey, result);
+		appendRepeatReadHint(this.session, effectiveParams.path, result);
 		return result;
 	}
 
@@ -2345,9 +2415,6 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	): Promise<AgentToolResult<ReadToolDetails>> {
 		const programmatic = toolContext?.programmatic === true;
 		let { path: readPath } = params;
-		if (params.rev !== undefined) {
-			return this.#readAtGitRev(readPath, params.rev, signal, toolContext, plainWindow);
-		}
 		if (readPath.startsWith("file://")) {
 			readPath = expandPath(readPath);
 		}
@@ -2519,128 +2586,6 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		return { ...result, details };
 	}
 
-	async #readAtGitRev(
-		rawPath: string,
-		rev: string,
-		signal: AbortSignal | undefined,
-		toolContext: AgentToolContext | undefined,
-		plainWindow: boolean | undefined,
-	): Promise<AgentToolResult<ReadToolDetails>> {
-		const programmatic = toolContext?.programmatic === true;
-		rejectNonLocalPathsForRev([rawPath]);
-		const imageQuestion = splitImageQuestionTarget(rawPath);
-		const readPath = imageQuestion.path;
-		const question = imageQuestion.question;
-		const gitRev = await resolveGitRev(this.session, rev, signal);
-		// At a revision a selector-shaped suffix is always a selector, never part of a tree entry's name, so
-		// execution reads the file `approvalCacheTargets` keys. Other colons (`backup.zip:notes`) stay in the name.
-		const { path: rawBasePath, sel } = splitPathAndSel(readPath);
-		const parsedSel = parseSel(sel);
-		if (sel !== undefined && parsedSel.kind === "none") {
-			throw new ToolError(
-				`Invalid selector ':${sel}' on '${rawBasePath}'. Use :N, :N-M, :N+K, :N- (open-ended), :-N (last N lines), a comma-separated list of ranges, :raw, :img for SVG rendering, or a range combined with raw (e.g. :raw:50-100).`,
-			);
-		}
-		if (parsedSel.kind === "conflicts") {
-			throw new ToolError("Cannot use :conflicts selector with `rev`.");
-		}
-
-		const expandedBase = expandPath(rawBasePath);
-		const absPath = path.resolve(this.session.cwd, expandedBase);
-		const rel = toRepoRelPath(gitRev.repoRoot, absPath);
-
-		const entry = await gitRev.repo.treeEntryInfo(gitRev.commitSha, rel, signal);
-		if (!entry) {
-			if (rawBasePath.includes(":") && archiveFormatFromPath(rawBasePath.split(":", 1)[0]) !== undefined) {
-				throw new ToolError(`Cannot combine \`rev\` with archive paths: ${rawBasePath}`);
-			}
-			throw new ToolError(`Path not found at git revision ${gitRev.rev}: ${rel || "."}`);
-		}
-
-		switch (entry.kind) {
-			case VcsTreeNodeKind.Tree: {
-				if (question !== undefined) throw new ToolError(IMAGE_QUESTION_SELECTOR_ERROR);
-				if (isMultiRange(parsedSel)) {
-					throw new ToolError("Multi-range line selectors are not supported for directory listings.");
-				}
-				const entries = await gitRev.repo.readTreeDir(gitRev.commitSha, rel, signal);
-				const listing = formatDirectoryListing(
-					entries.map(item => ({ name: item.name, isDirectory: item.kind === VcsTreeNodeKind.Tree })),
-				);
-				return buildInMemorySelectorResult(this.session, listing, parsedSel, {
-					details: { isDirectory: true, rev: gitRev.rev },
-					immutable: true,
-					entityLabel: "directory",
-					programmatic,
-				});
-			}
-			case VcsTreeNodeKind.Submodule:
-				if (question !== undefined) throw new ToolError(IMAGE_QUESTION_SELECTOR_ERROR);
-				return toolResult<ReadToolDetails>({ rev: gitRev.rev })
-					.text(`Submodule (gitlink) at ${rel} (${gitRev.rev})`)
-					.done();
-			case VcsTreeNodeKind.Symlink: {
-				if (question !== undefined) throw new ToolError(IMAGE_QUESTION_SELECTOR_ERROR);
-				if (entry.size > MAX_SYMLINK_TARGET_BYTES) {
-					throw new ToolError(
-						`Symlink '${rel}' at revision ${gitRev.rev} has a ${formatBytes(entry.size)} target, exceeding the ${formatBytes(MAX_SYMLINK_TARGET_BYTES)} limit.`,
-					);
-				}
-				const linkBlob = await gitRev.repo.readTreeBlob(gitRev.commitSha, rel, MAX_SYMLINK_TARGET_BYTES, signal);
-				const linkTarget = linkBlob.data.toString("utf8");
-				return toolResult<ReadToolDetails>({ rev: gitRev.rev })
-					.text(`Symlink at ${rel} (${gitRev.rev}) -> ${linkTarget}`)
-					.done();
-			}
-			case VcsTreeNodeKind.Blob: {
-				if (entry.size > MAX_READ_TREE_BLOB_BYTES) {
-					throw new ToolError(
-						`File '${rel}' at revision ${gitRev.rev} is ${formatBytes(entry.size)}, exceeding the ${formatBytes(MAX_READ_TREE_BLOB_BYTES)} read limit.`,
-					);
-				}
-				const blob = await gitRev.repo.readTreeBlob(gitRev.commitSha, rel, MAX_READ_TREE_BLOB_BYTES, signal);
-				const isPdf = rel.toLowerCase().endsWith(".pdf");
-				const text = !isPdf && parsedSel.kind !== "image" ? decodeUtf8Text(blob.data) : null;
-				if (text !== null) {
-					if (question !== undefined) throw new ToolError(IMAGE_QUESTION_SELECTOR_ERROR);
-					return buildInMemorySelectorResult(this.session, text, parsedSel, {
-						details: {
-							fileSize: entry.size,
-							rev: gitRev.rev,
-							contentType: contentTypeForPath(rel),
-						},
-						immutable: true,
-						entityLabel: "file",
-						sourcePath: undefined,
-						programmatic,
-						ignoreResultLimits: programmatic && isRawSelector(parsedSel),
-					});
-				}
-				const encodedRel = rel.split("/").map(encodeURIComponent).join("/");
-				const backing = await writeResourceBackingFile(
-					`git-rev://${gitRev.commitSha}/${crypto.randomUUID()}/${encodedRel}`,
-					blob.data,
-					contentTypeForPath(rel),
-				);
-				const result = await this.#readFilesystemPath(backing, {
-					sel,
-					immutable: true,
-					displayPath: rawBasePath,
-					question,
-					questionPath: readPath,
-					signal,
-					toolContext,
-					plainWindow,
-				});
-				if (result.details) {
-					result.details.rev = gitRev.rev;
-					delete result.details.resolvedPath;
-				}
-				return result;
-			}
-		}
-	}
-
 	/**
 	 * The filesystem read pipeline: directories, archives, sqlite, PDFs, video,
 	 * images, documents, notebooks, and streamed/paged text. `located` carries
@@ -2668,14 +2613,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		let { question } = options;
 		const rawImages = toolContext?.rawImages === true;
 		const programmatic = toolContext?.programmatic === true;
-		const immutable = options.immutable === true || located?.spec.immutable === true;
+		const immutable = located?.spec.immutable === true;
 		const displayMode = resolveFileDisplayMode(this.session, { immutable });
 		// Spill reads (`local://<N>.log`) keep the full lines the column cap elided from the original output.
 		const spillTarget = located && parseSpillUrl(located.url) !== undefined ? located.url : undefined;
 		const contextMaxColumns = resolveOutputMaxColumns(this.session.settings);
 		const maxColumns = spillTarget ? 0 : contextMaxColumns;
-		// In-body continuation hints name the URL for located reads, so paging stays on the URL. Any other
-		// read pages with a bare selector: a revision read's path alone would page the working-tree file.
+		// In-body continuation hints name the URL for located reads, so paging stays on the URL.
 		const selectorBase = located?.url ?? "";
 
 		// One suffix-glob memo per read call — archive, sqlite, and plain-path
@@ -2688,12 +2632,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		// stays separate so it cannot be mistaken for part of the resolved path.
 		let literalSplit = located
 			? { path: readPath, sel: located.sel }
-			: options.immutable
-				? { path: readPath, sel: options.sel }
-				: await splitPathAndSelPreferringLiteral(readPath, this.session.cwd);
+			: await splitPathAndSelPreferringLiteral(readPath, this.session.cwd);
 		const rawPathIsLiteral =
 			!located &&
-			!options.immutable &&
 			literalSplit.sel === undefined &&
 			(splitPathAndSel(readPath).sel !== undefined ||
 				(readPath.includes("?") && (await probeLiteralPathExists(readPath, this.session.cwd)) !== "missing"));
@@ -2980,8 +2921,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		// BMP and TIFF reach the model transcoded to PNG.
 		const transcodedMimeType =
 			imageHeader && !mimeType && !heifMimeType ? parseTranscodedImageMimeType(imageHeader) : null;
-		const resolvedDisplayPath =
-			located?.url ?? options.displayPath ?? formatPathRelativeToCwd(absolutePath, this.session.cwd);
+		const resolvedDisplayPath = located?.url ?? formatPathRelativeToCwd(absolutePath, this.session.cwd);
 		const shouldConvertWithMarkit = CONVERTIBLE_EXTENSIONS.has(ext);
 		// Profiler reports (macOS `sample` call trees, V8 `.cpuprofile` JSON):
 		// a whole-file read gets a bottleneck summary (hot paths, top self
@@ -3023,6 +2963,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 		if (isVideoPath(absolutePath)) {
 			return this.#readVideoFile(absolutePath, localTarget.sel, fileSize, suffixResolution, question, signal);
+		}
+		if (isAudioPath(absolutePath)) {
+			return this.#readAudioFile(absolutePath, fileSize, suffixResolution, signal);
 		}
 		if (parsed.kind === "image") {
 			({ content, details, sourcePath } = await this.#loadImageContent({
@@ -3226,7 +3169,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						undefined, // plain-file read: deterministic and fast, never abort mid-read
 						contextMaxColumns,
 						spillTarget,
-						!located && !immutable, // located/immutable virtual URLs read their backing file directly, as their handlers do
+						!located, // located URLs read their backing file directly, as their handlers do
 						immutable,
 					);
 					if (multiResult.bridgeResult) return multiResult.bridgeResult;
@@ -3240,8 +3183,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					// Try ACP bridge first — editor's in-memory buffer is source of truth.
 					// Request full text so local range rendering keeps normal context and line numbers.
 					// Located URLs read their backing file directly, as their handlers do.
-					const bridgePromise =
-						located || immutable ? undefined : routeReadThroughBridge(this.session, absolutePath);
+					const bridgePromise = located ? undefined : routeReadThroughBridge(this.session, absolutePath);
 					if (bridgePromise !== undefined) {
 						try {
 							const bridgeText = await bridgePromise;
