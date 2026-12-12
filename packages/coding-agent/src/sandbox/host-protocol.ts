@@ -22,6 +22,9 @@ import type {
 	GrepResult,
 	ListWorkspaceOptions,
 	ListWorkspaceResult,
+	PipeStreamInfo,
+	PipeStreamLineRequest,
+	PipeStreamLines,
 	PtyArgvStartOptions,
 	PtyRunResult,
 	ShellCommandRequest,
@@ -30,6 +33,8 @@ import type {
 	ShellFileChange,
 	ShellFsRequest,
 	ShellFsResponse,
+	ShellJobEvent,
+	ShellJobInfo,
 	ShellOptions,
 	ShellRunOptions,
 	ShellRunResult,
@@ -41,7 +46,7 @@ import type { ReadToolDetails } from "../tools/details/read";
 import type { ResolvedSqliteReadPath } from "../tools/read-sqlite";
 
 /** Bumped on every incompatible message change; the client refuses a host announcing another. */
-export const SANDBOX_HOST_PROTOCOL_VERSION = 6;
+export const SANDBOX_HOST_PROTOCOL_VERSION = 7;
 
 /** `ShellOptions` minus `filesystem` (a parent-side callback; runs bridge it per call instead). */
 export type HostShellOptions = Omit<ShellOptions, "filesystem">;
@@ -51,6 +56,10 @@ type HostRunSpec = Pick<ShellRunOptions, "command" | "cwd" | "env" | "timeoutMs"
 
 /** `PtyArgvStartOptions` minus the abort signal (the client turns an abort into `pty.kill`). */
 export type HostPtyStart = Omit<PtyArgvStartOptions, "signal">;
+
+/** A unit as the host reports it: its streams as of the report (stream 0's `lines` seeds notify). */
+export type HostJobInfo = ShellJobInfo & { streams: PipeStreamInfo[] };
+export type HostJobEvent = Omit<ShellJobEvent, "children"> & { children?: HostJobInfo[] };
 
 /** Present on `shell.run` when the parent supplied a filesystem for URL paths. */
 export interface HostRunFs {
@@ -136,10 +145,16 @@ export type HostRequest =
 			commands: string[] | null;
 			/** Absent from parents that predate it: the command keeps the host's proxy URLs. */
 			egress?: HostRunEgress;
+			/** Present: the run tracks its background units (`observeJobs`), at most `limit` of them. */
+			jobs?: { limit?: number };
 	  }
 	| { id: number; op: "shell.abort"; shell: number }
 	| { id: number; op: "shell.jobs"; shell: number }
-	| { id: number; op: "shell.held"; shell: number }
+	| { id: number; op: "shell.jobScan"; shell: number; token: number }
+	| { id: number; op: "shell.jobLines"; shell: number; token: number; stream: number; request: PipeStreamLineRequest }
+	| { op: "shell.jobCancel"; shell: number; token: number }
+	| { op: "shell.jobRelease"; shell: number; token: number }
+	| { op: "shell.jobWatch"; shell: number; token: number; on: boolean }
 	| { id: number; op: "shell.dispose"; shell: number }
 	| { id: number; op: "pty.start"; pty: number; start: HostPtyStart }
 	| { op: "pty.write"; pty: number; data: string }
@@ -173,10 +188,11 @@ export interface HostResults {
 	"shell.create": null;
 	"shell.fork": null;
 	"shell.adopt": boolean;
-	"shell.run": ShellRunResult;
+	"shell.run": Omit<ShellRunResult, "jobs"> & { jobs: HostJobInfo[] };
 	"shell.abort": null;
 	"shell.jobs": number;
-	"shell.held": HeldProcess[];
+	"shell.jobScan": PipeStreamInfo[] | null;
+	"shell.jobLines": PipeStreamLines | null;
 	"shell.dispose": null;
 	"pty.start": { pid: number };
 	"pty.kill": null;
@@ -225,7 +241,11 @@ export type HostEvent =
 	| { ev: "search.matches"; id: number; matches: GrepMatch[] }
 	| { ev: "pty.data"; pty: number; data: string }
 	| { ev: "pty.exit"; pty: number; result: PtyRunResult; error?: string }
-	| { ev: "log"; record: HostLogRecord };
+	| { ev: "log"; record: HostLogRecord }
+	/** A tracked unit of `shell` settled, or a watched stream of one grew. */
+	| { ev: "shell.job"; shell: number; event: HostJobEvent }
+	/** The externals `shell` holds changed. */
+	| { ev: "shell.held"; shell: number; held: HeldProcess[] };
 
 interface EncodedBytes {
 	$b: string;

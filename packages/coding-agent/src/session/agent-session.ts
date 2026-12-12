@@ -15028,7 +15028,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.hasPostPromptWork ||
 			livePythonKernelsOwnedBy(owner).length ||
 			hasVmContextOwnedBy(owner) ||
-			listLeftoverProcesses(this.sessionId, await heldShellProcesses(this.sessionId), [], () => []).length
+			listLeftoverProcesses(this.sessionId, heldShellProcesses(this.sessionId), [], () => []).length
 		) {
 			throw new Error(`Cannot freeze session ${this.sessionId}: an independent writer is still running`);
 		}

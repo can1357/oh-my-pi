@@ -51,6 +51,7 @@ import { loadDirenvEnv } from "./direnv";
 import {
 	hasShellJobTransport,
 	shellJobController,
+	type ShellJobHost,
 	type ShellJobLaunch,
 	type PublishedShellJob,
 	type ShellJobAdmission,
@@ -270,7 +271,7 @@ interface TraceSource {
 }
 
 /** The `Shell` surface `executeBash` drives: the native shell, or its proxy in a sandbox host. */
-interface ExecutionShell {
+interface ExecutionShell extends ShellJobHost {
 	run(
 		/** `egress`: the run's proxy credentials, and `touch`, its program tracking: only a sandboxed shell takes them. */
 		options: Omit<ShellRunOptions, "trace"> & {
@@ -286,8 +287,6 @@ interface ExecutionShell {
 	/** Carries what `fork` (a settled `fork()` of this shell) set into this shell's session. */
 	adopt(fork: ExecutionShell): boolean | Promise<boolean>;
 	liveBackgroundJobCount(): Promise<number>;
-	/** Externals the session holds; the sandboxed proxy asks its host. */
-	heldProcesses(): HeldProcess[] | Promise<HeldProcess[]>;
 	/** Set by sandboxed shells whose host is gone; such a cached session is dropped. */
 	readonly closed?: boolean;
 }
@@ -483,11 +482,8 @@ export async function drainAbortedShells(agentSessionKey: string | undefined): P
 async function retainShellWithLiveBackgroundJobs(shell: ExecutionShell, sessionKey: string): Promise<boolean> {
 	// Observed jobs have their own pins. A shell shared with unobserved runs (e.g. `!cmd`)
 	// still needs the old retention path if one of those left an external behind.
-	// Only a native shell observes jobs; a sandboxed shell's jobs always take this path.
 	const onlyObserved = () =>
-		shell instanceof Shell &&
-		hasShellJobTransport(shell) &&
-		!shell.heldProcesses().some(proc => proc.job === undefined);
+		hasShellJobTransport(shell) && !shell.heldProcesses().some(proc => proc.job === undefined);
 	if (onlyObserved()) return false;
 	let live: number;
 	try {
@@ -643,14 +639,14 @@ export function releaseShellSessions(agentSessionKey: string | undefined): void 
  * Covers what the `OMP_BASH_SESSION` environment scan cannot see (macOS hides platform
  * binaries' env), and tells the shell's `nohup` (which does not mask SIGHUP) apart.
  */
-export async function heldShellProcesses(agentSessionKey: string | undefined): Promise<HeldProcess[]> {
+export function heldShellProcesses(agentSessionKey: string | undefined): HeldProcess[] {
 	if (!agentSessionKey) return [];
 	const asyncPrefix = `${agentSessionKey}:async:`;
 	const owned = (key: string) => isShellSessionOwnedBy(key, agentSessionKey) || key.startsWith(asyncPrefix);
 	const shells: ExecutionShell[] = [];
 	for (const [key, shell] of shellSessions) if (owned(key)) shells.push(shell);
 	for (const [shell, key] of retainedShells) if (owned(key)) shells.push(shell);
-	return (await Promise.all(shells.map(shell => shell.heldProcesses()))).flat();
+	return shells.flatMap(shell => shell.heldProcesses());
 }
 
 /** Translate `ShellMinimizerSettings` into native `MinimizerOptions`, or `undefined` when disabled. */
@@ -1131,9 +1127,7 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 	}
 	// A fork's run settled: carry what it set into the session's shell, and keep
 	// the fork alive while background jobs it started run (dropping it kills them).
-	// Only a native shell publishes observed jobs; a sandboxed shell's jobs keep the retention path.
-	const jobShell = executionShell instanceof Shell ? executionShell : undefined;
-	const launch = options?.useUserShell || !jobShell ? undefined : options?.backgroundJobs;
+	const launch = options?.useUserShell ? undefined : options?.backgroundJobs;
 	const controller = launch && shellJobController(launch.manager);
 	let admission: ShellJobAdmission | undefined;
 	let published: PublishedShellJob[] | undefined;
@@ -1254,8 +1248,8 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 					...(seccompTracking && options?.ovnfs ? { PI_TOUCH_OVNFS: options.ovnfs } : {}),
 				}
 			: commandEnv;
-		if (controller && launch && jobShell) {
-			admission = controller.admit(jobShell, launch);
+		if (controller && launch) {
+			admission = controller.admit(executionShell, launch);
 		}
 		const runPromise = executionShell.run(
 			{
@@ -1296,12 +1290,12 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 		if (winner.kind === "timeout" || winner.kind === "abort") {
 			acceptingChunks = false;
 			const cleanupPromise = abortShell();
-			if (controller && admission && jobShell) {
+			if (controller && admission) {
 				const held = admission;
 				admission = undefined;
 				void runPromise
 					.then(
-						result => controller.discard(jobShell, result.jobs),
+						result => controller.discard(executionShell, result.jobs),
 						() => {},
 					)
 					.finally(() => held.release());
@@ -1337,9 +1331,9 @@ export async function executeBash(command: string, options?: BashExecutorOptions
 			timeoutTimer = undefined;
 		}
 
-		if (controller && launch && admission && jobShell && winner.result.jobs.length > 0) {
-			if (winner.result.cancelled || winner.result.timedOut) controller.discard(jobShell, winner.result.jobs);
-			else published = controller.publish(jobShell, winner.result.jobs, launch, admission);
+		if (controller && launch && admission && winner.result.jobs.length > 0) {
+			if (winner.result.cancelled || winner.result.timedOut) controller.discard(executionShell, winner.result.jobs);
+			else published = controller.publish(executionShell, winner.result.jobs, launch, admission);
 		}
 		// Handle timeout
 		if (winner.result.timedOut) {

@@ -620,6 +620,22 @@ describe.skipIf(!supported || !CONTAINED_SOURCE_RUNS)("agent bash in the sandbox
 		expect(toolText(result)).toContain("1");
 		expect(createTerminal).not.toHaveBeenCalled();
 	});
+
+	it("publishes a contained `&` unit as a proc:// job that settles", async () => {
+		const manager = new AsyncJobManager({});
+		try {
+			const tool = new BashTool(toolSession({ asyncJobManager: manager }));
+			const result = await tool.execute("call-contained-job", { command: "sleep 1 & echo x" });
+			const [job] = result.details?.backgroundJobs ?? [];
+			if (!job) throw new Error("expected a published contained job");
+			expect(toolText(result)).toContain(`proc://${job.id}`);
+			const row = manager.getJob(job.id);
+			await row?.promise;
+			expect(row?.status).toBe("completed");
+		} finally {
+			await manager.dispose();
+		}
+	});
 });
 
 describe.skipIf(!supported)("system prompt with the sandbox active", () => {
