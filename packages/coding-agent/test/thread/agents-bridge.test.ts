@@ -424,7 +424,7 @@ describe("agent bridging across subagent workers", () => {
 		expect(worker.load).toBe(0);
 	});
 
-	it("runs the release hook of an agent a worker adopts while its first manager disposes, though the release lands on the next one", async () => {
+	it("runs the release hook of an agent a worker adopts while its manager disposes on that manager, leaving nothing for the next one", async () => {
 		const first = AgentLifecycleManager.global();
 		const { probe } = await startWorker();
 		const registry = AgentRegistry.global();
@@ -443,11 +443,11 @@ describe("agent bridging across subagent workers", () => {
 		await probe.adopt("Late");
 		gate.resolve();
 		await disposing;
+		expect(await probe.hookRuns()).toEqual(["Late"]);
 		const second = AgentLifecycleManager.global();
 		expect(second).not.toBe(first);
 
-		await probe.release("Late");
-		await waitFor(async () => (await probe.hookRuns()).length > 0, 2000);
+		expect(await probe.release("Late")).toBe(false);
 		expect(await probe.hookRuns()).toEqual(["Late"]);
 	});
 

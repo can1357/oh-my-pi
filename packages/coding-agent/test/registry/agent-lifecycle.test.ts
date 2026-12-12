@@ -492,7 +492,11 @@ describe("AgentLifecycleManager", () => {
 		});
 		await lateHookStarted.promise;
 		heldGate.resolve();
-		await flushAsync();
+		// A macrotask turn runs every pending microtask first: a drain that stopped after the pass over the releases it
+		// saw at dispose time would have settled `later` by now, with the late hook still gated.
+		const turn = Promise.withResolvers<void>();
+		setImmediate(turn.resolve);
+		await turn.promise;
 		expect(laterSettled).toBe(false);
 
 		lateGate.resolve();
