@@ -5,6 +5,7 @@ import { createContext, runInContext, runInNewContext } from "node:vm";
 import { HTMLElement, parseHTML } from "@oh-my-pi/pi-utils/dom";
 import { Marked } from "@oh-my-pi/pi-utils/marked";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
+import type { SessionEntry } from "@oh-my-pi/pi-wire";
 import { buildExportViewer, type ExportViewerMetadata } from "../scripts/build-export-viewer";
 import { assistant, message, TIMESTAMP } from "./helpers/Ucollabweb1";
 
@@ -66,16 +67,16 @@ it.each(["Markdown", "Highlight", "initialization"])("reports %s failures as sta
 	expect(status.textContent).toBe(`Failed to load viewer: ${reason}`);
 });
 
-it("shares Markdown and highlighting with real tool cards without leaking math into the transcript", () => {
+/** Boot the built viewer on `entries` in a lightweight DOM, as an exported page loads it. */
+function bootViewer(entries: SessionEntry[], leafId: string) {
 	const { document, window } = parseHTML(
 		'<!doctype html><html><head><style id="custom-theme">:root { --accent: red; }</style></head><body><p id="viewer-status"></p><script id="session-data"></script></body></html>',
 	);
-	const text = "$x^2$\n\n```js\nconst transcriptCode = 1;\n```";
 	document.getElementById("session-data")!.textContent = Buffer.from(
 		JSON.stringify({
 			header: { type: "session", version: 3, id: "test", timestamp: TIMESTAMP, cwd: "/tmp" },
-			leafId: "reply",
-			entries: [message("reply", assistant([{ type: "text", text }]))],
+			leafId,
+			entries,
 		}),
 	).toBase64();
 	const matchMedia = () => ({ matches: false, addEventListener() {}, removeEventListener() {} });
@@ -120,6 +121,12 @@ it("shares Markdown and highlighting with real tool cards without leaking math i
 	runInContext(source, context);
 	const status = document.getElementById("viewer-status");
 	expect(status, status?.textContent ?? "").toBeNull();
+	return { document, context, flush };
+}
+
+it("shares Markdown and highlighting with real tool cards without leaking math into the transcript", () => {
+	const text = "$x^2$\n\n```js\nconst transcriptCode = 1;\n```";
+	const { document, context, flush } = bootViewer([message("reply", assistant([{ type: "text", text }]))], "reply");
 	expect(document.getElementById("custom-theme")?.previousElementSibling?.getAttribute("data-omp-export-viewer")).toBe(
 		"",
 	);
@@ -157,4 +164,33 @@ it("shares Markdown and highlighting with real tool cards without leaking math i
 		runInContext("tool.remove(); tool.disconnectedCallback();", context);
 		flush();
 	}
+});
+
+it("shows home directories as ~ in late-diagnostics messages only, in the transcript and the tree", () => {
+	const late = [
+		"Late LSP diagnostics arrived after the edit returned:",
+		"/home/alice/project/a.ts — diagnostics incomplete: biome: Biome executable not found for /home/alice/project: biome",
+	].join("\n");
+	const other = "Saved notes to /home/alice/project/notes.md";
+	const custom = { type: "custom_message", timestamp: TIMESTAMP, display: true } as const;
+	const { document } = bootViewer(
+		[
+			{ ...custom, id: "late", parentId: null, customType: "lsp-late-diagnostic", content: late },
+			{ ...custom, id: "other", parentId: "late", customType: "other-notice", content: other },
+		],
+		"other",
+	);
+	const [shownLate, shownOther] = Array.from(
+		document.querySelectorAll("#messages .hook-message"),
+		node => node.textContent,
+	);
+	expect(shownLate).toContain("~/project/a.ts — diagnostics incomplete");
+	expect(shownLate).toContain("Biome executable not found for ~/project: biome");
+	expect(shownLate).not.toContain("/home/alice");
+	expect(shownOther).toContain("/home/alice/project/notes.md");
+	const tree = Array.from(document.querySelectorAll("#tree-container .tree-node"), node => node.textContent ?? "");
+	const lateRow = tree.find(row => row.includes("lsp-late-diagnostic"));
+	expect(lateRow).toContain("~/project/a.ts");
+	expect(lateRow).not.toContain("/home/alice");
+	expect(tree.find(row => row.includes("other-notice"))).toContain("/home/alice/project/notes.md");
 });

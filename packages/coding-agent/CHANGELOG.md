@@ -31,6 +31,7 @@
 - Writes now report incomplete Biome diagnostics when a project has a Biome configuration but no Biome executable can be found ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
 - Biome diagnostics now discover configurations in a file's directory or any ancestor up to the filesystem root, including for files outside the session's project ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
 - Failures, cancellations and pipeline timeouts from any diagnostic server now remain visible as incomplete, including late reports with no findings ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
+- A successful explicit `lsp` diagnostics call supersedes a file's older late diagnostics; later late diagnostics do not repeat the findings it showed, and still report an error it no longer showed when a write brings it back ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
 
 ### Removed
 

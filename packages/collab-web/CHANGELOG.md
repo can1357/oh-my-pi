@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Shared sessions and HTML exports retain incomplete-server reasons beside parsed LSP diagnostic findings ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
+- Shared sessions and HTML exports retain incomplete-server reasons beside parsed LSP diagnostic findings, and show home directories in diagnostic reasons, summaries and late-diagnostics messages as `~` ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
 
 ## [19.5.1] - 2026-12-11
 

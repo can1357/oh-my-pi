@@ -10,10 +10,11 @@ import * as lspClient from "../../src/lsp/client";
 import * as lspConfig from "../../src/lsp/config";
 import { DeferredDiagnostics } from "../../src/lsp/deferred-diagnostics";
 import { getDiagnosticsForFile } from "../../src/lsp/diagnostics";
+import * as lspDiagnostics from "../../src/lsp/diagnostics";
 import { getDiagnosticsLedger } from "../../src/lsp/diagnostics-ledger";
 import { LspSession } from "../../src/lsp/session";
 import { LspTool } from "../../src/lsp/tool";
-import type { Diagnostic, DiagnosticSeverity, LinterClient, ServerConfig } from "../../src/lsp/types";
+import type { Diagnostic, DiagnosticSeverity, LinterClient, LspClient, ServerConfig } from "../../src/lsp/types";
 import type { DeferredDiagnosticsEntry, ToolSession } from "../../src/tools";
 import { type FileDiagnosticsResult, FileFormatResult } from "../../src/tools/details/lsp";
 import { formatOutputNotice } from "../../src/tools/output-meta-format";
@@ -104,6 +105,26 @@ function attributed(
 		errored: messages.some(message => message.includes("[error]")),
 		...status,
 	};
+}
+
+/** An error on 0-based `line` of `target.ts`, and the message the tool and automatic reports format for it. */
+function targetError(message: string, line = 0): { diagnostic: Diagnostic; text: string } {
+	return {
+		diagnostic: { message, severity: 1, range: { start: { line, character: 0 }, end: { line, character: 1 } } },
+		text: `target.ts:${line + 1}:1 [error] ${message}`,
+	};
+}
+
+const BROKEN = targetError("broken import");
+const ADDED = targetError("added finding", 1);
+
+/** What an explicit `lsp diagnostics` call of `target.ts` shows the model. */
+async function explicitDiagnostics(session: ToolSession): Promise<string> {
+	const result = await new LspTool(session).execute("explicit", {
+		action: "diagnostics",
+		file: path.join(cwd, "target.ts"),
+	});
+	return result.content.map(part => (part.type === "text" ? part.text : "")).join("\n");
 }
 
 describe("incomplete diagnostic outcomes", () => {
@@ -558,6 +579,167 @@ describe("shared diagnostic ownership and freshness", () => {
 				automatic.onDeferredDiagnostics(oldReport);
 				expect(queued).toHaveLength(0);
 			} else expect(queued[0]?.isStale()).toBe(true);
+		},
+	);
+
+	test.each(["pending", "queued"] as const)(
+		"a write reintroducing an error after a clean explicit refresh announces it (error report %s)",
+		async delivery => {
+			const target = path.join(cwd, "target.ts");
+			await Bun.write(target, "export const value = 1;\n");
+			selectServers([["test", server(async () => [])]]);
+			const { session, queued } = sessionFixture();
+			const automatic = new DeferredDiagnostics(session);
+			automatic.begin(target).onDeferredDiagnostics(attributed([[BROKEN.text, "test"]]));
+			// pending: the model saw the error, and the fixing write's report has not arrived yet.
+			// queued: the error still waits in the queue, which drops it once the refresh makes it stale.
+			const fixing = delivery === "pending" ? automatic.begin(target) : undefined;
+			expect(await explicitDiagnostics(session)).toBe("OK");
+			fixing?.onDeferredDiagnostics(attributed([]));
+			expect(queued).toHaveLength(1);
+			if (delivery === "queued") expect(queued[0]?.isStale()).toBe(true);
+			automatic.begin(target).onDeferredDiagnostics(attributed([[BROKEN.text, "test"]]));
+			expect(queued).toHaveLength(2);
+			expect(queued[1]?.messages).toEqual([BROKEN.text]);
+			expect(queued[1]?.isStale()).toBe(false);
+		},
+	);
+
+	test("findings an explicit refresh showed are not announced again by the next write", async () => {
+		const target = path.join(cwd, "target.ts");
+		await Bun.write(target, "export const value = 1;\n");
+		selectServers([["test", server(async () => [BROKEN.diagnostic])]]);
+		const { session, queued } = sessionFixture();
+		expect(await explicitDiagnostics(session)).toContain("broken import");
+		new DeferredDiagnostics(session).begin(target).onDeferredDiagnostics(
+			attributed([
+				[BROKEN.text, "test"],
+				[ADDED.text, "test"],
+			]),
+		);
+		expect(queued).toHaveLength(1);
+		expect(queued[0]?.messages).toEqual([ADDED.text]);
+	});
+
+	test("an explicit refresh records which server reported each finding through sorting", async () => {
+		const target = path.join(cwd, "target.ts");
+		await Bun.write(target, "export const value = 1;\n");
+		const late = targetError("biome finding", 8);
+		const early = targetError("typescript finding");
+		// Sorting puts typescript's finding first.
+		selectServers([
+			["biome", server(async () => [late.diagnostic])],
+			["typescript", server(async () => [early.diagnostic])],
+		]);
+		const { session, queued } = sessionFixture();
+		await explicitDiagnostics(session);
+		const automatic = new DeferredDiagnostics(session);
+		// typescript's report arrived without its finding; biome's attempt failed.
+		automatic.begin(target).onDeferredDiagnostics(attributed([], BIOME_KILLED));
+		automatic.begin(target).onDeferredDiagnostics(
+			attributed([
+				[late.text, "biome"],
+				[early.text, "typescript"],
+			]),
+		);
+		expect(queued.at(-1)?.messages).toEqual([early.text]);
+	});
+
+	test("the later of two overlapping explicit refreshes of an unchanged file sets what a write announces", async () => {
+		const target = path.join(cwd, "target.ts");
+		await Bun.write(target, "export const value = 1;\n");
+		const entered = [Promise.withResolvers<void>(), Promise.withResolvers<void>()];
+		const reports = [Promise.withResolvers<Diagnostic[]>(), Promise.withResolvers<Diagnostic[]>()];
+		let calls = 0;
+		selectServers([
+			[
+				"test",
+				server(() => {
+					const call = calls++;
+					entered[call]!.resolve();
+					return reports[call]!.promise;
+				}),
+			],
+		]);
+		const { session, queued } = sessionFixture();
+		const automatic = new DeferredDiagnostics(session);
+		automatic.begin(target).onDeferredDiagnostics(attributed([[BROKEN.text, "test"]]));
+		// Both refreshes start at the same file-mutation version. The second starts once the first's
+		// lint is under way, so each lint call belongs to the refresh that made it.
+		const first = explicitDiagnostics(session);
+		await entered[0]!.promise;
+		const second = explicitDiagnostics(session);
+		await entered[1]!.promise;
+		reports[0]!.resolve([BROKEN.diagnostic]);
+		expect(await first).toContain("broken import");
+		reports[1]!.resolve([]);
+		expect(await second).toBe("OK");
+		automatic.begin(target).onDeferredDiagnostics(attributed([[BROKEN.text, "test"]]));
+		expect(queued).toHaveLength(2);
+		expect(queued[1]?.messages).toEqual([BROKEN.text]);
+	});
+
+	test.each(["moved", "failed", "unreported", "indexing"] as const)(
+		"an explicit refresh not verified for the current file state leaves the ledger and automatic work alone (%s)",
+		async guard => {
+			const target = path.join(cwd, "target.ts");
+			await Bun.write(target, "export const value = 1;\n");
+			const entered = Promise.withResolvers<void>();
+			const release = Promise.withResolvers<Diagnostic[]>();
+			const servers: Array<[string, ServerConfig]> = [
+				[
+					"test",
+					server(() => {
+						entered.resolve();
+						return release.promise;
+					}),
+				],
+			];
+			if (guard === "failed") {
+				servers.push([
+					"biome",
+					server(async () => {
+						throw new Error("native scan was killed");
+					}),
+				]);
+			} else if (guard !== "moved") {
+				servers.push(["lsp", { command: "guard-lsp", fileTypes: [".ts"], rootMarkers: [] }]);
+				const client = {
+					diagnosticsVersion: 0,
+					openFiles: new Map(),
+					activeProgressTokens: new Map(
+						guard === "indexing" ? [["import", { title: "Importing project", percentage: 45 }]] : [],
+					),
+				} as unknown as LspClient;
+				vi.spyOn(lspClient, "getOrCreateClient").mockResolvedValue(client);
+				vi.spyOn(lspClient, "refreshFile").mockResolvedValue();
+				// unreported: no fresh report in time. indexing: a report of what is analyzed so far.
+				vi.spyOn(lspDiagnostics, "waitForDiagnostics").mockResolvedValue(
+					guard === "indexing" ? [targetError("partial analysis", 2).diagnostic] : undefined,
+				);
+			}
+			selectServers(servers);
+			const { session, queued } = sessionFixture();
+			const automatic = new DeferredDiagnostics(session);
+			automatic.begin(target).onDeferredDiagnostics(attributed([[BROKEN.text, "test"]]));
+			let pending = guard === "moved" ? undefined : automatic.begin(target);
+			const explicit = explicitDiagnostics(session);
+			await entered.promise;
+			// moved: a write registers while the explicit request waits.
+			pending ??= automatic.begin(target);
+			release.resolve([]);
+			await explicit;
+			expect(pending.signal.aborted).toBe(false);
+			pending.onDeferredDiagnostics(
+				attributed([
+					[BROKEN.text, "test"],
+					[ADDED.text, "test"],
+				]),
+			);
+			// The error stays known, so only the new finding is announced, and it is current.
+			expect(queued).toHaveLength(2);
+			expect(queued[1]?.messages).toEqual([ADDED.text]);
+			expect(queued[1]?.isStale()).toBe(false);
 		},
 	);
 

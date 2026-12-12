@@ -48,7 +48,7 @@ import {
 import { clearLinterClientCache, runLinterRequest } from "./clients";
 import { locationsNotMentioning, missingOccurrencesNote } from "./completeness";
 import { configCache, describeMissingServers, getConfig, getServersForFile } from "./config";
-import { deferredDiagnosticsVersion, invalidateDeferredDiagnostics } from "./deferred-diagnostics";
+import { deferredDiagnosticsVersion, supersedeDeferredDiagnostics } from "./deferred-diagnostics";
 import {
 	formatLocationWithContext,
 	hasRustWorkspaceAncestor,
@@ -597,6 +597,8 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				const uri = fileToUri(documentPath);
 				const relPath = formatPathRelativeToCwd(resolved, this.session.cwd);
 				const allDiagnostics: Diagnostic[] = [];
+				/** The server whose report produced each collected diagnostic. */
+				const diagnosticServers = new Map<Diagnostic, string>();
 				const failedServers: string[] = [];
 				const reportedServers: string[] = [];
 				let succeededServers = 0;
@@ -625,6 +627,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 								sourcePolicy,
 							);
 							allDiagnostics.push(...diagnostics);
+							for (const diagnostic of diagnostics) diagnosticServers.set(diagnostic, serverName);
 							succeededServers++;
 							reportedServers.push(serverName);
 							continue;
@@ -693,6 +696,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 							}
 						}
 						allDiagnostics.push(...diagnostics);
+						for (const diagnostic of diagnostics) diagnosticServers.set(diagnostic, serverName);
 						succeededServers++;
 						reportedServers.push(serverName);
 					} catch (err) {
@@ -710,9 +714,14 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 						});
 					}
 				}
-				// A failed/cancelled explicit consumer must not invalidate an automatic
-				// consumer still awaiting their coalesced scan, nor may a refresh invalidate
-				// automatic work registered after it began.
+				// One deduplicated, sorted view serves both the explicit output and the ledger, keeping
+				// each diagnostic object, and so its server, through deduplication and sorting.
+				const uniqueDiagnostics = uniqueSortedDiagnostics(allDiagnostics);
+				const formatted = uniqueDiagnostics.map(d => formatDiagnostic(d, relPath));
+				// Only a fully verified report replaces the ledger and supersedes older automatic work:
+				// a failed, unreported, indexing or cancelled explicit consumer must not invalidate an
+				// automatic consumer still awaiting their coalesced scan, nor may a refresh overwrite
+				// state from a write that began after it.
 				if (
 					succeededServers > 0 &&
 					failedServers.length === 0 &&
@@ -720,10 +729,14 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 					indexingServers.size === 0 &&
 					!signal?.aborted
 				) {
-					invalidateDeferredDiagnostics(this.session, resolved, startVersion);
+					supersedeDeferredDiagnostics(this.session, resolved, startVersion, {
+						server: reportedServers.join(", "),
+						messages: formatted,
+						messageServers: uniqueDiagnostics.map(d => diagnosticServers.get(d)!),
+						summary: uniqueDiagnostics.length > 0 ? formatDiagnosticsSummary(uniqueDiagnostics) : "OK",
+						errored: uniqueDiagnostics.some(d => d.severity === 1),
+					});
 				}
-
-				const uniqueDiagnostics = uniqueSortedDiagnostics(allDiagnostics);
 
 				const notes: string[] = [];
 				const silentServers = unreportedServers.filter(name => !indexingServers.has(name));
@@ -750,7 +763,7 @@ export class LspTool implements AgentTool<typeof lspSchema, LspToolDetails, Them
 				} else if (uniqueDiagnostics.length > 0) {
 					const summary = formatDiagnosticsSummary(uniqueDiagnostics);
 					lines.push(detailed ? `${statusSymbol("error")} ${relPath}: ${summary}` : `${summary}:`);
-					lines.push(formatGroupedDiagnosticMessages(uniqueDiagnostics.map(d => formatDiagnostic(d, relPath))));
+					lines.push(formatGroupedDiagnosticMessages(formatted));
 				} else if (succeededServers > 0 && (unreportedServers.length > 0 || failedServers.length > 0)) {
 					// Clean so far, but not verified until the pending servers report.
 					const partial = `no issues from ${reportedServers.join(", ")}`;

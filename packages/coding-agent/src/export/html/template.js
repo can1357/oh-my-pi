@@ -3,6 +3,8 @@
 
       const marked = new globalThis.ompMarkdown.Marked();
       const compactionEntryLabel = globalThis.ompCompactionEntryLabel;
+      const shortenEmbeddedPaths = globalThis.ompShortenEmbeddedPaths;
+      const LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE = 'lsp-late-diagnostic';
       const THEME_STORAGE_KEY = 'omp-export-theme';
       const themeSelect = document.getElementById('theme-select');
       let themePreference = 'auto';
@@ -559,7 +561,9 @@
             return labelHtml + `<span class="tree-branch-summary">[branch summary]:</span> ${escapeHtml(summary)}`;
           }
           case 'custom_message': {
-            const content = typeof entry.content === 'string' ? entry.content : extractContent(entry.content);
+            const text = typeof entry.content === 'string' ? entry.content : extractContent(entry.content);
+            // Late diagnostics name files and failure reasons by absolute path.
+            const content = entry.customType === LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE ? shortenEmbeddedPaths(text) : text;
             return labelHtml + `<span class="tree-custom">[${escapeHtml(action || entry.customType)}]:</span> ${escapeHtml(truncate(normalizeTreeText(content)))}`;
           }
           case 'model_change':
@@ -1282,9 +1286,12 @@
           </div>`;
         }
         if (entry.type === 'custom_message' && entry.display) {
+          const text = typeof entry.content === 'string' ? entry.content : JSON.stringify(entry.content);
+          // Late diagnostics name files and failure reasons by absolute path.
+          const content = entry.customType === LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE ? shortenEmbeddedPaths(text) : text;
           return `<div class="hook-message" id="${entryId}">${tsHtml}
             <div class="hook-type">[${escapeHtml(action || entry.customType)}]</div>
-            <div class="markdown-content">${safeMarkedParse(typeof entry.content === 'string' ? entry.content : JSON.stringify(entry.content))}</div>
+            <div class="markdown-content">${safeMarkedParse(content)}</div>
           </div>`;
         }
 

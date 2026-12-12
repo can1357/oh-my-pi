@@ -7,6 +7,8 @@ import type { WritethroughDeferredHandle } from "./writethrough";
 interface DeferredState {
 	pending: Map<string, AbortController>;
 	versions: Map<string, number>;
+	/** Per path, the highest mutation version whose automatic work a successful explicit refresh superseded. */
+	superseded: Map<string, number>;
 	disposed: boolean;
 	generation: number;
 }
@@ -35,16 +37,24 @@ export function deferredDiagnosticsVersion(session: ToolSession, path: string): 
 }
 
 /**
- * Only a successful explicit refresh supersedes older automatic reports. `startVersion` is
- * {@link deferredDiagnosticsVersion} before the refresh began: work registered since then may
- * report newer state, so a moved version keeps it.
+ * Records a successful, fully verified explicit refresh of `path`. `startVersion` is
+ * {@link deferredDiagnosticsVersion} before the refresh began: a moved version means a write began
+ * since then and may report newer state, so the refresh changes nothing. Otherwise `verified`, the
+ * report the refresh showed, replaces the file's diagnostics-ledger state, and automatic work begun
+ * at or before `startVersion` becomes stale. The mutation version stays put, so another explicit
+ * refresh of the unchanged file still records the report it shows.
  */
-export function invalidateDeferredDiagnostics(session: ToolSession, path: string, startVersion: number): void {
+export function supersedeDeferredDiagnostics(
+	session: ToolSession,
+	path: string,
+	startVersion: number,
+	verified: FileDiagnosticsResult,
+): void {
 	if (deferredDiagnosticsVersion(session, path) !== startVersion) return;
+	if (cfgLspDiagnosticsDeduplicate.get(session.settings)) getDiagnosticsLedger(session).reduce(path, verified);
 	const state = states.get(session);
-	const version = session.bumpFileMutationVersion?.(path) ?? (state?.versions.get(path) ?? 0) + 1;
 	if (!state) return;
-	if (!session.getFileMutationVersion) state.versions.set(path, version);
+	state.superseded.set(path, Math.max(state.superseded.get(path) ?? 0, startVersion));
 	state.pending.get(path)?.abort(new Error("Superseded by explicit diagnostics"));
 	state.pending.delete(path);
 }
@@ -55,7 +65,7 @@ export class DeferredDiagnostics {
 	constructor(private readonly session: ToolSession) {
 		let state = states.get(session);
 		if (!state) {
-			state = { pending: new Map(), versions: new Map(), disposed: false, generation: 0 };
+			state = { pending: new Map(), versions: new Map(), superseded: new Map(), disposed: false, generation: 0 };
 			states.set(session, state);
 			session.registerDisposeCallback?.(() => disposeDeferredDiagnostics(session));
 			session.registerSessionChangeCallback?.(() => cancelDeferredDiagnostics(session));
@@ -107,7 +117,8 @@ export class DeferredDiagnostics {
 		return (
 			this.#state.disposed ||
 			this.#state.generation !== generation ||
-			deferredDiagnosticsVersion(this.session, path) !== mutationVersion
+			deferredDiagnosticsVersion(this.session, path) !== mutationVersion ||
+			mutationVersion <= (this.#state.superseded.get(path) ?? 0)
 		);
 	}
 }

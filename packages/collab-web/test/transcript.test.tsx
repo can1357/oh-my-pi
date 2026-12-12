@@ -115,6 +115,28 @@ it("recomputes visible compaction titles from recorded metadata without displayi
 	expect(countElements(html, ".tr-divider")).toBe(4);
 });
 
+it("shows home directories as ~ in late-diagnostics messages without changing them or other messages", () => {
+	const report = [
+		"Late LSP diagnostics arrived after the edit returned:",
+		"/home/alice/project/a.ts — diagnostics incomplete: biome: Biome executable not found for /home/alice/project: biome",
+	].join("\n");
+	const custom = { type: "custom_message", parentId: null, timestamp: TIMESTAMP, display: true } as const;
+	const block = { type: "text", text: report } as const;
+	const entries = [
+		{ ...custom, id: "late", customType: "lsp-late-diagnostic", content: report },
+		{ ...custom, id: "late-blocks", customType: "lsp-late-diagnostic", content: [block] },
+		{ ...custom, id: "other", customType: "other-notice", content: "Saved notes to /home/alice/project/notes.md" },
+	];
+	const html = render({ entries });
+	expect(html.split("~/project/a.ts — diagnostics incomplete")).toHaveLength(3);
+	expect(html.split("Biome executable not found for ~/project: biome")).toHaveLength(3);
+	expect(html).toContain("Saved notes to /home/alice/project/notes.md");
+	expect(html).not.toContain("/home/alice/project/a.ts");
+	expect(html).not.toContain("not found for /home/alice");
+	// The stored message, which the model also reads, keeps its paths.
+	expect(block.text).toBe(report);
+});
+
 it("follows the tail when live, but preserves manual scroll until the next reconnect", () => {
 	const element = { scrollTop: 0, scrollHeight: 1_000, clientHeight: 200 };
 	const lock = { current: false };
