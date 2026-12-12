@@ -137,6 +137,7 @@ export function guestContext(over: object = {}): InteractiveModeContext {
 		resetObserverRegistry: noop,
 		renderInitialMessages: resolved,
 		reloadTodos: resolved,
+		setTodos: noop,
 		showStatus: noop,
 		showError: noop,
 		updateEditorTopBorder: noop,
