@@ -372,6 +372,14 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 		[worker, show, updateConversation],
 	);
 
+	const openOverlayOwner = useCallback(async (): Promise<boolean> => {
+		const owner = await worker.request("takeOverlayOpen", { windowId }).catch(() => null);
+		if (owner === null) return false;
+		const current = sessionRef.current;
+		if (current?.kind !== "rpc" || current.id !== owner.sessionKey) openRpc(owner);
+		return true;
+	}, [openRpc, windowId, worker]);
+
 	/** Starts a panel session that takes `tabIds` over; with `resume`, it continues that session file. */
 	const startRpc = useCallback(
 		async (cwd: string, sessionTitle: string, tabIds: number[], resume?: string): Promise<PanelSession> => {
@@ -449,9 +457,12 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 	useEffect(() => {
 		if (booted || !settings.ready) return;
 		let alive = true;
-		void refresh().then(({ tab, sessions, hostList }) => {
+		void refresh().then(async ({ tab, sessions, hostList }) => {
+			if (!alive) return;
+			const opened = await openOverlayOwner();
 			if (!alive) return;
 			setBooted(true);
+			if (opened || sessionRef.current !== null) return;
 			const mine =
 				tab === null ? undefined : sessions.find(info => info.exited === undefined && info.tabIds[0] === tab.tabId);
 			if (mine !== undefined) {
@@ -466,12 +477,10 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 		return () => {
 			alive = false;
 		};
-	}, [booted, settings.ready, settings.value.newChat, refresh, openRpc, attachHost]);
+	}, [booted, settings.ready, settings.value.newChat, refresh, openRpc, openOverlayOwner, attachHost]);
 
-	const stop = useCallback((): void => {
-		const target = sessionRef.current;
-		if (target === null) return;
-		target.abort().then(
+	const stopTarget = useCallback((target: PanelSession, overlayStopToken?: string): void => {
+		target.abort(overlayStopToken).then(
 			drafts => {
 				if (drafts.length > 0) composerRef.current?.restoreQueued(drafts);
 			},
@@ -479,11 +488,20 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 				setStrip({
 					tone: "error",
 					message: `Stop didn’t reach omp: ${errorMessage(error)}`,
-					action: { label: "Retry", run: stop },
+					action: {
+						label: "Retry",
+						run: () => {
+							if (sessionRef.current === target) stopTarget(target);
+						},
+					},
 				});
 			},
 		);
 	}, []);
+	const stop = useCallback((): void => {
+		const target = sessionRef.current;
+		if (target !== null) stopTarget(target);
+	}, [stopTarget]);
 
 	useEffect(() => {
 		const onEvent = (event: PanelEvent): void => {
@@ -499,16 +517,18 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 					setRpcSessions(event.sessions);
 					break;
 				case "overlay": {
-					const current = sessionRef.current;
-					const mine =
-						current !== null && (conversationsRef.current[current.id]?.tabIds.includes(event.tabId) ?? false);
-					if (event.action === "stop") {
-						if (mine) stop();
-					} else if (!mine) {
-						const owner = rpcSessionsRef.current.find(
-							info => info.exited === undefined && info.tabIds.includes(event.tabId),
-						);
-						if (owner !== undefined) openRpc(owner);
+					if (event.action === "open") {
+						if (event.windowId !== windowId) break;
+						void openOverlayOwner();
+					} else {
+						const current = sessionRef.current;
+						if (event.owner) {
+							if (current?.kind === "rpc" && current.id === event.owner.sessionKey) {
+								stopTarget(current, event.owner.token);
+							}
+						} else if (current?.kind === "collab" && conversationsRef.current[current.id]?.tabIds.includes(event.tabId)) {
+							stopTarget(current);
+						}
 					}
 					break;
 				}
@@ -529,7 +549,7 @@ export function App({ worker, windowId }: { worker: WorkerClient; windowId: numb
 			offEvent();
 			offConnection();
 		};
-	}, [worker, windowId, refresh, refreshHosts, openRpc, stop]);
+	}, [worker, windowId, refresh, refreshHosts, openRpc, openOverlayOwner, stopTarget]);
 	// The switcher shows live state: poll the registry while it is open.
 	useEffect(() => {
 		if (!switcherOpen) return;
