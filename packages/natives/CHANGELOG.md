@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- On macOS, a `computer` background drag that no slider or scroll bar value confirms, such as a middle-button drag, now says in its result that nothing read back what it changed, instead of returning as a plain success
+
 ## [19.5.1] - 2026-12-11
 
 ### Added

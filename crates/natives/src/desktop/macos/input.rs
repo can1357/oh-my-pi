@@ -2834,6 +2834,11 @@ fn background_gesture(
 			let post = guarded_keys(post, &key_guard);
 			background_drag(source, to, to_wid, window, &path, button, &keys, &post)?;
 			let Some((control, before)) = tracked else {
+				control::report_drag_note(
+					"the drag was sent, but nothing read back what it changed; read the target before \
+					 retrying"
+						.to_owned(),
+				);
 				return Ok(());
 			};
 			// The value under `at` on a native control's straight-line scale; a
@@ -7407,6 +7412,7 @@ mod tests {
 		};
 		for event in [hold, drag] {
 			posted.borrow_mut().clear();
+			control::take_drag_note();
 			let result = background_gesture(
 				&source,
 				7581,
@@ -7422,6 +7428,12 @@ mod tests {
 				&post,
 			);
 			assert!(result.is_ok(), "{event:?}: {result:?}");
+			// A drag no control's value confirms says so; a hold returns no note.
+			assert_eq!(
+				control::take_drag_note().is_some(),
+				matches!(event, PointerEvent::Drag { .. }),
+				"{event:?}"
+			);
 			let posted = posted.borrow();
 			// The hover, the press and the release at least.
 			assert!(posted.len() >= 3, "{event:?}: {posted:?}");
