@@ -1,4 +1,8 @@
-import { REMOTE_REFRESH_SENTINEL, type StoredOAuthRefreshResult } from "@oh-my-pi/pi-ai";
+import {
+	type DisabledCredentialSummary,
+	REMOTE_REFRESH_SENTINEL,
+	type StoredOAuthRefreshResult,
+} from "@oh-my-pi/pi-ai";
 import { isDefinitiveOAuthFailure } from "@oh-my-pi/pi-ai/error";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
 import { getActiveProfile } from "@oh-my-pi/pi-utils/dirs";
@@ -272,7 +276,8 @@ export async function refreshStoredManagedMcpOAuthCredential(
 			};
 		},
 		isDefinitiveFailure: error => isDefinitiveOAuthFailure(error instanceof Error ? error.message : String(error)),
-		disabledCause: error => `oauth refresh failed: ${error instanceof Error ? error.message : String(error)}`,
+		disabledCause: error =>
+			`${MCP_OAUTH_REFRESH_REJECTED_CAUSE}${error instanceof Error ? error.message : String(error)}`,
 		keepCredentialOnRefreshFailure: opts.keepCredentialOnRefreshFailure ?? true,
 		onRefreshFailure: opts.onRefreshFailure,
 	});
