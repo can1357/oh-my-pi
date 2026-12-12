@@ -329,6 +329,23 @@ describe("openai-responses cache affinity", () => {
 		expect(body.prompt_cache_key).toBe(cacheKey);
 	});
 
+	it("matches a normalized parent key while sending the same session header as the main request", async () => {
+		const parentSessionId = "a".repeat(80);
+		const main = await capture({ sessionId: parentSessionId });
+		const side = await capture({ sessionId: "side", parentSessionId, promptCacheKey: parentSessionId });
+		expect(side.body.prompt_cache_key).toBe(main.body.prompt_cache_key);
+		expect(side.headers.get("session-id")).toBe(main.headers.get("session-id"));
+		expect(side.headers.get("thread-id")).toBe("side");
+	});
+
+	it("keeps a side request on its own route when it uses a different cache key or disables caching", async () => {
+		const side = { sessionId: "side", parentSessionId: "main", promptCacheKey: "other" };
+		for (const options of [side, { ...side, promptCacheKey: "main", cacheRetention: "none" as const }]) {
+			const { headers } = await capture(options);
+			expect(headers.get("session-id")).toBe("side");
+		}
+	});
+
 	it("forwards textVerbosity through streamSimple to the text config", async () => {
 		const { body } = await capture({ textVerbosity: "low" }, { via: "simple" });
 

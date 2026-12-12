@@ -388,7 +388,8 @@ export function resolveOpenAIRequestSetup(
 		query = { "api-version": options.azureChatCompletions.apiVersion };
 	}
 
-	// The conversation id stays authoritative for every native session header.
+	// Only a Responses fork sharing its parent's cache key routes by the parent.
+	// The socket pool and append-only state stay scoped to the fork's own session.
 	// On Go lanes opted into KDL `shared-prompt-cache`, `x-opencode-session`
 	// carries the explicit shared cache key instead (see
 	// resolveOpenCodeGoCacheAffinity).
@@ -398,6 +399,12 @@ export function resolveOpenAIRequestSetup(
 		providerType: model.providerType,
 		protocol: "openai",
 		sessionId,
+		responsesSessionId:
+			model.api === "openai-responses" &&
+			options.promptCacheSessionId !== undefined &&
+			options.promptCacheSessionId === normalizeOpenAIPromptCacheKey(options.parentSessionId)
+				? options.parentSessionId
+				: undefined,
 		cacheAffinity: resolveOpenCodeGoCacheAffinity(model, options.promptCacheAffinityKey),
 		parentSessionId: options.parentSessionId,
 		compat: model.compat,

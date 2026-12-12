@@ -23,6 +23,8 @@ export interface InferenceHeaderOptions {
 	providerType?: string;
 	protocol: "anthropic" | "google" | "openai";
 	sessionId?: string;
+	/** Parent routing id for a Responses side request sharing its parent's prompt-cache key. */
+	responsesSessionId?: string;
 	/**
 	 * Shared prompt-cache affinity key (see {@link resolveOpenCodeGoCacheAffinity}).
 	 * Carried only by `x-opencode-session` on the `opencode-go` backend;
@@ -32,8 +34,7 @@ export interface InferenceHeaderOptions {
 	/**
 	 * Conversation a side request branches from (`parentSessionId`). OpenCode's
 	 * `x-opencode-session` routes by it so the side request lands on the
-	 * worker holding the parent's prompt cache; every other session header
-	 * keeps {@link sessionId}. {@link cacheAffinity} still wins on Go. The
+	 * worker holding the parent's prompt cache. {@link cacheAffinity} still wins on Go. The
 	 * generic `x-session-id` fallback routes by it too, for the same reason.
 	 */
 	parentSessionId?: string;
@@ -156,7 +157,8 @@ export function applyInferenceHeaders(headers: Record<string, string>, options: 
 		} else if (options.protocol === "openai" && backend === "openai") {
 			// codex-rs `build_session_headers` sends hyphenated ids on every auth
 			// path, API key included; a root thread's session and thread ids coincide.
-			setHeader(headers, OPENAI_HEADERS.SESSION_ID, sessionId);
+			// A Responses fork shares cache routing, but keeps its own thread and request identity.
+			setHeader(headers, OPENAI_HEADERS.SESSION_ID, options.responsesSessionId ?? sessionId);
 			setHeader(headers, OPENAI_HEADERS.THREAD_ID, sessionId);
 			setHeader(headers, "x-client-request-id", sessionId);
 			hostHeader = true;

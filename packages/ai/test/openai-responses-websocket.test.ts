@@ -339,6 +339,23 @@ describe("standard OpenAI Responses WebSocket opt-in", () => {
 		expect(f.counts()).toEqual({ ws: 2, upgrades: 1, http: 0 });
 	});
 
+	it("routes a side request to the parent cache without taking over its WebSocket continuation", async () => {
+		const f = endpoint(script("FIRST", "SIDE", "NEXT"));
+		const first = await f.run();
+		const side = { sessionId: "main:side:1", parentSessionId: "main", promptCacheKey: "main" };
+		expectText(await f.run(side, f.next(first, "Predict")), "SIDE");
+		expectText(await f.run({}, f.next(first)), "NEXT");
+
+		expect(f.counts()).toEqual({ ws: 3, upgrades: 2, http: 0 });
+		const headers = f.upgrades[1]!.headers;
+		expect(headers.get("session-id")).toBe("main");
+		expect(headers.get("thread-id")).toBe(side.sessionId);
+		expect(headers.get("x-client-request-id")).toBe(side.sessionId);
+		expect(f.requests[1]!.body.prompt_cache_key).toBe("main");
+		expect(f.requests[1]!.body).not.toHaveProperty("previous_response_id");
+		expect(f.requests[2]!.body.previous_response_id).toBe("resp_1");
+	});
+
 	it("stays on HTTP/SSE without opt-in and honors explicit transport preferences over an injected fetch", async () => {
 		const f = endpoint();
 		const fetchMock = mock((input: string | URL | Request, init?: RequestInit) => fetch(input, init));
