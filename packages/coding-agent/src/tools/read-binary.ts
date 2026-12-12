@@ -33,7 +33,7 @@ export interface BinaryViewTarget {
 
 const RESERVED_VIEWS = new Set<BinaryViewKind>(["overview", "imports", "exports", "strings"]);
 const VIEW_TIMEOUT_MS = 120_000;
-/** Every value of `disassembler.backend` that enables analysis: "auto, ida, ghidra, or binja". */
+/** Every value of `disassembler.backend` that enables analysis. */
 const BACKEND_CHOICES = new Intl.ListFormat("en", { type: "disjunction" }).format(["auto", ...DISASM_BACKEND_IDS]);
 
 /** Parse a binary read's view suffix; reserved words beat same-named functions, still reachable by `0x` address. */
