@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
-import { mkdtemp, rm } from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
@@ -172,7 +171,7 @@ afterEach(async () => {
 });
 
 async function fixture(options: AgyHostOptions = {}) {
-	const dir = await mkdtemp(path.join(os.tmpdir(), "agy-host-test-"));
+	const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "agy-host-test-"));
 	const started = new Queue<FakeAgy>();
 	const clock = new Clock();
 	const host = new AgyHost(dir, {
@@ -189,7 +188,7 @@ async function fixture(options: AgyHostOptions = {}) {
 	});
 	cleanup.push(async () => {
 		await host.dispose();
-		await rm(dir, { recursive: true, force: true });
+		await fs.promises.rm(dir, { recursive: true, force: true });
 	});
 	return { host, started, dir };
 }
