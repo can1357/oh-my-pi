@@ -88,3 +88,64 @@ describe("LocalModuleLoader stale-cache diagnostic", () => {
 		expect(message).toContain("late-installed-pkg");
 	});
 });
+
+describe("standalone JS eval worker bundle", () => {
+	it("boots from an isolated directory under --no-addons without loading pi_natives", async () => {
+		const tmp = TempDir.createSync("standalone-js-eval-worker-smoke");
+		tempDirs.push(tmp);
+		const repoRoot = path.resolve(import.meta.dir, "../../../..");
+		const entry = path.resolve(import.meta.dir, "../../src/eval/js/standalone-process-entry.ts");
+		const built = await Bun.build({
+			entrypoints: [entry],
+			root: repoRoot,
+			target: "bun",
+			format: "esm",
+			minify: true,
+			throw: false,
+		});
+		expect(built.success, built.logs.map(log => log.message).join("\n")).toBe(true);
+		const workerPath = path.join(tmp.path(), "worker.mjs");
+		await Bun.write(workerPath, await built.outputs[0].arrayBuffer());
+
+		const ready = Promise.withResolvers<Record<string, unknown>>();
+		const stderrChunks: string[] = [];
+		const proc = Bun.spawn({
+			cmd: [process.execPath, "--no-addons", workerPath],
+			cwd: tmp.path(),
+			stdin: "ignore",
+			stdout: "ignore",
+			stderr: "pipe",
+			serialization: "advanced",
+			env: { ...process.env, BUN_BE_BUN: "1" },
+			ipc(message) {
+				if (message && typeof message === "object") {
+					ready.resolve(message as Record<string, unknown>);
+				}
+			},
+		});
+		const drainStderr = (async () => {
+			if (!proc.stderr || typeof proc.stderr === "number") return;
+			const reader = proc.stderr.getReader();
+			const decoder = new TextDecoder();
+			for (;;) {
+				const { done, value } = await reader.read();
+				if (done) break;
+				stderrChunks.push(decoder.decode(value, { stream: true }));
+			}
+		})();
+
+		try {
+			proc.send({ type: "init", snapshot: { cwd: tmp.path(), sessionId: "smoke-standalone" } });
+			const outcome = await Promise.race([
+				ready.promise,
+				proc.exited.then(code => ({ type: "exited", code })),
+				Bun.sleep(10_000).then(() => ({ type: "timeout" })),
+			]);
+			expect(outcome, `stderr: ${stderrChunks.join("")}`).toMatchObject({ type: "ready" });
+		} finally {
+			proc.kill();
+			await proc.exited;
+			await drainStderr;
+		}
+	});
+});

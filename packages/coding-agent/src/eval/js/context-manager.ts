@@ -80,6 +80,8 @@ export interface VmRunState {
 /** Isolated runtime transport used by the context manager and startup regression fixtures. */
 export interface JsEvalWorkerHandle {
 	mode: "process" | "worker";
+	/** True when this subprocess booted via the extracted Windows standalone worker bundle. */
+	standalone?: boolean;
 	send(msg: WorkerInbound): void;
 	onMessage(handler: (msg: WorkerOutbound) => void): () => void;
 	onError(handler: (error: Error) => void): () => void;
@@ -657,6 +659,9 @@ async function acquireSession(
 						{ cause: error },
 					);
 				}
+				if (failed.standalone) {
+					standaloneWorkerFailed = true;
+				}
 				logger.warn("JS eval subprocess init failed; retrying with a Bun Worker", {
 					error: error instanceof Error ? error.message : String(error),
 				});
@@ -1045,6 +1050,8 @@ function spawnBunWorker(): JsEvalWorkerHandle {
 	}
 }
 
+let standaloneWorkerFailed = false;
+
 /**
  * Extract the embedded standalone JS eval worker once per build hash on Windows compiled binaries
  * so the subprocess can boot under `BUN_BE_BUN=1` (normal Bun runtime resolver).
@@ -1052,7 +1059,7 @@ function spawnBunWorker(): JsEvalWorkerHandle {
 // ponytail: works around Bun's Windows compiled-binary resolver bug where bare package imports
 // whose entry lives in a subdirectory fail without BUN_BE_BUN=1; delete once Bun fixes it upstream.
 function ensureWindowsStandaloneWorkerScript(): string | null {
-	if (process.platform !== "win32" || !isCompiledBinary()) return null;
+	if (standaloneWorkerFailed || process.platform !== "win32" || !isCompiledBinary()) return null;
 	if (!embeddedJsEvalWorkerZstPath || !embeddedJsEvalWorkerHash) return null;
 	const dir = path.join(getAgentCacheDir(), "eval-js");
 	const target = path.join(dir, `worker-${embeddedJsEvalWorkerHash}.mjs`);
@@ -1104,6 +1111,7 @@ function spawnJsProcess(sessionId?: string): JsEvalWorkerHandle {
 	);
 	return {
 		mode: "process",
+		standalone: Boolean(standaloneWorker),
 		send: message => base.send(message),
 		onMessage: handler => base.onMessage(handler),
 		onError: handler => base.onError(handler),

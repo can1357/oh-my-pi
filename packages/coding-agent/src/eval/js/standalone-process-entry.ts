@@ -14,10 +14,12 @@ if (process.argv[2] === PARENT_WATCHDOG_WORKER_ARG) {
 	const { parentPort } = require("node:worker_threads") as typeof WorkerThreads;
 	if (parentPort) installWorkerInbox(parentPort);
 	await import("../../subprocess/parent-watchdog-worker");
-} else {
+} else if (process.argv[2] === undefined) {
 	declareWorkerHostEntry();
 	await runIpcSubprocessWorker<WorkerInbound, WorkerOutbound>(
 		transport => startJsEvalProcess(transport, interceptUnhandledRejections),
 		{ rethrowConnectedSendErrors: true },
 	);
+} else {
+	throw new Error(`Unsupported worker selector in standalone JS eval host: ${process.argv[2]}`);
 }
