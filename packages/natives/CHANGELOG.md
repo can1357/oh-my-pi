@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Windows `computer` clicks on a WPF button behind other windows being refused or rerun in takeover: unless another window covers the point, the click runs the button's `Click` through its default action and leaves the window behind, as `press()` does ([#21900](https://github.com/can1357/oh-my-pi/pull/21900) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.5.1] - 2026-12-11
 
 ### Added
