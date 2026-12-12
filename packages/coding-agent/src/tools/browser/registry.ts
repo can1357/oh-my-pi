@@ -8,6 +8,7 @@ import {
 	buildSpawnArgs,
 	findFreeCdpPort,
 	findReusableCdp,
+	findUserDataDirInArgs,
 	gracefulKillTreeOnce,
 	normalizeAppArgs,
 	waitForCdp,
@@ -22,6 +23,7 @@ import {
 	launchHeadlessBrowser,
 	loadPuppeteer,
 	removeUserDataDir,
+	seedOwnedProfilePreferences,
 	type StealthState,
 } from "./launch";
 import { reapOrphanSharedTargets, type SharedTargetScope } from "./orphan-registry";
@@ -416,6 +418,9 @@ async function openSpawnedHandle(
 	} else {
 		const port = await findFreeCdpPort();
 		const launchArgs = [...buildSpawnArgs(exe, appArgs), `--remote-debugging-port=${port}`];
+		// A Chromium given no profile of the caller's starts on omp's own, which `buildSpawnArgs` named.
+		const ownedProfile = findUserDataDirInArgs(appArgs) === null ? findUserDataDirInArgs(launchArgs) : null;
+		if (ownedProfile) await seedOwnedProfilePreferences(ownedProfile);
 		const child = Bun.spawn([exe, ...launchArgs], {
 			cwd: opts.cwd,
 			stdout: "ignore",

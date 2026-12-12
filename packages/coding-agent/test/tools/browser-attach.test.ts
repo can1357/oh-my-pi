@@ -46,6 +46,7 @@ import {
 	releaseTabsForOwner,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
+import * as piUtils from "@oh-my-pi/pi-utils";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	type Browser,
@@ -508,6 +509,55 @@ describe("pickElectronTarget", () => {
 			await openError;
 		}
 	}, 10_000);
+
+	it.each([
+		{
+			name: "seeds omp's own profile",
+			own: true,
+			expected: { profile: { password_manager_leak_detection: false }, printing: { enabled: false } },
+		},
+		{ name: "leaves a caller's profile as it was", own: false, expected: { printing: { enabled: true } } },
+	])(
+		"$name with the dialog-suppressing preferences before it starts a Chromium from a path",
+		async ({ own, expected }) => {
+			await using dir = await TempDir.create("omp-browser-spawned-profile-");
+			const profile = own ? undefined : dir.join("mine");
+			if (profile) await Bun.write(path.join(profile, "Default", "Preferences"), JSON.stringify(expected));
+			const started = Promise.withResolvers<unknown>();
+			using marker = Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				fetch: async request => {
+					started.resolve(await request.json());
+					return new Response("ok");
+				},
+			});
+			// Bun drops `--user-data-dir`, so the stand-in Chromium posts the Preferences of the profile the case expects.
+			const root = JSON.stringify(dir.join("profiles"));
+			const file = profile
+				? JSON.stringify(path.join(profile, "Default", "Preferences"))
+				: `${root} + "/" + require("node:fs").readdirSync(${root})[0] + "/Default/Preferences"`;
+			const childScript = `let body = "{}"; try { body = await Bun.file(${file}).text(); } catch {} await fetch(${JSON.stringify(marker.url.href)}, { method: "POST", body });`;
+			const exe = await copyBun(dir.join(process.platform === "win32" ? "chromium.exe" : "chromium"));
+			const args = ["--eval", childScript, ...(profile ? [`--user-data-dir=${profile}`] : [])];
+			const profiles = vi.spyOn(piUtils, "getBrowserProfilesDir").mockReturnValue(dir.join("profiles"));
+			const controller = new AbortController();
+			const signal = controller.signal;
+			// A launch that fails, or opens without the stand-in posting, shows as that outcome.
+			const opening = acquireBrowser({ kind: "spawned", path: exe, args }, { cwd: process.cwd(), signal }).then(
+				() => "opened",
+				(error: unknown) => error,
+			);
+			try {
+				expect(await Promise.race([started.promise, opening])).toEqual(expected);
+			} finally {
+				controller.abort();
+				await opening;
+				profiles.mockRestore();
+			}
+		},
+		10_000,
+	);
 
 	test("reuses an explicit app without launch defaults but requires explicitly requested switches", async () => {
 		using cdp = serveJson();
