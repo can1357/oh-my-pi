@@ -480,6 +480,13 @@ describe.skipIf(process.platform === "win32")("kilo UTS CLI end-to-end", () => {
 		// the chat POST to its `/api/gateway` alias. No model is built here
 		// and no bearer is passed to the child; the fixture sees the fresh
 		// inference bearer, the fixture model, and no organization header.
+		await runToExit(
+			spawnCli(agentDir, ["models", "refresh"], {
+				...baseEnv,
+				CI: "true",
+				PI_TEST_RUNTIME: "0",
+			}),
+		);
 		const answer = await runToExit(
 			spawnCli(agentDir, ["-p", "--no-session", "--provider", "kilo", "--model", "kilo-oauth-fixture", "hi"], {
 				...baseEnv,
