@@ -39,6 +39,7 @@ import { InternalUrlRouter, resolveLocalRoot } from "../../internal-urls";
 import { agentMesh } from "../../irc/mesh";
 import { invokeSkillCommandFromText, isKnownSkillCommand } from "../../modes/skill-command";
 import type { InteractiveModeContext, SubmittedUserInput } from "../../modes/types";
+import { AgentRegistry } from "../../registry/agent-registry";
 import type { DequeuedMessage, PromptFollowUp, RestoredQueuedMessage } from "../../session/agent-session-types";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
 import { cfgHideThinkingBlock } from "../../session/settings";
@@ -110,6 +111,7 @@ import {
 } from "../settings";
 import { type ConversationPosition, continuesConversation, conversationPosition } from "../utils/conversation-position";
 import { materializeImageChipLinks } from "../utils/ui-helpers";
+import { getBackgroundJobs, getRunningSubagentBadgeAgentIds } from "../view-model/overlays/running-subagent-badge";
 import {
 	extractImagePastePathsFromText,
 	extractImagePathFromText,
@@ -297,6 +299,10 @@ const LEFT_DOUBLE_TAP_MIN_GAP_MS = 40;
 const LEFT_DOUBLE_TAP_MAX_GAP_MS = 500;
 const ESCAPE_GESTURE_MS = 500;
 
+// A second Ctrl+Z within this window suspends while work is running; long enough to read the
+// warning the first press shows.
+const SUSPEND_CONFIRM_WINDOW_MS = 3000;
+
 /** Whether `node` is `root` or lies below it. */
 function containsNode(root: UiNode, node: UiNode): boolean {
 	if (root === node) return true;
@@ -375,6 +381,9 @@ export class InputController {
 	// submission disarms it; a session switch invalidates it, so a word armed in
 	// one session can never run on a single Enter in another.
 	#armedBareCommand: { text: string; sessionId: string } | undefined;
+	// When a Ctrl+Z was held back because work was running (0: none). A second press within
+	// SUSPEND_CONFIRM_WINDOW_MS suspends anyway.
+	#suspendWarnedAt = 0;
 	/** Image pastes not yet in the draft (clipboard reads, path loads); input meanwhile waits in {@link #heldInput}. */
 	#imagePastes = 0;
 	/** Cancels each image paste still in flight; Esc or Ctrl+C held behind one aborts them all. */
@@ -2364,6 +2373,20 @@ export class InputController {
 			return;
 		}
 
+		// SIGSTOP freezes the turn and the in-process subagents until `fg`, while commands in
+		// their own sessions keep running with nobody reading them. With work running, the first
+		// press only names it.
+		const running = this.#runningWork();
+		const now = Date.now();
+		if (running.length > 0 && now - this.#suspendWarnedAt >= SUSPEND_CONFIRM_WINDOW_MS) {
+			this.#suspendWarnedAt = now;
+			this.ctx.showStatus(
+				`Still running: ${running.join(", ")} · press ${actionKey("app.suspend", this.ctx.keybindings)} again to suspend anyway`,
+			);
+			return;
+		}
+		this.#suspendWarnedAt = 0;
+
 		// Stopping the terminal driver pauses stdin, which leaves Bun with no referenced handles
 		// while the session waits on an unresolved Promise. Keep the event loop alive across
 		// SIGSTOP so it can deliver SIGCONT; without this handle Bun exits successfully
@@ -2426,6 +2449,19 @@ export class InputController {
 				},
 			)
 			.finally(() => clearInterval(suspendKeepalive));
+	}
+
+	/** The work a suspend would stall: the turn, running subagents, background jobs. */
+	#runningWork(): string[] {
+		const work: string[] = [];
+		if (this.ctx.session.isStreaming) work.push("a turn");
+		// This process's registry, not a collab guest's mirror of the host's: SIGSTOP stops only this process.
+		const agentIds = getRunningSubagentBadgeAgentIds(AgentRegistry.global());
+		const agents = agentIds.length;
+		if (agents > 0) work.push(`${agents} ${agents === 1 ? "subagent" : "subagents"}`);
+		const jobs = getBackgroundJobs(this.ctx.session.getAsyncJobSnapshot()?.running ?? [], new Set(agentIds)).length;
+		if (jobs > 0) work.push(`${jobs} background ${jobs === 1 ? "job" : "jobs"}`);
+		return work;
 	}
 
 	handleDequeue(): void {

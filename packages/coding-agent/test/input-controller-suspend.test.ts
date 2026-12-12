@@ -2,15 +2,33 @@ import { afterEach, describe, expect, it, type Mock, vi } from "bun:test";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { type AgentRef, AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import type { AsyncJobSnapshotItem } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 
 type OnceSpy = Mock<(event: string, listener: () => void) => NodeJS.Process>;
 
 const originalPlatform = process.platform;
 let sigcontListener: (() => void) | undefined;
 
-/** A controller on `platform` whose `suspend` records terminal hand-offs ("stop", then "start"). */
-function setup(platform: NodeJS.Platform, kill: () => true) {
+/** What runs in the session when Ctrl+Z is pressed; idle by default. */
+interface Work {
+	streaming?: boolean;
+	subagents?: number;
+	jobs?: Pick<AsyncJobSnapshotItem, "id" | "type" | "agentId">[];
+}
+
+/**
+ * A controller on `platform` whose `suspend` records terminal hand-offs ("stop", then "start"),
+ * after one Ctrl+Z; `press` sends another.
+ */
+function setup(platform: NodeJS.Platform, kill: () => true, work: Work = {}) {
 	Object.defineProperty(process, "platform", { value: platform, configurable: true, writable: true });
+	const agents = Array.from({ length: work.subagents ?? 0 }, (_, i) => ({
+		id: `Sub${i}`,
+		kind: "sub",
+		status: "running",
+	}));
+	vi.spyOn(AgentRegistry.global(), "list").mockReturnValue(agents as unknown as AgentRef[]);
 	const killSpy = vi.spyOn(process, "kill").mockImplementation(kill);
 	const once = vi.spyOn(process, "once") as unknown as OnceSpy;
 	const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
@@ -28,10 +46,16 @@ function setup(platform: NodeJS.Platform, kill: () => true) {
 		showStatus: vi.fn(),
 		showError: vi.fn(),
 		keybindings: KeybindingsManager.inMemory(),
+		session: {
+			isStreaming: work.streaming ?? false,
+			getAsyncJobSnapshot: () => ({ running: work.jobs ?? [], recent: [] }),
+		},
 	};
-	new InputController(ctx as unknown as InteractiveModeContext).handleCtrlZ();
+	const controller = new InputController(ctx as unknown as InteractiveModeContext);
+	const press = () => controller.handleCtrlZ();
+	press();
 	const sigcont = () => (sigcontListener = once.mock.calls.find(([sig]) => sig === "SIGCONT")?.[1]);
-	return { ctx, terminal, killSpy, once, setIntervalSpy, clearIntervalSpy, sigcont };
+	return { ctx, terminal, killSpy, once, setIntervalSpy, clearIntervalSpy, sigcont, press };
 }
 
 /** Let the suspend promise chain settle. */
@@ -93,5 +117,54 @@ describe("InputController.handleCtrlZ", () => {
 		expect(t.terminal).toEqual(["stop", "start"]);
 		expect(t.ctx.showError.mock.calls).toEqual([[expect.stringMatching(/Failed to suspend/)]]);
 		expect(t.ctx.showStatus).not.toHaveBeenCalled();
+	});
+
+	it("holds the first press while work runs, naming it, and suspends on a second press", async () => {
+		const t = setup("linux", () => true, {
+			streaming: true,
+			subagents: 2,
+			// The job that runs a subagent counts as that subagent, not as a background job.
+			jobs: [
+				{ id: "bash-1", type: "bash" },
+				{ id: "task-1", type: "task", agentId: "Sub0" },
+			],
+		});
+		expect(t.ctx.suspend).not.toHaveBeenCalled();
+		expect(t.killSpy).not.toHaveBeenCalled();
+		expect(t.ctx.showStatus.mock.calls).toEqual([
+			[
+				expect.stringMatching(
+					/^Still running: a turn, 2 subagents, 1 background job · press .+ again to suspend anyway$/,
+				),
+			],
+		]);
+
+		t.press();
+		expect(t.ctx.suspend).toHaveBeenCalledTimes(1);
+		expect(t.killSpy.mock.calls).toEqual([[0, "SIGSTOP"]]);
+		t.sigcont()?.();
+		await settle();
+		expect(t.terminal).toEqual(["stop", "start"]);
+		expect(t.ctx.showStatus).toHaveBeenCalledTimes(1);
+	});
+
+	it("asks again when the second press comes after the confirm window", () => {
+		const now = vi.spyOn(Date, "now").mockReturnValue(1_000_000);
+		const t = setup("linux", () => true, { jobs: [{ id: "bash-1", type: "bash" }] });
+		now.mockReturnValue(1_000_000 + 3_000);
+		t.press();
+		expect(t.ctx.suspend).not.toHaveBeenCalled();
+		expect(t.ctx.showStatus.mock.calls).toEqual([
+			[expect.stringMatching(/^Still running: 1 background job · /)],
+			[expect.stringMatching(/^Still running: 1 background job · /)],
+		]);
+	});
+
+	it("holds the first press for a task job queued before its subagent runs", () => {
+		// No running subagent stands for this job yet, so it counts as a background job, as in the status line.
+		const t = setup("linux", () => true, { jobs: [{ id: "task-1", type: "task", agentId: "Sub0" }] });
+		expect(t.ctx.suspend).not.toHaveBeenCalled();
+		expect(t.killSpy).not.toHaveBeenCalled();
+		expect(t.ctx.showStatus.mock.calls).toEqual([[expect.stringMatching(/^Still running: 1 background job · /)]]);
 	});
 });

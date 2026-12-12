@@ -47,6 +47,7 @@ import {
 	type CodexResetUsageSnapshot,
 	detectCodexResetFireworks,
 } from "../view-model/overlays/codex-reset-fireworks";
+import { getBackgroundJobs } from "../view-model/overlays/running-subagent-badge";
 import { codexResetSnapshot, quotaFromReports } from "./status-quota";
 
 /** Least time between the starts of two git/jj reads asked for by run starts, turn ends and user commands. */
@@ -224,11 +225,8 @@ export class SessionStatusLine implements StatusLineModel {
 	readonly #jobs = computed((previous: Pick<StatusFacts, "jobs" | "jobGlance"> | undefined) => {
 		this.#revision();
 		this.#toolRevision();
-		const subagents = this.#subagents();
-		let jobs = 0;
-		for (const job of this.#session.getAsyncJobSnapshot({ recentLimit: 0 })?.running ?? []) {
-			if (job.type !== "task" || job.agentId === undefined || !subagents.has(job.agentId)) jobs++;
-		}
+		const running = this.#session.getAsyncJobSnapshot({ recentLimit: 0 })?.running ?? [];
+		const jobs = getBackgroundJobs(running, this.#subagents()).length;
 		const jobGlance = jobs > 0 ? latestJobWidget(this.#session.getRunningJobWidgets?.() ?? [])?.view : undefined;
 		return previous?.jobs === jobs && previous.jobGlance === jobGlance
 			? previous
