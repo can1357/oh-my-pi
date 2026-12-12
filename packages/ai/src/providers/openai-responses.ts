@@ -2045,13 +2045,12 @@ export function buildParams(
 	// A request declares `video_read` only in its top-level tools. When its final ones lack it while its input needs it
 	// (`extraBody` tools replace the built ones, or a forced tool its host cannot name narrows them), its conversation
 	// is built again as for a model without `video_read`, so its videos go as their previews. Such a request keeps no
-	// prefix, or starts one without `video_read`, whose later requests send previews too. This runs before the kept
-	// effort updates go into the input.
-	if (
-		prefixStore &&
+	// prefix, or starts one without `video_read`, whose later requests send previews too.
+	const rebuilt =
+		prefixStore !== undefined &&
 		videoItems &&
-		!finalToolsDeclareVideoRead(params.tools, options?.extraBody, keepsPrefix ? kept : undefined)
-	) {
+		!finalToolsDeclareVideoRead(params.tools, options?.extraBody, keepsPrefix ? kept : undefined);
+	if (rebuilt) {
 		addedFunctionTools.length = 0;
 		messages.length -= conversationItems;
 		for (const item of buildResponsesInput({ ...inputOptions, model: withoutVideoRead(model) })) messages.push(item);
@@ -2093,10 +2092,13 @@ export function buildParams(
 	if (model.reasoningMode && !reasoningOptions?.forceReasoningOff) {
 		params.reasoning = { ...params.reasoning, mode: model.reasoningMode };
 	}
-	// A kept prefix carries its own effort plan; others keep theirs in the provider session state.
-	const effortControls = prefixStore
-		? planAppendOnlyEffort(model, params, messages, options, kept, keepsPrefix)
-		: undefined;
+	// A kept prefix carries its own effort plan; others keep theirs in the provider session state. A request rebuilt for
+	// its previews over a kept prefix keeps none: the kept updates' places count the items the kept requests send, so
+	// it puts in none of them and sends its own effort.
+	const effortControls =
+		prefixStore && !(rebuilt && kept)
+			? planAppendOnlyEffort(model, params, messages, options, kept, keepsPrefix)
+			: undefined;
 	if (!prefixStore) applyResponsesStableEffort(model, params, messages, options, providerSessionState);
 
 	if (model.compat.isVercelGatewayHost) {
