@@ -8,6 +8,10 @@
 - Added GPT-6.3 Astra to the bundled `openai`, `openai-codex`, `opencode-zen`, `openrouter`, and `vercel-ai-gateway` models with its long-context pricing above 272K input, plus Codex pricing, 922K max input, and paid-plan gating
 - Added opt-in `persistent` thinking for Codex GPT-6.3 Astra and other Codex models that advertise it
 
+### Changed
+
+- Gemini 4 Carbon, Hydrogen and Neon on Devin's own host now carry up to 80 images per request (`official-image-count-budget`) instead of Devin's 60; other models keep their counts and a custom Devin base URL stays at 40 ([#21881](https://github.com/can1357/oh-my-pi/pull/21881) by [@will-bogusz](https://github.com/will-bogusz))
+
 ### Removed
 
 - Removed OpenRouter models that OpenRouter no longer serves: `openai/o3`, `openai/o3-pro`, `openai/gpt-5-pro`, `openai/gpt-5-nano:batch`, `tencent/hy3`, `tencent/hy4-preview` (use `tencent/hy4` or `tencent/hy4-flash`), and `particle-ai/particle-1:free` (use `particle-ai/particle-1`)
