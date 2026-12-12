@@ -1,5 +1,5 @@
 import ariaBundle from "../aria/aria-snapshot.bundle.txt" with { type: "text" };
-import type { AriaSnapshotPayload } from "../aria/aria-snapshot";
+import { ARIA_SNAPSHOT_ID_KEY, type AriaSnapshotOptions, type AriaSnapshotPayload } from "../aria/aria-snapshot";
 import { describeCover } from "../interactions";
 import { DEFAULT_STYLE_PROPERTIES, type QueryBox } from "../queries";
 import { roleRules, SEMANTIC_QUERY_HANDLERS } from "../query-handlers";
@@ -154,7 +154,7 @@ export interface TernKitApi {
 	/** Playwright ARIA snapshot of `root` (or the document); refs resolve through `ariaRef` selectors. */
 	ariaSnapshot(
 		root: TernSelector | null,
-		request: { depth?: number; boxes?: boolean },
+		request: Pick<AriaSnapshotOptions, "depth" | "boxes" | "snapshotId">,
 		urls: boolean,
 	): AriaSnapshotPayload;
 	/**
@@ -405,6 +405,7 @@ const resolveAll = sel => {
 		case "role":
 			return roleRules().query(document, sel.query);
 		case "ariaRef": {
+			if (sel.snapshotId !== undefined && document[${JSON.stringify(ARIA_SNAPSHOT_ID_KEY)}] !== sel.snapshotId) return [];
 			const el = ariaRefs.resolveAriaRef(sel.ref);
 			return el ? [el] : [];
 		}
@@ -1028,6 +1029,7 @@ const kit = {
 		}
 		// A fresh bundle instance per snapshot renumbers refs from e1, like the Chromium backend.
 		const fresh = loadAria();
+		document[${JSON.stringify(ARIA_SNAPSHOT_ID_KEY)}] = request?.snapshotId;
 		const snapshot = fresh.ariaSnapshot(rootEl, request || {});
 		const hrefs = {};
 		if (urls) {
