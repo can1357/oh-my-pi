@@ -201,6 +201,8 @@ export class HtmlFormModel {
 				rows: number;
 				above: number;
 				below: number;
+				questionAbove: number;
+				questionBelow: number;
 				upReveal: number;
 				downReveal: number;
 		  }
@@ -626,13 +628,14 @@ export class HtmlFormModel {
 			const here = this.#paintedHere();
 			const scroll = untrack(this.scroll);
 			const step = Math.max(1, painted.rows - 1);
-			if (delta < 0 && (!here || scroll < here.above)) {
-				this.scroll.set(here ? Math.min(here.above, scroll + step) : scroll + step);
+			if (!here) {
+				this.scroll.set(scroll - delta * step);
 				this.#keepScroll = true;
 				return;
 			}
-			if (delta > 0 && (!here || scroll > -here.below)) {
-				this.scroll.set(here ? Math.max(-here.below, scroll - step) : scroll - step);
+			const shown = Math.max(-here.questionBelow, Math.min(scroll, here.questionAbove));
+			if (delta < 0 ? shown < here.questionAbove : shown > -here.questionBelow) {
+				this.scroll.set(Math.max(-here.questionBelow, Math.min(shown - delta * step, here.questionAbove)));
 				this.#keepScroll = true;
 				return;
 			}
@@ -879,7 +882,7 @@ export class HtmlFormModel {
 		const here = this.#paintedHere();
 		const scroll = untrack(this.scroll);
 		// The scroll actually on screen: a resize may have shrunk what fits.
-		const shown = here ? Math.max(-here.below, Math.min(scroll, here.above)) : scroll;
+		const shown = here ? Math.max(-here.questionBelow, Math.min(scroll, here.questionAbove)) : scroll;
 		const box = this.#activeBox();
 		const vim = box && this.vim(box);
 		const vimNormal = vim && untrack(vim.mode) === "normal" && vim.pendingText() === "";
