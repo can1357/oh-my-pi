@@ -11,6 +11,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type AgentTool, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { Model } from "@oh-my-pi/pi-ai";
+import { isAppendOnlyResponsesModel, modelSupportsVideoRead } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -23,6 +24,7 @@ import { parseSessionContent } from "@oh-my-pi/pi-coding-agent/session/session-l
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { cfgDefaultThinkingLevel, cfgPersonality } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { cfgTodoEnabled, cfgToolsMaxTimeout } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { tagImageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
 import { type } from "@oh-my-pi/omptype";
 import { isRecord, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import type { RestartInput, RestartResult } from "../fixtures/append-only-restart-process";
@@ -1840,3 +1842,207 @@ for (const off of [false, true]) {
 		},
 	}));
 }
+
+const ASTRA = "gpt-6.3-astra";
+/** A 1x1 PNG: the contact-sheet preview a video attachment carries. */
+const VIDEO_PREVIEW = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=";
+
+/** The `video_read` declaration of a request: the native tool's type and the `execution` the tool carries. */
+interface VideoReadDeclaration {
+	type: "video_read";
+	execution: string;
+}
+
+/** The target's OpenAI models plus GPT-6.3 Astra, which reads attached videos with the native `video_read` tool. */
+function withAstra(models: string): string {
+	const astra = [
+		`      - id: ${ASTRA}`,
+		"        name: GPT-6.3 Astra",
+		"        reasoning: true",
+		"        input: [text, image]",
+		"        contextWindow: 922000",
+		"        maxTokens: 128000",
+		"        cost: {input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10}",
+		"        compat: {supportsDeveloperRole: true}",
+		"",
+	].join("\n");
+	return models.replace("      - id: gpt-6.1-sol\n", `${astra}      - id: gpt-6.1-sol\n`);
+}
+
+/** Prompts with a video attached as the composer attaches one: its contact-sheet preview, tagged with the file. */
+async function promptWithVideo(session: AgentSession, dir: TempDir, text: string): Promise<void> {
+	const clip = dir.join("clip.mp4");
+	await Bun.write(clip, "The attached video's bytes.");
+	const preview = tagImageAttachmentSource(
+		{ type: "image", data: VIDEO_PREVIEW, mimeType: "image/png" },
+		clip,
+		"video",
+		{ videoId: "vid_1" },
+	);
+	await session.prompt(text, { images: [preview] });
+}
+
+function isVideoRead(tool: unknown): boolean {
+	return isRecord(tool) && (tool.type === "video_read" || tool.name === "video_read");
+}
+
+/** A request's `video_read` declarations: in its top-level tools and in its `additional_tools` items. */
+function videoReadDeclarations(request: WireRequest): unknown[] {
+	const added = (request.input ?? []).flatMap(item => (item.type === "additional_tools" ? (item.tools ?? []) : []));
+	return [...(request.tools ?? []), ...added].filter(isVideoRead);
+}
+
+/** The `input_video_reference` parts of a request's input. */
+function videoReferences(request: WireRequest): Record<string, unknown>[] {
+	return (request.input ?? []).flatMap(item =>
+		Array.isArray(item.content)
+			? item.content.filter(
+					(part): part is Record<string, unknown> => isRecord(part) && part.type === "input_video_reference",
+				)
+			: [],
+	);
+}
+
+/** The names of the tools the session's hidden `additional-tools` messages declare. */
+function hiddenToolAdditions(session: AgentSession): unknown[] {
+	return session.messages.flatMap(message =>
+		message.role === "custom" &&
+		message.customType === "additional-tools" &&
+		isRecord(message.details) &&
+		Array.isArray(message.details.tools)
+			? message.details.tools.map(tool => (isRecord(tool) ? tool.name : undefined))
+			: [],
+	);
+}
+
+/** Each request's top-level tools equal the first request's, and none carries an `additional_tools` item. */
+function expectKeptTools(requests: WireRequest[]): void {
+	const [first] = requests;
+	for (const [index, request] of requests.entries()) {
+		expect(request.tools, `request ${index + 1}'s top-level tools`).toEqual(first!.tools);
+		expect(
+			request.input?.filter(item => item.type === "additional_tools"),
+			`request ${index + 1}'s additional_tools items`,
+		).toEqual([]);
+	}
+}
+
+/**
+ * An append-only GPT-6.3 Astra session at each GPT-6.2 target's host: the session switches to the model before its
+ * first request, `drive` runs, and `assert` reads every request, rebuilt into its logical input, with the
+ * `video_read` declaration the session's tool makes. The inventory's checks are GPT-6.2's, so these rows make their
+ * own.
+ */
+function astraRows(
+	name: string,
+	drive: (fixture: SessionFixture) => Promise<void>,
+	assert: (requests: WireRequest[], session: AgentSession, declaration: VideoReadDeclaration) => void,
+): void {
+	for (const target of APPEND_ONLY_TARGETS) {
+		it(`${name} / ${ASTRA} ${target.direct ? "api.openai.com" : "gateway"}`, async () => {
+			using dir = TempDir.createSync("@pi-append-only-");
+			await writeModels(dir, target, withAstra);
+			const capture = captureRequests();
+			const harness: Harness = { setClock: () => undefined, untilRequests: count => capture.untilRequests(count) };
+			try {
+				await withSession(
+					dir,
+					target,
+					{ extensions: [capture.extension] },
+					async fixture => {
+						const { session, registry } = fixture;
+						const astra = findModel(registry, ASTRA);
+						expect(
+							isAppendOnlyResponsesModel(astra) && modelSupportsVideoRead(astra),
+							"GPT-6.3 Astra binds its prefix and reads videos",
+						).toBe(true);
+						await session.setModel(astra);
+						await settlePromptRebuilds(session);
+						const native = session.agent.state.tools.find(tool => tool.native?.type === "video_read")?.native;
+						if (native?.type !== "video_read")
+							throw new Error("Expected the session's tools to carry video_read");
+						await drive(fixture);
+						expect(capture.errors, "requests outside the scripted routes or missing chain anchors").toEqual([]);
+						const requests = capture.requests.filter(request => !request.compact);
+						expect(
+							requests.map(request => request.body.model),
+							"request models",
+						).toEqual(requests.map(() => ASTRA));
+						assert(
+							requests.map(request => request.logical),
+							session,
+							{ type: "video_read", execution: native.execution },
+						);
+					},
+					harness,
+				);
+			} finally {
+				capture.restore();
+			}
+		}, 60_000);
+	}
+}
+
+// GPT-6.3 Astra declares `video_read` once a video item exists, but an append-only session keeps its first request's
+// tools, and an `additional_tools` item cannot carry `video_read`: the session declares it from its first request, at
+// the top level, and never adds it.
+astraRows(
+	"video_read on the first request of an append-only session with no video",
+	async ({ session }) => {
+		await session.prompt("First turn.");
+		await session.prompt("Second turn.");
+		await session.prompt("Third turn.");
+	},
+	(requests, session, declaration) => {
+		expect(requests, "requests").toHaveLength(3);
+		expect(requests[0]!.tools?.filter(isVideoRead), "the first request's video_read declarations").toEqual([
+			declaration,
+		]);
+		expectKeptTools(requests);
+		expect(hiddenToolAdditions(session), "tools the hidden additions name").not.toContain("video_read");
+		expectSequence(requests);
+	},
+);
+
+// A video at a later request uses the first request's declaration: no new item, the same `execution`, and the
+// request keeps its prefix.
+astraRows(
+	"a video at a later request of an append-only session uses the first request's video_read",
+	async ({ session, dir }) => {
+		await session.prompt("First turn.");
+		await session.prompt("Second turn.");
+		await promptWithVideo(session, dir, "Check the attached clip.");
+	},
+	(requests, session, declaration) => {
+		expect(requests, "requests").toHaveLength(3);
+		const [first, , video] = requests;
+		const references = videoReferences(video!);
+		expect(references, "the video request's video references").toHaveLength(1);
+		expect(first!.tools?.filter(isVideoRead), "the first request's video_read declarations").toEqual([declaration]);
+		expect(videoReadDeclarations(video!), "the video request's video_read declarations").toEqual([declaration]);
+		expect(references[0]?.execution, "the video reference's execution").toBe(declaration.execution);
+		expectKeptTools(requests);
+		expect(hiddenToolAdditions(session), "tools the hidden additions name").not.toContain("video_read");
+		expectSequence(requests);
+	},
+);
+
+// A model without video support never declares `video_read`, also when a video is attached.
+inventory(
+	"video_read on an append-only model without video support",
+	() => ({
+		count: 2,
+		async drive({ session, dir }) {
+			expect(session.getActiveToolNames(), "the session's tools").not.toContain("video_read");
+			await session.prompt("First turn.");
+			await promptWithVideo(session, dir, "Check the attached clip.");
+		},
+		assert(requests, { session }) {
+			for (const [index, request] of logical(requests).entries()) {
+				expect(videoReadDeclarations(request), `request ${index + 1}'s video_read declarations`).toEqual([]);
+			}
+			expect(hiddenToolAdditions(session), "tools the hidden additions name").not.toContain("video_read");
+		},
+	}),
+	APPEND_ONLY_TARGETS,
+);

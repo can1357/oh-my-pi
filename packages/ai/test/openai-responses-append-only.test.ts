@@ -142,6 +142,41 @@ const INSPECT: Tool = {
 	} as unknown as Tool["parameters"],
 };
 
+/** The native client-side `video_read` tool, as the coding agent declares it. */
+const VIDEO_READ: Tool = {
+	name: "video_read",
+	description: "Inspect attached videos.",
+	parameters: { type: "object", properties: {}, additionalProperties: false } as unknown as Tool["parameters"],
+	native: { type: "video_read", execution: "client" },
+};
+
+/** GPT-6.3 Astra at `baseUrl`: it binds its prompt prefix and reads attached videos with `video_read`. */
+function astraModel(baseUrl: string, namesTools = true): Model<"openai-responses"> {
+	const model = buildModel({
+		id: "gpt-6.3-astra",
+		name: "GPT-6.3 Astra",
+		provider: "openai",
+		api: "openai-responses",
+		baseUrl,
+		reasoning: true,
+		input: ["text", "image"],
+		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+		contextWindow: 272_000,
+		maxTokens: 128_000,
+		compat: {
+			...(baseUrl === GATEWAY ? { supportsDeveloperRole: true } : {}),
+			...(namesTools
+				? {}
+				: { supportsToolChoice: true, supportsForcedToolChoice: true, supportsNamedToolChoice: false }),
+			statefulResponses: false,
+		},
+	}) as Model<"openai-responses">;
+	if (model.thinking?.prefixBinding !== true || model.compat.supportsVideoRead !== true) {
+		throw new Error("Expected GPT-6.3 Astra to bind its prompt prefix and read videos");
+	}
+	return model;
+}
+
 function additionalToolRequests(model: Model<"openai-responses">) {
 	const added: AppendOnlyDeveloperMessage = {
 		role: "developer",
@@ -679,6 +714,34 @@ for (const baseUrl of [OPENAI, GATEWAY]) {
 				}
 				expect(prompts, "the system prompt the first request kept").toEqual([{ systemPrompt: [SYSTEM] }]);
 				expect(records, "the second request starts the record; the exceptional ones add none").toHaveLength(1);
+			});
+		}
+
+		// A request that keeps no prefix declares `video_read` only when a video item exists, even after the
+		// conversation's kept tools declare it.
+		for (const kind of ["MCP credentials from a payload hook", "a forced tool the host cannot name"] as const) {
+			test(`a GPT-6.3 Astra request with ${kind} and no video declares no video_read`, async () => {
+				const credentials = kind === "MCP credentials from a payload hook";
+				const { sent, run } = harness(astraModel(baseUrl, credentials), undefined, [
+					tool(false),
+					INSPECT,
+					VIDEO_READ,
+				]);
+				const credentialed = { ...MCP_SERVER, authorization: "Bearer mcp-token" };
+				const addCredentials = (payload: unknown) => {
+					const body = payload as Body;
+					return { ...body, tools: [...(body.tools ?? []), credentialed] };
+				};
+				const exceptional: AppendOnlyOptions = credentials
+					? { onPayload: addCredentials }
+					: { toolChoice: { type: "tool", name: INSPECT.name } };
+				const firstUser = user(FIRST, 1);
+				const first = await run([firstUser]);
+				await run([firstUser, first, user(NEXT, 3)], exceptional);
+				expect(
+					sent[1]?.tools?.filter(declaration => declaration.type === "video_read"),
+					"the request's video_read declarations",
+				).toEqual([]);
 			});
 		}
 	});
