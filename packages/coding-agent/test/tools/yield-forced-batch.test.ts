@@ -56,6 +56,42 @@ describe("workpool yields under the forced last reminder", () => {
 		expect(requests).toBe(1);
 	});
 
+	it("keeps the run open when the earlier yield of the last message was rejected, so its key is resent", async () => {
+		const owner: { session?: AgentSession } = {};
+		const tools = toolSession(owner, true);
+		const { session } = harness.create({
+			tools: [new YieldTool(tools)],
+			mock: {
+				responses: [
+					// `data` with `error` is rejected, and key 2 alone would end the run.
+					{
+						content: [
+							yieldCall("a", { key: 1, data: "one", error: "boom" }),
+							yieldCall("b", { key: 2, data: "two" }),
+						],
+					},
+					{ content: [yieldCall("c", { key: 1, data: "one" })] },
+				],
+			},
+			agent: { getToolContext: toolCall => ({ toolCall }) as AgentToolContext },
+		});
+		owner.session = session;
+		session.forcedFinalYield = true;
+		const ends: Array<[string, boolean | undefined]> = [];
+		let requests = 0;
+		session.subscribe(event => {
+			if (event.type === "tool_execution_end") ends.push([event.toolCallId, event.isError]);
+			if (event.type === "message_start" && event.message.role === "assistant") requests++;
+		});
+		await session.prompt("go");
+		expect(ends).toEqual([
+			["a", true],
+			["b", false],
+			["c", false],
+		]);
+		expect(requests).toBe(2);
+	});
+
 	function toolSession(owner: { session?: AgentSession }, workPool: boolean): ToolSession {
 		return {
 			cwd: harness.cwd,

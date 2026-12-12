@@ -4,7 +4,7 @@ import type { YieldItem } from "./task-details";
 /**
  * Whether a recorded yield ends the run: a terminal yield, an abort, a section that completes a
  * workpool batch, or any section once the last reminder has pinned `toolChoice` to `yield`
- * (`forcedFinal`), unless a later yield of the same message is still to land (`batchOpen`).
+ * (`forcedFinal`), unless the yield leaves the run open (`batchOpen`): a later yield of its message is still to land, or an earlier one was rejected.
  */
 export function endsRunOnYield(
 	item: { type?: unknown; complete?: unknown; status?: unknown; batchOpen?: unknown } | undefined,

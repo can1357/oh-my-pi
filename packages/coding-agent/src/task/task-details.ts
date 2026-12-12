@@ -186,7 +186,7 @@ export interface YieldItem {
 	type?: string | string[];
 	/** True when an incremental workpool yield completed every item in its batch. */
 	complete?: boolean;
-	/** True when a forced-final workpool yield was accepted but a later yield of the same message may still land. */
+	/** True when a forced-final workpool yield was accepted but leaves the run open: a later yield of its message may still land, or an earlier one was rejected. */
 	batchOpen?: boolean;
 	/**
 	 * Set by the in-tool yield validator when it exhausted its retry budget and

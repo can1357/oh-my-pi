@@ -35,6 +35,15 @@ function hasLaterYield(context: AgentToolContext | undefined): boolean {
 	return call !== undefined && call.toolCalls.slice(call.index + 1).some(other => other.name === "yield");
 }
 
+/** Whether a yield call of this call's message before it is not among the `accepted` ones. */
+function hasRejectedEarlierYield(context: AgentToolContext | undefined, accepted: ReadonlySet<string>): boolean {
+	const call = context?.toolCall;
+	return (
+		call !== undefined &&
+		call.toolCalls.slice(0, call.index).some(other => other.name === "yield" && !accepted.has(other.id))
+	);
+}
+
 export interface YieldDetails {
 	/** Successful result payload; omitted when a terminal `type` finalizes the submitted sections. */
 	data?: unknown;
@@ -44,7 +53,10 @@ export interface YieldDetails {
 	type?: string | string[];
 	/** True when this incremental workpool yield completed every item in the active batch. */
 	complete?: boolean;
-	/** True when a forced-final workpool yield was accepted but a later yield of the same message may still land. */
+	/**
+	 * True when a forced-final workpool yield was accepted but leaves the run open: a later yield of the same
+	 * message may still land, or an earlier one was rejected and its key must be resent.
+	 */
 	batchOpen?: boolean;
 	/**
 	 * Set when the yield tool exhausted its in-tool schema-retry budget
@@ -497,7 +509,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	}
 
 	async execute(
-		_toolCallId: string,
+		toolCallId: string,
 		params: unknown,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<YieldDetails>,
@@ -507,14 +519,9 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		const result = this.#submit(params);
 		// Under the forced last reminder the first accepted yield would end the run and abort its siblings;
 		// a keyed yield with a later yield in the same message leaves the run to that last yield.
-		if (
-			result.details.complete !== true &&
-			this.#workPoolBatchKey !== "" &&
-			this.#runEndsOnForcedYield() &&
-			hasLaterYield(context)
-		) {
-			result.details.batchOpen = true;
-		}
+		const forcedBatchYield =
+			result.details.complete !== true && this.#workPoolBatchKey !== "" && this.#runEndsOnForcedYield();
+		if (forcedBatchYield && hasLaterYield(context)) result.details.batchOpen = true;
 		const { status, type } = result.details;
 		if (endsRunOnYield(result.details, this.#runEndsOnForcedYield())) {
 			// Returning this result can synchronously abort the batch in afterToolCall.
@@ -531,8 +538,15 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 					}
 					throw error;
 				}
+				// The last yield of a forced message ends the run, but a rejected earlier one still owes its
+				// key: keep the run open so the next pinned turn resends it.
+				if (forcedBatchYield && hasRejectedEarlierYield(context, this.#acceptedCalls(context))) {
+					result.details.batchOpen = true;
+				}
 			}
 		}
+		// Outside a batch there is no later call to consult the record.
+		if (context?.toolCall) this.#acceptedCalls(context).add(toolCallId);
 		// A cancelled submission never breaks a streak of rejected attempts. An error
 		// report or data-less finalize ends the empty streak, but did not validate data.
 		this.#emptyResultFailures = 0;
@@ -544,7 +558,23 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		return result;
 	}
 
-	/** True while the last reminder has pinned `toolChoice` to `yield`: the next accepted yield ends the run, unless it is a `batchOpen` workpool yield with a later yield in its message. */
+	#acceptedBatch: { calls: unknown; ids: Set<string> } | undefined;
+
+	/**
+	 * Ids of this message's yield calls that were accepted. Keyed by the message's call list, so the set
+	 * restarts with the next message and stays as small as one message.
+	 */
+	#acceptedCalls(context: AgentToolContext | undefined): Set<string> {
+		const calls = context?.toolCall?.toolCalls;
+		let batch = this.#acceptedBatch;
+		if (batch === undefined || batch.calls !== calls) {
+			batch = { calls, ids: new Set() };
+			this.#acceptedBatch = batch;
+		}
+		return batch.ids;
+	}
+
+	/** True while the last reminder has pinned `toolChoice` to `yield`: the next accepted yield ends the run, unless it is a `batchOpen` yield that leaves the run open. */
 	#runEndsOnForcedYield(): boolean {
 		const owner = this.#session.getAgentSession?.();
 		return owner !== undefined && isLocalAgentSession(owner) && owner.forcedFinalYield;

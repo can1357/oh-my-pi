@@ -2347,6 +2347,15 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 			case "message_start":
 				if (event.message?.role === "assistant") {
 					assistantStreaming = true;
+					// The loop collects every tool result of a message before it requests the next one, so
+					// an id still pending here never saw its end event: forget it rather than defer forever.
+					if (pendingYieldCalls.size > 0) {
+						pendingYieldCalls.clear();
+						if (budgetCheckDeferred) {
+							budgetCheckDeferred = false;
+							if (!yieldCalled) evaluateSoftRequestBudget();
+						}
+					}
 					setStreaming(undefined);
 					resetRecentOutput();
 				}
@@ -2662,7 +2671,9 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 							}
 							if (block.type !== "toolCall" || typeof block.name !== "string") continue;
 							if (block.name === "yield") {
-								if (!yieldCalled && typeof block.id === "string") {
+								// A Cursor exec-resolved call already ran while the message streamed: its end event
+								// came before this one, so nothing would ever remove its id.
+								if (!yieldCalled && typeof block.id === "string" && !isCursorExecResolved(block)) {
 									pendingYieldCalls.add(block.id);
 									flushProgress = true;
 								}
@@ -2704,7 +2715,7 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 					}
 					// A yield awaiting validation suppresses the budget check for
 					// its own turn (#5006). Defer it rather than drop it: every
-					// yield turn latches the pending flag, so dropping the check
+					// yield turn fills the pending set, so dropping the check
 					// lets a run of yield-only turns never account for a request.
 					if (pendingYieldCalls.size > 0) budgetCheckDeferred = true;
 					else evaluateSoftRequestBudget();

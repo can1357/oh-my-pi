@@ -25,6 +25,7 @@ import { cfgTaskAgentSoftRequestBudget } from "@oh-my-pi/pi-coding-agent/task/se
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	assistantText,
@@ -315,6 +316,56 @@ describe("runSubprocess soft request budget", () => {
 
 		expect(result.abortReason).toBeUndefined();
 		expect(result.extractedToolData?.yield).toHaveLength(2);
+	});
+
+	it("a Cursor exec-resolved keyed yield that ran while its message streamed does not defer the budget forever", async () => {
+		const fake = scoutSession((handle, index) => {
+			if (index !== 1) return;
+			// The yield's end counts a request and its message the 8th, the last the grace window (3 + 5)
+			// allows, so no later `message_start` can run the check for it.
+			burn(handle, 6);
+			// Cursor runs its tools while the message streams: the yield ends before `message_end` names it.
+			handle.emit({ type: "message_start", message: { role: "assistant", content: [] } });
+			handle.emit({
+				type: "tool_execution_start",
+				toolCallId: "c1",
+				toolName: "yield",
+				args: { key: 1, data: "a" },
+			});
+			handle.emit(yieldEnd("a", { id: "c1", type: ["notes"] }));
+			handle.say({
+				role: "assistant",
+				content: [
+					Object.assign(
+						{ type: "toolCall" as const, id: "c1", name: "yield", arguments: { key: 1, data: "a" } },
+						{ [kCursorExecResolved]: true as const },
+					),
+				],
+				stopReason: "toolUse",
+			});
+		});
+
+		const result = await runScout("CursorYieldScout", fake, { outputSchema: {} });
+
+		// A budget stop alone reports "budget"; the hard abort of a child that never yielded adds this suffix.
+		expect(result.abortReason).toMatch(/did not yield when force-stopped/);
+	});
+
+	it("a yield that never reports its end does not defer the budget past the next message", async () => {
+		const fake = scoutSession((handle, index) => {
+			if (index !== 1) return;
+			handle.say({
+				role: "assistant",
+				content: [{ type: "toolCall", id: "lost", name: "yield", arguments: { key: 1, data: "a" } }],
+				stopReason: "toolUse",
+			});
+			handle.emit({ type: "message_start", message: { role: "assistant", content: [] } });
+			burn(handle, 7);
+		});
+
+		const result = await runScout("LostYieldScout", fake, { outputSchema: {} });
+
+		expect(result.abortReason).toMatch(/Soft request budget exceeded/);
 	});
 
 	it("a budget hard-abort keeps the kept-alive agent adopted and messageable via irc", async () => {
