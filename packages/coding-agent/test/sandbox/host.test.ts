@@ -80,9 +80,13 @@ async function startPlainHost(): Promise<{
 
 /**
  * A scripted stand-in for a host process: tests push its stdout lines and read what it was sent;
- * `respond` may answer each request it was sent with a message of its own.
+ * `respond` may answer each request it was sent with a message of its own. `pid` (default: none)
+ * names a childless process of the test's own as the host's, for checks that need a live host pid.
  */
-function fakeHost(respond?: (request: { id?: number; op: string; shell?: number }) => object | undefined): {
+function fakeHost(
+	respond?: (request: { id?: number; op: string; shell?: number }) => object | undefined,
+	pid = 0,
+): {
 	child: SandboxChild;
 	emit(line: string): void;
 	nextWrite(): Promise<string>;
@@ -96,8 +100,8 @@ function fakeHost(respond?: (request: { id?: number; op: string; shell?: number 
 	const emit = (line: string) => void writer.write(encoder.encode(`${line}\n`));
 	return {
 		child: {
-			// No process: the connection's descendant kill must not touch any real pid.
-			pid: 0,
+			// No process by default: the connection's descendant kill must not touch any real pid.
+			pid,
 			stdin: {
 				write: data => {
 					const line = typeof data === "string" ? data : new TextDecoder().decode(data);
@@ -592,6 +596,37 @@ describe("sandbox host protocol (plain subprocess)", () => {
 		}
 	});
 
+	it("lets only pids that descend from a shell's own host reach a kill decision", async () => {
+		const shell = newShell(host.connection);
+		const { jobs } = await shell.run({
+			command: `${externalSleep(30)} & echo started`,
+			observeJobs: true,
+			jobLimit: 4,
+		});
+		const [job] = jobs;
+		const outside = Bun.spawn({ cmd: [process.execPath, "-e", "setTimeout(() => {}, 30000)"] });
+		// A live, childless process as the scripted host's pid: the host gate passes, the ancestry walk decides.
+		const decoy = Bun.spawn({ cmd: [process.execPath, "-e", "setTimeout(() => {}, 30000)"] });
+		const hostile = await fakeShell(undefined, decoy.pid);
+		try {
+			expect(shell.ownedHeldProcesses()).toContainEqual(expect.objectContaining({ pid: job.pid, job: job.token }));
+			// Its own pid, another host's descendant, this process and a process outside every host.
+			const held = [decoy.pid, job.pid, process.pid, outside.pid].map(pid => ({ pid, detached: false }));
+			hostile.send({ ev: "shell.held", shell: hostile.shellId, held });
+			// The next run's reply follows the held push on the line: it has been handled once this settles.
+			const next = await hostile.run();
+			hostile.send(runReply(next.id, []));
+			await next.result;
+			expect(hostile.shell.heldProcesses()).toHaveLength(4);
+			expect(hostile.shell.ownedHeldProcesses()).toEqual([{ pid: decoy.pid, detached: false, job: undefined }]);
+		} finally {
+			hostile.connection.kill("test done");
+			outside.kill();
+			decoy.kill();
+			shell.cancelJob(job.token);
+		}
+	});
+
 	it("keeps its host for a unit whose pipeline stage text is over 4 KiB", async () => {
 		const own = await startPlainHost();
 		try {
@@ -618,8 +653,8 @@ interface FakeShell {
 	run(jobLimit?: number): Promise<{ id: number; result: Promise<ShellRunResult> }>;
 }
 
-/** `answer` gives the result of a request other than a run (default: null). */
-async function fakeShell(answer?: (request: { op: string }) => unknown): Promise<FakeShell> {
+/** `answer` gives the result of a request other than a run (default: null); `pid` is {@link fakeHost}'s. */
+async function fakeShell(answer?: (request: { op: string }) => unknown, pid?: number): Promise<FakeShell> {
 	const sent: { id?: number; op: string; shell?: number }[] = [];
 	const created = Promise.withResolvers<number>();
 	let runSent: ((id: number) => void) | undefined;
@@ -628,7 +663,7 @@ async function fakeShell(answer?: (request: { op: string }) => unknown): Promise
 		if (request.op === "shell.create") created.resolve(request.shell!);
 		if (request.op === "shell.run") runSent?.(request.id!);
 		else if (request.id !== undefined) return { id: request.id, ok: true, result: answer?.(request) ?? null };
-	});
+	}, pid);
 	const connecting = SandboxHostConnection.connect(fake.child);
 	fake.emit(JSON.stringify({ ev: "ready", version: SANDBOX_HOST_PROTOCOL_VERSION }));
 	const connection = await connecting;

@@ -156,12 +156,12 @@ const liveHostPids = new Set<number>();
 /** Ancestors {@link runsInSandboxHost} looks at, past which a pid counts as outside. */
 const MAX_ANCESTRY = 64;
 
-/** Whether `pid` is a live sandbox host or descends from one: it runs inside the OS sandbox. */
-export function runsInSandboxHost(pid: number): boolean {
-	if (liveHostPids.size === 0) return false;
+/** Whether `pid` is one of `hosts` (default: the live sandbox hosts) or descends from one: it runs inside the OS sandbox. */
+export function runsInSandboxHost(pid: number, hosts: ReadonlySet<number> = liveHostPids): boolean {
+	if (hosts.size === 0) return false;
 	let current = Process.fromPid(pid);
 	for (let steps = 0; current && steps < MAX_ANCESTRY; steps++) {
-		if (liveHostPids.has(current.pid)) return true;
+		if (hosts.has(current.pid)) return true;
 		const { ppid } = current;
 		if (!ppid || ppid <= 1 || ppid === current.pid) return false;
 		const parent = Process.fromPid(ppid);
@@ -1235,6 +1235,22 @@ export class SandboxedShell {
 	/** Externals the host's shell holds, as last pushed; none once the host is gone, which took them down with it. */
 	heldProcesses(): HeldProcess[] {
 		return this.#mirror.heldProcesses();
+	}
+
+	/**
+	 * {@link heldProcesses} that descend from this shell's own live host: the host is untrusted, so only
+	 * these may be listed and killed as leftovers (yield reminder, freeze gate, session-end reap). Walks
+	 * each pid's ancestry. Adoption refusal keeps the full report.
+	 */
+	ownedHeldProcesses(): HeldProcess[] {
+		const held = this.#mirror.heldProcesses();
+		const connection = this.#connection;
+		if (held.length === 0 || !connection || !liveHostPids.has(connection.pid)) return [];
+		const host = new Set([connection.pid]);
+		const owned = held.filter(proc => runsInSandboxHost(proc.pid, host));
+		if (owned.length < held.length)
+			logger.debug("Sandbox host reported held pids outside it; dropped", { dropped: held.length - owned.length });
+		return owned;
 	}
 }
 
