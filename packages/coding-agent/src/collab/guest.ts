@@ -34,6 +34,7 @@ import type { SessionEntry } from "../session/session-entries";
 import { mintSessionId, SessionManager } from "../session/session-manager";
 import { FileSessionStorage } from "../session/session-storage";
 import { shouldDisableReasoning, toReasoningEffort } from "../thinking/levels";
+import { canonicalTodoPhases, getLatestTodoPhasesFromEntries } from "../tools/todo";
 import { emitSubagentFrame } from "../utils/event-bus";
 import { GuestLifecycleEmitter } from "../extensibility/extensions/lifecycle-mirror";
 import { setSessionTerminalTitle } from "../utils/title-generator";
@@ -693,6 +694,17 @@ export class CollabGuestLink {
 					// exactly as the host does after appendCompaction/branchWithSummary
 					// (session-maintenance.ts, agent-session.ts).
 					this.#ctx.session.agent.replaceMessages(this.#ctx.session.buildDisplaySessionContext().messages);
+				}
+				// The guest's agent loop never runs the todo tool, so its tracker only
+				// learns the host's list here. The mirrored message_end re-reads the
+				// tracker for the panel and may already have run; push the list too.
+				const todoPhases =
+					frame.entry.type === "branch_summary"
+						? getLatestTodoPhasesFromEntries(this.#ctx.sessionManager.getBranch())
+						: canonicalTodoPhases(frame.entry);
+				if (todoPhases) {
+					this.#ctx.session.setTodoPhases(todoPhases);
+					this.#ctx.setTodos(todoPhases);
 				}
 				break;
 			}

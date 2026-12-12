@@ -189,7 +189,8 @@ function withoutBlocked(phases: TodoPhase[]): TodoPhase[] {
 	}));
 }
 
-function canonicalTodoPhases(entry: SessionEntry): TodoPhase[] | undefined {
+/** The todo list `entry` records (a non-`view` `todo` result or a `/todo` edit), or `undefined` when it records none; collab guests read live host entries through it. */
+export function canonicalTodoPhases(entry: SessionEntry): TodoPhase[] | undefined {
 	if (entry.type === "custom" && entry.customType === USER_TODO_EDIT_CUSTOM_TYPE) {
 		const phases = (entry.data as { phases?: unknown } | undefined)?.phases;
 		return Array.isArray(phases) ? withoutBlocked(phases as TodoPhase[]) : undefined;
