@@ -2,9 +2,9 @@
 {% if structured %}
 {% if workPool %}
 <system-reminder>
-Request budget crossed; in-flight turn stopped → forced wrap-up. MUST call `yield` NOW; the run ends when every numbered `key` is submitted. A rejected `key` must be resent.
+Request budget crossed; in-flight turn stopped → forced wrap-up. MUST call `yield` NOW. The run is cut off a few requests after this one, so send every remaining numbered `key` right away, in parallel where you can; a rejected `key` must be resent.
 
-- Send one `yield` per remaining numbered `key`, in parallel where you can: the report in `data` (`type` omitted) for a finished item, `error` saying what is missing for an unfinished one. A key left out fails the whole batch, the items already sent included.
+- Send one `yield` per remaining numbered `key`: the report in `data` (`type` omitted) for a finished item, `error` saying what is missing for an unfinished one. A key left out fails the whole batch, the items already sent included.
 - Do NOT call another tool or resume assignment; do not investigate further.
 </system-reminder>
 {% else %}

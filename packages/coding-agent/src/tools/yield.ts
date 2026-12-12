@@ -527,17 +527,16 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 				// reservation is released then): the pool is not complete after all.
 				if (result.details.complete === true) {
 					const items = this.#workPoolItems();
-					const remaining = items.filter(item => !this.#submittedWorkPoolItems.has(item.id));
+					// A replaced batch would read as "every key remaining"; its reservations are gone with it.
+					const remaining =
+						this.#workPoolBatchKey === batch
+							? items.filter(item => !this.#submittedWorkPoolItems.has(item.id))
+							: [];
 					if (remaining.length > 0) {
 						result.details.complete = undefined;
 						if (forcedBatchYield) result.details.batchOpen = true;
 						const submitted = items.find(item => item.id === type?.[0]);
-						result.content = [
-							{
-								type: "text",
-								text: `Item ${submitted?.index} submitted. Remaining item(s): ${remaining.map(item => item.index).join(", ")}.`,
-							},
-						];
+						result.content = [{ type: "text", text: remainingItemsText(submitted?.index, remaining) }];
 					}
 				}
 			}
@@ -557,10 +556,12 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	 * Drop the reservation of a yield whose final result is an error after the tool accepted it (an
 	 * extension's `tool_result` hook can flip it): the item was not delivered, so its key must be
 	 * resendable and must not count toward the pool. A call the tool itself rejected carries no details.
+	 * A key of a replaced batch is ignored: it cannot name a reservation of the current one.
 	 */
 	releaseRejected(details: unknown): void {
 		const type = yieldItem(details)?.type;
-		if (this.#workPoolBatchKey !== "" && Array.isArray(type)) this.#submittedWorkPoolItems.delete(type[0]);
+		if (!Array.isArray(type)) return;
+		if (this.#workPoolItems().some(item => item.id === type[0])) this.#submittedWorkPoolItems.delete(type[0]);
 	}
 
 	/** True while the last reminder has pinned `toolChoice` to `yield`: a keyed workpool yield ends the run only when it completes the pool. */
@@ -769,7 +770,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 				: submittedWorkPoolItem !== undefined
 					? workPoolComplete
 						? `Item ${submittedWorkPoolItem.index} submitted. All workpool items are complete; ending this turn.`
-						: `Item ${submittedWorkPoolItem.index} submitted. Remaining item(s): ${remainingWorkPoolItems.map(item => item.index).join(", ")}.`
+						: remainingItemsText(submittedWorkPoolItem.index, remainingWorkPoolItems)
 					: schemaValidationOverridden
 						? prompt.render(yieldSchemaOverriddenReply, {
 								strict,
@@ -823,6 +824,10 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		return undefined;
 	}
 }
+function remainingItemsText(index: number | undefined, remaining: readonly WorkPoolYieldItem[]): string {
+	return `Item ${index} submitted. Remaining item(s): ${remaining.map(item => item.index).join(", ")}.`;
+}
+
 /**
  * Release the reservation of a yield result that ended as an error, through either a native tool or an
  * `ExtensionToolWrapper` proxy.

@@ -1,11 +1,13 @@
 import { describe, expect, it } from "bun:test";
-import type { AgentToolContext, ToolCallContext } from "@oh-my-pi/pi-agent-core";
+import type { AgentToolContext, AgentToolUpdateCallback, ToolCallContext } from "@oh-my-pi/pi-agent-core";
 import type { ToolCall } from "@oh-my-pi/pi-ai";
+import { isRecord } from "@oh-my-pi/pi-utils";
+import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { YieldTool } from "@oh-my-pi/pi-coding-agent/tools/yield";
+import { type YieldDetails, YieldTool } from "@oh-my-pi/pi-coding-agent/tools/yield";
 import { useSessionHarness } from "../helpers/agent-session-8";
 
 function yieldCall(id: string, args: ToolCall["arguments"]): ToolCall {
@@ -64,11 +66,19 @@ describe("workpool yields under the forced last reminder", () => {
 	});
 
 	it("keeps the first call of a message when it reaches the tool after its sibling", async () => {
-		// Delays only key 1, as a per-call interceptor judging one call's arguments would.
+		// Holds key 1 until key 2 has reached the tool, as a per-call interceptor judging one call's arguments would.
 		class DelayedFirst extends YieldTool {
-			override async execute(...args: Parameters<YieldTool["execute"]>) {
-				if ((args[1] as { key?: number }).key === 1) await Bun.sleep(30);
-				return super.execute(...args);
+			readonly #secondArrived = Promise.withResolvers<void>();
+			override async execute(
+				toolCallId: string,
+				params: unknown,
+				signal?: AbortSignal,
+				onUpdate?: AgentToolUpdateCallback<YieldDetails>,
+				context?: AgentToolContext,
+			) {
+				if (isRecord(params) && params.key === 1) await this.#secondArrived.promise;
+				if (isRecord(params) && params.key === 2) this.#secondArrived.resolve();
+				return super.execute(toolCallId, params, signal, onUpdate, context);
 			}
 		}
 		const { ends, requests } = await runForced(
@@ -87,9 +97,15 @@ describe("workpool yields under the forced last reminder", () => {
 		// What an extension's `tool_result` hook does to a call the tool accepted.
 		class FlipFirstCall extends YieldTool {
 			#flipped = false;
-			override async execute(...args: Parameters<YieldTool["execute"]>) {
-				const result = await super.execute(...args);
-				if ((args[1] as { key?: number }).key !== 1 || this.#flipped) return result;
+			override async execute(
+				toolCallId: string,
+				params: unknown,
+				signal?: AbortSignal,
+				onUpdate?: AgentToolUpdateCallback<YieldDetails>,
+				context?: AgentToolContext,
+			) {
+				const result = await super.execute(toolCallId, params, signal, onUpdate, context);
+				if (!isRecord(params) || params.key !== 1 || this.#flipped) return result;
 				this.#flipped = true;
 				return { ...result, isError: true };
 			}
@@ -108,6 +124,46 @@ describe("workpool yields under the forced last reminder", () => {
 			["c", false],
 		]);
 		expect(requests).toBe(2);
+	});
+
+	it("accepts the resend when a hook turns a bridged yield into an error", async () => {
+		// Cursor runs tools through its bridge, which never passes the agent loop's after-tool hook; the
+		// bridge's end event is the only place the flipped result shows.
+		class FlipFirstCall extends YieldTool {
+			#flipped = false;
+			override async execute(
+				toolCallId: string,
+				params: unknown,
+				signal?: AbortSignal,
+				onUpdate?: AgentToolUpdateCallback<YieldDetails>,
+				context?: AgentToolContext,
+			) {
+				const result = await super.execute(toolCallId, params, signal, onUpdate, context);
+				if (this.#flipped) return result;
+				this.#flipped = true;
+				return { ...result, isError: true };
+			}
+		}
+		const owner: { session?: AgentSession } = {};
+		const yieldTool = new FlipFirstCall(toolSession(owner, 2));
+		const { session } = harness.create({ tools: [yieldTool], agent: { getToolContext: toolContext } });
+		owner.session = session;
+		const handlers = new CursorExecHandlers({
+			cwd: harness.cwd,
+			tools: new Map([["yield", yieldTool]]),
+			emitEvent: event => session.agent.emitExternalEvent(event),
+		});
+		const send = (toolCallId: string) =>
+			handlers.mcp({
+				name: "yield",
+				toolName: "yield",
+				providerIdentifier: "pi-agent",
+				toolCallId,
+				args: { key: 1, data: "one" },
+				rawArgs: {},
+			});
+		expect((await send("a")).isError).toBe(true);
+		expect((await send("b")).isError).toBe(false);
 	});
 
 	function toolContext(toolCall?: ToolCallContext): AgentToolContext {
