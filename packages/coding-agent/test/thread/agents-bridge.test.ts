@@ -437,25 +437,31 @@ describe("agent bridging across subagent workers", () => {
 		},
 	);
 
-	it("keeps the hold until the latest deadline when two lifecycle teardowns run at once", async () => {
-		const { worker, probe } = await startWorker();
-		await probe.open("Stuck", {});
-		await probe.adopt("Stuck");
-		const lifecycle = AgentLifecycleManager.global();
-		await waitFor(() => lifecycle.has("Stuck"));
-		await probe.holdDispose("Stuck");
+	it.each([
+		{ first: "earlier", deadlines: [50, 1_000] },
+		{ first: "later", deadlines: [1_000, 50] },
+	] as const)(
+		"keeps the hold until the latest deadline when two lifecycle teardowns run at once, $first deadline first",
+		async ({ deadlines }) => {
+			const { worker, probe } = await startWorker();
+			await probe.open("Stuck", {});
+			await probe.adopt("Stuck");
+			const lifecycle = AgentLifecycleManager.global();
+			await waitFor(() => lifecycle.has("Stuck"));
+			await probe.holdDispose("Stuck");
+			const remote = mirrorOf(liveRef("Stuck").session);
 
-		// The first teardown owns the release and gives up on it at its own 50 ms deadline; the
-		// second, started at once with a later deadline, still counts.
-		const early = lifecycle.dispose(Date.now() + 50);
-		const later = lifecycle.dispose(Date.now() + 1_000);
-		await early;
+			const teardowns = deadlines.map(ms => lifecycle.dispose(Date.now() + ms));
+			// Real time: what is under test is the lifecycle's own deadline timer passing 50 ms.
+			await Bun.sleep(150);
+			await waitFor(() => remote.closed);
 
-		expect(worker.load).toBe(1);
-		await later;
-		await waitFor(() => worker.load === 0, 2_000);
-		await probe.releaseTeardown();
-	});
+			expect(worker.load).toBe(1);
+			await Promise.all(teardowns);
+			await waitFor(() => worker.load === 0, 2_000);
+			await probe.releaseTeardown();
+		},
+	);
 
 	it("detaches refs and rejects in-flight commands when the worker dies", async () => {
 		const { worker, probe } = await startWorker();

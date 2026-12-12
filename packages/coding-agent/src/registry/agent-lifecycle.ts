@@ -830,16 +830,17 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		// `omp --restore` goes on with it.
 		const cutOff: AgentReleaseOptions = { dispose: { reason: postmortem.Reason.EXIT } };
 		// Several disposes (two hosts closing at once): the holds go at the latest deadline any of
-		// them asked for, when that dispose's own timer fires.
+		// them asked for, when that dispose's own deadline fires. Registered before the waits below,
+		// so the holds are dropped before any of them gives up.
 		this.#teardownAt = Math.max(this.#teardownAt, deadlineAt);
-		// Unref'd: a teardown that finished early must not keep the process alive until its deadline.
-		setTimeout(
+		const deadline = AbortSignal.timeout(Math.max(0, deadlineAt - Date.now()));
+		deadline.addEventListener(
+			"abort",
 			() => {
 				if (deadlineAt === this.#teardownAt) this.#teardown.abort();
 			},
-			Math.max(0, deadlineAt - Date.now()),
-		).unref();
-		const deadline = AbortSignal.timeout(Math.max(0, deadlineAt - Date.now()));
+			{ once: true },
+		);
 		await Promise.all(
 			ids.map(async id => {
 				const running = this.#registry.get(id)?.status === "running";
