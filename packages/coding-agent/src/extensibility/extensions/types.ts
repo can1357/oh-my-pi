@@ -998,6 +998,13 @@ export interface ExtensionContext {
 	 * does. Returns false when this session owns no running job by that id, or no session owns the context.
 	 */
 	cancelAsyncJob(id: string): boolean;
+	/** The session's todo list, as the `todo` tool and the HUD see it. */
+	getTodoPhases(): TodoPhase[];
+	/**
+	 * Replace the session's todo list, as a `/todo` edit does: it is kept across reloads, refreshes the HUD,
+	 * and reaches the selected todo backend. The agent is not told; send it a message if it should know.
+	 */
+	commitTodoPhases(phases: TodoPhase[]): void;
 	/** Compact the session context (interactive mode shows UI). */
 	compact(instructionsOrOptions?: string | CompactOptions): Promise<void>;
 	/** Whether UI is available (false in print/RPC mode) */
@@ -2119,8 +2126,8 @@ export interface TodoBackendDefinition {
 	description?: string;
 	/**
 	 * Called in the main session with the whole todo list after omp committed a change to it:
-	 * a `todo` call, a `/todo` edit, RPC `set_todos`, `/new`, or a resume, rewind, branch, fork or
-	 * move to another session file that left another list or session id. An empty list is sent
+	 * a `todo` call, a `/todo` edit, RPC `set_todos`, `ctx.commitTodoPhases`, `/new`, or a resume,
+	 * rewind, branch, fork or move to another session file that left another list or session id. An empty list is sent
 	 * only once omp has called a todo backend for this session; `/new`, a resume, a branch and a
 	 * fork carry that over. Tasks carry `content` and `status` only.
 	 * A backend the user picks in Settings is sent the current list then, without a change.
@@ -2842,6 +2849,8 @@ export interface ExtensionContextActions {
 	getSystemPrompt: () => string[];
 	getSkills: () => readonly Skill[];
 	setSkillHidden: (name: string, hidden: boolean) => Promise<void>;
+	getTodoPhases: () => TodoPhase[];
+	commitTodoPhases: (phases: TodoPhase[]) => void;
 	getContextBreakdown?: () => Promise<ContextBreakdown | undefined>;
 	runEphemeralTurn?: (options: EphemeralTurnOptions) => Promise<EphemeralTurnResult>;
 	startLive?: (options: ExtensionLiveStartOptions) => Promise<ExtensionLiveSession>;

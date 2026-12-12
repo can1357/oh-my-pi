@@ -666,6 +666,8 @@ export class ExtensionRunner {
 		return this.#getSkillsFn().map(readonlySkillCopy);
 	}
 	#setSkillHiddenFn: ExtensionContextActions["setSkillHidden"] = async () => {};
+	#getTodoPhasesFn: ExtensionContextActions["getTodoPhases"] = () => [];
+	#commitTodoPhasesFn: ExtensionContextActions["commitTodoPhases"] = () => {};
 	#getContextBreakdownFn: () => Promise<ContextBreakdown | undefined> = async () => undefined;
 	#runEphemeralTurnFn?: ExtensionContextActions["runEphemeralTurn"];
 	#startLiveFn?: ExtensionContextActions["startLive"];
@@ -1076,6 +1078,8 @@ export class ExtensionRunner {
 		this.#getSystemPromptFn = contextActions.getSystemPrompt;
 		this.#getSkillsFn = contextActions.getSkills;
 		this.#setSkillHiddenFn = contextActions.setSkillHidden;
+		this.#getTodoPhasesFn = contextActions.getTodoPhases;
+		this.#commitTodoPhasesFn = contextActions.commitTodoPhases;
 		this.#getContextBreakdownFn = contextActions.getContextBreakdown ?? (async () => undefined);
 		this.#runEphemeralTurnFn = contextActions.runEphemeralTurn;
 		this.#startLiveFn = contextActions.startLive;
@@ -2184,6 +2188,8 @@ export class ExtensionRunner {
 			compact: instructionsOrOptions => this.#compactFn(instructionsOrOptions),
 			getAsyncJobSnapshot: () => this.#asyncJobs?.getSnapshot() ?? null,
 			cancelAsyncJob: id => this.#asyncJobs?.cancel(id) ?? false,
+			getTodoPhases: () => this.#getTodoPhasesFn(),
+			commitTodoPhases: phases => this.#commitTodoPhasesFn(phases),
 			hasUI: this.hasUI(),
 			cwd: this.cwd,
 			sessionManager: this.sessionManager,

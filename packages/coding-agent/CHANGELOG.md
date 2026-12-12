@@ -6,6 +6,7 @@
 
 - Choose `/effort persistent` or `--thinking persistent` on supported Codex models such as GPT-6.3 Astra for long-running work with a renewable task deadline.
 - Read a file or directory at a Git revision with `git://show/<rev>:<path>`, without checking it out.
+- Extensions can read and replace the session's phased todo list with `ctx.getTodoPhases()` and `ctx.commitTodoPhases(phases)`, which persist, refresh the HUD, and reach the selected todo backend ([#22621](https://github.com/can1357/oh-my-pi/pull/22621) by [@b1scoito](https://github.com/b1scoito)).
 
 ### Changed
 

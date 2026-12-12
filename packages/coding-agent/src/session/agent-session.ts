@@ -11820,6 +11820,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				void this.abort();
 			},
 			hasPendingMessages: () => this.queuedMessageCount > 0,
+			getTodoPhases: () => this.getTodoPhases(),
+			commitTodoPhases: phases => this.commitTodoPhases(phases),
 			shutdown: () => {
 				// Await the idempotent dispose() before exiting so the browser
 				// reaper and other bounded teardown complete — a fire-and-forget
