@@ -1689,6 +1689,32 @@ describe("openai-codex streaming", () => {
 		});
 	});
 
+	it("retries the websocket once the fallback cooldown has passed", async () => {
+		const ws = installScriptedWebSocket(undefined, { onConnect: failOnConnect });
+		const fetchMock = captureFetch();
+		using options = wsSession("ws-cooldown-session", { fetch: fetchMock });
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		let now = 1_800_000_000_000;
+		vi.spyOn(Date, "now").mockImplementation(() => now);
+		const streamOnce = async () => {
+			const result = await runCodex(model, createCodexTestContext(), options);
+			expect(result.stopReason).toBe("stop");
+		};
+
+		await streamOnce();
+		const attemptsAfterFallback = ws.sockets.length;
+		expect(attemptsAfterFallback).toBeGreaterThan(0);
+		expect(getOpenAICodexTransportDetails(model, options).websocketDisabled).toBe(true);
+
+		now += 1_000;
+		await streamOnce();
+		expect(ws.sockets).toHaveLength(attemptsAfterFallback);
+
+		now += 10 * 60_000;
+		await streamOnce();
+		expect(ws.sockets.length).toBeGreaterThan(attemptsAfterFallback);
+	});
+
 	/** Opens a websocket compaction stream and resolves the error its first read rejects with. */
 	async function compactionError(
 		model: Model<"openai-codex-responses">,
