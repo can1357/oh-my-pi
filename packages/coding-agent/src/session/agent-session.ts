@@ -653,7 +653,7 @@ import { promptDigestOfEntry, SessionTools, type SessionToolsHost } from "./sess
 import { resolveWebsocketPreference } from "./settings-stream-fn";
 import { ToolChoiceQueue } from "./tool-choice-queue";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
-import { TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
+import { type IssuedRequest, TurnRecovery, type TurnRecoveryHost } from "./turn-recovery";
 import { type IdleDelivery, YieldQueue, yieldQueueStaleMessage } from "./yield-queue";
 
 export * from "./agent-session-events";
@@ -19326,5 +19326,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Whether requests to `model` leave other models' reasoning out of their input. */
 	omitsDemotedReasoning(model: Model): boolean {
 		return this.#recovery.omitsDemotedReasoning(model);
+	}
+
+	/** The record a main-loop reply is tagged with when its request goes out on `model`. */
+	issuedRequest(model: Model): IssuedRequest {
+		return this.#recovery.issuedRequest(model);
 	}
 }

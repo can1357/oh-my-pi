@@ -280,7 +280,7 @@ import {
 	resolveRetryFallbackChainKey,
 } from "./session/retry-fallback-chains";
 import { describeUsageFallback } from "./session/retry-fallback-reason";
-import { kUsageLimitRequestProvider } from "./session/turn-recovery";
+import { type IssuedAssistantMessage, type IssuedRequest, kIssuedRequest } from "./session/turn-recovery";
 import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
 import { completionRecord, journalCompletion } from "./session/model-usage-journal";
 import { SessionManager } from "./session/session-manager";
@@ -5530,7 +5530,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		// construction but reads `enabled` per turn through a getter, so
 		// mid-session settings UI toggles take effect without a session recreate.
 		const speculativeToolExecution = createSpeculativeToolExecutionConfig(settings, toolSession, extensionRunner);
-		let mainRequestProvider: string | undefined;
+		let mainRequest: IssuedRequest | undefined;
 
 		agent = new Agent({
 			initialState: {
@@ -5561,7 +5561,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			getToolContext: tc => toolContextStore.getContext(tc),
 			getApiKey: effectiveGetApiKey,
 			streamFn: (streamModel, context, streamOptions) => {
-				mainRequestProvider = undefined;
+				mainRequest = undefined;
 				options.assertDispatchModel?.(streamModel);
 				// The loop checks the cap before each request, but a side request can finish
 				// in between: refuse here, as this run's refusal, before announcing a dispatch.
@@ -5596,7 +5596,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// The provider calls `onPayload` as it sends, past any wait for an in-flight
 				// slot: the prompt cache entry's lifetime starts there, not here.
 				const onPayload = merged.onPayload;
-				mainRequestProvider = streamModel.provider;
+				mainRequest = session.issuedRequest(streamModel);
 				// The transcript's connection line follows the request from here to its reply's message_end.
 				const request = session.requests.begin(streamModel);
 				const requestContext = persistentThinking.transform(context, streamModel, merged, session.runStartedAt);
@@ -5683,15 +5683,13 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				: undefined,
 		});
 		agent.setStandbyTools(standbyTools(toolRegistry, initialToolNames));
-		// The main Agent's issued provider is available before AgentSession accounts
+		// The main Agent's issued request is available before AgentSession accounts
 		// for the finalized message, including errors synthesized after a stream throws.
 		agent.subscribe(event => {
-			if (event.type === "message_end" && event.message.role === "assistant" && mainRequestProvider !== undefined) {
-				(event.message as typeof event.message & { [kUsageLimitRequestProvider]?: string })[
-					kUsageLimitRequestProvider
-				] = mainRequestProvider;
+			if (event.type === "message_end" && event.message.role === "assistant" && mainRequest !== undefined) {
+				(event.message as IssuedAssistantMessage)[kIssuedRequest] = mainRequest;
 			} else if (event.type === "turn_end" || event.type === "agent_end") {
-				mainRequestProvider = undefined;
+				mainRequest = undefined;
 			}
 		});
 		// Catalog rows carry the registry settings' extended-window opt-ins; this
