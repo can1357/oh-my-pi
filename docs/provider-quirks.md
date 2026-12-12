@@ -1059,6 +1059,7 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/gith
 - **Anthropic Wire & Signing Compat**:
    - `supportsEagerToolInputStreaming`: Disabled (`supportsEagerToolInputStreaming: false`) in `packages/catalog/src/compat/anthropic.ts` and fine-grained tool streaming beta headers are omitted because the Copilot Anthropic proxy rejects `eager_input_streaming` (#2558).
    - Recognized as a signing host (resolved signing-endpoint policy), suppressing unsigned thinking replay for Claude models (#2851).
+- **Decision models (judges)**: `/models` rows with `capabilities.type: "decisions"` (hidden from Copilot's pickers) are discovered as `kind: judge` by `mapCopilotDecisionModel` (`packages/catalog/src/provider-models/openai-compat.ts`), on the route their `supported_endpoints` name: `/v1/decisions` becomes `openai-decisions` with base `<endpoint>/v1` (`gpt-6-luna-decisions`), `/v1/systemone` becomes `typesafe` (`microsoft-decision-1-1`). `NativeJudge` sends the credential envelope's GitHub token as bearer with the Copilot API headers. `judgment-questions.kdl` caps both at 32 questions per request, the published `decisions.ask` limit. Use one with `modelRoles.judge: github-copilot/gpt-6-luna-decisions`.
 
 ### Auth & usage
 

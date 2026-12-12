@@ -992,6 +992,46 @@ function decisionAnswers(damaged: string, team: string): Record<string, Answer> 
 	};
 }
 
+describe("NativeJudge GitHub Copilot decision models", () => {
+	const copilotKey = JSON.stringify({ token: "gho_copilot", apiEndpoint: "https://api.individual.githubcopilot.com" });
+
+	it("sends the envelope's GitHub token to the System One route", async () => {
+		const { sent, fetch } = recorder(() =>
+			Response.json({ model: "microsoft-decision-1.1", answers: { urgent: { type: "noul", noul: 0.9 } } }),
+		);
+		const microsoft = model(
+			"microsoft-decision-1-1",
+			"typesafe",
+			"github-copilot",
+			"https://api.individual.githubcopilot.com",
+		);
+
+		const result = await createNativeJudge(microsoft, { apiKey: copilotKey, fetch }).judge(request);
+
+		expect(sent[0].url).toBe("https://api.individual.githubcopilot.com/v1/systemone");
+		expect(sent[0].headers.get("authorization")).toBe("Bearer gho_copilot");
+		expect(result.answers.urgent).toEqual({ type: "noul", noul: 0.9 });
+	});
+
+	it("sends the envelope's GitHub token to the OpenAI Decisions route", async () => {
+		const { sent, fetch } = recorder(() =>
+			Response.json({ model: "gpt-6-luna", answers: [{ type: "predicate", name: "urgent", probability: 0.8 }] }),
+		);
+		const copilotLuna = model(
+			"gpt-6-luna-decisions",
+			"openai-decisions",
+			"github-copilot",
+			"https://api.individual.githubcopilot.com/v1",
+		);
+
+		const result = await createNativeJudge(copilotLuna, { apiKey: copilotKey, fetch }).judge(request);
+
+		expect(sent[0].url).toBe("https://api.individual.githubcopilot.com/v1/decisions");
+		expect(sent[0].headers.get("authorization")).toBe("Bearer gho_copilot");
+		expect(result.answers.urgent).toEqual({ type: "noul", noul: 0.8 });
+	});
+});
+
 describe("NativeJudge OpenAI Decisions dialect", () => {
 	const visionLuna = { ...luna, input: ["text" as const, "image" as const] };
 	const predicates = (names: string[]) =>

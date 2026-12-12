@@ -17,6 +17,9 @@ test.each<[string, Api, string, number | undefined]>([
 	["typesafe/jev", "typesafe", "commandcode", 32],
 	["jev-1.13-free", "typesafe", "opencode-zen", 32],
 	["gpt-6-luna-decisions", "openai-decisions", "openai", undefined],
+	// GitHub Copilot's decision models: 32 on either judgment route, scoped to the Copilot provider.
+	["gpt-6-luna-decisions", "openai-decisions", "github-copilot", 32],
+	["microsoft-decision-1-1", "typesafe", "github-copilot", 32],
 	// Cloudflare Clef: the Workers AI schema's 64, on Workers AI and through OpenRouter only.
 	["@cf/cloudflare/clef", "workers-ai-systemone", "cloudflare-workers-ai", 64],
 	["@cf/cloudflare/clef-flash", "workers-ai-systemone", "cloudflare-workers-ai", 64],

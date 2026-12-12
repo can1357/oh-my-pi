@@ -11,6 +11,7 @@
 //
 // Unassigned: OpenAI Decisions (`openai-decisions`); its guide
 // (developers.openai.com/api/docs/guides/decisions) documents no question cap.
+// GitHub Copilot's deployment is capped below.
 //
 // Not isolatable: openjev-sglang (github.com/ekzhang/openjev-sglang) caps at
 // 64 but answers as `jev-latest` or its upstream model name, the same ids as
@@ -68,5 +69,15 @@ on-api "nace-systemone" {
 on-api "google-decisions" {
 	models "*" {
 		judgment-questions-max 1000
+	}
+}
+// GitHub Copilot decision models (`gpt-6-luna-decisions` on OpenAI Decisions,
+// `microsoft-decision-1-1` on System One) take up to 32 questions per request
+// (blog.github.com/changelog/2026-12-12-decision-models-in-github-copilot-cli-and-sdk,
+// enforced by the Copilot SDK's `decisions.ask`). The raw Copilot API accepted
+// more on 2026-12-12 (400 and 255); the published contract is kept.
+provider "github-copilot" {
+	on-api "openai-decisions" "typesafe" {
+		judgment-questions-max 32
 	}
 }

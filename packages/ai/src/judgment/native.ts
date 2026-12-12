@@ -30,6 +30,7 @@ import {
 import { resolveJudgmentQuestionsMax } from "@oh-my-pi/pi-catalog/compat/judgment-questions";
 import { TYPESAFE_DEFAULT_BASE_URL } from "@oh-my-pi/pi-catalog/discovery";
 import type { Api, FetchImpl } from "@oh-my-pi/pi-catalog/types";
+import { parseGitHubCopilotApiKey } from "@oh-my-pi/pi-catalog/wire/github-copilot";
 import { $env, isRecord, parseImageMetadata, tryParseJson } from "@oh-my-pi/pi-utils";
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
@@ -593,7 +594,9 @@ export class NativeJudge implements Judge {
 		signal: AbortSignal | undefined,
 		requestHeaders: Readonly<Record<string, string>> | undefined,
 	): Promise<{ payload: unknown; headers: Headers }> {
-		const target = this.#wire.target(this.baseUrl, this.model, key);
+		// A Copilot credential is a JSON envelope; its GitHub token is the bearer.
+		const token = this.provider === "github-copilot" ? parseGitHubCopilotApiKey(key).accessToken : key;
+		const target = this.#wire.target(this.baseUrl, this.model, token);
 		const headers: Record<string, string> = {
 			...this.#headers,
 			...requestHeaders,

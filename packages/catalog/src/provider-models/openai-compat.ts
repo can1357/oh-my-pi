@@ -4523,12 +4523,51 @@ function copilotTierContextMax(tier: unknown): number | undefined {
 
 /**
  * Only models the account can select: `policy.state: "disabled"` blocks (#16199), while
- * `model_picker_enabled: false` does not (opencode#57955); only `type: "chat"` rows are usable.
+ * `model_picker_enabled: false` does not (opencode#57955); only `type: "chat"` rows are chat models
+ * (`type: "decisions"` rows become judges, see {@link mapCopilotDecisionModel}).
  */
 function isCopilotSelectableModel(entry: OpenAICompatibleModelRecord): boolean {
 	if (isRecord(entry.policy) && entry.policy.state === "disabled") return false;
 	const type = isRecord(entry.capabilities) ? entry.capabilities.type : undefined;
 	return typeof type !== "string" || type === "chat";
+}
+
+/**
+ * A Copilot decision model (`capabilities.type: "decisions"`, hidden from Copilot's pickers) as a
+ * judge on the judgment route its `supported_endpoints` names: `/v1/decisions` speaks OpenAI
+ * Decisions (`gpt-6-luna-decisions`), `/v1/systemone` System One (`microsoft-decision-1-1`). Both
+ * take the Copilot API identity headers and the account's GitHub token as bearer.
+ */
+function mapCopilotDecisionModel(
+	entry: OpenAICompatibleModelRecord,
+	defaults: ModelSpec<Api>,
+	requestBaseUrl: string,
+): ModelSpec<Api> | null {
+	if (isRecord(entry.policy) && entry.policy.state === "disabled") return null;
+	if (!isRecord(entry.capabilities) || entry.capabilities.type !== "decisions") return null;
+	const endpoints = Array.isArray(entry.supported_endpoints) ? entry.supported_endpoints : [];
+	const api: Api | undefined = endpoints.includes("/v1/decisions")
+		? "openai-decisions"
+		: endpoints.includes("/v1/systemone")
+			? "typesafe"
+			: undefined;
+	if (!api) return null;
+	const limits = nestedRecord(entry, "capabilities", "limits");
+	const tokenPrices = nestedRecord(entry, "billing", "token_prices");
+	return {
+		...defaults,
+		name: typeof entry.name === "string" && entry.name.trim().length > 0 ? entry.name : defaults.name,
+		api,
+		// The OpenAI Decisions wire appends `/decisions`, System One `/v1/systemone`.
+		baseUrl: api === "openai-decisions" ? `${requestBaseUrl}/v1` : requestBaseUrl,
+		headers: mergeCopilotApiHeaders(),
+		contextWindow: toPositiveNumber(limits.max_context_window_tokens, defaults.contextWindow),
+		cost:
+			copilotTierCost(tokenPrices.default, defaults.cost, false, toNumber(tokenPrices.batch_size)) ?? defaults.cost,
+		kind: "judge",
+		reasoning: false,
+		supportsTools: false,
+	};
 }
 
 /** Round per-1M token USD costs to 9 decimal places to avoid binary-float drift and `-0`. */
@@ -4855,7 +4894,7 @@ export function githubCopilotModelManagerOptions(config?: ProviderConfig): Model
 									requestBaseUrl,
 									longContextVariants,
 								)
-							: null,
+							: mapCopilotDecisionModel(entry, defaults, requestBaseUrl),
 					fetch: fetchImpl,
 				});
 				if (models === null) return null;

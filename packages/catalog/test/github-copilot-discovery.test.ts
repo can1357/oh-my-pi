@@ -2,6 +2,7 @@ import { afterEach, expect, it, spyOn, vi } from "bun:test";
 import * as path from "node:path";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveMaxContextWindow } from "@oh-my-pi/pi-catalog/compat/context-window";
+import { resolveJudgmentQuestionsMax } from "@oh-my-pi/pi-catalog/compat/judgment-questions";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -176,6 +177,38 @@ it("routes unreviewed Copilot models from supported_endpoints and derives reason
 		reasoning: false,
 	});
 	expect(byId.get("copilot-search-x")?.thinking).toBeUndefined();
+});
+
+it("discovers Copilot decision models as judges on the judgment route their supported_endpoints name", async () => {
+	const decisions = (id: string, endpoint: string) => ({
+		id,
+		name: id,
+		supported_endpoints: [endpoint],
+		model_picker_enabled: false,
+		capabilities: { type: "decisions", supports: {}, limits: { max_context_window_tokens: 1_000_000 } },
+	});
+	const specs = await host(
+		decisions("gpt-6-luna-decisions", "/v1/decisions"),
+		decisions("microsoft-decision-1-1", "/v1/systemone"),
+		decisions("acme-decisions-next", "/v1/unknown"),
+		{ id: "text-embedding-3-small", capabilities: { type: "embeddings" } },
+	).fetchDynamicModels?.();
+
+	const byId = new Map(specs?.map(spec => [spec.id, buildModel(spec)]));
+	const luna = byId.get("gpt-6-luna-decisions");
+	expect(luna).toMatchObject({
+		api: "openai-decisions",
+		baseUrl: "https://api.githubcopilot.com/v1",
+		kind: "judge",
+		supportsTools: false,
+		contextWindow: 1_000_000,
+	});
+	expect(luna?.headers?.["Copilot-Integration-Id"]).toBe("copilot-developer-cli");
+	const microsoft = byId.get("microsoft-decision-1-1");
+	expect(microsoft).toMatchObject({ api: "typesafe", baseUrl: "https://api.githubcopilot.com", kind: "judge" });
+	expect(microsoft && resolveJudgmentQuestionsMax(microsoft)).toBe(32);
+	expect(byId.has("acme-decisions-next")).toBe(false);
+	expect(byId.has("text-embedding-3-small")).toBe(false);
 });
 
 it("keeps reviewed KDL routes, Claude 4.5 thinking modes, and bundled reasoning flags over live endpoint/support omissions", async () => {
