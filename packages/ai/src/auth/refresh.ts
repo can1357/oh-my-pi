@@ -103,6 +103,29 @@ function tokenFingerprint(token: unknown): string {
 	return new Bun.CryptoHasher("sha256").update(token).digest("hex").slice(0, 8);
 }
 
+/** Transient checkpoint retry carrying the provider Retry-After window, mirroring Kilo's refresh error shape. */
+class CheckpointRetryError extends AIError.OAuthError {
+	readonly retryAfterMs: number;
+	constructor(retryAfterMs: number) {
+		super(`Kilo refresh is waiting for the provider Retry-After window (${Math.ceil(retryAfterMs / 1000)}s)`, {
+			kind: "token-refresh",
+			provider: "kilo",
+			status: 429,
+			code: "temporarily_unavailable",
+			definitive: false,
+		});
+		this.retryAfterMs = retryAfterMs;
+	}
+}
+
+function retryAfterMsOf(error: unknown): number | undefined {
+	if (error instanceof Error && "retryAfterMs" in error) {
+		const value = error.retryAfterMs;
+		return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : undefined;
+	}
+	return undefined;
+}
+
 type LeasedExchangeOutcome<T extends OAuthCredential> = { result: StoredOAuthRefreshResult<T> } | { failure: unknown };
 /** The credential a stored refresh targets, or the result it settles on without refreshing. */
 type RefreshTarget<T extends OAuthCredential> =
@@ -710,6 +733,43 @@ export class OAuthRefresher {
 		let keepLease = false;
 		let saved = false;
 		try {
+			// Strict single-use rotation (Kilo/UTS): durably reserve this exact
+			// refresh token before POSTing it. Only a provider
+			// `429 temporarily_unavailable` converts the reservation to a retry
+			// window; an unresolved reservation blocks any replay. Reserve
+			// BEFORE arming the lease-renewal loop or the backstop timer: if
+			// the reservation throws (e.g. SQLITE_BUSY), no timer exists yet
+			// to leak and no backstop rejection is left unhandled; the outer
+			// `finally` still leaves the lease.
+			const checkpointStore = this.#deps.store;
+			const checkpointFingerprint =
+				provider === "kilo" &&
+				current.refresh.length > 0 &&
+				current.refresh !== "__remote__" &&
+				typeof checkpointStore.reserveRefreshCheckpoint === "function"
+					? new Bun.CryptoHasher("sha256").update(current.refresh).digest("hex")
+					: undefined;
+			let checkpointReserved = false;
+			let checkpointBlocked = false;
+			if (checkpointFingerprint !== undefined) {
+				const reservation = checkpointStore.reserveRefreshCheckpoint!(
+					row.id,
+					checkpointFingerprint,
+					owner,
+					Date.now(),
+				);
+				if (reservation.state === "stale") {
+					// The credential rotated/was disabled or this caller lost
+					// the lease since it read the row. Reload the authoritative
+					// credential instead of POSTing a possibly-spent token.
+					return await this.#storedOutcome(provider, row.id, options);
+				}
+				if (reservation.state === "retry") {
+					return { failure: new CheckpointRetryError(reservation.retryAfterMs) };
+				}
+				if (reservation.state === "blocked") checkpointBlocked = true;
+				else checkpointReserved = true;
+			}
 			const leaseRenewalStop = new AbortController();
 			let leaseRenewalError: unknown;
 			const leaseRenewal =
@@ -773,8 +833,33 @@ export class OAuthRefresher {
 
 			let refreshed: OAuthCredentials;
 			try {
+				if (checkpointBlocked) {
+					throw new AIError.OAuthError(
+						"Kilo refresh token was already reserved by an earlier exchange whose outcome is unknown; refusing to replay it. Run `omp login kilo` to sign in again.",
+						{ kind: "token-refresh", provider, definitive: true },
+					);
+				}
 				refreshed = await Promise.race([options.refresh(current, refreshAbort.signal), backstopReached.promise]);
 			} catch (error) {
+				const retryMs = retryAfterMsOf(error);
+				if (checkpointFingerprint !== undefined && checkpointReserved && retryMs !== undefined) {
+					checkpointStore.recordRefreshCheckpointRetry?.(
+						row.id,
+						checkpointFingerprint,
+						owner,
+						retryMs,
+						Date.now(),
+					);
+					return { failure: error };
+				}
+				if (
+					checkpointFingerprint !== undefined &&
+					checkpointReserved &&
+					!(checkpointBlocked && takenOverFrom) &&
+					options.isDefinitiveFailure?.(error)
+				) {
+					checkpointStore.blockRefreshCheckpoint?.(row.id, checkpointFingerprint);
+				}
 				if (!options.isDefinitiveFailure?.(error)) return { failure: error };
 				if (takenOverFrom && leaseStore && leasedCredentialId !== undefined) {
 					// The owner whose lease lapsed may have spent this token and still be
@@ -876,6 +961,9 @@ export class OAuthRefresher {
 				this.#deps.store.updateAuthCredential(row.id, merged);
 			}
 			saved = true;
+			if (checkpointFingerprint !== undefined) {
+				checkpointStore.clearRefreshCheckpoint?.(row.id, checkpointFingerprint);
+			}
 			this.#deps.blocks.clearOAuthRefreshFailure(provider, row.id);
 			if (this.#mintsLocally(row.id)) {
 				this.#rememberMint(provider, row.id, merged);

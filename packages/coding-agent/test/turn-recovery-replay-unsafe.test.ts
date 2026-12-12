@@ -3,6 +3,7 @@ import type { AgentMessage, SyntheticToolResultDetails } from "@oh-my-pi/pi-agen
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { Model, Usage } from "@oh-my-pi/pi-catalog/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -460,6 +461,38 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 				modelId: model.id,
 				signal: expect.any(AbortSignal),
 			});
+		});
+
+		it("does not record or rotate a Kilo 403 with usage-limit wording", async () => {
+			const kilo = buildModel({
+				id: "kilo-test",
+				name: "kilo-test",
+				api: "openai-completions",
+				provider: "kilo",
+				baseUrl: "https://ai-gateway.kilo.ai/api/v1",
+				reasoning: false,
+				input: ["text"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 200_000,
+				maxTokens: 1024,
+			});
+			const { recovery } = quotaHost(kilo);
+			const mark = spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: true });
+			const rotate = spyOn(authStorage.limits, "rotate").mockResolvedValue({ switched: true });
+			const failed = msg(
+				[],
+				{
+					errorStatus: 403,
+					errorMessage:
+						"403 usage_limit_reached: You've reached your Kilo usage limit. rate_limit_exceeded, insufficient_quota, cyber_policy",
+				},
+				kilo,
+			);
+			expect(await recovery.recordUsageLimitOutcome(failed)).toBe(false);
+			expect(mark).not.toHaveBeenCalled();
+			await recovery.handleRetryableError(failed);
+			expect(mark).not.toHaveBeenCalled();
+			expect(rotate).not.toHaveBeenCalled();
 		});
 
 		it("ignores old-provider quota policy when the model changes during marking", async () => {

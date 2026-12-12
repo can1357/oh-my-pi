@@ -457,7 +457,10 @@ export const stateDefs = {
 		"A stored credential `logout` can remove; `active` marks credentials the session may be using.",
 	),
 	LogoutAccountConnection: {
-		disconnectLabel: doc("string", "Label for the action that disconnects the account at the provider."),
+		"disconnectLabel?": doc(
+			"string",
+			"Label for the action that disconnects the account at the provider. Absent when this client cannot disconnect remotely (e.g. a broker-held grant) and only local sign-out plus Manage remain.",
+		),
 		"manage?": doc("LogoutAccountLink", "Provider page where the connection can be managed."),
 	},
 	LogoutAccountLink: { label: "string", url: "string" },

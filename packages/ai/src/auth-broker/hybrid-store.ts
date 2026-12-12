@@ -24,6 +24,7 @@ import type {
 	CredentialRefreshLeaseFence,
 	CredentialRefreshLeaseHolder,
 	CredentialRefreshLeaseStore,
+	RefreshCheckpointReservation,
 } from "../auth/store";
 import type { SqliteAuthCredentialStore } from "../auth/sqlite-credential-store";
 import type {
@@ -207,6 +208,36 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 	/** Restore a local row's prior refresh lease after a failed takeover. */
 	handBackCredentialRefreshLease(credentialId: number, owner: string, holder: CredentialRefreshLeaseHolder): boolean {
 		return this.#local.handBackCredentialRefreshLease(-credentialId, owner, holder);
+	}
+
+	/** Reserve a strict single-use refresh token on the local SQLite store; broker rows have no local checkpoint. */
+	reserveRefreshCheckpoint(
+		credentialId: number,
+		refreshFingerprint: string,
+		owner: string,
+		nowMs: number,
+	): RefreshCheckpointReservation {
+		if (!isLocalId(credentialId)) return { state: "blocked" };
+		return this.#local.reserveRefreshCheckpoint(-credentialId, refreshFingerprint, owner, nowMs);
+	}
+
+	recordRefreshCheckpointRetry(
+		credentialId: number,
+		refreshFingerprint: string,
+		owner: string,
+		retryAfterMs: number,
+		nowMs: number,
+	): void {
+		if (isLocalId(credentialId))
+			this.#local.recordRefreshCheckpointRetry(-credentialId, refreshFingerprint, owner, retryAfterMs, nowMs);
+	}
+
+	blockRefreshCheckpoint(credentialId: number, refreshFingerprint: string): void {
+		if (isLocalId(credentialId)) this.#local.blockRefreshCheckpoint(-credentialId, refreshFingerprint);
+	}
+
+	clearRefreshCheckpoint(credentialId: number, refreshFingerprint: string): void {
+		if (isLocalId(credentialId)) this.#local.clearRefreshCheckpoint(-credentialId, refreshFingerprint);
 	}
 
 	replaceAuthCredentials(provider: string, credentials: AuthCredential[]): Promise<StoredAuthCredential[]> {

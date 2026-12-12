@@ -1,4 +1,9 @@
 auth "kilo" {
 	name "Kilo Gateway"
+	org-scoped-identity #true
 	login "custom" hook="kilo"
+	refresh hook="kilo"
+	sign-out hook="kilo" label="Disconnect Kilo Gateway"
+	manage-url "https://uts.kiloapps.io/signin/apps"
+	api-key-format "bearer"
 }

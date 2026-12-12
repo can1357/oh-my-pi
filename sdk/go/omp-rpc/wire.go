@@ -3753,8 +3753,8 @@ func (v *LogoutAccountType) UnmarshalJSON(data []byte) error {
 }
 
 type LogoutAccountConnection struct {
-	// Label for the action that disconnects the account at the provider.
-	DisconnectLabel string `json:"disconnectLabel"`
+	// Label for the action that disconnects the account at the provider. Absent when this client cannot disconnect remotely (e.g. a broker-held grant) and only local sign-out plus Manage remain.
+	DisconnectLabel *string `json:"disconnectLabel,omitempty"`
 	// Provider page where the connection can be managed.
 	Manage *LogoutAccountLink `json:"manage,omitempty"`
 }
@@ -3766,7 +3766,7 @@ func (v *LogoutAccountConnection) UnmarshalJSON(data []byte) error {
 func (v *LogoutAccountConnection) decodeFrom(raw map[string]json.RawMessage) error {
 	var out LogoutAccountConnection
 	d := fieldDecoder{raw: raw, owner: "LogoutAccountConnection"}
-	d.required("disconnectLabel", &out.DisconnectLabel)
+	d.optional("disconnectLabel", &out.DisconnectLabel)
 	d.optional("manage", &out.Manage)
 	if d.err != nil {
 		return d.err

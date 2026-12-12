@@ -1,40 +1,348 @@
-import { expect, it, mock } from "bun:test";
+import { afterEach, expect, it, mock } from "bun:test";
+import { REMOTE_REFRESH_SENTINEL } from "@oh-my-pi/pi-ai/auth-storage";
+import { refreshKiloToken, signOutKilo } from "../src/registry/oauth/kilo";
+import type { OAuthAuthInfo, OAuthCredentials } from "../src/registry/oauth/types";
 import { captureFetch, loginWith } from "./helpers/uai9";
 
-const device = "https://api.kilo.ai/api/device-auth/codes";
-const verificationUrl = "https://kilo.ai/verify";
+const ISSUER = "https://uts.kiloapps.io";
+const DEVICE_URL = `${ISSUER}/device_authorization`;
+const TOKEN_URL = `${ISSUER}/token`;
 
-it.each([
-	[200, 200],
-	[200, 403],
-	[429, undefined],
-] as const)("handles Kilo start HTTP %s and poll HTTP %s", async (start, poll) => {
-	const onAuth = mock(() => {});
-	const { fetch, requests } = captureFetch(({ url }) => {
-		if (url === device)
-			return start === 429
-				? new Response(null, { status: start })
-				: Response.json({ code: "ABC123", verificationUrl, expiresIn: 300 });
-		if (url === `${device}/ABC123` && poll !== undefined)
-			return poll === 200
-				? Response.json({ status: "approved", token: "kilo-access-token" })
-				: new Response(null, { status: poll });
-		throw new Error(`Unexpected Kilo request: ${url}`);
-	});
-	const result = loginWith("kilo", { onAuth, fetch });
-	if (start === 429) {
-		await expect(result).rejects.toThrow("Too many pending authorization requests. Please try again later.");
-		expect(onAuth).not.toHaveBeenCalled();
-	} else {
-		if (poll === 403) await expect(result).rejects.toThrow("Authorization was denied");
-		else {
-			const credential = await result;
-			if (typeof credential === "string") throw new Error("Expected Kilo OAuth credentials");
-			expect(credential).toMatchObject({ access: "kilo-access-token", refresh: "" });
-			expect(credential.expires).toBeGreaterThan(Date.now());
+function jwt(claims: Record<string, unknown>): string {
+	const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+	return `${encode({ alg: "none", typ: "JWT" })}.${encode(claims)}.sig`;
+}
+
+const SUB = "user-123";
+const inferenceAccess = jwt({ sub: SUB, org: "org-9", email: "jwt@example.com", exp: 4_102_444_800 });
+const profileAccess = jwt({ sub: SUB, org: "org-9", exp: 4_102_444_800 });
+
+function tokenResponse(overrides: { refreshToken?: string } = {}) {
+	return {
+		access_token: "top-level-must-be-ignored",
+		token_type: "Bearer",
+		expires_in: 3600,
+		scope: "kilo-gateway:inference kilo-gateway:profile.read",
+		refresh_token: overrides.refreshToken ?? "refresh-1",
+		refresh_token_expires_in: 86_400,
+		issued_tokens: [
+			{
+				access_token: profileAccess,
+				token_type: "Bearer",
+				scope: "kilo-gateway:profile.read",
+				audience: "kilo-gateway",
+				expires_in: 3600,
+			},
+			{
+				access_token: inferenceAccess,
+				token_type: "Bearer",
+				scope: "kilo-gateway:inference",
+				audience: "kilo-gateway",
+				expires_in: 3600,
+			},
+		],
+	};
+}
+
+const nestedProfile = {
+	account: { id: SUB, name: null, email: "profile@example.com" },
+	organization: { id: "org-9", name: "Org Nine" },
+	balance: { credits: 100, isDepleted: false },
+};
+
+function bodyParams(body: unknown): URLSearchParams {
+	return new URLSearchParams(typeof body === "string" ? body : String(body ?? ""));
+}
+
+/** Route UTS endpoints; `onToken` decides each token poll/exchange (1-based). */
+function utsFetch(onToken: (call: number, params: URLSearchParams) => Response, profileJson: unknown = nestedProfile) {
+	let tokenCalls = 0;
+	return captureFetch(({ url, headers, body }) => {
+		if (url === DEVICE_URL) {
+			return Response.json({
+				device_code: "device-1",
+				user_code: "WDJB-MJHT",
+				verification_uri: `${ISSUER}/device`,
+				verification_uri_complete: `${ISSUER}/device?user_code=WDJB-MJHT`,
+				expires_in: 300,
+				interval: 1,
+			});
 		}
-		expect(onAuth).toHaveBeenCalledWith({ url: verificationUrl, instructions: "Enter code: ABC123" });
+		if (url === TOKEN_URL) {
+			tokenCalls += 1;
+			return onToken(tokenCalls, bodyParams(body));
+		}
+		if (url === "https://ai-gateway.kilo.ai/api/v1/profile") {
+			expect(headers.get("authorization")).toBe(`Bearer ${profileAccess}`);
+			expect(headers.get("x-kilocode-organizationid")).toBeNull();
+			return Response.json(profileJson);
+		}
+		throw new Error(`Unexpected UTS request: ${url}`);
+	});
+}
+
+function asCredentials(value: OAuthCredentials | string): OAuthCredentials {
+	if (typeof value === "string") throw new Error("Expected OAuth credentials object");
+	return value;
+}
+
+const originalEnv: Record<string, string | undefined> = {
+	DISPLAY: process.env.DISPLAY,
+	SSH_CONNECTION: process.env.SSH_CONNECTION,
+	SSH_TTY: process.env.SSH_TTY,
+	CI: process.env.CI,
+};
+
+afterEach(() => {
+	for (const [key, value] of Object.entries(originalEnv)) {
+		if (value === undefined) delete process.env[key];
+		else process.env[key] = value;
 	}
-	expect(requests[0]?.method).toBe("POST");
-	expect(requests.map(request => request.url)).toEqual(poll === undefined ? [device] : [device, `${device}/ABC123`]);
+});
+
+it("runs the device flow: fixed device page, first-poll delay, issued_tokens selection, profile labels", async () => {
+	const onAuth = mock((info: OAuthAuthInfo) => {
+		expect(info.url).toBe(`${ISSUER}/device`);
+		expect(info.instructions).toBe("Enter code: WDJB-MJHT");
+	});
+	const startedAt = Date.now();
+	const { fetch, requests } = utsFetch(call => {
+		if (call === 1) return Response.json({ error: "authorization_pending" }, { status: 400 });
+		return Response.json(tokenResponse());
+	});
+	const credential = asCredentials(await loginWith("kilo-device", { onAuth, fetch }));
+	// First poll waits one interval (1s), pending waits another.
+	expect(Date.now() - startedAt).toBeGreaterThanOrEqual(1_900);
+	expect(credential).toMatchObject({
+		access: inferenceAccess,
+		refresh: "refresh-1",
+		accountId: SUB,
+		orgId: "org-9",
+		email: "profile@example.com",
+		orgName: "Org Nine",
+		scope: "kilo-gateway:inference kilo-gateway:profile.read",
+	});
+	// UTS enforces a sliding idle expiry server-side, so the client must not
+	// record the login-time deadline as `refreshExpires` (a later rotation
+	// would be clamped to it by `mergeRefreshedCredential`).
+	expect(credential.refreshExpires).toBeUndefined();
+	const tokenPosts = requests.filter(request => request.url === TOKEN_URL);
+	expect(tokenPosts).toHaveLength(2);
+	for (const request of requests.filter(r => r.url !== "https://ai-gateway.kilo.ai/api/v1/profile")) {
+		expect(request.headers.get("authorization")).toBeNull();
+		expect(request.headers.get("dpop")).toBeNull();
+		const params = bodyParams(request.body);
+		expect(params.get("client_secret")).toBeNull();
+		expect(params.get("client_id")).toBe("https://uts.kiloapps.io/oauth/clients/omp");
+	}
+	const devicePost = requests.find(request => request.url === DEVICE_URL);
+	expect(bodyParams(devicePost?.body).get("scope")).toBe("kilo-gateway:inference kilo-gateway:profile.read");
+});
+
+it("terminates the device flow on denial without re-polling", async () => {
+	const { fetch, requests } = utsFetch(() => Response.json({ error: "access_denied" }, { status: 400 }));
+	await expect(loginWith("kilo-device", { fetch })).rejects.toThrow("Authorization was denied");
+	expect(requests.filter(request => request.url === TOKEN_URL)).toHaveLength(1);
+});
+
+it("fails closed when a device poll returns HTTP 500 carrying authorization_pending", async () => {
+	const { fetch, requests } = utsFetch(() => Response.json({ error: "authorization_pending" }, { status: 500 }));
+	await expect(loginWith("kilo-device", { fetch })).rejects.toThrow("Kilo device authorization failed: 500");
+	expect(requests.filter(request => request.url === TOKEN_URL)).toHaveLength(1);
+});
+
+it("ignores profile labels when the nested profile organization does not match the token", async () => {
+	const { fetch } = utsFetch(() => Response.json(tokenResponse()), {
+		account: { id: SUB, name: null, email: "profile@example.com" },
+		organization: { id: "org-other", name: "Org Other" },
+		balance: { credits: 100, isDepleted: false },
+	});
+	const credential = asCredentials(await loginWith("kilo-device", { fetch }));
+	expect(credential.email).toBe("jwt@example.com");
+	expect(credential.orgName).toBeUndefined();
+	expect(credential.orgId).toBe("org-9");
+});
+
+it("rejects a token response whose refresh_token_expires_in is not positive", async () => {
+	const { fetch } = utsFetch(() => Response.json({ ...tokenResponse(), refresh_token_expires_in: 0 }));
+	await expect(loginWith("kilo-device", { fetch })).rejects.toThrow("failed validation");
+});
+
+it("selects no top-level fallback when the inference token is missing", async () => {
+	const { fetch } = utsFetch(() =>
+		Response.json({
+			access_token: "top-level-only",
+			issued_tokens: [
+				{
+					access_token: profileAccess,
+					token_type: "Bearer",
+					scope: "kilo-gateway:profile.read",
+					audience: "kilo-gateway",
+					expires_in: 3600,
+				},
+			],
+		}),
+	);
+	await expect(loginWith("kilo-device", { fetch })).rejects.toThrow("no unique kilo-gateway:inference");
+});
+
+it("runs the loopback flow and ignores callbacks with a wrong issuer", async () => {
+	process.env.DISPLAY = ":0";
+	delete process.env.SSH_CONNECTION;
+	delete process.env.SSH_TTY;
+	delete process.env.CI;
+	const advertised = Promise.withResolvers<OAuthAuthInfo>();
+	const authInfo = mock((info: OAuthAuthInfo) => advertised.resolve(info));
+	const { fetch, requests } = utsFetch(call => {
+		expect(call).toBe(1);
+		return Response.json(tokenResponse({ refreshToken: "rt-loopback" }));
+	});
+	const login = loginWith("kilo", { onAuth: authInfo, fetch });
+	const info = await advertised.promise;
+	const authorize = new URL(info.url);
+	expect(`${authorize.origin}${authorize.pathname}`).toBe(`${ISSUER}/authorize`);
+	expect(authorize.searchParams.get("client_id")).toBe("https://uts.kiloapps.io/oauth/clients/omp");
+	expect(authorize.searchParams.get("response_type")).toBe("code");
+	expect(authorize.searchParams.get("code_challenge_method")).toBe("S256");
+	const redirectUri = authorize.searchParams.get("redirect_uri") ?? "";
+	expect(redirectUri).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/callback$/);
+	const state = authorize.searchParams.get("state") ?? "";
+
+	// A callback with the wrong issuer must not settle the flow. Use the real
+	// fetch for the loopback callback; `fetch` here is the UTS capture stub.
+	// Strict-issuer loopback flows never serve the unauthenticated /launch
+	// redirect, which would leak state and the PKCE challenge to any local process.
+	const launch = await globalThis.fetch(`${new URL(redirectUri).origin}/launch`);
+	expect(launch.status).toBe(404);
+	expect(info.launchUrl).toBeUndefined();
+
+	const bad = await globalThis.fetch(`${redirectUri}?iss=https://evil.example&state=${state}&code=nope`);
+	expect(bad.status).toBe(400);
+	// A callback missing iss must not settle either.
+	const missing = await globalThis.fetch(`${redirectUri}?state=${state}&code=nope`);
+	expect(missing.status).toBe(400);
+
+	const good = await globalThis.fetch(`${redirectUri}?iss=${ISSUER}&state=${state}&code=code-1`);
+	expect(good.status).toBe(200);
+	const credential = asCredentials(await login);
+	expect(credential).toMatchObject({
+		access: inferenceAccess,
+		refresh: "rt-loopback",
+		accountId: SUB,
+		orgId: "org-9",
+	});
+	const tokenPost = requests.find(request => request.url === TOKEN_URL);
+	const params = bodyParams(tokenPost?.body);
+	expect(params.get("grant_type")).toBe("authorization_code");
+	expect(params.get("code")).toBe("code-1");
+	expect(params.get("redirect_uri")).toBe(redirectUri);
+	expect(params.get("code_verifier")).toBeTruthy();
+	expect(tokenPost?.headers.get("authorization")).toBeNull();
+});
+
+it("refresh classifies 429 temporarily_unavailable with Retry-After and never posts legacy logins", async () => {
+	const originalFetch = globalThis.fetch;
+	let calls = 0;
+	globalThis.fetch = (async (_input: string | URL | Request, _init?: RequestInit) => {
+		calls += 1;
+		return new Response(JSON.stringify({ error: "temporarily_unavailable" }), {
+			status: 429,
+			headers: { "Retry-After": "7", "content-type": "application/json" },
+		});
+	}) as unknown as typeof fetch;
+	try {
+		const stored: OAuthCredentials = { refresh: "rt-1", access: "old", expires: 0, accountId: SUB, orgId: "org-9" };
+		const error = await refreshKiloToken(stored).catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(Error);
+		if (error instanceof Error && "retryAfterMs" in error) {
+			expect(error.retryAfterMs).toBe(7000);
+		} else {
+			throw new Error("Expected a retry-after refresh error");
+		}
+		calls = 0;
+		await expect(refreshKiloToken({ ...stored, refresh: "" })).rejects.toThrow("omp login kilo");
+		expect(calls).toBe(0);
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+});
+
+it("refresh refuses a rotated token bound to a different org", async () => {
+	const originalFetch = globalThis.fetch;
+	globalThis.fetch = (async () =>
+		Response.json({
+			refresh_token: "rt-2",
+			refresh_token_expires_in: 86_400,
+			issued_tokens: [
+				{
+					access_token: jwt({ sub: SUB, org: "org-other", exp: 4_102_444_800 }),
+					token_type: "Bearer",
+					scope: "kilo-gateway:inference",
+					audience: "kilo-gateway",
+					expires_in: 3600,
+				},
+			],
+		})) as unknown as typeof fetch;
+	try {
+		await expect(
+			refreshKiloToken({ refresh: "rt-1", access: "old", expires: 0, accountId: SUB, orgId: "org-9" }),
+		).rejects.toThrow("different organization");
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+});
+
+it("sign-out revokes with the stored refresh token only, and legacy rows revoke nothing", async () => {
+	const calls: Array<{ url: string; body: string; auth: string | null }> = [];
+	const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+		calls.push({
+			url: String(input),
+			body: String(init?.body ?? ""),
+			auth: new Headers(init?.headers).get("authorization"),
+		});
+		return new Response(null, { status: 200 });
+	}) as unknown as typeof fetch;
+	const stored: OAuthCredentials = {
+		refresh: "rt-secret",
+		access: "access-secret",
+		expires: Date.now() + 1000,
+		accountId: SUB,
+	};
+	await signOutKilo(stored, { fetch: fetchImpl });
+	expect(calls).toHaveLength(1);
+	expect(calls[0]?.url).toBe(`${ISSUER}/revoke`);
+	expect(calls[0]?.auth).toBeNull();
+	const params = new URLSearchParams(calls[0]?.body ?? "");
+	expect(params.get("token")).toBe("rt-secret");
+	expect(params.get("token_type_hint")).toBe("refresh_token");
+	expect(params.get("client_id")).toBe("https://uts.kiloapps.io/oauth/clients/omp");
+	expect(calls[0]?.body).not.toContain("access-secret");
+
+	await signOutKilo({ ...stored, refresh: "" }, { fetch: fetchImpl });
+	expect(calls).toHaveLength(1);
+});
+
+it("sign-out refuses broker-redacted sentinel rows without posting a revoke", async () => {
+	let posts = 0;
+	const fetchImpl = (async () => {
+		posts += 1;
+		return new Response(null, { status: 200 });
+	}) as unknown as typeof fetch;
+	const stored: OAuthCredentials = {
+		refresh: REMOTE_REFRESH_SENTINEL,
+		access: "access-secret",
+		expires: Date.now() + 1000,
+		accountId: SUB,
+	};
+	await expect(signOutKilo(stored, { fetch: fetchImpl })).rejects.toThrow(
+		"Kilo grant is stored on the auth broker, so this client cannot revoke it remotely. Revoke access at https://uts.kiloapps.io/signin/apps.",
+	);
+	expect(posts).toBe(0);
+});
+
+it("sign-out failure warns toward the UTS apps page", async () => {
+	const fetchImpl = (async () => new Response(null, { status: 503 })) as unknown as typeof fetch;
+	await expect(signOutKilo({ refresh: "rt-1", access: "a", expires: 1 }, { fetch: fetchImpl })).rejects.toThrow(
+		"https://uts.kiloapps.io/signin/apps",
+	);
 });

@@ -8,6 +8,7 @@ import {
 import { convertOpenAICodexResponsesTools } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import { transformMessages } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import type { AssistantMessage, AssistantMessageEvent, Model, ToolCall } from "@oh-my-pi/pi-ai/types";
+import { isRetryableUpstreamError } from "../src/stream";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { createCodexModel } from "./helpers";
@@ -440,6 +441,21 @@ describe("auth-gateway openai-chat: encodeStream", () => {
 		expect(frames.map(frame => frame.data).slice(1)).toEqual([
 			{ error: { message: "upstream went away", type: "upstream_error" } },
 		]);
+	});
+
+	it.each([
+		["org_mismatch", "Kilo Gateway denied this request: org_mismatch"],
+		["insufficient_scope", "insufficient_scope: kilo-gateway:inference required"],
+		["SSO denial", "SSO access denied for this organization"],
+	])("does not rotate a sibling credential on a Kilo policy 403 (%s)", (_name, message) => {
+		const model = { provider: "kilo", api: "openai-completions", id: "kilo-model" } as Model<"openai-completions">;
+		expect(isRetryableUpstreamError(model, new Error(message), 403, message)).toBe(false);
+	});
+
+	it("does not rotate a sibling credential on a generic Kilo 403", () => {
+		const model = { provider: "kilo", api: "openai-completions", id: "kilo-model" } as Model<"openai-completions">;
+		const message = "403 model policy denied for this model";
+		expect(isRetryableUpstreamError(model, new Error(message), 403, message)).toBe(false);
 	});
 
 	it("aborts the upstream gateway request when the client cancels the response body", async () => {

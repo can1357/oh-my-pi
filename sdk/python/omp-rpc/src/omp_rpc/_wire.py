@@ -1091,8 +1091,8 @@ class LogoutAccount:
 
 @dataclass(slots=True, frozen=True, kw_only=True)
 class LogoutAccountConnection:
-    disconnect_label: str
-    """Label for the action that disconnects the account at the provider."""
+    disconnect_label: str | None = None
+    """Label for the action that disconnects the account at the provider. Absent when this client cannot disconnect remotely (e.g. a broker-held grant) and only local sign-out plus Manage remain."""
     manage: LogoutAccountLink | None = None
     """Provider page where the connection can be managed."""
 
@@ -2657,7 +2657,7 @@ def parse_logout_account(value: object, path: str = "LogoutAccount") -> LogoutAc
 def parse_logout_account_connection(value: object, path: str = "LogoutAccountConnection") -> LogoutAccountConnection:
     payload = expect_object(value, path)
     return LogoutAccountConnection(
-        disconnect_label=required(payload, "disconnectLabel", decode_str, path),
+        disconnect_label=optional(payload, "disconnectLabel", decode_str, path),
         manage=optional(payload, "manage", parse_logout_account_link, path),
     )
 

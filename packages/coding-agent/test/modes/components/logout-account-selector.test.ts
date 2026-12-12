@@ -2,7 +2,11 @@ import { afterAll, describe, expect, it, spyOn } from "bun:test";
 import * as registry from "@oh-my-pi/pi-ai/registry";
 import * as authRules from "@oh-my-pi/pi-catalog/compat/auth";
 import type { LogoutAccount } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/logout-account-selector";
-import { AuthStorage, type StoredAuthCredential } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import {
+	AuthStorage,
+	REMOTE_REFRESH_SENTINEL,
+	type StoredAuthCredential,
+} from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { logoutCredential, toLogoutAccounts } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/logout";
 import { bubbleEvent, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -167,5 +171,89 @@ describe("logout account selector", () => {
 			provider.mockRestore();
 			authStorage.close();
 		}
+	});
+
+	it("offers only Sign out and Manage for broker-held Kilo rows, not Disconnect", () => {
+		const kiloRow = (id: number, refresh: string, accountId: string): StoredAuthCredential => ({
+			id,
+			provider: "kilo",
+			disabledCause: null,
+			credential: {
+				type: "oauth",
+				access: "synthetic-access",
+				refresh,
+				expires: Date.now() + 60_000,
+				accountId,
+				email: "person@example.com",
+			},
+		});
+		const accounts = toLogoutAccounts(
+			"kilo",
+			[kiloRow(1, REMOTE_REFRESH_SENTINEL, "broker-user"), kiloRow(2, "rt-real", "real-user")],
+			{ activeIdentity: { accountId: "broker-user" } },
+		);
+		const byId = new Map(accounts.map(account => [account.credentialId, account]));
+		expect(byId.get(1)?.connection?.disconnectLabel).toBeUndefined();
+		expect(byId.get(1)?.connection?.manage).toEqual({
+			label: "Manage access",
+			url: "https://uts.kiloapps.io/signin/apps",
+		});
+		expect(byId.get(2)?.connection?.disconnectLabel).toBe("Disconnect Kilo Gateway");
+
+		const actions: string[] = [];
+		const term = mountOverlay(
+			() =>
+				LogoutAccountSelector({
+					provider: "Kilo Gateway",
+					accounts,
+					onSelect: (account, action) => actions.push(`${account.credentialId}:${action}`),
+					onOpenConnection: () => {},
+					onCancel: () => {},
+				}),
+			{ columns: 100 },
+		);
+		try {
+			const rendered = term.screen().join("\n");
+			expect(rendered).toContain("Manage access");
+			expect(rendered).toContain("https://uts.kiloapps.io/signin/apps");
+			const layers = term.surface.layer();
+			const picker = findKind(layers[0]!, "picker")!;
+			const native = picker.props() as TspPickerProps;
+			expect(native.actions?.map(action => action.label)).toEqual([
+				"Sign out on this device",
+				"Manage access",
+				"Close",
+			]);
+			term.press("enter");
+			term.press("f5");
+		} finally {
+			term.dispose();
+		}
+		expect(actions).toEqual(["1:sign-out-local"]);
+	});
+
+	it("labels Kilo logins with account and org, distinguishing Personal from org logins", () => {
+		const kiloRow = (id: number, overrides: Record<string, string | undefined>): StoredAuthCredential => ({
+			id,
+			provider: "kilo",
+			disabledCause: null,
+			credential: {
+				type: "oauth",
+				access: "synthetic-access",
+				refresh: "synthetic-refresh",
+				expires: Date.now() + 60_000,
+				accountId: "user-123",
+				...overrides,
+			},
+		});
+		const accounts = toLogoutAccounts("kilo", [
+			kiloRow(1, { email: "person@example.com" }),
+			kiloRow(2, { email: "person@example.com", orgId: "org-9", orgName: "Org Nine" }),
+			kiloRow(3, { orgId: "org-10" }),
+		]);
+		const byId = new Map(accounts.map(account => [account.credentialId, account.label]));
+		expect(byId.get(1)).toBe("person@example.com (Personal)");
+		expect(byId.get(2)).toBe("person@example.com (Org Nine)");
+		expect(byId.get(3)).toBe("user-123 (org-10)");
 	});
 });

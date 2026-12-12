@@ -765,7 +765,7 @@ function extractStatusFromAssistantError(message: AssistantMessage): number | un
 	return AIError.status({ message: message.errorMessage });
 }
 
-function isRetryableUpstreamError(
+export function isRetryableUpstreamError(
 	model: Model<Api>,
 	error: unknown,
 	status: number | undefined,
@@ -773,6 +773,10 @@ function isRetryableUpstreamError(
 ): boolean {
 	// A signed-content rejection replays identically on any credential, whatever quota wording rides along.
 	if (AIError.isSignedContentRejection(model.api, { errorStatus: status, errorMessage: message })) return false;
+	// Every Kilo Gateway 403 is bound to the credential's account/org choice:
+	// rotating to a sibling credential would silently switch organizations or
+	// tenants, so no Kilo 403 may trigger cross-credential rotation.
+	if (status === 403 && model.provider === "kilo") return false;
 	if (AIError.isAuthRetryableError(error)) return true;
 	if (AIError.isClientAccessDisabledMessage(message)) return false;
 	// Zen's free tier serves only the OpenCode app: every key 403s identically (#12306).

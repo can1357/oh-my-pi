@@ -2,7 +2,12 @@ import { getOAuthCredentialProvider } from "@oh-my-pi/pi-ai/oauth";
 import { authPolicyFor, providerAccessOff } from "@oh-my-pi/pi-catalog/compat/auth";
 import { connectedProviderName } from "../../modes/view-model/chrome/format";
 import type { AgentSession } from "../../session/agent-session";
-import type { AuthStorage, OAuthAccountIdentity, StoredAuthCredential } from "../../session/auth-storage";
+import {
+	REMOTE_REFRESH_SENTINEL,
+	type AuthStorage,
+	type OAuthAccountIdentity,
+	type StoredAuthCredential,
+} from "../../session/auth-storage";
 
 import type { LogoutAccount, LogoutAccountAction } from "../../modes/view-model/overlays/logout-account-selector";
 
@@ -17,7 +22,7 @@ function nonEmpty(value: string | undefined): string | undefined {
 	return trimmed && trimmed.length > 0 ? trimmed : undefined;
 }
 
-function oauthLabel(row: StoredAuthCredential): string {
+function oauthLabel(row: StoredAuthCredential, kilo = false): string {
 	const credential = row.credential;
 	if (credential.type !== "oauth") return `API key #${row.id}`;
 	const base =
@@ -29,6 +34,11 @@ function oauthLabel(row: StoredAuthCredential): string {
 	// Two subscriptions (orgs) can share one email — the org is the only
 	// user-visible way to tell which row a logout will remove.
 	const org = nonEmpty(credential.orgName) ?? nonEmpty(credential.orgId);
+	if (kilo) {
+		// UTS Kilo logins are bound per account+org: show email or account ID
+		// with the org name/ID, or Personal when the login chose no org.
+		return org && org !== base ? `${base} (${org})` : `${base} (Personal)`;
+	}
 	return org && org !== base ? `${base} (${org})` : base;
 }
 
@@ -101,11 +111,28 @@ export function toLogoutAccounts(
 						? { manage: { label: policy.manageLabel ?? "Manage access", url: policy.manageUrl } }
 						: {}),
 				};
+	const kilo = provider === "kilo" || loginProvider === "kilo" || loginProvider === "kilo-device";
 	return credentials
 		.map(row => {
 			const credential = row.credential;
 			const linked = credential.type === "oauth" && connection !== undefined;
-			const label = linked ? (nonEmpty(credential.email) ?? "Account") : oauthLabel(row);
+			// A broker-redacted Kilo row holds no grant this client can revoke:
+			// offering Disconnect would guarantee a failed revocation. Keep
+			// local Sign Out and Manage Access only (`signOutKilo` still throws
+			// on the sentinel as defense in depth).
+			const brokerHeldKilo = kilo && credential.type === "oauth" && credential.refresh === REMOTE_REFRESH_SENTINEL;
+			const rowConnection: LogoutAccount["connection"] = !linked
+				? undefined
+				: brokerHeldKilo
+					? policy?.manageUrl
+						? { manage: { label: policy.manageLabel ?? "Manage access", url: policy.manageUrl } }
+						: {}
+					: connection;
+			const label = kilo
+				? oauthLabel(row, true)
+				: linked
+					? (nonEmpty(credential.email) ?? "Account")
+					: oauthLabel(row);
 			const detail = linked
 				? providerAccessOff(loginProvider, credential.scope)
 					? `Connected · ${connectedProviderName(loginProvider)} off`
@@ -122,7 +149,7 @@ export function toLogoutAccounts(
 				detail,
 				type: credential.type,
 				active,
-				...(linked ? { connection } : {}),
+				...(rowConnection ? { connection: rowConnection } : {}),
 			} satisfies LogoutAccount;
 		})
 		.sort((left, right) => {

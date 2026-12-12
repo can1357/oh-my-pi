@@ -136,6 +136,22 @@ export interface OAuthCallbackFlowOptions {
 	nativeScheme?: boolean;
 	/** How long to wait for the browser callback, in ms; defaults to 5 minutes. */
 	timeoutMs?: number;
+	/**
+	 * Opt-in strict issuer validation: a callback settles the flow only with a
+	 * single `iss` exactly equal to this value, a single `state` matching the
+	 * flow nonce, and a single `code` XOR a single `error`. Invalid callbacks
+	 * are ignored (the flow keeps waiting) rather than settling or failing.
+	 */
+	expectedIssuer?: string;
+	/** Skip the manual/raw paste candidate even when the controller offers it. */
+	disableManualInput?: boolean;
+	/**
+	 * Disable the unauthenticated `/launch` redirect route. Strict-issuer
+	 * flows (see {@link expectedIssuer}) disable it implicitly: `/launch`
+	 * hands any local process the authorization URL with its `state` nonce
+	 * and PKCE `code_challenge`.
+	 */
+	disableLaunchRoute?: boolean;
 }
 
 function parseNativeCallback(input: string, redirectUri: string, expectedState: string): CallbackResult {
@@ -187,6 +203,9 @@ export abstract class OAuthCallbackFlow {
 	fallbackPort?: number;
 	#manualInputOnly: boolean;
 	#nativeScheme: boolean;
+	#expectedIssuer?: string;
+	#disableManualInput: boolean;
+	#disableLaunchRoute: boolean;
 	#callbackResolve?: (result: CallbackResult) => void;
 	#callbackReject?: (error: Error) => void;
 	/**
@@ -212,6 +231,8 @@ export abstract class OAuthCallbackFlow {
 			this.timeoutMs = DEFAULT_TIMEOUT;
 			this.#manualInputOnly = false;
 			this.#nativeScheme = false;
+			this.#disableManualInput = false;
+			this.#disableLaunchRoute = false;
 			return;
 		}
 
@@ -224,6 +245,9 @@ export abstract class OAuthCallbackFlow {
 		this.fallbackPort = preferredPortOrOptions.fallbackPort;
 		this.#manualInputOnly = preferredPortOrOptions.manualInputOnly ?? false;
 		this.#nativeScheme = preferredPortOrOptions.nativeScheme ?? false;
+		this.#expectedIssuer = preferredPortOrOptions.expectedIssuer;
+		this.#disableManualInput = preferredPortOrOptions.disableManualInput ?? false;
+		this.#disableLaunchRoute = preferredPortOrOptions.disableLaunchRoute ?? false;
 	}
 
 	/**
@@ -509,6 +533,7 @@ export abstract class OAuthCallbackFlow {
 	 * viewport-truncation-safe copy target for the full authorization URL.
 	 */
 	#launchUrlIfSafe(port: number): string | undefined {
+		if (this.#disableLaunchRoute || this.#expectedIssuer !== undefined) return undefined;
 		if (this.callbackPath === LAUNCH_PATH) return undefined;
 		if (this.redirectUri) {
 			try {
@@ -624,6 +649,9 @@ export abstract class OAuthCallbackFlow {
 
 		if (url.pathname !== this.callbackPath) {
 			if (url.pathname === LAUNCH_PATH) {
+				if (this.#disableLaunchRoute || this.#expectedIssuer !== undefined) {
+					return new Response("Not Found", { status: 404 });
+				}
 				const pending = this.#pendingAuthUrl;
 				if (!pending) {
 					return new Response("OAuth launch URL is no longer active", { status: 503 });
@@ -637,6 +665,23 @@ export abstract class OAuthCallbackFlow {
 		const state = url.searchParams.get("state") || "";
 		const error = url.searchParams.get("error") || "";
 		const errorDescription = url.searchParams.get("error_description") || error;
+
+		if (this.#expectedIssuer !== undefined) {
+			const issuers = url.searchParams.getAll("iss");
+			const states = url.searchParams.getAll("state");
+			const codes = url.searchParams.getAll("code");
+			const errors = url.searchParams.getAll("error");
+			const strictOk =
+				issuers.length === 1 &&
+				issuers[0] === this.#expectedIssuer &&
+				states.length === 1 &&
+				stateMatches(states[0], expectedState) &&
+				((codes.length === 1 && codes[0].length > 0 && errors.length === 0) ||
+					(errors.length === 1 && codes.length === 0));
+			if (!strictOk) {
+				return new Response("Invalid callback", { status: 400, headers: { "Content-Type": "text/plain" } });
+			}
+		}
 
 		type OkState = { ok: true; code: string; state: string };
 		type ErrorState = { ok?: false; error?: string; canceled?: true };
@@ -713,7 +758,7 @@ export abstract class OAuthCallbackFlow {
 
 		const candidates = [callbackPromise];
 		if (nativeCallback) candidates.push(nativeCallback);
-		if (this.ctrl.onManualCodeInput) {
+		if (this.ctrl.onManualCodeInput && !this.#disableManualInput && this.#expectedIssuer === undefined) {
 			const requestManualInput = this.ctrl.onManualCodeInput;
 			const manualPromise = (async (): Promise<CallbackResult> => {
 				while (true) {

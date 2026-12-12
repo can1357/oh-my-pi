@@ -1694,6 +1694,41 @@ describe("AgentSession retry fallback", () => {
 		});
 	});
 
+	it("does not rotate an advisor Kilo 403 with usage/policy wording to a sibling credential", async () => {
+		h.authStorage.keys.setRuntime("kilo", "kilo-test-key");
+		const markReached = vi.spyOn(h.authStorage.limits, "markReached").mockResolvedValue({ switched: true });
+		const rotate = vi.spyOn(h.authStorage.limits, "rotate").mockResolvedValue({ switched: true });
+		const { session, advisor } = advisorRun(h, {
+			settings: {
+				"retry.enabled": true,
+				"retry.baseDelayMs": 0,
+				"retry.maxDelayMs": 1_000,
+				"retry.maxRetries": 2,
+				"retry.modelFallback": false,
+			},
+			roles: { advisor: "kilo/kilo/auto" },
+			respond: model =>
+				errorStream(model, {
+					errorStatus: 403,
+					errorMessage:
+						"403 usage_limit_reached: You've reached your Kilo usage limit. rate_limit_exceeded, insufficient_quota, cyber_policy",
+				}),
+		});
+		const settled = untilEvent(
+			session,
+			event => event.type === "advisor_yielded" || (event.type === "notice" && event.source === "advisor"),
+		);
+
+		await turn(session, "Complete one primary turn");
+		await settled;
+
+		expect(markReached).not.toHaveBeenCalled();
+		expect(rotate).not.toHaveBeenCalled();
+		expect(advisor.requested.length).toBeGreaterThan(0);
+		expect(advisor.requested.every(selector => selector === "kilo/kilo/auto")).toBe(true);
+		h.authStorage.keys.removeRuntime("kilo");
+	}, 15_000);
+
 	it("pauses an advisor whose credential switches keep landing on the capped account", async () => {
 		// A three-account pool whose sibling check claims a free account on every
 		// mark, yet each retry fails on the same capped credential (issue #17472).

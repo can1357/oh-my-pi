@@ -3806,9 +3806,9 @@ pub struct LogoutAccount {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LogoutAccountConnection {
-	/// Label for the action that disconnects the account at the provider.
-	#[serde(rename = "disconnectLabel")]
-	pub disconnect_label: String,
+	/// Label for the action that disconnects the account at the provider. Absent when this client cannot disconnect remotely (e.g. a broker-held grant) and only local sign-out plus Manage remain.
+	#[serde(rename = "disconnectLabel", default, skip_serializing_if = "Option::is_none")]
+	pub disconnect_label: Option<String>,
 	/// Provider page where the connection can be managed.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub manage: Option<LogoutAccountLink>,
