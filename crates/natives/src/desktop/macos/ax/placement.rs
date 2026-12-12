@@ -13,7 +13,8 @@
 //! control the window itself draws is refused first, wherever the sheet is
 //! drawn. Controls the sheet, a popover or another process draw are in other
 //! window-server windows and pass, as do the window's title-bar buttons. A web
-//! page's controls take the same rule, except in a Chromium-based app.
+//! page's controls take the same rule; no control of a Chromium-based app
+//! does, its own native ones included.
 //!
 //! Otherwise the test asks the element's own application what it would route
 //! a click at the element's place to (`AXUIElementCopyElementAtPosition` on
@@ -661,7 +662,7 @@ mod tests {
 
 	#[test]
 	fn web_content_passes_the_hit_test_but_not_a_sheet_outside_chromium() {
-		let (mut app, window, _) = App::window_with_button();
+		let (mut app, window, button) = App::window_with_button();
 		let web = app.add(Some(window), "AXWebArea", "page", rect(0.0, 0.0, 400.0, 300.0));
 		let page_button = app.add(Some(web), "AXButton", "OK", rect(100.0, 100.0, 80.0, 20.0));
 		app.hittable.push(web);
@@ -672,8 +673,11 @@ mod tests {
 		app.hittable.extend([sheet, cancel]);
 		assert_eq!(app.check(page_button).unwrap_err().0, ErrorCode::AxFailed);
 		assert_eq!(app.check(cancel), Ok(()));
+		assert!(require_shown(&app, &button, false).is_err());
+		// A Chromium app's own native controls pass the sheet rule too.
 		app.chromium = true;
 		assert_eq!(app.check(page_button), Ok(()));
+		assert!(require_shown(&app, &button, false).is_ok());
 	}
 
 	#[test]
