@@ -7,23 +7,8 @@
 - Choose `/effort persistent` or `--thinking persistent` on supported Codex models such as GPT-6.3 Astra for long-running work with a renewable task deadline.
 - Read a file or directory at a Git revision with `git://show/<rev>:<path>`, without checking it out.
 - Set `compat.uncachedInstructions: false` in `models.yml` for an OpenAI Responses proxy that rejects `developer` messages; GPT-6.2 and later then send system prompts in `instructions` ([#22716](https://github.com/can1357/oh-my-pi/pull/22716) by [@TatsukiMeng](https://github.com/TatsukiMeng))
-- RPC sessions emit `advisor_catchup_start` (with the named advisors) and `advisor_catchup_end` around a turn boundary that waits for advisor review
-- Added `/perf [days]`: see which callers and files account for sampled CPU time, the hot paths leading to them, and the worst event-loop stalls. Tern plots attributed vs. inclusive time and stall durations.
-- Added `dev.perfSampling` (off by default): while an agent run is active, omp CPU-profiles every thread for 5-20 s at random intervals and the daemon aggregates CPU hotspots and event-loop stalls into `perf/perf.db` under the agent dir
-- Shell children left running with `&`, including `nohup` or `disown`, get their own job IDs. Use `wait` for their exit or read `proc://<id>` for status and output. Elapsed waits show only new complete lines since your previous wait.
-- `tab.waitForText` accepts a regular expression and tests it against the rendered text of the page or `selector`
 - The terminal UI shows each turn's time, tokens and cost under the answer that ends it (`4.0s · 3K tok · $0.02 this turn`), the same line the native app shows
 - `display.usage.enabled` turns usage lines under replies on or off, and `display.usage.items` picks what they show: turn time, tokens and cost under a turn's last answer (the default), and per-request time, Δ, input, output, cache, time to first token and speed under each request. They replace `display.showTokenUsage` and `display.showTurnTime`, which migrate to the matching items
-- `tab.goto` resolves a relative address against the page currently shown
-- Added a `credentials` option to `pi.registerProvider` that lends a provider's pool OAuth logins kept fresh elsewhere, beside the stored ones
-- Added `statusLine.segmentOptions.path.truncate`: `end` keeps the start of a path longer than `maxLength` (`~/monorepo/packages/…`) instead of its end; `start` (default) is unchanged ([#22152](https://github.com/can1357/oh-my-pi/pull/22152) by [@ZiwayZhao](https://github.com/ZiwayZhao))
-- `web_search` grounds with Google Search on a Google AI Ultra plan login (`google-ai-ultra`)
-- `omp collab list --json` reports `inputKind` (`approval`, `ask` or `dialog`) while a host waits for input ([#22028](https://github.com/can1357/oh-my-pi/pull/22028) by [@alphastorm](https://github.com/alphastorm))
-- `generate_image` works with an Antigravity CLI login, after the API-key image providers
-- ACP clients now receive live notifications when automatic model retries start and end ([#21955](https://github.com/can1357/oh-my-pi/issues/21955), [#22172](https://github.com/can1357/oh-my-pi/pull/22172) by [@wufei-png](https://github.com/wufei-png)).
-- Added `omp spot <path>`: ranks a file's lines by Stencil Spotlight's attention and prints the file heat-tinted (`--query` ranks for a goal, `--json` prints the raw scores); omit the path or pass `-` to score text piped on stdin, and `--name` to set the name Spotlight reads it under
-- Added `omp render-system`: prints the system prompt a fresh session in the current directory sends, so `omp render-system | omp spot` ranks it (`-p` renders print mode's prompt, `--model` picks the model, `--system-prompt-template` renders a template file instead of the bundled prompt, `--no-project`/`--no-skills`/`--no-rules` leave out context files, skills and rules, `--tool-prompts` or `--tool <name>` print tool prompts instead)
-- Added `omp mv --virtual`: relocates a project's OMP sessions, prompt history, and recaps for a directory you already moved, without touching the directory; sessions join any the destination already has
 
 ### Changed
 
@@ -36,6 +21,9 @@
 
 ### Fixed
 
+- The Agent Hub transcript viewer times a turn started by a `/skill:` or collab prompt instead of showing it without a duration
+- Request usage rows count provider orchestration tokens (Codex), so their input, output and cache add up to the turn's totals and match its cost
+- An idle session shown again in the Agent Hub no longer times its next prompt-less run from the earlier prompt
 - Typing into a cold session no longer offers or starts Spotlight compaction for a Stencil account whose Spotlight access is unconfirmed: the pending-compaction chip shows the next method while omp checks access, then switches to Spotlight once access is confirmed
 - <kbd>Home</kbd>/<kbd>End</kbd> in the Agent Hub now select the first/last agent in the roster and the first/last row in Activity ([#22675](https://github.com/can1357/oh-my-pi/issues/22675))
 - Launches with `--append-system-prompt`, which Tern passes to every omp it starts, show the first frame right away instead of ~300 ms later
@@ -219,8 +207,6 @@
 
 ### Fixed
 
-- The Agent Hub transcript viewer times a turn started by a `/skill:` or collab prompt instead of showing it without a duration
-- Request usage rows count provider orchestration tokens (Codex), so their input, output and cache add up to the turn's totals and match its cost
 - `/tree` (entry list and Branches graph), `/rewind` and `/resume` no longer grow one lane or nesting level per rewind: side branches close before the line they left continues at its own depth, and graphs or `/rewind` branch columns wider than the sheet show the ones around the selection with the rest behind `…`
 - `/fork` inside Tern during a session's first turn opens the fork in a new pane instead of aborting the turn and forking in place; `/fork pane|window` in a multiplexer no longer launches the fork on a session file that was not written yet
 - Local ONNX title models (e.g. LFM2.5 230M) load again instead of failing with `Cannot access 'worker' before initialization` (shown minified as `'l'` in release builds)

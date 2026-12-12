@@ -204,6 +204,20 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
 	});
 
+	it("times no prompt-less run from the prompt of an idle view shown again", async () => {
+		const { ctx, controller } = createFixture();
+		controller.resetTranscriptAnchors();
+		await driveAssistantTurn(controller, userMessage());
+		await controller.handleEvent({ type: "agent_end", messages: [] });
+		const anchors = controller.parkAnchors();
+		if (!anchors) throw new Error("an idle view parks its anchors");
+		controller.resetTranscriptAnchors();
+		controller.restoreParkedAnchors(anchors);
+		await controller.handleEvent({ type: "agent_start" });
+		await driveAssistantTurn(controller);
+		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
+	});
+
 	it("seeds the delta from a user-invoked skill prompt in the live path", async () => {
 		const { ctx, controller } = createFixture();
 		controller.resetTranscriptAnchors();
