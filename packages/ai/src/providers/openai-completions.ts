@@ -5,6 +5,12 @@ import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { resolveWireModelId } from "@oh-my-pi/pi-catalog/model-thinking";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
+import {
+	AIMLAPI_CLIENT_HEADER_NAMES,
+	AIMLAPI_ORIGIN,
+	aimlapiClientHeaders,
+	isAimlapiOrigin,
+} from "@oh-my-pi/pi-catalog/wire/aimlapi";
 import { clinePassClientHeaders } from "@oh-my-pi/pi-catalog/wire/cline-pass";
 import { $env, isRecord, logger, parseStreamingJson, parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
 import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
@@ -26,6 +32,7 @@ import { getEnvApiKey } from "../env-api-key";
 import type {
 	AssistantMessage,
 	Context,
+	FetchImpl,
 	Message,
 	MessageAttribution,
 	Model,
@@ -64,6 +71,7 @@ import {
 	iterateWithTerminalGrace,
 } from "../utils/idle-iterator";
 import { OpenAIHttpError, postOpenAIStream } from "../utils/openai-http";
+import { wrapFetchForOriginLockedHeaders } from "../utils/origin-locked-fetch";
 import { notifyProviderResponse } from "../utils/provider-response";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
 import {
@@ -1142,7 +1150,7 @@ const streamOpenAICompletionsOnce = (
 						maxAttempts: options?.maxHttpAttempts,
 						onRetry: retry => notifyProviderRetry(options, model, retry),
 						fetch: wrapFetchForCopilotFallback(
-							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
+							wrapFetchForRequestCompression(lockAimlapiClientHeaders(options?.fetch ?? fetch, model), model),
 							model.provider === "github-copilot",
 							resolveCopilotRequestIdentity(options?.headers),
 							copilotCacheKey,
@@ -2237,6 +2245,15 @@ export const streamOpenAICompletions: StreamFunction<"openai-completions"> = (mo
 	});
 };
 
+/**
+ * AI/ML API's client-identity headers (see `wire/aimlapi.ts`) may only reach
+ * its own origin; the platform would carry them across a redirect to any host.
+ */
+function lockAimlapiClientHeaders(fetchImpl: FetchImpl, model: Model<"openai-completions">): FetchImpl {
+	if (model.provider !== "aimlapi" || !isAimlapiOrigin(model.baseUrl)) return fetchImpl;
+	return wrapFetchForOriginLockedHeaders(fetchImpl, { origin: AIMLAPI_ORIGIN, names: AIMLAPI_CLIENT_HEADER_NAMES });
+}
+
 function createRequestSetup(
 	model: Model<"openai-completions">,
 	context: Context,
@@ -2269,7 +2286,9 @@ function createRequestSetup(
 			? getKimiCommonHeaders
 			: model.provider === "cline-pass"
 				? () => clinePassClientHeaders(promptCacheSessionId)
-				: undefined,
+				: model.provider === "aimlapi"
+					? () => aimlapiClientHeaders(model.baseUrl)
+					: undefined,
 		alibabaCodingPlanAuth: true,
 		azureChatCompletions: { apiVersion, deploymentName },
 	});

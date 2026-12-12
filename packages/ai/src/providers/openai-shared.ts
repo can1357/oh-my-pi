@@ -296,7 +296,8 @@ export function resolveOpenAIRequestSetup(
 		applyCoreWeaveProjectHeader(headers);
 	}
 	if (options.prependHeaders) {
-		headers = { ...options.prependHeaders(), ...headers };
+		// Model and caller headers override the prepended defaults under any casing.
+		headers = mergeHeaders(options.prependHeaders(), headers);
 	}
 
 	let copilotPremiumRequests: number | undefined;

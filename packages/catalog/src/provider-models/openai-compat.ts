@@ -48,6 +48,7 @@ import {
 	runnerApiKind,
 } from "../types";
 import { discoveryFetch, isAnthropicOAuthToken, isRecord, toBoolean, toNumber, toPositiveNumber } from "../utils";
+import { AIMLAPI_API_BASE_URL } from "../wire/aimlapi";
 import { ALIBABA_TOKEN_PLAN_BASE_URL, parseAlibabaTokenPlanCredential } from "../wire/alibaba-token-plan";
 import { parseOtariCredential } from "../wire/otari";
 import { normalizeCharmHyperBaseUrl } from "../wire/charm-hyper";
@@ -1486,7 +1487,7 @@ export function aimlApiModelManagerOptions(config?: ProviderConfig): ModelManage
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
 		providerId: "aimlapi",
-		defaultBaseUrl: "https://api.aimlapi.com/v1",
+		defaultBaseUrl: AIMLAPI_API_BASE_URL,
 		config,
 		dynamicModelsAuthoritative: true,
 		requireApiKey: true,
