@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use bstr::{BString, ByteSlice};
 
-use super::{Child, Out, Turn, nanos, signal_os};
+use super::{Child, Out, Placement, Turn, nanos, signal_os};
 use crate::bash::{CallOutcome, Platform, ShellApi, SigTarget, Signal, ToolCall};
 
 /// GNU timeout's exit status for its own usage or internal errors.
@@ -331,7 +331,7 @@ impl Timeout {
 			Phase::Start(opts) => {
 				self
 					.child
-					.start(api, turn, &self.call, opts.command.clone(), false, "");
+					.start(api, turn, &self.call, opts.command.clone(), Placement::Attached, "");
 				let deadline = opts.limit.map(|d| now.saturating_add(nanos(d)));
 				Phase::Running { opts, deadline }
 			},

@@ -6,14 +6,12 @@ import type {
 	Context,
 	CursorExecHandlers,
 	Effort,
-	ImageContent,
 	Message,
 	Model,
 	ServiceTier,
 	SimpleStreamOptions,
 	Static,
 	streamSimple,
-	TextContent,
 	Tool,
 	ToolCallProviderMetadata,
 	ToolChoice,
@@ -21,6 +19,7 @@ import type {
 	ToolResultMessage,
 	ToolResultProviderMetadata,
 	TSchema,
+	UserContentBlock,
 } from "@oh-my-pi/pi-ai";
 import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import type { HarmonyAuditEvent } from "@oh-my-pi/pi-ai/utils/harmony-leak";
@@ -101,6 +100,13 @@ export interface AgentTurnEndContext {
 	additionalMessages?: AgentMessage[];
 	/** True when the current tool-loop batch is continuing without yielding to post-turn steering. */
 	willContinue: boolean;
+	/**
+	 * True when the next request is the rest of this turn rather than a new one: the forced call of a
+	 * soft tool requirement, the continuation of a tool call cut at the output limit, the request after
+	 * a `pause_turn` reply (with or without tool calls that ran), or the nudge after a tool call leaked
+	 * as text. The agent loop always sends it; absent is equivalent to `false`.
+	 */
+	continuesTurn?: boolean;
 	/** Tool calls in `message` that resolved to no tool (unknown name), so nothing ran. */
 	unresolvedToolCallIds?: string[];
 }
@@ -778,6 +784,15 @@ export interface ToolCallContext {
 	 */
 	steeringSignal?: AbortSignal;
 	/**
+	 * The run's detach signal: raised by a detaching abort (`Agent.abort` with
+	 * `detachTools`) just before the hard abort signal, so a tool that can move
+	 * its work into a background job knows the interrupt asked it to keep
+	 * running rather than stop. The two signals land in the same tick, so a
+	 * tool MUST read this to decide; it cannot rely on which one it observed
+	 * first.
+	 */
+	detachSignal?: AbortSignal;
+	/**
 	 * Loop-owned sink for passive context reported while this call executes.
 	 * Values join the call's context at the batch boundary and are injected
 	 * after the batch's tool results, in assistant tool-call order, before the
@@ -905,7 +920,7 @@ export interface BeforeToolCallResult {
  */
 export interface AfterToolCallResult {
 	/** If provided, replaces the tool result content array in full. */
-	content?: (TextContent | ImageContent)[];
+	content?: UserContentBlock[];
 	/** If provided, replaces the tool result details payload in full. */
 	details?: unknown;
 	/** If provided, replaces the provider-native result metadata in full. */
@@ -998,8 +1013,8 @@ export interface AgentState {
 }
 
 export interface AgentToolResult<T = any, _TInput = unknown> {
-	// Content blocks supporting text and images
-	content: (TextContent | ImageContent)[];
+	// Content blocks supporting text, images, audio, and video references
+	content: UserContentBlock[];
 	// Details to be displayed in a UI or logged
 	details?: T;
 	// Marks a non-throwing failure (e.g. an aggregator catching per-entry errors).

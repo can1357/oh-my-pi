@@ -117,6 +117,9 @@ pub(super) struct Mpx {
 	master_keyboard: u16,
 	pointer:         UInputDevice,
 	pointer_slave:   u16,
+	/// The hotplug probe, when the pair was not listed before it was plugged:
+	/// it stays plugged off the pair (see [`Mpx::create`]).
+	probe:           Option<UInputDevice>,
 	keyboard:        Option<VirtualKeyboard>,
 	text_mapping:    TextMapping,
 	/// A timeout can leave kernel events in flight. Never retarget that pair
@@ -247,14 +250,52 @@ impl Mpx {
 			|| format!("{OWNER_PREFIX}unidentified.{}.{nonce:x}", std::process::id()),
 			|owner| owner.master_name(nonce),
 		);
+		// The devices listed before the probe is plugged; `v2.` masters are
+		// never removed, so their ids keep naming them.
+		let before_probe = query_devices(&conn)?;
 		// Prove hotplug before touching the hierarchy: a pair once added stays,
 		// so a server that never binds the slave must not get one.
-		let pointer_name = format!("{name} uinput pointer");
-		let mut pointer = UInputDevice::pointer(&pointer_name)?;
-		let pointer_slave = wait_for_slave(&conn, &pointer_name, DeviceType::SLAVE_POINTER)?;
+		let probe_name = format!("{name}{}", pointer_suffix(false));
+		let mut pointer = UInputDevice::pointer(&probe_name)?;
+		let mut pointer_slave = wait_for_slave(&conn, &probe_name, DeviceType::SLAVE_POINTER)?;
+		let mut pointer_name = probe_name.as_str();
 		let (master_pointer, master_keyboard) =
 			claim_pair(&conn, holder, &name, owner.as_ref(), root, park)?;
-		if let Err(error) = attach(&conn, pointer_slave, master_pointer).and_then(|()| {
+		// muffin and GDK look up the master of a slave when they process the
+		// slave's enable event, and crash on a master whose own add event they
+		// have not processed yet. A pair not listed before the probe was
+		// plugged, added by this session or by another meanwhile, gets a
+		// pointer plugged after it, named apart from the probe. The probe
+		// stays plugged on the core pointer until the session ends: the server
+		// gives a freed device id to the next device plugged, which would put
+		// the probe's pending enable event on a slave of the pair.
+		let mut probe = None;
+		let fresh_name = format!("{name}{}", pointer_suffix(true));
+		let attached = if before_probe.iter().any(|info| {
+			info.deviceid == master_pointer
+				&& info.type_ == DeviceType::MASTER_POINTER
+				&& info.name.starts_with(OWNER_PREFIX.as_bytes())
+		}) {
+			Ok(())
+		} else {
+			UInputDevice::pointer(&fresh_name).and_then(|fresh| {
+				probe = Some(std::mem::replace(&mut pointer, fresh));
+				let slave = wait_for_slave(&conn, &fresh_name, DeviceType::SLAVE_POINTER)?;
+				// A udev `change` re-adds the probe, and its freed id can go to
+				// the fresh pointer: the case the probe is kept plugged for.
+				if slave == pointer_slave {
+					return Err(DesktopError::input_busy(
+						"omp's virtual pointer was re-registered with the X server during setup and its \
+						 device id went to the next pointer plugged",
+					));
+				}
+				pointer_slave = slave;
+				pointer_name = &fresh_name;
+				Ok(())
+			})
+		}
+		.and_then(|()| attach(&conn, pointer_slave, master_pointer))
+		.and_then(|()| {
 			select_raw(
 				&conn,
 				root,
@@ -263,11 +304,13 @@ impl Mpx {
 					| XIEventMask::RAW_BUTTON_RELEASE
 					| XIEventMask::RAW_MOTION,
 			)
-		}) {
+		});
+		if let Err(error) = attached {
 			pointer.destroy();
+			drop(probe);
 			release_pair(&conn, holder, root, park, master_pointer, master_keyboard, &[(
 				pointer_slave,
-				&pointer_name,
+				pointer_name,
 			)]);
 			return Err(error);
 		}
@@ -283,6 +326,7 @@ impl Mpx {
 			master_keyboard,
 			pointer,
 			pointer_slave,
+			probe,
 			keyboard: None,
 			uncertain: false,
 			sent: false,
@@ -805,7 +849,7 @@ impl Mpx {
 			pointer.then_some(Route {
 				slave:  self.pointer_slave,
 				master: self.master_pointer,
-				suffix: " uinput pointer",
+				suffix: pointer_suffix(self.probe.is_some()),
 				device: "pointer",
 			}),
 			self.keyboard.as_ref().map(|keyboard| Route {
@@ -1073,7 +1117,7 @@ impl Drop for Mpx {
 		// park and free the pair only once the server has dropped them, so a late
 		// motion or release never lands at the park corner or under the next
 		// holder.
-		let pointer_name = format!("{} uinput pointer", self.name);
+		let pointer_name = format!("{}{}", self.name, pointer_suffix(self.probe.is_some()));
 		let keyboard_name = format!("{} uinput keyboard", self.name);
 		let mut slaves = vec![(self.pointer_slave, pointer_name.as_str())];
 		if let Some(mut keyboard) = self.keyboard.take() {
@@ -1081,6 +1125,9 @@ impl Drop for Mpx {
 			slaves.push((keyboard.slave, keyboard_name.as_str()));
 		}
 		self.pointer.destroy();
+		if let Some(probe) = &mut self.probe {
+			probe.destroy();
+		}
 		release_pair(
 			&self.conn,
 			self.atoms.mpx_holder,
@@ -1200,6 +1247,17 @@ fn find_masters(conn: &RustConnection, name: &str) -> CoreResult<(u16, u16)> {
 	) {
 		(Some(pointer), Some(keyboard)) => Ok((pointer, keyboard)),
 		_ => Err(DesktopError::input_failed("XIChangeHierarchy did not create the MPX master pair")),
+	}
+}
+
+/// The name of the session's pointer after the session's own: a pointer
+/// plugged after the probe (see [`Mpx::create`]) is named apart from it, so a
+/// probe the server re-adds under a freed id is never taken for it.
+const fn pointer_suffix(replugged: bool) -> &'static str {
+	if replugged {
+		" uinput routed"
+	} else {
+		" uinput pointer"
 	}
 }
 
@@ -1944,6 +2002,12 @@ mod tests {
 		assert!(!after.contains(&slave), "its slave is gone before the pair is free");
 		let second = Mpx::create().unwrap();
 		assert_eq!(second.master_pointer, pair, "the next session takes the free pair");
+		let plugged = query_devices(&conn)
+			.unwrap()
+			.iter()
+			.filter(|info| info.name.starts_with(second.name.as_bytes()))
+			.count();
+		assert_eq!(plugged, 1, "a reused pair takes the probe as its pointer, plugging nothing else");
 		let state = conn
 			.xkb_get_state(second.master_keyboard)
 			.unwrap()
@@ -2032,6 +2096,67 @@ mod tests {
 		release_pair(&conn, holder, root, park, session.0, session.1, &[]);
 	}
 
+	/// muffin and GDK look up the master of a slave when they process the
+	/// slave's enable event, and crash on a master whose add event they have
+	/// not processed yet. Replays a session's hierarchy events as such a client
+	/// does when it catches up only after the session's first pointer and
+	/// keyboard use: every slave it finds enabled sits on a master announced
+	/// before it. Needs a fresh Xorg with uinput hotplug, where the session
+	/// adds its pair; run with `--ignored`.
+	#[test]
+	#[ignore = "needs a fresh Xorg with uinput hotplug"]
+	fn a_client_catching_up_late_finds_no_slave_on_an_unannounced_master() {
+		let (conn, root, _) = display();
+		conn
+			.xinput_xi_select_events(root, &[xinput::EventMask {
+				deviceid: Device::ALL.into(),
+				mask:     vec![XIEventMask::HIERARCHY],
+			}])
+			.unwrap()
+			.check()
+			.unwrap();
+		let mut announced: Vec<u16> = query_devices(&conn)
+			.unwrap()
+			.iter()
+			.filter(|info| {
+				matches!(info.type_, DeviceType::MASTER_POINTER | DeviceType::MASTER_KEYBOARD)
+			})
+			.map(|info| info.deviceid)
+			.collect();
+		let mut mpx = Mpx::create().unwrap();
+		assert!(!announced.contains(&mpx.master_pointer), "the session adds its pair");
+		mpx.ensure_keyboard().unwrap();
+		let now = query_devices(&conn).unwrap();
+		while let Some(event) = conn.poll_for_event().unwrap() {
+			let Event::XinputHierarchy(event) = event else {
+				continue;
+			};
+			for info in event.infos.iter().filter(|info| {
+				info.flags.intersects(
+					HierarchyMask::MASTER_ADDED
+						| HierarchyMask::SLAVE_ADDED
+						| HierarchyMask::DEVICE_ENABLED,
+				)
+			}) {
+				let Some(device) = now.iter().find(|device| device.deviceid == info.deviceid) else {
+					continue;
+				};
+				match device.type_ {
+					DeviceType::MASTER_POINTER | DeviceType::MASTER_KEYBOARD => {
+						announced.push(device.deviceid);
+					},
+					DeviceType::SLAVE_POINTER | DeviceType::SLAVE_KEYBOARD => assert!(
+						announced.contains(&device.attachment),
+						"'{}' is found on master {} before that master's add event",
+						String::from_utf8_lossy(&device.name),
+						device.attachment
+					),
+					_ => {},
+				}
+			}
+		}
+	}
+
 	/// Without hotplug the slave never binds; `main` added a pair, waited and
 	/// removed it. Needs a server without uinput hotplug, such as Xvfb, and a
 	/// writable `/dev/uinput`.
@@ -2089,6 +2214,18 @@ mod tests {
 			"a later device under the freed id"
 		);
 		assert_eq!(seat_of(None, "OMP MPX v2.a", &route), Seat::Gone);
+		let pointer =
+			Route { slave: 12, master: 20, suffix: pointer_suffix(true), device: "pointer" };
+		let probe = format!("OMP MPX v2.a{}", pointer_suffix(false));
+		assert_eq!(
+			seat_of(
+				Some(&info(20, DeviceType::SLAVE_POINTER, true, &probe)),
+				"OMP MPX v2.a",
+				&pointer
+			),
+			Seat::Gone,
+			"the session's probe under the id of the pointer plugged after it"
+		);
 	}
 
 	/// Two override-redirect windows selecting XI2 key and button presses of
@@ -2395,6 +2532,7 @@ mod tests {
 			master_keyboard: keyboard,
 			pointer: UInputDevice::test_sink(),
 			pointer_slave: 0,
+			probe: None,
 			keyboard: Some(VirtualKeyboard {
 				device: UInputDevice::test_sink(),
 				slave:  keyboard,

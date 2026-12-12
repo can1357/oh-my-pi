@@ -2,7 +2,8 @@
  * The status line's data (see {@link StatusLineModel}): one {@link StatusFacts}
  * snapshot, recomputed when the viewed session emits an event, when the app
  * moves a mode or a badge, when a background read (git, usage quota, pull
- * request) lands, and on the wall clock while a segment shows time.
+ * request) lands, on the wall clock while a segment shows time, and when a
+ * shown tariff changes or a shown prompt-cache entry lapses.
  * Streaming deltas sample context usage and token rate; only changes propagate
  * to the bar. Foreground tool progress samples the job badge, account status,
  * speculation and rate without invalidating the transcript or compaction policy.
@@ -30,7 +31,13 @@ import { getActiveProfile, getProjectDir } from "@oh-my-pi/pi-utils";
 import type { AgentViewSession } from "../../session/agent-session-handle";
 import { type AiuTotals, sessionAiu } from "../../session/aiu-billing";
 import { latestJobWidget } from "../../tools/details/job-widget";
-import { BRAND_FADE_MS, type StatusFacts, type StatusLineSettings, statusModel } from "../../ui/status/facts";
+import {
+	BRAND_FADE_MS,
+	type StatusContext,
+	type StatusFacts,
+	type StatusLineSettings,
+	statusModel,
+} from "../../ui/status/facts";
 import { effectiveStatusSettings } from "../../ui/status/segments";
 import type { CollabStatus, StatusLineModel } from "../types";
 import { statusLineHost } from "../status-line-host";
@@ -90,6 +97,7 @@ interface ActiveMeter {
 	activeMs: number;
 	/** The open window's start; undefined while idle. */
 	since: number | undefined;
+	/** Last observed active timestamp for an open window. */
 	/** The session file the meter counts for. */
 	file: string | undefined;
 }
@@ -124,7 +132,7 @@ export class SessionStatusLine implements StatusLineModel {
 	readonly #revision = signal(0);
 	readonly #streamRevision = signal(0);
 	readonly #toolRevision = signal(0);
-	/** Wall clock, advanced once a second while a segment shows time. */
+	/** Wall clock, advanced once a second while a segment shows time, and at the shown cost's and cache's edges. */
 	readonly #clock = signal(Date.now());
 	readonly #saved: Signal<StatusLineSettings>;
 	readonly #preview = signal<Partial<StatusLineSettings> | undefined>(undefined);
@@ -150,9 +158,13 @@ export class SessionStatusLine implements StatusLineModel {
 	 * place (`/resume`, `/move`, a fork) starts a fresh meter ({@link #meter}).
 	 */
 	readonly #meters = new WeakMap<AgentViewSession, ActiveMeter>();
+	readonly #openMeterWatchers = new Map<AgentViewSession, () => void>();
 	/** The active model's next tariff change, and the wakeup repainting the cost at it. */
 	#pricingTimer: NodeJS.Timeout | undefined;
 	#pricingAt: number | undefined;
+	/** When the shown warm prompt-cache entry lapses, and the wakeup turning the `cache` marker cold at it. */
+	#cacheExpiryTimer: NodeJS.Timeout | undefined;
+	#cacheExpiryAt: number | undefined;
 	/** When the working state last changed (the brand's color fades across it). */
 	#brandEdgeAt: number | undefined;
 	/** Drops {@link #brandEdgeAt} once its fade is over. */
@@ -195,6 +207,8 @@ export class SessionStatusLine implements StatusLineModel {
 	#lastPr: { number: number; url: string } | undefined;
 	#disposed = false;
 	readonly #live: Signal<boolean>;
+	/** The context shown until startup reads begin (the prepainted bar's prediction); dropped on a session switch. */
+	#startupContext: StatusContext | undefined;
 
 	readonly settings: Accessor<StatusLineSettings> = computed(() => ({ ...this.#saved(), ...this.#preview() }));
 	/** Segment ids the bar renders: a built-in preset's lists, not the stored custom ones (#20911). */
@@ -267,6 +281,10 @@ export class SessionStatusLine implements StatusLineModel {
 		const context = this.#context();
 		const boundaries = this.#boundaries();
 		const slowModeLabel = this.#accountLabel();
+		const promptCache = this.#segments().includes("cache")
+			? this.#session.getPromptCacheStatus?.(sessionFacts.now, context.tokens)
+			: undefined;
+		this.#syncCacheExpiryTimer(promptCache, sessionFacts.now);
 		return {
 			...sessionFacts,
 			context,
@@ -275,15 +293,14 @@ export class SessionStatusLine implements StatusLineModel {
 			...(slowModeLabel ? { slowModeLabel } : {}),
 			speculation: this.#speculation(),
 			tokensPerSecond: this.#rate(),
-			...(this.#segments().includes("cache")
-				? { promptCache: this.#session.getPromptCacheStatus?.(sessionFacts.now, context.tokens) }
-				: {}),
+			...(this.#segments().includes("cache") ? { promptCache } : {}),
 		};
 	});
 
-	constructor(session: AgentViewSession, options?: { deferStartupReads?: boolean }) {
+	constructor(session: AgentViewSession, options?: { deferStartupReads?: boolean; startupContext?: StatusContext }) {
 		this.#session = session;
 		this.#live = signal(!options?.deferStartupReads);
+		this.#startupContext = options?.startupContext;
 		this.#saved = signal(statusLineHost.getSettings());
 		this.#attach(session);
 		this.#syncClock();
@@ -345,6 +362,7 @@ export class SessionStatusLine implements StatusLineModel {
 
 	/** Zero the viewed session's active time; a running window is dropped too (its end then finds the meter idle). */
 	resetActiveTime(): void {
+		this.#clearOpenMeterWatcher(this.#session);
 		const meter = this.#meter();
 		if (meter.activeMs === 0 && meter.since === undefined) return;
 		meter.activeMs = 0;
@@ -354,22 +372,54 @@ export class SessionStatusLine implements StatusLineModel {
 	}
 
 	markActivityStart(): void {
+		const session = this.#session;
 		const meter = this.#meter();
 		if (meter.since !== undefined) return;
-		meter.since = Date.now();
-		this.#setBrandEdge(meter.since);
+		const now = Date.now();
+		meter.since = now;
+		this.#watchOpenMeter(session);
+		this.#setBrandEdge(now);
 		this.#syncClock();
 		this.refresh();
 	}
 
 	markActivityEnd(): void {
+		this.#clearOpenMeterWatcher(this.#session);
 		const meter = this.#meter();
 		if (meter.since === undefined) return;
-		meter.activeMs += Math.max(0, Date.now() - meter.since);
+		const now = Date.now();
+		meter.activeMs += Math.max(0, now - meter.since);
 		meter.since = undefined;
-		this.#setBrandEdge(Date.now());
+		this.#setBrandEdge(now);
 		this.#syncClock();
 		this.refresh();
+	}
+
+	#watchOpenMeter(session: AgentViewSession): void {
+		if (this.#openMeterWatchers.has(session)) return;
+		const unsubscribe = session.subscribeRunState(state => {
+			if (state !== "idle") return;
+			this.#clearOpenMeterWatcher(session);
+			const current = this.#meters.get(session);
+			if (current && current.since !== undefined) {
+				const now = Date.now();
+				current.activeMs += Math.max(0, now - current.since);
+				current.since = undefined;
+				if (session === this.#session) {
+					this.#setBrandEdge(now);
+					this.#syncClock();
+					this.refresh();
+				}
+			}
+		});
+		this.#openMeterWatchers.set(session, unsubscribe);
+	}
+
+	#clearOpenMeterWatcher(session: AgentViewSession): void {
+		const unsubscribe = this.#openMeterWatchers.get(session);
+		if (!unsubscribe) return;
+		this.#openMeterWatchers.delete(session);
+		unsubscribe();
 	}
 
 	/**
@@ -444,7 +494,15 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#focusedAgentId = focusedAgentId;
 		if (session !== this.#session) {
 			this.#session = session;
+			this.#startupContext = undefined;
+			const existing = this.#meters.get(session);
+			if (existing?.since !== undefined && session.runStartedAt === undefined && !session.isStreaming) {
+				this.#clearOpenMeterWatcher(session);
+				existing.activeMs += Math.max(0, Date.now() - existing.since);
+				existing.since = undefined;
+			}
 			this.#attach(session);
+			this.#syncClock();
 		}
 		this.refresh();
 	}
@@ -495,11 +553,16 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#disposed = true;
 		this.#unsubscribe?.();
 		this.#unsubscribe = undefined;
+		for (const unsubscribe of this.#openMeterWatchers.values()) {
+			unsubscribe();
+		}
+		this.#openMeterWatchers.clear();
 		clearTimeout(this.#streamBump);
 		clearInterval(this.#clockTimer);
 		clearTimeout(this.#usageTimer);
 		clearTimeout(this.#usagePollTimer);
 		clearTimeout(this.#pricingTimer);
+		clearTimeout(this.#cacheExpiryTimer);
 		clearTimeout(this.#brandFade);
 		clearTimeout(this.#vcsTimer);
 	}
@@ -509,18 +572,34 @@ export class SessionStatusLine implements StatusLineModel {
 		const at = cost?.timeBased && !this.#disposed ? getNextTimeBasedPricingTransition(cost, now) : undefined;
 		if (at === this.#pricingAt) return;
 		clearTimeout(this.#pricingTimer);
-		this.#pricingTimer = undefined;
 		this.#pricingAt = at;
-		if (at === undefined) return;
-		this.#pricingTimer = setTimeout(
+		this.#pricingTimer = at === undefined ? undefined : this.#wakeAt(at, () => (this.#pricingAt = undefined));
+	}
+
+	/**
+	 * Wake when the shown warm prompt-cache entry lapses, idle or not, to turn the `cache` marker cold. An
+	 * entry still warm past its expiry (a warming refresh in flight) needs no wakeup: the refresh's events repaint.
+	 */
+	#syncCacheExpiryTimer(status: StatusFacts["promptCache"], now: number): void {
+		const expiresAt = status?.state === "warm" ? status.expiresAt : undefined;
+		const at = expiresAt !== undefined && expiresAt > now && !this.#disposed ? expiresAt : undefined;
+		if (at === this.#cacheExpiryAt) return;
+		clearTimeout(this.#cacheExpiryTimer);
+		this.#cacheExpiryAt = at;
+		this.#cacheExpiryTimer = at === undefined ? undefined : this.#wakeAt(at, () => (this.#cacheExpiryAt = undefined));
+	}
+
+	/** One-shot timer advancing {@link #clock} at `at`; `onFire` clears the caller's bookkeeping first. */
+	#wakeAt(at: number, onFire: () => void): NodeJS.Timeout {
+		const timer = setTimeout(
 			() => {
-				this.#pricingTimer = undefined;
-				this.#pricingAt = undefined;
+				onFire();
 				if (!this.#disposed) this.#clock.set(Date.now());
 			},
-			Math.max(0, at - now),
+			Math.max(0, at - Date.now()),
 		);
-		this.#pricingTimer.unref?.();
+		timer.unref?.();
+		return timer;
 	}
 
 	#attach(session: AgentViewSession): void {
@@ -543,7 +622,11 @@ export class SessionStatusLine implements StatusLineModel {
 		const unsubscribeRunState = session.subscribeRunState(state => {
 			if (state === "idle") this.markActivityEnd();
 		});
+		const unsubscribeSpeculation = session.subscribeSpeculationState?.(() => {
+			this.#queueBump("session");
+		});
 		this.#unsubscribe = () => {
+			unsubscribeSpeculation?.();
 			unsubscribeRunState();
 			unsubscribeEvents();
 		};
@@ -606,6 +689,9 @@ export class SessionStatusLine implements StatusLineModel {
 		let percent: number | null =
 			!live || usage?.percent === null || contextWindow === 0 ? null : (tokens / contextWindow) * 100;
 		const collab = this.#collab();
+		// Until startup reads begin, the prepainted bar's prediction stands in: the handoff keeps its meter.
+		const predicted = live ? undefined : this.#startupContext;
+		if (predicted) ({ tokens, window: contextWindow, percent } = predicted);
 		const override = collab?.stateOverride?.contextUsage;
 		if (override) {
 			contextWindow = override.contextWindow || contextWindow;
@@ -688,6 +774,7 @@ export class SessionStatusLine implements StatusLineModel {
 				output: stats.output,
 				cacheRead: stats.cacheRead,
 				cacheWrite: stats.cacheWrite,
+				agentCache: sessionManager.getAssistantCacheStatistics(),
 				orchestrationInput: stats.orchestrationInput,
 				orchestrationOutput: stats.orchestrationOutput,
 				premiumRequests: stats.premiumRequests,
@@ -849,8 +936,7 @@ export class SessionStatusLine implements StatusLineModel {
 		// Invalidated while this read ran (a turn ended, the cwd moved): read again.
 		if (this.#vcsStale) this.refresh();
 		if (generation !== this.#vcsGeneration) return;
-		const previous = this.#vcs.peek();
-		if (JSON.stringify(previous) !== JSON.stringify(next)) this.#vcs.set(next);
+		if (!Bun.deepEquals(this.#vcs.peek(), next)) this.#vcs.set(next);
 		const pr = next.pr ?? undefined;
 		if (pr?.url !== this.#lastPr?.url) {
 			this.#lastPr = pr;
@@ -939,10 +1025,11 @@ export class SessionStatusLine implements StatusLineModel {
 		const sequence = ++this.#usageSequence;
 		const controller = new AbortController();
 		// At the deadline the next refresh may run; a late answer still applies unless a newer one did.
+		// A fetch for a superseded key frees the slot but leaves the new key's TTL unstarted.
 		const release = (): void => {
 			if (this.#usageSequence !== sequence || !this.#usageInFlight) return;
 			this.#usageInFlight = false;
-			this.#usageFetchedAt = Date.now();
+			if (this.#usageKey === key) this.#usageFetchedAt = Date.now();
 		};
 		const deadline = setTimeout(() => {
 			controller.abort();

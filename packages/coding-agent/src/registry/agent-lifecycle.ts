@@ -23,7 +23,7 @@
  */
 
 import * as fs from "node:fs/promises";
-import { logger, postmortem, untilAborted } from "@oh-my-pi/pi-utils";
+import { isEnoent, logger, postmortem, untilAborted } from "@oh-my-pi/pi-utils";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
 import type { AgentSessionDisposeOptions } from "../session/agent-session-types";
 import { trackLateCleanup } from "../utils/late-cleanup";
@@ -32,6 +32,7 @@ import {
 	type AgentRefExpectation,
 	AgentRegistry,
 	type AgentRegistryApi,
+	agentTranscriptStorage,
 	MAIN_AGENT_ID,
 	type RegistryEvent,
 } from "./agent-registry";
@@ -41,21 +42,31 @@ export type AgentReviver = (expected: AgentRef) => Promise<AgentSessionHandle>;
 
 const AGENT_RELEASE_GRACE_MS = 5000;
 
-async function persistAgentTombstone(sessionFile: string): Promise<void> {
+async function persistAgentTombstone(ref: AgentRef, sessionFile: string): Promise<void> {
+	const marker = getAgentTombstonePath(sessionFile);
+	const storage = agentTranscriptStorage(ref);
+	if (storage) {
+		await storage.writeTextAtomic(marker, "");
+		return;
+	}
 	try {
-		await fs.writeFile(getAgentTombstonePath(sessionFile), "", { encoding: "utf8", flag: "wx", mode: 0o600 });
+		await fs.writeFile(marker, "", { encoding: "utf8", flag: "wx", mode: 0o600 });
 	} catch (error) {
 		if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
 	}
 }
 
 /** Drop the kill marker of a reopened agent so later persisted scans list it as parked, not killed. */
-async function removeAgentTombstone(id: string, sessionFile: string): Promise<void> {
+async function removeAgentTombstone(ref: AgentRef, sessionFile: string): Promise<void> {
+	const marker = getAgentTombstonePath(sessionFile);
+	const storage = agentTranscriptStorage(ref);
 	try {
-		await fs.rm(getAgentTombstonePath(sessionFile), { force: true });
+		if (storage) await storage.unlink(marker);
+		else await fs.rm(marker, { force: true });
 	} catch (error) {
+		if (isEnoent(error)) return;
 		logger.warn("AgentLifecycleManager: failed to remove kill tombstone of reopened agent", {
-			id,
+			id: ref.id,
 			error: String(error),
 		});
 	}
@@ -81,8 +92,14 @@ export interface PersistedReviveRefusal {
 }
 
 export interface AdoptOptions {
-	/** TTL before an idle agent is parked. <= 0 disables parking. */
+	/** TTL before an idle agent is parked. <= 0 disables TTL parking (the idle-agent cap still applies). */
 	idleTtlMs: number;
+	/**
+	 * Process-wide cap on adopted agents kept idle with a live session; when
+	 * exceeded, the longest-idle ones are parked at once regardless of TTL.
+	 * The latest adoption that supplies it sets the cap; <= 0 disables it.
+	 */
+	maxIdleAgents?: number;
 	/** Recreates a live AgentSession from the ref's sessionFile after parking. */
 	revive?: AgentReviver;
 	/** Releases resources that must survive parking but end with the agent lifecycle. */
@@ -98,6 +115,8 @@ export interface AdoptOptions {
 interface AdoptedAgent {
 	ref: AgentRef;
 	idleTtlMs: number;
+	/** Idle-clock tick of the agent's latest transition to idle; lower = idle longer. */
+	idleSince: number;
 	revive?: AgentReviver;
 	onRelease?: () => Promise<void>;
 	onReviverDropped?: () => void;
@@ -256,6 +275,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	#persistedReviveTtlMs: () => number = () => 0;
 	/** Set once {@link dispose} runs; blocks late revivals from adopting into a torn-down manager. */
 	#disposed = false;
+	/** Cap on idle adopted agents holding a live session (see {@link AdoptOptions.maxIdleAgents}); <= 0 disables. */
+	#maxIdleAgents = 0;
+	/** Monotonic tick stamped on each idle transition, ordering agents by how long they have been idle. */
+	#idleClock = 0;
 
 	constructor(registry: AgentRegistryApi = AgentRegistry.global()) {
 		this.#registry = registry;
@@ -296,13 +319,16 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		const adopted: AdoptedAgent = {
 			ref,
 			idleTtlMs: opts.idleTtlMs,
+			idleSince: ++this.#idleClock,
 			revive: opts.revive,
 			onRelease: opts.onRelease,
 			onReviverDropped: opts.onReviverDropped,
 		};
 		dropReviver(existing);
 		this.#adopted.set(id, adopted);
+		if (opts.maxIdleAgents !== undefined) this.#maxIdleAgents = opts.maxIdleAgents;
 		this.#armTimer(id, adopted);
+		this.#enforceIdleCap();
 	}
 
 	/**
@@ -601,7 +627,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		}
 		const reopened = this.#registry.reopen(id, killed);
 		if (!reopened) throw new Error(`Agent "${id}" changed while its transcript was being checked.`);
-		await removeAgentTombstone(id, sessionFile);
+		await removeAgentTombstone(reopened, sessionFile);
 		return reopened;
 	}
 
@@ -651,6 +677,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				adoption = {
 					ref,
 					idleTtlMs: prior?.idleTtlMs ?? this.#persistedReviveTtlMs(),
+					// Restamped when the revived session goes idle.
+					idleSince: ++this.#idleClock,
 					revive,
 					onRelease: prior?.onRelease,
 				};
@@ -762,7 +790,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			}
 		}
 		try {
-			if (options?.tombstone && ref.sessionFile) await persistAgentTombstone(ref.sessionFile);
+			if (options?.tombstone && ref.sessionFile) await persistAgentTombstone(ref, ref.sessionFile);
 		} finally {
 			// Detaching removes the registry's only route to the live session. Always
 			// dispose the captured session, even when tombstone persistence fails.
@@ -896,8 +924,32 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		} else if (event.ref.status === "idle") {
 			// Don't re-arm while a park is in flight — the park owns the transition.
 			if (this.#parks.has(event.ref.id)) return;
+			adopted.idleSince = ++this.#idleClock;
 			this.#armTimer(event.ref.id, adopted);
+			this.#enforceIdleCap();
 		}
+	}
+
+	/**
+	 * Park the longest-idle agents until at most {@link #maxIdleAgents} adopted
+	 * agents remain idle with a live session. Agents already parking or still
+	 * owing IRC turns (parking would drop them) neither count nor get parked.
+	 */
+	#enforceIdleCap(): void {
+		const cap = this.#maxIdleAgents;
+		if (cap <= 0 || this.#adopted.size <= cap) return;
+		const idle: [id: string, adopted: AdoptedAgent][] = [];
+		for (const entry of this.#adopted) {
+			const [id, adopted] = entry;
+			const ref = adopted.ref;
+			if (ref.status !== "idle" || !ref.session || ref.session.ircWakesPending) continue;
+			if (this.#parks.has(id) || this.#registry.get(id) !== ref) continue;
+			idle.push(entry);
+		}
+		const excess = idle.length - cap;
+		if (excess <= 0) return;
+		idle.sort((a, b) => a[1].idleSince - b[1].idleSince);
+		for (let i = 0; i < excess; i++) void this.park(idle[i][0]);
 	}
 }
 

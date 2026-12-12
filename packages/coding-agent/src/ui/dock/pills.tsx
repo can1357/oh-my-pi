@@ -8,7 +8,7 @@
  * outlives the last running subagent. While jobs draw widgets the jobs
  * segment adds the freshest widget's figure and mini spark, and a hover card
  * of their tiles. On a host that draws the tray the row is hidden: the tray
- * shows running work.
+ * shows the agents, and the job lines (`./jobs`) the jobs.
  *
  * A click sends `agents.open` (the agent hub) or `jobs.open` (the jobs
  * sheet). A text terminal draws nothing here (the status line counts agents
@@ -54,7 +54,7 @@ function running(count: number, noun: string): string {
 }
 
 /** The first spark block, cut to its newest values. */
-export function primarySpark(view: JobWidgetView): JobWidgetSparkBlock | undefined {
+function primarySpark(view: JobWidgetView): JobWidgetSparkBlock | undefined {
 	const spark = view.blocks.find((block): block is JobWidgetSparkBlock => block.kind === "spark");
 	if (!spark || spark.values.length === 0) return undefined;
 	if (spark.values.length <= MINI_SPARK_POINTS) return spark;
@@ -139,7 +139,7 @@ function jobsHovercard(entries: readonly JobWidgetEntry[]): TspPropNode | undefi
 }
 
 /** A widget's glance as spans: strong figure, toned trend (the label is the tooltip's: no room for it in a pill). */
-export function glanceSpans(view: JobWidgetView): TspSpan[] | undefined {
+function glanceSpans(view: JobWidgetView): TspSpan[] | undefined {
 	const glance = jobWidgetGlance(view);
 	if (!glance) return undefined;
 	const spans: TspSpan[] = [{ t: glance.text, s: "num strong" }];
@@ -152,7 +152,7 @@ export function glanceSpans(view: JobWidgetView): TspSpan[] | undefined {
 }
 
 /** A widget's primary spark as the HUD's mini chart (keyed `spark`). */
-export function MiniSpark(props: { readonly spark: JobWidgetSparkBlock }): JSXNode {
+function MiniSpark(props: { readonly spark: JobWidgetSparkBlock }): JSXNode {
 	const spark = props.spark;
 	return (
 		<chart

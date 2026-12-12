@@ -1,6 +1,7 @@
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { resolveResponsesWebSocketPreference } from "@oh-my-pi/pi-catalog/compat/responses-websocket";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { $flag, cloneJsonTree, isUnexpectedSocketCloseMessage, logger, structuredCloneJSON } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { getEnvApiKey } from "../env-api-key";
@@ -11,6 +12,7 @@ import type {
 	Model,
 	OpenAICompat,
 	ProviderSessionState,
+	ReasoningSummary,
 	ServiceTier,
 	StreamFunction,
 	StreamOptions,
@@ -39,7 +41,7 @@ import { getProxyForUrl } from "../utils/proxy";
 import { toolNamesByWire } from "../utils/tool-names";
 import { isOpenAIResponsesProgressEvent } from "../utils/websocket";
 import { wrapFetchForRequestCompression } from "../utils/request-compression";
-import { waitForRetry } from "../utils/retry-wait";
+import { notifyProviderRetry, waitForRetry } from "../utils/retry-wait";
 import {
 	adaptSchemaForStrict,
 	findStrictToolSchemaViolation,
@@ -81,6 +83,7 @@ import type {
 	ResponseCreateParamsStreaming,
 	ResponseInput,
 	ResponseInputContent,
+	ResponseInputText,
 	ResponseStreamEvent,
 } from "./openai-responses-wire";
 import { type StandardResponsesWebSocketLease, OpenAIResponsesTransportSessions } from "./openai-responses-session";
@@ -100,6 +103,7 @@ import {
 	getJuiceValue,
 	getOpenAIPromptCacheKey,
 	getOpenAIResponsesRoutingSessionId,
+	hasResponsesVideoItems,
 	normalizeOpenAIPromptCacheKey,
 	getOpenAIStrictToolsScope,
 	getOpenRouterResponsesSessionId,
@@ -153,8 +157,8 @@ export interface OpenAIResponsesOptions extends StreamOptions {
 	 * Pre-send transport failures may fall back to HTTP; sent generations never replay.
 	 */
 	preferWebsockets?: boolean;
-	reasoning?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
-	reasoningSummary?: "auto" | "detailed" | "concise" | null;
+	reasoning?: `${Effort}`;
+	reasoningSummary?: ReasoningSummary | null;
 	serviceTier?: ServiceTier;
 	textVerbosity?: "low" | "medium" | "high";
 	toolChoice?: ToolChoice;
@@ -537,7 +541,7 @@ function createOpenAIResponsesProviderSessionState(
 	return state;
 }
 
-function getOpenAIResponsesProviderSessionState(
+export function getOpenAIResponsesProviderSessionState(
 	model: Model<"openai-responses">,
 	providerSessionState: Map<string, ProviderSessionState> | undefined,
 ): OpenAIResponsesProviderSessionState | undefined {
@@ -1009,6 +1013,7 @@ const streamOpenAIResponsesOnce = (
 						headers: headersWithTimeout,
 						body: requestParams,
 						signal: requestSignal,
+						onRetry: retry => notifyProviderRetry(options, model, retry),
 						fetch: wrapFetchForCopilotFallback(
 							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
 							model.provider === "github-copilot",
@@ -1482,6 +1487,12 @@ const streamOpenAIResponsesOnce = (
 					nativeOutputItems.length = 0;
 
 					if (!encryptedReasoningRetry) {
+						notifyProviderRetry(options, model, {
+							attempt: transientStreamRetryAttempt,
+							maxAttempts: OPENAI_RESPONSES_MAX_TRANSIENT_STREAM_RETRIES + 1,
+							reason: streamFailure instanceof Error ? streamFailure.message : String(streamFailure),
+							delayMs: OPENAI_RESPONSES_TRANSIENT_STREAM_RETRY_DELAY_MS,
+						});
 						await waitForRetry(
 							options?.providerRetryWait,
 							OPENAI_RESPONSES_TRANSIENT_STREAM_RETRY_DELAY_MS,
@@ -1625,7 +1636,12 @@ export const streamOpenAIResponses: StreamFunction<"openai-responses"> = (model,
 
 function isResponsesPromptCacheableContentBlock(block: unknown): block is ResponseInputContent {
 	if (typeof block !== "object" || block === null || !("type" in block)) return false;
-	return block.type === "input_text" || block.type === "input_image" || block.type === "input_file";
+	return (
+		block.type === "input_text" ||
+		block.type === "input_image" ||
+		block.type === "input_file" ||
+		block.type === "input_audio"
+	);
 }
 
 function isResponsesToolOutputBoundary(item: ResponseInput[number]) {
@@ -1639,7 +1655,7 @@ function responsesPromptCacheBoundary(item: ResponseInput[number]): OpenAIPrompt
 	return isResponsesToolOutputBoundary(item) ? "output" : undefined;
 }
 
-function markedResponsesContent<T extends object>(content: string | T[]): ResponseInputContent[] | T[] | undefined {
+function markedResponsesContent<T extends object>(content: string | T[]): ResponseInputText[] | T[] | undefined {
 	if (typeof content !== "string") {
 		return withOpenAIPromptCacheBreakpoint(content, isResponsesPromptCacheableContentBlock);
 	}
@@ -1821,7 +1837,14 @@ export function buildParams(
 			disableStrictToolsOverride || isStrictToolsDisabledForScope(providerSessionState, strictToolsScope);
 		const strictMode = !disableStrictTools && model.compat.supportsStrictMode !== false;
 		const emittedTools: Tool[] = [];
-		const tools = convertTools(context.tools, strictMode, model, undefined, emittedTools);
+		const tools = convertTools(
+			context.tools,
+			strictMode,
+			model,
+			undefined,
+			emittedTools,
+			hasResponsesVideoItems(messages),
+		);
 		params.tools = tools;
 		strictToolsApplied = tools.some(t => (t as { strict?: boolean }).strict === true);
 		if (toolNaming) {
@@ -1932,6 +1955,7 @@ function applyResponsesStableEffort(
 		id => `${model.baseUrl ?? ""}\u0000${model.id}\u0000${id}`,
 		sessionId,
 		normalizeOpenAIPromptCacheKey(options?.parentSessionId),
+		options?.forkEffortControls,
 	);
 	params.reasoning = {
 		...reasoning,
@@ -1944,7 +1968,7 @@ function minimizedResponsesEffort(
 	model: Model<"openai-responses">,
 	options: OpenAIResponsesOptions | undefined,
 ): ResponsesStableEffort | undefined {
-	const lowest = options?.minimizeEffort ? model.thinking?.efforts[0] : undefined;
+	const lowest = options?.minimizeEffort ? minimumSupportedEffort(model) : undefined;
 	if (lowest === undefined) return undefined;
 	const wire = mapResponsesEffort(model, lowest);
 	return isResponsesStableEffort(wire) ? wire : undefined;
@@ -2028,12 +2052,22 @@ export function convertTools(
 		),
 	/** Filled with the source tool of each returned entry, index-aligned with the result. */
 	emittedTools?: Tool[],
+	includeVideoRead = false,
 ): OpenAITool[] {
 	const allowFreeform = supportsFreeformApplyPatch(model);
 	const rejectRootObjectUnion = model.compat.rejectRootObjectUnion;
 	const toolNaming = responsesToolNaming(model);
 	const out: OpenAITool[] = [];
+	let emittedVideoRead = false;
 	for (const tool of tools) {
+		if (tool.native?.type === "video_read") {
+			if (model.compat.supportsVideoRead === true && includeVideoRead && !emittedVideoRead) {
+				emittedVideoRead = true;
+				emittedTools?.push(tool);
+				out.push({ type: "video_read", execution: tool.native.execution });
+			}
+			continue;
+		}
 		if (tool.native?.type === "computer" && model.supportsComputerUse === true) {
 			emittedTools?.push(tool);
 			out.push({ type: "computer" });

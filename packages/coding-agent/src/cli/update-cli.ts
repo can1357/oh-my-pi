@@ -20,6 +20,7 @@ import {
 	isRecord,
 	logger,
 	pathIsWithinLexical,
+	ptree,
 	VERSION,
 	WhichCachePolicy,
 } from "@oh-my-pi/pi-utils";
@@ -61,6 +62,7 @@ const HOMEBREW_FORMULA = "can1357/tap/omp";
 const MISE_TOOL = "github:can1357/oh-my-pi";
 const NIX_STORE_DIR = "/nix/store";
 const RELEASE_METADATA_TIMEOUT_MS = 30_000;
+const UPDATE_PROBE_TIMEOUT_MS = 10_000;
 
 /**
  * Core native addon package. Bumped in lock-step with {@link PACKAGE} so the
@@ -1107,6 +1109,21 @@ async function unlinkIfExists(filePath: string): Promise<void> {
 	}
 }
 
+/** Best-effort image-use probe on macOS. Errors and warnings always retain the file. */
+async function executableAppearsUnused(filePath: string): Promise<boolean> {
+	try {
+		// Unlike -t, +w keeps lsof's diagnostics enabled.
+		const result = await ptree.exec(["/usr/sbin/lsof", "+w", "--", filePath], {
+			timeout: UPDATE_PROBE_TIMEOUT_MS,
+			allowNonZero: true,
+			stderr: "full",
+		});
+		return result.exitCode === 1 && result.stdout.length === 0 && result.stderr.length === 0;
+	} catch {
+		return false;
+	}
+}
+
 /**
  * Remove a backup binary without letting the removal abort a completed update.
  *
@@ -1125,19 +1142,8 @@ async function removeBackupBestEffort(filePath: string): Promise<boolean> {
 	// macOS only, `.bak` only: a `.new` temp file is a download in progress,
 	// never an installed image, and Windows/Linux locking is already handled by
 	// the swallow below — so both stay ungated.
-	if (process.platform === "darwin" && filePath.endsWith(".bak")) {
-		// `/usr/sbin/lsof -t` prints the PIDs holding the file; exit 1 with
-		// empty stdout and stderr is the only result that proves the file is
-		// unused. Live users, a missing lsof, or diagnostics on stderr all
-		// retain the file for a later sweep.
-		let provenUnused = false;
-		try {
-			const result = await $`/usr/sbin/lsof -t -- ${filePath}`.quiet().nothrow();
-			provenUnused = result.exitCode === 1 && result.stdout.length === 0 && result.stderr.length === 0;
-		} catch {
-			// lsof missing or failed to spawn — retain conservatively.
-		}
-		if (!provenUnused) return false;
+	if (process.platform === "darwin" && filePath.endsWith(".bak") && !(await executableAppearsUnused(filePath))) {
+		return false;
 	}
 	try {
 		await fs.promises.unlink(filePath);
@@ -1368,6 +1374,121 @@ export function buildNpmUpdateEnv(
 
 export function buildHomebrewUpdateArgs(force: boolean): string[] {
 	return [force ? "reinstall" : "upgrade", HOMEBREW_FORMULA];
+}
+
+/**
+ * On macOS, running sessions still need their original executable path for TCC.
+ * Suppress Homebrew's automatic cleanup for this install only; user-run cleanup
+ * and forced same-version reinstalls can still remove a running executable.
+ */
+export function buildHomebrewUpdateEnv(
+	base: Record<string, string | undefined> = process.env,
+): Record<string, string | undefined> {
+	return process.platform === "darwin" ? { ...base, HOMEBREW_NO_INSTALL_CLEANUP: "1" } : base;
+}
+
+interface HomebrewInventory {
+	linked: string;
+	versions: Set<string>;
+}
+
+async function probeHomebrew(brew: string, ...args: string[]): Promise<ptree.ExecResult> {
+	return ptree.exec([brew, ...args], {
+		timeout: UPDATE_PROBE_TIMEOUT_MS,
+		allowNonZero: true,
+		stderr: "full",
+	});
+}
+
+async function readHomebrewInventory(brew: string): Promise<HomebrewInventory | undefined> {
+	const result = await probeHomebrew(brew, "info", "--json=v2", HOMEBREW_FORMULA);
+	if (!result.ok) return undefined;
+	const data: unknown = JSON.parse(result.stdout);
+	if (!isRecord(data) || !Array.isArray(data.formulae) || data.formulae.length !== 1) return undefined;
+	const formula: unknown = data.formulae[0];
+	if (!isRecord(formula) || formula.full_name !== HOMEBREW_FORMULA || !Array.isArray(formula.installed)) {
+		return undefined;
+	}
+	const versions = new Set<string>();
+	for (const entry of formula.installed as unknown[]) {
+		if (!isRecord(entry) || typeof entry.version !== "string") return undefined;
+		const version = entry.version;
+		if (
+			!version ||
+			version === "." ||
+			version === ".." ||
+			path.basename(version) !== version ||
+			versions.has(version)
+		) {
+			return undefined;
+		}
+		versions.add(version);
+	}
+	const linked = formula.linked_keg;
+	return typeof linked === "string" && versions.has(linked) ? { linked, versions } : undefined;
+}
+
+async function homebrewRackMatches(rack: string, versions: Set<string>): Promise<boolean> {
+	let count = 0;
+	for (const entry of await fs.promises.readdir(rack, { withFileTypes: true })) {
+		if (entry.isSymbolicLink()) return false;
+		if (!entry.isDirectory()) continue;
+		if (!versions.has(entry.name)) return false;
+		count++;
+	}
+	return count === versions.size;
+}
+
+/**
+ * Reclaim earlier Homebrew kegs before a new upgrade. The public cleanup command
+ * works on the entire formula, so every non-linked keg must appear unused.
+ * Homebrew owns eligibility and deletion; uncertainty leaves all kegs intact.
+ * The probes cannot make external brew commands or explicit old-path launches atomic.
+ */
+export async function cleanupUnusedHomebrewKegs(brewPath?: string): Promise<void> {
+	if (process.platform !== "darwin") return;
+	const brew = brewPath ?? $which("brew");
+	if (!brew) return;
+	try {
+		const inventory = await readHomebrewInventory(brew);
+		if (!inventory || inventory.versions.size < 2) return;
+
+		// brew config reports effective non-default env settings after loading
+		// brew.env. It is diagnostic output, not JSON; unknown formats fail closed.
+		const config = await probeHomebrew(brew, "config");
+		if (
+			!config.ok ||
+			!/^HOMEBREW_VERSION: \S+/m.test(config.stdout) ||
+			!/^HOMEBREW_PREFIX: \S+/m.test(config.stdout) ||
+			/^HOMEBREW_NO_INSTALL_CLEANUP:/m.test(config.stdout)
+		) {
+			return;
+		}
+		// Explicit formula exclusions are enforced by brew cleanup itself.
+		const cellar = await probeHomebrew(brew, "--cellar", HOMEBREW_FORMULA);
+		if (!cellar.ok) return;
+		const rack = cellar.stdout.trim();
+		if (!path.isAbsolute(rack) || !(await homebrewRackMatches(rack, inventory.versions))) return;
+		for (const version of inventory.versions) {
+			const image = path.join(rack, version, "bin", APP_NAME);
+			if (!(await Bun.file(image).exists())) return;
+			if (version !== inventory.linked && !(await executableAppearsUnused(image))) return;
+		}
+
+		// A manager operation may have changed the linked keg during the probes.
+		const latest = await readHomebrewInventory(brew);
+		if (!latest || latest.linked !== inventory.linked || latest.versions.size !== inventory.versions.size) return;
+		for (const version of latest.versions) {
+			if (!inventory.versions.has(version)) return;
+		}
+		if (!(await homebrewRackMatches(rack, latest.versions))) return;
+		console.log(chalk.dim("Cleaning unused Homebrew versions..."));
+		const exitCode = await runInstaller([brew, "cleanup", HOMEBREW_FORMULA]);
+		if (exitCode !== 0) logger.debug("Homebrew cleanup did not complete", { exitCode });
+	} catch {
+		// Cleanup is best-effort housekeeping, not an upgrade prerequisite.
+		logger.debug("Homebrew cleanup skipped after a failed probe or command");
+	}
 }
 
 /**
@@ -1708,10 +1829,11 @@ async function updateViaHomebrew(expectedVersion: string, force: boolean): Promi
 	if (updateExitCode !== 0) {
 		throw new Error(`brew update failed with exit code ${updateExitCode}`);
 	}
+	if (!force) await cleanupUnusedHomebrewKegs();
 
 	console.log(chalk.dim("Updating via Homebrew..."));
 	const args = buildHomebrewUpdateArgs(force);
-	const exitCode = await runInstaller(["brew", ...args]);
+	const exitCode = await runInstaller(["brew", ...args], buildHomebrewUpdateEnv());
 	if (exitCode !== 0) {
 		throw new Error(`brew ${args[0]} failed with exit code ${exitCode}`);
 	}
@@ -1747,10 +1869,16 @@ async function updateViaMise(expectedVersion: string, force: boolean): Promise<v
 let updateAttemptSeq = 0;
 
 /**
- * Applies an HDiffPatch single-stream patch to `oldPath`, writing `outPath`;
+ * Applies an HDiffPatch single-stream patch to `oldPath`, writing `outPath`,
+ * refusing a patch whose result is not `expectedSize` bytes before writing any;
  * `applyBinaryPatch` from omp-natives in production.
  */
-export type BinaryPatchApplier = (oldPath: string, patchPath: string, outPath: string) => Promise<number>;
+export type BinaryPatchApplier = (
+	oldPath: string,
+	patchPath: string,
+	outPath: string,
+	expectedSize: number,
+) => Promise<number>;
 
 /** Network and patching seams for installing a {@link BuildAnswer}, plus its progress listener. */
 export interface BuildDownloadOptions {
@@ -1802,7 +1930,7 @@ async function installFromPatch(
 			onProgress: received =>
 				options.onProgress?.({ phase: "downloading", version: build.version, received, total: patch.size }),
 		});
-		await (options.applyPatch ?? applyBinaryPatch)(paths.basePath, paths.patchPath, paths.tempPath);
+		await (options.applyPatch ?? applyBinaryPatch)(paths.basePath, paths.patchPath, paths.tempPath, build.file.size);
 		const result = await fileDigest(paths.tempPath);
 		if (result.size !== build.file.size || result.sha256 !== build.file.sha256) {
 			throw new Error(
@@ -2117,10 +2245,16 @@ function acquireInstallLock(): FileLockHandle {
 /**
  * Print how the offered `version` relates to the running build. Returns false
  * when there is nothing to install: not newer, and neither `--force` nor a
- * channel switch asks for it.
+ * channel switch asks for it. `--force` reinstalls the running version but never
+ * moves to an older one: an update server offering one is either stale or
+ * replaying an old (validly signed) release; only a channel switch downgrades.
  */
 function announceOffer(version: string, request: UpdateRequest): boolean {
 	const comparison = compareVersions(version, VERSION);
+	if (comparison < 0 && request.force && !request.isChannelSwitch) {
+		console.log(chalk.yellow(`Not downgrading to ${version}: the running ${VERSION} is newer`));
+		return false;
+	}
 	if (comparison <= 0 && !request.force && !request.isChannelSwitch) {
 		const icon = currentTheme().symbols.symbol("status.success");
 		console.log(chalk.green(`${icon} Already up to date`));

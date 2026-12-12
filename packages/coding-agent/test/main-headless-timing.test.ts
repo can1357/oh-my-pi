@@ -23,7 +23,7 @@ function spanRecorded(): boolean {
 
 describe("startup timing after a headless runner starts", () => {
 	it("stops recording before print mode runs the prompt", async () => {
-		await using dir = await TempDir.create("@pi-headless-timing-");
+		await using dir = await TempDir.create("pi-headless-timing-");
 		const authStorage = await AuthStorage.create(":memory:");
 		const manager = SessionManager.create(dir.path(), `${dir.path()}/sessions`);
 		let recordedDuringPrompt: boolean | undefined;
@@ -64,7 +64,7 @@ describe("startup timing after a headless runner starts", () => {
 	}, 15_000);
 
 	it("stops recording before the ACP server runs", async () => {
-		await using dir = await TempDir.create("@pi-headless-timing-");
+		await using dir = await TempDir.create("pi-headless-timing-");
 		const authStorage = await AuthStorage.create(":memory:");
 		let recordedWhileServing: boolean | undefined;
 		// The ACP server never returns; the stub stops it with a sentinel once it has observed.

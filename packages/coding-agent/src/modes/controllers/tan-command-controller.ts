@@ -8,6 +8,7 @@ import tanNamePrompt from "../../prompts/system/tan-name.md" with { type: "text"
 import { AgentRegistry, MAIN_AGENT_ID } from "../../registry/agent-registry";
 import * as sdk from "../../sdk";
 import type { AgentSession } from "../../session/agent-session";
+import { writeArtifact } from "../../session/artifacts";
 import { BACKGROUND_TAN_DISPATCH_MESSAGE_TYPE, buildTitleDriftTurns } from "../../session/messages";
 import { isHiddenUserCompanion } from "../../session/queued-messages";
 import { TAN_FORK_BOUNDARY_CUSTOM_TYPE } from "../../session/session-entries";
@@ -96,13 +97,30 @@ async function generateTanName(session: AgentSession, work: string): Promise<str
 	}
 }
 
-function extractAssistantText(message: AssistantMessage | undefined): string {
-	if (!message) return "";
-	return message.content
-		.filter(content => content.type === "text")
-		.map(content => content.text)
-		.join("")
-		.trim();
+/**
+ * Publish a finished tan's report as its `<id>.md` in `dir`, which `agent://<id>` serves as a
+ * subagent's output; `false` when the write failed or the tan was cancelled during it.
+ */
+async function publishTanReport(dir: string, id: string, report: string, signal: AbortSignal): Promise<boolean> {
+	const file = path.join(dir, `${id}.md`);
+	try {
+		// A message output has no sidecar; an orphan `<id>.json` left beside it would
+		// answer `agent://<id>/<field>` with another agent's data.
+		await fs.rm(path.join(dir, `${id}.json`), { force: true });
+		await writeArtifact(file, report);
+		// Cancelled while the report was written: the tan ends aborted and publishes nothing.
+		if (signal.aborted) {
+			await fs.rm(file, { force: true });
+			return false;
+		}
+		return true;
+	} catch (error) {
+		logger.warn("Failed to publish tan report", {
+			path: file,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return false;
+	}
 }
 
 /** How a tan's run ended, by its last reply: stopped by the user, failed at its provider, else completed. */
@@ -204,7 +222,7 @@ export class TanCommandController {
 		const agentRegistry = AgentRegistry.global();
 		const label = `/tan ${previewWork(trimmedWork)}`;
 		const naming = generateTanName(session, trimmedWork);
-		this.ctx.showStatus("Naming background tan…");
+		this.ctx.showStatus("Naming background tan…", { until: naming });
 
 		await this.ctx.sessionManager.ensureOnDisk();
 		await this.ctx.sessionManager.flush();
@@ -221,6 +239,7 @@ export class TanCommandController {
 		let jobId = "";
 		try {
 			const cloneManager = await SessionManager.forkFrom(parentFile, cwd, sessionDir, undefined, {
+				trigger: "tan",
 				copyArtifacts: false,
 				suppressBreadcrumb: true,
 				sessionFile: cloneFile,
@@ -262,6 +281,8 @@ export class TanCommandController {
 							const created = await sdk.createAgentSession({
 								cwd,
 								costGate: session.costGate,
+								backgroundLifecycle: session.backgroundLifecycle,
+								timedPromotion: session.timedPromotion,
 								sessionManager: cloneManager,
 								model,
 								thinkingLevel,
@@ -325,12 +346,15 @@ export class TanCommandController {
 						// its reminders would drag the tan back onto the parent's task.
 						// Replace it with the assignment as the only item, so todo
 						// reminders point at the tan's own work, and persist the edit so
-						// reloads agree.
-						const assignment: TodoPhase[] = [
-							{ name: "Assignment", tasks: [{ content: previewWork(trimmedWork), status: "in_progress" }] },
-						];
-						clone.setTodoPhases(assignment);
-						cloneManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases: assignment });
+						// reloads agree. Without the `todo` tool (e.g. `todo.enabled: false`)
+						// the tan could never close that item, so only drop the inherited list.
+						const phases: TodoPhase[] = clone.getEnabledToolNames().includes("todo")
+							? [{ name: "Assignment", tasks: [{ content: previewWork(trimmedWork), status: "in_progress" }] }]
+							: [];
+						if (phases.length > 0 || clone.getTodoPhases().length > 0) {
+							clone.setTodoPhases(phases);
+							cloneManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, { phases });
+						}
 						const injectContextSwitch = () => {
 							const fork = clone;
 							if (!fork) return;
@@ -435,9 +459,14 @@ export class TanCommandController {
 							await clone.waitForIdle();
 							// Descendant work (jobs, child agents) keeps the run open; the tan answers once it ends.
 							if (clone.isRunActive) await untilAborted(signal, clone.waitForRunEnd());
-							const last = clone.getLastAssistantMessage();
-							ended = tanRunEnd(last);
-							return extractAssistantText(last) || "(no output)";
+							ended = tanRunEnd(clone.getLastAssistantMessage());
+							// Its final report turn, picked as a message-result subagent's result is.
+							const report = observed.report()?.trim();
+							const agentOutputPublished =
+								ended === "completed" && !signal.aborted && report
+									? await publishTanReport(sessionDir, cloneId, report, signal)
+									: false;
+							return { text: report || "(no output)", agentOutputPublished };
 						} finally {
 							unsubscribeCompaction();
 							signal.removeEventListener("abort", abortClone);
@@ -479,9 +508,9 @@ export class TanCommandController {
 			display: true,
 			excludeFromContext: true,
 			attribution: "agent",
-			details: { jobId, work: trimmedWork, sessionFile: cloneFile },
+			details: { jobId, agentId: cloneId, work: trimmedWork, sessionFile: cloneFile },
 		});
-		this.ctx.showStatus(`Dispatched background tan ${jobId}`);
+		this.ctx.showStatus(`Dispatched background tan ${cloneId}`);
 		return true;
 	}
 }

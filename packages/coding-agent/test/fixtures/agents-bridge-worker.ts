@@ -13,6 +13,7 @@ import { ModelRegistry } from "../../src/config/model-registry";
 import { executeSend } from "../../src/irc/messaging";
 import { Settings } from "../../src/config/settings";
 import type { EffectiveExtensionRoots } from "../../src/capability/types";
+import { IrcBus } from "../../src/irc/bus";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
@@ -92,6 +93,10 @@ export interface AgentsProbe {
 	send(senderId: string, to: string, message: string): Promise<string>;
 	/** Register a wake-turn relay on the session of `id` that never settles, so its `waitForIrcReplies` stays pending. */
 	holdIrcReply(id: string): Promise<void>;
+	/** Attach a bus receiver for `id` here that records message bodies, refusing `"refuse"`. */
+	receive(id: string): Promise<void>;
+	/** Bodies the receiver of `id` took. */
+	received(id: string): Promise<string[]>;
 }
 
 /** Test-only boot globals of the probe service. */
@@ -157,8 +162,19 @@ function local(id: string): AgentSession {
 	return session;
 }
 
+const receivedBodies = new Map<string, string[]>();
+
 const probe: AgentsProbe = {
 	threadId: async () => threadName,
+	receive: async id => {
+		const bodies: string[] = [];
+		receivedBodies.set(id, bodies);
+		IrcBus.global().attachReceiver(id, message => {
+			if (message.body === "refuse") throw new Error("refused in worker");
+			bodies.push(message.body);
+		});
+	},
+	received: async id => receivedBodies.get(id) ?? [],
 	open: async (id, options) => {
 		const session = await makeSession(id, options.gated === true, options);
 		const registry = AgentRegistry.global();

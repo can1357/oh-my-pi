@@ -1,16 +1,18 @@
-import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
 import type { Args } from "./args";
 
 export interface InitialMessageInput {
 	parsed: Args;
 	fileText?: string;
 	fileImages?: ImageContent[];
+	fileAudios?: AudioContent[];
 	stdinContent?: string;
 }
 
 export interface InitialMessageResult {
 	initialMessage?: string;
 	initialImages?: ImageContent[];
+	initialAudios?: AudioContent[];
 	/** Offset where the first positional message begins; preceding text is attachment or stdin data. */
 	commandStart?: number;
 }
@@ -20,12 +22,15 @@ export function buildInitialMessage({
 	parsed,
 	fileText,
 	fileImages,
+	fileAudios,
 	stdinContent,
 }: InitialMessageInput): InitialMessageResult {
-	const hasInitialContext = stdinContent !== undefined || fileText !== undefined || (fileImages?.length ?? 0) > 0;
+	const hasMedia = (fileImages?.length ?? 0) > 0 || (fileAudios?.length ?? 0) > 0;
+	const hasInitialContext = stdinContent !== undefined || fileText !== undefined || hasMedia;
 	if (!hasInitialContext) {
 		return {
 			initialImages: undefined,
+			initialAudios: undefined,
 		};
 	}
 
@@ -46,7 +51,7 @@ export function buildInitialMessage({
 				: stdinContent
 			: body.length > 0
 				? body
-				: fileImages && fileImages.length > 0
+				: hasMedia
 					? ""
 					: undefined;
 
@@ -54,5 +59,6 @@ export function buildInitialMessage({
 		initialMessage,
 		commandStart: (initialMessage?.length ?? 0) - (commandText?.length ?? 0),
 		initialImages: fileImages && fileImages.length > 0 ? fileImages : undefined,
+		initialAudios: fileAudios && fileAudios.length > 0 ? fileAudios : undefined,
 	};
 }

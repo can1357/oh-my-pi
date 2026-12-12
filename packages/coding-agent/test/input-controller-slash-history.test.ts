@@ -2,12 +2,17 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
+import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { cfgBareExitOnEmptySession, cfgBareSlashCommands } from "@oh-my-pi/pi-coding-agent/modes/settings";
 import {
 	queueShorthandMarks,
 	splitQueuedMessages,
 } from "@oh-my-pi/pi-coding-agent/modes/view-model/prompt/queue-input";
-import { createInputContext, pngImage, submitDraft } from "./helpers/tcodingagen16";
+import {
+	buildTuiBuiltinSlashCommands,
+	executeInlineBuiltinSlashCommand,
+} from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
+import { createInputContext, gate, pngImage, submitDraft } from "./helpers/tcodingagen16";
 
 const HISTORY: AgentMessage[] = [{ role: "user", content: "hi", timestamp: 0 }];
 const ID_RUNNER = { getCommand: (name: string) => (name === "id" ? { name } : undefined), hasHandlers: () => false };
@@ -30,8 +35,118 @@ function makeCtx(isStreaming = false, messages: AgentMessage[] = [], session: ob
 	t.ctx.handleQueueCommand = message => controller.handleQueueCommand(message);
 	const submit = (text: string) => submitDraft(t.editor, text);
 	const texts = () => onInput.mock.calls.map(call => call[0].text);
-	return { ...t, onInput, sessionManager, submit, texts };
+	return { ...t, controller, onInput, sessionManager, submit, texts };
 }
+
+function inlinePicker(t: { ctx: InteractiveModeContext; controller: InputController }) {
+	let dispatch: Promise<void> | undefined;
+	const commands = buildTuiBuiltinSlashCommands({ ctx: t.ctx }, (name, argument) => {
+		dispatch = t.controller.runInlineBuiltin(name, argument);
+	});
+	return {
+		command: (name: string) => commands.find(cmd => cmd.name === name),
+		dispatched: () => dispatch,
+	};
+}
+
+describe("inline builtin actions", () => {
+	it("opens bare debug without taking images, trailing arguments or edits made while the menu opens", async () => {
+		const t = makeCtx();
+		const menu = gate();
+		t.ctx.showDebugSelector = vi.fn(() => menu.hold());
+		const image = pngImage();
+		t.editor.setRichText(["inspect ", { type: "image", n: 1 }, " trace"], [image], ["local://draft.png"]);
+		const picker = inlinePicker(t);
+		expect(picker.command("tan")!.runInline).toBeUndefined();
+		expect(picker.command("new")!.runInline).toBeUndefined();
+		picker.command("debug")!.runInline!();
+		await menu.entered;
+		t.editor.insertText(" later");
+		menu.release();
+		await picker.dispatched();
+
+		expect(t.editor.expandedText()).toBe('inspect <IMG id="1" path="local://draft.png"/> trace later');
+		expect(t.editor.pendingImages).toEqual([image]);
+		expect(t.editor.pendingImageLinks).toEqual(["local://draft.png"]);
+		expect(t.session.prompt).not.toHaveBeenCalled();
+		expect(t.onInput).not.toHaveBeenCalled();
+	});
+
+	it("runs the selected advisor report without interpreting or clearing other draft text", async () => {
+		const t = makeCtx();
+		const report = gate();
+		t.ctx.handleAdvisorStatusCommand = () => report.hold();
+		t.editor.setText("unrelated /session delete");
+		const picker = inlinePicker(t);
+		const complete = picker.command("advisor")!.getInlineArgumentCompletions!;
+		expect(complete("")?.map(row => row.value)).toEqual(["on", "off", "status", "dump", "configure"]);
+		const [status] = complete("sta")!;
+		expect(picker.dispatched()).toBeUndefined();
+		expect(status!.inlineAction!.accept).toBe("pick");
+		status!.inlineAction!.run();
+		await report.entered;
+		t.editor.insertText(" later");
+		report.release();
+		await picker.dispatched();
+
+		expect(t.editor.text()).toBe("unrelated /session delete later");
+		expect(t.onInput).not.toHaveBeenCalled();
+		expect(t.session.prompt).not.toHaveBeenCalled();
+	});
+
+	it.each([
+		["session", "delete"],
+		["jobs", "kill all"],
+		["usage", "reset"],
+		["todo", "rm"],
+		["debug", "clear-cache"],
+		["sampling", "temperature 0"],
+		["advisor", "dump raw"],
+		["advisor", "sta"],
+		["advisor status", ""],
+	])("neither offers nor dispatches unreviewed /%s %s", async (name, argument) => {
+		const t = makeCtx();
+		const choices = inlinePicker(t).command(name)?.getInlineArgumentCompletions?.("");
+		expect(choices?.some(row => row.value === argument) ?? false).toBe(false);
+		expect(await executeInlineBuiltinSlashCommand(name, argument, t.ctx, "main")).toBe(false);
+		expect(t.ctx.showError).not.toHaveBeenCalled();
+	});
+
+	it("rechecks a picked effort level against the live session, then accepts a supported one", async () => {
+		let levels = ["low", "high"];
+		const setThinkingLevel = vi.fn();
+		const t = makeCtx(false, [], {
+			model: { reasoning: true },
+			getAvailableEffortSelectors: () => levels,
+			configuredThinkingLevel: () => undefined,
+			setThinkingLevel,
+		});
+		const picker = inlinePicker(t);
+		const complete = picker.command("effort")!.getInlineArgumentCompletions!;
+		const [high] = complete("hi")!;
+		levels = ["low"];
+		high!.inlineAction!.run();
+		await picker.dispatched();
+		expect(setThinkingLevel).not.toHaveBeenCalled();
+		expect(t.ctx.showError).not.toHaveBeenCalled();
+		expect(complete("hi")).toBeNull();
+
+		complete("")![0]!.inlineAction!.run();
+		await picker.dispatched();
+		expect(setThinkingLevel).toHaveBeenCalledWith("low");
+	});
+
+	it("reports a failed inline command without restoring its text over the draft", async () => {
+		const t = makeCtx();
+		t.ctx.handleSessionCommand = async () => {
+			throw new Error("session unavailable");
+		};
+		t.editor.setText("unfinished");
+		await t.controller.runInlineBuiltin("session");
+		expect(t.ctx.showError).toHaveBeenCalledWith("session unavailable");
+		expect(t.editor.text()).toBe("unfinished");
+	});
+});
 
 describe("input controller — slash command history (#3148)", () => {
 	it("records handled commands without a per-handler history call, but never a secret-bearing /mcp add", async () => {
@@ -82,19 +197,17 @@ describe("input controller — slash command history (#3148)", () => {
 	});
 
 	it.each([
-		["/queue inspect the final result", ["inspect the final result"], "Queued message for when the agent yields"],
+		["/queue inspect the final result", ["inspect the final result"]],
 		[
 			"=>\n1. inspect types\n2. run focused tests\n3. summarize failures",
 			["inspect types", "run focused tests", "summarize failures"],
-			"Queued 3 messages for when the agent yields",
 		],
-	])("routes %p through the yield-only follow-up queue while streaming", async (input, queued, status) => {
+	])("routes %p through the yield-only follow-up queue while streaming", async (input, queued) => {
 		const t = makeCtx(true);
 		t.editor.setText(input);
 		await t.submit(input);
 		expect(t.session.followUp.mock.calls.map(call => call[0])).toEqual(queued);
 		expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain(input);
-		expect(t.ctx.showStatus).toHaveBeenCalledWith(status);
 	});
 });
 
@@ -192,7 +305,10 @@ describe("input controller — bare slash commands opt-in", () => {
 			await t.submit("hotkeys");
 			expect(t.ctx.handleHotkeysCommand).not.toHaveBeenCalled();
 			expect(t.editor.text()).toBe("hotkeys");
-			expect(t.ctx.showStatus).toHaveBeenCalledWith(expect.stringContaining("Enter again to run /hotkeys"));
+			expect(t.ctx.showStatus).toHaveBeenCalledWith(
+				expect.stringContaining("Enter again to run /hotkeys"),
+				expect.anything(),
+			);
 
 			await t.submit(t.editor.text());
 			expect(t.ctx.handleHotkeysCommand).toHaveBeenCalledTimes(1);
@@ -221,7 +337,9 @@ describe("input controller — bare slash commands opt-in", () => {
 			await t.submit("exit");
 			expect(t.ctx.handleHotkeysCommand).not.toHaveBeenCalled();
 			expect(t.ctx.shutdown).not.toHaveBeenCalled();
-			expect(t.ctx.showStatus).toHaveBeenLastCalledWith(expect.stringContaining("Enter again to run /exit"));
+			expect(t.editor.text()).toBe("exit");
+			await t.submit(t.editor.text());
+			expect(t.ctx.shutdown).toHaveBeenCalledTimes(1);
 		});
 
 		it("requires a fresh confirmation after switching sessions", async () => {
