@@ -2199,7 +2199,7 @@ export async function runRootCommand(
 		if (typeof parsedArgs.resume === "string" && parsedArgs.cwd && sessionManager && !parsedArgs.noSession) {
 			// An explicit --cwd keeps startup on that path. The open may still have chosen another: a header directory
 			// that became enterable or a session another process moved since the check, a `--restore` in place, or
-			// another spelling of --cwd itself (bind mount, letter case) whose parents and project discovery differ.
+			// another path to --cwd itself (a bind mount) whose parents and project discovery differ.
 			const openedCwd = sessionManager.getCwd();
 			if (normalizePathForComparison(openedCwd) !== normalizePathForComparison(cwd)) {
 				sessionManager.setCwdWithoutRelocation(cwd);
