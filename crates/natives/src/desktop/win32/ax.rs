@@ -16,12 +16,9 @@ use uiautomation::{
 };
 use windows_sys::Win32::{
 	Foundation::{HWND, POINT},
-	UI::{
-		Input::KeyboardAndMouse::IsWindowEnabled,
-		WindowsAndMessaging::{
-			GA_PARENT, GetAncestor, GetDesktopWindow, IsWindow, SPI_GETWHEELSCROLLCHARS,
-			SPI_GETWHEELSCROLLLINES, SystemParametersInfoW, WindowFromPoint,
-		},
+	UI::WindowsAndMessaging::{
+		GA_PARENT, GetAncestor, GetDesktopWindow, IsWindow, SPI_GETWHEELSCROLLCHARS,
+		SPI_GETWHEELSCROLLLINES, SystemParametersInfoW, WindowFromPoint,
 	},
 };
 
@@ -1245,13 +1242,7 @@ impl LegacyPress {
 		if !legacy_window(root) {
 			return Err(refusal);
 		}
-		// SAFETY: IsWindowEnabled only queries the handle.
-		if unsafe { IsWindowEnabled(root) } == 0 {
-			return Err(DesktopError::input_failed(format!(
-				"window {} is disabled (behind a dialog, for instance); nothing was pressed",
-				root.expose_provenance()
-			)));
-		}
+		window::ensure_root_enabled(root, "pressed")?;
 		control::check()?;
 		control::dispatching()?;
 		self.action.do_default_action().map_err(ax_error)?;

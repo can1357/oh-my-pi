@@ -98,21 +98,6 @@ fn combo_verdict(expected: &str, actual: &str, secure: bool) -> CoreResult<()> {
 	})
 }
 
-/// Refuses a control whose top-level window is disabled: a modal dialog, for
-/// one, disables its owner, not the controls in it, which still read enabled.
-#[cfg(target_os = "windows")]
-fn ensure_window_enabled(hwnd: windows_sys::Win32::Foundation::HWND) -> CoreResult<()> {
-	let root = super::window::root(hwnd);
-	// SAFETY: IsWindowEnabled only queries the handle.
-	if unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(root) } != 0 {
-		return Ok(());
-	}
-	Err(super::super::error::DesktopError::input_failed(format!(
-		"window {} is disabled (behind a dialog, for instance); nothing was written",
-		root.expose_provenance()
-	)))
-}
-
 #[cfg(target_os = "windows")]
 fn combo_failure(writing: bool) -> super::super::error::DesktopError {
 	super::super::error::DesktopError::ax_failed(if writing {
@@ -309,7 +294,7 @@ pub(super) fn set_combo(
 	// SAFETY: GetDlgCtrlID reads the native control's identifier.
 	let id = unsafe { GetDlgCtrlID(hwnd) } as u32 & 0xffff;
 	// After the reads, whose handlers run app code, and before any write.
-	ensure_window_enabled(hwnd)?;
+	super::window::ensure_root_enabled(hwnd, "written")?;
 	match plan(enabled, style, candidate_index) {
 		ComboPlan::Refuse => Err(failed()),
 		ComboPlan::NoItem => Err(DesktopError::ax_failed(
@@ -490,7 +475,7 @@ pub(super) fn set_edit(
 		return Err(unsent("the multi-line text field has no control parent to notify"));
 	}
 	// After the reads, whose handlers run app code.
-	ensure_window_enabled(hwnd)?;
+	super::window::ensure_root_enabled(hwnd, "written")?;
 	control::check()?;
 	if send(hwnd, WM_SETTEXT, 0, wide.as_ptr() as isize, true)? == 0 {
 		return Err(DesktopError::ax_failed(
