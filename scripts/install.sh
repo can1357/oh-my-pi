@@ -684,13 +684,60 @@ assert_safe_state_root() {
     fi
 }
 
+# Lexically normalize an absolute path (resolve `.` and `..` textually, like
+# the CLI's path.join): never touches the filesystem, so symlinked components
+# are NOT followed. The purge must delete the same tree the CLI computes;
+# physical resolution (realpath, cd + pwd -P) would follow a symlinked `link`
+# in `~/link/../state` outside home before `..` applies, deleting the wrong
+# tree while the live state survives.
+lexical_normpath() {
+    norm_out=""
+    old_ifs="$IFS"
+    IFS=/
+    set -f
+    for norm_part in $1; do
+        case "$norm_part" in
+        "" | ".") ;;
+        "..") norm_out="${norm_out%/*}" ;;
+        *) norm_out="$norm_out/$norm_part" ;;
+        esac
+    done
+    set +f
+    IFS="$old_ifs"
+    [ -z "$norm_out" ] && norm_out="/"
+    printf "%s" "$norm_out"
+}
+
 # Delete omp's state directories with --purge, or when an interactive user
 # confirms; otherwise keep them and say how to delete them. They are the config
-# root ($HOME/$PI_CONFIG_DIR, default ~/.omp) and any $XDG_*_HOME/omp that
-# `omp config init-xdg` moved state to.
+# root (absolute PI_CONFIG_DIR used as-is, ~user/... as a sibling of $HOME,
+# otherwise $HOME/$PI_CONFIG_DIR, default ~/.omp) and any $XDG_*_HOME/omp that `omp config init-xdg` moved
+# state to.
 remove_state() {
     set --
-    state_root="$HOME/${PI_CONFIG_DIR:-.omp}"
+    case "${PI_CONFIG_DIR:-.omp}" in
+        /*) state_root="$PI_CONFIG_DIR" ;;
+        # NOTE: the leading ~ in these patterns is quoted. An unquoted ~
+        # would tilde-expand to $HOME inside case patterns and ${} strips,
+        # silently misrouting ~/... values (bash performs tilde expansion on
+        # both). Quoting the ~ (but not the ? glob) keeps it literal.
+        # A lone ~ is the home directory itself (CLI expandTilde rule):
+        # resolve it so the guard below refuses the true root instead of
+        # deleting a $HOME/~ directory the install does not use.
+        "~") state_root="$HOME" ;;
+        # A `~\...` prefix names a path under home with a literal backslash
+        # (CLI expandTilde rule): concatenate home with the text after `~`,
+        # before the relative-path fallback would join it as `$HOME/~\...`.
+        "~"\\*) state_root="$HOME${PI_CONFIG_DIR#"~"}" ;;
+        "~"/*) state_root="$HOME/${PI_CONFIG_DIR#"~/"}" ;;
+        # ~user/... is a sibling of $HOME, mirroring the CLI's expandTilde rule.
+        "~"*/*) state_root="$(dirname "$HOME")/${PI_CONFIG_DIR#?}" ;;
+        *) state_root="$HOME/${PI_CONFIG_DIR:-.omp}" ;;
+    esac
+    # Lexical normalization (never follows symlinks): `~/link/../state` must
+    # resolve to `$HOME/state` exactly as the CLI's path.join computes it,
+    # before the existence check, the guard, and the removal below.
+    state_root="$(lexical_normpath "$state_root")"
     if [ -d "$state_root" ]; then
         assert_safe_state_root "$state_root"
         set -- "$state_root"

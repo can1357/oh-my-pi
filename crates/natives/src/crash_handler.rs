@@ -643,8 +643,55 @@ fn default_agent_dir(home: &Path, config_dir_override: Option<&OsStr>) -> PathBu
 }
 
 fn config_root_dir(home: &Path, config_dir: &OsStr) -> PathBuf {
+	let path = Path::new(config_dir);
+	// Qualified absolute override (JS `isFullyQualifiedPath` gate: POSIX
+	// absolute, or drive-qualified/UNC on Windows): used as-is.
+	if is_qualified_root(path) {
+		return normalize_absolute(path);
+	}
+	// `~` and `~/...`: current user's home (JS `expandTilde`). The component
+	// strip below cannot see a `~\...` prefix (single component on POSIX),
+	// so handle the backslash form explicitly first. JS concatenates
+	// (`home + rest`, no separator inserted, no normalization), so replicate
+	// it byte-for-byte with an OsString append: `home.join()` would insert a
+	// separator (`$HOME/\state` on POSIX) and disagree with JS (`$HOME\state`).
+	if let Some(rest) = config_dir.to_str().filter(|s| s.starts_with("~\\")) {
+		let mut base = home.as_os_str().to_os_string();
+		base.push(&rest[1..]);
+		return normalize_absolute(&PathBuf::from(base));
+	}
+	if let Ok(rest) = path.strip_prefix("~") {
+		return normalize_absolute(&home.join(rest));
+	}
+	// `~user/...`: sibling of home (JS `expandTilde` rule).
+	if let Some(sibling) = tilde_user_dir(home, config_dir) {
+		return normalize_absolute(&sibling);
+	}
+	// Everything else (bare names, `~name` literals, drive-relative Windows
+	// paths): resolve against home, exactly as before.
 	let mut base = PathBuf::from(home);
-	for component in Path::new(config_dir).components() {
+	push_normalized(&mut base, path);
+	base
+}
+
+/// Mirrors the JS `isFullyQualifiedPath` gate: a leading prefix alone is not
+/// enough — a drive-relative `C:foo` carries `Prefix(Disk)` but no root, and
+/// JS home-joins it. Require the root too so both sides agree.
+fn is_qualified_root(path: &Path) -> bool {
+	#[cfg(windows)]
+	{
+		matches!(path.components().next(), Some(std::path::Component::Prefix(_))) && path.has_root()
+	}
+	#[cfg(not(windows))]
+	{
+		path.is_absolute()
+	}
+}
+
+/// Push components with home-relative semantics, skipping roots and
+/// prefixes and resolving `.`/`..` lexically.
+fn push_normalized(base: &mut PathBuf, path: &Path) {
+	for component in path.components() {
 		match component {
 			std::path::Component::Prefix(_) | std::path::Component::RootDir => {},
 			std::path::Component::CurDir => {},
@@ -654,7 +701,46 @@ fn config_root_dir(home: &Path, config_dir: &OsStr) -> PathBuf {
 			std::path::Component::Normal(part) => base.push(part),
 		}
 	}
+}
+
+/// Rebuild an absolute path component-wise so `..` resolves lexically.
+fn normalize_absolute(path: &Path) -> PathBuf {
+	let mut base = PathBuf::new();
+	for component in path.components() {
+		match component {
+			std::path::Component::Prefix(prefix) => base.push(prefix.as_os_str()),
+			std::path::Component::RootDir => base.push(std::path::MAIN_SEPARATOR_STR),
+			std::path::Component::CurDir => {},
+			std::path::Component::ParentDir => {
+				base.pop();
+			},
+			std::path::Component::Normal(part) => base.push(part),
+		}
+	}
 	base
+}
+
+/// `~user/...` resolves under a sibling of home, mirroring JS `expandTilde`.
+fn tilde_user_dir(home: &Path, config_dir: &OsStr) -> Option<PathBuf> {
+	let after_tilde = config_dir.to_str()?.strip_prefix('~')?;
+	let (user, rest) = after_tilde.split_once('/')?;
+	if user.is_empty() {
+		return None;
+	}
+	let mut base = home
+		.parent()
+		.map(PathBuf::from)
+		.unwrap_or_else(|| PathBuf::from("/"));
+	base.push(user);
+	// On Windows a leading `\` is a rooted separator (`push` would reset to
+	// the drive root), so strip it for parity with JS `path.join`. On POSIX
+	// `\` is a literal filename character that JS keeps, so keep it here too.
+	#[cfg(windows)]
+	let rest = rest.trim_start_matches(['/', '\\']);
+	#[cfg(not(windows))]
+	let rest = rest.trim_start_matches('/');
+	base.push(rest);
+	Some(base)
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -796,18 +882,28 @@ mod tests {
 		assert_eq!(dir, PathBuf::from("/tmp/pi-natives-test-home/.omp-dev/logs"));
 	}
 
+	#[cfg(not(windows))]
 	#[test]
-	fn resolve_logs_dir_reroots_absolute_pi_config_dir_under_home() {
-		// JS resolves the config root via `path.join(os.homedir(),
-		// getConfigDirName())`, which never honors an absolute PI_CONFIG_DIR — it
-		// is always re-rooted under `$HOME` (and `..` components are normalized
-		// away).
+	fn resolve_logs_dir_honors_absolute_pi_config_dir() {
+		// Mirrors the JS `getBaseConfigRoot`: a qualified absolute PI_CONFIG_DIR
+		// is used as-is. POSIX-only: on Windows a rooted-but-not-qualified
+		// path is deliberately home-joined (see the Windows case below).
 		let dir = resolve_logs_dir(
 			Path::new("/tmp/pi-natives-test-home"),
 			Some(OsStr::new("/var/tmp/pi-natives-state")),
 			None,
 		);
-		assert_eq!(dir, PathBuf::from("/tmp/pi-natives-test-home/var/tmp/pi-natives-state/logs"));
+		assert_eq!(dir, PathBuf::from("/var/tmp/pi-natives-state/logs"));
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn resolve_logs_dir_honors_drive_qualified_pi_config_dir() {
+		// Windows counterpart: only drive-qualified absolutes (and UNC)
+		// pass the `is_qualified_root` gate, so the fixture needs a drive.
+		let dir =
+			resolve_logs_dir(Path::new(r"C:\Users\tester"), Some(OsStr::new(r"D:\omp-state")), None);
+		assert_eq!(dir, PathBuf::from(r"D:\omp-state\logs"));
 	}
 
 	#[test]
@@ -818,6 +914,83 @@ mod tests {
 			None,
 		);
 		assert_eq!(dir, PathBuf::from("/tmp/pi-natives-test-home/.omp-dev/logs"));
+	}
+
+	#[test]
+	fn resolve_logs_dir_expands_tilde_pi_config_dir() {
+		let dir = resolve_logs_dir(
+			Path::new("/tmp/pi-natives-test-home"),
+			Some(OsStr::new("~/state")),
+			None,
+		);
+		assert_eq!(dir, PathBuf::from("/tmp/pi-natives-test-home/state/logs"));
+	}
+
+	#[test]
+	fn resolve_logs_dir_expands_tilde_user_pi_config_dir() {
+		let dir = resolve_logs_dir(
+			Path::new("/tmp/pi-natives-test-home"),
+			Some(OsStr::new("~other/state")),
+			None,
+		);
+		assert_eq!(dir, PathBuf::from("/tmp/other/state/logs"));
+	}
+
+	#[test]
+	fn resolve_logs_dir_expands_tilde_backslash_like_js() {
+		// JS `expandTilde` concatenates (`home + rest`, no separator, no
+		// normalization), so Rust must too: `$HOME\state`, not
+		// `$HOME/state` and not `$HOME/\state` (what `join` would give).
+		let dir = resolve_logs_dir(
+			Path::new("/tmp/pi-natives-test-home"),
+			Some(OsStr::new("~\\state")),
+			None,
+		);
+		assert_eq!(dir, PathBuf::from("/tmp/pi-natives-test-home\\state/logs"));
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn resolve_logs_dir_strips_backslash_root_after_tilde_user_on_windows() {
+		// JS `path.join(sibling, '\\state')` strips the rooted separator;
+		// Rust `push` must too, or the path resets to the drive root.
+		let dir =
+			resolve_logs_dir(Path::new(r"C:\Users\alice"), Some(OsStr::new(r"~bob/\state")), None);
+		assert_eq!(dir, PathBuf::from(r"C:\Users\bob\state\logs"));
+	}
+
+	#[test]
+	fn resolve_logs_dir_normalizes_dotdot_after_tilde_expansion() {
+		// JS `path.join` normalizes lexically: `~/link/../state` is
+		// `$HOME/state`, never `$HOME/link/../state` (which would follow a
+		// symlinked `link` outside home at write time).
+		let dir = resolve_logs_dir(
+			Path::new("/tmp/pi-natives-test-home"),
+			Some(OsStr::new("~/link/../state")),
+			None,
+		);
+		assert_eq!(dir, PathBuf::from("/tmp/pi-natives-test-home/state/logs"));
+	}
+
+	#[test]
+	fn resolve_logs_dir_normalizes_dotdot_after_tilde_user_expansion() {
+		let dir = resolve_logs_dir(
+			Path::new("/tmp/pi-natives-test-home"),
+			Some(OsStr::new("~other/link/../state")),
+			None,
+		);
+		assert_eq!(dir, PathBuf::from("/tmp/other/state/logs"));
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn is_qualified_root_rejects_drive_relative_paths() {
+		// Mirrors the JS `isFullyQualifiedPath` gate: only drive-qualified
+		// absolutes and UNC paths pass; `C:foo` home-joins on both sides.
+		assert!(is_qualified_root(Path::new(r"C:\omp")));
+		assert!(is_qualified_root(Path::new(r"\\server\share\omp")));
+		assert!(!is_qualified_root(Path::new(r"C:foo")));
+		assert!(!is_qualified_root(Path::new(r"\omp")));
 	}
 
 	#[cfg(any(target_os = "linux", target_os = "macos"))]
