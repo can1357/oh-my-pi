@@ -69,6 +69,12 @@ const CYBER_POLICY_FAILURE: MockResponse = {
 const MODEL_DENIAL =
 	"Codex error event: The 'gpt-5.6-sol' model is not supported when using Codex with a ChatGPT account. (code=model_not_found)";
 
+const CONTENT_FILTER_ERROR = "Provider finish_reason: content_filter";
+const CONTENT_FILTER_FAILURE: MockResponse = {
+	stopReason: "error",
+	errorMessage: CONTENT_FILTER_ERROR,
+};
+
 /** Retry knobs shared by the delay-cap cases. */
 const CAP = { "retry.baseDelayMs": 5, "retry.maxDelayMs": 100 };
 const WAIT_FOR_RESET = { ...CAP, "retry.maxRetries": 2, "retry.modelFallback": false, "retry.waitForUsageReset": true };
@@ -1167,6 +1173,76 @@ describe("AgentSession retry delay cap", () => {
 			type: "text",
 			text: "recovered on cyber-approved account",
 		});
+	});
+
+	it("uses the configured model fallback when all Codex accounts deny after the retry budget is spent", async () => {
+		authStorage.keys.setRuntime("openai", "openai-fallback-key");
+		await authStorage.credentials.set("openai-codex", apiKeys(["A", "B", "C", "D"].map(id => `codex-key-${id}`)));
+		const keys: string[] = [];
+		const { session, requested } = await run({
+			model: CODEX,
+			pool: "cyber-policy-all-accounts-denied",
+			simple: true,
+			settings: {
+				"retry.maxRetries": 0,
+				"retry.modelFallback": true,
+				"retry.refusalFallbackRevertPolicy": "after-success",
+				"retry.fallbackChains": { default: [GPT55] },
+			},
+			replies: ({ model, options }) => {
+				if (sel(model) !== CODEX) return { content: ["Recovered after all Codex accounts denied"] };
+				keys.push(keyOf(options));
+				return CYBER_POLICY_FAILURE;
+			},
+		});
+
+		expect([...keys].sort()).toEqual(["codex-key-A", "codex-key-B", "codex-key-C", "codex-key-D"]);
+		expect(requested).toEqual([CODEX, CODEX, CODEX, CODEX, GPT55]);
+		expect(lastAssistant(session)).toMatchObject({
+			stopReason: "stop",
+			content: [{ type: "text", text: "Recovered after all Codex accounts denied" }],
+		});
+	});
+
+	it.each(["default", "after-success"] as const)(
+		"consults the zero-budget fallback for normalized non-account content filters under %s",
+		async policy => {
+			authStorage.keys.setRuntime("openai", "openai-fallback-key");
+			const { session, requested } = await run({
+				settings: {
+					"retry.maxRetries": 0,
+					"retry.modelFallback": true,
+					"retry.refusalFallbackRevertPolicy": policy,
+					"retry.fallbackChains": { default: [GPT55] },
+				},
+				replies: ({ model }) =>
+					sel(model) === SONNET
+						? CONTENT_FILTER_FAILURE
+						: { content: ["fallback response"], stopReason: "stop" },
+			});
+
+			expect(requested).toEqual([SONNET, GPT55]);
+			expect(lastAssistant(session).stopReason).toBe("stop");
+			expect(sel(session.model!)).toBe(policy === "after-success" ? SONNET : GPT55);
+		},
+	);
+
+	it("surfaces the repeated zero-budget content-filter failure without cycling request-scoped fallbacks", async () => {
+		authStorage.keys.setRuntime("openai", "openai-fallback-key");
+		const { session, requested } = await run({
+			settings: {
+				"retry.maxRetries": 0,
+				"retry.modelFallback": true,
+				"retry.refusalFallbackRevertPolicy": "after-success",
+				"retry.fallbackChains": { default: [GPT55, SONNET] },
+			},
+			replies: () => CONTENT_FILTER_FAILURE,
+		});
+
+		expect(requested).toEqual([SONNET, GPT55]);
+		expect(lastAssistant(session).stopReason).toBe("error");
+		expect(lastAssistant(session).errorMessage).toContain(CONTENT_FILTER_ERROR);
+		expect(session.isRetrying).toBe(false);
 	});
 
 	it.each([false, true])(

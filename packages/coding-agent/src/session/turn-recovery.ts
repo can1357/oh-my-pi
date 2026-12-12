@@ -37,7 +37,11 @@ import {
 import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
-import { formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
+import {
+	formatModelStringWithRouting,
+	modelsHaveSameRequestTarget,
+	resolveModelOverride,
+} from "../config/model-resolver";
 
 import type { Settings } from "../config/settings";
 import type { RetryErrorUpdate } from "../extensibility/shared-events";
@@ -49,7 +53,9 @@ import unexpectedStopRetryTemplate from "../prompts/system/unexpected-stop-retry
 import {
 	AUTO_THINKING,
 	clampThinkingLevelToCeiling,
+	concreteThinkingLevel,
 	modelSupportsEffortCeiling,
+	resolveProvisionalAutoLevel,
 	resolveThinkingLevelForModel,
 } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
@@ -106,10 +112,13 @@ import {
 	cfgRetry,
 	cfgRetryEnabled,
 	cfgRetryModelFallback,
+	cfgRetryRefusalFallbackRevertPolicy,
 	cfgRetryUsageAwareFallback,
 	cfgRetryUsageReservePct,
 	cfgRetryUsageReservePolicy,
 } from "./settings";
+import { combineSignals } from "@oh-my-pi/pi-utils/ptree";
+import { canReplayRemoteCompactionFrom } from "@oh-my-pi/pi-agent-core/compaction";
 
 const UNEXPECTED_STOP_MAX_RETRIES = 3;
 // Gateway-routed judges can take ~12s (observed: bifrost judge YES at 12.2s
@@ -339,6 +348,8 @@ export interface TurnRecoveryHost {
 	 * the judge path need not provide it.
 	 */
 	unexpectedStopAbortSignal?(): AbortSignal;
+	/** Conversation generation; preserved by whole-session forks. */
+	sessionGeneration(): number;
 	sessionId(): string;
 	emitSessionEvent(event: AgentSessionEvent, options?: { detachExtensions?: boolean }): Promise<void>;
 	scheduleAgentContinue(
@@ -356,6 +367,7 @@ export interface TurnRecoveryHost {
 	appendSessionMessage(message: AssistantMessage): void;
 	persistedAssistantEntryId(message: AssistantMessage): string | undefined;
 	sessionMessageAlreadyPersisted(message: AssistantMessage): boolean;
+	/** Installs the model synchronously; the promise settles model-dependent reconciliation. */
 	setModelWithProviderSessionReset(model: Model): Promise<void>;
 	/** Edit mode resolved for the active model and settings, captured before a fallback swap. */
 	resolveActiveEditMode(): EditModeSetting;
@@ -425,6 +437,20 @@ type RetryPolicyOptions = {
 	preserveFailedTurn?: boolean;
 };
 
+type UnexpectedStopOptions = {
+	/** Settle a pending fallback verdict before direct queue continuations, without scheduling recovery. */
+	beforeContinuation?: boolean;
+	signal?: AbortSignal;
+};
+
+type UnexpectedStopVerdict = {
+	persistenceKey: string;
+	promptGeneration: number;
+	text: string;
+	request: string | undefined;
+	classification: boolean | undefined;
+};
+
 type UsageLimitOutcome = {
 	switchedCredential: boolean;
 	retryAfterMs: number;
@@ -473,13 +499,16 @@ export class TurnRecovery {
 		targetSelector: string;
 		handle: AnthropicFallbackCreditHandle;
 	};
+	#retryFallbackGeneration = 0;
 	#usageReserveApproval: { model: string; sessionId: string } | undefined;
 	#pendingRetryErrors: PendingRetryError[] = [];
 	#usageLimitOutcomes = new WeakMap<AssistantMessage, Promise<UsageLimitOutcome>>();
+	#settledAssistantResponses = new WeakSet<AssistantMessage>();
 	/** Latest known unblock time (epoch ms) of a usage-limit failure, by provider; never a heuristic guess. */
 	#usageLimitResetAt = new Map<string, number>();
 	#emptyStopRetryCount = 0;
 	#unexpectedStopRetryCount = 0;
+	#unexpectedStopVerdict: UnexpectedStopVerdict | undefined;
 	#malformedFunctionCallRetryCount = 0;
 	#streamStallContinueCount = 0;
 	#acceptTerminalEmptyStopForPrompt = false;
@@ -632,18 +661,23 @@ export class TurnRecovery {
 		if (this.#lastServed?.sessionId === previousSessionId) {
 			this.#lastServed = { ...this.#lastServed, sessionId };
 		}
-		if (this.#fallbackRoutedFor === previousSessionId) {
-			this.#fallbackRoutedFor = sessionId;
-		}
+		this.#reanchorFallbackRouting(previousSessionId);
 		if (this.#demotedReasoningOmittedFor === previousSessionId) {
 			this.#demotedReasoningOmittedFor = sessionId;
 		}
+	}
+
+	#reanchorFallbackRouting(previousSessionId: string): boolean {
+		if (this.#fallbackRoutedFor !== previousSessionId) return false;
+		this.#markFallbackRouted();
+		return true;
 	}
 
 	/** Resets per-prompt recovery counters and terminal-stop acceptance. */
 	resetForNewPrompt(): void {
 		this.#emptyStopRetryCount = 0;
 		this.#unexpectedStopRetryCount = 0;
+		this.#unexpectedStopVerdict = undefined;
 		this.#malformedFunctionCallRetryCount = 0;
 		this.#streamStallContinueCount = 0;
 		this.#acceptTerminalEmptyStopForPrompt = false;
@@ -667,6 +701,11 @@ export class TurnRecovery {
 			return undefined;
 		}
 		return active.handle;
+	}
+
+	/** Whether the active fallback captured request-scoped after-success restoration. */
+	hasRequestScopedRetryFallback(): boolean {
+		return this.#activeRetryFallback?.restoreAfterSuccess === true;
 	}
 
 	/**
@@ -704,14 +743,28 @@ export class TurnRecovery {
 	 * errors.
 	 */
 	async onAssistantSettledSuccessfully(message: AssistantMessage): Promise<void> {
-		if (!assistantTurnProducedOutput(message)) {
+		if (!assistantTurnProducedOutput(message) || this.#settledAssistantResponses.has(message)) {
 			return;
 		}
+		this.#settledAssistantResponses.add(message);
 		// A turn that produced output is forward progress: later history growth is
 		// new, so the next exact full-replay body-read timeout gets its own single
 		// shake-and-retry. Back-to-back timeouts never reach this point, so the
 		// one-shot bound on an unchanged-request loop is unaffected.
 		this.#requestBodyReadTimeoutRecoveryPromptSequence = undefined;
+		const fallback = this.#activeRetryFallback;
+		if (fallback?.restoreAfterSuccess) {
+			const mode = cfgFeaturesUnexpectedStopDetection.get(this.#host.settings);
+			fallback.awaitingUnexpectedStop = mode !== "none" && isUnexpectedStopCandidate(message);
+			if (fallback.awaitingUnexpectedStop && mode === "mechanical") {
+				for (const content of message.content) {
+					if (content.type === "text" && hasNonWhitespace(content.text)) {
+						fallback.awaitingUnexpectedStop = false;
+						break;
+					}
+				}
+			}
+		}
 		const model = this.#host.model();
 		if (model) {
 			const level = this.#host.thinkingLevel();
@@ -732,12 +785,16 @@ export class TurnRecovery {
 		// permanently unproven, hiding it from observers for the whole session.
 		if (this.#activeRetryFallback && !this.#activeRetryFallback.served && model) {
 			this.#activeRetryFallback.served = true;
-			await this.#host.emitSessionEvent({
-				type: "retry_fallback_succeeded",
-				model:
-					this.#lastServed?.attribution.selector ?? formatRetryFallbackSelector(model, this.#host.thinkingLevel()),
-				role: this.#activeRetryFallback.role,
-			});
+			await this.#host.emitSessionEvent(
+				{
+					type: "retry_fallback_succeeded",
+					model:
+						this.#lastServed?.attribution.selector ??
+						formatRetryFallbackSelector(model, this.#host.thinkingLevel()),
+					role: this.#activeRetryFallback.role,
+				},
+				{ detachExtensions: true },
+			);
 		}
 		if (this.#retryAttempt === 0) {
 			return;
@@ -773,8 +830,8 @@ export class TurnRecovery {
 	}
 
 	/** Classifies suspicious terminal stops and schedules bounded recovery. */
-	handleUnexpectedAssistantStop(message: AssistantMessage): Promise<boolean> {
-		return this.#handleUnexpectedAssistantStop(message);
+	handleUnexpectedAssistantStop(message: AssistantMessage, options?: UnexpectedStopOptions): Promise<boolean> {
+		return this.#handleUnexpectedAssistantStop(message, options);
 	}
 
 	/**
@@ -922,14 +979,94 @@ export class TurnRecovery {
 	}
 
 	/**
-	 * Restores the configured primary after fallback cooldown expiry.
-	 * @param signal cancels the wait for the primary's credential; an abort leaves the model as it is.
+	 * Persist the selected primary beneath an unfinished unpinned fallback while
+	 * retaining the live fallback route as an ephemeral selection.
+	 */
+	persistNewSessionModelState(previousSessionId: string): void {
+		const model = this.#host.model();
+		const configuredThinkingLevel = this.#host.configuredThinkingLevel();
+		let selectedThinkingLevel = configuredThinkingLevel;
+		let selectedConcreteThinkingLevel = this.#host.thinkingLevel();
+		let selectedModel = model ? formatModelStringWithRouting(model) : undefined;
+		let fallback = this.#activeRetryFallback;
+		let carriedFallbackRoot: ActiveRetryFallbackState | undefined;
+		let carriesFallbackRoute = false;
+		let restoredFallbackThinking = false;
+		let restoreFallbackThinking = true;
+
+		// A request-scoped refusal fallback is only a detour. Its predecessor
+		// may itself be an availability fallback, so walk through every
+		// unpinned layer to the persisted primary. A pinned availability fallback
+		// remains the legacy selected model, but an enclosing refusal detour must
+		// still not become that selection.
+		while (fallback && (fallback.restoreAfterSuccess || !fallback.pinned)) {
+			carriesFallbackRoute = true;
+			selectedModel = fallback.originalSelector;
+			if (restoreFallbackThinking && selectedThinkingLevel === fallback.lastAppliedFallbackThinkingLevel) {
+				selectedThinkingLevel = fallback.originalThinkingLevel;
+				restoredFallbackThinking = true;
+			} else {
+				// Once a manual override differs from an applied detour, do not
+				// reinterpret it as an automatic effort from an older layer.
+				restoreFallbackThinking = false;
+			}
+			carriedFallbackRoot = fallback;
+			fallback = fallback.previousFallback;
+		}
+
+		// A pinned model becomes this transcript's primary, not a retained fallback.
+		// Keep only unfinished detours above it, without re-marking it on restoration.
+		if (fallback) {
+			if (carriedFallbackRoot) {
+				carriedFallbackRoot.previousFallback = undefined;
+				carriedFallbackRoot.originalWasFallback = false;
+			} else {
+				this.clearActiveRetryFallback();
+			}
+		}
+
+		if (carriesFallbackRoute && selectedModel) {
+			const selector = parseRetryFallbackSelector(selectedModel, this.#host.modelRegistry);
+			const primaryModel =
+				resolveModelOverride([selectedModel], this.#host.modelRegistry, this.#host.settings).model ??
+				(selector ? this.#host.modelRegistry.find(selector.provider, selector.id) : undefined);
+			const requestedThinkingSelection =
+				selectedThinkingLevel ?? (restoredFallbackThinking ? selector?.thinkingLevel : undefined);
+			const requestedThinkingLevel =
+				requestedThinkingSelection === AUTO_THINKING
+					? resolveProvisionalAutoLevel(primaryModel)
+					: concreteThinkingLevel(requestedThinkingSelection);
+			// Keep the configured selector separate from the resolved level persisted below.
+			const resolvedThinkingLevel = resolveThinkingLevelForModel(primaryModel, requestedThinkingLevel);
+			selectedConcreteThinkingLevel = primaryModel
+				? clampThinkingLevelToCeiling(
+						primaryModel,
+						resolvedThinkingLevel,
+						this.#host.thinkingLevelCeiling(primaryModel),
+					)
+				: resolvedThinkingLevel;
+		}
+		// Carry only the unfinished route. Produced-work attribution belongs to
+		// the old conversation, unlike a fork which retains that conversation.
+		const carriedFallback = carriesFallbackRoute && this.#reanchorFallbackRouting(previousSessionId);
+		this.#host.sessionManager.appendThinkingLevelChange(selectedConcreteThinkingLevel, selectedThinkingLevel);
+		if (selectedModel) this.#host.sessionManager.appendModelChange(selectedModel);
+		if (carriedFallback && model) {
+			this.#host.sessionManager.appendModelChange(formatModelStringWithRouting(model), EPHEMERAL_MODEL_CHANGE_ROLE, {
+				resolvedModelIsFallback: true,
+			});
+		}
+	}
+
+	/**
+	 * Restores the previous model after fallback cooldown expiry or request-scoped success.
+	 * @param options.signal cancels the credential wait; an abort leaves the model as it is.
 	 * @returns true when the active model was actually switched back to the
 	 * primary, so callers can re-run the pre-send context-fit check against the
 	 * reverted (possibly smaller) window before issuing the next request.
 	 */
-	maybeRestoreRetryFallbackPrimary(signal?: AbortSignal): Promise<boolean> {
-		return this.#maybeRestoreRetryFallbackPrimary(signal);
+	maybeRestoreRetryFallbackPrimary(options?: { afterSuccessOnly?: boolean; signal?: AbortSignal }): Promise<boolean> {
+		return this.#maybeRestoreRetryFallbackPrimary(options);
 	}
 
 	/**
@@ -1093,11 +1230,14 @@ export class TurnRecovery {
 			if (record.retryErrors) retryErrors = await this.#markPendingRetryErrors(record.retryErrors);
 		} finally {
 			try {
-				const delivery = this.#host.emitSessionEvent({
-					type: "auto_retry_end",
-					...end,
-					...(retryErrors ? { retryErrors } : {}),
-				});
+				const delivery = this.#host.emitSessionEvent(
+					{
+						type: "auto_retry_end",
+						...end,
+						...(retryErrors ? { retryErrors } : {}),
+					},
+					end.success ? { detachExtensions: true } : undefined,
+				);
 				const released = extensionWaitReleased.promise.then(() => {
 					// Abort stopped waiting on extension observers; nothing awaits this delivery any more.
 					delivery.catch(error => {
@@ -1365,9 +1505,22 @@ export class TurnRecovery {
 			maxRetries: EMPTY_STOP_MAX_RETRIES,
 		});
 	}
-	async #handleUnexpectedAssistantStop(assistantMessage: AssistantMessage): Promise<boolean> {
+	async #handleUnexpectedAssistantStop(
+		assistantMessage: AssistantMessage,
+		options?: UnexpectedStopOptions,
+	): Promise<boolean> {
+		const beforeContinuation = options?.beforeContinuation ?? false;
+		const cachedVerdict = this.#unexpectedStopVerdict;
+		if (!beforeContinuation) this.#unexpectedStopVerdict = undefined;
+		const fallback = this.#activeRetryFallback;
+		if (beforeContinuation && !fallback?.awaitingUnexpectedStop) return false;
+		const fallbackGeneration = this.#retryFallbackGeneration;
+		const promptGeneration = this.#host.promptGeneration();
 		const mode = cfgFeaturesUnexpectedStopDetection.get(this.#host.settings);
 		if (mode === "none") {
+			if (fallback?.awaitingUnexpectedStop && isUnexpectedStopCandidate(assistantMessage)) {
+				this.#acceptUnexpectedStopCompletion(fallback, fallbackGeneration, promptGeneration);
+			}
 			return false;
 		}
 		if (!isUnexpectedStopCandidate(assistantMessage)) {
@@ -1379,34 +1532,44 @@ export class TurnRecovery {
 			.filter((content): content is TextContent => content.type === "text")
 			.map(content => content.text)
 			.join("\n");
+		const hasText = hasNonWhitespace(text);
+		if (beforeContinuation && (mode !== "smart" || !hasText)) return false;
+		const sessionSignal = combineSignals(options?.signal, this.#host.unexpectedStopAbortSignal?.());
+		if (sessionSignal?.aborted) return false;
+		const request = mode === "smart" && hasText ? this.#latestOperatorRequest() : undefined;
+		const persistenceKey =
+			mode === "smart" && hasText && (beforeContinuation || cachedVerdict)
+				? sessionMessagePersistenceKey(assistantMessage)
+				: undefined;
+		let classification: boolean | undefined;
 
 		// A thinking-only terminal turn has no visible assistant message, so both
 		// mechanical and smart modes retry it directly, whether or not the provider
 		// exposed its reasoning text. Only a turn with visible text is gated on the
 		// mode and the judge. Tool-call turns never reach this path:
 		// isUnexpectedStopCandidate excludes them, including forced tools.
-		if (hasNonWhitespace(text)) {
-			if (mode === "mechanical") {
-				this.#unexpectedStopRetryCount = 0;
-				return false;
-			}
-			// This turn answers a stop nudge, which demands the next tool call or
-			// the final answer. Visible text without a tool call is that final
-			// answer; judging it again only chains no-op "nothing more to add" turns.
-			if (this.#unexpectedStopRetryCount > 0) {
-				this.#unexpectedStopRetryCount = 0;
-				return false;
-			}
+		if (!hasText) {
+			classification = true;
+		} else if (mode === "mechanical" || this.#unexpectedStopRetryCount > 0) {
+			// Visible text replying to a stop nudge is final; judging it again
+			// only chains no-op "nothing more to add" turns.
+			classification = false;
+		} else if (
+			cachedVerdict?.promptGeneration === promptGeneration &&
+			cachedVerdict.persistenceKey === persistenceKey &&
+			cachedVerdict.text === text &&
+			cachedVerdict.request === request
+		) {
+			classification = cachedVerdict.classification;
+		} else {
 			const controller = new AbortController();
 			const timeout = setTimeout(() => controller.abort(), this.#unexpectedStopJudgeTimeoutMs);
 			// Esc/session teardown must interrupt the extended judge wait: link the
 			// live session abort so abort() drains agent_end maintenance instead of
 			// blocking on a verdict the user no longer wants.
-			const sessionSignal = this.#host.unexpectedStopAbortSignal?.();
 			const onSessionAbort = (): void => controller.abort();
 			sessionSignal?.addEventListener("abort", onSessionAbort, { once: true });
-			const stop = { message: text, request: this.#latestOperatorRequest() };
-			let classification: boolean | undefined;
+			const stop = { message: text, request };
 			try {
 				classification = await classifyUnexpectedStop(stop, {
 					settings: this.#host.settings,
@@ -1422,14 +1585,30 @@ export class TurnRecovery {
 				clearTimeout(timeout);
 				sessionSignal?.removeEventListener("abort", onSessionAbort);
 			}
-
-			// The classifier maps aborts to undefined (no-retry); a session abort
-			// during the wait must also skip the retry counter and the nudge.
-			if (classification !== true || sessionSignal?.aborted === true) {
-				this.#unexpectedStopRetryCount = 0;
-				return false;
-			}
 		}
+
+		// The turn-end original and agent-end snapshot share a persistence key.
+		// Keep the judge's exact question too: same-millisecond responses can
+		// collide on metadata while answering different requests.
+		if (
+			beforeContinuation &&
+			persistenceKey &&
+			this.#host.promptGeneration() === promptGeneration &&
+			!sessionSignal?.aborted
+		) {
+			this.#unexpectedStopVerdict = { persistenceKey, promptGeneration, text, request, classification };
+		}
+
+		// The classifier maps aborts to undefined (no-retry); a session abort
+		// during the wait must also skip the retry counter and the nudge.
+		if (classification !== true || sessionSignal?.aborted === true) {
+			this.#unexpectedStopRetryCount = 0;
+			if (!sessionSignal?.aborted) {
+				this.#acceptUnexpectedStopCompletion(fallback, fallbackGeneration, promptGeneration);
+			}
+			return false;
+		}
+		if (beforeContinuation) return true;
 
 		this.#unexpectedStopRetryCount++;
 		if (this.#unexpectedStopRetryCount > UNEXPECTED_STOP_MAX_RETRIES) {
@@ -1439,6 +1618,7 @@ export class TurnRecovery {
 				provider: assistantMessage.provider,
 			});
 			this.#unexpectedStopRetryCount = 0;
+			this.#acceptUnexpectedStopCompletion(fallback, fallbackGeneration, promptGeneration);
 			return false;
 		}
 
@@ -1453,6 +1633,23 @@ export class TurnRecovery {
 			generation: this.#host.promptGeneration(),
 		});
 		return true;
+	}
+
+	#acceptUnexpectedStopCompletion(
+		fallback: ActiveRetryFallbackState | undefined,
+		fallbackGeneration: number,
+		promptGeneration: number,
+	): void {
+		if (
+			fallback &&
+			this.#activeRetryFallback === fallback &&
+			this.#retryFallbackGeneration === fallbackGeneration &&
+			this.#host.promptGeneration() === promptGeneration &&
+			!this.#host.abortInProgress() &&
+			!this.#host.isDisposed()
+		) {
+			fallback.awaitingUnexpectedStop = false;
+		}
 	}
 
 	/** The operator's latest typed request, which a text-only stop is judged against. */
@@ -2103,22 +2300,19 @@ export class TurnRecovery {
 
 	/** Clears fallback ownership after an explicit model change or a restore. */
 	clearActiveRetryFallback(): void {
+		this.#retryFallbackGeneration++;
 		this.#activeRetryFallback = undefined;
 		this.#fallbackRoutedFor = undefined;
 	}
 
-	/**
-	 * The primary model an active retry fallback stands in for: the model the
-	 * session normally goes back to (on resume, which starts on the role's own
-	 * model unless it is usage-limited, and under the default `cooldown-expiry`
-	 * revert policy for an unpinned fallback), so it must read whatever the
-	 * fallback writes.
-	 */
-	retryFallbackPrimary(): Model | undefined {
-		const active = this.#activeRetryFallback;
-		if (!active) return undefined;
-		const selector = parseRetryFallbackSelector(active.originalSelector, this.#host.modelRegistry);
-		return selector && this.#host.modelRegistry.find(selector.provider, selector.id);
+	/** Every retained primary must be able to replay the fallback's native compaction. */
+	canReplayRetryFallbackCompaction(compactor: Model): boolean {
+		for (let active = this.#activeRetryFallback; active; active = active.previousFallback) {
+			const selector = parseRetryFallbackSelector(active.originalSelector, this.#host.modelRegistry);
+			const primary = selector && this.#host.modelRegistry.find(selector.provider, selector.id);
+			if (primary && !canReplayRemoteCompactionFrom(compactor, primary)) return false;
+		}
+		return true;
 	}
 
 	/** Checks whether a fallback selector remains in cooldown. */
@@ -2448,8 +2642,18 @@ export class TurnRecovery {
 		role: string,
 		selector: RetryFallbackSelector,
 		currentSelector: string,
-		options: { pinFallback?: boolean; apiKey?: string; signal?: AbortSignal; cause: RetryFallbackCause },
+		options: {
+			pinFallback?: boolean;
+			restoreAfterSuccess?: boolean;
+			apiKey?: string;
+			signal?: AbortSignal;
+			cause: RetryFallbackCause;
+		},
 	): Promise<boolean> {
+		const fallbackGeneration = this.#retryFallbackGeneration;
+		const generation = this.#host.promptGeneration();
+		const previousModel = this.#host.model();
+		const previousFallback = this.#activeRetryFallback;
 		const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
 		const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
 		if (!candidate) {
@@ -2459,28 +2663,40 @@ export class TurnRecovery {
 		const apiKey =
 			options.apiKey ??
 			(await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId(), { signal: options.signal }));
+		if (
+			options.signal?.aborted ||
+			this.#retryFallbackGeneration !== fallbackGeneration ||
+			this.#activeRetryFallback !== previousFallback ||
+			this.#host.model() !== previousModel ||
+			this.#host.promptGeneration() !== generation ||
+			this.#host.isDisposed() ||
+			this.#host.abortInProgress()
+		) {
+			return false;
+		}
 		if (!apiKey) {
 			throw new Error(`No API key for retry fallback ${selector.raw}`);
 		}
-		if (options.signal?.aborted) return false;
 
 		// Capture the configured selector (auto-aware) so a fallback chain preserves
 		// `auto` instead of collapsing it to the level it resolved to this turn.
 		const currentThinkingLevel = this.#host.configuredThinkingLevel();
 		const requestedThinkingLevel = selector.thinkingLevel ?? currentThinkingLevel;
-		// A fallback selector's explicit level (or the carried level after the
-		// replacement model's floor clamp) must never exceed the session's
-		// per-spawn effort ceiling.
+		// Normalize the replacement model's effort floor as well as the session
+		// ceiling before recording the applied effort. An automatic floor clamp
+		// must not be mistaken for a manual override during restoration or /new.
 		const nextThinkingLevel =
 			requestedThinkingLevel === AUTO_THINKING
 				? requestedThinkingLevel
-				: clampThinkingLevelToCeiling(
+				: resolveThinkingLevelForModel(
 						candidate,
-						requestedThinkingLevel,
-						this.#host.thinkingLevelCeiling(candidate),
+						clampThinkingLevelToCeiling(
+							candidate,
+							requestedThinkingLevel,
+							this.#host.thinkingLevelCeiling(candidate),
+						),
 					);
 		const candidateSelector = formatModelStringWithRouting(candidate);
-		const previousModel = this.#host.model();
 		// Capture the edit mode under the outgoing model so the base system prompt
 		// can be re-synced once the swap commits — `edit.modelVariants` and other
 		// model-dependent prompt policy would otherwise stay pinned to the
@@ -2492,21 +2708,37 @@ export class TurnRecovery {
 		// candidate as fallback-routed. Attribution itself is safe regardless — it
 		// names the last model that served, which this swap has not changed.
 		const routedBeforeSwap = this.#fallbackRoutedFor;
+		const sessionIdBeforeSwap = this.#host.sessionManager.getSessionId();
+		const startRequestScopedFallback = options.restoreAfterSuccess === true && !previousFallback?.restoreAfterSuccess;
 		const servedBeforeSwap = this.#activeRetryFallback?.served;
 		this.#markFallbackRouted();
-		if (this.#activeRetryFallback) this.#activeRetryFallback.served = false;
+		if (this.#activeRetryFallback && !startRequestScopedFallback) this.#activeRetryFallback.served = false;
 		await this.#host.setModelWithProviderSessionReset(candidate);
-		if (options.signal?.aborted) {
-			this.#fallbackRoutedFor = routedBeforeSwap;
-			if (this.#activeRetryFallback) this.#activeRetryFallback.served = servedBeforeSwap;
-			if (previousModel && this.#host.model() === candidate) {
-				await this.#host.setModelWithProviderSessionReset(previousModel);
-			}
+		// An explicit re-selection can keep the same model identity while
+		// relinquishing automatic fallback ownership. Do not re-arm or roll it back.
+		if (this.#retryFallbackGeneration !== fallbackGeneration || this.#activeRetryFallback !== previousFallback) {
 			return false;
 		}
-		if (this.#host.model() !== candidate) {
+		if (!modelsHaveSameRequestTarget(this.#host.model(), candidate)) {
 			this.#fallbackRoutedFor = routedBeforeSwap;
+			this.#reanchorFallbackRouting(sessionIdBeforeSwap);
 			if (this.#activeRetryFallback) this.#activeRetryFallback.served = servedBeforeSwap;
+			return false;
+		}
+		if (
+			options.signal?.aborted ||
+			this.#host.promptGeneration() !== generation ||
+			this.#host.isDisposed() ||
+			this.#host.abortInProgress()
+		) {
+			// Lifecycle cancellation does not transfer ownership. Undo the already
+			// installed candidate before abort/new-session callers capture their baseline.
+			this.#fallbackRoutedFor = routedBeforeSwap;
+			this.#reanchorFallbackRouting(sessionIdBeforeSwap);
+			if (this.#activeRetryFallback) this.#activeRetryFallback.served = servedBeforeSwap;
+			if (previousModel) {
+				await this.#host.setModelWithProviderSessionReset(previousModel);
+			}
 			return false;
 		}
 		this.#host.sessionManager.appendModelChange(candidateSelector, EPHEMERAL_MODEL_CHANGE_ROLE, {
@@ -2514,13 +2746,17 @@ export class TurnRecovery {
 		});
 		this.#host.settings.getStorage()?.recordModelUsage(candidateSelector);
 		this.#host.setThinkingLevel(nextThinkingLevel);
-		if (!this.#activeRetryFallback) {
+		if (!this.#activeRetryFallback || startRequestScopedFallback) {
 			this.#activeRetryFallback = {
 				role,
 				originalSelector: currentSelector,
 				originalThinkingLevel: currentThinkingLevel,
 				lastAppliedFallbackThinkingLevel: nextThinkingLevel,
 				pinned: options.pinFallback === true,
+				restoreAfterSuccess: options.restoreAfterSuccess,
+				previousFallback: startRequestScopedFallback ? previousFallback : undefined,
+				originalWasFallback:
+					startRequestScopedFallback && routedBeforeSwap === this.#host.sessionManager.getSessionId(),
 			};
 		} else {
 			this.#activeRetryFallback.lastAppliedFallbackThinkingLevel = nextThinkingLevel;
@@ -2543,6 +2779,7 @@ export class TurnRecovery {
 		options?: {
 			excludeProvider?: string;
 			pinFallback?: boolean;
+			restoreAfterSuccess?: boolean;
 			preserveFailedTurn?: boolean;
 			wrapAround?: boolean;
 			/** This hop is a classifier-refusal walk, which visits each model at most once per turn. */
@@ -2551,6 +2788,8 @@ export class TurnRecovery {
 			sameModelRetryAvailable?: boolean;
 		},
 	): Promise<boolean> {
+		const fallbackGeneration = this.#retryFallbackGeneration;
+		const generation = this.#host.promptGeneration();
 		const latestAssistant = options?.preserveFailedTurn
 			? failedMessage
 			: this.#host.agent.state.messages.findLast(
@@ -2669,12 +2908,21 @@ export class TurnRecovery {
 				} catch (error) {
 					if (!(error instanceof AIError.MissingApiKeyError)) throw error;
 				}
+				if (
+					this.#retryFallbackGeneration !== fallbackGeneration ||
+					this.#host.promptGeneration() !== generation ||
+					this.#host.isDisposed() ||
+					this.#host.abortInProgress()
+				) {
+					return false;
+				}
 				if (!apiKey) continue;
 				const previousEditMode = this.#host.resolveActiveEditMode();
 				const previousSystemPrompt = [...this.#host.agent.state.systemPrompt];
 				const previousTools = [...this.#host.agent.state.tools];
 				const applied = await this.applyRetryFallbackCandidate(role, selector, currentSelector, {
 					...options,
+					apiKey,
 					cause: failedTurnFallbackCause(failedMessage),
 				});
 				// Redemption replays the refused request's frozen `system` and `tools`. If the
@@ -2686,13 +2934,7 @@ export class TurnRecovery {
 					Bun.deepEquals(systemPrompt, previousSystemPrompt) &&
 					tools.length === previousTools.length &&
 					tools.every((tool, index) => tool === previousTools[index]);
-				if (
-					applied &&
-					options?.pinFallback === true &&
-					creditHandle !== undefined &&
-					canRedeemFallbackCredit &&
-					requestSurfaceUnchanged
-				) {
+				if (applied && creditHandle !== undefined && canRedeemFallbackCredit && requestSurfaceUnchanged) {
 					this.#activeFallbackCreditRedemption = {
 						targetSelector: `${candidate.provider}/${candidate.id}`,
 						handle: creditHandle,
@@ -2839,13 +3081,24 @@ export class TurnRecovery {
 		return true;
 	}
 
-	async #maybeRestoreRetryFallbackPrimary(signal?: AbortSignal): Promise<boolean> {
-		const active = this.#activeRetryFallback;
-		if (!active) return false;
-		if (active.pinned) return false;
-		if (this.#getRetryFallbackRevertPolicy() !== "cooldown-expiry") return false;
+	async #maybeRestoreRetryFallbackPrimary(options?: {
+		afterSuccessOnly?: boolean;
+		signal?: AbortSignal;
+	}): Promise<boolean> {
+		const fallback = this.#activeRetryFallback;
+		if (!fallback) return false;
+		if (fallback.restoreAfterSuccess) {
+			if (!fallback.served || fallback.awaitingUnexpectedStop) return false;
+		} else {
+			if (options?.afterSuccessOnly || fallback.pinned) return false;
+			if (this.#getRetryFallbackRevertPolicy() !== "cooldown-expiry") return false;
+		}
 
-		const { originalSelector: originalSelectorRaw, originalThinkingLevel, lastAppliedFallbackThinkingLevel } = active;
+		const {
+			originalSelector: originalSelectorRaw,
+			originalThinkingLevel,
+			lastAppliedFallbackThinkingLevel,
+		} = fallback;
 		const originalSelector = parseRetryFallbackSelector(originalSelectorRaw, this.#host.modelRegistry);
 		if (!originalSelector) {
 			// Defensive: the stored selector is always produced by
@@ -2863,6 +3116,8 @@ export class TurnRecovery {
 		if (currentSelector === originalSelector.raw) {
 			if (!this.isRetryFallbackSelectorSuppressed(originalSelector)) {
 				this.clearActiveRetryFallback();
+				this.#activeRetryFallback = fallback.previousFallback;
+				if (fallback.originalWasFallback) this.#markFallbackRouted();
 			}
 			return false;
 		}
@@ -2877,11 +3132,18 @@ export class TurnRecovery {
 			resolvedPrimary.model ?? this.#host.modelRegistry.find(originalSelector.provider, originalSelector.id);
 		if (!primaryModel) return false;
 		if (cfgOffline.get(this.#host.settings) && primaryModel.provider !== currentModel.provider) return false;
-		// The run's abort cancels the lookup; a lookup it rejects ends the turn as that abort.
+		const signal = options?.signal ?? this.#host.unexpectedStopAbortSignal?.();
+		const generation = this.#host.promptGeneration();
 		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, this.#host.sessionId(), { signal });
-		if (!apiKey) return false;
-		// The lookup awaited: an abort, or an explicit model choice since then wins.
-		if (signal?.aborted || this.#activeRetryFallback !== active || this.#host.model() !== currentModel) {
+		if (
+			!apiKey ||
+			signal?.aborted ||
+			this.#activeRetryFallback !== fallback ||
+			this.#host.model() !== currentModel ||
+			this.#host.promptGeneration() !== generation ||
+			this.#host.isDisposed() ||
+			this.#host.abortInProgress()
+		) {
 			return false;
 		}
 
@@ -2895,10 +3157,42 @@ export class TurnRecovery {
 		// attribution in that window would see the restored primary still tagged
 		// as fallback-served.
 		this.clearActiveRetryFallback();
-		await this.#host.setModelWithProviderSessionReset(primaryModel);
-		this.#host.sessionManager.appendModelChange(primarySelector, EPHEMERAL_MODEL_CHANGE_ROLE);
-		this.#host.settings.getStorage()?.recordModelUsage(primarySelector);
-		this.#host.setThinkingLevel(thinkingToApply);
+		this.#activeRetryFallback = fallback.previousFallback;
+		if (fallback.originalWasFallback) this.#markFallbackRouted();
+		const fallbackGeneration = this.#retryFallbackGeneration;
+		const sessionGeneration = this.#host.sessionGeneration();
+		const sessionId = this.#host.sessionManager.getSessionId();
+		const reconciliation = this.#host.setModelWithProviderSessionReset(primaryModel);
+		// The host installs the model before yielding. Commit its transcript and
+		// effort in the same synchronous section: an abort or /new during the
+		// reconciliation must not capture the primary with the fallback's effort.
+		const committed =
+			this.#retryFallbackGeneration === fallbackGeneration &&
+			this.#activeRetryFallback === fallback.previousFallback &&
+			modelsHaveSameRequestTarget(this.#host.model(), primaryModel) &&
+			this.#host.sessionManager.getSessionId() === sessionId;
+		if (committed) {
+			this.#host.sessionManager.appendModelChange(primarySelector, EPHEMERAL_MODEL_CHANGE_ROLE);
+			this.#host.settings.getStorage()?.recordModelUsage(primarySelector);
+			const selectedThinkingLevel = this.#host.configuredThinkingLevel();
+			this.#host.setThinkingLevel(
+				selectedThinkingLevel === currentThinkingLevel ? thinkingToApply : selectedThinkingLevel,
+			);
+		}
+		await reconciliation;
+		// Explicit selections still win, including same-model reselection. Aborts
+		// and whole-session forks keep this conversation; finish prompt sync for
+		// the owned restore unless /new or a session switch replaced it.
+		if (
+			!committed ||
+			this.#retryFallbackGeneration !== fallbackGeneration ||
+			this.#activeRetryFallback !== fallback.previousFallback ||
+			!modelsHaveSameRequestTarget(this.#host.model(), primaryModel) ||
+			this.#host.sessionGeneration() !== sessionGeneration ||
+			this.#host.isDisposed()
+		) {
+			return false;
+		}
 		// The plain comparison: a hop kept the primary's prompt, so this is a no-op, unless a rebuild
 		// while on the fallback rendered the fallback's policy, which the primary must not keep.
 		await this.#host.syncAfterModelChange(previousEditMode);
@@ -3256,6 +3550,17 @@ export class TurnRecovery {
 			effectiveUsageLimitWaitMs > retrySettings.maxDelayMs &&
 			/\bGoUsageLimitError\b/.test(errorMessage) &&
 			(!this.#hasReplayUnsafeOutput(message) || this.#unexecutedToolCallsReplaySafe(message));
+		const restoreAfterSuccess =
+			(classifierRefusal || AIError.is(id, AIError.Flag.ContentBlocked)) &&
+			cfgRetryRefusalFallbackRevertPolicy.get(this.#host.settings) === "after-success";
+		// A request-scoped fallback gets its first hop even after the primary spent
+		// the retry budget. Once armed, non-classifier content blocks cannot spend
+		// another detour; classifier refusals keep their separate model-visit bound.
+		const exhaustedRefusalChain =
+			retryBudgetExhausted &&
+			restoreAfterSuccess &&
+			!classifierRefusal &&
+			this.#activeRetryFallback?.restoreAfterSuccess === true;
 
 		// Fail-fast cap: if the provider asks us to wait longer than
 		// retry.maxDelayMs and we have no fallback credential or model to
@@ -3365,12 +3670,13 @@ export class TurnRecovery {
 				!thinkingLoop &&
 				!sameModelSteerReplay &&
 				(!waitForSiblingCredential || billingCap) &&
+				!exhaustedRefusalChain &&
 				!refusalWalkRepeats &&
 				!this.#isFirstAttemptMidStreamSocketDrop(message, id, retryBudgetExhausted)
 			) {
 				if (classifierRefusal) {
 					this.#refusalWalkTried.add(refusalWalkKey);
-				} else {
+				} else if (!restoreAfterSuccess) {
 					// A usage-limit wait already knows when this provider can serve
 					// the session again (report reset, merged credential block,
 					// sibling unblock); cooling down for less sends the revert back
@@ -3381,7 +3687,8 @@ export class TurnRecovery {
 				}
 				switchedModel = await this.#tryRetryModelFallback(currentSelector, message, {
 					excludeProvider: longUsageLimitFallback ? currentModel.provider : undefined,
-					pinFallback: classifierRefusal,
+					pinFallback: classifierRefusal && !restoreAfterSuccess,
+					restoreAfterSuccess,
 					refusalWalk: classifierRefusal,
 					preserveFailedTurn,
 					wrapAround: longUsageLimitFallback,
