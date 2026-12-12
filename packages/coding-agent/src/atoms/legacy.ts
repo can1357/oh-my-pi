@@ -5,8 +5,8 @@ import { MODEL_MENTION_TAG_RE } from "../session/model-mention-syntax";
 import { richTextFromProviderText } from "./format";
 import { type MentionChipHost, mentionAtomRanges, type RichTextAtomRange, richTextFromRanges } from "./parse";
 
-const VISION_MARKER = /\[(Image|Video) #([1-9]\d*)(?:,([^\]\n]*))?\](?: attachment:\/\/\2)?/g;
-const XML_VISION_TAG = /<(IMG|VID)\s+id="([1-9]\d*)"([^>]*)\/>/g;
+const VISION_MARKER = /\[(Image|Video|Audio) #([1-9]\d*)(?:,([^\]\n]*))?\](?: attachment:\/\/\2)?/g;
+const XML_VISION_TAG = /<(IMG|VID|AUD)\s+id="([1-9]\d*)"([^>]*)\/>/g;
 const XML_ATTR = /\s+([a-z][a-z0-9_-]*)="([^"]*)"/g;
 const SKILL_GLYPH = /(?:✦||(?<![A-Za-z])SK) ((?:[\w-]+\/)?[\w-]+(?:\.[\w-]+)*)(?![\w-])/gu;
 const SKILL_TOKEN_SCAN = new RegExp(SKILL_TOKEN_RE);
@@ -32,16 +32,20 @@ export interface LegacyAtomHost {
 	readonly obfuscator?: SecretObfuscator;
 }
 
-type Media = Extract<RichTextAtom, { type: "image" | "video" }>;
+type Media = Extract<RichTextAtom, { type: "image" | "video" | "audio" }>;
 
 /** Read old attachment markers without creating any new legacy text. */
 export function legacyVisionRanges(text: string, count = Infinity): (RichTextAtomRange & { atom: Media })[] {
 	const ranges: (RichTextAtomRange & { atom: Media })[] = [];
 	for (const match of text.matchAll(VISION_MARKER)) {
 		const n = Number(match[2]);
-		if (!Number.isSafeInteger(n) || n > count) continue;
-		const dims = parseDims(match[3]);
+		if (!Number.isSafeInteger(n) || (match[1] !== "Audio" && n > count)) continue;
 		const to = match.index + match[0].length;
+		if (match[1] === "Audio") {
+			ranges.push({ from: match.index, to, matchEnd: to, atom: { type: "audio", n } });
+			continue;
+		}
+		const dims = parseDims(match[3]);
 		ranges.push({
 			from: match.index,
 			to,
@@ -52,24 +56,36 @@ export function legacyVisionRanges(text: string, count = Infinity): (RichTextAto
 	for (const match of text.matchAll(XML_VISION_TAG)) {
 		const kind = match[1];
 		const n = Number(match[2]);
-		if (!Number.isSafeInteger(n) || n > count) continue;
+		if (!Number.isSafeInteger(n) || (kind !== "AUD" && n > count)) continue;
 		let dims: { w: number; h: number } | undefined;
+		let duration: number | undefined;
 		let link: string | undefined;
 		for (const attr of (match[3] ?? "").matchAll(XML_ATTR)) {
 			if (attr[1] === "size") dims = parseDims(attr[2]);
-			else if (attr[1] === "path" && attr[2]) link = unescapeXml(attr[2]);
+			else if (attr[1] === "duration") {
+				const parsed = Number.parseFloat(attr[2] ?? "");
+				if (Number.isFinite(parsed) && parsed > 0) duration = parsed;
+			} else if (attr[1] === "path" && attr[2]) link = unescapeXml(attr[2]);
 		}
 		const to = match.index + match[0].length;
 		ranges.push({
 			from: match.index,
 			to,
 			matchEnd: to,
-			atom: {
-				type: kind === "VID" ? "video" : "image",
-				n,
-				...(dims ? { dims } : {}),
-				...(link ? { link } : {}),
-			},
+			atom:
+				kind === "AUD"
+					? {
+							type: "audio",
+							n,
+							...(duration !== undefined ? { duration } : {}),
+							...(link ? { link } : {}),
+						}
+					: {
+							type: kind === "VID" ? "video" : "image",
+							n,
+							...(dims ? { dims } : {}),
+							...(link ? { link } : {}),
+						},
 		});
 	}
 	ranges.sort((a, b) => a.from - b.from || b.to - a.to);

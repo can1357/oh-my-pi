@@ -17,12 +17,11 @@ import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import type {
 	AssistantMessage,
 	Context,
-	ImageContent,
 	Message,
 	Model,
 	StreamFunction,
 	StreamOptions,
-	TextContent,
+	UserContentBlock,
 	ToolChoice,
 } from "../types";
 import { normalizeSystemPrompts } from "../utils";
@@ -127,7 +126,7 @@ export async function getAppleFoundationModelsAvailability(): Promise<AppleFound
  * the prefix cache valid.
  */
 function toParts(
-	content: string | ReadonlyArray<TextContent | ImageContent>,
+	content: string | ReadonlyArray<UserContentBlock>,
 	supportsImages: boolean,
 	images: { count: number },
 ): Part[] {

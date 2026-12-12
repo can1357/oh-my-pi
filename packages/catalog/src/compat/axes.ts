@@ -211,6 +211,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	]),
 	"supports-developer-role": wire("supportsDeveloperRole", OAI),
 	"supports-image-detail-original": wire("supportsImageDetailOriginal", ["openai-responses"]),
+	"supports-video-read": wire("supportsVideoRead", ["openai-responses"]),
 	"supports-long-prompt-cache-retention": wire("supportsLongPromptCacheRetention", [...OAI, "bedrock"]),
 	"supports-multiple-system-messages": wire("supportsMultipleSystemMessages", ["openai"]),
 	"supports-named-tool-choice": wire("supportsNamedToolChoice", OAI),
@@ -513,7 +514,7 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"discovery-api": { key: "discoveryApi", set: "catalog", shape: "scalar" },
 	"edit-prompt-variant": { key: "editPromptVariant", set: "catalog", shape: "scalar", values: ["full", "compact"] },
 	"edit-revision": { key: "editRevision", set: "catalog", shape: "scalar" },
-	"input-modalities": { key: "inputModalities", set: "catalog", shape: "array", values: ["text", "image"] },
+	"input-modalities": { key: "inputModalities", set: "catalog", shape: "array", values: ["text", "image", "audio"] },
 	kind: { key: "kind", set: "catalog", shape: "scalar", values: MODEL_KINDS },
 	"web-search": {
 		key: "webSearch",

@@ -255,6 +255,7 @@ function buildStreamOptions(parsed: ParsedFormatRequest, model: Model<Api>, sign
 		opts.forceReasoningOff = options.forceReasoningOff;
 	}
 	if (options.hideThinkingSummary !== undefined) opts.hideThinkingSummary = options.hideThinkingSummary;
+	if (options.reasoningSummary !== undefined) opts.reasoningSummary = options.reasoningSummary;
 	if (options.taskBudget !== undefined) opts.taskBudget = options.taskBudget;
 	if (options.anthropicPrefixMismatchBehavior !== undefined) {
 		opts.anthropicPrefixMismatchBehavior = options.anthropicPrefixMismatchBehavior;
@@ -818,7 +819,7 @@ interface ModelListRow {
 	display_name: string;
 	context_length?: number;
 	max_output_tokens?: number;
-	input_modalities: ("text" | "image")[];
+	input_modalities: ("text" | "image" | "audio")[];
 	supports_tools?: boolean;
 }
 

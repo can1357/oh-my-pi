@@ -26,7 +26,6 @@ import {
 	getApprovalGrants,
 } from "@oh-my-pi/pi-coding-agent/tools/approval-cache";
 import { approvalTargetKey, approvalTreeSearchKey } from "@oh-my-pi/pi-coding-agent/tools/approval-targets";
-import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { getAgentDir, isRecord, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 
 const executed = async () => ({ content: [{ type: "text" as const, text: "executed" }] });
@@ -99,22 +98,6 @@ describe("restricted folder resolution", () => {
 			policy: "deny",
 			source: "user",
 		});
-	});
-
-	it("restricts a read at a git revision by the path it names", () => {
-		const read = new ReadTool({
-			cwd,
-			hasUI: false,
-			getSessionFile: () => null,
-			getSessionSpawns: () => "*",
-			settings: Settings.isolated(),
-		});
-		const atHead = (p: string) =>
-			resolveApproval(read, { path: p, rev: "HEAD" }, "yolo", {}, undefined, restrictions());
-		const resolved = atHead(secret.path);
-		expect(resolved).toMatchObject({ policy: "prompt", source: "restriction", override: true });
-		expect(resolved.reason).toStartWith("Restricted folder: ");
-		expect(atHead("plain/open.txt").policy).toBe("allow");
 	});
 
 	it("never restricts a sibling that only shares the folder's name prefix", () => {

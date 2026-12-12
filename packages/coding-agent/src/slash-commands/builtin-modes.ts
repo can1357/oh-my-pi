@@ -1,4 +1,5 @@
 import { clearSubmittedText, runWithDetachedDraft } from "./helpers/draft";
+import { feedback } from "../modes/view-model/chrome/status-notice";
 import { stripDraftPrefix } from "../modes/view-model/prompt/queue-input";
 import * as path from "node:path";
 import type { Api, Model } from "@oh-my-pi/pi-ai";
@@ -27,7 +28,7 @@ import {
 	isCleanModelPresetSwitch,
 	isValidModelPresetName,
 	type ModelPresetSession,
-	modelPresetSavedMessage,
+	modelPresetSaveOutcome,
 	saveModelPreset,
 } from "../config/model-presets";
 import { describeLoopCondition } from "../modes/loop-condition";
@@ -208,7 +209,7 @@ function speedToggle(name: "fast" | "ultrafast", description: string): SlashComm
 				}
 				return `${tier} mode ${enable ? "enabled" : "disabled"}.`;
 			},
-			{ toast: false },
+			feedback.state,
 		),
 	};
 }
@@ -746,8 +747,8 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 				ctx.statusLine.refresh();
 				ctx.updateEditorBorderColor();
 			}
-			if (outcome.failed || outcome.usage) ctx.showWarning(outcome.message);
-			else ctx.showStatus(outcome.message);
+			if (outcome.failed || outcome.usage || outcome.shadowed) ctx.showWarning(outcome.message);
+			else ctx.showStatus(outcome.message, outcome.changedConfig ? feedback.state : undefined);
 		},
 	},
 	{
@@ -842,7 +843,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			}
 			// thinking_level_changed refreshes the status line and editor border.
 			session.setThinkingLevel(resolved.level);
-			ctx.showStatus(`Thinking set to ${resolved.level}.`);
+			ctx.showStatus(`Thinking set to ${resolved.level}.`, feedback.state);
 		},
 	},
 ];
@@ -855,6 +856,7 @@ const NO_PRESETS_MESSAGE = "No model presets saved. Use /modelpreset save <name>
 
 interface PresetsCommandOutcome {
 	message: string;
+	shadowed?: boolean;
 	usage?: boolean;
 	failed?: boolean;
 	switched?: boolean;
@@ -882,7 +884,7 @@ async function runPresetsCommand(
 			return { message: `Invalid preset name "${name}": use a letter, then letters, digits, - or _`, usage: true };
 		}
 		saveModelPreset(settings, name);
-		return { message: modelPresetSavedMessage(settings, name), changedConfig: true };
+		return { ...modelPresetSaveOutcome(settings, name), changedConfig: true };
 	}
 	if (sub === "switch") {
 		const result = await applyModelPreset(settings, session, name);

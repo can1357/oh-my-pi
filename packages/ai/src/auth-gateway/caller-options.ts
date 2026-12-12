@@ -28,6 +28,7 @@ const OPTION_TIERS = {
 	disableReasoning: "client",
 	forceReasoningOff: "client",
 	hideThinkingSummary: "client",
+	reasoningSummary: "client",
 	thinkingProgressUpdates: "client",
 	thinkingBudgets: "client",
 	toolChoice: "client",

@@ -304,7 +304,7 @@ type OllamaDiscoveredModelMetadata = {
 	reasoning?: boolean;
 	/** `/api/show` `tools` capability; `undefined` when the server reports no capabilities. */
 	supportsTools?: boolean;
-	input: ("text" | "image")[];
+	input: ("text" | "image" | "audio")[];
 	contextWindow?: number;
 };
 

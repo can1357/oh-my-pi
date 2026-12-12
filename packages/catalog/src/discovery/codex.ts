@@ -313,7 +313,7 @@ interface ParsedCodexModelEntry {
 	reasoning: boolean | undefined;
 	supportsPersistentThinking?: boolean;
 	persistentTurnBudget: ModelSpec["persistentTurnBudget"];
-	input: ("text" | "image")[];
+	input: ("text" | "image" | "audio")[];
 	preferWebsockets: boolean;
 	useResponsesLite: boolean;
 	priority: number;
@@ -475,15 +475,15 @@ function parsePersistentTurnBudget(messages: unknown): ModelSpec["persistentTurn
 	return { budgetSeconds, ...(isPositiveU32(refresh) && { refreshIntervalSeconds: refresh }) };
 }
 
-function normalizeInputModalities(inputModalities: unknown): ("text" | "image")[] {
+function normalizeInputModalities(inputModalities: unknown): ("text" | "image" | "audio")[] {
 	if (!Array.isArray(inputModalities)) {
 		return ["text", "image"];
 	}
 
-	const set = new Set<"text" | "image">();
+	const set = new Set<"text" | "image" | "audio">();
 	for (const modality of inputModalities) {
 		const normalized = toNonEmptyString(modality)?.toLowerCase();
-		if (normalized === "text" || normalized === "image") {
+		if (normalized === "text" || normalized === "image" || normalized === "audio") {
 			set.add(normalized);
 		}
 	}
@@ -492,7 +492,7 @@ function normalizeInputModalities(inputModalities: unknown): ("text" | "image")[
 		return ["text", "image"];
 	}
 
-	const canonical: ("text" | "image")[] = ["text", "image"];
+	const canonical: ("text" | "image" | "audio")[] = ["text", "image", "audio"];
 	return canonical.filter(modality => set.has(modality));
 }
 
