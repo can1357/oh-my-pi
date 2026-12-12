@@ -37,7 +37,13 @@ import {
 import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
-import { formatModelStringWithRouting, resolveModelOverride } from "../config/model-resolver";
+import {
+	disabledModelPatterns,
+	formatModelString,
+	formatModelStringWithRouting,
+	resolveDisabledModelKeys,
+	resolveModelOverride,
+} from "../config/model-resolver";
 
 import type { Settings } from "../config/settings";
 import type { RetryErrorUpdate } from "../extensibility/shared-events";
@@ -2354,6 +2360,13 @@ export class TurnRecovery {
 				const resolved = resolveModelOverride([candidate.raw], this.#host.modelRegistry, this.#host.settings);
 				const candidateModel = resolved.model ?? this.#host.modelRegistry.find(candidate.provider, candidate.id);
 				if (!candidateModel || !this.#host.modelRegistry.hasConfiguredAuth(candidateModel)) continue;
+				if (
+					resolveDisabledModelKeys([candidateModel], disabledModelPatterns(this.#host.settings)).has(
+						formatModelString(candidateModel),
+					)
+				) {
+					continue;
+				}
 				if (cfgOffline.get(this.#host.settings) && candidateModel.provider !== currentModel.provider) continue;
 				const ceiling = this.#host.thinkingLevelCeiling(candidateModel);
 				if (ceiling !== undefined && !modelSupportsEffortCeiling(candidateModel, ceiling)) continue;
@@ -2454,6 +2467,13 @@ export class TurnRecovery {
 		const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
 		if (!candidate) {
 			throw new Error(`Retry fallback model not found: ${selector.raw}`);
+		}
+		if (
+			resolveDisabledModelKeys([candidate], disabledModelPatterns(this.#host.settings)).has(
+				formatModelString(candidate),
+			)
+		) {
+			return false;
 		}
 		if (cfgOffline.get(this.#host.settings) && candidate.provider !== this.#host.model()?.provider) return false;
 		const apiKey =
@@ -2589,6 +2609,13 @@ export class TurnRecovery {
 				const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
 				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
 				if (!candidate) continue;
+				if (
+					resolveDisabledModelKeys([candidate], disabledModelPatterns(this.#host.settings)).has(
+						formatModelString(candidate),
+					)
+				) {
+					continue;
+				}
 				if (cfgOffline.get(this.#host.settings) && candidate.provider !== sourceModel?.provider) continue;
 				// A candidate that would leave the request exactly as it is — same
 				// routed model, same effective thinking level — is not a switch, and

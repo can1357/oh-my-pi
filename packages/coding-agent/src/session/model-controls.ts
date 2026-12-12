@@ -20,16 +20,21 @@ import { classifyDifficulty } from "../auto-thinking/classifier";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import {
+	disabledModelPatterns,
 	disabledProviderIds,
+	filterAvailableModelsByDisabledPatterns,
 	filterAvailableModelsByEnabledPatterns,
 	findScopedModelIndex,
+	formatModelString,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
+	modelIsDisabled,
 	pickDefaultAvailableModel,
 	type ResolvedModelRoleValue,
 	resolveImplicitDefaultRole,
 	resolveModelOverride,
 	resolveModelRoleValue,
+	resolveDisabledModelKeys,
 } from "../config/model-resolver";
 import {
 	type FastServiceTier,
@@ -264,13 +269,20 @@ export class ModelControls {
 	restoreServiceTiers(tiers: ServiceTierByFamily): void {
 		this.#serviceTierByFamily = tiers;
 	}
+	/** Available models minus `disabledModels` denials (the chat selection pool). */
+	#availableModels(): Model[] {
+		return filterAvailableModelsByDisabledPatterns(
+			this.#host.modelRegistry.getAvailable(),
+			disabledModelPatterns(this.#host.settings),
+		);
+	}
+
 	resolveRoleModel(role: string): Model | undefined {
-		return resolveRoleModelFull(this.#host.settings, role, this.#host.modelRegistry.getAvailable(), this.#model)
-			.model;
+		return resolveRoleModelFull(this.#host.settings, role, this.#availableModels(), this.#model).model;
 	}
 
 	resolveRoleModelWithThinking(role: string): ResolvedModelRoleValue {
-		return resolveRoleModelFull(this.#host.settings, role, this.#host.modelRegistry.getAvailable(), this.#model);
+		return resolveRoleModelFull(this.#host.settings, role, this.#availableModels(), this.#model);
 	}
 
 	async setModel(
@@ -285,6 +297,9 @@ export class ModelControls {
 		const previousEditMode = this.#host.resolveActiveEditMode();
 		if (!this.#host.modelRegistry.hasConfiguredAuth(model)) {
 			throw new Error(`No API key for ${model.provider}/${model.id}`);
+		}
+		if (modelIsDisabled(model, this.#host.settings)) {
+			throw new Error(`Model "${formatModelString(model)}" is disabled by disabledModels`);
 		}
 
 		const targetModel = await this.#host.modelRegistry.refreshSelectedModelMetadata(model);
@@ -331,6 +346,9 @@ export class ModelControls {
 		if (!this.#host.modelRegistry.hasConfiguredAuth(model)) {
 			throw new Error(`No API key for ${model.provider}/${model.id}`);
 		}
+		if (modelIsDisabled(model, this.#host.settings)) {
+			throw new Error(`Model "${formatModelString(model)}" is disabled by disabledModels`);
+		}
 
 		// A caller that loaded the metadata ahead of time (auto-prewalk, while its judge ran) skips the second probe.
 		const targetModel = options?.metadataResolved
@@ -374,8 +392,10 @@ export class ModelControls {
 		const offline = cfgOffline.get(settings);
 		const provider = this.#model?.provider;
 		const disabled = disabledProviderIds(settings);
+		const disabledModels = resolveDisabledModelKeys(modelRegistry.getAvailable(), disabledModelPatterns(settings));
 		const models = modelRegistry.getAvailable().filter(model => {
 			if (disabled.has(model.provider) || (offline && model.provider !== provider)) return false;
+			if (disabledModels.has(formatModelString(model))) return false;
 			const ceiling = this.thinkingLevelCeilingFor(model);
 			return ceiling === undefined || modelSupportsEffortCeiling(model, ceiling);
 		});
@@ -426,7 +446,7 @@ export class ModelControls {
 	 * still guard on `models.length`).
 	 */
 	getRoleModelCycle(roleOrder: readonly string[]): RoleModelCycle | undefined {
-		const availableModels = this.#host.modelRegistry.getAvailable();
+		const availableModels = this.#availableModels();
 		if (availableModels.length === 0 || !this.#model) return undefined;
 		return resolveRoleModelCycle(
 			this.#host.settings,
@@ -519,7 +539,7 @@ export class ModelControls {
 
 	async #cycleAvailableModel(direction: "forward" | "backward"): Promise<ModelCycleResult | undefined> {
 		const previousEditMode = this.#host.resolveActiveEditMode();
-		const availableModels = this.#host.modelRegistry.getAvailable();
+		const availableModels = this.#availableModels();
 		if (availableModels.length <= 1) return undefined;
 
 		const currentModel = this.#model;
@@ -548,15 +568,14 @@ export class ModelControls {
 	}
 
 	/**
-	 * Get all available models with valid API keys, filtered by `enabledModels` when configured.
+	 * Get all available models with valid API keys, filtered by `enabledModels`/`disabledModels` when configured.
 	 * `roleLookup` resolves role aliases in the patterns (default: the current roles).
 	 * See {@link filterAvailableModelsByEnabledPatterns} for supported pattern forms and limitations.
 	 */
 	getAvailableModels(roleLookup?: ModelRoleLookup): Model[] {
 		const all = this.#host.modelRegistry.getAvailable();
 		const patterns = cfgEnabledModels.get(this.#host.settings);
-		if (!patterns || patterns.length === 0) return all;
-		return filterAvailableModelsByEnabledPatterns(all, patterns, this.#host.settings, roleLookup);
+		return filterAvailableModelsByEnabledPatterns(all, patterns ?? [], this.#host.settings, roleLookup);
 	}
 
 	/**

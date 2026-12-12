@@ -6,9 +6,12 @@ import { prompt } from "@oh-my-pi/pi-utils";
 import { extractTextContent } from "../commit/utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import {
+	disabledModelPatterns,
 	expandRoleAlias,
 	extractExplicitThinkingSelector,
+	filterAvailableModelsByDisabledPatterns,
 	getModelMatchPreferences,
+	modelIsDisabled,
 	resolveModelFromString,
 } from "../config/model-resolver";
 import imageQuestionSystemPromptTemplate from "../prompts/tools/image-question-system.md" with { type: "text" };
@@ -53,6 +56,11 @@ export function resolveImageQuestionModel(session: ToolSession): ResolvedImageQu
 				`Active model ${active.provider}/${active.id} does not support image input, and images.questionRouting=active keeps image questions on the active model.`,
 			);
 		}
+		if (modelIsDisabled(active, session.settings)) {
+			throw new ToolError(
+				`Active model ${active.provider}/${active.id} is disabled by disabledModels, and images.questionRouting=active keeps image questions on the active model.`,
+			);
+		}
 		return { model: active, selectedPattern: activeModelPattern };
 	}
 
@@ -66,12 +74,18 @@ export function resolveImageQuestionModel(session: ToolSession): ResolvedImageQu
 	const offlineProvider = offline ? session.getActiveModel?.()?.provider : undefined;
 	let availableModels: Model<Api>[] = [];
 	if (!offline) {
-		availableModels = modelRegistry.getAvailable();
+		availableModels = filterAvailableModelsByDisabledPatterns(
+			modelRegistry.getAvailable(),
+			disabledModelPatterns(session.settings),
+		);
 		if (availableModels.length === 0) {
 			throw new ToolError("No models available for image questions.");
 		}
 	} else if (offlineProvider) {
-		availableModels = modelRegistry.getAvailableForProviders(new Set([offlineProvider]));
+		availableModels = filterAvailableModelsByDisabledPatterns(
+			modelRegistry.getAvailableForProviders(new Set([offlineProvider])),
+			disabledModelPatterns(session.settings),
+		);
 	}
 
 	const matchPreferences = getModelMatchPreferences(session.settings);

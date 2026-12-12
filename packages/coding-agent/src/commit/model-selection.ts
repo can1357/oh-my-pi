@@ -4,6 +4,8 @@ import { roleDefaultModels } from "@oh-my-pi/pi-catalog/compat/behavior";
 import type { ApiKeyResolverRegistry } from "../config/api-key-resolver";
 import {
 	getModelMatchPreferences,
+	disabledModelPatterns,
+	filterAvailableModelsByDisabledPatterns,
 	type ModelLookupRegistry,
 	parseModelPattern,
 	resolveModelRoleValue,
@@ -65,7 +67,10 @@ export async function resolveSmolModel(
 	fallbackModel: Model<Api>,
 	fallbackApiKey: ApiKey,
 ): Promise<ResolvedCommitModel> {
-	const available = modelRegistry.getAvailable();
+	const available = filterAvailableModelsByDisabledPatterns(
+		modelRegistry.getAvailable(),
+		disabledModelPatterns(settings),
+	);
 	const resolvedSmol = resolveRoleSelection(["smol"], settings, available);
 	if (resolvedSmol?.model) {
 		const apiKey = await modelRegistry.getApiKey(resolvedSmol.model);

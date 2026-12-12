@@ -8,7 +8,7 @@ Primary implementation files:
 
 - `packages/coding-agent/src/config/model-registry.ts` — loads built-in + custom models, provider overrides, runtime discovery, auth integration
 - `packages/coding-agent/src/config/model-resolver.ts` — parses model patterns and selects initial/smol/slow models
-- `packages/coding-agent/src/config/model-settings.ts` — model selection settings (`modelRoles`, `enabledModels`, `disabledProviders`, `modelProviderOrder`, `cycleOrder`)
+- `packages/coding-agent/src/config/model-settings.ts` — model selection settings (`modelRoles`, `enabledModels`, `disabledModels`, `disabledProviders`, `modelProviderOrder`, `cycleOrder`)
 - `packages/coding-agent/src/session/settings.ts` — provider transport preferences (`providers.*`)
 - `packages/coding-agent/src/config/models-config.ts` and `models-config-schema-bundle.ts` — custom provider/model validation
 - `packages/coding-agent/src/session/auth-storage.ts` — re-exports `AuthStorage` from `@oh-my-pi/pi-ai`; credential precedence is implemented in `packages/ai/src/auth/cascade.ts`
@@ -1044,6 +1044,7 @@ Related settings:
 
 - `modelRoles` (record)
 - `enabledModels` (scoped pattern list)
+- `disabledModels` (scoped pattern list)
 - `modelProviderOrder` (provider precedence when equivalent concrete choices share an id)
 - `providers.kimiApiFormat` (`auto|openai|anthropic`; `auto` follows server-declared model metadata)
 - `providers.openaiWebsockets` (`auto|off|on` websocket preference for OpenAI Codex transport)
@@ -1055,7 +1056,9 @@ accept exact selectors, globs, and fuzzy matches. The resulting scope restricts 
 (Ctrl+P cycling, the startup model, chat roles in `/model`); judge, search, image, and speech
 models stay available for their roles, so entries naming them are accepted but have no effect.
 
-`enabledModels` and `disabledProviders` entries may also be scoped to a path prefix:
+`disabledModels` is the matching deny-list: exact selectors and globs (with optional `:thinkingLevel` suffixes; fuzzy substrings and role aliases are intentionally not honored, so a rule's meaning cannot change with catalog composition), applied after the `enabledModels` scope and taking precedence over it. Patterns evaluate in order and the last match wins — a plain pattern disables its matches, a `!`-prefixed pattern re-enables them, so `["kilo/*:free", "!kilo/meta/muse-ember-1.1:free"]` hides every free variant except one. In denylist globs `*` also crosses `/`, because aggregator ids embed slashes (`kilo/meta/...`) that segment globbing cannot express. Disabled models are removed from selection everywhere (picker, Ctrl+P cycling, `omp models`, startup and role resolution); an explicit `--model` naming one is refused with a diagnostic instead of silently spending on it. Empty means nothing is denied.
+
+`enabledModels`, `disabledModels`, and `disabledProviders` entries may also be scoped to a path prefix:
 
 ```yaml
 enabledModels:
@@ -1070,7 +1073,7 @@ disabledProviders:
         - anthropic
 ```
 
-String entries apply everywhere. Scoped entries apply when the current working directory is the configured path or one of its subdirectories. Use `path`, `paths`, `pathPrefix`, or `pathPrefixes`; use `models` for `enabledModels`, `providers` for either provider setting, or `values` for any of them.
+String entries apply everywhere. Scoped entries apply when the current working directory is the configured path or one of its subdirectories. Use `path`, `paths`, `pathPrefix`, or `pathPrefixes`; use `models` for `enabledModels`/`disabledModels`, `providers` for either provider setting, or `values` for any of them.
 
 ## `/model` and `omp models`
 

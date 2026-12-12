@@ -4,6 +4,23 @@
 
 ### Added
 
+- Repeated thinking-only reasoning-extraction refusals can recover without sharing tool output with another model: omp tries configured fallbacks first, then one lower-effort request when available. The next tool round uses the original effort.
+- `/handoff --local` saves a reviewable brief for a fresh session in the same workspace, even if the provider refuses or is offline. It includes the task, tool outcomes and paths named by calls, not assistant reasoning or raw tool output.
+- Turn on `providers.anthropic.dumpRefusals` (Settings → Providers → Privacy → Save Refused Requests) to save each request Claude refuses, with the reply streamed before the refusal, to `~/.omp/logs/http-400-requests/`
+- With Save Refused Requests on, `refusal-<request id>.txt` lists each response event in arrival order, with timing, block changes and token counts. Raw payloads stay in a separate private log.
+- Run a command without sending your draft: Enter on `/ultrafas` toggles Ultrafast, and picking `status` after `/advisor ` runs `/advisor status`. Tab completes a command name or runs the highlighted subcommand.
+- Tern can move the session from the folder in its composer bar: the directory picked there runs through `/move`
+- Opt-in `providers.webSearchProviderChoice` lets the model pick one search engine from your configured web chain per `web_search` call; a picked engine fails instead of falling back ([#21775](https://github.com/can1357/oh-my-pi/pull/21775) by [@Xytronix](https://github.com/Xytronix))
+- Viewing a subagent shows the shared context its batch was spawned with above its assignment, folded until you expand it (subagents spawned from now on)
+- **Live tangents in Tern**: a running `/tan` shows as a card at the end of the chat while you keep talking to the main agent: the call it is running, or the last lines it thinks or writes. Once it finishes, the card shows its report in full with its time, tokens and cost. Click the card's header to message the tangent from the composer; its answer lands as a card of its own.
+- New `disabledModels` deny-list setting hides individual models from the picker and blocks them from role, fallback, and CLI selection, complementing the `enabledModels` allow-list. Patterns use the same selector syntax, evaluate in order (`!` re-enables exceptions), and take precedence over `enabledModels` ([#22533](https://github.com/can1357/oh-my-pi/pull/22533) by [@Golden0Voyager](https://github.com/Golden0Voyager))
+- `omp -p --output-schema <json|path>` ends a headless run with a `yield` shaped by your schema, also under `--no-tools`: text mode prints only the JSON, the mode is `strict` unless you pass `--output-schema-mode permissive`, and a run without a valid result exits 4 ([#22397](https://github.com/can1357/oh-my-pi/pull/22397) by [@Dangerboi](https://github.com/Dangerboi))
+- Escape on a turn that has not produced any output yet (no text, reasoning, or tool call) withdraws it and returns the prompt to the editor, instead of leaving an empty interrupted turn
+- Large `read` tool results on Google AI Ultra Gemini 4 Carbon now render as snapcompact frames on the direct Google Interactions endpoint when `snapcompact.toolResults` is on ([#22401](https://github.com/can1357/oh-my-pi/pull/22401) by [@will-bogusz](https://github.com/will-bogusz))
+- `mnemopi.denseMinCosine` sets the cosine a memory needs to count as a vector-only recall hit, overriding the per-model default and `MNEMOPI_DENSE_MIN_COSINE` ([#21805](https://github.com/can1357/oh-my-pi/issues/21805))
+- JS eval cells can cancel a single tool call: `tool.<name>(args, { signal })` aborts that call on the host (a running `bash` command is killed) while the cell and its other calls keep running. The call settles as the tool does when aborted, and an already-aborted signal rejects without starting it ([#22369](https://github.com/can1357/oh-my-pi/pull/22369) by [@gregheerkens](https://github.com/gregheerkens)).
+- Expanded `git://` with `git://status`, `git://log`, `..`/`...` diff ranges, and `?stat=1`/`?path=` filters ([#22495](https://github.com/can1357/oh-my-pi/pull/22495) by [@asuffield](https://github.com/asuffield)).
+- `read` accepts a `rev` parameter to inspect files and directories at any git revision without checking it out ([#22497](https://github.com/can1357/oh-my-pi/pull/22497) by [@asuffield](https://github.com/asuffield)).
 - Choose `/effort persistent` or `--thinking persistent` on supported Codex models such as GPT-6.3 Astra for long-running work with a renewable task deadline.
 - Read a file or directory at a Git revision with `git://show/<rev>:<path>`, without checking it out.
 

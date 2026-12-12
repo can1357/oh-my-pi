@@ -16933,7 +16933,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				// Saved selectors may carry a thinking suffix; compare resolved models.
 				const savedModel =
 					targetModelStrings.length > 0
-						? resolveSessionModelSelector(this.#modelRegistry, targetModelStrings[0])?.model
+						? resolveSessionModelSelector(this.#modelRegistry, targetModelStrings[0], this.settings)?.model
 						: undefined;
 				if (explicitModel && !routedModelsAreEqual(savedModel, targetModel)) {
 					this.sessionManager.appendModelChange(formatModelStringWithRouting(targetModel));
@@ -17154,7 +17154,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async #resolveSessionModel(selectors: readonly string[]): Promise<Model | undefined> {
 		const resolve = (): Model | undefined => {
 			for (const selector of selectors) {
-				const restored = resolveSessionModelSelector(this.#modelRegistry, selector);
+				const restored = resolveSessionModelSelector(this.#modelRegistry, selector, this.settings);
 				if (restored) return restored.model;
 			}
 			return undefined;

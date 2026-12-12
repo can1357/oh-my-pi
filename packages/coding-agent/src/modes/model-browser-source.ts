@@ -1,11 +1,12 @@
 import { type Model, resolveModelServiceTier, type ServiceTier, shouldSendServiceTier } from "@oh-my-pi/pi-ai";
 import { findActiveModelPreset, getModelPresetNames } from "../config/model-presets";
-import { resolveModelRoleValue, rolePriorityDefaults } from "../config/model-resolver";
+import { resolveDisabledModelKeys, resolveModelRoleValue, rolePriorityDefaults } from "../config/model-resolver";
 import { getKnownRoleIds, getRoleInfo } from "../config/model-roles";
 import type { Settings } from "../config/settings";
 import { describeModelCompactionPoint } from "../session/model-compaction-threshold";
 import {
 	cfgCycleOrder,
+	cfgDisabledModels,
 	cfgDisabledProviders,
 	cfgModelProviderOrder,
 	cfgModelRoleStorage,
@@ -73,5 +74,6 @@ export function createModelBrowserSource(
 		resolveRoleValue: (value, models, roleLookup) => resolveModelRoleValue(value, models, { settings, roleLookup }),
 		getModelPresets: () => ({ names: getModelPresetNames(settings), active: findActiveModelPreset(settings) }),
 		compactionPointFor: model => describeModelCompactionPoint(settings, model),
+		disabledModelKeys: models => resolveDisabledModelKeys(models, cfgDisabledModels.get(settings)),
 	};
 }

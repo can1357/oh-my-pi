@@ -132,6 +132,8 @@ export interface ModelBrowserSource extends ModelRoleLookup {
 	resolveRoleValue(value: string | undefined, models: Model[], roleLookup?: ModelRoleLookup): ResolvedModelRoleValue;
 	/** Auto-compaction point for `model`; absent hosts show no compaction fact. */
 	compactionPointFor?(model: Model): ModelCompactionPoint | undefined;
+	/** `provider/modelId` keys among `models` that `disabledModels` denies; absent hosts deny nothing. */
+	disabledModelKeys?(models: readonly Model[]): ReadonlySet<string>;
 }
 
 /** One selectable row. `selector` is a canonical model key or a host-specific virtual key (`@smol`). */
@@ -573,11 +575,21 @@ interface SessionModelScopeInputs {
 	error: string | undefined;
 }
 
-function readScopeInputs(registry: ModelBrowserRegistry, scopedModels: ReadonlyArray<Model>): SessionModelScopeInputs {
+function readScopeInputs(
+	registry: ModelBrowserRegistry,
+	scopedModels: ReadonlyArray<Model>,
+	settings?: ModelBrowserSource,
+): SessionModelScopeInputs {
+	const hideDisabledChat = (models: ReadonlyArray<Model>): ReadonlyArray<Model> => {
+		const disabledKeys = settings?.disabledModelKeys?.(models);
+		return disabledKeys && disabledKeys.size > 0
+			? models.filter(model => modelKind(model) !== "chat" || !disabledKeys.has(`${model.provider}/${model.id}`))
+			: models;
+	};
 	if (scopedModels.length > 0) {
 		try {
-			const pool = scopedRolePool(scopedModels, registry);
-			return { scoped: scopedModels, allModels: pool, roleModels: pool, error: undefined };
+			const pool = hideDisabledChat(scopedRolePool(scopedModels, registry));
+			return { scoped: hideDisabledChat(scopedModels), allModels: pool, roleModels: pool, error: undefined };
 		} catch (cause) {
 			return { scoped: scopedModels, allModels: scopedModels, roleModels: scopedModels, error: errorMessage(cause) };
 		}
@@ -589,7 +601,7 @@ function readScopeInputs(registry: ModelBrowserRegistry, scopedModels: ReadonlyA
 	const allModels = registry.getAll("all");
 	let roleModels: ReadonlyArray<Model>;
 	try {
-		roleModels = registry.getAvailable("all");
+		roleModels = hideDisabledChat(registry.getAvailable("all"));
 	} catch (cause) {
 		error = errorMessage(cause);
 		roleModels = [];
@@ -602,7 +614,14 @@ function* scopeFromInputs(
 	inputs: SessionModelScopeKey,
 ): Generator<void, SessionModelScope, undefined> {
 	const { allModels, roleModels, scoped, mruOrder, error } = inputs;
-	const roles = yield* roleAssignmentsWork(settings, allModels, roleModels);
+	const disabledKeysAll = settings.disabledModelKeys?.(allModels);
+	const roleCatalog =
+		disabledKeysAll && disabledKeysAll.size > 0
+			? allModels.filter(
+					model => modelKind(model) !== "chat" || !disabledKeysAll.has(`${model.provider}/${model.id}`),
+				)
+			: allModels;
+	const roles = yield* roleAssignmentsWork(settings, roleCatalog, roleModels);
 	const availableItems = buildBrowserItems(roleModels);
 	yield;
 	sortModelItems(availableItems, { roles, mruOrder });
@@ -613,6 +632,10 @@ function* scopeFromInputs(
 		// scopedRolePool appended non-chat runners; only explicit entries are session picks.
 		const listed = new Set(scoped);
 		items = availableItems.filter(item => listed.has(item.model));
+	}
+	const disabledKeys = settings.disabledModelKeys?.(availableItems.map(item => item.model));
+	if (disabledKeys && disabledKeys.size > 0) {
+		items = items.filter(item => modelKind(item.model) !== "chat" || !disabledKeys.has(item.selector));
 	}
 	return { items, availableItems, catalogModels: allModels, roles, mruOrder, error };
 }
@@ -693,7 +716,7 @@ export function* sessionModelScopeWork(
 ): Generator<void, SessionModelScope, undefined> {
 	const key: SessionModelScopeKey = {
 		// Reading the models can materialize the snapshot: read its revision afterwards.
-		...readScopeInputs(registry, scopedModels),
+		...readScopeInputs(registry, scopedModels, settings),
 		catalogRevision: registry.catalogRevision,
 		preferences: settings.preferences ?? settings,
 		revision: settings.revision,

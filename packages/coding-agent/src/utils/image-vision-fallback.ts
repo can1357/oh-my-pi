@@ -28,7 +28,9 @@ import { extractTextContent } from "../commit/utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
 import {
+	disabledModelPatterns,
 	expandRoleAlias,
+	filterAvailableModelsByDisabledPatterns,
 	formatModelString,
 	getModelMatchPreferences,
 	resolveModelFromString,
@@ -136,9 +138,12 @@ function formatImageBlock(localUrl: string, description: string): string {
  * Offline mode (`models.offline`) keeps every candidate on the active model's provider.
  */
 function resolveVisionModel(deps: DescribeAttachedImagesDeps): Model<Api> | undefined {
-	const available = cfgOffline.get(deps.settings)
-		? deps.modelRegistry.getAvailableForProviders(new Set([deps.activeModel.provider]))
-		: deps.modelRegistry.getAvailable();
+	const available = filterAvailableModelsByDisabledPatterns(
+		cfgOffline.get(deps.settings)
+			? deps.modelRegistry.getAvailableForProviders(new Set([deps.activeModel.provider]))
+			: deps.modelRegistry.getAvailable(),
+		disabledModelPatterns(deps.settings),
+	);
 	if (available.length === 0) return undefined;
 	const preferences = getModelMatchPreferences(deps.settings);
 	const resolvePattern = (pattern: string | undefined): Model<Api> | undefined => {

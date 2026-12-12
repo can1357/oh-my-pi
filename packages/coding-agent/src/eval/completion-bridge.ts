@@ -31,6 +31,8 @@ import {
 	formatModelString,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
+	disabledModelPatterns,
+	filterAvailableModelsByDisabledPatterns,
 	type ModelLookupRegistry,
 	resolveExplicitModelRole,
 	resolveModelFromString,
@@ -274,7 +276,10 @@ function resolveTierCandidates(tier: CompletionTier, session: ToolSession): Comp
 	const modelRegistry = session.modelRegistry;
 	if (!modelRegistry) return [];
 	const lookup = completionModelLookup(session, modelRegistry);
-	const available = lookup.getAvailable();
+	const available = filterAvailableModelsByDisabledPatterns(
+		lookup.getAvailable(),
+		disabledModelPatterns(session.settings),
+	);
 	if (available.length === 0) return [];
 
 	const matchPreferences = getModelMatchPreferences(session.settings);

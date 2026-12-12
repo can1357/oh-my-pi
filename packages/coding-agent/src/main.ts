@@ -53,13 +53,17 @@ import { formatModelSelectorValue, MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuf
 import { registerDebugSignal } from "./debug/debug-request";
 import { type ConfiguredThinkingLevel, sanitizeDisplayWarnings } from "./utils/render-utils";
 import {
+	disabledModelPatterns,
 	disabledProviderIds,
 	expandRoleAlias,
+	formatModelString,
 	formatModelStringWithRouting,
 	getModelMatchPreferences,
+	modelIsDisabled,
 	modelSelectorProviderHint,
 	resolveCliModel,
 	resolveConfiguredModelPatterns,
+	resolveDisabledModelKeys,
 	resolveModelRoleValue,
 	resolveModelScope,
 	type ScopedModel,
@@ -209,7 +213,13 @@ import {
 	cfgSessionWarnCost,
 	cfgSessionWorktreeScope,
 } from "./session/settings";
-import { cfgDisabledProviders, cfgEnabledModels, cfgModelProviderOrder, cfgModelRoles } from "./config/model-settings";
+import {
+	cfgDisabledModels,
+	cfgDisabledProviders,
+	cfgEnabledModels,
+	cfgModelProviderOrder,
+	cfgModelRoles,
+} from "./config/model-settings";
 import { cfgTaskAgentIdleTtlMs, cfgTaskMaxRecursionDepth } from "./task/settings";
 import { canSpawnAtDepth } from "./task/types";
 import { cfgSkillsIncludeSkills } from "./extensibility/settings";
@@ -1183,19 +1193,24 @@ export async function resolveScopedModels(
 	const modelPatterns = parsed.models ?? cfgEnabledModels.get(activeSettings);
 	if (!modelPatterns || modelPatterns.length === 0) return [];
 	await hydrateModelCaches?.();
-	const preferences = getModelMatchPreferences(activeSettings);
-	const scopedModels = await resolveModelScope(modelPatterns, modelRegistry, preferences, activeSettings);
+	const scopedModels = await resolveScope(modelPatterns, modelRegistry, activeSettings);
 	if (scopedModels.length > 0 || modelRegistry.getDiscoverableProviders().length === 0) return scopedModels;
 	await modelRegistry.refresh("online-if-uncached");
-	return await resolveModelScope(modelPatterns, modelRegistry, preferences, activeSettings);
+	return await resolveScope(modelPatterns, modelRegistry, activeSettings);
 }
 
-function resolveScope(
+async function resolveScope(
 	patterns: string[],
 	modelRegistry: Pick<ModelRegistry, "getAvailable">,
 	activeSettings: Settings,
 ): Promise<ScopedModel[]> {
-	return resolveModelScope(patterns, modelRegistry, getModelMatchPreferences(activeSettings), activeSettings);
+	const scoped = await resolveModelScope(
+		patterns,
+		modelRegistry,
+		getModelMatchPreferences(activeSettings),
+		activeSettings,
+	);
+	return scoped.filter(entry => !modelIsDisabled(entry.model, activeSettings));
 }
 
 /**
@@ -1272,6 +1287,7 @@ export async function rebuildScopedModels(
 
 const cfgScopedModelInputs = combine({
 	enabledModels: cfgEnabledModels,
+	disabledModels: cfgDisabledModels,
 	disabledProviders: cfgDisabledProviders,
 	modelProviderOrder: cfgModelProviderOrder,
 	// Role aliases in `enabledModels` (`@slow`) resolve through the current roles.
@@ -1291,7 +1307,8 @@ export function watchScopedModelSettings(
 ): void {
 	const stop = cfgScopedModelInputs.listen(activeSettings, async (next, previous) => {
 		const providersChanged = !Bun.deepEquals(next.disabledProviders, previous.disabledProviders);
-		if (parsed.models && !providersChanged) return;
+		const disabledModelsChanged = !Bun.deepEquals(next.disabledModels, previous.disabledModels);
+		if (parsed.models && !providersChanged && !disabledModelsChanged) return;
 		if (providersChanged) await modelRegistry.reapplyModelPolicies();
 		if (session.isDisposed) return;
 		const patterns = parsed.models ?? cfgEnabledModels.get(activeSettings);
@@ -1621,6 +1638,17 @@ export async function buildSessionOptions(
 		const exact = provider
 			? tryResolveExplicitProviderCliModel(parsed.provider, selector, modelRegistry, disabledProviders)
 			: undefined;
+		// The explicit fast path bypasses resolveCliModel's denylist check; refuse a disabled pin here too.
+		if (
+			exact?.model &&
+			resolveDisabledModelKeys([exact.model], disabledModelPatterns(activeSettings)).has(
+				formatModelString(exact.model),
+			)
+		) {
+			exitWithError(
+				`Model "${formatModelString(exact.model)}" is disabled by disabledModels. Remove the matching pattern from disabledModels to use "${selector}".`,
+			);
+		}
 		// A slash can also belong to a flat id (an aggregator roster): only an exact provider-local winner skips the fallback.
 		if (!exact) await hydrateModelCaches();
 		const resolved =
@@ -1636,6 +1664,9 @@ export async function buildSessionOptions(
 		// Deferring a disabled pin to post-extension resolution would let it through (#13079).
 		if (resolved.disabledProvider !== undefined) {
 			exitWithError(resolved.error ?? `Provider "${resolved.disabledProvider}" is disabled.`);
+		}
+		if (resolved.disabledModel !== undefined) {
+			exitWithError(resolved.error ?? `Model "${resolved.disabledModel}" is disabled by disabledModels.`);
 		}
 		if ((resolved.configuredPatternIndex ?? 0) > 0) {
 			// Extensions may register an earlier configured role candidate.
@@ -1711,7 +1742,7 @@ export async function buildSessionOptions(
 			modelRegistry,
 			modelMatchPreferences,
 			disabledProviders,
-			{ deferUnregistered: true },
+			{ deferUnregistered: true, settings: activeSettings },
 		);
 		if (selection.deferred) {
 			// Preserve role fallback order until extensions have registered their providers.
@@ -1728,7 +1759,12 @@ export async function buildSessionOptions(
 	if (parsed.planYolo) {
 		await hydrateModelCaches();
 		const rolePattern = expandRoleAlias(parsed.planYoloInto ?? "@smol", activeSettings);
-		const resolved = resolveCliModel({ cliModel: rolePattern, modelRegistry, preferences: modelMatchPreferences });
+		const resolved = resolveCliModel({
+			cliModel: rolePattern,
+			modelRegistry,
+			settings: activeSettings,
+			preferences: modelMatchPreferences,
+		});
 		if (resolved.warning) warn(resolved.warning);
 		if (resolved.error || !resolved.model) {
 			throw new Error(resolved.error ?? `Model "${parsed.planYoloInto ?? "@smol"}" not found`);
