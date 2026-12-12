@@ -119,30 +119,31 @@ provider "openai" {
 			supports-tools #false
 		}
 		// Select these models directly for both generation and edits, without
-		// requiring a Responses carrier. Text input and image output rates:
-		// https://developers.openai.com/api/docs/pricing
-		model "gpt-image-2.5-sunburst" name="GPT Image 2.5 Sunburst" api="openai-images" {
+		// requiring a Responses carrier. `precedence="seed"` keeps that route when
+		// discovery later serves these ids under `kind-apis` (Responses for images).
+		// Text input and image output rates: https://developers.openai.com/api/docs/pricing
+		model "gpt-image-2.5-sunburst" name="GPT Image 2.5 Sunburst" api="openai-images" precedence="seed" {
 			reasoning #false
 			input "text" "image"
 			cost input=5 output=30 cache-read=1.25 cache-write=0
 			limits
 			supports-tools #false
 		}
-		model "gpt-image-2.5-flare" name="GPT Image 2.5 Flare" api="openai-images" {
+		model "gpt-image-2.5-flare" name="GPT Image 2.5 Flare" api="openai-images" precedence="seed" {
 			reasoning #false
 			input "text" "image"
 			cost input=5 output=30 cache-read=1.25 cache-write=0
 			limits
 			supports-tools #false
 		}
-		model "gpt-image-2.6-sunburst" name="GPT Image 2.6 Sunburst" api="openai-images" {
+		model "gpt-image-2.6-sunburst" name="GPT Image 2.6 Sunburst" api="openai-images" precedence="seed" {
 			reasoning #false
 			input "text" "image"
 			cost input=5 output=30 cache-read=1.25 cache-write=0
 			limits
 			supports-tools #false
 		}
-		model "gpt-image-2.6-flare" name="GPT Image 2.6 Flare" api="openai-images" {
+		model "gpt-image-2.6-flare" name="GPT Image 2.6 Flare" api="openai-images" precedence="seed" {
 			reasoning #false
 			input "text" "image"
 			cost input=5 output=30 cache-read=1.25 cache-write=0

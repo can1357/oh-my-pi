@@ -1,6 +1,7 @@
 import { expect, test } from "bun:test";
+import { bundledSeedRows } from "../scripts/generate-models";
 import { buildModel } from "../src/build";
-import { seedModels } from "../src/compat/providers";
+import { providerEntry, seedModels } from "../src/compat/providers";
 import type { Api } from "../src/types";
 import { spec } from "./helpers/ucatalog2";
 
@@ -43,6 +44,22 @@ test("OpenAI Sunburst and Flare use the Images API without a Responses carrier",
 			input: ["text", "image"],
 		});
 	}
+});
+
+test("OpenAI direct-Images rows outrank a discovered same-id Responses row", () => {
+	// The seed pass runs after upstream dedup and is prepended, so its rows win.
+	const openai = providerEntry("openai")!;
+	const ids = (precedence: "upstream" | "seed") =>
+		bundledSeedRows(openai, precedence, [], new Set()).map(model => model.id);
+	expect(ids("seed").sort()).toEqual([
+		"gpt-image-2.5-flare",
+		"gpt-image-2.5-sunburst",
+		"gpt-image-2.6-flare",
+		"gpt-image-2.6-sunburst",
+	]);
+	// The rest of the block keeps upstream precedence, so discovery still refreshes Daybreak.
+	expect(ids("upstream")).toContain("daybreak-blue-latest");
+	expect(ids("upstream").filter(id => id.startsWith("gpt-image-"))).toEqual([]);
 });
 
 test("api-level kinds and chat providers' grounding capability", () => {

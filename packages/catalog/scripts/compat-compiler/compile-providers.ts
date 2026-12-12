@@ -73,7 +73,7 @@ true satisfies _MissingKnownApis extends never ? true : ["KNOWN_APIS is missing 
 const BUNDLE_POLICIES = ["always", "fallback", "empty", "never"] as const satisfies readonly SeedBundlePolicy[];
 const DEFAULT_BUNDLE: SeedBundlePolicy = "always";
 const SEED_PROPS = ["api", "base-url", "bundle", "precedence"] as const;
-const MODEL_PROPS = ["name", "api", "base-url"] as const;
+const MODEL_PROPS = ["name", "api", "base-url", "precedence"] as const;
 const COST_PROPS = ["input", "output", "cache-read", "cache-write"] as const;
 const LIMIT_PROPS = ["context", "max-tokens"] as const;
 const DISCOVERY_PROPS = ["label", "oauth-provider", "allow-unauthenticated"] as const;
@@ -318,6 +318,7 @@ function parseSeed(node: KdlNodeView, provider: string): ParsedSeed {
 	if (precedence !== "upstream" && precedence !== "seed") malformed(node);
 	const defaults: SeedDefaults = { api: propApi(node), baseUrl: propString(node, "base-url") };
 	const models: CompiledSeedModel[] = [];
+	let modelPrecedence: Record<string, "upstream" | "seed"> | undefined;
 	let modelsFrom: string | undefined;
 	for (const child of node.children) {
 		switch (child.name) {
@@ -327,6 +328,20 @@ function parseSeed(node: KdlNodeView, provider: string): ParsedSeed {
 					throw new CompatCompileError(child.file, child.line, `duplicate seed model \`${model.id}\``);
 				}
 				models.push(model);
+				const own = propString(child, "precedence");
+				if (own !== undefined && own !== "upstream" && own !== "seed") malformed(child);
+				if (own !== undefined && own !== precedence) {
+					// Split rows land in two generator passes; `empty` would see the first pass's rows.
+					if (bundle === "empty") {
+						throw new CompatCompileError(
+							child.file,
+							child.line,
+							'model precedence cannot differ under bundle "empty"',
+						);
+					}
+					modelPrecedence ??= {};
+					modelPrecedence[model.id] = own;
+				}
 				break;
 			}
 			case "models-from":
@@ -340,7 +355,11 @@ function parseSeed(node: KdlNodeView, provider: string): ParsedSeed {
 		}
 	}
 	if (models.length === 0 && modelsFrom === undefined) malformed(node);
-	return { seed: { bundle: bundle ?? DEFAULT_BUNDLE, precedence, models }, modelsFrom, node };
+	return {
+		seed: { bundle: bundle ?? DEFAULT_BUNDLE, precedence, ...(modelPrecedence && { modelPrecedence }), models },
+		modelsFrom,
+		node,
+	};
 }
 
 function parseKindApis(node: KdlNodeView): Partial<Record<KindApiKind, Api>> {

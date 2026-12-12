@@ -19,7 +19,7 @@ import { buildModel } from "../src/build";
 import { isExcludedModel, isRetiredProvider } from "../src/compat/behavior";
 import { collapseVariants } from "../src/compat/collapse";
 import { isKimiCodeEndpoint } from "../src/compat/kimi-code";
-import { providerBaseUrl, providerEntries, providerEntry, seedModels } from "../src/compat/providers";
+import { providerBaseUrl, providerEntries, providerEntry } from "../src/compat/providers";
 import type { CompiledProvider } from "../src/compat/types";
 import { encodeModelCatalog } from "../src/model-catalog-format";
 import { createModelManager } from "../src/model-manager";
@@ -110,22 +110,28 @@ const STATIC_SEED_COMPLETE_PROVIDERS = new Set(["yolo-auto", "coralbricks", "cor
 
 /**
  * The rows one provider's authored seed (`rules/providers/<id>.kdl`) contributes
- * to this regeneration, per its `bundle` policy:
+ * to one generator pass, per its `bundle` policy:
  * - `always`: every regen (same-id upstream/discovery rows still win dedup).
  * - `fallback`: only when the provider's authoritative discovery did not succeed.
  * - `empty`: only when no other source produced a row for the provider.
  * - `never`: runtime-only rows the provider's model manager serves itself.
  *
+ * `precedence` selects the pass: `upstream` rows are appended before upstream
+ * dedup, `seed` rows are prepended after it and outrank same-id upstream rows.
+ * A row's own `precedence` overrides its seed's.
+ *
  * xai-oauth projects curated chat rows into Responses specs while preserving
  * runner seed transports. The bundle carries both so configured roles resolve
  * synchronously before live discovery completes.
  */
-function bundledSeedRows(
+export function bundledSeedRows(
 	entry: CompiledProvider,
+	precedence: "upstream" | "seed",
 	models: readonly ModelSpec[],
 	authoritativeProviders: ReadonlySet<string>,
 ): readonly ModelSpec[] {
-	switch (entry.seed?.bundle) {
+	const seed = entry.seed;
+	switch (seed?.bundle) {
 		case undefined:
 		case "never":
 			return [];
@@ -138,18 +144,12 @@ function bundledSeedRows(
 		case "always":
 			break;
 	}
-	return entry.id === "xai-oauth" ? buildXaiOAuthStaticSeed() : seedModels(entry.id);
-}
-
-/** Catalog providers whose seed rows carry the given precedence. */
-function seededProviders(precedence: "upstream" | "seed"): CompiledProvider[] {
-	const entries = providerEntries();
-	const out: CompiledProvider[] = [];
-	for (const id in entries) {
-		const entry = entries[id];
-		if (entry.seed?.precedence === precedence) out.push(entry);
-	}
-	return out;
+	if (entry.id === "xai-oauth") return seed.precedence === precedence ? buildXaiOAuthStaticSeed() : [];
+	// Same compile-time validated rows `seedModels` serves.
+	const rows = seed.models as unknown as readonly ModelSpec[];
+	const { modelPrecedence } = seed;
+	if (!modelPrecedence) return seed.precedence === precedence ? rows : [];
+	return rows.filter(row => (modelPrecedence[row.id] ?? seed.precedence) === precedence);
 }
 
 /**
@@ -587,8 +587,8 @@ async function generateModels(selectedProvider?: string) {
 	// Authored seed rows (`rules/providers/<id>.kdl`) whose upstream rows win
 	// dedup. Pushed before the previous-snapshot merge so the current seed, not
 	// a stale snapshot copy, is the fallback row.
-	for (const entry of seededProviders("upstream")) {
-		allModels.push(...bundledSeedRows(entry, allModels, authoritativeCatalogProviders));
+	for (const entry of Object.values(providerEntries())) {
+		allModels.push(...bundledSeedRows(entry, "upstream", allModels, authoritativeCatalogProviders));
 	}
 	// Seed Fireworks "Fast" serving-path variants (`<id>-fast`). Fast routers are
 	// not enumerated by the serverless control-plane list, so discovery never
@@ -659,8 +659,8 @@ async function generateModels(selectedProvider?: string) {
 	// Seed rows that outrank upstream: prepended after the snapshot merge and
 	// reference fills, so dedup keeps the authored row and same-id rows from
 	// other providers never overwrite its name/capabilities.
-	for (const entry of seededProviders("seed")) {
-		allModels.unshift(...bundledSeedRows(entry, allModels, authoritativeCatalogProviders));
+	for (const entry of Object.values(providerEntries())) {
+		allModels.unshift(...bundledSeedRows(entry, "seed", allModels, authoritativeCatalogProviders));
 	}
 	allModels = applyUmansPricingFallback(allModels, modelsDevModels);
 	allModels = applyPremiumMultiplierOverrides(allModels);

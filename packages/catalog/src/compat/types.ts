@@ -752,6 +752,8 @@ export interface CompiledSeed {
 	 * (default): rows are appended and same-id upstream rows win.
 	 */
 	precedence: "upstream" | "seed";
+	/** Row ids whose own `precedence` differs from the seed's; absent when none do. */
+	modelPrecedence?: Record<string, "upstream" | "seed">;
 	/** Rows in declaration order (inherited `models-from` rows appended last). */
 	models: CompiledSeedModel[];
 }
