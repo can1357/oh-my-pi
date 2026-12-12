@@ -30,7 +30,7 @@ import { PromptDroppedError, SessionBusyError } from "../../session/agent-sessio
 import type { WorkerThreadLink } from "../protocol";
 import { installPeerBridge } from "../peer-agent-session";
 import { RemoteAgentSession, SessionHostClient } from "../remote-agent-session";
-import { registerRpcError, type RpcServe, rpcSync } from "../rpc";
+import { isRpcProxy, registerRpcError, type RpcServe, rpcSync } from "../rpc";
 import type { ThreadService, WorkerPeer } from "../services";
 import { holdRemoteSession, onLocalSessionRegistered, releaseRemoteSession } from "../session-directory";
 import {
@@ -185,13 +185,17 @@ export class MainSessionBridge {
 
 	/**
 	 * Record a reviver this worker handed to `lifecycle` for `id`; returns the adopt options
-	 * to pass on, whose reviver and release hook hold the worker (and its idle shutdown off)
-	 * while they run there: main awaits the release hook after the agent's session closed and
-	 * gave up its own hold. The record is dropped when the adoption lets go of the reviver.
+	 * to pass on, whose reviver, and release hook when it runs on the worker, hold the worker
+	 * (and its idle shutdown off) while they run: main awaits the release hook after the agent's
+	 * session closed and gave up its own hold. A hook of main's own that came back through the
+	 * link runs here and needs no hold. The record is dropped when the adoption lets go of the reviver.
 	 */
 	adopted(lifecycle: AgentLifecycleManager, id: string, opts: AdoptOptions): AdoptOptions {
 		const peer = this.#peer;
-		const held = opts.onRelease ? { ...opts, onRelease: holdingWorker(peer, opts.onRelease) } : opts;
+		const held =
+			opts.onRelease && isRpcProxy(opts.onRelease)
+				? { ...opts, onRelease: holdingWorker(peer, opts.onRelease) }
+				: opts;
 		const revive = held.revive;
 		if (!revive) return held;
 		const heldRevive: AgentReviver = holdingWorker(peer, revive);
