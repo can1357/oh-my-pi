@@ -57,6 +57,12 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	/** When true, a successful dynamic fetch is the complete provider catalog and prunes static-only models. */
 	dynamicModelsAuthoritative?: boolean;
 	/**
+	 * When true, an authoritative dynamic roster also prunes non-chat rows
+	 * (judges/runners) it omits. Default false: runner catalogs often come from
+	 * the bundled catalog while the discovery endpoint lists only chat models.
+	 */
+	pruneNonChatModelsWhenAuthoritative?: boolean;
+	/**
 	 * When true, a provider's dynamic rows are the deployment's whole truth
 	 * for input modality: a live text-only row strips the bundled reference's
 	 * image support instead of OR-merging it back. Declared by providers whose
@@ -302,6 +308,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	const additiveStatic =
 		Boolean(options.modelsDev?.additiveOnly) && (bundledHash !== undefined || cacheStaticModels.length > 0);
 	const dynamicModelsAuthoritative = options.dynamicModelsAuthoritative ?? false;
+	const pruneNonChatModels = options.pruneNonChatModelsWhenAuthoritative ?? false;
 	const isAuthoritativeDynamicCache = dynamicModelsAuthoritative && (cache?.payloadAuthoritative ?? false);
 	const restoredCache = restoreCachedModelHeaders(
 		cache?.models ?? [],
@@ -454,9 +461,9 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	);
 	const models = collapseBuiltVariants(
 		authoritativeDynamicFetchSucceeded
-			? retainModelIds(mergedModels, dynamicModels)
+			? retainModelIds(mergedModels, dynamicModels, pruneNonChatModels)
 			: !dynamicFetchSucceeded && isAuthoritativeDynamicCache && usableCachedModels.length > 0
-				? retainModelIds(mergedModels, usableCachedModels)
+				? retainModelIds(mergedModels, usableCachedModels, pruneNonChatModels)
 				: mergedModels,
 	);
 	const resolutionAuthoritative = !hasRemoteFetcher || remoteResolutionComplete || shouldUseFreshCacheAsAuthoritative;
@@ -522,7 +529,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 			);
 			const fallbackSnapshotModels = collapseBuiltVariants(
 				isAuthoritativeDynamicCache && latestUsableCacheModels.length > 0
-					? retainModelIds(mergedFallbackModels, latestUsableCacheModels)
+					? retainModelIds(mergedFallbackModels, latestUsableCacheModels, pruneNonChatModels)
 					: mergedFallbackModels,
 			);
 			if (
@@ -715,10 +722,11 @@ async function mergeCachedModels<TApi extends Api>(
 function retainModelIds<TApi extends Api>(
 	models: readonly Model<TApi>[],
 	retainedModels: readonly Model<TApi>[],
+	pruneNonChat: boolean,
 ): Model<TApi>[] {
 	if (models.length === 0) return [];
 	const retainedIds = new Set(retainedModels.map(model => model.id));
-	return models.filter(model => modelKind(model) !== "chat" || retainedIds.has(model.id));
+	return models.filter(model => retainedIds.has(model.id) || (!pruneNonChat && modelKind(model) !== "chat"));
 }
 
 const MODEL_CACHE_FINGERPRINT_VERSION = `merge-v5:${VERSION}`;

@@ -416,6 +416,14 @@ export type CompiledAuthValidation =
 			headersHook?: string;
 			optional?: boolean;
 			trustForbidden?: boolean;
+	  }
+	| {
+			kind: "systemone";
+			label?: string;
+			url: string;
+			model: string;
+			optional?: boolean;
+			trustForbidden?: boolean;
 	  };
 
 /** Paste-an-API-key login: optional browser hint, prompt, optional validation. */

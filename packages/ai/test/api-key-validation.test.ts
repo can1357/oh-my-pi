@@ -6,6 +6,7 @@ import {
 	validateAnthropicCompatibleApiKey,
 	validateApiKeyAgainstModelsEndpoint,
 	validateOpenAICompatibleApiKey,
+	validateSystemOneApiKey,
 } from "../src/registry/api-key-validation";
 import { getProviderDefinition } from "../src/registry/registry";
 import type { FetchImpl } from "../src/types";
@@ -24,6 +25,16 @@ const validators: ReadonlyArray<readonly [string, Validator]> = [
 	[
 		"models endpoint",
 		fetch => validateApiKeyAgainstModelsEndpoint({ ...common, modelsUrl: "https://example.test/v1/models", fetch }),
+	],
+	[
+		"System One decisions",
+		fetch =>
+			validateSystemOneApiKey({
+				...common,
+				url: "https://example.test/v1/systemone",
+				model: "subq-snap-latest",
+				fetch,
+			}),
 	],
 ];
 
@@ -84,6 +95,61 @@ describe("API key validation HTTP errors", () => {
 		expect(error).toBe(networkError);
 		expect(error).not.toBeInstanceOf(ProviderHttpError);
 		expect(error).not.toBeInstanceOf(ApiKeyRequiredError);
+	});
+});
+
+describe("System One key validation", () => {
+	it("posts one noul question with the key as a bearer token", async () => {
+		let sentUrl: string | undefined;
+		let sentInit: RequestInit | undefined;
+		const fetchMock: FetchImpl = async (input, init) => {
+			sentUrl = String(input);
+			sentInit = init;
+			return Response.json({ answers: { valid: { type: "noul", noul: 0.99 } } });
+		};
+
+		await validateSystemOneApiKey({
+			provider: "SubQ",
+			apiKey: "subq_sk_test",
+			url: "https://api.subq.ai/v1/systemone",
+			model: "subq-snap-latest",
+			fetch: fetchMock,
+		});
+
+		expect(sentUrl).toBe("https://api.subq.ai/v1/systemone");
+		expect(new Headers(sentInit?.headers).get("authorization")).toBe("Bearer subq_sk_test");
+		const body = JSON.parse(String(sentInit?.body)) as {
+			model: string;
+			state: string;
+			questions: Record<string, { type: string; instructions?: string }>;
+		};
+		expect(body.model).toBe("subq-snap-latest");
+		expect(body.state).toEqual(expect.any(String));
+		expect(Object.keys(body.questions)).toEqual(["valid"]);
+		expect(body.questions.valid?.type).toBe("noul");
+		expect(body.questions.valid?.instructions).toEqual(expect.any(String));
+	});
+
+	it("preserves SubQ's detail.error_type as the error code", async () => {
+		const fetchMock: FetchImpl = async () =>
+			Response.json(
+				{ detail: { error_type: "authentication_error", message: "Missing API key." } },
+				{ status: 401 },
+			);
+
+		const error = await captureError(() =>
+			validateSystemOneApiKey({
+				provider: "SubQ",
+				apiKey: "bad",
+				url: "https://api.subq.ai/v1/systemone",
+				model: "subq-snap-latest",
+				fetch: fetchMock,
+			}),
+		);
+
+		expect(error).toBeInstanceOf(ProviderHttpError);
+		expect(error).toMatchObject({ status: 401, code: "authentication_error" });
+		expect(error.message).toContain("SubQ API key validation failed (401)");
 	});
 });
 

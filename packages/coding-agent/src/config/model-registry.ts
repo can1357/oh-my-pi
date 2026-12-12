@@ -2610,11 +2610,23 @@ export class ModelRegistry {
 	}
 
 	#descriptorBaseUrl(providerId: string): string | undefined {
-		return (
-			this.#runtimeProviderOverrides.get(providerId)?.baseUrl ??
-			this.#providerOverrides.get(providerId)?.baseUrl ??
-			(this.#hasFullSnapshot ? this.getProviderBaseUrl(providerId) : undefined)
-		);
+		const explicit =
+			this.#runtimeProviderOverrides.get(providerId)?.baseUrl ?? this.#providerOverrides.get(providerId)?.baseUrl;
+		if (explicit !== undefined) return explicit;
+		// Discovery needs a chat endpoint. A judge-only roster (SubQ Snap) stores
+		// the judge host, which is not a Chat Completions base.
+		return this.#hasFullSnapshot ? this.#firstModelBaseUrl(providerId, true) : undefined;
+	}
+
+	/**
+	 * API scope of the `baseUrl` {@link #descriptorBaseUrl} actually returns.
+	 * The authored snapshot URL is provider-wide, so it has no scope.
+	 */
+	#descriptorBaseUrlApis(providerId: string): readonly Api[] | undefined {
+		const runtime = this.#runtimeProviderOverrides.get(providerId);
+		if (runtime?.baseUrl !== undefined) return runtime.baseUrlApis;
+		const configured = this.#providerOverrides.get(providerId);
+		return configured?.baseUrl !== undefined ? configured.baseUrlApis : undefined;
 	}
 
 	/**
@@ -4179,6 +4191,7 @@ export class ModelRegistry {
 		const discoveryConfig = {
 			apiKey: isDiscoveryBearerApiKey(apiKey) ? apiKey : undefined,
 			baseUrl: this.#descriptorBaseUrl(descriptor.providerId),
+			baseUrlApis: this.#descriptorBaseUrlApis(descriptor.providerId),
 			fetch: this.#fetch,
 			region: identity?.region,
 			inferenceRegion: identity?.inferenceRegion,
@@ -5602,11 +5615,14 @@ export class ModelRegistry {
 		const override =
 			this.#runtimeProviderOverrides.get(provider)?.baseUrl ?? this.#providerOverrides.get(provider)?.baseUrl;
 		if (override !== undefined) return override;
+		return this.#firstModelBaseUrl(provider, false);
+	}
+	#firstModelBaseUrl(provider: string, chatOnly: boolean): string | undefined {
 		let fallback: string | undefined;
 		for (const model of this.#modelsForProviderLookup(provider)) {
 			if (model.provider !== provider || !model.baseUrl) continue;
 			if (modelKind(model) === "chat") return model.baseUrl;
-			fallback ??= model.baseUrl;
+			if (!chatOnly) fallback ??= model.baseUrl;
 		}
 		return fallback;
 	}

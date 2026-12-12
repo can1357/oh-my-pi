@@ -17,6 +17,8 @@ import { OTARI_US_BASE_URL } from "../wire/otari";
 export interface ModelCacheProviderIdOptions extends AccountScope {
 	apiKey?: string;
 	baseUrl?: string;
+	/** Provider-specific endpoint or API scope layered on top of the key and base URL. */
+	apiScope?: string;
 }
 
 const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = {
@@ -51,6 +53,10 @@ const CREDENTIAL_SCOPED_MODEL_CACHE_PROVIDERS: Readonly<Record<string, true>> = 
 	// OpenRouter's keyed roster is the set of models the key's workspace
 	// guardrails allow, and discovery is authoritative.
 	openrouter: true,
+	// SubQ's /v1/models lists the models one key may call and discovery is
+	// authoritative, so a shared namespace would serve the previous key's
+	// pruned roster to the next key for the full TTL.
+	subq: true,
 	// A Modal proxy token is workspace-scoped and the roster is the endpoints it
 	// may call, so a shared namespace would serve one workspace's ids to another.
 	modal: true,
@@ -225,10 +231,12 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 			const scope = `${jwtCredentialSubject(apiKey) ?? apiKey}\u0000${baseUrl}`;
 			return `${providerId}:models-v1:${Bun.hash(scope).toString(36)}`;
 		}
-		// Per-key rosters (Otari: one workspace's enabled models; Bifrost: one
-		// virtual key's allowed models; Refuseless: one account's private models
-		// and rates) behind a configurable endpoint: scope by both so switching
-		// either re-runs discovery.
+		// Per-key rosters (SubQ: one key's chat and decision rows; Otari: one
+		// workspace's enabled models; Bifrost: one virtual key's allowed models;
+		// Refuseless: one account's private models and rates) behind a
+		// configurable endpoint: scope by both so switching either re-runs
+		// discovery.
+		case "subq":
 		case "muse-code":
 		case "otari":
 		case "arkanecloud":
@@ -236,7 +244,8 @@ export function resolveModelCacheProviderId(providerId: string, options: ModelCa
 		case "refuseless":
 		case "verda": {
 			const baseUrl = options.baseUrl ?? getDefaultModelDiscoveryBaseUrl(providerId)!;
-			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}`;
+			const apiScope = options.apiScope === undefined ? "" : `\u0000${options.apiScope}`;
+			const scope = `${options.apiKey ?? ""}\u0000${baseUrl}${apiScope}`;
 			return `${providerId}:models-v1:${Bun.hash(scope).toString(36)}`;
 		}
 		case "singularityapi-dev":

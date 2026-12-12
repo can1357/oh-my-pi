@@ -7,6 +7,11 @@ import type { AccountScope } from "../wire/factory-droid";
 export type ModelManagerConfig = AccountScope & {
 	apiKey?: string;
 	baseUrl?: string;
+	/**
+	 * APIs the configured `baseUrl` covers, from the provider override scope.
+	 * `undefined` means provider-wide (the historical behavior).
+	 */
+	baseUrlApis?: readonly Api[];
 	fetch?: FetchImpl;
 	/** The supplied fetch already applies provider-specific authentication. */
 	authenticated?: boolean;
