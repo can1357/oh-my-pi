@@ -517,10 +517,10 @@ function stepHeader(header: string): boolean {
 }
 
 /**
- * The measures when they are {@link MIN_LINE_ROWS} or more step columns ({@link stepHeader}) of one quantity,
- * totals and averages left out (`Q1 | Q2 | Q3 | Q4 | Total`), whose `rows` share one scale (typical sizes within
- * {@link QUANTITY_SPREAD}× of each other: `Revenue 120` beside `Customers 4500` are metrics of their own);
- * undefined otherwise.
+ * The measures when they are {@link MIN_LINE_ROWS} or more step columns ({@link stepHeader}) of one quantity (a
+ * line through the columns needs as many points as one down the rows), totals and averages left out
+ * (`Q1 | Q2 | Q3 | Q4 | Total`), whose `rows` share one scale (typical sizes within {@link QUANTITY_SPREAD}× of each
+ * other: `Revenue 120` beside `Customers 4500` are metrics of their own); undefined otherwise.
  */
 function stepRun(measures: readonly TableColumn[], rows: readonly number[]): TableColumn[] | undefined {
 	const steps = measures.filter(column => !AGGREGATE.test(column.header));
@@ -529,14 +529,7 @@ function stepRun(measures: readonly TableColumn[], rows: readonly number[]): Tab
 	const run = steps.every(
 		column => stepHeader(column.header) && !column.mixed && column.dim === first.dim && column.unit === first.unit,
 	);
-	if (!run) return undefined;
-	const grid = steps.map(column =>
-		rows.map(row => {
-			const cell = column.cells[row];
-			return isNumber(cell) && cell.value > 0 ? cell.value : Number.NaN;
-		}),
-	);
-	return pairSpread(grid) < QUANTITY_SPREAD ? steps : undefined;
+	return run && pairSpread(positiveColumns(steps, rows)) < QUANTITY_SPREAD ? steps : undefined;
 }
 
 /** Distinct series colors (`c1`…`c6`): the most segments a stacked bar tells apart. */
@@ -1795,15 +1788,17 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 	const label = plan.label === undefined ? undefined : table.columns[plan.label];
 	if (plan.kind === "calendar") return calendarChart(table, plan, label);
 	// A line over unordered categories draws a trend that is not there: they compare side by side, or, where
-	// the columns are the ordered steps (`Jul | Aug | Sep` beside metric rows), each row is a panel across them.
+	// the columns are the ordered steps (`Jul | Aug | Sep` beside named rows), each row is a line through them when
+	// the rows share one scale ({@link stepRun}), else a panel across them.
 	// Fewer than {@link MIN_LINE_ROWS} ordered rows draw a bend the table already states.
 	const ordered = (plan.kind === "line" || plan.kind === "scatter") && orderedRows(table, label);
 	const longEnough = table.rows.length >= MIN_LINE_ROWS;
 	if (plan.kind === "line" && !plan.transpose && !(ordered && longEnough)) {
 		if (ordered) return undefined;
-		// Rows across ordered step columns are lines through them (panels of their own where units differ).
-		const across = plan.series.every(index => stepHeader(table.columns[index]?.header ?? ""));
-		return buildChart(table, across ? { ...plan, transpose: true } : { ...plan, kind: "grouped" });
+		if (!plan.series.every(index => stepHeader(table.columns[index]?.header ?? "")))
+			return buildChart(table, { ...plan, kind: "grouped" });
+		const steps = plan.series.map(index => table.columns[index]).filter(column => column !== undefined);
+		return buildChart(table, { ...plan, kind: stepRun(steps, table.rows) ? "line" : "multiples", transpose: true });
 	}
 	// A few named alternatives still show a tradeoff; an unnamed cloud needs enough points to show a pattern.
 	const minScatter = label?.role === "label" ? MIN_TRADEOFF_ROWS : MIN_SCATTER_ROWS;
@@ -1978,18 +1973,12 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 	const intervals = plan.transpose ? undefined : foldEstimate(series);
 	const lead = intervals?.series[0];
 	let estimate: ChartSeries | undefined;
-	// A transposed table's rows are panels of their own, except rows of one scale running through ordered steps:
-	// lines on a shared axis.
-	const oneScale =
-		plan.transpose &&
-		plan.kind === "line" &&
-		pairSpread(
-			categories.map((_, at) =>
-				series.map(entry => ((entry.points[at]?.value ?? 0) > 0 ? entry.points[at]!.value : Number.NaN)),
-			),
-		) < QUANTITY_SPREAD;
+	// A transposed table's rows are panels of their own, except a transposed line's: rows of one scale through
+	// ordered steps ({@link stepRun}), drawn on a shared axis.
 	let kind =
-		plan.transpose && plan.kind !== "stat" && !oneScale ? "multiples" : fitKind(plan.kind, series, x !== undefined);
+		plan.transpose && plan.kind !== "stat" && plan.kind !== "line"
+			? "multiples"
+			: fitKind(plan.kind, series, x !== undefined);
 	// Values mostly written `a–b` draw as intervals whatever bars, dumbbell or dots were asked for; panels
 	// of several quantities stay panels unless a range chart was asked for.
 	if (
@@ -5626,15 +5615,10 @@ function guessReference(
  * judge's shading answer.
  */
 export function guessShading(columns: readonly TableColumn[], rows: readonly number[]): Shading {
-	const grid = rows.map(row =>
-		columns.map(column => {
-			const cell = column.cells[row];
-			return isNumber(cell) && cell.value > 0 ? cell.value : Number.NaN;
-		}),
-	);
+	const byColumn = positiveColumns(columns, rows);
+	const grid = rows.map((_, at) => byColumn.map(values => values[at]!));
 	if (pairSpread(grid) >= QUANTITY_SPREAD) return "series";
-	const transposed = columns.map((_, at) => grid.map(values => values[at]!));
-	if (pairSpread(transposed) < QUANTITY_SPREAD) return "shared";
+	if (pairSpread(byColumn) < QUANTITY_SPREAD) return "shared";
 	// Shades from zero tell a row's cells apart only when they differ by a good share (`458 | 163`, not `3.56s | 4.14s`).
 	const contrasts = grid
 		.map(values => values.filter(Number.isFinite))
@@ -5642,6 +5626,16 @@ export function guessShading(columns: readonly TableColumn[], rows: readonly num
 		.map(values => Math.max(...values) / Math.min(...values))
 		.sort((a, b) => a - b);
 	return (contrasts[contrasts.length >> 1] ?? 1) >= ROW_CONTRAST ? "row" : "shared";
+}
+
+/** Each of `columns` as its positive numbers over `rows`, `NaN` where a cell holds none: {@link pairSpread}'s grid. */
+function positiveColumns(columns: readonly TableColumn[], rows: readonly number[]): number[][] {
+	return columns.map(column =>
+		rows.map(row => {
+			const cell = column.cells[row];
+			return isNumber(cell) && cell.value > 0 ? cell.value : Number.NaN;
+		}),
+	);
 }
 
 /**

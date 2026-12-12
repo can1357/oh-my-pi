@@ -381,6 +381,38 @@ describe("candidateCharts", () => {
 		);
 	});
 
+	it.each([
+		[0.95, false],
+		[0.1, true],
+	] as const)("offers rows across period columns as one line each unless they are metrics (%s)", (score, offered) => {
+		const quarters = request([
+			["Product", "Q1 2026", "Q2 2026", "Q3 2026", "Q4 2026"],
+			["Widgets", "12.4", "14.1", "13.2", "16.8"],
+			["Gadgets", "8.7", "9.3", "11.6", "10.2"],
+			["Gizmos", "4.2", "5.9", "7.8", "9.1"],
+		]);
+		expect(has(drawn(quarters, { metrics: yes(score) }), "Line chart: one line per row")).toBe(offered);
+	});
+
+	it("draws a picked line across period columns through each row only while the rows share a scale", () => {
+		const picked = (rows: string[][]) => {
+			const { table, guess } = request(rows);
+			return buildChart(table, { ...guess, kind: "line", transpose: false })?.kind;
+		};
+		const header = ["Metric", "Q1", "Q2", "Q3", "Q4"];
+		expect(picked([header, ["North", "120", "130", "150", "170"], ["South", "95", "110", "105", "140"]])).toBe(
+			"line",
+		);
+		expect(
+			picked([
+				header,
+				["Revenue", "120", "130", "150", "170"],
+				["Customers", "4500", "4700", "5200", "5600"],
+				["NPS", "42", "44", "41", "47"],
+			]),
+		).toBe("multiples");
+	});
+
 	it("pairs two same-unit columns only as one quantity under two conditions", () => {
 		const shells = request([
 			["workload", "omp", "ksh93"],
