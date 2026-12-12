@@ -182,7 +182,10 @@ export interface AgentReleaseOptions {
 export interface AgentLifecycleApi {
 	/** Install the factory used to cold-revive `parked` refs restored from disk. */
 	setPersistedSubagentReviverFactory(factory: PersistedSubagentReviverFactory, idleTtlMs: () => number): void;
-	/** Take ownership of a finished subagent and arm its idle TTL. */
+	/**
+	 * Take ownership of a finished subagent and arm its idle TTL. Adopting into a lifecycle whose
+	 * dispose has begun releases the agent at once instead, so its `onRelease` still runs there.
+	 */
 	adopt(id: string, opts: AdoptOptions, expected?: AgentRefExpectation): void;
 	/** True if the id is adopted (and still bound to `expected` when given). */
 	has(id: string, expected?: AgentRefExpectation): boolean;
@@ -278,6 +281,12 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	/** Set once {@link dispose} runs; blocks late revivals from adopting into a torn-down manager. */
 	#disposed = false;
 	/**
+	 * Releases a dispose started or an adopt into a disposed manager started, keyed to the agent id they release;
+	 * each removes itself when it settles. Concurrent disposes share it, so a later dispose also waits for
+	 * releases an earlier one (or a late adopt) started.
+	 */
+	readonly #teardownReleases = new Map<Promise<void>, string>();
+	/**
 	 * Aborts at {@link dispose}'s deadline. Every dispose, revive and `onRelease` this manager awaits
 	 * gets it, started before teardown or during it: a call still running then may never answer, and
 	 * must stop holding a subagent worker (and the process) alive.
@@ -311,7 +320,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * Take ownership of a finished subagent. Caller has already set registry
 	 * status to "idle". Arms the TTL timer (idleTtlMs <= 0 adopts without one).
 	 * When `expected` is given, the adoption is refused if the id no longer
-	 * resolves to that ref (or that ref's session).
+	 * resolves to that ref (or that ref's session). After {@link dispose} has
+	 * begun, the agent is released immediately: the teardown's sweep already took
+	 * its ids, and a later release would reach the next global manager, which
+	 * never saw this adoption's `onRelease`.
 	 */
 	adopt(id: string, opts: AdoptOptions, expected?: AgentRefExpectation): void {
 		if (id === MAIN_AGENT_ID) {
@@ -336,6 +348,11 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		};
 		dropReviver(existing);
 		this.#adopted.set(id, adopted);
+		if (this.#disposed) {
+			// The sweep of `dispose` already took its ids: an adoption landing in or after it is released here, so its hook runs on this manager.
+			void this.#releaseForTeardown(id, undefined);
+			return;
+		}
 		if (opts.maxIdleAgents !== undefined) this.#maxIdleAgents = opts.maxIdleAgents;
 		this.#armTimer(id, adopted);
 		this.#enforceIdleCap();
@@ -819,6 +836,17 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		if (!options?.tombstone) this.#registry.unregister(id, ref);
 	}
 
+	#releaseForTeardown(id: string, options: AgentReleaseOptions | undefined): Promise<void> {
+		const release: Promise<void> = this.release(id, undefined, options)
+			.then(() => {})
+			.finally(() => this.#teardownReleases.delete(release));
+		this.#teardownReleases.set(release, id);
+		// Once at creation: dispose may stop waiting at its deadline, and a release started by an
+		// adopt has no waiter at all; this keeps it reachable and logs a failure either way.
+		trackLateCleanup(release, { id, resource: "adopted-agent" });
+		return release;
+	}
+
 	/** Teardown everything; disposing the global manager makes its next owner a fresh instance. */
 	async dispose(deadlineAt: number = Date.now() + AGENT_RELEASE_GRACE_MS): Promise<void> {
 		this.#unsubscribe?.();
@@ -841,23 +869,20 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			},
 			{ once: true },
 		);
-		await Promise.all(
-			ids.map(async id => {
-				const running = this.#registry.get(id)?.status === "running";
-				const release = this.release(id, undefined, running ? cutOff : undefined).then(() => {});
-				try {
-					await untilAborted(deadline, () => release);
-				} catch (error) {
-					if (Date.now() >= deadlineAt) {
-						trackLateCleanup(release, { id, resource: "adopted-agent" });
-					}
-					logger.warn("Agent cleanup exceeded its deadline", {
-						id,
-						error: error instanceof Error ? error.message : String(error),
-					});
-				}
-			}),
-		);
+		for (const id of ids) {
+			const running = this.#registry.get(id)?.status === "running";
+			void this.#releaseForTeardown(id, running ? cutOff : undefined);
+		}
+		try {
+			await untilAborted(deadline, async () => {
+				while (this.#teardownReleases.size > 0) await Promise.allSettled(this.#teardownReleases.keys());
+			});
+		} catch (error) {
+			logger.warn("Agent cleanup exceeded its deadline", {
+				pendingIds: [...this.#teardownReleases.values()],
+				error: error instanceof Error ? error.message : String(error),
+			});
+		}
 		this.#revivals.clear();
 		this.#parks.clear();
 		this.#persistedReviverFactory = undefined;

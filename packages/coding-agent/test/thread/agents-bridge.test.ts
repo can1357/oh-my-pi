@@ -424,6 +424,33 @@ describe("agent bridging across subagent workers", () => {
 		expect(worker.load).toBe(0);
 	});
 
+	it("runs the release hook of an agent a worker adopts while its first manager disposes, though the release lands on the next one", async () => {
+		const first = AgentLifecycleManager.global();
+		const { probe } = await startWorker();
+		const registry = AgentRegistry.global();
+		registry.register({
+			id: "Existing",
+			displayName: "Existing",
+			kind: "sub",
+			parentId: "Main",
+			session: null,
+			status: "idle",
+		});
+		const gate = Promise.withResolvers<void>();
+		first.adopt("Existing", { idleTtlMs: 0, onRelease: () => gate.promise }, registry.get("Existing"));
+		const disposing = first.dispose(Date.now() + 30_000);
+		await probe.open("Late", {});
+		await probe.adopt("Late");
+		gate.resolve();
+		await disposing;
+		const second = AgentLifecycleManager.global();
+		expect(second).not.toBe(first);
+
+		await probe.release("Late");
+		await waitFor(async () => (await probe.hookRuns()).length > 0, 2000);
+		expect(await probe.hookRuns()).toEqual(["Late"]);
+	});
+
 	it.each([
 		{ held: "its dispose", hold: "dispose", before: undefined, signalled: 0 },
 		{ held: "its release hook", hold: "release", before: undefined, signalled: 1 },
