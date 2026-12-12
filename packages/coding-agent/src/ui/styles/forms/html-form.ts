@@ -963,6 +963,7 @@ function paintHtmlForm(node: UiNode, cx: PaintContext): Block {
 	model.painted = {
 		active: view.active,
 		row: view.row,
+		rows,
 		above: Math.max(0, offset - boundaryUp),
 		below: Math.max(0, Math.min(boundaryDown, lines.length) - (offset + rows)),
 		upReveal: offset + rows - column.focusEnd,

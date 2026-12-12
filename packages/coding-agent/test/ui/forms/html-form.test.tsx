@@ -760,6 +760,50 @@ test("Down reads text below a question's last option before leaving, and Up scro
 	expect(shows("Other:")).toBe(true);
 });
 
+test("PageDown and PageUp page through a question taller than the card before opening the next or previous one", () => {
+	const before = paragraphs(12, i => `first context ${i + 1}`);
+	const after = paragraphs(12, i => `first after ${i + 1}${i === 11 ? " FIRST-END" : ""}`);
+	using f = formTerm(
+		`<form>
+			<fieldset><legend>First question</legend>${before}${choice("radio", "a", "alpha", "Alpha", true)}${choice("radio", "a", "beta", "Beta")}${after}</fieldset>
+			<fieldset><legend>Second question</legend>${choice("radio", "b", "gamma", "Gamma", true)}${choice("radio", "b", "delta", "Delta")}</fieldset>
+		</form>`,
+		{ columns: 60 },
+	);
+	const { term, model, shows } = f;
+	expect(shows("Alpha")).toBe(true);
+	expect(shows("FIRST-END")).toBe(false);
+	term.press("pageDown");
+	expect([model.active(), model.row()]).toEqual([0, 0]);
+	expect(shows("Alpha")).toBe(false);
+	repeatUntil(
+		() => term.press("pageDown"),
+		() => shows("FIRST-END"),
+		10,
+	);
+	expect(shows("FIRST-END")).toBe(true);
+	expect(model.active()).toBe(0);
+	term.press("pageDown");
+	expect(model.active()).toBe(1);
+	expect(shows("Gamma")).toBe(true);
+
+	term.press("pageUp");
+	expect([model.active(), model.row()]).toEqual([0, 0]);
+	expect(shows("First question")).toBe(false);
+	const pages = repeatUntil(
+		() => term.press("pageUp"),
+		() => shows("First question"),
+		12,
+	);
+	expect(shows("First question")).toBe(true);
+	expect(pages).toBeGreaterThan(0);
+	expect(pages).toBeLessThan(12);
+	expect([model.active(), model.row()]).toEqual([0, 0]);
+	term.press("pageUp");
+	expect(shows("First question")).toBe(true);
+	expect([model.active(), model.row()]).toEqual([0, 0]);
+});
+
 test("arrow keys read a tall gap between fields in the same question before moving focus", () => {
 	const gap = paragraphs(12, i => `${i === 0 ? "GAP-START " : ""}gap context ${i + 1}${i === 11 ? " GAP-END" : ""}`);
 	using f = formTerm(

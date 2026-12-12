@@ -195,7 +195,15 @@ export class HtmlFormModel {
 	 * Undefined before the first paint and in Tern, where arrow keys never scroll.
 	 */
 	painted:
-		| { active: Active; row: number; above: number; below: number; upReveal: number; downReveal: number }
+		| {
+				active: Active;
+				row: number;
+				rows: number;
+				above: number;
+				below: number;
+				upReveal: number;
+				downReveal: number;
+		  }
 		| undefined;
 	/** Set by a key that scrolled the card or stopped at the top of the form: the scroll stays. */
 	#keepScroll = false;
@@ -612,6 +620,28 @@ export class HtmlFormModel {
 		if (field !== undefined) this.#enter(field);
 	}
 
+	#page(delta: 1 | -1): void {
+		const painted = this.painted;
+		if (painted !== undefined) {
+			const here = this.#paintedHere();
+			const scroll = untrack(this.scroll);
+			const step = Math.max(1, painted.rows - 1);
+			if (delta < 0 && (!here || scroll < here.above)) {
+				this.scroll.set(here ? Math.min(here.above, scroll + step) : scroll + step);
+				this.#keepScroll = true;
+				return;
+			}
+			if (delta > 0 && (!here || scroll > -here.below)) {
+				this.scroll.set(here ? Math.max(-here.below, scroll - step) : scroll - step);
+				this.#keepScroll = true;
+				return;
+			}
+		}
+		const active = untrack(this.active);
+		this.jumpQuestion(delta);
+		if (untrack(this.active) === active) this.#keepScroll = true;
+	}
+
 	/** Move through the field's rows, scroll through the gap, then enter the neighbouring field's nearest row. */
 	#move(delta: 1 | -1): void {
 		const active = untrack(this.active);
@@ -932,7 +962,7 @@ export class HtmlFormModel {
 		}
 		const active = untrack(this.active);
 		if (id === "pageUp" || id === "pageDown") {
-			this.jumpQuestion(id === "pageDown" ? 1 : -1);
+			this.#page(id === "pageDown" ? 1 : -1);
 			return true;
 		}
 		if (active === "submit") return this.#submitKey(key);
