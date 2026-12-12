@@ -2,16 +2,12 @@ import { afterEach, expect, it, mock, vi } from "bun:test";
 import { REMOTE_REFRESH_SENTINEL } from "@oh-my-pi/pi-ai/auth-storage";
 import { refreshKiloToken, signOutKilo } from "../src/registry/oauth/kilo";
 import type { OAuthAuthInfo, OAuthCredentials } from "../src/registry/oauth/types";
+import { encodeTestJwt as jwt } from "./helpers/jwt";
 import { captureFetch, loginWith } from "./helpers/uai9";
 
 const ISSUER = "https://uts.kiloapps.io";
 const DEVICE_URL = `${ISSUER}/device_authorization`;
 const TOKEN_URL = `${ISSUER}/token`;
-
-function jwt(claims: Record<string, unknown>): string {
-	const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
-	return `${encode({ alg: "none", typ: "JWT" })}.${encode(claims)}.sig`;
-}
 
 const SUB = "user-123";
 const inferenceAccess = jwt({ sub: SUB, org: "org-9", email: "jwt@example.com", exp: 4_102_444_800 });

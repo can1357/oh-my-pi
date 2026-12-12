@@ -98,6 +98,8 @@ export type TryOAuthOptions = {
 	onTransientRefreshFailure?: (error: unknown) => void;
 	/** The session's sticky when selection began; see {@link SessionAffinity.recordSelection}. */
 	sessionBasis?: SessionCredential;
+	/** Durable row ID that `selection` must still refer to when preparing/refreshing. */
+	expectedCredentialId?: number;
 };
 
 /** Services consulted by CredentialSelector for policy, usage, blocks, refresh, and session affinity. */
@@ -890,6 +892,11 @@ export class CredentialSelector {
 		const explicitPin = sessionPinIsExplicit
 			? candidates.find(candidate => candidate.selection.index === sessionPreferredIndex)
 			: undefined;
+		const candidateIds = new WeakMap<OAuthCandidate, number>();
+		for (const candidate of candidates) {
+			const id = credentialIds[candidate.selection.index];
+			if (id !== undefined) candidateIds.set(candidate, id);
+		}
 		const preflightFailures = new Set<OAuthCandidate>();
 		// The last retryable refresh error (network, timeout, 5xx) that removed a candidate.
 		// When no candidate resolves, it is rethrown so callers retry instead of reporting
@@ -1050,7 +1057,11 @@ export class CredentialSelector {
 					}
 					candidate.selection.credential = updated;
 					const idx = this.#deps.pool.replaceById(provider, credentialId, updated);
-					if (idx !== -1) candidate.selection.index = idx;
+					if (idx !== -1) {
+						candidate.selection.index = idx;
+					} else if (!this.#syncOAuthSelectionFromStore(provider, candidate.selection, credentialId)) {
+						preflightFailures.add(candidate);
+					}
 				} catch (error) {
 					// A failed preflight already exercised the provider refresh path.
 					// Do not replay the same refresh token in the final candidate pass.
@@ -1182,6 +1193,7 @@ export class CredentialSelector {
 					blockScopes,
 					onTransientRefreshFailure: recordTransientRefreshFailure,
 					sessionBasis: sessionCredential,
+					expectedCredentialId: options?.exactCredentialId ?? candidateIds.get(candidate),
 				});
 				if (!resolved) continue;
 				// A dead grant makes `tryOAuth` re-resolve onto a sibling, whose own
@@ -1252,10 +1264,21 @@ export class CredentialSelector {
 		provider: string,
 		selection: { credential: OAuthCredential; index: number },
 		options: AuthApiKeyOptions | undefined,
+		expectedCredentialId?: number,
 	): Promise<boolean> {
-		const stored = this.#deps.pool.entries(provider);
-		const selected = stored[selection.index];
+		const targetId = options?.exactCredentialId ?? expectedCredentialId;
+		let stored = this.#deps.pool.entries(provider);
+		let selected = targetId !== undefined ? stored.find(entry => entry.id === targetId) : stored[selection.index];
+		if (targetId !== undefined && selected === undefined) {
+			if (!this.#syncOAuthSelectionFromStore(provider, selection, targetId)) return false;
+			stored = this.#deps.pool.entries(provider);
+			selected = stored[selection.index];
+		} else if (targetId !== undefined && selected !== undefined) {
+			selection.index = stored.indexOf(selected);
+			if (selected.credential.type === "oauth") selection.credential = selected.credential;
+		}
 		if (selected?.credential.type !== "oauth") return false;
+		if (targetId !== undefined && selected.id !== targetId) return false;
 
 		const prepare = this.#deps.store.prepareForRequest?.bind(this.#deps.store);
 		if (prepare) {
@@ -1285,7 +1308,21 @@ export class CredentialSelector {
 			blockScope,
 			blockScopes,
 			allowFallback = true,
+			expectedCredentialId,
 		} = usageOptions;
+		const targetCredentialId = options?.exactCredentialId ?? expectedCredentialId;
+		if (targetCredentialId !== undefined) {
+			const liveEntries = this.#deps.pool.entries(provider);
+			const liveIndex = liveEntries.findIndex(entry => entry.id === targetCredentialId);
+			if (liveIndex !== -1) {
+				const liveEntry = liveEntries[liveIndex];
+				if (liveEntry?.credential.type !== "oauth") return undefined;
+				selection.index = liveIndex;
+				selection.credential = liveEntry.credential;
+			} else if (!this.#syncOAuthSelectionFromStore(provider, selection, targetCredentialId)) {
+				return undefined;
+			}
+		}
 		if (
 			!allowBlocked &&
 			this.#deps.blocks.isBlocked(provider, providerKey, selection.index, blockScopes ?? blockScope)
@@ -1293,7 +1330,7 @@ export class CredentialSelector {
 			return undefined;
 		}
 
-		if (!(await this.#prepareOAuthCredentialForRequest(provider, selection, options))) {
+		if (!(await this.#prepareOAuthCredentialForRequest(provider, selection, options, targetCredentialId))) {
 			return undefined;
 		}
 		if (

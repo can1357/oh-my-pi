@@ -9,6 +9,7 @@ import type { OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { encodeTestJwt } from "../../ai/test/helpers/jwt";
 import { createApiKeyResolver } from "../src/config/api-key-resolver";
 
 const cred = (access: string): OAuthCredential => ({
@@ -277,10 +278,7 @@ describe("AuthStorage account rotation", () => {
 	test("exact-row recovery refreshes only the failed Kilo row after the session pin moves", async () => {
 		vi.restoreAllMocks();
 		const originalFetch = globalThis.fetch;
-		const jwtFor = (sub: string, org: string, tag: string) => {
-			const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
-			return `${encode({ alg: "none", typ: "JWT" })}.${encode({ sub, org, tag, exp: 4_102_444_800 })}.sig`;
-		};
+		const jwtFor = (sub: string, org: string, tag: string) => encodeTestJwt({ sub, org, tag, exp: 4_102_444_800 });
 		const accessA1 = jwtFor("acct-a", "org-a", "a1");
 		const accessA2 = jwtFor("acct-a", "org-a", "a2");
 		const accessA3 = jwtFor("acct-a", "org-a", "a3");

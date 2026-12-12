@@ -1,6 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { type OAuthCredential, REMOTE_REFRESH_SENTINEL } from "@oh-my-pi/pi-ai/auth-storage";
+import { encodeTestJwt as jwt } from "./helpers/jwt";
 import { diskAuthFixture, oauthCredential } from "./helpers/uai1";
 
 const SUB = "user-123";
@@ -18,11 +19,6 @@ function kiloCredential(suffix: string, overrides: Partial<OAuthCredential> = {}
 
 function sha256Hex(value: string): string {
 	return new Bun.CryptoHasher("sha256").update(value).digest("hex");
-}
-
-function jwt(claims: Record<string, unknown>): string {
-	const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
-	return `${encode({ alg: "none", typ: "JWT" })}.${encode(claims)}.sig`;
 }
 
 describe("kilo UTS credential identity", () => {
@@ -293,7 +289,7 @@ describe("kilo UTS refresh no-replay through AuthStorage", () => {
 		let observedState: string | undefined;
 		let peerDone = false;
 		const reserveSpy = vi.spyOn(fixture.store, "reserveRefreshCheckpoint").mockImplementation((...args) => {
-			const [credentialId, fingerprint, , nowMs] = args;
+			const [credentialId, _fingerprint, , nowMs] = args;
 			if (!peerDone) {
 				peerDone = true;
 				using db = new Database(fixture.dbPath);
@@ -517,5 +513,50 @@ describe("kilo UTS refresh no-replay through AuthStorage", () => {
 		expect(postedRefreshTokens).toEqual(["rt-org-b"]);
 		const updatedB = fixture.store.listAuthCredentials("kilo").find(entry => entry.id === rowB.id);
 		expect(updatedB?.credential).toMatchObject({ refresh: "rt-org-b-rotated", orgId: "org-b" });
+	});
+
+	it("preserves exactCredentialId when an earlier pool row is removed during forced preflight", async () => {
+		await fixture.store.upsertAuthCredential(
+			"kilo",
+			kiloCredential("row-x", { orgId: "org-x", email: "x@example.com", expires: Date.now() + 3_600_000 }),
+		);
+		await fixture.store.upsertAuthCredential(
+			"kilo",
+			kiloCredential("row-a", { orgId: "org-a", email: "a@example.com", expires: Date.now() + 3_600_000 }),
+		);
+		await fixture.store.upsertAuthCredential(
+			"kilo",
+			kiloCredential("row-b", { orgId: "org-b", email: "b@example.com", expires: Date.now() + 3_600_000 }),
+		);
+		await fixture.auth.credentials.reload();
+		const [rowX, rowA, rowB] = fixture.store.listAuthCredentials("kilo");
+		if (!rowX || !rowA || !rowB) throw new Error("missing kilo rows");
+
+		const freshTokenA = jwt({ sub: SUB, org: "org-a", tag: "refreshed-a", exp: 4_102_444_800 });
+		globalThis.fetch = (async () => {
+			// Remove row X while row A's forced preflight is in flight, compacting
+			// the live pool so row A moves from index 1 -> 0 and row B moves to index 1.
+			fixture.store.deleteAuthCredential(rowX.id);
+			return Response.json({
+				refresh_token: "rt-row-a-rotated",
+				refresh_token_expires_in: 86_400,
+				issued_tokens: [
+					{
+						access_token: freshTokenA,
+						token_type: "Bearer",
+						scope: "kilo-gateway:inference",
+						audience: "kilo-gateway",
+						expires_in: 3600,
+					},
+				],
+			});
+		}) as unknown as typeof fetch;
+
+		const resolved = await fixture.auth.keys.getWithCredential("kilo", undefined, {
+			forceRefresh: true,
+			exactCredentialId: rowA.id,
+		});
+		expect(resolved?.credentialId).toBe(rowA.id);
+		expect(resolved?.apiKey).toBe(freshTokenA);
 	});
 });

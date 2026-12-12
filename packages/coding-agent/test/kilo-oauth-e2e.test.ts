@@ -10,17 +10,13 @@ import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { readLines, TempDir } from "@oh-my-pi/pi-utils";
+import { encodeTestJwt as jwt } from "../../ai/test/helpers/jwt";
 import { startTestBroker } from "./helpers/t-coding-agen-41";
 
 const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
 const kiloPreload = path.resolve(import.meta.dir, "fixtures/kilo-oauth-e2e-preload.ts");
 const UTS_ISSUER = "https://uts.kiloapps.io";
 const SUB = "user-123";
-
-function jwt(claims: Record<string, unknown>): string {
-	const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
-	return `${encode({ alg: "none", typ: "JWT" })}.${encode(claims)}.sig`;
-}
 
 const inferenceAccess = (tag: string) => jwt({ sub: SUB, org: "org-9", email: "jwt@example.com", tag });
 const profileAccess = jwt({ sub: SUB, org: "org-9" });
@@ -215,7 +211,7 @@ let cleanup: (() => Promise<void>) | undefined;
 afterEach(async () => {
 	// Reap every child on every exit path before fixtures stop: close stdin
 	// or terminate, await `.exited`, and drain stderr, with short deadlines.
-	for (const proc of [...liveChildren]) {
+	for (const proc of liveChildren) {
 		try {
 			proc.stdin.end();
 		} catch {
