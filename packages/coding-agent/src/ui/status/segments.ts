@@ -618,7 +618,7 @@ function usageSeg(input: SegInput): SegView | null {
 		const maxAccounts =
 			typeof usageOpts?.maxAccounts === "number" &&
 			Number.isFinite(usageOpts.maxAccounts) &&
-			usageOpts.maxAccounts >= 1
+			usageOpts.maxAccounts >= 0
 				? Math.floor(usageOpts.maxAccounts)
 				: 3;
 		const labelMode = usageOpts?.accountLabel ?? "short";
@@ -635,7 +635,8 @@ function usageSeg(input: SegInput): SegView | null {
 			accountSpans.push(span(`${prefix}${label}:`, labelColor), span(`${pct}%`, pctColor));
 		}
 		if (hiddenCount > 0) {
-			accountSpans.push(span(" "), span(`+${hiddenCount}`, "dim"));
+			if (accountSpans.length > 0) accountSpans.push(span(" "));
+			accountSpans.push(span(`+${hiddenCount}`, "dim"));
 		}
 		const groups: TspSpan[][] = [accountSpans];
 		if (resets) appendResetCreditsGroup(input, resets, groups);

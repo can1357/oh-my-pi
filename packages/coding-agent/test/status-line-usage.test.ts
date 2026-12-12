@@ -609,6 +609,13 @@ describe("usage status-line segment", () => {
 			segmentOptions: { usage: { multiAccount: true, maxAccounts: 2, accountLabel: "index" } },
 		});
 		expect(multiIndex).toBe("*#1:45% #2:82% +2");
+
+		// maxAccounts: 0 honors explicit zero (shows only +N overflow rather than falling back to 3).
+		const multiZero = segmentText("usage", statusFacts({ quota }), {
+			preset: "custom",
+			segmentOptions: { usage: { multiAccount: true, maxAccounts: 0, accountLabel: "short" } },
+		});
+		expect(multiZero).toBe("+4");
 	});
 });
 
