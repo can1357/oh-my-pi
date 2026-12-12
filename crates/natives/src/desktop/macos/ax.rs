@@ -1295,7 +1295,7 @@ impl AxBackend for MacAx {
 			control::intervention::check_press()?;
 			set_string_value(element, "AXValue", value)?;
 			verify_text_value(element, value, value)?;
-			confirm_read_as("the text", || read_as(element))
+			confirm_read_as("the text", Some(value), |holds| read_as(element, holds))
 		})
 	}
 
@@ -1694,7 +1694,7 @@ fn perform_choosing(
 	if raise {
 		// Raising explicitly changes the front window; only its ref's
 		// identity, not the background-input boundary, constrains it.
-		require_read_as(|| read_as(element))?;
+		require_read_as(|| read_as(element, None))?;
 	} else {
 		require_element_read_as(element)?;
 	}
@@ -2155,7 +2155,7 @@ fn verify_text_value(element: &AXUIElement, sent: &str, expected: &str) -> CoreR
 /// even on paths whose longer-lived background guard starts after the probe.
 pub(super) fn require_element_read_as(element: &AXUIElement) -> CoreResult<()> {
 	require_read_as(|| {
-		checked_ref_read(skylight::front_pid, || Ok((element_pid(element)?, read_as(element)?)))
+		checked_ref_read(skylight::front_pid, || Ok((element_pid(element)?, read_as(element, None)?)))
 	})
 }
 
@@ -2177,8 +2177,9 @@ fn checked_ref_read(
 /// from one batched read. `None` when the app does not answer the batch or
 /// the role, as when it is too busy: that cannot tell, and it costs none of
 /// the lone reads a walk falls back on, each with its own timeout. A
-/// destroyed element is `StaleRef`, as from the action itself.
-pub(super) fn read_as(element: &AXUIElement) -> CoreResult<Option<AxReadAs>> {
+/// destroyed element is `StaleRef`, as from the action itself. After a write,
+/// `holds` is compared with the element's value.
+pub(super) fn read_as(element: &AXUIElement, holds: Option<&str>) -> CoreResult<Option<AxReadAs>> {
 	let read = NodeRead::Props;
 	let batch = NodeValues::batch(element, read);
 	if batch
@@ -2188,17 +2189,27 @@ pub(super) fn read_as(element: &AXUIElement) -> CoreResult<Option<AxReadAs>> {
 		return Ok(None);
 	}
 	let values = NodeValues::from_batch(batch, read.attributes(), |_| Err(AXError::CannotComplete));
-	read_as_values(&values)
+	read_as_values(&values, holds)
 }
 
-fn read_as_values(values: &NodeValues) -> CoreResult<Option<AxReadAs>> {
+fn read_as_values(values: &NodeValues, holds: Option<&str>) -> CoreResult<Option<AxReadAs>> {
 	match element_labels(values) {
 		Ok(labels) => Ok(labels.complete.then(|| {
-			AxReadAs::from_labels(normalize_role_macos(&labels.native_role), [
-				labels.title,
-				labels.description,
-				labels.role_name,
-			])
+			AxReadAs::from_labels(
+				normalize_role_macos(&labels.native_role),
+				[labels.title, labels.description, labels.role_name],
+				// Only a label reading the written text can pass, so no other
+				// read decodes the value.
+				|label| {
+					holds == Some(label)
+						&& values
+							.get(VALUE)
+							.ok()
+							.flatten()
+							.and_then(|value| value.downcast::<CFString>().ok())
+							.is_some_and(|value| *value == *CFString::from_str(label))
+				},
+			)
 		})),
 		Err(error) if error.code == ErrorCode::StaleRef => Err(error),
 		Err(_) => Ok(None),
@@ -2464,7 +2475,7 @@ impl NumberField for LiveNumber<'_> {
 	}
 
 	fn confirm(&self) -> CoreResult<()> {
-		confirm_read_as("the number", || read_as(self.element))
+		confirm_read_as("the number", None, |holds| read_as(self.element, holds))
 	}
 }
 
@@ -2797,7 +2808,7 @@ fn insert_selected_text(
 		control::intervention::check_press()?;
 		set_string_value(element, "AXSelectedText", text)?;
 		verify_text_value(element, text, &expected)?;
-		confirm_read_as("the text", || read_as(element))
+		confirm_read_as("the text", Some(&expected), |holds| read_as(element, holds))
 	})?;
 	Ok(true)
 }
@@ -2987,7 +2998,7 @@ impl TextField for LiveField<'_> {
 	fn insert(&self, text: &str) -> CoreResult<()> {
 		set_string_value(self.element, "AXSelectedText", text)?;
 		verify_text_value(self.element, text, text)?;
-		confirm_read_as("the text", || read_as(self.element))
+		confirm_read_as("the text", Some(text), |holds| read_as(self.element, holds))
 	}
 }
 
@@ -3638,7 +3649,7 @@ mod tests {
 			|_| unreachable!("an answered batch needs no lone reads"),
 		);
 		SINGLE_ATTRIBUTE_READS.with(|reads| reads.set(0));
-		assert!(read_as_values(&values).unwrap().is_some());
+		assert!(read_as_values(&values, None).unwrap().is_some());
 		assert_eq!(SINGLE_ATTRIBUTE_READS.with(|reads| reads.get()), 0);
 	}
 
@@ -3760,7 +3771,7 @@ mod tests {
 				Uniqueness::Unknown,
 			);
 			let scope = registry.expect_read_as(&reference).unwrap();
-			let error = require_read_as(|| read_as_values(&changed_values)).unwrap_err();
+			let error = require_read_as(|| read_as_values(&changed_values, None)).unwrap_err();
 			assert_eq!(error.code, crate::desktop::error::ErrorCode::StaleRef);
 			assert!(scope.finish());
 		}
@@ -3921,7 +3932,7 @@ mod tests {
 			}
 		})
 		.unwrap();
-		(props, super::read_as_values(&values).unwrap().unwrap())
+		(props, super::read_as_values(&values, None).unwrap().unwrap())
 	}
 
 	fn check_linked_field(
