@@ -83,6 +83,13 @@ provider "openrouter" {
 			limits
 			supports-tools #false
 		}
+		model "microsoft/mai-transcribe-2.5" name="Microsoft AI: MAI-Transcribe 2.5" api="openai-transcriptions" base-url="https://openrouter.ai/api/v1" {
+			reasoning #false
+			input "text"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits
+			supports-tools #false
+		}
 		model "openai/gpt-transcribe" name="OpenAI: GPT Transcribe" api="openai-transcriptions" base-url="https://openrouter.ai/api/v1" {
 			reasoning #false
 			input "text"
@@ -219,7 +226,7 @@ provider "openrouter" {
 		kind "video"
 	}
 	models "openai/whisper-1" "openai/whisper-large-v3" "openai/gpt-4o-transcribe" \
-		"microsoft/mai-transcribe-1.5" "microsoft/mai-transcribe-2" "openai/gpt-transcribe" \
+		"microsoft/mai-transcribe-1.5" "microsoft/mai-transcribe-2" "microsoft/mai-transcribe-2.5" "openai/gpt-transcribe" \
 		"openai/whisper-large-v3-turbo" "nvidia/nemotron-3.5-transcribe" "elevenlabs/scribe-v2" \
 		"assemblyai/universal-3-6-pro" "deepgram/nova-3" "qwen/qwen3-asr-1.7b" "x-ai/grok-stt-2.0" {
 		kind "stt"

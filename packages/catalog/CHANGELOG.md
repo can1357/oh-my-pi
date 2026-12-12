@@ -6,6 +6,7 @@
 
 - Added Muse Ember 1.1 to Muse Code and corrected its Meta Model API limits, image input, and pricing ([#22576](https://github.com/can1357/oh-my-pi/pull/22576) by [@iliaal](https://github.com/iliaal))
 - Added GPT-6.3 Astra to the bundled `openai`, `openai-codex`, `opencode-zen`, `openrouter`, and `vercel-ai-gateway` models with its long-context pricing above 272K input, plus Codex pricing, 922K max input, and paid-plan gating
+- Added `openrouter/microsoft/mai-transcribe-2.5` as a dictation option ([#22697](https://github.com/can1357/oh-my-pi/pull/22697) by [@camjac251](https://github.com/camjac251)).
 - Added opt-in `persistent` thinking for Codex GPT-6.3 Astra and other Codex models that advertise it
 
 ### Removed
