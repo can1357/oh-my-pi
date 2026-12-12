@@ -341,6 +341,11 @@ async function rpcLine(
 }
 
 async function runToExit(proc: Bun.Subprocess<"pipe", "pipe", "pipe">): Promise<{ stdout: string; stderr: string }> {
+	try {
+		proc.stdin.end();
+	} catch {
+		// Already closed.
+	}
 	const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), stderrOf(proc), proc.exited]);
 	expect(code, stderr).toBe(0);
 	return { stdout, stderr };

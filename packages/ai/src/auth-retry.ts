@@ -370,7 +370,7 @@ export async function resolveNextAuthRetryKey(
 	if (accountBound && providerAccountBoundAuthDenial(accountBound.provider, AIError.status(error))) {
 		if (AIError.status(error) === 403) return undefined;
 		if (state.refreshedCurrent || accountBound.exactCredentialId === undefined) return undefined;
-		let resolvedObject: ApiKeyResolution = undefined;
+		const captured: { value: ApiKeyResolution } = { value: undefined };
 		const refreshed = await resolveRetryKey(
 			resolver,
 			false,
@@ -378,13 +378,16 @@ export async function resolveNextAuthRetryKey(
 			signal,
 			state.lastKey,
 			resolved => {
-				resolvedObject = resolved;
+				captured.value = resolved;
 				onResolved?.(resolved);
 			},
 			accountBound,
 		);
 		state.refreshedCurrent = true;
-		if (signal?.aborted || refreshed === undefined || typeof resolvedObject !== "object") return undefined;
+		const resolvedObject = captured.value;
+		if (signal?.aborted || refreshed === undefined || !resolvedObject || typeof resolvedObject !== "object") {
+			return undefined;
+		}
 		if (resolvedObject.credentialId !== accountBound.exactCredentialId) return undefined;
 		if (
 			accountBound.rejectedAccessToken !== undefined &&

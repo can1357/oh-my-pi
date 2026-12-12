@@ -433,7 +433,7 @@ it("a slow profile cannot extend the recorded bearer lifetime", async () => {
 
 it("propagates caller cancellation during profile enrichment instead of persisting labels", async () => {
 	const controller = new AbortController();
-	const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+	const fetchImpl = (async (input: string | URL | Request, _init?: RequestInit) => {
 		const url = String(input);
 		if (url === DEVICE_URL) {
 			return Response.json({

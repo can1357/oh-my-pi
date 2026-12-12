@@ -134,16 +134,17 @@ export function toLogoutAccounts(
 			// Only a real local UTS grant (a refresh token this client holds)
 			// may offer Disconnect; a refresh-less legacy row gets the plain
 			// local Sign out and never calls `/revoke`.
+			const oauthCred = credential.type === "oauth" ? credential : undefined;
 			const rowConnection: LogoutAccount["connection"] =
-				credential.type === "oauth" && connection !== undefined && !legacyKilo ? connection : undefined;
-			const linked = rowConnection !== undefined;
+				oauthCred !== undefined && connection !== undefined && !legacyKilo ? connection : undefined;
+			const linked = rowConnection !== undefined && oauthCred !== undefined;
 			const label = kilo
 				? oauthLabel(row, true)
 				: linked
-					? (nonEmpty(credential.email) ?? "Account")
+					? (nonEmpty(oauthCred.email) ?? "Account")
 					: oauthLabel(row);
 			const detail = linked
-				? providerAccessOff(loginProvider, credential.scope)
+				? providerAccessOff(loginProvider, oauthCred.scope)
 					? `Connected · ${connectedProviderName(loginProvider)} off`
 					: "Connected"
 				: oauthDetail(provider, row, label);
