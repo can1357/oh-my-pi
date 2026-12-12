@@ -607,6 +607,10 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 		apiKeyProvider = provider;
 	};
 	return async (cwd, factoryOptions) => {
+		// A new client can open a session before the process-wide watcher has observed an edit.
+		await args.settings.reloadFromDisk().catch(error => {
+			logger.warn("ACP: keeping last good startup settings", { error: String(error) });
+		});
 		const nextSettings = await args.settings.cloneForCwd(cwd);
 		const hydrateStartupModelCaches = args.modelRegistry.createStartupModelCacheHydrator();
 		const nextOptions = { ...args.baseOptions, hydrateStartupModelCaches };
@@ -682,6 +686,8 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 			await rebuildScopedModels(nextSession, args.parsedArgs, args.modelRegistry, nextSettings);
 			rebuildScopedModelsInBackground(nextSession, args.parsedArgs, args.modelRegistry, nextSettings);
 		}
+		nextSettings.startWatching({ scoped: true });
+		nextSession.addDisposer(() => nextSettings.stopWatching());
 		return { session: nextSession, setToolUIContext };
 	};
 }
@@ -2324,7 +2330,12 @@ export async function runRootCommand(
 			stopStartupWatchdog();
 			// Stop recording spans, or every later session appends to the timing tree for the server's life.
 			logger.endTiming();
-			await runAcpMode(createAcpSession);
+			settingsInstance.startWatching({ scoped: true });
+			try {
+				await runAcpMode(createAcpSession);
+			} finally {
+				settingsInstance.stopWatching();
+			}
 			return;
 		}
 

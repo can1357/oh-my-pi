@@ -49,6 +49,7 @@ import {
 import { disableProvider, enableProvider } from "../../capability";
 import acpPlanNotApprovedPrompt from "../../prompts/system/acp-plan-not-approved.md" with { type: "text" };
 import { formatModelStringWithRouting, resolveExactModelIdentity } from "../../config/model-resolver";
+import { cfgEnabledModels } from "../../config/model-settings";
 import { Settings } from "../../config/settings";
 import { clearPluginRootsAndCaches, resolveActiveProjectRegistryPath } from "../../discovery/helpers";
 import {
@@ -431,6 +432,7 @@ type ManagedSessionRecord = {
 	lifetimeUnsubscribe: (() => void) | undefined;
 	commandMetadataUnsubscribe: (() => void) | undefined;
 	lifetimeUpdatesReady: boolean;
+	configOptionsDirty?: boolean;
 	pendingLifetimeNotifications: AcpLifetimeNotification[] | undefined;
 	closedError: RequestError | undefined;
 	promptEventHandlers: Set<Promise<void>>;
@@ -2035,7 +2037,17 @@ export class AcpAgent implements Agent {
 			const unsubscribeEvents = session.subscribe(event => {
 				this.#handleLifetimeEvent(record, event);
 			});
-			record.lifetimeUnsubscribe = unsubscribeEvents;
+			const unsubscribeModelScope = cfgEnabledModels.listen(session.settings, () => {
+				if (!record.lifetimeUpdatesReady) {
+					record.configOptionsDirty = true;
+					return;
+				}
+				this.#trackLifetimeDelivery(record, "enabledModels", this.#pushConfigOptionUpdate(record));
+			});
+			record.lifetimeUnsubscribe = () => {
+				unsubscribeModelScope();
+				unsubscribeEvents();
+			};
 			await this.#configureExtensions(record);
 			await this.#configureMcpServers(record, mcpServers);
 			this.#sessions.set(record.protocolSessionId, record);
@@ -2146,6 +2158,10 @@ export class AcpAgent implements Agent {
 	#activateLifetimeUpdates(record: ManagedSessionRecord): void {
 		if (record.lifetimeUpdatesReady) return;
 		record.lifetimeUpdatesReady = true;
+		if (record.configOptionsDirty) {
+			record.configOptionsDirty = false;
+			this.#trackLifetimeDelivery(record, "enabledModels", this.#pushConfigOptionUpdate(record));
+		}
 		const pending = record.pendingLifetimeNotifications;
 		record.pendingLifetimeNotifications = undefined;
 		for (const notification of pending ?? []) this.#deliverLifetimeNotification(record, notification);
