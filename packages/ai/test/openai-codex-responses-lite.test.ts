@@ -24,6 +24,7 @@ import type {
 } from "@oh-my-pi/pi-ai/types";
 import { isOpenAIResponsesProgressEvent } from "@oh-my-pi/pi-ai/utils/websocket";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { CODEX_BASE_URL } from "@oh-my-pi/pi-catalog/wire/codex";
 import { createCodexModel } from "./helpers";
 import {
 	captureFetch,
@@ -31,6 +32,7 @@ import {
 	createCodexTestContext,
 	createCodexTestToken,
 	installCodexTestHooks,
+	nextTurn,
 	parseTurnMetadata,
 	requireRecord,
 	sseResponse,
@@ -144,6 +146,116 @@ describe("openai-codex optional response controls", () => {
 			context: "current_turn",
 		});
 		expect(await reasoning({ reasoningSummary: "detailed" })).toEqual({ effort: "medium" });
+	});
+});
+
+describe("Codex full Responses tool replay", () => {
+	const astra = createCodexModel("gpt-6.3-astra", { baseUrl: CODEX_BASE_URL });
+	const lookup = { name: "lookup", description: "Look up a record", parameters: { type: "object" } };
+	const read = { ...lookup, name: "read" };
+	const revised = { ...lookup, parameters: { type: "object", properties: { key: { type: "string" } } } };
+	const first: Context = { ...createCodexTestContext(), tools: [lookup, read] };
+
+	it("keeps earlier declarations ahead of reasoning and replays a changed schema only where it took effect", async () => {
+		const session = { sessionId: "redefine", providerSessionState: new Map<string, ProviderSessionState>() };
+		const reasoning = { type: "reasoning", id: "rs_1", summary: [], encrypted_content: "opaque" };
+		const events = [
+			{ type: "response.output_item.added", item: reasoning },
+			{ type: "response.output_item.done", item: reasoning },
+			...COMPLETED_EVENTS,
+		];
+		const a = await runSse(astra, session, events, first);
+		const next = { ...nextTurn(first, a.result, "again"), tools: [revised, read] };
+		const b = await runSse(astra, session, COMPLETED_EVENTS, next);
+		const c = await buildTransformedCodexRequestBody(astra, nextTurn(next, b.result, "third"), session);
+		const input = b.requests[0]!.body.input;
+		expect(input).toMatchObject([
+			{ type: "additional_tools", tools: [lookup, read] },
+			baseInstructions("You are a helpful assistant."),
+			{ role: "user" },
+			{ type: "reasoning", encrypted_content: "opaque" },
+			{ role: "assistant" },
+			{ type: "additional_tools", tools: [revised] },
+			{ role: "user" },
+		]);
+		expect(input).toEqual(c.input?.slice(0, 7));
+		expect(c.input?.slice(7).map(item => item.role)).toEqual(["assistant", "user"]);
+		expect(c.tools).toBeUndefined();
+	});
+
+	it("does not leave a removed tool callable or carry a later update into a rewound branch", async () => {
+		const session = { sessionId: "rewind", providerSessionState: new Map<string, ProviderSessionState>() };
+		const a = await runSse(astra, session, COMPLETED_EVENTS, first);
+		const next = nextTurn(first, a.result, "again");
+		const b = await runSse(astra, session, COMPLETED_EVENTS, { ...next, tools: [revised, read] });
+		const branch = { ...nextTurn(next, b.result, "branch"), tools: [revised, read] };
+		const removed = await runSse(astra, session, COMPLETED_EVENTS, { ...branch, tools: [read] });
+		const input = removed.requests[0]!.body.input;
+		expect(Array.isArray(input) && input.filter(item => item.type === "additional_tools")).toMatchObject([
+			{ tools: [read] },
+		]);
+		const restored = await buildTransformedCodexRequestBody(astra, branch, session);
+		expect(restored.input?.filter(item => item.type === "additional_tools")).toMatchObject([
+			{ tools: [lookup, read] },
+			{ tools: [revised] },
+		]);
+		const rewind = await buildTransformedCodexRequestBody(astra, next, session);
+		expect(rewind.input?.filter(item => item.type === "additional_tools")).toMatchObject([{ tools: [lookup, read] }]);
+	});
+
+	it.each([
+		createCodexModel("gpt-6.3-astra", { baseUrl: "https://proxy.example/v1" }),
+		createCodexModel("gpt-6.3-sol", { baseUrl: CODEX_BASE_URL }),
+	])("keeps top-level tools on an unverified route ($id at $baseUrl)", async model => {
+		const body = await buildTransformedCodexRequestBody(model, first, {
+			sessionId: "unverified",
+			providerSessionState: new Map(),
+		});
+		expect(body.tools).toMatchObject([lookup, read]);
+		expect(body.input?.some(item => item.type === "additional_tools")).toBe(false);
+	});
+
+	it("forces a named tool without changing the layout or migrating an existing top-level session", async () => {
+		const session = { sessionId: "forced", providerSessionState: new Map<string, ProviderSessionState>() };
+		const a = await runSse(astra, session, COMPLETED_EVENTS, first);
+		const next = nextTurn(first, a.result, "force");
+		const toolChoice = { type: "function", name: "lookup" } as const;
+		const forced = await buildTransformedCodexRequestBody(astra, next, { ...session, toolChoice });
+		expect(forced.tool_choice).toEqual(toolChoice);
+		expect(forced.tools).toBeUndefined();
+		expect(forced.input?.[0]).toMatchObject({ type: "additional_tools", tools: [lookup, read] });
+
+		const legacy = await runSse(astra, {}, COMPLETED_EVENTS, first);
+		const resumed = await buildTransformedCodexRequestBody(astra, nextTurn(first, legacy.result, "resume"), session);
+		expect(resumed.tools).toMatchObject([lookup, read]);
+	});
+
+	it("inherits parent tools past a synthetic reply, then keeps side updates on their own branch", async () => {
+		const parent = { sessionId: "parent", providerSessionState: new Map<string, ProviderSessionState>() };
+		const a = await runSse(astra, parent, COMPLETED_EVENTS, first);
+		const side = { ...parent, sessionId: "aside", parentSessionId: parent.sessionId };
+		const next = nextTurn(first, a.result, "aside");
+		const fork = {
+			...nextTurn(next, { ...a.result, providerPayload: undefined }, "follow up"),
+			tools: [revised, read],
+		};
+		const b = await runSse(astra, side, COMPLETED_EVENTS, fork);
+		const follow = await buildTransformedCodexRequestBody(astra, nextTurn(fork, b.result, "again"), side);
+		expect(follow.input?.filter(item => item.type === "additional_tools")).toMatchObject([
+			{ tools: [lookup, read] },
+			{ tools: [revised] },
+		]);
+		const main = await buildTransformedCodexRequestBody(astra, next, parent);
+		expect(main.input?.filter(item => item.type === "additional_tools")).toMatchObject([{ tools: [lookup, read] }]);
+	});
+
+	it("drops superseded schemas rather than replaying unbounded input", async () => {
+		const session = { sessionId: "bounded", providerSessionState: new Map<string, ProviderSessionState>() };
+		const large = { ...first, tools: [{ ...lookup, description: "x".repeat(40_000) }, read] };
+		const a = await runSse(astra, session, COMPLETED_EVENTS, large);
+		const next = { ...nextTurn(large, a.result, "again"), tools: [revised, read] };
+		const body = await buildTransformedCodexRequestBody(astra, next, session);
+		expect(body.input?.filter(item => item.type === "additional_tools")).toMatchObject([{ tools: [revised, read] }]);
 	});
 });
 

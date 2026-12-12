@@ -1389,6 +1389,8 @@ export interface OpenAIResponsesHistoryPayload {
 	type: "openaiResponsesHistory";
 	provider?: string;
 	dt?: boolean;
+	/** Identifies a live Codex declaration history without persisting tool schemas in the transcript. */
+	codexToolRevision?: string;
 	items: Array<Record<string, unknown>>;
 	/**
 	 * Set on a turn whose request was retried after the server refused replayed

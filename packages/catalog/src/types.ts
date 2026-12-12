@@ -1283,6 +1283,8 @@ export interface ResolvedOpenAIResponsesCompat extends ResolvedOpenAISharedCompa
 	 * support the item type.
 	 */
 	supportsConfigurationUpdate: boolean;
+	/** Full Responses accepts named tool declarations and replacements as `additional_tools` input items. */
+	supportsMidConversationToolChanges?: boolean;
 	/**
 	 * Whether the WebSocket transport may send `response.steer` to deliver user
 	 * input into the in-flight response. Rule-owned: GPT-6 family.

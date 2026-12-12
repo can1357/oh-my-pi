@@ -34,6 +34,7 @@ export function resetOpenAICodexHistoryAfterCompaction(options: OpenAICodexCompa
 	const metadataSession = providerState.metadataSessions.get(sessionId);
 	if (!metadataSession) return;
 	metadataSession.windowId = crypto.randomUUID();
+	metadataSession.toolHistories = undefined;
 	metadataSession.compactionOperationId = undefined;
 	metadataSession.reuseTurnForNextRequest = options.compaction.phase !== "standalone_turn";
 }

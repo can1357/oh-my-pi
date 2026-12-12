@@ -120,7 +120,7 @@ interface AnchorableItem {
  * fields are excluded: a live response item carries `id`/`status` that the
  * sanitized replay of the same item drops.
  */
-function effortControlAnchor(input: readonly AnchorableItem[], index: number): string {
+export function openAIControlAnchor(input: readonly AnchorableItem[], index: number): string {
 	if (index === 0) return "";
 	const item = input[index - 1];
 	if (!item) return "";
@@ -143,7 +143,7 @@ function resetOpenAIEffortControlState(state: OpenAIEffortControlState<string>):
  */
 function syncOpenAIEffortControlState(state: OpenAIEffortControlState<string>, input: readonly AnchorableItem[]): void {
 	for (const transition of state.transitions) {
-		if (transition.index > input.length || transition.anchor !== effortControlAnchor(input, transition.index)) {
+		if (transition.index > input.length || transition.anchor !== openAIControlAnchor(input, transition.index)) {
 			resetOpenAIEffortControlState(state);
 			return;
 		}
@@ -181,7 +181,7 @@ export function planStableOpenAIEffort<TItem extends AnchorableItem, TEffort ext
 		if (existing) {
 			existing.effort = effort;
 		} else {
-			state.transitions.push({ index, anchor: effortControlAnchor(input, index), effort });
+			state.transitions.push({ index, anchor: openAIControlAnchor(input, index), effort });
 		}
 		// A change back to the effort already in force at that position is a
 		// no-op on the wire; drop it rather than send a redundant item.

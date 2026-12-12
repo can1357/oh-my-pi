@@ -118,6 +118,7 @@ import {
 export { setCodexAttestationProvider } from "./openai-codex-attestation";
 export type { CodexAttestationProvider } from "./openai-codex-attestation";
 import {
+	openAIControlAnchor,
 	type OpenAIEffortControlState,
 	planStableOpenAIEffort,
 	resolveOpenAIEffortControlState,
@@ -488,6 +489,7 @@ export type OpenAICodexRequestKind = "turn" | "prewarm" | "compaction";
 
 interface CodexMetadataSessionState {
 	sessionId: string;
+	toolHistories?: LRUCache<string, CodexToolHistory>;
 	threadId: string;
 	windowId: string;
 	turnId?: string;
@@ -757,6 +759,7 @@ interface CodexRequestContext {
 	responsesLite: boolean;
 	requestMetadata?: CodexRequestMetadata;
 	transformedBody: RequestBody;
+	toolHistory?: CodexToolHistory;
 	rawRequestDump: RawHttpRequestDump;
 }
 
@@ -1392,12 +1395,14 @@ async function buildCodexRequestContext(
 	options: OpenAICodexResponsesOptions | undefined,
 ): Promise<CodexRequestContext> {
 	const promptCacheKey = getOpenAIPromptCacheKey(options);
-	const transformedBody = await buildTransformedCodexRequestBody(model, context, options, promptCacheKey);
-	return createCodexRequestContext(model, transformedBody, options, {
+	const { body, toolHistory } = await planCodexRequest(model, context, options, promptCacheKey);
+	const request = createCodexRequestContext(model, body, options, {
 		isolateCompactionTransport: true,
 		startNewTurn: options?.codexCompaction ? undefined : !isCodexWithinTurnContinuation(context),
 		turnStartedAtUnixMs: options?.codexCompaction ? undefined : getCodexTurnStartedAtUnixMs(context),
 	});
+	request.toolHistory = toolHistory;
+	return request;
 }
 
 /**
@@ -1424,6 +1429,16 @@ export async function buildTransformedCodexRequestBody(
 	promptCacheKey = getOpenAIPromptCacheKey(options),
 	inputPrefix?: InputItem[],
 ): Promise<RequestBody> {
+	return (await planCodexRequest(model, context, options, promptCacheKey, inputPrefix)).body;
+}
+
+async function planCodexRequest(
+	model: Model<"openai-codex-responses">,
+	context: Context,
+	options: OpenAICodexResponsesOptions | undefined,
+	promptCacheKey: string | undefined,
+	inputPrefix?: InputItem[],
+): Promise<{ body: RequestBody; toolHistory?: CodexToolHistory }> {
 	const input = convertMessages(model, context);
 	const params: RequestBody = {
 		model: model.requestModelId ?? model.id,
@@ -1441,19 +1456,19 @@ export async function buildTransformedCodexRequestBody(
 	// everything from `StreamOptions` rather than forwarding any of them.
 	// (#3117 — codex-rs sends none of these either.)
 	applyOpenAIServiceTier(params, options?.serviceTier, model);
-	const hasDeclaredTools = (context.tools?.length ?? 0) > 0;
-	if (hasDeclaredTools) {
-		params.tools = convertOpenAICodexResponsesTools(
-			context.tools ?? [],
-			model,
-			hasResponsesVideoItems(params.input as ResponseInput | undefined),
-		);
-	}
+	const tools = context.tools?.length
+		? convertOpenAICodexResponsesTools(
+				context.tools,
+				model,
+				hasResponsesVideoItems(params.input as ResponseInput | undefined),
+			)
+		: undefined;
+	if (tools) params.tools = tools;
 	// Native `additional_tools` items never land in `context.tools`, but they still
 	// reach the upstream. A caller constraint has to travel with them.
 	const hasNativeAdditionalTools =
 		Array.isArray(params.input) && params.input.some(item => item.type === "additional_tools");
-	if (options?.toolChoice && (hasDeclaredTools || hasNativeAdditionalTools)) {
+	if (options?.toolChoice && (tools || hasNativeAdditionalTools)) {
 		const toolChoice = normalizeCodexToolChoice(options.toolChoice, context.tools ?? [], model);
 		if (toolChoice) params.tool_choice = toolChoice;
 	}
@@ -1477,7 +1492,111 @@ export async function buildTransformedCodexRequestBody(
 
 	const body = await transformRequestBody(params, model, codexOptions, { developerMessages });
 	applyCodexStableEffort(model, body, options);
-	return body;
+	if (
+		!model.compat.supportsMidConversationToolChanges ||
+		!model.compat.officialEndpoint ||
+		!tools?.length ||
+		body.tools !== tools ||
+		!body.input ||
+		hasNativeAdditionalTools ||
+		!options?.providerSessionState ||
+		!options.sessionId
+	)
+		return { body };
+
+	const sessionId = normalizeOpenAIPromptCacheKey(options.sessionId);
+	if (!sessionId) return { body };
+	// Synthetic replies (e.g. /btw) never declared tools. Only a completed native
+	// reply tells us which layout produced the reasoning we're replaying.
+	const previous = context.messages.findLast(
+		message =>
+			message.role === "assistant" &&
+			message.api === model.api &&
+			message.provider === model.provider &&
+			message.model === model.id &&
+			message.stopReason !== "error" &&
+			message.stopReason !== "aborted" &&
+			message.providerPayload?.type === "openaiResponsesHistory",
+	);
+	const revision =
+		previous?.role === "assistant" && previous.providerPayload?.type === "openaiResponsesHistory"
+			? previous.providerPayload.codexToolRevision
+			: undefined;
+	// Changing a top-level session's layout would itself invalidate its reasoning.
+	if (previous && !revision) return { body };
+	const sessions = getCodexProviderSessionState(options.providerSessionState)?.metadataSessions;
+	let prior = revision ? sessions?.get(sessionId)?.toolHistories?.get(revision) : undefined;
+	// Only an explicit side request may read another session's declarations.
+	if (revision && !prior && options.parentSessionId) {
+		const parent = normalizeOpenAIPromptCacheKey(options.parentSessionId);
+		if (parent) prior = sessions?.get(parent)?.toolHistories?.get(revision);
+	}
+	const toolHistory = planCodexTools(tools, body.input, prior);
+	if (toolHistory) {
+		delete body.tools;
+		let offset = 0;
+		for (const update of toolHistory.updates) {
+			body.input.splice(update.index + offset++, 0, {
+				type: "additional_tools",
+				role: "developer",
+				tools: options.onPayload ? cloneJsonTree(update.tools) : update.tools,
+			});
+		}
+	}
+	return { body, toolHistory };
+}
+
+// Superseded schemas are extra input not covered by the active tool estimate.
+// Bound that overhead even when a tool changes on every turn.
+const MAX_SUPERSEDED_TOOL_BYTES = 32 * 1024;
+
+interface CodexToolHistory {
+	revision: string;
+	supersededBytes: number;
+	active: Map<string, CodexToolPayload>;
+	updates: { index: number; anchor: string; tools: CodexToolPayload[] }[];
+}
+
+/** Keep the original declaration and append only the names that changed. A
+ * removed tool must not remain callable, so start over with the current set. */
+function planCodexTools(
+	tools: CodexToolPayload[],
+	input: InputItem[],
+	prior?: CodexToolHistory,
+): CodexToolHistory | undefined {
+	if (
+		prior?.updates.some(
+			update => update.index > input.length || openAIControlAnchor(input, update.index) !== update.anchor,
+		)
+	)
+		prior = undefined;
+	const active = new Map<string, CodexToolPayload>();
+	const changed: CodexToolPayload[] = [];
+	let retained = 0;
+	let supersededBytes = prior?.supersededBytes ?? 0;
+	for (const tool of tools) {
+		if (!tool.name || active.has(tool.name)) return undefined;
+		const previous = prior?.active.get(tool.name);
+		if (previous?.type === tool.type) retained++;
+		if (previous && Bun.deepEquals(previous, tool)) {
+			active.set(tool.name, previous);
+		} else {
+			if (previous) supersededBytes += Buffer.byteLength(JSON.stringify(previous));
+			const snapshot = cloneJsonTree(tool);
+			active.set(tool.name, snapshot);
+			changed.push(snapshot);
+		}
+	}
+	if (prior && (prior.active.size !== retained || supersededBytes > MAX_SUPERSEDED_TOOL_BYTES)) prior = undefined;
+	if (prior && !changed.length) return prior;
+	const index = prior ? input.length - (input.at(-1)?.role === "user" ? 1 : 0) : 0;
+	const update = { index, anchor: openAIControlAnchor(input, index), tools: prior ? changed : [...active.values()] };
+	return {
+		revision: crypto.randomUUID(),
+		supersededBytes: prior ? supersededBytes : 0,
+		active,
+		updates: prior ? [...prior.updates, update] : [update],
+	};
 }
 
 /**
@@ -3245,6 +3364,16 @@ class CodexStreamProcessor {
 			this.model.provider,
 			this.runtime.finalizeNativeOutputItems(),
 		);
+		const { toolHistory, providerSessionState, transportSessionId } = this.requestContext;
+		if (toolHistory && transportSessionId && !this.options?.codexCompaction && !this.options?.forkEffortControls) {
+			const session = providerSessionState?.metadataSessions.get(transportSessionId);
+			if (session) {
+				// A rewind can select an earlier revision. Unchanged turns share one entry.
+				session.toolHistories ??= new LRUCache({ max: 16 });
+				session.toolHistories.set(toolHistory.revision, toolHistory);
+				output.providerPayload.codexToolRevision = toolHistory.revision;
+			}
+		}
 		output.duration = performance.now() - this.startTime;
 		if (completion.firstTokenTime) {
 			output.ttft = completion.firstTokenTime - this.startTime;
