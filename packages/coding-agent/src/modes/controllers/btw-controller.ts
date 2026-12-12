@@ -18,6 +18,7 @@ import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { copyToClipboard } from "../../utils/clipboard";
 import { BtwHistoryPanel, btwHistorySheet } from "../../ui/overlays/panels/btw-history-panel";
 import { BtwHistoryModel } from "../../ui/overlays/panels/btw-history-panel-model";
+import { btwQuestionText } from "../../ui/overlays/panels/btw-question";
 import { BtwPanel, BtwPanelState } from "../../ui/overlays/panels/btw-panel";
 import { BtwNote } from "../../ui/overlays/panels/btw-note";
 import type { OverlayHandle, TranscriptBlock } from "../../ui/shell";
@@ -29,7 +30,7 @@ import { type BtwNoteAction, type BtwNoteHost } from "../view-model/overlays/btw
 import { sanitizeErrorLine } from "../view-model/chrome/error-block";
 import type { AgentViewSession, AgentViewSessionManager } from "../../session/agent-session-handle";
 import type { DroppedPrompt } from "../../session/agent-session-types";
-import { cfgBtwInject } from "../settings";
+import { cfgBtwInject, cfgTerminalShowImages } from "../settings";
 import type { InteractiveModeContext } from "../types";
 import { feedback } from "../view-model/chrome/status-notice";
 
@@ -676,6 +677,7 @@ export class BtwController {
 		const isActive = (record: BtwHistoryRecord): boolean => record.id === this.#activeRequest?.record.id;
 		const panel = new BtwHistoryModel({
 			records: this.#historyRecords(store),
+			showImages: cfgTerminalShowImages.get(this.ctx.settings),
 			onClose: () => this.#historyOverlay?.close(),
 			onCopy: record => {
 				const answer = getBtwCopyText(record);
@@ -775,7 +777,8 @@ export class BtwController {
 	#mountInline(request: BtwRequest): void {
 		this.ctx.shell.dock.slot("btw").set(() =>
 			BtwPanel({
-				question: request.question,
+				question: btwQuestionText(request),
+				images: cfgTerminalShowImages.get(this.ctx.settings) ? request.images : undefined,
 				state: request.panel,
 				canFollowUp: () => this.canFollowUp(),
 				canBranch: () => this.canBranch(),
@@ -909,6 +912,7 @@ export class BtwController {
 			() =>
 				BtwNote({
 					record: note.record,
+					showImages: cfgTerminalShowImages.get(this.ctx.settings),
 					folded: note.folded,
 					active: () => this.#focus() === id,
 					revision: note.revision,

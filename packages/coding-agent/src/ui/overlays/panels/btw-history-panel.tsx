@@ -16,6 +16,7 @@ import { sanitizeDisplayLine, sanitizeDisplayText } from "../../../extensibility
 import { sanitizeErrorLine } from "../../../modes/view-model/chrome/error-block";
 import type { BtwHistoryRecord, BtwHistoryTurn } from "../../../session/btw-history-model";
 import { getBtwLatestTurn } from "../../../session/btw-history-model";
+import { BtwImages, btwQuestionText } from "./btw-question";
 import "../../styles/panels/btw-history-panel";
 import { BtwInjectAnswer } from "./btw-answer";
 import {
@@ -118,6 +119,7 @@ function HistoryList(props: { readonly model: BtwHistoryModel }): JSXNode {
 
 function Turn(props: {
 	readonly turn: BtwHistoryTurn;
+	readonly showImages?: boolean;
 	readonly index: number;
 	readonly block: InjectBlock | undefined;
 	readonly topicCreatedAt: number;
@@ -149,9 +151,22 @@ function Turn(props: {
 			<text role="omp.btw.pending" spans={[{ s: "dim", t: stream ? "Thinking…" : "No answer text." }]} />
 		);
 	}
+	const question = (
+		<md
+			text={sanitizeDisplayText(btwQuestionText(turn))}
+			role={index === 0 ? "omp.btw.question" : "omp.btw.followup"}
+		/>
+	);
 	return (
 		<col key={`turn-${index}`} role="omp.btw.turn">
-			<md text={sanitizeDisplayText(turn.question)} role={index === 0 ? "omp.btw.question" : "omp.btw.followup"} />
+			{props.showImages !== false && turn.images?.length ? (
+				<col gap="sm">
+					{question}
+					<BtwImages images={turn.images} />
+				</col>
+			) : (
+				question
+			)}
 			<text role="omp.btw.meta" spans={meta} truncate="end" lines={1} />
 			{answer && (
 				<col key="answer" role="omp.btw.answer">
@@ -201,6 +216,7 @@ function Thread(props: { readonly model: BtwHistoryModel; readonly record: BtwHi
 			{displayTurns(record).map((turn, index) => (
 				<Turn
 					turn={turn}
+					showImages={model.options.showImages}
 					index={index}
 					block={model.injectBlock(record, turn, index)}
 					topicCreatedAt={record.createdAt}

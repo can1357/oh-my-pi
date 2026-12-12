@@ -258,6 +258,25 @@ describe("BtwController", () => {
 		await drain();
 	});
 
+	it("shows a pasted picture in the Tern note and keeps its path out of the folded topic", async () => {
+		const ctx = makeCtx(fakeSession(answering()));
+		await using ui = await nativeShell(ctx.shell);
+		const controller = track(new BtwController(ctx));
+		const image = {
+			...screenshot,
+			data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+		};
+		await controller.start('Explain <IMG id="1" size="1x1" path="/private/paste.png"/> please', [image]);
+		await drain();
+		const note = noteIn(ctx.shell);
+		expect(note.text()).toMatch(/Explain .*#1 please/);
+		expect(note.text()).not.toContain("paste.png");
+		expect(ui.node("image").p).toMatchObject({ w: 1, h: 1 });
+		note.press("btw-fold");
+		expect(note.text()).toMatch(/Explain .*#1 please/);
+		expect(note.text()).not.toContain("paste.png");
+	});
+
 	it("in Tern answers in a transcript note; a click points the composer at it, Esc points it back without cancelling", async () => {
 		const { pending, turn } = held();
 		const { ctx, controller } = await ask({ turn, native: true });
