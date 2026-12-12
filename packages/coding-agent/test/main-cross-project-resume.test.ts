@@ -220,17 +220,28 @@ describe("runRootCommand — cross-project --resume", () => {
 	}, 15_000);
 
 	it.each([
-		["the open", 1],
-		["the switch", 3],
+		["the open", 1, true],
+		["the switch", 3, false],
 	] as const)(
 		"stays in an explicit --cwd when access to the recorded directory returns before %s",
-		async (_name, denials) => {
+		async (_name, denials, openedInRecorded) => {
 			vi.spyOn(pluginHelpers, "preloadPluginRoots").mockResolvedValue(undefined);
+			const stdout = vi.spyOn(process.stdout, "write");
 			const denied = denyProbe("access", target => path.basename(target) === "resumed", denials);
 			const { parsed, managerCwd } = await resume(isolatedSettings(), ["--cwd", launchProject]);
 			expect(denied.remaining).toBe(0);
 			expect(getProjectDir()).toBe(launchProject);
 			expect([managerCwd, parsed.cwd]).toEqual([launchProject, launchProject]);
+			// Only an open that landed in the recorded directory has something to tell the user.
+			const notices = stdout.mock.calls
+				.map(([chunk]) => String(chunk))
+				.filter(text => text.includes(resumedProject));
+			if (openedInRecorded) {
+				expect(notices).toHaveLength(1);
+				expect(notices[0]).toContain(launchProject);
+			} else {
+				expect(notices).toEqual([]);
+			}
 		},
 		15_000,
 	);
@@ -347,6 +358,18 @@ describe("createSessionManager — --resume beside an explicit --cwd", () => {
 		} finally {
 			await result.close();
 		}
+	});
+
+	it("reports a missing session path as not found", async () => {
+		const missing = path.join(otherProject, "ghost.jsonl");
+		const caught = await createSessionManager(
+			buildArgs(missing, undefined, otherProject),
+			otherProject,
+			stubSettings,
+		).catch((err: unknown) => err);
+		if (!(caught instanceof SessionResolutionError))
+			throw new Error(`expected SessionResolutionError, got ${caught}`);
+		expect(caught.message).toContain("not found");
 	});
 
 	it("keeps the move prompt for a recorded directory that is gone", async () => {
