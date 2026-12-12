@@ -52,8 +52,11 @@ afterEach(async () => {
 	await disposeTestSessions();
 });
 
-/** Session whose only prune candidate is a big useless result inside the cache-warm window. */
-function setup() {
+/**
+ * Session whose only prune candidate is a big useless result inside the cache-warm window.
+ * `seed` appends more history behind it before the session starts.
+ */
+function setup(options: { seed?: (sessionManager: SessionManager) => void } = {}) {
 	const sessionManager = SessionManager.create(harnessDir().path(), harnessDir().path());
 	[
 		user(FIRST_PROMPT),
@@ -61,6 +64,7 @@ function setup() {
 		toolResult(BIG_CALL_ID, "grep", BIG_TEXT, true),
 		say("Nothing relevant found; moving on."),
 	].forEach(message => sessionManager.appendMessage(message));
+	options.seed?.(sessionManager);
 	const advisorModel = createMockModel({ provider: "anthropic", handler: { content: [ADVISOR_REPLY] } });
 	const { session } = createTestSession({
 		sessionManager,
@@ -109,6 +113,27 @@ describe("AgentSession per-turn prune persistence", () => {
 		await sessionManager.flush();
 		const reloaded = await SessionManager.open(sessionManager.getSessionFile()!, harnessDir().path());
 		expect(resultText(reloaded.buildSessionContext().messages)).toBe(USELESS_NOTICE);
+	});
+
+	it("prunes a result behind an OpenAI remote compaction that the active model reads instead of replaying", async () => {
+		const { session } = setup({
+			seed: sessionManager => {
+				const keptId = sessionManager.appendMessage(user("After the grep."));
+				const compactionItem = { type: "compaction", encrypted_content: "opaque-native-state" };
+				sessionManager.appendCompaction("Remote compaction placeholder", "Remote compaction", keptId, 10_000, {
+					method: "remote",
+					preserveData: {
+						openaiRemoteCompaction: { provider: "openai", replacementHistory: [compactionItem], compactionItem },
+					},
+				});
+			},
+		});
+		// Claude reads the raw history behind the compaction it cannot replay.
+		expect(resultText(session.agent.state.messages)).toBe(BIG_TEXT);
+
+		await commitTurn(session);
+
+		expect(resultText(session.agent.state.messages)).toBe(USELESS_NOTICE);
 	});
 
 	it("settles the run and restores the result when persisting the prune fails", async () => {

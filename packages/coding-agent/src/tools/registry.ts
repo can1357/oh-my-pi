@@ -79,7 +79,7 @@ import { type PlanProposalHandler, specialToolCommands } from "./resolve";
 import { SecurityScanTool } from "./security-scan";
 import { supportsExternalThinking, ThinkTool } from "./think";
 import { TodoTool } from "./todo";
-import { VideoReadTool } from "./video-read";
+import { supportsVideoRead, VideoReadTool } from "./video-read";
 import { WriteTool } from "./write";
 import type * as VibeTools from "./vibe";
 import { WaitTool } from "./wait";
@@ -738,6 +738,7 @@ async function buildBuiltinToolPlan(
 	const goalModeActive = !restrictToolNames && goalEnabled && session.getGoalModeState?.()?.enabled === true;
 	const externalThinkingActive =
 		cfgExternalThinking.get(session.settings) && supportsExternalThinking(session.getActiveModel?.());
+	const videoReadActive = !restrictToolNames && supportsVideoRead(session.getActiveModel?.());
 	if (goalModeActive && requestedTools && !requestedTools.includes("goal")) {
 		requestedTools.push("goal");
 	}
@@ -917,9 +918,9 @@ async function buildBuiltinToolPlan(
 		...(externalThinkingActive ? ["think"] : []),
 		...(includeYield ? ["yield"] : []),
 		...(goalModeActive ? ["goal"] : []),
-		"video_read",
+		...(videoReadActive ? ["video_read"] : []),
 	];
-	if (requestedTools && !restrictToolNames && !names.includes("video_read")) {
+	if (requestedTools && videoReadActive && !names.includes("video_read")) {
 		names.push("video_read");
 	}
 	return { requestedTools, names, isAllowed: isToolAllowed };
