@@ -6,6 +6,17 @@
 
 - Codex requests and the OpenAI-compatible gateway now accept `persistent` reasoning on supported models such as GPT-6.3 Astra.
 - Added native Sign in with ChatGPT for eligible subscriptions via `/login openai-chatgpt`, alongside the existing OpenAI API-key and legacy Codex options. ([#22727](https://github.com/can1357/oh-my-pi/pull/22727) by [@simonbunge](https://github.com/simonbunge))
+- Raw stream observers (`onSseEvent`) now receive SSE keep-alive comments as frames with `comment` set
+- Native judges answer through GitHub Copilot decision models with the stored Copilot login, on each credential's own plan or enterprise host, honoring `COPILOT_INTEGRATION_ID` ([#22722](https://github.com/can1357/oh-my-pi/pull/22722) by [@Xytronix](https://github.com/Xytronix))
+- Added usage probing for lent logins on this machine, never through the auth broker, shown in usage reports beside the broker's accounts
+- Image models honor `compat.extraBody` from `models.yml`, so provider-specific request fields such as SenseNova's `watermark: false` reach image generation and edit requests ([#22140](https://github.com/can1357/oh-my-pi/pull/22140) by [@Golden0Voyager](https://github.com/Golden0Voyager))
+- Added Sign in with Google (AI Ultra) for Gemini on a Google AI Ultra plan, with device-held DPoP keys, 7-day grants, and Disconnect revoking the grant at Google
+- Added image generation and editing through an Antigravity CLI login, using agy's built-in image tool
+- Added plan-off handling for Google AI Ultra: a grant without the plan scope stays signed in shown as off, and the next sign-in forces Google's consent screen
+- Added upgrade guidance when Google refuses an account without an eligible Google AI Ultra plan instead of treating the credential as dead
+- Added Google AI Ultra plan usage to `omp usage`, `/usage`, and the status line, showing how much of each model's allowance is left and when it resets
+- Added handling for the Google AI Ultra plan's monthly allowance, which all plan models share: once it is spent, omp pauses every plan model on that account until the reset and suggests a Gemini API key or Antigravity, without retrying or switching models
+- Added `AuthStorage.credentials.setSource()`: lends a provider's pool OAuth logins kept fresh elsewhere, beside stored and broker logins; they are never persisted, sent to the broker, or refreshed, and are fetched again from their source when near expiry or rejected
 
 ### Changed
 
@@ -90,6 +101,12 @@
 - Fixed OpenRouter Gemini dropping text that accompanies structured tool output.
 - Switching to Claude no longer replays another model’s reasoning as assistant text, preventing reasoning-extraction refusals.
 - Google, OpenAI, and Anthropic HTTP errors are clearer when the server returns HTML. omp now retries transient Cloudflare 520–524 errors, malformed Gemini responses before output begins, and connection resets in Google streams ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield)).
+- Auth-gateway judgment routes now send the routed model's configured headers, including `models.yml` header overrides
+- Kiro responses record the credits they billed, and mark token counts unknown instead of 0 when the runtime reports none ([#22200](https://github.com/can1357/oh-my-pi/issues/22200))
+- Fixed Antigravity CLI turns recording $0 cost instead of the equivalent pay-as-you-go cost at the model's list prices ([#22222](https://github.com/can1357/oh-my-pi/issues/22222)).
+- Fixed `omp -p` with an Anthropic model exiting 1 with an uncaught `TimeoutError` about 10 seconds after start, and the Anthropic connection prewarm not leaving a reusable connection behind ([#22218](https://github.com/can1357/oh-my-pi/issues/22218))
+- Behind an auth broker, extension providers show their own quota in usage reports while a retry-after block is active, instead of a bare "Usage limit · exhausted" row ([#22144](https://github.com/can1357/oh-my-pi/pull/22144) by [@1zun4](https://github.com/1zun4))
+- Fixed Cursor sessions exposing unfiltered IDE tools in direct mode, burning turns on `GetDynamicTools` for `pi-agent` tools, replaying bare tool names for `pi-agent` calls in rebuilt history, and reusing stale pre-compaction relay or conversation state ([#22146](https://github.com/can1357/oh-my-pi/pull/22146) by [@eggpeat](https://github.com/eggpeat))
 
 ## [19.4.9] - 2026-12-08
 
