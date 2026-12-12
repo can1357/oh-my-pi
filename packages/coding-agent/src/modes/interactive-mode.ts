@@ -3029,7 +3029,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			try {
 				// The timer can outlive the idle window (a turn started meanwhile would raise AgentBusyError):
 				// drop this tick; the next `agent_end` reschedules.
-				if (this.#isAutoSubmitBlocked() || !this.#goalContinuationReady()) return;
+				if (this.#isShuttingDown || this.#isAutoSubmitBlocked() || !this.#goalContinuationReady()) return;
 				this.#pendingGoalContinuationTurns++;
 				this.onInputCallback!(
 					this.startPendingSubmission({ text: prompt, customType: "goal-continuation", display: false }),
@@ -6709,6 +6709,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (owned.length === 0) return [];
 		this.#abortLoopCondition();
 		this.#cancelLoopAutoSubmit();
+		this.cancelGoalContinuation();
 		try {
 			await this.session.abort();
 			await this.#liveCommandController.stop();
@@ -6814,6 +6815,8 @@ export class InteractiveMode implements InteractiveModeContext {
 	#abandonClose(): void {
 		this.#isShuttingDown = false;
 		this.#closeAttempt = undefined;
+		// A tick dropped while the close was claimed would otherwise stall the goal; a disposed session takes none.
+		if (!this.session.isDisposed) this.#scheduleGoalContinuation();
 	}
 
 	/**
