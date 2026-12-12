@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Model requests no longer wait for an extra event-loop turn when subscribers have caught up ([#22674](https://github.com/can1357/oh-my-pi/pull/22674) by [@itskaism](https://github.com/itskaism)).
 - Shake no longer rewrites tool-call arguments with placeholders or compacted excerpts, which models copied into new calls; an oversized call input is reclaimed by collapsing its whole exchange into an emptied call plus a note in its result.
 - Fixed asides being lost and the original error being masked when a queued follow-up or aside failed with a value that cannot be converted to a string ([#22598](https://github.com/can1357/oh-my-pi/pull/22598) by [@jorgoose](https://github.com/jorgoose))
 

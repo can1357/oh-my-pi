@@ -1134,6 +1134,61 @@ describe("Agent", () => {
 		},
 	);
 
+	it("dispatches a ready request before unrelated event-loop work once subscribers have caught up", async () => {
+		const { agent, mock } = mockAgent([{ content: ["done"] }]);
+		agent.subscribe(event => {
+			if (event.type === "agent_start") agent.setSystemPrompt(["ready"]);
+		});
+		const observed = Promise.withResolvers<number>();
+		agent.addBeforeModelCallHook(() => {
+			setImmediate(() => observed.resolve(mock.calls.length));
+		});
+
+		await agent.prompt("run");
+		expect(await observed.promise).toBe(1);
+		expect(mock.calls[0]?.context.systemPrompt).toEqual(["ready"]);
+	});
+
+	it("does not delay a new run for a subscriber still handling the previous run", async () => {
+		const { agent, mock } = mockAgent([{ content: ["first"] }, { content: ["second"] }]);
+		const release = Promise.withResolvers<void>();
+		agent.subscribe(async event => {
+			if (event.type === "agent_end") await release.promise;
+		});
+
+		try {
+			await agent.prompt("one");
+			const observed = Promise.withResolvers<number>();
+			agent.addBeforeModelCallHook(() => {
+				setImmediate(() => observed.resolve(mock.calls.length));
+			});
+			await agent.prompt("two");
+			expect(await observed.promise).toBe(2);
+		} finally {
+			release.resolve();
+		}
+	});
+
+	it("gives an in-flight subscriber a turn to refresh the prompt without waiting for it to finish", async () => {
+		const { agent, mock } = mockAgent([{ content: ["done"] }]);
+		const release = Promise.withResolvers<void>();
+		agent.subscribe(async event => {
+			if (event.type !== "agent_start") return;
+			const refresh = Promise.withResolvers<void>();
+			setImmediate(refresh.resolve);
+			await refresh.promise;
+			agent.setSystemPrompt(["refreshed"]);
+			await release.promise;
+		});
+
+		try {
+			await agent.prompt("run");
+			expect(mock.calls[0]?.context.systemPrompt).toEqual(["refreshed"]);
+		} finally {
+			release.resolve();
+		}
+	});
+
 	it("prompt() refreshes tools and system prompt between same-turn model calls, dropping a stale forced toolChoice", async () => {
 		let beforeModelCalls = 0;
 		const calls = await runAcrossToolTurn({
