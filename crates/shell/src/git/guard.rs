@@ -59,10 +59,11 @@ pub const REFUSED_EXIT: u8 = 1;
 const DISCARDED_REF: &str = "refs/omp/discarded";
 
 /// Where to take a command the guard refuses in a shared checkout.
-const OWN_WORKTREE: &str = "Create a linked worktree from a repository with a main checkout (git \
-                            worktree add <path> [<branch>]). The command runs there and \
-                            uncommitted changes it would discard are saved first. Worktrees of a \
-                            bare repository remain guarded, including newly created ones.";
+const OWN_WORKTREE: &str =
+	"Worktrees of a bare repository remain guarded, including newly created ones. If you only have \
+	 a bare repository, first make a non-bare clone (git clone <repository> <clone-path>). From \
+	 the main checkout, create a linked worktree (git worktree add <path> [<branch>]). Run the \
+	 command in that worktree. Uncommitted changes it would discard are saved first.";
 
 fn own_checkout_hint(ovnfs: Option<&str>) -> Cow<'static, str> {
 	match ovnfs.map(str::trim).filter(|command| !command.is_empty()) {
@@ -2233,6 +2234,8 @@ mod tests {
 		let (code, output) = guarded(&worktree, "git switch -c next").await;
 		assert_eq!(code, Some(i32::from(REFUSED_EXIT)), "{output}");
 		assert!(output.contains("Worktrees of a bare repository remain guarded"), "{output}");
+		assert!(output.contains("git clone <repository> <clone-path>"), "{output}");
+		assert!(output.contains("git worktree add <path> [<branch>]"), "{output}");
 
 		std::fs::write(worktree.join("tracked.txt"), "mine\n").expect("edit");
 		let (code, output) =
