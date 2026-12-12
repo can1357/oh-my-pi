@@ -5,6 +5,5 @@ auth "kilo-device" {
 	sign-out hook="kilo" label="Disconnect Kilo Gateway"
 	manage-url "https://uts.kiloapps.io/signin/apps"
 	api-key-format "bearer"
-	device-bound #true
 	store-as "kilo"
 }

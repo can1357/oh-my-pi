@@ -160,6 +160,7 @@ export interface CredentialRefreshCheckpointStore {
 	recordRefreshCheckpointRetry(
 		credentialId: number,
 		refreshFingerprint: string,
+		owner: string,
 		retryAfterMs: number,
 		nowMs: number,
 	): void;

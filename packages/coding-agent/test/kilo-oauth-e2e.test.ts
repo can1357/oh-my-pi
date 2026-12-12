@@ -1,6 +1,7 @@
 /**
- * E2E for the UTS Kilo login: spawns the real `cli.ts` against a loopback UTS
- * fixture (base overridden by env) with disposable agent dirs. Covers the
+ * E2E for the UTS Kilo login: spawns the real `cli.ts` with a Bun `--preload`
+ * that routes the production UTS/Gateway hosts to a loopback fixture, with
+ * disposable agent dirs. Covers the
  * loopback login, the SSH device flow, `token --list` / `--force-refresh`, an
  * inference request carrying the bearer and no organization header, and RPC
  * logout (revoke with the stored refresh token only).
@@ -13,6 +14,8 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
+const kiloPreload = path.resolve(import.meta.dir, "fixtures/kilo-oauth-e2e-preload.ts");
+const UTS_ISSUER = "https://uts.kiloapps.io";
 const SUB = "user-123";
 
 function jwt(claims: Record<string, unknown>): string {
@@ -35,6 +38,11 @@ function startFixture() {
 	const tokens = (refreshToken: string, accessTag: string) =>
 		Response.json({
 			access_token: "top-level-must-be-ignored",
+			token_type: "Bearer",
+			expires_in: 3600,
+			scope: "kilo-gateway:inference kilo-gateway:profile.read",
+			refresh_token: refreshToken,
+			refresh_token_expires_in: 86_400,
 			issued_tokens: [
 				{
 					access_token: profileAccess,
@@ -49,7 +57,6 @@ function startFixture() {
 					scope: "kilo-gateway:inference",
 					audience: "kilo-gateway",
 					expires_in: 3600,
-					refresh_token: refreshToken,
 				},
 			],
 		});
@@ -84,7 +91,11 @@ function startFixture() {
 				return new Response(JSON.stringify({ error: "unsupported_grant_type" }), { status: 400 });
 			}
 			if (url.pathname === "/api/v1/profile") {
-				return Response.json({ sub: SUB, org: "org-9", email: "profile@example.com", orgName: "Org Nine" });
+				return Response.json({
+					account: { id: SUB, name: null, email: "profile@example.com" },
+					organization: { id: "org-9", name: "Org Nine" },
+					balance: { credits: 100, isDepleted: false },
+				});
 			}
 			if (url.pathname === "/revoke") return new Response(null, { status: 200 });
 			if (url.pathname === "/api/v1/chat/completions") {
@@ -152,7 +163,7 @@ function spawnCli(agentDir: string, args: string[], env: Record<string, string |
 	for (const [key, value] of Object.entries({ ...process.env, ...env })) {
 		if (value !== undefined) cleanEnv[key] = value;
 	}
-	return Bun.spawn([process.execPath, cliEntry, ...args], {
+	return Bun.spawn([process.execPath, "--preload", kiloPreload, cliEntry, ...args], {
 		cwd: agentDir,
 		env: cleanEnv,
 		stdin: "pipe",
@@ -183,8 +194,7 @@ describe("kilo UTS CLI end-to-end", () => {
 		};
 		const baseEnv = {
 			PI_CODING_AGENT_DIR: agentDir,
-			OMP_KILO_UTS_BASE_URL: fixture.base,
-			OMP_KILO_GATEWAY_BASE_URL: `${fixture.base}/api/v1`,
+			KILO_E2E_FIXTURE_BASE: fixture.base,
 			PI_TEST_RUNTIME: "1",
 			NO_COLOR: "1",
 		};
@@ -199,12 +209,12 @@ describe("kilo UTS CLI end-to-end", () => {
 			CI: undefined,
 		});
 		const loginLines = lineReader(login.stdout);
-		const authorizeLine = await loginLines.nextLine(line => line.startsWith(`${fixture.base}/authorize?`));
+		const authorizeLine = await loginLines.nextLine(line => line.startsWith(`${UTS_ISSUER}/authorize?`));
 		const authorize = new URL(authorizeLine.trim());
 		const redirectUri = authorize.searchParams.get("redirect_uri") ?? "";
 		const state = authorize.searchParams.get("state") ?? "";
 		expect(redirectUri).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/callback$/);
-		const callback = await fetch(`${redirectUri}?iss=${fixture.base}&state=${state}&code=code-1`);
+		const callback = await fetch(`${redirectUri}?iss=${UTS_ISSUER}&state=${state}&code=code-1`);
 		expect(callback.status).toBe(200);
 		const [loginStderr, loginCode] = await Promise.all([new Response(login.stderr).text(), login.exited]);
 		expect(loginCode, loginStderr).toBe(0);
@@ -284,8 +294,7 @@ describe("kilo UTS CLI end-to-end", () => {
 		};
 		const proc = spawnCli(agentDir, ["login", "kilo"], {
 			PI_CODING_AGENT_DIR: agentDir,
-			OMP_KILO_UTS_BASE_URL: fixture.base,
-			OMP_KILO_GATEWAY_BASE_URL: `${fixture.base}/api/v1`,
+			KILO_E2E_FIXTURE_BASE: fixture.base,
 			PI_TEST_RUNTIME: "1",
 			NO_COLOR: "1",
 			SSH_CONNECTION: "203.0.113.1 22",
@@ -293,7 +302,7 @@ describe("kilo UTS CLI end-to-end", () => {
 			CI: undefined,
 		});
 		const done = await runToExit(proc);
-		expect(done.stdout).toContain(`${fixture.base}/device`);
+		expect(done.stdout).toContain(`${UTS_ISSUER}/device`);
 		expect(done.stdout).toContain("Enter code: ABCD-EFGH");
 		expect(done.stdout).toContain("Logged in");
 		expect(fixture.requests.some(r => r.path === "/device_authorization")).toBe(true);

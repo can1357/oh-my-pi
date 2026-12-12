@@ -90,6 +90,22 @@ describe("OAuthCallbackFlow callback security", () => {
 			await expect(login).rejects.toThrow("Authorization failed: User denied");
 		}));
 
+	it("returns 404 on /launch and advertises no launchUrl for strict-issuer flows", async () => {
+		const flow = await startCallbackFlow({
+			preferredPort: 0,
+			expectedIssuer: "https://uts.kiloapps.io",
+			disableLaunchRoute: true,
+		});
+		try {
+			expect(flow.info.launchUrl).toBeUndefined();
+			const launch = await fetch(`${new URL(flow.redirectUri).origin}/launch`);
+			expect(launch.status).toBe(404);
+			expect(await launch.text()).not.toContain("state=");
+		} finally {
+			await flow.stop();
+		}
+	});
+
 	it("binds localhost callbacks to the loopback literals only, IPv4 first", async () => {
 		const hostnames = recordBoundHostnames();
 		await withFlow(async () => {

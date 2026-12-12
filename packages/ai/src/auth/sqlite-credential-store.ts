@@ -577,6 +577,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#holdsCredentialRefreshLeaseStmt: Statement;
 	#getRefreshCheckpointStmt: Statement;
 	#upsertRefreshCheckpointStmt: Statement;
+	#recordRefreshCheckpointRetryStmt: Statement;
 	#clearRefreshCheckpointStmt: Statement;
 	#credentialBlockReconcileAfter: Map<string, number> = new Map();
 	#insertUsageHistoryStmt: Statement;
@@ -705,6 +706,10 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				VALUES (?, ?, ?, ?, ?, ${SQLITE_NOW_EPOCH})
 				ON CONFLICT(credential_id) DO UPDATE SET fingerprint = excluded.fingerprint, state = excluded.state,
 					retry_after_ms = excluded.retry_after_ms, owner = excluded.owner, updated_at = excluded.updated_at`,
+			);
+			this.#recordRefreshCheckpointRetryStmt = prepare(
+				`UPDATE auth_refresh_checkpoints SET state = 'retry', retry_after_ms = ?, updated_at = ${SQLITE_NOW_EPOCH}
+				WHERE credential_id = ? AND fingerprint = ? AND owner = ? AND state = 'reserved'`,
 			);
 			this.#clearRefreshCheckpointStmt = prepare(
 				"DELETE FROM auth_refresh_checkpoints WHERE credential_id = ? AND fingerprint = ?",
@@ -2385,15 +2390,15 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	recordRefreshCheckpointRetry(
 		credentialId: number,
 		refreshFingerprint: string,
+		owner: string,
 		retryAfterMs: number,
 		nowMs: number,
 	): void {
-		this.#upsertRefreshCheckpointStmt.run(
+		this.#recordRefreshCheckpointRetryStmt.run(
+			nowMs + Math.max(0, retryAfterMs),
 			credentialId,
 			refreshFingerprint,
-			"retry",
-			nowMs + Math.max(0, retryAfterMs),
-			"refresh",
+			owner,
 		);
 	}
 

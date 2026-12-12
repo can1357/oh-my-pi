@@ -224,11 +224,12 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 	recordRefreshCheckpointRetry(
 		credentialId: number,
 		refreshFingerprint: string,
+		owner: string,
 		retryAfterMs: number,
 		nowMs: number,
 	): void {
 		if (isLocalId(credentialId))
-			this.#local.recordRefreshCheckpointRetry(-credentialId, refreshFingerprint, retryAfterMs, nowMs);
+			this.#local.recordRefreshCheckpointRetry(-credentialId, refreshFingerprint, owner, retryAfterMs, nowMs);
 	}
 
 	blockRefreshCheckpoint(credentialId: number, refreshFingerprint: string): void {

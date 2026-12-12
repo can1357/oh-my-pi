@@ -79,7 +79,14 @@ describe("kilo UTS refresh checkpoint", () => {
 			state: "blocked",
 		});
 
-		fixture.store.recordRefreshCheckpointRetry?.(row.id, fingerprint, 30_000, now);
+		// A retry recorded by anyone but the reserving owner must not convert
+		// the reservation: the guarded UPDATE only touches the owner's row.
+		fixture.store.recordRefreshCheckpointRetry?.(row.id, fingerprint, "owner-2", 30_000, now);
+		expect(fixture.store.reserveRefreshCheckpoint?.(row.id, fingerprint, "owner-2", now)).toEqual({
+			state: "blocked",
+		});
+
+		fixture.store.recordRefreshCheckpointRetry?.(row.id, fingerprint, "owner-1", 30_000, now);
 		expect(fixture.store.reserveRefreshCheckpoint?.(row.id, fingerprint, "owner-2", now + 1)).toEqual({
 			state: "retry",
 			retryAfterMs: 29_999,
@@ -90,6 +97,11 @@ describe("kilo UTS refresh checkpoint", () => {
 
 		fixture.store.blockRefreshCheckpoint?.(row.id, fingerprint);
 		expect(fixture.store.reserveRefreshCheckpoint?.(row.id, fingerprint, "owner-3", now + 60_000)).toEqual({
+			state: "blocked",
+		});
+		// A blocked checkpoint must never convert back to a retry window.
+		fixture.store.recordRefreshCheckpointRetry?.(row.id, fingerprint, "refresh", 30_000, now + 60_000);
+		expect(fixture.store.reserveRefreshCheckpoint?.(row.id, fingerprint, "owner-3", now + 60_001)).toEqual({
 			state: "blocked",
 		});
 	});
@@ -123,6 +135,8 @@ describe("kilo UTS refresh no-replay through AuthStorage", () => {
 				});
 			}
 			return Response.json({
+				refresh_token: "rt-rotated",
+				refresh_token_expires_in: 86_400,
 				issued_tokens: [
 					{
 						access_token: jwt({ sub: SUB, org: "org-9", exp: 4_102_444_800 }),
@@ -130,7 +144,6 @@ describe("kilo UTS refresh no-replay through AuthStorage", () => {
 						scope: "kilo-gateway:inference",
 						audience: "kilo-gateway",
 						expires_in: 3600,
-						refresh_token: "rt-rotated",
 					},
 				],
 			});
@@ -138,12 +151,33 @@ describe("kilo UTS refresh no-replay through AuthStorage", () => {
 
 		await fixture.auth.oauth.refresh(row.id).catch(() => undefined);
 		expect(tokenPosts).toBe(1);
-		// Inside the Retry-After window the checkpoint refuses a second POST.
+		const retryDeadline = (() => {
+			using db = new Database(fixture.dbPath, { readonly: true });
+			const row = db.query("SELECT retry_after_ms FROM auth_refresh_checkpoints").get() as {
+				retry_after_ms: number;
+			};
+			return row.retry_after_ms;
+		})();
+		// Inside the Retry-After window the checkpoint refuses a second POST and
+		// must not re-record (extend) the retry deadline.
 		await fixture.auth.oauth.refresh(row.id).catch(() => undefined);
 		expect(tokenPosts).toBe(1);
+		{
+			using db = new Database(fixture.dbPath, { readonly: true });
+			const row = db.query("SELECT retry_after_ms FROM auth_refresh_checkpoints").get() as {
+				retry_after_ms: number;
+			};
+			expect(row.retry_after_ms).toBe(retryDeadline);
+		}
 
 		// Expire the durable retry deadline, then refresh rotates the token.
-		fixture.store.recordRefreshCheckpointRetry?.(row.id, sha256Hex("rt-personal"), 0, Date.now() - 1000);
+		{
+			using db = new Database(fixture.dbPath);
+			db.query("UPDATE auth_refresh_checkpoints SET retry_after_ms = ? WHERE credential_id = ?").run(
+				Date.now() - 1000,
+				row.id,
+			);
+		}
 		await fixture.auth.oauth.refresh(row.id);
 		expect(tokenPosts).toBe(2);
 		const [updated] = fixture.store.listAuthCredentials("kilo");

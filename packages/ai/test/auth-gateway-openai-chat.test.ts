@@ -452,10 +452,10 @@ describe("auth-gateway openai-chat: encodeStream", () => {
 		expect(isRetryableUpstreamError(model, new Error(message), 403, message)).toBe(false);
 	});
 
-	it("still rotates a sibling credential on a generic Kilo 403", () => {
+	it("does not rotate a sibling credential on a generic Kilo 403", () => {
 		const model = { provider: "kilo", api: "openai-completions", id: "kilo-model" } as Model<"openai-completions">;
 		const message = "403 model policy denied for this model";
-		expect(isRetryableUpstreamError(model, new Error(message), 403, message)).toBe(true);
+		expect(isRetryableUpstreamError(model, new Error(message), 403, message)).toBe(false);
 	});
 
 	it("aborts the upstream gateway request when the client cancels the response body", async () => {

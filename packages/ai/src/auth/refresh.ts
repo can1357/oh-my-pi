@@ -807,30 +807,50 @@ export class OAuthRefresher {
 					? new Bun.CryptoHasher("sha256").update(current.refresh).digest("hex")
 					: undefined;
 			let refreshed: OAuthCredentials;
+			let checkpointReserved = false;
+			let checkpointBlocked = false;
+			if (checkpointFingerprint !== undefined) {
+				const reservation = checkpointStore.reserveRefreshCheckpoint!(
+					row.id,
+					checkpointFingerprint,
+					owner,
+					Date.now(),
+				);
+				if (reservation.state === "retry") {
+					leaseRenewalStop.abort();
+					clearTimeout(backstop);
+					await leaseRenewal;
+					return { failure: new CheckpointRetryError(reservation.retryAfterMs) };
+				}
+				if (reservation.state === "blocked") checkpointBlocked = true;
+				else checkpointReserved = true;
+			}
 			try {
-				if (checkpointFingerprint !== undefined) {
-					const reservation = checkpointStore.reserveRefreshCheckpoint!(
-						row.id,
-						checkpointFingerprint,
-						owner,
-						Date.now(),
+				if (checkpointBlocked) {
+					throw new AIError.OAuthError(
+						"Kilo refresh token was already reserved by an earlier exchange whose outcome is unknown; refusing to replay it. Run `omp login kilo` to sign in again.",
+						{ kind: "token-refresh", provider, definitive: true },
 					);
-					if (reservation.state === "retry") throw new CheckpointRetryError(reservation.retryAfterMs);
-					if (reservation.state === "blocked") {
-						throw new AIError.OAuthError(
-							"Kilo refresh token was already reserved by an earlier exchange whose outcome is unknown; refusing to replay it. Run `omp login kilo` to sign in again.",
-							{ kind: "token-refresh", provider, definitive: true },
-						);
-					}
 				}
 				refreshed = await Promise.race([options.refresh(current, refreshAbort.signal), backstopReached.promise]);
 			} catch (error) {
 				const retryMs = retryAfterMsOf(error);
-				if (checkpointFingerprint !== undefined && retryMs !== undefined) {
-					checkpointStore.recordRefreshCheckpointRetry?.(row.id, checkpointFingerprint, retryMs, Date.now());
+				if (checkpointFingerprint !== undefined && checkpointReserved && retryMs !== undefined) {
+					checkpointStore.recordRefreshCheckpointRetry?.(
+						row.id,
+						checkpointFingerprint,
+						owner,
+						retryMs,
+						Date.now(),
+					);
 					return { failure: error };
 				}
-				if (checkpointFingerprint !== undefined && options.isDefinitiveFailure?.(error)) {
+				if (
+					checkpointFingerprint !== undefined &&
+					checkpointReserved &&
+					!(checkpointBlocked && takenOverFrom) &&
+					options.isDefinitiveFailure?.(error)
+				) {
 					checkpointStore.blockRefreshCheckpoint?.(row.id, checkpointFingerprint);
 				}
 				if (!options.isDefinitiveFailure?.(error)) return { failure: error };

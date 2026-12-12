@@ -145,6 +145,13 @@ export interface OAuthCallbackFlowOptions {
 	expectedIssuer?: string;
 	/** Skip the manual/raw paste candidate even when the controller offers it. */
 	disableManualInput?: boolean;
+	/**
+	 * Disable the unauthenticated `/launch` redirect route. Strict-issuer
+	 * flows (see {@link expectedIssuer}) disable it implicitly: `/launch`
+	 * hands any local process the authorization URL with its `state` nonce
+	 * and PKCE `code_challenge`.
+	 */
+	disableLaunchRoute?: boolean;
 }
 
 function parseNativeCallback(input: string, redirectUri: string, expectedState: string): CallbackResult {
@@ -198,6 +205,7 @@ export abstract class OAuthCallbackFlow {
 	#nativeScheme: boolean;
 	#expectedIssuer?: string;
 	#disableManualInput: boolean;
+	#disableLaunchRoute: boolean;
 	#callbackResolve?: (result: CallbackResult) => void;
 	#callbackReject?: (error: Error) => void;
 	/**
@@ -224,6 +232,7 @@ export abstract class OAuthCallbackFlow {
 			this.#manualInputOnly = false;
 			this.#nativeScheme = false;
 			this.#disableManualInput = false;
+			this.#disableLaunchRoute = false;
 			return;
 		}
 
@@ -238,6 +247,7 @@ export abstract class OAuthCallbackFlow {
 		this.#nativeScheme = preferredPortOrOptions.nativeScheme ?? false;
 		this.#expectedIssuer = preferredPortOrOptions.expectedIssuer;
 		this.#disableManualInput = preferredPortOrOptions.disableManualInput ?? false;
+		this.#disableLaunchRoute = preferredPortOrOptions.disableLaunchRoute ?? false;
 	}
 
 	/**
@@ -523,6 +533,7 @@ export abstract class OAuthCallbackFlow {
 	 * viewport-truncation-safe copy target for the full authorization URL.
 	 */
 	#launchUrlIfSafe(port: number): string | undefined {
+		if (this.#disableLaunchRoute || this.#expectedIssuer !== undefined) return undefined;
 		if (this.callbackPath === LAUNCH_PATH) return undefined;
 		if (this.redirectUri) {
 			try {
@@ -638,6 +649,9 @@ export abstract class OAuthCallbackFlow {
 
 		if (url.pathname !== this.callbackPath) {
 			if (url.pathname === LAUNCH_PATH) {
+				if (this.#disableLaunchRoute || this.#expectedIssuer !== undefined) {
+					return new Response("Not Found", { status: 404 });
+				}
 				const pending = this.#pendingAuthUrl;
 				if (!pending) {
 					return new Response("OAuth launch URL is no longer active", { status: 503 });

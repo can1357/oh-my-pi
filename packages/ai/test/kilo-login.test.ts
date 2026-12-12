@@ -19,6 +19,11 @@ const profileAccess = jwt({ sub: SUB, org: "org-9", exp: 4_102_444_800 });
 function tokenResponse(overrides: { refreshToken?: string } = {}) {
 	return {
 		access_token: "top-level-must-be-ignored",
+		token_type: "Bearer",
+		expires_in: 3600,
+		scope: "kilo-gateway:inference kilo-gateway:profile.read",
+		refresh_token: overrides.refreshToken ?? "refresh-1",
+		refresh_token_expires_in: 86_400,
 		issued_tokens: [
 			{
 				access_token: profileAccess,
@@ -33,19 +38,23 @@ function tokenResponse(overrides: { refreshToken?: string } = {}) {
 				scope: "kilo-gateway:inference",
 				audience: "kilo-gateway",
 				expires_in: 3600,
-				refresh_token: overrides.refreshToken ?? "refresh-1",
-				refresh_token_expires_in: 86_400,
 			},
 		],
 	};
 }
+
+const nestedProfile = {
+	account: { id: SUB, name: null, email: "profile@example.com" },
+	organization: { id: "org-9", name: "Org Nine" },
+	balance: { credits: 100, isDepleted: false },
+};
 
 function bodyParams(body: unknown): URLSearchParams {
 	return new URLSearchParams(typeof body === "string" ? body : String(body ?? ""));
 }
 
 /** Route UTS endpoints; `onToken` decides each token poll/exchange (1-based). */
-function utsFetch(onToken: (call: number, params: URLSearchParams) => Response) {
+function utsFetch(onToken: (call: number, params: URLSearchParams) => Response, profileJson: unknown = nestedProfile) {
 	let tokenCalls = 0;
 	return captureFetch(({ url, headers, body }) => {
 		if (url === DEVICE_URL) {
@@ -65,7 +74,7 @@ function utsFetch(onToken: (call: number, params: URLSearchParams) => Response) 
 		if (url === "https://ai-gateway.kilo.ai/api/v1/profile") {
 			expect(headers.get("authorization")).toBe(`Bearer ${profileAccess}`);
 			expect(headers.get("x-kilocode-organizationid")).toBeNull();
-			return Response.json({ sub: SUB, org: "org-9", email: "profile@example.com", orgName: "Org Nine" });
+			return Response.json(profileJson);
 		}
 		throw new Error(`Unexpected UTS request: ${url}`);
 	});
@@ -97,7 +106,7 @@ it("runs the device flow: fixed device page, first-poll delay, issued_tokens sel
 	});
 	const startedAt = Date.now();
 	const { fetch, requests } = utsFetch(call => {
-		if (call === 1) return Response.json({ error: "authorization_pending" }, { status: 428 });
+		if (call === 1) return Response.json({ error: "authorization_pending" }, { status: 400 });
 		return Response.json(tokenResponse());
 	});
 	const credential = asCredentials(await loginWith("kilo-device", { onAuth, fetch }));
@@ -112,7 +121,8 @@ it("runs the device flow: fixed device page, first-poll delay, issued_tokens sel
 		orgName: "Org Nine",
 		scope: "kilo-gateway:inference kilo-gateway:profile.read",
 	});
-	expect(credential.refreshExpires).toBeUndefined();
+	expect(credential.refreshExpires).toBeGreaterThan(Date.now());
+	expect(credential.refreshExpires).toBeLessThanOrEqual(Date.now() + 86_400_000 + 5_000);
 	const tokenPosts = requests.filter(request => request.url === TOKEN_URL);
 	expect(tokenPosts).toHaveLength(2);
 	for (const request of requests.filter(r => r.url !== "https://ai-gateway.kilo.ai/api/v1/profile")) {
@@ -130,6 +140,24 @@ it("terminates the device flow on denial without re-polling", async () => {
 	const { fetch, requests } = utsFetch(() => Response.json({ error: "access_denied" }, { status: 400 }));
 	await expect(loginWith("kilo-device", { fetch })).rejects.toThrow("Authorization was denied");
 	expect(requests.filter(request => request.url === TOKEN_URL)).toHaveLength(1);
+});
+
+it("fails closed when a device poll returns HTTP 500 carrying authorization_pending", async () => {
+	const { fetch, requests } = utsFetch(() => Response.json({ error: "authorization_pending" }, { status: 500 }));
+	await expect(loginWith("kilo-device", { fetch })).rejects.toThrow("Kilo device authorization failed: 500");
+	expect(requests.filter(request => request.url === TOKEN_URL)).toHaveLength(1);
+});
+
+it("ignores profile labels when the nested profile organization does not match the token", async () => {
+	const { fetch } = utsFetch(() => Response.json(tokenResponse()), {
+		account: { id: SUB, name: null, email: "profile@example.com" },
+		organization: { id: "org-other", name: "Org Other" },
+		balance: { credits: 100, isDepleted: false },
+	});
+	const credential = asCredentials(await loginWith("kilo-device", { fetch }));
+	expect(credential.email).toBe("jwt@example.com");
+	expect(credential.orgName).toBeUndefined();
+	expect(credential.orgId).toBe("org-9");
 });
 
 it("selects no top-level fallback when the inference token is missing", async () => {
@@ -174,6 +202,12 @@ it("runs the loopback flow and ignores callbacks with a wrong issuer", async () 
 
 	// A callback with the wrong issuer must not settle the flow. Use the real
 	// fetch for the loopback callback; `fetch` here is the UTS capture stub.
+	// Strict-issuer loopback flows never serve the unauthenticated /launch
+	// redirect, which would leak state and the PKCE challenge to any local process.
+	const launch = await globalThis.fetch(`${new URL(redirectUri).origin}/launch`);
+	expect(launch.status).toBe(404);
+	expect(info.launchUrl).toBeUndefined();
+
 	const bad = await globalThis.fetch(`${redirectUri}?iss=https://evil.example&state=${state}&code=nope`);
 	expect(bad.status).toBe(400);
 	// A callback missing iss must not settle either.
@@ -229,6 +263,8 @@ it("refresh refuses a rotated token bound to a different org", async () => {
 	const originalFetch = globalThis.fetch;
 	globalThis.fetch = (async () =>
 		Response.json({
+			refresh_token: "rt-2",
+			refresh_token_expires_in: 86_400,
 			issued_tokens: [
 				{
 					access_token: jwt({ sub: SUB, org: "org-other", exp: 4_102_444_800 }),
@@ -236,7 +272,6 @@ it("refresh refuses a rotated token bound to a different org", async () => {
 					scope: "kilo-gateway:inference",
 					audience: "kilo-gateway",
 					expires_in: 3600,
-					refresh_token: "rt-2",
 				},
 			],
 		})) as unknown as typeof fetch;
