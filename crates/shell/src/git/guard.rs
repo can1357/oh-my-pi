@@ -68,13 +68,19 @@ const OWN_WORKTREE: &str = "In a worktree of your own (git worktree add <path> [
 const OWN_CLONE: &str = "This checkout is a worktree of a bare repository, so another worktree of \
                          that repository is refused the same way. Create a non-bare clone (git \
                          clone <repository> <clone-path>), then add a worktree from the clone \
-                         (git worktree add <worktree-path> [<branch>]). Run the command in that \
-                         worktree.";
+                         that starts at the tip of the branch checked out here (git worktree add \
+                         -b <new-branch> <worktree-path> <start-point>). Uncommitted changes stay \
+                         in this worktree. Run the command in that worktree.";
 
 /// Whether `repo` is a linked worktree of a bare repository, where `git
-/// worktree add` does not give a checkout of one's own.
-fn is_worktree_of_bare_repo(repo: &GitRepo) -> bool {
-	repo.is_linked_worktree() && matches!(repo.is_common_repo_bare(), Ok(true))
+/// worktree add` does not give a checkout of one's own. The checkout
+/// classification reads it once and carries it to the recovery hint.
+fn is_worktree_of_bare_repo(repo: &GitRepo) -> Option<bool> {
+	if repo.is_linked_worktree() {
+		repo.is_common_repo_bare().ok()
+	} else {
+		None
+	}
 }
 
 /// `bare_worktree` selects the hint for a worktree of a bare repository.
@@ -162,8 +168,7 @@ impl Review {
 		match Place::of(&site) {
 			Place::Private(repo) => in_private(&repo, sub, verdict, &site),
 			place => {
-				let bare_worktree =
-					matches!(&place, Place::Shared(repo) if is_worktree_of_bare_repo(repo));
+				let bare_worktree = matches!(&place, Place::Shared(_, true));
 				in_shared(&place, sub, verdict, &site.dir).map_or(Decision::Run, |refusal| {
 					Decision::Refuse(refusal.message(ovnfs, bare_worktree))
 				})
@@ -200,8 +205,9 @@ enum Place {
 	Unreadable,
 	/// No repository: git fails on its own.
 	Outside,
-	/// A checkout other sessions may be using.
-	Shared(GitRepo),
+	/// A checkout other sessions may be using, and whether it is a linked
+	/// worktree of a bare repository, where the recovery hint differs.
+	Shared(GitRepo, bool),
 	/// A checkout that belongs to one line of work.
 	Private(GitRepo),
 }
@@ -212,8 +218,14 @@ impl Place {
 			return Self::Redirected;
 		}
 		match GitRepo::discover(&site.dir) {
-			Ok(Some(repo)) if is_private(&repo) => Self::Private(repo),
-			Ok(Some(repo)) => Self::Shared(repo),
+			Ok(Some(repo)) => {
+				let bare_linked = is_worktree_of_bare_repo(&repo);
+				if is_private(&repo, bare_linked) {
+					Self::Private(repo)
+				} else {
+					Self::Shared(repo, bare_linked == Some(true))
+				}
+			},
 			Ok(None) => Self::Outside,
 			Err(_) => Self::Unreadable,
 		}
@@ -224,18 +236,23 @@ impl Place {
 /// worktree linked to a repository that has a main checkout of its own, or a
 /// submodule inside either. Other checkouts may be shared, including every
 /// worktree of a bare repository, where one of them is where a person works.
-fn is_private(repo: &GitRepo) -> bool {
+/// `bare_linked` is the common repository's bare status for a linked worktree;
+/// an unreadable status is unknown and must not make the checkout private.
+fn is_private(repo: &GitRepo, bare_linked: Option<bool>) -> bool {
 	if repo.config_has_local("ovnfs.checkout").unwrap_or(false) {
 		return true;
 	}
-	let info = repo.info();
 	if repo.is_linked_worktree() {
-		return matches!(repo.is_common_repo_bare(), Ok(false));
+		return bare_linked == Some(false);
 	}
+	let info = repo.info();
 	// A submodule's `.git` is a file pointing into its superproject's.
 	info.git_entry_path.is_file()
 		&& info.repo_root.parent().is_some_and(|parent| {
-			matches!(GitRepo::discover(parent), Ok(Some(superproject)) if is_private(&superproject))
+			matches!(GitRepo::discover(parent), Ok(Some(superproject)) if {
+				let bare_linked = is_worktree_of_bare_repo(&superproject);
+				is_private(&superproject, bare_linked)
+			})
 		})
 }
 
@@ -243,7 +260,7 @@ fn is_private(repo: &GitRepo) -> bool {
 /// using, if it is.
 fn in_shared(place: &Place, sub: Sub, verdict: Verdict, dir: &Path) -> Option<Refusal> {
 	let repo = match place {
-		Place::Shared(repo) => Some(repo),
+		Place::Shared(repo, _) => Some(repo),
 		// The repository found from the directory is not the one git changes.
 		Place::Redirected => return Some(Refusal::Redirected(sub)),
 		Place::Unreadable | Place::Outside | Place::Private(_) => None,
@@ -2243,6 +2260,22 @@ mod tests {
 		);
 	}
 
+	#[cfg(unix)]
+	#[test]
+	fn linked_worktree_with_unreadable_bare_status_stays_shared() {
+		let (_temp, repo) = fixture();
+		let worktree = repo.parent().expect("parent").join("wt");
+		git(&repo, &["worktree", "add", "-q", "-b", "topic", &worktree.to_string_lossy()]);
+		let linked = GitRepo::require(&worktree).expect("linked repo");
+		assert_eq!(is_worktree_of_bare_repo(&linked), Some(false));
+		assert!(is_private(&linked, Some(false)));
+		assert!(!is_private(&linked, Some(true)));
+		git(&repo, &["config", "core.bare", "not-a-boolean"]);
+		assert!(linked.is_common_repo_bare().is_err());
+		assert_eq!(is_worktree_of_bare_repo(&linked), None);
+		assert!(!is_private(&linked, None));
+	}
+
 	/// Every worktree of a bare repository is linked, and one of them is where
 	/// a person works: none counts as one agent's.
 	#[cfg(unix)]
@@ -2275,10 +2308,25 @@ mod tests {
 			assert_eq!(code, Some(i32::from(REFUSED_EXIT)), "{command}: {output}");
 			assert!(output.contains("git clone <repository> <clone-path>"), "{command}: {output}");
 			assert!(output.contains("worktree of a bare repository"), "{command}: {output}");
-			assert!(output.contains("git worktree add <worktree-path>"), "{command}: {output}");
+			assert!(
+				output.contains("git worktree add -b <new-branch> <worktree-path> <start-point>"),
+				"{command}: {output}"
+			);
+			assert!(
+				output.contains("Uncommitted changes stay in this worktree"),
+				"{command}: {output}"
+			);
 		}
 		assert_eq!(git(&worktree, &["branch", "--show-current"]), "main\n");
 		assert_eq!(read(&worktree), "mine\n");
+
+		// The clone checks out the bare repository's default branch, so the
+		// worktree added from it has to start at the tip refused here, which
+		// is on another branch.
+		git(&worktree, &["switch", "-q", "-c", "topic"]);
+		git(&worktree, &["commit", "-qam", "topic"]);
+		let tip = git(&worktree, &["rev-parse", "HEAD"]);
+		let tip = tip.trim();
 
 		// The suggested clone is still shared; a worktree of that clone is
 		// private.
@@ -2287,7 +2335,9 @@ mod tests {
 		git(&parent, &["clone", "-q", &bare.to_string_lossy(), &clone.to_string_lossy()]);
 		let (code, _) = guarded(&clone, "git switch -c next").await;
 		assert_eq!(code, Some(i32::from(REFUSED_EXIT)));
-		git(&clone, &["worktree", "add", "-q", "-b", "remedy", &remedy.to_string_lossy()]);
+		assert_ne!(git(&clone, &["rev-parse", "HEAD"]).trim(), tip);
+		git(&clone, &["worktree", "add", "-q", "-b", "remedy", &remedy.to_string_lossy(), tip]);
+		assert_eq!(git(&remedy, &["rev-parse", "HEAD"]).trim(), tip);
 		let (code, output) = guarded(&remedy, "git switch -c next").await;
 		assert_eq!(code, Some(0), "{output}");
 
