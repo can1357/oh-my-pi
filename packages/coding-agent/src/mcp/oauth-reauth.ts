@@ -451,8 +451,14 @@ export async function resolveMcpOAuthEndpointsFromServer(
 	let oauth = authResult.authType === "oauth" ? (authResult.oauth ?? null) : null;
 
 	if (!oauth && (config.type === "http" || config.type === "sse") && config.url) {
+		// An `insufficient_scope` challenge names what the grant lacks, not what the
+		// resource needs: discover the baseline from `scopes_supported` instead, and
+		// `reauthorizeMcpServer` adds the challenged scopes on top.
+		const isStepUp = opts.authChallenge
+			? insufficientScopeOf(opts.authChallenge.wwwAuthenticate) !== undefined
+			: false;
 		oauth = await discoverOAuthEndpoints(config.url, authResult.authServerUrl, authResult.resourceMetadataUrl, {
-			protectedScopes: authResult.scopes,
+			protectedScopes: isStepUp ? undefined : authResult.scopes,
 			signal: opts.signal,
 		});
 	}

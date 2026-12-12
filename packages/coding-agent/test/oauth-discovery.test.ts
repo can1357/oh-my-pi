@@ -312,6 +312,28 @@ describe("resource_metadata chain", () => {
 		});
 	});
 
+	it("requests the challenge scope over the resource's scopes_supported, keeping offline_access", async () => {
+		const metadataUrl = `https://mcp.example.com${PR}/mcp`;
+		const { fetch } = routes({
+			[metadataUrl]: {
+				resource: "https://mcp.example.com/mcp",
+				authorization_servers: ["https://mcp.example.com"],
+				scopes_supported: ["files:read", "files:write"],
+			},
+			[`https://mcp.example.com${AS}`]: asMeta("https://mcp.example.com", {
+				issuer: "https://mcp.example.com",
+				scopes_supported: ["files:read", "files:write", "offline_access"],
+			}),
+		});
+		for (const protectedScopes of ["files:read files:write offline_access", undefined]) {
+			const oauth = await discoverOAuthEndpoints("https://mcp.example.com/mcp", undefined, metadataUrl, {
+				fetch,
+				protectedScopes,
+			});
+			expect(oauth?.scopes).toBe(protectedScopes ?? "files:read files:write");
+		}
+	});
+
 	it("follows resource_metadata URL to discover authorization servers", async () => {
 		const service = "https://gateway.example.com/my-service";
 		const { fetch, calls } = routes({

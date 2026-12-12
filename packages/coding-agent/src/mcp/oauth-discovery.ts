@@ -534,7 +534,9 @@ export async function discoverOAuthEndpoints(
 	 * advertised authorization servers as issuer candidates.
 	 */
 	const adoptResourceMetadata = (meta: Record<string, unknown>, authServers: string[], metadataUrl: string): void => {
-		protectedScopes = readMetadataScopes(meta) ?? protectedScopes;
+		// MCP Scope Selection Strategy: the challenge's `scope` comes first; `scopes_supported` only fills in
+		// without one. A challenge may add scopes the resource does not list, such as `offline_access`.
+		protectedScopes = opts?.protectedScopes ?? readMetadataScopes(meta) ?? protectedScopes;
 		if (typeof meta.resource === "string" && meta.resource.trim() !== "") {
 			protectedResource = meta.resource;
 		}

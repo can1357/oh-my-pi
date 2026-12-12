@@ -10,6 +10,7 @@ import { MCPOAuthCancelledError, reauthorizeMcpServer } from "@oh-my-pi/pi-codin
 import type { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type { MCPAuthChallenge, MCPServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { asGlobalFetch } from "./helpers/fetch-mock";
 
 const STEP_UP_CHALLENGE =
 	'Bearer error="insufficient_scope", scope="cabinet:write", resource_metadata="https://jug.example/.well-known/oauth-protected-resource/mcp"';
@@ -184,6 +185,67 @@ describe("step-up reauthorization scopes", () => {
 
 			await expect(reauth).rejects.toBeInstanceOf(MCPOAuthCancelledError);
 			expect(authorizeUrl?.searchParams.get("scope")).toBe("cabinet:read offline_access cabinet:write");
+		} finally {
+			authStorage.close();
+		}
+	});
+
+	it("keeps the advertised baseline when the stored grant does not record its scopes", async () => {
+		const serverUrl = "https://jug.example/mcp";
+		const authStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
+		try {
+			// A login minted before grants recorded their `scope`.
+			const legacy: MCPStoredOAuthCredential = {
+				type: "oauth",
+				access: "read-only",
+				refresh: "refresh",
+				expires: Date.now() + 3_600_000,
+			};
+			await authStorage.credentials.set(mcpOAuthCredentialId(serverUrl), legacy);
+			vi.spyOn(mcpClient, "connectToServer").mockRejectedValue(new Error("HTTP 401: Unauthorized"));
+			const documents: Record<string, unknown> = {
+				"https://jug.example/.well-known/oauth-protected-resource/mcp": {
+					resource: serverUrl,
+					authorization_servers: ["https://auth.jug.example"],
+					scopes_supported: ["cabinet:read"],
+				},
+				"https://auth.jug.example/.well-known/oauth-authorization-server": {
+					issuer: "https://auth.jug.example",
+					authorization_endpoint: "https://auth.jug.example/authorize",
+					token_endpoint: "https://auth.jug.example/token",
+				},
+			};
+			vi.spyOn(globalThis, "fetch").mockImplementation(
+				asGlobalFetch(input => {
+					const url = input instanceof Request ? input.url : String(input);
+					return url in documents ? Response.json(documents[url]) : new Response("not found", { status: 404 });
+				}),
+			);
+			const controller = new AbortController();
+			let authorizeUrl: URL | undefined;
+
+			const reauth = reauthorizeMcpServer(
+				"jug",
+				{
+					filePath: "/nonexistent/mcp.json",
+					scope: "user",
+					discovered: true,
+					config: { type: "http", url: serverUrl, oauth: { clientId: "public-client", callbackPort: 38476 } },
+				},
+				{
+					authStorage,
+					authChallenge: { wwwAuthenticate: [STEP_UP_CHALLENGE] },
+					silent: true,
+					signal: controller.signal,
+					onAuth: info => {
+						authorizeUrl = new URL(info.url);
+						controller.abort();
+					},
+				},
+			);
+
+			await expect(reauth).rejects.toBeInstanceOf(MCPOAuthCancelledError);
+			expect(authorizeUrl?.searchParams.get("scope")).toBe("cabinet:read cabinet:write");
 		} finally {
 			authStorage.close();
 		}
