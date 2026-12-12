@@ -55,6 +55,10 @@
 
 - Fixed an issue where exiting while terminal output was backed up could hang or leave synchronized output enabled ([#21761](https://github.com/can1357/oh-my-pi/pull/21761) by [@asuffield](https://github.com/asuffield)).
 
+### Changed
+
+- Removed dead demo scripts from the test tree and routed repaint tests through the canonical render scheduler ([#15201](https://github.com/can1357/oh-my-pi/pull/15201) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+
 ## [19.4.8] - 2026-12-07
 
 ### Fixed
