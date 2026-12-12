@@ -12,7 +12,11 @@ import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-
 import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import { AgentSession, PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import {
+	AgentSession,
+	PromptDroppedError,
+	type TurnObservationClose,
+} from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import type { AgentSessionConfig } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { IrcBridge, type IrcBridgeHost } from "@oh-my-pi/pi-coding-agent/session/irc-bridge";
@@ -882,6 +886,58 @@ describe("AgentSession aside delivery", () => {
 		expect(events).toEqual(["observer-start", "continuation-ran", "observer-finish"]);
 		expect(mock.calls.length).toBe(2);
 		expect(sent(mock, 1)).toContain("build ok");
+	});
+
+	it("finishes a wake turn paused on its own job as superseded when a newer wake starts a turn", async () => {
+		const gate = Promise.withResolvers<string>();
+		const manager = new AsyncJobManager({});
+		AsyncJobManager.setInstance(manager);
+		const secondCalled = Promise.withResolvers<void>();
+		const { session, mock } = createSession({
+			responses: [
+				{ content: ["waiting on my watcher"] },
+				() => {
+					secondCalled.resolve();
+					return { content: ["still waiting"] };
+				},
+				{ content: ["final: watcher-done"] },
+			],
+			config: { agentId: "SubAgent", ownedAsyncJobManager: manager },
+		});
+		const closes: Array<TurnObservationClose | undefined> = [];
+		let turns = 0;
+		session.setIrcWakeTurnObserver(() => {
+			if (turns++ === 0) {
+				manager.register(
+					"bash",
+					"watcher",
+					({ signal }) => untilAborted(signal, gate.promise).then(() => "watcher-done"),
+					{ id: "watcher", ownerId: "SubAgent" },
+				);
+			}
+			return (_error, close) => {
+				closes.push(close);
+			};
+		});
+
+		// The parent's message wakes the agent; its turn ends while its own job still runs.
+		await session.deliverIrcMessage(ircMessage("m1", "Parent", "SubAgent", "start your watcher"));
+		await session.waitForIdle();
+		expect(mock.calls.length).toBe(1);
+		expect(closes).toEqual([]);
+
+		// A second message starts a newer turn while the run is paused: the first turn's
+		// observation is finished as superseded, not as the end of the run.
+		await session.deliverIrcMessage(ircMessage("m2", "Parent", "SubAgent", "a second message"));
+		await secondCalled.promise;
+		await session.waitForIdle();
+		expect(closes).toEqual([{ superseded: true }]);
+
+		gate.resolve("BUILD GREEN");
+		await session.waitForTurnObservations();
+		expect(mock.calls.length).toBe(3);
+		expect(sent(mock, 2)).toContain("watcher-done");
+		expect(closes).toEqual([{ superseded: true }, undefined]);
 	});
 
 	it("waits for a wake turn's observer to report after the session has gone idle", async () => {

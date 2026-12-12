@@ -1042,9 +1042,21 @@ type AgentContinueOutcome =
  */
 type PromptDispatchOutcome = { sessionClaimed: boolean };
 
+/** How a turn observation closed, passed to its observer's finish. */
+export interface TurnObservationClose {
+	/**
+	 * A newer turn started while this turn's run was paused on owned async work: the
+	 * run has not ended, and its next turns go on toward the result.
+	 */
+	superseded: boolean;
+}
+
+/** Reports one observed turn; see {@link AgentSession.setIrcWakeTurnObserver}. */
+export type TurnObserverFinish = (error?: unknown, close?: TurnObservationClose) => void | Promise<void>;
+
 /** One turn bracketed by the installed turn observer; see {@link AgentSession} `#startTurnObservation`. */
 type TurnObservation = {
-	finish: (error?: unknown) => void | Promise<void>;
+	finish: TurnObserverFinish;
 	/** The observed turn returned; the observation only waits for owned async work. */
 	turnEnded: boolean;
 	closed: boolean;
@@ -1509,9 +1521,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#passiveCutoff = 0;
 
 	readonly #irc: IrcBridge;
-	#ircWakeTurnObserver:
-		| ((records: AgentMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined)
-		| undefined;
+	#ircWakeTurnObserver: ((records: AgentMessage[]) => TurnObserverFinish | undefined) | undefined;
 	/** Active {@link holdIrcWakes} holds. */
 	#ircWakeHolds = 0;
 	/** IRC wakes waiting out a context replacement (see {@link #startIrcWake}). */
@@ -2418,10 +2428,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *
 	 * An open observation whose turn has ended is only waiting for owned async work
 	 * (see {@link #finishTurnObservation}). A new wake or user prompt supersedes it:
-	 * it is finalized now with its own turn's outcome, and the new turn gets a fresh
-	 * monitor. Later async-result continuations then belong to the new turn. An
-	 * observation whose turn is still running means the caller is about to lose the
-	 * prompt race (AgentBusyError), so nothing is started.
+	 * it is finished now with its own turn's outcome, marked superseded because its
+	 * run has not ended, and the new turn gets a fresh monitor. Later async-result
+	 * continuations then belong to the new turn. An observation whose turn is still
+	 * running means the caller is about to lose the prompt race (AgentBusyError), so
+	 * nothing is started.
 	 */
 	#startTurnObservation(records: AgentMessage[]): TurnObservation | undefined {
 		// A task executor monitor drives this session's run ({@link ownContinuations}) and already watches every turn
@@ -2431,7 +2442,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const open = this.#openTurnObservation;
 		if (open) {
 			if (!open.turnEnded) return undefined;
-			void this.#closeTurnObservation(open);
+			void this.#closeTurnObservation(open, { superseded: true });
 		}
 		let finish: TurnObservation["finish"] | undefined;
 		try {
@@ -2480,12 +2491,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/** Runs an observation's finish exactly once; the observer detaches synchronously before the first await. */
-	async #closeTurnObservation(observation: TurnObservation): Promise<void> {
+	async #closeTurnObservation(observation: TurnObservation, close?: TurnObservationClose): Promise<void> {
 		if (observation.closed) return;
 		observation.closed = true;
 		if (this.#openTurnObservation === observation) this.#openTurnObservation = undefined;
 		try {
-			await observation.finish(observation.turnError);
+			await observation.finish(observation.turnError, close);
 		} catch (error) {
 			logger.warn("Turn observer failed to finish", { error: String(error) });
 		}
@@ -16222,9 +16233,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Installs task-executor monitoring around kept-alive subagent turns that
 	 * have no executor caller: IRC wakes, focused prompts and bare continuations.
 	 */
-	setIrcWakeTurnObserver(
-		observer: ((records: AgentMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined) | undefined,
-	): void {
+	setIrcWakeTurnObserver(observer: ((records: AgentMessage[]) => TurnObserverFinish | undefined) | undefined): void {
 		this.#ircWakeTurnObserver = observer;
 	}
 
