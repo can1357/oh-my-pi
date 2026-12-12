@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import type {
 	Api,
 	AssistantMessage,
+	AudioContent,
 	Context,
 	ImageContent,
 	Message,
@@ -10,6 +11,7 @@ import type {
 	TextContent,
 	ToolResultMessage,
 	UserMessage,
+	VideoDataContent,
 } from "@oh-my-pi/pi-ai";
 import { emptyUsage } from "@oh-my-pi/pi-ai/images/shared";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
@@ -23,6 +25,7 @@ import {
 	capArchiveFrameBytes,
 	clampProviderContextImageBytes,
 	clampProviderContextImages,
+	clampProviderContextMediaBytes,
 	ImageEvictionMemory,
 } from "@oh-my-pi/pi-coding-agent/session/provider-image-budget";
 import { restoreEnvValue } from "../helpers/settings-test-state";
@@ -663,5 +666,81 @@ describe("provider context image budgets", () => {
 			toolResult: sixth,
 			input: [],
 		});
+	});
+});
+
+describe("provider context media budget", () => {
+	const GEMINI_MODEL = getBundledModel("google", "gemini-2.5-pro");
+	const MiB = 1024 * 1024;
+	const toolResult = (toolCallId: string, block: AudioContent | VideoDataContent): ToolResultMessage => ({
+		role: "toolResult",
+		toolCallId,
+		toolName: "read",
+		content: [{ type: "text", text: "Media clip" }, block],
+		isError: false,
+		timestamp: 0,
+	});
+
+	it("replaces the oldest inline media with a resend note so the newest fits the inline budget", () => {
+		const older: AudioContent = {
+			type: "audio",
+			data: "A".repeat(12 * MiB),
+			mimeType: "audio/mpeg",
+			sourcePath: "/clips/old.mp3",
+		};
+		const newer: VideoDataContent = { type: "video_data", data: "B".repeat(12 * MiB), mimeType: "video/mp4" };
+		// Already a provider-file reference: sent without its inline bytes, so it neither counts nor gets dropped.
+		const uploaded: VideoDataContent = {
+			type: "video_data",
+			data: "C".repeat(12 * MiB),
+			mimeType: "video/mp4",
+			providerFile: { provider: "google", uri: "https://generativelanguage.googleapis.com/v1beta/files/x" },
+		};
+		const context: Context = {
+			messages: [toolResult("call-0", uploaded), toolResult("call-1", older), toolResult("call-2", newer)],
+		};
+
+		const clamped = clampProviderContextMediaBytes(context, GEMINI_MODEL);
+
+		expect(clamped.messages[0]).toBe(context.messages[0]);
+		expect((clamped.messages[1] as ToolResultMessage).content).toEqual([
+			{ type: "text", text: "Media clip" },
+			{
+				type: "text",
+				// The note is added after secrets are redacted, so it must not carry the block's path.
+				text: "[audio omitted: older inline media was dropped to fit the request size limit; read the file again to resend it]",
+			},
+		]);
+		expect(clamped.messages[2]).toBe(context.messages[2]);
+		expect(clampProviderContextMediaBytes(clamped, GEMINI_MODEL)).toBe(clamped);
+	});
+
+	it("moves the cut in steps, so new clips extend the request instead of rewriting it", () => {
+		const clip = (index: number): AudioContent => ({
+			type: "audio",
+			data: String.fromCharCode(65 + index).repeat(2 * MiB),
+			mimeType: "audio/mpeg",
+		});
+		const messages = Array.from({ length: 20 }, (_, index) => toolResult(`call-${index}`, clip(index)));
+		const dropped = (count: number, step?: number) => {
+			const sent = clampProviderContextMediaBytes({ messages: messages.slice(0, count) }, GEMINI_MODEL, step);
+			return sent.messages.filter((message, index) => message !== messages[index]).length;
+		};
+		// 20 MiB hold ten 2 MiB clips; a step is 5 MiB, so three go at once and the next two change nothing.
+		expect([10, 11, 12, 13, 14].map(count => dropped(count))).toEqual([0, 3, 3, 5, 5]);
+		expect([11, 12, 13].map(count => dropped(count, 0))).toEqual([1, 2, 3]);
+	});
+
+	it("keeps a recording as long as the host takes, though it is over the default inline budget", () => {
+		// OpenAI's own API takes one 50 MiB recording. Dropping it would have the model read it, and lose it, again.
+		const openai = getBundledModel("openai", "gpt-6.3-astra");
+		const long: AudioContent = { type: "audio", data: "A".repeat(30 * MiB), mimeType: "audio/mpeg" };
+		const context: Context = { messages: [toolResult("call-0", long)] };
+		expect(clampProviderContextMediaBytes(context, openai)).toBe(context);
+
+		const two: Context = { messages: [toolResult("call-0", long), toolResult("call-1", long)] };
+		const clamped = clampProviderContextMediaBytes(two, openai);
+		expect((clamped.messages[0] as ToolResultMessage).content[1]).toMatchObject({ type: "text" });
+		expect(clamped.messages[1]).toBe(two.messages[1]);
 	});
 });

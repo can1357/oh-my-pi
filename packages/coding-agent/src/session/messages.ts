@@ -77,6 +77,7 @@ import type {
 	TextContent,
 	UserContentBlock,
 	UserMessage,
+	VideoDataContent,
 	VideoReferenceContent,
 } from "@oh-my-pi/pi-ai";
 import { copyPerCallContextMessage, copySideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
@@ -976,6 +977,24 @@ function stripImagesFromMessageContent(message: AgentMessage): number {
 	}
 }
 
+type VideoBlock = VideoReferenceContent | VideoDataContent;
+
+function hasVideoPreview(part: UserContentBlock): part is VideoBlock {
+	return (part.type === "video" || part.type === "video_data") && part.preview !== undefined;
+}
+
+/** Preview-less copies by original block: later stages hash a video's bytes once per block object. */
+const previewlessVideos = new WeakMap<VideoBlock, VideoBlock>();
+
+function withoutVideoPreview(video: VideoBlock): VideoBlock {
+	let stripped = previewlessVideos.get(video);
+	if (!stripped) {
+		stripped = { ...video, preview: undefined };
+		previewlessVideos.set(video, stripped);
+	}
+	return stripped;
+}
+
 /**
  * Replace every `ImageContent` block in already-converted LLM {@link Message}s
  * with a text placeholder, returning a new array only when something changed.
@@ -989,6 +1008,9 @@ function stripImagesFromMessageContent(message: AgentMessage): number {
  *
  * Consecutive placeholder texts collapse into one so a message that was nothing
  * but images does not balloon into a run of identical notes.
+ *
+ * A video keeps its native payload but loses its preview: a provider that cannot
+ * send the video sends the preview in its place, as an image.
  */
 export function replaceLlmImagesWithText(messages: Message[], placeholder: string): Message[] {
 	let out: Message[] | undefined;
@@ -996,11 +1018,11 @@ export function replaceLlmImagesWithText(messages: Message[], placeholder: strin
 		const msg = messages[i];
 		if (msg.role !== "user" && msg.role !== "developer" && msg.role !== "toolResult") continue;
 		const content = msg.content;
-		if (!Array.isArray(content) || !content.some(part => part.type === "image")) continue;
+		if (!Array.isArray(content) || !content.some(part => part.type === "image" || hasVideoPreview(part))) continue;
 		const replaced: UserContentBlock[] = [];
 		for (const part of content) {
 			if (part.type !== "image") {
-				replaced.push(part);
+				replaced.push(hasVideoPreview(part) ? withoutVideoPreview(part) : part);
 				continue;
 			}
 			const prev = replaced[replaced.length - 1];

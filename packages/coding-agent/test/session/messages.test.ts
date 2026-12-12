@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import { type AgentMessage, filterProviderReplayMessages } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, Message, VideoDataContent, VideoReferenceContent } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
 import { SecretObfuscator } from "../../src/secrets/obfuscator";
@@ -345,6 +345,38 @@ describe("replaceLlmImagesWithText", () => {
 			],
 			[{ type: "text", text: "[image omitted]" }],
 		]);
+	});
+
+	it("drops a video's preview image but keeps the video, as one stable block", () => {
+		const native: VideoDataContent = {
+			type: "video_data",
+			data: "dmlk",
+			mimeType: "video/mp4",
+			preview: png("cHJl"),
+		};
+		const reference: VideoReferenceContent = {
+			type: "video",
+			videoId: "vid_1",
+			sourcePath: "/tmp/clip.mp4",
+			mimeType: "video/mp4",
+			preview: png("cHJl"),
+		};
+		const converted: Message[] = [
+			{ role: "user", content: [{ type: "text", text: "watch" }, native, reference], timestamp: 1 },
+		];
+
+		const [scrubbed] = replaceLlmImagesWithText(converted, "[image omitted]");
+		const [again] = replaceLlmImagesWithText(converted, "[image omitted]");
+
+		// No image may survive inside a video: a provider that cannot send the video sends its preview.
+		expect(JSON.stringify(scrubbed)).not.toContain("image/png");
+		expect(scrubbed!.content).toMatchObject([
+			{ type: "text", text: "watch" },
+			{ type: "video_data", data: "dmlk" },
+			{ type: "video", videoId: "vid_1" },
+		]);
+		// Later stages hash a video's bytes once per block object, so the copy must not change per request.
+		expect(again!.content[1]).toBe(scrubbed!.content[1]!);
 	});
 });
 
