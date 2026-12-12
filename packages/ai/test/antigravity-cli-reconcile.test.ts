@@ -1,9 +1,11 @@
 import { describe, expect, it } from "bun:test";
 import {
+	exceedsReplayTextLimit,
 	ledgerEntries,
 	planTurn,
 	replayPrompt,
 	toolResultDelivery,
+	transcriptDigest,
 } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import type { ImageContent, Message, TextContent, UserMessage } from "@oh-my-pi/pi-ai/types";
 import { assistantMessage, toolResultMessage } from "./helpers/uai2";
@@ -211,6 +213,19 @@ describe("antigravity-cli toolResultDelivery", () => {
 });
 
 describe("antigravity-cli replayPrompt", () => {
+	it("charges the checkpoint prefix again when compaction changes it", () => {
+		const answer = assistantMessage([{ type: "text", text: "done" }], { stopReason: "stop" });
+		const prefix = [user("é".repeat(80_000)), answer];
+		answer.providerPayload = {
+			type: "antigravityCli",
+			conversationId: "previous",
+			digest: transcriptDigest(prefix),
+			checkpoint: { steps: 1, generations: 1, executions: 0 },
+		};
+		expect(exceedsReplayTextLimit([...prefix, user("next")])).toBe(false);
+		expect(exceedsReplayTextLimit([user("changed"), ...prefix, user("next")])).toBe(true);
+	});
+
 	it("resumes the running turn when a mid-turn transcript ends in a tool result", () => {
 		const blocks = replayPrompt(turn().slice(0, 3));
 		const last = blocks.at(-1);

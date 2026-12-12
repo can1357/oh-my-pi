@@ -2,6 +2,7 @@
 import { prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import { matchesShakenText } from "@oh-my-pi/pi-utils/shake-text";
+import * as AIError from "../../error/flags";
 import { PROVIDER_IMAGE_OMISSION_TEXT, parseProviderImageOmission } from "../../images/shared";
 import type {
 	AntigravityCliCheckpoint,
@@ -75,6 +76,10 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 			return { kind: "resume", toolResult, input };
 		}
 	}
+	return restorePlan(messages) ?? { kind: "fresh", replay: [...messages] };
+}
+
+function restorePlan(messages: readonly Message[]): Extract<TurnPlan, { kind: "restore" }> | undefined {
 	for (let index = messages.length - 1; index >= 0; index--) {
 		const message = messages[index];
 		if (message?.role !== "assistant") continue;
@@ -89,7 +94,6 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 			replay: messages.slice(index + 1),
 		};
 	}
-	return { kind: "fresh", replay: [...messages] };
 }
 
 /** Fingerprint model-visible ordered content, excluding timestamps, usage and presentation metadata. */
@@ -152,57 +156,90 @@ function holds(entry: LedgerEntry, message: Message): boolean {
  * Reject oversized replay instead of letting agy silently truncate its tail.
  */
 export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
+	const blocks: ContentBlock[] = [];
+	const { bytes, inputBytes } = measureReplay(replay, blocks);
+	if (bytes > REPLAY_TEXT_LIMIT) {
+		const error = new Error(
+			`Antigravity CLI conversation replay is ${bytes} bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
+		);
+		// Compacting history cannot help if the new input alone exceeds agy's byte budget.
+		if (inputBytes > REPLAY_TEXT_LIMIT) throw error;
+		throw AIError.attach(error, AIError.create(AIError.Flag.PayloadRejected));
+	}
+	return blocks;
+}
+
+/** Check a rewritten transcript before retrying, allowing for a still-valid checkpoint prefix. */
+export function exceedsReplayTextLimit(messages: readonly Message[]): boolean {
+	return measureReplay(restorePlan(messages)?.replay ?? messages).bytes > REPLAY_TEXT_LIMIT;
+}
+
+function measureReplay(replay: readonly Message[], blocks?: ContentBlock[]): { bytes: number; inputBytes: number } {
 	let split = replay.length;
 	while (split > 0 && isInputMessage(replay[split - 1]!)) split--;
-	const blocks: ContentBlock[] = [];
+	const hasToolTail = replay[split - 1]?.role === "toolResult";
+	let bytes = 0;
+	let inputBytes = 0;
+	function append(block: ContentBlock): void {
+		blocks?.push(block);
+		if (block.type !== "text") return;
+		const size = Buffer.byteLength(block.text, "utf8") + 2;
+		bytes += size;
+		inputBytes += size;
+	}
 	if (split > 0) {
-		blocks.push({ type: "text", text: prompt.render(transcriptTemplate, {}) });
-		for (const message of replay.slice(0, split)) {
+		append({ type: "text", text: prompt.render(transcriptTemplate, {}) });
+		const checkpointBytes = bytes;
+		let requestBytes = 0;
+		for (let index = 0; index < split; index++) {
+			const message = replay[index]!;
+			// A new tool round replaces the previous exchange, not the request that started it.
+			if (hasToolTail && message.role === "assistant") {
+				if (message.stopReason !== "toolUse") requestBytes = 0;
+				inputBytes = checkpointBytes + requestBytes;
+			}
+			const start = bytes;
 			const tag = message.role === "toolResult" ? "tool_result" : message.role;
 			const attrs =
 				message.role === "toolResult"
 					? ` id=${JSON.stringify(message.toolCallId)} name=${JSON.stringify(message.toolName)} error=${message.isError}`
 					: "";
-			blocks.push({ type: "text", text: `<${tag}${attrs}>` });
-			if (typeof message.content === "string") blocks.push({ type: "text", text: message.content });
+			append({ type: "text", text: `<${tag}${attrs}>` });
+			if (typeof message.content === "string") append({ type: "text", text: message.content });
 			else
 				for (const part of message.content) {
 					switch (part.type) {
 						case "text":
-							blocks.push({ type: "text", text: part.text });
+							append({ type: "text", text: part.text });
 							break;
 						case "image":
-							blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
+							append({ type: "image", data: part.data, mimeType: part.mimeType });
 							break;
 						case "thinking":
-							blocks.push({ type: "text", text: `<thinking>${part.thinking}</thinking>` });
+							append({ type: "text", text: `<thinking>${part.thinking}</thinking>` });
 							break;
 						case "toolCall":
-							blocks.push({
+							append({
 								type: "text",
 								text: `<tool_call id=${JSON.stringify(part.id)} name=${JSON.stringify(part.name)}>${stableStringifyJson(part.arguments)}</tool_call>`,
 							});
 							break;
 					}
 				}
-			blocks.push({ type: "text", text: `</${tag}>` });
+			append({ type: "text", text: `</${tag}>` });
+			if (hasToolTail && isInputMessage(message)) requestBytes += bytes - start;
 		}
-		blocks.push({ type: "text", text: "</conversation-checkpoint>" });
-		if (split === replay.length) blocks.push({ type: "text", text: prompt.render(resumeTurnTemplate, {}) });
+		append({ type: "text", text: "</conversation-checkpoint>" });
+		if (split === replay.length) append({ type: "text", text: prompt.render(resumeTurnTemplate, {}) });
 	}
-	for (const message of replay.slice(split)) {
-		if (isInputMessage(message)) blocks.push(...inputBlocks(message));
+	if (!hasToolTail) inputBytes = 0;
+	for (let index = split; index < replay.length; index++) {
+		const message = replay[index]!;
+		if (isInputMessage(message)) {
+			for (const block of inputBlocks(message)) append(block);
+		}
 	}
-	let bytes = 0;
-	for (const block of blocks) {
-		if (block.type === "text") bytes += Buffer.byteLength(block.text, "utf8") + 2;
-	}
-	if (bytes > REPLAY_TEXT_LIMIT) {
-		throw new Error(
-			`Antigravity CLI conversation replay is ${bytes} bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
-		);
-	}
-	return blocks;
+	return { bytes, inputBytes };
 }
 
 /** Supply the actual delayed result only after agy's old prompt has confirmed cancellation. */
