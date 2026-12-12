@@ -2390,6 +2390,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		(await logger.time("sessionManager", async () =>
 			SessionManager.create(cwd, await SessionManager.getDefaultSessionDirAsync(cwd, agentDir)),
 		));
+	// An opt-in scoped store loads the metadata the synchronous consumers below read.
+	const preparingSessionStorage = sessionManager.prepareStorage();
+	if (preparingSessionStorage) await preparingSessionStorage;
 	// The process agent dir's journal is resolved on every write. A session
 	// rooted in another agent dir journals its idle recaps in that dir's
 	// history.db, so they never reach the default journal or its archive.

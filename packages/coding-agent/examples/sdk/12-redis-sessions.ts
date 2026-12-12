@@ -24,10 +24,13 @@ await redis.ping();
 
 // `create()` warms an in-memory mirror with every existing key under the
 // prefix so SessionManager's synchronous lookups (resume, recent sessions,
-// list) work without per-call network round-trips.
+// list) work without per-call network round-trips. `scopedMetadata: true`
+// instead loads metadata for the sessions the SDK reads, when it reads them;
+// listing a directory still scans every key under the prefix.
 const storage = await RedisSessionStorage.create({
 	client: redis,
 	prefix: "omp:sessions:", // optional, this is the default
+	// scopedMetadata: true,
 });
 
 const sessionDir = "/sessions/my-project";

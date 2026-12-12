@@ -642,6 +642,8 @@ async function scanSessionFile(
 	withStatus: boolean,
 	knownStat?: SessionStorageStat,
 ): Promise<SessionInfo | undefined> {
+	const preparing = storage.prepare?.({ type: "path", path: file });
+	if (preparing) await preparing;
 	let stat: SessionStorageStat;
 	try {
 		stat = knownStat ?? storage.statSync(file);
@@ -849,6 +851,8 @@ function compareNewestFirst(a: SessionInfo, b: SessionInfo): number {
  * Exported for testing.
  */
 export async function recoverOrphanedBackups(sessionDir: string, storage: SessionStorage): Promise<void> {
+	const preparing = storage.prepare?.({ type: "directory", path: sessionDir });
+	if (preparing) await preparing;
 	let backups: string[];
 	try {
 		backups = storage.listFilesSync(sessionDir, "*.bak");
@@ -910,6 +914,10 @@ async function listSessionDirFiles(
 	siblingDirs: readonly string[] = [],
 ): Promise<string[]> {
 	await recoverOrphanedBackups(sessionDir, storage);
+	if (storage.prepare) {
+		const preparing = siblingDirs.map(dir => storage.prepare!({ type: "directory", path: dir }));
+		if (preparing.some(Boolean)) await Promise.all(preparing);
+	}
 	return [sessionDir, ...siblingDirs].flatMap(dir => storage.listFilesSync(dir, "*.jsonl"));
 }
 
@@ -918,6 +926,9 @@ async function scanSessionDir(
 	storage: SessionStorage,
 	withStatus: boolean,
 ): Promise<SessionInfo[]> {
+	// Outside the catch-all: a failed metadata load is unknown, not an empty directory.
+	const preparing = storage.prepare?.({ type: "directory", path: sessionDir });
+	if (preparing) await preparing;
 	try {
 		const files = await listSessionDirFiles(sessionDir, storage);
 		return await collectSessionsFromFiles(files, storage, withStatus);
@@ -931,6 +942,8 @@ async function scanSessionDirReadOnly(
 	storage: SessionStorage,
 	withStatus: boolean,
 ): Promise<SessionInfo[]> {
+	const preparing = storage.prepare?.({ type: "directory", path: sessionDir });
+	if (preparing) await preparing;
 	try {
 		const files = storage.listFilesSync(sessionDir, "*.jsonl");
 		return await collectSessionsFromFiles(files, storage, withStatus);
@@ -1031,6 +1044,11 @@ export async function listSessionsForPicker(
 	pinnedIds: ReadonlySet<string>,
 	siblingDirs: readonly string[] = [],
 ): Promise<PickerListing> {
+	// Outside the catch-all: a failed metadata load is unknown, not an empty directory.
+	if (storage.prepare) {
+		const preparing = [sessionDir, ...siblingDirs].map(dir => storage.prepare!({ type: "directory", path: dir }));
+		if (preparing.some(Boolean)) await Promise.all(preparing);
+	}
 	let files: string[];
 	try {
 		files = await listSessionDirFiles(sessionDir, storage, siblingDirs);
@@ -1495,6 +1513,8 @@ async function findUnlistedSessionContinuation(
 	if (!/^[\w-]+$/.test(prefix)) return undefined;
 	const localDir = sessionDir ?? (await computeDefaultSessionDirAsync(cwd, storage));
 	const globalToo = !sessionDir || options.allowGlobalFallback === true;
+	const preparing = storage.prepare?.({ type: "directory", path: localDir });
+	if (preparing) await preparing;
 	for (const scope of globalToo ? ["local", "global"] : ["local"]) {
 		const files =
 			scope === "local" ? storage.listFilesSync(localDir, `*_${prefix}*.jsonl`) : await findSessionFiles(prefix);
@@ -1600,6 +1620,8 @@ async function findSessionInDirectory(
 	id: string,
 	storage: SessionStorage,
 ): Promise<SessionInfo | undefined> {
+	const preparing = storage.prepare?.({ type: "directory", path: dir });
+	if (preparing) await preparing;
 	const [namedFile] = storage.listFilesSync(dir, `*_${id}.jsonl`);
 	const named = namedFile ? await scanSessionFile(path.resolve(namedFile), storage, false) : undefined;
 	if (named?.id === id) return named;
@@ -1620,6 +1642,8 @@ async function continuationsAfter(
 ): Promise<Map<string, SessionInfo[]>> {
 	const after = Number.isFinite(since) ? since : Number.NEGATIVE_INFINITY;
 	const self = path.resolve(sessionFile);
+	const preparing = storage.prepare?.({ type: "directory", path: path.dirname(self) });
+	if (preparing) await preparing;
 	const later = storage.listFilesSync(path.dirname(self), "*.jsonl").filter(file => {
 		const name = parseSessionFileName(file);
 		return name !== undefined && name.createdAt >= after && path.resolve(file) !== self;
@@ -1804,6 +1828,11 @@ async function newestSessionFiles(
 	// bucket, so a symlinked bucket is skipped rather than followed; a
 	// pattern within one directory has no bucket level to bound.
 	const slash = pattern.lastIndexOf("/");
+	// Outside the catch-all: a failed metadata load is unknown, not an empty directory.
+	if (!(storage instanceof FileSessionStorage)) {
+		const preparing = storage.prepare?.({ type: "directory", path: root });
+		if (preparing) await preparing;
+	}
 	let files: string[];
 	try {
 		if (!(storage instanceof FileSessionStorage)) files = storage.listFilesSync(root, pattern);
@@ -1829,6 +1858,8 @@ async function statNewestFirst(
 	if (storage && !(storage instanceof FileSessionStorage)) {
 		const stated: StatedSessionFile[] = [];
 		for (const file of dedupeAliases ? await dedupeRealPaths(files) : files) {
+			const preparing = storage.prepare?.({ type: "path", path: file });
+			if (preparing) await preparing;
 			try {
 				stated.push({ file, stat: storage.statSync(file) });
 			} catch {}
@@ -2049,6 +2080,10 @@ export async function resolveExplicitSessionId(
 ): Promise<"resume" | "create"> {
 	assertSessionIdFormat(sessionId);
 	const { sessionDir, resume } = options;
+	if (sessionDir !== undefined) {
+		const preparing = storage.prepare?.({ type: "directory", path: sessionDir });
+		if (preparing) await preparing;
+	}
 	if (sessionDir !== undefined && storage.listFilesSync(sessionDir, `*_${sessionId}.jsonl`).length > 0) {
 		if (resume !== "never") return "resume";
 	} else if ((await findSessionFiles(sessionId)).some(file => sessionIdFromSessionPath(file) === sessionId)) {
