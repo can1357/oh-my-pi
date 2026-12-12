@@ -760,6 +760,38 @@ test("Down reads text below a question's last option before leaving, and Up scro
 	expect(shows("Other:")).toBe(true);
 });
 
+test("the mouse wheel over the card scrolls a question taller than the card without moving the highlight", () => {
+	const context = paragraphs(12, i => `context ${i + 1}`);
+	using f = formTerm(
+		`<form><fieldset><legend>First question</legend>${context}${choice("radio", "a", "alpha", "Alpha", true)}${choice("radio", "a", "beta", "Beta")}</fieldset></form>`,
+		{ columns: 60 },
+	);
+	const { term, model, shows } = f;
+	const wheel = (button: "wheel-up" | "wheel-down") => {
+		const top = term.screen().findIndex(row => row.startsWith("╭"));
+		term.mouse({ row: top + 2, col: 4, button, action: "press", mods: [] });
+		term.render();
+	};
+	expect(shows("Alpha")).toBe(true);
+	expect(shows("First question")).toBe(false);
+	const ticks = repeatUntil(
+		() => wheel("wheel-up"),
+		() => shows("First question"),
+		12,
+	);
+	expect(shows("First question")).toBe(true);
+	expect(ticks).toBeGreaterThan(0);
+	expect(shows("Alpha")).toBe(false);
+	expect([model.active(), model.row()]).toEqual([0, 0]);
+	repeatUntil(
+		() => wheel("wheel-down"),
+		() => shows("Alpha"),
+		12,
+	);
+	expect(shows("Alpha")).toBe(true);
+	expect([model.active(), model.row()]).toEqual([0, 0]);
+});
+
 test("arrow keys read a tall gap between fields in the same question before moving focus", () => {
 	const gap = paragraphs(12, i => `${i === 0 ? "GAP-START " : ""}gap context ${i + 1}${i === 11 ? " GAP-END" : ""}`);
 	using f = formTerm(

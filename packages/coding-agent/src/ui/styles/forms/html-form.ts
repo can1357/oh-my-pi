@@ -20,6 +20,7 @@ import { mermaidRows } from "@oh-my-pi/pi-tui/text/markdown/mermaid";
 import { fitColumns, longestWord } from "@oh-my-pi/pi-tui/text/markdown/table";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
+import type { Widget } from "@oh-my-pi/pi-tui/term/widgets";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { padTo, sliceCells, spaces, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
@@ -33,7 +34,7 @@ import { rasterLabel } from "../../transcript/figures/svg";
 import { type Active, CANCEL_ENTRY, type HtmlFormModel, isDropdown, OTHER_ROW } from "../../forms/html-form/model";
 import type { LineState } from "../../overlays/settings/line-edit";
 import { defineAskCardLook, pillChipsLine } from "../panels/ask-dialog";
-import { bindingGlyph, boxRows } from "../panels/common";
+import { bindingGlyph, boxRows, termOf } from "../panels/common";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
 import { actionKey, formatKeyHint, formatKeyHints } from "../../keys/hints";
 
@@ -992,11 +993,21 @@ function paintHtmlForm(node: UiNode, cx: PaintContext): Block {
 		caret && caretAt >= 0 && caretAt < rows
 			? { row: 1 + caretAt, col: 2 + Math.min(caret.col, inner - 1 - Number(scrolls)) }
 			: undefined;
+	const boxed = boxRows(theme, omissions ? `${omissions} ${head}` : head, content, cx.width);
 	return {
-		rows: boxRows(theme, omissions ? `${omissions} ${head}` : head, content, cx.width),
+		rows: boxed,
+		hits: [{ row: 0, col: 0, width: cx.width, height: boxed.length, node }],
 		...(cursor ? { cursor } : {}),
 	};
 }
+
+const wheelHtmlForm: NonNullable<Widget["mouse"]> = (node, mouse) => {
+	const model = termOf<HtmlFormLook>(node).model;
+	if (!model || mouse.action !== "press") return false;
+	if (mouse.button === "wheel-up") return model.wheel(-1);
+	if (mouse.button === "wheel-down") return model.wheel(1);
+	return false;
+};
 
 /** A hidden (alt+h) ask card's one row: `title hidden: summary · ⌥H/⏎ show · ⎋ composer`. */
 export function hiddenAskRow(cx: PaintContext, title: string, summary: string): string {
@@ -1008,4 +1019,4 @@ export function hiddenAskRow(cx: PaintContext, title: string, summary: string): 
 	return truncate(`${head} ${theme.fg("muted", truncate(summary, room, "…"))}${hint}`, cx.width, "…");
 }
 
-defineAskCardLook("omp.html-form", paintHtmlForm);
+defineAskCardLook("omp.html-form", paintHtmlForm, wheelHtmlForm);
