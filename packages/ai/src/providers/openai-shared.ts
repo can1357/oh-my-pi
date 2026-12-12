@@ -72,6 +72,7 @@ import {
 	type ToolResultMessage,
 	type Usage,
 	type UserContentBlock,
+	type VideoDataContent,
 	type VideoReferenceContent,
 	type VideoMetadataToolCallMetadata,
 	type VideoReadFrameOptions,
@@ -139,9 +140,12 @@ import type {
 	ResponseCustomToolCall,
 	ResponseFunctionToolCall,
 	ResponseInput,
+	ResponseInputAudio,
+	ResponseInputAudioFile,
 	ResponseInputAudioFormat,
 	ResponseInputAudioURL,
 	ResponseInputContent,
+	ResponseInputVideo,
 	ResponseInputImage,
 	ResponseInputItem,
 	ResponseInputText,
@@ -161,12 +165,15 @@ import {
 } from "./inference-headers";
 import { applyStencilSpeedHeader, recordStencilServedTier } from "./stencil-speed";
 import { isMalformedToolCallName, isValidToolCallId, transformMessages } from "./transform-messages";
-import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
+import { isUnresolvedBlobRef, unresolvedBlobPlaceholder, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
 import {
-	joinTextWithImagePlaceholder,
+	joinTextWithMediaPlaceholders,
 	NON_AUDIO_PLACEHOLDER,
 	NON_VIDEO_PLACEHOLDER,
 	NON_VISION_IMAGE_PLACEHOLDER,
+	sendsAudioInputOnWire,
+	sendsVideoInputOnWire,
+	UNSUPPORTED_AUDIO_FORMAT_PLACEHOLDER,
 } from "./vision-guard";
 
 export interface OpenAIModelIdentity {
@@ -1029,6 +1036,7 @@ export type OpenAICompletionsParams = Omit<ChatCompletionCreateParamsStreaming, 
 	tool_stream?: boolean;
 	provider?: OpenAICompat["openRouterRouting"];
 	providerOptions?: { gateway?: { only?: string[]; order?: string[] } };
+	mm_processor_kwargs?: Record<string, unknown>;
 };
 
 /** Reasoning-relevant slice of caller options the Chat Completions dialect dispatch reads. */
@@ -2106,15 +2114,108 @@ function convertResponsesInputImage(image: ImageContent, supportsImageDetailOrig
 	};
 }
 
-/** Encode an `AudioContent` block as an OpenAI Responses `input_audio` data URL item. */
-export function convertResponsesInputAudio(item: AudioContent): ResponseInputAudioURL {
-	const audioUrl = `data:${item.mimeType};base64,${item.data}`;
-	if (!item.format) return { type: "input_audio", audio_url: audioUrl };
-	const format: ResponseInputAudioFormat =
-		item.format.type === "audio/pcm"
+const AUDIO_FORMAT_BY_MIME: Record<string, string> = {
+	"audio/mpeg": "mp3",
+	"audio/mp3": "mp3",
+	"audio/wav": "wav",
+	"audio/x-wav": "wav",
+	"audio/wave": "wav",
+	"audio/ogg": "ogg",
+	"audio/flac": "flac",
+	"audio/x-flac": "flac",
+	"audio/mp4": "m4a",
+	"audio/x-m4a": "m4a",
+	"audio/m4a": "m4a",
+	"audio/aac": "aac",
+	"audio/webm": "webm",
+	"audio/opus": "opus",
+	"audio/aiff": "aiff",
+	"audio/x-aiff": "aiff",
+};
+
+/** Resolve short wire audio format (`wav`, `mp3`, `ogg`, ...) from an audio MIME type. */
+export function audioFormatFromMime(mimeType: string): string {
+	const lower = mimeType.toLowerCase().split(";")[0]?.trim() ?? "";
+	const known = AUDIO_FORMAT_BY_MIME[lower];
+	if (known) return known;
+	if (lower.startsWith("audio/")) return lower.slice("audio/".length).replace(/^x-/, "");
+	return lower || "wav";
+}
+
+/** Whether `mimeType`'s short wire format is allowed by an explicit `openaiAudioFormats` allowlist. */
+export function isOpenAIAudioFormatAllowed(allowedFormats: readonly string[] | undefined, mimeType: string): boolean {
+	if (!allowedFormats || allowedFormats.length === 0) return true;
+	return allowedFormats.includes(audioFormatFromMime(mimeType));
+}
+
+/** The `input_audio.format` for `mimeType`; that wire part accepts only `wav` and `mp3`. */
+export function inputAudioWireFormat(mimeType: string): "wav" | "mp3" | undefined {
+	const format = audioFormatFromMime(mimeType);
+	return format === "wav" || format === "mp3" ? format : undefined;
+}
+
+/** How an OpenAI-compatible wire carries audio, read from the model's compat. */
+export interface OpenAIAudioWireOptions {
+	audioInputFormat?: "input-audio" | "audio-url";
+	allowedAudioFormats?: readonly string[];
+}
+
+export function openAIAudioWireOptions(model: Model<Api>): OpenAIAudioWireOptions {
+	const compat = model.compat;
+	if (compat === undefined) return {};
+	return {
+		audioInputFormat: "openaiAudioInputFormat" in compat ? compat.openaiAudioInputFormat : undefined,
+		allowedAudioFormats: "openaiAudioFormats" in compat ? compat.openaiAudioFormats : undefined,
+	};
+}
+
+/** The placeholder replacing an audio block the request cannot carry, or `undefined` when it can. */
+export function openAIAudioOmission(
+	supportsAudio: boolean,
+	allowedFormats: readonly string[] | undefined,
+	mimeType: string,
+): string | undefined {
+	if (!supportsAudio) return NON_AUDIO_PLACEHOLDER;
+	return isOpenAIAudioFormatAllowed(allowedFormats, mimeType) ? undefined : UNSUPPORTED_AUDIO_FORMAT_PLACEHOLDER;
+}
+
+/** Encode an `AudioContent` block as an OpenAI Responses `input_audio` item (`audio_url` / `file_id`, or `input_audio` for OpenRouter). */
+export function convertResponsesInputAudio(
+	item: AudioContent,
+	inputFormat: "input-audio" | "audio-url" = "audio-url",
+): ResponseInputContent {
+	if (inputFormat === "input-audio") {
+		if (isUnresolvedBlobRef(item.data) || !item.data) {
+			return { type: "input_text", text: unresolvedBlobPlaceholder("audio") };
+		}
+		const format = inputAudioWireFormat(item.mimeType);
+		if (!format) return { type: "input_text", text: UNSUPPORTED_AUDIO_FORMAT_PLACEHOLDER };
+		return { type: "input_audio", input_audio: { data: item.data, format } } satisfies ResponseInputAudio;
+	}
+	const format: ResponseInputAudioFormat | undefined = item.format
+		? item.format.type === "audio/pcm"
 			? { type: "audio/pcm", sample_rate: item.format.sampleRate ?? 16_000 }
-			: { type: item.format.type as Exclude<ResponseInputAudioFormat, { type: "audio/pcm" }>["type"] };
-	return { type: "input_audio", audio_url: audioUrl, format };
+			: { type: item.format.type as Exclude<ResponseInputAudioFormat, { type: "audio/pcm" }>["type"] }
+		: undefined;
+	if (item.providerFile?.provider === "openai" && item.providerFile.id) {
+		return {
+			type: "input_audio",
+			file_id: item.providerFile.id,
+			...(format ? { format } : {}),
+		} satisfies ResponseInputAudioFile;
+	}
+	if (item.url) {
+		return {
+			type: "input_audio",
+			audio_url: item.url,
+			...(format ? { format } : {}),
+		} satisfies ResponseInputAudioURL;
+	}
+	if (isUnresolvedBlobRef(item.data)) {
+		return { type: "input_text", text: unresolvedBlobPlaceholder("audio") };
+	}
+	const audioUrl = `data:${item.mimeType};base64,${item.data}`;
+	return { type: "input_audio", audio_url: audioUrl, ...(format ? { format } : {}) } satisfies ResponseInputAudioURL;
 }
 
 /** Encode a `VideoReferenceContent` block as an OpenAI Responses client-side `input_video_reference`. */
@@ -2126,6 +2227,17 @@ export function convertResponsesInputVideoReference(item: VideoReferenceContent)
 	};
 }
 
+/** Encode an inline or URL `VideoDataContent` block as an OpenAI/OpenRouter Responses `input_video` item. */
+export function convertResponsesInputVideo(item: VideoDataContent): ResponseInputContent {
+	if (isUnresolvedBlobRef(item.data) && !item.url) {
+		return { type: "input_text", text: unresolvedBlobPlaceholder("video_data") };
+	}
+	return {
+		type: "input_video",
+		video_url: item.url ?? `data:${item.mimeType};base64,${item.data}`,
+	} satisfies ResponseInputVideo;
+}
+
 export function convertResponsesInputContent(
 	content: string | ReadonlyArray<UserContentBlock>,
 	supportsImages: boolean,
@@ -2133,6 +2245,7 @@ export function convertResponsesInputContent(
 	escapeControlTokens = false,
 	supportsAudio = false,
 	supportsVideoRead = false,
+	mediaOptions?: OpenAIAudioWireOptions & { supportsVideo?: boolean },
 ): ResponseInputContent[] | undefined {
 	if (typeof content === "string") {
 		if (content.trim().length === 0) return undefined;
@@ -2145,6 +2258,10 @@ export function convertResponsesInputContent(
 		];
 	}
 
+	const supportsVideo = mediaOptions?.supportsVideo === true;
+	const audioInputFormat = mediaOptions?.audioInputFormat ?? "audio-url";
+	const allowedAudioFormats = mediaOptions?.allowedAudioFormats;
+	// Text and placeholders keep their order; images follow, then audio and video.
 	const normalizedContent: ResponseInputContent[] = [];
 	const imageBlocks: ImageContent[] = [];
 	const mediaBlocks: ResponseInputContent[] = [];
@@ -2162,17 +2279,22 @@ export function convertResponsesInputContent(
 			if (supportsImages) imageBlocks.push(item);
 			else omittedImages = true;
 		} else if (item.type === "audio") {
-			if (supportsAudio) {
-				mediaBlocks.push(convertResponsesInputAudio(item));
+			const omission = openAIAudioOmission(supportsAudio, allowedAudioFormats, item.mimeType);
+			if (omission === undefined) {
+				mediaBlocks.push(convertResponsesInputAudio(item, audioInputFormat));
 			} else {
 				normalizedContent.push({
 					type: "input_text",
-					text: NON_AUDIO_PLACEHOLDER,
+					text: omission,
 				} satisfies ResponseInputText);
 			}
-		} else if (item.type === "video") {
-			if (supportsVideoRead) {
-				mediaBlocks.push(convertResponsesInputVideoReference(item));
+		} else if (item.type === "video_data" || item.type === "video") {
+			const native =
+				item.type === "video_data"
+					? supportsVideo && convertResponsesInputVideo(item)
+					: supportsVideoRead && convertResponsesInputVideoReference(item);
+			if (native) {
+				mediaBlocks.push(native);
 			} else if (item.preview) {
 				if (supportsImages) imageBlocks.push(item.preview);
 				else omittedImages = true;
@@ -2187,9 +2309,7 @@ export function convertResponsesInputContent(
 	for (const item of imageBlocks) {
 		normalizedContent.push(convertResponsesInputImage(item, supportsImageDetailOriginal));
 	}
-	for (const item of mediaBlocks) {
-		normalizedContent.push(item);
-	}
+	normalizedContent.push(...mediaBlocks);
 	if (omittedImages) {
 		normalizedContent.push({
 			type: "input_text",
@@ -2585,8 +2705,10 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 	const customToolWireNameMap = supportsCustomToolCalls
 		? undefined
 		: buildCustomToolWireNameMap(options.context.tools);
-	const supportsAudio = options.model.input.includes("audio");
+	const supportsAudio = sendsAudioInputOnWire(options.model);
+	const supportsVideo = sendsVideoInputOnWire(options.model);
 	const supportsVideoRead = modelSupportsVideoRead(options.model);
+	const audioWire = openAIAudioWireOptions(options.model);
 	const knownCallIds = new Set<string>();
 	const customCallIds = new Set<string>();
 	const computerCallIds = new Set<string>();
@@ -2712,6 +2834,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 				escapeControlTokens,
 				supportsAudio,
 				supportsVideoRead,
+				{ supportsVideo, ...audioWire },
 			);
 			if (!content) continue;
 			const developerText =
@@ -3270,20 +3393,23 @@ export function encodeResponsesToolResultOutput<TApi extends Api>(
 	hoistedUserMedia?: ResponseInputContent[],
 ): ResponsesToolResultOutputEncoding {
 	const supportsImages = model.input.includes("image");
-	const supportsAudio = model.input.includes("audio");
+	const supportsAudio = sendsAudioInputOnWire(model);
+	const supportsVideo = sendsVideoInputOnWire(model);
 	const supportsVideoRead = modelSupportsVideoRead(model);
+	const { audioInputFormat, allowedAudioFormats } = openAIAudioWireOptions(model);
 	const escapeControlTokens = isHarmonyDialectModel(model);
 	const wrapJson =
 		model.compat !== undefined && "wrapToolResultJson" in model.compat && model.compat.wrapToolResultJson;
 
 	// Function call outputs on the Responses API only accept text, image, and file parts;
-	// audio and video references must ride in a user message immediately after the tool batch.
+	// audio, video_data, and video references must ride in a user message immediately after the tool batch.
 	const effectiveBlocks: Array<TextContent | ImageContent> = [];
 	for (const block of toolResult.content) {
 		if (block.type === "text" || block.type === "image") {
 			effectiveBlocks.push(block);
 		} else if (block.type === "audio") {
-			if (supportsAudio && hoistedUserMedia) {
+			const omission = openAIAudioOmission(supportsAudio, allowedAudioFormats, block.mimeType);
+			if (omission === undefined && hoistedUserMedia) {
 				hoistedUserMedia.push(
 					{
 						type: "input_text",
@@ -3291,11 +3417,28 @@ export function encodeResponsesToolResultOutput<TApi extends Api>(
 							? `Attached audio from ${toolResult.toolName || "tool"} (${block.sourcePath}):`
 							: `Attached audio from ${toolResult.toolName || "tool"}:`,
 					},
-					convertResponsesInputAudio(block),
+					convertResponsesInputAudio(block, audioInputFormat),
 				);
 				effectiveBlocks.push({ type: "text", text: "(audio attached in following user message)" });
 			} else {
-				effectiveBlocks.push({ type: "text", text: NON_AUDIO_PLACEHOLDER });
+				effectiveBlocks.push({ type: "text", text: omission ?? NON_AUDIO_PLACEHOLDER });
+			}
+		} else if (block.type === "video_data") {
+			if (supportsVideo && hoistedUserMedia) {
+				hoistedUserMedia.push(
+					{
+						type: "input_text",
+						text: block.sourcePath
+							? `Attached video from ${toolResult.toolName || "tool"} (${block.sourcePath}):`
+							: `Attached video from ${toolResult.toolName || "tool"}:`,
+					},
+					convertResponsesInputVideo(block),
+				);
+				effectiveBlocks.push({ type: "text", text: "(video attached in following user message)" });
+			} else if (block.preview) {
+				effectiveBlocks.push(block.preview);
+			} else {
+				effectiveBlocks.push({ type: "text", text: NON_VIDEO_PLACEHOLDER });
 			}
 		} else if (block.type === "video") {
 			if (supportsVideoRead && hoistedUserMedia) {
@@ -3326,7 +3469,7 @@ export function encodeResponsesToolResultOutput<TApi extends Api>(
 	const omittedImages = hasImages && !supportsImages;
 	const rawOutput = (
 		omittedImages
-			? joinTextWithImagePlaceholder(textResult, true)
+			? joinTextWithMediaPlaceholders(textResult, { omittedImages: true })
 			: textResult.length > 0
 				? textResult
 				: hasImages

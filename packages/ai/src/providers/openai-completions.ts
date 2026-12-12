@@ -7,7 +7,7 @@ import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { clinePassClientHeaders } from "@oh-my-pi/pi-catalog/wire/cline-pass";
 import { $env, isRecord, logger, parseStreamingJsonThrottled } from "@oh-my-pi/pi-utils";
-import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "../utils/blob-ref";
+import { isUnresolvedBlobRef, unresolvedBlobPlaceholder } from "../utils/blob-ref";
 import { renderDemotedThinking } from "../dialect/demotion";
 import type { InbandScanEvent } from "../dialect/types";
 import * as AIError from "../error";
@@ -29,8 +29,8 @@ import { getKimiCommonHeaders } from "../registry/oauth/kimi";
 import { getEnvApiKey } from "../env-api-key";
 import type {
 	AssistantMessage,
-	AudioContent,
 	Context,
+	MediaContent,
 	Message,
 	MessageAttribution,
 	Model,
@@ -95,9 +95,12 @@ import type {
 	ChatCompletionAssistantMessageParam,
 	ChatCompletionChunk,
 	ChatCompletionContentPart,
+	ChatCompletionContentPartAudioUrl,
 	ChatCompletionContentPartImage,
 	ChatCompletionContentPartInputAudio,
+	ChatCompletionContentPartInputVideo,
 	ChatCompletionContentPartText,
+	ChatCompletionContentPartVideoUrl,
 	ChatCompletionMessageFunctionToolCall,
 	ChatCompletionMessageParam,
 	ChatCompletionMistralThinkingPart,
@@ -137,6 +140,8 @@ import {
 	getOpenAIPromptCacheKey,
 	getOpenAIStrictToolsScope,
 	isCompiledGrammarTooLargeStrictError,
+	inputAudioWireFormat,
+	isOpenAIAudioFormatAllowed,
 	isStrictToolsDisabledForScope,
 	markOpenAIPromptCacheBoundaries,
 	type OpenAICompatPolicy,
@@ -166,11 +171,12 @@ import {
 	transformMessages,
 } from "./transform-messages";
 import {
+	isOpenAICompletionsAudioSupported,
+	isOpenAICompletionsVideoSupported,
 	isOpenAICompletionsVisionSupported,
-	joinTextWithImagePlaceholder,
-	flattenFallbackMediaBlocks,
-	NON_AUDIO_PLACEHOLDER,
-	NON_VISION_IMAGE_PLACEHOLDER,
+	joinTextWithMediaPlaceholders,
+	mediaOmissionPlaceholders,
+	UNSUPPORTED_AUDIO_FORMAT_PLACEHOLDER,
 } from "./vision-guard";
 import { applyFinalizeResult, createInitialAssistantMessage, failStream, finishStream } from "./assistant-stream";
 
@@ -2240,11 +2246,20 @@ function hasActiveNativeKimiK3Reasoning(
 	return options?.reasoning !== undefined && !options.disableReasoning;
 }
 
-function isChatCompletionsPromptCacheableContentBlock(
-	block: unknown,
-): block is { type: "text" | "image_url" | "input_audio" | "file"; prompt_cache_breakpoint?: { mode: "explicit" } } {
+function isChatCompletionsPromptCacheableContentBlock(block: unknown): block is {
+	type: "text" | "image_url" | "input_audio" | "audio_url" | "video_url" | "input_video" | "file";
+	prompt_cache_breakpoint?: { mode: "explicit" };
+} {
 	if (typeof block !== "object" || block === null || !("type" in block)) return false;
-	return block.type === "text" || block.type === "image_url" || block.type === "input_audio" || block.type === "file";
+	return (
+		block.type === "text" ||
+		block.type === "image_url" ||
+		block.type === "input_audio" ||
+		block.type === "audio_url" ||
+		block.type === "video_url" ||
+		block.type === "input_video" ||
+		block.type === "file"
+	);
 }
 
 function chatCompletionsPromptCacheBoundary(
@@ -2498,9 +2513,16 @@ function buildParams(
 				.filter((tool): tool is Extract<ChatCompletionTool, { type: "function" }> => tool.type === "function")
 				.map(tool => tool.function)
 		: [];
-	const messages = convertMessages(model, context, compat, emittedTools);
+	const encodedMedia: OpenAICompletionsEncodedMediaStats = { hasVideoWithAudio: false, hasStandaloneAudio: false };
+	const messages = convertMessages(model, context, compat, emittedTools, encodedMedia);
 	maybeAddAnthropicCacheControl(compat, messages);
 	params.messages = messages;
+	if (compat.useAudioInVideo && encodedMedia.hasVideoWithAudio && !encodedMedia.hasStandaloneAudio) {
+		params.mm_processor_kwargs = {
+			...params.mm_processor_kwargs,
+			use_audio_in_video: true,
+		};
+	}
 	const outputToken = resolveOpenAIOutputTokenParam({
 		field: compat.maxTokensField,
 		maxTokens: options?.maxTokens,
@@ -2728,22 +2750,61 @@ function normalizeCompletionsToolCallId(
 		: id;
 }
 
-function convertCompletionsAudio(
-	audio: AudioContent,
-	supportsAudio: boolean,
-): ChatCompletionContentPartInputAudio | ChatCompletionContentPartText {
-	if (!supportsAudio) return { type: "text", text: NON_AUDIO_PLACEHOLDER };
-	switch (audio.mimeType.toLowerCase()) {
-		case "audio/wav":
-		case "audio/x-wav":
-		case "audio/wave":
-			return { type: "input_audio", input_audio: { data: audio.data, format: "wav" } };
-		case "audio/mpeg":
-		case "audio/mp3":
-			return { type: "input_audio", input_audio: { data: audio.data, format: "mp3" } };
-		default:
-			return { type: "text", text: "[audio omitted: Chat Completions requires WAV or MP3]" };
+function convertOpenAIMediaPart(item: MediaContent, compat: ResolvedOpenAICompat): ChatCompletionContentPart {
+	if (item.type === "image") {
+		if (isUnresolvedBlobRef(item.data) && !item.url) {
+			return { type: "text", text: unresolvedBlobPlaceholder("image") };
+		}
+		return {
+			type: "image_url",
+			image_url: {
+				url: item.url ?? `data:${item.mimeType};base64,${item.data}`,
+				// Chat Completions has no "original"; omit it (provider default).
+				...(item.detail && item.detail !== "original" ? { detail: item.detail } : {}),
+			},
+		} satisfies ChatCompletionContentPartImage;
 	}
+	if (item.type === "audio") {
+		const format = compat.openaiAudioInputFormat ?? "input-audio";
+		if (format === "audio-url") {
+			if ((isUnresolvedBlobRef(item.data) && !item.url) || (!item.url && !item.data)) {
+				return { type: "text", text: unresolvedBlobPlaceholder("audio") };
+			}
+			return {
+				type: "audio_url",
+				audio_url: { url: item.url ?? `data:${item.mimeType};base64,${item.data}` },
+			} satisfies ChatCompletionContentPartAudioUrl;
+		}
+		// Never emit an unresolved `blob:sha256:` ref or fall back to `audio_url` on `input-audio` hosts.
+		if (isUnresolvedBlobRef(item.data) || !item.data) {
+			return { type: "text", text: unresolvedBlobPlaceholder("audio") };
+		}
+		const audioFormat = inputAudioWireFormat(item.mimeType);
+		if (!audioFormat) return { type: "text", text: UNSUPPORTED_AUDIO_FORMAT_PLACEHOLDER };
+		return {
+			type: "input_audio",
+			input_audio: { data: item.data, format: audioFormat },
+		} satisfies ChatCompletionContentPartInputAudio;
+	}
+	if (isUnresolvedBlobRef(item.data) && !item.url) {
+		return { type: "text", text: unresolvedBlobPlaceholder("video_data") };
+	}
+	const videoFormat = compat.openaiVideoInputFormat ?? "video-url";
+	if (videoFormat === "input-video-raw") {
+		return {
+			type: "input_video",
+			input_video: item.url ? { url: item.url } : { data: item.data },
+		} satisfies ChatCompletionContentPartInputVideo;
+	}
+	return {
+		type: "video_url",
+		video_url: { url: item.url ?? `data:${item.mimeType};base64,${item.data}` },
+	} satisfies ChatCompletionContentPartVideoUrl;
+}
+
+export interface OpenAICompletionsEncodedMediaStats {
+	hasVideoWithAudio: boolean;
+	hasStandaloneAudio: boolean;
 }
 
 export function convertMessages(
@@ -2751,11 +2812,10 @@ export function convertMessages(
 	context: Context,
 	compat: ResolvedOpenAICompat,
 	declaredTools: readonly Pick<Tool, "name">[] | undefined = context.tools,
+	encodedMedia?: OpenAICompletionsEncodedMediaStats,
 ): ChatCompletionMessageParam[] {
 	const params: ChatCompletionMessageParam[] = [];
 	const reasoningPlaceholder = toolReasoningPlaceholder(compat);
-	const supportsImages = isOpenAICompletionsVisionSupported(model);
-	const supportsAudio = model.input.includes("audio");
 
 	const maxNormalizedToolCallIdLength = compat.requiresMistralToolIds
 		? 9
@@ -2832,7 +2892,9 @@ export function convertMessages(
 	}
 
 	let lastRole: string | null = null;
-
+	const supportsImages = isOpenAICompletionsVisionSupported(model, compat);
+	const supportsAudio = isOpenAICompletionsAudioSupported(model, compat);
+	const supportsVideo = isOpenAICompletionsVideoSupported(model, compat);
 	for (let i = 0; i < transformedMessages.length; i++) {
 		const msg = transformedMessages[i];
 		// Some providers (e.g. Mistral/Devstral) don't allow user messages directly after tool results
@@ -2861,38 +2923,72 @@ export function convertMessages(
 			} else {
 				const content: ChatCompletionContentPart[] = [];
 				let omittedImages = false;
-				for (const item of flattenFallbackMediaBlocks(msg.content, true)) {
-					if (item.type === "text") {
-						const text = item.text.toWellFormed();
-						if (text.trim().length === 0) continue;
-						content.push({
-							type: "text",
-							text,
-						} satisfies ChatCompletionContentPartText);
-					} else if (item.type === "audio") {
-						content.push(convertCompletionsAudio(item, supportsAudio));
-					} else if (supportsImages) {
-						if (isUnresolvedBlobRef(item.data) && !item.url) {
-							content.push({ type: "text", text: UNRESOLVED_BLOB_IMAGE_PLACEHOLDER });
-						} else {
+				let omittedAudio = false;
+				let omittedAudioFormat = false;
+				let omittedVideo = false;
+				for (const item of msg.content) {
+					switch (item.type) {
+						case "text": {
+							const text = item.text.toWellFormed();
+							if (text.trim().length === 0) continue;
 							content.push({
-								type: "image_url",
-								image_url: {
-									url: item.url ?? `data:${item.mimeType};base64,${item.data}`,
-									// Chat Completions has no "original"; omit it (provider default).
-									...(item.detail && item.detail !== "original" ? { detail: item.detail } : {}),
-								},
-							} satisfies ChatCompletionContentPartImage);
+								type: "text",
+								text,
+							} satisfies ChatCompletionContentPartText);
+							break;
 						}
-					} else {
-						omittedImages = true;
+						case "image":
+							if (supportsImages) content.push(convertOpenAIMediaPart(item, compat));
+							else omittedImages = true;
+							break;
+						case "audio":
+							if (!supportsAudio) {
+								omittedAudio = true;
+							} else if (!isOpenAIAudioFormatAllowed(compat.openaiAudioFormats, item.mimeType)) {
+								omittedAudioFormat = true;
+							} else {
+								const part = convertOpenAIMediaPart(item, compat);
+								content.push(part);
+								if (encodedMedia && (part.type === "input_audio" || part.type === "audio_url")) {
+									encodedMedia.hasStandaloneAudio = true;
+								}
+							}
+							break;
+						case "video_data":
+							if (supportsVideo) {
+								const part = convertOpenAIMediaPart(item, compat);
+								content.push(part);
+								if (
+									encodedMedia &&
+									item.hasAudio !== false &&
+									(part.type === "input_video" || part.type === "video_url")
+								) {
+									encodedMedia.hasVideoWithAudio = true;
+								}
+							} else if (item.preview) {
+								if (supportsImages) content.push(convertOpenAIMediaPart(item.preview, compat));
+								else omittedImages = true;
+							} else {
+								omittedVideo = true;
+							}
+							break;
+						case "video":
+							if (item.preview) {
+								if (supportsImages) content.push(convertOpenAIMediaPart(item.preview, compat));
+								else omittedImages = true;
+							} else {
+								omittedVideo = true;
+							}
+							break;
 					}
 				}
-				if (omittedImages) {
-					content.push({
-						type: "text",
-						text: NON_VISION_IMAGE_PLACEHOLDER,
-					} satisfies ChatCompletionContentPartText);
+				for (const text of mediaOmissionPlaceholders({
+					omittedImages,
+					omittedAudio,
+					omittedAudioFormat,
+					omittedVideo,
+				})) {
+					content.push({ type: "text", text } satisfies ChatCompletionContentPartText);
 				}
 				if (content.length === 0) continue;
 				params.push({
@@ -3194,54 +3290,83 @@ export function convertMessages(
 			}
 			params.push(assistantMsg);
 		} else if (msg.role === "toolResult") {
-			// Tool messages only carry text. Hoist media after the contiguous batch.
+			// Batch consecutive tool results and collect all media
 			const mediaBlocks: ChatCompletionContentPart[] = [];
-			let hasAudioAttachments = false;
+			const hoistedTypes: Array<"image" | "audio" | "video_data"> = [];
 			let j = i;
 
 			for (; j < transformedMessages.length && transformedMessages[j].role === "toolResult"; j++) {
 				const toolMsg = transformedMessages[j] as ToolResultMessage;
-				const textBlocks: string[] = [];
-				let hasImages = false;
+
+				// Extract text and media content
+				const textResult = toolMsg.content
+					.filter((c): c is TextContent => c.type === "text")
+					.map(c => c.text)
+					.join("\n");
+				const supportedToolMedia: MediaContent[] = [];
+				let omittedImages = false;
+				let omittedAudio = false;
+				let omittedAudioFormat = false;
+				let omittedVideo = false;
 				for (const block of toolMsg.content) {
-					if (block.type === "text") {
-						textBlocks.push(block.text);
-					} else if (block.type === "audio") {
-						const part = convertCompletionsAudio(block, supportsAudio);
-						if (part.type === "input_audio") {
-							hasAudioAttachments = true;
-							mediaBlocks.push(part);
-							textBlocks.push("(audio attached in following user message)");
-						} else {
-							textBlocks.push(part.text);
-						}
-					} else if (block.type === "image") {
-						hasImages = true;
-						if (!supportsImages) continue;
-						if (isUnresolvedBlobRef(block.data) && !block.url) {
-							mediaBlocks.push({ type: "text", text: UNRESOLVED_BLOB_IMAGE_PLACEHOLDER });
-						} else {
-							mediaBlocks.push({
-								type: "image_url",
-								image_url: {
-									url: block.url ?? `data:${block.mimeType};base64,${block.data}`,
-								},
-							});
-						}
+					switch (block.type) {
+						case "image":
+							if (supportsImages) supportedToolMedia.push(block);
+							else omittedImages = true;
+							break;
+						case "audio":
+							if (!supportsAudio) omittedAudio = true;
+							else if (!isOpenAIAudioFormatAllowed(compat.openaiAudioFormats, block.mimeType)) {
+								omittedAudioFormat = true;
+							} else {
+								supportedToolMedia.push(block);
+							}
+							break;
+						case "video_data":
+							if (supportsVideo) supportedToolMedia.push(block);
+							else if (block.preview) {
+								if (supportsImages) supportedToolMedia.push(block.preview);
+								else omittedImages = true;
+							} else {
+								omittedVideo = true;
+							}
+							break;
+						case "video":
+							if (block.preview) {
+								if (supportsImages) supportedToolMedia.push(block.preview);
+								else omittedImages = true;
+							} else {
+								omittedVideo = true;
+							}
+							break;
 					}
 				}
-				const textResult = textBlocks.join("\n");
-				const omittedImages = hasImages && !supportsImages;
+
+				// Always send tool result with text (or placeholder if only media)
 				const hasText = textResult.length > 0;
+				const hasMedia = supportedToolMedia.length > 0;
+				const hasOmissions = omittedImages || omittedAudio || omittedAudioFormat || omittedVideo;
 				const remappedToolCallId = consumeToolCallId(toolMsg.toolCallId);
 				const resolvedToolCallId =
 					remappedToolCallId ?? ensureToolCallId(toolMsg.toolCallId, `${j}:${toolMsg.toolName ?? "tool"}`);
-				const toolResultContent = omittedImages
-					? joinTextWithImagePlaceholder(textResult, true)
+				const attachedLabel = supportedToolMedia.every(item => item.type === "image")
+					? "(see attached image)"
+					: supportedToolMedia.every(item => item.type === "audio")
+						? "(see attached audio)"
+						: supportedToolMedia.every(item => item.type === "video_data")
+							? "(see attached video)"
+							: "(see attached media)";
+				const toolResultContent = hasOmissions
+					? joinTextWithMediaPlaceholders(textResult, {
+							omittedImages,
+							omittedAudio,
+							omittedAudioFormat,
+							omittedVideo,
+						})
 					: hasText
 						? textResult
-						: hasImages
-							? "(see attached image)"
+						: hasMedia
+							? attachedLabel
 							: "";
 				const rawToolContent = toolResultContent.toWellFormed();
 				const toolResultMsg: OpenAICompletionsToolMessageParam = {
@@ -3255,10 +3380,28 @@ export function convertMessages(
 					toolResultMsg.name = toolMsg.toolName;
 				}
 				params.push(toolResultMsg);
+
+				for (const block of supportedToolMedia) {
+					const part = convertOpenAIMediaPart(block, compat);
+					mediaBlocks.push(part);
+					hoistedTypes.push(block.type);
+					if (encodedMedia) {
+						if (part.type === "input_audio" || part.type === "audio_url") {
+							encodedMedia.hasStandaloneAudio = true;
+						} else if (
+							block.type === "video_data" &&
+							block.hasAudio !== false &&
+							(part.type === "input_video" || part.type === "video_url")
+						) {
+							encodedMedia.hasVideoWithAudio = true;
+						}
+					}
+				}
 			}
 
 			i = j - 1;
 
+			// After all consecutive tool results, add a single user message with all media
 			if (mediaBlocks.length > 0) {
 				if (compat.requiresAssistantAfterToolResult) {
 					params.push({
@@ -3267,14 +3410,13 @@ export function convertMessages(
 					});
 				}
 
+				const allImages = hoistedTypes.every(kind => kind === "image");
 				params.push({
 					role: "user",
 					content: [
 						{
 							type: "text",
-							text: hasAudioAttachments
-								? "Attached media from tool result:"
-								: "Attached image(s) from tool result:",
+							text: allImages ? "Attached image(s) from tool result:" : "Attached media from tool result:",
 						},
 						...mediaBlocks,
 					],
