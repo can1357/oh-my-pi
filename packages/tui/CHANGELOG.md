@@ -33,6 +33,8 @@
 
 - Fixed inline images in Windows Terminal looking squashed and blurry when the profile sets a custom cell width or height (`font.cellWidth` / `font.cellHeight`): the cell shape is now read from Windows Terminal's settings ([#22385](https://github.com/can1357/oh-my-pi/pull/22385) by [@nszceta](https://github.com/nszceta)).
 - Fixed images scaled to fit a width or height cap being squeezed horizontally to whole columns instead of keeping their aspect ratio ([#22385](https://github.com/can1357/oh-my-pi/pull/22385) by [@nszceta](https://github.com/nszceta)).
+- Markdown lists use the symbol preset's bullet, and H3–H6 use indentation instead of showing the heading syntax ([#20727](https://github.com/can1357/oh-my-pi/pull/20727) by [@paulodearaujo](https://github.com/paulodearaujo)).
+- Markdown tables drop cell padding in narrow terminals before falling back to raw source ([#20727](https://github.com/can1357/oh-my-pi/pull/20727) by [@paulodearaujo](https://github.com/paulodearaujo)).
 
 ## [19.4.10] - 2026-12-09
 
