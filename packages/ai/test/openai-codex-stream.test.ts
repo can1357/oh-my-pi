@@ -1463,6 +1463,7 @@ describe("openai-codex streaming", () => {
 		expect(result.errorMessage).toContain("timed out while waiting for the first event");
 		expect(AIError.is(result.errorId, AIError.Flag.Timeout)).toBe(true);
 		expect(AIError.is(result.errorId, AIError.Flag.Transient)).toBe(true);
+		vi.useRealTimers();
 	});
 
 	it("honors caller cancellation during backoff after an empty SSE stall", async () => {
