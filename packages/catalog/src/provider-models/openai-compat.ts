@@ -4555,16 +4555,19 @@ function mapCopilotDecisionModel(
 			: undefined;
 	if (!api) return null;
 	const limits = nestedRecord(entry, "capabilities", "limits");
+	const supports = nestedRecord(entry, "capabilities", "supports");
 	const tokenPrices = nestedRecord(entry, "billing", "token_prices");
+	const listCost = copilotTierCost(tokenPrices.default, defaults.cost, false, toNumber(tokenPrices.batch_size));
+	const promo = isRecord(entry.billing) ? entry.billing.promo : undefined;
 	return {
 		...defaults,
 		name: typeof entry.name === "string" && entry.name.trim().length > 0 ? entry.name : defaults.name,
 		api,
 		baseUrl: requestBaseUrl,
 		headers: mergeCopilotApiHeaders(),
+		input: toBoolean(supports.vision) === true ? ["text", "image"] : defaults.input,
 		contextWindow: toPositiveNumber(limits.max_context_window_tokens, defaults.contextWindow),
-		cost:
-			copilotTierCost(tokenPrices.default, defaults.cost, false, toNumber(tokenPrices.batch_size)) ?? defaults.cost,
+		cost: listCost ? applyCopilotPromo(listCost, promo) : defaults.cost,
 		kind: "judge",
 		reasoning: false,
 		supportsTools: false,

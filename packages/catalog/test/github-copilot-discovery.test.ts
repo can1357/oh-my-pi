@@ -216,6 +216,35 @@ it("discovers Copilot decision models as judges on the judgment route their supp
 	expect(byId.has("text-embedding-3-small")).toBe(false);
 });
 
+it("keeps advertised vision and an active promo on Copilot decision models", async () => {
+	const endsAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+	const specs = await host(
+		{
+			id: "acme-decisions-vision",
+			name: "Acme Decisions Vision",
+			supported_endpoints: ["/v1/decisions"],
+			capabilities: { type: "decisions", supports: { vision: true } },
+			billing: {
+				token_prices: { batch_size: 1_000_000, default: { input_price: 100, output_price: 0 } },
+				promo: { discount_percent: 50, ends_at: endsAt },
+			},
+		},
+		{
+			id: "acme-decisions-text",
+			name: "Acme Decisions Text",
+			supported_endpoints: ["/v1/systemone"],
+			capabilities: { type: "decisions", supports: { vision: false } },
+		},
+	).fetchDynamicModels?.();
+
+	const byId = new Map(specs?.map(spec => [spec.id, buildModel(spec)]));
+	const vision = byId.get("acme-decisions-vision");
+	expect(vision?.input).toEqual(["text", "image"]);
+	// $1.00 per 1M input tokens at list price, billed at half until the promo ends.
+	expect(vision?.cost.input).toBe(0.5);
+	expect(byId.get("acme-decisions-text")?.input).toEqual(["text"]);
+});
+
 it("keeps reviewed KDL routes, Claude 4.5 thinking modes, and bundled reasoning flags over live endpoint/support omissions", async () => {
 	const specs = await host(
 		{
