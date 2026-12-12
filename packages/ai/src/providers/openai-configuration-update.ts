@@ -160,24 +160,30 @@ function syncOpenAIEffortControlState(state: OpenAIEffortControlState<string>, i
  * baseline exists, where the change rides an update and keeps the cached
  * prefix; a request that sets the baseline runs at `requested`. Returns the
  * effort to send at the request level (the baseline).
+ *
+ * `retainSentTransitions` is for a caller that keeps the state for one
+ * compaction epoch and persists it (an append-only model's prefix record):
+ * the history is not checked against the anchors, and a transition already
+ * at the request's position stays as it was sent.
  */
 export function planStableOpenAIEffort<TItem extends AnchorableItem, TEffort extends string>(
 	state: OpenAIEffortControlState<TEffort>,
 	input: Array<TItem | ConfigurationUpdateItem>,
 	requested: TEffort,
 	minimized?: TEffort,
+	retainSentTransitions = false,
 ): TEffort {
-	syncOpenAIEffortControlState(state, input);
+	if (!retainSentTransitions) syncOpenAIEffortControlState(state, input);
 	if (state.baseEffort === undefined) {
 		state.baseEffort = requested;
 		state.currentEffort = requested;
 		return requested;
 	}
 	const effort = minimized ?? requested;
-	if (state.currentEffort !== effort) {
-		const last = input[input.length - 1];
-		const index = last && "role" in last && last.role === "user" ? input.length - 1 : input.length;
-		const existing = state.transitions.find(transition => transition.index === index);
+	const last = input[input.length - 1];
+	const index = last && "role" in last && last.role === "user" ? input.length - 1 : input.length;
+	const existing = state.transitions.find(transition => transition.index === index);
+	if (state.currentEffort !== effort && !(retainSentTransitions && existing)) {
 		if (existing) {
 			existing.effort = effort;
 		} else {

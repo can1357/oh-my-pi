@@ -82,6 +82,7 @@ const OPTION_TIERS = {
 	cwd: "server",
 	providerOptions: "server",
 	providerSessionState: "server",
+	openAIResponsesPrefix: "server",
 	thinkingCapabilityDbPath: "server",
 	providerRetryWait: "server",
 	onDiscardedAttempt: "server",

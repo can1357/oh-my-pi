@@ -509,6 +509,7 @@ export class Agent {
 	#beforeModelCall?: AgentBeforeModelCall;
 	#additionalBeforeModelCalls = new Set<AgentBeforeModelCall>();
 	#asideMessageProvider?: (boundary: AsideBoundary) => AsideMessage[] | Promise<AsideMessage[]>;
+	#queuedRunPrelude?: () => AgentMessage[];
 	#telemetry?: AgentLoopConfig["telemetry"];
 	#appendOnlyContext?: AppendOnlyContextManager;
 	#beforeQueuedMessageDequeueHooks = new Set<(signal?: AbortSignal) => Promise<void> | void>();
@@ -1327,6 +1328,20 @@ export class Agent {
 		this.#asideMessageProvider = fn;
 	}
 
+	/**
+	 * Provide the messages put ahead of queued input, both when a continuation starts a run with it and when a run
+	 * delivers it at a stop boundary: what the host must tell the model before that input. Read after the queued batch
+	 * is prepared, so it reflects the prompt its turn runs with.
+	 */
+	setQueuedRunPrelude(fn: (() => AgentMessage[]) | undefined): void {
+		this.#queuedRunPrelude = fn;
+	}
+
+	#withQueuedRunPrelude(queued: AgentMessage[]): AgentMessage[] {
+		const prelude = this.#queuedRunPrelude?.();
+		return prelude?.length ? [...prelude, ...queued] : queued;
+	}
+
 	emitExternalEvent(event: AgentEvent) {
 		switch (event.type) {
 			case "message_start":
@@ -1904,14 +1919,19 @@ export class Agent {
 				const queuedSteering = await this.#dequeueAfterHooks("steering", dequeueSignal);
 				if (this.#abortController !== continuationAbortController) return;
 				if (queuedSteering.length > 0) {
-					await this.#runLoop(queuedSteering, { skipInitialSteeringPoll: true }, signal, true);
+					await this.#runLoop(
+						this.#withQueuedRunPrelude(queuedSteering),
+						{ skipInitialSteeringPoll: true },
+						signal,
+						true,
+					);
 					return;
 				}
 
 				const queuedFollowUp = await this.#dequeueAfterHooks("followUp", dequeueSignal);
 				if (this.#abortController !== continuationAbortController) return;
 				if (queuedFollowUp.length > 0) {
-					await this.#runLoop(queuedFollowUp, undefined, signal, true);
+					await this.#runLoop(this.#withQueuedRunPrelude(queuedFollowUp), undefined, signal, true);
 					return;
 				}
 
@@ -2222,6 +2242,7 @@ export class Agent {
 			hasQueuedAsides: this.hasQueuedAsides,
 			getFollowUpMessages: signal => this.#dequeueAfterHooks("followUp", signal ?? loopSignal),
 			getAsideMessages: async boundary => (await this.#asideMessageProvider?.(boundary)) ?? [],
+			getQueuedRunPrelude: () => this.#queuedRunPrelude?.() ?? [],
 			onBeforeYield: () => this.#onBeforeYield?.(),
 			onDetachedToolUpdate: event => this.emitExternalEvent(event),
 			telemetry: this.#telemetry,

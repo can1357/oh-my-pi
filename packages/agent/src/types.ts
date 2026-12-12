@@ -509,6 +509,12 @@ export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOp
 	 */
 	getAsideMessages?: (boundary: AsideBoundary) => Promise<AsideMessage[]>;
 	/**
+	 * Returns the messages to put ahead of queued input (steering or follow-up messages) the loop delivers at a
+	 * stop boundary: what the host must tell the model before that input. Called once the batch is prepared, so it
+	 * reflects the prompt the batch's turn runs with.
+	 */
+	getQueuedRunPrelude?: () => AgentMessage[];
+	/**
 	 * Hook fired right before the loop would exit.
 	 *
 	 * Called when the agent has no more tool calls and no steering messages,
