@@ -19,7 +19,11 @@ if (fixtureBase) {
 		} catch {
 			throw new Error(`Kilo E2E preload blocked non-absolute fetch URL: ${raw}`);
 		}
-		if (url.origin === "https://uts.kiloapps.io" || url.origin === "https://ai-gateway.kilo.ai") {
+		if (
+			url.origin === "https://uts.kiloapps.io" ||
+			url.origin === "https://ai-gateway.kilo.ai" ||
+			url.origin === "https://api.kilo.ai"
+		) {
 			return `${fixtureBase}${url.pathname}${url.search}`;
 		}
 		if (url.hostname === "127.0.0.1" || url.hostname === "localhost" || url.hostname === "::1") {
