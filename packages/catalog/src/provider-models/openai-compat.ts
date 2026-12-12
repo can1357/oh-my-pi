@@ -4536,7 +4536,9 @@ function isCopilotSelectableModel(entry: OpenAICompatibleModelRecord): boolean {
  * A Copilot decision model (`capabilities.type: "decisions"`, hidden from Copilot's pickers) as a
  * judge on the judgment route its `supported_endpoints` names: `/v1/decisions` speaks OpenAI
  * Decisions (`gpt-6-luna-decisions`), `/v1/systemone` System One (`microsoft-decision-1-1`). Both
- * take the Copilot API identity headers and the account's GitHub token as bearer.
+ * take the Copilot API identity headers and the account's GitHub token as bearer. The row keeps the
+ * bare Copilot root, as chat rows do; the native judge resolves each credential's endpoint and the
+ * `/v1` OpenAI Decisions prefix per request.
  */
 function mapCopilotDecisionModel(
 	entry: OpenAICompatibleModelRecord,
@@ -4558,8 +4560,7 @@ function mapCopilotDecisionModel(
 		...defaults,
 		name: typeof entry.name === "string" && entry.name.trim().length > 0 ? entry.name : defaults.name,
 		api,
-		// The OpenAI Decisions wire appends `/decisions`, System One `/v1/systemone`.
-		baseUrl: api === "openai-decisions" ? `${requestBaseUrl}/v1` : requestBaseUrl,
+		baseUrl: requestBaseUrl,
 		headers: mergeCopilotApiHeaders(),
 		contextWindow: toPositiveNumber(limits.max_context_window_tokens, defaults.contextWindow),
 		cost:

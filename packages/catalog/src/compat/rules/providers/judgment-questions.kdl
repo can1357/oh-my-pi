@@ -71,13 +71,17 @@ on-api "google-decisions" {
 		judgment-questions-max 1000
 	}
 }
-// GitHub Copilot decision models (`gpt-6-luna-decisions` on OpenAI Decisions,
-// `microsoft-decision-1-1` on System One) take up to 32 questions per request
-// (blog.github.com/changelog/2026-12-12-decision-models-in-github-copilot-cli-and-sdk,
-// enforced by the Copilot SDK's `decisions.ask`). The raw Copilot API accepted
-// more on 2026-12-12 (400 and 255); the published contract is kept.
+// GitHub Copilot decision models, posted directly to the Copilot API (not through
+// the Copilot SDK's `decisions.ask`, which caps at 32). Measured on 2026-12-12,
+// twice: `/v1/decisions` (`gpt-6-luna-decisions`) accepts 400 and rejects 401
+// with `array_above_max_length` ("maximum length 400"), so 256 leaves margin;
+// `/v1/systemone` (`microsoft-decision-1-1`) accepts 255 and rejects 256 with
+// `upstream_request_rejected`.
 provider "github-copilot" {
-	on-api "openai-decisions" "typesafe" {
-		judgment-questions-max 32
+	on-api "openai-decisions" {
+		judgment-questions-max 256
+	}
+	on-api "typesafe" {
+		judgment-questions-max 255
 	}
 }

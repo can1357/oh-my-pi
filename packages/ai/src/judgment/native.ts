@@ -35,6 +35,7 @@ import { $env, isRecord, parseImageMetadata, tryParseJson } from "@oh-my-pi/pi-u
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { validateImageInput } from "../images/shared";
+import { resolveGitHubCopilotBaseUrl } from "../providers/github-copilot-headers";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import { redactSensitiveInObject } from "../providers/transform-messages";
 import type { ImageContent, Model, Usage } from "../types";
@@ -594,9 +595,17 @@ export class NativeJudge implements Judge {
 		signal: AbortSignal | undefined,
 		requestHeaders: Readonly<Record<string, string>> | undefined,
 	): Promise<{ payload: unknown; headers: Headers }> {
-		// A Copilot credential is a JSON envelope; its GitHub token is the bearer.
-		const token = this.provider === "github-copilot" ? parseGitHubCopilotApiKey(key).accessToken : key;
-		const target = this.#wire.target(this.baseUrl, this.model, token);
+		let baseUrl = this.baseUrl;
+		let token = key;
+		if (this.provider === "github-copilot") {
+			// A Copilot credential is a JSON envelope: its GitHub token is the bearer, and its plan or
+			// enterprise endpoint is the host, so a rotated credential reaches its own account. Copilot
+			// serves OpenAI Decisions under `/v1`, the route `supported_endpoints` names.
+			token = parseGitHubCopilotApiKey(key).accessToken;
+			const root = resolveGitHubCopilotBaseUrl(this.baseUrl, key) ?? this.baseUrl;
+			baseUrl = this.api === "openai-decisions" ? `${root}/v1` : root;
+		}
+		const target = this.#wire.target(baseUrl, this.model, token);
 		const headers: Record<string, string> = {
 			...this.#headers,
 			...requestHeaders,
@@ -656,6 +665,8 @@ export function createNativeJudge(model: Model, connection: NativeJudgeConnectio
 	}
 	return new NativeJudge({
 		...connection,
+		// Callers without resolved headers (the auth gateway) still send the model's own headers.
+		headers: connection.headers ?? model.headers,
 		api: model.api,
 		provider: model.provider,
 		model: model.requestModelId ?? model.id,

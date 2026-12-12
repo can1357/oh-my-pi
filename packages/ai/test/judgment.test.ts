@@ -1013,7 +1013,7 @@ describe("NativeJudge GitHub Copilot decision models", () => {
 		expect(result.answers.urgent).toEqual({ type: "noul", noul: 0.9 });
 	});
 
-	it("sends the envelope's GitHub token to the OpenAI Decisions route", async () => {
+	it("adds Copilot's `/v1` route prefix to OpenAI Decisions and sends the model's headers", async () => {
 		const { sent, fetch } = recorder(() =>
 			Response.json({ model: "gpt-6-luna", answers: [{ type: "predicate", name: "urgent", probability: 0.8 }] }),
 		);
@@ -1021,14 +1021,39 @@ describe("NativeJudge GitHub Copilot decision models", () => {
 			"gpt-6-luna-decisions",
 			"openai-decisions",
 			"github-copilot",
-			"https://api.individual.githubcopilot.com/v1",
+			"https://api.individual.githubcopilot.com",
+			{ headers: { "Copilot-Integration-Id": "copilot-developer-cli" } },
 		);
 
+		// No caller headers, as on the auth gateway's judgment routes.
 		const result = await createNativeJudge(copilotLuna, { apiKey: copilotKey, fetch }).judge(request);
 
 		expect(sent[0].url).toBe("https://api.individual.githubcopilot.com/v1/decisions");
 		expect(sent[0].headers.get("authorization")).toBe("Bearer gho_copilot");
+		expect(sent[0].headers.get("copilot-integration-id")).toBe("copilot-developer-cli");
 		expect(result.answers.urgent).toEqual({ type: "noul", noul: 0.8 });
+	});
+
+	it("sends each attempt to the endpoint of the credential it carries", async () => {
+		const { sent, fetch } = recorder(() =>
+			Response.json({ model: "microsoft-decision-1.1", answers: { urgent: { type: "noul", noul: 0.9 } } }),
+		);
+		// Discovered under an individual-plan account, then served by a business-plan credential.
+		const microsoft = model(
+			"microsoft-decision-1-1",
+			"typesafe",
+			"github-copilot",
+			"https://api.individual.githubcopilot.com",
+		);
+		const businessKey = JSON.stringify({
+			token: "gho_business",
+			apiEndpoint: "https://api.business.githubcopilot.com",
+		});
+
+		await createNativeJudge(microsoft, { apiKey: businessKey, fetch }).judge(request);
+
+		expect(sent[0].url).toBe("https://api.business.githubcopilot.com/v1/systemone");
+		expect(sent[0].headers.get("authorization")).toBe("Bearer gho_business");
 	});
 });
 

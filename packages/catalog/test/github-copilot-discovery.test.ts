@@ -190,15 +190,18 @@ it("discovers Copilot decision models as judges on the judgment route their supp
 	const specs = await host(
 		decisions("gpt-6-luna-decisions", "/v1/decisions"),
 		decisions("microsoft-decision-1-1", "/v1/systemone"),
+		{ ...decisions("acme-decisions-disabled", "/v1/decisions"), policy: { state: "disabled" } },
 		decisions("acme-decisions-next", "/v1/unknown"),
 		{ id: "text-embedding-3-small", capabilities: { type: "embeddings" } },
 	).fetchDynamicModels?.();
 
 	const byId = new Map(specs?.map(spec => [spec.id, buildModel(spec)]));
 	const luna = byId.get("gpt-6-luna-decisions");
+	// Rows keep the bare Copilot root like chat rows, so a provider `baseUrl` override applies
+	// unchanged; the judge adds the route prefix per request.
 	expect(luna).toMatchObject({
 		api: "openai-decisions",
-		baseUrl: "https://api.githubcopilot.com/v1",
+		baseUrl: "https://api.githubcopilot.com",
 		kind: "judge",
 		supportsTools: false,
 		contextWindow: 1_000_000,
@@ -206,7 +209,9 @@ it("discovers Copilot decision models as judges on the judgment route their supp
 	expect(luna?.headers?.["Copilot-Integration-Id"]).toBe("copilot-developer-cli");
 	const microsoft = byId.get("microsoft-decision-1-1");
 	expect(microsoft).toMatchObject({ api: "typesafe", baseUrl: "https://api.githubcopilot.com", kind: "judge" });
-	expect(microsoft && resolveJudgmentQuestionsMax(microsoft)).toBe(32);
+	expect(luna && resolveJudgmentQuestionsMax(luna)).toBe(256);
+	expect(microsoft && resolveJudgmentQuestionsMax(microsoft)).toBe(255);
+	expect(byId.has("acme-decisions-disabled")).toBe(false);
 	expect(byId.has("acme-decisions-next")).toBe(false);
 	expect(byId.has("text-embedding-3-small")).toBe(false);
 });
