@@ -21,6 +21,7 @@ import type {
 	ExtensionFormDismissal,
 	ExtensionUIDialogOptions,
 } from "../extensibility/extensions/types";
+import { linkUserSteeringSignal } from "../tools/ask-host";
 import type { HtmlFormData, HtmlFormValue } from "../tools/html-form/data";
 import type { MCPElicitFieldSchema, MCPElicitRequest, MCPElicitResult, MCPElicitValue } from "./protocol";
 import type { MCPElicitHandler } from "./types";
@@ -71,21 +72,14 @@ async function elicitFromUser(
 ): Promise<MCPElicitResult> {
 	signal?.throwIfAborted();
 	const schema = fromJsonSchema(request.requestedSchema, { formats: FORMATS });
-	// Only the user's own message closes the form; other steering (peer messages, finished jobs) is not an answer.
-	const dismissed = new AbortController();
-	const onSteer = () => {
-		if (steering?.reason === "user") dismissed.abort();
-	};
-	if (steering?.aborted) onSteer();
-	else steering?.addEventListener("abort", onSteer, { once: true });
-	const dialogSignal = signal ? AbortSignal.any([signal, dismissed.signal]) : dismissed.signal;
+	const linked = linkUserSteeringSignal(signal, steering);
 	try {
 		// The form as the user last submitted it, and what was wrong with it: a reopened form shows both.
 		let draft: HtmlFormData | undefined;
 		let problem: string | undefined;
 		for (;;) {
 			const html = elicitationFormHtml(serverName, request, draft, problem);
-			const answer = await untilAborted(dialogSignal, () => ask(html, { signal: dialogSignal }));
+			const answer = await untilAborted(linked.signal, () => ask(html, { signal: linked.signal }));
 			if (answer === "decline") return { action: "decline" };
 			// Closed without a choice, or timed out with nobody answering: no answer.
 			if (answer === undefined || answer === "cancel" || answer.timedOut) return { action: "cancel" };
@@ -104,10 +98,10 @@ async function elicitFromUser(
 		}
 	} catch (error) {
 		if (signal?.aborted) throw error;
-		if (dismissed.signal.aborted) return { action: "cancel" };
+		if (linked.userSteered()) return { action: "cancel" };
 		throw error;
 	} finally {
-		steering?.removeEventListener("abort", onSteer);
+		linked.dispose();
 	}
 }
 

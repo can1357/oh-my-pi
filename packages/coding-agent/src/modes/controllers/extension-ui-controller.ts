@@ -80,6 +80,7 @@ import {
 	type HtmlFormAction,
 	HtmlFormDialog,
 	HtmlFormModel,
+	sanitizeAskTitle,
 	SwipeDeckDialog,
 	SwipeDeckModel,
 } from "../../ui/forms/html-form";
@@ -202,6 +203,7 @@ export class ExtensionUiController {
 	// One dialog at a time in the composer's place; see `#presentDialog`.
 	#dialogActive = false;
 	#dialogQueue: Array<() => void> = [];
+	readonly #dialogQueueCount = signal(0);
 	readonly #ask = signal<MountedAsk | undefined>(undefined);
 	/**
 	 * The steering messages that last denied an approval. Steering waits for the tool batch to
@@ -938,6 +940,38 @@ export class ExtensionUiController {
 		};
 	}
 
+	#askDialogChrome(
+		dialogOptions: ExtensionUIDialogOptions | undefined,
+		baseBlockedMsg: string | undefined,
+	): {
+		title: string | undefined;
+		queued: () => number;
+		blockedPrompt: { readonly kind: DialogKind; readonly msg?: string };
+		onAbandonFor: <T extends HtmlFormResult>(
+			form: HtmlForm,
+			signal: AbortSignal | undefined,
+			readResult: () => T,
+		) => () => void;
+	} {
+		const title = sanitizeAskTitle(dialogOptions?.title);
+		const blockedPrompt: { readonly kind: DialogKind; readonly msg?: string } = {
+			kind: "question",
+			msg: baseBlockedMsg,
+		};
+		return {
+			title,
+			queued: () => this.#dialogQueueCount(),
+			blockedPrompt,
+			onAbandonFor: (form, signal, readResult) => () => {
+				// Closed by its signal (a message sent instead, the turn aborted): what was answered goes along.
+				if (signal?.aborted) {
+					const given = givenFormAnswers(form, readResult());
+					if (given) dialogOptions?.onAbandon?.(given);
+				}
+			},
+		};
+	}
+
 	#showLocalFormDialog(
 		form: HtmlForm,
 		signal: AbortSignal | undefined,
@@ -945,89 +979,89 @@ export class ExtensionUiController {
 		declinable: boolean,
 	): Promise<ExtensionFormDialogResult | ExtensionFormDismissal | undefined> {
 		const first = form.fields.find(field => field.name);
-		const prompt = {
-			kind: "question",
-			msg: first && fieldQuestions(form).get(first),
-		} as const;
-		return this.#presentDialog<ExtensionFormDialogResult | ExtensionFormDismissal>(prompt, signal, settle => {
-			const model = new HtmlFormModel(
-				form,
-				{
-					onSubmit: result => settle(result),
-					onCancel: () => settle(undefined),
-					onAction: id => settle(id === "decline" ? "decline" : undefined),
-					onTimeout: result => {
-						dialogOptions.onTimeout?.();
-						settle({ ...result, timedOut: true });
+		const chrome = this.#askDialogChrome(dialogOptions, first && fieldQuestions(form).get(first));
+		return this.#presentDialog<ExtensionFormDialogResult | ExtensionFormDismissal>(
+			chrome.blockedPrompt,
+			signal,
+			settle => {
+				const model = new HtmlFormModel(
+					form,
+					{
+						onSubmit: result => settle(result),
+						onCancel: () => settle(undefined),
+						onAction: id => settle(id === "decline" ? "decline" : undefined),
+						onTimeout: result => {
+							dialogOptions.onTimeout?.();
+							settle({ ...result, timedOut: true });
+						},
+						claimKeys: () => this.focusAsk(),
+						releaseKeys: () => this.#focusComposer(),
+						// Clipboard text lands in the focused box through the dialog's paste; images are refused there.
+						onPasteClipboard: () => this.ctx.handleImagePaste(),
+						...(dialogOptions.acceptImages
+							? {
+									onPasteImage: () => void this.ctx.handleImagePaste(),
+									onPasteImagePath: (path: string) => void this.ctx.handleImagePathPaste(path),
+								}
+							: {}),
 					},
-					claimKeys: () => this.focusAsk(),
-					releaseKeys: () => this.#focusComposer(),
-					// Clipboard text lands in the focused box through the dialog's paste; images are refused there.
-					onPasteClipboard: () => this.ctx.handleImagePaste(),
-					...(dialogOptions.acceptImages
-						? {
-								onPasteImage: () => void this.ctx.handleImagePaste(),
-								onPasteImagePath: (path: string) => void this.ctx.handleImagePathPaste(path),
-							}
-						: {}),
-				},
-				{
-					focused: false,
-					vim: this.ctx.dialogVim(),
-					native: () => this.ctx.shell.native(),
-					actions: declinable ? DECLINE_ACTIONS : undefined,
-				},
-			);
-			const media = formMedia(form, this.ctx.sessionManager.getCwd());
-			const timeout = dialogOptions.timeout;
-			const unmount = this.#mountAsk(
-				() =>
-					HtmlFormDialog({
-						model,
-						media,
-						now: askClock(timeout),
-						timeout,
-						terminalRows: () => this.ctx.shell.size().rows,
-						skipNotice: () => this.#skipNotice(),
-						// The composer's caret mode (`showHardwareCursor`), live as the setting changes.
-						terminalCursor: () => this.ctx.composer.caret() === "terminal",
-					}),
-				() => settle(undefined),
-				focused => model.focused.set(focused),
-				() => htmlFormKeyHints(model),
-			);
-			// Option notes and free-text answers (a text field, a choice's Other) take pasted images while open.
-			const askNode = this.#ask.peek()?.node;
-			const stopImagePaste =
-				dialogOptions.acceptImages && askNode
-					? createRoot(dispose => {
-							const target: NonNullable<InteractiveModeContext["promptPasteTarget"]> = {
-								node: askNode,
-								attachImage: (image, dims) => void model.attachImage(image, dims),
-								setText: text => void model.setBoxText(text),
-								insertText: text => model.insertText(text),
-							};
-							const takesImages = computed(() => model.imagesTaken());
-							effect(() => {
-								if (takesImages()) this.ctx.promptPasteTarget = target;
-								else this.#releasePromptPasteTarget(askNode);
-							});
-							return () => {
-								dispose();
-								this.#releasePromptPasteTarget(askNode);
-							};
-						})
-					: undefined;
-			return () => {
-				stopImagePaste?.();
-				// Closed by its signal (a message sent instead, the turn aborted): what was answered goes along.
-				if (signal?.aborted) {
-					const given = givenFormAnswers(form, model.result());
-					if (given) dialogOptions.onAbandon?.(given);
-				}
-				unmount();
-			};
-		});
+					{
+						focused: false,
+						vim: this.ctx.dialogVim(),
+						native: () => this.ctx.shell.native(),
+						actions: declinable ? DECLINE_ACTIONS : undefined,
+					},
+				);
+				const media = formMedia(form, this.ctx.sessionManager.getCwd());
+				const timeout = dialogOptions.timeout;
+				const unmount = this.#mountAsk(
+					() =>
+						HtmlFormDialog({
+							model,
+							title: chrome.title,
+							queued: chrome.queued,
+							media,
+							now: askClock(timeout),
+							timeout,
+							terminalRows: () => this.ctx.shell.size().rows,
+							skipNotice: () => this.#skipNotice(),
+							// The composer's caret mode (`showHardwareCursor`), live as the setting changes.
+							terminalCursor: () => this.ctx.composer.caret() === "terminal",
+						}),
+					() => settle(undefined),
+					focused => model.focused.set(focused),
+					() => htmlFormKeyHints(model),
+				);
+				// Option notes and free-text answers (a text field, a choice's Other) take pasted images while open.
+				const askNode = this.#ask.peek()?.node;
+				const stopImagePaste =
+					dialogOptions.acceptImages && askNode
+						? createRoot(dispose => {
+								const target: NonNullable<InteractiveModeContext["promptPasteTarget"]> = {
+									node: askNode,
+									attachImage: (image, dims) => void model.attachImage(image, dims),
+									setText: text => void model.setBoxText(text),
+									insertText: text => model.insertText(text),
+								};
+								const takesImages = computed(() => model.imagesTaken());
+								effect(() => {
+									if (takesImages()) this.ctx.promptPasteTarget = target;
+									else this.#releasePromptPasteTarget(askNode);
+								});
+								return () => {
+									dispose();
+									this.#releasePromptPasteTarget(askNode);
+								};
+							})
+						: undefined;
+				const reportAbandon = chrome.onAbandonFor(form, signal, () => model.result());
+				return () => {
+					stopImagePaste?.();
+					reportAbandon();
+					unmount();
+				};
+			},
+		);
 	}
 
 	/** A `<booldeck>` deck in the composer's place ({@link SwipeDeckDialog}). */
@@ -1036,11 +1070,8 @@ export class ExtensionUiController {
 		signal: AbortSignal | undefined,
 		dialogOptions: ExtensionUIDialogOptions = {},
 	): Promise<ExtensionFormDialogResult | undefined> {
-		const prompt = {
-			kind: "question",
-			msg: cardQuestion(form.cards[0]!),
-		} as const;
-		return this.#presentDialog<ExtensionFormDialogResult>(prompt, signal, settle => {
+		const chrome = this.#askDialogChrome(dialogOptions, cardQuestion(form.cards[0]!));
+		return this.#presentDialog<ExtensionFormDialogResult>(chrome.blockedPrompt, signal, settle => {
 			const model = new SwipeDeckModel(
 				form,
 				{
@@ -1061,6 +1092,8 @@ export class ExtensionUiController {
 				() =>
 					SwipeDeckDialog({
 						model,
+						title: chrome.title,
+						queued: chrome.queued,
 						media,
 						now: askClock(timeout),
 						timeout,
@@ -1071,12 +1104,9 @@ export class ExtensionUiController {
 				focused => model.focused.set(focused),
 				() => swipeDeckKeyHints(model),
 			);
+			const reportAbandon = chrome.onAbandonFor(form, signal, () => model.result());
 			return () => {
-				// Closed by its signal (a message sent instead, the turn aborted): the cards swiped so far go along.
-				if (signal?.aborted) {
-					const given = givenFormAnswers(form, model.result());
-					if (given) dialogOptions.onAbandon?.(given);
-				}
+				reportAbandon();
 				unmount();
 			};
 		});
@@ -1909,10 +1939,22 @@ export class ExtensionUiController {
 		const { promise, resolve, reject } = Promise.withResolvers<T | undefined>();
 		let settled = false;
 		let started = false;
+		let mounting = false;
+		let settledDuringMount = false;
+		let inQueue = false;
 		let hide: (() => void) | undefined;
 		let release: (() => void) | undefined;
 
-		const onAbort = (): void => settle(undefined);
+		const dequeue = (): void => {
+			if (!inQueue) return;
+			inQueue = false;
+			this.#dialogQueueCount.set(Math.max(0, this.#dialogQueueCount.peek() - 1));
+		};
+
+		const onAbort = (): void => {
+			dequeue();
+			settle(undefined);
+		};
 		// Present the next dialog before releasing this one, so no `working`/`done` report slips out between.
 		const handOff = (): void => {
 			this.#dialogActive = false;
@@ -1923,6 +1965,11 @@ export class ExtensionUiController {
 			if (settled) return;
 			settled = true;
 			signal?.removeEventListener("abort", onAbort);
+			if (mounting) {
+				settledDuringMount = true;
+				resolve(value);
+				return;
+			}
 			if (started) {
 				hide?.();
 				handOff();
@@ -1931,6 +1978,7 @@ export class ExtensionUiController {
 		};
 
 		const startPresentation = (): void => {
+			dequeue();
 			// Aborted before its turn arrived: never present, hand off the place.
 			if (settled) return this.#advanceDialogQueue();
 			started = true;
@@ -1938,13 +1986,21 @@ export class ExtensionUiController {
 			// Held before `present` so a synchronous settle still releases it.
 			const { kind, msg } = prompt;
 			if (kind !== "user") release = holdBlockedStatus({ state: "blocked", kind, msg });
+			mounting = true;
 			try {
 				hide = present(settle);
 			} catch (error) {
+				mounting = false;
 				settled = true;
 				signal?.removeEventListener("abort", onAbort);
 				handOff();
 				reject(error);
+				return;
+			}
+			mounting = false;
+			if (settledDuringMount) {
+				hide?.();
+				handOff();
 			}
 		};
 
@@ -1953,11 +2009,15 @@ export class ExtensionUiController {
 			return promise;
 		}
 		signal?.addEventListener("abort", onAbort, { once: true });
-		if (this.#dialogActive) this.#dialogQueue.push(startPresentation);
-		else startPresentation();
+		if (this.#dialogActive) {
+			inQueue = true;
+			this.#dialogQueueCount.set(this.#dialogQueueCount.peek() + 1);
+			this.#dialogQueue.push(startPresentation);
+		} else {
+			startPresentation();
+		}
 		return promise;
 	}
-
 	#advanceDialogQueue(): void {
 		this.#dialogQueue.shift()?.();
 	}

@@ -1271,6 +1271,9 @@ export class InputController {
 			this.ctx.composer.setText("");
 			this.ctx.isBtwMode = false;
 			this.ctx.updateEditorBorderColor();
+		} else if (!this.ctx.session.isStreaming && this.ctx.cancelAsk()) {
+			// No turn whose interrupt would cancel it (an extension command's, `agent_end` handler's, or async/subagent ask).
+			this.ctx.lastEscapeTime = 0;
 		} else if (awaitingAsyncWork) {
 			// End the wait: the run ends now. The jobs keep running; their results
 			// land in context for the next prompt instead of starting a turn.
@@ -1279,9 +1282,6 @@ export class InputController {
 			this.#confirmTurnStop(confirmed, () => {
 				if (this.ctx.session.isStreaming) this.#abortStreamingTurn();
 			});
-		} else if (this.ctx.cancelAsk()) {
-			// No turn whose interrupt would cancel it (an extension command's or `agent_end` handler's ask).
-			this.ctx.lastEscapeTime = 0;
 		} else if (this.ctx.composer.text().trim()) {
 			// Esc must not destroy an in-progress draft.
 			this.ctx.lastEscapeTime = 0;

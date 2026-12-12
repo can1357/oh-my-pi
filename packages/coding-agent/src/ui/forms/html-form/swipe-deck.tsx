@@ -19,12 +19,17 @@ import "../../styles/forms";
 import type { SwipeDeckLook } from "../../styles/forms/swipe-deck";
 import { keyTitle } from "../../styles/panels/common";
 import { idleCountdown } from "./countdown";
+import { formatAskHeaderMeta, sanitizeAskTitle } from "./header";
 import { Block, tspSpans } from "./html-form";
 import { type MediaState, pictureRowLimit } from "./media";
 import { GO_ACT, type SwipeDeckModel, type Verdict } from "./swipe-model";
 
 export interface SwipeDeckProps {
 	readonly model: SwipeDeckModel;
+	/** A title replacing "Ask" on the header. */
+	readonly title?: string;
+	/** Reactive count of additional queued dialogs waiting behind this one. */
+	readonly queued?: () => number;
 	/** Rows of the terminal (pictures shrink on short ones). */
 	readonly terminalRows?: () => number;
 	/** What became of each picture (by `c<section>.<block>` and `k<card>.<block>` key). */
@@ -334,9 +339,12 @@ export function SwipeDeckDialog(props: SwipeDeckProps): JSXNode {
 	const model = props.model;
 	const { remaining, restart } = idleCountdown(props.timeout, props.now ?? Date.now, () => model.timeout());
 	const pictureRows = (): number => pictureRowLimit(props.terminalRows?.() ?? 40);
+	const title = sanitizeAskTitle(props.title);
 	const look = (): SwipeDeckLook => ({
 		look: "omp.swipe-deck",
 		model,
+		...(title ? { title } : {}),
+		queued: props.queued?.() ?? 0,
 		terminalRows: props.terminalRows?.() ?? 40,
 		media: props.media?.(),
 		skipNotice: props.skipNotice?.(),
@@ -359,8 +367,11 @@ export function SwipeDeckDialog(props: SwipeDeckProps): JSXNode {
 			}}
 		>
 			<row key="head" role="omp.ask.card.head" align="baseline" gap="sm" justify="between">
-				<text role="omp.ask.card.tag" spans={[{ s: "accent", t: "ask" }]} />
-				{() => <text role="omp.ask.card.progress" spans={[{ s: "muted", t: model.progress() }]} />}
+				<text role="omp.ask.card.tag" spans={[{ s: "accent", t: title ?? "ask" }]} />
+				{() => {
+					const right = formatAskHeaderMeta(model.progress(), props.queued?.() ?? 0);
+					return <text role="omp.ask.card.progress" spans={[{ s: "muted", t: right }]} />;
+				}}
 			</row>
 			<col key="body" role="omp.ask.card.body" gap="lg" mark={() => (props.skipNotice?.() ? "drop" : undefined)}>
 				{() => {

@@ -14,6 +14,7 @@ import type {
 } from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { AskTool, recoverAskHtml } from "@oh-my-pi/pi-coding-agent/tools/ask";
+import { createUiAskDialogHost, linkUserSteeringSignal } from "@oh-my-pi/pi-coding-agent/tools/ask-host";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
 import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
 import { tagImageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
@@ -819,5 +820,79 @@ describe("AskTool booldeck deck", () => {
 		expect(body).toContain("other controls (why)");
 		expect(body).toContain("Cards without a `name`: No name here.");
 		expect(body).not.toContain("sharing a name");
+	});
+});
+
+describe("linkUserSteeringSignal", () => {
+	it("aborts only on reason === 'user' and stops listening after dispose", () => {
+		const caller = new AbortController();
+		const steering = new AbortController();
+		const linked = linkUserSteeringSignal(caller.signal, steering.signal);
+		expect(linked.signal.aborted).toBe(false);
+		expect(linked.userSteered()).toBe(false);
+
+		linked.dispose();
+		steering.abort("user");
+		expect(linked.signal.aborted).toBe(false);
+		expect(linked.userSteered()).toBe(false);
+
+		caller.abort();
+		expect(linked.signal.aborted).toBe(true);
+		expect(linked.userSteered()).toBe(false);
+		// Non-user abort reasons do not trigger userSteered or abort the combined signal.
+		const nonUserSteering = new AbortController();
+		const nonUserLinked = linkUserSteeringSignal(undefined, nonUserSteering.signal);
+		nonUserSteering.abort("irc");
+		expect(nonUserLinked.userSteered()).toBe(false);
+		expect(nonUserLinked.signal.aborted).toBe(false);
+		nonUserLinked.dispose();
+
+		// User abort reason triggers both userSteered and combined signal abort.
+		const userSteering = new AbortController();
+		const userLinked = linkUserSteeringSignal(undefined, userSteering.signal);
+		userSteering.abort("user");
+		expect(userLinked.userSteered()).toBe(true);
+		expect(userLinked.signal.aborted).toBe(true);
+		userLinked.dispose();
+	});
+});
+
+describe("AskTool fallback title and interruption", () => {
+	it("normalizes fallback titles and forwards partial answers via onAbandon on mid-form abort", async () => {
+		const seenTitles: string[] = [];
+		const steering = new AbortController();
+		let abandoned: ExtensionFormDialogResult | undefined;
+		const select = vi.fn<Select>(async promptText => {
+			seenTitles.push(promptText);
+			return "PostgreSQL";
+		});
+		const input = vi.fn<Input>(async promptText => {
+			seenTitles.push(promptText);
+			steering.abort("user");
+			return undefined;
+		});
+		const html =
+			'<form><fieldset><legend>DB</legend><label><input type="radio" name="db" value="PostgreSQL"> PostgreSQL</label></fieldset><label>Notes <input name="notes"></label></form>';
+		const host = createUiAskDialogHost(
+			() => createContext({ select, input }).ui,
+			Settings.isolated({ "ask.notify": "off" }),
+		);
+		const linked = linkUserSteeringSignal(undefined, steering.signal);
+		try {
+			await expect(
+				host.presentForm(html, {
+					signal: linked.signal,
+					title: "  Deploy\n\tTarget  ",
+					onAbandon: partial => {
+						abandoned = partial;
+					},
+				}),
+			).rejects.toThrow();
+		} finally {
+			linked.dispose();
+		}
+		expect(seenTitles[0]).toStartWith("Deploy Target\n\n");
+		expect(seenTitles[1]).toStartWith("Deploy Target\n\n");
+		expect(abandoned).toEqual({ data: { db: "PostgreSQL" } });
 	});
 });

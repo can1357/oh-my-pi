@@ -2102,6 +2102,7 @@ export class SelectorController {
 		const toolSession: ToolSession = {
 			cwd: this.ctx.sessionManager.getCwd(),
 			hasUI: true,
+			tuiTranscript: true,
 			settings: this.ctx.settings,
 			getSessionFile: () => this.ctx.sessionManager.getSessionFile() ?? null,
 			getSessionSpawns: () => null,
