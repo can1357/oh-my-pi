@@ -1,16 +1,14 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import type { JSXNode } from "@oh-my-pi/pi-tui";
-import { formatAtomChip, legacyVisionRanges, richTextFromRanges } from "../../../atoms";
+import { legacyVisionRanges, richTextFromRanges, richTextToMarkdownView } from "../../../atoms";
 import type { BtwHistoryTurn } from "../../../session/btw-history-model";
 import { ImageNode } from "../../transcript/messages/image";
 
 /** Show the composer's attachment labels without exposing the model's tags or opening paths from question text. */
 export function btwQuestionText(turn: Pick<BtwHistoryTurn, "question" | "images">): string {
 	if (!turn.images?.length) return turn.question;
-	const ranges = legacyVisionRanges(turn.question);
-	return richTextFromRanges(turn.question, ranges)
-		.map(part => (typeof part === "string" ? part : part.type === "md" ? part.data : formatAtomChip(part).label))
-		.join("");
+	const ranges = legacyVisionRanges(turn.question, turn.images.length);
+	return richTextToMarkdownView(richTextFromRanges(turn.question, ranges)).text;
 }
 
 /** A question's pictures, in attachment order, above its answer. */

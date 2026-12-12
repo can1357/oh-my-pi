@@ -51,7 +51,9 @@ export function paintSheet(node: UiNode, cx: PaintContext): Block {
 	const term = termOf<BtwSheetTerm>(node);
 	const content: string[] = [""];
 	const children = node.children();
-	for (const [index, child] of children.slice(1, -1).entries()) {
+	// Graphics need whole rows outside the box, as in a regular user message.
+	const strip = children[1] && roleOf(children[1]) === "omp.user.images" ? children[1] : undefined;
+	for (const [index, child] of children.slice(strip ? 2 : 1, -1).entries()) {
 		const rows = cx.paint(child, inner).rows;
 		if (index > 0) content.push("");
 		// An empty text still takes its row.
@@ -63,7 +65,11 @@ export function paintSheet(node: UiNode, cx: PaintContext): Block {
 		content.push(...wrap(footerText(node, footer, theme), inner));
 	}
 	const title = `${(term.title ?? "").replace(/[\r\n]+/g, " ")}${term.copied ? " ✓ Copied" : ""}`;
-	return { rows: boxRows(theme, title, content, width) };
+	const rows = boxRows(theme, title, content, width);
+	if (cx.images && strip) {
+		for (const image of strip.children()) rows.push("", ...cx.paint(image, width).rows);
+	}
+	return { rows };
 }
 
 defineRolePainter("col", "omp.overlay.btw", paintSheet);

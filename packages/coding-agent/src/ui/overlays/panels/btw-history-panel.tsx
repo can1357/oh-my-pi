@@ -151,22 +151,13 @@ function Turn(props: {
 			<text role="omp.btw.pending" spans={[{ s: "dim", t: stream ? "Thinking…" : "No answer text." }]} />
 		);
 	}
-	const question = (
-		<md
-			text={sanitizeDisplayText(btwQuestionText(turn))}
-			role={index === 0 ? "omp.btw.question" : "omp.btw.followup"}
-		/>
-	);
 	return (
 		<col key={`turn-${index}`} role="omp.btw.turn">
-			{props.showImages !== false && turn.images?.length ? (
-				<col gap="sm">
-					{question}
-					<BtwImages images={turn.images} />
-				</col>
-			) : (
-				question
-			)}
+			<md
+				text={sanitizeDisplayText(btwQuestionText(turn))}
+				role={index === 0 ? "omp.btw.question" : "omp.btw.followup"}
+			/>
+			{props.showImages && <BtwImages images={turn.images} />}
 			<text role="omp.btw.meta" spans={meta} truncate="end" lines={1} />
 			{answer && (
 				<col key="answer" role="omp.btw.answer">

@@ -15,6 +15,11 @@ import { Shell, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { replaceTabs } from "@oh-my-pi/pi-coding-agent/utils/text-width";
 import { jsx, type UiNode } from "@oh-my-pi/pi-tui";
+import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
+import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
+import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { KITTY } from "../../ui/transcript/figures/harness";
 import {
 	btwShellMembers,
 	historySheet,
@@ -148,6 +153,11 @@ async function withManager(body: (manager: SessionManager) => Promise<void>): Pr
 }
 
 const screenshot: ImageContent = { type: "image", data: "c2NyZWVuc2hvdA==", mimeType: "image/png" };
+const picture: ImageContent = {
+	...screenshot,
+	data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
+};
+const imageQuestion = 'Explain <IMG id="1" size="1x1" path="/private/paste.png"/> please';
 
 /** Controllers a test created; each is disposed after it. */
 const controllers: BtwController[] = [];
@@ -262,11 +272,7 @@ describe("BtwController", () => {
 		const ctx = makeCtx(fakeSession(answering()));
 		await using ui = await nativeShell(ctx.shell);
 		const controller = track(new BtwController(ctx));
-		const image = {
-			...screenshot,
-			data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
-		};
-		await controller.start('Explain <IMG id="1" size="1x1" path="/private/paste.png"/> please', [image]);
+		await controller.start(imageQuestion, [picture]);
 		await drain();
 		const note = noteIn(ctx.shell);
 		expect(note.text()).toMatch(/Explain .*#1 please/);
@@ -275,6 +281,33 @@ describe("BtwController", () => {
 		note.press("btw-fold");
 		expect(note.text()).toMatch(/Explain .*#1 please/);
 		expect(note.text()).not.toContain("paste.png");
+	});
+
+	it("keeps the image label without a preview when inline images are off", async () => {
+		const ctx = makeCtx(fakeSession(answering()), { "terminal.showImages": false });
+		await using ui = await nativeShell(ctx.shell);
+		const controller = track(new BtwController(ctx));
+		await controller.start(imageQuestion, [picture]);
+		await drain();
+		expect(noteIn(ctx.shell).text()).toMatch(/Explain .*#1 please/);
+		expect(() => ui.node("image")).toThrow("No image");
+	});
+
+	it("draws the picture below the terminal panel only with graphics and keeps history labels compact", async () => {
+		const { ctx, controller } = await ask({ question: `${imageQuestion} [Image #2]`, images: [picture] });
+		const panel = ctx.shell.dock.slot("btw").view() as UiNode;
+		const capabilities = () => KITTY;
+		const images = driverImages(new TerminalImages({ capabilities }), capabilities);
+		const rows = paintNode(staticEnvironment(currentTheme(), { images }), panel, 100).rows;
+		expect(rows.at(-1)).toContain("\x1b_Ga=p");
+		const plain = paintNode(staticEnvironment(currentTheme()), panel, 100).rows;
+		expect(plain.join("\n").match(/#1/g)).toHaveLength(1);
+		const inline = inlineText(ctx.shell);
+		await controller.start("");
+		for (const text of [inline, historySheet(ctx.shell).text(120)]) {
+			expect(text).toContain("[Image #2]");
+			expect(text).not.toContain("paste.png");
+		}
 	});
 
 	it("in Tern answers in a transcript note; a click points the composer at it, Esc points it back without cancelling", async () => {

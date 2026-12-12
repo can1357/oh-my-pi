@@ -677,7 +677,8 @@ export class BtwController {
 		const isActive = (record: BtwHistoryRecord): boolean => record.id === this.#activeRequest?.record.id;
 		const panel = new BtwHistoryModel({
 			records: this.#historyRecords(store),
-			showImages: cfgTerminalShowImages.get(this.ctx.settings),
+			// The terminal history reader scrolls two columns side by side; graphics need whole rows.
+			showImages: this.ctx.shell.native() && cfgTerminalShowImages.get(this.ctx.settings),
 			onClose: () => this.#historyOverlay?.close(),
 			onCopy: record => {
 				const answer = getBtwCopyText(record);
