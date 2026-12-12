@@ -10,6 +10,7 @@
 
 - Google AI Ultra usage now reports one shared monthly allowance per account, with each model's share of usage.
 - `resolveModelServiceTier` degrades an `ultrafast` family selection to `priority` on a model that cannot send Ultrafast but realizes Fast
+- With `cacheRetention: "none"`, side requests now keep their own session route on every provider (Codex, OpenCode, `x-session-id` gateways) instead of routing to the parent conversation ([#22717](https://github.com/can1357/oh-my-pi/pull/22717) by [@TatsukiMeng](https://github.com/TatsukiMeng))
 
 ### Fixed
 
@@ -18,6 +19,7 @@
 - Fixed the OpenAI-compatible Responses gateway ignoring `reasoning.summary` levels and `reasoning.effort: "none"`; requests that only set or hide the summary keep the model's default effort instead of forcing `medium`.
 - Fixed the OpenAI-compatible Responses gateway's `response.completed` output using different item IDs than the streamed `response.output_item.done` events.
 - Fixed OpenRouter side requests (composer predictions, idle recaps) missing the conversation's prompt cache: they now send the parent conversation's `session_id`, so sticky routing reaches the cache-warm provider ([#22582](https://github.com/can1357/oh-my-pi/pull/22582) by [@serverinspector](https://github.com/serverinspector)).
+- Fixed side requests (composer predictions, titles, recaps) to OpenAI and OpenAI-compatible gateways missing the conversation's prompt cache: they now send the parent conversation's `session-id`, so gateways that route by it reach the cache-warm backend ([#22717](https://github.com/can1357/oh-my-pi/pull/22717) by [@TatsukiMeng](https://github.com/TatsukiMeng))
 - Fixed completed streaming text blocks appearing cut off when secrets are configured and the provider pauses before its next event ([#22608](https://github.com/can1357/oh-my-pi/issues/22608)).
 - Fixed `CredentialPool.poll()` returning before credentials another process stored were loaded when a poll was already reloading them; concurrent polls now wait for that reload ([#22632](https://github.com/can1357/oh-my-pi/pull/22632) by [@loup-peluso](https://github.com/loup-peluso)).
 - Fixed encrypted credential stores logging "Stored credentials are sealed under a master key this machine's credential vault does not hold" at startup even when the vault key opens every sealed row; sealed OAuth logins now also get their account identity backfilled ([#22606](https://github.com/can1357/oh-my-pi/pull/22606) by [@loup-peluso](https://github.com/loup-peluso))
