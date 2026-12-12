@@ -96,7 +96,7 @@ See [Context & compaction](/docs/context) and [Memory](/docs/memory).
 | `/secrets add [name]` | Save a secret using hidden input. |
 | `/secrets rm <name\|#n>` | Remove a saved secret by name or a session-only secret by number. |
 
-See [Models & roles](/docs/roles), [Speed, usage & cost](/docs/usage), and [Providers](/docs/providers).
+See [Models & roles](/docs/roles), [Speed, usage & cost](/docs/usage), [Providers](/docs/providers), and [Credentials & secrets](/docs/secrets).
 
 ## Modes and autonomy
 
@@ -252,7 +252,7 @@ See [Sessions](/docs/sessions) and [Collab & streaming](/docs/collab).
 | `/trace` | Open this session's trace in the usage dashboard. |
 | `/changelog` | Show recent changes. `/changelog full` shows everything; `/changelog last [N]` shows the last N releases. |
 | `/debug` | Open the debug menu: logs, system info, terminal tests, and report bundles. |
-| `/perf [days]` | Show CPU hotspots and event-loop stalls over the last 1–30 days (default: 7). Requires `dev.perfSampling` to collect data. |
+| `/perf [days]` | Show CPU hotspots and event-loop stalls over the last 1–30 days (default: 7). To collect data, enable **Background CPU Sampling** under `/settings` → **Tools** → **Developer**. |
 
 See [Settings](/docs/settings), [Plugins & marketplaces](/docs/plugins), and [Troubleshooting](/docs/troubleshooting).
 
