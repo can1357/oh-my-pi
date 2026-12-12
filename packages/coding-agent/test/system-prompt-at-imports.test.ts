@@ -127,7 +127,12 @@ describe("system prompt file @-imports", () => {
 		await Bun.write(systemPath, "Custom prompt.\n@~/shared/style.md\n");
 
 		const override = await discoverSystemPromptOverride(cwd);
-		expect(override).toEqual({ kind: "text", path: systemPath, content: "Custom prompt.\nShared style rule.\n" });
+		expect(override).toEqual({
+			kind: "text",
+			path: systemPath,
+			content: "Custom prompt.\nShared style rule.\n",
+			imports: [{ path: path.join(home, "shared", "style.md"), start: 15, end: 33 }],
+		});
 
 		const text = (await buildSystemPrompt(options())).systemPrompt.join("\n\n");
 		expect(text).toContain("Shared style rule.");

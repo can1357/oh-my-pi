@@ -54,6 +54,9 @@ import type {
 	RpcResponse,
 	RpcSessionSettledFrame,
 	RpcSessionState,
+	RpcSystemPromptSources,
+	RpcSystemPromptSpan,
+	RpcToolSource,
 	RpcSubagentEventFrame,
 	RpcSubagentLifecycleFrame,
 	RpcSubagentMessagesResult,
@@ -256,6 +259,10 @@ export type State = Assert<
 		sessionState: Outbound<RpcSessionState, Wire.SessionState>;
 		queuedMessages: Outbound<RpcSessionState["queuedMessages"], Wire.QueuedMessagesState>;
 		dumpTool: Outbound<NonNullable<RpcSessionState["dumpTools"]>[number], Wire.ToolDescriptor>;
+		systemPromptSources: Outbound<RpcSystemPromptSources, Wire.SystemPromptSources>;
+		systemPromptBlock: Outbound<RpcSystemPromptSources["blocks"][number], Wire.SystemPromptBlockSources>;
+		systemPromptSpan: Outbound<RpcSystemPromptSpan, Wire.SystemPromptSpan>;
+		toolSource: Outbound<RpcToolSource, Wire.ToolSource>;
 		contextUsage: Outbound<ContextUsage, Wire.ContextUsage>;
 		todoPhase: Outbound<TodoPhase, Wire.TodoPhase>;
 		todoItem: Outbound<TodoItem, Wire.TodoItem>;

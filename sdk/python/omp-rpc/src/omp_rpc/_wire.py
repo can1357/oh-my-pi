@@ -129,6 +129,17 @@ _SUBAGENT_STATUS_VALUES: Final[frozenset[str]] = frozenset({"pending", "running"
 _decode_subagent_status = cast("Decoder[SubagentStatus]", literal(_SUBAGENT_STATUS_VALUES))
 
 
+SystemPromptSourceKind: TypeAlias = Literal["base", "template", "custom-prompt", "project-context", "eval-prelude", "instruction-files", "skills", "rules", "tool-inventory", "tool-commands", "memory-instructions", "auto-learn", "mcp-tool-routes", "mcp-instructions", "append-prompt", "at-import", "memory-recall", "extension", "sdk", "unattributed"]
+"""What produced a span of the system prompt: omp's templates (`base`, `template`, `custom-prompt`, `project-context`, `eval-prelude`), a context file, skill or rule, generated parts, the append prompt and its `@`-imports, memory recall, an extension's `before_agent_start` edit, an SDK replacement, or `unattributed` text."""
+_SYSTEM_PROMPT_SOURCE_KIND_VALUES: Final[frozenset[str]] = frozenset({"base", "template", "custom-prompt", "project-context", "eval-prelude", "instruction-files", "skills", "rules", "tool-inventory", "tool-commands", "memory-instructions", "auto-learn", "mcp-tool-routes", "mcp-instructions", "append-prompt", "at-import", "memory-recall", "extension", "sdk", "unattributed"})
+_decode_system_prompt_source_kind = cast("Decoder[SystemPromptSourceKind]", literal(_SYSTEM_PROMPT_SOURCE_KIND_VALUES))
+
+
+ToolOrigin: TypeAlias = Literal["builtin", "extension", "mcp", "sdk", "unknown"]
+_TOOL_ORIGIN_VALUES: Final[frozenset[str]] = frozenset({"builtin", "extension", "mcp", "sdk", "unknown"})
+_decode_tool_origin = cast("Decoder[ToolOrigin]", literal(_TOOL_ORIGIN_VALUES))
+
+
 SlowModeScope: TypeAlias = Literal["session", "global"]
 """Where `/slow` lives: persisted config shared by every session, or this session's flex tier."""
 _SLOW_MODE_SCOPE_VALUES: Final[frozenset[str]] = frozenset({"session", "global"})
@@ -616,6 +627,47 @@ class ToolDescriptor:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class SystemPromptSpan:
+    """A labelled range of one system-prompt block; the innermost span containing a character labels it (for equal ranges, the later one)."""
+    kind: SystemPromptSourceKind
+    label: str
+    """File path, skill or rule name, MCP server name, extension path, or omp part name."""
+    start: int
+    """UTF-16 offset of the span in its block."""
+    end: int
+    path: str | None = None
+    """File the text came from, when it came from one."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class SystemPromptBlockSources:
+    """Spans of one block, sorted by start, outer before inner; the first covers the whole block."""
+    spans: tuple[SystemPromptSpan, ...]
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class ToolSource:
+    """Where one tool definition sent beside the prompt came from."""
+    name: str
+    origin: ToolOrigin
+    path: str | None = None
+    """Extension file that registered the tool."""
+    mcp_server: str | None = None
+    """MCP server (as configured) the tool fronts."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class SystemPromptSources:
+    """Provenance of the system prompt blocks and tool definitions `get_state` reports."""
+    schema_version: int
+    """Currently 1; bumped only when a reader of the previous version would misread the document."""
+    blocks: tuple[SystemPromptBlockSources, ...]
+    """`blocks[i]` labels `systemPrompt[i]`."""
+    tools: tuple[ToolSource, ...]
+    """`tools[i]` names the origin of `dumpTools[i]`."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class Goal:
     """A tracked goal: its objective, lifecycle status, and resource accounting."""
     id: str
@@ -705,6 +757,8 @@ class SessionState:
     system_prompt: tuple[str, ...] = ()
     """System prompt sections, for session dumps."""
     dump_tools: tuple[ToolDescriptor, ...] = ()
+    system_prompt_sources: SystemPromptSources | None = None
+    """Where each `systemPrompt` block's text and each `dumpTools` entry came from; absent from hosts that predate it."""
     context_usage: ContextUsage | None = None
     goal: GoalModeState | None = None
     """Current goal mode; null when the session has no goal."""
@@ -2170,6 +2224,43 @@ def parse_tool_descriptor(value: object, path: str = "ToolDescriptor") -> ToolDe
     )
 
 
+def parse_system_prompt_span(value: object, path: str = "SystemPromptSpan") -> SystemPromptSpan:
+    payload = expect_object(value, path)
+    return SystemPromptSpan(
+        kind=required(payload, "kind", _decode_system_prompt_source_kind, path),
+        label=required(payload, "label", decode_str, path),
+        start=required(payload, "start", decode_int, path),
+        end=required(payload, "end", decode_int, path),
+        path=optional(payload, "path", decode_str, path),
+    )
+
+
+def parse_system_prompt_block_sources(value: object, path: str = "SystemPromptBlockSources") -> SystemPromptBlockSources:
+    payload = expect_object(value, path)
+    return SystemPromptBlockSources(
+        spans=required(payload, "spans", array(parse_system_prompt_span), path),
+    )
+
+
+def parse_tool_source(value: object, path: str = "ToolSource") -> ToolSource:
+    payload = expect_object(value, path)
+    return ToolSource(
+        name=required(payload, "name", decode_str, path),
+        origin=required(payload, "origin", _decode_tool_origin, path),
+        path=optional(payload, "path", decode_str, path),
+        mcp_server=optional(payload, "mcpServer", decode_str, path),
+    )
+
+
+def parse_system_prompt_sources(value: object, path: str = "SystemPromptSources") -> SystemPromptSources:
+    payload = expect_object(value, path)
+    return SystemPromptSources(
+        schema_version=required(payload, "schemaVersion", decode_int, path),
+        blocks=required(payload, "blocks", array(parse_system_prompt_block_sources), path),
+        tools=required(payload, "tools", array(parse_tool_source), path),
+    )
+
+
 def parse_goal(value: object, path: str = "Goal") -> Goal:
     payload = expect_object(value, path)
     return Goal(
@@ -2252,6 +2343,7 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
         todo_phases=defaulted(payload, "todoPhases", array(parse_todo_phase), path, ()),
         system_prompt=defaulted(payload, "systemPrompt", scalar_or_array(decode_str), path, ()),
         dump_tools=defaulted(payload, "dumpTools", array(parse_tool_descriptor), path, ()),
+        system_prompt_sources=optional(payload, "systemPromptSources", parse_system_prompt_sources, path),
         context_usage=optional(payload, "contextUsage", parse_context_usage, path),
         goal=defaulted(payload, "goal", nullable(parse_goal_mode_state), path, None),
     )
@@ -4574,6 +4666,10 @@ __all__ = [
     "SubagentSnapshot",
     "SubagentStatus",
     "SubagentSubscriptionLevel",
+    "SystemPromptBlockSources",
+    "SystemPromptSourceKind",
+    "SystemPromptSources",
+    "SystemPromptSpan",
     "TextContent",
     "ThinkingConfig",
     "ThinkingContent",
@@ -4592,7 +4688,9 @@ __all__ = [
     "ToolExecutionStartEvent",
     "ToolExecutionUpdateEvent",
     "ToolLoadMode",
+    "ToolOrigin",
     "ToolResultMessage",
+    "ToolSource",
     "ToolStreamUpdateEvent",
     "TtsrTriggeredEvent",
     "TurnEndEvent",
@@ -4761,6 +4859,9 @@ __all__ = [
     "parse_subagent_progress_event",
     "parse_subagent_progress_payload",
     "parse_subagent_snapshot",
+    "parse_system_prompt_block_sources",
+    "parse_system_prompt_sources",
+    "parse_system_prompt_span",
     "parse_text_content",
     "parse_thinking_config",
     "parse_thinking_content",
@@ -4777,6 +4878,7 @@ __all__ = [
     "parse_tool_execution_start_event",
     "parse_tool_execution_update_event",
     "parse_tool_result_message",
+    "parse_tool_source",
     "parse_tool_stream_update_event",
     "parse_ttsr_triggered_event",
     "parse_turn_end_event",

@@ -39,6 +39,8 @@ import { deduplicateMCPToolsByName, resolveMCPToolAlias } from "../mcp/tool-brid
 import { resolveMemoryBackend } from "../memory-backend/resolve";
 import { MEMORY_BACKEND_TOOL_NAMES } from "../memory-backend/tool-names";
 import { invalidateToolSchemaMetadata, type SystemPromptSources } from "./context-usage";
+import type { SystemPromptEdit } from "../extensibility/extensions/runner";
+import { rebaseSystemPromptSources, UNATTRIBUTED_PROMPT_TEXT } from "./system-prompt-sources";
 import type { MemoryBackendStartOptions, MemoryPromptPreparation } from "../memory-backend/types";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "../task/model-approval";
 import type { AgentDefinition } from "../task/types";
@@ -584,8 +586,8 @@ export class SessionTools {
 	 * drop it before the request. Cleared when the turn ends.
 	 */
 	#turnSystemPromptOverride: string[] | undefined;
-	/** The latest per-turn override and the base its hook was given; kept after the turn ends. */
-	#lastTurnSystemPromptOverride: { prompt: string[]; base: string[] } | undefined;
+	/** The latest per-turn override, the base its hook was given, and each extension's edit; kept after the turn ends. */
+	#lastTurnSystemPromptOverride: { prompt: string[]; base: string[]; edits: readonly SystemPromptEdit[] } | undefined;
 	#lastAppliedToolSignature: string | undefined;
 	/** Tool signature matching the startup `baseSystemPrompt`, used by no-op reconciles before the first commit. */
 	#initialToolSignature: string | undefined;
@@ -797,6 +799,28 @@ export class SessionTools {
 	}
 
 	/**
+	 * Labelled spans of the prompt the agent sends now, one list per block: the base prompt's sources, replayed
+	 * through the active turn override's extension edits; text neither accounts for is `unattributed`.
+	 */
+	get effectiveSystemPromptSources(): SystemPromptSources {
+		const effective = this.#host.agent.state.systemPrompt;
+		let sources = this.#systemPromptSources;
+		const override = this.#lastTurnSystemPromptOverride;
+		if (override && effective === override.prompt) {
+			sources = rebaseSystemPromptSources(sources, override.base, UNATTRIBUTED_PROMPT_TEXT);
+			for (const edit of override.edits) {
+				sources = rebaseSystemPromptSources(sources, edit.systemPrompt, {
+					kind: "extension",
+					label: edit.extensionPath,
+					// Inline factories have a synthetic `<inline-N>` id, not a file.
+					path: edit.extensionPath.startsWith("<") ? undefined : edit.extensionPath,
+				});
+			}
+		}
+		return rebaseSystemPromptSources(sources, effective, UNATTRIBUTED_PROMPT_TEXT);
+	}
+
+	/**
 	 * Pushes `base` to the agent as the effective system prompt, unless an active
 	 * per-turn {@link #turnSystemPromptOverride} takes precedence. Every base
 	 * rebuild applies its result through here so a mid-turn rebuild preserves the
@@ -811,9 +835,9 @@ export class SessionTools {
 	 * applies it to the agent. Base rebuilds during the turn preserve it until
 	 * {@link clearTurnSystemPromptOverride}.
 	 */
-	setTurnSystemPromptOverride(prompt: string[], base: string[]): void {
+	setTurnSystemPromptOverride(prompt: string[], base: string[], edits: readonly SystemPromptEdit[]): void {
 		this.#turnSystemPromptOverride = prompt;
-		this.#lastTurnSystemPromptOverride = { prompt, base };
+		this.#lastTurnSystemPromptOverride = { prompt, base, edits };
 		this.#host.agent.setSystemPrompt(prompt);
 	}
 
@@ -3267,6 +3291,11 @@ export class SessionTools {
 					const currentBase = this.#baseSystemPrompt;
 					this.#host.captureMemoryPromotionSnapshot(currentBase);
 					this.#baseSystemPrompt = currentBase === preparedBase ? stablePrompt : [...currentBase, injected];
+					this.#systemPromptSources = rebaseSystemPromptSources(
+						this.#systemPromptSources,
+						this.#baseSystemPrompt,
+						{ kind: "memory-recall", label: backend.id },
+					);
 					this.#applyAgentSystemPrompt(this.#baseSystemPrompt);
 					return true;
 				},

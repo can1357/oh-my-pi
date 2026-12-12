@@ -616,6 +616,39 @@ per-server `enabled: false`; a project `disabledServers` list is not a substitut
 for the user denylist. After editing MCP config files externally, restart the
 RPC process to apply and verify the new configuration.
 
+`systemPromptSources` (schema version 1; absent from older hosts) says where every
+part of `systemPrompt` and `dumpTools` came from:
+
+```json
+"systemPromptSources": {
+	"schemaVersion": 1,
+	"blocks": [
+		{
+			"spans": [
+				{ "kind": "base", "label": "omp system prompt", "start": 0, "end": 18234 },
+				{ "kind": "skills", "label": "review", "path": "/home/u/.omp/agent/skills/review/SKILL.md", "start": 1204, "end": 1290 }
+			]
+		}
+	],
+	"tools": [{ "name": "read", "origin": "builtin" }, { "name": "mcp__linear_get_issue", "origin": "mcp", "mcpServer": "linear" }]
+}
+```
+
+- `blocks[i]` labels `systemPrompt[i]`. Its first span covers the whole block; spans
+  are sorted by `start`, outer before inner, and the innermost span containing a
+  character labels it (for equal ranges, the later one). Offsets are UTF-16.
+- `kind`: `base` / `template` / `custom-prompt` (block 0 from omp's template, a
+  template file, or a custom prompt), `project-context` (omp's project block),
+  `eval-prelude`, `instruction-files` (one context file), `skills`, `rules`,
+  `tool-inventory`, `tool-commands`, `memory-instructions`, `auto-learn`,
+  `mcp-tool-routes`, `mcp-instructions` (one MCP server, `label` = server name),
+  `append-prompt` (`--append-system-prompt` / APPEND_SYSTEM.md), `at-import` (a file
+  `@`-imported into it), `memory-recall`, `extension` (text a `before_agent_start`
+  handler injected, `label` = extension path), `sdk`, and `unattributed` (text no
+  recorded source accounts for). `path` is set when the text came from a file.
+- `tools[i]` names the origin of `dumpTools[i]`: `builtin`, `extension` (with the
+  extension's `path`), `mcp` (with `mcpServer`), `sdk`, or `unknown`.
+
 `queuedMessages` holds the same displayable queue-chip text as the `queue_update`
 event below. Use this text with `remove_queued_message`, subject to its pending-queue
 boundary: live-steered input stays visible until recorded but is no longer removable.
