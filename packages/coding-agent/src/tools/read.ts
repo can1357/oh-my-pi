@@ -1506,9 +1506,14 @@ function repeatReadNotice(
 		hash = Bun.hash.wyhash(content.type, hash);
 		if (content.type === "text") {
 			hash = Bun.hash.wyhash(content.text, hash);
-		} else if (content.type === "image") {
+		} else if (content.type === "image" || content.type === "audio") {
 			hash = Bun.hash.wyhash(content.mimeType, hash);
 			hash = Bun.hash.wyhash(content.data, hash);
+		} else if (content.type === "video") {
+			hash = Bun.hash.wyhash(content.videoId, hash);
+			hash = Bun.hash.wyhash(content.sourcePath, hash);
+			// Without a durable copy the reference can stay the same across renders.
+			if (content.preview) hash = Bun.hash.wyhash(content.preview.data, hash);
 		}
 	}
 	const entry = tracker.get(path);
@@ -1518,6 +1523,11 @@ function repeatReadNotice(
 	}
 	entry.count++;
 	if (entry.count < REPEAT_READ_HINT_THRESHOLD) return;
+	const mime = result.details?.contentType;
+	if (mime?.startsWith("audio/") || mime?.startsWith("video/")) {
+		const next = mime.startsWith("audio/") ? "a different excerpt" : "a frame timestamp (e.g. :1s)";
+		return `[You have received this identical output ${entry.count} times. For '${path}', try ${next}, or read again after rendering a new version.]`;
+	}
 	const next = acceptsLineSelector(path) ? "use a narrower selector (path:A-B), or proceed" : "proceed";
 	return `[You have received this identical output ${entry.count} times. Re-reading '${path}' will not change it — ${next} with the edit.]`;
 }
