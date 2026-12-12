@@ -840,6 +840,7 @@ An extension can answer the approval prompts a user would otherwise answer at th
 ### Reliability/runtime signals
 
 - `auto_compaction_start` / `auto_compaction_end`
+- `manual_compaction_start` / `manual_compaction_end`
 - `auto_retry_start` / `auto_retry_end`
 - `retry_fallback_applied` — `{ from, to, role, reason? }` when auto-retry switches model/provider
 - `retry_fallback_succeeded` — `{ model, role }` when a request succeeds on that fallback
@@ -847,6 +848,22 @@ An extension can answer the approval prompts a user would otherwise answer at th
 - `todo_reminder`
 - `goal_updated`
 - `credential_disabled`
+
+Use the manual events to track `/compact`, `/handoff`, RPC `compact`, or another
+extension's `ctx.compact()`. Each operation that starts emits one pair, even if
+it falls back to another method. A command refused before compaction starts
+emits neither event.
+
+`manual_compaction_start` carries the requested `mode` when specified.
+Use `manual_compaction_end` to distinguish the four outcomes.
+
+- Success includes the full `result` (`CompactionResult`).
+- Cancellation sets `aborted` to `true`, including a veto by `session_before_compact`.
+- A skip sets `skipped` to `true` and gives the reason in `errorMessage`.
+- A failure has no `result`, sets neither flag to `true`, and includes `errorMessage`.
+
+Subscribing to these notifications leaves speculative compaction available.
+To cancel or replace a compaction, use `session_before_compact`, which disables speculation.
 
 ### Link activation
 

@@ -282,7 +282,7 @@ export interface TurnEndEvent {
 }
 
 // ============================================================================
-// Auto-compaction / Auto-retry Events
+// Compaction / Auto-retry Events
 // ============================================================================
 
 /** Fired when auto-compaction starts */
@@ -302,6 +302,25 @@ export interface AutoCompactionEndEvent {
 	errorMessage?: string;
 	/** True when compaction was skipped for a benign reason (no model, no candidates, nothing to compact). */
 	skipped?: boolean;
+}
+
+/** Fired once per manual compaction, including when it tries multiple methods. */
+export interface ManualCompactionStartEvent {
+	type: "manual_compaction_start";
+	/** Requested mode, if specified. */
+	mode?: string;
+}
+
+/** Reports the final outcome of a started manual compaction. */
+export interface ManualCompactionEndEvent {
+	type: "manual_compaction_end";
+	/** Present when the compaction committed. */
+	result?: CompactionResult;
+	/** Includes cancellation by a `session_before_compact` handler. */
+	aborted: boolean;
+	/** True when there was nothing to compact. */
+	skipped?: boolean;
+	errorMessage?: string;
 }
 
 /** Fired when auto-retry starts */

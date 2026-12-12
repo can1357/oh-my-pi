@@ -24,7 +24,6 @@
  * run), the session's `agent_end` (the run's end) to a plain `agent_end`.
  */
 import { logger } from "@oh-my-pi/pi-utils";
-import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AgentSessionEvent } from "../../session/agent-session";
 import type { ExtensionRunner } from "./runner";
 import type {
@@ -33,6 +32,8 @@ import type {
 	AutoCompactionStartEvent,
 	AutoRetryEndEvent,
 	AutoRetryStartEvent,
+	ManualCompactionEndEvent,
+	ManualCompactionStartEvent,
 	MessageEndEvent,
 	MessageStartEvent,
 	MessageUpdateEvent,
@@ -67,15 +68,15 @@ function cloneNotificationField(value: unknown): unknown {
 	return String(value);
 }
 
-/** Build a detached, notification-only snapshot of an `AgentMessage`. */
-function cloneMessageNotification(message: AgentMessage): AgentMessage {
+/** Build a detached, notification-only snapshot of a message or compaction result. */
+function cloneNotificationPayload<T extends object>(payload: T): T {
 	const snapshot: Record<PropertyKey, unknown> = {};
-	for (const key of Reflect.ownKeys(message)) {
-		const descriptor = Object.getOwnPropertyDescriptor(message, key);
+	for (const key of Reflect.ownKeys(payload)) {
+		const descriptor = Object.getOwnPropertyDescriptor(payload, key);
 		if (!descriptor?.enumerable) continue;
-		snapshot[key] = cloneNotificationField(Reflect.get(message, key));
+		snapshot[key] = cloneNotificationField(Reflect.get(payload, key));
 	}
-	return snapshot as unknown as AgentMessage;
+	return snapshot as T;
 }
 
 /** Extension events `extensionEventFromSessionEvent` maps onto. */
@@ -92,6 +93,8 @@ export type MappedExtensionEvent =
 	| ToolExecutionEndEvent
 	| AutoCompactionStartEvent
 	| AutoCompactionEndEvent
+	| ManualCompactionStartEvent
+	| ManualCompactionEndEvent
 	| AutoRetryStartEvent
 	| AutoRetryEndEvent
 	| RetryFallbackAppliedEvent
@@ -147,7 +150,7 @@ export function extensionEventFromSessionEvent(
 			// object is rendered from.
 			const messageEnd: MessageEndEvent = {
 				type: "message_end",
-				message: cloneMessageNotification(event.message),
+				message: cloneNotificationPayload(event.message),
 			};
 			return messageEnd;
 		}
@@ -193,6 +196,11 @@ export function extensionEventFromSessionEvent(
 				errorMessage: event.errorMessage,
 				skipped: event.skipped,
 			};
+		case "manual_compaction_start":
+			return { ...event };
+		case "manual_compaction_end":
+			// compact() returns this result to its caller after extension handlers run.
+			return event.result ? { ...event, result: cloneNotificationPayload(event.result) } : { ...event };
 		case "auto_retry_start":
 			return {
 				type: "auto_retry_start",
