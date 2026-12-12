@@ -624,6 +624,13 @@ export interface CompiledAuthProvider {
 	maxInFlight?: number;
 	/** Qualify credential and usage-report identity by org when an email may have multiple subscriptions. */
 	orgScopedIdentity?: boolean;
+	/**
+	 * Auth-retry policy for this provider's account-bound denials
+	 * (`auth-retry "account-bound"`): a covered 401/403 never rotates to a
+	 * sibling credential, which would silently switch the account/org the
+	 * request is billed under.
+	 */
+	authRetry?: string;
 	/** Environment variables carrying this provider's own OAuth bearer, excluding borrowed API-key aliases. */
 	oauthTokenEnv?: string[];
 	/** APIs whose provider transport resolves credentials without a stored account. */

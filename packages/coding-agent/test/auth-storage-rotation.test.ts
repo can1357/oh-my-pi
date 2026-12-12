@@ -3,6 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type OAuthCredential, type UsageProvider, resolvedApiKeyBearer, withAuth } from "@oh-my-pi/pi-ai";
+import { resolveCredentialIdentityKey } from "@oh-my-pi/pi-ai/auth-storage";
 import * as oauth from "@oh-my-pi/pi-ai/oauth";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
@@ -271,5 +272,104 @@ describe("AuthStorage account rotation", () => {
 		expect(reloadedTargetKey).toBe(found.freshKey);
 		expect(reloadedTargetKey).not.toBe(found.stickyKey);
 		expect(await authStorage.keys.get(unrelatedProvider, "unrelated-session")).toBe(unrelatedStickyKey);
+	});
+
+	test("exact-row recovery refreshes only the failed Kilo row after the session pin moves", async () => {
+		vi.restoreAllMocks();
+		const originalFetch = globalThis.fetch;
+		const jwtFor = (sub: string, org: string, tag: string) => {
+			const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+			return `${encode({ alg: "none", typ: "JWT" })}.${encode({ sub, org, tag, exp: 4_102_444_800 })}.sig`;
+		};
+		const accessA1 = jwtFor("acct-a", "org-a", "a1");
+		const accessA2 = jwtFor("acct-a", "org-a", "a2");
+		const accessA3 = jwtFor("acct-a", "org-a", "a3");
+		const accessB1 = jwtFor("acct-b", "org-b", "b1");
+		const rowA: OAuthCredential = {
+			type: "oauth",
+			access: accessA1,
+			refresh: "rt-a1",
+			expires: Date.now() - 1000,
+			accountId: "acct-a",
+			orgId: "org-a",
+			orgName: "Org A",
+			email: "a@example.com",
+			scope: "kilo-gateway:inference",
+		};
+		const rowB: OAuthCredential = {
+			type: "oauth",
+			access: accessB1,
+			refresh: "rt-b1",
+			expires: Date.now() - 1000,
+			accountId: "acct-b",
+			orgId: "org-b",
+			orgName: "Org B",
+			email: "b@example.com",
+			scope: "kilo-gateway:inference",
+		};
+		await authStorage.credentials.set("kilo", [rowA, rowB]);
+		const [entryA, entryB] = authStorage.credentials.list("kilo");
+		if (!entryA || !entryB) throw new Error("missing kilo rows");
+
+		const postedRefreshTokens: Array<string | null> = [];
+		const rotatedAccess: Record<string, { access: string; refresh: string }> = {
+			"rt-a1": { access: accessA2, refresh: "rt-a2" },
+			"rt-a2": { access: accessA3, refresh: "rt-a3" },
+			"rt-b1": { access: jwtFor("acct-b", "org-b", "b2"), refresh: "rt-b2" },
+		};
+		const orgByRefreshToken: Record<string, string> = { "rt-a1": "org-a", "rt-a2": "org-a", "rt-b1": "org-b" };
+		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const url = String(input);
+			if (!url.endsWith("/token")) return new Response("not found", { status: 404 });
+			const params = new URLSearchParams(String(init?.body ?? ""));
+			const posted = params.get("refresh_token");
+			postedRefreshTokens.push(posted);
+			const rotated = posted ? rotatedAccess[posted] : undefined;
+			if (!rotated) return new Response(JSON.stringify({ error: "invalid_grant" }), { status: 400 });
+			return Response.json({
+				refresh_token: rotated.refresh,
+				refresh_token_expires_in: 86_400,
+				issued_tokens: [
+					{
+						access_token: rotated.access,
+						token_type: "Bearer",
+						scope: "kilo-gateway:inference",
+						audience: "kilo-gateway",
+						expires_in: 3600,
+					},
+				],
+			});
+		}) as unknown as typeof fetch;
+		try {
+			const sessionId = "kilo-exact-session";
+			// Serve row A first under an A-only restriction, then drop it.
+			const identityA = resolveCredentialIdentityKey("kilo", rowA);
+			const identityB = resolveCredentialIdentityKey("kilo", rowB);
+			if (!identityA || !identityB) throw new Error("missing kilo identities");
+			const leaseA = authStorage.sessions.restrict("kilo", sessionId, [identityA]);
+			const first = await authStorage.keys.getWithCredential("kilo", sessionId);
+			authStorage.sessions.unrestrict("kilo", sessionId, leaseA);
+			expect(first?.credentialId).toBe(entryA.id);
+			expect(first?.apiKey).toBe(accessA2);
+
+			// Move the session pin to org B by rotating on A's bearer.
+			const rotation = await authStorage.limits.markReached("kilo", sessionId, { apiKey: accessA2 });
+			expect(rotation.switched).toBe(true);
+
+			// Exact-row recovery for A's rejected bearer refreshes only A,
+			// even though the session pin now prefers B.
+			const recovered = await authStorage.keys.getWithCredential("kilo", sessionId, {
+				exactCredentialId: entryA.id,
+				forceRefresh: true,
+				refreshReason: "auth-recovery",
+				rejectedAccessToken: accessA2,
+			});
+			expect(recovered?.credentialId).toBe(entryA.id);
+			expect(recovered?.apiKey).toBe(accessA3);
+			expect(postedRefreshTokens).toEqual(["rt-a1", "rt-a2"]);
+			expect(orgByRefreshToken["rt-b1"]).toBe("org-b");
+		} finally {
+			globalThis.fetch = originalFetch;
+		}
 	});
 });

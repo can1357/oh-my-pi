@@ -87,7 +87,17 @@ export function providerRequiredScope(provider: string): string | undefined {
 }
 
 /**
- * Whether a `provider` login granted `scope` leaves the provider off: it
+ * Whether `status` is an account-bound auth denial for `provider`: the
+ * provider declares `auth-retry "account-bound"`, so a covered 401/403 must
+ * never rotate to a sibling credential (which would silently switch the
+ * account/org the request is billed under) — a 403 stops, a 401 may retry
+ * only after refreshing the exact row that failed.
+ */
+export function providerAccountBoundAuthDenial(provider: string, status: number | undefined): boolean {
+	return byId[provider]?.authRetry === "account-bound" && (status === 401 || status === 403);
+}
+
+/** Whether a `provider` login granted `scope` leaves the provider off: it
  * declares a `required-scope` the grant lacks. An unknown grant (`scope`
  * undefined) is not off.
  */

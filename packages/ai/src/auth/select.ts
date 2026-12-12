@@ -735,12 +735,19 @@ export class CredentialSelector {
 		);
 		// A session restriction drops every other account before ranking, pins,
 		// and the fallback passes below, so none of them can route back to it.
-		const credentials = stored.filter(entry => this.#deps.affinity.allows(provider, sessionId, entry.credential));
+		let credentials = stored.filter(entry => this.#deps.affinity.allows(provider, sessionId, entry.credential));
 
 		if (credentials.length === 0) return undefined;
 		// Ranking and preflight both await provider work; preserve the row each
 		// selection started with even if a peer reorders the live pool.
 		const credentialIds = this.#deps.pool.entries(provider).map(entry => entry.id);
+		// Exact-row mode (account-bound auth recovery): intersect with the
+		// session restriction above, then force only the failed row — never a
+		// sibling, even if the session pin moved since the failure.
+		if (options?.exactCredentialId !== undefined) {
+			credentials = credentials.filter(entry => credentialIds[entry.index] === options.exactCredentialId);
+			if (credentials.length === 0) return undefined;
+		}
 		this.#deps.policies.validateUsageCapability(provider, this.#deps.usage.canFetchOAuthUsage(provider));
 
 		const providerKey = providerTypeKey(provider, "oauth");
@@ -962,9 +969,13 @@ export class CredentialSelector {
 		// the session-preferred credential (or the first candidate when no
 		// session preference exists yet) even if its cached token still looks
 		// valid — a peer/broker may have rotated it out from under us.
-		const forceRefreshIndex = options?.forceRefresh
-			? (sessionPreferredIndex ?? candidates[0]?.selection.index)
-			: undefined;
+		const forceRefreshIndex =
+			options?.exactCredentialId !== undefined
+				? candidates.find(candidate => credentialIds[candidate.selection.index] === options.exactCredentialId)
+						?.selection.index
+				: options?.forceRefresh
+					? (sessionPreferredIndex ?? candidates[0]?.selection.index)
+					: undefined;
 		// Candidate IDs were captured before ranking. Their synchronous rebinds
 		// share one provider re-list; resyncs after refresh await re-read the store.
 		let preflightRows: StoredAuthCredential[] | undefined;
@@ -1008,7 +1019,9 @@ export class CredentialSelector {
 					candidate.selection.credential = latestCredential;
 					return;
 				}
-				const credentialId = this.#deps.pool.entries(provider)[candidate.selection.index]?.id;
+				// Rebind by the captured row id: a concurrent disable may have
+				// compacted the pool, so the live index can name a sibling.
+				const credentialId = initialCredentialId;
 				try {
 					// Hand the refresher a stale clone (expires:0) so its
 					// not-yet-expired short-circuit doesn't suppress the forced
@@ -1036,13 +1049,8 @@ export class CredentialSelector {
 						return;
 					}
 					candidate.selection.credential = updated;
-					if (credentialId !== undefined) {
-						const idx = this.#deps.pool.replaceById(provider, credentialId, updated);
-						if (idx !== -1) candidate.selection.index = idx;
-					} else {
-						const rowId = this.#deps.pool.entries(provider)[candidate.selection.index]?.id;
-						if (rowId !== undefined) this.#deps.pool.replaceById(provider, rowId, updated);
-					}
+					const idx = this.#deps.pool.replaceById(provider, credentialId, updated);
+					if (idx !== -1) candidate.selection.index = idx;
 				} catch (error) {
 					// A failed preflight already exercised the provider refresh path.
 					// Do not replay the same refresh token in the final candidate pass.

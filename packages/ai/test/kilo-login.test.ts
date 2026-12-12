@@ -1,4 +1,4 @@
-import { afterEach, expect, it, mock } from "bun:test";
+import { afterEach, expect, it, mock, vi } from "bun:test";
 import { REMOTE_REFRESH_SENTINEL } from "@oh-my-pi/pi-ai/auth-storage";
 import { refreshKiloToken, signOutKilo } from "../src/registry/oauth/kilo";
 import type { OAuthAuthInfo, OAuthCredentials } from "../src/registry/oauth/types";
@@ -293,8 +293,9 @@ it("refresh refuses a rotated token bound to a different org", async () => {
 });
 
 it("sign-out revokes with the stored refresh token only, and legacy rows revoke nothing", async () => {
+	const originalFetch = globalThis.fetch;
 	const calls: Array<{ url: string; body: string; auth: string | null }> = [];
-	const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+	globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
 		calls.push({
 			url: String(input),
 			body: String(init?.body ?? ""),
@@ -302,47 +303,157 @@ it("sign-out revokes with the stored refresh token only, and legacy rows revoke 
 		});
 		return new Response(null, { status: 200 });
 	}) as unknown as typeof fetch;
-	const stored: OAuthCredentials = {
-		refresh: "rt-secret",
-		access: "access-secret",
-		expires: Date.now() + 1000,
-		accountId: SUB,
-	};
-	await signOutKilo(stored, { fetch: fetchImpl });
-	expect(calls).toHaveLength(1);
-	expect(calls[0]?.url).toBe(`${ISSUER}/revoke`);
-	expect(calls[0]?.auth).toBeNull();
-	const params = new URLSearchParams(calls[0]?.body ?? "");
-	expect(params.get("token")).toBe("rt-secret");
-	expect(params.get("token_type_hint")).toBe("refresh_token");
-	expect(params.get("client_id")).toBe("https://uts.kiloapps.io/oauth/clients/omp");
-	expect(calls[0]?.body).not.toContain("access-secret");
+	try {
+		const stored: OAuthCredentials = {
+			refresh: "rt-secret",
+			access: "access-secret",
+			expires: Date.now() + 1000,
+			accountId: SUB,
+		};
+		await signOutKilo(stored);
+		expect(calls).toHaveLength(1);
+		expect(calls[0]?.url).toBe(`${ISSUER}/revoke`);
+		expect(calls[0]?.auth).toBeNull();
+		const params = new URLSearchParams(calls[0]?.body ?? "");
+		expect(params.get("token")).toBe("rt-secret");
+		expect(params.get("token_type_hint")).toBe("refresh_token");
+		expect(params.get("client_id")).toBe("https://uts.kiloapps.io/oauth/clients/omp");
+		expect(calls[0]?.body).not.toContain("access-secret");
 
-	await signOutKilo({ ...stored, refresh: "" }, { fetch: fetchImpl });
-	expect(calls).toHaveLength(1);
+		await signOutKilo({ ...stored, refresh: "" });
+		expect(calls).toHaveLength(1);
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
 });
 
 it("sign-out refuses broker-redacted sentinel rows without posting a revoke", async () => {
+	const originalFetch = globalThis.fetch;
 	let posts = 0;
-	const fetchImpl = (async () => {
+	globalThis.fetch = (async () => {
 		posts += 1;
 		return new Response(null, { status: 200 });
 	}) as unknown as typeof fetch;
-	const stored: OAuthCredentials = {
-		refresh: REMOTE_REFRESH_SENTINEL,
-		access: "access-secret",
-		expires: Date.now() + 1000,
-		accountId: SUB,
-	};
-	await expect(signOutKilo(stored, { fetch: fetchImpl })).rejects.toThrow(
-		"Kilo grant is stored on the auth broker, so this client cannot revoke it remotely. Revoke access at https://uts.kiloapps.io/signin/apps.",
-	);
-	expect(posts).toBe(0);
+	try {
+		const stored: OAuthCredentials = {
+			refresh: REMOTE_REFRESH_SENTINEL,
+			access: "access-secret",
+			expires: Date.now() + 1000,
+			accountId: SUB,
+		};
+		await expect(signOutKilo(stored)).rejects.toThrow(
+			"Kilo grant is stored on the auth broker, so this client cannot revoke it remotely. Revoke access at https://uts.kiloapps.io/signin/apps.",
+		);
+		expect(posts).toBe(0);
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
 });
 
 it("sign-out failure warns toward the UTS apps page", async () => {
-	const fetchImpl = (async () => new Response(null, { status: 503 })) as unknown as typeof fetch;
-	await expect(signOutKilo({ refresh: "rt-1", access: "a", expires: 1 }, { fetch: fetchImpl })).rejects.toThrow(
-		"https://uts.kiloapps.io/signin/apps",
+	const originalFetch = globalThis.fetch;
+	globalThis.fetch = (async () => new Response(null, { status: 503 })) as unknown as typeof fetch;
+	try {
+		await expect(signOutKilo({ refresh: "rt-1", access: "a", expires: 1 })).rejects.toThrow(
+			"https://uts.kiloapps.io/signin/apps",
+		);
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+});
+
+it("refresh caps expiry at the JWT exp when expires_in runs longer", async () => {
+	const originalFetch = globalThis.fetch;
+	const exp = Math.floor(Date.now() / 1000) + 60;
+	globalThis.fetch = (async () =>
+		Response.json({
+			refresh_token: "rt-2",
+			refresh_token_expires_in: 86_400,
+			issued_tokens: [
+				{
+					access_token: jwt({ sub: SUB, org: "org-9", exp }),
+					token_type: "Bearer",
+					scope: "kilo-gateway:inference",
+					audience: "kilo-gateway",
+					expires_in: 3600,
+				},
+			],
+		})) as unknown as typeof fetch;
+	try {
+		const refreshed = await refreshKiloToken({
+			refresh: "rt-1",
+			access: "old",
+			expires: 0,
+			accountId: SUB,
+			orgId: "org-9",
+		});
+		expect(refreshed.expires).toBe(exp * 1000);
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+});
+
+it("refresh rejects a response repeating the posted refresh token", async () => {
+	const originalFetch = globalThis.fetch;
+	globalThis.fetch = (async () => Response.json(tokenResponse({ refreshToken: "rt-1" }))) as unknown as typeof fetch;
+	try {
+		await expect(
+			refreshKiloToken({ refresh: "rt-1", access: "old", expires: 0, accountId: SUB, orgId: "org-9" }),
+		).rejects.toThrow("same refresh token");
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+});
+
+it("a slow profile cannot extend the recorded bearer lifetime", async () => {
+	// Controlled clock: the profile handler jumps it forward 60s, so any
+	// expiry computed after enrichment would overshoot by that jump.
+	let now = Date.now();
+	let receivedAt = 0;
+	const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+	try {
+		const { fetch } = utsFetch(call => {
+			if (call === 1) return Response.json(tokenResponse());
+			return Response.json(tokenResponse());
+		});
+		// Wrap the fixture fetch so the profile leg advances the clock.
+		const clockedFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+			const url = String(input);
+			if (url === TOKEN_URL) receivedAt = now;
+			if (url === "https://ai-gateway.kilo.ai/api/v1/profile") now += 60_000;
+			return fetch(input, init);
+		}) as typeof fetch;
+		const credential = asCredentials(await loginWith("kilo-device", { fetch: clockedFetch }));
+		expect(receivedAt).toBeGreaterThan(0);
+		expect(credential.expires).toBe(receivedAt + 3600_000);
+	} finally {
+		nowSpy.mockRestore();
+	}
+});
+
+it("propagates caller cancellation during profile enrichment instead of persisting labels", async () => {
+	const controller = new AbortController();
+	const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+		const url = String(input);
+		if (url === DEVICE_URL) {
+			return Response.json({
+				device_code: "device-1",
+				user_code: "WDJB-MJHT",
+				verification_uri: `${ISSUER}/device`,
+				expires_in: 300,
+				interval: 1,
+			});
+		}
+		if (url === TOKEN_URL) return Response.json(tokenResponse());
+		if (url === "https://ai-gateway.kilo.ai/api/v1/profile") {
+			controller.abort();
+			const abortError = new Error("The operation was aborted");
+			abortError.name = "AbortError";
+			throw abortError;
+		}
+		throw new Error(`Unexpected UTS request: ${url}`);
+	}) as unknown as typeof fetch;
+	await expect(loginWith("kilo-device", { fetch: fetchImpl, signal: controller.signal })).rejects.toThrow(
+		"Login cancelled",
 	);
 });

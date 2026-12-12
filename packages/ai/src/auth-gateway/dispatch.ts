@@ -7,6 +7,7 @@
  * Everything credential-shaped lives here so each route drives the same
  * broker-backed rotation policy and the same usage ledger.
  */
+import { providerAccountBoundAuthDenial } from "@oh-my-pi/pi-catalog/compat/auth";
 import { logger } from "@oh-my-pi/pi-utils";
 import {
 	type ApiKeyResolver,
@@ -17,6 +18,7 @@ import {
 	resolveAfterRotation,
 } from "../auth-retry";
 import type { AuthApiKeyOptions, AuthStorage } from "../auth-storage";
+import * as AIError from "../error";
 import { classifyGatewayError, type GatewayErrorClassification } from "../error/gateway";
 import { getProviderDefinition } from "../registry";
 import {
@@ -265,17 +267,38 @@ export function buildGatewayApiKeyResolver(
 	// token a 401 rejected is looked up from the bearer that request sent.
 	const provenance = createOAuthProvenance();
 	provenance.record(initialKey);
-	return async ({ lastChance, error, signal, previousKey, serviceTier }) => {
+	return async ({ lastChance, error, signal, previousKey, serviceTier, exactCredentialId, rejectedAccessToken: ctxRejected }) => {
 		if (initialKey.apiKey === NO_AUTH_SENTINEL && initialKey.credentialId === undefined) {
 			return error === undefined ? initialKey : undefined;
 		}
 		const sig = signal ?? requestSignal;
 		// Only the bearer the failed request actually sent names the rejected
 		// token; a caller that cannot report it keeps the previous behaviour.
-		const rejectedAccessToken = provenance.accessFor(previousKey);
+		const rejectedAccessToken = ctxRejected ?? provenance.accessFor(previousKey);
 		if (error === undefined) {
 			lastKey = initialKey.apiKey;
 			return initialKey;
+		}
+		// Account-bound providers never rotate siblings on a covered denial,
+		// even outside `streamSimple`: a 403 stops, a 401 refreshes only the
+		// exact row under this client's scoped session.
+		if (providerAccountBoundAuthDenial(model.provider, AIError.status(error))) {
+			if (AIError.status(error) === 403 || lastChance || exactCredentialId === undefined) return undefined;
+			const refreshed = await storage.keys.getWithCredential(
+				model.provider,
+				gatewayCredentialSessionId(opts, model.provider, sessionId),
+				{
+					...modelKeyOptions(model, sig, serviceTier),
+					forceRefresh: true,
+					refreshReason: refreshReasonFor(error),
+					rejectedAccessToken,
+					exactCredentialId,
+				},
+			);
+			provenance.record(refreshed);
+			lastKey = refreshed?.apiKey ?? lastKey;
+			if (refreshed) onResolvedKey?.(refreshed);
+			return refreshed;
 		}
 		if (!lastChance) {
 			const refreshed = await storage.keys.getWithCredential(

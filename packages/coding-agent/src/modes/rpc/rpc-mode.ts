@@ -3289,7 +3289,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					command.credentialId,
 				);
 				if (!removed) {
-					return error(id, "logout", `Credential ${command.credentialId} is not stored for ${command.providerId}`);
+					// A broker-held refusal carries its manage URL in `signOutError`;
+					// surface it instead of a generic not-stored error.
+					return error(
+						id,
+						"logout",
+						signOutError ?? `Credential ${command.credentialId} is not stored for ${command.providerId}`,
+					);
 				}
 				return success(id, "logout", { remainingSource, ...(signOutError === undefined ? {} : { signOutError }) });
 			}

@@ -24,6 +24,7 @@ import { calculateRateLimitBackoffMs, isBillingCapUsageLimit, parseRateLimitReas
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { shouldDropTruncatedThinkingOnlyAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
+import { providerAccountBoundAuthDenial } from "@oh-my-pi/pi-catalog/compat/auth";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-credit";
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
@@ -970,14 +971,16 @@ export class TurnRecovery {
 		const id = this.#classifyRetryMessage(message);
 		const activeModel = this.#host.model();
 		if (!activeModel || !AIError.is(id, AIError.Flag.UsageLimit)) return false;
-		// Every Kilo Gateway 403 is bound to the credential's account/org
-		// choice, even when its wording sounds like a usage/rate limit:
-		// recording it as a rotatable quota failure would rotate to a sibling
-		// Personal/Org login and silently switch organizations. Fail closed,
-		// mirroring the stream-layer Kilo 403 veto.
+		// Account-bound providers (KDL `auth-retry "account-bound"`): a covered
+		// 401/403 binds to the credential's account/org choice, even when its
+		// wording sounds like a usage/rate limit: recording it as a rotatable
+		// quota failure would rotate to a sibling login and silently switch
+		// account/org. Fail closed before any quota mutation.
 		if (
-			activeModel.provider === "kilo" &&
-			(message.errorStatus ?? AIError.status({ message: message.errorMessage ?? "" })) === 403
+			providerAccountBoundAuthDenial(
+				activeModel.provider,
+				message.errorStatus ?? AIError.status({ message: message.errorMessage ?? "" }),
+			)
 		) {
 			return false;
 		}
@@ -3197,13 +3200,16 @@ export class TurnRecovery {
 		const currentSelector = currentModel
 			? formatRetryFallbackSelector(currentModel, this.#host.thinkingLevel())
 			: undefined;
-		// Kilo 403s never rotate to a sibling credential (see
-		// `recordUsageLimitOutcome`): an account-policy classification of a
-		// Kilo 403 must not switch Personal/Org logins either.
-		const kilo403 =
-			currentModel?.provider === "kilo" &&
-			(message.errorStatus ?? AIError.status({ message: message.errorMessage ?? "" })) === 403;
-		if (accountPolicyDenial && currentModel && !kilo403) {
+		// Account-bound denials never rotate to a sibling credential (see
+		// `recordUsageLimitOutcome`): an account-policy classification of one
+		// must not switch logins either.
+		const accountBoundDenial =
+			currentModel !== undefined &&
+			providerAccountBoundAuthDenial(
+				currentModel.provider,
+				message.errorStatus ?? AIError.status({ message: message.errorMessage ?? "" }),
+			);
+		if (accountPolicyDenial && currentModel && !accountBoundDenial) {
 			const accountPolicyKey = `${currentModel.provider}/${currentModel.id}`;
 			const rotationsRemaining =
 				this.#accountPolicyRotationsRemaining.get(accountPolicyKey) ??
@@ -3377,7 +3383,10 @@ export class TurnRecovery {
 			if (
 				allowModelFallback &&
 				retrySettings.modelFallback &&
-				retryFallbackAdmits(retrySettings.fallbackOn, AIError.is(id, AIError.Flag.UsageLimit)) &&
+				retryFallbackAdmits(
+					retrySettings.fallbackOn,
+					AIError.is(id, AIError.Flag.UsageLimit) && !accountBoundDenial,
+				) &&
 				!staleUsageLimit &&
 				!thinkingLoop &&
 				!sameModelSteerReplay &&
@@ -3397,7 +3406,7 @@ export class TurnRecovery {
 					this.noteRetryFallbackCooldown(currentSelector, usageCooldownMs ?? parsedRetryAfterMs, errorMessage);
 				}
 				switchedModel = await this.#tryRetryModelFallback(currentSelector, message, {
-					excludeProvider: longUsageLimitFallback ? currentModel.provider : undefined,
+					excludeProvider: accountBoundDenial || longUsageLimitFallback ? currentModel.provider : undefined,
 					pinFallback: classifierRefusal,
 					refusalWalk: classifierRefusal,
 					preserveFailedTurn,
@@ -3414,6 +3423,7 @@ export class TurnRecovery {
 						!sourceRateLimited &&
 						!classifierRefusal &&
 						!accountPolicyDenial &&
+						!accountBoundDenial &&
 						!(
 							(options?.fireworksFastFallback || options?.hardErrorFallback) &&
 							!this.isRetryableError(message)
@@ -3521,7 +3531,7 @@ export class TurnRecovery {
 			}
 		}
 		if (
-			(classifierRefusal || accountPolicyDenial) &&
+			(classifierRefusal || accountPolicyDenial || accountBoundDenial) &&
 			!switchedCredential &&
 			!switchedModel &&
 			!stripDemotedReasoning &&

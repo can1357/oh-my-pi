@@ -76,6 +76,10 @@ export async function pollOAuthDeviceCodeFlow<T>(options: OAuthDeviceCodeFlowOpt
 			if (options.signal?.aborted) {
 				throw new AIError.LoginCancelledError(DEVICE_FLOW_CANCEL_MESSAGE);
 			}
+			// The initial wait may have consumed the whole window: never call
+			// `poll` with an already-expired code (its abort signal does not
+			// synchronously prevent the POST).
+			if (deadline - Date.now() <= 0) break;
 		}
 		firstPoll = false;
 		if (options.signal?.aborted) {

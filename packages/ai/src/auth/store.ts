@@ -151,9 +151,10 @@ export type RefreshCheckpointReservation =
 /**
  * Durable no-replay checkpoint for strict single-use rotating refresh tokens
  * (Kilo/UTS). A reservation is recorded before the token is POSTed; only a
- * provider `429 temporarily_unavailable` converts it to a retry window, and
- * only a committed rotation retires it. An unresolved reservation blocks any
- * re-POST of that token.
+ * provider `429 temporarily_unavailable` converts it to a safe retry window.
+ * A successful fenced save need not clear it: the next reservation observes
+ * the persisted successor's fingerprint and supersedes it. An unresolved
+ * reservation (no retry deadline) blocks any re-POST of that token.
  */
 export interface CredentialRefreshCheckpointStore {
 	reserveRefreshCheckpoint(
@@ -170,10 +171,6 @@ export interface CredentialRefreshCheckpointStore {
 		retryAfterMs: number,
 		nowMs: number,
 	): void;
-	/** Permanently block a refresh token fingerprint (spent or outcome unknown). */
-	blockRefreshCheckpoint(credentialId: number, refreshFingerprint: string): void;
-	/** Retire a checkpoint after its token rotated and the successor persisted. */
-	clearRefreshCheckpoint(credentialId: number, refreshFingerprint: string): void;
 }
 
 /** Owner and expiry of a stored refresh lease row. */

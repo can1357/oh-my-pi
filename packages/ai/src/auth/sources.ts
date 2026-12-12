@@ -476,8 +476,6 @@ export class SourcedCredentialStore implements AuthCredentialStore {
 
 	readonly reserveRefreshCheckpoint?: CredentialRefreshCheckpointStore["reserveRefreshCheckpoint"];
 	readonly recordRefreshCheckpointRetry?: CredentialRefreshCheckpointStore["recordRefreshCheckpointRetry"];
-	readonly blockRefreshCheckpoint?: CredentialRefreshCheckpointStore["blockRefreshCheckpoint"];
-	readonly clearRefreshCheckpoint?: CredentialRefreshCheckpointStore["clearRefreshCheckpoint"];
 
 	readonly recordUsageSnapshots?: UsageLedgerStore["recordUsageSnapshots"];
 	readonly listUsageHistory?: UsageLedgerStore["listUsageHistory"];
@@ -546,12 +544,6 @@ export class SourcedCredentialStore implements AuthCredentialStore {
 		}
 		if (has(base, "recordRefreshCheckpointRetry")) {
 			this.recordRefreshCheckpointRetry = (...args) => base.recordRefreshCheckpointRetry(...args);
-		}
-		if (has(base, "blockRefreshCheckpoint")) {
-			this.blockRefreshCheckpoint = (...args) => base.blockRefreshCheckpoint(...args);
-		}
-		if (has(base, "clearRefreshCheckpoint")) {
-			this.clearRefreshCheckpoint = (...args) => base.clearRefreshCheckpoint(...args);
 		}
 
 		if (has(base, "tryUpdateAuthCredentialIfMatches")) {

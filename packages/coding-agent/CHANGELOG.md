@@ -9,6 +9,7 @@
 
 ### Changed
 
+- Local UTS Kilo sign-out now revokes the login at UTS (Disconnect); legacy refresh-less Kilo logins are only removed locally (Sign out); broker-managed Kilo rows must be managed outside this client. The RPC logout wire shape is unchanged ([#22695](https://github.com/can1357/oh-my-pi/pull/22695) by [@iscekic](https://github.com/iscekic)).
 - In Tern, `/tan` shows its card as soon as you send it, with animated dots until the tangent is named, instead of "Naming background tan…" and "Dispatched background tan …" lines in chat.
 - `omp usage` and `/usage` now show one Google AI Ultra monthly allowance and list each model's share below it. The status line shows the account total.
 - `/fast` and `/ultrafast` autocomplete now indicate when the current model has no matching speed tier

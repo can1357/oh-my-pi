@@ -116,12 +116,14 @@ describe("kilo UTS refresh checkpoint", () => {
 			state: "reserved",
 		});
 
-		fixture.store.blockRefreshCheckpoint?.(row.id, fingerprint);
+		// The re-reservation after the window is unresolved again: reserving
+		// the same fingerprint once more blocks instead of replaying.
 		expect(fixture.store.reserveRefreshCheckpoint?.(row.id, fingerprint, "owner-1", now + 60_000)).toEqual({
 			state: "blocked",
 		});
-		// A blocked checkpoint must never convert back to a retry window.
-		fixture.store.recordRefreshCheckpointRetry?.(row.id, fingerprint, "refresh", 30_000, now + 60_000);
+		// A late retry record from a non-owner must not convert the
+		// unresolved reservation into a safe window.
+		fixture.store.recordRefreshCheckpointRetry?.(row.id, fingerprint, "someone-else", 30_000, now + 60_000);
 		expect(fixture.store.reserveRefreshCheckpoint?.(row.id, fingerprint, "owner-1", now + 60_001)).toEqual({
 			state: "blocked",
 		});
@@ -171,7 +173,7 @@ describe("kilo UTS refresh no-replay through AuthStorage", () => {
 		globalThis.fetch = originalFetch;
 	});
 
-	it("posts a 429-reserved token only after the retry window, then rotates and clears the checkpoint", async () => {
+	it("posts a 429-reserved token only after the retry window, then rotates and supersedes the checkpoint on next reserve", async () => {
 		await fixture.store.upsertAuthCredential(
 			"kilo",
 			kiloCredential("personal", { orgId: "org-9", expires: Date.now() - 1000 }),
@@ -239,9 +241,21 @@ describe("kilo UTS refresh no-replay through AuthStorage", () => {
 		const [updated] = fixture.store.listAuthCredentials("kilo");
 		expect(updated?.credential).toMatchObject({ refresh: "rt-rotated", orgId: "org-9" });
 
-		using db = new Database(fixture.dbPath, { readonly: true });
-		const checkpoint = db.query("SELECT COUNT(*) AS n FROM auth_refresh_checkpoints").get() as { n: number };
-		expect(checkpoint.n).toBe(0);
+		// The save does not clear the checkpoint: it still names the spent
+		// token (unresolved), so a crash-rolled-back successor cannot replay.
+		{
+			using db = new Database(fixture.dbPath, { readonly: true });
+			const checkpoint = db
+				.query("SELECT fingerprint, retry_after_ms FROM auth_refresh_checkpoints WHERE credential_id = ?")
+				.get(row.id) as { fingerprint: string; retry_after_ms: number | null };
+			expect(checkpoint.fingerprint).toBe(sha256Hex("rt-personal"));
+			expect(checkpoint.retry_after_ms).toBeNull();
+		}
+		// The next reservation observes the persisted successor and supersedes.
+		expect(fixture.store.tryAcquireCredentialRefreshLease?.(row.id, "owner-next", Date.now() + 120_000)).toBe(true);
+		expect(fixture.store.reserveRefreshCheckpoint?.(row.id, sha256Hex("rt-rotated"), "owner-next", Date.now())).toEqual({
+			state: "reserved",
+		});
 	});
 
 	it("adopts the successor without POSTing when a peer rotates between read and reserve", async () => {
@@ -287,7 +301,6 @@ describe("kilo UTS refresh no-replay through AuthStorage", () => {
 				);
 				fixture.store.tryAcquireCredentialRefreshLease(credentialId, "peer-owner", nowMs + 60_000);
 				fixture.store.updateAuthCredential(credentialId, kiloCredential("successor", { orgId: "org-9" }));
-				fixture.store.clearRefreshCheckpoint?.(credentialId, fingerprint);
 				fixture.store.releaseCredentialRefreshLease(credentialId, "peer-owner");
 			}
 			const result = originalReserve(...args);
@@ -364,15 +377,8 @@ describe("kilo UTS refresh no-replay through AuthStorage", () => {
 			expect(tokenPosts).toBe(0);
 			// The lease was left/released by the outer finally, not held by a leaked loop.
 			expect(fixture.store.getCredentialRefreshLeaseHolder?.(row.id)).toBeUndefined();
-			// Wait past the first renewal interval (5s): a leaked renewal loop would
-			// have renewed by now; a leaked backstop would reject unhandled at 60s
-			// (same un-armed-timer defect, here proven via the renewal loop and the
-			// clean, immediate unwind). This one real wall-clock wait is deliberate:
-			// lease renewal delays through `node:timers/promises` `scheduler.wait`,
-			// which does not use the global `setTimeout` that fake timers replace,
-			// so fake time cannot advance it to the renewal point. The asserted
-			// condition is the renewal call count, not elapsed time itself.
-			await Bun.sleep(5_200);
+			// The reservation precedes arming the renewal loop and backstop, so
+			// the unwind is immediate: no renewal was ever scheduled or fired.
 			expect(renewCalls).toBe(0);
 			expect(rejections).toEqual([]);
 		} finally {
@@ -381,4 +387,133 @@ describe("kilo UTS refresh no-replay through AuthStorage", () => {
 			renewSpy.mockRestore();
 		}
 	}, 15_000);
+
+	it("retries the checkpoint cooldown write on SQLITE_BUSY and surfaces the saved cooldown as transient", async () => {
+		await fixture.store.upsertAuthCredential(
+			"kilo",
+			kiloCredential("personal", { orgId: "org-9", expires: Date.now() - 1000 }),
+		);
+		await fixture.auth.credentials.reload();
+		const [row] = fixture.store.listAuthCredentials("kilo");
+		if (!row) throw new Error("missing kilo row");
+
+		let tokenPosts = 0;
+		globalThis.fetch = (async () => {
+			tokenPosts += 1;
+			return new Response(JSON.stringify({ error: "temporarily_unavailable" }), {
+				status: 429,
+				headers: { "Retry-After": "30", "content-type": "application/json" },
+			});
+		}) as unknown as typeof fetch;
+
+		// The first cooldown write hits a busy store; only the write retries.
+		const originalRecord = fixture.store.recordRefreshCheckpointRetry.bind(fixture.store);
+		let recordCalls = 0;
+		const recordSpy = vi.spyOn(fixture.store, "recordRefreshCheckpointRetry").mockImplementation((...args) => {
+			recordCalls += 1;
+			if (recordCalls === 1) {
+				throw Object.assign(new Error("database is locked"), { code: "SQLITE_BUSY" });
+			}
+			return originalRecord(...args);
+		});
+		try {
+			await fixture.auth.oauth.refresh(row.id).catch(() => undefined);
+		} finally {
+			recordSpy.mockRestore();
+		}
+		expect(recordCalls).toBeGreaterThanOrEqual(2);
+		expect(tokenPosts).toBe(1);
+		{
+			using db = new Database(fixture.dbPath, { readonly: true });
+			const checkpoint = db
+				.query("SELECT retry_after_ms FROM auth_refresh_checkpoints WHERE credential_id = ?")
+				.get(row.id) as { retry_after_ms: number | null };
+			expect(checkpoint.retry_after_ms).toBeGreaterThan(Date.now());
+		}
+
+		// The saved cooldown classifies transient through public key resolution
+		// instead of reading as a missing credential, and never re-POSTs.
+		await expect(fixture.auth.keys.getWithCredential("kilo")).rejects.toThrow("temporarily unavailable");
+		expect(tokenPosts).toBe(1);
+	});
+
+	it("does not adopt the unchanged bearer when the reservation fence goes stale", async () => {
+		await fixture.store.upsertAuthCredential(
+			"kilo",
+			kiloCredential("personal", { orgId: "org-9", expires: Date.now() - 1000 }),
+		);
+		await fixture.auth.credentials.reload();
+		const [row] = fixture.store.listAuthCredentials("kilo");
+		if (!row) throw new Error("missing kilo row");
+
+		let tokenPosts = 0;
+		globalThis.fetch = (async () => {
+			tokenPosts += 1;
+			return Response.json({ refresh_token: "rt-rotated", issued_tokens: [] });
+		}) as unknown as typeof fetch;
+
+		// Lose the lease between read and reserve without any rotation: the
+		// unchanged row must not be adopted as a fresh successor.
+		const originalReserve = fixture.store.reserveRefreshCheckpoint.bind(fixture.store);
+		const reserveSpy = vi.spyOn(fixture.store, "reserveRefreshCheckpoint").mockImplementation((...args) => {
+			const [credentialId, , owner] = args;
+			fixture.store.releaseCredentialRefreshLease(credentialId, owner);
+			return originalReserve(...args);
+		});
+		try {
+			await expect(fixture.auth.oauth.refresh(row.id)).rejects.toThrow("lost ownership");
+			expect(tokenPosts).toBe(0);
+		} finally {
+			reserveSpy.mockRestore();
+		}
+	});
+
+	it("rotates the second expired row when the first is checkpoint-blocked", async () => {
+		await fixture.store.upsertAuthCredential(
+			"kilo",
+			kiloCredential("org-a", { orgId: "org-a", email: "a@example.com", expires: Date.now() - 1000 }),
+		);
+		await fixture.store.upsertAuthCredential(
+			"kilo",
+			kiloCredential("org-b", { orgId: "org-b", email: "b@example.com", expires: Date.now() - 1000 }),
+		);
+		await fixture.auth.credentials.reload();
+		const rows = fixture.store.listAuthCredentials("kilo");
+		const [rowA, rowB] = rows;
+		if (!rowA || !rowB) throw new Error("missing kilo rows");
+
+		// Row A carries an unresolved reservation from an interrupted exchange.
+		const now = Date.now();
+		expect(fixture.store.tryAcquireCredentialRefreshLease(rowA.id, "owner-x", now + 120_000)).toBe(true);
+		expect(fixture.store.reserveRefreshCheckpoint(rowA.id, sha256Hex("rt-org-a"), "owner-x", now)).toEqual({
+			state: "reserved",
+		});
+		fixture.store.releaseCredentialRefreshLease(rowA.id, "owner-x");
+
+		const postedRefreshTokens: Array<string | null> = [];
+		globalThis.fetch = (async (_input: string | URL | Request, init?: RequestInit) => {
+			const params = new URLSearchParams(String(init?.body ?? ""));
+			postedRefreshTokens.push(params.get("refresh_token"));
+			return Response.json({
+				refresh_token: "rt-org-b-rotated",
+				refresh_token_expires_in: 86_400,
+				issued_tokens: [
+					{
+						access_token: jwt({ sub: SUB, org: "org-b", exp: 4_102_444_800 }),
+						token_type: "Bearer",
+						scope: "kilo-gateway:inference",
+						audience: "kilo-gateway",
+						expires_in: 3600,
+					},
+				],
+			});
+		}) as unknown as typeof fetch;
+
+		const resolved = await fixture.auth.keys.getWithCredential("kilo");
+		expect(resolved?.credentialId).toBe(rowB.id);
+		// Only row B ever POSTed; row A's blocked token was never replayed.
+		expect(postedRefreshTokens).toEqual(["rt-org-b"]);
+		const updatedB = fixture.store.listAuthCredentials("kilo").find(entry => entry.id === rowB.id);
+		expect(updatedB?.credential).toMatchObject({ refresh: "rt-org-b-rotated", orgId: "org-b" });
+	});
 });

@@ -401,4 +401,72 @@ describe("streamSimple resolver auth retry", () => {
 		expect(thrown).toMatchObject({ message: expect.stringMatching(/No API key for provider/) });
 		expect(attempts).toHaveLength(0);
 	});
+
+	describe("account-bound Kilo auth retry", () => {
+		const kiloModel = { ...model, provider: "kilo" };
+		const rowA = { apiKey: "key-a", credentialId: 11, oauthAccess: "access-a" };
+		const rowB = { apiKey: "key-b", credentialId: 12, oauthAccess: "access-b" };
+		/** Initial resolve serves row A; every error resolve hands back `onError(ctx)`. */
+		const kiloResolver =
+			(onError: (ctx: ApiKeyResolveContext) => ApiKeyResolution) =>
+			(ctx: ApiKeyResolveContext): ApiKeyResolution =>
+				ctx.error === undefined ? rowA : onError(ctx);
+
+		it("does not invoke the resolver again on a quota-worded 403", async () => {
+			const attempts = provider(() =>
+				errorMessage("403 usage_limit_reached: you have hit your Kilo usage limit, insufficient_quota", 403),
+			);
+			const { contexts, result } = await run(kiloResolver(() => rowB), kiloModel);
+			expect(contexts.filter(ctx => ctx.error !== undefined)).toHaveLength(0);
+			expect(keysOf(attempts)).toEqual(["key-a"]);
+			expect(result?.stopReason).toBe("error");
+			expect(result?.errorMessage).toContain("403");
+		});
+
+		it("allows one exact-row refresh on 401 and replays only with the fresh bearer", async () => {
+			const attempts = provider((key, attempt) => (attempt === 1 ? errorMessage("401 unauthorized", 401) : "ok"));
+			const { contexts, result } = await run(
+				kiloResolver(() => ({ apiKey: "key-a2", credentialId: 11, oauthAccess: "access-a2" })),
+				kiloModel,
+			);
+			expect(keysOf(attempts)).toEqual(["key-a", "key-a2"]);
+			expect(result?.stopReason).toBe("stop");
+			const retryContext = contexts.find(ctx => ctx.error !== undefined);
+			expect(retryContext?.lastChance).toBe(false);
+			expect(retryContext?.exactCredentialId).toBe(11);
+			expect(retryContext?.rejectedAccessToken).toBe("access-a");
+		});
+
+		it("never rotates to a sibling when the exact-row refresh fails", async () => {
+			const attempts = provider(() => errorMessage("401 unauthorized", 401));
+			const { contexts, result } = await run(kiloResolver(() => rowB), kiloModel);
+			expect(keysOf(attempts)).toEqual(["key-a"]);
+			expect(result?.stopReason).toBe("error");
+			expect(contexts.filter(ctx => ctx.error !== undefined)).toHaveLength(1);
+			expect(contexts.find(ctx => ctx.error !== undefined)?.lastChance).toBe(false);
+		});
+
+		it("rejects an unchanged bearer from the exact-row refresh", async () => {
+			const attempts = provider(() => errorMessage("401 unauthorized", 401));
+			const { result } = await run(
+				kiloResolver(() => ({ apiKey: "key-a2", credentialId: 11, oauthAccess: "access-a" })),
+				kiloModel,
+			);
+			expect(keysOf(attempts)).toEqual(["key-a"]);
+			expect(result?.stopReason).toBe("error");
+		});
+
+		it("surfaces the original 401 when the exact-row refresh throws", async () => {
+			const attempts = provider(() => errorMessage("401 unauthorized", 401));
+			const { result } = await run(
+				kiloResolver(() => {
+					throw new Error("refresh unavailable");
+				}),
+				kiloModel,
+			);
+			expect(keysOf(attempts)).toEqual(["key-a"]);
+			expect(result?.stopReason).toBe("error");
+			expect(result?.errorMessage).toContain("401");
+		});
+	});
 });

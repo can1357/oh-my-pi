@@ -490,7 +490,9 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			);
 			expect(await recovery.recordUsageLimitOutcome(failed)).toBe(false);
 			expect(mark).not.toHaveBeenCalled();
-			await recovery.handleRetryableError(failed);
+			// No same-provider replay either: handling declines outright
+			// instead of backing off and resending on the Kilo model.
+			expect(await recovery.handleRetryableError(failed)).toBe(false);
 			expect(mark).not.toHaveBeenCalled();
 			expect(rotate).not.toHaveBeenCalled();
 		});

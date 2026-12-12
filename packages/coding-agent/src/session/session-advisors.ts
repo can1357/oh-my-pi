@@ -41,6 +41,7 @@ import type {
 import { completeSimple, isUsageLimitOutcome, resolveModelServiceTier, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
+import { providerAccountBoundAuthDenial } from "@oh-my-pi/pi-catalog/compat/auth";
 import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { extractHttpStatusFromError, logger, prompt } from "@oh-my-pi/pi-utils";
 import type { AdvisorConfig } from "../advisor/advisor-config-types";
@@ -2305,14 +2306,15 @@ export class SessionAdvisors {
 				})
 			: AIError.classify(error, currentModel.api);
 		if (AIError.is(errorId, AIError.Flag.Abort) || AIError.is(errorId, AIError.Flag.UserInterrupt)) return false;
-		// Every Kilo Gateway 403 is bound to the credential's account/org
-		// choice, even with usage/policy wording: short-circuit before any
-		// quota mutation or sibling rotation, mirroring turn-recovery.
-		const kilo403 =
-			currentModel.provider === "kilo" &&
-			(assistantFailure?.errorStatus ??
-				(assistantFailure ? AIError.status({ message }) : extractHttpStatusFromError(error))) === 403;
-		if (kilo403) return false;
+		// Account-bound providers (KDL `auth-retry "account-bound"`): a covered
+		// 401/403 binds to this credential's account/org choice, even with
+		// usage/policy wording. Skip quota mutations and sibling rotation,
+		// but preserve configured cross-provider model fallback below.
+		const accountBoundDenial = providerAccountBoundAuthDenial(
+			currentModel.provider,
+			assistantFailure?.errorStatus ??
+				(assistantFailure ? AIError.status({ message }) : extractHttpStatusFromError(error)),
+		);
 		// Text-ambiguous overflows waive the veto; usage-backed do not — see AIError.isTextAmbiguousContextOverflow (#9235).
 		const contextWindow = currentModel.contextWindow ?? 0;
 		const overflowVeto =
@@ -2324,7 +2326,7 @@ export class SessionAdvisors {
 		}
 
 		const accountPolicyDenial = AIError.is(errorId, AIError.Flag.AccountPolicy);
-		if (accountPolicyDenial) {
+		if (accountPolicyDenial && !accountBoundDenial) {
 			const rotation = await this.#host.modelRegistry.authStorage.limits.rotate(
 				currentModel.provider,
 				advisor.providerSessionId,
@@ -2335,8 +2337,9 @@ export class SessionAdvisors {
 
 		const retryAfterMs = extractProviderRetryHint(currentModel.provider, message, currentModel.baseUrl);
 		const usageLimit =
-			AIError.is(errorId, AIError.Flag.UsageLimit) ||
-			isUsageLimitOutcome(extractHttpStatusFromError(error), message);
+			!accountBoundDenial &&
+			(AIError.is(errorId, AIError.Flag.UsageLimit) ||
+				isUsageLimitOutcome(extractHttpStatusFromError(error), message));
 		let usageRetryAtMs: number | undefined;
 		let usageBlockedUntilMs: number | undefined;
 		let usageRequestedBlockedUntilMs: number | undefined;
@@ -2368,7 +2371,8 @@ export class SessionAdvisors {
 		// "Codex is at capacity" with Retry-After) clears on its own: wait out the
 		// stated window like the primary retry loop instead of burning the
 		// runtime's three 1s retries and dropping the batch.
-		const timedRateLimit = !usageLimit && retryAfterMs !== undefined && AIError.is(errorId, AIError.Flag.Transient);
+		const timedRateLimit =
+			!usageLimit && !accountBoundDenial && retryAfterMs !== undefined && AIError.is(errorId, AIError.Flag.Transient);
 		if (!assistantFailure && !accountPolicyDenial && !usageLimit && !timedRateLimit) return false;
 
 		const currentSelector = formatRetryFallbackSelector(currentModel, advisor.thinkingLevel);
@@ -2397,7 +2401,7 @@ export class SessionAdvisors {
 					)
 				: Promise.resolve(false);
 		if (!retrySettings.enabled || !retrySettings.modelFallback) return waitOrDecline();
-		if (!retryFallbackAdmits(retrySettings.fallbackOn, usageLimit)) return waitOrDecline();
+		if (!retryFallbackAdmits(retrySettings.fallbackOn, usageLimit && !accountBoundDenial)) return waitOrDecline();
 		// Same two-key walk the main loop uses: the chain that owns this advisor's
 		// active fallback, then the chain the current model owns. Without the
 		// second key an advisor that lands on the last entry of one chain never
@@ -2425,6 +2429,9 @@ export class SessionAdvisors {
 				const resolved = resolveModelOverride([selector.raw], this.#host.modelRegistry, this.#host.settings);
 				const candidate = resolved.model ?? this.#host.modelRegistry.find(selector.provider, selector.id);
 				if (!candidate || modelsAreEqual(candidate, currentModel)) continue;
+				// Account-bound denials never replay on the same provider,
+				// before any key resolution for that candidate.
+				if (accountBoundDenial && candidate.provider === currentModel.provider) continue;
 				if (cfgOffline.get(this.#host.settings) && candidate.provider !== this.#host.agent.state.model?.provider)
 					continue;
 				if (!this.#canReplayAdvisorHistory(advisor, candidate)) continue;

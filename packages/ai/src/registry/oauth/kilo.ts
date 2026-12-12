@@ -9,6 +9,7 @@ import { type } from "@oh-my-pi/omptype";
 import { REMOTE_REFRESH_SENTINEL } from "../../auth/types";
 import * as AIError from "../../error";
 import type { FetchImpl } from "../../types";
+import { getRetryAfterMsFromHeaders } from "../../utils/retry-after";
 import { OAuthCallbackFlow } from "./callback-server";
 import { pollOAuthDeviceCodeFlow } from "./device-code";
 import { generatePKCE } from "./pkce";
@@ -80,30 +81,23 @@ function oauthProblem(
 }
 
 /** Transient refresh failure carrying the provider's Retry-After window. */
-export class KiloRetryAfterError extends AIError.OAuthError {
-	readonly retryAfterMs: number;
-	constructor(retryAfterMs: number) {
-		super(`Kilo token endpoint temporarily unavailable; retry after ${Math.ceil(retryAfterMs / 1000)}s`, {
-			kind: "token-refresh",
-			provider: "kilo",
-			status: 429,
-			code: "temporarily_unavailable",
-			definitive: false,
-		});
-		this.name = "KiloRetryAfterError";
-		this.retryAfterMs = retryAfterMs;
-	}
-}
+export const KiloRetryAfterError = AIError.OAuthRetryAfterError;
 
 function retryAfterMsFrom(response: Response): number {
-	const header = response.headers.get("Retry-After")?.trim();
-	if (!header) return DEFAULT_REFRESH_RETRY_AFTER_MS;
-	const seconds = Number(header);
-	if (Number.isFinite(seconds) && seconds >= 0) return Math.max(0, seconds * 1000);
-	const at = Date.parse(header);
-	if (Number.isFinite(at)) return Math.max(0, at - Date.now());
+	const parsed = getRetryAfterMsFromHeaders(response.headers);
+	if (parsed !== undefined) return parsed;
+	// The central parser drops a zero delay; a provider `Retry-After: 0`
+	// still means "retry now" rather than the default window.
+	if (response.headers.get("Retry-After")?.trim() === "0") return 0;
 	return DEFAULT_REFRESH_RETRY_AFTER_MS;
 }
+
+const kiloClaimsSchema = type({
+	sub: "string",
+	"org?": "string",
+	"email?": "string",
+	"exp?": "number",
+});
 
 interface KiloClaims {
 	sub: string;
@@ -116,16 +110,18 @@ export function decodeKiloClaims(accessToken: string): KiloClaims | undefined {
 	const parts = accessToken.split(".");
 	if (parts.length !== 3) return undefined;
 	try {
-		const payload = JSON.parse(
+		// Identity hints from the TLS token response only: parse the payload
+		// as unknown and validate it; this is not JWT signature verification.
+		const raw: unknown = JSON.parse(
 			new TextDecoder("utf-8").decode(Uint8Array.fromBase64(parts[1], { alphabet: "base64url" })),
-		) as Record<string, unknown>;
-		const sub = typeof payload.sub === "string" ? payload.sub : undefined;
-		if (!sub) return undefined;
+		);
+		const payload = kiloClaimsSchema(raw);
+		if (payload instanceof type.errors || payload.sub.length === 0) return undefined;
 		return {
-			sub,
-			org: typeof payload.org === "string" && payload.org.length > 0 ? payload.org : undefined,
-			email: typeof payload.email === "string" && payload.email.length > 0 ? payload.email : undefined,
-			expSeconds: typeof payload.exp === "number" ? payload.exp : undefined,
+			sub: payload.sub,
+			org: payload.org !== undefined && payload.org.length > 0 ? payload.org : undefined,
+			email: payload.email !== undefined && payload.email.length > 0 ? payload.email : undefined,
+			expSeconds: payload.exp,
 		};
 	} catch {
 		return undefined;
@@ -179,7 +175,10 @@ async function enrichFromProfile(
 			email: profile.account.email ?? base.email,
 			orgName: profile.organization?.name,
 		};
-	} catch {
+	} catch (error) {
+		// Caller cancellation is not an optional profile outage: a cancelled
+		// login must never fall back to JWT labels and persist an account.
+		if (signal?.aborted) throw error;
 		return { email: base.email };
 	}
 }
@@ -187,8 +186,17 @@ async function enrichFromProfile(
 async function credentialsFromTokenResponse(
 	raw: unknown,
 	fetchImpl: FetchImpl,
-	options: { enrichProfile?: boolean; signal?: AbortSignal; stored?: OAuthCredentials } = {},
+	options: {
+		enrichProfile?: boolean;
+		signal?: AbortSignal;
+		stored?: OAuthCredentials;
+		/** The refresh token just posted; a response repeating it proves no rotation. */
+		postedRefreshToken?: string;
+	} = {},
 ): Promise<OAuthCredentials> {
+	// Capture receipt before parsing or optional profile enrichment so a
+	// slow profile cannot extend the recorded bearer lifetime.
+	const receivedAtMs = Date.now();
 	const parsed = tokenResponseSchema(raw);
 	if (parsed instanceof type.errors) throw schemaMalformed("token");
 	if (parsed.refresh_token_expires_in !== undefined && !(parsed.refresh_token_expires_in > 0)) {
@@ -203,6 +211,12 @@ async function credentialsFromTokenResponse(
 	}
 	if (!parsed.refresh_token) {
 		throw oauthProblem("Kilo token response is missing a refresh token", {
+			kind: "validation",
+			definitive: true,
+		});
+	}
+	if (options.postedRefreshToken !== undefined && parsed.refresh_token === options.postedRefreshToken) {
+		throw oauthProblem("Kilo refresh returned the same refresh token that was posted; refusing to save it", {
 			kind: "validation",
 			definitive: true,
 		});
@@ -236,12 +250,20 @@ async function credentialsFromTokenResponse(
 				options.signal,
 			)
 		: { email: claims.email, orgName: stored?.orgName };
-	const expires =
-		typeof inference.expires_in === "number" && inference.expires_in > 0
-			? Date.now() + inference.expires_in * 1000
-			: claims.expSeconds !== undefined
-				? claims.expSeconds * 1000
-				: Date.now();
+	options.signal?.throwIfAborted();
+	// Expiry is the earlier valid deadline: receipt plus `expires_in`, capped
+	// by the JWT `exp`. Missing or already-expired deadlines are unusable.
+	const deadlines: number[] = [];
+	if (typeof inference.expires_in === "number" && inference.expires_in > 0) {
+		deadlines.push(receivedAtMs + inference.expires_in * 1000);
+	}
+	if (claims.expSeconds !== undefined && claims.expSeconds > 0) {
+		deadlines.push(claims.expSeconds * 1000);
+	}
+	const expires = deadlines.length > 0 ? Math.min(...deadlines) : undefined;
+	if (expires === undefined || expires <= receivedAtMs) {
+		throw oauthProblem("Kilo token response has no usable expiry", { kind: "validation", definitive: true });
+	}
 	const grantedScopes = [INFERENCE_SCOPE, ...(profileToken ? [PROFILE_SCOPE] : [])];
 	return {
 		// Deliberately no `refreshExpires`: UTS enforces a sliding idle expiry
@@ -304,8 +326,6 @@ class KiloCallbackFlow extends OAuthCallbackFlow {
 			callbackHostname: "127.0.0.1",
 			callbackPath: "/callback",
 			expectedIssuer: KILO_UTS_ISSUER,
-			disableLaunchRoute: true,
-			disableManualInput: true,
 		});
 	}
 
@@ -540,7 +560,11 @@ export async function refreshKiloToken(credentials: OAuthCredentials, signal?: A
 		});
 	}
 	const raw = await readJson(response);
-	return credentialsFromTokenResponse(raw, fetchImpl, { stored: credentials, signal });
+	return credentialsFromTokenResponse(raw, fetchImpl, {
+		stored: credentials,
+		signal,
+		postedRefreshToken: storedRefresh,
+	});
 }
 
 export async function signOutKilo(credentials: OAuthCredentials, options: SignOutOptions = {}): Promise<void> {
@@ -557,7 +581,7 @@ export async function signOutKilo(credentials: OAuthCredentials, options: SignOu
 			{ kind: "configuration" },
 		);
 	}
-	const fetchImpl: FetchImpl = options.fetch ?? fetch;
+	const fetchImpl: FetchImpl = fetch;
 	let response: Response;
 	try {
 		response = await postForm(

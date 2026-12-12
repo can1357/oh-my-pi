@@ -1,6 +1,7 @@
 auth "kilo" {
 	name "Kilo Gateway"
 	org-scoped-identity #true
+	auth-retry "account-bound"
 	login "custom" hook="kilo"
 	refresh hook="kilo"
 	sign-out hook="kilo" label="Disconnect Kilo Gateway"

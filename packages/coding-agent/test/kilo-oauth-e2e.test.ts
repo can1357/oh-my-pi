@@ -9,9 +9,8 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { complete } from "@oh-my-pi/pi-ai";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { startTestBroker } from "./helpers/t-coding-agen-41";
 
 const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
 const kiloPreload = path.resolve(import.meta.dir, "fixtures/kilo-oauth-e2e-preload.ts");
@@ -98,7 +97,26 @@ function startFixture() {
 				});
 			}
 			if (url.pathname === "/revoke") return new Response(null, { status: 200 });
-			if (url.pathname === "/api/v1/chat/completions") {
+			if (url.pathname === "/api/gateway/models") {
+				return Response.json({
+					object: "list",
+					data: [
+						{
+							id: "kilo-oauth-fixture",
+							object: "model",
+							created: 0,
+							owned_by: "kilo",
+							name: "Kilo OAuth Fixture",
+							context_length: 200_000,
+							max_completion_tokens: 1024,
+							pricing: { unit: "per_token", prompt: 0, completion: 0 },
+						},
+					],
+				});
+			}
+			// Inference is accepted only at the catalog's `/api/gateway` alias:
+			// routing it to `/api/v1` instead must fail this fixture.
+			if (url.pathname === "/api/gateway/chat/completions") {
 				const frame = (delta: unknown, finish: string | null) =>
 					`data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 0, model: "m", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
 				return new Response(
@@ -118,21 +136,43 @@ function lineReader(stream: ReadableStream<Uint8Array>) {
 	const lines: string[] = [];
 	const seen: string[] = [];
 	let buffer = "";
-	const waiters: Array<(line: string) => void> = [];
-	void (async () => {
-		for await (const chunk of stream) {
-			buffer += new TextDecoder().decode(chunk);
-			let newline = buffer.indexOf("\n");
-			while (newline >= 0) {
-				const line = buffer.slice(0, newline).replace(/\r$/, "");
-				seen.push(line);
-				buffer = buffer.slice(newline + 1);
-				const waiter = waiters.shift();
-				if (waiter) waiter(line);
-				else lines.push(line);
-				newline = buffer.indexOf("\n");
-			}
+	let streamError: Error | undefined;
+	const decoder = new TextDecoder("utf-8");
+	const waiters: Array<{
+		predicate: (line: string) => boolean;
+		resolve: (line: string) => void;
+		reject: (error: Error) => void;
+	}> = [];
+	const deliver = (line: string): void => {
+		seen.push(line);
+		const index = waiters.findIndex(waiter => waiter.predicate(line));
+		if (index >= 0) {
+			const [waiter] = waiters.splice(index, 1);
+			waiter?.resolve(line);
+		} else {
+			lines.push(line);
 		}
+	};
+	void (async () => {
+		try {
+			for await (const chunk of stream) {
+				buffer += decoder.decode(chunk, { stream: true });
+				let newline = buffer.indexOf("\n");
+				while (newline >= 0) {
+					deliver(buffer.slice(0, newline).replace(/\r$/, ""));
+					buffer = buffer.slice(newline + 1);
+					newline = buffer.indexOf("\n");
+				}
+			}
+			buffer += decoder.decode();
+			if (buffer.length > 0) deliver(buffer.replace(/\r$/, ""));
+		} catch (error) {
+			streamError = error instanceof Error ? error : new Error(String(error));
+		}
+		// EOF or stream error: every pending (and future unmatched) read
+		// rejects instead of hanging until the test timeout.
+		streamError ??= new Error("child stdout ended before a matching line arrived");
+		for (const waiter of waiters.splice(0)) waiter.reject(streamError);
 	})();
 	return {
 		lines,
@@ -140,19 +180,77 @@ function lineReader(stream: ReadableStream<Uint8Array>) {
 		nextLine(predicate: (line: string) => boolean): Promise<string> {
 			const index = lines.findIndex(predicate);
 			if (index >= 0) return Promise.resolve(lines.splice(index, 1)[0]);
-			const { promise, resolve } = Promise.withResolvers<string>();
-			const check = (line: string) => {
-				if (predicate(line)) resolve(line);
-				else waiters.push(check);
-			};
-			waiters.push(check);
+			if (streamError) return Promise.reject(streamError);
+			const { promise, resolve, reject } = Promise.withResolvers<string>();
+			waiters.push({ predicate, resolve, reject });
 			return promise;
 		},
 	};
 }
 
+/** Every spawned child, registered at spawn so teardown can always reap it. */
+const liveChildren = new Set<Bun.Subprocess<"pipe", "pipe", "pipe">>();
+const childStderr = new Map<Bun.Subprocess<"pipe", "pipe", "pipe">, string>();
+const childStderrDone = new Map<Bun.Subprocess<"pipe", "pipe", "pipe">, Promise<void>>();
+
+function trackChild<T extends Bun.Subprocess<"pipe", "pipe", "pipe">>(proc: T): T {
+	liveChildren.add(proc);
+	childStderr.set(proc, "");
+	const decoder = new TextDecoder("utf-8");
+	const done = (async () => {
+		try {
+			for await (const chunk of proc.stderr as ReadableStream<Uint8Array>) {
+				childStderr.set(proc, (childStderr.get(proc) ?? "") + decoder.decode(chunk, { stream: true }));
+			}
+			childStderr.set(proc, (childStderr.get(proc) ?? "") + decoder.decode());
+		} catch {
+			// The buffer keeps whatever arrived before the stream failed.
+		}
+	})();
+	childStderrDone.set(proc, done);
+	void proc.exited.then(() => {
+		liveChildren.delete(proc);
+	});
+	return proc;
+}
+
+async function stderrOf(proc: Bun.Subprocess<"pipe", "pipe", "pipe">): Promise<string> {
+	await childStderrDone.get(proc);
+	return childStderr.get(proc) ?? "";
+}
+
 let cleanup: (() => Promise<void>) | undefined;
 afterEach(async () => {
+	// Reap every child on every exit path before fixtures stop: close stdin
+	// or terminate, await `.exited`, and drain stderr, with short deadlines.
+	for (const proc of [...liveChildren]) {
+		try {
+			proc.stdin.end();
+		} catch {
+			// Already closed.
+		}
+		try {
+			proc.kill("SIGTERM");
+		} catch {
+			// Already exited.
+		}
+		const exited = await Promise.race([
+			proc.exited.then(() => true),
+			Bun.sleep(2_000).then(() => false),
+		]);
+		if (!exited) {
+			try {
+				proc.kill("SIGKILL");
+			} catch {
+				// Already exited.
+			}
+			await Promise.race([proc.exited, Bun.sleep(2_000)]);
+		}
+		await Promise.race([childStderrDone.get(proc), Bun.sleep(2_000)]);
+		liveChildren.delete(proc);
+		childStderr.delete(proc);
+		childStderrDone.delete(proc);
+	}
 	await cleanup?.();
 	cleanup = undefined;
 });
@@ -207,22 +305,43 @@ function spawnCli(agentDir: string, args: string[], env: Record<string, string>)
 	fs.mkdirSync(agentDir, { recursive: true });
 	if (env.HOME) fs.mkdirSync(env.HOME, { recursive: true });
 	if (env.TMPDIR) fs.mkdirSync(env.TMPDIR, { recursive: true });
-	return Bun.spawn([process.execPath, "--preload", kiloPreload, cliEntry, ...args], {
-		cwd: agentDir,
-		env,
-		stdin: "pipe",
-		stdout: "pipe",
-		stderr: "pipe",
-		timeout: 90_000,
+	return trackChild(
+		Bun.spawn([process.execPath, "--preload", kiloPreload, cliEntry, ...args], {
+			cwd: agentDir,
+			env,
+			stdin: "pipe",
+			stdout: "pipe",
+			stderr: "pipe",
+			timeout: 90_000,
+		}),
+	);
+}
+
+interface RpcLogoutResponse {
+	success?: boolean;
+	error?: string;
+	data?: { accounts?: Array<Record<string, unknown>> };
+}
+
+/** Read the next RPC response frame by parsed id, never by substring. */
+async function rpcLine(
+	reader: { nextLine(predicate: (line: string) => boolean): Promise<string> },
+	id: number,
+): Promise<RpcLogoutResponse> {
+	const line = await reader.nextLine(candidate => {
+		try {
+			const parsed: unknown = JSON.parse(candidate);
+			return typeof parsed === "object" && parsed !== null && "id" in parsed && parsed.id === id;
+		} catch {
+			return false;
+		}
 	});
+	const parsed: unknown = JSON.parse(line);
+	return typeof parsed === "object" && parsed !== null ? (parsed as RpcLogoutResponse) : {};
 }
 
 async function runToExit(proc: Bun.Subprocess<"pipe", "pipe", "pipe">): Promise<{ stdout: string; stderr: string }> {
-	const [stdout, stderr, code] = await Promise.all([
-		new Response(proc.stdout).text(),
-		new Response(proc.stderr).text(),
-		proc.exited,
-	]);
+	const [stdout, stderr, code] = await Promise.all([new Response(proc.stdout).text(), stderrOf(proc), proc.exited]);
 	expect(code, stderr).toBe(0);
 	return { stdout, stderr };
 }
@@ -321,7 +440,7 @@ describe.skipIf(process.platform === "win32")("kilo UTS CLI end-to-end", () => {
 		expect(redirectUri).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/callback$/);
 		const callback = await fetch(`${redirectUri}?iss=${UTS_ISSUER}&state=${state}&code=code-1`);
 		expect(callback.status).toBe(200);
-		const [loginStderr, loginCode] = await Promise.all([new Response(login.stderr).text(), login.exited]);
+		const [loginStderr, loginCode] = await Promise.all([stderrOf(login), login.exited]);
 		expect(loginCode, loginStderr).toBe(0);
 		expect(loginLines.seen.join("\n")).toContain("Logged in");
 		const tokenPost = fixture.requests.find(r => r.path === "/token" && r.body.includes("authorization_code"));
@@ -350,27 +469,22 @@ describe.skipIf(process.platform === "win32")("kilo UTS CLI end-to-end", () => {
 		expect(new URLSearchParams(refreshPost?.body ?? "").get("refresh_token")).toBe("rt-loopback");
 		expect(refreshPost?.authorization).toBeNull();
 
-		// Inference with the minted bearer: gateway sees the bearer, never an org header.
-		const model = buildModel({
-			id: "kilo-e2e",
-			name: "kilo-e2e",
-			api: "openai-completions",
-			provider: "kilo",
-			baseUrl: `${fixture.base}/api/v1`,
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 200_000,
-			maxTokens: 1024,
-		});
-		const answer = await complete(
-			model,
-			{ messages: [{ role: "user", content: "hi", timestamp: 0 }] },
-			{ apiKey: access },
+		// Inference through the real CLI with the stored login: the catalog
+		// supplies `kilo-oauth-fixture` from `/api/gateway/models` and routes
+		// the chat POST to its `/api/gateway` alias. No model is built here
+		// and no bearer is passed to the child; the fixture sees the fresh
+		// inference bearer, the fixture model, and no organization header.
+		const answer = await runToExit(
+			spawnCli(agentDir, ["-p", "--provider", "kilo", "--model", "kilo-oauth-fixture", "hi"], {
+				...baseEnv,
+				CI: "true",
+			}),
 		);
-		expect(answer.content).toEqual([{ type: "text", text: "hi" }]);
-		const inference = fixture.requests.find(r => r.path === "/api/v1/chat/completions");
+		expect(answer.stdout).toContain("hi");
+		expect(fixture.requests.some(r => r.path === "/api/v1/chat/completions")).toBe(false);
+		const inference = fixture.requests.find(r => r.path === "/api/gateway/chat/completions");
 		expect(inference?.authorization).toBe(`Bearer ${access}`);
+		expect(JSON.parse(inference?.body ?? "{}")).toMatchObject({ model: "kilo-oauth-fixture" });
 		expect(inference?.orgHeader).toBeNull();
 
 		// RPC logout revokes the currently stored (rotated) refresh token.
@@ -378,14 +492,23 @@ describe.skipIf(process.platform === "win32")("kilo UTS CLI end-to-end", () => {
 		const rpcLines = lineReader(rpc.stdout);
 		rpc.stdin.write(`${JSON.stringify({ id: 1, type: "get_logout_accounts", providerId: "kilo" })}\n`);
 		await rpc.stdin.flush();
-		const accountsLine = await rpcLines.nextLine(line => line.includes('"id":1') || line.includes('"id": 1'));
-		const accounts = JSON.parse(accountsLine) as { data?: { accounts?: Array<{ credentialId: number }> } };
+		const accounts = await rpcLine(rpcLines, 1);
+		// Baseline wire contract: a present `connection` always carries a
+		// string `disconnectLabel` (older SDKs reject anything else).
+		for (const account of accounts.data?.accounts ?? []) {
+			const connection: unknown = account.connection;
+			if (typeof connection === "object" && connection !== null && "disconnectLabel" in connection) {
+				expect(connection.disconnectLabel).toBeTypeOf("string");
+			} else if (connection !== undefined) {
+				throw new Error("logout account connection lacks disconnectLabel");
+			}
+		}
 		const credentialId = accounts.data?.accounts?.[0]?.credentialId;
 		expect(credentialId).toBeTypeOf("number");
 		rpc.stdin.write(`${JSON.stringify({ id: 2, type: "logout", providerId: "kilo", credentialId })}\n`);
 		await rpc.stdin.flush();
-		const logoutLine = await rpcLines.nextLine(line => line.includes('"id":2') || line.includes('"id": 2'));
-		expect(logoutLine).toContain('"success":true');
+		const logout = await rpcLine(rpcLines, 2);
+		expect(logout.success).toBe(true);
 		rpc.kill("SIGKILL");
 		await rpc.exited;
 
@@ -428,4 +551,76 @@ describe.skipIf(process.platform === "win32")("kilo UTS CLI end-to-end", () => {
 		expect(fixture.requests.some(r => r.path === "/device_authorization")).toBe(true);
 		expect(fixture.requests.some(r => r.body.includes("device_code"))).toBe(true);
 	}, 180_000);
+
+	it("rejects a pending authorize read when the child exits first, and reaps a live RPC child on teardown", async () => {
+		const root = TempDir.createSync("omp-kilo-e2e-early-exit-");
+		cleanup = async () => {
+			await root.remove();
+		};
+		const agentDir = root.join("agent");
+		const env = childEnv(root.join("home"), { PI_CODING_AGENT_DIR: agentDir });
+		// The child exits before ever advertising `/authorize`: the pending
+		// line read must reject on EOF instead of hanging to the test timeout.
+		const short = spawnCli(agentDir, ["--version"], env);
+		const shortLines = lineReader(short.stdout);
+		await expect(shortLines.nextLine(line => line.startsWith(`${UTS_ISSUER}/authorize?`))).rejects.toThrow(
+			"stdout ended",
+		);
+		await Promise.race([short.exited, Bun.sleep(5_000)]);
+		// A live RPC child left running at test end is reaped by the shared
+		// `afterEach` teardown (close stdin / terminate / await exited), so
+		// an early assertion failure can never leak it.
+		spawnCli(agentDir, ["--mode", "rpc", "--no-ui"], env);
+		expect(liveChildren.size).toBeGreaterThan(0);
+	}, 30_000);
+
+	it("omits the broker-held Kilo row from logout accounts and rejects direct logout by id", async () => {
+		const root = TempDir.createSync("omp-kilo-e2e-broker-");
+		const agentDir = root.join("agent");
+		const token = "broker-e2e-bearer";
+		const broker = await startTestBroker(root.join("broker.db"), token, store =>
+			store.upsertAuthCredential("kilo", {
+				type: "oauth",
+				access: inferenceAccess("broker"),
+				refresh: "rt-broker",
+				expires: Date.now() + 3_600_000,
+				accountId: SUB,
+				orgId: "org-9",
+				orgName: "Org Nine",
+				email: "broker@example.com",
+				scope: "kilo-gateway:inference kilo-gateway:profile.read",
+			}),
+		);
+		cleanup = async () => {
+			await broker[Symbol.asyncDispose]();
+			await root.remove();
+		};
+		const [brokerRow] = broker.store.listAuthCredentials("kilo");
+		if (!brokerRow) throw new Error("missing broker kilo row");
+		const rpc = spawnCli(agentDir, ["--mode", "rpc", "--no-ui"], {
+			...childEnv(root.join("home"), { PI_CODING_AGENT_DIR: agentDir }),
+			CI: "true",
+			OMP_AUTH_BROKER_URL: broker.url,
+			OMP_AUTH_BROKER_TOKEN: token,
+			OMP_AUTH_BROKER_SNAPSHOT_TTL_MS: "0",
+		});
+		const rpcLines = lineReader(rpc.stdout);
+		rpc.stdin.write(`${JSON.stringify({ id: 1, type: "get_logout_accounts", providerId: "kilo" })}\n`);
+		await rpc.stdin.flush();
+		const accounts = await rpcLine(rpcLines, 1);
+		expect(accounts.success).toBe(true);
+		// The broker-held row is omitted from the actionable list entirely.
+		expect((accounts.data?.accounts ?? []).some(account => account.credentialId === brokerRow.id)).toBe(false);
+		rpc.stdin.write(`${JSON.stringify({ id: 2, type: "logout", providerId: "kilo", credentialId: brokerRow.id })}\n`);
+		await rpc.stdin.flush();
+		const logout = await rpcLine(rpcLines, 2);
+		expect(logout.success).toBe(false);
+		expect(logout.error).toContain("https://uts.kiloapps.io/signin/apps");
+		rpc.kill("SIGKILL");
+		await rpc.exited;
+		// The authoritative broker row remains active and untouched.
+		const [remaining] = broker.store.listAuthCredentials("kilo");
+		expect(remaining?.id).toBe(brokerRow.id);
+		expect(remaining?.credential).toMatchObject({ refresh: "rt-broker" });
+	}, 120_000);
 });

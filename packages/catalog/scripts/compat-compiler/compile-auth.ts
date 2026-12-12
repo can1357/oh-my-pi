@@ -772,6 +772,13 @@ function provider(node: KdlNodeView): CompiledAuthProvider {
 			case "org-scoped-identity":
 				result.orgScopedIdentity = singleBool(child);
 				break;
+			case "auth-retry": {
+				leaf(child, []);
+				const policy = singleString(child);
+				if (policy !== "account-bound") malformed(child);
+				result.authRetry = policy;
+				break;
+			}
 			case "login-subscription":
 				result.loginSubscription = singleBool(child);
 				break;
