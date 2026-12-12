@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from "bun:test";
 import type { AssistantMessage, AssistantMessageEvent, SimpleStreamOptions, Usage } from "@oh-my-pi/pi-ai";
+import {
+	armClaudeCacheKeepalive,
+	resetClaudeCacheKeepaliveForTesting,
+	settleClaudeCacheKeepalive,
+} from "@oh-my-pi/pi-ai/providers/anthropic-cache-keepalive";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
@@ -16,18 +21,20 @@ import {
 	type CacheWarmStream,
 	capCacheWarmingMode,
 	getCacheWarmingDelayMs,
-	getPromptCacheTtlMs,
 	isReplayable,
 	type PromptCacheChange,
+	promptCacheTtlMs,
 	resolveBridgeCompactionThreshold,
+	resolvePromptCacheTier,
 } from "../src/session/cache-warmer";
 
 const SHORT_DELAY_MS = 4.5 * 60_000; // 90% of the 300s short tier
 const LONG_DELAY_MS = 54 * 60_000; // 90% of the 3600s long tier
 const PROMPT_TOKENS = 100_000;
-/** A gateway reusing the provider id: no `max_tokens: 0` pre-warm, so refreshes replay. */
+/** A gateway reusing the provider id: the catalog declares no refresh for it. */
 const GATEWAY_BASE_URL = "https://claude-gateway.example.com";
 const BEDROCK = "https://bedrock-runtime.us-east-1.amazonaws.com";
+const CONVERSE_ID = "us.anthropic.claude-sonnet-4-6";
 
 function makeModel<TApi extends Api = "anthropic-messages">(overrides: Partial<ModelSpec<TApi>> = {}): Model<TApi> {
 	return buildModel({
@@ -45,6 +52,23 @@ function makeModel<TApi extends Api = "anthropic-messages">(overrides: Partial<M
 		maxTokens: 8_192,
 		...overrides,
 	} as ModelSpec<TApi>);
+}
+
+/** A Bedrock Converse model: the catalog declares a one-token replay as its refresh. */
+function converseModel(overrides: Partial<ModelSpec<"bedrock-converse-stream">> = {}) {
+	return makeModel<"bedrock-converse-stream">({
+		id: CONVERSE_ID,
+		api: "bedrock-converse-stream",
+		provider: "amazon-bedrock",
+		baseUrl: BEDROCK,
+		...overrides,
+	});
+}
+
+/** Lifetime of the entry a request with `options` writes, or undefined when it writes none. */
+function lifetimeOf(model: Model, options: SimpleStreamOptions | undefined, isOAuth = false): number | undefined {
+	const tier = resolvePromptCacheTier(model, options, isOAuth);
+	return tier && promptCacheTtlMs(model, tier);
 }
 
 type UsageTokens = Partial<Pick<Usage, "cacheRead" | "cacheWrite" | "output" | "cttl">>;
@@ -77,8 +101,13 @@ function makeMessage(usage: Usage, stopReason: AssistantMessage["stopReason"] = 
 	};
 }
 
+/** `message` as the response from `model`. */
+function replyFrom(model: Model, message: AssistantMessage): AssistantMessage {
+	return { ...message, api: model.api, provider: model.provider, model: model.id };
+}
+
 type ReplayScript =
-	/** Envelope carries `usage`, then the model starts generating (the warmer cuts it off). */
+	/** Envelope carries `usage`, the model generates up to its output cap, then the stream completes. */
 	| { kind: "generate"; usage: Usage }
 	/** The replay completes without generating (e.g. a one-token cap on a non-thinking model). */
 	| { kind: "done"; usage: Usage }
@@ -91,7 +120,6 @@ interface ReplayRecord {
 	options?: SimpleStreamOptions;
 	/** Event types the warmer actually consumed before it stopped reading. */
 	consumed: AssistantMessageEvent["type"][];
-	cutOff: boolean;
 }
 
 /** A provider event stream that honors the replay's abort signal like a real stream. */
@@ -108,25 +136,26 @@ function scriptedStream(script: ReplayScript, record: ReplayRecord): CacheWarmSt
 		if (script.kind === "generate") {
 			events.push({ type: "thinking_start", contentIndex: 0, partial });
 			events.push({ type: "thinking_delta", contentIndex: 0, delta: "more thinking", partial });
+			final = makeMessage(script.usage, "length");
+			events.push({ type: "done", reason: "length", message: final });
+		} else if (script.kind === "done") {
+			final = partial;
+			events.push({ type: "done", reason: "stop", message: final });
+		} else {
+			final = makeMessage(script.usage, "aborted");
 		}
-		final = script.kind === "done" ? partial : makeMessage(script.usage, "aborted");
-		if (script.kind === "done") events.push({ type: "done", reason: "stop", message: final });
 	}
 	return {
 		async *[Symbol.asyncIterator]() {
-			try {
-				for (const event of events) {
-					if (signal?.aborted) return;
-					record.consumed.push(event.type);
-					yield event;
-				}
-				if (script.kind === "pending" && !signal?.aborted) {
-					const aborted = Promise.withResolvers<void>();
-					signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
-					await aborted.promise;
-				}
-			} finally {
-				record.cutOff = signal?.aborted === true;
+			for (const event of events) {
+				if (signal?.aborted) return;
+				record.consumed.push(event.type);
+				yield event;
+			}
+			if (script.kind === "pending" && !signal?.aborted) {
+				const aborted = Promise.withResolvers<void>();
+				signal?.addEventListener("abort", () => aborted.resolve(), { once: true });
+				await aborted.promise;
 			}
 		},
 		result: () => Promise.resolve(final),
@@ -134,7 +163,7 @@ function scriptedStream(script: ReplayScript, record: ReplayRecord): CacheWarmSt
 }
 
 const replayStream = (options: SimpleStreamOptions | undefined, usage = makeUsage({ cacheRead: PROMPT_TOKENS })) =>
-	scriptedStream({ kind: "generate", usage }, { options, consumed: [], cutOff: false });
+	scriptedStream({ kind: "generate", usage }, { options, consumed: [] });
 
 interface Harness {
 	warmer: CacheWarmer;
@@ -159,7 +188,7 @@ function harness(overrides: Partial<CacheWarmerDeps> = {}, script?: ReplayScript
 	};
 	const warmer = new CacheWarmer({
 		stream: (_model, _context, options) => {
-			const record: ReplayRecord = { options, consumed: [], cutOff: false };
+			const record: ReplayRecord = { options, consumed: [] };
 			state.replays.push(record);
 			return scriptedStream(state.script, record);
 		},
@@ -232,15 +261,15 @@ describe("cache warming scheduling math", () => {
 		delete process.env.PI_CACHE_RETENTION;
 		try {
 			const model = makeModel();
-			expect(getPromptCacheTtlMs(model, { cacheRetention: "short" })).toBe(300_000);
-			expect(getPromptCacheTtlMs(model, { cacheRetention: "long" })).toBe(3_600_000);
-			expect(getPromptCacheTtlMs(model, undefined)).toBe(300_000);
+			expect(lifetimeOf(model, { cacheRetention: "short" })).toBe(300_000);
+			expect(lifetimeOf(model, { cacheRetention: "long" })).toBe(3_600_000);
+			expect(lifetimeOf(model, undefined)).toBe(300_000);
 			// OAuth seats default to the 1h tier, but an explicit retention still wins.
-			expect(getPromptCacheTtlMs(model, undefined, true)).toBe(3_600_000);
-			expect(getPromptCacheTtlMs(model, { cacheRetention: "short" }, true)).toBe(300_000);
-			// Never warms without a declared lifetime or with caching off.
-			expect(getPromptCacheTtlMs({ ...model, promptCache: undefined }, undefined)).toBeUndefined();
-			expect(getPromptCacheTtlMs(model, { cacheRetention: "none" })).toBeUndefined();
+			expect(lifetimeOf(model, undefined, true)).toBe(3_600_000);
+			expect(lifetimeOf(model, { cacheRetention: "short" }, true)).toBe(300_000);
+			// A tier without a declared lifetime is assumed to last five minutes; caching off writes no entry.
+			expect(lifetimeOf({ ...model, promptCache: undefined }, undefined)).toBe(300_000);
+			expect(lifetimeOf(model, { cacheRetention: "none" })).toBeUndefined();
 		} finally {
 			if (savedRetention !== undefined) process.env.PI_CACHE_RETENTION = savedRetention;
 		}
@@ -253,7 +282,7 @@ describe("cache warming scheduling math", () => {
 			promptCache: { short: 300 },
 			compat: { supportsLongCacheRetention: false },
 		});
-		expect(getPromptCacheTtlMs(bedrockMessages, { cacheRetention: "long" })).toBe(300_000);
+		expect(lifetimeOf(bedrockMessages, { cacheRetention: "long" })).toBe(300_000);
 
 		const converse = makeModel<"bedrock-converse-stream">({
 			api: "bedrock-converse-stream",
@@ -266,9 +295,9 @@ describe("cache warming scheduling math", () => {
 				promptCacheMaximumCheckpoints: 2,
 			},
 		});
-		expect(getPromptCacheTtlMs(converse, { cacheRetention: "long" })).toBe(300_000);
+		expect(lifetimeOf(converse, { cacheRetention: "long" })).toBe(300_000);
 		converse.compat.supportsLongPromptCacheRetention = true;
-		expect(getPromptCacheTtlMs(converse, { cacheRetention: "long" })).toBe(3_600_000);
+		expect(lifetimeOf(converse, { cacheRetention: "long" })).toBe(3_600_000);
 	});
 
 	test("rejects budget-based reasoning replays on Converse but preserves adaptive and effort models", () => {
@@ -311,29 +340,113 @@ describe("cache warmer lifecycle", () => {
 	});
 
 	afterEach(() => {
+		resetClaudeCacheKeepaliveForTesting();
 		vi.useRealTimers();
 		vi.restoreAllMocks();
 	});
 
-	test("cuts the replay off at the first generated block and re-arms on a cache hit", async () => {
+	test("replays a Converse request under a one-token cap, reads it to its end, and re-arms on a hit", async () => {
 		const h = harness();
-		start(h, {}, makeModel({ baseUrl: GATEWAY_BASE_URL }));
-		expect(h.warmer.status.state).toBe("scheduled");
+		const model = converseModel({ thinking: { mode: "anthropic-adaptive", efforts: [Effort.High] } });
+		start(h, { reasoning: Effort.High, maxTokens: 4_096 }, model);
+		expect(h.warmer.status).toMatchObject({ state: "scheduled", decision: { method: "replay" } });
 		await advance(SHORT_DELAY_MS);
-		// The replay's signal is aborted at `thinking_start`; the delta after it is never read.
+		// Adaptive Converse ignores thinking budgets on the wire: each is zeroed so the one-token cap holds.
 		expect(h.replays).toMatchObject([
-			{ options: { maxTokens: 1 }, cutOff: true, consumed: ["start", "thinking_start"] },
+			{
+				options: { maxTokens: 1, thinkingBudgets: { [Effort.High]: 0 } },
+				consumed: ["start", "thinking_start", "thinking_delta", "done"],
+			},
 		]);
+		expect(h.replays[0]?.options?.prewarm).toBeUndefined();
+		expect(h.replays[0]?.options?.signal?.aborted).toBe(false);
 		const usage = h.warmed[0]?.message.usage;
 		expect(usage?.cacheRead).toBe(PROMPT_TOKENS);
-		expect(usage?.cost.total).toBeGreaterThan(0);
-		expect(h.warmer.status.state).toBe("scheduled");
+		const served = { provider: "amazon-bedrock", model: CONVERSE_ID };
 		expect(h.refreshes).toEqual([
-			refreshEvent("start", "replay"),
-			refreshEvent("end", "replay", { outcome: "hit", usage }),
+			refreshEvent("start", "replay", served),
+			refreshEvent("end", "replay", { ...served, outcome: "hit", usage }),
 		]);
+		expect(h.warmer.status.state).toBe("scheduled");
 		await advance(SHORT_DELAY_MS);
 		expect(h.replays).toHaveLength(2);
+	});
+
+	test("never warms a provider the catalog declares no refresh for", async () => {
+		const h = harness();
+		const model = makeModel<"openai-responses">({
+			id: "gpt-5.4",
+			api: "openai-responses",
+			provider: "openai",
+			baseUrl: "https://api.openai.com/v1",
+			promptCache: undefined,
+		});
+		start(h, {}, model);
+		expect(h.warmer.status).toMatchObject({ state: "inactive", reason: "provider has no prompt-cache refresh" });
+		// The entry is still tracked, at the assumed five-minute lifetime.
+		h.warmer.onResponse(replyFrom(model, makeMessage(makeUsage({ cacheRead: PROMPT_TOKENS }))));
+		expect(h.warmer.confirmedEntry).toMatchObject({ tier: "short", ttlMs: 300_000 });
+		await advance(SHORT_DELAY_MS, 3);
+		expect(h.replays).toHaveLength(0);
+
+		// A gateway reusing the anthropic provider id may reject the pre-warm, so it is not warmed either.
+		const gateway = harness();
+		start(gateway, {}, makeModel({ baseUrl: GATEWAY_BASE_URL }));
+		expect(gateway.warmer.status).toMatchObject({
+			state: "inactive",
+			reason: "provider has no prompt-cache refresh",
+		});
+		await advance(SHORT_DELAY_MS, 3);
+		expect(gateway.replays).toHaveLength(0);
+	});
+
+	test("stops warming when the response used no prompt cache", async () => {
+		const h = harness();
+		start(h);
+		h.warmer.onResponse(makeMessage(makeUsage({})));
+		expect(h.warmer.status).toMatchObject({ state: "inactive", reason: "response used no prompt cache" });
+		await advance(SHORT_DELAY_MS, 3);
+		expect(h.replays).toHaveLength(0);
+	});
+
+	test("holds refreshes off while the cache keepalive renews the entry and pre-warms once it stops", async () => {
+		const sessionId = "session-keepalive";
+		const requestId = "req-keepalive";
+		const touches: number[] = [];
+		const sends: number[] = [];
+		const h = harness({
+			stream: (_model, _context, options) => {
+				sends.push(Date.now());
+				return replayStream(options);
+			},
+		});
+		const startedAt = Date.now();
+		start(h, { cacheRetention: "long", sessionId });
+		armClaudeCacheKeepalive(sessionId, requestId, async () => {
+			touches.push(Date.now());
+		});
+		h.warmer.onResponse({
+			...makeMessage(makeUsage({ cacheWrite: PROMPT_TOKENS, cttl: { ephemeral1h: PROMPT_TOKENS } })),
+			requestId,
+		});
+		settleClaudeCacheKeepalive(sessionId, requestId);
+		const hourLater = startedAt + 3_600_000;
+
+		// Past the 1h tier's refresh point (54 min) and past its lifetime, the touches keep the entry alive.
+		await advance(30_000, 124);
+		expect(Date.now()).toBeGreaterThan(hourLater);
+		expect(sends).toEqual([]);
+		expect(h.warmer.status.state).toBe("scheduled");
+		expect(h.warmer.confirmedEntry?.keptAliveUntil).toBeGreaterThan(hourLater);
+
+		// An hour after the last activity the touches stop; the warmer refreshes once before the hold lapses.
+		await advance(30_000, 20);
+		const lastTouch = touches.at(-1) ?? 0;
+		expect(Date.now()).toBeGreaterThan(lastTouch + 5 * 60_000);
+		expect(sends).toHaveLength(1);
+		expect(sends[0]).toBeGreaterThan(lastTouch);
+		expect(sends[0]).toBeLessThan(lastTouch + 5 * 60_000);
+		expect(h.refreshes).toMatchObject([{ type: "start", method: "prewarm" }, { outcome: "hit" }]);
 	});
 
 	test("stops after a refresh that re-wrote the prefix instead of reading it", async () => {
@@ -460,6 +573,20 @@ describe("cache warmer lifecycle", () => {
 		});
 	});
 
+	test("reschedules from the entry write time after a tier change, not from the reschedule", async () => {
+		const h = harness();
+		start(h, { apiKey: () => "resolved-at-request-time" });
+		h.warmer.onResponse(makeMessage(makeUsage({ cacheWrite: 500, cttl: { ephemeral1h: 500 } })));
+		await advance(60_000);
+		// A tier correction must anchor the next refresh to when the entry was
+		// written, not to when it reschedules: the 5m expiry counts from the
+		// send, so scheduling 270s out from `now` would miss the safety margin.
+		h.warmer.onResponse(makeMessage(makeUsage({ cacheWrite: 500, cttl: { ephemeral5m: 500 } })));
+		nextWarmIn(h, SHORT_DELAY_MS - 60_000);
+		await advance(SHORT_DELAY_MS - 60_000);
+		expect(h.replays).toHaveLength(1);
+	});
+
 	test("adopts the 1h tier the provider reports writing for a resolver-keyed request", async () => {
 		const h = harness();
 		// A rotating credential arrives as a resolver, so the schedule starts on the short tier.
@@ -481,45 +608,40 @@ describe("cache warmer lifecycle", () => {
 			model: served,
 		});
 
-		test("schedules Claude models at the tier their upstream actually writes", () => {
+		test("tracks Claude entries at the tier their upstream actually writes", () => {
 			const model = factoryModel("claude-opus-4-6", ["snowflake"]);
+			// Long retention resolves per upstream at request time, so a request starts on the 5m tier.
+			expect(resolvePromptCacheTier(model, {})).toBe("short");
+			expect(resolvePromptCacheTier(model, { cacheRetention: "long" })).toBe("short");
 			const h = harness();
-			start(h, {}, model);
-			nextWarmIn(h, SHORT_DELAY_MS);
-			// Long retention on an upstream that writes 5m entries keeps the 5m schedule.
 			start(h, { cacheRetention: "long" }, model);
-			nextWarmIn(h, SHORT_DELAY_MS);
 			h.warmer.onResponse(reply(model, { ephemeral5m: 500 }));
-			nextWarmIn(h, SHORT_DELAY_MS);
-			// A reported 1h write moves the schedule to the 1h lifetime.
+			expect(h.warmer.cacheEntry).toMatchObject({ tier: "short", ttlMs: 300_000 });
+			// A reported 1h write moves the entry to the 1h lifetime.
+			start(h, { cacheRetention: "long" }, model);
 			h.warmer.onResponse(reply(model, { ephemeral1h: 500 }));
-			nextWarmIn(h, LONG_DELAY_MS);
+			expect(h.warmer.cacheEntry).toMatchObject({ tier: "long", ttlMs: 3_600_000 });
 		});
 
-		test("warms an override declaring only the 1h lifetime and stops on an undeclared 5m write", () => {
+		test("an override declaring only the 1h lifetime starts long and assumes five minutes for a 5m write", () => {
 			const model = factoryModel("claude-opus-4-6", ["anthropic"]);
 			model.promptCache = { long: 3600 };
+			expect(resolvePromptCacheTier(model, { cacheRetention: "long" })).toBe("long");
 			const h = harness();
 			start(h, { cacheRetention: "long" }, model);
-			nextWarmIn(h, LONG_DELAY_MS);
-			h.warmer.onResponse(reply(model, { ephemeral1h: 500 }));
-			nextWarmIn(h, LONG_DELAY_MS);
-			start(h, { cacheRetention: "long" }, model);
 			h.warmer.onResponse(reply(model, { ephemeral5m: 500 }));
-			expect(h.warmer.status).toMatchObject({ state: "inactive", reason: "cache lifetime unavailable" });
+			expect(h.warmer.cacheEntry).toMatchObject({ tier: "short", ttlMs: 300_000 });
 		});
 
 		test("adopts the tier a server-side fallback response reports", () => {
 			const model = factoryModel("claude-fable-5", ["anthropic"]);
 			const h = harness();
 			start(h, { cacheRetention: "long" }, model);
-			nextWarmIn(h, SHORT_DELAY_MS);
 			// The refused request retried on claude-opus-5; the response carries the served id.
 			h.warmer.onResponse({
 				...reply(model, { ephemeral1h: 500 }, "claude-opus-5"),
 				content: [{ type: "fallback", from: { model: model.id }, to: { model: "claude-opus-5" } }],
 			});
-			nextWarmIn(h, LONG_DELAY_MS);
 			expect(h.warmer.cacheEntry).toMatchObject({ tier: "long", ttlMs: 3_600_000 });
 		});
 	});
@@ -740,20 +862,19 @@ describe("cache warmer rent and buy-out", () => {
 		vi.useRealTimers();
 	});
 
-	test("pre-warms where the endpoint takes max_tokens 0 and replays for the session once it refuses", async () => {
+	test("pre-warms where the endpoint takes max_tokens 0 and stops warming the model once it refuses", async () => {
 		const h = harness({}, { kind: "done", usage: makeUsage({ cacheRead: PROMPT_TOKENS }) });
 		start(h, { maxTokens: 4_096 });
 		await advance(SHORT_DELAY_MS);
 		expect(h.replays[0]?.options).toMatchObject({ prewarm: true, maxTokens: 4_096 });
 		expect(h.warmer.status.state).toBe("scheduled");
 
-		// The endpoint refuses a pre-warm with a forced tool choice: such a request replays.
+		// The endpoint refuses a pre-warm with a forced tool choice, and nothing else refreshes it.
 		const forced = harness();
 		start(forced, { toolChoice: "any" });
-		expect(forced.warmer.status.decision?.method).toBe("replay");
+		expect(forced.warmer.status).toMatchObject({ state: "inactive", reason: "request cannot be refreshed" });
 		await advance(SHORT_DELAY_MS);
-		expect(forced.replays[0]?.options).toMatchObject({ maxTokens: 1 });
-		expect(forced.replays[0]?.options?.prewarm).toBeUndefined();
+		expect(forced.replays).toHaveLength(0);
 
 		const sent: string[] = [];
 		const refused = harness({
@@ -775,26 +896,29 @@ describe("cache warmer rent and buy-out", () => {
 		});
 		start(refused);
 		await advance(SHORT_DELAY_MS);
-		expect(sent).toEqual(["prewarm", "maxTokens 1"]);
-		expect(refused.refreshes.map(event => `${event.type} ${event.method}`)).toEqual([
-			"start prewarm",
-			"end prewarm",
-			"start replay",
-			"end replay",
+		// No replay falls back: the endpoint does not bound a replay's billed output.
+		expect(sent).toEqual(["prewarm"]);
+		expect(refused.refreshes).toMatchObject([
+			{ type: "start", method: "prewarm" },
+			{ type: "end", method: "prewarm", outcome: "error", warmingStopReason: "endpoint refused the pre-warm" },
 		]);
-		expect(refused.warmer.status.state).toBe("scheduled");
-		await advance(SHORT_DELAY_MS);
-		expect(sent).toEqual(["prewarm", "maxTokens 1", "maxTokens 1"]);
+		expect(refused.warmer.status).toMatchObject({ state: "inactive", reason: "endpoint refused the pre-warm" });
+		// The refusal holds for the model for the rest of the session.
+		start(refused);
+		expect(refused.warmer.status).toMatchObject({ state: "inactive", reason: "request cannot be refreshed" });
+		await advance(SHORT_DELAY_MS, 2);
+		expect(sent).toEqual(["prewarm"]);
 	});
 
 	test("prices a replay with the output this session's replays of the model were billed", async () => {
-		const h = harness({}, { kind: "generate", usage: makeUsage({ cacheRead: PROMPT_TOKENS, output: 2_000 }) });
-		start(h, {}, makeModel({ baseUrl: GATEWAY_BASE_URL }));
+		const h = harness({}, { kind: "generate", usage: makeUsage({ cacheRead: PROMPT_TOKENS, output: 1 }) });
+		start(h, {}, converseModel());
 		const read = (PROMPT_TOKENS * 0.3) / 1e6;
 		expect(h.warmer.status.decision).toMatchObject({ method: "replay" });
+		// Before any replay of the model was billed, the pessimistic prior prices it.
 		expect(h.warmer.status.decision?.warmCost).toBeCloseTo(read + (512 * 15) / 1e6, 9);
 		await advance(SHORT_DELAY_MS);
-		expect(h.warmer.status.decision?.warmCost).toBeCloseTo(read + (2_000 * 15) / 1e6, 9);
+		expect(h.warmer.status.decision?.warmCost).toBeCloseTo(read + 15 / 1e6, 9);
 	});
 
 	test("streaming warming rents past an hour until the spend would pass the cost of losing the entry", async () => {

@@ -74,7 +74,7 @@ function buildProbe(): MemoryProbe {
 	let mnemopiChild: AgentSession | undefined;
 	return {
 		hindsightChild: async (parent, fact, query) => {
-			await using outboxDir = await TempDir.create("@memory-bridge-outbox-");
+			await using outboxDir = await TempDir.create("memory-bridge-outbox-");
 			const settings = Settings.isolated({
 				"memory.backend": "hindsight",
 				"hindsight.apiUrl": "http://hindsight.invalid",
@@ -122,21 +122,21 @@ function buildProbe(): MemoryProbe {
 			const alias = session.getMnemopiSessionState();
 			if (!alias) throw new Error("mnemopi alias was not installed");
 			// The retain tool's write path.
-			const storedId = alias.rememberScoped(fact, { source: "worker-test", scope: "bank", extract: false });
+			const storedId = await alias.rememberScoped(fact, { source: "worker-test", scope: "bank", extract: false });
 			const recalled = await alias.recallResultsScoped(fact);
 			const status = await mnemopiBackend.status?.({ agentDir: "/tmp", cwd: "/tmp", session });
 			return {
 				aliasesRemoteParent: alias.aliasOf === parent && parent instanceof RemoteMnemopiSessionState,
 				storedId,
 				recalledIds: recalled.map(result => result.id),
-				readBack: alias.getScopedMemory(storedId)?.row.content,
+				readBack: (await alias.getScopedMemory(storedId))?.row.content,
 				workingCount: status?.workingCount,
 			};
 		},
 		mnemopiForget: async id => {
 			const alias = mnemopiChild?.getMnemopiSessionState();
 			if (!alias) throw new Error("no mnemopi child");
-			return alias.editScopedMemory("forget", id).status;
+			return (await alias.editScopedMemory("forget", id)).status;
 		},
 	};
 }

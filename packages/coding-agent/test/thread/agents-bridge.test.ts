@@ -366,6 +366,35 @@ describe("agent bridging across subagent workers", () => {
 		expect(bus.lastMessageAt("Lead", "Peer")).toBeNumber();
 	}, 20_000);
 
+	it("routes messages for a session-less agent to a worker's bus receiver, and drops it with the worker", async () => {
+		const { worker, probe } = await startWorker();
+		AgentRegistry.global().register({
+			id: "Remote",
+			displayName: "Remote",
+			kind: "sub",
+			parentId: "Main",
+			session: null,
+			status: "running",
+			runsElsewhere: true,
+		});
+		await probe.receive("Remote");
+		const bus = IrcBus.global();
+		expect(bus.hasReceiver("Remote")).toBe(true);
+
+		expect((await bus.send({ from: "Main", to: "Remote", body: "ping" })).outcome).toBe("injected");
+		expect(await bus.send({ from: "Main", to: "Remote", body: "refuse" })).toMatchObject({
+			outcome: "failed",
+			error: expect.stringContaining("refused in worker"),
+		});
+		expect(await probe.received("Remote")).toEqual(["ping"]);
+
+		worker.terminate("killed by test");
+		await waitFor(() => !bus.hasReceiver("Remote"));
+		// Nothing drives it any more: it must not stay `running`. With no transcript there is nothing to park.
+		expect(AgentRegistry.global().get("Remote")?.status).toBe("aborted");
+		expect((await bus.send({ from: "Main", to: "Remote", body: "after" })).outcome).toBe("failed");
+	});
+
 	it("detaches refs and rejects in-flight commands when the worker dies", async () => {
 		const { worker, probe } = await startWorker();
 		await probe.open("Parked", { sessionFile: "/tmp/agents-bridge-parked.jsonl", gated: true });

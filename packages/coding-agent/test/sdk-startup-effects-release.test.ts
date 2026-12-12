@@ -16,7 +16,7 @@ import { LeanSessionKit } from "./helpers/sdk-lean-session";
 // concurrent sessions; none may outlive its session, a startup failure must not leave them bound to a discarded
 // Settings instance, and subagent overlays and helper sessions must not take them over.
 describe("createAgentSession process-state holds", () => {
-	const kit = new LeanSessionKit("@pi-sdk-process-state-");
+	const kit = new LeanSessionKit("pi-sdk-process-state-");
 	const releases: Array<() => void> = [];
 	const topLevel = (values: Record<string, unknown> = {}) =>
 		Settings.isolated({ "compaction.enabled": false, ...values });

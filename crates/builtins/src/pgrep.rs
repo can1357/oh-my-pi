@@ -30,10 +30,7 @@ mod tests {
 
 	#[cfg(unix)]
 	fn matching_process() -> std::process::Child {
-		std::process::Command::new("sleep")
-			.arg("30")
-			.spawn()
-			.expect("spawn matching process")
+		crate::host::sleeper("30")
 	}
 
 	/// The shell now hands process builtins raw operand bytes: a non-UTF-8

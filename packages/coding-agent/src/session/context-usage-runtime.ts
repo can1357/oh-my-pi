@@ -7,9 +7,10 @@ import {
 	type ContextBreakdown,
 	type ContextSavingsEstimate,
 } from "./context-usage";
+import { logger } from "@oh-my-pi/pi-utils";
 import type { ScopeLike } from "../config/registry";
 import type { AgentSession } from "./agent-session";
-import { resolveSpeculationMethod } from "./compaction-methods";
+import { resolveSpeculationMethod } from "./compaction";
 import { estimateInlineSavings } from "./snapcompact-inline";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
 import { resolveSpeculationLeadTokens } from "./speculation-lead";
@@ -41,7 +42,9 @@ export function getSessionCompactionBoundaries(
  * `/context` savings lines. Undefined when no snapcompact inline setting is on;
  * otherwise counting frames resolves an installed font on a native worker.
  */
-export function estimateSessionSnapcompactSavings(session: AgentSession): Promise<ContextSavingsEstimate> | undefined {
+export function estimateSessionSnapcompactSavings(
+	session: AgentSession,
+): Promise<ContextSavingsEstimate | undefined> | undefined {
 	const renderSystemPrompt = cfgSnapcompactSystemPrompt.get(session.settings);
 	const renderToolResults = cfgSnapcompactToolResults.get(session.settings);
 	if (renderSystemPrompt === "none" && !renderToolResults) return undefined;
@@ -50,6 +53,11 @@ export function estimateSessionSnapcompactSavings(session: AgentSession): Promis
 		model: session.model,
 		systemPrompt: session.systemPrompt ?? [],
 		messages: session.messages ?? [],
+	}).catch(err => {
+		// Savings are advisory, and a malformed prompt section must not sink the
+		// whole breakdown (issue #9331).
+		logger.warn("snapcompact savings estimate failed", { error: err });
+		return undefined;
 	});
 }
 
@@ -63,4 +71,9 @@ export function computeSessionContextBreakdown(
 		sourceRevision: session.settings.revision,
 		snapcompact,
 	});
+}
+
+/** The breakdown with its snapcompact savings estimate, as `/context` shows it. */
+export async function computeSessionContextBreakdownWithSavings(session: AgentSession): Promise<ContextBreakdown> {
+	return computeSessionContextBreakdown(session, await estimateSessionSnapcompactSavings(session));
 }

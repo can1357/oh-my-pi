@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent, UserContentBlock } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { flattenRichText, type RichText, type RichTextAtom, type RichTextPart } from "@oh-my-pi/pi-wire";
 import type { ModelMention } from "../session/model-mention-syntax";
@@ -11,6 +11,7 @@ import { modelAgentRefNumber, type WireReferenceKind } from "./wire-reference";
 
 const IMAGE_ATTACHMENT_TYPE = "image-attachment";
 const VIDEO_ATTACHMENT_TYPE = "video-attachment";
+const AUDIO_ATTACHMENT_TYPE = "audio-attachment";
 const SKILL_PROMPT_TYPE = "skill-prompt";
 
 export type BoundWireKind = Exclude<WireReferenceKind, "SEC">;
@@ -29,7 +30,7 @@ export interface WireReferenceResolver extends ProviderWireResolver {
 	resolve(kind: BoundWireKind, n: number): ResolvedWireAtom | undefined;
 }
 
-function readMessageImages(content: string | readonly (TextContent | ImageContent)[]): ImageContent[] {
+function readMessageImages(content: string | readonly UserContentBlock[]): ImageContent[] {
 	if (typeof content === "string") return [];
 	return content.filter(
 		(block): block is ImageContent =>
@@ -37,7 +38,15 @@ function readMessageImages(content: string | readonly (TextContent | ImageConten
 	);
 }
 
-function readMessageText(content: string | readonly (TextContent | ImageContent)[]): string {
+function readMessageAudios(content: string | readonly UserContentBlock[]): AudioContent[] {
+	if (typeof content === "string") return [];
+	return content.filter(
+		(block): block is AudioContent =>
+			block.type === "audio" && typeof block.data === "string" && typeof block.mimeType === "string",
+	);
+}
+
+function readMessageText(content: string | readonly UserContentBlock[]): string {
 	if (typeof content === "string") return content;
 	let out = "";
 	for (const block of content) {
@@ -58,16 +67,18 @@ function readAuthoredRichText(message: AgentMessage): readonly RichTextPart[] | 
 	return undefined;
 }
 
-/** Branch-scoped monotonic allocator for `$$IMG<N>$$`, `$$VID<N>$$`, and `$$ATT<N>$$` wire IDs. */
+/** Branch-scoped monotonic allocator for `$$IMG<N>$$`, `$$VID<N>$$`, `$$AUD<N>$$`, and `$$ATT<N>$$` wire IDs. */
 export class SessionAtomRefs {
 	#nextImage = 0;
 	#nextVideo = 0;
+	#nextAudio = 0;
 	#nextAttachment = 0;
 
 	/** Seed counters from persisted branch history so reloaded/rewound sessions never reuse wire IDs. */
 	syncFromBranch(entries: readonly SessionEntry[]): void {
 		this.#nextImage = 0;
 		this.#nextVideo = 0;
+		this.#nextAudio = 0;
 		this.#nextAttachment = 0;
 		for (const entry of entries) {
 			if (entry.type !== "message") continue;
@@ -79,13 +90,17 @@ export class SessionAtomRefs {
 	#observeMessage(message: AgentMessage): void {
 		if (message.role === "custom") {
 			if (
-				(message.customType === IMAGE_ATTACHMENT_TYPE || message.customType === VIDEO_ATTACHMENT_TYPE) &&
+				(message.customType === IMAGE_ATTACHMENT_TYPE ||
+					message.customType === VIDEO_ATTACHMENT_TYPE ||
+					message.customType === AUDIO_ATTACHMENT_TYPE) &&
 				isRecord(message.details)
 			) {
 				const ref = typeof message.details.ref === "number" ? message.details.ref : undefined;
 				if (ref && Number.isSafeInteger(ref) && ref > 0) {
 					if (message.customType === VIDEO_ATTACHMENT_TYPE) {
 						if (ref > this.#nextVideo) this.#nextVideo = ref;
+					} else if (message.customType === AUDIO_ATTACHMENT_TYPE) {
+						if (ref > this.#nextAudio) this.#nextAudio = ref;
 					} else if (ref > this.#nextImage) {
 						this.#nextImage = ref;
 					}
@@ -112,6 +127,9 @@ export class SessionAtomRefs {
 			} else if (part.type === "video") {
 				const ref = part.ref ?? part.n;
 				if (ref > this.#nextVideo) this.#nextVideo = ref;
+			} else if (part.type === "audio") {
+				const ref = part.ref ?? part.n;
+				if (ref > this.#nextAudio) this.#nextAudio = ref;
 			} else if (part.type === "paste") {
 				if (part.wrapped) {
 					const ref = part.ref ?? part.n;
@@ -129,19 +147,25 @@ export class SessionAtomRefs {
 	bindSubmission(
 		rich: readonly RichTextPart[] | undefined,
 		images?: readonly ImageContent[],
+		audios?: readonly AudioContent[],
 	): {
 		richText: readonly RichTextPart[] | undefined;
 		imageRefs: number[];
+		audioRefs: number[];
 	} {
 		const imageByLocal = new Map<number, number>();
 		const videoByLocal = new Map<number, number>();
-		const allocateMedia = (kind: "image" | "video", localN: number, existing?: number): number => {
-			const table = kind === "video" ? videoByLocal : imageByLocal;
+		const audioByLocal = new Map<number, number>();
+		const allocateMedia = (kind: "image" | "video" | "audio", localN: number, existing?: number): number => {
+			const table = kind === "video" ? videoByLocal : kind === "audio" ? audioByLocal : imageByLocal;
 			const current = table.get(localN);
 			if (current !== undefined) return current;
-			const ref = existing ?? (kind === "video" ? ++this.#nextVideo : ++this.#nextImage);
+			const ref =
+				existing ?? (kind === "video" ? ++this.#nextVideo : kind === "audio" ? ++this.#nextAudio : ++this.#nextImage);
 			if (kind === "video") {
 				if (ref > this.#nextVideo) this.#nextVideo = ref;
+			} else if (kind === "audio") {
+				if (ref > this.#nextAudio) this.#nextAudio = ref;
 			} else if (ref > this.#nextImage) {
 				this.#nextImage = ref;
 			}
@@ -152,7 +176,7 @@ export class SessionAtomRefs {
 		const bindParts = (parts: readonly RichTextPart[]): readonly RichTextPart[] =>
 			parts.map(part => {
 				if (typeof part === "string") return part;
-				if (part.type === "image" || part.type === "video") {
+				if (part.type === "image" || part.type === "video" || part.type === "audio") {
 					const ref = allocateMedia(part.type, part.n, part.ref);
 					return part.ref === ref ? part : { ...part, ref };
 				}
@@ -176,15 +200,24 @@ export class SessionAtomRefs {
 				imageRefs.push(existing ?? allocateMedia(isVideo ? "video" : "image", localN));
 			}
 		}
-		return { richText: bound, imageRefs };
+		const audioRefs: number[] = [];
+		if (audios?.length) {
+			for (let i = 0; i < audios.length; i++) {
+				const localN = i + 1;
+				const existing = audioByLocal.get(localN);
+				audioRefs.push(existing ?? allocateMedia("audio", localN));
+			}
+		}
+		return { richText: bound, imageRefs, audioRefs };
 	}
 }
 
 interface PendingAttachmentNotice {
-	readonly kind: "image" | "video";
+	readonly kind: "image" | "video" | "audio";
 	readonly index: number;
 	readonly ref?: number;
 	readonly path: string;
+	readonly durationSeconds?: number;
 }
 
 /** Build a read-only resolver for `$$IMG1$$`, `$$VID1$$`, `$$ATT1$$`, and `$$MDL1$$` across a session's messages. */
@@ -227,6 +260,18 @@ export function buildWireReferenceResolver(
 					...(sourcePath && !part.link ? { link: sourcePath } : {}),
 				};
 				record({ kind, n: ref, atom, image, sourcePath });
+			} else if (part.type === "audio") {
+				const ref = part.ref ?? part.n;
+				const notice = notices.find(item => item.index === part.n && item.kind === "audio");
+				const sourcePath = part.link ?? notice?.path;
+				const duration = part.duration ?? notice?.durationSeconds;
+				const atom: RichTextAtom = {
+					...part,
+					ref,
+					...(duration !== undefined ? { duration } : {}),
+					...(sourcePath && !part.link ? { link: sourcePath } : {}),
+				};
+				record({ kind: "AUD", n: ref, atom, sourcePath });
 			} else if (part.type === "paste") {
 				if (part.wrapped) {
 					const ref = part.ref ?? part.n;
@@ -245,16 +290,24 @@ export function buildWireReferenceResolver(
 	for (const message of messages) {
 		if (
 			message.role === "custom" &&
-			(message.customType === IMAGE_ATTACHMENT_TYPE || message.customType === VIDEO_ATTACHMENT_TYPE) &&
+			(message.customType === IMAGE_ATTACHMENT_TYPE ||
+				message.customType === VIDEO_ATTACHMENT_TYPE ||
+				message.customType === AUDIO_ATTACHMENT_TYPE) &&
 			isRecord(message.details) &&
 			typeof message.details.index === "number" &&
 			typeof message.details.path === "string"
 		) {
 			pendingNotices.push({
-				kind: message.customType === VIDEO_ATTACHMENT_TYPE ? "video" : "image",
+				kind:
+					message.customType === VIDEO_ATTACHMENT_TYPE
+						? "video"
+						: message.customType === AUDIO_ATTACHMENT_TYPE
+							? "audio"
+							: "image",
 				index: message.details.index,
 				ref: typeof message.details.ref === "number" ? message.details.ref : undefined,
 				path: message.details.path,
+				durationSeconds: typeof message.details.durationSeconds === "number" ? message.details.durationSeconds : undefined,
 			});
 			continue;
 		}
@@ -270,6 +323,7 @@ export function buildWireReferenceResolver(
 		const notices = pendingNotices;
 		pendingNotices = [];
 		const images = readMessageImages(message.content);
+		const audios = readMessageAudios(message.content);
 		const rich = readAuthoredRichText(message);
 		if (rich) {
 			indexRichText(rich, images, notices);
@@ -298,6 +352,27 @@ export function buildWireReferenceResolver(
 					...(sourcePath ? { link: sourcePath } : {}),
 				},
 				image,
+				sourcePath,
+			});
+		}
+		for (let i = 0; i < audios.length; i++) {
+			const localN = i + 1;
+			const audio = audios[i]!;
+			const notice = notices.find(item => item.index === localN && item.kind === "audio");
+			const ref = notice?.ref ?? localN;
+			if (entries.has(key("AUD", ref))) continue;
+			const sourcePath = notice?.path ?? audio.sourcePath;
+			const duration = audio.durationSeconds ?? notice?.durationSeconds;
+			record({
+				kind: "AUD",
+				n: ref,
+				atom: {
+					type: "audio",
+					n: localN,
+					ref,
+					...(duration !== undefined ? { duration } : {}),
+					...(sourcePath ? { link: sourcePath } : {}),
+				},
 				sourcePath,
 			});
 		}

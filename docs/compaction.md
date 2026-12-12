@@ -63,7 +63,7 @@ Native replay also requires a matching provider and a Responses-family API on th
 
 Disabling future native compaction does not disable normal replay of an existing payload. Compaction preparation has a separate, stricter reuse policy: local summarization must re-expand the original messages rather than treat an opaque placeholder as a readable summary.
 
-The LLM context is built for the model that reads it. When the active model cannot replay the latest OpenAI payload (another provider, including `openai` ↔ `openai-codex`), the context stands on the newest compaction it can read and carries the raw history behind the unreadable one; a model switch rebuilds the agent's messages when the two models stand on different boundaries. The pre-prompt threshold then measures that history, so a target whose window cannot hold it compacts before its first request. Retry fallback and context promotion judge a candidate's window against the context that candidate would read, and a compact-first switch (`/switch`, Alt+P, plan approval) skips a native method whose payload the target cannot replay. When the switch target cannot hold the history behind the compaction, the pass starts with a handoff by the active model, even if `compaction.methodOrder` leaves `handoff` out: one request instead of a summary of all that history. `/switch` and Alt+P compact first in that case even when the active context fits; if that pass fails, the switch still runs. Likewise, while a retry fallback stands in for a primary model, compaction skips a native method whose payload that primary cannot replay, since the session returns to it.
+The LLM context is built for the model that reads it. When the active model cannot replay the latest OpenAI payload (another provider, including `openai` ↔ `openai-codex`), the context stands on the newest compaction it can read and carries the raw history behind the unreadable one; a model switch rebuilds the agent's messages when the two models stand on different boundaries. The pre-prompt threshold then measures that history, so a target whose window cannot hold it compacts before its first request. Retry fallback and context promotion judge a candidate's window against the context that candidate would read, and plan approval's compact-first pass skips a native method whose payload the execution model cannot replay. When that model cannot hold the history behind the compaction, the pass starts with a handoff by the active model, even if `compaction.methodOrder` leaves `handoff` out: one request instead of a summary of all that history. `/switch` and Alt+P switch at once; the target's next turn compacts the history it reads (see the idle model-switch trigger below), and shake, spotlight, smolscan and per-turn pruning trim the history behind an unreadable native compaction like any other. Likewise, while a retry fallback stands in for a primary model, compaction skips a native method whose payload that primary cannot replay, since the session returns to it.
 
 ## Compaction pipeline
 
@@ -157,6 +157,7 @@ The automatic paths are intentionally different:
    - Short-tier trade-off (deliberate): the fallback delay counts from the moment the turn settles while the cache lifetime counts from the request send, so with the default 300s delay an idle summary after a 5-minute entry always runs on an expired cache and pays a cold full-prefix read. This is accepted so a short break never triggers compaction; shorter `compaction.idleTimeoutSeconds` values (minimum 60s) can still land inside the entry's lifetime.
    - While the pass rewrites history, prompts, turn-starting custom messages, IRC wakes and background-result deliveries wait for it to finish and then run on the compacted context.
    - Uses `reason: "idle"` and does not auto-continue afterward.
+   - Methods that do not need a warm prefix (`spotlight`, `shake`, `smolscan`, `snapcompact`) run before a returning user's next submission, not on the timer. Switching models also checks these methods at the next user submission without waiting for the idle timeout, so a switch onto a model whose window cannot hold the context lands at once and compacts there, then falls through to the threshold pass if the context still does not fit. The idle threshold still applies; switching back before submitting cancels the switch trigger.
 
 ### Payload-rejection guard
 
@@ -184,14 +185,17 @@ Explicit compaction modes and focused instructions retain their existing behavio
   A context reset clears the visible notebook. Each replacement is limited to
   **16,384 UTF-8 bytes**; oversized writes fail without replacing the notes.
 - `new_context` requests rollover at the next safe tool-loop boundary. Rollover
-  retains complete recent tool-call/result units and the notebook without calling
-  a summarization model. Near the automatic threshold, the model receives a
-  once-per-window reminder to save its working state.
+  retains complete recent tool-call/result units, the notebook, and the latest
+  request with its user interjections without calling a summarization model.
+  Near the automatic threshold, the model receives a once-per-window reminder
+  to save its working state.
 - `read` and `grep` can recover original messages and tool outputs through
   `history://current/full`. The text includes stable entry IDs and window
   boundaries. Shared selectors work, for example
   `history://current/full:1-200` and `history://current/full:raw:1-200`.
-  Queries, fragments, trailing slashes, and additional path components are rejected.
+  `?detail=`, `?budget=` and `?turns=` read the branch as a `history://<id>`
+  transcript, compacted turns included. A fragment, a trailing slash after
+  `full`, and additional path components are rejected.
   A model that refuses its own reasoning quoted back as text (Claude) gets the
   view without assistant reasoning.
 - The full-history route is bound to the calling session's current branch. It
@@ -216,11 +220,13 @@ store.[^experimental-context-history]
 
 ### Shake method
 
-Including `shake` in `compaction.methodOrder` performs an inline, local reduction instead of calling a summarization model. It replaces eligible tool results and large fenced/XML blocks with recoverable `local://N.log` spill references, using a protected recent-token window and minimum-savings threshold. Automatic shake emits the normal auto-compaction events with `action: "shake"`.
+Including `shake` in `compaction.methodOrder` performs an inline, local reduction instead of calling a summarization model. It replaces eligible tool results and large fenced/XML blocks with recoverable `local://N.log` spill references and drops older reasoning blocks (their text goes to the same spill), using a protected recent-token window and minimum-savings threshold. Reasoning the current provider still replays natively is kept, as with `/shake thinking`. Automatic shake emits the normal auto-compaction events with `action: "shake"`.
 
 Threshold, incomplete-output, and overflow recovery advance to the next configured method when shake cannot reclaim enough context to get below the recovery band; this prevents repeated no-op shake loops. Idle shake does not use that fallback because the idle timer rechecks usage before running again. Manual `/shake` is a separate, more aggressive command that can target all eligible history.
 
-`/shake thinking` removes reasoning blocks and hidden notes that quote interrupted reasoning from the active branch. It preserves blocks the current provider still replays natively and reports them as kept. Even without a shake, models that reject quoted reasoning do not receive those notes when resuming a session.
+Manual and automatic shakes append edits to the current branch. Future model requests replay those edits, including after a restart. The transcript keeps the original messages and shows a compaction divider; a fork from before the divider keeps its original context. This is context reduction, not deletion from the session file.
+
+`/shake thinking` excludes reasoning blocks and hidden notes that quote interrupted reasoning from the model context. It preserves blocks the current provider still replays natively and reports them as kept. Even without a shake, models that reject quoted reasoning do not receive those notes when resuming a session.
 
 ### Snapcompact method
 
@@ -555,7 +561,7 @@ Defined in `packages/coding-agent/src/session/context-settings.ts`:
 - `compaction.thresholdPercent` = `-1` and `compaction.thresholdTokens` = `-1`; a positive fixed token limit takes precedence over percentage, and otherwise the reserve-based threshold is used: the window less its reserve, at most `DEFAULT_THRESHOLD_CEILING_TOKENS` (690,000), so 1M-class windows compact at 690K.
 - `compaction.modelThresholds` = `{}`; `provider/model-id` or `provider/…*` prefix → a token base the threshold policy scales in place of the window (dropping a global `thresholdTokens`), a fixed trigger (`"f90000"`), or a percentage replacing both thresholds, while that model is active. Editable from the `/models` Roles view (`k`). See [Settings](./settings.md#context-compaction-and-memory).
 - `task.agentCompactionThresholdOverrides` = `{}`; exact-name task/eval agent → token count (`90000`) or percentage (`"80%"`) replacing both thresholds for that agent only. See [Settings](./settings.md#context-compaction-and-memory).
-- `compaction.idleEnabled` = `false`
+- `compaction.idleEnabled` = `true`
 - `compaction.idleThresholdTokens` = `200000`
 - `compaction.idleTimeoutSeconds` = `300` (fallback unless a confirmed 1h prompt-cache entry sets the timing)
 - `compaction.supersedeReads` = `true`

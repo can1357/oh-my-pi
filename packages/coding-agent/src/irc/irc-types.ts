@@ -51,5 +51,11 @@ export interface IrcDeliveryReceipt {
 	error?: string;
 }
 
+/**
+ * Sender of a message the operator typed to an agent (Agent Hub chat, collab chat, RPC `steer_subagent`). Agent ids
+ * are `A-Za-z0-9_-` (and `.`-joined), so this never names an agent.
+ */
+export const OPERATOR_SENDER_ID = "@user";
+
 /** Status ordering for peer rosters in child prompts. */
 export const LIST_STATUS_ORDER: Record<string, number> = { running: 0, idle: 1, parked: 2 };

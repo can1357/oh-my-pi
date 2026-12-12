@@ -1094,6 +1094,19 @@ describe("ModelRegistry", () => {
 			expect(learned?.thinking).toEqual(unknown.thinking);
 		});
 
+		test("thinking overrides keep persistent's Codex mapping but cannot enable it on another transport", () => {
+			const thinking = { mode: "effort", efforts: [Effort.Low, Effort.Persistent] };
+			const registry = create({
+				"openai-codex": { modelOverrides: { "gpt-6.3-astra": { thinking } } },
+				anthropic: { modelOverrides: { "claude-opus-5-5": { thinking } } },
+			});
+			expect(registry.find("openai-codex", "gpt-6.3-astra")?.thinking).toMatchObject({
+				efforts: [Effort.Low, Effort.Persistent],
+				effortMap: { persistent: "disabled" },
+			});
+			expect(registry.find("anthropic", "claude-opus-5-5")?.thinking?.efforts).toEqual([Effort.Low]);
+		});
+
 		test("custom rows keep explicit thinking verbatim; overrides replace it but keep catalog prefix binding", () => {
 			const customThinking: ThinkingConfig = { mode: "anthropic-adaptive", efforts: [Effort.Minimal, Effort.High] };
 			const budget: ThinkingConfig = { mode: "budget", efforts: [Effort.Low, Effort.Medium] };
@@ -1311,6 +1324,19 @@ describe("ModelRegistry", () => {
 			// A gateway serving the same id decides for itself whether it accepts `reasoning_effort`.
 			expect(custom("my-gateway")).not.toHaveProperty("supportsReasoningEffort");
 			expect(custom("fireworks")).toMatchObject({ supportsReasoningEffort: false });
+		});
+
+		test("custom-model cost fallback never borrows a price across a TEE or MaaS route", () => {
+			const cost = (id: string) =>
+				finalizeCustomModel(
+					{ id, provider: "my-gateway", api: "openai-completions", baseUrl: "https://gateway.example/v1" },
+					{ useDefaults: true },
+				).cost;
+			// Only the base model's row matches: its price is not the route's.
+			expect(cost("kimi-k3.1-pro:tee").input).toBe(0);
+			expect(cost("deepseek-v4-flash-maas").input).toBe(0);
+			// A bundled row on the same route still prices it.
+			expect(cost("glm-5.1:tee").input).toBeGreaterThan(0);
 		});
 
 		test("an api change moves a custom model to a kind the new api serves and keeps one it still serves", () => {
@@ -2123,6 +2149,114 @@ describe("ModelRegistry", () => {
 				expect(discovery).toMatchObject({ status: "unavailable", optional: false, stale: true, source: "bundled" });
 				expect(discovery?.fetchedAt).toBeUndefined();
 			}
+		});
+	});
+
+	describe("a models.yml entry that fails validation", () => {
+		const gateway = "https://gateway.example/v1";
+		const onVendorHost = (model: Model<Api>) => new URL(model.baseUrl).host !== new URL(gateway).host;
+		const listing: FetchImpl = async input => {
+			const url = new URL(String(input));
+			if (url.host === "catalog.stencil.so") return Response.json({});
+			return Response.json({ data: [{ id: "claude-opus-5-5" }, { id: "claude-sonnet-4-5" }] });
+		};
+		// Neither the provider nor these declared models name an api, so each model fails validation.
+		const withInvalidModels = () =>
+			customProvider(undefined, gateway, "claude-opus-5-5", { id: "claude-gateway-only", name: "Gateway Only" });
+
+		test("skips the invalid declared models alone; the provider keeps its gateway and key for every row", async () => {
+			// The reference roster comes from its own auth store and directory, so no key it
+			// installs can stand in for the key the registry under test must load.
+			const referenceDir = path.join(tempDir, "reference");
+			fs.mkdirSync(referenceDir);
+			const referencePath = path.join(referenceDir, "models.json");
+			const reference = { providers: { anthropic: customProvider(undefined, gateway) } };
+			fs.writeFileSync(referencePath, JSON.stringify(reference));
+			const referenceAuth = await AuthStorage.create(":memory:", { copilotBillingProbe: false });
+			const expectedIds = providerModels(new ModelRegistry(referenceAuth, referencePath), "anthropic")
+				.map(model => model.id)
+				.sort();
+			referenceAuth.close();
+			expect(expectedIds.length).toBeGreaterThan(1);
+
+			const registry = create({ anthropic: withInvalidModels() }, { fetch: listing });
+			const expectRoster = async () => {
+				const rows = providerModels(registry, "anthropic");
+				expect(rows.map(model => model.id).sort()).toEqual(expectedIds);
+				for (const row of rows) {
+					expect(row.baseUrl).toBe(gateway);
+					expect(await registry.getApiKey(row)).toBe("TEST_KEY");
+				}
+				expect(registry.find("anthropic", "claude-gateway-only")).toBeUndefined();
+			};
+
+			await expectRoster();
+			await registry.refreshProvider("anthropic", "online");
+			await expectRoster();
+			const message = registry.getError()?.message;
+			expect(message).toContain('Provider anthropic, model claude-opus-5-5: no "api" specified.');
+			expect(message).toContain('Provider anthropic, model claude-gateway-only: no "api" specified.');
+		});
+
+		test("keeps a valid declared model next to an invalid one", () => {
+			const valid = { id: "claude-gateway-extra", name: "Gateway Extra", api: "anthropic-messages" };
+			const registry = create({ anthropic: customProvider(undefined, gateway, valid, "claude-gateway-only") });
+			expect(registry.find("anthropic", "claude-gateway-extra")?.baseUrl).toBe(gateway);
+			expect(registry.find("anthropic", "claude-gateway-only")).toBeUndefined();
+			for (const row of providerModels(registry, "anthropic")) expect(row.baseUrl).toBe(gateway);
+			expect(registry.getError()?.message).toContain("model claude-gateway-only");
+		});
+
+		test("skips a provider whose own fields are invalid; another provider keeps its redirect", () => {
+			const registry = create({
+				anthropic: customProvider(undefined, gateway),
+				"broken-gateway": {
+					...customProvider(undefined, "https://broken.example/v1"),
+					discovery: { type: "openai-models-list" },
+				},
+			});
+			const rows = providerModels(registry, "anthropic");
+			expect(rows.length).toBeGreaterThan(1);
+			for (const row of rows) expect(row.baseUrl).toBe(gateway);
+			expect(registry.getError()?.message).toContain(
+				'Provider broken-gateway: "api" or "type" is required when discovery is enabled at provider level.',
+			);
+			expect(registry.getDiscoverableProviders()).not.toContain("broken-gateway");
+		});
+
+		test("never puts a key an extension registers after a file error on a vendor-host row", async () => {
+			const extensionKey = "EXTENSION_KEY";
+			const registry = create({ anthropic: withInvalidModels() });
+			registry.registerProvider("anthropic", {
+				api: "anthropic-messages",
+				baseUrl: gateway,
+				apiKey: extensionKey,
+				models: [
+					{
+						id: "claude-extension-1",
+						name: "Claude Extension 1",
+						input: ["text"],
+						cost: ZERO_COST,
+						contextWindow: 200_000,
+						maxTokens: 8_192,
+					},
+				],
+			});
+			const rows = providerModels(registry, "anthropic");
+			expect(rows.some(row => !onVendorHost(row))).toBe(true);
+			for (const row of rows) {
+				if (onVendorHost(row)) expect(await registry.getApiKey(row)).not.toBe(extensionKey);
+			}
+		});
+
+		test("control: a provider at its own endpoint keeps it when a declared model is invalid", () => {
+			const registry = create({
+				anthropic: customProvider(undefined, "https://api.anthropic.com", "claude-gateway-only"),
+			});
+			const rows = providerModels(registry, "anthropic");
+			expect(rows.length).toBeGreaterThan(1);
+			for (const row of rows) expect(new URL(row.baseUrl).host).toBe("api.anthropic.com");
+			expect(registry.getError()?.message).toContain("model claude-gateway-only");
 		});
 	});
 });

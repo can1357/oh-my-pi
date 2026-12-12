@@ -31,7 +31,9 @@ it("keeps the node's handlers unless given its own", () => {
 		const acts: string[] = [];
 		const row = resolveChildren(<row onAction={act => acts.push(`row:${act}`)} />)()[0]!;
 		const own = derivedNode(row, props => props, {
-			onAction: (act, event) => (act === "pick" ? acts.push("view:pick") : row.handlers.onAction?.(act, event)),
+			handlers: {
+				onAction: (act, event) => (act === "pick" ? acts.push("view:pick") : row.handlers.onAction?.(act, event)),
+			},
 		});
 		const event = { type: "action", key: "", act: "pick", mods: [] } as const;
 		derivedNode(row, props => props).handlers.onAction?.("pick", event);

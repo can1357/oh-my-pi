@@ -91,6 +91,15 @@ export async function readText(filesystem: InternalUrlFilesystem, path: string, 
 	} catch (error) {
 		throw new ReadTextError("io", error instanceof Error ? error.message : String(error));
 	}
+	return decodeText(buf, maxBytes);
+}
+
+/**
+ * The text of `buf`, held to `maxBytes`: rejects binaries (NUL in the first 8 KB) and blank text; trims a buffer
+ * over budget back to the last full line. {@link readText} decodes files with it; `omp spot` decodes stdin.
+ * @throws {ReadTextError} `binary` or `empty`.
+ */
+export function decodeText(buf: Uint8Array, maxBytes: number): ReadText {
 	const probe = buf.subarray(0, Math.min(buf.length, BINARY_PROBE_BYTES));
 	if (probe.includes(0)) throw new ReadTextError("binary", "binary");
 	const truncated = buf.length > maxBytes;

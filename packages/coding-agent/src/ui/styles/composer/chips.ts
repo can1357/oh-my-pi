@@ -9,9 +9,10 @@
  * card's borders), else its glyph. While its image still loads (a `progress`
  * child), the glyph over a bar filled as far as it is along.
  */
-import type { TspImageProps, TspProgressProps, TspSpan, TspText } from "@oh-my-pi/pi-wire";
+import type { TspImageProps, TspMeterProps, TspProgressProps, TspSpan, TspText } from "@oh-my-pi/pi-wire";
 import type { UiNode } from "@oh-my-pi/pi-tui";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
+import { waveRows } from "@oh-my-pi/pi-tui/term/painters/meter";
 import { pictureRows } from "@oh-my-pi/pi-tui/term/painters/image";
 import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import { replaceTabs, truncate, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
@@ -21,7 +22,7 @@ import { fileLink } from "../tools/file-common";
 export type ChipCardTerm = {
 	/** The chip's color (`#rrggbb`). */
 	readonly color: string;
-	readonly kind: "paste" | "image" | "video";
+	readonly kind: "paste" | "image" | "video" | "audio";
 };
 
 const INNER_COLS = 12;
@@ -31,6 +32,8 @@ export const CHIP_BAND_ROWS = INNER_ROWS + 2;
 const CARD_GAP = 2;
 /** Cells of a loading chip's progress bar. */
 const BAR_COLS = 10;
+const WAVE_COLS = 10;
+const WAVE_ROWS = 2;
 
 function plain(text: TspText | undefined): string {
 	if (text === undefined) return "";
@@ -90,9 +93,21 @@ function paintCard(node: UiNode, cx: PaintContext): string[] {
 	} else if (kind === "paste") {
 		const lines = textOf(children[0]).split("\n").slice(0, INNER_ROWS);
 		interior = Array.from({ length: INNER_ROWS }, (_, i) => {
-			const line = truncate(replaceTabs(lines[i] ?? ""), INNER_COLS, "");
-			return `${line ? theme.fg("muted", line) : ""}${" ".repeat(INNER_COLS - visibleWidth(line))}`;
+			// Cut and pad in one engine: re-measuring the cut line in JS can exceed INNER_COLS.
+			return theme.fg("muted", truncate(replaceTabs(lines[i] ?? ""), INNER_COLS, "", true));
 		});
+	} else if (kind === "audio") {
+		const wave = children.find(child => child.kind === "meter");
+		const peaks = wave ? (wave.props() as TspMeterProps).peaks : undefined;
+		if (peaks && peaks.length > 0) {
+			interior = centred(
+				waveRows(peaks, WAVE_COLS, WAVE_ROWS).map(row => ink(row)),
+				WAVE_COLS,
+			);
+		} else {
+			const glyph = theme.symbols.symbol(`chip.${kind}`);
+			interior = centred([theme.fg("muted", glyph)], visibleWidth(glyph));
+		}
 	} else {
 		const picture = children.find(child => child.kind === "image");
 		const drawn = picture && pictureRows(picture.props() as TspImageProps, cx, { label: "", cells: true });

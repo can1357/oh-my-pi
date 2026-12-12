@@ -155,8 +155,8 @@ The writer is fail-stop: a sink write that throws stops it for good (no later
 write, no acknowledgement of the batch that failed) and rethrows. The process
 driver also stops on a failing or stalled stdout.
 
-On a POSIX TTY the process sink queues writes and hands them to the OS as
-asynchronous fd writes of up to 64 KiB, so a slow terminal never blocks input
+On a TTY (a Windows console included) the process sink queues writes and hands
+them to the OS as asynchronous fd writes of up to 64 KiB, so a slow terminal never blocks input
 handling. A write that cannot take the rest of the queue ends between escape
 sequences (past a line end or a string terminator, or before a CSI; ConPTY
 pieces follow the same rule), and TSP messages go out in chunks that fit one
@@ -355,7 +355,8 @@ native TSP surfaces keep their own image transport.
 ### Native rendering (Tern Surface Protocol)
 
 `ProcessTerminal` also sends the TSP `hello` query (APC `tsp`) behind a `tsp`
-DA1 sentinel owner. `PI_TUI_NATIVE=0` disables it; multiplexers, devenv's
+DA1 sentinel owner. `PI_TUI_NATIVE=0` or Tern's `TERN_TSP=0` (which outranks
+`PI_TUI_NATIVE=1`) disables it; multiplexers, devenv's
 reloading shell (`DEVENV_RELOAD_FILE`: its terminal layer forwards DA1 but drops
 APC) and Bun tests skip it by default, while `PI_TUI_NATIVE=1` forces the probe
 (tmux still needs `@tern-tsp`). With `TERM_PROGRAM=tern` only a multiplexer's

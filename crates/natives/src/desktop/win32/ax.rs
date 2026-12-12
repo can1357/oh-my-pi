@@ -599,6 +599,7 @@ impl Win32Ax {
 		horizontal: i32,
 		vertical: i32,
 	) -> CoreResult<bool> {
+		// Keep horizontal first: the prepared plan is indexed by `!across`.
 		let axes = [
 			(true, horizontal, wheel_setting(SPI_GETWHEELSCROLLCHARS)),
 			(false, vertical, wheel_setting(SPI_GETWHEELSCROLLLINES)),
@@ -614,6 +615,7 @@ impl Win32Ax {
 				 has no step size for this scroll; no input was sent",
 			));
 		}
+		let prepared = wheel_axes(axes);
 		let mut run =
 			ScrollRun { cutoff: control::reply_deadline(), now: Instant::now, sent: false };
 		if !window::owns_foreground(root) || !shows_at(root, point) {
@@ -622,9 +624,11 @@ impl Win32Ax {
 		let automation = run.call(|| self.automation())?;
 		let walker = run.call(|| automation.get_raw_view_walker())?;
 		let mut eligible = false;
+		// A requested axis with no scroll container keeps an unsent scroll for
+		// the real wheel, even when the other axis is already at its end.
+		let mut unserved = false;
 		for (across, notches, per_notch) in axes {
-			let (amount, steps) = wheel_amount(notches, per_notch);
-			if steps == 0 {
+			if notches == 0 || per_notch == 0 {
 				continue;
 			}
 			let axis = if across { "horizontal" } else { "vertical" };
@@ -689,12 +693,12 @@ impl Win32Ax {
 						format!("no WPF scroll container under the point for the {axis} scroll"),
 					));
 				}
+				unserved = true;
 				continue;
 			};
-			// A route that cannot serve the point still leaves the wheel to
-			// takeover. Once eligible, validate both axes before the first step.
-			super::input::background_wheel(horizontal)?;
-			super::input::background_wheel(vertical)?;
+			// An ineligible route still leaves the scroll to takeover. Once a
+			// container qualifies, refuse either invalid axis before sending.
+			let (amount, steps) = prepared.as_ref().map_err(Clone::clone)?[usize::from(!across)];
 			eligible = true;
 			let mut anchor = None;
 			for _ in 0..steps {
@@ -744,7 +748,7 @@ impl Win32Ax {
 				}
 			}
 		}
-		run.finish(eligible)
+		run.finish(eligible, unserved)
 	}
 }
 
@@ -930,8 +934,15 @@ impl<N: Fn() -> Instant> ScrollRun<N> {
 		DesktopError::new(code, format!("{reason}; nothing was sent"))
 	}
 
-	fn finish(&self, eligible: bool) -> CoreResult<bool> {
+	fn finish(&self, eligible: bool, unserved: bool) -> CoreResult<bool> {
 		if eligible && !self.sent {
+			if unserved {
+				return Err(self.failure(
+					ErrorCode::BackgroundUnavailable,
+					"one axis is already at its end and the other has no scroll container under the \
+					 point",
+				));
+			}
 			return Err(DesktopError::input_failed("already at the end; nothing was sent"));
 		}
 		Ok(self.sent)
@@ -1027,13 +1038,37 @@ fn wheel_setting(action: u32) -> u32 {
 	if read == 0 { 3 } else { value }
 }
 
-const fn wheel_amount(notches: i32, per_notch: u32) -> (ScrollAmount, u32) {
+/// Bound expanded steps by the posted wheel's maximum notch count, so wheel
+/// settings cannot multiply one axis into thousands of provider calls.
+const fn wheel_amount(notches: i32, per_notch: u32) -> Option<(ScrollAmount, u32)> {
 	let steps = notches.unsigned_abs();
-	match (notches > 0, per_notch == u32::MAX) {
+	let (amount, steps) = match (notches > 0, per_notch == u32::MAX) {
 		(true, true) => (ScrollAmount::LargeIncrement, steps),
 		(false, true) => (ScrollAmount::LargeDecrement, steps),
 		(true, false) => (ScrollAmount::SmallIncrement, steps.saturating_mul(per_notch)),
 		(false, false) => (ScrollAmount::SmallDecrement, steps.saturating_mul(per_notch)),
+	};
+	if steps > super::input::MAX_BACKGROUND_WHEEL_STEPS {
+		None
+	} else {
+		Some((amount, steps))
+	}
+}
+
+/// Prepare both axes before dispatch: a rejected second axis must not leave
+/// the first partly applied. Raw wheel range errors retain their hard refusal.
+fn wheel_axes(axes: [(bool, i32, u32); 2]) -> CoreResult<[(ScrollAmount, u32); 2]> {
+	for (_, notches, _) in axes {
+		super::input::background_wheel(notches)?;
+	}
+	let amounts = axes.map(|(_, notches, per_notch)| wheel_amount(notches, per_notch));
+	match amounts {
+		[Some(horizontal), Some(vertical)] => Ok([horizontal, vertical]),
+		_ => Err(DesktopError::background_unavailable(format!(
+			"this scroll exceeds {} UI Automation steps on an axis after applying the Windows wheel \
+			 setting; no input was sent",
+			super::input::MAX_BACKGROUND_WHEEL_STEPS
+		))),
 	}
 }
 
@@ -1783,6 +1818,28 @@ mod tests {
 	};
 
 	#[test]
+	fn expanded_wheel_steps_are_bounded_before_dispatch() {
+		// 273 expanded steps is the cap; the wheel setting multiplies notches,
+		// page scrolling counts one step per notch.
+		assert_eq!(wheel_amount(-91, 3), Some((ScrollAmount::SmallDecrement, 273)));
+		assert_eq!(wheel_amount(274, 1), None);
+		assert_eq!(wheel_amount(3, 100), None);
+		assert_eq!(wheel_amount(273, u32::MAX), Some((ScrollAmount::LargeIncrement, 273)));
+		assert_eq!(wheel_amount(i32::MIN, u32::MAX - 1), None);
+	}
+
+	#[test]
+	fn oversized_second_axis_refuses_the_whole_scroll_plan() {
+		let error = wheel_axes([(true, 1, 3), (false, 3, 100)]).unwrap_err();
+		assert_eq!(error.code, ErrorCode::BackgroundUnavailable);
+		// No axis plan is returned for dispatch, including the valid first axis.
+		let error = wheel_axes([(true, 1, 3), (false, 274, 3)]).unwrap_err();
+		assert_eq!(error.code, ErrorCode::InputFailed);
+		let axes = wheel_axes([(true, 1, 3), (false, 91, 3)]).unwrap();
+		assert_eq!((axes[0].1, axes[1].1), (3, 273));
+	}
+
+	#[test]
 	fn unreadable_readback_after_a_sent_write_is_unconfirmed() {
 		for (written, reason) in [
 			("wrote 75", "the control's value could not be read back"),
@@ -2181,6 +2238,15 @@ public static class Fixture {
 	}
 
 	#[test]
+	fn a_mixed_wpf_scroll_with_an_axis_without_a_container_falls_back_only_unsent() {
+		// One axis's container is at its end; the other requested axis has none.
+		for (sent, expected) in [(false, Err(ErrorCode::BackgroundUnavailable)), (true, Ok(true))] {
+			let run = ScrollRun { cutoff: None, now: Instant::now, sent };
+			assert_eq!(run.finish(true, true).map_err(|error| error.code), expected, "sent: {sent}");
+		}
+	}
+
+	#[test]
 	fn wpf_scroll_deadline_and_offset_readback() {
 		use std::cell::Cell;
 
@@ -2262,7 +2328,13 @@ public static class Fixture {
 					Ok(())
 				},
 			);
-			let result = result.and_then(|moved| if moved { Ok(true) } else { run.finish(true) });
+			let result = result.and_then(|moved| {
+				if moved {
+					Ok(true)
+				} else {
+					run.finish(true, false)
+				}
+			});
 			assert_eq!(result.map_err(|error| error.code), expected, "{case}");
 			assert_eq!((read_count.get(), send_count.get()), (reads, sends), "{case}");
 		}

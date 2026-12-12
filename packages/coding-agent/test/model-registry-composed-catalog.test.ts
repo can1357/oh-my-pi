@@ -8,7 +8,7 @@ import { cfgExtendedContext } from "@oh-my-pi/pi-coding-agent/session/context-se
 import { modelHeader, testModel, useRegistryFixture } from "./helpers/t-model-3";
 
 describe("composed startup catalog", () => {
-	const fx = useRegistryFixture("@composed-catalog-");
+	const fx = useRegistryFixture("composed-catalog-");
 	const config = () => fx.dir.join("models.yml");
 	const open = (settings = Settings.isolated()) => new ModelRegistry(fx.auth, config(), { settings });
 	const db = () => new Database(fx.dir.join("models.db"));
