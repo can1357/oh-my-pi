@@ -2730,7 +2730,8 @@ export class Composer {
 		this.#atomizeTyped(true);
 		const originalRichText = this.richText();
 		const compacted = compactImageAtoms(originalRichText, this.pendingImages);
-		const richText = compacted?.richText ?? originalRichText;
+		const compactedAudios = compactAudioAtoms(compacted?.richText ?? originalRichText, this.pendingAudios);
+		const richText = compactedAudios?.richText ?? compacted?.richText ?? originalRichText;
 		let text = richTextToLlmText(richText);
 		if (this.#submitTransform) {
 			const next = this.#submitTransform(text);
@@ -2748,9 +2749,17 @@ export class Composer {
 		// The synchronous submission handler reads these slots; unreferenced attachments stay in recall only.
 		const images = compacted ? compacted.keep.map(i => this.pendingImages[i]!) : this.pendingImages.splice(0);
 		const links = compacted ? compacted.keep.map(i => this.pendingImageLinks[i]) : this.pendingImageLinks.splice(0);
+		const audios = compactedAudios
+			? compactedAudios.keep.map(i => this.pendingAudios[i]!)
+			: this.pendingAudios.splice(0);
+		const audioLinks = compactedAudios
+			? compactedAudios.keep.map(i => this.pendingAudioLinks[i])
+			: this.pendingAudioLinks.splice(0);
 		this.#resetDraft();
 		this.pendingImages.push(...images);
 		this.pendingImageLinks.push(...links);
+		this.pendingAudios.push(...audios);
+		this.pendingAudioLinks.push(...audioLinks);
 		(this.onSubmit ?? this.#options.onSubmit)?.(text, richText);
 	}
 

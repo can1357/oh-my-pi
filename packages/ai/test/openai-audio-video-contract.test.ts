@@ -112,11 +112,12 @@ async function* streamEvents(items: unknown[]): AsyncIterable<ResponseStreamEven
 }
 
 describe("GPT-6.3 Astra catalog policy", () => {
-	test("enables audio input modality and supportsVideoRead on gpt-6.3-astra Responses routes only", () => {
+	test("enables audio on gpt-6.3-astra Responses hosts and video_read on the OpenAI API only", () => {
 		expect(astraResponses.input).toEqual(["text", "image", "audio"]);
 		expect(astraResponses.compat.supportsVideoRead).toBe(true);
 		expect(astraCodex.input).toEqual(["text", "image", "audio"]);
-		expect(astraCodex.compat.supportsVideoRead).toBe(true);
+		// The Codex backend rejects the tool: "Unsupported tool type: video_read".
+		expect(astraCodex.compat.supportsVideoRead).toBeUndefined();
 		expect(prevResponses.input).toEqual(["text", "image"]);
 		expect(prevResponses.compat.supportsVideoRead).toBeUndefined();
 	});
@@ -256,14 +257,16 @@ describe("OpenAI Responses client-side video_read contract", () => {
 		// Native video_read turns do not waste tokens on the contact-sheet fallback preview.
 		expect(JSON.stringify(videoParams.input)).not.toContain("input_image");
 
-		// Codex Responses emits the same native video_read tool only when video items are present.
+		// Codex never declares video_read (its backend rejects the tool type) and
+		// sends the contact-sheet preview instead of a video reference.
 		expect(convertOpenAICodexResponsesTools([readTool, videoReadTool], astraCodex, false)).not.toContainEqual({
 			type: "video_read",
 			execution: "client",
 		});
 		const codexBody = await buildTransformedCodexRequestBody(astraCodex, videoContext, undefined);
-		expect(codexBody.tools).toContainEqual({ type: "video_read", execution: "client" });
-		expect(JSON.stringify(codexBody.input)).toContain('"input_video_reference"');
+		expect(JSON.stringify(codexBody.tools)).not.toContain("video_read");
+		expect(JSON.stringify(codexBody.input)).not.toContain("input_video_reference");
+		expect(JSON.stringify(codexBody.input)).toContain("input_image");
 
 		// Earlier models omit video_read and fall back to the contact-sheet preview image.
 		const { params: prevParams } = buildParams(prevResponses, videoContext, undefined, undefined);
