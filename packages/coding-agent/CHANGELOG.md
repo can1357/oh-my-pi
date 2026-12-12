@@ -7,10 +7,13 @@
 - Choose `/effort persistent` or `--thinking persistent` on supported Codex models such as GPT-6.3 Astra for long-running work with a renewable task deadline.
 - Read a file or directory at a Git revision with `git://show/<rev>:<path>`, without checking it out.
 - Set `compat.uncachedInstructions: false` in `models.yml` for an OpenAI Responses proxy that rejects `developer` messages; GPT-6.2 and later then send system prompts in `instructions` ([#22716](https://github.com/can1357/oh-my-pi/pull/22716) by [@TatsukiMeng](https://github.com/TatsukiMeng))
+- See each turn's time, tokens and cost under the answer that ends it in the terminal UI too (`4.0s · 3K tok · $0.02 this turn`), the same line Tern shows.
+- Pick what usage lines show with `display.usage.items`: turn time, tokens and cost under a turn's last answer (the default), and each request's time, Δ, input, output, cache, time to first token and speed under it. Turn them all off with `display.usage.enabled`.
 
 ### Changed
 
 - Local UTS Kilo sign-out now revokes the login at UTS (Disconnect); legacy refresh-less Kilo logins are only removed locally (Sign out); broker-managed Kilo rows must be managed outside this client. The RPC logout wire shape is unchanged ([#22695](https://github.com/can1357/oh-my-pi/pull/22695) by [@iscekic](https://github.com/iscekic)).
+- `display.usage.items` replaces `display.showTokenUsage` and `display.showTurnTime`; your existing values carry over. Usage Items is hidden in settings while Usage Lines is off.
 - In Tern, `/tan` shows its card as soon as you send it, with animated dots until the tangent is named, instead of "Naming background tan…" and "Dispatched background tan …" lines in chat.
 - `omp usage` and `/usage` now show one Google AI Ultra monthly allowance and list each model's share below it. The status line shows the account total.
 - `/fast` and `/ultrafast` autocomplete now indicate when the current model has no matching speed tier
@@ -20,6 +23,9 @@
 
 ### Fixed
 
+- The Agent Hub transcript viewer shows a duration for turns started by a `/skill:` or collab prompt.
+- Codex request usage rows now count orchestration tokens, so their input, output and cache add up to the turn's totals and match its cost.
+- Returning to an idle session or subagent view no longer times its next run without a prompt from the earlier prompt.
 - Typing into a cold session no longer offers or starts Spotlight compaction for a Stencil account whose Spotlight access is unconfirmed: the pending-compaction chip shows the next method while omp checks access, then switches to Spotlight once access is confirmed
 - <kbd>Home</kbd>/<kbd>End</kbd> in the Agent Hub now select the first/last agent in the roster and the first/last row in Activity ([#22675](https://github.com/can1357/oh-my-pi/issues/22675))
 - Launches with `--append-system-prompt`, which Tern passes to every omp it starts, show the first frame right away instead of ~300 ms later
