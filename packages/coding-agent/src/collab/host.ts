@@ -568,9 +568,9 @@ export class CollabHost {
 		const roomId = generateRoomId();
 		this.#writeToken = writeToken;
 		this.#link = formatCollabLink(relayUrl, roomId, rawKey, writeToken);
-		this.#webLink = safeWebLink(relayUrl, roomId, rawKey, writeToken, webUrl) ?? this.#link;
+		this.#webLink = safeWebLink(relayUrl, roomId, rawKey, writeToken, webUrl) ?? "";
 		this.#viewLink = formatCollabLink(relayUrl, roomId, rawKey);
-		this.#webViewLink = safeWebLink(relayUrl, roomId, rawKey, undefined, webUrl) ?? this.#viewLink;
+		this.#webViewLink = safeWebLink(relayUrl, roomId, rawKey, undefined, webUrl) ?? "";
 		const parsed = parseCollabLink(this.#link);
 		if ("error" in parsed) throw new Error(parsed.error);
 		const firstOpen = Promise.withResolvers<void>();
@@ -832,7 +832,14 @@ export class CollabHost {
 	#registrySource(): CollabHostRegistrySource {
 		return {
 			snapshot: () => this.#registrySnapshot(),
-			link: access => (access === "view" ? this.#webViewLink : this.#webLink),
+			link: access => {
+				// A relay that cannot serve a browser-safe page (plain ws:// on a
+				// private network) leaves the browser link empty: fall back to the
+				// terminal ws:// collab link rather than reporting access_unavailable,
+				// or the room would be discoverable but unresolvable.
+				const web = access === "view" ? this.#webViewLink : this.#webLink;
+				return web || (access === "view" ? this.#viewLink : this.#link);
+			},
 		};
 	}
 

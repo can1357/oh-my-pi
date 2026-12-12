@@ -13,7 +13,7 @@
 import { randomBytes } from "node:crypto";
 import { logger } from "@oh-my-pi/pi-utils";
 import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
-import type { InteractiveModeContext } from "../modes/types";
+import type { CollabModeContext } from "./mode-context";
 import { TRUNCATE_LENGTHS } from "../utils/render-utils";
 import { truncateToWidth } from "../utils/text-width";
 import { CollabHost, CollabHostStoppedError, CollabRelayUnavailableError } from "./host";
@@ -43,7 +43,7 @@ export interface CollabStartOptions {
 
 export class CollabController {
 	readonly instanceId: string;
-	#ctx: InteractiveModeContext;
+	#ctx: CollabModeContext;
 	#generation = 0;
 	#host: CollabHost | undefined;
 	/** Serializes stop/start sequences so a rotation never interleaves with another. */
@@ -65,7 +65,7 @@ export class CollabController {
 	#lastRelaunchCauseAt: number | undefined;
 	#relaunchTimer: Timer | undefined;
 
-	constructor(ctx: InteractiveModeContext) {
+	constructor(ctx: CollabModeContext) {
 		this.#ctx = ctx;
 		// 64 random bits: unique per process on one machine, short enough for `omp collab link <id>` and socket paths.
 		this.instanceId = randomBytes(8).toString("hex");
@@ -82,6 +82,15 @@ export class CollabController {
 		return this.#generation;
 	}
 
+	/**
+	 * Explicit access passed to {@link autoStart} by a non-interactive mode
+	 * (rpc/rpc-ui use `collab.rpcAutoStart`). Once set, it is sticky for the
+	 * whole process lifecycle: `#reapplyAutoStart` and `resumeAfterGuest` must
+	 * not fall back to the interactive `collab.autoStart` setting, or a room
+	 * would silently reopen/close on `/new`, `/resume`, or rotation.
+	 */
+	#accessOverride: CollabAutoStart | undefined;
+
 	get autoStartMode(): CollabAutoStart {
 		return cfgCollabAutoStart.get(this.#ctx.settings);
 	}
@@ -96,12 +105,16 @@ export class CollabController {
 	 * Until {@link startupComplete} is called, guests can join and answer
 	 * dialogs but cannot prompt, interrupt, or command agents.
 	 */
-	autoStart(): void {
+	autoStart(access?: CollabAutoStart): void {
 		// Observe session changes from now on even when auto-start is currently
 		// off: the setting is read live, so enabling it later applies to the
 		// next `/new`, `/resume`, or branch without restarting omp.
 		this.#observeSessionChanges();
-		const access = this.autoStartMode;
+		// An explicit argument overrides the interactive-mode setting: rpc/rpc-ui
+		// pass their own opt-in (collab.rpcAutoStart) rather than the user-global
+		// collab.autoStart, which must not silently open rooms in embedders.
+		if (access !== undefined) this.#accessOverride = access;
+		access ??= this.#accessOverride ?? this.autoStartMode;
 		if (access === "off" || this.#shutdown || this.host || this.#ctx.collabGuest) return;
 		const started = this.#launchReporting(access, this.#stopEpoch);
 		this.#ops = this.#ops.then(() => started);
@@ -119,7 +132,7 @@ export class CollabController {
 		this.#ops = this.#ops.then(async () => {
 			if ((await restored) !== true) return;
 			if (this.#shutdown || stopEpoch !== this.#stopEpoch || this.host || this.#ctx.collabGuest) return;
-			const access = this.autoStartMode;
+			const access = this.#accessOverride ?? this.autoStartMode;
 			if (access !== "off") await this.#launchReporting(access, stopEpoch);
 		});
 	}
@@ -363,7 +376,7 @@ export class CollabController {
 			.then(async () => {
 				await stopping;
 				if (this.#shutdown || stopEpoch !== this.#stopEpoch || this.host || this.#ctx.collabGuest) return;
-				const access = this.autoStartMode;
+				const access = this.#accessOverride ?? this.autoStartMode;
 				if (access !== "off") await this.#launchReporting(access, stopEpoch);
 			})
 			.catch(err => this.#reportFailure(err));

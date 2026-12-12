@@ -82,6 +82,9 @@ import { buildAvailableSlashCommands } from "../../slash-commands/available-comm
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
 import { cfgSttEnabled } from "../../stt/settings";
 import { defaultLoadModeForToolName } from "../../tools/essential-tools";
+import { CollabController } from "../../collab/controller";
+import { cfgCollabRpcAutoStart } from "../../collab/settings";
+import type { CollabModeContext } from "../../collab/mode-context";
 import type { EventBus } from "../../utils/event-bus";
 import { selectRpcEntries } from "./rpc-compat";
 import { calculateTokensPerSecond } from "../../utils/token-rate";
@@ -2167,6 +2170,38 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	await goalController.reconcile();
 	await goalController.settled();
 
+	// Collab hosting is available in rpc mode too, gated on its own explicit
+	// opt-in (collab.rpcAutoStart): the user-global collab.autoStart must not
+	// silently open control rooms in every RPC embedder. The controller needs
+	// only the session and session infrastructure, plus no-op shims for the
+	// interactive chrome it repaints on room events. Context usage comes from
+	// the shared session accounting (session.getContextUsage) — the same source
+	// the get_state command reports — so guests see real numbers. Startup is
+	// complete once extensions and the goal controller are reconciled above,
+	// so guests with control access may drive the session immediately.
+	const collabCtx: CollabModeContext = {
+		session,
+		sessionManager: session.sessionManager,
+		settings: session.settings,
+		subagentEventBus,
+		showStatus: () => {},
+		statusLine: {
+			facts: () => {
+				const usage = session.getContextUsage();
+				return {
+					context: usage
+						? { tokens: usage.tokens, window: usage.contextWindow, percent: usage.percent }
+						: { tokens: 0, window: 0, percent: null },
+				};
+			},
+			setCollabStatus: () => {},
+		},
+		updatePendingMessagesDisplay: () => {},
+	};
+	const collabController = new CollabController(collabCtx);
+	collabController.autoStart(cfgCollabRpcAutoStart.get(session.settings));
+	collabController.startupComplete();
+
 	// Discriminates a store failure from any other dispose rejection below.
 	let persistenceFailure: Error | undefined;
 	registerRpcPersistenceSurface(
@@ -2196,6 +2231,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			// Close the realtime call (microphone, socket) before the session it delegates into.
 			dictationBridge.dispose();
 			await liveBridge.stop();
+			await collabController.shutdown("host exited");
 			await session.dispose();
 			// Releasing the session's leases starts private unit shutdown, but
 			// process.exit() cannot await the host's registered exit callback.
