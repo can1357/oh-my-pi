@@ -81,13 +81,20 @@ describe("resolveImageTokenization", () => {
 		["gpt-5.5", true],
 		["gpt-daybreak-blue-latest", true],
 		["gpt-5.3-codex", undefined],
-		["gpt-6.2-sol", undefined],
+		["gpt-6.2-sol", true],
+		["gpt-6.2-astra", true],
+		["gpt-6.3-astra", true],
+		["gpt-6.3-sol", undefined],
 		["gpt-7-luna", undefined],
 	])("prices Codex %s with 32px patches without claiming unmeasured models are verified", (id, verified) => {
 		const rule = ruleFor("openai-codex", id);
 		expect(rule).toMatchObject({ regime: "openai-patch", multiplier: 1.2 });
 		expect(rule.verified).toBe(verified);
 		expect(imageTokens(rule, { width: 1568, height: 1562 }, "original")).toBe(2882);
+	});
+
+	it("keeps the GPT-6.3 Astra patch estimate unverified off Codex", () => {
+		expect(ruleFor("openai", "gpt-6.3-astra").verified).toBeUndefined();
 	});
 
 	it("distinguishes the measured Devin Gemini and xAI Grok rates from the default rules", () => {
