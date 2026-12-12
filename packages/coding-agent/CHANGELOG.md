@@ -18,6 +18,7 @@
 
 ### Fixed
 
+- A subagent's background job or IRC message on a worker thread is no longer cut off when the worker idles out after its session closed, and `omp -p` no longer exits with "the event loop drained while it was still pending" while such a job runs ([#22721](https://github.com/can1357/oh-my-pi/pull/22721) by [@Dangerboi](https://github.com/Dangerboi))
 - Typing into a cold session no longer offers or starts Spotlight compaction for a Stencil account whose Spotlight access is unconfirmed: the pending-compaction chip shows the next method while omp checks access, then switches to Spotlight once access is confirmed
 - <kbd>Home</kbd>/<kbd>End</kbd> in the Agent Hub now select the first/last agent in the roster and the first/last row in Activity ([#22675](https://github.com/can1357/oh-my-pi/issues/22675))
 - Launches with `--append-system-prompt`, which Tern passes to every omp it starts, show the first frame right away instead of ~300 ms later
