@@ -58,6 +58,7 @@ export const RUNNER_APIS = [
 	"workers-ai-systemone",
 	"liquid-systemone",
 	"nace-systemone",
+	"subq-systemone",
 	"openai-images",
 	"openrouter-images",
 	"xai-tts",
@@ -78,6 +79,7 @@ export const RUNNER_API_KINDS: Record<Exclude<(typeof RUNNER_APIS)[number], "loc
 	"workers-ai-systemone": "judge",
 	"liquid-systemone": "judge",
 	"nace-systemone": "judge",
+	"subq-systemone": "judge",
 	"openai-images": "image",
 	"openrouter-images": "image",
 	"xai-tts": "tts",
@@ -597,6 +599,8 @@ export interface OpenAICompat {
 	supportsReasoningParams?: boolean;
 	/** Capture and replay `reasoning_opaque` with its summary on chat completions. Default: false unless enabled by provider policy. */
 	reasoningOpaqueReplay?: boolean;
+	/** Treat `rt1.…` reasoning-field payloads as encrypted traces: hold them out of thinking text, store as redacted thinking, replay on the reasoning field. Default: false unless enabled by provider policy. */
+	encryptedReasoningTrace?: boolean;
 	/** Whether Responses requests may include `reasoning.summary`. Default: true except on known incompatible hosts. */
 	supportsReasoningSummary?: boolean;
 	/** Whether to chain OpenAI Responses turns using stored response ids. Unset uses the official-endpoint default; env and call options take precedence. */

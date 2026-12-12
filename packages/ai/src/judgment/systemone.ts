@@ -25,6 +25,10 @@
  *   go in a top-level array of base64 data URLs. Drex also rejects any text
  *   holding a base64 media data URL, so each one in `state`, `instructions` or
  *   `criteria` is replaced by a description (see {@link describeMediaDataUrls}).
+ * - `subq-systemone`: SubQ Snap at `POST {baseUrl}/v1/systemone`. The same
+ *   typed body as System One; images are top-level `{ mediaType, base64 }`
+ *   objects rather than assets, data URLs, or `image_url` parts. Box questions
+ *   are not part of the API.
  */
 import { parseCloudflareCredential } from "@oh-my-pi/pi-catalog/wire/cloudflare";
 import { $env, isRecord } from "@oh-my-pi/pi-utils";
@@ -123,9 +127,9 @@ function wireQuestions(questions: Questions): Record<string, WireQuestion> {
 }
 
 /** A System One dialect posting the verbatim request to `path` under the base URL with the key as bearer. */
-function systemOneWire(path: string): JudgmentWire {
+function systemOneWire(path: string, normalizeBaseUrl: (baseUrl: string) => string = baseUrl => baseUrl): JudgmentWire {
 	return {
-		target: (baseUrl, _model, key) => ({ url: `${baseUrl}${path}`, token: key }),
+		target: (baseUrl, _model, key) => ({ url: `${normalizeBaseUrl(baseUrl)}${path}`, token: key }),
 		encode: (request, model) => ({ state: request.state, model, questions: wireQuestions(request.questions) }),
 		decode: decodeSystemOne,
 	};
@@ -285,4 +289,44 @@ export const naceWire: JudgmentWire = {
 			},
 			model,
 		),
+};
+
+/**
+ * SubQ Snap decision models (`subq-snap-1.3`, `subq-snap-latest`, and the
+ * retired ids the API routes to 1.3). SubQ posts the System One body to
+ * `/v1/systemone` and takes images as `{ mediaType, base64 }` objects rather
+ * than TypeSafe's asset map, a data-URL array, or an `image_url` part.
+ * https://docs.subq.ai/endpoints/decisions-api
+ */
+export const subqWire: JudgmentWire = {
+	...systemOneWire("/v1/systemone", baseUrl => {
+		// The provider-wide base URL override names the chat endpoint. A merged
+		// Snap row inherits that value, so post beside its `/v1` rather than
+		// nesting another `/v1/systemone` under it.
+		const normalized = baseUrl.replace(/\/+$/, "");
+		return normalized.endsWith("/v1") ? normalized.slice(0, -3) : normalized;
+	}),
+	images: {
+		mimeTypes: ["image/png", "image/jpeg", "image/webp"],
+		maxCount: 16,
+		maxBytes: 4 * 1024 * 1024,
+		maxTotalBytes: 23 * 1024 * 1024,
+	},
+	ignoresImageDetail: true,
+	encode(request, model) {
+		const images = request.images ?? [];
+		return {
+			state: request.state,
+			model,
+			questions: wireQuestions(request.questions),
+			...(images.length > 0
+				? {
+						images: images.map(image => ({
+							mediaType: image.mimeType.toLowerCase(),
+							base64: Buffer.from(image.data, "base64").toString("base64"),
+						})),
+					}
+				: {}),
+		};
+	},
 };

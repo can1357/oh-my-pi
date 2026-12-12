@@ -108,6 +108,7 @@ const proxiedClef = model(
 );
 const d1 = model("d1.1", "liquid-systemone", "liquid", "https://api.liquid.ai");
 const drex = model("drex-max-v1.1", "nace-systemone", "nace", "https://console.nace.ai");
+const subq = model("subq-snap-1.3", "subq-systemone", "subq", "https://api.subq.ai");
 
 const request = {
 	state: "Help! My payouts have been failing for 3 days.",
@@ -1282,6 +1283,68 @@ describe("NativeJudge Workers AI, Liquid AI and Nace Drex dialects", () => {
 			await expect(judge.judge(request)).rejects.toBeInstanceOf(ConfigurationError);
 		});
 		expect(sent).toHaveLength(0);
+	});
+
+	it("posts SubQ Snap with its mediaType/base64 image objects and decodes System One answers", async () => {
+		const { sent, fetch } = recorder(() => Response.json(jsonAnswer));
+
+		const result = await createNativeJudge(subq, { apiKey: "subq_sk_test", fetch }).judge({
+			state,
+			questions: URGENT,
+			images: IMAGE_REFS,
+		});
+
+		expect(sent[0].url).toBe("https://api.subq.ai/v1/systemone");
+		expect(sent[0].headers.get("authorization")).toBe("Bearer subq_sk_test");
+		expect(sent[0].body).toEqual({
+			state,
+			model: "subq-snap-1.3",
+			questions: URGENT,
+			images: [
+				{ mediaType: "image/png", base64: "AQID" },
+				{ mediaType: "image/jpeg", base64: "BAUG" },
+			],
+		});
+		expect(result.answers.urgent.noul).toBe(0.98);
+		expect(result.usage).toMatchObject({ input: 12, totalTokens: 12 });
+	});
+
+	it("omits the SubQ images field for a text-only judgment", async () => {
+		const { sent, fetch } = recorder(() => Response.json(jsonAnswer));
+
+		await createNativeJudge(subq, { apiKey: "subq_sk_test", fetch }).judge({ state, questions: URGENT });
+
+		expect(sent[0].body).toEqual({ state, model: "subq-snap-1.3", questions: URGENT });
+	});
+
+	it("strips a merged chat /v1 suffix before posting SubQ Snap", async () => {
+		const { sent, fetch } = recorder(() => Response.json(jsonAnswer));
+		const proxied = model("subq-snap-1.3", "subq-systemone", "subq", "https://proxy.example/subq/v1/");
+
+		await createNativeJudge(proxied, { apiKey: "subq_sk_test", fetch }).judge({ state, questions: URGENT });
+
+		expect(sent[0].url).toBe("https://proxy.example/subq/v1/systemone");
+	});
+
+	it("rejects a seventeenth SubQ image before fetching", async () => {
+		const { sent, fetch } = recorder();
+		const images = Array.from({ length: 17 }, () => IMAGE_REFS[0]);
+
+		await expectInvalid(
+			createNativeJudge(subq, { apiKey: "subq_sk_test", fetch }).judge({ state, questions: URGENT, images }),
+		);
+
+		expect(sent).toHaveLength(0);
+	});
+
+	it("accepts a SubQ image batch above the retired 8 MiB total cap", async () => {
+		const { sent, fetch } = recorder(() => Response.json(jsonAnswer));
+		const images = [png(3 * 1024 * 1024), png(3 * 1024 * 1024), png(3 * 1024 * 1024)];
+
+		await createNativeJudge(subq, { apiKey: "subq_sk_test", fetch }).judge({ state, questions: URGENT, images });
+
+		expect(sent).toHaveLength(1);
+		expect(sent[0].url).toBe("https://api.subq.ai/v1/systemone");
 	});
 
 	it("posts Workers AI to a base URL without <account> with no account id, decoding the bare System One body", async () => {
