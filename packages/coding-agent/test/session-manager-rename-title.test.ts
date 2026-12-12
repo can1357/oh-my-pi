@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { IsolatedDaemon } from "./fixtures/daemon-harness";
 
 const SESSION_MANAGER_MODULE = path.join(import.meta.dir, "../src/session/session-manager.ts");
 
@@ -66,7 +67,7 @@ async function spawnHolder(tempDir: TempDir, sessionFile: string) {
 
 describe("SessionManager.renameSessionTitle", () => {
 	it("renames in place, returns the stored (normalized) title, and appends a title_change entry", async () => {
-		using tempDir = TempDir.createSync("@omp-rename-session-title-");
+		using tempDir = TempDir.createSync("omp-rename-session-title-");
 		const sessionFile = await createSession(tempDir);
 
 		expect(await SessionManager.renameSessionTitle(sessionFile, "Foo  Bar")).toBe("Foo Bar");
@@ -81,7 +82,8 @@ describe("SessionManager.renameSessionTitle", () => {
 	});
 
 	it("a second process holding the file blocks the rename", async () => {
-		using tempDir = TempDir.createSync("@omp-rename-session-title-held-");
+		await using daemon = await IsolatedDaemon.running();
+		using tempDir = TempDir.createSync("omp-rename-session-title-held-");
 		const sessionFile = await createSession(tempDir);
 
 		const holder = await spawnHolder(tempDir, sessionFile);

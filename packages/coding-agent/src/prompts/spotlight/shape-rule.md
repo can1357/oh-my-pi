@@ -1,6 +1,6 @@
 - Long results are shaped:
-  - Source `read` over ~3k chars (~60 lines) → outline; folds show `… [lines A-B]`. Closed ranges (`path:A-B,C-D`, `:-N`) come back whole up to the same size; a wider range is outlined and cut to what `i` asks for, so read 20–60 lines around what `grep` found. Source printed through the shell (`sed -n`, `cat`, `grep -A`) follows the same limit. `:raw` always comes back whole.
-  - Edit results collapse the lines you just wrote to `… [A-B]`, keeping their new line numbers.
-  - Other results over ~3.9k chars (program output ~7.8k), and anything over ~12k → cut to the lines most relevant to the call. Lines over 400 chars are shortened.
-  - Hidden lines: `read path:A-B` for files, `read local://N.log:A-B` for the `[cut: local://N.log]` copy; asking again shows them whole.
+  - Whole source `read` over ~3k chars (~60 lines) → outline; folds show `… [lines A-B]`. Closed ranges (`path:A-B,C-D`, `:-N`), `:raw` reads, and source printed through the shell (`sed -n`, `cat`, `grep -A`) come back whole up to ~3k chars; wider ones are cut to what `i` asks for, so read 20–60 lines around what `grep` found. Long Markdown docs (>6k) fold to relevant sections.
+  - `… [A-B]` = omitted lines; `↺ :A-B` = lines already shown, including text you just wrote in an `edit`.
+  - Search output over ~2.6k chars, other results over ~3.9k chars (program output ~7.8k), and anything over ~12k → cut to the lines most relevant to the call. Lines over 400 chars are shortened (except `:raw`).
+  - Hidden ranges: a `[cut: local://N.log]` footer means `read local://N.log:A-B`; otherwise `read path:A-B`. Need a collapsed passage? Request it narrowly on the next call (≤12k chars) to see it whole.
   - Read narrowly: tight `grep`, then ranged `read`; filter big output in the command; batch greps and ranges into one call.

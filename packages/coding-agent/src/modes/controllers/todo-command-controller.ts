@@ -20,6 +20,7 @@ import {
 import { copyToClipboard } from "../../utils/clipboard";
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
 import type { InteractiveModeContext } from "../types";
+import { feedback } from "../view-model/chrome/status-notice";
 
 const USAGE = [
 	"Usage: /todo <verb> [args]",
@@ -72,7 +73,7 @@ export class TodoCommandController {
 				await this.#editInExternalEditor();
 				return;
 			case "copy":
-				this.#copyMarkdown();
+				await this.#copyMarkdown();
 				return;
 			case "export":
 				await this.#exportToFile(rest);
@@ -113,15 +114,15 @@ export class TodoCommandController {
 		this.ctx.showStatus(phasesToMarkdown(phases).trimEnd());
 	}
 
-	#copyMarkdown(): void {
+	async #copyMarkdown(): Promise<void> {
 		const phases = this.#currentPhases();
 		if (phases.length === 0) {
 			this.ctx.showWarning("No todos to copy.");
 			return;
 		}
 		try {
-			copyToClipboard(phasesToMarkdown(phases));
-			this.ctx.showStatus("Copied todos as Markdown to clipboard.");
+			await copyToClipboard(phasesToMarkdown(phases));
+			this.ctx.showStatus("Copied todos as Markdown to clipboard.", feedback.receipt);
 		} catch (error) {
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 		}
@@ -140,7 +141,7 @@ export class TodoCommandController {
 		try {
 			const target = this.#resolveTodoPath(rest);
 			await fs.writeFile(target, phasesToMarkdown(phases), "utf8");
-			this.ctx.showStatus(`Wrote todos to ${target}`);
+			this.ctx.showStatus(`Wrote todos to ${target}`, feedback.receipt);
 		} catch (error) {
 			this.ctx.showError(`Failed to write todos: ${error instanceof Error ? error.message : String(error)}`);
 		}
@@ -209,7 +210,7 @@ export class TodoCommandController {
 		});
 
 		this.#commit(next, "append", `→ ${targetPhase.name}`);
-		this.ctx.showStatus(`Appended to ${targetPhase.name}: ${finalContent}`);
+		this.ctx.showStatus(`Appended to ${targetPhase.name}: ${finalContent}`, feedback.state);
 	}
 
 	// ------------------------------------------------------------- start / done / drop / rm
@@ -269,7 +270,7 @@ export class TodoCommandController {
 			this.ctx.showError(outcome.error);
 			return;
 		}
-		this.ctx.showStatus(outcome.status);
+		this.ctx.showStatus(outcome.status, feedback.state);
 	}
 
 	#editHost(): TodoUserEditHost {

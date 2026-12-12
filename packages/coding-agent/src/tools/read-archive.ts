@@ -196,7 +196,7 @@ export async function readArchive(
 		const pdfDetails: ReadToolDetails = { ...details, resolvedPath: memberPath, fileSize: entry.size };
 		if (pdfImageRead) {
 			const { page } = pdfImageRead;
-			return loadScratchMember("@omp-read-archive-pdf-", "member.pdf", pdfDetails, async absolutePdfPath => {
+			return loadScratchMember("omp-read-archive-pdf-", "member.pdf", pdfDetails, async absolutePdfPath => {
 				throwIfAborted(signal);
 				return readPdfPage({ readPath, absolutePdfPath, page, pdfFileSize: entry.size, suffixResolution, signal });
 			});
@@ -220,7 +220,7 @@ export async function readArchive(
 		if (imageMetadata?.mimeType) {
 			const { mimeType } = imageMetadata;
 			const imageDetails = { ...details, resolvedPath: memberPath };
-			return loadScratchMember("@omp-read-archive-image-", "member", imageDetails, imagePath =>
+			return loadScratchMember("omp-read-archive-image-", "member", imageDetails, imagePath =>
 				readImage({ readPath, absolutePath: imagePath, mimeType, imageMetadata, fileSize: entry.size, signal }),
 			);
 		}

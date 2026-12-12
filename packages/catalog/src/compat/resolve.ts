@@ -15,7 +15,7 @@
  * cascade thinking axes drive the ladder/mode/wire facts, and identity-generic
  * fallbacks cover unmatched targets.
  */
-import { Effort, THINKING_EFFORTS } from "../effort";
+import { Effort, STANDARD_EFFORTS, THINKING_EFFORTS } from "../effort";
 import { classifyEndpointHosts, hasLocalLoopbackBaseUrl, type KnownHost, modelMatchesHost } from "../hosts";
 import {
 	type Api,
@@ -564,6 +564,7 @@ function detectOpenAICompat(
 		requiresToolResultName: isMistral,
 		requiresAssistantAfterToolResult: isMistral,
 		foldUserAfterToolResult: false,
+		wrapToolResultJson: false,
 		splitToolCalls: false,
 		requiresThinkingAsText: isMistral,
 		requiresMistralToolIds: isMistral,
@@ -633,6 +634,9 @@ function detectOpenAICompat(
 		dropThinkingWhenReasoningEffort: false,
 		nativeKimiK3Reasoning: false,
 		zaiReasoningEffortDialect: false,
+		// URL-keyed like the watchdog above so custom providers on Z.ai hosts are covered. KDL rules override it.
+		zaiPreservedThinking:
+			facts.is("glm") && facts.revGte("4.7") && (endpoint.hosts.url.zai || endpoint.hosts.url.zhipu),
 		clampOutputToModelMax: d.isLocalOpenAICompatBackend,
 		stripImageInput: false,
 		rejectRootObjectUnion: false,
@@ -783,6 +787,7 @@ function resolveOpenAIResponsesPolicy(
 		// resolved at runtime; an explicit non-Azure baseUrl is a proxy, like Codex.
 		supportsImageDetailOriginal:
 			isOpenAIUrl || endpoint.hosts.url.azureOpenAI || (isAzure && !baseUrl) || endpoint.hosts.url.openaiCodex,
+		supportsVideoRead: undefined,
 		supportsReasoningSummary: !isXaiHost,
 		statefulResponses: undefined,
 		supportsAllTurnsReasoningContext: false,
@@ -822,6 +827,7 @@ function resolveOpenAIResponsesPolicy(
 		requiresToolResultName: false,
 		requiresAssistantAfterToolResult: false,
 		foldUserAfterToolResult: false,
+		wrapToolResultJson: false,
 		splitToolCalls: false,
 		requiresAssistantContentForToolCalls: facts.is("kimi"),
 		openRouterRouting: undefined,
@@ -901,6 +907,7 @@ function pickResponsesOnly(compat: ResolvedOpenAIResponsesCompat): ResponsesOnly
 		supportsLongPromptCacheRetention: compat.supportsLongPromptCacheRetention,
 		strictResponsesPairing: compat.strictResponsesPairing,
 		supportsImageDetailOriginal: compat.supportsImageDetailOriginal,
+		supportsVideoRead: compat.supportsVideoRead,
 		supportsObfuscationOptOut: compat.supportsObfuscationOptOut,
 		storeResponses: compat.storeResponses,
 		toolNamePrefix: compat.toolNamePrefix,
@@ -1252,13 +1259,14 @@ function resolveThinkingPolicy<TApi extends Api>(
 		if ((spec.kind ?? "chat") !== "chat" || (!supportedApi && rule.unverified !== true)) return undefined;
 		return markThinkingDialect(spec, axes, {
 			mode: rule.mode ?? defaultThinkingMode(spec, facts),
-			efforts: THINKING_EFFORTS,
+			efforts: STANDARD_EFFORTS,
 			unverified: true,
 		});
 	}
 	if (omitsWireReasoningEffort(spec.api, compat)) return undefined;
 	if (explicitThinking !== undefined) {
-		return markThinkingDialect(spec, axes, fillExplicitThinking(spec, facts, compat, explicitThinking, rule));
+		const filled = fillExplicitThinking(spec, facts, compat, explicitThinking, rule);
+		return resolvePersistentThinking(spec, rule, markThinkingDialect(spec, axes, filled));
 	}
 	if (compat !== undefined && "trustExplicitThinkingOnly" in compat && compat.trustExplicitThinkingOnly === true) {
 		return undefined;
@@ -1282,7 +1290,36 @@ function resolveThinkingPolicy<TApi extends Api>(
 		rule.requiresEffort ?? (impliesMandatoryReasoning(facts, spec.id) || isQwenTemplateReasoningEffortCompat(compat));
 	if (requiresEffort) config.requiresEffort = true;
 	if (rule.suppressWhenOff) config.suppressWhenOff = true;
-	return markThinkingDialect(spec, axes, config);
+	return resolvePersistentThinking(spec, rule, markThinkingDialect(spec, axes, config));
+}
+
+/**
+ * Codex lists may add or withdraw persistent without changing the generation's
+ * ordinary depths. Never carry the opt-in mode across a copied model reference
+ * to a transport without a matching wire contract.
+ */
+function resolvePersistentThinking(
+	spec: ModelSpec<Api>,
+	rule: RuleThinking,
+	thinking: ThinkingConfig,
+): ThinkingConfig | undefined {
+	const offered = thinking.efforts.includes(Effort.Persistent);
+	if (!offered && !spec.supportsPersistentThinking) return thinking;
+	const wire = spec.api === "openai-codex-responses" ? rule.effortMap?.[Effort.Persistent] : undefined;
+	if (wire !== undefined && spec.supportsPersistentThinking !== false) {
+		if (offered && thinking.effortMap?.[Effort.Persistent] === wire) return thinking;
+		return {
+			...thinking,
+			efforts: offered ? thinking.efforts : [...thinking.efforts, Effort.Persistent],
+			effortMap: { ...thinking.effortMap, [Effort.Persistent]: wire },
+		};
+	}
+	if (!offered) return thinking;
+	const efforts = thinking.efforts.filter(effort => effort !== Effort.Persistent);
+	if (efforts.length === 0) return undefined;
+	const { effortMap, ...rest } = thinking;
+	const ordinary = effortMap && filterEffortMap(effortMap, STANDARD_EFFORTS);
+	return { ...rest, efforts, ...(ordinary && { effortMap: ordinary }) };
 }
 
 /**
@@ -1351,7 +1388,7 @@ function effortAliases(
 	efforts: readonly Effort[],
 ): Partial<Record<Effort, string>> | undefined {
 	let aliases: Partial<Record<Effort, string>> | undefined;
-	for (const effort of THINKING_EFFORTS) {
+	for (const effort of STANDARD_EFFORTS) {
 		const target = effortValue(map[effort]);
 		if (efforts.includes(effort) || target === undefined || !efforts.includes(target)) continue;
 		aliases ??= {};
@@ -1509,6 +1546,16 @@ export function resolveModelPolicy(input: ModelSpec<Api>, route?: ResolveRoute):
 		compat = { ...chat, ...pickResponsesOnly(responses) };
 	} else if (specUsesApi(spec, "openai-completions")) {
 		compat = resolveOpenAICompletionsPolicy(spec, facts, axes);
+	} else if (specUsesApi(spec, "openai-images")) {
+		// Image endpoints read only `compat.extraBody` (e.g. SenseNova's `watermark: false`); a row
+		// configuring one resolves the shared OpenAI-compatible record, the rest keep no compat.
+		compat = spec.compat?.extraBody
+			? resolveOpenAICompletionsPolicy(
+					{ ...spec, api: "openai-completions", remoteCompaction: undefined },
+					facts,
+					axes,
+				)
+			: undefined;
 	} else if (
 		specUsesApi(spec, "openai-responses") ||
 		specUsesApi(spec, "azure-openai-responses") ||

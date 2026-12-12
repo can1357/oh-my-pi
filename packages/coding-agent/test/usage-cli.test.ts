@@ -236,6 +236,27 @@ describe("computeProviderWindowStats", () => {
 		]);
 	const codex = (...limits: UsageLimit[]) => [makeReport("openai-codex", "codex@example.test", limits)];
 
+	it("counts a model's 100% share as part of one partly used monthly allowance", () => {
+		const provider = "google-ai-ultra";
+		const reports = [
+			makeReport(provider, "a@example.test", [
+				{
+					...makeLimit("monthly", 0.051, { provider, label: "Monthly allowance", windowId: "monthly" }),
+					window: { id: "monthly", label: "Monthly" },
+					modelUsages: [{ modelId: "gemini-4-neon", usedPercentage: 100 }],
+				},
+			]),
+		];
+		const text = breakdown(reports, [
+			{ provider, type: "oauth", email: "a@example.test" },
+			{ provider, type: "oauth", email: "offline@example.test" },
+		]);
+		expect(limitRows(text)).toEqual(["● Monthly allowance 5.1% used (94.9% remaining)"]);
+		expect(text).toMatch(/Share of usage by model:\s+gemini-4-neon: 100%/);
+		expect(text).toContain("Monthly → 0.051/1 account");
+		expect(text).toContain("offline@example.test — Usage temporarily unavailable");
+	});
+
 	it.each<[string, UsageReport[], unknown[][], string[]?]>([
 		[
 			"buckets by window duration, binds each account to its worst limit, and reports remaining capacity",
@@ -1053,7 +1074,7 @@ describe("formatUsageHistory", () => {
 
 describe("usage command configuration", () => {
 	it("uses PI_CONFIG_FILES account policies during auth discovery", async () => {
-		using tempDir = TempDir.createSync("@omp-usage-overlay-");
+		using tempDir = TempDir.createSync("omp-usage-overlay-");
 		const overlayPath = tempDir.join("overlay.yml");
 		const policy = (email: string, extra: Record<string, unknown>) => ({
 			auth: { accountPolicies: [{ provider: "openai-codex", account: { email }, ...extra }] },
@@ -1131,7 +1152,7 @@ describe("omp usage account policy", () => {
 	let tempDir: TempDir;
 
 	beforeEach(() => {
-		tempDir = TempDir.createSync("@omp-usage-policy-");
+		tempDir = TempDir.createSync("omp-usage-policy-");
 		setAgentDir(tempDir.path());
 	});
 
@@ -1368,7 +1389,7 @@ describe("omp usage reset", () => {
 	beforeEach(async () => {
 		requests = [];
 		listed = Promise.withResolvers<void>();
-		tempDir = TempDir.createSync("@omp-usage-reset-");
+		tempDir = TempDir.createSync("omp-usage-reset-");
 		setAgentDir(tempDir.path());
 		codexConsume = { status: 200, body: { code: "reset" } };
 		codexListFaults = {};

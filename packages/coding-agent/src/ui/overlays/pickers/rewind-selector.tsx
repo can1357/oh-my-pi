@@ -4,8 +4,8 @@
  *
  * Every user prompt and assistant reply of the branch is a rewind point; the
  * outline rests on one (↑/↓ step, ←/→ jump between user turns, ⏎ rewinds).
- * A turn with sibling branches lets ←/→ move into those branches' columns
- * (↑ off a column's top returns to the current path above the fork).
+ * A turn with sibling branches lets ←/→ slide between those branches' columns
+ * only (↑ off a column's top returns to the current path above the fork).
  * `f` opens a word filter (whole Latin words, substrings in other scripts);
  * stepping then visits only matching turns.
  *
@@ -18,11 +18,15 @@
  * bubbles, replies, tool cards; ^O expands them) with the outlined turn boxed.
  *
  * In Tern the screen is a page (`replica` given): the turns are the session's
- * own blocks, standing before the bar as the page's `main`. The outlined
- * turn's blocks carry the `pick` mark under a caption saying what ⏎ does and
- * drops, the blocks a rewind would drop carry `drop`, and a click on a turn
- * outlines it. At a fork the rest of the branch and each sibling branch stand
- * side by side in a strip.
+ * own blocks, standing before the bar as the page's `main`. ↑/↓ step finer
+ * there, over items: each user message, and each thinking, reply text and
+ * tool call of a reply. ⏎ on a user message rewinds to before it; on any other
+ * item it continues from that item, keeping it (a reply cut after it, its kept
+ * calls with their results). The outlined item's node carries the `pick`
+ * mark and every item after it `drop` (the reply's later parts each on their
+ * own node); a click on an item outlines it. Each turn where branches part
+ * opens with a fork note counting them; outlined, the rest of the branch and
+ * each sibling branch stand side by side in a strip.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import {
@@ -44,7 +48,7 @@ import {
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspMark, TspSpan } from "@oh-my-pi/pi-wire";
 import type { TranscriptReplica } from "../../../modes/interactive/transcript-replica";
-import type { BranchVariantPath } from "../../../modes/view-model/overlays/rewind-selector";
+import type { BranchVariantPath, RewindOpen } from "../../../modes/view-model/overlays/rewind-selector";
 import {
 	isUserTurnEntry,
 	recentTranscriptEntries,
@@ -52,6 +56,7 @@ import {
 	type TranscriptEntryLike,
 	userTurnLabel,
 } from "../../../session/transcript/transcript-entry";
+import type { JobResultData } from "../../../session/transcript/tool-execution";
 import "../../styles/pickers/rewind";
 import type { RewindLookTerm } from "../../styles/pickers/rewind";
 import type { LaneItem } from "../../styles/pickers/transcript-view";
@@ -70,34 +75,18 @@ import { applyEdit } from "../panels/common";
 import { keyTitle } from "../../styles/panels/common";
 import { turnSearchText } from "./copy-selector";
 import { TurnViews } from "./transcript-turns";
-import type { ConversationNode } from "../../../session/conversation-tree";
-import { type ConversationRow, conversationRows } from "../../../modes/view-model/overlays/conversation-rows";
-import { ConversationGraph, conversationGraphShown } from "./conversation-graph";
-import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
-import mapCss from "./rewind-map.css" with { type: "text" };
 import { ActionButton } from "../panels/common";
 
-export interface RewindSelectorProps {
+export interface RewindSelectorProps extends RewindOpen {
 	readonly entries: readonly TranscriptEntryLike[];
+	/** The last frames of jobs that settled after their calls returned, by call id (`jobResults`). */
+	readonly jobResults?: ReadonlyMap<string, JobResultData>;
 	/** Alternate branches diverging at a turn (by the id of the entry that opened it). */
 	siblingPaths?(turnId: string): readonly BranchVariantPath[];
-	/**
-	 * The conversation tree of the session and the sessions forked from it, its current branch keyed by the
-	 * current leaf's entry id: drawn as a map of where the branches part and end, marking the current branch and
-	 * where the outlined rewind would part. It may arrive after the picker opens (the forks are read from disk).
-	 */
-	readonly conversation?: Accessor<ConversationNode | undefined>;
-	/**
-	 * The session's current leaf, which keys the current branch in {@link conversation}; default: the last of
-	 * `entries` (the leaf may be a later entry that is no transcript turn: a model change, a label).
-	 */
-	readonly leafId?: string;
-	/** The parent of entry `entryId`: a map point off the transcript's turns outlines the turn holding it. */
-	parentOf?(entryId: string): string | null | undefined;
 	/** How many branches end under entry `entryId` (its subtree's leaves): fork column heads count them. */
 	branchCount?(entryId: string): number;
-	/** Entry the outline starts on (a turn's "Rewind to here…"); default: the latest turn. */
-	readonly startAt?: string;
+	/** How many branches part at a turn (by the id of the entry that opened it): its sibling paths plus itself. */
+	branchesAt?(turnId: string): number;
 	/** Screen rows, for a terminal layer that allots the screen no height. */
 	readonly terminalRows?: Accessor<number>;
 	/**
@@ -107,7 +96,8 @@ export interface RewindSelectorProps {
 	 * a sibling branch below its fork), so the run they open in may have started above them.
 	 */
 	replica?(entries: readonly TranscriptEntryLike[], clipped: boolean): TranscriptReplica;
-	onSelect(entryId: string): void;
+	/** Rewind to `entryId`; `part`: an assistant message's content part, the last the rewind keeps of it. */
+	onSelect(entryId: string, part?: number): void;
 	onCancel(): void;
 }
 
@@ -204,7 +194,11 @@ function filterPatterns(query: string): RegExp[] {
 		});
 }
 
-type LaneTurn = Pick<RewindTarget, "entryId" | "turnId" | "isUserTurn">;
+/**
+ * A rewind point of a lane: a whole turn in the terminal look; on the page, an item of one (see {@link PageItem}).
+ * `part`: rewinding keeps the assistant message `entryId` only up to and including its content part `part`.
+ */
+type LaneTurn = Pick<RewindTarget, "entryId" | "turnId" | "isUserTurn"> & { readonly part?: number };
 
 /** One column of rewind points: the current path or a sibling branch. */
 interface TurnLane {
@@ -213,14 +207,14 @@ interface TurnLane {
 	readonly targets?: readonly RewindTarget[];
 	/** The turns as a page's blocks (Tern). */
 	readonly replica?: TranscriptReplica;
+	/** The page's items (`turns` on the page), with the nodes drawing them. */
+	readonly page?: Accessor<PageItems>;
 	/** Whether turn `index` shows anything (reactive); one that does not is stepped over. */
 	shows(index: number): boolean;
 	/** Lowercased text of turn `index`, as the filter searches it. */
 	text(index: number): string;
 	/** Whether turn `index` spans entry `entryId`. */
 	holds(index: number, entryId: string): boolean;
-	/** The ids of the entries turn `index` spans. */
-	entryIds(index: number): readonly string[];
 }
 
 /** The terminal look's lane: a turn whose blocks draw nothing (the empty reply an interrupt leaves) is stepped over. */
@@ -235,29 +229,135 @@ function termLane(targets: readonly RewindTarget[], views: TurnViews): TurnLane 
 		},
 		text: index => texts[index] ?? "",
 		holds: (index, entryId) => targets[index]?.entryId === entryId || targets[index]?.turnId === entryId,
-		entryIds: index => {
-			const target = targets[index];
-			return target ? [target.entryId, target.turnId] : [];
-		},
 	};
 }
 
+/**
+ * A stop of the page: a user message (or another turn that is no reply, whole), or one part of an assistant
+ * message: a thinking item, a reply text or a tool call (with its result).
+ */
+interface PageItem extends LaneTurn {
+	/** The node drawing it: a block's node, or a part's node inside its reply's `col`. */
+	readonly node: UiNode;
+	/** The node of the block drawing it (`node` itself when that is a block's). */
+	readonly top: UiNode;
+	/** The replica turn it belongs to. */
+	readonly turn: number;
+}
+
+/** A page lane's items, and which item a click on each of the page's nodes outlines. */
+interface PageItems {
+	readonly items: readonly PageItem[];
+	readonly owners: ReadonlyMap<UiNode, number>;
+	/** The items' nodes inside a reply's `col` (marked on their own). */
+	readonly parts: ReadonlySet<UiNode>;
+}
+
+/** A reply part's slot key: `k3` thinking, `t3` text (`t3.1`, a figure: more of the same text), by content index. */
+const PART_KEY = /^([kt])(\d+)$/;
+
+/** Whether content part `part` draws anything: a tool call, or thinking or text that is not blank. */
+function meaningfulPart(part: Extract<AgentMessage, { role: "assistant" }>["content"][number]): boolean {
+	if (part.type === "toolCall") return true;
+	if (part.type === "thinking") return part.thinking.trim() !== "";
+	return part.type === "text" && part.text.trim() !== "";
+}
+
+/** The items of `replica`'s turns as its blocks draw them, in transcript order. */
+function pageItems(replica: TranscriptReplica): PageItems {
+	const items: PageItem[] = [];
+	const owners = new Map<UiNode, number>();
+	const parts = new Set<UiNode>();
+	replica.turns.forEach((turn, index) => {
+		const nodes = turn.blocks.flatMap(block => block.native());
+		const first = items.length;
+		const head = turn.entries[0];
+		const message = head?.type === "message" ? head.message : undefined;
+		if (head && message?.role === "assistant") {
+			const content = message.content;
+			const lastPart = content.findLastIndex(meaningfulPart);
+			const item = (node: UiNode, top: UiNode, part: number): void => {
+				owners.set(node, items.length);
+				// Up to its message's last part the turn stands as recorded; before it, a rewind keeps a cut copy.
+				const whole = part >= lastPart;
+				items.push({
+					entryId: whole ? turn.entryId : head.id,
+					turnId: turn.turnId,
+					isUserTurn: false,
+					...(whole ? {} : { part }),
+					node,
+					top,
+					turn: index,
+				});
+			};
+			// A reply's `col` draws the content between two tool calls, its parts keyed by index from there.
+			let offset = 0;
+			for (const node of nodes) {
+				if (node.kind === "col" && String(node.props().role ?? "").startsWith("omp.assistant")) {
+					for (const child of node.children()) {
+						const slot = PART_KEY.exec(child.key() ?? "");
+						if (!slot) continue;
+						parts.add(child);
+						item(child, node, offset + Number(slot[2]));
+					}
+					continue;
+				}
+				const key = node.props().key;
+				const call =
+					typeof key === "string" ? content.findIndex(part => part.type === "toolCall" && part.id === key) : -1;
+				if (call < 0) continue;
+				item(node, node, call);
+				offset = call + 1;
+			}
+		}
+		if (items.length === first && nodes.length > 0) {
+			// One stop for the whole turn: a prompt, a notice, a reply whose parts draw no items of their own.
+			owners.set(nodes[0]!, items.length);
+			items.push({
+				entryId: turn.entryId,
+				turnId: turn.turnId,
+				isUserTurn: turn.isUserTurn,
+				node: nodes[0]!,
+				top: nodes[0]!,
+				turn: index,
+			});
+		}
+		// The turn's other nodes outline the item before them (the turn's first above its first item).
+		let owner = first;
+		for (const node of nodes) {
+			const own = owners.get(node);
+			if (own !== undefined) owner = own;
+			else if (items.length > first) {
+				const lastChild = node.children().findLast(child => owners.has(child));
+				owners.set(node, lastChild ? owners.get(lastChild)! : owner);
+			}
+		}
+	});
+	return { items, owners, parts };
+}
+
 function pageLane(replica: TranscriptReplica): TurnLane {
-	const turns = replica.turns;
+	const page = computed(() => pageItems(replica));
 	const texts: (string | undefined)[] = [];
 	return {
-		turns,
+		get turns() {
+			return page().items;
+		},
 		replica,
+		page,
 		shows: index => {
-			const turn = turns[index];
-			return turn !== undefined && replica.visible(turn);
+			const item = page().items[index];
+			return item !== undefined && showsAnything(item.node);
 		},
 		text: index => {
-			const turn = turns[index];
-			return turn ? (texts[index] ??= turnSearchText(turn.entries)) : "";
+			const item = page().items[index];
+			const turn = item && replica.turns[item.turn];
+			return turn ? (texts[item.turn] ??= turnSearchText(turn.entries)) : "";
 		},
-		holds: (index, entryId) => turns[index]?.entries.some(entry => entry.id === entryId) === true,
-		entryIds: index => turns[index]?.entries.map(entry => entry.id) ?? [],
+		holds: (index, entryId) => {
+			const item = page().items[index];
+			return item !== undefined && replica.turns[item.turn]?.entries.some(entry => entry.id === entryId) === true;
+		},
 	};
 }
 
@@ -283,8 +383,9 @@ function nearestShown(lane: TurnLane, selected: number): number {
 
 /** The click action that outlines a block's turn on the page. */
 const PICK = "rewind-pick";
+const FORK_PICK = "rewind-fork";
 
-/** Where a page block stands: its mark, and the turn a click on it outlines (`turn` -1: none). */
+/** Where a page node stands: its mark, and the item a click on it outlines (`turn` -1: none). */
 interface BlockPlace {
 	readonly mark?: TspMark;
 	/** `main`, or a sibling column's root id. */
@@ -309,15 +410,6 @@ interface PageLayout {
 
 const NO_STRIP: readonly StripColumn[] = [];
 
-/** Which turn of `replica` each of its blocks draws. */
-function turnIndex(replica: TranscriptReplica): Map<TranscriptBlock, number> {
-	const turnOf = new Map<TranscriptBlock, number>();
-	replica.turns.forEach((turn, index) => {
-		for (const block of turn.blocks) turnOf.set(block, index);
-	});
-	return turnOf;
-}
-
 const kMarked = Symbol("omp.rewind.marked");
 
 /** A replayed block's node tagged with its marked view, so stepping reuses one view per block. */
@@ -336,7 +428,7 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 	onCleanup(() => {
 		for (const replica of replicas) replica.dispose();
 	});
-	const views = new TurnViews();
+	const views = new TurnViews(props.jobResults);
 	const laneOf = (entries: readonly TranscriptEntryLike[], clipped: boolean): TurnLane => {
 		if (!replay) return termLane(rewindTargets(entries), views);
 		const replica = keep(() => replay(entries, clipped));
@@ -380,7 +472,8 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 		const startAt = props.startAt;
 		const find = (): number => {
 			const lane = main.peek();
-			return lane.turns.findIndex((_, index) => lane.holds(index, startAt));
+			// The whole turn: its last item on the page.
+			return lane.turns.findLastIndex((_, index) => lane.holds(index, startAt));
 		};
 		let index = find();
 		if (index < 0 && truncated.peek()) {
@@ -390,85 +483,6 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 		if (index >= 0) selected.set(index);
 	}
 
-	/** The entry keying the current branch in `props.conversation`. */
-	const currentLeaf = props.leafId ?? props.entries.at(-1)?.id;
-	/**
-	 * The current branch's points of the session's conversation tree, top to bottom: where it parts from the other
-	 * branches and sessions, and where it ends. Only these can be rewound to, so the other branches stay off the
-	 * map; each split notes how many branches part there instead.
-	 */
-	const mapRows = computed((): readonly ConversationRow[] => {
-		const tree = props.conversation?.();
-		if (!tree || currentLeaf === undefined) return [];
-		const parting = new Map<string | undefined, number>();
-		const currentLine = (node: ConversationNode): ConversationNode | undefined => {
-			if (node.kind === "leaf") return node.keys.includes(currentLeaf) ? node : undefined;
-			for (const child of node.children) {
-				const line = currentLine(child);
-				if (!line) continue;
-				// Every branch meeting here counts, the current one ending on the split itself too: one abandoned
-				// continuation beside it still shows (two branches, a stub).
-				parting.set(node.at, node.children.length);
-				return { ...node, children: [line] };
-			}
-			return undefined;
-		};
-		const line = currentLine(tree);
-		if (!line) return [];
-		// A leaf moved back onto a split (a `/tree` switch with no new entry) is that split's row.
-		return conversationRows(line, true).map(row => {
-			const count = row.kind === "split" ? (parting.get(row.at) ?? 1) : 1;
-			return count > 1 ? { ...row, parting: count } : row;
-		});
-	});
-	/** Each entry of the main lane's turns, by id, at its turn's index. */
-	const entryTurns = computed((): ReadonlyMap<string, number> => {
-		const lane = main();
-		const index = new Map<string, number>();
-		lane.turns.forEach((_, at) => {
-			for (const id of lane.entryIds(at)) index.set(id, at);
-		});
-		return index;
-	});
-	/**
-	 * The current branch's turn holding `entryId`, or its nearest ancestor a turn holds (an entry that is no turn);
-	 * undefined when no turn of the lane holds any of them (above the replayed tail, or off the branch).
-	 */
-	const turnOf = (entryId: string): number | undefined => {
-		const index = entryTurns();
-		for (let id: string | null | undefined = entryId; id; id = props.parentOf?.(id)) {
-			const at = index.get(id);
-			if (at !== undefined) return at;
-		}
-		return undefined;
-	};
-	/** The turn of each map row's entry; a split above the replayed tail stands before its first turn (-1). */
-	const mapTurns = computed((): readonly (number | undefined)[] =>
-		mapRows().map(row => {
-			if (row.at === undefined) return undefined;
-			return turnOf(row.at) ?? (truncated() ? -1 : undefined);
-		}),
-	);
-	/**
-	 * The map row the outlined rewind parts from: the last split before the outlined turn (a reply's turn also
-	 * parts at a split in itself; a prompt's rewinds to before it), the branch's end on the latest turn.
-	 */
-	const mapHere = computed((): number => {
-		const map = mapRows();
-		if (map.length === 0 || currentLeaf === undefined) return -1;
-		const end = map.findIndex(row => row.keys.includes(currentLeaf));
-		const at = selected();
-		// On the latest turn nothing is dropped: the rewind continues from the branch's end.
-		if (variant() === 0 && at >= main().turns.length - 1) return end;
-		const beforePrompt = variant() === 0 && main().turns[at]?.isUserTurn === true;
-		const turns = mapTurns();
-		let here = -1;
-		map.forEach((row, index) => {
-			const turn = turns[index];
-			if (row.kind === "split" && turn !== undefined && (beforePrompt ? turn < at : turn <= at)) here = index;
-		});
-		return here >= 0 ? here : end;
-	});
 	/** A fork column's head label, counting the branches that end under its turn when there are several. */
 	const counted = (label: string, rootId: string): string => {
 		const count = props.branchCount?.(rootId) ?? 1;
@@ -573,7 +587,7 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 	};
 	const rewind = (): void => {
 		const target = filter() ? (matches().includes(selected()) ? main().turns[selected()] : undefined) : outlined();
-		if (target) props.onSelect(target.entryId);
+		if (target) props.onSelect(target.entryId, target.part);
 	};
 	const openFilter = (): void =>
 		batch(() => {
@@ -614,8 +628,12 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 		});
 	};
 
+	let ignoreEscapeUntil = props.ignoreEscapeUntil;
 	const onKey = (key: KeyEvent): boolean => {
 		if (key.kind === "release") return false;
+		const deadline = ignoreEscapeUntil;
+		ignoreEscapeUntil = undefined;
+		if (key.id === "escape" && deadline !== undefined && Date.now() < deadline) return true;
 		const line = filter();
 		const cancel = matchesSelectCancel(key);
 		const id = selectKeyId(key);
@@ -668,9 +686,10 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 			case "down":
 				moveVertical(1);
 				return true;
+			// At a fork ←/→ slide between its branches only; elsewhere they jump between user turns.
 			case "left":
 				if (variant() > 0) variant.set(variant() - 1);
-				else move(-1, isUserTurn);
+				else if (columns().length === 0) move(-1, isUserTurn);
 				return true;
 			case "right":
 				if (variant() < columns().length) {
@@ -678,7 +697,7 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 						siblingSelected.set(0);
 						variant.set(variant() + 1);
 					});
-				} else if (variant() === 0) move(1, isUserTurn);
+				} else if (columns().length === 0) move(1, isUserTurn);
 				return true;
 			case "a":
 			case "shift+a":
@@ -771,44 +790,58 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 					} as typeof props;
 				},
 				{
-					...source.handlers,
-					onAction: (act, event) => {
-						const place = act === PICK ? layout().places.get(source) : undefined;
-						if (place) pick(place);
-						else source.handlers.onAction?.(act, event);
+					handlers: {
+						...source.handlers,
+						onAction: (act, event) => {
+							const place = act === PICK ? layout().places.get(source) : undefined;
+							if (place) pick(place);
+							else source.handlers.onAction?.(act, event);
+						},
 					},
+					// The initial pick may be taller than the pane: show its end when opening at the tail.
+					reveal: () => {
+						if (layout().places.get(source)?.mark !== "pick") return undefined;
+						return props.startAt === undefined ? "end" : "start";
+					},
+					// A reply's parts are items of their own: marked, and picked by a click, each on its node.
+					children:
+						source.kind === "col" && String(source.props().role ?? "").startsWith("omp.assistant")
+							? computed(() =>
+									source
+										.children()
+										.map(child => (PART_KEY.test(child.key() ?? "") ? markedNode(child) : child)),
+								)
+							: source.children,
 				},
 			),
 		));
-	/** The line over the outlined turn: what ⏎ does and what it drops. One node per turn, revealed whenever it appears. */
-	const captions = new Map<string, UiNode>();
-	const caption = (lane: TurnLane, picked: number, column: string): UiNode => {
-		const turn = lane.turns[picked]!;
-		const below = lane.turns.length - picked - 1;
-		const id = `${column}:${turn.turnId}:${below}`;
-		let node = captions.get(id);
-		if (!node) {
-			const symbols = currentTheme().symbols;
-			const dot = symbols.symbol("sep.dot");
-			const spans: TspSpan[] = [
-				{ t: `${symbols.symbol("icon.rewind")} `, s: "accent" },
-				{ t: turn.isUserTurn ? "Rewind to here" : "Continue from here", s: "accent strong" },
-			];
-			if (turn.isUserTurn) spans.push({ t: `${dot}the prompt returns to the editor`, s: "dim" });
-			spans.push({
-				t: below > 0 ? `${dot}${below} turn${below === 1 ? "" : "s"} below dropped` : `${dot}nothing below to drop`,
-				s: "dim",
-			});
-			node = one(() => (
-				<text
-					key={`here:${column}:${turn.turnId}`}
-					reveal="start"
-					role="omp.rewind.here"
-					wrap="none"
-					spans={spans}
-				/>
-			));
-			captions.set(id, node);
+	/** The note before a turn of the current path where branches part: how many; a click outlines the turn. */
+	const forkMarkers = new Map<string, UiNode | null>();
+	const forkMarker = (turnId: string): UiNode | null => {
+		let node = forkMarkers.get(turnId);
+		if (node === undefined) {
+			const count = props.branchesAt?.(turnId) ?? 1;
+			node =
+				count > 1
+					? one(() => (
+							<text
+								key={`fork:${turnId}`}
+								role="omp.rewind.fork"
+								wrap="none"
+								title={`${count} branches here`}
+								spans={[
+									{ t: currentTheme().symbols.symbol("icon.branch"), s: "icon" },
+									{ t: String(count), s: "dim" },
+								]}
+								actions={{ click: FORK_PICK }}
+								onAction={() => {
+									const turn = main().turns.findIndex(item => item.turnId === turnId);
+									if (turn >= 0) pick({ column: "main", turn });
+								}}
+							/>
+						))
+					: null;
+			forkMarkers.set(turnId, node);
 		}
 		return node;
 	};
@@ -855,59 +888,98 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 		const replica = lane.replica;
 		const places = new Map<UiNode, BlockPlace>();
 		const nodes: UiNode[] = [];
-		if (!replica) return { nodes, strip: NO_STRIP, places };
-		const put = (
-			out: UiNode[],
-			block: TranscriptBlock,
-			mark: TspMark | undefined,
-			column: string,
-			turn: number,
-		): void => {
-			for (const source of block.native()) {
-				places.set(source, mark ? { mark, column, turn } : { column, turn });
-				out.push(markedNode(source));
-			}
-		};
-		/** `of`'s blocks from `from` on, marked for turn `picked` (-1: none): bare above it, its caption and `pick` on its blocks, `drop` below. */
-		const run = (out: UiNode[], of: TurnLane, from: number, picked: number, column: string): void => {
+		if (!replica || !lane.page) return { nodes, strip: NO_STRIP, places };
+		/**
+		 * `of`'s blocks from `from` up to `to`, marked for item `picked` (-1: none): bare above it, `pick` on its
+		 * node, `drop` on every item after it (the later parts of its reply each on their own node, then the
+		 * blocks below).
+		 */
+		const run = (out: UiNode[], of: TurnLane, from: number, picked: number, column: string, to?: number): void => {
 			const source = of.replica;
-			if (!source) return;
+			if (!source || !of.page) return;
+			const { items, owners } = of.page();
 			const blocks = source.blocks();
-			const turnOf = turnIndex(source);
-			const target = source.turns[picked];
-			const first = target?.blocks[0] ? blocks.indexOf(target.blocks[0]) : -1;
-			const last = target ? blocks.indexOf(target.blocks.at(-1)!) : -1;
-			for (let index = from; index < blocks.length; index++) {
-				if (index === first) out.push(caption(of, picked, column));
-				const mark = first < 0 || index < first ? undefined : index <= last ? "pick" : "drop";
-				put(out, blocks[index]!, mark, column, turnOf.get(blocks[index]!) ?? -1);
+			const target = items[picked];
+			// The current path's forking turns, by their first block (not the outlined one whose strip shows).
+			const forksAt = new Map<TranscriptBlock, UiNode>();
+			if (column === "main" && props.branchesAt) {
+				const stripped = columns().length > 0 ? of.turns[selected()]?.turnId : undefined;
+				for (const turn of source.turns) {
+					const head = turn.blocks[0];
+					if (!head || turn.turnId === stripped) continue;
+					const node = forkMarker(turn.turnId);
+					if (node) forksAt.set(head, node);
+				}
+			}
+			let after = false;
+			for (let index = from; index < (to ?? blocks.length); index++) {
+				const block = blocks[index]!;
+				const fork = forksAt.get(block);
+				if (fork) out.push(fork);
+				for (const node of block.native()) {
+					const item = owners.get(node) ?? -1;
+					if (node === target?.top) {
+						if (target.node === node) places.set(node, { mark: "pick", column, turn: item });
+						else {
+							places.set(node, { column, turn: item });
+							// The picked part inside its reply: the parts after it drop.
+							let below = false;
+							for (const child of node.children()) {
+								const part = owners.get(child);
+								if (part === undefined) continue;
+								if (child === target.node) places.set(child, { mark: "pick", column, turn: part });
+								else places.set(child, below ? { mark: "drop", column, turn: part } : { column, turn: part });
+								if (part === picked) below = true;
+							}
+						}
+						after = true;
+					} else {
+						places.set(node, after ? { mark: "drop", column, turn: item } : { column, turn: item });
+						for (const child of node.children()) {
+							const part = owners.get(child);
+							if (part !== undefined) places.set(child, { column, turn: part });
+						}
+					}
+					out.push(markedNode(node));
+				}
 			}
 		};
 		if (filter()) {
-			// Only the matching turns of the current path.
+			// Only the turns of the current path holding a matching item, the outlined item marked.
 			const shown = matches();
-			for (const index of shown) {
-				const picked = index === selected();
-				if (picked) nodes.push(caption(lane, index, "main"));
-				for (const block of replica.turns[index]!.blocks)
-					put(nodes, block, picked ? "pick" : undefined, "main", index);
+			const { items, owners } = lane.page();
+			const target = shown.includes(selected()) ? items[selected()] : undefined;
+			const place = (node: UiNode, turn: number): void =>
+				void places.set(
+					node,
+					node === target?.node ? { mark: "pick", column: "main", turn } : { column: "main", turn },
+				);
+			for (const turn of new Set(shown.map(index => items[index]!.turn))) {
+				for (const block of replica.turns[turn]!.blocks) {
+					for (const node of block.native()) {
+						place(node, owners.get(node) ?? -1);
+						for (const child of node.children()) {
+							const part = owners.get(child);
+							if (part !== undefined) place(child, part);
+						}
+						nodes.push(markedNode(node));
+					}
+				}
 			}
 			if (shown.length === 0) nodes.push(empty());
 			return { nodes, strip: NO_STRIP, places };
 		}
 		if (truncated()) nodes.push(earlier());
 		const siblings = columns();
-		const anchor = replica.turns[selected()];
+		const anchorItem = lane.page().items[selected()];
+		const anchor = anchorItem && replica.turns[anchorItem.turn];
 		if (siblings.length === 0 || !anchor?.blocks[0]) {
 			run(nodes, lane, 0, selected(), "main");
 			return { nodes, strip: NO_STRIP, places };
 		}
 		// Shared history above the fork at full width, then the branches side by side.
-		const blocks = replica.blocks();
-		const turnOf = turnIndex(replica);
-		const start = blocks.indexOf(anchor.blocks[0]);
-		for (let index = 0; index < start; index++)
-			put(nodes, blocks[index]!, undefined, "main", turnOf.get(blocks[index]!) ?? -1);
+		const start = replica.blocks().indexOf(anchor.blocks[0]);
+		run(nodes, lane, 0, -1, "main", start);
 		const symbols = currentTheme().symbols;
 		const count = siblings.length + 1;
 		const head = (index: number, label: string): TspSpan[] => {
@@ -924,7 +996,7 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 			{
 				key: "current",
 				active: variant() === 0,
-				head: head(0, counted("current", main().turns[selected()]?.turnId ?? "")),
+				head: head(0, counted("current", anchor.turnId)),
 				nodes: current,
 			},
 		];
@@ -1019,46 +1091,6 @@ export function RewindSelector(props: RewindSelectorProps): JSXNode {
 			</row>
 		</row>
 	);
-	/**
-	 * Outline the turn of the current branch holding `entryId`, or its nearest ancestor a turn holds (an entry that
-	 * is no turn of its own), loading older turns first; false when off the current branch.
-	 */
-	const outlineEntry = (entryId: string): boolean => {
-		let index = turnOf(entryId);
-		if (index === undefined && truncated()) {
-			loadFull();
-			index = turnOf(entryId);
-		}
-		if (index === undefined) return false;
-		toMain(index);
-		return true;
-	};
-	// The map of the session's branches, docked above the bar at the page's right and shown as the page opens
-	// (Tern draws it as a lane graph): always in sight, never over the turns. A click outlines that point of the
-	// current branch, a double click rewinds there. The dock slot stays (empty where the terminal draws no graph)
-	// so the page's dock count holds. The console draws no map.
-	const mapCard = (): JSXNode => {
-		if (mapRows().length === 0 || !conversationGraphShown()) return null;
-		installNativeStylesheet("omp-rewind-map", mapCss);
-		return (
-			<el key="card" tag="div" class="rw-map">
-				<el key="head" tag="div" class="rw-map-head" text="Branches" />
-				<ConversationGraph
-					rows={mapRows}
-					currentLeaf={currentLeaf}
-					selected={() => mapRows()[mapHere()]?.at}
-					onPick={(id, activate) => {
-						if (outlineEntry(id) && activate) rewind();
-					}}
-				/>
-			</el>
-		);
-	};
-	const mapNode = (
-		<row key="rewind-map" role="omp.rewind.map" justify="end">
-			{mapCard}
-		</row>
-	);
-	// The page: the turns stand before the map and the bar, which dock under them.
-	return replay ? [() => layout().nodes, mapNode, bar] : bar;
+	// The page: the turns stand before the bar, which docks under them.
+	return replay ? [() => layout().nodes, bar] : bar;
 }

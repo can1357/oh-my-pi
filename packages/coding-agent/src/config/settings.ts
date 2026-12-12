@@ -40,7 +40,7 @@ import { type Settings as SettingsCapabilityItem, settingsCapability } from "../
 import type { ModelRole } from "../config/model-roles";
 import { loadCapability } from "../discovery";
 import { AgentStorage, type AgentStorageApi } from "../session/agent-storage";
-import { type CompactionMethod, DEFAULT_COMPACTION_METHOD_ORDER } from "../session/compaction-methods";
+import { type CompactionMethod, DEFAULT_COMPACTION_METHOD_ORDER } from "../session/compaction";
 import { writeFileAtomically } from "../utils/atomic-file";
 import { isRegisteredSearchEngine } from "../web/search/provider";
 import { stringifyYamlConfig } from "@oh-my-pi/pi-utils/yaml-config";
@@ -68,6 +68,16 @@ import { isLightTheme } from "../ui/theme/service";
 
 /** Settings layer that supplies an effective value; see {@link Settings.getProvenance}. */
 export type SettingProvenance = "env" | "runtime" | "overlay" | "project" | "global" | "default";
+
+/** How each {@link SettingProvenance} reads in messages. */
+export const PROVENANCE_LABELS: Record<SettingProvenance, string> = {
+	env: "environment variable",
+	runtime: "session override",
+	overlay: "--config overlay",
+	project: "project config",
+	global: "global config",
+	default: "default",
+};
 
 /** Raw settings object as stored in YAML */
 export interface RawSettings {
@@ -168,9 +178,13 @@ const CONFIG_WATCH_DEBOUNCE_MS = 200;
 /** Stat-poll interval for config sources while {@link Settings.startWatching} is active. */
 const CONFIG_POLL_INTERVAL_MS = 500;
 
+type ConfigOverlaySource = { path: string; settings: RawSettings };
+
 type ConfigOverlayReadResult = {
 	settings: RawSettings;
 	shellPathSource: string | undefined;
+	/** Ordered inputs retained only when an overlay can be the main config. */
+	writableSources?: readonly ConfigOverlaySource[];
 };
 
 export interface SettingsOptions {
@@ -210,12 +224,14 @@ function getByPath(obj: RawSettings, segments: readonly string[]): unknown {
  * Set a nested value in an object by path segments.
  * Creates intermediate objects as needed, replacing whatever non-record (a malformed `[]` included) is in the way.
  */
-function setByPath(obj: RawSettings, segments: readonly string[], value: unknown): void {
+function setByPath(obj: RawSettings, segments: readonly string[], value: unknown, { copyParents = false } = {}): void {
 	let current = obj;
 	for (let i = 0; i < segments.length - 1; i++) {
 		const segment = segments[i];
-		if (!isRecord(current[segment])) current[segment] = {};
-		current = current[segment] as RawSettings;
+		const previous = current[segment];
+		const child = isRecord(previous) ? (copyParents ? { ...previous } : previous) : {};
+		if (child !== previous) current[segment] = child;
+		current = child;
 	}
 	current[segments[segments.length - 1]] = value;
 }
@@ -815,6 +831,7 @@ export class Settings {
 	#quarantinedYamlTargets = new Map<string, string>();
 	/** Extra config.yml-style overlays passed by CLI */
 	#configOverlay: RawSettings = {};
+	#writableOverlaySources?: readonly ConfigOverlaySource[];
 	/** Project settings file that most recently supplied shellPath. */
 	#projectShellPathSource: string | undefined;
 	/** Project files to invalidate and watch, including filtered or temporarily missing sources. */
@@ -840,8 +857,8 @@ export class Settings {
 	readonly warnState: WarnState = { invalid: new Map(), items: new Map() };
 	/** Change listeners bucketed by the `slot` of the setting they observe ({@link onEffectiveChange}). */
 	#changeListeners: (Set<SettingChangeListener> | undefined)[] = [];
-	/** Forwarders of every change into live {@link overlay} children. */
-	#childForwarders = new Set<SettingChangeListener>();
+	/** Listeners of every setting's changes, registered or not yet ({@link onAnyEffectiveChange}, {@link overlay} forwarders). */
+	#anyChangeListeners = new Set<SettingChangeListener>();
 	/** Instance this overlay reads through to ({@link overlay}); overlays never persist or write back. */
 	#parent: Settings | undefined;
 	/** A subagent-derived view inherits its parent's grant authority; host-created overlays do not. */
@@ -890,6 +907,7 @@ export class Settings {
 	#savePromise?: Promise<void>;
 	#projectSaveTimer?: NodeJS.Timeout;
 	#projectSavePromise?: Promise<void>;
+	#projectWritesFrozen = false;
 	/** In-flight layer refresh; concurrent strict reloads share it, others queue behind it. */
 	#activeReload?: { kind: LayerRefreshKind; promise: Promise<void> };
 	/** Whether {@link startWatching} is active. */
@@ -1070,12 +1088,12 @@ export class Settings {
 		const forward: SettingChangeListener = setting => {
 			const target = ref.deref();
 			if (!target) {
-				this.#childForwarders.delete(forward);
+				this.#anyChangeListeners.delete(forward);
 				return;
 			}
 			target.#applyParentChange(setting);
 		};
-		this.#childForwarders.add(forward);
+		this.#anyChangeListeners.add(forward);
 		return child;
 	}
 
@@ -1296,6 +1314,24 @@ export class Settings {
 	}
 
 	/**
+	 * Highest layer that replaces the global value of list `setting` instead of merging with it: a
+	 * runtime override (not a soft-pinned default), or a `--config` overlay / project value that is
+	 * `null` or empty. `undefined` when the global list is in effect.
+	 */
+	listReplacedBy(setting: AnySetting): SettingProvenance | undefined {
+		const segments = setting.segments;
+		if (getByPath(this.#overrides, segments) !== undefined && !this.#softPins.has(setting)) return "runtime";
+		for (const [layer, values] of [
+			["overlay", this.#configOverlay],
+			["project", projectLayerForMerge(this.#project)],
+		] as const) {
+			const value = getByPath(values, segments);
+			if (value === null || (Array.isArray(value) && value.length === 0)) return layer;
+		}
+		return this.#parent?.listReplacedBy(setting);
+	}
+
+	/**
 	 * Whether a runtime override — a CLI flag, a session-only write, an SDK override — sets `setting`
 	 * here or on an overlay parent. Such an override outranks the setting's environment variable; a
 	 * soft-pinned protocol default does not.
@@ -1414,6 +1450,7 @@ export class Settings {
 		else setByPath(this.#global, segments, value);
 		this.#persistedMutationGeneration++;
 		this.#modified.set(key, segments);
+		this.#refreshWritableConfigOverlay();
 	}
 
 	/** Drops `setting`'s soft-pinned default override, if any (the caller rebuilds the merged view). */
@@ -1489,11 +1526,11 @@ export class Settings {
 		if (!Object.is(setting.get(this), prev)) this.#notifyChange(setting);
 	}
 
-	/** Runs the listeners observing `setting`, then forwards the change to overlay children. */
+	/** Runs the listeners observing `setting`, then those observing every setting (overlay children included). */
 	#notifyChange(setting: AnySetting): void {
 		const listeners = this.#changeListeners[setting.slot];
 		if (listeners) runChangeListeners(listeners, setting);
-		if (this.#childForwarders.size > 0) runChangeListeners(this.#childForwarders, setting);
+		if (this.#anyChangeListeners.size > 0) runChangeListeners(this.#anyChangeListeners, setting);
 	}
 
 	/**
@@ -1505,6 +1542,17 @@ export class Settings {
 		for (const source of sources) (this.#changeListeners[source.slot] ??= new Set()).add(listener);
 		return () => {
 			for (const source of sources) this.#changeListeners[source.slot]?.delete(listener);
+		};
+	}
+
+	/**
+	 * Calls `listener` synchronously whenever any setting's effective value changes in this
+	 * instance, including settings registered after the call. Returns the unsubscribe.
+	 */
+	onAnyEffectiveChange(listener: SettingChangeListener): () => void {
+		this.#anyChangeListeners.add(listener);
+		return () => {
+			this.#anyChangeListeners.delete(listener);
 		};
 	}
 
@@ -1611,10 +1659,22 @@ export class Settings {
 		this.#syncConfigPolls();
 	}
 
-	/**
-	 * Flush any pending saves to disk.
-	 * Call before exit to ensure all changes are persisted.
-	 */
+	/** Drain debounced writes before journals and their workspace are handed to `omp mv`. */
+	async freezeProjectWrites(): Promise<void> {
+		this.#projectWritesFrozen = true;
+		try {
+			await this.flush();
+		} catch (error) {
+			this.#projectWritesFrozen = false;
+			throw error;
+		}
+	}
+
+	thawProjectWrites(): void {
+		this.#projectWritesFrozen = false;
+	}
+
+	/** Flush pending writes before exit or a change of workspace. */
 	async flush(): Promise<void> {
 		if (this.#mirror) return this.#forwardRefresh(this.#mirror, { op: "flush" });
 		if (this.#saveTimer) {
@@ -1674,6 +1734,7 @@ export class Settings {
 		}
 		cloned.#global = structuredClone(this.#global);
 		cloned.#configOverlay = structuredClone(this.#configOverlay);
+		cloned.#writableOverlaySources = this.#writableOverlaySources;
 		// A soft-pinned default yields to a value the clone's own scope configures.
 		cloned.#softPins = new Set(this.#softPins);
 		const layers = { ...cloned.#ownLayers(), overrides: this.#buildOriginalOverrides() };
@@ -1759,7 +1820,18 @@ export class Settings {
 				});
 			}
 
-			const refreshed: LayerRefresh[] = [];
+			// A rejected global or overlay edit must not change which providers feed the project layer.
+			let layers = this.#ownLayers();
+			const adopted: LayerRefresh[] = [];
+			const adopt = (refresh: LayerRefresh): boolean => {
+				if (keepLastGood) this.#keepReadableValues(refresh.settings, layers[refresh.layer], refresh.source);
+				const trial: OwnLayers = { ...layers, [refresh.layer]: refresh.settings };
+				if (keepLastGood && !this.#acceptsLayers(trial, refresh.source)) return false;
+				layers = trial;
+				adopted.push(refresh);
+				return true;
+			};
+			let activeConfigPath = this.#configPath;
 			if (globalResult.status === "fulfilled") {
 				const { configPath } = globalResult.value;
 				// A config this instance moved aside as malformed reads as missing until a save
@@ -1767,7 +1839,7 @@ export class Settings {
 				const quarantined = this.#configPath !== null && this.#quarantinedYamlTargets.has(this.#configPath);
 				const settings = globalResult.value.settings ?? (quarantined ? structuredClone(this.#global) : {});
 				this.#applyPendingGlobalWrites(settings);
-				refreshed.push({
+				const accepted = adopt({
 					layer: "global",
 					settings,
 					source: configPath ?? path.join(this.#agentDir, MAIN_CONFIG_FILENAMES[0]),
@@ -1775,29 +1847,19 @@ export class Settings {
 						this.#configPath = configPath;
 					},
 				});
+				if (accepted) activeConfigPath = configPath;
 			}
 			if (overlayResult.status === "fulfilled") {
-				const { settings, shellPathSource } = overlayResult.value;
-				refreshed.push({
+				const overlay = this.#mergeConfigOverlays(overlayResult.value, layers.global, activeConfigPath);
+				adopt({
 					layer: "configOverlay",
-					settings,
+					settings: overlay.settings,
 					source: this.#configFiles.join(", "),
 					commit: () => {
-						this.#overlayShellPathSource = shellPathSource;
+						this.#overlayShellPathSource = overlay.shellPathSource;
+						this.#writableOverlaySources = overlay.writableSources;
 					},
 				});
-			}
-
-			// Accept global and overlay edits before resolving the project read: a rejected layer
-			// cannot disable a provider in the project layer. Strict mode validates the final set.
-			let layers = this.#ownLayers();
-			const adopted: LayerRefresh[] = [];
-			for (const refresh of refreshed) {
-				if (keepLastGood) this.#keepReadableValues(refresh.settings, layers[refresh.layer], refresh.source);
-				const trial: OwnLayers = { ...layers, [refresh.layer]: refresh.settings };
-				if (keepLastGood && !this.#acceptsLayers(trial, refresh.source)) continue;
-				layers = trial;
-				adopted.push(refresh);
 			}
 			if (projectResult.status === "fulfilled") {
 				const project = this.#resolveProjectRead(projectResult.value, layers);
@@ -1838,19 +1900,21 @@ export class Settings {
 	 * chose — and rebuild every tool description and prompt derived from it, losing the session's
 	 * prompt cache. The file keeps the edit; instances loading it fresh read it as before.
 	 */
-	#keepReadableValues(fresh: RawSettings, live: RawSettings, source: string): void {
+	#keepReadableValues(fresh: RawSettings, live: RawSettings, source?: string): void {
 		for (const setting of allSettings()) {
 			const next = getByPath(fresh, setting.segments);
 			if (next === undefined || next === null || setting.accepts(next)) continue;
 			const kept = getByPath(live, setting.segments);
 			if (kept === undefined || kept === null || !setting.accepts(kept)) continue;
-			setByPath(fresh, setting.segments, structuredClone(kept));
-			logger.warn("Settings: keeping last good value; on-disk value is invalid", {
-				path: source,
-				setting: setting.id,
-				value: next,
-				kept,
-			});
+			setByPath(fresh, setting.segments, structuredClone(kept), { copyParents: true });
+			if (source !== undefined) {
+				logger.warn("Settings: keeping last good value; on-disk value is invalid", {
+					path: source,
+					setting: setting.id,
+					value: next,
+					kept,
+				});
+			}
 		}
 	}
 
@@ -2198,6 +2262,7 @@ export class Settings {
 			setByPath(this.#global, ["modelRoles"], current);
 			this.#modifiedGlobalModelRoles.add(role);
 			this.#persistedMutationGeneration++;
+			this.#refreshWritableConfigOverlay();
 			this.#rebuildMerged();
 			this.#queueSave();
 		}
@@ -2225,6 +2290,7 @@ export class Settings {
 	 * Set a model role in the current project's settings layer.
 	 */
 	setProjectModelRole(role: ModelRole | string, modelId: string): void {
+		if (this.#projectWritesFrozen) throw new Error("Project settings are frozen for a move");
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "setProjectModelRole", role, modelId });
 		this.#setProjectModelRoleValue(role, modelId);
 		this.#captureRuntimeModelRoleOverride(role);
@@ -2234,6 +2300,7 @@ export class Settings {
 	 * Clear a model role from the current project's settings layer.
 	 */
 	clearProjectModelRole(role: ModelRole | string): void {
+		if (this.#projectWritesFrozen) throw new Error("Project settings are frozen for a move");
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "clearProjectModelRole", role });
 		this.#setProjectModelRoleValue(role, null);
 		this.#captureRuntimeModelRoleOverride(role);
@@ -2272,6 +2339,9 @@ export class Settings {
 		preview.#global = { ...this.#global };
 		preview.#project = { ...this.#project };
 		preview.#configOverlay = this.#configOverlay;
+		preview.#configPath = this.#configPath;
+		preview.#overlayShellPathSource = this.#overlayShellPathSource;
+		preview.#writableOverlaySources = this.#writableOverlaySources;
 		preview.#overrides = { ...this.#overrides };
 		preview.#savedRuntimeModelRoleOverrides = new Map(this.#savedRuntimeModelRoleOverrides);
 		preview.#remerge();
@@ -3006,20 +3076,54 @@ export class Settings {
 		this.#projectSettingsWarningsSeen = result.warningsSeen;
 	}
 
-	async #readConfigOverlays(captureLegacyChangelogVersion = true): Promise<ConfigOverlayReadResult> {
+	async #readConfigOverlays(captureLegacyChangelogVersion = true): Promise<ConfigOverlaySource[]> {
+		const sources: ConfigOverlaySource[] = [];
+		for (const filePath of this.#configFiles) {
+			const settings = this.#migrateRawSettings(await readConfigOverlay(filePath), captureLegacyChangelogVersion);
+			sources.push({ path: filePath, settings });
+		}
+		return sources;
+	}
+
+	/** Use the live global layer at every overlay position that names the main config. */
+	#mergeConfigOverlays(
+		sources: readonly ConfigOverlaySource[],
+		global: RawSettings,
+		configPath = this.#configPath,
+	): ConfigOverlayReadResult {
+		const writablePath = configPath && path.resolve(configPath);
+		let writableSources: readonly ConfigOverlaySource[] | undefined;
 		let shellPathSource: string | undefined;
 		let settings: RawSettings = {};
-		for (const filePath of this.#configFiles) {
-			const overlay = this.#migrateRawSettings(await readConfigOverlay(filePath), captureLegacyChangelogVersion);
+		for (const source of sources) {
+			const writable = source.path === writablePath;
+			if (writable) writableSources = sources;
+			const overlay = writable ? global : source.settings;
 			settings = this.#deepMerge(settings, overlay, { arrays: "combine" });
-			if (Object.hasOwn(overlay, "shellPath")) shellPathSource = filePath;
+			if (Object.hasOwn(overlay, "shellPath")) shellPathSource = source.path;
 		}
-		return { settings, shellPathSource };
+		return { settings, shellPathSource, writableSources };
+	}
+
+	#writableConfigOverlay(global: RawSettings, source?: string): ConfigOverlayReadResult | undefined {
+		if (!this.#writableOverlaySources) return undefined;
+		const overlay = this.#mergeConfigOverlays(this.#writableOverlaySources, global);
+		// Retain any last-good values kept by an earlier reload of the other overlays.
+		this.#keepReadableValues(overlay.settings, this.#configOverlay, source);
+		return overlay;
+	}
+
+	#refreshWritableConfigOverlay(): void {
+		const overlay = this.#writableConfigOverlay(this.#global);
+		if (!overlay) return;
+		this.#configOverlay = overlay.settings;
+		this.#overlayShellPathSource = overlay.shellPathSource;
 	}
 
 	async #loadConfigOverlays(): Promise<RawSettings> {
-		const result = await this.#readConfigOverlays();
+		const result = this.#mergeConfigOverlays(await this.#readConfigOverlays(), this.#global);
 		this.#overlayShellPathSource = result.shellPathSource;
+		this.#writableOverlaySources = result.writableSources;
 		return result.settings;
 	}
 
@@ -3138,6 +3242,9 @@ export class Settings {
 		}
 		delete raw.collapseChangelog;
 		delete raw["startup.changelogMode"];
+
+		// encourageEdits was retired: the system prompt always forbids python edits.
+		delete raw.encourageEdits;
 
 		// Migrate old flat "theme" string to nested theme.dark/theme.light
 		if (typeof raw.theme === "string") {
@@ -3904,7 +4011,7 @@ export class Settings {
 			const imageSelector = (provider: string): string | undefined => {
 				// OpenRouter rows carry no gemini image-model swap (the gemini class
 				// binds to Google transports only), so its legacy target stays literal.
-				if (provider === "openrouter") return "openrouter/google/gemini-3-pro-image";
+				if (provider === "openrouter") return "openrouter/google/gemini-nano-banana-3";
 				const catalogProvider = legacyImageProviders[provider];
 				return catalogProvider ? bundledSelector(catalogProvider, model => model.imageModel) : undefined;
 			};
@@ -4340,9 +4447,13 @@ export class Settings {
 	#adoptSavedGlobal(saved: RawSettings, source: string): void {
 		this.#applyPendingGlobalWrites(saved);
 		this.#keepReadableValues(saved, this.#global, source);
-		if (!this.#acceptsLayers({ ...this.#ownLayers(), global: saved }, source)) return;
+		const overlay = this.#writableConfigOverlay(saved, source);
+		const layers = { ...this.#ownLayers(), global: saved, configOverlay: overlay?.settings ?? this.#configOverlay };
+		if (!this.#acceptsLayers(layers, source)) return;
 		const previous = this.#snapshot();
 		this.#global = saved;
+		this.#configOverlay = layers.configOverlay;
+		if (overlay) this.#overlayShellPathSource = overlay.shellPathSource;
 		this.#rebuildMerged();
 		this.#fireChangesSince(previous);
 	}

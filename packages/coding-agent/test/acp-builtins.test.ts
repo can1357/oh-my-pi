@@ -19,67 +19,6 @@ import { getProjectDir, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 import { initTheme } from "../src/ui/theme/service";
 import { makeAssistantMessage } from "./session-manager/helpers";
 
-interface FakeAcpBuiltinSession {
-	fastMode: boolean;
-	forcedToolChoice: string | undefined;
-	isStreaming: boolean;
-	sessionFile: string | undefined;
-	sessionId: string;
-	sessionName: string;
-	titleGenerationSignal: AbortSignal;
-	renameTitle(title?: string): Promise<string | null | undefined>;
-	_todoPhases: Array<{ name: string; tasks: Array<{ content: string; status: string }> }>;
-	_switchedTo: string | undefined;
-	_movedFromEmptySessionFile: string | undefined;
-	toggleFastMode(): boolean;
-	setFastMode(enabled: boolean): boolean;
-	isFastModeEnabled(): boolean;
-	isUltrafastModeEnabled(): boolean;
-	setForcedToolChoice(toolName: string): void;
-	fetchUsageReports?: () => Promise<unknown>;
-	getAsyncJobSnapshot: (opts?: { recentLimit?: number }) => { running: unknown[]; recent: unknown[] } | null;
-	getAsyncJobTree: () => AsyncJobTree | null;
-	requestJobCaptions: () => void;
-	cancelAsyncJob: (id: string) => boolean;
-	formatSessionAsText: () => string;
-	dumpLlmRequestToTmpDir: () => Promise<string | undefined>;
-	dumpSessionArchiveToTmpDir: () => Promise<SessionDumpArchive | undefined>;
-	getLastAssistantText: () => string | undefined;
-	messages: unknown[];
-	settings: Settings;
-	model: { provider: string; id: string } | undefined;
-	newSession(opts?: { drop?: boolean; parentSession?: string }): Promise<boolean>;
-	switchSession(sessionPath: string): Promise<boolean>;
-	moveSession(newCwd: string, targetSessionDir?: string): Promise<void>;
-	markMovedFromEmptySessionFile(sessionFile: string): void;
-	fork(): Promise<boolean>;
-	dispose(): Promise<void>;
-	exportToHtml(outputPath?: string): Promise<string>;
-	effectiveExtensionRoots: unknown;
-	setTitleSystemPrompt(prompt: string | undefined): void;
-	setSlashCommands(commands: unknown[]): void;
-	refreshSkillsAndCommands(): Promise<void>;
-	refreshProjectScope(): Promise<void>;
-	getTodoPhases(): Array<{ name: string; tasks: Array<{ content: string; status: string }> }>;
-	agent: { appendMessage(message: unknown): void };
-	commitTodoPhases(phases: Array<{ name: string; tasks: Array<{ content: string; status: string }> }>): void;
-	refreshBaseSystemPrompt(): Promise<void>;
-	getHindsightSessionState(): undefined;
-	applyMemoryBackend(): Promise<void>;
-	getToolByName(name: string): unknown;
-	compact(args?: string): Promise<void>;
-	getContextUsage(): { tokens?: number; contextWindow: number } | undefined;
-	getAvailableModels(): Array<{ provider: string; id: string; contextWindow?: number }>;
-	scopedModels: Array<{ model: { provider: string; id: string } }>;
-	modelRegistry: {
-		getAll(): Array<{ provider: string; id: string; contextWindow?: number }>;
-		getAvailable(): Array<{ provider: string; id: string; contextWindow?: number }>;
-	};
-	setModel(model: unknown): Promise<void>;
-	setModelTemporary(model: unknown, thinkingLevel?: string): Promise<void>;
-	listResetCredits: () => Promise<ResetCreditAccountStatus[]>;
-	redeemResetCredit: (target: ResetCreditTarget) => Promise<ResetCreditRedeemOutcome>;
-}
 type TodoPhase = { name: string; tasks: Array<{ content: string; status: string }> };
 type FakeModel = { provider: string; api?: string; id: string; contextWindow?: number };
 
@@ -101,6 +40,9 @@ function createRuntime() {
 		appendCustomEntry(customType: string, data?: unknown) {
 			fakeSessionManager._customEntries.push({ customType, data });
 			return "fake-entry-id";
+		},
+		appendMessage(_message: unknown): string {
+			return "fake-message-id";
 		},
 		async moveTo(newCwd: string) {
 			fakeSessionManager._cwd = newCwd;
@@ -165,11 +107,6 @@ function createRuntime() {
 		agent: {
 			appendMessage(_message: unknown) {},
 		},
-		async refreshBaseSystemPrompt() {},
-		// Headless `/move` and `/wt` rebind memory for the destination project.
-		getHindsightSessionState: () => undefined,
-		async applyMemoryBackend() {},
-		getAsyncJobSnapshot: () => null,
 		getAsyncJobTree: () => null,
 		requestJobCaptions: () => {},
 		formatSessionAsText: () => "",
@@ -181,78 +118,6 @@ function createRuntime() {
 		getAvailableModels: (): FakeModel[] => [],
 		scopedModels: [],
 		modelRegistry: {
-			getAll: () => session.getAvailableModels(),
-			getAvailable: () => session.getAvailableModels(),
-		},
-		async setModel(_model: unknown) {},
-		async setModelTemporary(_model: unknown, _thinkingLevel?: string) {},
-	};
-	const typedSession = session as unknown as AgentSession & FakeAcpBuiltinSession;
-	const fakeSessionManager = {
-		_sessionFile: undefined as string | undefined,
-		_cwd: "/tmp/project",
-		_entries: [] as { type: string }[],
-		_customEntries: [] as Array<{ customType: string; data: unknown }>,
-		_movedTo: undefined as string | undefined,
-		_flushed: false,
-		_droppedSessions: [] as string[],
-		_sessionName: undefined as string | undefined,
-		getSessionId(): string {
-			return "fake-session-id";
-		},
-		getSessionFile(): string | undefined {
-			return this._sessionFile;
-		},
-		getEntries(): { type: string }[] {
-			return this._entries;
-		},
-		getBranch(): { type: string }[] {
-			return this._entries;
-		},
-		appendCustomEntry(customType: string, data?: unknown): string {
-			this._customEntries.push({ customType, data });
-			return "fake-entry-id";
-		},
-		appendMessage(_message: unknown): string {
-			return "fake-message-id";
-		},
-		async flush() {
-			this._flushed = true;
-		},
-		async moveTo(newCwd: string) {
-			this._cwd = newCwd;
-			this._movedTo = newCwd;
-		},
-		captureState() {
-			return { cwd: this._cwd, sessionDir: "/tmp/fake-sessions", movedTo: this._movedTo };
-		},
-		restoreState(snapshot: { cwd: string }) {
-			this._cwd = snapshot.cwd;
-			this._movedTo = snapshot.cwd;
-		},
-		async rollbackMove(snapshot: { cwd: string; sessionDir: string }) {
-			await this.moveTo(snapshot.cwd);
-			this.restoreState(snapshot);
-		},
-		async setSessionFile(sessionFile: string) {
-			this._sessionFile = path.resolve(sessionFile);
-			const headerLine = (await Bun.file(this._sessionFile).text()).split("\n", 1)[0] ?? "{}";
-			const header = JSON.parse(headerLine) as { cwd?: string };
-			if (header.cwd) {
-				this._cwd = path.resolve(header.cwd);
-				this._movedTo = this._cwd;
-			}
-		},
-		async dropSession(sessionPath: string) {
-			this._droppedSessions.push(path.resolve(sessionPath));
-			await fs.rm(sessionPath, { force: true });
-		},
-		getCwd(): string {
-			return this._cwd;
-		},
-		async setSessionName(name: string, _source: string): Promise<boolean> {
-			this._sessionName = name;
-			return true;
 			getAll: (): FakeModel[] => session.getAvailableModels(),
 			getAvailable: (): FakeModel[] => session.getAvailableModels(),
 			awaitBackgroundRefresh: async () => {},
@@ -383,7 +248,7 @@ const outputCases: Array<{ cmd: string; failed?: boolean; out: Array<string | Re
 		out: ["Memory stats is not available for the local backend."],
 		setup: t => cfgMemoryBackend.set(t.runtime.settings, "local"),
 	},
-	{ cmd: "/compact", out: ["Compaction complete."] },
+	{ cmd: "/compact", out: ["Compacted."] },
 	{
 		// Print mode maps the `failed` marker to a nonzero exit.
 		cmd: "/compact",
@@ -818,7 +683,7 @@ describe("ACP builtin slash commands", () => {
 
 describe("session lifecycle commands", () => {
 	it("/session delete moves the live session and keeps the next turn resumable", async () => {
-		using tempDir = TempDir.createSync("@pi-acp-session-delete-");
+		using tempDir = TempDir.createSync("pi-acp-session-delete-");
 		const manager = SessionManager.create(tempDir.path(), tempDir.path());
 		try {
 			manager.appendMessage({ role: "user", content: "first turn", timestamp: 1 });
@@ -897,7 +762,7 @@ describe("/todo", () => {
 			(dir: string) => ({ arg: ` "${path.join(dir, "a b.md")}"`, target: path.join(dir, "a b.md") }),
 		],
 	])("export and import round-trip through %s", async (_name, resolve) => {
-		using tmp = TempDir.createSync("@pi-todo-io-");
+		using tmp = TempDir.createSync("pi-todo-io-");
 		const { arg, target } = resolve(tmp.path());
 		const exporter = createRuntime();
 		exporter.fakeSessionManager._cwd = tmp.path();
@@ -916,7 +781,7 @@ describe("/todo", () => {
 	});
 
 	it("import reports parse errors without committing", async () => {
-		using tmp = TempDir.createSync("@pi-todo-import-invalid-");
+		using tmp = TempDir.createSync("pi-todo-import-invalid-");
 		await Bun.write(tmp.join("TODO.md"), "# Imported\nnot a todo\n");
 		const { output, session, fakeSessionManager, runtime } = createRuntime();
 		fakeSessionManager._cwd = tmp.path();
@@ -946,10 +811,10 @@ describe("/todo", () => {
 describe("/move", () => {
 	// The fake has no switchSession: switching to an empty target session instead of moving would throw.
 	it("relocates the current session after flushing settings, instead of switching to an empty target session", async () => {
-		using target = TempDir.createSync("@omp-move-target-");
+		using target = TempDir.createSync("omp-move-target-");
 		const targetDir = target.path();
 		const originalProjectDir = process.cwd();
-		const { output, runtime, fakeSessionManager } = createRuntime();
+		const { output, runtime, fakeSessionManager, session } = createRuntime();
 		const flush = spyOn(runtime.settings, "flush").mockResolvedValue(undefined);
 		const reloadForCwd = spyOn(runtime.settings, "reloadForCwd");
 		let configNotified = 0;
@@ -961,6 +826,8 @@ describe("/move", () => {
 			expect(reloadForCwd).toHaveBeenCalledWith(targetDir);
 			expect(configNotified).toBe(1);
 			expect(output[0]).toContain(`Moved to ${targetDir}.`);
+			// Nothing happened in the session yet: the model needs no notice.
+			expect(session._sentMessages).toEqual([]);
 			// Bash tools and discovery must run in the new project.
 			expect(getProjectDir()).toBe(path.resolve(targetDir));
 		} finally {
@@ -969,7 +836,7 @@ describe("/move", () => {
 	});
 
 	it("interrupts a running turn instead of refusing, and records the move for the model", async () => {
-		using target = TempDir.createSync("@omp-acp-move-streaming-");
+		using target = TempDir.createSync("omp-acp-move-streaming-");
 		const targetDir = target.path();
 		const originalProjectDir = process.cwd();
 		const { runtime, fakeSessionManager, session, output } = createRuntime();
@@ -1005,7 +872,7 @@ describe("/move", () => {
 	});
 
 	it("aborts when pending settings flush fails", async () => {
-		using target = TempDir.createSync("@omp-acp-move-");
+		using target = TempDir.createSync("omp-acp-move-");
 		const { output, fakeSessionManager, runtime } = createRuntime();
 		spyOn(runtime.settings, "flush").mockRejectedValue(new Error("disk full"));
 
@@ -1015,7 +882,7 @@ describe("/move", () => {
 	});
 
 	it("disposes the session when headless workspace rollback cannot recover", async () => {
-		using target = TempDir.createSync("@omp-acp-move-fatal-");
+		using target = TempDir.createSync("omp-acp-move-fatal-");
 		const originalProjectDir = getProjectDir();
 		const { output, runtime, session } = createRuntime();
 		const dispose = spyOn(session, "dispose");
@@ -1035,7 +902,7 @@ describe("/wt", () => {
 	async function withRepo(
 		fn: (repo: { root: string; repoDir: string; git: (...args: string[]) => Promise<string> }) => Promise<void>,
 	) {
-		await using tmp = await TempDir.create("@omp-wt-");
+		await using tmp = await TempDir.create("omp-wt-");
 		const root = tmp.path();
 		const repoDir = path.join(root, "repo");
 		const originalProjectDir = process.cwd();
@@ -1073,7 +940,7 @@ describe("/wt", () => {
 	}
 
 	it("refuses outside a git checkout", async () => {
-		using plain = TempDir.createSync("@omp-wt-plain-");
+		using plain = TempDir.createSync("omp-wt-plain-");
 		const { output, runtime, fakeSessionManager } = wtRuntime(plain.path());
 		expect(await run("/wt feature", runtime)).toEqual(FAILED);
 		expect(output[0]).toContain("Not inside a git repository");

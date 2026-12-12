@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { fetchOpenAICompatibleModels } from "@oh-my-pi/pi-catalog/discovery/openai-compatible";
-import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { clampThinkingLevelForModel, withoutUnverifiedThinking } from "@oh-my-pi/pi-catalog/model-thinking";
 import { toModelSpec } from "@oh-my-pi/pi-catalog/provider-models/bundled-references";
@@ -109,7 +109,7 @@ describe("unknown reasoning capability", () => {
 		];
 		for (const api of supported) {
 			const model = buildModel({ ...spec(), api, compat: undefined });
-			expect(model).toMatchObject({ reasoning: true, thinking: { unverified: true, efforts: THINKING_EFFORTS } });
+			expect(model).toMatchObject({ reasoning: true, thinking: { unverified: true, efforts: STANDARD_EFFORTS } });
 		}
 		const explicit = buildModel(spec({ reasoning: false }));
 		expect(explicit.reasoning).toBe(false);
@@ -129,7 +129,7 @@ describe("unknown reasoning capability", () => {
 				api: "openai-responses",
 				compat: undefined,
 			});
-			expect(model).toMatchObject({ reasoning: true, thinking: { unverified: true, efforts: THINKING_EFFORTS } });
+			expect(model).toMatchObject({ reasoning: true, thinking: { unverified: true, efforts: STANDARD_EFFORTS } });
 		}
 	});
 
@@ -169,7 +169,7 @@ describe("persisted thinking controls", () => {
 	let temp: TempDir;
 	let dbPath: string;
 	beforeEach(async () => {
-		temp = await TempDir.create("@pi-thinking-capability-");
+		temp = await TempDir.create("pi-thinking-capability-");
 		dbPath = temp.join("models.db");
 	});
 	afterEach(async () => {
@@ -327,14 +327,14 @@ describe("persisted thinking controls", () => {
 			const learned = applyThinkingCapability(model, {
 				enable: capability({
 					format,
-					efforts: THINKING_EFFORTS,
+					efforts: STANDARD_EFFORTS,
 					attempts: [{ format, accepted: true, observed: false }],
 				}),
 			});
 			expect(learned.compat.thinkingFormat).toBe(format);
 			expect(learned.compat.supportsReasoningEffort).toBe(false);
 			expect(learned.compat.omitReasoningEffort).toBe(true);
-			expect(learned.thinking?.efforts).toEqual(THINKING_EFFORTS);
+			expect(learned.thinking?.efforts).toEqual(STANDARD_EFFORTS);
 		}
 		const responseModel = buildModel({ ...spec(), api: "openai-responses", compat: undefined });
 		const responses = applyThinkingCapability(responseModel, { enable: capability({ format: "responses" }) });

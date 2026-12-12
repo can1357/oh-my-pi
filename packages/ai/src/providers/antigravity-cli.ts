@@ -5,9 +5,9 @@
  * agy credential directory; inference always runs through the official CLI.
  */
 import * as path from "node:path";
-import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import type { StandardEffort } from "@oh-my-pi/pi-catalog/effort";
 import * as AIError from "../error";
-import type { Context, Model, StreamFunction, StreamOptions } from "../types";
+import type { Context, Model, ProviderSessionState, StreamFunction, StreamOptions } from "../types";
 import { AssistantMessageEventStream } from "../utils/event-stream";
 import { agyGeminiDir } from "./antigravity-cli/binary";
 import { agyCredentialKey, agyCredentialVersion, stageAgyCredentials } from "./antigravity-cli/credentials";
@@ -17,7 +17,7 @@ import { StepWriter } from "./antigravity-cli/step-writer";
 /** Per-request settings supported by the ACP transport. */
 export interface AntigravityCliOptions extends StreamOptions {
 	/** Selected model's native `thought_level`. */
-	reasoning?: Effort;
+	reasoning?: StandardEffort;
 }
 
 interface RetainedHost {
@@ -32,6 +32,23 @@ const implicitSessions = new Map<string, RetainedHost>();
 const IDLE_MS = 5 * 60_000;
 // Abandoned tool boundaries otherwise reschedule retirement forever.
 const MAX_PENDING_MS = 30 * 60_000;
+
+function isSessionKey(key: string, sessionId: string): boolean {
+	return key.startsWith("antigravity-acp:") && key.endsWith(`:${sessionId}`);
+}
+
+/** Fingerprints of messages already held by this session's active Antigravity conversation. */
+export function antigravityCliReplayedDigests(
+	model: Model | undefined,
+	sessions: ReadonlyMap<string, ProviderSessionState>,
+	sessionId: string,
+): ReadonlySet<string> | undefined {
+	if (model?.api !== "antigravity-acp") return undefined;
+	for (const [key, state] of sessions) {
+		if (state instanceof AgyHost && isSessionKey(key, sessionId)) return state.replayedDigests();
+	}
+	return undefined;
+}
 
 /** Streams one assistant step while retaining agy's unfinished turn across tool results. */
 export const streamAntigravityCli: StreamFunction<"antigravity-acp"> = (
@@ -72,7 +89,8 @@ async function runStep(
 		credentialVersion: agyCredentialVersion(options.apiKey),
 	};
 	const sessions = options.providerSessionState;
-	const key = `antigravity-acp:${account}:${options.sessionId ?? "default"}`;
+	const sessionId = options.sessionId ?? "default";
+	const key = `antigravity-acp:${account}:${sessionId}`;
 	if (sessions) {
 		const existing = sessions.get(key);
 		const host = existing instanceof AgyHost ? existing : new AgyHost(directory);
@@ -81,12 +99,7 @@ async function runStep(
 		// ACP process resident for this session; close() kills the process but keeps
 		// the on-disk history forkable for a later restore.
 		for (const [candidate, state] of sessions) {
-			if (
-				candidate !== key &&
-				candidate.startsWith("antigravity-acp:") &&
-				candidate.endsWith(`:${options.sessionId ?? "default"}`) &&
-				state instanceof AgyHost
-			) {
+			if (candidate !== key && isSessionKey(candidate, sessionId) && state instanceof AgyHost) {
 				sessions.delete(candidate);
 				state.close();
 			}

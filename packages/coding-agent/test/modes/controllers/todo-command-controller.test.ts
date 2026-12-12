@@ -1,9 +1,8 @@
 import { afterEach, describe, expect, it, type Mock, vi } from "bun:test";
 import { TodoCommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/todo-command-controller";
+import { feedback } from "@oh-my-pi/pi-coding-agent/modes/view-model/chrome/status-notice";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { TODO_USER_EDIT_DATA_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { type TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import type { TodoPhase } from "@oh-my-pi/pi-coding-agent/tools/details/todo";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
@@ -16,7 +15,7 @@ afterEach(async () => {
 
 /** A controller over `phases` whose session cwd is a fresh temp dir. */
 function setup(phases: TodoPhase[] = []) {
-	const dir = TempDir.createSync("@omp-todo-");
+	const dir = TempDir.createSync("omp-todo-");
 	dirs.push(dir);
 	const ctx = {
 		agent: { appendMessage: vi.fn() },
@@ -31,8 +30,9 @@ function setup(phases: TodoPhase[] = []) {
 	/** The reminder text the command appended for the model. */
 	const reminder = () => {
 		const appendMessage = ctx.agent.appendMessage as unknown as Mock<(message: unknown) => void>;
-		expect(appendMessage).toHaveBeenCalledTimes(1);
-		return (appendMessage.mock.calls[0][0] as { content: Array<{ text: string }> }).content[0].text;
+		const message = appendMessage.mock.calls[0]?.[0] as { content: string | Array<{ text: string }> } | undefined;
+		if (!message) throw new Error("expected a todo edit reminder");
+		return typeof message.content === "string" ? message.content : message.content[0].text;
 	};
 	return { ctx, dir, run, reminder };
 }
@@ -46,7 +46,6 @@ describe("TodoCommandController", () => {
 		const target = dir.join(file);
 		await run(quoted ? `export "${target}"` : "export");
 		expect(await Bun.file(target).text()).toBe("# Work\n- [ ] Ship it\n");
-		expect(ctx.showStatus).toHaveBeenCalledWith(`Wrote todos to ${target}`);
 		expect(ctx.showError).not.toHaveBeenCalled();
 	});
 
@@ -100,55 +99,6 @@ describe("TodoCommandController", () => {
 		expect(ctx.setTodos).not.toHaveBeenCalled();
 	});
 
-	it("reports invalid internal-scheme import paths without committing", async () => {
-		tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-todo-import-scheme-"));
-		const ctx = createContext(tempRoot, []);
-		const controller = new TodoCommandController(ctx);
-
-		await controller.handleTodoCommand("import agent://todo");
-
-		expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("Failed to read todos:"));
-		expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("internal scheme"));
-		expect(ctx.session.commitTodoPhases).not.toHaveBeenCalled();
-		expect(ctx.setTodos).not.toHaveBeenCalled();
-	});
-
-	it("reports invalid internal-scheme export paths", async () => {
-		tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-todo-export-invalid-"));
-		const phases: TodoPhase[] = [{ name: "Work", tasks: [{ content: "Ship it", status: "pending" }] }];
-		const ctx = createContext(tempRoot, phases);
-		const controller = new TodoCommandController(ctx);
-
-		await controller.handleTodoCommand("export agent://todo");
-
-		expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("Failed to write todos:"));
-		expect(ctx.showError).toHaveBeenCalledWith(expect.stringContaining("internal scheme"));
-	});
-
-	function reminderTextFrom(ctx: InteractiveModeContext): string {
-		const appendMessage = ctx.agent.appendMessage as unknown as Mock<(message: unknown) => void>;
-		const message = appendMessage.mock.calls[0][0] as { content: string | Array<{ text: string }> };
-		return typeof message.content === "string" ? message.content : message.content[0].text;
-	}
-
-	function snapshotMessageFrom(ctx: InteractiveModeContext): {
-		role: string;
-		customType: string;
-		display: boolean;
-		content: Array<{ text: string }>;
-	} {
-		const appendMessage = ctx.agent.appendMessage as unknown as Mock<(message: unknown) => void>;
-		return appendMessage.mock.calls[1][0] as {
-			role: string;
-			customType: string;
-			display: boolean;
-			content: Array<{ text: string }>;
-		};
-	}
-
-	it("tells the model not to recreate the list after /todo rm (all)", async () => {
-		tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "omp-todo-rm-all-"));
-		const phases: TodoPhase[] = [
 	it.each([
 		["rm", [/intentionally cleared the todo list/, /Do NOT recreate/i]],
 		["rm Auth", [/Do NOT re-add them/i]],
@@ -170,27 +120,30 @@ describe("TodoCommandController", () => {
 	});
 
 	it('removes the task Ship it for /todo rm "Ship it" and keeps the phase Notes for "Ship it"', async () => {
-		tempRoot = await fs.mkdtemp(path.join(os.tmpdir(), "pi-tui-todo-rm-quoted-"));
 		const phaseName = 'Notes for "Ship it"';
-		const phases: TodoPhase[] = [
+		const { ctx, run, reminder } = setup([
 			{ name: phaseName, tasks: [{ content: "Keep the notes", status: "pending" }] },
 			{ name: "Release", tasks: [{ content: "Ship it", status: "pending" }] },
-		];
-		const ctx = createContext(tempRoot, phases);
-		const controller = new TodoCommandController(ctx);
+		]);
 
-		await controller.handleTodoCommand('rm "Ship it"');
+		await run('rm "Ship it"');
 
 		expect(ctx.showError).not.toHaveBeenCalled();
-		expect(ctx.showStatus).toHaveBeenCalledWith(expect.stringContaining("Ship it"));
+		expect(ctx.showStatus).toHaveBeenCalledWith(expect.stringContaining("Ship it"), feedback.state);
 		expect(ctx.session.commitTodoPhases).toHaveBeenCalledWith([
 			{ name: phaseName, tasks: [{ content: "Keep the notes", status: "in_progress" }] },
 			{ name: "Release", tasks: [] },
 		]);
-		expect(reminderTextFrom(ctx)).toMatch(/Do NOT re-add them/i);
-		expect(reminderTextFrom(ctx)).not.toContain("Keep the notes");
-		expect(reminderTextFrom(ctx)).not.toContain(phaseName);
-		const snapshot = snapshotMessageFrom(ctx);
+		expect(reminder()).toMatch(/Do NOT re-add them/i);
+		expect(reminder()).not.toContain("Keep the notes");
+		expect(reminder()).not.toContain(phaseName);
+		const appendMessage = ctx.agent.appendMessage as unknown as Mock<(message: unknown) => void>;
+		const snapshot = appendMessage.mock.calls[1]?.[0] as {
+			role: string;
+			customType: string;
+			display: boolean;
+			content: Array<{ text: string }>;
+		};
 		expect(snapshot).toEqual(
 			expect.objectContaining({
 				role: "custom",

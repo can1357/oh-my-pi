@@ -58,6 +58,8 @@ interface CloneOptions {
 	activeToolNames?: string[];
 	enabledToolNames?: string[];
 	mountedToolNames?: string[];
+	/** Todo list the fork inherited from the parent. */
+	todoPhases?: unknown[];
 }
 
 /** Minimal tan clone session stub covering the surface `TanCommandController` drives. */
@@ -72,6 +74,7 @@ function createCloneStub(overrides: CloneOptions = {}) {
 		agent: { appendMessage, state: { messages }, inheritToolDescriptions: vi.fn() },
 		sessionManager: overrides.sessionManager,
 		setTodoPhases: vi.fn(),
+		getTodoPhases: vi.fn(() => overrides.todoPhases ?? []),
 		getActiveToolNames: vi.fn(() => activeToolNames),
 		getEnabledToolNames: vi.fn(() => overrides.enabledToolNames ?? activeToolNames),
 		getMountedToolCommandNames: vi.fn(() => overrides.mountedToolNames ?? []),
@@ -134,7 +137,7 @@ interface ContextOptions {
 }
 
 function createContext(overrides: ContextOptions = {}) {
-	const tempDir = TempDir.createSync("@omp-tan-controller-");
+	const tempDir = TempDir.createSync("omp-tan-controller-");
 	harnessTempDirs.push(tempDir);
 	const parentFile = path.join(tempDir.path(), "parent.jsonl");
 	// The clone nests inside the parent's artifact directory, like a subagent.
@@ -198,6 +201,7 @@ function createContext(overrides: ContextOptions = {}) {
 		showWarning: vi.fn(),
 		showError: vi.fn(),
 		rebuildChatFromMessages: vi.fn(),
+		dispatchTangent: vi.fn(() => ({ start: vi.fn(), [Symbol.dispose]: vi.fn() })),
 	} as unknown as InteractiveModeContext;
 	const fork = vi.spyOn(SessionManager, "forkFrom").mockResolvedValue(cloneManager);
 	return {
@@ -288,16 +292,19 @@ describe("TanCommandController", () => {
 			ownerId: MAIN_AGENT_ID,
 			agentId: expect.any(String) as unknown as string,
 			request: "write the release note",
+			startTime: expect.any(Number) as unknown as number,
 		});
 		expect(harness.sequence).toEqual(["register", "sendCustomMessage"]);
 		expect(harness.session.sendCustomMessage).toHaveBeenCalledWith(
 			expect.objectContaining({
 				customType: "background-tan-dispatch",
 				excludeFromContext: true,
-				details: { jobId: "job-123", work: "write the release note", sessionFile },
+				details: { jobId: "job-123", agentId: harness.agentId, work: "write the release note", sessionFile },
 			}),
 		);
-		expect(harness.ctx.showStatus).toHaveBeenCalledWith("Dispatched background tan job-123");
+		expect(harness.ctx.showStatus).toHaveBeenCalledWith(`Dispatched background tan ${harness.agentId}`, {
+			kind: "state",
+		});
 	});
 
 	it("names the clone from the small model's title of its request and the parent's latest turns", async () => {
@@ -616,6 +623,32 @@ describe("TanCommandController", () => {
 		);
 	});
 
+	describe("assignment todo", () => {
+		const parentTodos = [{ name: "Parent", tasks: [{ content: "parent work", status: "in_progress" }] }];
+
+		it("replaces inherited parent todos with the assignment when the tan has the todo tool", async () => {
+			const tan = await dispatch("follow the tangent", {
+				clone: { activeToolNames: ["read", "todo"], todoPhases: parentTodos },
+			});
+			await tan.run();
+			const assignment = [{ name: "Assignment", tasks: [{ content: "follow the tangent", status: "in_progress" }] }];
+			expect(tan.clone.setTodoPhases).toHaveBeenCalledWith(assignment);
+			expect(tan.harness.cloneManager.appendCustomEntry).toHaveBeenCalledWith("user_todo_edit", {
+				phases: assignment,
+			});
+		});
+
+		it("seeds no uncloseable assignment todo when the tan lacks the todo tool", async () => {
+			const tan = await dispatch("follow the tangent", {
+				clone: { activeToolNames: ["read", "bash"], todoPhases: parentTodos },
+			});
+			await tan.run();
+			// Inherited parent todos are still dropped, but nothing the tan cannot complete is added.
+			expect(tan.clone.setTodoPhases).toHaveBeenCalledWith([]);
+			expect(tan.harness.cloneManager.appendCustomEntry).toHaveBeenCalledWith("user_todo_edit", { phases: [] });
+		});
+	});
+
 	describe("compaction", () => {
 		const compactionEnd = { type: "auto_compaction_end", result: {}, aborted: false };
 
@@ -630,13 +663,6 @@ describe("TanCommandController", () => {
 			});
 			await tan.run();
 
-			// Inherited parent todos are replaced by the assignment alone, in memory and persisted,
-			// so todo reminders never drag the tan back onto the parent's task.
-			const assignment = [{ name: "Assignment", tasks: [{ content: "follow the tangent", status: "in_progress" }] }];
-			expect(tan.clone.setTodoPhases).toHaveBeenCalledWith(assignment);
-			expect(tan.harness.cloneManager.appendCustomEntry).toHaveBeenCalledWith("user_todo_edit", {
-				phases: assignment,
-			});
 			// The notice's "request below" contract holds after the restore.
 			expect(tan.appendedRoles()).toEqual(["developer", "developer", "user"]);
 			expect(tan.stub.appendMessage.mock.calls[2]?.[0]).toEqual(

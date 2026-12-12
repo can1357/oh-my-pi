@@ -22,6 +22,7 @@ const caps: TerminalCapabilities = {
 	background: null,
 	dark: true,
 	cell: { w: 10, h: 20 },
+	cellAspect: null,
 	multiplexer: null,
 	textSizing: false,
 	tsp: false,

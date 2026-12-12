@@ -55,7 +55,7 @@ afterEach(async () => {
 });
 
 function tempDir(): TempDir {
-	const dir = TempDir.createSync("@memory-recall-resume-");
+	const dir = TempDir.createSync("memory-recall-resume-");
 	dirs.push(dir);
 	return dir;
 }
