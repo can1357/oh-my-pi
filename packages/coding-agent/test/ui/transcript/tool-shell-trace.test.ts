@@ -7,6 +7,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { isShellTrace, type ShellVizPresentation } from "@oh-my-pi/pi-wire";
 import { attachedShellVisualization, persistedShellTrace } from "../../../src/tools/shell-viz";
 import "../../../src/ui/tools";
+import { shellFrameOwner } from "../../../src/ui/tools/shell-viz";
 import { ToolCall } from "../../../src/ui/transcript/tool-block";
 import { liveAfterGc } from "../../helpers/gc";
 
@@ -153,16 +154,23 @@ describe("a bash call's shell presentation", () => {
 		const show = async (index: number) => {
 			const call = new ToolCall({ id: `restored-${index}`, name: "bash", args: { command } });
 			call.setArgsComplete();
-			call.updateResult({ content: [], details: { trace: traces[index] } }, false);
+			const trace = traces[index]!;
+			call.updateResult({ content: [], details: { trace } }, false);
 			const frame = await nextPresentation(call, value => value.timeline.length > 0);
-			return { call, rows: new WeakRef(frame.rows) };
+			const visualization = await shellFrameOwner(trace).restored;
+			if (!visualization) throw new Error("Expected a restored shell visualization");
+			return { call, rows: new WeakRef(frame.rows), restored: new WeakRef(visualization) };
 		};
 		const cards = await Promise.all(traces.map((_, index) => show(index)));
 		const rows = cards.map(card => card.rows);
+		const restored = cards.map(card => card.restored);
 		for (const card of cards.splice(0)) card.call.dispose();
 		expect(await liveAfterGc(rows)).toBeLessThanOrEqual(1);
+		expect(await liveAfterGc(restored)).toBeLessThanOrEqual(1);
 
-		const { call } = await show(0);
+		const collected = restored.findIndex(ref => ref.deref() === undefined);
+		expect(collected).toBeGreaterThanOrEqual(0);
+		const { call } = await show(collected);
 		expect(presentationOf(call)?.rows.some(row => row.state === "ok")).toBe(true);
 		call.dispose();
 	});

@@ -30,6 +30,11 @@ interface CachedFrame {
 	readonly read: Accessor<ShellFrame>;
 }
 
+/**
+ * Shared presentation state for a live run or saved trace. Each mounted card must
+ * hold a strong reference, pass it with the matching `ShellTrace` to `presentShellTrace()`,
+ * and drop its reference on disposal.
+ */
 export interface ShellFrameOwner {
 	readonly live: RunTrace | undefined;
 	restored?: Promise<ShellVisualization | undefined>;
@@ -40,6 +45,11 @@ export interface ShellFrameOwner {
 // keep either the frame or the native archive alive after the last card goes away.
 const owners = new WeakMap<RunTrace | ShellTrace, WeakRef<ShellFrameOwner>>();
 
+/**
+ * Get the owner for `trace`. The lookup is weak, so keep the returned owner strongly
+ * reachable while the card is mounted. Pass it with `trace` to `presentShellTrace()`
+ * and release it when the card is disposed.
+ */
 export function shellFrameOwner(trace: ShellTrace): ShellFrameOwner {
 	const live = attachedShellVisualization(trace);
 	const key = live ?? trace;
