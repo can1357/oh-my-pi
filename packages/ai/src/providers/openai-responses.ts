@@ -1886,11 +1886,16 @@ export function buildParams(
 	const toolNaming = responsesToolNaming(model);
 	// Functions an `additional_tools` item declares, so returned calls map back to their tool too.
 	const addedFunctionTools: Tool[] = [];
-	// A kept prefix whose tools lack `video_read` (an earlier build's record) cannot gain it, since an
-	// `additional_tools` item cannot carry it: until a new epoch declares it, a video goes as for a model without
-	// `video_read`, by its preview, also on a request that keeps no prefix, whose input repeats the kept requests'.
+	// A request declares `video_read` from the kept tools once its conversation keeps a prefix, and before that from its
+	// own tools. One that cannot declare it (a kept prefix without it, such as an earlier build's record, or an epoch's
+	// first request whose tools lack it) sends a video as for a model without `video_read`, by its preview: an
+	// `additional_tools` item cannot carry the tool, so the kept prefix lacks it until a new epoch. A request that keeps
+	// no prefix repeats the kept requests' input, so it does too.
+	const declaresVideoRead = kept
+		? kept.tools?.some(tool => tool.type === "video_read")
+		: context.tools?.some(tool => tool.native?.type === "video_read");
 	const inputModel: Model<"openai-responses"> =
-		kept && modelSupportsVideoRead(model) && !kept.tools?.some(tool => tool.type === "video_read")
+		prefixStore && modelSupportsVideoRead(model) && !declaresVideoRead
 			? { ...model, compat: { ...model.compat, supportsVideoRead: false } }
 			: model;
 	const messages = buildResponsesInput({
