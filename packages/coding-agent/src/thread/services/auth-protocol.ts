@@ -181,6 +181,7 @@ export type AuthStorageProtocol = {
 		"disabled" | "mismatch" | "missing"
 	>;
 	"credentials.listDisabled": RpcMethod<[provider?: string, signal?: AbortSignal], DisabledCredentialSummary[]>;
+	"credentials.forgetDisabled": RpcMethod<[provider: string, signal?: AbortSignal], number>;
 	"credentials.snapshot": RpcMethod<[], AuthCredentialSnapshot>;
 
 	"keys.get": RpcMethod<[provider: string, sessionId?: string, options?: AuthApiKeyOptions], string | undefined>;

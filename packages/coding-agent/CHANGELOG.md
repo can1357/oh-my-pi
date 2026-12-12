@@ -22,6 +22,7 @@
 - `/ultrafast` and a configured `ultrafast` tier now fall back to Fast on models such as GPT-6.3 Astra. `/ultrafast` reports the fallback instead of saying Ultrafast is enabled.
 - rejected `/fast` and `/ultrafast` commands now fail instead of reporting success to ACP hosts
 - An MCP OAuth login that expired without a refresh token, or whose refresh its authorization server refused, now fails the connection as needing a new login with the reason, instead of connecting with the expired token or without an `Authorization` header ([#22633](https://github.com/can1357/oh-my-pi/pull/22633) by [@loup-peluso](https://github.com/loup-peluso)).
+- `/mcp unauth` after a refused MCP OAuth refresh now lets a server that works without a login connect without one again, in every omp process, instead of reporting it as needing a login until the next login.
 - Removed `KEY=value` environment-assignment guessing from pasted secret detection; pasting now flags only known credential patterns, connection-URL passwords, and standalone high-entropy tokens.
 - Tern shows compaction results once, on the token divider. Model switches, speed changes, tool toggles and settings saves no longer repeat what’s on screen. Command output and warnings stay readable in chat.
 

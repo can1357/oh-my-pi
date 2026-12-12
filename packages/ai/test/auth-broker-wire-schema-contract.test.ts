@@ -158,6 +158,7 @@ const validSamples: Record<SchemaName, unknown> = {
 		generatedAt: 2_000,
 		disabled: [{ id: 7, provider: "anthropic", type: "oauth", cause: "revoked" }],
 	},
+	disabledCredentialsForgetResponseSchema: { forgotten: 2 },
 	credentialBlockRequestSchema: BLOCK,
 	credentialBlockDeleteRequestSchema: { providerKey: BLOCK.providerKey, blockScope: BLOCK.blockScope },
 	credentialBlockResponseSchema: { ok: true },

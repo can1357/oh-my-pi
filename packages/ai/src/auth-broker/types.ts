@@ -107,6 +107,11 @@ export interface DisabledCredentialsResponse {
 	disabled: DisabledCredentialSummary[];
 }
 
+/** DELETE /v1/credentials/disabled?provider= response body — how many of the provider's tombstones were deleted. */
+export interface DisabledCredentialsForgetResponse {
+	forgotten: number;
+}
+
 /** POST /v1/credential/:id/block request body. */
 export type CredentialBlockRequest = CredentialBlockSnapshot;
 

@@ -5,6 +5,7 @@
 ### Added
 
 - Codex requests and the OpenAI-compatible gateway now accept `persistent` reasoning on supported models such as GPT-6.3 Astra.
+- `AuthStorage.credentials.forgetDisabled(provider)` deletes a provider's disabled credentials, so `listDisabled` stops reporting them; auth brokers serve it as `DELETE /v1/credentials/disabled?provider=`.
 
 ### Changed
 

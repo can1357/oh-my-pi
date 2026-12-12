@@ -8,6 +8,7 @@ import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/oauth/types";
 import { MCPOAuthLoginRequiredError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
+import { removeManagedMcpOAuthCredential } from "@oh-my-pi/pi-coding-agent/mcp/oauth-credentials";
 import { analyzeAuthError } from "@oh-my-pi/pi-coding-agent/mcp/oauth-discovery";
 import * as oauthFlow from "@oh-my-pi/pi-coding-agent/mcp/oauth-flow";
 import type { MCPServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
@@ -146,6 +147,33 @@ describe("MCPManager needs-login", () => {
 			// The session's pool still holds the row the peer tore down.
 			expect((await loginRequired(sessionManager.prepareConfig(serverConfig()))).reason).toBe("refresh_rejected");
 			expect(spy).toHaveBeenCalledTimes(1);
+		} finally {
+			session.close();
+			peer.close();
+			await removeWithRetries(tempDir);
+		}
+	});
+
+	it("connects without a login in every process once `/mcp unauth` signs out a refused login", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-mcp-oauth-refused-logout-"));
+		const dbPath = path.join(tempDir, "agent.db");
+		const session = new AuthStorage(await SqliteAuthCredentialStore.open(dbPath));
+		const peer = new AuthStorage(await SqliteAuthCredentialStore.open(dbPath));
+		try {
+			await session.credentials.reload();
+			const sessionManager = await managerWithExpired(session);
+			await peer.credentials.reload();
+			const peerManager = new MCPManager(process.cwd());
+			peerManager.setAuthStorage(peer);
+			vi.spyOn(oauthFlow, "refreshMCPOAuthToken").mockRejectedValue(new Error(REVOKED));
+			expect((await loginRequired(sessionManager.prepareConfig(serverConfig()))).reason).toBe("refresh_rejected");
+			expect((await loginRequired(peerManager.prepareConfig(serverConfig()))).reason).toBe("refresh_rejected");
+
+			// Only the refused row is left: the logout has no active login to remove.
+			expect(await removeManagedMcpOAuthCredential(session, ID)).toBe(true);
+			expect(authorization(await sessionManager.prepareConfig(serverConfig()))).toBeUndefined();
+			expect(authorization(await peerManager.prepareConfig(serverConfig()))).toBeUndefined();
+			expect(await removeManagedMcpOAuthCredential(session, ID)).toBe(false);
 		} finally {
 			session.close();
 			peer.close();

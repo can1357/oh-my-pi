@@ -41,6 +41,7 @@ import type {
 	CredentialRefreshResponse,
 	CredentialUploadRequest,
 	CredentialUploadResponse,
+	DisabledCredentialsForgetResponse,
 	DisabledCredentialsResponse,
 	HealthzResponse,
 	RefresherSchedule,
@@ -417,6 +418,11 @@ export const disabledCredentialSummarySchema: FluentType<DisabledCredentialSumma
 export const disabledCredentialsResponseSchema: FluentType<DisabledCredentialsResponse> = type({
 	generatedAt: "number",
 	disabled: disabledCredentialSummarySchema.array(),
+});
+
+/** Broker `DELETE /v1/credentials/disabled` response. */
+export const disabledCredentialsForgetResponseSchema: FluentType<DisabledCredentialsForgetResponse> = type({
+	forgotten: "number",
 });
 
 // ─── Credential blocks ───────────────────────────────────────────────────────

@@ -79,6 +79,7 @@ omp auth-broker status    [--json]
 | `POST`   | `/v1/credential/:id/refresh` | bearer | Force-refresh one OAuth credential                                 |
 | `POST`   | `/v1/credential/:id/disable` | bearer | Disable one credential with a recorded cause                       |
 | `GET`    | `/v1/credentials/disabled`   | bearer | List disabled credentials; optional `provider` query filter        |
+| `DELETE` | `/v1/credentials/disabled`   | bearer | Delete one provider's disabled credentials (`provider` query required); returns `{ forgotten }` |
 | `POST`   | `/v1/credential/:id/block`   | bearer | Upsert a provider/scope rate-limit block                           |
 | `DELETE` | `/v1/credential/:id/block`   | bearer | Delete one block named by body `providerKey` and `blockScope`      |
 | `DELETE` | `/v1/credential/:id/blocks`  | bearer | Delete all rate-limit blocks for a credential                      |

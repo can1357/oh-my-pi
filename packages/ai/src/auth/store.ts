@@ -50,6 +50,13 @@ export interface CredentialRowStore {
 	 * endpoint); stores without tombstones omit it.
 	 */
 	listDisabledCredentials?(provider?: string, signal?: AbortSignal): Promise<DisabledCredentialSummary[]>;
+	/**
+	 * Hard-delete every disabled tombstone of `provider` and return how many went, so
+	 * {@link listDisabledCredentials} no longer answers for it. Optional: remote stores
+	 * forward to the broker's `DELETE /v1/credentials/disabled` (0 when the broker
+	 * predates the route); stores without tombstones omit it.
+	 */
+	forgetDisabledCredentials?(provider: string, signal?: AbortSignal): Promise<number>;
 	updateAuthCredential(id: number, credential: AuthCredential): void;
 	/**
 	 * Disable one active row; return false if it was already absent or disabled.

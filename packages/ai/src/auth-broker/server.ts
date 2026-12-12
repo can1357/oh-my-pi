@@ -26,6 +26,7 @@ import type {
 	CredentialRefreshResponse,
 	CredentialUploadResponse,
 	DisabledCredentialsResponse,
+	DisabledCredentialsForgetResponse,
 	HealthzResponse,
 	RefresherSchedule,
 	SnapshotEntry,
@@ -970,6 +971,14 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 					const provider = url.searchParams.get("provider") ?? undefined;
 					const disabled = await opts.storage.credentials.listDisabled(provider, req.signal);
 					const body: DisabledCredentialsResponse = { generatedAt: Date.now(), disabled };
+					return json(200, body);
+				}
+				if (req.method === "DELETE" && pathname === "/v1/credentials/disabled") {
+					const provider = url.searchParams.get("provider");
+					if (!provider) return json(400, { error: "provider query parameter is required" });
+					const forgotten = await opts.storage.credentials.forgetDisabled(provider, req.signal);
+					logger.info("auth-broker disabled credentials forgotten", { peer, forgotten });
+					const body: DisabledCredentialsForgetResponse = { forgotten };
 					return json(200, body);
 				}
 				const refreshMatch = req.method === "POST" ? pathname.match(REFRESH_ROUTE) : null;
