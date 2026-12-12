@@ -635,16 +635,16 @@ export function AgentHub<T extends AgentRecordLike>(
 		touch();
 	};
 
-	const moveActivity = (delta: number): void => {
+	const selectActivity = (index: number): void => {
 		if (activityRows.length > 0) {
 			follow = false;
-			selectedActivity = Math.max(0, Math.min(selectedActivity + delta, activityRows.length - 1));
+			selectedActivity = Math.max(0, Math.min(index, activityRows.length - 1));
 		}
 		touch();
 	};
 
-	const moveRow = (delta: number): void => {
-		if (rows.length > 0) selectedRow = Math.max(0, Math.min(selectedRow + delta, rows.length - 1));
+	const selectRow = (index: number): void => {
+		if (rows.length > 0) selectedRow = Math.max(0, Math.min(index, rows.length - 1));
 		touchSelection();
 	};
 
@@ -714,13 +714,19 @@ export function AgentHub<T extends AgentRecordLike>(
 			case "s":
 				cycleActivityScope();
 				return true;
+			case "home":
+				if (selectedActivity !== 0) selectActivity(0);
+				return true;
+			case "end":
+				if (selectedActivity !== activityRows.length - 1) selectActivity(activityRows.length - 1);
+				return true;
 			case "j":
 			case "down":
-				moveActivity(1);
+				selectActivity(selectedActivity + 1);
 				return true;
 			case "k":
 			case "up":
-				moveActivity(-1);
+				selectActivity(selectedActivity - 1);
 				return true;
 			case "enter": {
 				const row = activityRows[selectedActivity];
@@ -776,13 +782,19 @@ export function AgentHub<T extends AgentRecordLike>(
 		}
 		unhover();
 		switch (selectKeyId(key)) {
+			case "home":
+				selectRow(0);
+				return true;
+			case "end":
+				selectRow(rows.length - 1);
+				return true;
 			case "j":
 			case "down":
-				moveRow(1);
+				selectRow(selectedRow + 1);
 				return true;
 			case "k":
 			case "up":
-				moveRow(-1);
+				selectRow(selectedRow - 1);
 				return true;
 			case "enter": {
 				const ref = rows[selectedRow];

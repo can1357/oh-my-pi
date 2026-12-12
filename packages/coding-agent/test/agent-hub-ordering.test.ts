@@ -252,14 +252,14 @@ describe("Agent hub row ordering", () => {
 		expect(renderedAgentIds(hub)).toEqual(["Late", "Killed", "Fresh", "B", "A", "Saved"]);
 	});
 
-	it("filters agents with a fuzzy query and clears on Escape", () => {
+	it("filters agents with a fuzzy query, keeps Home and End on the caret, and clears on Escape", () => {
 		vi.useFakeTimers();
 		const agents = new AgentRegistry();
 		reg(agents, "alpha-one", { displayName: "Alpha", session: live() });
 		reg(agents, "beta-two", { displayName: "Beta", session: live() });
 		const hub = makeHub(agents);
 		expect(renderedAgentIds(hub)).toEqual(["alpha-one", "beta-two"]);
-		for (const key of "/ap") hub.handleInput(key);
+		for (const key of ["/", "p", "\x1b[H", "a", "\x1b[F", "h"]) hub.handleInput(key);
 		expect(renderedAgentIds(hub)).toEqual(["alpha-one"]);
 		hub.handleInput("\u001b");
 		expect(renderedAgentIds(hub)).toEqual(["alpha-one", "beta-two"]);
@@ -352,6 +352,46 @@ describe("Agent hub row ordering", () => {
 		expect(lines.length).toBe(10);
 		expect(sessions.mock.calls.length).toBeLessThan(agents.list().length);
 		expect(Bun.stripANSI(lines.join("\n"))).toContain("…");
+	});
+
+	it("jumps to the first and last Agent Hub rows with Home and End", () => {
+		const agents = new AgentRegistry();
+		for (const [index, id] of ["A", "B", "C", "D"].entries())
+			reg(agents, id, { session: live() }, 4_000 - index * 1_000);
+		const activity = new AgentActivityIndex();
+		activity.setLive(
+			"A",
+			["First event", "Middle event", "Last event"].map((summary, index): AgentActivityRow => ({
+				id: `event-${index}`,
+				agentId: "A",
+				source: "live",
+				timestamp: 1_000 * (index + 1),
+				kind: "response",
+				title: "Response",
+				summary,
+				status: "success",
+			})),
+		);
+		const hub = makeHub(agents, { activity });
+		const keySequence = (keys: string[], selected: () => string | undefined) =>
+			keys.map(key => {
+				hub.handleInput(key);
+				return selected();
+			});
+		const roster = keySequence(["\x1b[B", "\x1b[F", "\x1b[H"], () => selectedAgentId(hub));
+		hub.handleInput("2");
+		const events = keySequence(
+			["\x1b[A", "\x1b[F", "\x1b[H"],
+			() =>
+				hub
+					.lines()
+					.find(line => line.startsWith("│ ❯ "))
+					?.match(/\b\w+ event\b/u)?.[0],
+		);
+		expect({ roster, events }).toEqual({
+			roster: ["B", "D", "A"],
+			events: ["Middle event", "Last event", "First event"],
+		});
 	});
 
 	it("matches fullscreen menu mouse selection, wheel, and activation", async () => {
