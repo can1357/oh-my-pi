@@ -652,6 +652,10 @@ describe("supermemoryBackend", () => {
 		create.mockClear();
 
 		await start(session);
+		// Resumed unchanged: the migrated count still covers both windows, so nothing is re-sent.
+		session.emitStart();
+		await session.endTurn();
+		expect(create).not.toHaveBeenCalled();
 		session.addAnswer("continued answer to two");
 		await session.endTurn();
 		const refreshed = create.mock.calls.map(call => [call[1]?.metadata?.turnStart, call[1]?.content]);
