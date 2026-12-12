@@ -2623,7 +2623,7 @@ export interface ExtensionAPI {
  */
 export interface ProviderConfig extends Pick<
 	ProviderConfigInput,
-	"stream" | "generateImage" | "webSearch" | "discoverModels" | "rules" | "credentials"
+	"stream" | "generateImage" | "webSearch" | "discoverModels" | "rules" | "credentials" | "liveSteering"
 > {
 	/** Base URL for the API endpoint. Required when defining models. */
 	baseUrl?: string;

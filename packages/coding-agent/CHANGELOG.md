@@ -6,6 +6,7 @@
 
 - Choose `/effort persistent` or `--thinking persistent` on supported Codex models such as GPT-6.3 Astra for long-running work with a renewable task deadline.
 - Read a file or directory at a Git revision with `git://show/<rev>:<path>`, without checking it out.
+- Extension providers can declare `liveSteering: true` in `registerProvider` to receive messages typed while their response streams, independent of `providers.openaiLiveSteering` ([#22620](https://github.com/can1357/oh-my-pi/pull/22620) by [@b1scoito](https://github.com/b1scoito)).
 
 ### Changed
 
