@@ -2,6 +2,7 @@
  * Settings declared by this domain (see `config/registry.ts`). Declaration order is the
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
+import type { Settings } from "../config/settings";
 import { combine, register } from "../config/registry";
 import { BUILTIN_BLOB_DESTINATIONS, type BlobDestinationId, type BlobDestinationMetadata } from "./destinations";
 
@@ -149,3 +150,24 @@ export const cfgImagesUrls = combine({
 	sshTarget: cfgImagesUrlsSshTarget,
 	sshRemotePort: cfgImagesUrlsSshRemotePort,
 });
+
+export const cfgMediaGeminiFilesAutoUpload = register({
+	id: "media.geminiFilesAutoUpload",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "model",
+		group: "Vision",
+		label: "Gemini Files Auto-Upload",
+		description:
+			"Automatically upload audio and video attachments that exceed the inline byte budget to the Gemini Files API on official Gemini models",
+	},
+});
+
+/** True when oversized audio/video reads may rely on Gemini Files API upload rather than the inline budget. */
+export function isGeminiFilesUploadEnabled(settings: Settings): boolean {
+	return (
+		cfgMediaGeminiFilesAutoUpload.get(settings) ||
+		(cfgImagesUrlsEnabled.get(settings) && cfgImagesUrlsBackends.get(settings).includes("provider-files"))
+	);
+}

@@ -8,15 +8,35 @@
  * WAV files transcode to M4A via system ffmpeg.
  */
 import * as path from "node:path";
-import type { AudioContent } from "@oh-my-pi/pi-ai";
+import type {
+	AudioContent,
+	Context,
+	Message,
+	Model,
+	UserContentBlock,
+	VideoDataContent,
+	VideoReferenceContent,
+} from "@oh-my-pi/pi-ai";
+import { audioFormatFromMime, modelSupportsVideoRead } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { sendsAudioInputOnWire, sendsVideoInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { logger } from "@oh-my-pi/pi-utils";
+import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
-import { audioMimeForPath, isNativeResponsesAudioMime } from "./audio-preview";
+import { audioMimeForPath, isAudioPath, isNativeResponsesAudioMime } from "./audio-preview";
+import { blobExtensionForMediaMimeType } from "./image-format";
+import { type MediaFileSession, resolveSessionMediaPath } from "./media-file";
 import {
 	findMediaBinary,
 	formatByteSize,
 	formatDurationLong,
+	isDirectNativeVideoMime,
+	mediaCeilingBytesForModel,
+	parseMediaTimeRange,
+	probeVideo,
+	remuxVideoToMp4Buffer,
 	runFfmpeg,
 	VideoError,
+	videoMimeForPath,
 	waitForMediaProcess,
 } from "./video";
 
@@ -44,6 +64,58 @@ export interface AudioMetadata {
 /** Raised when an audio file cannot be probed, transcoded, or exceeds inline media limits. */
 export class AudioError extends Error {}
 
+/** Raised when even transcoded audio exceeds the inline/upload wire size ceiling. */
+export class MediaSizeLimitError extends VideoError {}
+
+export interface AudioSelector {
+	readonly startSec: number;
+	readonly endSec: number;
+	readonly raw: string;
+}
+
+/** Parse an `:start-end` audio range selector, or return `null` when malformed. */
+export function parseAudioSelector(rawSelector: string | undefined): AudioSelector | null {
+	return parseMediaTimeRange(rawSelector);
+}
+
+const AUDIO_PATH_SELECTOR_RE = /^(.*\.(?:mp3|wav|ogg|opus|flac|m4a|aac|webm|aiff|aif|wma)):(.+)$/is;
+
+/** Split `<audio-path>:<start>-<end>` when the base is a recognized audio path and the suffix parses as a time range. */
+export function splitAudioReadTarget(rawPath: string): { path: string; sel: string } | null {
+	const match = AUDIO_PATH_SELECTOR_RE.exec(rawPath);
+	if (!match) return null;
+	const base = match[1]!;
+	const sel = match[2]!;
+	if (!isAudioPath(base) || parseAudioSelector(sel) === null) return null;
+	return { path: base, sel };
+}
+
+/** Infer audio MIME type from path extension first, falling back to probed container/codec metadata. */
+export function detectAudioMimeFromMetadata(filePath: string, meta?: AudioMetadata): string | undefined {
+	const ext = path.extname(filePath).toLowerCase();
+	// `.webm` belongs to video paths in audio-preview, so check codec/format below for audio-only WebM/MP4 containers.
+	if (ext !== ".webm") {
+		const byExt = audioMimeForPath(filePath);
+		if (byExt) return byExt;
+	}
+	const codec = meta?.audioCodec?.toLowerCase();
+	const formats = (meta?.formatName ?? "")
+		.split(",")
+		.map(part => part.trim().toLowerCase())
+		.filter(Boolean);
+	if (ext === ".webm" || (formats.includes("webm") && !formats.includes("matroska"))) return "audio/webm";
+	if (formats.includes("mp3") || codec === "mp3") return "audio/mpeg";
+	if (formats.includes("flac") || codec === "flac") return "audio/flac";
+	if (formats.includes("wav") || codec?.startsWith("pcm_")) return "audio/wav";
+	if (formats.includes("ogg")) return codec === "opus" ? "audio/opus" : "audio/ogg";
+	if (formats.includes("opus") || codec === "opus") return "audio/opus";
+	if (formats.includes("aac") || formats.includes("adts")) return "audio/aac";
+	if (formats.includes("aiff")) return "audio/aiff";
+	if (formats.some(fmt => fmt === "mp4" || fmt === "m4a" || fmt === "mov") && (codec === "aac" || codec === "alac")) {
+		return "audio/mp4";
+	}
+	return audioMimeForPath(filePath);
+}
 interface FfprobeAudioStream {
 	codec_type?: string;
 	codec_name?: string;
@@ -307,6 +379,8 @@ export async function prepareAudioContent(
 		meta?: AudioMetadata;
 		/** Override detected MIME (e.g. `audio/webm` for audio-only `.webm` files). */
 		mimeType?: string;
+		/** Encoded data-URL ceiling (defaults to OpenAI Responses 50 MiB cap). */
+		maxEncodedBytes?: number;
 	},
 ): Promise<PreparedAudioResult> {
 	const signal = options?.signal;
@@ -324,11 +398,11 @@ export async function prepareAudioContent(
 		throw new AudioError(`Audio file '${path.basename(absolutePath)}' is empty.`);
 	}
 
+	const encodedBudget = options?.maxEncodedBytes ?? MAX_INLINE_AUDIO_DATA_URL_BYTES;
 	const nativeOk =
 		detectedMime !== undefined &&
 		isNativeResponsesAudioMime(detectedMime) &&
-		inlineDataUrlLength(detectedMime, byteSize) <= MAX_INLINE_AUDIO_DATA_URL_BYTES;
-
+		inlineDataUrlLength(detectedMime, byteSize) <= encodedBudget;
 	if (nativeOk) {
 		const bytes = Buffer.from(await file.arrayBuffer());
 		const waveform = await extractAudioWaveform(absolutePath, AUDIO_WAVEFORM_BINS, signal, bytes);
@@ -388,9 +462,9 @@ export async function prepareAudioContent(
 			throw new AudioError(`Audio '${path.basename(absolutePath)}' produced no decodable audio stream.`);
 		}
 		const targetMime = "audio/mp4";
-		if (inlineDataUrlLength(targetMime, transcodedBytes.byteLength) > MAX_INLINE_AUDIO_DATA_URL_BYTES) {
-			throw new AudioError(
-				`Audio '${path.basename(absolutePath)}' exceeds the 50 MiB inline limit even after transcoding.`,
+		if (inlineDataUrlLength(targetMime, transcodedBytes.byteLength) > encodedBudget) {
+			throw new MediaSizeLimitError(
+				`Audio '${path.basename(absolutePath)}' exceeds the ${formatByteSize(encodedBudget)} encoded limit even after transcoding.`,
 			);
 		}
 		const waveform = await extractAudioWaveform(absolutePath, AUDIO_WAVEFORM_BINS, signal);
@@ -409,4 +483,345 @@ export async function prepareAudioContent(
 	} finally {
 		tmp.removeSync();
 	}
+}
+
+const REMUX_PLAN_BY_CODEC: Readonly<Record<string, { ext: string; mimeType: string }>> = {
+	aac: { ext: ".m4a", mimeType: "audio/mp4" },
+	alac: { ext: ".m4a", mimeType: "audio/mp4" },
+	mp3: { ext: ".mp3", mimeType: "audio/mpeg" },
+	flac: { ext: ".flac", mimeType: "audio/flac" },
+	opus: { ext: ".ogg", mimeType: "audio/opus" },
+	vorbis: { ext: ".ogg", mimeType: "audio/ogg" },
+};
+
+async function extractOrSliceAudioBuffer(
+	absolutePath: string,
+	meta: AudioMetadata | undefined,
+	maxBytes: number,
+	range?: { startSec: number; endSec: number },
+	signal?: AbortSignal,
+): Promise<{ buffer: Buffer; mimeType: string }> {
+	const rangeArgs = range
+		? ["-ss", String(range.startSec), "-t", String(Math.max(0.05, range.endSec - range.startSec))]
+		: [];
+	const limitArgs = Number.isFinite(maxBytes) ? ["-fs", String(maxBytes + 1)] : [];
+	const directMime = path.extname(absolutePath).toLowerCase() !== ".webm" ? audioMimeForPath(absolutePath) : undefined;
+	const directExt = directMime ? path.extname(absolutePath).toLowerCase() : undefined;
+	const sourceSize = directMime ? Bun.file(absolutePath).size : undefined;
+	const codecKey = meta?.audioCodec?.toLowerCase();
+	const remux = directExt
+		? { ext: directExt, mimeType: directMime! }
+		: codecKey
+			? REMUX_PLAN_BY_CODEC[codecKey]
+			: { ext: ".m4a", mimeType: "audio/mp4" };
+	const tmp = await TempDir.create("omp-audio-slice-");
+	try {
+		// Skip whole-file stream-copy when the direct source already exceeds the cap; let compressed encoding shrink it.
+		if (remux && (range !== undefined || sourceSize === undefined || sourceSize <= maxBytes)) {
+			const copyOut = tmp.join(`slice${remux.ext}`);
+			let copySize = 0;
+			try {
+				await runFfmpeg([...rangeArgs, "-i", absolutePath, "-vn", "-c", "copy", ...limitArgs, copyOut], signal);
+				copySize = Bun.file(copyOut).size;
+			} catch (error) {
+				if (signal?.aborted) throw error;
+			}
+			if (copySize > 0 && copySize <= maxBytes) {
+				return { buffer: Buffer.from(await Bun.file(copyOut).bytes()), mimeType: remux.mimeType };
+			}
+		}
+		// Re-encode container mismatches or oversized lossless inputs: prefer compressed MP3 when libmp3lame is available.
+		const mp3Out = tmp.join("slice.mp3");
+		let mp3Size = 0;
+		let mp3Failed = false;
+		try {
+			await runFfmpeg(
+				[...rangeArgs, "-i", absolutePath, "-vn", "-c:a", "libmp3lame", "-q:a", "4", ...limitArgs, mp3Out],
+				signal,
+			);
+			mp3Size = Bun.file(mp3Out).size;
+		} catch (error) {
+			if (signal?.aborted) throw error;
+			mp3Failed = true;
+		}
+		if (mp3Size > maxBytes) {
+			throw new MediaSizeLimitError(
+				`Audio (${formatByteSize(mp3Size)}) exceeds ${formatByteSize(maxBytes)} limit; select a shorter :start-end range.`,
+			);
+		}
+		if (!mp3Failed && mp3Size > 0) {
+			return { buffer: Buffer.from(await Bun.file(mp3Out).bytes()), mimeType: "audio/mpeg" };
+		}
+		const fallbackOut = tmp.join("slice.wav");
+		await runFfmpeg(
+			[...rangeArgs, "-i", absolutePath, "-vn", "-c:a", "pcm_s16le", ...limitArgs, fallbackOut],
+			signal,
+		);
+		const wavFile = Bun.file(fallbackOut);
+		const wavSize = wavFile.size;
+		if (wavSize === 0) throw new VideoError("Could not prepare audio payload.");
+		if (wavSize > maxBytes) {
+			throw new MediaSizeLimitError(
+				`Audio (${formatByteSize(wavSize)}) exceeds ${formatByteSize(maxBytes)} limit; select a shorter :start-end range.`,
+			);
+		}
+		return { buffer: Buffer.from(await wavFile.bytes()), mimeType: "audio/wav" };
+	} finally {
+		await tmp.remove().catch(() => {});
+	}
+}
+
+/** Extract a `:start-end` audio clip bounded to `maxBytes`. */
+export async function sliceAudioBuffer(
+	absolutePath: string,
+	startSec: number,
+	endSec: number,
+	maxBytes = Number.POSITIVE_INFINITY,
+	signal?: AbortSignal,
+	meta?: AudioMetadata,
+): Promise<{ buffer: Buffer; mimeType: string }> {
+	return await extractOrSliceAudioBuffer(absolutePath, meta, maxBytes, { startSec, endSec }, signal);
+}
+
+/** Load audio bytes for inline/provider wire use, stripping non-audio tracks or transcoding oversized lossless files. */
+export async function prepareAudioBuffer(
+	absolutePath: string,
+	meta: AudioMetadata,
+	maxBytes: number,
+	signal?: AbortSignal,
+): Promise<{ buffer: Buffer; mimeType: string }> {
+	const directMime = path.extname(absolutePath).toLowerCase() !== ".webm" ? audioMimeForPath(absolutePath) : undefined;
+	if (directMime) {
+		const file = Bun.file(absolutePath);
+		if (file.size <= maxBytes) {
+			return { buffer: Buffer.from(await file.bytes()), mimeType: directMime };
+		}
+	}
+	return await extractOrSliceAudioBuffer(absolutePath, meta, maxBytes, undefined, signal);
+}
+
+/** Transcode an in-memory audio payload to MP3 or PCM WAV. */
+export async function transcodeAudioToFormat(
+	data: Buffer,
+	sourceMimeType: string,
+	targetFormat: "wav" | "mp3",
+	signal?: AbortSignal,
+): Promise<{ data: Buffer; mimeType: string }> {
+	const tmp = await TempDir.create("omp-audio-transcode-");
+	try {
+		const ext = blobExtensionForMediaMimeType(sourceMimeType) ?? "bin";
+		const inputPath = tmp.join(`input.${ext}`);
+		const outputPath = tmp.join(`output.${targetFormat}`);
+		await Bun.write(inputPath, data);
+		const codecArgs = targetFormat === "mp3" ? ["-c:a", "libmp3lame", "-q:a", "4"] : ["-c:a", "pcm_s16le"];
+		await runFfmpeg(["-i", inputPath, "-vn", ...codecArgs, outputPath], signal);
+		const outBytes = await Bun.file(outputPath).bytes();
+		if (outBytes.length === 0) throw new VideoError(`ffmpeg produced empty ${targetFormat} output`);
+		return {
+			data: Buffer.from(outBytes),
+			mimeType: targetFormat === "mp3" ? "audio/mpeg" : "audio/wav",
+		};
+	} finally {
+		await tmp.remove().catch(() => {});
+	}
+}
+
+type NormalizedAudioPayload = Pick<AudioContent, "data" | "mimeType">;
+const transcodedAudioCache = new LRUCache<string, NormalizedAudioPayload>({
+	max: 64,
+	maxSize: 32 * 1024 * 1024,
+	sizeCalculation: payload => Math.max(1, payload.data.length),
+});
+
+const SUPPORTED_AUDIO_TRANSCODE_TARGETS: readonly ("mp3" | "wav")[] = ["mp3", "wav"];
+
+function candidateSupportedAudioFormats(allowed: readonly string[]): readonly ("mp3" | "wav")[] {
+	return SUPPORTED_AUDIO_TRANSCODE_TARGETS.filter(format => allowed.includes(format));
+}
+
+export interface NormalizeProviderMediaOptions {
+	sessionManager?: Partial<MediaFileSession>;
+	allowGeminiFilesUpload?: boolean;
+}
+
+type MaterializedVideoPayload = Omit<VideoDataContent, "sourcePath" | "preview">;
+const materializedVideoCache = new LRUCache<string, MaterializedVideoPayload>({
+	max: 8,
+	maxSize: 64 * 1024 * 1024,
+	sizeCalculation: payload => Math.max(1, payload.data.length),
+});
+
+async function materializeVideoReferenceBlock(
+	block: VideoReferenceContent,
+	model: Model,
+	signal: AbortSignal | undefined,
+	options: NormalizeProviderMediaOptions | undefined,
+): Promise<VideoDataContent | undefined> {
+	signal?.throwIfAborted();
+	const resolvedPath = resolveSessionMediaPath(block.sourcePath, options?.sessionManager);
+	if (!resolvedPath) return undefined;
+	try {
+		const rawCeiling = mediaCeilingBytesForModel(model, {
+			allowGeminiFilesUpload: options?.allowGeminiFilesUpload,
+		});
+		const file = Bun.file(resolvedPath);
+		const stat = await file.stat();
+		const sourceMime = block.mimeType || videoMimeForPath(resolvedPath) || "video/mp4";
+		const cacheKey = `${resolvedPath}:${stat.size}:${Math.trunc(stat.mtimeMs)}:${rawCeiling}:${sourceMime}`;
+		let payload = materializedVideoCache.get(cacheKey);
+		if (!payload) {
+			let data: string;
+			let mimeType: string;
+			if (isDirectNativeVideoMime(sourceMime) && stat.size <= rawCeiling) {
+				const bytes = await file.bytes();
+				data = Buffer.from(bytes).toBase64();
+				mimeType = sourceMime;
+			} else {
+				const remuxed = await remuxVideoToMp4Buffer(resolvedPath, rawCeiling, signal);
+				data = remuxed.buffer.toBase64();
+				mimeType = remuxed.mimeType;
+			}
+			const hasProbedDuration =
+				block.metadata?.durationSeconds !== undefined &&
+				Number.isFinite(block.metadata.durationSeconds) &&
+				block.metadata.durationSeconds > 0;
+			const probed = hasProbedDuration
+				? undefined
+				: await probeVideo(resolvedPath, signal).catch(error => {
+						if (signal?.aborted) throw error;
+						return undefined;
+					});
+			const durationSeconds = block.metadata?.durationSeconds ?? probed?.durationSec;
+			const width = block.metadata?.width ?? probed?.width;
+			const height = block.metadata?.height ?? probed?.height;
+			const hasAudio = block.metadata?.hasAudio ?? (probed ? probed.audioCodec !== undefined : undefined);
+			payload = {
+				type: "video_data",
+				data,
+				mimeType,
+				...(durationSeconds !== undefined ? { durationSeconds } : {}),
+				...(width !== undefined ? { width } : {}),
+				...(height !== undefined ? { height } : {}),
+				...(hasAudio !== undefined ? { hasAudio } : {}),
+			};
+			materializedVideoCache.set(cacheKey, payload);
+		}
+		return {
+			...payload,
+			sourcePath: block.sourcePath,
+			...(block.preview ? { preview: block.preview } : {}),
+		};
+	} catch (error) {
+		if (signal?.aborted) throw error;
+		logger.warn("video: failed to materialize video reference, keeping preview fallback", {
+			sourcePath: block.sourcePath,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return undefined;
+	}
+}
+
+/**
+ * Transcode outbound `audio` blocks when a model's `compat.openaiAudioFormats`
+ * declares a narrower list (e.g. `wav`, `mp3`), and materialize `video`
+ * references into `video_data` blocks when targeting native-video models
+ * without client-side `video_read`.
+ */
+export async function normalizeProviderContextMediaForModel(
+	context: Context,
+	model: Model,
+	signal?: AbortSignal,
+	options?: NormalizeProviderMediaOptions,
+): Promise<Context> {
+	const allowedFormats =
+		sendsAudioInputOnWire(model) &&
+		(model.api === "openai-completions" || model.api === "openrouter" || model.api === "openai-responses") &&
+		model.compat &&
+		"openaiAudioFormats" in model.compat
+			? model.compat.openaiAudioFormats
+			: undefined;
+	const targetFormats =
+		allowedFormats && allowedFormats.length > 0 ? candidateSupportedAudioFormats(allowedFormats) : [];
+	const normalizeAudio = allowedFormats !== undefined && targetFormats.length > 0;
+	const normalizeVideoRefs = sendsVideoInputOnWire(model) && !modelSupportsVideoRead(model);
+	if (!normalizeAudio && !normalizeVideoRefs) return context;
+	let messages: Message[] | undefined;
+	for (let messageIndex = 0; messageIndex < context.messages.length; messageIndex++) {
+		const message = context.messages[messageIndex]!;
+		if (
+			(message.role !== "user" && message.role !== "developer" && message.role !== "toolResult") ||
+			!Array.isArray(message.content)
+		) {
+			continue;
+		}
+		let content: UserContentBlock[] | undefined;
+		for (let partIndex = 0; partIndex < message.content.length; partIndex++) {
+			const part = message.content[partIndex]!;
+			if (normalizeVideoRefs && part.type === "video") {
+				const materialized = await materializeVideoReferenceBlock(part, model, signal, options);
+				if (!materialized) {
+					content?.push(part);
+					continue;
+				}
+				content ??= message.content.slice(0, partIndex);
+				content.push(materialized);
+				continue;
+			}
+			if (
+				!normalizeAudio ||
+				part.type !== "audio" ||
+				part.url ||
+				part.providerFile ||
+				!part.data ||
+				part.data.startsWith("blob:")
+			) {
+				content?.push(part);
+				continue;
+			}
+			const currentFormat = audioFormatFromMime(part.mimeType);
+			if (allowedFormats!.includes(currentFormat)) {
+				content?.push(part);
+				continue;
+			}
+			let normalized: NormalizedAudioPayload | undefined;
+			const dataHash = String(Bun.hash(part.data));
+			for (const targetFormat of targetFormats) {
+				const hit = transcodedAudioCache.get(`${targetFormat}:${part.mimeType}:${dataHash}`);
+				if (hit) {
+					normalized = hit;
+					break;
+				}
+			}
+			if (!normalized) {
+				const raw = Buffer.from(part.data, "base64");
+				let lastError: unknown;
+				for (const targetFormat of targetFormats) {
+					try {
+						const result = await transcodeAudioToFormat(raw, part.mimeType, targetFormat, signal);
+						normalized = { data: result.data.toBase64(), mimeType: result.mimeType };
+						transcodedAudioCache.set(`${targetFormat}:${part.mimeType}:${dataHash}`, normalized);
+						break;
+					} catch (error) {
+						if (signal?.aborted) throw error;
+						lastError = error;
+					}
+				}
+				if (!normalized) {
+					logger.warn("audio: failed to transcode audio block, keeping original", {
+						mimeType: part.mimeType,
+						targetFormats,
+						error: lastError instanceof Error ? lastError.message : String(lastError),
+					});
+					content?.push(part);
+					continue;
+				}
+			}
+			content ??= message.content.slice(0, partIndex);
+			content.push({ ...part, data: normalized.data, mimeType: normalized.mimeType });
+		}
+		if (!content) continue;
+		messages ??= context.messages.slice();
+		messages[messageIndex] = { ...message, content } as Message;
+	}
+	return messages ? { ...context, messages } : context;
 }

@@ -11,7 +11,15 @@ import {
 	isBundledModelSlice,
 } from "./models";
 import { TimeBasedCostShape } from "./pricing";
-import { type Api, type Model, modelKind, type ModelSpec, type Provider } from "./types";
+import {
+	type Api,
+	INPUT_MODALITIES,
+	type InputModality,
+	type Model,
+	modelKind,
+	type ModelSpec,
+	type Provider,
+} from "./types";
 import { isRecord } from "./utils";
 
 /** Cache age after which a discovered roster is stale, unless a manager sets `cacheTtlMs`. */
@@ -57,13 +65,13 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	/** When true, a successful dynamic fetch is the complete provider catalog and prunes static-only models. */
 	dynamicModelsAuthoritative?: boolean;
 	/**
-	 * When true, a provider's dynamic rows are the deployment's whole truth
-	 * for input modality: a live text-only row strips the bundled reference's
-	 * image support instead of OR-merging it back. Declared by providers whose
-	 * capability flags are authoritative and whose endpoints reject
-	 * unsupported content (`github-copilot`, `deepinfra`, `coralbricks`).
+	 * Live input capability authority over bundled references:
+	 * - `true`: live rows replace all non-text modalities (e.g. discovery reporting full `input_modalities`).
+	 * - `InputModality[]`: same-endpoint merges replace only the listed modalities while preserving unlisted
+	 *   bundled modalities (e.g. `["image"]` for vision-only flags so bundled `audio`/`video` stay intact).
+	 * Declared by providers whose flags are authoritative and whose endpoints reject unsupported content.
 	 */
-	dynamicInputAuthoritative?: boolean;
+	dynamicInputAuthoritative?: boolean | readonly InputModality[];
 	/** When true, live reasoning capability replaces the fallback, including an explicit false. */
 	dynamicReasoningAuthoritative?: boolean;
 	/**
@@ -659,7 +667,7 @@ function mergeCatalogMetrics<TApi extends Api>(
  * merging additively. Set per provider by `ModelManagerOptions`.
  */
 interface DynamicMergeAuthority {
-	readonly input: boolean;
+	readonly input: boolean | readonly InputModality[];
 	readonly reasoning: boolean;
 	readonly cost: boolean;
 	/** Static display names by id that override dynamic rows (`keepStaticNames`). */
@@ -760,23 +768,28 @@ function mergeDynamicModel<TApi extends Api>(
 	// a GitHub Copilot business/enterprise host), the bundled reference's
 	// capabilities are pinned to another endpoint and no longer apply.
 	// `authority.input` carries the descriptor's declaration that a
-	// provider's discovery rows are the deployment's whole truth for input
-	// modality (Copilot's pre-applied `supports.vision` fallback, DeepInfra's
-	// `vision`/`vlm` tags, CoralBricks' authoritative `supports_image_input`
-	// flag): without it, a live row that dropped image support would keep the
-	// bundled reference's image support and the agent would go on sending
-	// images to a now text-only route.
+	// provider's discovery rows are authoritative for all or selected input
+	// modalities (Copilot's `supports.vision`, DeepInfra's `vision`/`vlm`
+	// tags, CoralBricks' `supports_image_input` for `["image"]`): without it,
+	// a live row that dropped image support would keep the bundled
+	// reference's image support, while scoping to `["image"]` preserves
+	// bundled `audio`/`video` that those flags do not report.
 	const endpointChanged = existingModel.baseUrl !== dynamicModel.baseUrl;
-	const dynamicInputAuthoritative = endpointChanged || authority.input;
-	const supportsImage = dynamicInputAuthoritative
-		? dynamicModel.input.includes("image")
-		: existingModel.input.includes("image") || dynamicModel.input.includes("image");
-	const supportsAudio = dynamicInputAuthoritative
-		? dynamicModel.input.includes("audio")
-		: existingModel.input.includes("audio") || dynamicModel.input.includes("audio");
-	const mergedInput: ("text" | "image" | "audio")[] = ["text"];
-	if (supportsImage) mergedInput.push("image");
-	if (supportsAudio) mergedInput.push("audio");
+	const authoritativeModalities =
+		!endpointChanged && Array.isArray(authority.input) ? new Set<InputModality>(authority.input) : undefined;
+	const mergedInput: InputModality[] = [];
+	for (const modality of INPUT_MODALITIES) {
+		const isAuthoritative =
+			endpointChanged || authority.input === true || authoritativeModalities?.has(modality) === true;
+		if (
+			modality === "text" ||
+			(isAuthoritative
+				? dynamicModel.input.includes(modality)
+				: existingModel.input.includes(modality) || dynamicModel.input.includes(modality))
+		) {
+			mergedInput.push(modality);
+		}
+	}
 	// Providers with authoritative reasoning metadata must not regain a
 	// stale bundled dial after explicitly reporting no reasoning. Others
 	// retain the additive fallback for discovery that omits capabilities.
@@ -940,7 +953,7 @@ const ModelSpecShape = type({
 	// Providers such as Azure resolve the deployment endpoint at request time.
 	baseUrl: "string",
 	"reasoning?": "boolean | undefined",
-	input: "('text' | 'image' | 'audio')[] > 0",
+	input: "('text' | 'image' | 'audio' | 'video')[] > 0",
 	cost: FiniteTokenCost.and({
 		"timeBased?": TimeBasedCostShape.or("undefined"),
 		"longContext?": FiniteTokenCost.and({ inputThreshold: "number > 0" }).or("undefined"),

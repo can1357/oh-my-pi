@@ -1,4 +1,8 @@
-import { blobExtensionForImageMimeType, normalizeBlobExtension } from "../utils/image-format";
+import {
+	blobExtensionForImageMimeType,
+	blobExtensionForMediaMimeType,
+	normalizeBlobExtension,
+} from "../utils/image-format";
 import * as fs from "node:fs";
 import * as fsp from "node:fs/promises";
 import * as path from "node:path";
@@ -345,6 +349,11 @@ export function isAudioDataUrl(data: string): boolean {
 	return data.startsWith("data:audio/") && data.includes(";base64,");
 }
 
+/** Identify provider transport video data URLs so persistence can externalize and restore them losslessly. */
+export function isVideoDataUrl(data: string): boolean {
+	return data.startsWith("data:video/") && data.includes(";base64,");
+}
+
 /**
  * Externalize a provider image data URL to the blob store, returning a blob reference.
  * The full data URL string is preserved so transport-native history can be reconstructed on resume.
@@ -361,7 +370,10 @@ export function externalizeImageDataUrlSync(blobStore: BlobStore, dataUrl: strin
 export function externalizeImageDataSync(blobStore: BlobStore, base64Data: string, mimeType?: string): string {
 	if (isBlobRef(base64Data)) return base64Data;
 	return blobStore.putSync(Buffer.from(base64Data, "base64"), {
-		extension: blobExtensionForImageMimeType(mimeType) ?? blobExtensionForAudioMimeType(mimeType),
+		extension:
+			blobExtensionForMediaMimeType(mimeType) ??
+			blobExtensionForImageMimeType(mimeType) ??
+			blobExtensionForAudioMimeType(mimeType),
 	}).ref;
 }
 

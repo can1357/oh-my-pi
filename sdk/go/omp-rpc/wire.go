@@ -212,12 +212,14 @@ func (v *ImageContentDetail) UnmarshalJSON(data []byte) error {
 // Inline audio attachment carried in user or tool-result messages.
 type AudioContent struct {
 	// Base64-encoded audio bytes.
-	Data            string   `json:"data"`
-	MimeType        string   `json:"mimeType"`
-	Format          *string  `json:"format,omitempty"`
-	SampleRate      *float64 `json:"sampleRate,omitempty"`
-	DurationSeconds *float64 `json:"durationSeconds,omitempty"`
-	SourcePath      *string  `json:"sourcePath,omitempty"`
+	Data            string                     `json:"data"`
+	MimeType        string                     `json:"mimeType"`
+	Format          *string                    `json:"format,omitempty"`
+	SampleRate      *float64                   `json:"sampleRate,omitempty"`
+	DurationSeconds *float64                   `json:"durationSeconds,omitempty"`
+	SourcePath      *string                    `json:"sourcePath,omitempty"`
+	URL             *string                    `json:"url,omitempty"`
+	ProviderFile    map[string]json.RawMessage `json:"providerFile,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
 	Extra map[string]json.RawMessage `json:"-"`
@@ -237,6 +239,8 @@ func (v *AudioContent) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("sampleRate", &out.SampleRate)
 	d.optional("durationSeconds", &out.DurationSeconds)
 	d.optional("sourcePath", &out.SourcePath)
+	d.optional("url", &out.URL)
+	d.optional("providerFile", &out.ProviderFile)
 	out.Extra = d.rest()
 	if d.err != nil {
 		return d.err
@@ -248,6 +252,59 @@ func (v *AudioContent) decodeFrom(raw map[string]json.RawMessage) error {
 func (v AudioContent) MarshalJSON() ([]byte, error) {
 	type plain AudioContent
 	return encodeObject(plain(v), `"type":"audio"`, v.Extra)
+}
+
+// Inline, remote-URL, or provider-uploaded video input block.
+type VideoDataContent struct {
+	// Base64-encoded video bytes, or empty when supplied via remote URL or `providerFile`.
+	Data            string                     `json:"data"`
+	MimeType        string                     `json:"mimeType"`
+	DurationSeconds *float64                   `json:"durationSeconds,omitempty"`
+	Width           *float64                   `json:"width,omitempty"`
+	Height          *float64                   `json:"height,omitempty"`
+	Fps             *float64                   `json:"fps,omitempty"`
+	HasAudio        *bool                      `json:"hasAudio,omitempty"`
+	StartOffsetSec  *float64                   `json:"startOffsetSec,omitempty"`
+	EndOffsetSec    *float64                   `json:"endOffsetSec,omitempty"`
+	SourcePath      *string                    `json:"sourcePath,omitempty"`
+	URL             *string                    `json:"url,omitempty"`
+	ProviderFile    map[string]json.RawMessage `json:"providerFile,omitempty"`
+	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
+	// Encoding writes them back, over a declared field with the same key.
+	Extra map[string]json.RawMessage `json:"-"`
+}
+
+func (v *VideoDataContent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "VideoDataContent", v.decodeFrom)
+}
+
+func (v *VideoDataContent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out VideoDataContent
+	d := fieldDecoder{raw: raw, owner: "VideoDataContent", open: true}
+	d.constant("type", "video_data")
+	d.required("data", &out.Data)
+	d.required("mimeType", &out.MimeType)
+	d.optional("durationSeconds", &out.DurationSeconds)
+	d.optional("width", &out.Width)
+	d.optional("height", &out.Height)
+	d.optional("fps", &out.Fps)
+	d.optional("hasAudio", &out.HasAudio)
+	d.optional("startOffsetSec", &out.StartOffsetSec)
+	d.optional("endOffsetSec", &out.EndOffsetSec)
+	d.optional("sourcePath", &out.SourcePath)
+	d.optional("url", &out.URL)
+	d.optional("providerFile", &out.ProviderFile)
+	out.Extra = d.rest()
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v VideoDataContent) MarshalJSON() ([]byte, error) {
+	type plain VideoDataContent
+	return encodeObject(plain(v), `"type":"video_data"`, v.Extra)
 }
 
 type ToolCall struct {
@@ -364,9 +421,10 @@ type UserContentVariant interface {
 	isUserContent()
 }
 
-func (TextContent) isUserContent()  {}
-func (ImageContent) isUserContent() {}
-func (AudioContent) isUserContent() {}
+func (TextContent) isUserContent()      {}
+func (ImageContent) isUserContent()     {}
+func (AudioContent) isUserContent()     {}
+func (VideoDataContent) isUserContent() {}
 
 func (v UserContent) MarshalJSON() ([]byte, error) {
 	return encodeVariant("UserContent", v.Value)
@@ -389,6 +447,8 @@ func (v *UserContent) decodeFrom(raw map[string]json.RawMessage) error {
 		value, err = decodeVariant[ImageContent](raw)
 	case "audio":
 		value, err = decodeVariant[AudioContent](raw)
+	case "video_data":
+		value, err = decodeVariant[VideoDataContent](raw)
 	default:
 		return unknownValue("UserContent.type", tag)
 	}
@@ -3611,6 +3671,8 @@ type BtwHistoryTurn struct {
 	UpdatedAt int64     `json:"updatedAt"`
 	// Images attached to the question.
 	Images []ImageContent `json:"images,omitempty"`
+	// Audio clips attached to the question.
+	Audios []AudioContent `json:"audios,omitempty"`
 	Error  *string        `json:"error,omitempty"`
 }
 
@@ -3627,6 +3689,7 @@ func (v *BtwHistoryTurn) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("createdAt", &out.CreatedAt)
 	d.required("updatedAt", &out.UpdatedAt)
 	d.optional("images", &out.Images)
+	d.optional("audios", &out.Audios)
 	d.optional("error", &out.Error)
 	if d.err != nil {
 		return d.err
@@ -3645,7 +3708,9 @@ type BtwHistoryRecord struct {
 	ID        string    `json:"id"`
 	LeafID    *string   `json:"leafId"`
 	// Images attached to the question.
-	Images    []ImageContent   `json:"images,omitempty"`
+	Images []ImageContent `json:"images,omitempty"`
+	// Audio clips attached to the question.
+	Audios    []AudioContent   `json:"audios,omitempty"`
 	Error     *string          `json:"error,omitempty"`
 	FollowUps []BtwHistoryTurn `json:"followUps,omitempty"`
 }
@@ -3665,6 +3730,7 @@ func (v *BtwHistoryRecord) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("id", &out.ID)
 	d.nullable("leafId", &out.LeafID)
 	d.optional("images", &out.Images)
+	d.optional("audios", &out.Audios)
 	d.optional("error", &out.Error)
 	d.optional("followUps", &out.FollowUps)
 	if d.err != nil {

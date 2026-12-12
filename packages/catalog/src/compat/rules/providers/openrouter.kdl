@@ -10,6 +10,12 @@ provider "openrouter" {
 	on-api "openrouter" "openai-completions" {
 		sampling-parameters "temperature" "top_p" "top_k"
 	}
+	on-api "openrouter" "openai-responses" {
+		openai-audio-input-format "input-audio"
+		openai-audio-formats "wav" "mp3"
+		supports-responses-audio-input #true
+		supports-responses-video-input #true
+	}
 	// A keyed `/models` call is filtered by workspace guardrails (model and
 	// provider allow-lists); an anonymous call returns the public roster. A
 	// successful fetch therefore replaces bundled chat rows.

@@ -18,6 +18,7 @@ import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { AudioContent } from "@oh-my-pi/pi-ai";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import { Composer, ComposerChips, type DraftImage } from "../../../src/ui/composer";
+import { restoreDetachedDraft } from "../../../src/slash-commands/helpers/draft";
 
 const PNG_1PX = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAAAAAA6fptVAAAACklEQVR4nGNgAAAAAgABSK+kcQAAAABJRU5ErkJggg==";
 const KITTY_PLACEHOLDER = "\u{10EEEE}";
@@ -197,6 +198,33 @@ describe("submitting audio chips", () => {
 			expect(sent?.audios).toEqual([kept]);
 			expect(sent?.links).toEqual(["/tmp/kept.mp3"]);
 			expect(sent?.richText[0]).toMatchObject({ type: "audio", n: 1, link: "/tmp/kept.mp3" });
+			dispose();
+		}));
+
+	test("restoreDetachedDraft merges pending and restored audios with shifted atom slots", () =>
+		createRoot(dispose => {
+			const composer = new Composer();
+			const current = clip(Buffer.from("current").toString("base64"));
+			const restoredAudio = clip(Buffer.from("restored").toString("base64"));
+			composer.attachAudio(current, { link: "/tmp/current.mp3" });
+			composer.insertText("later");
+
+			restoreDetachedDraft(
+				composer,
+				[{ type: "audio", n: 1 }, " first"],
+				[],
+				undefined,
+				[restoredAudio],
+				["/tmp/restored.mp3"],
+			);
+
+			const sent = sentAudios(composer);
+			expect(sent?.audios).toEqual([current, restoredAudio]);
+			expect(sent?.links).toEqual(["/tmp/current.mp3", "/tmp/restored.mp3"]);
+			expect(sent?.richText.filter(part => typeof part !== "string" && part.type === "audio")).toMatchObject([
+				{ type: "audio", n: 2, link: "/tmp/restored.mp3" },
+				{ type: "audio", n: 1, link: "/tmp/current.mp3" },
+			]);
 			dispose();
 		}));
 });

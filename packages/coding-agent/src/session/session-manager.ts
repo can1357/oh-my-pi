@@ -46,6 +46,7 @@ import type { CompactionMethod } from "./compaction";
 import {
 	type BashExecutionMessage,
 	type CustomMessage,
+	type CustomMessageContent,
 	type FileMentionMessage,
 	type HookMessage,
 	normalizeCustomMessagePayload,
@@ -4839,7 +4840,7 @@ export class SessionManager {
 	 */
 	appendCustomMessageEntry<T = unknown>(
 		customType: string | undefined,
-		content: string | (TextContent | ImageContent)[] | undefined,
+		content: CustomMessageContent | undefined,
 		display: boolean | undefined,
 		details?: T,
 		attribution: MessageAttribution | undefined = "agent",

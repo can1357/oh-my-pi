@@ -3,7 +3,7 @@ import type {
 	AudioContent,
 	ImageContent,
 	MessageAttribution,
-	TextContent,
+	UserContentBlock,
 	VideoReferenceContent,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -59,7 +59,7 @@ export const LIVE_DELEGATION_MESSAGE_TYPE = "live-delegation";
 export const LIVE_ENDED_MESSAGE_TYPE = "live-ended";
 
 /** Content shape accepted for extension-injected messages. */
-export type CustomMessageContent = string | (TextContent | ImageContent)[];
+export type CustomMessageContent = string | UserContentBlock[];
 
 /** Custom-message fields an extension may set; `role` and `timestamp` are the session's. */
 type CustomMessagePayloadField =

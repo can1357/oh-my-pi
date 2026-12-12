@@ -110,14 +110,38 @@ export function inlineImageTerm(facts?: Readonly<Record<string, unknown>>): () =
 	return () => ({ ...facts, max: inlineImageMax() });
 }
 
-function inlineMediaMax(): TspImageProps["max"] {
+export const AUDIO_MEDIA_MAX_ROWS = 4;
+export const USER_VIDEO_MAX_ROWS = 14;
+
+function inlineMediaMax(): { h: `${number}lines` } | undefined {
 	const { maxRows: rows } = inlineImageBounds();
 	return rows === undefined ? undefined : { h: `${rows}lines` };
 }
 
+export function inlineMediaMaxFor(kind?: "video" | "audio"): TspImageProps["max"] {
+	const base = inlineMediaMax();
+	if (kind === "audio") {
+		const cap = base?.h
+			? Math.min(Number.parseInt(base.h, 10) || AUDIO_MEDIA_MAX_ROWS, AUDIO_MEDIA_MAX_ROWS)
+			: AUDIO_MEDIA_MAX_ROWS;
+		return { h: `${cap}lines` };
+	}
+	if (kind === "video") {
+		const cap = base?.h
+			? Math.min(Number.parseInt(base.h, 10) || USER_VIDEO_MAX_ROWS, USER_VIDEO_MAX_ROWS)
+			: USER_VIDEO_MAX_ROWS;
+		return { h: `${cap}lines` };
+	}
+	return base;
+}
+
 /** A file preview, for callers whose native host supports `media`. */
-export function InlineMedia(props: { readonly path: Reactive<string>; readonly nodeKey: string }): JSXNode {
-	return <media key={props.nodeKey} path={props.path} max={inlineMediaMax} />;
+export function InlineMedia(props: {
+	readonly path: Reactive<string>;
+	readonly nodeKey: string;
+	readonly max?: Reactive<TspImageProps["max"]>;
+}): JSXNode {
+	return <media key={props.nodeKey} path={props.path} max={props.max ?? inlineMediaMax} />;
 }
 
 /** An `image` node for a base64 payload. */

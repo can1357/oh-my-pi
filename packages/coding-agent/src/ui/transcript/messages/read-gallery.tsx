@@ -19,7 +19,9 @@ import { readMediaPath } from "../../../session/transcript/tool-execution";
 import { type ImageHeaderDimensions, readImageHeaderDimensions } from "../../../utils/image-resize";
 import { shortenPath } from "../../../utils/render-utils";
 import type { ToolResultMedia } from "./assistant-message";
-import { imageBlob, InlineMedia, openableImage } from "./image";
+import { ternMediaKind } from "../../../tools/tern-media";
+import { mediaFileTargetFromContent } from "../image-links";
+import { imageBlob, InlineMedia, inlineMediaMaxFor, openableImage } from "./image";
 
 /** An image a read returned, keyed in the turn; `path` is the file read, if one stands behind it. */
 interface Picture {
@@ -143,12 +145,55 @@ function peek(look: Look, file: string | undefined): TspPropNode {
 
 /** Where a read's result keeps the card {@link readPeek} made of it (`null`: none). */
 const PEEK = Symbol("readPeek");
+const MEDIA_PEEK = Symbol("mediaPeek");
 
 /** A `read` call's result: its blocks and details, and its card once {@link readPeek} made it. */
 interface ReadOutcome {
 	readonly content: readonly unknown[];
 	readonly details?: unknown;
 	[PEEK]?: TspPropNode | null;
+	[MEDIA_PEEK]?: TspPropNode | null;
+}
+
+export interface OutcomeMedia {
+	readonly kind: "video" | "audio";
+	readonly path: string;
+}
+
+function resolveOutcomeMedia(result: ReadOutcome): OutcomeMedia | undefined {
+	const fallbackSource = readMediaPath(result.details);
+	for (const block of result.content) {
+		if (!isRecord(block) || (block.type !== "video_data" && block.type !== "audio")) continue;
+		const filePath = mediaFileTargetFromContent(
+			block as { type: string; data?: string; mimeType?: string; sourcePath?: string },
+			fallbackSource,
+		);
+		if (!filePath) continue;
+		return { kind: block.type === "video_data" ? "video" : "audio", path: filePath };
+	}
+	if (fallbackSource) {
+		const kind = ternMediaKind(fallbackSource);
+		if (kind === "video" || kind === "audio") return { kind, path: fallbackSource };
+	}
+	return undefined;
+}
+
+/** Hover card previewing a read result's native video or audio payload via Tern `<media>`. */
+export function mediaPeek(result: ReadOutcome): TspPropNode | undefined {
+	if (result[MEDIA_PEEK] === undefined) {
+		const resolved = resolveOutcomeMedia(result);
+		result[MEDIA_PEEK] = resolved
+			? {
+					k: "col",
+					p: { role: "omp.reads.peek", gap: "xs" },
+					c: [
+						{ k: "media", p: { path: resolved.path, max: inlineMediaMaxFor(resolved.kind) } },
+						{ k: "text", p: { text: shortenPath(resolved.path), truncate: "middle" } },
+					],
+				}
+			: null;
+	}
+	return result[MEDIA_PEEK] ?? undefined;
 }
 
 /**
@@ -161,7 +206,7 @@ export function readPeek(result: ReadOutcome): TspPropNode | undefined {
 		const image = result.content.find(isPicture) ?? (file ? fileImage(file) : undefined);
 		result[PEEK] = image ? peek(lookOf(image, file), file) : null;
 	}
-	return result[PEEK] ?? undefined;
+	return result[PEEK] ?? (nativeSupports("media") ? mediaPeek(result) : undefined);
 }
 
 /** Whether result block `block` is an image that kept its pixels. */
@@ -176,8 +221,31 @@ function isPicture(block: unknown): block is ImageContent {
 	);
 }
 
-/** A file read for its look rather than its pixels (a PDF, a model): a chip that opens it, else its preview. */
+/** A file read for its look rather than its pixels (a PDF, audio, video, a model): a chip that opens it, else its preview. */
 function FileShown(key: string, file: string): JSXNode {
-	if (!nativeSupports("attachment")) return <InlineMedia nodeKey={key} path={file} />;
-	return <attachment key={key} name={path.basename(file)} path={file} size={Bun.file(file).size || undefined} />;
+	const kind = ternMediaKind(file);
+	const isMediaKind = kind === "audio" || kind === "video";
+	const max =
+		kind === "audio" ? () => inlineMediaMaxFor("audio") : isMediaKind ? () => inlineMediaMaxFor("video") : undefined;
+	if (!nativeSupports("attachment")) return <InlineMedia nodeKey={key} path={file} max={max} />;
+	const hovercard: TspPropNode | undefined =
+		isMediaKind && nativeSupports("media")
+			? {
+					k: "col",
+					p: { role: "omp.reads.peek", gap: "xs" },
+					c: [
+						{ k: "media", p: { path: file, max: inlineMediaMaxFor(kind) } },
+						{ k: "text", p: { text: shortenPath(file), truncate: "middle" } },
+					],
+				}
+			: undefined;
+	return (
+		<attachment
+			key={key}
+			name={path.basename(file)}
+			path={file}
+			size={Bun.file(file).size || undefined}
+			hovercard={hovercard}
+		/>
+	);
 }

@@ -3,14 +3,7 @@ import type {
 	BranchSummaryEntry as CoreBranchSummaryEntry,
 	CompactionEntry as CoreCompactionEntry,
 } from "@oh-my-pi/pi-agent-core/compaction/entries";
-import type {
-	ImageContent,
-	MessageAttribution,
-	ServiceTierByFamily,
-	StopReason,
-	TextContent,
-	Usage,
-} from "@oh-my-pi/pi-ai";
+import type { MessageAttribution, ServiceTierByFamily, StopReason, Usage, UserContentBlock } from "@oh-my-pi/pi-ai";
 import type { CacheRetentionSettingValue } from "../config/cache-retention";
 import type { AiuTotals } from "./aiu-billing";
 import type { StructuredSubagentSchemaMode } from "../task/task-details";
@@ -545,7 +538,7 @@ export interface ModeChangeEntry extends SessionEntryBase {
 export interface CustomMessageEntry<T = unknown> extends SessionEntryBase {
 	type: "custom_message";
 	customType: string;
-	content: string | (TextContent | ImageContent)[];
+	content: string | UserContentBlock[];
 	details?: T;
 	display: boolean;
 	/** Who initiated this message for billing/attribution semantics. */

@@ -466,7 +466,7 @@ function mapToolResultBlock(block: UserContentBlock, transform: (text: string) =
 		const text = transform(block.text);
 		return text === block.text ? block : { ...block, text };
 	}
-	if (block.type === "image") {
+	if (block.type === "image" || block.type === "audio" || block.type === "video_data") {
 		const { providerFile } = block;
 		const url = typeof block.url === "string" ? transform(block.url) : block.url;
 		let mappedFile = providerFile;
@@ -474,6 +474,13 @@ function mapToolResultBlock(block: UserContentBlock, transform: (text: string) =
 			const id = typeof providerFile.id === "string" ? transform(providerFile.id) : providerFile.id;
 			const uri = typeof providerFile.uri === "string" ? transform(providerFile.uri) : providerFile.uri;
 			if (id !== providerFile.id || uri !== providerFile.uri) mappedFile = { ...providerFile, id, uri };
+		}
+		if (block.type === "video_data" && block.preview) {
+			const preview = mapToolResultBlock(block.preview, transform);
+			const nextPreview = preview.type === "image" ? preview : block.preview;
+			return url === block.url && mappedFile === providerFile && nextPreview === block.preview
+				? block
+				: { ...block, url, providerFile: mappedFile, preview: nextPreview };
 		}
 		return url === block.url && mappedFile === providerFile ? block : { ...block, url, providerFile: mappedFile };
 	}
@@ -508,7 +515,7 @@ function mapToolResultDetails(value: unknown, transform: (text: string) => strin
 		const mappedKey = transform(key);
 		const child = value[key];
 		const binaryField =
-			(key === "data" && (value.type === "image" || value.type === "audio")) ||
+			(key === "data" && (value.type === "image" || value.type === "audio" || value.type === "video_data")) ||
 			(key === "blob" && typeof value.mimeType === "string");
 		const next = binaryField ? child : mapToolResultDetails(child, transform);
 		if (mappedKey === key && next === child) continue;

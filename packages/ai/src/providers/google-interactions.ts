@@ -7,6 +7,7 @@
  * in the position Gemini produced them, ahead of the call or output they sign.
  */
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
+import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import {
 	fetchWithRetry,
@@ -22,7 +23,7 @@ import { requestGoogleAiUltraReconsent } from "../registry/oauth/google-ai-ultra
 import type {
 	AssistantMessage,
 	Context,
-	ImageContent,
+	MediaContent,
 	Model,
 	StreamFunction,
 	StreamOptions,
@@ -32,6 +33,7 @@ import type {
 	UserContentBlock,
 } from "../types";
 import { normalizeSystemPrompts, normalizeToolCallId } from "../utils";
+import { isUnresolvedBlobRef, unresolvedBlobPlaceholder } from "../utils/blob-ref";
 import { clearStreamingPartialJson, kStreamingPartialJson } from "../utils/block-symbols";
 import { transportExhaustedMessages, withReplaySafeStreamRetry } from "../utils/empty-completion-retry";
 import { AssistantMessageEventStream } from "../utils/event-stream";
@@ -45,6 +47,7 @@ import { normalizeSchemaForGoogle, toolWireSchema } from "../utils/schema";
 import { parseToolCallArguments } from "../utils/tool-call-arguments";
 import { applyFinalizeResult } from "./assistant-stream";
 import {
+	formatGoogleOffsetSeconds,
 	type GoogleSharedStreamOptions,
 	isValidThoughtSignature,
 	mapGoogleUsage,
@@ -54,8 +57,17 @@ import {
 	startTextOrThinkingBlock,
 } from "./google-shared";
 import { transformMessages } from "./transform-messages";
-import { flattenFallbackMediaBlocks, NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
-
+import {
+	type MediaSupport,
+	mediaOmissionPlaceholders,
+	NON_AUDIO_PLACEHOLDER,
+	NON_VIDEO_PLACEHOLDER,
+	NON_VISION_IMAGE_PLACEHOLDER,
+	partitionMediaContent,
+	sendsAudioInputOnWire,
+	sendsImageInputOnWire,
+	sendsVideoInputOnWire,
+} from "./vision-guard";
 /** Default base URL; the model row's `baseUrl` (which includes the API version) wins. */
 export const GOOGLE_INTERACTIONS_BASE_URL = "https://generativelanguage.googleapis.com/v1beta";
 /**
@@ -77,9 +89,21 @@ export interface GoogleInteractionsOptions extends StreamOptions {
 // ---------------------------------------------------------------------------
 
 type InteractionText = { type: "text"; text: string };
-type InteractionImage = { type: "image"; mime_type: string; data: string };
-type InteractionContent = InteractionText | InteractionImage;
-
+type InteractionImage = { type: "image"; mime_type: string; data?: string; uri?: string };
+type InteractionAudio = { type: "audio"; mime_type: string; data?: string; uri?: string };
+type InteractionVideo = {
+	type: "video";
+	mime_type: string;
+	data?: string;
+	uri?: string;
+	processing?: {
+		type: "static";
+		start_offset?: string;
+		end_offset?: string;
+		fps?: number;
+	};
+};
+type InteractionContent = InteractionText | InteractionImage | InteractionAudio | InteractionVideo;
 export type InteractionStep =
 	| { type: "user_input"; content: InteractionContent[] }
 	| { type: "thought"; signature: string; summary?: InteractionText[] }
@@ -169,40 +193,123 @@ interface InteractionEvent {
 // Request
 // ---------------------------------------------------------------------------
 
-function userContent(content: string | readonly UserContentBlock[], supportsImages: boolean): InteractionContent[] {
+function convertInteractionMediaPart(item: MediaContent): InteractionContent {
+	if (
+		isUnresolvedBlobRef(item.data) &&
+		!item.url &&
+		!(item.providerFile?.provider === "google" && item.providerFile.uri)
+	) {
+		return { type: "text", text: unresolvedBlobPlaceholder(item.type) };
+	}
+	const source =
+		item.providerFile?.provider === "google" && item.providerFile.uri
+			? { uri: item.providerFile.uri }
+			: item.url
+				? { uri: item.url }
+				: { data: item.data };
+	if (item.type !== "video_data") {
+		return { type: item.type, mime_type: item.mimeType, ...source };
+	}
+	const hasProcessing = item.startOffsetSec !== undefined || item.endOffsetSec !== undefined || item.fps !== undefined;
+	if (!hasProcessing) {
+		return { type: "video", mime_type: item.mimeType, ...source };
+	}
+	return {
+		type: "video",
+		mime_type: item.mimeType,
+		...source,
+		processing: {
+			type: "static",
+			...(item.startOffsetSec !== undefined ? { start_offset: formatGoogleOffsetSeconds(item.startOffsetSec) } : {}),
+			...(item.endOffsetSec !== undefined ? { end_offset: formatGoogleOffsetSeconds(item.endOffsetSec) } : {}),
+			...(item.fps !== undefined ? { fps: item.fps } : {}),
+		},
+	};
+}
+
+function userContent(content: string | readonly UserContentBlock[], support: MediaSupport): InteractionContent[] {
 	if (typeof content === "string") {
 		const text = content.toWellFormed();
 		return text.trim() ? [{ type: "text", text }] : [];
 	}
 	const parts: InteractionContent[] = [];
 	let omittedImages = false;
-	for (const item of flattenFallbackMediaBlocks(content)) {
-		if (item.type === "text") {
-			const text = item.text.toWellFormed();
-			if (text.trim()) parts.push({ type: "text", text });
-		} else if (supportsImages) {
-			parts.push({ type: "image", mime_type: item.mimeType, data: item.data });
-		} else {
-			omittedImages = true;
+	let omittedAudio = false;
+	let omittedVideo = false;
+	for (const item of content) {
+		switch (item.type) {
+			case "text": {
+				const text = item.text.toWellFormed();
+				if (text.trim()) parts.push({ type: "text", text });
+				break;
+			}
+			case "image":
+				if (support.image) parts.push(convertInteractionMediaPart(item));
+				else omittedImages = true;
+				break;
+			case "audio":
+				if (support.audio) parts.push(convertInteractionMediaPart(item));
+				else omittedAudio = true;
+				break;
+			case "video_data":
+				if (support.video) parts.push(convertInteractionMediaPart(item));
+				else if (item.preview) {
+					if (support.image) parts.push(convertInteractionMediaPart(item.preview));
+					else omittedImages = true;
+				} else {
+					omittedVideo = true;
+				}
+				break;
+			case "video":
+				if (item.preview) {
+					if (support.image) parts.push(convertInteractionMediaPart(item.preview));
+					else omittedImages = true;
+				} else {
+					omittedVideo = true;
+				}
+				break;
 		}
 	}
 	if (omittedImages) parts.push({ type: "text", text: NON_VISION_IMAGE_PLACEHOLDER });
+	if (omittedAudio) parts.push({ type: "text", text: NON_AUDIO_PLACEHOLDER });
+	if (omittedVideo) parts.push({ type: "text", text: NON_VIDEO_PLACEHOLDER });
 	return parts;
 }
 
-function toolResultValue(content: readonly UserContentBlock[], supportsImages: boolean): string | InteractionContent[] {
-	const flattened = flattenFallbackMediaBlocks(content);
-	const text = flattened
-		.filter((item): item is TextContent => item.type === "text")
+function toolResultValue(
+	content: readonly UserContentBlock[],
+	support: MediaSupport,
+	supportsFunctionResponseMedia: boolean,
+): { result: string | InteractionContent[]; followUpParts: InteractionContent[] } {
+	const { textBlocks, mediaBlocks, omittedImages, omittedAudio, omittedVideo } = partitionMediaContent(
+		content,
+		support,
+	);
+	const hasVideoProcessing = (item: MediaContent) =>
+		item.type === "video_data" &&
+		(item.startOffsetSec !== undefined || item.endOffsetSec !== undefined || item.fps !== undefined);
+	const nestedMedia = mediaBlocks.filter(
+		item => item.type === "image" || (supportsFunctionResponseMedia && !hasVideoProcessing(item)),
+	);
+	const followUpMedia = mediaBlocks.filter(
+		item => item.type !== "image" && (!supportsFunctionResponseMedia || hasVideoProcessing(item)),
+	);
+	const text = textBlocks
 		.map(item => item.text)
 		.join("\n")
 		.toWellFormed();
-	const images = flattened.filter((item): item is ImageContent => item.type === "image");
-	if (images.length === 0) return text;
-	if (!supportsImages) return text ? `${text}\n${NON_VISION_IMAGE_PLACEHOLDER}` : NON_VISION_IMAGE_PLACEHOLDER;
-	const parts: InteractionContent[] = text ? [{ type: "text", text }] : [];
-	for (const image of images) parts.push({ type: "image", mime_type: image.mimeType, data: image.data });
-	return parts;
+	const placeholders = mediaOmissionPlaceholders({ omittedImages, omittedAudio, omittedVideo });
+	const followUpParts = followUpMedia.map(convertInteractionMediaPart);
+	if (nestedMedia.length === 0) {
+		const fallback = followUpParts.length > 0 ? "(see attached media)" : "";
+		const summary = placeholders.length > 0 ? [text, ...placeholders].filter(Boolean).join("\n") : text;
+		return { result: summary || fallback, followUpParts };
+	}
+	const parts: InteractionContent[] = [];
+	if (text) parts.push({ type: "text", text });
+	for (const placeholder of placeholders) parts.push({ type: "text", text: placeholder });
+	for (const media of nestedMedia) parts.push(convertInteractionMediaPart(media));
+	return { result: parts, followUpParts };
 }
 
 /**
@@ -215,24 +322,42 @@ function toolResultValue(content: readonly UserContentBlock[], supportsImages: b
  * sentinel: Gemini rejects an unsigned call outright.
  */
 export function convertInteractionSteps(model: Model<"google-interactions">, context: Context): InteractionStep[] {
-	const supportsImages = model.input.includes("image");
+	const support: MediaSupport = {
+		image: sendsImageInputOnWire(model),
+		audio: sendsAudioInputOnWire(model),
+		video: sendsVideoInputOnWire(model),
+	};
+	const supportsFunctionResponseMedia = resolveCatalogPolicy(model).multimodalFunctionResponseMedia === true;
 	const steps: InteractionStep[] = [];
+	let pendingToolMedia: InteractionContent[] = [];
+	const flushPendingToolMedia = () => {
+		if (pendingToolMedia.length === 0) return;
+		steps.push({
+			type: "user_input",
+			content: [{ type: "text", text: "Tool result media:" }, ...pendingToolMedia],
+		});
+		pendingToolMedia = [];
+	};
 	for (const msg of transformMessages(context.messages, model, id => normalizeToolCallId(id))) {
 		if (msg.role === "user" || msg.role === "developer") {
-			const content = userContent(msg.content, supportsImages);
+			flushPendingToolMedia();
+			const content = userContent(msg.content, support);
 			if (content.length > 0) steps.push({ type: "user_input", content });
 			continue;
 		}
 		if (msg.role === "toolResult") {
+			const { result, followUpParts } = toolResultValue(msg.content, support, supportsFunctionResponseMedia);
 			steps.push({
 				type: "function_result",
 				call_id: msg.toolCallId,
 				name: msg.toolName,
-				result: toolResultValue(msg.content, supportsImages),
+				result,
 				is_error: msg.isError,
 			});
+			if (followUpParts.length > 0) pendingToolMedia.push(...followUpParts);
 			continue;
 		}
+		flushPendingToolMedia();
 		let signed = false;
 		for (const block of msg.content) {
 			if (block.type === "thinking") {
@@ -265,6 +390,7 @@ export function convertInteractionSteps(model: Model<"google-interactions">, con
 			}
 		}
 	}
+	flushPendingToolMedia();
 	return steps;
 }
 

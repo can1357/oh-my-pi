@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type AgentMessage, isSyntheticToolResultMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AudioContent, ImageContent, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai";
 import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { providerActiveNotice } from "@oh-my-pi/pi-catalog/compat/auth";
 import { batch, jsx } from "@oh-my-pi/pi-tui";
@@ -1582,21 +1582,31 @@ export class UiHelpers {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
+		options?: {
+			preserveDraft?: boolean;
+			richText?: readonly RichTextPart[];
+			audios?: AudioContent[];
+			audioLinks?: (string | undefined)[];
+		},
 	): void {
 		const queuedImages = images?.length ? images : undefined;
+		const queuedAudios = options?.audios?.length ? options.audios : undefined;
 		const richText = options?.richText;
 		this.ctx.compactionQueuedMessages.push({
 			text: richText === undefined ? text : richTextToPlainCopy(richText),
 			mode,
 			images: queuedImages,
+			...(queuedAudios ? { audios: queuedAudios } : {}),
+			...(options?.audioLinks?.length ? { audioLinks: options.audioLinks } : {}),
 			...(richText === undefined ? {} : { richText }),
 		});
 		this.ctx.composer.addToHistory(text, richText);
 		if (!options?.preserveDraft) this.ctx.composer.clearDraft({ recall: false });
 		this.ctx.updatePendingMessagesDisplay();
 		this.ctx.showStatus(
-			queuedImages ? "Queued message with image for after compaction" : "Queued message for after compaction",
+			queuedImages || queuedAudios
+				? "Queued message with attachment for after compaction"
+				: "Queued message for after compaction",
 		);
 	}
 
@@ -1617,7 +1627,15 @@ export class UiHelpers {
 		const text = message.richText ? richTextToLlmText(message.richText) : message.text;
 		const builtin = await executeBuiltinSlashCommand(text, {
 			ctx: this.ctx,
-			input: message.images || message.richText ? { images: message.images, richText: message.richText } : undefined,
+			input:
+				message.images || message.audios || message.richText
+					? {
+							images: message.images,
+							audios: message.audios,
+							audioLinks: message.audioLinks,
+							richText: message.richText,
+						}
+					: undefined,
 			draftDetached: true,
 		});
 		if (builtin === true) {
@@ -1628,6 +1646,7 @@ export class UiHelpers {
 			const forwarded = await this.ctx.session.prompt(builtin, {
 				streamingBehavior: message.mode,
 				images: message.images,
+				audios: message.audios,
 				richText: text.endsWith(builtin)
 					? stripDraftPrefix(message.richText, text.length - builtin.length)
 					: undefined,
@@ -1641,19 +1660,24 @@ export class UiHelpers {
 				propagateErrors: true,
 				queueOnly: true,
 				images: message.images,
+				audios: message.audios,
+				audioLinks: message.audioLinks,
 				richText: message.richText,
-				onPromptQueued: onQueued,
 			})
 		) {
 			return;
 		}
 		if (this.ctx.isKnownSlashCommand(text)) {
 			// No `streamingBehavior`: this prompt never queues (a busy session rejects it).
-			const forwarded = await this.ctx.session.prompt(text, { richText: message.richText, images: message.images });
+			const forwarded = await this.ctx.session.prompt(text, {
+				richText: message.richText,
+				images: message.images,
+				audios: message.audios,
+			});
 			this.#parkLoopOnLocalConsume(message.text, forwarded);
 			return;
 		}
-		const options = { onPromptQueued: onQueued, richText: message.richText };
+		const options = { onPromptQueued: onQueued, richText: message.richText, audios: message.audios };
 		await this.ctx.withLocalSubmission(
 			message.text,
 			() =>
@@ -1836,6 +1860,7 @@ export class UiHelpers {
 					first.images,
 					undefined,
 					first.richText,
+					first.audios,
 				);
 				if (built) {
 					this.ctx.session
@@ -1858,6 +1883,7 @@ export class UiHelpers {
 					.prompt(first.text, {
 						streamingBehavior: first.mode === "followUp" ? "followUp" : "steer",
 						images: first.images,
+						audios: first.audios,
 						richText: first.richText,
 						onPromptQueued: onFirstQueued,
 						onPromptAdmitted: onFirstAdmitted,

@@ -114,7 +114,7 @@ export interface SlashCommandRuntime {
 export interface TuiSlashCommandRuntime {
 	ctx: InteractiveModeContext;
 	/** Post-extension-hook attachments belonging to the submitted slash draft. */
-	input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks">;
+	input?: Pick<SubmittedUserInput, "richText" | "images" | "imageLinks" | "audios" | "audioLinks">;
 	/** An autocomplete action: no submitted draft, text or attachments to clear or restore. */
 	inline?: true;
 	/** The editor snapshot was cleared before asynchronous input hooks ran. */

@@ -459,7 +459,7 @@ export class ExtensionUiController {
 				this.ctx.eventController.resetTranscriptAnchors();
 				this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 				await this.#reloadTranscript();
-				this.ctx.composer.setDraft(result.selectedText, result.selectedImages);
+				this.ctx.composer.setDraft(result.selectedText, result.selectedImages, result.selectedAudios);
 				this.ctx.showStatus("Branched to new session", feedback.state);
 				return { cancelled: false };
 			},
@@ -470,7 +470,7 @@ export class ExtensionUiController {
 				if (result.cancelled) return { cancelled: true };
 				await this.#reloadTranscript();
 				if (result.editorText && !this.ctx.composer.text().trim()) {
-					this.ctx.composer.setDraft(result.editorText, result.editorImages);
+					this.ctx.composer.setDraft(result.editorText, result.editorImages, result.editorAudios);
 				}
 				this.ctx.showStatus("Navigated to selected point", feedback.state);
 				return { cancelled: false };

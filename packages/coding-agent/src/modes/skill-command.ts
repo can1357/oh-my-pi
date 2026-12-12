@@ -25,7 +25,7 @@ type SkillPromptMessage = Pick<
 	"customType" | "content" | "display" | "details" | "attribution"
 > & {
 	customType: typeof SKILL_PROMPT_MESSAGE_TYPE;
-	content: string | (TextContent | ImageContent)[];
+	content: string | (TextContent | ImageContent | AudioContent)[];
 	display: true;
 	details: SkillPromptDetails;
 	attribution: "user";
@@ -41,6 +41,8 @@ interface InvokeSkillCommandOptions {
 	queueOnly?: boolean;
 	images?: ImageContent[];
 	imageLinks?: (string | undefined)[];
+	audios?: AudioContent[];
+	audioLinks?: (string | undefined)[];
 	richText?: readonly RichTextPart[];
 	/**
 	 * Paint the built row before the awaited dispatch so a slow preflight (memory
@@ -64,31 +66,44 @@ export interface BuiltSkillCommandPrompt {
 }
 
 /** Keep attachment atoms in the draft even when images arrived through an out-of-band input. */
-export function createSkillPromptMessage(built: BuiltSkillPromptMessage, images?: ImageContent[]): SkillPromptMessage {
+export function createSkillPromptMessage(
+	built: BuiltSkillPromptMessage,
+	images?: ImageContent[],
+	audios?: AudioContent[],
+): SkillPromptMessage {
 	let details = built.details;
-	if (images?.length && details.richText) {
-		const slots = new Set<number>();
+	if ((images?.length || audios?.length) && details.richText) {
+		const imageSlots = new Set<number>();
+		const audioSlots = new Set<number>();
 		const collect = (parts: readonly RichTextPart[]): void => {
 			for (const part of parts) {
 				if (typeof part === "string") continue;
 				if (part.type === "paste") collect(flattenRichText(part.content));
-				else if (part.type === "image" || part.type === "video") slots.add(part.n);
+				else if (part.type === "image" || part.type === "video") imageSlots.add(part.n);
+				else if (part.type === "audio") audioSlots.add(part.n);
 			}
 		};
 		collect(details.richText);
 		let richText: RichTextPart[] | undefined;
-		for (let n = 1; n <= images.length; n++) {
-			if (slots.has(n)) continue;
+		for (let n = 1; n <= (images?.length ?? 0); n++) {
+			if (imageSlots.has(n)) continue;
 			richText ??= [...details.richText];
 			if (richText.length) richText.push(" ");
 			richText.push({ type: "image", n });
 		}
+		for (let n = 1; n <= (audios?.length ?? 0); n++) {
+			if (audioSlots.has(n)) continue;
+			richText ??= [...details.richText];
+			if (richText.length) richText.push(" ");
+			richText.push({ type: "audio", n });
+		}
 		if (richText) details = { ...details, richText };
 	}
-	const content: SkillPromptMessage["content"] = images?.length
+	const media = [...(images ?? []), ...(audios ?? [])];
+	const content: SkillPromptMessage["content"] = media.length
 		? built.message
-			? [{ type: "text", text: built.message }, ...images]
-			: images
+			? [{ type: "text", text: built.message }, ...media]
+			: media
 		: built.message;
 	return { customType: SKILL_PROMPT_MESSAGE_TYPE, content, display: true, details, attribution: "user" };
 }
@@ -112,6 +127,7 @@ export async function buildSkillCommandPrompt(
 	images?: ImageContent[],
 	context?: string,
 	richText?: readonly RichTextPart[],
+	audios?: AudioContent[],
 ): Promise<BuiltSkillCommandPrompt | undefined> {
 	const parsed = parseSkillInvocation(text, richText ?? [text]);
 	if (!parsed) return undefined;
@@ -129,7 +145,7 @@ export async function buildSkillCommandPrompt(
 			}
 		: parsed;
 	const built = await ctx.session.buildUserSkillPrompt(skill, input);
-	const message = createSkillPromptMessage(built, images);
+	const message = createSkillPromptMessage(built, images, audios);
 	return {
 		message,
 		options: {
@@ -163,6 +179,8 @@ export async function submitCliPrompt(
 		options.streamingBehavior ?? "steer",
 		options.images,
 		text.slice(0, commandStart),
+		undefined,
+		options.audios,
 	);
 	if (built) await ctx.session.promptCustomMessage(built.message, built.options);
 	else await ctx.session.prompt(text, promptOptions);
@@ -185,6 +203,7 @@ export async function invokeSkillCommandFromText(
 			options?.images,
 			undefined,
 			options?.richText,
+			options?.audios,
 		);
 		if (!built) {
 			restoreUndeliveredList(ctx, text, options);
@@ -231,6 +250,7 @@ function restoreUndeliveredList(
 		text: options.richText ? richTextToPlainCopy(options.richText) : text,
 		...(options.richText && { richText: options.richText }),
 		...(options.images?.length && { images: options.images }),
+		...(options.audios?.length && { audios: options.audios }),
 		followUps: options.followUps,
 	});
 }

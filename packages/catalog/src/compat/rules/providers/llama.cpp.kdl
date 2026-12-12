@@ -12,6 +12,9 @@ provider "llama.cpp" {
 	supports-reasoning-effort #false
 	// Replaces the string-only named-tool-choice provider table.
 	supports-named-tool-choice #false
+	openai-audio-input-format "input-audio"
+	openai-audio-formats "wav" "mp3"
+	openai-video-input-format "input-video-raw"
 
 	class "qwen" {
 		// Responses cannot encode the template's thinking controls.
