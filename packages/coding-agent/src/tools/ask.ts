@@ -12,46 +12,30 @@
 import { type as arkType } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
-import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
-import { actionKey, formatKeyHint } from "../ui/keys/hints";
 import {
-	cardContext,
 	cardQuestion,
-	choiceValue,
-	defaultFormData,
-	fieldContexts,
-	fieldQuestions,
 	fieldError,
+	fieldQuestions,
 	formAnswers,
-	formContext,
 	type HtmlFormData,
 	type OptionNote,
-	OTHER_LABEL,
-	textValue,
 } from "./html-form/data";
-import {
-	type ChoiceField,
-	type HtmlForm,
-	parseHtmlForm,
-	spansText,
-	type SwipeCard,
-	type TextField,
-} from "./html-form/parse";
+import { type HtmlForm, parseHtmlForm, spansText } from "./html-form/parse";
 import { shiftImageMarkers } from "../modes/view-model/prompt/composer-attachments";
-import { disambiguateDisplayLabels } from "../utils/render-utils";
 import { earlierCalls, everyCall, type FileTouchingTool } from "./earlier-calls";
 import type { AskToolDetails } from "./details/ask";
 import { ToolError } from "./tool-errors";
-import { isRecord, logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
-import type {
-	ExtensionFormDialogResult,
-	ExtensionUIContext,
-	ExtensionUIDialogOptions,
-	ExtensionUISelectItem,
-} from "../extensibility/extensions";
+import { AbortError } from "@oh-my-pi/pi-utils/abortable";
+import { formatAsyncJobLabel } from "../async/job-manager";
+import { MAIN_AGENT_ID } from "../registry/agent-registry";
+import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
+import { isRecord, logger, prompt, sanitizeText } from "@oh-my-pi/pi-utils";
+import type { ExtensionFormDialogResult } from "../extensibility/extensions";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
-import { askTimeoutMs, cfgAskNotify } from "../modes/settings";
+import { askTimeoutMs } from "../modes/settings";
+import { createUiAskDialogHost, linkUserSteeringSignal } from "./ask-host";
 import askDescription from "../prompts/tools/ask.md" with { type: "text" };
+import askAsyncDispatchedTemplate from "../prompts/tools/ask-async-dispatched.md" with { type: "text" };
 import askHeadlessForkMessage from "../prompts/tools/ask-headless-fork.md" with { type: "text" };
 import askResultTemplate from "../prompts/tools/ask-result.md" with { type: "text" };
 import askSplitRadioGroupsTemplate from "../prompts/tools/ask-split-radio-groups.md" with { type: "text" };
@@ -62,7 +46,6 @@ import { vocalizer } from "../tts/vocalizer";
 import { describeAttachedImagesForTextModel, shouldDescribeImagesForTextModel } from "../utils/image-vision-fallback";
 import type { ToolSession } from ".";
 import { ToolAbortError } from "./tool-errors";
-import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
 /** Returned to a headless fork's model instead of aborting its run. */
 const HEADLESS_FORK_ASK_ERROR = prompt.render(askHeadlessForkMessage);
@@ -71,15 +54,14 @@ const NO_NAMED_CONTROLS_ERROR =
 	"Error: the form has no named controls. Put at least one <input>, <select> or <textarea> with a `name` attribute inside the <form>.";
 
 const ASK_TIMED_OUT_UNANSWERED = "The ask timed out before the user answered its required fields; no answer was given.";
+const ASK_CANCELLED_NON_ABORTING =
+	"Ask cancelled by the user (no answer given). Do not re-open this form unless the user asks.";
 const INVALID_ASK_ERROR = "Error: ask takes one `html` string holding a <form>.";
-
-// Window after the timeout deadline within which an `undefined` answer is
-// attributed to a UI-enforced timeout (for surfaces that close the dialog at
-// the deadline but never invoke `onTimeout`). Cancels beyond it are user Esc.
-const TIMEOUT_DETECTION_TOLERANCE_MS = 1_000;
-
 const askSchema = arkType({
 	html: arkType("string").describe("one HTML <form>"),
+	"async?": arkType("boolean").describe("dispatch without blocking; answers arrive via background job result"),
+	"timeout?": arkType("number").describe("auto-submit timeout in seconds (async defaults to no timeout)"),
+	"title?": arkType("string").describe("short heading shown on the form card"),
 });
 
 export type AskParams = typeof askSchema.infer;
@@ -166,321 +148,6 @@ function deckProblems(form: HtmlForm): { fields: string[]; unnamed: string[]; du
 }
 
 // =============================================================================
-// Field-by-field fallback
-// =============================================================================
-
-/** The dialog primitives the fallback walks a form with. */
-type FallbackUI = Pick<ExtensionUIContext, "select" | "input" | "editor" | "timeoutStartsOnPresentation">;
-
-/** One prompt's outcome: the answer, or undefined with `timedOut` telling a deadline from a cancel. */
-interface PromptOutcome<T> {
-	value: T | undefined;
-	timedOut: boolean;
-}
-
-/** A choice field's answer: its checked option indices and, when the user chose "Other", that text. */
-interface ChoiceAnswer {
-	checked: Set<number>;
-	other?: string;
-}
-
-/** One field's prompt text: its question and the form text around it ({@link fieldContexts}). */
-interface FieldText {
-	question: string;
-	context: string;
-}
-
-/** Title of a field's prompt: the form context, then `line` (the question, maybe annotated). */
-function promptTitle(text: FieldText, line: string): string {
-	return text.context ? `${text.context}\n\n${line}` : line;
-}
-
-/** Row a radio or checkbox group's free-text "Other" answer takes in the fallback select. */
-const OTHER_ROW = `${OTHER_LABEL} (type your own)`;
-
-/** Row of the fallback select that leaves a card unanswered. */
-const SKIP_ROW = "Skip";
-
-/** Key hints of a fallback select. */
-function selectHelpText(): string {
-	return `${actionKey("tui.select.up")}/${actionKey("tui.select.down")} navigate  ${formatKeyHint("enter")} select  ${actionKey("tui.select.cancel")} cancel`;
-}
-
-/**
- * Show one deadline-bound prompt. Surfaces that run the countdown report it via
- * `onTimeout`/`onTimeoutStart`/`onTimeoutReset`; for the rest a local timer
- * aborts the prompt at the deadline.
- */
-async function promptWithTimeout<T>(
-	ui: FallbackUI,
-	timeout: number | undefined,
-	signal: AbortSignal,
-	show: (dialogOptions: ExtensionUIDialogOptions) => Promise<T | undefined>,
-): Promise<PromptOutcome<T>> {
-	let timedOut = false;
-	const timeoutController = timeout === undefined ? undefined : new AbortController();
-	const dialogSignal = timeoutController ? AbortSignal.any([signal, timeoutController.signal]) : signal;
-	let timeoutId: NodeJS.Timeout | undefined;
-	let timeoutStartedMs = Date.now();
-	const armFallbackTimeout = (durationMs: number) => {
-		clearTimeout(timeoutId);
-		timeoutStartedMs = Date.now();
-		timeoutId = setTimeout(() => {
-			timedOut = true;
-			timeoutController?.abort();
-		}, durationMs);
-	};
-	const dialogOptions: ExtensionUIDialogOptions = {
-		timeout,
-		signal: dialogSignal,
-		onTimeout: () => {
-			timedOut = true;
-		},
-		onTimeoutStart: timeout === undefined ? undefined : () => armFallbackTimeout(timeout),
-		onTimeoutReset: timeout === undefined ? undefined : () => armFallbackTimeout(timeout),
-	};
-	try {
-		const value = await untilAborted(dialogSignal, () => {
-			const shown = show(dialogOptions);
-			if (timeout !== undefined && !ui.timeoutStartsOnPresentation) armFallbackTimeout(timeout);
-			return shown;
-		});
-		if (!timedOut && value === undefined && timeout !== undefined) {
-			// Fallback for surfaces that enforce `timeout` without invoking
-			// `onTimeout`: their auto-cancel resolves right at the deadline. A
-			// cancel arriving well past it is a deliberate user Esc.
-			const elapsed = Date.now() - timeoutStartedMs;
-			timedOut = elapsed >= timeout && elapsed <= timeout + TIMEOUT_DETECTION_TOLERANCE_MS;
-		}
-		return { value, timedOut };
-	} catch (error) {
-		if (timedOut && error instanceof Error && error.name === "AbortError")
-			return { value: undefined, timedOut: true };
-		throw error;
-	} finally {
-		clearTimeout(timeoutId);
-	}
-}
-
-/**
- * Checked option indices for a choice field. Radios and single selects take
- * one pick, opening on the preselected option; checkbox groups, lone
- * checkboxes and multi-selects toggle rows until a Done row. Radio and
- * checkbox groups end with an "Other" row that asks for free text; a blank
- * or cancelled answer returns to the options.
- */
-async function askChoice(
-	ui: FallbackUI,
-	field: ChoiceField,
-	text: FieldText,
-	timeout: number | undefined,
-	signal: AbortSignal,
-): Promise<PromptOutcome<ChoiceAnswer>> {
-	const { question } = text;
-	// The options the user can pick, by index, with one-line labels.
-	const options = field.options.flatMap((option, index) =>
-		option.disabled ? [] : [{ index, label: spansText(option.label).replace(/\s+/g, " ").trim() || option.value }],
-	);
-	const labels = disambiguateDisplayLabels(
-		options.map(option => option.label),
-		[],
-	);
-	const preselected = new Set(field.options.flatMap((option, index) => (option.checked ? [index] : [])));
-	const helpText = selectHelpText();
-	const otherRow = field.other ? disambiguateDisplayLabels([OTHER_ROW], labels)[0] : undefined;
-	const choiceRows = otherRow === undefined ? labels : [...labels, otherRow];
-
-	if (!field.multi) {
-		let initialIndex = Math.max(
-			0,
-			options.findIndex(option => preselected.has(option.index)),
-		);
-		while (true) {
-			const outcome = await promptWithTimeout(ui, timeout, signal, dialogOptions =>
-				ui.select(promptTitle(text, question), choiceRows, {
-					...dialogOptions,
-					initialIndex,
-					outline: true,
-					helpText,
-					selectionMarker: "radio",
-				}),
-			);
-			if (otherRow !== undefined && outcome.value === otherRow) {
-				const typed = await promptWithTimeout(ui, timeout, signal, dialogOptions =>
-					ui.input(promptTitle(text, question), undefined, dialogOptions),
-				);
-				if (typed.timedOut) return { value: undefined, timedOut: true };
-				initialIndex = labels.length;
-				if (!typed.value?.trim()) continue;
-				return { value: { checked: new Set(), other: typed.value }, timedOut: false };
-			}
-			const picked = outcome.value === undefined ? -1 : labels.indexOf(outcome.value);
-			const option = options[picked];
-			return { value: option ? { checked: new Set([option.index]) } : undefined, timedOut: outcome.timedOut };
-		}
-	}
-
-	const doneLabel = disambiguateDisplayLabels(
-		[`${currentTheme().symbols.symbol("status.success")} Done selecting`],
-		choiceRows,
-	)[0]!;
-	const checked = new Set(preselected);
-	let other: string | undefined;
-	let cursor = Math.max(
-		0,
-		options.findIndex(option => checked.has(option.index)),
-	);
-	while (true) {
-		const answered = checked.size + (other === undefined ? 0 : 1);
-		const canFinish = !field.required || answered > 0;
-		const rows: ExtensionUISelectItem[] = canFinish ? [...choiceRows, doneLabel] : [...choiceRows];
-		const checkedIndices = options.flatMap((option, row) => (checked.has(option.index) ? [row] : []));
-		if (other !== undefined) checkedIndices.push(labels.length);
-		const prefix = answered > 0 ? `(${answered} selected) ` : "";
-		const outcome = await promptWithTimeout(ui, timeout, signal, dialogOptions =>
-			ui.select(promptTitle(text, `${prefix}${question}`), rows, {
-				...dialogOptions,
-				initialIndex: cursor,
-				outline: true,
-				helpText,
-				selectionMarker: "checkbox",
-				checkedIndices,
-				markableCount: choiceRows.length,
-			}),
-		);
-		// A deadline keeps whatever the user had checked so far.
-		if (outcome.timedOut) return { value: { checked, other }, timedOut: true };
-		if (outcome.value === undefined) return { value: undefined, timedOut: false };
-		if (outcome.value === doneLabel) return { value: { checked, other }, timedOut: false };
-		if (otherRow !== undefined && outcome.value === otherRow) {
-			cursor = labels.length;
-			if (other !== undefined) {
-				other = undefined;
-				continue;
-			}
-			const typed = await promptWithTimeout(ui, timeout, signal, dialogOptions =>
-				ui.input(promptTitle(text, question), undefined, dialogOptions),
-			);
-			if (typed.timedOut) return { value: { checked }, timedOut: true };
-			// A blank or cancelled answer leaves Other unchecked.
-			if (typed.value?.trim()) other = typed.value;
-			continue;
-		}
-		const row = labels.indexOf(outcome.value);
-		const option = options[row];
-		if (!option) continue;
-		cursor = row;
-		if (checked.has(option.index)) checked.delete(option.index);
-		else checked.add(option.index);
-	}
-}
-
-/**
- * Text for a text field, re-asking with the validation error until it is
- * valid. Textareas and prefilled inputs open the editor on their current
- * value (a re-ask keeps the rejected text); empty inputs prompt with their
- * placeholder.
- */
-async function askText(
-	ui: FallbackUI,
-	field: TextField,
-	text: FieldText,
-	timeout: number | undefined,
-	signal: AbortSignal,
-): Promise<PromptOutcome<string>> {
-	const useEditor = field.multiline || field.value !== "";
-	let error: string | undefined;
-	let current = field.value;
-	while (true) {
-		const title = promptTitle(text, error ? `${text.question} (${error})` : text.question);
-		let outcome: PromptOutcome<string>;
-		if (useEditor) {
-			// The editor has no countdown: typing a long answer must not race a deadline.
-			const prefill = current;
-			const value = await untilAborted(signal, () =>
-				ui.editor(title, prefill, { signal }, field.multiline ? undefined : { promptStyle: true }),
-			);
-			outcome = { value, timedOut: false };
-		} else {
-			outcome = await promptWithTimeout(ui, timeout, signal, dialogOptions =>
-				ui.input(title, field.placeholder || undefined, dialogOptions),
-			);
-		}
-		if (outcome.value === undefined) return outcome;
-		error = fieldError(field, outcome.value);
-		if (!error) return outcome;
-		current = outcome.value;
-	}
-}
-
-/** A card's verdict through one select of its two sides and Skip: `true`/`false`, or `null` when skipped. */
-async function askCard(
-	ui: FallbackUI,
-	card: SwipeCard,
-	text: FieldText,
-	timeout: number | undefined,
-	signal: AbortSignal,
-): Promise<PromptOutcome<boolean | null>> {
-	const rows = disambiguateDisplayLabels([card.yes, card.no, SKIP_ROW], []);
-	const outcome = await promptWithTimeout(ui, timeout, signal, dialogOptions =>
-		ui.select(promptTitle(text, text.question), rows, {
-			...dialogOptions,
-			outline: true,
-			helpText: selectHelpText(),
-		}),
-	);
-	const picked = outcome.value === undefined ? -1 : rows.indexOf(outcome.value);
-	const value = picked === 0 ? true : picked === 1 ? false : picked === 2 ? null : undefined;
-	return { value, timedOut: outcome.timedOut };
-}
-
-/**
- * Walk the form's named fields in order, then its named cards (the first one titled with the form's text).
- * Undefined when the user cancels; a deadline stops the walk and leaves the remaining fields at their
- * defaults and the remaining cards unanswered.
- */
-async function askFieldByField(
-	ui: FallbackUI,
-	form: HtmlForm,
-	timeout: number | undefined,
-	signal: AbortSignal,
-): Promise<{ data: HtmlFormData; timedOut: boolean } | undefined> {
-	const data = defaultFormData(form);
-	const questions = fieldQuestions(form);
-	const contexts = fieldContexts(form);
-	for (const field of form.fields) {
-		if (!field.name) continue;
-		const text = { question: questions.get(field) ?? field.name, context: contexts.get(field) ?? "" };
-		if (field.kind === "choice") {
-			const outcome = await askChoice(ui, field, text, timeout, signal);
-			if (outcome.value !== undefined) {
-				const value = choiceValue(field, outcome.value.checked, outcome.value.other);
-				if (value === undefined) delete data[field.name];
-				else data[field.name] = value;
-			}
-			if (outcome.timedOut) return { data, timedOut: true };
-			if (outcome.value === undefined) return undefined;
-			continue;
-		}
-		const outcome = await askText(ui, field, text, timeout, signal);
-		if (outcome.timedOut) return { data, timedOut: true };
-		if (outcome.value === undefined) return undefined;
-		data[field.name] = textValue(field, outcome.value);
-	}
-	let intro = formContext(form).join("\n\n");
-	for (const card of form.cards) {
-		if (!card.name) continue;
-		const context = [intro, cardContext(card)].filter(Boolean).join("\n\n");
-		intro = "";
-		const outcome = await askCard(ui, card, { question: cardQuestion(card), context }, timeout, signal);
-		if (typeof outcome.value === "boolean") data[card.name] = outcome.value;
-		if (outcome.timedOut) return { data, timedOut: true };
-		if (outcome.value === undefined) return undefined;
-	}
-	return { data, timedOut: false };
-}
-
-// =============================================================================
 // Tool Class
 // =============================================================================
 
@@ -499,13 +166,9 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 	// Raw args reach execute() on schema failure, so a bare string or a legacy `questions` list still asks.
 	readonly lenientArgValidation = true;
 
-	// Run alone in its tool batch. The interactive dialog is a single shared UI
-	// surface (`ExtensionUiController` has no queue and overwrites the active
-	// dialog on each call), so two concurrent `ask` calls would clobber each
-	// other: the second steals focus and orphans the first, whose promise then
-	// hangs until the user aborts the whole turn. `execute` therefore waits for
-	// every earlier call of its batch, an earlier `ask` included, so the user
-	// also sees those results before answering.
+	// Run alone in its tool batch: `execute` waits for earlier calls in its batch
+	// so the user sees earlier tool results before answering, and sync `ask`
+	// calls serialize one after another.
 	readonly loadMode = "discoverable";
 
 	constructor(private readonly session: ToolSession) {}
@@ -514,20 +177,6 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 
 	static createIf(session: ToolSession): AskTool | null {
 		return (session.canPromptUser ?? session.hasUI) || session.advertiseHeadlessAsk ? new AskTool(session) : null;
-	}
-
-	/** Send terminal notification when ask tool is waiting for input */
-	#sendAskNotification(): void {
-		if (!this.session.hasUI) return;
-		const method = cfgAskNotify.get(this.session.settings);
-		if (method === "off") return;
-		notifyTerminal({
-			title: "omp",
-			body: "Waiting for input",
-			type: "ask",
-			urgency: "normal",
-			actions: "focus",
-		});
 	}
 
 	async #answerImageBlocks(
@@ -572,132 +221,14 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 		return blocks;
 	}
 
-	async execute(
-		_toolCallId: string,
-		params: AskParams,
-		signal?: AbortSignal,
-		_onUpdate?: AgentToolUpdateCallback<AskToolDetails>,
-		context?: AgentToolContext,
-	): Promise<AgentToolResult<AskToolDetails>> {
-		const earlier = earlierCalls(context, signal, everyCall);
-		if (earlier) await earlier;
-		// Headless fallback
-		if (!context?.hasUI || !context.ui) {
-			// A headless fork (`/tan`) keeps `ask` advertised only to share the parent's
-			// prompt-cache prefix. Aborting would end its run with no final answer, and the
-			// parent would receive an empty result; let the model put the question there.
-			if (this.session.advertiseHeadlessAsk) throw new ToolError(HEADLESS_FORK_ASK_ERROR);
-			context?.abort();
-			throw new ToolAbortError("Ask tool requires interactive mode");
-		}
-
-		const html = recoverAskHtml(params);
-		if (html === undefined) {
-			return { content: [{ type: "text", text: INVALID_ASK_ERROR }], details: { answers: [] }, isError: true };
-		}
-		const form = parseHtmlForm(html);
-		const questions = fieldQuestions(form);
-		const named = form.fields.filter(field => field.name);
-		const deckError = deckProblems(form);
-		if (deckError) {
-			return {
-				content: [{ type: "text", text: prompt.render(askBooldeckInvalidTemplate, deckError) }],
-				details: { answers: [] },
-			};
-		}
-		const cards = form.cards.filter(card => card.name);
-		if (named.length === 0 && cards.length === 0) {
-			return { content: [{ type: "text", text: NO_NAMED_CONTROLS_ERROR }], details: { answers: [] } };
-		}
-		const splitRadios = splitRadioFieldsets(form);
-		if (splitRadios.length > 0) {
-			return {
-				content: [{ type: "text", text: prompt.render(askSplitRadioGroupsTemplate, { fieldsets: splitRadios }) }],
-				details: { answers: [] },
-			};
-		}
-
-		const extensionUi = context.ui;
-
-		// Determine timeout based on settings and plan mode
-		const planModeEnabled = this.session.getPlanModeState?.()?.enabled ?? false;
-		const timeout = planModeEnabled ? undefined : askTimeoutMs(this.session.settings);
-		// A message the user queues closes the dialog without cancelling the turn: they moved on, and the
-		// message reaches the agent at the batch boundary. Peer IRC, asides and finished background jobs are
-		// not the user's answer, so the dialog stays open for it.
-		const steeringSignal = context.toolCall?.steeringSignal;
-		const userSteering = new AbortController();
-		const onSteer = () => {
-			if (steeringSignal?.reason === "user") userSteering.abort();
-		};
-		if (steeringSignal?.aborted) onSteer();
-		else steeringSignal?.addEventListener("abort", onSteer, { once: true });
-		const dialogSignal = signal ? AbortSignal.any([signal, userSteering.signal]) : userSteering.signal;
-		// What the user answered before a message closed the form; the model gets it with the interruption.
-		let given: ExtensionFormDialogResult | undefined;
-		const abortError = (): ToolAbortError => {
-			if (!userSteering.signal.aborted) return new ToolAbortError("Ask input was cancelled");
-			if (!given) return new ToolAbortError("Ask interrupted by message");
-			const notes = given.notes?.map(({ images: _images, ...note }) => ({
-				...note,
-				text: note.text.replace(/\s+/g, " ").trim(),
-			}));
-			return new ToolAbortError(
-				prompt.render(askResultTemplate, {
-					interrupted: true,
-					json: JSON.stringify(given.data, null, 2),
-					notes: notes?.length ? notes : undefined,
-				}),
-			);
-		};
-		const cancelAsk = (): never => {
-			if (userSteering.signal.aborted) throw abortError();
-			context.abort();
-			throw new ToolAbortError("Ask tool was cancelled by the user");
-		};
-
-		// Send notification if waiting and not suppressed
-		this.#sendAskNotification();
-
-		// Speak the questions aloud before surfacing them. Ask vocalizes in every
-		// mode — it's the assistant addressing the user — gated only by speech.enabled
-		// (the vocalizer re-checks the setting and no-ops when disabled).
-		if (cfgSpeechEnabled.get(this.session.settings)) {
-			vocalizer.speak(
-				[...named.map(field => questions.get(field) ?? field.name), ...cards.map(cardQuestion)].join("\n"),
-			);
-		}
-
-		let answered: ExtensionFormDialogResult | undefined;
-		try {
-			if (extensionUi.formDialog) {
-				const formDialog = extensionUi.formDialog.bind(extensionUi);
-				answered = await untilAborted(dialogSignal, () =>
-					formDialog(html, {
-						timeout,
-						signal: dialogSignal,
-						acceptImages: true,
-						onAbandon: partial => {
-							given = partial;
-						},
-					}),
-				);
-			} else {
-				answered = await askFieldByField(extensionUi, form, timeout, dialogSignal);
-			}
-		} catch (error) {
-			if (error instanceof Error && error.name === "AbortError") throw abortError();
-			throw error;
-		}
-		if (!answered) return cancelAsk();
-		// A timeout submits what the form holds; with a required field still empty that is no answer, not data.
-		if (answered.timedOut && named.some(field => fieldError(field, answered.data[field.name!]) !== undefined)) {
-			return {
-				content: [{ type: "text", text: ASK_TIMED_OUT_UNANSWERED }],
-				details: { answers: [], timedOut: true },
-			};
-		}
-
+	#formatAnsweredResult(
+		form: HtmlForm,
+		answered: ExtensionFormDialogResult,
+	): {
+		text: string;
+		details: AskToolDetails;
+		answerImages: ImageContent[];
+	} {
 		const notes = answered.notes?.length ? answered.notes : undefined;
 		// Each note and each free-text answer numbers its markers from 1; shift them so `[Image #N]`
 		// indexes every result image, in the order the images ride along in `content`.
@@ -730,7 +261,215 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 			json: JSON.stringify(data, null, 2),
 			notes: notes && resultNotes.map(note => ({ ...note, text: note.text.replace(/\s+/g, " ").trim() })),
 		});
-		const imageBlocks = await this.#answerImageBlocks(answerImages, signal);
-		return { content: [{ type: "text", text }, ...imageBlocks], details };
+		return { text, details, answerImages };
+	}
+
+	async execute(
+		_toolCallId: string,
+		params: AskParams,
+		signal?: AbortSignal,
+		_onUpdate?: AgentToolUpdateCallback<AskToolDetails>,
+		context?: AgentToolContext,
+	): Promise<AgentToolResult<AskToolDetails>> {
+		const earlier = earlierCalls(context, signal, everyCall);
+		if (earlier) await earlier;
+		const localUi = context?.hasUI && context.ui ? context.ui : undefined;
+		const host = localUi
+			? createUiAskDialogHost(() => localUi, this.session.settings, {
+					allowNotify: this.session.tuiTranscript === true,
+				})
+			: undefined;
+		// Headless fallback
+		if (!host || !host.isAvailable()) {
+			// A headless fork (`/tan`) keeps `ask` advertised only to share the parent's
+			// prompt-cache prefix. Aborting would end its run with no final answer, and the
+			// parent would receive an empty result; let the model put the question there.
+			if (this.session.advertiseHeadlessAsk) throw new ToolError(HEADLESS_FORK_ASK_ERROR);
+			context?.abort();
+			throw new ToolAbortError("Ask tool requires interactive mode");
+		}
+		const html = recoverAskHtml(params);
+		if (html === undefined) {
+			return { content: [{ type: "text", text: INVALID_ASK_ERROR }], details: { answers: [] }, isError: true };
+		}
+		const form = parseHtmlForm(html);
+		const questions = fieldQuestions(form);
+		const named = form.fields.filter(field => field.name);
+		const deckError = deckProblems(form);
+		if (deckError) {
+			return {
+				content: [{ type: "text", text: prompt.render(askBooldeckInvalidTemplate, deckError) }],
+				details: { answers: [] },
+			};
+		}
+		const cards = form.cards.filter(card => card.name);
+		if (named.length === 0 && cards.length === 0) {
+			return { content: [{ type: "text", text: NO_NAMED_CONTROLS_ERROR }], details: { answers: [] } };
+		}
+		const splitRadios = splitRadioFieldsets(form);
+		if (splitRadios.length > 0) {
+			return {
+				content: [{ type: "text", text: prompt.render(askSplitRadioGroupsTemplate, { fieldsets: splitRadios }) }],
+				details: { answers: [] },
+			};
+		}
+
+		const isAsync = params.async === true;
+		const title =
+			typeof params.title === "string" ? flattenLine(sanitizeText(params.title)).trim() || undefined : undefined;
+		if (
+			params.timeout !== undefined &&
+			(typeof params.timeout !== "number" ||
+				!Number.isFinite(params.timeout) ||
+				params.timeout < 1 ||
+				Math.round(params.timeout * 1000) > 2_147_483_647)
+		) {
+			throw new ToolError("timeout must be between 1 and 2147483 seconds.");
+		}
+
+		const planModeEnabled = this.session.getPlanModeState?.()?.enabled ?? false;
+		const timeoutMs = planModeEnabled
+			? undefined
+			: params.timeout !== undefined
+				? Math.round(params.timeout * 1000)
+				: isAsync
+					? undefined
+					: askTimeoutMs(this.session.settings);
+		const notifyAndSpeak = (): void => {
+			host.notifyAsk();
+			// Speak the questions aloud before surfacing them. Ask vocalizes in every
+			// mode — it's the assistant addressing the user — gated only by speech.enabled
+			// (the vocalizer re-checks the setting and no-ops when disabled).
+			if (cfgSpeechEnabled.get(this.session.settings)) {
+				vocalizer.speak(
+					[...named.map(field => questions.get(field) ?? field.name), ...cards.map(cardQuestion)].join("\n"),
+				);
+			}
+		};
+		const isTimedOutUnanswered = (answered: ExtensionFormDialogResult): boolean =>
+			Boolean(answered.timedOut && named.some(field => fieldError(field, answered.data[field.name!]) !== undefined));
+
+		if (isAsync) {
+			const manager = this.session.asyncJobManager;
+			if (!manager) {
+				throw new ToolError("Async job manager unavailable for this session.");
+			}
+			const firstQuestion =
+				named.length > 0
+					? (questions.get(named[0]!) ?? named[0]!.name)
+					: cards[0]
+						? cardQuestion(cards[0])
+						: undefined;
+			const label = formatAsyncJobLabel(title ?? firstQuestion ?? "ask");
+			const ownerId = this.session.getAgentId?.() ?? MAIN_AGENT_ID;
+			const jobId = manager.register(
+				"ask",
+				label,
+				async ctx => {
+					notifyAndSpeak();
+					const answered = await host.presentForm(html, {
+						signal: ctx.signal,
+						timeout: timeoutMs,
+						acceptImages: true,
+						title,
+						nonBlocking: true,
+					});
+					if (ctx.signal.aborted) {
+						throw new AbortError(ctx.signal);
+					}
+					if (!answered) {
+						return ASK_CANCELLED_NON_ABORTING;
+					}
+					if (isTimedOutUnanswered(answered)) {
+						return ASK_TIMED_OUT_UNANSWERED;
+					}
+					const formatted = this.#formatAnsweredResult(form, answered);
+					let text = formatted.text;
+					if (formatted.answerImages.length > 0) {
+						const imageBlocks = await this.#answerImageBlocks(formatted.answerImages, ctx.signal);
+						const textNotes = imageBlocks
+							.filter((block): block is TextContent => block.type === "text")
+							.map(block => block.text);
+						if (textNotes.length > 0) {
+							text = `${text}\n\n${textNotes.join("\n\n")}`;
+						}
+						await ctx.reportProgress(text, { images: formatted.answerImages });
+					}
+					return text;
+				},
+				{ ownerId, slug: "ask", intent: title ?? label },
+			);
+			return {
+				content: [
+					{
+						type: "text",
+						text: prompt.render(askAsyncDispatchedTemplate, { jobId }),
+					},
+				],
+				details: { answers: [], asyncJobId: jobId },
+			};
+		}
+
+		// A message the user queues closes the dialog without cancelling the turn: they moved on, and the
+		// message reaches the agent at the batch boundary. Peer IRC, asides and finished background jobs are
+		// not the user's answer, so the dialog stays open for it.
+		const steering = linkUserSteeringSignal(signal, context?.toolCall?.steeringSignal);
+		// What the user answered before a message closed the form; the model gets it with the interruption.
+		let given: ExtensionFormDialogResult | undefined;
+		const abortError = (): ToolAbortError => {
+			if (!steering.userSteered()) return new ToolAbortError("Ask input was cancelled");
+			if (!given) return new ToolAbortError("Ask interrupted by message");
+			const notes = given.notes?.map(({ images: _images, ...note }) => ({
+				...note,
+				text: note.text.replace(/\s+/g, " ").trim(),
+			}));
+			return new ToolAbortError(
+				prompt.render(askResultTemplate, {
+					interrupted: true,
+					json: JSON.stringify(given.data, null, 2),
+					notes: notes?.length ? notes : undefined,
+				}),
+			);
+		};
+		const cancelAsk = (): AgentToolResult<AskToolDetails> => {
+			if (steering.userSteered()) throw abortError();
+			context?.abort();
+			throw new ToolAbortError("Ask tool was cancelled by the user");
+		};
+
+		notifyAndSpeak();
+
+		let answered: ExtensionFormDialogResult | undefined;
+		try {
+			answered = await host.presentForm(html, {
+				timeout: timeoutMs,
+				signal: steering.signal,
+				acceptImages: true,
+				title,
+				onAbandon: partial => {
+					given = partial;
+				},
+			});
+		} catch (error) {
+			if (error instanceof Error && error.name === "AbortError") throw abortError();
+			throw error;
+		} finally {
+			steering.dispose();
+		}
+		if (!answered) return cancelAsk();
+		// A timeout submits what the form holds; with a required field still empty that is no answer, not data.
+		if (isTimedOutUnanswered(answered)) {
+			return {
+				content: [{ type: "text", text: ASK_TIMED_OUT_UNANSWERED }],
+				details: { answers: [], timedOut: true },
+			};
+		}
+
+		const formatted = this.#formatAnsweredResult(form, answered);
+		const imageBlocks = await this.#answerImageBlocks(formatted.answerImages, signal);
+		return {
+			content: [{ type: "text", text: formatted.text }, ...imageBlocks],
+			details: formatted.details,
+		};
 	}
 }

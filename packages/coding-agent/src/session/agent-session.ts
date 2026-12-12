@@ -17558,7 +17558,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const targetIsAskResult =
 			targetEntry.type === "message" &&
 			targetEntry.message.role === "toolResult" &&
-			targetEntry.message.toolName === "ask";
+			targetEntry.message.toolName === "ask" &&
+			!(isRecord(targetEntry.message.details) && typeof targetEntry.message.details.asyncJobId === "string");
 		const targetIsUserRequest = isTranscriptEntry(targetEntry) && isUserRequestEntry(targetEntry);
 		const cutMessage =
 			options.keepPart !== undefined && targetEntry.type === "message" && targetEntry.message.role === "assistant"
@@ -17601,9 +17602,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (
 			options.allowAskReopen &&
 			!options.reanswerAskResult &&
+			targetIsAskResult &&
 			targetEntry.type === "message" &&
-			targetEntry.message.role === "toolResult" &&
-			targetEntry.message.toolName === "ask"
+			targetEntry.message.role === "toolResult"
 		) {
 			const toolCallId = targetEntry.message.toolCallId;
 			const html = this.#recoverAskReanswerHtml(targetEntry.parentId, toolCallId);

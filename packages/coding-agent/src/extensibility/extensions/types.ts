@@ -294,6 +294,14 @@ export interface ExtensionUIDialogOptions {
 	 * answer, so hosts can render it as one. Forwarded on RPC `select` requests as `approval: true`.
 	 */
 	approval?: boolean;
+	/** Short heading shown on `formDialog` / `SwipeDeckDialog` headers instead of the default "Ask". */
+	title?: string;
+	/**
+	 * Set when the dialog is non-blocking (e.g. `ask({ async: true })`) so user-wait tracking stays idle,
+	 * the composer stays decoupled, and the header shows ` · async`.
+	 * TUI/ACP/fallback render `title`; interactive TUI honors `nonBlocking`; RPC forwards `html`/`timeout`.
+	 */
+	nonBlocking?: boolean;
 }
 
 /** Raw terminal input listener for extensions. */

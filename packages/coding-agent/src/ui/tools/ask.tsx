@@ -40,10 +40,12 @@ export interface AskDetails {
 	readonly notes?: unknown;
 	/** The deadline submitted the form's current values instead of the user. */
 	readonly timedOut?: boolean;
+	readonly asyncJobId?: string;
 }
 
 interface AskArgs {
 	readonly html?: string;
+	readonly title?: string;
 }
 
 /** One answered question as the terminal shows it. */
@@ -55,9 +57,9 @@ export interface AskTermAnswer {
 	readonly notes: readonly string[];
 }
 
-/** Terminal-only facts of an ask call (`term`). */
 export interface AskTerm {
 	readonly look: "ask";
+	readonly title?: string;
 	/** No answers in the details (cancelled, an error): a warning head over this text. */
 	readonly fallback?: string;
 	readonly answers?: readonly AskTermAnswer[];
@@ -66,11 +68,15 @@ export interface AskTerm {
 	readonly draft?: HtmlForm;
 	/** The args still stream in. */
 	readonly spinning?: boolean;
+	readonly asyncJobId?: string;
 }
 
 const TIMED_OUT_NOTE = "auto-selected after timeout — not a user choice";
 const NO_ANSWER = "(no answer)";
 
+export function formatAsyncAskDispatched(jobId: string): string {
+	return `Dispatched async ask (${oneLine(jobId)}) — answers arrive when submitted`;
+}
 /** Model-authored text made safe for a row: no controls, tabs expanded. */
 function clean(value: string): string {
 	return replaceTabs(sanitizeText(value));
@@ -289,37 +295,55 @@ export const askPresenter: ToolPresenter<AskArgs, AskDetails> = {
 	streamsBody: true,
 	call(args, state): ToolView {
 		const form = argsForm(args, state);
+		const title = typeof args?.title === "string" ? oneLine(args.title) || undefined : undefined;
 		const questions = namedQuestions(form);
 		const head =
 			deckHead(form) ??
-			askHead(questions[0], questions.length > 1 ? formatCount("field", questions.length) : undefined);
+			askHead(title ?? questions[0], questions.length > 1 ? formatCount("field", questions.length) : undefined);
 		if (state.executionStarted)
 			return {
 				head,
 				inline: true,
 				body: <text spans={[{ t: "Waiting for your answer…", s: "muted" }]} />,
-				term: { look: "ask" } satisfies AskTerm,
+				term: { look: "ask", ...(title ? { title } : {}) } satisfies AskTerm,
 			};
 		const drawn = form && (form.sections.length > 0 || form.cards.length > 0) ? form : undefined;
 		return {
 			head,
 			inline: true,
 			...(drawn ? { body: <DraftForm form={drawn} /> } : {}),
-			term: { look: "ask", ...(drawn ? { draft: drawn } : {}), spinning: !state.argsComplete } satisfies AskTerm,
+			term: {
+				look: "ask",
+				...(title ? { title } : {}),
+				...(drawn ? { draft: drawn } : {}),
+				spinning: !state.argsComplete,
+			} satisfies AskTerm,
 		};
 	},
 	result(result, _state, args): ToolView {
-		const answers = detailsAnswers(result.details);
 		const form = argsForm(args);
+		const title = typeof args?.title === "string" ? oneLine(args.title) || undefined : undefined;
+		const rawJobId = result.details?.asyncJobId;
+		const jobId = typeof rawJobId === "string" ? oneLine(rawJobId) : "";
+		if (jobId) {
+			const status = formatAsyncAskDispatched(jobId);
+			return {
+				head: deckHead(form) ?? askHead(title ?? namedQuestions(form)[0]),
+				body: <text spans={[{ t: status, s: "muted" }]} wrap="word" role="omp.tool.notice" />,
+				term: { look: "ask", ...(title ? { title } : {}), asyncJobId: jobId } satisfies AskTerm,
+			};
+		}
+		const answers = detailsAnswers(result.details);
 		if (!answers) {
 			const fallback = clean(resultText(result));
 			const first = result.content[0];
 			return {
-				head: askHead(namedQuestions(form)[0]),
+				head: askHead(title ?? namedQuestions(form)[0]),
 				tone: "warning",
 				...(fallback ? { body: <NoteText text={fallback} /> } : {}),
 				term: {
 					look: "ask",
+					...(title ? { title } : {}),
 					fallback: first?.type === "text" && first.text ? clean(first.text) : "",
 				} satisfies AskTerm,
 			};
@@ -332,7 +356,10 @@ export const askPresenter: ToolPresenter<AskArgs, AskDetails> = {
 		return {
 			head:
 				deckHead(form) ??
-				askHead(answers[0]?.question, answers.length > 1 ? formatCount("question", answers.length) : undefined),
+				askHead(
+					title ?? answers[0]?.question,
+					answers.length > 1 ? formatCount("question", answers.length) : undefined,
+				),
 			...(timedOut ? { tone: "warning" as const } : {}),
 			body: [
 				answers.map((answer, index) => (
@@ -347,6 +374,7 @@ export const askPresenter: ToolPresenter<AskArgs, AskDetails> = {
 			],
 			term: {
 				look: "ask",
+				...(title ? { title } : {}),
 				timedOut,
 				answers: answers.map(answer => ({
 					question: oneLine(answer.question),

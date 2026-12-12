@@ -3346,7 +3346,7 @@ async function driveSessionToResult(
 				const yielded = monitor.yieldCalled();
 				// A turn that failed would fail the reminder too: leave the jobs to settle passively.
 				if (pendingJobs?.mode === "block" && session.getLastAssistantMessage()?.stopReason !== "error") {
-					const running = session.getAsyncJobSnapshot?.()?.running ?? [];
+					const running = (session.getAsyncJobSnapshot?.()?.running ?? []).filter(job => job.type !== "ask");
 					if (running.length > 0) {
 						const reminder = prompt.render(subagentJobsBlockTemplate, {
 							count: running.length,

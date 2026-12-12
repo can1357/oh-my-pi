@@ -1,0 +1,1 @@
+Async ask dispatched as background job {{jobId}} (proc://{{jobId}}). Continue unblocked work; answers arrive automatically when the user submits. Cancel with write proc://{{jobId}}/kill if no longer needed.
