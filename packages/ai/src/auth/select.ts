@@ -1422,7 +1422,7 @@ export class CredentialSelector {
 				if (rejectsUsage(usage)) return undefined;
 			}
 			this.#deps.pool.noteBearer(provider, result.apiKey, credentialId);
-			if (options?.recordAffinity !== false) {
+			if (options?.recordAffinity !== false && options?.exactCredentialId === undefined) {
 				this.#deps.affinity.recordSelection(
 					provider,
 					sessionId,

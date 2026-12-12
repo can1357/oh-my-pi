@@ -366,6 +366,10 @@ describe("AuthStorage account rotation", () => {
 			expect(postedRefreshTokens).toEqual(["rt-a1", "rt-a2"]);
 			const storedB = authStorage.credentials.list("kilo").find(entry => entry.id === entryB.id);
 			expect(storedB?.credential).toMatchObject({ orgId: "org-b", refresh: "rt-b1" });
+
+			// Exact-row recovery of A must preserve the session pin on B for subsequent turns.
+			const nextNormal = await authStorage.keys.getWithCredential("kilo", sessionId);
+			expect(nextNormal?.credentialId).toBe(entryB.id);
 		} finally {
 			globalThis.fetch = originalFetch;
 		}
