@@ -1,5 +1,6 @@
 /** Side-answer looks: the `<inject>` card and the `/btw` sheet. */
 import type { UiNode } from "@oh-my-pi/pi-tui";
+import { holdsImage } from "@oh-my-pi/pi-tui/driver/images/anchor";
 import { type Block, defineRolePainter, EMPTY_BLOCK, type PaintContext } from "@oh-my-pi/pi-tui/term/paint";
 import { styledText } from "@oh-my-pi/pi-tui/term/painters/layout";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
@@ -66,10 +67,18 @@ export function paintSheet(node: UiNode, cx: PaintContext): Block {
 	}
 	const title = `${(term.title ?? "").replace(/[\r\n]+/g, " ")}${term.copied ? " ✓ Copied" : ""}`;
 	const rows = boxRows(theme, title, content, width);
-	if (cx.images && strip) {
-		for (const image of strip.children()) rows.push("", ...cx.paint(image, width).rows);
+	if (!cx.images || !strip) return { rows };
+	// The dock fixes our height after reserving the composer and other controls.
+	// Share the space below the box, including a blank row before each picture.
+	const pictures = strip.children();
+	for (const [index, image] of pictures.entries()) {
+		const room = cx.height === undefined ? undefined : cx.height - rows.length;
+		if (room !== undefined && room < 2) break;
+		const height = room === undefined ? undefined : Math.max(1, Math.floor(room / (pictures.length - index)) - 1);
+		const preview = cx.paint(image, width, height).rows;
+		if (preview.some(holdsImage)) rows.push("", ...preview);
 	}
-	return { rows };
+	return { rows, fittable: true };
 }
 
 defineRolePainter("col", "omp.overlay.btw", paintSheet);

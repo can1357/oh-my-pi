@@ -30,7 +30,7 @@ import { type BtwNoteAction, type BtwNoteHost } from "../view-model/overlays/btw
 import { sanitizeErrorLine } from "../view-model/chrome/error-block";
 import type { AgentViewSession, AgentViewSessionManager } from "../../session/agent-session-handle";
 import type { DroppedPrompt } from "../../session/agent-session-types";
-import { cfgBtwInject, cfgTerminalShowImages } from "../settings";
+import { cfgBtwInject } from "../settings";
 import type { InteractiveModeContext } from "../types";
 import { feedback } from "../view-model/chrome/status-notice";
 
@@ -136,6 +136,8 @@ export class BtwController {
 	readonly #awaitingExtensions = new Set<string>();
 
 	constructor(private readonly ctx: InteractiveModeContext) {}
+
+	readonly #showImages = () => this.ctx.assistantImagesVisible;
 
 	/** /btw asks about the transcript on screen: the focused agent's session, else main. */
 	get #sessionManager(): AgentViewSessionManager {
@@ -678,7 +680,7 @@ export class BtwController {
 		const panel = new BtwHistoryModel({
 			records: this.#historyRecords(store),
 			// The terminal history reader scrolls two columns side by side; graphics need whole rows.
-			showImages: this.ctx.shell.native() && cfgTerminalShowImages.get(this.ctx.settings),
+			showImages: this.ctx.shell.native() ? this.#showImages : undefined,
 			onClose: () => this.#historyOverlay?.close(),
 			onCopy: record => {
 				const answer = getBtwCopyText(record);
@@ -779,7 +781,8 @@ export class BtwController {
 		this.ctx.shell.dock.slot("btw").set(() =>
 			BtwPanel({
 				question: btwQuestionText(request),
-				images: cfgTerminalShowImages.get(this.ctx.settings) ? request.images : undefined,
+				images: request.images,
+				showImages: this.#showImages,
 				state: request.panel,
 				canFollowUp: () => this.canFollowUp(),
 				canBranch: () => this.canBranch(),
@@ -913,7 +916,7 @@ export class BtwController {
 			() =>
 				BtwNote({
 					record: note.record,
-					showImages: cfgTerminalShowImages.get(this.ctx.settings),
+					showImages: this.#showImages,
 					folded: note.folded,
 					active: () => this.#focus() === id,
 					revision: note.revision,

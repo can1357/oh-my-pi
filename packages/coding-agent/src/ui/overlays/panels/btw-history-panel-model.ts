@@ -5,7 +5,7 @@
  * look; the terminal painter records the geometry paging and the wheel use.
  */
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { type KeyEvent, type ScrollRequest, signal, untrack } from "@oh-my-pi/pi-tui";
+import { type Accessor, type KeyEvent, type ScrollRequest, signal, untrack } from "@oh-my-pi/pi-tui";
 import { holdText, SpaceHoldGesture, type SpaceHoldHandler } from "../../../config/keybindings/space-hold";
 import type { BtwInjectState } from "../../../modes/view-model/overlays/btw-inject";
 import { compactImageMarkers, formatVisionMarker } from "../../../modes/view-model/prompt/composer-attachments";
@@ -38,7 +38,7 @@ export interface BtwHistoryInject {
 
 export interface BtwHistoryOptions {
 	readonly records: readonly BtwHistoryRecord[];
-	readonly showImages?: boolean;
+	readonly showImages?: Accessor<boolean>;
 	readonly onClose: () => void;
 	readonly onCopy: (record: BtwHistoryRecord) => void;
 	readonly onCancel: (record: BtwHistoryRecord) => void;

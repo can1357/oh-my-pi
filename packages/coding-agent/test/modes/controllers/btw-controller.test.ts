@@ -14,7 +14,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { Shell, type TranscriptBlock } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
 import * as clipboard from "@oh-my-pi/pi-coding-agent/utils/clipboard";
 import { replaceTabs } from "@oh-my-pi/pi-coding-agent/utils/text-width";
-import { jsx, type UiNode } from "@oh-my-pi/pi-tui";
+import { isUiNode, jsx, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { TerminalImages } from "@oh-my-pi/pi-tui/driver/images/store";
 import { driverImages } from "@oh-my-pi/pi-tui/term/backend";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
@@ -47,6 +47,7 @@ type Session = InteractiveModeContext["session"];
 type Ctx = InteractiveModeContext & {
 	setTestLeafId(nextLeafId: string | null): void;
 	setTestSessionId(nextSessionId: string): void;
+	setShowImages(visible: boolean): void;
 };
 
 const reply = (text: string): TurnResult => ({ replyText: text, assistantMessage: assistantMessage(text) });
@@ -87,11 +88,16 @@ const focus = (ctx: InteractiveModeContext, session: Session) =>
 function makeCtx(session: Session, settings: Readonly<Record<string, unknown>> = {}): Ctx {
 	let leafId: string | null = "leaf-1";
 	let sessionId = "session-1";
+	const showImages = signal(settings["terminal.showImages"] !== false);
 	return {
 		...btwShellMembers(new Shell()),
 		keybindings: KeybindingsManager.inMemory(),
 		session,
 		settings: Settings.isolated(settings),
+		get assistantImagesVisible() {
+			return showImages();
+		},
+		setShowImages: showImages.set,
 		sessionManager: {
 			getLeafId: () => leafId,
 			getSessionId: () => sessionId,
@@ -283,7 +289,7 @@ describe("BtwController", () => {
 		expect(note.text()).not.toContain("paste.png");
 	});
 
-	it("keeps the image label without a preview when inline images are off", async () => {
+	it("toggles the preview on an existing Tern note without losing the label", async () => {
 		const ctx = makeCtx(fakeSession(answering()), { "terminal.showImages": false });
 		await using ui = await nativeShell(ctx.shell);
 		const controller = track(new BtwController(ctx));
@@ -291,17 +297,83 @@ describe("BtwController", () => {
 		await drain();
 		expect(noteIn(ctx.shell).text()).toMatch(/Explain .*#1 please/);
 		expect(() => ui.node("image")).toThrow("No image");
+		ctx.setShowImages(true);
+		expect(ui.node("image").p).toMatchObject({ w: 1, h: 1 });
+		ctx.setShowImages(false);
+		expect(() => ui.node("image")).toThrow("No image");
+		expect(noteIn(ctx.shell).text()).toMatch(/Explain .*#1 please/);
 	});
 
-	it("draws the picture below the terminal panel only with graphics and keeps history labels compact", async () => {
-		const { ctx, controller } = await ask({ question: `${imageQuestion} [Image #2]`, images: [picture] });
-		const panel = ctx.shell.dock.slot("btw").view() as UiNode;
+	it("keeps a pasted image with its follow-up in the Tern note and history reader", async () => {
+		const ctx = makeCtx(fakeSession(answering()));
+		await using ui = await nativeShell(ctx.shell);
+		const controller = track(new BtwController(ctx));
+		await controller.start("Original?");
+		await drain();
+		const note = noteIn(ctx.shell);
+		note.press("btw-focus");
+		expect(await controller.submitFollowUp("Compare [Image #1]", [picture])).toBe(true);
+		await drain();
+
+		const checkTurns = (role: string) => {
+			const opening = ui.node("col", "turn-0");
+			const followUp = ui.node("col", "turn-1");
+			expect(followUp.p.role).toBe(role);
+			expect(ui.children(opening).some(child => child.p.role === "omp.user.images")).toBe(false);
+			const [question, previews] = ui.children(followUp);
+			expect(question?.p.text).toMatch(/^Compare .*#1$/);
+			expect(previews?.c).toContain(ui.node("image").id);
+		};
+		checkTurns("omp.btw.note.turn");
+		note.press("btw-fold");
+		note.press("btw-history");
+		checkTurns("omp.btw.turn");
+		ctx.setShowImages(false);
+		expect(() => ui.node("image")).toThrow("No image");
+		ctx.setShowImages(true);
+		checkTurns("omp.btw.turn");
+	});
+
+	it("fits multiple terminal previews in the rows left below the answer", async () => {
+		const data = await new Bun.Image(Buffer.from(picture.data, "base64")).resize(320, 320).png().toBase64();
+		const large = { ...picture, data };
+		const { ctx } = await ask({
+			question: `${imageQuestion} [Image #2]`,
+			images: [large, large],
+		});
+		const panel = ctx.shell.dock.slot("btw").view();
+		if (!isUiNode(panel)) throw new Error("Expected a mounted /btw panel");
 		const capabilities = () => KITTY;
 		const images = driverImages(new TerminalImages({ capabilities }), capabilities);
-		const rows = paintNode(staticEnvironment(currentTheme(), { images }), panel, 100).rows;
-		expect(rows.at(-1)).toContain("\x1b_Ga=p");
+		const env = staticEnvironment(currentTheme(), { images });
+		const natural = paintNode(env, panel, 100);
+		expect(natural.fittable).toBe(true);
+		expect(natural.rows.at(-1)).toContain("\x1b_Ga=p");
 		const plain = paintNode(staticEnvironment(currentTheme()), panel, 100).rows;
 		expect(plain.join("\n").match(/#1/g)).toHaveLength(1);
+		const height = plain.length + 6;
+		const fitted = paintNode(env, panel, 100, height).rows;
+		expect(fitted.length).toBeLessThanOrEqual(height);
+		expect(fitted.slice(0, plain.length).join("\n")).toBe(plain.join("\n"));
+		// Kitty places each row separately. Count the starts of the two pictures.
+		expect(fitted.filter((row, i) => fitted[i - 1] === "" && row.includes("\x1b_Ga=p"))).toHaveLength(2);
+		expect(paintNode(env, panel, 100, plain.length + 1).rows).toEqual(plain);
+	});
+
+	it("keeps labels compact without graphics, with previews hidden and in terminal history", async () => {
+		const { ctx, controller } = await ask({ question: `${imageQuestion} [Image #2]`, images: [picture] });
+		const panel = ctx.shell.dock.slot("btw").view();
+		if (!isUiNode(panel)) throw new Error("Expected a mounted /btw panel");
+		const capabilities = signal<typeof KITTY>({ ...KITTY, images: null });
+		const images = driverImages(new TerminalImages({ capabilities }), capabilities);
+		const env = staticEnvironment(currentTheme(), { images });
+		const plain = paintNode(staticEnvironment(currentTheme()), panel, 100).rows;
+		expect(paintNode(env, panel, 100).rows).toEqual(plain);
+		capabilities.set(KITTY);
+		ctx.setShowImages(false);
+		expect(paintNode(env, panel, 100).rows).toEqual(plain);
+		ctx.setShowImages(true);
+		expect(paintNode(env, panel, 100).rows.at(-1)).toContain("\x1b_Ga=p");
 		const inline = inlineText(ctx.shell);
 		await controller.start("");
 		for (const text of [inline, historySheet(ctx.shell).text(120)]) {

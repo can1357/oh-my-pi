@@ -21,7 +21,7 @@ import { BtwImages, btwQuestionText } from "./btw-question";
 
 export interface BtwNoteProps {
 	readonly record: Accessor<BtwHistoryRecord>;
-	readonly showImages?: boolean;
+	readonly showImages?: Accessor<boolean>;
 	readonly folded: Accessor<boolean>;
 	/** The note the composer's follow-ups go to. */
 	readonly active?: Accessor<boolean>;
@@ -127,7 +127,7 @@ export function BtwNote(props: BtwNoteProps): JSXNode {
 					{getBtwTurns(record).map((turn, index) => (
 						<col key={`turn-${index}`} role="omp.btw.note.turn" gap="sm">
 							{index > 0 && <md role="omp.btw.followup" text={btwQuestionText(turn)} />}
-							{props.showImages !== false && <BtwImages images={turn.images} />}
+							<BtwImages images={turn.images} showImages={props.showImages} />
 							<BtwTurnBody turn={turn} inject={props.host.injectState(record, index)} />
 						</col>
 					))}

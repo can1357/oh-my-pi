@@ -10,7 +10,7 @@
  * The terminal draws its own boxed sheet from the same model
  * (`styles/panels/btw-history-panel.ts`).
  */
-import { type JSXNode, untrack } from "@oh-my-pi/pi-tui";
+import { type Accessor, type JSXNode, untrack } from "@oh-my-pi/pi-tui";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
 import { sanitizeDisplayLine, sanitizeDisplayText } from "../../../extensibility/inventory/display-text";
 import { sanitizeErrorLine } from "../../../modes/view-model/chrome/error-block";
@@ -119,7 +119,7 @@ function HistoryList(props: { readonly model: BtwHistoryModel }): JSXNode {
 
 function Turn(props: {
 	readonly turn: BtwHistoryTurn;
-	readonly showImages?: boolean;
+	readonly showImages?: Accessor<boolean>;
 	readonly index: number;
 	readonly block: InjectBlock | undefined;
 	readonly topicCreatedAt: number;
@@ -157,7 +157,7 @@ function Turn(props: {
 				text={sanitizeDisplayText(btwQuestionText(turn))}
 				role={index === 0 ? "omp.btw.question" : "omp.btw.followup"}
 			/>
-			{props.showImages && <BtwImages images={turn.images} />}
+			{props.showImages && <BtwImages images={turn.images} showImages={props.showImages} />}
 			<text role="omp.btw.meta" spans={meta} truncate="end" lines={1} />
 			{answer && (
 				<col key="answer" role="omp.btw.answer">
