@@ -1776,6 +1776,8 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 	/**
 	 * Ids of yield calls announced (by their assistant message or their start) whose result has not
 	 * landed. A message can carry several, so the budget check stays deferred until the last one ends.
+	 * Cursor exec-resolved calls already ran while their message streamed, so they are never added;
+	 * ids whose end never arrives are dropped at the next assistant `message_start`.
 	 */
 	const pendingYieldCalls = new Set<string>();
 	/**

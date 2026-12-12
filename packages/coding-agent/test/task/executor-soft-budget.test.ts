@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
+import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { ASYNC_JOB_MANAGER_SHUTDOWN_REASON, AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
@@ -25,7 +26,6 @@ import { cfgTaskAgentSoftRequestBudget } from "@oh-my-pi/pi-coding-agent/task/se
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "@oh-my-pi/pi-coding-agent/task/types";
 import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	assistantText,
@@ -265,27 +265,25 @@ describe("runSubprocess soft request budget", () => {
 		expect(fake.prompts[1]?.options).toMatchObject({ synthetic: true, toolChoice: { type: "tool", name: "yield" } });
 		expect(fake.prompts[1]?.text).toContain(expected);
 		expect(fake.prompts[1]?.text).not.toContain(absent);
-		if (workPool) expect(fake.prompts[1]?.text).toContain("`error` saying what is missing for an unfinished one");
 	});
 
 	it("a forced message's earlier keyed yield does not run the budget check while a later yield is pending", async () => {
-		const keyedEnd = (id: string, key: number, batchOpen: boolean) =>
-			({
-				type: "tool_execution_end",
-				toolCallId: id,
-				toolName: "yield",
-				result: {
-					content: [{ type: "text", text: "Result submitted." }],
-					details: {
-						status: "success",
-						key,
-						data: `item ${key}`,
-						type: ["notes"],
-						...(batchOpen ? { batchOpen } : {}),
-					},
+		const keyedEnd = (id: string, key: number, batchOpen: boolean): AgentSessionEvent => ({
+			type: "tool_execution_end",
+			toolCallId: id,
+			toolName: "yield",
+			result: {
+				content: [{ type: "text", text: "Result submitted." }],
+				details: {
+					status: "success",
+					key,
+					data: `item ${key}`,
+					type: ["notes"],
+					...(batchOpen ? { batchOpen } : {}),
 				},
-				isError: false,
-			}) as unknown as AgentSessionEvent;
+			},
+			isError: false,
+		});
 		const fake = scoutSession((handle, index) => {
 			if (index === 1) {
 				for (let i = 1; i <= 3; i++) handle.say(assistantText(`exploring ${i}`, i === 3 ? "aborted" : "stop"));

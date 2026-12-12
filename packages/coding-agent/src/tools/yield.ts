@@ -545,8 +545,8 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 				}
 			}
 		}
-		// Outside a batch there is no later call to consult the record.
-		if (context?.toolCall) this.#acceptedCalls(context).add(toolCallId);
+		// Only a forced batch yield consults the record (to find a rejected earlier call).
+		if (forcedBatchYield && context?.toolCall) this.#acceptedCalls(context).add(toolCallId);
 		// A cancelled submission never breaks a streak of rejected attempts. An error
 		// report or data-less finalize ends the empty streak, but did not validate data.
 		this.#emptyResultFailures = 0;

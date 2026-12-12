@@ -1,8 +1,9 @@
 import { describe, expect, it } from "bun:test";
-import type { AgentToolContext } from "@oh-my-pi/pi-agent-core";
+import type { AgentToolContext, ToolCallContext } from "@oh-my-pi/pi-agent-core";
 import type { ToolCall } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { YieldTool } from "@oh-my-pi/pi-coding-agent/tools/yield";
@@ -17,19 +18,7 @@ describe("workpool yields under the forced last reminder", () => {
 
 	it("accepts every keyed yield of one message, then ends the run", async () => {
 		const owner: { session?: AgentSession } = {};
-		const tools: ToolSession = {
-			cwd: harness.cwd,
-			hasUI: false,
-			getSessionFile: () => null,
-			getSessionSpawns: () => "*",
-			settings: Settings.isolated({ "lsp.enabled": false }),
-			getWorkPoolYieldItems: () => [
-				{ id: "p#1", index: 1 },
-				{ id: "p#2", index: 2 },
-				{ id: "p#3", index: 3 },
-			],
-			getAgentSession: () => owner.session,
-		};
+		const tools = toolSession(owner, 3);
 		const { session } = harness.create({
 			tools: [new YieldTool(tools)],
 			mock: {
@@ -38,7 +27,7 @@ describe("workpool yields under the forced last reminder", () => {
 					{ content: [yieldCall("c", { key: 3, data: "three" })] },
 				],
 			},
-			agent: { getToolContext: toolCall => ({ toolCall }) as AgentToolContext },
+			agent: { getToolContext: toolContext },
 		});
 		owner.session = session;
 		session.forcedFinalYield = true;
@@ -58,7 +47,7 @@ describe("workpool yields under the forced last reminder", () => {
 
 	it("keeps the run open when the earlier yield of the last message was rejected, so its key is resent", async () => {
 		const owner: { session?: AgentSession } = {};
-		const tools = toolSession(owner, true);
+		const tools = toolSession(owner, 2);
 		const { session } = harness.create({
 			tools: [new YieldTool(tools)],
 			mock: {
@@ -73,7 +62,7 @@ describe("workpool yields under the forced last reminder", () => {
 					{ content: [yieldCall("c", { key: 1, data: "one" })] },
 				],
 			},
-			agent: { getToolContext: toolCall => ({ toolCall }) as AgentToolContext },
+			agent: { getToolContext: toolContext },
 		});
 		owner.session = session;
 		session.forcedFinalYield = true;
@@ -92,19 +81,29 @@ describe("workpool yields under the forced last reminder", () => {
 		expect(requests).toBe(2);
 	});
 
-	function toolSession(owner: { session?: AgentSession }, workPool: boolean): ToolSession {
+	function toolContext(toolCall?: ToolCallContext): AgentToolContext {
+		return {
+			sessionManager: SessionManager.inMemory(harness.cwd),
+			modelRegistry: harness.modelRegistry,
+			model: undefined,
+			isIdle: () => true,
+			hasQueuedMessages: () => false,
+			abort: () => {},
+			toolCall,
+		};
+	}
+
+	function toolSession(owner: { session?: AgentSession }, workPoolItems: number): ToolSession {
 		return {
 			cwd: harness.cwd,
 			hasUI: false,
 			getSessionFile: () => null,
 			getSessionSpawns: () => "*",
 			settings: Settings.isolated({ "lsp.enabled": false, "edit.mode": "replace", "edit.enforceSeenLines": false }),
-			...(workPool
+			...(workPoolItems > 0
 				? {
-						getWorkPoolYieldItems: () => [
-							{ id: "p#1", index: 1 },
-							{ id: "p#2", index: 2 },
-						],
+						getWorkPoolYieldItems: () =>
+							Array.from({ length: workPoolItems }, (_, i) => ({ id: `p#${i + 1}`, index: i + 1 })),
 					}
 				: {}),
 			getAgentSession: () => owner.session,
@@ -134,11 +133,11 @@ describe("workpool yields under the forced last reminder", () => {
 		],
 	])("ends the run on the first yield with %s", async (_name, workPool, later, content) => {
 		const owner: { session?: AgentSession } = {};
-		const tools = toolSession(owner, workPool);
+		const tools = toolSession(owner, workPool ? 2 : 0);
 		const { session } = harness.create({
 			tools: [new YieldTool(tools), new WriteTool(tools)],
 			mock: { responses: [{ content }] },
-			agent: { getToolContext: toolCall => ({ toolCall }) as AgentToolContext },
+			agent: { getToolContext: toolContext },
 		});
 		owner.session = session;
 		session.forcedFinalYield = true;
