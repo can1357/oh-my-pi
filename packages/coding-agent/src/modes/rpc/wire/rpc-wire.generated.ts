@@ -899,8 +899,8 @@ export interface LogoutAccount {
 }
 
 export interface LogoutAccountConnection {
-	/** Label for the action that disconnects the account at the provider. */
-	disconnectLabel: string;
+	/** Label for the action that disconnects the account at the provider. Absent when this client cannot disconnect remotely (e.g. a broker-held grant) and only local sign-out plus Manage remain. */
+	disconnectLabel?: string;
 	/** Provider page where the connection can be managed. */
 	manage?: LogoutAccountLink;
 }

@@ -184,6 +184,25 @@ function childEnv(homeDir: string, extra: Record<string, string> = {}): Record<s
 	};
 }
 
+/**
+ * Stub the native browser openers (`open` on macOS, `xdg-open` on Linux)
+ * that `openPath` spawns by bare name from `PATH`: logging scripts in a
+ * temp `bin` dir, prepended to the child `PATH`, so no real browser can
+ * ever open during E2E regardless of platform.
+ */
+function stubNativeOpeners(root: TempDir): { binDir: string; logPath: string } {
+	const binDir = root.join("bin");
+	const logPath = root.join("opener.log");
+	fs.mkdirSync(binDir, { recursive: true });
+	const script = `#!/bin/sh\nprintf '%s\\n' "$0 $*" >> ${JSON.stringify(logPath)}\nexit 0\n`;
+	for (const name of ["open", "xdg-open"]) {
+		const file = path.join(binDir, name);
+		fs.writeFileSync(file, script);
+		fs.chmodSync(file, 0o755);
+	}
+	return { binDir, logPath };
+}
+
 function spawnCli(agentDir: string, args: string[], env: Record<string, string>) {
 	fs.mkdirSync(agentDir, { recursive: true });
 	if (env.HOME) fs.mkdirSync(env.HOME, { recursive: true });
@@ -224,6 +243,33 @@ describe("kilo UTS CLI end-to-end", () => {
 		expect(stderr).toContain("blocked fetch to non-loopback host example.com");
 	});
 
+	it("native opener stubs shadow the real open/xdg-open on PATH", async () => {
+		const root = TempDir.createSync("omp-kilo-opener-stub-");
+		cleanup = async () => {
+			await root.remove();
+		};
+		const stub = stubNativeOpeners(root);
+		const pathEnv = `${stub.binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`;
+		const proc = Bun.spawn(
+			[
+				process.execPath,
+				"-e",
+				'const a = Bun.spawn(["xdg-open", "https://uts.kiloapps.io/authorize?probe=xdg"]); const b = Bun.spawn(["open", "https://uts.kiloapps.io/authorize?probe=open"]); console.log(await a.exited, await b.exited);',
+			],
+			{ env: { PATH: pathEnv }, stdout: "pipe", stderr: "pipe", timeout: 30_000 },
+		);
+		const [stdout, stderr, code] = await Promise.all([
+			new Response(proc.stdout).text(),
+			new Response(proc.stderr).text(),
+			proc.exited,
+		]);
+		expect(code, stderr).toBe(0);
+		expect(stdout).toContain("0 0");
+		const log = fs.readFileSync(stub.logPath, "utf8");
+		expect(log).toContain("xdg-open https://uts.kiloapps.io/authorize?probe=xdg");
+		expect(log).toContain("open https://uts.kiloapps.io/authorize?probe=open");
+	});
+
 	it("preload lets loopback fetches through to the real fetch", async () => {
 		const proc = Bun.spawn(
 			[
@@ -256,9 +302,11 @@ describe("kilo UTS CLI end-to-end", () => {
 			fixture.server.stop(true);
 			await root.remove();
 		};
+		const openerStub = stubNativeOpeners(root);
 		const baseEnv = childEnv(root.join("home"), {
 			PI_CODING_AGENT_DIR: agentDir,
 			KILO_E2E_FIXTURE_BASE: fixture.base,
+			PATH: `${openerStub.binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
 		});
 
 		// Loopback login (desktop): the authorize URL names the child's
@@ -277,6 +325,13 @@ describe("kilo UTS CLI end-to-end", () => {
 		expect(loginLines.seen.join("\n")).toContain("Logged in");
 		const tokenPost = fixture.requests.find(r => r.path === "/token" && r.body.includes("authorization_code"));
 		expect(new URLSearchParams(tokenPost?.body ?? "").get("code_verifier")).toBeTruthy();
+		// Any browser-open attempt hit the logging stub (never a real opener);
+		// every captured line must be the authorize URL the flow advertised.
+		if (fs.existsSync(openerStub.logPath)) {
+			for (const line of fs.readFileSync(openerStub.logPath, "utf8").trim().split("\n")) {
+				if (line) expect(line).toContain(`${UTS_ISSUER}/authorize?`);
+			}
+		}
 
 		// `token kilo --list` names the account with its org.
 		const list = await runToExit(spawnCli(agentDir, ["token", "kilo", "--list"], { ...baseEnv, CI: "true" }));
@@ -348,16 +403,24 @@ describe("kilo UTS CLI end-to-end", () => {
 			fixture.server.stop(true);
 			await root.remove();
 		};
+		const openerStub = stubNativeOpeners(root);
 		const proc = spawnCli(
 			agentDir,
 			["login", "kilo"],
 			childEnv(root.join("home"), {
 				PI_CODING_AGENT_DIR: agentDir,
 				KILO_E2E_FIXTURE_BASE: fixture.base,
+				PATH: `${openerStub.binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
 				SSH_CONNECTION: "203.0.113.1 22",
 			}),
 		);
 		const done = await runToExit(proc);
+		// The device flow does attempt to open the device page, but only the
+		// logging stub can capture it: every line must be the device URL.
+		expect(fs.existsSync(openerStub.logPath)).toBe(true);
+		for (const line of fs.readFileSync(openerStub.logPath, "utf8").trim().split("\n")) {
+			expect(line).toContain(`${UTS_ISSUER}/device`);
+		}
 		expect(done.stdout).toContain(`${UTS_ISSUER}/device`);
 		expect(done.stdout).toContain("Enter code: ABCD-EFGH");
 		expect(done.stdout).toContain("Logged in");

@@ -2305,6 +2305,14 @@ export class SessionAdvisors {
 				})
 			: AIError.classify(error, currentModel.api);
 		if (AIError.is(errorId, AIError.Flag.Abort) || AIError.is(errorId, AIError.Flag.UserInterrupt)) return false;
+		// Every Kilo Gateway 403 is bound to the credential's account/org
+		// choice, even with usage/policy wording: short-circuit before any
+		// quota mutation or sibling rotation, mirroring turn-recovery.
+		const kilo403 =
+			currentModel.provider === "kilo" &&
+			(assistantFailure?.errorStatus ??
+				(assistantFailure ? AIError.status({ message }) : extractHttpStatusFromError(error))) === 403;
+		if (kilo403) return false;
 		// Text-ambiguous overflows waive the veto; usage-backed do not — see AIError.isTextAmbiguousContextOverflow (#9235).
 		const contextWindow = currentModel.contextWindow ?? 0;
 		const overflowVeto =
