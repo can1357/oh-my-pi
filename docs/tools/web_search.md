@@ -44,7 +44,7 @@
    - `packages/coding-agent/src/web/search/providers/keenable.ts` — Keenable search adapter (keyed or keyless public endpoint).
    - `packages/coding-agent/src/web/search/providers/sofya.ts` — Sofya search adapter.
    - `packages/coding-agent/src/web/search/providers/xai.ts` — xAI Responses web and X search adapter.
-   - `packages/coding-agent/src/web/search/providers/zai.ts` — Z.AI remote MCP adapter.
+   - `packages/coding-agent/src/web/search/providers/zai.ts` — Z.AI remote MCP adapter (`web/zai`) and the Web Search API grounding of Z.AI/Zhipu GLM models.
    - `packages/coding-agent/src/web/parallel.ts` — Parallel search/extract HTTP client.
    - `packages/coding-agent/src/web/kagi.ts` — Kagi HTTP client.
    - `packages/coding-agent/src/tools/index.ts` — built-in tool registration and enable flag.
@@ -58,7 +58,7 @@
 | `limit`              | `number`                               | No       | Max results to return. Usually becomes the provider request's result-count parameter when `num_search_results` is absent. TinyFish uses it for paginated fetches before slicing. xAI uses the collapsed value only as a local cap on parsed sources/citations, defaulting to `10` and max `30`.                        |
 | `max_tokens`         | `number`                               | No       | Token cap passed through by Anthropic, Gemini, OpenAI Responses, xAI, and Perplexity API-key mode. Ignored by the other providers.                                                                                                                                                                                     |
 | `temperature`        | `number`                               | No       | Passed through only by Anthropic models that support sampling parameters, Gemini, xAI, and Perplexity API-key mode. Ignored or omitted by the other provider/model paths.                                                                                                                                              |
-| `num_search_results` | `number`                               | No       | Provider-native search breadth or local result cap, usually taking precedence over `limit`. Perplexity API and OpenRouter use it upstream; Anthropic, Gemini, Codex, OpenAI Responses, and xAI cap parsed sources locally. TinyFish sends a per-page count and paginates. See adapter limits below.                    |
+| `num_search_results` | `number`                               | No       | Provider-native search breadth or local result cap, usually taking precedence over `limit`. Perplexity API and OpenRouter use it upstream; the Z.AI API grounding sends it as `count` and also caps parsed sources locally; Anthropic, Gemini, Codex, OpenAI Responses, and xAI cap parsed sources locally. TinyFish sends a per-page count and paginates. See adapter limits below. |
 | `provider`           | `"auto"` or a chain search family       | No       | Offered only while `providers.webSearchProviderChoice` is on (default off), and ignored otherwise. Choices are the search families of the configured `web` chain: the engine id of a `web/<engine>` entry (`hosted` for `web/hosted`), or a chat model's grounding (`xai`, `anthropic`, …). The named family's chain entries run in chain order; the call fails instead of falling back to another family. `auto` or omission walks the whole chain. |
 
 The schema does not impose integer, positivity, or range constraints on numeric fields; provider adapters apply their own caps. The built-in tool is read-approved, strict-schema, and discoverable.
@@ -101,7 +101,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
 2. `executeSearch()` builds the candidate pool with `roleCandidatePool("web", …)`: available models the `web` role accepts, i.e. `web/*` search-engine catalog models (kind `search`) and chat models that declare a `webSearch` grounding. It then orders candidates:
    - if the CLI selector is set (`omp q --model <selector>`, passed to `executeSearch()` apart from the tool arguments), that selector resolves to at most one candidate, marked explicit;
    - otherwise `resolveRoleChain("web", …)` (`packages/coding-agent/src/config/model-resolver.ts`) yields the `web` role chain described under [Provider selection](#modes--variants). With `providers.webSearchProviderChoice` on, a `provider` other than `auto` keeps only that family's entries; a family absent from the chain is refused before any query.
-3. `web/hosted` expands to the active model's same-provider `webSearchModel` swap when available, then the active model itself, retaining only models with grounding. A failed swap falls through to the active model. An unexpandable placeholder is skipped automatically or fails explicitly. Each remaining candidate lazily loads its search engine or grounding backend (`gemini`, `anthropic`, `codex`, `openai`, `xai`, `openrouter`). Explicit candidates use `isExplicitlyAvailable()`, automatic ones use `isAvailable()`; unavailable explicit candidates record a failure while automatic ones are skipped.
+3. `web/hosted` expands to the active model's same-provider `webSearchModel` swap when available, then the active model itself, retaining only models with grounding. A failed swap falls through to the active model. An unexpandable placeholder is skipped automatically or fails explicitly. Each remaining candidate lazily loads its search engine or grounding backend (`gemini`, `anthropic`, `codex`, `openai`, `xai`, `openrouter`, `zai-api`). Explicit candidates use `isExplicitlyAvailable()`, automatic ones use `isAvailable()`; unavailable explicit candidates record a failure while automatic ones are skipped.
    GPT-5+ models on OpenAI Responses and Codex Responses use `gpt-6-luna` as the same-provider hosted-search swap target. OpenAI healthcare configurations (`*-healthcare`) target themselves instead, so their search reaches the dedicated clinical index.
    If the swap has the active model's provider and id, only the active model is attempted, preserving session-specific configuration even when it is a separate object from the catalog entry.
 4. If no candidate was available and none failed, `executeSearch()` returns `Error: No web search model configured.` (or `No web search model matches selector "<model>".` when `params.model` was given) with `details.response.provider = "none"`.
@@ -117,7 +117,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
 8. If a provider throws, `executeSearch()` records the error and tries the next provider. There is no provider-level parallel fan-out; fallback is sequential.
 9. After all candidates fail, `formatSearchProviderFailure()` normalizes each error:
    - Anthropic `404` becomes `Anthropic web search returned 404 (model or endpoint not found).`
-   - `401`/`403` become `<Provider> authorization failed ...` except Z.AI, which preserves its raw message.
+   - `401`/`403` become `<Provider> authorization failed ...` except Z.AI (`web/zai` and the `zai-api` grounding), which preserves its raw message.
    - other `SearchProviderError`s surface `error.message`.
 10.   If more than one provider failed, the final message is `All web search providers failed: <provider/error>; ...`; otherwise it is just the normalized last error.
 
@@ -198,6 +198,14 @@ Each provider search transport receives a hard timeout from `providers.webSearch
       - Fallback chain inside the provider: tries `{query,count}`, then `{search_query,count}`, then `{search_query, search_engine:"search-prime", count}` when earlier attempts fail with argument-shape errors.
       - `limit` and `num_search_results` are collapsed together before dispatch.
       - Output may include parsed free-text `answer`, `sources`, `requestId`.
+   - **Z.AI API** (grounding) — `packages/coding-agent/src/web/search/providers/zai.ts`
+      - Availability: credentials for the selected `zai` or `zhipu-coding-plan` model. Both providers declare `web-search "zai-api"` in their KDL, so `web/hosted` reaches it from a GLM session on the session's own key, and their models are selectable `web` candidates. GLM models served by other hosts do not get it.
+      - Querying: POST `<origin of model.baseUrl>/api/paas/v4/web_search` ([Web Search API](https://docs.z.ai/api-reference/tools/web-search)) with the model's configured headers and its key as a Bearer token. `api.z.ai` gets `search_engine: "search-prime"`, `search_query`, and `count`. The mainland endpoint (`open.bigmodel.cn`, [网络搜索](https://docs.bigmodel.cn/api-reference/%E5%B7%A5%E5%85%B7-api/%E7%BD%91%E7%BB%9C%E6%90%9C%E7%B4%A2)) lists no `search-prime` and requires `search_intent`, so it gets `search_engine: "search_pro"` and `search_intent: false`; its docs recommend queries of at most 70 characters.
+      - Directives are re-emitted inline in the same operator syntax as `web/zai`; no `search_domain_filter` or `search_recency_filter` is sent, and dates are left to the central post-filter. `recency`, `max_tokens`, and `temperature` are not used.
+      - `num_search_results ?? limit` becomes `count`: default `10`, clamped to `1..50`, rounded down to an integer. The API reference documents `count` only for `search_pro_jina`, so parsed sources are also capped at `count` locally.
+      - `search_result[]` (`title`, `link`, `content`, `media`, `publish_date`) become `sources`; there is no answer. Output: `sources`, `requestId`, `usage.searchRequests: 1`, `authMode: "api_key"`.
+      - Z.AI prices the Web Search API per search ([$0.01 per use](https://docs.z.ai/guides/overview/pricing)). HTTP failures keep Z.AI's business `code` and `message` ([error codes](https://docs.z.ai/api-reference/api-code)), e.g. `1113` when the account has no balance or resource package for it; Z.AI answers quota errors with `429`, which also starts the chain's five-minute cooldown for that model.
+      - A refusal is not retried and does not rotate or block the credential: on the same key, the standard endpoint can bill a Coding Plan account's balance while chat draws plan quota ([API key management](https://docs.z.ai/devpack/notice/api-key-management)), so a search refusal says nothing about the chat credential.
    - **Exa** — `packages/coding-agent/src/web/search/providers/exa.ts`
       - Availability: available unless `exa.enabled=false`. `EXA_API_KEY` or a stored credential for `exa` selects the API; otherwise search uses the public MCP, which counts as keyless. A configured credential that fails to resolve errors instead of downgrading to the MCP.
       - Querying: POST `https://api.exa.ai/search` with the resolved Exa API key, otherwise JSON-RPC `tools/call` against `https://mcp.exa.ai/mcp` for remote MCP tool `web_search_exa`. With a key, `exa.searchMode` picks the request: `lite` (default) sends `type: "lite"` with `contents.highlights` capped at 500 characters per result; `full` sends `type: "auto"` with per-result `contents.summary`, which Exa bills per page.
@@ -327,7 +335,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
 - Keenable result count: default `10`, max `50` (`packages/coding-agent/src/web/search/providers/keenable.ts`).
 - Sofya result count: default `10`, max `20` (`packages/coding-agent/src/web/search/providers/sofya.ts`).
 - TinyFish count: default `10`, max `20`; sends at most `10` results per page, fetching pages `0..10` until enough unique sources or a short page.
-- Jina count: default `5`, max `20`; OpenRouter plugin breadth: default `5`.
+- Jina count: default `5`, max `20`; OpenRouter plugin breadth: default `5`; Z.AI API grounding `count`: default `10`, max `50`.
 - DuckDuckGo result count: default `10`, max `20` (`packages/coding-agent/src/web/search/providers/duckduckgo.ts`).
 - Startpage / Google / Ecosia / Mojeek result count: default `10`, max `20` (their `providers/*.ts` modules).
 - Public Web result count: default `15`, max `30`; fan-out soft deadline `5s`, hard cap `30s` (`packages/coding-agent/src/web/search/providers/public.ts`).
@@ -354,7 +362,7 @@ Each provider search transport receives a hard timeout from `providers.webSearch
    - Perplexity: no admitted auth method raises `SearchProviderError("perplexity", ..., 401)`; ask-stream `error_code` events also become provider errors.
    - Gemini: auth refresh and HTTP retries are internal; exhausted failures surface through the shared provider failure handling.
    - Codex and Gemini both fail if the HTTP response has no body after a `200`.
-   - Z.AI treats malformed SSE/JSON-RPC payloads as provider errors and retries only argument-shape failures across request variants.
+   - Z.AI treats malformed SSE/JSON-RPC payloads as provider errors and retries only argument-shape failures across request variants. The Z.AI API grounding rejects a reply without a `search_result` array with status `502`.
    - SearXNG `findAuth()` can throw configuration errors before any HTTP call if Basic auth fields are incomplete or invalid.
 
 ## Notes

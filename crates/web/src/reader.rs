@@ -2122,8 +2122,18 @@ mod tests {
 	fn jina() -> Options {
 		Options {
 			remote: vec![
-				remote::Backend { kind: remote::Kind::Firecrawl, api_key: None, base_url: None },
-				remote::Backend { kind: remote::Kind::Jina, api_key: None, base_url: None },
+				remote::Backend {
+					kind:     remote::Kind::Firecrawl,
+					api_key:  None,
+					base_url: None,
+					headers:  Vec::new(),
+				},
+				remote::Backend {
+					kind:     remote::Kind::Jina,
+					api_key:  None,
+					base_url: None,
+					headers:  Vec::new(),
+				},
 			],
 			..Options::default()
 		}
@@ -2199,6 +2209,7 @@ mod tests {
 				kind:     remote::Kind::Jina,
 				api_key:  Some("k".to_owned()),
 				base_url: None,
+				headers:  Vec::new(),
 			}],
 			..options
 		};
