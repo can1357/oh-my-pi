@@ -5,7 +5,6 @@ import { getAgentDir, isEnoent, isRecord, withFileLock } from "@oh-my-pi/pi-util
 import * as AIError from "../../error";
 import type { OAuthCredentials } from "./types";
 
-export const CHATGPT_PROVIDER_ID = "openai-chatgpt";
 const STATE_FILENAME = "openai-chatgpt-state.json";
 const HOST_ID = /^urn:uuid:[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 

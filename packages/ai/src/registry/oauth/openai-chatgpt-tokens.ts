@@ -1,6 +1,5 @@
 import { fetchWithRetry, isRecord } from "@oh-my-pi/pi-utils";
-import { createLocalJWKSet, decodeJwt, jwtVerify, type JSONWebKeySet, type JWTVerifyGetKey } from "jose";
-import { readBoundedJson } from "@oh-my-pi/pi-utils/bounded-json";
+import { BoundedJsonReadError, readBoundedJson } from "@oh-my-pi/pi-utils/bounded-json";
 import * as AIError from "../../error";
 import type { OAuthController, OAuthCredentials } from "./types";
 
@@ -17,7 +16,7 @@ const REQUEST_TIMEOUT_MS = 15_000;
 const MAX_RESPONSE_BYTES = 64 * 1024;
 
 type RequestContext = Pick<OAuthController, "signal" | "fetch">;
-type EndpointName = "jwks_uri" | "revocation_endpoint";
+type EndpointName = "revocation_endpoint";
 type TokenGrant = "token-exchange" | "token-refresh";
 const FORM_HEADERS = { Accept: "application/json", "Content-Type": "application/x-www-form-urlencoded" };
 
@@ -39,23 +38,12 @@ function requestSignal(signal?: AbortSignal): AbortSignal {
 		: AbortSignal.timeout(REQUEST_TIMEOUT_MS);
 }
 
-async function request(
-	url: string,
-	init: RequestInit,
-	ctx: RequestContext,
-	rotatingRefresh = false,
-): Promise<Response> {
+async function request(url: string, init: RequestInit, ctx: RequestContext): Promise<Response> {
 	const signal = requestSignal(ctx.signal);
 	let response: Response;
 	try {
 		response = await (ctx.fetch ?? fetch)(url, { ...init, redirect: "error", signal });
 	} catch {
-		if (rotatingRefresh) {
-			throw oauthError("ChatGPT session could not be recovered after refresh. Sign in again.", {
-				kind: "token-refresh",
-				definitive: true,
-			});
-		}
 		if (ctx.signal?.aborted) throw new AIError.LoginCancelledError("OpenAI OAuth request was cancelled.");
 		throw oauthError("OpenAI OAuth request failed.", {
 			kind: signal.aborted ? "timeout" : "polling",
@@ -109,105 +97,64 @@ function entitlement(scope: string, definitive = false): void {
 	}
 }
 
+function decodeClaims(token: string): Record<string, unknown> {
+	const parts = token.split(".");
+	if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2] || !/^[A-Za-z0-9_-]+$/.test(parts[1]!)) {
+		throw new Error("Invalid ID token");
+	}
+	const payload: unknown = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8"));
+	if (!isRecord(payload)) throw new Error("Invalid ID token claims");
+	return payload;
+}
+
 function retainedNonce(token: string | undefined): string | undefined {
 	if (!token) return undefined;
 	try {
-		// This is the previously verified token, used only to compare a refresh nonce if returned.
-		const nonce = decodeJwt(token).nonce;
+		const nonce = decodeClaims(token).nonce;
 		return typeof nonce === "string" ? nonce : undefined;
 	} catch {
 		return undefined;
 	}
 }
 
-type IdTokenVerification = { keys: JWTVerifyGetKey };
-
-/** A rotating successor whose grant succeeded but whose ID token could not yet be verified. */
-export class ChatGPTPendingVerificationError extends AIError.OAuthError {
-	readonly #credential: ChatGPTCredentials;
-
-	constructor(credential: ChatGPTCredentials, cause: AIError.OAuthError) {
-		super("OpenAI ID token verification is temporarily unavailable.", {
-			provider: PROVIDER_ID,
-			kind: cause.kind,
-			status: cause.status,
-			definitive: false,
-			cause,
-		});
-		this.#credential = credential;
-	}
-
-	get credential(): ChatGPTCredentials {
-		return this.#credential;
-	}
-}
-
-async function prepareIdTokenVerification(ctx: RequestContext): Promise<IdTokenVerification> {
-	const url = await discoverEndpoint("jwks_uri", ctx);
-	let keys: JWTVerifyGetKey | undefined;
-	return {
-		keys: async (header, token) => {
-			if (!keys) {
-				try {
-					const response = await request(url.href, { headers: { Accept: "application/json" } }, ctx);
-					if (response.status !== 200) throw new Error("JWKS request failed");
-					const body = await readObject(response);
-					if (!body || !Array.isArray(body.keys) || !body.keys.every(isRecord)) {
-						throw new Error("Invalid JWKS");
-					}
-					keys = createLocalJWKSet(body as unknown as JSONWebKeySet);
-				} catch (error) {
-					if (error instanceof AIError.OAuthError && (error.kind === "polling" || error.kind === "timeout")) {
-						throw error;
-					}
-					throw oauthError("OpenAI ID token verification is temporarily unavailable.", {
-						kind: "polling",
-						definitive: false,
-					});
-				}
-			}
-			return keys(header, token);
-		},
-	};
-}
-
-async function validateIdToken(
+// OIDC Core 3.1.3.7 permits TLS server validation in place of signature
+// validation for an ID token received directly from the token endpoint.
+function validateIdToken(
 	token: string,
 	clientId: string,
-	verification: IdTokenVerification,
-	attempt: { nonce: string } | { prior: ChatGPTCredentials; receivedAt?: number },
-): Promise<{ subject: string; email?: string }> {
+	attempt: { nonce: string } | { prior: ChatGPTCredentials; receivedAt: number },
+): { subject: string; email?: string; hasNonce: boolean } {
 	try {
-		const { payload } = await jwtVerify(token, verification.keys, {
-			issuer: AUTH_ISSUER,
-			audience: clientId,
-			algorithms: ["RS256"],
-			requiredClaims: ["exp", "sub"],
-			currentDate: "prior" in attempt && attempt.receivedAt !== undefined ? new Date(attempt.receivedAt) : undefined,
-		});
+		const payload = decodeClaims(token);
+		const now = ("prior" in attempt ? attempt.receivedAt : Date.now()) / 1000;
+		const aud = payload.aud;
 		if (
-			(payload.azp !== undefined || (Array.isArray(payload.aud) && payload.aud.length > 1)) &&
-			payload.azp !== clientId
+			payload.iss !== AUTH_ISSUER ||
+			!(aud === clientId || (Array.isArray(aud) && aud.length === 1 && aud[0] === clientId)) ||
+			typeof payload.exp !== "number" ||
+			!Number.isFinite(payload.exp) ||
+			payload.exp <= now ||
+			(payload.nbf !== undefined &&
+				(typeof payload.nbf !== "number" || !Number.isFinite(payload.nbf) || payload.nbf > now)) ||
+			(payload.azp !== undefined && payload.azp !== clientId) ||
+			typeof payload.sub !== "string" ||
+			!payload.sub.trim()
 		)
-			throw new Error();
+			throw new Error("Invalid ID token claims");
 		if ("nonce" in attempt) {
-			if (payload.nonce !== attempt.nonce) throw new Error();
-		} else if (
-			payload.nonce !== undefined &&
-			(typeof payload.nonce !== "string" || payload.nonce !== retainedNonce(attempt.prior.idToken))
-		) {
-			throw new Error();
+			if (payload.nonce !== attempt.nonce) throw new Error("Invalid nonce");
+		} else if (payload.nonce !== undefined && payload.nonce !== retainedNonce(attempt.prior.idToken)) {
+			throw new Error("Invalid nonce");
 		}
-		if (!payload.sub?.trim()) throw new Error();
 		return {
 			subject: payload.sub,
 			email:
 				typeof payload.email === "string" && payload.email_verified === true
 					? payload.email.trim() || undefined
 					: undefined,
+			hasNonce: payload.nonce !== undefined,
 		};
-	} catch (error) {
-		if (error instanceof AIError.OAuthError || error instanceof AIError.LoginCancelledError) throw error;
+	} catch {
 		throw oauthError("OpenAI ID token validation failed.", {
 			kind: "validation",
 			definitive: "prior" in attempt,
@@ -221,13 +168,17 @@ async function tokenRequest(
 	kind: TokenGrant,
 ): Promise<{ data: Record<string, unknown>; receivedAt: number }> {
 	// Neither authorization codes nor rotating refresh tokens can be replayed safely after a lost response.
-	const response = await request(
-		TOKEN_URL,
-		{ method: "POST", headers: FORM_HEADERS, body },
-		ctx,
-		kind === "token-refresh",
-	);
-	const data = await readObject(response);
+	const response = await request(TOKEN_URL, { method: "POST", headers: FORM_HEADERS, body }, ctx);
+	let data: Record<string, unknown> | undefined;
+	try {
+		const value = await readBoundedJson(response, MAX_RESPONSE_BYTES);
+		data = isRecord(value) ? value : undefined;
+	} catch (error) {
+		if (!(error instanceof BoundedJsonReadError)) {
+			if (ctx.signal?.aborted) throw new AIError.LoginCancelledError("OpenAI OAuth request was cancelled.");
+			throw oauthError("OpenAI OAuth response could not be read.", { kind: "polling", definitive: false });
+		}
+	}
 	const receivedAt = Date.now();
 	if (!response.ok) {
 		const code = response.status === 400 && data?.error === "invalid_grant" ? "invalid_grant" : undefined;
@@ -285,10 +236,8 @@ export async function exchangeAuthorizationCode(
 	);
 	const fields = parseTokenResponse(token, receivedAt);
 	const idToken = requiredString(token, "id_token");
-	const identity = await validateIdToken(idToken, args.clientId, await prepareIdTokenVerification(ctrl), {
-		nonce: args.nonce,
-	});
-	return { ...fields, ...identity, clientId: args.clientId, issuer: AUTH_ISSUER, idToken };
+	const { subject, email } = validateIdToken(idToken, args.clientId, { nonce: args.nonce });
+	return { ...fields, subject, email, clientId: args.clientId, issuer: AUTH_ISSUER, idToken };
 }
 
 export async function refreshOpenAIChatGPTToken(
@@ -307,13 +256,7 @@ export async function refreshOpenAIChatGPTToken(
 		throw oauthError("ChatGPT credential is incomplete. Sign in again.", { kind: "configuration", definitive: true });
 	}
 	entitlement(scope, true);
-	let prior = { ...credentials, clientId, issuer, subject, scope };
-	const verification = await prepareIdTokenVerification(options);
-	const pending = prior.pendingChatGPTVerification;
-	if (pending) {
-		prior = await verifyRefreshIdToken(prior, pending, verification);
-		if (prior.expires > Date.now()) return prior;
-	}
+	const prior = { ...credentials, clientId, issuer, subject, scope };
 	const { data: token, receivedAt } = await tokenRequest(
 		new URLSearchParams({
 			grant_type: "refresh_token",
@@ -340,45 +283,15 @@ export async function refreshOpenAIChatGPTToken(
 		});
 	}
 	if (idToken === undefined) return { ...prior, ...fields };
-	const successor = { access: fields.access, expires: fields.expires, idToken, receivedAt };
-	try {
-		return await verifyRefreshIdToken({ ...prior, ...fields }, successor, verification);
-	} catch (error) {
-		if (error instanceof AIError.OAuthError && (error.kind === "polling" || error.kind === "timeout")) {
-			throw new ChatGPTPendingVerificationError(
-				{
-					...prior,
-					refresh: fields.refresh,
-					scope: fields.scope,
-					expires: 0,
-					pendingChatGPTVerification: successor,
-				},
-				error,
-			);
-		}
-		throw error;
-	}
-}
-
-async function verifyRefreshIdToken(
-	prior: ChatGPTCredentials,
-	successor: NonNullable<OAuthCredentials["pendingChatGPTVerification"]>,
-	verification: IdTokenVerification,
-): Promise<ChatGPTCredentials> {
-	const identity = await validateIdToken(successor.idToken, prior.clientId, verification, {
-		prior,
-		receivedAt: successor.receivedAt,
-	});
+	const identity = validateIdToken(idToken, clientId, { prior, receivedAt });
 	if (identity.subject !== prior.subject) {
 		throw oauthError("OpenAI refresh changed the authenticated identity.", { kind: "validation", definitive: true });
 	}
 	return {
 		...prior,
-		access: successor.access,
-		expires: successor.expires,
-		idToken: successor.idToken,
+		...fields,
+		idToken: identity.hasNonce ? idToken : prior.idToken,
 		email: identity.email ?? prior.email,
-		pendingChatGPTVerification: undefined,
 	};
 }
 

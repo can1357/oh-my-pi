@@ -71,7 +71,7 @@ For Command Code, set `COMMAND_CODE_API_KEY` or run `/login commandcode`; login 
 
 Run `/login openai-chatgpt` (or `omp login openai-chatgpt`) and approve **Sign in with ChatGPT** in your browser. Inference requires an eligible ChatGPT subscription and permission to use your plan. Select an `openai-chatgpt` model; no OpenAI API key is required or used as a fallback.
 
-When you sign in again, choose a saved registration or add another account. Only the account you last selected can serve requests; a limit or expired session never switches you to another account. To reconnect, run `/login openai-chatgpt` again and select that registration.
+When you sign in again, choose a saved registration or add another account. A session keeps the registration it first uses. Signing in to a different account sets the default for new sessions; it does not switch existing sessions. To reconnect an existing session, run `/login openai-chatgpt` again and select its registration. To use a different account, select it and start a new session.
 
 Use `/logout` to revoke the renewable session and remove its local tokens. The registration stays on this device so the next sign-in can reuse it. If OMP cannot confirm revocation, disconnect Oh My Pi in [ChatGPT Settings](https://chatgpt.com/settings/usage). Subscription credentials stay local rather than using an auth broker.
 
@@ -380,7 +380,7 @@ Path scopes are resolved **after** the settings merge. Because a higher-preceden
 | Entry type            | Examples                                                                      | Effect                                                          |
 | --------------------- | ----------------------------------------------------------------------------- | --------------------------------------------------------------- |
 | Model provider ID     | `anthropic`, `openai`, `google`, `groq`, `openrouter`, `ollama`, `my-gateway` | Removes that provider's models from availability.               |
-| Discovery provider ID | `native`, `claude`, `codex`, `agents`, `opencode`                           | Stops that discovery source from contributing capability items. |
+| Discovery provider ID | `native`, `claude`, `codex`, `agents`, `opencode`                             | Stops that discovery source from contributing capability items. |
 
 Watch the related names. The Google Gemini **API** models use the model provider ID `google`; discovery provider IDs such as `claude` or `codex` name config sources, not model providers. Use discovery IDs only when you intend to disable an entire config source. See [Context files](./context-files.md) for the discovery-provider side.
 

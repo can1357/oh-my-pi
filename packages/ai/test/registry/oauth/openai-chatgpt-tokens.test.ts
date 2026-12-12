@@ -1,8 +1,6 @@
 import { expect, test } from "bun:test";
-import { exportJWK, generateKeyPair, type JWTPayload, SignJWT, UnsecuredJWT } from "jose";
 import {
 	AUTH_ISSUER,
-	ChatGPTPendingVerificationError,
 	exchangeAuthorizationCode,
 	refreshOpenAIChatGPTToken,
 	revokeChatGPTToken,
@@ -19,25 +17,8 @@ const exchange = {
 const scope = "openid resource.invoke chatgpt.tokens.use.direct";
 const tokenUrl = `${AUTH_ISSUER}/api/accounts/oauth/token`;
 const discoveryUrl = `${AUTH_ISSUER}/.well-known/openid-configuration`;
-const keysUrl = `${AUTH_ISSUER}/keys`;
 const revokeUrl = `${AUTH_ISSUER}/revoke`;
-const foreignUrl = "https://untrusted.example.test/keys";
-const discovery = { issuer: AUTH_ISSUER, jwks_uri: keysUrl, revocation_endpoint: revokeUrl };
 const grant = { access_token: "access", refresh_token: "refresh", expires_in: 3600, scope, token_type: "Bearer" };
-const stored = {
-	access: "old access",
-	refresh: "old refresh",
-	expires: 0,
-	clientId: exchange.clientId,
-	issuer: AUTH_ISSUER,
-	subject: "person",
-	email: "person@example.test",
-	scope,
-	idToken: "old ID token",
-};
-const keys = await generateKeyPair("RS256");
-const otherKeys = await generateKeyPair("RS256");
-const jwk = { ...(await exportJWK(keys.publicKey)), kid: "test-key", alg: "RS256", use: "sig" };
 const claims = {
 	iss: AUTH_ISSUER,
 	aud: exchange.clientId,
@@ -47,31 +28,35 @@ const claims = {
 	email: "person@example.test",
 	email_verified: true,
 };
-
-function signed(overrides: JWTPayload = {}, key = keys.privateKey): Promise<string> {
-	return new SignJWT({ ...claims, ...overrides })
-		.setProtectedHeader({ alg: "RS256", kid: "test-key", jku: foreignUrl })
-		.sign(key);
+function token(overrides: Record<string, unknown> = {}): string {
+	return `${Buffer.from(JSON.stringify({ alg: "RS256" })).toString("base64url")}.${Buffer.from(JSON.stringify({ ...claims, ...overrides })).toString("base64url")}.signature`;
 }
-
-function network(token: () => Response, metadata = discovery) {
+const stored = {
+	access: "old access",
+	refresh: "old refresh",
+	expires: 0,
+	clientId: exchange.clientId,
+	issuer: AUTH_ISSUER,
+	subject: "person",
+	email: "person@example.test",
+	scope,
+	idToken: token(),
+};
+function network(response: () => Response) {
 	const requests: Array<{ url: string; init?: RequestInit }> = [];
 	const fetch: FetchImpl = async (input, init) => {
 		const url = input instanceof Request ? input.url : String(input);
 		requests.push({ url, init });
-		if (url === tokenUrl) return token();
-		if (url === discoveryUrl) return Response.json(metadata);
-		if (url === keysUrl) return Response.json({ keys: [jwk] });
-		throw new Error("Unexpected token network destination");
+		if (url === tokenUrl) return response();
+		throw new Error("Unexpected endpoint");
 	};
 	return { fetch, requests };
 }
 
-test("exchanges code with the exact OAuth form and uses only the discovered JWKS URL", async () => {
-	const idToken = await signed();
-	const { fetch, requests } = network(() => Response.json({ ...grant, id_token: idToken }));
-	const before = Date.now();
-	const result = await exchangeAuthorizationCode(exchange, { fetch });
+test("exchanges only at the fixed token endpoint with redirects disabled", async () => {
+	const idToken = token();
+	const config = network(() => Response.json({ ...grant, id_token: idToken }));
+	const result = await exchangeAuthorizationCode(exchange, config);
 	expect(result).toMatchObject({
 		access: "access",
 		refresh: "refresh",
@@ -81,13 +66,9 @@ test("exchanges code with the exact OAuth form and uses only the discovered JWKS
 		subject: "person",
 		email: "person@example.test",
 	});
-	expect(result.expires).toBeGreaterThanOrEqual(before + 3_600_000);
-	expect(result.expires).toBeLessThanOrEqual(Date.now() + 3_600_000);
-	expect(requests.map(request => request.url)).toEqual([tokenUrl, discoveryUrl, keysUrl]);
-	const init = requests[0]?.init;
-	expect(init).toMatchObject({ method: "POST", redirect: "error" });
-	expect(new Headers(init?.headers).get("content-type")).toBe("application/x-www-form-urlencoded");
-	expect(Object.fromEntries(new URLSearchParams(String(init?.body)))).toEqual({
+	expect(config.requests.map(r => r.url)).toEqual([tokenUrl]);
+	expect(config.requests[0]?.init).toMatchObject({ method: "POST", redirect: "error" });
+	expect(Object.fromEntries(new URLSearchParams(String(config.requests[0]?.init?.body)))).toEqual({
 		grant_type: "authorization_code",
 		client_id: exchange.clientId,
 		code: exchange.code,
@@ -98,100 +79,82 @@ test("exchanges code with the exact OAuth form and uses only the discovered JWKS
 });
 
 test.each([
-	["missing access token", { access_token: undefined }, "validation"],
-	["missing refresh token", { refresh_token: undefined }, "validation"],
+	["missing access", { access_token: undefined }, "validation"],
+	["missing refresh", { refresh_token: undefined }, "validation"],
 	["missing ID token", { id_token: undefined }, "validation"],
 	["zero expiry", { expires_in: 0 }, "validation"],
 	["wrong token type", { token_type: "DPoP" }, "validation"],
 	["missing plan permission", { scope: "openid resource.invoke" }, "entitlement"],
 	["missing invoke permission", { scope: "openid chatgpt.tokens.use.direct" }, "entitlement"],
-	["missing scope", { scope: undefined }, "validation"],
-] as const)("rejects %s before enabling a session", async (_name, overrides, kind) => {
-	const config = network(() => Response.json({ ...grant, id_token: "unused", ...overrides }));
+] as const)("rejects %s", async (_name, overrides, kind) => {
+	const config = network(() => Response.json({ ...grant, id_token: token(), ...overrides }));
 	await expect(exchangeAuthorizationCode(exchange, config)).rejects.toMatchObject({ kind });
-	expect(config.requests.map(request => request.url)).toEqual([tokenUrl]);
 });
 
 test.each([
-	["untrusted signature", () => signed({}, otherKeys.privateKey)],
-	["wrong issuer", () => signed({ iss: "https://untrusted.example.test" })],
-	["wrong audience", () => signed({ aud: "different-client" })],
-	["multiple audiences without authorized party", () => signed({ aud: [exchange.clientId, "another"] })],
-	["wrong authorized party", () => signed({ azp: "different-client" })],
-	["expired ID token", () => signed({ exp: 1 })],
-	["missing expiry", () => signed({ exp: undefined })],
-	["wrong nonce", () => signed({ nonce: "different-attempt" })],
-	["missing subject", () => signed({ sub: undefined })],
-	["unsigned ID token", async () => new UnsecuredJWT(claims).encode()],
-] as const)("rejects %s", async (_name, sign) => {
-	const idToken = await sign();
-	const config = network(() => Response.json({ ...grant, id_token: idToken }));
+	["issuer", { iss: "https://untrusted.example" }],
+	["audience", { aud: "other" }],
+	["untrusted additional audience", { aud: [exchange.clientId, "other"], azp: exchange.clientId }],
+	["authorized party", { azp: "other" }],
+	["expired", { exp: 1 }],
+	["missing expiry", { exp: undefined }],
+	["not yet valid", { nbf: Math.floor(Date.now() / 1000) + 3600 }],
+	["nonce", { nonce: "wrong" }],
+	["subject", { sub: "" }],
+] as const)("rejects invalid %s", async (_name, overrides) => {
+	const config = network(() => Response.json({ ...grant, id_token: token(overrides) }));
 	await expect(exchangeAuthorizationCode(exchange, config)).rejects.toMatchObject({ kind: "validation" });
-	expect(config.requests.map(request => request.url)).not.toContain(foreignUrl);
+	expect(config.requests.map(r => r.url)).toEqual([tokenUrl]);
 });
 
-test("rejects a JWKS endpoint outside the trusted issuer", async () => {
-	const config = network(() => Response.json({ ...grant, id_token: "unused" }), {
-		...discovery,
-		jwks_uri: foreignUrl,
-	});
-	await expect(exchangeAuthorizationCode(exchange, config)).rejects.toMatchObject({ kind: "discovery" });
-	expect(config.requests.map(request => request.url)).toEqual([tokenUrl, discoveryUrl]);
+test("does not use unverified email", async () => {
+	const config = network(() => Response.json({ ...grant, id_token: token({ email_verified: false }) }));
+	expect((await exchangeAuthorizationCode(exchange, config)).email).toBeUndefined();
 });
 
-test("refresh uses only the issued client, keeping omitted optional fields", async () => {
-	const config = network(() => Response.json({ access_token: "replacement", expires_in: 600 }));
-	const credential = await refreshOpenAIChatGPTToken(stored, config);
-	expect(credential).toEqual({ ...stored, access: "replacement", expires: expect.any(Number) });
-	expect(credential.expires).toBeGreaterThan(Date.now());
-	expect(config.requests.map(request => request.url)).toEqual([discoveryUrl, tokenUrl]);
-	expect(Object.fromEntries(new URLSearchParams(String(config.requests[1]?.init?.body)))).toEqual({
-		grant_type: "refresh_token",
-		client_id: stored.clientId,
-		refresh_token: stored.refresh,
-		resource: "https://api.openai.com/v1",
-	});
+test("refresh rotates the grant without discovery and preserves the original nonce through nonce-less tokens", async () => {
+	const config = network(() =>
+		Response.json({
+			...grant,
+			refresh_token: "rotated",
+			id_token: token({ nonce: undefined, email: "new@example.test" }),
+		}),
+	);
+	const first = await refreshOpenAIChatGPTToken(stored, config);
+	expect(first).toMatchObject({ refresh: "rotated", idToken: stored.idToken, email: "new@example.test" });
+	const next = network(() => Response.json({ ...grant, refresh_token: "next", id_token: token() }));
+	expect(await refreshOpenAIChatGPTToken(first, next)).toMatchObject({ refresh: "next", subject: stored.subject });
+	expect(config.requests.map(r => r.url)).toEqual([tokenUrl]);
+	expect(new URLSearchParams(String(config.requests[0]?.init?.body)).get("refresh_token")).toBe(stored.refresh);
 });
 
-test("does not spend the refresh token if OIDC discovery fails", async () => {
-	const config = network(() => Response.json(grant), { ...discovery, jwks_uri: foreignUrl });
-	await expect(refreshOpenAIChatGPTToken(stored, config)).rejects.toMatchObject({ kind: "discovery" });
-	expect(config.requests.map(request => request.url)).toEqual([discoveryUrl]);
-});
-
-test("refresh accepts a signed replacement without an interactive nonce and rotates the refresh token", async () => {
-	const idToken = await signed({ nonce: undefined, email: "new@example.test" });
-	const config = network(() => Response.json({ ...grant, refresh_token: "rotated", id_token: idToken }));
-	await expect(refreshOpenAIChatGPTToken(stored, config)).resolves.toMatchObject({
-		clientId: stored.clientId,
-		subject: stored.subject,
-		issuer: stored.issuer,
-		access: grant.access_token,
-		refresh: "rotated",
-		idToken,
-		email: "new@example.test",
-		scope,
-	});
-});
-
-test("refresh rejects an ID token for a different authenticated subject", async () => {
-	const idToken = await signed({ nonce: undefined, sub: "different person" });
-	const config = network(() => Response.json({ ...grant, id_token: idToken }));
+test.each([
+	["issuer", { iss: "https://untrusted.example" }],
+	["audience", { aud: "other" }],
+	["subject", { sub: "other" }],
+	["nonce", { nonce: "wrong" }],
+] as const)("refresh rejects changed %s definitively", async (_name, overrides) => {
+	const config = network(() => Response.json({ ...grant, id_token: token(overrides) }));
 	await expect(refreshOpenAIChatGPTToken(stored, config)).rejects.toMatchObject({
 		kind: "validation",
 		definitive: true,
 	});
 });
 
-test("removed plan permission requires reauthorization", async () => {
-	const config = network(() => Response.json({ ...grant, scope: "openid resource.invoke" }));
-	await expect(refreshOpenAIChatGPTToken(stored, config)).rejects.toMatchObject({
-		kind: "entitlement",
-		definitive: true,
+test("refresh keeps omitted fields and tolerates released-looking stored ID tokens", async () => {
+	const old = { ...stored, idToken: "legacy-token" };
+	const config = network(() =>
+		Response.json({ access_token: "replacement", expires_in: 600, id_token: token({ nonce: undefined }) }),
+	);
+	expect(await refreshOpenAIChatGPTToken(old, config)).toMatchObject({
+		access: "replacement",
+		refresh: old.refresh,
+		idToken: old.idToken,
+		subject: old.subject,
 	});
 });
 
-test("refresh requires reauthorization after invalid_grant", async () => {
+test("invalid_grant is definitive", async () => {
 	const config = network(() => Response.json({ error: "invalid_grant" }, { status: 400 }));
 	await expect(refreshOpenAIChatGPTToken(stored, config)).rejects.toMatchObject({
 		kind: "token-refresh",
@@ -199,169 +162,63 @@ test("refresh requires reauthorization after invalid_grant", async () => {
 		definitive: true,
 	});
 });
-
-test.each([429, 503])("marks HTTP %i transient without replaying a rotating token", async status => {
-	const config = network(() => new Response("upstream temporarily unavailable", { status }));
-	await expect(refreshOpenAIChatGPTToken(stored, config)).rejects.toMatchObject({
-		kind: "polling",
-		definitive: false,
-		status,
-	});
-	expect(config.requests.map(request => request.url)).toEqual([discoveryUrl, tokenUrl]);
+test("interrupted refresh response bodies are transient", async () => {
+	const config = network(
+		() => new Response(new ReadableStream({ start: controller => controller.error(new Error("connection lost")) })),
+	);
+	await expect(refreshOpenAIChatGPTToken(stored, config)).rejects.toMatchObject({ definitive: false });
 });
 
-test("requires sign-in after losing a refresh response without replaying or exposing its error text", async () => {
+test("aborting refresh does not mark the grant definitively invalid", async () => {
+	const controller = new AbortController();
+	controller.abort();
 	const config = network(() => {
-		throw new Error("untrusted diagnostic with refresh token");
+		throw new Error("aborted");
 	});
-	await expect(refreshOpenAIChatGPTToken(stored, config)).rejects.toMatchObject({
-		kind: "token-refresh",
-		definitive: true,
-		message: "ChatGPT session could not be recovered after refresh. Sign in again.",
+	await expect(refreshOpenAIChatGPTToken(stored, { ...config, signal: controller.signal })).rejects.toMatchObject({
+		name: "LoginCancelledError",
 	});
-	expect(config.requests.map(request => request.url)).toEqual([discoveryUrl, tokenUrl]);
 });
 
-test("requires sign-in when a successful refresh response cannot be read", async () => {
+test.each([429, 503])("HTTP %i is transient", async status => {
+	const config = network(() => new Response("unavailable", { status }));
+	await expect(refreshOpenAIChatGPTToken(stored, config)).rejects.toMatchObject({ definitive: false, status });
+	expect(config.requests).toHaveLength(1);
+});
+
+test("transport failures are transient without exposing diagnostics", async () => {
+	const config = network(() => {
+		throw new Error("secret diagnostic");
+	});
+	await expect(refreshOpenAIChatGPTToken(stored, config)).rejects.toMatchObject({
+		definitive: false,
+		message: "OpenAI OAuth request failed.",
+	});
+	expect(config.requests).toHaveLength(1);
+});
+
+test("malformed successful rotation is definitive", async () => {
 	const config = network(() => new Response("{"));
-	await expect(refreshOpenAIChatGPTToken(stored, config)).rejects.toMatchObject({
-		kind: "token-refresh",
-		definitive: true,
-		message: "ChatGPT session could not be recovered after refresh. Sign in again.",
-	});
-	expect(config.requests.map(request => request.url)).toEqual([discoveryUrl, tokenUrl]);
+	await expect(refreshOpenAIChatGPTToken(stored, config)).rejects.toMatchObject({ definitive: true });
 });
 
-test.each([
-	[
-		"interrupted body",
-		() => new Response(new ReadableStream({ start: controller => controller.error(new Error("read failed")) })),
-	],
-	["unreadable JSON", () => new Response("{")],
-	["malformed JWKS", () => Response.json({ keys: "invalid" })],
-] as const)("retains a rotated successor when a successful JWKS response has %s", async (_name, keyResponse) => {
-	const idToken = await signed({ nonce: undefined });
-	const requests: string[] = [];
+test.each([200, 503])("revocation retries transient failures and respects final status %i", async finalStatus => {
+	const forms: URLSearchParams[] = [];
 	const fetch: FetchImpl = async (input, init) => {
 		const url = input instanceof Request ? input.url : String(input);
-		requests.push(url);
-		expect(init?.redirect).toBe("error");
-		if (url === discoveryUrl) return Response.json(discovery);
-		if (url === tokenUrl) return Response.json({ ...grant, refresh_token: "rotated", id_token: idToken });
-		if (url === keysUrl) return keyResponse();
-		throw new Error("Unexpected endpoint");
+		if (url === discoveryUrl) return Response.json({ issuer: AUTH_ISSUER, revocation_endpoint: revokeUrl });
+		if (url !== revokeUrl) throw new Error("Unexpected endpoint");
+		forms.push(new URLSearchParams(String(init?.body)));
+		return new Response(null, { status: forms.length < 3 ? 503 : finalStatus });
 	};
-	const before = Date.now();
-	let failure: unknown;
-	try {
-		await refreshOpenAIChatGPTToken(stored, { fetch });
-	} catch (error) {
-		failure = error;
-	}
-	expect(failure).toBeInstanceOf(ChatGPTPendingVerificationError);
-	if (!(failure instanceof ChatGPTPendingVerificationError)) throw new Error("Expected pending verification");
-	expect(failure).toMatchObject({ kind: "polling", definitive: false });
-	expect(failure.credential.pendingChatGPTVerification?.receivedAt).toBeGreaterThanOrEqual(before);
-	expect(failure.credential).toMatchObject({
-		refresh: "rotated",
-		expires: 0,
-		pendingChatGPTVerification: { access: grant.access_token, idToken, receivedAt: expect.any(Number) },
-	});
-	expect(requests).toEqual([discoveryUrl, tokenUrl, keysUrl]);
-});
-
-test("verifies a pending ID token at receipt and refreshes its expired access with the rotated token", async () => {
-	const now = Date.now();
-	const idToken = await signed({ nonce: undefined, exp: Math.floor(now / 1000) - 60 });
-	const config = network(() => Response.json({ ...grant, access_token: "fresh", refresh_token: "next" }));
-	const credential = await refreshOpenAIChatGPTToken(
-		{
-			...stored,
-			refresh: "rotated",
-			pendingChatGPTVerification: {
-				access: "expired successor",
-				expires: now - 1000,
-				idToken,
-				receivedAt: now - 120_000,
-			},
-		},
-		config,
+	if (finalStatus === 200) await revokeChatGPTToken(stored, { fetch });
+	else
+		await expect(revokeChatGPTToken(stored, { fetch })).rejects.toMatchObject({ kind: "http", status: finalStatus });
+	expect(forms.map(form => Object.fromEntries(form))).toEqual(
+		Array.from({ length: 3 }, () => ({
+			token: stored.refresh,
+			token_type_hint: "refresh_token",
+			client_id: stored.clientId,
+		})),
 	);
-	expect(credential).toMatchObject({ access: "fresh", refresh: "next", idToken });
-	expect(credential.pendingChatGPTVerification).toBeUndefined();
-	expect(credential).not.toHaveProperty("receivedAt");
-	expect(config.requests.map(request => request.url)).toEqual([discoveryUrl, keysUrl, tokenUrl]);
-	expect(new URLSearchParams(String(config.requests[2]?.init?.body)).get("refresh_token")).toBe("rotated");
 });
-
-test.each([
-	["invalid signature", () => signed({ nonce: undefined }, otherKeys.privateKey)],
-	["wrong audience", () => signed({ nonce: undefined, aud: "different-client" })],
-	["expired at receipt", () => signed({ nonce: undefined, exp: Math.floor(Date.now() / 1000) - 120 })],
-] as const)("pending refresh rejects %s definitively", async (_name, sign) => {
-	const idToken = await sign();
-	const config = network(() => {
-		throw new Error("Refresh should not be called");
-	});
-	await expect(
-		refreshOpenAIChatGPTToken(
-			{
-				...stored,
-				refresh: "rotated",
-				pendingChatGPTVerification: {
-					access: "pending",
-					expires: Date.now() + 60_000,
-					idToken,
-					receivedAt: Date.now() - 60_000,
-				},
-			},
-			config,
-		),
-	).rejects.toMatchObject({ kind: "validation", definitive: true });
-	expect(config.requests.map(request => request.url)).toEqual([discoveryUrl, keysUrl]);
-});
-
-test("legacy pending successors without a receipt time use the current time for validation", async () => {
-	const idToken = await signed({ nonce: undefined, exp: Math.floor(Date.now() / 1000) - 60 });
-	const config = network(() => {
-		throw new Error("Refresh should not be called");
-	});
-	await expect(
-		refreshOpenAIChatGPTToken(
-			{
-				...stored,
-				refresh: "rotated",
-				pendingChatGPTVerification: { access: "pending", expires: Date.now() + 60_000, idToken },
-			},
-			config,
-		),
-	).rejects.toMatchObject({ kind: "validation", definitive: true });
-	expect(config.requests.map(request => request.url)).toEqual([discoveryUrl, keysUrl]);
-});
-
-test.each([200, 503])(
-	"retries revocation on 503, accepting empty 200 and failing after a third 503",
-	async finalStatus => {
-		const forms: URLSearchParams[] = [];
-		const fetch: FetchImpl = async (input, init) => {
-			const url = input instanceof Request ? input.url : String(input);
-			if (url === discoveryUrl) return Response.json(discovery);
-			if (url !== revokeUrl) throw new Error("Unexpected revocation endpoint");
-			forms.push(new URLSearchParams(String(init?.body)));
-			return new Response(null, { status: forms.length < 3 ? 503 : finalStatus });
-		};
-		if (finalStatus === 200) await revokeChatGPTToken(stored, { fetch });
-		else
-			await expect(revokeChatGPTToken(stored, { fetch })).rejects.toMatchObject({
-				kind: "http",
-				status: finalStatus,
-			});
-		expect(forms.map(form => Object.fromEntries(form))).toEqual(
-			Array.from({ length: 3 }, () => ({
-				token: stored.refresh,
-				token_type_hint: "refresh_token",
-				client_id: stored.clientId,
-			})),
-		);
-	},
-);

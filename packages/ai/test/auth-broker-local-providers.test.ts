@@ -121,136 +121,142 @@ describe("logins an auth broker stores but does not serve", () => {
 		}
 	});
 
-	test("rejects every ChatGPT credential-id route without touching local tokens or blocks", async () => {
-		const provider = "openai-chatgpt";
-		const credential = {
-			type: "oauth" as const,
-			access: "local-access",
-			refresh: "local-renewal",
-			expires: Date.now() + 3_600_000,
-			clientId: "issued-client",
-			issuer: "https://auth.openai.com",
-			subject: "person",
-			idToken: "local-identity",
-		};
-		const [row] = await brokerStorage.credentials.upsert(provider, credential);
-		const [legacyDisabled] = await brokerStorage.credentials.upsert(provider, {
-			...credential,
-			clientId: "legacy-disabled-client",
-		});
-		if (!row || !legacyDisabled) throw new Error("expected ChatGPT credentials");
-		// Old broker databases may retain a disabled ChatGPT row from before the hard-delete policy.
-		brokerDb
-			.query("UPDATE auth_credentials SET disabled_cause = ? WHERE id = ?")
-			.run("legacy disabled", legacyDisabled.id);
-		await brokerStorage.credentials.reload();
-		const blockedUntilMs = Date.now() + 60_000;
-		brokerStorage.blocks.upsert({
-			credentialId: row.id,
-			providerKey: "openai-chatgpt:oauth",
-			blockScope: "",
-			blockedUntilMs,
-		});
-		brokerStorage.blocks.upsert({
-			credentialId: row.id,
-			providerKey: "openai-chatgpt:oauth",
-			blockScope: "secondary",
-			blockedUntilMs,
-		});
-		const tokensBefore = brokerStore.listAllAuthCredentials(provider);
-		const blocksBefore = brokerStorage.blocks.list([row.id]);
-		const [unlisted] = await brokerStorage.credentials.upsert(UNSERVED, credential);
-		if (!unlisted) throw new Error("expected unlisted credential");
-		const client = new AuthBrokerClient({ url: handle.url, token: TOKEN });
-		const visibleSnapshot = await client.fetchSnapshot();
-		if (visibleSnapshot.status !== 200) throw new Error("broker returned no snapshot");
-		expect(visibleSnapshot.snapshot.credentials.some(entry => entry.id === unlisted.id)).toBe(true);
-		stopServing();
-		await brokerStorage.credentials.upsert("test-generation-bump", { type: "api_key", key: "test-key" });
-		const refresh = vi.spyOn(brokerStorage.oauth, "refresh");
-		const disable = vi.spyOn(brokerStorage.credentials, "disable");
-		const disableIfMatches = vi.spyOn(brokerStorage.credentials, "disableIfWireMatches");
-		const upsertBlock = vi.spyOn(brokerStorage.blocks, "upsert");
-		const deleteBlock = vi.spyOn(brokerStorage.blocks, "delete");
-		const deleteBlocks = vi.spyOn(brokerStorage.blocks, "deleteAll");
-		const snapshot = await client.fetchSnapshot();
-		if (snapshot.status !== 200) throw new Error("broker returned no snapshot");
-		expect(snapshot.snapshot.credentials.some(entry => entry.provider === provider)).toBe(false);
-		expect(snapshot.snapshot.credentials.some(entry => entry.id === unlisted.id)).toBe(false);
-		const request = (path: string, method: "POST" | "DELETE", body?: object) =>
-			fetch(new URL(path, handle.url), {
-				method,
-				headers: {
-					Authorization: `Bearer ${TOKEN}`,
-					...(body ? { "Content-Type": "application/json" } : {}),
-				},
-				...(body ? { body: JSON.stringify(body) } : {}),
+	test.each(["openai-chatgpt", "google-ai-ultra"])(
+		"isolates %s credential-id routes without touching tokens or blocks",
+		async provider => {
+			const credential = {
+				type: "oauth" as const,
+				access: "local-access",
+				refresh: "local-renewal",
+				expires: Date.now() + 3_600_000,
+				clientId: "issued-client",
+				issuer: "https://auth.openai.com",
+				email: "person@example.com",
+				subject: "person",
+				idToken: "local-identity",
+			};
+			const [row] = await brokerStorage.credentials.upsert(provider, credential);
+			const [legacyDisabled] = await brokerStorage.credentials.upsert(provider, {
+				...credential,
+				clientId: "legacy-disabled-client",
+				email: "legacy@example.com",
 			});
+			if (!row || !legacyDisabled) throw new Error(`expected ${provider} credentials`);
+			// Old broker databases may retain disabled device-bound rows.
+			brokerDb
+				.query("UPDATE auth_credentials SET disabled_cause = ? WHERE id = ?")
+				.run("legacy disabled", legacyDisabled.id);
+			await brokerStorage.credentials.reload();
+			const blockedUntilMs = Date.now() + 60_000;
+			brokerStorage.blocks.upsert({
+				credentialId: row.id,
+				providerKey: `${provider}:oauth`,
+				blockScope: "",
+				blockedUntilMs,
+			});
+			brokerStorage.blocks.upsert({
+				credentialId: row.id,
+				providerKey: `${provider}:oauth`,
+				blockScope: "secondary",
+				blockedUntilMs,
+			});
+			const tokensBefore = brokerStore.listAllAuthCredentials(provider);
+			const blocksBefore = brokerStorage.blocks.list([row.id]);
+			const [unlisted] = await brokerStorage.credentials.upsert(UNSERVED, credential);
+			if (!unlisted) throw new Error("expected unlisted credential");
+			const client = new AuthBrokerClient({ url: handle.url, token: TOKEN });
+			const visibleSnapshot = await client.fetchSnapshot();
+			if (visibleSnapshot.status !== 200) throw new Error("broker returned no snapshot");
+			expect(visibleSnapshot.snapshot.credentials.some(entry => entry.id === unlisted.id)).toBe(true);
+			stopServing();
+			await brokerStorage.credentials.upsert("test-generation-bump", { type: "api_key", key: "test-key" });
+			const refresh = vi.spyOn(brokerStorage.oauth, "refresh");
+			const disable = vi.spyOn(brokerStorage.credentials, "disable");
+			const disableIfMatches = vi.spyOn(brokerStorage.credentials, "disableIfWireMatches");
+			const upsertBlock = vi.spyOn(brokerStorage.blocks, "upsert");
+			const deleteBlock = vi.spyOn(brokerStorage.blocks, "delete");
+			const deleteBlocks = vi.spyOn(brokerStorage.blocks, "deleteAll");
+			const snapshot = await client.fetchSnapshot();
+			if (snapshot.status !== 200) throw new Error("broker returned no snapshot");
+			expect(snapshot.snapshot.credentials.some(entry => entry.provider === provider)).toBe(false);
+			expect(snapshot.snapshot.credentials.some(entry => entry.id === unlisted.id)).toBe(false);
+			const request = (path: string, method: "POST" | "DELETE", body?: object) =>
+				fetch(new URL(path, handle.url), {
+					method,
+					headers: {
+						Authorization: `Bearer ${TOKEN}`,
+						...(body ? { "Content-Type": "application/json" } : {}),
+					},
+					...(body ? { body: JSON.stringify(body) } : {}),
+				});
 
-		await expect(client.uploadCredential(provider, credential)).rejects.toThrow("must stay on this device");
-		expect((await request("/v1/credential", "POST", { provider, credential })).status).toBe(400);
-		expect((await request(`/v1/credential/${row.id}/refresh`, "POST")).status).toBe(404);
-		expect((await request(`/v1/credential/${row.id}/disable`, "POST", { cause: "must not disable" })).status).toBe(
-			404,
-		);
-		expect(
-			(
-				await request(`/v1/credential/${row.id}/disable-if-matches`, "POST", {
-					cause: "must not disable",
-					expectedData: "not evaluated",
-				})
-			).status,
-		).toBe(404);
-		expect(
-			(
-				await request(`/v1/credential/${row.id}/block`, "POST", {
-					providerKey: "openai-chatgpt:oauth",
-					blockScope: "replacement",
-					blockedUntilMs: Date.now() + 120_000,
-				})
-			).status,
-		).toBe(404);
-		expect(
-			(
-				await request(`/v1/credential/${row.id}/block`, "DELETE", {
-					providerKey: "openai-chatgpt:oauth",
-					blockScope: "",
-				})
-			).status,
-		).toBe(404);
-		expect((await request(`/v1/credential/${row.id}/blocks`, "DELETE")).status).toBe(404);
-		expect((await request(`/v1/credential/${legacyDisabled.id}/refresh`, "POST")).status).toBe(404);
-		for (const id of [unlisted.id, 999999999]) {
-			expect((await request(`/v1/credential/${id}/refresh`, "POST")).status).toBe(404);
-			expect((await request(`/v1/credential/${id}/disable`, "POST", { cause: "not served" })).status).toBe(404);
-			expect(
-				(await request(`/v1/credential/${id}/disable-if-matches`, "POST", { expectedData: "not served" })).status,
-			).toBe(404);
+			await expect(client.uploadCredential(provider, credential)).rejects.toThrow("must stay on this device");
+			expect((await request("/v1/credential", "POST", { provider, credential })).status).toBe(400);
+			expect((await request(`/v1/credential/${row.id}/refresh`, "POST")).status).toBe(404);
+			expect((await request(`/v1/credential/${row.id}/disable`, "POST", { cause: "must not disable" })).status).toBe(
+				404,
+			);
 			expect(
 				(
-					await request(`/v1/credential/${id}/block`, "POST", {
-						providerKey: "test:oauth",
-						blockScope: "",
-						blockedUntilMs,
+					await request(`/v1/credential/${row.id}/disable-if-matches`, "POST", {
+						cause: "must not disable",
+						expectedData: "not evaluated",
 					})
 				).status,
 			).toBe(404);
 			expect(
-				(await request(`/v1/credential/${id}/block`, "DELETE", { providerKey: "test:oauth", blockScope: "" }))
-					.status,
+				(
+					await request(`/v1/credential/${row.id}/block`, "POST", {
+						providerKey: `${provider}:oauth`,
+						blockScope: "replacement",
+						blockedUntilMs: Date.now() + 120_000,
+					})
+				).status,
 			).toBe(404);
-			expect((await request(`/v1/credential/${id}/blocks`, "DELETE")).status).toBe(404);
-		}
-		expect(refresh).not.toHaveBeenCalled();
-		expect(disable).not.toHaveBeenCalled();
-		expect(disableIfMatches).not.toHaveBeenCalled();
-		expect(upsertBlock).not.toHaveBeenCalled();
-		expect(deleteBlock).not.toHaveBeenCalled();
-		expect(deleteBlocks).not.toHaveBeenCalled();
-		expect(await client.listDisabledCredentials()).toEqual([]);
-		expect(brokerStore.listAllAuthCredentials(provider)).toEqual(tokensBefore);
-		expect(brokerStorage.blocks.list([row.id])).toEqual(blocksBefore);
-	});
+			expect(
+				(
+					await request(`/v1/credential/${row.id}/block`, "DELETE", {
+						providerKey: `${provider}:oauth`,
+						blockScope: "",
+					})
+				).status,
+			).toBe(404);
+			expect((await request(`/v1/credential/${row.id}/blocks`, "DELETE")).status).toBe(404);
+			expect((await request(`/v1/credential/${legacyDisabled.id}/refresh`, "POST")).status).toBe(404);
+			for (const id of [unlisted.id, 999999999]) {
+				expect((await request(`/v1/credential/${id}/refresh`, "POST")).status).toBe(404);
+				expect((await request(`/v1/credential/${id}/disable`, "POST", { cause: "not served" })).status).toBe(404);
+				expect(
+					(await request(`/v1/credential/${id}/disable-if-matches`, "POST", { expectedData: "not served" }))
+						.status,
+				).toBe(404);
+				expect(
+					(
+						await request(`/v1/credential/${id}/block`, "POST", {
+							providerKey: "test:oauth",
+							blockScope: "",
+							blockedUntilMs,
+						})
+					).status,
+				).toBe(404);
+				expect(
+					(await request(`/v1/credential/${id}/block`, "DELETE", { providerKey: "test:oauth", blockScope: "" }))
+						.status,
+				).toBe(404);
+				expect((await request(`/v1/credential/${id}/blocks`, "DELETE")).status).toBe(404);
+			}
+			expect(refresh).not.toHaveBeenCalled();
+			expect(disable).not.toHaveBeenCalled();
+			expect(disableIfMatches).not.toHaveBeenCalled();
+			expect(upsertBlock).not.toHaveBeenCalled();
+			expect(deleteBlock).not.toHaveBeenCalled();
+			expect(deleteBlocks).not.toHaveBeenCalled();
+			expect(await client.listDisabledCredentials()).toEqual([]);
+			expect(await client.listDisabledCredentials(provider)).toEqual([]);
+			expect(brokerStore.listAllAuthCredentials(provider)).toEqual(tokensBefore);
+			expect(brokerStorage.blocks.list([row.id])).toEqual(blocksBefore);
+		},
+	);
 
 	test("a broker-only client fails the upload instead of reporting a login that vanishes", async () => {
 		stopServing();

@@ -289,7 +289,7 @@ function resolveProviderCredentialIdentityKey(orgScoped: boolean, identifiers: s
  */
 export function resolveCredentialIdentityKey(provider: string, credential: AuthCredential): string | null {
 	if (credential.type === "api_key") return null;
-	if (provider === "openai-chatgpt") {
+	if (authPolicyFor(provider)?.oauthIdentity === "oidc-registration") {
 		const { issuer, subject, clientId } = credential;
 		return issuer && subject && clientId ? `oidc:${JSON.stringify([issuer, subject, clientId])}` : null;
 	}
@@ -347,7 +347,7 @@ export function matchesReplacementCredential(
 		}
 		return false;
 	}
-	if (provider === "openai-chatgpt") {
+	if (authPolicyFor(provider)?.oauthIdentity === "oidc-registration") {
 		const incomingKey = resolveCredentialIdentityKey(provider, incoming);
 		return incomingKey !== null && incomingKey === existingIdentityKey;
 	}
@@ -2079,7 +2079,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	async deleteAuthCredential(id: number, disabledCause: string): Promise<boolean> {
 		try {
 			const row = this.#getCredentialStateStmt.get(id) as CredentialStateRow | null;
-			if (row?.provider === "openai-chatgpt") {
+			if (row && authPolicyFor(row.provider)?.eraseOnRemoval) {
 				return this.#hardDeleteStmt.run(id).changes > 0;
 			}
 			const result = this.#deleteStmt.run(normalizeDisabledCause(disabledCause), id);
@@ -2091,8 +2091,8 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	}
 
 	/**
-	 * CAS-style disable: removes a ChatGPT subscription credential or soft-deletes
-	 * another provider's row only when its opened data still matches `expectedData`
+	 * CAS-style disable: removes or soft-deletes a credential according to its provider policy
+	 * only when its opened data still matches `expectedData`
 	 * and it has not already been disabled. This protects a peer's rotated grant.
 	 */
 	tryDisableAuthCredentialIfMatches(
@@ -2106,14 +2106,14 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				const row = this.#credentialState(id);
 				if (!row || row.disabled_cause !== null || !this.#rowDataMatches(id, row, expectedData)) return false;
 				if (lease && !this.#holdsCredentialRefreshLeaseStmt.get(id, lease.owner, lease.nowMs)) return false;
-				if (row.provider === "openai-chatgpt") return this.#hardDeleteStmt.run(id).changes > 0;
+				if (authPolicyFor(row.provider)?.eraseOnRemoval) return this.#hardDeleteStmt.run(id).changes > 0;
 				return this.#deleteStmt.run(normalizeDisabledCause(disabledCause), id).changes > 0;
 			})
 			.immediate();
 	}
 	async deleteAuthCredentials(provider: string, disabledCause: string): Promise<void> {
 		try {
-			if (provider === "openai-chatgpt") {
+			if (authPolicyFor(provider)?.eraseOnRemoval) {
 				this.#hardDeleteByProviderStmt.run(provider);
 				return;
 			}

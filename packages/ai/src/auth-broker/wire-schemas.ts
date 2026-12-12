@@ -16,6 +16,7 @@
  * instead of being dropped (see below).
  */
 import { type FluentType, type Type, type } from "@oh-my-pi/omptype";
+import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import {
 	type ApiKeyCredential,
 	type AuthCredential,
@@ -57,14 +58,6 @@ import type {
 
 // ─── Credential payloads ─────────────────────────────────────────────────────
 
-/** Local recovery bytes are never valid on the broker wire. */
-const localChatGPTVerification = type({
-	access: "string",
-	expires: "number",
-	idToken: "string",
-	"receivedAt?": "number",
-}).narrow((_value, ctx) => ctx.mustBe("absent from broker credentials"));
-
 /** Real OAuth credential (broker-side) — refresh token is the actual upstream value. */
 export const oauthCredentialSchema: FluentType<OAuthCredential> = type({
 	"apiEndpoint?": "string",
@@ -94,7 +87,6 @@ export const oauthCredentialSchema: FluentType<OAuthCredential> = type({
 	"issuer?": "string",
 	"subject?": "string",
 	"idToken?": "string",
-	"pendingChatGPTVerification?": localChatGPTVerification,
 	"kiroClientSecret?": "string",
 	"kiroOidcRegion?": "string",
 	"kiroProfileArn?": "string",
@@ -127,7 +119,6 @@ export const remoteOauthCredentialSchema: FluentType<RemoteOAuthCredential> = ty
 	"issuer?": "string",
 	"subject?": "string",
 	"idToken?": "string",
-	"pendingChatGPTVerification?": localChatGPTVerification,
 	// Redacted by `redactCredentialForWire`; a snapshot carrying it is rejected.
 	"kiroClientSecret?": "undefined",
 	"kiroOidcRegion?": "string",
@@ -468,7 +459,8 @@ export const credentialUploadRequestSchema: FluentType<CredentialUploadRequest> 
 		.atLeastLength(1)
 		.narrow(
 			(value, ctx) =>
-				value !== "openai-chatgpt" || ctx.mustBe("a provider whose credentials can be shared with an auth broker"),
+				!authPolicyFor(value)?.deviceBound ||
+				ctx.mustBe("a provider whose credentials can be shared with an auth broker"),
 		),
 	credential: writableAuthCredentialSchema,
 });

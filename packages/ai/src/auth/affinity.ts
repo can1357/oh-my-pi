@@ -1,7 +1,8 @@
+import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { logger } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { getEnvApiKey } from "../env-api-key";
-import { activeChatGPTRegistration, CHATGPT_PROVIDER_ID } from "../registry/oauth/openai-chatgpt-state";
+import { registrationHookFor } from "../registry/hooks/registration";
 import type { AuthCredential, OAuthCredential, SessionRestrictionLease, SessionsApi } from "./types";
 import type { AuthCredentialStore } from "./store";
 import type { CredentialPool } from "./pool";
@@ -37,6 +38,8 @@ export type SessionCredential = {
 	type: AuthCredential["type"];
 	index: number;
 	credentialId?: number;
+	/** Stable registration identity, including across deletion and reconnect. */
+	registrationIdentity?: string;
 	lastUsedAtMs?: number;
 	/** Set only by the public user-facing pin API; automatic warm affinity leaves it absent. */
 	explicit?: true;
@@ -96,7 +99,8 @@ export class SessionAffinity implements SessionsApi {
 	/** True when {@link restrict} limits `sessionId` for `provider`. */
 	isRestricted(provider: string, sessionId: string | undefined): boolean {
 		return (
-			provider === CHATGPT_PROVIDER_ID ||
+			authPolicyFor(provider)?.noKeyFallback === true ||
+			registrationHookFor(provider) !== undefined ||
 			(sessionId !== undefined && this.#restrictions.get(provider)?.has(sessionId) === true)
 		);
 	}
@@ -106,15 +110,19 @@ export class SessionAffinity implements SessionsApi {
 	 * session, otherwise only an OAuth credential whose identity key is allowed.
 	 */
 	allows(provider: string, sessionId: string | undefined, credential: AuthCredential): boolean {
-		if (provider === CHATGPT_PROVIDER_ID) {
-			const selected = activeChatGPTRegistration();
-			if (
-				!selected ||
-				credential.type !== "oauth" ||
-				credential.clientId !== selected.clientId ||
-				credential.issuer !== selected.issuer ||
-				credential.subject !== selected.subject
-			) {
+		const registration = registrationHookFor(provider);
+		if (registration) {
+			if (credential.type !== "oauth") return false;
+			const pin = sessionId === undefined ? undefined : this.#lookup(provider, sessionId);
+			if (pin) {
+				if (
+					pin.index < 0 ||
+					pin.registrationIdentity === undefined ||
+					resolveCredentialIdentityKey(provider, credential) !== pin.registrationIdentity
+				) {
+					return false;
+				}
+			} else if (!registration.matchesSelected(credential)) {
 				return false;
 			}
 		}
@@ -150,6 +158,7 @@ export class SessionAffinity implements SessionsApi {
 
 	/** Drop every pin for a provider, both in memory and in the persisted cache. */
 	clearProvider(provider: string): void {
+		if (registrationHookFor(provider)) return;
 		this.#sessionLastCredential.delete(provider);
 		this.#persistedSticky.delete(provider);
 		const prefix = `${SESSION_STICKY_CACHE_PREFIX}${provider}:`;
@@ -187,6 +196,9 @@ export class SessionAffinity implements SessionsApi {
 		if (!sessionId || !this.#permits(provider, sessionId, index)) return;
 		const nowMs = lastUsedAtMs ?? Date.now();
 		const credentialId = this.#pool.entries(provider)[index]?.id;
+		const registrationIdentity = registrationHookFor(provider)
+			? resolveCredentialIdentityKey(provider, this.#pool.credentials(provider)[index]!)
+			: null;
 		const sessionMap = SessionAffinity.#sessionsFor(this.#sessionLastCredential, provider);
 		const previous = sessionMap.get(sessionId);
 		const sameCredential =
@@ -198,6 +210,7 @@ export class SessionAffinity implements SessionsApi {
 			type,
 			index,
 			credentialId,
+			...(registrationIdentity === null ? {} : { registrationIdentity }),
 			lastUsedAtMs: nowMs,
 			...(isExplicit ? { explicit: true as const } : {}),
 			...(pinGeneration === undefined ? {} : { pinGeneration }),
@@ -250,7 +263,9 @@ export class SessionAffinity implements SessionsApi {
 		if (!sessionId) return;
 		const current = this.get(provider, sessionId);
 		const pinnedSince =
-			current?.explicit === true && (basis?.explicit !== true || current.pinGeneration !== basis.pinGeneration);
+			current !== undefined &&
+			((current.explicit === true && (basis?.explicit !== true || current.pinGeneration !== basis.pinGeneration)) ||
+				(registrationHookFor(provider) !== undefined && current.credentialId !== basis?.credentialId));
 		if (!pinnedSince) this.record(provider, sessionId, type, index);
 	}
 
@@ -292,14 +307,27 @@ export class SessionAffinity implements SessionsApi {
 			// index-ordered snapshot, so re-resolve the pin through its durable row
 			// id: a compacted array must not point the session at a different
 			// account, and a deleted account must not hand its slot to a sibling.
+			if (registrationHookFor(provider) && live.registrationIdentity === undefined) {
+				live.index = -1;
+				return live;
+			}
 			if (live.credentialId === undefined) return live;
 			const stored = this.#pool.entries(provider);
-			const actualIndex = stored.findIndex(entry => entry.id === live.credentialId);
+			const actualIndex = stored.findIndex(entry =>
+				live.registrationIdentity !== undefined
+					? resolveCredentialIdentityKey(provider, entry.credential) === live.registrationIdentity
+					: entry.id === live.credentialId,
+			);
 			if (actualIndex === -1 || stored[actualIndex]?.credential.type !== live.type) {
+				if (registrationHookFor(provider)) {
+					live.index = -1;
+					return live;
+				}
 				this.#sessionLastCredential.get(provider)?.delete(sessionId);
 				return undefined;
 			}
 			live.index = actualIndex;
+			live.credentialId = stored[actualIndex]?.id;
 			return live;
 		}
 		try {
@@ -307,16 +335,31 @@ export class SessionAffinity implements SessionsApi {
 			const raw = this.#store.getCache(cacheKey);
 			if (raw) {
 				const val = JSON.parse(raw) as SessionCredential;
+				if (registrationHookFor(provider) && val.registrationIdentity === undefined) {
+					val.index = -1;
+					SessionAffinity.#sessionsFor(this.#sessionLastCredential, provider).set(sessionId, val);
+					return val;
+				}
 
 				if (val.credentialId !== undefined) {
 					const stored = this.#pool.entries(provider);
-					const actualIndex = stored.findIndex(entry => entry.id === val.credentialId);
+					const actualIndex = stored.findIndex(entry =>
+						val.registrationIdentity !== undefined
+							? resolveCredentialIdentityKey(provider, entry.credential) === val.registrationIdentity
+							: entry.id === val.credentialId,
+					);
 					if (actualIndex === -1 || stored[actualIndex]?.credential.type !== val.type) {
+						if (registrationHookFor(provider)) {
+							val.index = -1;
+							SessionAffinity.#sessionsFor(this.#sessionLastCredential, provider).set(sessionId, val);
+							return val;
+						}
 						this.#persistedSticky.get(provider)?.delete(sessionId);
 						this.#store.setCache(cacheKey, "", 0);
 						return undefined;
 					}
 					val.index = actualIndex;
+					val.credentialId = stored[actualIndex]?.id;
 				} else {
 					// Fallback: drop unsafe index-only cache rows to prevent wrong-account routing
 					this.#persistedSticky.get(provider)?.delete(sessionId);
@@ -328,6 +371,7 @@ export class SessionAffinity implements SessionsApi {
 					type: val.type,
 					index: val.index,
 					credentialId: val.credentialId,
+					...(val.registrationIdentity === undefined ? {} : { registrationIdentity: val.registrationIdentity }),
 					lastUsedAtMs: val.lastUsedAtMs,
 					...(val.explicit === true ? { explicit: true } : {}),
 					...(val.pinGeneration === undefined ? {} : { pinGeneration: val.pinGeneration }),
@@ -470,6 +514,7 @@ export class SessionAffinity implements SessionsApi {
 	 * headroom, before considering a model/provider fallback.
 	 */
 	release(provider: string, sessionId: string): boolean {
+		if (registrationHookFor(provider)) return false;
 		if (!this.get(provider, sessionId)) return false;
 		this.clear(provider, sessionId);
 		return true;

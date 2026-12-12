@@ -21,10 +21,8 @@ export type OAuthCredentials = {
 	issuer?: string;
 	/** Verified OpenID subject bound to the issued OAuth client. */
 	subject?: string;
-	/** ID token retained for authorized refresh and identity verification. */
+	/** ID token from the direct token response, retained as a login hint and nonce reference. */
 	idToken?: string;
-	/** Local-only successor of a rotated grant. The row is expired until its ID token is verified. */
-	pendingChatGPTVerification?: { access: string; expires: number; idToken: string; receivedAt?: number };
 	/**
 	 * GitHub Copilot: the account meters usage in AI credits
 	 * (`token_based_billing`), so requests record no premium-request estimate.

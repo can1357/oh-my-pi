@@ -1,7 +1,7 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { getOAuthApiKey, getOAuthProvider } from "../registry/oauth";
-import { CHATGPT_PROVIDER_ID } from "../registry/oauth/openai-chatgpt-state";
+import { registrationHookFor } from "../registry/hooks/registration";
 import type { Provider } from "../types";
 import type { CredentialRankingContext, CredentialRankingStrategy, PlanGate, UsageLimit, UsageReport } from "../usage";
 import { isWithinUsageReserve } from "../usage";
@@ -33,6 +33,7 @@ import {
 } from "./rank";
 import { mergeRefreshedCredential, type OAuthRefresher, oauthRefreshSkewMs } from "./refresh";
 import type { AuthCredentialStore } from "./store";
+import { resolveCredentialIdentityKey } from "./sqlite-credential-store";
 import {
 	type ApiKeyCredential,
 	type AuthApiKeyOptions,
@@ -99,6 +100,8 @@ export type TryOAuthOptions = {
 	onTransientRefreshFailure?: (error: unknown) => void;
 	/** The session's sticky when selection began; see {@link SessionAffinity.recordSelection}. */
 	sessionBasis?: SessionCredential;
+	/** Exact-row operations already establish their own registration boundary. */
+	exactCredentialId?: number;
 };
 
 /** Services consulted by CredentialSelector for policy, usage, blocks, refresh, and session affinity. */
@@ -724,6 +727,7 @@ export class CredentialSelector {
 		provider: string,
 		sessionId?: string,
 		options?: AuthApiKeyOptions,
+		exactCredentialId?: number,
 	): Promise<OAuthResolutionResult | undefined> {
 		await this.#deps.pool.adoptExternalChanges();
 		const stored = this.#deps.pool
@@ -736,7 +740,12 @@ export class CredentialSelector {
 		);
 		// A session restriction drops every other account before ranking, pins,
 		// and the fallback passes below, so none of them can route back to it.
-		const credentials = stored.filter(entry => this.#deps.affinity.allows(provider, sessionId, entry.credential));
+		const credentials = stored.filter(entry =>
+			exactCredentialId !== undefined
+				? this.#deps.pool.entries(provider)[entry.index]?.id === exactCredentialId &&
+					(sessionId === undefined || this.#deps.affinity.allows(provider, sessionId, entry.credential))
+				: this.#deps.affinity.allows(provider, sessionId, entry.credential),
+		);
 
 		if (credentials.length === 0) return undefined;
 		// Ranking and preflight both await provider work; preserve the row each
@@ -1175,6 +1184,7 @@ export class CredentialSelector {
 					blockScopes,
 					onTransientRefreshFailure: recordTransientRefreshFailure,
 					sessionBasis: sessionCredential,
+					exactCredentialId,
 				});
 				if (!resolved) continue;
 				// A dead grant makes `tryOAuth` re-resolve onto a sibling, whose own
@@ -1338,8 +1348,13 @@ export class CredentialSelector {
 			if (rejectsUsage(usage)) return undefined;
 		}
 
-		const chatGPT = provider === CHATGPT_PROVIDER_ID;
-		if (chatGPT && !this.#deps.affinity.allows(provider, sessionId, selection.credential)) return undefined;
+		const registration = registrationHookFor(provider);
+		if (
+			registration &&
+			(usageOptions.exactCredentialId === undefined || sessionId !== undefined) &&
+			!this.#deps.affinity.allows(provider, sessionId, selection.credential)
+		)
+			return undefined;
 		try {
 			// Refresh first through the broker-aware single-flighted machinery
 			// so transient failures surface as network errors (5-min temp block)
@@ -1379,7 +1394,20 @@ export class CredentialSelector {
 				}
 				if (rejectsUsage(usage)) return undefined;
 			}
-			if (chatGPT && !this.#deps.affinity.allows(provider, sessionId, updated)) return undefined;
+			if (registration && credentialId !== undefined) {
+				if (!this.#syncOAuthSelectionFromStore(provider, selection, credentialId)) return undefined;
+				if (
+					resolveCredentialIdentityKey(provider, selection.credential) !==
+					resolveCredentialIdentityKey(provider, updated)
+				)
+					return undefined;
+			}
+			if (
+				registration &&
+				(usageOptions.exactCredentialId === undefined || sessionId !== undefined) &&
+				!this.#deps.affinity.allows(provider, sessionId, updated)
+			)
+				return undefined;
 			this.#deps.pool.noteBearer(provider, result.apiKey, credentialId);
 			if (options?.recordAffinity !== false) {
 				this.#deps.affinity.recordSelection(
@@ -1413,12 +1441,14 @@ export class CredentialSelector {
 					errorMsg,
 				);
 				if (outcome === "peer-rotated") {
-					if (allowFallback) return this.resolveOAuth(provider, sessionId, options);
+					if (allowFallback && !registration && usageOptions.exactCredentialId === undefined)
+						return this.resolveOAuth(provider, sessionId, options);
 					return undefined;
 				}
 				if (outcome === "cas-lost") return undefined;
 				if (this.#deps.pool.credentials(provider).some(credential => credential.type === "oauth")) {
-					if (allowFallback) return this.resolveOAuth(provider, sessionId, options);
+					if (allowFallback && !registration && usageOptions.exactCredentialId === undefined)
+						return this.resolveOAuth(provider, sessionId, options);
 				}
 			} else if (!isAbandonedRefresh(error)) {
 				usageOptions.onTransientRefreshFailure?.(error);

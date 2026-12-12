@@ -61,8 +61,6 @@ const USAGE_PROBE_REFRESH_OPTIONS = { reason: "usage-probe" } as const;
 const TEXT_ENCODER = new TextEncoder();
 const SSE_KEEPALIVE = TEXT_ENCODER.encode(": keepalive\n\n");
 
-const CHATGPT_PROVIDER = "openai-chatgpt";
-
 export interface AuthBrokerServerOptions {
 	/** Underlying credential storage (wraps the local SQLite store on the broker). */
 	storage: AuthStorage;
@@ -493,7 +491,9 @@ class SnapshotSource {
 	}
 
 	hasCredential(id: number): boolean {
-		return this.#currentRows().credentials.some(entry => entry.id === id && entry.provider !== CHATGPT_PROVIDER);
+		return this.#currentRows().credentials.some(
+			entry => entry.id === id && !authPolicyFor(entry.provider)?.deviceBound,
+		);
 	}
 
 	#currentRows(): GenerationSnapshotRows {
@@ -501,7 +501,7 @@ class SnapshotSource {
 		const snapshot = this.#storage.credentials.snapshot();
 		const rows: GenerationSnapshotRows = {
 			generation: snapshot.generation,
-			credentials: snapshot.credentials.filter(entry => entry.provider !== CHATGPT_PROVIDER),
+			credentials: snapshot.credentials.filter(entry => !authPolicyFor(entry.provider)?.deviceBound),
 		};
 		this.#rows = rows;
 		return rows;
@@ -978,10 +978,10 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 				if (req.method === "GET" && pathname === "/v1/credentials/disabled") {
 					const provider = url.searchParams.get("provider") ?? undefined;
 					const disabled =
-						provider === CHATGPT_PROVIDER
+						provider && authPolicyFor(provider)?.deviceBound
 							? []
 							: (await opts.storage.credentials.listDisabled(provider, req.signal)).filter(
-									entry => entry.provider !== CHATGPT_PROVIDER,
+									entry => !authPolicyFor(entry.provider)?.deviceBound,
 								);
 					const body: DisabledCredentialsResponse = { generatedAt: Date.now(), disabled };
 					return json(200, body);

@@ -1,7 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, it, vi } from "bun:test";
 import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
-import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import type { OAuthSignOutResult } from "../src/auth/types";
 import { AuthStorage, SqliteAuthCredentialStore } from "../src/auth-storage";
 import { ProviderHttpError } from "../src/error";
@@ -10,8 +9,6 @@ import { diskAuthFixture } from "./helpers/uai1";
 
 const provider = "openai-chatgpt";
 const issuer = "https://auth.openai.com";
-const keys = await generateKeyPair("RS256");
-const jwk = { ...(await exportJWK(keys.publicKey)), kid: "siwc", alg: "RS256", use: "sig" };
 const realFetch = globalThis.fetch;
 const fixture = diskAuthFixture();
 let appDir: TempDir;
@@ -36,18 +33,13 @@ function mockOpenAI(
 		refreshExpiresIn?: number;
 	} = {},
 ) {
-	let refreshIdToken: string | undefined;
-	let keysUnavailable = false;
 	const refreshForms: URLSearchParams[] = [];
 	const revocationForms: URLSearchParams[] = [];
 	let nonce: string | null;
 	const fetch: FetchImpl = async (input, init) => {
 		const url = input instanceof Request ? input.url : String(input);
 		if (url === `${issuer}/.well-known/openid-configuration`) {
-			return Response.json({ issuer, jwks_uri: `${issuer}/keys`, revocation_endpoint: `${issuer}/revoke` });
-		}
-		if (url === `${issuer}/keys`) {
-			return keysUnavailable ? new Response(null, { status: 503 }) : Response.json({ keys: [jwk] });
+			return Response.json({ issuer, revocation_endpoint: `${issuer}/revoke` });
 		}
 		if (url === `${issuer}/revoke`) {
 			revocationForms.push(new URLSearchParams(String(init?.body)));
@@ -63,16 +55,19 @@ function mockOpenAI(
 				access_token: `${client}-replacement`,
 				refresh_token: `${client}-rotated`,
 				expires_in: options.refreshExpiresIn ?? 3600,
-				id_token: refreshIdToken,
 			});
 		}
-		const idToken = await new SignJWT({ nonce, email: "person@example.test", email_verified: true })
-			.setProtectedHeader({ alg: "RS256", kid: jwk.kid })
-			.setIssuer(issuer)
-			.setSubject("same-account")
-			.setAudience(client)
-			.setExpirationTime("1h")
-			.sign(keys.privateKey);
+		const idToken = `${Buffer.from(JSON.stringify({ alg: "RS256" })).toString("base64url")}.${Buffer.from(
+			JSON.stringify({
+				nonce,
+				email: "person@example.test",
+				email_verified: true,
+				iss: issuer,
+				sub: "same-account",
+				aud: client,
+				exp: Math.floor(Date.now() / 1000) + 3600,
+			}),
+		).toString("base64url")}.signature`;
 		return Response.json({
 			access_token: `${client}-access`,
 			refresh_token: `${client}-refresh`,
@@ -86,19 +81,6 @@ function mockOpenAI(
 		fetch,
 		refreshForms,
 		revocationForms,
-		failRefreshVerification: async (client: string) => {
-			refreshIdToken = await new SignJWT({})
-				.setProtectedHeader({ alg: "RS256", kid: jwk.kid })
-				.setIssuer(issuer)
-				.setSubject("same-account")
-				.setAudience(client)
-				.setExpirationTime("1h")
-				.sign(keys.privateKey);
-			keysUnavailable = true;
-		},
-		restoreKeys: () => {
-			keysUnavailable = false;
-		},
 		setNonce: (value: string | null) => {
 			nonce = value;
 		},
@@ -199,7 +181,7 @@ it("native login selects exactly one stored registration and never falls back af
 	auth.keys.setRuntime(provider, "metered-api-key");
 	expect(await auth.keys.peek(provider)).toBeUndefined();
 	await expect(auth.keys.getWithCredential(provider, session)).rejects.toThrow(
-		"No usable ChatGPT subscription session",
+		"Run /login openai-chatgpt to reconnect",
 	);
 	const retained = await signIn(auth, openAI, "oaiapp_second", "2");
 	expect(retained.searchParams.get("client_id")).toBe("oaiapp_second");
@@ -219,43 +201,6 @@ it("does not replay the predecessor after a malformed successful rotation", asyn
 	expect(await auth.oauth.accessById(provider, id, { forceRefresh: true })).toBeUndefined();
 	expect(openAI.refreshForms.map(form => form.get("refresh_token"))).toEqual([`${client}-refresh`]);
 	expect(store.listAuthCredentials(provider)).toEqual([]);
-});
-
-it("recovers a rotated grant after reopening the store without replaying the consumed token", async () => {
-	const { auth, dbPath, store } = fixture;
-	const openAI = mockOpenAI();
-	const client = "oaiapp_recovery";
-	await signIn(auth, openAI, client);
-	const id = auth.oauth.accounts(provider)[0]!.credentialId;
-	await openAI.failRefreshVerification(client);
-	vi.spyOn(globalThis, "fetch").mockImplementation(openAI.fetch as typeof globalThis.fetch);
-
-	const force = { forceRefresh: true };
-	expect(await auth.oauth.accessById(provider, id, force)).toMatchObject({
-		ok: false,
-		error: expect.stringContaining("verification"),
-	});
-	expect(store.listAuthCredentials(provider)[0]?.credential).toMatchObject({
-		access: `${client}-access`,
-		refresh: `${client}-rotated`,
-		expires: 0,
-	});
-
-	const reopened = new AuthStorage(await SqliteAuthCredentialStore.open(dbPath));
-	try {
-		await reopened.credentials.reload();
-		expect(await reopened.oauth.accessById(provider, id)).toMatchObject({ ok: false });
-		expect(openAI.refreshForms.map(form => form.get("refresh_token"))).toEqual([`${client}-refresh`]);
-		openAI.restoreKeys();
-		expect(await reopened.oauth.accessById(provider, id, force)).toMatchObject({
-			ok: true,
-			accessToken: `${client}-replacement`,
-		});
-		expect(store.listAuthCredentials(provider)[0]?.credential).not.toHaveProperty("pendingChatGPTVerification");
-		expect(openAI.refreshForms.map(form => form.get("refresh_token"))).toEqual([`${client}-refresh`]);
-	} finally {
-		reopened.close();
-	}
 });
 
 it("only returns or refreshes the selected ChatGPT registration through exact access", async () => {
@@ -372,13 +317,17 @@ it("does not retry a rejected bearer with a newly selected registration", async 
 	await signIn(auth, openAI, "oaiapp_first");
 	const initial = await auth.keys.getWithCredential(provider, "session");
 	await signIn(auth, openAI, "oaiapp_second", "2");
+	vi.spyOn(globalThis, "fetch").mockImplementation(openAI.fetch as typeof globalThis.fetch);
 	await expect(
 		auth.keys.getWithCredential(provider, "session", {
 			forceRefresh: true,
 			rejectedAccessToken: initial!.oauthAccess,
 		}),
-	).rejects.toThrow("no longer selected");
-	expect(openAI.refreshForms).toEqual([]);
+	).resolves.toMatchObject({ apiKey: "oaiapp_first-replacement" });
+	expect(openAI.refreshForms.map(form => form.get("client_id"))).toEqual(["oaiapp_first"]);
+	expect(await auth.keys.getWithCredential(provider, "new-session")).toMatchObject({
+		apiKey: "oaiapp_second-access",
+	});
 	const reauth = await signIn(auth, openAI, "oaiapp_first");
 	expect(reauth.searchParams.has("id_token_hint")).toBe(true);
 });
@@ -405,7 +354,7 @@ it("erases a definitively rejected grant instead of leaving a credential that lo
 	await signIn(auth, openAI, "oaiapp_expired");
 	vi.spyOn(globalThis, "fetch").mockImplementation(openAI.fetch as typeof globalThis.fetch);
 	await expect(auth.keys.getWithCredential(provider, "session")).rejects.toThrow(
-		"No usable ChatGPT subscription session",
+		"Run /login openai-chatgpt to reconnect",
 	);
 	expect(openAI.refreshForms.map(form => form.get("client_id"))).toEqual(["oaiapp_expired"]);
 	using db = new Database(dbPath, { readonly: true });

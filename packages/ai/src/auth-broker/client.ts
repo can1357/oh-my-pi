@@ -7,6 +7,7 @@
  */
 
 import { type } from "@oh-my-pi/omptype";
+import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { isRecord, logger, readSseEvents, VERSION } from "@oh-my-pi/pi-utils";
 import type { AuthCredential, DisabledCredentialSummary, OAuthRefreshReason } from "../auth-storage";
 import { AuthBrokerError, AuthBrokerStreamUnsupportedError } from "../error";
@@ -445,8 +446,8 @@ export class AuthBrokerClient {
 		credential: AuthCredential,
 		signal?: AbortSignal,
 	): Promise<CredentialUploadResponse> {
-		if (provider === "openai-chatgpt") {
-			throw new AuthBrokerError("ChatGPT subscription credentials must stay on this device");
+		if (authPolicyFor(provider)?.deviceBound) {
+			throw new AuthBrokerError(`${provider} credentials must stay on this device`);
 		}
 		const body: CredentialUploadRequest = { provider, credential };
 		return this.#request<CredentialUploadResponse>("POST", "/v1/credential", {

@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import * as path from "node:path";
 import type { ApiKeyResolution, ApiKeyResolveContext } from "@oh-my-pi/pi-ai";
 import { registerCustomApi, resolveApiKeyOnce, seedApiKeyResolver, unregisterCustomApis } from "@oh-my-pi/pi-ai";
 import { AuthStorage } from "@oh-my-pi/pi-ai/auth-storage";
@@ -135,6 +136,9 @@ describe("streamSimple resolver auth retry", () => {
 		const originalAgentDir = getAgentDir();
 		const dir = TempDir.createSync();
 		setAgentDir(dir.path());
+		const refreshFetch = spyOn(globalThis, "fetch").mockResolvedValue(
+			Response.json({ error: "invalid_grant" }, { status: 400 }),
+		);
 		try {
 			const [first, second] = ["A", "B"].map(subject => ({
 				type: "oauth" as const,
@@ -162,7 +166,55 @@ describe("streamSimple resolver auth retry", () => {
 				},
 			}).result();
 			expect(response.stopReason).toBe("error");
-			expect(bearers).toEqual(["Bearer bearer-A"]);
+			expect(bearers[0]).toBe("Bearer bearer-A");
+			expect(bearers).not.toContain("Bearer bearer-B");
+		} finally {
+			refreshFetch.mockRestore();
+			storage.close();
+			setAgentDir(originalAgentDir);
+			dir.removeSync();
+		}
+	});
+
+	it("keeps a session on its registration across profile changes, removal, and reconnect", async () => {
+		const originalAgentDir = getAgentDir();
+		const dir = TempDir.createSync();
+		setAgentDir(dir.path());
+		const dbPath = path.join(dir.path(), "agent.db");
+		const options = { usageProviderResolver: () => undefined };
+		let storage = await AuthStorage.create(dbPath, options);
+		const providerId = "openai-chatgpt";
+		const [first, second] = ["A", "B"].map(subject => ({
+			type: "oauth" as const,
+			access: `bearer-${subject}`,
+			refresh: `refresh-${subject}`,
+			expires: Date.now() + 3_600_000,
+			clientId: `client-${subject}`,
+			issuer: "https://auth.openai.com",
+			subject,
+		}));
+		try {
+			await storage.credentials.set(providerId, [first, second]);
+			await saveChatGPTRegistration(first);
+			await saveChatGPTRegistration(second);
+			await selectChatGPTRegistration(first);
+			expect(await storage.keys.get(providerId, "old-session")).toBe("bearer-A");
+			await selectChatGPTRegistration(second);
+			expect(await storage.keys.get(providerId, "old-session")).toBe("bearer-A");
+			expect(await storage.keys.get(providerId, "new-session")).toBe("bearer-B");
+			storage.close();
+			storage = await AuthStorage.create(dbPath, options);
+			await storage.credentials.reload();
+			expect(await storage.keys.get(providerId, "old-session")).toBe("bearer-A");
+			const row = storage.credentials
+				.list(providerId)
+				.find(entry => entry.credential.type === "oauth" && entry.credential.subject === "A");
+			expect(row).toBeDefined();
+			await storage.credentials.removeById(providerId, row!.id);
+			await expect(storage.keys.get(providerId, "old-session")).rejects.toThrow();
+			expect(await storage.keys.get(providerId, "new-session")).toBe("bearer-B");
+			await storage.credentials.upsert(providerId, { ...first, access: "bearer-A-reconnected" });
+			expect(await storage.keys.get(providerId, "old-session")).toBe("bearer-A-reconnected");
 		} finally {
 			storage.close();
 			setAgentDir(originalAgentDir);

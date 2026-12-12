@@ -258,6 +258,7 @@ function isOpenAIResponsesReplayUnsafeEvent(event: ResponseStreamEvent): boolean
 		case "response.custom_tool_call_input.delta":
 			return typeof event.delta === "string" && event.delta.length > 0;
 		case "response.reasoning_summary_part.done":
+			return true;
 		case "response.output_item.done":
 			return true;
 		default:

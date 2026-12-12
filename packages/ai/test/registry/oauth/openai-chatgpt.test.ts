@@ -1,6 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
-import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { loginOpenAIChatGPT, signOutOpenAIChatGPT } from "../../../src/registry/oauth/openai-chatgpt";
 import { saveChatGPTRegistration } from "../../../src/registry/oauth/openai-chatgpt-state";
 import type { OAuthAuthInfo, OAuthController, OAuthCredentials } from "../../../src/registry/oauth/types";
@@ -13,7 +12,6 @@ const SUBJECT = "subject-fixture";
 const SCOPE = "openid profile email offline_access resource.invoke chatgpt.tokens.use.direct";
 const DISCOVERY = `${ISSUER}/.well-known/openid-configuration`;
 const TOKEN = `${ISSUER}/api/accounts/oauth/token`;
-const JWKS = `${ISSUER}/.well-known/jwks.json`;
 const REVOKE = `${ISSUER}/oauth/revoke`;
 
 type OAuthFixture = {
@@ -37,8 +35,6 @@ afterEach(() => {
 });
 
 async function oauthFixture(options: { tokenResponses?: readonly Response[] } = {}): Promise<OAuthFixture> {
-	const { privateKey, publicKey } = await generateKeyPair("RS256");
-	const publicJwk = await exportJWK(publicKey);
 	const requests: Array<{ url: URL; init?: RequestInit }> = [];
 	const tokenResponses = [...(options.tokenResponses ?? [])];
 	let nonce = "";
@@ -48,26 +44,25 @@ async function oauthFixture(options: { tokenResponses?: readonly Response[] } = 
 		if (url.href === DISCOVERY) {
 			return Response.json({
 				issuer: ISSUER,
-				jwks_uri: JWKS,
 				revocation_endpoint: REVOKE,
-				id_token_signing_alg_values_supported: ["RS256"],
 			});
 		}
-		if (url.href === JWKS)
-			return Response.json({ keys: [{ ...publicJwk, kid: "fixture", use: "sig", alg: "RS256" }] });
 		if (url.href === TOKEN) {
 			const response = tokenResponses.shift();
 			if (response) return response;
 			const fields = new URLSearchParams(String(init?.body));
 			const clientId = fields.get("client_id")!;
-			const idToken = await new SignJWT({ email: EMAIL, email_verified: true, nonce })
-				.setProtectedHeader({ alg: "RS256", kid: "fixture" })
-				.setIssuer(ISSUER)
-				.setSubject(SUBJECT)
-				.setAudience(clientId)
-				.setIssuedAt()
-				.setExpirationTime("1h")
-				.sign(privateKey);
+			const idToken = `${Buffer.from(JSON.stringify({ alg: "RS256" })).toString("base64url")}.${Buffer.from(
+				JSON.stringify({
+					email: EMAIL,
+					email_verified: true,
+					nonce,
+					iss: ISSUER,
+					sub: SUBJECT,
+					aud: clientId,
+					exp: Math.floor(Date.now() / 1000) + 3600,
+				}),
+			).toString("base64url")}.signature`;
 			return Response.json({
 				access_token: "access",
 				refresh_token: "refresh",
@@ -137,7 +132,7 @@ function beginLogin(
 }
 
 describe("ChatGPT OAuth login", () => {
-	test("completes an HTTP callback and verifies a signed ID token email", async () => {
+	test("completes an HTTP callback and validates a direct ID token email", async () => {
 		const fx = await oauthFixture();
 		let manualSignal: AbortSignal | undefined;
 		const attempt = beginLogin(fx, {

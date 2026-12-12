@@ -211,16 +211,6 @@ describe("auth-broker public wire schemas", () => {
 		accept(wireSchemas[name], input);
 	});
 
-	test("rejects local ChatGPT recovery state in both OAuth wire directions", () => {
-		const pendingChatGPTVerification = { access: "pending", idToken: "pending-id", expires: 1000 };
-		expect(wireSchemas.oauthCredentialSchema({ ...REAL_OAUTH, pendingChatGPTVerification })).toBeInstanceOf(
-			type.errors,
-		);
-		expect(wireSchemas.remoteOauthCredentialSchema({ ...REMOTE_OAUTH, pendingChatGPTVerification })).toBeInstanceOf(
-			type.errors,
-		);
-	});
-
 	test.each<[SchemaName, unknown]>([
 		// The refresh sentinel separates real from remote OAuth credentials.
 		["oauthCredentialSchema", REMOTE_OAUTH],
@@ -234,6 +224,7 @@ describe("auth-broker public wire schemas", () => {
 		["apiKeyCredentialSchema", { ...API_KEY, source: "environment" }],
 		["credentialUploadRequestSchema", { provider: "", credential: REAL_OAUTH }],
 		["credentialUploadRequestSchema", { provider: "openai-chatgpt", credential: REAL_OAUTH }],
+		["credentialUploadRequestSchema", { provider: "google-ai-ultra", credential: REAL_OAUTH }],
 		// Write envelopes are closed: a missing provider key or extra field must not widen a write.
 		["credentialBlockRequestSchema", { ...BLOCK, extra: true }],
 		["credentialBlockDeleteRequestSchema", { providerKey: "", blockScope: "" }],

@@ -11,7 +11,7 @@ import { getEnvApiKey, getEnvApiKeyName } from "../env-api-key";
 import * as AIError from "../error";
 import { getProviderDefinition } from "../registry";
 import { assertProviderEnabled, providerPauseReason } from "../registry/oauth";
-import { CHATGPT_PROVIDER_ID } from "../registry/oauth/openai-chatgpt-state";
+import { registrationHookFor } from "../registry/hooks/registration";
 import { AUTHENTICATED_SENTINEL, type ProviderDefinition } from "../registry/types";
 import type { SessionAffinity, SessionCredential } from "./affinity";
 import { type CredentialBlocks, providerTypeKey, serviceTierBlockScope } from "./blocks";
@@ -249,10 +249,12 @@ export class KeyCascade implements KeysApi {
 	 */
 	source(provider: string, { env = "dedicated" }: AuthSourceOptions = {}): AuthSource | undefined {
 		if (providerPauseReason(provider) !== undefined) return undefined;
-		if (provider === CHATGPT_PROVIDER_ID) {
+		if (authPolicyFor(provider)?.noKeyFallback) {
 			return this.#deps.pool
 				.credentials(provider)
-				.some(credential => this.#deps.affinity.allows(provider, undefined, credential))
+				.some(
+					credential => credential.type === "oauth" && this.#deps.affinity.allows(provider, undefined, credential),
+				)
 				? { kind: "oauth", concrete: true }
 				: undefined;
 		}
@@ -298,7 +300,7 @@ export class KeyCascade implements KeysApi {
 	 */
 	async peek(provider: string, options?: AuthPeekOptions): Promise<string | undefined> {
 		if (providerPauseReason(provider) !== undefined) return undefined;
-		const subscription = provider === CHATGPT_PROVIDER_ID;
+		const subscription = authPolicyFor(provider)?.noKeyFallback === true;
 		const runtimeKey = subscription ? undefined : this.#deps.overrides.runtimeKey(provider);
 		if (runtimeKey) {
 			return runtimeKey;
@@ -586,16 +588,16 @@ export class KeyCascade implements KeysApi {
 		// What selection starts from; a pin installed while it runs outranks its choice.
 		const sessionBasis = this.#deps.affinity.get(provider, sessionId);
 		const rejectedId =
-			provider === CHATGPT_PROVIDER_ID && options?.rejectedAccessToken
+			registrationHookFor(provider) && options?.rejectedAccessToken
 				? this.#deps.pool.idForBearer(provider, options.rejectedAccessToken)
 				: undefined;
-		if (provider === CHATGPT_PROVIDER_ID && options?.rejectedAccessToken) {
+		if (registrationHookFor(provider) && options?.rejectedAccessToken) {
 			const failed = this.#deps.pool.entries(provider).find(entry => entry.id === rejectedId);
-			if (!failed || !this.#deps.affinity.allows(provider, sessionId, failed.credential)) {
-				throw new AIError.MissingApiKeyError(
-					provider,
-					"The ChatGPT account used for this request is no longer selected.",
-				);
+			if (
+				!failed ||
+				(sessionId !== undefined && !this.#deps.affinity.allows(provider, sessionId, failed.credential))
+			) {
+				throw new AIError.MissingApiKeyError(provider, "The account used for this request is no longer available.");
 			}
 		}
 		try {
@@ -603,6 +605,7 @@ export class KeyCascade implements KeysApi {
 				provider,
 				sessionId,
 				tierPreferring ? { ...options, recordAffinity: false } : options,
+				rejectedId,
 			);
 		} catch (error) {
 			if (!(error instanceof AIError.OAuthRefreshUnavailableError)) throw error;
@@ -610,9 +613,10 @@ export class KeyCascade implements KeysApi {
 		}
 		if (
 			oauthResolved &&
-			(provider !== CHATGPT_PROVIDER_ID ||
+			(!registrationHookFor(provider) ||
 				((rejectedId === undefined || oauthResolved.credentialId === rejectedId) &&
-					this.#deps.affinity.allows(provider, sessionId, oauthResolved.credential)))
+					((rejectedId !== undefined && sessionId === undefined) ||
+						this.#deps.affinity.allows(provider, sessionId, oauthResolved.credential))))
 		) {
 			const serviceTierUnavailable = oauthResolved.serviceTierOffered === false;
 			if (serviceTierUnavailable && !restricted) {
@@ -640,10 +644,10 @@ export class KeyCascade implements KeysApi {
 		}
 		if (restricted) {
 			if (oauthRefreshFailure) throw oauthRefreshFailure;
-			if (provider === CHATGPT_PROVIDER_ID) {
+			if (authPolicyFor(provider)?.noKeyFallback) {
 				throw new AIError.MissingApiKeyError(
 					provider,
-					"No usable ChatGPT subscription session. Run /login openai-chatgpt to select or reconnect an account.",
+					`No usable OAuth session for ${provider}. Run /login ${provider} to reconnect.`,
 				);
 			}
 			throw new AIError.MissingApiKeyError(
