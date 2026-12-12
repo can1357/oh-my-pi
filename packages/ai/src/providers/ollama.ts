@@ -7,14 +7,13 @@ import type {
 	Api,
 	AssistantMessage,
 	Context,
-	ImageContent,
 	Message,
 	Model,
 	StreamFunction,
 	StreamOptions,
-	TextContent,
 	Tool,
 	ToolChoice,
+	UserContentBlock,
 } from "../types";
 import { normalizeSystemPrompts } from "../utils";
 import { clearStreamingPartialJson, kStreamingPartialJson } from "../utils/block-symbols";
@@ -179,7 +178,7 @@ function selectToolsForToolChoice(tools: Tool[] | undefined, toolChoice: ToolCho
 }
 
 function toPlainContent(
-	content: string | ReadonlyArray<TextContent | ImageContent>,
+	content: string | ReadonlyArray<UserContentBlock>,
 	supportsImages: boolean,
 ): {
 	content: string;
@@ -482,7 +481,7 @@ const streamOllamaOnce = (
 		const activeToolIndices = new Set<number>();
 		const streamMarkupHealingPattern = getStreamMarkupHealingPattern(model);
 		const streamMarkupHealing = streamMarkupHealingPattern
-			? new StreamMarkupHealing({ pattern: streamMarkupHealingPattern })
+			? new StreamMarkupHealing({ pattern: streamMarkupHealingPattern, tools: context.tools })
 			: undefined;
 		let healedToolCallEmitted = false;
 		// Once the provider streams native reasoning (`message.thinking`), drop any

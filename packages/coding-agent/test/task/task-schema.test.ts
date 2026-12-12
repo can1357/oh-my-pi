@@ -290,4 +290,14 @@ describe("task spawn validation", () => {
 		cfgTaskPerCallModel.override(session.settings, "off");
 		expect(tool.description).not.toContain("mock/replacement");
 	});
+
+	it.each([
+		["permissive (default)", undefined, "default permissive"],
+		["strict", "strict", "default strict"],
+	] as const)("tells the model that subagents of a %s session inherit its schemaMode", async (_label, mode, line) => {
+		mockDiscovery([]);
+		const session = createSession({ "task.structured": true });
+		session.outputSchemaMode = mode;
+		expect((await TaskTool.create(session)).description).toContain(line);
+	});
 });

@@ -17,11 +17,14 @@
  * - history://<agentId> - Transcript of that agent (`session/transcript-view.ts`):
  *   complete by default; `?detail=`, `?budget=`, `?turns=` compact or narrow it
  * - history://current/full - Full, caller-bound current branch history (experimental);
- *   bare history://current reads the same unless an agent is named `current`
+ *   bare history://current reads the same unless an agent is named `current`. With
+ *   `?detail=`, `?budget=` or `?turns=` either reads as a `history://<id>` transcript.
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
+import { isRecord } from "@oh-my-pi/pi-utils";
+import { PROVIDER_REFUSAL_CUSTOM_TYPE } from "../session/provider-refusal";
 import { readerIncludesThinking, textWithoutThinking } from "@oh-my-pi/snapcompact";
 import type { AgentRef } from "../registry/agent-registry";
 import { AgentRegistry } from "../registry/agent-registry";
@@ -37,6 +40,9 @@ import {
 } from "../session/transcript-view";
 import {
 	bashExecutionToText,
+	createBranchSummaryMessage,
+	createCompactionSummaryMessage,
+	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	pythonExecutionToText,
 	type BashExecutionMessage,
 	type BranchSummaryMessage,
@@ -46,6 +52,7 @@ import {
 	type HookMessage,
 	type PythonExecutionMessage,
 } from "../session/messages";
+import { customMessageEntryMessage } from "../session/transcript/transcript-entry";
 import { loadSessionMessagesReadOnly } from "../session/session-loader";
 import type { SessionEntry } from "../session/session-entries";
 import type { SessionStorage } from "../session/session-storage";
@@ -102,16 +109,22 @@ const COMPACT_DETAIL: HistoryDetail = { thinking: "omit", result: "omit" };
 /** Smallest `?budget=`, as for `archive.transcript`. */
 const MIN_BUDGET = 500;
 
+/** The query options of `history://<id>`, which `history://current` takes too. */
+const HISTORY_QUERY_OPTIONS = ["detail", "budget", "turns"];
+
 /**
  * Transcript view options of a `history://<id>` URL. Bare, the view is
  * {@link COMPLETE_DETAIL} without a budget, so `grep` and line selectors see
  * every turn. `?detail=` (`brief`, or `user:full,call:brief`), `?budget=`
  * (characters; kinds left to `auto` compact until it fits), and `?turns=`
  * (`-1`, `3,5`) work as in `archive.transcript`.
- *
  * @throws {Error} when a parameter is malformed.
  */
-function historyViewOptions(url: InternalUrl, title: string, reader?: Model): TranscriptViewOptions {
+function historyViewOptions(
+	url: InternalUrl,
+	title: string,
+	reader?: Model | null,
+): TranscriptViewOptions & { detail: HistoryDetail } {
 	const detail = url.searchParams.get("detail");
 	const budget = url.searchParams.get("budget");
 	const turns = url.searchParams.get("turns");
@@ -120,7 +133,7 @@ function historyViewOptions(url: InternalUrl, title: string, reader?: Model): Tr
 	return {
 		budget: budget === null ? Number.POSITIVE_INFINITY : parseBudget(budget),
 		detail:
-			requested.thinking !== "omit" && reader && !readerIncludesThinking(reader)
+			requested.thinking !== "omit" && reader !== undefined && (!reader || !readerIncludesThinking(reader))
 				? { ...requested, thinking: "omit" }
 				: requested,
 		turns: turns === null ? undefined : parseTurns(turns),
@@ -141,7 +154,7 @@ function parseDetail(text: string, defaults: HistoryDetail): HistoryDetail {
 		const level = TRANSCRIPT_LEVELS.find(candidate => candidate === value);
 		if (!kind || !level) {
 			throw new Error(
-				`history:// detail takes ${TRANSCRIPT_LEVELS.join(", ")}, or kind:level pairs like user:full,call:brief; got "${text}"`,
+				`history:// detail takes a level (${TRANSCRIPT_LEVELS.join(", ")}) or kind:level pairs with kinds ${TRANSCRIPT_KINDS.join(", ")}, like user:full,call:brief; got "${text}"`,
 			);
 		}
 		request[kind] = level;
@@ -182,8 +195,10 @@ function currentRoute(url: InternalUrl): "full" | "bare" | undefined {
 	const agentId = url.rawHost || url.hostname;
 	if (agentId.toLowerCase() !== "current") return undefined;
 	if (!url.pathname || url.pathname === "/") return "bare";
-	if (url.pathname !== "/full" || url.search || url.hash) {
-		throw new Error("Invalid history://current route; use exactly history://current/full (selectors may follow it)");
+	if (url.pathname !== "/full" || url.hash) {
+		throw new Error(
+			"Invalid history://current route; use history://current/full, optionally with ?detail=, ?budget= or ?turns= (selectors may follow it)",
+		);
 	}
 	return "full";
 }
@@ -321,7 +336,8 @@ function appendRawMessage(lines: string[], message: AgentMessage, includeThinkin
 		case "hookMessage": {
 			const customMessage = message as CustomMessage | HookMessage;
 			lines.push(`### ${customMessage.role} (${customMessage.customType})`);
-			appendTextContent(lines, customMessage.content);
+			if (includeThinking || customMessage.customType !== INTERRUPTED_THINKING_MESSAGE_TYPE)
+				appendTextContent(lines, customMessage.content);
 			return;
 		}
 		case "branchSummary": {
@@ -388,7 +404,64 @@ function renderRawEntry(lines: string[], entry: SessionEntry, includeThinking: b
 		lines.push(`From entry: ${entry.fromId}`, "", summaryText(entry.summary, includeThinking));
 		return;
 	}
+	if (!includeThinking && entry.type === "custom_message" && entry.customType === INTERRUPTED_THINKING_MESSAGE_TYPE) {
+		lines.push("[archived reasoning omitted]");
+		return;
+	}
+	if (!includeThinking && entry.type === "custom" && entry.customType === PROVIDER_REFUSAL_CUSTOM_TYPE) {
+		// This diagnostic record stores even the private partial response that never became a message.
+		const data = isRecord(entry.data) ? entry.data : {};
+		lines.push(
+			jsonFence(
+				JSON.stringify(
+					{
+						customType: entry.customType,
+						provider: data.provider,
+						model: data.model,
+						stopType: data.stopType,
+						category: data.category,
+						requestId: data.requestId,
+						usage: data.usage,
+					},
+					null,
+					2,
+				),
+			),
+		);
+		return;
+	}
 	lines.push(jsonFence(JSON.stringify(entry, null, 2) ?? "null"));
+}
+
+/**
+ * The branch's entries as transcript messages, every one kept: the branch is
+ * already the selected path, so no leaf is resolved again, and a call whose
+ * result has not landed stays. Summaries keep archived reasoning only when
+ * `includeThinking`.
+ */
+function branchTranscriptMessages(entries: readonly SessionEntry[], includeThinking: boolean): AgentMessage[] {
+	const messages: AgentMessage[] = [];
+	for (const entry of entries) {
+		if (entry.type === "message") {
+			messages.push(entry.message);
+		} else if (entry.type === "custom_message") {
+			const message = customMessageEntryMessage(entry);
+			if (message) messages.push(message);
+		} else if (entry.type === "compaction") {
+			messages.push(
+				createCompactionSummaryMessage(
+					summaryText(entry.summary, includeThinking),
+					entry.tokensBefore,
+					entry.timestamp,
+				),
+			);
+		} else if (entry.type === "branch_summary" && entry.summary) {
+			messages.push(
+				createBranchSummaryMessage(summaryText(entry.summary, includeThinking), entry.fromId, entry.timestamp),
+			);
+		}
+	}
+	return messages;
 }
 
 /**
@@ -499,15 +572,31 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		}
 		// The caller reads its own branch: reasoning goes back to the model that wrote it.
 		const reader = context.session?.getActiveModel?.();
-		const content = formatCurrentBranchFullHistory(branch, {
-			includeThinking: reader !== undefined && readerIncludesThinking(reader),
-		});
+		let content: string;
+		let note: string;
+		if (HISTORY_QUERY_OPTIONS.some(option => url.searchParams.has(option))) {
+			// A view option reads the branch as `history://<id>` does, compacted turns included.
+			const options = historyViewOptions(url, "# Current branch", reader);
+			const summaryThinking = (options.detail.thinking ?? "omit") !== "omit";
+			let view = renderTranscriptMessages(branchTranscriptMessages(branch, summaryThinking), options);
+			// A budget can settle `thinking:auto` on omit; archived reasoning in summaries goes with it.
+			if (summaryThinking && view.detail.thinking === "omit") {
+				view = renderTranscriptMessages(branchTranscriptMessages(branch, false), options);
+			}
+			content = view.text;
+			note = "Source: caller-bound live session branch (transcript view)";
+		} else {
+			content = formatCurrentBranchFullHistory(branch, {
+				includeThinking: reader !== undefined && readerIncludesThinking(reader),
+			});
+			note = "Source: caller-bound live session branch (full, uncompacted)";
+		}
 		return {
 			url: url.href,
 			content,
 			contentType: "text/markdown",
 			size: Buffer.byteLength(content, "utf-8"),
-			notes: ["Source: caller-bound live session branch (full, uncompacted)"],
+			notes: [note],
 		};
 	}
 	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
@@ -526,7 +615,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		}
 
 		const { ref, visible, root, storage } = await this.#lookup(agentId, context);
-		const reader = context?.session?.getActiveModel?.();
+		const reader = context?.session ? (context.session.getActiveModel?.() ?? null) : undefined;
 		// No agent is named `current`: the caller means its own session's history.
 		if (!ref && current === "bare") return this.#resolveCurrentFull(url, context);
 		if (!ref) {
@@ -596,7 +685,7 @@ export class HistoryProtocolHandler implements ProtocolHandler {
 		agentId: string,
 		root: string | undefined,
 		storage: SessionStorage | undefined,
-		reader: Model | undefined,
+		reader: Model | null | undefined,
 	): Promise<InternalResource | undefined> {
 		const match = await this.#findTranscript(agentId, root, storage);
 		if (!match) return undefined;

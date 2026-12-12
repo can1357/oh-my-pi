@@ -3,10 +3,9 @@ import type {
 	AnthropicCompactionPayload,
 	AssistantMessage,
 	Context,
-	ImageContent,
 	Message,
 	ProviderPayload,
-	TextContent,
+	UserContentBlock,
 } from "@oh-my-pi/pi-ai";
 import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
 import { isRecord } from "@oh-my-pi/pi-utils";
@@ -432,9 +431,10 @@ export function obfuscateToolResult(
 	if (!obfuscator.obfuscates()) return result;
 	return obfuscator.batch(() => {
 		const sharedRegexSecretValues = new SecretValueSet();
+		const projectionKey = obfuscator.projectionKey;
+		let needsRedaction = false;
 		const collect = (text: string): string => {
-			for (const value of obfuscator.collectRegexSecretValuesForObfuscation(text))
-				sharedRegexSecretValues.add(value);
+			if (obfuscator.collectTextForObfuscation(text, sharedRegexSecretValues)) needsRedaction = true;
 			return text;
 		};
 		const content = result.content;
@@ -442,6 +442,9 @@ export function obfuscateToolResult(
 		for (const block of content) mapToolResultBlock(block, collect);
 		mapToolResultDetails(result.details, collect);
 		if (metadata) mapToolResultMetadata(metadata, collect);
+		// All strings (including detail keys) were clean under one registry, so
+		// a second tree walk with the empty shared set cannot change any field.
+		if (!needsRedaction && projectionKey === obfuscator.projectionKey) return result;
 		const redact = (text: string): string => obfuscator.obfuscate(text, sharedRegexSecretValues);
 		let mappedContent: typeof content | undefined;
 		for (let index = 0; index < content.length; index++) {
@@ -458,20 +461,29 @@ export function obfuscateToolResult(
 	});
 }
 
-function mapToolResultBlock(block: TextContent | ImageContent, transform: (text: string) => string): typeof block {
+function mapToolResultBlock(block: UserContentBlock, transform: (text: string) => string): typeof block {
 	if (block.type === "text") {
 		const text = transform(block.text);
 		return text === block.text ? block : { ...block, text };
 	}
-	const { providerFile } = block;
-	const url = typeof block.url === "string" ? transform(block.url) : block.url;
-	let mappedFile = providerFile;
-	if (providerFile) {
-		const id = typeof providerFile.id === "string" ? transform(providerFile.id) : providerFile.id;
-		const uri = typeof providerFile.uri === "string" ? transform(providerFile.uri) : providerFile.uri;
-		if (id !== providerFile.id || uri !== providerFile.uri) mappedFile = { ...providerFile, id, uri };
+	if (block.type === "image") {
+		const { providerFile } = block;
+		const url = typeof block.url === "string" ? transform(block.url) : block.url;
+		let mappedFile = providerFile;
+		if (providerFile) {
+			const id = typeof providerFile.id === "string" ? transform(providerFile.id) : providerFile.id;
+			const uri = typeof providerFile.uri === "string" ? transform(providerFile.uri) : providerFile.uri;
+			if (id !== providerFile.id || uri !== providerFile.uri) mappedFile = { ...providerFile, id, uri };
+		}
+		return url === block.url && mappedFile === providerFile ? block : { ...block, url, providerFile: mappedFile };
 	}
-	return url === block.url && mappedFile === providerFile ? block : { ...block, url, providerFile: mappedFile };
+	if (block.type === "video" && block.preview) {
+		const preview = mapToolResultBlock(block.preview, transform);
+		return preview === block.preview
+			? block
+			: { ...block, preview: preview.type === "image" ? preview : block.preview };
+	}
+	return block;
 }
 
 /** Details are tool-defined data, including dynamic keys (such as filenames). */
@@ -511,6 +523,7 @@ function mapToolResultMetadata(
 	metadata: NonNullable<AgentToolResult["providerMetadata"]>,
 	transform: (text: string) => string,
 ): NonNullable<AgentToolResult["providerMetadata"]> {
+	if (metadata.type !== "computer") return metadata;
 	const { screenshot, acknowledgedSafetyChecks } = metadata;
 	let mappedScreenshot = screenshot;
 	if (screenshot.file_id !== undefined) {
@@ -543,13 +556,13 @@ function mapToolResultMetadata(
  * Obfuscate `text` blocks of a content array; image and other blocks pass through. Returns `content`
  * itself when nothing changed. Shared by outbound provider redaction and the advisor's context view.
  */
-export function obfuscateTextBlocks<C extends readonly (TextContent | ImageContent)[]>(
+export function obfuscateTextBlocks<C extends readonly UserContentBlock[]>(
 	obfuscator: SecretObfuscator,
 	content: C,
 	sharedRegexSecretValues?: ReadonlySet<string>,
-): C | (TextContent | ImageContent)[] {
+): C | UserContentBlock[] {
 	let changed = false;
-	const result = content.map((block): TextContent | ImageContent => {
+	const result = content.map((block): UserContentBlock => {
 		if (block.type !== "text") return block;
 		const text = obfuscator.obfuscate(block.text, sharedRegexSecretValues);
 		if (text === block.text) return block;
@@ -701,7 +714,7 @@ function collectMessageRegexSecretValues(obfuscator: SecretObfuscator, messages:
  */
 export function obfuscateMessages(obfuscator: SecretObfuscator, messages: Message[]): Message[] {
 	if (!obfuscator.obfuscates()) return messages;
-	return obfuscator.batch(() => obfuscateMessageBatch(obfuscator, messages));
+	return obfuscator.batch(() => obfuscateMessageBatch(obfuscator, messages), "history");
 }
 
 function obfuscateMessageBatch(obfuscator: SecretObfuscator, messages: Message[]): Message[] {

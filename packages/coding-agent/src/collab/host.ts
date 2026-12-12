@@ -114,7 +114,7 @@ const WIRE_AGENT_EVENT_TYPES: Record<WireAgentEvent["type"], true> = {
 	thinking_level_changed: true,
 };
 
-const WIRE_SESSION_ENTRY_TYPES: Record<WireSessionEntry["type"], true> = {
+const WIRE_SESSION_ENTRY_TYPES: Record<Exclude<WireSessionEntry["type"], "custom">, true> = {
 	message: true,
 	custom_message: true,
 	compaction: true,

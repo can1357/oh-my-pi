@@ -30,9 +30,12 @@ import {
 	resolveOpenCodeGoCacheAffinity,
 } from "@oh-my-pi/pi-ai/providers/inference-headers";
 import {
+	convertResponsesInputAudio,
+	convertResponsesInputVideoReference,
 	encodeResponsesToolResultOutput,
 	getOpenAIPromptCacheKey,
 	hoistInterleavedResponsesToolBatchMessages,
+	modelSupportsVideoRead,
 	parseAzureDeploymentNameMap,
 	parseTextSignature,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
@@ -536,6 +539,8 @@ function addOpenAiCallIds(
 	knownCallIds: Set<string>,
 	customCallIds: Set<string>,
 	computerCallIds: Set<string>,
+	videoMetadataCallIds?: Set<string>,
+	videoReadCallIds?: Set<string>,
 ): void {
 	for (const item of items) {
 		if (typeof item.call_id !== "string") continue;
@@ -547,6 +552,12 @@ function addOpenAiCallIds(
 		} else if (item.type === "computer_call") {
 			knownCallIds.add(item.call_id);
 			computerCallIds.add(item.call_id);
+		} else if (item.type === "video_metadata_call") {
+			knownCallIds.add(item.call_id);
+			videoMetadataCallIds?.add(item.call_id);
+		} else if (item.type === "video_read_call") {
+			knownCallIds.add(item.call_id);
+			videoReadCallIds?.add(item.call_id);
 		}
 	}
 }
@@ -606,14 +617,40 @@ export function degradeUnresolvedBlobHistoryItems(
 	return copied ?? items;
 }
 
+function videoHistoryNote(item: Record<string, unknown>): Record<string, unknown> {
+	const type = typeof item.type === "string" ? item.type : "video_read";
+	const callId = typeof item.call_id === "string" ? item.call_id : "unknown";
+	const text = `[Previous ${type} unavailable to this model; call_id=${callId}]`;
+	return {
+		type: "message",
+		id: `msg_${Bun.hash(`video-history:${type}:${callId}`).toString(36)}`,
+		role: "assistant",
+		content: [{ type: "output_text", text, annotations: [] }],
+		status: "completed",
+	};
+}
+
 function adaptComputerHistoryForCompaction(
 	items: Array<Record<string, unknown>>,
 	supportsComputerUse: boolean,
+	supportsVideoRead = false,
 ): Array<Record<string, unknown>> {
-	if (supportsComputerUse) return items;
-	return items.map(item =>
-		item.type === "computer_call" || item.type === "computer_call_output" ? computerHistoryNote(item) : item,
-	);
+	if (supportsComputerUse && supportsVideoRead) return items;
+	return items.map(item => {
+		if (!supportsComputerUse && (item.type === "computer_call" || item.type === "computer_call_output")) {
+			return computerHistoryNote(item);
+		}
+		if (
+			!supportsVideoRead &&
+			(item.type === "video_metadata_call" ||
+				item.type === "video_read_call" ||
+				item.type === "video_metadata_call_output" ||
+				item.type === "video_read_call_output")
+		) {
+			return videoHistoryNote(item);
+		}
+		return item;
+	});
 }
 
 function computerFailureNote(call: Record<string, unknown>, output: string): Record<string, unknown> {
@@ -655,10 +692,13 @@ export function buildOpenAiNativeHistory(
 	previousReplacementHistory?: Array<Record<string, unknown>>,
 	supportsImageDetailOriginal = false,
 ): Array<Record<string, unknown>> {
+	const supportsAudio = model.input.includes("audio");
+	const supportsVideoRead = modelSupportsVideoRead(model);
 	const input: Array<Record<string, unknown>> = previousReplacementHistory
 		? adaptComputerHistoryForCompaction(
 				[...degradeUnresolvedBlobHistoryItems(previousReplacementHistory)],
 				model.supportsComputerUse === true,
+				supportsVideoRead,
 			)
 		: [];
 	const transformedMessages = transformMessages(messages, model, id => normalizeOpenAiCompactionToolCallId(id));
@@ -667,8 +707,10 @@ export function buildOpenAiNativeHistory(
 	const knownCallIds = new Set<string>();
 	const customCallIds = new Set<string>();
 	const computerCallIds = new Set<string>();
+	const videoMetadataCallIds = new Set<string>();
+	const videoReadCallIds = new Set<string>();
 	const demotedComputerCallIds = new Set<string>();
-	addOpenAiCallIds(input, knownCallIds, customCallIds, computerCallIds);
+	addOpenAiCallIds(input, knownCallIds, customCallIds, computerCallIds, videoMetadataCallIds, videoReadCallIds);
 	for (const message of transformedMessages) {
 		if (message.role === "user" || message.role === "developer") {
 			const providerPayload = (message as { providerPayload?: AssistantMessage["providerPayload"] }).providerPayload;
@@ -684,9 +726,17 @@ export function buildOpenAiNativeHistory(
 				const historyItems = adaptComputerHistoryForCompaction(
 					degradeUnresolvedBlobHistoryItems(dropMalformedOpenAIResponsesToolCalls(rawHistoryItems)),
 					model.supportsComputerUse === true,
+					supportsVideoRead,
 				);
 				input.push(...historyItems);
-				addOpenAiCallIds(historyItems, knownCallIds, customCallIds, computerCallIds);
+				addOpenAiCallIds(
+					historyItems,
+					knownCallIds,
+					customCallIds,
+					computerCallIds,
+					videoMetadataCallIds,
+					videoReadCallIds,
+				);
 				msgIndex++;
 				continue;
 			}
@@ -718,6 +768,24 @@ export function buildOpenAiNativeHistory(
 							detail: "auto",
 							image_url: block.url ?? `data:${block.mimeType};base64,${block.data}`,
 						});
+						continue;
+					}
+					if (block.type === "audio" && supportsAudio) {
+						contentBlocks.push(convertResponsesInputAudio(block) as unknown as Record<string, unknown>);
+						continue;
+					}
+					if (block.type === "video") {
+						if (supportsVideoRead) {
+							contentBlocks.push(
+								convertResponsesInputVideoReference(block) as unknown as Record<string, unknown>,
+							);
+						} else if (block.preview && !isUnresolvedBlobRef(block.preview.data)) {
+							contentBlocks.push({
+								type: "input_image",
+								detail: "auto",
+								image_url: block.preview.url ?? `data:${block.preview.mimeType};base64,${block.preview.data}`,
+							});
+						}
 					}
 				}
 			}
@@ -747,16 +815,33 @@ export function buildOpenAiNativeHistory(
 				const historyItems = adaptComputerHistoryForCompaction(
 					degradeUnresolvedBlobHistoryItems(dropMalformedOpenAIResponsesToolCalls(providerPayload.items)),
 					model.supportsComputerUse === true,
+					supportsVideoRead,
 				);
 				if (providerPayload.dt) {
 					input.push(...historyItems);
-					addOpenAiCallIds(historyItems, knownCallIds, customCallIds, computerCallIds);
+					addOpenAiCallIds(
+						historyItems,
+						knownCallIds,
+						customCallIds,
+						computerCallIds,
+						videoMetadataCallIds,
+						videoReadCallIds,
+					);
 				} else {
 					input.splice(0, input.length, ...historyItems);
 					knownCallIds.clear();
 					customCallIds.clear();
 					computerCallIds.clear();
-					addOpenAiCallIds(input, knownCallIds, customCallIds, computerCallIds);
+					videoMetadataCallIds.clear();
+					videoReadCallIds.clear();
+					addOpenAiCallIds(
+						input,
+						knownCallIds,
+						customCallIds,
+						computerCallIds,
+						videoMetadataCallIds,
+						videoReadCallIds,
+					);
 				}
 				msgIndex++;
 				continue;
@@ -821,6 +906,56 @@ export function buildOpenAiNativeHistory(
 						input.push(computerCall);
 						continue;
 					}
+					if (block.providerMetadata?.type === "video_metadata") {
+						const callItem: Record<string, unknown> = {
+							type: "video_metadata_call",
+							id: block.providerMetadata.providerItemId,
+							call_id: normalized.callId,
+							execution: block.providerMetadata.execution,
+							...(block.providerMetadata.videoId !== undefined
+								? { video_id: block.providerMetadata.videoId }
+								: {}),
+							...(block.providerMetadata.fileId !== undefined ? { file_id: block.providerMetadata.fileId } : {}),
+						};
+						if (!supportsVideoRead) {
+							input.push(videoHistoryNote(callItem));
+							continue;
+						}
+						knownCallIds.add(normalized.callId);
+						videoMetadataCallIds.add(normalized.callId);
+						input.push(callItem);
+						continue;
+					}
+					if (block.providerMetadata?.type === "video_read") {
+						const callItem: Record<string, unknown> = {
+							type: "video_read_call",
+							id: block.providerMetadata.providerItemId,
+							call_id: normalized.callId,
+							execution: block.providerMetadata.execution,
+							status: "completed",
+							...(block.providerMetadata.videoId !== undefined
+								? { video_id: block.providerMetadata.videoId }
+								: {}),
+							...(block.providerMetadata.fileId !== undefined ? { file_id: block.providerMetadata.fileId } : {}),
+							start_seconds: block.providerMetadata.startSeconds,
+							end_seconds: block.providerMetadata.endSeconds,
+							modalities: [...block.providerMetadata.modalities],
+							...(block.providerMetadata.frames !== undefined
+								? { frames: structuredCloneJSON(block.providerMetadata.frames) }
+								: {}),
+							...(block.providerMetadata.compression !== undefined
+								? { compression: block.providerMetadata.compression }
+								: {}),
+						};
+						if (!supportsVideoRead) {
+							input.push(videoHistoryNote(callItem));
+							continue;
+						}
+						knownCallIds.add(normalized.callId);
+						videoReadCallIds.add(normalized.callId);
+						input.push(callItem);
+						continue;
+					}
 					let itemId: string | undefined = normalized.itemId;
 					if (
 						isDifferentModel &&
@@ -876,6 +1011,35 @@ export function buildOpenAiNativeHistory(
 				continue;
 			}
 			if (!knownCallIds.has(normalized.callId)) {
+				msgIndex++;
+				continue;
+			}
+			if (videoMetadataCallIds.has(normalized.callId)) {
+				input.push({
+					type: "video_metadata_call_output",
+					execution:
+						message.providerMetadata?.type === "video_metadata" ? message.providerMetadata.execution : "client",
+					call_id: normalized.callId,
+					output:
+						message.providerMetadata?.type === "video_metadata"
+							? structuredCloneJSON(message.providerMetadata.output)
+							: outputText || "Video metadata unavailable.",
+				});
+				msgIndex++;
+				continue;
+			}
+			if (videoReadCallIds.has(normalized.callId)) {
+				input.push({
+					type: "video_read_call_output",
+					execution:
+						message.providerMetadata?.type === "video_read" ? message.providerMetadata.execution : "client",
+					call_id: normalized.callId,
+					status: "completed",
+					output:
+						message.providerMetadata?.type === "video_read"
+							? structuredCloneJSON(message.providerMetadata.output)
+							: outputText || "Video read unavailable.",
+				});
 				msgIndex++;
 				continue;
 			}

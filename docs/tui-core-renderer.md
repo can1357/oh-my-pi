@@ -355,7 +355,8 @@ native TSP surfaces keep their own image transport.
 ### Native rendering (Tern Surface Protocol)
 
 `ProcessTerminal` also sends the TSP `hello` query (APC `tsp`) behind a `tsp`
-DA1 sentinel owner. `PI_TUI_NATIVE=0` disables it; multiplexers, devenv's
+DA1 sentinel owner. `PI_TUI_NATIVE=0` or Tern's `TERN_TSP=0` (which outranks
+`PI_TUI_NATIVE=1`) disables it; multiplexers, devenv's
 reloading shell (`DEVENV_RELOAD_FILE`: its terminal layer forwards DA1 but drops
 APC) and Bun tests skip it by default, while `PI_TUI_NATIVE=1` forces the probe
 (tmux still needs `@tern-tsp`). With `TERM_PROGRAM=tern` only a multiplexer's

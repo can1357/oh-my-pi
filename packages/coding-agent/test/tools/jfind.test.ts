@@ -379,7 +379,8 @@ describe("jfind cascade", () => {
 
 	it("reports unavailable with fair literal fallback rows, not an empty result, when every judge request fails", async () => {
 		const dense = Array.from({ length: 50 }, (_, i) => `export const refreshToken${i} = ${i};`).join("\n");
-		const single = await tree({ "auth.ts": "export function refreshToken() { return 1; }\n" });
+		const source = "\t  return\trefreshToken(); \t";
+		const single = await tree({ "auth.ts": `${source}\n` });
 		const crowded = await tree({
 			"dense.ts": `${dense}\n`,
 			"sparse.ts": "export function refreshToken() { return 1; }\n",
@@ -395,11 +396,9 @@ describe("jfind cascade", () => {
 		const text = firstText(result);
 		expect(text).toStartWith('find unavailable for "token refresh"');
 		expect(text).not.toContain("no hits");
-		expect(result.details?.lexicalFallback).toEqual([
-			{ rel: "auth.ts", line: 1, snippet: "export function refreshToken() { return 1; }" },
-		]);
+		expect(result.details?.lexicalFallback).toEqual([{ rel: "auth.ts", line: 1, snippet: source }]);
 		expect(text).toContain("unranked literal keyword matches (not semantically judged):");
-		expect(text).toContain("auth.ts:1");
+		expect(text).toContain(`auth.ts:1  ${source}`);
 
 		// 51 matching lines across two files fill the 20-row cap, and both files contribute.
 		const fallback = (await search(crowded)).details?.lexicalFallback ?? [];
