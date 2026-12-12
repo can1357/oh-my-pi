@@ -149,6 +149,16 @@ describe("status line segments under pressure", () => {
 		expect(pathText("/srv/my\\repo")).toBe("/s/my\\repo");
 	});
 
+	it("collapseDirs does not treat `x:` as a drive letter on POSIX-shaped paths", () => {
+		const pathText = (cwd: string) =>
+			segmentText("path", statusFacts({ cwd, home: "/home/user" }), {
+				preset: "custom",
+				segmentOptions: { path: { abbreviate: true, collapseDirs: true } },
+			}) ?? "";
+		expect(pathText("/home/user/repos/a:project")).toBe("a:project");
+		expect(pathText("/home/user/repos/a:project/sub")).toBe("a/sub");
+	});
+
 	it("collapseDirs keeps whole graphemes when a component starts with a non-BMP character", () => {
 		const pathText = (cwd: string) =>
 			segmentText("path", statusFacts({ cwd, home: "/home/user" }), {
