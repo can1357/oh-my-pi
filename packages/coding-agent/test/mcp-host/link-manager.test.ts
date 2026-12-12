@@ -7,9 +7,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import { encodeHostError, MCP_RESTART_METHOD, MCP_STATUS_METHOD } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
+import * as oauthFlow from "@oh-my-pi/pi-coding-agent/mcp/oauth-flow";
 import { reconnectMcpManagerServer } from "@oh-my-pi/pi-coding-agent/mcp/oauth-reauth";
 import type { McpConnectionStatusEvent } from "@oh-my-pi/pi-coding-agent/mcp/startup-events";
 import type { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
@@ -353,6 +355,46 @@ describe("MCPManager on a scripted host", () => {
 		expect(recovered.content[0]).toEqual({ type: "text", text: "pong" });
 		expect(host.tunnels).toHaveLength(3);
 		expect(authorization(host.tunnel)).toBe("Bearer token-2");
+	});
+
+	it("recovers from a 401 on a login another process stored, once a reconnect adopted it", async () => {
+		const dbPath = path.join(workDir, "agent.db");
+		const session = new AuthStorage(await SqliteAuthCredentialStore.open(dbPath));
+		const loginProcess = new AuthStorage(await SqliteAuthCredentialStore.open(dbPath));
+		try {
+			await session.credentials.reload();
+			manager.setAuthStorage(session);
+			const first = await connect();
+			expect(authorization(first)).toBeUndefined();
+
+			// `/mcp reauth` in another terminal binds the login to the server URL.
+			await loginProcess.credentials.reload();
+			await loginProcess.credentials.set(oauthFlow.mcpOAuthCredentialId(URL), {
+				type: "oauth",
+				access: "access-1",
+				refresh: "refresh-1",
+				expires: Date.now() + 3_600_000,
+				tokenUrl: "https://auth.example.test/token",
+			});
+			expect(await manager.reconnectServer(SERVER)).not.toBeNull();
+			const second = host.tunnel;
+			expect(authorization(second)).toBe("Bearer access-1");
+
+			// The server revokes the token before its recorded expiry.
+			refuseOn("tools/call", new Set([second]));
+			vi.spyOn(oauthFlow, "refreshMCPOAuthToken").mockResolvedValue({
+				access: "access-2",
+				refresh: "refresh-2",
+				expires: Date.now() + 3_600_000,
+			});
+			const recovered = await ping();
+
+			expect(recovered.content[0]).toEqual({ type: "text", text: "pong" });
+			expect(authorization(host.tunnel)).toBe("Bearer access-2");
+		} finally {
+			session.close();
+			loginProcess.close();
+		}
 	});
 
 	it("refreshes once when the reload after a refresh is refused as well", async () => {

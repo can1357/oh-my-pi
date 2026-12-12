@@ -2228,9 +2228,10 @@ export class MCPManager implements MCPManagerApi {
 		this.#ready.delete(name);
 		const signal = this.#serverScopes.get(name)?.signal ?? this.#connectAbort.signal;
 		const link = connection.transport;
-		// The config may have gained or lost refreshable credentials since the link was wired (`/mcp reauth`).
-		link.onAuthError = this.#authRefreshHook(config);
 		const resolvedConfig = await this.#resolveAuthConfig(config, { signal });
+		// The config may have gained or lost refreshable credentials since the link was wired (`/mcp reauth`, or a
+		// login another process stored, which only the poll in the resolution above makes visible).
+		link.onAuthError = this.#authRefreshHook(config);
 		const spec = buildServerSpec(resolvedConfig, this.cwd);
 		const elsewhere =
 			!link.connected ||
