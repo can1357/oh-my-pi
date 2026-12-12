@@ -1,6 +1,6 @@
 import type { AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core";
 import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessage, AudioContent, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, Model, Usage, UsageReport } from "@oh-my-pi/pi-ai";
 import type { Accessor, JSXNode, KeyEvent, Signal, UiNode } from "@oh-my-pi/pi-tui";
 
 import type { RichTextPart, TspText } from "@oh-my-pi/pi-wire";
@@ -57,7 +57,7 @@ import type { TranscriptEntryLike } from "../session/transcript/transcript-entry
 import type { DictationTarget } from "../stt";
 import type { LspStartupServerInfo } from "../tools";
 import type { TodoItem, TodoPhase } from "../tools/details/todo";
-import type { Composer } from "../ui/composer";
+import type { Composer, DraftAttachments } from "../ui/composer";
 import type {
 	DeferredCommandModel,
 	HookWidgetsModel,
@@ -104,11 +104,16 @@ import type { TurnUsageSummary } from "./view-model/overlays/usage-row";
 import type { LoopConditionConfig, LoopLimitRuntime } from "./view-model/status-line/loop";
 import type { ContextUsage } from "./view-model/status-line/types";
 
-export type CompactionQueuedMessage = {
+export type CompactionQueuedMessage = DraftAttachments & {
 	text: string;
 	richText?: readonly RichTextPart[];
 	mode: "steer" | "followUp";
-	images?: ImageContent[];
+};
+
+/** What {@link InteractiveModeContext.queueCompactionMessage} takes besides the text and its images. */
+export type QueueCompactionOptions = Pick<DraftAttachments, "audios" | "audioLinks"> & {
+	preserveDraft?: boolean;
+	richText?: readonly RichTextPart[];
 };
 
 /**
@@ -116,24 +121,30 @@ export type CompactionQueuedMessage = {
  * session's branch still continues from the position it was queued at. A switch or tree
  * navigation hands it back to the editor instead.
  */
-export type YieldCompaction = ConversationPosition & {
-	/** The submitted command, restored to the editor when the request is dequeued. */
+export type YieldCompaction = ConversationPosition &
+	DraftAttachments & {
+		/** The submitted command, restored to the editor when the request is dequeued. */
+		text: string;
+		richText?: readonly RichTextPart[];
+		instructions?: string;
+		mode?: CompactMode;
+	};
+
+/** What a submission shown before its turn starts is made of. */
+export type PendingSubmissionInput = DraftAttachments & {
 	text: string;
 	richText?: readonly RichTextPart[];
-	images?: ImageContent[];
-	imageLinks?: (string | undefined)[];
-	instructions?: string;
-	mode?: CompactMode;
+	customType?: string;
+	display?: boolean;
+	streamingBehavior?: "steer" | "followUp";
+	followUps?: PromptFollowUp[];
 };
 
-export type SubmittedUserInput = {
+export type SubmittedUserInput = DraftAttachments & {
 	text: string;
 	richText?: readonly RichTextPart[];
 	/** Submission time shared by the optimistic prompt bubble and its persisted turn. */
 	submittedAt?: number;
-	images?: ImageContent[];
-	imageLinks?: (string | undefined)[];
-	audios?: AudioContent[];
 	customType?: string;
 	/** The `.`/`c` continue shortcut: dispatch through `session.resume()` instead of
 	 *  prompting with `text`, so no visible user turn is added. */
@@ -875,7 +886,7 @@ export interface InteractiveModeContext {
 		text: string,
 		mode: "steer" | "followUp",
 		images?: ImageContent[],
-		options?: { preserveDraft?: boolean; richText?: readonly RichTextPart[] },
+		options?: QueueCompactionOptions,
 	): void;
 	flushCompactionQueue(options?: { willRetry?: boolean }): Promise<void>;
 	/** Start the compaction queued for the next yield, if any; it runs once the session is idle. */
@@ -911,17 +922,7 @@ export interface InteractiveModeContext {
 	/** Reconcile the idle "F5 to Retry" status row with the transcript tail. */
 	syncRetryHintRow(): void;
 	startPendingSubmission(
-		input: {
-			text: string;
-			richText?: readonly RichTextPart[];
-			images?: ImageContent[];
-			imageLinks?: (string | undefined)[];
-			audios?: AudioContent[];
-			customType?: string;
-			display?: boolean;
-			streamingBehavior?: "steer" | "followUp";
-			followUps?: PromptFollowUp[];
-		},
+		input: PendingSubmissionInput,
 		options?: { preserveDraft?: boolean; clearEditor?: boolean },
 	): SubmittedUserInput;
 	cancelPendingSubmission(): boolean;
@@ -1161,11 +1162,11 @@ export interface InteractiveModeContext {
 	 */
 	handleQueueCommand(
 		message: string,
-		detached?: Pick<SubmittedUserInput, "text" | "richText" | "images" | "imageLinks">,
+		detached?: DraftAttachments & Pick<SubmittedUserInput, "text" | "richText">,
 	): Promise<void>;
 	/** `title` heads the side question instead of its text, e.g. a side file command's `/sitrep the migration`. */
-	handleBtwCommand(question: string, images?: ImageContent[], title?: string): Promise<boolean>;
-	handleTanCommand(work: string, images?: ImageContent[]): Promise<boolean>;
+	handleBtwCommand(question: string, attachments?: DraftAttachments, title?: string): Promise<boolean>;
+	handleTanCommand(work: string, attachments?: DraftAttachments): Promise<boolean>;
 	hasActiveBtw(): boolean;
 	handleBtwEscape(): boolean;
 	/** Whether an ask waits above the composer: a plain message sent then skips it, or with `interruptMode: wait` stays queued until it ends. */
@@ -1179,7 +1180,7 @@ export interface InteractiveModeContext {
 	/** The composer talks to a `/btw` note (Tern): plain drafts go to its topic as follow-ups. */
 	readonly isBtwFocused: boolean;
 	/** Sends a draft to the focused `/btw` note's topic; false when no follow-up started. */
-	submitBtwFollowUp(question: string, images?: ImageContent[]): Promise<boolean>;
+	submitBtwFollowUp(question: string, attachments?: DraftAttachments): Promise<boolean>;
 	/** Answers a message sent while main works in its run's /btw side conversation; false when none took it. */
 	askBtwWhileWorking(message: BtwSpanMessage): Promise<boolean>;
 	/** The `/tan` tangent the composer talks to (Tern): plain drafts go to it as the user's messages. */
@@ -1210,7 +1211,7 @@ export interface InteractiveModeContext {
 		assistantMessage: AssistantMessage,
 		leafId: string,
 		sessionId: string,
-		images?: ImageContent[],
+		attachments?: DraftAttachments,
 	): Promise<void>;
 	handleOmfgCommand(complaint: string): Promise<void>;
 	hasActiveOmfg(): boolean;

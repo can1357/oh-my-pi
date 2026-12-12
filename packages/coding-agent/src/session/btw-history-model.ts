@@ -1,4 +1,4 @@
-import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
 import { sanitizeDisplayText } from "../extensibility/inventory/display-text";
 import { splitBtwInject } from "./btw-inject";
 
@@ -6,6 +6,8 @@ export interface BtwHistoryTurn {
 	question: string;
 	/** Images attached to the question, sent again with it on later follow-ups. */
 	images?: readonly ImageContent[];
+	/** Audio attachments sent with the question, replayed on later follow-ups. */
+	audios?: readonly AudioContent[];
 	answer: string;
 	status: "running" | "complete" | "cancelled" | "error" | "interrupted";
 	createdAt: number;

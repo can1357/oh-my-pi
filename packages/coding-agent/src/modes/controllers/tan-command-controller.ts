@@ -1,7 +1,8 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, TextContent } from "@oh-my-pi/pi-ai";
+import type { PromptMedia } from "../../session/agent-session-types";
 import { logger, prompt, Snowflake, untilAborted } from "@oh-my-pi/pi-utils";
 import tanContextSwitchPrompt from "../../prompts/system/tan-context-switch.md" with { type: "text" };
 import tanNamePrompt from "../../prompts/system/tan-name.md" with { type: "text" };
@@ -141,7 +142,7 @@ export class TanCommandController {
 	constructor(private readonly ctx: InteractiveModeContext) {}
 
 	/** Dispatch `work` to a background clone of this session; resolves `false` when nothing was dispatched. */
-	async start(work: string, images?: ImageContent[]): Promise<boolean> {
+	async start(work: string, { images, audios }: PromptMedia = {}): Promise<boolean> {
 		const trimmedWork = work.trim();
 		if (!trimmedWork) {
 			this.ctx.showStatus("Usage: /tan <work>");
@@ -467,7 +468,7 @@ export class TanCommandController {
 								subagentEventBus,
 								sessionFile: cloneFile,
 							});
-							await clone.prompt(trimmedWork, { attribution: "user", images });
+							await clone.prompt(trimmedWork, { attribution: "user", images, audios });
 							await clone.waitForIdle();
 							// Descendant work (jobs, child agents) keeps the run open; the tan answers once it ends.
 							if (clone.isRunActive) await untilAborted(signal, clone.waitForRunEnd());

@@ -9,6 +9,7 @@ import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type {
 	AssistantMessage,
 	AssistantMessageEvent,
+	AudioContent,
 	Effort,
 	ImageContent,
 	Model,
@@ -37,7 +38,7 @@ import type { RpcMessagesPage } from "./rpc-messages";
 import type { GoalModeState } from "../../goals/state";
 import type { RpcGoalOp, RpcGoalResult } from "./rpc-goal";
 import type { RpcLoopState } from "./rpc-loop";
-import type { BtwHistoryRecord } from "../../session/btw-history";
+import type { BtwHistoryRecord, BtwHistoryTurn } from "../../session/btw-history";
 
 // ============================================================================
 // RPC Commands (stdin)
@@ -763,7 +764,17 @@ export type RpcResponse =
  * A BTW topic as sent to RPC hosts. The TUI-only `title` heading is never on the wire,
  * which keeps the released record shape: hosts show the topic's opening question.
  */
-export type RpcBtwHistoryRecord = Omit<BtwHistoryRecord, "title">;
+export interface RpcBtwHistoryRecord extends Omit<BtwHistoryRecord, "title" | "audios" | "followUps"> {
+	audios?: readonly RpcBtwAudio[];
+	followUps?: readonly RpcBtwHistoryTurn[];
+}
+
+export interface RpcBtwHistoryTurn extends Omit<BtwHistoryTurn, "audios"> {
+	audios?: readonly RpcBtwAudio[];
+}
+
+/** An audio clip attached to a side question, without its bytes. */
+export type RpcBtwAudio = Pick<AudioContent, "mimeType" | "durationSeconds">;
 
 /** Text appended to the running side question's latest answer. */
 export interface RpcBtwDeltaFrame {

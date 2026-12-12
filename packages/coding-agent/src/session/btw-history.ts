@@ -19,6 +19,17 @@ export {
 } from "./btw-history-model";
 
 const imageSchema = type({ type: "'image'", data: "string", mimeType: "string" });
+const audioFormatSchema = type({ type: "string", "sampleRate?": "number", "+": "reject" });
+const audioSchema = type({
+	type: "'audio'",
+	data: "string",
+	mimeType: "string",
+	"format?": audioFormatSchema,
+	"durationSeconds?": "number",
+	"sourcePath?": "string",
+	"url?": "string",
+	"+": "reject",
+});
 const turnFields = {
 	question: "string",
 	"images?": imageSchema.array(),
@@ -33,10 +44,32 @@ const recordSchema = type({
 	...turnFields,
 	id: "string > 0",
 	leafId: "string | null",
-	// `title` lives in the `entry-<id>.title` sidecar: older builds reject unknown record keys.
+	// `title` and `audios` live in `entry-<id>.title` and `.audio` sidecars: older builds reject unknown record keys.
 	"followUps?": turnSchema.array(),
 	"+": "reject",
 });
+
+/** The audio of each turn, first question first; turns without any hold an empty list. */
+const turnAudiosSchema = audioSchema.array().array();
+type TurnAudios = typeof turnAudiosSchema.infer;
+
+/** `record` without its turns' audio, and that audio when there is any. */
+function splitAudios(record: BtwHistoryRecord): { fields: BtwHistoryRecord; audios: TurnAudios | undefined } {
+	const { audios: first, followUps, ...rest } = record;
+	const audios = [first ?? [], ...(followUps ?? []).map(turn => turn.audios ?? [])];
+	const fields = followUps ? { ...rest, followUps: followUps.map(({ audios: _, ...turn }) => turn) } : rest;
+	return { fields, audios: audios.some(turn => turn.length > 0) ? (audios as TurnAudios) : undefined };
+}
+
+function joinAudios(record: BtwHistoryRecord, audios: TurnAudios | undefined): BtwHistoryRecord {
+	if (!audios) return record;
+	const withAudio = <T extends BtwHistoryTurn>(turn: T, index: number): T =>
+		audios[index]?.length ? { ...turn, audios: audios[index] } : turn;
+	const joined = withAudio(record, 0);
+	return joined.followUps
+		? { ...joined, followUps: joined.followUps.map((turn, index) => withAudio(turn, index + 1)) }
+		: joined;
+}
 
 function parseRecord(value: unknown): BtwHistoryRecord {
 	const result = recordSchema(value);
@@ -67,6 +100,10 @@ function recordFileName(id: string): string {
 /** Older builds only read `.json` names, so the title sidecar never breaks their history. */
 function titleFileName(id: string): string {
 	return `entry-${id}.title`;
+}
+
+function audioFileName(id: string): string {
+	return `entry-${id}.audio`;
 }
 
 interface StoredRecord {
@@ -104,6 +141,22 @@ async function readTitle(filePath: string): Promise<string | undefined> {
 	}
 }
 
+/** Missing or unreadable audio only leaves the questions without their recordings. */
+async function readAudios(filePath: string): Promise<TurnAudios | undefined> {
+	try {
+		const stat = await fs.lstat(filePath);
+		if (!stat.isFile()) throw new Error("Expected a regular file");
+		const parsed = turnAudiosSchema(JSON.parse(await fs.readFile(filePath, "utf8")));
+		if (parsed instanceof type.errors) throw new Error(parsed.summary);
+		return parsed;
+	} catch (error) {
+		if (!isEnoent(error)) {
+			logger.warn("Ignoring unreadable BTW history audio", { path: filePath, error: toError(error).message });
+		}
+		return undefined;
+	}
+}
+
 function historyDirectory(artifactsDir: string, scope: string | undefined): string {
 	const root = path.join(artifactsDir, BTW_HISTORY_DIR);
 	if (scope === undefined) return root;
@@ -125,6 +178,8 @@ export class BtwHistoryStore {
 	readonly #directory: string | undefined;
 	readonly #records = new Map<string, BtwHistoryRecord>();
 	readonly #revisions = new Map<string, string>();
+	/** Audio sidecars as this store last wrote them: a streaming answer rewrites its record often, its recordings never. */
+	readonly #audioContents = new Map<string, string | undefined>();
 	readonly #leases = new Map<string, FileLockHandle>();
 	#snapshot: readonly BtwHistoryRecord[] = Object.freeze([]);
 	#pending: Promise<void> = Promise.resolve();
@@ -151,17 +206,23 @@ export class BtwHistoryStore {
 		}
 		// Only titled topics have a sidecar; skip the lookup for the rest.
 		const titleNames = new Set(names.filter(name => name.endsWith(".title")));
+		const audioNames = new Set(names.filter(name => name.endsWith(".audio")));
 		for (const name of names.sort()) {
 			if (!name.endsWith(".json")) continue;
 			const stored = await readRecord(path.join(store.#directory, name));
 			if (!stored) continue;
 			const titleName = titleFileName(stored.record.id);
 			const title = titleNames.has(titleName) ? await readTitle(path.join(store.#directory, titleName)) : undefined;
+			const audioName = audioFileName(stored.record.id);
+			const audios = audioNames.has(audioName)
+				? await readAudios(path.join(store.#directory, audioName))
+				: undefined;
+			const record = joinAudios(stored.record, audios);
 			// Recovery is only a view. CAS must compare the original disk bytes,
 			// and the live writer's lease prevents a recovered view stealing a turn.
 			store.#records.set(
 				stored.record.id,
-				snapshotRecord(title === undefined ? stored.record : { ...stored.record, title }, true),
+				snapshotRecord(title === undefined ? record : { ...record, title }, true),
 			);
 			store.#revisions.set(stored.record.id, stored.revision);
 		}
@@ -185,9 +246,11 @@ export class BtwHistoryStore {
 	async #upsert(record: BtwHistoryRecord, retry: boolean): Promise<void> {
 		if (this.#writeError && !retry) throw this.#writeError;
 		// Capture before yielding: callers may keep mutating their streaming record.
-		const { title, ...fields } = record;
+		const { title, ...untitled } = record;
+		const { fields, audios } = splitAudios(untitled);
 		const saved = snapshotRecord(parseRecord(fields));
-		const snapshot = title === undefined ? saved : Object.freeze({ ...saved, title });
+		const joined = snapshotRecord(joinAudios(saved, audios));
+		const snapshot = title === undefined ? joined : Object.freeze({ ...joined, title });
 		if (this.#directory === undefined) {
 			this.#records.set(snapshot.id, snapshot);
 			this.#refreshSnapshot();
@@ -220,6 +283,13 @@ export class BtwHistoryStore {
 				const titlePath = path.join(directory, titleFileName(snapshot.id));
 				if (title === undefined) await fs.rm(titlePath, { force: true });
 				else await writeFileAtomically(titlePath, title);
+			}
+			const audioPath = path.join(directory, audioFileName(snapshot.id));
+			const audioContent = audios && JSON.stringify(audios);
+			if (audioContent !== this.#audioContents.get(snapshot.id) || !stored) {
+				if (audioContent === undefined) await fs.rm(audioPath, { force: true });
+				else await writeFileAtomically(audioPath, audioContent);
+				this.#audioContents.set(snapshot.id, audioContent);
 			}
 			await writeFileAtomically(filePath, content);
 			this.#revisions.set(snapshot.id, new Bun.CryptoHasher("sha256").update(content).digest("hex"));

@@ -1,6 +1,13 @@
 import { describe, expect, it } from "bun:test";
 import { type AgentMessage, filterProviderReplayMessages } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, Message, VideoDataContent, VideoReferenceContent } from "@oh-my-pi/pi-ai";
+import type {
+	AssistantMessage,
+	AudioContent,
+	ImageContent,
+	Message,
+	VideoDataContent,
+	VideoReferenceContent,
+} from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { COLLAB_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-wire";
 import { SecretObfuscator } from "../../src/secrets/obfuscator";
@@ -313,6 +320,36 @@ describe("convertToLlm caching", () => {
 		// Mutate in place through the owner seam, which must invalidate the cache.
 		stripImagesFromMessage(withImage);
 		expect(userTypes(convertToLlm(messages))).not.toContain("image");
+	});
+});
+
+describe("custom messages with media", () => {
+	it("send every attachment as user content, whatever else is attached", () => {
+		const audio: AudioContent = { type: "audio", data: "YXVk", mimeType: "audio/mpeg" };
+		const video: VideoDataContent = { type: "video_data", data: "dmlk", mimeType: "video/mp4" };
+		const convert = (content: (ImageContent | AudioContent | VideoDataContent)[]) =>
+			convertToLlm([
+				{
+					role: "custom",
+					customType: "extension-note",
+					content: [{ type: "text", text: "compare" }, ...content],
+					display: true,
+					timestamp: 1,
+				},
+			]).map(message => ({
+				role: message.role,
+				types: Array.isArray(message.content) ? message.content.map(block => block.type) : message.content,
+			}));
+
+		expect(convert([png("aW1n"), audio, video])).toEqual([
+			{ role: "developer", types: ["text"] },
+			{ role: "user", types: ["text", "image", "audio", "video_data"] },
+		]);
+		// Providers take media only from the user, so audio alone may not ride on the developer message either.
+		expect(convert([audio])).toEqual([
+			{ role: "developer", types: ["text"] },
+			{ role: "user", types: ["text", "audio"] },
+		]);
 	});
 });
 

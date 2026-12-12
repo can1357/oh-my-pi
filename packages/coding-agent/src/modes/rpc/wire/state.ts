@@ -478,10 +478,15 @@ export const stateDefs = {
 		"'running' | 'complete' | 'cancelled' | 'error' | 'interrupted'",
 		"Side-question turn lifecycle; `interrupted` marks a turn whose process died while it ran.",
 	),
+	BtwAudio: doc(
+		{ mimeType: "string", "durationSeconds?": "number" },
+		"An audio clip attached to a side question. Its bytes stay in the session: a topic replayed whole would outgrow a frame.",
+	),
 	BtwHistoryTurn: doc(
 		{
 			question: "string",
 			"images?": doc("ImageContent[]", "Images attached to the question."),
+			"audios?": doc("BtwAudio[]", "Audio clips attached to the question."),
 			answer: "string",
 			status: "BtwStatus",
 			createdAt: "number.integer",
@@ -494,6 +499,7 @@ export const stateDefs = {
 		{
 			question: "string",
 			"images?": doc("ImageContent[]", "Images attached to the question."),
+			"audios?": doc("BtwAudio[]", "Audio clips attached to the question."),
 			answer: "string",
 			status: "BtwStatus",
 			createdAt: "number.integer",

@@ -4,17 +4,9 @@ import type {
 	CompactionEntry as CoreCompactionEntry,
 } from "@oh-my-pi/pi-agent-core/compaction/entries";
 import type { IdleCompactionInfo } from "@oh-my-pi/pi-agent-core/compaction/idle";
+import type { CustomMessageBlock } from "@oh-my-pi/pi-agent-core/compaction/messages";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
-import type {
-	ImageContent,
-	Message,
-	MessageAttribution,
-	ModelDoses,
-	ServiceTierByFamily,
-	StopReason,
-	TextContent,
-	Usage,
-} from "@oh-my-pi/pi-ai";
+import type { Message, MessageAttribution, ModelDoses, ServiceTierByFamily, StopReason, Usage } from "@oh-my-pi/pi-ai";
 import type { CacheRetentionSettingValue } from "../config/cache-retention";
 import type { SessionModelPreset } from "../config/model-settings";
 import type { AiuTotals } from "./aiu-billing";
@@ -575,7 +567,7 @@ export interface ModeChangeEntry extends SessionEntryBase {
 export interface CustomMessageEntry<T = unknown> extends SessionEntryBase, Pick<Message, "shakeRewriteAt"> {
 	type: "custom_message";
 	customType: string;
-	content: string | (TextContent | ImageContent)[];
+	content: string | CustomMessageBlock[];
 	details?: T;
 	display: boolean;
 	/** Who initiated this message for billing/attribution semantics. */

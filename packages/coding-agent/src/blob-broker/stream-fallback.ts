@@ -9,7 +9,8 @@ import type { Context, Model } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { logger } from "@oh-my-pi/pi-utils";
-import { clampProviderContextImageBytes, clampProviderContextMediaBytes } from "../session/provider-image-budget";
+import { clampProviderContextImageBytes } from "../session/provider-image-budget";
+import { clampProviderContextMediaBytes } from "../session/provider-media-budget";
 import { contextHasImageUrls, contextHasProviderFiles } from "./context-images";
 import type { ImageUrlService } from "./service";
 

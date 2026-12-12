@@ -64,7 +64,7 @@ describe("composer draft restore", () => {
 		["see [Image #1] attachment://1 end", "see [Image #1] end", `see <IMG id="1"/> end`],
 	])("collapses stored image markers in %p into chip tokens", (draft, expanded, wire) => {
 		const { composer } = editor();
-		composer.setDraft(draft, [image]);
+		composer.setDraft(draft, { images: [image] });
 		expect(composer.text()).toBe(
 			expanded.replace(/\[Image #1[^\]]*\]/, formatAtomChip({ type: "image", n: 1 }).label),
 		);
@@ -75,7 +75,7 @@ describe("composer draft restore", () => {
 		const ed = editor();
 		const { promise, resolve } = Promise.withResolvers<readonly (string | undefined)[]>();
 		ed.composer.setImageLinkResolver(() => promise);
-		ed.composer.setDraft("[Image #1]", [image]);
+		ed.composer.setDraft("[Image #1]", { images: [image] });
 		expect(ed.chips()).toEqual([{ kind: "image", n: 1, image }]);
 		resolve(["/tmp/blob-1.png"]);
 		await promise;
@@ -87,7 +87,7 @@ describe("composer draft restore", () => {
 		const ed = editor();
 		const { promise, resolve } = Promise.withResolvers<readonly (string | undefined)[]>();
 		ed.composer.setImageLinkResolver(() => promise);
-		ed.composer.setDraft("[Image #1]", [image]);
+		ed.composer.setDraft("[Image #1]", { images: [image] });
 		ed.composer.clearDraft({ recall: false });
 		resolve(["/tmp/stale.png"]);
 		await promise;
@@ -112,7 +112,7 @@ describe("composer draft restore", () => {
 
 	it("deletes a chip atomically and brings it back with undo", () => {
 		const ed = editor();
-		ed.composer.setDraft("[Image #1]", [image]);
+		ed.composer.setDraft("[Image #1]", { images: [image] });
 		ed.press(KEYS.backspace!);
 		expect(ed.chips()).toEqual([]);
 		ed.press("\x1f");
@@ -124,7 +124,7 @@ describe("cleared draft recall", () => {
 	it("recalls an image-only draft as a live, atomically deletable chip", () => {
 		const ed = editor();
 		ed.composer.addToHistory("earlier prompt");
-		ed.composer.setDraft("[Image #1]", [image]);
+		ed.composer.setDraft("[Image #1]", { images: [image] });
 		ed.composer.clearDraft();
 		expect(ed.composer.pendingImages).toEqual([]);
 
@@ -174,7 +174,7 @@ describe("cleared draft recall", () => {
 
 	it("restores image and paste payloads without leaking them into other history entries", () => {
 		const ed = editor();
-		ed.composer.setDraft("inspect [Image #1] ", [image]);
+		ed.composer.setDraft("inspect [Image #1] ", { images: [image] });
 		ed.composer.insertTextAttachment("first\nsecond");
 		const expanded = ed.composer.expandedText();
 		ed.composer.clearDraft();
@@ -198,7 +198,7 @@ describe("cleared draft recall", () => {
 		const ed: Editor = editor({
 			onSubmit: text => submitted.push({ text, images: [...(ed?.composer.pendingImages ?? [])] }),
 		});
-		ed.composer.setDraft("canceled [Image #1]", [image]);
+		ed.composer.setDraft("canceled [Image #1]", { images: [image] });
 		ed.composer.clearDraft();
 		ed.composer.addToHistory("different [Image #1]");
 		ed.press(KEYS.up!, KEYS.up!);
@@ -234,14 +234,14 @@ describe("cleared draft recall", () => {
 			const ed: Editor = editor({
 				onSubmit: text => submitted.push({ text, images: [...(ed?.composer.pendingImages ?? [])] }),
 			});
-			ed.composer.setDraft("canceled [Image #1]", [image]);
+			ed.composer.setDraft("canceled [Image #1]", { images: [image] });
 			ed.composer.clearDraft();
 			ed.press(KEYS.up!);
 			if (transition === "discard") ed.composer.clearDraft({ recall: false });
 			if (transition === "submit") ed.press(KEYS.enter!);
 			submitted.length = 0;
 			const freshImage: ImageContent = { ...image, data: "ZnJlc2g=" };
-			ed.composer.setRichText(["fresh ", { type: "image", n: 1 }], [freshImage]);
+			ed.composer.setRichText(["fresh ", { type: "image", n: 1 }], { images: [freshImage] });
 			ed.composer.addToHistory("submitted [Image #1]");
 			ed.press(KEYS.ctrlE!, KEYS.ctrlU!, KEYS.up!, KEYS.enter!);
 			expect(submitted).toEqual([{ text: "submitted [Image #1]", images: [] }]);
@@ -282,7 +282,7 @@ describe("cleared draft recall", () => {
 		const second = Promise.withResolvers<readonly (string | undefined)[]>();
 		let calls = 0;
 		ed.composer.setImageLinkResolver(() => (++calls === 1 ? first.promise : second.promise));
-		ed.composer.setDraft("[Image #1]", [image]);
+		ed.composer.setDraft("[Image #1]", { images: [image] });
 		ed.composer.clearDraft();
 		first.resolve(["file:///tmp/image.png"]);
 		await first.promise;
@@ -304,7 +304,7 @@ describe("cleared draft recovery preference", () => {
 		ed.press(KEYS.up!);
 		expect(ed.composer.text()).toBe("recovered by default");
 		cfgComposerRecallClearedDrafts.set(settings, false);
-		ed.composer.setDraft("discard [Image #1]", [image]);
+		ed.composer.setDraft("discard [Image #1]", { images: [image] });
 		helpers.clearEditor();
 		expect(ed.composer.text()).toBe("");
 		expect(ed.composer.pendingImages).toEqual([]);

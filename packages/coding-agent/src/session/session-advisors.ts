@@ -119,6 +119,7 @@ import {
 	isUserAuthoredMessage,
 	isUserTurnInitiator,
 	replaceLiveMessages,
+	countSessionMessages,
 } from "./messages";
 import { journalCompletion } from "./model-usage-journal";
 import { isAdvisorCard, isTerminalTextAssistantAnswer } from "./queued-messages";
@@ -2812,7 +2813,9 @@ export class SessionAdvisors {
 		if (contextWindow <= 0) return false;
 
 		const messages = agent.state.messages;
-		const storedConversationTokens = agent.tokenizer.countMessages(messages, { excludeEncryptedReasoning: true });
+		const storedConversationTokens = countSessionMessages(agent.tokenizer, messages, {
+			excludeEncryptedReasoning: true,
+		});
 		// Provider usage (including cache reads and generated output) is the
 		// trustworthy anchor for accumulated context. Add only the trailing incoming
 		// delta to that arm. Floor it by a full local estimate — fixed advisor system

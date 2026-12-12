@@ -1,5 +1,6 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, type Mock, spyOn, vi } from "bun:test";
 import { Agent } from "@oh-my-pi/pi-agent-core";
+import type { AudioContent } from "@oh-my-pi/pi-ai";
 import { type KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
 import { bubbleEvent } from "@oh-my-pi/pi-tui/dispatch";
 import type { MouseEvent } from "@oh-my-pi/pi-tui/driver/contract";
@@ -16,6 +17,7 @@ import type {
 	ExtensionUISearchSource,
 } from "../../../src/extensibility/extensions";
 import type { ExtensionRows } from "../../../src/extensibility/extensions/render-types";
+import type { ExtensionCommandContextActions } from "../../../src/extensibility/extensions/types";
 import { ExtensionUiController } from "../../../src/modes/controllers/extension-ui-controller";
 import { InputController } from "../../../src/modes/controllers/input-controller";
 import type { InteractiveModeContext } from "../../../src/modes/types";
@@ -105,6 +107,54 @@ const formHtml = `<form>
 const confirmQuestion: ExtensionAskDialogQuestion[] = [
 	{ id: "confirm", question: "Continue?", options: [{ label: "Yes" }, { label: "No" }] },
 ];
+
+describe("ExtensionUiController session commands", () => {
+	const audio: AudioContent = { type: "audio", data: "YXVk", mimeType: "audio/mpeg" };
+
+	it.each(["navigateTree", "branch"] as const)("%s gives a rewound prompt back with its audio", async command => {
+		let commands: ExtensionCommandContextActions | undefined;
+		const ctx = createInteractiveModeContext({
+			session: {
+				setUsageFallbackConfirmer: vi.fn(),
+				extensionRunner: {
+					initialize: (_actions: unknown, _context: unknown, given: ExtensionCommandContextActions) => {
+						commands = given;
+					},
+					onError: vi.fn(),
+					emit: vi.fn(async () => undefined),
+					getComposerShapes: () => [],
+				} as unknown as InteractiveModeContext["session"]["extensionRunner"],
+				navigateTree: async () => ({
+					cancelled: false,
+					editorText: "listen",
+					editorRichText: ["listen", " ", { type: "audio", n: 1 }],
+					editorAudios: [audio],
+				}),
+				branch: async () => ({
+					cancelled: false,
+					selectedText: "listen",
+					selectedImages: [],
+					selectedAudios: [audio],
+				}),
+			},
+			eventController: { resetTranscriptAnchors: vi.fn() } as unknown as InteractiveModeContext["eventController"],
+			setToolUIContext: vi.fn(),
+			addAutocompleteProvider: vi.fn(),
+			prepareSessionSwitch: vi.fn(async () => {}),
+			unfocusSession: vi.fn(async () => {}),
+			clearTransientSessionUi: vi.fn(),
+			reloadTodos: vi.fn(async () => {}),
+			renderInitialMessages: vi.fn(async () => {}),
+		});
+		attachTerminal(ctx);
+		await new ExtensionUiController(ctx).initHooksAndCustomTools();
+		await (command === "branch" ? commands!.branch("entry") : commands!.navigateTree("entry"));
+
+		// The chip is what keeps the clip: submitting drops audio that no chip names.
+		expect(ctx.composer.richText()).toMatchObject(["listen ", { type: "audio", n: 1 }]);
+		expect(ctx.composer.pendingAudios).toEqual([audio]);
+	});
+});
 
 describe("ExtensionUiController form dialog", () => {
 	it("shows the form above the composer with the keys and resolves the submitted data", async () => {

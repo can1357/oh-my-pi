@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { UserContentBlock } from "@oh-my-pi/pi-ai";
 import { stringProperty } from "@oh-my-pi/pi-utils";
 import type { CompletedRewindState } from "../tools/checkpoint";
 import { toolCommandDispatches } from "../tools/tool-commands";
@@ -7,7 +7,7 @@ import { REWIND_REPORT_MESSAGE_TYPE } from "./messages";
 import type { SessionEntry } from "./session-entries";
 
 /** Extracts text from custom message content. */
-export function customMessageContentText(content: string | (TextContent | ImageContent)[]): string {
+export function customMessageContentText(content: string | UserContentBlock[]): string {
 	if (typeof content === "string") return content;
 	const parts: string[] = [];
 	for (const part of content) {

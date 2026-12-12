@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
 import type { AsyncJobRegisterOptions, AsyncJobRunResult } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import type { EffectiveExtensionRoots } from "@oh-my-pi/pi-coding-agent/capability/types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -233,14 +233,14 @@ function createContext(overrides: ContextOptions = {}) {
 /** Dispatches `/tan <work>` against a clone stub; `run` executes the registered background job. */
 async function dispatch(
 	work: string,
-	options: { context?: ContextOptions; clone?: CloneOptions; images?: ImageContent[] } = {},
+	options: { context?: ContextOptions; clone?: CloneOptions; images?: ImageContent[]; audios?: AudioContent[] } = {},
 ) {
 	const harness = createContext(options.context);
 	const stub = createCloneStub(options.clone);
 	const create = vi
 		.spyOn(sdkModule, "createAgentSession")
 		.mockResolvedValue({ session: stub.clone } as unknown as CreateAgentSessionResult);
-	expect(await new TanCommandController(harness.ctx).start(work, options.images)).toBe(true);
+	expect(await new TanCommandController(harness.ctx).start(work, options)).toBe(true);
 	return {
 		harness,
 		stub,

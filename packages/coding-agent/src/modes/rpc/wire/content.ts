@@ -41,13 +41,16 @@ export const messageDefs = {
 		},
 		"Inline image; also the shape hosts send with prompts.",
 	),
+	AudioFormat: doc(
+		{ type: "string", "sampleRate?": "number" },
+		"Format of headerless audio, such as `audio/pcm`, whose bytes do not carry it.",
+	),
 	AudioContent: doc(
 		{
 			type: "'audio'",
 			data: doc("string", "Base64-encoded audio bytes."),
 			mimeType: "string",
-			"format?": "string",
-			"sampleRate?": "number",
+			"format?": "AudioFormat",
 			"durationSeconds?": "number",
 			"sourcePath?": "string",
 			"url?": "string",
@@ -68,6 +71,7 @@ export const messageDefs = {
 			"startOffsetSec?": "number",
 			"endOffsetSec?": "number",
 			"sourcePath?": "string",
+			"preview?": doc("ImageContent", "Contact sheet shown, or sent, where the video itself cannot be."),
 			"url?": "string",
 			"providerFile?": JSON_OBJECT,
 		},

@@ -200,7 +200,7 @@ describe("BTW follow-up lifecycle", () => {
 	it("keeps a question's images in BTW history and sends them again with every follow-up", async () => {
 		const h = await harness();
 		const screenshot: ImageContent = { type: "image", data: "c2NyZWVuc2hvdA==", mimeType: "image/png" };
-		await h.controller.start("What is wrong here? [Image #1]", [screenshot]);
+		await h.controller.start("What is wrong here? [Image #1]", { images: [screenshot] });
 		await h.complete("The button covers the title.");
 		const topic = (await records(h.manager))[0]!;
 		expect(topic.images).toEqual([screenshot]);

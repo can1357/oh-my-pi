@@ -809,7 +809,7 @@ describe("composer Vim mode with attachments", () => {
 		editor.setText("an older draft");
 		editor.rememberDraft();
 		const image = { type: "image" as const, data: "AAAA", mimeType: "image/png" };
-		editor.composer.setRichText(["look at this ", { type: "image", n: 1 }], [image]);
+		editor.composer.setRichText(["look at this ", { type: "image", n: 1 }], { images: [image] });
 		check(editor, ["<Esc>k", "an older draft"]);
 		// The recalled draft had no image; the live one's must not show on it.
 		expect(editor.composer.pendingImages).toEqual([]);

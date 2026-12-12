@@ -469,7 +469,10 @@ export class ExtensionUiController {
 				this.ctx.eventController.resetTranscriptAnchors();
 				this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 				await this.#reloadTranscript();
-				this.ctx.composer.setDraft(result.selectedText, result.selectedImages);
+				this.ctx.composer.setDraft(result.selectedText, {
+					images: result.selectedImages,
+					audios: result.selectedAudios,
+				});
 				return { cancelled: false };
 			},
 			navigateTree: async (targetId, options) => {
@@ -478,8 +481,17 @@ export class ExtensionUiController {
 				});
 				if (result.cancelled) return { cancelled: true };
 				await this.#reloadTranscript();
-				if (result.editorText && !this.ctx.composer.text().trim()) {
-					this.ctx.composer.setDraft(result.editorText, result.editorImages);
+				const restores = result.editorText || result.editorImages?.length || result.editorAudios?.length;
+				if (restores && !this.ctx.composer.text().trim()) {
+					const attachments = { images: result.editorImages, audios: result.editorAudios };
+					if (result.editorRichText) {
+						this.ctx.composer.setRichText(result.editorRichText, {
+							images: attachments.images ?? [],
+							audios: attachments.audios ?? [],
+						});
+					} else {
+						this.ctx.composer.setDraft(result.editorText ?? "", attachments);
+					}
 				}
 				return { cancelled: false };
 			},

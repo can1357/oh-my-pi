@@ -20,6 +20,7 @@ import {
 	type NonMessageTokenSource,
 } from "./context-usage";
 import type { ContextUsageBreakdown, SessionStats } from "./agent-session-types";
+import { countSessionMessages } from "./messages";
 import { getLatestCompactionEntry } from "./session-context";
 import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
@@ -83,11 +84,7 @@ export function countServerOccupancyTail(
 	messages: readonly AgentMessage[],
 	anchorIndex: number,
 ): number {
-	let tokens = 0;
-	for (let index = usageTailStart(messages, anchorIndex); index < messages.length; index++) {
-		tokens += tokenizer.countMessage(messages[index]);
-	}
-	return tokens;
+	return countSessionMessages(tokenizer, messages.slice(usageTailStart(messages, anchorIndex)));
 }
 
 function correctedPromptTokens(assistant: AssistantMessage): number {
@@ -195,7 +192,7 @@ export class SessionStatsTracker {
 					anchor.toolSchemaTokens;
 		return (
 			Math.max(0, base + nonMessageDelta) +
-			tokenizer.countMessages(activeMessages.slice(tailFromIndex)) +
+			countSessionMessages(tokenizer, activeMessages.slice(tailFromIndex)) +
 			pendingTokens
 		);
 	}
@@ -343,7 +340,7 @@ export class SessionStatsTracker {
 		let usedTokens = 0;
 		let anchored = false;
 		const pendingTokens =
-			pendingMessages && pendingMessages.length > 0 ? tokenizer.countMessages(pendingMessages) : 0;
+			pendingMessages && pendingMessages.length > 0 ? countSessionMessages(tokenizer, pendingMessages) : 0;
 		const pending = this.#pendingContextSnapshot;
 
 		let anchorEntry: SessionMessageEntry | undefined;
@@ -416,7 +413,7 @@ export class SessionStatsTracker {
 			}
 		}
 		if (!anchored) {
-			usedTokens = current.nonMessageTokens + tokenizer.countMessages(activeMessages) + pendingTokens;
+			usedTokens = current.nonMessageTokens + countSessionMessages(tokenizer, activeMessages) + pendingTokens;
 		}
 		return { usedTokens, anchored };
 	}
@@ -479,7 +476,7 @@ export class SessionStatsTracker {
 					anchorMessage.usage.contextTokens +
 					nonMessageGrowth +
 					countServerOccupancyTail(tokenizer, messages, anchorIndex) +
-					(pendingMessages ? tokenizer.countMessages(pendingMessages) : 0),
+					(pendingMessages ? countSessionMessages(tokenizer, pendingMessages) : 0),
 			};
 		}
 		return undefined;
@@ -612,7 +609,7 @@ export class SessionStatsTracker {
 		const nonMessageTokens = this.#currentNonMessageTokens(tokenizer);
 		const messages = this.#host.agent.state.messages;
 		this.setPendingSnapshot({
-			promptTokens: nonMessageTokens + tokenizer.countMessages(messages),
+			promptTokens: nonMessageTokens + countSessionMessages(tokenizer, messages),
 			nonMessageTokens,
 			cutoffCount: messages.length,
 		});

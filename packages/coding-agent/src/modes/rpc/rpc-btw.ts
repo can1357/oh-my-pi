@@ -18,7 +18,7 @@ import {
 	getBtwRecordInject,
 } from "../../session/btw-history";
 import { beginBtwTurn, patchLatestBtwTurn, runBtwTurn } from "../../session/btw-turn";
-import type { RpcBtwDeltaFrame, RpcBtwHistoryRecord, RpcBtwRecordFrame } from "./rpc-types";
+import type { RpcBtwAudio, RpcBtwDeltaFrame, RpcBtwHistoryRecord, RpcBtwRecordFrame } from "./rpc-types";
 
 type RpcBtwOutputFrame =
 	| RpcBtwDeltaFrame
@@ -35,9 +35,25 @@ interface RunningBtw {
 
 const CANCELLED_WHILE_STARTING = "The /btw question was cancelled before it started";
 
+/** Audio goes out as what it is, without its bytes: a frame carries a whole topic, and one clip can outgrow it. */
+function toRpcAudios(audios: BtwHistoryTurn["audios"]): { audios?: RpcBtwAudio[] } {
+	if (!audios?.length) return {};
+	return {
+		audios: audios.map(({ mimeType, durationSeconds }) =>
+			durationSeconds === undefined ? { mimeType } : { mimeType, durationSeconds },
+		),
+	};
+}
+
 /** The TUI-only `title` heading stays off the wire; hosts head a topic by its question. */
-function toRpcRecord({ title: _title, ...record }: BtwHistoryRecord): RpcBtwHistoryRecord {
-	return record;
+function toRpcRecord({ title: _title, audios, followUps, ...record }: BtwHistoryRecord): RpcBtwHistoryRecord {
+	return {
+		...record,
+		...toRpcAudios(audios),
+		...(followUps
+			? { followUps: followUps.map(({ audios: clips, ...turn }) => ({ ...turn, ...toRpcAudios(clips) })) }
+			: {}),
+	};
 }
 
 export class RpcBtwController {

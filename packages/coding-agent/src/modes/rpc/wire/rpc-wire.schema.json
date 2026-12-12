@@ -990,6 +990,22 @@
 			"description": "Inline image; also the shape hosts send with prompts.",
 			"x-open": true
 		},
+		"AudioFormat": {
+			"type": "object",
+			"properties": {
+				"type": {
+					"type": "string"
+				},
+				"sampleRate": {
+					"type": "number"
+				}
+			},
+			"required": [
+				"type"
+			],
+			"description": "Format of headerless audio, such as `audio/pcm`, whose bytes do not carry it.",
+			"x-open": true
+		},
 		"AudioContent": {
 			"type": "object",
 			"properties": {
@@ -1004,10 +1020,7 @@
 					"type": "string"
 				},
 				"format": {
-					"type": "string"
-				},
-				"sampleRate": {
-					"type": "number"
+					"$ref": "#/$defs/AudioFormat"
 				},
 				"durationSeconds": {
 					"type": "number"
@@ -1068,6 +1081,10 @@
 				},
 				"sourcePath": {
 					"type": "string"
+				},
+				"preview": {
+					"$ref": "#/$defs/ImageContent",
+					"description": "Contact sheet shown, or sent, where the video itself cannot be."
 				},
 				"url": {
 					"type": "string"
@@ -4055,6 +4072,21 @@
 			"type": "string",
 			"description": "Side-question turn lifecycle; `interrupted` marks a turn whose process died while it ran."
 		},
+		"BtwAudio": {
+			"type": "object",
+			"properties": {
+				"mimeType": {
+					"type": "string"
+				},
+				"durationSeconds": {
+					"type": "number"
+				}
+			},
+			"required": [
+				"mimeType"
+			],
+			"description": "An audio clip attached to a side question. Its bytes stay in the session: a topic replayed whole would outgrow a frame."
+		},
 		"BtwHistoryTurn": {
 			"type": "object",
 			"properties": {
@@ -4079,6 +4111,13 @@
 						"$ref": "#/$defs/ImageContent"
 					},
 					"description": "Images attached to the question."
+				},
+				"audios": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/BtwAudio"
+					},
+					"description": "Audio clips attached to the question."
 				},
 				"error": {
 					"type": "string"
@@ -4130,6 +4169,13 @@
 						"$ref": "#/$defs/ImageContent"
 					},
 					"description": "Images attached to the question."
+				},
+				"audios": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/BtwAudio"
+					},
+					"description": "Audio clips attached to the question."
 				},
 				"error": {
 					"type": "string"

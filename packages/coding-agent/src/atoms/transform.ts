@@ -173,6 +173,39 @@ export function shiftAudioAtoms(rich: RichText, offset: number, audioCount?: num
 			);
 }
 
+/**
+ * Append a chip for every image (`1..images`) and audio (`1..audios`) slot that no atom names, in slot order.
+ * A draft drops the attachments its chips do not name when it is submitted, so a prompt queued or rewound
+ * without structured text needs one per attachment to survive being sent again.
+ */
+export function withAttachmentAtoms(
+	rich: RichText,
+	slots: { readonly images?: number; readonly audios?: number },
+): readonly RichTextPart[] {
+	const parts = flattenRichText(rich);
+	const named = { image: new Set<number>(), audio: new Set<number>() };
+	const collect = (list: readonly RichTextPart[]): void => {
+		for (const atom of list) {
+			if (typeof atom === "string") continue;
+			if (atom.type === "paste") collect(flattenRichText(atom.content));
+			else if (atom.type === "image" || atom.type === "video") named.image.add(atom.n);
+			else if (atom.type === "audio") named.audio.add(atom.n);
+		}
+	};
+	collect(parts);
+	let out: RichTextPart[] | undefined;
+	for (const type of ["image", "audio"] as const) {
+		const count = (type === "image" ? slots.images : slots.audios) ?? 0;
+		for (let n = 1; n <= count; n++) {
+			if (named[type].has(n)) continue;
+			out ??= [...parts];
+			if (out.length > 0) out.push(" ");
+			out.push({ type, n });
+		}
+	}
+	return out ?? parts;
+}
+
 export function compactAudioAtoms(
 	rich: RichText,
 	audios: readonly unknown[] | number,

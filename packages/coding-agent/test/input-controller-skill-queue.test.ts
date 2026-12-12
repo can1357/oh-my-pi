@@ -152,11 +152,10 @@ describe("InputController skill queue chip metadata", () => {
 	it("routes pending images through immediate skill submit and clears the draft", async () => {
 		const image = pngImage("aGVsbG8=");
 		const t = createStub();
-		t.editor.setRichText(
-			["/skill:test-skill inspect this ", { type: "image", n: 1 }],
-			[image],
-			["file:///tmp/skill-image.png"],
-		);
+		t.editor.setRichText(["/skill:test-skill inspect this ", { type: "image", n: 1 }], {
+			images: [image],
+			imageLinks: ["file:///tmp/skill-image.png"],
+		});
 		t.editor.submit();
 		await t.controller.waitForSubmissionDispatches();
 

@@ -454,4 +454,30 @@ describe("BtwHistoryStore", () => {
 			expect((await fs.stat(entryPath("first"))).mode & 0o777).toBe(0o600);
 		}
 	});
+
+	it("keeps recordings of a topic and its follow-ups beside the record, where older builds can still read it", async () => {
+		const audio = (name: string) => ({
+			type: "audio" as const,
+			data: Buffer.from(name).toBase64(),
+			mimeType: "audio/pcm",
+			format: { type: "pcm", sampleRate: 16_000 },
+			durationSeconds: 2.5,
+			sourcePath: `local://${name}.pcm`,
+		});
+		const store = await open();
+		const { id: _, leafId: __, ...turn } = record("turn");
+		const topic = record("audio-topic", {
+			audios: [audio("first")],
+			followUps: [turn, { ...turn, audios: [audio("second")] }],
+		});
+		await store.upsert(topic);
+		await store.flush();
+		expect(await reopen()).toEqual([topic]);
+		// Older builds refuse a record with keys they do not know.
+		expect(await Bun.file(entryPath("audio-topic")).text()).not.toContain("audios");
+
+		// A damaged recording file costs the recordings, not the topic.
+		await Bun.write(entryPath("audio-topic").replace(/\.json$/, ".audio"), "{");
+		expect(await reopen()).toEqual([record("audio-topic", { followUps: [turn, turn] })]);
+	});
 });

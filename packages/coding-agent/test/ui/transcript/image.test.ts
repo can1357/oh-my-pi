@@ -20,9 +20,12 @@ import { cfgTuiMaxInlineImageColumns, cfgTuiMaxInlineImageRows } from "../../../
 import "../../../src/ui/styles/tools/block";
 import "../../../src/ui/styles/tools/read";
 import "../../../src/ui/styles/transcript/exec-run";
+import { ternMediaKind } from "../../../src/tools/tern-media";
 import { readPresenter } from "../../../src/ui/tools/read";
 import { ExecRun, ExecRunBlock } from "../../../src/ui/transcript/exec-run";
-import { followInlineImageLimits, ImageNode } from "../../../src/ui/transcript/messages/image";
+import { mediaFileTargetFromContent, setImageBlobWriter } from "../../../src/ui/transcript/image-links";
+import { followInlineImageLimits, ImageNode, inlineMediaMaxFor } from "../../../src/ui/transcript/messages/image";
+import { readPeek } from "../../../src/ui/transcript/messages/read-gallery";
 import { ToolBlock, ToolCall, type ToolCallResult } from "../../../src/ui/transcript/tool-block";
 import { withLargeMetadata } from "../../helpers/jpeg-metadata";
 
@@ -258,4 +261,66 @@ test("a native read puts the capped non-image file preview before its content an
 	});
 	setNativeRenderingForTest(false);
 	expect(node.children().map(child => child.kind)).toEqual(["code", "text"]);
+});
+
+test("ternMediaKind, inlineMediaMaxFor, and mediaFileTargetFromContent support audio and video_data previews", () => {
+	sizingSettings(() => 50, { rows: 12 });
+	expect(ternMediaKind("/tmp/demo.mp4")).toBe("video");
+	expect(ternMediaKind("/tmp/voice.opus")).toBe("audio");
+	expect(ternMediaKind("/tmp/code.ts")).toBe("other");
+	expect(inlineMediaMaxFor("audio")).toEqual({ h: "4lines" });
+	expect(inlineMediaMaxFor("video")).toEqual({ h: "12lines" });
+
+	const writes: Array<{ ext?: string }> = [];
+	const disposeWriter = setImageBlobWriter((_data, options) => {
+		writes.push({ ext: options.extension });
+		return { displayPath: `/tmp/blob.${options.extension ?? "bin"}` };
+	});
+	cleanups.push(disposeWriter);
+
+	expect(
+		mediaFileTargetFromContent({ type: "audio", data: `blob:sha256:${"a".repeat(64)}`, mimeType: "audio/mpeg" }),
+	).toBeUndefined();
+	expect(
+		mediaFileTargetFromContent({
+			type: "video_data",
+			data: Buffer.from("vid").toBase64(),
+			mimeType: "video/mp4",
+		}),
+	).toBe("/tmp/blob.mp4");
+	expect(
+		mediaFileTargetFromContent(
+			{ type: "audio", data: Buffer.from("aud").toBase64(), mimeType: "audio/mpeg" },
+			"/tmp/real-a.mp3",
+		),
+	).toBe("/tmp/real-a.mp3");
+	expect(writes).toEqual([{ ext: "mp4" }]);
+
+	nativeRenderingOn();
+	const audioRead = {
+		content: [{ type: "text", text: "Audio clip" }],
+		details: { mediaPath: "/tmp/voice.opus", contentType: "audio/opus" },
+	};
+	expect(readPeek(audioRead)).toMatchObject({
+		k: "col",
+		c: [{ k: "media", p: { path: "/tmp/voice.opus", max: { h: "4lines" } } }, expect.anything()],
+	});
+
+	// `read clip.mp4:10-20` returns the cut bytes: previewing the file they came from would play it from the start.
+	const clipRead = {
+		content: [
+			{ type: "text", text: "Video clip" },
+			{
+				type: "video_data",
+				data: Buffer.from("clip").toBase64(),
+				mimeType: "video/mp4",
+				sourcePath: "/clips/whole.mp4",
+			},
+		],
+		details: { resolvedPath: "/clips/whole.mp4", contentType: "video/mp4" },
+	};
+	expect(readPeek(clipRead)).toMatchObject({
+		k: "col",
+		c: [{ k: "media", p: { path: "/tmp/blob.mp4" } }, expect.anything()],
+	});
 });

@@ -3,6 +3,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { RpcClient, RpcCommandError } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-client";
+import type { RpcBtwHistoryRecord } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import type { BtwHistoryRecord } from "@oh-my-pi/pi-coding-agent/session/btw-history";
 import { isRecord, readJsonl, removeWithRetries } from "@oh-my-pi/pi-utils";
 
@@ -32,7 +33,7 @@ describe("RPC /btw", () => {
 		});
 		client = rpc;
 		const deltas: string[] = [];
-		const records: BtwHistoryRecord[] = [];
+		const records: RpcBtwHistoryRecord[] = [];
 		/** Every `btw_record` frame's `inject`, in arrival order. */
 		const injects: Array<string | undefined> = [];
 		const waiters: Array<() => void> = [];
@@ -60,7 +61,7 @@ describe("RPC /btw", () => {
 			}
 		};
 		/** Consumes the first `btw_record` frame for `id` whose latest turn left `running`. */
-		const settled = async (id: string): Promise<BtwHistoryRecord> => {
+		const settled = async (id: string): Promise<RpcBtwHistoryRecord> => {
 			const done = await until(() =>
 				records.find(record => record.id === id && (record.followUps?.at(-1) ?? record).status !== "running"),
 			);
@@ -110,6 +111,34 @@ describe("RPC /btw", () => {
 		expect(done).not.toHaveProperty("title");
 		expect(await rpc.getBtwHistory()).toHaveLength(1);
 		expect(await Bun.file(title).text()).toBe("/sitrep");
+	}, 30_000);
+
+	test("lists a topic's audio without its bytes, which stay with the session for follow-ups", async () => {
+		const { rpc, settled } = await start();
+		const topic = await rpc.btw("What is said here?");
+		await settled(topic.id);
+		await rpc.getBtwHistory(); // Lands the checkpoint: the settled frame can precede it.
+		const entry = historyEntry((await rpc.getState()).sessionFile!, topic.id);
+		const audio: NonNullable<BtwHistoryRecord["audios"]>[number] = {
+			type: "audio",
+			data: "UklGRg==",
+			mimeType: "audio/pcm",
+			format: { type: "pcm", sampleRate: 16_000 },
+			durationSeconds: 2.5,
+			sourcePath: "local://attached-audio-1.pcm",
+		};
+		// Recordings are attached in the TUI; an RPC host reads and continues the same topic.
+		const recordings = entry.replace(/\.json$/, ".audio");
+		await Bun.write(recordings, JSON.stringify([[audio]]));
+
+		const described = [{ mimeType: "audio/pcm", durationSeconds: 2.5 }];
+		expect((await rpc.getBtwHistory())[0]!.audios).toEqual(described);
+		// One recording can outgrow a frame, and this response must not fail: the follow-up has already started.
+		expect((await rpc.btw("And after that?", topic.id)).audios).toEqual(described);
+		expect((await settled(topic.id)).audios).toEqual(described);
+		await rpc.getBtwHistory();
+		expect(await Bun.file(recordings).json()).toEqual([[audio], []]);
+		expect(await Bun.file(entry).text()).not.toContain("audios");
 	}, 30_000);
 
 	test("an inject turn drafts a steering prompt that its completed frame carries parsed", async () => {

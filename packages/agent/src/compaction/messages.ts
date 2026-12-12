@@ -6,6 +6,7 @@ import type {
 	TextContent,
 	ToolResultMessage,
 	UserContentBlock,
+	VideoReferenceContent,
 } from "@oh-my-pi/pi-ai";
 import { prompt } from "@oh-my-pi/pi-utils";
 import { isExcludedFromContext } from "../message-context";
@@ -16,10 +17,16 @@ import branchSummaryContextPrompt from "./prompts/branch-summary-context.md" wit
 import compactionSummaryContextPrompt from "./prompts/compaction-summary-context.md" with { type: "text" };
 import handoffSummaryContextPrompt from "./prompts/handoff-summary-context.md" with { type: "text" };
 
+/**
+ * Blocks a stored custom message may hold: what RPC clients can decode. A video attachment is stored as its contact
+ * sheet with a hidden companion naming its file, and becomes a `video` reference only on its way to the model.
+ */
+export type CustomMessageBlock = Exclude<UserContentBlock, VideoReferenceContent>;
+
 export interface CustomMessage<T = unknown> {
 	role: "custom";
 	customType: string;
-	content: string | (TextContent | ImageContent)[];
+	content: string | CustomMessageBlock[];
 	display: boolean;
 	details?: T;
 	/** Who initiated this message for billing/attribution semantics. */
@@ -33,7 +40,7 @@ export interface CustomMessage<T = unknown> {
 export interface HookMessage<T = unknown> {
 	role: "hookMessage";
 	customType: string;
-	content: string | (TextContent | ImageContent)[];
+	content: string | CustomMessageBlock[];
 	display: boolean;
 	details?: T;
 	/** Who initiated this message for billing/attribution semantics. */
@@ -197,7 +204,7 @@ export function createCompactionSummaryMessage(
 
 export function createCustomMessage(
 	customType: string,
-	content: string | (TextContent | ImageContent)[],
+	content: string | CustomMessageBlock[],
 	display: boolean,
 	details: unknown | undefined,
 	timestamp: string,

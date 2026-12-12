@@ -8,13 +8,10 @@
  * system ffmpeg to a format the API accepts.
  */
 import * as path from "node:path";
-import type { AudioContent, Context, Message, Model, UserContentBlock } from "@oh-my-pi/pi-ai";
-import { sendsAudioInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import type { AudioContent, Model } from "@oh-my-pi/pi-ai";
 import { audioFormatFromMime, canonicalAudioMime, knownAudioFormat } from "@oh-my-pi/pi-ai/utils/audio-mime";
 import { resolveAudioInputRule } from "@oh-my-pi/pi-catalog/compat/audio-input";
-import { logger } from "@oh-my-pi/pi-utils";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
-import { oldestMediaToDrop } from "../session/provider-image-budget";
 import { audioMimeForPath, isAudioPath, isNativeResponsesAudioMime } from "./audio-preview";
 import {
 	findMediaBinary,
@@ -23,7 +20,6 @@ import {
 	inlineMediaBudgetForModel,
 	type MediaLimitOptions,
 	mediaUploadLimitForModel,
-	omittedInlineMedia,
 	parseMediaTimeRange,
 	runFfmpeg,
 	VideoError,
@@ -174,9 +170,14 @@ const EMPTY_AUDIO_METADATA: AudioMetadata = {
 	formatName: undefined,
 };
 
+/** Base64 characters `byteLength` bytes take. */
+export function base64Length(byteLength: number): number {
+	return 4 * Math.ceil(byteLength / 3);
+}
+
 /** Exact UTF-8 length of `data:<mime>;base64,<base64>` for a payload of `byteLength` raw bytes. */
 export function inlineDataUrlLength(mimeType: string, byteLength: number): number {
-	return `data:${mimeType};base64,`.length + 4 * Math.ceil(byteLength / 3);
+	return `data:${mimeType};base64,`.length + base64Length(byteLength);
 }
 
 /**
@@ -508,7 +509,7 @@ function isAudioEncodingName(format: string): format is AudioEncodingName {
  * cap), else its API's `audio-input` rule. Undefined for an API neither describes. A recording the request path may
  * upload can be as long as the upload limit.
  */
-function describedAudioInputTarget(model: Model, options?: MediaLimitOptions): AudioInputTarget | undefined {
+export function describedAudioInputTarget(model: Model, options?: MediaLimitOptions): AudioInputTarget | undefined {
 	const rule = resolveAudioInputRule(model);
 	const uploadLimit = mediaUploadLimitForModel(model, options);
 	const maxEncodedBytes =
@@ -734,181 +735,4 @@ export async function prepareAudioBytes(
 /** The {@link AUDIO_ENCODINGS} an `openaiAudioFormats` allowlist names, in transcode preference order. */
 function candidateSupportedAudioFormats(allowed: readonly string[]): readonly AudioEncodingName[] {
 	return (Object.keys(AUDIO_ENCODINGS) as AudioEncodingName[]).filter(format => allowed.includes(format));
-}
-
-/** A media block that requests carry in another form than the history holds. */
-interface MediaConversion {
-	readonly kind: "audio" | "video";
-	/** The block converted; its conversion lives as long as it does. */
-	readonly source: UserContentBlock;
-	/** Identifies the form wanted of `source`. */
-	readonly key: string;
-	/** The blocks to send in its place; rejects when the source cannot be converted. */
-	readonly convert: () => Promise<readonly UserContentBlock[]>;
-}
-
-function inlineMediaChars(blocks: readonly UserContentBlock[]): number {
-	return blocks.reduce(
-		(sum, block) => sum + (block.type === "audio" || block.type === "video_data" ? block.data.length : 0),
-		0,
-	);
-}
-
-interface ConvertedMedia {
-	/** The {@link MediaConversion.key} this was converted for; another model's form replaces it. */
-	readonly key: string;
-	/** Base64 length the conversion came to, or 0 when it failed. */
-	readonly size: number;
-	/** What to send, the same objects in every request. Absent once dropped for size, so it costs no memory. */
-	readonly blocks?: readonly UserContentBlock[];
-	/** When a failure may be tried again: it can be passing (a full disk, ffmpeg not installed yet). */
-	readonly retryAt?: number;
-}
-
-const CONVERSION_RETRY_MS = 10 * 60 * 1000;
-
-/** Keyed on the block in the session's history, which every request passes on uncopied. */
-const convertedMedia = new WeakMap<UserContentBlock, ConvertedMedia>();
-
-function knownConversion({ source, key }: MediaConversion): ConvertedMedia | undefined {
-	const known = convertedMedia.get(source);
-	if (known?.key !== key || (known.retryAt !== undefined && known.retryAt <= Date.now())) return undefined;
-	return known;
-}
-
-/** Forget the converted payload of media the request drops, keeping its size. */
-function releaseConversion({ source }: MediaConversion): void {
-	const known = convertedMedia.get(source);
-	if (known?.blocks) convertedMedia.set(source, { key: known.key, size: known.size });
-}
-
-/** Converts one block within `room` base64 characters: its blocks, `"over-budget"`, or `null` when it cannot be converted. */
-async function convertMedia(
-	conversion: MediaConversion,
-	room: number,
-	signal: AbortSignal | undefined,
-): Promise<readonly UserContentBlock[] | "over-budget" | null> {
-	const { key, source } = conversion;
-	const known = knownConversion(conversion);
-	if (known?.size === 0) return null;
-	if (room <= 0 || (known !== undefined && known.size > room)) return "over-budget";
-	let blocks = known?.blocks;
-	if (!blocks) {
-		signal?.throwIfAborted();
-		try {
-			blocks = await conversion.convert();
-		} catch (error) {
-			if (signal?.aborted) throw error;
-			logger.warn(`${conversion.kind}: failed to convert a media block, sending it as it is`, {
-				error: error instanceof Error ? error.message : String(error),
-			});
-			convertedMedia.set(source, { key, size: 0, retryAt: Date.now() + CONVERSION_RETRY_MS });
-			return null;
-		}
-		convertedMedia.set(source, { key, size: inlineMediaChars(blocks), blocks });
-	}
-	return inlineMediaChars(blocks) > room ? "over-budget" : blocks;
-}
-
-/**
- * How many of the oldest `conversions` to drop so the cut moves in steps ({@link oldestMediaToDrop}). None until every
- * result's size is known: a guess would move the cut again once the real size is.
- */
-function steppedMediaDrops(
-	conversions: readonly { conversion: MediaConversion }[],
-	budget: number,
-	evictionStepPercent: number | undefined,
-): number {
-	const sizes: number[] = [];
-	for (const { conversion } of conversions) {
-		const size = knownConversion(conversion)?.size;
-		if (size === undefined) return 0;
-		sizes.push(size);
-	}
-	return oldestMediaToDrop(sizes, budget, evictionStepPercent);
-}
-
-/** The transcode `part` needs before `model`'s wire takes it; undefined when it is sent as it is. */
-function audioConversion(
-	part: UserContentBlock,
-	target: AudioInputTarget,
-	signal: AbortSignal | undefined,
-): MediaConversion | undefined {
-	if (part.type !== "audio" || part.url || part.providerFile || !part.data || part.data.startsWith("blob:")) {
-		return undefined;
-	}
-	if (target.accepts(canonicalAudioMime(part.mimeType))) return undefined;
-	return {
-		kind: "audio",
-		source: part,
-		key: `${target.label}:${target.maxEncodedBytes}`,
-		convert: async () => {
-			const { audio } = await prepareAudioBytes(Buffer.from(part.data, "base64"), part.mimeType, {
-				target,
-				signal,
-			});
-			const { durationSeconds } = part;
-			return [
-				{
-					type: "audio",
-					data: audio.data,
-					mimeType: audio.mimeType,
-					...(durationSeconds !== undefined ? { durationSeconds } : {}),
-				},
-			];
-		},
-	};
-}
-
-/** The content of a message that carries media to the model. */
-function mediaContent(message: Message): readonly UserContentBlock[] | undefined {
-	if (message.role !== "user" && message.role !== "developer" && message.role !== "toolResult") return undefined;
-	return Array.isArray(message.content) ? message.content : undefined;
-}
-
-/**
- * Transcode outbound `audio` blocks to a format `model`'s wire takes. A recording attached for another model may be
- * in one it does not, such as the composer's M4A for Gemini or a FLAC that Gemini was given for OpenAI.
- * Media past the request's inline budget is replaced by a note, oldest first,
- * without being converted.
- */
-export async function normalizeProviderContextMediaForModel(
-	context: Context,
-	model: Model,
-	signal?: AbortSignal,
-	evictionStepPercent?: number,
-): Promise<Context> {
-	const target = sendsAudioInputOnWire(model) ? describedAudioInputTarget(model) : undefined;
-	if (!target || target.encodings.length === 0) return context;
-	const replacements = new Map<UserContentBlock, readonly UserContentBlock[]>();
-	let room = inlineMediaBudgetForModel(model).perRequestChars;
-	const conversions: { part: UserContentBlock; conversion: MediaConversion }[] = [];
-	for (const message of context.messages) {
-		for (const part of mediaContent(message) ?? []) {
-			const conversion = audioConversion(part, target, signal);
-			if (conversion) conversions.push({ part, conversion });
-		}
-	}
-	const dropped = steppedMediaDrops(conversions, room, evictionStepPercent);
-	for (let index = conversions.length - 1; index >= 0; index--) {
-		const { part, conversion } = conversions[index]!;
-		const blocks = index < dropped ? "over-budget" : await convertMedia(conversion, room, signal);
-		if (blocks === null) continue;
-		if (blocks === "over-budget") {
-			// Whatever is older goes too, as the byte clamp drops it.
-			room = 0;
-			releaseConversion(conversion);
-			replacements.set(part, [omittedInlineMedia(conversion.kind)]);
-		} else {
-			room -= inlineMediaChars(blocks);
-			replacements.set(part, blocks);
-		}
-	}
-	if (replacements.size === 0) return context;
-	const messages = context.messages.map(message => {
-		const content = mediaContent(message);
-		if (!content?.some(part => replacements.has(part))) return message;
-		return { ...message, content: content.flatMap(part => replacements.get(part) ?? [part]) } as Message;
-	});
-	return { ...context, messages };
 }

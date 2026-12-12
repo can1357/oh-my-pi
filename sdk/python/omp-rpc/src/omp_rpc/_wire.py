@@ -243,14 +243,19 @@ class ImageContent(TypedDict):
     providerFile: NotRequired[JsonObject]
 
 
+class AudioFormat(TypedDict):
+    """Format of headerless audio, such as `audio/pcm`, whose bytes do not carry it."""
+    type: str
+    sampleRate: NotRequired[float]
+
+
 class AudioContent(TypedDict):
     """Inline audio attachment carried in user or tool-result messages."""
     type: Literal["audio"]
     data: str
     """Base64-encoded audio bytes."""
     mimeType: str
-    format: NotRequired[str]
-    sampleRate: NotRequired[float]
+    format: NotRequired[AudioFormat]
     durationSeconds: NotRequired[float]
     sourcePath: NotRequired[str]
     url: NotRequired[str]
@@ -271,6 +276,8 @@ class VideoDataContent(TypedDict):
     startOffsetSec: NotRequired[float]
     endOffsetSec: NotRequired[float]
     sourcePath: NotRequired[str]
+    preview: NotRequired[ImageContent]
+    """Contact sheet shown, or sent, where the video itself cannot be."""
     url: NotRequired[str]
     providerFile: NotRequired[JsonObject]
 
@@ -1129,6 +1136,13 @@ class SubagentMessages:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class BtwAudio:
+    """An audio clip attached to a side question. Its bytes stay in the session: a topic replayed whole would outgrow a frame."""
+    mime_type: str
+    duration_seconds: float | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class BtwHistoryTurn:
     """One question and its answer within a side-question topic."""
     question: str
@@ -1138,6 +1152,8 @@ class BtwHistoryTurn:
     updated_at: int
     images: tuple[ImageContent, ...] | None = None
     """Images attached to the question."""
+    audios: tuple[BtwAudio, ...] | None = None
+    """Audio clips attached to the question."""
     error: str | None = None
 
 
@@ -1153,6 +1169,8 @@ class BtwHistoryRecord:
     leaf_id: str | None
     images: tuple[ImageContent, ...] | None = None
     """Images attached to the question."""
+    audios: tuple[BtwAudio, ...] | None = None
+    """Audio clips attached to the question."""
     error: str | None = None
     follow_ups: tuple[BtwHistoryTurn, ...] | None = None
 
@@ -2054,6 +2072,10 @@ parse_image_content = cast("Decoder[ImageContent]", open_record("type", frozense
 """Decodes a `ImageContent` open record: checks the discriminator and keeps every key."""
 
 
+parse_audio_format = cast("Decoder[AudioFormat]", open_record(None, None))
+"""Decodes a `AudioFormat` open record: checks the discriminator and keeps every key."""
+
+
 parse_audio_content = cast("Decoder[AudioContent]", open_record("type", frozenset({"audio"})))
 """Decodes a `AudioContent` open record: checks the discriminator and keeps every key."""
 
@@ -2793,6 +2815,14 @@ def parse_subagent_messages(value: object, path: str = "SubagentMessages") -> Su
     )
 
 
+def parse_btw_audio(value: object, path: str = "BtwAudio") -> BtwAudio:
+    payload = expect_object(value, path)
+    return BtwAudio(
+        mime_type=required(payload, "mimeType", decode_str, path),
+        duration_seconds=optional(payload, "durationSeconds", decode_float, path),
+    )
+
+
 def parse_btw_history_turn(value: object, path: str = "BtwHistoryTurn") -> BtwHistoryTurn:
     payload = expect_object(value, path)
     return BtwHistoryTurn(
@@ -2802,6 +2832,7 @@ def parse_btw_history_turn(value: object, path: str = "BtwHistoryTurn") -> BtwHi
         created_at=required(payload, "createdAt", decode_int, path),
         updated_at=required(payload, "updatedAt", decode_int, path),
         images=optional(payload, "images", array(parse_image_content), path),
+        audios=optional(payload, "audios", array(parse_btw_audio), path),
         error=optional(payload, "error", decode_str, path),
     )
 
@@ -2817,6 +2848,7 @@ def parse_btw_history_record(value: object, path: str = "BtwHistoryRecord") -> B
         id=required(payload, "id", decode_str, path),
         leaf_id=required(payload, "leafId", nullable(decode_str), path),
         images=optional(payload, "images", array(parse_image_content), path),
+        audios=optional(payload, "audios", array(parse_btw_audio), path),
         error=optional(payload, "error", decode_str, path),
         follow_ups=optional(payload, "followUps", array(parse_btw_history_turn), path),
     )
@@ -4674,6 +4706,7 @@ __all__ = [
     "AssistantToolCallStartEvent",
     "Attribution",
     "AudioContent",
+    "AudioFormat",
     "AutoCompactionAction",
     "AutoCompactionEndEvent",
     "AutoCompactionReason",
@@ -4687,6 +4720,7 @@ __all__ = [
     "BranchMessage",
     "BranchResult",
     "BranchSummaryMessage",
+    "BtwAudio",
     "BtwDeltaEvent",
     "BtwHistoryRecord",
     "BtwHistoryTurn",
@@ -4900,6 +4934,7 @@ __all__ = [
     "parse_assistant_tool_call_end_event",
     "parse_assistant_tool_call_start_event",
     "parse_audio_content",
+    "parse_audio_format",
     "parse_auto_compaction_end_event",
     "parse_auto_compaction_start_event",
     "parse_auto_retry_end_event",
@@ -4911,6 +4946,7 @@ __all__ = [
     "parse_branch_message",
     "parse_branch_result",
     "parse_branch_summary_message",
+    "parse_btw_audio",
     "parse_btw_delta_event",
     "parse_btw_history_record",
     "parse_btw_history_turn",

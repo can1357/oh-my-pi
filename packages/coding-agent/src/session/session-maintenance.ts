@@ -146,6 +146,7 @@ import {
 	isUserAuthoredMessage,
 	replaceLiveMessages,
 	type CustomMessage,
+	countSessionMessages,
 } from "./messages";
 import { type CompletionJournal, journalCompletion } from "./model-usage-journal";
 import { isTerminalTextAssistantAnswer, queuedSubmissionQuery } from "./queued-messages";
@@ -3607,8 +3608,8 @@ export class SessionMaintenance {
 		const opts = { excludeEncryptedReasoning: true } as const;
 		return (
 			computeNonMessageTokens(this.#host.nonMessageTokenSource(), tokenizer, this.#host.settings.revision) +
-			tokenizer.countMessages(messages, opts) +
-			tokenizer.countMessages(pendingMessages, opts)
+			countSessionMessages(tokenizer, messages, opts) +
+			countSessionMessages(tokenizer, pendingMessages, opts)
 		);
 	}
 
@@ -3710,9 +3711,9 @@ export class SessionMaintenance {
 					: [standingSummary],
 			);
 		}
-		tokens += this.#tokenizer.countMessages(preparation.messagesToSummarize, opts);
-		tokens += this.#tokenizer.countMessages(preparation.turnPrefixMessages, opts);
-		tokens += this.#tokenizer.countMessages(preparation.recentMessages, opts);
+		tokens += countSessionMessages(this.#tokenizer, preparation.messagesToSummarize, opts);
+		tokens += countSessionMessages(this.#tokenizer, preparation.turnPrefixMessages, opts);
+		tokens += countSessionMessages(this.#tokenizer, preparation.recentMessages, opts);
 		return tokens;
 	}
 
@@ -3932,7 +3933,9 @@ export class SessionMaintenance {
 			autoContinue: false,
 			suppressContinuation: true,
 			triggerContextTokens: contextTokens,
-			pendingContextTokens: this.#tokenizer.countMessages(messages, { excludeEncryptedReasoning: true }),
+			pendingContextTokens: countSessionMessages(this.#tokenizer, messages, {
+				excludeEncryptedReasoning: true,
+			}),
 			preparedContextTokens: this.#estimateStoredContextTokens(),
 			phase: "pre_turn",
 		});
@@ -5315,7 +5318,7 @@ export class SessionMaintenance {
 			this.#tokenizer,
 			this.#host.settings.revision,
 		);
-		const baseTokens = nonMessageTokens + this.#tokenizer.countMessages(preparation.recentMessages);
+		const baseTokens = nonMessageTokens + countSessionMessages(this.#tokenizer, preparation.recentMessages);
 		const totalBudget = ctxWindow - reserve;
 		// Skip iff there is no headroom whatsoever; a text-only archive costs
 		// far less than the cap reserve below, so any positive residual is
@@ -5348,7 +5351,7 @@ export class SessionMaintenance {
 		// sees the pending prompt too; the window fit keeps the full count.
 		const fixedTokens =
 			nonMessageTokens +
-			this.#tokenizer.countMessages(preparation.recentMessages, { excludeEncryptedReasoning: true }) +
+			countSessionMessages(this.#tokenizer, preparation.recentMessages, { excludeEncryptedReasoning: true }) +
 			pendingTokens +
 			capReserve;
 		const roomBudget = Math.min(
@@ -5593,7 +5596,7 @@ export class SessionMaintenance {
 		let tokens =
 			computeNonMessageTokens(this.#host.nonMessageTokenSource(), this.#tokenizer, this.#host.settings.revision) +
 			this.#tokenizer.countMessage(summaryMessage);
-		tokens += this.#tokenizer.countMessages(preparation.recentMessages, options);
+		tokens += countSessionMessages(this.#tokenizer, preparation.recentMessages, options);
 		return tokens;
 	}
 
@@ -5963,7 +5966,7 @@ export class SessionMaintenance {
 				excludedIndex === -1 ? readerMessages : readerMessages.filter((_, index) => index !== excludedIndex);
 			const readerTokens =
 				computeNonMessageTokens(this.#host.nonMessageTokenSource(), tokenizer, this.#host.settings.revision) +
-				tokenizer.countMessages(this.#messagesAsRead(sentMessages, branch, model), {
+				countSessionMessages(tokenizer, this.#messagesAsRead(sentMessages, branch, model), {
 					excludeEncryptedReasoning: true,
 				});
 			return readerTokens <= fitBudget;

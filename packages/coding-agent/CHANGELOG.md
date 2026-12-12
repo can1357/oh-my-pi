@@ -11,10 +11,16 @@
 - `read` reports the exact length of raw `.aac` files, so ranges near their end work ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 - `media.geminiFilesAutoUpload` (off by default) uploads audio and video too large to send inline through the Gemini Files API on Google AI Studio ([#22569](https://github.com/can1357/oh-my-pi/pull/22569) by [@qt715](https://github.com/qt715))
 - A failed Gemini Files upload is reported to you and the model, and not repeated for five minutes ([#22569](https://github.com/can1357/oh-my-pi/pull/22569) by [@qt715](https://github.com/qt715))
+- Videos you paste or `@`-mention are sent natively to models with video input, and Tern previews attached audio and video ([#22570](https://github.com/can1357/oh-my-pi/pull/22570) by [@qt715](https://github.com/qt715))
 
 ### Changed
 
 - A custom model's explicit `input` list in `models.yml` now wins over the catalog's built-in modality rules for its model line ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
+
+### Fixed
+
+- Audio attachments are no longer lost when a queued prompt is restored, a `/btw` question branches, or you rewind to an earlier prompt ([#22570](https://github.com/can1357/oh-my-pi/pull/22570) by [@qt715](https://github.com/qt715))
+- The RPC schema and the Go, Python and Rust SDKs read an audio clip's `format` as the `{ type, sampleRate }` object omp sends ([#22570](https://github.com/can1357/oh-my-pi/pull/22570) by [@qt715](https://github.com/qt715))
 
 ## [19.8.14] - 2026-12-24
 

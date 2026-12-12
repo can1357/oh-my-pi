@@ -1,8 +1,9 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent, VideoReferenceContent } from "@oh-my-pi/pi-ai";
 import { isFsError, isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { RichText } from "@oh-my-pi/pi-wire";
+import { legacyTextToRichText, withAttachmentAtoms } from "../atoms";
 import { type LocalProtocolOptions, resolveLocalUrlToPath } from "../internal-urls/local-protocol";
 import { imageAttachmentSource, tagImageAttachmentSource } from "../utils/image-source";
 import {
@@ -25,6 +26,7 @@ export interface RewoundUserTurn {
 	text: string;
 	richText: RichText | undefined;
 	images: ImageContent[];
+	audios: AudioContent[];
 }
 
 /**
@@ -33,8 +35,11 @@ export interface RewoundUserTurn {
  */
 export function userTurnForRewind(session: SessionManager, entry: TranscriptEntryLike): RewoundUserTurn {
 	const request = transcriptEntryMessage(entry);
-	const images: ImageContent[] =
-		request?.role === "user" || request?.role === "custom" ? imageContent(request.content) : [];
+	const content = request?.role === "user" || request?.role === "custom" ? request.content : undefined;
+	const images: ImageContent[] = content ? imageContent(content) : [];
+	const audios: AudioContent[] = Array.isArray(content)
+		? content.filter((block): block is AudioContent => block.type === "audio")
+		: [];
 	let parentId = entry.parentId;
 	let cursor = parentId;
 
@@ -72,15 +77,26 @@ export function userTurnForRewind(session: SessionManager, entry: TranscriptEntr
 			const kind = row.customType === VIDEO_ATTACHMENT_TYPE ? "video" : "image";
 			const keptPath = typeof details.keptPath === "string" ? details.keptPath : undefined;
 			const videoId = typeof details.videoId === "string" ? details.videoId : undefined;
-			images[index] = tagImageAttachmentSource(image, details.path, kind, { keptPath, videoId });
+			const metadata = isRecord(details.videoMetadata)
+				? (details.videoMetadata as VideoReferenceContent["metadata"])
+				: undefined;
+			images[index] = tagImageAttachmentSource(image, details.path, kind, { keptPath, videoId, metadata });
 		}
 	}
 
+	const text = userTurnDraft(entry) ?? "";
+	const authored = request ? readMessageRichText(request) : undefined;
 	return {
 		parentId,
-		text: userTurnDraft(entry) ?? "",
-		richText: request ? readMessageRichText(request) : undefined,
+		text,
+		// Neither plain text nor a caller's own rich text has to name the audio, and a draft drops what no chip names.
+		richText: audios.length
+			? withAttachmentAtoms(authored ?? legacyTextToRichText(text, { imageCount: images.length }), {
+					audios: audios.length,
+				})
+			: authored,
 		images,
+		audios,
 	};
 }
 

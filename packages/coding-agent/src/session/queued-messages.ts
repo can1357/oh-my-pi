@@ -1,7 +1,7 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
-import { expandUnwrappedPastes, legacyTextToRichText, richTextToPlainCopy } from "../atoms";
+import { expandUnwrappedPastes, legacyTextToRichText, richTextToPlainCopy, withAttachmentAtoms } from "../atoms";
 import { MAGIC_KEYWORDS } from "../modes/magic-keywords";
 import type { RestoredQueuedMessage } from "./agent-session-types";
 import { type CustomMessage, readQueueChipText, SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "./messages";
@@ -25,6 +25,17 @@ function queuedImageContent(message: AgentMessage): ImageContent[] | undefined {
 		}
 	}
 	return images.length > 0 ? images : undefined;
+}
+
+function queuedAudioContent(message: AgentMessage): AudioContent[] | undefined {
+	if (!("content" in message) || typeof message.content === "string") return undefined;
+	const audios: AudioContent[] = [];
+	for (const part of message.content) {
+		if (part.type === "audio" && typeof part.data === "string" && typeof part.mimeType === "string") {
+			audios.push(part);
+		}
+	}
+	return audios.length > 0 ? audios : undefined;
 }
 
 /** Whether a queued message should render in the queue UI. */
@@ -156,32 +167,30 @@ export function readMessageRichText(message: AgentMessage): readonly RichTextPar
 		: undefined;
 }
 
-/** Structured contents of a queued chip; only messages from older sessions need marker parsing. */
+/**
+ * Structured contents of a queued chip; only messages from older sessions need marker parsing. Every audio
+ * attachment gets a chip: plain text never names one, and a restored draft drops audio no chip names.
+ */
 export function queueChipRichText(message: AgentMessage): readonly RichTextPart[] {
+	const audios = queuedAudioContent(message)?.length;
 	const skill =
 		message.role === "custom" && message.customType === SKILL_PROMPT_MESSAGE_TYPE
 			? (message.details as Partial<SkillPromptDetails> | undefined)
 			: undefined;
 	const structured = readMessageRichText(message);
-	if (structured?.length) return expandUnwrappedPastes(structured);
+	if (structured?.length) return withAttachmentAtoms(expandUnwrappedPastes(structured), { audios });
 	if (structured === undefined) {
 		const label = message.role === "custom" ? readQueueChipText(message.details) : undefined;
 		const text = label ?? skill?.prompt ?? queuedTextContent(message);
 		if (text) {
-			return legacyTextToRichText(
+			const rich = legacyTextToRichText(
 				text,
 				skill && { skillPath: name => (name === skill.name ? skill.path : undefined) },
 			);
+			return withAttachmentAtoms(rich, { audios });
 		}
 	}
-	const images = queuedImageContent(message);
-	if (!images) return [];
-	const richText: RichTextPart[] = [];
-	for (let i = 0; i < images.length; i++) {
-		if (i > 0) richText.push(" ");
-		richText.push({ type: "image", n: i + 1 });
-	}
-	return richText;
+	return withAttachmentAtoms([], { images: queuedImageContent(message)?.length, audios });
 }
 
 /** Human-readable text shown for a queued-message chip. */
@@ -189,12 +198,17 @@ export function queueChipText(message: AgentMessage): string {
 	const rich = readMessageRichText(message);
 	if (rich) return richTextToPlainCopy(rich).trim();
 	const customText = message.role === "custom" ? readQueueChipText(message.details) : undefined;
-	return customText ?? queuedTextContent(message) ?? (queuedImageContent(message) ? "[Image]" : "");
+	return (
+		customText ??
+		queuedTextContent(message) ??
+		(queuedImageContent(message) ? "[Image]" : queuedAudioContent(message) ? "[Audio]" : "")
+	);
 }
 
 /** Converts a queued user message to editor-restorable content. */
 export function toRestoredQueuedMessage(message: AgentMessage): RestoredQueuedMessage {
 	const richText = queueChipRichText(message);
 	const text = readMessageRichText(message) ? richTextToPlainCopy(richText) : queueChipText(message);
-	return { text, richText, images: queuedImageContent(message) };
+	const audios = queuedAudioContent(message);
+	return { text, richText, images: queuedImageContent(message), ...(audios ? { audios } : {}) };
 }

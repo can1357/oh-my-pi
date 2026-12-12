@@ -95,7 +95,11 @@ describe("focused subagent view slash commands", () => {
 		["/jobs", "handleJobsCommand", [{ full: false }]],
 		["/jobs full", "handleJobsCommand", [{ full: true }]],
 		["/export out.html", "handleExportCommand", ["/export out.html"]],
-		["/btw what is it doing?", "handleBtwCommand", ["what is it doing?", undefined]],
+		[
+			"/btw what is it doing?",
+			"handleBtwCommand",
+			["what is it doing?", expect.objectContaining({ images: undefined })],
+		],
 		["/models", "showModelSelector", []],
 	] as const)("runs %p from the focused view instead of steering the agent", async (text, handler, args) => {
 		const t = await submitFocused(text);

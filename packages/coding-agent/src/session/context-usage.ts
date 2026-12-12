@@ -4,6 +4,7 @@ import { effectiveReserveTokens, resolveThresholdTokens } from "@oh-my-pi/pi-age
 import type { Tool as AiTool, Model } from "@oh-my-pi/pi-ai";
 import { renderToolExamples } from "@oh-my-pi/pi-ai/dialect";
 import { stripSchemaDescriptions, toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
+import { countSessionMessages } from "./messages";
 
 type ContextTool = Pick<AiTool, "name" | "description" | "parameters" | "examples">;
 
@@ -574,7 +575,7 @@ export function computeContextBreakdown(session: ContextUsageSession, options: C
 	} else {
 		// Category split needs a messages-only number, so this walk stays local:
 		// an anchored total folds the system prompt and tool schemas into it.
-		messagesTokens = tokenizer.countMessages(session.messages ?? []);
+		messagesTokens = countSessionMessages(tokenizer, session.messages ?? []);
 		const nonMessage = computeNonMessageBreakdown(session, tokenizer, options.sourceRevision);
 		skillsTokens = nonMessage.skillsTokens;
 		instructionFilesTokens = nonMessage.instructionFilesTokens;

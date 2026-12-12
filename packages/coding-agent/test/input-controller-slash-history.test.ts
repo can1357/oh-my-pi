@@ -55,7 +55,10 @@ describe("inline builtin actions", () => {
 		const menu = gate();
 		t.ctx.showDebugSelector = vi.fn(() => menu.hold());
 		const image = pngImage();
-		t.editor.setRichText(["inspect ", { type: "image", n: 1 }, " trace"], [image], ["local://draft.png"]);
+		t.editor.setRichText(["inspect ", { type: "image", n: 1 }, " trace"], {
+			images: [image],
+			imageLinks: ["local://draft.png"],
+		});
 		const picker = inlinePicker(t);
 		expect(picker.command("tan")!.runInline).toBeUndefined();
 		expect(picker.command("new")!.runInline).toBeUndefined();

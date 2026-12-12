@@ -36,14 +36,19 @@ export interface ImageContent {
 	providerFile?: Record<string, unknown>;
 }
 
+/** Format of headerless audio, such as `audio/pcm`, whose bytes do not carry it. */
+export interface AudioFormat {
+	type: string;
+	sampleRate?: number;
+}
+
 /** Inline audio attachment carried in user or tool-result messages. */
 export interface AudioContent {
 	type: "audio";
 	/** Base64-encoded audio bytes. */
 	data: string;
 	mimeType: string;
-	format?: string;
-	sampleRate?: number;
+	format?: AudioFormat;
 	durationSeconds?: number;
 	sourcePath?: string;
 	url?: string;
@@ -64,6 +69,8 @@ export interface VideoDataContent {
 	startOffsetSec?: number;
 	endOffsetSec?: number;
 	sourcePath?: string;
+	/** Contact sheet shown, or sent, where the video itself cannot be. */
+	preview?: ImageContent;
 	url?: string;
 	providerFile?: Record<string, unknown>;
 }
@@ -935,6 +942,12 @@ export interface SubagentMessages {
 /** Side-question turn lifecycle; `interrupted` marks a turn whose process died while it ran. */
 export type BtwStatus = "running" | "complete" | "cancelled" | "error" | "interrupted";
 
+/** An audio clip attached to a side question. Its bytes stay in the session: a topic replayed whole would outgrow a frame. */
+export interface BtwAudio {
+	mimeType: string;
+	durationSeconds?: number;
+}
+
 /** One question and its answer within a side-question topic. */
 export interface BtwHistoryTurn {
 	question: string;
@@ -944,6 +957,8 @@ export interface BtwHistoryTurn {
 	updatedAt: number;
 	/** Images attached to the question. */
 	images?: ImageContent[];
+	/** Audio clips attached to the question. */
+	audios?: BtwAudio[];
 	error?: string;
 }
 
@@ -958,6 +973,8 @@ export interface BtwHistoryRecord {
 	leafId: string | null;
 	/** Images attached to the question. */
 	images?: ImageContent[];
+	/** Audio clips attached to the question. */
+	audios?: BtwAudio[];
 	error?: string;
 	followUps?: BtwHistoryTurn[];
 }

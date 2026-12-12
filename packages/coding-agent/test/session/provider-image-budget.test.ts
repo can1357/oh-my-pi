@@ -1,4 +1,5 @@
 import { describe, expect, it } from "bun:test";
+import { clampProviderContextMediaBytes } from "@oh-my-pi/pi-coding-agent/session/provider-media-budget";
 import type {
 	Api,
 	AssistantMessage,
@@ -25,7 +26,6 @@ import {
 	capArchiveFrameBytes,
 	clampProviderContextImageBytes,
 	clampProviderContextImages,
-	clampProviderContextMediaBytes,
 	ImageEvictionMemory,
 } from "@oh-my-pi/pi-coding-agent/session/provider-image-budget";
 import { restoreEnvValue } from "../helpers/settings-test-state";

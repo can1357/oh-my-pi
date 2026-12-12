@@ -13,7 +13,14 @@
  */
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantMessageEvent, ImageContent, Model, Usage } from "@oh-my-pi/pi-ai";
+import type {
+	AssistantMessageEvent,
+	AudioContent,
+	ImageContent,
+	Model,
+	Usage,
+	VideoDataContent,
+} from "@oh-my-pi/pi-ai";
 import type { AdvisorRuntimeStatus } from "@oh-my-pi/pi-coding-agent/advisor/config";
 import type { BashResult } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import type { GoalModeState } from "@oh-my-pi/pi-coding-agent/goals/state";
@@ -31,8 +38,10 @@ import type {
 	RpcAskDialogQuestion,
 	RpcAvailableCommandsUpdateFrame,
 	RpcAvailableSlashCommand,
+	RpcBtwAudio,
 	RpcBtwDeltaFrame,
 	RpcBtwHistoryRecord,
+	RpcBtwHistoryTurn,
 	RpcBtwRecordFrame,
 	RpcCommand,
 	RpcDictationEndFrame,
@@ -298,7 +307,8 @@ export type State = Assert<
 		subagentSnapshot: Outbound<RpcSubagentSnapshot, Wire.SubagentSnapshot>;
 		subagentMessages: Outbound<RpcSubagentMessagesResult, Wire.SubagentMessages>;
 		btwHistoryRecord: Outbound<RpcBtwHistoryRecord, Wire.BtwHistoryRecord>;
-		btwHistoryTurn: Outbound<BtwHistoryTurn, Wire.BtwHistoryTurn>;
+		btwHistoryTurn: Outbound<RpcBtwHistoryTurn, Wire.BtwHistoryTurn>;
+		btwAudio: Outbound<RpcBtwAudio, Wire.BtwAudio>;
 		logoutAccount: Outbound<LogoutAccount, Wire.LogoutAccount>;
 		btwStatuses: Same<BtwHistoryTurn["status"], Wire.BtwStatus>;
 		model: OutboundSubset<Model, Wire.ModelInfo>;
@@ -307,6 +317,10 @@ export type State = Assert<
 		// OMP uses the occupancy source internally; open RPC usage records do not declare it.
 		usage: Outbound<Omit<Usage, "contextTokensSource">, Wire.Usage>;
 		image: Outbound<ImageContent, Wire.ImageContent>;
+		audio: Outbound<AudioContent, Wire.AudioContent>;
+		// A nested object is only compared through its own pair, so its declared type is pinned here.
+		audioFormat: Outbound<NonNullable<AudioContent["format"]>, NonNullable<Wire.AudioContent["format"]>>;
+		video: Outbound<VideoDataContent, Wire.VideoDataContent>;
 	}>
 >;
 

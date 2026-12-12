@@ -14,7 +14,6 @@ import type {
 import { reachesBudgetedHost } from "@oh-my-pi/pi-ai";
 import { formatProviderImageOmission, PROVIDER_IMAGE_OMISSION_TEXT } from "@oh-my-pi/pi-ai/images/shared";
 import { decodeDataUri } from "@oh-my-pi/pi-ai/providers/openai-data-uri";
-import { sendsAudioInputOnWire, sendsVideoInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { resolveInlineImageByteBudget, resolveRequestBodyByteLimit } from "@oh-my-pi/pi-catalog/compat/request-size";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
@@ -23,7 +22,6 @@ import { capFrameDataBytes, frameDataBytesBudget, providerImageBudget } from "@o
 import { supportsRemoteImageUrls } from "../blob-broker/context-images";
 import { declaredTools } from "../utils/tool-declarations";
 import { imageDecodeFailureReason } from "../utils/image-input";
-import { inlineMediaBudgetForModel, omittedInlineMedia } from "../utils/video";
 
 const IMAGE_OMISSION: TextContent = {
 	type: "text",
@@ -612,60 +610,6 @@ export function oldestMediaToDrop(
 		drops++;
 	}
 	return drops;
-}
-
-/** Base64 bytes `block` sends inline: audio/video_data the wire carries, not already a URL or provider-file reference. */
-function inlineMediaBytes(block: UserContentBlock, sendsAudio: boolean, sendsVideo: boolean): number {
-	if (block.type !== "audio" && block.type !== "video_data") return 0;
-	if (!(block.type === "audio" ? sendsAudio : sendsVideo)) return 0;
-	if (block.providerFile || block.url || isUnresolvedBlobRef(block.data)) return 0;
-	return block.data.length;
-}
-
-/**
- * Drops the oldest inline audio and video blocks until the request's inline audio/video base64 fits `model`'s request
- * budget, in {@link steppedExcess} steps and keeping the newest; each dropped block becomes a note saying how to resend it. Runs after URL and
- * provider-file decoration: blocks the provider receives as references carry no inline bytes.
- */
-export function clampProviderContextMediaBytes(
-	context: Context,
-	model: Model,
-	evictionStepPercent = DEFAULT_EVICTION_STEP_PERCENT,
-): Context {
-	const sendsAudio = sendsAudioInputOnWire(model);
-	const sendsVideo = sendsVideoInputOnWire(model);
-	if (!sendsAudio && !sendsVideo) return context;
-	const budget = inlineMediaBudgetForModel(model).perRequestChars;
-	const sizes: number[] = [];
-	for (const message of context.messages) {
-		if (message.role === "assistant" || !Array.isArray(message.content)) continue;
-		for (const block of message.content) {
-			const bytes = inlineMediaBytes(block, sendsAudio, sendsVideo);
-			if (bytes > 0) sizes.push(bytes);
-		}
-	}
-	let drops = oldestMediaToDrop(sizes, budget, evictionStepPercent);
-	if (drops === 0) return context;
-	const messages = context.messages.map(message => {
-		if (drops === 0 || message.role === "assistant" || !Array.isArray(message.content)) return message;
-		let content: UserContentBlock[] | undefined;
-		for (let index = 0; index < message.content.length; index++) {
-			const block = message.content[index];
-			const bytes = drops > 0 ? inlineMediaBytes(block, sendsAudio, sendsVideo) : 0;
-			if (bytes > 0 && (block.type === "audio" || block.type === "video_data")) {
-				content ??= message.content.slice(0, index);
-				content.push(omittedInlineMedia(block.type === "audio" ? "audio" : "video"));
-				drops--;
-			} else {
-				content?.push(block);
-			}
-		}
-		if (!content) return message;
-		return message.role === "toolResult"
-			? { ...message, content }
-			: { ...message, content, providerPayload: undefined };
-	});
-	return { ...context, messages };
 }
 
 /**

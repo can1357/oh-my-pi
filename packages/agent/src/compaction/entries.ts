@@ -1,5 +1,6 @@
-import type { ImageContent, Message, MessageAttribution, ServiceTierByFamily, TextContent } from "@oh-my-pi/pi-ai";
+import type { Message, MessageAttribution, ServiceTierByFamily } from "@oh-my-pi/pi-ai";
 import type { AgentMessage } from "../types";
+import type { CustomMessageBlock } from "./messages";
 
 export interface SessionEntryBase {
 	type: string;
@@ -66,7 +67,7 @@ export interface BranchSummaryEntry<T = unknown> extends SessionEntryBase {
 export interface CustomMessageEntry<T = unknown> extends SessionEntryBase, Pick<Message, "shakeRewriteAt"> {
 	type: "custom_message";
 	customType: string;
-	content: string | (TextContent | ImageContent)[];
+	content: string | CustomMessageBlock[];
 	details?: T;
 	display: boolean;
 	/** Who initiated this message for billing/attribution semantics. */

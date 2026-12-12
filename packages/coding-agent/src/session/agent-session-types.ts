@@ -533,6 +533,12 @@ export interface AgentSessionConfig {
 }
 
 /** Options for AgentSession.prompt(). */
+/** Media a prompt carries besides its text. */
+export interface PromptMedia {
+	images?: ImageContent[];
+	audios?: AudioContent[];
+}
+
 export interface PromptOptions {
 	/** The submitted document. The string input is only its routing projection. */
 	richText?: readonly RichTextPart[];
@@ -790,6 +796,8 @@ export interface EphemeralTurnOptions {
 	promptText: string;
 	/** Images sent with `promptText`, normalized for the model like a prompt's attachments. */
 	promptImages?: ImageContent[];
+	/** Audio attachments sent with `promptText`. */
+	promptAudios?: AudioContent[];
 	/** Detached prior side-turn messages to prepend to this request. They are copied and never appended to the session history. */
 	history?: readonly Message[];
 	/** Opaque provider-lineage key for a series of related side turns. Rotate it after cancellation or failure before retrying. */

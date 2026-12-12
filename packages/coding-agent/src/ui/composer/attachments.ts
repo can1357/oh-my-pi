@@ -1,4 +1,4 @@
-import type { AudioContent } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import type { RichTextPixelSize } from "@oh-my-pi/pi-wire";
 
@@ -7,6 +7,18 @@ export interface DraftImage {
 	readonly type: "image";
 	readonly data: string;
 	readonly mimeType: string;
+}
+
+/**
+ * The attachments a draft carries into and out of the composer: image slots (named by image and
+ * video atoms) and audio slots, each with its source links (a file path or URL) parallel to it.
+ * `Hole` admits empty slots a draft keeps so that later atoms keep their numbers.
+ */
+export interface DraftAttachments<Hole extends undefined = never> {
+	images?: (ImageContent | Hole)[];
+	imageLinks?: (string | undefined)[];
+	audios?: (AudioContent | Hole)[];
+	audioLinks?: (string | undefined)[];
 }
 
 /** A draft image's blob id, riding on the image so its bytes are hashed and registered once. */

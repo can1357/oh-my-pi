@@ -1,4 +1,4 @@
-import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent, VideoReferenceContent } from "@oh-my-pi/pi-ai";
 import { prompt } from "@oh-my-pi/pi-utils";
 import { formatWireReference } from "../atoms/wire-reference";
 import audioAttachmentPrompt from "../prompts/system/audio-attachment.md" with { type: "text" };
@@ -22,6 +22,8 @@ export interface AttachmentSourceNoticeDetails {
 	mimeType?: string;
 	/** Probed duration in seconds (audio attachments). */
 	durationSeconds?: number;
+	/** Optional probed stream metadata (video attachments). */
+	videoMetadata?: VideoReferenceContent["metadata"];
 }
 
 /** Model-facing notice naming the file behind an image, video, or audio attachment. */
@@ -62,6 +64,7 @@ export function renderAttachmentSourceNotice(
 			...(source.keptPath ? { keptPath: source.keptPath } : {}),
 			...(videoId ? { videoId } : {}),
 			...(mimeType ? { mimeType } : {}),
+			...(isVideo && source.metadata ? { videoMetadata: source.metadata } : {}),
 		},
 	};
 }

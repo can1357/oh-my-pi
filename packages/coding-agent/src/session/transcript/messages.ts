@@ -4,12 +4,15 @@ import type {
 	AudioContent,
 	ImageContent,
 	MessageAttribution,
-	TextContent,
 	VideoReferenceContent,
 } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { COLLAB_PROMPT_MESSAGE_TYPE, type RichTextPart } from "@oh-my-pi/pi-wire";
-import type { BranchSummaryMessage, CompactionSummaryMessage } from "@oh-my-pi/pi-agent-core/compaction/messages";
+import type {
+	BranchSummaryMessage,
+	CompactionSummaryMessage,
+	CustomMessageBlock,
+} from "@oh-my-pi/pi-agent-core/compaction/messages";
 import type { OutputMeta } from "../../tools/output-meta-format";
 
 // The transcript's own message roles, known to every AgentMessage switch.
@@ -107,7 +110,7 @@ export const LIVE_CALL_ENTRY_TYPE = "live-call";
 export const LIVE_ENDED_MESSAGE_TYPE = "live-ended";
 
 /** Content shape accepted for extension-injected messages. */
-export type CustomMessageContent = string | (TextContent | ImageContent)[];
+export type CustomMessageContent = string | CustomMessageBlock[];
 
 /** Custom-message fields an extension may set; `role` and `timestamp` are the session's. */
 type CustomMessagePayloadField =
