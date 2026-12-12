@@ -277,6 +277,8 @@ export class AppendOnlyResponses {
 	/**
 	 * The hidden message declaring each of `tools`, the next request's declarations, that neither the kept
 	 * declarations nor an earlier addition in `messages` declare. Undefined when there is none or nothing is kept.
+	 * The native `video_read` is never among them: an `additional_tools` item cannot carry it, so the provider declares
+	 * it on the first request that keeps the prefix.
 	 */
 	toolAddition(
 		model: Model,
@@ -292,7 +294,7 @@ export class AppendOnlyResponses {
 			if (!details || !Array.isArray(details.tools)) continue;
 			for (const tool of details.tools) if (isRecord(tool) && typeof tool.name === "string") declared.add(tool.name);
 		}
-		const added = tools.filter(tool => !declared.has(tool.name));
+		const added = tools.filter(tool => !declared.has(tool.name) && tool.native?.type !== "video_read");
 		if (added.length === 0) return undefined;
 		return {
 			role: "custom",

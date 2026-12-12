@@ -890,6 +890,7 @@ const streamOpenAIResponsesOnce = (
 			let heldPrefix = recordedPrefix;
 			let activePrefix: OpenAIResponsesPrefix | undefined;
 			let activeSystemPrompt: OpenAIResponsesSystemPrompt | undefined;
+			let activeVideoReadForPrefix = false;
 			const buildOptions: OpenAIResponsesOptions | undefined = prefixStore
 				? {
 						...options,
@@ -947,6 +948,8 @@ const streamOpenAIResponsesOnce = (
 				// effort change it planned waits for the next request that keeps it, which places the update itself.
 				if (carriesToolCredentials(payload.tools)) {
 					if (activePrefix) withoutPlannedEffortUpdate(payload, activePrefix.effort, heldPrefix?.effort);
+					// Without a prefix, `video_read` goes only with a video item.
+					if (activeVideoReadForPrefix) payload.tools = payload.tools?.filter(tool => tool.type !== "video_read");
 					activePrefix = undefined;
 				}
 				if (heldPrefix && activePrefix) applyResponsesPrefixFields(payload, heldPrefix);
@@ -971,6 +974,7 @@ const streamOpenAIResponsesOnce = (
 				wireToolNames = builtParams.toolNamesByWire;
 				activePrefix = builtParams.appendOnlyPrefix;
 				activeSystemPrompt = builtParams.appendOnlySystemPrompt;
+				activeVideoReadForPrefix = builtParams.videoReadForPrefix;
 				if (chainState && !chainState.disabled) params.store = true;
 				applyReasoningEffortFallbackForRequest(params);
 				const chained: OpenAIResponsesChainedParams =
@@ -1317,6 +1321,7 @@ const streamOpenAIResponsesOnce = (
 							const currentParams = currentBuilt.params;
 							activePrefix = currentBuilt.appendOnlyPrefix;
 							activeSystemPrompt = currentBuilt.appendOnlySystemPrompt;
+							activeVideoReadForPrefix = currentBuilt.videoReadForPrefix;
 							// Only ZDR forces `store: false` (the org never persists responses). A
 							// non-ZDR stale baseline is transient, so keep storing: the full-context
 							// retry must be chainable next turn, and the consecutive stale-failure
@@ -1833,6 +1838,8 @@ export function buildParams(
 	appendOnlyPrefix?: OpenAIResponsesPrefix;
 	/** The request's system prompt, kept by every request of an append-only conversation (with a prefix store). */
 	appendOnlySystemPrompt?: OpenAIResponsesSystemPrompt;
+	/** The request declares `video_read` only because it keeps a prefix: its input has no video item yet. */
+	videoReadForPrefix: boolean;
 } {
 	// An append-only model's conversation keeps the first accepted request's leading developer items, tools,
 	// reasoning and `text.format` until it compacts; `kept` is that record, once there is one, and `keptSystemPrompt`
@@ -1984,19 +1991,15 @@ export function buildParams(
 	let wireToolNames: ReadonlyMap<string, string> | undefined;
 	let declaredToolNames: string[] = [];
 	const declaredFunctionTools: Tool[] = [];
+	const videoItems = hasResponsesVideoItems(messages);
 	if (context.tools) {
 		const disableStrictTools =
 			disableStrictToolsOverride || isStrictToolsDisabledForScope(providerSessionState, strictToolsScope);
 		const strictMode = !disableStrictTools && model.compat.supportsStrictMode !== false;
 		const emittedTools: Tool[] = [];
-		const tools = convertTools(
-			context.tools,
-			strictMode,
-			model,
-			undefined,
-			emittedTools,
-			hasResponsesVideoItems(messages),
-		);
+		// A request declares `video_read` once a video item exists. One that keeps a prefix declares it from the
+		// conversation's first request: the kept tools never change, and an `additional_tools` item cannot carry it.
+		const tools = convertTools(context.tools, strictMode, model, undefined, emittedTools, videoItems || keepsPrefix);
 		params.tools = tools;
 		strictToolsApplied = tools.some(t => (t as { strict?: boolean }).strict === true);
 		declaredToolNames = emittedTools.map(tool => tool.name);
@@ -2076,6 +2079,7 @@ export function buildParams(
 
 	applyOpenAIExtraBody(params, options?.extraBody);
 	let appendOnlyPrefix: OpenAIResponsesPrefix | undefined;
+	let videoReadForPrefix = false;
 	if (keepsPrefix && appendOnlySystemPrompt) {
 		if (kept) applyResponsesPrefixFields(params, kept);
 		appendOnlyPrefix = {
@@ -2087,6 +2091,7 @@ export function buildParams(
 			effort: effortControls,
 		};
 		strictToolsApplied = params.tools?.some(tool => tool.type === "function" && tool.strict === true) ?? false;
+		videoReadForPrefix = !videoItems && (params.tools?.some(tool => tool.type === "video_read") ?? false);
 	}
 	applyOpenAIResponsesPromptCachePolicy(params, model, options);
 
@@ -2108,6 +2113,7 @@ export function buildParams(
 		toolNamesByWire: wireToolNames,
 		appendOnlyPrefix,
 		appendOnlySystemPrompt,
+		videoReadForPrefix,
 	};
 }
 
