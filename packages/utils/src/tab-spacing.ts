@@ -233,16 +233,22 @@ function resolveEditorConfigMatch(absoluteFile: string): EditorConfigMatch | und
 				continue;
 			}
 
+			// `unset` clears a value set by an earlier section or a parent
+			// `.editorconfig`, per the EditorConfig spec.
 			const style = section.properties.get("indent_style");
 			if (style === "space") {
 				match.indentStyle = IndentStyle.Space;
 			} else if (style === "tab") {
 				match.indentStyle = IndentStyle.Tab;
+			} else if (style === "unset") {
+				match.indentStyle = undefined;
 			}
 
 			const rawSize = section.properties.get("indent_size");
 			if (rawSize === "tab") {
 				match.indentSize = { kind: "tab" };
+			} else if (rawSize === "unset") {
+				match.indentSize = undefined;
 			} else if (rawSize !== undefined) {
 				const n = parsePositiveInteger(rawSize);
 				if (n !== undefined) {
@@ -250,9 +256,14 @@ function resolveEditorConfigMatch(absoluteFile: string): EditorConfigMatch | und
 				}
 			}
 
-			const tw = parsePositiveInteger(section.properties.get("tab_width"));
-			if (tw !== undefined) {
-				match.tabWidth = tw;
+			const rawTabWidth = section.properties.get("tab_width");
+			if (rawTabWidth === "unset") {
+				match.tabWidth = undefined;
+			} else {
+				const tw = parsePositiveInteger(rawTabWidth);
+				if (tw !== undefined) {
+					match.tabWidth = tw;
+				}
 			}
 		}
 	}
