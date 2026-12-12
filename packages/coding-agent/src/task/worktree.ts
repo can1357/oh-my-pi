@@ -22,14 +22,6 @@ const TASK_ISOLATION_DIR_DIGEST_CHARS = 9;
 const TASK_ISOLATION_MOUNT_DIR = "m";
 const GIT_NETWORK_TIMEOUT_MS = 30 * 60 * 1000;
 type IsoBackendKind = natives.IsoBackendKind;
-async function diffTreeOrEmpty(repo: VcsGitRepo, base: string, head: string): Promise<string> {
-	try {
-		return await repo.diffTree(base, head, true);
-	} catch (error) {
-		if (vcs.isVcsError(error)) return "";
-		throw error;
-	}
-}
 
 /** Baseline state for a single git repository. */
 export interface RepoBaseline {
@@ -440,7 +432,7 @@ async function captureRepoDeltaPatch(repoDir: string, rb: RepoBaseline, objectRe
 	const currentUntrackedPatch = await captureUntrackedPatch(repoDir, currentUntracked, repo);
 	const unchanged = unchangedVanished(vanished, rb.untrackedPatch, currentUntrackedPatch);
 	const committedPatch =
-		currentHead && currentHead !== rb.headCommit ? await diffTreeOrEmpty(repo, rb.headCommit, currentHead) : "";
+		currentHead && currentHead !== rb.headCommit ? await repo.diffTree(rb.headCommit, currentHead, true) : "";
 
 	const baselineTree = await writeSyntheticTree(objectRepoDir, rb.headCommit, [
 		rb.staged,
@@ -454,7 +446,7 @@ async function captureRepoDeltaPatch(repoDir: string, rb: RepoBaseline, objectRe
 		unchanged.size === 0 ? currentUntrackedPatch : omitPatchFiles(currentUntrackedPatch, unchanged),
 	]);
 
-	return diffTreeOrEmpty(objectRepo, baselineTree, currentTree);
+	return objectRepo.diffTree(baselineTree, currentTree, true);
 }
 
 function patchTouchedFiles(patch: string): string[] {
@@ -914,7 +906,7 @@ async function patchTree(
 		// is the WIP state; diffing it back to the parent rewinds them.
 		const rewind =
 			wipOnly.size > 0
-				? filterPatchFiles(await diffTreeOrEmpty(vcs.requireGit(repoDir), withWip, parentSha), wipOnly)
+				? filterPatchFiles(await vcs.requireGit(repoDir).diffTree(withWip, parentSha, true), wipOnly)
 				: "";
 		return await writeSyntheticTree(repoDir, parentSha, [...wipPatches, patchText, rewind]);
 	} catch (wipErr) {
@@ -989,7 +981,7 @@ async function replayFilteredAgentCommits(opts: FilteredAgentReplayOptions): Pro
 	let previousFilteredTree = baselineSha;
 
 	for (const commitSha of agentCommits) {
-		const taskStatePatch = await diffTreeOrEmpty(isolationRepo, dirtyForkTree, `${commitSha}^{tree}`);
+		const taskStatePatch = await isolationRepo.diffTree(dirtyForkTree, `${commitSha}^{tree}`, true);
 		// The delta is captured against `HEAD + baseline WIP`, so synthesise the
 		// filtered tree through `patchTree` with that WIP context: hunks that
 		// touch WIP paths — including deletions of untracked WIP the agent never
@@ -1003,7 +995,7 @@ async function replayFilteredAgentCommits(opts: FilteredAgentReplayOptions): Pro
 			taskStatePatch,
 			opts.baseline.root,
 		);
-		const commitPatchText = await diffTreeOrEmpty(repo, previousFilteredTree, currentFilteredTree);
+		const commitPatchText = await repo.diffTree(previousFilteredTree, currentFilteredTree, true);
 		if (commitPatchText.trim()) {
 			const details = await isolationRepo.commitDetails(commitSha);
 			tip = await commitPatch(
@@ -1023,10 +1015,10 @@ async function replayFilteredAgentCommits(opts: FilteredAgentReplayOptions): Pro
 	const finalStatePatch =
 		forkSha === baselineSha
 			? opts.rootPatch
-			: await diffTreeOrEmpty(
-					isolationRepo,
+			: await isolationRepo.diffTree(
 					dirtyForkTree,
 					await writeSyntheticTree(opts.isolationDir, dirtyBaselineTree, [opts.rootPatch]),
+					true,
 				);
 	if (tip === baselineSha) {
 		// No filtered commit landed. Synthesising `HEAD + rootPatch` fails
@@ -1051,7 +1043,7 @@ async function replayFilteredAgentCommits(opts: FilteredAgentReplayOptions): Pro
 		finalStatePatch,
 		opts.baseline.root,
 	);
-	const leftoverPatch = await diffTreeOrEmpty(repo, previousFilteredTree, finalFilteredTree);
+	const leftoverPatch = await repo.diffTree(previousFilteredTree, finalFilteredTree, true);
 	if (!leftoverPatch.trim()) return tip;
 	const msg = (opts.commitMessage && (await opts.commitMessage(leftoverPatch))) || opts.fallbackMessage;
 	return commitPatch(opts.repoRoot, tip, opts.taskId, leftoverPatch, msg);
