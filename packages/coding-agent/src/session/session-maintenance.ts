@@ -1542,23 +1542,6 @@ export class SessionMaintenance {
 		return { spotlightAvailable: this.#isSpotlightAvailable() };
 	}
 
-	/** Persist and surface a display-only transcript marker for a completed idle compaction. */
-	async #appendIdleCompactionMarker(info: IdleCompactionMarkerInfo): Promise<void> {
-		const timestamp = Date.now();
-		const message = createCompactionMarker(info, new Date(timestamp).toISOString());
-		this.#host.sessionManager.appendCustomMessageEntry(
-			message.customType,
-			message.content,
-			true,
-			info,
-			"agent",
-			timestamp,
-			true,
-		);
-		this.#host.agent.appendMessage(message);
-		await this.#host.emitSessionEvent({ type: "message_start", message }, { detachExtensions: true });
-	}
-
 	/**
 	 * Contextually compact the active session branch against `query` using
 	 * Spotlight-ranked progressive trimming until estimated context fits under
@@ -3384,6 +3367,7 @@ export class SessionMaintenance {
 		fromExtension: boolean;
 		preserveData: Record<string, unknown> | undefined;
 		method: CompactionMethod | undefined;
+		idle?: CompactionEntry["idle"];
 		codexCompaction: CodexCompactionContext | undefined;
 		providerReplayThroughEntryId?: string;
 		advisorResetReason: string;
@@ -3403,6 +3387,7 @@ export class SessionMaintenance {
 				fromExtension: args.fromExtension,
 				preserveData: args.preserveData,
 				method: args.method,
+				idle: args.idle,
 				providerReplayThroughEntryId: args.providerReplayThroughEntryId,
 				tokensAfter:
 					isRecord(args.details) && args.details.kind === "experimental-context-rollover"
@@ -6034,6 +6019,7 @@ export class SessionMaintenance {
 				details: result.details,
 				preserveData: result.preserveData,
 				method: "snapcompact",
+				idle: staleEntry.idle,
 				tokensAfter,
 			},
 		);
@@ -6658,7 +6644,7 @@ export class SessionMaintenance {
 			followupQuery?: string;
 			/** Whether an idle pass came from the immediate timer or deferred cold resumption. */
 			idleTrigger?: IdleCompactionTrigger;
-			/** Earlier method in this pass that fell back to the current method (for the idle marker). */
+			/** First method tried in this pass, for the idle divider's fallback label. */
 			fallbackFromMethod?: CompactionMethod;
 		} = {},
 	): Promise<CompactionCheckResult> {
@@ -6770,12 +6756,21 @@ export class SessionMaintenance {
 
 		const effectiveSettings = resolveMethodSettings(compactionSettings, method);
 		const fallbackFromShake = options.fallbackFromShake === true;
+		const inlineShake = !armedSpec && (method === "shake" || method === "spotlight") ? method : undefined;
+		const tryNextMethod = () =>
+			this.runAutoCompaction(reason, willRetry, {
+				...options,
+				methodIndex: methodIndex + 1,
+				fallbackFromShake: fallbackFromShake || inlineShake !== undefined,
+				fallbackFromMethod: options.fallbackFromMethod ?? armedSpec?.method ?? method,
+			});
+
 		// Shake and Spotlight trim inline (no remote summary LLM). If they cannot
 		// recover enough context, resume from the next configured method instead of
 		// hardcoding a context-full summary.
-		if ((method === "shake" || method === "spotlight") && !armedSpec) {
+		if (inlineShake) {
 			const outcome = await this.#runAutoShake(
-				method,
+				inlineShake,
 				reason,
 				willRetry,
 				generation,
@@ -6789,12 +6784,7 @@ export class SessionMaintenance {
 				options.fallbackFromMethod,
 			);
 			if (outcome !== "fallback") return outcome;
-			return await this.runAutoCompaction(reason, willRetry, {
-				...options,
-				methodIndex: methodIndex + 1,
-				fallbackFromShake: true,
-				fallbackFromMethod: options.fallbackFromMethod ?? method,
-			});
+			return await tryNextMethod();
 		}
 
 		// Smolscan uses the @smol model to extract and mark key turns verbatim.
@@ -6813,11 +6803,7 @@ export class SessionMaintenance {
 				options.fallbackFromMethod,
 			);
 			if (outcome !== "fallback") return outcome;
-			return await this.runAutoCompaction(reason, willRetry, {
-				...options,
-				methodIndex: methodIndex + 1,
-				fallbackFromMethod: options.fallbackFromMethod ?? method,
-			});
+			return await tryNextMethod();
 		}
 
 		const emitAuto = this.#autoCompactionEmitter(armedSpec?.method ?? method, options.idleTrigger);
@@ -7159,10 +7145,7 @@ export class SessionMaintenance {
 						},
 						options.detachPostCommit === true,
 					);
-					return await this.runAutoCompaction(reason, willRetry, {
-						...options,
-						methodIndex: methodIndex + 1,
-					});
+					return await tryNextMethod();
 				}
 			}
 
@@ -7348,10 +7331,7 @@ export class SessionMaintenance {
 						},
 						options.detachPostCommit === true,
 					);
-					return await this.runAutoCompaction(reason, willRetry, {
-						...options,
-						methodIndex: methodIndex + 1,
-					});
+					return await tryNextMethod();
 				}
 			}
 
@@ -7660,10 +7640,7 @@ export class SessionMaintenance {
 					options.detachPostCommit === true,
 				);
 				if (laterUsable) {
-					return await this.runAutoCompaction(reason, willRetry, {
-						...options,
-						methodIndex: methodIndex + 1,
-					});
+					return await tryNextMethod();
 				}
 				return reason === "threshold" ? COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION : COMPACTION_CHECK_NONE;
 			}
@@ -7738,10 +7715,7 @@ export class SessionMaintenance {
 					},
 					options.detachPostCommit === true,
 				);
-				return await this.runAutoCompaction(reason, willRetry, {
-					...options,
-					methodIndex: methodIndex + 1,
-				});
+				return await tryNextMethod();
 			}
 			await emitAuto(
 				{
@@ -7823,25 +7797,14 @@ export class SessionMaintenance {
 			preserveData: args.preserveData,
 			codexCompaction: args.codexCompaction,
 			method: args.method,
+			idle:
+				reason === "idle"
+					? { trigger: args.idleTrigger ?? "idle-timer", fallbackFrom: args.fallbackFromMethod }
+					: undefined,
 			providerReplayThroughEntryId: args.providerReplayThroughEntryId,
 			advisorResetReason: "auto-compaction",
 			detachExtensionEmit: detachPostCommit,
 		});
-
-		if (reason === "idle" && savedCompactionEntry) {
-			const tokensBefore = Math.max(0, Math.round(args.tokensBefore));
-			const tokensAfter =
-				savedCompactionEntry.tokensAfter !== undefined
-					? Math.max(0, Math.round(savedCompactionEntry.tokensAfter))
-					: undefined;
-			await this.#appendIdleCompactionMarker({
-				method: args.method ?? "soft",
-				trigger: args.idleTrigger ?? "idle-timer",
-				tokensBefore,
-				...(tokensAfter !== undefined ? { tokensAfter, tokensFreed: Math.max(0, tokensBefore - tokensAfter) } : {}),
-				...(args.fallbackFromMethod ? { fallbackFrom: args.fallbackFromMethod } : {}),
-			});
-		}
 
 		const result: CompactionResult = {
 			summary: args.summary,
