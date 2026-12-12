@@ -13,7 +13,7 @@
 import type { Model } from "@oh-my-pi/pi-ai";
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
-import { AUTO_THINKING, parseConfiguredThinkingLevel } from "../thinking/levels";
+import { AUTO_THINKING, automaticThinkingLevel, parseConfiguredThinkingLevel } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { ModelRoleLookup } from "../modes/view-model/overlays/model-browser";
 import { errorMessage, isRecord } from "@oh-my-pi/pi-utils";
@@ -201,11 +201,14 @@ const SOURCE_LABELS: Record<SettingProvenance, string> = {
 	default: "default",
 };
 
-/** Status line after saving `name`, naming the higher layer whose same-name preset still wins, if any. */
-export function modelPresetSavedMessage(settings: Settings, name: string): string {
+/** Distinguish a routine save from one that won't take effect because a higher layer still wins. */
+export function modelPresetSaveOutcome(settings: Settings, name: string): { message: string; shadowed: boolean } {
 	const owner = modelPresetShadowOwner(settings, name);
-	if (owner === undefined) return `Saved model preset "${name}"`;
-	return `Saved model preset "${name}" to the global config, but the ${SOURCE_LABELS[owner]} still defines a preset of the same name, which takes precedence`;
+	if (owner === undefined) return { message: `Saved model preset "${name}"`, shadowed: false };
+	return {
+		message: `Saved model preset "${name}" to the global config, but the ${SOURCE_LABELS[owner]} still defines a preset of the same name, which takes precedence`,
+		shadowed: true,
+	};
 }
 
 /** Serialize default-role mutations with the model hub's assign/unassign paths. */
@@ -304,7 +307,9 @@ function resolvePresetDefault(
 		preset.defaultThinkingLevel ?? parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(options.settings));
 	if (!roleValue) {
 		const model = pickAutomaticDefault(session, candidates);
-		return model ? { model, thinkingLevel: fallbackLevel } : "no model with configured credentials is available";
+		return model
+			? { model, thinkingLevel: automaticThinkingLevel(model, fallbackLevel) }
+			: "no model with configured credentials is available";
 	}
 	const resolved = resolveModelRoleValue(roleValue, candidates, options);
 	if (!resolved.model) return `default model \`${roleValue}\` is not available`;
@@ -313,7 +318,9 @@ function resolvePresetDefault(
 	}
 	return {
 		model: resolved.model,
-		thinkingLevel: resolved.explicitThinkingLevel ? resolved.thinkingLevel : fallbackLevel,
+		thinkingLevel: resolved.explicitThinkingLevel
+			? resolved.thinkingLevel
+			: automaticThinkingLevel(resolved.model, fallbackLevel),
 	};
 }
 

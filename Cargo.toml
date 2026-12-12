@@ -17,6 +17,7 @@ members = [
    "crates/voice",
    "crates/web",
    "crates/xfs",
+   "crates/vendor/candle-metal-kernels",
    "crates/vendor/grep-searcher",
    "crates/vendor/jaq-core",
    "crates/vendor/jaq-json",
@@ -27,7 +28,7 @@ members = [
 resolver = "3"
 
 [workspace.package]
-version = "19.4.4"
+version = "19.5.1"
 edition = "2024"
 rust-version = "1.101"
 license = "MIT"
@@ -36,6 +37,8 @@ homepage = "https://omp.sh/"
 repository = "https://github.com/can1357/oh-my-pi"
 
 [patch.crates-io]
+# Backport Metal 4.1 shader support without upgrading the Candle stack.
+candle-metal-kernels = { path = "crates/vendor/candle-metal-kernels" }
 # grep-searcher 0.1.17 (latest release) searches either a blocking `io::Read`
 # or a whole slice; the vendored copy adds the chunk-fed `search_push` (see its
 # README.md).
@@ -440,7 +443,7 @@ html5ever = "0.40.1"
 # ──────────────────────────────────────────────────────────────────────────────
 aho-corasick = "1.1"
 prost = "0.14"
-xutf = "2.4"
+xutf = "2.4.1"
 zstd = "0.14"
 fancy-regex = "0.19"
 tiktoken-rs = "0.12"

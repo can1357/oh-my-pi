@@ -17,10 +17,9 @@ import * as memoryBackend from "@oh-my-pi/pi-coding-agent/memory-backend";
 import type { MemoryBackend } from "@oh-my-pi/pi-coding-agent/memory-backend/types";
 import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
 import { cfgMnemopiInjectionTokenLimit } from "@oh-my-pi/pi-coding-agent/mnemopi/settings";
+import { loadMnemopi, loadMnemopiCore } from "@oh-my-pi/pi-coding-agent/mnemopi/module";
 import {
 	getMnemopiSessionState,
-	loadMnemopi,
-	loadMnemopiCore,
 	MnemopiSessionState,
 	setMnemopiSessionState,
 } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
@@ -217,7 +216,7 @@ describe("queued user delivery policy", () => {
 		recall: (attempt: number) => Promise<string | undefined> | string | undefined,
 		policy = false,
 	) {
-		const dir = TempDir.createSync("@pi-queued-memory-");
+		const dir = TempDir.createSync("pi-queued-memory-");
 		tempDirs.push(dir);
 		const settings = Settings.isolated({
 			"compaction.enabled": false,

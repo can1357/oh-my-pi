@@ -20,6 +20,7 @@ import { CONPTY_CHUNK_BYTES } from "@oh-my-pi/pi-tui/driver/output/sink";
 import { parseTspApc } from "@oh-my-pi/pi-tui/native/apc";
 import { NativeBackend, RESYNC_INTERVAL_MS } from "@oh-my-pi/pi-tui/native/backend";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
+import { installNativeStylesheet } from "@oh-my-pi/pi-tui/native/stylesheets";
 import { BLOB_REPLY_MS, TspConnection } from "@oh-my-pi/pi-tui/native/connection";
 import type { TspEvent, TspOp } from "@oh-my-pi/pi-wire";
 import { FakeTern, type FakeTernOptions, ManualClock, type ModelDocument, sha256 } from "./fake-tern";
@@ -325,6 +326,25 @@ describe("native reconciler", () => {
 		expect(ids()).toEqual(["main/0/c", "main/0/b", "main/0/x", "main/0/d"]);
 	});
 
+	it("gives a retired main node's wire id to its replacement, unless main shows another document", async () => {
+		const value = signal("a");
+		const h = await mount(() => ({ main: () => <text text={value()} /> }));
+		// The same document: Tern keeps its place on the id.
+		expect(h.run(() => value.set("b"))).toEqual([["text", "main/0", "replace", "b"]]);
+		// Another document: Tern sees the old node go, as everything it held.
+		expect(
+			h.run(() => {
+				value.set("c");
+				h.backend.renew();
+			}),
+		).toEqual([
+			["add", "main/0~1", "main", null, { id: "main/0~1", k: "text", p: { text: "c" } }],
+			["del", "main/0"],
+		]);
+		// Only the frame it was asked for.
+		expect(h.run(() => value.set("d"))).toEqual([["text", "main/0~1", "replace", "d"]]);
+	});
+
 	it("appends a growing text, splices a rewritten tail and replaces a text rewritten from its start", async () => {
 		const text = signal("Hello");
 		const h = await mount(() => ({ main: <md stream={true}>{text}</md> }));
@@ -444,6 +464,24 @@ describe("native reconciler", () => {
 			{ k: "card", p: { title: "changed after settle" }, c: [{ k: "text", p: { text: "changed after settle" } }] },
 		]);
 		expect(h.doc().settled.has("main/0")).toBe(true);
+	});
+
+	it("keeps a finished card eligible for eviction when its last update replaces a nested child", async () => {
+		const done = signal(false);
+		let card!: UiNode;
+		const h = await mount(() => ({
+			main: (
+				<card key="call" ref={node => (card = node)}>
+					<col>{() => (done() ? <text>Result</text> : <button text="Cancel" />)}</col>
+				</card>
+			),
+		}));
+		const ops = h.run(() => {
+			done.set(true);
+			settle(card);
+		});
+		expect(h.doc().shape("main/call/0")).toEqual([{ k: "text", p: { text: "Result" } }]);
+		expect(ops.at(-1)).toEqual(["settle", "main/call"]);
 	});
 
 	it("refreshes only the settled block that changed, then lets it settle again", async () => {
@@ -1202,6 +1240,36 @@ describe("native blobs", () => {
 		expect(h.tern.sent("b")).toEqual([]);
 		h.clock.advance(1);
 		expect(h.tern.sent("b")).toHaveLength(1);
+	});
+});
+
+describe("native stylesheets", () => {
+	it("sends a registered sheet once ahead of the frame using it, again on change and on a reopened surface", async () => {
+		installNativeStylesheet("test-graph", ".g{color:red}");
+		const shown = signal(false);
+		const h = await mount(() => ({ main: () => (shown() ? <el tag="div" class="g" /> : null) }), {
+			features: ["blobs", "styles"],
+		});
+		const sheets = () =>
+			(h.tern.sent("s") as { sf: string; name: string; css: string }[]).filter(sheet => sheet.name === "test-graph");
+		expect(sheets()).toEqual([{ sf: "s:t", name: "test-graph", css: ".g{color:red}" }]);
+		h.run(() => shown.set(true));
+		expect(sheets()).toHaveLength(1);
+
+		installNativeStylesheet("test-graph", ".g{color:blue}");
+		h.run(() => shown.set(false));
+		expect(h.tern.received.map(m => m.verb).slice(-2)).toEqual(["s", "f"]);
+		expect(sheets().at(-1)).toEqual({ sf: "s:t", name: "test-graph", css: ".g{color:blue}" });
+
+		// A surface the terminal dropped opens fresh, without the sheets it had.
+		h.fire({ ev: "gone", ids: ["s:t"] });
+		expect(sheets()).toHaveLength(3);
+	});
+
+	it("sends no sheet to a terminal without the styles feature", async () => {
+		installNativeStylesheet("test-plain", ".p{}");
+		const h = await mount(() => ({ main: <text text="x" /> }), { features: ["blobs"] });
+		expect(h.tern.sent("s")).toEqual([]);
 	});
 });
 

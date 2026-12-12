@@ -5,7 +5,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 import { git } from "../helpers/ucodingagen14";
 
 describe("git reference directory fallback", () => {
-	const repo = TempDir.createSync("@omp-ref-fallback-");
+	const repo = TempDir.createSync("omp-ref-fallback-");
 	afterAll(() => repo.remove());
 
 	test("resolves a packed branch whose loose ref path is a directory (EISDIR) from packed-refs", async () => {

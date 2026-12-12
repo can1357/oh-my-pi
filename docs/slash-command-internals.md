@@ -155,6 +155,8 @@ Then `init()` calls `refreshSlashCommandState(...)`, reusing the session's start
 `refreshSlashCommandState(...)` also updates `session.setSlashCommands(...)` so prompt expansion uses the same discovered file command set.
 Extension-registered autocomplete factories wrap this base provider in registration order; malformed or throwing factories are skipped.
 
+While writing a prompt, type a space and a slash prefix such as `/ultrafas`. Enter runs the highlighted bare command. Tab completes its name without running it and opens any inline subcommand choices. You can also type `/advisor sta` directly: press Enter or Tab, or click `status`, to run `/advisor status`. Only the invocation disappears; the rest of the draft stays untouched. Free-form arguments and destructive subcommands are not offered. Skills still insert a `/skill:<name>` token for the eventual prompt.
+
 ### Refresh lifecycle
 
 Slash command state is refreshed:
@@ -488,7 +490,7 @@ The annotation pane syntax-highlights supported file types, selected code blocks
 
 Without an interactive UI, `code-review` delegates to `/review` instead of opening the annotation overlay; text-source annotation refuses to send a message.
 
-**Text sources.** Feedback is always pasted into the composer, never submitted. File and literal sources are embedded verbatim. The latest reply is referenced as "your last reply" and only the annotated lines are quoted. An older session prose message longer than 1,000 characters is condensed by one call to the current session model (its credentials, no fallback model); if that call fails or returns an unusable result, the full source is embedded with a warning.
+**Text sources.** Feedback is always pasted into the composer, never submitted. A local file is referenced, not embedded: each note becomes a `path:line — note` line (`path — note` for a general note). Literal sources are embedded verbatim. The latest reply is referenced as "your last reply" and only the annotated lines are quoted. An older session prose message longer than 1,000 characters is condensed by one call to the current session model (its credentials, no fallback model); if that call fails or returns an unusable result, the full source is embedded with a warning.
 
 **Extension API.** Extensions reach the same pipeline through `ctx.annotations.submit` (caller-supplied notes, no UI, any mode) and `ctx.annotations.open` (the overlay on a chosen source, TUI only); see `docs/extensions.md`. The command and the API share `buildTextReviewPrompt`, `buildCodeReviewFeedback`, and the throwing source readers in `annotate/direct-source.ts`, `annotate/text-source.ts`, and `review/index.ts` (`fetchPrReviewTarget`); the interactive wrappers only translate their errors into notifications. `submit` re-derives each note's quote or hunk row from the source. `text`/`diff` sources are frozen snapshots of the caller's input; `file`, `last`, `uncommitted`, and `pr` are re-read at call time, so a line number is matched against current content and only out-of-range lines fail on their own. Callers pin content with the optional `quote` (text) or `rawLine` (diff row with prefix) anchors; a mismatch rejects with an error naming the note instead of quoting the wrong line. `open` checks the supplied-patch review bound before mounting the overlay. A supplied diff is a `patch` target: it never opens the working-tree file from the overlay.
 

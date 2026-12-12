@@ -24,11 +24,11 @@ import {
 	type OpenAICompatibleModelRecord,
 	withOpenAICompatibleDiscoveryTimeout,
 } from "../discovery/openai-compatible";
-import { Effort, THINKING_EFFORTS } from "../effort";
+import { Effort, STANDARD_EFFORTS, type StandardEffort } from "../effort";
 import { FIREWORKS_FAST_SUFFIX, toFireworksPublicModelId } from "../fireworks-model-id";
 import { getBundledModelReferenceIndex } from "../identity/bundled";
 import { bareModelId } from "../identity/id";
-import { resolveModelReference } from "../identity/reference";
+import { costReference, resolveModelReference } from "../identity/reference";
 import type { ModelManagerOptions, ModelsDevFallback } from "../model-manager";
 import { type GeneratedProvider, getBundledModel, getBundledModels, getBundledProviders } from "../models";
 import { datedCost } from "../pricing";
@@ -221,7 +221,7 @@ async function fetchCatalogPayload(
 /** The wire values (any array) that name omp effort tiers, in canonical order; `undefined` when none do. */
 function knownEffortLadder(values: unknown): Effort[] | undefined {
 	if (!Array.isArray(values)) return undefined;
-	const ladder = THINKING_EFFORTS.filter(effort => values.includes(effort));
+	const ladder = STANDARD_EFFORTS.filter(effort => values.includes(effort));
 	return ladder.length > 0 ? ladder : undefined;
 }
 
@@ -1282,7 +1282,7 @@ function mapCoralbricksModel(
 			compat = { ...compat, reasoningDisableMode: "none-effort" };
 		}
 	}
-	const input: ("text" | "image")[] =
+	const input: ("text" | "image" | "audio")[] =
 		entry.supports_image_input === true
 			? ["text", "image"]
 			: entry.supports_image_input === false
@@ -1312,11 +1312,19 @@ function mapCoralbricksModel(
 	};
 }
 
-/** CoralBricks: `/v1/models` is key-protected; with a key, live rows are authoritative over the bundle. */
-export function coralbricksModelManagerOptions(config?: ProviderConfig): ModelManagerOptions<"openai-completions"> {
+/**
+ * CoralBricks: `/v1/models` is key-protected; with a key, live rows are
+ * authoritative over the bundle. The subscription plan shares the gateway and
+ * mapping, so it reuses this manager under its own provider id and cache
+ * namespace.
+ */
+export function coralbricksModelManagerOptions(
+	config?: ProviderConfig,
+	providerId: "coralbricks" | "coralbricks-subscription" = "coralbricks",
+): ModelManagerOptions<"openai-completions"> {
 	return createOpenAICompatibleModelManagerOptions({
 		api: "openai-completions",
-		providerId: "coralbricks",
+		providerId,
 		defaultBaseUrl: CORALBRICKS_BASE_URL,
 		config,
 		requireApiKey: true,
@@ -1870,15 +1878,16 @@ function buildClinePassSubscriptionModel(
 	const baseLimitsAreFallback =
 		base.contextWindow === CLINEPASS_FALLBACK_CONTEXT_WINDOW && base.maxTokens === CLINEPASS_FALLBACK_MAX_TOKENS;
 	if (upstream) {
+		const cost = costReference(id, upstream)?.cost ?? base.cost;
 		// Known to the bundle with real limits: overlay the list price only; otherwise enrich fully.
 		return references.has(id) && !baseLimitsAreFallback
-			? { ...base, cost: upstream.cost }
+			? { ...base, cost }
 			: {
 					...base,
 					name: references.has(id) ? base.name : upstream.name,
 					reasoning: upstream.reasoning,
 					input: upstream.input,
-					cost: upstream.cost,
+					cost,
 					contextWindow: upstream.contextWindow,
 					maxTokens: upstream.maxTokens,
 					...(upstream.reasoning ? {} : { thinking: undefined }),
@@ -3813,7 +3822,7 @@ function getLiteLLMMetadataValue(entry: LiteLLMRichModelEntry, key: string): unk
 function getLiteLLMEffortLevels(entry: LiteLLMRichModelEntry): LiteLLMEffortLevels | undefined {
 	const levels = getLiteLLMMetadataValue(entry, "reasoning_effort_levels");
 	if (!Array.isArray(levels) || levels.length === 0) return undefined;
-	return { efforts: THINKING_EFFORTS.filter(effort => levels.includes(effort)), acceptsNone: levels.includes("none") };
+	return { efforts: STANDARD_EFFORTS.filter(effort => levels.includes(effort)), acceptsNone: levels.includes("none") };
 }
 
 /**
@@ -4019,7 +4028,7 @@ function mapLiteLLMRichEntry<TApi extends Api>(
 			thinking: reference?.thinking,
 			cost:
 				reportedCost.input === undefined && reportedCost.output === undefined
-					? (reference?.cost ?? UNKNOWN_PROXY_COST)
+					? (costReference(id, reference)?.cost ?? UNKNOWN_PROXY_COST)
 					: { ...UNKNOWN_PROXY_COST, ...reportedCost },
 			...(supportsTools !== undefined ? { supportsTools } : {}),
 			compat: compat as ModelSpec<TApi>["compat"],
@@ -5185,7 +5194,7 @@ function resolveGoogleVertexApi(modelId: string, raw: ModelsDevModel): { api: Ap
 	return { api: "google-vertex", baseUrl: GOOGLE_VERTEX_BASE_URL };
 }
 
-const CLINEPASS_REASONING_BUDGET_RATIOS: Readonly<Record<Effort, number>> = {
+const CLINEPASS_REASONING_BUDGET_RATIOS: Readonly<Record<StandardEffort, number>> = {
 	[Effort.Minimal]: 0.1,
 	[Effort.Low]: 0.2,
 	[Effort.Medium]: 0.5,
@@ -5209,9 +5218,9 @@ function buildClinePassThinking(raw: ModelsDevModel, model: ModelSpec<Api>): Thi
 	const scale = Math.min(modelMaxTokens, maximum);
 	return {
 		mode: "budget",
-		efforts: THINKING_EFFORTS,
+		efforts: STANDARD_EFFORTS,
 		effortBudgets: Object.fromEntries(
-			THINKING_EFFORTS.map(effort => [
+			STANDARD_EFFORTS.map(effort => [
 				effort,
 				Math.min(Math.max(Math.floor(scale * CLINEPASS_REASONING_BUDGET_RATIOS[effort]), minimum), maximum),
 			]),
@@ -5533,7 +5542,7 @@ export function charmHyperModelManagerOptions(config?: ProviderConfig): ModelMan
 				? reasoning.effort_levels.map(level => (isRecord(level) ? level.value : undefined))
 				: [];
 			// `none` is the disable state, not a rung, so it never joins the ladder.
-			const efforts = THINKING_EFFORTS.filter(effort => wireEfforts.includes(effort));
+			const efforts = STANDARD_EFFORTS.filter(effort => wireEfforts.includes(effort));
 			const defaultLevel = efforts.find(effort => effort === reasoning.default_effort_level);
 			const thinking: ThinkingConfig | undefined =
 				efforts.length > 0
@@ -5719,7 +5728,7 @@ function modalThinkingConfig(entry: OpenAICompatibleModelRecord): ThinkingConfig
 	for (const option of entry.reasoning_options) {
 		if (!isRecord(option) || option.type !== "effort" || !Array.isArray(option.values)) continue;
 		const efforts = option.values.filter((value): value is Effort =>
-			THINKING_EFFORTS.some(effort => effort === value),
+			STANDARD_EFFORTS.some(effort => effort === value),
 		);
 		if (efforts.length === 0) continue;
 		const thinking: ThinkingConfig = { mode: "effort", efforts };

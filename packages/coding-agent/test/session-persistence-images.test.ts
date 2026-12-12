@@ -20,7 +20,7 @@ type Block = TextContent | ImageContent;
 
 const MISSING_NOTICE = "archived image frame unavailable here";
 const BUDGET = snapcompact.DEFAULT_FRAME_DATA_BYTES_BUDGET;
-const root = TempDir.createSync("@session-image-persistence-");
+const root = TempDir.createSync("session-image-persistence-");
 afterAll(() => root.removeSync());
 let storeCount = 0;
 const newStore = () => new BlobStore(path.join(root.path(), String(storeCount++)));

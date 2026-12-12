@@ -85,8 +85,8 @@ export interface ApiOptionsMap {
 	"openai-codex-responses": OpenAICodexResponsesOptions;
 	"azure-openai-responses": AzureOpenAIResponsesOptions;
 	"google-generative-ai": GoogleOptions;
-	"google-interactions": GoogleInteractionsOptions;
 	"google-vertex": GoogleVertexOptions;
+	"google-interactions": GoogleInteractionsOptions;
 	"kiro-api": KiroOptions;
 	"ollama-chat": OllamaChatOptions;
 	"cursor-agent": CursorOptions;
@@ -116,7 +116,7 @@ export interface TokenTaskBudget {
 
 export type MessageAttribution = "user" | "agent";
 
-export type NativeToolMarker = { type: "computer" };
+export type NativeToolMarker = { type: "computer" } | { type: "video_read"; execution: "client" };
 
 export type ToolChoice =
 	| "auto"
@@ -228,6 +228,12 @@ export function serviceTierFamily(model: ServiceTierModel): ServiceTierFamily | 
 /**
  * Reduce a per-family tier map to the single wire tier for `model` — the entry
  * for the model's family, or `undefined` when the model has no family.
+ *
+ * An `ultrafast` selection a model cannot send degrades to `priority` when that
+ * model realizes Fast (Codex models whose discovered tier list omits Ultrafast,
+ * GPT-6.3 Astra, a relay that advertises only Fast): a selection made on a
+ * supporting model keeps Fast when the session switches to one that lacks it,
+ * instead of leaving the turn untiered.
  */
 export function resolveModelServiceTier(
 	tiers: ServiceTierByFamily | null | undefined,
@@ -235,7 +241,10 @@ export function resolveModelServiceTier(
 ): ServiceTier | undefined {
 	if (!tiers) return undefined;
 	const family = serviceTierFamily(model);
-	return family ? tiers[family] : undefined;
+	if (!family) return undefined;
+	const tier = tiers[family];
+	if (tier !== "ultrafast" || shouldSendServiceTier(tier, model)) return tier;
+	return realizesPriorityServiceTier("priority", model) ? "priority" : tier;
 }
 
 /**
@@ -461,6 +470,26 @@ export interface ProviderSessionState {
 	releaseSession?(sessionId: string): void;
 }
 
+/**
+ * A request attempt a provider retried on its own: the failure that ended it and
+ * the wait before the next. Reported through {@link StreamOptions.onProviderRetry}
+ * and kept on the reply as {@link AssistantMessage.providerRetries}.
+ */
+export interface ProviderRetry {
+	/** Epoch ms the wait began. */
+	at: number;
+	/** 1-based number of the attempt that failed. */
+	attempt: number;
+	/** Attempts the provider makes before surfacing the failure; undefined when it does not bound them. */
+	maxAttempts?: number;
+	/** HTTP status of the failed attempt, when it got a response. */
+	status?: number;
+	/** First line of the failure (at most 200 characters), when it has one. */
+	reason?: string;
+	/** Wait before the next attempt (ms). */
+	delayMs: number;
+}
+
 export interface ProviderResponseMetadata {
 	status: number;
 	headers: Record<string, string>;
@@ -469,9 +498,13 @@ export interface ProviderResponseMetadata {
 }
 
 export interface RawSseEvent {
+	/** ID of the HTTP response that carried this frame, when the transport exposes it. */
+	requestId?: string;
 	event: string | null;
 	data: string;
 	raw: string[];
+	/** Set on a comment frame (an SSE keep-alive such as `: keep-alive`): its text; `event` is null, `data` empty. */
+	comment?: string;
 }
 
 /** Lifecycle fields shared by every Codex compaction implementation. */
@@ -582,6 +615,12 @@ export interface StreamOptions {
 	 * request. Anthropic Messages only; other providers ignore it.
 	 */
 	omitDemotedReasoning?: boolean;
+	/**
+	 * Save each refused request, with the reply streamed before the refusal, to
+	 * the rejected-request dumps (`~/.omp/logs/http-400-requests/`). Also attach
+	 * the payload-free refusalTimeline to that reply. Anthropic Messages only.
+	 */
+	dumpRefusals?: boolean;
 	/**
 	 * Anthropic on-demand compaction (`compact-2026-09-04` beta). Sends a
 	 * top-level `compaction: { type: "summarize", instructions? }` request; the
@@ -706,6 +745,13 @@ export interface StreamOptions {
 	 */
 	parentSessionId?: string;
 	/**
+	 * Plan OpenAI `configuration_update` effort against a copy of this
+	 * session's controls: the request replays the conversation's recorded
+	 * updates, so it shares the turn's cached prefix, and its own effort never
+	 * reaches the session. Provider-native compaction re-issuing a turn sets it.
+	 */
+	forkEffortControls?: boolean;
+	/**
 	 * Run at the model's lowest effort where the transport carries the change as
 	 * a per-message control that keeps the cached prefix (Anthropic per-message
 	 * effort, OpenAI `configuration_update`). Elsewhere the requested effort
@@ -791,6 +837,20 @@ export interface StreamOptions {
 	 */
 	streamIdleTimeoutMs?: number;
 	/**
+	 * Optional observer of retries a provider makes on its own: called as it starts
+	 * waiting to resend a request whose attempt failed (overload, rate limit,
+	 * transport error). Covers provider retry loops and `fetchWithRetry`'s HTTP
+	 * retries. Diagnostic only: providers ignore observer failures.
+	 */
+	onProviderRetry?: (retry: ProviderRetry, model?: Model<Api>) => void;
+	/**
+	 * Aborting this signal ends the request the way the stream idle watchdog does:
+	 * the stream fails with a retryable `StreamTimeoutError` (the "stalled" error),
+	 * not a caller abort, so a host's automatic retry resends it. Honored by every
+	 * built-in provider (the shared stream forwarder in `register-builtins`).
+	 */
+	stallSignal?: AbortSignal;
+	/**
 	 * Optional cap on Codex SSE pre-response attempts, including the initial
 	 * request. WebSocket retries and outer agent retries have separate budgets.
 	 * Finite values below `1` and non-finite values are clamped to one request;
@@ -861,7 +921,7 @@ export interface StreamOptions {
 	 * and that usage. Ends in an `error` event, sending nothing, when the
 	 * request has budget thinking, a forced `tool_choice`, or structured
 	 * output, which the endpoint rejects. Other providers ignore the flag and generate normally,
-	 * so callers gate it on `isPromptCachePrewarmSupported`.
+	 * so callers gate it on `promptCacheRefresh` returning "prewarm".
 	 */
 	prewarm?: boolean;
 }
@@ -888,6 +948,9 @@ export interface LiveSteerClaim {
 	/** Not delivered: the caller sends the input with its next request. */
 	reject(): void;
 }
+
+/** Reasoning summary detail level (Responses/Converse `reasoning.summary`); provider options use `null` to suppress it. */
+export type ReasoningSummary = "auto" | "concise" | "detailed";
 
 // Unified options with reasoning passed to streamSimple() and completeSimple()
 export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
@@ -917,6 +980,8 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	 * Useful when the UI hides thinking blocks anyway and the summary is wasted bandwidth.
 	 */
 	hideThinkingSummary?: boolean;
+	/** Request a visible reasoning summary at this level, with or without an effort; `hideThinkingSummary` wins. */
+	reasoningSummary?: ReasoningSummary;
 	/**
 	 * Show the progress updates a model writes between tool calls instead of
 	 * reasoning summaries, where it writes them (Anthropic `thinking.display:
@@ -1125,6 +1190,48 @@ export interface ImageContent {
 	url?: string;
 }
 
+/** Audio input block carried in user or tool-result messages for native audio models. */
+export interface AudioContent {
+	type: "audio";
+	/** Base64-encoded audio bytes. */
+	data: string;
+	/** Audio media type (e.g. `audio/mpeg`, `audio/wav`, `audio/mp4`, `audio/ogg`, `audio/webm`, `audio/pcm`). */
+	mimeType: string;
+	/** Optional audio format descriptor (required for headerless `audio/pcm`). */
+	format?: {
+		type: string;
+		sampleRate?: number;
+	};
+	/** Probed duration in seconds, when available. */
+	durationSeconds?: number;
+	/** Local path or `local://` session URL where the source file is kept. */
+	sourcePath?: string;
+}
+
+/** Client-backed video attachment for native `video_read` models, with an optional contact-sheet fallback preview. */
+export interface VideoReferenceContent {
+	type: "video";
+	/** Client video identifier (1..64 UTF-8 bytes) referenced by `input_video_reference` and `video_read` calls. */
+	videoId: string;
+	/** Local path or `local://` session URL where the video file is kept. */
+	sourcePath: string;
+	/** Container MIME type (e.g. `video/mp4`). */
+	mimeType: string;
+	/** Contact-sheet preview image used for UI display and fallback on models without native `video_read`. */
+	preview?: ImageContent;
+	/** Optional probed stream metadata. */
+	metadata?: {
+		durationSeconds?: number;
+		width?: number;
+		height?: number;
+		sourceFps?: number;
+		hasAudio?: boolean;
+	};
+}
+
+/** Content blocks permitted inside user, developer, and tool-result messages. */
+export type UserContentBlock = TextContent | ImageContent | AudioContent | VideoReferenceContent;
+
 export type ComputerAction =
 	| {
 			type: "click";
@@ -1155,7 +1262,49 @@ export interface ComputerToolCallMetadata {
 	pendingSafetyChecks: ComputerSafetyCheck[];
 }
 
-export type ToolCallProviderMetadata = ComputerToolCallMetadata;
+export interface VideoMetadataToolCallMetadata {
+	type: "video_metadata";
+	providerItemId: string;
+	execution: "client" | "server";
+	videoId?: string;
+	fileId?: string;
+}
+
+export interface VideoReadFrameCrop {
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+}
+
+export interface VideoReadFrameSize {
+	width: number;
+	height: number;
+}
+
+export interface VideoReadFrameOptions {
+	fps: number;
+	crop?: VideoReadFrameCrop | null;
+	size?: VideoReadFrameSize | null;
+}
+
+export interface VideoReadToolCallMetadata {
+	type: "video_read";
+	providerItemId: string;
+	execution: "client" | "server";
+	videoId?: string;
+	fileId?: string;
+	startSeconds: number;
+	endSeconds: number;
+	modalities: ("frames" | "audio")[];
+	frames?: VideoReadFrameOptions | null;
+	compression?: number | null;
+}
+
+export type ToolCallProviderMetadata =
+	| ComputerToolCallMetadata
+	| VideoMetadataToolCallMetadata
+	| VideoReadToolCallMetadata;
 
 export type ComputerScreenshotRef =
 	| { type: "computer_screenshot"; image_url: string; file_id?: never }
@@ -1167,7 +1316,45 @@ export interface ComputerToolResultMetadata {
 	acknowledgedSafetyChecks: ComputerSafetyCheck[];
 }
 
-export type ToolResultProviderMetadata = ComputerToolResultMetadata;
+export interface VideoMetadataWireOutput {
+	duration_seconds: number;
+	width: number;
+	height: number;
+	source_fps?: number | null;
+	has_audio: boolean;
+}
+
+export interface VideoMetadataToolResultMetadata {
+	type: "video_metadata";
+	execution: "client" | "server";
+	output: VideoMetadataWireOutput | string;
+}
+
+export interface VideoReadFrameWireOutput {
+	timestamp_seconds: number;
+	image_url: string;
+}
+
+export interface VideoReadAudioWireOutput {
+	start_seconds: number;
+	audio_url: string;
+}
+
+export interface VideoReadMediaWireOutput {
+	frames?: VideoReadFrameWireOutput[] | null;
+	audio?: VideoReadAudioWireOutput | null;
+}
+
+export interface VideoReadToolResultMetadata {
+	type: "video_read";
+	execution: "client" | "server";
+	output: VideoReadMediaWireOutput | string;
+}
+
+export type ToolResultProviderMetadata =
+	| ComputerToolResultMetadata
+	| VideoMetadataToolResultMetadata
+	| VideoReadToolResultMetadata;
 
 export interface ToolCall {
 	type: "toolCall";
@@ -1375,7 +1562,7 @@ export interface ProviderInputTransformation {
 
 export interface UserMessage {
 	role: "user";
-	content: string | (TextContent | ImageContent)[];
+	content: string | UserContentBlock[];
 	/** Structured prompt; projected to provider content only at the request boundary. */
 	richText?: readonly RichTextPart[];
 	/** Original sender and body of a parent-agent IRC steer, for transcript presentation only. */
@@ -1399,7 +1586,7 @@ export interface UserMessage {
 
 export interface DeveloperMessage {
 	role: "developer";
-	content: string | (TextContent | ImageContent)[];
+	content: string | UserContentBlock[];
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
 	/** True if the message was injected by the system (e.g., auto-continue) and initiates a fresh run rather than continuing the current one. */
@@ -1459,6 +1646,41 @@ export interface ContextSnapshot {
 	lastMessageTimestamp?: number;
 }
 
+/** A received Anthropic frame or SDK event. Only structural metadata is retained. */
+export interface RefusalStreamEvent {
+	/** Monotonic milliseconds from the request start specified by the timeline's clock. */
+	elapsedMs: number;
+	event: string;
+	index?: number;
+	blockType?: string;
+	deltaType?: string;
+	/** UTF-16 code units in the observed primary block-start or delta string; zero is meaningful. */
+	chars?: number;
+	toolName?: string;
+	toolId?: string;
+	messageId?: string;
+	stopReason?: string;
+	category?: string;
+	inputTokens?: number;
+	cacheReadTokens?: number;
+	cacheWriteTokens?: number;
+	outputTokens?: number;
+	reasoningTokens?: number;
+	replayed?: boolean;
+	incomplete?: boolean;
+}
+
+/** Payload-free arrival log of the physical response that refused an opt-in Anthropic request. */
+export interface RefusalTimeline {
+	/** SSE decoder dispatch versus an already-decoded transport iterator (not reconstructed SSE). */
+	readonly source: "sse" | "sdk";
+	/** Dispatch of the returned response's fetch, or messages.create for an opaque transport. */
+	readonly clock: "fetch" | "client";
+	/** Epoch milliseconds at this response's clock origin (performance.timeOrigin + monotonic start). */
+	readonly startedAt: number;
+	readonly events: readonly RefusalStreamEvent[];
+}
+
 export interface AssistantMessage {
 	role: "assistant";
 	content: (
@@ -1480,6 +1702,8 @@ export interface AssistantMessage {
 	responseId?: string; // Provider-specific response/message identifier when the upstream API exposes one
 	/** Provider request id (Anthropic's `request-id` response header); provider support asks for it when a request is refused or fails. */
 	requestId?: string;
+	/** Payload-free stream observations of this refused response; present only with dumpRefusals. */
+	refusalTimeline?: RefusalTimeline;
 	/**
 	 * Name of the upstream provider an aggregator routed this request to, as
 	 * reported in the response (e.g. OpenRouter's top-level `provider` field:
@@ -1537,6 +1761,11 @@ export interface AssistantMessage {
 	 */
 	errorFromAgentLoop?: boolean;
 	/**
+	 * True when the run threw this error and nothing marks it as a provider failure (no HTTP status,
+	 * no error kind): a bug, hook, or gate in the harness, not a failed request. The agent logs its stack.
+	 */
+	errorInternal?: boolean;
+	/**
 	 * Stable identifiers for request features the provider silently dropped
 	 * during this turn (e.g. `"priority"`). Set when a server-side rejection
 	 * triggered an in-provider fallback retry that succeeded without the
@@ -1562,19 +1791,41 @@ export interface AssistantMessage {
 	ttft?: number; // Time to first token in milliseconds
 	/** Local wall-clock time the response finished streaming (ms since epoch); stamped by the session at message_end so prompt→yield timing never depends on provider-reported duration. */
 	completedAt?: number;
+	/** Retries the provider made on its own before this response, oldest first; stamped by the session at message_end. */
+	providerRetries?: ProviderRetry[];
+	/**
+	 * Longest silence of the stream (ms): the widest gap between data frames after the
+	 * first, or from the last one (the response headers, when no frame came) to the end.
+	 * Stamped by the session at message_end, only when it reached the session's notice threshold.
+	 */
+	longestSilenceMs?: number;
 }
 
 export interface ToolResultMessage<TDetails = unknown> {
 	role: "toolResult";
 	toolCallId: string;
 	toolName: string;
-	content: (TextContent | ImageContent)[]; // Supports text and images
+	content: UserContentBlock[];
 	details?: TDetails;
 	isError: boolean;
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
 	/** Timestamp when output was pruned (ms since epoch). Undefined if unpruned. */
 	prunedAt?: number;
+	/**
+	 * Timestamp when this tool result and its paired toolCall block were collapsed
+	 * out of LLM context together (ms since epoch). Persisted for transcript display,
+	 * omitted from provider requests and token counts.
+	 */
+	collapsedAt?: number;
+	/**
+	 * Set when this result is the stub left behind by collapsing a paired
+	 * `toolCall` exchange: the call keeps an empty argument object and this
+	 * result carries a one-line note. Unlike `collapsedAt`, a stub still reaches
+	 * the provider — dropping it would orphan the kept `toolCall` — so it is
+	 * excluded from collapse planning without being hidden from the request.
+	 */
+	collapsedStub?: boolean;
 	/** Provider-native metadata required to faithfully replay this result. */
 	providerMetadata?: ToolResultProviderMetadata;
 	/**

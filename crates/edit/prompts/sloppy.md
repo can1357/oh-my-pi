@@ -1,28 +1,21 @@
-One `input` string = one complete patch. Start `*** Edit File: path`; repeat operations under it. Use current text from a read or the user's quote. Read only for missing context.
+Start with `@@:open path`. Put one or more operations under it; repeat the file header to edit another file in the same call. Use text from a read or the user's quote. Every hunk matches the original file, not the result of earlier hunks. Keep hunks disjoint; combine overlapping changes in one hunk or send separate calls.
 
-**Whole function, conditional, class or multiline call:** put the action and the start of its opening line in ONE header. The tool locates the closing line. NEVER quote the old body, even when rewriting or dedenting every line.
-
-```text
-*** Edit File: queue.ts
-*** Replace Block: if (useLegacyQueue) {
-if (useLegacyQueue) {
-  drain(queue);
-}
-*** Delete Block: function obsolete(
-*** Cut Block: async function flushPending(
-*** Paste Before Block: export function shutdown(
-```
-
-`Replace Block:` uses the header only to locate the old block. Give the complete final code below it, including the opening line if it stays. `Delete Block:` has no body. To remove one of two adjacent identical copies, name the duplicated opener. Otherwise the opening-line prefix must be unique. Cut takes whole lines; paste once in the same file. To land beside one line instead of a block use `*** Find` plus `*** Paste Before`/`*** Paste After`.
-
-**Small changes:** `*** Find` is the old side, not a search call. Append the action AND its body to the SAME string before sending. Use the shortest unique fragment. Editing a one-line doc comment? Quote its actual delimiters, not a ` * ` continuation. `*** Find all` renames every whole-word match of a bare identifier:
+`@@:find` takes literal old lines, then `@@:rep` takes literal new lines. Keep indentation; include distinctive surrounding lines on both sides when needed. `@@:rep` edits one unambiguous match; `@@:repn` edits every match, matching whole words for a bare identifier. A replacement header with no body rows deletes; a blank body row replaces with a blank line.
 
 ```text
-*** Edit File: jobs.ts
-*** Find all
+@@:open queue.ts
+@@:find
+function drain() {
+  flush(1);
+@@:rep
+function drain() {
+  flush(2);
+@@:find
 retrunValue
-*** Replace
+@@:repn
 returnValue
 ```
 
-For arbitrary ranges or unsupported syntax, Find the first line, a literal `…` line, then the last line. Add a distinctive neighbour if ambiguous, not the middle of the block. `*** Replace` writes the new span (header alone deletes); `…` in a text Replace reuses its Find capture. `*** Insert Before` / `*** Insert After` keeps the anchor; supply only new lines. `*** Cut` followed by a destination Find/Paste moves a text range. Indentation is literal.
+A literal `…` row on the old side captures omitted text; put `…` on the new side to reuse it. For insertion beside a unique anchor, follow its `@@:find` body with `@@:before` or `@@:after` and raw new lines.
+
+Headers start at column zero. For a literal source row equal to a header (including `@@:open path`), prefix it with `\` in the Find or action body. If that row already has leading backslashes, add one more. Other source rows are unchanged.

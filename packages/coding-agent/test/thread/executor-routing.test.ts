@@ -24,6 +24,7 @@ import type { AuthStorage } from "../../src/session/auth-storage";
 import { CostGate } from "../../src/session/cost-gate";
 import { convertToLlm } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
+import { FileSessionStorage } from "../../src/session/session-storage";
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "../../src/task/executor";
 import { createPersistedSubagentReviverFactory } from "../../src/task/persisted-revive";
 import { type AgentDefinition, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../../src/task/types";
@@ -165,7 +166,7 @@ class FakeModelServer {
 		if (runTurn && last?.role === "tool") {
 			reply = { text: `tool said: ${messageText(last.content)}` };
 		} else if (runTurn && userText.includes(BG_JOB_TASK)) {
-			reply = { tool: "bash", args: { command: "echo bg-done", async: true } };
+			reply = { tool: "bash", args: { command: "echo bg-done", timeout: 1 } };
 		} else if (runTurn && userText.includes(HANG_TASK)) {
 			const held = Promise.withResolvers<void>();
 			this.#hangs.push(held.resolve);
@@ -241,7 +242,6 @@ beforeEach(async () => {
 		"todo.enabled": false,
 		"todo.reminders": false,
 		"advisor.enabled": false,
-		"async.enabled": true,
 		modelRoles: { default: MODEL },
 	});
 	jobs = new AsyncJobManager({ maxRunningJobs: 4 });
@@ -340,7 +340,9 @@ describe("subagent runs routed into pooled workers", () => {
 		expect(failures).toEqual([]);
 		// The warm-up session registered only in its private registry.
 		expect(AgentRegistry.global().list()).toEqual([]);
-		const result = await runSubprocess(runOptions("AfterWarmUp", "ping"));
+		const result = await runSubprocess(
+			runOptions("AfterWarmUp", "ping", { sessionStorage: new FileSessionStorage() }),
+		);
 		expect(result.error).toBeUndefined();
 		expect(result.exitCode).toBe(0);
 		expect(mirrorOf(AgentRegistry.global().get("AfterWarmUp")?.session).home).toBe(worker.threadId);
@@ -387,9 +389,12 @@ describe("subagent runs routed into pooled workers", () => {
 		]);
 		// The requests' cost landed on main's gate.
 		expect(costGate.spent).toBeGreaterThan(0);
-		// The async bash job the child started ran as a row of main's manager.
+		// The async bash job the child started ran as a row of main's manager and settled there.
+		// Promoting it at once takes the 1s floor timeout, which is also its whole deadline, so a
+		// slow host may end it by deadline: either terminal status proves the routing.
 		const bash = jobs.getAllJobs().filter(job => job.type === "bash");
-		expect(bash.map(job => job.status)).toEqual(["completed"]);
+		expect(bash).toHaveLength(1);
+		expect(["completed", "failed"]).toContain(bash[0]!.status);
 	});
 
 	it("holds a worker-homed child's pending wake while its run streams and aborts the run with main's signal", async () => {

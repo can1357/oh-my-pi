@@ -100,7 +100,7 @@ export function renderFolds(
 			spans.push([first + i, first + i]);
 			i++;
 		}
-		const pad = indent ? indentOfFirst(content.slice(f.from, f.to + 1)) : "";
+		const pad = indent ? indentOfFirst(content, f.from, f.to + 1) : "";
 		lines.push(`${pad}… [lines ${first + f.from}-${first + f.to}]`);
 		spans.push([first + f.from, first + f.to]);
 		i = f.to + 1;

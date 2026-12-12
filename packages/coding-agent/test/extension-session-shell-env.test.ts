@@ -39,7 +39,7 @@ describe("session lifecycle environment reaches bash commands", () => {
 	afterAll(() => authStorage.close());
 
 	beforeEach(async () => {
-		tempDir = TempDir.createSync("@pi-session-env-");
+		tempDir = TempDir.createSync("pi-session-env-");
 		resetSettingsForTest();
 		await Settings.init({ inMemory: true, cwd: tempDir.path() });
 	});

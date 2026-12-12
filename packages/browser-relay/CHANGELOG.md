@@ -2,6 +2,28 @@
 
 ## [Unreleased]
 
+### Added
+
+- Use `/fast` and `/ultrafast` in panel-owned chats to toggle speed, or add `on` or `off` to set it explicitly.
+
+## [19.4.9] - 2026-12-08
+
+### Fixed
+
+- Fixed an “Another debugger is already attached” error when opening or controlling a Chrome tab while another omp session is using the same browser. Sessions can now share the tab.
+
+## [19.4.8] - 2026-12-07
+
+### Changed
+
+- The side panel’s `.` and `c` shortcuts for continuing now respect omp’s `input.continueShortcuts` setting ([#22034](https://github.com/can1357/oh-my-pi/issues/22034)).
+
+## [19.4.5] - 2026-12-05
+
+### Fixed
+
+- Fixed a relay tab keeping a password manager's frame visible when its page finished loading after omp emptied it
+
 ## [19.4.2] - 2026-12-03
 
 ### Added

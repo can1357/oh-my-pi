@@ -356,6 +356,12 @@ describe("openai-responses cache affinity", () => {
 		expect(options).toEqual(snapshot);
 	});
 
+	it("routes OpenRouter side requests by the parent session_id", async () => {
+		const { body } = await capture({ sessionId: "main:side:1", parentSessionId: "main" }, { model: openRouterModel });
+
+		expect(body.session_id).toBe("main");
+	});
+
 	it("sets OpenRouter Responses session_id in the body instead of routing headers", async () => {
 		const { headers, body } = await capture(
 			{ sessionId: "workflow-123", promptCacheKey: "cache-key-123" },

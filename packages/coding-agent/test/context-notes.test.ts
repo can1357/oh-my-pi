@@ -61,7 +61,7 @@ describe("experimental context notes", () => {
 	}
 
 	it("accepts an omitted text on the model wire and reads saved notes without modifying the journal", async () => {
-		using tempDir = TempDir.createSync("@omp-context-notes-read-");
+		using tempDir = TempDir.createSync("omp-context-notes-read-");
 		const sessionDir = path.join(tempDir.path(), "sessions");
 		const { manager, tool } = fixture(SessionManager.create(tempDir.path(), sessionDir));
 		try {

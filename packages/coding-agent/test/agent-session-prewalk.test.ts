@@ -53,7 +53,7 @@ describe("AgentSession prewalk", () => {
 	let session: AgentSession | undefined;
 
 	beforeAll(() => {
-		tempDir = TempDir.createSync("@pi-prewalk-");
+		tempDir = TempDir.createSync("pi-prewalk-");
 		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		modelRegistry = new ModelRegistry(authStorage, path.join(tempDir.path(), "models.yml"));
@@ -230,18 +230,21 @@ describe("AgentSession prewalk", () => {
 	/** Runs built-in slash commands against `created`; every command must be handled. */
 	function slash(created: { session: AgentSession; settings: Settings }) {
 		const showStatus = vi.fn();
+		const showWarning = vi.fn();
 		const ctx = {
 			session: created.session,
 			sessionManager: created.session.sessionManager,
 			settings: created.settings,
 			collabGuest: false,
 			showStatus,
+			showWarning,
 			composer: { clearDraft: vi.fn() },
 			refreshSlashCommandState: vi.fn(),
 		} as unknown as InteractiveModeContext;
 		const runtime = { ctx } satisfies TuiSlashCommandRuntime;
 		return {
 			showStatus,
+			showWarning,
 			run: async (command: string) => expect(await executeBuiltinSlashCommand(command, runtime)).toBe(true),
 		};
 	}
@@ -1011,6 +1014,7 @@ describe("AgentSession prewalk", () => {
 		const {
 			session: active,
 			showStatus,
+			showWarning,
 			run: command,
 		} = createSelectorFixture(primary, {
 			default: primary,
@@ -1035,11 +1039,11 @@ describe("AgentSession prewalk", () => {
 		expect(showStatus).toHaveBeenLastCalledWith(expect.stringContaining("Prewalk restarted"));
 
 		// Extra arguments are rejected without touching the session.
-		const calls = showStatus.mock.calls.length;
+		const calls = showWarning.mock.calls.length;
 		await command(`/prewalk restart ${from} ${into} extra`);
 		expect(active.getPrewalkState()?.target.id).toBe(target.id);
-		expect(showStatus.mock.calls.length).toBe(calls + 1);
-		expect(showStatus).toHaveBeenLastCalledWith(expect.stringContaining("Usage: /prewalk"));
+		expect(showWarning.mock.calls.length).toBe(calls + 1);
+		expect(showWarning).toHaveBeenLastCalledWith(expect.stringContaining("Usage: /prewalk"));
 	});
 
 	it("/prewalk accepts ^ model references for into and from", async () => {
@@ -1138,6 +1142,80 @@ describe("AgentSession prewalk", () => {
 			const text = created.contexts.flatMap(messages => messages.map(messageText)).join("\n---\n");
 			expect(text.includes("write complete plan")).toBe(plan);
 			expect(text.includes("You MUST call") && text.includes("first in this turn")).toBe(!plan);
+		});
+	});
+
+	describe("prewalk-continue loop cap", () => {
+		it("fires prewalk-continue at most once when read-only/bash turns alternate with text replies", async () => {
+			const created = createSession(
+				[
+					toolCall("b-1", "bash"),
+					say("summary 1"),
+					toolCall("b-2", "bash"),
+					say("summary 2"),
+					// Should never be reached once the single continue nudge has been spent.
+					toolCall("b-3", "bash"),
+					say("summary 3"),
+				],
+				{ tools: [bashTool, todoTool, writeTool] },
+			);
+
+			await created.session.prompt("check deployment status");
+
+			expect(created.requested).toEqual(seq(created, "PPPP"));
+			const continueCount = created.nudges.at(-1)?.filter(n => n === "prewalk-continue").length ?? 0;
+			expect(continueCount).toBe(1);
+			expect(created.session.model?.id).toBe(created.primary.id);
+		});
+
+		it("caps prewalk-continue even when todo calls keep alternating with text replies", async () => {
+			const created = createSession(
+				[
+					toolCall("t-1", "todo"),
+					say("summary 1"),
+					toolCall("t-2", "todo"),
+					say("summary 2"),
+					toolCall("t-3", "todo"),
+					say("summary 3"),
+					// Should never be reached once the cap (2) is exhausted.
+					toolCall("t-4", "todo"),
+					say("summary 4"),
+				],
+				{ tools: [todoTool, writeTool] },
+			);
+
+			await created.session.prompt("inspect todo list");
+
+			expect(created.requested).toEqual(seq(created, "PPPPPP"));
+			const continueCount = created.nudges.at(-1)?.filter(n => n === "prewalk-continue").length ?? 0;
+			expect(continueCount).toBe(2);
+		});
+
+		it("resets the continue nudge cap on a new top-level user task so a later edit task still hands off", async () => {
+			const created = createSession(
+				[
+					// Task 1: read-only, spends its single prewalk-continue nudge and stops.
+					toolCall("ro-1", "bash"),
+					say("ro summary 1"),
+					toolCall("ro-2", "bash"),
+					say("ro summary 2"),
+					// Task 2: planning pause gets a fresh continue nudge, then writes and hands off.
+					toolCall("ed-1", "todo"),
+					say("plan ready"),
+					toolCall("ed-2", "write"),
+					say("edit done"),
+				],
+				{ tools: [bashTool, todoTool, writeTool] },
+			);
+
+			await created.session.prompt("inspect first");
+			const boundary = created.requested.length;
+			expect(boundary).toBe(4);
+			expect(created.session.model?.id).toBe(created.primary.id);
+
+			await created.session.prompt("now edit the file");
+			expect(created.requested.slice(boundary)).toEqual(seq(created, "PPPT"));
+			expect(created.session.model?.id).toBe(created.target.id);
 		});
 	});
 });

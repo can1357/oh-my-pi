@@ -719,7 +719,8 @@ describe("ModelHub", () => {
 		// no reasoning surface (STT: first chip dictation) completes without a strip (#13111).
 		test.each([
 			[GPT_55, ["inherit", "xhigh"], ["max"]],
-			[GPT_56, ["xhigh", "max"], []],
+			[GPT_56, ["xhigh", "max"], ["persistent"]],
+			[bundled("openai-codex", "gpt-6.3-astra"), ["max", "persistent"], ["ultra"]],
 			[bundled("xai", "grok-code-fast-1"), ["inherit", "off", "auto"], ["high"]],
 			[STT, [], ["inherit", "auto"]],
 		])("thinking strip for %#  follows the model's ladder", (model, shown, hidden) => {
@@ -820,7 +821,7 @@ describe("ModelHub", () => {
 		});
 
 		test("overlay tombstones do not hide stored scoped default assignments", async () => {
-			await using root = await TempDir.create("@omp-model-hub-");
+			await using root = await TempDir.create("omp-model-hub-");
 			const roles = "modelRoles:\n  default: test/claude-haiku-4.5\n  smol: test/claude-haiku-4.5\n";
 			await Bun.write(root.join("agent", "config.yml"), `modelRoleStorage: project\n${roles}`);
 			await Bun.write(root.join("project", ".omp", "config.yml"), roles);

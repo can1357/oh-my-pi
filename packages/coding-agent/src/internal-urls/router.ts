@@ -417,6 +417,17 @@ export class InternalUrlRouter {
 	}
 
 	/**
+	 * The local file a handler write of `input` rewrites (its scheme's `spec.write.rewrites`): its path,
+	 * `undefined` when the scheme cannot name it yet, `null` when the scheme declares no such file.
+	 */
+	rewrittenFile(input: string, session: ToolSession | undefined): string | undefined | null {
+		const registered = this.#registered(input);
+		const rewrites = registered?.handler.spec.write?.rewrites;
+		if (!registered || !rewrites) return null;
+		return rewrites(parseInternalUrl(registered.url), session);
+	}
+
+	/**
 	 * Whether file-editing tools (`edit`, `ast_edit`) may write the file `input` locates: its
 	 * scheme is mutable and tools own its writes (`spec.write.via === "file"`).
 	 */

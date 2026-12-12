@@ -1,5 +1,5 @@
-import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
-import { isUnexpectedSocketCloseMessage } from "@oh-my-pi/pi-utils/fetch-retry";
+import { STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+import { isTransientErrnoCode, isUnexpectedSocketCloseMessage } from "@oh-my-pi/pi-utils/fetch-retry";
 import type { Api, AssistantMessage, Usage } from "../types";
 import { AwsCredentialsError } from "./aws";
 import {
@@ -132,6 +132,12 @@ const OVERFLOW_PATTERNS = [...CONTEXT_OVERFLOW_EVIDENCE_PATTERNS, GENERIC_LIMIT_
 const CONTEXT_OVERFLOW_CODE_PATTERN =
 	/^(?:context_length_exceeded|context_window_exceeded|model_context_window_exceeded)$/;
 
+/**
+ * A gateway's generic 400 for a request body over its byte cap, with no token count (#22302).
+ * Overflow, not PayloadRejected: the cap can fire below the occupancy ceiling payload arbitration uses.
+ */
+const REQUEST_BODY_READ_FAILURE_PATTERN = /\bread body failed\b/i;
+
 /** Token-context evidence only — excludes GENERIC_LIMIT_OVERFLOW_PATTERN which media budgets also match (#9235). */
 function hasTokenContextOverflowEvidence(text: string): boolean {
 	return CONTEXT_OVERFLOW_EVIDENCE_PATTERNS.some(p => p.test(text));
@@ -244,7 +250,7 @@ export function isCodexSteerRejection(message: { api?: Api; errorMessage?: strin
  * text they replaced.
  */
 export const TRANSIENT_TRANSPORT_PATTERN =
-	/\b(?:no[_ -]?capacity|(?:high|peak)[ _-]?demand|(?:at|over|insufficient)[ _-]?capacity|capacity[ _-]?(?:exceeded|exhausted)|peak[ _-]?load)\b|overloaded|provider.?returned.?error|rate.?limit|too many requests|auth-gateway\s+5\d{2}(?=[:\s]|$)|\b(?:429|500|502|503|504)\b|service.?unavailable|temporar(?:y|ily)[ _-]?unavailable|server.?error|internal.?error|retry your request|network.?error|connection.?error|connection.?refused|unable.?to.?connect\.\s*is the computer able to access the url\?|other side closed|use of closed network connection|fetch failed|upstream.?connect|upstream.?request.?failed|reset before headers|socket hang up|timed? out|timeout|terminated|retry delay|stream stall|no error details in response|HTTP2(?:StreamReset|RefusedStream|EnhanceYourCalm)|nghttp2_(?:internal_error|refused_stream)|stream closed with error code nghttp2_(?:internal_error|refused_stream)|\bE(?:PROTO|TIMEOUT|TIMEDOUT|NOTFOUND|NETUNREACH|HOSTUNREACH|AI_AGAIN|CONNABORTED|CONNREFUSED|CONNRESET|PIPE)\b|\bUND_ERR_(?:BODY_TIMEOUT|CLOSED|CONNECT_TIMEOUT|HEADERS_TIMEOUT|SOCKET)\b|\bFailedToOpenSocket\b|no internet connection|couldn.?t reach|couldn.?t connect to|tls certificate verification failed|tls handshake (?:failed|timed? ?out|error)|malformed.?function.?call/i;
+	/\b(?:no[_ -]?capacity|(?:high|peak)[ _-]?demand|(?:at|over|insufficient)[ _-]?capacity|capacity[ _-]?(?:exceeded|exhausted)|peak[ _-]?load)\b|overloaded|provider.?returned.?error|rate.?limit|too many requests|auth-gateway\s+5\d{2}(?=[:\s]|$)|\b(?:429|500|502|503|504|520|521|522|523|524)\b|service.?unavailable|temporar(?:y|ily)[ _-]?unavailable|server.?error|internal.?error|retry your request|network.?error|connection.?error|connection.?refused|connection.?reset|unable.?to.?connect\.\s*is the computer able to access the url\?|other side closed|use of closed network connection|fetch failed|upstream.?connect|upstream.?request.?failed|reset before headers|socket hang up|timed? out|timeout|terminated|retry delay|stream stall|no error details in response|HTTP2(?:StreamReset|RefusedStream|EnhanceYourCalm)|nghttp2_(?:internal_error|refused_stream)|stream closed with error code nghttp2_(?:internal_error|refused_stream)|\bE(?:PROTO|TIMEOUT|TIMEDOUT|NOTFOUND|NETUNREACH|HOSTUNREACH|AI_AGAIN|CONNABORTED|CONNREFUSED|CONNRESET|PIPE)\b|\bUND_ERR_(?:BODY_TIMEOUT|CLOSED|CONNECT_TIMEOUT|HEADERS_TIMEOUT|SOCKET)\b|\bFailedToOpenSocket\b|no internet connection|couldn.?t reach|couldn.?t connect to|tls certificate verification failed|tls handshake (?:failed|timed? ?out|error)|malformed.?function.?call/i;
 const AUTH_FAILURE_PATTERN =
 	/\b(?:401|403|unauthorized|forbidden|authentication|auth[_ ]?unavailable|no auth available|(?:invalid|no)[_ ]?api[_ ]?key)\b/i;
 const MALFORMED_FUNCTION_CALL_PATTERN =
@@ -253,15 +259,17 @@ const PROVIDER_FINISH_ERROR_PATTERN = /\bProvider (?:returned error finish_reaso
 const EMPTY_RESPONSE_PATTERN = /\bthought-only response without final output\b/i;
 /** Gemini's MALFORMED_RESPONSE finish is a backend fault: the same request can succeed. Kept narrow so
  *  other "malformed response" errors (e.g. an image API's) stay terminal. */
-const MALFORMED_RESPONSE_FINISH_PATTERN = /\bfinish reason:\s*MALFORMED_RESPONSE\b/i;
+export const MALFORMED_RESPONSE_FINISH_PATTERN = /\bfinish reason:\s*MALFORMED_RESPONSE\b/i;
 const CONTENT_FILTER_PATTERN = /\b(?:incomplete:\s*)?content_filter\b/i;
 const ACCOUNT_POLICY_PATTERN = /\bcyber_policy\b|trusted access for cyber/i;
 /**
- * Gemini's per-user quota endpoint refusing an account whose subscription does
- * not cover it ("… requires an active Google AI … subscription"). Another
- * signed-in account may qualify, so the credential is parked rather than invalidated.
+ * A refusal of an account without an eligible Google AI plan: Gemini's own
+ * "Using your Google AI plan in third-party apps requires an active Google AI
+ * Pro or Google AI Ultra subscription", and the copy `google-interactions`
+ * gives every plan-eligibility 403. Another signed-in account may hold a plan,
+ * so the credential is parked rather than invalidated.
  */
-const PLAN_REQUIRED_PATTERN = /\brequires an active Google AI\b[^\n]{0,60}\bsubscription\b/i;
+const GOOGLE_AI_PLAN_REQUIRED_PATTERN = /\brequires an active Google AI\b[^\n]{0,60}\bsubscription\b/i;
 export const ANTHROPIC_ACCOUNT_POLICY_PATTERN =
 	/\b(?:oauth_not_allowed_for_organization|permission_error)\b|\bOAuth authentication is currently not allowed for this organization\b/i;
 
@@ -540,6 +548,7 @@ const STATUS_MESSAGE_PATTERNS = [
 	/\bstatus(?:_code)?[:=]\s*(\d{3})\b/i,
 	/\bstatus\s+(\d{3})\b/i,
 	/\bHTTP\s+(\d{3})\b/i,
+	/\bAPI error\s*\((\d{3})\)/i,
 	/\b(?:error|failed)\s*[:=]?\s*(\d{3})\b/i,
 	/(?:^|\s)(\d{3})\s+(?:[A-Z][a-z]+(?:\s+[A-Z][a-z]+)*)/,
 ] as const;
@@ -687,6 +696,16 @@ function matchesOverflowText(text: string): boolean {
 }
 
 /**
+ * Overflow evidence in error text under its HTTP status. A 429/402 is a throughput or quota
+ * decision, never window excess, even when worded like one (Bedrock: "429 Too many tokens, please
+ * wait…"): overflow would skip retry and the fallback chain for a compaction that cannot clear a rate cap.
+ */
+function isOverflowText(text: string, errorStatus: number | undefined): boolean {
+	if (errorStatus === 400 && REQUEST_BODY_READ_FAILURE_PATTERN.test(text)) return true;
+	return matchesOverflowText(text) && !isUsageLimitStatus(errorStatus);
+}
+
+/**
  * A 4xx the provider rejected as a deterministic client error — every 4xx
  * except 408 (Request Timeout) and 429 (Too Many Requests), the retryable
  * pair. Mirrors the 4xx policy in {@link isProviderRetryableError}: such a
@@ -708,10 +727,7 @@ function classifyText(
 	let kinds = 0;
 	if (errorMessage) {
 		const statusClean = errorStatus ? errorStatus : (status({ message: errorMessage }) ?? undefined);
-		// A 429/402 is a throughput or quota decision, never window excess, even when
-		// worded like one (Bedrock: "429 Too many tokens, please wait…"): overflow would
-		// skip retry and the fallback chain for a compaction that cannot clear a rate cap.
-		if (matchesOverflowText(errorMessage) && !isUsageLimitStatus(statusClean)) kinds |= Flag.ContextOverflow;
+		if (isOverflowText(errorMessage, statusClean)) kinds |= Flag.ContextOverflow;
 		if (matchesPayloadRejectionText(errorMessage)) kinds |= Flag.PayloadRejected;
 		if (isMalformedFunctionCallText(errorMessage)) kinds |= Flag.MalformedFunctionCall;
 		if (isProviderFinishErrorText(errorMessage)) kinds |= Flag.ProviderFinishError;
@@ -728,7 +744,7 @@ function classifyText(
 		}
 		if (
 			isAnthropicAccountPolicyText(errorMessage, provider, statusClean) ||
-			PLAN_REQUIRED_PATTERN.test(errorMessage)
+			GOOGLE_AI_PLAN_REQUIRED_PATTERN.test(errorMessage)
 		) {
 			kinds |= Flag.AccountPolicy;
 		}
@@ -852,6 +868,12 @@ export function classify(error: unknown, api?: Api): number {
 				}
 				if (CONTEXT_OVERFLOW_CODE_PATTERN.test(link.code) && !isUsageLimitStatus(status(link) ?? governingStatus)) {
 					kinds |= Flag.ContextOverflow;
+				}
+				if (
+					isTransientErrnoCode(link.code) &&
+					!isTerminalClientErrorStatus(status(link) ?? governingTerminalStatus)
+				) {
+					kinds |= Flag.Transient;
 				}
 			}
 		}
@@ -1044,11 +1066,11 @@ function isAntigravityCliUnknownModelError(error: unknown, provider: string, mod
 	const denied = antigravityCliUnknownModelId(error);
 	if (denied === undefined || !denied.startsWith(modelId)) return false;
 	const suffix = denied.slice(modelId.length);
-	return suffix === "" || THINKING_EFFORTS.some(effort => suffix === `-${effort}`);
+	return suffix === "" || STANDARD_EFFORTS.some(effort => suffix === `-${effort}`);
 }
 
-// Gemini's per-user quota endpoint refuses a model the signed-in account has no
-// allowance for: "Model gemini-4-argon is not supported for per-user quota requests."
+// Gemini's per-user quota endpoint refuses a model the signed-in plan does not
+// serve: "Model gemini-4-argon is not supported for per-user quota requests."
 const PER_USER_QUOTA_MODEL_DENIAL_PATTERN = /\bModel (\S+) is not supported for per-user quota requests\b/;
 
 /** Model id from a Gemini per-user quota model refusal. */
@@ -1182,12 +1204,12 @@ export function isOpenCodeFreeTierGateMessage(errorMessage: string | undefined):
 }
 
 /**
- * omp's own copy for a provider that switched off the OAuth client or API a
- * login uses ("Google has turned off Gemini access for this sign-in right
- * now"). The outage is client-wide, not the account's: refreshing, rotating
- * siblings, signing in again, or disabling the credential cannot help.
+ * omp's own copy for a provider that switched off omp's OAuth client or API
+ * ("Google has turned off Gemini access for omp's sign-in right now"). The
+ * outage is omp-wide, not the account's: refreshing, rotating siblings, signing
+ * in again, or disabling the credential cannot help.
  */
-const CLIENT_ACCESS_DISABLED_PATTERN = /\bhas turned off [^\n]{0,60}\baccess for this sign-in\b/i;
+const CLIENT_ACCESS_DISABLED_PATTERN = /\bhas turned off [^\n]{0,60}\baccess for omp's sign-in\b/i;
 
 /** Whether `errorMessage` is a transport's client-disabled copy (see {@link CLIENT_ACCESS_DISABLED_PATTERN}). */
 export function isClientAccessDisabledMessage(errorMessage: string | undefined): boolean {
@@ -1291,14 +1313,11 @@ export function isUsageBackedContextOverflow(message: ContextOverflowMessage, co
 export function isContextOverflow(message: ContextOverflowMessage, contextWindow?: number): boolean {
 	if (is(message.errorId, Flag.ContextOverflow)) return true;
 	if (isUsageBackedContextOverflow(message, contextWindow)) return true;
-	if (message.stopReason !== "error" || !message.errorMessage || !matchesOverflowText(message.errorMessage)) {
-		return false;
-	}
-	// A rate-limit status (field, raw-status id, or the text's own "429") vetoes
-	// the text arm, as in classifyText: "tokens" wording on a 429/402 is a throughput cap.
+	if (message.stopReason !== "error" || !message.errorMessage) return false;
+	// The status comes from the field, a raw-status id, or the text's own code, as in classifyText.
 	const errorStatus =
 		message.errorStatus ?? statusFromId(message.errorId) ?? status({ message: message.errorMessage });
-	return !isUsageLimitStatus(errorStatus);
+	return isOverflowText(message.errorMessage, errorStatus);
 }
 
 /** HTTP 413 byte/media rejection (#9235); may co-occur with {@link isContextOverflow} for bare `413 (no body)`.

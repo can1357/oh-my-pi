@@ -17,3 +17,14 @@ it.each<[string, Api, string, true | undefined]>([
 		expected,
 	);
 });
+
+it.each<[string, boolean]>([
+	["anthropic/claude-fable-5.2", false],
+	["anthropic/claude-opus-5.5", false],
+	["anthropic/claude-sonnet-4.6", false],
+	["openai/gpt-5", true],
+	["deepseek/deepseek-v4-pro", true],
+])("OpenRouter requiresReasoningContentForToolCalls for %s is %p", (id, expected) => {
+	const policy = resolveModelPolicy(spec("openrouter", "openrouter", id, { reasoning: true }));
+	expect(policy.compat.requiresReasoningContentForToolCalls).toBe(expected);
+});

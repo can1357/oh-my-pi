@@ -329,6 +329,13 @@ export async function invokeJsTool(
 	return { ok: true, ...parseEvalToolDescriptors(envelope, "js") };
 }
 
+/** A retained (or starting) VM can still run timers that write its original workspace. */
+export function hasVmContextOwnedBy(owner: string): boolean {
+	for (const vm of sessions.values()) if (vm.ownerIds.has(owner)) return true;
+	for (const startup of startingSessions.values()) if (startup.ownerIds.has(owner)) return true;
+	return false;
+}
+
 /** Whether `sessionKey` has a retained, live JS worker. */
 export function hasLiveVmContext(sessionKey: string): boolean {
 	return sessions.get(sessionKey)?.state === "alive";
@@ -746,6 +753,13 @@ function handleSessionMessage(session: JsSession, msg: WorkerOutbound): void {
 		}
 		case "tool-call":
 			void handleToolCall(session, msg);
+			return;
+		case "tool-cancel":
+			// Abort just that call; the run, and its other calls, carry on.
+			session.pending
+				.get(msg.runId)
+				?.toolCalls.get(msg.id)
+				?.controller.abort(new Error("Tool call cancelled by the cell"));
 			return;
 		case "result":
 			settlePending(session, msg);

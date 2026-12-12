@@ -8,6 +8,7 @@ import {
 	applyDirenvPreflight,
 	type BashExecutorOptions,
 	buildMinimizerOptions,
+	drainAbortedShells,
 	executeBash,
 	isPersistentShellCdCommand,
 	releaseShellSessions,
@@ -124,6 +125,7 @@ const nativeResult = (over: Partial<ShellRunResult> = {}): ShellRunResult => ({
 	errexit: false,
 	exited: false,
 	outputIncomplete: false,
+	jobs: [],
 	...over,
 });
 
@@ -187,6 +189,10 @@ describe("executeBash", () => {
 	it.each([
 		["argv", 'v=$(cat token.txt); printf %s "$v" | wc -c'],
 		["a here-string redirect target", 'v=$(cat token.txt); wc -c <<< "$v"'],
+		[
+			"an external command's argv",
+			`v=$(cat token.txt); ${shellQuote(process.execPath)} -e 'process.stdout.write(process.argv.at(-1))' "$v" | wc -c`,
+		],
 	])("persists a trace without the values the run expanded into %s, still restorable", async (_, command) => {
 		const token = "sk-test-0123456789abcdef";
 		fs.writeFileSync(path.join(tempDir, "token.txt"), token);
@@ -623,6 +629,60 @@ describe("executeBash", () => {
 		vi.restoreAllMocks();
 		await run("export PI_AFTER_ABORT=still_persistent", { sessionKey });
 		expect((await run("printf '%s\n' \"$PI_AFTER_ABORT\"", { sessionKey })).output.trim()).toBe("still_persistent");
+	});
+
+	itUnix("drains a session's namespaced cancelled commands, leaving other sessions' alone", async () => {
+		// eval `sh()` runs under `eval:<id>`; disposing session `<id>` must wait out its KILL grace.
+		const id = crypto.randomUUID();
+		const other = crypto.randomUUID();
+		const runs: PromiseWithResolvers<ShellRunResult>[] = [];
+		let dispatched = Promise.withResolvers<void>();
+		vi.spyOn(piNatives.Shell.prototype, "run").mockImplementation(() => {
+			const settled = Promise.withResolvers<ShellRunResult>();
+			runs.push(settled);
+			dispatched.resolve();
+			return settled.promise;
+		});
+		vi.spyOn(piNatives.Shell.prototype, "abort").mockResolvedValue();
+		const realSleep = Bun.sleep.bind(Bun);
+		const grace = Promise.withResolvers<void>();
+		const graceStarted = Promise.withResolvers<void>();
+		vi.spyOn(Bun, "sleep").mockImplementation((duration?: number | Date) => {
+			if (duration !== 1_250) return realSleep(duration ?? 0);
+			graceStarted.resolve();
+			return grace.promise;
+		});
+		const cancel = async (sessionKey: string) => {
+			dispatched = Promise.withResolvers<void>();
+			const controller = new AbortController();
+			const promise = run("sleep 30", { signal: controller.signal, sessionKey });
+			await dispatched.promise;
+			controller.abort();
+			expect((await promise).cancelled).toBe(true);
+		};
+		try {
+			await cancel(`eval:${id}`);
+			await cancel(`eval:${other}`);
+			let drained = false;
+			const drain = drainAbortedShells(id).then(() => {
+				drained = true;
+			});
+			runs[0].resolve(nativeResult());
+			await graceStarted.promise;
+			await realSleep(0);
+			expect(drained).toBe(false);
+			// `eval:<other>` stays held; only `eval:<id>`'s grace gates this drain.
+			grace.resolve();
+			await realSleep(0);
+			expect(drained).toBe(true);
+			await drain;
+		} finally {
+			grace.resolve();
+			for (const settled of runs) settled.resolve(nativeResult());
+			await drainAbortedShells(other);
+			releaseShellSessions(id);
+			releaseShellSessions(other);
+		}
 	});
 
 	it("releases a session's own and namespaced shells, leaving other sessions alone", async () => {
