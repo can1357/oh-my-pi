@@ -164,6 +164,8 @@ interface ReopeningAgent {
 interface ReleaseFence {
 	kills: number;
 	removals: number;
+	/** Settles when the last in-flight release on this ref finishes. */
+	promise?: Promise<void>;
 }
 
 /** How {@link AgentLifecycleApi.release} ends an agent. */
@@ -202,6 +204,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	static #global: AgentLifecycleManager | undefined;
 	/** Lifecycle installed by a worker bootstrap; takes precedence over the local manager. */
 	static #installed: AgentLifecycleApi | undefined;
+	static #exitCleanupRegistered = false;
 
 	/** The installed lifecycle; lazily a local manager bound to {@link AgentRegistry.global}. */
 	static global(): AgentLifecycleApi {
@@ -221,6 +224,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			current.#retire();
 		}
 		AgentLifecycleManager.#global = new AgentLifecycleManager();
+		if (!AgentLifecycleManager.#exitCleanupRegistered) {
+			AgentLifecycleManager.#exitCleanupRegistered = true;
+			postmortem.register("agent-lifecycle", () => AgentLifecycleManager.#global?.dispose(), { exitOnly: true });
+		}
 		return AgentLifecycleManager.#global;
 	}
 
@@ -657,7 +664,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			}
 			// The id may have been reused while the factory was reading the transcript.
 			// Never overwrite the replacement's adoption with the stale reviver.
-			if (this.#registry.get(id) !== ref) {
+			if (this.#registry.get(id) !== ref || this.#releasing.get(ref)?.removals) {
 				throw new Error(`Agent "${id}" changed while its persisted session was being prepared.`);
 			}
 			if (built !== undefined && typeof built !== "function") {
@@ -736,8 +743,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			this.#releasing.set(ref, fence);
 		}
 		fence[kind]++;
+		const inFlight = this.#releaseRef(id, ref, adopted, options);
+		fence.promise = inFlight;
 		try {
-			await this.#releaseRef(id, ref, adopted, options);
+			await inFlight;
 			return true;
 		} finally {
 			fence[kind]--;
@@ -807,20 +816,48 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		if (!options?.tombstone) this.#registry.unregister(id, ref);
 	}
 
+	/** Release only the adopted, parking, or reviving agents of these conversations. Main-thread owner only. */
+	async releaseRootSessions(rootSessionIds: ReadonlySet<string>): Promise<void> {
+		await this.#releaseForShutdown(Date.now() + AGENT_RELEASE_GRACE_MS, rootSessionIds);
+	}
+
 	/** Teardown everything; disposing the global manager makes its next owner a fresh instance. */
 	async dispose(deadlineAt: number = Date.now() + AGENT_RELEASE_GRACE_MS): Promise<void> {
 		this.#unsubscribe?.();
 		this.#disposed = true;
 		this.#unsubscribe = undefined;
-		const ids = [...new Set([...this.#adopted.keys(), ...this.#parks.keys()])];
+		await this.#releaseForShutdown(deadlineAt);
+		this.#revivals.clear();
+		this.#parks.clear();
+		this.#persistedReviverFactory = undefined;
+		if (AgentLifecycleManager.#global === this) AgentLifecycleManager.#global = undefined;
+	}
+
+	async #releaseForShutdown(deadlineAt: number, rootSessionIds?: ReadonlySet<string>): Promise<void> {
+		const refs = new Set<AgentRef>();
+		const sources =
+			rootSessionIds === undefined ? [this.#adopted, this.#parks] : [this.#adopted, this.#parks, this.#revivals];
+		for (const source of sources) {
+			for (const { ref } of source.values()) {
+				const rootId = ref.history?.rootSessionId;
+				if (rootSessionIds === undefined || (rootId !== undefined && rootSessionIds.has(rootId))) refs.add(ref);
+			}
+		}
 		// A turn still running (a revived or woken agent) is cut off by this
 		// teardown, not stopped: its session records a process exit, so
 		// `omp --restore` goes on with it.
 		const cutOff: AgentReleaseOptions = { dispose: { reason: postmortem.Reason.EXIT } };
 		await Promise.all(
-			ids.map(async id => {
-				const running = this.#registry.get(id)?.status === "running";
-				const release = this.release(id, undefined, running ? cutOff : undefined).then(() => {});
+			Array.from(refs, async ref => {
+				const id = ref.id;
+				const fence = this.#releasing.get(ref);
+				// An in-flight removal already owns this ref's teardown. Wait for it:
+				// returning here would let the caller dispose shared kernels/MCP/LSP
+				// while the worker's dispose/onRelease are still running.
+				const release =
+					fence?.removals && fence.promise
+						? fence.promise
+						: this.release(id, ref, ref.status === "running" ? cutOff : undefined).then(() => {});
 				try {
 					await untilAborted(AbortSignal.timeout(Math.max(0, deadlineAt - Date.now())), () => release);
 				} catch (error) {
@@ -834,15 +871,11 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 				}
 			}),
 		);
-		this.#revivals.clear();
-		this.#parks.clear();
-		this.#persistedReviverFactory = undefined;
-		if (AgentLifecycleManager.#global === this) AgentLifecycleManager.#global = undefined;
 	}
 
 	async #revive(id: string, revive: AgentReviver, ref: AgentRef, adopted: AdoptedAgent): Promise<AgentSessionHandle> {
 		const session = await revive(ref);
-		if (this.#disposed) {
+		if (this.#disposed || this.#releasing.get(ref)?.removals) {
 			// The owning lifecycle tore down while the reviver was in flight; dispose
 			// the freshly built session instead of attaching it, and fail the waiter.
 			await session.dispose();
