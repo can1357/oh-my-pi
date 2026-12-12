@@ -599,12 +599,14 @@ fn inherit_abandon_escalation_spares_the_hosts_group() {
 	let p = s.spawn(spec(&a, &env, NEW)).unwrap();
 	let pid = p.pid() as i32;
 	until("exec'd", || proc::info(pid).is_some_and(|i| i.name == "sleep"));
-	let start = Instant::now();
+	let child = proc::info(pid).expect("the child runs");
 	drop(p);
-	thread::sleep(grace / 2);
-	assert!(live(pid), "TERM is ignored, KILL waits for the grace");
+	// TERM is ignored: the child still ran when KILL was due, and KILL went
+	// to its pid.
+	let e = s.settled_escalation(LONG);
+	assert!(e.running, "the external ran when dropped: {e:?}");
+	e.assert_fired(grace, None, Some(std::slice::from_ref(&child)), Some(true), None);
 	until("child killed", || gone(pid));
-	assert!(start.elapsed() >= grace);
 	assert!(bystander.try_wait().unwrap().is_none(), "nothing was sent to the host's process group");
 	bystander.kill().unwrap();
 	bystander.wait().unwrap();
@@ -674,9 +676,9 @@ fn stop_and_cont_reach_every_member_of_the_group() {
 }
 
 /// Cancel of a running external: TERM to the group at once, KILL after the
-/// grace. Observe the fixture, not a full process-table scan that can itself
-/// outlast the grace on a busy host.
-fn abandon_escalates(grace: Duration) -> Duration {
+/// grace, as the escalation recorded it (not how long the group took to go,
+/// which a busy host stretches).
+fn abandon_escalates(grace: Duration) {
 	let env = EnvView::default();
 	let s = spawner(Sessions::Share, grace);
 	// The trap makes sh and the sleep it starts ignore TERM.
@@ -688,24 +690,13 @@ fn abandon_escalates(grace: Duration) -> Duration {
 		members = live_group(group);
 		members.len() == 2
 	});
-	let start = Instant::now();
 	drop(p);
-	until("group killed", || {
-		let mut killed = true;
-		for member in &members {
-			let gone = proc::info(member.pid)
-				.is_none_or(|now| now.start != member.start || now.state == ProcState::Zombie);
-			if gone {
-				assert!(start.elapsed() >= grace, "KILL before the grace: pid {}", member.pid);
-			}
-			killed &= gone;
-		}
-		killed
-	});
-	let measured = start.elapsed();
-	eprintln!("TERM→KILL escalation: grace {grace:?}, measured {measured:?}");
-	assert!(measured >= grace, "KILL before the grace: {measured:?}");
-	measured
+	// Both still ran when KILL was due; KILL went to the group.
+	let e = s.settled_escalation(LONG);
+	assert!(e.running, "the external ran when dropped: {e:?}");
+	let after = e.assert_fired(grace, None, Some(&members), Some(true), None);
+	until("group killed", || live_group(group).is_empty());
+	eprintln!("TERM→KILL escalation: grace {grace:?}, KILL step {after:?} after the drop");
 }
 
 /// A detached external (`nohup`) dropped while it runs is released, not
@@ -722,8 +713,11 @@ fn dropped_detached_external_runs_on_and_is_no_leftover() {
 	let pid = p.pid() as i32;
 	assert!(s.leftovers().unwrap().is_empty(), "a detached external is no leak");
 	drop(p);
+	assert!(s.escalations().is_empty(), "released, not abandoned: no escalation started");
+	// Observe the detached process past the 100 ms grace so a delayed kill
+	// outside the journal cannot pass silently.
 	thread::sleep(Duration::from_millis(400));
-	assert!(live(pid), "released, not killed after the grace");
+	assert!(live(pid), "released, not killed past the grace");
 	// SAFETY: plain syscall; the pid is unreaped while the sleep runs.
 	assert_eq!(unsafe { libc::kill(pid, libc::SIGKILL) }, 0);
 	until("reaped after its exit", || proc::info(pid).is_none());
@@ -756,19 +750,16 @@ fn output_written_after_the_extproc_is_dropped_still_arrives() {
 
 #[test]
 fn abandoned_external_is_killed_after_a_short_grace() {
-	let grace = Duration::from_millis(300);
-	let measured = abandon_escalates(grace);
-	assert!(measured < grace + Duration::from_secs(1), "KILL late: {measured:?}");
+	abandon_escalates(Duration::from_millis(300));
 }
 
 #[test]
 fn abandoned_external_is_killed_after_the_default_grace() {
-	let measured = abandon_escalates(SpawnConfig::DEFAULT_GRACE);
-	assert!(measured < SpawnConfig::DEFAULT_GRACE + Duration::from_secs(1), "{measured:?}");
+	abandon_escalates(SpawnConfig::DEFAULT_GRACE);
 }
 
 #[test]
-fn abandon_sends_term_to_the_whole_group_at_once() {
+fn abandon_ends_the_whole_group_before_kill_is_due() {
 	let env = EnvView::default();
 	let s = spawner(Sessions::Share, Duration::from_secs(60));
 	let a = sh("/bin/sleep 30 & /bin/sleep 30 & wait");
@@ -776,8 +767,12 @@ fn abandon_sends_term_to_the_whole_group_at_once() {
 	let group = p.pid() as i32;
 	until("members up", || live_group(group).len() == 3);
 	drop(p);
-	let t = until("group terminated", || live_group(group).is_empty());
-	assert!(t < Duration::from_secs(5), "TERM did not reach the group: {t:?}");
+	until("group terminated", || live_group(group).is_empty());
+	// TERM ended the whole group: the escalation's KILL step, due a minute
+	// after the drop, had not begun when it was gone. The step is marked
+	// begun before it signals, so an early KILL cannot hide in between.
+	let all = s.escalations();
+	assert!(all.len() == 1 && all[0].running && all[0].kill_step.is_none(), "{all:?}");
 }
 
 #[test]
@@ -826,13 +821,17 @@ fn cancel_kills_a_stopped_grandchild_in_a_session_of_its_own() {
 	until("grandchild stopped in its own session", || {
 		proc::info(ipid).is_some_and(|i| i.state == ProcState::Stopped && i.sid == ipid)
 	});
-	let start = Instant::now();
 	p.signal(Signal::Term).unwrap();
 	drop(p);
 	until("grandchild killed", || {
 		proc::info(ipid).is_none_or(|i| i.start != inferior.0.start || i.state == ProcState::Zombie)
 	});
-	assert!(start.elapsed() >= grace, "it ignores TERM: only the KILL ends it");
+	// It ignores TERM and HUP and sits outside the session: only the sweep's
+	// KILL, due a grace after the drop, reached it.
+	let e = s.settled_escalation(LONG);
+	e.assert_fired(grace, None, None, None, None);
+	let fired = e.fired.as_ref().expect("the KILL step ran");
+	assert!(fired.swept.is_some_and(|n| n >= 1), "the sweep killed nothing: {e:?}");
 }
 
 #[test]
