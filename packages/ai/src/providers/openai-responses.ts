@@ -1888,9 +1888,9 @@ export function buildParams(
 	const addedFunctionTools: Tool[] = [];
 	// A kept prefix whose tools lack `video_read` (an earlier build's record) cannot gain it, since an
 	// `additional_tools` item cannot carry it: until a new epoch declares it, a video goes as for a model without
-	// `video_read`, by its preview.
+	// `video_read`, by its preview, also on a request that keeps no prefix, whose input repeats the kept requests'.
 	const inputModel: Model<"openai-responses"> =
-		keepsPrefix && kept && modelSupportsVideoRead(model) && !kept.tools?.some(tool => tool.type === "video_read")
+		kept && modelSupportsVideoRead(model) && !kept.tools?.some(tool => tool.type === "video_read")
 			? { ...model, compat: { ...model.compat, supportsVideoRead: false } }
 			: model;
 	const messages = buildResponsesInput({
