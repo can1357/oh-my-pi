@@ -115,6 +115,11 @@ function idleTimeout(value: string): Partial<ToolSession> {
 	return { settings: Settings.isolated({ "launch.enabled": false, "wait.idleTimeout": value }) };
 }
 
+/** Session overrides setting `wait.maxMs`. */
+function waitMaxMs(ms: number): Partial<ToolSession> {
+	return { settings: Settings.isolated({ "launch.enabled": false, "wait.maxMs": ms }) };
+}
+
 /** The progress reminder an elapsed wait appends after its own report, if any. */
 function notice(result: WaitResult): string | undefined {
 	return result.content.slice(1).find(block => block.type === "text")?.text;
@@ -1234,5 +1239,56 @@ describe("wait", () => {
 			childRun.resolve("done");
 			expect((await parentWait).details?.jobs?.[0]).toMatchObject({ id: "Child", status: "completed" });
 		});
+	});
+
+	test("wait.maxMs caps the top ladder window of a job wait", async () => {
+		vi.useFakeTimers();
+		const { manager, job } = idleJob();
+		const tool = new WaitTool(session(manager, "Main", false, { tuiTranscript: true, ...waitMaxMs(60_000) }));
+		const result = await elapse(tool, 60_000);
+		expect(result.details?.jobs?.[0]).toMatchObject({ id: job.id, status: "running" });
+		expect(report(result)).toContain("No job finished within 1m");
+	});
+
+	test("the default wait.maxMs leaves an explicit wait.idleTimeout longer than 30 minutes alone", async () => {
+		vi.useFakeTimers();
+		const { manager, job } = idleJob();
+		const result = await elapse(new WaitTool(session(manager, "Main", false, idleTimeout("1h"))), 3_600_000);
+		expect(result.details?.jobs?.[0]).toMatchObject({ id: job.id, status: "running" });
+	});
+
+	test("the default wait.maxMs still caps a wait at 30 minutes", async () => {
+		vi.useFakeTimers();
+		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const id = manager.register("bash", "long", async () => new Promise<string>(() => {}), { ownerId: "Main" });
+		const waiting = new WaitTool(session(manager)).execute("wait-default-cap", {});
+		vi.advanceTimersByTime(30 * 60_000);
+		const result = await waiting;
+		expect(result.details?.jobs?.[0]).toMatchObject({ id, status: "running" });
+		manager.cancel(id);
+	});
+
+	test("wait.maxMs 0 keeps waiting past the default cap until the job settles", async () => {
+		vi.useFakeTimers();
+		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const { promise, resolve } = Promise.withResolvers<string>();
+		const id = manager.register("bash", "long", async () => promise, { ownerId: "Main" });
+		let settled = false;
+		const waiting = new WaitTool(session(manager, "Main", false, waitMaxMs(0)))
+			.execute("wait-uncapped", {})
+			.finally(() => {
+				settled = true;
+			});
+		vi.advanceTimersByTime(2 * 60 * 60_000);
+		await Promise.resolve();
+		expect(settled).toBe(false);
+		resolve("done after two hours");
+		const result = await waiting;
+		expect(result.details?.jobs?.[0]).toMatchObject({ id, status: "completed", resultText: "done after two hours" });
+	});
+
+	test("wait.maxMs rejects negative and oversized values instead of changing the cap silently", () => {
+		expect(() => Settings.isolated({ "wait.maxMs": -1 })).toThrow(/Invalid wait\.maxMs/);
+		expect(() => Settings.isolated({ "wait.maxMs": 2_147_483_648 })).toThrow(/Invalid wait\.maxMs/);
 	});
 });

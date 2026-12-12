@@ -34,7 +34,7 @@ import { earlierCalls, everyCall } from "./earlier-calls";
 import type { CoordinationDetails } from "./details/wait";
 import { throwIfAborted } from "./tool-errors";
 
-import { cfgLaunchEnabled, type WaitIdleTimeout, waitIdleTimeout } from "./settings";
+import { cfgLaunchEnabled, cfgWaitMaxMs, type WaitIdleTimeout, waitIdleTimeout } from "./settings";
 
 const waitSchema = type({});
 /**
@@ -825,15 +825,17 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	/**
 	 * The window a wait blocks with nothing new before it returns, and the top
 	 * window its elapsed report promises the next wait; `undefined` when only
-	 * news ends it. A job or service wait follows `wait.idleTimeout`; a reply or
-	 * parent wait always takes the ladder, since it also ends once no agent asked
-	 * can still answer.
+	 * news ends it. A job or service wait follows `wait.idleTimeout`, its ladder
+	 * capped by `wait.maxMs` (`0` means no window). A reply or parent wait always
+	 * takes the plain ladder. It also ends once no agent asked can still answer.
 	 */
 	#idleSpan(replyWait: boolean, streak: IdleStreak | undefined, jobs: readonly AsyncJob[]): IdleSpan | undefined {
 		const idleTimeout = replyWait ? "ladder" : waitIdleTimeout.get(this.session.settings);
 		if (idleTimeout === "none") return undefined;
 		if (idleTimeout !== "ladder") return { ms: idleTimeout, topMs: idleTimeout, kind: "fixed" };
 
+		const maxMs = replyWait ? WAIT_TOP_MAX_MS : cfgWaitMaxMs.get(this.session.settings);
+		if (maxMs === 0) return undefined;
 		// Spend every watched credit on admission, even if a streak or endTurn already makes the wait long.
 		let tookCredit = false;
 		for (const job of jobs) {
@@ -842,8 +844,9 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			tookCredit = true;
 		}
 		const long = Boolean(streak) || (this.#endTurn && jobs.length > 0) || tookCredit;
-		const topMs = waitTopMs(this.session.getPromptCacheEntry?.());
-		return { ms: long ? topMs : WAIT_SHORT_MS, topMs, kind: long ? "long" : "short" };
+		const topMs = Math.min(waitTopMs(this.session.getPromptCacheEntry?.()), maxMs);
+		const ms = Math.min(long ? topMs : WAIT_SHORT_MS, maxMs);
+		return { ms, topMs, kind: long ? "long" : "short" };
 	}
 
 	/**
