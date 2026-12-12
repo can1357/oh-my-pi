@@ -82,6 +82,7 @@ import { sessionLeafCounts } from "../../session/conversation-tree";
 import { SessionManager } from "../../session/session-manager";
 import { loadPinnedSessionIds, setSessionPinned } from "../../session/session-pins";
 import { FileSessionStorage } from "../../session/session-storage";
+import { finishTuiMarketplaceChange } from "../../slash-commands/builtin-marketplace";
 import { listLogoutAccounts, logoutCredential } from "../../slash-commands/helpers/logout";
 import { connectedProviderName } from "../view-model/chrome/format";
 import type { LogoutAccount, LogoutAccountAction } from "../view-model/overlays/logout-account-selector";
@@ -1503,10 +1504,11 @@ export class SelectorController {
 								const uninstall = mgr.uninstallPlugin(pluginId, scope);
 								this.ctx.showStatus(`Uninstalling ${pluginId}…`, { until: uninstall });
 								await uninstall;
-								this.ctx.showStatus(`Uninstalled ${pluginId}`);
 							} catch (err) {
 								this.ctx.showWarning(`Uninstall failed: ${err}`);
+								return;
 							}
+							await finishTuiMarketplaceChange(this.ctx, `Uninstalled ${pluginId}`);
 						},
 						onCancel: done,
 					},
@@ -1540,10 +1542,11 @@ export class SelectorController {
 							const install = mgr.installPlugin(name, marketplace, { force });
 							this.ctx.showStatus(`Installing ${name} from ${marketplace}…`, { until: install });
 							await install;
-							this.ctx.showStatus(`Installed ${name} from ${marketplace}`);
 						} catch (err) {
 							this.ctx.showWarning(`Install failed: ${err}`);
+							return;
 						}
+						await finishTuiMarketplaceChange(this.ctx, `Installed ${name} from ${marketplace}`);
 					},
 					onCancel: done,
 				},

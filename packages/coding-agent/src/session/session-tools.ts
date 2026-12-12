@@ -12,7 +12,7 @@ import { formatModelString } from "../config/model-resolver";
 import { cfgJudgmentAttemptTimeoutMs } from "../config/model-settings";
 import type { Settings } from "../config/settings";
 import type { CustomTool, CustomToolContext } from "../extensibility/custom-tools/types";
-import { clearPluginRootsAndCaches } from "../discovery/helpers";
+import { clearPluginRootsAndCaches, pluginRegistryChangeCheck } from "../discovery/helpers";
 import { CustomToolAdapter } from "../extensibility/custom-tools/wrapper";
 import type {
 	ExtensionRunner,
@@ -269,6 +269,7 @@ interface SessionToolsOptions {
 	skillWarnings?: SkillWarning[];
 	skillsSettings?: SkillsSettings;
 	skillsReloadable?: boolean;
+	pluginRegistryChanged?: () => Promise<boolean>;
 }
 
 interface SystemPromptPreparation {
@@ -683,6 +684,7 @@ export class SessionTools {
 	#skillWarnings: SkillWarning[];
 	#skillsSettings: SkillsSettings | undefined;
 	#skillsReloadable: boolean;
+	#pluginRegistryCheck?: () => Promise<boolean>;
 	/** Explicit `skillPaths` skills, re-added to every discovery so a reload keeps them. */
 	#explicitSkills: Skill[];
 	/** Skill names extensions hid from the listing (`ctx.hideSkill`); replaced, never mutated, on change. */
@@ -753,6 +755,7 @@ export class SessionTools {
 		this.#skillWarnings = options.skillWarnings ?? [];
 		this.#skillsSettings = options.skillsSettings;
 		this.#skillsReloadable = options.skillsReloadable ?? true;
+		this.#pluginRegistryCheck = options.pluginRegistryChanged;
 		this.#explicitSkills = options.explicitSkills ?? [];
 		// Seed from the construction slate (top-level tools plus tool command mounts).
 		// Left empty, getEnabledToolNames() falls back to live agent.state.tools,
@@ -2861,12 +2864,26 @@ export class SessionTools {
 		};
 	}
 
+	/** CLI and startup upgrades can replace a plugin without touching this session's in-memory list. */
+	async refreshChangedPluginSkills(isCurrent: () => boolean): Promise<void> {
+		const check = this.#pluginRegistryCheck;
+		if (!check || !(await check()) || check !== this.#pluginRegistryCheck || !isCurrent()) return;
+		clearPluginRootsAndCaches();
+		await this.refreshSkills();
+	}
+
 	/** Rediscovers reloadable skills and rebuilds the system prompt's skill list. */
 	refreshSkills(): Promise<void> {
 		return this.runToolRegistryMutation(async () => {
+			// Only a successful prompt rebuild advances the baseline. A registry-only reload
+			// can already see a new plugin while the prompt still lists the old skills.
+			const check = this.#skillsReloadable
+				? pluginRegistryChangeCheck(this.#host.sessionManager.getCwd())
+				: undefined;
 			await this.#rediscoverSkills();
 			this.#promptSkills = this.#skills;
 			await this.refreshBaseSystemPrompt();
+			this.#pluginRegistryCheck = this.#skillsSettings?.enabled ? check : undefined;
 			this.#host.notifyCommandMetadataChanged();
 		});
 	}
