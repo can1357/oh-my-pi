@@ -46,6 +46,8 @@ export const noopContextActions = (): ExtensionContextActions => ({
 	getSystemPrompt: () => [],
 	getSkills: () => [],
 	setSkillHidden: async () => {},
+	getTodoPhases: () => [],
+	commitTodoPhases: () => {},
 });
 
 /** Stands in for a mode controller's `initialize` so handlers bind and buffered events flush. */

@@ -110,6 +110,8 @@ const contextActions = (overrides: Partial<ExtensionContextActions> = {}): Exten
 	getSystemPrompt: () => [],
 	getSkills: () => [],
 	setSkillHidden: async () => {},
+	getTodoPhases: () => [],
+	commitTodoPhases: () => {},
 	...overrides,
 });
 

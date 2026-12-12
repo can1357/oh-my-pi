@@ -151,6 +151,8 @@ export async function initializeExtensions(session: AgentSession, options: Initi
 			getSystemPrompt: () => session.systemPrompt,
 			getSkills: () => session.skills,
 			setSkillHidden: (name, hidden) => session.setSkillHidden(name, hidden),
+			getTodoPhases: () => session.getTodoPhases(),
+			commitTodoPhases: phases => session.commitTodoPhases(phases),
 			getContextBreakdown: () => computeSessionContextBreakdownWithSavings(session),
 			runEphemeralTurn: args => session.runEphemeralTurn(args),
 			compact: instructionsOrOptions => runExtensionCompact(session, instructionsOrOptions),
