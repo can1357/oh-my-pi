@@ -1415,7 +1415,22 @@ impl<'e, 'c> Expander<'e, 'c> {
 					self.check_unset(unit, p)?;
 				}
 				let out = self.transform(q, v, *op)?;
-				self.push(sink, out, quoted, rhs)?;
+				match out {
+					Val::List { items, star }
+						if matches!(sink, Sink::Scalar(_))
+							&& matches!(*op, b'Q' | b'E' | b'U' | b'L' | b'u') =>
+					{
+						// Bash joins element-wise transforms in scalar context
+						// with IFS, except [@] keeps spaces when IFS is empty.
+						let ifs = self.ifs()?;
+						let sep = match ifs.as_deref() {
+							Some(b"") if !star => b" ",
+							ifs => ifs_sep(ifs),
+						};
+						sink.lit(&join(&items, sep), quoted);
+					},
+					out => self.push(sink, out, quoted, rhs)?,
+				}
 			},
 		}
 		Ok(())
@@ -4285,6 +4300,28 @@ mod tests {
 		assert_eq!(trim(b"a.b.c", &pat(".*"), true, false), "a.b");
 		assert_eq!(trim(b"a.b.c", &pat(".*"), true, true), "a");
 		assert_eq!(trim(b"no\tOK", &pat("no\t"), false, false), "OK");
+	}
+
+	#[test]
+	fn scalar_array_transforms_join_with_ifs_without_merging_argument_fields() {
+		use crate::testkit::{FakeHost, Fault, run_script};
+
+		let output = run_script(
+			FakeHost::new(),
+			br#"a=(x y)
+IFS=:
+quoted=${a[@]@Q}
+upper="${a[@]@U}"
+printf '<%s>\n' "$quoted" "$upper" "${a[@]@Q}"
+IFS=
+at=${a[@]@Q}
+star=${a[*]@Q}
+printf '<%s>\n' "$at" "$star""#,
+			&[],
+			Fault::None,
+		);
+		assert_eq!(output.status, 0);
+		assert_eq!(output.stdout, b"<'x':'y'>\n<X:Y>\n<'x'>\n<'y'>\n<'x' 'y'>\n<'x''y'>\n");
 	}
 
 	#[test]
