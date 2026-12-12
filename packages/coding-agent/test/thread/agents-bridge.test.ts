@@ -9,7 +9,6 @@ import type { EffectiveExtensionRoots } from "../../src/capability/types";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import { IrcBus } from "../../src/irc/bus";
-import type { IrcMessage } from "../../src/irc/irc-types";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
@@ -343,23 +342,12 @@ describe("agent bridging across subagent workers", () => {
 	it("carries a notice written on a worker to main as a notice that answers nothing and owes nothing", async () => {
 		const { probe } = await startWorker();
 		const registry = AgentRegistry.global();
-		const delivered: IrcMessage[] = [];
-		registry.register({
-			id: "Peer",
-			displayName: "Peer",
-			kind: "sub",
-			status: "running",
-			session: {
-				deliverIrcMessage: async (message: IrcMessage) => {
-					delivered.push(message);
-					return "injected";
-				},
-			} as unknown as AgentSession,
-		});
+		registry.register({ id: "Peer", displayName: "Peer", kind: "sub", session: await mainSession("Peer") });
 		const bus = IrcBus.global();
 		bus.park({ from: "Peer", to: "Lead", body: "is the build done?" });
-		expect(await probe.notice("Lead", "Peer", "watcher: build ended")).toBe("Delivered to Peer.");
-		expect(delivered).toMatchObject([{ from: "Lead", body: "watcher: build ended", notice: true }]);
+		const waiting = bus.wait("Peer", { directOnly: true }, 0);
+		expect(await probe.notice("Lead", "Peer", "watcher: build ended")).toContain("Delivered to Peer");
+		expect(await waiting).toMatchObject({ from: "Lead", body: "watcher: build ended", notice: true });
 		// Main's bus filed it as a notice: no reply owed by Peer, Peer's ask still open, and a wait of Peer's ended.
 		expect(bus.unansweredSends("Lead", 0)).toEqual([]);
 		expect(bus.unansweredSends("Peer", 0).map(send => send.to)).toEqual(["Lead"]);

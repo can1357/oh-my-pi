@@ -75,7 +75,7 @@ export interface UnansweredSend {
 	to: string;
 	/** When the latest unanswered message to it went out. */
 	sentAt: number;
-	/** The same moment as an {@link orderedNow} value, to compare with a block's start. */
+	/** Order of the latest send that can end the recipient's wait, including notices after the question. */
 	sentOrder: number;
 	/** The agent asked sent progress since: it promised a later reply. */
 	promised: boolean;
@@ -328,7 +328,9 @@ export class IrcBus implements IrcBusApi {
 			const after = (table: Map<string, Map<string, SendMark>>) => (table.get(to)?.get(from)?.seq ?? 0) > sent.seq;
 			const promised = after(this.#lastProgress);
 			if (after(this.#lastReply) || (!promised && after(this.#lastJobReply))) continue;
-			const row: UnansweredSend = { to, sentAt: sent.ts, sentOrder: sent.at, promised, ask: sent.excerpt };
+			// Every direct send is also in #lastReply. A later notice can end a newer hold without replacing the ask.
+			const sentOrder = this.lastMessageAt(from, to)!;
+			const row: UnansweredSend = { to, sentAt: sent.ts, sentOrder, promised, ask: sent.excerpt };
 			const promise = promised ? this.#lastProgress.get(to)?.get(from)?.excerpt : undefined;
 			if (promise !== undefined) row.promise = promise;
 			unanswered.push(row);

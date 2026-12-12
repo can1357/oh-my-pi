@@ -23,6 +23,7 @@ import { runSubagentFollowUpTurn, runSubprocess } from "@oh-my-pi/pi-coding-agen
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { __resetDirsFromEnvForTests, removeWithRetries, setAgentDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { drive } from "../helpers/fake-clock";
 import { localSession } from "../helpers/local-session";
 
 setDefaultTimeout(20_000);
@@ -278,6 +279,43 @@ it("keeps the report when a peer message arrives during the final report turn, a
 	expect(await child.artifactText()).toBe(REPORT);
 	expect(child.delivered()).not.toContain("PEER_REPLY");
 });
+
+it.each([PARENT_ID, CHILD_ID])(
+	"keeps the report and artifact when a notice from %s interrupts the final report turn",
+	async from => {
+		if (from === CHILD_ID) {
+			AgentRegistry.global().register({
+				id: CHILD_ID,
+				displayName: "child",
+				kind: "sub",
+				parentId: AGENT_ID,
+				session: null,
+			});
+		}
+		const report = gate(1);
+		const body = "Watcher: build finished";
+		const child = await startRun({
+			beforeResponse: report.beforeResponse,
+			respond: (_request, context) => ({ content: [latestInput(context).includes(body) ? "Noted." : REPORT] }),
+		});
+		await report.started;
+		const receipt = await IrcBus.global().send({ from, to: AGENT_ID, body, notice: true });
+		expect(receipt.outcome).toBe("injected");
+		expect(AgentRegistry.global().get(AGENT_ID)?.session?.hasIrcInterrupts()).toBe(true);
+
+		vi.useFakeTimers();
+		try {
+			report.release();
+			expect(await drive(child.output())).toBe(REPORT);
+			await drive(settle());
+			expect(latestInput(child.mock.calls[1]!.context)).toContain(body);
+			expect(await child.artifactText()).toBe(REPORT);
+			expect(child.deliveries).toEqual([]);
+		} finally {
+			vi.useRealTimers();
+		}
+	},
+);
 
 it("returns the report without waiting for the turn that answers a peer", async () => {
 	const report = gate(1);

@@ -1038,6 +1038,23 @@ describe("wait", () => {
 			release();
 		});
 
+		test("a reply-only wait still awaits the original answer after a notice ends the recipient's wait", async () => {
+			const { registry, main } = registerParentAndChild({ subagent: true });
+			vi.spyOn(Date, "now").mockReturnValue(1_000);
+			await send("Main", "Child", "which codeword?");
+			const release = registry.awaits.hold("Child", ["Main"], { interruptible: true, message: true });
+			expect(await idleText(waitAs("Main"))).toContain("`Child` is waiting on you");
+
+			await send("Main", "Child", "watcher: job ended", { notice: true });
+			expect(IrcBus.global().unansweredSends("Main", 0)).toMatchObject([{ to: "Child", ask: "which codeword?" }]);
+			const waiting = waitAs("Main");
+			expect(registry.awaits.blocksOn("Main", "Child", 0)).toBe(true);
+			release();
+			await send("Child", "Main", "heliotrope");
+			expect(await received(waiting, main)).toMatchObject([{ from: "Child", body: "heliotrope" }]);
+			expect(IrcBus.global().unansweredSends("Main", 0)).toEqual([]);
+		});
+
 		test("a wait on the result of a subagent waiting for the caller's reply returns at once, naming it", async () => {
 			const { child } = registerParentAndChild();
 			const manager = quietManager();
