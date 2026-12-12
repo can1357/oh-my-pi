@@ -133,7 +133,7 @@ def test_compute_key_changes_when_each_input_changes(tmp_path: Path) -> None:
 def test_compute_key_target_triple_changes_key(tmp_path: Path) -> None:
     repo = _seed_repo(tmp_path / "repo")
     arm = compute_key(repo, target="linux-arm64")
-    x64 = compute_key(repo, target="linux-x64-modern")
+    x64 = compute_key(repo, target="linux-x64")
     assert arm != x64
 
 

@@ -67,6 +67,10 @@ pub struct DesktopCapture {
 	/// a display capture shows the lock screen and a window capture its last
 	/// frame. Windows also detects disconnected sessions and secure desktops.
 	pub screen_locked:     bool,
+	/// The target window appeared fully covered around this frame, and its app
+	/// can stop drawing while covered (Chromium on Windows), so the frame may
+	/// be stale.
+	pub covered:           bool,
 }
 
 #[napi(object)]
@@ -100,7 +104,9 @@ pub struct DesktopCapabilities {
 	pub capture_permission: String,
 	pub input_permission: String,
 	pub ax_permission: String,
-	pub display_count: u32,
+	/// Displays capture and coordinate input can use; absent while the backend
+	/// cannot tell yet: Wayland learns its monitor from the first capture.
+	pub display_count: Option<u32>,
 	/// The session is locked, or on Windows disconnected or on a secure
 	/// desktop. Linux reports `false`.
 	pub screen_locked: bool,
@@ -129,7 +135,7 @@ impl DesktopCapabilities {
 			capture_permission: "unavailable".to_string(),
 			input_permission: "unavailable".to_string(),
 			ax_permission: "unavailable".to_string(),
-			display_count: 0,
+			display_count: Some(0),
 			screen_locked: false,
 			display_asleep: false,
 		}
@@ -287,6 +293,11 @@ pub struct DesktopDragResult {
 	/// Where focus ended when the drag ran in takeover; see
 	/// [`DesktopFocusReturn`].
 	pub focus_return: Option<DesktopFocusReturn>,
+	/// What the drag found about its outcome that it does not show by itself:
+	/// on macOS, the value a web slider with no thumb position reads after the
+	/// drag or after a press on its track at the path's end, and the
+	/// straight-line value under the path's end when the two differ.
+	pub note:         Option<String>,
 }
 
 /// What a typing call did.
@@ -347,6 +358,10 @@ pub struct AxSnapshot {
 	pub text:       String,
 	pub node_count: u32,
 	pub truncated:  bool,
+	/// The window appeared fully covered around the read, and its app can stop
+	/// updating its tree while covered (Chromium on Windows), so the tree may
+	/// be stale.
+	pub covered:    bool,
 }
 
 #[napi(object)]

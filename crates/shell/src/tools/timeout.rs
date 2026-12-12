@@ -7,7 +7,11 @@
 //! ([`SigTarget::Label`]); `timeout` then waits for the tree and for the
 //! externals it started (an external the tree abandoned, say a `sh` that
 //! ignores `TERM`), sends `KILL` to both after `-k`, and gives up waiting
-//! [`REAP_AFTER_KILL`] after that. Exit status: the command's when it
+//! [`REAP_AFTER_KILL`] after that. Once the command ended, in time or not,
+//! `timeout` kills what it left running ([`super::SpawnLog::sweep`]), which
+//! GNU's leaves: a server a test started and never stopped, a program still
+//! running in the background; `--foreground` keeps them, as it keeps the
+//! groups out of the deadline's signal. Exit status: the command's when it
 //! finishes in time; 124 after the deadline; 137 once `KILL` was sent;
 //! the command's own under `--preserve-status`; 125 for timeout's own
 //! errors (bad usage, interval or signal).
@@ -16,7 +20,7 @@ use std::time::Duration;
 
 use bstr::{BString, ByteSlice};
 
-use super::{Child, Out, Turn, nanos, signal_os};
+use super::{Child, Out, Placement, Turn, nanos, signal_os};
 use crate::bash::{CallOutcome, Platform, ShellApi, SigTarget, Signal, ToolCall};
 
 /// GNU timeout's exit status for its own usage or internal errors.
@@ -49,7 +53,8 @@ Start COMMAND, and kill it if still running after DURATION.
       --preserve-status    exit with the same status as COMMAND, even when
                              the command times out
       --foreground         when the time limit expires, signal only COMMAND's
-                             own processes, not the process groups they lead
+                             own processes, not the process groups they lead,
+                             and leave running what COMMAND leaves running
   -v, --verbose            diagnose to stderr any signal sent upon timeout
       --help               display this help and exit
       --version            output version information and exit
@@ -62,6 +67,10 @@ If the command times out, and --preserve-status is not set, then exit with
 status 124. Otherwise, exit with the status of COMMAND. If no signal is
 specified, send the TERM signal upon timeout. If the command is killed by
 the KILL signal, the exit status is 137. Timeout's own failures exit 125.
+
+Once COMMAND ended, in time or not, what it left running is killed: the
+processes in the process groups and sessions of the programs it ran, except
+those of nohup and those that started a session of their own.
 ";
 
 /// Parsed options.
@@ -322,12 +331,15 @@ impl Timeout {
 			Phase::Start(opts) => {
 				self
 					.child
-					.start(api, turn, &self.call, opts.command.clone(), false, "");
+					.start(api, turn, &self.call, opts.command.clone(), Placement::Attached, "");
 				let deadline = opts.limit.map(|d| now.saturating_add(nanos(d)));
 				Phase::Running { opts, deadline }
 			},
 			Phase::Running { opts, deadline } => match self.child.status {
-				Some(status) => Phase::Exit(status),
+				Some(status) => {
+					finish(turn, &opts);
+					Phase::Exit(status)
+				},
 				None if deadline.is_some_and(|at| now >= at) => {
 					self.send(turn, &opts, opts.signal);
 					let killed = opts.signal == Signal::Kill;
@@ -352,6 +364,7 @@ impl Timeout {
 				let ended =
 					self.child.status.is_some() && !turn.live && turn.log.live(turn.group).is_empty();
 				if ended || give_up.is_some_and(|at| now >= at) {
+					finish(turn, &opts);
 					let platform = Platform::current();
 					Phase::Exit(if opts.preserve {
 						self.child.status.unwrap_or_else(|| {
@@ -385,6 +398,14 @@ impl Timeout {
 				None
 			},
 		}
+	}
+}
+
+/// The command ended: kill what it left running, unless `--foreground` keeps
+/// `timeout` to the command's own processes.
+fn finish(turn: &Turn<'_>, opts: &Options) {
+	if !opts.foreground {
+		turn.log.sweep(turn.group);
 	}
 }
 

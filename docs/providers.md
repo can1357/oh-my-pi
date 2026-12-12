@@ -6,52 +6,6 @@ A **provider** is the account or backend namespace, such as `anthropic`, `openai
 
 This page covers how providers become available, how credentials are resolved, the provider/environment-variable map, local engines, disabling providers, and custom providers. For native Kiro authentication, model discovery, and streaming, see [Kiro](./kiro.md). For endpoint-specific request, reasoning, tool, stream, usage, and retry constraints, see [Provider endpoint constraints](./provider-endpoint-constraints.md). For model selection and the full `models.yml` schema, see [Model and Provider Configuration](./models.md). For config-file locations and merge precedence, see [Settings](./settings.md). For credential storage and login flows in depth, see [Secrets and credentials](./secrets.md). For the complete environment-variable reference, see [Environment variables](./environment-variables.md). For local engine setup, see [Local models](./local-models.md). For context-file discovery providers, see [Context files](./context-files.md).
 
-## Antigravity CLI
-
-`antigravity-cli` runs Google's `agy acp` locally. It is separate from the paused direct-OAuth `google-antigravity` provider.
-
-1. Run `/login antigravity-cli` or `omp login antigravity-cli`.
-2. Complete agy's Google sign-in and paste the authorization code or callback URL.
-3. Select, for example, `antigravity-cli/gemini-4-carbon` or `antigravity-cli/claude-sonnet-5-5`.
-
-omp downloads agy from Google's release manifests, checks SHA-512, and keeps versioned executables under its data directory (normally `~/.omp/antigravity-cli/bin`). It checks for updates at most daily without changing your shell profiles. `PI_AGY_PATH` selects an existing executable instead. The CLI's IDE-tool transport requires `nc` (netcat) on `PATH`.
-
-Login exports the resulting OAuth grant into omp's credential store so normal refresh and broker distribution can manage it. The ACP child uses a private, account-scoped native credential file rather than modifying your ordinary agy login. A child-only headless-auth environment selects agy's file storage. Do not copy access tokens into `--api-key`: the transport expects the structured OAuth credential produced by login.
-
-Abandoned login directories without a credential are removed after 24 hours. A directory that still holds a credential is kept for recovery.
-
-omp supplies the system prompt and tool schemas through ACP and an IDE MCP bridge. Tool names remain bare in omp; agy presents them to the model as `mcp_ide-tools_<name>`. The built-in agent prompt and coding tools are removed, but agy's `manage_task` and MCP resource tools remain internal to agy. Tool execution and approvals for the supplied tools stay with omp.
-
-Invalid tool arguments are returned to the model with the failing paths and the tool's expected schema, so the model can correct the call without ending the turn.
-
-The transport retains agy's conversation between model steps, including while omp executes a tool. Edits, branches and changed context restore a matching saved turn boundary when possible; otherwise the retained transcript is supplied to a fresh conversation. Native conversations and credentials are local to the machine running inference. agy's three-minute MCP timeout means longer tool operations require cancelling its waiting turn and delivering the completed result as a subsequent message.
-
-The bundled roster follows agy 1.5.9's model picker; availability still depends on the signed-in account. ACP supports model and thinking-level selection, but not caller-specified temperature, stop sequences or output-token caps. Token totals arrive at native turn end; intermediate steps report occupied context rather than invented per-step billing. Google's account-policy warning is shown before sign-in.
-
-## Factory Droid
-
-The `factory-droid` provider uses Factory's Droid subscription gateway directly. No `droid` binary, daemon, or SDK subprocess is needed for login or inference.
-
-1. Run `omp login factory-droid` or `/login factory-droid` in an interactive session.
-2. Open the printed `auth.factory.ai/device` link in your browser, enter the displayed device code, and approve the login.
-3. Select a model, for example `factory-droid/kimi-k3`, and send a prompt. The stored WorkOS session refreshes automatically. `omp auth-broker login factory-droid` supports broker-backed credentials.
-
-Use subscription OAuth for this provider. It does not discover credentials from an installed Droid CLI or read `FACTORY_API_KEY`; Factory's separate API-key products are not part of this integration.
-
-The roster ships as KDL (`packages/catalog/src/compat/rules/providers/factory-droid.kdl`, with each model's wire and billing pool in `rules/runtime/behavior.kdl`), maintained by hand against the Droid CLI version pinned by `FACTORY_DROID_CLIENT_VERSION` (`packages/catalog/src/wire/factory-droid.ts`). It contains concrete CLI models, not the Factory Auto Model router or app-only Flex variants. Account feature flags, hard-deprecation gates, organization policy (including explicit opt-in requirements), and serving region narrow it live; new model IDs require a catalog update. Until discovery has succeeded online, feature-gated and consent-gated models stay hidden. Offline or failed discovery can retain a cached snapshot, which is not a guarantee of current entitlement.
-
-The roster includes Factory's `generate_image` models (`gpt-image-2.6-sunburst`, `gpt-image-2.6-flare`, `gpt-image-2.5-sunburst`, `gpt-image-2.5-flare`, `gemini-3-pro-image-preview`), which close the `image` role's defaults so a Factory login alone can generate images. They appear only after discovery reads the organization's managed settings: `imageGenerationEnabled: false` hides all of them, and `imageGenerationAllowedModelIds` narrows them (an empty list hides all). Image calls bill to the Standard Credits pool.
-
-Organization identity and residency travel with the credential serving each request, including account rotation, and each account/residency scope has its own model cache. Residency chooses the API host; the independent inference region (`global`, `us`, or `eu`) constrains upstream eligibility.
-
-Claude requests on Anthropic's own upstream offer Factory's server-side refusal fallback (Opus 5 for Fable and Opus 5.5) only when discovery found the fallback model in the account's roster. A request served by another organization's credential than discovery saw offers none; a Factory model OMP did not discover (one defined in `models.yml`) offers every fallback its rules name, as before discovery tracked them.
-
-`/usage` and `omp usage` report Standard Credits and Droid Core quota windows when the account uses token-rate-limit billing. Accounts whose billing response explicitly disables that mode remain visible with a note that no quota windows are exposed; OMP does not invent a remaining balance. The model browser shows each model's credit rate in force now, including Factory's dated credit promotions, and the model details name the next scheduled rate and its date; dollar figures are upstream list-price references, not Factory billing, and include no promotions. Models without a dollar reference display their credit rate rather than `free`. Extra balance alone does not establish that overage billing is enabled.
-
-If account rotation would narrow the selected model's context window, OMP stops before sending that retry rather than guessing whether the existing conversation fits. Refresh discovery with `omp models refresh factory-droid` and select the region-appropriate model before retrying.
-
-Factory's native context limits hold even when extended context is disabled. Factory GPT and Gemini routes omit output-token caps, so bounded ephemeral turns reject a `maxTokens` request instead of silently running uncapped.
-
 ## How `omp` decides a provider is available
 
 The model registry composes these sources:
@@ -88,13 +42,17 @@ When a provider needs an API key, `omp` resolves it in this order (first match w
 
 Local credentials live in the active auth store (default: `~/.omp/agent/agent.db`); broker mode uses the configured shared auth broker. Named profiles and Linux XDG layouts can relocate the store. In the default profile, `PI_CODING_AGENT_DIR` overrides the agent directory. See [Settings](./settings.md) and [Secrets and credentials](./secrets.md) for path resolution.
 
+### Credential storage
+
+Credentials in `agent.db` can be encrypted (AES-256-GCM, a fresh salt per credential) under a master key kept in the OS credential vault: macOS Keychain, Windows Credential Manager, or a Secret Service keyring on Linux. By default a store keeps its mode: an existing unencrypted store stays unencrypted, an encrypted one keeps encrypting, and a fresh store encrypts when the vault answers without prompting. Headless hosts (SSH sessions, CI, Linux without a display) never use the vault on their own. Set `auth.encrypt: true` in `config.yml` (or `OMP_AUTH_ENCRYPT=1`) to encrypt new credentials, or `false` to stop: the next start decrypts the credentials already encrypted (one last vault read), after which omp no longer touches the vault. Copying `agent.db` to another machine leaves its encrypted credentials unreadable there unless that machine gets the same key: `omp auth key` prints it, and `omp auth key -` reads one from stdin, stores it in the vault, and re-encrypts the machine's credentials under it (`omp auth key | ssh host omp auth key -`). In broker mode, the broker host encrypts its own store.
+
 ### OAuth vs API key, and provider-scoped logins
 
 Logins are **provider-scoped**: authenticating `anthropic` does not authenticate `openai`, and each provider tracks its own credentials. A disabled provider stays disabled even with valid stored auth.
 
 Use the interactive slash commands inside a session:
 
-- `/login` — opens the OAuth/key selector. `/login <provider>` jumps straight to one provider (e.g. `/login anthropic`); for an OAuth flow that needs a pasted callback, run `/login <redirect-url>` to complete it.
+- `/login` — opens the OAuth/key selector. A vendor's sign-in methods, regions and plans share one entry (for example **Kimi** holds Kimi Code Global, Kimi Code China and the Moonshot API); choose it to pick one. `/login <provider>` jumps straight to one provider (e.g. `/login anthropic`); for an OAuth flow that needs a pasted callback, run `/login <redirect-url>` to complete it.
 - `/logout` — opens the provider selector to remove stored credentials.
 
 Outside a session, `omp login [<provider>]` runs the same login from the terminal, including extension-registered providers: it prints the auth URL (and opens it in your browser), reads any prompts from stdin, and saves to the same store sessions use — local `agent.db`, or the configured auth broker. Without a provider it shows a numbered picker. Successful login refreshes that provider's model catalog online so newly unlocked models are visible.
@@ -102,6 +60,8 @@ Outside a session, `omp login [<provider>]` runs the same login from the termina
 For headless or remote setups backed by a shared auth broker, the CLI exposes `omp auth-broker login <provider>` / `omp auth-broker logout` (and `status`, `list`, `import`, `migrate`). See [Secrets and credentials](./secrets.md) for the broker model.
 
 When a model has no credentials, `omp` tells you to run `/login` or set the provider's environment variable.
+
+For Google, open `/login` and choose **Google (Google AI Ultra plan or Gemini API key)**. Choose **Sign in with Google (AI Ultra)** to use your plan, or **Gemini API key** to use a separate key from [Google AI Studio](https://aistudio.google.com/apikey). After you link the plan, the menu calls it **Google AI Ultra plan**. The plan includes Gemini 4 Hydrogen, Gemini 4 Neon, Gemini 4 Carbon, and Gemini 3.5 Flash-Lite. These models share one monthly allowance for third-party apps such as omp. It is separate from your Google AI Ultra limits in AI Studio and Antigravity. Cached input uses the allowance at a lower rate, and larger reasoning models use it up faster than smaller ones. When the allowance runs out, omp pauses every plan model on that account until it resets; until then, use a Gemini API key or continue in [Antigravity](https://antigravity.google/). If Google refuses an account without an eligible plan, omp links to [ai.dev/ultra](https://ai.dev/ultra) to upgrade. Plan requests follow the [Gemini API Unpaid Services Terms](https://ai.google.dev/gemini-api/terms#unpaid-services). Learn more at [ai.dev/connect](https://ai.dev/connect).
 
 For ClinePass, set `CLINE_API_KEY` or run `/login cline-pass` to open the Cline dashboard and validate a newly created API key against `/users/me`, without a completion probe or subscription-quota charge. OMP refreshes membership from Cline's public recommended-models endpoint and bundles reviewed Cline metadata for offline startup. New live IDs are enriched from upstream references or use conservative metadata without invented reasoning controls. `omp usage` reports five-hour, weekly, and monthly quota windows. Free-tier models are marked `(free)` and use the same key; subscription models show API-equivalent reference pricing, while streamed gateway cost is authoritative for the actual charge. Requests mirror Cline CLI client headers and a stable per-session task ID; reasoning controls remain model-specific.
 
@@ -155,6 +115,7 @@ The variables below supply credentials after runtime/config overrides and stored
 | Provider ID                      | Environment variable(s)                                                             |
 | -------------------------------- | ----------------------------------------------------------------------------------- |
 | `abliteration`                   | `ABLITERATION_API_KEY`, then `ABLIT_KEY`                                            |
+| `arkanecloud`                    | `ARKANECLOUD_API_KEY`                                                               |
 | `aiand`                          | `AIAND_API_KEY`                                                                     |
 | `aistupidlevel`                  | `AISTUPIDLEVEL_API_KEY`                                                             |
 | `cerebras`                       | `CEREBRAS_API_KEY`                                                                  |
@@ -164,6 +125,7 @@ The variables below supply credentials after runtime/config overrides and stored
 | `chutes`                         | `CHUTES_API_KEY`                                                                    |
 | `commandcode`                    | `COMMAND_CODE_API_KEY`, then `COMMANDCODE_API_KEY`                                  |
 | `coralbricks`                    | `CORAL_API_KEY`, then `CORALBRICKS_API_KEY`                                         |
+| `coralbricks-subscription`       | `CORAL_SUBSCRIPTION_KEY`, then `CORALBRICKS_SUBSCRIPTION_KEY`                       |
 | `deepinfra`                      | `DEEPINFRA_API_KEY`                                                                 |
 | `deepseek`                       | `DEEPSEEK_API_KEY`                                                                  |
 | `siliconflow`                    | `SILICONFLOW_API_KEY`                                                               |
@@ -179,7 +141,7 @@ The variables below supply credentials after runtime/config overrides and stored
 | `huggingface`                    | `HUGGINGFACE_HUB_TOKEN`, then `HF_TOKEN`                                            |
 | `inception`                      | `INCEPTION_API_KEY`                                                                 |
 | `kiro`                           | `KIRO_API_KEY` (`ksk_…`); `KIRO_API_REGION` pins its region                         |
-| `moonshot`                       | `MOONSHOT_API_KEY`, then `KIMI_API_KEY`                                             |
+| `moonshot`                       | `MOONSHOT_API_KEY`                                                                  |
 | `stepfun`                        | `STEPFUN_API_KEY`                                                                   |
 | `helmcode`                       | `HELMCODE_API_KEY`                                                                  |
 | `meta`                           | `MODEL_API_KEY`, then `META_API_KEY`                                                |
@@ -202,15 +164,18 @@ The variables below supply credentials after runtime/config overrides and stored
 | `umans`                          | `UMANS_AI_CODING_PLAN_API_KEY`                                                      |
 | `qianfan`                        | `QIANFAN_API_KEY`                                                                   |
 | `qwen-portal`                    | `QWEN_OAUTH_TOKEN`, then `QWEN_PORTAL_API_KEY`                                      |
+| `refuseless`                     | `REFUSELESS_API_KEY`                                                                |
 | `synthetic`                      | `SYNTHETIC_API_KEY`                                                                 |
 | `minimax-code`                   | `MINIMAX_CODE_API_KEY`                                                              |
 | `minimax-code-cn`                | `MINIMAX_CODE_CN_API_KEY`                                                           |
 | `minimax`                        | `MINIMAX_API_KEY`                                                                   |
+| `minimax-cn`                     | `MINIMAX_CN_API_KEY`                                                                |
 | `alibaba-coding-plan`            | `ALIBABA_CODING_PLAN_API_KEY`                                                       |
 | `sakana`                         | `SAKANA_API_KEY`, then `FUGU_API_KEY`                                               |
 | `sambanova`                      | `SAMBANOVA_API_KEY`                                                                 |
 | `scaleway`                       | `SCW_SECRET_KEY`, then `SCW_API_KEY`                                                |
 | `otari`                          | `OTARI_API_KEY`                                                                     |
+| `verda`                          | `VERDA_INFERENCE_API_KEY`                                                           |
 | `aimlapi`                        | `AIMLAPI_API_KEY`                                                                   |
 | `gitlab-duo`, `gitlab-duo-agent` | `GITLAB_TOKEN`                                                                      |
 | `opencode-zen`, `opencode-go`    | `OPENCODE_API_KEY`                                                                  |
@@ -240,7 +205,7 @@ For `xai-oauth`, `XAI_API_KEY` is accepted for an explicit request but does not 
 
 `cloudflare-workers-ai` serves Cloudflare's Clef decision models (`cloudflare-workers-ai/@cf/cloudflare/clef` and `cloudflare-workers-ai/@cf/cloudflare/clef-flash`) as `judge` models; assign one to the `judge` role to use it. `/login cloudflare-workers-ai` prompts for a Cloudflare API token with Workers AI Read and Edit permissions (create one at `https://dash.cloudflare.com/profile/api-tokens`) and your account ID, then stores both together. To use environment variables, set `CLOUDFLARE_API_TOKEN` (or `CLOUDFLARE_AUTH_TOKEN`) and `CLOUDFLARE_ACCOUNT_ID`.
 
-`liquid` serves Liquid AI's decision models (`liquid/d1.1` and `liquid/d1-ultra`) as `judge` models; assign one to the `judge` role to use it. `/login liquid` prompts for an API key from `https://console.liquid.ai/` (Dashboard > API Keys); to use an environment variable, set `LIQUID_API_KEY`. Images sent to Liquid are resized to fit its 10,000 patches of 32×32 pixels per request.
+`liquid` serves Liquid AI's decision models (`liquid/d1.2`, `liquid/d1.2-ultra`, and the deprecated `liquid/d1.1` and `liquid/d1-ultra`) as `judge` models; assign one to the `judge` role to use it. `/login liquid` prompts for an API key from `https://console.liquid.ai/` (Dashboard > API Keys); to use an environment variable, set `LIQUID_API_KEY`. Images sent to Liquid are resized to fit its 10,000 patches of 32×32 pixels per request.
 
 `nace` serves Nace's Drex decision models (`nace/drex-max-v1.1`, `nace/drex-max-finance` and the text-only `nace/drex-v2.0`) as `judge` models; assign one to the `judge` role to use it. `/login nace` prompts for an API key from `https://console.nace.ai/dashboard/api-keys`; to use an environment variable, set `NACE_API_KEY`. The Drex Max models take up to 8 PNG, JPEG, or WebP images per request. Drex rejects any text that holds a base64 image, audio, video, or PDF data URL, so OMP replaces each one in the state, instructions, and criteria with a description such as `[image/png base64 data URL]`.
 
@@ -260,7 +225,7 @@ For Mistral, set `MISTRAL_API_KEY` to a key created on the Mistral console, or r
 
 `aistupidlevel` is the AI Stupid Level Smart Router, an OpenAI-compatible endpoint at `https://aistupidlevel.info/v1` that calls Claude, GPT, Gemini, DeepSeek, Kimi, and GLM models with your own provider keys, so each provider bills you directly. Create a router key at `https://aistupidlevel.info/router/keys`, add your provider keys in the same dashboard, then set `AISTUPIDLEVEL_API_KEY` or run `/login aistupidlevel`. The default model, `aistupidlevel/auto-coding`, is a routing mode: the router sends each request to the model with the best measured score on AI Stupid Level's coding benchmark (among statistically tied leaders, the cheapest by default). The other routing modes (`auto-reasoning`, `auto-tooling`, `auto-value`, `auto-cheapest`, and the rest listed at `https://aistupidlevel.info/router/docs#strategies`) choose by other measurements, and the other model ids `/v1/models` lists pin that one model. Every model is text only, with a 262,144-token context and a 64,000-token output cap, the smallest across the router's models. Thinking levels `minimal` through `max` are sent as `reasoning_effort`, which the router maps to the nearest level the chosen model supports; `off` sends `none`. Models carry no per-token price: each request costs what the chosen model's provider charges your key.
 
-OAuth-backed providers such as `anthropic`, `openai-codex`, `github-copilot`, `cursor`, `muse-code`, `ollama-cloud`, `qwen-portal`, `kimi-code`, `xai-oauth`, `wafer-serverless`, `google-gemini-cli`, `google-antigravity`, `devin`, and the GitLab providers (`gitlab-duo`, `gitlab-duo-agent`) are normally reached through `/login` rather than an environment variable. Interactive API-key logins exist too: `/login baseten`, `/login coreweave`, `/login modal`, `/login sakana`, `/login singularityapi-dev`, and `/login singularityapi-tech` prompt for a dashboard/API key (`coreweave` additionally requires `COREWEAVE_PROJECT` for the `OpenAI-Project` header). See [Environment variables](./environment-variables.md) for search-tool and configuration variables not listed here.
+OAuth-backed providers such as `anthropic`, `openai-codex`, `github-copilot`, `cursor`, `muse-code`, `ollama-cloud`, `qwen-portal`, `kimi-code-global` (Kimi Code, kimi.ai), `kimi-code` (Kimi Code mainland China, kimi.com), `xai-oauth`, `wafer-serverless`, `devin`, and the GitLab providers (`gitlab-duo`, `gitlab-duo-agent`) are normally reached through `/login` rather than an environment variable; the two Kimi Code providers additionally accept API-key auth via `KIMI_API_KEY` (`kimi-code`) or `KIMI_CODE_GLOBAL_API_KEY` (`kimi-code-global`). Interactive API-key logins exist too: `/login baseten`, `/login coreweave`, `/login modal`, `/login sakana`, `/login singularityapi-dev`, and `/login singularityapi-tech` prompt for a dashboard/API key (`coreweave` additionally requires `COREWEAVE_PROJECT` for the `OpenAI-Project` header). See [Environment variables](./environment-variables.md) for search-tool and configuration variables not listed here.
 
 `/login kiro` signs in with AWS IAM Identity Center, a Builder ID, a `ksk_…` API key, or a Google or GitHub account. Google and GitHub use Kiro's device sign-in, which shows a link to `app.kiro.dev` and a one-time code, so it also works over SSH. See [Kiro](./kiro.md) for details.
 
@@ -322,7 +287,7 @@ disabledProviders:
    - groq
 ```
 
-Provider IDs are matched exactly. Disable `google` to hide the Google Gemini API provider; the OAuth-backed Google providers `google-gemini-cli` and `google-antigravity` are separate IDs and must be disabled individually. Disable `ollama`, `llama.cpp`, or `lm-studio` to stop local discovery for that engine.
+Provider IDs are matched exactly. Disable `ollama`, `llama.cpp`, or `lm-studio` to stop local discovery for that engine.
 
 `disabledProviders` applies uniformly to:
 
@@ -396,7 +361,7 @@ For the example above:
 - `anthropic` and `openai` are additionally disabled under `~/projects/sensitive`.
 - `openrouter` is additionally disabled under `~/work/client-a` and `~/work/client-b`.
 
-Path scopes are resolved **after** the settings merge. Because a higher-precedence layer replaces the whole array, a project-level `disabledProviders` array drops any scoped entries that only existed in the global array. `enabledModels` and `enabledProviders` also support this form. See [Settings](./settings.md) for details.
+Path scopes are resolved **after** the settings merge. Because a higher-precedence layer replaces the whole array, a project-level `disabledProviders` array drops any scoped entries that only existed in the global array. `enabledModels` also supports this form. See [Settings](./settings.md) for details.
 
 ## Provider IDs vs discovery provider IDs
 
@@ -408,11 +373,9 @@ Path scopes are resolved **after** the settings merge. Because a higher-preceden
 | Entry type            | Examples                                                                      | Effect                                                          |
 | --------------------- | ----------------------------------------------------------------------------- | --------------------------------------------------------------- |
 | Model provider ID     | `anthropic`, `openai`, `google`, `groq`, `openrouter`, `ollama`, `my-gateway` | Removes that provider's models from availability.               |
-| Discovery provider ID | `native`, `claude`, `codex`, `gemini`, `agents`, `github`                     | Stops that discovery source from contributing capability items. |
+| Discovery provider ID | `native`, `claude`, `codex`, `agents`, `opencode`                           | Stops that discovery source from contributing capability items. |
 
-`enabledProviders` controls opt-in user-level foreign discovery sources; it is not a model-provider allowlist. Project-level foreign sources have separate discovery behavior. Use model settings to narrow model selection.
-
-Watch the related names. The Google Gemini **API** models use the model provider ID `google`; `gemini` is a **discovery** provider ID (the source that reads `GEMINI.md`), not the Google model provider. Use discovery IDs only when you intend to disable an entire config source. See [Context files](./context-files.md) for the discovery-provider side.
+Watch the related names. The Google Gemini **API** models use the model provider ID `google`; discovery provider IDs such as `claude` or `codex` name config sources, not model providers. Use discovery IDs only when you intend to disable an entire config source. See [Context files](./context-files.md) for the discovery-provider side.
 
 ## Custom providers in `models.yml`
 
@@ -498,6 +461,6 @@ disabledProviders:
 
 **A provider still appears even though I disabled it.** `disabledProviders` arrays are replaced, not merged: a project `<project>/.omp/config.yml` array fully overrides the global one. Verify the _effective_ list for the directory you are in (path-scoped entries only apply at or under their configured path), and confirm the ID is spelled exactly. Use `omp config get disabledProviders` to inspect the merged value (see [Settings](./settings.md)).
 
-**A discovery provider name had no effect on models (or vice-versa).** The ID namespace is shared. `gemini`, `codex`, `claude`, `native`, and `agents` are discovery-source IDs; the Google model backend is `google`. Make sure you are disabling the right kind of provider.
+**A discovery provider name had no effect on models (or vice-versa).** The ID namespace is shared. `codex`, `claude`, `native`, and `agents` are discovery-source IDs; the Google model backend is `google`. Make sure you are disabling the right kind of provider.
 
 **A custom `models.yml` provider does not load.** A YAML or schema error makes the registry skip the custom file. Validate the file with `omp models` (use `omp models find <substr>` to scope it to one provider). A provider with custom `models` needs `baseUrl`, authentication (`apiKey`, unless `auth: none` or `auth: oauth`), and `api` at provider level or on every model. A provider with no models is also valid when it defines at least one supported override (`baseUrl`, `headers`, `apiKey`, `auth: none`, `compat`, `disableStrictTools`, `guardrailIdentifier`, `requestMetadata`, `remoteCompaction`, `modelOverrides`, or `discovery`). Discovery providers may omit `models`, but need provider-level `api` unless `discovery.type` is `proxy`. An explicit `ollama`, `lm-studio`, or `llama.cpp` entry intentionally replaces built-in discovery for that ID. See [Model and Provider Configuration](./models.md).

@@ -98,6 +98,8 @@ export interface MockResponse {
 	usage?: Partial<Omit<Usage, "cost">> & { cost?: Partial<Usage["cost"]> };
 	/** Service tier the mock reports serving the turn, as a real provider's response echo would. */
 	serviceTier?: ServiceTier;
+	/** Model the mock reports serving the turn, as a router's reply would name it. */
+	upstreamModel?: string;
 	/** Pre-set responseId. */
 	responseId?: string;
 	/** If set, the stream emits a terminal error event instead of completing. */
@@ -112,7 +114,10 @@ export interface MockResponse {
 	responseHeaders?: Readonly<Record<string, string>>;
 	/** HTTP status code paired with {@link responseHeaders}. Defaults to 200. */
 	responseStatus?: number;
-	/** Pre-set requestId surfaced via {@link ProviderResponseMetadata.requestId}. */
+	/**
+	 * Pre-set request id: surfaced as {@link ProviderResponseMetadata.requestId}
+	 * and on the reply's `requestId`, as real providers report it.
+	 */
 	responseRequestId?: string;
 }
 
@@ -378,6 +383,7 @@ async function runMock(
 		provider: model.provider,
 		model: model.id,
 		responseId: response.responseId,
+		requestId: response.responseRequestId,
 		usage: emptyUsage(),
 		stopReason: "stop",
 		timestamp: startedAt,
@@ -416,6 +422,7 @@ async function runMock(
 	partial.errorMessage = response.errorMessage;
 	partial.usage = mergeUsage(response.usage);
 	partial.serviceTier = response.serviceTier;
+	partial.upstreamModel = response.upstreamModel;
 	partial.duration = performance.now() - perfStart;
 
 	if (reason === "aborted" || reason === "error") {

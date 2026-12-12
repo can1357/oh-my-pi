@@ -1,18 +1,28 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { MessageChannel, type MessagePort, receiveMessageOnPort } from "node:worker_threads";
+import type * as WorkerThreads from "node:worker_threads";
+import type { MessagePort } from "node:worker_threads";
+
+// Lazy loader: keeps node:worker_threads off CLI startup until the Bun Worker fallback spawns.
+let workerThreadsCache: typeof WorkerThreads | undefined;
+function workerThreads(): typeof WorkerThreads {
+	if (!workerThreadsCache) workerThreadsCache = require("node:worker_threads") as typeof WorkerThreads;
+	return workerThreadsCache;
+}
 import { isRecord, logger, Snowflake, workerHostEntry } from "@oh-my-pi/pi-utils";
 import {
 	createWorkerHandle,
 	createWorkerSubprocess,
+	listenWorkerErrors,
+	logWorkerMessage,
 	resolveWorkerSpawnCmd,
 	workerEnvFromParent,
 } from "../../subprocess/worker-client";
 import { registerOnBoard } from "../../daemon/client";
 import type { ToolSession } from "../../tools";
 import { ToolAbortError } from "../../tools/tool-errors";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../../tools/tool-errors";
 import { safeSend as safeSendIpc } from "../../utils/ipc";
 import { EVAL_TIMEOUT_PAUSE_OP, EVAL_TIMEOUT_RESUME_OP } from "../bridge-timeout";
 import { getEnabledEvalPreludes } from "../preludes";
@@ -23,36 +33,48 @@ import {
 	EvalKernelNotRunningError,
 	formatKernelRestartNotice,
 	type SessionOwners,
+	settleSessionReset,
 } from "../executor-base";
 import { shouldDetachKernel } from "../py/spawn-options";
 import { updateEvalState } from "../state";
-import type { EvalShadowCellSession } from "../speculation/cell-session";
-import { getActiveEvalShadowCell } from "../speculation/runtime-context";
-import type { ShadowPlan } from "../speculation/types";
-import type { EvalDisplayOutput, EvalToolDescriptor, EvalToolInvokeResult } from "../types";
-import { type ShadowSnapshot, shadowSnapshotDigest } from "./shared/runtime";
-import { projectJavaScriptShadowPlan } from "./speculation";
-import { callSessionTool, type JsStatusEvent } from "./tool-bridge";
+import type { CellTouchLog } from "../touch-log";
+import {
+	type EvalDisplayOutput,
+	type EvalToolDescriptor,
+	type EvalToolInvokeResult,
+	parseEvalToolDescriptors,
+} from "../types";
+import { BUN_STUB_MESSAGE, jsKernelEnv } from "./kernel-env";
+import { callSessionTool, describeBridgeCall, type JsStatusEvent } from "./tool-bridge";
+import type { FileChange } from "../../tools/file-changes";
 // Coding-agent binary/bundle workers route through the CLI entrypoint with a
 // hidden argv mode, so compiled/npm builds only need one JavaScript entry.
-import type {
-	EvalPreludeSource,
-	JsToolRequest,
-	RunErrorPayload,
-	SessionSnapshot,
-	WorkerInbound,
-	WorkerOutbound,
-	WorkerOutboxMessage,
+import {
+	type EvalPreludeSource,
+	errorFromRunPayload,
+	type JsToolRequest,
+	type RunErrorPayload,
+	type RunTouchLog,
+	evalErrorPayload,
+	type SessionSnapshot,
+	type WorkerInbound,
+	type WorkerOutbound,
+	type WorkerOutboxMessage,
 } from "./worker-protocol";
 
 export { rewriteImports, wrapCode } from "./shared/rewrite-imports";
 
 export interface VmRunState {
 	signal?: AbortSignal;
+	parentToolCallId?: string;
 	onText?: (chunk: string) => void;
 	onDisplay?: (output: EvalDisplayOutput) => void;
 	/** Shows the user `out://` replies of the run's bridged tool calls; absent, those calls are refused. */
 	onReply?: (text: string) => void;
+	/** Each file the run's `sh()` and `write()` calls change. */
+	onFileChange?: (change: FileChange) => void;
+	/** Host-side collector, never serialized into the worker. */
+	touchLog?: CellTouchLog;
 }
 
 /** Isolated runtime transport used by the context manager and startup regression fixtures. */
@@ -69,6 +91,30 @@ export interface JsEvalWorkerHandle {
 	terminate(): Promise<void>;
 }
 
+/**
+ * How a cancelled run ended, carried to the executor so the cell says it: unwound with its runtime kept, or with the
+ * worker killed. Message and name are the cancellation's own.
+ */
+export class JsRunStoppedError extends Error {
+	constructor(
+		reason: Error,
+		/** Whether the worker, and every global of the session with it, is gone. */
+		readonly workerKilled: boolean,
+		/** The host calls the run was waiting on when it was cancelled (`tab.run() on tab "main"`). */
+		readonly during: string | undefined,
+	) {
+		super(reason.message, { cause: reason });
+		this.name = reason.name;
+	}
+}
+
+/** A host call a run has in flight. */
+interface BridgeCall {
+	controller: AbortController;
+	name: string;
+	args: unknown;
+}
+
 /** Startup dependencies overridden by tests to exercise process-to-Worker recovery. */
 export interface JsEvalWorkerFactories {
 	/** `sessionId` is the agent session the subprocess is listed under on the daemon board. */
@@ -80,12 +126,11 @@ interface PendingRun {
 	runId: string;
 	runState: VmRunState;
 	toolSession: ToolSession;
-	shadowCell?: EvalShadowCellSession;
 	/** The cell's `timeout` in ms, handed to prelude calls as their default budget. */
 	cellTimeoutMs?: number;
 	resolve(value: { value: unknown }): void;
 	reject(error: Error): void;
-	toolCalls: Map<string, AbortController>;
+	toolCalls: Map<string, BridgeCall>;
 	/**
 	 * Host calls currently inside a `deferExternalAbort` phase — `agent()`
 	 * isolation worktree setup and merge/cherry-pick, which ignore their abort
@@ -98,6 +143,8 @@ interface PendingRun {
 	deferDrained?: PromiseWithResolvers<void>;
 	/** Set once the turn was cancelled; blocks new bridge calls during the drain. */
 	aborted: boolean;
+	/** Resolves once the worker reports a run it finished after the cancellation: its runtime unwound on its own. */
+	unwound?: PromiseWithResolvers<void>;
 	/**
 	 * A worker `result` withheld because the cell still has bridge calls in
 	 * flight. `#runOne` reports a finished run without awaiting its pending
@@ -120,8 +167,6 @@ interface JsSession {
 	state: "alive" | "dead";
 	stateSessions: Set<ToolSession>;
 	pending: Map<string, PendingRun>;
-	pendingSnapshots: Map<string, PromiseWithResolvers<Extract<WorkerOutbound, { type: "shadow-snapshot" }>>>;
-	pendingShadowRuns: Map<string, PromiseWithResolvers<Extract<WorkerOutbound, { type: "shadow-run" }>>>;
 	ownerIds: Set<string>;
 	hasFallbackOwner: boolean;
 }
@@ -184,33 +229,17 @@ export async function executeInVmContext(options: {
 	code: string;
 	filename: string;
 	timeoutMs?: number;
+	/** Where the run logs what it changes (`shared/file-tracking.ts`). */
+	touchLog?: RunTouchLog;
 	runState: VmRunState;
 }): Promise<{ value: unknown }> {
 	const { sessionKey } = options;
-	if (options.reset) {
-		// Coalesce concurrent resets: an existing in-flight reset already
-		// produces a fresh context, so a follow-up `reset: true` cell should
-		// just wait for it rather than failing the user-visible call.
-		const inFlight = resettingSessions.get(sessionKey);
-		if (inFlight) await inFlight.catch(() => undefined);
-		else {
-			const resetPromise = resetVmContext(sessionKey);
-			resettingSessions.set(
-				sessionKey,
-				resetPromise.then(() => undefined),
-			);
-			try {
-				await resetPromise;
-			} finally {
-				resettingSessions.delete(sessionKey);
-			}
-		}
-	} else {
-		// Internal coordination: wait for any in-flight reset to settle and
-		// then run on the freshly-rebuilt context.
-		const inFlight = resettingSessions.get(sessionKey);
-		if (inFlight) await inFlight.catch(() => undefined);
-	}
+	const resetting = settleSessionReset(
+		resettingSessions,
+		sessionKey,
+		options.reset ? () => resetVmContext(sessionKey) : undefined,
+	);
+	if (resetting) await resetting;
 	const session = await acquireSession(
 		sessionKey,
 		{
@@ -245,6 +274,7 @@ export async function invokeJsTool(
 	options: {
 		sessionKey: string;
 		session: ToolSession;
+		parentToolCallId?: string;
 		signal?: AbortSignal;
 	},
 ): Promise<EvalToolInvokeResult | { ok: true; tools: EvalToolDescriptor[]; missing: string[] }> {
@@ -256,7 +286,7 @@ export async function invokeJsTool(
 	let envelope: unknown;
 	const pending: PendingRun = {
 		runId,
-		runState: { signal: options.signal },
+		runState: { signal: options.signal, parentToolCallId: options.parentToolCallId },
 		toolSession: options.session,
 		resolve,
 		reject,
@@ -272,7 +302,7 @@ export async function invokeJsTool(
 		pending.aborted = true;
 		pending.settled = true;
 		const error = abortReasonError(options.signal?.reason, "Tool invocation aborted");
-		for (const controller of pending.toolCalls.values()) controller.abort(error);
+		for (const call of pending.toolCalls.values()) call.controller.abort(error);
 		reject(error);
 	};
 	if (options.signal?.aborted) onAbort();
@@ -296,114 +326,14 @@ export async function invokeJsTool(
 		return { ok: true, value: envelope.value };
 	}
 
-	const rawTools = Array.isArray(envelope.tools) ? envelope.tools : [];
-	const tools: EvalToolDescriptor[] = [];
-	for (const rawTool of rawTools) {
-		if (!isRecord(rawTool)) continue;
-		const { name, description, parameters } = rawTool;
-		if (typeof name !== "string" || typeof description !== "string" || !isRecord(parameters)) continue;
-		tools.push({ name, description, parameters, language: "js" });
-	}
-	const missing = Array.isArray(envelope.missing)
-		? envelope.missing.filter((name): name is string => typeof name === "string")
-		: [];
-	return { ok: true, tools, missing };
+	return { ok: true, ...parseEvalToolDescriptors(envelope, "js") };
 }
 
-/**
- * Captures a retained runtime's safe user-global snapshot without executing user
- * code. A busy runtime returns `null`; callers must execute normally.
- */
-export async function snapshotVmContext(options: {
-	sessionKey: string;
-	cwd: string;
-	sessionId: string;
-	localRoots?: Record<string, string>;
-	timeoutMs?: number;
-}): Promise<ShadowSnapshot | null> {
-	const session = sessions.get(options.sessionKey);
-	if (session?.state !== "alive") return null;
-	const id = `snapshot-${Snowflake.next()}`;
-	const deferred = Promise.withResolvers<Extract<WorkerOutbound, { type: "shadow-snapshot" }>>();
-	session.pendingSnapshots.set(id, deferred);
-	try {
-		session.worker.send({
-			type: "shadow-snapshot",
-			id,
-			snapshot: {
-				cwd: options.cwd,
-				sessionId: options.sessionId,
-				localRoots: options.localRoots,
-				packageRoot: session.packageRoot,
-				packageEnvironment: session.packageEnvironment,
-			},
-		});
-		const reply = await raceWithTimeout(
-			deferred.promise,
-			options.timeoutMs ?? WORKER_INIT_TIMEOUT_MS,
-			"JS shadow snapshot timed out",
-		);
-		return reply.eligible ? (reply.snapshot ?? null) : null;
-	} finally {
-		session.pendingSnapshots.delete(id);
-	}
-}
-
-export interface JavaScriptShadowPlanningResult {
-	snapshot: ShadowSnapshot;
-	digest: string;
-	plan: ShadowPlan;
-}
-
-/**
- * Retained-only planning seam. It never starts a worker and never executes the
- * candidate source; unavailable or busy runtimes fall back to normal eval.
- */
-export async function shadowPlanIfPresent(options: {
-	sessionKey: string;
-	cwd: string;
-	sessionId: string;
-	code: string;
-	localRoots?: Record<string, string>;
-	timeoutMs?: number;
-}): Promise<JavaScriptShadowPlanningResult | null> {
-	const snapshot = await snapshotVmContext(options);
-	if (!snapshot) return null;
-	return {
-		snapshot,
-		digest: shadowSnapshotDigest(snapshot),
-		plan: await projectJavaScriptShadowPlan(options.code, {
-			snapshot: snapshot.values,
-			initialGlobals: snapshot.initialGlobals,
-		}),
-	};
-}
-
-/**
- * Atomically rechecks a retained runtime's snapshot before starting a real
- * cell. `null` means the caller must discard speculative outcomes and use the
- * normal execution path.
- */
-export async function runIfSnapshotMatches(options: {
-	sessionKey: string;
-	sessionId: string;
-	cwd: string;
-	session: ToolSession;
-	localRoots?: Record<string, string>;
-	code: string;
-	filename: string;
-	runState: VmRunState;
-	expectedRevision: number;
-	expectedDigest: string;
-}): Promise<{ value: unknown } | null> {
-	const session = sessions.get(options.sessionKey);
-	if (session?.state !== "alive") return null;
-	try {
-		return await runOnce(session, options);
-	} catch (error) {
-		if (error instanceof ToolError && error.message === "JS shadow snapshot changed") return null;
-		throw error;
-	}
+/** A retained (or starting) VM can still run timers that write its original workspace. */
+export function hasVmContextOwnedBy(owner: string): boolean {
+	for (const vm of sessions.values()) if (vm.ownerIds.has(owner)) return true;
+	for (const startup of startingSessions.values()) if (startup.ownerIds.has(owner)) return true;
+	return false;
 }
 
 /** Whether `sessionKey` has a retained, live JS worker. */
@@ -500,8 +430,6 @@ export async function smokeTestJsEvalWorker(): Promise<void> {
 		state: "alive",
 		stateSessions: new Set(),
 		pending: new Map(),
-		pendingSnapshots: new Map(),
-		pendingShadowRuns: new Map(),
 		ownerIds: new Set(),
 		hasFallbackOwner: false,
 	};
@@ -510,9 +438,57 @@ export async function smokeTestJsEvalWorker(): Promise<void> {
 		if (worker.mode !== "process") {
 			throw new Error("JS eval worker smoke fell back from the isolated subprocess");
 		}
+		// `bun` in the kernel must be a real bun or the stub that says bun is missing, never
+		// this executable: in a compiled omp with no bun on PATH, Bun's shell would otherwise
+		// resolve `bun` to omp (kernel-env.ts). `--version` is the only word that ever follows
+		// `bun` here, so a regression prints omp's version, never starts an agent.
+		const output = await smokeRun(session, {
+			runId: "smoke-bun",
+			code: "const r = await Bun.$`bun --version`.nothrow().quiet(); console.log(JSON.stringify({ exitCode: r.exitCode, stdout: r.stdout.toString().trim(), stderr: r.stderr.toString().trim() }));",
+		});
+		const probe: unknown = JSON.parse(output.trim().split("\n").at(-1) ?? "null");
+		const realBun =
+			isRecord(probe) &&
+			probe.exitCode === 0 &&
+			typeof probe.stdout === "string" &&
+			/^\d+\.\d+\.\d+/.test(probe.stdout);
+		const stub =
+			isRecord(probe) &&
+			probe.exitCode === 127 &&
+			typeof probe.stderr === "string" &&
+			probe.stderr.includes(BUN_STUB_MESSAGE);
+		if (!realBun && !stub) {
+			throw new Error(
+				`JS eval worker smoke: \`bun --version\` in the kernel reached neither bun nor the bun stub: ${JSON.stringify(probe)}`,
+			);
+		}
 	} finally {
 		await worker.terminate().catch(() => undefined);
 	}
+}
+
+/** Run one cell in a smoke session and return what it printed; the worker speaks the run protocol directly. */
+function smokeRun(session: JsSession, run: { runId: string; code: string }): Promise<string> {
+	const { promise, resolve, reject } = Promise.withResolvers<string>();
+	let text = "";
+	const unsubscribe = session.worker.onMessage(msg => {
+		if (msg.type === "text" && msg.runId === run.runId) {
+			text += msg.chunk;
+			return;
+		}
+		if (msg.type !== "result" || msg.runId !== run.runId) return;
+		unsubscribe();
+		if (msg.ok) resolve(text);
+		else reject(errorFromPayload(msg.error));
+	});
+	session.worker.send({
+		type: "run",
+		runId: run.runId,
+		code: run.code,
+		filename: `${run.runId}.ts`,
+		snapshot: { cwd: session.cwd, sessionId: session.sessionId },
+	});
+	return raceWithTimeout(promise, WORKER_INIT_TIMEOUT_MS, "JS eval worker smoke cell timed out");
 }
 
 function javascriptPreludeSources(session: ToolSession): EvalPreludeSource[] {
@@ -536,9 +512,8 @@ async function runOnce(
 		code: string;
 		filename: string;
 		timeoutMs?: number;
+		touchLog?: RunTouchLog;
 		runState: VmRunState;
-		expectedRevision?: number;
-		expectedDigest?: string;
 	},
 ): Promise<{ value: unknown }> {
 	const runId = `r-${Snowflake.next()}`;
@@ -547,7 +522,6 @@ async function runOnce(
 		runId,
 		runState: options.runState,
 		toolSession: options.session,
-		shadowCell: getActiveEvalShadowCell(),
 		cellTimeoutMs: options.timeoutMs ?? 0,
 		resolve,
 		reject,
@@ -561,22 +535,28 @@ async function runOnce(
 	const onAbort = (): void => {
 		const reason = options.runState.signal?.reason;
 		const abortError = abortReasonError(reason, "Execution aborted");
+		const during = describeRunningCalls(pending);
+		// The runtime was only waiting on host work (a finished run counts): failing that work lets it unwind.
+		const awaitingHost = pending.toolCalls.size > 0 || pending.heldResult !== undefined;
 		// Stop delegated work at once — this is what kills spawned subagents —
 		// and refuse further bridge calls so the drain below stays bounded to
 		// phases that had already started.
 		pending.aborted = true;
-		for (const ctrl of pending.toolCalls.values()) ctrl.abort(abortError);
+		pending.unwound = Promise.withResolvers<void>();
+		// The worker already finished the run; only its host calls were left.
+		if (pending.heldResult) pending.unwound.resolve();
+		for (const call of pending.toolCalls.values()) call.controller.abort(abortError);
 		// A critical host phase ignores its abort once started (isolation
-		// worktree setup, merge/cherry-pick). Killing the worker now would
-		// settle the cell on top of a git operation still in progress, so wait
-		// for it. Hard-kill is still the only way to interrupt synchronous user
-		// code, hence it stays the terminal step either way.
+		// worktree setup, merge/cherry-pick). Settling the cell now would
+		// return it on top of a git operation still in progress, so wait
+		// for it first.
 		const drained = pending.deferDepth > 0 ? pending.deferDrained?.promise : undefined;
+		const stop = { error: abortError, during, awaitingHost };
 		if (drained) {
-			void drained.then(() => killSessionFor(session, abortError, { force: true }));
+			void drained.then(() => stopAbortedRun(session, pending, stop));
 			return;
 		}
-		void killSessionFor(session, abortError, { force: true });
+		void stopAbortedRun(session, pending, stop);
 	};
 
 	if (options.runState.signal?.aborted) {
@@ -596,33 +576,14 @@ async function runOnce(
 			packageRoot: session.packageRoot,
 			packageEnvironment: session.packageEnvironment,
 		};
-		if (options.expectedRevision !== undefined && options.expectedDigest !== undefined) {
-			const id = `shadow-run-${Snowflake.next()}`;
-			const admission = Promise.withResolvers<Extract<WorkerOutbound, { type: "shadow-run" }>>();
-			session.pendingShadowRuns.set(id, admission);
-			try {
-				session.worker.send({
-					type: "run-if-snapshot-matches",
-					id,
-					runId,
-					code: options.code,
-					filename: options.filename,
-					snapshot,
-					expectedRevision: options.expectedRevision,
-					expectedDigest: options.expectedDigest,
-				});
-				const reply = await raceWithTimeout(
-					admission.promise,
-					WORKER_INIT_TIMEOUT_MS,
-					"JS shadow admission timed out",
-				);
-				if (!reply.eligible) throw new ToolError("JS shadow snapshot changed");
-			} finally {
-				session.pendingShadowRuns.delete(id);
-			}
-		} else {
-			session.worker.send({ type: "run", runId, code: options.code, filename: options.filename, snapshot });
-		}
+		session.worker.send({
+			type: "run",
+			runId,
+			code: options.code,
+			filename: options.filename,
+			snapshot,
+			touchLog: options.touchLog,
+		});
 		return await promise;
 	} finally {
 		options.runState.signal?.removeEventListener("abort", onAbort);
@@ -672,8 +633,6 @@ async function acquireSession(
 			state: "alive",
 			stateSessions: new Set(),
 			pending: new Map(),
-			pendingSnapshots: new Map(),
-			pendingShadowRuns: new Map(),
 			ownerIds: new Set(),
 			hasFallbackOwner: false,
 		};
@@ -757,8 +716,13 @@ async function initWorker(session: JsSession, snapshot: SessionSnapshot, timeout
 		}
 		// Worker died after a successful handshake: tear the session down so the
 		// in-flight run (and the next acquire) fail fast instead of hanging on a
-		// worker that will never reply.
-		void killSessionFor(session, error, { force: true });
+		// worker that will never reply. The cell's error says what died and what it was doing.
+		const during = [...session.pending.values()].map(describeRunningCalls).find(calls => calls !== undefined);
+		const crashed = new ToolError(
+			`JS worker crashed${during ? ` while ${during} ran` : ""}: ${error.message}; earlier state gone`,
+			{ cause: error },
+		);
+		void killSessionFor(session, crashed, { force: true });
 	});
 	try {
 		// Attach listeners and send init before awaiting ready. The worker now
@@ -790,19 +754,16 @@ function handleSessionMessage(session: JsSession, msg: WorkerOutbound): void {
 		case "tool-call":
 			void handleToolCall(session, msg);
 			return;
+		case "tool-cancel":
+			// Abort just that call; the run, and its other calls, carry on.
+			session.pending
+				.get(msg.runId)
+				?.toolCalls.get(msg.id)
+				?.controller.abort(new Error("Tool call cancelled by the cell"));
+			return;
 		case "result":
 			settlePending(session, msg);
 			return;
-		case "shadow-snapshot": {
-			const pending = session.pendingSnapshots.get(msg.id);
-			if (pending) pending.resolve(msg);
-			return;
-		}
-		case "shadow-run": {
-			const pending = session.pendingShadowRuns.get(msg.id);
-			if (pending) pending.resolve(msg);
-			return;
-		}
 		case "log":
 			logWorkerMessage(msg);
 			return;
@@ -853,15 +814,17 @@ async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, {
 		return;
 	}
 	const ctrl = new AbortController();
-	pending.toolCalls.set(msg.id, ctrl);
+	pending.toolCalls.set(msg.id, { controller: ctrl, name: msg.name, args: msg.args });
 	try {
 		const value = await callSessionTool(msg.name, msg.args, {
 			session: pending.toolSession,
+			parentToolCallId: pending.runState.parentToolCallId,
 			signal: ctrl.signal,
 			cellTimeoutMs: pending.cellTimeoutMs,
-			identity: msg.identity,
-			shadowCell: pending.shadowCell,
 			onReply: pending.runState.onReply,
+			onText: pending.runState.onText,
+			onFileChange: pending.runState.onFileChange,
+			touchLog: pending.runState.touchLog,
 			emitStatus: (event: JsStatusEvent) => {
 				trackDeferPhase(pending, event);
 				pending.runState.onDisplay?.({ type: "status", event });
@@ -869,7 +832,7 @@ async function handleToolCall(session: JsSession, msg: Extract<WorkerOutbound, {
 		});
 		safeSend(session, { type: "tool-reply", id: msg.id, reply: { ok: true, value } });
 	} catch (error) {
-		safeSend(session, { type: "tool-reply", id: msg.id, reply: { ok: false, error: toErrorPayload(error) } });
+		safeSend(session, { type: "tool-reply", id: msg.id, reply: { ok: false, error: evalErrorPayload(error) } });
 	} finally {
 		pending.toolCalls.delete(msg.id);
 		// Last call of a run whose worker result was withheld: settle it now.
@@ -894,9 +857,12 @@ function finishPending(pending: PendingRun, msg: Extract<WorkerOutbound, { type:
 function settlePending(session: JsSession, msg: Extract<WorkerOutbound, { type: "result" }>): void {
 	const pending = session.pending.get(msg.runId);
 	if (!pending || pending.settled) return;
-	// Once the turn is cancelled the scheduled kill is the sole settler, so a
-	// late worker result can't cut the abort drain short.
-	if (pending.aborted) return;
+	// Once the turn is cancelled the stop is the sole settler, so a late worker
+	// result can't cut the abort drain short; it only proves the runtime unwound.
+	if (pending.aborted) {
+		pending.unwound?.resolve();
+		return;
+	}
 	// A cell owns every bridge call it starts. The worker finishes a run without
 	// awaiting its outstanding tool calls, so `agent(...)` that is floated or
 	// caught would settle the run here — `runOnce` then drops the abort listener
@@ -907,6 +873,51 @@ function settlePending(session: JsSession, msg: Extract<WorkerOutbound, { type: 
 		return;
 	}
 	finishPending(pending, msg);
+}
+
+/** How long a cancelled run waiting on host calls gets to unwind once they fail, before its worker is killed. */
+const RUN_UNWIND_GRACE_MS = 1_000;
+
+/** The host calls `pending` is waiting on, as the cell wrote them; undefined when there are none. */
+function describeRunningCalls(pending: PendingRun): string | undefined {
+	const calls = [...pending.toolCalls.values()];
+	const first = calls[0];
+	if (!first) return undefined;
+	const call = describeBridgeCall(pending.toolSession, first.name, first.args, pending.cellTimeoutMs);
+	return calls.length > 1 ? `${call} and ${calls.length - 1} other call${calls.length > 2 ? "s" : ""}` : call;
+}
+
+/**
+ * Settle cancelled run `pending`. A run that was only waiting on host calls when it was cancelled keeps its worker:
+ * those calls fail inside the runtime now, without waiting for host work that may ignore its abort, and a runtime
+ * that then finishes the run within {@link RUN_UNWIND_GRACE_MS} keeps every global. Anything else (synchronous code,
+ * timers, a cell that catches the failure and carries on) is stopped the only way it can be: killing the worker.
+ */
+async function stopAbortedRun(
+	session: JsSession,
+	pending: PendingRun,
+	stop: { error: Error; during: string | undefined; awaitingHost: boolean },
+): Promise<void> {
+	if (pending.settled || session.state === "dead") return;
+	const { error, during } = stop;
+	const unwound = pending.unwound?.promise;
+	for (const id of pending.toolCalls.keys()) {
+		safeSend(session, { type: "tool-reply", id, reply: { ok: false, error: evalErrorPayload(error) } });
+	}
+	if (stop.awaitingHost && unwound) {
+		const grace = Promise.withResolvers<boolean>();
+		const timer = setTimeout(() => grace.resolve(false), RUN_UNWIND_GRACE_MS);
+		const settled = await Promise.race([unwound.then(() => true), grace.promise]);
+		clearTimeout(timer);
+		// A worker that died meanwhile settled the run with its own error.
+		if (pending.settled) return;
+		if (settled) {
+			pending.settled = true;
+			pending.reject(new JsRunStoppedError(error, false, during));
+			return;
+		}
+	}
+	await killSessionFor(session, new JsRunStoppedError(error, true, during), { force: true });
 }
 
 async function killSessionFor(session: JsSession, error: Error, options: { force: boolean }): Promise<void> {
@@ -932,7 +943,7 @@ async function killSession(session: JsSession, error: Error, options: { force: b
 	for (const pending of session.pending.values()) pending.aborted = true;
 	// Stop delegated host work at once; the runtime itself goes next.
 	for (const pending of session.pending.values()) {
-		for (const ctrl of pending.toolCalls.values()) ctrl.abort(error);
+		for (const call of pending.toolCalls.values()) call.controller.abort(error);
 	}
 	// Settle the runs only once the runtime is gone and everything it sent before has been handled:
 	// a cell's last output (often the only clue why it was killed) belongs to the cancelled run, and
@@ -946,10 +957,6 @@ async function killSession(session: JsSession, error: Error, options: { force: b
 		pending.reject(error);
 	}
 	session.pending.clear();
-	for (const pending of session.pendingSnapshots.values()) pending.reject(error);
-	session.pendingSnapshots.clear();
-	for (const pending of session.pendingShadowRuns.values()) pending.reject(error);
-	session.pendingShadowRuns.clear();
 }
 
 function markJsSessionAlive(session: JsSession, toolSession: ToolSession, environment: string | undefined): void {
@@ -979,30 +986,7 @@ function errorFromPayload(payload: RunErrorPayload): Error {
 		if (payload.stack) err.stack = payload.stack;
 		return err;
 	}
-	const ctor = payload.isToolError ? ToolError : Error;
-	const error = new ctor(payload.message);
-	if (payload.name) error.name = payload.name;
-	if (payload.stack) error.stack = payload.stack;
-	return error;
-}
-
-function toErrorPayload(error: unknown): RunErrorPayload {
-	if (error instanceof Error) {
-		return {
-			name: error.name,
-			message: error.message,
-			stack: error.stack,
-			isAbort: error.name === "AbortError" || error.name === "ToolAbortError",
-			isToolError: error instanceof ToolError || error.name === "ToolError",
-		};
-	}
-	return { message: String(error) };
-}
-
-function logWorkerMessage(msg: Extract<WorkerOutbound, { type: "log" }>): void {
-	if (msg.level === "debug") logger.debug(msg.msg, msg.meta);
-	else if (msg.level === "warn") logger.warn(msg.msg, msg.meta);
-	else logger.error(msg.msg, msg.meta);
+	return errorFromRunPayload(payload);
 }
 
 async function raceWithTimeout<T>(promise: Promise<T>, timeoutMs: number, reason: string): Promise<T> {
@@ -1044,9 +1028,12 @@ function bundledHostEntry(): string | null {
 function spawnBunWorker(): JsEvalWorkerHandle {
 	try {
 		const hostEntry = workerHostEntry() ?? bundledHostEntry();
+		// Both variants run model code under `jsKernelEnv`: the compiled binary's `bun` stub (kernel-env.ts).
+		const env = jsKernelEnv(workerEnvFromParent());
 		const worker = hostEntry
-			? new Worker(hostEntry, { type: "module", argv: ["__omp_worker_js_eval"] })
-			: new Worker(SOURCE_WORKER_ENTRY.href, { type: "module" });
+			? new Worker(hostEntry, { type: "module", argv: ["__omp_worker_js_eval"], env })
+			: new Worker(SOURCE_WORKER_ENTRY.href, { type: "module", env });
+		const { MessageChannel } = workerThreads();
 		const channel = new MessageChannel();
 		const outbox: WorkerOutboxMessage = { type: "outbox", port: channel.port2 };
 		worker.postMessage(outbox, [channel.port2]);
@@ -1062,7 +1049,7 @@ function spawnBunWorker(): JsEvalWorkerHandle {
 function spawnJsProcess(sessionId?: string): JsEvalWorkerHandle {
 	const spawned = createWorkerSubprocess<WorkerOutbound>({
 		spawnCommand: resolveWorkerSpawnCmd(JS_EVAL_PROCESS_ARG, { sameBuild: true }),
-		env: workerEnvFromParent(),
+		env: jsKernelEnv(workerEnvFromParent()),
 		exitLabel: "JS eval worker",
 		detached: shouldDetachKernel(process.platform),
 		reportCleanExit: true,
@@ -1145,18 +1132,11 @@ function wrapBunWorker(worker: Worker, outbox: MessagePort): JsEvalWorkerHandle 
 			return () => handlers.delete(handler);
 		},
 		onError(handler) {
-			const onError = (event: ErrorEvent): void => handler(errorFromWorkerEvent(event));
-			const onMessageError = (event: MessageEvent): void =>
-				handler(new ToolError(`JS eval worker message error: ${String(event.data)}`));
-			const onClose = (): void => handler(new Error("JS eval worker exited"));
-			worker.addEventListener("error", onError);
-			worker.addEventListener("messageerror", onMessageError);
-			worker.addEventListener("close", onClose);
-			return () => {
-				worker.removeEventListener("error", onError);
-				worker.removeEventListener("messageerror", onMessageError);
-				worker.removeEventListener("close", onClose);
-			};
+			return listenWorkerErrors(worker, handler, {
+				event: errorFromWorkerEvent,
+				messageError: data => new ToolError(`JS eval worker message error: ${String(data)}`),
+				exit: () => new Error("JS eval worker exited"),
+			});
 		},
 		async close() {
 			const { promise: closed, resolve } = Promise.withResolvers<boolean>();
@@ -1193,6 +1173,7 @@ function wrapBunWorker(worker: Worker, outbox: MessagePort): JsEvalWorkerHandle 
 			worker.terminate();
 			if (!outboxOpen) return;
 			outboxOpen = false;
+			const { receiveMessageOnPort } = workerThreads();
 			for (let received = receiveMessageOnPort(outbox); received; received = receiveMessageOnPort(outbox)) {
 				deliver(received.message);
 			}

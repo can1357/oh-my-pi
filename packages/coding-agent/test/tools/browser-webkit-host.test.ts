@@ -14,10 +14,15 @@ afterEach(async () => {
 	fake = undefined;
 });
 
+async function launch(mode?: Parameters<typeof createFakeHost>[0]) {
+	fake = await createFakeHost(mode);
+	host = await WebKitHost.launch(fake.executable);
+	return { fake, host };
+}
+
 describe("WebKitHost", () => {
 	it("greets a child process over its standard streams and correlates its answers by id", async () => {
-		fake = await createFakeHost();
-		host = await WebKitHost.launch(fake.executable);
+		const { fake, host } = await launch();
 		// The welcome's ops arrived through stdout: native DOM reads are on for this host.
 		expect(host.client.supports("dom")).toBe(true);
 
@@ -44,8 +49,7 @@ describe("WebKitHost", () => {
 	});
 
 	it("fails pending and later requests as a dropped connection when the child exits", async () => {
-		fake = await createFakeHost();
-		host = await WebKitHost.launch(fake.executable);
+		const { host } = await launch();
 		const pending = host.client.request({ op: "hang" }).catch((error: unknown) => error);
 		const dying = host.client.request({ op: "die" }).catch((error: unknown) => error);
 
@@ -69,29 +73,22 @@ describe("WebKitHost", () => {
 		expect(absent).toBeInstanceOf(WebKitUnavailableError);
 	});
 
-	it("waits for a host that greets after a socket peer's limit, as on a first launch on macOS", async () => {
+	it.each([true, false])("handles a slow or absent greeting (answers: %s)", async answers => {
 		fake = await createFakeHost("late-welcome");
 		vi.useFakeTimers();
 		try {
 			const launching = WebKitHost.launch(fake.executable);
-			vi.advanceTimersByTime(11_000);
-			await fake.welcome();
-			host = await launching;
-			expect(host.client.connected).toBe(true);
-		} finally {
-			vi.useRealTimers();
-		}
-	});
-
-	it("reports a host that never answers the greeting as unavailable", async () => {
-		fake = await createFakeHost("late-welcome");
-		vi.useFakeTimers();
-		try {
-			const launching = WebKitHost.launch(fake.executable).catch((error: unknown) => error);
-			vi.advanceTimersByTime(60_000);
-			const failure = await launching;
-			expect(failure).toBeInstanceOf(WebKitUnavailableError);
-			expect((failure as Error).message).toContain("did not answer the greeting in time");
+			if (answers) {
+				vi.advanceTimersByTime(11_000);
+				await fake.welcome();
+				host = await launching;
+				expect(host.client.connected).toBe(true);
+			} else {
+				const failure = launching.catch((error: unknown) => error);
+				vi.advanceTimersByTime(60_000);
+				expect(await failure).toBeInstanceOf(WebKitUnavailableError);
+				expect(((await failure) as Error).message).toContain("did not answer the greeting in time");
+			}
 		} finally {
 			vi.useRealTimers();
 		}
@@ -111,8 +108,7 @@ describe("WebKitHost", () => {
 	});
 
 	it("kills a host that keeps running after its input closed", async () => {
-		fake = await createFakeHost("ignore-eof");
-		host = await WebKitHost.launch(fake.executable);
+		const { fake, host } = await launch("ignore-eof");
 		const pid = await fake.pid();
 		await host.close();
 		expect(await fake.sawEndOfInput()).toBe(true);

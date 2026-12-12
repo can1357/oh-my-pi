@@ -4,21 +4,29 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { clearCustomApis, registerCustomApi } from "@oh-my-pi/pi-ai/api-registry";
 import { stream, streamSimple } from "@oh-my-pi/pi-ai/stream";
-import type { AssistantMessage, FetchImpl, Model, ModelSpec } from "@oh-my-pi/pi-ai/types";
+import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { createRequestDebugSession } from "@oh-my-pi/pi-ai/utils/request-debug";
 import { transportFetch } from "@oh-my-pi/pi-ai/utils/transport-fetch";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { removeWithRetries } from "../../utils/src/temp";
+import { assistantMessage, testModel } from "./helpers/uai2";
 
 const enc = new TextEncoder();
+const debugModel = testModel("req-debug-test", "test", "debug-model", {
+	baseUrl: "https://provider.test",
+	reasoning: false,
+	contextWindow: 4096,
+	maxTokens: 1024,
+});
+const HI = { messages: [{ role: "user" as const, content: "hi", timestamp: 0 }] };
 
 let previousDebugFlag: string | undefined;
 let previousCwd: string;
-let tempDir: string | undefined;
+let tempDir: string;
 
 beforeEach(async () => {
 	previousDebugFlag = Bun.env.PI_REQ_DEBUG;
+	Bun.env.PI_REQ_DEBUG = "1";
 	previousCwd = process.cwd();
 	tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "pi-req-debug-"));
 	process.chdir(tempDir);
@@ -29,164 +37,144 @@ afterEach(async () => {
 	process.chdir(previousCwd);
 	if (previousDebugFlag === undefined) delete Bun.env.PI_REQ_DEBUG;
 	else Bun.env.PI_REQ_DEBUG = previousDebugFlag;
-	if (tempDir) await removeWithRetries(tempDir);
-	tempDir = undefined;
+	await removeWithRetries(tempDir);
 });
 
-function chunkedResponse(chunks: Uint8Array[]): Response {
-	let index = 0;
-	return new Response(
-		new ReadableStream<Uint8Array>({
-			pull(controller) {
-				if (index >= chunks.length) {
-					controller.close();
-					return;
-				}
-				controller.enqueue(chunks[index++]!);
-			},
-		}),
-		{ status: 201, statusText: "Created", headers: { "x-request-id": "resp-1", "content-type": "text/plain" } },
-	);
-}
+const debugFiles = async () => (await fs.readdir(tempDir)).filter(f => /^rr-session-\d+\.json$/.test(f));
 
-function splitResponseLog(bytes: Uint8Array): { headers: string; body: Uint8Array } {
-	const separator = enc.encode("\r\n\r\n");
-	let separatorIndex = -1;
-	for (let i = 0; i <= bytes.length - separator.length; i++) {
-		let matched = true;
-		for (let j = 0; j < separator.length; j++) {
-			if (bytes[i + j] !== separator[j]) {
-				matched = false;
-				break;
-			}
-		}
-		if (matched) {
-			separatorIndex = i;
-			break;
-		}
+/** The latest request dump (rr-session-N.json, parsed) and its response log (rr-session-N.res.log) split at the headers. */
+async function latestDump(paths?: { requestPath: string; responsePath: string }) {
+	if (!paths) {
+		const files = await debugFiles();
+		const id = Math.max(...files.map(f => Number(f.match(/\d+/)![0])));
+		paths = {
+			requestPath: path.join(tempDir, `rr-session-${id}.json`),
+			responsePath: path.join(tempDir, `rr-session-${id}.res.log`),
+		};
 	}
-	expect(separatorIndex).toBeGreaterThanOrEqual(0);
+	const raw = await fs.readFile(paths.requestPath, "utf8");
+	const log = await fs.readFile(paths.responsePath);
+	const separator = log.indexOf("\r\n\r\n");
+	expect(separator).toBeGreaterThanOrEqual(0);
 	return {
-		headers: new TextDecoder().decode(bytes.subarray(0, separatorIndex)),
-		body: bytes.subarray(separatorIndex + separator.length),
+		raw: raw + log.toString(),
+		request: JSON.parse(raw) as Record<string, unknown>,
+		headers: log.subarray(0, separator).toString(),
+		body: new Uint8Array(log.subarray(separator + 4)),
 	};
 }
 
-/** Find the latest rr-session-*.json written to the temp dir by PI_REQ_DEBUG
- * and derive its matching .res.log (rr-session-N.res.log, not .json.res.log). */
-async function findDebugFiles(): Promise<{ requestPath: string; responsePath: string }> {
-	const entries = await fs.readdir(tempDir!);
-	const jsonFiles = entries.filter(f => /^rr-session-\d+\.json$/.test(f));
-	expect(jsonFiles.length).toBeGreaterThan(0);
-	jsonFiles.sort((a, b) => {
-		const na = Number(a.match(/\d+/)![0]);
-		const nb = Number(b.match(/\d+/)![0]);
-		return na - nb;
+const post = (fetchImpl: FetchImpl, url: string, init: RequestInit = {}) =>
+	transportFetch(debugModel, fetchImpl)(url, { method: "POST", ...init });
+
+/** Custom API whose only side effect is one POST through `options.fetch`. */
+function registerDebugApi(): void {
+	registerCustomApi("req-debug-test", (_model, _context, options) => {
+		const events = new AssistantMessageEventStream();
+		void (async () => {
+			const response = await options!.fetch!("https://provider.test/custom", {
+				method: "POST",
+				headers: { "content-type": "application/json" },
+				body: JSON.stringify({ ok: true }),
+			});
+			await response.text();
+			events.end(
+				assistantMessage([{ type: "text", text: "done" }], {
+					provider: "test",
+					api: "req-debug-test",
+					model: "debug-model",
+					stopReason: "stop",
+				}),
+			);
+		})().catch(error => events.fail(error));
+		return events;
 	});
-	const latest = jsonFiles[jsonFiles.length - 1]!;
-	const id = latest.match(/\d+/)![0];
-	return {
-		requestPath: path.join(tempDir!, latest),
-		responsePath: path.join(tempDir!, `rr-session-${id}.res.log`),
-	};
 }
 
 describe("PI_REQ_DEBUG request/response recording", () => {
 	it("writes nothing when the flag is disabled", async () => {
 		delete Bun.env.PI_REQ_DEBUG;
-		const fetchImpl: FetchImpl = async () => new Response("ok");
-		const response = await transportFetch(debugModel(), fetchImpl)("https://provider.test/off", { method: "POST" });
-		await response.text();
-		expect(await fs.readdir(tempDir!)).toEqual([]);
+		await (await post(async () => new Response("ok"), "https://provider.test/off")).text();
+		expect(await fs.readdir(tempDir)).toEqual([]);
 	});
 
 	it("records every fetch while the env flag is enabled", async () => {
-		Bun.env.PI_REQ_DEBUG = "1";
 		let calls = 0;
 		const fetchImpl: FetchImpl = async () => {
 			calls += 1;
 			return new Response(calls === 1 ? "first" : "second", { headers: { "x-call": String(calls) } });
 		};
-		const wrapped = transportFetch(debugModel(), fetchImpl);
-
-		const first = await wrapped("https://provider.test/first", {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify({ first: true }),
-		});
-		await first.text();
-		const second = await wrapped("https://provider.test/second", {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify({ second: true }),
-		});
-		await second.text();
-
-		expect(calls).toBe(2);
-		const { requestPath, responsePath } = await findDebugFiles();
-		const request = JSON.parse(await fs.readFile(requestPath, "utf8")) as Record<string, unknown>;
-		expect(request).toMatchObject({
+		for (const name of ["first", "second"]) {
+			const init = { headers: { "content-type": "application/json" }, body: JSON.stringify({ [name]: true }) };
+			await (await post(fetchImpl, `https://provider.test/${name}`, init)).text();
+		}
+		expect(await debugFiles()).toHaveLength(2);
+		const dump = await latestDump();
+		expect(dump.request).toMatchObject({
 			protocol: "http",
 			method: "POST",
 			url: "https://provider.test/second",
 			body: { second: true },
 		});
-		const log = splitResponseLog(await fs.readFile(responsePath));
-		expect(log.headers).toContain("x-call: 2");
-		expect(new TextDecoder().decode(log.body)).toBe("second");
+		expect(dump.headers).toContain("x-call: 2");
+		expect(new TextDecoder().decode(dump.body)).toBe("second");
 	});
 
-	it("records request JSON before fetch and raw response bytes after headers", async () => {
-		Bun.env.PI_REQ_DEBUG = "1";
+	it("records request JSON before fetch and raw response bytes after headers, redacting credentials", async () => {
 		const responseBody = new Uint8Array([0x66, 0x69, 0x72, 0x73, 0x74, 0x00, 0xff, 0x0a]);
-		const fetchImpl: FetchImpl = async () => chunkedResponse([responseBody.subarray(0, 5), responseBody.subarray(5)]);
-		const wrapped = transportFetch(debugModel(), fetchImpl);
-
-		const response = await wrapped("https://provider.test/v1/messages", {
-			method: "POST",
-			headers: { "content-type": "application/json", authorization: "Bearer test-token" },
-			body: JSON.stringify({ model: "debug-model", messages: [{ role: "user", content: "hi" }] }),
+		const chunks = [responseBody.subarray(0, 5), responseBody.subarray(5)];
+		const fetchImpl: FetchImpl = async () =>
+			new Response(
+				new ReadableStream<Uint8Array>({
+					pull(controller) {
+						const chunk = chunks.shift();
+						if (chunk) controller.enqueue(chunk);
+						else controller.close();
+					},
+				}),
+				{
+					status: 201,
+					statusText: "Created",
+					headers: {
+						"x-request-id": "resp-1",
+						"content-type": "text/plain",
+						"set-cookie": "session=cookie-secret",
+					},
+				},
+			);
+		const body = { model: "debug-model", messages: [{ role: "user", content: "hi" }] };
+		const response = await post(fetchImpl, "https://provider.test/v1/messages", {
+			headers: {
+				"content-type": "application/json",
+				authorization: "Bearer request-secret",
+				"x-goog-api-key": "goog-secret",
+			},
+			body: JSON.stringify(body),
 		});
 		expect(new Uint8Array(await response.arrayBuffer())).toEqual(responseBody);
 
-		const { requestPath, responsePath } = await findDebugFiles();
-		const request = JSON.parse(await fs.readFile(requestPath, "utf8")) as Record<string, unknown>;
-		expect(request).toMatchObject({
+		const dump = await latestDump();
+		expect(dump.request).toMatchObject({
 			protocol: "http",
 			method: "POST",
 			url: "https://provider.test/v1/messages",
-			body: { model: "debug-model", messages: [{ role: "user", content: "hi" }] },
+			body,
 		});
-		expect(request.headers).toMatchObject({ authorization: "[redacted]", "content-type": "application/json" });
-
-		const log = splitResponseLog(await fs.readFile(responsePath));
-		expect(log.headers).toContain("HTTP 201 Created");
-		expect(log.headers).toContain("content-type: text/plain");
-		expect(log.headers).toContain("x-request-id: resp-1");
-		expect(log.body).toEqual(responseBody);
-	});
-
-	it("redacts credential headers in the request dump and the response log", async () => {
-		Bun.env.PI_REQ_DEBUG = "1";
-		const fetchImpl: FetchImpl = async () =>
-			new Response("ok", { headers: { "set-cookie": "session=cookie-secret", "x-request-id": "resp-2" } });
-		const response = await transportFetch(debugModel(), fetchImpl)("https://provider.test/v1/messages", {
-			method: "POST",
-			headers: { authorization: "Bearer request-secret", "x-goog-api-key": "goog-secret" },
-			body: "{}",
-		});
-		await response.text();
-
-		const { requestPath, responsePath } = await findDebugFiles();
-		const dump = (await fs.readFile(requestPath, "utf8")) + (await fs.readFile(responsePath, "utf8"));
-		for (const secret of ["request-secret", "goog-secret", "cookie-secret"]) expect(dump).not.toContain(secret);
-		expect(JSON.parse(await fs.readFile(requestPath, "utf8")).headers).toMatchObject({
+		expect(dump.request.headers).toMatchObject({
 			authorization: "[redacted]",
 			"x-goog-api-key": "[redacted]",
+			"content-type": "application/json",
 		});
-		const log = splitResponseLog(await fs.readFile(responsePath));
-		expect(log.headers).toContain("set-cookie: [redacted]");
-		expect(log.headers).toContain("x-request-id: resp-2");
+		for (const line of [
+			"HTTP 201 Created",
+			"content-type: text/plain",
+			"x-request-id: resp-1",
+			"set-cookie: [redacted]",
+		]) {
+			expect(dump.headers).toContain(line);
+		}
+		expect(dump.body).toEqual(responseBody);
+		for (const secret of ["request-secret", "goog-secret", "cookie-secret"]) expect(dump.raw).not.toContain(secret);
 	});
 
 	it("redacts credential headers given as a record, as socket transports pass them", async () => {
@@ -201,19 +189,14 @@ describe("PI_REQ_DEBUG request/response recording", () => {
 			"x-request-id": "resp-3",
 		});
 		await log.close();
-
-		const dump = (await fs.readFile(session.requestPath, "utf8")) + (await fs.readFile(session.responsePath, "utf8"));
-		expect(dump).not.toContain("request-secret");
-		expect(dump).not.toContain("cookie-secret");
-		expect(JSON.parse(await fs.readFile(session.requestPath, "utf8")).headers).toEqual({
-			Authorization: "[redacted]",
-			"OpenAI-Beta": "responses=v1",
-		});
-		expect(splitResponseLog(await fs.readFile(session.responsePath)).headers).toContain("Set-Cookie: [redacted]");
+		const dump = await latestDump(session);
+		expect(dump.raw).not.toContain("request-secret");
+		expect(dump.raw).not.toContain("cookie-secret");
+		expect(dump.request.headers).toEqual({ Authorization: "[redacted]", "OpenAI-Beta": "responses=v1" });
+		expect(dump.headers).toContain("Set-Cookie: [redacted]");
 	});
 
 	it("keeps the partial response log when the response body is cancelled", async () => {
-		Bun.env.PI_REQ_DEBUG = "1";
 		const firstChunk = enc.encode("partial");
 		let sent = false;
 		const fetchImpl: FetchImpl = async () =>
@@ -227,113 +210,34 @@ describe("PI_REQ_DEBUG request/response recording", () => {
 				}),
 				{ status: 201, statusText: "Created", headers: { "content-type": "text/plain" } },
 			);
-		const response = await transportFetch(debugModel(), fetchImpl)("https://provider.test/stream", {
-			method: "POST",
-		});
-
-		const reader = response.body!.getReader();
-		const firstRead = await reader.read();
-		expect(firstRead.value).toEqual(firstChunk);
+		const reader = (await post(fetchImpl, "https://provider.test/stream")).body!.getReader();
+		expect((await reader.read()).value).toEqual(firstChunk);
 		await reader.cancel("turn aborted");
-
-		const { responsePath } = await findDebugFiles();
-		const log = splitResponseLog(await fs.readFile(responsePath));
-		expect(log.headers).toContain("HTTP 201 Created");
-		expect(log.body).toEqual(firstChunk);
+		const dump = await latestDump();
+		expect(dump.headers).toContain("HTTP 201 Created");
+		expect(dump.body).toEqual(firstChunk);
 	});
 
 	it("wraps provider fetch options with request debug recording", async () => {
-		Bun.env.PI_REQ_DEBUG = "1";
-		const fetchMock: FetchImpl = async () => new Response("ok", { headers: { "x-debug": "yes" } });
 		registerDebugApi();
-
-		const events = stream(
-			debugModel(),
-			{ messages: [{ role: "user", content: "hi", timestamp: Date.now() }] },
-			{ apiKey: "key", fetch: fetchMock },
-		);
-		await events.result();
-
-		const { requestPath, responsePath } = await findDebugFiles();
-		const request = JSON.parse(await fs.readFile(requestPath, "utf8")) as Record<string, unknown>;
-		expect(request.url).toBe("https://provider.test/custom");
-		expect(request.body).toEqual({ ok: true });
-		const log = splitResponseLog(await fs.readFile(responsePath));
-		expect(log.headers).toContain("x-debug: yes");
-		expect(new TextDecoder().decode(log.body)).toBe("ok");
+		const fetchMock: FetchImpl = async () => new Response("ok", { headers: { "x-debug": "yes" } });
+		await stream(debugModel, HI, { apiKey: "key", fetch: fetchMock }).result();
+		const dump = await latestDump();
+		expect(dump.request).toMatchObject({ url: "https://provider.test/custom", body: { ok: true } });
+		expect(dump.headers).toContain("x-debug: yes");
+		expect(new TextDecoder().decode(dump.body)).toBe("ok");
 	});
 
 	it("records one dump per request when streamSimple re-enters the request path for auth retry", async () => {
-		Bun.env.PI_REQ_DEBUG = "1";
+		registerDebugApi();
 		let calls = 0;
 		const fetchMock: FetchImpl = async () => {
 			calls += 1;
 			return new Response("ok");
 		};
-		registerDebugApi();
-
-		// A resolver-form apiKey routes streamSimpleRequest through its retry
-		// wrapper, which calls streamSimpleRequest again with the same options.
-		const events = streamSimple(
-			debugModel(),
-			{ messages: [{ role: "user", content: "hi", timestamp: Date.now() }] },
-			{ apiKey: async () => "key", fetch: fetchMock },
-		);
-		await events.result();
-
+		// A resolver-form apiKey routes streamSimpleRequest through its retry wrapper, which calls it again.
+		await streamSimple(debugModel, HI, { apiKey: async () => "key", fetch: fetchMock }).result();
 		expect(calls).toBe(1);
-		const entries = await fs.readdir(tempDir!);
-		expect(entries.filter(f => /^rr-session-\d+\.json$/.test(f))).toHaveLength(1);
+		expect(await debugFiles()).toHaveLength(1);
 	});
 });
-
-function debugModel(): Model {
-	return buildModel({
-		id: "debug-model",
-		name: "Debug Model",
-		api: "req-debug-test",
-		provider: "test",
-		baseUrl: "https://provider.test",
-		reasoning: false,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 4096,
-		maxTokens: 1024,
-	} as ModelSpec);
-}
-
-/** Custom API whose only side effect is one POST through `options.fetch`. */
-function registerDebugApi(): void {
-	registerCustomApi("req-debug-test", (_model, _context, options) => {
-		const events = new AssistantMessageEventStream();
-		void (async () => {
-			const fetchImpl = options?.fetch;
-			if (!fetchImpl) throw new Error("missing fetch");
-			const response = await fetchImpl("https://provider.test/custom", {
-				method: "POST",
-				headers: { "content-type": "application/json" },
-				body: JSON.stringify({ ok: true }),
-			});
-			await response.text();
-			const message: AssistantMessage = {
-				role: "assistant",
-				content: [{ type: "text", text: "done" }],
-				provider: "test",
-				api: "req-debug-test",
-				model: "debug-model",
-				usage: {
-					input: 0,
-					output: 0,
-					cacheRead: 0,
-					cacheWrite: 0,
-					totalTokens: 0,
-					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-				},
-				stopReason: "stop",
-				timestamp: Date.now(),
-			};
-			events.end(message);
-		})().catch(error => events.fail(error));
-		return events;
-	});
-}

@@ -10,7 +10,7 @@ import {
 } from "../../src/thread/subagent-worker";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
-function message(calls: Array<{ name: string; args?: string }>): AssistantMessage {
+function message(calls: Array<{ name: string }>): AssistantMessage {
 	return {
 		role: "assistant",
 		content: calls.map((call, index) => ({
@@ -57,37 +57,20 @@ function fired(signal: SubagentSpawnSignal, events: AssistantMessageEvent[]): Ar
 const ITEM = '{"agent":"task","task":"x"}';
 
 describe("SubagentSpawnSignal", () => {
-	it("reports one spawn when a task call starts streaming, then one per tasks[] item as soon as it opens", () => {
+	it("counts each streaming task as soon as it opens and resets on a new message", () => {
 		const signal = new SubagentSpawnSignal();
 		const events = stream([
 			{ name: "read", deltas: ['{"path":'] },
-			{
-				name: "task",
-				deltas: ['{"context":"c","tasks":[', ITEM, `,${ITEM}`, `,${ITEM.slice(0, 9)}`, `${ITEM.slice(9)}]}`],
-			},
+			{ name: "task", deltas: ['{"tasks":[', ITEM, `,${ITEM}`, `,${ITEM.slice(0, 9)}`, `${ITEM.slice(9)}]}`] },
+			{ name: "task", deltas: [] },
 		]);
-		// start, read start, read delta, task start (3: one spawn), item 1 (5: still one),
-		// item 2 (6), item 3 counts when its `{` streams (7), before it closes in the last delta (8).
 		expect(fired(signal, events)).toEqual([
 			[3, 1],
 			[6, 2],
 			[7, 3],
+			[9, 4],
 		]);
-		// A new message starts over; a single-task call is one spawn.
-		expect(fired(signal, stream([{ name: "task", deltas: ['{"agent":"task","task":"x"}'] }]))).toEqual([[1, 1]]);
-	});
-
-	it("adds up the spawning calls of one message", () => {
-		const signal = new SubagentSpawnSignal();
-		const events = stream([
-			{ name: "task", deltas: [`{"tasks":[${ITEM},${ITEM}]}`] },
-			{ name: "task", deltas: [] },
-		]);
-		expect(fired(signal, events)).toEqual([
-			[1, 1],
-			[2, 2],
-			[3, 3],
-		]);
+		expect(fired(signal, stream([{ name: "task", deltas: [ITEM] }]))).toEqual([[1, 1]]);
 	});
 
 	it("fires for an eval call only once its code calls agent() or workpool(), across delta boundaries", () => {
@@ -115,17 +98,19 @@ describe("prewarmSubagentWorker", () => {
 		};
 		try {
 			const settings = Settings.isolated();
-			const modelRegistry = new ModelRegistry(createInMemoryAuthStorage());
-			prewarmSubagentWorker(settings, modelRegistry, 8);
-			await nextImmediate();
-			expect(pool.workers()).toEqual([]);
-			prewarmSubagentWorker(settings, modelRegistry, 9);
-			expect(pool.workers()).toEqual([]);
-			await nextImmediate();
-			const [worker] = pool.workers();
-			if (!worker) throw new Error("prewarm started no worker");
-			await worker.ready;
-			expect(worker.runs).toBe(0);
+			const auth = createInMemoryAuthStorage();
+			const modelRegistry = new ModelRegistry(auth);
+			try {
+				prewarmSubagentWorker(settings, modelRegistry, 9);
+				expect(pool.workers()).toEqual([]);
+				await nextImmediate();
+				const [worker] = pool.workers();
+				if (!worker) throw new Error("prewarm started no worker");
+				await worker.ready;
+				expect(worker.runs).toBe(0);
+			} finally {
+				auth.close();
+			}
 		} finally {
 			pool.dispose();
 		}

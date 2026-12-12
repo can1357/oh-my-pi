@@ -6,7 +6,7 @@
  * before/after blocks whose old side occurs exactly once in the input
  * (re-padding with context, or falling back to an explicit line number), and
  * re-solves prepared hunks to prove a prompt admits exactly one byte-exact
- * answer. Prompt prose itself lives in the Handlebars templates under
+ * answer. Prompt prose itself lives in the templates under
  * `src/prompts/`; this module only supplies the block data.
  */
 import { diffLines } from "@oh-my-pi/pi-natives";

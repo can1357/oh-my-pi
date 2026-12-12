@@ -1,10 +1,6 @@
-import { describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
+import "@oh-my-pi/pi-coding-agent/utils/image-resize";
 
-describe("Buffer.toBase64", async () => {
-	await import("@oh-my-pi/pi-coding-agent/utils/image-resize");
-
-	it("should return a base64 string", () => {
-		const buffer = Buffer.from("Hello, world!");
-		expect(buffer.toBase64()).toBe("SGVsbG8sIHdvcmxkIQ==");
-	});
+it("encodes a buffer as base64", () => {
+	expect(Buffer.from("Hello, world!").toBase64()).toBe("SGVsbG8sIHdvcmxkIQ==");
 });

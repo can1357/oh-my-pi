@@ -22,6 +22,7 @@ import type {
 	CompiledQuotaRule,
 	CompiledResponsesHeuristic,
 } from "../../src/compat/types";
+import { MODEL_TOKENIZERS } from "../../src/types";
 import {
 	type KdlNodeView,
 	malformed,
@@ -278,13 +279,11 @@ function parsePlanRequirement(node: KdlNodeView): CompiledPlanRequirement {
 
 function parsePricingPeer(node: KdlNodeView): CompiledPricingPeer {
 	validateProps(node, ["provider", "peers"]);
-	if (!node.children) malformed(node);
-	const children = node.children;
 	const provider = requiredProp(node, "provider");
 	// `peers="a" "b"` — first peer is the property value, the rest positional.
 	const peers = [requiredProp(node, "peers"), ...positionalStrings(node)];
 	const rule: CompiledPricingPeer = { provider, peers, aliases: [] };
-	for (const child of children) {
+	for (const child of node.children ?? []) {
 		if (child.name !== "alias") unexpected(child, "pricing-peer");
 		ensureLeaf(child, ["peer-id"]);
 		const values = positionalStrings(child);
@@ -317,6 +316,7 @@ function parseRoleDefaults(node: KdlNodeView): { role: string; models: string[] 
 /** Compiles the runtime behavior source (may be absent → empty vocabulary). */
 export function compileBehavior(source: { file: string; text: string } | undefined): CompiledBehavior {
 	const behavior: CompiledBehavior = {
+		modelTokenizers: Object.create(null),
 		modelOperations: [],
 		cursorParameters: [],
 		quotaTiers: [],
@@ -342,6 +342,18 @@ export function compileBehavior(source: { file: string; text: string } | undefin
 	if (root.name !== "behavior" || root.args.length > 0 || root.props.length > 0) malformed(root);
 	for (const node of ensureContainer(root, [])) {
 		switch (node.name) {
+			case "model-tokenizer": {
+				ensureLeaf(node, []);
+				const [name, ...ids] = positionalStrings(node);
+				const tokenizer = MODEL_TOKENIZERS.find(value => value === name);
+				if (!tokenizer || ids.length === 0) malformed(node);
+				for (const id of ids) {
+					const bare = id.toLowerCase();
+					if (!bare || bare.includes("/") || Object.hasOwn(behavior.modelTokenizers, bare)) malformed(node);
+					behavior.modelTokenizers[bare] = tokenizer;
+				}
+				break;
+			}
 			case "openai-responses-heuristic":
 				if (behavior.openaiResponsesHeuristic) malformed(node);
 				behavior.openaiResponsesHeuristic = parseResponsesHeuristic(node);

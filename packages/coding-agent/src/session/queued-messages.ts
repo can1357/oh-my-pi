@@ -1,8 +1,10 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
+import type { RichTextPart } from "@oh-my-pi/pi-wire";
+import { expandUnwrappedPastes, legacyTextToRichText, richTextToPlainCopy } from "../atoms";
 import { MAGIC_KEYWORDS } from "../modes/magic-keywords";
 import type { RestoredQueuedMessage } from "./agent-session-types";
-import { type CustomMessage, readQueueChipText } from "./messages";
+import { type CustomMessage, readQueueChipText, SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "./messages";
 
 function queuedTextContent(message: AgentMessage): string | undefined {
 	if (!("content" in message)) return undefined;
@@ -74,11 +76,23 @@ export function isUserAuthoredQueuedMessage(message: AgentMessage): boolean {
 /** Hidden magic-keyword notice types (`<id>-notice`) queued alongside a user prompt. */
 const MAGIC_KEYWORD_NOTICE_TYPES: ReadonlySet<string> = new Set(MAGIC_KEYWORDS.map(keyword => `${keyword.id}-notice`));
 
-/** Hidden companion carrying vision descriptions for a text-only model. */
+/**
+ * Hidden companion that carried vision descriptions for a text-only model in older transcripts. Descriptions
+ * are now made per request (`ImageDescriptions.transform`); recorded ones still group with their prompt and
+ * stay in text transcripts, but no longer reach the model.
+ */
 export const IMAGE_ATTACHMENT_DESCRIPTION_TYPE = "image-attachment-description";
+
+/** Whether `message` is a vision-description companion recorded by an older version. */
+export function isLegacyImageDescription(message: AgentMessage): boolean {
+	return message.role === "custom" && message.customType === IMAGE_ATTACHMENT_DESCRIPTION_TYPE;
+}
 
 /** Hidden companion carrying the source path of a video contact sheet. */
 export const VIDEO_ATTACHMENT_TYPE = "video-attachment";
+
+/** Hidden companion carrying the source path of an audio recording attachment. */
+export const AUDIO_ATTACHMENT_TYPE = "audio-attachment";
 
 /** Hidden companion carrying the source path of a pasted or dropped image. */
 export const IMAGE_ATTACHMENT_TYPE = "image-attachment";
@@ -99,21 +113,66 @@ export function isHiddenUserCompanion(message: AgentMessage): boolean {
 		(MAGIC_KEYWORD_NOTICE_TYPES.has(message.customType) ||
 			message.customType === IMAGE_ATTACHMENT_DESCRIPTION_TYPE ||
 			message.customType === VIDEO_ATTACHMENT_TYPE ||
+			message.customType === AUDIO_ATTACHMENT_TYPE ||
 			message.customType === IMAGE_ATTACHMENT_TYPE)
 	);
 }
 
+/** Read an authored document without interpreting older text encodings. */
+export function readMessageRichText(message: AgentMessage): readonly RichTextPart[] | undefined {
+	if (message.role === "user") return message.richText;
+	if (
+		message.role !== "custom" ||
+		message.customType !== SKILL_PROMPT_MESSAGE_TYPE ||
+		message.attribution !== "user"
+	) {
+		return undefined;
+	}
+	const details = message.details;
+	return details && typeof details === "object" && "richText" in details && Array.isArray(details.richText)
+		? details.richText
+		: undefined;
+}
+
+/** Structured contents of a queued chip; only messages from older sessions need marker parsing. */
+export function queueChipRichText(message: AgentMessage): readonly RichTextPart[] {
+	const skill =
+		message.role === "custom" && message.customType === SKILL_PROMPT_MESSAGE_TYPE
+			? (message.details as Partial<SkillPromptDetails> | undefined)
+			: undefined;
+	const structured = readMessageRichText(message);
+	if (structured?.length) return expandUnwrappedPastes(structured);
+	if (structured === undefined) {
+		const label = message.role === "custom" ? readQueueChipText(message.details) : undefined;
+		const text = label ?? skill?.prompt ?? queuedTextContent(message);
+		if (text) {
+			return legacyTextToRichText(
+				text,
+				skill && { skillPath: name => (name === skill.name ? skill.path : undefined) },
+			);
+		}
+	}
+	const images = queuedImageContent(message);
+	if (!images) return [];
+	const richText: RichTextPart[] = [];
+	for (let i = 0; i < images.length; i++) {
+		if (i > 0) richText.push(" ");
+		richText.push({ type: "image", n: i + 1 });
+	}
+	return richText;
+}
+
 /** Human-readable text shown for a queued-message chip. */
 export function queueChipText(message: AgentMessage): string {
-	if (message.role === "custom") {
-		return readQueueChipText(message.details) ?? queuedTextContent(message) ?? "";
-	}
-	const text = queuedTextContent(message) ?? "";
-	if (text) return text;
-	return queuedImageContent(message) ? "[Image]" : "";
+	const rich = readMessageRichText(message);
+	if (rich) return richTextToPlainCopy(rich).trim();
+	const customText = message.role === "custom" ? readQueueChipText(message.details) : undefined;
+	return customText ?? queuedTextContent(message) ?? (queuedImageContent(message) ? "[Image]" : "");
 }
 
 /** Converts a queued user message to editor-restorable content. */
 export function toRestoredQueuedMessage(message: AgentMessage): RestoredQueuedMessage {
-	return { text: queueChipText(message), images: queuedImageContent(message) };
+	const richText = queueChipRichText(message);
+	const text = readMessageRichText(message) ? richTextToPlainCopy(richText) : queueChipText(message);
+	return { text, richText, images: queuedImageContent(message) };
 }

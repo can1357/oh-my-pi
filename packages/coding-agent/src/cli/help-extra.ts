@@ -41,12 +41,12 @@ export function getExtraHelpText(): string {
   KILO_API_KEY               - Kilo Gateway models
   MISTRAL_API_KEY            - Mistral models
   ZAI_API_KEY                - z.ai models (ZhipuAI/GLM)
-  UMANS_AI_CODING_PLAN_API_KEY - Umans AI Coding Plan models
+  UMANS_AI_CODING_PLAN_API_KEY - Umans AI models
   ABLITERATION_API_KEY       - Abliteration uncensored GLM models
   KIRO_API_KEY               - Kiro agentic IDE models
   UMANS_WEBSEARCH_PROVIDER    - Umans gateway web search backend (native or exa)
   MINIMAX_API_KEY            - MiniMax models
-  OPENCODE_API_KEY           - OpenCode Zen/OpenCode Go models
+  OPENCODE_API_KEY           - OpenCode Console/OpenCode Go models
   CURSOR_ACCESS_TOKEN        - Cursor AI models
   CLINE_API_KEY              - ClinePass subscription models
   COMMAND_CODE_API_KEY       - Command Code Provider API models
@@ -58,9 +58,11 @@ export function getExtraHelpText(): string {
   YOLO_AUTO_API_KEY          - Yolo-Auto flat-rate Qwen models
   SINGULARITYAPI_DEV_API_KEY - SingularityAPI universal gateway (300+ models)
   SINGULARITYAPI_TECH_API_KEY - SingularityAPI reserved DeepSeek lanes
+  ARKANECLOUD_API_KEY        - ArkaneCloud inference models
   SCW_SECRET_KEY             - Scaleway Generative APIs models
   OTARI_API_KEY              - Otari AI gateway (workspace models)
-  OTARI_BASE_URL             - Otari self-hosted API root (e.g. https://host/api/v1)
+  OTARI_BASE_URL             - Otari API root (EU or self-hosted, e.g. https://host/api/v1)
+  VERDA_INFERENCE_API_KEY    - Verda Inference models
 
   ${chalk.dim("# Cloud Providers")}
   AWS_PROFILE                - AWS Bedrock (or AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY)
@@ -78,7 +80,6 @@ export function getExtraHelpText(): string {
   SOFYA_API_KEY              - Sofya web search
   FIRECRAWL_API_KEY          - Firecrawl web search + fetch reader backend
   ANTHROPIC_SEARCH_API_KEY   - Anthropic web search (override; isolates search from main ANTHROPIC_API_KEY)
-  ANTHROPIC_SEARCH_BASE_URL  - Anthropic web search base URL (override; pairs with ANTHROPIC_SEARCH_API_KEY)
   TYPESAFE_API_KEY           - TypeSafe System One judgments (auto thinking, unexpected-stop, AI staging, eval judge())
 
   ${chalk.dim("# Configuration")}

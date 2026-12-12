@@ -21,8 +21,10 @@
 //! arise. Differential-tested against the fancy-regex splitter (the
 //! reference tiktoken engine) in `tests` below.
 
+use xutf::Unit;
+
 use super::{cls, contraction_end, decode_at, digits_end, punct_end, ws_end};
-use crate::utok::utf::Unit;
+use crate::utok::decode;
 
 /// Class A: `[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]`.
 #[inline]
@@ -93,7 +95,7 @@ fn core_upper<U: Unit>(units: &[U], pos: usize) -> Option<usize> {
 /// END unit offset of the piece starting at `pos` (`pos < end <= len`).
 /// The alternates cover every Unicode scalar, so a piece always exists.
 pub fn next_piece<U: Unit>(units: &[U], pos: usize) -> usize {
-	let (c0, l0) = U::decode(units, pos);
+	let (c0, l0) = decode(units, pos);
 
 	// 1: [\p{Han}]+
 	if cls::is_han(c0) {
@@ -125,7 +127,7 @@ pub fn next_piece<U: Unit>(units: &[U], pos: usize) -> usize {
 	}
 
 	// 4: \p{N}{1,3}
-	if let Some(e) = digits_end(units, pos) {
+	if let Some(e) = digits_end(units, pos, 3) {
 		return e;
 	}
 	// 5: ` ?[^\s\p{L}\p{N}]+[\r\n]*` (no o200k `/` tail)
@@ -144,6 +146,7 @@ pub fn next_piece<U: Unit>(units: &[U], pos: usize) -> usize {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::utok::{pretoken::Splitter, tables::KIMI_K2_PATTERN};
 
 	/// Split with the scanner over `U` units; pieces come back as decoded
 	/// strings for cross-flavor comparison.
@@ -156,7 +159,7 @@ mod tests {
 			let mut s = String::new();
 			let mut i = pos;
 			while i < end {
-				let (c, l) = U::decode(units, i);
+				let (c, l) = decode(units, i);
 				s.push(c);
 				i += l;
 			}
@@ -166,16 +169,18 @@ mod tests {
 		out
 	}
 
-	fn regex_pieces(text: &str) -> Vec<String> {
-		crate::utok::pretoken::Splitter::new(&[crate::utok::tables::KIMI_K2_PATTERN])
+	fn regex_pieces(reference: &Splitter, text: &str) -> Vec<String> {
+		reference
 			.split(text)
 			.into_iter()
 			.map(str::to_owned)
 			.collect()
 	}
 
-	fn check(text: &str) {
-		let want = regex_pieces(text);
+	/// Compares every code-unit flavor with the reference regex.
+	/// Each test compiles the reference once, outside its text loop.
+	fn check(reference: &Splitter, text: &str) {
+		let want = regex_pieces(reference, text);
 		assert_eq!(scan_pieces(text.as_bytes()), want, "u8 split drift on {text:?}");
 		let u16s: Vec<u16> = text.encode_utf16().collect();
 		assert_eq!(scan_pieces(u16s.as_slice()), want, "u16 split drift on {text:?}");
@@ -185,15 +190,17 @@ mod tests {
 
 	#[test]
 	fn kimi_scanner_matches_regex_on_fixtures() {
+		let reference = Splitter::new(&[KIMI_K2_PATTERN]);
 		let raw = include_str!("../../../fixtures/kimi_k2.json");
 		let v: serde_json::Value = serde_json::from_str(raw).unwrap();
 		for case in v["cases"].as_array().unwrap() {
-			check(case["text"].as_str().unwrap());
+			check(&reference, case["text"].as_str().unwrap());
 		}
 	}
 
 	#[test]
 	fn kimi_scanner_matches_regex_on_edges() {
+		let reference = Splitter::new(&[KIMI_K2_PATTERN]);
 		for text in [
 			"",
 			"'",
@@ -215,7 +222,7 @@ mod tests {
 			"ᵃᵇᶜ modifier ʰʷ letters", // Lm in both A and B
 			"ǰŠŽ æÆœŒ ß ẞ",
 		] {
-			check(text);
+			check(&reference, text);
 		}
 	}
 
@@ -235,6 +242,7 @@ mod tests {
 		)
 		.chars()
 		.collect();
+		let reference = Splitter::new(&[KIMI_K2_PATTERN]);
 		let mut state = 0x9e37_79b9_7f4a_7c15u64;
 		let mut rand = move || {
 			state ^= state << 13;
@@ -247,7 +255,7 @@ mod tests {
 			let text: String = (0..len)
 				.map(|_| pool[(rand() as usize) % pool.len()])
 				.collect();
-			check(&text);
+			check(&reference, &text);
 		}
 	}
 }

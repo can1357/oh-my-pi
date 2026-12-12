@@ -5,7 +5,7 @@ import type { CompactionPreparation } from "@oh-my-pi/pi-agent-core/compaction";
 import * as compactionModule from "@oh-my-pi/pi-agent-core/compaction";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
-import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
+import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -19,15 +19,31 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 const PAYLOAD_ERROR_MESSAGE =
 	"413 request body exceeds the configured payload limit (type=invalid_request_error param=request_too_large)";
 const NO_PROGRESS_FRAGMENT = "Compaction freed too little context to make progress";
-const TRANSIENT_ERROR_MESSAGE = "503 Service Unavailable: upstream connect error";
+const BARE_413 = "413 status code (no body)";
+const PRIMARY = "anthropic/claude-sonnet-4-5";
+const RECOVERED = "recovered on configured fallback";
+const NOTICE_SOURCE = "compaction";
+
+const fallbackModel = getBundledModel("openai", "gpt-4o-mini");
+if (!fallbackModel) throw new Error("Expected bundled openai fallback model to exist");
+const FALLBACK = `${fallbackModel.provider}/${fallbackModel.id}`;
+const CHAIN_SETTINGS = {
+	"retry.baseDelayMs": 5,
+	"retry.modelFallback": true,
+	"retry.fallbackChains": { default: [FALLBACK] },
+};
+/** History that sits far above a tiny window, so local occupancy is high. */
+const HIGH_OCCUPANCY = { window: 2_000, seed: "x".repeat(40_000) };
+const NO_RECOVERY = { "compaction.enabled": false, "contextPromotion.enabled": false };
+
+type ExtraSettings = Parameters<typeof Settings.isolated>[0];
+type Notice = { level: string; message: string; source?: string };
 
 describe("AgentSession payload-rejection 413 handling", () => {
 	let session: AgentSession;
 	let sessionManager: SessionManager;
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
-
-	const NOTICE_SOURCE = "compaction";
 
 	beforeAll(async () => {
 		authStorage = await AuthStorage.create(":memory:");
@@ -49,103 +65,98 @@ describe("AgentSession payload-rejection 413 handling", () => {
 	afterAll(() => {
 		authStorage?.close();
 	});
+
 	async function createSession(
 		contextWindow: number | null,
-		seed?: { toolText: string },
-		options?: {
+		options: {
+			seed?: string;
 			streamFn?: NonNullable<ConstructorParameters<typeof Agent>[0]>["streamFn"];
 			initialMessages?: AgentMessage[];
-			extraSettings?: Parameters<typeof Settings.isolated>[0];
-		},
+			settings?: ExtraSettings;
+		} = {},
 	): Promise<void> {
 		const extensionRunner = {
 			hasHandlers: (type: string) => type === "session_before_compact",
 			emit: async (event: { type: string; preparation?: CompactionPreparation }) => {
 				if (event.type !== "session_before_compact" || !event.preparation) return undefined;
-				return {
-					compaction: {
-						summary: "compacted",
-						shortSummary: undefined,
-						firstKeptEntryId: event.preparation.firstKeptEntryId,
-						tokensBefore: event.preparation.tokensBefore,
-						details: {},
-					},
-				};
+				const { firstKeptEntryId, tokensBefore } = event.preparation;
+				return { compaction: { summary: "compacted", firstKeptEntryId, tokensBefore, details: {} } };
 			},
 			emitBeforeAgentStart: async () => undefined,
 		};
-
 		const bundled = getBundledModel("anthropic", "claude-sonnet-4-5");
-		if (!bundled) {
-			throw new Error("Expected built-in anthropic model to exist");
-		}
+		if (!bundled) throw new Error("Expected built-in anthropic model to exist");
 		const model = {
 			...bundled,
 			contextWindow,
 			maxTokens: contextWindow ? Math.min(64_000, Math.floor(contextWindow / 2)) : bundled.maxTokens,
 		};
-
-		const initialMessages: AgentMessage[] = [
-			{ role: "user", content: "hello", timestamp: Date.now() } as AgentMessage,
-			...(seed
-				? [
+		const now = Date.now();
+		const messages: AgentMessage[] = [
+			{ role: "user", content: "hello", timestamp: now },
+			...(options.seed === undefined
+				? []
+				: [
 						{
 							role: "toolResult",
 							toolCallId: "call-big",
 							toolName: "bash",
-							content: [{ type: "text", text: seed.toolText }],
+							content: [{ type: "text", text: options.seed }],
 							isError: false,
-							timestamp: Date.now(),
+							timestamp: now,
 						} as AgentMessage,
-					]
-				: []),
-			...(options?.initialMessages ?? []),
+					]),
+			...(options.initialMessages ?? []),
 		];
-		for (const message of initialMessages) {
-			sessionManager.appendMessage(message as never);
-		}
+		for (const message of messages) sessionManager.appendMessage(message as never);
 		const agent = new Agent({
-			initialState: {
-				model,
-				systemPrompt: ["Test"],
-				tools: [],
-				messages: initialMessages,
-			},
-			...(options?.streamFn ? { streamFn: options.streamFn } : {}),
+			initialState: { model, systemPrompt: ["Test"], tools: [], messages },
+			...(options.streamFn ? { streamFn: options.streamFn } : {}),
 		});
-
 		session = new AgentSession({
 			agent,
 			sessionManager,
 			settings: Settings.isolated({
 				"compaction.autoContinue": true,
 				"contextPromotion.enabled": false,
-				...options?.extraSettings,
+				...options.settings,
 			}),
 			modelRegistry,
 			extensionRunner: extensionRunner as never,
 		});
 	}
 
-	function collectNotices() {
-		const notices: { level: string; message: string; source?: string }[] = [];
+	function observe() {
+		const o = {
+			notices: [] as Notice[],
+			starts: [] as Extract<AgentSessionEvent, { type: "auto_compaction_start" }>[],
+			ends: 0,
+			fallbacks: [] as string[],
+			compacted: Promise.withResolvers<void>(),
+		};
 		session.subscribe(event => {
-			if (event.type === "notice") {
-				notices.push({ level: event.level, message: event.message, source: event.source });
-			}
+			if (event.type === "notice")
+				o.notices.push({ level: event.level, message: event.message, source: event.source });
+			else if (event.type === "auto_compaction_start") o.starts.push(event);
+			else if (event.type === "auto_compaction_end") {
+				o.ends++;
+				o.compacted.resolve();
+			} else if (event.type === "retry_fallback_applied") o.fallbacks.push(event.to);
 		});
-		return notices;
+		return o;
 	}
 
-	function countCompactionEvents(type: "auto_compaction_start" | "auto_compaction_end") {
-		let count = 0;
-		session.subscribe(event => {
-			if (event.type === type) count++;
-		});
-		return () => count;
-	}
+	const payload413 = (notices: Notice[]) =>
+		notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes("413"));
+	const lastActiveIsError = () => {
+		const last = session.agent.state.messages.at(-1);
+		return last?.role === "assistant" && last.stopReason === "error";
+	};
 
-	function payloadRejectionAssistant(): AssistantMessage {
+	function failure(
+		errorMessage: string,
+		{ input = 1000, errorStatus }: { input?: number; errorStatus?: number } = {},
+	) {
 		const message = {
 			role: "assistant",
 			content: [{ type: "text", text: "" }],
@@ -153,13 +164,14 @@ describe("AgentSession payload-rejection 413 handling", () => {
 			provider: "anthropic",
 			model: "claude-sonnet-4-5",
 			stopReason: "error",
-			errorMessage: PAYLOAD_ERROR_MESSAGE,
+			...(errorStatus === undefined ? {} : { errorStatus }),
+			errorMessage,
 			usage: {
-				input: 1000,
+				input,
 				output: 0,
 				cacheRead: 0,
 				cacheWrite: 0,
-				totalTokens: 1000,
+				totalTokens: input,
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 			},
 			timestamp: Date.now(),
@@ -168,297 +180,183 @@ describe("AgentSession payload-rejection 413 handling", () => {
 		return message;
 	}
 
-	function statusOnlyPayloadAssistant(): AssistantMessage {
-		const message = {
-			role: "assistant",
-			content: [{ type: "text", text: "" }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			stopReason: "error",
-			errorStatus: 413,
-			errorMessage: "Content Too Large",
-			usage: {
-				input: 1000,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 1000,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			timestamp: Date.now(),
-		} as AssistantMessage;
-		message.errorId = AIError.classifyMessage(message);
-		return message;
-	}
-
-	function mediaBudgetPayloadAssistant(): AssistantMessage {
-		const message = {
-			role: "assistant",
-			content: [{ type: "text", text: "" }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			stopReason: "error",
-			errorMessage: "request_too_large: image count exceeds the limit of 20",
-			usage: {
-				input: 1000,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 1000,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			timestamp: Date.now(),
-		} as AssistantMessage;
-		message.errorId = AIError.classifyMessage(message);
-		return message;
-	}
-
-	/** Incidental "vision"/"media" wording with no count/limit evidence — a
-	 *  model name and an unrelated Content-Type, not proof the *request* was
-	 *  rejected for a media budget. Classifies non-ambiguous (PayloadRejected
-	 *  only, no ContextOverflow), same shape as `explicitMediaNoDigitPayloadAssistant`,
-	 *  but must NOT be treated as explicit media evidence (#11482). */
-	function incidentalMediaWordPayloadAssistant(): AssistantMessage {
-		const message = {
-			role: "assistant",
-			content: [{ type: "text", text: "" }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			stopReason: "error",
-			errorMessage: `${PAYLOAD_ERROR_MESSAGE} for model llava-vision`,
-			usage: {
-				input: 1000,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 1000,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			timestamp: Date.now(),
-		} as AssistantMessage;
-		message.errorId = AIError.classifyMessage(message);
-		return message;
-	}
-
-	/** Digit-free media wording: doesn't match GENERIC_LIMIT_OVERFLOW_PATTERN
-	 *  (no "exceeds the limit of N"), so unlike `mediaBudgetPayloadAssistant`
-	 *  this is classified non-ambiguous (PayloadRejected only, no ContextOverflow). */
-	function explicitMediaNoDigitPayloadAssistant(): AssistantMessage {
-		const message = {
-			role: "assistant",
-			content: [{ type: "text", text: "" }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			stopReason: "error",
-			errorMessage: "request_too_large: too many images",
-			usage: {
-				input: 1000,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 1000,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			timestamp: Date.now(),
-		} as AssistantMessage;
-		message.errorId = AIError.classifyMessage(message);
-		return message;
-	}
-
-	/** "maximum of N images" phrasing — doesn't match "exceeds the limit of N"
-	 *  so classifies non-ambiguous (PayloadRejected only, no ContextOverflow),
-	 *  same shape as `explicitMediaNoDigitPayloadAssistant` (#11482). */
-	function mediaMaximumLimitPayloadAssistant(): AssistantMessage {
-		const message = {
-			role: "assistant",
-			content: [{ type: "text", text: "" }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			stopReason: "error",
-			errorMessage: "request_too_large: maximum of 20 images allowed",
-			usage: {
-				input: 1000,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 1000,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			timestamp: Date.now(),
-		} as AssistantMessage;
-		message.errorId = AIError.classifyMessage(message);
-		return message;
-	}
-
-	/** "number of images exceeds the maximum" phrasing — no digit, so classifies
-	 *  non-ambiguous (PayloadRejected only, no ContextOverflow) (#11482). */
-	function mediaNumberOfImagesPayloadAssistant(): AssistantMessage {
-		const message = {
-			role: "assistant",
-			content: [{ type: "text", text: "" }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			stopReason: "error",
-			errorMessage: "request_too_large: the number of images exceeds the maximum",
-			usage: {
-				input: 1000,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 1000,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			timestamp: Date.now(),
-		} as AssistantMessage;
-		message.errorId = AIError.classifyMessage(message);
-		return message;
-	}
-
-	/** Per-image size rejection: "image is too large" — no count/limit/digit,
-	 *  so classifies non-ambiguous (PayloadRejected only, no ContextOverflow).
-	 *  A definitive per-image constraint that token compaction cannot fix —
-	 *  the oversized image stays in the kept region regardless (#11482). */
-	function imageSizeTooLargePayloadAssistant(): AssistantMessage {
-		const message = {
-			role: "assistant",
-			content: [{ type: "text", text: "" }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			stopReason: "error",
-			errorMessage: "request_too_large: image is too large",
-			usage: {
-				input: 1000,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 1000,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			timestamp: Date.now(),
-		} as AssistantMessage;
-		message.errorId = AIError.classifyMessage(message);
-		return message;
-	}
-
-	/** Per-image dimension rejection: "image dimensions exceed 8000 pixels" —
-	 *  no count/limit noun, so classifies non-ambiguous (PayloadRejected only,
-	 *  no ContextOverflow). A definitive per-image pixel constraint that token
-	 *  compaction cannot fix — the oversized image stays in the kept region
-	 *  regardless (#11482). */
-	function imageDimensionsExceedPayloadAssistant(): AssistantMessage {
-		const message = {
-			role: "assistant",
-			content: [{ type: "text", text: "" }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			stopReason: "error",
-			errorMessage: "request_too_large: image dimensions exceed 8000 pixels",
-			usage: {
-				input: 1000,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 1000,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			timestamp: Date.now(),
-		} as AssistantMessage;
-		message.errorId = AIError.classifyMessage(message);
-		return message;
-	}
-
-	function usageBackedMediaBudgetAssistant(): AssistantMessage {
-		const message = {
-			role: "assistant",
-			content: [{ type: "text", text: "" }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			stopReason: "error",
-			errorMessage: "request_too_large: image count exceeds the limit of 20",
-			usage: {
-				input: 250_000,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 250_000,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			timestamp: Date.now(),
-		} as AssistantMessage;
-		message.errorId = AIError.classifyMessage(message);
-		return message;
-	}
-
-	/** Plain (non-media) payload rejection whose reported usage exceeds a known
-	 *  context window — `isUsageBackedContextOverflow` proves a genuine token
-	 *  overflow, unlike `usageBackedMediaBudgetAssistant` this carries no media
-	 *  wording, so it should not disqualify media compaction methods (#11482). */
-	function usageBackedPlainPayloadAssistant(): AssistantMessage {
-		const message = {
-			role: "assistant",
-			content: [{ type: "text", text: "" }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			stopReason: "error",
-			errorMessage: PAYLOAD_ERROR_MESSAGE,
-			usage: {
-				input: 250_000,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 250_000,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			timestamp: Date.now(),
-		} as AssistantMessage;
-		message.errorId = AIError.classifyMessage(message);
-		return message;
-	}
-
-	it("keeps an irreducible payload 413 terminal when no old turn can be dropped", async () => {
-		await createSession(200_000);
+	/** Feeds a failed turn straight into the session (no provider call) and summarizes maintenance's reaction. */
+	async function emitFailure(message: AssistantMessage, { awaitCompaction = false } = {}) {
 		const checkSpy = vi.spyOn(SessionMaintenance.prototype, "checkCompaction");
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-
-		const notices = collectNotices();
-		const endCount = countCompactionEvents("auto_compaction_end");
-
-		const assistantMsg = payloadRejectionAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
+		const prepareSpy = vi.spyOn(compactionModule, "prepareCompaction");
+		const resumeSpies = [
+			vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never),
+			vi.spyOn(session.agent, "continue").mockResolvedValue(),
+		];
+		const o = observe();
+		session.agent.emitExternalEvent({ type: "message_end", message });
+		session.agent.emitExternalEvent({ type: "agent_end", messages: [message] });
+		if (awaitCompaction) await o.compacted.promise;
 		await session.waitForIdle();
-
-		expect(endCount()).toBe(0);
-		expect(promptSpy).not.toHaveBeenCalled();
-		expect(continueSpy).not.toHaveBeenCalled();
-
-		const payloadNotices = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes("413"));
-		expect(payloadNotices.length).toBe(1);
-		expect(payloadNotices[0].level).toBe("warning");
-		expect(payloadNotices[0].message).not.toContain(NO_PROGRESS_FRAGMENT);
-
-		const checkResults = await Promise.all(
+		const checks = await Promise.all(
 			checkSpy.mock.results.map(r => r.value as { automaticContinuationBlocked?: boolean }),
 		);
-		expect(checkResults.some(r => r.automaticContinuationBlocked === true)).toBe(true);
+		return {
+			...o,
+			prepared: prepareSpy.mock.calls.length > 0,
+			resumed: resumeSpies.some(spy => spy.mock.calls.length > 0),
+			blocked: checks.some(r => r.automaticContinuationBlocked === true),
+		};
+	}
+
+	/** Drives a real prompt through mock providers: primary replays `replies` (last one repeats), fallback recovers. */
+	async function runPrompt(
+		replies: MockResponse[],
+		opts: {
+			window?: number;
+			seed?: string;
+			settings?: ExtraSettings;
+			initialMessages?: AgentMessage[];
+			goal?: boolean;
+			images?: { type: "image"; mimeType: string; data: string }[];
+		} = {},
+	) {
+		const requested: string[] = [];
+		const primaryMock = createMockModel({ id: "claude-sonnet-4-5", provider: "anthropic" });
+		const fallbackMock = createMockModel({ id: fallbackModel.id, provider: fallbackModel.provider });
+		await createSession(opts.window ?? 200_000, {
+			seed: opts.seed,
+			initialMessages: opts.initialMessages,
+			settings: opts.settings,
+			streamFn: (model, context, options) => {
+				const isPrimary = model.provider === "anthropic";
+				const mock = isPrimary ? primaryMock : fallbackMock;
+				mock.push(isPrimary ? replies[Math.min(requested.length, replies.length - 1)] : { content: [RECOVERED] });
+				requested.push(`${model.provider}/${model.id}`);
+				return mock.stream(model, context, options);
+			},
+		});
+		if (opts.goal) {
+			const now = Date.now();
+			session.setGoalModeState({
+				enabled: true,
+				mode: "active",
+				goal: {
+					id: "goal-413",
+					objective: "finish the ongoing work",
+					status: "active",
+					tokensUsed: 0,
+					timeUsedSeconds: 0,
+					createdAt: now,
+					updatedAt: now,
+				},
+			});
+		}
+		const o = observe();
+		await session.prompt("work on it", opts.images ? { images: opts.images } : undefined);
+		await session.waitForIdle();
+		return { ...o, requested };
+	}
+
+	const MEDIA_LIMITS = [
+		"request_too_large: too many images",
+		"request_too_large: maximum of 20 images allowed",
+		"request_too_large: the number of images exceeds the maximum",
+		"request_too_large: image is too large",
+		"request_too_large: image dimensions exceed 8000 pixels",
+		// Also trips the generic numeric-limit pattern, so it is dual-flagged with ContextOverflow.
+		"request_too_large: image count exceeds the limit of 20",
+	];
+
+	it.each<{
+		name: string;
+		window: number | null;
+		error: string;
+		status?: number;
+		seed?: string;
+		settings?: ExtraSettings;
+	}>([
+		{ name: "an irreducible payload 413 with no droppable old turn", window: 200_000, error: PAYLOAD_ERROR_MESSAGE },
+		{
+			name: "a payload-only 413 with unknown window and compaction disabled (#11479)",
+			window: null,
+			error: PAYLOAD_ERROR_MESSAGE,
+			settings: { "compaction.enabled": false },
+		},
+		{
+			// `handoff` refuses reason "overflow", so it must not count as available compaction.
+			name: "a payload-only 413 with unknown window when only handoff is configured (#11482)",
+			window: null,
+			error: PAYLOAD_ERROR_MESSAGE,
+			settings: { "compaction.methodOrder": ["handoff"] },
+		},
+		{
+			name: "a status-only Content Too Large with unknown window and compaction disabled",
+			window: null,
+			error: "Content Too Large",
+			status: 413,
+			settings: { "compaction.enabled": false },
+		},
+		{
+			name: "a media-budget numeric-limit rejection with token headroom",
+			window: 200_000,
+			error: "request_too_large: image count exceeds the limit of 20",
+		},
+		{
+			name: "an explicit media rejection on a known window without local headroom (#11482)",
+			window: 8_000,
+			error: "request_too_large: too many images",
+			seed: "y".repeat(60_000),
+		},
+		...MEDIA_LIMITS.map(error => ({
+			name: `explicit media evidence '${error}' with unknown window and compaction available (#11482)`,
+			window: null,
+			error,
+		})),
+	])("keeps $name terminal and blocks continuation", async ({ window, error, status, seed, settings }) => {
+		await createSession(window, { seed, settings });
+		const r = await emitFailure(failure(error, { errorStatus: status }));
+
+		expect(r).toMatchObject({ ends: 0, prepared: false, resumed: false, blocked: true });
+		expect(r.starts).toHaveLength(0);
+		const notices = payload413(r.notices);
+		expect(notices).toHaveLength(1);
+		expect(notices[0].level).toBe("warning");
+		expect(notices[0].message).not.toContain(NO_PROGRESS_FRAGMENT);
+		if (window === null) expect(notices[0].message).not.toContain("headroom");
+	});
+
+	it.each<{ name: string; window: number | null; error: string; seed?: string }>([
+		{
+			name: "a payload 413 when the local gauge shows no headroom",
+			window: 8_000,
+			error: PAYLOAD_ERROR_MESSAGE,
+			seed: "y".repeat(60_000),
+		},
+		{
+			name: "a genuine token-worded overflow",
+			window: 200_000,
+			error: "prompt is too long: 300000 tokens > 200000 maximum",
+		},
+		{
+			name: "a payload-only 413 with unknown window and compaction available (#11479)",
+			window: null,
+			error: PAYLOAD_ERROR_MESSAGE,
+		},
+		{
+			// Bare "vision" in a model name is not media-limit evidence.
+			name: "a payload-only 413 that merely names a vision model (#11482)",
+			window: null,
+			error: `${PAYLOAD_ERROR_MESSAGE} for model llava-vision`,
+		},
+	])("routes $name to overflow compaction", async ({ window, error, seed }) => {
+		await createSession(window, { seed });
+		const r = await emitFailure(failure(error), { awaitCompaction: true });
+
+		expect(r.starts.length).toBeGreaterThanOrEqual(1);
+		expect(r).toMatchObject({ prepared: true, resumed: false });
+		expect(payload413(r.notices)).toHaveLength(0);
 	});
 
 	it("compacts old live screenshot history on a generic byte-limit 413 with token headroom", async () => {
 		const screenshot = { type: "image" as const, mimeType: "image/png", data: "A".repeat(534_000) };
-		await createSession(200_000, undefined, {
-			extraSettings: { "compaction.methodOrder": ["soft"], "compaction.keepRecentTokens": 1 },
+		await createSession(200_000, {
+			settings: { "compaction.methodOrder": ["soft"], "compaction.keepRecentTokens": 1 },
 			initialMessages: [
 				{ role: "user", content: [{ type: "text", text: "old screenshot" }, screenshot], timestamp: Date.now() },
 				{
@@ -469,925 +367,178 @@ describe("AgentSession payload-rejection 413 handling", () => {
 				{ role: "user", content: "Review the current screen.", timestamp: Date.now() },
 			],
 		});
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(session.agent, "continue").mockResolvedValue();
-		const notices = collectNotices();
-		const starts = countCompactionEvents("auto_compaction_start");
-		const { promise: compacted, resolve } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") resolve();
-		});
+		const r = await emitFailure(failure(PAYLOAD_ERROR_MESSAGE), { awaitCompaction: true });
 
-		const failed = payloadRejectionAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: failed });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [failed] });
-		await compacted;
-		await session.waitForIdle();
-
-		expect(starts()).toBe(1);
+		expect(r.starts).toHaveLength(1);
 		expect(sessionManager.getBranch().some(entry => entry.type === "compaction")).toBe(true);
 		const live = sessionManager.buildSessionContext().messages;
-		expect(
-			live.some(
-				message =>
-					(message.role === "user" || message.role === "developer" || message.role === "toolResult") &&
-					Array.isArray(message.content) &&
-					message.content.some(part => part.type === "image"),
-			),
-		).toBe(false);
-		expect(live.some(message => message.role === "user" && message.content === "Review the current screen.")).toBe(
-			true,
+		const hasImage = live.some(
+			m =>
+				(m.role === "user" || m.role === "developer" || m.role === "toolResult") &&
+				Array.isArray(m.content) &&
+				m.content.some(part => part.type === "image"),
 		);
-		expect(notices.some(notice => notice.message.includes("413"))).toBe(false);
-	});
-
-	it("falls through to overflow recovery when the local gauge shows no headroom", async () => {
-		await createSession(8_000, { toolText: "y".repeat(60_000) });
-
-		const prepareSpy = vi.spyOn(compactionModule, "prepareCompaction");
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-
-		const notices = collectNotices();
-		const startCount = countCompactionEvents("auto_compaction_start");
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") onCompactionDone();
-		});
-
-		const assistantMsg = payloadRejectionAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await compactionDone;
-		await session.waitForIdle();
-
-		expect(startCount()).toBeGreaterThanOrEqual(1);
-		expect(prepareSpy).toHaveBeenCalled();
-		expect(notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes("413")).length).toBe(0);
-		expect(promptSpy).not.toHaveBeenCalled();
-		expect(continueSpy).not.toHaveBeenCalled();
-	});
-
-	it("keeps genuine token-worded overflows on the normal overflow path", async () => {
-		await createSession(200_000);
-		const prepareSpy = vi.spyOn(compactionModule, "prepareCompaction");
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-
-		const notices = collectNotices();
-		const startCount = countCompactionEvents("auto_compaction_start");
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") onCompactionDone();
-		});
-		const assistantMsg = {
-			role: "assistant",
-			content: [{ type: "text", text: "" }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: "claude-sonnet-4-5",
-			stopReason: "error",
-			errorMessage: "prompt is too long: 300000 tokens > 200000 maximum",
-			usage: {
-				input: 1000,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 1000,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			timestamp: Date.now(),
-		} as AssistantMessage;
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await compactionDone;
-		await session.waitForIdle();
-
-		expect(startCount()).toBeGreaterThanOrEqual(1);
-
-		expect(prepareSpy).toHaveBeenCalled();
-		expect(notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes("413")).length).toBe(0);
-		expect(promptSpy).not.toHaveBeenCalled();
-		expect(continueSpy).not.toHaveBeenCalled();
-	});
-
-	it("treats a payload-only 413 as terminal without a local context window when no compaction method is configured", async () => {
-		// Unknown context window used to always dead-end here regardless of
-		// compaction availability (#11479). With no compaction method configured
-		// there is genuinely nothing to attempt, so this case still blocks — see
-		// the sibling test below for the case where compaction *is* configured.
-		await createSession(null, undefined, { extraSettings: { "compaction.enabled": false } });
-		const checkSpy = vi.spyOn(SessionMaintenance.prototype, "checkCompaction");
-		const prepareSpy = vi.spyOn(compactionModule, "prepareCompaction");
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-
-		const notices = collectNotices();
-		const endCount = countCompactionEvents("auto_compaction_end");
-
-		const assistantMsg = payloadRejectionAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await session.waitForIdle();
-
-		expect(endCount()).toBe(0);
-		expect(prepareSpy).not.toHaveBeenCalled();
-		expect(promptSpy).not.toHaveBeenCalled();
-		expect(continueSpy).not.toHaveBeenCalled();
-
-		const payloadNotices = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes("413"));
-		expect(payloadNotices.length).toBe(1);
-		expect(payloadNotices[0].level).toBe("warning");
-		expect(payloadNotices[0].message).not.toContain("headroom");
-		expect(payloadNotices[0].message).not.toContain(NO_PROGRESS_FRAGMENT);
-
-		const checkResults = await Promise.all(
-			checkSpy.mock.results.map(r => r.value as { automaticContinuationBlocked?: boolean }),
-		);
-		expect(checkResults.some(r => r.automaticContinuationBlocked === true)).toBe(true);
-	});
-
-	it("attempts compaction for a payload-only 413 with no local context window when a compaction method is configured (#11479)", async () => {
-		// Self-hosted/custom-provider models the registry has no metadata for
-		// report contextWindow: null. The 413 text here carries no media/image
-		// evidence, so byte bloat driven by plain message-count growth should
-		// get the same compaction chance a known-window overflow would, instead
-		// of being lumped in with a confirmed media/byte-budget rejection.
-		await createSession(null);
-		const prepareSpy = vi.spyOn(compactionModule, "prepareCompaction");
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-
-		const notices = collectNotices();
-		const startCount = countCompactionEvents("auto_compaction_start");
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") onCompactionDone();
-		});
-
-		const assistantMsg = payloadRejectionAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await compactionDone;
-		await session.waitForIdle();
-
-		expect(startCount()).toBeGreaterThanOrEqual(1);
-		expect(prepareSpy).toHaveBeenCalled();
-		expect(notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes("413")).length).toBe(0);
-		expect(promptSpy).not.toHaveBeenCalled();
-		expect(continueSpy).not.toHaveBeenCalled();
+		expect(hasImage).toBe(false);
+		expect(live.some(m => m.role === "user" && m.content === "Review the current screen.")).toBe(true);
+		expect(r.notices.some(n => n.message.includes("413"))).toBe(false);
 	});
 
 	it("skips snapcompact and lands on soft for a payload-rejection compaction attempt (#11482)", async () => {
-		// The `session_before_compact` hook mocked in `createSession` supplies a
-		// canned summary regardless of which method actually runs, so it can't
-		// distinguish methods by that side effect. Assert on the compaction
-		// lifecycle's own `action` field instead (session-maintenance.ts: the
-		// dispatched `action` is literally "snapcompact" for that method, and
-		// "context-full" for "soft"/"handoff"-summary methods) — a real,
-		// observable proof of which method ran, not just that an option was
-		// forwarded. The bundled test model supports image input
-		// (`input: ["text","image"]`), so with `methodOrder: ["snapcompact",
-		// "soft"]` an unfixed selection loop would pick snapcompact first.
-		await createSession(null, undefined, {
-			extraSettings: { "compaction.methodOrder": ["snapcompact", "soft"] },
-		});
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(session.agent, "continue").mockResolvedValue();
+		// The bundled model accepts images, so an unfixed selection loop would pick snapcompact first.
+		await createSession(null, { settings: { "compaction.methodOrder": ["snapcompact", "soft"] } });
+		const r = await emitFailure(failure(PAYLOAD_ERROR_MESSAGE), { awaitCompaction: true });
 
-		const startActions: unknown[] = [];
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_start") startActions.push((event as { action?: unknown }).action);
-			if (event.type === "auto_compaction_end") onCompactionDone();
-		});
-
-		const assistantMsg = payloadRejectionAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await compactionDone;
-		await session.waitForIdle();
-
-		expect(startActions.length).toBeGreaterThanOrEqual(1);
-		expect(startActions).not.toContain("snapcompact");
-		expect(startActions).toContain("context-full");
+		const actions = r.starts.map(s => s.action);
+		expect(actions.length).toBeGreaterThanOrEqual(1);
+		expect(actions).not.toContain("snapcompact");
+		expect(actions).toContain("context-full");
 	});
 
-	it("still blocks a payload-only 413 with no context window when the only configured method can't run for overflow (#11482)", async () => {
-		// `handoff` explicitly refuses reason === "overflow" (session-maintenance.ts
-		// `isCompactionMethodUsable`). A methodOrder of just `["handoff"]` must not
-		// be treated as "compaction available" for this dead end — otherwise
-		// `runAutoCompaction` finds no usable method, silently no-ops, and neither
-		// the payload notice nor the automatic-continuation block ever fires.
-		await createSession(null, undefined, { extraSettings: { "compaction.methodOrder": ["handoff"] } });
-		const checkSpy = vi.spyOn(SessionMaintenance.prototype, "checkCompaction");
-		const prepareSpy = vi.spyOn(compactionModule, "prepareCompaction");
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
+	it("blocks and drops the restored turn when a usable method reclaims nothing on an unknown window (#11482)", async () => {
+		// `shake` passes the usability check but has nothing to elide; the no-progress result must
+		// become the payload dead end and remove the re-appended failed turn from active context.
+		await createSession(null, { settings: { "compaction.methodOrder": ["shake"] } });
+		const r = await emitFailure(failure(PAYLOAD_ERROR_MESSAGE));
 
-		const notices = collectNotices();
-		const endCount = countCompactionEvents("auto_compaction_end");
-
-		const assistantMsg = payloadRejectionAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await session.waitForIdle();
-
-		expect(endCount()).toBe(0);
-		expect(prepareSpy).not.toHaveBeenCalled();
-		expect(promptSpy).not.toHaveBeenCalled();
-		expect(continueSpy).not.toHaveBeenCalled();
-
-		const payloadNotices = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes("413"));
-		expect(payloadNotices.length).toBe(1);
-		const checkResults = await Promise.all(
-			checkSpy.mock.results.map(r => r.value as { automaticContinuationBlocked?: boolean }),
-		);
-		expect(checkResults.some(r => r.automaticContinuationBlocked === true)).toBe(true);
+		expect(r).toMatchObject({ resumed: false, blocked: true });
+		expect(payload413(r.notices)).toHaveLength(1);
+		expect(lastActiveIsError()).toBe(false);
 	});
 
-	it("blocks a payload-only 413 with no context window when a usable method is configured but reclaims nothing (#11482)", async () => {
-		// `shake` is statically usable for reason "overflow" (unlike `handoff`),
-		// so it passes `hasUsableCompactionMethod` and `runRecoveryCompactionWithRollback`
-		// is attempted. With no seeded heavy tool output there is nothing to elide,
-		// so shake reclaims 0 tokens, the method list is exhausted, and the
-		// underlying `runAutoCompaction` returns a plain no-op. Without converting
-		// that no-progress outcome back into the payload dead end, the failed turn
-		// would be silently restored with neither a notice nor a block, letting
-		// the next auto-continue resubmit the same oversized history.
-		await createSession(null, undefined, { extraSettings: { "compaction.methodOrder": ["shake"] } });
-		const checkSpy = vi.spyOn(SessionMaintenance.prototype, "checkCompaction");
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-
-		const notices = collectNotices();
-
-		const assistantMsg = payloadRejectionAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await session.waitForIdle();
-
-		expect(promptSpy).not.toHaveBeenCalled();
-		expect(continueSpy).not.toHaveBeenCalled();
-
-		const payloadNotices = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes("413"));
-		expect(payloadNotices.length).toBe(1);
-		const checkResults = await Promise.all(
-			checkSpy.mock.results.map(r => r.value as { automaticContinuationBlocked?: boolean }),
+	it.each<{ name: string; settings: ExtraSettings }>([
+		{ name: "no compaction is available", settings: { "compaction.enabled": false } },
+		{ name: "a configured method reclaims nothing (#11482)", settings: { "compaction.methodOrder": ["shake"] } },
+		{
+			// Usage proving token overflow does not negate the simultaneous image-count rejection.
+			name: "snapcompact is excluded by co-occurring media evidence (#11482)",
+			settings: { "compaction.methodOrder": ["snapcompact"] },
+		},
+	])("reports a usage-backed media dead end as a token-context problem when $name", async ({ settings }) => {
+		await createSession(200_000, { settings });
+		const r = await emitFailure(
+			failure("request_too_large: image count exceeds the limit of 20", { input: 250_000 }),
 		);
-		expect(checkResults.some(r => r.automaticContinuationBlocked === true)).toBe(true);
 
-		// `runRecoveryCompactionWithRollback`'s no-rewrite path re-appends the
-		// failed turn to active context before the no-progress conversion runs;
-		// the block must remove it again so the next prompt's pre-prompt
-		// maintenance doesn't find the same error and repeat this whole cycle.
-		const lastActiveMessage = session.agent.state.messages.at(-1);
-		expect(lastActiveMessage?.role === "assistant" && lastActiveMessage.stopReason === "error").toBe(false);
-	});
-
-	it("reports a usage-backed payload-shaped dead end as a token-context problem", async () => {
-		await createSession(200_000, undefined, { extraSettings: { "compaction.enabled": false } });
-		const checkSpy = vi.spyOn(SessionMaintenance.prototype, "checkCompaction");
-		const prepareSpy = vi.spyOn(compactionModule, "prepareCompaction");
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-
-		const notices = collectNotices();
-
-		const assistantMsg = usageBackedMediaBudgetAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await session.waitForIdle();
-
-		expect(prepareSpy).not.toHaveBeenCalled();
-		expect(promptSpy).not.toHaveBeenCalled();
-		expect(continueSpy).not.toHaveBeenCalled();
-
-		const deadEndNotices = notices.filter(n => n.source === NOTICE_SOURCE && n.level === "warning");
-		expect(deadEndNotices.length).toBe(1);
-		expect(deadEndNotices[0].message).toContain("IS a token-context problem");
-		expect(deadEndNotices[0].message).not.toContain("NOT a token-context problem");
-
-		const checkResults = await Promise.all(
-			checkSpy.mock.results.map(r => r.value as { automaticContinuationBlocked?: boolean }),
-		);
-		expect(checkResults.some(r => r.automaticContinuationBlocked === true)).toBe(true);
-	});
-
-	it("reports a usage-backed dead end (not 'not a token problem') when a configured method reclaims nothing (#11482)", async () => {
-		// Same usage-backed evidence as above, but this time compaction IS
-		// enabled with a method ("shake") that's statically usable yet reclaims
-		// nothing on this minimal session. The no-progress conversion path must
-		// select the same usage-backed notice the "no compaction available"
-		// path already does, not unconditionally claim "not a token problem".
-		await createSession(200_000, undefined, { extraSettings: { "compaction.methodOrder": ["shake"] } });
-		const checkSpy = vi.spyOn(SessionMaintenance.prototype, "checkCompaction");
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-
-		const notices = collectNotices();
-
-		const assistantMsg = usageBackedMediaBudgetAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await session.waitForIdle();
-
-		expect(promptSpy).not.toHaveBeenCalled();
-		expect(continueSpy).not.toHaveBeenCalled();
-
-		const deadEndNotices = notices.filter(n => n.source === NOTICE_SOURCE && n.level === "warning");
-		expect(deadEndNotices.length).toBe(1);
-		expect(deadEndNotices[0].message).toContain("IS a token-context problem");
-		expect(deadEndNotices[0].message).not.toContain("NOT a token-context problem");
-
-		const checkResults = await Promise.all(
-			checkSpy.mock.results.map(r => r.value as { automaticContinuationBlocked?: boolean }),
-		);
-		expect(checkResults.some(r => r.automaticContinuationBlocked === true)).toBe(true);
+		expect(r).toMatchObject({ prepared: false, resumed: false, blocked: true });
+		expect(r.starts.map(s => s.action)).not.toContain("snapcompact");
+		const deadEnds = r.notices.filter(n => n.source === NOTICE_SOURCE && n.level === "warning");
+		expect(deadEnds).toHaveLength(1);
+		expect(deadEnds[0].message).toContain("IS a token-context problem");
+		expect(deadEnds[0].message).not.toContain("NOT a token-context problem");
 	});
 
 	it("removes the restored turn when runAutoCompaction itself blocks without rewriting history (#11482)", async () => {
-		// Reproduces `prepareCompaction` finding nothing to summarize (a single
-		// oversized latest turn) with nothing seeded for the tiered rescue to elide
-		// either — `runAutoCompaction` returns `automaticContinuationBlocked: true`
-		// directly (its own compaction-dead-end notice), with no history rewrite.
-		// `runRecoveryCompactionWithRollback` still restores the failed turn into
-		// active context before returning that result; the immediate/no-method
-		// dead ends clean that restoration up, but this already-blocked shape
-		// used to skip the cleanup entirely.
+		// Usage-backed so the up-front dead-end check does not intercept before compaction runs.
+		await createSession(200_000, { settings: { "compaction.methodOrder": ["soft"] } });
 		vi.spyOn(compactionModule, "prepareCompaction").mockReturnValue(undefined);
-		await createSession(200_000, undefined, { extraSettings: { "compaction.methodOrder": ["soft"] } });
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
+		const r = await emitFailure(failure(PAYLOAD_ERROR_MESSAGE, { input: 250_000 }));
 
-		const notices = collectNotices();
-
-		// Usage-backed overflow (not local-headroom-driven) so the top dead-end
-		// check doesn't intercept it before a compaction attempt is even made.
-		const assistantMsg = usageBackedPlainPayloadAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await session.waitForIdle();
-
-		expect(promptSpy).not.toHaveBeenCalled();
-		expect(continueSpy).not.toHaveBeenCalled();
-		expect(notices.some(n => n.message.includes("Compaction freed too little context to make progress"))).toBe(true);
-
-		const lastActiveMessage = session.agent.state.messages.at(-1);
-		expect(lastActiveMessage?.role === "assistant" && lastActiveMessage.stopReason === "error").toBe(false);
+		expect(r.resumed).toBe(false);
+		expect(r.notices.some(n => n.message.includes(NO_PROGRESS_FRAGMENT))).toBe(true);
+		expect(lastActiveIsError()).toBe(false);
 	});
 
-	it("keeps snapcompact excluded when usage-backed overflow and explicit media evidence co-occur (#11482)", async () => {
-		// `usageBackedMediaBudgetAssistant` reports usage above the window AND
-		// explicit media wording ("image count exceeds the limit of 20") in the
-		// same response. Usage proving a token overflow doesn't negate the
-		// provider's simultaneous image-count rejection — snapcompact must stay
-		// excluded (it would only add more image frames before retrying), even
-		// though the usage-backed exception alone would otherwise re-admit it.
-		await createSession(200_000, undefined, {
-			extraSettings: { "compaction.methodOrder": ["snapcompact"] },
-		});
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(session.agent, "continue").mockResolvedValue();
+	it("does not exclude snapcompact from a usage-backed plain payload rejection with a known window (#11482)", async () => {
+		await createSession(200_000, { settings: { "compaction.methodOrder": ["snapcompact"] } });
+		const r = await emitFailure(failure(PAYLOAD_ERROR_MESSAGE, { input: 250_000 }), { awaitCompaction: true });
 
-		const notices = collectNotices();
-		const startCount = countCompactionEvents("auto_compaction_start");
-
-		const assistantMsg = usageBackedMediaBudgetAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await session.waitForIdle();
-
-		// `snapcompact` is the only configured method; excluded, there is nothing
-		// left to attempt, so no compaction ever starts.
-		expect(startCount()).toBe(0);
-		const deadEndNotices = notices.filter(n => n.source === NOTICE_SOURCE && n.level === "warning");
-		expect(deadEndNotices.length).toBe(1);
-		expect(deadEndNotices[0].message).toContain("IS a token-context problem");
+		expect(r.starts.map(s => s.action)).toContain("snapcompact");
+		expect(r.notices.filter(n => n.message.includes("automatic compaction is unavailable"))).toHaveLength(0);
 	});
 
-	it("does not exclude snapcompact from a usage-backed payload rejection with a known context window (#11482)", async () => {
-		// Plain (non-media) payload rejection, but reported usage (250k) exceeds
-		// the known 200k context window: `isUsageBackedContextOverflow` proves
-		// this is a genuine token overflow, not a byte/media-only rejection.
-		// A user configured with `methodOrder: ["snapcompact"]` must still be
-		// able to use their only configured method instead of being told no
-		// recovery exists just because the error is payload-shaped.
-		await createSession(200_000, undefined, {
-			extraSettings: { "compaction.methodOrder": ["snapcompact"] },
-		});
-		vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		vi.spyOn(session.agent, "continue").mockResolvedValue();
-
-		const notices = collectNotices();
-		const startActions: unknown[] = [];
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_start") startActions.push((event as { action?: unknown }).action);
-			if (event.type === "auto_compaction_end") onCompactionDone();
-		});
-
-		const assistantMsg = usageBackedPlainPayloadAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await compactionDone;
-		await session.waitForIdle();
-
-		expect(startActions).toContain("snapcompact");
-		const unavailableNotices = notices.filter(
-			n => n.source === NOTICE_SOURCE && n.message.includes("automatic compaction is unavailable"),
-		);
-		expect(unavailableNotices.length).toBe(0);
-	});
-
-	it("keeps a digit-free explicit media rejection ('too many images') on the terminal path even with no context window and compaction available (#11482)", async () => {
-		// "request_too_large: too many images" matches PAYLOAD_REJECTION_PATTERNS
-		// but none of the token-context or generic-numeric-limit patterns, so it
-		// classifies as non-ambiguous PayloadRejected only. Without positive
-		// media evidence gating, the default (compaction-available) install
-		// would route this into a compaction attempt — including snapcompact,
-		// which can *add* image frames — even though the text already proves
-		// this is a media budget, not message-count bloat.
-		await createSession(null);
-		const checkSpy = vi.spyOn(SessionMaintenance.prototype, "checkCompaction");
-		const prepareSpy = vi.spyOn(compactionModule, "prepareCompaction");
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-
-		const notices = collectNotices();
-		const startCount = countCompactionEvents("auto_compaction_start");
-
-		const assistantMsg = explicitMediaNoDigitPayloadAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await session.waitForIdle();
-
-		expect(startCount()).toBe(0);
-		expect(prepareSpy).not.toHaveBeenCalled();
-		expect(promptSpy).not.toHaveBeenCalled();
-		expect(continueSpy).not.toHaveBeenCalled();
-
-		const payloadNotices = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes("413"));
-		expect(payloadNotices.length).toBe(1);
-		const checkResults = await Promise.all(
-			checkSpy.mock.results.map(r => r.value as { automaticContinuationBlocked?: boolean }),
-		);
-		expect(checkResults.some(r => r.automaticContinuationBlocked === true)).toBe(true);
-	});
-
-	it.each([
-		["maximum of N images", mediaMaximumLimitPayloadAssistant] as const,
-		["number of images exceeds the maximum", mediaNumberOfImagesPayloadAssistant] as const,
-		["per-image size too large", imageSizeTooLargePayloadAssistant] as const,
-		["per-image dimensions exceed pixels", imageDimensionsExceedPayloadAssistant] as const,
-	])(
-		"keeps a %s media rejection on the terminal path even with no context window and compaction available (#11482)",
-		async (_label, buildAssistant) => {
-			// "maximum of 20 images allowed", "the number of images exceeds the
-			// maximum", "image is too large", and "image dimensions exceed 8000
-			// pixels" are all definitive media-limit evidence but matched neither
-			// the original bare-word pattern's replacement nor "too many images" /
-			// "image count/limit" / "limit of N images" — the narrowed matcher
-			// needs explicit coverage for these common phrasings too, or they fall
-			// through to a compaction attempt that may drop or retry with images.
-			await createSession(null);
-			const prepareSpy = vi.spyOn(compactionModule, "prepareCompaction");
-			const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-			const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-
-			const notices = collectNotices();
-			const startCount = countCompactionEvents("auto_compaction_start");
-
-			const assistantMsg = buildAssistant();
-			session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-			session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-			await session.waitForIdle();
-
-			expect(startCount()).toBe(0);
-			expect(prepareSpy).not.toHaveBeenCalled();
-			expect(promptSpy).not.toHaveBeenCalled();
-			expect(continueSpy).not.toHaveBeenCalled();
-
-			const payloadNotices = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes("413"));
-			expect(payloadNotices.length).toBe(1);
+	it.each<{
+		name: string;
+		reply: MockResponse;
+		goal: boolean;
+		window?: number;
+		seed?: string;
+		settings?: ExtraSettings;
+	}>([
+		{ name: "a payload 413 in goal mode", reply: { throw: PAYLOAD_ERROR_MESSAGE }, goal: true },
+		{ name: "a dual-flag bare 413 in goal mode", reply: { throw: BARE_413 }, goal: true },
+		{
+			name: "a transient failure in goal mode",
+			reply: { throw: "503 Service Unavailable: upstream connect error" },
+			goal: true,
 		},
-	);
-
-	it("keeps a dual-flagged media rejection ('image count exceeds the limit of 20') on the terminal path even with no context window (#11482)", async () => {
-		// Unlike the digit-free case above, "image count exceeds the limit of 20"
-		// also trips GENERIC_LIMIT_OVERFLOW_PATTERN, so AIError.classifyMessage
-		// dual-flags it (PayloadRejected + ContextOverflow) and
-		// ambiguousPayloadRejection is true. Explicit media evidence must win
-		// over that ambiguity guard — otherwise this falls into the same
-		// overflow-compaction attempt (including snapcompact, which can add
-		// image frames) despite the text proving a media/image-count budget.
-		await createSession(null);
-		const checkSpy = vi.spyOn(SessionMaintenance.prototype, "checkCompaction");
-		const prepareSpy = vi.spyOn(compactionModule, "prepareCompaction");
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-
-		const notices = collectNotices();
-		const startCount = countCompactionEvents("auto_compaction_start");
-
-		const assistantMsg = mediaBudgetPayloadAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await session.waitForIdle();
-
-		expect(startCount()).toBe(0);
-		expect(prepareSpy).not.toHaveBeenCalled();
-		expect(promptSpy).not.toHaveBeenCalled();
-		expect(continueSpy).not.toHaveBeenCalled();
-
-		const payloadNotices = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes("413"));
-		expect(payloadNotices.length).toBe(1);
-		const checkResults = await Promise.all(
-			checkSpy.mock.results.map(r => r.value as { automaticContinuationBlocked?: boolean }),
-		);
-		expect(checkResults.some(r => r.automaticContinuationBlocked === true)).toBe(true);
-	});
-
-	it("attempts compaction for a payload-only 413 that merely names a vision model, not an actual media-limit rejection (#11482)", async () => {
-		// "for model llava-vision" contains "vision" but no count/limit evidence —
-		// the request wasn't rejected for exceeding an image/frame/pixel budget,
-		// it just happens to run a vision-capable model. Before narrowing the
-		// media-evidence pattern, bare "vision"/"media" occurrences anywhere in
-		// the text were enough to permanently dead-end the session even when
-		// ordinary text compaction could recover it.
-		await createSession(null);
-		const prepareSpy = vi.spyOn(compactionModule, "prepareCompaction");
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-
-		const notices = collectNotices();
-		const startCount = countCompactionEvents("auto_compaction_start");
-		const { promise: compactionDone, resolve: onCompactionDone } = Promise.withResolvers<void>();
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_end") onCompactionDone();
-		});
-
-		const assistantMsg = incidentalMediaWordPayloadAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await compactionDone;
-		await session.waitForIdle();
-
-		expect(startCount()).toBeGreaterThanOrEqual(1);
-		expect(prepareSpy).toHaveBeenCalled();
-		expect(notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes("413")).length).toBe(0);
-		expect(promptSpy).not.toHaveBeenCalled();
-		expect(continueSpy).not.toHaveBeenCalled();
-	});
-
-	it("keeps an explicit media rejection terminal on a known context window with no local headroom (#11482)", async () => {
-		// A known context window's `trustedPayloadRejection` only proves *local*
-		// headroom (`storedTokens < 90% of contextWindow`) — a low reported-usage,
-		// digit-free media rejection ("too many images") can still fail that check
-		// when the local estimate is near the ceiling, same as any other payload
-		// rejection. Before gating the terminal dead end to `contextWindow <= 0`,
-		// this fell through to a real promotion/compaction attempt despite the
-		// text already proving an image-count limit neither can raise.
-		await createSession(8_000, { toolText: "y".repeat(60_000) });
-		const prepareSpy = vi.spyOn(compactionModule, "prepareCompaction");
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-
-		const notices = collectNotices();
-		const startCount = countCompactionEvents("auto_compaction_start");
-
-		const assistantMsg = explicitMediaNoDigitPayloadAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await session.waitForIdle();
-
-		expect(startCount()).toBe(0);
-		expect(prepareSpy).not.toHaveBeenCalled();
-		expect(promptSpy).not.toHaveBeenCalled();
-		expect(continueSpy).not.toHaveBeenCalled();
-
-		const payloadNotices = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes("413"));
-		expect(payloadNotices.length).toBe(1);
-	});
-
-	function activateOngoingGoal(id: string): void {
-		const now = Date.now();
-		session.setGoalModeState({
-			enabled: true,
-			mode: "active",
-			goal: {
-				id,
-				objective: "finish the ongoing work",
-				status: "active",
-				tokensUsed: 0,
-				timeUsedSeconds: 0,
-				createdAt: now,
-				updatedAt: now,
+		...[false, true].map(goal => ({
+			// oMLX memory-guard rejection: overflow wording, but the prompt is tiny.
+			name: `overflow wording on a context that fits (goal mode: ${goal})`,
+			reply: {
+				throw: "oMLX prefill memory guard rejected this prompt: Prefill context too large for available memory (pre-chunk guard at 0 tokens, kv_len=10620). Free system memory, or reduce context length.",
 			},
-		});
-	}
+			goal,
+		})),
+		{
+			name: "a high-occupancy payload 413 before overflow maintenance absorbs it",
+			reply: { throw: PAYLOAD_ERROR_MESSAGE },
+			goal: true,
+			...HIGH_OCCUPANCY,
+			settings: { "contextPromotion.enabled": true, "compaction.enabled": false },
+		},
+	])("consults the configured fallback chain for $name", async ({ reply, goal, window, seed, settings }) => {
+		const r = await runPrompt([reply], { goal, window, seed, settings: { ...CHAIN_SETTINGS, ...settings } });
 
-	it("consults a configured fallback chain in goal mode before any maintenance outcome stands", async () => {
-		const fallbackModel = getBundledModel("openai", "gpt-4o-mini");
-		if (!fallbackModel) {
-			throw new Error("Expected bundled openai fallback model to exist");
-		}
-
-		const requestedModels: string[] = [];
-		const primaryMock = createMockModel({ id: "claude-sonnet-4-5", provider: "anthropic" });
-		const fallbackMock = createMockModel({ id: fallbackModel.id, provider: fallbackModel.provider });
-		const fallbackEvents: Array<Extract<AgentSessionEvent, { type: "retry_fallback_applied" }>> = [];
-		await createSession(200_000, undefined, {
-			streamFn: (model, context, options) => {
-				requestedModels.push(`${model.provider}/${model.id}`);
-				if (model.provider === "anthropic") {
-					primaryMock.push({ throw: PAYLOAD_ERROR_MESSAGE });
-					return primaryMock.stream(model, context, options);
-				}
-				fallbackMock.push({ content: ["recovered on configured fallback"] });
-				return fallbackMock.stream(model, context, options);
-			},
-			extraSettings: {
-				"retry.baseDelayMs": 5,
-				"retry.modelFallback": true,
-				"retry.fallbackChains": { default: [`${fallbackModel.provider}/${fallbackModel.id}`] },
-			},
-		});
-		activateOngoingGoal("goal-fallback");
-		session.subscribe(event => {
-			if (event.type === "retry_fallback_applied") fallbackEvents.push(event);
-		});
-
-		const notices = collectNotices();
-		const endCount = countCompactionEvents("auto_compaction_end");
-
-		await session.prompt("work on the goal");
-		await session.waitForIdle();
-
-		expect(endCount()).toBe(0);
-		const payloadNotices = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes("413"));
-		expect(payloadNotices.length).toBe(0);
-		expect(requestedModels).toEqual(["anthropic/claude-sonnet-4-5", `${fallbackModel.provider}/${fallbackModel.id}`]);
-		expect(fallbackEvents).toHaveLength(1);
-		expect(fallbackEvents[0].to).toBe(`${fallbackModel.provider}/${fallbackModel.id}`);
+		expect(r.requested).toEqual([PRIMARY, FALLBACK]);
+		expect(r.fallbacks).toEqual([FALLBACK]);
 		expect(session.model?.provider).toBe(fallbackModel.provider);
+		expect(r.starts).toHaveLength(0);
+		expect(r.ends).toBe(0);
+		expect(r.notices.filter(n => n.source === NOTICE_SOURCE)).toHaveLength(0);
+		const last = session.getLastAssistantMessage();
+		expect(last?.stopReason).not.toBe("error");
+		expect(last?.content).toContainEqual(expect.objectContaining({ text: RECOVERED }));
 	});
 
-	for (const goalMode of [false, true]) {
-		it(`walks the configured chain for overflow wording on a context that fits (goal mode: ${goalMode})`, async () => {
-			const fallbackModel = getBundledModel("openai", "gpt-4o-mini");
-			if (!fallbackModel) {
-				throw new Error("Expected bundled openai fallback model to exist");
-			}
-
-			const requestedModels: string[] = [];
-			const primaryMock = createMockModel({ id: "claude-sonnet-4-5", provider: "anthropic" });
-			const fallbackMock = createMockModel({ id: fallbackModel.id, provider: fallbackModel.provider });
-			await createSession(200_000, undefined, {
-				streamFn: (model, context, options) => {
-					requestedModels.push(`${model.provider}/${model.id}`);
-					if (model.provider === "anthropic") {
-						// oMLX memory-guard rejection: overflow wording, but the prompt is tiny.
-						primaryMock.push({
-							throw: "oMLX prefill memory guard rejected this prompt: Prefill context too large for available memory (pre-chunk guard at 0 tokens, kv_len=10620). Free system memory, or reduce context length.",
-						});
-						return primaryMock.stream(model, context, options);
-					}
-					fallbackMock.push({ content: ["recovered on configured fallback"] });
-					return fallbackMock.stream(model, context, options);
-				},
-				extraSettings: {
-					"retry.baseDelayMs": 5,
-					"retry.modelFallback": true,
-					"retry.fallbackChains": { default: [`${fallbackModel.provider}/${fallbackModel.id}`] },
-				},
-			});
-			if (goalMode) activateOngoingGoal("goal-memory-guard");
-			const startCount = countCompactionEvents("auto_compaction_start");
-
-			await session.prompt("work on it");
-			await session.waitForIdle();
-
-			expect(startCount()).toBe(0);
-			expect(requestedModels).toEqual([
-				"anthropic/claude-sonnet-4-5",
-				`${fallbackModel.provider}/${fallbackModel.id}`,
-			]);
-			expect(session.model?.provider).toBe(fallbackModel.provider);
-			const last = session.getLastAssistantMessage();
-			expect(last?.stopReason).not.toBe("error");
-			expect(last?.content).toContainEqual(expect.objectContaining({ text: "recovered on configured fallback" }));
-		});
-	}
-
-	it("consults a configured fallback chain for dual-flag bare-413 rejections", async () => {
-		const fallbackModel = getBundledModel("openai", "gpt-4o-mini");
-		if (!fallbackModel) {
-			throw new Error("Expected bundled openai fallback model to exist");
-		}
-
-		const requestedModels: string[] = [];
-		const primaryMock = createMockModel({ id: "claude-sonnet-4-5", provider: "anthropic" });
-		const fallbackMock = createMockModel({ id: fallbackModel.id, provider: fallbackModel.provider });
-		const fallbackEvents: Array<Extract<AgentSessionEvent, { type: "retry_fallback_applied" }>> = [];
-		await createSession(200_000, undefined, {
-			streamFn: (model, context, options) => {
-				requestedModels.push(`${model.provider}/${model.id}`);
-				if (model.provider === "anthropic") {
-					primaryMock.push({ throw: "413 status code (no body)" });
-					return primaryMock.stream(model, context, options);
-				}
-				fallbackMock.push({ content: ["recovered on configured fallback"] });
-				return fallbackMock.stream(model, context, options);
+	it.each<{ name: string; failed: MockResponse; goal: boolean; settings?: ExtraSettings }>([
+		{
+			name: "a usage-backed media overflow stays off the configured chain",
+			failed: {
+				stopReason: "error",
+				errorMessage: "request_too_large: image count exceeds the limit of 20",
+				usage: { input: 250_000 },
 			},
-			extraSettings: {
-				"retry.baseDelayMs": 5,
-				"retry.modelFallback": true,
-				"retry.fallbackChains": { default: [`${fallbackModel.provider}/${fallbackModel.id}`] },
-			},
+			goal: true,
+			settings: CHAIN_SETTINGS,
+		},
+		{
+			name: "provider usage contradicting a payload-only body is believed",
+			failed: { stopReason: "error", errorMessage: PAYLOAD_ERROR_MESSAGE, usage: { input: 250_000 } },
+			goal: false,
+		},
+	])("treats usage-backed overflow as overflow: $name", async ({ failed, goal, settings }) => {
+		const r = await runPrompt([failed, { content: ["made progress after compaction"] }], {
+			goal,
+			seed: "seed",
+			settings,
 		});
-		activateOngoingGoal("goal-dual-flag-fallback");
-		session.subscribe(event => {
-			if (event.type === "retry_fallback_applied") fallbackEvents.push(event);
-		});
 
-		const notices = collectNotices();
-		const endCount = countCompactionEvents("auto_compaction_end");
-
-		await session.prompt("work on the goal");
-		await session.waitForIdle();
-
-		expect(endCount()).toBe(0);
-		const payloadNotices = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes("413"));
-		expect(payloadNotices.length).toBe(0);
-		expect(requestedModels).toEqual(["anthropic/claude-sonnet-4-5", `${fallbackModel.provider}/${fallbackModel.id}`]);
-		expect(fallbackEvents).toHaveLength(1);
-		expect(fallbackEvents[0].to).toBe(`${fallbackModel.provider}/${fallbackModel.id}`);
-		expect(session.model?.provider).toBe(fallbackModel.provider);
+		expect(r.fallbacks).toHaveLength(0);
+		expect(r.requested.every(m => m.startsWith("anthropic/"))).toBe(true);
+		expect(r.starts.filter(s => s.reason === "overflow").length).toBeGreaterThanOrEqual(1);
+		expect(payload413(r.notices)).toHaveLength(0);
 	});
 
-	it("routes goal-mode transient failures exactly like the non-goal ladder", async () => {
-		const fallbackModel = getBundledModel("openai", "gpt-4o-mini");
-		if (!fallbackModel) {
-			throw new Error("Expected bundled openai fallback model to exist");
-		}
-
-		const requestedModels: string[] = [];
-		const primaryMock = createMockModel({ id: "claude-sonnet-4-5", provider: "anthropic" });
-		const chainMock = createMockModel({ id: fallbackModel.id, provider: fallbackModel.provider });
-		await createSession(200_000, undefined, {
-			streamFn: (model, context, options) => {
-				requestedModels.push(`${model.provider}/${model.id}`);
-				if (model.provider === "anthropic") {
-					primaryMock.push({ throw: TRANSIENT_ERROR_MESSAGE });
-					return primaryMock.stream(model, context, options);
-				}
-				chainMock.push({ content: ["recovered on configured fallback"] });
-				return chainMock.stream(model, context, options);
-			},
-			extraSettings: {
-				"retry.baseDelayMs": 5,
-				"retry.modelFallback": true,
-				"retry.fallbackChains": { default: [`${fallbackModel.provider}/${fallbackModel.id}`] },
-			},
-		});
-		activateOngoingGoal("goal-transient-ladder");
-
-		await session.prompt("work on the goal");
-		await session.waitForIdle();
-
-		expect(requestedModels.slice(0, 2)).toEqual([
-			"anthropic/claude-sonnet-4-5",
-			`${fallbackModel.provider}/${fallbackModel.id}`,
-		]);
-		expect(session.model?.provider).toBe(fallbackModel.provider);
-	});
-
-	it("keeps usage-backed payload overflows off the configured chain", async () => {
-		const fallbackModel = getBundledModel("openai", "gpt-4o-mini");
-		if (!fallbackModel) {
-			throw new Error("Expected bundled openai fallback model to exist");
-		}
-
-		const requestedModels: string[] = [];
-		const primaryMock = createMockModel({ id: "claude-sonnet-4-5", provider: "anthropic" });
-		const fallbackEvents: Array<Extract<AgentSessionEvent, { type: "retry_fallback_applied" }>> = [];
-		let failedOnce = false;
-		await createSession(200_000, undefined, {
-			streamFn: (model, context, options) => {
-				requestedModels.push(`${model.provider}/${model.id}`);
-				primaryMock.push(
-					failedOnce
-						? { content: ["made progress after compaction"] }
-						: {
-								content: [],
-								stopReason: "error",
-								errorMessage: "request_too_large: image count exceeds the limit of 20",
-								usage: { input: 250_000 },
-							},
-				);
-				failedOnce = true;
-				return primaryMock.stream(model, context, options);
-			},
-			extraSettings: {
-				"retry.baseDelayMs": 5,
-				"retry.modelFallback": true,
-				"retry.fallbackChains": { default: [`${fallbackModel.provider}/${fallbackModel.id}`] },
-			},
-		});
-		activateOngoingGoal("goal-usage-backed");
-		session.subscribe(event => {
-			if (event.type === "retry_fallback_applied") fallbackEvents.push(event);
-		});
-		const startCount = countCompactionEvents("auto_compaction_start");
-
-		await session.prompt("work on the goal");
-		await session.waitForIdle();
-
-		expect(fallbackEvents).toHaveLength(0);
-		expect(requestedModels.every(m => m.startsWith("anthropic/"))).toBe(true);
-		expect(startCount()).toBeGreaterThanOrEqual(1);
-	});
-
-	it("exposes a terminal live 413 to the task consumer without goal reminders", async () => {
-		const requestedModels: string[] = [];
-		const primaryMock = createMockModel({ id: "claude-sonnet-4-5", provider: "anthropic" });
-		await createSession(200_000, undefined, {
-			streamFn: (model, context, options) => {
-				requestedModels.push(`${model.provider}/${model.id}`);
-				primaryMock.push({ throw: PAYLOAD_ERROR_MESSAGE });
-				return primaryMock.stream(model, context, options);
-			},
-		});
-		activateOngoingGoal("goal-terminal");
-
-		const notices = collectNotices();
-
-		await session.prompt("work on the goal");
-		await session.waitForIdle();
-
-		expect(requestedModels).toEqual(["anthropic/claude-sonnet-4-5"]);
-		const payloadNotices = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes("413"));
-		expect(payloadNotices.length).toBe(1);
-		expect(payloadNotices[0].level).toBe("warning");
-		const terminal = session.getLastAssistantMessage();
-		expect(terminal?.stopReason).toBe("error");
-		expect(terminal?.errorMessage).toContain("413");
-		expect(
-			session.agent.state.messages.some(message => message.role === "assistant" && message.stopReason === "error"),
-		).toBe(false);
-		expect(notices.every(notice => !notice.message.includes("archived image frames"))).toBe(true);
-	});
-
-	it("retains a live 413 after configured shake reclaims nothing", async () => {
-		const requestedModels: string[] = [];
-		const provider = createMockModel({ id: "claude-sonnet-4-5", provider: "anthropic" });
-		await createSession(200_000, undefined, {
-			streamFn: (model, context, options) => {
-				requestedModels.push(`${model.provider}/${model.id}`);
-				provider.push({ throw: PAYLOAD_ERROR_MESSAGE });
-				return provider.stream(model, context, options);
-			},
-			extraSettings: { "compaction.methodOrder": ["shake"] },
-		});
-		await session.prompt("Review this image.");
-		await session.waitForIdle();
-
-		expect(requestedModels).toEqual(["anthropic/claude-sonnet-4-5"]);
-		expect(session.getLastAssistantMessage()?.stopReason).toBe("error");
-		expect(session.getLastAssistantMessage()?.errorMessage).toContain("413");
-		expect(
-			session.agent.state.messages.some(message => message.role === "assistant" && message.stopReason === "error"),
-		).toBe(false);
-	});
-
-	it("keeps an explicit single-image limit terminal even with summary compaction configured", async () => {
-		const requestedModels: string[] = [];
-		const provider = createMockModel({ id: "claude-sonnet-4-5", provider: "anthropic" });
-		await createSession(200_000, undefined, {
-			streamFn: (model, context, options) => {
-				requestedModels.push(`${model.provider}/${model.id}`);
-				provider.push({ throw: "request_too_large: image is too large (413)" });
-				return provider.stream(model, context, options);
-			},
-			extraSettings: { "compaction.methodOrder": ["soft"], "compaction.keepRecentTokens": 1 },
+	it.each<{
+		name: string;
+		error: string;
+		goal?: boolean;
+		window?: number;
+		seed?: string;
+		settings?: ExtraSettings;
+		initialMessages?: AgentMessage[];
+		images?: { type: "image"; mimeType: string; data: string }[];
+	}>([
+		{ name: "a live 413 in goal mode, without goal reminders", error: PAYLOAD_ERROR_MESSAGE, goal: true },
+		{
+			name: "a live 413 after configured shake reclaims nothing",
+			error: PAYLOAD_ERROR_MESSAGE,
+			settings: { "compaction.methodOrder": ["shake"] },
+		},
+		{
+			name: "an explicit single-image limit even with summary compaction configured",
+			error: "request_too_large: image is too large (413)",
+			settings: { "compaction.methodOrder": ["soft"], "compaction.keepRecentTokens": 1 },
 			initialMessages: [
 				{ role: "user", content: "Prior turn with reclaimable history.", timestamp: Date.now() },
 				{
@@ -1396,9 +547,6 @@ describe("AgentSession payload-rejection 413 handling", () => {
 					timestamp: Date.now(),
 				} as AgentMessage,
 			],
-		});
-		const starts = countCompactionEvents("auto_compaction_start");
-		await session.prompt("Review this image.", {
 			images: [
 				{
 					type: "image",
@@ -1406,317 +554,48 @@ describe("AgentSession payload-rejection 413 handling", () => {
 					data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==",
 				},
 			],
-		});
-		await session.waitForIdle();
+		},
+		{
+			name: "a transient-wrapped payload rejection without a blind resend",
+			error: "Provider returned error: 413 Payload Too Large",
+			seed: "seed",
+			settings: { "retry.baseDelayMs": 5 },
+		},
+		{
+			name: "a high-occupancy payload 413 with no runnable recovery in goal mode",
+			error: PAYLOAD_ERROR_MESSAGE,
+			goal: true,
+			...HIGH_OCCUPANCY,
+			settings: NO_RECOVERY,
+		},
+		{
+			name: "a dual-flag bare 413 dead end in goal mode despite overflow evidence",
+			error: BARE_413,
+			goal: true,
+			...HIGH_OCCUPANCY,
+			settings: NO_RECOVERY,
+		},
+		{ name: "a blocked dual-flag 413 outside goal mode", error: BARE_413, ...HIGH_OCCUPANCY, settings: NO_RECOVERY },
+	])("persists and surfaces $name as terminal", async ({ error, ...opts }) => {
+		const r = await runPrompt([{ throw: error }], opts);
 
-		expect(requestedModels).toEqual(["anthropic/claude-sonnet-4-5"]);
-		expect(starts()).toBe(0);
-		expect(session.getLastAssistantMessage()?.stopReason).toBe("error");
-		expect(session.getLastAssistantMessage()?.errorMessage).toContain("image is too large");
-	});
-
-	it("does not blind-resend a transient-wrapped payload rejection before maintenance sees it", async () => {
-		const requestedModels: string[] = [];
-		const primaryMock = createMockModel({ id: "claude-sonnet-4-5", provider: "anthropic" });
-		await createSession(
-			200_000,
-			{ toolText: "seed" },
-			{
-				streamFn: (model, context, options) => {
-					requestedModels.push(`${model.provider}/${model.id}`);
-					primaryMock.push({ throw: "Provider returned error: 413 Payload Too Large" });
-					return primaryMock.stream(model, context, options);
-				},
-				extraSettings: { "retry.baseDelayMs": 5 },
-			},
-		);
-
-		const notices = collectNotices();
-		const startCount = countCompactionEvents("auto_compaction_start");
-		await session.prompt("hello");
-		await session.waitForIdle();
-
-		expect(requestedModels).toEqual(["anthropic/claude-sonnet-4-5"]);
-		const payloadNotices = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes("413"));
-		expect(payloadNotices.length).toBe(1);
-		expect(payloadNotices[0].level).toBe("warning");
-		expect(startCount()).toBe(0);
-	});
-	it("consults the chain before overflow maintenance absorbs a high-occupancy payload rejection", async () => {
-		const fallbackModel = getBundledModel("openai", "gpt-4o-mini");
-		if (!fallbackModel) {
-			throw new Error("Expected bundled openai fallback model to exist");
-		}
-
-		const requestedModels: string[] = [];
-		const primaryMock = createMockModel({ id: "claude-sonnet-4-5", provider: "anthropic" });
-		const fallbackMock = createMockModel({ id: fallbackModel.id, provider: fallbackModel.provider });
-		const fallbackEvents: Array<Extract<AgentSessionEvent, { type: "retry_fallback_applied" }>> = [];
-		await createSession(
-			2_000,
-			{ toolText: "x".repeat(40_000) },
-			{
-				streamFn: (model, context, options) => {
-					requestedModels.push(`${model.provider}/${model.id}`);
-					if (model.provider === "anthropic") {
-						primaryMock.push({ throw: PAYLOAD_ERROR_MESSAGE });
-						return primaryMock.stream(model, context, options);
-					}
-					fallbackMock.push({ content: ["recovered on configured fallback"] });
-					return fallbackMock.stream(model, context, options);
-				},
-				extraSettings: {
-					"retry.baseDelayMs": 5,
-					"retry.modelFallback": true,
-					"retry.fallbackChains": { default: [`${fallbackModel.provider}/${fallbackModel.id}`] },
-					"contextPromotion.enabled": true,
-					"compaction.enabled": false,
-				},
-			},
-		);
-		activateOngoingGoal("goal-high-occupancy");
-		session.subscribe(event => {
-			if (event.type === "retry_fallback_applied") fallbackEvents.push(event);
-		});
-		const notices = collectNotices();
-		const startCount = countCompactionEvents("auto_compaction_start");
-		const endCount = countCompactionEvents("auto_compaction_end");
-		await session.prompt("work on the goal");
-		await session.waitForIdle();
-
-		expect(requestedModels).toEqual(["anthropic/claude-sonnet-4-5", `${fallbackModel.provider}/${fallbackModel.id}`]);
-		expect(fallbackEvents).toHaveLength(1);
-		expect(session.model?.provider).toBe(fallbackModel.provider);
-		expect(startCount()).toBe(0);
-		expect(endCount()).toBe(0);
-		expect(notices.filter(n => n.source === NOTICE_SOURCE)).toHaveLength(0);
-	});
-	it("believes provider-reported usage when it contradicts a payload-only body", async () => {
-		const requestedModels: string[] = [];
-		const primaryMock = createMockModel({ id: "claude-sonnet-4-5", provider: "anthropic" });
-		await createSession(
-			200_000,
-			{ toolText: "seed" },
-			{
-				streamFn: (model, context, options) => {
-					requestedModels.push(`${model.provider}/${model.id}`);
-					primaryMock.push({
-						stopReason: "error",
-						errorMessage: PAYLOAD_ERROR_MESSAGE,
-						usage: { input: 250_000 },
-					});
-					return primaryMock.stream(model, context, options);
-				},
-			},
-		);
-		const overflowStarts: Array<Extract<AgentSessionEvent, { type: "auto_compaction_start" }>> = [];
-		session.subscribe(event => {
-			if (event.type === "auto_compaction_start" && event.reason === "overflow") overflowStarts.push(event);
-		});
-		const notices = collectNotices();
-		await session.prompt("trigger usage-backed overflow");
-		await session.waitForIdle();
-
-		expect(requestedModels[0]).toBe("anthropic/claude-sonnet-4-5");
-		expect(overflowStarts.length).toBeGreaterThanOrEqual(1);
-		expect(notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes("413"))).toHaveLength(0);
-	});
-
-	it("blocks automatic continuation when a high-occupancy payload rejection has no runnable recovery", async () => {
-		const requestedModels: string[] = [];
-		const primaryMock = createMockModel({ id: "claude-sonnet-4-5", provider: "anthropic" });
-		await createSession(
-			2_000,
-			{ toolText: "x".repeat(40_000) },
-			{
-				streamFn: (model, context, options) => {
-					requestedModels.push(`${model.provider}/${model.id}`);
-					primaryMock.push({ throw: PAYLOAD_ERROR_MESSAGE });
-					return primaryMock.stream(model, context, options);
-				},
-				extraSettings: {
-					"compaction.enabled": false,
-					"contextPromotion.enabled": false,
-				},
-			},
-		);
-		activateOngoingGoal("goal-no-runnable-recovery");
-		const notices = collectNotices();
-		const startCount = countCompactionEvents("auto_compaction_start");
-		await session.prompt("work on the goal");
-		await session.waitForIdle();
-
-		expect(requestedModels).toEqual(["anthropic/claude-sonnet-4-5"]);
-		const payloadNotices = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes("413"));
-		expect(payloadNotices.length).toBe(1);
-		expect(payloadNotices[0].level).toBe("warning");
-		expect(startCount()).toBe(0);
-	});
-	it("persists the terminal payload 413 when an active goal dead ends", async () => {
-		const requestedModels: string[] = [];
-		const primaryMock = createMockModel({ id: "claude-sonnet-4-5", provider: "anthropic" });
-		await createSession(
-			2_000,
-			{ toolText: "x".repeat(40_000) },
-			{
-				streamFn: (model, context, options) => {
-					requestedModels.push(`${model.provider}/${model.id}`);
-					primaryMock.push({ throw: PAYLOAD_ERROR_MESSAGE });
-					return primaryMock.stream(model, context, options);
-				},
-				extraSettings: {
-					"compaction.enabled": false,
-					"contextPromotion.enabled": false,
-				},
-			},
-		);
-		activateOngoingGoal("goal-persist-terminal-413");
-		await session.prompt("work on the goal");
-		await session.waitForIdle();
-
-		expect(requestedModels).toEqual(["anthropic/claude-sonnet-4-5"]);
-		const terminalErrors = sessionManager
-			.getBranch()
-			.filter(entry => entry.type === "message")
-			.map(entry => (entry as { message?: AssistantMessage }).message)
-			.filter(message => message?.role === "assistant" && message.stopReason === "error");
-		expect(terminalErrors).toHaveLength(1);
-		expect(terminalErrors[0]?.errorMessage).toContain("413");
-		const providerCtx = sessionManager.buildSessionContext().messages;
-		expect(providerCtx.some(m => m.role === "assistant" && (m as AssistantMessage).stopReason === "error")).toBe(
-			false,
-		);
-	});
-	it("blocks dual-flag bare-413 dead ends even though overflow evidence is present", async () => {
-		const requestedModels: string[] = [];
-		const primaryMock = createMockModel({ id: "claude-sonnet-4-5", provider: "anthropic" });
-		await createSession(
-			2_000,
-			{ toolText: "x".repeat(40_000) },
-			{
-				streamFn: (model, context, options) => {
-					requestedModels.push(`${model.provider}/${model.id}`);
-					primaryMock.push({ throw: "413 status code (no body)" });
-					return primaryMock.stream(model, context, options);
-				},
-				extraSettings: {
-					"compaction.enabled": false,
-					"contextPromotion.enabled": false,
-				},
-			},
-		);
-		activateOngoingGoal("goal-dual-flag-dead-end");
-		const notices = collectNotices();
-		const startCount = countCompactionEvents("auto_compaction_start");
-		await session.prompt("work on the goal");
-		await session.waitForIdle();
-
-		expect(requestedModels).toEqual(["anthropic/claude-sonnet-4-5"]);
-		const payloadNotices = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes("413"));
-		expect(payloadNotices.length).toBe(1);
-		expect(payloadNotices[0].level).toBe("warning");
-		expect(startCount()).toBe(0);
-		const terminalErrors = sessionManager
-			.getBranch()
-			.filter(entry => entry.type === "message")
-			.map(entry => (entry as { message?: AssistantMessage }).message)
-			.filter(message => message?.role === "assistant" && message.stopReason === "error");
-		expect(terminalErrors).toHaveLength(1);
-		expect(terminalErrors[0]?.errorMessage).toContain("413");
-		const providerCtx = sessionManager.buildSessionContext().messages;
-		expect(providerCtx.some(m => m.role === "assistant" && (m as AssistantMessage).stopReason === "error")).toBe(
-			false,
-		);
-	});
-
-	it("persists a blocked dual-flag 413 outside goal mode", async () => {
-		const primaryMock = createMockModel({ id: "claude-sonnet-4-5", provider: "anthropic" });
-		await createSession(
-			2_000,
-			{ toolText: "x".repeat(40_000) },
-			{
-				streamFn: (model, context, options) => {
-					primaryMock.push({ throw: "413 status code (no body)" });
-					return primaryMock.stream(model, context, options);
-				},
-				extraSettings: {
-					"compaction.enabled": false,
-					"contextPromotion.enabled": false,
-				},
-			},
-		);
-
-		await session.prompt("continue normally");
-		await session.waitForIdle();
-
-		const terminalErrors = sessionManager
+		expect(r.requested).toEqual([PRIMARY]);
+		expect(r.starts).toHaveLength(0);
+		const notices = payload413(r.notices);
+		expect(notices).toHaveLength(1);
+		expect(notices[0].level).toBe("warning");
+		expect(r.notices.every(n => !n.message.includes("archived image frames"))).toBe(true);
+		const terminal = session.getLastAssistantMessage();
+		expect(terminal?.stopReason).toBe("error");
+		expect(terminal?.errorMessage).toContain(error.includes("image") ? "image is too large" : "413");
+		expect(lastActiveIsError()).toBe(false);
+		const persistedErrors = sessionManager
 			.getBranch()
 			.flatMap(entry => (entry.type === "message" ? [entry.message] : []))
-			.filter(
-				(message): message is AgentMessage & { role: "assistant" } =>
-					message.role === "assistant" && message.stopReason === "error",
-			);
-		expect(terminalErrors).toHaveLength(1);
-		expect(terminalErrors[0]?.errorMessage).toContain("413");
-		const providerCtx = sessionManager.buildSessionContext().messages;
-		expect(providerCtx.some(m => m.role === "assistant" && m.stopReason === "error")).toBe(false);
-	});
-	it("blocks status-only Content Too Large rejections with no context window and no compaction method configured", async () => {
-		// See the "attempts compaction ... (#11479)" test above: with unknown
-		// context window this now only dead-ends when there is genuinely no
-		// compaction method available to try.
-		await createSession(null, undefined, { extraSettings: { "compaction.enabled": false } });
-		const checkSpy = vi.spyOn(SessionMaintenance.prototype, "checkCompaction");
-		const prepareSpy = vi.spyOn(compactionModule, "prepareCompaction");
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-
-		const notices = collectNotices();
-		const startCount = countCompactionEvents("auto_compaction_start");
-
-		const assistantMsg = statusOnlyPayloadAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await session.waitForIdle();
-
-		expect(startCount()).toBe(0);
-		expect(prepareSpy).not.toHaveBeenCalled();
-		expect(promptSpy).not.toHaveBeenCalled();
-		expect(continueSpy).not.toHaveBeenCalled();
-		const payloadNotices = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes("413"));
-		expect(payloadNotices.length).toBe(1);
-		const checkResults = await Promise.all(
-			checkSpy.mock.results.map(r => r.value as { automaticContinuationBlocked?: boolean }),
-		);
-		expect(checkResults.some(r => r.automaticContinuationBlocked === true)).toBe(true);
-	});
-
-	it("honestly skips compaction for media-budget numeric-limit rejections", async () => {
-		await createSession(200_000);
-		const checkSpy = vi.spyOn(SessionMaintenance.prototype, "checkCompaction");
-		const prepareSpy = vi.spyOn(compactionModule, "prepareCompaction");
-		const promptSpy = vi.spyOn(session.agent, "prompt").mockResolvedValue(undefined as never);
-		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
-
-		const notices = collectNotices();
-		const startCount = countCompactionEvents("auto_compaction_start");
-
-		const assistantMsg = mediaBudgetPayloadAssistant();
-		session.agent.emitExternalEvent({ type: "message_end", message: assistantMsg });
-		session.agent.emitExternalEvent({ type: "agent_end", messages: [assistantMsg] });
-
-		await session.waitForIdle();
-
-		expect(startCount()).toBe(0);
-		expect(prepareSpy).not.toHaveBeenCalled();
-		expect(promptSpy).not.toHaveBeenCalled();
-		expect(continueSpy).not.toHaveBeenCalled();
-		const payloadNotices = notices.filter(n => n.source === NOTICE_SOURCE && n.message.includes("413"));
-		expect(payloadNotices.length).toBe(1);
-		const checkResults = await Promise.all(
-			checkSpy.mock.results.map(r => r.value as { automaticContinuationBlocked?: boolean }),
-		);
-		expect(checkResults.some(r => r.automaticContinuationBlocked === true)).toBe(true);
+			.filter(m => m.role === "assistant" && m.stopReason === "error");
+		expect(persistedErrors).toHaveLength(1);
+		expect(
+			sessionManager.buildSessionContext().messages.some(m => m.role === "assistant" && m.stopReason === "error"),
+		).toBe(false);
 	});
 });

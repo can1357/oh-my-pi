@@ -1,8 +1,28 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
-import * as zlib from "node:zlib";
-import { decodePng } from "@oh-my-pi/pi-coding-agent/tools/browser/screenshot";
-import { fitImage, formatDimensionNote, resizeImage } from "@oh-my-pi/pi-coding-agent/utils/image-resize";
+import { beforeAll, describe, expect, it } from "bun:test";
+import {
+	fitImage,
+	formatDimensionNote,
+	readImageHeaderDimensions,
+	readRgba,
+	resizeImage,
+} from "@oh-my-pi/pi-coding-agent/utils/image-resize";
 import { encodeRawPng } from "@oh-my-pi/pi-coding-agent/utils/png-encode";
+
+describe("readImageHeaderDimensions", () => {
+	it.each([
+		["WebP VP8", "524946461600000057454250565038200a0000001000009d012a41018e02", "image/webp", 1],
+		["WebP VP8L", "5249464612000000574542505650384c050000002f4041a300", "image/webp", 1],
+		["WebP VP8X", "524946461600000057454250565038580a000000000000004001008d0200", "image/webp", 1],
+		["GIF", "47494638396141018e02000000", "image/gif", 4],
+	])(
+		"supplies render dimensions and MIME type for %s, but not from a truncated header",
+		(_format, hex, mimeType, cut) => {
+			const header = Buffer.from(hex, "hex");
+			expect(readImageHeaderDimensions(header)).toEqual({ width: 321, height: 654, mimeType });
+			expect(readImageHeaderDimensions(header.subarray(0, -cut))).toBeUndefined();
+		},
+	);
+});
 
 // 1x1 red PNG (69 bytes) — used as a Bun.Image seed to synthesize larger fixtures
 // without checking binary blobs into the repo.
@@ -24,15 +44,9 @@ async function makeRedWebP(width: number, height: number): Promise<string> {
 	return Buffer.from(upscaled).toBase64();
 }
 
-// Fixtures are synthesized once and shared read-only — `resizeImage` never mutates
-// its input, so a single decodable source per shape serves every test. Real image
-// encode/decode is the only cost here, so each source is the smallest solid-red
-// image that still crosses the threshold under test:
-//   - oversizedPng: a strip whose long edge exceeds the 1568 default cap, so
-//     re-encodes touch ~1568×392 px instead of 1568×1568. A uniform red keeps format
-//     selection deterministic (WebP is always smallest; PNG always beats JPEG), so
-//     the strip exercises the same format/budget logic as a large square.
-//   - smallPng / smallWebp: 200×200, comfortably inside every default cap (fast path).
+// Shared read-only fixtures, each the smallest solid-red image crossing its threshold:
+// a 1600×400 strip past the 1568 cap (uniform red keeps format selection deterministic),
+// and 200×200 sources inside every default cap (fast path).
 let oversizedPng: string;
 let smallPng: string;
 let smallWebp: string;
@@ -46,16 +60,24 @@ beforeAll(async () => {
 });
 
 describe("resizeImage defaults", () => {
-	it("downscales inputs larger than 1568px on the long edge", async () => {
-		// 1600px wide — exceeds the default 1568 cap on the long edge.
-		const result = await resizeImage({ type: "image", data: oversizedPng, mimeType: "image/png" });
-
-		expect(result.wasResized).toBe(true);
-		expect(result.width).toBeLessThanOrEqual(1568);
-		expect(result.height).toBeLessThanOrEqual(1568);
-		// Aspect ratio of the 1600x400 source preserved (with rounding tolerance).
-		expect(Math.abs(result.width / result.height - 1600 / 400)).toBeLessThan(0.01);
-	});
+	it.each([
+		[false, ["image/jpeg", "image/webp"]],
+		[true, ["image/png", "image/jpeg"]],
+	])(
+		"downscales inputs past 1568px on the long edge, keeping the aspect (excludeWebP: %p → %p)",
+		async (excludeWebP, formats) => {
+			const result = await resizeImage(
+				{ type: "image", data: oversizedPng, mimeType: "image/png" },
+				{ excludeWebP },
+			);
+			expect(result.wasResized).toBe(true);
+			expect(Math.max(result.width, result.height)).toBeLessThanOrEqual(1568);
+			expect(Math.abs(result.width / result.height - 1600 / 400)).toBeLessThan(0.01);
+			// A lossy encode of a solid strip beats PNG unless WebP is excluded.
+			expect(formats).toContain(result.mimeType);
+			expect(result.buffer.length).toBeLessThanOrEqual(500 * 1024);
+		},
+	);
 
 	it("pads a thin read-image strip to the provider's short-edge floor without distorting its content", async () => {
 		const pixels = new Uint8Array(320 * 8 * 4);
@@ -63,7 +85,7 @@ describe("resizeImage defaults", () => {
 		pixels.set([0, 0, 255, 255], 0);
 
 		const result = await resizeImage(encodeRawPng(pixels, 320, 8, 4));
-		const decoded = decodePng(await new Bun.Image(result.buffer).png().bytes());
+		const decoded = (await readRgba(new Bun.Image(result.buffer)))!;
 		expect([decoded.width, decoded.height]).toEqual([1568, 200]);
 		expect([...decoded.pixels.subarray(800 * 4, 801 * 4)]).toEqual([0, 0, 255, 255]);
 		const center = (100 * decoded.width + 800) * 4;
@@ -72,99 +94,54 @@ describe("resizeImage defaults", () => {
 	});
 
 	it("preserves inputs already within budget and dimensions (fast path)", async () => {
-		// 200x200 red square encodes to ~few hundred bytes — well below budget/4.
 		const result = await resizeImage({ type: "image", data: smallPng, mimeType: "image/png" });
-
-		expect(result.wasResized).toBe(false);
-		expect(result.width).toBe(200);
-		expect(result.height).toBe(200);
-		expect(result.mimeType).toBe("image/png");
+		expect(result).toMatchObject({ wasResized: false, width: 200, height: 200, mimeType: "image/png" });
 	});
 
 	it("respects custom maxWidth/maxHeight overrides (browser-tool case)", async () => {
-		// 1600px wide — exceeds the 1024 cap from the browser screenshot override.
 		const result = await resizeImage(
 			{ type: "image", data: oversizedPng, mimeType: "image/png" },
 			{ maxWidth: 1024, maxHeight: 1024, maxBytes: 150 * 1024, jpegQuality: 70 },
 		);
-
 		expect(result.wasResized).toBe(true);
-		expect(result.width).toBeLessThanOrEqual(1024);
-		expect(result.height).toBeLessThanOrEqual(1024);
+		expect(Math.max(result.width, result.height)).toBeLessThanOrEqual(1024);
 		expect(result.buffer.length).toBeLessThanOrEqual(150 * 1024);
 	});
 
-	it("uses lossy WebP or JPEG (not PNG) for oversized inputs", async () => {
-		// Oversized red strip exceeds the dimension cap, triggering encodeSmallest.
-		// Lossy formats (JPEG/WebP) should win over PNG for a solid-color image
-		// because they compress more aggressively.
-		const result = await resizeImage({ type: "image", data: oversizedPng, mimeType: "image/png" });
-
-		expect(result.wasResized).toBe(true);
-		// The result should be a lossy format (JPEG or WebP), not PNG,
-		// because lossy encoding for a solid strip is trivially small.
-		expect(["image/jpeg", "image/webp"]).toContain(result.mimeType);
-		expect(result.buffer.length).toBeLessThanOrEqual(500 * 1024);
-	});
-
-	it("excludes WebP when excludeWebP option is true", async () => {
-		const result = await resizeImage(
-			{ type: "image", data: oversizedPng, mimeType: "image/png" },
-			{ excludeWebP: true },
-		);
-
-		expect(result.wasResized).toBe(true);
-		expect(["image/png", "image/jpeg"]).toContain(result.mimeType);
-		expect(result.mimeType).not.toBe("image/webp");
-	});
-
-	it("re-encodes a WebP source out of WebP when excludeWebP is set, even on the fast path", async () => {
-		// 200x200 WebP — well below 1568px and ~tiny bytes, so it would hit the
-		// fast path and pass through as image/webp. excludeWebP MUST force a
-		// re-encode to a non-WebP format.
-		const result = await resizeImage(
-			{ type: "image", data: smallWebp, mimeType: "image/webp" },
-			{ excludeWebP: true },
-		);
-
-		expect(result.mimeType).not.toBe("image/webp");
-		expect(["image/png", "image/jpeg"]).toContain(result.mimeType);
+	// A small WebP would pass through the fast path; exclusion must force a re-encode, read at call time.
+	it.each([
+		[undefined, true, false],
+		["1", false, false],
+		["", false, true],
+		["0", false, true],
+	])("with OMP_NO_WEBP=%p and excludeWebP=%p keeps a small WebP as WebP: %p", async (env, excludeWebP, keepsWebP) => {
+		const prior = Bun.env.OMP_NO_WEBP;
+		try {
+			if (env === undefined) delete Bun.env.OMP_NO_WEBP;
+			else Bun.env.OMP_NO_WEBP = env;
+			const options = excludeWebP ? { excludeWebP } : undefined;
+			const result = await resizeImage({ type: "image", data: smallWebp, mimeType: "image/webp" }, options);
+			expect(result.mimeType === "image/webp").toBe(keepsWebP);
+			if (!keepsWebP) expect(["image/png", "image/jpeg"]).toContain(result.mimeType);
+		} finally {
+			if (prior === undefined) delete Bun.env.OMP_NO_WEBP;
+			else Bun.env.OMP_NO_WEBP = prior;
+		}
 	});
 });
 
 // Deterministic xorshift RGB noise as a PNG. Noise defeats every encoder, so a
 // small budget reliably forces the quality and dimension fallback ladders.
 function makeNoisePng(width: number, height: number): Uint8Array {
-	const chunk = (type: string, data: Buffer): Buffer => {
-		const length = Buffer.alloc(4);
-		length.writeUInt32BE(data.length);
-		const typed = Buffer.concat([Buffer.from(type), data]);
-		const crc = Buffer.alloc(4);
-		crc.writeUInt32BE(zlib.crc32(typed));
-		return Buffer.concat([length, typed, crc]);
-	};
-	const stride = width * 3 + 1;
-	const raw = Buffer.alloc(stride * height);
+	const pixels = new Uint8Array(width * height * 3);
 	let state = 0x12345678;
-	for (let y = 0; y < height; y++) {
-		for (let i = 1; i < stride; i++) {
-			state ^= state << 13;
-			state ^= state >>> 17;
-			state ^= state << 5;
-			raw[y * stride + i] = state & 0xff;
-		}
+	for (let i = 0; i < pixels.length; i++) {
+		state ^= state << 13;
+		state ^= state >>> 17;
+		state ^= state << 5;
+		pixels[i] = state & 0xff;
 	}
-	const header = Buffer.alloc(13);
-	header.writeUInt32BE(width, 0);
-	header.writeUInt32BE(height, 4);
-	header[8] = 8; // bit depth
-	header[9] = 2; // truecolor RGB
-	return Buffer.concat([
-		Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
-		chunk("IHDR", header),
-		chunk("IDAT", zlib.deflateSync(raw)),
-		chunk("IEND", Buffer.alloc(0)),
-	]);
+	return encodeRawPng(pixels, width, height, 3);
 }
 
 describe("resizeImage tight budget fallback", () => {
@@ -198,73 +175,46 @@ describe("resizeImage tight budget fallback", () => {
 });
 
 describe("resizeImage decode fallback", () => {
-	it("reports PNG header dimensions when Bun.Image rejects after reading IHDR", async () => {
-		const png = Buffer.alloc(33);
-		Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(png, 0);
-		png.writeUInt32BE(13, 8);
-		png.write("IHDR", 12, "ascii");
-		png.writeUInt32BE(1900, 16);
-		png.writeUInt32BE(2474, 20);
-		png[24] = 8;
-		png[25] = 2;
+	const png = Buffer.alloc(33);
+	Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(png, 0);
+	png.writeUInt32BE(13, 8);
+	png.write("IHDR", 12, "ascii");
+	png.writeUInt32BE(1900, 16);
+	png.writeUInt32BE(2474, 20);
+	png.set([8, 2], 24);
+	const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xc0, 0, 8, 8, 0, 0, 0, 0, 3]);
+	jpeg.writeUInt16BE(2474, 7);
+	jpeg.writeUInt16BE(1900, 9);
 
-		const result = await resizeImage({ type: "image", data: png.toBase64(), mimeType: "image/png" });
-
-		expect(result.width).toBe(1900);
-		expect(result.height).toBe(2474);
-		expect(result.originalWidth).toBe(1900);
-		expect(result.originalHeight).toBe(2474);
-		expect(result.wasResized).toBe(false);
-		expect(result.buffer.length).toBe(png.length);
-	});
-
-	it("reports JPEG SOF dimensions when Bun.Image rejects after reading the header", async () => {
-		const jpeg = Buffer.alloc(12);
-		jpeg[0] = 0xff;
-		jpeg[1] = 0xd8;
-		jpeg[2] = 0xff;
-		jpeg[3] = 0xc0;
-		jpeg.writeUInt16BE(8, 4);
-		jpeg[6] = 8;
-		jpeg.writeUInt16BE(2474, 7);
-		jpeg.writeUInt16BE(1900, 9);
-		jpeg[11] = 3;
-
-		const result = await resizeImage({ type: "image", data: jpeg.toBase64(), mimeType: "image/jpeg" });
-
-		expect(result.width).toBe(1900);
-		expect(result.height).toBe(2474);
-		expect(result.originalWidth).toBe(1900);
-		expect(result.originalHeight).toBe(2474);
-		expect(result.wasResized).toBe(false);
-		expect(result.buffer.length).toBe(jpeg.length);
+	it.each([
+		["PNG IHDR", png, "image/png"],
+		["JPEG SOF", jpeg, "image/jpeg"],
+	])("reports %s dimensions when Bun.Image rejects after reading the header", async (_name, bytes, mimeType) => {
+		const result = await resizeImage({ type: "image", data: bytes.toBase64(), mimeType });
+		expect(result).toMatchObject({
+			width: 1900,
+			height: 2474,
+			originalWidth: 1900,
+			originalHeight: 2474,
+			wasResized: false,
+		});
+		expect(result.buffer.length).toBe(bytes.length);
 	});
 });
 
 describe("resizeImage minimum dimension", () => {
-	it("upscales a degenerate 1x1 image up to the 200px floor", async () => {
-		// A 1x1 PNG (e.g. an empty chart render) would sail through the fast path
-		// untouched and trip a provider 400 "Could not process image".
-		const result = await resizeImage({ type: "image", data: RED_1X1_PNG_BASE64, mimeType: "image/png" });
-
-		expect(result.wasResized).toBe(true);
-		// Square source stays square at the floor.
-		expect(result.width).toBe(200);
-		expect(result.height).toBe(200);
-		// The encoded bytes actually carry those dimensions.
-		const meta = await new Bun.Image(Buffer.from(result.data, "base64")).metadata();
-		expect(meta.width).toBeGreaterThanOrEqual(200);
-		expect(meta.height).toBeGreaterThanOrEqual(200);
-	});
-
-	it("honors a custom minDimension override", async () => {
+	// A 1x1 PNG (e.g. an empty chart render) would pass the fast path and trip a provider 400.
+	it.each([
+		[undefined, 200],
+		[64, 64],
+	])("upscales a degenerate 1x1 image to the floor (minDimension: %p → %p)", async (minDimension, side) => {
 		const result = await resizeImage(
 			{ type: "image", data: RED_1X1_PNG_BASE64, mimeType: "image/png" },
-			{ minDimension: 64 },
+			minDimension ? { minDimension } : undefined,
 		);
-
-		expect(result.width).toBe(64);
-		expect(result.height).toBe(64);
+		expect(result).toMatchObject({ wasResized: true, width: side, height: side });
+		const meta = await new Bun.Image(Buffer.from(result.data, "base64")).metadata();
+		expect([meta.width, meta.height]).toEqual([side, side]);
 	});
 });
 
@@ -304,7 +254,7 @@ describe("fitImage", () => {
 
 		const { image, content } = await fitImage({ type: "image", data: strip, mimeType: "image/png" }, JEV);
 
-		const { width, height, pixels: out } = decodePng(Buffer.from(image.data, "base64"));
+		const { width, height, pixels: out } = (await readRgba(new Bun.Image(Buffer.from(image.data, "base64"))))!;
 		expect([width, height]).toEqual([1568, 280]);
 		const pixel = (x: number, y: number) => [...out.subarray((y * width + x) * 4, (y * width + x) * 4 + 4)];
 		expect(pixel(784, 0)).toEqual([0, 0, 255, 255]);
@@ -381,7 +331,7 @@ describe("resizeImage translucency", () => {
 				expect(result.wasResized).toBe(true);
 				expect(result.mimeType).not.toBe("image/jpeg");
 				if (excludeWebP) expect(result.mimeType).toBe("image/png");
-				const { width, height, pixels } = decodePng(await new Bun.Image(result.buffer).png().bytes());
+				const { width, height, pixels } = (await readRgba(new Bun.Image(result.buffer)))!;
 				expect([width, height]).toEqual([result.width, result.height]);
 				expect(pixels[3]).toBe(0);
 				expect(pixels[((height >> 1) * width + (width >> 1)) * 4 + 3]).toBe(255);
@@ -394,35 +344,4 @@ describe("resizeImage translucency", () => {
 			});
 		}
 	}
-});
-
-describe("resizeImage env wiring", () => {
-	const prior = Bun.env.OMP_NO_WEBP;
-
-	beforeEach(() => {
-		delete (Bun.env as Record<string, string | undefined>).OMP_NO_WEBP;
-	});
-
-	afterEach(() => {
-		if (prior === undefined) delete (Bun.env as Record<string, string | undefined>).OMP_NO_WEBP;
-		else Bun.env.OMP_NO_WEBP = prior;
-	});
-
-	it("treats OMP_NO_WEBP=1 set at call time as exclusion (not baked at module load)", async () => {
-		Bun.env.OMP_NO_WEBP = "1";
-
-		const result = await resizeImage({ type: "image", data: smallWebp, mimeType: "image/webp" });
-
-		expect(result.mimeType).not.toBe("image/webp");
-	});
-
-	it("treats OMP_NO_WEBP='' / '0' as NOT excluded", async () => {
-		Bun.env.OMP_NO_WEBP = "";
-		const empty = await resizeImage({ type: "image", data: smallWebp, mimeType: "image/webp" });
-		expect(empty.mimeType).toBe("image/webp");
-
-		Bun.env.OMP_NO_WEBP = "0";
-		const zero = await resizeImage({ type: "image", data: smallWebp, mimeType: "image/webp" });
-		expect(zero.mimeType).toBe("image/webp");
-	});
 });

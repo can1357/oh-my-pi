@@ -1,4 +1,4 @@
-import { type FileDiagnosticsResult } from "@oh-my-pi/pi-tui/tools/lsp";
+import { type FileDiagnosticsResult } from "../tools/details/lsp";
 import * as fs from "node:fs";
 import path from "node:path";
 import { isRecord, logger, untilAborted, toError } from "@oh-my-pi/pi-utils";
@@ -28,19 +28,17 @@ import type {
 	TextEdit,
 } from "./types";
 import {
-	fileToUri,
 	formatDiagnostic,
 	formatDiagnosticsSummary,
 	formatLocation,
 	mergeDiagnosticLists,
 	readLocationContext,
-	sortDiagnostics,
-	uriToFile,
+	uniqueSortedDiagnostics,
 } from "./utils";
+import { fileToUri, uriToFile } from "./uri";
 
 const DIAGNOSTIC_MESSAGE_LIMIT = 50;
 export const SINGLE_DIAGNOSTICS_WAIT_TIMEOUT_MS = 3000;
-export const BATCH_DIAGNOSTICS_WAIT_TIMEOUT_MS = 400;
 const DIAGNOSTICS_POLL_MS = 100;
 /** Build-status notifications for a document that did not change arrive ~10–90 ms apart. */
 const BUILD_STATUS_POLL_MS = 20;
@@ -702,18 +700,7 @@ export async function getDiagnosticsForFile(
 		};
 	}
 
-	// Deduplicate diagnostics by range + message (different servers might report similar issues)
-	const seen = new Set<string>();
-	const uniqueDiagnostics: Diagnostic[] = [];
-	for (const d of allDiagnostics) {
-		const key = `${d.range.start.line}:${d.range.start.character}:${d.range.end.line}:${d.range.end.character}:${d.message}`;
-		if (!seen.has(key)) {
-			seen.add(key);
-			uniqueDiagnostics.push(d);
-		}
-	}
-
-	sortDiagnostics(uniqueDiagnostics);
+	const uniqueDiagnostics = uniqueSortedDiagnostics(allDiagnostics);
 	const formatted = uniqueDiagnostics.map(d => formatDiagnostic(d, relPath));
 	const limited = limitDiagnosticMessages(formatted);
 	const summary = formatDiagnosticsSummary(uniqueDiagnostics);

@@ -24,7 +24,8 @@ import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage, AssistantMessageEvent, ImageContent } from "@oh-my-pi/pi-ai";
 import { getConfigRootDir, logger, toError } from "@oh-my-pi/pi-utils";
 import { takeAutoRejoin } from "@oh-my-pi/pi-wire";
-import type { AgentHubRemote, AgentHubRemoteTranscript } from "@oh-my-pi/pi-tui/overlays/agent-hub";
+import type { AgentHubRemote, AgentHubRemoteTranscript } from "../modes/view-model/overlays/agent-hub";
+import type { GuestHostActivity } from "../modes/controllers/event-controller";
 import type { InteractiveModeContext } from "../modes/types";
 import { AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionEvent } from "../session/agent-session";
@@ -32,7 +33,7 @@ import { fromWireEvent } from "../session/loop-end-wire";
 import type { SessionEntry } from "../session/session-entries";
 import { mintSessionId, SessionManager } from "../session/session-manager";
 import { FileSessionStorage } from "../session/session-storage";
-import { shouldDisableReasoning, toReasoningEffort } from "@oh-my-pi/pi-tui/thinking";
+import { shouldDisableReasoning, toReasoningEffort } from "../thinking/levels";
 import { emitSubagentFrame } from "../utils/event-bus";
 import { GuestLifecycleEmitter } from "../extensibility/extensions/lifecycle-mirror";
 import { setSessionTerminalTitle } from "../utils/title-generator";
@@ -97,8 +98,8 @@ interface PendingSnapshot {
 /** Minimal context surface the idle-state reconciler mutates. */
 export interface GuestIdleReconcilerCtx {
 	statusLine: { markActivityEnd: () => void };
-	statusContainer: Pick<InteractiveModeContext["statusContainer"], "disposeChildren">;
-	loadingAnimation: { stop: () => void } | undefined;
+	clearWorking: InteractiveModeContext["clearWorking"];
+	eventController: Pick<InteractiveModeContext["eventController"], "reconcileMainRun" | "reconcileHostViewActivity">;
 }
 
 /**
@@ -107,64 +108,56 @@ export interface GuestIdleReconcilerCtx {
  * dropped the event mid-stream. Reached via {@link reconcileGuestSnapshotHostState}
  * (the live `state`-frame and welcome/resync reconciler) when the host reports `isStreaming === false`:
  * folds the in-flight active-time window into the per-session meter (so
- * `time_spent` stops ticking) and stops the `Working…` loader if one is
- * still animating. No-op when the host is still streaming.
+ * `time_spent` stops ticking), takes down the turn's `Working…` row if one
+ * still shows, and settles the run status and progress. No-op when the host is
+ * still streaming.
  *
- * Exported for direct unit testing; mutates the loader field on `ctx` so
- * the same loader is not stopped twice on subsequent reconciliations.
+ * Exported for direct unit testing.
  */
-export function reconcileGuestIdleHostState(ctx: GuestIdleReconcilerCtx, isStreaming: boolean): void {
+export function reconcileGuestIdleHostState(
+	ctx: GuestIdleReconcilerCtx,
+	isStreaming: boolean,
+	activity: GuestHostActivity = {},
+): void {
 	if (isStreaming) return;
 	ctx.statusLine.markActivityEnd();
-	if (ctx.loadingAnimation) {
-		ctx.loadingAnimation.stop();
-		ctx.loadingAnimation = undefined;
-		ctx.statusContainer.disposeChildren();
-	}
+	ctx.clearWorking("turn");
+	ctx.eventController.reconcileMainRun(false, activity);
+	reconcileHostViewRows(ctx, false, activity);
+}
+
+/** Retry/compaction rows settle behind the mirrored events already queued; see `reconcileHostViewActivity`. */
+function reconcileHostViewRows(ctx: GuestIdleReconcilerCtx, running: boolean, activity: GuestHostActivity): void {
+	if (activity.isCompacting !== false && activity.isRetrying !== false) return;
+	ctx.eventController.reconcileHostViewActivity(running, activity).catch(err => {
+		logger.warn("collab guest activity reconcile failed", { error: String(err) });
+	});
 }
 
 /** Reconcile a welcome/resync snapshot's host activity state into the guest meter. */
 export interface GuestSnapshotActivityReconcilerCtx extends GuestIdleReconcilerCtx {
 	statusLine: GuestIdleReconcilerCtx["statusLine"] & { markActivityStart: () => void };
 	/**
-	 * Start (or re-attach) the live "Working…" loader. Mirrors
-	 * `InteractiveModeContext.ensureLoadingAnimation`, which is what
-	 * `EventController` calls on `agent_start`. Required so a guest that
-	 * missed an earlier `agent_start` (a reconnect dropped it mid-stream)
-	 * starts its spinner when the host later reports it is streaming.
+	 * Show the turn's "Working…" row unless a compaction or retry row holds the status row.
+	 * `EventController` calls it on `agent_start`; a guest that missed an earlier `agent_start`
+	 * (a reconnect dropped it mid-stream) needs it when the host later reports it is streaming.
 	 */
-	ensureLoadingAnimation: InteractiveModeContext["ensureLoadingAnimation"];
-	autoCompactionLoader: InteractiveModeContext["autoCompactionLoader"];
-	retryLoader: InteractiveModeContext["retryLoader"];
+	ensureWorkingRow: InteractiveModeContext["ensureWorkingRow"];
 }
 
-/** Status-area state which cannot outlive removal of its child components. */
-export interface GuestTransientStatusCtx {
-	statusContainer: Pick<InteractiveModeContext["statusContainer"], "clear">;
-	autoCompactionLoader: InteractiveModeContext["autoCompactionLoader"];
-	retryLoader: InteractiveModeContext["retryLoader"];
-}
-
-/** Stop and forget status-area loaders before detaching their components. */
-export function clearGuestTransientStatus(ctx: GuestTransientStatusCtx): void {
-	if (ctx.autoCompactionLoader) {
-		ctx.autoCompactionLoader.stop();
-		ctx.autoCompactionLoader = undefined;
-	}
-	if (ctx.retryLoader) {
-		ctx.retryLoader.stop();
-		ctx.retryLoader = undefined;
-	}
-	ctx.statusContainer.clear();
-}
-
-export function reconcileGuestSnapshotHostState(ctx: GuestSnapshotActivityReconcilerCtx, isStreaming: boolean): void {
+export function reconcileGuestSnapshotHostState(
+	ctx: GuestSnapshotActivityReconcilerCtx,
+	isStreaming: boolean,
+	activity: GuestHostActivity = {},
+): void {
 	if (isStreaming) {
 		ctx.statusLine.markActivityStart();
-		if (!ctx.autoCompactionLoader && !ctx.retryLoader) ctx.ensureLoadingAnimation();
+		ctx.ensureWorkingRow();
+		ctx.eventController.reconcileMainRun(true, activity);
+		reconcileHostViewRows(ctx, true, activity);
 		return;
 	}
-	reconcileGuestIdleHostState(ctx, false);
+	reconcileGuestIdleHostState(ctx, false, activity);
 }
 
 /** Streamed text of a text or thinking block; `undefined` for blocks speech never reads. */
@@ -285,7 +278,7 @@ export class CollabGuestLink {
 			if (this.#rejectReadOnly()) return;
 			this.#socket?.send({ t: "agent-cmd", cmd: "revive", agentId: id });
 		},
-		readTranscript: (id, fromByte) => {
+		readTranscript: (id, fromByte, options) => {
 			const socket = this.#socket;
 			if (!socket || this.#agentHasTranscript.get(id) === false) {
 				return Promise.resolve(null);
@@ -300,7 +293,14 @@ export class CollabGuestLink {
 				clearTimeout(timer);
 				resolve(result);
 			});
-			socket.send({ t: "fetch-transcript", reqId, agentId: id, fromByte });
+			socket.send({
+				t: "fetch-transcript",
+				reqId,
+				agentId: id,
+				fromByte,
+				atRecordStart: options?.atRecordStart ? true : undefined,
+				file: options?.file,
+			});
 			return promise;
 		},
 	};
@@ -552,6 +552,7 @@ export class CollabGuestLink {
 			...pending.header,
 			id: this.#replicaId,
 			parentSession: pending.header.id,
+			forkTrigger: "collab",
 			providerPromptCacheKey: SessionManager.getInheritedProviderPromptCacheKey(pending.header),
 		};
 		const lines = [header, ...pending.entries].map(entry => JSON.stringify(entry)).join("\n");
@@ -588,7 +589,13 @@ export class CollabGuestLink {
 		this.#clearTransientUi();
 		this.#clearAgentMirror();
 		this.state = pending.state;
-		reconcileGuestSnapshotHostState(this.#ctx, pending.state.isStreaming);
+		// #clearTransientUi() already cleared working rows; at the welcome/resync boundary,
+		// absent host flags default to false so a reconnect to an older host clears stale
+		// mirrored compaction/retry latches.
+		reconcileGuestSnapshotHostState(this.#ctx, pending.state.isStreaming, {
+			isCompacting: pending.state.isCompacting ?? false,
+			isRetrying: pending.state.isRetrying ?? false,
+		});
 		this.#reconcileLifecycle(pending.state.isStreaming);
 		this.#applyHostState(pending.state);
 		this.#ctx.resetObserverRegistry();
@@ -698,10 +705,8 @@ export class CollabGuestLink {
 				this.#applyHostState(frame.state);
 				setSessionTerminalTitle(frame.state.sessionName, frame.state.cwd);
 				this.#updateStatusSegment();
-				reconcileGuestSnapshotHostState(this.#ctx, frame.state.isStreaming);
+				reconcileGuestSnapshotHostState(this.#ctx, frame.state.isStreaming, frame.state);
 				this.#reconcileLifecycle(frame.state.isStreaming);
-				this.#ctx.statusLine.invalidate();
-				this.#ctx.ui.requestRender();
 				break;
 			}
 			case "bus":
@@ -724,7 +729,7 @@ export class CollabGuestLink {
 				const resolve = this.#pendingTranscripts.get(frame.reqId);
 				if (resolve) {
 					this.#pendingTranscripts.delete(frame.reqId);
-					resolve({ text: frame.text, newSize: frame.newSize, error: frame.error });
+					resolve({ text: frame.text, newSize: frame.newSize, error: frame.error, file: frame.file });
 				}
 				break;
 			}
@@ -746,7 +751,7 @@ export class CollabGuestLink {
 		// in-flight assistant message predates the snapshot. message_update
 		// carries the full accumulating message, so synthesize the missing start
 		// before the first orphaned update; every other handler is tolerant of
-		// unknown anchors (guarded by streamingComponent/pendingTools lookups).
+		// unknown anchors (guarded by streaming/pendingTools lookups).
 		if (event.type === "message_start" && event.message.role === "assistant") {
 			this.#assistantStreamSynced = true;
 			this.#streamedSnapshot = event.message;
@@ -792,10 +797,11 @@ export class CollabGuestLink {
 	 * Feed a mirrored event through the same pipeline as a local session:
 	 * `message_update` joins the controller's coalesced streaming rebuild and
 	 * every other event runs serialized behind it, so a mirrored stream tail
-	 * cannot reorder (message_update → message_end → agent_end).
+	 * cannot reorder (message_update → message_end → agent_end). The host's run
+	 * is the guest's main run, so it drives the run status and progress too.
 	 */
 	#dispatchEvent(event: AgentSessionEvent): void {
-		this.#ctx.eventController.dispatchSessionEvent(event).catch(err => {
+		this.#ctx.eventController.dispatchMainEvent(event).catch(err => {
 			logger.warn("collab guest event dispatch failed", { type: event.type, error: String(err) });
 		});
 	}
@@ -966,17 +972,11 @@ export class CollabGuestLink {
 
 	#clearTransientUi(): void {
 		this.#clearUiRequests();
-		clearGuestTransientStatus(this.#ctx);
-		this.#ctx.pendingShellContainer.clear();
-		this.#ctx.pendingMessagesContainer.clear();
+		// The view's transient rows, streaming state and pending tools go; the compaction queue
+		// belonged to the session being left, so it is dropped rather than handed to the editor.
+		this.#ctx.clearTransientSessionUi({ viewOnly: true });
 		this.#ctx.compactionQueuedMessages = [];
-		this.#ctx.streamingComponent = undefined;
-		this.#ctx.streamingMessage = undefined;
-		this.#ctx.pendingTools.clear();
-		if (this.#ctx.loadingAnimation) {
-			this.#ctx.loadingAnimation.stop();
-			this.#ctx.loadingAnimation = undefined;
-		}
+		this.#ctx.updatePendingMessagesDisplay();
 	}
 
 	#restoreAfterDisconnect(): void {
@@ -997,8 +997,10 @@ export class CollabGuestLink {
 		this.#socket = null;
 		// The host's terminal `agent_end` may never arrive (leave mid-run,
 		// disconnect, `bye`): unlatch the pane before the local session takes
-		// over so extensions do not stay stuck on the host's last `agent_start`.
+		// over so extensions do not stay stuck on the host's last `agent_start`,
+		// and the run status and progress do not stay on the host's run.
 		this.#reconcileLifecycle(false);
+		this.#ctx.eventController.reconcileMainRun(false);
 		this.#restoration = this.#runRestoreLocalSession();
 		this.#ctx.collabController?.resumeAfterGuest(this.#restoration);
 		return this.#restoration;
@@ -1029,6 +1031,7 @@ export class CollabGuestLink {
 		this.#ctx.syncRunningSubagentBadge();
 		this.#ctx.resetObserverRegistry();
 		this.#clearTransientUi();
+		this.#ctx.eventController.resetMainRun();
 		// Replica file stays on disk: it is a valid session file outside the
 		// sessions dir, so it never shows up in /resume but remains readable.
 		if (this.#returnSessionFile) {
@@ -1044,13 +1047,11 @@ export class CollabGuestLink {
 			throw new Error("Local session restoration was cancelled");
 		}
 		setSessionTerminalTitle(this.#ctx.sessionManager.getSessionName(), this.#ctx.sessionManager.getCwd());
-		this.#ctx.statusLine.invalidate();
+		this.#ctx.statusLine.refresh();
 		this.#ctx.statusLine.resetActiveTime();
-		this.#ctx.ui.requestRender();
 		this.#ctx.updateEditorBorderColor();
 		await this.#ctx.renderInitialMessages({ clearTerminalHistory: true });
 		await this.#ctx.reloadTodos();
-		this.#ctx.ui.requestRender(true, { clearScrollback: true });
 	}
 
 	#updateStatusSegment(): void {

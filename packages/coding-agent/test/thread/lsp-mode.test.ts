@@ -22,26 +22,18 @@ describe("lsp thread service", () => {
 		return held;
 	}
 
-	it("starts the worker in main's shared-LSP mode and follows every change", async () => {
-		const setting = hold(true);
+	it.each([false, true])("starts with main's mode and follows holds and releases (initial=%s)", async initial => {
+		const setting = initial ? hold(true) : undefined;
 		fixture = await startServiceWorker<LspModeProbe>(FIXTURE, [lspThreadService]);
-		expect(await fixture.probe.mode()).toBe(true);
-
-		setting.set(false);
+		expect(await fixture.probe.mode()).toBe(initial);
+		setting?.set(false);
 		expect(await fixture.probe.mode()).toBe(false);
-
 		const newer = holdSharedLsp(true);
+		releases.push(newer.release);
 		expect(await fixture.probe.mode()).toBe(true);
 		newer.release();
 		expect(await fixture.probe.mode()).toBe(false);
 		expect(isSharedLspEnabled()).toBe(false);
-	});
-
-	it("follows main from off when no session holds the mode", async () => {
-		fixture = await startServiceWorker<LspModeProbe>(FIXTURE, [lspThreadService]);
-		expect(await fixture.probe.mode()).toBe(false);
-		hold(true);
-		expect(await fixture.probe.mode()).toBe(true);
 	});
 
 	it("notifies change listeners only when the effective mode flips", () => {

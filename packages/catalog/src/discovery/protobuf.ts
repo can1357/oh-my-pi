@@ -1,4 +1,5 @@
 import { isRecord } from "@oh-my-pi/pi-utils";
+import { isArrayBufferBacked } from "@oh-my-pi/pi-utils/bytes";
 
 /**
  * High-performance, zero-builder protobuf wire codecs for @oh-my-pi/pi-catalog.
@@ -515,15 +516,6 @@ function scalarValue(kind: ScalarKind): ValueCodec<unknown> {
 				reader => reader.double(),
 				value => value,
 			);
-		case "enum":
-			return scalar(
-				0,
-				0,
-				requireInt32,
-				(value, writer) => writer.int32(value),
-				reader => reader.int32(),
-				value => value,
-			);
 		case "float":
 			return scalar(
 				5,
@@ -533,6 +525,8 @@ function scalarValue(kind: ScalarKind): ValueCodec<unknown> {
 				reader => reader.float(),
 				value => value,
 			);
+		// Enums travel as their int32 number.
+		case "enum":
 		case "int32":
 			return scalar(
 				0,
@@ -737,10 +731,6 @@ function isWireType(value: number): value is WireType {
 
 function assertWireType(actual: WireType, expected: WireType): void {
 	if (actual !== expected) throw new Error(`Unexpected protobuf wire type ${actual}; expected ${expected}`);
-}
-
-function isArrayBufferBacked(bytes: Uint8Array | undefined): bytes is Uint8Array<ArrayBuffer> {
-	return bytes?.buffer instanceof ArrayBuffer;
 }
 
 class Writer {

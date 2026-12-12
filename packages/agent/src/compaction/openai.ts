@@ -16,6 +16,7 @@
  */
 
 import { attach, create, Flag, ProviderHttpError } from "@oh-my-pi/pi-ai/error";
+import { isUnresolvedBlobRef, UNRESOLVED_BLOB_IMAGE_PLACEHOLDER } from "@oh-my-pi/pi-ai/utils/blob-ref";
 import { getCodexAttestationHeader } from "@oh-my-pi/pi-ai/providers/openai-codex-attestation";
 import { createOpenAICodexCompactionRequestContext } from "@oh-my-pi/pi-ai/providers/openai-codex-compaction";
 import {
@@ -29,9 +30,12 @@ import {
 	resolveOpenCodeGoCacheAffinity,
 } from "@oh-my-pi/pi-ai/providers/inference-headers";
 import {
+	convertResponsesInputAudio,
+	convertResponsesInputVideoReference,
 	encodeResponsesToolResultOutput,
 	getOpenAIPromptCacheKey,
 	hoistInterleavedResponsesToolBatchMessages,
+	modelSupportsVideoRead,
 	parseAzureDeploymentNameMap,
 	parseTextSignature,
 } from "@oh-my-pi/pi-ai/providers/openai-shared";
@@ -71,6 +75,7 @@ import { Tokenizer } from "../tokenizer";
 import { appendAzureApiVersion, resolveAzureOpenAiBaseUrl } from "./azure-openai-endpoint";
 import { prepareBedrockCompactionRequest } from "./bedrock";
 import {
+	compactionUsesResponsesLite,
 	isOpenAiRemoteCompactionApi,
 	parseResponsesCompactionUsage,
 	type ResponsesCompactionUsage,
@@ -183,8 +188,8 @@ export function countResponsesHistoryTokens(items: unknown[], tokenizer: Tokeniz
 	return (fragments.length === 0 ? 0 : tokenizer.countTokens(fragments)) + imageTokens;
 }
 
-export interface TrimRemoteCompactionInputResult {
-	input: Array<Record<string, unknown>>;
+export interface TrimRemoteCompactionInputResult<T = Record<string, unknown>> {
+	input: T[];
 	rewrittenOutputs: number;
 	estimatedTokensBefore: number;
 	estimatedTokensAfter: number;
@@ -215,9 +220,9 @@ interface RemoteCompactionBudgetProbe {
  * request fits.
  */
 function probeRemoteCompactionInputBudget(
-	input: Array<Record<string, unknown>>,
+	input: unknown[],
 	tokenizer: Tokenizer,
-	instructions: string,
+	instructions: string | undefined,
 	tools: unknown[] | undefined,
 	contextWindow: number | null | undefined,
 ): RemoteCompactionBudgetProbe {
@@ -279,14 +284,14 @@ export interface TrimRemoteCompactionOptions {
  * fits but whose image estimate does not is still sendable: refusing it on an
  * image guess would skip native compaction the provider would have accepted.
  */
-export function trimRemoteCompactionInputToContextWindow(
-	input: Array<Record<string, unknown>>,
+export function trimRemoteCompactionInputToContextWindow<T>(
+	input: T[],
 	tokenizer: Tokenizer,
 	contextWindow: number | null | undefined,
-	instructions: string,
+	instructions: string | undefined,
 	tools?: unknown[],
 	options?: TrimRemoteCompactionOptions,
-): TrimRemoteCompactionInputResult {
+): TrimRemoteCompactionInputResult<T | Record<string, unknown>> {
 	const before = probeRemoteCompactionInputBudget(input, tokenizer, instructions, tools, contextWindow);
 	if (before.fits || options?.rewriteOutputs === false) {
 		return {
@@ -298,11 +303,12 @@ export function trimRemoteCompactionInputToContextWindow(
 		};
 	}
 
-	let rewrittenInput: Array<Record<string, unknown>> | undefined;
+	let rewrittenInput: Array<T | Record<string, unknown>> | undefined;
 	let after = before;
 	let rewrittenOutputs = 0;
 	for (let index = input.length - 1; index >= 0 && !after.fits; index--) {
 		const item = input[index];
+		if (!isRecord(item)) break;
 		if (isToolResultImageAttachment(item)) continue;
 		const rewritten = rewriteToolOutputForContextWindow(item);
 		if (!rewritten) break;
@@ -342,7 +348,7 @@ export function trimRemoteCompactionInputToContextWindow(
  * @throws Error flagged `ContextOverflow` when `trimmed.fits` is false, so
  *   compaction callers skip retries and advance to the next method.
  */
-export function assertRemoteCompactionInputFits(trimmed: TrimRemoteCompactionInputResult, model: Model): void {
+export function assertRemoteCompactionInputFits(trimmed: TrimRemoteCompactionInputResult<unknown>, model: Model): void {
 	if (trimmed.fits) return;
 	throw attach(
 		new Error(
@@ -533,6 +539,8 @@ function addOpenAiCallIds(
 	knownCallIds: Set<string>,
 	customCallIds: Set<string>,
 	computerCallIds: Set<string>,
+	videoMetadataCallIds?: Set<string>,
+	videoReadCallIds?: Set<string>,
 ): void {
 	for (const item of items) {
 		if (typeof item.call_id !== "string") continue;
@@ -544,6 +552,12 @@ function addOpenAiCallIds(
 		} else if (item.type === "computer_call") {
 			knownCallIds.add(item.call_id);
 			computerCallIds.add(item.call_id);
+		} else if (item.type === "video_metadata_call") {
+			knownCallIds.add(item.call_id);
+			videoMetadataCallIds?.add(item.call_id);
+		} else if (item.type === "video_read_call") {
+			knownCallIds.add(item.call_id);
+			videoReadCallIds?.add(item.call_id);
 		}
 	}
 }
@@ -565,14 +579,78 @@ function computerHistoryNote(item: Record<string, unknown>): Record<string, unkn
 	};
 }
 
+function degradeUnresolvedBlobImagePart(part: Record<string, unknown>): Record<string, unknown> | undefined {
+	if (part.type !== "input_image") return undefined;
+	if (typeof part.image_url === "string" && isUnresolvedBlobRef(part.image_url)) {
+		return { type: "input_text", text: UNRESOLVED_BLOB_IMAGE_PLACEHOLDER };
+	}
+	return undefined;
+}
+
+function degradeUnresolvedBlobHistoryItem(item: Record<string, unknown>): Record<string, unknown> | undefined {
+	const asPart = degradeUnresolvedBlobImagePart(item);
+	if (asPart) return asPart;
+	if (!Array.isArray(item.content)) return undefined;
+	let content: unknown[] | undefined;
+	for (let i = 0; i < item.content.length; i++) {
+		const part = item.content[i];
+		if (!part || typeof part !== "object") continue;
+		const rewritten = degradeUnresolvedBlobImagePart(part as Record<string, unknown>);
+		if (!rewritten) continue;
+		content ??= [...item.content];
+		content[i] = rewritten;
+	}
+	return content ? { ...item, content } : undefined;
+}
+
+/** Rewrite bare `blob:sha256:` `image_url`s in replayed native history so they never reach the provider. */
+export function degradeUnresolvedBlobHistoryItems(
+	items: Array<Record<string, unknown>>,
+): Array<Record<string, unknown>> {
+	let copied: Array<Record<string, unknown>> | undefined;
+	for (let i = 0; i < items.length; i++) {
+		const rewritten = degradeUnresolvedBlobHistoryItem(items[i]!);
+		if (!rewritten) continue;
+		copied ??= [...items];
+		copied[i] = rewritten;
+	}
+	return copied ?? items;
+}
+
+function videoHistoryNote(item: Record<string, unknown>): Record<string, unknown> {
+	const type = typeof item.type === "string" ? item.type : "video_read";
+	const callId = typeof item.call_id === "string" ? item.call_id : "unknown";
+	const text = `[Previous ${type} unavailable to this model; call_id=${callId}]`;
+	return {
+		type: "message",
+		id: `msg_${Bun.hash(`video-history:${type}:${callId}`).toString(36)}`,
+		role: "assistant",
+		content: [{ type: "output_text", text, annotations: [] }],
+		status: "completed",
+	};
+}
+
 function adaptComputerHistoryForCompaction(
 	items: Array<Record<string, unknown>>,
 	supportsComputerUse: boolean,
+	supportsVideoRead = false,
 ): Array<Record<string, unknown>> {
-	if (supportsComputerUse) return items;
-	return items.map(item =>
-		item.type === "computer_call" || item.type === "computer_call_output" ? computerHistoryNote(item) : item,
-	);
+	if (supportsComputerUse && supportsVideoRead) return items;
+	return items.map(item => {
+		if (!supportsComputerUse && (item.type === "computer_call" || item.type === "computer_call_output")) {
+			return computerHistoryNote(item);
+		}
+		if (
+			!supportsVideoRead &&
+			(item.type === "video_metadata_call" ||
+				item.type === "video_read_call" ||
+				item.type === "video_metadata_call_output" ||
+				item.type === "video_read_call_output")
+		) {
+			return videoHistoryNote(item);
+		}
+		return item;
+	});
 }
 
 function computerFailureNote(call: Record<string, unknown>, output: string): Record<string, unknown> {
@@ -614,8 +692,14 @@ export function buildOpenAiNativeHistory(
 	previousReplacementHistory?: Array<Record<string, unknown>>,
 	supportsImageDetailOriginal = false,
 ): Array<Record<string, unknown>> {
+	const supportsAudio = model.input.includes("audio");
+	const supportsVideoRead = modelSupportsVideoRead(model);
 	const input: Array<Record<string, unknown>> = previousReplacementHistory
-		? adaptComputerHistoryForCompaction([...previousReplacementHistory], model.supportsComputerUse === true)
+		? adaptComputerHistoryForCompaction(
+				[...degradeUnresolvedBlobHistoryItems(previousReplacementHistory)],
+				model.supportsComputerUse === true,
+				supportsVideoRead,
+			)
 		: [];
 	const transformedMessages = transformMessages(messages, model, id => normalizeOpenAiCompactionToolCallId(id));
 
@@ -623,8 +707,10 @@ export function buildOpenAiNativeHistory(
 	const knownCallIds = new Set<string>();
 	const customCallIds = new Set<string>();
 	const computerCallIds = new Set<string>();
+	const videoMetadataCallIds = new Set<string>();
+	const videoReadCallIds = new Set<string>();
 	const demotedComputerCallIds = new Set<string>();
-	addOpenAiCallIds(input, knownCallIds, customCallIds, computerCallIds);
+	addOpenAiCallIds(input, knownCallIds, customCallIds, computerCallIds, videoMetadataCallIds, videoReadCallIds);
 	for (const message of transformedMessages) {
 		if (message.role === "user" || message.role === "developer") {
 			const providerPayload = (message as { providerPayload?: AssistantMessage["providerPayload"] }).providerPayload;
@@ -638,11 +724,19 @@ export function buildOpenAiNativeHistory(
 					}
 				}
 				const historyItems = adaptComputerHistoryForCompaction(
-					dropMalformedOpenAIResponsesToolCalls(rawHistoryItems),
+					degradeUnresolvedBlobHistoryItems(dropMalformedOpenAIResponsesToolCalls(rawHistoryItems)),
 					model.supportsComputerUse === true,
+					supportsVideoRead,
 				);
 				input.push(...historyItems);
-				addOpenAiCallIds(historyItems, knownCallIds, customCallIds, computerCallIds);
+				addOpenAiCallIds(
+					historyItems,
+					knownCallIds,
+					customCallIds,
+					computerCallIds,
+					videoMetadataCallIds,
+					videoReadCallIds,
+				);
 				msgIndex++;
 				continue;
 			}
@@ -660,11 +754,38 @@ export function buildOpenAiNativeHistory(
 						continue;
 					}
 					if (block.type === "image") {
+						// Unresolved `blob:sha256:` refs must not become poisoned data
+						// URLs (HTTP 400 on every later turn); degrade to a placeholder.
+						if (isUnresolvedBlobRef(block.data) && !block.url) {
+							contentBlocks.push({
+								type: "input_text",
+								text: UNRESOLVED_BLOB_IMAGE_PLACEHOLDER,
+							});
+							continue;
+						}
 						contentBlocks.push({
 							type: "input_image",
 							detail: "auto",
-							image_url: `data:${block.mimeType};base64,${block.data}`,
+							image_url: block.url ?? `data:${block.mimeType};base64,${block.data}`,
 						});
+						continue;
+					}
+					if (block.type === "audio" && supportsAudio) {
+						contentBlocks.push(convertResponsesInputAudio(block) as unknown as Record<string, unknown>);
+						continue;
+					}
+					if (block.type === "video") {
+						if (supportsVideoRead) {
+							contentBlocks.push(
+								convertResponsesInputVideoReference(block) as unknown as Record<string, unknown>,
+							);
+						} else if (block.preview && !isUnresolvedBlobRef(block.preview.data)) {
+							contentBlocks.push({
+								type: "input_image",
+								detail: "auto",
+								image_url: block.preview.url ?? `data:${block.preview.mimeType};base64,${block.preview.data}`,
+							});
+						}
 					}
 				}
 			}
@@ -692,18 +813,35 @@ export function buildOpenAiNativeHistory(
 					}
 				}
 				const historyItems = adaptComputerHistoryForCompaction(
-					dropMalformedOpenAIResponsesToolCalls(providerPayload.items),
+					degradeUnresolvedBlobHistoryItems(dropMalformedOpenAIResponsesToolCalls(providerPayload.items)),
 					model.supportsComputerUse === true,
+					supportsVideoRead,
 				);
 				if (providerPayload.dt) {
 					input.push(...historyItems);
-					addOpenAiCallIds(historyItems, knownCallIds, customCallIds, computerCallIds);
+					addOpenAiCallIds(
+						historyItems,
+						knownCallIds,
+						customCallIds,
+						computerCallIds,
+						videoMetadataCallIds,
+						videoReadCallIds,
+					);
 				} else {
 					input.splice(0, input.length, ...historyItems);
 					knownCallIds.clear();
 					customCallIds.clear();
 					computerCallIds.clear();
-					addOpenAiCallIds(input, knownCallIds, customCallIds, computerCallIds);
+					videoMetadataCallIds.clear();
+					videoReadCallIds.clear();
+					addOpenAiCallIds(
+						input,
+						knownCallIds,
+						customCallIds,
+						computerCallIds,
+						videoMetadataCallIds,
+						videoReadCallIds,
+					);
 				}
 				msgIndex++;
 				continue;
@@ -715,7 +853,7 @@ export function buildOpenAiNativeHistory(
 				if (block.type === "thinking" && assistant.stopReason !== "error" && block.thinkingSignature) {
 					try {
 						const reasoningItem = JSON.parse(block.thinkingSignature) as Record<string, unknown>;
-						if (reasoningItem && typeof reasoningItem === "object") {
+						if (reasoningItem && typeof reasoningItem === "object" && reasoningItem.type === "reasoning") {
 							input.push(reasoningItem);
 						}
 					} catch {
@@ -766,6 +904,56 @@ export function buildOpenAiNativeHistory(
 						knownCallIds.add(normalized.callId);
 						computerCallIds.add(normalized.callId);
 						input.push(computerCall);
+						continue;
+					}
+					if (block.providerMetadata?.type === "video_metadata") {
+						const callItem: Record<string, unknown> = {
+							type: "video_metadata_call",
+							id: block.providerMetadata.providerItemId,
+							call_id: normalized.callId,
+							execution: block.providerMetadata.execution,
+							...(block.providerMetadata.videoId !== undefined
+								? { video_id: block.providerMetadata.videoId }
+								: {}),
+							...(block.providerMetadata.fileId !== undefined ? { file_id: block.providerMetadata.fileId } : {}),
+						};
+						if (!supportsVideoRead) {
+							input.push(videoHistoryNote(callItem));
+							continue;
+						}
+						knownCallIds.add(normalized.callId);
+						videoMetadataCallIds.add(normalized.callId);
+						input.push(callItem);
+						continue;
+					}
+					if (block.providerMetadata?.type === "video_read") {
+						const callItem: Record<string, unknown> = {
+							type: "video_read_call",
+							id: block.providerMetadata.providerItemId,
+							call_id: normalized.callId,
+							execution: block.providerMetadata.execution,
+							status: "completed",
+							...(block.providerMetadata.videoId !== undefined
+								? { video_id: block.providerMetadata.videoId }
+								: {}),
+							...(block.providerMetadata.fileId !== undefined ? { file_id: block.providerMetadata.fileId } : {}),
+							start_seconds: block.providerMetadata.startSeconds,
+							end_seconds: block.providerMetadata.endSeconds,
+							modalities: [...block.providerMetadata.modalities],
+							...(block.providerMetadata.frames !== undefined
+								? { frames: structuredCloneJSON(block.providerMetadata.frames) }
+								: {}),
+							...(block.providerMetadata.compression !== undefined
+								? { compression: block.providerMetadata.compression }
+								: {}),
+						};
+						if (!supportsVideoRead) {
+							input.push(videoHistoryNote(callItem));
+							continue;
+						}
+						knownCallIds.add(normalized.callId);
+						videoReadCallIds.add(normalized.callId);
+						input.push(callItem);
 						continue;
 					}
 					let itemId: string | undefined = normalized.itemId;
@@ -823,6 +1011,35 @@ export function buildOpenAiNativeHistory(
 				continue;
 			}
 			if (!knownCallIds.has(normalized.callId)) {
+				msgIndex++;
+				continue;
+			}
+			if (videoMetadataCallIds.has(normalized.callId)) {
+				input.push({
+					type: "video_metadata_call_output",
+					execution:
+						message.providerMetadata?.type === "video_metadata" ? message.providerMetadata.execution : "client",
+					call_id: normalized.callId,
+					output:
+						message.providerMetadata?.type === "video_metadata"
+							? structuredCloneJSON(message.providerMetadata.output)
+							: outputText || "Video metadata unavailable.",
+				});
+				msgIndex++;
+				continue;
+			}
+			if (videoReadCallIds.has(normalized.callId)) {
+				input.push({
+					type: "video_read_call_output",
+					execution:
+						message.providerMetadata?.type === "video_read" ? message.providerMetadata.execution : "client",
+					call_id: normalized.callId,
+					status: "completed",
+					output:
+						message.providerMetadata?.type === "video_read"
+							? structuredCloneJSON(message.providerMetadata.output)
+							: outputText || "Video read unavailable.",
+				});
 				msgIndex++;
 				continue;
 			}
@@ -958,6 +1175,7 @@ export async function requestOpenAiRemoteCompaction(
 			providerType: model.providerType,
 			protocol: "openai",
 			sessionId: opts?.sessionId,
+			compat: model.compat,
 			cacheAffinity: resolveOpenCodeGoCacheAffinity(
 				remoteCompactionPolicyModel(model),
 				opts?.promptCacheKey ? promptCacheSessionId : undefined,
@@ -997,10 +1215,10 @@ export async function requestOpenAiRemoteCompaction(
 			}).headers,
 		);
 		// codex-rs routes `/responses/compact` through `build_responses_request`:
-		// instructions always ride as a leading input item, and Responses Lite
-		// models additionally take the Lite rewrite and marker header.
+		// instructions always ride as a leading input item, and a Responses Lite
+		// session additionally takes the Lite rewrite and marker header.
 		moveCodexInstructionsToInput(request);
-		if (model.useResponsesLite) {
+		if (compactionUsesResponsesLite(model)) {
 			applyCodexResponsesLiteShape(request);
 			headers[OPENAI_HEADERS.RESPONSES_LITE] = "true";
 			request.reasoning = {

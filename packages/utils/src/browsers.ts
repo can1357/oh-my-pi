@@ -4,6 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { type ArchiveLimits, extractArchive } from "./ar";
 import { withFileLock } from "./file-lock";
+import { pathExists } from "./fs-error";
 
 const CHROME_FOR_TESTING_BASE_URL = "https://storage.googleapis.com/chrome-for-testing-public";
 // Installation is outside browser/Eval operation deadlines, but a stalled CDN
@@ -180,20 +181,6 @@ function chromeArchivePlatform(platform: BrowserPlatform): string {
 
 function installationDir(cacheDir: string, platform: BrowserPlatform, buildId: string): string {
 	return path.join(cacheDir, "chrome", `${platform}-${buildId}`);
-}
-
-function isMissingPath(error: unknown): boolean {
-	return error instanceof Error && "code" in error && error.code === "ENOENT";
-}
-
-async function pathExists(filePath: string): Promise<boolean> {
-	try {
-		await fsp.access(filePath);
-		return true;
-	} catch (error) {
-		if (isMissingPath(error)) return false;
-		throw error;
-	}
 }
 
 async function downloadArchive(

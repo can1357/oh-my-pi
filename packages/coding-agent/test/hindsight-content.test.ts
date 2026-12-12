@@ -14,356 +14,143 @@ import {
 	truncateRecallQuery,
 } from "@oh-my-pi/pi-coding-agent/hindsight/content";
 
-describe("stripMemoryTags", () => {
-	it("removes both <memories> and legacy memory blocks", () => {
-		const text = [
-			"hello",
-			"<memories>",
-			"- some recalled fact",
-			"</memories>",
-			"middle",
-			"<hindsight_memories>",
-			"old recalled fact",
-			"</hindsight_memories>",
-			"<relevant_memories>",
-			"more facts",
-			"</relevant_memories>",
-			"end",
-		].join("\n");
-		const stripped = stripMemoryTags(text);
-		expect(stripped).not.toContain("<memories>");
-		expect(stripped).not.toContain("</memories>");
-		expect(stripped).not.toContain("<hindsight_memories>");
-		expect(stripped).not.toContain("</hindsight_memories>");
-		expect(stripped).not.toContain("<relevant_memories>");
-		expect(stripped).not.toContain("</relevant_memories>");
-		expect(stripped).toContain("hello");
-		expect(stripped).toContain("middle");
-		expect(stripped).toContain("end");
-	});
+const turn =
+	(role: HindsightMessage["role"]) =>
+	(content: string, timestamp?: string): HindsightMessage => ({ role, content, timestamp });
+const [user, assistant] = [turn("user"), turn("assistant")];
+const TS = "2026-08-17T10:00:00.000Z";
+const RECALLED = "<memories>\n- recalled fact about user\n</memories>\nuser-real-question-here";
 
-	it("strips multiple sequential blocks", () => {
-		const text = "<memories>a</memories><memories>b</memories>tail";
-		expect(stripMemoryTags(text)).toBe("tail");
-	});
-
-	it("strips <mental_models> blocks so curated context cannot leak back into retention", () => {
-		const text = ["alpha", "<mental_models>", "# User Preferences", "prefers tabs", "</mental_models>", "beta"].join(
-			"\n",
+describe("recall query", () => {
+	it("composeRecallQuery prepends tag-stripped prior context only past one turn, without the trailing repeat", () => {
+		const tagged = [user("before"), assistant("<memories>secret</memories>visible"), user("Latest")];
+		expect(composeRecallQuery("  Latest  ", tagged, 0)).toBe("Latest");
+		expect(composeRecallQuery("Latest", tagged, 1)).toBe("Latest");
+		expect(composeRecallQuery("Latest", tagged, 5)).toBe(
+			"Prior context:\n\nuser: before\nassistant: visible\n\nLatest",
 		);
-		const stripped = stripMemoryTags(text);
-		expect(stripped).not.toContain("<mental_models>");
-		expect(stripped).not.toContain("</mental_models>");
-		expect(stripped).not.toContain("# User Preferences");
-		expect(stripped).toContain("alpha");
-		expect(stripped).toContain("beta");
-	});
-});
-
-describe("composeRecallQuery", () => {
-	const messages: HindsightMessage[] = [
-		{ role: "user", content: "What's the cwd?" },
-		{ role: "assistant", content: "It's /tmp/foo" },
-		{ role: "user", content: "Run the tests" },
-		{ role: "assistant", content: "Done" },
-		{ role: "user", content: "Latest question" },
-	];
-
-	it("returns the trimmed latest query when context turns is 0 or 1", () => {
-		expect(composeRecallQuery("  Latest question  ", messages, 0)).toBe("Latest question");
-		expect(composeRecallQuery("Latest question", messages, 1)).toBe("Latest question");
-	});
-
-	it("prepends prior context for context turns > 1", () => {
-		const out = composeRecallQuery("Latest question", messages, 2);
-		expect(out.startsWith("Prior context:")).toBe(true);
-		expect(out.endsWith("Latest question")).toBe(true);
-		// last user message must not be duplicated inside the context block
-		const contextSection = out.slice("Prior context:\n\n".length, out.lastIndexOf("\n\nLatest question"));
-		expect(contextSection.split("\n").every(line => !line.endsWith("Latest question"))).toBe(true);
-	});
-
-	it("strips memory tags from prior context turns", () => {
-		const tagged: HindsightMessage[] = [
-			{ role: "user", content: "before" },
-			{ role: "assistant", content: "<memories>secret</memories>visible" },
-			{ role: "user", content: "Latest" },
-		];
-		const out = composeRecallQuery("Latest", tagged, 5);
-		expect(out).not.toContain("secret");
-		expect(out).toContain("visible");
-	});
-
-	it("drops punctuation-only assistant placeholder turns while preserving symbol-only user turns (#1806)", () => {
-		const withPlaceholders: HindsightMessage[] = [
-			{ role: "user", content: "Approve deploy?" },
-			{ role: "assistant", content: "." },
-			{ role: "user", content: "✅" },
-			{ role: "assistant", content: "..." },
-			{ role: "user", content: "What did I approve?" },
-		];
-		const out = composeRecallQuery("What did I approve?", withPlaceholders, 3);
-		expect(out).toContain("user: Approve deploy?");
-		expect(out).toContain("user: ✅");
-		expect(out).not.toContain("assistant: .");
-		expect(out).not.toContain("assistant: ...");
-	});
-
-	it("suppresses only the trailing user message when an earlier turn repeated the same prompt", () => {
-		const repeated: HindsightMessage[] = [
-			{ role: "user", content: "Run the tests" },
-			{ role: "assistant", content: "1 failing spec in auth.test.ts" },
-			{ role: "user", content: "Run the tests" },
-		];
-		const out = composeRecallQuery("Run the tests", repeated, 2);
-		expect(out).toBe(
-			"Prior context:\n\nuser: Run the tests\nassistant: 1 failing spec in auth.test.ts\n\nRun the tests",
+		// Only the trailing copy of a repeated prompt is suppressed.
+		const repeated = [user("Run the tests"), assistant("1 failing spec"), user("Run the tests")];
+		expect(composeRecallQuery("Run the tests", repeated, 2)).toBe(
+			"Prior context:\n\nuser: Run the tests\nassistant: 1 failing spec\n\nRun the tests",
 		);
 	});
-});
 
-describe("truncateRecallQuery", () => {
-	it("falls back to the latest query alone when no prior context block exists", () => {
-		const long = "x".repeat(200);
-		expect(truncateRecallQuery(long, long, 50)).toBe(long.slice(0, 50));
-	});
-
-	it("drops oldest context lines first", () => {
-		const latest = "ZZ";
-		const composed = `Prior context:\n\nuser: AAAA\nuser: BBBB\nuser: CCCC\n\n${latest}`;
-		const out = truncateRecallQuery(composed, latest, "Prior context:\n\nuser: CCCC\n\nZZ".length);
-		expect(out.endsWith(latest)).toBe(true);
-		expect(out).toContain("CCCC");
-		expect(out).not.toContain("AAAA");
-	});
-
-	it("drops whole multi-line prior messages without splitting on YAML keys or callouts", () => {
-		const latest = "ZZ";
-		const composed = composeRecallQuery(
-			latest,
-			[
-				{ role: "assistant", content: "First line\nNote: check config\nport: 8080\nuser: quoted line" },
-				{ role: "user", content: "Keep this entry" },
-				{ role: "user", content: latest },
-			],
+	it("composeRecallQuery drops punctuation-only assistant turns but keeps symbol-only user turns (#1806)", () => {
+		const out = composeRecallQuery(
+			"What did I approve?",
+			[user("Approve deploy?"), assistant("."), user("✅"), assistant("..."), user("What did I approve?")],
 			3,
 		);
-		const budget = `Prior context:\n\nuser: Keep this entry\n\n${latest}`.length + 5;
-		const out = truncateRecallQuery(composed, latest, budget);
-		expect(out).toBe(`Prior context:\n\nuser: Keep this entry\n\n${latest}`);
-		expect(out).not.toContain("Note: check config");
-		expect(out).not.toContain("port: 8080");
-		expect(out).not.toContain("quoted line");
+		expect(out).toBe("Prior context:\n\nuser: Approve deploy?\nuser: ✅\n\nWhat did I approve?");
 	});
-});
 
-describe("sliceLastTurnsByUserBoundary", () => {
-	const messages: HindsightMessage[] = [
-		{ role: "user", content: "u1" },
-		{ role: "assistant", content: "a1" },
-		{ role: "user", content: "u2" },
-		{ role: "assistant", content: "a2" },
-		{ role: "user", content: "u3" },
-	];
+	it("truncateRecallQuery drops oldest whole messages first, falling back to the cut latest query", () => {
+		const long = "x".repeat(200);
+		expect(truncateRecallQuery(long, long, 50)).toBe(long.slice(0, 50));
+		// Multi-line messages are not split on YAML keys or callouts.
+		const composed = composeRecallQuery(
+			"ZZ",
+			[assistant("First line\nNote: check config\nport: 8080\nuser: quoted line"), user("Keep this"), user("ZZ")],
+			3,
+		);
+		const kept = "Prior context:\n\nuser: Keep this\n\nZZ";
+		expect(truncateRecallQuery(composed, "ZZ", kept.length + 5)).toBe(kept);
+	});
 
-	it("returns the last N user-bounded turns", () => {
-		expect(sliceLastTurnsByUserBoundary(messages, 1)).toEqual([{ role: "user", content: "u3" }]);
+	it("sliceLastTurnsByUserBoundary keeps the last N user-bounded turns, clamped to the available ones", () => {
+		const messages = [user("u1"), assistant("a1"), user("u2"), assistant("a2"), user("u3")];
+		expect(sliceLastTurnsByUserBoundary(messages, 1)).toEqual(messages.slice(4));
 		expect(sliceLastTurnsByUserBoundary(messages, 2)).toEqual(messages.slice(2));
-	});
-
-	it("returns the full list when N exceeds the number of user turns", () => {
 		expect(sliceLastTurnsByUserBoundary(messages, 99)).toEqual(messages);
-	});
-
-	it("returns an empty list for empty input or non-positive turns", () => {
-		expect(sliceLastTurnsByUserBoundary([], 1)).toEqual([]);
 		expect(sliceLastTurnsByUserBoundary(messages, 0)).toEqual([]);
+		expect(sliceLastTurnsByUserBoundary([], 1)).toEqual([]);
 	});
 });
 
-describe("prepareRetentionTranscript", () => {
-	it("uses only the last turn when retainFullWindow is false", () => {
-		const messages: HindsightMessage[] = [
-			{ role: "user", content: "earlier" },
-			{ role: "assistant", content: "earlier reply" },
-			{ role: "user", content: "latest user message" },
-			{ role: "assistant", content: "latest assistant reply" },
-		];
-		const { transcript, messageCount } = prepareRetentionTranscript(messages);
-		expect(messageCount).toBe(2);
-		expect(transcript).toContain("[role: user]\nlatest user message\n[user:end]");
-		expect(transcript).not.toContain("earlier reply");
+describe("truncateRecallQuery token cap", () => {
+	it("bounds an 800-character CJK prompt to the server's 500-token limit", () => {
+		const prompt = "中".repeat(800);
+		expect(truncateRecallQuery(prompt, prompt, 800, 500)).toBe("中".repeat(500));
 	});
 
-	it("uses every message when retainFullWindow is true", () => {
-		const messages: HindsightMessage[] = [
-			{ role: "user", content: "u1 with enough text" },
-			{ role: "assistant", content: "a1 with more text" },
-		];
-		const { transcript, messageCount } = prepareRetentionTranscript(messages, true);
-		expect(messageCount).toBe(2);
-		expect(transcript).toContain("u1");
-		expect(transcript).toContain("a1");
+	it("drops the oldest prior-context turn before cutting the latest prompt", () => {
+		const latest = "中".repeat(250);
+		const query = composeRecallQuery(latest, [user("中".repeat(300)), assistant("好的"), user(latest)], 3);
+		expect(truncateRecallQuery(query, latest, 800, 500)).toBe(`Prior context:\n\nassistant: 好的\n\n${latest}`);
 	});
 
-	it("strips recalled memory blocks before retaining (no feedback loop)", () => {
-		const messages: HindsightMessage[] = [
-			{
-				role: "user",
-				content: "<memories>\n- recalled fact about user\n</memories>\nuser-real-question-here",
-			},
-			{ role: "assistant", content: "answer about question" },
-		];
-		const { transcript } = prepareRetentionTranscript(messages, true);
-		expect(transcript).not.toContain("<memories>");
-		expect(transcript).not.toContain("recalled fact about user");
-		expect(transcript).toContain("user-real-question-here");
+	it("keeps a query that is exactly at the server's token limit", () => {
+		const prompt = "中".repeat(500);
+		expect(truncateRecallQuery(prompt, prompt, 800, 500)).toBe(prompt);
+	});
+});
+
+describe("retention content", () => {
+	it("stripMemoryTags removes <memories>, legacy, and <mental_models> blocks, keeping surrounding text", () => {
+		const stripped = stripMemoryTags(
+			"hello\n<memories>\n- fact\n</memories>\nmiddle\n<hindsight_memories>old</hindsight_memories>\n" +
+				"<relevant_memories>more</relevant_memories>\n<mental_models>\n# User Preferences\n</mental_models>\nend",
+		);
+		expect(stripped.split(/\s+/).filter(Boolean)).toEqual(["hello", "middle", "end"]);
+		expect(stripMemoryTags("<memories>a</memories><memories>b</memories>tail")).toBe("tail");
 	});
 
-	it("returns null when nothing meaningful remains", () => {
-		const empty = prepareRetentionTranscript([{ role: "user", content: "<memories>x</memories>" }], true);
-		expect(empty.transcript).toBeNull();
+	it("uses only the last turn by default and every message with retainFullWindow", () => {
+		const messages = [user("earlier"), assistant("earlier reply"), user("latest"), assistant("latest reply")];
+		expect(prepareRetentionTranscript(messages)).toEqual({
+			transcript: "[role: user]\nlatest\n[user:end]\n\n[role: assistant]\nlatest reply\n[assistant:end]",
+			messageCount: 2,
+		});
+		expect(prepareRetentionTranscript(messages, true).messageCount).toBe(4);
+		// Nothing left after stripping recalled memories means nothing to retain.
+		expect(prepareRetentionTranscript([user("<memories>x</memories>")], true).transcript).toBeNull();
 	});
 
 	it("skips punctuation-only assistant turns so retain never stores `.` noise (#1806)", () => {
-		const messages: HindsightMessage[] = [
-			{ role: "user", content: "explain how transformers work" },
-			{ role: "assistant", content: "." },
-			{ role: "user", content: "now ssh into the server" },
-			{ role: "assistant", content: "..." },
-			{ role: "user", content: "any more updates?" },
-			{ role: "assistant", content: "  \n\t" },
-			{ role: "user", content: "ok keep going" },
-			{ role: "assistant", content: "done — here are the results" },
-		];
-		const { transcript, messageCount } = prepareRetentionTranscript(messages, true);
-		expect(messageCount).toBe(5);
-		expect(transcript).not.toContain("[role: assistant]\n.\n[assistant:end]");
-		expect(transcript).not.toContain("[role: assistant]\n...\n[assistant:end]");
-		expect(transcript).toContain("done — here are the results");
+		const messages = [user("u1"), assistant("."), user("u2"), assistant("..."), user("u3"), assistant("  \n\t")];
+		const { transcript, messageCount } = prepareRetentionTranscript([...messages, assistant("done")], true);
+		expect(messageCount).toBe(4);
+		expect(transcript).not.toMatch(/\[role: assistant\]\n[.\s]*\n\[assistant:end\]/);
+		expect(transcript).toContain("done");
 	});
 
-	it("formats only user-authored messages for extraction", () => {
-		const messages: HindsightMessage[] = [
-			{ role: "user", content: "I always prefer tabs" },
-			{ role: "assistant", content: "the panel never initializes" },
-			{ role: "user", content: "<memories>old</memories>\nI never use semicolons" },
-		];
-		const { transcript, messageCount } = prepareUserRetentionTranscript(messages);
-		expect(messageCount).toBe(2);
-		expect(transcript).toContain("[role: user]\nI always prefer tabs\n[user:end]");
-		expect(transcript).toContain("I never use semicolons");
-		expect(transcript).not.toContain("panel never initializes");
-		expect(transcript).not.toContain("<memories>");
+	it("formats user-only transcripts for extraction and marker-free ones for embedding and FTS", () => {
+		const messages = [user("I prefer tabs"), assistant("parser"), user("<memories>old</memories>\nno semicolons")];
+		expect(prepareUserRetentionTranscript(messages)).toEqual({
+			transcript: "[role: user]\nI prefer tabs\n[user:end]\n\n[role: user]\nno semicolons\n[user:end]",
+			messageCount: 2,
+		});
+		const embeddable = prepareEmbeddableRetentionTranscript(messages);
+		expect(embeddable.messageCount).toBe(3);
+		expect(embeddable.transcript).toContain("parser");
+		expect(embeddable.transcript).toContain("no semicolons");
+		expect(embeddable.transcript).not.toMatch(/\[role:|:end\]|<memories>/);
 	});
 
-	it("formats marker-free transcripts for embedding and FTS", () => {
-		const messages: HindsightMessage[] = [
-			{ role: "user", content: "I always prefer tabs" },
-			{ role: "assistant", content: "the parser never initializes" },
-			{ role: "user", content: "<memories>old</memories>\nI never use semicolons" },
-		];
-		const { transcript, messageCount } = prepareEmbeddableRetentionTranscript(messages);
-		expect(messageCount).toBe(3);
-		expect(transcript).toContain("I always prefer tabs");
-		expect(transcript).toContain("the parser never initializes");
-		expect(transcript).toContain("I never use semicolons");
-		expect(transcript).not.toContain("[role:");
-		expect(transcript).not.toContain(":end]");
-		expect(transcript).not.toContain("<memories>");
-	});
-	it("preserves source message timestamps in the retained conversation content", () => {
-		const messages: HindsightMessage[] = [
-			{
-				role: "user",
-				content: "i stopped doing that yesterday",
-				timestamp: "2026-08-17T10:00:00.000Z",
-			},
-			{
-				role: "assistant",
-				content: "got it, that was sunday then",
-				timestamp: "2026-08-17T10:00:05.000Z",
-			},
-		];
-		const { transcript, messageCount } = prepareRetentionTranscript(messages, true, { includeTimestamps: true });
-		expect(messageCount).toBe(2);
-		expect(transcript).toContain(
-			"[role: user]\n[timestamp: 2026-08-17T10:00:00.000Z]\ni stopped doing that yesterday\n[user:end]",
-		);
-		expect(transcript).toContain(
-			"[role: assistant]\n[timestamp: 2026-08-17T10:00:05.000Z]\ngot it, that was sunday then\n[assistant:end]",
-		);
-	});
-
-	it("still strips recalled memory blocks when messages carry timestamps", () => {
-		const messages: HindsightMessage[] = [
-			{
-				role: "user",
-				content: "<memories>\n- recalled fact about user\n</memories>\nuser-real-question-here",
-				timestamp: "2026-08-17T10:00:00.000Z",
-			},
-		];
+	it("frames source timestamps only when opted in, still stripping recalled memories", () => {
+		const messages = [user(RECALLED, TS), assistant("sunday then", "2026-08-17T10:00:05.000Z")];
 		const { transcript } = prepareRetentionTranscript(messages, true, { includeTimestamps: true });
-		expect(transcript).not.toContain("<memories>");
-		expect(transcript).not.toContain("recalled fact about user");
-		expect(transcript).toContain("[timestamp: 2026-08-17T10:00:00.000Z]");
-		expect(transcript).toContain("user-real-question-here");
+		expect(transcript).toContain(`[role: user]\n[timestamp: ${TS}]\nuser-real-question-here\n[user:end]`);
+		expect(transcript).toContain("[role: assistant]\n[timestamp: 2026-08-17T10:00:05.000Z]\nsunday then\n");
+		expect(transcript).not.toContain("recalled fact");
+		const plain = prepareRetentionTranscript([user("yesterday", TS)], true).transcript;
+		expect(plain).toBe("[role: user]\nyesterday\n[user:end]");
+		// Stored transcripts lose every protocol marker when recalled.
+		const stored = `[role: user]\n[timestamp: ${TS}]\ni stopped doing that\n[user:end]`;
+		expect(stripRetentionProtocolMarkers(stored)).toBe("i stopped doing that");
 	});
 
-	it("keeps timestamp framing opt-in so shared Mnemopi formatting stays marker-only", () => {
-		const messages: HindsightMessage[] = [
-			{
-				role: "user",
-				content: "i stopped doing that yesterday",
-				timestamp: "2026-08-17T10:00:00.000Z",
-			},
-		];
-		const { transcript } = prepareRetentionTranscript(messages, true);
-		expect(transcript).toBe("[role: user]\ni stopped doing that yesterday\n[user:end]");
-		expect(transcript).not.toContain("[timestamp:");
+	it("hasSubstantiveContent requires a letter or digit in any script", () => {
+		for (const text of ["ok", "4", "こんにちは"]) expect(hasSubstantiveContent(text)).toBe(true);
+		for (const text of ["", "...", " \t\n", "— ! ?"]) expect(hasSubstantiveContent(text)).toBe(false);
 	});
 
-	it("strips timestamp protocol markers from recalled stored transcripts", () => {
-		const stored = "[role: user]\n[timestamp: 2026-08-17T10:00:00.000Z]\ni stopped doing that yesterday\n[user:end]";
-		expect(stripRetentionProtocolMarkers(stored)).toBe("i stopped doing that yesterday");
-	});
-});
-
-describe("hasSubstantiveContent", () => {
-	it("treats letter/digit-bearing strings as substantive", () => {
-		expect(hasSubstantiveContent("ok")).toBe(true);
-		expect(hasSubstantiveContent("y")).toBe(true);
-		expect(hasSubstantiveContent("4")).toBe(true);
-		expect(hasSubstantiveContent("こんにちは")).toBe(true);
-	});
-
-	it("rejects whitespace and punctuation-only strings", () => {
-		expect(hasSubstantiveContent("")).toBe(false);
-		expect(hasSubstantiveContent(".")).toBe(false);
-		expect(hasSubstantiveContent("...")).toBe(false);
-		expect(hasSubstantiveContent(" \t\n")).toBe(false);
-		expect(hasSubstantiveContent("— ! ?")).toBe(false);
-	});
-});
-
-describe("formatMemories", () => {
-	it("renders results with type and date suffixes when present", () => {
-		const out = formatMemories([
-			{ text: "fact one", type: "world", mentioned_at: "2024-01-01" },
-			{ text: "fact two" },
-		]);
-		expect(out).toContain("- fact one [world] (2024-01-01)");
-		expect(out).toContain("- fact two");
-	});
-
-	it("returns an empty string for no results", () => {
+	it("formatMemories renders optional type and date suffixes; formatCurrentTime emits UTC YYYY-MM-DD HH:MM", () => {
+		const out = formatMemories([{ text: "one", type: "world", mentioned_at: "2024-01-01" }, { text: "two" }]);
+		expect(out).toContain("- one [world] (2024-01-01)");
+		expect(out).toContain("- two");
 		expect(formatMemories([])).toBe("");
-	});
-});
-
-describe("formatCurrentTime", () => {
-	it("emits a UTC YYYY-MM-DD HH:MM stamp", () => {
-		const stamp = formatCurrentTime(new Date(Date.UTC(2024, 5, 7, 9, 5)));
-		expect(stamp).toBe("2024-06-07 09:05");
+		expect(formatCurrentTime(new Date(Date.UTC(2024, 5, 7, 9, 5)))).toBe("2024-06-07 09:05");
 	});
 });

@@ -1,6 +1,5 @@
 import type { Database } from "bun:sqlite";
 import { afterEach, describe, expect, it } from "bun:test";
-import { initBeam } from "@oh-my-pi/pi-mnemopi/core/beam";
 import {
 	consolidateToEpisodic,
 	degradeEpisodic,
@@ -13,58 +12,37 @@ import {
 	sleep,
 	sleepAllSessions,
 } from "@oh-my-pi/pi-mnemopi/core/beam/consolidate";
+import { recall } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
 import type { BeamMemoryState } from "@oh-my-pi/pi-mnemopi/core/beam/types";
 import { REGEX_EXTRACTION_MAX_INPUT_CHARS } from "@oh-my-pi/pi-mnemopi/core/entities";
-import { closeQuietly, openDatabase } from "@oh-my-pi/pi-mnemopi/db";
-
-function state(sessionId = "s1"): BeamMemoryState {
-	const db = openDatabase(":memory:", { create: true, readwrite: true });
-	initBeam(db);
-	return {
-		db,
-		dbPath: ":memory:",
-		sessionId,
-		authorId: "author-1",
-		authorType: "user",
-		channelId: sessionId,
-		useCloud: false,
-		eventEmitter: undefined,
-		pluginManager: null,
-		annotations: null,
-		triples: null,
-		episodicGraph: null,
-		veracityConsolidator: null,
-		caches: { timestampParse: new Map(), extractionBuffer: [] },
-		config: {
-			workingMemoryLimit: 1000,
-			workingMemoryTtlHours: 24,
-			recencyHalflifeHours: 72,
-			vecWeight: 0.5,
-			ftsWeight: 0.3,
-			importanceWeight: 0.2,
-			useCloud: false,
-			localLlmEnabled: false,
-			maxEpisodeChars: 100_000,
-		},
-	};
-}
+import { closeQuietly } from "@oh-my-pi/pi-mnemopi/db";
+import { beamState } from "./helpers/Umnemopi1";
 
 function oldIso(hours = 20): string {
 	return new Date(Date.now() - hours * 60 * 60 * 1000).toISOString();
 }
 
-function insertWorking(db: Database, id: string, sessionId: string, content: string, source = "conversation"): void {
+function insertWorking(
+	db: Database,
+	id: string,
+	sessionId: string,
+	content: string,
+	source = "conversation",
+	memoryType = "unknown",
+): void {
 	db.run(
-		`INSERT INTO working_memory (id, content, source, timestamp, session_id, importance, veracity, scope, created_at)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		[id, content, source, oldIso(), sessionId, 0.7, "true", "session", oldIso()],
+		`INSERT INTO working_memory (id, content, source, timestamp, session_id, importance, veracity, scope, memory_type, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		[id, content, source, oldIso(), sessionId, 0.7, "true", "session", memoryType, oldIso()],
 	);
 }
 
 const opened: Database[] = [];
 
 function trackedState(sessionId = "s1"): BeamMemoryState {
-	const beam = state(sessionId);
+	const beam = beamState(sessionId);
+	beam.authorId = "author-1";
+	beam.authorType = "user";
 	opened.push(beam.db);
 	return beam;
 }
@@ -77,61 +55,43 @@ afterEach(() => {
 });
 
 describe("beam consolidation free functions", () => {
-	it("consolidates working ids into a real episodic row with stats", () => {
+	it("consolidates the episode, source attribution and graph in the same write (#2435)", () => {
 		const beam = trackedState();
-		insertWorking(beam.db, "wm1", "s1", "User likes dark mode");
-
-		const id = consolidateToEpisodic(beam, "User likes dark mode", ["wm1"], "consolidation", 0.8, {
-			metadata: { reason: "unit" },
+		const content = "Alice deployed the staging cluster checklist";
+		insertWorking(beam.db, "wm1", "s1", content);
+		const id = consolidateToEpisodic(beam, content, ["wm1"], "consolidation", 0.8, { veracity: "true" });
+		expect(
+			beam.db.query("SELECT content, summary_of, session_id, veracity FROM episodic_memory WHERE id = ?").get(id),
+		).toEqual({
+			content,
+			summary_of: "wm1",
+			session_id: "s1",
 			veracity: "true",
 		});
-
-		const row = beam.db.query("SELECT * FROM episodic_memory WHERE id = ?").get(id) as Record<string, unknown> | null;
-		expect(row).not.toBeNull();
-		expect(row?.content).toBe("User likes dark mode");
-		expect(row?.summary_of).toBe("wm1");
-		expect(row?.session_id).toBe("s1");
-		expect(row?.veracity).toBe("true");
 		expect(getEpisodicStats(beam).total).toBe(1);
+		const gist = `gist_${id}`;
+		expect(beam.db.query("SELECT id FROM gists WHERE memory_id = ?").get(id)).toEqual({ id: gist });
+		expect(
+			beam.db.query("SELECT target FROM graph_edges WHERE source = ? AND edge_type = 'ctx'").all(id),
+		).toContainEqual({ target: gist });
 	});
 
-	it("consolidateToEpisodic populates the episodic graph (gists, edges) for the new memory (#2435)", () => {
-		const beam = trackedState();
-		insertWorking(beam.db, "wm1", "s1", "Alice deployed the staging cluster checklist");
-
-		const id = consolidateToEpisodic(
-			beam,
-			"Alice deployed the staging cluster checklist",
-			["wm1"],
-			"consolidation",
-			0.7,
-		);
-
-		const gist = beam.db.query("SELECT id, memory_id FROM gists WHERE memory_id = ?").get(id) as {
-			id: string;
-			memory_id: string;
-		} | null;
-		expect(gist).not.toBeNull();
-		expect(gist?.id).toBe(`gist_${id}`);
-		const edges = beam.db
-			.query("SELECT source, target, edge_type FROM graph_edges WHERE source = ? OR target = ?")
-			.all(id, id) as { source: string; target: string; edge_type: string }[];
-		expect(edges.some(edge => edge.source === id && edge.target === `gist_${id}` && edge.edge_type === "ctx")).toBe(
-			true,
-		);
-	});
-
-	it("sleepAllSessions adds gists and edges for every consolidated session (#2435)", () => {
+	it("consolidates all eligible sessions and indexes each resulting episodic gist (#2435)", () => {
 		const beam = trackedState("maintenance");
-		insertWorking(beam.db, "wm-a1", "a", "Alpha launch checklist");
-		insertWorking(beam.db, "wm-b1", "b", "Beta launch checklist");
-
-		const result = sleepAllSessions(beam, false);
-		expect(result.items_consolidated).toBe(2);
-		const gistCount = (beam.db.query("SELECT COUNT(*) AS count FROM gists").get() as { count: number }).count;
-		const edgeCount = (beam.db.query("SELECT COUNT(*) AS count FROM graph_edges").get() as { count: number }).count;
-		expect(gistCount).toBe(2);
-		expect(edgeCount).toBeGreaterThan(0);
+		for (const session of ["alpha", "beta"])
+			insertWorking(beam.db, `wm-${session}`, session, `${session} launch checklist`);
+		expect(sleepAllSessions(beam, false)).toMatchObject({
+			status: "consolidated",
+			sessions_scanned: 2,
+			items_consolidated: 2,
+		});
+		const sessions = beam.db
+			.query(`SELECT DISTINCT episode.session_id FROM episodic_memory AS episode
+			JOIN gists ON gists.memory_id = episode.id
+			JOIN graph_edges ON graph_edges.source = episode.id AND graph_edges.target = gists.id
+			ORDER BY episode.session_id`)
+			.all();
+		expect(sessions).toEqual([{ session_id: "alpha" }, { session_id: "beta" }]);
 	});
 
 	it("sleep dry-run is side-effect-free and real sleep marks originals, writes summary and log", () => {
@@ -163,42 +123,88 @@ describe("beam consolidation free functions", () => {
 		});
 		expect(getConsolidationLog(beam, 1)[0]?.items_consolidated).toBe(2);
 	});
-	it("sleep caps oversized episodes before extraction and embedding", () => {
-		const beam = trackedState();
-		beam.config.maxEpisodeChars = 512;
-		const transcript = "[role: user] progress output with noisy tool transcript ".repeat(40);
-		insertWorking(beam.db, "wm-big", "s1", transcript, "conversation");
 
-		const result = sleep(beam, false);
+	it("recalls sleep-consolidated transcript prose and commands verbatim (#19477)", async () => {
+		const beam = trackedState();
+		const source = "coding-agent-transcript";
+		const transcript = [
+			"[role: user]",
+			"Посмотри, что там пишут 🔐",
+			"[user:end]",
+			"[role: assistant]",
+			"Someone could be eavesdropping on you right now.",
+			"The fingerprint for the RSA key sent by the remote host is ...",
+			"grep -r -- 'foo in src and docs or tests' .",
+			"[assistant:end]",
+		].join("\n");
+		insertWorking(beam.db, "wm-transcript", "s1", transcript, source, "episode");
+
+		expect(sleep(beam)).toMatchObject({ status: "consolidated", method: "verbatim" });
+		const results = await recall(beam, "eavesdropping", 10, { includeWorking: false, queryEmbedding: null });
+		expect(results).toContainEqual(
+			expect.objectContaining({
+				tier: "episodic",
+				source: "sleep_consolidation",
+				content: `[${source}] ${transcript}`,
+			}),
+		);
+	});
+
+	it("compacts only explicitly typed fact lines in a mixed sleep episode", () => {
+		const beam = trackedState();
+		const source = "coding-agent-retain";
+		insertWorking(beam.db, "wm-fact", "s1", "TASK: backup working correctly", source, "fact");
+		expect(sleep(beam, true)).toMatchObject({ method: "aaak" });
+		const plain = "The run completed on Friday";
+		const multiline = "Check the server in staging:\n  printf '%s, %s' one two";
+		insertWorking(beam.db, "wm-plain", "s1", plain, source);
+		insertWorking(beam.db, "wm-multiline", "s1", multiline, source, "fact");
+
+		expect(sleep(beam)).toMatchObject({ method: "mixed", summaries_created: 1 });
+		const row = beam.db
+			.query<{ content: string }, []>("SELECT content FROM episodic_memory WHERE source = 'sleep_consolidation'")
+			.get();
+		expect(row?.content).toContain("TASK: backup OK");
+		expect(row?.content).toContain(plain);
+		expect(row?.content).toContain(multiline);
+		expect(getConsolidationLog(beam, 1)[0]?.summary_preview).toContain("(mixed)");
+	});
+
+	it.each([
+		["with marker", "\n[... sleep_consolidation episode truncated by maxEpisodeChars ...]"],
+		["without marker", ""],
+	] as const)("sleep caps oversized episodes without splitting Unicode (%s)", (_label, marker) => {
+		const beam = trackedState();
+		const source = "conversation";
+		const opening = "🔐 progress ";
+		const transcript = `${opening}🧪${"x".repeat(120)}`;
+		const expected = `[${source}] ${opening}${marker}`;
+		const maxChars = expected.length + 1; // The cut falls between the two code units of 🧪.
+		beam.config.maxEpisodeChars = maxChars;
+		insertWorking(beam.db, "wm-big", "s1", transcript, source);
+
+		expect(sleep(beam).status).toBe("consolidated");
 		const row = beam.db
 			.query(
-				`SELECT content, length(content) AS chars, json_extract(metadata_json, '$.truncated') AS truncated,
+				`SELECT content, json_extract(metadata_json, '$.truncated') AS truncated,
 				 json_extract(metadata_json, '$.original_chars') AS original_chars,
 				 json_extract(metadata_json, '$.max_chars') AS max_chars
 				 FROM episodic_memory WHERE source = 'sleep_consolidation'`,
 			)
-			.get() as {
-			content: string;
-			chars: number;
-			truncated: number;
-			original_chars: number;
-			max_chars: number;
-		} | null;
-
-		expect(result.status).toBe("consolidated");
-		expect(row).not.toBeNull();
-		expect(row?.chars).toBeLessThanOrEqual(512);
-		expect(row?.content.includes("sleep_consolidation episode truncated")).toBe(true);
-		expect(row?.truncated).toBe(1);
-		expect(row?.original_chars).toBeGreaterThan(512);
-		expect(row?.max_chars).toBe(512);
+			.get();
+		expect(row).toEqual({
+			content: expected,
+			truncated: 1,
+			original_chars: transcript.length,
+			max_chars: maxChars,
+		});
 	});
 
 	it("sleep consolidates embedText projections instead of raw working content", () => {
 		const beam = trackedState();
 		const raw =
-			"[role: user]\nI always prefer tabs\n[user:end]\n\n[role: assistant]\nthe parser never initializes\n[assistant:end]";
-		const clean = "I always prefer tabs\n\nthe parser never initializes";
+			"[role: user]\nI always prefer tabs, even in tests\n[user:end]\n\n[role: assistant]\nthe parser never initializes\n[assistant:end]";
+		const clean = "I always prefer tabs, even in tests\n\nthe parser never initializes";
 		beam.db.run(
 			`INSERT INTO working_memory
 			 (id, content, embed_text, source, timestamp, session_id, importance, veracity, scope, created_at)
@@ -212,8 +218,7 @@ describe("beam consolidation free functions", () => {
 		} | null;
 
 		expect(result.status).toBe("consolidated");
-		expect(row?.content).toContain("I always prefer tabs");
-		expect(row?.content).toContain("the parser never initializes");
+		expect(row?.content).toBe(`[coding-agent-transcript] ${clean}`);
 		expect(row?.content).not.toContain("[role:");
 		expect(row?.content).not.toContain(":end]");
 		expect(beam.db.query("SELECT rowid FROM fts_episodes WHERE fts_episodes MATCH ?").all("tabs")).toHaveLength(1);
@@ -239,72 +244,36 @@ describe("beam consolidation free functions", () => {
 		expect(rows.map(row => row.summary_of).sort()).toEqual(["wm-one", "wm-three", "wm-two"]);
 	});
 
-	it("sleepAllSessions consolidates eligible rows outside the caller session", () => {
-		const beam = trackedState("maintenance");
-		insertWorking(beam.db, "wm-a", "a", "alpha session task");
-		insertWorking(beam.db, "wm-b", "b", "beta session task");
-
-		const result = sleepAllSessions(beam, false);
-		expect(result.status).toBe("consolidated");
-		expect(result.sessions_scanned).toBe(2);
-		expect(result.items_consolidated).toBe(2);
-		expect(beam.db.query("SELECT COUNT(*) AS count FROM episodic_memory").get()).toEqual({
-			count: 2,
-		});
+	it("previews tier degradation and then updates tiers without deleting memories", () => {
+		const beam = trackedState();
+		for (const [tier, days] of [
+			[1, 31],
+			[2, 181],
+		]) {
+			const id = consolidateToEpisodic(beam, `Tier ${tier} release facts`.repeat(100), [`wm${tier}`]);
+			beam.db.run("UPDATE episodic_memory SET tier = ?, created_at = ? WHERE id = ?", [tier, oldIso(days * 24), id]);
+		}
+		const tiers = () => beam.db.query("SELECT tier FROM episodic_memory ORDER BY tier").all();
+		expect(degradeEpisodic(beam, true)).toMatchObject({ tier1_to_tier2: 1, tier2_to_tier3: 1 });
+		expect(tiers()).toEqual([{ tier: 1 }, { tier: 2 }]);
+		expect(degradeEpisodic(beam, false).status).toBe("degraded");
+		expect(tiers()).toEqual([{ tier: 2 }, { tier: 3 }]);
 	});
 
-	it("degradation marks old tier transitions without deleting memories", () => {
+	it("returns contaminated episodes above the importance threshold in score order", () => {
 		const beam = trackedState();
-		const id1 = consolidateToEpisodic(beam, "A detailed tier one memory", ["wm1"]);
-		const id2 = consolidateToEpisodic(
-			beam,
-			"B detailed tier two memory with Project Phoenix deadline and important release facts.".repeat(12),
-			["wm2"],
-		);
-		beam.db.run("UPDATE episodic_memory SET tier = 1, created_at = ? WHERE id = ?", [oldIso(31 * 24), id1]);
-		beam.db.run("UPDATE episodic_memory SET tier = 2, created_at = ? WHERE id = ?", [oldIso(181 * 24), id2]);
-
-		const dry = degradeEpisodic(beam, true);
-		expect(dry.tier1_to_tier2).toBe(1);
-		expect(dry.tier2_to_tier3).toBe(1);
-		expect((beam.db.query("SELECT tier FROM episodic_memory WHERE id = ?").get(id1) as { tier: number }).tier).toBe(
-			1,
-		);
-
-		const real = degradeEpisodic(beam, false);
-		expect(real.status).toBe("degraded");
-		expect((beam.db.query("SELECT tier FROM episodic_memory WHERE id = ?").get(id1) as { tier: number }).tier).toBe(
-			2,
-		);
-		expect((beam.db.query("SELECT tier FROM episodic_memory WHERE id = ?").get(id2) as { tier: number }).tier).toBe(
-			3,
-		);
-		expect(beam.db.query("SELECT COUNT(*) AS count FROM episodic_memory").get()).toEqual({
-			count: 2,
-		});
-	});
-
-	it("returns contaminated episodic memories by veracity and importance", () => {
-		const beam = trackedState();
-		consolidateToEpisodic(beam, "High stakes inferred memory", ["wm1"], "test", 0.9, {
-			veracity: "inferred",
-		});
-		consolidateToEpisodic(beam, "High stakes unknown memory", ["wm2"], "test", 0.8, {
-			veracity: "unknown",
-		});
-		consolidateToEpisodic(beam, "High stakes false memory", ["wm3"], "test", 0.85, {
-			veracity: "false",
-		});
-		consolidateToEpisodic(beam, "Low stakes unknown memory", ["wm4"], "test", 0.1, {
-			veracity: "unknown",
-		});
-		consolidateToEpisodic(beam, "Clean true memory", ["wm5"], "test", 0.95, { veracity: "true" });
-
-		const rows = getContaminated(beam, 10, 0.5);
-		expect(rows.map(row => row.content)).toEqual([
-			"High stakes inferred memory",
-			"High stakes false memory",
-			"High stakes unknown memory",
+		for (const [content, veracity, importance] of [
+			["High inferred", "inferred", 0.9],
+			["High unknown", "unknown", 0.8],
+			["High false", "false", 0.85],
+			["Low unknown", "unknown", 0.1],
+			["High true", "true", 0.95],
+		] as const)
+			consolidateToEpisodic(beam, content, [content], "test", importance, { veracity });
+		expect(getContaminated(beam, 10, 0.5).map(row => row.content)).toEqual([
+			"High inferred",
+			"High false",
+			"High unknown",
 		]);
 	});
 
@@ -354,124 +323,63 @@ describe("beam consolidation free functions", () => {
 		expect(facts.count).toBe(0);
 	});
 
-	it("metric prefix stops at a markdown table pipe, not 50 raw chars back (regression, garbled-metric-facts audit 2026-09-03)", () => {
+	it.each([
+		["standard metric", "The p99 response time is 250ms under load.", "p99_response_time_ms", "250ms"],
+		["technical metric", "The imdsv2 max lifetime is 15 days by policy.", "imdsv2_max_lifetime_day", "15days"],
+		[
+			"non-boundary version dot",
+			"Deployed v1.2 migration finished in 30 seconds flat.",
+			"v12_migration_finished_second",
+			"30seconds",
+		],
+		[
+			"sentence-ending period",
+			"Deployed v1.2. Migration finished in 30 seconds flat.",
+			"migration_finished_second",
+			"30seconds",
+		],
+		["symbols (#18886)", "Upload must stay below max→ 25 MB.", "stay_below_max_mb", "25MB"],
+	] as const)("extracts the metric key and value for %s", (_label, text, subject, object) => {
 		const beam = trackedState();
-		// Real garbled sample from a live bank: "iam-role_smrx/sm-secrets_ssm-parameters_api" -> "2api",
-		// produced when the 50-char lookbehind crossed a table row's pipe delimiters and glued
-		// three unrelated cells together.
-		const text = "| iam-role | smrx/sm-secrets | ssm-parameters | uses 2 APIs |\n";
-		extractAndStoreFacts(beam, text, 1, "table-row-source");
-
-		const rows = beam.db.query("SELECT subject, object FROM facts WHERE predicate = 'metric'").all() as Array<{
-			subject: string;
-			object: string;
-		}>;
-		expect(rows.length).toBeGreaterThanOrEqual(1);
-		for (const row of rows) {
-			expect(row.subject).not.toContain("iam-role");
-			expect(row.subject).not.toContain("secrets");
-			expect(row.subject).not.toContain("ssm-parameters");
-		}
-		expect(rows.some(row => row.subject === "uses_api")).toBe(true);
+		extractAndStoreFacts(beam, text, 1, "metric-source");
+		expect(beam.db.query("SELECT subject, object FROM facts WHERE predicate = 'metric'").all()).toEqual([
+			{ subject, object },
+		]);
 	});
 
-	it("metric prefix stops at a sentence boundary, not 50 raw chars back", () => {
-		const beam = trackedState();
-		// Real garbled sample: "owns_both+rewrote_one_second" -> "30seconds", from a run-on
-		// sentence where the lookbehind crossed a period into an unrelated prior clause.
-		const text = "Alice owns both services. Bob rewrote the migration step in 30 seconds flat.\n";
-		extractAndStoreFacts(beam, text, 1, "sentence-source");
-
-		const rows = beam.db.query("SELECT subject, object FROM facts WHERE predicate = 'metric'").all() as Array<{
-			subject: string;
-			object: string;
-		}>;
-		expect(rows.length).toBeGreaterThanOrEqual(1);
-		for (const row of rows) {
-			expect(row.subject).not.toContain("owns");
-			expect(row.subject).not.toContain("both");
-		}
-	});
-
-	it("still extracts a clean metric key from a normal single-line sentence (no false negatives)", () => {
-		const beam = trackedState();
-		const text = "The p99 response time is 250ms under load.\n";
-		extractAndStoreFacts(beam, text, 1, "clean-source");
-
-		const rows = beam.db.query("SELECT subject, object FROM facts WHERE predicate = 'metric'").all() as Array<{
-			subject: string;
-			object: string;
-		}>;
-		expect(rows.length).toBe(1);
-		expect(rows[0]?.subject).toBe("p99_response_time_ms");
-		expect(rows[0]?.object).toBe("250ms");
-	});
-
-	it("still extracts known-good short technical metric names that trip the review script's heuristic", () => {
-		const beam = trackedState();
-		const text = "The imdsv2 max lifetime is 15 days by policy.\n";
-		extractAndStoreFacts(beam, text, 1, "short-key-source");
-
-		const rows = beam.db.query("SELECT subject, object FROM facts WHERE predicate = 'metric'").all() as Array<{
-			subject: string;
-			object: string;
-		}>;
-		expect(rows.length).toBe(1);
-		expect(rows[0]?.subject).toBe("imdsv2_max_lifetime_day");
-		expect(rows[0]?.object).toBe("15days");
-	});
-
-	it("does not treat a version/decimal dot as a sentence boundary (regression, blocker-review fix)", () => {
-		const beam = trackedState();
-		// "v1.2" and "3.14"-style dots must NOT truncate the prefix window: only a `.` followed
-		// by whitespace (a real sentence end) is a boundary. Before this correction, the naive
-		// `[.!?;]` boundary set treated every literal dot as a break, silently dropping
-		// "Deployed" from the key and changing extraction behavior for ordinary version mentions.
-		const text = "Deployed v1.2 migration finished in 30 seconds flat.\n";
-		extractAndStoreFacts(beam, text, 1, "version-dot-source");
-
-		const rows = beam.db.query("SELECT subject, object FROM facts WHERE predicate = 'metric'").all() as Array<{
-			subject: string;
-			object: string;
-		}>;
-		expect(rows.length).toBe(1);
-		expect(rows[0]?.subject).toBe("v12_migration_finished_second");
-		expect(rows[0]?.object).toBe("30seconds");
-	});
-
-	it("still truncates at a real sentence-ending period even when an earlier version dot is present", () => {
-		const beam = trackedState();
-		// Confirms the fix distinguishes "v1.2" (decimal, not a boundary) from the period that
-		// actually ends the first sentence -- the extractor must still stop there.
-		const text = "Deployed v1.2. Migration finished in 30 seconds flat.\n";
-		extractAndStoreFacts(beam, text, 1, "sentence-after-version-source");
-
-		const rows = beam.db.query("SELECT subject, object FROM facts WHERE predicate = 'metric'").all() as Array<{
-			subject: string;
-			object: string;
-		}>;
-		expect(rows.length).toBe(1);
-		expect(rows[0]?.subject).toBe("migration_finished_second");
-		expect(rows[0]?.subject).not.toContain("v1");
-		expect(rows[0]?.subject).not.toContain("deployed");
-	});
-
-	it("does not leak words from before a backtick code span into the metric key", () => {
-		const beam = trackedState();
-		// The backtick boundary must stop the window at the code span, not just mask its
-		// contents -- otherwise words before the span could still glue onto the key.
-		const text = "Run `npm install --legacy-peer-deps` then wait about 30 seconds for it to finish.\n";
-		extractAndStoreFacts(beam, text, 1, "backtick-source");
-
-		const rows = beam.db.query("SELECT subject, object FROM facts WHERE predicate = 'metric'").all() as Array<{
-			subject: string;
-			object: string;
-		}>;
-		expect(rows.length).toBe(1);
-		expect(rows[0]?.subject).not.toContain("npm");
-		expect(rows[0]?.subject).not.toContain("install");
-		expect(rows[0]?.subject).not.toContain("run");
-	});
+	it.each([
+		[
+			"table pipe",
+			"| iam-role | smrx/sm-secrets | ssm-parameters | uses 2 APIs |",
+			/iam-role|secrets|ssm-parameters/,
+			"uses_api",
+		],
+		[
+			"sentence boundary",
+			"Alice owns both services. Bob rewrote the migration step in 30 seconds flat.",
+			/owns|both/,
+			undefined,
+		],
+		[
+			"backtick span",
+			"Run `npm install --legacy-peer-deps` then wait about 30 seconds for it to finish.",
+			/npm|install|run/,
+			undefined,
+		],
+	] as const)(
+		"does not leak prior context across a %s into metric keys",
+		(_label, text, priorContext, expectedKey) => {
+			const beam = trackedState();
+			extractAndStoreFacts(beam, text, 1, "metric-source");
+			const keys = beam.db
+				.query<{ subject: string }, []>("SELECT subject FROM facts WHERE predicate = 'metric'")
+				.all()
+				.map(row => row.subject);
+			expect(keys).toHaveLength(1);
+			expect(keys[0]).not.toMatch(priorContext);
+			if (expectedKey !== undefined) expect(keys).toEqual([expectedKey]);
+		},
+	);
 
 	it("stores version facts only for version-shaped mentions, not decimals (regression #18886)", () => {
 		const beam = trackedState();
@@ -485,15 +393,5 @@ describe("beam consolidation free functions", () => {
 			.query("SELECT value FROM memoria_facts WHERE fact_type = 'version' ORDER BY id")
 			.all() as Array<{ value: string }>;
 		expect(rows.map(row => row.value)).toEqual(["1.3.2", "2.4", "v18.18.8", "3.1", "5.0"]);
-	});
-
-	it("drops symbols from metric keys (regression #18886)", () => {
-		const beam = trackedState();
-		extractAndStoreFacts(beam, "Upload must stay below max→ 25 MB.\n", 1, "symbol-source");
-
-		const rows = beam.db.query("SELECT subject FROM facts WHERE predicate = 'metric'").all() as Array<{
-			subject: string;
-		}>;
-		expect(rows.map(row => row.subject)).toEqual(["stay_below_max_mb"]);
 	});
 });

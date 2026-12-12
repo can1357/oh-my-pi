@@ -1,16 +1,9 @@
-import { beforeAll, describe, expect, it } from "bun:test";
-import { stripVTControlCharacters } from "node:util";
+import { describe, expect, it } from "bun:test";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
-import { renderSegment } from "@oh-my-pi/pi-tui/status-line/segments";
-import type { SegmentContext } from "@oh-my-pi/pi-tui/status-line/types";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
 import { calculateTokensPerSecond } from "@oh-my-pi/pi-coding-agent/utils/token-rate";
+import { segmentText, statusFacts } from "./helpers/session-status-line";
 
-beforeAll(async () => {
-	await initTheme();
-});
-
-function assistantMessage(overrides?: Partial<AssistantMessage>): AssistantMessage {
+function assistant(output: number, overrides: Partial<AssistantMessage> = {}): AssistantMessage {
 	return {
 		role: "assistant",
 		content: [{ type: "text", text: "ok" }],
@@ -19,10 +12,10 @@ function assistantMessage(overrides?: Partial<AssistantMessage>): AssistantMessa
 		model: "claude-sonnet-4.5",
 		usage: {
 			input: 10,
-			output: 50,
+			output,
 			cacheRead: 0,
 			cacheWrite: 0,
-			totalTokens: 60,
+			totalTokens: 10 + output,
 			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 		},
 		stopReason: "stop",
@@ -31,73 +24,34 @@ function assistantMessage(overrides?: Partial<AssistantMessage>): AssistantMessa
 	};
 }
 
-function ctxWithTokenRate(tokensPerSecond: number | null): SegmentContext {
-	return {
-		usageStats: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			premiumRequests: 0,
-			cost: 0,
-			tokensPerSecond,
-		},
-	} as unknown as SegmentContext;
-}
-
 describe("token_rate status-line segment", () => {
-	it("renders per-second throughput without a numeric slash path", () => {
-		const rendered = renderSegment("token_rate", ctxWithTokenRate(35.5));
-		const content = stripVTControlCharacters(rendered.content);
-
-		expect(rendered.visible).toBe(true);
+	it("renders per-second throughput without a numeric slash path, hidden while unknown", () => {
+		const content = segmentText("token_rate", statusFacts({ tokensPerSecond: 35.5 }));
 		expect(content).toContain("35.5");
 		expect(content).toMatch(/(?:\/s|\bs\b|\bsec(?:ond)?s?\b|\btps\b)/i);
-		expect(content).not.toContain("35.5/s");
 		expect(content).not.toMatch(/\b\d+(?:\.\d+)?\/s\b/);
+		expect(segmentText("token_rate", statusFacts({ tokensPerSecond: null }))).toBeNull();
 	});
 });
 
 describe("token rate calculation", () => {
-	it("computes from completed message duration metadata", () => {
-		const base = assistantMessage();
-		const rate = calculateTokensPerSecond(
-			[assistantMessage({ usage: { ...base.usage, output: 120 }, duration: 2_000 })],
-			false,
-		);
-		expect(rate).toBe(60);
-	});
-
-	it("computes from elapsed time while streaming when duration metadata is missing", () => {
-		const base = assistantMessage();
-		const rate = calculateTokensPerSecond(
-			[assistantMessage({ timestamp: 10_000, duration: undefined, usage: { ...base.usage, output: 45 } })],
-			true,
-			13_000,
-		);
-		expect(rate).toBe(15);
-	});
-
-	it("returns null for near-zero durations to avoid unstable spikes", () => {
-		const base = assistantMessage();
-		const rate = calculateTokensPerSecond(
-			[assistantMessage({ duration: 50, usage: { ...base.usage, output: 5 } })],
-			false,
-		);
-		expect(rate).toBeNull();
-	});
-
-	it("returns null when stream is interrupted and duration metadata is unavailable", () => {
-		const rate = calculateTokensPerSecond([assistantMessage({ stopReason: "aborted", duration: undefined })], false);
-		expect(rate).toBeNull();
-	});
-
-	it("returns null when usage metadata has no output tokens", () => {
-		const base = assistantMessage();
-		const rate = calculateTokensPerSecond(
-			[assistantMessage({ usage: { ...base.usage, output: 0, totalTokens: 10 } })],
-			false,
-		);
-		expect(rate).toBeNull();
+	it.each<{ name: string; message: AssistantMessage; streaming?: boolean; now?: number; rate: number | null }>([
+		{ name: "completed message duration metadata", message: assistant(120, { duration: 2_000 }), rate: 60 },
+		{
+			name: "elapsed time while streaming without duration metadata",
+			message: assistant(45, { timestamp: 10_000 }),
+			streaming: true,
+			now: 13_000,
+			rate: 15,
+		},
+		{ name: "a near-zero duration (unstable spike)", message: assistant(5, { duration: 50 }), rate: null },
+		{
+			name: "an interrupted stream without duration metadata",
+			message: assistant(50, { stopReason: "aborted" }),
+			rate: null,
+		},
+		{ name: "no output tokens", message: assistant(0), rate: null },
+	])("rate from $name", ({ message, streaming = false, now, rate }) => {
+		expect(calculateTokensPerSecond([message], streaming, now)).toBe(rate);
 	});
 });

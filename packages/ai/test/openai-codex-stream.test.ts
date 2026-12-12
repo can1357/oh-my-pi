@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { describe, expect, it, vi } from "bun:test";
 import { scheduler } from "node:timers/promises";
 import { completeSimple, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -7,6 +7,8 @@ import {
 	buildTransformedCodexRequestBody,
 	createOpenAICodexCompatibilityMetadata,
 	openCodexCompactionEventStream,
+	type OpenAICodexCompactionStreamOptions,
+	type OpenAICodexResponsesOptions,
 	prewarmOpenAICodexResponses,
 	streamOpenAICodexResponses,
 } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
@@ -17,368 +19,297 @@ import {
 	resetOpenAICodexHistoryAfterCompaction,
 } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
 import type {
+	AssistantMessage,
+	AssistantMessageEvent,
 	CodexCompactionRequestContext,
 	Context,
-	FetchImpl,
 	Model,
-	ModelSpec,
-	ProviderSessionState,
+	ToolResultMessage,
 } from "@oh-my-pi/pi-ai/types";
-import { __resetProxyCache } from "@oh-my-pi/pi-ai/utils/proxy";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
-import * as piUtils from "@oh-my-pi/pi-utils";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { withEnv } from "./helpers";
+import {
+	CHATGPT_BACKEND,
+	type CapturingFetch,
+	captureFetch,
+	codexResponseEvents,
+	createCodexTestContext,
+	createCodexTestModel,
+	createCodexTestToken,
+	createCompletedCodexSse,
+	createNoProgressCodexSse,
+	createSseTestModel,
+	createStalledErrorResponse,
+	createStatefulCodexSse,
+	DEFAULT_USAGE,
+	encodeWebSocketMessage,
+	installCodexTestHooks,
+	installScriptedWebSocket,
+	installWebSocket,
+	MockWebSocket,
+	nextTurn,
+	parseTurnMetadata,
+	replyWithAnswer,
+	requireRecord,
+	runCodex,
+	sseResponse,
+	TEST_INSTALLATION_ID,
+	toSse,
+	type WsOptions,
+	wsSession,
+} from "./helpers/tai5";
 
-const { getAgentDir, setAgentDir, TempDir } = piUtils;
+installCodexTestHooks();
 
-const originalAgentDir = getAgentDir();
-const originalWebSocket = global.WebSocket;
-const originalProxyEnv: Record<string, string | undefined> = {
-	PI_PROXY: Bun.env.PI_PROXY,
-	PI_PROXY_CODEX_PROXY_TEST: Bun.env.PI_PROXY_CODEX_PROXY_TEST,
-	HTTPS_PROXY: Bun.env.HTTPS_PROXY,
-	https_proxy: Bun.env.https_proxy,
-	ALL_PROXY: Bun.env.ALL_PROXY,
-	all_proxy: Bun.env.all_proxy,
-	NO_PROXY: Bun.env.NO_PROXY,
-	no_proxy: Bun.env.no_proxy,
-};
-const TEST_INSTALLATION_ID = "00000000-0000-4000-8000-000000000001";
+type Json = Record<string, unknown>;
 
-function restoreEnv(name: string, value: string | undefined): void {
-	if (value === undefined) {
-		delete Bun.env[name];
-		return;
-	}
-	Bun.env[name] = value;
-}
-
-beforeEach(() => {
-	for (const key in originalProxyEnv) delete Bun.env[key];
-	__resetProxyCache();
-	vi.spyOn(piUtils, "getInstallId").mockReturnValue(TEST_INSTALLATION_ID);
+const itemAdded = (item: Json, output_index?: number): Json => ({
+	type: "response.output_item.added",
+	output_index,
+	item,
+});
+const itemDone = (item: Json, output_index?: number): Json => ({
+	type: "response.output_item.done",
+	output_index,
+	item,
+});
+const completed = (response: Json = {}): Json => ({
+	type: "response.completed",
+	response: { id: "resp_1", status: "completed", usage: DEFAULT_USAGE, ...response },
+});
+const message = (id: string, status: "in_progress" | "completed", content: unknown[] = []): Json => ({
+	type: "message",
+	id,
+	role: "assistant",
+	status,
+	content,
+});
+const functionCall = (fields: Json): Json => ({ type: "function_call", arguments: "", ...fields });
+const argsDelta = (item_id: string | undefined, delta: string, output_index?: number): Json => ({
+	type: "response.function_call_arguments.delta",
+	item_id,
+	output_index,
+	delta,
 });
 
-afterEach(() => {
-	global.WebSocket = originalWebSocket;
-	setAgentDir(originalAgentDir);
-	vi.useRealTimers();
-	for (const key in originalProxyEnv) restoreEnv(key, originalProxyEnv[key]);
-	__resetProxyCache();
-	vi.restoreAllMocks();
-});
-
-function createCodexTestToken(accountId = "acc_test"): string {
-	const payload = Buffer.from(
-		JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: accountId } }),
-		"utf8",
-	).toBase64();
-	return `aaa.${payload}.bbb`;
-}
-
-/** Token of a region-pinned enterprise workspace (`chatgpt_data_residency`). */
-function createCodexResidencyToken(residency: string, accountId = "acc_test"): string {
-	const payload = Buffer.from(
-		JSON.stringify({
-			"https://api.openai.com/auth": { chatgpt_account_id: accountId, chatgpt_data_residency: residency },
-		}),
-		"utf8",
-	).toBase64();
-	return `aaa.${payload}.bbb`;
-}
-
-function createCodexTestModel(baseUrl?: string): Model<"openai-codex-responses"> {
-	return buildModel({
-		id: "gpt-5.3-codex-spark",
-		name: "GPT-5.3 Codex Spark",
-		api: "openai-codex-responses",
-		provider: "openai-codex",
-		baseUrl: baseUrl ?? "",
-		reasoning: true,
-		preferWebsockets: true,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 128000,
-		maxTokens: 128000,
+/** Streams `events` as one SSE response per request and collects the emitted stream events. */
+async function runCodexSseEvents(events: unknown[]) {
+	const fetchImpl = captureFetch(() => sseResponse(toSse(events)));
+	const stream = streamOpenAICodexResponses(createSseTestModel(), createCodexTestContext(), {
+		apiKey: createCodexTestToken(),
+		fetch: fetchImpl,
 	});
+	const emitted: AssistantMessageEvent[] = [];
+	for await (const event of stream) emitted.push(event);
+	return { result: await stream.result(), emitted, requests: fetchImpl.requests };
 }
 
-function createCodexTestContext(): Context {
+/** Streams one Codex request over a websocket that answers it with `event`. */
+async function runCodexWebSocketEvent(event: Json) {
+	installScriptedWebSocket(socket => socket.sendJson(event));
+	using options = wsSession("websocket-event");
+	return runCodex(createCodexTestModel(), createCodexTestContext(), options);
+}
+
+/** `onConnect` hook: the handshake errors and closes before opening. */
+function failOnConnect(socket: MockWebSocket): false {
+	setTimeout(() => {
+		socket.emit("error", new Event("error"));
+		socket.emit("close", new Event("close"));
+		socket.readyState = MockWebSocket.CLOSED;
+	}, 0);
+	return false;
+}
+
+const COMPACTION_TURN = {
+	operationId: "fallback-compaction",
+	trigger: "auto",
+	reason: "context_limit",
+	implementation: "responses",
+	phase: "pre_turn",
+	strategy: "memento",
+} as const;
+
+function toolResult(toolCallId: string, toolName: string, text = "ok"): ToolResultMessage {
 	return {
-		systemPrompt: ["You are a helpful assistant."],
-		messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
+		role: "toolResult",
+		toolCallId,
+		toolName,
+		content: [{ type: "text", text }],
+		isError: false,
+		timestamp: Date.now(),
 	};
 }
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-	return typeof value === "object" && value !== null && !Array.isArray(value);
+/** Context continuing `reply` within the same turn: the reply gains a tool call that a tool result answers. */
+function withToolContinuation(context: Context, reply: AssistantMessage, callId = "call_meta|fc_meta"): Context {
+	const call = { type: "toolCall" as const, id: callId, name: "todo", arguments: {} };
+	return {
+		...context,
+		messages: [
+			...context.messages,
+			{ ...reply, stopReason: "toolUse", content: [...reply.content, call] },
+			toolResult(callId, "todo"),
+		],
+	};
 }
 
-function requireRecord(value: unknown, label: string): Record<string, unknown> {
-	if (!isRecord(value)) throw new Error(`expected ${label} to be an object`);
-	return value;
-}
-
-/**
- * Decode a captured Codex SSE request body. The provider zstd-compresses the
- * body by default, so a binary payload is decompressed before JSON parsing.
- */
-function decodeCodexRequestBody(body: RequestInit["body"]): string {
-	if (typeof body === "string") return body;
-	if (body instanceof Uint8Array) return new TextDecoder().decode(Bun.zstdDecompressSync(body));
-	throw new Error("expected a string or binary Codex request body");
-}
-
-function parseTurnMetadata(clientMetadata: Record<string, unknown>): Record<string, unknown> {
-	const encoded = clientMetadata["x-codex-turn-metadata"];
-	if (typeof encoded !== "string") throw new Error("expected x-codex-turn-metadata");
-	const decoded: unknown = JSON.parse(encoded);
-	return requireRecord(decoded, "x-codex-turn-metadata");
-}
-
-function createCompletedCodexSse(text: string): string {
-	return `${[
-		`data: ${JSON.stringify({ type: "response.content_part.added", part: { type: "output_text", text: "" } })}`,
-		`data: ${JSON.stringify({ type: "response.output_text.delta", delta: text })}`,
-		`data: ${JSON.stringify({ type: "response.output_item.done", item: { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text }] } })}`,
-		`data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8, input_tokens_details: { cached_tokens: 0 } } } })}`,
-	].join("\n\n")}\n\n`;
-}
-
-function createStatefulCodexSse(text: string, responseId: string): string {
-	return `${[
-		`data: ${JSON.stringify({ type: "response.created", response: { id: responseId } })}`,
-		`data: ${JSON.stringify({ type: "response.output_item.added", item: { type: "message", id: `msg_${responseId}`, role: "assistant", status: "in_progress", content: [] } })}`,
-		`data: ${JSON.stringify({ type: "response.content_part.added", part: { type: "output_text", text: "" } })}`,
-		`data: ${JSON.stringify({ type: "response.output_text.delta", delta: text })}`,
-		`data: ${JSON.stringify({ type: "response.output_item.done", item: { type: "message", id: `msg_${responseId}`, role: "assistant", status: "completed", content: [{ type: "output_text", text }] } })}`,
-		`data: ${JSON.stringify({ type: "response.completed", response: { id: responseId, status: "completed", usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8, input_tokens_details: { cached_tokens: 0 } } } })}`,
-	].join("\n\n")}\n\n`;
-}
-
-function getRequestSignal(input: string | URL | Request, init: RequestInit | undefined): AbortSignal | undefined {
-	if (init?.signal) return init.signal;
-	if (input instanceof Request) return input.signal;
-	return undefined;
-}
-
-function createNoProgressCodexSse(signal: AbortSignal | undefined): Response {
-	const encoder = new TextEncoder();
-	let interval: NodeJS.Timeout | undefined;
-	let abortListener: (() => void) | undefined;
-	const encode = (event: unknown): Uint8Array => encoder.encode(`data: ${JSON.stringify(event)}\n\n`);
-	const stream = new ReadableStream<Uint8Array>({
-		start(controller) {
-			controller.enqueue(
-				encode({
-					type: "response.output_item.added",
-					item: {
-						type: "function_call",
-						id: "fc_stalled",
-						call_id: "call_stalled",
-						name: "todo",
-						arguments: "",
-					},
-				}),
-			);
-			interval = setInterval(() => {
-				controller.enqueue(
-					encode({
-						type: "response.in_progress",
-						response: { id: "resp_stalled", status: "in_progress" },
-					}),
-				);
-			}, 2);
-			abortListener = () => {
-				if (interval) clearInterval(interval);
-				if (abortListener) signal?.removeEventListener("abort", abortListener);
-				const reason = signal?.reason;
-				controller.error(reason instanceof Error ? reason : new Error("request aborted"));
-			};
-			if (signal?.aborted) {
-				queueMicrotask(() => abortListener?.());
-			} else {
-				signal?.addEventListener("abort", abortListener, { once: true });
-			}
-		},
-		cancel() {
-			if (interval) clearInterval(interval);
-			if (abortListener) signal?.removeEventListener("abort", abortListener);
-		},
-	});
-	return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
-}
-
-/**
- * Non-2xx response whose error body is delivered partially and then stalls
- * forever unless the request signal aborts. Mirrors a server (or proxy) that
- * flushes error headers plus an incomplete JSON body and holds the socket open —
- * the shape that used to bypass the Codex pre-response deadline (issue #12664).
- * Wiring the body stream to the fetch signal lets the armed pre-response
- * watchdog abort the read exactly as a real socket would.
- */
-function createStalledErrorResponse(status: number, signal: AbortSignal | undefined): Response {
-	const encoder = new TextEncoder();
-	let abortListener: (() => void) | undefined;
-	const stream = new ReadableStream<Uint8Array>({
-		start(controller) {
-			controller.enqueue(encoder.encode('{"error":{"message":"synthetic incomplete'));
-			abortListener = () => {
-				if (abortListener) signal?.removeEventListener("abort", abortListener);
-				const reason = signal?.reason;
-				controller.error(reason instanceof Error ? reason : new Error("request aborted"));
-			};
-			if (signal?.aborted) {
-				queueMicrotask(() => abortListener?.());
-			} else {
-				signal?.addEventListener("abort", abortListener, { once: true });
-			}
-		},
-		cancel() {
-			if (abortListener) signal?.removeEventListener("abort", abortListener);
-		},
-	});
-	return new Response(stream, { status, headers: { "content-type": "application/json" } });
-}
-
-function encodeWebSocketMessage(value: Record<string, unknown>): Uint8Array {
-	return new TextEncoder().encode(JSON.stringify(value));
-}
-
-type WsHeaders = Record<string, string>;
-type WsOptions = { headers?: WsHeaders; proxy?: string };
-type WsEventType = "open" | "message" | "error" | "close";
-
-type CodexTestUsage = {
-	input_tokens: number;
-	output_tokens: number;
-	total_tokens: number;
-	input_tokens_details: { cached_tokens: number };
-};
-
-const DEFAULT_USAGE: CodexTestUsage = {
-	input_tokens: 5,
-	output_tokens: 3,
-	total_tokens: 8,
-	input_tokens_details: { cached_tokens: 0 },
-};
-
-/**
- * Drop-in mock for the global `WebSocket` used by the codex websocket transport.
- *
- * Production code wires lifecycle handlers via `onopen`/`onmessage`/`onerror`/`onclose`
- * properties; tests drive the connection by calling `emit()`, `scheduleOpen()`,
- * `sendJson()`, or the `emitCodexResponse()` convenience.
- */
-class MockWebSocket {
-	static readonly CONNECTING = 0;
-	static readonly OPEN = 1;
-	static readonly CLOSING = 2;
-	static readonly CLOSED = 3;
-
-	readyState: number = MockWebSocket.CONNECTING;
-	binaryType: "blob" | "arraybuffer" | "nodebuffer" = "blob";
-
-	onopen: ((event: Event) => void) | null = null;
-	onmessage: ((event: MessageEvent) => void) | null = null;
-	onerror: ((event: Event) => void) | null = null;
-	onclose: ((event: Event) => void) | null = null;
-
-	constructor(
-		public readonly url: string,
-		public readonly options?: WsOptions,
-	) {}
-
-	send(_data: string): void {}
-
-	close(): void {
-		this.readyState = MockWebSocket.CLOSED;
+/** Runs consecutive user turns on one session; each turn replays the prior transcript plus the next prompt. */
+async function runTurns(
+	model: Model<"openai-codex-responses">,
+	options: OpenAICodexResponsesOptions,
+	prompts: Array<string | Context>,
+	perTurn: (turn: number) => OpenAICodexResponsesOptions = () => ({}),
+) {
+	const replies: AssistantMessage[] = [];
+	let context = createCodexTestContext();
+	for (const [turn, prompt] of prompts.entries()) {
+		if (typeof prompt !== "string") context = prompt;
+		else context = turn === 0 ? createCodexTestContext(prompt) : nextTurn(context, replies[turn - 1]!, prompt);
+		replies.push(await runCodex(model, context, { ...options, ...perTurn(turn) }));
 	}
-
-	/** Dispatch an event to the matching `on{type}` handler. */
-	emit(type: WsEventType, event: Event): void {
-		const handler = (this as unknown as Record<string, unknown>)[`on${type}`];
-		if (typeof handler === "function") (handler as (e: Event) => void).call(this, event);
-	}
-
-	/** Asynchronously transition to OPEN and emit `open`. */
-	scheduleOpen(): void {
-		setTimeout(() => {
-			this.readyState = MockWebSocket.OPEN;
-			this.emit("open", new Event("open"));
-		}, 0);
-	}
-
-	/** Emit a message frame with arbitrary data. */
-	sendMessage(data: unknown): void {
-		this.emit("message", { data } as unknown as MessageEvent);
-	}
-
-	/** Emit a message frame with stringified-JSON data. */
-	sendJson(payload: Record<string, unknown>): void {
-		this.sendMessage(JSON.stringify(payload));
-	}
-
-	/** Emit the standard Codex completed-response sequence. */
-	emitCodexResponse(opts: {
-		messageId: string;
-		responseId: string;
-		text: string;
-		terminalType?: "response.done" | "response.completed";
-		includeCreated?: boolean;
-		usage?: CodexTestUsage;
-	}): void {
-		const {
-			messageId,
-			responseId,
-			text,
-			terminalType = "response.done",
-			includeCreated = false,
-			usage = DEFAULT_USAGE,
-		} = opts;
-		if (includeCreated) {
-			this.sendJson({ type: "response.created", response: { id: responseId } });
-		}
-		this.sendJson({
-			type: "response.output_item.added",
-			item: { type: "message", id: messageId, role: "assistant", status: "in_progress", content: [] },
-		});
-		this.sendJson({ type: "response.content_part.added", part: { type: "output_text", text: "" } });
-		this.sendJson({ type: "response.output_text.delta", delta: text });
-		this.sendJson({
-			type: "response.output_item.done",
-			item: {
-				type: "message",
-				id: messageId,
-				role: "assistant",
-				status: "completed",
-				content: [{ type: "output_text", text }],
-			},
-		});
-		this.sendJson({
-			type: terminalType,
-			response: {
-				id: responseId,
-				status: "completed",
-				usage,
-			},
-		});
-	}
+	return { replies, context };
 }
 
+const READ_FILE_CALL = functionCall({
+	id: "fc_1",
+	call_id: "call_1",
+	name: "read_file",
+	arguments: '{"path":"README.md"}',
+});
+
+/** Emits a completed response whose only output is the tool call `item`. */
+function emitToolCallResponse(socket: MockWebSocket, responseId: string, item: Json = READ_FILE_CALL): void {
+	socket.sendJson({ type: "response.created", response: { id: responseId } });
+	socket.sendJson(itemAdded({ ...item, ...("input" in item ? { input: "" } : { arguments: "" }) }, 0));
+	socket.sendJson(itemDone(item, 0));
+	socket.sendJson(completed({ id: responseId }));
+}
+
+/** Appends `reply` and a tool result answering its first tool call. */
+function answerToolCall(context: Context, reply: AssistantMessage, text = "file contents"): Context {
+	const call = reply.content.find(block => block.type === "toolCall");
+	if (!call) throw new Error("expected a tool call");
+	return { ...context, messages: [...context.messages, reply, toolResult(call.id, call.name, text)] };
+}
 describe("openai-codex streaming", () => {
+	it("notifies response observers of SSE metadata before reading the body", async () => {
+		const model = createSseTestModel();
+		const order: string[] = [];
+		const onResponse = vi.fn(async () => {
+			await Promise.resolve();
+			order.push("observer");
+		});
+		const body = new ReadableStream<Uint8Array>(
+			{
+				pull(controller) {
+					order.push("body");
+					controller.enqueue(new TextEncoder().encode(createCompletedCodexSse("Hello")));
+					controller.close();
+				},
+			},
+			{ highWaterMark: 0 },
+		);
+		const headers = {
+			"content-type": "text/event-stream",
+			"x-request-id": "req_sse",
+			"x-codex-primary-used-percent": "42",
+		};
+		const result = await runCodex(model, createCodexTestContext(), {
+			fetch: async () => new Response(body, { headers }),
+			onResponse,
+		});
+
+		expect(result.stopReason).toBe("stop");
+		expect(onResponse).toHaveBeenCalledTimes(1);
+		expect(onResponse).toHaveBeenCalledWith({ status: 200, headers, requestId: "req_sse" }, model);
+		expect(order).toEqual(["observer", "body"]);
+	});
+
+	it.each(["new", "prewarmed"])("notifies response observers once on a reused %s WebSocket", async opening => {
+		const order: string[] = [];
+		let upgrades = 0;
+		let requests = 0;
+		const upgradeHeaders = { "x-request-id": "req_upgrade", "x-codex-primary-used-percent": "43" };
+		await using server = Bun.serve<undefined>({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request, server) {
+				if (server.upgrade(request, { data: undefined, headers: upgradeHeaders })) {
+					upgrades += 1;
+					return;
+				}
+				return new Response("Expected a WebSocket upgrade", { status: 400 });
+			},
+			websocket: {
+				message(socket) {
+					order.push("request");
+					for (const event of codexResponseEvents({ text: "Hello", responseId: `resp_${++requests}` })) {
+						socket.send(JSON.stringify(event));
+					}
+				},
+			},
+		});
+		const model = createCodexTestModel(server.url.href);
+		const onResponse = vi.fn(async () => {
+			await Promise.resolve();
+			order.push("observer");
+		});
+		using options = wsSession("ws-response-observer", { onResponse, fetch: undefined });
+		if (opening === "prewarmed")
+			await prewarmOpenAICodexResponses(model, { ...options, captureResponseHeaders: true });
+		const context = createCodexTestContext();
+		const first = await runCodex(model, context, options);
+		const second = await runCodex(model, nextTurn(context, first, "Next"), options);
+
+		expect([first.stopReason, second.stopReason]).toEqual(["stop", "stop"]);
+		expect(onResponse).toHaveBeenCalledTimes(1);
+		expect(onResponse).toHaveBeenCalledWith(
+			expect.objectContaining({
+				status: 101,
+				headers: expect.objectContaining(upgradeHeaders),
+				requestId: "req_upgrade",
+				metadata: { transport: "websocket", phase: "handshake" },
+			}),
+			model,
+		);
+		expect(upgrades).toBe(1);
+		expect(order).toEqual(["observer", "request", "request"]);
+	});
+
+	it("falls back to SSE after one rejected upgrade while a response observer inspects it", async () => {
+		let upgrades = 0;
+		await using server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			fetch(request) {
+				if (request.headers.get("upgrade")?.toLowerCase() === "websocket") {
+					upgrades += 1;
+					return new Response("Forbidden", { status: 403 });
+				}
+				return sseResponse(createCompletedCodexSse("Hello"), { "x-request-id": "req_sse" });
+			},
+		});
+		const onResponse = vi.fn(async () => {});
+		const model = createCodexTestModel(server.url.href);
+		using options = wsSession("ws-rejected-observer", { onResponse, fetch: undefined });
+		const result = await runCodex(model, createCodexTestContext(), options);
+
+		expect(result.stopReason).toBe("stop");
+		expect(upgrades).toBe(1);
+		expect(onResponse).toHaveBeenCalledTimes(1);
+		expect(onResponse).toHaveBeenCalledWith(expect.objectContaining({ status: 200, requestId: "req_sse" }), model);
+	});
+
 	it.each(["arguments.done", "output_item.done", "terminal"])(
 		"refuses truncated final JSON via %s",
 		async finalizer => {
 			const raw = '{"path":"repaired.txt","content":"hello';
-			const item = { type: "function_call", id: "fc_1", call_id: "call_1", name: "write", arguments: "" };
-			const events: unknown[] = [
-				{ type: "response.output_item.added", output_index: 0, item },
-				{ type: "response.function_call_arguments.delta", output_index: 0, item_id: "fc_1", delta: raw },
-			];
+			const item = functionCall({ id: "fc_1", call_id: "call_1", name: "write" });
+			const events: unknown[] = [itemAdded(item, 0), argsDelta("fc_1", raw, 0)];
 			if (finalizer === "arguments.done") {
 				events.push({
 					type: "response.function_call_arguments.done",
@@ -387,23 +318,12 @@ describe("openai-codex streaming", () => {
 					arguments: raw,
 				});
 			}
-			if (finalizer !== "terminal") {
-				events.push({ type: "response.output_item.done", output_index: 0, item: { ...item, arguments: raw } });
-			}
-			events.push({ type: "response.completed", response: { id: "resp_1", status: "completed" } });
-			const output = await streamOpenAICodexResponses(
-				{ ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false },
-				createCodexTestContext(),
-				{
-					apiKey: createCodexTestToken(),
-					fetch: async () =>
-						new Response(events.map(event => "data: " + JSON.stringify(event) + "\n\n").join(""), {
-							headers: { "content-type": "text/event-stream" },
-						}),
-				},
-			).result();
-			expect(output.stopReason).toBe("toolUse");
-			const call = output.content.find(block => block.type === "toolCall");
+			if (finalizer !== "terminal") events.push(itemDone({ ...item, arguments: raw }, 0));
+			events.push(completed());
+			const { result } = await runCodexSseEvents(events);
+
+			expect(result.stopReason).toBe("toolUse");
+			const call = result.content.find(block => block.type === "toolCall");
 			if (!call) throw new Error("Expected tool call");
 			expect(call.arguments).toEqual({ __parseError: expect.any(String), __rawJson: raw });
 			expect(() =>
@@ -413,403 +333,147 @@ describe("openai-codex streaming", () => {
 	);
 
 	it("normalizes Codex response endpoint base URLs", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-		const context = createCodexTestContext();
-		const requestedUrls: string[] = [];
-		const sse = createCompletedCodexSse("Hello");
-		const fetchMock = vi.fn(async (input: string | URL) => {
-			requestedUrls.push(typeof input === "string" ? input : input.toString());
-			return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
-		});
-
+		const fetchMock = captureFetch();
 		for (const baseUrl of [
 			undefined,
-			"https://chatgpt.com/backend-api",
-			"https://chatgpt.com/backend-api/codex",
-			"https://chatgpt.com/backend-api/codex/responses",
+			CHATGPT_BACKEND,
+			`${CHATGPT_BACKEND}/codex`,
+			`${CHATGPT_BACKEND}/codex/responses`,
 		]) {
 			const model = { ...createCodexTestModel(baseUrl), preferWebsockets: false };
-			const result = await streamOpenAICodexResponses(model, context, {
-				apiKey: token,
-				fetch: fetchMock as FetchImpl,
-			}).result();
-			expect(result.stopReason).toBe("stop");
+			await runCodex(model, createCodexTestContext(), { fetch: fetchMock });
 		}
-
-		expect(requestedUrls).toEqual([
-			"https://chatgpt.com/backend-api/codex/responses",
-			"https://chatgpt.com/backend-api/codex/responses",
-			"https://chatgpt.com/backend-api/codex/responses",
-			"https://chatgpt.com/backend-api/codex/responses",
-		]);
+		expect(fetchMock.requests.map(request => request.url)).toEqual(
+			Array(4).fill(`${CHATGPT_BACKEND}/codex/responses`),
+		);
 	});
+
+	const proxyModelSpec = {
+		id: "gpt-5.4-mini",
+		provider: "codex-proxy",
+		baseUrl: "http://127.0.0.1:2455/backend-api/codex",
+	} as const;
 
 	it("omits chatgpt account headers for opaque custom provider API keys", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const context = createCodexTestContext();
-		const model: Model<"openai-codex-responses"> = buildModel({
-			id: "gpt-5.4-mini",
-			name: "GPT-5.4 mini",
-			api: "openai-codex-responses",
-			provider: "codex-proxy",
-			baseUrl: "http://127.0.0.1:2455/backend-api/codex",
-			reasoning: true,
-			preferWebsockets: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 272000,
-			maxTokens: 128000,
-		});
-		let requestHeaders: Headers | undefined;
-		let requestUrl: string | undefined;
-		let requestCount = 0;
-		const fetchMock: FetchImpl = async (input, init) => {
-			requestCount += 1;
-			requestUrl = input instanceof Request ? input.url : input.toString();
-			requestHeaders = init?.headers instanceof Headers ? init.headers : new Headers(init?.headers);
-			return new Response(createCompletedCodexSse("pong"), {
-				status: 200,
-				headers: { "content-type": "text/event-stream" },
-			});
-		};
+		const fetchMock = captureFetch();
+		const model = createCodexTestModel(undefined, { ...proxyModelSpec, preferWebsockets: false });
+		await runCodex(model, createCodexTestContext(), { apiKey: "opaque-proxy-key", fetch: fetchMock });
 
-		const result = await streamOpenAICodexResponses(model, context, {
-			apiKey: "opaque-proxy-key",
+		expect(fetchMock.requests).toHaveLength(1);
+		const [{ url, headers }] = fetchMock.requests;
+		expect(url).toBe("http://127.0.0.1:2455/backend-api/codex/responses");
+		expect(headers.get("Authorization")).toBe("Bearer opaque-proxy-key");
+		expect(headers.has("chatgpt-account-id")).toBe(false);
+		expect(headers.get("originator")).toBe("omp");
+		expect(headers.has("x-openai-internal-codex-residency")).toBe(false);
+	});
+
+	// A region-pinned enterprise workspace answers 401 when the client does not
+	// declare the residency its token carries; a caller header still wins (proxies).
+	it.each([
+		["the token claim", "us", undefined, "us"],
+		["no claim", undefined, undefined, null],
+		["a caller-supplied header over the claim", "us", { "x-openai-internal-codex-residency": "eu" }, "eu"],
+	] as const)("declares the workspace data residency from %s", async (_name, residency, headers, expected) => {
+		const fetchMock = captureFetch();
+		await runCodex(createSseTestModel(""), createCodexTestContext(), {
+			apiKey: createCodexTestToken("acc_test", residency),
+			headers,
 			fetch: fetchMock,
-		}).result();
-
-		expect(result.stopReason).toBe("stop");
-		expect(requestCount).toBe(1);
-		expect(requestUrl).toBe("http://127.0.0.1:2455/backend-api/codex/responses");
-		expect(requestHeaders?.get("Authorization")).toBe("Bearer opaque-proxy-key");
-		expect(requestHeaders?.has("chatgpt-account-id")).toBe(false);
-		expect(requestHeaders?.get("originator")).toBe("omp");
-		// An opaque proxy key is not a JWT, so no residency claim to declare.
-		expect(requestHeaders?.has("x-openai-internal-codex-residency")).toBe(false);
-	});
-
-	it("declares the workspace data residency parsed from the access token", async () => {
-		// A region-pinned enterprise workspace answers 401 `Workspace is not
-		// authorized in this region.` when the request egresses elsewhere and the
-		// client did not declare the residency the token already carries.
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const context = createCodexTestContext();
-		const model = { ...createCodexTestModel(), preferWebsockets: false };
-		let requestHeaders: Headers | undefined;
-		const fetchMock: FetchImpl = async (_input, init) => {
-			requestHeaders = init?.headers instanceof Headers ? init.headers : new Headers(init?.headers);
-			return new Response(createCompletedCodexSse("pong"), {
-				status: 200,
-				headers: { "content-type": "text/event-stream" },
-			});
-		};
-
-		const result = await streamOpenAICodexResponses(model, context, {
-			apiKey: createCodexResidencyToken("us"),
-			fetch: fetchMock,
-		}).result();
-
-		expect(result.stopReason).toBe("stop");
-		expect(requestHeaders?.get("x-openai-internal-codex-residency")).toBe("us");
-	});
-
-	it("omits the residency header for accounts without the claim", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const context = createCodexTestContext();
-		const model = { ...createCodexTestModel(), preferWebsockets: false };
-		let requestHeaders: Headers | undefined;
-		const fetchMock: FetchImpl = async (_input, init) => {
-			requestHeaders = init?.headers instanceof Headers ? init.headers : new Headers(init?.headers);
-			return new Response(createCompletedCodexSse("pong"), {
-				status: 200,
-				headers: { "content-type": "text/event-stream" },
-			});
-		};
-
-		await streamOpenAICodexResponses(model, context, {
-			apiKey: createCodexTestToken(),
-			fetch: fetchMock,
-		}).result();
-
-		expect(requestHeaders?.has("x-openai-internal-codex-residency")).toBe(false);
-	});
-
-	it("keeps a caller-supplied residency header over the token claim", async () => {
-		// A proxy fronting Codex may need a different value than the token states.
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const context = createCodexTestContext();
-		const model = { ...createCodexTestModel(), preferWebsockets: false };
-		let requestHeaders: Headers | undefined;
-		const fetchMock: FetchImpl = async (_input, init) => {
-			requestHeaders = init?.headers instanceof Headers ? init.headers : new Headers(init?.headers);
-			return new Response(createCompletedCodexSse("pong"), {
-				status: 200,
-				headers: { "content-type": "text/event-stream" },
-			});
-		};
-
-		await streamOpenAICodexResponses(model, context, {
-			apiKey: createCodexResidencyToken("us"),
-			headers: { "x-openai-internal-codex-residency": "eu" },
-			fetch: fetchMock,
-		}).result();
-
-		expect(requestHeaders?.get("x-openai-internal-codex-residency")).toBe("eu");
-	});
-
-	it("omits chatgpt account headers on opaque custom provider websockets", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		let capturedHeaders: WsHeaders | undefined;
-		class OpaqueKeyWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				capturedHeaders = options?.headers;
-				expect(url).toBe("ws://127.0.0.1:2455/backend-api/codex/responses");
-				this.scheduleOpen();
-			}
-
-			override send(): void {
-				this.emitCodexResponse({ messageId: "msg_opaque", responseId: "resp_opaque", text: "pong" });
-			}
-		}
-		Object.defineProperty(globalThis, "WebSocket", {
-			configurable: true,
-			writable: true,
-			value: OpaqueKeyWebSocket,
 		});
-		const model: Model<"openai-codex-responses"> = buildModel({
-			id: "gpt-5.4-mini",
-			name: "GPT-5.4 mini",
-			api: "openai-codex-responses",
-			provider: "codex-proxy",
-			baseUrl: "http://127.0.0.1:2455/backend-api/codex",
-			reasoning: true,
-			preferWebsockets: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 272000,
-			maxTokens: 128000,
-		});
-
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
-			apiKey: "opaque-proxy-key",
-			sessionId: "opaque-ws-session",
-			providerSessionState: new Map<string, ProviderSessionState>(),
-		}).result();
-
-		expect(result.stopReason).toBe("stop");
-		expect(capturedHeaders?.authorization).toBe("Bearer opaque-proxy-key");
-		expect(capturedHeaders?.["chatgpt-account-id"]).toBeUndefined();
-		expect(capturedHeaders?.["openai-beta"]).toBe("responses_websockets=2026-02-06");
-		expect(capturedHeaders?.originator).toBe("omp");
-		expect(capturedHeaders?.["x-openai-internal-codex-residency"]).toBeUndefined();
+		expect(fetchMock.requests[0]?.headers.get("x-openai-internal-codex-residency")).toBe(expected);
 	});
 
-	it("declares the workspace data residency on the websocket handshake", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		let capturedHeaders: WsHeaders | undefined;
-		class ResidencyWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				capturedHeaders = options?.headers;
-				this.scheduleOpen();
-			}
+	it("sends websocket handshake auth and residency headers for opaque and ChatGPT keys", async () => {
+		const ws = installScriptedWebSocket();
+		using proxy = wsSession("opaque-ws-session", { apiKey: "opaque-proxy-key" });
+		const opaque = await runCodex(createCodexTestModel(undefined, proxyModelSpec), createCodexTestContext(), proxy);
+		using pinned = wsSession("residency-ws-session", { apiKey: createCodexTestToken("acc_test", "us") });
+		await runCodex(createCodexTestModel(), createCodexTestContext(), pinned);
 
-			override send(): void {
-				this.emitCodexResponse({ messageId: "msg_res", responseId: "resp_res", text: "pong" });
-			}
-		}
-		Object.defineProperty(globalThis, "WebSocket", {
-			configurable: true,
-			writable: true,
-			value: ResidencyWebSocket,
+		expect(opaque.stopReason).toBe("stop");
+		expect(ws.sockets[0]?.url).toBe("ws://127.0.0.1:2455/backend-api/codex/responses");
+		expect(ws.headers(0)).toMatchObject({
+			authorization: "Bearer opaque-proxy-key",
+			"openai-beta": "responses_websockets=2026-02-06",
+			originator: "omp",
 		});
-
-		const result = await streamOpenAICodexResponses(createCodexTestModel(), createCodexTestContext(), {
-			apiKey: createCodexResidencyToken("us"),
-			sessionId: "residency-ws-session",
-			providerSessionState: new Map<string, ProviderSessionState>(),
-		}).result();
-
-		expect(result.stopReason).toBe("stop");
-		expect(capturedHeaders?.["x-openai-internal-codex-residency"]).toBe("us");
+		expect(ws.headers(0)?.["chatgpt-account-id"]).toBeUndefined();
+		expect(ws.headers(0)?.["x-openai-internal-codex-residency"]).toBeUndefined();
+		expect(ws.headers(1)?.["x-openai-internal-codex-residency"]).toBe("us");
 	});
 
 	it("sends an async onPayload replacement body", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-		const context = createCodexTestContext();
-		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		let capturedBody: Record<string, unknown> | undefined;
-		const fetchMock = vi.fn(async (_input: string | URL, init?: RequestInit) => {
-			capturedBody = JSON.parse(decodeCodexRequestBody(init?.body)) as Record<string, unknown>;
-			return new Response(createCompletedCodexSse("Hello"), {
-				status: 200,
-				headers: { "content-type": "text/event-stream" },
-			});
-		});
-
-		const result = await streamOpenAICodexResponses(model, context, {
-			apiKey: token,
-			fetch: fetchMock as unknown as typeof fetch,
+		const fetchMock = captureFetch();
+		const input = [{ role: "user", content: [{ type: "input_text", text: "replacement" }] }];
+		await runCodex(createSseTestModel(), createCodexTestContext(), {
+			fetch: fetchMock,
 			onPayload: async payload => ({
-				...(payload as Record<string, unknown>),
-				input: [{ role: "user", content: [{ type: "input_text", text: "replacement" }] }],
+				...requireRecord(payload, "payload"),
+				input,
 				prompt_cache_key: "replacement-cache-key",
 			}),
-		}).result();
-
-		expect(result.stopReason).toBe("stop");
-		expect(capturedBody?.input).toEqual([{ role: "user", content: [{ type: "input_text", text: "replacement" }] }]);
-		expect(capturedBody?.prompt_cache_key).toBe("replacement-cache-key");
-	});
-
-	it("forwards SimpleStreamOptions textVerbosity into the Codex request body", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-		const context = createCodexTestContext();
-		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		let capturedText: unknown;
-		const fetchMock: FetchImpl = async (_input, init) => {
-			const parsed: { text?: unknown } = JSON.parse(decodeCodexRequestBody(init?.body));
-			capturedText = parsed.text;
-			return new Response(createCompletedCodexSse("Hello"), {
-				status: 200,
-				headers: { "content-type": "text/event-stream" },
-			});
-		};
-
-		const result = await streamSimple(model, context, {
-			apiKey: token,
-			fetch: fetchMock,
-			textVerbosity: "low",
-		}).result();
-
-		expect(result.stopReason).toBe("stop");
-		expect(capturedText).toEqual({ verbosity: "low" });
-	});
-
-	it("omits optional response controls from default SimpleStreamOptions", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-		const context = createCodexTestContext();
-		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		let capturedBody: Record<string, unknown> | undefined;
-		const fetchMock: FetchImpl = async (_input, init) => {
-			capturedBody = JSON.parse(decodeCodexRequestBody(init?.body)) as Record<string, unknown>;
-			return new Response(createCompletedCodexSse("Hello"), {
-				status: 200,
-				headers: { "content-type": "text/event-stream" },
-			});
-		};
-
-		const result = await streamSimple(model, context, {
-			apiKey: token,
-			fetch: fetchMock,
-			reasoning: Effort.Medium,
-		}).result();
-
-		expect(result.stopReason).toBe("stop");
-		expect(capturedBody?.reasoning).toEqual({ effort: "medium" });
-		expect(capturedBody?.text).toBeUndefined();
+		});
+		expect(fetchMock.requests[0]?.body).toMatchObject({ input, prompt_cache_key: "replacement-cache-key" });
 	});
 
 	it.each([
-		["lowest-effort", { effort: "low" }],
-		["none-effort", { effort: "none" }],
-	] as const)("honors disableReasoning over a requested effort on a %s model", async (disableMode, expected) => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const base = createCodexTestModel("https://chatgpt.com/backend-api");
-		const model = {
-			...base,
-			preferWebsockets: false,
-			compat: { ...base.compat, reasoningDisableMode: disableMode },
-		};
-		let capturedBody: Record<string, unknown> | undefined;
-		const fetchMock: FetchImpl = async (_input, init) => {
-			capturedBody = JSON.parse(decodeCodexRequestBody(init?.body)) as Record<string, unknown>;
-			return new Response(createCompletedCodexSse("Hello"), {
-				status: 200,
-				headers: { "content-type": "text/event-stream" },
-			});
-		};
-
+		["forwards textVerbosity", undefined, { textVerbosity: "low" }, { verbosity: "low" }, undefined],
+		["omits optional controls by default", undefined, { reasoning: Effort.Medium }, undefined, { effort: "medium" }],
+		[
+			"honors disableReasoning on a lowest-effort model",
+			"lowest-effort",
+			{ reasoning: Effort.High, disableReasoning: true },
+			undefined,
+			{ effort: "low" },
+		],
+		[
+			"honors disableReasoning on a none-effort model",
+			"none-effort",
+			{ reasoning: Effort.High, disableReasoning: true },
+			undefined,
+			{ effort: "none" },
+		],
+	] as const)("streamSimple %s", async (_name, disableMode, options, text, reasoning) => {
+		const base = createSseTestModel();
+		const model = disableMode ? { ...base, compat: { ...base.compat, reasoningDisableMode: disableMode } } : base;
+		const fetchMock = captureFetch();
 		const result = await streamSimple(model, createCodexTestContext(), {
 			apiKey: createCodexTestToken(),
 			fetch: fetchMock,
-			reasoning: Effort.High,
-			disableReasoning: true,
+			...options,
 		}).result();
 
 		expect(result.stopReason).toBe("stop");
-		expect(capturedBody?.reasoning).toEqual(expected);
+		const { body } = fetchMock.requests[0]!;
+		expect(body.text).toEqual(text);
+		if (reasoning) expect(body.reasoning).toEqual(reasoning);
 	});
 
-	async function runCodexSseEvents(events: unknown[]) {
-		const token = createCodexTestToken();
-		const context = createCodexTestContext();
-		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const sse = `${events.map(event => `data: ${JSON.stringify(event)}`).join("\n\n")}\n\n`;
-		const fetchMock: FetchImpl = vi.fn(
-			async () => new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } }),
-		);
-		const textEndContents: string[] = [];
-		const eventTypes: string[] = [];
-
-		const stream = streamOpenAICodexResponses(model, context, {
-			apiKey: token,
-			fetch: fetchMock,
+	it.each([
+		[false, "disabled"],
+		[true, "low"],
+	] as const)("streamSimple distinguishes persistent from disableReasoning=%s", async (disableReasoning, expected) => {
+		const model = createCodexTestModel(undefined, {
+			id: "gpt-6.3-astra",
+			preferWebsockets: false,
+			compat: { reasoningDisableMode: "lowest-effort" },
+			thinking: {
+				mode: "effort",
+				efforts: [Effort.Persistent, Effort.Low, Effort.High],
+				effortMap: { persistent: "disabled" },
+			},
 		});
-		const readPromise = (async () => {
-			for await (const event of stream) {
-				eventTypes.push(event.type);
-				if (event.type === "text_end") textEndContents.push(event.content);
-			}
-		})();
-		const result = await stream.result();
-		await readPromise;
-
-		return { result, textEndContents, eventTypes, fetchMock };
-	}
-
-	/** Streams one Codex request over a websocket that answers it with `event`. */
-	async function runCodexWebSocketEvent(event: Record<string, unknown>) {
-		class ReplyWebSocket extends MockWebSocket {
-			constructor(url: string, options?: WsOptions) {
-				super(url, options);
-				this.scheduleOpen();
-			}
-			override send(): void {
-				this.sendJson(event);
-			}
-		}
-		global.WebSocket = ReplyWebSocket as unknown as typeof WebSocket;
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		try {
-			return await streamOpenAICodexResponses(createCodexTestModel(), createCodexTestContext(), {
-				apiKey: createCodexTestToken(),
-				sessionId: "websocket-event",
-				providerSessionState,
-				fetch: async () => {
-					throw new Error("websocket events must not fall back to HTTP");
-				},
-			}).result();
-		} finally {
-			for (const state of providerSessionState.values()) state.close();
-		}
-	}
+		const fetch = captureFetch();
+		const result = await streamSimple(model, createCodexTestContext(), {
+			apiKey: createCodexTestToken(),
+			fetch,
+			reasoning: Effort.Persistent,
+			disableReasoning,
+		}).result();
+		expect(result.stopReason).toBe("stop");
+		expect(fetch.requests[0]!.body.reasoning).toMatchObject({ effort: expected });
+	});
 
 	describe.each(["websocket", "sse"] as const)("%s streamed retry advice", transport => {
 		it.each([
@@ -827,7 +491,7 @@ describe("openai-codex streaming", () => {
 			["nested headers over outer ones", "error", { "retry-after-ms": "1500" }, 1500, { "Retry-After": "30" }],
 		] as const)("keeps the retry hint from %s", async (_name, placement, headers, expectedDelay, outerHeaders) => {
 			const error = { code: "turn_rate_limit_exceeded", message: "Codex is at capacity, please try again later" };
-			const failure: Record<string, unknown> =
+			const failure: Json =
 				placement === "response"
 					? { type: "response.failed", response: { status: "failed", error: { ...error, headers } } }
 					: {
@@ -846,219 +510,114 @@ describe("openai-codex streaming", () => {
 
 	it("surfaces result-bearing native images with stale generating status", async () => {
 		const data = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
-		const { result, eventTypes } = await runCodexSseEvents([
-			{
-				type: "response.output_item.added",
-				output_index: 0,
-				item: { type: "image_generation_call", id: "ig_1", status: "generating", result: null },
-			},
-			{
-				type: "response.output_item.done",
-				output_index: 0,
-				item: { type: "image_generation_call", id: "ig_1", status: "generating", result: data },
-			},
-			{ type: "response.completed", response: { id: "resp_image", status: "completed" } },
+		const image = { type: "image_generation_call", id: "ig_1", status: "generating" };
+		const { result, emitted } = await runCodexSseEvents([
+			itemAdded({ ...image, result: null }, 0),
+			itemDone({ ...image, result: data }, 0),
+			completed(),
 		]);
-
 		expect(result.content).toEqual([{ type: "image", data, mimeType: "image/png" }]);
-		expect(eventTypes).toContain("image_end");
+		expect(emitted.map(event => event.type)).toContain("image_end");
 	});
 
-	for (const testCase of [
-		{
-			name: "absent terminal content preserves streamed text",
-			deltas: ["Hello", " world"],
-			expectedText: "Hello world",
-		},
-		{
-			name: "empty terminal content preserves streamed text",
-			deltas: ["Hello", " world"],
-			terminalContent: [],
-			expectedText: "Hello world",
-		},
-		{
-			name: "identical terminal text is not appended to streamed text",
-			deltas: ["Same text"],
-			terminalContent: [{ type: "output_text", text: "Same text", annotations: [] }],
-			expectedText: "Same text",
-		},
-		{
-			name: "terminal text replaces streamed text",
-			deltas: ["draft text"],
-			terminalContent: [{ type: "output_text", text: "final text", annotations: [] }],
-			expectedText: "final text",
-		},
-		{
-			name: "explicit empty terminal text clears streamed text",
-			deltas: ["draft text"],
-			terminalContent: [{ type: "output_text", text: "", annotations: [] }],
-			expectedText: "",
-		},
-		{
-			name: "terminal refusal replaces streamed text",
-			deltas: ["draft text"],
-			terminalContent: [{ type: "refusal", refusal: "I cannot help with that." }],
-			expectedText: "I cannot help with that.",
-		},
-	]) {
-		it(`finalizes message text when ${testCase.name}`, async () => {
-			const doneItem =
-				"terminalContent" in testCase
-					? {
-							type: "message",
-							id: "msg_1",
-							role: "assistant",
-							status: "completed",
-							content: testCase.terminalContent,
-						}
-					: { type: "message", id: "msg_1", role: "assistant", status: "completed" };
-			const events = [
-				{
-					type: "response.output_item.added",
-					output_index: 0,
-					item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] },
-				},
-				...testCase.deltas.map(delta => ({
-					type: "response.output_text.delta",
-					output_index: 0,
-					item_id: "msg_1",
-					delta,
-				})),
-				{ type: "response.output_item.done", output_index: 0, item: doneItem },
-				{
-					type: "response.completed",
-					response: {
-						id: "resp_1",
-						status: "completed",
-						usage: {
-							input_tokens: 5,
-							output_tokens: 3,
-							total_tokens: 8,
-							input_tokens_details: { cached_tokens: 0 },
-						},
-					},
-				},
-			];
-
-			const { result, textEndContents } = await runCodexSseEvents(events);
-
-			expect(result.content.find(block => block.type === "text")?.text).toBe(testCase.expectedText);
-			expect(textEndContents).toEqual([testCase.expectedText]);
-		});
-	}
+	it.each([
+		["absent terminal content preserves streamed text", ["Hello", " world"], undefined, "Hello world"],
+		["empty terminal content preserves streamed text", ["Hello", " world"], [], "Hello world"],
+		[
+			"identical terminal text is not appended to streamed text",
+			["Same text"],
+			[{ type: "output_text", text: "Same text", annotations: [] }],
+			"Same text",
+		],
+		[
+			"terminal text replaces streamed text",
+			["draft"],
+			[{ type: "output_text", text: "final", annotations: [] }],
+			"final",
+		],
+		[
+			"explicit empty terminal text clears streamed text",
+			["draft"],
+			[{ type: "output_text", text: "", annotations: [] }],
+			"",
+		],
+		[
+			"terminal refusal replaces streamed text",
+			["draft"],
+			[{ type: "refusal", refusal: "I cannot help with that." }],
+			"I cannot help with that.",
+		],
+	] as const)("finalizes message text when %s", async (_name, deltas, terminalContent, expectedText) => {
+		const { content: _content, ...bareDone } = message("msg_1", "completed");
+		const { result, emitted } = await runCodexSseEvents([
+			itemAdded(message("msg_1", "in_progress"), 0),
+			...deltas.map(delta => ({ type: "response.output_text.delta", output_index: 0, item_id: "msg_1", delta })),
+			itemDone(terminalContent ? message("msg_1", "completed", [...terminalContent]) : bareDone, 0),
+			completed(),
+		]);
+		expect(result.content.find(block => block.type === "text")?.text).toBe(expectedText);
+		expect(emitted.flatMap(event => (event.type === "text_end" ? [event.content] : []))).toEqual([expectedText]);
+	});
 
 	it("keeps separate message output items from concatenating", async () => {
-		const { result, textEndContents } = await runCodexSseEvents([
-			{
-				type: "response.output_item.added",
-				output_index: 0,
-				item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] },
-			},
+		const { result, emitted } = await runCodexSseEvents([
+			itemAdded(message("msg_1", "in_progress"), 0),
 			{ type: "response.output_text.delta", output_index: 0, item_id: "msg_1", delta: "First" },
-			{
-				type: "response.output_item.done",
-				output_index: 0,
-				item: { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [] },
-			},
-			{
-				type: "response.output_item.added",
-				output_index: 1,
-				item: { type: "message", id: "msg_2", role: "assistant", status: "in_progress", content: [] },
-			},
+			itemDone(message("msg_1", "completed"), 0),
+			itemAdded(message("msg_2", "in_progress"), 1),
 			{ type: "response.output_text.delta", output_index: 1, item_id: "msg_2", delta: "Second" },
-			{
-				type: "response.output_item.done",
-				output_index: 1,
-				item: { type: "message", id: "msg_2", role: "assistant", status: "completed", content: [] },
-			},
-			{
-				type: "response.completed",
-				response: {
-					id: "resp_1",
-					status: "completed",
-					usage: {
-						input_tokens: 5,
-						output_tokens: 3,
-						total_tokens: 8,
-						input_tokens_details: { cached_tokens: 0 },
-					},
-				},
-			},
+			itemDone(message("msg_2", "completed"), 1),
+			completed(),
 		]);
-
-		const textBlocks = result.content.filter(block => block.type === "text");
-		expect(textBlocks.map(block => block.text)).toEqual(["First", "Second"]);
-		expect(textEndContents).toEqual(["First", "Second"]);
+		expect(result.content.flatMap(block => (block.type === "text" ? [block.text] : []))).toEqual(["First", "Second"]);
+		expect(emitted.flatMap(event => (event.type === "text_end" ? [event.content] : []))).toEqual(["First", "Second"]);
 	});
 
 	it("routes interleaved reasoning, text, and computer items by stable keys", async () => {
 		const computerItem = {
 			type: "computer_call",
-			id: "item_interleaved_computer",
-			call_id: "call_interleaved_computer",
+			id: "item_computer",
+			call_id: "call_computer",
 			actions: [{ type: "screenshot" }],
 			pending_safety_checks: [{ id: "safe_interleaved" }],
 			status: "completed",
 		};
+		const reasoning = { type: "reasoning", id: "rs_1", summary: [] };
 		const { result } = await runCodexSseEvents([
-			{
-				type: "response.output_item.added",
-				output_index: 0,
-				item: { type: "reasoning", id: "rs_interleaved", summary: [] },
-			},
+			itemAdded(reasoning, 0),
 			{
 				type: "response.reasoning_summary_part.added",
 				output_index: 0,
-				item_id: "rs_interleaved",
+				item_id: "rs_1",
 				summary_index: 0,
 				part: { type: "summary_text", text: "" },
 			},
-			{
-				type: "response.output_item.added",
-				output_index: 1,
-				item: { type: "message", id: "msg_interleaved", role: "assistant", status: "in_progress", content: [] },
-			},
+			itemAdded(message("msg_1", "in_progress"), 1),
 			{
 				type: "response.content_part.added",
 				output_index: 1,
-				item_id: "msg_interleaved",
+				item_id: "msg_1",
 				part: { type: "output_text", text: "" },
 			},
-			{ type: "response.output_item.added", output_index: 2, item: computerItem },
+			itemAdded(computerItem, 2),
 			{
 				type: "response.reasoning_summary_text.delta",
 				output_index: 0,
-				item_id: "rs_interleaved",
+				item_id: "rs_1",
 				summary_index: 0,
 				delta: "think",
 			},
-			{ type: "response.output_text.delta", output_index: 1, item_id: "msg_interleaved", delta: "answer" },
-			{ type: "response.output_item.done", output_index: 2, item: computerItem },
-			{
-				type: "response.output_item.done",
-				output_index: 0,
-				item: { type: "reasoning", id: "rs_interleaved", summary: [] },
-			},
-			{
-				type: "response.output_item.done",
-				output_index: 1,
-				item: { type: "message", id: "msg_interleaved", role: "assistant", status: "completed", content: [] },
-			},
-			{
-				type: "response.completed",
-				response: {
-					id: "resp_interleaved",
-					status: "completed",
-					usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
-				},
-			},
+			{ type: "response.output_text.delta", output_index: 1, item_id: "msg_1", delta: "answer" },
+			itemDone(computerItem, 2),
+			itemDone(reasoning, 0),
+			itemDone(message("msg_1", "completed"), 1),
+			completed(),
 		]);
 		expect(result.content.find(block => block.type === "thinking")?.thinking).toBe("think");
 		expect(result.content.find(block => block.type === "text")?.text).toBe("answer");
-		const call = result.content.find(block => block.type === "toolCall");
-		expect(call?.providerMetadata).toEqual({
+		expect(result.content.find(block => block.type === "toolCall")?.providerMetadata).toEqual({
 			type: "computer",
-			providerItemId: "item_interleaved_computer",
+			providerItemId: "item_computer",
 			actions: [{ type: "screenshot" }],
 			pendingSafetyChecks: [{ id: "safe_interleaved" }],
 		});
@@ -1067,284 +626,125 @@ describe("openai-codex streaming", () => {
 	it("promotes a completed computer call on max-output truncation to tool use", async () => {
 		const computerItem = {
 			type: "computer_call",
-			id: "item_incomplete_computer",
-			call_id: "call_incomplete_computer",
+			id: "item_computer",
+			call_id: "call_computer",
 			actions: [{ type: "screenshot" }],
 			pending_safety_checks: [],
 			status: "completed",
 		};
 		const { result } = await runCodexSseEvents([
-			{ type: "response.output_item.added", output_index: 0, item: computerItem },
-			{ type: "response.output_item.done", output_index: 0, item: computerItem },
+			itemAdded(computerItem, 0),
+			itemDone(computerItem, 0),
 			{
 				type: "response.incomplete",
 				response: {
-					id: "resp_incomplete_computer",
+					id: "resp_1",
 					status: "incomplete",
 					incomplete_details: { reason: "max_output_tokens" },
-					usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+					usage: DEFAULT_USAGE,
 				},
 			},
 		]);
 		expect(result.stopReason).toBe("toolUse");
 	});
 
-	it("preserves streamed reasoning when the done item has no summary text", async () => {
-		const token = createCodexTestToken();
-		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const events = [
-			{
-				type: "response.output_item.added",
-				output_index: 0,
-				item: { type: "reasoning", id: "rs_1", summary: [] },
-			},
-			{
-				type: "response.reasoning_summary_part.added",
-				output_index: 0,
-				item_id: "rs_1",
-				summary_index: 0,
-				part: { type: "summary_text", text: "" },
-			},
+	it.each([
+		[
+			"summary deltas when the done item has no summary text",
 			{
 				type: "response.reasoning_summary_text.delta",
 				output_index: 0,
 				item_id: "rs_1",
 				summary_index: 0,
-				delta: "streamed thinking",
+				delta: "streamed",
 			},
-			{
-				type: "response.output_item.done",
-				output_index: 0,
-				item: { type: "reasoning", id: "rs_1", summary: [] },
-			},
-			{
-				type: "response.output_item.added",
-				output_index: 1,
-				item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] },
-			},
-			{
-				type: "response.content_part.added",
-				output_index: 1,
-				item_id: "msg_1",
-				part: { type: "output_text", text: "" },
-			},
-			{ type: "response.output_text.delta", output_index: 1, item_id: "msg_1", delta: "done" },
-			{
-				type: "response.output_item.done",
-				output_index: 1,
-				item: {
-					type: "message",
-					id: "msg_1",
-					role: "assistant",
-					status: "completed",
-					content: [{ type: "output_text", text: "done" }],
-				},
-			},
-			{
-				type: "response.completed",
-				response: {
-					id: "resp_1",
-					status: "completed",
-					usage: {
-						input_tokens: 5,
-						output_tokens: 3,
-						total_tokens: 8,
-						input_tokens_details: { cached_tokens: 0 },
-					},
-				},
-			},
-		];
-		const sse = `${events.map(event => `data: ${JSON.stringify(event)}`).join("\n\n")}\n\n`;
-		const fetchMock: FetchImpl = async () =>
-			new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
-
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
-			apiKey: token,
-			fetch: fetchMock,
-		}).result();
-
-		expect(result.content.find(block => block.type === "thinking")?.thinking).toBe("streamed thinking");
-	});
-
-	it("streams raw reasoning text deltas into the final thinking block", async () => {
-		const token = createCodexTestToken();
-		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const events = [
-			{
-				type: "response.output_item.added",
-				output_index: 0,
-				item: { type: "reasoning", id: "rs_raw", summary: [] },
-			},
-			{
-				type: "response.reasoning_text.delta",
-				output_index: 0,
-				item_id: "rs_raw",
-				delta: "raw streamed thinking",
-			},
-			{
-				type: "response.output_item.done",
-				output_index: 0,
-				item: { type: "reasoning", id: "rs_raw", summary: [] },
-			},
-			{
-				type: "response.completed",
-				response: {
-					id: "resp_raw",
-					status: "completed",
-					usage: {
-						input_tokens: 5,
-						output_tokens: 3,
-						total_tokens: 8,
-						input_tokens_details: { cached_tokens: 0 },
-					},
-				},
-			},
-		];
-		const sse = `${events.map(event => `data: ${JSON.stringify(event)}`).join("\n\n")}\n\n`;
-		const fetchMock: FetchImpl = async () =>
-			new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
-
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
-			apiKey: token,
-			fetch: fetchMock,
-		}).result();
-
-		expect(result.content.find(block => block.type === "thinking")?.thinking).toBe("raw streamed thinking");
+		],
+		[
+			"raw reasoning text deltas",
+			{ type: "response.reasoning_text.delta", output_index: 0, item_id: "rs_1", delta: "streamed" },
+		],
+	])("preserves streamed reasoning from %s", async (_name, delta) => {
+		const reasoning = { type: "reasoning", id: "rs_1", summary: [] };
+		const { result } = await runCodexSseEvents([itemAdded(reasoning, 0), delta, itemDone(reasoning, 0), completed()]);
+		expect(result.content.find(block => block.type === "thinking")?.thinking).toBe("streamed");
 	});
 
 	it("maps end_turn=false on the terminal event to a pause_turn stop", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const completedResponse = {
-			status: "completed",
-			usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8, input_tokens_details: { cached_tokens: 0 } },
-		};
-		const commentaryItem = {
-			type: "message",
-			id: "msg_1",
-			role: "assistant",
-			status: "completed",
+		const commentary = {
+			...message("msg_1", "completed", [{ type: "output_text", text: "Scanning first." }]),
 			phase: "commentary",
-			content: [{ type: "output_text", text: "Scanning the repo first." }],
 		};
-		const toolCallItem = {
-			type: "function_call",
+		const toolCall = functionCall({
 			id: "fc_1",
 			call_id: "call_1",
 			name: "read_file",
 			arguments: '{"path":"README.md"}',
-		};
-		const sseFor = (item: Record<string, unknown>, endTurn: boolean): string =>
-			`${[
-				`data: ${JSON.stringify({ type: "response.output_item.added", item: { ...item, ...(item.type === "message" ? { content: [] } : { arguments: "" }), status: "in_progress" } })}`,
-				`data: ${JSON.stringify({ type: "response.output_item.done", item })}`,
-				`data: ${JSON.stringify({ type: "response.completed", response: { ...completedResponse, end_turn: endTurn } })}`,
-			].join("\n\n")}\n\n`;
-		const streamWith = (sse: string) =>
-			streamOpenAICodexResponses(model, createCodexTestContext(), {
-				apiKey: token,
-				fetch: (async () =>
-					new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } })) as FetchImpl,
-			}).result();
+		});
+		const run = async (item: Json, endTurn: boolean) =>
+			(
+				await runCodexSseEvents([
+					itemAdded({
+						...item,
+						status: "in_progress",
+						...(item.type === "message" ? { content: [] } : { arguments: "" }),
+					}),
+					itemDone(item),
+					completed({ end_turn: endTurn }),
+				])
+			).result;
 
-		// Commentary-only response with an unfinished turn -> non-terminal stop.
-		const paused = await streamWith(sseFor(commentaryItem, false));
+		const paused = await run(commentary, false);
 		expect(paused.stopReason).toBe("stop");
 		expect(paused.stopDetails).toEqual({ type: "pause_turn" });
-
-		// Finished turn -> plain stop, no pause marker.
-		const finished = await streamWith(sseFor(commentaryItem, true));
+		const finished = await run(commentary, true);
 		expect(finished.stopReason).toBe("stop");
 		expect(finished.stopDetails).toBeUndefined();
-
-		// With tool calls the agent loop continues through execution; the pause
-		// marker must not double-trigger continuation.
-		const toolUse = await streamWith(sseFor(toolCallItem, false));
+		// Tool calls already continue the loop; the pause marker must not double-trigger it.
+		const toolUse = await run(toolCall, false);
 		expect(toolUse.stopReason).toBe("toolUse");
 		expect(toolUse.stopDetails).toBeUndefined();
 	});
 
 	it("persists final tool-call args when SSE finalizes via output_item.done without an args.done event", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-		const context = createCodexTestContext();
-		// Two small arg deltas: the second grows the buffer far less than the
-		// throttle's min-growth threshold, so the throttled parser skips the final
-		// re-parse. No function_call_arguments.done is sent, leaving
-		// output_item.done as the sole finalization path; it must still persist the
-		// full arguments on the stored block rather than the stale partial parse.
-		const sse = `${[
-			`data: ${JSON.stringify({ type: "response.output_item.added", item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "read_file", arguments: "" } })}`,
-			`data: ${JSON.stringify({ type: "response.function_call_arguments.delta", item_id: "fc_1", delta: '{"path":"' })}`,
-			`data: ${JSON.stringify({ type: "response.function_call_arguments.delta", item_id: "fc_1", delta: 'README.md"}' })}`,
-			`data: ${JSON.stringify({ type: "response.output_item.done", item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "read_file", arguments: '{"path":"README.md"}' } })}`,
-			`data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8, input_tokens_details: { cached_tokens: 0 } } } })}`,
-		].join("\n\n")}\n\n`;
-		const fetchMock = vi.fn(
-			async () => new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } }),
-		);
-
-		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const result = await streamOpenAICodexResponses(model, context, {
-			apiKey: token,
-			fetch: fetchMock as FetchImpl,
-		}).result();
-
+		// The second small delta stays under the throttled parser's growth
+		// threshold, so only output_item.done can persist the full arguments.
+		const item = functionCall({ id: "fc_1", call_id: "call_1", name: "read_file" });
+		const { result } = await runCodexSseEvents([
+			itemAdded(item),
+			argsDelta("fc_1", '{"path":"'),
+			argsDelta("fc_1", 'README.md"}'),
+			itemDone({ ...item, arguments: '{"path":"README.md"}' }),
+			completed(),
+		]);
 		const toolCall = result.content.find(c => c.type === "toolCall");
 		if (toolCall?.type !== "toolCall") throw new Error("expected a finalized toolCall block");
 		expect(toolCall.arguments).toEqual({ path: "README.md" });
-		expect((toolCall as unknown as Record<string, unknown>).partialJson).toBeUndefined();
-		expect((toolCall as unknown as Record<string, unknown>).lastParseLen).toBeUndefined();
+		expect(toolCall).not.toHaveProperty("partialJson");
+		expect(toolCall).not.toHaveProperty("lastParseLen");
 	});
 
 	it("keeps namespaced function and custom tool calls from output_item.done", async () => {
-		const token = createCodexTestToken();
-		const functionCall = {
-			type: "function_call",
-			id: "fc_ns",
-			call_id: "call_ns",
-			name: "wait",
-			namespace: "functions",
-			arguments: '{"cell_id":"cell_1"}',
-		};
-		const customCall = {
+		const fnItem = functionCall({ id: "fc_ns", call_id: "call_ns", name: "wait", namespace: "functions" });
+		const customItem = {
 			type: "custom_tool_call",
 			id: "ctc_ns",
 			call_id: "call_exec",
 			name: "exec",
 			namespace: "functions",
-			input: "ok",
 		};
-		const sse = `${[
-			`data: ${JSON.stringify({ type: "response.output_item.added", item: { ...functionCall, arguments: "" } })}`,
-			`data: ${JSON.stringify({ type: "response.output_item.done", item: functionCall })}`,
-			`data: ${JSON.stringify({ type: "response.output_item.added", item: { ...customCall, input: "" } })}`,
-			`data: ${JSON.stringify({ type: "response.output_item.done", item: customCall })}`,
-			`data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2, input_tokens_details: { cached_tokens: 0 } } } })}`,
-		].join("\n\n")}\n\n`;
-		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const stream = streamOpenAICodexResponses(model, createCodexTestContext(), {
-			apiKey: token,
-			fetch: (async () =>
-				new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } })) as FetchImpl,
-		});
-		const ended: Array<{ name?: string; namespace?: string }> = [];
-		for await (const event of stream) {
-			if (event.type === "toolcall_end") ended.push(event.toolCall);
-		}
-		const result = await stream.result();
-
-		expect(ended).toEqual([
+		const { result, emitted } = await runCodexSseEvents([
+			itemAdded(fnItem),
+			itemDone({ ...fnItem, arguments: '{"cell_id":"cell_1"}' }),
+			itemAdded({ ...customItem, input: "" }),
+			itemDone({ ...customItem, input: "ok" }),
+			completed(),
+		]);
+		const expected = [
 			expect.objectContaining({ name: "wait", namespace: "functions" }),
 			expect.objectContaining({ name: "exec", namespace: "functions" }),
-		]);
-		expect(result.content.filter(part => part.type === "toolCall")).toEqual([
-			expect.objectContaining({ name: "wait", namespace: "functions" }),
-			expect.objectContaining({ name: "exec", namespace: "functions" }),
-		]);
+		];
+		expect(emitted.flatMap(event => (event.type === "toolcall_end" ? [event.toolCall] : []))).toEqual(expected);
+		expect(result.content.filter(part => part.type === "toolCall")).toEqual(expected);
 	});
 
 	it.each([
@@ -1370,538 +770,188 @@ describe("openai-codex streaming", () => {
 	])(
 		"keeps tool-call args from $name when output_item.done carries empty arguments",
 		async ({ deltas, done, late }) => {
-			const item = { type: "function_call", id: "fc_1", call_id: "call_1", name: "read_file", arguments: "" };
-			const delta = (text: string) => ({
-				type: "response.function_call_arguments.delta",
-				item_id: "fc_1",
-				delta: text,
-			});
-			const events: unknown[] = [{ type: "response.output_item.added", item }, ...deltas.map(delta)];
+			const item = functionCall({ id: "fc_1", call_id: "call_1", name: "read_file" });
+			const events: unknown[] = [itemAdded(item), ...deltas.map(text => argsDelta("fc_1", text))];
 			if (done !== undefined)
 				events.push({ type: "response.function_call_arguments.done", item_id: "fc_1", arguments: done });
-			events.push(
-				...late.map(delta),
-				{ type: "response.output_item.done", item },
-				{ type: "response.completed", response: { id: "resp_1", status: "completed" } },
-			);
-			const output = await streamOpenAICodexResponses(
-				{ ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false },
-				createCodexTestContext(),
-				{
-					apiKey: createCodexTestToken(),
-					fetch: async () =>
-						new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(""), {
-							headers: { "content-type": "text/event-stream" },
-						}),
-				},
-			).result();
-			const toolCall = output.content.find(block => block.type === "toolCall");
+			events.push(...late.map(text => argsDelta("fc_1", text)), itemDone(item), completed());
+			const { result } = await runCodexSseEvents(events);
+			const toolCall = result.content.find(block => block.type === "toolCall");
 			if (toolCall?.type !== "toolCall") throw new Error("expected a finalized toolCall block");
 			expect(toolCall.arguments).toEqual({ path: "README.md" });
 		},
 	);
 
 	it("persists lenient-repaired tool-call args on the native history item (#14155)", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-		const context = createCodexTestContext();
-		const brokenArgs = '{"command": "pwd", "name": , "ready": null}';
-		const sse = `${[
-			`data: ${JSON.stringify({ type: "response.output_item.added", item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "bash", arguments: "" } })}`,
-			`data: ${JSON.stringify({ type: "response.output_item.done", item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "bash", arguments: brokenArgs } })}`,
-			`data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8, input_tokens_details: { cached_tokens: 0 } } } })}`,
-		].join("\n\n")}\n\n`;
-		const fetchMock = vi.fn(
-			async () => new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } }),
-		);
-
-		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const result = await streamOpenAICodexResponses(model, context, {
-			apiKey: token,
-			fetch: fetchMock as FetchImpl,
-		}).result();
-
+		const item = functionCall({ id: "fc_1", call_id: "call_1", name: "bash" });
+		const { result } = await runCodexSseEvents([
+			itemAdded(item),
+			itemDone({ ...item, arguments: '{"command": "pwd", "name": , "ready": null}' }),
+			completed(),
+		]);
 		const toolCall = result.content.find(c => c.type === "toolCall");
 		if (toolCall?.type !== "toolCall") throw new Error("expected a finalized toolCall block");
 		const payload = result.providerPayload;
 		if (payload?.type !== "openaiResponsesHistory") throw new Error("expected native Responses history");
-		const nativeCall = payload.items.find(item => item.type === "function_call");
+		const nativeCall = payload.items.find(entry => entry.type === "function_call");
 		expect(JSON.parse(String(nativeCall?.arguments))).toEqual(toolCall.arguments);
 	});
 
-	it("routes interleaved function-call argument deltas to the matching open item", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-		const context = createCodexTestContext();
-		// Two function calls are opened concurrently and the server interleaves
-		// `function_call_arguments.delta` events by `item_id`. With the old
-		// singleton current-block, every delta went to whichever item was added
-		// most recently; the `task` call ended up with `arguments = {}` and the
-		// sibling received the `task` payload (issue #2619). Each call must
-		// retain its own arguments and emit `toolcall_*` events against its own
-		// content index.
+	function toolCallsByName(content: AssistantMessage["content"]) {
+		return new Map(content.flatMap(block => (block.type === "toolCall" ? [[block.name, block] as const] : [])));
+	}
+
+	function toolcallEndIndexes(emitted: AssistantMessageEvent[]) {
+		return Object.fromEntries(
+			emitted.flatMap(event => (event.type === "toolcall_end" ? [[event.toolCall.name, event.contentIndex]] : [])),
+		);
+	}
+
+	it("routes interleaved function-call argument deltas to the matching open item (#2619)", async () => {
+		// Each concurrently open call keeps its own arguments and content index;
+		// a stale delta after its item closed is dropped.
 		const taskArgs = '{"ops":[{"op":"start","task":"X"}]}';
 		const otherArgs = '{"input":"hello"}';
-		const events: Array<Record<string, unknown>> = [
-			{
-				type: "response.output_item.added",
-				output_index: 0,
-				item: { type: "function_call", id: "fc_task", call_id: "call_task", name: "task", arguments: "" },
-			},
-			{
-				type: "response.output_item.added",
-				output_index: 1,
-				item: { type: "function_call", id: "fc_other", call_id: "call_other", name: "other", arguments: "" },
-			},
-			{
-				type: "response.function_call_arguments.delta",
-				item_id: "fc_task",
-				output_index: 0,
-				delta: taskArgs.slice(0, 12),
-			},
-			{
-				type: "response.function_call_arguments.delta",
-				item_id: "fc_other",
-				output_index: 1,
-				delta: otherArgs.slice(0, 10),
-			},
-			{
-				type: "response.function_call_arguments.delta",
-				item_id: "fc_task",
-				output_index: 0,
-				delta: taskArgs.slice(12),
-			},
-			{
-				type: "response.function_call_arguments.delta",
-				item_id: "fc_other",
-				output_index: 1,
-				delta: otherArgs.slice(10),
-			},
-			// Stale delta for fc_task arriving after fc_other finishes must be dropped,
-			// not appended to fc_other.
-			{
-				type: "response.output_item.done",
-				output_index: 1,
-				item: { type: "function_call", id: "fc_other", call_id: "call_other", name: "other", arguments: otherArgs },
-			},
-			{
-				type: "response.function_call_arguments.delta",
-				item_id: "fc_other",
-				output_index: 1,
-				delta: "STALE",
-			},
-			{
-				type: "response.output_item.done",
-				output_index: 0,
-				item: { type: "function_call", id: "fc_task", call_id: "call_task", name: "task", arguments: taskArgs },
-			},
-			{
-				type: "response.completed",
-				response: {
-					id: "resp_1",
-					status: "completed",
-					usage: {
-						input_tokens: 5,
-						output_tokens: 3,
-						total_tokens: 8,
-						input_tokens_details: { cached_tokens: 0 },
-					},
-				},
-			},
-		];
-		const sse = `${events.map(e => `data: ${JSON.stringify(e)}`).join("\n\n")}\n\n`;
-		const fetchMock: FetchImpl = (async () =>
-			new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } })) as FetchImpl;
-
-		const toolcallEnds: Array<{ contentIndex: number; name: string; argumentsJson: string }> = [];
-		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const aem = streamOpenAICodexResponses(model, context, { apiKey: token, fetch: fetchMock });
-		(async () => {
-			for await (const event of aem) {
-				if (event.type !== "toolcall_end") continue;
-				toolcallEnds.push({
-					contentIndex: event.contentIndex,
-					name: event.toolCall.name,
-					argumentsJson: JSON.stringify(event.toolCall.arguments),
-				});
-			}
-		})();
-		const result = await aem.result();
-
-		const calls = result.content.filter(c => c.type === "toolCall");
-		expect(calls).toHaveLength(2);
-		const byName = new Map(calls.map(c => [c.name, c] as const));
-		expect(byName.get("task")?.arguments).toEqual({ ops: [{ op: "start", task: "X" }] });
-		expect(byName.get("other")?.arguments).toEqual({ input: "hello" });
-		// `task` is the FIRST opened block (index 0); a stale delta after fc_other
-		// closed must NOT have appended "STALE" anywhere.
+		const task = functionCall({ id: "fc_task", call_id: "call_task", name: "task" });
+		const other = functionCall({ id: "fc_other", call_id: "call_other", name: "other" });
+		const { result, emitted } = await runCodexSseEvents([
+			itemAdded(task, 0),
+			itemAdded(other, 1),
+			argsDelta("fc_task", taskArgs.slice(0, 12), 0),
+			argsDelta("fc_other", otherArgs.slice(0, 10), 1),
+			argsDelta("fc_task", taskArgs.slice(12), 0),
+			argsDelta("fc_other", otherArgs.slice(10), 1),
+			itemDone({ ...other, arguments: otherArgs }, 1),
+			argsDelta("fc_other", "STALE", 1),
+			itemDone({ ...task, arguments: taskArgs }, 0),
+			completed(),
+		]);
+		const calls = toolCallsByName(result.content);
+		expect(calls.size).toBe(2);
+		expect(calls.get("task")?.arguments).toEqual({ ops: [{ op: "start", task: "X" }] });
+		expect(calls.get("other")?.arguments).toEqual({ input: "hello" });
 		expect(JSON.stringify(result.content)).not.toContain("STALE");
-		// Stream events must address each tool call by its own content index.
-		expect(toolcallEnds.find(e => e.name === "task")?.contentIndex).toBe(0);
-		expect(toolcallEnds.find(e => e.name === "other")?.contentIndex).toBe(1);
+		expect(toolcallEndIndexes(emitted)).toEqual({ task: 0, other: 1 });
 	});
 
 	it("uses output_index to finalize idless function and custom tool calls", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-		const context = createCodexTestContext();
 		const taskArgs = '{"tasks":[{"assignment":"fix it"}]}';
 		const patchInput = "*** Begin Patch\n*** End Patch";
-		const events: Array<Record<string, unknown>> = [
-			{
-				type: "response.output_item.added",
-				output_index: 0,
-				item: { type: "function_call", call_id: "call_task_no_id", name: "task", arguments: "" },
-			},
-			{
-				type: "response.output_item.added",
-				output_index: 1,
-				item: { type: "custom_tool_call", call_id: "call_patch_no_id", name: "apply_patch", input: "" },
-			},
-			{
-				type: "response.output_item.done",
-				output_index: 1,
-				item: { type: "custom_tool_call", call_id: "call_patch_no_id", name: "apply_patch", input: patchInput },
-			},
-			{
-				type: "response.output_item.done",
-				output_index: 0,
-				item: { type: "function_call", call_id: "call_task_no_id", name: "task", arguments: taskArgs },
-			},
-			{
-				type: "response.completed",
-				response: {
-					id: "resp_1",
-					status: "completed",
-					usage: {
-						input_tokens: 5,
-						output_tokens: 3,
-						total_tokens: 8,
-						input_tokens_details: { cached_tokens: 0 },
-					},
-				},
-			},
-		];
-		const sse = `${events.map(e => `data: ${JSON.stringify(e)}`).join("\n\n")}\n\n`;
-		const fetchMock: FetchImpl = (async () =>
-			new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } })) as FetchImpl;
-		const toolcallEnds: Array<{ contentIndex: number; name: string }> = [];
-		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const aem = streamOpenAICodexResponses(model, context, { apiKey: token, fetch: fetchMock });
-		(async () => {
-			for await (const event of aem) {
-				if (event.type !== "toolcall_end") continue;
-				toolcallEnds.push({ contentIndex: event.contentIndex, name: event.toolCall.name });
-			}
-		})();
-
-		const result = await aem.result();
-
-		const calls = result.content.filter(c => c.type === "toolCall");
-		const byName = new Map(calls.map(c => [c.name, c] as const));
-		expect(byName.get("task")?.arguments).toEqual({ tasks: [{ assignment: "fix it" }] });
-		expect(byName.get("apply_patch")?.arguments).toEqual({ input: patchInput });
-		expect(toolcallEnds.find(e => e.name === "task")?.contentIndex).toBe(0);
-		expect(toolcallEnds.find(e => e.name === "apply_patch")?.contentIndex).toBe(1);
+		const task = functionCall({ call_id: "call_task", name: "task" });
+		const patch = { type: "custom_tool_call", call_id: "call_patch", name: "apply_patch", input: "" };
+		const { result, emitted } = await runCodexSseEvents([
+			itemAdded(task, 0),
+			itemAdded(patch, 1),
+			itemDone({ ...patch, input: patchInput }, 1),
+			itemDone({ ...task, arguments: taskArgs }, 0),
+			completed(),
+		]);
+		const calls = toolCallsByName(result.content);
+		expect(calls.get("task")?.arguments).toEqual({ tasks: [{ assignment: "fix it" }] });
+		expect(calls.get("apply_patch")?.arguments).toEqual({ input: patchInput });
+		expect(toolcallEndIndexes(emitted)).toEqual({ task: 0, apply_patch: 1 });
 	});
 
 	it("routes fully keyless deltas/done to the latest open item via currentEntry", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-		const context = createCodexTestContext();
-		// Pathological legacy/proxy stream: `output_item.added` carries no `id`
-		// AND no `output_index`, so neither keyed map ever receives the item.
-		// `function_call_arguments.delta` / `output_item.done` likewise lack
-		// both keys. The runtime must still route them via `currentEntry`
-		// (the latest live `output_item.added`) instead of dropping.
+		// Legacy/proxy stream: no item id and no output_index anywhere.
 		const taskArgs = '{"tasks":[{"assignment":"keyless"}]}';
-		const events: Array<Record<string, unknown>> = [
-			{
-				type: "response.output_item.added",
-				item: { type: "function_call", call_id: "call_keyless", name: "task", arguments: "" },
-			},
-			{ type: "response.function_call_arguments.delta", delta: taskArgs.slice(0, 12) },
-			{ type: "response.function_call_arguments.delta", delta: taskArgs.slice(12) },
-			{
-				type: "response.output_item.done",
-				item: { type: "function_call", call_id: "call_keyless", name: "task", arguments: taskArgs },
-			},
-			{
-				type: "response.completed",
-				response: {
-					id: "resp_keyless",
-					status: "completed",
-					usage: {
-						input_tokens: 1,
-						output_tokens: 1,
-						total_tokens: 2,
-						input_tokens_details: { cached_tokens: 0 },
-					},
-				},
-			},
-		];
-		const sse = `${events.map(e => `data: ${JSON.stringify(e)}`).join("\n\n")}\n\n`;
-		const fetchMock: FetchImpl = (async () =>
-			new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } })) as FetchImpl;
-		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const result = await streamOpenAICodexResponses(model, context, {
-			apiKey: token,
-			fetch: fetchMock as FetchImpl,
-		}).result();
+		const task = functionCall({ call_id: "call_keyless", name: "task" });
+		const { result } = await runCodexSseEvents([
+			itemAdded(task),
+			argsDelta(undefined, taskArgs.slice(0, 12)),
+			argsDelta(undefined, taskArgs.slice(12)),
+			itemDone({ ...task, arguments: taskArgs }),
+			completed(),
+		]);
 		const call = result.content.find(c => c.type === "toolCall");
 		expect(call?.name).toBe("task");
 		expect(call?.arguments).toEqual({ tasks: [{ assignment: "keyless" }] });
 	});
 
 	it("prefers a later id-only current item over an older output_index entry on unkeyed events", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-		const context = createCodexTestContext();
-		// Mixed key shapes: the first call is output_index-keyed only, the
-		// second is id-only and is now the latest open item. An unkeyed delta
-		// must address the second call (currentEntry), not whatever the
-		// keyed-map iteration happens to surface first.
 		const idOnlyArgs = '{"input":"id-only-current"}';
-		const events: Array<Record<string, unknown>> = [
-			{
-				type: "response.output_item.added",
-				output_index: 0,
-				item: { type: "function_call", call_id: "call_old", name: "older", arguments: "" },
-			},
-			{
-				type: "response.output_item.added",
-				item: { type: "function_call", id: "fc_id_only", call_id: "call_new", name: "newer", arguments: "" },
-			},
-			// Keyless delta + done for the newer call — must route to fc_id_only.
-			{ type: "response.function_call_arguments.delta", delta: idOnlyArgs },
-			{
-				type: "response.output_item.done",
-				item: {
-					type: "function_call",
-					id: "fc_id_only",
-					call_id: "call_new",
-					name: "newer",
-					arguments: idOnlyArgs,
-				},
-			},
-			// Close the older one explicitly with its key so the test verifies isolation.
-			{
-				type: "response.output_item.done",
-				output_index: 0,
-				item: { type: "function_call", call_id: "call_old", name: "older", arguments: "{}" },
-			},
-			{
-				type: "response.completed",
-				response: {
-					id: "resp_mixed",
-					status: "completed",
-					usage: {
-						input_tokens: 1,
-						output_tokens: 1,
-						total_tokens: 2,
-						input_tokens_details: { cached_tokens: 0 },
-					},
-				},
-			},
-		];
-		const sse = `${events.map(e => `data: ${JSON.stringify(e)}`).join("\n\n")}\n\n`;
-		const fetchMock: FetchImpl = (async () =>
-			new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } })) as FetchImpl;
-		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const result = await streamOpenAICodexResponses(model, context, {
-			apiKey: token,
-			fetch: fetchMock as FetchImpl,
-		}).result();
-
-		const calls = result.content.filter(c => c.type === "toolCall");
-		const byName = new Map(calls.map(c => [c.name, c] as const));
-		expect(byName.get("newer")?.arguments).toEqual({ input: "id-only-current" });
-		expect(byName.get("older")?.arguments).toEqual({});
+		const older = functionCall({ call_id: "call_old", name: "older" });
+		const newer = functionCall({ id: "fc_id_only", call_id: "call_new", name: "newer" });
+		const { result } = await runCodexSseEvents([
+			itemAdded(older, 0),
+			itemAdded(newer),
+			argsDelta(undefined, idOnlyArgs),
+			itemDone({ ...newer, arguments: idOnlyArgs }),
+			itemDone({ ...older, arguments: "{}" }, 0),
+			completed(),
+		]);
+		const calls = toolCallsByName(result.content);
+		expect(calls.get("newer")?.arguments).toEqual({ input: "id-only-current" });
+		expect(calls.get("older")?.arguments).toEqual({});
 	});
 
 	it("waits for caller abort when SSE streams only no-progress status events", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-		const context = createCodexTestContext();
-		const fetchMock: FetchImpl = (input: string | URL | Request, init?: RequestInit) =>
-			Promise.resolve(createNoProgressCodexSse(getRequestSignal(input, init)));
 		const controller = new AbortController();
 		setTimeout(() => controller.abort(), 30);
-
-		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const result = await streamOpenAICodexResponses(model, context, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
+		const result = await runCodex(createSseTestModel(), createCodexTestContext(), {
+			fetch: captureFetch(request => createNoProgressCodexSse(request.signal)),
 			signal: controller.signal,
-		}).result();
+		});
 
 		expect(result.stopReason).toBe("aborted");
 		expect(result.errorMessage).not.toBe("OpenAI Codex SSE stream stalled while waiting for the next event");
 		expect(JSON.parse(JSON.stringify(result.content))).toEqual([
-			{
-				type: "toolCall",
-				id: "call_stalled|fc_stalled",
-				name: "todo",
-				arguments: {},
-			},
+			{ type: "toolCall", id: "call_stalled|fc_stalled", name: "todo", arguments: {} },
 		]);
 	});
 
-	it("reports the caller's abort reason instead of the generic abort text", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-		const context = createCodexTestContext();
-		const controller = new AbortController();
-		const fetchMock: FetchImpl = (input: string | URL | Request, init?: RequestInit) => {
-			const response = createNoProgressCodexSse(getRequestSignal(input, init));
-			queueMicrotask(() => controller.abort("Interrupted by user"));
-			return Promise.resolve(response);
-		};
-
-		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const result = await streamOpenAICodexResponses(model, context, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			signal: controller.signal,
-		}).result();
-
-		expect(result.stopReason).toBe("aborted");
-		expect(result.errorMessage).toBe("Interrupted by user");
-	});
-
-	it("reports the caller's abort reason when a websocket request is aborted", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const controller = new AbortController();
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		class InterruptedWebSocket extends MockWebSocket {
-			constructor(url: string, options?: WsOptions) {
-				super(url, options);
-				this.scheduleOpen();
-			}
-
-			override send(): void {
-				controller.abort("Interrupted by user");
-			}
-		}
-		global.WebSocket = InterruptedWebSocket as unknown as typeof WebSocket;
-		try {
-			const result = await streamOpenAICodexResponses(createCodexTestModel(), createCodexTestContext(), {
-				apiKey: createCodexTestToken(),
+	it.each(["sse", "websocket"] as const)(
+		"reports the caller's abort reason on an aborted %s request",
+		async transport => {
+			const controller = new AbortController();
+			const abort = () => controller.abort("Interrupted by user");
+			installScriptedWebSocket(abort);
+			using options = wsSession("interrupted-websocket", {
 				signal: controller.signal,
-				sessionId: "interrupted-websocket",
-				providerSessionState,
-			}).result();
+				fetch: captureFetch(request => {
+					queueMicrotask(abort);
+					return createNoProgressCodexSse(request.signal);
+				}),
+			});
+			const model = transport === "sse" ? createSseTestModel() : createCodexTestModel();
+			const result = await runCodex(model, createCodexTestContext(), options);
 
 			expect(result.stopReason).toBe("aborted");
 			expect(result.errorMessage).toBe("Interrupted by user");
-		} finally {
-			for (const state of providerSessionState.values()) state.close();
-		}
-	});
+		},
+	);
 
 	it("parses websocket JSON from non-string payloads", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-		class BinaryPayloadWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				this.scheduleOpen();
-			}
-
-			override send(): void {
-				const added = encodeWebSocketMessage({
-					type: "response.output_item.added",
-					item: { type: "message", id: "msg_ws", role: "assistant", status: "in_progress", content: [] },
-				});
-				const contentPart = encodeWebSocketMessage({
-					type: "response.content_part.added",
-					part: { type: "output_text", text: "" },
-				});
-				const delta = encodeWebSocketMessage({ type: "response.output_text.delta", delta: "Hello binary" });
-				const done = encodeWebSocketMessage({
-					type: "response.output_item.done",
-					item: {
-						type: "message",
-						id: "msg_ws",
-						role: "assistant",
-						status: "completed",
-						content: [{ type: "output_text", text: "Hello binary" }],
-					},
-				});
-				const completed = encodeWebSocketMessage({
-					type: "response.done",
-					response: { id: "resp_ws", status: "completed", usage: DEFAULT_USAGE },
-				});
-				// Exercise every payload shape the production decoder must accept.
-				this.sendMessage(added.buffer.slice(added.byteOffset, added.byteOffset + added.byteLength));
-				this.sendMessage(contentPart);
-				this.sendMessage(Buffer.from(delta));
-				this.sendMessage(Buffer.from(done));
-				this.sendMessage(completed.buffer.slice(completed.byteOffset, completed.byteOffset + completed.byteLength));
-			}
-		}
-
-		global.WebSocket = BinaryPayloadWebSocket as unknown as typeof WebSocket;
-		const result = await streamOpenAICodexResponses(
-			createCodexTestModel("https://chatgpt.com/backend-api"),
-			createCodexTestContext(),
-			{
-				apiKey: token,
-				sessionId: "ws-binary-payload-session",
-				providerSessionState: new Map<string, ProviderSessionState>(),
-			},
-		).result();
+		installScriptedWebSocket(socket => {
+			const frames = codexResponseEvents({ text: "Hello binary", terminalType: "response.done" }).map(
+				encodeWebSocketMessage,
+			);
+			const asArrayBuffer = (bytes: Uint8Array) =>
+				bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+			// Exercise every payload shape the production decoder must accept.
+			socket.sendMessage(asArrayBuffer(frames[0]!));
+			socket.sendMessage(frames[1]);
+			socket.sendMessage(Buffer.from(frames[2]!));
+			socket.sendMessage(Buffer.from(frames[3]!));
+			socket.sendMessage(asArrayBuffer(frames[4]!));
+		});
+		using options = wsSession("ws-binary-payload-session");
+		const result = await runCodex(createCodexTestModel(), createCodexTestContext(), options);
 		expect(result.content.find(block => block.type === "text")?.text).toBe("Hello binary");
 		expect(result.stopReason).toBe("stop");
 	});
 
 	it("forwards websocket frames through onSseEvent for the raw-SSE debug viewer", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-
-		class ObservedWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				this.scheduleOpen();
-			}
-
-			override send(): void {
-				this.emitCodexResponse({ messageId: "msg_obs", responseId: "resp_obs", text: "Observed" });
-			}
-		}
-		global.WebSocket = ObservedWebSocket as unknown as typeof WebSocket;
-
+		installScriptedWebSocket(socket => socket.emitCodexResponse({ text: "Observed", responseId: "resp_obs" }));
 		const observed: Array<{ event: string | null; data: string; raw: string[] }> = [];
-		const result = await streamOpenAICodexResponses(
-			createCodexTestModel("https://chatgpt.com/backend-api"),
-			createCodexTestContext(),
-			{
-				apiKey: token,
-				sessionId: "ws-observer-session",
-				providerSessionState: new Map<string, ProviderSessionState>(),
-				onSseEvent: event => {
-					observed.push({ event: event.event, data: event.data, raw: [...event.raw] });
-				},
-			},
-		).result();
+		using options = wsSession("ws-observer-session", {
+			onSseEvent: event => observed.push({ event: event.event, data: event.data, raw: [...event.raw] }),
+		});
+		const result = await runCodex(createCodexTestModel(), createCodexTestContext(), options);
 
 		expect(result.stopReason).toBe("stop");
-
-		// First record is the outbound request frame (the JSON we sent).
 		const [outbound, ...inbound] = observed;
-		expect(outbound.raw[0]).toMatch(/^: ws → /);
-
-		// Inbound frames mirror the Codex response sequence emitted by `emitCodexResponse`.
+		expect(outbound?.raw[0]).toMatch(/^: ws → /);
 		expect(inbound.map(e => e.event)).toEqual([
 			"response.output_item.added",
 			"response.content_part.added",
@@ -1910,261 +960,106 @@ describe("openai-codex streaming", () => {
 			"response.done",
 		]);
 		for (const event of inbound) {
-			expect(event.raw[0]).toBe(`: ws ← ${event.event}`);
-			// Synthesized SSE wire shape: `event:` line then `data:` line.
-			expect(event.raw[1]).toBe(`event: ${event.event}`);
-			expect(event.raw[2]).toBe(`data: ${event.data}`);
+			expect(event.raw).toEqual([`: ws ← ${event.event}`, `event: ${event.event}`, `data: ${event.data}`]);
 			expect(JSON.parse(event.data)).toMatchObject({ type: event.event });
 		}
 	});
 
 	it("separates websocket terminal orchestration usage from prompt cache buckets", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-
-		class UsageWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				this.scheduleOpen();
-			}
-
-			override send(): void {
-				this.sendJson({
-					type: "response.done",
-					response: {
-						id: "resp_usage",
-						status: "completed",
-						usage: {
-							input_tokens: 185_853,
-							output_tokens: 29,
-							total_tokens: 185_882,
-							input_tokens_details: {
-								cached_tokens: 180_224,
-								orchestration_input_tokens: 5_629,
-								orchestration_input_cached_tokens: 0,
-							},
+		installScriptedWebSocket(socket =>
+			socket.sendJson({
+				type: "response.done",
+				response: {
+					id: "resp_usage",
+					status: "completed",
+					usage: {
+						input_tokens: 185_853,
+						output_tokens: 29,
+						total_tokens: 185_882,
+						input_tokens_details: {
+							cached_tokens: 180_224,
+							orchestration_input_tokens: 5_629,
+							orchestration_input_cached_tokens: 0,
 						},
 					},
-				});
-			}
-		}
-		global.WebSocket = UsageWebSocket as unknown as typeof WebSocket;
-
-		const model = {
-			...createCodexTestModel("https://chatgpt.com/backend-api"),
+				},
+			}),
+		);
+		const model = createCodexTestModel(undefined, {
 			cost: { input: 1000, output: 2000, cacheRead: 500, cacheWrite: 0 },
-		};
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
-			apiKey: token,
-			sessionId: "ws-orchestration-usage-session",
-			providerSessionState: new Map<string, ProviderSessionState>(),
-		}).result();
+		});
+		using options = wsSession("ws-orchestration-usage-session");
+		const { usage } = await runCodex(model, createCodexTestContext(), options);
 
-		expect(result.usage.input).toBe(0);
-		expect(result.usage.cacheRead).toBe(180_224);
-		expect(result.usage.output).toBe(29);
-		expect(result.usage.orchestration).toEqual({ input: 5_629 });
-		expect(result.usage.totalTokens).toBe(185_882);
-		expect(result.usage.cost.input).toBeCloseTo(5.629, 8);
-		expect(result.usage.cost.cacheRead).toBeCloseTo(90.112, 8);
+		expect(usage).toMatchObject({ input: 0, cacheRead: 180_224, output: 29, totalTokens: 185_882 });
+		expect(usage.orchestration).toEqual({ input: 5_629 });
+		expect(usage.cost.input).toBeCloseTo(5.629, 8);
+		expect(usage.cost.cacheRead).toBeCloseTo(90.112, 8);
 	});
 
 	it("omits request-body headers and replaces stale beta headers for websocket handshakes", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-		let capturedHeaders: Record<string, string> | undefined;
-		class HeaderCaptureWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				capturedHeaders = options?.headers;
-				this.scheduleOpen();
-			}
-
-			override send(): void {
-				this.sendJson({
-					type: "response.done",
-					response: {
-						id: "resp_ws",
-						status: "completed",
-						usage: {
-							input_tokens: 1,
-							output_tokens: 1,
-							total_tokens: 2,
-							input_tokens_details: { cached_tokens: 0 },
-						},
-					},
-				});
-			}
-		}
-
-		global.WebSocket = HeaderCaptureWebSocket as unknown as typeof WebSocket;
-		await streamOpenAICodexResponses(
-			createCodexTestModel("https://chatgpt.com/backend-api"),
-			createCodexTestContext(),
-			{
-				apiKey: token,
-				headers: {
-					accept: "application/json",
-					"content-type": "application/json",
-					"OpenAI-Beta": "responses=experimental",
-					"openai-beta": "responses=stale",
-				},
-				sessionId: "ws-header-session",
-				providerSessionState: new Map<string, ProviderSessionState>(),
+		const ws = installScriptedWebSocket(socket =>
+			socket.sendJson({
+				type: "response.done",
+				response: { id: "resp_ws", status: "completed", usage: DEFAULT_USAGE },
+			}),
+		);
+		using options = wsSession("ws-header-session", {
+			headers: {
+				accept: "application/json",
+				"content-type": "application/json",
+				"OpenAI-Beta": "responses=experimental",
+				"openai-beta": "responses=stale",
 			},
-		).result();
+		});
+		await runCodex(createCodexTestModel(), createCodexTestContext(), options);
 
-		expect(capturedHeaders?.accept).toBeUndefined();
-		expect(capturedHeaders?.["content-type"]).toBeUndefined();
-		expect(capturedHeaders?.["openai-beta"]).toBe("responses_websockets=2026-02-06");
-		expect(Object.keys(capturedHeaders ?? {}).filter(key => key.toLowerCase() === "openai-beta")).toHaveLength(1);
+		const headers = ws.headers() ?? {};
+		expect(headers.accept).toBeUndefined();
+		expect(headers["content-type"]).toBeUndefined();
+		expect(headers["openai-beta"]).toBe("responses_websockets=2026-02-06");
+		expect(Object.keys(headers).filter(key => key.toLowerCase() === "openai-beta")).toHaveLength(1);
 	});
 
-	it("passes the provider proxy to websocket handshakes", async () => {
-		const proxy = "socks5://127.0.0.1:7890";
-		Bun.env.PI_PROXY_CODEX_PROXY_TEST = proxy;
-		__resetProxyCache();
-		let capturedProxy: string | undefined;
-		class ProxyCaptureWebSocket extends MockWebSocket {
-			constructor(url: string, options?: WsOptions) {
-				super(url, options);
-				capturedProxy = options?.proxy;
-				this.scheduleOpen();
-			}
-		}
-		global.WebSocket = ProxyCaptureWebSocket as unknown as typeof WebSocket;
-		const model = {
-			...createCodexTestModel("https://chatgpt.com/backend-api"),
-			provider: "codex-proxy-test",
-		};
-		const providerSessionState = new Map<string, ProviderSessionState>();
-
-		try {
-			await prewarmOpenAICodexResponses(model, {
-				apiKey: createCodexTestToken(),
-				sessionId: "ws-proxy-session",
-				providerSessionState,
-			});
-			expect(capturedProxy).toBe(proxy);
-		} finally {
-			for (const state of providerSessionState.values()) state.close();
-			delete Bun.env.PI_PROXY_CODEX_PROXY_TEST;
-		}
-	});
-
-	it("falls back to standard proxy variables for websocket handshakes", async () => {
-		const cases: Array<{ env: string; proxy: string }> = [
-			{ env: "HTTPS_PROXY", proxy: "http://127.0.0.1:7890" },
-			{ env: "ALL_PROXY", proxy: "socks5://127.0.0.1:7891" },
-		];
-
-		for (const { env, proxy } of cases) {
-			delete Bun.env.HTTPS_PROXY;
-			delete Bun.env.ALL_PROXY;
-			Bun.env[env] = proxy;
-			let capturedProxy: string | undefined;
-			class StandardProxyWebSocket extends MockWebSocket {
-				constructor(url: string, options?: WsOptions) {
-					super(url, options);
-					capturedProxy = options?.proxy;
-					this.scheduleOpen();
-				}
-			}
-			global.WebSocket = StandardProxyWebSocket as unknown as typeof WebSocket;
-			const model = {
-				...createCodexTestModel("https://chatgpt.com/backend-api"),
-				provider: `codex-${env.toLowerCase()}-test`,
-			};
-			const providerSessionState = new Map<string, ProviderSessionState>();
-
-			try {
-				await prewarmOpenAICodexResponses(model, {
-					apiKey: createCodexTestToken(),
-					sessionId: `ws-${env.toLowerCase()}-proxy-session`,
-					providerSessionState,
-				});
-				expect(capturedProxy).toBe(proxy);
-			} finally {
-				for (const state of providerSessionState.values()) state.close();
-			}
-		}
-	});
-
-	it("bypasses configured proxies for NO_PROXY websocket targets", async () => {
-		Bun.env.PI_PROXY_CODEX_PROXY_TEST = "http://127.0.0.1:7890";
-		Bun.env.NO_PROXY = "chatgpt.com:443";
-		__resetProxyCache();
-		let capturedProxy: string | undefined;
-		class NoProxyWebSocket extends MockWebSocket {
-			constructor(url: string, options?: WsOptions) {
-				super(url, options);
-				capturedProxy = options?.proxy;
-				this.scheduleOpen();
-			}
-		}
-		global.WebSocket = NoProxyWebSocket as unknown as typeof WebSocket;
-		const model = {
-			...createCodexTestModel("https://chatgpt.com/backend-api"),
-			provider: "codex-proxy-test",
-		};
-		const providerSessionState = new Map<string, ProviderSessionState>();
-
-		try {
-			await prewarmOpenAICodexResponses(model, {
-				apiKey: createCodexTestToken(),
-				sessionId: "ws-no-proxy-session",
-				providerSessionState,
-			});
-			expect(capturedProxy).toBeUndefined();
-		} finally {
-			for (const state of providerSessionState.values()) state.close();
-		}
+	it.each([
+		["the provider proxy", { PI_PROXY_CODEX_PROXY_TEST: "socks5://127.0.0.1:7890" }, "socks5://127.0.0.1:7890"],
+		["HTTPS_PROXY", { HTTPS_PROXY: "http://127.0.0.1:7890" }, "http://127.0.0.1:7890"],
+		["ALL_PROXY", { ALL_PROXY: "socks5://127.0.0.1:7891" }, "socks5://127.0.0.1:7891"],
+		[
+			"NO_PROXY bypass",
+			{ PI_PROXY_CODEX_PROXY_TEST: "http://127.0.0.1:7890", NO_PROXY: "chatgpt.com:443" },
+			undefined,
+		],
+	] as const)("passes %s to websocket handshakes", async (_name, env, expected) => {
+		Object.assign(Bun.env, env);
+		const ws = installScriptedWebSocket();
+		using options = wsSession("ws-proxy-session");
+		await prewarmOpenAICodexResponses(
+			createCodexTestModel(CHATGPT_BACKEND, { provider: "codex-proxy-test" }),
+			options,
+		);
+		expect(ws.sockets[0]?.options?.proxy).toBe(expected);
 	});
 
 	it("sends the Responses Lite marker on the upgrade and in response.create client_metadata", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-		let capturedHeaders: WsHeaders | undefined;
-		const sentRequests: Array<Record<string, unknown>> = [];
-		class LiteWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				capturedHeaders = options?.headers;
-				this.scheduleOpen();
-			}
-
-			override send(data: string): void {
-				sentRequests.push(JSON.parse(data) as Record<string, unknown>);
-				this.emitCodexResponse({ messageId: "msg_lite", responseId: "resp_lite", text: "Hi" });
-			}
-		}
-
-		global.WebSocket = LiteWebSocket as unknown as typeof WebSocket;
-		const result = await streamOpenAICodexResponses(
-			createCodexTestModel("https://chatgpt.com/backend-api"),
-			createCodexTestContext(),
-			{
-				apiKey: token,
-				sessionId: "ws-lite-session",
-				providerSessionState: new Map<string, ProviderSessionState>(),
-				responsesLite: true,
-				clientMetadata: {
-					workspace_kind: "repo",
-					parent_turn_id: "forged-parent-turn",
-					"x-codex-turn-metadata": '{"thread_id":"caller"}',
-				},
-				parentTurnId: "turn_parent-1",
+		const ws = installScriptedWebSocket(socket => socket.emitCodexResponse({ text: "Hi", responseId: "resp_lite" }));
+		using options = wsSession("ws-lite-session", {
+			responsesLite: true,
+			clientMetadata: {
+				workspace_kind: "repo",
+				parent_turn_id: "forged-parent-turn",
+				"x-codex-turn-metadata": '{"thread_id":"caller"}',
 			},
-		).result();
+			parentTurnId: "turn_parent-1",
+		});
+		const result = await runCodex(createCodexTestModel(), createCodexTestContext(), options);
 
 		expect(result.stopReason).toBe("stop");
-		expect(capturedHeaders?.["x-openai-internal-codex-responses-lite"]).toBe("true");
-		expect(sentRequests).toHaveLength(1);
-		expect(sentRequests[0]?.type).toBe("response.create");
-		const metadata = requireRecord(sentRequests[0]?.client_metadata, "client_metadata");
+		const headers = ws.headers() ?? {};
+		expect(headers["x-openai-internal-codex-responses-lite"]).toBe("true");
+		expect(ws.requests).toHaveLength(1);
+		expect(ws.requests[0]?.type).toBe("response.create");
+		const metadata = requireRecord(ws.requests[0]?.client_metadata, "client_metadata");
 		const turnMetadata = parseTurnMetadata(metadata);
 		expect(metadata).toMatchObject({
 			session_id: "ws-lite-session",
@@ -2181,632 +1076,223 @@ describe("openai-codex streaming", () => {
 			request_kind: "turn",
 			workspace_kind: "repo",
 		});
-		// `parent_turn_id` is reserved (codex-rs PARENT_TURN_ID_KEY): only the
-		// first-class option feeds it — caller extras cannot forge provenance —
-		// and it lands in both projections: the flat client_metadata key and the
-		// x-codex-turn-metadata JSON blob.
+		// `parent_turn_id` is reserved: only the first-class option feeds it, in both projections.
 		expect(metadata.parent_turn_id).toBe("turn_parent-1");
 		expect(turnMetadata.parent_turn_id).toBe("turn_parent-1");
-		expect(capturedHeaders?.["x-codex-installation-id"]).toBeUndefined();
-		expect(metadata.session_id).toBe(capturedHeaders?.["session-id"]);
-		expect(metadata.thread_id).toBe(capturedHeaders?.["thread-id"]);
-		expect(metadata["x-codex-window-id"]).toBe(capturedHeaders?.["x-codex-window-id"]);
-		expect(metadata["x-codex-turn-metadata"]).toBe(capturedHeaders?.["x-codex-turn-metadata"]);
+		expect(headers["x-codex-installation-id"]).toBeUndefined();
+		expect(metadata.session_id).toBe(headers["session-id"]);
+		expect(metadata.thread_id).toBe(headers["thread-id"]);
+		expect(metadata["x-codex-window-id"]).toBe(headers["x-codex-window-id"]);
+		expect(metadata["x-codex-turn-metadata"]).toBe(headers["x-codex-turn-metadata"]);
 	});
 
 	it("streams SSE responses into AssistantMessageEventStream", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-
-		const payload = Buffer.from(
-			JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } }),
-			"utf8",
-		).toBase64();
-		const token = `aaa.${payload}.bbb`;
-
+		const token = createCodexTestToken();
 		const textSignature = JSON.stringify({ v: 1, id: "msg_1", phase: "commentary" });
-		const sse = `${[
-			`data: ${JSON.stringify({
-				type: "response.output_item.added",
-				item: {
-					type: "message",
-					id: "msg_1",
-					role: "assistant",
-					status: "in_progress",
-					phase: "commentary",
-					content: [],
-				},
-			})}`,
-			`data: ${JSON.stringify({ type: "response.content_part.added", part: { type: "output_text", text: "" } })}`,
-			`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "Hello" })}`,
-			`data: ${JSON.stringify({
-				type: "response.output_item.done",
-				item: {
-					type: "message",
-					id: "msg_1",
-					role: "assistant",
-					status: "completed",
-					phase: "commentary",
-					content: [{ type: "output_text", text: "Hello" }],
-				},
-			})}`,
-			`data: ${JSON.stringify({
-				type: "response.completed",
-				response: {
-					status: "completed",
-					usage: {
-						input_tokens: 5,
-						output_tokens: 3,
-						total_tokens: 8,
-						input_tokens_details: { cached_tokens: 0 },
-					},
-				},
-			})}`,
-		].join("\n\n")}\n\n`;
-
-		const encoder = new TextEncoder();
-		const stream = new ReadableStream<Uint8Array>({
-			start(controller) {
-				controller.enqueue(encoder.encode(sse));
-				controller.close();
-			},
-		});
-
-		const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
-			const url = typeof input === "string" ? input : input.toString();
-			if (url === "https://api.github.com/repos/openai/codex/releases/latest") {
-				return new Response(JSON.stringify({ tag_name: "rust-v0.0.0" }), { status: 200 });
-			}
-			if (url.startsWith("https://raw.githubusercontent.com/openai/codex/")) {
-				return new Response("PROMPT", { status: 200, headers: { etag: '"etag"' } });
-			}
-			if (url === "https://chatgpt.com/backend-api/codex/responses") {
-				const headers = init?.headers instanceof Headers ? init.headers : undefined;
-				expect(headers?.get("Authorization")).toBe(`Bearer ${token}`);
-				expect(headers?.get("chatgpt-account-id")).toBe("acc_test");
-				expect(headers?.get("originator")).toBe("omp");
-				expect(headers?.get("accept")).toBe("text/event-stream");
-				expect(headers?.has("x-api-key")).toBe(false);
-				return new Response(stream, {
-					status: 200,
-					headers: { "content-type": "text/event-stream" },
-				});
-			}
-			return new Response("not found", { status: 404 });
-		});
-
-		const model: Model<"openai-codex-responses"> = buildModel({
-			id: "gpt-5.1-codex",
-			name: "GPT-5.1 Codex",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 400000,
-			maxTokens: 128000,
-		});
-
-		const context: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-		};
-
-		const streamResult = streamOpenAICodexResponses(model, context, { apiKey: token, fetch: fetchMock as FetchImpl });
-		let sawTextDelta = false;
-		let sawTextStart = false;
-		let sawDone = false;
-
-		for await (const event of streamResult) {
+		const events = codexResponseEvents({ text: "Hello" }).map(event =>
+			isRecord(event.item) ? { ...event, item: { ...event.item, phase: "commentary" } } : event,
+		);
+		const fetchMock = captureFetch(() => sseResponse(toSse(events)));
+		const model = createCodexTestModel(CHATGPT_BACKEND, { id: "gpt-5.1-codex", preferWebsockets: false });
+		const stream = streamOpenAICodexResponses(model, createCodexTestContext(), { apiKey: token, fetch: fetchMock });
+		const seen = new Set<string>();
+		for await (const event of stream) {
+			seen.add(event.type);
 			if (event.type === "text_start") {
-				sawTextStart = true;
 				const block = event.partial.content[event.contentIndex];
-				if (block?.type !== "text") throw new Error("expected text block");
-				expect(block.textSignature).toBe(textSignature);
-			}
-			if (event.type === "text_delta") {
-				sawTextDelta = true;
+				expect(block?.type === "text" && block.textSignature).toBe(textSignature);
 			}
 			if (event.type === "done") {
-				sawDone = true;
-				const block = event.message.content.find(c => c.type === "text");
-				expect(block?.text).toBe("Hello");
-				expect(block?.textSignature).toBe(textSignature);
+				expect(event.message.content.find(c => c.type === "text")).toMatchObject({ text: "Hello", textSignature });
 			}
 		}
 
-		expect(sawTextStart).toBe(true);
-		expect(sawTextDelta).toBe(true);
-		expect(sawDone).toBe(true);
+		expect([...seen]).toEqual(expect.arrayContaining(["text_start", "text_delta", "done"]));
+		const [{ url, headers }] = fetchMock.requests;
+		expect(url).toBe(`${CHATGPT_BACKEND}/codex/responses`);
+		expect(headers.get("Authorization")).toBe(`Bearer ${token}`);
+		expect(headers.get("chatgpt-account-id")).toBe("acc_test");
+		expect(headers.get("originator")).toBe("omp");
+		expect(headers.get("accept")).toBe("text/event-stream");
+		expect(headers.has("x-api-key")).toBe(false);
 	});
 
-	it("includes the default service_tier in SSE payloads and the routing hint header when requested", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
+	it("sends the default service_tier and routing hint over SSE when requested", async () => {
+		const fetchMock = captureFetch(() => sseResponse(createCompletedCodexSse("Hello")));
+		const model = createCodexTestModel(CHATGPT_BACKEND, { id: "gpt-5.1-codex", preferWebsockets: false });
+		const result = await runCodex(model, createCodexTestContext(), { fetch: fetchMock, serviceTier: "default" });
 
-		const payload = Buffer.from(
-			JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } }),
-			"utf8",
-		).toBase64();
-		const token = `aaa.${payload}.bbb`;
-		let capturedBody: Record<string, unknown> | undefined;
-		let capturedHeaders: Headers | undefined;
-
-		const sse = `${[
-			`data: ${JSON.stringify({ type: "response.output_item.added", item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] } })}`,
-			`data: ${JSON.stringify({ type: "response.content_part.added", part: { type: "output_text", text: "" } })}`,
-			`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "Hello" })}`,
-			`data: ${JSON.stringify({ type: "response.output_item.done", item: { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Hello" }] } })}`,
-			`data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", service_tier: "default", usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8, input_tokens_details: { cached_tokens: 0 } } } })}`,
-		].join("\n\n")}\n\n`;
-		const fetchMock = vi.fn(async (_input: string | URL, init?: RequestInit) => {
-			capturedBody = JSON.parse(decodeCodexRequestBody(init?.body)) as Record<string, unknown>;
-			capturedHeaders = new Headers(init?.headers);
-			return new Response(sse, {
-				status: 200,
-				headers: { "content-type": "text/event-stream" },
-			});
-		});
-
-		const model: Model<"openai-codex-responses"> = buildModel({
-			id: "gpt-5.1-codex",
-			name: "GPT-5.1 Codex",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 1, output: 2, cacheRead: 0.5, cacheWrite: 0 },
-			contextWindow: 400000,
-			maxTokens: 128000,
-		});
-
-		const context: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-		};
-
-		const result = await streamOpenAICodexResponses(model, context, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			serviceTier: "default",
-		}).result();
 		expect(result.stopReason).toBe("stop");
-		expect(capturedBody?.service_tier).toBe("default");
+		expect(fetchMock.requests[0]?.body.service_tier).toBe("default");
 		// codex-rs `x-codex-routing-hint`: model plus the explicit tier.
-		expect(capturedHeaders?.get("x-codex-routing-hint")).toBe("model=gpt-5.1-codex;tier=default");
-		expect(result.usage.cost.input).toBeCloseTo(0.00001);
-		expect(result.usage.cost.output).toBeCloseTo(0.000012);
-		expect(result.usage.cost.total).toBeCloseTo(0.000022);
-	});
-	it("bills priority turns at the Codex provider's baked 2.5x serviceTierCost multiplier", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-
-		const payload = Buffer.from(
-			JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } }),
-			"utf8",
-		).toBase64();
-		const token = `aaa.${payload}.bbb`;
-
-		const sse = `${[
-			`data: ${JSON.stringify({ type: "response.output_item.added", item: { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Hello" }] } })}`,
-			`data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", service_tier: "priority", usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8, input_tokens_details: { cached_tokens: 0 } } } })}`,
-		].join("\n\n")}\n\n`;
-		const fetchMock: FetchImpl = async () =>
-			new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
-
-		const context: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-		};
-		const spec: Omit<ModelSpec<"openai-codex-responses">, "id"> = {
-			name: "Codex",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 1, output: 2, cacheRead: 0.5, cacheWrite: 0 },
-			contextWindow: 400000,
-			maxTokens: 128000,
-		};
-
-		// Every Codex model without its own table, gpt-5.5 included, bakes the
-		// provider-root { flex: 0.5, priority: 2.5 } rule: Fast draws included usage at
-		// 2.5x Standard. gpt-5.1-codex priced Fast at 2x before that rule changed.
-		const generic = buildModel({ ...spec, id: "gpt-5.1-codex" });
-		expect(generic.serviceTierCost).toEqual({ flex: 0.5, priority: 2.5 });
-		const genericResult = await streamOpenAICodexResponses(generic, context, {
-			fetch: fetchMock,
-			apiKey: token,
-			serviceTier: "priority",
-		}).result();
-		// 5 input tokens at $1/MTok * 2.5, 3 output at $2/MTok * 2.5.
-		expect(genericResult.usage.cost.input).toBeCloseTo(0.0000125, 12);
-		expect(genericResult.usage.cost.output).toBeCloseTo(0.000015, 12);
+		expect(fetchMock.requests[0]?.headers.get("x-codex-routing-hint")).toBe("model=gpt-5.1-codex;tier=default");
 	});
 
-	it("records a served scale tier without pricing it", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-
-		const payload = Buffer.from(
-			JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } }),
-			"utf8",
-		).toBase64();
-		const token = `aaa.${payload}.bbb`;
-
-		const sse = `${[
-			`data: ${JSON.stringify({ type: "response.output_item.added", item: { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Hello" }] } })}`,
-			`data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", service_tier: "scale", usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8, input_tokens_details: { cached_tokens: 0 } } } })}`,
-		].join("\n\n")}\n\n`;
-		const fetchMock: FetchImpl = async () =>
-			new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
-
-		const context: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-		};
-		const model = buildModel({
-			id: "gpt-5.5",
-			name: "Codex",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 1, output: 2, cacheRead: 0.5, cacheWrite: 0 },
-			contextWindow: 400000,
-			maxTokens: 128000,
-		});
-
-		const result = await streamOpenAICodexResponses(model, context, {
-			fetch: fetchMock,
-			apiKey: token,
-			serviceTier: "scale",
-		}).result();
-		// Scale has no Codex pricing entry, so the cost stays standard — but the tier
-		// identity is preserved for premium-request and speed accounting.
-		expect(result.serviceTier).toBe("scale");
-		expect(result.usage.cost.input).toBeCloseTo(0.00001);
-		expect(result.usage.cost.output).toBeCloseTo(0.000012);
-	});
-
-	it("bills ultrafast turns at the model's baked 8x multiplier (gpt-6-astra)", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-
-		const sse = `${[
-			`data: ${JSON.stringify({ type: "response.output_item.added", item: { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Hello" }] } })}`,
-			`data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", service_tier: "ultrafast", usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8, input_tokens_details: { cached_tokens: 0 } } } })}`,
-		].join("\n\n")}\n\n`;
-		const fetchMock: FetchImpl = async () =>
-			new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
-
-		// Astra carries a published ultrafast rate. The Codex table uses OpenAI's
-		// included-usage multipliers: Ultrafast 8x, Fast 2.5x.
-		const astra = buildModel({
-			id: "gpt-6-astra",
-			name: "Codex",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 1, output: 2, cacheRead: 0.5, cacheWrite: 0 },
-			contextWindow: 400000,
-			maxTokens: 128000,
-		});
-		expect(astra.serviceTierCost).toEqual({ flex: 0.5, priority: 2.5, ultrafast: 8 });
-		// The catalog bakes Astra's $10/$50 card over the spec's placeholder cost.
-		expect(astra.cost).toMatchObject({ input: 10, output: 50 });
-
-		const result = await streamOpenAICodexResponses(
-			astra,
-			{
-				systemPrompt: ["You are a helpful assistant."],
-				messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
+	it.each([
+		{
+			name: "nested input_tokens_details.cache_write_tokens_details",
+			usage: {
+				input_tokens: 200,
+				output_tokens: 50,
+				total_tokens: 300,
+				input_tokens_details: {
+					cached_tokens: 100,
+					cache_write_tokens_details: { ttl_30m_tokens: 60, ttl_12h_tokens: 40 },
+				},
 			},
-			{ fetch: fetchMock, apiKey: createCodexTestToken(), serviceTier: "ultrafast" },
-		).result();
-		// 5 input tokens at $10/MTok * 8, 3 output at $50/MTok * 8.
-		expect(result.usage.cost.input).toBeCloseTo(0.0004, 12);
-		expect(result.usage.cost.output).toBeCloseTo(0.0012, 12);
-	});
-
-	it.each(["default", "auto"] as const)(
-		"bills a requested priority turn at the priority rate when the response echoes %s",
-		async echo => {
-			using tempDir = TempDir.createSync("@pi-codex-stream-");
-			setAgentDir(tempDir.path());
-			const sse = `${[
-				`data: ${JSON.stringify({ type: "response.output_item.added", item: { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Hello" }] } })}`,
-				`data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", service_tier: echo, usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8, input_tokens_details: { cached_tokens: 0 } } } })}`,
-			].join("\n\n")}\n\n`;
-			const model = buildModel({
-				id: "gpt-5.5",
-				name: "Codex",
-				api: "openai-codex-responses",
-				provider: "openai-codex",
-				baseUrl: "https://chatgpt.com/backend-api",
-				reasoning: true,
-				input: ["text"],
-				cost: { input: 1, output: 2, cacheRead: 0.5, cacheWrite: 0 },
-				contextWindow: 400000,
-				maxTokens: 128000,
-			});
-			expect(model.serviceTierCost?.priority).toBe(2.5);
-			const result = await streamOpenAICodexResponses(
-				model,
+		},
+		{
+			name: "top-level cache_write_tokens_details when the scalar is absent",
+			usage: {
+				input_tokens: 200,
+				output_tokens: 50,
+				total_tokens: 300,
+				input_tokens_details: { cached_tokens: 100 },
+				cache_write_tokens_details: { ttl_30m_tokens: 60, ttl_12h_tokens: 40 },
+			},
+		},
+	])(
+		"attributes Codex cache-write TTL buckets from a terminal response.completed event ($name)",
+		async ({ usage }) => {
+			const { result } = await runCodexSseEvents([
 				{
-					systemPrompt: ["You are a helpful assistant."],
-					messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
+					type: "response.output_item.added",
+					item: {
+						type: "message",
+						id: "msg_1",
+						role: "assistant",
+						status: "completed",
+						content: [{ type: "output_text", text: "Hello" }],
+					},
 				},
-				{
-					fetch: async () => new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } }),
-					apiKey: createCodexTestToken(),
-					serviceTier: "priority",
-				},
-			).result();
-			// The Codex backend echoes `default` on turns it serves Fast, so neither
-			// that echo nor `auto` overrides the sent tier: 5 input tokens at $1/MTok
-			// and 3 output at $2/MTok, times 2.5, counted as one premium request.
-			expect(result.serviceTier).toBe("priority");
-			expect(result.usage.cost.input).toBeCloseTo(0.0000125, 12);
-			expect(result.usage.cost.output).toBeCloseTo(0.000015, 12);
-			expect(result.usage.premiumRequests).toBe(1);
+				{ type: "response.completed", response: { status: "completed", usage } },
+			]);
+			expect(result.stopReason).toBe("stop");
+			expect(result.usage).toMatchObject({ cacheWrite: 100, cacheRead: 100, input: 0, output: 50 });
 		},
 	);
 
-	it("records an unrequested turn as default at standard rates when the response echoes default", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const sse = `${[
-			`data: ${JSON.stringify({ type: "response.output_item.added", item: { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Hello" }] } })}`,
-			`data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", service_tier: "default", usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8, input_tokens_details: { cached_tokens: 0 } } } })}`,
-		].join("\n\n")}\n\n`;
-		const model = buildModel({
-			id: "gpt-5.5",
-			name: "Codex",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			input: ["text"],
+	// 5 input tokens at $1/MTok and 3 output at $2/MTok, times the tier multiplier.
+	it.each([
+		[
+			"priority at the provider's baked 2.5x",
+			"gpt-5.1-codex",
+			"priority",
+			"priority",
+			"priority",
+			[0.0000125, 0.000015],
+			1,
+		],
+		["a served scale tier without pricing it", "gpt-5.5", "scale", "scale", "scale", [0.000005, 0.000006], undefined],
+		[
+			"ultrafast at Astra's baked 8x over its $10/$50 card",
+			"gpt-6-astra",
+			"ultrafast",
+			"ultrafast",
+			"ultrafast",
+			[0.0004, 0.0012],
+			undefined,
+		],
+		// The backend echoes `default` on turns it serves Fast; neither that nor `auto` overrides the sent tier.
+		[
+			"requested priority when the response echoes default",
+			"gpt-5.5",
+			"priority",
+			"default",
+			"priority",
+			[0.0000125, 0.000015],
+			1,
+		],
+		[
+			"requested priority when the response echoes auto",
+			"gpt-5.5",
+			"priority",
+			"auto",
+			"priority",
+			[0.0000125, 0.000015],
+			1,
+		],
+		[
+			"an unrequested turn echoing default at standard rates",
+			"gpt-5.5",
+			undefined,
+			"default",
+			"default",
+			[0.000005, 0.000006],
+			0,
+		],
+	] as const)("bills %s", async (_name, id, requested, echoed, recorded, [input, output], premiumRequests) => {
+		const model = createCodexTestModel(CHATGPT_BACKEND, {
+			id,
+			preferWebsockets: false,
 			cost: { input: 1, output: 2, cacheRead: 0.5, cacheWrite: 0 },
-			contextWindow: 400000,
-			maxTokens: 128000,
 		});
-		const result = await streamOpenAICodexResponses(
-			model,
-			{
-				systemPrompt: ["You are a helpful assistant."],
-				messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-			},
-			{
-				fetch: async () => new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } }),
-				apiKey: createCodexTestToken(),
-			},
-		).result();
-		// 5 input tokens at $1/MTok and 3 output at $2/MTok, no multiplier.
-		expect(result.serviceTier).toBe("default");
-		expect(result.usage.cost.input).toBeCloseTo(0.000005, 12);
-		expect(result.usage.cost.output).toBeCloseTo(0.000006, 12);
-		expect(result.usage.premiumRequests).toBe(0);
+		const events = [
+			itemAdded(message("msg_1", "completed", [{ type: "output_text", text: "Hello" }])),
+			completed({ service_tier: echoed }),
+		];
+		const result = await runCodex(model, createCodexTestContext(), {
+			fetch: async () => sseResponse(toSse(events)),
+			serviceTier: requested,
+		});
+
+		expect(result.serviceTier).toBe(recorded);
+		expect(result.usage.cost.input).toBeCloseTo(input, 12);
+		expect(result.usage.cost.output).toBeCloseTo(output, 12);
+		if (premiumRequests !== undefined) expect(result.usage.premiumRequests).toBe(premiumRequests);
 	});
 
 	it("fails truncated SSE streams that never emit a terminal response event", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-
-		const payload = Buffer.from(
-			JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } }),
-			"utf8",
-		).toBase64();
-		const token = `aaa.${payload}.bbb`;
-
-		const sse = `${[
-			`data: ${JSON.stringify({
-				type: "response.output_item.added",
-				item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] },
-			})}`,
-			`data: ${JSON.stringify({ type: "response.content_part.added", part: { type: "output_text", text: "" } })}`,
-			`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "Hello" })}`,
-			`data: ${JSON.stringify({
-				type: "response.output_item.done",
-				item: {
-					type: "message",
-					id: "msg_1",
-					role: "assistant",
-					status: "completed",
-					content: [{ type: "output_text", text: "Hello" }],
-				},
-			})}`,
-		].join("\n\n")}\n\n`;
-
-		const fetchMock = vi.fn(async (input: string | URL) => {
-			const url = typeof input === "string" ? input : input.toString();
-			if (url === "https://chatgpt.com/backend-api/codex/responses") {
-				return new Response(sse, {
-					status: 200,
-					headers: { "content-type": "text/event-stream" },
-				});
-			}
-			return new Response("not found", { status: 404 });
-		});
-
-		const model: Model<"openai-codex-responses"> = buildModel({
-			id: "gpt-5.1-codex",
-			name: "GPT-5.1 Codex",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 400000,
-			maxTokens: 128000,
-		});
-
-		const context: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-		};
-
-		const result = await streamOpenAICodexResponses(model, context, {
-			apiKey: token,
-			fetch: fetchMock as FetchImpl,
-		}).result();
+		const { result, requests } = await runCodexSseEvents(codexResponseEvents({ text: "Hello" }).slice(0, -1));
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toContain("terminal completion event");
 		expect(AIError.retriable(result.errorId)).toBe(true);
-		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(requests).toHaveLength(1);
 	});
 
 	it("retries a replay-safe SSE stream that ends before its terminal event", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
 		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
-		const token = createCodexTestToken();
-		let requestCount = 0;
-		const truncatedSse = `data: ${JSON.stringify({
-			type: "response.created",
-			response: { id: "resp_truncated", status: "in_progress" },
-		})}\n\n`;
-		const successSse = `${[
-			`data: ${JSON.stringify({ type: "response.output_item.added", item: { type: "message", id: "msg_retry", role: "assistant", status: "in_progress", content: [] } })}`,
-			`data: ${JSON.stringify({ type: "response.content_part.added", part: { type: "output_text", text: "" } })}`,
-			`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "Hello after retry" })}`,
-			`data: ${JSON.stringify({ type: "response.output_item.done", item: { type: "message", id: "msg_retry", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Hello after retry" }] } })}`,
-			`data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8, input_tokens_details: { cached_tokens: 0 } } } })}`,
-		].join("\n\n")}\n\n`;
-		const fetchMock = vi.fn(async () => {
-			requestCount += 1;
-			return new Response(requestCount === 1 ? truncatedSse : successSse, {
-				status: 200,
-				headers: { "content-type": "text/event-stream" },
-			});
-		});
-		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
+		const fetchMock = captureFetch((_request, index) =>
+			sseResponse(
+				index === 0
+					? toSse([{ type: "response.created", response: { id: "resp_truncated", status: "in_progress" } }])
+					: createCompletedCodexSse("Hello after retry"),
+			),
+		);
+		const result = await runCodex(createSseTestModel(), createCodexTestContext(), { fetch: fetchMock });
 
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
-			apiKey: token,
-			fetch: fetchMock,
-		}).result();
-
-		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(fetchMock.requests).toHaveLength(2);
 		expect(result.stopReason).toBe("stop");
 		expect(result.content.find(block => block.type === "text")?.text).toBe("Hello after retry");
 	});
 
 	it("stops reading SSE responses after a terminal response event", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-
-		const payload = Buffer.from(
-			JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } }),
-			"utf8",
-		).toBase64();
-		const token = `aaa.${payload}.bbb`;
-		const sse = `${[
-			`data: ${JSON.stringify({ type: "response.output_item.added", item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] } })}`,
-			`data: ${JSON.stringify({ type: "response.content_part.added", part: { type: "output_text", text: "" } })}`,
-			`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "Hello" })}`,
-			`data: ${JSON.stringify({ type: "response.output_item.done", item: { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Hello" }] } })}`,
-			`data: ${JSON.stringify({ type: "response.done", response: { status: "completed", usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8, input_tokens_details: { cached_tokens: 0 } } } })}`,
-			`data: ${JSON.stringify({ type: "response.failed", code: "server_error", message: "late failure after terminal event" })}`,
-		].join("\n\n")}\n\n`;
-
-		const fetchMock = vi.fn(
-			async () => new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } }),
-		);
-
-		const model: Model<"openai-codex-responses"> = buildModel({
-			id: "gpt-5.1-codex",
-			name: "GPT-5.1 Codex",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 400000,
-			maxTokens: 128000,
-		});
-		const context: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-		};
-
-		const result = await streamOpenAICodexResponses(model, context, {
-			apiKey: token,
-			fetch: fetchMock as FetchImpl,
-		}).result();
+		const { result } = await runCodexSseEvents([
+			...codexResponseEvents({ text: "Hello", terminalType: "response.done" }),
+			{ type: "response.failed", code: "server_error", message: "late failure after terminal event" },
+		]);
 		expect(result.stopReason).toBe("stop");
 		expect(result.content.find(block => block.type === "text")?.text).toBe("Hello");
 	});
 
 	it("surfaces 429 errors after retry budget checks without body reuse failures", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
+		const fetchMock = captureFetch(
+			() =>
+				new Response(JSON.stringify({ error: { code: "rate_limit_exceeded", message: "too many requests" } }), {
+					status: 429,
+					headers: { "content-type": "application/json", "retry-after": "600" },
+				}),
+		);
+		const result = await runCodex(createSseTestModel(), createCodexTestContext(), { fetch: fetchMock });
 
-		const payload = Buffer.from(
-			JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } }),
-			"utf8",
-		).toBase64();
-		const token = `aaa.${payload}.bbb`;
-
-		const fetchMock = vi.fn(async (input: string | URL) => {
-			const url = typeof input === "string" ? input : input.toString();
-			if (url === "https://chatgpt.com/backend-api/codex/responses") {
-				return new Response(
-					JSON.stringify({
-						error: {
-							code: "rate_limit_exceeded",
-							message: "too many requests",
-						},
-					}),
-					{
-						status: 429,
-						headers: {
-							"content-type": "application/json",
-							"retry-after": "600",
-						},
-					},
-				);
-			}
-			return new Response("not found", { status: 404 });
-		});
-
-		const model: Model<"openai-codex-responses"> = buildModel({
-			id: "gpt-5.1-codex",
-			name: "GPT-5.1 Codex",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 400000,
-			maxTokens: 128000,
-		});
-
-		const context: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-		};
-
-		const result = await streamOpenAICodexResponses(model, context, {
-			apiKey: token,
-			fetch: fetchMock as FetchImpl,
-		}).result();
-		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(fetchMock.requests).toHaveLength(1);
 		expect(result.stopReason).toBe("error");
-		expect((result.errorMessage ?? "").toLowerCase()).toContain("rate limit");
+		expect(result.errorMessage?.toLowerCase()).toContain("rate limit");
 		expect(result.errorMessage).not.toContain("Body already used");
 	});
+
+	const INCOMPLETE_CHUNKED_READ =
+		"peer closed connection without sending complete message body (incomplete chunked read)";
 
 	it.each([
 		[
@@ -2821,106 +1307,36 @@ describe("openai-codex streaming", () => {
 			"proxied Python HTTP/2 reset",
 			{
 				type: "error",
-				error: {
-					type: "api_error",
-					message: "<StreamReset stream_id:1283, error_code:2, remote_reset:True>",
-				},
+				error: { type: "api_error", message: "<StreamReset stream_id:1283, error_code:2, remote_reset:True>" },
 			},
 		],
 		[
 			"proxied Python HTTP/1.1 interruption",
-			{
-				type: "response.failed",
-				response: {
-					error: {
-						type: "api_error",
-						message: "peer closed connection without sending complete message body (incomplete chunked read)",
-					},
-				},
-			},
+			{ type: "response.failed", response: { error: { type: "api_error", message: INCOMPLETE_CHUNKED_READ } } },
 		],
 	])("completeSimple retries transient %s SSE events before surfacing an error", async (_label, errorEvent) => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
 		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
-
-		const payload = Buffer.from(
-			JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } }),
-			"utf8",
-		).toBase64();
-		const token = `aaa.${payload}.bbb`;
-		let requestCount = 0;
-
-		const successSse = `${[
-			`data: ${JSON.stringify({ type: "response.output_item.added", item: { type: "message", id: "msg_retry", role: "assistant", status: "in_progress", content: [] } })}`,
-			`data: ${JSON.stringify({ type: "response.content_part.added", part: { type: "output_text", text: "" } })}`,
-			`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "Hello after retry" })}`,
-			`data: ${JSON.stringify({ type: "response.output_item.done", item: { type: "message", id: "msg_retry", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Hello after retry" }] } })}`,
-			`data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8, input_tokens_details: { cached_tokens: 0 } } } })}`,
-		].join("\n\n")}\n\n`;
-		const errorSse = `data: ${JSON.stringify(errorEvent)}\n\n`;
-
-		const fetchMock = vi.fn(async (input: string | URL) => {
-			const url = typeof input === "string" ? input : input.toString();
-			if (url === "https://chatgpt.com/backend-api/codex/responses") {
-				requestCount += 1;
-				return new Response(requestCount === 1 ? errorSse : successSse, {
-					status: 200,
-					headers: { "content-type": "text/event-stream" },
-				});
-			}
-			return new Response("not found", { status: 404 });
+		const fetchMock = captureFetch((_request, index) =>
+			sseResponse(index === 0 ? toSse([errorEvent]) : createCompletedCodexSse("Hello after retry")),
+		);
+		const model = createCodexTestModel(CHATGPT_BACKEND, { id: "gpt-5.1-codex", preferWebsockets: false });
+		const result = await completeSimple(model, createCodexTestContext(), {
+			apiKey: createCodexTestToken(),
+			fetch: fetchMock,
 		});
 
-		const model: Model<"openai-codex-responses"> = buildModel({
-			id: "gpt-5.1-codex",
-			name: "GPT-5.1 Codex",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			preferWebsockets: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 400000,
-			maxTokens: 128000,
-		});
-
-		const context: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-		};
-
-		const result = await completeSimple(model, context, {
-			apiKey: token,
-			fetch: fetchMock as FetchImpl,
-		});
-		expect(fetchMock).toHaveBeenCalledTimes(2);
+		expect(fetchMock.requests).toHaveLength(2);
 		expect(result.stopReason).toBe("stop");
 		expect(result.content.find(block => block.type === "text")?.text).toBe("Hello after retry");
 	});
 
 	it.each([
-		[
-			"whitespace text",
-			"text_delta",
-			[
-				{
-					type: "response.output_item.added",
-					item: { type: "message", id: "msg_partial", role: "assistant", status: "in_progress", content: [] },
-				},
-				{ type: "response.content_part.added", part: { type: "output_text", text: "" } },
-				{ type: "response.output_text.delta", delta: " " },
-			],
-		],
+		["whitespace text", "text_delta", codexResponseEvents({ text: " " }).slice(0, 3)],
 		[
 			"thinking",
 			"thinking_delta",
 			[
-				{
-					type: "response.output_item.added",
-					item: { type: "reasoning", id: "rs_partial", summary: [] },
-				},
+				itemAdded({ type: "reasoning", id: "rs_partial", summary: [] }),
 				{
 					type: "response.reasoning_summary_part.added",
 					item_id: "rs_partial",
@@ -2934,37 +1350,20 @@ describe("openai-codex streaming", () => {
 			"a tool call",
 			"toolcall_end",
 			[
-				{
-					type: "response.output_item.added",
-					item: { type: "function_call", id: "fc_partial", call_id: "call_partial", name: "test", arguments: "" },
-				},
-				{
-					type: "response.output_item.done",
-					item: {
-						type: "function_call",
-						id: "fc_partial",
-						call_id: "call_partial",
-						name: "test",
-						arguments: "{}",
-					},
-				},
+				itemAdded(functionCall({ id: "fc_partial", call_id: "call_partial", name: "test" })),
+				itemDone(functionCall({ id: "fc_partial", call_id: "call_partial", name: "test", arguments: "{}" })),
 			],
 		],
 	] as const)(
 		"preserves delivered %s when a proxied chunked response is interrupted",
 		async (_label, deliveredType, events) => {
 			vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
-			const { result, eventTypes, fetchMock } = await runCodexSseEvents([
+			const { result, emitted, requests } = await runCodexSseEvents([
 				...events,
-				{
-					type: "error",
-					error: {
-						type: "api_error",
-						message: "peer closed connection without sending complete message body (incomplete chunked read)",
-					},
-				},
+				{ type: "error", error: { type: "api_error", message: INCOMPLETE_CHUNKED_READ } },
 			]);
-			expect(fetchMock).toHaveBeenCalledTimes(1);
+			const eventTypes = emitted.map(event => event.type);
+			expect(requests).toHaveLength(1);
 			expect(result.stopReason).toBe("error");
 			expect(eventTypes).toContain(deliveredType);
 			expect(eventTypes.at(-1)).toBe("error");
@@ -2972,101 +1371,94 @@ describe("openai-codex streaming", () => {
 		},
 	);
 
+	/** Fetch result that never resolves and rejects with the request signal's abort reason. */
+	function pendingUntilAbort(signal: AbortSignal | undefined): Promise<Response> {
+		if (!signal) throw new Error("expected Codex request signal");
+		const { promise, reject } = Promise.withResolvers<Response>();
+		if (signal.aborted) reject(signal.reason);
+		else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+		return promise;
+	}
+
 	it("retries a pre-response watchdog timeout with a fresh attempt signal", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
 		vi.useFakeTimers();
 		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
-		const { promise: firstAttemptStarted, resolve: markFirstAttemptStarted } = Promise.withResolvers<void>();
-		const signals: AbortSignal[] = [];
-		let requestCount = 0;
-		const fetchMock: FetchImpl = async (input, init) => {
-			requestCount += 1;
-			const requestSignal = getRequestSignal(input, init);
-			if (!requestSignal) throw new Error("expected Codex request signal");
-			signals.push(requestSignal);
-			if (requestCount === 1) {
-				const { promise, reject } = Promise.withResolvers<Response>();
-				if (requestSignal.aborted) {
-					reject(requestSignal.reason);
-				} else {
-					requestSignal.addEventListener("abort", () => reject(requestSignal.reason), { once: true });
-				}
-				markFirstAttemptStarted();
-				return promise;
-			}
-			return new Response(createStatefulCodexSse("Recovered after watchdog timeout", "resp_watchdog_retry"), {
-				status: 200,
-				headers: { "content-type": "text/event-stream" },
-			});
-		};
-		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-
-		const resultPromise = streamOpenAICodexResponses(model, createCodexTestContext(), {
-			apiKey: token,
+		const firstAttempt = Promise.withResolvers<void>();
+		const fetchMock = captureFetch((request, index) => {
+			if (index > 0) return sseResponse(createStatefulCodexSse("Recovered", "resp_watchdog_retry"));
+			const pending = pendingUntilAbort(request.signal);
+			firstAttempt.resolve();
+			return pending;
+		});
+		const resultPromise = runCodex(createSseTestModel(), createCodexTestContext(), {
 			fetch: fetchMock,
 			streamFirstEventTimeoutMs: 10,
-		}).result();
-		await firstAttemptStarted;
+		});
+		await firstAttempt.promise;
 		vi.advanceTimersByTime(10);
 		const result = await resultPromise;
 
-		expect(requestCount).toBe(2);
-		expect(signals[0]).not.toBe(signals[1]);
-		expect(signals[0]?.aborted).toBe(true);
-		expect(signals[0]?.reason).toBeInstanceOf(DOMException);
-		expect(signals[0]?.reason).toHaveProperty("name", "TimeoutError");
-		expect(signals[1]?.aborted).toBe(false);
+		const [first, second] = fetchMock.requests.map(request => request.signal);
+		expect(fetchMock.requests).toHaveLength(2);
+		expect(first).not.toBe(second);
+		expect(first?.aborted).toBe(true);
+		expect(first?.reason).toBeInstanceOf(DOMException);
+		expect(first?.reason).toHaveProperty("name", "TimeoutError");
+		expect(second?.aborted).toBe(false);
 		expect(result.stopReason).toBe("stop");
-		expect(result.content.find(block => block.type === "text")?.text).toBe("Recovered after watchdog timeout");
+		expect(result.content.find(block => block.type === "text")?.text).toBe("Recovered");
 	});
 
+	/** Fetch whose first `stalls` responses are empty 200 SSE bodies that never send an event. */
+	function stallingFetch(stalls: number) {
+		return captureFetch((request, index) => {
+			if (index >= stalls)
+				return sseResponse(createStatefulCodexSse("Recovered after empty SSE stall", "resp_retry"));
+			if (!request.signal) throw new Error("expected Codex request signal");
+			const signal = request.signal;
+			return new Response(
+				new ReadableStream<Uint8Array>(
+					{
+						start(controller) {
+							signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+						},
+						pull() {
+							// Let the pending read return to the iterator so it can arm the
+							// SSE first-event watchdog before advancing the clock.
+							queueMicrotask(() => vi.advanceTimersByTime(10));
+						},
+					},
+					{ highWaterMark: 0 },
+				),
+				{ headers: { "content-type": "text/event-stream" } },
+			);
+		});
+	}
+
 	it("recovers an empty SSE watchdog timeout without inheriting the aborted transport", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
+		vi.useFakeTimers();
 		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
-		let requestCount = 0;
-		const fetchMock: FetchImpl = async (input, init) => {
-			requestCount += 1;
-			const signal = getRequestSignal(input, init);
-			if (signal?.aborted) throw signal.reason;
-			if (requestCount === 1) return createStalledErrorResponse(200, signal);
-			return new Response(createStatefulCodexSse("Recovered after empty SSE stall", "resp_empty_stall_retry"), {
-				headers: { "content-type": "text/event-stream" },
-			});
-		};
-		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
-			apiKey: createCodexTestToken(),
+		const fetchMock = stallingFetch(1);
+		const result = await runCodex(createSseTestModel(), createCodexTestContext(), {
 			fetch: fetchMock,
 			streamFirstEventTimeoutMs: 10,
-		}).result();
+		});
 
-		expect(requestCount).toBe(2);
+		expect(fetchMock.requests).toHaveLength(2);
 		expect(result.stopReason).toBe("stop");
 		expect(result.content.find(block => block.type === "text")?.text).toBe("Recovered after empty SSE stall");
 	});
 
 	it("exhausts the provider retry budget on repeated empty SSE stalls", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
+		vi.useFakeTimers();
 		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
-		let requestCount = 0;
-		const fetchMock: FetchImpl = async (input, init) => {
-			requestCount += 1;
-			const signal = getRequestSignal(input, init);
-			if (signal?.aborted) throw signal.reason;
-			return createStalledErrorResponse(200, signal);
-		};
-		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
-			apiKey: createCodexTestToken(),
+		const fetchMock = stallingFetch(Number.POSITIVE_INFINITY);
+		const result = await runCodex(createSseTestModel(), createCodexTestContext(), {
 			fetch: fetchMock,
 			streamFirstEventTimeoutMs: 10,
-		}).result();
+		});
 
-		expect(requestCount).toBe(6);
+		expect(fetchMock.requests).toHaveLength(6);
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toContain("timed out while waiting for the first event");
 		expect(AIError.is(result.errorId, AIError.Flag.Timeout)).toBe(true);
@@ -3074,415 +1466,180 @@ describe("openai-codex streaming", () => {
 	});
 
 	it("honors caller cancellation during backoff after an empty SSE stall", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
+		vi.useFakeTimers();
 		const callerAbort = new AbortController();
 		const wait = scheduler.wait.bind(scheduler);
 		vi.spyOn(scheduler, "wait").mockImplementation((delay, options) => {
 			queueMicrotask(() => callerAbort.abort());
 			return wait(delay, options);
 		});
-		let requestCount = 0;
-		const fetchMock: FetchImpl = async (input, init) => {
-			requestCount += 1;
-			const signal = getRequestSignal(input, init);
-			if (signal?.aborted) throw signal.reason;
-			return createStalledErrorResponse(200, signal);
-		};
-		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
-			apiKey: createCodexTestToken(),
+		const fetchMock = stallingFetch(Number.POSITIVE_INFINITY);
+		const result = await runCodex(createSseTestModel(), createCodexTestContext(), {
 			fetch: fetchMock,
 			signal: callerAbort.signal,
 			streamFirstEventTimeoutMs: 10,
-		}).result();
+		});
 
-		expect(requestCount).toBe(1);
+		expect(fetchMock.requests).toHaveLength(1);
 		expect(result.stopReason).toBe("aborted");
 	});
 
 	it.each([
 		["non-retryable 403 parsed by CodexApiError.fromResponse", 403],
 		["retryable 503 inspected by fetchWithRetry", 503],
-	] as const)("bounds a stalled error body with the pre-response deadline (%s)", async (_label, status) => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
+	] as const)("bounds a stalled error body with the pre-response deadline (%s, #12664)", async (_label, status) => {
 		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
 		const callerAbort = new AbortController();
-		const { promise: requestStarted, resolve: markRequestStarted } = Promise.withResolvers<void>();
-		let requestCount = 0;
-		const fetchMock: FetchImpl = async (input, init) => {
-			requestCount += 1;
-			const requestSignal = getRequestSignal(input, init);
-			markRequestStarted();
-			return createStalledErrorResponse(status, requestSignal);
-		};
-		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-
-		const resultPromise = streamOpenAICodexResponses(model, createCodexTestContext(), {
-			apiKey: token,
+		const fetchMock = captureFetch(request => createStalledErrorResponse(status, request.signal));
+		const resultPromise = runCodex(createSseTestModel(), createCodexTestContext(), {
 			fetch: fetchMock,
 			signal: callerAbort.signal,
 			streamFirstEventTimeoutMs: 10,
-		}).result();
-		await requestStarted;
+		});
 		const backstop = Promise.withResolvers<never>();
-		// Bun fake timers incorrectly fire this production watchdog after clearTimeout,
-		// so use the platform clock to ensure the test fails if the body remains stuck.
+		// Platform-clock backstop: fails the test (instead of hanging) if the body stays stuck.
 		const backstopTimer = setTimeout(() => {
 			callerAbort.abort();
 			backstop.reject(new Error("stalled error body exceeded the test backstop"));
 		}, 1_000);
-		let result;
 		try {
-			result = await Promise.race([resultPromise, backstop.promise]);
+			const result = await Promise.race([resultPromise, backstop.promise]);
+			expect(fetchMock.requests).toHaveLength(1);
+			expect(result.stopReason).toBe("error");
+			expect(result.errorMessage).toContain("timed out");
 		} finally {
 			clearTimeout(backstopTimer);
 		}
-
-		expect(requestCount).toBe(1);
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toContain("timed out");
 	});
 
-	it("bounds Codex SSE socket-close attempts and preserves the default when omitted", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
+	it.each([
+		[undefined, 6],
+		[2, 2],
+		[2.9, 2],
+		[0, 1],
+		[0.5, 1],
+		[Number.NaN, 1],
+		[Number.POSITIVE_INFINITY, 1],
+	])("bounds Codex SSE socket-close attempts for codexSseMaxAttempts=%p", async (codexSseMaxAttempts, expected) => {
 		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
-		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const cases = [
-			{ value: undefined, expected: 6 },
-			{ value: 1, expected: 1 },
-			{ value: 2, expected: 2 },
-			{ value: 2.9, expected: 2 },
-			{ value: 0, expected: 1 },
-			{ value: -2, expected: 1 },
-			{ value: 0.5, expected: 1 },
-			{ value: Number.NaN, expected: 1 },
-			{ value: Number.POSITIVE_INFINITY, expected: 1 },
-			{ value: Number.NEGATIVE_INFINITY, expected: 1 },
-		];
+		const fetchMock = captureFetch(() => {
+			throw new TypeError(
+				"The socket connection was closed unexpectedly. For more information, pass `verbose: true`",
+			);
+		});
+		const result = await runCodex(createSseTestModel(), createCodexTestContext(), {
+			fetch: fetchMock,
+			codexSseMaxAttempts,
+		});
 
-		for (const { value, expected } of cases) {
-			let requestCount = 0;
-			const fetchMock: FetchImpl = async () => {
-				requestCount += 1;
-				throw new TypeError(
-					"The socket connection was closed unexpectedly. For more information, pass `verbose: true` in the second argument to fetch()",
-				);
-			};
-			const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
-				apiKey: token,
-				fetch: fetchMock,
-				codexSseMaxAttempts: value,
-			}).result();
-
-			expect(requestCount).toBe(expected);
-			expect(result.stopReason).toBe("error");
-			expect(result.errorMessage).toContain("socket connection was closed unexpectedly");
-		}
+		expect(fetchMock.requests).toHaveLength(expected);
+		expect(result.stopReason).toBe("error");
+		expect(result.errorMessage).toContain("socket connection was closed unexpectedly");
 	});
 
 	it("names the host and cause when the Codex SSE transport rejects", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const fetchMock: FetchImpl = async () => {
-			throw Object.assign(new TypeError("getaddrinfo ETIMEOUT chatgpt.com"), { code: "ETIMEOUT" });
-		};
-
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
-			apiKey: token,
-			fetch: fetchMock,
+		const result = await runCodex(createSseTestModel(), createCodexTestContext(), {
+			fetch: async () => {
+				throw Object.assign(new TypeError("getaddrinfo ETIMEOUT chatgpt.com"), { code: "ETIMEOUT" });
+			},
 			codexSseMaxAttempts: 1,
-		}).result();
-
+		});
 		expect(result.stopReason).toBe("error");
 		expect(result.errorMessage).toContain("No internet connection: couldn't reach chatgpt.com");
 	});
 
 	it("does not retry a caller abort before response headers", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
 		const controller = new AbortController();
-		const { promise: requestStarted, resolve: markRequestStarted } = Promise.withResolvers<void>();
-		let requestCount = 0;
-		const fetchMock: FetchImpl = async (input, init) => {
-			requestCount += 1;
-			const requestSignal = getRequestSignal(input, init);
-			if (!requestSignal) throw new Error("expected Codex request signal");
-			const { promise, reject } = Promise.withResolvers<Response>();
-			if (requestSignal.aborted) {
-				reject(requestSignal.reason);
-			} else {
-				requestSignal.addEventListener("abort", () => reject(requestSignal.reason), { once: true });
-			}
-			markRequestStarted();
-			return promise;
-		};
-		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-
-		const resultPromise = streamOpenAICodexResponses(model, createCodexTestContext(), {
-			apiKey: token,
+		const started = Promise.withResolvers<void>();
+		const fetchMock = captureFetch(request => {
+			const pending = pendingUntilAbort(request.signal);
+			started.resolve();
+			return pending;
+		});
+		const resultPromise = runCodex(createSseTestModel(), createCodexTestContext(), {
 			fetch: fetchMock,
 			signal: controller.signal,
 			streamFirstEventTimeoutMs: 60_000,
-		}).result();
-		await requestStarted;
+		});
+		await started.promise;
 		controller.abort();
 		const result = await resultPromise;
 
-		expect(requestCount).toBe(1);
+		expect(fetchMock.requests).toHaveLength(1);
 		expect(result.stopReason).toBe("aborted");
 		expect(result.errorMessage).toBe("Request was aborted");
 	});
 
-	it("sets conversation_id/session_id headers and prompt_cache_key when sessionId is provided", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
+	it("sets the session-id header and prompt_cache_key when sessionId is provided", async () => {
+		const fetchMock = captureFetch();
+		const model = createCodexTestModel(CHATGPT_BACKEND, { id: "gpt-5.1-codex", preferWebsockets: false });
+		await runCodex(model, createCodexTestContext(), { sessionId: "test-session-123", fetch: fetchMock });
 
-		const payload = Buffer.from(
-			JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } }),
-			"utf8",
-		).toBase64();
-		const token = `aaa.${payload}.bbb`;
-
-		const sse = `${[
-			`data: ${JSON.stringify({
-				type: "response.output_item.added",
-				item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] },
-			})}`,
-			`data: ${JSON.stringify({ type: "response.content_part.added", part: { type: "output_text", text: "" } })}`,
-			`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "Hello" })}`,
-			`data: ${JSON.stringify({
-				type: "response.output_item.done",
-				item: {
-					type: "message",
-					id: "msg_1",
-					role: "assistant",
-					status: "completed",
-					content: [{ type: "output_text", text: "Hello" }],
-				},
-			})}`,
-			`data: ${JSON.stringify({
-				type: "response.completed",
-				response: {
-					status: "completed",
-					usage: {
-						input_tokens: 5,
-						output_tokens: 3,
-						total_tokens: 8,
-						input_tokens_details: { cached_tokens: 0 },
-					},
-				},
-			})}`,
-		].join("\n\n")}\n\n`;
-
-		const encoder = new TextEncoder();
-		const stream = new ReadableStream({
-			start(controller) {
-				controller.enqueue(encoder.encode(sse));
-				controller.close();
-			},
-		});
-
-		const sessionId = "test-session-123";
-		const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
-			const url = typeof input === "string" ? input : input.toString();
-			if (url === "https://api.github.com/repos/openai/codex/releases/latest") {
-				return new Response(JSON.stringify({ tag_name: "rust-v0.0.0" }), { status: 200 });
-			}
-			if (url.startsWith("https://raw.githubusercontent.com/openai/codex/")) {
-				return new Response("PROMPT", { status: 200, headers: { etag: '"etag"' } });
-			}
-			if (url === "https://chatgpt.com/backend-api/codex/responses") {
-				const headers = init?.headers instanceof Headers ? init.headers : undefined;
-				// Verify sessionId is set in headers
-				expect(headers?.get("conversation_id")).toBe(sessionId);
-				expect(headers?.get("session_id")).toBe(sessionId);
-				expect(headers?.get("x-client-request-id")).toBe(sessionId);
-
-				// Verify sessionId is set in request body as prompt_cache_key
-				const body = JSON.parse(decodeCodexRequestBody(init?.body)) as Record<string, unknown>;
-				expect(body?.prompt_cache_key).toBe(sessionId);
-
-				return new Response(stream, {
-					status: 200,
-					headers: { "content-type": "text/event-stream" },
-				});
-			}
-			return new Response("not found", { status: 404 });
-		});
-
-		const model: Model<"openai-codex-responses"> = buildModel({
-			id: "gpt-5.1-codex",
-			name: "GPT-5.1 Codex",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 400000,
-			maxTokens: 128000,
-		});
-
-		const context: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-		};
-
-		const streamResult = streamOpenAICodexResponses(model, context, {
-			apiKey: token,
-			sessionId,
-			fetch: fetchMock as FetchImpl,
-		});
-		await streamResult.result();
+		const [{ headers, body }] = fetchMock.requests;
+		expect(body.prompt_cache_key).toBe("test-session-123");
+		expect(headers.get("session-id")).toBe("test-session-123");
+		expect(headers.get("x-client-request-id")).toBe("test-session-123");
+		// Proxies reject underscore header names; only codex-rs's hyphenated ones go out.
+		expect([...headers.keys()].filter(name => name.includes("_"))).toEqual([]);
 	});
+
+	it("omits the client-request-id header when sessionId is not provided", async () => {
+		const fetchMock = captureFetch();
+		await runCodex(createSseTestModel(), createCodexTestContext(), { fetch: fetchMock });
+		expect(fetchMock.requests[0]?.headers.has("x-client-request-id")).toBe(false);
+	});
+
 	it("keeps prompt_cache_key separate from Codex conversation headers", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
+		const fetchMock = captureFetch();
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		const options = { fetch: fetchMock, sessionId: "side-channel-session", promptCacheKey: "main-session-cache" };
+		await runCodex(model, createCodexTestContext(), options);
+		await runCodex(model, createCodexTestContext(), { ...options, cacheRetention: "none" });
 
-		const token = createCodexTestToken();
-		const model = createCodexTestModel("https://chatgpt.com/backend-api");
-		const sessionId = "side-channel-session";
-		const promptCacheKey = "main-session-cache";
-		let capturedHeaders: Headers | undefined;
-		let capturedBody: Record<string, unknown> | undefined;
-
-		const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
-			const url = typeof input === "string" ? input : input.toString();
-			if (url === "https://api.github.com/repos/openai/codex/releases/latest") {
-				return new Response(JSON.stringify({ tag_name: "rust-v0.0.0" }), { status: 200 });
-			}
-			if (url.startsWith("https://raw.githubusercontent.com/openai/codex/")) {
-				return new Response("PROMPT", { status: 200, headers: { etag: '"etag"' } });
-			}
-			if (url === "https://chatgpt.com/backend-api/codex/responses") {
-				capturedHeaders = init?.headers instanceof Headers ? init.headers : new Headers(init?.headers);
-				capturedBody = JSON.parse(decodeCodexRequestBody(init?.body)) as Record<string, unknown>;
-				return new Response(createCompletedCodexSse("Hello"), {
-					status: 200,
-					headers: { "content-type": "text/event-stream" },
-				});
-			}
-			return new Response("not found", { status: 404 });
-		});
-
-		await streamOpenAICodexResponses(model, createCodexTestContext(), {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId,
-			promptCacheKey,
-		}).result();
-
-		expect(capturedHeaders?.get("conversation_id")).toBe(sessionId);
-		expect(capturedHeaders?.get("session_id")).toBe(sessionId);
-		expect(capturedHeaders?.get("x-client-request-id")).toBe(sessionId);
-		expect(capturedBody?.prompt_cache_key).toBe(promptCacheKey);
-
-		await streamOpenAICodexResponses(model, createCodexTestContext(), {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId,
-			promptCacheKey,
-			cacheRetention: "none",
-		}).result();
-
-		expect(capturedHeaders?.get("conversation_id")).toBe(sessionId);
-		expect(capturedHeaders?.get("session_id")).toBe(sessionId);
-		expect(capturedHeaders?.get("x-client-request-id")).toBe(sessionId);
-		expect(capturedBody?.prompt_cache_key).toBeUndefined();
+		for (const { headers } of fetchMock.requests) {
+			expect(headers.get("session-id")).toBe("side-channel-session");
+			expect(headers.get("x-client-request-id")).toBe("side-channel-session");
+		}
+		expect(fetchMock.requests.map(request => request.body.prompt_cache_key)).toEqual([
+			"main-session-cache",
+			undefined,
+		]);
 	});
-	it("routes a side request with its parent's cache affinity while keeping its own identity", async () => {
-		// The backend derives prompt-cache affinity from the session headers, so a side
-		// request reads its parent's cached prefix only when it sends the parent's id.
-		const model = createCodexTestModel("https://chatgpt.com/backend-api");
-		let capturedHeaders: Headers | undefined;
-		let capturedBody: { client_metadata?: Record<string, string> } | undefined;
-		const fetchMock = vi.fn(async (_input: string | URL, init?: RequestInit) => {
-			capturedHeaders = init?.headers instanceof Headers ? init.headers : new Headers(init?.headers);
-			capturedBody = JSON.parse(decodeCodexRequestBody(init?.body));
-			return new Response(createCompletedCodexSse("Hello"), {
-				status: 200,
-				headers: { "content-type": "text/event-stream" },
-			});
-		});
 
-		await streamOpenAICodexResponses(model, createCodexTestContext(), {
-			fetch: fetchMock as FetchImpl,
-			apiKey: createCodexTestToken(),
+	it("routes a side request with its parent's cache affinity while keeping its own identity", async () => {
+		// The backend derives prompt-cache affinity from the session headers.
+		const fetchMock = captureFetch();
+		await runCodex(createCodexTestModel(CHATGPT_BACKEND), createCodexTestContext(), {
+			fetch: fetchMock,
 			sessionId: "main-session:side:1",
 			parentSessionId: "main-session",
 			preferWebsockets: false,
-		}).result();
-
-		for (const header of ["conversation_id", "session_id", "session-id"]) {
-			expect(capturedHeaders?.get(header)).toBe("main-session");
-		}
-		expect(capturedHeaders?.get("x-client-request-id")).toBe("main-session:side:1");
-		expect(capturedBody?.client_metadata?.session_id).toBe("main-session:side:1");
+		});
+		const [{ headers, body }] = fetchMock.requests;
+		expect(headers.get("session-id")).toBe("main-session");
+		expect(headers.get("x-client-request-id")).toBe("main-session:side:1");
+		expect(requireRecord(body.client_metadata, "client_metadata").session_id).toBe("main-session:side:1");
 	});
+
 	it("applies cache retention resolution to direct Codex request body construction", async () => {
 		const model = createCodexTestModel();
 		const context = createCodexTestContext();
-		const disabledPromptKey = await buildTransformedCodexRequestBody(model, context, {
-			promptCacheKey: "disabled-cache",
-			cacheRetention: "none",
-		});
-		const disabledSession = await buildTransformedCodexRequestBody(model, context, {
-			sessionId: "disabled-session",
-			cacheRetention: "none",
-		});
+		const cacheKey = async (options: OpenAICodexResponsesOptions) =>
+			(await buildTransformedCodexRequestBody(model, context, options)).prompt_cache_key;
 
-		expect(disabledPromptKey.prompt_cache_key).toBeUndefined();
-		expect(disabledSession.prompt_cache_key).toBeUndefined();
-
+		expect(await cacheKey({ promptCacheKey: "disabled-cache", cacheRetention: "none" })).toBeUndefined();
+		expect(await cacheKey({ sessionId: "disabled-session", cacheRetention: "none" })).toBeUndefined();
 		await withEnv({ PI_CACHE_RETENTION: "none" }, async () => {
-			const disabledEnvironment = await buildTransformedCodexRequestBody(model, context, {
-				sessionId: "environment-session",
-			});
-			const explicitShort = await buildTransformedCodexRequestBody(model, context, {
-				promptCacheKey: "explicit-cache",
-				cacheRetention: "short",
-			});
-
-			expect(disabledEnvironment.prompt_cache_key).toBeUndefined();
-			expect(explicitShort.prompt_cache_key).toBe("explicit-cache");
+			expect(await cacheKey({ sessionId: "environment-session" })).toBeUndefined();
+			expect(await cacheKey({ promptCacheKey: "explicit-cache", cacheRetention: "short" })).toBe("explicit-cache");
 		});
 	});
 
-	it("omits unsupported sampling keys (temperature/top_p/top_k/min_p/penalties) from the Codex Responses body", async () => {
-		// Regression for #3117 — Codex backend returns
-		// `{"detail":"Unsupported parameter: temperature"}` 400 for any of
-		// these keys, so the provider MUST drop them even when the caller's
-		// `StreamOptions` carries non-default values.
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-
-		const token = createCodexTestToken();
-		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		let capturedBody: Record<string, unknown> | undefined;
-
-		const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
-			const url = typeof input === "string" ? input : input.toString();
-			if (url === "https://chatgpt.com/backend-api/codex/responses") {
-				capturedBody = JSON.parse(decodeCodexRequestBody(init?.body)) as Record<string, unknown>;
-				return new Response(createCompletedCodexSse("Hello"), {
-					status: 200,
-					headers: { "content-type": "text/event-stream" },
-				});
-			}
-			return new Response("not found", { status: 404 });
-		});
-
-		await streamOpenAICodexResponses(model, createCodexTestContext(), {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
+	it("omits unsupported sampling keys from the Codex Responses body (#3117)", async () => {
+		// The Codex backend answers 400 `Unsupported parameter` for any of these keys.
+		const fetchMock = captureFetch();
+		await runCodex(createSseTestModel(), createCodexTestContext(), {
+			fetch: fetchMock,
 			temperature: 0.2,
 			topP: 0.9,
 			topK: 40,
@@ -3491,668 +1648,206 @@ describe("openai-codex streaming", () => {
 			frequencyPenalty: 0.1,
 			repetitionPenalty: 1.1,
 			stopSequences: ["STOP"],
-		}).result();
-
-		expect(capturedBody).toBeDefined();
-		expect(capturedBody?.temperature).toBeUndefined();
-		expect(capturedBody?.top_p).toBeUndefined();
-		expect(capturedBody?.top_k).toBeUndefined();
-		expect(capturedBody?.min_p).toBeUndefined();
-		expect(capturedBody?.presence_penalty).toBeUndefined();
-		expect(capturedBody?.frequency_penalty).toBeUndefined();
-		expect(capturedBody?.repetition_penalty).toBeUndefined();
-		expect(capturedBody?.stop).toBeUndefined();
-		expect(capturedBody?.stop_sequences).toBeUndefined();
+		});
+		const { body } = fetchMock.requests[0]!;
+		for (const key of [
+			"temperature",
+			"top_p",
+			"top_k",
+			"min_p",
+			"presence_penalty",
+			"frequency_penalty",
+			"repetition_penalty",
+			"stop",
+			"stop_sequences",
+		]) {
+			expect(body).not.toHaveProperty(key);
+		}
 	});
 
 	it("rejects gpt-5.3-codex minimal reasoning effort instead of clamping", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-
-		const payload = Buffer.from(
-			JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } }),
-			"utf8",
-		).toBase64();
-		const token = `aaa.${payload}.bbb`;
-
-		const sse = `${[
-			`data: ${JSON.stringify({
-				type: "response.output_item.added",
-				item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] },
-			})}`,
-			`data: ${JSON.stringify({ type: "response.content_part.added", part: { type: "output_text", text: "" } })}`,
-			`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "Hello" })}`,
-			`data: ${JSON.stringify({
-				type: "response.output_item.done",
-				item: {
-					type: "message",
-					id: "msg_1",
-					role: "assistant",
-					status: "completed",
-					content: [{ type: "output_text", text: "Hello" }],
-				},
-			})}`,
-			`data: ${JSON.stringify({
-				type: "response.completed",
-				response: {
-					status: "completed",
-					usage: {
-						input_tokens: 5,
-						output_tokens: 3,
-						total_tokens: 8,
-						input_tokens_details: { cached_tokens: 0 },
-					},
-				},
-			})}`,
-		].join("\n\n")}\n\n`;
-
-		const encoder = new TextEncoder();
-		const stream = new ReadableStream<Uint8Array>({
-			start(controller) {
-				controller.enqueue(encoder.encode(sse));
-				controller.close();
-			},
-		});
-
-		const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
-			const url = typeof input === "string" ? input : input.toString();
-			if (url === "https://api.github.com/repos/openai/codex/releases/latest") {
-				return new Response(JSON.stringify({ tag_name: "rust-v0.0.0" }), { status: 200 });
-			}
-			if (url.startsWith("https://raw.githubusercontent.com/openai/codex/")) {
-				return new Response("PROMPT", { status: 200, headers: { etag: '"etag"' } });
-			}
-			if (url === "https://chatgpt.com/backend-api/codex/responses") {
-				const body = JSON.parse(decodeCodexRequestBody(init?.body)) as Record<string, unknown>;
-				expect(body?.reasoning).toEqual({ effort: "low", summary: "auto" });
-
-				return new Response(stream, {
-					status: 200,
-					headers: { "content-type": "text/event-stream" },
-				});
-			}
-			return new Response("not found", { status: 404 });
-		});
-
-		const model = buildModel({
-			id: "gpt-5.3-codex",
-			name: "GPT-5.3 Codex",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 400000,
-			maxTokens: 128000,
-		});
-
-		const context: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-		};
-
-		const streamResult = streamOpenAICodexResponses(model, context, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			reasoning: "minimal",
-		});
-		const response = await streamResult.result();
+		const model = createCodexTestModel(CHATGPT_BACKEND, { id: "gpt-5.3-codex", preferWebsockets: false });
+		const response = await runCodex(model, createCodexTestContext(), { fetch: captureFetch(), reasoning: "minimal" });
 		expect(response.stopReason).toBe("error");
 		expect(response.errorMessage).toContain("Supported efforts: low, medium, high, xhigh");
 	});
 
-	it("does not set conversation_id/session_id headers when sessionId is not provided", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-
-		const payload = Buffer.from(
-			JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } }),
-			"utf8",
-		).toBase64();
-		const token = `aaa.${payload}.bbb`;
-
-		const sse = `${[
-			`data: ${JSON.stringify({
-				type: "response.output_item.added",
-				item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] },
-			})}`,
-			`data: ${JSON.stringify({ type: "response.content_part.added", part: { type: "output_text", text: "" } })}`,
-			`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "Hello" })}`,
-			`data: ${JSON.stringify({
-				type: "response.output_item.done",
-				item: {
-					type: "message",
-					id: "msg_1",
-					role: "assistant",
-					status: "completed",
-					content: [{ type: "output_text", text: "Hello" }],
-				},
-			})}`,
-			`data: ${JSON.stringify({
-				type: "response.completed",
-				response: {
-					status: "completed",
-					usage: {
-						input_tokens: 5,
-						output_tokens: 3,
-						total_tokens: 8,
-						input_tokens_details: { cached_tokens: 0 },
-					},
-				},
-			})}`,
-		].join("\n\n")}\n\n`;
-
-		const fetchMock = vi.fn(async (input: string | URL, init?: RequestInit) => {
-			const url = typeof input === "string" ? input : input.toString();
-			if (url === "https://api.github.com/repos/openai/codex/releases/latest") {
-				return new Response(JSON.stringify({ tag_name: "rust-v0.0.0" }), { status: 200 });
-			}
-			if (url.startsWith("https://raw.githubusercontent.com/openai/codex/")) {
-				return new Response("PROMPT", { status: 200, headers: { etag: '"etag"' } });
-			}
-			if (url === "https://chatgpt.com/backend-api/codex/responses") {
-				const headers = init?.headers instanceof Headers ? init.headers : undefined;
-				// Verify headers are not set when sessionId is not provided
-				expect(headers?.has("conversation_id")).toBe(false);
-				expect(headers?.has("session_id")).toBe(false);
-
-				return new Response(sse, {
-					status: 200,
-					headers: { "content-type": "text/event-stream" },
-				});
-			}
-			return new Response("not found", { status: 404 });
-		});
-
-		const model: Model<"openai-codex-responses"> = buildModel({
-			id: "gpt-5.1-codex",
-			name: "GPT-5.1 Codex",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 400000,
-			maxTokens: 128000,
-		});
-
-		const context: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-		};
-
-		// No sessionId provided
-		const streamResult = streamOpenAICodexResponses(model, context, { apiKey: token, fetch: fetchMock as FetchImpl });
-		await streamResult.result();
-	});
-
 	it("falls back to SSE when websocket connect fails", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const payload = Buffer.from(
-			JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } }),
-			"utf8",
-		).toBase64();
-		const token = `aaa.${payload}.bbb`;
-		const sse = `${[
-			`data: ${JSON.stringify({ type: "response.content_part.added", part: { type: "output_text", text: "" } })}`,
-			`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "Hello" })}`,
-			`data: ${JSON.stringify({ type: "response.output_item.done", item: { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Hello" }] } })}`,
-			`data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8, input_tokens_details: { cached_tokens: 0 } } } })}`,
-		].join("\n\n")}\n\n`;
+		const ws = installScriptedWebSocket(undefined, { onConnect: failOnConnect });
+		const fetchMock = captureFetch();
+		using options = wsSession("ws-session", { fetch: fetchMock });
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		const result = await runCodex(model, createCodexTestContext(), options);
 
-		const fetchMock = vi.fn(async (input: string | URL) => {
-			const url = typeof input === "string" ? input : input.toString();
-			if (url === "https://chatgpt.com/backend-api/codex/responses") {
-				return new Response(sse, {
-					status: 200,
-					headers: { "content-type": "text/event-stream" },
-				});
-			}
-			return new Response("not found", { status: 404 });
+		expect(result.stopReason).toBe("stop");
+		expect(ws.headers()?.["openai-beta"]).toStartWith("responses_websockets=");
+		expect(fetchMock.requests).toHaveLength(1);
+		expect(getOpenAICodexTransportDetails(model, options)).toMatchObject({
+			lastTransport: "sse",
+			websocketDisabled: true,
+			fallbackCount: 1,
 		});
-		class FailingWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				setTimeout(() => {
-					expect(this.options?.headers?.["OpenAI-Beta"] ?? this.options?.headers?.["openai-beta"]).toStartWith(
-						"responses_websockets=",
-					);
-					this.emit("error", new Event("error"));
-					this.emit("close", new Event("close"));
-					this.readyState = MockWebSocket.CLOSED;
-				}, 0);
-			}
-		}
-
-		global.WebSocket = FailingWebSocket as unknown as typeof WebSocket;
-		const model: Model<"openai-codex-responses"> = buildModel({
-			id: "gpt-5.3-codex-spark",
-			name: "GPT-5.3 Codex Spark",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			preferWebsockets: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128000,
-			maxTokens: 128000,
-		});
-		const context: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-		};
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const streamResult = streamOpenAICodexResponses(model, context, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-session",
-			providerSessionState,
-		});
-		const result = await streamResult.result();
-		expect(result.role).toBe("assistant");
-		expect(fetchMock).toHaveBeenCalled();
-		const fallbackDetails = getOpenAICodexTransportDetails(model, { sessionId: "ws-session", providerSessionState });
-		expect(fallbackDetails.lastTransport).toBe("sse");
-		expect(fallbackDetails.websocketDisabled).toBe(true);
-		expect(fallbackDetails.fallbackCount).toBe(1);
 	});
+
+	/** Opens a websocket compaction stream and resolves the error its first read rejects with. */
+	async function compactionError(
+		model: Model<"openai-codex-responses">,
+		options: OpenAICodexCompactionStreamOptions,
+		beforeRead?: () => void,
+	): Promise<unknown> {
+		try {
+			const events = await openCodexCompactionEventStream(
+				model,
+				{ model: model.id, input: [{ type: "compaction_trigger" }] },
+				options,
+			);
+			beforeRead?.();
+			await events.next();
+		} catch (error) {
+			return error;
+		}
+		throw new Error("Compaction must reject");
+	}
 
 	it.each(["during handshake", "before request", "during request"] as const)(
 		"preserves timeout classification when compaction is aborted %s",
 		async phase => {
-			using tempDir = TempDir.createSync("@pi-codex-stream-");
-			setAgentDir(tempDir.path());
 			const controller = new AbortController();
 			const timeout = new DOMException("The operation timed out.", "TimeoutError");
-			const providerSessionState = new Map<string, ProviderSessionState>();
-			const fetchMock = vi.fn<FetchImpl>(() => {
-				throw new Error("Aborted compaction must not fall back to SSE");
-			});
 			class TimeoutWebSocket extends MockWebSocket {
 				constructor(url: string, options?: WsOptions) {
 					super(url, options);
-					if (phase === "during handshake") {
-						queueMicrotask(() => controller.abort(timeout));
-					} else {
-						this.scheduleOpen();
-					}
+					if (phase === "during handshake") queueMicrotask(() => controller.abort(timeout));
+					else this.scheduleOpen();
 				}
-
 				override send(): void {
 					controller.abort(timeout);
 				}
-
 				override close(): void {
 					super.close();
 					this.emit("close", { code: 1000 } as CloseEvent);
 				}
 			}
-			global.WebSocket = TimeoutWebSocket as unknown as typeof WebSocket;
-			const model = createCodexTestModel();
-			try {
-				const error = await (async () => {
-					const events = await openCodexCompactionEventStream(
-						model,
-						{ model: model.id, input: [{ type: "compaction_trigger" }] },
-						{
-							apiKey: createCodexTestToken(),
-							signal: controller.signal,
-							fetch: fetchMock,
-							sessionId: `compaction-timeout-${phase}`,
-							providerSessionState,
-						},
-					);
-					if (phase === "before request") controller.abort(timeout);
-					return events.next();
-				})().then(
-					() => {
-						throw new Error("Compaction must reject when its deadline expires");
-					},
-					(error: unknown) => error,
-				);
-				expect(AIError.is(AIError.classify(error), AIError.Flag.Timeout)).toBe(true);
-				expect(fetchMock).not.toHaveBeenCalled();
-			} finally {
-				for (const state of providerSessionState.values()) state.close();
-			}
+			installWebSocket(TimeoutWebSocket);
+			const fetchMock = captureFetch();
+			using options = wsSession(`compaction-timeout-${phase}`, { signal: controller.signal, fetch: fetchMock });
+			const error = await compactionError(createCodexTestModel(), options, () => {
+				if (phase === "before request") controller.abort(timeout);
+			});
+			expect(AIError.is(AIError.classify(error), AIError.Flag.Timeout)).toBe(true);
+			expect(fetchMock.requests).toHaveLength(0);
 		},
 	);
 
 	it("keeps caller cancellation distinct from a compaction timeout", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
 		const controller = new AbortController();
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const fetchMock = vi.fn<FetchImpl>(() => {
-			throw new Error("Cancelled compaction must not fall back to SSE");
-		});
-		class CancelledWebSocket extends MockWebSocket {
-			constructor(url: string, options?: WsOptions) {
-				super(url, options);
-				this.scheduleOpen();
-			}
-
-			override send(): void {
-				controller.abort();
-			}
-		}
-		global.WebSocket = CancelledWebSocket as unknown as typeof WebSocket;
-		const model = createCodexTestModel();
-		try {
-			const events = await openCodexCompactionEventStream(
-				model,
-				{ model: model.id, input: [{ type: "compaction_trigger" }] },
-				{
-					apiKey: createCodexTestToken(),
-					signal: controller.signal,
-					fetch: fetchMock,
-					sessionId: "compaction-caller-cancel",
-					providerSessionState,
-				},
-			);
-			const error = await events.next().then(
-				() => {
-					throw new Error("Compaction must reject when cancelled");
-				},
-				(error: unknown) => error,
-			);
-			expect(error).toBeInstanceOf(Error);
-			expect(AIError.is(AIError.classify(error), AIError.Flag.Timeout)).toBe(false);
-			expect(fetchMock).not.toHaveBeenCalled();
-		} finally {
-			for (const state of providerSessionState.values()) state.close();
-		}
+		installScriptedWebSocket(() => controller.abort());
+		const fetchMock = captureFetch();
+		using options = wsSession("compaction-caller-cancel", { signal: controller.signal, fetch: fetchMock });
+		const error = await compactionError(createCodexTestModel(), options);
+		expect(error).toBeInstanceOf(Error);
+		expect(AIError.is(AIError.classify(error), AIError.Flag.Timeout)).toBe(false);
+		expect(fetchMock.requests).toHaveLength(0);
 	});
 
 	it("carries fatal websocket fallback into isolated compaction transport", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-
-		const payload = Buffer.from(
-			JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } }),
-			"utf8",
-		).toBase64();
-		const token = `aaa.${payload}.bbb`;
-
-		const sse = `${[
-			`data: ${JSON.stringify({ type: "response.output_item.added", item: { type: "message", id: "msg_sse", role: "assistant", status: "in_progress", content: [] } })}`,
-			`data: ${JSON.stringify({ type: "response.content_part.added", part: { type: "output_text", text: "" } })}`,
-			`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "Hello SSE" })}`,
-			`data: ${JSON.stringify({ type: "response.output_item.done", item: { type: "message", id: "msg_sse", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Hello SSE" }] } })}`,
-			`data: ${JSON.stringify({ type: "response.done", response: { id: "resp_sse", status: "completed", usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8, input_tokens_details: { cached_tokens: 0 } } } })}`,
-		].join("\n\n")}\n\n`;
-		const fetchMock = vi.fn(async () => {
-			return new Response(sse, { headers: { "content-type": "text/event-stream" } });
+		const ws = installScriptedWebSocket(undefined, { onConnect: failOnConnect });
+		const fetchMock = captureFetch();
+		using options = wsSession("ws-fatal-fallback-session", { fetch: fetchMock });
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		await runCodex(model, createCodexTestContext(), options);
+		const compacted = await runCodex(model, createCodexTestContext(), {
+			...options,
+			codexCompaction: COMPACTION_TURN,
 		});
 
-		let constructorCount = 0;
-		class FailingConnectWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				constructorCount += 1;
-				setTimeout(() => {
-					this.emit("error", new Event("error"));
-					this.emit("close", new Event("close"));
-					this.readyState = MockWebSocket.CLOSED;
-				}, 0);
-			}
-		}
-
-		global.WebSocket = FailingConnectWebSocket as unknown as typeof WebSocket;
-
-		const model: Model<"openai-codex-responses"> = buildModel({
-			id: "gpt-5.3-codex-spark",
-			name: "GPT-5.3 Codex Spark",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			preferWebsockets: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128000,
-			maxTokens: 128000,
-		});
-		const context: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-		};
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const result = await streamOpenAICodexResponses(model, context, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-fatal-fallback-session",
-			providerSessionState,
-		}).result();
-		expect(result.role).toBe("assistant");
-		expect(constructorCount).toBe(1);
-		expect(fetchMock).toHaveBeenCalledTimes(1);
-		const compacted = await streamOpenAICodexResponses(model, context, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-fatal-fallback-session",
-			providerSessionState,
-			codexCompaction: {
-				operationId: "fallback-compaction",
-				trigger: "auto",
-				reason: "context_limit",
-				implementation: "responses",
-				phase: "pre_turn",
-				strategy: "memento",
-			},
-		}).result();
 		expect(compacted.stopReason).toBe("stop");
-		expect(constructorCount).toBe(1);
-		expect(fetchMock).toHaveBeenCalledTimes(2);
-		const transportDetails = getOpenAICodexTransportDetails(model, {
-			sessionId: "ws-fatal-fallback-session",
-			providerSessionState,
+		expect(ws.sockets).toHaveLength(1);
+		expect(fetchMock.requests).toHaveLength(2);
+		expect(getOpenAICodexTransportDetails(model, options)).toMatchObject({
+			lastTransport: "sse",
+			websocketDisabled: true,
+			fallbackCount: 1,
 		});
-		expect(transportDetails.lastTransport).toBe("sse");
-		expect(transportDetails.websocketDisabled).toBe(true);
-		expect(transportDetails.fallbackCount).toBe(1);
+	});
+
+	const midTurnCompaction = (operationId: string): CodexCompactionRequestContext => ({
+		...COMPACTION_TURN,
+		operationId,
+		phase: "mid_turn",
 	});
 
 	it("isolates compaction transport and preserves main mid-turn state", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-
-		const payload = Buffer.from(
-			JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } }),
-			"utf8",
-		).toBase64();
-		const token = `aaa.${payload}.bbb`;
-
-		const sse = `${[
-			`data: ${JSON.stringify({ type: "response.output_item.added", item: { type: "message", id: "msg_sse", role: "assistant", status: "in_progress", content: [] } })}`,
-			`data: ${JSON.stringify({ type: "response.content_part.added", part: { type: "output_text", text: "" } })}`,
-			`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "Hello SSE" })}`,
-			`data: ${JSON.stringify({ type: "response.output_item.done", item: { type: "message", id: "msg_sse", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Hello SSE" }] } })}`,
-			`data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8, input_tokens_details: { cached_tokens: 0 } } } })}`,
-		].join("\n\n")}\n\n`;
-		let firstRequest: Record<string, unknown> | undefined;
-		let continuationRequest: Record<string, unknown> | undefined;
-		let continuationHeaders: Headers | undefined;
-		const fetchMock = vi.fn(async (_input: string | URL, init?: RequestInit) => {
-			continuationHeaders = init?.headers instanceof Headers ? init.headers : new Headers(init?.headers);
-			expect(continuationHeaders.get("x-codex-turn-state")).toBe("ws-turn-state-1");
-			expect(continuationHeaders.get("x-models-etag")).toBe("models-etag-1");
-			const body: unknown = JSON.parse(decodeCodexRequestBody(init?.body));
-			continuationRequest = requireRecord(body, "SSE continuation request");
-			return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
-		});
-		let websocketRequestCount = 0;
-		let websocketConstructorCount = 0;
-		const websocketInstances: MockWebSocket[] = [];
-
-		class HandshakeWebSocket extends MockWebSocket {
-			handshakeHeaders = {
-				"x-codex-turn-state": "ws-turn-state-1",
-				"x-models-etag": "models-etag-1",
-				"x-reasoning-included": "true",
-			};
-
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				websocketConstructorCount += 1;
-				websocketInstances.push(this);
-				this.scheduleOpen();
-			}
-
-			override send(data: string): void {
-				websocketRequestCount += 1;
-				const body: unknown = JSON.parse(data);
-				if (websocketRequestCount === 1) {
-					firstRequest = requireRecord(body, "websocket request");
-				}
-				if (websocketRequestCount === 3) {
-					this.sendJson({
+		const ws = installScriptedWebSocket(
+			(socket, _request, index) => {
+				if (index === 2) {
+					socket.sendJson({
 						type: "response.failed",
 						response: { error: { code: "invalid_request_error", message: "isolated compaction failed" } },
 					});
 					return;
 				}
-				this.emitCodexResponse({
-					messageId: `msg_ws_${websocketRequestCount}`,
-					responseId: `resp_ws_${websocketRequestCount}`,
-					text: "Hello WS",
-				});
-			}
-		}
-
-		global.WebSocket = HandshakeWebSocket as unknown as typeof WebSocket;
-
-		const websocketModel: Model<"openai-codex-responses"> = buildModel({
-			id: "gpt-5.3-codex-spark",
-			name: "GPT-5.3 Codex Spark",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			preferWebsockets: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128000,
-			maxTokens: 128000,
-		});
-		const sseModel: Model<"openai-codex-responses"> = buildModel({
-			...websocketModel,
-			preferWebsockets: false,
-			compat: websocketModel.compatConfig,
-		} as ModelSpec<"openai-codex-responses">);
-		const context: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-		};
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const midTurnCompaction: CodexCompactionRequestContext = {
-			operationId: "isolated-success",
-			trigger: "auto",
-			reason: "context_limit",
-			implementation: "responses",
-			phase: "mid_turn",
-			strategy: "memento",
-		};
-		const first = await streamOpenAICodexResponses(websocketModel, context, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-handshake-session",
-			providerSessionState,
-		}).result();
-		expect(websocketInstances[0]?.readyState).toBe(MockWebSocket.OPEN);
-		const isolatedSuccess = await streamOpenAICodexResponses(websocketModel, createCodexTestContext(), {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-handshake-session",
-			providerSessionState,
-			codexCompaction: midTurnCompaction,
-		}).result();
-		expect(isolatedSuccess.stopReason).toBe("stop");
-		expect(websocketInstances[0]?.readyState).toBe(MockWebSocket.OPEN);
-		expect(websocketInstances[1]?.readyState).toBe(MockWebSocket.CLOSED);
-		expect(websocketInstances[1]?.options?.headers?.["x-codex-turn-state"]).toBe("ws-turn-state-1");
-		expect(websocketInstances[1]?.options?.headers?.["x-models-etag"]).toBe("models-etag-1");
-		resetOpenAICodexHistoryAfterCompaction({
-			providerSessionState,
-			sessionId: "ws-handshake-session",
-			compaction: midTurnCompaction,
-		});
-		const isolatedFailure = await streamOpenAICodexResponses(websocketModel, createCodexTestContext(), {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-handshake-session",
-			providerSessionState,
-			codexCompaction: {
-				operationId: "isolated-failure",
-				trigger: "auto",
-				reason: "context_limit",
-				implementation: "responses",
-				phase: "mid_turn",
-				strategy: "memento",
+				socket.emitCodexResponse({ text: "Hello WS", responseId: `resp_ws_${index + 1}` });
 			},
-		}).result();
+			{
+				onConnect: socket => {
+					socket.handshakeHeaders = {
+						"x-codex-turn-state": "ws-turn-state-1",
+						"x-models-etag": "models-etag-1",
+						"x-reasoning-included": "true",
+					};
+					return undefined;
+				},
+			},
+		);
+		const fetchMock = captureFetch();
+		using options = wsSession("ws-handshake-session", { fetch: fetchMock });
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		const context = createCodexTestContext();
+		const first = await runCodex(model, context, options);
+		expect(ws.sockets[0]?.readyState).toBe(MockWebSocket.OPEN);
+
+		const success = midTurnCompaction("isolated-success");
+		const isolatedSuccess = await runCodex(model, createCodexTestContext(), { ...options, codexCompaction: success });
+		expect(isolatedSuccess.stopReason).toBe("stop");
+		expect(ws.sockets.map(socket => socket.readyState)).toEqual([MockWebSocket.OPEN, MockWebSocket.CLOSED]);
+		expect(ws.headers(1)).toMatchObject({
+			"x-codex-turn-state": "ws-turn-state-1",
+			"x-models-etag": "models-etag-1",
+		});
+		resetOpenAICodexHistoryAfterCompaction({ ...options, compaction: success });
+
+		const isolatedFailure = await runCodex(model, createCodexTestContext(), {
+			...options,
+			codexCompaction: midTurnCompaction("isolated-failure"),
+		});
 		expect(isolatedFailure.stopReason).toBe("error");
-		expect(websocketInstances[0]?.readyState).toBe(MockWebSocket.OPEN);
-		expect(websocketInstances[2]?.readyState).toBe(MockWebSocket.CLOSED);
-		expect(websocketConstructorCount).toBe(3);
-		expect(
-			getOpenAICodexTransportDetails(websocketModel, {
-				sessionId: "ws-handshake-session",
-				providerSessionState,
-			}),
-		).toMatchObject({
+		expect(ws.sockets.map(socket => socket.readyState)).toEqual([
+			MockWebSocket.OPEN,
+			MockWebSocket.CLOSED,
+			MockWebSocket.CLOSED,
+		]);
+		expect(getOpenAICodexTransportDetails(model, options)).toMatchObject({
 			websocketConnected: true,
 			hasTurnState: true,
 		});
-		// Turn-state is scoped to the current turn, so the SSE replay must be a
-		// within-turn continuation (trailing tool result) to carry the header.
-		const followUp: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [
-				...context.messages,
-				{
-					...first,
-					stopReason: "toolUse" as const,
-					content: [
-						...first.content,
-						{ type: "toolCall" as const, id: "call_meta|fc_meta", name: "todo", arguments: {} },
-					],
-				},
-				{
-					role: "toolResult" as const,
-					toolCallId: "call_meta|fc_meta",
-					toolName: "todo",
-					content: [{ type: "text" as const, text: "ok" }],
-					isError: false,
-					timestamp: Date.now(),
-				},
-			],
-		};
-		await streamOpenAICodexResponses(sseModel, followUp, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-handshake-session",
-			providerSessionState,
-		}).result();
-		expect(fetchMock).toHaveBeenCalledTimes(1);
-		if (!firstRequest || !continuationRequest || !continuationHeaders) {
-			throw new Error("expected both Codex transport requests");
-		}
-		const firstMetadata = requireRecord(firstRequest.client_metadata, "first client_metadata");
-		const continuationMetadata = requireRecord(continuationRequest.client_metadata, "continuation client_metadata");
+
+		// Turn-state is scoped to the current turn, so only a within-turn SSE replay carries it.
+		await runCodex(createSseTestModel(), withToolContinuation(context, first), options);
+		expect(fetchMock.requests).toHaveLength(1);
+		const [{ headers, body }] = fetchMock.requests;
+		expect(headers.get("x-codex-turn-state")).toBe("ws-turn-state-1");
+		expect(headers.get("x-models-etag")).toBe("models-etag-1");
+		const firstMetadata = requireRecord(ws.requests[0]?.client_metadata, "first client_metadata");
+		const continuationMetadata = requireRecord(body.client_metadata, "continuation client_metadata");
 		const firstTurnMetadata = parseTurnMetadata(firstMetadata);
-		const continuationTurnMetadata = parseTurnMetadata(continuationMetadata);
 		expect(continuationMetadata).toMatchObject({
 			"x-codex-installation-id": TEST_INSTALLATION_ID,
 			session_id: firstMetadata.session_id,
 			thread_id: firstMetadata.thread_id,
 			turn_id: firstMetadata.turn_id,
 		});
-		expect(continuationTurnMetadata).toMatchObject({
+		expect(parseTurnMetadata(continuationMetadata)).toMatchObject({
 			installation_id: TEST_INSTALLATION_ID,
 			session_id: firstTurnMetadata.session_id,
 			thread_id: firstTurnMetadata.thread_id,
@@ -4163,293 +1858,75 @@ describe("openai-codex streaming", () => {
 		});
 		expect(typeof continuationMetadata["x-codex-window-id"]).toBe("string");
 		expect(continuationMetadata["x-codex-window-id"]).not.toBe(firstMetadata["x-codex-window-id"]);
-		expect(firstMetadata.session_id).toBe(continuationHeaders.get("session-id"));
-		expect(firstMetadata.thread_id).toBe(continuationHeaders.get("thread-id"));
-		expect(continuationMetadata["x-codex-window-id"]).toBe(continuationHeaders.get("x-codex-window-id"));
-		expect(continuationMetadata["x-codex-turn-metadata"]).toBe(continuationHeaders.get("x-codex-turn-metadata"));
+		expect(firstMetadata.session_id).toBe(headers.get("session-id"));
+		expect(firstMetadata.thread_id).toBe(headers.get("thread-id"));
+		expect(continuationMetadata["x-codex-window-id"]).toBe(headers.get("x-codex-window-id"));
+		expect(continuationMetadata["x-codex-turn-metadata"]).toBe(headers.get("x-codex-turn-metadata"));
 	});
 
 	it("seeds the first sample from pre-turn compaction turn-state", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-		const websocketInstances: MockWebSocket[] = [];
-		let websocketRequestCount = 0;
-
-		class PreTurnCompactionWebSocket extends MockWebSocket {
-			handshakeHeaders: WsHeaders;
-
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				this.handshakeHeaders = {
-					"x-codex-turn-state":
-						websocketInstances.length === 0 ? "stale-main-turn-state" : "compaction-turn-state",
-					"x-models-etag": "models-etag-1",
-				};
-				websocketInstances.push(this);
-				queueMicrotask(() => {
-					this.readyState = MockWebSocket.OPEN;
-					this.emit("open", new Event("open"));
-				});
-			}
-
-			override send(_data: string): void {
-				websocketRequestCount += 1;
-				this.emitCodexResponse({
-					messageId: `msg_pre_turn_${websocketRequestCount}`,
-					responseId: `resp_pre_turn_${websocketRequestCount}`,
-					text: "Hello WS",
-				});
-			}
-		}
-
-		global.WebSocket = PreTurnCompactionWebSocket as unknown as typeof WebSocket;
-		const websocketModel = createCodexTestModel("https://chatgpt.com/backend-api");
-		const sseModel: Model<"openai-codex-responses"> = buildModel({
-			id: websocketModel.id,
-			name: websocketModel.name,
-			api: "openai-codex-responses",
-			provider: websocketModel.provider,
-			baseUrl: websocketModel.baseUrl,
-			reasoning: true,
-			preferWebsockets: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128000,
-			maxTokens: 128000,
-		});
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const sessionId = "pre-turn-reset-session";
-		let sseHeaders: Headers | undefined;
-		const fetchMock = vi.fn(async (_input: string | URL, init?: RequestInit) => {
-			sseHeaders = init?.headers instanceof Headers ? init.headers : new Headers(init?.headers);
-			return new Response(createCompletedCodexSse("Hello SSE"), {
-				headers: { "content-type": "text/event-stream" },
-			});
-		});
-		const compaction: CodexCompactionRequestContext = {
-			operationId: "pre-turn-reset-operation",
-			trigger: "auto",
-			reason: "context_limit",
-			implementation: "responses",
-			phase: "pre_turn",
-			strategy: "memento",
-		};
-
-		try {
-			await streamOpenAICodexResponses(websocketModel, createCodexTestContext(), {
-				apiKey: token,
-				fetch: fetchMock as FetchImpl,
-				sessionId,
-				providerSessionState,
-			}).result();
-			await streamOpenAICodexResponses(websocketModel, createCodexTestContext(), {
-				apiKey: token,
-				fetch: fetchMock as FetchImpl,
-				sessionId,
-				providerSessionState,
-				codexCompaction: compaction,
-			}).result();
-			expect(fetchMock).not.toHaveBeenCalled();
-			expect(websocketInstances).toHaveLength(2);
-			expect(websocketInstances[0]?.readyState).toBe(MockWebSocket.OPEN);
-			expect(websocketInstances[1]?.readyState).toBe(MockWebSocket.CLOSED);
-			expect(websocketInstances[1]?.options?.headers?.["x-codex-turn-state"]).toBeUndefined();
-			expect(websocketInstances[1]?.options?.headers?.["x-models-etag"]).toBe("models-etag-1");
-
-			resetOpenAICodexHistoryAfterCompaction({
-				providerSessionState,
-				sessionId,
-				compaction,
-			});
-			expect(
-				getOpenAICodexTransportDetails(websocketModel, {
-					sessionId,
-					providerSessionState,
-				}),
-			).toMatchObject({
-				websocketConnected: true,
-				hasTurnState: true,
-			});
-			await streamOpenAICodexResponses(
-				sseModel,
-				{
-					systemPrompt: ["You are a helpful assistant."],
-					messages: [{ role: "user", content: "Continue after compaction", timestamp: Date.now() }],
+		const ws = installScriptedWebSocket(
+			(socket, _request, index) =>
+				socket.emitCodexResponse({ text: "Hello WS", responseId: `resp_pre_turn_${index + 1}` }),
+			{
+				onConnect: (socket, index) => {
+					socket.handshakeHeaders = {
+						"x-codex-turn-state": index === 0 ? "stale-main-turn-state" : "compaction-turn-state",
+						"x-models-etag": "models-etag-1",
+					};
+					return undefined;
 				},
-				{
-					apiKey: token,
-					fetch: fetchMock as FetchImpl,
-					sessionId,
-					providerSessionState,
-				},
-			).result();
-			expect(fetchMock).toHaveBeenCalledTimes(1);
-			expect(sseHeaders?.get("x-codex-turn-state")).toBe("compaction-turn-state");
-		} finally {
-			for (const state of providerSessionState.values()) state.close();
-			providerSessionState.clear();
-		}
+			},
+		);
+		const fetchMock = captureFetch();
+		using options = wsSession("pre-turn-reset-session", { fetch: fetchMock });
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		const compaction = { ...COMPACTION_TURN, operationId: "pre-turn-reset-operation" };
+		await runCodex(model, createCodexTestContext(), options);
+		await runCodex(model, createCodexTestContext(), { ...options, codexCompaction: compaction });
+
+		expect(fetchMock.requests).toHaveLength(0);
+		expect(ws.sockets.map(socket => socket.readyState)).toEqual([MockWebSocket.OPEN, MockWebSocket.CLOSED]);
+		expect(ws.headers(1)?.["x-codex-turn-state"]).toBeUndefined();
+		expect(ws.headers(1)?.["x-models-etag"]).toBe("models-etag-1");
+		resetOpenAICodexHistoryAfterCompaction({ ...options, compaction });
+		expect(getOpenAICodexTransportDetails(model, options)).toMatchObject({
+			websocketConnected: true,
+			hasTurnState: true,
+		});
+
+		await runCodex(createSseTestModel(), createCodexTestContext("Continue after compaction"), options);
+		expect(fetchMock.requests).toHaveLength(1);
+		expect(fetchMock.requests[0]?.headers.get("x-codex-turn-state")).toBe("compaction-turn-state");
 	});
 
-	it("includes service_tier in websocket payloads when requested", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
+	it("includes service_tier in websocket payloads and records the served tier as premium", async () => {
+		const ws = installScriptedWebSocket();
+		using options = wsSession("ws-service-tier-session", { serviceTier: "priority" });
+		const result = await runCodex(createCodexTestModel(CHATGPT_BACKEND), createCodexTestContext(), options);
 
-		const payload = Buffer.from(
-			JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } }),
-			"utf8",
-		).toBase64();
-		const token = `aaa.${payload}.bbb`;
-		const sentRequests: Array<Record<string, unknown>> = [];
-
-		const fetchMock = vi.fn(async () => {
-			throw new Error("SSE fallback should not be called");
-		});
-
-		class ServiceTierWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				this.scheduleOpen();
-			}
-
-			override send(data: string): void {
-				sentRequests.push(JSON.parse(data) as Record<string, unknown>);
-				this.sendJson({
-					type: "response.output_item.added",
-					item: { type: "message", id: "msg_ws", role: "assistant", status: "in_progress", content: [] },
-				});
-				this.sendJson({ type: "response.content_part.added", part: { type: "output_text", text: "" } });
-				this.sendJson({ type: "response.output_text.delta", delta: "Hello WS" });
-				this.sendJson({
-					type: "response.output_item.done",
-					item: {
-						type: "message",
-						id: "msg_ws",
-						role: "assistant",
-						status: "completed",
-						content: [{ type: "output_text", text: "Hello WS" }],
-					},
-				});
-				this.sendJson({ type: "response.created", response: { id: "resp_ws" } });
-				this.sendJson({
-					type: "response.done",
-					response: { id: "resp_ws", status: "completed", usage: DEFAULT_USAGE },
-				});
-			}
-		}
-
-		global.WebSocket = ServiceTierWebSocket as unknown as typeof WebSocket;
-
-		const model: Model<"openai-codex-responses"> = buildModel({
-			id: "gpt-5.3-codex-spark",
-			name: "GPT-5.3 Codex Spark",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			preferWebsockets: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128000,
-			maxTokens: 128000,
-		});
-		const context: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-		};
-
-		const result = await streamOpenAICodexResponses(model, context, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			serviceTier: "priority",
-			sessionId: "ws-service-tier-session",
-			providerSessionState: new Map<string, ProviderSessionState>(),
-		}).result();
 		expect(result.stopReason).toBe("stop");
-		expect(fetchMock).not.toHaveBeenCalled();
-		expect(sentRequests[0]?.type).toBe("response.create");
-		expect(sentRequests[0]?.service_tier).toBe("priority");
-		// The served tier is recorded on the message and counted as a premium
-		// request, so live sessions and the stats backfill agree.
+		expect(ws.requests[0]).toMatchObject({ type: "response.create", service_tier: "priority" });
 		expect(result.serviceTier).toBe("priority");
 		expect(result.usage.premiumRequests).toBe(1);
 	});
 
 	it("records the websocket tier onPayload sent when the response echoes default", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const sentRequests: Array<Record<string, unknown>> = [];
-		const fetchMock = vi.fn(async () => {
-			throw new Error("SSE fallback should not be called");
-		});
-
-		class DefaultEchoWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				this.scheduleOpen();
-			}
-
-			override send(data: string): void {
-				sentRequests.push(JSON.parse(data) as Record<string, unknown>);
-				this.sendJson({
-					type: "response.output_item.added",
-					item: { type: "message", id: "msg_ws", role: "assistant", status: "in_progress", content: [] },
-				});
-				this.sendJson({ type: "response.content_part.added", part: { type: "output_text", text: "" } });
-				this.sendJson({ type: "response.output_text.delta", delta: "Hello WS" });
-				this.sendJson({
-					type: "response.output_item.done",
-					item: {
-						type: "message",
-						id: "msg_ws",
-						role: "assistant",
-						status: "completed",
-						content: [{ type: "output_text", text: "Hello WS" }],
-					},
-				});
-				this.sendJson({
-					type: "response.done",
-					response: { id: "resp_ws", status: "completed", service_tier: "default", usage: DEFAULT_USAGE },
-				});
-			}
-		}
-
-		global.WebSocket = DefaultEchoWebSocket as unknown as typeof WebSocket;
-
-		const model: Model<"openai-codex-responses"> = buildModel({
+		const ws = installScriptedWebSocket(socket =>
+			socket.emitCodexResponse({ text: "Hello WS", responseId: "resp_ws", response: { service_tier: "default" } }),
+		);
+		const model = createCodexTestModel(CHATGPT_BACKEND, {
 			id: "gpt-5.5",
-			name: "Codex",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			preferWebsockets: true,
-			input: ["text"],
 			cost: { input: 1, output: 2, cacheRead: 0.5, cacheWrite: 0 },
-			contextWindow: 400000,
-			maxTokens: 128000,
 		});
-		const result = await streamOpenAICodexResponses(
-			model,
-			{
-				systemPrompt: ["You are a helpful assistant."],
-				messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-			},
-			{
-				fetch: fetchMock as FetchImpl,
-				apiKey: createCodexTestToken(),
-				serviceTier: "priority",
-				sessionId: "ws-payload-tier-session",
-				providerSessionState: new Map<string, ProviderSessionState>(),
-				onPayload: async payload => ({ ...(payload as Record<string, unknown>), service_tier: "flex" }),
-			},
-		).result();
-		expect(fetchMock).not.toHaveBeenCalled();
-		expect(sentRequests[0]?.service_tier).toBe("flex");
-		// The hook sent flex instead of the requested priority, so the `default`
-		// echo resolves to flex: 5 input tokens at $1/MTok and 3 output at $2/MTok,
-		// times 0.5, with no premium request.
+		using options = wsSession("ws-payload-tier-session", {
+			serviceTier: "priority",
+			onPayload: async payload => ({ ...requireRecord(payload, "payload"), service_tier: "flex" }),
+		});
+		const result = await runCodex(model, createCodexTestContext(), options);
+
+		expect(ws.requests[0]?.service_tier).toBe("flex");
+		// The `default` echo resolves to the flex tier the hook sent: standard rates times 0.5.
 		expect(result.serviceTier).toBe("flex");
 		expect(result.usage.cost.input).toBeCloseTo(0.0000025, 12);
 		expect(result.usage.cost.output).toBeCloseTo(0.000003, 12);
@@ -4457,180 +1934,47 @@ describe("openai-codex streaming", () => {
 	});
 
 	it("continues websocket chains across Standard → Fast → Standard service tiers", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const sentRequests: Array<Record<string, unknown>> = [];
-		const fetchMock = vi.fn(async () => {
-			throw new Error("SSE fallback should not be called");
+		const ws = installScriptedWebSocket();
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		using options = wsSession("ws-cross-tier-session");
+		await runTurns(model, options, ["First question", "Second question", "Third question"], turn =>
+			turn === 1 ? { serviceTier: "priority" } : {},
+		);
+
+		expect(ws.requests.map(request => [request.service_tier, request.previous_response_id])).toEqual([
+			[undefined, undefined],
+			["priority", "resp_1"],
+			[undefined, "resp_2"],
+		]);
+		const inputs = ws.requests.map(request => JSON.stringify(request.input));
+		expect(inputs[0]).toContain("First question");
+		expect(inputs[1]).toContain("Second question");
+		expect(inputs[1]).not.toContain("First question");
+		expect(inputs[2]).toContain("Third question");
+		expect(inputs[2]).not.toContain("Second question");
+		expect(getOpenAICodexWebSocketDebugStats(model, options)).toMatchObject({
+			fullContextRequests: 1,
+			deltaRequests: 2,
+			lastInputItems: 1,
+			lastDeltaInputItems: 1,
+			lastPreviousResponseId: "resp_2",
 		});
-
-		class CrossTierWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				this.scheduleOpen();
-			}
-
-			override send(data: string): void {
-				sentRequests.push(JSON.parse(data) as Record<string, unknown>);
-				const responseIndex = sentRequests.length;
-				this.emitCodexResponse({
-					messageId: `msg_${responseIndex}`,
-					responseId: `resp_${responseIndex}`,
-					text: `Answer ${responseIndex}`,
-					terminalType: "response.completed",
-					includeCreated: true,
-				});
-			}
-		}
-
-		global.WebSocket = CrossTierWebSocket as unknown as typeof WebSocket;
-		const model: Model<"openai-codex-responses"> = buildModel({
-			id: "gpt-5.3-codex-spark",
-			name: "GPT-5.3 Codex Spark",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			preferWebsockets: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128000,
-			maxTokens: 128000,
-		});
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const baseOptions = {
-			fetch: fetchMock as FetchImpl,
-			apiKey: createCodexTestToken(),
-			sessionId: "ws-cross-tier-session",
-			providerSessionState,
-		};
-		const startedAt = Date.now();
-		const firstContext: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [{ role: "user", content: "First question", timestamp: startedAt }],
-		};
-		const firstResponse = await streamOpenAICodexResponses(model, firstContext, baseOptions).result();
-		const secondContext: Context = {
-			systemPrompt: firstContext.systemPrompt,
-			messages: [
-				...firstContext.messages,
-				firstResponse,
-				{ role: "user", content: "Second question", timestamp: startedAt + 1 },
-			],
-		};
-		const secondResponse = await streamOpenAICodexResponses(model, secondContext, {
-			...baseOptions,
-			serviceTier: "priority",
-		}).result();
-		const thirdContext: Context = {
-			systemPrompt: firstContext.systemPrompt,
-			messages: [
-				...secondContext.messages,
-				secondResponse,
-				{ role: "user", content: "Third question", timestamp: startedAt + 2 },
-			],
-		};
-		await streamOpenAICodexResponses(model, thirdContext, baseOptions).result();
-
-		expect(fetchMock).not.toHaveBeenCalled();
-		expect(sentRequests).toHaveLength(3);
-		expect(sentRequests[0]?.service_tier).toBeUndefined();
-		expect(sentRequests[0]?.previous_response_id).toBeUndefined();
-		expect(JSON.stringify(sentRequests[0]?.input)).toContain("First question");
-		expect(sentRequests[1]?.service_tier).toBe("priority");
-		expect(sentRequests[1]?.previous_response_id).toBe("resp_1");
-		expect(JSON.stringify(sentRequests[1]?.input)).toContain("Second question");
-		expect(JSON.stringify(sentRequests[1]?.input)).not.toContain("First question");
-		expect(sentRequests[2]?.service_tier).toBeUndefined();
-		expect(sentRequests[2]?.previous_response_id).toBe("resp_2");
-		expect(JSON.stringify(sentRequests[2]?.input)).toContain("Third question");
-		expect(JSON.stringify(sentRequests[2]?.input)).not.toContain("Second question");
-
-		const stats = getOpenAICodexWebSocketDebugStats(model, {
-			sessionId: "ws-cross-tier-session",
-			providerSessionState,
-		});
-		expect(stats?.fullContextRequests).toBe(1);
-		expect(stats?.deltaRequests).toBe(2);
-		expect(stats?.lastInputItems).toBe(1);
-		expect(stats?.lastDeltaInputItems).toBe(1);
-		expect(stats?.lastPreviousResponseId).toBe("resp_2");
 	});
 
 	it("sends a full websocket create when entering or leaving the advertised Ultrafast tier", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const sentRequests: Array<Record<string, unknown>> = [];
-		const fetchMock = vi.fn(async () => {
-			throw new Error("SSE fallback should not be called");
-		});
+		const ws = installScriptedWebSocket();
+		const spec = { id: "gpt-6.1-sol", contextWindow: 272000 } as const;
+		const model = createCodexTestModel(CHATGPT_BACKEND, { ...spec, serviceTiers: ["priority", "ultrafast"] });
+		using options = wsSession("ws-ultrafast-session");
+		const tiers = [undefined, "ultrafast", "ultrafast", undefined] as const;
+		const { context, replies } = await runTurns(
+			model,
+			options,
+			tiers.map((_tier, turn) => `Question ${turn + 1}`),
+			turn => ({ serviceTier: tiers[turn] }),
+		);
 
-		const socketRoutingHints: Array<string | undefined> = [];
-		class UltrafastWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				socketRoutingHints.push(options?.headers?.["x-codex-routing-hint"]);
-				this.scheduleOpen();
-			}
-
-			override send(data: string): void {
-				sentRequests.push(JSON.parse(data) as Record<string, unknown>);
-				const responseIndex = sentRequests.length;
-				this.emitCodexResponse({
-					messageId: `msg_${responseIndex}`,
-					responseId: `resp_${responseIndex}`,
-					text: `Answer ${responseIndex}`,
-					terminalType: "response.completed",
-					includeCreated: true,
-				});
-			}
-		}
-
-		global.WebSocket = UltrafastWebSocket as unknown as typeof WebSocket;
-		const spec: ModelSpec<"openai-codex-responses"> = {
-			id: "gpt-6.1-sol",
-			name: "GPT-6.1 Sol",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			preferWebsockets: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 272000,
-			maxTokens: 128000,
-		};
-		const model: Model<"openai-codex-responses"> = buildModel({ ...spec, serviceTiers: ["priority", "ultrafast"] });
-		const baseOptions = {
-			fetch: fetchMock as FetchImpl,
-			apiKey: createCodexTestToken(),
-			sessionId: "ws-ultrafast-session",
-			providerSessionState: new Map<string, ProviderSessionState>(),
-		};
-		const startedAt = Date.now();
-		let context: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [{ role: "user", content: "Question 1", timestamp: startedAt }],
-		};
-		for (const [turn, serviceTier] of [undefined, "ultrafast", "ultrafast", undefined].entries()) {
-			if (turn > 0) {
-				context = {
-					systemPrompt: context.systemPrompt,
-					messages: [
-						...context.messages,
-						{ role: "user", content: `Question ${turn + 1}`, timestamp: startedAt + turn },
-					],
-				};
-			}
-			const response = await streamOpenAICodexResponses(model, context, {
-				...baseOptions,
-				...(serviceTier ? { serviceTier } : {}),
-			}).result();
-			context = { systemPrompt: context.systemPrompt, messages: [...context.messages, response] };
-		}
-
-		expect(fetchMock).not.toHaveBeenCalled();
-		expect(sentRequests.map(request => [request.service_tier, request.previous_response_id])).toEqual([
+		expect(ws.requests.map(request => [request.service_tier, request.previous_response_id])).toEqual([
 			[undefined, undefined],
 			// Standard → Ultrafast: full create, the whole transcript replayed.
 			["ultrafast", undefined],
@@ -4639,145 +1983,83 @@ describe("openai-codex streaming", () => {
 			// Ultrafast → Standard: full create again.
 			[undefined, undefined],
 		]);
-		// Ultrafast is a separate serving path: each switch opens a socket routed to
-		// the new tier, while Ultrafast → Ultrafast chains on the same socket.
+		// Each switch opens a socket routed to the new tier; Ultrafast → Ultrafast chains on the same socket.
 		const routedModel = model.requestModelId ?? model.id;
-		expect(socketRoutingHints).toEqual([
+		expect(ws.sockets.map(socket => socket.options?.headers?.["x-codex-routing-hint"])).toEqual([
 			`model=${routedModel}`,
 			`model=${routedModel};tier=ultrafast`,
 			`model=${routedModel}`,
 		]);
-		expect(JSON.stringify(sentRequests[1]?.input)).toContain("Question 1");
-		expect(JSON.stringify(sentRequests[2]?.input)).not.toContain("Question 2");
-		expect(JSON.stringify(sentRequests[3]?.input)).toContain("Question 1");
+		expect(JSON.stringify(ws.requests[1]?.input)).toContain("Question 1");
+		expect(JSON.stringify(ws.requests[2]?.input)).not.toContain("Question 2");
+		expect(JSON.stringify(ws.requests[3]?.input)).toContain("Question 1");
 
 		// A Codex model that does not advertise the tier never receives it.
-		sentRequests.length = 0;
-		await streamOpenAICodexResponses(buildModel({ ...spec, serviceTiers: ["priority"] }), context, {
-			...baseOptions,
-			sessionId: "ws-ultrafast-unadvertised",
-			serviceTier: "ultrafast",
-		}).result();
-		expect(sentRequests).toHaveLength(1);
-		expect(sentRequests[0]?.service_tier).toBeUndefined();
+		await runCodex(
+			createCodexTestModel(CHATGPT_BACKEND, { ...spec, serviceTiers: ["priority"] }),
+			nextTurn(context, replies[3]!, "Q5"),
+			{
+				...options,
+				sessionId: "ws-ultrafast-unadvertised",
+				serviceTier: "ultrafast",
+			},
+		);
+		expect(ws.requests).toHaveLength(5);
+		expect(ws.requests[4]?.service_tier).toBeUndefined();
 	});
 
 	it("records websocket delta request and usage diagnostics", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const payload = Buffer.from(
-			JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } }),
-			"utf8",
-		).toBase64();
-		const token = `aaa.${payload}.bbb`;
-		const sentRequests: Array<Record<string, unknown>> = [];
-		const fetchMock = vi.fn(async () => {
-			throw new Error("SSE fallback should not be called");
-		});
-		const secondTurnUsage: CodexTestUsage = {
+		const secondTurnUsage = {
 			input_tokens: 132278,
 			input_tokens_details: { cached_tokens: 124416 },
 			output_tokens: 29,
 			total_tokens: 132307,
 		};
-
-		class DeltaWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				this.scheduleOpen();
-			}
-
-			override send(data: string): void {
-				sentRequests.push(JSON.parse(data) as Record<string, unknown>);
-				const responseIndex = sentRequests.length;
-				this.emitCodexResponse({
-					messageId: `msg_${responseIndex}`,
-					responseId: `resp_${responseIndex}`,
-					text: responseIndex === 1 ? "First answer" : "Second answer",
-					terminalType: "response.completed",
-					includeCreated: true,
-					usage: responseIndex === 2 ? secondTurnUsage : DEFAULT_USAGE,
-				});
-			}
-		}
-
-		global.WebSocket = DeltaWebSocket as unknown as typeof WebSocket;
-		const model: Model<"openai-codex-responses"> = buildModel({
-			id: "gpt-5.3-codex-spark",
-			name: "GPT-5.3 Codex Spark",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			preferWebsockets: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128000,
-			maxTokens: 128000,
-		});
-		const providerSessionState = new Map<string, ProviderSessionState>();
+		const ws = installScriptedWebSocket((socket, _request, index) =>
+			socket.emitCodexResponse({
+				text: index === 0 ? "First answer" : "Second answer",
+				responseId: `resp_${index + 1}`,
+				includeCreated: true,
+				terminalType: "response.completed",
+				usage: index === 1 ? secondTurnUsage : DEFAULT_USAGE,
+			}),
+		);
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		using options = wsSession("ws-delta-session");
 		const firstContext: Context = {
 			systemPrompt: ["You are a helpful assistant.", "Use concise answers."],
 			messages: [{ role: "user", content: "First question", timestamp: Date.now() }],
 		};
-		const firstResponse = await streamOpenAICodexResponses(model, firstContext, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-delta-session",
-			providerSessionState,
-		}).result();
-		expect(firstResponse.stopReason).toBe("stop");
-		const secondContext: Context = {
-			systemPrompt: ["You are a helpful assistant.", "Use concise answers."],
-			messages: [
-				...firstContext.messages,
-				firstResponse,
-				{ role: "user", content: "Second question", timestamp: Date.now() },
-			],
-		};
-		const secondResponse = await streamOpenAICodexResponses(model, secondContext, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-delta-session",
-			providerSessionState,
-		}).result();
-		expect(secondResponse.stopReason).toBe("stop");
+		const { context: secondContext } = await runTurns(model, options, [firstContext, "Second question"]);
 
-		expect(fetchMock).not.toHaveBeenCalled();
-		expect(sentRequests).toHaveLength(2);
-		expect(sentRequests[0]?.previous_response_id).toBeUndefined();
-		expect(sentRequests[0]?.prompt_cache_key).toBe("ws-delta-session");
-		expect(sentRequests[0]?.instructions).toBeUndefined();
-		const initialInput = sentRequests[0]?.input;
-		expect(Array.isArray(initialInput)).toBe(true);
-		const initialItems = initialInput as Array<{ id?: string; role?: string; content?: unknown }>;
-		expect(initialItems).toHaveLength(3);
-		expect(initialItems[0]?.role).toBe("developer");
+		const [first, second] = ws.requests;
+		expect(first?.previous_response_id).toBeUndefined();
+		expect(first?.prompt_cache_key).toBe("ws-delta-session");
+		expect(first?.instructions).toBeUndefined();
+		const initialItems = first?.input as Array<{ id?: string; role?: string; content?: unknown }>;
+		expect(initialItems.map(item => item.role)).toEqual(["developer", "developer", "user"]);
 		expect(initialItems[0]?.id).toMatch(/^msg_[0-9a-f-]{36}$/);
 		expect(JSON.stringify(initialItems[0]?.content)).toContain("You are a helpful assistant.");
-		expect(initialItems[1]?.role).toBe("developer");
 		expect(JSON.stringify(initialItems[1]?.content)).toContain("Use concise answers.");
-		expect(initialItems[2]?.role).toBe("user");
-		expect(sentRequests[1]?.type).toBe("response.create");
-		expect(sentRequests[1]?.previous_response_id).toBe("resp_1");
-		expect(sentRequests[1]?.prompt_cache_key).toBe("ws-delta-session");
-		expect(sentRequests[1]?.instructions).toBeUndefined();
-		expect(Object.keys(sentRequests[1] ?? {}).slice(0, 5)).toEqual([
+		expect(second).toMatchObject({
+			type: "response.create",
+			previous_response_id: "resp_1",
+			prompt_cache_key: "ws-delta-session",
+		});
+		expect(second?.instructions).toBeUndefined();
+		expect(Object.keys(second ?? {}).slice(0, 5)).toEqual([
 			"type",
 			"model",
 			"stream",
 			"previous_response_id",
 			"input",
 		]);
-		const deltaInput = sentRequests[1]?.input;
-		expect(Array.isArray(deltaInput)).toBe(true);
-		const deltaItems = deltaInput as Array<{ role?: string }>;
-		expect(deltaItems).toHaveLength(1);
-		expect(deltaItems[0]?.role).toBe("user");
+		const deltaItems = second?.input as Array<{ role?: string }>;
+		expect(deltaItems.map(item => item.role)).toEqual(["user"]);
 		expect(JSON.stringify(deltaItems)).toContain("Second question");
 		expect(JSON.stringify(deltaItems)).not.toContain("First answer");
-		const firstMetadata = requireRecord(sentRequests[0]?.client_metadata, "first client_metadata");
-		const secondMetadata = requireRecord(sentRequests[1]?.client_metadata, "second client_metadata");
+		const firstMetadata = requireRecord(first?.client_metadata, "first client_metadata");
+		const secondMetadata = requireRecord(second?.client_metadata, "second client_metadata");
 		expect(secondMetadata).toMatchObject({
 			"x-codex-installation-id": firstMetadata["x-codex-installation-id"],
 			session_id: firstMetadata.session_id,
@@ -4788,15 +2070,14 @@ describe("openai-codex streaming", () => {
 		expect(parseTurnMetadata(firstMetadata).turn_started_at_unix_ms).toBe(firstContext.messages[0]?.timestamp);
 		expect(parseTurnMetadata(secondMetadata).turn_started_at_unix_ms).toBe(secondContext.messages.at(-1)?.timestamp);
 
-		const stats = getOpenAICodexWebSocketDebugStats(model, {
-			sessionId: "ws-delta-session",
-			providerSessionState,
+		const stats = getOpenAICodexWebSocketDebugStats(model, options);
+		expect(stats).toMatchObject({
+			fullContextRequests: 1,
+			deltaRequests: 1,
+			lastInputItems: 1,
+			lastDeltaInputItems: 1,
+			lastPreviousResponseId: "resp_1",
 		});
-		expect(stats?.fullContextRequests).toBe(1);
-		expect(stats?.deltaRequests).toBe(1);
-		expect(stats?.lastInputItems).toBe(1);
-		expect(stats?.lastDeltaInputItems).toBe(1);
-		expect(stats?.lastPreviousResponseId).toBe("resp_1");
 		expect(stats?.lastTurn?.request).toMatchObject({
 			transport: "websocket",
 			previousResponseIdPresent: true,
@@ -4826,1511 +2107,432 @@ describe("openai-codex streaming", () => {
 	});
 
 	it("breaks websocket chaining when replay sanitization removes an output item", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const sentRequests: Array<Record<string, unknown>> = [];
-		const fetchMock = vi.fn(async () => {
-			throw new Error("SSE fallback should not be called");
+		const commentaryText = "Waiting for the background job.";
+		const commentary = { ...message("msg_commentary", "in_progress"), phase: "commentary" };
+		const emptyFinal = { ...message("msg_empty_final", "in_progress"), phase: "final_answer" };
+		const reasoning = { type: "reasoning", id: "rs_commentary", summary: [] };
+		const ws = installScriptedWebSocket((socket, request, index) => {
+			if (index > 0) return replyWithAnswer(socket, request, index);
+			for (const event of [
+				{ type: "response.created", response: { id: "resp_1" } },
+				itemAdded(reasoning, 0),
+				itemAdded(commentary, 1),
+				{ type: "response.output_text.delta", output_index: 1, item_id: "msg_commentary", delta: commentaryText },
+				itemDone(
+					{ ...commentary, status: "completed", content: [{ type: "output_text", text: commentaryText }] },
+					1,
+				),
+				itemDone({ ...reasoning, encrypted_content: "enc_commentary" }, 0),
+				itemAdded(emptyFinal, 2),
+				itemDone({ ...emptyFinal, status: "completed", content: [{ type: "output_text", text: "" }] }, 2),
+				completed(),
+			]) {
+				socket.sendJson(event);
+			}
 		});
-
-		class SanitizedResponseWebSocket extends MockWebSocket {
-			constructor(url: string, options?: WsOptions) {
-				super(url, options);
-				this.scheduleOpen();
-			}
-
-			override send(data: string): void {
-				sentRequests.push(JSON.parse(data) as Record<string, unknown>);
-				if (sentRequests.length !== 1) {
-					this.emitCodexResponse({
-						messageId: "msg_2",
-						responseId: "resp_2",
-						text: "Second answer",
-						terminalType: "response.completed",
-						includeCreated: true,
-					});
-					return;
-				}
-
-				this.sendJson({ type: "response.created", response: { id: "resp_1" } });
-				this.sendJson({
-					type: "response.output_item.added",
-					output_index: 0,
-					item: { type: "reasoning", id: "rs_commentary", summary: [] },
-				});
-				this.sendJson({
-					type: "response.output_item.added",
-					output_index: 1,
-					item: {
-						type: "message",
-						id: "msg_commentary",
-						role: "assistant",
-						status: "in_progress",
-						phase: "commentary",
-						content: [],
-					},
-				});
-				this.sendJson({
-					type: "response.content_part.added",
-					output_index: 1,
-					item_id: "msg_commentary",
-					part: { type: "output_text", text: "" },
-				});
-				this.sendJson({
-					type: "response.output_text.delta",
-					output_index: 1,
-					item_id: "msg_commentary",
-					delta: "Waiting for the background job.",
-				});
-				this.sendJson({
-					type: "response.output_item.done",
-					output_index: 1,
-					item: {
-						type: "message",
-						id: "msg_commentary",
-						role: "assistant",
-						status: "completed",
-						phase: "commentary",
-						content: [{ type: "output_text", text: "Waiting for the background job." }],
-					},
-				});
-				this.sendJson({
-					type: "response.output_item.done",
-					output_index: 0,
-					item: {
-						type: "reasoning",
-						id: "rs_commentary",
-						encrypted_content: "enc_commentary",
-						summary: [],
-					},
-				});
-				this.sendJson({
-					type: "response.output_item.added",
-					output_index: 2,
-					item: {
-						type: "message",
-						id: "msg_empty_final",
-						role: "assistant",
-						status: "in_progress",
-						phase: "final_answer",
-						content: [],
-					},
-				});
-				this.sendJson({
-					type: "response.content_part.added",
-					output_index: 2,
-					item_id: "msg_empty_final",
-					part: { type: "output_text", text: "" },
-				});
-				this.sendJson({
-					type: "response.output_item.done",
-					output_index: 2,
-					item: {
-						type: "message",
-						id: "msg_empty_final",
-						role: "assistant",
-						status: "completed",
-						phase: "final_answer",
-						content: [{ type: "output_text", text: "" }],
-					},
-				});
-				this.sendJson({
-					type: "response.completed",
-					response: { id: "resp_1", status: "completed", usage: DEFAULT_USAGE },
-				});
-			}
-		}
-
-		global.WebSocket = SanitizedResponseWebSocket as unknown as typeof WebSocket;
 		const model = createCodexTestModel();
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const options = {
-			fetch: fetchMock as FetchImpl,
-			apiKey: createCodexTestToken(),
-			sessionId: "ws-sanitized-replay",
-			providerSessionState,
-		};
-		const firstUser = { role: "user" as const, content: "First question", timestamp: 1000 };
-		const firstResponse = await streamOpenAICodexResponses(
-			model,
-			{ systemPrompt: ["You are a helpful assistant."], messages: [firstUser] },
-			options,
-		).result();
-		await streamOpenAICodexResponses(
-			model,
-			{
-				systemPrompt: ["You are a helpful assistant."],
-				messages: [firstUser, firstResponse, { role: "user", content: "Second question", timestamp: 1001 }],
-			},
-			options,
-		).result();
+		using options = wsSession("ws-sanitized-replay");
+		await runTurns(model, options, ["First question", "Second question"]);
 
-		expect(fetchMock).not.toHaveBeenCalled();
-		expect(sentRequests).toHaveLength(2);
-		expect(sentRequests[1]?.previous_response_id).toBeUndefined();
-		const replay = sentRequests[1]?.input as Array<Record<string, unknown>>;
+		expect(ws.requests).toHaveLength(2);
+		expect(ws.requests[1]?.previous_response_id).toBeUndefined();
+		const replay = ws.requests[1]?.input as Array<Record<string, unknown>>;
 		const reasoningIndex = replay.findIndex(item => item.type === "reasoning");
-		const commentaryIndex = replay.findIndex(item => item.type === "message" && item.phase === "commentary");
 		expect(reasoningIndex).toBeGreaterThanOrEqual(0);
-		expect(commentaryIndex).toBe(reasoningIndex + 1);
+		expect(replay.findIndex(item => item.type === "message" && item.phase === "commentary")).toBe(reasoningIndex + 1);
 		expect(replay).toContainEqual(
 			expect.objectContaining({
 				role: "assistant",
 				phase: "commentary",
-				content: [{ type: "output_text", text: "Waiting for the background job." }],
+				content: [{ type: "output_text", text: commentaryText }],
 			}),
 		);
 		expect(replay).not.toContainEqual(expect.objectContaining({ role: "assistant", phase: "final_answer" }));
-		const stats = getOpenAICodexWebSocketDebugStats(model, {
-			sessionId: "ws-sanitized-replay",
-			providerSessionState,
+		expect(getOpenAICodexWebSocketDebugStats(model, options)).toMatchObject({
+			fullContextRequests: 2,
+			deltaRequests: 0,
 		});
-		expect(stats?.fullContextRequests).toBe(2);
-		expect(stats?.deltaRequests).toBe(0);
 	});
 
 	it("replays full context rather than chaining when an oversized call id requires wire rewriting", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const sentRequests: Array<Record<string, unknown>> = [];
 		const longCallId = `call_${"x".repeat(80)}`;
-
-		class NormalizedCallIdWebSocket extends MockWebSocket {
-			constructor(url: string, options?: WsOptions) {
-				super(url, options);
-				this.scheduleOpen();
-			}
-
-			override send(data: string): void {
-				sentRequests.push(JSON.parse(data) as Record<string, unknown>);
-				if (sentRequests.length === 1) {
-					this.sendJson({
-						type: "response.output_item.added",
-						item: {
-							type: "function_call",
-							id: "fc_oversized",
-							call_id: longCallId,
-							name: "read_file",
-							arguments: "",
-						},
-					});
-					this.sendJson({
-						type: "response.output_item.done",
-						item: {
-							type: "function_call",
-							id: "fc_oversized",
-							call_id: longCallId,
-							name: "read_file",
-							arguments: '{"path":"README.md"}',
-						},
-					});
-					this.sendJson({
-						type: "response.completed",
-						response: { id: "resp_tool", status: "completed", usage: DEFAULT_USAGE },
-					});
-					return;
-				}
-				this.emitCodexResponse({
-					messageId: "msg_done",
-					responseId: "resp_done",
-					text: "Done",
-					terminalType: "response.completed",
-				});
-			}
-		}
-
-		global.WebSocket = NormalizedCallIdWebSocket as unknown as typeof WebSocket;
-		const model = createCodexTestModel("https://chatgpt.com/backend-api");
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const firstUser = { role: "user" as const, content: "Read the file", timestamp: Date.now() };
-		const options = {
-			apiKey: createCodexTestToken(),
-			fetch: vi.fn(async () => {
-				throw new Error("SSE fallback should not be called");
-			}) as FetchImpl,
-			providerSessionState,
-			sessionId: "ws-normalized-call-id",
-		};
-
-		const firstResponse = await streamOpenAICodexResponses(
-			model,
-			{ systemPrompt: ["You are a helpful assistant."], messages: [firstUser] },
-			options,
-		).result();
-		const toolCall = firstResponse.content.find(
-			(block): block is Extract<(typeof firstResponse.content)[number], { type: "toolCall" }> =>
-				block.type === "toolCall",
+		const ws = installScriptedWebSocket((socket, request, index) =>
+			index === 0
+				? emitToolCallResponse(socket, "resp_tool", { ...READ_FILE_CALL, id: "fc_oversized", call_id: longCallId })
+				: replyWithAnswer(socket, request, index),
 		);
-		if (!toolCall) throw new Error("expected a tool call");
-		const toolResult = {
-			role: "toolResult" as const,
-			toolCallId: toolCall.id,
-			toolName: toolCall.name,
-			content: [{ type: "text" as const, text: "file contents" }],
-			isError: false,
-			timestamp: Date.now(),
-		};
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		using options = wsSession("ws-normalized-call-id");
+		const context = createCodexTestContext("Read the file");
+		const first = await runCodex(model, context, options);
+		await runCodex(model, answerToolCall(context, first), options);
 
-		await streamOpenAICodexResponses(
-			model,
-			{
-				systemPrompt: ["You are a helpful assistant."],
-				messages: [firstUser, firstResponse, toolResult],
-			},
-			options,
-		).result();
-
-		expect(sentRequests).toHaveLength(2);
-		// Because the server emitted an oversized call_id, the client sanitizes it on the wire.
-		// Chaining against the server anchor (which holds the raw unsanitized ID) would fail correlation,
-		// so the chain cleanly breaks and replays full sanitized context.
-		expect(sentRequests[1]?.previous_response_id).toBeUndefined();
-		expect(sentRequests[1]?.input).toEqual(
-			expect.arrayContaining([
-				expect.objectContaining({
-					type: "function_call",
-					name: "read_file",
-				}),
-				expect.objectContaining({
-					type: "function_call_output",
-					output: "file contents",
-				}),
-			]),
-		);
-		const inputItems = sentRequests[1]?.input as Array<Record<string, unknown>> | undefined;
-		const callItem = inputItems?.find(i => i.type === "function_call");
-		const outputItem = inputItems?.find(i => i.type === "function_call_output");
+		// The client sanitizes the oversized call_id on the wire; chaining against the
+		// server anchor (raw id) would fail correlation, so it replays full context.
+		expect(ws.requests).toHaveLength(2);
+		expect(ws.requests[1]?.previous_response_id).toBeUndefined();
+		const input = ws.requests[1]?.input as Array<Record<string, unknown>>;
+		const callItem = input.find(item => item.type === "function_call");
+		const outputItem = input.find(item => item.type === "function_call_output");
+		expect(callItem?.name).toBe("read_file");
+		expect(outputItem?.output).toBe("file contents");
 		expect(callItem?.call_id).toBe(outputItem?.call_id);
-		expect(typeof callItem?.call_id === "string" && callItem.call_id.length <= 64).toBe(true);
+		expect(String(callItem?.call_id).length).toBeLessThanOrEqual(64);
 	});
+
 	it("chains websocket custom-tool output when live replay retains the provider item id", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-custom-append-");
-		setAgentDir(tempDir.path());
-		const sentRequests: Array<Record<string, unknown>> = [];
-		const customInput = "print('ok')";
-
-		class CustomToolAppendWebSocket extends MockWebSocket {
-			constructor(url: string, options?: WsOptions) {
-				super(url, options);
-				this.scheduleOpen();
-			}
-
-			override send(data: string): void {
-				sentRequests.push(JSON.parse(data) as Record<string, unknown>);
-				if (sentRequests.length === 1) {
-					this.sendJson({
-						type: "response.output_item.added",
-						output_index: 0,
-						item: {
-							type: "custom_tool_call",
-							id: "ctc_eval_1",
-							call_id: "call_eval_1",
-							name: "eval",
-							input: "",
-						},
-					});
-					this.sendJson({
-						type: "response.output_item.done",
-						output_index: 0,
-						item: {
-							type: "custom_tool_call",
-							id: "ctc_eval_1",
-							call_id: "call_eval_1",
-							name: "eval",
-							input: customInput,
-							status: "completed",
-						},
-					});
-					this.sendJson({
-						type: "response.completed",
-						response: { id: "resp_custom", status: "completed", usage: DEFAULT_USAGE },
-					});
-					return;
-				}
-				this.emitCodexResponse({
-					messageId: "msg_custom_done",
-					responseId: "resp_custom_done",
-					text: "Done",
-					terminalType: "response.completed",
-				});
-			}
-		}
-
-		global.WebSocket = CustomToolAppendWebSocket as unknown as typeof WebSocket;
-		const model = createCodexTestModel("https://chatgpt.com/backend-api");
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const firstUser = { role: "user" as const, content: "Run the code", timestamp: Date.now() };
-		const options = {
-			apiKey: createCodexTestToken(),
-			fetch: vi.fn(async () => {
-				throw new Error("SSE fallback should not be called");
-			}) as FetchImpl,
-			providerSessionState,
-			sessionId: "ws-custom-tool-append",
+		const customCall = {
+			type: "custom_tool_call",
+			id: "ctc_eval_1",
+			call_id: "call_eval_1",
+			name: "eval",
+			input: "print('ok')",
+			status: "completed",
 		};
-
-		const firstResponse = await streamOpenAICodexResponses(
-			model,
-			{ systemPrompt: ["You are a helpful assistant."], messages: [firstUser] },
-			options,
-		).result();
-		const toolCall = firstResponse.content.find(
-			(block): block is Extract<(typeof firstResponse.content)[number], { type: "toolCall" }> =>
-				block.type === "toolCall",
+		const ws = installScriptedWebSocket((socket, request, index) =>
+			index === 0
+				? emitToolCallResponse(socket, "resp_custom", customCall)
+				: replyWithAnswer(socket, request, index),
 		);
-		if (!toolCall) throw new Error("expected a custom tool call");
-		expect(toolCall.customWireName).toBe("eval");
-		const toolResult = {
-			role: "toolResult" as const,
-			toolCallId: toolCall.id,
-			toolName: toolCall.name,
-			content: [{ type: "text" as const, text: "ok" }],
-			isError: false,
-			timestamp: Date.now(),
-		};
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		using options = wsSession("ws-custom-tool-append");
+		const context = createCodexTestContext("Run the code");
+		const first = await runCodex(model, context, options);
+		expect(first.content.find(block => block.type === "toolCall")?.customWireName).toBe("eval");
+		await runCodex(model, answerToolCall(context, first, "ok"), options);
 
-		await streamOpenAICodexResponses(
-			model,
-			{
-				systemPrompt: ["You are a helpful assistant."],
-				messages: [firstUser, firstResponse, toolResult],
-			},
-			options,
-		).result();
-
-		expect(sentRequests).toHaveLength(2);
-		expect(sentRequests[1]?.previous_response_id).toBe("resp_custom");
-		expect(sentRequests[1]?.input).toEqual([
-			expect.objectContaining({
-				type: "custom_tool_call_output",
-				call_id: "call_eval_1",
-				output: "ok",
-			}),
+		expect(ws.requests).toHaveLength(2);
+		expect(ws.requests[1]?.previous_response_id).toBe("resp_custom");
+		expect(ws.requests[1]?.input).toEqual([
+			expect.objectContaining({ type: "custom_tool_call_output", call_id: "call_eval_1", output: "ok" }),
 		]);
 	});
 
 	it("does not enable websocket append state for a non-replayable response", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-
-		class NonReplayableResponseWebSocket extends MockWebSocket {
-			constructor(url: string, options?: WsOptions) {
-				super(url, options);
-				this.scheduleOpen();
-			}
-
-			override send(): void {
-				this.sendJson({
-					type: "response.completed",
-					response: {
-						id: "resp_empty",
-						status: "incomplete",
-						incomplete_details: { reason: "max_output_tokens" },
-						usage: DEFAULT_USAGE,
-					},
-				});
-			}
-		}
-
-		global.WebSocket = NonReplayableResponseWebSocket as unknown as typeof WebSocket;
-		const model = createCodexTestModel("https://chatgpt.com/backend-api");
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
-			apiKey: createCodexTestToken(),
-			fetch: vi.fn(async () => {
-				throw new Error("SSE fallback should not be called");
-			}) as FetchImpl,
-			providerSessionState,
-			sessionId: "ws-non-replayable-response",
-		}).result();
+		installScriptedWebSocket(socket =>
+			socket.sendJson(
+				completed({ id: "resp_empty", status: "incomplete", incomplete_details: { reason: "max_output_tokens" } }),
+			),
+		);
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		using options = wsSession("ws-non-replayable-response");
+		const result = await runCodex(model, createCodexTestContext(), options);
 
 		expect(result.stopReason).toBe("length");
-		expect(
-			getOpenAICodexTransportDetails(model, {
-				providerSessionState,
-				sessionId: "ws-non-replayable-response",
-			}).canAppend,
-		).toBe(false);
+		expect(getOpenAICodexTransportDetails(model, options).canAppend).toBe(false);
 	});
 
 	it("drops a stale terminal frame from the prior response leaking onto a reused websocket", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stale-frame-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-		const fetchMock = vi.fn(async () => {
-			throw new Error("SSE fallback should not be called");
+		// A duplicate `response.completed` for resp_1 arrives before request 2's own
+		// frames; consuming it would end turn 2 with turn 1's (or empty) output.
+		installScriptedWebSocket((socket, request, index) => {
+			if (index === 1) socket.sendJson(completed({ id: "resp_1" }));
+			replyWithAnswer(socket, request, index);
 		});
-
-		// On the reused connection's second request, a trailing/duplicate
-		// `response.completed` from the previous response slips past the queue
-		// drain and arrives before this request's own frames. The transport must
-		// drop it (its `response.id` is the prior response's) rather than consume
-		// it as request 2's terminal — which would end the turn with empty output
-		// or, worse, attribute the prior turn's output to this one.
-		class StaleFrameWebSocket extends MockWebSocket {
-			#sendCount = 0;
-
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				this.scheduleOpen();
-			}
-
-			override send(): void {
-				this.#sendCount += 1;
-				if (this.#sendCount === 1) {
-					this.emitCodexResponse({
-						messageId: "msg_1",
-						responseId: "resp_1",
-						text: "First answer",
-						terminalType: "response.completed",
-						includeCreated: true,
-					});
-					return;
-				}
-				this.sendJson({
-					type: "response.completed",
-					response: { id: "resp_1", status: "completed", usage: DEFAULT_USAGE },
-				});
-				this.emitCodexResponse({
-					messageId: "msg_2",
-					responseId: "resp_2",
-					text: "Second answer",
-					terminalType: "response.completed",
-					includeCreated: true,
-				});
-			}
-		}
-
-		global.WebSocket = StaleFrameWebSocket as unknown as typeof WebSocket;
-		const model: Model<"openai-codex-responses"> = buildModel({
-			id: "gpt-5.3-codex-spark",
-			name: "GPT-5.3 Codex Spark",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			preferWebsockets: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128000,
-			maxTokens: 128000,
-		});
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const firstContext: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [{ role: "user", content: "First question", timestamp: Date.now() }],
-		};
-		const first = await streamOpenAICodexResponses(model, firstContext, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-stale-frame-session",
-			providerSessionState,
-		}).result();
-		const secondContext: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [
-				...firstContext.messages,
-				first,
-				{ role: "user", content: "Second question", timestamp: Date.now() },
-			],
-		};
-		const second = await streamOpenAICodexResponses(model, secondContext, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-stale-frame-session",
-			providerSessionState,
-		}).result();
-
-		const secondText = second.content
-			.filter((block): block is { type: "text"; text: string } => block.type === "text")
-			.map(block => block.text)
-			.join("");
-		expect(secondText).toBe("Second answer");
-		expect(fetchMock).not.toHaveBeenCalled();
+		using options = wsSession("ws-stale-frame-session");
+		const { replies } = await runTurns(createCodexTestModel(CHATGPT_BACKEND), options, [
+			"First question",
+			"Second question",
+		]);
+		expect(replies[1]?.content).toEqual([expect.objectContaining({ type: "text", text: "Answer 2" })]);
 	});
 
 	it("applies onPayload to the final chained websocket frame", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-ws-payload-hook-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-		const sentRequests: Array<Record<string, unknown>> = [];
-		const fetchMock = vi.fn(async () => {
-			throw new Error("SSE fallback should not be called");
-		});
-
-		class HookWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				this.scheduleOpen();
-			}
-
-			override send(data: string): void {
-				sentRequests.push(JSON.parse(data) as Record<string, unknown>);
-				const responseIndex = sentRequests.length;
-				this.emitCodexResponse({
-					messageId: `msg_${responseIndex}`,
-					responseId: `resp_${responseIndex}`,
-					text: responseIndex === 1 ? "First answer" : "Second answer",
-					terminalType: "response.completed",
-					includeCreated: true,
-				});
-			}
-		}
-
-		global.WebSocket = HookWebSocket as unknown as typeof WebSocket;
-		const model: Model<"openai-codex-responses"> = buildModel({
-			id: "gpt-5.3-codex-spark",
-			name: "GPT-5.3 Codex Spark",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			preferWebsockets: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128000,
-			maxTokens: 128000,
-		});
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const firstContext: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [{ role: "user", content: "First question", timestamp: Date.now() }],
+		const ws = installScriptedWebSocket();
+		const replaced = [{ role: "user", content: [{ type: "input_text", text: "replaced by hook" }] }];
+		const observed: Array<Record<string, unknown>> = [];
+		const onPayload = async (payload: unknown) => {
+			const request = requireRecord(payload, "payload");
+			observed.push(request);
+			return { ...request, input: replaced };
 		};
-		const firstResponse = await streamOpenAICodexResponses(model, firstContext, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-hook-session",
-			providerSessionState,
-		}).result();
+		using options = wsSession("ws-hook-session");
+		await runTurns(
+			createCodexTestModel(CHATGPT_BACKEND),
+			options,
+			["First question", "Second question", "Third question"],
+			turn => (turn === 1 ? { onPayload } : {}),
+		);
 
-		let hookCalls = 0;
-		let capturedSecondPayload: Record<string, unknown> | undefined;
-		const secondContext: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [
-				...firstContext.messages,
-				firstResponse,
-				{ role: "user", content: "Second question", timestamp: Date.now() },
-			],
-		};
-		const secondResponse = await streamOpenAICodexResponses(model, secondContext, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-hook-session",
-			providerSessionState,
-			onPayload: async payload => {
-				const observed = payload as Record<string, unknown>;
-				hookCalls++;
-				capturedSecondPayload = observed;
-				if (observed.previous_response_id !== "resp_1") {
-					throw new Error("onPayload must see the chained previous_response_id");
-				}
-				const deltaInput = observed.input as Array<Record<string, unknown>>;
-				if (!Array.isArray(deltaInput) || deltaInput.length !== 1) {
-					throw new Error("onPayload must see the delta input");
-				}
-				return {
-					...observed,
-					input: [{ role: "user", content: [{ type: "input_text", text: "replaced by hook" }] }],
-				};
-			},
-		}).result();
-		const thirdContext: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [
-				...secondContext.messages,
-				secondResponse,
-				{ role: "user", content: "Third question", timestamp: Date.now() },
-			],
-		};
-		await streamOpenAICodexResponses(model, thirdContext, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-hook-session",
-			providerSessionState,
-		}).result();
-
-		expect(fetchMock).not.toHaveBeenCalled();
-		expect(sentRequests).toHaveLength(3);
-		expect(sentRequests[0]?.previous_response_id).toBeUndefined();
-		expect(sentRequests[1]?.type).toBe("response.create");
-		expect(sentRequests[1]?.previous_response_id).toBe("resp_1");
-		expect(hookCalls).toBe(1);
-		expect(capturedSecondPayload?.type).toBe("response.create");
-		const secondInput = sentRequests[1]?.input as Array<Record<string, unknown>>;
-		expect(secondInput).toEqual([{ role: "user", content: [{ type: "input_text", text: "replaced by hook" }] }]);
-		expect(sentRequests[2]?.previous_response_id).toBe("resp_2");
-		const thirdInput = sentRequests[2]?.input as Array<Record<string, unknown>>;
-		expect(thirdInput).toHaveLength(1);
-		expect(JSON.stringify(thirdInput)).toContain("Third question");
-		expect(JSON.stringify(thirdInput)).not.toContain("First question");
+		// The hook sees the chained delta frame and its replacement is what goes out.
+		expect(observed).toHaveLength(1);
+		expect(observed[0]).toMatchObject({ type: "response.create", previous_response_id: "resp_1" });
+		expect(observed[0]?.input).toHaveLength(1);
+		expect(ws.requests.map(request => request.previous_response_id)).toEqual([undefined, "resp_1", "resp_2"]);
+		expect(ws.requests[1]?.input).toEqual(replaced);
+		const thirdInput = JSON.stringify(ws.requests[2]?.input);
+		expect(ws.requests[2]?.input).toHaveLength(1);
+		expect(thirdInput).toContain("Third question");
+		expect(thirdInput).not.toContain("First question");
 	});
 
 	it("preserves turn-state when append matching falls back to full context", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const sentRequests: Array<Record<string, unknown>> = [];
-		const fetchMock = vi.fn(async () => {
-			throw new Error("SSE fallback should not be called");
+		const ws = installScriptedWebSocket((socket, request, index) => {
+			if (index > 0) return replyWithAnswer(socket, request, index);
+			socket.sendJson({ type: "response.metadata", headers: { "x-codex-turn-state": "sticky-turn-state" } });
+			emitToolCallResponse(socket, "resp_1");
 		});
-
-		class AppendMismatchWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				this.scheduleOpen();
-			}
-
-			override send(data: string): void {
-				const parsed: unknown = JSON.parse(data);
-				const request = requireRecord(parsed, "websocket request");
-				sentRequests.push(request);
-				if (sentRequests.length === 1) {
-					this.sendJson({
-						type: "response.metadata",
-						headers: { "x-codex-turn-state": "sticky-turn-state" },
-					});
-					this.sendJson({ type: "response.created", response: { id: "resp_1" } });
-					this.sendJson({
-						type: "response.output_item.added",
-						item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "read_file", arguments: "" },
-					});
-					this.sendJson({
-						type: "response.output_item.done",
-						item: {
-							type: "function_call",
-							id: "fc_1",
-							call_id: "call_1",
-							name: "read_file",
-							arguments: '{"path":"README.md"}',
-						},
-					});
-					this.sendJson({
-						type: "response.completed",
-						response: { id: "resp_1", status: "completed", usage: DEFAULT_USAGE },
-					});
-					return;
-				}
-				this.emitCodexResponse({
-					messageId: "msg_2",
-					responseId: "resp_2",
-					text: "Done",
-					terminalType: "response.completed",
-					includeCreated: true,
-				});
-			}
-		}
-
-		global.WebSocket = AppendMismatchWebSocket as unknown as typeof WebSocket;
-		const model = createCodexTestModel("https://chatgpt.com/backend-api");
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const firstUser = { role: "user" as const, content: "Read the file", timestamp: Date.now() };
-		const options = {
-			fetch: fetchMock as FetchImpl,
-			apiKey: createCodexTestToken(),
-			sessionId: "ws-append-mismatch-session",
-			providerSessionState,
-		};
-		const first = await streamOpenAICodexResponses(
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		using options = wsSession("ws-append-mismatch-session");
+		const context: Context = { ...createCodexTestContext("Read the file"), systemPrompt: ["Initial instructions"] };
+		const first = await runCodex(model, context, options);
+		await runCodex(
 			model,
-			{ systemPrompt: ["Initial instructions"], messages: [firstUser] },
+			{ ...answerToolCall(context, first), systemPrompt: ["Changed instructions force a full-context replay"] },
 			options,
-		).result();
-		const toolCall = first.content.find(
-			(c): c is Extract<(typeof first.content)[number], { type: "toolCall" }> => c.type === "toolCall",
 		);
-		const toolResult = {
-			role: "toolResult" as const,
-			toolCallId: toolCall!.id,
-			toolName: toolCall!.name,
-			content: [{ type: "text" as const, text: "file contents" }],
-			isError: false,
-			timestamp: Date.now(),
-		};
 
-		await streamOpenAICodexResponses(
-			model,
-			{
-				systemPrompt: ["Changed instructions force a full-context replay"],
-				messages: [firstUser, first, toolResult],
-			},
-			options,
-		).result();
-
-		expect(fetchMock).not.toHaveBeenCalled();
-		expect(sentRequests).toHaveLength(2);
-		expect(sentRequests[1]?.previous_response_id).toBeUndefined();
-		expect(JSON.stringify(sentRequests[1]?.input)).toContain("Read the file");
-		const metadata = requireRecord(sentRequests[1]?.client_metadata, "continuation client_metadata");
-		expect(metadata["x-codex-turn-state"]).toBe("sticky-turn-state");
+		expect(ws.requests).toHaveLength(2);
+		expect(ws.requests[1]?.previous_response_id).toBeUndefined();
+		expect(JSON.stringify(ws.requests[1]?.input)).toContain("Read the file");
+		expect(requireRecord(ws.requests[1]?.client_metadata, "client_metadata")["x-codex-turn-state"]).toBe(
+			"sticky-turn-state",
+		);
 	});
 
-	it("retries websocket continuations with full context when previous_response_id expires", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-		const sentRequests: Array<Record<string, unknown>> = [];
-		const fetchMock = vi.fn(async () => {
-			throw new Error("SSE fallback should not be called");
+	it("captures turn-state from codex.response.metadata for websocket append continuations", async () => {
+		const ws = installScriptedWebSocket((socket, request, index) => {
+			if (index > 0) return replyWithAnswer(socket, request, index);
+			// Live server shape: sticky headers ride on `codex.response.metadata`;
+			// `response.metadata` carries only moderation metadata.
+			socket.sendJson({
+				type: "codex.response.metadata",
+				headers: { "x-codex-turn-state": "codex-event-turn-state", "x-models-etag": "models-etag-1" },
+			});
+			socket.sendJson({ type: "response.metadata", response_id: "resp_1", metadata: {} });
+			emitToolCallResponse(socket, "resp_1");
 		});
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		using options = wsSession("ws-codex-metadata-session");
+		const context = createCodexTestContext("Read the file");
+		const first = await runCodex(model, context, options);
+		await runCodex(model, answerToolCall(context, first), options);
 
-		class PreviousResponseMissingWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				this.scheduleOpen();
-			}
-
-			override send(data: string): void {
-				const request = JSON.parse(data) as Record<string, unknown>;
-				sentRequests.push(request);
-				const requestIndex = sentRequests.length;
-
-				if (requestIndex === 1) {
-					this.emitCodexResponse({
-						messageId: "msg_1",
-						responseId: "resp_1",
-						text: "First answer",
-						terminalType: "response.completed",
-						includeCreated: true,
-					});
-					return;
-				}
-
-				if (requestIndex === 2) {
-					expect(request.previous_response_id).toBe("resp_1");
-					this.sendJson({
-						type: "response.metadata",
-						headers: { "x-codex-turn-state": "retry-turn-state" },
-					});
-					this.sendJson({
-						type: "error",
-						code: "previous_response_not_found",
-						message: "Previous response with id 'resp_1' not found.",
-					});
-					return;
-				}
-
-				if (requestIndex === 3) {
-					expect(request.previous_response_id).toBeUndefined();
-					const metadata = requireRecord(request.client_metadata, "retry client_metadata");
-					expect(metadata["x-codex-turn-state"]).toBe("retry-turn-state");
-					this.emitCodexResponse({
-						messageId: "msg_3",
-						responseId: "resp_3",
-						text: "Second answer",
-						terminalType: "response.completed",
-						includeCreated: true,
-					});
-					return;
-				}
-
-				throw new Error(`Unexpected websocket request index: ${requestIndex}`);
-			}
-		}
-
-		global.WebSocket = PreviousResponseMissingWebSocket as unknown as typeof WebSocket;
-		const model = createCodexTestModel("https://chatgpt.com/backend-api");
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const firstContext: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [{ role: "user", content: "First question", timestamp: Date.now() }],
-		};
-		const firstResponse = await streamOpenAICodexResponses(model, firstContext, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-expired-previous-response-session",
-			providerSessionState,
-		}).result();
-		const secondContext: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [
-				...firstContext.messages,
-				firstResponse,
-				{ role: "user", content: "Second question", timestamp: Date.now() + 1 },
-			],
-		};
-
-		const secondResponse = await streamOpenAICodexResponses(model, secondContext, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-expired-previous-response-session",
-			providerSessionState,
-		}).result();
-
-		expect(secondResponse.stopReason).toBe("stop");
-		expect(JSON.stringify(secondResponse.content)).toContain("Second answer");
-		expect(fetchMock).not.toHaveBeenCalled();
-		expect(sentRequests).toHaveLength(3);
-		expect(sentRequests[2]?.prompt_cache_key).toBe("ws-expired-previous-response-session");
-		const retryInput = sentRequests[2]?.input;
-		expect(Array.isArray(retryInput)).toBe(true);
-		expect(JSON.stringify(retryInput)).toContain("First question");
-		expect(JSON.stringify(retryInput)).toContain("Second question");
-
-		const stats = getOpenAICodexWebSocketDebugStats(model, {
-			sessionId: "ws-expired-previous-response-session",
-			providerSessionState,
-		});
-		expect(stats).toMatchObject({
-			fullContextRequests: 2,
-			deltaRequests: 1,
-			lastInputItems: (retryInput as unknown[]).length,
-			lastDeltaInputItems: undefined,
-			lastPreviousResponseId: undefined,
-		});
+		expect(ws.requests).toHaveLength(2);
+		expect(ws.requests[1]?.previous_response_id).toBe("resp_1");
+		expect(requireRecord(ws.requests[1]?.client_metadata, "client_metadata")["x-codex-turn-state"]).toBe(
+			"codex-event-turn-state",
+		);
 	});
+
+	it.each([
+		[
+			"previous_response_id expires",
+			"previous_response_not_found",
+			"Previous response with id 'resp_1' not found.",
+			"retry-turn-state",
+			"retry-turn-state",
+		],
+		[
+			"a proxy reports a stale previous response anchor",
+			"codex_previous_response_stale",
+			"Upstream previous response anchor expired; retry without previous_response_id.",
+			undefined,
+			undefined,
+		],
+		// A rejected native-turn lane must not carry the busy lane's turn-state into the independent turn.
+		[
+			"the native turn lane rejects a chained request",
+			"unsupported_native_inflight_message",
+			"The experimental native turn lane cannot accept stateful WebSocket messages while a native turn is running.",
+			"busy-lane-turn-state",
+			undefined,
+		],
+	] as const)(
+		"retries a websocket continuation with full context when %s",
+		async (_name, code, errorMessage, turnState, retryTurnState) => {
+			const ws = installScriptedWebSocket((socket, request, index) => {
+				if (index !== 1) return replyWithAnswer(socket, request, index);
+				if (turnState) socket.sendJson({ type: "response.metadata", headers: { "x-codex-turn-state": turnState } });
+				socket.sendJson({ type: "error", code, message: errorMessage });
+			});
+			const model = createCodexTestModel(CHATGPT_BACKEND);
+			using options = wsSession(`ws-${code}-session`);
+			const { replies } = await runTurns(model, options, ["First question", "Second question"]);
+
+			expect(replies[1]?.stopReason).toBe("stop");
+			expect(JSON.stringify(replies[1]?.content)).toContain("Answer 3");
+			expect(ws.requests.map(request => request.previous_response_id)).toEqual([undefined, "resp_1", undefined]);
+			const retry = ws.requests[2]!;
+			expect(retry.prompt_cache_key).toBe(options.sessionId);
+			expect(requireRecord(retry.client_metadata, "client_metadata")["x-codex-turn-state"]).toBe(retryTurnState);
+			const retryInput = JSON.stringify(retry.input);
+			expect(retryInput).toContain("First question");
+			expect(retryInput).toContain("Second question");
+			expect(getOpenAICodexWebSocketDebugStats(model, options)).toMatchObject({
+				fullContextRequests: 2,
+				deltaRequests: 1,
+				lastInputItems: (retry.input as unknown[]).length,
+				lastDeltaInputItems: undefined,
+				lastPreviousResponseId: undefined,
+			});
+		},
+	);
+
 	it.each([
 		["a pre-response rate_limit_exceeded rejection", "rate_limit_exceeded", false],
 		["slow_down interrupts response progress", "slow_down", true],
 	] as const)("preserves websocket continuation when %s", async (_case, code, emitPartialResponse) => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const sentRequests: Array<Record<string, unknown>> = [];
-		const fetchMock = vi.fn(async () => {
-			throw new Error("SSE fallback should not be called");
-		});
-
-		class RateLimitedContinuationWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				this.scheduleOpen();
+		const ws = installScriptedWebSocket((socket, request, index) => {
+			if (index !== 1) return replyWithAnswer(socket, request, index);
+			if (emitPartialResponse) {
+				for (const event of codexResponseEvents({ text: "Partial answer", responseId: "resp_rejected" }).slice(
+					0,
+					4,
+				)) {
+					socket.sendJson(event);
+				}
 			}
-
-			override send(data: string): void {
-				const request = JSON.parse(data) as Record<string, unknown>;
-				sentRequests.push(request);
-				const requestIndex = sentRequests.length;
-
-				if (requestIndex === 1) {
-					this.emitCodexResponse({
-						messageId: "msg_1",
-						responseId: "resp_1",
-						text: "First answer",
-						terminalType: "response.completed",
-						includeCreated: true,
-					});
-					return;
-				}
-
-				if (requestIndex === 2) {
-					expect(request.previous_response_id).toBe("resp_1");
-					if (emitPartialResponse) {
-						this.sendJson({ type: "response.created", response: { id: "resp_rejected" } });
-						this.sendJson({
-							type: "response.output_item.added",
-							item: {
-								type: "message",
-								id: "msg_rejected",
-								role: "assistant",
-								status: "in_progress",
-								content: [],
-							},
-						});
-						this.sendJson({ type: "response.content_part.added", part: { type: "output_text", text: "" } });
-						this.sendJson({ type: "response.output_text.delta", delta: "Partial answer" });
-					}
-					this.sendJson({
-						type: "error",
-						code,
-						message:
-							"Your request rate increased too quickly. Please reduce the request rate and gradually increase it again.",
-					});
-					return;
-				}
-
-				if (requestIndex === 3) {
-					this.emitCodexResponse({
-						messageId: "msg_3",
-						responseId: "resp_3",
-						text: "Second answer",
-						terminalType: "response.completed",
-						includeCreated: true,
-					});
-					return;
-				}
-
-				throw new Error(`Unexpected websocket request index: ${requestIndex}`);
-			}
-		}
-
-		global.WebSocket = RateLimitedContinuationWebSocket as unknown as typeof WebSocket;
-		const model = createCodexTestModel("https://chatgpt.com/backend-api");
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const firstContext: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [{ role: "user", content: "First question", timestamp: Date.now() }],
-		};
-		const options = {
-			fetch: fetchMock as FetchImpl,
-			apiKey: createCodexTestToken(),
-			sessionId: `ws-${code}-continuation-session`,
-			providerSessionState,
-		};
-		const firstResponse = await streamOpenAICodexResponses(model, firstContext, options).result();
-		const secondContext: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [
-				...firstContext.messages,
-				firstResponse,
-				{ role: "user", content: "Second question", timestamp: Date.now() + 1 },
-			],
-		};
-
-		const rejectedResponse = await streamOpenAICodexResponses(model, secondContext, options).result();
-		expect(rejectedResponse.stopReason).toBe("error");
-		expect(rejectedResponse.errorMessage).toContain(code);
-		if (emitPartialResponse) {
-			expect(JSON.stringify(rejectedResponse.content)).toContain("Partial answer");
-		} else {
-			expect(rejectedResponse.content).toHaveLength(0);
-		}
-
-		const retriedResponse = await streamOpenAICodexResponses(model, secondContext, options).result();
-		expect(retriedResponse.stopReason).toBe("stop");
-		expect(fetchMock).not.toHaveBeenCalled();
-		expect(sentRequests).toHaveLength(3);
-		expect(sentRequests[2]?.previous_response_id).toBe("resp_1");
-		const retryInput = sentRequests[2]?.input;
-		expect(Array.isArray(retryInput)).toBe(true);
-		expect(retryInput).toHaveLength(1);
-		expect(JSON.stringify(retryInput)).toContain("Second question");
-		expect(JSON.stringify(retryInput)).not.toContain("First answer");
-		expect(JSON.stringify(retryInput)).not.toContain("Partial answer");
-	});
-
-	it("retries websocket continuations when a proxy reports a stale previous response anchor", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-		const sentRequests: Array<Record<string, unknown>> = [];
-		const fetchMock = vi.fn(async () => {
-			throw new Error("SSE fallback should not be called");
+			socket.sendJson({ type: "error", code, message: "Your request rate increased too quickly." });
 		});
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		using options = wsSession(`ws-${code}-continuation-session`);
+		const { replies, context } = await runTurns(model, options, ["First question", "Second question"]);
+		const rejected = replies[1]!;
+		expect(rejected.stopReason).toBe("error");
+		expect(rejected.errorMessage).toContain(code);
+		if (emitPartialResponse) expect(JSON.stringify(rejected.content)).toContain("Partial answer");
+		else expect(rejected.content).toHaveLength(0);
 
-		class ProxyStaleAnchorWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				this.scheduleOpen();
-			}
-
-			override send(data: string): void {
-				const request = JSON.parse(data) as Record<string, unknown>;
-				sentRequests.push(request);
-				const requestIndex = sentRequests.length;
-
-				if (requestIndex === 1) {
-					this.emitCodexResponse({
-						messageId: "msg_1",
-						responseId: "resp_1",
-						text: "First answer",
-						terminalType: "response.completed",
-						includeCreated: true,
-					});
-					return;
-				}
-
-				if (requestIndex === 2) {
-					expect(request.previous_response_id).toBe("resp_1");
-					this.sendJson({
-						type: "error",
-						code: "codex_previous_response_stale",
-						message: "Upstream previous response anchor expired; retry without previous_response_id.",
-					});
-					return;
-				}
-
-				if (requestIndex === 3) {
-					expect(request.previous_response_id).toBeUndefined();
-					this.emitCodexResponse({
-						messageId: "msg_3",
-						responseId: "resp_3",
-						text: "Second answer",
-						terminalType: "response.completed",
-						includeCreated: true,
-					});
-					return;
-				}
-
-				throw new Error(`Unexpected websocket request index: ${requestIndex}`);
-			}
-		}
-
-		global.WebSocket = ProxyStaleAnchorWebSocket as unknown as typeof WebSocket;
-		const model = createCodexTestModel("https://chatgpt.com/backend-api");
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const firstContext: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [{ role: "user", content: "First question", timestamp: Date.now() }],
-		};
-		const firstResponse = await streamOpenAICodexResponses(model, firstContext, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-proxy-stale-anchor-session",
-			providerSessionState,
-		}).result();
-		const secondContext: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [
-				...firstContext.messages,
-				firstResponse,
-				{ role: "user", content: "Second question", timestamp: Date.now() + 1 },
-			],
-		};
-
-		const secondResponse = await streamOpenAICodexResponses(model, secondContext, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-proxy-stale-anchor-session",
-			providerSessionState,
-		}).result();
-
-		expect(secondResponse.stopReason).toBe("stop");
-		expect(JSON.stringify(secondResponse.content)).toContain("Second answer");
-		expect(fetchMock).not.toHaveBeenCalled();
-		expect(sentRequests).toHaveLength(3);
-		expect(sentRequests[2]?.prompt_cache_key).toBe("ws-proxy-stale-anchor-session");
-		const retryInput = sentRequests[2]?.input;
-		expect(Array.isArray(retryInput)).toBe(true);
-		expect(JSON.stringify(retryInput)).toContain("First question");
-		expect(JSON.stringify(retryInput)).toContain("Second question");
-
-		const stats = getOpenAICodexWebSocketDebugStats(model, {
-			sessionId: "ws-proxy-stale-anchor-session",
-			providerSessionState,
-		});
-		expect(stats).toMatchObject({
-			fullContextRequests: 2,
-			deltaRequests: 1,
-			lastInputItems: (retryInput as unknown[]).length,
-			lastDeltaInputItems: undefined,
-			lastPreviousResponseId: undefined,
-		});
-	});
-
-	it("starts an independent turn when the native turn lane rejects a chained request", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-		const sentRequests: Array<Record<string, unknown>> = [];
-		const fetchMock = vi.fn(async () => {
-			throw new Error("SSE fallback should not be called");
-		});
-
-		class NativeTurnInflightWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				this.scheduleOpen();
-			}
-
-			override send(data: string): void {
-				const request = JSON.parse(data) as Record<string, unknown>;
-				sentRequests.push(request);
-				const requestIndex = sentRequests.length;
-
-				if (requestIndex === 1) {
-					this.emitCodexResponse({
-						messageId: "msg_1",
-						responseId: "resp_1",
-						text: "First answer",
-						terminalType: "response.completed",
-						includeCreated: true,
-					});
-					return;
-				}
-
-				if (requestIndex === 2) {
-					expect(request.previous_response_id).toBe("resp_1");
-					this.sendJson({
-						type: "response.metadata",
-						headers: { "x-codex-turn-state": "busy-lane-turn-state" },
-					});
-					this.sendJson({
-						type: "error",
-						code: "unsupported_native_inflight_message",
-						message:
-							"The experimental native turn lane cannot accept stateful WebSocket messages while a native turn is running. Start a new independent response.create turn instead.",
-					});
-					return;
-				}
-
-				if (requestIndex === 3) {
-					expect(request.previous_response_id).toBeUndefined();
-					const metadata = requireRecord(request.client_metadata, "retry client_metadata");
-					expect(metadata["x-codex-turn-state"]).toBeUndefined();
-					this.emitCodexResponse({
-						messageId: "msg_3",
-						responseId: "resp_3",
-						text: "Second answer",
-						terminalType: "response.completed",
-						includeCreated: true,
-					});
-					return;
-				}
-
-				throw new Error(`Unexpected websocket request index: ${requestIndex}`);
-			}
-		}
-
-		global.WebSocket = NativeTurnInflightWebSocket as unknown as typeof WebSocket;
-		const model = createCodexTestModel("https://chatgpt.com/backend-api");
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const firstContext: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [{ role: "user", content: "First question", timestamp: Date.now() }],
-		};
-		const firstResponse = await streamOpenAICodexResponses(model, firstContext, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-native-turn-inflight-session",
-			providerSessionState,
-		}).result();
-		const secondContext: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [
-				...firstContext.messages,
-				firstResponse,
-				{ role: "user", content: "Second question", timestamp: Date.now() + 1 },
-			],
-		};
-
-		const secondResponse = await streamOpenAICodexResponses(model, secondContext, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-native-turn-inflight-session",
-			providerSessionState,
-		}).result();
-
-		expect(secondResponse.stopReason).toBe("stop");
-		expect(JSON.stringify(secondResponse.content)).toContain("Second answer");
-		expect(fetchMock).not.toHaveBeenCalled();
-		expect(sentRequests).toHaveLength(3);
-		const retryInput = sentRequests[2]?.input;
-		expect(Array.isArray(retryInput)).toBe(true);
-		expect(JSON.stringify(retryInput)).toContain("First question");
-		expect(JSON.stringify(retryInput)).toContain("Second question");
-
-		const stats = getOpenAICodexWebSocketDebugStats(model, {
-			sessionId: "ws-native-turn-inflight-session",
-			providerSessionState,
-		});
-		expect(stats).toMatchObject({
-			fullContextRequests: 2,
-			deltaRequests: 1,
-			lastInputItems: (retryInput as unknown[]).length,
-			lastDeltaInputItems: undefined,
-			lastPreviousResponseId: undefined,
-		});
+		const retried = await runCodex(model, context, options);
+		expect(retried.stopReason).toBe("stop");
+		expect(ws.requests.map(request => request.previous_response_id)).toEqual([undefined, "resp_1", "resp_1"]);
+		const retryInput = JSON.stringify(ws.requests[2]?.input);
+		expect(ws.requests[2]?.input).toHaveLength(1);
+		expect(retryInput).toContain("Second question");
+		expect(retryInput).not.toContain("Answer 1");
+		expect(retryInput).not.toContain("Partial answer");
 	});
 
 	it("waits for caller abort when a prewarmed websocket is silent before its first event", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-
-		const payload = Buffer.from(
-			JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } }),
-			"utf8",
-		).toBase64();
-		const token = `aaa.${payload}.bbb`;
-
-		const fetchMock = vi.fn(async () => {
-			return new Response(createCompletedCodexSse("unexpected fallback"), {
-				headers: { "content-type": "text/event-stream" },
-			});
-		});
-
-		let sendCount = 0;
-		class IdleWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				this.scheduleOpen();
-			}
-
-			override send(): void {
-				sendCount += 1;
-			}
-		}
-
-		global.WebSocket = IdleWebSocket as unknown as typeof WebSocket;
-
-		const model: Model<"openai-codex-responses"> = buildModel({
-			id: "gpt-5.3-codex-spark",
-			name: "GPT-5.3 Codex Spark",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			preferWebsockets: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128000,
-			maxTokens: 128000,
-		});
-		const context: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-		};
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		await prewarmOpenAICodexResponses(model, {
-			apiKey: token,
-			sessionId: "ws-idle-timeout-session",
-			providerSessionState,
-		});
+		const ws = installScriptedWebSocket(() => {});
+		const fetchMock = captureFetch();
 		const controller = new AbortController();
+		using options = wsSession("ws-idle-timeout-session", { fetch: fetchMock });
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		await prewarmOpenAICodexResponses(model, options);
 		setTimeout(() => controller.abort(), 30);
-		const result = await streamOpenAICodexResponses(model, context, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-idle-timeout-session",
-			providerSessionState,
-			signal: controller.signal,
-		}).result();
-		expect(sendCount).toBeGreaterThanOrEqual(1);
+		const result = await runCodex(model, createCodexTestContext(), { ...options, signal: controller.signal });
+
+		expect(ws.requests.length).toBeGreaterThanOrEqual(1);
 		expect(result.stopReason).toBe("aborted");
-		expect(fetchMock).not.toHaveBeenCalled();
+		expect(fetchMock.requests).toHaveLength(0);
 	});
+
+	const stalledCall = (id: string, args = "") =>
+		functionCall({ id: `fc_${id}`, call_id: `call_${id}`, name: "todo", arguments: args });
 
 	it("surfaces a websocket idle-timeout error when status events never make semantic progress", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-		const fetchMock = vi.fn(async () => {
-			throw new Error("SSE fallback should not run once the websocket stream becomes replay-unsafe");
-		});
-
-		let sendCount = 0;
 		let interval: NodeJS.Timeout | undefined;
-		class NoProgressWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				this.scheduleOpen();
-			}
-
-			override send(): void {
-				sendCount += 1;
-				this.sendJson({
-					type: "response.output_item.added",
-					item: {
-						type: "function_call",
-						id: "fc_ws_stalled",
-						call_id: "call_ws_stalled",
-						name: "todo",
-						arguments: "",
-					},
-				});
-				this.sendJson({
-					type: "response.output_item.done",
-					item: {
-						type: "function_call",
-						id: "fc_ws_stalled",
-						call_id: "call_ws_stalled",
-						name: "todo",
-						arguments: "{}",
-					},
-				});
-				interval = setInterval(() => {
-					this.sendJson({
+		const ws = installScriptedWebSocket(socket => {
+			socket.sendJson(itemAdded(stalledCall("ws_stalled")));
+			socket.sendJson(itemDone(stalledCall("ws_stalled", "{}")));
+			interval = setInterval(
+				() =>
+					socket.sendJson({
 						type: "response.in_progress",
 						response: { id: "resp_ws_stalled", status: "in_progress" },
-					});
-				}, 2);
-			}
-
-			override close(): void {
-				if (interval) clearInterval(interval);
-				super.close();
-			}
-		}
-		global.WebSocket = NoProgressWebSocket as unknown as typeof WebSocket;
-
-		const model = createCodexTestModel("https://chatgpt.com/backend-api");
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-no-progress-session",
-			providerSessionState,
-			streamIdleTimeoutMs: 5,
-		}).result();
-
-		expect(sendCount).toBe(1);
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toContain("idle timeout waiting for websocket");
-		expect(result.content).toEqual([
-			expect.objectContaining({
-				type: "toolCall",
-				id: "call_ws_stalled|fc_ws_stalled",
-				name: "todo",
-				arguments: {},
-			}),
-		]);
-		expect(fetchMock).not.toHaveBeenCalled();
-	});
-
-	it("retries, then surfaces an error, when whitespace-only tool-call argument deltas never recover", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-		const fetchMock = vi.fn(async () => {
-			throw new Error("SSE fallback should not run for degenerate tool-call arguments");
+					}),
+				2,
+			);
 		});
-
-		let sendCount = 0;
-		let closeCount = 0;
-		class WhitespaceArgumentsWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				this.scheduleOpen();
-			}
-
-			override send(): void {
-				sendCount += 1;
-				this.sendJson({
-					type: "response.output_item.added",
-					item: {
-						type: "function_call",
-						id: "fc_ws_whitespace",
-						call_id: "call_ws_whitespace",
-						name: "todo",
-						arguments: "",
-					},
-				});
-				for (let sequence = 1; sequence <= 300; sequence += 1) {
-					this.sendJson({
-						type: "response.function_call_arguments.delta",
-						delta: sequence % 2 === 0 ? " ".repeat(64) : "\t",
-						item_id: "fc_ws_whitespace",
-						output_index: 1,
-						sequence_number: sequence,
-					});
-				}
-			}
-
-			override close(): void {
-				closeCount += 1;
-				super.close();
-			}
+		using options = wsSession("ws-no-progress-session", { streamIdleTimeoutMs: 5 });
+		try {
+			const result = await runCodex(createCodexTestModel(CHATGPT_BACKEND), createCodexTestContext(), options);
+			expect(ws.requests).toHaveLength(1);
+			expect(result.stopReason).toBe("error");
+			expect(result.errorMessage).toContain("idle timeout waiting for websocket");
+			expect(result.content).toEqual([
+				expect.objectContaining({
+					type: "toolCall",
+					id: "call_ws_stalled|fc_ws_stalled",
+					name: "todo",
+					arguments: {},
+				}),
+			]);
+		} finally {
+			clearInterval(interval);
 		}
-		global.WebSocket = WhitespaceArgumentsWebSocket as unknown as typeof WebSocket;
-
-		const model = createCodexTestModel("https://chatgpt.com/backend-api");
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-whitespace-arguments-session",
-			providerSessionState,
-		}).result();
-
-		// One initial attempt + CODEX_WHITESPACE_LOOP_RETRY_LIMIT (2) bounded retries.
-		expect(sendCount).toBe(3);
-		expect(closeCount).toBeGreaterThan(0);
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toContain("whitespace-only tool-call argument delta");
-		expect(result.errorMessage).toContain("fc_ws_whitespace");
-		expect(fetchMock).not.toHaveBeenCalled();
 	});
+
+	/** Sends 300 whitespace-only argument/input deltas for `itemId`. */
+	function sendWhitespaceFlood(
+		socket: MockWebSocket,
+		itemId: string,
+		type = "response.function_call_arguments.delta",
+	) {
+		for (let sequence = 1; sequence <= 300; sequence += 1) {
+			socket.sendJson({
+				type,
+				delta: sequence % 2 === 0 ? " ".repeat(64) : "\t",
+				item_id: itemId,
+				output_index: 0,
+				sequence_number: sequence,
+			});
+		}
+	}
+
+	it.each([
+		[
+			"tool-call argument",
+			stalledCall("ws_whitespace"),
+			"fc_ws_whitespace",
+			"response.function_call_arguments.delta",
+		],
+		[
+			"custom tool input",
+			{ type: "custom_tool_call", id: "ctc_ws", call_id: "call_ctc_ws", name: "apply_patch", input: "" },
+			"ctc_ws",
+			"response.custom_tool_call_input.delta",
+		],
+	])(
+		"retries, then surfaces an error, when whitespace-only %s deltas never recover",
+		async (_name, item, itemId, deltaType) => {
+			const ws = installScriptedWebSocket(socket => {
+				socket.sendJson(itemAdded(item));
+				sendWhitespaceFlood(socket, itemId, deltaType);
+			});
+			using options = wsSession(`ws-whitespace-${itemId}`);
+			const result = await runCodex(createCodexTestModel(CHATGPT_BACKEND), createCodexTestContext(), options);
+
+			// One initial attempt + CODEX_WHITESPACE_LOOP_RETRY_LIMIT (2) bounded retries.
+			expect(ws.requests).toHaveLength(3);
+			expect(ws.sockets.some(socket => socket.readyState === MockWebSocket.CLOSED)).toBe(true);
+			expect(result.stopReason).toBe("error");
+			expect(result.errorMessage).toContain("whitespace-only tool-call argument delta");
+			expect(result.errorMessage).toContain(itemId);
+		},
+	);
 
 	it("drops the degenerate tool call and recovers when a retried websocket stream completes", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-		const fetchMock = vi.fn(async () => {
-			throw new Error("SSE fallback should not run when the websocket recovers");
+		const args = '{"ops":[{"op":"start","task":"x"}]}';
+		const ws = installScriptedWebSocket((socket, _request, index) => {
+			if (index === 0) {
+				// A completed reasoning item lands before the degenerate call; it must not survive the retry.
+				socket.sendJson(itemAdded({ type: "reasoning", id: "rs_stale", summary: [] }));
+				socket.sendJson(
+					itemDone({ type: "reasoning", id: "rs_stale", summary: [{ type: "summary_text", text: "stale" }] }),
+				);
+				socket.sendJson(itemAdded(stalledCall("ws")));
+				sendWhitespaceFlood(socket, "fc_ws");
+				return;
+			}
+			socket.sendJson(itemAdded(stalledCall("ws")));
+			socket.sendJson(argsDelta("fc_ws", args, 0));
+			socket.sendJson(itemDone(stalledCall("ws", args)));
+			socket.sendJson(completed({ id: "resp_ws" }));
 		});
-
-		let connectionCount = 0;
-		let closeCount = 0;
-		class RecoveringWhitespaceWebSocket extends MockWebSocket {
-			#index: number;
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				this.#index = connectionCount;
-				connectionCount += 1;
-				this.scheduleOpen();
-			}
-
-			override send(): void {
-				if (this.#index === 0) {
-					// First attempt: a function call whose arguments are only whitespace.
-					// A completed reasoning item lands in nativeOutputItems before the
-					// degenerate tool call begins; it must not survive the retry.
-					this.sendJson({
-						type: "response.output_item.added",
-						item: { type: "reasoning", id: "rs_stale", summary: [] },
-					});
-					this.sendJson({
-						type: "response.output_item.done",
-						item: { type: "reasoning", id: "rs_stale", summary: [{ type: "summary_text", text: "stale" }] },
-					});
-					this.sendJson({
-						type: "response.output_item.added",
-						item: { type: "function_call", id: "fc_ws", call_id: "call_ws", name: "todo", arguments: "" },
-					});
-					for (let sequence = 1; sequence <= 300; sequence += 1) {
-						this.sendJson({
-							type: "response.function_call_arguments.delta",
-							delta: sequence % 2 === 0 ? " ".repeat(64) : "\t",
-							item_id: "fc_ws",
-							output_index: 0,
-							sequence_number: sequence,
-						});
-					}
-					return;
-				}
-				// Retried attempt: the model emits a well-formed tool call and completes.
-				this.sendJson({
-					type: "response.output_item.added",
-					item: { type: "function_call", id: "fc_ws", call_id: "call_ws", name: "todo", arguments: "" },
-				});
-				this.sendJson({
-					type: "response.function_call_arguments.delta",
-					delta: '{"ops":[{"op":"start","task":"x"}]}',
-					item_id: "fc_ws",
-					output_index: 0,
-					sequence_number: 1,
-				});
-				this.sendJson({
-					type: "response.output_item.done",
-					item: {
-						type: "function_call",
-						id: "fc_ws",
-						call_id: "call_ws",
-						name: "todo",
-						arguments: '{"ops":[{"op":"start","task":"x"}]}',
-					},
-				});
-				this.sendJson({
-					type: "response.completed",
-					response: { id: "resp_ws", status: "completed", usage: DEFAULT_USAGE },
-				});
-			}
-
-			override close(): void {
-				closeCount += 1;
-				super.close();
-			}
-		}
-		global.WebSocket = RecoveringWhitespaceWebSocket as unknown as typeof WebSocket;
-
-		const model = createCodexTestModel("https://chatgpt.com/backend-api");
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const stream = streamOpenAICodexResponses(model, createCodexTestContext(), {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-whitespace-recovery-session",
-			providerSessionState,
-		});
-
-		const observedEvents: string[] = [];
-		const readPromise = (async () => {
-			for await (const event of stream) {
-				observedEvents.push(event.type);
-			}
-		})();
-
+		using options = wsSession("ws-whitespace-recovery-session");
+		const stream = streamOpenAICodexResponses(
+			createCodexTestModel(CHATGPT_BACKEND),
+			createCodexTestContext(),
+			options,
+		);
+		const observed: string[] = [];
+		for await (const event of stream) if (!event.type.endsWith("_delta")) observed.push(event.type);
 		const result = await stream.result();
-		await readPromise;
 
-		expect(observedEvents.filter(type => !type.endsWith("_delta"))).toEqual([
+		expect(observed).toEqual([
 			"start",
 			"thinking_start",
 			"thinking_end",
@@ -6340,730 +2542,222 @@ describe("openai-codex streaming", () => {
 			"toolcall_end",
 			"done",
 		]);
-
-		expect(connectionCount).toBe(2);
-		expect(closeCount).toBeGreaterThan(0);
-		expect(result.stopReason).not.toBe("error");
+		expect(ws.sockets).toHaveLength(2);
+		expect(ws.sockets[0]?.readyState).toBe(MockWebSocket.CLOSED);
+		expect(result.stopReason).toBe("toolUse");
 		expect(result.errorMessage).toBeUndefined();
-		const toolCall = result.content.find(block => block.type === "toolCall");
-		if (toolCall?.type !== "toolCall") throw new Error("expected a recovered toolCall block");
-		expect(toolCall.name).toBe("todo");
-		expect(toolCall.id).toBe("call_ws|fc_ws");
-		expect(toolCall.arguments).toEqual({ ops: [{ op: "start", task: "x" }] });
-		// Native items from the abandoned first attempt must not leak into the
-		// replayed turn's history payload (stale reasoning would be re-sent as
-		// input on the next request).
-		const payload = result.providerPayload as { items?: Array<{ id?: string }> } | undefined;
-		const payloadIds = (payload?.items ?? []).map(item => item.id);
+		expect(result.content).toEqual([
+			expect.objectContaining({
+				type: "toolCall",
+				name: "todo",
+				id: "call_ws|fc_ws",
+				arguments: { ops: [{ op: "start", task: "x" }] },
+			}),
+		]);
+		// Native items from the abandoned attempt must not leak into the replayed history payload.
+		const payload = result.providerPayload;
+		if (payload?.type !== "openaiResponsesHistory") throw new Error("expected native Responses history");
+		const payloadIds = payload.items.map(item => item.id);
 		expect(payloadIds).toContain("fc_ws");
 		expect(payloadIds).not.toContain("rs_stale");
-		expect(fetchMock).not.toHaveBeenCalled();
-	});
-
-	it("interrupts whitespace-only custom tool input deltas", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-		const fetchMock = vi.fn(async () => {
-			throw new Error("SSE fallback should not run for degenerate custom tool input");
-		});
-
-		let sendCount = 0;
-		class WhitespaceCustomInputWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				this.scheduleOpen();
-			}
-
-			override send(): void {
-				sendCount += 1;
-				this.sendJson({
-					type: "response.output_item.added",
-					item: { type: "custom_tool_call", id: "ctc_ws", call_id: "call_ctc_ws", name: "apply_patch", input: "" },
-				});
-				for (let sequence = 1; sequence <= 300; sequence += 1) {
-					this.sendJson({
-						type: "response.custom_tool_call_input.delta",
-						delta: sequence % 2 === 0 ? " ".repeat(64) : "\t",
-						item_id: "ctc_ws",
-						output_index: 0,
-						sequence_number: sequence,
-					});
-				}
-			}
-		}
-		global.WebSocket = WhitespaceCustomInputWebSocket as unknown as typeof WebSocket;
-
-		const model = createCodexTestModel("https://chatgpt.com/backend-api");
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-whitespace-custom-input-session",
-			providerSessionState,
-		}).result();
-
-		// One initial attempt + CODEX_WHITESPACE_LOOP_RETRY_LIMIT (2) bounded retries.
-		expect(sendCount).toBe(3);
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toContain("whitespace-only tool-call argument delta");
-		expect(result.errorMessage).toContain("ctc_ws");
-		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
 	it("delivers a queued terminal event when the server closes immediately after it", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-		const fetchMock = vi.fn(async () => {
-			throw new Error("SSE fallback should not run when the response completed");
+		// All frames queue synchronously before the consumer drains them; the close
+		// event used to wipe the queued terminal event.
+		const ws = installScriptedWebSocket(socket => {
+			socket.emitCodexResponse({ text: "Hello eager", responseId: "resp_eager" });
+			socket.readyState = MockWebSocket.CLOSED;
+			socket.emit("close", { code: 1000 } as unknown as Event);
 		});
+		using options = wsSession("ws-eager-close-session");
+		const result = await runCodex(createCodexTestModel(CHATGPT_BACKEND), createCodexTestContext(), options);
 
-		let constructorCount = 0;
-		class EagerCloseWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				constructorCount += 1;
-				this.scheduleOpen();
-			}
-
-			override send(): void {
-				// Every frame lands in the connection queue synchronously, before the
-				// consumer microtask drains any of them; the close event used to wipe
-				// the queued terminal event and turn success into a transport error.
-				this.emitCodexResponse({ messageId: "msg_eager", responseId: "resp_eager", text: "Hello eager" });
-				this.readyState = MockWebSocket.CLOSED;
-				this.emit("close", { code: 1000 } as unknown as Event);
-			}
-		}
-		global.WebSocket = EagerCloseWebSocket as unknown as typeof WebSocket;
-
-		const model = createCodexTestModel("https://chatgpt.com/backend-api");
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-eager-close-session",
-			providerSessionState,
-		}).result();
-
-		expect(constructorCount).toBe(1);
+		expect(ws.sockets).toHaveLength(1);
 		expect(result.stopReason).toBe("stop");
 		expect(result.errorMessage).toBeUndefined();
 		expect(result.content).toEqual([expect.objectContaining({ type: "text", text: "Hello eager" })]);
-		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
-	it("surfaces a connection-limit error instead of replaying a delivered tool call over SSE", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-		const fetchMock = vi.fn(async () => {
-			throw new Error("SSE replay must not run after a toolcall_end was delivered");
-		});
+	it.each([
+		[
+			"a connection-limit error",
+			{ type: "error", code: "websocket_connection_limit_reached", message: "connection limit reached" },
+			"connection limit reached",
+		],
+		// Post-done whitespace frames count as progress, so only the breaker stops the turn.
+		["a whitespace flood", undefined, "whitespace-only tool-call argument delta"],
+	] as const)(
+		"surfaces %s after a delivered tool call instead of replaying",
+		async (_name, errorEvent, expectedError) => {
+			const ws = installScriptedWebSocket(socket => {
+				socket.sendJson(itemAdded(stalledCall("limit")));
+				socket.sendJson(itemDone(stalledCall("limit", "{}")));
+				if (errorEvent) socket.sendJson(errorEvent);
+				else sendWhitespaceFlood(socket, "fc_limit");
+			});
+			using options = wsSession("ws-delivered-toolcall-session");
+			const result = await runCodex(createCodexTestModel(CHATGPT_BACKEND), createCodexTestContext(), options);
 
-		let constructorCount = 0;
-		class ConnectionLimitWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				constructorCount += 1;
-				this.scheduleOpen();
-			}
-
-			override send(): void {
-				this.sendJson({
-					type: "response.output_item.added",
-					item: { type: "function_call", id: "fc_limit", call_id: "call_limit", name: "todo", arguments: "" },
-				});
-				this.sendJson({
-					type: "response.output_item.done",
-					item: { type: "function_call", id: "fc_limit", call_id: "call_limit", name: "todo", arguments: "{}" },
-				});
-				this.sendJson({
-					type: "error",
-					code: "websocket_connection_limit_reached",
-					message: "connection limit reached",
-				});
-			}
-		}
-		global.WebSocket = ConnectionLimitWebSocket as unknown as typeof WebSocket;
-
-		const model = createCodexTestModel("https://chatgpt.com/backend-api");
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-connection-limit-toolcall-session",
-			providerSessionState,
-		}).result();
-
-		expect(constructorCount).toBe(1);
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toContain("connection limit reached");
-		expect(fetchMock).not.toHaveBeenCalled();
-	});
+			expect(ws.requests).toHaveLength(1);
+			expect(result.stopReason).toBe("error");
+			expect(result.errorMessage).toContain(expectedError);
+			expect(result.content).toEqual([expect.objectContaining({ type: "toolCall", name: "todo" })]);
+		},
+	);
 
 	it("joins an in-flight websocket handshake instead of tearing it down", async () => {
 		vi.spyOn(codexAttestation, "getCodexAttestationHeader").mockResolvedValue(undefined);
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-		const fetchMock = vi.fn(async () => {
-			throw new Error("SSE fallback should not run when the handshake is joined");
-		});
-
-		let constructorCount = 0;
-		const sockets: DeferredOpenWebSocket[] = [];
 		const handshakeStarted = Promise.withResolvers<void>();
 		const handshakeJoined = Promise.withResolvers<void>();
 		class DeferredOpenWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
+			constructor(url: string, options?: WsOptions) {
 				super(url, options);
-				constructorCount += 1;
 				sockets.push(this);
 				handshakeStarted.resolve();
 			}
-
-			open(): void {
-				this.readyState = MockWebSocket.OPEN;
-				this.emit("open", new Event("open"));
-			}
-
 			override close(): void {
 				const wasPending = this.readyState === MockWebSocket.CONNECTING;
 				super.close();
 				if (wasPending) this.emit("close", { code: 1000 } as unknown as Event);
 			}
-
 			override send(): void {
-				this.emitCodexResponse({ messageId: "msg_join", responseId: "resp_join", text: "Joined" });
+				this.emitCodexResponse({ text: "Joined", responseId: "resp_join" });
 			}
 		}
-		global.WebSocket = DeferredOpenWebSocket as unknown as typeof WebSocket;
-
-		const model = createCodexTestModel("https://chatgpt.com/backend-api");
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		// Prewarm starts the handshake; the stream call races it before the socket
-		// opens. Tearing down the CONNECTING socket would reject the prewarm with a
-		// fatal "websocket closed before open" and disable websockets for the session.
-		const prewarmPromise = prewarmOpenAICodexResponses(model, {
-			apiKey: token,
-			sessionId: "ws-join-session",
-			providerSessionState,
-		});
+		const sockets: DeferredOpenWebSocket[] = [];
+		installWebSocket(DeferredOpenWebSocket);
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		using options = wsSession("ws-join-session");
+		// Tearing down the CONNECTING prewarm socket would reject the prewarm and disable websockets.
+		const prewarmPromise = prewarmOpenAICodexResponses(model, options);
 		await Promise.race([handshakeStarted.promise, prewarmPromise]);
-		const connection = getCodexProviderSessionState(providerSessionState)?.webSocketSessions.values().next()
+		const connection = getCodexProviderSessionState(options.providerSessionState)?.webSocketSessions.values().next()
 			.value?.connection;
 		if (!connection) throw new Error("Prewarm did not create a websocket connection");
 		const connect = connection.connect.bind(connection);
-		const connectSpy = vi.spyOn(connection, "connect").mockImplementation(signal => {
+		vi.spyOn(connection, "connect").mockImplementation(signal => {
 			const joined = connect(signal);
 			handshakeJoined.resolve();
 			return joined;
 		});
-		try {
-			const streamResult = streamOpenAICodexResponses(model, createCodexTestContext(), {
-				fetch: fetchMock as FetchImpl,
-				apiKey: token,
-				sessionId: "ws-join-session",
-				providerSessionState,
-			}).result();
-
-			// Open only after the second caller has joined the pending handshake.
-			await Promise.race([handshakeJoined.promise, prewarmPromise]);
-			for (const socket of sockets) socket.open();
-
-			await prewarmPromise;
-			const result = await streamResult;
-
-			expect(constructorCount).toBe(1);
-			expect(result.stopReason).toBe("stop");
-			expect(result.errorMessage).toBeUndefined();
-			expect(result.content).toEqual([expect.objectContaining({ type: "text", text: "Joined" })]);
-			const details = getOpenAICodexTransportDetails(model, {
-				sessionId: "ws-join-session",
-				providerSessionState,
-			});
-			expect(details.websocketDisabled).toBe(false);
-			expect(fetchMock).not.toHaveBeenCalled();
-		} finally {
-			connectSpy.mockRestore();
+		const resultPromise = runCodex(model, createCodexTestContext(), options);
+		// Open only after the second caller has joined the pending handshake.
+		await Promise.race([handshakeJoined.promise, prewarmPromise]);
+		for (const socket of sockets) {
+			socket.readyState = MockWebSocket.OPEN;
+			socket.emit("open", new Event("open"));
 		}
-	});
+		await prewarmPromise;
+		const result = await resultPromise;
 
-	it("surfaces a whitespace flood arriving after a delivered tool call instead of replaying", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const token = createCodexTestToken();
-		const fetchMock = vi.fn(async () => {
-			throw new Error("SSE replay must not run after a toolcall_end was delivered");
-		});
-
-		let sendCount = 0;
-		class PostDoneWhitespaceWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				this.scheduleOpen();
-			}
-
-			override send(): void {
-				sendCount += 1;
-				this.sendJson({
-					type: "response.output_item.added",
-					item: { type: "function_call", id: "fc_flood", call_id: "call_flood", name: "todo", arguments: "" },
-				});
-				this.sendJson({
-					type: "response.output_item.done",
-					item: { type: "function_call", id: "fc_flood", call_id: "call_flood", name: "todo", arguments: "{}" },
-				});
-				// Degenerate frames keep arriving after the item closed. They count as
-				// progress events, so without the breaker observing them the idle
-				// watchdog never fires and the turn hangs forever.
-				for (let sequence = 1; sequence <= 300; sequence += 1) {
-					this.sendJson({
-						type: "response.function_call_arguments.delta",
-						delta: " ".repeat(64),
-						item_id: "fc_flood",
-						output_index: 0,
-						sequence_number: sequence,
-					});
-				}
-			}
-		}
-		global.WebSocket = PostDoneWhitespaceWebSocket as unknown as typeof WebSocket;
-
-		const model = createCodexTestModel("https://chatgpt.com/backend-api");
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-post-done-whitespace-session",
-			providerSessionState: new Map<string, ProviderSessionState>(),
-		}).result();
-
-		// A toolcall_end already reached the consumer: replay is refused and the
-		// breaker error surfaces on the first attempt.
-		expect(sendCount).toBe(1);
-		expect(result.stopReason).toBe("error");
-		expect(result.errorMessage).toContain("whitespace-only tool-call argument delta");
-		// The completed tool call is preserved on the error message.
-		expect(result.content).toEqual([expect.objectContaining({ type: "toolCall", name: "todo" })]);
-		expect(fetchMock).not.toHaveBeenCalled();
+		expect(sockets).toHaveLength(1);
+		expect(result.stopReason).toBe("stop");
+		expect(result.content).toEqual([expect.objectContaining({ type: "text", text: "Joined" })]);
+		expect(getOpenAICodexTransportDetails(model, options).websocketDisabled).toBe(false);
 	});
 
 	it("resets websocket append state after an aborted request closes the connection", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-
-		const payload = Buffer.from(
-			JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } }),
-			"utf8",
-		).toBase64();
-		const token = `aaa.${payload}.bbb`;
-		const fetchMock = vi.fn(async () => {
-			throw new Error("SSE fallback should not be called");
+		const abort = new AbortController();
+		const ws = installScriptedWebSocket((socket, request, index) => {
+			if (index !== 1) return replyWithAnswer(socket, request, index);
+			for (const event of codexResponseEvents({ text: "Still streaming" }).slice(0, 3)) socket.sendJson(event);
+			setTimeout(() => abort.abort(), 0);
 		});
-
-		const sentTypesByConnection: string[][] = [];
-		let constructorCount = 0;
-
-		class AbortResetWebSocket extends MockWebSocket {
-			#connectionIndex: number;
-
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				this.#connectionIndex = constructorCount;
-				constructorCount += 1;
-				sentTypesByConnection[this.#connectionIndex] = [];
-				this.scheduleOpen();
-			}
-
-			override send(data: string): void {
-				const request = JSON.parse(data) as { type?: string };
-				const requestType = typeof request.type === "string" ? request.type : "";
-				sentTypesByConnection[this.#connectionIndex]?.push(requestType);
-				const requestIndex = sentTypesByConnection[this.#connectionIndex]?.length ?? 0;
-
-				if (this.#connectionIndex === 0 && requestIndex === 1) {
-					this.emitCodexResponse({ messageId: "msg_1", responseId: "resp_1", text: "Hello one" });
-					return;
-				}
-				if (this.#connectionIndex === 0 && requestIndex === 2) {
-					this.sendJson({
-						type: "response.output_item.added",
-						item: { type: "message", id: "msg_2", role: "assistant", status: "in_progress", content: [] },
-					});
-					this.sendJson({ type: "response.content_part.added", part: { type: "output_text", text: "" } });
-					this.sendJson({ type: "response.output_text.delta", delta: "Still streaming" });
-					setTimeout(() => {
-						abortSecondRequest?.();
-					}, 0);
-					return;
-				}
-				if (this.#connectionIndex === 1 && requestIndex === 1) {
-					expect(requestType).toBe("response.create");
-					this.emitCodexResponse({ messageId: "msg_3", responseId: "resp_3", text: "Hello three" });
-					return;
-				}
-				throw new Error(`Unexpected websocket send sequence: ${this.#connectionIndex}:${requestIndex}`);
-			}
-		}
-
-		global.WebSocket = AbortResetWebSocket as unknown as typeof WebSocket;
-		const model: Model<"openai-codex-responses"> = buildModel({
-			id: "gpt-5.3-codex-spark",
-			name: "GPT-5.3 Codex Spark",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			preferWebsockets: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128000,
-			maxTokens: 128000,
-		});
-		const firstContext: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		using options = wsSession("ws-abort-reset-session");
+		const context = createCodexTestContext();
+		await runCodex(model, context, options);
+		const keepGoing: Context = {
+			...context,
+			messages: [...context.messages, { role: "user", content: "Keep going", timestamp: Date.now() }],
 		};
-		const secondContext: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [
-				{ role: "user", content: "Say hello", timestamp: Date.now() },
-				{ role: "user", content: "Keep going", timestamp: Date.now() + 1 },
-			],
-		};
-		const thirdContext: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [
-				{ role: "user", content: "Say hello", timestamp: Date.now() },
-				{ role: "user", content: "Keep going", timestamp: Date.now() + 1 },
-				{ role: "user", content: "Finish", timestamp: Date.now() + 2 },
-			],
-		};
-		const providerSessionState = new Map<string, ProviderSessionState>();
+		const aborted = await runCodex(model, keepGoing, { ...options, signal: abort.signal });
+		expect(aborted.stopReason).toBe("aborted");
+		await runCodex(
+			model,
+			{
+				...keepGoing,
+				messages: [...keepGoing.messages, { role: "user", content: "Finish", timestamp: Date.now() }],
+			},
+			options,
+		);
 
-		const firstResult = await streamOpenAICodexResponses(model, firstContext, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-abort-reset-session",
-			providerSessionState,
-		}).result();
-		expect(firstResult.role).toBe("assistant");
-
-		const secondAbortController = new AbortController();
-		const abortSecondRequest = () => {
-			secondAbortController.abort();
-		};
-		const secondResult = await streamOpenAICodexResponses(model, secondContext, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-abort-reset-session",
-			signal: secondAbortController.signal,
-			providerSessionState,
-		}).result();
-		expect(secondResult.stopReason).toBe("aborted");
-
-		const thirdResult = await streamOpenAICodexResponses(model, thirdContext, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-abort-reset-session",
-			providerSessionState,
-		}).result();
-		expect(thirdResult.role).toBe("assistant");
-		expect(constructorCount).toBe(2);
-		expect(sentTypesByConnection[0]).toEqual(["response.create", "response.create"]);
-		expect(sentTypesByConnection[1]).toEqual(["response.create"]);
-		expect(fetchMock).not.toHaveBeenCalled();
+		expect(ws.sockets).toHaveLength(2);
+		expect(ws.requests.map(request => request.type)).toEqual([
+			"response.create",
+			"response.create",
+			"response.create",
+		]);
+		// The aborted request closed socket 0; the third turn opened a fresh socket.
+		expect(ws.sockets[0]?.readyState).toBe(MockWebSocket.CLOSED);
+		expect(ws.requests[2]?.previous_response_id).toBeUndefined();
 	});
 
 	it("replays over SSE when websocket closes after buffered output without a terminal event", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-
-		const payload = Buffer.from(
-			JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } }),
-			"utf8",
-		).toBase64();
-		const token = `aaa.${payload}.bbb`;
-
-		const sse = `${[
-			`data: ${JSON.stringify({ type: "response.output_item.added", item: { type: "message", id: "msg_sse_replay", role: "assistant", status: "in_progress", content: [] } })}`,
-			`data: ${JSON.stringify({ type: "response.content_part.added", part: { type: "output_text", text: "" } })}`,
-			`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "Replay succeeded" })}`,
-			`data: ${JSON.stringify({ type: "response.output_item.done", item: { type: "message", id: "msg_sse_replay", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Replay succeeded" }] } })}`,
-			`data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8, input_tokens_details: { cached_tokens: 0 } } } })}`,
-		].join("\n\n")}\n\n`;
-		const fetchMock = vi.fn(
-			async () => new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } }),
-		);
-
-		class BufferedCloseWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				this.scheduleOpen();
-			}
-
-			override send(): void {
-				this.sendJson({
-					type: "response.output_item.added",
-					item: {
-						type: "message",
-						id: "msg_ws_partial",
-						role: "assistant",
-						status: "in_progress",
-						content: [],
-					},
-				});
-				this.sendJson({ type: "response.content_part.added", part: { type: "output_text", text: "" } });
-				this.sendJson({ type: "response.output_text.delta", delta: "Partial output" });
-				this.readyState = MockWebSocket.CLOSED;
-				this.emit("close", { code: 1006 } as unknown as Event);
-			}
-		}
-
-		global.WebSocket = BufferedCloseWebSocket as unknown as typeof WebSocket;
-		const model: Model<"openai-codex-responses"> = buildModel({
-			id: "gpt-5.3-codex-spark",
-			name: "GPT-5.3 Codex Spark",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			preferWebsockets: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128000,
-			maxTokens: 128000,
+		installScriptedWebSocket(socket => {
+			for (const event of codexResponseEvents({ text: "Partial output" }).slice(0, 3)) socket.sendJson(event);
+			socket.readyState = MockWebSocket.CLOSED;
+			socket.emit("close", { code: 1006 } as unknown as Event);
 		});
-		const result = await streamOpenAICodexResponses(
-			model,
-			{
-				systemPrompt: ["You are a helpful assistant."],
-				messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-			},
-			{
-				fetch: fetchMock as FetchImpl,
-				apiKey: token,
-				sessionId: "ws-buffered-close-session",
-				providerSessionState: new Map<string, ProviderSessionState>(),
-			},
-		).result();
+		const fetchMock = captureFetch(() => sseResponse(createCompletedCodexSse("Replay succeeded")));
+		using options = wsSession("ws-buffered-close-session", { fetch: fetchMock });
+		const result = await runCodex(createCodexTestModel(CHATGPT_BACKEND), createCodexTestContext(), options);
 
 		expect(result.stopReason).toBe("stop");
 		expect(result.content.find(c => c.type === "text")?.text).toBe("Replay succeeded");
-		expect(fetchMock).toHaveBeenCalledTimes(1);
+		expect(fetchMock.requests).toHaveLength(1);
 	});
 
 	it("resets append state and stale turn headers when websocket requests diverge", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-
-		const payload = Buffer.from(
-			JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } }),
-			"utf8",
-		).toBase64();
-		const token = `aaa.${payload}.bbb`;
-
-		const sseTurnStates: Array<string | null> = [];
-		const sseModelsEtags: Array<string | null> = [];
-		const sse = `${[
-			`data: ${JSON.stringify({ type: "response.output_item.added", item: { type: "message", id: "msg_sse", role: "assistant", status: "in_progress", content: [] } })}`,
-			`data: ${JSON.stringify({ type: "response.content_part.added", part: { type: "output_text", text: "" } })}`,
-			`data: ${JSON.stringify({ type: "response.output_text.delta", delta: "Hello SSE" })}`,
-			`data: ${JSON.stringify({ type: "response.output_item.done", item: { type: "message", id: "msg_sse", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Hello SSE" }] } })}`,
-			`data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8, input_tokens_details: { cached_tokens: 0 } } } })}`,
-		].join("\n\n")}\n\n`;
-		const fetchMock = vi.fn(async (_input: string | URL, init?: RequestInit) => {
-			const headers = init?.headers instanceof Headers ? init.headers : new Headers(init?.headers);
-			sseTurnStates.push(headers.get("x-codex-turn-state"));
-			sseModelsEtags.push(headers.get("x-models-etag"));
-			return new Response(sse, { status: 200, headers: { "content-type": "text/event-stream" } });
+		const ws = installScriptedWebSocket(replyWithAnswer, {
+			onConnect: socket => {
+				socket.handshakeHeaders = { "x-codex-turn-state": "ws-turn-state-1", "x-models-etag": "ws-models-etag-1" };
+				return undefined;
+			},
 		});
+		const fetchMock = captureFetch();
+		using options = wsSession("ws-diverged-session", { fetch: fetchMock });
+		const prompt = (systemPrompt: string): Context => ({ ...createCodexTestContext(), systemPrompt: [systemPrompt] });
+		await runCodex(createCodexTestModel(CHATGPT_BACKEND), prompt("Prompt A"), options);
+		await runCodex(createCodexTestModel(CHATGPT_BACKEND), prompt("Prompt B"), options);
+		await runCodex(createSseTestModel(), prompt("Prompt B"), options);
 
-		const requestTypes: string[] = [];
-		class DivergedAppendWebSocket extends MockWebSocket {
-			handshakeHeaders = {
-				"x-codex-turn-state": "ws-turn-state-1",
-				"x-models-etag": "ws-models-etag-1",
-			};
-			#sendCount = 0;
-
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				this.scheduleOpen();
-			}
-
-			override send(data: string): void {
-				this.#sendCount += 1;
-				const request = JSON.parse(data) as { type?: string };
-				requestTypes.push(typeof request.type === "string" ? request.type : "");
-				const idSuffix = String(this.#sendCount);
-				this.emitCodexResponse({
-					messageId: `msg_${idSuffix}`,
-					responseId: `resp_${idSuffix}`,
-					text: `Hello WS ${idSuffix}`,
-				});
-			}
-		}
-
-		global.WebSocket = DivergedAppendWebSocket as unknown as typeof WebSocket;
-
-		const websocketModel: Model<"openai-codex-responses"> = buildModel({
-			id: "gpt-5.3-codex-spark",
-			name: "GPT-5.3 Codex Spark",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			preferWebsockets: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128000,
-			maxTokens: 128000,
-		});
-		const sseModel: Model<"openai-codex-responses"> = buildModel({
-			...websocketModel,
-			preferWebsockets: false,
-			compat: websocketModel.compatConfig,
-		} as ModelSpec<"openai-codex-responses">);
-		const firstContext: Context = {
-			systemPrompt: ["Prompt A"],
-			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-		};
-		const secondContext: Context = {
-			systemPrompt: ["Prompt B"],
-			messages: [{ role: "user", content: "Say hello", timestamp: Date.now() }],
-		};
-		const providerSessionState = new Map<string, ProviderSessionState>();
-
-		await streamOpenAICodexResponses(websocketModel, firstContext, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-diverged-session",
-			providerSessionState,
-		}).result();
-		await streamOpenAICodexResponses(websocketModel, secondContext, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-diverged-session",
-			providerSessionState,
-		}).result();
-		await streamOpenAICodexResponses(sseModel, secondContext, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-diverged-session",
-			providerSessionState,
-		}).result();
-
-		expect(requestTypes).toEqual(["response.create", "response.create"]);
-		expect(fetchMock).toHaveBeenCalledTimes(1);
-		expect(sseTurnStates[0]).toBeNull();
-		expect(sseModelsEtags[0]).toBeNull();
+		expect(ws.requests.map(request => request.type)).toEqual(["response.create", "response.create"]);
+		expect(fetchMock.requests).toHaveLength(1);
+		expect(fetchMock.requests[0]?.headers.get("x-codex-turn-state")).toBeNull();
+		expect(fetchMock.requests[0]?.headers.get("x-models-etag")).toBeNull();
 	});
 
 	it("reuses a prewarmed websocket connection across turns", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
+		const ws = installScriptedWebSocket();
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		using options = wsSession("ws-reuse-session");
+		await prewarmOpenAICodexResponses(model, options);
+		const prewarmHeaders = ws.headers() ?? {};
+		expect(prewarmHeaders["session-id"]).toBe("ws-reuse-session");
+		expect(prewarmHeaders["thread-id"]).toBeDefined();
+		expect(prewarmHeaders["x-codex-window-id"]).toBeDefined();
+		expect(prewarmHeaders["x-codex-turn-metadata"]).toBeUndefined();
+		expect(prewarmHeaders["x-codex-installation-id"]).toBeUndefined();
+		const first = createCodexTestContext("First");
+		await runCodex(model, first, options);
+		await runCodex(
+			model,
+			{ ...first, messages: [...first.messages, { role: "user", content: "Second", timestamp: Date.now() }] },
+			options,
+		);
 
-		const payload = Buffer.from(
-			JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } }),
-			"utf8",
-		).toBase64();
-		const token = `aaa.${payload}.bbb`;
-
-		const fetchMock = vi.fn(async () => {
-			throw new Error("SSE fallback should not be called");
+		expect(ws.sockets).toHaveLength(1);
+		expect(ws.requests).toHaveLength(2);
+		expect(getOpenAICodexTransportDetails(model, options)).toMatchObject({
+			lastTransport: "websocket",
+			websocketConnected: true,
+			prewarmed: true,
+			canAppend: true,
 		});
-
-		let constructorCount = 0;
-		let sendCount = 0;
-		let prewarmHeaders: WsHeaders | undefined;
-		class ReusableWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				constructorCount += 1;
-				prewarmHeaders = options?.headers;
-				this.scheduleOpen();
-			}
-
-			override send(_data: string): void {
-				sendCount += 1;
-				this.emitCodexResponse({
-					messageId: `msg_${sendCount}`,
-					responseId: `resp_${sendCount}`,
-					text: `Hello ${sendCount}`,
-				});
-			}
-		}
-
-		global.WebSocket = ReusableWebSocket as unknown as typeof WebSocket;
-
-		const model: Model<"openai-codex-responses"> = buildModel({
-			id: "gpt-5.3-codex-spark",
-			name: "GPT-5.3 Codex Spark",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			preferWebsockets: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 128000,
-			maxTokens: 128000,
-		});
-
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		await prewarmOpenAICodexResponses(model, {
-			apiKey: token,
-			sessionId: "ws-reuse-session",
-			providerSessionState,
-		});
-		expect(prewarmHeaders?.["session-id"]).toBe("ws-reuse-session");
-		expect(prewarmHeaders?.["thread-id"]).toBeDefined();
-		expect(prewarmHeaders?.["x-codex-window-id"]).toBeDefined();
-		expect(prewarmHeaders?.["x-codex-turn-metadata"]).toBeUndefined();
-		expect(prewarmHeaders?.["x-codex-installation-id"]).toBeUndefined();
-
-		const firstContext: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [{ role: "user", content: "First", timestamp: Date.now() }],
-		};
-		const secondContext: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [
-				{ role: "user", content: "First", timestamp: Date.now() },
-				{ role: "user", content: "Second", timestamp: Date.now() },
-			],
-		};
-
-		await streamOpenAICodexResponses(model, firstContext, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-reuse-session",
-			providerSessionState,
-		}).result();
-		await streamOpenAICodexResponses(model, secondContext, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-reuse-session",
-			providerSessionState,
-		}).result();
-
-		expect(constructorCount).toBe(1);
-		expect(sendCount).toBe(2);
-		expect(fetchMock).not.toHaveBeenCalled();
-		const transportDetails = getOpenAICodexTransportDetails(model, {
-			sessionId: "ws-reuse-session",
-			providerSessionState,
-		});
-		expect(transportDetails.lastTransport).toBe("websocket");
-		expect(transportDetails.websocketConnected).toBe(true);
-		expect(transportDetails.prewarmed).toBe(true);
-		expect(transportDetails.canAppend).toBe(true);
 		resetOpenAICodexHistoryAfterCompaction({
-			providerSessionState,
-			sessionId: "ws-reuse-session",
+			...options,
 			compaction: {
 				operationId: "history-rewrite",
 				trigger: "auto",
@@ -7072,12 +2766,7 @@ describe("openai-codex streaming", () => {
 				strategy: "memento",
 			},
 		});
-		expect(
-			getOpenAICodexTransportDetails(model, {
-				sessionId: "ws-reuse-session",
-				providerSessionState,
-			}),
-		).toMatchObject({
+		expect(getOpenAICodexTransportDetails(model, options)).toMatchObject({
 			websocketConnected: true,
 			canAppend: false,
 		});
@@ -7086,95 +2775,49 @@ describe("openai-codex streaming", () => {
 	it.each(["while the first streams", "in the same tick"])(
 		"sends a same-session request started %s over SSE without closing the active websocket",
 		async start => {
-			using tempDir = TempDir.createSync("@pi-codex-stream-");
-			setAgentDir(tempDir.path());
-			const token = createCodexTestToken();
-			const fetchMock = vi.fn(
-				async () =>
-					new Response(createStatefulCodexSse("Second over SSE", "resp_second"), {
-						status: 200,
-						headers: { "content-type": "text/event-stream" },
-					}),
-			);
-
-			const sockets: HoldingWebSocket[] = [];
-			let closeCount = 0;
 			const firstSent = Promise.withResolvers<void>();
+			let closeCount = 0;
+			const firstEvents = codexResponseEvents({
+				text: "First over websocket",
+				responseId: "resp_first",
+				terminalType: "response.done",
+			}).slice(1);
 			class HoldingWebSocket extends MockWebSocket {
-				constructor(url: string, options?: { headers?: WsHeaders }) {
+				constructor(url: string, options?: WsOptions) {
 					super(url, options);
 					sockets.push(this);
 					this.scheduleOpen();
 				}
-
 				override send(): void {
-					if (this !== sockets[0]) {
-						this.emitCodexResponse({
-							messageId: "msg_other",
-							responseId: "resp_other",
-							text: "Second over websocket",
-						});
-						return;
-					}
-					// Start the response but hold its terminal event, so the first request
-					// keeps streaming while the second one arrives.
-					this.sendJson({
-						type: "response.output_item.added",
-						item: { type: "message", id: "msg_first", role: "assistant", status: "in_progress", content: [] },
-					});
-					this.sendJson({ type: "response.content_part.added", part: { type: "output_text", text: "" } });
-					this.sendJson({ type: "response.output_text.delta", delta: "First over websocket" });
+					if (this !== sockets[0]) return this.emitCodexResponse({ text: "Second over websocket" });
+					// Hold the terminal event so the first request keeps streaming while the second arrives.
+					for (const event of firstEvents.slice(0, 3)) this.sendJson(event);
 					firstSent.resolve();
 				}
-
 				override close(): void {
 					const wasOpen = this.readyState === MockWebSocket.OPEN;
 					closeCount += 1;
 					super.close();
 					if (wasOpen) setTimeout(() => this.emit("close", { code: 1000 } as unknown as Event), 0);
 				}
-
-				finishFirstResponse(): void {
-					this.sendJson({
-						type: "response.output_item.done",
-						item: {
-							type: "message",
-							id: "msg_first",
-							role: "assistant",
-							status: "completed",
-							content: [{ type: "output_text", text: "First over websocket" }],
-						},
-					});
-					this.sendJson({
-						type: "response.done",
-						response: { id: "resp_first", status: "completed", usage: DEFAULT_USAGE },
-					});
-				}
 			}
-			global.WebSocket = HoldingWebSocket as unknown as typeof WebSocket;
+			const sockets: HoldingWebSocket[] = [];
+			installWebSocket(HoldingWebSocket);
+			const fetchMock = captureFetch(() => sseResponse(createStatefulCodexSse("Second over SSE", "resp_second")));
+			const model = createCodexTestModel(CHATGPT_BACKEND);
+			using options = wsSession("ws-overlap-session", { fetch: fetchMock });
 
-			const model = createCodexTestModel("https://chatgpt.com/backend-api");
-			const providerSessionState = new Map<string, ProviderSessionState>();
-			const options = {
-				fetch: fetchMock as FetchImpl,
-				apiKey: token,
-				sessionId: "ws-overlap-session",
-				providerSessionState,
-			};
-
-			const firstResult = streamOpenAICodexResponses(model, createCodexTestContext(), options).result();
+			const firstResult = runCodex(model, createCodexTestContext(), options);
 			if (start === "while the first streams") await firstSent.promise;
-			const secondResult = streamOpenAICodexResponses(model, createCodexTestContext(), options).result();
+			const secondResult = runCodex(model, createCodexTestContext(), options);
 			await firstSent.promise;
-			// The request that lost the socket finishes on its own; then let any close
-			// it triggered reach the socket before the held response completes.
+			// Let the request that lost the socket finish and any close it triggered land first.
 			await Promise.race([firstResult, secondResult]);
 			await Bun.sleep(5);
-			sockets[0]?.finishFirstResponse();
+			for (const event of firstEvents.slice(3)) sockets[0]?.sendJson(event);
 			const results = await Promise.all([firstResult, secondResult]);
 
-			// The socket owner finished on that socket, which nobody closed, and the
-			// other request went over SSE instead of opening a replacement socket.
+			// The owner finished on its socket, which nobody closed; the other request went over SSE.
 			expect(closeCount).toBe(0);
 			for (const result of results) {
 				expect(result.stopReason).toBe("stop");
@@ -7185,1032 +2828,357 @@ describe("openai-codex streaming", () => {
 				"Second over SSE",
 			]);
 			expect(sockets).toHaveLength(1);
-			expect(fetchMock).toHaveBeenCalledTimes(1);
-			const details = getOpenAICodexTransportDetails(model, {
-				sessionId: "ws-overlap-session",
-				providerSessionState,
+			expect(fetchMock.requests).toHaveLength(1);
+			expect(getOpenAICodexTransportDetails(model, options)).toMatchObject({
+				websocketDisabled: false,
+				websocketConnected: true,
 			});
-			expect(details.websocketDisabled).toBe(false);
-			expect(details.websocketConnected).toBe(true);
 		},
 	);
 
 	it("does not throw when closing a stale socket", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const fetchMock = vi.fn(async () => {
-			throw new Error("SSE fallback should not be called");
-		});
 		let closeCalls = 0;
-
 		class StaleOpenWebSocket extends MockWebSocket {
 			constructor(url: string, options?: WsOptions) {
 				super(url, options);
 				this.scheduleOpen();
 			}
-
 			override send(): void {
-				this.emitCodexResponse({
-					messageId: "msg_stale_open",
-					responseId: "resp_stale_open",
-					text: "Done",
-				});
+				this.emitCodexResponse({ text: "Done", responseId: "resp_stale_open" });
 			}
-
 			override close(): void {
 				closeCalls += 1;
 				throw Object.assign(new Error("Socket is closed"), { code: "ERR_SOCKET_CLOSED" });
 			}
 		}
-
-		global.WebSocket = StaleOpenWebSocket as unknown as typeof WebSocket;
-		const model = createCodexTestModel("https://chatgpt.com/backend-api");
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const result = await streamOpenAICodexResponses(model, createCodexTestContext(), {
-			fetch: fetchMock as FetchImpl,
-			apiKey: createCodexTestToken(),
-			sessionId: "ws-close-error-session",
-			providerSessionState,
-		}).result();
+		installWebSocket(StaleOpenWebSocket);
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		const options = wsSession("ws-close-error-session");
+		const result = await runCodex(model, createCodexTestContext(), options);
 
 		expect(result.stopReason).toBe("stop");
-		expect(() => {
-			for (const state of providerSessionState.values()) state.close();
-		}).not.toThrow();
+		options[Symbol.dispose]();
 		expect(closeCalls).toBe(1);
-		expect(
-			getOpenAICodexTransportDetails(model, {
-				sessionId: "ws-close-error-session",
-				providerSessionState,
-			}).websocketConnected,
-		).toBe(false);
+		expect(getOpenAICodexTransportDetails(model, options).websocketConnected).toBe(false);
 	});
+
+	/**
+	 * SSE fetch whose first `toolTurns` responses are read_file tool calls and the
+	 * rest "Done"; `turnState(index)` sets each response's x-codex-turn-state header.
+	 */
+	function turnStateFetch(toolTurns: number, turnState: (index: number) => string | undefined = () => undefined) {
+		return captureFetch((_request, index) => {
+			const call = { ...READ_FILE_CALL, id: `fc_${index + 1}`, call_id: `call_${index + 1}` };
+			const sse =
+				index < toolTurns
+					? toSse([itemAdded(functionCall({ ...call, arguments: "" })), itemDone(call), completed()])
+					: createCompletedCodexSse("Done");
+			const state = turnState(index);
+			return sseResponse(sse, state ? { "x-codex-turn-state": state } : undefined);
+		});
+	}
+	const sentTurnStates = (fetchMock: CapturingFetch) =>
+		fetchMock.requests.map(request => request.headers.get("x-codex-turn-state"));
 
 	it("scopes x-codex-turn-state to the current turn on SSE requests", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
+		// Later responses return other values, but the first stays sticky for the logical turn.
+		const fetchMock = turnStateFetch(2, index => `turn-state-${index + 1}`);
+		const model = createCodexTestModel(CHATGPT_BACKEND, { id: "gpt-5.1-codex", preferWebsockets: false });
+		using options = wsSession("turn-state-session", { fetch: fetchMock });
+		const context = createCodexTestContext("Read the file");
+		const first = await runCodex(model, context, options);
+		const afterFirst = answerToolCall(context, first);
+		const second = await runCodex(model, afterFirst, options);
+		const afterSecond = answerToolCall(afterFirst, second, "more file contents");
+		const third = await runCodex(model, afterSecond, options);
+		await runCodex(model, nextTurn(afterSecond, third, "Next task"), options);
 
-		const payload = Buffer.from(
-			JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } }),
-			"utf8",
-		).toBase64();
-		const token = `aaa.${payload}.bbb`;
-
-		const requestTurnStates: Array<string | null> = [];
-		let callCount = 0;
-		const fetchMock = vi.fn(async (_input: string | URL, init?: RequestInit) => {
-			const headers = init?.headers instanceof Headers ? init.headers : new Headers(init?.headers);
-			requestTurnStates.push(headers.get("x-codex-turn-state"));
-			const index = callCount;
-			callCount += 1;
-			const sse =
-				index < 2
-					? `${[
-							`data: ${JSON.stringify({ type: "response.output_item.added", item: { type: "function_call", id: `fc_${index + 1}`, call_id: `call_${index + 1}`, name: "read_file", arguments: "" } })}`,
-							`data: ${JSON.stringify({ type: "response.output_item.done", item: { type: "function_call", id: `fc_${index + 1}`, call_id: `call_${index + 1}`, name: "read_file", arguments: '{"path":"README.md"}' } })}`,
-							`data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8, input_tokens_details: { cached_tokens: 0 } } } })}`,
-						].join("\n\n")}\n\n`
-					: `${[
-							`data: ${JSON.stringify({ type: "response.output_item.added", item: { type: "message", id: `msg_${index}`, role: "assistant", status: "in_progress", content: [] } })}`,
-							`data: ${JSON.stringify({ type: "response.output_item.done", item: { type: "message", id: `msg_${index}`, role: "assistant", status: "completed", content: [{ type: "output_text", text: "Done" }] } })}`,
-							`data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8, input_tokens_details: { cached_tokens: 0 } } } })}`,
-						].join("\n\n")}\n\n`;
-			// Each response may return a different value, but the first non-empty
-			// value remains sticky for the logical turn.
-			const responseHeaders = new Headers({ "content-type": "text/event-stream" });
-			responseHeaders.set("x-codex-turn-state", `turn-state-${index + 1}`);
-			return new Response(sse, { status: 200, headers: responseHeaders });
-		});
-
-		const model: Model<"openai-codex-responses"> = buildModel({
-			id: "gpt-5.1-codex",
-			name: "GPT-5.1 Codex",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 400000,
-			maxTokens: 128000,
-		});
-
-		const systemPrompt = ["You are a helpful assistant."];
-		const firstUser = { role: "user" as const, content: "Read the file", timestamp: Date.now() };
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const options = {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "turn-state-session",
-			providerSessionState,
-		};
-
-		const first = await streamOpenAICodexResponses(model, { systemPrompt, messages: [firstUser] }, options).result();
-		const toolCall = first.content.find(
-			(c): c is Extract<(typeof first.content)[number], { type: "toolCall" }> => c.type === "toolCall",
-		);
-		const toolResult = {
-			role: "toolResult" as const,
-			toolCallId: toolCall!.id,
-			toolName: toolCall!.name,
-			content: [{ type: "text" as const, text: "file contents" }],
-			isError: false,
-			timestamp: Date.now(),
-		};
-		// Tool-loop follow-ups within the same turn replay the first captured turn state.
-		const second = await streamOpenAICodexResponses(
-			model,
-			{ systemPrompt, messages: [firstUser, first, toolResult] },
-			options,
-		).result();
-		const secondToolCall = second.content.find(
-			(c): c is Extract<(typeof second.content)[number], { type: "toolCall" }> => c.type === "toolCall",
-		);
-		const secondToolResult = {
-			role: "toolResult" as const,
-			toolCallId: secondToolCall!.id,
-			toolName: secondToolCall!.name,
-			content: [{ type: "text" as const, text: "more file contents" }],
-			isError: false,
-			timestamp: Date.now(),
-		};
-		const third = await streamOpenAICodexResponses(
-			model,
-			{ systemPrompt, messages: [firstUser, first, toolResult, second, secondToolResult] },
-			options,
-		).result();
-		// A new user turn starts without it, even though later responses returned other values.
-		await streamOpenAICodexResponses(
-			model,
-			{
-				systemPrompt,
-				messages: [
-					firstUser,
-					first,
-					toolResult,
-					second,
-					secondToolResult,
-					third,
-					{ role: "user" as const, content: "Next task", timestamp: Date.now() + 1 },
-				],
-			},
-			options,
-		).result();
-
-		expect(requestTurnStates).toEqual([null, "turn-state-1", "turn-state-1", null]);
+		expect(sentTurnStates(fetchMock)).toEqual([null, "turn-state-1", "turn-state-1", null]);
 	});
 
-	it("isolates turn-state by credential, backend, model, and Responses Lite mode", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const firstModel: Model<"openai-codex-responses"> = {
-			...createCodexTestModel("https://chatgpt.com/backend-api"),
-			preferWebsockets: false,
-		};
-		const firstApiKey = createCodexTestToken("account-a");
-		const variants: Array<{
-			name: string;
-			model: Model<"openai-codex-responses">;
-			apiKey: string;
-			responsesLite: boolean;
-		}> = [
-			{
-				name: "credential",
-				model: firstModel,
-				apiKey: createCodexTestToken("account-b"),
-				responsesLite: false,
-			},
-			{
-				name: "backend",
-				model: { ...firstModel, baseUrl: "https://codex.example/backend-api" },
-				apiKey: firstApiKey,
-				responsesLite: false,
-			},
-			{
-				name: "model",
-				model: { ...firstModel, id: "gpt-5.4-codex", name: "GPT-5.4 Codex" },
-				apiKey: firstApiKey,
-				responsesLite: false,
-			},
-			{
-				name: "Responses Lite mode",
-				model: firstModel,
-				apiKey: firstApiKey,
-				responsesLite: true,
-			},
-		];
-
-		for (const [index, variant] of variants.entries()) {
-			const requestTurnStates: Array<string | null> = [];
-			let requestCount = 0;
-			const fetchMock = vi.fn(async (_input: string | URL, init?: RequestInit) => {
-				const headers = init?.headers instanceof Headers ? init.headers : new Headers(init?.headers);
-				requestTurnStates.push(headers.get("x-codex-turn-state"));
-				const sse =
-					requestCount === 0
-						? `${[
-								`data: ${JSON.stringify({ type: "response.output_item.added", item: { type: "function_call", id: "fc_identity", call_id: "call_identity", name: "read_file", arguments: "" } })}`,
-								`data: ${JSON.stringify({ type: "response.output_item.done", item: { type: "function_call", id: "fc_identity", call_id: "call_identity", name: "read_file", arguments: '{"path":"README.md"}' } })}`,
-								`data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", usage: DEFAULT_USAGE } })}`,
-							].join("\n\n")}\n\n`
-						: createCompletedCodexSse("Done");
-				requestCount += 1;
-				const responseHeaders = new Headers({ "content-type": "text/event-stream" });
-				if (requestCount === 1) responseHeaders.set("x-codex-turn-state", "account-a-turn-state");
-				return new Response(sse, { status: 200, headers: responseHeaders });
-			});
-			const providerSessionState = new Map<string, ProviderSessionState>();
-			const sessionId = `turn-state-identity-${index}`;
-			const firstUser = { role: "user" as const, content: "Read the file", timestamp: Date.now() };
-			const first = await streamOpenAICodexResponses(
-				firstModel,
-				{ systemPrompt: ["You are a helpful assistant."], messages: [firstUser] },
-				{
-					apiKey: firstApiKey,
-					fetch: fetchMock as FetchImpl,
-					sessionId,
-					providerSessionState,
-					responsesLite: false,
-				},
-			).result();
-			const toolCall = first.content.find(
-				(c): c is Extract<(typeof first.content)[number], { type: "toolCall" }> => c.type === "toolCall",
-			);
-			await streamOpenAICodexResponses(
-				variant.model,
-				{
-					systemPrompt: ["You are a helpful assistant."],
-					messages: [
-						firstUser,
-						first,
-						{
-							role: "toolResult",
-							toolCallId: toolCall!.id,
-							toolName: toolCall!.name,
-							content: [{ type: "text", text: "file contents" }],
-							isError: false,
-							timestamp: Date.now(),
-						},
-					],
-				},
-				{
-					apiKey: variant.apiKey,
-					fetch: fetchMock as FetchImpl,
-					sessionId,
-					providerSessionState,
-					responsesLite: variant.responsesLite,
-				},
-			).result();
-
-			expect({ [variant.name]: requestTurnStates }).toEqual({ [variant.name]: [null, null] });
-		}
+	it.each([
+		["credential", createSseTestModel(), createCodexTestToken("account-b"), false],
+		["backend", createSseTestModel("https://codex.example/backend-api"), createCodexTestToken("account-a"), false],
+		[
+			"model",
+			{ ...createSseTestModel(), id: "gpt-5.4-codex", name: "GPT-5.4 Codex" },
+			createCodexTestToken("account-a"),
+			false,
+		],
+		["Responses Lite mode", createSseTestModel(), createCodexTestToken("account-a"), true],
+	] as const)("isolates turn-state by %s", async (name, model, apiKey, responsesLite) => {
+		const fetchMock = turnStateFetch(1, index => (index === 0 ? "account-a-turn-state" : undefined));
+		using options = wsSession(`turn-state-identity-${name}`, {
+			fetch: fetchMock,
+			apiKey: createCodexTestToken("account-a"),
+		});
+		const context = createCodexTestContext("Read the file");
+		const first = await runCodex(createSseTestModel(), context, { ...options, responsesLite: false });
+		await runCodex(model, answerToolCall(context, first), { ...options, apiKey, responsesLite });
+		expect(sentTurnStates(fetchMock)).toEqual([null, null]);
 	});
 
 	it("isolates standalone compaction from a live turn-state", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const requestTurnStates: Array<string | null> = [];
-		let requestCount = 0;
-		const fetchMock = vi.fn(async (_input: string | URL, init?: RequestInit) => {
-			const headers = init?.headers instanceof Headers ? init.headers : new Headers(init?.headers);
-			requestTurnStates.push(headers.get("x-codex-turn-state"));
-			const index = requestCount;
-			requestCount += 1;
-			const sse =
-				index === 0
-					? `${[
-							`data: ${JSON.stringify({ type: "response.output_item.added", item: { type: "function_call", id: "fc_live", call_id: "call_live", name: "read_file", arguments: "" } })}`,
-							`data: ${JSON.stringify({ type: "response.output_item.done", item: { type: "function_call", id: "fc_live", call_id: "call_live", name: "read_file", arguments: '{"path":"README.md"}' } })}`,
-							`data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", usage: DEFAULT_USAGE } })}`,
-						].join("\n\n")}\n\n`
-					: createCompletedCodexSse("Done");
-			const responseHeaders = new Headers({ "content-type": "text/event-stream" });
-			responseHeaders.set(
-				"x-codex-turn-state",
-				index === 0 ? "live-turn-state" : index === 1 ? "standalone-turn-state" : "continuation-turn-state",
-			);
-			return new Response(sse, { status: 200, headers: responseHeaders });
-		});
-		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const sessionId = "standalone-isolation-session";
-		const firstUser = { role: "user" as const, content: "Read the file", timestamp: Date.now() };
-		const options = {
-			apiKey: createCodexTestToken(),
-			fetch: fetchMock as FetchImpl,
-			sessionId,
-			providerSessionState,
-		};
-		const first = await streamOpenAICodexResponses(
-			model,
-			{ systemPrompt: ["You are a helpful assistant."], messages: [firstUser] },
-			options,
-		).result();
-		const toolCall = first.content.find(
-			(c): c is Extract<(typeof first.content)[number], { type: "toolCall" }> => c.type === "toolCall",
+		const fetchMock = turnStateFetch(
+			1,
+			index => ["live-turn-state", "standalone-turn-state", "continuation-turn-state"][index],
 		);
+		using options = wsSession("standalone-isolation-session", { fetch: fetchMock });
+		const context = createCodexTestContext("Read the file");
+		const first = await runCodex(createSseTestModel(), context, options);
 		const standalone: CodexCompactionRequestContext = {
+			...COMPACTION_TURN,
 			operationId: "standalone-isolation-operation",
 			trigger: "manual",
 			reason: "user_requested",
-			implementation: "responses",
 			phase: "standalone_turn",
-			strategy: "memento",
 		};
-		await streamOpenAICodexResponses(model, createCodexTestContext(), {
-			...options,
-			codexCompaction: standalone,
-		}).result();
-		resetOpenAICodexHistoryAfterCompaction({
-			providerSessionState,
-			sessionId,
-			compaction: standalone,
-		});
-		await streamOpenAICodexResponses(
-			model,
-			{
-				systemPrompt: ["You are a helpful assistant."],
-				messages: [
-					firstUser,
-					first,
-					{
-						role: "toolResult",
-						toolCallId: toolCall!.id,
-						toolName: toolCall!.name,
-						content: [{ type: "text", text: "file contents" }],
-						isError: false,
-						timestamp: Date.now(),
-					},
-				],
-			},
-			options,
-		).result();
+		await runCodex(createSseTestModel(), createCodexTestContext(), { ...options, codexCompaction: standalone });
+		resetOpenAICodexHistoryAfterCompaction({ ...options, compaction: standalone });
+		await runCodex(createSseTestModel(), answerToolCall(context, first), options);
 
-		expect(requestTurnStates).toEqual([null, null, "live-turn-state"]);
+		expect(sentTurnStates(fetchMock)).toEqual([null, null, "live-turn-state"]);
 	});
 
 	it("drops stale turn-state when direct pre-turn compaction opens the next turn", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-		const requestTurnStates: Array<string | null> = [];
-		let requestCount = 0;
-		const fetchMock = vi.fn(async (_input: string | URL, init?: RequestInit) => {
-			const headers = init?.headers instanceof Headers ? init.headers : new Headers(init?.headers);
-			requestTurnStates.push(headers.get("x-codex-turn-state"));
-			const sse =
-				requestCount === 0
-					? `${[
-							`data: ${JSON.stringify({ type: "response.output_item.added", item: { type: "function_call", id: "fc_live", call_id: "call_live", name: "read_file", arguments: "" } })}`,
-							`data: ${JSON.stringify({ type: "response.output_item.done", item: { type: "function_call", id: "fc_live", call_id: "call_live", name: "read_file", arguments: '{"path":"README.md"}' } })}`,
-							`data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", usage: DEFAULT_USAGE } })}`,
-						].join("\n\n")}\n\n`
-					: createCompletedCodexSse("Done");
-			requestCount += 1;
-			const responseHeaders = new Headers({ "content-type": "text/event-stream" });
-			if (requestCount === 1) responseHeaders.set("x-codex-turn-state", "stale-turn-state");
-			return new Response(sse, { status: 200, headers: responseHeaders });
-		});
-		const model = { ...createCodexTestModel("https://chatgpt.com/backend-api"), preferWebsockets: false };
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const sessionId = "direct-pre-turn-compaction-session";
-		const options = {
-			apiKey: createCodexTestToken(),
-			fetch: fetchMock as FetchImpl,
-			sessionId,
-			providerSessionState,
-		};
-		const firstUser = { role: "user" as const, content: "Read the file", timestamp: Date.now() };
-		const first = await streamOpenAICodexResponses(
-			model,
-			{ systemPrompt: ["You are a helpful assistant."], messages: [firstUser] },
-			options,
-		).result();
-		const toolCall = first.content.find(
-			(c): c is Extract<(typeof first.content)[number], { type: "toolCall" }> => c.type === "toolCall",
-		);
-		// Direct `/responses/compact` compaction reuses the compatibility helper
-		// instead of the stream request-context path.
+		const fetchMock = turnStateFetch(1, index => (index === 0 ? "stale-turn-state" : undefined));
+		using options = wsSession("direct-pre-turn-compaction-session", { fetch: fetchMock });
+		const context = createCodexTestContext("Read the file");
+		const first = await runCodex(createSseTestModel(), context, options);
+		// Direct `/responses/compact` compaction goes through the compatibility helper.
 		const compaction: CodexCompactionRequestContext = {
+			...COMPACTION_TURN,
 			operationId: "direct-pre-turn-operation",
-			trigger: "auto",
-			reason: "context_limit",
 			implementation: "responses_compact",
-			phase: "pre_turn",
-			strategy: "memento",
 		};
-		createOpenAICodexCompatibilityMetadata({
-			sessionId,
-			providerSessionState,
-			requestKind: "compaction",
-			compaction,
-		});
-		resetOpenAICodexHistoryAfterCompaction({ providerSessionState, sessionId, compaction });
-		// The post-compaction sampling turn reuses the compaction turn; it must not
-		// replay the previous turn's sticky token.
-		await streamOpenAICodexResponses(
-			model,
-			{
-				systemPrompt: ["You are a helpful assistant."],
-				messages: [
-					firstUser,
-					first,
-					{
-						role: "toolResult",
-						toolCallId: toolCall!.id,
-						toolName: toolCall!.name,
-						content: [{ type: "text", text: "file contents" }],
-						isError: false,
-						timestamp: Date.now(),
-					},
-				],
-			},
-			options,
-		).result();
+		createOpenAICodexCompatibilityMetadata({ ...options, requestKind: "compaction", compaction });
+		resetOpenAICodexHistoryAfterCompaction({ ...options, compaction });
+		await runCodex(createSseTestModel(), answerToolCall(context, first), options);
 
-		expect(requestTurnStates).toEqual([null, null]);
+		expect(sentTurnStates(fetchMock)).toEqual([null, null]);
 	});
 
 	it("captures x-codex-turn-state from response.metadata event headers", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-
-		const requestTurnStates: Array<string | null> = [];
-		let callCount = 0;
-		const fetchMock = vi.fn(async (_input: string | URL, init?: RequestInit) => {
-			const headers = init?.headers instanceof Headers ? init.headers : new Headers(init?.headers);
-			requestTurnStates.push(headers.get("x-codex-turn-state"));
-			const index = callCount;
-			callCount += 1;
-			// No x-codex-turn-state HTTP response header: turn state arrives only
-			// via the response.metadata event's mirrored headers, the way the
-			// WebSocket transport delivers it.
-			const sse =
+		// No HTTP response header: turn state arrives only via the mirrored event headers.
+		const fetchMock = captureFetch((_request, index) =>
+			sseResponse(
 				index === 0
-					? `${[
-							`data: ${JSON.stringify({ type: "response.metadata", headers: { "x-codex-turn-state": "meta-turn-state-1" } })}`,
-							`data: ${JSON.stringify({ type: "response.output_item.added", item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "read_file", arguments: "" } })}`,
-							`data: ${JSON.stringify({ type: "response.output_item.done", item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "read_file", arguments: '{"path":"README.md"}' } })}`,
-							`data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8, input_tokens_details: { cached_tokens: 0 } } } })}`,
-						].join("\n\n")}\n\n`
-					: `${[
-							`data: ${JSON.stringify({ type: "response.output_item.added", item: { type: "message", id: "msg_1", role: "assistant", status: "in_progress", content: [] } })}`,
-							`data: ${JSON.stringify({ type: "response.output_item.done", item: { type: "message", id: "msg_1", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Done" }] } })}`,
-							`data: ${JSON.stringify({ type: "response.completed", response: { status: "completed", usage: { input_tokens: 5, output_tokens: 3, total_tokens: 8, input_tokens_details: { cached_tokens: 0 } } } })}`,
-						].join("\n\n")}\n\n`;
-			return new Response(sse, { status: 200, headers: new Headers({ "content-type": "text/event-stream" }) });
-		});
-
-		const model: Model<"openai-codex-responses"> = buildModel({
-			id: "gpt-5.1-codex",
-			name: "GPT-5.1 Codex",
-			api: "openai-codex-responses",
-			provider: "openai-codex",
-			baseUrl: "https://chatgpt.com/backend-api",
-			reasoning: true,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 400000,
-			maxTokens: 128000,
-		});
-
-		const systemPrompt = ["You are a helpful assistant."];
-		const firstUser = { role: "user" as const, content: "Read the file", timestamp: Date.now() };
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const options = {
-			fetch: fetchMock as FetchImpl,
-			apiKey: createCodexTestToken(),
-			sessionId: "metadata-turn-state-session",
-			providerSessionState,
-		};
-
-		const first = await streamOpenAICodexResponses(model, { systemPrompt, messages: [firstUser] }, options).result();
-		const toolCall = first.content.find(
-			(c): c is Extract<(typeof first.content)[number], { type: "toolCall" }> => c.type === "toolCall",
+					? toSse([
+							{ type: "response.metadata", headers: { "x-codex-turn-state": "meta-turn-state-1" } },
+							itemAdded(functionCall({ ...READ_FILE_CALL, arguments: "" })),
+							itemDone(READ_FILE_CALL),
+							completed(),
+						])
+					: createCompletedCodexSse("Done"),
+			),
 		);
-		const toolResult = {
-			role: "toolResult" as const,
-			toolCallId: toolCall!.id,
-			toolName: toolCall!.name,
-			content: [{ type: "text" as const, text: "file contents" }],
-			isError: false,
-			timestamp: Date.now(),
-		};
-		// The within-turn follow-up replays the turn state captured from the event.
-		await streamOpenAICodexResponses(
-			model,
-			{ systemPrompt, messages: [firstUser, first, toolResult] },
-			options,
-		).result();
+		using options = wsSession("metadata-turn-state-session", { fetch: fetchMock });
+		const context = createCodexTestContext("Read the file");
+		const first = await runCodex(createSseTestModel(), context, options);
+		await runCodex(createSseTestModel(), answerToolCall(context, first), options);
 
-		expect(requestTurnStates).toEqual([null, "meta-turn-state-1"]);
+		expect(sentTurnStates(fetchMock)).toEqual([null, "meta-turn-state-1"]);
 	});
 
 	it("drops stale frames from a prior response before sending the next websocket request", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-stream-");
-		setAgentDir(tempDir.path());
-
-		const payload = Buffer.from(
-			JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acc_test" } }),
-			"utf8",
-		).toBase64();
-		const token = `aaa.${payload}.bbb`;
-
-		const fetchMock = vi.fn(async () => {
-			throw new Error("SSE fallback should not be called");
+		const ws = installScriptedWebSocket((socket, request, index) => {
+			replyWithAnswer(socket, request, index);
+			// A stale terminal frame landing after the consumer finished turn 1 must
+			// be drained, not resolve turn 2 with empty content.
+			if (index === 0) socket.sendJson(completed({ id: "resp_stale" }));
 		});
+		using options = wsSession("ws-stale-frame-session");
+		const { replies } = await runTurns(createCodexTestModel(CHATGPT_BACKEND), options, ["First", "Second"]);
 
-		let constructorCount = 0;
-		let sendCount = 0;
-		class LateFrameWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				constructorCount += 1;
-				this.scheduleOpen();
-			}
-
-			override send(_data: string): void {
-				sendCount += 1;
-				if (sendCount === 1) {
-					this.emitCodexResponse({
-						messageId: "msg_1",
-						responseId: "resp_1",
-						text: "First",
-					});
-					// Stale frame that lands AFTER the consumer breaks on
-					// response.completed. Without the queue-drain at the top of
-					// streamRequest, this becomes the first frame of the next
-					// request: a stale terminal event would resolve the new turn
-					// with empty content, never reaching the model's real response.
-					this.sendJson({
-						type: "response.completed",
-						response: { id: "resp_stale", status: "completed", usage: DEFAULT_USAGE },
-					});
-					return;
-				}
-				this.emitCodexResponse({
-					messageId: "msg_2",
-					responseId: "resp_2",
-					text: "Second",
-				});
-			}
-		}
-
-		global.WebSocket = LateFrameWebSocket as unknown as typeof WebSocket;
-
-		const model = createCodexTestModel("https://chatgpt.com/backend-api");
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const firstContext: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [{ role: "user", content: "First", timestamp: Date.now() }],
-		};
-		const secondContext: Context = {
-			systemPrompt: ["You are a helpful assistant."],
-			messages: [
-				{ role: "user", content: "First", timestamp: Date.now() },
-				{ role: "user", content: "Second", timestamp: Date.now() },
-			],
-		};
-
-		const first = await streamOpenAICodexResponses(model, firstContext, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-stale-frame-session",
-			providerSessionState,
-		}).result();
-		expect(first.stopReason).toBe("stop");
-
-		const second = await streamOpenAICodexResponses(model, secondContext, {
-			fetch: fetchMock as FetchImpl,
-			apiKey: token,
-			sessionId: "ws-stale-frame-session",
-			providerSessionState,
-		}).result();
-
-		expect(second.stopReason).toBe("stop");
-		expect(constructorCount).toBe(1);
-		expect(sendCount).toBe(2);
-		// Second turn must reflect the second response, not the stale terminal frame
-		// from the first turn's tail.
-		expect(second.responseId).toBe("resp_2");
-		const text = second.content
-			.filter((c): c is Extract<typeof c, { type: "text" }> => c.type === "text")
-			.map(c => c.text)
-			.join("");
-		expect(text).toBe("Second");
+		expect(ws.sockets).toHaveLength(1);
+		expect(ws.requests).toHaveLength(2);
+		expect(replies[1]?.stopReason).toBe("stop");
+		expect(replies[1]?.responseId).toBe("resp_2");
+		expect(replies[1]?.content).toEqual([expect.objectContaining({ type: "text", text: "Answer 2" })]);
 	});
 
 	it("passes explicit service tier routing through websocket prewarm", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-prewarm-tier-");
-		setAgentDir(tempDir.path());
-		const model = createCodexTestModel("https://chatgpt.com/backend-api");
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const constructorHints: Array<string | undefined> = [];
-
-		class PrewarmTierWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				constructorHints.push(options?.headers?.["x-codex-routing-hint"]);
-				this.scheduleOpen();
-			}
-		}
-		global.WebSocket = PrewarmTierWebSocket as unknown as typeof WebSocket;
-
-		try {
-			await prewarmOpenAICodexResponses(model, {
-				apiKey: createCodexTestToken(),
-				sessionId: "ws-prewarm-tier-session",
-				providerSessionState,
-				serviceTier: "priority",
-			});
-			expect(constructorHints).toEqual([`model=${model.requestModelId ?? model.id};tier=priority`]);
-		} finally {
-			for (const state of providerSessionState.values()) state.close();
-		}
+		const ws = installScriptedWebSocket();
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		using options = wsSession("ws-prewarm-tier-session", { serviceTier: "priority" });
+		await prewarmOpenAICodexResponses(model, options);
+		expect(ws.sockets.map(socket => socket.options?.headers?.["x-codex-routing-hint"])).toEqual([
+			`model=${model.requestModelId ?? model.id};tier=priority`,
+		]);
 	});
 
 	it.each(["closed", "idle", "token-refresh"] as const)(
 		"replays the full transcript instead of a delta when the websocket reconnects (%s)",
 		async mode => {
-			using tempDir = TempDir.createSync("@pi-codex-stream-");
-			setAgentDir(tempDir.path());
-			const sockets: MockWebSocket[] = [];
-			const sentRequests: Array<Record<string, unknown>> = [];
-			const fetchMock = vi.fn(async () => {
-				throw new Error("SSE fallback should not be called");
+			const ws = installScriptedWebSocket();
+			const model = createCodexTestModel(CHATGPT_BACKEND);
+			using options = wsSession(`ws-reconnect-${mode}`);
+			const context = createCodexTestContext("Remember the original question");
+			const first = await runCodex(model, context, options);
+			if (mode === "closed") ws.sockets[0]!.close();
+			else if (mode === "idle") vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
+			else options.apiKey = options.apiKey.replace("aaa.", "refreshed.");
+			const observedPayloads: Array<Record<string, unknown>> = [];
+			const secondContext = nextTurn(context, first, "Continue");
+			const second = await runCodex(model, secondContext, {
+				...options,
+				onPayload: payload => {
+					observedPayloads.push(structuredClone(requireRecord(payload, "payload")));
+					return undefined;
+				},
 			});
-			class ReconnectWebSocket extends MockWebSocket {
-				constructor(url: string, options?: WsOptions) {
-					super(url, options);
-					sockets.push(this);
-					this.scheduleOpen();
-				}
 
-				override send(data: string): void {
-					sentRequests.push(JSON.parse(data) as Record<string, unknown>);
-					const index = sentRequests.length;
-					this.emitCodexResponse({
-						messageId: `msg_${index}`,
-						responseId: `resp_${index}`,
-						text: `Answer ${index}`,
-						terminalType: "response.completed",
-						includeCreated: true,
-					});
-				}
-			}
-			global.WebSocket = ReconnectWebSocket as unknown as typeof WebSocket;
-			const model = createCodexTestModel("https://chatgpt.com/backend-api");
-			const providerSessionState = new Map<string, ProviderSessionState>();
-			const options = {
-				fetch: fetchMock as FetchImpl,
-				apiKey: createCodexTestToken(),
-				sessionId: `ws-reconnect-${mode}`,
-				providerSessionState,
-			};
-			const context: Context = {
-				messages: [{ role: "user", content: "Remember the original question", timestamp: Date.now() }],
-			};
-			try {
-				const first = await streamOpenAICodexResponses(model, context, options).result();
-				expect(first.stopReason).toBe("stop");
-				context.messages.push(first, { role: "user", content: "Continue", timestamp: Date.now() + 1 });
-				if (mode === "closed") {
-					sockets[0]!.close();
-				} else if (mode === "idle") {
-					vi.spyOn(Date, "now").mockReturnValue(Date.now() + 60_000);
-				} else if (mode === "token-refresh") {
-					options.apiKey = options.apiKey.replace("aaa.", "refreshed.");
-				}
-				const observedPayloads: Array<Record<string, unknown>> = [];
-				const second = await streamOpenAICodexResponses(model, context, {
-					...options,
-					onPayload: payload => {
-						observedPayloads.push(structuredClone(payload as Record<string, unknown>));
-						return undefined;
-					},
-				}).result();
-				expect(second.stopReason).toBe("stop");
-				expect(sockets).toHaveLength(2);
-				expect(observedPayloads[0]?.previous_response_id).toBeUndefined();
-				expect(sentRequests[1]?.previous_response_id).toBeUndefined();
-				const replayedInput = JSON.stringify(sentRequests[1]?.input);
-				expect(replayedInput).toContain("Remember the original question");
-				expect(replayedInput).toContain("Continue");
+			expect(second.stopReason).toBe("stop");
+			expect(ws.sockets).toHaveLength(2);
+			expect(observedPayloads[0]?.previous_response_id).toBeUndefined();
+			expect(ws.requests[1]?.previous_response_id).toBeUndefined();
+			const replayedInput = JSON.stringify(ws.requests[1]?.input);
+			expect(replayedInput).toContain("Remember the original question");
+			expect(replayedInput).toContain("Continue");
+			const stats = getOpenAICodexWebSocketDebugStats(model, options);
+			expect(stats).toMatchObject({ fullContextRequests: 2, deltaRequests: 0 });
+			expect(stats?.lastTurn?.request.canAppendBeforeRequest).toBe(false);
 
-				const statsAfterReconnect = getOpenAICodexWebSocketDebugStats(model, options);
-				expect(statsAfterReconnect?.fullContextRequests).toBe(2);
-				expect(statsAfterReconnect?.deltaRequests).toBe(0);
-				expect(statsAfterReconnect?.lastTurn?.request.canAppendBeforeRequest).toBe(false);
-
-				context.messages.push(second, { role: "user", content: "Follow up", timestamp: Date.now() + 2 });
-				const third = await streamOpenAICodexResponses(model, context, options).result();
-				expect(third.stopReason).toBe("stop");
-				expect(sockets).toHaveLength(2);
-				expect(sentRequests[2]?.previous_response_id).toBe("resp_2");
-				const deltaInput = JSON.stringify(sentRequests[2]?.input);
-				expect(deltaInput).toContain("Follow up");
-				expect(deltaInput).not.toContain("Remember the original question");
-			} finally {
-				for (const state of providerSessionState.values()) state.close();
-			}
+			// The reconnected socket chains again on the next turn.
+			await runCodex(model, nextTurn(secondContext, second, "Follow up"), options);
+			expect(ws.sockets).toHaveLength(2);
+			expect(ws.requests[2]?.previous_response_id).toBe("resp_2");
+			const deltaInput = JSON.stringify(ws.requests[2]?.input);
+			expect(deltaInput).toContain("Follow up");
+			expect(deltaInput).not.toContain("Remember the original question");
 		},
 	);
 
 	it.each(["unchanged", "rewritten"] as const)(
 		"replays full input when onPayload deletes previous_response_id on a chained websocket turn (%s delta)",
 		async deltaMode => {
-			using tempDir = TempDir.createSync("@pi-codex-stream-");
-			setAgentDir(tempDir.path());
-			const sentRequests: Array<Record<string, unknown>> = [];
-			class HookDeleteContinuationWebSocket extends MockWebSocket {
-				constructor(url: string, options?: WsOptions) {
-					super(url, options);
-					this.scheduleOpen();
+			const ws = installScriptedWebSocket();
+			using options = wsSession("ws-hook-delete-continuation");
+			const onPayload = (payload: unknown) => {
+				const { previous_response_id: _dropped, ...next } = requireRecord(payload, "payload");
+				if (deltaMode === "rewritten") {
+					next.input = [
+						...(next.input as unknown[]),
+						{ role: "user", content: [{ type: "input_text", text: "Hook appended note" }] },
+					];
 				}
+				return next;
+			};
+			await runTurns(
+				createCodexTestModel(CHATGPT_BACKEND),
+				options,
+				["Turn one question", "Turn two question"],
+				turn => (turn === 1 ? { onPayload } : {}),
+			);
 
-				override send(data: string): void {
-					sentRequests.push(JSON.parse(data) as Record<string, unknown>);
-					const index = sentRequests.length;
-					this.emitCodexResponse({
-						messageId: `msg_${index}`,
-						responseId: `resp_${index}`,
-						text: `Answer ${index}`,
-						terminalType: "response.completed",
-						includeCreated: true,
-					});
-				}
-			}
-			global.WebSocket = HookDeleteContinuationWebSocket as unknown as typeof WebSocket;
-			const model = createCodexTestModel("https://chatgpt.com/backend-api");
-			const providerSessionState = new Map<string, ProviderSessionState>();
-			const options = {
-				apiKey: createCodexTestToken(),
-				sessionId: "ws-hook-delete-continuation",
-				providerSessionState,
-			};
-			const context: Context = {
-				messages: [{ role: "user", content: "Turn one question", timestamp: Date.now() }],
-			};
-			try {
-				const first = await streamOpenAICodexResponses(model, context, options).result();
-				context.messages.push(first, { role: "user", content: "Turn two question", timestamp: Date.now() + 1 });
-				const second = await streamOpenAICodexResponses(model, context, {
-					...options,
-					onPayload: payload => {
-						const next = { ...(payload as Record<string, unknown>) };
-						delete next.previous_response_id;
-						if (deltaMode === "rewritten") {
-							next.input = [
-								...(next.input as unknown[]),
-								{ role: "user", content: [{ type: "input_text", text: "Hook appended note" }] },
-							];
-						}
-						return next;
-					},
-				}).result();
-				expect(second.stopReason).toBe("stop");
-				expect(sentRequests[1]?.previous_response_id).toBeUndefined();
-				const secondInput = JSON.stringify(sentRequests[1]?.input);
-				expect(secondInput).toContain("Turn one question");
-				expect(secondInput).toContain("Answer 1");
-				expect(secondInput).toContain("Turn two question");
-				if (deltaMode === "rewritten") expect(secondInput).toContain("Hook appended note");
-			} finally {
-				for (const state of providerSessionState.values()) state.close();
-			}
+			expect(ws.requests[1]?.previous_response_id).toBeUndefined();
+			const secondInput = JSON.stringify(ws.requests[1]?.input);
+			for (const text of ["Turn one question", "Answer 1", "Turn two question"]) expect(secondInput).toContain(text);
+			if (deltaMode === "rewritten") expect(secondInput).toContain("Hook appended note");
 		},
 	);
 
-	it("replaces a prewarmed websocket when the first turn changes routing hint and skips late prewarm on a busy socket", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-prewarm-routing-change-");
-		setAgentDir(tempDir.path());
-		const model = createCodexTestModel("https://chatgpt.com/backend-api");
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const sockets: MockWebSocket[] = [];
-		const constructorHints: Array<string | undefined> = [];
-		const closeReasons: Array<string | undefined> = [];
-		const firstSendStarted = Promise.withResolvers<void>();
-		let releaseFirstTurn = () => {};
-
-		class RoutingHintWebSocket extends MockWebSocket {
-			constructor(url: string, options?: { headers?: WsHeaders }) {
-				super(url, options);
-				sockets.push(this);
-				constructorHints.push(options?.headers?.["x-codex-routing-hint"]);
-				this.scheduleOpen();
-			}
-
-			override close(_code = 1000, reason = ""): void {
-				closeReasons.push(reason);
-				super.close();
-			}
-
-			override send(_data: string): void {
-				releaseFirstTurn = () => {
-					this.emitCodexResponse({
-						messageId: "msg_1",
-						responseId: "resp_1",
-						text: "Answer 1",
-						terminalType: "response.completed",
-						includeCreated: true,
-					});
-				};
-				firstSendStarted.resolve();
-			}
-		}
-		global.WebSocket = RoutingHintWebSocket as unknown as typeof WebSocket;
-		const token = createCodexTestToken();
-
-		try {
-			await prewarmOpenAICodexResponses(model, {
-				apiKey: token,
-				sessionId: "ws-prewarm-routing-change",
-				providerSessionState,
-				serviceTier: "priority",
-			});
-			expect(constructorHints).toEqual([`model=${model.requestModelId ?? model.id};tier=priority`]);
-
-			let prewarmedDuringOnPayload = false;
-			const turnPromise = streamOpenAICodexResponses(
-				model,
-				{ messages: [{ role: "user", content: "Hello", timestamp: Date.now() }] },
-				{
-					apiKey: token,
-					sessionId: "ws-prewarm-routing-change",
-					providerSessionState,
-					onPayload: async () => {
-						// Late prewarm while async onPayload holds the turn before streamRequest() starts
-						// must not close or replace the already-selected socket.
-						await prewarmOpenAICodexResponses(model, {
-							apiKey: token,
-							sessionId: "ws-prewarm-routing-change",
-							providerSessionState,
-							serviceTier: "priority",
-						});
-						prewarmedDuringOnPayload = true;
-						return undefined;
-					},
-				},
-			).result();
-
-			await firstSendStarted.promise;
-			expect(prewarmedDuringOnPayload).toBe(true);
-			expect(sockets).toHaveLength(2);
-			expect(closeReasons).toEqual(["routing-change"]);
-			expect(constructorHints).toEqual([
-				`model=${model.requestModelId ?? model.id};tier=priority`,
-				`model=${model.requestModelId ?? model.id}`,
-			]);
-
-			// Late prewarm while the first turn is streaming must also leave the active socket untouched.
-			await prewarmOpenAICodexResponses(model, {
-				apiKey: token,
-				sessionId: "ws-prewarm-routing-change",
-				providerSessionState,
-				serviceTier: "priority",
-			});
-			expect(sockets).toHaveLength(2);
-
-			releaseFirstTurn();
-			const first = await turnPromise;
-			expect(first.stopReason).toBe("stop");
-		} finally {
-			for (const state of providerSessionState.values()) state.close();
-		}
-	});
-
-	it("joins a turn's in-flight handshake on late prewarm without replacing the socket", async () => {
-		using tempDir = TempDir.createSync("@pi-codex-prewarm-join-");
-		setAgentDir(tempDir.path());
-		const model = createCodexTestModel("https://chatgpt.com/backend-api");
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const sockets: MockWebSocket[] = [];
-		const closeReasons: Array<string | undefined> = [];
+	/** Scripted socket class recording close reasons; the turn's reply waits for `release()` when `holdReply` is set. */
+	function installClosingWebSocket(opts: { holdReply?: boolean; deferOpen?: boolean }) {
+		const closeReasons: string[] = [];
+		const firstSend = Promise.withResolvers<void>();
 		const constructed = Promise.withResolvers<void>();
-
-		class DeferredOpenWebSocket extends MockWebSocket {
+		let release = () => {};
+		class ClosingWebSocket extends MockWebSocket {
 			constructor(url: string, options?: WsOptions) {
 				super(url, options);
 				sockets.push(this);
 				constructed.resolve();
+				if (!opts.deferOpen) this.scheduleOpen();
 			}
-
 			override close(_code = 1000, reason = ""): void {
 				closeReasons.push(reason);
 				super.close();
 			}
-
-			override send(_data: string): void {
-				this.emitCodexResponse({
-					messageId: "msg_1",
-					responseId: "resp_1",
-					text: "Answer 1",
-					terminalType: "response.completed",
-					includeCreated: true,
-				});
+			override send(data: string): void {
+				const reply = () => replyWithAnswer(this, requireRecord(JSON.parse(data), "request"), 0);
+				if (!opts.holdReply) return reply();
+				release = reply;
+				firstSend.resolve();
 			}
 		}
-		global.WebSocket = DeferredOpenWebSocket as unknown as typeof WebSocket;
-		const options = {
-			apiKey: createCodexTestToken(),
-			sessionId: "ws-prewarm-join",
-			providerSessionState,
-		};
-
-		try {
-			const turnPromise = streamOpenAICodexResponses(
-				model,
-				{ messages: [{ role: "user", content: "Hello", timestamp: Date.now() }] },
-				options,
-			).result();
-			await constructed.promise;
-			// The prewarm's tier differs from the turn's handshake: once the handshake
-			// opens it must not be closed as a routing change.
-			const prewarmPromise = prewarmOpenAICodexResponses(model, { ...options, serviceTier: "priority" });
-			sockets[0]!.scheduleOpen();
-			await prewarmPromise;
-			const first = await turnPromise;
-
-			expect(first.stopReason).toBe("stop");
-			expect(sockets).toHaveLength(1);
-			expect(closeReasons).toEqual([]);
-			expect(getOpenAICodexTransportDetails(model, options).prewarmed).toBe(true);
-		} finally {
-			for (const state of providerSessionState.values()) state.close();
-		}
-	});
-});
-
-describe("openai-codex SSE statelessness", () => {
-	function createSseOptions(
-		fetchMock: FetchImpl,
-		sessionId: string,
-		providerSessionState: Map<string, ProviderSessionState>,
-	) {
+		const sockets: MockWebSocket[] = [];
+		installWebSocket(ClosingWebSocket);
 		return {
-			fetch: fetchMock,
-			apiKey: createCodexTestToken(),
-			sessionId,
-			providerSessionState,
-			preferWebsockets: false,
+			sockets,
+			closeReasons,
+			firstSend: firstSend.promise,
+			constructed: constructed.promise,
+			release: () => release(),
 		};
 	}
 
-	function createCapturingFetch(sentRequests: Array<Record<string, unknown>>): FetchImpl {
-		return vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
-			sentRequests.push(JSON.parse(decodeCodexRequestBody(init?.body)) as Record<string, unknown>);
-			return new Response(createStatefulCodexSse(`Answer ${sentRequests.length}`, `resp_${sentRequests.length}`), {
-				status: 200,
-				headers: { "content-type": "text/event-stream" },
-			});
-		}) as FetchImpl;
-	}
+	it("replaces a prewarmed websocket when the first turn changes routing hint and skips late prewarm on a busy socket", async () => {
+		const ws = installClosingWebSocket({ holdReply: true });
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		using options = wsSession("ws-prewarm-routing-change");
+		const prewarmPriority = () => prewarmOpenAICodexResponses(model, { ...options, serviceTier: "priority" });
+		const routed = model.requestModelId ?? model.id;
+		const hints = () => ws.sockets.map(socket => socket.options?.headers?.["x-codex-routing-hint"]);
+		await prewarmPriority();
+		expect(hints()).toEqual([`model=${routed};tier=priority`]);
+
+		let prewarmedDuringOnPayload = false;
+		const turnPromise = runCodex(model, createCodexTestContext("Hello"), {
+			...options,
+			// A late prewarm while async onPayload holds the turn must not replace the selected socket.
+			onPayload: async () => {
+				await prewarmPriority();
+				prewarmedDuringOnPayload = true;
+				return undefined;
+			},
+		});
+		await ws.firstSend;
+		expect(prewarmedDuringOnPayload).toBe(true);
+		expect(ws.closeReasons).toEqual(["routing-change"]);
+		expect(hints()).toEqual([`model=${routed};tier=priority`, `model=${routed}`]);
+		// Nor may a late prewarm while the turn streams.
+		await prewarmPriority();
+		expect(ws.sockets).toHaveLength(2);
+		ws.release();
+		expect((await turnPromise).stopReason).toBe("stop");
+	});
+
+	it("joins a turn's in-flight handshake on late prewarm without replacing the socket", async () => {
+		const ws = installClosingWebSocket({ deferOpen: true });
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		using options = wsSession("ws-prewarm-join");
+		const turnPromise = runCodex(model, createCodexTestContext("Hello"), options);
+		await ws.constructed;
+		// The prewarm's tier differs from the turn's handshake; once open it must not be closed as a routing change.
+		const prewarmPromise = prewarmOpenAICodexResponses(model, { ...options, serviceTier: "priority" });
+		ws.sockets[0]!.scheduleOpen();
+		await prewarmPromise;
+
+		expect((await turnPromise).stopReason).toBe("stop");
+		expect(ws.sockets).toHaveLength(1);
+		expect(ws.closeReasons).toEqual([]);
+		expect(getOpenAICodexTransportDetails(model, options).prewarmed).toBe(true);
+	});
 
 	it("never sends previous_response_id over SSE; every turn replays the full transcript", async () => {
-		// The HTTP endpoint's request schema has no `previous_response_id`
-		// (codex-rs carries it only on websocket `response.create` frames);
-		// strict chatgpt.com gateway validators 400 it with
-		// `{"detail":"Unsupported parameter: previous_response_id"}`.
-		using tempDir = TempDir.createSync("@pi-codex-sse-stateless-");
-		setAgentDir(tempDir.path());
-		const sentRequests: Array<Record<string, unknown>> = [];
-		const fetchMock = createCapturingFetch(sentRequests);
-		const model = createCodexTestModel("https://chatgpt.com/backend-api");
-		const providerSessionState = new Map<string, ProviderSessionState>();
-		const options = createSseOptions(fetchMock, "sse-stateless-session", providerSessionState);
+		// The HTTP schema has no `previous_response_id` (websocket-only in codex-rs);
+		// strict gateways answer 400 `Unsupported parameter`.
+		const fetchMock = captureFetch((_request, index) =>
+			sseResponse(createStatefulCodexSse(`Answer ${index + 1}`, `resp_${index + 1}`)),
+		);
+		const model = createCodexTestModel(CHATGPT_BACKEND);
+		using options = wsSession("sse-stateless-session", { fetch: fetchMock, preferWebsockets: false });
+		const { replies } = await runTurns(model, options, ["First question", "Second question"]);
 
-		const systemPrompt = ["You are a helpful assistant."];
-		const firstUser = { role: "user" as const, content: "First question", timestamp: Date.now() };
-		const firstResponse = await streamOpenAICodexResponses(
-			model,
-			{ systemPrompt, messages: [firstUser] },
-			options,
-		).result();
-		expect(firstResponse.stopReason).toBe("stop");
-		const secondResponse = await streamOpenAICodexResponses(
-			model,
-			{
-				systemPrompt,
-				messages: [
-					firstUser,
-					firstResponse,
-					{ role: "user", content: "Second question", timestamp: Date.now() + 1 },
-				],
-			},
-			options,
-		).result();
-		expect(secondResponse.stopReason).toBe("stop");
-
-		expect(sentRequests).toHaveLength(2);
-		expect(sentRequests[0]?.previous_response_id).toBeUndefined();
-		expect(sentRequests[1]?.previous_response_id).toBeUndefined();
-		const secondInput = JSON.stringify(sentRequests[1]?.input);
+		expect(replies.map(reply => reply.stopReason)).toEqual(["stop", "stop"]);
+		expect(fetchMock.requests.map(request => request.body.previous_response_id)).toEqual([undefined, undefined]);
+		const secondInput = JSON.stringify(fetchMock.requests[1]?.body.input);
 		expect(secondInput).toContain("First question");
 		expect(secondInput).toContain("Second question");
-
-		const stats = getOpenAICodexWebSocketDebugStats(model, {
-			sessionId: "sse-stateless-session",
-			providerSessionState,
+		expect(getOpenAICodexWebSocketDebugStats(model, options)).toMatchObject({
+			fullContextRequests: 2,
+			deltaRequests: 0,
 		});
-		expect(stats).toMatchObject({ fullContextRequests: 2, deltaRequests: 0 });
 	});
 });

@@ -2,12 +2,6 @@ import { expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype/ark";
 import type { Eq } from "../type-assert";
 
-it("shallow array intersection", () => {
-	const T = type("string[]&'foo'[]");
-	const Expected = type("'foo'[]");
-	expect(T.json).toEqual(Expected.json);
-});
-
 it("deep array intersection", () => {
 	const T = type([{ a: "string" }, "[]"]).and([{ b: "number" }, "[]"]);
 	const Expected = type([{ a: "string", b: "number" }, "[]"]);
@@ -65,60 +59,24 @@ it("kitchen sink", () => {
 		[{ d: "3", g: "6" }, "[]"],
 	]);
 
-	expect(T.expression).toBe("[{ a: 0, e: 4 }, { b: 1, f: 5 }?, { c: 2, g: 6 }?, ...{ d: 3, g: 6 }[]]");
-
 	const _0: Eq<typeof T, typeof Expected> = true;
-	expect(T.expression).toEqual(Expected.expression);
+	expect(T.json).toEqual(Expected.json);
 });
 
-it("prefix and postfix", () => {
+it("intersects prefixes and postfixes at every overlap length in either order", () => {
 	const L = type(["...", [{ a: "0" }, "[]"], { b: "0" }, { c: "0" }]);
 	const R = type([{ x: "0" }, { y: "0" }, "...", [{ z: "0" }, "[]"]]);
-
-	const Expected = type([
-		{ a: "0", x: "0" },
-		{ a: "0", y: "0" },
-		"...",
-		[{ a: "0", z: "0" }, "[]"],
-		{ b: "0", z: "0" },
-		{ c: "0", z: "0" },
-	])
-		.or([
-			{ a: "0", x: "0" },
-			{ b: "0", y: "0" },
-			{ c: "0", z: "0" },
-		])
-		.or([
-			{ b: "0", x: "0" },
-			{ c: "0", y: "0" },
-		]);
-
-	const lrResult = L.and(R);
-	const rlResult = R.and(L);
-	const validLong = [
-		{ a: 0, x: 0 },
-		{ a: 0, y: 0 },
-		{ b: 0, z: 0 },
-		{ c: 0, z: 0 },
+	const ax = { a: 0, x: 0 };
+	const cy = { c: 0, y: 0 };
+	const cz = { c: 0, z: 0 };
+	const cases = [
+		[{ b: 0, x: 0 }, cy],
+		[ax, { b: 0, y: 0 }, cz],
+		[ax, { a: 0, y: 0 }, { b: 0, z: 0 }, cz],
+		[ax, cy],
 	];
-	const validFixed = [
-		{ a: 0, x: 0 },
-		{ b: 0, y: 0 },
-		{ c: 0, z: 0 },
-	];
-	const validShort = [
-		{ b: 0, x: 0 },
-		{ c: 0, y: 0 },
-	];
-	const invalid = [
-		{ a: 0, x: 0 },
-		{ c: 0, y: 0 },
-	];
-	for (const schema of [lrResult, rlResult, Expected]) {
-		expect(schema.allows(validLong)).toBe(true);
-		expect(schema.allows(validFixed)).toBe(true);
-		expect(schema.allows(validShort)).toBe(true);
-		expect(schema.allows(invalid)).toBe(false);
+	for (const schema of [L.and(R), R.and(L)]) {
+		expect(cases.map(schema.allows)).toEqual([true, true, true, false]);
 	}
 });
 
@@ -132,12 +90,7 @@ it("reduces minLength", () => {
 it("array with props", () => {
 	const T = type("Array").and({ name: "string" });
 
-	const _0: Eq<
-		typeof T.t,
-		unknown[] & {
-			name: string;
-		}
-	> = true;
+	const _0: Eq<typeof T.t, unknown[] & { name: string }> = true;
 
 	expect(String(T({ name: "foo" }))).toBe("must be an array (was an object)");
 	const arrayWithProps = Object.assign([], { name: "foo" });

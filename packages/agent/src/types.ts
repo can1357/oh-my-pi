@@ -4,26 +4,28 @@ import type {
 	AssistantMessageEvent,
 	AssistantMessageEventStream,
 	Context,
+	CursorExecHandlers,
 	Effort,
-	ImageContent,
 	Message,
 	Model,
 	ServiceTier,
 	SimpleStreamOptions,
 	Static,
 	streamSimple,
-	TextContent,
 	Tool,
 	ToolCallProviderMetadata,
 	ToolChoice,
+	ToolEffect,
 	ToolResultMessage,
 	ToolResultProviderMetadata,
 	TSchema,
+	UserContentBlock,
 } from "@oh-my-pi/pi-ai";
 import type { Dialect } from "@oh-my-pi/pi-ai/dialect";
 import type { HarmonyAuditEvent } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import type { AppendOnlyContextManager } from "./append-only-context";
 import type { AgentRunCoverage, AgentRunSummary } from "./run-collector";
+import type { InheritedToolDescriptions } from "./inherited-tool-descriptions";
 import type { SentToolDefinitions } from "./sent-tool-definitions";
 import type { AgentTelemetryConfig } from "./telemetry";
 
@@ -66,8 +68,6 @@ export interface QueuedMessageGate {
 
 /** Called once an aside has been inserted into the agent's live context. */
 export const ASIDE_MESSAGE_COMMIT = Symbol("aside-message-commit");
-/** Symbol-keyed handoff for one finalized, tool-owned stream speculation session. */
-export const SPECULATIVE_STREAM_SESSION = Symbol("speculative-stream-session");
 /** Called when an aside was drained but the agent loop ended before inserting it. */
 export const ASIDE_MESSAGE_DISCARD = Symbol("aside-message-discard");
 
@@ -100,6 +100,15 @@ export interface AgentTurnEndContext {
 	additionalMessages?: AgentMessage[];
 	/** True when the current tool-loop batch is continuing without yielding to post-turn steering. */
 	willContinue: boolean;
+	/**
+	 * True when the next request is the rest of this turn rather than a new one: the forced call of a
+	 * soft tool requirement, the continuation of a tool call cut at the output limit, the request after
+	 * a `pause_turn` reply (with or without tool calls that ran), or the nudge after a tool call leaked
+	 * as text. The agent loop always sends it; absent is equivalent to `false`.
+	 */
+	continuesTurn?: boolean;
+	/** Tool calls in `message` that resolved to no tool (unknown name), so nothing ran. */
+	unresolvedToolCallIds?: string[];
 }
 
 export interface AgentPreModelCallStop {
@@ -119,6 +128,9 @@ export type AgentBeforeModelCall = (
 	context: Context,
 	signal?: AbortSignal,
 ) => AgentPreModelCallResult | void | Promise<AgentPreModelCallResult | void>;
+
+/** The tool-call shape a {@link SoftToolRequirement} inspects. */
+export type SoftToolCall = { name: string; arguments?: Record<string, unknown> };
 
 /**
  * A soft tool requirement: the host wants `toolName` called before the loop
@@ -145,10 +157,16 @@ export interface SoftToolRequirement {
 	/**
 	 * Per-call compliance check: a turn satisfies the requirement only when every
 	 * tool call passes. Defaults to `name === toolName`. Lets a host demand a
-	 * specific invocation shape (e.g. `write` targeting a virtual device path)
-	 * instead of any call to `toolName`. Escalation still forces `toolName`.
+	 * specific invocation shape (e.g. a `bash` call running a particular tool
+	 * command) instead of any call to `toolName`. Escalation still forces `toolName`.
 	 */
-	satisfies?(toolCall: { name: string; arguments?: Record<string, unknown> }): boolean;
+	satisfies?(toolCall: SoftToolCall): boolean;
+	/**
+	 * Skipped-result text for a call to `toolName` that fails `satisfies`. Without
+	 * it, that call gets the generic notice asking for a `toolName` call, which
+	 * repeats the call the model just made instead of naming the invocation needed.
+	 */
+	unsatisfiedNotice?(toolCall: SoftToolCall): string;
 	/** Host-owned reminder messages, injected once per `id` activation. */
 	reminder: AgentMessage[];
 }
@@ -186,9 +204,83 @@ export interface SteeringQueueState {
 }
 
 /**
+ * Tool-call dispatch and dialect options shared by `AgentOptions` and {@link AgentLoopConfig},
+ * so the agent forwards one declared set of fields to its loop.
+ */
+export interface AgentToolCallingOptions {
+	/**
+	 * Optional argument rewrite before execution and speculation reconciliation.
+	 * The result can be observed by callbacks and must not contain expanded secrets.
+	 */
+	transformToolCallArguments?: (args: Record<string, unknown>, toolName: string) => Record<string, unknown>;
+	/** Prepare private arguments consumed only by `tool.execute`, e.g. expand secret placeholders. */
+	prepareToolExecutionArguments?: (
+		args: Record<string, unknown>,
+		toolName: string,
+		tool?: AgentTool,
+	) => Record<string, unknown>;
+	/** Sanitize partial and final results before they reach hooks, events, telemetry or history. */
+	transformToolResult?: (result: AgentToolResult<unknown>, toolName: string) => AgentToolResult<unknown>;
+	/** Sanitize free-form tool context and telemetry exception fields. */
+	sanitizeToolText?: (text: string) => string;
+	/**
+	 * Opt-in tool-owned stream speculation: tools with a `speculation.stream`
+	 * policy may start work (e.g. subagents) while their call still streams.
+	 */
+	speculativeToolExecution?: SpeculativeToolExecutionConfig;
+	/**
+	 * Resolve a tool call whose name matched no advertised tool (including
+	 * `customWireName` aliases). Lets hosts route calls to tools they expose
+	 * through a side transport (e.g. mounted tool commands run through `bash`)
+	 * instead of failing with "Tool not found". Returning `undefined` keeps the failure.
+	 *
+	 * `advertised` is the very snapshot exact-name dispatch just searched — the
+	 * set offered to THIS request. A host must resolve against it rather than
+	 * its own live tool state: an MCP `tools/list_changed` mid-stream reassigns
+	 * the agent's tools, so live state can hold a roster the model never saw,
+	 * and a name-recovering host would dispatch a tool this request never
+	 * advertised while exact dispatch still answered from the snapshot.
+	 */
+	resolveFallbackTool?: (name: string, advertised: readonly AgentTool<any>[]) => AgentTool<any> | undefined;
+	/**
+	 * Names reachable through {@link resolveFallbackTool} but absent from the
+	 * advertised set (e.g. mounted tool commands run through `bash`). Consulted
+	 * only to name a plausible target when a call misses, so a mis-transcribed
+	 * command name is recoverable; never a dispatch source.
+	 */
+	suggestFallbackToolNames?: () => Iterable<string>;
+
+	/**
+	 * Enable intent tracing for tool calls.
+	 * When enabled, the harness injects a `string` field into tool schemas sent to the model,
+	 * then strips from arguments before executing tools.
+	 */
+	intentTracing?: boolean;
+	/** Schema description of the injected intent field; `PI_INTENT_DESC` overrides it. Default `concise intent`. */
+	intentDescription?: string;
+	/**
+	 * Strip tool descriptions (top-level + nested schema annotations) from the
+	 * provider-bound tool specs. Use when the full catalog is rendered into the
+	 * system prompt instead, so descriptions are not duplicated on the wire.
+	 */
+	pruneToolDescriptions?: boolean;
+	/**
+	 * Owned tool calling dialect.
+	 *
+	 * Undefined keeps provider-native tool calling. A dialect value sends no
+	 * native `tools`, forces `toolChoice` off, appends that dialect's tool catalog
+	 * instructions, re-encodes prior tool calls/results as text, and parses the
+	 * model's text output back into canonical `toolCall` blocks.
+	 */
+	dialect?: Dialect;
+}
+
+/**
  * Configuration for the agent loop.
  */
-export interface AgentLoopConfig extends SimpleStreamOptions {
+export interface AgentLoopConfig extends SimpleStreamOptions, AgentToolCallingOptions {
+	/** Resolve the host bridge only when dispatching to the Cursor transport. */
+	loadCursorExecHandlers?: () => Promise<CursorExecHandlers>;
 	model: Model;
 
 	/** Reports whether this loop has reached a safe process-pause boundary. */
@@ -200,6 +292,9 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 *   `steeringSignal` for other running tools (default)
 	 * - "wait" = let non-interruptible tools finish undisturbed; interruptible
 	 *   waits are still cut short, since they have no work to complete
+	 *
+	 * Governs steering only: a peer IRC (see {@link hasIrcInterrupts}) behaves
+	 * as "immediate" in either mode.
 	 */
 	interruptMode?: "immediate" | "wait";
 
@@ -223,7 +318,7 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	metadataResolver?: (provider: string) => Record<string, unknown> | undefined;
 
 	/**
-	 * Converts AgentMessage[] to LLM-compatible Message[] before each LLM call.
+	 * Converts AgentMessage[] to LLM-compatible Message[] for the model receiving this call.
 	 *
 	 * Each AgentMessage must be converted to a UserMessage, AssistantMessage, or ToolResultMessage
 	 * that the LLM can understand. AgentMessages that cannot be converted (e.g., UI-only notifications,
@@ -245,7 +340,7 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * })
 	 * ```
 	 */
-	convertToLlm: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
+	convertToLlm: (messages: AgentMessage[], model: Model) => Message[] | Promise<Message[]>;
 
 	/**
 	 * Optional transform applied to the context before `convertToLlm`.
@@ -271,10 +366,13 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * normalization, and append-only context handling, but before telemetry capture
 	 * and provider send.
 	 */
-	transformProviderContext?: (context: Context, model: Model) => Context | Promise<Context>;
+	transformProviderContext?: (context: Context, model: Model, signal?: AbortSignal) => Context | Promise<Context>;
 
 	/** Remembers sent tool definitions to fill {@link Context.inactiveTools}. */
 	sentToolDefinitions?: SentToolDefinitions;
+
+	/** A fork's owner-worded tool descriptions; see {@link InheritedToolDescriptions}. */
+	inheritedToolDescriptions?: InheritedToolDescriptions;
 
 	/**
 	 * Resolves the API key or resolver for the current model before each LLM call.
@@ -328,6 +426,15 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	waitForSteeringMessages?: (signal?: AbortSignal) => Promise<void>;
 
 	/**
+	 * Aborted just before the host aborts the run when running tools should keep
+	 * their work: raises the active tool batch's cooperative
+	 * {@link ToolCallContext.steeringSignal} (source `"user"`) in either
+	 * {@link interruptMode}, so a tool that can (auto-background bash/eval)
+	 * moves its work into a background job instead of being killed.
+	 */
+	detachSignal?: AbortSignal;
+
+	/**
 	 * Called when live steering dequeues messages via {@link getSteeringMessages}
 	 * for the response being streamed. The loop records them in the transcript
 	 * after that response (or its tool batch); an abort before then leaves them
@@ -336,11 +443,12 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	onLiveSteeringTaken?: (messages: AgentMessage[]) => void;
 
 	/**
-	 * Peeks whether IRC messages should interrupt an interruptible waiting tool.
+	 * Peeks whether a queued IRC message should interrupt the running batch.
 	 *
-	 * Uses the same delivery rules as steering: the poll is non-consuming, only
-	 * runs for interruptible tools, and cuts them short even when interruptMode
-	 * is "wait".
+	 * Non-consuming. A hit cuts interruptible waits short and raises
+	 * {@link ToolCallContext.steeringSignal} so cooperative tools (auto-background
+	 * bash/eval) step aside, whatever {@link interruptMode} says: the sender is
+	 * usually blocked on the reply.
 	 * The host owns message injection at the next boundary.
 	 */
 	hasIrcInterrupts?: () => boolean | Promise<boolean>;
@@ -439,62 +547,6 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	beforeModelCall?: AgentBeforeModelCall;
 
 	/**
-	 * Optional transform applied to tool call arguments before execution.
-	 * Use for deobfuscating secrets or rewriting arguments.
-	 */
-	transformToolCallArguments?: (args: Record<string, unknown>, toolName: string) => Record<string, unknown>;
-	/**
-	 * Opt-in speculative execution for finalized, discard-safe tool calls.
-	 *
-	 * Candidates remain invisible until ordinary dispatch commits their result.
-	 */
-	speculativeToolExecution?: SpeculativeToolExecutionConfig;
-	/**
-	 * Resolve a tool call whose name matched no advertised tool (including
-	 * `customWireName` aliases). Lets hosts route calls to tools they expose
-	 * through side transports (e.g. `xd://` device mounts) instead of failing
-	 * with "Tool not found". Returning `undefined` keeps the failure.
-	 *
-	 * `advertised` is the very snapshot exact-name dispatch just searched — the
-	 * set offered to THIS request. A host must resolve against it rather than
-	 * its own live tool state: an MCP `tools/list_changed` mid-stream reassigns
-	 * the agent's tools, so live state can hold a roster the model never saw,
-	 * and a name-recovering host would dispatch a tool this request never
-	 * advertised while exact dispatch still answered from the snapshot.
-	 */
-	resolveFallbackTool?: (name: string, advertised: readonly AgentTool<any>[]) => AgentTool<any> | undefined;
-	/**
-	 * Names reachable through {@link resolveFallbackTool} but absent from the
-	 * advertised set (e.g. `xd://` device mounts). Consulted only to name a
-	 * plausible target when a call misses, so a mis-transcribed device call is
-	 * recoverable; never a dispatch source.
-	 */
-	suggestFallbackToolNames?: () => Iterable<string>;
-
-	/**
-	 * Enable intent tracing for tool calls.
-	 * When enabled, the harness injects a `string` field into tool schemas sent to the model,
-	 * then strips from arguments before executing tools.
-	 */
-	intentTracing?: boolean;
-	/** Schema description of the injected intent field; `PI_INTENT_DESC` overrides it. Default `concise intent`. */
-	intentDescription?: string;
-	/**
-	 * Strip tool descriptions (top-level + nested schema annotations) from the
-	 * provider-bound tool specs. Use when the full catalog is rendered into the
-	 * system prompt instead, so descriptions are not duplicated on the wire.
-	 */
-	pruneToolDescriptions?: boolean;
-	/**
-	 * Owned tool calling dialect.
-	 *
-	 * Undefined keeps provider-native tool calling. A dialect value sends no
-	 * native `tools`, forces `toolChoice` off, appends that dialect's tool catalog
-	 * instructions, re-encodes prior tool calls/results as text, and parses the
-	 * model's text output back into canonical `toolCall` blocks.
-	 */
-	dialect?: Dialect;
-	/**
 	 * Per-call owned-dialect resolver, read once per LLM call with the model
 	 * being requested. Authoritative when set: its return value (including
 	 * `undefined` = native tool calling) replaces the static {@link dialect}.
@@ -582,6 +634,13 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	getDisableReasoning?: () => boolean | undefined;
 
 	/**
+	 * Per-call description-pruning resolver, read together with {@link getModel}.
+	 * When set, it overrides the static {@link pruneToolDescriptions}, so a mid-run
+	 * model switch (prewalk handoff) sends the next call the new model's tool descriptions.
+	 */
+	getPruneToolDescriptions?: () => boolean;
+
+	/**
 	 * Per-call effective service-tier resolver. Unlike {@link getReasoning},
 	 * this is *authoritative*: when set, its return value (including
 	 * `undefined`) fully replaces the static `serviceTier` for the request and
@@ -605,7 +664,7 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 
 	/**
 	 * Called once per tool call after argument validation, in call order, before
-	 * the call is scheduled — ahead of concurrency resolution,
+	 * the call is scheduled — ahead of access resolution,
 	 * `tool_execution_start`, and `tool.execute`. On the streamed path it runs
 	 * before the assistant message's `message_start`/`message_end` are emitted.
 	 *
@@ -615,7 +674,7 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * Return `{ args }` to replace the arguments the call runs with. The
 	 * replacement is revalidated against the tool schema and written back to the
 	 * tool-call block, making it the single source of truth: history, execution
-	 * events, persistence, provider replay, concurrency scheduling, and
+	 * events, persistence, provider replay, scheduling, and
 	 * `tool.execute` all see the revised arguments. Mutating `context.args` in
 	 * place also survives into execution, but a returned `args` object wins.
 	 *
@@ -634,6 +693,8 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	 * post-turn steering.
 	 */
 	onTurnEnd?: (messages: AgentMessage[], signal?: AbortSignal, context?: AgentTurnEndContext) => Promise<void> | void;
+	/** Called synchronously when the loop pushes `turn_end` onto the event stream. */
+	onTurnEndEmitted?: () => void;
 
 	/**
 	 * Called once an assistant message is finalized from the model stream, before
@@ -652,8 +713,8 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	/**
 	 * Declares that {@link transformAssistantMessage} never rewrites or removes a
 	 * tool call the model streamed (it may edit text or append new calls). Stream
-	 * speculation sessions and direct speculative candidates plan from streamed
-	 * calls, so they stay disabled under a transform unless this is set.
+	 * speculation sessions plan from streamed calls, so they stay disabled
+	 * under a transform unless this is set.
 	 */
 	transformAssistantMessagePreservesToolCalls?: boolean;
 
@@ -682,6 +743,18 @@ export interface AgentLoopConfig extends SimpleStreamOptions {
 	telemetry?: AgentTelemetryConfig;
 }
 
+/** An earlier call of the same batch, as {@link ToolCallContext.earlierSettled} offers it. */
+export interface EarlierToolCall {
+	readonly id: string;
+	readonly name: string;
+	/** The tool it runs; `undefined` for an unknown tool, which runs nothing. */
+	readonly tool: AgentTool | undefined;
+	/** Its prepared (possibly hook-revised) arguments, e.g. to compare the files it touches with the caller's. */
+	readonly args: Readonly<Record<string, unknown>>;
+	/** What it does: its tool's {@link AgentTool.effect}, else its approval tier asked with its arguments, else `exec`. */
+	readonly effect: ToolEffect;
+}
+
 /**
  * Batch/sequencing metadata for the tool call currently being processed.
  */
@@ -693,14 +766,13 @@ export interface ToolCallContext {
 	/** Provider-native metadata for the current call, when present. */
 	providerMetadata?: ToolCallProviderMetadata;
 	/**
-	 * Settles once every earlier call of this batch that runs alongside this one
-	 * and may change files (its approval, asked with its arguments and no context,
-	 * is not "read", e.g. `bash`) has
-	 * finished; absent when there is none. The model sees the batch's results only
-	 * after the whole batch, so a read-only tool can check its target again here
-	 * and redo a read those calls changed instead of returning stale content.
+	 * Settles once every earlier call of this batch that `matches` has finished; `undefined` when none does, so a
+	 * tool with nothing to wait for stays synchronous. The calls of one message start together, so a tool whose
+	 * result depends on an earlier call's effect waits here, e.g. a read for the shell commands before it
+	 * (`effectWaitsFor` in `@oh-my-pi/pi-ai` is the shared rule). Never rejects; race it against the call's abort
+	 * signal.
 	 */
-	earlierEffectsSettled?: Promise<void>;
+	earlierSettled?(matches: (call: EarlierToolCall) => boolean): Promise<void> | undefined;
 	/**
 	 * Cooperative steering signal: aborted when a queued user/steering message
 	 * (or an interrupting peer IRC) is detected while this tool batch runs. Its
@@ -711,6 +783,15 @@ export interface ToolCallContext {
 	 * always safe (the message injects at the next batch boundary).
 	 */
 	steeringSignal?: AbortSignal;
+	/**
+	 * The run's detach signal: raised by a detaching abort (`Agent.abort` with
+	 * `detachTools`) just before the hard abort signal, so a tool that can move
+	 * its work into a background job knows the interrupt asked it to keep
+	 * running rather than stop. The two signals land in the same tick, so a
+	 * tool MUST read this to decide; it cannot rely on which one it observed
+	 * first.
+	 */
+	detachSignal?: AbortSignal;
 	/**
 	 * Loop-owned sink for passive context reported while this call executes.
 	 * Values join the call's context at the batch boundary and are injected
@@ -723,103 +804,24 @@ export interface ToolCallContext {
 /** A single tool-call content block emitted by an assistant message. */
 export type AgentToolCall = Extract<AssistantMessage["content"][number], { type: "toolCall" }>;
 
-export interface SpeculativeResourceAccess {
-	scheme: "file";
-	path: string;
-	access: "read";
-}
-
-/** Declares an operation whose early execution can be discarded without rollback. */
-export type ToolSpeculationEffect =
-	| { kind: "pure" }
-	| { kind: "local_read"; resources: readonly SpeculativeResourceAccess[] };
-
-export type ToolSpeculationAssessment =
-	| { eligible: false; reason: string }
-	| { eligible: true; effect: ToolSpeculationEffect };
-
-/** Immutable finalized call data provided to a tool-owned policy. */
-export interface ToolSpeculationAssessmentContext {
-	toolCall: AgentToolCall;
-	args: Readonly<Record<string, unknown>>;
-}
-
-export interface ToolSpeculationExecutionContext extends ToolSpeculationAssessmentContext {
-	effect: ToolSpeculationEffect;
-}
-
-export interface ToolSpeculationCommitContext extends ToolSpeculationExecutionContext {
-	physicalOutcome: SpeculativePhysicalOutcome;
-}
-
-export interface ToolSpeculationDiscardContext extends ToolSpeculationExecutionContext {
-	reason: string;
-}
-
-export interface SpeculativePhysicalOutcome {
-	kind: "result";
-	result: AgentToolResult<unknown>;
-	isError: boolean;
-	/** Opaque evidence binding the result to the local bytes actually consumed. */
-	evidence?: unknown;
-}
-
+/** The approval-relevant identity of a tool whose stream session requests a launch. */
 export interface SpeculativeToolReference {
 	name: string;
 	approval?: ToolApproval;
 	formatApprovalDetails?: (args: unknown) => string | string[] | undefined;
 }
 
-export interface SpeculativeOperationContext extends ToolSpeculationExecutionContext {
-	tool: SpeculativeToolReference;
-	candidateId: string;
-	source: "direct" | "eval_shadow";
-	dependencies: readonly string[];
-}
+/** A launch decision; denials carry the reason. */
+export type SpeculativeAuthorization = { allowed: false; reason: string } | { allowed: true };
 
-export interface SpeculativeCommitContext extends SpeculativeOperationContext {
-	physicalOutcome: SpeculativePhysicalOutcome;
-}
-
-export interface SpeculativeDiscardContext extends SpeculativeOperationContext {
-	reason: string;
-}
-
-export type SpeculativeAuthorization =
-	| { allowed: false; reason: string }
-	| { allowed: true; deferBeforeToolCall?: boolean };
-
-export type SpeculativeCommitDecision =
-	| { kind: "committed"; result: AgentToolResult<unknown> }
-	| { kind: "fallback"; reason: string }
-	| { kind: "failed"; error: unknown };
-
+/** Session-scoped policy that decides whether stream sessions may start effectful work early. */
 export interface SpeculativeExecutionHost {
-	authorize(context: SpeculativeOperationContext): SpeculativeAuthorization | Promise<SpeculativeAuthorization>;
-	/**
-	 * Capture content evidence after admission gates pass but before the
-	 * candidate executes. The coordinator invokes this immediately before
-	 * starting speculative execution — which for hook-deferred candidates is
-	 * after `beforeToolCall` runs — so content inspection never precedes a
-	 * hook that may block the call. Return false (or throw) to veto the
-	 * candidate without executing it. Hosts without this hook keep the legacy
-	 * behavior of capturing during `authorize`.
-	 */
-	captureEvidence?(context: SpeculativeOperationContext): boolean | Promise<boolean>;
-	validate?(context: SpeculativeCommitContext): boolean | Promise<boolean>;
-	commit?(
-		context: SpeculativeCommitContext,
-		commitDefault: () => Promise<AgentToolResult<unknown>>,
-	): Promise<SpeculativeCommitDecision>;
-	discard?(context: SpeculativeDiscardContext): void | Promise<void>;
 	/**
 	 * Authorize a stream session to start effectful work (e.g. subagents) from
 	 * partially streamed arguments. The session owns that work and must abort it
-	 * when the finalized call is invalid, blocked, or changed. Hosts without this
-	 * hook deny every launch.
+	 * when the finalized call is invalid, blocked, or changed.
 	 */
-	authorizeLaunch?(context: SpeculativeLaunchContext): SpeculativeAuthorization | Promise<SpeculativeAuthorization>;
-	close?(reason: string): void | Promise<void>;
+	authorizeLaunch(context: SpeculativeLaunchContext): SpeculativeAuthorization | Promise<SpeculativeAuthorization>;
 }
 
 /** Effectful work a tool-owned stream session asks to start before its outer call dispatches. */
@@ -830,37 +832,31 @@ export interface SpeculativeLaunchContext {
 	args: Readonly<Record<string, unknown>>;
 }
 
+/** Turn-scoped launch gate handed to a stream session; delegates to {@link SpeculativeExecutionHost.authorizeLaunch}. */
+export interface SpeculativeLaunchAuthorizer {
+	authorizeLaunch(context: SpeculativeLaunchContext): Promise<SpeculativeAuthorization>;
+}
+
+/** What a stream policy receives when its call starts streaming. */
 export interface ToolSpeculationStreamContext {
-	readonly coordinator: SpeculativeOperationSink;
+	readonly coordinator: SpeculativeLaunchAuthorizer;
 	readonly parentToolCallId: string;
 }
 
-/** One dependency-aware child operation projected by a streamed outer tool. */
-export interface SpeculativeChildDefinition {
-	candidateId: string;
-	parentToolCallId: string;
-	dependencies: readonly string[];
+/** Immutable finalized call data delivered to a stream session when its call finishes streaming. */
+export interface ToolSpeculationFinalizeContext {
 	toolCall: AgentToolCall;
-	tool: AgentTool;
-	source: "eval_shadow";
-	virtualDurationMs?: number;
+	args: Readonly<Record<string, unknown>>;
 }
 
-/** Opaque ownership handle returned after agent-core validates and authorizes a child. */
-export interface SpeculativeChildHandle {
-	readonly candidateId: string;
-	readonly fingerprint: string;
-	readonly effect: ToolSpeculationEffect;
-	readonly outcome: Promise<SpeculativePhysicalOutcome>;
-	commit(actualArgs: Readonly<Record<string, unknown>>): Promise<AgentToolResult<unknown> | undefined>;
-	discard(reason: string): Promise<void>;
-}
-
+/**
+ * Tool-owned work planned from a streaming call. The tool adopts the session's
+ * work at dispatch through its own bookkeeping; the loop discards the session
+ * after the call settles, so anything not committed by then is aborted.
+ */
 export interface ToolSpeculationStreamSession {
-	/** True when the tool owns claim routing and does not need an AgentToolContext attachment. */
-	readonly contextIndependent?: boolean;
 	update(toolCall: AgentToolCall, partialJson?: string): void | Promise<void>;
-	finalize(context: ToolSpeculationAssessmentContext): void | Promise<void>;
+	finalize(context: ToolSpeculationFinalizeContext): void | Promise<void>;
 	commit(): void | Promise<void>;
 	discard(reason: string): void | Promise<void>;
 	/**
@@ -873,57 +869,20 @@ export interface ToolSpeculationStreamSession {
 	matchesFinalArgs?(args: Readonly<Record<string, unknown>>): boolean;
 }
 
-export interface SpeculativeOperationSink {
-	readonly maxInFlight: number;
-	admit(definition: SpeculativeChildDefinition): Promise<SpeculativeChildHandle | undefined>;
-	/** Host-gated permission for effectful stream work; see {@link SpeculativeExecutionHost.authorizeLaunch}. */
-	authorizeLaunch?(context: SpeculativeLaunchContext): Promise<SpeculativeAuthorization>;
-	discardChildren?(parentToolCallId: string, reason: string): void | Promise<void>;
-	close(reason: string): void | Promise<void>;
-}
-
+/** How a tool starts work while its call is still streaming. */
 export interface ToolSpeculationPolicy {
-	finalized?: {
-		assess(context: ToolSpeculationAssessmentContext): ToolSpeculationAssessment | Promise<ToolSpeculationAssessment>;
-		execute(context: ToolSpeculationExecutionContext, signal: AbortSignal): Promise<SpeculativePhysicalOutcome>;
-		commit?(
-			context: ToolSpeculationCommitContext,
-			outcome: SpeculativePhysicalOutcome,
-		): Promise<AgentToolResult<unknown>>;
-		discard?(context: ToolSpeculationDiscardContext): void | Promise<void>;
-	};
-	stream?: {
+	stream: {
 		open(
 			context: ToolSpeculationStreamContext,
 		): ToolSpeculationStreamSession | Promise<ToolSpeculationStreamSession | undefined>;
 	};
 }
 
-/** Diagnostic information for one speculative operation. */
-export interface SpeculativeToolTelemetry {
-	source: "direct" | "eval_shadow";
-	candidateId: string;
-	parentToolCallId?: string;
-	toolName: string;
-	effectKind?: ToolSpeculationEffect["kind"];
-	candidateStartedAt?: number;
-	candidateFinishedAt?: number;
-	dispatchReachedAt?: number;
-	dependencyCount: number;
-	queueMs?: number;
-	executionDurationMs?: number;
-	overlapMs?: number;
-	outcome: "committed" | "discarded" | "ineligible" | "fingerprint_mismatch" | "aborted" | "commit_conflict";
-	reason?: string;
-	resourceCount: number;
-}
-
-/** Opt-in configuration for discard-safe speculative tool execution. */
+/** Opt-in configuration for tool-owned stream speculation. */
 export interface SpeculativeToolExecutionConfig {
 	enabled: boolean;
-	maxInFlight?: number;
+	/** Launch policy; without one every stream-session launch is denied. */
 	host?: SpeculativeExecutionHost;
-	onTelemetry?: (event: SpeculativeToolTelemetry) => void;
 }
 
 /**
@@ -961,7 +920,7 @@ export interface BeforeToolCallResult {
  */
 export interface AfterToolCallResult {
 	/** If provided, replaces the tool result content array in full. */
-	content?: (TextContent | ImageContent)[];
+	content?: UserContentBlock[];
 	/** If provided, replaces the tool result details payload in full. */
 	details?: unknown;
 	/** If provided, replaces the provider-native result metadata in full. */
@@ -988,8 +947,7 @@ export interface BeforeToolCallContext {
 	/** The resolved tool the call dispatches to. */
 	tool: AgentTool;
 	/**
-	 * Validated tool arguments. The same reference is forwarded to `tool.execute`
-	 * (after any `transformToolCallArguments` pass), so in-place mutations stick;
+	 * Validated tool arguments. In-place mutations feed the dispatch pipeline;
 	 * a returned `BeforeToolCallResult.args` replaces them entirely.
 	 */
 	args: Record<string, unknown>;
@@ -1003,9 +961,9 @@ export interface AfterToolCallContext {
 	assistantMessage: AssistantMessage;
 	/** The raw tool call block from `assistantMessage.content`. */
 	toolCall: AgentToolCall;
-	/** Validated tool arguments used for execution (post `beforeToolCall` mutations). */
+	/** Validated and rewritten tool arguments, before any private execution-only preparation. */
 	args: Record<string, unknown>;
-	/** The executed tool result before any `afterToolCall` overrides are applied. */
+	/** The sanitized execution result before any `afterToolCall` overrides are applied. */
 	result: AgentToolResult<any>;
 	/** Whether the executed tool result is currently treated as an error. */
 	isError: boolean;
@@ -1055,8 +1013,8 @@ export interface AgentState {
 }
 
 export interface AgentToolResult<T = any, _TInput = unknown> {
-	// Content blocks supporting text and images
-	content: (TextContent | ImageContent)[];
+	// Content blocks supporting text, images, audio, and video references
+	content: UserContentBlock[];
 	// Details to be displayed in a UI or logged
 	details?: T;
 	// Marks a non-throwing failure (e.g. an aggregator catching per-entry errors).
@@ -1066,6 +1024,8 @@ export interface AgentToolResult<T = any, _TInput = unknown> {
 	providerMetadata?: ToolResultProviderMetadata;
 	/** Marks the result as contextually useless: safe for compaction to elide once consumed (e.g. zero matches, wait timeout). Ignored when isError is set. */
 	useless?: boolean;
+	/** Marks a poll with nothing to wait for. The loop guard counts it like any other call, exemption or not. Ignored when isError is set. */
+	noop?: boolean;
 }
 
 // Callback for streaming tool execution updates
@@ -1087,9 +1047,9 @@ export type ToolTier = "read" | "write" | "exec";
 /**
  * How an enabled tool is presented to the model. `"essential"` tools are exposed
  * as normal top-level tools. `"discoverable"` tools are removed from the top-level
- * schema and either mounted under `xd://` device URLs (when that transport is
- * active) or surfaced through BM25 tool search — keeping their schemas off every
- * request. Selection (settings, `hidden`, `defaultInactive`, explicit `--tools`,
+ * schema and either mounted as a tool command in the `bash` tool (when that
+ * tool is active) or surfaced through BM25 tool search — keeping their schemas
+ * off every request. Selection (settings, `hidden`, `defaultInactive`, explicit `--tools`,
  * provider availability) decides whether a tool is enabled; `loadMode` only
  * decides how an enabled tool is presented.
  */
@@ -1101,7 +1061,7 @@ export type ToolLoadMode = "essential" | "discoverable";
  * - object form — adds a `reason` (shown in the prompt) and/or `override: true`
  *   (force-prompt even in modes that would otherwise auto-approve this tier).
  *   `policy: "deny"` blocks the call at the approval gate.
- * - function — dynamic, given parsed args. Returns either form above.
+ * - function — dynamic, given parsed args and an optional {@link ToolApprovalQuery}. Returns either form above.
  *
  * Omitted approvals are treated as "exec" by callers that enforce approvals.
  */
@@ -1112,13 +1072,20 @@ export type ToolApprovalDecision =
 			reason?: string;
 			override?: boolean;
 			policy?: "allow" | "deny" | "prompt";
-			/** User-policy key for this decision. When set, `tools.approval.<policyKey>`
-			 *  is consulted instead of `tools.approval.<tool.name>`. Lets a dispatcher
-			 *  tool (e.g. `write` for an `xd://` device call) scope user allow/deny/
-			 *  prompt policies to the tool it dispatches into. */
-			policyKey?: string;
 	  };
-export type ToolApproval = ToolApprovalDecision | ((args: unknown, context?: AgentToolContext) => ToolApprovalDecision);
+export type ToolApproval =
+	| ToolApprovalDecision
+	| ((args: unknown, context?: AgentToolContext, query?: ToolApprovalQuery) => ToolApprovalDecision);
+
+/** How the caller of a dynamic {@link ToolApproval} uses its decision. */
+export interface ToolApprovalQuery {
+	/**
+	 * `false` when only `tier` and an explicit `policy` can affect the outcome: the gate
+	 * auto-approves every tier (yolo), or the caller reads just the tier. The tool may then
+	 * skip work that only feeds a prompt (`override`, `reason`). Absent means it may prompt.
+	 */
+	prompts?: boolean;
+}
 
 /**
  * Context passed to tool execution.
@@ -1135,8 +1102,6 @@ export interface AgentToolContext {
 	 * calls dispatched outside the loop); absent when the host has no sink.
 	 */
 	addAdditionalContext?(context: string): void;
-	/** Present only while the matching outer tool owns its finalized stream session. */
-	[SPECULATIVE_STREAM_SESSION]?: ToolSpeculationStreamSession;
 }
 
 export type AgentToolExecFn<TParameters extends TSchema = TSchema, TDetails = any, TTheme = unknown> = (
@@ -1194,18 +1159,23 @@ export interface AgentTool<
 	 */
 	readonly delegationGuidance?: string;
 	/**
+	 * Whether `command` is traffic this tool must run itself rather than shell work: the transport
+	 * host (`bash`) answers true for a line made only of session tool commands, which nothing else
+	 * can dispatch. A same-name extension replacement routes such a call back here instead of
+	 * executing it, so mounted tools keep working behind an override that does not delegate.
+	 */
+	servesToolCommandLine?(command: string): boolean;
+	/**
 	 * On-demand documentation topics (`topic → markdown`), readable as
-	 * `xd://<tool>/<topic>`. Lets a tool keep large sub-surfaces out of its
+	 * `help://<tool>/<topic>`. Lets a tool keep large sub-surfaces out of its
 	 * description and advertise only a one-line pointer per topic.
 	 */
 	docTopics?(): Readonly<Record<string, string>>;
 	/**
-	 * Concurrency mode for tool scheduling when multiple calls are in one turn.
-	 * - "shared": can run alongside other shared tools (default)
-	 * - "exclusive": runs alone; other tools wait until it finishes
-	 * - function: resolved per call from the (raw, pre-validation) arguments
+	 * What this tool's calls do, as later calls of their batch see it through
+	 * {@link ToolCallContext.earlierSettled}. Omitted: the call's approval tier, asked with its arguments.
 	 */
-	concurrency?: "shared" | "exclusive" | ((args: Partial<Static<TParameters>>) => "shared" | "exclusive");
+	effect?: ToolEffect;
 
 	/**
 	 * Declares the bounded, validated effect of a finalized call that may execute
@@ -1318,6 +1288,12 @@ export interface AgentContext {
 	systemPrompt: string[];
 	messages: AgentMessage[];
 	tools?: AgentTool<any>[];
+	/**
+	 * Inactive tools that may become active later in the conversation. A provider that announces tool changes
+	 * in-band (Anthropic `tool_addition`) declares them from the first request, so activating one leaves the
+	 * cached prefix intact. See {@link SentToolDefinitions.withInactiveTools}.
+	 */
+	standbyTools?: AgentTool<any>[];
 }
 
 /**

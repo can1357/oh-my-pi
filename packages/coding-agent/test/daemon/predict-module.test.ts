@@ -11,6 +11,7 @@ import { Database } from "bun:sqlite";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { TextPredictor } from "@oh-my-pi/pi-natives";
 import type { ModuleClient, ModuleContext, ModuleUnit } from "../../src/daemon/module";
 import { predictModule } from "../../src/daemon/modules/predict";
 import { GLOBAL_SCOPE, type UnitSnapshot } from "../../src/daemon/protocol";
@@ -18,10 +19,10 @@ import * as foreignHistory from "../../src/predict/foreign-history";
 import {
 	type TextPredictCallMethod,
 	type TextPredictCalls,
-	type TextPredictOpenParams,
 	type TextPredictReply,
 	textPredictKey,
 } from "../../src/predict/protocol";
+import * as smollmWeights from "../../src/predict/smollm-weights";
 
 const CLIENT: ModuleClient = { connectionId: "predict-test", pid: process.pid, build: "test" };
 // The predict module uses no core services.
@@ -34,21 +35,7 @@ const ZQORBIT_PROMPTS = [
 	"can you check the zqorbit value once more",
 	"check the zqorbit value before the release",
 ];
-const BEFORE = "please check the ";
-const PREFIX = "zq";
-
-function paramsFor(agentDir: string): TextPredictOpenParams {
-	return {
-		agentDir,
-		historyDbPath: path.join(agentDir, "history.db"),
-		modelDir: path.join(agentDir, "models", "smollm"),
-		stateDirs: {
-			ngram: path.join(agentDir, "predict", "ngram"),
-			smollm: path.join(agentDir, "predict", "smollm"),
-			apple: path.join(agentDir, "predict", "apple"),
-		},
-	};
-}
+const COMPLETE = { method: "ngram", before: "please check the ", prefix: "zq" } as const;
 
 function appendHistory(agentDir: string, prompts: string[]): void {
 	const db = new Database(path.join(agentDir, "history.db"));
@@ -61,6 +48,27 @@ function appendHistory(agentDir: string, prompts: string[]): void {
 	} finally {
 		db.close();
 	}
+}
+
+function rawCall(unit: ModuleUnit, method: string, params: unknown): Promise<unknown> {
+	return predictModule.call!(CONTEXT, method, params, CLIENT, {
+		snapshot: { id: "predict-unit" } as UnitSnapshot,
+		unit,
+	});
+}
+
+async function call<M extends TextPredictCallMethod>(
+	unit: ModuleUnit,
+	method: M,
+	params: TextPredictCalls[M]["params"],
+): Promise<TextPredictCalls[M]["result"]> {
+	const result = (await rawCall(unit, method, params)) as TextPredictReply<TextPredictCalls[M]["result"]>;
+	if (!result.ok) throw new Error(result.error);
+	return result.value;
+}
+
+async function suggestion(unit: ModuleUnit): Promise<string | undefined> {
+	return (await call(unit, "complete", COMPLETE))?.suffix;
 }
 
 describe("daemon predict module", () => {
@@ -79,110 +87,107 @@ describe("daemon predict module", () => {
 		await fs.rm(root, { recursive: true, force: true });
 	});
 
-	async function agentDir(name: string): Promise<string> {
+	/** An agent dir seeded with `prompts` in its history. */
+	async function agentDir(name: string, prompts: string[]): Promise<string> {
 		const dir = path.join(root, name);
 		await fs.mkdir(dir, { recursive: true });
+		appendHistory(dir, prompts);
 		return dir;
 	}
 
-	async function openUnit(dir: string): Promise<ModuleUnit> {
+	async function openUnit(agentDir: string): Promise<ModuleUnit> {
 		const unit = await predictModule.open(CONTEXT, {
 			unitId: `predict-${open.length}`,
 			scope: GLOBAL_SCOPE,
-			key: textPredictKey(dir),
-			params: paramsFor(dir),
+			key: textPredictKey(agentDir),
+			params: {
+				agentDir,
+				historyDbPath: path.join(agentDir, "history.db"),
+				modelDir: path.join(agentDir, "models", "smollm"),
+				stateDirs: {
+					ngram: path.join(agentDir, "predict", "ngram"),
+					smollm: path.join(agentDir, "predict", "smollm"),
+					apple: path.join(agentDir, "predict", "apple"),
+				},
+			},
 			client: CLIENT,
 		});
 		open.push(unit);
 		return unit;
 	}
 
-	function reply<M extends TextPredictCallMethod>(
-		unit: ModuleUnit,
-		method: M,
-		params: TextPredictCalls[M]["params"],
-	): Promise<TextPredictReply<TextPredictCalls[M]["result"]>> {
-		const snapshot = { id: "predict-unit" } as UnitSnapshot;
-		return predictModule.call!(CONTEXT, method, params, CLIENT, { snapshot, unit }) as Promise<
-			TextPredictReply<TextPredictCalls[M]["result"]>
-		>;
-	}
-
-	async function call<M extends TextPredictCallMethod>(
-		unit: ModuleUnit,
-		method: M,
-		params: TextPredictCalls[M]["params"],
-	): Promise<TextPredictCalls[M]["result"]> {
-		const result = await reply(unit, method, params);
-		if (!result.ok) throw new Error(result.error);
-		return result.value;
-	}
-
-	async function suggestion(unit: ModuleUnit): Promise<string | undefined> {
-		const word = await call(unit, "complete", { method: "ngram", before: BEFORE, prefix: PREFIX });
-		return word?.suffix;
-	}
-
-	it("learns history rows added after open once `sync` runs, within the same unit", async () => {
-		const dir = await agentDir("learn");
-		appendHistory(dir, ["start the build"]);
+	it("`sync` learns history rows added after open, ingesting only rows past the cursor", async () => {
+		const dir = await agentDir("learn", ["start the build"]);
 		const unit = await openUnit(dir);
+		// The first call opens the engine, which ingests the existing rows.
 		expect(await suggestion(unit)).not.toBe("orbit");
+		expect(await call(unit, "sync", {})).toEqual({ ingested: 0 });
 
+		// Re-feeding history would skew counts.
 		appendHistory(dir, ZQORBIT_PROMPTS);
 		expect(await call(unit, "sync", {})).toEqual({ ingested: ZQORBIT_PROMPTS.length });
+		expect(await call(unit, "sync", {})).toEqual({ ingested: 0 });
 		expect(await suggestion(unit)).toBe("orbit");
 	});
 
-	it("`sync` ingests only rows past the cursor (re-feeding history would skew counts)", async () => {
-		const dir = await agentDir("cursor");
-		appendHistory(dir, ZQORBIT_PROMPTS);
-		const unit = await openUnit(dir);
-		// The first call opens the engine, which ingests the existing rows.
-		await suggestion(unit);
-		expect(await call(unit, "sync", {})).toEqual({ ingested: 0 });
-
-		appendHistory(dir, ["deploy the service", "rotate the keys"]);
-		expect(await call(unit, "sync", {})).toEqual({ ingested: 2 });
-		expect(await call(unit, "sync", {})).toEqual({ ingested: 0 });
-	});
-
 	it("keeps two agent dirs isolated: one dir's history never leaks into the other's suggestions", async () => {
-		const taught = await agentDir("taught");
-		const fresh = await agentDir("fresh");
-		appendHistory(taught, ZQORBIT_PROMPTS);
-		appendHistory(fresh, ["start the build"]);
-		const taughtUnit = await openUnit(taught);
-		const freshUnit = await openUnit(fresh);
-
-		expect(await suggestion(taughtUnit)).toBe("orbit");
-		expect(await suggestion(freshUnit)).not.toBe("orbit");
+		const taught = await agentDir("taught", ZQORBIT_PROMPTS);
+		const fresh = await agentDir("fresh", ["start the build"]);
 		expect(textPredictKey(taught)).not.toBe(textPredictKey(fresh));
+		expect(await suggestion(await openUnit(taught))).toBe("orbit");
+		expect(await suggestion(await openUnit(fresh))).not.toBe("orbit");
 	});
 
 	it("returns engine and request failures as `{ ok: false }` instead of rejecting", async () => {
-		const unit = await openUnit(await agentDir("errors"));
-		const snapshot = { id: "predict-unit" } as UnitSnapshot;
-		const raw = (method: string, params: unknown) =>
-			predictModule.call!(CONTEXT, method, params, CLIENT, { snapshot, unit });
-		expect(await raw("complete", { method: "ngram", before: BEFORE })).toEqual({
+		const unit = await openUnit(await agentDir("errors", []));
+		expect(await rawCall(unit, "complete", { method: "ngram", before: COMPLETE.before })).toEqual({
 			ok: false,
 			error: "predict: prefix must be a string",
 		});
-		expect(await raw("rewind", {})).toEqual({ ok: false, error: "predict: unknown call rewind" });
+		expect(await rawCall(unit, "rewind", {})).toEqual({ ok: false, error: "predict: unknown call rewind" });
+	});
+
+	it("keeps serving and learning n-gram completions when a ready SmolLM worker stops, then retries", async () => {
+		const dir = await agentDir("smollm-stops", ZQORBIT_PROMPTS);
+		const unit = await openUnit(dir);
+		// Open the real n-gram engine before simulating a SmolLM worker that
+		// loads successfully but stops on its first prediction.
+		expect(await suggestion(unit)).toBe("orbit");
+		vi.spyOn(smollmWeights, "smolLmWeightsReady").mockResolvedValue(true);
+		const now = Date.now();
+		const clock = vi.spyOn(Date, "now").mockReturnValue(now);
+		let stopsOnComplete = true;
+		vi.spyOn(TextPredictor.prototype, "ready").mockImplementation(async function (this: TextPredictor) {
+			const willStop = stopsOnComplete;
+			stopsOnComplete = false;
+			let stopped = false;
+			const stoppedError = new Error("text prediction engine stopped");
+			this.complete = async () => {
+				if (!willStop) return { suffix: "uibble", confidence: 1 };
+				stopped = true;
+				throw stoppedError;
+			};
+			this.observe = this.persist = async () => {
+				if (stopped) throw stoppedError;
+			};
+		});
+
+		const query: TextPredictCalls["complete"]["params"] = { ...COMPLETE, method: "smollm" };
+		expect((await call(unit, "complete", query))?.suffix).toBe("orbit");
+		appendHistory(dir, ["check the zqorbit calculation twice"]);
+		expect(await call(unit, "sync", {})).toEqual({ ingested: 1 });
+		expect((await call(unit, "complete", query))?.suffix).toBe("orbit");
+
+		clock.mockReturnValue(now + 60_000);
+		expect((await call(unit, "complete", query))?.suffix).toBe("uibble");
 	});
 
 	it.each(["flush", "stop"] as const)(
 		"`%s` persists learned state: a reopened unit completes the same without re-ingesting",
 		async how => {
-			const dir = await agentDir(`persist-${how}`);
-			appendHistory(dir, ZQORBIT_PROMPTS);
+			const dir = await agentDir(`persist-${how}`, ZQORBIT_PROMPTS);
 			const first = await openUnit(dir);
-			const before = await call(first, "complete", {
-				method: "ngram",
-				before: BEFORE,
-				prefix: PREFIX,
-			});
+			const before = await call(first, "complete", COMPLETE);
 			expect(before?.suffix).toBe("orbit");
 			if (how === "flush") await first.flush!();
 			else {
@@ -193,12 +198,7 @@ describe("daemon predict module", () => {
 			await fs.rm(path.join(dir, "history.db"));
 
 			const reopened = await openUnit(dir);
-			const after = await call(reopened, "complete", {
-				method: "ngram",
-				before: BEFORE,
-				prefix: PREFIX,
-			});
-			expect(after).toEqual(before);
+			expect(await call(reopened, "complete", COMPLETE)).toEqual(before);
 			expect(await call(reopened, "sync", {})).toEqual({ ingested: 0 });
 		},
 	);

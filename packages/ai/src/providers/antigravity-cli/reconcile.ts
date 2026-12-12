@@ -1,23 +1,43 @@
 /** Maps omp's per-step transcript onto one stateful agy turn. */
-import { createHash } from "node:crypto";
 import { prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
+import { matchesShakenText } from "@oh-my-pi/pi-utils/shake-text";
+import { PROVIDER_IMAGE_OMISSION_TEXT, parseProviderImageOmission } from "../../images/shared";
 import type {
 	AntigravityCliCheckpoint,
 	DeveloperMessage,
 	ImageContent,
 	Message,
-	TextContent,
 	ToolResultMessage,
+	UserContentBlock,
 	UserMessage,
 } from "../../types";
+import { flattenFallbackMediaBlocks } from "../vision-guard";
+import type { McpContent, McpToolOutput } from "./mcp-bridge";
 import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" };
+import resumeTurnTemplate from "./resume-turn.md" with { type: "text" };
+import toolResultBlockTemplate from "./tool-result-block.md" with { type: "text" };
+import toolResultReferenceTemplate from "./tool-result-reference.md" with { type: "text" };
 import transcriptTemplate from "./transcript.md" with { type: "text" };
 
-/** The exact leading transcript represented by the live conversation. */
-export interface Ledger {
-	count: number;
+type LedgerPart = { type: "text"; text: string } | { type: "thinking" | "image" | "toolCall"; value: string };
+
+// agy 1.5.25 has truncated replay at 152,227 characters. Budget bytes and leave room for framing.
+const REPLAY_TEXT_LIMIT = 150_000;
+
+/** What the live conversation received for one transcript message. */
+export interface LedgerEntry {
 	digest: string;
+	role: Message["role"];
+	parts?: LedgerPart[];
+	/** Agy's native turn identity also survives local elision of the message's content. */
+	turnDigest?: string;
+	/** Tool results may be pruned locally while agy keeps the original. */
+	toolResult?: { id: string; name: string; isError: boolean };
+}
+/** The leading transcript represented by the live conversation, one entry per message. */
+export interface Ledger {
+	entries: LedgerEntry[];
 	pendingToolCallId?: string;
 }
 
@@ -35,14 +55,14 @@ export type TurnPlan =
 	  }
 	| { kind: "fresh"; replay: Message[] };
 
-/** Reuse only an exact visible prefix; otherwise fork a recorded turn end or reseed. */
+/** Reuse only a visible prefix the live conversation holds; otherwise fork a recorded turn end or reseed. */
 export function planTurn(messages: readonly Message[], ledger: Ledger | undefined): TurnPlan {
 	if (
 		ledger &&
-		messages.length > ledger.count &&
-		transcriptDigest(messages.slice(0, ledger.count)) === ledger.digest
+		messages.length > ledger.entries.length &&
+		ledger.entries.every((entry, index) => holds(entry, messages[index]!))
 	) {
-		const tail = messages.slice(ledger.count);
+		const tail = messages.slice(ledger.entries.length);
 		const first = tail[0];
 		const toolResult =
 			ledger.pendingToolCallId !== undefined &&
@@ -74,7 +94,7 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 
 /** Fingerprint model-visible ordered content, excluding timestamps, usage and presentation metadata. */
 export function transcriptDigest(messages: readonly Message[]): string {
-	const hash = createHash("sha256");
+	const hash = new Bun.SHA256();
 	for (const message of messages) {
 		hash.update(stableStringifyJson(messageContent(message)));
 		hash.update("\n");
@@ -82,7 +102,55 @@ export function transcriptDigest(messages: readonly Message[]): string {
 	return hash.digest("hex");
 }
 
-/** Replay earlier turns as labelled text and image blocks, then send trailing input directly. */
+/** Record `messages` as the transcript the live conversation now holds. */
+export function ledgerEntries(messages: readonly Message[]): LedgerEntry[] {
+	return messages.map(message => ({
+		digest: transcriptDigest([message]),
+		role: message.role,
+		parts:
+			message.role !== "toolResult" || message.content.some(part => part.type === "image")
+				? ledgerParts(message)
+				: undefined,
+		turnDigest:
+			message.role === "assistant" && message.providerPayload?.type === "antigravityCli"
+				? message.providerPayload.digest
+				: undefined,
+		toolResult:
+			message.role === "toolResult"
+				? { id: message.toolCallId, name: message.toolName, isError: message.isError }
+				: undefined,
+	}));
+}
+
+/** Local elisions keep the live conversation intact only when agy still holds the retained content. */
+function holds(entry: LedgerEntry, message: Message): boolean {
+	if (entry.role !== message.role) return false;
+	if (message.role === "toolResult") {
+		const result = entry.toolResult;
+		if (!result || message.toolCallId !== result.id) return false;
+		if (message.prunedAt !== undefined) return true;
+		if (message.toolName !== result.name || message.isError !== result.isError) return false;
+	}
+	if (entry.digest === transcriptDigest([message])) return true;
+	if (!entry.parts) return false;
+	const parts = ledgerParts(message);
+	const allowTextElision = message.role !== "toolResult";
+	if (matchesParts(parts, entry.parts, { allowTextElision }) === 0) return true;
+	if (!entry.parts.some(part => part.type === "image")) return false;
+
+	const prior = imageOmissions(entry.parts);
+	const current = imageOmissions(parts);
+	const dropped = matchesParts(current.parts, prior.parts, { allowTextElision, allowImageOmission: true });
+	if (dropped === undefined || dropped === 0) return false;
+	if (current.omitted === "all") return !current.parts.some(part => part.type === "image");
+	return typeof prior.omitted === "number" && current.omitted === prior.omitted + dropped;
+}
+
+/**
+ * Replay earlier turns as labelled history, then send trailing input directly. A replay without
+ * trailing input was rebuilt mid-turn (e.g. by compaction), so it asks agy to resume that turn.
+ * Reject oversized replay instead of letting agy silently truncate its tail.
+ */
 export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 	let split = replay.length;
 	while (split > 0 && isInputMessage(replay[split - 1]!)) split--;
@@ -120,9 +188,19 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 			blocks.push({ type: "text", text: `</${tag}>` });
 		}
 		blocks.push({ type: "text", text: "</conversation-checkpoint>" });
+		if (split === replay.length) blocks.push({ type: "text", text: prompt.render(resumeTurnTemplate, {}) });
 	}
 	for (const message of replay.slice(split)) {
 		if (isInputMessage(message)) blocks.push(...inputBlocks(message));
+	}
+	let bytes = 0;
+	for (const block of blocks) {
+		if (block.type === "text") bytes += Buffer.byteLength(block.text, "utf8") + 2;
+	}
+	if (bytes > REPLAY_TEXT_LIMIT) {
+		throw new Error(
+			`Antigravity CLI conversation replay is ${bytes} bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
+		);
 	}
 	return blocks;
 }
@@ -143,6 +221,52 @@ export function lateToolResultPrompt(result: ToolResultMessage): ContentBlock[] 
 	];
 }
 
+/**
+ * Largest UTF-8 text payload a tool result sends inline in its MCP reply. agy offloads MCP results
+ * over 10,240 bytes to a file; the margin covers its per-part framing.
+ */
+const MCP_INLINE_TEXT_BYTES = 8 * 1024;
+
+/** How one tool result reaches agy: the MCP reply plus ACP prompt blocks sent ahead of it. */
+export interface ToolResultDelivery {
+	mcp: McpToolOutput;
+	prompt: ContentBlock[];
+}
+
+/**
+ * Split a tool result between its MCP reply and ACP prompt blocks. agy offloads MCP images and
+ * oversized MCP text to files the tool-less bridge agent cannot open, so that content travels
+ * as a `<tool_result>` prompt block and the MCP reply points at it.
+ */
+export function toolResultDelivery(result: ToolResultMessage): ToolResultDelivery {
+	const texts: McpContent[] = [];
+	const images: ImageContent[] = [];
+	let textBytes = 0;
+	for (const part of flattenFallbackMediaBlocks(result.content)) {
+		if (part.type === "image") {
+			images.push(part);
+		} else {
+			texts.push({ type: "text", text: part.text });
+			textBytes += Buffer.byteLength(part.text, "utf8");
+		}
+	}
+	const whole = textBytes > MCP_INLINE_TEXT_BYTES;
+	if (!whole && images.length === 0) return { mcp: { content: texts, isError: result.isError }, prompt: [] };
+	const attrs = { toolCallId: result.toolCallId, toolName: result.toolName, isError: result.isError };
+	const reference: McpContent = {
+		type: "text",
+		text: prompt.render(toolResultReferenceTemplate, { ...attrs, whole }),
+	};
+	return {
+		mcp: { content: whole ? [reference] : [...texts, reference], isError: result.isError },
+		prompt: [
+			{ type: "text", text: prompt.render(toolResultBlockTemplate, attrs) },
+			...contentBlocks(whole ? result.content : images),
+			{ type: "text", text: "</tool_result>" },
+		],
+	};
+}
+
 /** ACP input preserves text/image ordering and the complete image bytes. */
 export function inputBlocks(message: InputMessage): ContentBlock[] {
 	return contentBlocks(message.content);
@@ -153,9 +277,9 @@ export function isInputMessage(message: Message): message is InputMessage {
 	return message.role === "user" || message.role === "developer";
 }
 
-function contentBlocks(content: string | readonly (TextContent | ImageContent)[]): ContentBlock[] {
+function contentBlocks(content: string | readonly UserContentBlock[]): ContentBlock[] {
 	if (typeof content === "string") return [{ type: "text", text: content }];
-	return content.map(part =>
+	return flattenFallbackMediaBlocks(content).map(part =>
 		part.type === "text"
 			? { type: "text", text: part.text }
 			: { type: "image", data: part.data, mimeType: part.mimeType },
@@ -190,4 +314,88 @@ function messageContent(message: Message): unknown {
 				content,
 			}
 		: { role: message.role, content };
+}
+
+function ledgerParts(message: Message): LedgerPart[] {
+	if (typeof message.content === "string") return [{ type: "text", text: message.content }];
+	const parts: LedgerPart[] = [];
+	for (const part of message.content) {
+		switch (part.type) {
+			case "text":
+				parts.push({ type: "text", text: part.text });
+				break;
+			case "thinking":
+				parts.push({ type: "thinking", value: part.thinking });
+				break;
+			case "image":
+				parts.push({
+					type: "image",
+					value: new Bun.SHA256().update(part.mimeType).update("\n").update(part.data).digest("hex"),
+				});
+				break;
+			case "toolCall":
+				parts.push({
+					type: "toolCall",
+					value: stableStringifyJson({ id: part.id, name: part.name, arguments: part.arguments }),
+				});
+				break;
+		}
+	}
+	return parts;
+}
+
+function imageOmissions(parts: LedgerPart[]): { parts: LedgerPart[]; omitted: number | "all" } {
+	let start = 0;
+	let end = parts.length;
+	const last = parts[end - 1];
+	if (
+		last?.type === "text" &&
+		last.text === PROVIDER_IMAGE_OMISSION_TEXT &&
+		!parts.some(part => part.type === "image")
+	) {
+		return { parts: parts.slice(0, -1), omitted: "all" };
+	}
+	let omitted = 0;
+	while (end > start) {
+		const tail = parts[end - 1]!;
+		const count = tail.type === "text" ? parseProviderImageOmission(tail.text) : undefined;
+		if (count === undefined) break;
+		omitted += count;
+		end--;
+	}
+	while (start < end) {
+		const head = parts[start]!;
+		const count = head.type === "text" ? parseProviderImageOmission(head.text) : undefined;
+		if (count === undefined) break;
+		omitted += count;
+		start++;
+	}
+	return { parts: start === 0 && end === parts.length ? parts : parts.slice(start, end), omitted };
+}
+
+/** Match retained parts in order; an image may disappear only when accompanied by a clamp marker. */
+function matchesParts(
+	candidate: readonly LedgerPart[],
+	original: readonly LedgerPart[],
+	{ allowTextElision, allowImageOmission }: { allowTextElision: boolean; allowImageOmission?: boolean },
+): number | undefined {
+	const dropThinking = !candidate.some(part => part.type === "thinking");
+	let cursor = 0;
+	let dropped = 0;
+	for (const prior of original) {
+		const current = candidate[cursor];
+		if (prior.type === "text") {
+			if (current?.type !== "text") return undefined;
+			if (current.text !== prior.text && (!allowTextElision || !matchesShakenText(prior.text, current.text))) {
+				return undefined;
+			}
+		} else if (current?.type !== prior.type || current.value !== prior.value) {
+			if (prior.type === "thinking" && dropThinking) continue;
+			if (prior.type !== "image" || !allowImageOmission) return undefined;
+			dropped++;
+			continue;
+		}
+		cursor++;
+	}
+	return cursor === candidate.length ? dropped : undefined;
 }

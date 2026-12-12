@@ -47,6 +47,8 @@ export interface ManagedChild {
 	/** False once more than 1 MiB is unwritten. */
 	write(data: string | Uint8Array): boolean;
 	drained(): Promise<void>;
+	/** Close the child's stdin: end-of-input, the graceful stop signal of stdio protocols. Idempotent; later writes are dropped. */
+	closeInput(): void;
 	/** Call each at most once; output produced earlier is buffered. */
 	onStdout(sink: (chunk: Uint8Array) => void): void;
 	onStderr(sink: (chunk: Uint8Array) => void): void;
@@ -150,6 +152,8 @@ export interface DaemonModule {
 	): Promise<ModuleUnit | undefined>;
 	/** A client connection closed. */
 	disconnected?(client: ModuleClient): void;
+	/** A planned re-exec would discard non-transferable live state. Unexpected daemon exits remain possible. */
+	blocksUpgrade?(): boolean;
 	/** Daemon is stopping or being replaced. */
 	dispose?(): Promise<void>;
 }

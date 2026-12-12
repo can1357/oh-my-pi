@@ -1,9 +1,8 @@
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { acquireBrowser, type BrowserHandle, releaseBrowser } from "@oh-my-pi/pi-coding-agent/tools/browser/registry";
 import { acquireTab, releaseTab, runInTab } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { chromiumAvailable } from "./chromium-probe";
+import { toolSession } from "../helpers/ucodingagen7";
 const CHROMIUM_AVAILABLE = await chromiumAvailable();
 
 const PAGES: Record<string, string> = {
@@ -39,12 +38,7 @@ async function runOnPage(code: string): Promise<unknown> {
 	const browser = await acquireHeadless();
 	if (!("browser" in browser)) throw new Error("Expected a Puppeteer browser");
 	const name = `read-after-navigation-${process.pid}`;
-	const session = {
-		cwd: process.cwd(),
-		hasUI: false,
-		settings: Settings.isolated(),
-		getSessionFile: () => null,
-	} as unknown as ToolSession;
+	const session = toolSession(process.cwd());
 	try {
 		await acquireTab(name, browser, { url: `${origin}/form`, timeoutMs: 30_000 });
 		const result = await runInTab(name, { code, timeoutMs: 30_000, session });

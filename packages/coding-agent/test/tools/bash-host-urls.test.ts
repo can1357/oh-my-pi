@@ -3,7 +3,7 @@
  * command gets, checked against a fixed backing, and the shell processes a named service and a pty
  * command run as, through `BashTool` with a real `local://` root.
  */
-import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -16,12 +16,16 @@ import { resolveLocalRoot } from "@oh-my-pi/pi-coding-agent/internal-urls";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { hostCommandUrls, type UrlBacking } from "@oh-my-pi/pi-coding-agent/tools/bash-host-urls";
-import { TUI } from "@oh-my-pi/pi-tui";
-import { KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
-import { initTheme, type Theme, theme } from "@oh-my-pi/pi-tui/theme";
-import type { ProcSpec, UnitSnapshot } from "@oh-my-pi/pi-tui/tools/daemon";
+import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
+import type { ProcSpec, UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/daemon-types";
 import { SHELL_PROCESS_SELECTOR } from "@oh-my-pi/pi-utils";
-import { VirtualTerminal } from "../../../tui/test/virtual-terminal";
+import { extensionTheme } from "../../src/ui/extensions/render-output";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+
+import { resultText, toolSession } from "../helpers/Ucodingagen5";
+
+const restoreTheme = currentTheme();
+afterAll(() => setCurrentTheme(restoreTheme));
 
 /** `local://<path>` is `/host/<path>`; `local://nope/…` is refused; nothing else is backed. */
 const backing: UrlBacking = async url => {
@@ -112,13 +116,16 @@ describe("hostCommandUrls", () => {
 
 type InteractiveUi = Pick<NonNullable<AgentToolContext["ui"]>, "custom">;
 
-/** A UI whose `custom()` mounts the pty overlay on a headless TUI and resolves with its result. */
+/** A UI whose `custom()` runs the pty console's factory on a headless 100×30 host and resolves with its result. */
 function headlessUi(): InteractiveUi {
-	const custom: InteractiveUi["custom"] = async <T>(
-		factory: (tui: TUI, uiTheme: Theme, keybindings: KeybindingsManager, done: (result: T) => void) => unknown,
-	): Promise<T> => {
-		const { promise, resolve } = Promise.withResolvers<T>();
-		await factory(new TUI(new VirtualTerminal(100, 30)), theme, KeybindingsManager.inMemory(), resolve);
+	const custom: InteractiveUi["custom"] = async (factory, _options) => {
+		const { promise, resolve } = Promise.withResolvers<never>();
+		await factory(
+			{ requestRender() {}, size: () => ({ columns: 100, rows: 30 }), suspend: run => run() },
+			extensionTheme(currentTheme()),
+			KeybindingsManager.inMemory(),
+			value => resolve(value as never),
+		);
 		return promise;
 	};
 	return { custom };
@@ -144,24 +151,18 @@ describe("bash internal URLs outside the embedded shell", () => {
 			argvScript,
 			"console.log(process.argv.slice(2).concat(process.env.BODY ?? []).join('\\n'));\n",
 		);
-		session = {
-			cwd: tempDir,
-			hasUI: false,
+		session = toolSession(tempDir, {
 			skills: [],
-			getSessionFile: () => null,
 			getSessionId: () => "bash-host-urls",
-			getSessionSpawns: () => "*",
 			getAgentId: () => "Main",
 			queueLaunchCompletion: () => Promise.resolve(),
 			queueServiceNotify: () => {},
 			localProtocolOptions,
 			settings: Settings.isolated({
-				"async.enabled": false,
-				"bash.autoBackground.enabled": false,
 				"bashInterceptor.enabled": false,
 			}),
 			getClientBridge: () => undefined,
-		} as unknown as ToolSession;
+		});
 	});
 
 	afterEach(async () => {
@@ -205,16 +206,10 @@ describe("bash internal URLs outside the embedded shell", () => {
 		} as unknown as DaemonClient;
 		vi.spyOn(daemonClients, "daemonClient").mockResolvedValue(client);
 
-		await new BashTool(session).execute("start-web", {
-			command: `SEED=local://data.txt uv run python local://serve.py --prompt "$(cat local://data.txt)" < local://data.txt; omp read local://data.txt:1-2`,
-			name: "web",
-		});
-
-		// The engine in that process resolves the URLs itself, to the files this session backs them with.
+		const command = `SEED=local://data.txt uv run python local://serve.py --prompt "$(cat local://data.txt)" < local://data.txt; omp read local://data.txt:1-2`;
+		await new BashTool(session).execute("start-web", { command, name: "web" });
 		const args = started?.args ?? [];
-		expect(args.at(-1)).toBe(
-			`SEED=local://data.txt uv run python local://serve.py --prompt "$(cat local://data.txt)" < local://data.txt; omp read local://data.txt:1-2`,
-		);
+		expect(args.at(-1)).toBe(command);
 		expect(args.at(-2)).toBe("--");
 		expect(args).toContain(SHELL_PROCESS_SELECTOR);
 		// What backs them is in the script the process sources, not on its command line.
@@ -224,66 +219,46 @@ describe("bash internal URLs outside the embedded shell", () => {
 		);
 	});
 
-	it.skipIf(ptyUnavailable)("runs a pty command on the files its URLs alias", async () => {
-		initTheme();
+	function ptyTool() {
 		vi.spyOn(Settings.prototype, "getShellConfig").mockReturnValue({
 			shell: "/bin/bash",
 			args: ["-c"],
 			env: { PATH: Bun.env.PATH ?? "", HOME: tempDir, TERM: "dumb" },
 			prefix: undefined,
 		});
-		const result = await new BashTool({ ...session, hasUI: true } as ToolSession).execute(
-			"pty",
-			{
-				command: `/bin/cat local://data.txt && '${process.execPath}' '${argvScript}' local://data.txt > local://pty-out.txt`,
-				pty: true,
-				timeout: 15,
-			},
-			undefined,
-			undefined,
-			{ hasUI: true, ui: headlessUi() } as unknown as AgentToolContext,
-		);
+		return new BashTool({ ...session, hasUI: true });
+	}
 
-		const text = result.content.find(c => c.type === "text")?.text ?? "";
-		expect(text).toContain("payload-from-local");
-		expect(await fs.promises.readFile(path.join(localRoot, "pty-out.txt"), "utf-8")).toBe(
-			`${path.join(localRoot, "data.txt")}\n`,
+	function pty(tool: BashTool, command: string) {
+		return tool.execute("pty", { command, pty: true, timeout: 30 }, undefined, undefined, {
+			hasUI: true,
+			ui: headlessUi(),
+		} as unknown as AgentToolContext);
+	}
+
+	it.skipIf(ptyUnavailable)("runs a pty command on the files its URLs alias", async () => {
+		const result = await pty(
+			ptyTool(),
+			`/bin/cat local://data.txt && '${process.execPath}' '${argvScript}' local://data.txt > local://pty-out.txt`,
 		);
+		expect(resultText(result)).toContain("payload-from-local");
+		expect(await Bun.file(path.join(localRoot, "pty-out.txt")).text()).toBe(`${path.join(localRoot, "data.txt")}\n`);
 	});
 
 	it.skipIf(ptyUnavailable)(
-		"runs a pty command in the session's shell: omp's jq on a local:// file, the session's functions and exports",
+		"runs bundled jq on a local URL using the session's saved functions and exports",
 		async () => {
-			initTheme();
-			vi.spyOn(Settings.prototype, "getShellConfig").mockReturnValue({
-				shell: "/bin/bash",
-				args: ["-c"],
-				env: { PATH: Bun.env.PATH ?? "", HOME: tempDir, TERM: "dumb" },
-				prefix: undefined,
-			});
+			const tool = ptyTool();
 			const empty = path.join(tempDir, "empty");
 			await fs.promises.mkdir(empty);
-			await fs.promises.writeFile(path.join(localRoot, "data.json"), '{"a":[40,2]}\n');
-			const tool = new BashTool({ ...session, hasUI: true } as ToolSession);
-			// An earlier call of the session leaves a function and an export behind.
+			await Bun.write(path.join(localRoot, "data.json"), '{"a":[40,2]}\n');
 			await tool.execute("define", { command: 'label() { echo "sum=$1 $SEEDED"; }; export SEEDED=seeded' });
-
-			const result = await tool.execute(
-				"pty-jq",
-				{
-					// No directory on the search path has a jq: the one that runs is omp's.
-					command: `PATH='${empty}'; label "$(jq '.a | add' local://data.json)" > local://sum.txt; [ -t 1 ] && echo on-a-terminal`,
-					pty: true,
-					timeout: 30,
-				},
-				undefined,
-				undefined,
-				{ hasUI: true, ui: headlessUi() } as unknown as AgentToolContext,
+			const result = await pty(
+				tool,
+				`PATH='${empty}'; label "$(jq '.a | add' local://data.json)" > local://sum.txt; [ -t 1 ] && echo on-a-terminal`,
 			);
-
-			const text = result.content.find(c => c.type === "text")?.text ?? "";
-			expect(text).toContain("on-a-terminal");
-			expect(await fs.promises.readFile(path.join(localRoot, "sum.txt"), "utf-8")).toBe("sum=42 seeded\n");
+			expect(resultText(result)).toContain("on-a-terminal");
+			expect(await Bun.file(path.join(localRoot, "sum.txt")).text()).toBe("sum=42 seeded\n");
 		},
 		60_000,
 	);

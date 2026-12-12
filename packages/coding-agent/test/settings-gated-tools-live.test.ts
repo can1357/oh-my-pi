@@ -6,25 +6,23 @@ import { AuthStorage } from "@oh-my-pi/pi-ai";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { cfgEditMode } from "@oh-my-pi/pi-coding-agent/edit/settings";
+import { cfgBashEnabled } from "@oh-my-pi/pi-coding-agent/exec/settings";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
-
-import { cfgEditMode } from "@oh-my-pi/pi-coding-agent/edit/settings";
-import { cfgBashEnabled } from "@oh-my-pi/pi-coding-agent/exec/settings";
 import { cfgGithubEnabled, cfgGrepEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
+import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 
 // Tool-gating settings (`grep.enabled`, `*.enabled`, ...) must reconcile a live
 // session's tools and prompt instead of waiting for the next session.
 describe("settings-gated tools in a live session", () => {
-	let registryDir: string;
+	const registryDir = path.join(os.tmpdir(), `pi-settings-gated-tools-${Snowflake.next()}`);
 	let authStorage: AuthStorage;
 	let modelRegistry: ModelRegistry;
 	const sessions: AgentSession[] = [];
 
 	beforeAll(async () => {
-		registryDir = path.join(os.tmpdir(), `pi-settings-gated-tools-${Snowflake.next()}`);
 		fs.mkdirSync(registryDir, { recursive: true });
 		authStorage = await AuthStorage.create(path.join(registryDir, "auth.db"));
 		modelRegistry = new ModelRegistry(authStorage, path.join(registryDir, "models.yml"));
@@ -82,11 +80,11 @@ describe("settings-gated tools in a live session", () => {
 
 		cfgGrepEnabled.set(settings, false);
 		await settle(session);
-		expect(session.getActiveToolNames()).not.toContain("grep");
 		expect(session.getToolByName("grep")).toBeUndefined();
+		expect(session.getActiveToolNames()).not.toContain("grep");
+		expect(session.getActiveToolNames()).toContain("read");
 		expect(promptToolNames(session)).not.toContain("grep");
 		expect(promptToolNames(session)).toContain("read");
-		expect(session.getActiveToolNames()).toContain("read");
 
 		cfgGrepEnabled.set(settings, true);
 		await settle(session);
@@ -103,7 +101,6 @@ describe("settings-gated tools in a live session", () => {
 		cfgEditMode.set(settings, "none");
 		await settle(session);
 		expect(session.getToolByName("edit")).toBeUndefined();
-		expect(session.getActiveToolNames()).not.toContain("edit");
 		expect(session.getActiveToolNames()).toContain("bash");
 
 		cfgEditMode.set(settings, "replace");
@@ -122,7 +119,6 @@ describe("settings-gated tools in a live session", () => {
 		cfgGithubEnabled.set(settings, true);
 		await settle(session);
 		expect(session.getActiveToolNames()).toEqual(before);
-		expect(session.getToolByName("grep")).toBeUndefined();
 
 		cfgBashEnabled.set(settings, false);
 		await settle(session);

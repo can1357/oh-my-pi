@@ -31,12 +31,12 @@ The package exports five entrypoints:
 | Import                           | Runtime               | Types                   | Load behavior                                                                           |
 | -------------------------------- | --------------------- | ----------------------- | --------------------------------------------------------------------------------------- |
 | `@oh-my-pi/pi-natives`           | `native/index.js`     | `native/index.d.ts`     | Loads the addon immediately, then binds every generated class/function and enum object. |
-| `@oh-my-pi/pi-natives/desktop`   | `native/desktop.js`   | `native/desktop.d.ts`   | Exposes `createDesktopSession(options)` and defers addon loading until it is called.    |
+| `@oh-my-pi/pi-natives/desktop`   | `native/desktop.js`   | `native/desktop.d.ts`   | Exposes `createDesktopSession(options)`, `desktopEscapeStops(key)`, `forgetDesktopEscapeStops(key)`, `closeDesktopEventTaps()`, and `desktopWindowRoster()`; addon loading is deferred until invocation. |
 | `@oh-my-pi/pi-natives/clipboard` | `native/clipboard.js` | `native/clipboard.d.ts` | Exposes lazy `copyToClipboard` and `readImageFromClipboard` wrappers.                   |
 
 The other lazy entrypoints are `@oh-my-pi/pi-natives/path` (`native/path.js` / `path.d.ts`) and `@oh-my-pi/pi-natives/vcs` (`native/vcs.js` / `vcs.d.ts`). The path wrapper loads only for Windows path operations and returns its input unchanged elsewhere. The VCS wrapper memoizes bindings on its first native-backed operation; its error predicates and watch helper can be imported without loading the addon.
 
-There is no `packages/natives/src` wrapper layer. Most root exports bind N-API values directly; `DesktopSession` passes through `desktop-adapter.js`, which adapts older capture/execute/close addons and leaves current classes unchanged. The lazy subpaths defer loading until native functionality is needed.
+There is no `packages/natives/src` wrapper layer. Most root exports bind N-API values directly; `DesktopSession` passes through `desktop-adapter.js`, which returns current classes unchanged and otherwise substitutes an `UnsupportedDesktopSession` class that throws on construction. Outdated-addon errors are therefore deferred until `new DesktopSession()`, without legacy ABI emulation, so non-desktop root imports remain usable. The lazy subpaths defer loading until native functionality is needed.
 
 Current root capabilities include:
 
@@ -57,13 +57,9 @@ Current root capabilities include:
 - `win32-x64`
 - `win32-arm64`
 
-x64 builds have `modern` (x86-64-v3/AVX2) and `baseline` (x86-64-v2) variants. `PI_NATIVE_VARIANT=modern|baseline` overrides automatic detection. Automatic detection reads `/proc/cpuinfo` on Linux, calls `sysctl` on macOS, or uses `IsProcessorFeaturePresent(40)` through Bun FFI on Windows, falling back to PowerShell when FFI is unavailable. Its result is inherited by subsequent workers and child processes through the private `__PI_NATIVE_VARIANT_CACHE` environment entry. Non-x64 builds use an unsuffixed filename.
+Every platform ships one addon named `pi_natives.<platform>-<arch>.node`. x64 addons are built for the x86-64-v2 floor; hot paths pick AVX2 and newer extensions at runtime through CPU-feature detection inside the Rust code.
 
-Filename fallback is:
-
-- modern x64: `-modern.node`, then `-baseline.node`, then unsuffixed `.node`;
-- baseline x64: `-baseline.node`, then unsuffixed `.node`;
-- non-x64: unsuffixed `.node` only.
+The loader probes only `pi_natives.<platform>-<arch>.node`.
 
 The published core package contains loader JS, declarations, and metadata but no `.node` files. Release publishing generates `@oh-my-pi/pi-natives-<platform>-<arch>` optional-dependency leaf packages and injects them at the same version into the core manifest. `LEAF_TARGETS` in `gen-npm-packages.ts` is the authoritative publish target list.
 
@@ -73,9 +69,9 @@ For a normal installed package, the platform leaf is probed before the core pack
 
 Compiled mode is detected by a populated embedded manifest, `PI_COMPILED`, or a Bun embedded marker in `import.meta.url`. It probes the versioned cache and legacy user-data directory before package/executable locations. `getNativesDir()` first honors `PI_NATIVES_DIR` (trimmed, `~`-expanded, and normalized; empty or relative values are ignored), then uses `$XDG_DATA_HOME/omp/natives` only when `$XDG_DATA_HOME/omp` already exists; otherwise it is `~/.omp/natives`.
 
-A populated manifest references one `<addon>.node.zst` zstd frame per embedded variant. Extraction accepts only basename manifest filenames, decompresses missing or wrong-sized files atomically into `<getNativesDir()>/<version>`, and validates their sizes. On Windows `node_modules` installs, the loader instead stages a leaf/core addon in that versioned directory so a running process does not lock the copy Bun must replace during an update.
+A populated manifest references one `<addon>.node.zst` zstd frame plus the addon's content hash. Extraction accepts only a basename filename, decompresses a missing or wrong-sized file atomically into `<getNativesDir()>/<version>/embedded-<hash>/`, validates its size, and later prunes other builds' `embedded-<hash>` directories. On Windows `node_modules` installs, the loader instead stages a leaf/core addon in that versioned directory so a running process does not lock the copy Bun must replace during an update.
 
-After an addon loads successfully, the loader best-effort removes cache directories named with an older `major.minor.patch` release whose modification time is at least ten minutes old. Preparation refreshes that timestamp to protect concurrent extraction/staging. Current, future, prerelease, non-version, and recently active directories remain.
+After an addon loads successfully, the loader best-effort removes cache directories named with an older `major.minor.patch` release whose modification time is at least ten minutes old and that no running process of the same user still uses. Preparation refreshes that timestamp to protect concurrent extraction/staging. Current, future, prerelease, non-version, recently active, and in-use directories remain.
 
 ## Load validation and runtime initialization
 
@@ -89,7 +85,7 @@ Set `PI_DEBUG_STARTUP` to emit synchronous `[startup]` markers to stderr around 
 
 `crates/natives/src/lib.rs` registers the current modules:
 
-- platform/runtime: `appearance`, `clipboard`, `crash_handler`, `desktop`, `devicecheck`, `file_lock`, `oauth_callback`, `power`, `prof`, `ps`, `pty`, `shell`, `spelling`, `tty_writer`, `vcs`;
+- platform/runtime: `appearance`, `clipboard`, `crash_handler`, `desktop`, `devicecheck`, `file_lock`, `oauth_callback`, `power`, `prof`, `ps`, `pty`, `shell`, `spelling`, `vcs`;
 - media/live/model: `applefm`, `audio`, `live`, `predict`, `sixel`, `snapcompact`, `svg`;
 - code/data: `ast`, `block`, `diff`, `edit`, `fd`, `glob`, `grep`, `highlight`, `html`, `keys`, `mermaid`, `pdf`, `summary`, `text`, `tokens`, `utok`, `vectors`, `workspace`;
 - isolation/task support: `iso`, `task`, plus N-API boundary/conversion helpers (`js`, crate-private `utils`, test-only `testing`);
@@ -99,7 +95,7 @@ Rust `#[napi]` functions, classes, objects, and enums generate the declaration s
 
 ## Ownership boundaries
 
-- **Package/scripts** own binary selection, CPU variants, optional leaf resolution, embedded extraction, Windows staging, desktop ABI adaptation, declarations, and explicit ESM exports.
+- **Package/scripts** own binary selection, optional leaf resolution, embedded extraction, Windows staging, desktop ABI validation, declarations, and explicit ESM exports.
 - **`omp-natives` and supporting crates** own algorithms, native resources, platform behavior, cancellation, and N-API conversion.
 - **Consumers** own higher-level tool policy, rendering, artifacts, and user-facing fallbacks not encoded in a primitive.
 
@@ -108,7 +104,7 @@ For the supporting-crate map, see [`native-crates.md`](./native-crates.md). For 
 ## Runtime flow
 
 1. A consumer imports the eager root or a lazy subpath.
-2. `loadNative()` computes mode, platform, variant, filenames, and ordered candidates.
+2. `loadNative()` computes mode, platform, the single addon filename, and ordered candidates.
 3. Embedded extraction or Windows staging may prepend a cache candidate.
 4. Candidates are required in order and install/compiled loads are release-stamp-validated.
 5. The optional post-load runtime hook runs, then stale cache versions are cleaned up best-effort.

@@ -219,29 +219,20 @@ afterEach(async () => {
 	}
 });
 
+/** Chromium's open targets and this process's claimed ones. */
+async function leftovers(chromium: FakeChromium, scope: SharedTargetScope) {
+	return { open: [...chromium.open], owned: await ownedTargets(scope) };
+}
+
 describe("web search browser page cleanup in the shared Chromium", () => {
-	it("closes a target whose create replies after the search was aborted", async () => {
-		const scope = trackedScope();
-		const gate = Promise.withResolvers<void>();
-		const chromium = fakeChromium(scope, { createTargetGate: gate.promise });
-		const controller = new AbortController();
-
-		const searching = search(controller.signal);
-		await chromium.pageCreated;
-		controller.abort(new Error("soft deadline"));
-		await expect(searching).rejects.toMatchObject({ name: "AbortError" });
-		gate.resolve();
-		await cleanupFinished(chromium);
-
-		expect([...chromium.open]).toEqual([]);
-		expect(await ownedTargets(scope)).toEqual([]);
-	});
-
-	it("closes a target whose create replies after the protocol timeout", async () => {
-		const scope = trackedScope();
-		const gate = Promise.withResolvers<void>();
+	it.each([
+		{ name: "after the search was aborted", createTargetDelayMs: undefined },
 		// A 75 s Chromium stall, beyond the 60 s protocol timeout.
-		const chromium = fakeChromium(scope, { createTargetGate: gate.promise, createTargetDelayMs: 75_000 });
+		{ name: "after the protocol timeout", createTargetDelayMs: 75_000 },
+	])("closes a target whose create replies $name", async ({ createTargetDelayMs }) => {
+		const scope = trackedScope();
+		const gate = Promise.withResolvers<void>();
+		const chromium = fakeChromium(scope, { createTargetGate: gate.promise, createTargetDelayMs });
 		const controller = new AbortController();
 
 		const searching = search(controller.signal);
@@ -250,20 +241,15 @@ describe("web search browser page cleanup in the shared Chromium", () => {
 		await expect(searching).rejects.toMatchObject({ name: "AbortError" });
 		gate.resolve();
 		await cleanupFinished(chromium);
-
-		expect([...chromium.open]).toEqual([]);
-		expect(await ownedTargets(scope)).toEqual([]);
+		expect(await leftovers(chromium, scope)).toEqual({ open: [], owned: [] });
 	});
 
 	it("closes a created target whose page never resolves", async () => {
 		const scope = trackedScope();
 		const chromium = fakeChromium(scope, { pageFails: true });
-
 		await expect(search()).rejects.toThrow("Target closed");
 		await cleanupFinished(chromium);
-
-		expect([...chromium.open]).toEqual([]);
-		expect(await ownedTargets(scope)).toEqual([]);
+		expect(await leftovers(chromium, scope)).toEqual({ open: [], owned: [] });
 	});
 
 	it("returns without waiting on page.close() and keeps the page claimed only while open", async () => {
@@ -284,32 +270,29 @@ describe("web search browser page cleanup in the shared Chromium", () => {
 		expect(loaded).toEqual({ html: RESULT_HTML, status: 200, url: FINAL_URL });
 		// Claimed while open, so the orphan reaper finds it if this process dies mid-search.
 		expect(ownedDuringSearch).toEqual([FIRST_TARGET]);
-		expect([...chromium.open]).toEqual([]);
 		expect(chromium.handle.browser.connected).toBe(false);
-		expect(await ownedTargets(scope)).toEqual([]);
+		expect(await leftovers(chromium, scope)).toEqual({ open: [], owned: [] });
 	});
 
 	it("keeps an unconfirmed page claimed until a later search's retry closes it", async () => {
 		const scope = trackedScope();
 		const chromium = fakeChromium(scope, { linger: true });
+		const searchAgain = async () => {
+			chromium.reconnect();
+			await search();
+			await cleanupFinished(chromium);
+		};
 
 		await search();
 		await cleanupFinished(chromium);
 		// Still open in Chromium, so it must stay claimed for the orphan reaper.
-		expect([...chromium.open]).toEqual([FIRST_TARGET]);
-		expect(await ownedTargets(scope)).toEqual([FIRST_TARGET]);
+		expect(await leftovers(chromium, scope)).toEqual({ open: [FIRST_TARGET], owned: [FIRST_TARGET] });
 
 		// The owner is alive, so the orphan reaper skips its pages; later
 		// searches retry the closes, and a failed retry keeps them for the next.
-		chromium.reconnect();
-		await search();
-		await cleanupFinished(chromium);
+		await searchAgain();
 		chromium.linger = false;
-		chromium.reconnect();
-		await search();
-		await cleanupFinished(chromium);
-
-		expect([...chromium.open]).toEqual([]);
-		expect(await ownedTargets(scope)).toEqual([]);
+		await searchAgain();
+		expect(await leftovers(chromium, scope)).toEqual({ open: [], owned: [] });
 	});
 });

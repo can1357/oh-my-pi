@@ -1,7 +1,7 @@
 import { pdfToMarkdown } from "@oh-my-pi/pi-natives";
 import { prompt } from "@oh-my-pi/pi-utils";
 import pdfTextIncompleteTemplate from "../../../prompts/tools/pdf-text-incomplete.md" with { type: "text" };
-import type { ConversionResult, Converter, StreamInfo } from "../../types";
+import { type ConversionResult, type Converter, type StreamInfo, streamMatches } from "../../types";
 
 const EXTENSIONS = [".pdf"];
 const MIMETYPES = ["application/pdf", "application/x-pdf"];
@@ -11,13 +11,7 @@ export class PdfConverter implements Converter {
 	name = "pdf";
 
 	accepts(streamInfo: StreamInfo): boolean {
-		if (streamInfo.extension && EXTENSIONS.includes(streamInfo.extension)) {
-			return true;
-		}
-		if (streamInfo.mimetype && MIMETYPES.some(m => streamInfo.mimetype?.startsWith(m))) {
-			return true;
-		}
-		return false;
+		return streamMatches(streamInfo, EXTENSIONS, MIMETYPES);
 	}
 
 	async convert(input: Buffer, _streamInfo: StreamInfo): Promise<ConversionResult> {

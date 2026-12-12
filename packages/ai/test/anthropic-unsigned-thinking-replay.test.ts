@@ -1,283 +1,133 @@
-import { describe, expect, it } from "bun:test";
+// #2005: compatible endpoints must replay unsigned thinking, while the first-party API requires signatures.
+import { expect, it } from "bun:test";
 import { renderDemotedThinking } from "@oh-my-pi/pi-ai/dialect";
-import { convertAnthropicMessages, streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
-import type {
-	AssistantMessage,
-	Message,
-	Model,
-	ModelSpec,
-	ToolResultMessage,
-	UserMessage,
-} from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { type AnthropicOptions, convertAnthropicMessages, streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
+import type { AssistantMessage, Message, Model, ModelSpec, ToolCall } from "@oh-my-pi/pi-ai/types";
+import { assistantMessage, toolResult } from "./helpers/tai8";
+import { testModel, userMessage } from "./helpers/uai7";
 
-/**
- * Regression: Anthropic-compatible reasoning endpoints often emit `thinking`
- * blocks without a first-party Anthropic signature, but still expect those
- * blocks back as native `type: "thinking"` on continuation. Demoting unsigned
- * thinking to text strips the reasoning chain and can destabilize follow-up
- * tool-call argument serialization (the upstream cause behind #2005's `todo`
- * renderer crash).
- *
- * Official Anthropic remains conservative: unsigned thinking is demoted to text
- * there because the first-party API enforces signature-based integrity.
- */
-function makeModel(overrides: Partial<ModelSpec<"anthropic-messages">> = {}): Model<"anthropic-messages"> {
-	return buildModel({
-		api: "anthropic-messages",
-		provider: "custom-anthropic",
-		id: "reasoning-model",
-		name: "Reasoning Anthropic-Compatible Model",
-		baseUrl: "https://llm.example.com/anthropic",
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		maxTokens: 8_192,
-		contextWindow: 200_000,
-		reasoning: true,
-		...overrides,
-	} as ModelSpec<"anthropic-messages">);
+const api = "anthropic-messages";
+const provider = "custom-anthropic";
+const id = "reasoning-model";
+const model = (overrides: Partial<ModelSpec<typeof api>> = {}) =>
+	testModel({ api, provider, id, baseUrl: "https://llm.example.com/anthropic", reasoning: true, ...overrides });
+const user = userMessage("continue");
+const scratch = "read the file, then edit";
+const thought = { type: "thinking", thinking: scratch, thinkingSignature: "" } as const;
+
+function assistant(content: AssistantMessage["content"], overrides?: Partial<AssistantMessage>) {
+	return assistantMessage(content, { api, provider, model: id, ...overrides });
 }
 
-function makeUser(text = "continue"): UserMessage {
-	return { role: "user", content: text, timestamp: 0 };
+function replay(target: Model<typeof api>, ...messages: Message[]) {
+	const thread = convertAnthropicMessages([user, ...messages], target, false);
+	const content = thread.find(message => message.role === "assistant")?.content;
+	if (!Array.isArray(content)) throw new Error("Expected Anthropic assistant blocks");
+	return { thread, content };
 }
 
-function makeAssistantThinking(thinking: string, tail: AssistantMessage["content"][number][] = []): AssistantMessage {
-	return {
-		role: "assistant",
-		content: [{ type: "thinking", thinking, thinkingSignature: "" }, ...tail],
-		api: "anthropic-messages",
-		provider: "custom-anthropic",
-		model: "reasoning-model",
-		usage: {
-			input: 0,
-			output: 0,
-			cacheRead: 0,
-			cacheWrite: 0,
-			totalTokens: 0,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+it.each<[string, Partial<ModelSpec<typeof api>>, boolean]>([
+	["an unknown reasoning endpoint", {}, true],
+	[
+		"a user-configured MiMo endpoint",
+		{ provider: "user-custom", id: "mimo-v2.5-pro", baseUrl: "https://token-plan-sgp.xiaomimimo.com/anthropic" },
+		true,
+	],
+	[
+		"a legacy non-signing endpoint without reasoning metadata",
+		{ provider: "custom", baseUrl: "https://api.deepseek.com/v1", reasoning: false },
+		true,
+	],
+	["official Anthropic", { provider: "anthropic", baseUrl: "https://api.anthropic.com" }, false],
+	["Anthropic with the base URL omitted", { provider: "anthropic", baseUrl: "" }, false],
+	["an unknown non-reasoning endpoint", { reasoning: false, baseUrl: "https://plain.example.com/anthropic" }, false],
+])("encodes unsigned thinking for %s", (_name, overrides, native) => {
+	const target = model(overrides);
+	const text = { type: "text", text: "Sure." } as const;
+	const { content } = replay(target, assistant([thought, text]));
+	expect(content).toEqual([
+		native
+			? { type: "thinking", thinking: scratch, signature: "" }
+			: { type: "text", text: renderDemotedThinking(target.id, scratch) },
+		text,
+	]);
+});
+
+function start(options: AnthropicOptions) {
+	return streamAnthropic(
+		model(),
+		{ systemPrompt: [], messages: [user] },
+		{ apiKey: "sk-ant-test", ...options },
+	).result();
+}
+
+it("requests context_management on compatible API-key thinking requests", async () => {
+	let captured: unknown;
+	await start({
+		thinkingEnabled: true,
+		signal: AbortSignal.abort(),
+		onPayload: payload => {
+			captured = payload;
 		},
-		stopReason: "toolUse",
-		timestamp: 0,
-	};
-}
-
-interface WireThinkingBlock {
-	type: "thinking";
-	thinking: string;
-	signature: string;
-}
-interface WireTextBlock {
-	type: "text";
-	text: string;
-}
-interface WireToolUseBlock {
-	type: "tool_use";
-	id: string;
-	name: string;
-	input: Record<string, unknown>;
-}
-type WireBlock = WireThinkingBlock | WireTextBlock | WireToolUseBlock | { type: string; [key: string]: unknown };
-
-function assistantWireBlocks(messages: Message[], model: Model<"anthropic-messages">): WireBlock[] {
-	const params = convertAnthropicMessages(messages, model, false);
-	const assistant = params.find(p => p.role === "assistant");
-	return (assistant?.content as WireBlock[] | undefined) ?? [];
-}
-
-describe("Anthropic-compatible unsigned thinking replay (#2005)", () => {
-	it("preserves unsigned thinking for non-official reasoning endpoints", () => {
-		const blocks = assistantWireBlocks(
-			[
-				makeUser("solve x"),
-				makeAssistantThinking("plan: read the file, then edit", [{ type: "text", text: "Sure." }]),
-			],
-			makeModel(),
-		);
-		expect(blocks[0]).toEqual({
-			type: "thinking",
-			thinking: "plan: read the file, then edit",
-			signature: "",
-		});
-		expect(blocks[1]).toEqual({ type: "text", text: "Sure." });
 	});
-
-	it("sends context_management for API-key Anthropic-compatible thinking requests", async () => {
-		const { promise, resolve } = Promise.withResolvers<unknown>();
-		streamAnthropic(
-			makeModel(),
-			{ systemPrompt: [], messages: [makeUser("continue")] },
-			{
-				apiKey: "sk-ant-api-test",
-				signal: AbortSignal.abort(),
-				thinkingEnabled: true,
-				onPayload: payload => resolve(payload),
-			},
-		);
-
-		const payload = (await promise) as {
-			thinking?: { type?: string };
-			context_management?: { edits?: Array<{ type?: string; keep?: string }> };
-		};
-		expect(payload.thinking?.type).toBe("enabled");
-		expect(payload.context_management).toEqual({
-			edits: [{ type: "clear_thinking_20251015", keep: "all" }],
-		});
+	expect(captured).toMatchObject({
+		thinking: { type: "enabled" },
+		context_management: { edits: [{ type: "clear_thinking_20251015", keep: "all" }] },
 	});
+});
 
-	it("sanitizes lone surrogates in tool arguments regardless of origin API", () => {
-		const loneSurrogate = "broken \ud83d end";
-		const makeToolCallAssistant = (api: AssistantMessage["api"]): AssistantMessage => ({
-			role: "assistant",
-			content: [
-				{
-					type: "toolCall",
-					id: "call_1",
-					name: "write",
-					arguments: { text: loneSurrogate, nested: { parts: [loneSurrogate] } },
-				},
-			],
-			api,
-			provider: api === "anthropic-messages" ? "custom-anthropic" : "openai",
-			model: "reasoning-model",
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "toolUse",
-			timestamp: 0,
-		});
+const writeCall = (args: ToolCall["arguments"]): ToolCall => ({
+	type: "toolCall",
+	id: "call_1",
+	name: "write",
+	arguments: args,
+});
 
-		// Cross-API replay: Anthropic's strict UTF-8 validation rejects lone
-		// surrogates, so string leaves are deep-sanitized.
-		const crossBlocks = assistantWireBlocks([makeUser(), makeToolCallAssistant("openai-responses")], makeModel());
-		const crossToolUse = crossBlocks.find(block => block.type === "tool_use") as WireToolUseBlock;
-		expect(crossToolUse.input.text).toBe("broken \ufffd end");
-		expect((crossToolUse.input.nested as { parts: string[] }).parts[0]).toBe("broken \ufffd end");
-
-		// Same-API replay sanitizes too: the model itself can emit lone-surrogate
-		// escapes in its own tool-argument JSON (streamed out fine, 400 on replay).
-		const sameBlocks = assistantWireBlocks([makeUser(), makeToolCallAssistant("anthropic-messages")], makeModel());
-		const sameToolUse = sameBlocks.find(block => block.type === "tool_use") as WireToolUseBlock;
-		expect(sameToolUse.input.text).toBe("broken \ufffd end");
-		expect((sameToolUse.input.nested as { parts: string[] }).parts[0]).toBe("broken \ufffd end");
+it.each(["openai-responses", api] as const)("sanitizes lone surrogates in %s tool arguments on replay", origin => {
+	const broken = "broken \ud83d end";
+	const turn = assistant([writeCall({ text: broken, nested: { parts: [broken] } })], {
+		api: origin,
+		provider: origin === api ? provider : "openai",
 	});
+	const { content } = replay(model(), turn);
+	const call = content.find(block => block.type === "tool_use");
+	expect(call).toMatchObject({ input: { text: "broken \ufffd end", nested: { parts: ["broken \ufffd end"] } } });
+});
 
-	it("sanitizes payload replacements before SDK JSON serialization", async () => {
-		const splitSurrogate = `render \`"icon.ghost": "\\ud83d${String.fromCharCode(0xdc7b)}"\``;
-		const { promise: bodyPromise, resolve } = Promise.withResolvers<string>();
-		const controller = new AbortController();
-		const fakeFetch = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+it("sanitizes caller payload replacements before SDK JSON serialization", async () => {
+	const text = `render \`"icon.ghost": "\\ud83d${String.fromCharCode(0xdc7b)}"\``;
+	let captured: string | undefined;
+	const controller = new AbortController();
+	await start({
+		signal: controller.signal,
+		fetch: async (_input, init) => {
 			const raw = init?.body;
-			resolve(typeof raw === "string" ? raw : new TextDecoder().decode(raw as Uint8Array));
+			captured = typeof raw === "string" ? raw : new TextDecoder().decode(raw as Uint8Array);
 			controller.abort();
 			return new Response('event: message_stop\ndata: {"type":"message_stop"}\n\n', {
-				status: 200,
 				headers: { "content-type": "text/event-stream" },
 			});
-		};
-
-		streamAnthropic(
-			makeModel(),
-			{ systemPrompt: [], messages: [makeUser("continue")] },
-			{
-				apiKey: "sk-ant-test",
-				signal: controller.signal,
-				fetch: fakeFetch,
-				onPayload: payload => {
-					const request = payload as { messages?: Array<{ role: string; content: unknown }> };
-					if (!Array.isArray(request.messages)) throw new Error("Anthropic payload missing messages");
-					request.messages.push({
-						role: "assistant",
-						content: [
-							{
-								type: "tool_use",
-								id: "toolu_surrogate",
-								name: "write",
-								input: { text: splitSurrogate },
-							},
-						],
-					});
-					return request;
-				},
-			},
-		);
-
-		const body = await bodyPromise;
-		expect(body).not.toContain("\\udc7b");
-		expect(body).toContain("\ufffd");
+		},
+		onPayload: payload => {
+			const request = payload as { messages: Array<{ role: string; content: unknown }> };
+			request.messages.push({
+				role: "assistant",
+				content: [{ type: "tool_use", id: "toolu_surrogate", name: "write", input: { text } }],
+			});
+			return request;
+		},
 	});
+	expect(captured).not.toContain("\\udc7b");
+	expect(captured).toContain("\ufffd");
+});
 
-	it("covers the Xiaomi MiMo Anthropic-compatible reporter configuration without provider allowlists", () => {
-		const model = makeModel({
-			provider: "user-custom",
-			id: "mimo-v2.5-pro",
-			name: "MiMo V2.5 Pro (Singapore)",
-			baseUrl: "https://token-plan-sgp.xiaomimimo.com/anthropic",
-			maxTokens: 131_072,
-			contextWindow: 1_048_576,
-		});
-		const blocks = assistantWireBlocks([makeUser(), makeAssistantThinking("hidden reasoning")], model);
-		expect(blocks[0]).toEqual({ type: "thinking", thinking: "hidden reasoning", signature: "" });
-	});
-
-	it("preserves legacy known non-signing endpoints even if model.reasoning is false", () => {
-		const model = makeModel({ provider: "custom", baseUrl: "https://api.deepseek.com/v1", reasoning: false });
-		const blocks = assistantWireBlocks([makeUser(), makeAssistantThinking("deepseek reasoning")], model);
-		expect(blocks[0]?.type).toBe("thinking");
-	});
-
-	it("still degrades unsigned thinking to text for official Anthropic", () => {
-		const model = makeModel({ provider: "anthropic", baseUrl: "https://api.anthropic.com" });
-		const blocks = assistantWireBlocks([makeUser(), makeAssistantThinking("internal scratch")], model);
-		expect(blocks[0]?.type).toBe("text");
-		expect((blocks[0] as WireTextBlock).text).toBe(renderDemotedThinking(model.id, "internal scratch"));
-	});
-
-	it("treats a missing baseUrl as official Anthropic (resolveAnthropicBaseUrl default)", () => {
-		// `isOfficialAnthropicApiUrl(undefined) === true` because the actual HTTP
-		// dispatch falls back to https://api.anthropic.com. Same-id custom
-		// overrides that only tweak model metadata (no baseUrl override) must
-		// not regress to native-thinking replay against the first-party API.
-		const model = makeModel({ provider: "anthropic", baseUrl: "" });
-		const blocks = assistantWireBlocks([makeUser(), makeAssistantThinking("internal scratch")], model);
-		expect(blocks[0]?.type).toBe("text");
-		expect((blocks[0] as WireTextBlock).text).toBe(renderDemotedThinking(model.id, "internal scratch"));
-	});
-
-	it("still degrades unsigned thinking to text for non-reasoning unknown endpoints", () => {
-		const model = makeModel({ reasoning: false, baseUrl: "https://plain.example.com/anthropic" });
-		const blocks = assistantWireBlocks([makeUser(), makeAssistantThinking("scratch")], model);
-		expect(blocks[0]?.type).toBe("text");
-		expect((blocks[0] as WireTextBlock).text).toBe(renderDemotedThinking(model.id, "scratch"));
-	});
-
-	it("keeps thinking → tool_use pairing intact across continuation conversion", () => {
-		const toolResult: ToolResultMessage = {
-			role: "toolResult",
-			toolCallId: "toolu_reasoning_1",
-			toolName: "read",
-			content: [{ type: "text", text: "file body" }],
-			isError: false,
-			timestamp: 0,
-		};
-		const model = makeModel();
-		const messages: Message[] = [
-			makeUser("read README"),
-			makeAssistantThinking("I need to call the read tool", [
-				{ type: "toolCall", id: "toolu_reasoning_1", name: "read", arguments: { path: "README.md" } },
-			]),
-			toolResult,
-		];
-		const params = convertAnthropicMessages(messages, model, false);
-		expect(params.map(p => p.role)).toEqual(["user", "assistant", "user"]);
-		const assistantBlocks = params[1].content as WireBlock[];
-		expect(assistantBlocks[0]?.type).toBe("thinking");
-		expect(assistantBlocks[1]?.type).toBe("tool_use");
-		expect((assistantBlocks[1] as WireToolUseBlock).id).toBe("toolu_reasoning_1");
-	});
+it("keeps thinking paired with tool use and tool result across continuation conversion", () => {
+	const id = "toolu_reasoning_1";
+	const turn = assistant([thought, { type: "toolCall", id, name: "read", arguments: { path: "README.md" } }]);
+	const { thread, content } = replay(model(), turn, toolResult(id, "file body", { toolName: "read" }));
+	expect(thread.map(p => p.role)).toEqual(["user", "assistant", "user"]);
+	expect(content).toMatchObject([
+		{ type: "thinking", thinking: scratch },
+		{ type: "tool_use", id },
+	]);
 });

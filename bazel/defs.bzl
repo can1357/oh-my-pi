@@ -87,7 +87,7 @@ native_addon = rule(
         ),
         "out": attr.string(
             mandatory = True,
-            doc = "Canonical addon filename, e.g. pi_natives.linux-x64-baseline.node.",
+            doc = "Canonical addon filename, e.g. pi_natives.linux-x64.node.",
         ),
         "_allowlist_function_transition": attr.label(
             default = "@bazel_tools//tools/allowlists/function_transition_allowlist",

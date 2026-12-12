@@ -9,15 +9,17 @@
  */
 
 import * as path from "node:path";
-import type { Context, ImageContent, Model } from "@oh-my-pi/pi-ai";
-import { getBlobsDir, logger } from "@oh-my-pi/pi-utils";
+import { type Context, type ImageContent, type Model, messageImageBlocks } from "@oh-my-pi/pi-ai/types";
+import { errorMessage, getBlobsDir, logger } from "@oh-my-pi/pi-utils";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import type { Settings } from "../config/settings";
 import { daemonClient } from "../daemon/client";
-import { BLOB_APPEND_METHOD, BLOB_CALL_CHUNK_CHARS, BLOB_MODULE_VERSION } from "../daemon/modules/blob";
 import { canonicalProjectDir } from "../daemon/paths";
 import { type DaemonClient, type DaemonTunnel, projectScope } from "../daemon/protocol";
-import { type BlobBackend, isServeKind, LocalBlobBackend } from "./broker";
+import { lineReader } from "../utils/line-reader";
+import type * as LocalBroker from "./broker";
+import type { BlobBackend } from "./broker";
+import { isServeKind } from "./destinations";
 import {
 	contextHasImages,
 	contextHasImageUrls,
@@ -27,7 +29,10 @@ import {
 	supportsRemoteImageUrls,
 } from "./context-images";
 import {
+	BLOB_APPEND_METHOD,
 	BLOB_BROKER_KIND,
+	BLOB_CALL_CHUNK_CHARS,
+	BLOB_MODULE_VERSION,
 	BLOB_RENDER_CHANNEL,
 	type BlobBrokerCalls,
 	type BlobBrokerDoctorRequest,
@@ -46,7 +51,8 @@ import {
 	type EnsureBlobResponse,
 } from "./protocol";
 import { ProviderFileCache } from "./provider-file-types";
-import { type ProviderFileCredentialResolver, ProviderFileManager } from "./provider-files";
+import type { ProviderFileCredentialResolver } from "./provider-file-credential";
+import { ProviderFileManager } from "./provider-files";
 import type { BlobPublication } from "./publication";
 import { BlobBrokerSavingsJournal, type BlobBrokerSavingsRecord, blobBrokerSavingsJournalPath } from "./savings";
 import type { LazyBlobFetcher } from "./store";
@@ -62,7 +68,6 @@ import {
 	cfgImagesUrlsPublicBaseUrl,
 	cfgImagesUrlsSshRemotePort,
 	cfgImagesUrlsSshTarget,
-	cfgImagesUrls,
 	cfgImagesUrlsTtlHours,
 } from "./settings";
 
@@ -133,10 +138,6 @@ async function uploadBlob(
 	return client.call<EnsureBlobResponse>(BLOB_BROKER_KIND, "blob", { key, mimeType, upload }, { unit });
 }
 
-function errorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
-
 /** Open (find-or-start) the project's `blob` unit for `config`, with a lease on this client's connection. */
 async function openBlobUnit(
 	client: DaemonClient,
@@ -167,24 +168,14 @@ class RenderTunnel {
 	constructor(tunnel: DaemonTunnel, producers: Map<string, { mimeType: string; fetcher: LazyBlobFetcher }>) {
 		this.#tunnel = tunnel;
 		this.#producers = producers;
-		let buffered = "";
-		const decoder = new TextDecoder();
 		tunnel.start(
-			chunk => {
-				buffered += decoder.decode(chunk, { stream: true });
-				let newline = buffered.indexOf("\n");
-				while (newline >= 0) {
-					const line = buffered.slice(0, newline).trim();
-					buffered = buffered.slice(newline + 1);
-					newline = buffered.indexOf("\n");
-					if (!line) continue;
-					try {
-						void this.#render(JSON.parse(line) as BlobRenderRequest);
-					} catch {
-						logger.debug("blob render tunnel: malformed request");
-					}
+			lineReader(line => {
+				try {
+					void this.#render(JSON.parse(line) as BlobRenderRequest);
+				} catch {
+					logger.debug("blob render tunnel: malformed request");
 				}
-			},
+			}),
 			() => {
 				this.#closed = true;
 			},
@@ -573,6 +564,8 @@ export class ImageUrlService {
 				continue;
 			}
 			try {
+				// The daemon hosts these servers and uploaders unless the local fallback is needed.
+				const { LocalBlobBackend }: typeof LocalBroker = require("./broker");
 				backends.push(new LocalBlobBackend(config));
 			} catch (error) {
 				logger.warn("blob-broker: backend unavailable; trying next backend", {
@@ -701,16 +694,12 @@ export class ImageUrlService {
 		if (!backend) return context;
 
 		const byHash = new Map<string, ImageContent[]>();
-		for (const message of context.messages) {
-			if (message.role !== "user" && message.role !== "developer" && message.role !== "toolResult") continue;
-			if (!Array.isArray(message.content)) continue;
-			for (const block of message.content) {
-				if (block.type !== "image" || block.url || block.providerFile || block.data.length === 0) continue;
-				const hash = blockContentHash(block);
-				const group = byHash.get(hash);
-				if (group) group.push(block);
-				else byHash.set(hash, [block]);
-			}
+		for (const block of messageImageBlocks(context.messages)) {
+			if (block.url || block.providerFile || block.data.length === 0) continue;
+			const hash = blockContentHash(block);
+			const group = byHash.get(hash);
+			if (group) group.push(block);
+			else byHash.set(hash, [block]);
 		}
 		if (byHash.size === 0) return context;
 
@@ -759,7 +748,7 @@ export class ImageUrlService {
 				if (this.#providerFiles && this.#providerFilePosition === 0) return null;
 				const backend = await this.#ensureBackend();
 				if (!backend?.supportsLazy) return null;
-				const total = snapcompact.frames(text, { shape });
+				const total = await snapcompact.frames(text, { shape });
 				const count = maxFrames === undefined ? total : Math.min(total, maxFrames);
 				if (count <= 0) return null;
 				const textHash = Bun.hash(text).toString(16);
@@ -818,12 +807,8 @@ export class ImageUrlService {
 
 	#imageUrls(context: Context): string[] {
 		const urls: string[] = [];
-		for (const message of context.messages) {
-			if (message.role !== "user" && message.role !== "developer" && message.role !== "toolResult") continue;
-			if (!Array.isArray(message.content)) continue;
-			for (const block of message.content) {
-				if (block.type === "image" && block.url) urls.push(block.url);
-			}
+		for (const block of messageImageBlocks(context.messages)) {
+			if (block.url) urls.push(block.url);
 		}
 		return urls;
 	}
@@ -975,72 +960,7 @@ export function resolveBlobBrokerConfigs(settings: Settings, projectDir: string)
 	return configs;
 }
 
-/**
- * Settings-bound {@link ImageUrlService} holder. Consult {@link current} per
- * request: any `images.urls.*` change stops the old service and builds a new
- * one (or none when disabled). Call {@link dispose} when the session ends.
- */
-export class LiveImageUrlService implements SnapcompactFrameSink {
-	#settings: Settings;
-	#projectDir: () => string;
-	#resolveCredential: ProviderFileCredentialResolver;
-	#current: ImageUrlService | undefined;
-	#generation = 0;
-	#unwatch: () => void;
-
-	constructor(settings: Settings, projectDir: () => string, resolveCredential: ProviderFileCredentialResolver) {
-		this.#settings = settings;
-		this.#projectDir = projectDir;
-		this.#resolveCredential = resolveCredential;
-		this.#current = this.#build();
-		this.#unwatch = cfgImagesUrls.listen(settings, () => this.#rebuild());
-	}
-
-	/** Service for the next request; `undefined` when image URLs are disabled. */
-	get current(): ImageUrlService | undefined {
-		return this.#current;
-	}
-
-	/** Bumped on every rebuild: frames minted by a replaced service no longer resolve. */
-	get generation(): number {
-		return this.#generation;
-	}
-
-	/** Lazy snapcompact frames from the current service; `null` (render eagerly) while disabled. */
-	async framesFor(text: string, shape: snapcompact.Shape, maxFrames?: number): Promise<ImageContent[] | null> {
-		const service = this.#current;
-		return service ? service.frameSink.framesFor(text, shape, maxFrames) : null;
-	}
-
-	/** Decorate `context` through the current service; identity when disabled. */
-	async decorateContext(context: Context, model: Model): Promise<Context> {
-		const service = this.#current;
-		return service ? service.decorateContext(context, model) : context;
-	}
-
-	/** Stop observing settings and shut down the current service. */
-	dispose(): void {
-		this.#unwatch();
-		this.#current?.stop();
-		this.#current = undefined;
-	}
-
-	#build(): ImageUrlService | undefined {
-		const service = createImageUrlServiceFromSettings(this.#settings, this.#projectDir(), this.#resolveCredential);
-		service?.prewarm();
-		return service;
-	}
-
-	#rebuild(): void {
-		const previous = this.#current;
-		this.#generation++;
-		this.#current = this.#build();
-		previous?.stop();
-		logger.debug("blob-broker: image URL service rebuilt from settings", { enabled: this.#current !== undefined });
-	}
-}
-
-/** Resolve the settings group into a service; `undefined` when disabled. */
+/** Build the configured service; `undefined` when disabled or no destination is available. */
 export function createImageUrlServiceFromSettings(
 	settings: Settings,
 	projectDir: string,

@@ -5,6 +5,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { type CustomTool, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
+import { MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createSubagentSettings } from "@oh-my-pi/pi-coding-agent/task/executor";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -23,11 +24,11 @@ const mcpTool: CustomTool = {
 };
 
 describe("/tan prompt-cache tool presentation", () => {
-	for (const xdev of [true, false]) {
-		it(`preserves the parent's request tools with xd:// ${xdev ? "enabled" : "disabled"}`, async () => {
-			using dir = TempDir.createSync("@omp-tan-tools-");
+	for (const toolCommands of [true, false]) {
+		it(`preserves the parent's request tools with tool commands ${toolCommands ? "enabled" : "disabled"}`, async () => {
+			using dir = TempDir.createSync("omp-tan-tools-");
 			const cwd = dir.path();
-			const settings = Settings.isolated({ "tools.xdev": xdev, "marketplace.autoUpdate": "off" });
+			const settings = Settings.isolated({ "tools.commands": toolCommands, "marketplace.autoUpdate": "off" });
 			const auth = createInMemoryAuthStorage();
 			auth.keys.setRuntime("openai", "test-key");
 			const base = {
@@ -58,12 +59,15 @@ describe("/tan prompt-cache tool presentation", () => {
 					hasUI: false,
 					systemPrompt: [...parent.systemPrompt],
 					toolNames: parent.getEnabledToolNames(),
-					mountedToolNames: parent.getMountedXdevToolNames(),
+					mountedToolNames: parent.getMountedToolCommandNames(),
 					advertiseHeadlessAsk: parent.getActiveToolNames().includes("ask"),
 					parentTaskPrefix: "Tan-fixture",
+					// As the real /tan spawn: with an owner, the default `task.pendingJobs` (handoff)
+					// leaves the job scope as loose as the parent's, so `bash` reads the same.
+					parentAgentId: parent.getAgentId() ?? MAIN_AGENT_ID,
 					sessionManager: SessionManager.inMemory(cwd),
 				});
-				await child.setActiveToolPresentation(parent.getEnabledToolNames(), parent.getMountedXdevToolNames());
+				await child.setActiveToolPresentation(parent.getEnabledToolNames(), parent.getMountedToolCommandNames());
 				try {
 					const advertised = (session: typeof parent) =>
 						session.agent.state.tools.map(tool => ({
@@ -71,10 +75,10 @@ describe("/tan prompt-cache tool presentation", () => {
 							description: tool.description,
 							parameters: tool.parameters,
 						}));
-					if (xdev) expect(parent.getMountedXdevToolNames()).toContain(mcpTool.name);
-					else expect(parent.getMountedXdevToolNames()).toEqual([]);
+					if (toolCommands) expect(parent.getMountedToolCommandNames()).toContain(mcpTool.name);
+					else expect(parent.getMountedToolCommandNames()).toEqual([]);
 					expect(parent.getActiveToolNames()).toContain("ask");
-					expect(child.getMountedXdevToolNames()).toEqual(parent.getMountedXdevToolNames());
+					expect(child.getMountedToolCommandNames()).toEqual(parent.getMountedToolCommandNames());
 					expect(child.systemPrompt).toEqual(parent.systemPrompt);
 					expect(advertised(child)).toEqual(advertised(parent));
 					// Run a real turn: the model calls the inherited ask with a schema-valid payload, so the

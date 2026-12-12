@@ -2,7 +2,7 @@
  * `omp find`: run the semantic `find` tool's cascade from the shell. Same
  * search as the tool, printed as a ranked, colored digest (or JSON).
  */
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../tools/tool-errors";
 import { formatBytes, formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { cfgNoJudge, cfgNoSpotlight, cfgOffline } from "../config/auxiliary-model-policy";
@@ -120,18 +120,27 @@ export async function runFindCommand(cmd: FindCommandArgs): Promise<void> {
 	const spotlight = standaloneFindSpotlight(settings);
 	try {
 		const started = performance.now();
-		const raw = await runCascade({
-			root,
-			filesystem,
-			query: cmd.query.trim(),
-			extraKeywords: cmd.keywords,
-			judge,
-			verifyJudge,
-			spotlight,
-			includeHidden: cmd.hidden,
-			threshold: cfgFindHitThreshold.get(settings),
-			onProgress: log,
-		});
+		let raw: CascadeResult;
+		try {
+			raw = await runCascade({
+				root,
+				filesystem,
+				query: cmd.query.trim(),
+				extraKeywords: cmd.keywords,
+				judge,
+				verifyJudge,
+				spotlight,
+				includeHidden: cmd.hidden,
+				threshold: cfgFindHitThreshold.get(settings),
+				onProgress: log,
+			});
+		} catch (error) {
+			// An explicit file that cannot be judged whole is a refusal, not a miss.
+			if (!(error instanceof ToolError)) throw error;
+			console.error(chalk.red(`Error: ${error.message}`));
+			process.exitCode = 1;
+			return;
+		}
 		// Hits print as paths usable from the caller's cwd: relative files or URLs.
 		const result: CascadeResult = {
 			...raw,

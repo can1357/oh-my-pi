@@ -3,33 +3,22 @@ import { afterAll, beforeAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { installSqliteLockShim } from "@oh-my-pi/pi-natives/sqlite-locks";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import {
 	listTables,
 	parseSqlitePathCandidates,
 	parseSqliteSelector,
+	queryRows,
 	renderTable,
 	renderTableList,
 } from "@oh-my-pi/pi-coding-agent/tools/sqlite-reader";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
+import { installSqliteLockShim } from "@oh-my-pi/pi-natives/sqlite-locks";
+import { removeWithRetries } from "@oh-my-pi/pi-utils";
 
-type ToolTextResult = {
-	content: Array<{ type: string; text?: string }>;
-};
-
-type SessionLike = ConstructorParameters<typeof ReadTool>[0];
-
-function getText(result: ToolTextResult): string {
-	return result.content
-		.filter(block => block.type === "text")
-		.map(block => block.text ?? "")
-		.join("\n");
-}
-
-function createSession(cwd: string, overrides: Partial<SessionLike> = {}): SessionLike {
+function createSession(cwd: string, overrides: Partial<ToolSession> = {}): ToolSession {
 	return {
 		cwd,
 		hasUI: false,
@@ -38,99 +27,85 @@ function createSession(cwd: string, overrides: Partial<SessionLike> = {}): Sessi
 		getSessionSpawns: () => "*",
 		settings: Settings.isolated(),
 		...overrides,
-	} as SessionLike;
+	} as ToolSession;
 }
+
+/** Reads `target` through the read tool and returns its text. */
+async function readText(tool: ReadTool, target: string): Promise<string> {
+	const result = await tool.execute("sqlite-read", { path: target });
+	return result.content
+		.filter(block => block.type === "text")
+		.map(block => block.text ?? "")
+		.join("\n");
+}
+
+/** An in-memory database built by `sql`. */
+function memDb(sql: string): Database {
+	const db = new Database(":memory:");
+	db.run(sql);
+	return db;
+}
+
+/** `rows` sequential ids in table `name`, built with a recursive CTE. */
+const seqInsert = (table: string, rows: number, select: string) =>
+	`WITH RECURSIVE seq(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < ${rows}) INSERT INTO ${table} SELECT ${select} FROM seq`;
+
+function withReadonly<T>(dbPath: string, query: (db: Database) => T): T {
+	const db = new Database(dbPath, { readonly: true });
+	try {
+		return query(db);
+	} finally {
+		db.close();
+	}
+}
+
+const pageOpts = (table: string, rows: number, kind: "exact" | "atLeast" = "exact", offset = 0, limit = 20) => ({
+	totalCount: { kind, rows },
+	offset,
+	limit,
+	table,
+	dbPath: `${table}.db`,
+});
 
 /**
- * Builds the fixture database once in memory and serializes it to bytes. Tests
- * stamp these bytes onto disk with a single `writeFile` (one fsync) instead of
- * re-running the table creation and ~13 autocommit inserts (≈14 fsyncs) per
- * test — the original per-test on-disk build dominated the suite's wall time.
+ * Builds the fixture database once in memory and serializes it to bytes. Tests stamp these bytes onto disk with a
+ * single write instead of re-running the table creation and inserts per test.
  */
 function buildFixtureBytes(): Uint8Array {
-	const db = new Database(":memory:");
+	const db = memDb(`
+		CREATE TABLE users (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			name TEXT NOT NULL,
+			email TEXT NOT NULL,
+			status TEXT NOT NULL,
+			created INTEGER NOT NULL
+		);
+		CREATE TABLE slugs (slug TEXT PRIMARY KEY, title TEXT NOT NULL);
+		CREATE TABLE notes (body TEXT NOT NULL);
+		CREATE TABLE composite (
+			team_id INTEGER NOT NULL,
+			user_id INTEGER NOT NULL,
+			value TEXT NOT NULL,
+			PRIMARY KEY (team_id, user_id)
+		);
+		CREATE TABLE wide_rows (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+		INSERT INTO slugs VALUES ('welcome', 'Welcome'), ('about', 'About');
+		INSERT INTO notes VALUES ('First note'), ('Second note'), ('Third; note');
+		INSERT INTO composite VALUES (1, 2, 'pair');
+	`);
 	try {
-		db.run(`
-			CREATE TABLE users (
-				id INTEGER PRIMARY KEY AUTOINCREMENT,
-				name TEXT NOT NULL,
-				email TEXT NOT NULL,
-				status TEXT NOT NULL,
-				created INTEGER NOT NULL
-			);
-			CREATE TABLE slugs (
-				slug TEXT PRIMARY KEY,
-				title TEXT NOT NULL
-			);
-			CREATE TABLE notes (
-				body TEXT NOT NULL
-			);
-			CREATE TABLE composite (
-				team_id INTEGER NOT NULL,
-				user_id INTEGER NOT NULL,
-				value TEXT NOT NULL,
-				PRIMARY KEY (team_id, user_id)
-			);
-			CREATE TABLE wide_rows (
-				id INTEGER PRIMARY KEY,
-				payload TEXT NOT NULL
-			);
-		`);
-
 		const insertUser = db.prepare("INSERT INTO users (name, email, status, created) VALUES (?, ?, ?, ?)");
-		const insertSlug = db.prepare("INSERT INTO slugs (slug, title) VALUES (?, ?)");
-		const insertNote = db.prepare("INSERT INTO notes (body) VALUES (?)");
-		const seed = db.transaction(() => {
-			insertUser.run("Alice", "alice@example.com", "active", 1);
-			insertUser.run("Bob", "bob@example.com", "inactive", 2);
-			insertUser.run("Carol", "carol@example.com", "active", 3);
-			insertUser.run("Dave", "dave@example.com", "inactive", 4);
-			insertUser.run("Eve", "eve@example.com", "active", 5);
-			insertUser.run("Frank", "frank@example.com", "active", 6);
-
-			insertSlug.run("welcome", "Welcome");
-			insertSlug.run("about", "About");
-
-			insertNote.run("First note");
-			insertNote.run("Second note");
-			insertNote.run("Third; note");
-
-			db.prepare("INSERT INTO composite (team_id, user_id, value) VALUES (?, ?, ?)").run(1, 2, "pair");
-			db.prepare("INSERT INTO wide_rows (id, payload) VALUES (?, ?)").run(1, "x".repeat(320));
+		const users = ["Alice", "Bob", "Carol", "Dave", "Eve", "Frank"];
+		users.forEach((name, i) => {
+			insertUser.run(
+				name,
+				`${name.toLowerCase()}@example.com`,
+				i % 2 === 0 || i === 5 ? "active" : "inactive",
+				i + 1,
+			);
 		});
-		seed();
-
+		db.prepare("INSERT INTO wide_rows (id, payload) VALUES (?, ?)").run(1, "x".repeat(320));
 		return db.serialize();
-	} finally {
-		db.close();
-	}
-}
-
-function readUserEmail(dbPath: string, id: number): string | null {
-	const db = new Database(dbPath, { readonly: true });
-	try {
-		const row = db.prepare<{ email: string }, [number]>("SELECT email FROM users WHERE id = ?").get(id);
-		return row?.email ?? null;
-	} finally {
-		db.close();
-	}
-}
-
-function readUserCount(dbPath: string): number {
-	const db = new Database(dbPath, { readonly: true });
-	try {
-		return db.prepare<{ count: number }, []>("SELECT COUNT(*) AS count FROM users").get()?.count ?? 0;
-	} finally {
-		db.close();
-	}
-}
-
-function readUserByEmail(dbPath: string, email: string): { name: string; email: string } | null {
-	const db = new Database(dbPath, { readonly: true });
-	try {
-		return db
-			.prepare<{ name: string; email: string }, [string]>("SELECT name, email FROM users WHERE email = ?")
-			.get(email);
 	} finally {
 		db.close();
 	}
@@ -139,21 +114,21 @@ function readUserByEmail(dbPath: string, email: string): { name: string; email: 
 describe("SQLite tool support", () => {
 	let tmpDir: string;
 	let sqlitePath: string;
-	let sqliteDbPath: string;
-	let invalidDbPath: string;
 	let fixtureBytes: Uint8Array;
 	let readTool: ReadTool;
 	let writeTool: WriteTool;
 	let originalEditVariant: string | undefined;
+	const read = (target: string) => readText(readTool, target);
+	const write = (target: string, content: string) => writeTool.execute("sqlite-write", { path: target, content });
 
-	// The shared fixture is only ever read by most tests; the few tests that
-	// mutate a database stamp their own fresh copy via `stampFreshDb`, so the
-	// shared file stays pristine and can be created exactly once.
+	// Most tests only read the shared fixture; tests that mutate a database stamp their own copy.
 	async function stampFreshDb(name: string): Promise<string> {
 		const dbPath = path.join(tmpDir, name);
-		await fs.writeFile(dbPath, fixtureBytes);
+		await Bun.write(dbPath, fixtureBytes);
 		return dbPath;
 	}
+
+	/** A WAL database whose writer checkpointed and removed its sidecar files. */
 	async function stampCleanWalDb(name: string): Promise<string> {
 		const dbPath = path.join(tmpDir, name);
 		const db = new Database(`${dbPath}.source`);
@@ -171,45 +146,27 @@ describe("SQLite tool support", () => {
 
 	beforeAll(async () => {
 		tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "sqlite-tool-test-"));
-		sqlitePath = path.join(tmpDir, "app.sqlite");
-		sqliteDbPath = path.join(tmpDir, "app.db");
-		invalidDbPath = path.join(tmpDir, "thumbs.db");
 		originalEditVariant = Bun.env.PI_EDIT_VARIANT;
 		Bun.env.PI_EDIT_VARIANT = "replace";
-
 		fixtureBytes = buildFixtureBytes();
-		await fs.writeFile(sqlitePath, fixtureBytes);
-		await fs.writeFile(sqliteDbPath, fixtureBytes);
-		await fs.writeFile(invalidDbPath, "not sqlite\nstill text\n");
-
+		sqlitePath = await stampFreshDb("app.sqlite");
 		const session = createSession(tmpDir);
 		readTool = new ReadTool(session);
 		writeTool = new WriteTool(session);
 	});
 
 	afterAll(async () => {
-		if (originalEditVariant === undefined) {
-			delete Bun.env.PI_EDIT_VARIANT;
-		} else {
-			Bun.env.PI_EDIT_VARIANT = originalEditVariant;
-		}
+		if (originalEditVariant === undefined) delete Bun.env.PI_EDIT_VARIANT;
+		else Bun.env.PI_EDIT_VARIANT = originalEditVariant;
 		await removeWithRetries(tmpDir);
 	});
 
 	it("parses SQLite path candidates at the extension boundary", () => {
 		expect(parseSqlitePathCandidates("data/app.db:users?limit=5")).toEqual([
-			{
-				sqlitePath: "data/app.db",
-				subPath: "users",
-				queryString: "limit=5",
-			},
+			{ sqlitePath: "data/app.db", subPath: "users", queryString: "limit=5" },
 		]);
 		expect(parseSqlitePathCandidates("data/app.sqlite")).toEqual([
-			{
-				sqlitePath: "data/app.sqlite",
-				subPath: "",
-				queryString: "",
-			},
+			{ sqlitePath: "data/app.sqlite", subPath: "", queryString: "" },
 		]);
 	});
 
@@ -231,37 +188,39 @@ describe("SQLite tool support", () => {
 		});
 	});
 
-	it("lists tables for a .sqlite database and excludes sqlite internal tables", async () => {
-		const result = await readTool.execute("sqlite-list", { path: sqlitePath });
-		const text = getText(result);
-
-		expect(text).toContain("users (6 rows)");
-		expect(text).toContain("slugs (2 rows)");
-		expect(text).toContain("notes (3 rows)");
-		expect(text).not.toContain("sqlite_sequence");
+	it("rejects where= clauses that bypass pagination and raw queries with table-only parameters", () => {
+		for (const [query, error] of [
+			["where=1=1 LIMIT 1000000 --&limit=2&offset=0", /comments or statement terminators/i],
+			["where=status='active' LIMIT 1", /LIMIT\/OFFSET\/UNION/i],
+			["where=1=1; DROP TABLE users", /comments or statement terminators/i],
+		] as const) {
+			expect(() => parseSqliteSelector("users", query)).toThrow(error);
+		}
+		expect(() => parseSqliteSelector("users", "q=SELECT+1")).toThrow("drop ':users' from the path");
+		expect(() => parseSqliteSelector("", "q=SELECT+1&where=id=1")).toThrow("put 'where' into the SQL");
 	});
 
-	it("reads a clean WAL database after its writer removes the sidecar files", async () => {
+	it("lists tables by extension or SQLite header, excluding internal tables, and reads other .db files as text", async () => {
+		const listing = await read(sqlitePath);
+		for (const part of ["users (6 rows)", "slugs (2 rows)", "notes (3 rows)"]) expect(listing).toContain(part);
+		expect(listing).not.toContain("sqlite_sequence");
+
+		expect(await read(await stampFreshDb("app.db"))).toContain("users (6 rows)");
+		const vscdb = await stampFreshDb("state.vscdb");
+		expect(await read(vscdb)).toContain("users (6 rows)");
+		expect(await read(`${vscdb}:users`)).toContain("CREATE TABLE");
+		expect(await read(`${vscdb}?q=SELECT count(*) AS n FROM users`)).toContain("6");
+
+		const invalid = path.join(tmpDir, "thumbs.db");
+		await Bun.write(invalid, "not sqlite\nstill text\n");
+		expect(await read(invalid)).toContain("not sqlite");
+	});
+
+	it("reads a clean WAL database after its writer removes the sidecar files, query-only", async () => {
 		const walPath = await stampCleanWalDb("clean-wal.sqlite");
-
-		const result = await readTool.execute("sqlite-clean-wal", { path: walPath });
-
-		expect(getText(result)).toContain("entries (1 rows)");
-	});
-
-	it("keeps the clean-WAL fallback query-only", async () => {
-		const walPath = await stampCleanWalDb("query-only-wal.sqlite");
-
-		await expect(
-			readTool.execute("sqlite-clean-wal-write", {
-				path: `${walPath}?q=INSERT+INTO+entries+(value)+VALUES+('mutated')`,
-			}),
-		).rejects.toThrow();
-		const result = await readTool.execute("sqlite-clean-wal-count", {
-			path: `${walPath}?q=SELECT+COUNT(*)+AS+count+FROM+entries`,
-		});
-
-		expect(getText(result)).toContain("| 1");
+		expect(await read(walPath)).toContain("entries (1 rows)");
+		await expect(read(`${walPath}?q=INSERT+INTO+entries+(value)+VALUES+('mutated')`)).rejects.toThrow();
+		expect(await read(`${walPath}?q=SELECT+COUNT(*)+AS+count+FROM+entries`)).toContain("| 1");
 	});
 
 	// Issue #15586: any in-process close of a live database or its `-shm` released the
@@ -293,15 +252,12 @@ describe("SQLite tool support", () => {
 					);
 				};
 				expect(await ownLocks()).toBe(2);
-
-				expect(getText(await readTool.execute("sqlite-held", { path: dbPath }))).toContain("entries (1 rows)");
+				expect(await read(dbPath)).toContain("entries (1 rows)");
 				// A raw read of the live `-shm` opens and closes it through Bun.
-				await readTool.execute("sqlite-held-shm", { path: `${dbPath}-shm:raw` });
+				await read(`${dbPath}-shm:raw`);
 				expect(await ownLocks()).toBe(2);
 				const shmSize = (await fs.stat(`${dbPath}-shm`)).size;
-				await expect(
-					writeTool.execute("sqlite-held-write", { path: `${dbPath}-shm`, content: "overwritten" }),
-				).rejects.toThrow("held open by a SQLite connection");
+				await expect(write(`${dbPath}-shm`, "overwritten")).rejects.toThrow("held open by a SQLite connection");
 				expect((await fs.stat(`${dbPath}-shm`)).size).toBe(shmSize);
 				expect(await ownLocks()).toBe(2);
 			} finally {
@@ -310,31 +266,8 @@ describe("SQLite tool support", () => {
 		},
 	);
 
-	it("lists tables for a .db database when the magic bytes match SQLite", async () => {
-		const result = await readTool.execute("sqlite-db-list", { path: sqliteDbPath });
-		expect(getText(result)).toContain("users (6 rows)");
-	});
-
-	it("recognizes a SQLite file without a database extension by its header", async () => {
-		const vscdb = await stampFreshDb("state.vscdb");
-		expect(getText(await readTool.execute("sqlite-vscdb-list", { path: vscdb }))).toContain("users (6 rows)");
-		expect(getText(await readTool.execute("sqlite-vscdb-table", { path: `${vscdb}:users` }))).toContain(
-			"CREATE TABLE",
-		);
-		expect(
-			getText(await readTool.execute("sqlite-vscdb-query", { path: `${vscdb}?q=SELECT count(*) AS n FROM users` })),
-		).toContain("6");
-	});
-
-	it("falls through to plain file reading for non-SQLite .db files", async () => {
-		const result = await readTool.execute("sqlite-invalid-db", { path: invalidDbPath });
-		expect(getText(result)).toContain("not sqlite");
-	});
-
 	it("shows table schema and sample rows", async () => {
-		const result = await readTool.execute("sqlite-schema", { path: `${sqlitePath}:users` });
-		const text = getText(result);
-
+		const text = await read(`${sqlitePath}:users`);
 		expect(text).toContain("CREATE TABLE users");
 		expect(text).toContain("Sample rows:");
 		expect(text).toContain("Alice");
@@ -344,80 +277,56 @@ describe("SQLite tool support", () => {
 		"reads generated columns through the table selector %s",
 		async selector => {
 			const dbPath = path.join(tmpDir, `generated-${encodeURIComponent(selector)}.sqlite`);
-			const db = new Database(":memory:");
+			const db = memDb(`
+				CREATE TABLE products (
+					id INTEGER PRIMARY KEY,
+					price INTEGER,
+					quantity INTEGER,
+					total INTEGER GENERATED ALWAYS AS (price * quantity) STORED,
+					label TEXT GENERATED ALWAYS AS ('total-' || total) VIRTUAL
+				);
+				INSERT INTO products (id, price, quantity) VALUES (1, 5, 2), (2, 3, 5);
+			`);
 			try {
-				db.run(`
-					CREATE TABLE products (
-						id INTEGER PRIMARY KEY,
-						price INTEGER,
-						quantity INTEGER,
-						total INTEGER GENERATED ALWAYS AS (price * quantity) STORED,
-						label TEXT GENERATED ALWAYS AS ('total-' || total) VIRTUAL
-					);
-					INSERT INTO products (id, price, quantity) VALUES (1, 5, 2), (2, 3, 5);
-				`);
 				await Bun.write(dbPath, db.serialize());
 			} finally {
 				db.close();
 			}
-
-			const result = await readTool.execute("sqlite-generated", { path: `${dbPath}:products${selector}` });
-			const text = getText(result);
+			const text = await read(`${dbPath}:products${selector}`);
 			expect(text).toMatch(/\|\s+10\s+\|\s+total-10\s+\|/);
 			expect(text).toMatch(/\|\s+15\s+\|\s+total-15\s+\|/);
-			if (selector.includes("order=")) {
-				expect(text.indexOf("total-15")).toBeLessThan(text.indexOf("total-10"));
-			}
+			if (selector.includes("order=")) expect(text.indexOf("total-15")).toBeLessThan(text.indexOf("total-10"));
 		},
 	);
 
-	it("returns a row by integer primary key", async () => {
-		const result = await readTool.execute("sqlite-row-int", { path: `${sqlitePath}:users:2` });
-		const text = getText(result);
-
-		expect(text).toContain("id: 2");
-		expect(text).toContain("name: Bob");
-		expect(text).toContain("email: bob@example.com");
+	it.each([
+		{ kind: "an integer primary key", selector: "users:2", shown: ["id: 2", "name: Bob", "email: bob@example.com"] },
+		{ kind: "a text primary key", selector: "slugs:welcome", shown: ["slug: welcome", "title: Welcome"] },
+		{ kind: "ROWID without a declared primary key", selector: "notes:1", shown: ["body: First note"] },
+	])("returns a row by $kind", async ({ selector, shown }) => {
+		const text = await read(`${sqlitePath}:${selector}`);
+		for (const part of shown) expect(text).toContain(part);
 	});
 
-	it("returns a row by text primary key", async () => {
-		const result = await readTool.execute("sqlite-row-text", { path: `${sqlitePath}:slugs:welcome` });
-		const text = getText(result);
-
-		expect(text).toContain("slug: welcome");
-		expect(text).toContain("title: Welcome");
+	it("rejects composite primary key row lookups and unknown table names instead of interpolating them", async () => {
+		await expect(read(`${sqlitePath}:composite:1`)).rejects.toThrow(/composite primary key/i);
+		await expect(read(`${sqlitePath}:users;DROP TABLE users;`)).rejects.toThrow(/not found/i);
 	});
 
-	it("falls back to ROWID lookups for tables without a declared primary key", async () => {
-		const result = await readTool.execute("sqlite-row-rowid", { path: `${sqlitePath}:notes:1` });
-		expect(getText(result)).toContain("body: First note");
-	});
+	it("supports pagination, where, and order with a continuation hint", async () => {
+		const page = await read(`${sqlitePath}:users?limit=2&offset=1`);
+		expect(page).toContain("Bob");
+		expect(page).toContain("Carol");
+		expect(page).not.toContain("Alice");
+		expect(page).toContain("append :users?limit=2&offset=3 to the database path to continue");
 
-	it("errors on composite primary key row lookups", async () => {
-		await expect(readTool.execute("sqlite-row-composite", { path: `${sqlitePath}:composite:1` })).rejects.toThrow(
-			/composite primary key/i,
-		);
-	});
+		const filtered = await read(`${sqlitePath}:users?where=status='active'&order=created:desc&limit=2`);
+		expect(filtered).toContain("Frank");
+		expect(filtered).toContain("Eve");
+		expect(filtered).not.toContain("Bob");
 
-	it("supports pagination and includes a continuation hint", async () => {
-		const result = await readTool.execute("sqlite-page", { path: `${sqlitePath}:users?limit=2&offset=1` });
-		const text = getText(result);
-
-		expect(text).toContain("Bob");
-		expect(text).toContain("Carol");
-		expect(text).not.toContain("Alice");
-		expect(text).toContain("append :users?limit=2&offset=3 to the database path to continue");
-	});
-
-	it("supports where and order via the path selector", async () => {
-		const result = await readTool.execute("sqlite-sel-query", {
-			path: `${sqlitePath}:users?where=status='active'&order=created:desc&limit=2`,
-		});
-		const text = getText(result);
-
-		expect(text).toContain("Frank");
-		expect(text).toContain("Eve");
-		expect(text).not.toContain("Bob");
+		// Semicolons inside quoted where string literals are allowed.
+		expect(await read(`${sqlitePath}:notes?where=body LIKE '%;%'&limit=5`)).toContain("Third; note");
 	});
 
 	it.each([
@@ -429,76 +338,37 @@ describe("SQLite tool support", () => {
 			["Carol", "Alice"],
 		],
 	] as const)("follows SQLite continuation with %s", async (query, expectedNames) => {
-		const first = await readTool.execute("sqlite-filtered-page", {
-			path: `${sqlitePath}:users?${query}&limit=2`,
-		});
-		const suffix = getText(first).match(/append (:[^\n]+?) to the database path to continue/)?.[1];
+		const suffix = (await read(`${sqlitePath}:users?${query}&limit=2`)).match(
+			/append (:[^\n]+?) to the database path to continue/,
+		)?.[1];
 		expect(suffix).toBeDefined();
-
-		const next = await readTool.execute("sqlite-filtered-next", { path: `${sqlitePath}${suffix}` });
-		const names = getText(next).match(/\b(?:Alice|Bob|Carol|Dave|Eve|Frank)\b/g);
+		const names = (await read(`${sqlitePath}${suffix}`)).match(/\b(?:Alice|Bob|Carol|Dave|Eve|Frank)\b/g);
 		expect(names).toEqual<readonly string[]>(expectedNames);
-	});
-
-	it("rejects where= clauses that try to bypass pagination", () => {
-		expect(() => parseSqliteSelector("users", "where=1=1 LIMIT 1000000 --&limit=2&offset=0")).toThrow(
-			/comments or statement terminators/i,
-		);
-		expect(() => parseSqliteSelector("users", "where=status='active' LIMIT 1")).toThrow(/LIMIT\/OFFSET\/UNION/i);
-		expect(() => parseSqliteSelector("users", "where=1=1; DROP TABLE users")).toThrow(
-			/comments or statement terminators/i,
-		);
-	});
-
-	it("allows semicolons inside quoted SQLite where string literals", async () => {
-		const result = await readTool.execute("sqlite-sel-semicolon-literal", {
-			path: `${sqlitePath}:notes?where=body LIKE '%;%'&limit=5`,
-		});
-		const text = getText(result);
-
-		expect(text).toContain("Third; note");
 	});
 
 	it("rejects mutating raw queries on the readonly connection", async () => {
 		await expect(
-			readTool.execute("sqlite-raw-write", {
-				path: `${sqlitePath}?q=INSERT+INTO+users+(name,email,status,created)+VALUES+('X','x@example.com','active',7)`,
-			}),
+			read(`${sqlitePath}?q=INSERT+INTO+users+(name,email,status,created)+VALUES+('X','x@example.com','active',7)`),
 		).rejects.toThrow(/readonly/i);
 	});
 
 	it("caps raw ?q= queries at the row limit and surfaces a LIMIT hint", async () => {
-		// Dedicated database: this is the only test that needs >1000 rows, and it
-		// must not pollute the shared fixture. A single transaction = one commit.
 		const capDbPath = path.join(tmpDir, "rawcap.sqlite");
 		const db = new Database(capDbPath);
 		try {
 			db.run("CREATE TABLE big (id INTEGER PRIMARY KEY, value TEXT NOT NULL)");
-			const insert = db.prepare("INSERT INTO big (value) VALUES (?)");
-			const fill = db.transaction(() => {
-				for (let i = 1; i <= 1200; i++) {
-					insert.run(`val_${i}_end`);
-				}
-			});
-			fill();
+			db.run(seqInsert("big", 1200, "i, 'val_' || i || '_end'"));
 		} finally {
 			db.close();
 		}
-
-		const result = await readTool.execute("sqlite-raw-row-cap", { path: `${capDbPath}?q=SELECT * FROM big` });
-		const text = getText(result);
-
+		const text = await read(`${capDbPath}?q=SELECT * FROM big`);
 		expect(text).toContain("val_1000_end");
 		expect(text).not.toContain("val_1001_end");
 		expect(text).toContain("Output capped at 1000 rows");
 	});
 
 	it("pages raw ?q= rows with limit and offset and names the next page", async () => {
-		const first = getText(
-			await readTool.execute("sqlite-raw-page", {
-				path: `${sqlitePath}?q=SELECT name FROM users ORDER BY id&limit=2&offset=1`,
-			}),
-		);
+		const first = await read(`${sqlitePath}?q=SELECT name FROM users ORDER BY id&limit=2&offset=1`);
 		expect(first).toContain("Bob");
 		expect(first).toContain("Carol");
 		expect(first).not.toContain("Alice");
@@ -506,29 +376,23 @@ describe("SQLite tool support", () => {
 		const next = /append \?(\S+) to the database path/.exec(first)?.[1];
 		expect(next).toBeDefined();
 
-		const second = getText(await readTool.execute("sqlite-raw-next", { path: `${sqlitePath}?${next}` }));
+		const second = await read(`${sqlitePath}?${next}`);
 		expect(second).toContain("Dave");
 		expect(second).toContain("Eve");
 		expect(second).not.toContain("Carol");
 		expect(second).not.toContain("Frank");
 	});
 
-	it("names the fix when raw ?q= queries carry a table selector or table-only parameters", () => {
-		expect(() => parseSqliteSelector("users", "q=SELECT+1")).toThrow("drop ':users' from the path");
-		expect(() => parseSqliteSelector("", "q=SELECT+1&where=id=1")).toThrow("put 'where' into the SQL");
-	});
-
 	it("pages raw ?q= statements of every shape", async () => {
-		const pageOf = async (sql: string) =>
-			getText(
-				await readTool.execute("sqlite-raw-shape", {
-					path: `${sqlitePath}?q=${encodeURIComponent(sql)}&limit=1&offset=1`,
-				}),
-			);
+		const pageOf = (sql: string) => read(`${sqlitePath}?q=${encodeURIComponent(sql)}&limit=1&offset=1`);
 		// Inner LIMIT, a CTE, a trailing semicolon and a trailing line comment all page as subqueries.
-		expect(await pageOf("SELECT name FROM users ORDER BY id LIMIT 3")).toContain("Bob");
-		expect(await pageOf("WITH u AS (SELECT name, id FROM users) SELECT name FROM u ORDER BY id;")).toContain("Bob");
-		expect(await pageOf("SELECT name FROM users ORDER BY id -- by id")).toContain("Bob");
+		for (const sql of [
+			"SELECT name FROM users ORDER BY id LIMIT 3",
+			"WITH u AS (SELECT name, id FROM users) SELECT name FROM u ORDER BY id;",
+			"SELECT name FROM users ORDER BY id -- by id",
+		]) {
+			expect(await pageOf(sql)).toContain("Bob");
+		}
 		// PRAGMA cannot nest as a subquery and pages by skipping rows instead: row 2 is `name TEXT`, not `id INTEGER`.
 		const pragma = await pageOf("PRAGMA table_info(users)");
 		expect(pragma).toContain("TEXT");
@@ -537,109 +401,52 @@ describe("SQLite tool support", () => {
 	});
 
 	it("pages a query with repeated column names exactly as it reads unpaged", async () => {
-		const read = async (query: string) =>
-			getText(await readTool.execute("sqlite-raw-dup", { path: `${sqlitePath}?${query}` })).split("\n[")[0];
-		const sql = encodeURIComponent("SELECT id AS x, id + 10 AS x FROM users ORDER BY id");
-		const unpagedRow = await read(
-			`q=${encodeURIComponent("SELECT id AS x, id + 10 AS x FROM users ORDER BY id LIMIT 1 OFFSET 1")}`,
+		const firstBlock = async (query: string) => (await read(`${sqlitePath}?${query}`)).split("\n[")[0];
+		const sql = "SELECT id AS x, id + 10 AS x FROM users ORDER BY id";
+		expect(await firstBlock(`q=${encodeURIComponent(sql)}&limit=1&offset=1`)).toBe(
+			await firstBlock(`q=${encodeURIComponent(`${sql} LIMIT 1 OFFSET 1`)}`),
 		);
-
-		expect(await read(`q=${sql}&limit=1&offset=1`)).toBe(unpagedRow);
 	});
 
-	it("rejects table names that do not exist instead of interpolating them", async () => {
-		await expect(
-			readTool.execute("sqlite-injection-table", { path: `${sqlitePath}:users;DROP TABLE users;` }),
-		).rejects.toThrow(/not found/i);
-	});
+	it("keeps rendered tables within the width budget, falling back to vertical row blocks for many columns (#3107)", () => {
+		const wide = renderTable(["id", "payload"], [{ id: 1, payload: "x".repeat(320) }], pageOpts("wide_rows", 1));
+		for (const line of wide.split("\n")) expect(Bun.stringWidth(line)).toBeLessThanOrEqual(120);
 
-	it("truncates wide rows to the configured table width", () => {
-		const rendered = renderTable(["id", "payload"], [{ id: 1, payload: "x".repeat(320) }], {
-			totalCount: 1,
-			offset: 0,
-			limit: 20,
-			table: "wide_rows",
-			dbPath: sqlitePath,
-		});
-
-		for (const line of rendered.split("\n")) {
-			expect(Bun.stringWidth(line)).toBeLessThanOrEqual(120);
-		}
-	});
-
-	it("falls back to vertical row blocks when the column count exceeds the horizontal budget (#3107)", () => {
 		const columns = ["_id", ...Array.from({ length: 32 }, (_, i) => `col_${i + 1}`)];
 		const row: Record<string, unknown> = { _id: 7 };
 		for (let i = 1; i <= 32; i++) row[`col_${i}`] = `value_${i}`;
-
-		const rendered = renderTable(columns, [row], {
-			totalCount: 1,
-			offset: 0,
-			limit: 20,
-			table: "wide_columns",
-			dbPath: sqlitePath,
-		});
-
-		// Horizontal layout would shrink every column to width 1 and chop the
-		// right edge — i.e., the line would look like `| … | … | … | …` (>=2
-		// ellipses chained by ` | `). Vertical mode renders one `col: value`
-		// per line, so that signature must NOT be present.
-		expect(rendered).not.toMatch(/…(?: \| …){2,}/);
-
-		// Each declared column must appear with its real value on its own line.
-		expect(rendered).toContain("── Row 1 ──");
-		expect(rendered).toContain("_id   : 7");
-		expect(rendered).toContain("col_1 : value_1");
-		expect(rendered).toContain("col_32: value_32");
-
-		for (const line of rendered.split("\n")) {
-			expect(Bun.stringWidth(line)).toBeLessThanOrEqual(120);
+		const vertical = renderTable(columns, [row], pageOpts("wide_columns", 1));
+		// Horizontal layout would shrink every column to width 1, chaining ellipses like `| … | … | …`.
+		expect(vertical).not.toMatch(/…(?: \| …){2,}/);
+		for (const part of ["── Row 1 ──", "_id   : 7", "col_1 : value_1", "col_32: value_32"]) {
+			expect(vertical).toContain(part);
 		}
+		for (const line of vertical.split("\n")) expect(Bun.stringWidth(line)).toBeLessThanOrEqual(120);
 	});
 
-	it("inserts rows through the write tool with JSON5 content", async () => {
-		const dbPath = await stampFreshDb("write-insert.sqlite");
-		await writeTool.execute("sqlite-write-insert", {
-			path: `${dbPath}:users`,
-			content: "{ name: 'Grace', email: 'grace@example.com', status: 'active', created: 7 }",
+	it("inserts, updates, and deletes rows through the write tool", async () => {
+		const dbPath = await stampFreshDb("write.sqlite");
+		await write(`${dbPath}:users`, "{ name: 'Grace', email: 'grace@example.com', status: 'active', created: 7 }");
+		await write(`${dbPath}:users:2`, "{ email: 'bob+new@example.com' }");
+		// Empty content deletes the row.
+		await write(`${dbPath}:users:3`, "   ");
+		withReadonly(dbPath, db => {
+			expect(db.prepare("SELECT name, email FROM users WHERE email = ?").get("grace@example.com")).toEqual({
+				name: "Grace",
+				email: "grace@example.com",
+			});
+			expect(db.prepare("SELECT email FROM users WHERE id = 2").get()).toEqual({ email: "bob+new@example.com" });
+			expect(db.prepare("SELECT email FROM users WHERE id = 3").get()).toBeNull();
+			expect(db.prepare("SELECT COUNT(*) AS count FROM users").get()).toEqual({ count: 6 });
 		});
-
-		expect(readUserByEmail(dbPath, "grace@example.com")).toEqual({
-			name: "Grace",
-			email: "grace@example.com",
-		});
-	});
-
-	it("updates rows through the write tool by primary key", async () => {
-		const dbPath = await stampFreshDb("write-update.sqlite");
-		await writeTool.execute("sqlite-write-update", {
-			path: `${dbPath}:users:2`,
-			content: "{ email: 'bob+new@example.com' }",
-		});
-
-		expect(readUserEmail(dbPath, 2)).toBe("bob+new@example.com");
-	});
-
-	it("deletes rows through the write tool with empty content", async () => {
-		const dbPath = await stampFreshDb("write-delete.sqlite");
-		await writeTool.execute("sqlite-write-delete", {
-			path: `${dbPath}:users:2`,
-			content: "   ",
-		});
-
-		expect(readUserCount(dbPath)).toBe(5);
-		expect(readUserEmail(dbPath, 2)).toBeNull();
 	});
 
 	it("enforces plan mode for SQLite writes", async () => {
-		const planSession = createSession(tmpDir, {
-			getPlanModeState: () => ({
-				enabled: true,
-				planFilePath: path.join(tmpDir, "plan.md"),
+		const planWriteTool = new WriteTool(
+			createSession(tmpDir, {
+				getPlanModeState: () => ({ enabled: true, planFilePath: path.join(tmpDir, "plan.md") }),
 			}),
-		});
-		const planWriteTool = new WriteTool(planSession);
-
+		);
 		await expect(
 			planWriteTool.execute("sqlite-plan-mode", {
 				path: `${sqlitePath}:users:1`,
@@ -648,31 +455,10 @@ describe("SQLite tool support", () => {
 		).rejects.toThrow(/Plan mode/i);
 	});
 
-	it("rejects writes to non-existent tables", async () => {
-		await expect(
-			writeTool.execute("sqlite-write-missing-table", {
-				path: `${sqlitePath}:missing`,
-				content: "{ value: 1 }",
-			}),
-		).rejects.toThrow(/not found/i);
-	});
-
-	it("rejects writes to non-existent databases", async () => {
-		await expect(
-			writeTool.execute("sqlite-write-missing-db", {
-				path: path.join(tmpDir, "missing.sqlite:users"),
-				content: "{ name: 'Nope' }",
-			}),
-		).rejects.toThrow(/not found/i);
-	});
-
-	it("rejects unknown columns in write content", async () => {
-		await expect(
-			writeTool.execute("sqlite-write-bad-column", {
-				path: `${sqlitePath}:users`,
-				content: "{ bogus: 1 }",
-			}),
-		).rejects.toThrow(/no column named 'bogus'/i);
+	it("rejects writes to missing tables or databases and unknown columns", async () => {
+		await expect(write(`${sqlitePath}:missing`, "{ value: 1 }")).rejects.toThrow(/not found/i);
+		await expect(write(path.join(tmpDir, "missing.sqlite:users"), "{ name: 'Nope' }")).rejects.toThrow(/not found/i);
+		await expect(write(`${sqlitePath}:users`, "{ bogus: 1 }")).rejects.toThrow(/no column named 'bogus'/i);
 	});
 
 	it("enforces the schema's declared foreign keys on SQLite writes", async () => {
@@ -682,14 +468,8 @@ describe("SQLite tool support", () => {
 			setup.run(`
 				PRAGMA foreign_keys = ON;
 				CREATE TABLE parents (id INTEGER PRIMARY KEY);
-				CREATE TABLE children (
-					id INTEGER PRIMARY KEY,
-					parent_id INTEGER REFERENCES parents(id) ON DELETE CASCADE
-				);
-				CREATE TABLE pins (
-					id INTEGER PRIMARY KEY,
-					parent_id INTEGER REFERENCES parents(id) ON DELETE RESTRICT
-				);
+				CREATE TABLE children (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parents(id) ON DELETE CASCADE);
+				CREATE TABLE pins (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES parents(id) ON DELETE RESTRICT);
 				INSERT INTO parents VALUES (1), (2);
 				INSERT INTO children VALUES (1, 1), (2, 2);
 				INSERT INTO pins VALUES (1, 2);
@@ -697,86 +477,192 @@ describe("SQLite tool support", () => {
 		} finally {
 			setup.close();
 		}
-
-		await expect(
-			writeTool.execute("sqlite-write-fk-orphan", {
-				path: `${dbPath}:children`,
-				content: "{ id: 3, parent_id: 999 }",
-			}),
-		).rejects.toThrow(/FOREIGN KEY constraint failed/);
-		await expect(
-			writeTool.execute("sqlite-write-fk-restrict", {
-				path: `${dbPath}:parents:2`,
-				content: "",
-			}),
-		).rejects.toThrow(/FOREIGN KEY constraint failed/);
-		await writeTool.execute("sqlite-write-fk-cascade", {
-			path: `${dbPath}:parents:1`,
-			content: "",
+		await expect(write(`${dbPath}:children`, "{ id: 3, parent_id: 999 }")).rejects.toThrow(
+			/FOREIGN KEY constraint failed/,
+		);
+		await expect(write(`${dbPath}:parents:2`, "")).rejects.toThrow(/FOREIGN KEY constraint failed/);
+		await write(`${dbPath}:parents:1`, "");
+		withReadonly(dbPath, db => {
+			expect(db.prepare("SELECT id, parent_id FROM children ORDER BY id").all()).toEqual([{ id: 2, parent_id: 2 }]);
+			expect(db.prepare("SELECT id FROM parents ORDER BY id").all()).toEqual([{ id: 2 }]);
+			expect(db.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
 		});
-
-		const check = new Database(dbPath, { readonly: true });
-		try {
-			expect(check.prepare("SELECT id, parent_id FROM children ORDER BY id").all()).toEqual([
-				{ id: 2, parent_id: 2 },
-			]);
-			expect(check.prepare("SELECT id FROM parents ORDER BY id").all()).toEqual([{ id: 2 }]);
-			expect(check.prepare("PRAGMA foreign_key_check").all()).toEqual([]);
-		} finally {
-			check.close();
-		}
 	});
 });
 
 describe("SQLite table listing row counts", () => {
-	// These tests exercise `listTables`/`renderTableList` directly against a
-	// `Database` handle, so an in-memory database preserves the row-count
-	// contract with zero disk I/O. `base` is never analyzed (exact / lower-bound
+	// `listTables`/`renderTableList` against in-memory handles: `base` is never analyzed (exact / lower-bound
 	// behavior); `analyzed` carries planner estimates.
-	let base: Database;
-	let analyzed: Database;
-
-	function buildCountsDb(analyze: boolean): Database {
-		const db = new Database(":memory:");
-		db.run("CREATE TABLE big (id INTEGER PRIMARY KEY, v TEXT NOT NULL)");
-		db.run("CREATE TABLE small (id INTEGER PRIMARY KEY)");
-		const bigStmt = db.prepare("INSERT INTO big (v) VALUES (?)");
-		for (let i = 0; i < 10; i++) bigStmt.run("x");
-		const smallStmt = db.prepare("INSERT INTO small DEFAULT VALUES");
-		for (let i = 0; i < 2; i++) smallStmt.run();
-		if (analyze) db.run("ANALYZE");
-		return db;
-	}
-
-	beforeAll(() => {
-		base = buildCountsDb(false);
-		analyzed = buildCountsDb(true);
-	});
-
+	const countsDb = (analyze: boolean) =>
+		memDb(`
+			CREATE TABLE big (id INTEGER PRIMARY KEY, v TEXT NOT NULL);
+			CREATE TABLE small (id INTEGER PRIMARY KEY);
+			${seqInsert("big", 10, "i, 'x'")};
+			INSERT INTO small VALUES (1), (2);
+			${analyze ? "ANALYZE;" : ""}
+		`);
+	const base = countsDb(false);
+	const analyzed = countsDb(true);
 	afterAll(() => {
 		base.close();
 		analyzed.close();
 	});
 
-	it("counts small tables exactly", () => {
-		const rendered = renderTableList(listTables(base, { probeCap: 100 }));
-		expect(rendered).toContain("big (10 rows)");
+	it.each([
+		// Small tables are counted exactly.
+		{ db: base, probeCap: 100, big: "big (10 rows)" },
+		// big (estimate 10) exceeds the cap and is reported as the planner estimate without scanning.
+		{ db: analyzed, probeCap: 5, big: "big (~10 rows)" },
+		// No estimate exists; the bounded probe stops at the cap and reports a lower bound.
+		{ db: base, probeCap: 3, big: "big (3+ rows)" },
+	])("lists big as `$big` under probeCap $probeCap", ({ db, probeCap, big }) => {
+		const rendered = renderTableList(listTables(db, { probeCap }));
+		expect(rendered).toContain(big);
 		expect(rendered).toContain("small (2 rows)");
 	});
+});
 
-	it("reports the planner estimate for tables larger than the probe cap", () => {
-		// probeCap=5: big (estimate 10) exceeds it and is reported as an estimate
-		// without scanning; small (estimate 2) is counted exactly.
-		const rendered = renderTableList(listTables(analyzed, { probeCap: 5 }));
-		expect(rendered).toContain("big (~10 rows)");
-		expect(rendered).toContain("small (2 rows)");
+describe("SQLite paged row counts (#17535)", () => {
+	// The paged total uses the listing's bounded-probe contract, never an unbounded exact COUNT(*).
+	const db = memDb(`CREATE TABLE items (id INTEGER PRIMARY KEY, v TEXT NOT NULL); ${seqInsert("items", 6, "i, 'x'")}`);
+	afterAll(() => db.close());
+
+	it.each([
+		{
+			name: "probes the total instead of counting past the cap when more rows remain",
+			limit: 2,
+			offset: 0,
+			probeCap: 5,
+			total: { kind: "atLeast", rows: 5 },
+		},
+		{
+			name: "counts exactly when the filtered table fits under the cap",
+			limit: 2,
+			offset: 0,
+			probeCap: 10,
+			total: { kind: "exact", rows: 6 },
+		},
+		{
+			name: "keeps the exact total for a page that ends the result set",
+			limit: 4,
+			offset: 2,
+			probeCap: 3,
+			total: { kind: "exact", rows: 6 },
+		},
+		{
+			name: "bounds the probe with the where clause applied",
+			limit: 2,
+			offset: 0,
+			probeCap: 3,
+			where: "id > 1",
+			total: { kind: "atLeast", rows: 3 },
+		},
+	])("$name", ({ limit, offset, probeCap, where, total }) => {
+		expect(queryRows(db, "items", { limit, offset, probeCap, where }).totalCount).toEqual(total);
 	});
 
-	it("reports a lower bound when an unanalyzed table exceeds the probe cap", () => {
-		// No ANALYZE, so no estimate exists; the bounded probe stops at the cap
-		// and reports a lower bound instead of scanning the whole table.
-		const rendered = renderTableList(listTables(base, { probeCap: 3 }));
-		expect(rendered).toContain("big (3+ rows)");
-		expect(rendered).toContain("small (2 rows)");
+	it("keeps the footer when the page ends exactly at the probe cap and the lookahead row proves more rows", () => {
+		// 51 rows, probeCap 50: the limit+1 lookahead proves row 51 exists, so the total strengthens to shown + 1.
+		const big = memDb(`CREATE TABLE cap_items (id INTEGER PRIMARY KEY); ${seqInsert("cap_items", 51, "i")}`);
+		try {
+			const page = queryRows(big, "cap_items", { limit: 5, offset: 45, probeCap: 50 });
+			expect(page.totalCount).toEqual({ kind: "atLeast", rows: 51 });
+			const rendered = renderTable(page.columns, page.rows, { ...pageOpts("cap_items", 51, "atLeast", 45, 5) });
+			expect(rendered).toContain(
+				"[1+ more rows; append :cap_items?limit=5&offset=50 to the database path to continue]",
+			);
+		} finally {
+			big.close();
+		}
+	});
+
+	it.each([
+		{ kind: "atLeast", rows: 5, footer: "[4+ more rows;" },
+		{ kind: "exact", rows: 6, footer: "[5 more rows;" },
+	] as const)("renders the $kind footer", ({ kind, rows, footer }) => {
+		expect(renderTable(["id"], [{ id: 1 }], pageOpts("items", rows, kind, 0, 1))).toContain(footer);
+	});
+});
+
+describe("SQLite read of a large table (#17535)", () => {
+	// One row past the default probe cap: the paged footer must come from the bounded probe (lower bound).
+	let tmpDir: string;
+	let sqlitePath: string;
+	let readTool: ReadTool;
+
+	beforeAll(async () => {
+		tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "sqlite-large-test-"));
+		sqlitePath = path.join(tmpDir, "large.sqlite");
+		const db = memDb(`
+			CREATE TABLE events (id INTEGER PRIMARY KEY, kind TEXT NOT NULL);
+			${seqInsert("events (kind)", 50001, "'tick'")}
+		`);
+		try {
+			await Bun.write(sqlitePath, db.serialize());
+		} finally {
+			db.close();
+		}
+		readTool = new ReadTool(createSession(tmpDir));
+	});
+
+	afterAll(async () => {
+		await removeWithRetries(tmpDir);
+	});
+
+	it.each([
+		{ selector: ":events?limit=5", next: "limit=5&offset=5" },
+		{ selector: ":events", next: "limit=20&offset=5" },
+	])("caps the footer of $selector instead of counting the whole table", async ({ selector, next }) => {
+		expect(await readText(readTool, `${sqlitePath}${selector}`)).toContain(
+			`[49995+ more rows; append :events?${next} to the database path to continue]`,
+		);
+	});
+});
+
+describe("SQLite filtered count probe bounds (#17535)", () => {
+	// A filtered probe's LIMIT caps *matched* rows, not *visited* rows: with a selective unindexed filter on a table
+	// larger than the cap, SQLite must visit every row to prove the count. The probe must be skipped unless the table
+	// itself provably fits under the cap.
+	it.each([
+		// An exact 40 would prove the probe ran over all 2000 rows; the lookahead row is the honest bound.
+		{
+			name: "skips the filtered probe when the table exceeds the cap",
+			rows: 2000,
+			probeCap: 50,
+			total: { kind: "atLeast", rows: 6 },
+		},
+		{
+			name: "keeps the exact filtered count when the table fits under the cap",
+			rows: 100,
+			probeCap: 200,
+			total: { kind: "exact", rows: 40 },
+		},
+		{
+			name: "trusts a planner estimate above the cap to skip the filtered probe",
+			rows: 2000,
+			probeCap: 50,
+			analyze: true,
+			total: { kind: "atLeast", rows: 6 },
+		},
+		{
+			name: "reports no count for a past-the-end filtered page on a table above the cap",
+			rows: 2000,
+			probeCap: 50,
+			offset: 100,
+			total: { kind: "atLeast", rows: 0 },
+		},
+	])("$name", ({ rows, probeCap, analyze, offset = 0, total }) => {
+		const db = memDb(`
+			CREATE TABLE flagged (id INTEGER PRIMARY KEY, flag INTEGER NOT NULL);
+			${seqInsert("flagged", rows, "i, CASE WHEN i <= 40 THEN 1 ELSE 0 END")};
+			${analyze ? "ANALYZE;" : ""}
+		`);
+		try {
+			const page = queryRows(db, "flagged", { limit: 5, offset, probeCap, where: "flag = 1" });
+			expect(page.totalCount).toEqual(total);
+			if (offset > 0) expect(page.rows.length).toBe(0);
+		} finally {
+			db.close();
+		}
 	});
 });

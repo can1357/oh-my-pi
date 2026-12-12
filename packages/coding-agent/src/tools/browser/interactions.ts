@@ -1,8 +1,9 @@
 import type { Protocol } from "devtools-protocol";
 import { untilAborted } from "@oh-my-pi/pi-utils";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../tool-errors";
 import type {
 	BoundingBox,
+	ClickOptions,
 	ElementHandle,
 	Frame,
 	JSHandle,
@@ -17,7 +18,9 @@ import { ToolAbortError, throwIfAborted } from "../tool-errors";
 import { splitKeyCombo, ternKey } from "./tern/keys";
 import { devtoolsFrameId } from "./frames";
 import { untilAbortedOrReleased } from "./op-timeouts";
-import type { SelectOptionChoice, SelectOptionInput } from "./select-options";
+import { CANCELLED_RELEASE_POINT, OVERLAY_HOST_TAG } from "./relay/protocol";
+import { checkSubmittedValues, readSubmittedState } from "./forms";
+import type { SelectOptionChoice, SelectOptionInput, SelectResult } from "./select-options";
 import {
 	createFilePicker,
 	openUploadSources,
@@ -36,6 +39,15 @@ export interface ClickAtOptions {
 	button?: MouseButton;
 	/** Number of clicks to dispatch (2 double-clicks), as `tab.click`'s `count`. */
 	count?: number;
+}
+
+/** Options a click on an element takes on top of {@link ClickAtOptions}. */
+export interface ClickElementOptions extends ClickAtOptions {
+	/**
+	 * Milliseconds to keep waiting for an element covering the target to go away (an overlay, a backdrop) before the
+	 * click is refused; without it a covered target is refused once it holds still.
+	 */
+	waitUnobscured?: number;
 }
 
 /** Options accepted by pointer movement. */
@@ -62,12 +74,18 @@ export interface ScrollOptions {
 	selector?: string;
 }
 
+/** What an element handle's `click()` takes: Puppeteer's options and {@link ClickElementOptions.waitUnobscured}. */
+export type HandleClickOptions = Readonly<ClickOptions> & Pick<ClickElementOptions, "waitUnobscured">;
+
 /** A browser element handle with omp's additional interaction methods. */
-export type InteractionHandle = ElementHandle & {
-	dblclick(): Promise<void>;
+export type InteractionHandle = Omit<ElementHandle, "select" | "type"> & {
+	click(options?: HandleClickOptions): Promise<void>;
+	dblclick(options?: Pick<ClickElementOptions, "waitUnobscured">): Promise<void>;
 	check(): Promise<void>;
 	uncheck(): Promise<void>;
-	select(...values: SelectOptionInput[]): Promise<string[]>;
+	/** Resolves to a warning when the field changed but nothing its form submits did ({@link typeIntoElement}). */
+	type(text: string, options?: Readonly<KeyboardTypeOptions>): Promise<string | undefined>;
+	select(...values: SelectOptionInput[]): Promise<SelectResult>;
 	highlight(options?: HighlightOptions): Promise<void>;
 };
 
@@ -78,7 +96,17 @@ interface ClickPoint {
 
 type ActionabilityResult =
 	| { ok: true; x: number; y: number }
-	| { ok: false; reason: string; coveredBy?: string; detached?: true };
+	| {
+			ok: false;
+			reason: string;
+			/** The element on top of the target, as `<tag#id.class>`. */
+			coveredBy?: string;
+			/** What the cover or the dialog it belongs to says ({@link describeCover}), to append to `coveredBy`. */
+			coverDetail?: string;
+			/** Whether {@link coverDetail} names a dialog, which closing would clear. */
+			coverDialog?: boolean;
+			detached?: true;
+	  };
 
 interface PageRect {
 	left: number;
@@ -91,9 +119,11 @@ interface PageRect {
 
 interface PageRoot {
 	host?: PageElement;
+	getElementById?(id: string): PageElement | null;
 }
 
 interface PageShadowRoot {
+	readonly children: ArrayLike<PageElement>;
 	elementFromPoint(x: number, y: number): PageElement | null;
 }
 
@@ -110,11 +140,18 @@ interface PageElement {
 	id: string;
 	readonly isConnected: boolean;
 	type: string;
+	value?: string;
 	checked: boolean;
 	files: unknown;
 	inert: boolean;
 	readonly labels?: ArrayLike<PageElement> | null;
 	matches(selector: string): boolean;
+	closest(selector: string): PageElement | null;
+	readonly innerText: string;
+	readonly textContent: string | null;
+	checkVisibility?(options?: { visibilityProperty: boolean }): boolean;
+	readonly children: ArrayLike<PageElement>;
+	assignedElements?(options: { flatten: boolean }): PageElement[];
 	readonly classList: ArrayLike<string>;
 	readonly dataset: Record<string, string>;
 	readonly style: Record<string, string>;
@@ -135,6 +172,7 @@ interface PageElement {
 
 interface PageDocument {
 	elementFromPoint(x: number, y: number): PageElement | null;
+	querySelectorAll(selector: string): ArrayLike<PageElement>;
 	createElement(tag: string): PageElement;
 	getElementById(id: string): PageElement | null;
 	documentElement: { append(element: PageElement): void };
@@ -247,6 +285,91 @@ export function composedContains(ancestor: unknown, descendant: unknown): boolea
 	return false;
 }
 
+/**
+ * Page function (self-contained; serialisable via `.toString()`): what an element covering a click target says, as a
+ * suffix for its `covered by <tag>` description. A cover inside a dialog gives that dialog's text; a cover with text of
+ * its own gives that; a text-less cover, as a modal's backdrop, gives the text of the dialog it most likely belongs to
+ * (one holding the cover, else the last shown one, else the last hidden one), since a backdrop can outlive its dialog.
+ */
+export function describeCover(cover: unknown): { detail: string; dialog: boolean } {
+	const DIALOGS = '[role="dialog"], [role="alertdialog"], [aria-modal="true"], .modal, dialog';
+	const BUTTONS = 'button, [role="button" i], input[type="button" i], input[type="submit" i]';
+	const flat = (text: string | null | undefined): string => (text ?? "").replace(/\s+/g, " ").trim();
+	const clip = (text: string | null | undefined): string => {
+		const value = flat(text);
+		return value.length > 200 ? `${value.slice(0, 199)}…` : value;
+	};
+	const page = globalThis as unknown as PageGlobals;
+	const shown = (element: PageElement): boolean =>
+		element.checkVisibility ? element.checkVisibility() : element.getClientRects().length > 0;
+	const element = cover as PageElement;
+	const labels = new Set<string>();
+	const buttonsIn = (scope: PageElement): void => {
+		if (labels.size >= 5) return;
+		if (scope.matches(BUTTONS) && scope.getClientRects().length > 0) {
+			const style = page.getComputedStyle(scope);
+			if (
+				style.visibility !== "hidden" &&
+				style.visibility !== "collapse" &&
+				(scope.checkVisibility?.({ visibilityProperty: true }) ?? true)
+			) {
+				const root = scope.getRootNode();
+				const refs = flat(scope.getAttribute("aria-labelledby"));
+				const referenced =
+					refs &&
+					flat(
+						refs
+							.split(" ")
+							.map(id => root.getElementById?.(id)?.textContent)
+							.join(" "),
+					);
+				const label =
+					referenced ||
+					flat(scope.getAttribute("aria-label")) ||
+					flat(scope.matches("input") ? scope.value : scope.innerText) ||
+					flat(scope.getAttribute("title"));
+				if (label) labels.add(label);
+			}
+		}
+		const children = scope.assignedElements?.({ flatten: true }) ?? scope.shadowRoot?.children ?? scope.children;
+		for (let i = 0; i < children.length && labels.size < 5; i++) buttonsIn(children[i]!);
+	};
+	const describe = (detail: string, dialog?: PageElement) => {
+		buttonsIn(element);
+		if (labels.size === 0 && dialog && dialog !== element) buttonsIn(dialog);
+		const suffix = labels.size
+			? `; its buttons: ${Array.from(labels, label => JSON.stringify(label)).join(", ")}`
+			: "";
+		return { detail: `${detail}${suffix}`, dialog: dialog !== undefined };
+	};
+	let container: PageElement | null = element;
+	while (container && !container.matches(DIALOGS)) {
+		container = container.assignedSlot ?? container.parentElement ?? container.getRootNode().host ?? null;
+	}
+	if (container) {
+		const text = clip(container.innerText);
+		if (text) return describe(container === element ? ` saying "${text}"` : `; its dialog says "${text}"`, container);
+	}
+	// The page itself under the point says nothing about what covers the target.
+	const own = element.matches("html, body") ? "" : clip(element.innerText);
+	if (own) return describe(` saying "${own}"`);
+	let nearby: { element: PageElement; text: string; visible: boolean } | undefined;
+	for (const candidate of Array.from(page.document.querySelectorAll(DIALOGS))) {
+		// A hidden element's innerText is its textContent.
+		const text = clip(candidate.innerText);
+		if (!text) continue;
+		const visible = shown(candidate);
+		if (!nearby || visible || !nearby.visible) nearby = { element: candidate, text, visible };
+	}
+	if (!nearby) return describe("");
+	return describe(`; nearby dialog${nearby.visible ? "" : " (hidden)"} says "${nearby.text}"`, nearby.element);
+}
+
+/** `covered by <tag>` and what the cover says, as a refusal names it. */
+function coverRefusal(result: ActionabilityResult): string {
+	return result.ok ? "" : `covered by ${result.coveredBy}${result.coverDetail ?? ""}`;
+}
+
 interface ClickFlags {
 	viaLabel: boolean;
 }
@@ -256,6 +379,7 @@ function checkClickActionable(
 	el: unknown,
 	{ viaLabel }: ClickFlags,
 	contains: typeof composedContains,
+	describe: typeof describeCover,
 ): ActionabilityResult {
 	const element = el as unknown as PageElement;
 	const page = globalThis as unknown as PageGlobals;
@@ -332,16 +456,26 @@ function checkClickActionable(
 			.slice(0, 2)
 			.map(name => `.${name}`)
 			.join("");
-		return { ok: false as const, reason: "covered", coveredBy: `<${tag}${id}${classes}>` };
+		const { detail, dialog } = describe(topElement);
+		return {
+			ok: false as const,
+			reason: "covered",
+			coveredBy: `<${tag}${id}${classes}>`,
+			coverDetail: detail,
+			coverDialog: dialog,
+		};
 	}
 	return { ok: true as const, x: x - rect.left, y: y - rect.top };
 }
 
-/** {@link checkClickActionable} with {@link composedContains} bound in, as one self-contained page function. */
+/**
+ * {@link checkClickActionable} with {@link composedContains} and {@link describeCover} bound in, as one self-contained
+ * page function.
+ */
 const clickActionableInPage = new Function(
 	"el",
 	"flags",
-	`return (${checkClickActionable.toString()})(el, flags, ${composedContains.toString()});`,
+	`return (${checkClickActionable.toString()})(el, flags, ${composedContains.toString()}, ${describeCover.toString()});`,
 ) as (el: unknown, flags: ClickFlags) => ActionabilityResult;
 
 /**
@@ -372,8 +506,10 @@ async function actionableClickPoint(
 	handle: ElementHandle,
 	label: string,
 	signal: AbortSignal | undefined,
-	options: ClickAtOptions,
+	options: ClickElementOptions,
 ): Promise<ClickPoint> {
+	const waitUnobscured = options.waitUnobscured ?? 0;
+	const coverDeadline = Date.now() + waitUnobscured;
 	await untilAborted(signal, () =>
 		handle.evaluate(el => {
 			const element = el as unknown as PageElement;
@@ -392,10 +528,15 @@ async function actionableClickPoint(
 			if (!result.ok && result.detached) throw new ElementDetachedError(label);
 			// ElementHandle.boundingBox() is relative to the main frame; elementFromPoint() above is frame-local.
 			if (stable && result.ok && current) return { x: current.x + result.x, y: current.y + result.y };
-			if (stable && !result.ok && result.coveredBy) {
-				throw new ToolError(`${label} blocked: covered by ${result.coveredBy}`);
+			// A cover counts once the target holds still and any `waitUnobscured` grace is over.
+			if (stable && !result.ok && result.coveredBy && Date.now() >= coverDeadline) {
+				const next =
+					waitUnobscured > 0
+						? `; still covered after waiting ${waitUnobscured}ms${result.coverDialog ? "; close the dialog first" : ""}`
+						: `; pass { waitUnobscured: ms } to wait for it to clear${result.coverDialog ? ", or close the dialog first" : ""}`;
+				throw new ToolError(`${label} blocked: ${coverRefusal(result)}${next}`);
 			}
-			refusal = result.ok ? "still moving" : result.coveredBy ? `covered by ${result.coveredBy}` : result.reason;
+			refusal = result.ok ? "still moving" : result.coveredBy ? coverRefusal(result) : result.reason;
 			previous = current;
 			await untilAborted(signal, () => Bun.sleep(34));
 		}
@@ -452,7 +593,7 @@ export async function refuseCoveredTarget(
 		result = await isClickActionable(handle, signal);
 	}
 	if (result.ok || !result.coveredBy) return result;
-	let coveredBy = result.coveredBy;
+	let coveredBy = coverRefusal(result);
 	let previous = await untilAborted(signal, () => handle.boundingBox());
 	try {
 		while (true) {
@@ -461,14 +602,14 @@ export async function refuseCoveredTarget(
 			const current = await untilAborted(signal, () => handle.boundingBox());
 			result = await isClickActionable(handle, signal);
 			if (result.ok || !result.coveredBy) return result;
-			coveredBy = result.coveredBy;
+			coveredBy = coverRefusal(result);
 			// A cover counts once the element holds still, as for a click: an overlay may be animating away.
 			const stable = sameBox(previous, current);
-			if (stable) throw new ToolError(`${label} blocked: covered by ${coveredBy}`);
+			if (stable) throw new ToolError(`${label} blocked: ${coveredBy}`);
 			previous = current;
 		}
 	} catch (error) {
-		if (signal?.aborted) throw new ClickRefusedError(`covered by ${coveredBy}`, { cause: signal.reason });
+		if (signal?.aborted) throw new ClickRefusedError(coveredBy, { cause: signal.reason });
 		throw error;
 	}
 }
@@ -526,21 +667,28 @@ export async function focusElement(handle: ElementHandle, signal?: AbortSignal):
  * nothing, so a click the page never saw fails instead of reporting success. When the page took the record
  * with it, a navigation or a frame removed after the release counts as delivered. A child frame the page
  * removed while the first press was down took the element before any click, so that click fails as
- * unconfirmed even when the element saw the `mousedown`.
+ * unconfirmed even when the element saw the `mousedown`. The relay's page overlay host ({@link OVERLAY_HOST_TAG})
+ * is not the page: its mutations never confirm a click.
  */
 export async function clickElement(
 	handle: ElementHandle,
 	label: string,
 	signal?: AbortSignal,
-	options: ClickAtOptions = {},
+	options: ClickElementOptions = {},
 ): Promise<void> {
 	const point = await actionableClickPoint(handle, label, signal, options);
 	const watch = await untilAborted(signal, () =>
-		handle.evaluateHandle(el => {
+		handle.evaluateHandle((el, overlayHostTag) => {
 			interface InputEvent {
 				type: string;
 				defaultPrevented: boolean;
 				composedPath(): unknown[];
+			}
+			interface Mutation {
+				type: string;
+				target: unknown;
+				addedNodes: ArrayLike<unknown>;
+				removedNodes: ArrayLike<unknown>;
 			}
 			type Listen = (type: string, listener: (event: InputEvent) => void, capture: boolean) => void;
 			const target = el as unknown as { addEventListener: Listen; removeEventListener: Listen };
@@ -549,10 +697,24 @@ export async function clickElement(
 				removeEventListener: Listen;
 				location: { href: string };
 				document: { documentElement: unknown };
-				MutationObserver: new (callback: () => void) => {
+				MutationObserver: new (callback: (records: Mutation[]) => void) => {
 					observe(node: unknown, options: Record<string, boolean>): void;
 					disconnect(): void;
 				};
+			};
+			const isOverlayHost = (node: unknown) =>
+				typeof node === "object" &&
+				node !== null &&
+				"tagName" in node &&
+				typeof node.tagName === "string" &&
+				node.tagName.toLowerCase() === overlayHostTag;
+			// The overlay draws inside its host's closed shadow root, which the observer never sees; what it can see
+			// is the host itself coming, going, or changing its attributes.
+			const overlayOnly = (record: Mutation) => {
+				if (isOverlayHost(record.target)) return true;
+				if (record.type !== "childList") return false;
+				const nodes = [...Array.from(record.addedNodes), ...Array.from(record.removedNodes)];
+				return nodes.length > 0 && nodes.every(isOverlayHost);
 			};
 			const pointerDowns: InputEvent[] = [];
 			const href = page.location.href;
@@ -574,8 +736,8 @@ export async function clickElement(
 				stop: () => {},
 			};
 			if (state.detached) return state;
-			const observer = new page.MutationObserver(() => {
-				changed = true;
+			const observer = new page.MutationObserver(records => {
+				if (!records.every(overlayOnly)) changed = true;
 			});
 			const onChange = () => {
 				changed = true;
@@ -611,7 +773,7 @@ export async function clickElement(
 				for (const type of pageChanges) page.removeEventListener(type, onChange, true);
 			};
 			return state;
-		}),
+		}, OVERLAY_HOST_TAG.toLowerCase()),
 	);
 	const frame = handle.frame;
 	// The main frame outlives any press; a child frame's record is read once while the first press is down, since
@@ -709,6 +871,85 @@ export async function hoverElement(handle: ElementHandle, signal?: AbortSignal):
 	}
 }
 
+const TEXT_ENTRY_INPUT_TYPES = ["text", "search", "email", "url", "tel", "password", "number"];
+const HTML_NAMESPACE = "http://www.w3.org/1999/xhtml";
+
+interface TextFieldSelection {
+	kind: string;
+	value: string;
+	start: number | null;
+	end: number | null;
+	badInput: boolean;
+}
+
+function isNumberText(text: string): boolean {
+	return /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(text.trim());
+}
+
+// A passive CDP read: Puppeteer's evaluate requests user activation, which a page may have spent in its input handler.
+const FIELD_VALUE_CHECK = function (this: unknown, kind: string, expected: string, numeric: boolean) {
+	const field = this as {
+		isConnected: boolean;
+		localName: string;
+		namespaceURI: string;
+		type: string;
+		value: string;
+		multiple: boolean;
+		ownerDocument: {
+			createElementNS(namespace: string, tag: "input"): { type: string; value: string; multiple: boolean };
+		};
+	};
+	if (
+		!field.isConnected ||
+		(kind === "textarea" ? field.localName !== kind : field.localName !== "input" || field.type !== kind)
+	) {
+		return "replaced";
+	}
+	if (kind === "email") {
+		// Email's value getter applies the browser's whitespace and comma-list rules.
+		const probe = field.ownerDocument.createElementNS(field.namespaceURI, "input");
+		probe.type = kind;
+		probe.multiple = field.multiple;
+		probe.value = expected;
+		expected = probe.value;
+	}
+	const actual = field.value;
+	return actual === expected || (numeric && actual !== "" && Number(actual) === Number(expected))
+		? "matched"
+		: "mismatch";
+}.toString();
+
+/** Verify the live control after its event handlers have run. Do not include field contents in errors. */
+async function confirmFieldValue(
+	handle: ElementHandle,
+	kind: string,
+	expected: string,
+	label: string,
+	signal?: AbortSignal,
+): Promise<void> {
+	const numeric = kind === "number" && isNumberText(expected);
+	const { result, exceptionDetails } = await untilAborted(signal, () =>
+		handle.frame.client.send("Runtime.callFunctionOn", {
+			objectId: handle.remoteObject().objectId,
+			functionDeclaration: FIELD_VALUE_CHECK,
+			arguments: [{ value: kind }, { value: expected }, { value: numeric }],
+			returnByValue: true,
+		}),
+	);
+	if (result.value === "matched" && !exceptionDetails) return;
+	if (result.value === "mismatch") throw new ToolError(`${label}: the field did not retain the requested value`);
+	throw new ToolError(
+		`${label}: could not verify the value${result.value === "replaced" ? "; the input changed or was removed" : ""}`,
+	);
+}
+
+/** Chromium treats line breaks in a single CDP insertion like a paste, not Enter key presses. */
+function filledText(kind: string, text: string): string {
+	if (kind === "number") return text;
+	const lines = text.replace(/\r\n?/g, "\n");
+	return kind === "textarea" ? lines : lines.replace(/\n+$/, "").replaceAll("\n", " ");
+}
+
 /**
  * Focus a text-entry target, refusing one that cannot take keystrokes. A
  * disabled control ignores `focus()`, so they would land in whichever element
@@ -722,48 +963,141 @@ async function focusTextEntryTarget(
 	action: "fill" | "type into",
 	label: string,
 	signal?: AbortSignal,
-): Promise<void> {
-	const refusal = await untilAborted(signal, () =>
-		handle.evaluate((el, replacing) => {
-			const node = el as unknown as {
-				readOnly?: boolean;
-				isContentEditable?: boolean;
-				focus?: () => void;
-				matches(selector: string): boolean;
-				contains(other: unknown): boolean;
-				getRootNode(): {
-					activeElement?: { isContentEditable?: boolean; contains(other: unknown): boolean } | null;
+): Promise<{ selection?: TextFieldSelection; customHost: boolean }> {
+	const state = await untilAborted(signal, () =>
+		handle.evaluate(
+			(el, replacing, textTypes, namespace) => {
+				interface Ancestor {
+					localName?: string;
+					parentElement: Ancestor | null;
+					parentNode: { host?: Ancestor } | null;
+				}
+				const node = el as unknown as {
+					isConnected?: boolean;
+					namespaceURI?: string;
+					localName?: string;
+					type?: string;
+					value: string;
+					parentElement: Ancestor | null;
+					parentNode: { host?: Ancestor } | null;
+					selectionStart: number | null;
+					selectionEnd: number | null;
+					validity: { badInput: boolean };
+					readOnly?: boolean;
+					isContentEditable?: boolean;
+					focus?: () => void;
+					matches(selector: string): boolean;
+					contains(other: unknown): boolean;
+					addEventListener?(type: "focus", listener: () => void): void;
+					removeEventListener?(type: "focus", listener: () => void): void;
+					getRootNode(): {
+						activeElement?: {
+							isContentEditable?: boolean;
+							namespaceURI?: string;
+							localName?: string;
+							type?: string;
+							contains(other: unknown): boolean;
+							closest?(selector: string): unknown;
+						} | null;
+					};
+					ownerDocument: {
+						createRange(): { selectNodeContents(node: unknown): void };
+						getSelection(): { removeAllRanges(): void; addRange(range: unknown): void } | null;
+					};
 				};
-				ownerDocument: {
-					createRange(): { selectNodeContents(node: unknown): void };
-					getSelection(): { removeAllRanges(): void; addRange(range: unknown): void } | null;
+				// Focusing a contenteditable puts the caret at its start, which an editor syncs into its own state
+				// and may apply back to the page a task later (Slate renders it), over the selection fill makes. A
+				// fill selects the contents first, so focusing keeps them selected and the editor syncs that.
+				if (replacing && node.isContentEditable) {
+					const range = node.ownerDocument.createRange();
+					range.selectNodeContents(node);
+					const selection = node.ownerDocument.getSelection();
+					selection?.removeAllRanges();
+					selection?.addRange(range);
+				}
+				// Whether the field itself took focus, even if its focus handler then moved it on.
+				let tookFocus = false;
+				const onFocus = () => {
+					tookFocus = true;
 				};
-			};
-			// Focusing a contenteditable puts the caret at its start, which an editor syncs into its own state
-			// and may apply back to the page a task later (Slate renders it), over the selection fill makes. A
-			// fill selects the contents first, so focusing keeps them selected and the editor syncs that.
-			if (replacing && node.isContentEditable) {
-				const range = node.ownerDocument.createRange();
-				range.selectNodeContents(node);
-				const selection = node.ownerDocument.getSelection();
-				selection?.removeAllRanges();
-				selection?.addRange(range);
-			}
-			node.focus?.();
-			if (node.matches(":disabled")) return "disabled";
-			if (node.readOnly) return "read-only";
-			// Keys go where focus is: the element, an element inside it, or the editing host around it.
-			const active = node.getRootNode().activeElement;
-			const focused =
-				!!active &&
-				(active === node || node.contains(active) || (active.isContentEditable === true && active.contains(node)));
-			if (!focused) return "unfocused";
-			return null;
-		}, action === "fill"),
+				node.addEventListener?.("focus", onFocus);
+				node.focus?.();
+				node.removeEventListener?.("focus", onFocus);
+				if (node.isConnected === false) return { refusal: "detached" as const };
+				if (node.matches(":disabled")) return { refusal: "disabled" as const };
+				if (node.readOnly) return { refusal: "read-only" as const };
+				const kind =
+					node.namespaceURI !== namespace
+						? undefined
+						: node.localName === "textarea"
+							? "textarea"
+							: node.localName === "input" && node.type && textTypes.includes(node.type)
+								? node.type
+								: undefined;
+				// A native text field itself must take focus. Inside a rich editor, the editing host can take it instead.
+				const active = node.getRootNode().activeElement;
+				const focused =
+					active === node ||
+					(!kind &&
+						!!active &&
+						(node.contains(active) || (active.isContentEditable === true && active.contains(node))));
+				if (!focused) {
+					// A field whose focus handler moves focus on to another text field (a picker opening its own
+					// input over it) takes typed keys there, the way a user's keys go: nothing to verify on this one.
+					// Focus some other field already held while this one never took it is no handoff.
+					const handedOff =
+						kind &&
+						!replacing &&
+						tookFocus &&
+						!!active &&
+						!active.contains(node) &&
+						// A modal dialog is no picker field: it makes the target inert. Its root is the active
+						// element's own, which the page-level modal check cannot see into when it is a shadow root.
+						!active.closest?.("dialog:modal") &&
+						active.namespaceURI === namespace &&
+						(active.localName === "textarea" ||
+							(active.localName === "input" && !!active.type && textTypes.includes(active.type)));
+					if (handedOff) return { customHost: false, handedOff: true };
+					return { refusal: kind ? ("field-unfocused" as const) : ("unfocused" as const) };
+				}
+				// A control inside a custom element (a date picker) may show text its host never submits; the caller
+				// then compares the form's submitted values around the input. Walks out of shadow roots to their hosts.
+				let customHost = false;
+				for (
+					let current: Ancestor | null = node;
+					current && !customHost;
+					current = current.parentElement ?? current.parentNode?.host ?? null
+				) {
+					customHost = current.localName?.includes("-") === true;
+				}
+				if (kind && !replacing) {
+					const selection: TextFieldSelection = {
+						kind,
+						value: node.value,
+						start: node.selectionStart,
+						end: node.selectionEnd,
+						badInput: node.validity.badInput,
+					};
+					return { selection, customHost };
+				}
+				return { customHost };
+			},
+			action === "fill",
+			TEXT_ENTRY_INPUT_TYPES,
+			HTML_NAMESPACE,
+		),
 	);
-	// Another miss (a node inside an editor, a focus handler that moved focus to a picker) keeps the handling it had.
-	if (refusal === "unfocused") await refuseCoveredTarget(handle, label, signal, { modalOnly: true, scroll: true });
-	else if (refusal) throw new ToolError(`Cannot ${action} a ${refusal} element`);
+	// A modal dialog makes the field behind it inert and may hold focus in its own field: that is no handoff.
+	if (state.handedOff) await refuseCoveredTarget(handle, label, signal, { modalOnly: true, scroll: true });
+	if (state.refusal === "unfocused" || state.refusal === "field-unfocused") {
+		await refuseCoveredTarget(handle, label, signal, { modalOnly: true, scroll: true });
+		if (state.refusal === "field-unfocused") throw new ToolError(`${label}: the field did not take focus`);
+	} else if (state.refusal === "detached") {
+		throw new ElementDetachedError(label);
+	} else if (state.refusal) {
+		throw new ToolError(`Cannot ${action} a ${state.refusal} element`);
+	}
+	return { selection: state.selection, customHost: state.customHost ?? false };
 }
 
 /**
@@ -798,16 +1132,55 @@ async function typeKeys(
 	}
 }
 
-/** Focus a text-entry target, then type `text` so an abort stops before the next key; see {@link typeKeys}. */
+/**
+ * Focus a text-entry target, then type `text` so an abort stops before the next key; see {@link typeKeys}.
+ * Inside a custom element, resolves to a warning when the field changed but nothing its form submits did
+ * ({@link checkSubmittedValues}).
+ */
 export async function typeIntoElement(
 	handle: ElementHandle,
 	text: string,
 	label: string,
 	signal?: AbortSignal,
 	options?: Readonly<KeyboardTypeOptions>,
-): Promise<void> {
-	await focusTextEntryTarget(handle, "type into", label, signal);
+): Promise<string | undefined> {
+	const { selection, customHost } = await focusTextEntryTarget(handle, "type into", label, signal);
+	const before = customHost ? await readSubmittedState(handle, label, signal) : undefined;
 	await typeKeys(handle.frame.page(), text, signal, options);
+	await confirmTypedText(handle, text, selection, label, signal);
+	return before && (await checkSubmittedValues(handle, before, label, signal));
+}
+
+/** Check a typed field holds `text` where its selection was, when that position is known. */
+async function confirmTypedText(
+	handle: ElementHandle,
+	text: string,
+	selection: TextFieldSelection | undefined,
+	label: string,
+	signal?: AbortSignal,
+): Promise<void> {
+	// Enter can submit a form. Other control characters are not necessarily text edits, either.
+	if (!text || !selection || /\p{Cc}/u.test(text)) return;
+	const { kind, value, start, end, badInput } = selection;
+	// Email, URL and number controls do not expose a selection. Only an initially empty
+	// field gives a known insertion point; typing an unfinished number can leave its value empty.
+	const expected =
+		start !== null && end !== null
+			? value.slice(0, start) + text + value.slice(end)
+			: !value && !badInput && (kind !== "number" || isNumberText(text))
+				? text
+				: undefined;
+	if (expected === undefined) return;
+	try {
+		await confirmFieldValue(handle, kind, expected, label, signal);
+	} catch (error) {
+		if (signal?.aborted) {
+			throw new TypingInterruptedError("the text was already sent and may have reached the field", {
+				cause: signal.reason,
+			});
+		}
+		throw error;
+	}
 }
 
 /**
@@ -827,6 +1200,22 @@ const PICKER_VALUE_EXAMPLES: Record<string, string> = {
 const PICKER_INPUT_TYPES = Object.keys(PICKER_VALUE_EXAMPLES);
 
 /**
+ * Run on a filled text field (`this`, an HTML `<textarea>` or text-entry `<input>`) with the value's last character: a
+ * keydown and then a keyup, each only while it is still such a field and has focus. Created in the page, they carry
+ * no text, held modifier or default action.
+ */
+const FIELD_KEY_EVENTS = `function (key) {
+	const textEntry = ${JSON.stringify(TEXT_ENTRY_INPUT_TYPES)};
+	for (const type of ["keydown", "keyup"]) {
+		const field =
+			this.namespaceURI === "http://www.w3.org/1999/xhtml" &&
+			(this.localName === "textarea" || (this.localName === "input" && textEntry.includes(this.type)));
+		if (!field || this.getRootNode().activeElement !== this) return;
+		this.dispatchEvent(new KeyboardEvent(type, { key, bubbles: true, cancelable: true, composed: true }));
+	}
+}`;
+
+/**
  * Focus a field that can take text, clear any existing value, then insert the value in one input. A colour, date, time or
  * range input gets its value set the way its picker would, and refuses one it rejects. A
  * contenteditable element has its contents selected and replaced by one text insertion (or deleted
@@ -837,17 +1226,33 @@ const PICKER_INPUT_TYPES = Object.keys(PICKER_VALUE_EXAMPLES);
  * viewport/stability/enabled preconditions wait on `requestAnimationFrame`
  * and `IntersectionObserver` callbacks that a backgrounded headless tab never
  * delivers (#12892). Typing stops at the next key once `signal` aborts.
+ *
+ * Inside a custom element, a field that changed while nothing its form submits did gets the host's value set the way
+ * its picker would, and resolves to a warning when that does not take either ({@link checkSubmittedValues}). A
+ * control outside one costs no extra page call.
  */
 export async function fillViaHandle(
 	handle: ElementHandle,
 	value: string,
 	label: string,
 	signal?: AbortSignal,
+): Promise<string | undefined> {
+	const { customHost } = await focusTextEntryTarget(handle, "fill", label, signal);
+	const before = customHost ? await readSubmittedState(handle, label, signal) : undefined;
+	await fillFocusedTarget(handle, value, label, signal);
+	return before && (await checkSubmittedValues(handle, before, label, signal));
+}
+
+/** The fill after {@link focusTextEntryTarget}: see {@link fillViaHandle}. */
+async function fillFocusedTarget(
+	handle: ElementHandle,
+	value: string,
+	label: string,
+	signal?: AbortSignal,
 ): Promise<void> {
-	await focusTextEntryTarget(handle, "fill", label, signal);
 	const prepared = await untilAborted(signal, () =>
 		handle.evaluate(
-			(el, wanted, pickerTypes) => {
+			(el, wanted, pickerTypes, textTypes, namespace) => {
 				const node = el as unknown as {
 					localName?: string;
 					type?: string;
@@ -873,7 +1278,7 @@ export async function fillViaHandle(
 					};
 					dispatchEvent(event: unknown): boolean;
 				};
-				node.focus?.();
+				if (node.isContentEditable) node.focus?.();
 				// The native setter bypasses value trackers that frameworks (React) install on the element, so
 				// they see the new value as a change instead of their own write. It is looked up past the
 				// prototypes of a customized built-in (`<input is=…>`), which do not own `value`. A page class
@@ -894,7 +1299,7 @@ export async function fillViaHandle(
 				};
 				const kind = node.type?.toLowerCase() ?? "";
 				// localName, not tagName: an XHTML page keeps the tag's lower case.
-				if (node.localName === "input" && pickerTypes.includes(kind)) {
+				if (node.namespaceURI === namespace && node.localName === "input" && pickerTypes.includes(kind)) {
 					const before = node.value ?? "";
 					// Tried on a plain input with the same type, min, max and step: a value written to the live
 					// control and then put back would still cut it off from its value attribute, and a copy of a
@@ -955,7 +1360,7 @@ export async function fillViaHandle(
 						write(wanted);
 						report();
 					}
-					return { target: "picker" as const, kind, refused };
+					return { target: "picker" as const, kind, refused, expected: actual };
 				}
 				if (node.isContentEditable) {
 					// An element inside an editing host is usually not focusable, so its host is focused. Input goes to
@@ -983,15 +1388,26 @@ export async function fillViaHandle(
 						: !range.collapsed;
 					return { target: "editable" as const, deletable };
 				}
+				const fieldKind =
+					node.namespaceURI !== namespace
+						? undefined
+						: node.localName === "textarea"
+							? "textarea"
+							: node.localName === "input" && textTypes.includes(kind)
+								? kind
+								: undefined;
+				if (fieldKind && node.getRootNode().activeElement !== node) return { target: "unfocused" as const };
 				const before = node.value;
 				if ("value" in node) write("");
 				// Inserting a value fires its own input event; an empty value inserts nothing,
 				// so report the clear itself when there was something to clear.
 				if (wanted === "" && before) report();
-				return { target: "field" as const };
+				return { target: "field" as const, kind: fieldKind };
 			},
 			value,
 			PICKER_INPUT_TYPES,
+			TEXT_ENTRY_INPUT_TYPES,
+			HTML_NAMESPACE,
 		),
 	);
 	const page = handle.frame.page();
@@ -1002,6 +1418,7 @@ export async function fillViaHandle(
 					`<input type=${prepared.kind}> does not accept ${JSON.stringify(value)}; give its value format, e.g. ${PICKER_VALUE_EXAMPLES[prepared.kind]}`,
 				);
 			}
+			await confirmFieldValue(handle, prepared.kind, prepared.expected, label, signal);
 			return;
 		case "unfocused":
 			throw new ToolError("Cannot fill an element that does not keep focus");
@@ -1009,10 +1426,41 @@ export async function fillViaHandle(
 			// One `Input.insertText` puts the whole value in with a single native input event: a newline stays text
 			// instead of pressing Enter (which submits chat forms), a controlled component sees the full value
 			// rather than re-rendering its old one between keys, and long text takes one round trip.
-			if (!value) return;
+			// It fires no key events, which pages that search as you type often wait for (`keyup`), so a text field
+			// then gets {@link FIELD_KEY_EVENTS} for the value's last code point that is not a control character. They
+			// go out without the user gesture puppeteer's `evaluate` requests, which would renew the page's user
+			// activation.
+			if (!value) {
+				if (prepared.kind) await confirmFieldValue(handle, prepared.kind, "", label, signal);
+				return;
+			}
 			throwIfAborted(signal);
 			try {
-				await untilAborted(signal, () => page.keyboard.sendCharacter(value));
+				// A leading plus is valid numeric text but Chromium may leave a number input in badInput
+				// state when it is inserted. Remove it and surrounding whitespace before native insertion.
+				const inserted =
+					prepared.kind === "number" && isNumberText(value) ? value.trim().replace(/^\+/, "") : value;
+				await untilAborted(signal, () => page.keyboard.sendCharacter(inserted));
+				let end = inserted.length;
+				while (end > 0 && /\p{Cc}/u.test(inserted.charAt(end - 1))) end--;
+				// A trailing low surrogate ends the code point its high surrogate starts.
+				const start = end > 1 && (inserted.codePointAt(end - 2) ?? 0) > 0xffff ? end - 2 : end - 1;
+				const key = inserted.slice(start, end);
+				if (key) {
+					// The insert is done; a page that navigated or dropped the field in answer has no field to tell.
+					await untilAborted(signal, () =>
+						handle.frame.client
+							.send("Runtime.callFunctionOn", {
+								objectId: handle.remoteObject().objectId,
+								functionDeclaration: FIELD_KEY_EVENTS,
+								arguments: [{ value: key }],
+							})
+							.catch(() => undefined),
+					);
+				}
+				if (prepared.kind) {
+					await confirmFieldValue(handle, prepared.kind, filledText(prepared.kind, value), label, signal);
+				}
 			} catch (error) {
 				if (signal?.aborted) {
 					throw new TypingInterruptedError("the value was already sent and may have reached the field", {
@@ -1247,7 +1695,7 @@ export async function clickQueryHandlerText(
 	label: string,
 	timeoutMs: number,
 	signal?: AbortSignal,
-	options: ClickAtOptions = {},
+	options: ClickElementOptions = {},
 ): Promise<void> {
 	const timeoutSignal = AbortSignal.timeout(timeoutMs);
 	const clickSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
@@ -1276,6 +1724,23 @@ export async function clickQueryHandlerText(
 	}
 }
 
+async function readCheckedState(handle: ElementHandle, signal?: AbortSignal) {
+	return await untilAborted(signal, () =>
+		handle.evaluate(el => {
+			const element = el as unknown as PageElement;
+			if (!element.isConnected) return null;
+			const type = element.tagName.toLowerCase() === "input" ? element.type.toLowerCase() : "";
+			if (type === "checkbox" || type === "radio") return { kind: type, checked: element.checked };
+			const role = element.getAttribute("role")?.toLowerCase() ?? "";
+			if (role === "switch" || role === "checkbox" || role === "radio") {
+				const checked = element.getAttribute("aria-checked");
+				return { kind: `aria-${role}`, checked: checked === "true" ? true : checked === "false" ? false : null };
+			}
+			return { kind: "", checked: null };
+		}),
+	);
+}
+
 /** Set a native checkable control or ARIA switch to the requested state idempotently. */
 export async function setElementChecked(
 	handle: ElementHandle,
@@ -1283,24 +1748,7 @@ export async function setElementChecked(
 	label: string,
 	signal?: AbortSignal,
 ): Promise<void> {
-	const state = (await untilAborted(signal, () =>
-		handle.evaluate(el => {
-			const element = el as unknown as PageElement;
-			if (!element.isConnected) return null;
-			const tag = element.tagName.toLowerCase();
-			const type = tag === "input" ? element.type.toLowerCase() : "";
-			const role = element.getAttribute("role")?.toLowerCase() ?? "";
-			if (tag === "input" && (type === "checkbox" || type === "radio")) {
-				const checked = element.checked;
-				return element.isConnected ? { kind: type, checked } : null;
-			}
-			if (role === "switch" || role === "checkbox" || role === "radio") {
-				const checked = element.getAttribute("aria-checked") === "true";
-				return element.isConnected ? { kind: `aria-${role}`, checked } : null;
-			}
-			return { kind: "", checked: false };
-		}),
-	)) as { kind: string; checked: boolean } | null;
+	const state = await readCheckedState(handle, signal);
 	if (state === null) throw new ElementDetachedError(label);
 	if (!state.kind) throw new ToolError(`${label} requires a checkbox, radio, or ARIA switch`);
 	if (state.checked === checked) return;
@@ -1309,30 +1757,27 @@ export async function setElementChecked(
 			handle.evaluate(el => {
 				const input = el as unknown as PageElement;
 				if (!input.isConnected) return false;
-				const page = globalThis as unknown as PageGlobals;
-				input.checked = false;
-				input.dispatchEvent(new page.Event("input", { bubbles: true }));
+				const page = globalThis as unknown as PageGlobals & { HTMLInputElement: { prototype: object } };
+				const setter = Object.getOwnPropertyDescriptor(page.HTMLInputElement.prototype, "checked")?.set;
+				setter?.call(input, false);
+				input.dispatchEvent(new page.Event("input", { bubbles: true, composed: true }));
 				input.dispatchEvent(new page.Event("change", { bubbles: true }));
 				return true;
 			}),
 		);
 		if (!applied) throw new ElementDetachedError(label);
-		return;
+	} else {
+		await clickElement(handle, label, signal);
 	}
-	await clickElement(handle, label, signal);
-	await untilAborted(signal, () =>
-		handle.evaluate((el, desired) => {
-			const element = el as unknown as PageElement;
-			const page = globalThis as unknown as PageGlobals;
-			const role = element.getAttribute("role")?.toLowerCase();
-			const current = role ? element.getAttribute("aria-checked") === "true" : element.checked;
-			if (current === desired) return;
-			if (role) element.setAttribute("aria-checked", String(desired));
-			else element.checked = desired;
-			element.dispatchEvent(new page.Event("input", { bubbles: true }));
-			element.dispatchEvent(new page.Event("change", { bubbles: true }));
-		}, checked),
-	);
+	// No fallback write: it would mask a cancelled click or a controlled widget restoring its state.
+	// Detachment after dispatch is not retryable: a second click could undo the page's own update.
+	const actual = await readCheckedState(handle, signal);
+	if (!actual || actual.kind !== state.kind) {
+		throw new ToolError(`${label}: could not verify the checked state; the control changed or was removed`);
+	}
+	if (actual.checked !== checked) {
+		throw new ToolError(`${label}: the control did not become ${checked ? "checked" : "unchecked"}`);
+	}
 }
 
 /** Draw a temporary inert outline around an element and remove it after the requested duration. */
@@ -1387,7 +1832,7 @@ export async function highlightElement(
 /**
  * Select options by string (value before label), explicit label/value, or zero-based index, as
  * `normalizeSelectOptions` returns them, so a bad choice fails before the element is looked up.
- * Return the values selected after the page's input and change handlers have run.
+ * Return the chosen option(s) after the page's input and change handlers have run ({@link SelectResult}).
  * A single `<select>` takes the first match. Unmatched choices leave it untouched.
  */
 export async function selectElementOptions(
@@ -1395,7 +1840,7 @@ export async function selectElementOptions(
 	choices: SelectOptionChoice[],
 	label: string,
 	signal?: AbortSignal,
-): Promise<string[]> {
+): Promise<SelectResult> {
 	const outcome = (await untilAborted(signal, () =>
 		handle.evaluate((el, vals) => {
 			interface SelectOption {
@@ -1446,12 +1891,12 @@ export async function selectElementOptions(
 			select.dispatchEvent(new page.Event("input", { bubbles: true }));
 			select.dispatchEvent(new page.Event("change", { bubbles: true }));
 			// The handlers ran inside dispatchEvent and may have reset the choice or replaced the options.
-			const selected = Array.from(select.options)
+			const chosen = Array.from(select.options)
 				.filter(option => option.selected)
-				.map(option => option.value);
-			return { selected };
+				.map(({ value, label, index }) => ({ value, label, index }));
+			return { selected: select.multiple ? chosen : (chosen[0] ?? null) };
 		}, choices),
-	)) as { missing: unknown[] } | { selected: string[] } | null;
+	)) as { missing: unknown[] } | { selected: SelectResult } | null;
 	if (!outcome) throw new ToolError(`${label} requires a <select> element`);
 	if ("missing" in outcome)
 		throw new ToolError(
@@ -2022,12 +2467,6 @@ async function releaseKeys(page: Page, keys: readonly KeyInput[], signal?: Abort
 	if (failure) throw failure.error;
 	throwIfAborted(signal);
 }
-
-/**
- * Where a cancelled press is released: off the page, so the press drops no drag (unless the page captured the
- * pointer), at a point no real pointer reports, so {@link CANCELLED_RELEASE_GUARD} can tell the release apart.
- */
-const CANCELLED_RELEASE_POINT = -7919;
 
 /**
  * Swallows the `click`/`auxclick` Chrome fires on the document root for a release at

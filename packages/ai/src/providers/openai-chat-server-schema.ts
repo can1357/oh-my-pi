@@ -10,7 +10,6 @@
 import { type } from "@oh-my-pi/omptype";
 import type {
 	ChatCompletionContentPart,
-	ChatCompletionCreateParams,
 	ChatCompletionMessageParam,
 	ChatCompletionMessageToolCall,
 	ChatCompletionTool,
@@ -210,7 +209,7 @@ export const openaiChatRequestSchema = type({
 	"frequency_penalty?": "number",
 	"logit_bias?": type({ "[string]": "number" }),
 	"user?": "string",
-	"reasoning_effort?": "'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'",
+	"reasoning_effort?": "'none' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'persistent'",
 	"parallel_tool_calls?": "boolean",
 	"service_tier?": "'auto' | 'default' | 'flex' | 'scale' | 'priority'",
 	"metadata?": type({ "[string]": "unknown" }),
@@ -230,12 +229,6 @@ export const openaiChatRequestSchema = type({
 	"web_search_options?": "unknown",
 });
 
-/**
- * Public types are sourced from the OpenAI SDK so the gateway stays in
- * lock-step with the canonical API surface; the schemas above are runtime
- * validators for the subset we actually accept.
- */
-export type OpenAIChatRequest = ChatCompletionCreateParams;
 export type OpenAIChatMessage = ChatCompletionMessageParam;
 export type OpenAIChatToolCall = ChatCompletionMessageToolCall;
 export type OpenAIChatTool = ChatCompletionTool;

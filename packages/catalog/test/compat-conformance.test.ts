@@ -4,54 +4,33 @@ import { getBundledModels, getBundledProviders } from "../src/models";
 
 /**
  * Providers referenced by rules that have no bundled catalog rows:
- * local runtimes, hosted-search facades, and routing-variant device peers.
- * Additions require a comment naming the runtime path that resolves them.
+ * hosted-search facades, routing-variant device peers, and live-only hosts.
+ * Endpoint types (`endpoint-type` in `providers/<id>.kdl`) are resolved at
+ * runtime through a custom provider's `providerType` (models.yml `type`) and
+ * need no entry. Additions require a comment naming the runtime path that
+ * resolves them.
  */
 const RUNTIME_ONLY_PROVIDERS = new Set([
+	// Hosted-search facades and routing-variant device peers.
 	"kimi-search",
-	"ollama",
 	"siliconflow",
 	"zai-search",
 	"synthetic-search",
-	"llama.cpp",
-	"lm-studio",
-	"litellm",
-	"vllm",
 	"openai-codex-device",
-	// Public gateway discovery via charmHyperModelManagerOptions: every row,
-	// including its tariff and effort ladder, comes from the live /v1/models
-	// snapshot, so no rows are frozen into the bundled catalog.
+	// Live (often credential- or deployment-scoped) discovery; nothing frozen into the bundle:
+	// charmHyper/singularityapi/otari/bifrost/modal ModelManagerOptions.
 	"charm-hyper",
-	// Factory has no public model-listing endpoint. Its CLI roster is a
-	// `bundle="never"` KDL seed; factoryDroidModelManagerOptions serves it
-	// offline and narrows it by account flags/org policy live.
-	"factory-droid",
-	// Both SingularityAPI rosters are live and credential-scoped (one key sees
-	// only its own product's models — the pay-as-you-go catalog or the reserved
-	// lanes), so no rows are frozen into the bundled catalog.
 	"singularityapi-dev",
 	"singularityapi-tech",
-	// Otari's roster is workspace-scoped and credential-scoped
-	// (otariModelManagerOptions discovers it live per key), so no rows are
-	// frozen into the bundled catalog.
 	"otari",
-	// Self-hosted Bifrost gateway (bifrostModelManagerOptions discovers its
-	// /v1/models roster live against BIFROST_BASE_URL), so no rows are
-	// frozen into the bundled catalog.
+	"arkanecloud",
 	"bifrost",
-	// Modal's roster is deployment- and credential-scoped
-	// (modalModelManagerOptions discovers it live per token plus endpoint),
-	// so no rows are frozen into the bundled catalog.
 	"modal",
-	// Clef judges are a `bundle="always"` KDL seed that
-	// cloudflareWorkersAiModelManagerOptions serves at runtime; the bundled
-	// catalog gains the rows at the next regeneration.
+	// KDL seeds served at runtime (factory-droid `bundle="never"`; the others gain rows at the next regen).
+	"factory-droid",
+	"refuseless",
 	"cloudflare-workers-ai",
-	// User-configured LiteLLM proxy (models.yml provider or litellm auth flow;
-	// PROXY_OPENAI_COMPAT_PROVIDERS) that forwards upstream chat templates.
-	"litellm",
-	// User-configured models.yml provider pointing at
-	// https://inference-api.nousresearch.com/v1 (NousResearch inference API).
+	// User-configured models.yml provider: the NousResearch inference API.
 	"nous",
 ]);
 
@@ -102,6 +81,7 @@ function collectReferencedProviders(): Map<string, string> {
 describe("compat rules conformance", () => {
 	test("every referenced provider id is bundled or runtime-only", () => {
 		const known = new Set<string>(getBundledProviders());
+		for (const endpointType in rules.endpointTypes) known.add(endpointType);
 		const offenders: string[] = [];
 		for (const [provider, source] of collectReferencedProviders()) {
 			if (!known.has(provider) && !RUNTIME_ONLY_PROVIDERS.has(provider)) {

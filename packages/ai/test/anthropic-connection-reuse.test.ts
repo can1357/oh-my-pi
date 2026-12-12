@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { Context, Model } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { modelFixture, userContext } from "./helpers/uai9";
 
 const SSE_EVENTS = [
 	{
@@ -63,20 +63,15 @@ afterEach(() => {
 	stop = undefined;
 });
 
-const context: Context = { messages: [{ role: "user", content: "hello", timestamp: 1 }] };
+const context: Context = userContext("hello", 1);
 
 function modelAt(baseUrl: string): Model<"anthropic-messages"> {
-	return buildModel({
+	return modelFixture({
 		id: "claude-sonnet-4-5",
 		name: "Claude Sonnet",
 		api: "anthropic-messages",
 		provider: "anthropic",
 		baseUrl,
-		reasoning: false,
-		input: ["text"],
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		contextWindow: 200_000,
-		maxTokens: 8192,
 	});
 }
 

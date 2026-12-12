@@ -5,15 +5,13 @@ import {
 	type AgentTurnEndContext,
 	createToolScopedAbortReason,
 } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, AssistantMessageEvent, Model } from "@oh-my-pi/pi-ai";
-import { GeminiHeaderRunDetector } from "@oh-my-pi/pi-ai/utils/thinking-loop";
-import { type RepeatedToolCallDetection, ToolCallLoopGuard } from "@oh-my-pi/pi-ai/utils/tool-call-loop-guard";
+import type { RepeatedToolCallDetection } from "@oh-my-pi/pi-ai/utils/tool-call-loop-guard";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
 import type { Settings } from "../config/settings";
-import geminiToolReminderTemplate from "../prompts/system/gemini-tool-call-reminder.md" with { type: "text" };
 import streamingEditRecoveryTemplate from "../prompts/system/streaming-edit-recovery.md" with { type: "text" };
 import type { CustomMessage } from "./messages";
 import type { SessionManager } from "./session-manager";
+import { SettingsToolCallLoopGuard } from "./settings-tool-call-loop-guard";
 import {
 	renderToolCallLoopRedirect,
 	TOOL_CALL_LOOP_REDIRECT_TYPE,
@@ -21,17 +19,7 @@ import {
 } from "./tool-call-loop-redirect";
 
 import { cfgEditStreamingAbort } from "../edit/settings";
-import { writeDeviceName } from "../tools/resolve";
-import {
-	cfgModelLoopGuardEnabled,
-	cfgModelLoopGuardToolCallReminder,
-	cfgModelToolCallLoopGuardEnabled,
-	cfgModelToolCallLoopGuardExemptTools,
-	cfgModelToolCallLoopGuardThreshold,
-} from "./settings";
 
-const GEMINI_HEADER_INTERRUPT_REASON = "Interrupted: emit a tool call instead of more planning";
-const GEMINI_TOOL_REMINDER_TYPE = "gemini-tool-call-reminder";
 /** Abort reason (and aborted-message `errorMessage`) for a failed streamed edit preview. */
 const STREAMING_EDIT_ABORT_REASON = "Streaming edit preview failed";
 const STREAMING_EDIT_RECOVERY_TYPE = "streaming-edit-recovery";
@@ -55,14 +43,12 @@ export interface StreamGuardsHost {
 	agent: Agent;
 	settings: Settings;
 	sessionManager: SessionManager;
-	model(): Model | undefined;
 	isDisposed(): boolean;
 	promptGeneration(): number;
 	/** Monotonic per-prompt counter; changes on each user/agent prompt start. */
 	promptSequence(): number;
 	emitNotice(level: "info" | "warning" | "error", message: string, source?: string): void;
 	schedulePostPromptTask(task: (signal: AbortSignal) => Promise<void>): void;
-	discardAssistantTurn(message: AssistantMessage): void;
 }
 
 /** Guards streamed edit calls against invalid final previews. */
@@ -197,12 +183,10 @@ export class StreamingEditGuard {
 	}
 }
 
-/** Detects cross-turn tool loops and Gemini reasoning-header runaways. */
+/** Detects cross-turn tool loops. */
 export class LoopGuards {
 	readonly #host: StreamGuardsHost;
-	#geminiHeaderDetector: GeminiHeaderRunDetector | undefined;
-	#toolCallLoopGuard: ToolCallLoopGuard | undefined;
-	#toolCallLoopGuardSettingsKey: string | undefined;
+	readonly #toolCallLoopGuard = new SettingsToolCallLoopGuard();
 
 	constructor(host: StreamGuardsHost) {
 		this.#host = host;
@@ -210,50 +194,16 @@ export class LoopGuards {
 
 	/** Records a completed turn and injects a redirect when calls repeat. */
 	recordTurn(messages: AgentMessage[], context: AgentTurnEndContext | undefined): void {
-		if (context?.message.role !== "assistant") return;
-		const detection = this.#activeToolCallLoopGuard()?.recordTurn({
-			message: context.message,
-			toolResults: context.toolResults,
-			injectedContext: (context.additionalMessages?.length ?? 0) > 0,
-		});
+		const detection = this.#toolCallLoopGuard.recordTurn(this.#host.settings, context);
 		if (detection) this.#injectToolCallLoopRedirect(messages, detection);
 	}
 
-	/** Feeds a streamed assistant event to the Gemini header-runaway detector. */
-	onAssistantEvent(message: AssistantMessage, event: AssistantMessageEvent): void {
-		if (event.type === "thinking_start") {
-			this.#geminiHeaderDetector = this.#geminiHeaderGuardActive() ? new GeminiHeaderRunDetector() : undefined;
-			return;
-		}
-		const detector = this.#geminiHeaderDetector;
-		if (!detector) return;
-		if (event.type === "thinking_delta") {
-			if (detector.push(event.delta)) this.#interruptGeminiHeaderRunaway(detector.count, message.timestamp);
-			return;
-		}
-		if (event.type === "text_start" || event.type === "toolcall_start") detector.reset();
-	}
-
-	#activeToolCallLoopGuard(): ToolCallLoopGuard | undefined {
-		if (cfgModelToolCallLoopGuardEnabled.get(this.#host.settings) !== true) {
-			this.#toolCallLoopGuard = undefined;
-			this.#toolCallLoopGuardSettingsKey = undefined;
-			return undefined;
-		}
-		const threshold = cfgModelToolCallLoopGuardThreshold.get(this.#host.settings);
-		const exemptTools = cfgModelToolCallLoopGuardExemptTools
-			.get(this.#host.settings)
-			.filter((tool): tool is string => typeof tool === "string" && tool.length > 0);
-		const settingsKey = `${threshold}:${JSON.stringify(exemptTools)}`;
-		if (!this.#toolCallLoopGuard || this.#toolCallLoopGuardSettingsKey !== settingsKey) {
-			this.#toolCallLoopGuard = new ToolCallLoopGuard({ threshold, exemptTools, exemptionAlias: writeDeviceName });
-			this.#toolCallLoopGuardSettingsKey = settingsKey;
-		}
-		return this.#toolCallLoopGuard;
-	}
-
 	#injectToolCallLoopRedirect(messages: AgentMessage[], detection: RepeatedToolCallDetection): void {
-		logger.warn("cross-turn tool-call loop detected", { toolName: detection.toolName, count: detection.count });
+		logger.warn("cross-turn tool-call loop detected", {
+			kind: detection.kind,
+			toolName: detection.toolName,
+			count: detection.count,
+		});
 		const content = renderToolCallLoopRedirect(detection);
 		const details = toolCallLoopRedirectDetails(detection);
 		const redirectMessage: CustomMessage = {
@@ -274,64 +224,5 @@ export class LoopGuards {
 			details,
 			"agent",
 		);
-	}
-
-	#geminiHeaderGuardActive(): boolean {
-		const model = this.#host.model();
-		return (
-			cfgModelLoopGuardEnabled.get(this.#host.settings) === true &&
-			cfgModelLoopGuardToolCallReminder.get(this.#host.settings) === true &&
-			model !== undefined &&
-			model.identity.class === "gemini"
-		);
-	}
-
-	#interruptGeminiHeaderRunaway(headerCount: number, targetTimestamp: number): void {
-		const model = this.#host.model();
-		logger.warn("Gemini reasoning-header runaway; interrupting to require a tool call", {
-			model: model?.id,
-			provider: model?.provider,
-			headers: headerCount,
-		});
-		this.#host.emitNotice(
-			"warning",
-			`Interrupted ${headerCount} planning headers with no tool call; reminded the model to issue one.`,
-			"loop-guard",
-		);
-		this.#host.agent.abort(GEMINI_HEADER_INTERRUPT_REASON);
-		const generation = this.#host.promptGeneration();
-		this.#host.schedulePostPromptTask(async signal => {
-			if (signal.aborted || this.#host.isDisposed() || this.#host.promptGeneration() !== generation) return;
-			await this.#host.agent.waitForIdle();
-			if (signal.aborted || this.#host.isDisposed() || this.#host.promptGeneration() !== generation) return;
-			const aborted = this.#host.agent.state.messages.findLast(
-				(message): message is AssistantMessage =>
-					message.role === "assistant" && message.timestamp === targetTimestamp,
-			);
-			if (aborted) this.#host.discardAssistantTurn(aborted);
-			const content = prompt.render(geminiToolReminderTemplate, { count: headerCount });
-			const details = { headers: headerCount };
-			this.#host.agent.appendMessage({
-				role: "custom",
-				customType: GEMINI_TOOL_REMINDER_TYPE,
-				content,
-				display: false,
-				details,
-				attribution: "agent",
-				timestamp: Date.now(),
-			});
-			this.#host.sessionManager.appendCustomMessageEntry(
-				GEMINI_TOOL_REMINDER_TYPE,
-				content,
-				false,
-				details,
-				"agent",
-			);
-			try {
-				await this.#host.agent.continue();
-			} catch (error) {
-				logger.warn("gemini tool-call reminder continue failed", { error: String(error) });
-			}
-		});
 	}
 }

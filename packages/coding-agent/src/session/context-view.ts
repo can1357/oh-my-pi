@@ -1,5 +1,5 @@
 import type { AgentMessage, Tokenizer } from "@oh-my-pi/pi-agent-core";
-import type { AnthropicServerToolContent, AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { AnthropicServerToolContent, AssistantMessage, UserContentBlock } from "@oh-my-pi/pi-ai";
 import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import {
 	CONTEXT_CATEGORIES,
@@ -9,13 +9,13 @@ import {
 	type ContextViewData,
 	type ContextViewEntry,
 	type ContextViewSourceMarker,
-} from "@oh-my-pi/pi-tui/chrome/context-view-model";
+} from "./context-view-model";
 import {
 	type ContextBreakdown,
 	claimPromptSources,
 	type SystemPromptSource,
 	toolSchemaFragments,
-} from "@oh-my-pi/pi-tui/status-line/context-usage";
+} from "./context-usage";
 import { stringifyJson } from "@oh-my-pi/pi-utils";
 import type { AgentSession } from "./agent-session";
 import { computeSessionContextBreakdown } from "./context-usage-runtime";
@@ -28,13 +28,15 @@ function opaqueSize(name: string, value: string): string {
 	return `${name} · ${value.length.toLocaleString("en-US")} chars`;
 }
 
-/** One text or image block as readable text, without retaining binary data. */
-function summarizeBlockForView(block: TextContent | ImageContent): string {
+/** One content block as readable text, without retaining binary data. */
+function summarizeBlockForView(block: UserContentBlock): string {
 	if (block.type === "text") return block.text;
-	return `[image · ${block.mimeType} · ~${Math.floor((block.data.length * 3) / 4)} bytes]`;
+	if (block.type === "image") return `[image · ${block.mimeType} · ~${Math.floor((block.data.length * 3) / 4)} bytes]`;
+	if (block.type === "audio") return `[audio · ${block.mimeType} · ~${Math.floor((block.data.length * 3) / 4)} bytes]`;
+	return `[video · ${block.videoId}]`;
 }
 
-function summarizeContentForView(content: string | readonly (TextContent | ImageContent)[]): string {
+function summarizeContentForView(content: string | readonly UserContentBlock[]): string {
 	return typeof content === "string" ? content : content.map(summarizeBlockForView).join("\n");
 }
 
@@ -360,7 +362,7 @@ function appendAssistantMessageEntries(
 function appendMessageEntries(session: AgentSession, state: SnapshotBuildState): void {
 	const tokenizer = session.agent.tokenizer;
 	const sourceMessages = session.agent.state.messages;
-	const convertedMessages = convertMessagesForContextView(sourceMessages);
+	const convertedMessages = convertMessagesForContextView(sourceMessages, session.model);
 	const latestSurvivingAssistantIndex = convertedMessages.findLastIndex(
 		({ message }) => message.role === "assistant" && isSurvivingAssistant(message, session.model ?? undefined),
 	);
@@ -421,7 +423,7 @@ function finalizeToolOutputGroups(state: SnapshotBuildState): void {
 /** Sample once on open without session hooks, provider transforms, or file I/O. */
 export function buildSessionContextView(
 	session: AgentSession,
-	breakdown: ContextBreakdown = computeSessionContextBreakdown(session, { snapcompactSavings: true }),
+	breakdown: ContextBreakdown = computeSessionContextBreakdown(session),
 ): ContextViewData {
 	const categories: ContextViewCategory[] = CONTEXT_CATEGORIES.map(({ id, label }) => ({
 		id,

@@ -1,37 +1,21 @@
-Anchored edit patch: Find quotes existing text; Replace replaces it; Insert Before/Insert After add lines without replacing it.
+Start with `@@:open path`. Put one or more operations under it; repeat the file header to edit another file in the same call. Use text from a read or the user's quote. Every hunk matches the original file, not the result of earlier hunks. Keep hunks disjoint; combine overlapping changes in one hunk or send separate calls.
 
-<ops>
-- `*** Edit File: path` opens a file; bare `*** Edit File:` continues it. Repeat for more files. Append ` all` to either opener to change every match. JSON-quote ambiguous paths.
-- `*** Find` MUST match once unless `all`. Copy exact text/indentation from the latest verbatim file read, not Markdown, diffs, or summaries. Use the smallest unique anchor; ambiguity requires parent context, NEVER retry the bare line.
-- Follow Find with `*** Replace` (complete final text; empty deletes), `*** Insert Before` (add lines before first matched line), or `*** Insert After` (add lines after last matched line). Inserts keep the match. Replacement MUST quote part of the changed line; insertion MUST quote adjacent anchor and contain new lines. Changing an anchor requires Replace. Omitting an action does not delete.
-- Headers MUST stand alone; bodies are raw lines until next header or EOF, no closing delimiter or `*** End …` line. NEVER use diff prefixes `+`/`-`/space or `@@` hunks. Edits address the original file, not positions shifted by earlier edits; an edit overlapping an earlier one applies to its result.
-- Find `…` captures omitted text: mid-line gaps stay on that line; line-end gaps span lines. Each Replace `…` re-emits the next capture. A whole `…` line without a capture errors: type those lines out. Insert `…` is literal. Avoid retyping unchanged lines: use Insert or captures.
-- Replace/Insert indentation verbatim; whitespace, operators, delimiters are NEVER repaired. A failing edit is rejected alone; the rest apply. Resend ONLY rejected edits, using any copy-ready correction verbatim; NEVER resend applied ones. “No change” means Replace already equals file text; look elsewhere. File contains a standalone edit header? Use `write`.
-</ops>
+`@@:find` takes literal old lines, then `@@:rep` takes literal new lines. Keep indentation; include distinctive surrounding lines on both sides when needed. `@@:rep` edits one unambiguous match; `@@:repn` edits every match, matching whole words for a bare identifier. A replacement header with no body rows deletes; a blank body row replaces with a blank line.
 
-<example>
-Move code: delete with empty Replace, insert ahead of an unchanged anchor:
 ```text
-*** Edit File: src/util.ts
-*** Find
-const helper = () => 1;
-*** Replace
-*** Find
-run(target);
-*** Insert Before
-const helper = () => 1;
+@@:open queue.ts
+@@:find
+function drain() {
+  flush(1);
+@@:rep
+function drain() {
+  flush(2);
+@@:find
+retrunValue
+@@:repn
+returnValue
 ```
 
-Keep skipped lines and part of a line:
-```text
-*** Edit File: src/users.ts
-*** Find
-function load(…){
-…
-return old(…);
-*** Replace
-function load(…){
-…
-return fresh(…);
-```
-</example>
+A literal `…` row on the old side captures omitted text; put `…` on the new side to reuse it. For insertion beside a unique anchor, follow its `@@:find` body with `@@:before` or `@@:after` and raw new lines.
+
+Headers start at column zero. For a literal source row equal to a header (including `@@:open path`), prefix it with `\` in the Find or action body. If that row already has leading backslashes, add one more. Other source rows are unchanged.

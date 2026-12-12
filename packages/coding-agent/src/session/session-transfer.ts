@@ -26,13 +26,7 @@ import {
 	TempDir,
 	VERSION,
 } from "@oh-my-pi/pi-utils";
-import {
-	type ArchiveMemberContent,
-	ArchiveError,
-	formatArchivePathForError,
-	readArchiveEntries,
-	writeArchive,
-} from "@oh-my-pi/pi-utils/ar";
+import type * as Archive from "@oh-my-pi/pi-utils/ar";
 import transferArrivedTemplate from "../prompts/session/transfer-arrived.md" with { type: "text" };
 import transferDepartedTemplate from "../prompts/session/transfer-departed.md" with { type: "text" };
 import transferStaleForkTemplate from "../prompts/session/transfer-stale-fork.md" with { type: "text" };
@@ -252,8 +246,9 @@ async function listFilesRecursive(dir: string): Promise<string[]> {
 /** Write a tar to a sibling staging file and rename it over `target`, so a failure leaves no partial archive. */
 async function writeArchiveAtomically(
 	target: string,
-	members: readonly (readonly [string, ArchiveMemberContent])[],
+	members: readonly (readonly [string, Archive.ArchiveMemberContent])[],
 ): Promise<void> {
+	const { writeArchive }: typeof Archive = require("@oh-my-pi/pi-utils/ar");
 	const staging = `${target}.${Snowflake.next()}.tmp`;
 	try {
 		await writeArchive(staging, "tar", members);
@@ -295,7 +290,7 @@ export async function packSession(sessionFile: string, outPath: string): Promise
 			cwd: header.cwd,
 			omp: VERSION,
 		};
-		const members: (readonly [string, ArchiveMemberContent])[] = [
+		const members: (readonly [string, Archive.ArchiveMemberContent])[] = [
 			[MANIFEST_MEMBER, `${JSON.stringify(manifest, null, 2)}\n`],
 			[SESSION_MEMBER, journal],
 		];
@@ -381,6 +376,11 @@ function parseManifest(bytes: Uint8Array, archive: string): SessionArchiveManife
  */
 async function readSessionArchive(archive: string): Promise<SessionArchiveContents> {
 	await requireFile(archive, "Archive");
+	const {
+		readArchiveEntries,
+		ArchiveError,
+		formatArchivePathForError,
+	}: typeof Archive = require("@oh-my-pi/pi-utils/ar");
 	let members: Map<string, Uint8Array>;
 	try {
 		members = await readArchiveEntries(
@@ -591,7 +591,7 @@ export async function unpackSession(archivePath: string, options: UnpackSessionO
 		await blobStore.put(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), { hash });
 	}
 
-	const staging = await TempDir.create("@omp-session-unpack-");
+	const staging = await TempDir.create("omp-session-unpack-");
 	try {
 		const stagedFile = staging.join(`${header.timestamp.replace(/[^\w-]/g, "-")}_${id}.jsonl`);
 		await Bun.write(stagedFile, contents.journal);
@@ -608,7 +608,10 @@ export async function unpackSession(archivePath: string, options: UnpackSessionO
 		}
 
 		if (diverged) {
-			const placed = await placeSession(() => SessionManager.forkFrom(stagedFile, cwd, sessionDir), arrival);
+			const placed = await placeSession(
+				() => SessionManager.forkFrom(stagedFile, cwd, sessionDir, undefined, { trigger: "transfer" }),
+				arrival,
+			);
 			logger.info("Unpacked session as a fork of a diverged local copy", { parent: id, ...placed });
 			return { ...placed, mode: "forked" };
 		}
@@ -682,7 +685,10 @@ export async function forkIfMovedAway(manager: SessionManager, sessionDir?: stri
 	if (!source) return manager;
 	const cwd = manager.getCwd();
 	await manager.close();
-	const fork = await SessionManager.forkFrom(source, cwd, sessionDir, undefined, { repairInterruptedTail: true });
+	const fork = await SessionManager.forkFrom(source, cwd, sessionDir, undefined, {
+		trigger: "transfer",
+		repairInterruptedTail: true,
+	});
 	await appendTransferNotice(fork, { kind: "forked", source, to: marker.to });
 	logger.info("Resumed a session that moved away; continuing in a fork", {
 		source,

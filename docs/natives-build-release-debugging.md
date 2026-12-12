@@ -14,12 +14,12 @@ It follows the architecture terms from `docs/natives-architecture.md`:
 
 Build side:
 
-- `BUILD.bazel` (root) — the nine `//:natives-<target>` addon targets + aggregate filegroups
+- `BUILD.bazel` (root) — the eight `//:natives-<target>` addon targets + aggregate filegroups
 - `bazel/defs.bzl` — the `native_addon` rule/transition
 - `bazel/platforms/BUILD.bazel` — one `platform()` per shipped addon
-- `bazel/variants/BUILD.bazel` — `baseline`/`modern` ISA constraint values
 - `bazel/toolchains/` — musl rustc disambiguation + the msvc cross cc toolchain (`msvc/NOTES.md`)
 - `bazel/clippy.bazelrc` — generated from `[workspace.lints]` in `Cargo.toml`
+- `bazel/lints/BUILD.bazel` — the same policy as a `rust_lint_config` opted-in crates attach
 - `MODULE.bazel`, `MODULE.bazel.lock`, `.bazelrc`, `.bazelversion` (Bazel 9.2.0)
 - `scripts/bazel-natives.ts` — the canonical driver (build + locate + install)
 - `crates/natives/BUILD.bazel`, `crates/natives/Cargo.toml`
@@ -35,18 +35,17 @@ Package side (unchanged runtime/packaging):
 
 ### 1) `//:natives-<target>` addon targets
 
-Root `BUILD.bazel` instantiates one `native_addon` per Bazel-built `(platform, arch, ISA-variant)`:
+Root `BUILD.bazel` instantiates one `native_addon` per Bazel-built `(platform, arch, libc)`:
 
 | Target                               | Platform                                    | Canonical output                      |
 | ------------------------------------ | ------------------------------------------- | ------------------------------------- |
-| `//:natives-linux-x64-baseline`      | `//bazel/platforms:linux-x64-baseline`      | `pi_natives.linux-x64-baseline.node`  |
-| `//:natives-linux-x64-modern`        | `//bazel/platforms:linux-x64-modern`        | `pi_natives.linux-x64-modern.node`    |
+| `//:natives-linux-x64`      | `//bazel/platforms:linux-x64`      | `pi_natives.linux-x64.node`  |
 | `//:natives-linux-arm64`             | `//bazel/platforms:linux-arm64`             | `pi_natives.linux-arm64.node`         |
-| `//:natives-linux-musl-x64-baseline` | `//bazel/platforms:linux-musl-x64-baseline` | `pi_natives.linux-x64-baseline.node`  |
+| `//:natives-linux-musl-x64` | `//bazel/platforms:linux-musl-x64` | `pi_natives.linux-x64.node`  |
 | `//:natives-linux-musl-arm64`        | `//bazel/platforms:linux-musl-arm64`        | `pi_natives.linux-arm64.node`         |
-| `//:natives-darwin-x64-baseline`     | `//bazel/platforms:darwin-x64-baseline`     | `pi_natives.darwin-x64-baseline.node` |
+| `//:natives-darwin-x64`     | `//bazel/platforms:darwin-x64`     | `pi_natives.darwin-x64.node` |
 | `//:natives-darwin-arm64`            | `//bazel/platforms:darwin-arm64`            | `pi_natives.darwin-arm64.node`        |
-| `//:natives-win32-x64-baseline`      | `//bazel/platforms:win32-x64-baseline`      | `pi_natives.win32-x64-baseline.node`  |
+| `//:natives-win32-x64`      | `//bazel/platforms:win32-x64`      | `pi_natives.win32-x64.node`  |
 | `//:natives-win32-arm64`             | `//bazel/platforms:win32-arm64`             | `pi_natives.win32-arm64.node`         |
 
 Notes:
@@ -65,9 +64,9 @@ Notes:
 - `@rules_rust//rust/settings:lto=thin`
 - extra rustc flag `-Ccodegen-units=16`; non-Darwin builds use `-Cstrip=symbols`, while Darwin uses `-Cstrip=none` and linker stripping (`-Wl,-x,-S`) to avoid rust-objcopy corrupting newer Mach-O dylibs.
 
-This mirrors the old cargo `ci` profile. Because the profile lives **in the transition**, a bare `bazel build //:natives-<t>` is always release-grade regardless of `-c`, and every addon shares one cache entry per (platform, source) pair. The rule then symlinks the produced shared library to the loader's canonical `pi_natives.<platform>-<arch>[-<variant>].node` name, scoped under the rule name (`bazel-bin/natives-<t>/…`) so gnu/musl outputs with identical basenames cannot collide at the package level.
+This mirrors the old cargo `ci` profile. Because the profile lives **in the transition**, a bare `bazel build //:natives-<t>` is always release-grade regardless of `-c`, and every addon shares one cache entry per (platform, source) pair. The rule then symlinks the produced shared library to the loader's canonical `pi_natives.<platform>-<arch>.node` name, scoped under the rule name (`bazel-bin/natives-<t>/…`) so gnu/musl outputs with identical basenames cannot collide at the package level.
 
-Per-target codegen that is not part of the transition lives in `crates/natives/BUILD.bazel` `rustc_flags` selects: `-Ctarget-cpu=x86-64-v2` (baseline) / `x86-64-v3` (modern) via `//bazel/variants`, the napi link args (`-Wl,-undefined,dynamic_lookup` on macOS, `-Wl,-z,nodelete` on linux — `build.rs`/`napi_build::setup()` is deliberately not wired in), `-Ctarget-feature=-crt-static` for musl, and `-Ctarget-feature=+crt-static` for win32 msvc, x64 and arm64 (paired with the `static_link_msvcrt` cc feature enabled in the `native_addon` transition so the C deps compile `/MT` in lock-step — the shipped `.node` then imports no `VCRUNTIME140.dll` from the VC++ Redistributable). The Cargo host path applies the same `+crt-static` policy to local Windows ARM64 builds in `build-bindings.ts`.
+Per-target codegen that is not part of the transition lives in `crates/natives/BUILD.bazel` `rustc_flags` selects: `-Ctarget-cpu=x86-64-v2` for x64 (`@platforms//cpu:x86_64`), the napi link args (`-Wl,-undefined,dynamic_lookup` on macOS, `-Wl,-z,nodelete` on linux — `build.rs`/`napi_build::setup()` is deliberately not wired in), `-Ctarget-feature=-crt-static` for musl, and `-Ctarget-feature=+crt-static` for win32 msvc, x64 and arm64 (paired with the `static_link_msvcrt` cc feature enabled in the `native_addon` transition so the C deps compile `/MT` in lock-step — the shipped `.node` then imports no `VCRUNTIME140.dll` from the VC++ Redistributable). The Cargo host path applies the same `+crt-static` policy to local Windows ARM64 builds in `build-bindings.ts`.
 
 ### 3) Platforms and toolchains
 
@@ -103,8 +102,7 @@ bun scripts/gen-bazel-lock.ts --check   # bazel fetch --repo=@crates --lockfile_
 ### Building addons
 
 ```bash
-# Addon for the current host (x64 hosts pick modern vs baseline via AVX2
-# detection), installed into packages/natives/native/. The host target builds
+# Addon for the current host, installed into packages/natives/native/. The host target builds
 # through the local cargo/napi-rs backend by default; set
 # OMP_NATIVE_BUILD_BACKEND=bazel (or pass bazel args after `--`) for bazel:
 bun --cwd=packages/natives run build          # = bun ../../scripts/bazel-natives.ts host --dest native
@@ -114,7 +112,7 @@ bun run build:native
 # The driver directly — targets are //:natives-* names plus pseudo-targets
 # host / all / darwin-all:
 bun scripts/bazel-natives.ts <target>... [--dest <dir>] [-- <extra bazel args>]
-bun scripts/bazel-natives.ts linux-x64-baseline linux-x64-modern --dest packages/natives/native
+bun scripts/bazel-natives.ts linux-x64 linux-arm64 --dest packages/natives/native
 bun scripts/bazel-natives.ts darwin-all
 
 # Or bazelisk directly (outputs stay in bazel-bin, nothing is installed):
@@ -127,6 +125,12 @@ The driver builds `host` through the local cargo/napi-rs path (`packages/natives
 Building `all` into one dest would clobber gnu addons with musl ones (shared basenames) — the driver refuses; use separate invocations with separate `--dest` dirs.
 
 The driver also supports `--source <dir>` to install prebuilt outputs arranged as `natives-<target>/<canonical>.node`, without invoking Bazel. This mode cannot take extra Bazel arguments. Installation stamps a temporary copy before atomic rename; pre-stamp artifacts can remain unstamped when accepted by that path. For a host-loadable target, the driver runs a child-process load probe with a 60-second timeout and checks the reported version when stamped.
+
+### Rebuilding with Cargo in another checkout
+
+Cargo remaps compiler-generated source paths in objects, crate metadata and diagnostics. Workspace paths remain relative to the workspace root; dependency diagnostics can name virtual `/cargo/…` paths. To reuse compilations across checkouts, use a machine-local compiler cache such as `kache` as your `rustc-wrapper`. Keep each checkout's Cargo intermediates separate: build scripts still use mtimes for `rerun-if-changed` inputs, and may run even when their contents are identical. A Cargo `Compiling` line does not distinguish a compiler-cache hit from a miss; `kache explain <crate>` does.
+
+Cargo's `*.trim-paths.json` files map sanitized debug paths back to your machine. Do not distribute them. The Mach-O debug map in an unstripped development binary may also contain linker-generated object paths.
 
 ### Typedef regeneration (napi CLI, dev-only)
 
@@ -156,7 +160,7 @@ build --disk_cache=~/.cache/bazel-disk
 
 `.github/workflows/ci.yml` separates `rust_validate` from the addon jobs: `native_addons` produces the linux-x64 pair and `native_addons_cross` (non-PR only) every other target, darwin included — every addon is built on Linux. TypeScript jobs depend only on `native_addons`.
 
-**Pull requests never build or validate Rust.** Native-affecting PRs are rare enough that they don't warrant a PR-side bazel build: `rust_validate` is skipped entirely (`if: github.event_name != 'pull_request'`), and `native_addons` restores the linux-x64 pair main built for the same native sources from actions/cache (`natives-linux-x64-v1-<hash>`, hashed over every native build input: Cargo/Bazel/toolchain settings plus `crates/**` and root `BUILD.bazel`). Without an exact entry (the PR changes native inputs, or main has not built that state yet) it takes main's newest entry, and without any entry the latest `@oh-my-pi/pi-natives-linux-x64` npm release. It smoke-loads the pair, uploads it as the `natives-linux-x64` workflow artifact, and emits a notice whenever the addons are not source-matched. The loader skips its version sentinel for workspace loads, so any of these load fine under a newer checkout; a symbol added after that build is a throwing stub that names the addon and the rebuild command, rather than `undefined`. A PR whose TypeScript tests depend on its own native changes fails visibly; the Rust side is validated post-merge on main and again at release. Only main saves the cache entry (other refs' entries are unreadable elsewhere but still count against the 10 GB repo quota) and prunes all but the newest two.
+**Pull requests never build or validate Rust.** Native-affecting PRs are rare enough that they don't warrant a PR-side bazel build: `rust_validate` is skipped entirely (`if: github.event_name != 'pull_request'`), and `native_addons` restores the linux-x64 addon main built for the same native sources from actions/cache (`natives-linux-x64-v1-<hash>`, hashed over every native build input: Cargo/Bazel/toolchain settings plus `crates/**` and root `BUILD.bazel`). Without an exact entry (the PR changes native inputs, or main has not built that state yet) it takes main's newest entry, and without any entry the latest `@oh-my-pi/pi-natives-linux-x64` npm release. It smoke-loads the pair, uploads it as the `natives-linux-x64` workflow artifact, and emits a notice whenever the addons are not source-matched. The loader skips its version sentinel for workspace loads, so any of these load fine under a newer checkout; a symbol added after that build is a throwing stub that names the addon and the rebuild command, rather than `undefined`. A PR whose TypeScript tests depend on its own native changes fails visibly; the Rust side is validated post-merge on main and again at release. Only main saves the cache entry (other refs' entries are unreadable elsewhere but still count against the 10 GB repo quota) and prunes all but the newest two.
 
 On non-PR events all three jobs run on vmon sandboxes (`vmon-large/from=omp-ci`) against the shared remote cache. `rust_validate` runs:
 
@@ -175,6 +179,7 @@ bazelisk --bazelrc="$rc" build --config=rustfmt //crates/...
 ```
 
 - `--config=clippy` = rules_rust clippy aspect + `-Dwarnings`; `--config=clippy-strict` layers the generated `bazel/clippy.bazelrc` for crates with `[lints] workspace = true`.
+- Opted-in crates also set `lint_config = "//bazel/lints:workspace_lints"`. The clippy aspect applies that policy before `-Dwarnings`, so `--config=clippy` enforces workspace lints on any scheduled target even when the strict query omits a crate. `bun scripts/gen-clippy-bazelrc.ts --check` fails if a `crates/*/Cargo.toml` with `[lints] workspace = true` is missing `lint_config` or defines a target (such as a `rust_binary` outside the strict list) that `.github/workflows/ci.yml` does not schedule for Clippy.
 - `--config=clippy-ported` retains zero rustc warnings while allowing the clippy groups permitted by the ported `omp-builtins` manifest.
 - `--config=rustfmt` = rustfmt aspect against the workspace `rustfmt.toml`.
 
@@ -196,6 +201,8 @@ Single source of truth for cache wiring, emitted as a bazelrc fragment (its `rc`
 
 ### Release binary builds and publishing
 
+When `release_metadata.is-release` is true (including a main push with its release tag), CI signs on Linux with `scripts/codesign.ts` as Stencil Labs, Inc.: the certificate chain is `scripts/codesign-chain.pem`, its private key stays in Cloud KMS (HSM, project `stencil-base`), and the job reaches that key as the `codesign-ci` service account by exchanging its GitHub OIDC token (workload identity federation, limited to this repository and `stencil-hq/monorepo`), so no signing secret is stored in Actions. It checks every signature before it writes a file: the certificate's validity, KMS's signature against it, and the timestamp's signature and chain. Each Windows `release_binary` leg Authenticode-signs its stamped `pi_natives.win32-*.node` before embedding it, then the final `omp-windows-x64.exe` or `omp-windows-arm64.exe`; `release_native_leaves` publishes those signed addons in the win32 npm leaves; `release_github` writes `SHA256SUMS.txt.p7s`, a detached, timestamped CMS signature over the checksum manifest. That is five KMS signatures per release: two executables, two addons, one manifest. At renewal, replace `codesign-chain.pem` (a reissue onto a new key also changes `keyVersion` in `codesign.ts`). The release's signing mode decides what a failed signature does: `best-effort` (the default) ships that file unsigned (or the release without `SHA256SUMS.txt.p7s`) when Cloud KMS or the timestamp authority fails it, the step showing as failed in the run; `required` fails the release, and smoke then also fails an unsigned Windows file; `skip` signs nothing. `bun scripts/release.ts patch --signing required` writes it into the release commit (a `Signing:` line in its message, which `release_metadata` reads); a manual dispatch takes its `signing` input instead. A file is replaced atomically only after those checks pass, so it is either verifiably signed or left as built. Tagged canary releases use the same signing flow; PRs and non-release pushes do not sign. Native Windows smoke checks the publisher and timestamp of a signed executable before launch and of the addon it extracts; an unsigned one only warns. The GitHub release also attests `SHA256SUMS.txt` using Actions OIDC. See [Install](../README.md#install) for verification.
+
 Binary builds are build-only and run in parallel with the test fan-out. `release_binary` builds every binary on one `ubuntu-22.04` image (bun cross-compiles every target) and needs only the two addon jobs, whose workflow artifacts supply its addons. The darwin legs then sign with `scripts/ci-macos-sign.sh` (rcodesign: Developer ID + notarization when the `APPLE_*` secrets exist, ad hoc otherwise; see `docs/macos-signing-notarization.md`). Before publishing, the `release_smoke` matrix downloads each binary on its own platform and runs `--version` and `--smoke-test`: `ubuntu-22.04` / `ubuntu-24.04-arm` for linux (musl inside an Alpine container), `macos-15-intel` / `macos-15` for darwin (after `codesign --verify --strict`, plus a not-ad-hoc assertion when the `APPLE_*` secrets exist), `windows-2025` / `windows-11-arm` for win32.
 
 ## Debugging playbook
@@ -204,20 +211,20 @@ Binary builds are build-only and run in parallel with the test fan-out. `release
 
 ```bash
 # Outputs (workspace-relative): bazel-bin/natives-<target>/pi_natives.<...>.node
-bazelisk cquery --output=files //:natives-linux-x64-baseline
+bazelisk cquery --output=files //:natives-linux-x64
 
 # What actions/flags a target produces (add the same --config flags as the build):
 bazelisk aquery 'outputs(".*\.node", deps(//:natives-linux-arm64))'
 bazelisk aquery 'mnemonic("Rustc", deps(//crates/natives:pi_natives))'
 
 # Which toolchain resolved (e.g. confirm @msvc_cc, not host cc, for win32):
-bazelisk cquery 'deps(//:natives-win32-x64-baseline)' | grep msvc_cc
+bazelisk cquery 'deps(//:natives-win32-x64)' | grep msvc_cc
 
 # Keep the sandbox dir + print the full command line of a failing action:
 bazelisk build --sandbox_debug --verbose_failures //:natives-<t>
 
 # Analyze without building (cheap cross-target sanity check):
-bazelisk build --nobuild //:natives-win32-x64-baseline
+bazelisk build --nobuild //:natives-win32-x64
 ```
 
 `scripts/bazel-natives.ts` streams bazel stderr live and repeats a 40-line tail on failure; when its cquery step fails it falls back to the `bazel-bin` path convention.
@@ -243,7 +250,7 @@ bazelisk build --nobuild //:natives-win32-x64-baseline
 - **msvc repos:** the ~2 GiB LLVM download is sha256-pinned and repository-cache backed; the ~1 GiB xwin CRT/SDK splat is fetched from the Microsoft CDN inside the repo rule and is **not** repo-cache backed — a cold output base re-downloads it unless `OMP_XWIN_CACHE_DIR` and the repo contents cache hold it (CI: both baked into the `omp-ci` template). Microsoft advances the VS channel payload over time, so remote-cache hit rates for win32 actions degrade gracefully after an MS bump (same property the previous cross toolchain had). Win32 link actions also don't share cache entries across host OSes (linux vs mac clang binaries).
 - Cache layout, policies and poisoning boundary: `infra/docs/03-caching.md`.
 
-## Target/variant model and naming conventions
+## Target model and naming conventions
 
 ## Platform tag
 
@@ -251,27 +258,18 @@ Both build and runtime use platform tag:
 
 `<platform>-<arch>` (example: `darwin-arm64`, `linux-x64`).
 
-## Variant model (x64 only)
+## ISA floor (x64 only)
 
-x64 supports CPU variants, encoded as `//bazel/variants` constraint values on the platform (baseline → `-Ctarget-cpu=x86-64-v2`, modern → `x86-64-v3`):
-
-- `modern` (AVX2-capable path)
-- `baseline` (fallback)
-
-Non-x64 uses a single default artifact with no variant suffix. There is no build-time variant _switch_: each variant is its own `//:natives-*` target, and the `host` pseudo-target picks modern vs baseline via AVX2 detection.
+Every x64 target ships one addon built for the x86-64-v2 floor: `crates/natives/BUILD.bazel` adds `-Ctarget-cpu=x86-64-v2 -Ztune-cpu=generic` when the target cpu is `@platforms//cpu:x86_64`. The generic tuning matters for the runtime-dispatched AVX2 code: the x86-64-v2 CPU model tunes for Sandy Bridge, which splits 256-bit loads in half. Hot paths that benefit from AVX2 or newer extensions select them at runtime through CPU-feature detection inside the Rust code, so one binary serves every x64 CPU. Non-x64 targets use the target's default CPU features.
 
 ### Output filenames
 
-- x64: `pi_natives.<platform>-<arch>-modern.node` or `...-baseline.node`
-- non-x64: `pi_natives.<platform>-<arch>.node`
-
-Runtime x64 candidate order also includes the unsuffixed default filename after the selected variant candidates.
+Every target: `pi_natives.<platform>-<arch>.node`. musl addons reuse the gnu filename (`linux-musl-x64` → `pi_natives.linux-x64.node`).
 
 ## Runtime flags
 
 - `PI_NATIVES_DIR`: overrides the native addon extraction/staging root before XDG/default paths; the loader appends the package version. Values are trimmed, `~`-expanded, and normalized; empty or relative values are ignored. Downloaded tree-sitter grammars live in its `grammars/` subdirectory, which the loader passes to the addon and version cleanup leaves alone; other application data stays at its usual location. The directory must be writable only by the user(s) running `omp`: reuse checks only the file size, and the version sentinel is read after the addon is loaded, so a same-sized file planted by another user would be loaded.
-  A directory shared by several `omp` versions is subject to the normal stale-version cleanup: a newer version's successful load removes older version directories idle for ten minutes, so a long-running older-version run whose directory was deleted re-extracts on its next fresh process start.
-- `PI_NATIVE_VARIANT`: x64 runtime override; valid values are `modern` and `baseline`. Invalid values are ignored; the inherited variant cache is consulted before detection.
+  A directory shared by several `omp` versions is subject to the normal stale-version cleanup: a newer version's successful load removes older version directories idle for ten minutes that no running process of the same user still uses. Processes of other users cannot be inspected, so in a directory shared between users an older-version run of another user can lose its directory and re-extract on its next fresh process start.
 - `PI_DEBUG_STARTUP`: writes synchronous `[startup] native:…` markers to stderr around loader entry, embedded extraction, candidate loads, and native Tokio runtime installation; use it to localize startup hangs.
 - `PI_COMPILED`: compiled-mode signal. Release compilation constant-folds `process.env.PI_COMPILED` to `"true"`; a populated embedded-addon manifest and Bun embedded URL markers also signal compiled mode.
 
@@ -281,10 +279,9 @@ Runtime x64 candidate order also includes the unsuffixed default filename after 
 
 1. **Init**: the platform tag comes from the compile target (`CROSS_TARGET` for local builds, the release matrix entry for release builds, else the host).
 2. **Candidate set**:
-   - x64 looks for `modern` and `baseline` files;
-   - non-x64 looks for one default file.
-3. **Validate availability**: at least one expected file must exist in `packages/natives/native`.
-4. **Validate release and generate frames + manifest**: every available addon must contain the current version stamp or legacy version sentinel. Compress each addon into its own in-memory `native/<addon>.node.zst` zstd frame (level 19, variants in parallel) and build an in-memory `native/embedded-addon.js` replacement with package version, filenames, decompressed sizes, and frame paths.
+   - every platform looks for one `pi_natives.<tag>.node` file.
+3. **Validate availability**: that file must exist in `packages/natives/native`.
+4. **Validate release and generate frames + manifest**: the addon must contain the current version stamp or legacy version sentinel. Compress it into an in-memory `native/<addon>.node.zst` zstd frame (level 19) and build an in-memory `native/embedded-addon.js` replacement with platform tag, package version, and one `file` entry (filename, decompressed size, content hash, frame path).
 5. **Runtime extraction ready** for compiled mode.
 
 The frames are a pure function of the addon bytes: no container, file names, or timestamps. A release whose addon only changes its version stamp therefore embeds nearly identical bytes, so consecutive binaries differ only where the addon did. Do not reintroduce tar/gzip or per-build metadata into the embedded data.
@@ -301,7 +298,7 @@ Typical local loop:
 2. In a workspace checkout, loader skips npm leaf packages and resolves package-local `native/` then executable-dir candidates per filename. Installed packages probe the platform leaf first.
 3. Generated declarations in `native/index.d.ts` describe the public TS API. The default Cargo-backed host build regenerates them; after a Rust API change, `build:bindings` explicitly performs the same generation.
 4. On Windows package installs, the loader first copies a `node_modules` addon into the versioned cache so a running process does not lock the file Bun must replace during a later global update.
-5. After a successful load, older `major.minor.patch` cache directories with mtime at least ten minutes old are removed best-effort; cleanup failures never abort startup.
+5. After a successful load, older `major.minor.patch` cache directories with mtime at least ten minutes old and not in use by the same user's running processes are removed best-effort; cleanup failures never abort startup.
 
 ## Shipped/compiled binary workflow
 
@@ -316,7 +313,7 @@ In compiled mode (`PI_COMPILED`, Bun embedded URL markers, or populated embedded
    - package/executable directories.
 4. The first successfully loaded addon that passes release validation (including legacy identity/compatibility rules) is returned.
 
-This is why packaging + runtime loader expectations must align: filenames, platform tags, CPU variants, and embedded manifest version must match what `native/loader-state.js` probes.
+This is why packaging + runtime loader expectations must align: filenames, platform tags, and embedded manifest version must match what `native/loader-state.js` probes.
 
 ## JS API ↔ Rust export mapping (build sanity subset)
 
@@ -353,10 +350,9 @@ Generated declarations currently include exports from these Rust modules:
 | ---------------------------------------------------------------------- | ------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `Cannot find module` or dynamic library load error for every candidate | Missing release artifact, wrong platform tag, or stale compiled cache                       | Inspect loader error list and `packages/natives/native` filenames | Build correct target (`bun scripts/bazel-natives.ts <t> --dest packages/natives/native`); delete stale cache for the package version |
 | Export is missing at runtime but present in TypeScript                 | Stale `.node` loaded, generated declarations newer than binary, or Rust export not compiled | Require the actual candidate and inspect `Object.keys(mod)`       | Rebuild native package and remove stale candidate/cache paths                                                                        |
-| x64 machine loads baseline when modern expected                        | `PI_NATIVE_VARIANT=baseline`, no AVX2 detected, or modern file unavailable                  | Check env and filenames in `native/`                              | Build and ship the modern target (`bun scripts/bazel-natives.ts linux-x64-modern --dest packages/natives/native`)                    |
 | gnu addon overwritten by musl (or vice versa)                          | Both built into one dest — they share canonical basenames by design                         | Compare `bazel-bin/natives-<t>/` sources vs installed file        | Separate invocations with separate `--dest` dirs (release matrix already does this)                                                  |
 | Compiled binary fails after upgrade                                    | Stale extracted cache, embedded frame/size mismatch, or embedded manifest version mismatch  | Inspect `<getNativesDir()>/<version>` and loader error list       | Delete versioned cache for the package version; regenerate embedded frames/manifest during packaging                                 |
-| Binary build fails with `No native addons found`                       | Required platform artifact was not built before embedding                                   | Check expected list in error text                                 | Build at least one expected artifact for the target, then rerun the binary build                                                     |
+| Binary build fails with `No native addon found for <tag>: expected <path>` | Required platform artifact was not built before embedding | Check the expected path in the error text | Build the target's addon, then rerun the binary build |
 
 ## Operational commands
 
@@ -364,8 +360,8 @@ Generated declarations currently include exports from these Rust modules:
 # Addon for the current host, installed into packages/natives/native/
 bun --cwd=packages/natives run build
 
-# Explicit targets (x64 variants are separate targets, not env switches)
-bun scripts/bazel-natives.ts linux-x64-modern linux-x64-baseline --dest packages/natives/native
+# Explicit targets
+bun scripts/bazel-natives.ts linux-x64 linux-arm64 --dest packages/natives/native
 
 # Raw bazel (output: bazel-bin/natives-<t>/pi_natives.<...>.node)
 bazelisk build //:natives-darwin-arm64
@@ -385,7 +381,7 @@ When `omp-natives` is built inside the robomp orchestrator (`python/robomp/`), w
 
 The cache captures the following files from `packages/natives/native/` under the computed key. Correct reuse assumes the worktree contents of keyed paths match committed `HEAD`; because the key ignores uncommitted changes, a build from a dirty keyed path can otherwise be captured under and later reused from the unchanged key:
 
-- `pi_natives.<platform>-<arch>[-variant].node` (glob `pi_natives.*.node`)
+- `pi_natives.<platform>-<arch>.node` (glob `pi_natives.*.node`)
 - `index.d.ts`
 - `index.js`
 - `embedded-addon.js`
@@ -403,7 +399,7 @@ The key is `sha256` over `(path \t git-tree-hash \n)` pairs for the following in
 4. `rust-toolchain.toml`
 5. `packages/natives` (whole subtree — build script, `scripts/*`, package.json)
 
-Tree hashes come from one `git cat-file --batch-check` invocation against `HEAD`; paths missing from `HEAD` fold in as a fixed null hash so the key stays deterministic across repos that don't ship every input. The target suffix is `<platform>-<arch>` on non-x64. On x64 it is `<platform>-<arch>-<TARGET_VARIANT>`, or `<platform>-<arch>-host` when `TARGET_VARIANT` is unset; the Python cache does not perform AVX2 detection.
+Tree hashes come from one `git cat-file --batch-check` invocation against `HEAD`; paths missing from `HEAD` fold in as a fixed null hash so the key stays deterministic across repos that don't ship every input. The target suffix is `<platform>-<arch>`, matching the addon basename.
 
 Anything outside this input set (Bazel definition files such as `MODULE.bazel`/`BUILD.bazel`, host glibc, env vars other than the target suffix) is **not** in the key. The content hashes also describe committed `HEAD`, not uncommitted worktree changes. Delete the relevant cache entry after an out-of-key or uncommitted build-input change; committing a change under one of the five keyed paths produces a new key automatically.
 
@@ -446,4 +442,4 @@ Workspaces that hardlinked a `.node` before GC retain access via the kernel inod
 - Everything: `rm -rf /data/cache/pi-natives/*` (preserve the root so its setgid mode survives).
 - Stuck lock: `rm /data/cache/pi-natives/<repo-slug>/.lock` (only when no orchestrator process is touching the repo).
 
-For a fixed target suffix, a committed `HEAD` change under `crates/`, `Cargo.lock`, `Cargo.toml`, `rust-toolchain.toml`, or `packages/natives/` produces an automatic miss. Changing platform/architecture, or `TARGET_VARIANT` on x64, also selects a different key. Merely editing an uncommitted worktree changes neither the `HEAD` hashes nor the key.
+For a fixed target suffix, a committed `HEAD` change under `crates/`, `Cargo.lock`, `Cargo.toml`, `rust-toolchain.toml`, or `packages/natives/` produces an automatic miss. Changing platform/architecture also selects a different key. Merely editing an uncommitted worktree changes neither the `HEAD` hashes nor the key.

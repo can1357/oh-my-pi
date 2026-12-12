@@ -28,15 +28,24 @@ use parking_lot::Mutex;
 use crate::{
 	bash::{
 		Deadline, Event, ExitStatus, ExtProc, FdRef, File, FileKind, Fs, IntrinsicId, Invocation,
-		ModeId, NativeRef, OsHandle, ResolveCtx, Resolved, Rlimit, Signal, SpawnFuture, SpawnSpec,
-		StdFd, StdioSpec, SystemTimeLike, Task, Timer, TtyInfo, UserInfo, Verdict,
+		JobToken, Lineage, ModeId, NativeRef, OsHandle, PipeMirror, ProcUsage, ResolveCtx, Resolved,
+		Rlimit, Signal, SpawnFuture, SpawnSpec, StdFd, StdioSpec, SystemTimeLike, Task, Timer,
+		TtyInfo, UnitAdmission, UnitIo, UnitStart, UserInfo, Verdict,
 	},
+	commands::{self, SessionCommands},
 	output_decode,
-	sys::{End, Exits, NativeSpawner, OutputDecoding, Relays, Sessions, SpawnConfig, StdFile},
+	sys::{
+		End, Exits, NativeSpawner, OutputDecoding, Relays, Sessions, SpawnChanges, SpawnConfig,
+		StdFile,
+	},
+	taps::PipeTaps,
 	tools::{SpawnLog, ToolConfig},
+	units::{Admission, Units},
 };
 
 mod loopback;
+mod python;
+mod touch;
 mod urls;
 
 /// Time between TERM and KILL when a running external is abandoned (a cancel
@@ -49,8 +58,9 @@ pub const TERM_GRACE: Duration = Duration::from_secs(1);
 /// through it (pi's `Shell::pids()`). Implementations must not block.
 pub trait SpawnObserver: Send + Sync {
 	/// `pid` was spawned; it leads its own session and process group, so
-	/// its process group id is `pid` too (Unix).
-	fn spawned(&self, pid: u32);
+	/// its process group id is `pid` too (Unix). `detached`: it runs in a
+	/// detached (`nohup`) tree ([`crate::bash::Lineage::detached`]).
+	fn spawned(&self, pid: u32, lineage: Lineage);
 	/// `pid`'s exit was observed, or the engine abandoned it (the spawner
 	/// then terminates it in the background).
 	fn released(&self, pid: u32);
@@ -291,29 +301,171 @@ impl File for StreamFile {
 	}
 }
 
+/// One inherited output slot rebound to a unit's pipe. Only text sinks that
+/// need platform decoding withhold their OS handle to request a decoding relay.
+struct UnitFile {
+	inner:  Box<dyn File>,
+	fd:     StdFd,
+	decode: bool,
+	key:    usize,
+}
+
+impl File for UnitFile {
+	fn unit_output(&self) -> Option<StdFd> {
+		Some(self.fd)
+	}
+
+	fn poll_read(&mut self, cx: &mut Context<'_>, buf: &mut [u8]) -> Poll<io::Result<usize>> {
+		self.inner.poll_read(cx, buf)
+	}
+
+	fn poll_write(&mut self, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+		self.inner.poll_write(cx, buf)
+	}
+
+	fn poll_flush(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+		self.inner.poll_flush(cx)
+	}
+
+	fn seek(&mut self, pos: io::SeekFrom) -> io::Result<u64> {
+		self.inner.seek(pos)
+	}
+
+	fn kind(&self) -> FileKind {
+		self.inner.kind()
+	}
+
+	fn os_handle(&self) -> Option<OsHandle> {
+		self.inner.os_handle()
+	}
+
+	fn os_output_handle(&self) -> Option<OsHandle> {
+		if self.decode {
+			None
+		} else {
+			self.inner.os_output_handle()
+		}
+	}
+
+	fn output_key(&self) -> Option<(usize, i32)> {
+		Some((self.key, -1))
+	}
+
+	fn dup(&self) -> io::Result<Box<dyn File>> {
+		Ok(Box::new(Self {
+			inner:  self.inner.dup()?,
+			fd:     self.fd,
+			decode: self.decode,
+			key:    self.key,
+		}))
+	}
+}
+
+/// The last reader closes stream zero, even when stdout and stderr were
+/// separate pipes.
+struct UnitDrain(std::sync::Weak<dyn PipeMirror>);
+impl Drop for UnitDrain {
+	fn drop(&mut self) {
+		if let Some(m) = self.0.upgrade() {
+			m.close();
+		}
+	}
+}
+
+type Cut = tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<()>>;
+
+async fn drain_unit(
+	mut reader: crate::sys::OsPipe,
+	drain: Arc<UnitDrain>,
+	mut forward: Option<Box<dyn File>>,
+	mut cut: Option<tokio::sync::oneshot::Receiver<tokio::sync::oneshot::Sender<()>>>,
+) {
+	use std::future::poll_fn;
+	let mut buf = vec![0; 16 * 1024];
+	let mut boundary: Option<tokio::sync::oneshot::Sender<()>> = None;
+	let mut left = 0;
+	loop {
+		if left == 0
+			&& let Some(ack) = boundary.take()
+		{
+			forward = None;
+			let _ = ack.send(());
+		}
+		let want = if left > 0 {
+			left.min(buf.len())
+		} else {
+			buf.len()
+		};
+		let read = poll_fn(|cx| reader.poll_read(cx, &mut buf[..want]));
+		let read = if let Some(rx) = &mut cut {
+			tokio::select! {
+				biased;
+				ack = rx => {
+					cut = None;
+					boundary = ack.ok();
+					left = reader.available().unwrap_or(0);
+					continue;
+				},
+				r = read => r,
+			}
+		} else {
+			read.await
+		};
+		let n = match read {
+			Ok(0) => break,
+			Ok(n) => n,
+			Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+			Err(_) => break,
+		};
+		left = left.saturating_sub(n);
+		if let Some(m) = drain.0.upgrade() {
+			m.write(&buf[..n]);
+		}
+		if let Some(sink) = &mut forward {
+			let mut off = 0;
+			while off < n {
+				match poll_fn(|cx| sink.poll_write(cx, &buf[off..n])).await {
+					Ok(0) | Err(_) => {
+						forward = None;
+						break;
+					},
+					Ok(count) => off += count,
+				}
+			}
+		}
+		tokio::task::consume_budget().await;
+	}
+}
+
 /// pi's [`crate::bash::Host`]: the given filesystem, a process-group spawner,
 /// per-command standard streams, and no OS signal, fd or terminal state of
 /// the host process.
 pub struct PiHost {
-	fs:       Box<dyn Fs + Send>,
+	fs:                   Box<dyn Fs + Send>,
+	pub(crate) units:     Units,
+	pub(crate) observing: Option<Admission>,
+	capture_cuts:         Vec<Cut>,
 	/// Launches externals; a spawn that waits on the filesystem provider
 	/// carries a clone.
-	launcher: Launcher,
+	launcher:             Launcher,
 	/// pi's commands that are host callouts ([`crate::tools`]).
-	tools:    ToolConfig,
-	runtime:  tokio::runtime::Handle,
-	start:    Instant,
-	random:   RandomState,
-	draws:    u64,
+	tools:                ToolConfig,
+	runtime:              tokio::runtime::Handle,
+	start:                Instant,
+	random:               RandomState,
+	draws:                u64,
 	/// [`crate::bash::Host::user`], read once.
-	user:     OnceCell<UserInfo>,
+	user:                 OnceCell<UserInfo>,
 	/// The omp-vfs filesystem behind `fs`, when there is one: what an
 	/// external's URL arguments and working directory alias.
-	vfs:      Option<crate::vfs::VfsFs>,
+	vfs:                  Option<crate::vfs::VfsFs>,
 	/// Mirrors the pipeline pipes of the command being run.
-	pipe_tap: Option<Arc<dyn crate::bash::PipeTap>>,
+	pipe_tap:             Option<Arc<dyn crate::bash::PipeTap>>,
 	/// Observes the events of the command being run.
-	events:   Option<Arc<dyn crate::bash::EventSink>>,
+	events:               Option<Arc<dyn crate::bash::EventSink>>,
+	/// Collectors for touch routes and the externals running under them
+	/// ([`touch`]).
+	touch_active:         Arc<touch::TouchActive>,
 }
 
 /// What launching an external needs of a [`PiHost`], owned and cheap to
@@ -360,7 +512,8 @@ impl Launcher {
 		match stdio {
 			StdioSpec::Inherit(os) => self.streams.is_text(*os).then_some(TextSink::Run),
 			StdioSpec::Pipe(fd) => {
-				(fd.is_capture() || fd.observes_output()).then(|| TextSink::Capture(fd.clone()))
+				(fd.is_capture() || fd.observes_output() || fd.unit_output().is_some())
+					.then(|| TextSink::Capture(fd.clone()))
 			},
 			StdioSpec::Null | StdioSpec::Closed | StdioSpec::File(_) => None,
 		}
@@ -400,6 +553,7 @@ impl Launcher {
 					TextSink::Run => true,
 					TextSink::Capture(fd) => {
 						fd.is_capture()
+							|| (fd.unit_output().is_some() && !fd.observes_output())
 							|| (fd.observes_output() && self.streams.text.load(Ordering::Acquire))
 					},
 				};
@@ -412,9 +566,19 @@ impl Launcher {
 		Ok(())
 	}
 
-	/// Start the external `spec` names, now. Text routing and the observer
-	/// see a spawn only once it succeeded.
-	fn launch(&self, mut spec: SpawnSpec<'_>) -> io::Result<Box<dyn ExtProc>> {
+	/// Start the external `spec` names, now, with the agent's
+	/// `PYTHONUNBUFFERED` only for a Python launcher ([`python`]). Text
+	/// routing and the observer see a spawn only once it succeeded.
+	fn launch(
+		&self,
+		spec: SpawnSpec<'_>,
+		changes: Option<SpawnChanges>,
+	) -> io::Result<Box<dyn ExtProc>> {
+		let scoped = python::scoped_env(spec.path, spec.env);
+		let mut spec = match &scoped {
+			Some(env) => SpawnSpec { env, ..spec },
+			None => spec,
+		};
 		let observed = spec.stdio[1..]
 			.iter()
 			.chain(spec.extra_fds.iter().map(|(_, stdio)| stdio))
@@ -425,15 +589,22 @@ impl Launcher {
 			self.route_text(&mut spec, relays, self.decoding.is_none())?;
 		}
 		let lineage = spec.lineage;
-		let mut child = self.spawner.spawn(spec)?;
+		// Custody of observed work belongs to its controller. Dropping its
+		// native handle (including at external-host exit) is not cancellation.
+		spec.lineage.detached |= lineage.unit.is_some();
+		let mut child = if self.spawns.measured(lineage.label) {
+			self.spawner.spawn_measured_tracked(spec, changes)?
+		} else {
+			self.spawner.spawn_tracked(spec, changes)?
+		};
 		if let Some(relays) = relays {
 			child = relays.wrap(child);
 		}
-		self.spawns.record(lineage, child.pid());
+		child = self.spawns.track(lineage, child);
 		Ok(match &self.observer {
 			Some(observer) => {
 				let pid = child.pid();
-				observer.spawned(pid);
+				observer.spawned(pid, lineage);
 				Box::new(Observed { child, observer: Arc::clone(observer), released: false })
 			},
 			None => child,
@@ -468,6 +639,7 @@ impl PiHost {
 					// from waiter threads.
 					exits: Exits::Thread,
 					umask: None,
+					warm_python: sessions == Sessions::Detach,
 				}),
 				streams:  StdStreams::default(),
 				observer: None,
@@ -481,13 +653,34 @@ impl PiHost {
 			draws: 0,
 			user: OnceCell::new(),
 			vfs: None,
+			units: Units::default(),
+			observing: None,
+			capture_cuts: Vec::new(),
 			pipe_tap: None,
 			events: None,
+			touch_active: Arc::default(),
 		}
 	}
 
-	/// Decode what externals write into a text sink with `decoding` instead
-	/// of the host default.
+	/// Stop forwarding to the old run once bytes already in each unit pipe
+	/// reach its sink. Do not wait for outstanding writers to exit.
+	pub(crate) async fn finish_unit_capture(&mut self) {
+		let mut pending = Vec::new();
+		for cut in self.capture_cuts.drain(..) {
+			let (ack, done) = tokio::sync::oneshot::channel();
+			if cut.send(ack).is_ok() {
+				pending.push(done);
+			}
+		}
+		// Each pump forwards just its snapshot of bytes already written, not
+		// until EOF. Later writes go only to its unit, not the next run.
+		for done in pending {
+			let _ = done.await;
+		}
+	}
+
+	/// Decode external text output with `decoding` instead of the platform
+	/// default.
 	pub fn set_output_decoding(&mut self, decoding: Option<Arc<dyn OutputDecoding>>) {
 		self.launcher.decoding = decoding;
 	}
@@ -496,12 +689,20 @@ impl PiHost {
 	/// program or working directory the filesystem backs with a host file is
 	/// handed to the external as that file (see [`PiHost::spawn`]).
 	pub fn set_vfs(&mut self, vfs: Option<crate::vfs::VfsFs>) {
+		// Each route reports to the filesystem it was registered for.
+		self.touch_active.close_routes();
 		self.vfs = vfs;
 	}
 
 	/// The omp-vfs filesystem slot set by [`PiHost::set_vfs`].
 	pub const fn vfs(&self) -> Option<&crate::vfs::VfsFs> {
 		self.vfs.as_ref()
+	}
+
+	/// Retire every touch route; idle ones unregister at once, busy ones when
+	/// their last external exits.
+	pub fn close_touch_routes(&self) {
+		self.touch_active.close_routes();
 	}
 
 	/// Mirror the pipeline pipes of the commands run from now on to `tap`
@@ -534,6 +735,13 @@ impl PiHost {
 		self.tools.speech.set(speech);
 	}
 
+	/// Resolve the names of `commands` for the commands run from now on,
+	/// after pi's extras and before shell functions, aliases and `PATH`;
+	/// `None`: no session commands.
+	pub fn set_commands(&self, commands: Option<SessionCommands>) {
+		self.tools.commands.set(commands);
+	}
+
 	/// The standard streams the shell's fds 0, 1 and 2 forward to.
 	pub const fn streams(&self) -> &StdStreams {
 		&self.launcher.streams
@@ -564,7 +772,9 @@ impl crate::bash::Host for PiHost {
 	/// pi's order ([`crate::extras`]): the engine's intrinsics (`suspend`
 	/// withheld), the tools (`timeout`, `nohup`, `git`, the extras that run
 	/// command lines), the other extras, the shells the engine runs itself
-	/// (`sh`, `bash`, `zsh`: [`loopback`]), then `PATH`. A name with a slash
+	/// (`sh`, `bash`, `zsh`: [`loopback`]), the run's session commands
+	/// ([`crate::commands`], which the engine asks for before functions and
+	/// aliases: [`Self::preempts_functions`]), then `PATH`. A name with a slash
 	/// is only ever a path; `exec` searches `PATH` without asking.
 	fn resolve(&mut self, name: &BStr, mode: ModeId, why: ResolveCtx) -> Resolved {
 		if why.has_slash {
@@ -586,41 +796,53 @@ impl crate::bash::Host for PiHost {
 		if crate::sys::shebang::is_self_shell(name) {
 			return Resolved::SelfShell;
 		}
+		if let Some(command) = self.tools.commands.lookup(name) {
+			return Resolved::Device(command);
+		}
 		Resolved::NotFound
 	}
 
-	/// On Windows, a utility written in the syntax of the System32 program it
-	/// shadows (`find /c /v ""`, `sort /r`, `timeout /t 5`, `whoami /all`)
-	/// goes to `PATH`'s program of that name ([`crate::cmd_dialect`]).
-	/// Elsewhere, an extra given an option it does not implement (`ps --forest`,
-	/// `tar --hard-dereference`) goes to `PATH`'s program, which may have it;
-	/// with none there the extra runs and reports the option. Windows' `PATH`
-	/// programs of those names are System32's, a different command language.
-	/// A shell command line the engine's own shell does not stand in for
+	/// An extra or tool written for the program it shadows
+	/// ([`crate::extras::defers_to_path`]), or a tool given an option it does
+	/// not implement (`time -o`), goes to `PATH`'s program of that name. A
+	/// shell command line the engine's own shell does not stand in for
 	/// (`bash -i`, restricted mode) goes to `PATH`'s shell
 	/// ([`loopback::needs_program`]).
 	fn defers_to_path(&mut self, name: &BStr, argv: &[BString]) -> bool {
 		if crate::sys::shebang::is_self_shell(name) {
 			return loopback::needs_program(argv, self.launcher.streams.on_terminal());
 		}
-		(cfg!(windows)
-			&& crate::cmd_dialect::speaks_shadowed_program(name, argv.get(1..).unwrap_or_default()))
-			|| (!cfg!(windows)
-				&& omp_builtins::extras::lacks_option(
-					&name.to_str_lossy(),
-					argv
-						.iter()
-						.map(|arg| arg.to_str_lossy().into_owned())
-						.collect(),
-				))
+		crate::extras::defers_to_path(name, argv)
+			|| (!cfg!(windows) && crate::tools::lacks_option(name, argv))
 	}
 
-	/// Runs the extra `cmd` names on the runtime ([`crate::extras::ExtraTask`]),
-	/// or refuses `suspend`.
+	/// [`crate::extras::prefers_background_program`]. `nohup` stays the tool:
+	/// only it detaches its operand from the cancel and the teardown
+	/// (`PATH`'s `nohup` would die with them), and its `$!` already names the
+	/// operand's process.
+	fn prefers_background_program(&mut self, name: &BStr, resolved: &Resolved) -> bool {
+		crate::extras::prefers_background_program(name, resolved)
+	}
+
+	/// The run's session commands ([`crate::commands`]) come before shell
+	/// functions and aliases of their names, so nothing the persistent shell
+	/// defined earlier stands in for one.
+	fn preempts_functions(&mut self, name: &BStr) -> bool {
+		self.tools.commands.lookup(name).is_some()
+	}
+
+	/// Runs the extra `cmd` names ([`crate::extras::ExtraTask`]) on the
+	/// extras' runtime ([`ToolConfig::runtime`], else the host's), or the
+	/// run's session command it names ([`crate::commands`]), or refuses
+	/// `suspend`.
 	fn start(&mut self, cmd: &NativeRef, inv: Invocation<'_>) -> io::Result<Box<dyn Task>> {
 		if *cmd == crate::extras::SUSPEND {
 			let [_, _, stderr] = inv.stdio;
 			return Ok(Box::new(crate::extras::Refusal::new(b"suspend", stderr)));
+		}
+		if commands::is_command(*cmd) {
+			let commands = self.tools.commands.get().ok_or(io::ErrorKind::NotFound)?;
+			return Ok(Box::new(commands.start(&self.runtime, *cmd, inv)?));
 		}
 		let name = crate::extras::native_name(*cmd).ok_or(io::ErrorKind::NotFound)?;
 		let mut invocation = crate::extras::invocation(
@@ -634,7 +856,8 @@ impl crate::bash::Host for PiHost {
 		);
 		// The table's spelling selects the extra (`sg` stays `sg`).
 		name.clone_into(&mut invocation.name);
-		Ok(Box::new(crate::extras::ExtraTask::start(&self.runtime, invocation)))
+		let runtime = self.tools.runtime.as_ref().unwrap_or(&self.runtime);
+		Ok(Box::new(crate::extras::ExtraTask::start(runtime, invocation)))
 	}
 
 	/// pi's extras keep no state across a snapshot ([`Task::checkpoint`] is
@@ -658,20 +881,53 @@ impl crate::bash::Host for PiHost {
 	/// the spawn's descriptors, and launches (routing, observer and all)
 	/// only after the resolution succeeded, so dropping it earlier spawns
 	/// nothing. Any other spawn launches at once and returns a ready future.
+	///
+	/// While the environment names a touch route, the filesystem reports what
+	/// the externals changed once the last of them exits ([`touch`]).
 	fn spawn(&mut self, spec: SpawnSpec<'_>) -> SpawnFuture {
+		// Every external launches through here: the filesystem's sink hears
+		// that the run left the process.
+		if let Some(vfs) = &self.vfs {
+			vfs.filesystem()
+				.note_access(omp_vfs::FileAccess::Execute, None);
+		}
+		let log = self
+			.vfs
+			.as_ref()
+			.and_then(|vfs| touch::TouchLog::start(spec.env, vfs.filesystem(), &self.touch_active));
+		// Use one baseline when a pipeline mixes syscalls and daemon-reported
+		// writes. The ovnfs CLI can auto-start a daemon that would inherit
+		// seccomp for its lifetime; its worktree mutations come through the touch
+		// channel instead.
+		let changes = if crate::sys::has_seccomp_tracking() && !touch::starts_ovnfs(&spec) {
+			match &log {
+				Some(log) => Some(SpawnChanges::Shared(log.collector())),
+				None => self
+					.vfs
+					.as_ref()
+					.and_then(|vfs| vfs.filesystem().change_collector())
+					.map(SpawnChanges::Child),
+			}
+		} else {
+			None
+		};
+		let logged = move |child: io::Result<Box<dyn ExtProc>>| match log {
+			Some(log) => child.map(|child| log.watch(child)),
+			None => child,
+		};
 		let Some(fs) = self
 			.vfs
 			.as_ref()
 			.filter(|_| urls::names_url(&spec))
 			.map(crate::vfs::VfsFs::filesystem)
 		else {
-			return Box::pin(std::future::ready(self.launcher.launch(spec)));
+			return Box::pin(std::future::ready(logged(self.launcher.launch(spec, changes))));
 		};
 		let launcher = self.launcher.clone();
 		let (names, rest) = urls::split(spec);
 		Box::pin(async move {
 			let hosted = urls::resolve(&fs, &names).await?;
-			rest.launch(&hosted, |spec| launcher.launch(spec))
+			logged(rest.launch(&hosted, |spec| launcher.launch(spec, changes)))
 		})
 	}
 
@@ -709,8 +965,98 @@ impl crate::bash::Host for PiHost {
 		}
 	}
 
-	fn pipe_tap(&mut self) -> Option<Arc<dyn crate::bash::PipeTap>> {
-		self.pipe_tap.clone()
+	fn pipe_tap(&mut self, unit: Option<JobToken>) -> Option<Arc<dyn crate::bash::PipeTap>> {
+		match unit {
+			Some(token) => self
+				.units
+				.streams(token)
+				.map(|s| s as Arc<dyn crate::bash::PipeTap>),
+			None => self.pipe_tap.clone(),
+		}
+	}
+
+	fn unit_started(&mut self, unit: &UnitStart<'_>) -> UnitAdmission {
+		if unit.parent.is_none() && self.observing.is_none() {
+			return UnitAdmission::Untracked;
+		}
+		let origin = match self.units.admission(unit, self.observing) {
+			Ok(Some(a)) => a,
+			Ok(None) => return UnitAdmission::Untracked,
+			Err(message) => return UnitAdmission::Refused { message },
+		};
+		let streams = Arc::new(PipeTaps::new());
+		let output = streams.open_output();
+		let drain = Arc::new(UnitDrain(Arc::downgrade(&output)));
+		let mut make = |fd| -> io::Result<UnitFile> {
+			let (reader, writer) = crate::sys::pump_pipe(false)?;
+			let sink = self
+				.observing
+				.filter(|a| a.run == origin.run)
+				.map(|_| self.streams().file(fd, self.events.clone(), self.start));
+			let file = StdFile::new(writer);
+			let key = Arc::as_ptr(&drain).addr();
+			let cut = sink.as_ref().map(|_| {
+				let (tx, rx) = tokio::sync::oneshot::channel();
+				if self.capture_cuts.len() == self.capture_cuts.capacity() {
+					self.capture_cuts.retain(|tx| !tx.is_closed());
+				}
+				self.capture_cuts.push(tx);
+				rx
+			});
+			self
+				.runtime
+				.spawn(drain_unit(reader, drain.clone(), sink, cut));
+			Ok(UnitFile {
+				inner: Box::new(file),
+				fd,
+				decode: origin.text && self.launcher.decoding.is_some(),
+				key,
+			})
+		};
+		let captured = (|| -> io::Result<UnitIo> {
+			let stdout = unit.std_out.then(|| make(StdFd::Stdout)).transpose()?;
+			let stderr = if unit.std_err
+				&& origin.text
+				&& let Some(out) = &stdout
+			{
+				Some(UnitFile {
+					inner:  out.inner.dup()?,
+					fd:     StdFd::Stderr,
+					decode: out.decode,
+					key:    out.key,
+				})
+			} else {
+				unit.std_err.then(|| make(StdFd::Stderr)).transpose()?
+			};
+			Ok(UnitIo {
+				stdout: stdout.map(|f| Box::new(f) as Box<dyn File>),
+				stderr: stderr.map(|f| Box::new(f) as Box<dyn File>),
+			})
+		})();
+		match captured {
+			Ok(io) => match self.units.start(unit, origin, streams, output) {
+				Ok(Some(token)) => UnitAdmission::Tracked { token, io },
+				Ok(None) => UnitAdmission::Untracked,
+				Err(message) => UnitAdmission::Refused { message },
+			},
+			Err(e) => UnitAdmission::Refused {
+				message: format!("omp: could not capture background job: {e}").into(),
+			},
+		}
+	}
+
+	fn unit_identified(
+		&mut self,
+		token: JobToken,
+		number: Option<u32>,
+		pid: Option<u32>,
+		detached: bool,
+	) {
+		self.units.identify(token, number, pid, detached);
+	}
+
+	fn unit_ended(&mut self, token: JobToken, status: i32) {
+		self.units.ended(token, status);
 	}
 
 	fn fs(&mut self) -> &mut dyn Fs {
@@ -936,6 +1282,10 @@ impl Observed {
 }
 
 impl ExtProc for Observed {
+	fn take_custody(&mut self) {
+		self.child.take_custody();
+	}
+
 	fn pid(&self) -> u32 {
 		self.child.pid()
 	}
@@ -956,6 +1306,10 @@ impl ExtProc for Observed {
 
 	fn cont(&mut self) -> io::Result<()> {
 		self.child.cont()
+	}
+
+	fn usage(&mut self) -> Option<ProcUsage> {
+		self.child.usage()
 	}
 }
 

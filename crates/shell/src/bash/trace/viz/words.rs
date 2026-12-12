@@ -8,6 +8,7 @@ use crate::bash::syntax::{
 		ArrayElem, Assign, AssignValue, CommandKind, Cond, CondExpr, List, Param, ParamName, ParamOp,
 		Part, Pipeline, Seq, Subscript, Word, WordPart,
 	},
+	zsh_text,
 };
 
 pub struct WordPrinter<'a> {
@@ -89,7 +90,14 @@ impl WordPrinter<'_> {
 				|value| value.to_string(),
 			),
 			Part::Compound(e) => self.elements(e),
-			Part::BadSubst(v) | Part::Zsh(v) => text(v),
+			Part::BadSubst(v) => text(v),
+			// Token bytes (0x83..) are not UTF-8; show the source text they stand
+			// for.
+			Part::Zsh(v) => {
+				let mut out = Vec::new();
+				zsh_text(v, &mut out);
+				String::from_utf8_lossy_owned(out)
+			},
 			Part::BadComsub(c) => text(c.text()),
 			Part::DroppedQuote => "\"".into(),
 		}
@@ -286,7 +294,7 @@ impl WordPrinter<'_> {
 	pub fn condition(&self, c: CondExpr<'_>) -> String {
 		match c.get() {
 			Cond::Word(w) => format!("nonempty({})", self.word(w)),
-			Cond::Not(c) => format!("not ({})", self.condition(c)),
+			Cond::Not(c) => format!("!({})", self.condition(c)),
 			Cond::Group(c) => format!("({})", self.condition(c)),
 			Cond::And(a, b) => format!("({} and {})", self.condition(a), self.condition(b)),
 			Cond::Or(a, b) => format!("({} or {})", self.condition(a), self.condition(b)),
@@ -313,7 +321,7 @@ impl WordPrinter<'_> {
 				match op {
 					b"=~" => format!("regex({a}, {b})"),
 					b"=" | b"==" => format!("matches({a}, {b})"),
-					b"!=" => format!("not matches({a}, {b})"),
+					b"!=" => format!("!matches({a}, {b})"),
 					b"-eq" | b"-ne" | b"-lt" | b"-le" | b"-gt" | b"-ge" => {
 						format!("int({a}) {} int({b})", match op {
 							b"-eq" => "==",
@@ -419,7 +427,7 @@ impl WordPrinter<'_> {
 			.collect::<Vec<_>>()
 			.join(" ");
 		if p.bang() {
-			value = format!("not ({value})");
+			value = format!("!({value})");
 		}
 		if let Some(time) = p.time() {
 			value = format!("time{}({value})", if time.posix { "_posix" } else { "" });

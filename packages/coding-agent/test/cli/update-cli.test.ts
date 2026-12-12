@@ -8,25 +8,46 @@ import { fixedNpmRegistry } from "../../src/cli/npm-registry";
 import { getLatestRelease, runUpdateCommand } from "../../src/cli/update-cli";
 import { cfgUpdateChannel } from "../../src/modes/settings";
 import { AgentStorage } from "../../src/session/agent-storage";
+import { asGlobalFetch } from "../helpers/fetch-mock";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
+import { signedManifestRoutes, TEST_RELEASE_KEY } from "./build-manifest-fixture";
 
 const npmjs = fixedNpmRegistry();
+const NOT_FOUND = () => new Response(null, { status: 404, statusText: "Not Found" });
 
-type FetchInput = string | URL | Request;
-type FetchInit = RequestInit | BunFetchRequestInit;
+interface RecordedRequest {
+	url: string;
+	authorization: string | null;
+	signal?: AbortSignal | null;
+}
+
+/** Routes global fetch through `respond`, recording each request. */
+function stubFetch(respond: (url: string) => Response | Promise<Response>): RecordedRequest[] {
+	const requests: RecordedRequest[] = [];
+	vi.spyOn(globalThis, "fetch").mockImplementation(
+		asGlobalFetch((input, init) => {
+			const url = String(input);
+			requests.push({ url, authorization: new Headers(init?.headers).get("authorization"), signal: init?.signal });
+			return respond(url);
+		}),
+	);
+	return requests;
+}
+
+const urlsOf = (requests: RecordedRequest[]) => requests.map(request => request.url);
+
+afterEach(() => {
+	vi.restoreAllMocks();
+});
 
 describe("runUpdateCommand version source", () => {
 	const dirs: string[] = [];
 	let settingsState: SettingsTestState | undefined;
 
-	// `runUpdateCommand` initializes the global Settings singleton from the
-	// project and agent dirs; point both at a scratch dir so the host's config
-	// is never read, and drop the singleton afterwards so later files get a
-	// fresh `Settings.init()`.
+	// `runUpdateCommand` initializes the Settings singleton from project/agent dirs; keep the host config out.
 	beforeEach(async () => {
 		settingsState = beginSettingsTest();
-		const scratch = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "omp-update-settings-")));
-		dirs.push(scratch);
+		const scratch = await makeDir("omp-update-settings-");
 		setProjectDir(scratch);
 		setAgentDir(path.join(scratch, "agent"));
 	});
@@ -34,53 +55,39 @@ describe("runUpdateCommand version source", () => {
 	afterEach(async () => {
 		AgentStorage.close();
 		restoreSettingsTestState(settingsState);
-		settingsState = undefined;
 		await Promise.all(dirs.splice(0).map(dir => removeWithRetries(dir)));
 	});
 
-	/**
-	 * Make PATH a fresh directory holding only what the test puts there, so no
-	 * brew, mise, bun, npm, or omp of the host takes part in target resolution.
-	 */
-	async function isolatePath(): Promise<string> {
-		const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), "omp-update-path-")));
+	async function makeDir(prefix: string): Promise<string> {
+		const dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), prefix)));
 		dirs.push(dir);
-		process.env.PATH = dir;
 		return dir;
 	}
 
-	/** Route global fetch through `respond`, recording each request. */
-	function stubFetch(respond: (url: string) => Response): Array<{ url: string; signal?: AbortSignal | null }> {
-		const requests: Array<{ url: string; signal?: AbortSignal | null }> = [];
-		const fetchStub = Object.assign(
-			async (input: FetchInput, init?: FetchInit) => {
-				requests.push({ url: String(input), signal: init?.signal });
-				return respond(String(input));
-			},
-			{ preconnect: globalThis.fetch.preconnect },
-		);
-		vi.spyOn(globalThis, "fetch").mockImplementation(fetchStub);
-		return requests;
+	/** PATH holds only what the test puts there, so no host brew/mise/bun/npm/omp joins target resolution. */
+	async function isolatePath(): Promise<string> {
+		const dir = await makeDir("omp-update-path-");
+		process.env.PATH = dir;
+		process.env.PI_BUILD_URL = "https://build.test";
+		return dir;
 	}
 
-	function quiet(): { logs: string[] } {
+	function quiet(): string[] {
 		const logs: string[] = [];
-		vi.spyOn(console, "log").mockImplementation((...args: unknown[]) => {
+		const record = (...args: unknown[]) => {
 			logs.push(args.join(" "));
-		});
-		vi.spyOn(console, "error").mockImplementation((...args: unknown[]) => {
-			logs.push(args.join(" "));
-		});
+		};
+		vi.spyOn(console, "log").mockImplementation(record);
+		vi.spyOn(console, "error").mockImplementation(record);
 		vi.spyOn(process, "exit").mockImplementation(((code?: number) => {
 			throw new Error(`process.exit(${code}): ${logs.join("\n")}`);
 		}) as typeof process.exit);
 		vi.spyOn(cfgUpdateChannel, "get").mockReturnValue("stable");
-		return { logs };
+		return logs;
 	}
 
 	it("checks npm, with a timeout, when no standalone binary is on PATH", async () => {
 		await isolatePath();
-		process.env.PI_BUILD_URL = "https://build.test";
 		quiet();
 		const requests = stubFetch(() => Response.json({ version: "999.0.0" }));
 
@@ -91,71 +98,82 @@ describe("runUpdateCommand version source", () => {
 		for (const request of requests) expect(request.signal).toBeInstanceOf(AbortSignal);
 	});
 
+	/**
+	 * Installs a standalone `omp` on PATH and a build service offering `version`
+	 * (signed with the test release key), then runs `omp update` with `force`.
+	 */
+	async function updateStandalone(version: string, force: boolean) {
+		const ompPath = path.join(await isolatePath(), "omp");
+		const installed = "#!/bin/sh\necho omp/1.0.0\n";
+		await Bun.write(ompPath, installed);
+		await fs.chmod(ompPath, 0o755);
+		const next = `#!/bin/sh\necho omp/${version}\n`;
+		const host = await currentBuildHost();
+		const check = `https://build.test/api/products/omp/latest/${host.target}?channel=stable&from_version=${VERSION}`;
+		const file = {
+			name: OMP_BUILD.fileName(host, version),
+			size: Buffer.byteLength(next),
+			sha256: Bun.SHA256.hash(next, "hex"),
+		};
+		const signed = signedManifestRoutes("https://build.test", {
+			product: "omp",
+			version,
+			channel: "stable",
+			source: `can1357/oh-my-pi@${"b".repeat(40)}`,
+			files: [{ ...file, target: host.target }],
+		});
+		const logs = quiet();
+		const requests = stubFetch(url => {
+			if (url === check) return Response.json({ build: { version }, file, download: "https://r2.test/omp" });
+			const manifestFile = signed.get(url);
+			if (manifestFile) return new Response(manifestFile);
+			return url === "https://r2.test/omp" ? new Response(next) : NOT_FOUND();
+		});
+		const trustedKeys = OMP_BUILD.trustedKeys;
+		OMP_BUILD.trustedKeys = [TEST_RELEASE_KEY];
+		try {
+			await runUpdateCommand({ force, check: false });
+		} finally {
+			OMP_BUILD.trustedKeys = trustedKeys;
+		}
+		return { urls: urlsOf(requests), check, signed, installed, next, logs, binary: await Bun.file(ompPath).text() };
+	}
+
 	it.skipIf(process.platform === "win32")(
 		"updates a standalone binary from the build service without asking npm",
 		async () => {
-			const dir = await isolatePath();
-			const ompPath = path.join(dir, "omp");
-			await Bun.write(ompPath, "#!/bin/sh\necho omp/1.0.0\n");
-			await fs.chmod(ompPath, 0o755);
-			const next = "#!/bin/sh\necho omp/999.0.0\n";
-			const host = await currentBuildHost();
-			const { target } = host;
-			const fileName = OMP_BUILD.fileName(host, "999.0.0");
-			process.env.PI_BUILD_URL = "https://build.test";
-			const check = `https://build.test/api/products/omp/latest/${target}?channel=stable&from_version=${VERSION}`;
-			const { logs } = quiet();
-			const requests = stubFetch(url => {
-				if (url === check) {
-					return Response.json({
-						build: { version: "999.0.0" },
-						file: { name: fileName, size: Buffer.byteLength(next), sha256: Bun.SHA256.hash(next, "hex") },
-						download: "https://r2.test/omp",
-					});
-				}
-				if (url === "https://r2.test/omp") return new Response(next);
-				return new Response(null, { status: 404 });
-			});
+			const run = await updateStandalone("999.0.0", false);
 
-			await runUpdateCommand({ force: false, check: false });
+			expect(run.urls).toEqual([run.check, ...run.signed.keys(), "https://r2.test/omp"]);
+			expect(run.binary).toBe(run.next);
+			expect(run.logs.some(line => line.includes("Updated to 999.0.0"))).toBe(true);
+		},
+	);
 
-			expect(requests.map(request => request.url)).toEqual([check, "https://r2.test/omp"]);
-			expect(await Bun.file(ompPath).text()).toBe(next);
-			expect(logs.some(line => line.includes("Updated to 999.0.0"))).toBe(true);
+	it.skipIf(process.platform === "win32")(
+		"never downgrades on --force, even to a validly signed older build",
+		async () => {
+			const run = await updateStandalone("0.0.1", true);
+
+			expect(run.urls).not.toContain("https://r2.test/omp");
+			expect(run.binary).toBe(run.installed);
+			expect(run.logs.some(line => line.includes("Not downgrading to 0.0.1"))).toBe(true);
 		},
 	);
 });
 
-describe("getLatestRelease rename pointers", () => {
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
-
-	function stubRegistry(manifests: Record<string, unknown>): string[] {
-		const urls: string[] = [];
-		const fetchStub = Object.assign(
-			async (input: FetchInput) => {
-				const url = String(input);
-				urls.push(url);
-				const decoded = decodeURIComponent(url);
-				let manifest: unknown;
-				for (const pkg in manifests) {
-					if (decoded.includes(pkg)) {
-						manifest = manifests[pkg];
-						break;
-					}
-				}
-				if (!manifest) return new Response(null, { status: 404, statusText: "Not Found" });
-				return Response.json(manifest);
-			},
-			{ preconnect: globalThis.fetch.preconnect },
-		);
-		vi.spyOn(globalThis, "fetch").mockImplementation(fetchStub);
-		return urls;
+describe("getLatestRelease on the public registry", () => {
+	/** Serves the manifest of the first package name the decoded URL contains. */
+	function stubRegistry(manifests: Record<string, unknown>): RecordedRequest[] {
+		return stubFetch(url => {
+			const decoded = decodeURIComponent(url);
+			for (const pkg in manifests) if (decoded.includes(pkg)) return Response.json(manifests[pkg]);
+			return NOT_FOUND();
+		});
 	}
 
 	it("follows omp.rename to the new package and resolves version, dist, and names from its manifest", async () => {
-		const urls = stubRegistry({
+		const requests = stubRegistry({
 			"@new/omp": { version: "999.1.0", omp: { dist: "npm" } },
 			"@oh-my-pi/pi-coding-agent": {
 				version: "999.0.0",
@@ -165,264 +183,126 @@ describe("getLatestRelease rename pointers", () => {
 
 		const release = await getLatestRelease({ registries: npmjs });
 
-		expect(release.version).toBe("999.1.0");
-		expect(release.dist).toBe("npm");
-		expect(release.packages).toEqual({ pkg: "@new/omp", natives: "@new/natives" });
-		expect(urls).toEqual([
+		expect(release).toMatchObject({
+			version: "999.1.0",
+			dist: "npm",
+			packages: { pkg: "@new/omp", natives: "@new/natives" },
+		});
+		expect(urlsOf(requests)).toEqual([
 			"https://registry.npmjs.org/@oh-my-pi%2fpi-coding-agent/latest",
 			"https://registry.npmjs.org/@new%2fomp/latest",
 		]);
 	});
+
 	it("fetches the canary dist-tag when checking the canary channel", async () => {
-		const urls = stubRegistry({
-			"@oh-my-pi/pi-coding-agent": { version: "999.0.0-canary.1" },
-		});
-
+		const requests = stubRegistry({ "@oh-my-pi/pi-coding-agent": { version: "999.0.0-canary.1" } });
 		await getLatestRelease({ channel: "canary", registries: npmjs });
-
-		expect(urls).toEqual(["https://registry.npmjs.org/@oh-my-pi%2fpi-coding-agent/canary"]);
+		expect(urlsOf(requests)).toEqual(["https://registry.npmjs.org/@oh-my-pi%2fpi-coding-agent/canary"]);
 	});
 
 	it("ignores a rename pointer that cycles back to an already-visited package", async () => {
-		const urls = stubRegistry({
-			"@oh-my-pi/pi-coding-agent": {
-				version: "999.0.0",
-				omp: { rename: { package: "@oh-my-pi/pi-coding-agent" } },
-			},
+		const requests = stubRegistry({
+			"@oh-my-pi/pi-coding-agent": { version: "999.0.0", omp: { rename: { package: "@oh-my-pi/pi-coding-agent" } } },
 		});
 
 		const release = await getLatestRelease({ registries: npmjs });
 
-		expect(urls).toHaveLength(1);
-		expect(release.version).toBe("999.0.0");
-		expect(release.packages).toEqual({ pkg: "@oh-my-pi/pi-coding-agent", natives: "@oh-my-pi/pi-natives" });
+		expect(requests).toHaveLength(1);
+		expect(release).toMatchObject({
+			version: "999.0.0",
+			packages: { pkg: "@oh-my-pi/pi-coding-agent", natives: "@oh-my-pi/pi-natives" },
+		});
+	});
+
+	it("translates Bun's UnsupportedProxyProtocol fetch failure into an actionable CLI message", async () => {
+		stubFetch(() => {
+			throw new Error(
+				'UnsupportedProxyProtocol fetching "https://registry.npmjs.org/@oh-my-pi/pi-coding-agent/latest". ' +
+					"For more information, pass `verbose: true` in the second argument to fetch()",
+			);
+		});
+
+		const message = await getLatestRelease({ timeoutMs: 5000, registries: npmjs }).then(
+			() => "",
+			(e: unknown) => (e as Error).message,
+		);
+
+		// The raw fetch() instruction the CLI user cannot act on must not leak; supported schemes are named instead.
+		expect(message).not.toContain("verbose: true");
+		expect(message).not.toContain("fetch()");
+		expect(message).toMatch(/SOCKS/i);
+		expect(message).toMatch(/https?:\/\//i);
 	});
 });
 
 describe("getLatestRelease configured registry", () => {
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
-
-	const feed = () => ({
-		url: "https://npm.corp.example/api/npm/feed/",
-		source: "/home/u/.npmrc",
-		authorization: "Bearer s3cret",
+	const FEED = "https://npm.corp.example/api/npm/feed/";
+	const SHORTCUT = `${FEED}@oh-my-pi%2fpi-coding-agent/latest`;
+	const PACKUMENT = `${FEED}@oh-my-pi%2fpi-coding-agent`;
+	const feed = () => ({ url: FEED, source: "/home/u/.npmrc", authorization: "Bearer s3cret" });
+	const packument = (version: string) => ({
+		"dist-tags": { latest: version },
+		versions: { [version]: { version, omp: { dist: "binary" } } },
 	});
 
 	it("queries the configured feed with its credentials and reports it for the install pin", async () => {
-		const requests: { url: string; authorization: string | null }[] = [];
-		vi.spyOn(globalThis, "fetch").mockImplementation(
-			Object.assign(
-				async (input: FetchInput, init?: FetchInit) => {
-					requests.push({ url: String(input), authorization: new Headers(init?.headers).get("authorization") });
-					return Response.json({ version: "999.0.0" });
-				},
-				{ preconnect: globalThis.fetch.preconnect },
-			),
-		);
+		const requests = stubFetch(() => Response.json({ version: "999.0.0" }));
 
 		const release = await getLatestRelease({ registries: feed });
 
-		expect(requests).toEqual([
-			{
-				url: "https://npm.corp.example/api/npm/feed/@oh-my-pi%2fpi-coding-agent/latest",
-				authorization: "Bearer s3cret",
-			},
-		]);
-		expect(release.registry).toBe("https://npm.corp.example/api/npm/feed/");
+		expect(requests).toMatchObject([{ url: SHORTCUT, authorization: "Bearer s3cret" }]);
+		expect(release.registry).toBe(FEED);
 	});
 
-	it("falls back to the full packument when the feed does not serve the dist-tag shortcut", async () => {
-		const urls: string[] = [];
-		vi.spyOn(globalThis, "fetch").mockImplementation(
-			Object.assign(
-				async (input: FetchInput) => {
-					const url = String(input);
-					urls.push(url);
-					if (url.endsWith("/latest")) return new Response(null, { status: 404, statusText: "Not Found" });
-					return Response.json({
-						"dist-tags": { latest: "999.2.0" },
-						versions: { "999.2.0": { version: "999.2.0", omp: { dist: "binary" } } },
-					});
-				},
-				{ preconnect: globalThis.fetch.preconnect },
-			),
-		);
+	it.each([
+		["the feed does not serve the dist-tag shortcut", NOT_FOUND],
+		// A curated tag's empty packument fields must not shadow the real packument.
+		[
+			"a tagged manifest has empty packument fields",
+			() => Response.json({ version: "999.9.0", "dist-tags": {}, versions: {}, time: {} }),
+		],
+		["the shortcut returns 200 without a version", () => Response.json({ success: false, error: "not found" })],
+		["the shortcut returns 200 with a non-JSON body", () => new Response("<html>Nexus</html>", { status: 200 })],
+	])("falls back to the full packument when %s", async (_label, shortcut) => {
+		const requests = stubFetch(url => (url.endsWith("/latest") ? shortcut() : Response.json(packument("999.2.0"))));
 
 		const release = await getLatestRelease({ registries: feed });
 
-		expect(urls).toEqual([
-			"https://npm.corp.example/api/npm/feed/@oh-my-pi%2fpi-coding-agent/latest",
-			"https://npm.corp.example/api/npm/feed/@oh-my-pi%2fpi-coding-agent",
-		]);
-		expect(release.version).toBe("999.2.0");
-		expect(release.dist).toBe("binary");
-	});
-
-	it("uses the curated packument tag when a tagged manifest has empty packument fields", async () => {
-		const urls: string[] = [];
-		vi.spyOn(globalThis, "fetch").mockImplementation(
-			Object.assign(
-				async (input: FetchInput) => {
-					const url = String(input);
-					urls.push(url);
-					if (url.endsWith("/latest")) {
-						return Response.json({ version: "999.9.0", "dist-tags": {}, versions: {}, time: {} });
-					}
-					return Response.json({
-						"dist-tags": { latest: "999.2.0" },
-						versions: { "999.2.0": { version: "999.2.0", omp: { dist: "binary" } } },
-					});
-				},
-				{ preconnect: globalThis.fetch.preconnect },
-			),
-		);
-
-		const release = await getLatestRelease({ registries: feed });
-
-		expect(urls).toEqual([
-			"https://npm.corp.example/api/npm/feed/@oh-my-pi%2fpi-coding-agent/latest",
-			"https://npm.corp.example/api/npm/feed/@oh-my-pi%2fpi-coding-agent",
-		]);
-		expect(release.version).toBe("999.2.0");
-		expect(release.dist).toBe("binary");
+		expect(urlsOf(requests)).toEqual([SHORTCUT, PACKUMENT]);
+		expect(release).toMatchObject({ version: "999.2.0", dist: "binary" });
 	});
 
 	it("resolves the tagged version when the feed answers the dist-tag shortcut with the full packument", async () => {
-		const urls: string[] = [];
-		vi.spyOn(globalThis, "fetch").mockImplementation(
-			Object.assign(
-				async (input: FetchInput) => {
-					urls.push(String(input));
-					return Response.json({
-						"dist-tags": { latest: "999.3.0" },
-						versions: { "999.3.0": { version: "999.3.0", omp: { dist: "binary" } } },
-					});
-				},
-				{ preconnect: globalThis.fetch.preconnect },
-			),
-		);
+		const requests = stubFetch(() => Response.json(packument("999.3.0")));
 
 		const release = await getLatestRelease({ registries: feed });
 
-		expect(urls).toEqual(["https://npm.corp.example/api/npm/feed/@oh-my-pi%2fpi-coding-agent/latest"]);
-		expect(release.version).toBe("999.3.0");
-		expect(release.dist).toBe("binary");
-	});
-
-	it("falls back to the full packument when the shortcut returns 200 without a version", async () => {
-		const urls: string[] = [];
-		vi.spyOn(globalThis, "fetch").mockImplementation(
-			Object.assign(
-				async (input: FetchInput) => {
-					const url = String(input);
-					urls.push(url);
-					if (url.endsWith("/latest")) return Response.json({ success: false, error: "not found" });
-					return Response.json({
-						"dist-tags": { latest: "999.4.0" },
-						versions: { "999.4.0": { version: "999.4.0" } },
-					});
-				},
-				{ preconnect: globalThis.fetch.preconnect },
-			),
-		);
-
-		const release = await getLatestRelease({ registries: feed });
-
-		expect(urls).toHaveLength(2);
-		expect(release.version).toBe("999.4.0");
-	});
-
-	it("falls back to the full packument when the shortcut returns 200 with a non-JSON body", async () => {
-		const urls: string[] = [];
-		vi.spyOn(globalThis, "fetch").mockImplementation(
-			Object.assign(
-				async (input: FetchInput) => {
-					const url = String(input);
-					urls.push(url);
-					if (url.endsWith("/latest")) return new Response("<html>Nexus</html>", { status: 200 });
-					return Response.json({
-						"dist-tags": { latest: "999.5.0" },
-						versions: { "999.5.0": { version: "999.5.0" } },
-					});
-				},
-				{ preconnect: globalThis.fetch.preconnect },
-			),
-		);
-
-		const release = await getLatestRelease({ registries: feed });
-
-		expect(urls).toHaveLength(2);
-		expect(release.version).toBe("999.5.0");
+		expect(urlsOf(requests)).toEqual([SHORTCUT]);
+		expect(release).toMatchObject({ version: "999.3.0", dist: "binary" });
 	});
 
 	it("surfaces a body-read failure on the shortcut instead of retrying the packument", async () => {
-		const urls: string[] = [];
-		vi.spyOn(globalThis, "fetch").mockImplementation(
-			Object.assign(
-				async (input: FetchInput) => {
-					urls.push(String(input));
-					const body = new ReadableStream({
+		const requests = stubFetch(
+			() =>
+				new Response(
+					new ReadableStream({
 						start(controller) {
 							controller.error(new Error("connection reset mid-body"));
 						},
-					});
-					return new Response(body, { status: 200 });
-				},
-				{ preconnect: globalThis.fetch.preconnect },
-			),
+					}),
+					{ status: 200 },
+				),
 		);
 
 		await expect(getLatestRelease({ registries: feed })).rejects.toThrow("connection reset mid-body");
-		expect(urls).toHaveLength(1);
+		expect(requests).toHaveLength(1);
 	});
 
 	it("reports a missing canary dist-tag on the feed as no canary release", async () => {
-		vi.spyOn(globalThis, "fetch").mockImplementation(
-			Object.assign(
-				async (input: FetchInput) =>
-					String(input).endsWith("/canary")
-						? new Response(null, { status: 404, statusText: "Not Found" })
-						: Response.json({ "dist-tags": { latest: "1.0.0" }, versions: { "1.0.0": { version: "1.0.0" } } }),
-				{ preconnect: globalThis.fetch.preconnect },
-			),
-		);
+		stubFetch(url => (url.endsWith("/canary") ? NOT_FOUND() : Response.json(packument("1.0.0"))));
 
 		await expect(getLatestRelease({ channel: "canary", registries: feed })).rejects.toThrow(
 			"No canary release has been published",
 		);
-	});
-});
-
-describe("getLatestRelease proxy errors", () => {
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
-
-	it("translates Bun's UnsupportedProxyProtocol fetch failure into an actionable CLI message", async () => {
-		const fetchStub = Object.assign(
-			async () => {
-				throw new Error(
-					'UnsupportedProxyProtocol fetching "https://registry.npmjs.org/@oh-my-pi/pi-coding-agent/latest". ' +
-						"For more information, pass `verbose: true` in the second argument to fetch()",
-				);
-			},
-			{ preconnect: globalThis.fetch.preconnect },
-		);
-		vi.spyOn(globalThis, "fetch").mockImplementation(fetchStub);
-
-		const err = await getLatestRelease({ timeoutMs: 5000, registries: npmjs }).then(
-			() => null,
-			(e: unknown) => e as Error,
-		);
-
-		expect(err).toBeInstanceOf(Error);
-		// The raw fetch() instruction the CLI user cannot act on must not leak through.
-		expect(err?.message).not.toContain("verbose: true");
-		expect(err?.message).not.toContain("fetch()");
-		// Instead the user gets actionable guidance about supported proxy schemes.
-		expect(err?.message).toMatch(/SOCKS/i);
-		expect(err?.message).toMatch(/https?:\/\//i);
 	});
 });

@@ -1,8 +1,32 @@
-import { clearSubmittedText } from "./helpers/draft";
+import { clearSubmittedText, refuseImages, restoreDetachedDraft } from "./helpers/draft";
+import { markdownView, reportTextView } from "../modes/controllers/command-views";
+import {
+	emptyPerfReportText,
+	PERF_REPORT_USAGE,
+	parsePerfReportDays,
+	perfSummaryLine,
+	readPerfReport,
+	renderPerfReportMarkdown,
+} from "../perf/report";
+import { cfgDevPerfSampling } from "../perf/settings";
+import { PerfReportView } from "../ui/overlays/panels/perf-report";
+import { nativeRendering } from "@oh-my-pi/pi-tui";
+import { numberedChipLabel } from "../atoms/format";
+import { isUnsafeSecretName } from "../secrets/detect";
+import { normalizeSecretId } from "../secrets/id";
+import { cfgSecretsEnabled, isSecretsPasteEnabled } from "../secrets/settings";
+import {
+	formatScheduledConfirmation,
+	formatScheduledList,
+	parseScheduleCommand,
+	type PromptScheduler,
+	resolveScheduleWhen,
+} from "../session/scheduled-prompts";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
 import { journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
 import type { AgentSession } from "../session/agent-session";
 import type { SessionOAuthAccountList } from "../session/agent-session-types";
+import type { ResetUsageAccount } from "../modes/view-model/overlays/reset-usage-selector";
 import {
 	getChangelogPath,
 	parseChangelog,
@@ -10,17 +34,18 @@ import {
 	renderChangelogEntries,
 	selectChangelogEntries,
 } from "../utils/changelog";
-import { formatTokenCount, refreshStatusLine } from "./builtin-modes";
+import { jobDisplayLabel } from "../async/job-label";
 import { buildContextReportText } from "./helpers/context-report";
-import { formatCoarseDuration } from "@oh-my-pi/pi-tui/chrome/format";
-import { shortenEmbeddedPaths, truncateToWidth } from "@oh-my-pi/pi-tui/render/render-utils";
-import { buildJobTree, jobTreeGuide, jobTreeIndent } from "@oh-my-pi/pi-tui/overlays/job-tree";
-import { theme } from "@oh-my-pi/pi-tui/theme";
-import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { formatCoarseDuration } from "../modes/view-model/chrome/format";
+import { shortenEmbeddedPaths } from "../utils/render-utils";
+import { truncateToWidth } from "../utils/text-width";
+import { buildJobTree, jobTreeGuide, jobTreeIndent } from "../modes/view-model/overlays/job-tree";
+import { errorMessage, sanitizeText } from "@oh-my-pi/pi-utils";
 import { handleMcpAcp } from "./helpers/mcp";
-import { markdownFenceFor } from "../utils/markdown-fence";
+import { markdownFenceFor } from "@oh-my-pi/pi-utils/template";
 import { openLocalFileInEditor } from "../modes/local-file-editor";
-import { commandConsumed, errorMessage, parseSubcommand, usage } from "./helpers/parse";
+import { sessionModeRows } from "./helpers/session-modes";
+import { commandConsumed, parseSubcommand, usage } from "./helpers/parse";
 import {
 	describeRedeemOutcome,
 	formatResetUsageAccountLine,
@@ -28,48 +53,104 @@ import {
 	resolveResetUsageTarget,
 	toResetUsageAccounts,
 } from "./helpers/reset-usage";
-import type { ResetUsageAccount } from "@oh-my-pi/pi-tui/overlays/reset-usage-selector";
 import { matchSessionPinAccounts, toSessionPinAccounts } from "./helpers/session-pin";
-import {
-	launchStatsDashboard,
-	parseStatsDashboardArgs,
-	type StatsDashboardArgs,
-	type StatsDashboardLaunchResult,
-} from "./helpers/stats-dashboard";
-import { StatsNotice } from "@oh-my-pi/pi-tui/overlays/stats-notice";
+import { clearThen, inlineChoice, subcommands, thenClear } from "./helpers/spec-handlers";
+import { launchStatsDashboard, parseStatsDashboardArgs, type StatsDashboardArgs } from "./helpers/stats-dashboard";
 import { handleTodoAcp } from "./helpers/todo";
 import { buildUsageReportText } from "./helpers/usage-report";
-import type { SlashCommandRuntime, SlashCommandSpec } from "./types";
+import type { ParsedSlashCommand, SlashCommandRuntime, SlashCommandSpec, TuiSlashCommandRuntime } from "./types";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { StatsNotice } from "../ui/overlays/panels/stats-notice";
 
-async function handleUsageResetCommand(
-	arg: string,
-	session: AgentSession,
-	output: SlashCommandRuntime["output"],
-): Promise<void> {
+const SESSION_INPUT_HINT = "[info|delete|pin [account]|unpin]";
+const SESSION_USAGE = `Usage: /session ${SESSION_INPUT_HINT}`;
+const SECRETS_USAGE =
+	"Usage: /secrets [list | add [name] | rm <name> | rm #<n>]. Enter values only in the hidden prompt.";
+const JOBS_USAGE = "Usage: /jobs [full|kill <id>|kill all]";
+const USAGE_USAGE = "Usage: /usage [show|reset [provider/credential-id|provider/active]]";
+const SCHEDULE_INPUT_HINT = "<2h30m|14:05|reset> <prompt>";
+const SCHEDULE_USAGE = `Usage: /schedule ${SCHEDULE_INPUT_HINT}, /schedule [list] or /schedule cancel <id>|all`;
+/** Longest `/schedule reset` waits on a usage refresh before answering from what it already knows. */
+const SCHEDULE_RESET_LOOKUP_MS = 10_000;
+
+/** `/schedule cancel <id>|all`. */
+function scheduleCancelReply(target: string, scheduler: PromptScheduler): string {
+	if (target === "all") {
+		const count = scheduler.cancelAll();
+		return count === 0
+			? "No scheduled prompts to cancel."
+			: `Cancelled ${count} scheduled prompt${count === 1 ? "" : "s"}.`;
+	}
+	const id = Number(target.replace(/^#/, ""));
+	if (!target || !Number.isSafeInteger(id)) return "Usage: /schedule cancel <id>|all";
+	return scheduler.cancel(id)
+		? `Cancelled scheduled prompt #${id}.`
+		: `No scheduled prompt #${id}; /schedule lists them.`;
+}
+
+/**
+ * `/schedule`: list, cancel, or schedule the prompt written after the time. A prompt that
+ * cannot be scheduled stays in the editor so a long draft is never lost to a typo in the time.
+ */
+async function handleScheduleTui(command: ParsedSlashCommand, runtime: TuiSlashCommandRuntime): Promise<void> {
+	const { ctx } = runtime;
+	const scheduler = ctx.session.scheduledPrompts;
+	const parsed = parseScheduleCommand(command.args);
+	if (parsed.kind === "list") {
+		clearSubmittedText(runtime);
+		const text = formatScheduledList(scheduler.prompts, Date.now());
+		if (scheduler.prompts.length === 0) ctx.showStatus(text);
+		else ctx.showCommandReport({ title: "Scheduled prompts", body: () => reportTextView(text) });
+		return;
+	}
+	if (parsed.kind === "cancel") {
+		clearSubmittedText(runtime);
+		ctx.showStatus(scheduleCancelReply(parsed.target, scheduler));
+		return;
+	}
+	if (refuseImages(command, runtime)) return;
+	// Submitting already took the draft out of the editor; newer typing stays after it.
+	const keepDraft = (message: string): void => {
+		restoreDetachedDraft(ctx.composer, runtime.input?.richText ?? command.text);
+		ctx.showWarning(message);
+	};
+	if (!parsed.text) {
+		keepDraft(`Write the prompt after the time, on the same or following lines. ${SCHEDULE_USAGE}`);
+		return;
+	}
+	const when = await resolveScheduleWhen(parsed.when, Date.now(), () =>
+		ctx.session.resolveRateLimitResetAt(AbortSignal.timeout(SCHEDULE_RESET_LOOKUP_MS)),
+	);
+	if ("message" in when) {
+		keepDraft(when.message);
+		return;
+	}
+	clearSubmittedText(runtime);
+	const prompt = scheduler.add(parsed.text, when.dueAt);
+	ctx.showStatus(formatScheduledConfirmation(prompt, Date.now()));
+}
+
+/** `/usage reset [target]`: list saved rate-limit resets, or spend the one `arg` names. */
+async function usageResetReply(arg: string, session: AgentSession): Promise<string> {
 	let accounts: ResetUsageAccount[];
 	try {
 		accounts = toResetUsageAccounts(await session.listResetCredits());
 	} catch (error) {
-		await output(`Could not load saved resets: ${oneLine(errorMessage(error))}`);
-		return;
+		return `Could not load saved resets: ${oneLine(errorMessage(error))}`;
 	}
-	if (accounts.length === 0) {
-		await output("No provider accounts found. Use /login to add one.");
-		return;
-	}
+	if (accounts.length === 0) return "No provider accounts found. Use /login to add one.";
 	if (!arg.trim()) {
-		const lines = ["Saved rate-limit resets:", ...accounts.map(formatResetUsageAccountLine)];
-		lines.push("", "Spend one with `/usage reset <provider>/<credential id>` or `/usage reset <provider>/active`.");
-		await output(lines.join("\n"));
-		return;
+		return [
+			"Saved rate-limit resets:",
+			...accounts.map(formatResetUsageAccountLine),
+			"",
+			"Spend one with `/usage reset <provider>/<credential id>` or `/usage reset <provider>/active`.",
+		].join("\n");
 	}
 	const resolved = resolveResetUsageTarget(accounts, arg, "/usage reset");
-	if ("error" in resolved) {
-		await output(resolved.error);
-		return;
-	}
+	if ("error" in resolved) return resolved.error;
 	const outcome = await session.redeemResetCredit(resolved.account.target);
-	await output(oneLine(describeRedeemOutcome(outcome, resolved.account.label)));
+	return oneLine(describeRedeemOutcome(outcome, resolved.account.label));
 }
 
 /**
@@ -78,108 +159,82 @@ async function handleUsageResetCommand(
  * `AgentSession.cancelAsyncJob` the jobs sheet's `x`-to-cancel and
  * `proc://<id>/kill` use, so it can only touch jobs `/jobs` lists.
  */
-async function handleJobsKillCommand(
-	arg: string,
-	session: AgentSession,
-	output: SlashCommandRuntime["output"],
-): Promise<void> {
+function jobsKillReply(arg: string, session: AgentSession): string {
 	const target = arg.trim();
-	if (!target) {
-		await output("Usage: /jobs kill <id>|all");
-		return;
-	}
+	if (!target) return "Usage: /jobs kill <id>|all";
 	const snapshot = session.getAsyncJobSnapshot({ recentLimit: 0 });
-	if (!snapshot) {
-		await output("Async background jobs are unavailable in this session.");
-		return;
-	}
+	if (!snapshot) return "Async background jobs are unavailable in this session.";
 	if (target === "all") {
-		let cancelled = 0;
-		for (const job of snapshot.running) {
-			if (session.cancelAsyncJob(job.id)) cancelled += 1;
-		}
-		await output(
-			cancelled === 0
-				? "No running background jobs to cancel."
-				: `Cancelled ${cancelled} background job${cancelled === 1 ? "" : "s"}.`,
-		);
-		return;
+		const cancelled = snapshot.running.filter(job => session.cancelAsyncJob(job.id)).length;
+		return cancelled === 0
+			? "No running background jobs to cancel."
+			: `Cancelled ${cancelled} background job${cancelled === 1 ? "" : "s"}.`;
 	}
 	const safeTarget = truncateToWidth(sanitizeText(target).replace(/\s+/g, " ").trim(), 60);
-	if (!snapshot.running.some(job => job.id === target)) {
-		await output(`No running background job with id "${safeTarget}".`);
-		return;
-	}
-	await output(
-		session.cancelAsyncJob(target)
-			? `Cancelled background job ${safeTarget}.`
-			: `Could not cancel background job ${safeTarget}.`,
-	);
+	if (!snapshot.running.some(job => job.id === target)) return `No running background job with id "${safeTarget}".`;
+	return session.cancelAsyncJob(target)
+		? `Cancelled background job ${safeTarget}.`
+		: `Could not cancel background job ${safeTarget}.`;
 }
 
-async function handleSessionPinCommand(
-	arg: string,
-	session: AgentSession,
-	output: SlashCommandRuntime["output"],
-): Promise<void> {
-	if (session.isStreaming) {
-		await output("Cannot pin an account while the session is streaming.");
-		return;
-	}
+/** `/session pin [account]`: list the current provider's stored OAuth accounts, or pin the one `arg` names. */
+async function sessionPinReply(arg: string, session: AgentSession): Promise<string> {
+	if (session.isStreaming) return "Cannot pin an account while the session is streaming.";
 	let accountList: SessionOAuthAccountList | undefined;
 	try {
 		accountList = await session.listCurrentProviderOAuthAccounts();
 	} catch (error) {
-		await output(`Could not load provider accounts: ${errorMessage(error)}`);
-		return;
+		return `Could not load provider accounts: ${errorMessage(error)}`;
 	}
-	if (!accountList) {
-		await output("Select a model before pinning a provider account.");
-		return;
-	}
-	const provider = getOAuthProviders().find(candidate => candidate.id === accountList.provider);
-	const providerName = provider?.name ?? accountList.provider;
+	if (!accountList) return "Select a model before pinning a provider account.";
+	const { provider } = accountList;
+	const providerName = getOAuthProviders().find(candidate => candidate.id === provider)?.name ?? provider;
 	const accounts = toSessionPinAccounts(accountList.accounts);
 	if (accounts.length === 0) {
-		const source = session.modelRegistry.authStorage.keys.describe(accountList.provider, session.sessionId);
-		await output(
-			source
-				? `No stored OAuth accounts for ${providerName}. Current auth comes from ${source}.`
-				: `No stored OAuth accounts for ${providerName}. Use /login to add one.`,
-		);
-		return;
+		const source = session.modelRegistry.authStorage.keys.describe(provider, session.sessionId);
+		return source
+			? `No stored OAuth accounts for ${providerName}. Current auth comes from ${source}.`
+			: `No stored OAuth accounts for ${providerName}. Use /login to add one.`;
 	}
-
 	const selector = arg.trim();
 	if (!selector) {
-		const lines = [`OAuth accounts for ${providerName}:`];
-		for (const account of accounts) {
-			lines.push(`${account.position + 1}. ${account.label}${account.active ? " (active)" : ""}`);
-		}
-		lines.push("", "Pin one with `/session pin <number|email|account id>`.");
-		await output(lines.join("\n"));
-		return;
+		return [
+			`OAuth accounts for ${providerName}:`,
+			...accounts.map(account => `${account.position + 1}. ${account.label}${account.active ? " (active)" : ""}`),
+			"",
+			"Pin one with `/session pin <number|email|account id>`.",
+		].join("\n");
 	}
-
 	const matches = matchSessionPinAccounts(accounts, selector);
-	if (matches.length === 0) {
-		await output(`No ${providerName} account matches "${selector}".`);
-		return;
-	}
+	if (matches.length === 0) return `No ${providerName} account matches "${selector}".`;
 	if (matches.length > 1) {
-		await output(
-			`"${selector}" matches multiple ${providerName} accounts: ${matches
-				.map(account => `${account.position + 1}. ${account.label}`)
-				.join(", ")}. Use the account number.`,
-		);
-		return;
+		const listed = matches.map(account => `${account.position + 1}. ${account.label}`).join(", ");
+		return `"${selector}" matches multiple ${providerName} accounts: ${listed}. Use the account number.`;
 	}
 	const account = matches[0];
 	if (!account || !session.pinCurrentProviderOAuthAccount(account.credentialId)) {
-		await output(`${account?.label ?? selector} is no longer available to pin.`);
-		return;
+		return `${account?.label ?? selector} is no longer available to pin.`;
 	}
-	await output(`Pinned ${account.label} to this session for ${providerName}.`);
+	return `Pinned ${account.label} to this session for ${providerName}.`;
+}
+
+/** `/session unpin`: drop this session's pinned OAuth account so OMP picks the provider account again. */
+async function sessionUnpinReply(session: AgentSession): Promise<string> {
+	if (session.isStreaming) return "Cannot unpin an account while the session is streaming.";
+	let accountList: SessionOAuthAccountList | undefined;
+	try {
+		accountList = await session.listCurrentProviderOAuthAccounts();
+	} catch (error) {
+		return `Could not load provider accounts: ${errorMessage(error)}`;
+	}
+	if (!accountList) return "Select a model before unpinning a provider account.";
+	const { provider } = accountList;
+	const providerName = getOAuthProviders().find(candidate => candidate.id === provider)?.name ?? provider;
+	const pinned = toSessionPinAccounts(accountList.accounts).find(account => account.active);
+	if (!session.unpinCurrentProviderOAuthAccount()) return `No ${providerName} account is pinned to this session.`;
+	return pinned
+		? `Unpinned ${pinned.label}; ${providerName} account selection is automatic again.`
+		: `Unpinned the ${providerName} account; selection is automatic again.`;
 }
 
 /**
@@ -190,7 +245,7 @@ async function handleSessionPinCommand(
 function launchSessionStatsDashboard(
 	args: StatsDashboardArgs,
 	owner: Pick<SlashCommandRuntime, "settings" | "session" | "sessionManager">,
-): Promise<StatsDashboardLaunchResult> {
+) {
 	const judge = resolveJudge({
 		settings: owner.settings,
 		registry: owner.session.modelRegistry,
@@ -204,142 +259,305 @@ function launchSessionStatsDashboard(
 	return launchStatsDashboard(args, async () => judge);
 }
 
+/** `/jobs [full]` as plain text: one fenced block keeps the tree rails aligned. */
+function renderJobsText(session: AgentSession, full: boolean): string {
+	if (full) session.requestJobCaptions();
+	const tree = session.getAsyncJobTree();
+	if (!tree || (tree.running.length === 0 && tree.recent.length === 0)) {
+		return "No background jobs running. (Background jobs run async tools — e.g. long-running bash, debug, or task subagents that would otherwise tie up a turn. They appear here while alive and briefly after (until their result is delivered; at most ~5 minutes).)";
+	}
+	const now = Date.now();
+	const rows: string[] = [];
+	for (const row of buildJobTree([...tree.running, ...tree.recent], tree.agents, tree.rootId)) {
+		const guide = jobTreeGuide(row, currentTheme().symbols);
+		if (row.kind === "agent") {
+			rows.push(`${guide}${row.agent.id}`);
+			continue;
+		}
+		const { job } = row;
+		// A spawned subagent's task job takes the agent's id as its id and label: name it once.
+		const agent = row.agent && row.agent.id !== job.id ? ` ${row.agent.id}` : "";
+		rows.push(
+			`${guide}[${job.id}] ${job.type} (${job.status}) — ${formatCoarseDuration((job.endTime ?? now) - job.startTime)}${agent}`,
+		);
+		// What the job is for leads; full mode follows it with what the command does and the whole command.
+		const lines = full ? [job.intent, job.caption, job.command ?? job.label] : [jobDisplayLabel(job)];
+		const indent = jobTreeIndent(row, currentTheme().symbols);
+		for (const entry of lines) {
+			if (!entry) continue;
+			const text = shortenEmbeddedPaths(sanitizeText(entry));
+			if (text === job.id) continue;
+			for (const line of text.split("\n")) rows.push(`${indent}${line}`);
+		}
+	}
+	// The fence outgrows any run inside a command.
+	const body = rows.join("\n");
+	const fence = markdownFenceFor(body);
+	return ["Background Jobs", `Running: ${tree.running.length}`, "", `${fence}text`, body, fence].join("\n");
+}
+
+async function handleSecretsTui(command: ParsedSlashCommand, runtime: TuiSlashCommandRuntime): Promise<void> {
+	const { ctx } = runtime;
+	clearSubmittedText(runtime);
+	const [action, name, extra] = command.args.trim().split(/\s+/, 3);
+	if (
+		extra !== undefined ||
+		(action === "list" && name !== undefined) ||
+		(action === "rm" && name === undefined) ||
+		(action && action !== "list" && action !== "add" && action !== "rm")
+	) {
+		ctx.showWarning(SECRETS_USAGE);
+		return;
+	}
+
+	try {
+		if (!action || action === "list") {
+			const store = await ctx.session.userSecretStore;
+			const saved = store.listMeta().map(({ id }) => `  @s:${id}`);
+			const lock = currentTheme().symbols.symbol("chip.secret");
+			const ephemeral = (ctx.session.obfuscator?.getNamedSecrets() ?? [])
+				.filter(entry => entry.ephemeral && entry.n !== undefined)
+				.map(({ n }) => `  ${numberedChipLabel(lock, n)}`);
+			const source = store.encrypted ? "OS keychain" : "agent.db (OS keychain unavailable)";
+			const text = [
+				`Storage: ${source}`,
+				"Saved secrets:",
+				...(saved.length ? saved : ["  None"]),
+				"Session-only secrets:",
+				...(ephemeral.length ? ephemeral : ["  None"]),
+			].join("\n");
+			ctx.showCommandReport({ title: "Secrets", body: () => reportTextView(text) });
+			return;
+		}
+
+		if (action === "rm") {
+			// `#<n>` is how `list` and the prompt's chips show a session-only secret.
+			const sessionOnly = /^#(\d+)$/.exec(name!);
+			if (sessionOnly) {
+				const n = Number(sessionOnly[1]);
+				const obfuscator = ctx.session.obfuscator;
+				const entry = obfuscator?.getNamedSecrets().find(secret => secret.ephemeral && secret.n === n);
+				if (!obfuscator || !entry) {
+					ctx.showWarning(`Session-only secret #${n} not found.`);
+					return;
+				}
+				obfuscator.removeNamedSecret(entry.id);
+				ctx.invalidateSecretsAutocomplete();
+				ctx.showStatus(`Removed ${numberedChipLabel(currentTheme().symbols.symbol("chip.secret"), n)}`);
+				return;
+			}
+			const id = normalizeSecretId(name!);
+			if (!id || isUnsafeSecretName(name!, "")) {
+				ctx.showWarning("Invalid or unsafe secret name.");
+				return;
+			}
+			const store = await ctx.session.userSecretStore;
+			if (!store.delete(id)) {
+				ctx.showWarning("Saved secret not found.");
+				return;
+			}
+			ctx.session.obfuscator?.removeNamedSecret(id);
+			ctx.invalidateSecretsAutocomplete();
+			ctx.showStatus(`Removed @s:${id}`);
+			return;
+		}
+
+		if (!isSecretsPasteEnabled(cfgSecretsEnabled.get(ctx.settings))) {
+			ctx.showWarning("Secret protection is disabled. Change secrets.enabled to add a secret.");
+			return;
+		}
+		const rawName =
+			name ??
+			(await ctx.showHookInput("Name for the secret", "e.g. stripe-api-key", { secret: true }, { kind: "user" }));
+		if (rawName === undefined) return;
+		const id = normalizeSecretId(rawName);
+		if (!id || isUnsafeSecretName(rawName, "")) {
+			ctx.showWarning("Invalid or unsafe secret name.");
+			return;
+		}
+		const value = await ctx.showHookInput("Secret value", undefined, { secret: true }, { kind: "user" });
+		if (value === undefined) return;
+		if (!value) {
+			ctx.showWarning("A secret value cannot be empty.");
+			return;
+		}
+		if (id === normalizeSecretId(value) || isUnsafeSecretName(rawName, value)) {
+			ctx.showWarning("The name resembles a secret value. Choose a different name.");
+			return;
+		}
+		const store = await ctx.session.userSecretStore;
+		if (store.has(id) && store.get(id) !== value) {
+			if (!(await ctx.showHookConfirm("Overwrite secret?", `Replace the saved value for @s:${id}?`))) return;
+		}
+		store.set(id, value);
+		ctx.invalidateSecretsAutocomplete();
+		try {
+			await ctx.session.registerNamedSecret(id, value);
+		} catch {
+			ctx.showWarning("Secret saved, but it could not be activated in this session.");
+			return;
+		}
+		if (!store.encrypted) ctx.showWarning("Saved in agent.db (OS keychain unavailable).");
+		ctx.showStatus(`Saved @s:${id}`);
+	} catch {
+		ctx.showWarning("Could not access saved secrets.");
+	}
+}
+
 export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 	{
+		name: "secrets",
+		icon: "lock",
+		description: "Manage saved and session secrets (list, add, rm)",
+		subcommands: subcommands({
+			list: "List saved and session-only secrets",
+			add: "Save a secret using hidden input",
+			rm: ["Remove a saved secret, or a session-only one by its number", "<name>|#<n>"],
+		}),
+		subcommandOptional: true,
+		allowArgs: true,
+		handleTui: handleSecretsTui,
+	},
+	{
+		name: "schedule",
+		icon: "history",
+		description: "Send a prompt later: after a duration, at a time, or when the rate limit resets",
+		subcommands: subcommands({
+			list: "List scheduled prompts",
+			cancel: ["Cancel a scheduled prompt", "<id>|all"],
+		}),
+		subcommandOptional: true,
+		allowArgs: true,
+		getTuiAutocompleteDescription: runtime => {
+			const count = runtime.ctx.session.scheduledPrompts.prompts.length;
+			return count === 0 ? undefined : `Scheduled: ${count}`;
+		},
+		handleTui: handleScheduleTui,
+	},
+	{
 		name: "todo",
+		inline: true,
 		icon: "todo",
 		description: "View or modify the agent's todo list",
 		acpDescription: "Manage todos",
 		acpInputHint: "<subcommand>",
-		subcommands: [
-			{ name: "edit", description: "Open todos in $EDITOR (Markdown round-trip)" },
-			{ name: "copy", description: "Copy todos as Markdown to clipboard" },
-			{ name: "expand", description: "Show every phase and task in the HUD" },
-			{ name: "collapse", description: "Restore the bounded HUD preview" },
-			{ name: "export", description: "Write todos as Markdown to a file (default: TODO.md)", usage: "[<path>]" },
-			{ name: "import", description: "Replace todos from a Markdown file (default: TODO.md)", usage: "[<path>]" },
-			{
-				name: "append",
-				description: "Append a task; phase fuzzy-matched or auto-created",
-				usage: "[<phase>] <task...>",
-			},
-			{ name: "start", description: "Mark task in_progress (fuzzy-matched)", usage: "<task>" },
-			{ name: "done", description: "Mark task/phase/all completed (fuzzy-matched)", usage: "[<task|phase>]" },
-			{ name: "drop", description: "Mark task/phase/all abandoned (fuzzy-matched)", usage: "[<task|phase>]" },
-			{ name: "rm", description: "Remove task/phase/all (fuzzy-matched)", usage: "[<task|phase>]" },
-		],
+		subcommands: subcommands({
+			edit: "Open todos in $EDITOR (Markdown round-trip)",
+			copy: inlineChoice("Copy todos as Markdown to clipboard"),
+			expand: inlineChoice("Show every phase and task in the HUD"),
+			collapse: inlineChoice("Restore the bounded HUD preview"),
+			export: ["Write todos as Markdown to a file (default: TODO.md)", "[<path>]"],
+			import: ["Replace todos from a Markdown file (default: TODO.md)", "[<path>]"],
+			append: ["Append a task; phase fuzzy-matched or auto-created", "[<phase>] <task...>"],
+			start: ["Mark task in_progress (fuzzy-matched)", "<task>"],
+			done: ["Mark task/phase/all completed (fuzzy-matched)", "[<task|phase>]"],
+			drop: ["Mark task/phase/all abandoned (fuzzy-matched)", "[<task|phase>]"],
+			rm: ["Remove task/phase/all (fuzzy-matched)", "[<task|phase>]"],
+		}),
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
 			const tasks = runtime.ctx.todoPhases.flatMap(phase => phase.tasks);
 			if (tasks.length === 0) return "Todos: none";
-			const pending = tasks.filter(task => task.status === "pending").length;
-			const inProgress = tasks.filter(task => task.status === "in_progress").length;
-			const completed = tasks.filter(task => task.status === "completed").length;
-			return `Todos: ${pending + inProgress} open (${inProgress} in progress, ${completed} done)`;
+			const count = (status: string) => tasks.filter(task => task.status === status).length;
+			const inProgress = count("in_progress");
+			return `Todos: ${count("pending") + inProgress} open (${inProgress} in progress, ${count("completed")} done)`;
 		},
 		handle: handleTodoAcp,
-		handleTui: async (command, runtime) => {
-			await runtime.ctx.handleTodoCommand(command.args);
-			clearSubmittedText(runtime);
-		},
+		handleTui: thenClear((ctx, command) => ctx.handleTodoCommand(command.args)),
 	},
 	{
 		name: "session",
+		inline: true,
 		icon: "session",
 		description: "Session management commands",
 		acpDescription: "Show or configure the current session",
-		acpInputHint: "[info|delete|pin [account]]",
-		subcommands: [
-			{ name: "info", description: "Show session info and stats" },
-			{ name: "delete", description: "Delete current session and return to selector" },
-			{
-				name: "pin",
-				description: "Pin a stored OAuth account to the current provider for this session",
-				usage: "[account]",
-			},
-		],
+		acpInputHint: SESSION_INPUT_HINT,
+		subcommands: subcommands({
+			info: inlineChoice("Show session info and stats"),
+			delete: "Delete current session and return to selector",
+			pin: ["Pin a stored OAuth account to the current provider for this session", "[account]"],
+			unpin: "Unpin the current provider's account so it is selected automatically again",
+		}),
 		allowArgs: true,
 		handle: async (command, runtime) => {
+			const { session, sessionManager } = runtime;
 			const { verb, rest } = parseSubcommand(command.args);
 			if (!verb || (verb === "info" && !rest)) {
 				await runtime.output(
 					[
-						`Session: ${runtime.session.sessionId}`,
-						`Title: ${runtime.session.sessionName}`,
+						`Session: ${session.sessionId}`,
+						`Title: ${session.sessionName}`,
 						`CWD: ${runtime.cwd}`,
+						...sessionModeRows(session).map(([label, value]) => `${label}: ${value}`),
 					].join("\n"),
 				);
-				return commandConsumed();
-			}
-			if (verb === "delete" && !rest) {
-				if (runtime.session.isStreaming) return usage("Cannot delete the session while streaming.", runtime);
-				const sessionFile = runtime.sessionManager.getSessionFile();
-				if (!sessionFile) return usage("No session file to delete (in-memory session).", runtime);
-				// Detach the live agent before deleting its file; the next prompt must
-				// belong to a fresh session with a valid header and no old history.
-				// `drop` deletes the old file and keeps the successor lazy, so deleting
-				// never leaves an empty session behind.
-				try {
-					if (!(await runtime.session.newSession({ drop: true })))
-						return usage("Session deletion cancelled.", runtime);
-				} catch (err) {
-					return usage(`Failed to start a new session: ${errorMessage(err)}`, runtime);
-				}
-				try {
-					// `drop` only logs a failed delete; retry here to report it (ENOENT is success).
-					await runtime.sessionManager.dropSession(sessionFile);
-				} catch (err) {
-					return usage(
-						`Started new session ${runtime.session.sessionId}, but failed to delete ${sessionFile}: ${errorMessage(err)}`,
-						runtime,
-					);
-				}
-				await runtime.output(
-					`Session deleted: ${sessionFile}. New session: ${runtime.session.sessionId} (${runtime.session.sessionFile}).`,
-				);
-				return commandConsumed();
+				return;
 			}
 			if (verb === "pin") {
-				await handleSessionPinCommand(rest, runtime.session, runtime.output);
-				return commandConsumed();
+				await runtime.output(await sessionPinReply(rest, session));
+				return;
 			}
-			return usage("Usage: /session [info|delete|pin [account]]", runtime);
+			if (verb === "unpin" && !rest) {
+				await runtime.output(await sessionUnpinReply(session));
+				return;
+			}
+			if (verb !== "delete" || rest) return usage(SESSION_USAGE, runtime);
+			if (session.isStreaming) return usage("Cannot delete the session while streaming.", runtime);
+			const sessionFile = sessionManager.getSessionFile();
+			if (!sessionFile) return usage("No session file to delete (in-memory session).", runtime);
+			// Detach the live agent before deleting its file; the next prompt must
+			// belong to a fresh session with a valid header and no old history.
+			// `drop` deletes the old file and keeps the successor lazy, so deleting
+			// never leaves an empty session behind.
+			try {
+				if (!(await session.newSession({ drop: true }))) return usage("Session deletion cancelled.", runtime);
+			} catch (err) {
+				return usage(`Failed to start a new session: ${errorMessage(err)}`, runtime);
+			}
+			try {
+				// `drop` only logs a failed delete; retry here to report it (ENOENT is success).
+				await sessionManager.dropSession(sessionFile);
+			} catch (err) {
+				return usage(
+					`Started new session ${session.sessionId}, but failed to delete ${sessionFile}: ${errorMessage(err)}`,
+					runtime,
+				);
+			}
+			await runtime.output(
+				`Session deleted: ${sessionFile}. New session: ${session.sessionId} (${session.sessionFile}).`,
+			);
 		},
 		handleTui: async (command, runtime) => {
+			const { ctx } = runtime;
 			const { verb, rest } = parseSubcommand(command.args);
 			if (verb === "delete" && !rest) {
 				clearSubmittedText(runtime);
-				await runtime.ctx.handleSessionDeleteCommand();
+				await ctx.handleSessionDeleteCommand();
 				return;
 			}
-			if (verb === "pin") {
-				if (rest) {
-					await handleSessionPinCommand(rest, runtime.ctx.session, text => runtime.ctx.showStatus(text));
-					refreshStatusLine(runtime.ctx);
-				} else {
-					await runtime.ctx.showSessionPinSelector();
-				}
-				clearSubmittedText(runtime);
-				return;
-			}
-			if (!verb || (verb === "info" && !rest)) {
-				await runtime.ctx.handleSessionCommand();
-			} else {
-				runtime.ctx.showStatus("Usage: /session [info|delete|pin [account]]");
-			}
+			if (verb === "pin" && rest) {
+				ctx.showStatus(await sessionPinReply(rest, ctx.session));
+				ctx.statusLine.refresh();
+			} else if (verb === "pin") await ctx.showSessionPinSelector();
+			else if (verb === "unpin" && !rest) {
+				ctx.showStatus(await sessionUnpinReply(ctx.session));
+				ctx.statusLine.refresh();
+			} else if (!verb || (verb === "info" && !rest)) await ctx.handleSessionCommand();
+			else ctx.showStatus(SESSION_USAGE);
 			clearSubmittedText(runtime);
 		},
 	},
 	{
 		name: "jobs",
+		inline: true,
 		icon: "jobs",
 		description: "Show async background jobs status",
 		acpDescription: "Show background jobs",
 		acpInputHint: "[full|kill <id>|kill all]",
-		subcommands: [
-			{ name: "full", description: "Show full, untruncated command lines" },
-			{ name: "kill", description: "Cancel a running background job", usage: "<id>|all" },
-		],
+		subcommands: subcommands({
+			full: inlineChoice("Show full, untruncated command lines"),
+			kill: ["Cancel a running background job", "<id>|all"],
+		}),
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
 			const snapshot = runtime.ctx.session.getAsyncJobSnapshot({ recentLimit: 5 });
@@ -348,110 +566,42 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		},
 		handle: async (command, runtime) => {
 			const { verb, rest } = parseSubcommand(command.args);
-			if (verb === "kill") {
-				await handleJobsKillCommand(rest, runtime.session, runtime.output);
-				return commandConsumed();
-			}
-			if (rest || (verb && verb !== "full")) return usage("Usage: /jobs [full|kill <id>|kill all]", runtime);
-			const full = verb === "full";
-			if (full) runtime.session.requestJobCaptions();
-			const tree = runtime.session.getAsyncJobTree();
-			if (!tree || (tree.running.length === 0 && tree.recent.length === 0)) {
-				await runtime.output(
-					"No background jobs running. (Background jobs run async tools — e.g. long-running bash, debug, or task subagents that would otherwise tie up a turn. They appear here while alive and briefly after (until their result is delivered; at most ~5 minutes).)",
-				);
-				return commandConsumed();
-			}
-			// One fenced block keeps the tree rails aligned; the fence outgrows any run inside a command.
-			const now = Date.now();
-			const rows: string[] = [];
-			for (const row of buildJobTree([...tree.running, ...tree.recent], tree.agents, tree.rootId)) {
-				const guide = jobTreeGuide(row, theme);
-				if (row.kind === "agent") {
-					rows.push(`${guide}${row.agent.id}`);
-					continue;
-				}
-				const { job } = row;
-				// A spawned subagent's task job takes the agent's id as its id and label: name it once.
-				const agent = row.agent && row.agent.id !== job.id ? ` ${row.agent.id}` : "";
-				rows.push(
-					`${guide}[${job.id}] ${job.type} (${job.status}) — ${formatCoarseDuration((job.endTime ?? now) - job.startTime)}${agent}`,
-				);
-				// What the job is for leads; full mode follows it with what the command does and the whole command.
-				const lines = full ? [job.intent, job.caption, job.command ?? job.label] : [job.intent ?? job.label];
-				const indent = jobTreeIndent(row, theme);
-				for (const entry of lines) {
-					if (!entry) continue;
-					const text = shortenEmbeddedPaths(sanitizeText(entry));
-					if (text === job.id) continue;
-					for (const line of text.split("\n")) rows.push(`${indent}${line}`);
-				}
-			}
-			const body = rows.join("\n");
-			const fence = markdownFenceFor(body);
-			await runtime.output(
-				["Background Jobs", `Running: ${tree.running.length}`, "", `${fence}text`, body, fence].join("\n"),
-			);
-			return commandConsumed();
+			if (verb === "kill") await runtime.output(jobsKillReply(rest, runtime.session));
+			else if (rest || (verb && verb !== "full")) return usage(JOBS_USAGE, runtime);
+			else await runtime.output(renderJobsText(runtime.session, verb === "full"));
 		},
-		handleTui: async (command, runtime) => {
+		handleTui: thenClear(async (ctx, command) => {
 			const { verb, rest } = parseSubcommand(command.args);
-			if (verb === "kill") {
-				await handleJobsKillCommand(rest, runtime.ctx.session, text => runtime.ctx.showStatus(text));
-			} else if (rest || (verb && verb !== "full")) {
-				runtime.ctx.showStatus("Usage: /jobs [full|kill <id>|kill all]");
-			} else {
-				await runtime.ctx.handleJobsCommand({ full: verb === "full" });
-			}
-			clearSubmittedText(runtime);
-		},
+			if (verb === "kill") ctx.showStatus(jobsKillReply(rest, ctx.session));
+			else if (rest || (verb && verb !== "full")) ctx.showStatus(JOBS_USAGE);
+			else await ctx.handleJobsCommand({ full: verb === "full" });
+		}),
 	},
 	{
 		name: "usage",
+		inline: true,
 		icon: "gauge",
 		description: "Show provider usage and limits",
 		acpDescription: "Show token usage",
 		acpInputHint: "[show|reset [provider/credential-id|provider/active]]",
-		subcommands: [
-			{ name: "show", description: "Show provider usage and limits" },
-			{
-				name: "reset",
-				description: "Spend a saved provider rate-limit reset",
-				usage: "[provider/credential-id|provider/active]",
-			},
-		],
+		subcommands: subcommands({
+			show: inlineChoice("Show provider usage and limits"),
+			reset: ["Spend a saved provider rate-limit reset", "[provider/credential-id|provider/active]"],
+		}),
 		allowArgs: true,
 		handle: async (command, runtime) => {
 			const { verb, rest } = parseSubcommand(command.args);
-			if (!verb || (verb === "show" && !rest)) {
-				await runtime.output(await buildUsageReportText(runtime));
-				return commandConsumed();
-			}
-			if (verb === "reset") {
-				await handleUsageResetCommand(rest, runtime.session, runtime.output);
-				return commandConsumed();
-			}
-			return usage("Usage: /usage [show|reset [provider/credential-id|provider/active]]", runtime);
+			if (!verb || (verb === "show" && !rest)) await runtime.output(await buildUsageReportText(runtime));
+			else if (verb === "reset") await runtime.output(await usageResetReply(rest, runtime.session));
+			else return usage(USAGE_USAGE, runtime);
 		},
-		handleTui: async (command, runtime) => {
+		handleTui: thenClear(async (ctx, command) => {
 			const { verb, rest } = parseSubcommand(command.args);
-			if (!verb || (verb === "show" && !rest)) {
-				await runtime.ctx.handleUsageCommand();
-				clearSubmittedText(runtime);
-				return;
-			}
-			if (verb === "reset") {
-				if (rest) {
-					await handleUsageResetCommand(rest, runtime.ctx.session, text => runtime.ctx.showStatus(text));
-				} else {
-					await runtime.ctx.showResetUsageSelector();
-				}
-				clearSubmittedText(runtime);
-				return;
-			}
-			runtime.ctx.showStatus("Usage: /usage [show|reset [provider/credential-id|provider/active]]");
-			clearSubmittedText(runtime);
-		},
+			if (!verb || (verb === "show" && !rest)) await ctx.handleUsageCommand();
+			else if (verb === "reset" && rest) ctx.showStatus(await usageResetReply(rest, ctx.session));
+			else if (verb === "reset") await ctx.showResetUsageSelector();
+			else ctx.showStatus(USAGE_USAGE);
+		}),
 	},
 	{
 		name: "stats",
@@ -462,22 +612,19 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		handle: async (command, runtime) => {
 			const parsed = parseStatsDashboardArgs(command.args);
 			if ("error" in parsed) return usage(parsed.error, runtime);
-
 			await runtime.output("Syncing session files...");
 			try {
-				const result = await launchSessionStatsDashboard(parsed, runtime);
-				await runtime.output(result.message);
+				await runtime.output((await launchSessionStatsDashboard(parsed, runtime)).message);
 			} catch (error) {
 				await runtime.output(`Stats dashboard failed: ${errorMessage(error)}`);
 				// Mark the failure like `usage()` does, for hosts that report a
 				// failed builtin (print mode does not dispatch `/stats`).
 				return commandConsumed({ failed: true });
 			}
-			return commandConsumed();
 		},
 		handleTui: async (command, runtime) => {
 			const ctx = runtime.ctx;
-			ctx.editor.setText("");
+			ctx.composer.setText("");
 			const parsed = parseStatsDashboardArgs(command.args);
 			if ("error" in parsed) {
 				ctx.showStatus(parsed.error);
@@ -485,52 +632,76 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			}
 			try {
 				const result = await launchSessionStatsDashboard(parsed, ctx);
-				ctx.presentCommandOutput(new StatsNotice(result.message, result.url));
+				ctx.presentCommandOutput(() => StatsNotice({ message: result.message, url: result.url }));
 			} catch (error) {
 				ctx.showError(`Stats dashboard failed: ${errorMessage(error)}`);
 			}
 		},
 	},
 	{
+		name: "perf",
+		inline: true,
+		icon: "gauge",
+		description: "Show the CPU sampling report: top CPU eaters and worst stalls",
+		inlineHint: "[days]",
+		allowArgs: true,
+		handle: async (command, runtime) => {
+			const days = parsePerfReportDays(command.args);
+			if (days === undefined) return usage(PERF_REPORT_USAGE, runtime);
+			const report = await readPerfReport(days);
+			await runtime.output(renderPerfReportMarkdown(report, cfgDevPerfSampling.get(runtime.settings)));
+		},
+		handleTui: thenClear(async (ctx, command) => {
+			const days = parsePerfReportDays(command.args);
+			if (days === undefined) {
+				ctx.showStatus(PERF_REPORT_USAGE);
+				return;
+			}
+			const report = await readPerfReport(days);
+			if (!report) {
+				ctx.showStatus(emptyPerfReportText(cfgDevPerfSampling.get(ctx.settings)));
+				return;
+			}
+			const markdown = renderPerfReportMarkdown(report, true);
+			ctx.showCommandReport({
+				title: "CPU sampling",
+				head: perfSummaryLine(report),
+				body: () => () => (nativeRendering() ? PerfReportView({ report }) : markdownView(markdown)),
+			});
+		}),
+	},
+	{
 		name: "changelog",
+		inline: true,
 		icon: "news",
 		description: "Show changelog entries",
 		acpDescription: "Show changelog",
 		acpInputHint: "[full|last [N]]",
-		subcommands: [
-			{ name: "full", description: "Show complete changelog" },
-			{ name: "last", description: "Show the last N releases (default 1)", usage: "[N]" },
-		],
+		subcommands: subcommands({
+			full: inlineChoice("Show complete changelog"),
+			last: inlineChoice("Show the last N releases (default 1)", "[N]"),
+		}),
 		allowArgs: true,
 		handle: async (command, runtime) => {
 			const view = parseChangelogView(command.args);
 			if ("error" in view) return usage(view.error, runtime);
-			const changelogPath = getChangelogPath();
-			const allEntries = await parseChangelog(changelogPath);
-			const entriesToShow = selectChangelogEntries(allEntries, view);
-			if (entriesToShow.length === 0) {
-				await runtime.output("No changelog entries found.");
-				return commandConsumed();
-			}
-			await runtime.output(renderChangelogEntries(entriesToShow).markdown);
-			return commandConsumed();
+			const entries = selectChangelogEntries(await parseChangelog(getChangelogPath()), view);
+			await runtime.output(
+				entries.length === 0 ? "No changelog entries found." : renderChangelogEntries(entries).markdown,
+			);
 		},
-		handleTui: async (command, runtime) => {
-			await runtime.ctx.handleChangelogCommand(command.args);
-			clearSubmittedText(runtime);
-		},
+		handleTui: thenClear((ctx, command) => ctx.handleChangelogCommand(command.args)),
 	},
 	{
 		name: "hotkeys",
+		inline: true,
 		icon: "keyboard",
 		description: "Show all keyboard shortcuts",
-		handleTui: (_command, runtime) => {
-			runtime.ctx.handleHotkeysCommand();
-			clearSubmittedText(runtime);
-		},
+		handleTui: thenClear(ctx => ctx.handleHotkeysCommand()),
 	},
 	{
 		name: "tools",
+		inline: true,
 		icon: "tools",
 		description: "Show tools currently visible to the agent",
 		acpDescription: "Show available tools",
@@ -544,57 +715,42 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			const all = runtime.session.getAllToolNames();
 			if (all.length === 0) {
 				await runtime.output("No tools are available.");
-				return commandConsumed();
+				return;
 			}
 			const lines = all.map(name => `${active.includes(name) ? "*" : "-"} ${name}`);
-			for (const mounted of runtime.session.getXdevToolEntries()) {
-				lines.push(`~ xd://${mounted.name}`);
-			}
+			for (const mounted of runtime.session.getToolCommandEntries()) lines.push(`~ ${mounted.name}`);
 			await runtime.output(lines.join("\n"));
-			return commandConsumed();
 		},
-		handleTui: (_command, runtime) => {
-			runtime.ctx.handleToolsCommand();
-			clearSubmittedText(runtime);
-		},
+		handleTui: thenClear(ctx => ctx.handleToolsCommand()),
 	},
 	{
 		name: "context",
+		inline: true,
 		icon: "context",
 		description: "Browse context usage and detailed content",
 		acpDescription: "Show context usage",
 		getTuiAutocompleteDescription: runtime => {
 			const usage = runtime.ctx.session.getContextUsage();
 			if (!usage) return "Context: unavailable";
-			return `Context: ${Math.round(usage.percent)}% (${formatTokenCount(usage.tokens)}/${formatTokenCount(usage.contextWindow)})`;
+			return `Context: ${Math.round(usage.percent)}% (${usage.tokens.toLocaleString()}/${usage.contextWindow.toLocaleString()})`;
 		},
 		handle: async (_command, runtime) => {
-			await runtime.output(buildContextReportText(runtime));
-			return commandConsumed();
+			await runtime.output(await buildContextReportText(runtime));
 		},
-		handleTui: (_command, runtime) => {
-			runtime.ctx.handleContextCommand();
-			clearSubmittedText(runtime);
-		},
+		handleTui: thenClear(ctx => ctx.handleContextCommand()),
 	},
 	{
 		name: "extensions",
 		aliases: ["status"],
 		icon: "extension",
 		description: "Open Extension Control Center dashboard",
-		handleTui: (_command, runtime) => {
-			runtime.ctx.showExtensionsDashboard();
-			clearSubmittedText(runtime);
-		},
+		handleTui: thenClear(ctx => ctx.showExtensionsDashboard()),
 	},
 	{
 		name: "agents",
 		icon: "agents",
 		description: "Open the agents hub (per-agent model, prewalk, and advisor)",
-		handleTui: (_command, runtime) => {
-			runtime.ctx.showAgentsDashboard();
-			clearSubmittedText(runtime);
-		},
+		handleTui: thenClear(ctx => ctx.showAgentsDashboard()),
 	},
 	{
 		name: "git",
@@ -602,10 +758,7 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Open the git UI (split diff viewer, staging, commit composer)",
 		inlineHint: "[revision]",
 		allowArgs: true,
-		handleTui: (command, runtime) => {
-			runtime.ctx.showGitUi(command.args.trim() || undefined);
-			clearSubmittedText(runtime);
-		},
+		handleTui: thenClear((ctx, command) => ctx.showGitUi(command.args.trim() || undefined)),
 	},
 	{
 		name: "local",
@@ -613,79 +766,49 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Open a session local:// file in $EDITOR (picker when no name given)",
 		inlineHint: "[name]",
 		allowArgs: true,
-		handleTui: async (command, runtime) => {
-			clearSubmittedText(runtime);
-			await openLocalFileInEditor(runtime.ctx, command.args);
-		},
+		handleTui: clearThen((ctx, command) => openLocalFileInEditor(ctx, command.args)),
 	},
 	{
 		name: "hub",
 		aliases: ["subagents"],
 		icon: "agents",
 		description: "Open the live Agent Hub (subagents, including finished ones)",
-		handleTui: (_command, runtime) => {
-			runtime.ctx.showAgentHub({ initialSection: "activity" });
-			clearSubmittedText(runtime);
-		},
+		// A tray host shows the fleet over time on its Tape in place of the hub.
+		handleTui: thenClear(ctx => {
+			if (!ctx.openFleetTape()) ctx.showAgentHub({ initialSection: "activity" });
+		}),
 	},
 	{
 		name: "branch",
 		aliases: ["rewind"],
 		icon: "branch",
 		description: "Rewind to a previous message, keeping the old path as a branch",
-		handleTui: (_command, runtime) => {
-			runtime.ctx.showUserMessageSelector();
-			clearSubmittedText(runtime);
-		},
+		handleTui: clearThen(ctx => ctx.showUserMessageSelector()),
 	},
 	{
 		name: "fork",
 		icon: "branch",
 		description: "Fork this session, or open it in a multiplexer pane or window",
-		subcommands: [
-			{ name: "pane", description: "Open the fork in a new terminal pane" },
-			{ name: "window", description: "Open the fork in a new multiplexer window" },
-			{ name: "tab", description: "Alias for window" },
-		],
+		subcommands: subcommands({
+			pane: "Open the fork in a new terminal pane",
+			window: "Open the fork in a new multiplexer window",
+			tab: "Alias for window",
+		}),
 		subcommandOptional: true,
 		allowArgs: true,
-		handleTui: async (command, runtime) => {
-			const args = command.args.trim();
-			let placement: "pane" | "window" | undefined;
-			if (args) {
-				const [keyword, ...extra] = args.split(/\s+/);
-				if (extra.length > 0) {
-					clearSubmittedText(runtime);
-					runtime.ctx.showError("Usage: /fork [pane|window|tab]");
-					return;
-				}
-				switch (keyword?.toLowerCase()) {
-					case "pane":
-						placement = "pane";
-						break;
-					case "window":
-					case "tab":
-						placement = "window";
-						break;
-					default:
-						clearSubmittedText(runtime);
-						runtime.ctx.showError("Usage: /fork [pane|window|tab]");
-						return;
-				}
-			}
-			clearSubmittedText(runtime);
-			if (placement) await runtime.ctx.handleForkCommand(placement);
-			else await runtime.ctx.handleForkCommand();
-		},
+		handleTui: clearThen(async (ctx, command) => {
+			const args = command.args.trim().toLowerCase();
+			if (!args) return ctx.handleForkCommand();
+			const placement = args === "pane" ? "pane" : args === "window" || args === "tab" ? "window" : undefined;
+			if (placement) await ctx.handleForkCommand(placement);
+			else ctx.showError("Usage: /fork [pane|window|tab]");
+		}),
 	},
 	{
 		name: "tree",
 		icon: "tree",
 		description: "Navigate session tree (switch branches)",
-		handleTui: (_command, runtime) => {
-			runtime.ctx.showTreeSelector();
-			clearSubmittedText(runtime);
-		},
+		handleTui: clearThen(ctx => ctx.showTreeSelector()),
 	},
 	{
 		name: "login",
@@ -697,48 +820,24 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			runtime.ctx.oauthManualInput.hasPending()
 				? `Login: waiting for ${runtime.ctx.oauthManualInput.pendingProviderId ?? "OAuth"} callback`
 				: "Login: choose provider",
-		handleTui: (command, runtime) => {
-			const manualInput = runtime.ctx.oauthManualInput;
+		handleTui: thenClear((ctx, command) => {
+			const manualInput = ctx.oauthManualInput;
 			const args = command.args.trim();
-			if (args.length > 0) {
-				const matchedProvider = getOAuthProviders().find(provider => provider.id === args);
-				if (matchedProvider) {
-					if (manualInput.hasPending()) {
-						const pendingProvider = manualInput.pendingProviderId;
-						const message = pendingProvider
-							? `OAuth login already in progress for ${pendingProvider}. Paste the redirect URL with /login <url>.`
-							: "OAuth login already in progress. Paste the redirect URL with /login <url>.";
-						runtime.ctx.showWarning(message);
-						clearSubmittedText(runtime);
-						return;
-					}
-					void runtime.ctx.showOAuthSelector("login", matchedProvider.id);
-					clearSubmittedText(runtime);
-					return;
-				}
-				const submitted = manualInput.submit(args);
-				if (submitted) {
-					runtime.ctx.showStatus("OAuth callback received; completing login…");
-				} else {
-					runtime.ctx.showWarning("No OAuth login is waiting for a manual callback.");
-				}
-				clearSubmittedText(runtime);
+			const provider = args ? getOAuthProviders().find(candidate => candidate.id === args) : undefined;
+			if (args && !provider) {
+				// Not a provider id: a pasted redirect URL for the pending login.
+				if (manualInput.submit(args)) ctx.showStatus("OAuth callback received; completing login…");
+				else ctx.showWarning("No OAuth login is waiting for a manual callback.");
 				return;
 			}
-
 			if (manualInput.hasPending()) {
-				const provider = manualInput.pendingProviderId;
-				const message = provider
-					? `OAuth login already in progress for ${provider}. Paste the redirect URL with /login <url>.`
-					: "OAuth login already in progress. Paste the redirect URL with /login <url>.";
-				runtime.ctx.showWarning(message);
-				clearSubmittedText(runtime);
-				return;
-			}
-
-			void runtime.ctx.showOAuthSelector("login");
-			clearSubmittedText(runtime);
-		},
+				const pending = manualInput.pendingProviderId;
+				ctx.showWarning(
+					`OAuth login already in progress${pending ? ` for ${pending}` : ""}. Paste the redirect URL with /login <url>.`,
+				);
+			} else if (provider) void ctx.showOAuthSelector("login", provider.id);
+			else void ctx.showOAuthSelector("login");
+		}),
 	},
 	{
 		name: "logout",
@@ -746,22 +845,13 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Logout from OAuth provider",
 		inlineHint: "[provider]",
 		allowArgs: true,
-		handleTui: (command, runtime) => {
+		handleTui: thenClear((ctx, command) => {
 			const providerId = command.args.trim();
-			if (providerId) {
-				const matchedProvider = getOAuthProviders().find(provider => provider.id === providerId);
-				if (!matchedProvider) {
-					runtime.ctx.showWarning(`Unknown OAuth provider: ${providerId}`);
-					clearSubmittedText(runtime);
-					return;
-				}
-				void runtime.ctx.showOAuthSelector("logout", matchedProvider.id);
-				clearSubmittedText(runtime);
-				return;
-			}
-			void runtime.ctx.showOAuthSelector("logout");
-			clearSubmittedText(runtime);
-		},
+			if (!providerId) void ctx.showOAuthSelector("logout");
+			else if (getOAuthProviders().some(provider => provider.id === providerId)) {
+				void ctx.showOAuthSelector("logout", providerId);
+			} else ctx.showWarning(`Unknown OAuth provider: ${providerId}`);
+		}),
 	},
 	{
 		name: "mcp",
@@ -769,31 +859,24 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		description: "Manage MCP servers (add, list, remove, test)",
 		acpDescription: "Manage MCP servers",
 		inlineHint: "<subcommand>",
-		subcommands: [
-			{
-				name: "add",
-				description: "Add a new MCP server",
-				usage: "<name> [--scope project|user] [--url <url>] [-- <command...>]",
-			},
-			{ name: "list", description: "List all configured MCP servers" },
-			{ name: "remove", description: "Remove an MCP server", usage: "<name> [--scope project|user]" },
-			{ name: "test", description: "Test connection to a server", usage: "<name>" },
-			{ name: "reauth", description: "Reauthorize OAuth for a server", usage: "<name>" },
-			{ name: "unauth", description: "Remove OAuth auth from a server", usage: "<name>" },
-			{ name: "enable", description: "Enable an MCP server", usage: "<name>" },
-			{ name: "disable", description: "Disable an MCP server", usage: "<name>" },
-			{ name: "reconnect", description: "Reconnect to a specific MCP server", usage: "<name>" },
-			{ name: "reload", description: "Force reload MCP runtime tools" },
-			{ name: "resources", description: "List available resources from connected servers" },
-			{ name: "prompts", description: "List available prompts from connected servers" },
-			{ name: "notifications", description: "Show notification capabilities and subscriptions" },
-			{ name: "help", description: "Show help message" },
-		],
+		subcommands: subcommands({
+			add: ["Add a new MCP server", "<name> [--scope project|user] [--url <url>] [-- <command...>]"],
+			list: "List all configured MCP servers",
+			remove: ["Remove an MCP server", "<name> [--scope project|user]"],
+			test: ["Test connection to a server", "<name>"],
+			reauth: ["Reauthorize OAuth for a server", "<name>"],
+			unauth: ["Remove OAuth auth from a server", "<name>"],
+			enable: ["Enable an MCP server", "<name>"],
+			disable: ["Disable an MCP server", "<name>"],
+			reconnect: ["Reconnect to a specific MCP server", "<name>"],
+			reload: "Force reload MCP runtime tools",
+			resources: "List available resources from connected servers",
+			prompts: "List available prompts from connected servers",
+			notifications: "Show notification capabilities and subscriptions",
+			help: "Show help message",
+		}),
 		allowArgs: true,
 		handle: handleMcpAcp,
-		handleTui: async (command, runtime) => {
-			clearSubmittedText(runtime);
-			await runtime.ctx.handleMCPCommand(command.text);
-		},
+		handleTui: clearThen((ctx, command) => ctx.handleMCPCommand(command.text)),
 	},
 ];

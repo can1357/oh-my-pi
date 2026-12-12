@@ -1,43 +1,66 @@
-import { describe, expect, test, vi } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
-import { xaiOAuthModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
+import {
+	buildXaiOAuthStaticSeed,
+	xaiOAuthModelManagerOptions,
+} from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { FetchImpl } from "@oh-my-pi/pi-catalog/types";
+import { mergePreviousSnapshotModels } from "../scripts/generate-models";
 
-// Regression for https://github.com/can1357/oh-my-pi/issues/12697: xAI's
-// OAuth /v1/models returns bare `{id}` rows with no reasoning, limits, or
-// modality metadata. Without a curated seed, grok-4.7 refreshes into a sparse
-// entry (reasoning false, null limits) whose thinking picker offers only
-// inherit/off.
-describe("xai-oauth grok-4.7 discovery", () => {
-	test("refreshing sparse upstream rows yields complete grok-4.7 metadata", async () => {
-		let requestHeaders: RequestInit["headers"];
-		const fetchMock: FetchImpl = vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
-			requestHeaders = init?.headers;
-			return Response.json({
-				object: "list",
-				data: [{ id: "grok-4.7" }, { id: "grok-4.6" }],
-			});
-		});
-		const options = xaiOAuthModelManagerOptions({ apiKey: "xai-oauth-test", fetch: fetchMock });
+const transcriber = "grok-voice-transcribe-2.0";
+const voices = [
+	transcriber,
+	"grok-voice-transcribe-3.0",
+	"grok-stt-1",
+	"grok-voice-latest",
+	"grok-voice-think-fast",
+	"grok-voice-fast-1",
+];
+
+describe("xAI OAuth discovery", () => {
+	test("enriches the sparse 4.7 model without turning voice IDs into chat rows (#12697)", async () => {
+		const requests: [string, string | undefined, string | null][] = [];
+		const fetch: FetchImpl = async (input, init) => {
+			requests.push([String(input), init?.method, new Headers(init?.headers).get("authorization")]);
+			return Response.json({ data: ["grok-4.7", ...voices].map(id => ({ id })) });
+		};
+		const options = xaiOAuthModelManagerOptions({ apiKey: "xai-oauth-test", fetch });
 		const specs = await options.fetchDynamicModels?.();
-		expect(fetchMock).toHaveBeenCalledWith("https://api.x.ai/v1/models", expect.objectContaining({ method: "GET" }));
-		expect(requestHeaders).toHaveProperty("Authorization", "Bearer xai-oauth-test");
-		const spec = specs?.find(model => model.id === "grok-4.7");
-		expect(spec).toMatchObject({
+		expect(requests).toEqual([["https://api.x.ai/v1/models", "GET", "Bearer xai-oauth-test"]]);
+		expect(specs?.filter(model => /^(grok-voice|grok-stt)/.test(model.id))).toEqual([]);
+		const model = specs?.find(model => model.id === "grok-4.7");
+		if (!model) throw new Error("Expected the enriched grok-4.7 model");
+		expect(model).toMatchObject({
 			reasoning: true,
 			input: ["text", "image"],
 			contextWindow: 500_000,
 			maxTokens: 500_000,
 		});
-		if (!spec) throw new Error("Expected curated grok-4.7 spec");
-		expect(getSupportedEfforts(buildModel(spec))).toEqual([
+		expect(getSupportedEfforts(buildModel(model))).toEqual([
 			Effort.Minimal,
 			Effort.Low,
 			Effort.Medium,
 			Effort.High,
 			Effort.XHigh,
 		]);
+		expect(options.staticModels?.find(model => model.id === transcriber)).toMatchObject({
+			api: "xai-stt",
+			baseUrl: "https://api.x.ai/v1",
+		});
+	});
+
+	test("a previous snapshot cannot resurrect excluded grok-voice ids alongside the seeded transcriber", () => {
+		const seed = buildXaiOAuthStaticSeed().find(model => model.id === transcriber);
+		if (!seed) throw new Error("Expected the grok-voice-transcribe-2.0 seed row");
+		const chat = buildModel({ ...seed, id: "grok-4.7" });
+		const realtime = buildModel({ ...seed, id: "grok-voice-latest" });
+		const merged = mergePreviousSnapshotModels(
+			[seed],
+			{ "xai-oauth": { [chat.id]: chat, [realtime.id]: realtime, [seed.id]: buildModel(seed) } },
+			new Set(),
+		);
+		expect(merged.map(model => model.id)).toEqual([transcriber, "grok-4.7"]);
 	});
 });

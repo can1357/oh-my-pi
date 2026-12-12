@@ -1,8 +1,10 @@
-import { afterEach, describe, expect, it } from "bun:test";
+import type { Database } from "bun:sqlite";
+import { describe, expect, it } from "bun:test";
 import { type BeamMemoryState, initBeam, type RecallResult } from "@oh-my-pi/pi-mnemopi/core/beam";
 import { orchestrateRecall } from "@oh-my-pi/pi-mnemopi/core/orchestrator";
 import { PolyphonicRecallEngine } from "@oh-my-pi/pi-mnemopi/core/polyphonic-recall";
-import { closeQuietly, openDatabase } from "@oh-my-pi/pi-mnemopi/db";
+import { openDatabase } from "@oh-my-pi/pi-mnemopi/db";
+import { beamState, closing, env } from "./helpers/Umnemopi2";
 
 interface FakeBeam extends BeamMemoryState {
 	linearCalls: number;
@@ -11,33 +13,10 @@ interface FakeBeam extends BeamMemoryState {
 	recallEnhanced: (query: string, topK?: number) => Promise<RecallResult[]>;
 }
 
-function fakeBeam(): FakeBeam {
-	const db = openDatabase(":memory:", { create: true, readwrite: true });
+function fakeBeam(db: Database): FakeBeam {
 	initBeam(db);
-	const beam: FakeBeam = {
-		db,
-		sessionId: "orchestrator-test",
-		authorId: null,
-		authorType: null,
-		channelId: "orchestrator-test",
-		useCloud: false,
-		pluginManager: null,
-		annotations: null,
-		triples: null,
-		episodicGraph: null,
-		veracityConsolidator: null,
-		caches: { timestampParse: new Map(), extractionBuffer: [] },
-		config: {
-			workingMemoryLimit: 1000,
-			workingMemoryTtlHours: 24,
-			recencyHalflifeHours: 72,
-			vecWeight: 0.5,
-			ftsWeight: 0.3,
-			importanceWeight: 0.2,
-			useCloud: false,
-			localLlmEnabled: false,
-			maxEpisodeChars: 100_000,
-		},
+	return {
+		...beamState(db, "orchestrator-test"),
 		linearCalls: 0,
 		enhancedCalls: 0,
 		async recall(query: string, topK = 20): Promise<RecallResult[]> {
@@ -49,7 +28,6 @@ function fakeBeam(): FakeBeam {
 			return [{ id: "enhanced", content: `${query}:${topK}`, score: 2 }];
 		},
 	};
-	return beam;
 }
 
 function insertWorking(beam: BeamMemoryState, id: string, content: string): void {
@@ -62,71 +40,33 @@ function insertWorking(beam: BeamMemoryState, id: string, content: string): void
 	);
 }
 
-const previousPolyphonic = process.env.MNEMOPI_POLYPHONIC_RECALL;
-
-afterEach(() => {
-	if (previousPolyphonic === undefined) delete process.env.MNEMOPI_POLYPHONIC_RECALL;
-	else process.env.MNEMOPI_POLYPHONIC_RECALL = previousPolyphonic;
-});
-
 describe("orchestrateRecall", () => {
-	it("delegates to the Beam linear recall surface when the polyphonic gate is off", async () => {
-		const beam = fakeBeam();
-		try {
-			process.env.MNEMOPI_POLYPHONIC_RECALL = "0";
-			const results = await orchestrateRecall(beam, "needle", 7);
-			expect(results).toEqual([{ id: "linear", content: "needle:7", score: 1 }]);
-			expect(beam.linearCalls).toBe(1);
-			expect(beam.enhancedCalls).toBe(0);
-		} finally {
-			closeQuietly(beam.db);
-		}
+	it.each([
+		{ setting: "0", options: {}, method: "linear" },
+		{ setting: undefined, options: { enhanced: true }, method: "enhanced" },
+		{ setting: "1", options: { forceLinear: true }, method: "linear" },
+	])("honors the gate and overrides: $setting $method", async ({ setting, options, method }) => {
+		using _state = env({ MNEMOPI_POLYPHONIC_RECALL: setting });
+		using db = closing(openDatabase(":memory:"));
+		const beam = fakeBeam(db);
+		expect(await orchestrateRecall(beam, "needle", 7, options)).toEqual([
+			{ id: method, content: "needle:7", score: method === "linear" ? 1 : 2 },
+		]);
+		expect([beam.linearCalls, beam.enhancedCalls]).toEqual(method === "linear" ? [1, 0] : [0, 1]);
 	});
 
-	it("delegates to enhanced recall when requested on the non-polyphonic path", async () => {
-		const beam = fakeBeam();
-		try {
-			delete process.env.MNEMOPI_POLYPHONIC_RECALL;
-			const results = await orchestrateRecall(beam, "needle", 3, { enhanced: true });
-			expect(results).toEqual([{ id: "enhanced", content: "needle:3", score: 2 }]);
-			expect(beam.linearCalls).toBe(0);
-			expect(beam.enhancedCalls).toBe(1);
-		} finally {
-			closeQuietly(beam.db);
-		}
-	});
-
-	it("uses polyphonic recall instead of fake Beam recall when the gate is on", async () => {
-		const beam = fakeBeam();
-		try {
-			const engine = new PolyphonicRecallEngine({ db: beam.db });
-			insertWorking(beam, "m-poly", "Alice orchestrator polyphonic memory");
-			beam.db.run(
-				`INSERT INTO gists (id, text, timestamp, participants_json, memory_id)
-					VALUES ('gist_m-poly', 'Alice orchestrator gist', ?, ?, 'm-poly')`,
-				[new Date().toISOString(), JSON.stringify(["Alice"])],
-			);
-			beam.caches.polyphonicEngine = engine;
-			process.env.MNEMOPI_POLYPHONIC_RECALL = "1";
-			const results = await orchestrateRecall(beam, "Alice", 5);
-			expect(beam.linearCalls).toBe(0);
-			expect(beam.enhancedCalls).toBe(0);
-			expect(results[0]?.id).toBe("m-poly");
-			expect(results[0]?.voice_scores).toEqual({ graph: 1 / 61 });
-		} finally {
-			closeQuietly(beam.db);
-		}
-	});
-
-	it("forceLinear bypasses the env gate for A/B callers", async () => {
-		const beam = fakeBeam();
-		try {
-			process.env.MNEMOPI_POLYPHONIC_RECALL = "1";
-			const results = await orchestrateRecall(beam, "needle", 2, { forceLinear: true });
-			expect(results[0]?.id).toBe("linear");
-			expect(beam.linearCalls).toBe(1);
-		} finally {
-			closeQuietly(beam.db);
-		}
+	it("uses polyphonic recall instead of Beam callbacks when the gate is on", async () => {
+		using _state = env({ MNEMOPI_POLYPHONIC_RECALL: "1" });
+		using db = closing(openDatabase(":memory:"));
+		const beam = fakeBeam(db);
+		beam.caches.polyphonicEngine = new PolyphonicRecallEngine({ db });
+		insertWorking(beam, "m-poly", "Alice orchestrator polyphonic memory");
+		db.run(
+			"INSERT INTO gists (id, text, timestamp, participants_json, memory_id) VALUES ('gist_m-poly', 'Alice gist', ?, '[\"Alice\"]', 'm-poly')",
+			[new Date().toISOString()],
+		);
+		const [result] = await orchestrateRecall(beam, "Alice", 5);
+		expect([beam.linearCalls, beam.enhancedCalls]).toEqual([0, 0]);
+		expect(result).toMatchObject({ id: "m-poly", voice_scores: { graph: 1 / 61 } });
 	});
 });

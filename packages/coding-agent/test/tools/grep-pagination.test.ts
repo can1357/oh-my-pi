@@ -2,17 +2,10 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { GrepTool, MULTI_FILE_PER_FILE_MATCHES, SINGLE_FILE_MATCHES } from "../../src/tools/grep";
-
-function textOf(result: { content: Array<{ type: string; text?: string }> }): string {
-	return result.content
-		.filter(entry => entry.type === "text")
-		.map(entry => entry.text ?? "")
-		.join("\n");
-}
+import { resultText as textOf, toolSession } from "../helpers/ucodingagen7";
 
 describe("grep file pagination", () => {
 	let cwd: string;
@@ -32,13 +25,7 @@ describe("grep file pagination", () => {
 			path.join(cwd, "hot.txt"),
 			Array.from({ length: 30 }, (_, index) => `needle ${index}`).join("\n"),
 		);
-		const session: ToolSession = {
-			cwd,
-			hasUI: false,
-			getSessionFile: () => null,
-			getSessionSpawns: () => "*",
-			settings: Settings.isolated(),
-		};
+		const session: ToolSession = toolSession(cwd, { getSessionSpawns: () => "*" });
 		const tool = new GrepTool(session);
 
 		const first = await tool.execute("page-1", { pattern: "needle", path: "." });
@@ -65,13 +52,7 @@ describe("grep file pagination", () => {
 	});
 
 	function newTool(options?: ConstructorParameters<typeof GrepTool>[1]): GrepTool {
-		const session: ToolSession = {
-			cwd,
-			hasUI: false,
-			getSessionFile: () => null,
-			getSessionSpawns: () => "*",
-			settings: Settings.isolated(),
-		};
+		const session: ToolSession = toolSession(cwd, { getSessionSpawns: () => "*" });
 		return new GrepTool(session, options);
 	}
 

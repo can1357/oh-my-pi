@@ -1,94 +1,92 @@
 /**
- * `buildJobResult` structured-output rendering for a settled wait.
- * Regression coverage: valid results must not inline a truncated JSON
- * block (breaks async-result.md's contract of pointing to `agent://<id>`
- * instead, and can emit invalid JSON once truncated at 4k), and any result
- * carrying data must advertise the `agent://<id>` handle (PR #10625 review).
+ * `buildJobResult` rendering for a settled wait. Valid structured results must not inline a truncated JSON block
+ * (async-result.md points to `agent://<id>` instead), and any result carrying data must advertise the `agent://<id>`
+ * handle (PR #10625 review).
  */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
-import type { AsyncJobRunResult } from "@oh-my-pi/pi-coding-agent/async/job-manager";
+import { buildJobResult } from "@oh-my-pi/pi-coding-agent/async/job-control";
+import { type AsyncJob, AsyncJobManager, type AsyncJobRunResult } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { IrcBus } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-import type { StructuredSubagentOutput } from "@oh-my-pi/pi-tui/tools/task";
+import type { StructuredSubagentOutput } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { buildJobResult } from "@oh-my-pi/pi-coding-agent/async/job-control";
 
 const SELF_ID = "Main";
+let manager: AsyncJobManager;
+const pendingRuns: PromiseWithResolvers<AsyncJobRunResult>[] = [];
 
-function makeSession(manager: AsyncJobManager): ToolSession {
-	const stub = {
+beforeEach(() => {
+	AgentRegistry.resetGlobalForTests();
+	IrcBus.resetGlobalForTests();
+	manager = new AsyncJobManager({ onJobComplete: () => {} });
+});
+
+afterEach(() => {
+	for (const pending of pendingRuns.splice(0)) pending.resolve({ text: "done" });
+	AgentRegistry.resetGlobalForTests();
+	IrcBus.resetGlobalForTests();
+});
+
+/** The wait text for `jobs` (ids or jobs); the session is partial: snapshot rendering only touches these fields. */
+function render(jobs: Array<string | AsyncJob>): string {
+	const session = {
 		cwd: process.cwd(),
-		settings: {
-			get(key: string): unknown {
-				if (key === "launch.enabled") return false;
-				return undefined;
-			},
-		},
+		settings: { get: (key: string) => (key === "launch.enabled" ? false : undefined) },
 		agentRegistry: AgentRegistry.global(),
 		asyncJobManager: manager,
 		getAgentId: () => SELF_ID,
-	};
-	// Structurally-partial test session: snapshot rendering only touches these fields.
-	return stub as unknown as ToolSession;
+	} as unknown as ToolSession;
+	const resolved = jobs.map(job => (typeof job === "string" ? manager.getJob(job)! : job));
+	const result = buildJobResult(session, manager, "wait", resolved, []);
+	return result.content[0]?.type === "text" ? result.content[0].text : "";
 }
 
-/** Register a job that immediately settles with the given text + structured payload. */
-function registerSettledJob(
-	manager: AsyncJobManager,
-	label: string,
-	text: string,
-	structured: StructuredSubagentOutput,
-	agentId?: string,
-): string {
-	return manager.register("task", label, async () => ({ text, structured }), { ownerId: SELF_ID, agentId });
+/** Register and settle a job with the given text + structured payload; its agent id is its label. */
+async function settled(label: string, structured: StructuredSubagentOutput, text = "<task-result>done</task-result>") {
+	const jobId = manager.register("task", label, async () => ({ text, structured }), {
+		ownerId: SELF_ID,
+		agentId: label,
+	});
+	await manager.getJob(jobId)!.promise;
+	return jobId;
+}
+
+const valid = (data: Record<string, unknown>): StructuredSubagentOutput => ({
+	source: "agent",
+	mode: "permissive",
+	status: "valid",
+	data,
+});
+
+/** Settle agent Quick's first turn, then run its second (job id `Quick-2`, the first job retained). */
+async function secondQuickTurn(run: () => Promise<AsyncJobRunResult>): Promise<string> {
+	const options = { ownerId: SELF_ID, id: "Quick", agentId: "Quick" };
+	await manager.getJob(manager.register("task", "Quick", async () => ({ text: "DONE1" }), options))!.promise;
+	const jobId = manager.register("task", "Quick", run, options);
+	expect(jobId).toBe("Quick-2");
+	await manager.getJob(jobId)!.promise.catch(() => undefined);
+	return jobId;
 }
 
 describe("wait structured output rendering", () => {
-	beforeEach(() => {
-		AgentRegistry.resetGlobalForTests();
-		IrcBus.resetGlobalForTests();
-	});
-	afterEach(() => {
-		AgentRegistry.resetGlobalForTests();
-		IrcBus.resetGlobalForTests();
-	});
-
 	test("a schema-valid result advertises the agent:// pointer instead of inlining JSON", async () => {
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
-		const jobId = registerSettledJob(
-			manager,
-			"ValidJob",
-			"<task-result>done</task-result>",
-			{ source: "agent", mode: "permissive", status: "valid", data: { ok: true, count: 7 } },
-			"ValidJob",
-		);
-		await manager.getJob(jobId)!.promise;
-
-		const result = buildJobResult(makeSession(manager), manager, "wait", [manager.getJob(jobId)!], []);
-		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-
+		const text = render([await settled("ValidJob", valid({ ok: true, count: 7 }))]);
 		expect(text).toContain("Structured output: schema valid");
 		expect(text).toContain("full payload at agent://ValidJob");
 		expect(text).toContain("fields via agent://ValidJob/<field>");
-		// The truncated inline JSON block must not appear for a valid result.
 		expect(text).not.toContain("```json");
 	});
 
 	test("a schema-invalid result keeps the truncated JSON preview alongside the pointer", async () => {
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
-		const jobId = registerSettledJob(
-			manager,
-			"InvalidJob",
-			"<task-result>done</task-result>",
-			{ source: "agent", mode: "permissive", status: "invalid", data: { wrong: "shape" }, error: "missing field" },
-			"InvalidJob",
-		);
-		await manager.getJob(jobId)!.promise;
-
-		const result = buildJobResult(makeSession(manager), manager, "wait", [manager.getJob(jobId)!], []);
-		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-
+		const text = render([
+			await settled("InvalidJob", {
+				source: "agent",
+				mode: "permissive",
+				status: "invalid",
+				data: { wrong: "shape" },
+				error: "missing field",
+			}),
+		]);
 		expect(text).toContain("Structured output: schema invalid: missing field");
 		expect(text).toContain("full payload at agent://InvalidJob");
 		expect(text).toContain("```json");
@@ -96,101 +94,47 @@ describe("wait structured output rendering", () => {
 	});
 
 	test("a run that failed before yielding reports the provider error, not a schema verdict", async () => {
-		// Production 2026-09-21: the delivery read `Structured output: schema
-		// invalid: Anthropic stream envelope error: ...` with the half-streamed
-		// prose as a JSON preview. No payload existed to judge.
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
+		// Production 2026-09-21: the delivery read `schema invalid: Anthropic stream envelope error` with the
+		// half-streamed prose as a JSON preview, though no payload existed to judge.
 		const error = "Anthropic stream envelope error: stream ended before message_stop";
-		const jobId = registerSettledJob(
-			manager,
-			"DeadStream",
-			'<task-result status="failed (exit 1)">partial</task-result>',
-			{ source: "agent", mode: "permissive", status: "unavailable", error },
-			"DeadStream",
-		);
-		await manager.getJob(jobId)!.promise;
-
-		const result = buildJobResult(makeSession(manager), manager, "wait", [manager.getJob(jobId)!], []);
-		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-
+		const text = render([
+			await settled(
+				"DeadStream",
+				{ source: "agent", mode: "permissive", status: "unavailable", error },
+				'<task-result status="failed (exit 1)">partial</task-result>',
+			),
+		]);
 		expect(text).toContain(`Structured output: unavailable: ${error}`);
-		expect(text).not.toContain("schema invalid");
-		expect(text).not.toContain("schema unavailable");
-		expect(text).not.toContain("full payload at");
-		expect(text).not.toContain("```json");
+		for (const absent of ["schema invalid", "schema unavailable", "full payload at", "```json"]) {
+			expect(text).not.toContain(absent);
+		}
 	});
 
 	test("advertises the disambiguated agentId, not the collision-suffixed job id", async () => {
-		// A task job can reuse a vibe turn's job id, forcing the manager to
-		// suffix `jobId` (e.g. `Foo` -> `Foo-2`) while the task's artifacts
-		// are still written under its own agent id.
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
-		const { promise: hangs } = Promise.withResolvers<AsyncJobRunResult>();
-		manager.register("task", "collider", async () => hangs, { ownerId: SELF_ID, id: "Foo" });
-		const jobId = registerSettledJob(
-			manager,
-			"Foo",
-			"<task-result>done</task-result>",
-			{ source: "agent", mode: "permissive", status: "valid", data: { ok: true } },
-			"Foo",
-		);
+		// A task job can reuse a vibe turn's job id, forcing a suffixed job id while artifacts stay under the agent id.
+		manager.register("task", "collider", async () => Promise.withResolvers<AsyncJobRunResult>().promise, {
+			ownerId: SELF_ID,
+			id: "Foo",
+		});
+		const jobId = await settled("Foo", valid({ ok: true }));
 		expect(jobId).not.toBe("Foo");
-		await manager.getJob(jobId)!.promise;
-		const result = buildJobResult(makeSession(manager), manager, "wait", [manager.getJob(jobId)!], []);
-		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-
-		expect(text).toContain(`full payload at agent://Foo,`);
+		expect(render([jobId])).toContain("full payload at agent://Foo,");
 	});
 
 	test("a woken agent's suffixed turn job names the agent's agent:// and history:// handles", async () => {
-		// Messaging a finished agent starts a new turn job; while the first
-		// turn's job is retained, the manager suffixes the new one (`Quick-2`).
-		// `agent://Quick-2` and `history://Quick-2` do not resolve, so the
-		// completed block must name the agent's own id.
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
-		const first = manager.register("task", "Quick", async () => ({ text: "DONE1" }), {
-			ownerId: SELF_ID,
-			id: "Quick",
-			agentId: "Quick",
-		});
-		await manager.getJob(first)!.promise;
-		const jobId = manager.register("task", "Quick", async () => ({ text: "DONE2" }), {
-			ownerId: SELF_ID,
-			id: "Quick",
-			agentId: "Quick",
-		});
-		expect(jobId).toBe("Quick-2");
-		await manager.getJob(jobId)!.promise;
-		const result = buildJobResult(makeSession(manager), manager, "wait", [manager.getJob(jobId)!], []);
-		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-
+		// `agent://Quick-2` and `history://Quick-2` do not resolve.
+		const text = render([await secondQuickTurn(async () => ({ text: "DONE2" }))]);
 		expect(text).toContain("### Quick-2 [task]");
 		expect(text).toContain("Agent: agent://Quick, history://Quick");
 		expect(text).not.toContain("agent://Quick-2");
 	});
 
-	test("a failed or cancelled turn job names only the agent's history:// handle", async () => {
-		// A follow-up turn that fails without yielding leaves `Quick.md` holding
-		// the previous turn's output, and a cancelled /tan clone is unregistered
-		// with none, so `agent://` would answer with another turn's output or
-		// not at all; only the transcript is this turn's record.
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
-		const first = manager.register("task", "Quick", async () => ({ text: "DONE1" }), {
-			ownerId: SELF_ID,
-			id: "Quick",
-			agentId: "Quick",
+	test("a failed, cancelled, or unpublished turn names only the agent's history:// handle", async () => {
+		// A failed follow-up turn and a completed one that published nothing leave `Quick.md` holding the previous
+		// turn's output; a cancelled /tan clone is unregistered with none. Only the transcript is this turn's record.
+		const failedId = await secondQuickTurn(async () => {
+			throw new Error("provider error");
 		});
-		await manager.getJob(first)!.promise;
-		const failedId = manager.register(
-			"task",
-			"Quick",
-			async () => {
-				throw new Error("provider error");
-			},
-			{ ownerId: SELF_ID, id: "Quick", agentId: "Quick" },
-		);
-		expect(failedId).toBe("Quick-2");
-		await manager.getJob(failedId)!.promise;
 		const cancelledId = manager.register(
 			"task",
 			"/tan work",
@@ -205,199 +149,164 @@ describe("wait structured output rendering", () => {
 		await manager.getJob(cancelledId)!.promise;
 		const jobs = [manager.getJob(failedId)!, manager.getJob(cancelledId)!];
 		expect(jobs.map(job => job.status)).toEqual(["failed", "cancelled"]);
-		const result = buildJobResult(makeSession(manager), manager, "wait", jobs, []);
-		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-
+		const text = render(jobs);
 		expect(text).toContain("Agent: history://Quick");
 		expect(text).toContain("Agent: history://Tan-1");
 		expect(text).not.toContain("agent://Quick");
 		expect(text).not.toContain("agent://Tan-1");
-	});
 
-	test("a completed turn that published no output names only the agent's history:// handle", async () => {
-		// A woken agent that neither yields nor reports a message result ends
-		// its turn completed, but `finalizeRunResult` writes no new `Quick.md`,
-		// so `agent://Quick` still holds the previous turn's output.
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
-		const first = manager.register("task", "Quick", async () => ({ text: "DONE1" }), {
-			ownerId: SELF_ID,
-			id: "Quick",
-			agentId: "Quick",
-		});
-		await manager.getJob(first)!.promise;
-		const jobId = manager.register(
-			"task",
-			"Quick",
-			async () => ({ text: "chatted, no yield", agentOutputPublished: false }),
-			{ ownerId: SELF_ID, id: "Quick", agentId: "Quick" },
-		);
-		expect(jobId).toBe("Quick-2");
-		await manager.getJob(jobId)!.promise;
-		expect(manager.getJob(jobId)!.status).toBe("completed");
-		const result = buildJobResult(makeSession(manager), manager, "wait", [manager.getJob(jobId)!], []);
-		const text = result.content[0]?.type === "text" ? result.content[0].text : "";
-
-		expect(text).toContain("Agent: history://Quick");
-		expect(text).not.toContain("agent://Quick");
+		AgentRegistry.resetGlobalForTests();
+		manager = new AsyncJobManager({ onJobComplete: () => {} });
+		const quiet = await secondQuickTurn(async () => ({ text: "chatted, no yield", agentOutputPublished: false }));
+		expect(manager.getJob(quiet)!.status).toBe("completed");
+		expect(render([quiet])).toContain("Agent: history://Quick");
+		expect(render([quiet])).not.toContain("agent://Quick");
 	});
 
 	test("distinguishes jobs watched by wait from un-watched snapshot recoveries", async () => {
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
-		const watchedJobId = registerSettledJob(
-			manager,
+		const watchedJobId = manager.register(
+			"task",
 			"WatchedJob",
-			"<task-result>watched</task-result>",
-			{ source: "agent", mode: "permissive", status: "valid", data: { ok: true } },
-			"WatchedJob",
+			async () => ({ text: "<task-result>watched</task-result>", structured: valid({ ok: true }) }),
+			{ ownerId: SELF_ID, agentId: "WatchedJob" },
 		);
 		manager.watchJobs([watchedJobId]);
 		await manager.getJob(watchedJobId)!.promise;
-
-		const watchedResult = buildJobResult(makeSession(manager), manager, "wait", [manager.getJob(watchedJobId)!], []);
+		expect(render([watchedJobId])).toContain("Delivery: delivered directly to wait.");
 		manager.unwatchJobs([watchedJobId]);
-		const watchedText = watchedResult.content[0]?.type === "text" ? watchedResult.content[0].text : "";
-		expect(watchedText).toContain("Delivery: delivered directly to wait.");
 
-		const unwatchedJobId = registerSettledJob(
-			manager,
-			"UnwatchedJob",
-			"<task-result>unwatched</task-result>",
-			{ source: "agent", mode: "permissive", status: "valid", data: { ok: true } },
-			"UnwatchedJob",
+		expect(render([await settled("UnwatchedJob", valid({ ok: true }))])).toContain(
+			"Delivery: not auto-delivered; recovered by this snapshot.",
 		);
-		await manager.getJob(unwatchedJobId)!.promise;
-		const unwatchedResult = buildJobResult(
-			makeSession(manager),
-			manager,
-			"wait",
-			[manager.getJob(unwatchedJobId)!],
-			[],
-		);
-		const unwatchedText = unwatchedResult.content[0]?.type === "text" ? unwatchedResult.content[0].text : "";
-		expect(unwatchedText).toContain("Delivery: not auto-delivered; recovered by this snapshot.");
 	});
 });
 
 describe("running task progress in wait and jobs rows", () => {
-	const pendingRuns: PromiseWithResolvers<AsyncJobRunResult>[] = [];
-
-	beforeEach(() => {
-		AgentRegistry.resetGlobalForTests();
-		IrcBus.resetGlobalForTests();
-	});
-	afterEach(() => {
-		for (const pending of pendingRuns.splice(0)) pending.resolve({ text: "done" });
-		AgentRegistry.resetGlobalForTests();
-		IrcBus.resetGlobalForTests();
-	});
-
-	/** Register a job that stays running, optionally after reporting one task progress record. */
-	async function registerRunningJob(
-		manager: AsyncJobManager,
+	/** Register a job that stays running after reporting `progress` (records default to the job's own id). */
+	async function running(
 		type: "task" | "bash",
 		label: string,
-		progressRecord?: Record<string, unknown>,
+		progress?: Array<Record<string, unknown>>,
+		options: { id?: string; agentId?: string; outcome?: PromiseWithResolvers<AsyncJobRunResult> } = {},
 	): Promise<string> {
-		const pending = Promise.withResolvers<AsyncJobRunResult>();
+		const { outcome: pending = Promise.withResolvers<AsyncJobRunResult>(), ...jobOptions } = options;
 		pendingRuns.push(pending);
 		const reported = Promise.withResolvers<void>();
 		const jobId = manager.register(
 			type,
 			label,
 			async ({ jobId, reportProgress }) => {
-				if (progressRecord) await reportProgress("running", { progress: [{ ...progressRecord, id: jobId }] });
+				if (progress) {
+					await reportProgress("running", { progress: progress.map(record => ({ id: jobId, ...record })) });
+				}
 				reported.resolve();
 				return pending.promise;
 			},
-			{ ownerId: SELF_ID },
+			{ ownerId: SELF_ID, ...jobOptions },
 		);
 		await reported.promise;
 		return jobId;
 	}
 
-	const progress = {
-		requests: 90,
-		cost: 18.4,
-		contextTokens: 160_000,
-		contextWindow: 1_000_000,
-		stage: "implementing   acp\nsurface",
-	};
-
-	function renderText(manager: AsyncJobManager, jobIds: string[]): string {
-		const jobs = jobIds.map(id => manager.getJob(id)!);
-		const result = buildJobResult(makeSession(manager), manager, "wait", jobs, []);
-		return result.content[0]?.type === "text" ? result.content[0].text : "";
-	}
-
-	test("#given a running task job with progress #when wait renders #then the Still Running row carries duration, requests, cost, context and stage", async () => {
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
-		const jobId = await registerRunningJob(manager, "task", "AcpSurface", progress);
-
-		const row = renderText(manager, [jobId])
+	const rowOf = (jobId: string) =>
+		render([jobId])
 			.split("\n")
 			.find(line => line.startsWith(`- \`${jobId}\``));
 
-		expect(row).toMatch(
+	test("a running task job's row carries duration, requests, cost, context and stage", async () => {
+		const jobId = await running("task", "AcpSurface", [
+			{
+				requests: 90,
+				cost: 18.4,
+				contextTokens: 160_000,
+				contextWindow: 1_000_000,
+				stage: "implementing   acp\nsurface",
+			},
+		]);
+		expect(rowOf(jobId)).toMatch(
 			new RegExp(
 				`^- \`${jobId}\` \\[task\\] — AcpSurface — \\S+ · 90 req · \\$18\\.40 · ctx 160K/1M · stage: implementing acp surface$`,
 			),
 		);
 	});
 
-	test("#given a running bash job and a running task job without a progress record #when wait renders #then both rows are exactly the id, type and label", async () => {
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
-		const bashId = await registerRunningJob(manager, "bash", "bun test");
-		const taskId = await registerRunningJob(manager, "task", "Quiet");
-
-		const rows = renderText(manager, [bashId, taskId])
+	test("a task row without progress is exactly the id, type and label; a bash row adds its liveness", async () => {
+		const bashId = await running("bash", "bun test");
+		const taskId = await running("task", "Quiet");
+		const rows = render([bashId, taskId])
 			.split("\n")
 			.filter(line => line.startsWith("- `"));
-
-		expect(rows).toEqual([`- \`${bashId}\` [bash] — bun test`, `- \`${taskId}\` [task] — Quiet`]);
+		expect(rows).toEqual([
+			expect.stringMatching(
+				new RegExp(
+					`^- \`${RegExp.escape(bashId)}\` \\[bash\\] — bun test — up \\S+; no deadline; no output since launch$`,
+				),
+			),
+			`- \`${taskId}\` [task] — Quiet`,
+		]);
 	});
 
-	test("#given a batch job whose job id collided #when wait renders #then its row shows its own agent's progress, not the batch's first record", async () => {
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
-		// A running job already holds `Beta`, so the batch's Beta job is registered as `Beta-2`
-		// while its agent id (and its progress record's id) stays `Beta`.
-		const holder = Promise.withResolvers<AsyncJobRunResult>();
-		pendingRuns.push(holder);
-		manager.register("task", "holder", async () => holder.promise, { ownerId: SELF_ID, id: "Beta" });
-		const pending = Promise.withResolvers<AsyncJobRunResult>();
-		pendingRuns.push(pending);
-		const reported = Promise.withResolvers<void>();
-		const batch = [
-			{ id: "Alpha", requests: 7, stage: "alpha stage" },
-			{ id: "Beta", requests: 42, stage: "beta stage" },
-		];
-		const jobId = manager.register(
+	test("a batch job whose job id collided shows its own agent's progress, not the batch's first record", async () => {
+		// A running job already holds `Beta`, so the batch's Beta job registers as `Beta-2` with agent id `Beta`.
+		await running("task", "holder", undefined, { id: "Beta" });
+		const jobId = await running(
 			"task",
 			"Beta",
-			async ({ reportProgress }) => {
-				await reportProgress("running", { progress: batch });
-				reported.resolve();
-				return pending.promise;
-			},
-			{ ownerId: SELF_ID, id: "Beta", agentId: "Beta" },
+			[
+				{ id: "Alpha", requests: 7, stage: "alpha stage" },
+				{ id: "Beta", requests: 42, stage: "beta stage" },
+			],
+			{ id: "Beta", agentId: "Beta" },
 		);
-		await reported.promise;
 		expect(jobId).toBe("Beta-2");
-
-		const row = renderText(manager, [jobId])
-			.split("\n")
-			.find(line => line.startsWith(`- \`${jobId}\``));
-
-		expect(row).toMatch(/ — \S+ · 42 req · stage: beta stage$/);
+		expect(rowOf(jobId)).toMatch(/ — \S+ · 42 req · stage: beta stage$/);
 	});
 
-	test("#given a running task whose cost is below one cent #when wait renders #then the cost reads <$0.01, not $0.00", async () => {
-		const manager = new AsyncJobManager({ onJobComplete: () => {} });
-		const jobId = await registerRunningJob(manager, "task", "Cheap", { requests: 2, cost: 0.0031 });
-
-		const row = renderText(manager, [jobId])
-			.split("\n")
-			.find(line => line.startsWith(`- \`${jobId}\``));
-
-		expect(row).toMatch(/ — \S+ · 2 req · <\$0\.01$/);
+	test("a cost below one cent reads <$0.01, not $0.00", async () => {
+		const jobId = await running("task", "Cheap", [{ requests: 2, cost: 0.0031 }]);
+		expect(rowOf(jobId)).toMatch(/ — \S+ · 2 req · <\$0\.01$/);
 	});
+
+	test("a task waiting on an automatic retry reports the countdown without the provider error", async () => {
+		const jobId = await running("task", "Limited", [
+			{
+				requests: 7,
+				retryState: {
+					attempt: 7,
+					maxAttempts: 10,
+					delayMs: 3_600_000,
+					startedAtMs: Date.now(),
+					errorMessage: "Codex error event: \x1b[31mThe usage limit\x1b[0m\nhas been reached",
+				},
+			},
+		]);
+		expect(rowOf(jobId)).toMatch(/ — \S+ · retrying 7\/10 in (59m\S*|1h\S*) · 7 req$/);
+	});
+
+	for (const recovered of [true, false]) {
+		test(`a due retry reports ${recovered ? "only its successful result" : "the refusal only after failing"}`, async () => {
+			const error = "Refusal (reasoning_extraction): Blocked";
+			const outcome = Promise.withResolvers<AsyncJobRunResult>();
+			const jobId = await running(
+				"task",
+				"OverlayEngine",
+				[{ retryState: { attempt: 1, maxAttempts: 1, delayMs: 0, startedAtMs: Date.now(), errorMessage: error } }],
+				{ outcome },
+			);
+			expect(rowOf(jobId)).toMatch(/ — \S+ · retry 1\/1 due$/);
+			expect(render([jobId])).not.toContain(error);
+
+			if (recovered) outcome.resolve({ text: "Implemented the overlay engine" });
+			else outcome.reject(new Error(error));
+			await manager.getJob(jobId)!.promise;
+			const result = render([jobId]);
+			expect(result).not.toContain("retry 1/1 due");
+			if (recovered) {
+				expect(result).toContain("Implemented the overlay engine");
+				expect(result).not.toContain(error);
+			} else {
+				expect(result).toContain(`Error: ${error}`);
+			}
+		});
+	}
 });

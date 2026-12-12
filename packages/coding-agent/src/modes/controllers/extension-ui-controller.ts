@@ -1,9 +1,23 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { Component, OverlayHandle, TUI } from "@oh-my-pi/pi-tui";
-import { Container, Spacer, Text } from "@oh-my-pi/pi-tui";
+import {
+	computed,
+	createRoot,
+	effect,
+	type JSXNode,
+	onCleanup,
+	type Signal,
+	signal,
+	type UiNode,
+	untrack,
+} from "@oh-my-pi/pi-tui";
+import { bubblePaste, pathTo } from "@oh-my-pi/pi-tui/dispatch";
+import { decodeInput } from "@oh-my-pi/pi-tui/driver/input/decoder";
+import { widgetContext, widgetFor } from "@oh-my-pi/pi-tui/term/widgets";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { errorMessage, logger } from "@oh-my-pi/pi-utils";
+import { feedback } from "../view-model/chrome/status-notice";
 import type { CollabUiRequestDraft, CollabUiSelectItem } from "@oh-my-pi/pi-wire";
 import type { CollabHost } from "../../collab/host";
-import { formatKeyHint, formatKeyHints, KeybindingsManager } from "@oh-my-pi/pi-tui/app-keybindings";
 import type {
 	CompactOptions,
 	ExtensionActions,
@@ -13,14 +27,16 @@ import type {
 	ExtensionAskDialogResult,
 	ExtensionAskDialogResultItem,
 	ExtensionCommandContextActions,
+	ExtensionComposerVimState,
 	ExtensionContextActions,
+	ExtensionCustomFactory,
 	ExtensionCustomOptions,
 	ExtensionError,
 	ExtensionFormDialogResult,
+	ExtensionFormDismissal,
 	ExtensionUIContext,
 	ExtensionUIDialogOptions,
 	ExtensionUISelectItem,
-	ExtensionUiComponent,
 	ExtensionWidgetContent,
 	ExtensionWidgetOptions,
 	SendMessageHandler,
@@ -28,54 +44,72 @@ import type {
 	TerminalInputHandler,
 } from "../../extensibility/extensions";
 import { getSessionSlashCommands } from "../../extensibility/extensions/get-commands-handler";
+import { extensionLinkClicksAvailable } from "../../extensibility/extensions/link-clicks";
+import type { ExtensionHostUIContext } from "../../extensibility/extensions/runner";
+import type { ExtensionUiHost } from "../../extensibility/extensions/render-types";
 import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings";
-import { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-message";
-import { ApprovalDialogComponent } from "@oh-my-pi/pi-tui/overlays/approval-dialog";
+import { cfgToolsApprovalKeys } from "../../tools/settings";
+import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOptions } from "../../modes/types";
+import type { SessionUiTeardown } from "../../session/agent-session";
+import { computeSessionContextBreakdownWithSavings } from "../../session/context-usage-runtime";
+import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../session/messages";
+import { launchTerminal } from "../../subprocess/terminal-launch";
+import { approvalAnswerForChoice, approvalChoiceLabels, approvalOnceLabel } from "../../tools/approval";
 import {
-	type AskDialogPrompt,
-	type AskDialogPromptDraft,
-	type AskDialogPromptValue,
-	AskDialogComponent,
-	normalizeDialogQuestions,
-} from "@oh-my-pi/pi-tui/overlays/ask-dialog";
-import { installExtensionComposerShape } from "@oh-my-pi/pi-tui/overlays/composer-shape-registry";
-import {
+	cardQuestion,
 	choiceValue,
+	defaultFormData,
 	fieldError,
 	fieldQuestions,
 	type HtmlFormData,
+	type HtmlFormResult,
 	type HtmlFormValue,
 	textValue,
-} from "@oh-my-pi/pi-tui/html-form/data";
-import { HtmlFormDialog } from "@oh-my-pi/pi-tui/html-form/dialog";
+} from "../../tools/html-form/data";
 import {
 	type ChoiceField,
 	type HtmlForm,
 	parseHtmlForm,
 	spansText,
+	type SwipeCard,
 	type TextField,
-} from "@oh-my-pi/pi-tui/html-form/parse";
-import { EditorTopGap } from "@oh-my-pi/pi-tui/prompt/editor-top-gap";
-import { boundPromptTitle, HookEditorComponent, type HookEditorOptions } from "@oh-my-pi/pi-tui/overlays/hook-editor";
-import { HookInputComponent } from "@oh-my-pi/pi-tui/overlays/hook-input";
-import { extensionLinkClicksAvailable } from "@oh-my-pi/pi-tui/render/extension-links";
-import { HookSelectorComponent, type HookSelectorSlider } from "@oh-my-pi/pi-tui/overlays/hook-selector";
-import { getAvailableThemesWithPaths, getThemeByName, setTheme, type Theme, theme } from "@oh-my-pi/pi-tui/theme";
-import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOptions } from "../../modes/types";
-import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../session/messages";
-import { disambiguateDisplayLabels, sanitizeCarriageReturns } from "@oh-my-pi/pi-tui/render/render-utils";
-import { type BlockedKind, type BlockedStatus, holdBlockedStatus } from "../../utils/run-status";
-import { setExtensionTerminalTitle, setSessionTerminalTitle } from "../../utils/title-generator";
+} from "../../tools/html-form/parse";
+import { extensionOutput, extensionTheme, singleNode } from "../../ui/extensions/render-output";
+import {
+	formMedia,
+	type HtmlFormAction,
+	HtmlFormDialog,
+	HtmlFormModel,
+	SwipeDeckDialog,
+	SwipeDeckModel,
+} from "../../ui/forms/html-form";
+import { htmlFormKeyHints } from "../../ui/styles/forms/html-form";
+import { swipeDeckKeyHints } from "../../ui/styles/forms/swipe-deck";
+import { formatKeyHint, formatKeyHints } from "../../ui/keys/hints";
+import { type ApprovalChoice, ApprovalDialog } from "../../ui/overlays/panels/approval-dialog";
+import { AskDialog, AskDialogModel } from "../../ui/overlays/panels/ask-dialog";
+import { HookEditor, type HookEditorHandle, HookInput } from "../../ui/overlays/panels/hook-dialogs";
+import { HookSelector } from "../../ui/overlays/pickers/hook-selector";
+import { type OverlayHandle, type OverlayOptions, within } from "../../ui/shell";
+import { findNode } from "../../ui/node-tree";
+import { registerComposerShape } from "../../ui/styles/composer/shapes";
+import { getAvailableThemesWithPaths, getThemeByName, setTheme } from "../../ui/theme/service";
 import { getEditorCommand, openInEditor } from "../../utils/external-editor";
-import { launchTerminal } from "../../subprocess/terminal-launch";
-import { approvalAnswerForChoice, approvalChoiceLabels, approvalOnceLabel } from "../../tools/approval";
+import { disambiguateDisplayLabels, sanitizeCarriageReturns } from "../../utils/render-utils";
+import { type BlockedKind, type DialogKind, holdBlockedStatus } from "../../utils/run-status";
+import { setExtensionTerminalTitle, setSessionTerminalTitle } from "../../utils/title-generator";
+import {
+	type AskDialogPrompt,
+	type AskDialogPromptDraft,
+	type AskDialogPromptValue,
+	normalizeDialogQuestions,
+} from "../view-model/overlays/ask-dialog";
+import { boundPromptTitle, type HookEditorOptions } from "../view-model/overlays/hook-editor";
+import type { HookSelectorSlider } from "../view-model/overlays/hook-selector";
+import { successLineView } from "./command-views";
+import { extensionOverlay } from "./extension-ui-blocks";
 
-const MAX_WIDGET_LINES = 10;
-
-/**
- * Footer hint for a guest-rendered ask selector. The guest's selector handles
- * the keys, so the host can't know its bindings: advertise the defaults.
- */
+/** Footer hint for a guest-rendered ask selector: the host can't know the guest's bindings, so the defaults. */
 function guestAskHelpText(enterAction: string, extra = ""): string {
 	return `${formatKeyHints(["up", "down"])} navigate  ${formatKeyHint("enter")} ${enterAction}  ${extra}${formatKeyHint("escape")} cancel`;
 }
@@ -83,50 +117,31 @@ function guestAskHelpText(enterAction: string, extra = ""): string {
 const ASK_OTHER_OPTION = "Other (type your own)";
 const ASK_CHAT_OPTION = "Chat about this";
 const ASK_NEXT_OPTION = "Next →";
+function guestToggleHelpText(): string {
+	return guestAskHelpText("toggle", `${ASK_NEXT_OPTION} continue  `);
+}
+/** The guest's row leaving a `<booldeck>` card unanswered. */
+const ASK_SKIP_CARD_OPTION = "Skip";
 /** What an inline ask warns while sending the composer's draft would skip it. */
 const ASK_SKIP_NOTICE = "Sending your message skips these questions";
 
-/** Where a local ask shows; see `#mountAsk`. */
-interface AskSlot {
-	/** Shows the ask again, with the keys, after a nested prompt took the composer's place. */
-	restore(): void;
-	/** Takes the ask down and gives the composer its place and the keys back. */
-	unmount(): void;
+/** The local ask shown above the composer (`#mountAsk`). */
+interface MountedAsk {
+	readonly node: UiNode;
+	/** Settles the ask unanswered, as its Cancel does (the composer's Esc with no turn to interrupt). */
+	cancel(): void;
+	/** The view draws whether it holds the keys (the HTML form's faint state). */
+	setFocused?(focused: boolean): void;
+	/** Its keys on one line, for the composer under it to show while the ask holds them. */
+	keyHints?(): string;
 }
 
-function withTerminalLauncher(uiContext: ExtensionUIContext, hasUI: boolean): ExtensionUIContext {
-	if (!hasUI || uiContext.openTerminal) return uiContext;
-	const descriptors = Object.getOwnPropertyDescriptors(uiContext);
-	descriptors.openTerminal = {
-		configurable: true,
-		enumerable: true,
-		value: launchTerminal,
-		writable: true,
-	};
-	return Object.create(Object.getPrototypeOf(uiContext), descriptors) as ExtensionUIContext;
-}
+/** A collab guest's answer, an explicit guest cancel, or no guest to ask (collab teardown, relay drop, abort). */
+type GuestResult<T> = { kind: "answered"; value: T } | { kind: "cancelled" } | { kind: "unavailable" };
 
-async function editDialogExternally(text: string): Promise<string | null> {
-	const command = getEditorCommand();
-	return command ? openInEditor(command, text) : null;
+function linkedSignal(parent: AbortSignal | undefined, controller: AbortController): AbortSignal {
+	return parent ? AbortSignal.any([parent, controller.signal]) : controller.signal;
 }
-
-interface CollabWinner<T> {
-	source: "local" | "remote";
-	value: T | undefined;
-}
-/** Tagged result from a guest UI request, distinguishing a real answer (even
- *  one whose literal value is "unavailable"), an explicit guest cancel, and a
- *  transport-unavailable sentinel (collab teardown / abort). Replaces the old
- *  `string | "unavailable" | undefined` channel that let a guest answer of
- *  "unavailable" collide with the transport sentinel. */
-type GuestUiResult = { kind: "answered"; value: string } | { kind: "cancelled" } | { kind: "unavailable" };
-
-/** A guest's answer to one form field: its value (none for an unchecked choice), a cancel, or no guest. */
-type GuestFieldResult =
-	| { kind: "answered"; value: HtmlFormValue | undefined }
-	| { kind: "cancelled" }
-	| { kind: "unavailable" };
 
 function toWireSelectOptions(options: ExtensionUISelectItem[]): CollabUiSelectItem[] {
 	return options.map(option =>
@@ -138,18 +153,56 @@ function toWireSelectOptions(options: ExtensionUISelectItem[]): CollabUiSelectIt
 	);
 }
 
+/** Overlay focus on the first node of `kinds` (in order of preference) inside the view, else its root. */
+function focusKind(...kinds: string[]): OverlayOptions {
+	return {
+		focus: root => {
+			for (const kind of kinds) {
+				const node = findNode(root, candidate => candidate.kind === kind);
+				if (node) return node;
+			}
+			return root;
+		},
+	};
+}
+
+/**
+ * The clock an ask's countdown reads, ticking while one runs (`timeout` set). Call inside the ask's view: its
+ * cleanup stops the ticks.
+ */
+function askClock(timeout: number | undefined): () => number {
+	const now = signal(Date.now());
+	if (timeout !== undefined) {
+		const ticker = setInterval(() => now.set(Date.now()), Math.min(250, Math.max(1, timeout)));
+		onCleanup(() => clearInterval(ticker));
+	}
+	return now;
+}
+
+/** What a form held beyond its defaults (changed values, saved notes, pasted images); undefined when nothing was given. */
+function givenFormAnswers(form: HtmlForm, given: HtmlFormResult): ExtensionFormDialogResult | undefined {
+	const defaults = defaultFormData(form);
+	const data: HtmlFormData = {};
+	let changed = (given.notes?.length ?? 0) > 0 || (given.images?.size ?? 0) > 0;
+	for (const name in given.data) {
+		if (Bun.deepEquals(given.data[name], defaults[name])) continue;
+		data[name] = given.data[name]!;
+		changed = true;
+	}
+	return changed ? { ...given, data } : undefined;
+}
+
+/** The Decline button of a declinable form; see `ExtensionUIContext.declinableFormDialog`. */
+const DECLINE_ACTIONS: readonly HtmlFormAction[] = [{ id: "decline", label: "Decline" }];
+
 export class ExtensionUiController {
-	#extensionTerminalInputUnsubscribers = new Set<() => void>();
+	#extensionTerminalInputEntries = new Set<{ active: boolean; unsubscribe: () => void }>();
+	#unsubscribeBeforeSessionSwitch?: () => void;
 	#composerShapeDisposers: Array<() => void> = [];
-	#hookWidgetsAbove = new Map<string, ExtensionUiComponent>();
-	#hookWidgetsBelow = new Map<string, ExtensionUiComponent>();
-	// Single-file dialog surface (`editorContainer` + focus) is shared by the
-	// selector / input / editor modals, so only one may be presented at a time;
-	// the rest queue. See `#presentDialog`.
+	// One dialog at a time in the composer's place; see `#presentDialog`.
 	#dialogActive = false;
 	#dialogQueue: Array<() => void> = [];
-	/** The local ask shown above the composer (`#mountAsk`). */
-	#ask: Component | undefined;
+	readonly #ask = signal<MountedAsk | undefined>(undefined);
 	/**
 	 * The steering messages that last denied an approval. Steering waits for the tool batch to
 	 * end, so while any of them is still pending, later approvals of that batch (an exclusive call
@@ -158,18 +211,19 @@ export class ExtensionUiController {
 	 * and does not answer it.
 	 */
 	#denyingSteering: readonly AgentMessage[] | undefined;
-	/**
-	 * Built once in `initHooksAndCustomTools()`. Reused directly by `/tree`
-	 * `ask` re-answer (issue #5642) to drive a standalone `AskTool.execute()`
-	 * call with the same picker/dialog primitives a live tool call would get.
-	 */
 	#toolUIContext: ExtensionUIContext | undefined;
 	constructor(private ctx: InteractiveModeContext) {}
+
+	/** Ctrl+G in a dialog editor: the editor gets the terminal, the TUI stops rendering and reading keys until it exits. */
+	#editDialogExternally = async (text: string): Promise<string | null> => {
+		const command = getEditorCommand();
+		return command ? this.ctx.suspend(() => openInEditor(command, text)) : null;
+	};
 
 	#syncExtensionComposerShapes(): void {
 		this.disposeComposerShapes();
 		for (const definition of this.ctx.session.extensionRunner?.getComposerShapes() ?? []) {
-			this.#composerShapeDisposers.push(installExtensionComposerShape(definition));
+			this.#composerShapeDisposers.push(registerComposerShape(definition));
 		}
 		this.ctx.syncComposerShape();
 		this.ctx.syncExtensionLinks();
@@ -181,27 +235,29 @@ export class ExtensionUiController {
 	}
 
 	/**
-	 * Redraw every transcript component of the reply sent at `timestamp` (one per tool-call segment),
-	 * and the link browser's copy while it is open. A plain terminal cannot repaint rows it already
-	 * moved into scrollback, so a reply with retired rows rebuilds the scrollback, as the
-	 * thinking-visibility toggle does (once the link browser closes, if it covers the screen); one
-	 * still in the live viewport (and any block in Tern's native view) just repaints.
+	 * Redraw every transcript block of the reply sent at `timestamp` (and the link browser's copy) so
+	 * the assistant text renderers run anew; rows already in scrollback rebuild it.
 	 */
 	#rerenderAssistantMessage(timestamp: number): void {
 		if (!cfgExtensionAssistantTextRenderers.get(this.ctx.settings)) return;
 		this.ctx.rerenderInLinkBrowser(timestamp);
-		this.ctx.redrawTranscriptBlocks(
-			this.ctx.chatContainer.children,
-			child => child instanceof AssistantMessageComponent && child.rerenderMessage(timestamp),
-		);
+		this.ctx.redrawTranscriptBlocks(this.ctx.shell.transcript.blocks(), (_block, entry) => {
+			if (entry?.kind !== "assistant") return false;
+			const message = entry.view.message.peek();
+			if (message?.timestamp !== timestamp) return false;
+			entry.view.message.set({ ...message });
+			return true;
+		});
 	}
 
-	/**
-	 * Initialize the hook system with TUI-based UI context.
-	 */
+	async #reloadTranscript(): Promise<void> {
+		await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
+		await this.ctx.reloadTodos();
+	}
+
+	/** Initialize the hook system with TUI-based UI context. */
 	async initHooksAndCustomTools(): Promise<void> {
-		// Create and set hook & tool UI context
-		const uiContext: ExtensionUIContext = {
+		const uiContext: ExtensionHostUIContext = {
 			timeoutStartsOnPresentation: true,
 			supportsEditor: true,
 			select: (title, options, dialogOptions) => this.showCollabAwareSelector(title, options, dialogOptions),
@@ -209,6 +265,7 @@ export class ExtensionUiController {
 			input: (title, placeholder, dialogOptions) => this.showHookInput(title, placeholder, dialogOptions),
 			askDialog: (questions, dialogOptions) => this.showAskDialog(questions, dialogOptions),
 			formDialog: (html, dialogOptions) => this.showFormDialog(html, dialogOptions),
+			declinableFormDialog: (html, dialogOptions) => this.showDeclinableFormDialog(html, dialogOptions),
 			approve: (prompt, dialogOptions) => this.showCollabAwareApproval(prompt, dialogOptions),
 			notify: (message, type) => this.showHookNotify(message, type),
 			onTerminalInput: handler => this.addExtensionTerminalInputListener(handler),
@@ -218,42 +275,89 @@ export class ExtensionUiController {
 			setStatus: (key, text) => this.setHookStatus(key, text),
 			setWorkingMessage: message => this.ctx.setWorkingMessage(message),
 			setWidget: (key, content, options) => this.setHookWidget(key, content, options),
+			setOwnedWidget: (owner, key, content, options) => this.setHookWidget(key, content, options, owner),
 			setTitle: title => setExtensionTerminalTitle(title),
 			custom: (factory, options) => this.showHookCustom(factory, options),
-			setEditorText: text => {
-				this.ctx.editor.setText(text);
-				this.ctx.ui.requestRender();
-			},
+			setEditorText: text => this.ctx.composer.setText(text),
 			pasteToEditor: text => {
-				this.ctx.editor.handleInput(`\x1b[200~${text}\x1b[201~`);
-				this.ctx.ui.requestRender();
+				// Through the composer's paste handling (image paths, large pastes collapsed into a
+				// chip) while the composer takes the keys; otherwise straight into the draft.
+				if (this.#composerFocused() && this.ctx.shell.paste(text)) return;
+				this.ctx.composer.insertText(text);
 			},
-			getEditorText: () => this.ctx.editor.getText(),
+			getEditorText: () => this.ctx.composer.text(),
 			editor: (title, prefill, dialogOptions, editorOptions) =>
-				this.showCollabAwareEditor(title, prefill, dialogOptions, editorOptions),
+				this.#raceCollabDialog({ kind: "editor", title, prefill }, dialogOptions?.signal, signal =>
+					this.showHookEditor(title, prefill, { ...dialogOptions, signal }, editorOptions),
+				),
 			addAutocompleteProvider: factory => this.ctx.addAutocompleteProvider(factory),
-			getEditorComponent: () => this.ctx.getEditorComponent(),
+			composer: {
+				addKeyHandler: handler => this.ctx.composer.addKeyHandler(key => handler(key)),
+				addDecorator: decorator => this.ctx.composer.addDecorator(decorator),
+				setSubmitTransform: transform => this.ctx.composer.setSubmitTransform(transform),
+				setShape: (id, paddingX) => {
+					if (id === undefined) this.ctx.syncComposerShape();
+					else this.ctx.composer.setShape(id, paddingX);
+				},
+				vimState: () => this.#vimState(),
+				onVimChange: listener => {
+					const entry = { active: true, unsubscribe: () => {} };
+					const dispose = createRoot(disposeRoot => {
+						let initial = true;
+						effect(() => {
+							const state = this.#vimState();
+							if (initial) {
+								initial = false;
+								return;
+							}
+							if (!entry.active) return;
+							// A throwing extension listener must never abort the keystroke that changed the state.
+							untrack(() => {
+								try {
+									listener(state);
+								} catch (error) {
+									logger.warn("Extension Vim listener failed", { error: String(error) });
+								}
+							});
+						});
+						return disposeRoot;
+					});
+					// Torn down with the extension input listeners (session switch, shutdown), or by the caller.
+					entry.unsubscribe = dispose;
+					this.#extensionTerminalInputEntries.add(entry);
+					return (): void => {
+						entry.active = false;
+						if (this.#extensionTerminalInputEntries.delete(entry)) {
+							entry.unsubscribe();
+						}
+					};
+				},
+			},
 			get theme() {
-				return theme;
+				return extensionTheme(currentTheme());
 			},
-			getAllThemes: async () => (await getAvailableThemesWithPaths()).map(t => ({ name: t.name, path: t.path })),
-			getTheme: name => getThemeByName(name),
-			setTheme: async themeArg => {
-				if (typeof themeArg === "string") {
-					return await setTheme(themeArg, true);
-				}
-				// Theme object passed directly - not supported in current implementation
-				return Promise.resolve({ success: false, error: "Direct theme object not supported" });
+			getAllThemes: async () =>
+				(await getAvailableThemesWithPaths()).map(t => ({
+					name: t.name,
+					path: t.path,
+				})),
+			getTheme: async name => {
+				const theme = await getThemeByName(name);
+				return theme && extensionTheme(theme);
 			},
+			// A theme object passed directly is not supported.
+			setTheme: async themeArg =>
+				typeof themeArg === "string"
+					? await setTheme(themeArg)
+					: { success: false, error: "Direct theme object not supported" },
 			setFooter: () => {},
 			setHeader: () => {},
-			setEditorComponent: factory => this.ctx.setEditorComponent(factory),
 			getToolsExpanded: () => this.ctx.toolOutputExpanded,
 			setToolsExpanded: expanded => this.ctx.setToolsExpanded(expanded),
+			openTerminal: launchTerminal,
 		};
-		const enrichedUiContext = withTerminalLauncher(uiContext, true);
-		this.ctx.setToolUIContext(enrichedUiContext, true);
-		this.#toolUIContext = enrichedUiContext;
+		this.ctx.setToolUIContext(uiContext, true);
+		this.#toolUIContext = uiContext;
 		this.ctx.session.setUsageFallbackConfirmer?.((confirmation, signal) => {
 			const reserve =
 				confirmation.remainingPercent === undefined
@@ -265,419 +369,218 @@ export class ExtensionUiController {
 				{ signal },
 			);
 		});
+		this.#unsubscribeBeforeSessionSwitch?.();
+		this.#unsubscribeBeforeSessionSwitch = this.ctx.session.onBeforeSessionSwitchHooks(() =>
+			this.#stageSessionSwitchTeardown(),
+		);
 
 		const extensionRunner = this.ctx.session.extensionRunner;
 		this.#syncExtensionComposerShapes();
-		if (!extensionRunner) {
-			return; // No hooks loaded
-		}
+		if (!extensionRunner) return;
 
+		const session = this.ctx.session;
+		const sessionManager = this.ctx.sessionManager;
 		const actions: ExtensionActions = {
 			sendMessage: this.#sendExtensionMessage,
 			sendUserMessage: this.#sendExtensionUserMessage,
 			appendEntry: (customType, data) => {
-				this.ctx.sessionManager.appendCustomEntry(customType, data);
+				sessionManager.appendCustomEntry(customType, data);
 			},
 			setLabel: (targetId, label) => {
-				this.ctx.sessionManager.appendLabelChange(targetId, label);
+				sessionManager.appendLabelChange(targetId, label);
 			},
-			getActiveTools: () => this.ctx.session.getEnabledToolNames(),
-			getAllTools: () => this.ctx.session.getAllToolInfos(),
-			setActiveTools: toolNames => this.ctx.session.setActiveToolsByName(toolNames),
+			getActiveTools: () => session.getEnabledToolNames(),
+			getAllTools: () => session.getAllToolInfos(),
+			setActiveTools: toolNames => session.setActiveToolsByName(toolNames),
 			setModel: async model => {
-				const key = await this.ctx.session.modelRegistry.getApiKey(model);
+				const key = await session.modelRegistry.getApiKey(model);
 				if (!key) return false;
-				await this.ctx.session.setModel(model);
+				await session.setModel(model);
 				return true;
 			},
-			getThinkingLevel: () => this.ctx.session.thinkingLevel,
-			setThinkingLevel: level => this.ctx.session.setThinkingLevel(level),
-			getServiceTiers: () => this.ctx.session.serviceTierByFamily,
-			setServiceTier: (family, tier) => this.ctx.session.setServiceTierFamily(family, tier),
-			getCommands: () => getSessionSlashCommands(this.ctx.session),
-			getSessionName: () => this.ctx.sessionManager.getSessionName(),
-			setSessionName: name => this.#updateSessionName(name),
+			getThinkingLevel: () => session.thinkingLevel,
+			setThinkingLevel: level => session.setThinkingLevel(level),
+			getServiceTiers: () => session.serviceTierByFamily,
+			setServiceTier: (family, tier) => session.setServiceTierFamily(family, tier),
+			getCommands: () => getSessionSlashCommands(session),
+			getSessionName: () => sessionManager.getSessionName(),
+			setSessionName: async name => {
+				await sessionManager.setSessionName(name, "user");
+			},
 		};
 		const contextActions: ExtensionContextActions = {
-			getModel: () => this.ctx.session.model,
-			isIdle: () => !this.ctx.session.isStreaming,
-			abort: () => this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL }),
-			hasPendingMessages: () => this.ctx.session.queuedMessageCount > 0,
+			getModel: () => session.model,
+			isIdle: () => !session.isStreaming,
+			abort: () => session.abort({ reason: USER_INTERRUPT_LABEL }),
+			hasPendingMessages: () => session.queuedMessageCount > 0,
 			shutdown: () => this.ctx.requestShutdown(),
 			resolvePlanReview: (reviewId, choice, input) => this.ctx.resolvePlanReview(reviewId, choice, input),
 			getPendingPlanReview: () => this.ctx.getPendingPlanReview(),
 			openPlanReview: () => this.ctx.openPlanReview({ fromExtension: true }),
 			sessionModes: this.ctx.sessionModes,
 			keybindings: this.ctx.keybindings,
-			getContextUsage: () => this.ctx.session.getContextUsage(),
+			getContextUsage: () => session.getContextUsage(),
 			compact: instructionsOrOptions => this.#compactSession(instructionsOrOptions),
-			getSystemPrompt: () => this.ctx.session.systemPrompt,
-			runEphemeralTurn: args => this.ctx.session.runEphemeralTurn(args),
+			getSystemPrompt: () => session.systemPrompt,
+			getSkills: () => session.skills,
+			setSkillHidden: (name, hidden) => session.setSkillHidden(name, hidden),
+			getContextBreakdown: () => computeSessionContextBreakdownWithSavings(session),
+			runEphemeralTurn: args => session.runEphemeralTurn(args),
 			startLive: options => this.ctx.startRemoteLive(options),
 		};
 		const commandActions: ExtensionCommandContextActions = {
-			getContextUsage: () => this.ctx.session.getContextUsage(),
-			waitForIdle: () => this.ctx.session.agent.waitForIdle(),
+			getContextUsage: () => session.getContextUsage(),
+			waitForIdle: () => session.agent.waitForIdle(),
 			reload: async () => {
-				await this.ctx.session.reload();
-				await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
-				await this.ctx.reloadTodos();
-				this.ctx.showStatus("Reloaded session");
+				await session.reload();
+				await this.#reloadTranscript();
+				this.ctx.showStatus("Reloaded session", feedback.state);
 			},
 			newSession: async options => {
 				await this.ctx.prepareSessionSwitch();
-				this.ctx.clearTransientSessionUi();
-
-				// Create new session
-				this.clearExtensionTerminalInputListeners();
-				this.clearHookWidgets();
-				const success = await this.ctx.session.newSession({ parentSession: options?.parentSession });
-				if (!success) {
-					return { cancelled: true };
-				}
-				setSessionTerminalTitle(this.ctx.sessionManager.getSessionName(), this.ctx.sessionManager.getCwd());
-
-				// Call setup callback if provided
-				if (options?.setup) {
-					await options.setup(this.ctx.sessionManager);
-				}
-
-				// Reset and update status line
-				this.ctx.statusLine.invalidate();
+				if (!(await session.newSession({ parentSession: options?.parentSession }))) return { cancelled: true };
+				await this.ctx.unfocusSession();
+				this.ctx.eventController.resetTranscriptAnchors();
+				setSessionTerminalTitle(sessionManager.getSessionName(), sessionManager.getCwd());
+				await options?.setup?.(sessionManager);
+				this.ctx.statusLine.refresh();
 				this.ctx.statusLine.resetActiveTime();
-				this.ctx.clearTransientSessionUi();
+				this.ctx.clearTransientSessionUi({ sessionReplaced: true });
 				this.ctx.resetTranscript();
-
-				this.ctx.present([
-					new Spacer(1),
-					new Text(`${theme.fg("accent", `${theme.status.success} New session started`)}`, 1, 1),
-				]);
+				this.ctx.present(() => successLineView("New session started"));
 				await this.ctx.reloadTodos();
-				this.ctx.ui.requestRender(true, { clearScrollback: true });
-
 				return { cancelled: false };
 			},
 			branch: async entryId => {
 				await this.ctx.prepareSessionSwitch();
-				const result = await this.ctx.session.branch(entryId);
-				if (result.cancelled) {
-					return { cancelled: true };
-				}
-
-				// Update UI
-				await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
-				await this.ctx.reloadTodos();
-				this.ctx.editor.setDraft(result.selectedText, result.selectedImages);
-				this.ctx.showStatus("Branched to new session");
-
+				const result = await session.branch(entryId);
+				if (result.cancelled) return { cancelled: true };
+				await this.ctx.unfocusSession();
+				this.ctx.eventController.resetTranscriptAnchors();
+				this.ctx.clearTransientSessionUi({ sessionReplaced: true });
+				await this.#reloadTranscript();
+				this.ctx.composer.setDraft(result.selectedText, result.selectedImages);
+				this.ctx.showStatus("Branched to new session", feedback.state);
 				return { cancelled: false };
 			},
 			navigateTree: async (targetId, options) => {
-				const result = await this.ctx.session.navigateTree(targetId, { summarize: options?.summarize });
-				if (result.cancelled) {
-					return { cancelled: true };
+				const result = await session.navigateTree(targetId, {
+					summarize: options?.summarize,
+				});
+				if (result.cancelled) return { cancelled: true };
+				await this.#reloadTranscript();
+				if (result.editorText && !this.ctx.composer.text().trim()) {
+					this.ctx.composer.setDraft(result.editorText, result.editorImages);
 				}
-
-				// Update UI
-				await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
-				await this.ctx.reloadTodos();
-				if (result.editorText && !this.ctx.editor.getText().trim()) {
-					this.ctx.editor.setDraft(result.editorText, result.editorImages);
-				}
-				this.ctx.showStatus("Navigated to selected point");
-
+				this.ctx.showStatus("Navigated to selected point", feedback.state);
 				return { cancelled: false };
 			},
-			compact: async instructionsOrOptions => this.#handleInteractiveCompact(instructionsOrOptions),
+			compact: async instructionsOrOptions => {
+				await this.ctx.executeCompaction(instructionsOrOptions, false);
+			},
 			switchSession: async sessionPath => {
 				await this.ctx.prepareSessionSwitch();
-				this.clearHookWidgets();
 				let modelFallbackWarning: string | undefined;
-				const result = await this.ctx.session.switchSession(sessionPath, {
+				const result = await session.switchSession(sessionPath, {
 					onModelFallback: warning => {
 						modelFallbackWarning = warning;
 					},
 				});
-				if (!result) {
-					return { cancelled: true };
-				}
-				setSessionTerminalTitle(this.ctx.sessionManager.getSessionName(), this.ctx.sessionManager.getCwd());
-				await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
-				await this.ctx.reloadTodos();
+				if (!result) return { cancelled: true };
+				await this.ctx.unfocusSession();
+				this.ctx.eventController.resetTranscriptAnchors();
+				this.ctx.clearTransientSessionUi({ sessionReplaced: true });
+				setSessionTerminalTitle(sessionManager.getSessionName(), sessionManager.getCwd());
+				await this.#reloadTranscript();
 				if (modelFallbackWarning) this.ctx.showWarning(modelFallbackWarning);
 				return { cancelled: false };
 			},
 		};
 
-		extensionRunner.initialize(actions, contextActions, commandActions, enrichedUiContext, "tui");
-
-		// Subscribe to extension errors
+		extensionRunner.initialize(actions, contextActions, commandActions, uiContext, "tui");
 		extensionRunner.onError((error: ExtensionError) => {
 			this.showExtensionError(error.extensionPath, error.error);
 		});
-
-		// Emit session_start event
-		await extensionRunner.emit({
-			type: "session_start",
-		});
+		await extensionRunner.emit({ type: "session_start" });
 	}
 
-	/**
-	 * The `ExtensionUIContext` built in `initHooksAndCustomTools()` — the same
-	 * picker/dialog primitives passed as `context.ui` for every live tool
-	 * call. `/tree` `ask` re-answer (issue #5642) reuses this to drive a
-	 * standalone `AskTool.execute()` call outside a normal agent turn.
-	 * `undefined` before hooks have initialized.
-	 */
+	/** The tool calls' `context.ui` (`undefined` before init); `/tree` `ask` re-answer (issue #5642) reuses it. */
 	getToolUIContext(): ExtensionUIContext | undefined {
 		return this.#toolUIContext;
 	}
 
-	setHookWidget(key: string, content: ExtensionWidgetContent, options?: ExtensionWidgetOptions): void {
-		const placement = options?.placement ?? "aboveEditor";
-		this.#removeHookWidget(this.#hookWidgetsAbove, key);
-		this.#removeHookWidget(this.#hookWidgetsBelow, key);
-
-		if (content === undefined) {
-			this.#rebuildHookWidgets();
-			return;
-		}
-
-		const target = placement === "belowEditor" ? this.#hookWidgetsBelow : this.#hookWidgetsAbove;
-		target.set(key, this.#createHookWidget(content));
-		this.#rebuildHookWidgets();
-	}
-
-	#removeHookWidget(widgets: Map<string, ExtensionUiComponent>, key: string): void {
-		const existing = widgets.get(key);
-		existing?.dispose?.();
-		widgets.delete(key);
-	}
-
-	#createHookWidget(content: ExtensionWidgetContent): ExtensionUiComponent {
-		if (Array.isArray(content)) {
-			const container = new Container();
-			for (const line of content.slice(0, MAX_WIDGET_LINES)) {
-				container.addChild(new Text(line, 1, 0));
-			}
-			if (content.length > MAX_WIDGET_LINES) {
-				container.addChild(new Text(theme.fg("muted", "... (widget truncated)"), 1, 0));
-			}
-			return container;
-		}
-		if (content === undefined) {
-			throw new Error("Widget content missing");
-		}
-		return content(this.ctx.ui, theme);
-	}
-
-	#rebuildHookWidgets(): void {
-		// The margin above the editor is the top gap, or a plain spacer over hook
-		// widgets; either way it stays in the one billed root, so installing a
-		// widget never moves that row out of the retirement baseline.
-		this.ctx.editorTopGapContainer.clear();
-		this.ctx.editorTopGapContainer.addChild(
-			this.#hookWidgetsAbove.size === 0 ? new EditorTopGap(() => this.ctx.statusRowOccupied) : new Spacer(1),
-		);
-		this.#renderHookWidgetContainer(this.ctx.hookWidgetContainerAbove, this.#hookWidgetsAbove);
-		this.#renderHookWidgetContainer(this.ctx.hookWidgetContainerBelow, this.#hookWidgetsBelow);
-		this.ctx.ui.requestRender();
-	}
-
-	#renderHookWidgetContainer(container: Container, widgets: Map<string, ExtensionUiComponent>): void {
-		container.clear();
-		for (const widget of widgets.values()) {
-			container.addChild(widget);
-		}
-	}
-
-	initializeHookRunner(uiContext: ExtensionUIContext, _hasUI: boolean): void {
-		const extensionRunner = this.ctx.session.extensionRunner;
-		if (!extensionRunner) {
-			return;
-		}
-
-		const actions: ExtensionActions = {
-			sendMessage: this.#sendExtensionMessage,
-			sendUserMessage: this.#sendExtensionUserMessage,
-			appendEntry: (customType, data) => {
-				this.ctx.sessionManager.appendCustomEntry(customType, data);
-			},
-			setLabel: (targetId, label) => {
-				this.ctx.sessionManager.appendLabelChange(targetId, label);
-			},
-			getActiveTools: () => this.ctx.session.getEnabledToolNames(),
-			getAllTools: () => this.ctx.session.getAllToolInfos(),
-			setActiveTools: toolNames => this.ctx.session.setActiveToolsByName(toolNames),
-			setModel: async model => {
-				const key = await this.ctx.session.modelRegistry.getApiKey(model);
-				if (!key) return false;
-				await this.ctx.session.setModel(model);
-				return true;
-			},
-			getThinkingLevel: () => this.ctx.session.thinkingLevel,
-			setThinkingLevel: (level, persist) => this.ctx.session.setThinkingLevel(level, persist),
-			getServiceTiers: () => this.ctx.session.serviceTierByFamily,
-			setServiceTier: (family, tier) => this.ctx.session.setServiceTierFamily(family, tier),
-			getCommands: () => getSessionSlashCommands(this.ctx.session),
-			getSessionName: () => this.ctx.sessionManager.getSessionName(),
-			setSessionName: name => this.#updateSessionName(name),
-		};
-		const contextActions: ExtensionContextActions = {
-			getModel: () => this.ctx.session.model,
-			isIdle: () => !this.ctx.session.isStreaming,
-			abort: () => this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL }),
-			hasPendingMessages: () => this.ctx.session.queuedMessageCount > 0,
-			shutdown: () => this.ctx.requestShutdown(),
-			resolvePlanReview: (reviewId, choice, input) => this.ctx.resolvePlanReview(reviewId, choice, input),
-			getPendingPlanReview: () => this.ctx.getPendingPlanReview(),
-			openPlanReview: () => this.ctx.openPlanReview({ fromExtension: true }),
-			sessionModes: this.ctx.sessionModes,
-			keybindings: this.ctx.keybindings,
-			getContextUsage: () => this.ctx.session.getContextUsage(),
-			compact: instructionsOrOptions => this.#compactSession(instructionsOrOptions),
-			getSystemPrompt: () => this.ctx.session.systemPrompt,
-			runEphemeralTurn: args => this.ctx.session.runEphemeralTurn(args),
-			startLive: options => this.ctx.startRemoteLive(options),
-		};
-		const commandActions: ExtensionCommandContextActions = {
-			getContextUsage: () => this.ctx.session.getContextUsage(),
-			waitForIdle: () => this.ctx.session.agent.waitForIdle(),
-			reload: async () => {
-				await this.ctx.session.reload();
-				await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
-				await this.ctx.reloadTodos();
-				this.ctx.showStatus("Reloaded session");
-			},
-			newSession: async options => {
-				await this.ctx.prepareSessionSwitch();
-				this.ctx.clearTransientSessionUi();
-
-				// Create new session
-				this.clearExtensionTerminalInputListeners();
-				this.clearHookWidgets();
-				const success = await this.ctx.session.newSession({ parentSession: options?.parentSession });
-				if (!success) {
-					return { cancelled: true };
-				}
-
-				// Call setup callback if provided
-				if (options?.setup) {
-					await options.setup(this.ctx.sessionManager);
-				}
-
-				// Clear UI state
-				this.ctx.clearTransientSessionUi();
-				this.ctx.resetTranscript();
-
-				this.ctx.present([
-					new Spacer(1),
-					new Text(`${theme.fg("accent", `${theme.status.success} New session started`)}`, 1, 1),
-				]);
-				await this.ctx.reloadTodos();
-				this.ctx.ui.requestRender(true, { clearScrollback: true });
-
-				return { cancelled: false };
-			},
-			branch: async entryId => {
-				await this.ctx.prepareSessionSwitch();
-				const result = await this.ctx.session.branch(entryId);
-				if (result.cancelled) {
-					return { cancelled: true };
-				}
-
-				// Update UI
-				await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
-				await this.ctx.reloadTodos();
-				this.ctx.editor.setDraft(result.selectedText, result.selectedImages);
-				this.ctx.showStatus("Branched to new session");
-
-				return { cancelled: false };
-			},
-			navigateTree: async (targetId, options) => {
-				const result = await this.ctx.session.navigateTree(targetId, { summarize: options?.summarize });
-				if (result.cancelled) {
-					return { cancelled: true };
-				}
-
-				// Update UI
-				await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
-				await this.ctx.reloadTodos();
-				if (result.editorText && !this.ctx.editor.getText().trim()) {
-					this.ctx.editor.setDraft(result.editorText, result.editorImages);
-				}
-				this.ctx.showStatus("Navigated to selected point");
-
-				return { cancelled: false };
-			},
-			compact: async instructionsOrOptions => this.#handleInteractiveCompact(instructionsOrOptions),
-			switchSession: async sessionPath => {
-				await this.ctx.prepareSessionSwitch();
-				this.clearHookWidgets();
-				let modelFallbackWarning: string | undefined;
-				const result = await this.ctx.session.switchSession(sessionPath, {
-					onModelFallback: warning => {
-						modelFallbackWarning = warning;
-					},
-				});
-				if (!result) {
-					return { cancelled: true };
-				}
-				await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
-				await this.ctx.reloadTodos();
-				if (modelFallbackWarning) this.ctx.showWarning(modelFallbackWarning);
-				return { cancelled: false };
-			},
-		};
-
-		const runnerUiContext = withTerminalLauncher(uiContext, _hasUI);
-		extensionRunner.initialize(actions, contextActions, commandActions, runnerUiContext, "tui");
-		this.#syncExtensionComposerShapes();
-	}
-
 	/**
-	 * Emit session event to all extension tools.
+	 * Set widget `key` above or below the composer: lines as they are; a factory's output (pi-tui
+	 * nodes or a rows object) adapted, repainting rows when the factory's host asks.
 	 */
+	setHookWidget(key: string, content: ExtensionWidgetContent, options?: ExtensionWidgetOptions, owner?: string): void {
+		const placement = options?.placement ?? "aboveEditor";
+		if (content === undefined || Array.isArray(content)) {
+			this.ctx.hud.widgets.set(key, content, placement, owner);
+			return;
+		}
+		const factory = content as Exclude<ExtensionWidgetContent, readonly string[] | undefined>;
+		this.ctx.hud.widgets.set(
+			key,
+			() => {
+				const revision = signal(0);
+				return extensionOutput(factory(this.#uiHost(revision), extensionTheme(currentTheme())), {
+					revision,
+					onError: error => this.#reportRenderError(`widget "${key}"`, error),
+				});
+			},
+			placement,
+			owner,
+		);
+	}
+
+	/** What extension UI factories receive: `requestRender` bumps `revision`, which rows views read. */
+	#uiHost(revision: Signal<number>): ExtensionUiHost {
+		return {
+			requestRender: () => revision.set(revision.peek() + 1),
+			size: () => this.ctx.shell.size(),
+			suspend: run => this.ctx.suspend(run),
+		};
+	}
+
+	#reportRenderError(what: string, error: unknown): void {
+		this.ctx.showWarning(`Extension ${what} failed to render: ${errorMessage(error)}`);
+	}
+
+	/** Emit session event to all extension tools. */
 	async emitCustomToolSessionEvent(
 		reason: "start" | "switch" | "branch" | "tree" | "shutdown",
 		previousSessionFile?: string,
 	): Promise<void> {
-		const event = { reason, previousSessionFile };
-		const uiContext = this.ctx.session.extensionRunner?.getUIContext();
-		if (!uiContext) {
-			return;
-		}
 		const runner = this.ctx.session.extensionRunner;
-		for (const registeredTool of runner?.getAllRegisteredTools() ?? []) {
-			if (registeredTool.definition.onSession) {
-				try {
-					await registeredTool.definition.onSession(event, {
-						...runner!.createContext(),
-						ui: uiContext,
+		const ui = runner?.getUIContext();
+		if (!runner || !ui) return;
+		for (const { definition } of runner.getAllRegisteredTools()) {
+			if (!definition.onSession) continue;
+			try {
+				await definition.onSession(
+					{ reason, previousSessionFile },
+					{
+						...runner.createContext(),
+						ui,
 						hasUI: true,
 						compact: instructionsOrOptions => this.#compactSession(instructionsOrOptions),
-					});
-				} catch (err) {
-					this.showToolError(registeredTool.definition.name, err instanceof Error ? err.message : String(err));
-				}
+					},
+				);
+			} catch (err) {
+				this.showToolError(definition.name, errorMessage(err));
 			}
 		}
 	}
 
-	/**
-	 * Show a tool error in the chat.
-	 */
+	/** Show a tool error in the chat. */
 	showToolError(toolName: string, error: string): void {
-		const errorText = new Text(`Tool "${toolName}" error: ${error}`, 1, 0).setStyleFn(t => theme.fg("error", t));
-		this.ctx.present(errorText);
+		this.ctx.showError(`Tool "${toolName}": ${error}`);
 	}
 
-	/**
-	 * Set hook status text in the footer.
-	 */
+	/** Set hook status text in the footer. */
 	setHookStatus(key: string, text: string | undefined): void {
 		this.ctx.statusLine.setHookStatus(key, text);
-		this.ctx.ui.requestRender();
 	}
 
 	async showCollabAwareSelector(
@@ -702,29 +605,11 @@ export class ExtensionUiController {
 		);
 	}
 
-	async showCollabAwareEditor(
-		title: string,
-		prefill?: string,
-		dialogOptions?: ExtensionUIDialogOptions,
-		editorOptions?: { promptStyle?: boolean },
-	): Promise<string | undefined> {
-		const request: CollabUiRequestDraft = { kind: "editor", title, prefill };
-		return this.#raceCollabDialog(request, dialogOptions?.signal, signal =>
-			this.showHookEditor(title, prefill, { ...dialogOptions, signal }, editorOptions),
-		);
-	}
-
 	/**
-	 * The tool-approval prompt in the composer's place; a collab guest answers it as a select over
-	 * the full prompt with the same choices ({@link approvalChoiceLabels}): the prompt's grants when
-	 * it offers any, Approve, its "for this session" choice when it offers one, and Deny. Locally it
-	 * shows the compact prompt (the details summarized to a
-	 * row, so the composer beneath keeps its room) over that list, and the expand key
-	 * swaps in the full one, wrapped — even when the two match, since a row the summary kept whole
-	 * can still clip. The composer stays mounted beneath it and takes the typing: a user message
-	 * queued as steering while the call waits (sent here, from Tern, or by a collab guest) denies
-	 * the call, so the message tells the agent why instead of a bare denial. The watch starts with
-	 * the request, so approvals still queued behind another dialog are denied by the same message.
+	 * The tool-approval prompt in the composer's place (compact, the expand key shows the full one);
+	 * a collab guest answers it as a select with the same choices ({@link approvalChoiceLabels}). The
+	 * composer stays beneath and takes the typing: a user message queued as steering while the call
+	 * waits (even while still queued behind another dialog) denies it, telling the agent why.
 	 */
 	async showCollabAwareApproval(
 		prompt: ExtensionApprovalPrompt,
@@ -761,56 +646,74 @@ export class ExtensionUiController {
 				knownSteering = new Set(current);
 			}
 		});
-		const signal = dialogOptions?.signal ? AbortSignal.any([dialogOptions.signal, steered.signal]) : steered.signal;
 		try {
-			const choice = await this.#raceCollabDialog(request, signal, localSignal =>
-				this.#presentDialog({ kind: "permission", msg: prompt.compact }, localSignal, settle => {
-					const editor = this.ctx.editor;
-					const dialog = new ApprovalDialogComponent(
-						prompt.compact,
-						{ onApprove: () => settle(onceLabel), onDeny: () => settle("Deny") },
-						{
-							tui: this.ctx.ui,
-							fullPrompt: prompt.full,
-							timeout: dialogOptions?.timeout,
-							onTimeout: dialogOptions?.onTimeout,
-							onTimeoutStart: dialogOptions?.onTimeoutStart,
-							onTimeoutReset: dialogOptions?.onTimeoutReset,
-							...(sessionLabel
-								? { session: { label: sessionLabel, onApprove: () => settle(sessionLabel) } }
-								: {}),
-							...(prompt.grants?.length
-								? {
-										grants: prompt.grants,
-										onGrant: (grant, always) => settle(always ? grant.alwaysLabel : grant.label),
-									}
-								: {}),
-							draft: {
-								hasDraft: () =>
-									editor.getText().length > 0 || editor.pendingImages.length > 0 || editor.pasteInFlight,
-								handleInput: keyData => editor.handleDraftEdit(keyData),
-							},
-						},
-					);
+			const choice = await this.#raceCollabDialog(request, linkedSignal(dialogOptions?.signal, steered), signal =>
+				this.#presentDialog({ kind: "permission", msg: prompt.compact }, signal, settle => {
+					const composer = this.ctx.composer;
+					const grants = prompt.grants ?? [];
+					const answer = (choice: ApprovalChoice): void => {
+						if (choice.kind === "once") settle(onceLabel);
+						else if (choice.kind === "session") settle(sessionLabel);
+						else {
+							const grant = grants[choice.index];
+							settle(grant && (choice.remember ? grant.alwaysLabel : grant.label));
+						}
+					};
+					// Keep focus on the dialog, but give edits, pastes and undo to the real composer field.
+					const field = composer.field;
+					const path = pathTo([composer.node], field);
+					const fieldContext = () =>
+						widgetContext(path, {
+							focus: node => this.ctx.shell.focus(node),
+							pageRows: this.ctx.shell.size().rows,
+						});
 					this.ctx.closeLinkBrowser();
-					this.ctx.editorContainer.clear();
-					this.ctx.editorContainer.addChild(dialog);
-					this.ctx.editorContainer.addChild(editor);
-					this.ctx.ui.setFocus(dialog);
-					// The dialog owns focus but forwards typing: keep the composer's cursor visible.
-					editor.focused = true;
+					// Right over the composer, which stays and takes the typing the dialog hands it.
+					const slot = this.ctx.shell.dock.slot("approval");
+					let node: UiNode | undefined;
+					slot.set(
+						() =>
+							(node = singleNode(
+								ApprovalDialog({
+									prompt: prompt.compact,
+									onApprove: answer,
+									onDeny: () => settle("Deny"),
+									options: {
+										fullPrompt: prompt.full,
+										strictKeys: cfgToolsApprovalKeys.get(this.ctx.settings) === "strict",
+										timeout: dialogOptions?.timeout,
+										onTimeout: dialogOptions?.onTimeout,
+										onTimeoutStart: dialogOptions?.onTimeoutStart,
+										onTimeoutReset: dialogOptions?.onTimeoutReset,
+										...(sessionLabel ? { session: { label: sessionLabel } } : {}),
+										...(grants.length > 0 ? { grants } : {}),
+										draft: {
+											hasDraft: () => composer.text().length > 0 || composer.pendingImages.length > 0,
+											handleInput: key => {
+												if (this.ctx.keybindings.matches(key, "app.clear")) composer.clearDraft();
+												else if (this.ctx.keybindings.matches(key, "app.clipboard.pasteImage"))
+													void this.ctx.handleImagePaste();
+												else if (!composer.handleDraftKey(key))
+													widgetFor(field)?.key?.(field, key, fieldContext());
+											},
+											handlePaste: paste => {
+												if (!bubblePaste(path, paste))
+													widgetFor(field)?.paste?.(field, paste, fieldContext());
+											},
+										},
+									},
+								}),
+							)),
+					);
+					if (node) this.ctx.shell.focus(node);
 					// Its submissions steer this (main) session, even from a focused agent's view.
 					this.ctx.approvalOwnsComposer = true;
-					const releaseComposerOwner = this.#claimComposerOwner(dialog, () => true);
-					this.ctx.ui.requestRender();
+					const releaseComposerOwner = node ? this.#claimComposerOwner(node, () => true) : () => {};
 					return () => {
 						this.ctx.approvalOwnsComposer = false;
 						releaseComposerOwner();
-						dialog.dispose();
-						this.ctx.editorContainer.clear();
-						this.ctx.editorContainer.addChild(editor);
-						this.ctx.ui.setFocus(editor);
-						this.ctx.ui.requestRender();
+						slot.clear();
+						this.#focusComposer();
 					};
 				}),
 			);
@@ -824,63 +727,94 @@ export class ExtensionUiController {
 		questions: ExtensionAskDialogQuestion[],
 		dialogOptions?: ExtensionUIDialogOptions,
 	): Promise<ExtensionAskDialogResult | undefined> {
-		// Normalize the public extension input once for both race participants:
-		// malformed entries (missing/non-string fields) coerce to empty
-		// strings/arrays here instead of throwing inside `sanitizeCarriageReturns`
-		// on the guest path or taking down the local render.
+		// Normalized once for both race participants: malformed entries coerce to empty
+		// strings/arrays instead of throwing on the guest path or taking down the local render.
 		const normalized = normalizeDialogQuestions(questions);
-		return this.#raceGuestDialog(
-			dialogOptions,
-			options => this.#showLocalAskDialog(normalized, options),
+		return this.#raceGuest(
+			dialogOptions?.signal,
+			signal => this.#showLocalAskDialog(normalized, signal, dialogOptions),
 			(host, signal) => this.#runGuestAskDialog(host, normalized, signal),
 		);
 	}
 
 	/**
-	 * An agent-written HTML form in the composer's place ({@link HtmlFormDialog}). A collab
-	 * guest answers it field by field — a select per choice group, an editor per text field —
-	 * and the first side to finish wins, as {@link showAskDialog}.
+	 * An agent-written HTML form in the composer's place: a `<booldeck>` deck as a stack of cards
+	 * ({@link SwipeDeckDialog}), any other form whole ({@link HtmlFormDialog}). A collab guest answers
+	 * it field by field — a select per choice group and per card, an editor per text field — and the
+	 * first side to finish wins, as {@link showAskDialog}.
 	 */
 	async showFormDialog(
 		html: string,
 		dialogOptions?: ExtensionUIDialogOptions,
 	): Promise<ExtensionFormDialogResult | undefined> {
+		const answer = await this.#formDialog(html, dialogOptions, false);
+		return typeof answer === "string" ? undefined : answer;
+	}
+
+	/** {@link showFormDialog} with Decline beside Cancel: see `ExtensionUIContext.declinableFormDialog`. */
+	async showDeclinableFormDialog(
+		html: string,
+		dialogOptions?: ExtensionUIDialogOptions,
+	): Promise<ExtensionFormDialogResult | ExtensionFormDismissal> {
+		return (await this.#formDialog(html, dialogOptions, true)) ?? "cancel";
+	}
+
+	#formDialog(
+		html: string,
+		dialogOptions: ExtensionUIDialogOptions | undefined,
+		declinable: boolean,
+	): Promise<ExtensionFormDialogResult | ExtensionFormDismissal | undefined> {
 		const form = parseHtmlForm(html);
-		return this.#raceGuestDialog(
-			dialogOptions,
-			options => this.#showLocalFormDialog(form, options),
+		return this.#raceGuest<ExtensionFormDialogResult | ExtensionFormDismissal>(
+			dialogOptions?.signal,
+			signal =>
+				form.cards.length > 0
+					? this.#showLocalSwipeDeck(form, signal, dialogOptions)
+					: this.#showLocalFormDialog(form, signal, dialogOptions, declinable),
 			(host, signal) => this.#runGuestForm(host, form, signal),
 		);
 	}
 
 	/**
-	 * Race a local multi-step dialog against its guest mirror. First answer (or
-	 * cancel) wins and aborts the other side; a guest `unavailable` leaves the
-	 * local dialog running and returns its eventual result.
+	 * Race a local dialog against its collab-guest mirror: the first answer (a guest cancel included)
+	 * wins and aborts the other side. A guest `unavailable` is not an answer: the local dialog (the
+	 * host user may be mid-keystroke in it) keeps running and its result is returned.
 	 */
-	async #raceGuestDialog<T>(
-		dialogOptions: ExtensionUIDialogOptions | undefined,
-		local: (dialogOptions: ExtensionUIDialogOptions | undefined) => Promise<T | undefined>,
-		remote: (host: CollabHost, signal: AbortSignal) => Promise<T | "unavailable" | undefined>,
+	async #raceGuest<T>(
+		signal: AbortSignal | undefined,
+		local: (signal: AbortSignal | undefined) => Promise<T | undefined>,
+		remote: (host: CollabHost, signal: AbortSignal) => Promise<GuestResult<T | undefined>> | null,
 	): Promise<T | undefined> {
 		const host = this.ctx.collabHost;
-		if (!host) return local(dialogOptions);
-		const localAbort = new AbortController();
 		const remoteAbort = new AbortController();
-		const parentSignal = dialogOptions?.signal;
-		const localSignal = parentSignal ? AbortSignal.any([parentSignal, localAbort.signal]) : localAbort.signal;
-		const remoteSignal = parentSignal ? AbortSignal.any([parentSignal, remoteAbort.signal]) : remoteAbort.signal;
-		const localWinner = local({ ...dialogOptions, signal: localSignal }).then((value): CollabWinner<T> => ({
-			source: "local",
-			value,
-		}));
-		const remoteWinner: Promise<CollabWinner<T>> = remote(host, remoteSignal).then(result =>
-			result === "unavailable" ? localWinner : { source: "remote", value: result },
-		);
-		const winner = await Promise.race([localWinner, remoteWinner]);
-		if (winner.source === "remote") localAbort.abort();
-		else remoteAbort.abort();
+		const remoteResult = host ? remote(host, linkedSignal(signal, remoteAbort)) : null;
+		if (!remoteResult) return local(signal);
+		const localAbort = new AbortController();
+		const localWinner = local(linkedSignal(signal, localAbort)).then(value => ({ remote: false, value }));
+		const winner = await Promise.race([
+			localWinner,
+			remoteResult.then(result =>
+				result.kind === "unavailable"
+					? localWinner
+					: {
+							remote: true,
+							value: result.kind === "answered" ? result.value : undefined,
+						},
+			),
+		]);
+		(winner.remote ? localAbort : remoteAbort).abort();
 		return winner.value;
+	}
+
+	/** Race a single local prompt against the same prompt mirrored to collab guests. */
+	#raceCollabDialog(
+		request: CollabUiRequestDraft,
+		signal: AbortSignal | undefined,
+		local: (signal: AbortSignal | undefined) => Promise<string | undefined>,
+	): Promise<string | undefined> {
+		return this.#raceGuest(signal, local, (host, remoteSignal) =>
+			host.requestGuestUi(request, remoteSignal, { retainOnReconnect: true }),
+		);
 	}
 
 	/**
@@ -888,35 +822,58 @@ export class ExtensionUiController {
 	 * sending its draft would skip it; undefined with no ask or with the composer talking to a `/btw` note.
 	 */
 	composerAsk(): "pending" | "skip" | undefined {
-		if (!this.#ask || this.ctx.isBtwFocused) return undefined;
+		if (!this.#ask() || this.ctx.isBtwFocused) return undefined;
 		return this.#draftSkipsAsk() ? "skip" : "pending";
 	}
 
 	/** Whether an ask waits above the composer while the keys are away from the composer (it draws faint). */
 	askHoldsKeys(): boolean {
-		return this.#ask !== undefined && !this.ctx.editor.focused;
+		return this.#ask() !== undefined && !this.#composerFocused();
 	}
 
 	/** In rows, the keys of the ask holding them, which the faint composer under it shows. */
 	askKeyHints(): string | undefined {
-		if (!this.askHoldsKeys()) return undefined;
-		const ask = this.#ask;
-		return ask instanceof HtmlFormDialog || ask instanceof AskDialogComponent ? ask.keyHints() : undefined;
+		return this.askHoldsKeys() ? this.#ask()?.keyHints?.() : undefined;
 	}
 
 	/** Gives the keys to the ask waiting above the composer; false when none waits. */
 	focusAsk(): boolean {
-		const ask = this.#ask;
+		const ask = this.#ask.peek();
 		if (!ask) return false;
-		this.ctx.ui.setFocus(ask);
-		this.ctx.ui.requestRender();
+		this.ctx.shell.focus(ask.node);
+		ask.setFocused?.(true);
+		return true;
+	}
+
+	/**
+	 * Cancels the ask waiting above the composer, as its Cancel does; false when none waits. The
+	 * composer's Esc calls it when no turn runs whose interrupt would cancel the ask (#21272).
+	 */
+	cancelAsk(): boolean {
+		const ask = this.#ask.peek();
+		if (!ask) return false;
+		ask.cancel();
 		return true;
 	}
 
 	/** Gives the keys to the composer (Tab past an ask's last stop, the ask closing). */
 	#focusComposer(): void {
-		this.ctx.ui.setFocus(this.ctx.editor);
-		this.ctx.ui.requestRender();
+		this.#ask.peek()?.setFocused?.(false);
+		this.ctx.shell.focus(this.ctx.composer.field);
+	}
+
+	/** The composer's Vim state (reactive: reads its signals). */
+	#vimState(): ExtensionComposerVimState {
+		const composer = this.ctx.composer;
+		return {
+			mode: composer.vimMode(),
+			pending: composer.vimPendingText(),
+			selectedLines: composer.vimSelectedLines(),
+		};
+	}
+
+	#composerFocused(): boolean {
+		return this.ctx.shell.focused() === this.ctx.composer.field;
 	}
 
 	/**
@@ -924,53 +881,57 @@ export class ExtensionUiController {
 	 * agent as the user's and closes the ask, not a command, a shell run or a `/btw` follow-up.
 	 */
 	#draftSkipsAsk(): boolean {
-		if (!this.#ask || this.ctx.isBtwFocused || this.ctx.isBashMode || this.ctx.isPythonMode || this.ctx.isBtwMode)
+		if (!this.#ask() || this.ctx.isBtwFocused || this.ctx.isBashMode || this.ctx.isPythonMode || this.ctx.isBtwMode)
 			return false;
-		const draft = this.ctx.editor.getText().trim();
+		const draft = this.ctx.composer.text().trim();
 		return draft.length > 0 && !draft.startsWith("/");
 	}
 
 	/** The ask's warning while sending the composer's draft would skip it, with the key back to it. */
 	#skipNotice(): string | undefined {
 		if (!this.#draftSkipsAsk()) return undefined;
-		const back = this.ctx.keybindings.getKeys("app.thinking.cycle")[0];
-		return this.ctx.editor.focused && back
+		const back = this.ctx.keybindings.keysFor("app.thinking.cycle")[0];
+		return this.#composerFocused() && back
 			? `${ASK_SKIP_NOTICE} · ${formatKeyHint(back)} answers them`
 			: ASK_SKIP_NOTICE;
 	}
 
 	/**
-	 * Shows a local ask above the composer, which stays: natively (Tern) at the transcript's end, in rows
-	 * just over it. The ask takes the keys unless the composer holds a draft, whose sending skips it;
-	 * Shift+Tab, Tab past the ask's last stop and clicks move the keys between them.
+	 * Shows a local ask above the composer, which stays; the ask takes the keys unless the composer
+	 * holds a draft. `cancel` settles it unanswered. Returns the unmount, which gives the composer its
+	 * place and the keys back.
 	 */
-	#mountAsk(dialog: Component): AskSlot {
+	#mountAsk(
+		view: () => JSXNode,
+		cancel: () => void,
+		setFocused?: (focused: boolean) => void,
+		keyHints?: () => string,
+	): () => void {
 		this.ctx.closeLinkBrowser();
-		this.#ask = dialog;
-		this.ctx.askContainer.addChild(dialog);
+		const slot = this.ctx.shell.dock.slot("ask");
+		let node: UiNode | undefined;
+		slot.set(() => (node = singleNode(view())));
+		const ask: MountedAsk = { node: node!, cancel, setFocused, keyHints };
+		this.#ask.set(ask);
 		this.ctx.statusLine.setAwaitingAnswer(true);
-		if (this.ctx.editor.getText().trim()) this.ctx.ui.requestRender();
+		if (this.ctx.composer.text().trim()) setFocused?.(false);
 		else this.focusAsk();
-		return {
-			restore: () => {
-				this.ctx.editorContainer.clear();
-				this.ctx.editorContainer.addChild(this.ctx.editor);
-				this.focusAsk();
-			},
-			unmount: () => {
-				if (this.#ask === dialog) this.#ask = undefined;
-				this.ctx.askContainer.removeChild(dialog);
-				this.ctx.statusLine.setAwaitingAnswer(this.#ask !== undefined);
-				this.ctx.editorContainer.clear();
-				this.ctx.editorContainer.addChild(this.ctx.editor);
-				this.#focusComposer();
-			},
+		return () => {
+			if (this.#ask.peek() === ask) this.#ask.set(undefined);
+			slot.clear();
+			this.ctx.statusLine.setAwaitingAnswer(this.#ask.peek() !== undefined);
+			this.#focusComposer();
 		};
 	}
 
-	/** Registers `component` as the composer's owner; the returned release clears it only if it is still registered. */
-	#claimComposerOwner(component: Component, owns: () => boolean): () => void {
-		const owner: ComposerOwner = { component, owns };
+	/** Image pastes stop going to the prompt at `node` (it closed). */
+	#releasePromptPasteTarget(node: UiNode): void {
+		if (this.ctx.promptPasteTarget?.node === node) this.ctx.promptPasteTarget = undefined;
+	}
+
+	/** Registers `node` as the composer's owner; the returned release clears it only if it is still registered. */
+	#claimComposerOwner(node: UiNode, owns: () => boolean): () => void {
+		const owner: ComposerOwner = { node, owns };
 		this.ctx.composerOwner = owner;
 		return () => {
 			if (this.ctx.composerOwner === owner) this.ctx.composerOwner = undefined;
@@ -979,51 +940,158 @@ export class ExtensionUiController {
 
 	#showLocalFormDialog(
 		form: HtmlForm,
-		dialogOptions: ExtensionUIDialogOptions | undefined,
-	): Promise<ExtensionFormDialogResult | undefined> {
+		signal: AbortSignal | undefined,
+		dialogOptions: ExtensionUIDialogOptions = {},
+		declinable: boolean,
+	): Promise<ExtensionFormDialogResult | ExtensionFormDismissal | undefined> {
 		const first = form.fields.find(field => field.name);
-		const prompt = { kind: "question", msg: first && fieldQuestions(form).get(first) } as const;
-		return this.#presentDialog<ExtensionFormDialogResult>(prompt, dialogOptions?.signal, settle => {
-			const dialog = new HtmlFormDialog(form, {
-				tui: this.ctx.ui,
-				cwd: this.ctx.sessionManager.getCwd(),
-				timeout: dialogOptions?.timeout,
-				onTimeout: (data, notes) => {
-					dialogOptions?.onTimeout?.();
-					settle({ data, ...(notes.length ? { notes } : {}), timedOut: true });
+		const prompt = {
+			kind: "question",
+			msg: first && fieldQuestions(form).get(first),
+		} as const;
+		return this.#presentDialog<ExtensionFormDialogResult | ExtensionFormDismissal>(prompt, signal, settle => {
+			const model = new HtmlFormModel(
+				form,
+				{
+					onSubmit: result => settle(result),
+					onCancel: () => settle(undefined),
+					onAction: id => settle(id === "decline" ? "decline" : undefined),
+					onTimeout: result => {
+						dialogOptions.onTimeout?.();
+						settle({ ...result, timedOut: true });
+					},
+					claimKeys: () => this.focusAsk(),
+					releaseKeys: () => this.#focusComposer(),
+					// Clipboard text lands in the focused box through the dialog's paste; images are refused there.
+					onPasteClipboard: () => this.ctx.handleImagePaste(),
+					...(dialogOptions.acceptImages
+						? {
+								onPasteImage: () => void this.ctx.handleImagePaste(),
+								onPasteImagePath: (path: string) => void this.ctx.handleImagePathPaste(path),
+							}
+						: {}),
 				},
-				onSubmit: (data, notes) => settle({ data, ...(notes.length ? { notes } : {}) }),
-				onCancel: () => settle(undefined),
-				acceptImages: dialogOptions?.acceptImages === true,
-				onPasteImage: () => this.ctx.handleImagePaste(),
-				onPasteImagePath: path => this.ctx.handleImagePathPaste(path),
-				skipNotice: () => this.#skipNotice(),
-				claimKeys: () => this.focusAsk(),
-				releaseKeys: () => this.#focusComposer(),
-			});
-			const slot = this.#mountAsk(dialog);
+				{
+					focused: false,
+					vim: this.ctx.dialogVim(),
+					native: () => this.ctx.shell.native(),
+					actions: declinable ? DECLINE_ACTIONS : undefined,
+				},
+			);
+			const media = formMedia(form, this.ctx.sessionManager.getCwd());
+			const timeout = dialogOptions.timeout;
+			const unmount = this.#mountAsk(
+				() =>
+					HtmlFormDialog({
+						model,
+						media,
+						now: askClock(timeout),
+						timeout,
+						terminalRows: () => this.ctx.shell.size().rows,
+						skipNotice: () => this.#skipNotice(),
+						// The composer's caret mode (`showHardwareCursor`), live as the setting changes.
+						terminalCursor: () => this.ctx.composer.caret() === "terminal",
+					}),
+				() => settle(undefined),
+				focused => model.focused.set(focused),
+				() => htmlFormKeyHints(model),
+			);
+			// Option notes and free-text answers (a text field, a choice's Other) take pasted images while open.
+			const askNode = this.#ask.peek()?.node;
+			const stopImagePaste =
+				dialogOptions.acceptImages && askNode
+					? createRoot(dispose => {
+							const target: NonNullable<InteractiveModeContext["promptPasteTarget"]> = {
+								node: askNode,
+								attachImage: (image, dims) => void model.attachImage(image, dims),
+								setText: text => void model.setBoxText(text),
+								insertText: text => model.insertText(text),
+							};
+							const takesImages = computed(() => model.imagesTaken());
+							effect(() => {
+								if (takesImages()) this.ctx.promptPasteTarget = target;
+								else this.#releasePromptPasteTarget(askNode);
+							});
+							return () => {
+								dispose();
+								this.#releasePromptPasteTarget(askNode);
+							};
+						})
+					: undefined;
 			return () => {
+				stopImagePaste?.();
 				// Closed by its signal (a message sent instead, the turn aborted): what was answered goes along.
-				if (dialogOptions?.signal?.aborted) {
-					const given = dialog.givenAnswers();
+				if (signal?.aborted) {
+					const given = givenFormAnswers(form, model.result());
 					if (given) dialogOptions.onAbandon?.(given);
 				}
-				slot.unmount();
-				dialog.dispose();
+				unmount();
+			};
+		});
+	}
+
+	/** A `<booldeck>` deck in the composer's place ({@link SwipeDeckDialog}). */
+	#showLocalSwipeDeck(
+		form: HtmlForm,
+		signal: AbortSignal | undefined,
+		dialogOptions: ExtensionUIDialogOptions = {},
+	): Promise<ExtensionFormDialogResult | undefined> {
+		const prompt = {
+			kind: "question",
+			msg: cardQuestion(form.cards[0]!),
+		} as const;
+		return this.#presentDialog<ExtensionFormDialogResult>(prompt, signal, settle => {
+			const model = new SwipeDeckModel(
+				form,
+				{
+					onSubmit: result => settle(result),
+					onCancel: () => settle(undefined),
+					onTimeout: result => {
+						dialogOptions.onTimeout?.();
+						settle({ ...result, timedOut: true });
+					},
+					claimKeys: () => this.focusAsk(),
+					releaseKeys: () => this.#focusComposer(),
+				},
+				{ focused: false, native: () => this.ctx.shell.native() },
+			);
+			const media = formMedia(form, this.ctx.sessionManager.getCwd());
+			const timeout = dialogOptions.timeout;
+			const unmount = this.#mountAsk(
+				() =>
+					SwipeDeckDialog({
+						model,
+						media,
+						now: askClock(timeout),
+						timeout,
+						terminalRows: () => this.ctx.shell.size().rows,
+						skipNotice: () => this.#skipNotice(),
+					}),
+				() => settle(undefined),
+				focused => model.focused.set(focused),
+				() => swipeDeckKeyHints(model),
+			);
+			return () => {
+				// Closed by its signal (a message sent instead, the turn aborted): the cards swiped so far go along.
+				if (signal?.aborted) {
+					const given = givenFormAnswers(form, model.result());
+					if (given) dialogOptions.onAbandon?.(given);
+				}
+				unmount();
 			};
 		});
 	}
 
 	/**
-	 * A guest's run through the form: every named field in order, each choice
-	 * group as a select (defaults preselected), each text field as an editor
-	 * prefilled with its value and re-asked until it passes the form's rules.
+	 * A guest's run through the form's named fields: choice groups as selects (defaults preselected),
+	 * text fields as prefilled editors, then named cards as selects of their two sides and Skip; re-asked
+	 * with the reason when an answer breaks a rule.
 	 */
 	async #runGuestForm(
 		host: CollabHost,
 		form: HtmlForm,
 		signal: AbortSignal,
-	): Promise<ExtensionFormDialogResult | "unavailable" | undefined> {
+	): Promise<GuestResult<ExtensionFormDialogResult>> {
 		const questions = fieldQuestions(form);
 		const data: HtmlFormData = Object.fromEntries(form.hidden);
 		for (const field of form.fields) {
@@ -1033,19 +1101,54 @@ export class ExtensionUiController {
 				field.kind === "choice"
 					? await this.#runGuestFormChoice(host, field, question, signal)
 					: await this.#runGuestFormText(host, field, question, signal);
-			if (result.kind === "unavailable") return "unavailable";
-			if (result.kind === "cancelled") return undefined;
+			if (result.kind !== "answered") return result;
 			if (result.value !== undefined) data[field.name] = result.value;
 		}
-		return { data };
+		for (const card of form.cards) {
+			if (!card.name) continue;
+			const result = await this.#runGuestCard(host, card, sanitizeCarriageReturns(cardQuestion(card)), signal);
+			if (result.kind !== "answered") return result;
+			if (result.value !== undefined) data[card.name] = result.value;
+		}
+		return { kind: "answered", value: { data } };
 	}
 
+	/** A guest's verdict on a card: `true`/`false` for its two sides, nothing for Skip. */
+	async #runGuestCard(
+		host: CollabHost,
+		card: SwipeCard,
+		question: string,
+		signal: AbortSignal,
+	): Promise<GuestResult<boolean | undefined>> {
+		const rows = disambiguateDisplayLabels(
+			[card.yes, card.no].map(label => sanitizeCarriageReturns(label)),
+			[ASK_SKIP_CARD_OPTION],
+		);
+		const choice = await this.#requestGuestAsk(
+			host,
+			{
+				kind: "select",
+				title: question,
+				options: [...rows, ASK_SKIP_CARD_OPTION],
+				helpText: guestAskHelpText("select"),
+			},
+			signal,
+		);
+		if (choice.kind !== "answered") return choice;
+		const picked = rows.indexOf(choice.value);
+		return {
+			kind: "answered",
+			value: picked === 0 ? true : picked === 1 ? false : undefined,
+		};
+	}
+
+	/** A choice group as a guest select: radios pick one (or a typed Other); checkboxes toggle until Next. */
 	async #runGuestFormChoice(
 		host: CollabHost,
 		field: ChoiceField,
 		question: string,
 		signal: AbortSignal,
-	): Promise<GuestFieldResult> {
+	): Promise<GuestResult<HtmlFormValue | undefined>> {
 		const enabled = field.options.flatMap((option, index) => (option.disabled ? [] : [index]));
 		// Nothing a guest could pick: the group contributes nothing, as in the local form.
 		if (enabled.length === 0 && !field.other) return { kind: "answered", value: undefined };
@@ -1059,76 +1162,64 @@ export class ExtensionUiController {
 		);
 		// Radio and checkbox groups end with a free-text Other row.
 		const rows = field.other ? [...labels, ASK_OTHER_OPTION] : labels;
-		if (!field.multi) {
-			// Several checked radios: the last wins, as in the local form.
-			const preselected = enabled.findLastIndex(index => checked.has(index));
-			while (true) {
-				const choice = await this.#requestGuestUiString(
-					host,
-					{
+		// Several checked radios: the last wins, as in the local form.
+		const preselected = enabled.findLastIndex(index => checked.has(index));
+		let other: string | undefined;
+		while (true) {
+			const checkedIndices = enabled.flatMap((index, row) => (checked.has(index) ? [row] : []));
+			if (other !== undefined) checkedIndices.push(labels.length);
+			const request: CollabUiRequestDraft = field.multi
+				? {
+						kind: "select",
+						title: question,
+						options: [...rows, ASK_NEXT_OPTION],
+						selectionMarker: "checkbox",
+						checkedIndices,
+						markableCount: rows.length,
+						helpText: guestToggleHelpText(),
+					}
+				: {
 						kind: "select",
 						title: question,
 						options: rows,
 						initialIndex: Math.max(0, preselected),
 						selectionMarker: "radio",
 						helpText: guestAskHelpText("select"),
-					},
-					signal,
-				);
-				if (choice.kind !== "answered") return choice;
-				if (field.other && choice.value === ASK_OTHER_OPTION) {
-					const typed = await this.#requestGuestOtherText(host, question, signal);
-					if (typed.kind === "unavailable") return typed;
-					// A cancelled or blank Other answer re-shows the options.
-					if (typed.kind === "cancelled" || !typed.value.trim()) continue;
-					return { kind: "answered", value: choiceValue(field, new Set(), typed.value) };
-				}
-				const picked = enabled[labels.indexOf(choice.value)];
-				return { kind: "answered", value: choiceValue(field, new Set(picked === undefined ? [] : [picked])) };
-			}
-		}
-		let other: string | undefined;
-		while (true) {
-			// Mirror the local form's required check: Next appears once something is checked.
-			const canSubmit = !field.required || checked.size > 0 || other !== undefined;
-			const checkedIndices = enabled.flatMap((index, row) => (checked.has(index) ? [row] : []));
-			if (other !== undefined) checkedIndices.push(labels.length);
-			const choice = await this.#requestGuestUiString(
-				host,
-				{
-					kind: "select",
-					title: question,
-					options: canSubmit ? [...rows, ASK_NEXT_OPTION] : rows,
-					selectionMarker: "checkbox",
-					checkedIndices,
-					markableCount: rows.length,
-					helpText: guestAskHelpText("toggle", canSubmit ? `${ASK_NEXT_OPTION} continue  ` : ""),
-				},
-				signal,
-			);
+					};
+			const choice = await this.#requestGuestAsk(host, request, signal);
 			if (choice.kind !== "answered") return choice;
-			if (choice.value === ASK_NEXT_OPTION) return { kind: "answered", value: choiceValue(field, checked, other) };
+			if (field.multi && choice.value === ASK_NEXT_OPTION) {
+				return { kind: "answered", value: choiceValue(field, checked, other) };
+			}
 			if (field.other && choice.value === ASK_OTHER_OPTION) {
 				if (other !== undefined) {
 					other = undefined;
 					continue;
 				}
-				const typed = await this.#requestGuestOtherText(host, question, signal);
+				// A free-text answer on one line.
+				const typed = await this.#requestGuestAsk(host, { kind: "editor", title: question }, signal);
 				if (typed.kind === "unavailable") return typed;
-				// A cancelled or blank Other answer leaves Other unchecked.
-				if (typed.kind === "answered" && typed.value.trim()) other = typed.value;
-				continue;
+				const text = typed.kind === "answered" ? typed.value.replace(/[\r\n]+/g, " ") : undefined;
+				// A cancelled or blank Other answer re-shows a radio group's options, leaves a checkbox's Other unchecked.
+				const given = text?.trim() ? text : undefined;
+				if (field.multi || given === undefined) {
+					other = given;
+					continue;
+				}
+				return {
+					kind: "answered",
+					value: choiceValue(field, new Set(), given),
+				};
 			}
-			const toggled = enabled[labels.indexOf(choice.value)];
-			if (toggled === undefined) continue;
-			if (!checked.delete(toggled)) checked.add(toggled);
+			const picked = enabled[labels.indexOf(choice.value)];
+			if (!field.multi) {
+				return {
+					kind: "answered",
+					value: choiceValue(field, new Set(picked === undefined ? [] : [picked])),
+				};
+			}
+			if (picked !== undefined && !checked.delete(picked)) checked.add(picked);
 		}
-	}
-
-	/** A guest's free-text "Other" answer to a choice group, on one line. */
-	async #requestGuestOtherText(host: CollabHost, question: string, signal: AbortSignal): Promise<GuestUiResult> {
-		const input = await this.#requestGuestUiString(host, { kind: "editor", title: question }, signal);
-		return input.kind === "answered" ? { kind: "answered", value: input.value.replace(/[\r\n]+/g, " ") } : input;
 	}
 
 	async #runGuestFormText(
@@ -1136,19 +1227,26 @@ export class ExtensionUiController {
 		field: TextField,
 		question: string,
 		signal: AbortSignal,
-	): Promise<GuestFieldResult> {
+	): Promise<GuestResult<HtmlFormValue>> {
 		let text = field.value;
 		let error: string | undefined;
 		while (true) {
-			const input = await this.#requestGuestUiString(
+			const input = await this.#requestGuestAsk(
 				host,
-				{ kind: "editor", title: error ? `${question} (${error})` : question, prefill: text },
+				{
+					kind: "editor",
+					title: error ? `${question} (${error})` : question,
+					prefill: text,
+				},
 				signal,
 			);
 			if (input.kind !== "answered") return input;
 			// A single-line input cannot hold line breaks.
-			text = field.multiline ? input.value : input.value.replace(/[\r\n]+/g, " ");
-			const value = textValue(field, text);
+			const next = field.multiline ? input.value : input.value.replace(/[\r\n]+/g, " ");
+			const value = textValue(field, next);
+			// The reason is shown once; the same text sent back over it stands.
+			if (error !== undefined && next === text) return { kind: "answered", value };
+			text = next;
 			error = fieldError(field, value);
 			if (!error) return { kind: "answered", value };
 		}
@@ -1156,371 +1254,302 @@ export class ExtensionUiController {
 
 	#showLocalAskDialog(
 		questions: ExtensionAskDialogQuestion[],
-		dialogOptions?: ExtensionUIDialogOptions,
+		signal: AbortSignal | undefined,
+		dialogOptions: ExtensionUIDialogOptions = {},
 	): Promise<ExtensionAskDialogResult | undefined> {
+		type PromptAnswer = AskDialogPromptValue | AskDialogPromptDraft | undefined;
 		const prompt = { kind: "question", msg: questions[0]?.question } as const;
-		return this.#presentDialog<ExtensionAskDialogResult>(prompt, dialogOptions?.signal, settle => {
-			let promptEditor: HookEditorComponent | undefined;
-			let promptResolve: ((value: AskDialogPromptValue | AskDialogPromptDraft | undefined) => void) | undefined;
+		return this.#presentDialog<ExtensionAskDialogResult>(prompt, signal, settle => {
+			let promptEditor: OverlayHandle | undefined;
+			let promptResolve: ((value: PromptAnswer) => void) | undefined;
 			let closed = false;
-			// After a nested prompt took the composer's place: the composer back, the keys to the ask.
-			const restoreAskDialog = (): void => {
-				if (!closed) slot.restore();
-			};
 
-			const finishPrompt = (value: AskDialogPromptValue | AskDialogPromptDraft | undefined): void => {
+			const closePrompt = (value: PromptAnswer): void => {
 				const resolvePrompt = promptResolve;
 				promptResolve = undefined;
-				promptEditor?.dispose();
+				if (promptEditor) {
+					this.#releasePromptPasteTarget(promptEditor.node);
+					promptEditor.close();
+				}
 				promptEditor = undefined;
 				resolvePrompt?.(value);
-				// Let AskDialog apply the answer and clear its prompt guard before
-				// making the dialog visible and interactive again. This single-hop
-				// deferral relies on #promptForCustomInput/#promptForNote clearing
-				// #promptActive in the synchronous resume after their lone
-				// `await this.#openPrompt(...)` (no await before the `finally`); adding one
-				// there reopens the drop-Enter race, so revisit this deferral then.
-				queueMicrotask(restoreAskDialog);
 			};
 
-			const openPrompt = (
+			const finishPrompt = (value: PromptAnswer): void => {
+				closePrompt(value);
+				// Let the ask apply the answer and clear its prompt guard before making it
+				// interactive again (the composer back, the keys to the ask). This single-hop
+				// deferral relies on the model clearing its prompt guard in the synchronous resume
+				// after its lone `await` of the prompt (no await before the `finally`); adding one
+				// there reopens the drop-Enter race, so revisit this deferral then.
+				queueMicrotask(() => {
+					if (!closed) this.focusAsk();
+				});
+			};
+
+			// The answer goes through `map` inside the resolve itself: no extra hop the deferral above relies on.
+			const askPrompt = <V>(
 				prompt: AskDialogPrompt,
 				prefill: string | undefined,
 				options: HookEditorOptions,
-			): void => {
-				promptEditor = new HookEditorComponent(
-					this.ctx.ui,
-					prompt.title,
-					prefill,
-					(text, images) => finishPrompt({ text, images }),
-					(text, images) => finishPrompt({ draft: { text, images } }),
-					{ promptStyle: true, externalEditor: editDialogExternally, question: prompt.question, ...options },
+				map: (value: PromptAnswer) => V | undefined,
+			): Promise<V | undefined> => {
+				if (closed) return Promise.resolve(undefined);
+				const { promise, resolve } = Promise.withResolvers<V | undefined>();
+				promptResolve = value => resolve(map(value));
+				let editor: HookEditorHandle | undefined;
+				promptEditor = this.#showEditorAreaDialog(
+					() =>
+						HookEditor({
+							ref: handle => {
+								editor = handle;
+							},
+							title: prompt.title,
+							prefill,
+							options: {
+								promptStyle: true,
+								externalEditor: this.#editDialogExternally,
+								question: prompt.question,
+								maxHeight: this.#dialogEditorRows(),
+								...options,
+							},
+							vim: this.ctx.dialogVim(),
+							onSubmit: (text, images) => finishPrompt({ text, images: images && [...images] }),
+							onCancel: (text, images) =>
+								finishPrompt({
+									draft: { text, images: images && [...images] },
+								}),
+						}),
+					focusKind("editor"),
 				);
-				this.ctx.closeLinkBrowser();
-				this.ctx.editorContainer.clear();
-				this.ctx.editorContainer.addChild(promptEditor);
-				this.ctx.ui.setFocus(promptEditor);
-				this.ctx.ui.requestRender();
-			};
-
-			const promptForText = (
-				prompt: AskDialogPrompt,
-				prefill?: string,
-			): Promise<string | AskDialogPromptDraft | undefined> => {
-				if (closed) return Promise.resolve(undefined);
-				const { promise, resolve } = Promise.withResolvers<string | AskDialogPromptDraft | undefined>();
-				promptResolve = value => resolve(value === undefined || "draft" in value ? value : value.text);
-				openPrompt(prompt, prefill, {});
+				// Image pastes (the paste-image key, an image-only clipboard, dropped paths) attach to the answer.
+				if (options.acceptImages)
+					this.ctx.promptPasteTarget = {
+						node: promptEditor.node,
+						attachImage: (image, dims) => {
+							const marker = editor?.attachImage(image, dims);
+							if (marker) editor?.paste(marker);
+						},
+						setText: text => editor?.setText(text),
+						insertText: text => editor?.paste(text),
+					};
 				return promise;
 			};
 
-			const promptWithImages = (
-				prompt: AskDialogPrompt,
-				prefill: AskDialogPromptValue | undefined,
-			): Promise<AskDialogPromptValue | AskDialogPromptDraft | undefined> => {
-				if (closed) return Promise.resolve(undefined);
-				const { promise, resolve } = Promise.withResolvers<
-					AskDialogPromptValue | AskDialogPromptDraft | undefined
-				>();
-				promptResolve = resolve;
-				openPrompt(prompt, prefill?.text, {
-					acceptImages: true,
-					images: prefill?.images,
-					onPasteImage: () => this.ctx.handleImagePaste(),
-					onPasteImagePath: path => this.ctx.handleImagePathPaste(path),
-				});
-				return promise;
-			};
-
-			const askDialog = new AskDialogComponent(
+			const model = new AskDialogModel(
 				questions,
 				{
 					onSubmit: result => settle(result),
 					onCancel: () => settle(undefined),
-					onPrompt: promptForText,
-					onImagePrompt: dialogOptions?.acceptImages ? promptWithImages : undefined,
+					onPrompt: (prompt, prefill) =>
+						askPrompt(prompt, prefill, {}, value =>
+							value === undefined || "draft" in value ? value : value.text,
+						),
+					onImagePrompt: dialogOptions.acceptImages
+						? (prompt, prefill) =>
+								askPrompt(
+									prompt,
+									prefill?.text,
+									{
+										acceptImages: true,
+										images: prefill?.images,
+										onPasteImage: () => this.ctx.handleImagePaste(),
+										onPasteImagePath: path => this.ctx.handleImagePathPaste(path),
+									},
+									value => value,
+								)
+						: undefined,
 				},
 				{
-					timeout: dialogOptions?.timeout,
-					onTimeout: dialogOptions?.onTimeout,
-					tui: this.ctx.ui,
+					timeout: dialogOptions.timeout,
+					onTimeout: dialogOptions.onTimeout,
 					skipNotice: () => this.#skipNotice(),
 					claimKeys: () => this.focusAsk(),
 					releaseKeys: () => this.#focusComposer(),
+					terminalRows: () => this.ctx.shell.size().rows,
 				},
 			);
-			const slot = this.#mountAsk(askDialog);
+			const unmount = this.#mountAsk(
+				() => AskDialog({ model }),
+				() => settle(undefined),
+			);
 
 			return () => {
 				closed = true;
-				askDialog.dispose();
-				promptEditor?.dispose();
-				promptResolve?.(undefined);
-				promptResolve = undefined;
-				promptEditor = undefined;
-				slot.unmount();
+				closePrompt(undefined);
+				unmount();
 			};
 		});
-	}
-
-	/**
-	 * Race the local hook dialog against a mirrored guest ask. First *answer*
-	 * wins and cancels the other side. A remote `unavailable` settlement
-	 * (collab teardown, relay drop, abort) is NOT an answer: the local dialog
-	 * keeps running — the host user may be mid-keystroke in it — and its
-	 * eventual result is returned.
-	 */
-	async #raceCollabDialog(
-		request: CollabUiRequestDraft,
-		signal: AbortSignal | undefined,
-		local: (signal: AbortSignal | undefined) => Promise<string | undefined>,
-	): Promise<string | undefined> {
-		const host = this.ctx.collabHost;
-		if (!host) return local(signal);
-		const localAbort = new AbortController();
-		const remoteAbort = new AbortController();
-		const remote = host.requestGuestUi(
-			request,
-			signal ? AbortSignal.any([signal, remoteAbort.signal]) : remoteAbort.signal,
-			{ retainOnReconnect: true },
-		);
-		if (!remote) return local(signal);
-		const localWinner = local(signal ? AbortSignal.any([signal, localAbort.signal]) : localAbort.signal).then(
-			(value): CollabWinner<string> => ({ source: "local", value }),
-		);
-		const remoteWinner: Promise<CollabWinner<string>> = remote.then(result =>
-			result.kind === "answered" ? { source: "remote", value: result.value } : localWinner,
-		);
-		const winner = await Promise.race([localWinner, remoteWinner]);
-		if (winner.source === "remote") localAbort.abort();
-		else remoteAbort.abort();
-		return winner.value;
 	}
 
 	async #runGuestAskDialog(
 		host: CollabHost,
 		questions: ExtensionAskDialogQuestion[],
 		signal: AbortSignal,
-	): Promise<ExtensionAskDialogResult | "unavailable" | undefined> {
+	): Promise<GuestResult<ExtensionAskDialogResult>> {
 		const results: ExtensionAskDialogResultItem[] = [];
 		for (const question of questions) {
 			const result = await this.#runGuestAskQuestion(host, question, signal);
-			if (result === "unavailable" || result === undefined) return result;
-			if (result === "chat") return { kind: "chat" };
-			results.push(result);
+			if (result.kind !== "answered") return result;
+			if (result.value === "chat") return { kind: "answered", value: { kind: "chat" } };
+			results.push(result.value);
 		}
-		return { kind: "submit", results };
+		return { kind: "answered", value: { kind: "submit", results } };
 	}
 
 	async #runGuestAskQuestion(
 		host: CollabHost,
 		question: ExtensionAskDialogQuestion,
 		signal: AbortSignal,
-	): Promise<ExtensionAskDialogResultItem | "chat" | "unavailable" | undefined> {
+	): Promise<GuestResult<ExtensionAskDialogResultItem | "chat">> {
 		const selected = new Set<string>();
 		let customInput: string | undefined;
-		// Sanitize display copies for the guest wire (same degeneration as
-		// the local dialog). `selected` and results keep the ORIGINAL labels
-		// so both race winners echo identical correlation values. Display
-		// labels are unique and sentinel-safe; the suffix maps back below.
+		// Sanitized, unique, sentinel-safe display labels go on the wire; `selected` and results keep the
+		// ORIGINAL labels so both race winners echo identical values. Unknown answers are ignored below.
 		const displayLabels = disambiguateDisplayLabels(
 			question.options.map(option => option.label),
 			[ASK_OTHER_OPTION, ASK_CHAT_OPTION, ASK_NEXT_OPTION],
 		);
-		const originalByDisplay = new Map<string, string>();
-		question.options.forEach((option, index) => {
-			originalByDisplay.set(displayLabels[index]!, option.label);
-		});
-		// Map a guest answer (a display label, suffix included) back to the
-		// original correlation value; unknown values pass through and are
-		// ignored at result build, as before.
-		const resolveGuestLabel = (value: string): string => originalByDisplay.get(value) ?? value;
+		const originalByDisplay = new Map(question.options.map((option, index) => [displayLabels[index]!, option.label]));
 		const displayQuestion = sanitizeCarriageReturns(question.question);
 		const baseOptions: CollabUiSelectItem[] = question.options.map((option, index) =>
 			option.description?.trim()
-				? { label: displayLabels[index]!, description: sanitizeCarriageReturns(option.description.trim()) }
+				? {
+						label: displayLabels[index]!,
+						description: sanitizeCarriageReturns(option.description.trim()),
+					}
 				: displayLabels[index]!,
 		);
-		if (question.multi) {
-			while (true) {
-				const checkedIndices = question.options
-					.map((option, index) => (selected.has(option.label) ? index : -1))
-					.filter(index => index >= 0);
-				// Mirror the local dialog's Next gating: omit the Next option until
-				// at least one option is checked or a custom answer exists, so a
-				// guest cannot submit an empty multi-select result
-				// (PRRT_kwDOQxs0bc6OFbDW). The remote select has no "disabled" row
-				// concept, so we omit rather than dim it.
-				const hasAnswer = selected.size > 0 || customInput !== undefined;
-				const options = [...baseOptions, ASK_OTHER_OPTION];
-				if (hasAnswer) options.push(ASK_NEXT_OPTION);
-				options.push(ASK_CHAT_OPTION);
-				const choice = await this.#requestGuestUiString(
-					host,
-					{
+		const markableCount = question.options.length;
+		const recommended =
+			typeof question.recommended === "number" && Number.isInteger(question.recommended) ? question.recommended : 0;
+		const initialIndex = Math.max(0, Math.min(recommended, Math.max(0, markableCount - 1)));
+		while (true) {
+			const request: CollabUiRequestDraft = question.multi
+				? {
 						kind: "select",
 						title: displayQuestion,
-						options,
+						// Next is always offered: an empty answer is the guest's to give, as in the local dialog.
+						options: [...baseOptions, ASK_OTHER_OPTION, ASK_NEXT_OPTION, ASK_CHAT_OPTION],
 						selectionMarker: "checkbox",
-						checkedIndices,
-						markableCount: question.options.length,
-						helpText: guestAskHelpText("toggle", hasAnswer ? "Next → continue  " : ""),
-					},
-					signal,
-				);
-				if (choice.kind === "unavailable") return "unavailable";
-				if (choice.kind === "cancelled") return undefined;
-				if (choice.value === ASK_CHAT_OPTION) return "chat";
-				if (choice.value === ASK_NEXT_OPTION) break;
-				if (choice.value === ASK_OTHER_OPTION) {
-					const input = await this.#requestGuestUiString(
-						host,
-						{ kind: "editor", title: boundPromptTitle("Custom answer: ", displayQuestion) },
-						signal,
-					);
-					if (input.kind === "unavailable") return "unavailable";
-					// Guest cancelled the Other editor: keep the ask open and
-					// return to the option list instead of cancelling the whole ask.
-					if (input.kind === "cancelled") continue;
-					customInput = input.value;
-					break;
-				}
-				const picked = resolveGuestLabel(choice.value);
-				if (selected.has(picked)) selected.delete(picked);
-				else selected.add(picked);
-			}
-		} else {
-			const recommended =
-				typeof question.recommended === "number" && Number.isInteger(question.recommended)
-					? question.recommended
-					: 0;
-			const initialIndex = Math.max(0, Math.min(recommended, Math.max(0, question.options.length - 1)));
-			while (true) {
-				const choice = await this.#requestGuestUiString(
-					host,
-					{
+						checkedIndices: question.options.flatMap((option, index) =>
+							selected.has(option.label) ? [index] : [],
+						),
+						markableCount,
+						helpText: guestToggleHelpText(),
+					}
+				: {
 						kind: "select",
 						title: displayQuestion,
 						options: [...baseOptions, ASK_OTHER_OPTION, ASK_CHAT_OPTION],
 						initialIndex,
 						selectionMarker: "radio",
-						markableCount: question.options.length,
+						markableCount,
 						helpText: guestAskHelpText("select"),
+					};
+			const choice = await this.#requestGuestAsk(host, request, signal);
+			if (choice.kind !== "answered") return choice;
+			if (choice.value === ASK_CHAT_OPTION) return { kind: "answered", value: "chat" };
+			if (question.multi && choice.value === ASK_NEXT_OPTION) break;
+			if (choice.value === ASK_OTHER_OPTION) {
+				const input = await this.#requestGuestAsk(
+					host,
+					{
+						kind: "editor",
+						title: boundPromptTitle("Custom answer: ", displayQuestion, this.ctx.shell.size().columns),
 					},
 					signal,
 				);
-				if (choice.kind === "unavailable") return "unavailable";
-				if (choice.kind === "cancelled") return undefined;
-				if (choice.value === ASK_CHAT_OPTION) return "chat";
-				if (choice.value === ASK_OTHER_OPTION) {
-					const input = await this.#requestGuestUiString(
-						host,
-						{ kind: "editor", title: boundPromptTitle("Custom answer: ", displayQuestion) },
-						signal,
-					);
-					if (input.kind === "unavailable") return "unavailable";
-					// Guest cancelled the Other editor: re-show the select list
-					// instead of cancelling the whole ask.
-					if (input.kind === "cancelled") continue;
-					customInput = input.value;
-				} else {
-					selected.add(resolveGuestLabel(choice.value));
-				}
+				if (input.kind === "unavailable") return input;
+				// Guest cancelled the Other editor: return to the option list instead of cancelling the whole ask.
+				if (input.kind === "cancelled") continue;
+				customInput = input.value;
 				break;
 			}
+			const picked = originalByDisplay.get(choice.value) ?? choice.value;
+			if (!question.multi) {
+				selected.add(picked);
+				break;
+			}
+			if (!selected.delete(picked)) selected.add(picked);
 		}
+		const labels = question.options.map(option => option.label);
 		return {
-			id: question.id,
-			question: question.question,
-			options: question.options.map(option => option.label),
-			multi: question.multi ?? false,
-			selectedOptions: question.options.map(option => option.label).filter(label => selected.has(label)),
-			customInput,
+			kind: "answered",
+			value: {
+				id: question.id,
+				question: question.question,
+				options: labels,
+				multi: question.multi ?? false,
+				selectedOptions: labels.filter(label => selected.has(label)),
+				customInput,
+			},
 		};
 	}
 
-	async #requestGuestUiString(
+	async #requestGuestAsk(
 		host: CollabHost,
 		request: CollabUiRequestDraft,
 		signal: AbortSignal,
-	): Promise<GuestUiResult> {
-		const remote = host.requestGuestUi(request, signal, { retainOnReconnect: true });
+	): Promise<GuestResult<string>> {
+		const remote = host.requestGuestUi(request, signal, {
+			retainOnReconnect: true,
+			ask: true,
+		});
 		if (!remote) return { kind: "unavailable" };
 		const result = await remote;
-		if (result.kind === "unavailable") return { kind: "unavailable" };
+		if (result.kind === "unavailable") return result;
 		return typeof result.value === "string" ? { kind: "answered", value: result.value } : { kind: "cancelled" };
 	}
 
-	/**
-	 * Show a selector for hooks; it reports a `question` unless `extra.kind` says otherwise.
-	 */
+	/** A dialog in the composer's place, the link browser closed first. */
+	#showEditorAreaDialog(view: () => JSXNode, options?: OverlayOptions): OverlayHandle {
+		this.ctx.closeLinkBrowser();
+		return this.ctx.showEditorAreaDialog(view, options);
+	}
+
+	/** Show a selector for hooks; it reports a `question` unless `extra.kind` says otherwise. */
 	showHookSelector(
 		title: string,
 		options: ExtensionUISelectItem[],
 		dialogOptions?: InteractiveSelectorDialogOptions,
-		extra?: { slider?: HookSelectorSlider; kind?: BlockedKind },
+		extra?: { slider?: HookSelectorSlider; kind?: DialogKind },
 	): Promise<string | undefined> {
 		return this.#presentDialog({ kind: extra?.kind ?? "question", msg: title }, dialogOptions?.signal, settle => {
-			const maxVisible = Math.max(4, Math.min(15, this.ctx.ui.terminal.rows - 12));
-			this.ctx.hookSelector = new HookSelectorComponent(
-				title,
-				options,
-				option => settle(option),
-				() => settle(undefined),
-				{
-					onLeft: dialogOptions?.onLeft
-						? () => {
-								dialogOptions.onLeft?.();
-								settle(undefined);
-							}
-						: undefined,
-					onRight: dialogOptions?.onRight
-						? () => {
-								dialogOptions.onRight?.();
-								settle(undefined);
-							}
-						: undefined,
-					onExternalEditor: dialogOptions?.onExternalEditor,
-					helpText: dialogOptions?.helpText,
-					initialIndex: dialogOptions?.initialIndex,
-					timeout: dialogOptions?.timeout,
-					onTimeout: dialogOptions?.onTimeout,
-					onTimeoutStart: dialogOptions?.onTimeoutStart,
-					onTimeoutReset: dialogOptions?.onTimeoutReset,
-					tui: this.ctx.ui,
-					outline: dialogOptions?.outline,
-					disabledIndices: dialogOptions?.disabledIndices,
-					selectionMarker: dialogOptions?.selectionMarker,
-					checkedIndices: dialogOptions?.checkedIndices,
-					markableCount: dialogOptions?.markableCount,
-					maxVisible,
-					inline: dialogOptions?.inline,
-					slider: extra?.slider,
-				},
+			const maxVisible = Math.max(4, Math.min(15, this.ctx.shell.size().rows - 12));
+			// Left/Right report the key, then dismiss the selector.
+			const thenCancel = (key: "onLeft" | "onRight") =>
+				dialogOptions?.[key] &&
+				(() => {
+					dialogOptions[key]?.();
+					settle(undefined);
+				});
+			this.ctx.hookSelector = this.#showEditorAreaDialog(
+				() =>
+					HookSelector({
+						...dialogOptions,
+						initialIndex: dialogOptions?.initialIndex,
+						title,
+						options,
+						onSelect: option => settle(option),
+						onCancel: () => settle(undefined),
+						onLeft: thenCancel("onLeft"),
+						onRight: thenCancel("onRight"),
+						maxVisible,
+						slider: extra?.slider,
+					}),
+				focusKind("picker", "list"),
 			);
-			this.ctx.closeLinkBrowser();
-			this.ctx.editorContainer.clear();
-			this.ctx.editorContainer.addChild(this.ctx.hookSelector);
-			this.ctx.ui.setFocus(this.ctx.hookSelector);
-			this.ctx.ui.requestRender();
 			return () => this.hideHookSelector();
 		});
 	}
-	/**
-	 * Hide the hook selector.
-	 */
+
 	hideHookSelector(): void {
-		this.ctx.hookSelector?.dispose();
-		this.ctx.editorContainer.clear();
-		this.ctx.editorContainer.addChild(this.ctx.editor);
+		this.ctx.hookSelector?.close();
 		this.ctx.hookSelector = undefined;
-		this.ctx.ui.setFocus(this.ctx.editor);
-		this.ctx.ui.requestRender();
 	}
 
-	/**
-	 * Show a confirmation dialog for hooks.
-	 */
+	/** Show a Yes/No confirmation dialog for hooks. */
 	async showHookConfirm(
 		title: string,
 		message: string,
@@ -1532,225 +1561,251 @@ export class ExtensionUiController {
 		return result === "Yes";
 	}
 
-	/**
-	 * Show a text input for hooks.
-	 */
+	/** Show a text input for hooks; it reports a `question` unless `extra.kind` says otherwise. */
 	showHookInput(
 		title: string,
 		placeholder?: string,
 		dialogOptions?: ExtensionUIDialogOptions,
+		extra?: { kind?: DialogKind },
 	): Promise<string | undefined> {
-		return this.#presentDialog({ kind: "question", msg: title }, dialogOptions?.signal, settle => {
-			this.ctx.hookInput = new HookInputComponent(
-				title,
-				placeholder,
-				value => settle(value),
-				() => settle(undefined),
-				{
-					timeout: dialogOptions?.timeout,
-					onTimeout: dialogOptions?.onTimeout,
-					secret: dialogOptions?.secret,
-					tui: this.ctx.ui,
-				},
+		return this.#presentDialog({ kind: extra?.kind ?? "question", msg: title }, dialogOptions?.signal, settle => {
+			this.ctx.hookInput = this.#showEditorAreaDialog(
+				() =>
+					HookInput({
+						title,
+						placeholder,
+						options: {
+							timeout: dialogOptions?.timeout,
+							onTimeout: dialogOptions?.onTimeout,
+							secret: dialogOptions?.secret,
+						},
+						onSubmit: value => settle(value),
+						onCancel: () => settle(undefined),
+					}),
+				focusKind("input"),
 			);
-			this.ctx.closeLinkBrowser();
-			this.ctx.editorContainer.clear();
-			this.ctx.editorContainer.addChild(this.ctx.hookInput);
-			this.ctx.ui.setFocus(this.ctx.hookInput);
-			this.ctx.ui.requestRender();
 			return () => this.hideHookInput();
 		});
 	}
 
-	/**
-	 * Hide the hook input.
-	 */
 	hideHookInput(): void {
-		this.ctx.hookInput?.dispose();
-		this.ctx.editorContainer.clear();
-		this.ctx.editorContainer.addChild(this.ctx.editor);
+		this.ctx.hookInput?.close();
 		this.ctx.hookInput = undefined;
-		this.ctx.ui.setFocus(this.ctx.editor);
-		this.ctx.ui.requestRender();
+	}
+
+	/** Rows a dialog's editor may fill before it scrolls: the terminal's, less the room its chrome and the status rows take. */
+	#dialogEditorRows(): number {
+		return Math.max(3, this.ctx.shell.size().rows - 12);
 	}
 
 	/**
-	 * Show a multi-line editor for hooks (with Ctrl+G support).
+	 * Show a multi-line editor for hooks (with Ctrl+G support); it reports a `question` unless
+	 * `extra.kind` says otherwise.
 	 */
 	showHookEditor(
 		title: string,
 		prefill?: string,
 		dialogOptions?: ExtensionUIDialogOptions,
-		editorOptions?: { promptStyle?: boolean },
+		extra?: { promptStyle?: boolean; kind?: DialogKind },
 	): Promise<string | undefined> {
-		return this.#presentDialog({ kind: "question", msg: title }, dialogOptions?.signal, settle => {
-			this.ctx.hookEditor = new HookEditorComponent(
-				this.ctx.ui,
-				title,
-				prefill,
-				value => settle(value),
-				() => settle(undefined),
-				{ ...editorOptions, externalEditor: editDialogExternally },
+		return this.#presentDialog({ kind: extra?.kind ?? "question", msg: title }, dialogOptions?.signal, settle => {
+			this.ctx.hookEditor = this.#showEditorAreaDialog(
+				() =>
+					HookEditor({
+						title,
+						prefill,
+						options: {
+							promptStyle: extra?.promptStyle,
+							externalEditor: this.#editDialogExternally,
+							maxHeight: this.#dialogEditorRows(),
+						},
+						vim: this.ctx.dialogVim(),
+						onSubmit: value => settle(value),
+						onCancel: () => settle(undefined),
+					}),
+				focusKind("editor"),
 			);
-			this.ctx.closeLinkBrowser();
-			this.ctx.editorContainer.clear();
-			this.ctx.editorContainer.addChild(this.ctx.hookEditor);
-			this.ctx.ui.setFocus(this.ctx.hookEditor);
-			this.ctx.ui.requestRender();
 			return () => this.hideHookEditor();
 		});
 	}
 
-	/**
-	 * Hide the hook editor.
-	 */
 	hideHookEditor(): void {
-		this.ctx.hookEditor?.dispose();
-		this.ctx.editorContainer.clear();
-		this.ctx.editorContainer.addChild(this.ctx.editor);
+		this.ctx.hookEditor?.close();
 		this.ctx.hookEditor = undefined;
-		this.ctx.ui.setFocus(this.ctx.editor);
-		this.ctx.ui.requestRender();
 	}
 
-	/**
-	 * Show a notification for hooks.
-	 */
+	/** Show a notification for hooks. */
 	showHookNotify(message: string, type?: "info" | "warning" | "error"): void {
-		if (type === "error") {
-			this.ctx.showError(message);
-		} else if (type === "warning") {
-			this.ctx.showWarning(message);
-		} else {
-			this.ctx.showStatus(message);
-		}
+		if (type === "error") this.ctx.showError(message);
+		else if (type === "warning") this.ctx.showWarning(message);
+		// `notify` is shared by every extension: an info notice gets its own line so it neither
+		// overwrites nor is overwritten by another extension's notice or omp's own status.
+		else this.ctx.showStatus(message, { collapse: false });
 	}
 
 	/**
-	 * Show a custom component with keyboard focus.
+	 * `ctx.ui.custom`: the factory's view (pi-tui nodes, or a rows object drawn as a canvas that
+	 * receives keys and pastes) with keyboard focus, in the composer's place or, with
+	 * `options.overlay`, as an overlay (the whole screen with `fullscreen`). `done` closes it and
+	 * resolves; an abort of `options.signal` closes it and rejects.
 	 */
-	async showHookCustom<T>(
-		factory: (
-			tui: TUI,
-			theme: Theme,
-			keybindings: KeybindingsManager,
-			done: (result: T) => void,
-		) => (Component & { dispose?(): void }) | Promise<Component & { dispose?(): void }>,
-		options?: ExtensionCustomOptions,
-	): Promise<T> {
-		const savedText = this.ctx.editor.getText();
-		const keybindings = KeybindingsManager.inMemory();
-
+	async showHookCustom<T>(factory: ExtensionCustomFactory<T>, options?: ExtensionCustomOptions): Promise<T> {
 		const { promise, resolve, reject } = Promise.withResolvers<T>();
-		let component: (Component & { dispose?(): void }) | undefined;
-		let overlayHandle: OverlayHandle | undefined;
+		const revision = signal(0);
+		let handle: OverlayHandle | undefined;
 		let closed = false;
-		let editorReplaced = false;
 
-		const cleanup = () => {
-			component?.dispose?.();
-			overlayHandle?.hide();
-			overlayHandle = undefined;
-			if (editorReplaced) {
-				this.ctx.editorContainer.clear();
-				this.ctx.editorContainer.addChild(this.ctx.editor);
-				this.ctx.editor.setText(savedText);
-			}
-			this.ctx.ui.setFocus(this.ctx.editor);
-			this.ctx.ui.requestRender();
-		};
 		const finish = (settle: () => void) => {
 			if (closed) return;
 			closed = true;
 			options?.signal?.removeEventListener("abort", onAbort);
 			try {
-				cleanup();
+				handle?.close();
 			} finally {
 				settle();
 			}
 		};
 		const fail = (error: unknown) => finish(() => reject(error));
 		const onAbort = () => fail(options?.signal?.reason ?? new DOMException("Dialog aborted", "AbortError"));
-		const close = (result: T) => finish(() => resolve(result));
+		const done = (result: T) => finish(() => resolve(result));
 
 		if (options?.signal?.aborted) {
-			fail(options.signal.reason ?? new DOMException("Dialog aborted", "AbortError"));
+			onAbort();
 			return promise;
 		}
 		options?.signal?.addEventListener("abort", onAbort, { once: true });
 
-		Promise.try(() => factory(this.ctx.ui, theme, keybindings, close))
-			.then(c => {
+		Promise.try(() => factory(this.#uiHost(revision), extensionTheme(currentTheme()), this.ctx.keybindings, done))
+			.then(output => {
 				if (closed) {
-					c.dispose?.();
+					// Settled while the factory ran: the view never mounts, but its rows still get disposed.
+					if (output && typeof output === "object" && "dispose" in output) output.dispose?.();
 					return;
 				}
-				component = c;
-				if (options?.overlay) {
-					const overlayOptions =
-						typeof options.overlayOptions === "function" ? options.overlayOptions() : options.overlayOptions;
-					overlayHandle = this.ctx.ui.showOverlay(
-						component,
-						overlayOptions ?? {
-							anchor: "bottom-center",
-							width: "100%",
-							maxHeight: "100%",
-							margin: 0,
-						},
+				// The view (and a rows object's `dispose`) lives in the mounted root.
+				const view = (): UiNode =>
+					singleNode(
+						extensionOutput(output, {
+							revision,
+							input: true,
+							onError: error => this.#reportRenderError("custom view", error),
+						}) ?? [],
 					);
-					options.onHandle?.(overlayHandle);
+				if (!options?.overlay) {
+					handle = this.#showEditorAreaDialog(view);
 					return;
 				}
-				editorReplaced = true;
-				this.ctx.closeLinkBrowser();
-				this.ctx.editorContainer.clear();
-				this.ctx.editorContainer.addChild(component);
-				this.ctx.ui.setFocus(component);
-				this.ctx.ui.requestRender();
+				let node: UiNode | undefined;
+				handle = this.ctx.shell.overlays.show(
+					() => extensionOverlay((node = view()), options.fullscreen === true, this.ctx.shell.native()),
+					// A view that is its own sheet takes the keys on the screen inside it.
+					{
+						focus: root => (node && node !== root ? node : (root.children()[0] ?? root)),
+						mouse: options.mouse,
+					},
+				);
+				options.onHandle?.({
+					get closed() {
+						return handle?.closed ?? true;
+					},
+					close: () => handle?.close(),
+					isFocused: () => {
+						if (!handle || handle.closed) return false;
+						const holder = this.ctx.shell.focused();
+						return holder !== null && (holder === handle.node || within(holder, handle.node));
+					},
+				});
 			})
 			.catch(fail);
 		return promise;
 	}
 
 	/**
-	 * Show an extension error in the UI.
+	 * Raw terminal input for an extension: each key's bytes and each paste (bracketed) before the
+	 * focused view sees them; a `consume` answer swallows the input, a `data` answer replaces it
+	 * (decoded again, it continues to the older listeners and the focused view; empty drops it).
 	 */
 	addExtensionTerminalInputListener(handler: TerminalInputHandler): () => void {
-		const unsubscribe = this.ctx.ui.addInputListener(handler);
-		this.#extensionTerminalInputUnsubscribers.add(unsubscribe);
+		const entry = { active: true, unsubscribe: () => {} };
+		const unsubscribe = this.ctx.interceptInput(event => {
+			if (!entry.active) return false;
+			const data =
+				event.type === "key"
+					? event.key.raw
+					: event.type === "paste"
+						? `\x1b[200~${event.paste.text}\x1b[201~`
+						: undefined;
+			if (data === undefined) return false;
+			const result = handler(data);
+			if (result?.consume) return true;
+			if (result?.data === undefined || result.data === data) return false;
+			return decodeInput(result.data, {
+				kitty: this.ctx.shell.host?.driver.capabilities.kittyKeyboard,
+			});
+		});
+		entry.unsubscribe = unsubscribe;
+		this.#extensionTerminalInputEntries.add(entry);
 		return () => {
-			unsubscribe();
-			this.#extensionTerminalInputUnsubscribers.delete(unsubscribe);
+			entry.active = false;
+			if (this.#extensionTerminalInputEntries.delete(entry)) {
+				entry.unsubscribe();
+			}
 		};
 	}
 
+	disposeSessionSwitchSubscription(): void {
+		this.#unsubscribeBeforeSessionSwitch?.();
+		this.#unsubscribeBeforeSessionSwitch = undefined;
+	}
+
 	clearHookWidgets(): void {
-		for (const widget of this.#hookWidgetsAbove.values()) {
-			widget.dispose?.();
+		this.ctx.hud.widgets.clear();
+	}
+
+	/** Park the outgoing conversation's hook widgets and terminal input listeners; see `onBeforeSessionSwitchHooks`. */
+	#stageSessionSwitchTeardown(): SessionUiTeardown {
+		const outgoingListeners = new Set(this.#extensionTerminalInputEntries);
+		for (const entry of outgoingListeners) {
+			entry.active = false;
 		}
-		for (const widget of this.#hookWidgetsBelow.values()) {
-			widget.dispose?.();
-		}
-		this.#hookWidgetsAbove.clear();
-		this.#hookWidgetsBelow.clear();
-		this.#rebuildHookWidgets();
+		const outgoingWidgets = this.ctx.hud.widgets.snapshot();
+		this.ctx.hud.widgets.clear();
+		return {
+			commit: () => {
+				for (const entry of outgoingListeners) {
+					if (this.#extensionTerminalInputEntries.delete(entry)) {
+						entry.unsubscribe();
+					}
+				}
+			},
+			rollback: () => {
+				for (const entry of Array.from(this.#extensionTerminalInputEntries)) {
+					if (!outgoingListeners.has(entry)) {
+						entry.active = false;
+						this.#extensionTerminalInputEntries.delete(entry);
+						entry.unsubscribe();
+					}
+				}
+				for (const entry of outgoingListeners) {
+					if (this.#extensionTerminalInputEntries.has(entry)) {
+						entry.active = true;
+					}
+				}
+				this.ctx.hud.widgets.restore(outgoingWidgets);
+			},
+		};
 	}
 
 	clearExtensionTerminalInputListeners(): void {
-		for (const unsubscribe of this.#extensionTerminalInputUnsubscribers) {
-			unsubscribe();
+		for (const entry of this.#extensionTerminalInputEntries) {
+			entry.active = false;
+			entry.unsubscribe();
 		}
-		this.#extensionTerminalInputUnsubscribers.clear();
+		this.#extensionTerminalInputEntries.clear();
 	}
 
 	showExtensionError(extensionPath: string, error: string): void {
-		const errorText = new Text(`Extension "${extensionPath}" error: ${error}`, 1, 0).setStyleFn(t =>
-			theme.fg("error", t),
-		);
-		this.ctx.present(errorText);
-	}
-	async #handleInteractiveCompact(instructionsOrOptions: string | CompactOptions | undefined): Promise<void> {
-		await this.ctx.executeCompaction(instructionsOrOptions, false);
+		this.ctx.showError(`Extension "${extensionPath}": ${error}`);
 	}
 
 	async #compactSession(instructionsOrOptions: string | CompactOptions | undefined): Promise<void> {
@@ -1760,16 +1815,10 @@ export class ExtensionUiController {
 		await this.ctx.session.compact(instructions, options);
 	}
 
-	async #updateSessionName(name: string): Promise<void> {
-		await this.ctx.sessionManager.setSessionName(name, "user");
-	}
-
 	/**
-	 * Collab guest: the replica session only mirrors the host, and mirrored host
-	 * lifecycle events (`agent_end`, `turn_end`, …) reach guest extensions. An
-	 * extension reacting to them must not start or queue a turn on the replica —
-	 * it would run on the guest's local model and diverge from the host. Refuse
-	 * like typed prompts are refused (input-controller); true when dropped.
+	 * Collab guest: mirrored host lifecycle events reach guest extensions, but a turn they start on
+	 * the replica would run on the guest's model and diverge from the host. Refused like typed
+	 * prompts (input-controller); true when dropped.
 	 */
 	#rejectGuestExtensionTurn(): boolean {
 		if (!this.ctx.collabGuest) return false;
@@ -1799,7 +1848,7 @@ export class ExtensionUiController {
 				this.#applyCustomMessageDisplay(wasStreaming, normalized, silentAppend ? messageCountBefore : undefined);
 			})
 			.catch((err: unknown) => {
-				this.ctx.showError(`Extension sendMessage failed: ${err instanceof Error ? err.message : String(err)}`);
+				this.ctx.showError(`Extension sendMessage failed: ${errorMessage(err)}`);
 			});
 	};
 
@@ -1812,7 +1861,7 @@ export class ExtensionUiController {
 		}
 		const task = this.ctx.session.sendUserMessage(content, options);
 		task.catch((err: unknown) => {
-			this.ctx.showError(`Extension sendUserMessage failed: ${err instanceof Error ? err.message : String(err)}`);
+			this.ctx.showError(`Extension sendUserMessage failed: ${errorMessage(err)}`);
 		});
 		return task;
 	};
@@ -1826,18 +1875,12 @@ export class ExtensionUiController {
 		message: { customType: string; display?: boolean },
 		silentAppendBaseline: number | undefined,
 	): void {
-		// For non-streaming cases with display=true, update UI
-		// (streaming cases update via message_end event).
-		// Gate on initialChatRendered (#1955): an extension's session_start
-		// sendMessage({display:true}) runs before renderInitialMessages, which would
-		// re-render from session entries AND re-append via preserveExistingChat,
-		// duplicating the message. After the initial render the chat must be updated.
+		// Streaming cases update via message_end. Gate on initialChatRendered (#1955): a session_start
+		// sendMessage({display:true}) before renderInitialMessages would otherwise be duplicated.
 		if (wasStreaming || !message.display || !this.ctx.initialChatRendered) return;
 		if (silentAppendBaseline !== undefined && !this.ctx.session.isStreaming) {
-			// Append only the new message instead of replaying the whole transcript (#12183).
-			// The count and type checks fail when the send did not land as a plain append
-			// (e.g. it was queued behind a turn that began meanwhile), which falls through
-			// to the rebuild below.
+			// Append only the new message instead of replaying the whole transcript (#12183), unless
+			// it did not land as a plain append (queued behind a turn that began meanwhile).
 			const messages = this.ctx.session.messages;
 			const appended = messages.at(-1);
 			if (
@@ -1846,7 +1889,6 @@ export class ExtensionUiController {
 				appended.customType === message.customType
 			) {
 				this.ctx.addMessageToChat(appended);
-				this.ctx.ui.requestRender();
 				return;
 			}
 		}
@@ -1854,23 +1896,13 @@ export class ExtensionUiController {
 	}
 
 	/**
-	 * Present a modal dialog on the shared editor surface, serializing against any
-	 * dialog already open. `present` builds the component, swaps it into
-	 * `editorContainer`, steals focus, and returns a `hide` closure; it is invoked
-	 * with a single `settle` callback that the component fires on submit/cancel.
-	 *
-	 * Because selector / input / editor all clear `editorContainer` and re-focus,
-	 * showing a second one while the first is open would orphan the first — its
-	 * promise would hang until the caller's signal aborts. So at most one dialog is
-	 * presented at a time and the rest queue (FIFO). `settle` (or an abort) hides
-	 * the current dialog and hands the surface to the next queued request. A request
-	 * whose signal aborts before its turn resolves `undefined` and is never shown.
-	 *
-	 * While presented, the dialog reports the run as `blocked` on `prompt` (OSC 7501 and the title): nothing it
-	 * gates goes on until the user answers. Whether that needs an alert is the terminal's call.
+	 * Present a modal dialog in the composer's place: `present` shows it, given the `settle` its view
+	 * fires, and returns its hide. A second dialog would orphan the first, so they queue (FIFO); a
+	 * request aborted before its turn resolves `undefined` unshown. While presented, the run reports
+	 * `blocked` on `prompt` (OSC 7501 and the title), unless the user opened it (`user`).
 	 */
 	#presentDialog<T = string>(
-		prompt: Omit<BlockedStatus, "state">,
+		prompt: { readonly kind: DialogKind; readonly msg?: string },
 		signal: AbortSignal | undefined,
 		present: (settle: (value: T | undefined) => void) => () => void,
 	): Promise<T | undefined> {
@@ -1880,42 +1912,38 @@ export class ExtensionUiController {
 		let hide: (() => void) | undefined;
 		let release: (() => void) | undefined;
 
-		function onAbort(): void {
-			settle(undefined);
-		}
-
+		const onAbort = (): void => settle(undefined);
+		// Present the next dialog before releasing this one, so no `working`/`done` report slips out between.
+		const handOff = (): void => {
+			this.#dialogActive = false;
+			this.#advanceDialogQueue();
+			release?.();
+		};
 		const settle = (value: T | undefined): void => {
 			if (settled) return;
 			settled = true;
 			signal?.removeEventListener("abort", onAbort);
 			if (started) {
 				hide?.();
-				this.#dialogActive = false;
-				// Present the next dialog before releasing this one, so no `working`/`done` report slips out between.
-				this.#advanceDialogQueue();
-				release?.();
+				handOff();
 			}
 			resolve(value);
 		};
 
 		const startPresentation = (): void => {
-			if (settled) {
-				// Aborted before its turn arrived — never present, hand off the surface.
-				this.#advanceDialogQueue();
-				return;
-			}
+			// Aborted before its turn arrived: never present, hand off the place.
+			if (settled) return this.#advanceDialogQueue();
 			started = true;
 			this.#dialogActive = true;
 			// Held before `present` so a synchronous settle still releases it.
-			release = holdBlockedStatus({ state: "blocked", ...prompt });
+			const { kind, msg } = prompt;
+			if (kind !== "user") release = holdBlockedStatus({ state: "blocked", kind, msg });
 			try {
 				hide = present(settle);
 			} catch (error) {
 				settled = true;
 				signal?.removeEventListener("abort", onAbort);
-				this.#dialogActive = false;
-				this.#advanceDialogQueue();
-				release();
+				handOff();
 				reject(error);
 			}
 		};
@@ -1925,12 +1953,8 @@ export class ExtensionUiController {
 			return promise;
 		}
 		signal?.addEventListener("abort", onAbort, { once: true });
-
-		if (this.#dialogActive) {
-			this.#dialogQueue.push(startPresentation);
-		} else {
-			startPresentation();
-		}
+		if (this.#dialogActive) this.#dialogQueue.push(startPresentation);
+		else startPresentation();
 		return promise;
 	}
 

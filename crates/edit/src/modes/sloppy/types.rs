@@ -1,13 +1,6 @@
-//! Internal IR shared by the sloppy parser (`parse.rs`) and matcher/applier
-//! (`apply.rs`). Port of the type declarations in
-//! `packages/coding-agent/src/edit/sloppy.ts` (lines 27–520).
-//!
-//! Every offset in these types is a **byte** index into the UTF-8 text it
-//! was computed against (the TypeScript source used UTF-16 indices; both are
-//! internal and never surface to the model).
+//! Sloppy parser and matcher IR. Matching offsets are UTF-8 byte indices.
 
-/// One `*** Edit File: path` target of a sloppy payload: a file plus its
-/// compiled op stream (`«`/`»` lines).
+/// One file and its raw operation body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SloppySection {
 	pub path: String,
@@ -26,16 +19,9 @@ pub struct InlineSloppyRegion {
 	pub payload: String,
 }
 
-/// Internal op-stream alphabet; the taught surface is the line-header format.
+/// Placeholder for elided text captured between literal fragments.
 pub mod markers {
-	pub const OPEN: &str = "«";
-	pub const PUT: &str = "»";
-	pub const SELECT_OPEN: &str = "⟪";
-	pub const SELECT_CLOSE: &str = "⟫";
 	pub const GAP: &str = "…";
-	pub const SELECT_DIVIDER: &str = "│";
-	pub const ADD: &str = "＋";
-	pub const REMOVE: &str = "－";
 }
 
 /// Upper bound on candidates considered per operation.
@@ -64,17 +50,14 @@ pub enum OperationRewrite {
 		text: String,
 		at:   Placement,
 	},
-	Inline {
-		replacements: Vec<String>,
-	},
 }
 
-/// Side of the matched lines an [`OperationRewrite::Insert`] lands on.
+/// Side of the matched lines on which to insert.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Placement {
-	/// `*** Insert Before`: ahead of the first matched line.
+	/// `@@:before`: ahead of the first matched line.
 	Before,
-	/// `*** Insert After`: behind the last matched line.
+	/// `@@:after`: behind the last matched line.
 	After,
 }
 
@@ -82,62 +65,53 @@ impl Placement {
 	/// Taught header naming this placement.
 	pub const fn header(self) -> &'static str {
 		match self {
-			Self::Before => "*** Insert Before",
-			Self::After => "*** Insert After",
+			Self::Before => "@@:before",
+			Self::After => "@@:after",
 		}
 	}
 }
 
-/// One compiled `«` … `»` … operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Operation {
-	pub pattern_text:        String,
-	pub source_pattern_text: String,
-	pub rewrite:             OperationRewrite,
-	pub all:                 bool,
-	/// Pattern-only op applied as a deletion; justified only when another op
-	/// re-emits the block.
-	pub assumed_deletion:    bool,
-	/// Marker-less op read as desired text; a no-op means the assertion
-	/// already holds.
-	pub desired_state:       bool,
-	/// Post-apply advisory for a formally invalid payload recovered at parse
-	/// time.
-	pub recovery_note:       Option<String>,
-	/// Marker-line op whose MATCH found the file only after whitespace
-	/// normalization.
-	pub whitespace_matched:  bool,
+	pub pattern_text: String,
+	pub rewrite:      OperationRewrite,
+	pub all:          bool,
+	/// A replacement with no body rows removes whole matched lines and their
+	/// newline.
+	pub delete:       bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PatternToken {
-	Literal { text: String, normalized: String },
-	Gap { capture_index: usize, line_bounded: bool },
+	Literal {
+		text:       String,
+		normalized: String,
+	},
+	Gap {
+		capture_index: usize,
+		line_bounded:  bool,
+		/// Set for a `…` alone on its line between two lines: the gap elides
+		/// the middle of a block quoted by its first and last line.
+		block:         Option<BlockGap>,
+	},
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LiteralFallback {
-	pub normalized:      String,
-	pub selection_start: usize,
-	pub selection_end:   usize,
-	pub insertion:       bool,
+/// Authored indentation around a block-range `…` (first line, `…`, last
+/// line), which tells the block's own closing line from a nested or
+/// continued one such as `} else {`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BlockGap {
+	/// Leading whitespace width of the line before the `…` line.
+	pub opener_indent: usize,
+	/// Leading whitespace width of the line after the `…` line.
+	pub closer_indent: usize,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SelectionPair {
-	pub start:           usize,
-	pub end:             usize,
-	pub capture_indices: Vec<usize>,
-	pub line_insertion:  bool,
-	/// Old side is purely gap-captured (bare desired-text selection).
-	pub gap_only:        bool,
-}
-
-/// Open-ended `…` edges of a `*** Find` body.
+/// Open-ended `…` edges of a `@@:find` body.
 ///
 /// An edge gap spans no text inside the match: it is dropped from the token
 /// stream (taking the newline that joined it to its neighbour with it), and a
-/// `…` on the same edge of `*** Replace` re-emits it as nothing.
+/// `…` on the same edge of `@@:rep` re-emits it as nothing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EdgeGaps {
 	pub leading:  bool,
@@ -146,16 +120,9 @@ pub struct EdgeGaps {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedPattern {
-	pub tokens:                   Vec<PatternToken>,
-	pub edge_gaps:                EdgeGaps,
-	pub selection_start:          usize,
-	pub selection_end:            usize,
-	pub insertion:                bool,
-	pub line_insertion:           bool,
-	pub selected_capture_indices: Vec<usize>,
-	pub selection_ranges:         Vec<(usize, usize)>,
-	pub selection_pairs:          Vec<SelectionPair>,
-	pub literal_fallback:         Option<LiteralFallback>,
+	pub tokens:           Vec<PatternToken>,
+	pub edge_gaps:        EdgeGaps,
+	pub literal_fallback: Option<String>,
 }
 
 /// Whitespace/punctuation-normalized text with per-normalized-byte maps back
@@ -178,16 +145,19 @@ pub struct Occurrence {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
-	pub start:           usize,
-	pub end:             usize,
-	pub match_start:     usize,
-	pub match_end:       usize,
-	pub captures:        Vec<String>,
-	pub selection_spans: Vec<(usize, usize)>,
-	pub tuple:           Vec<usize>,
+	pub start:        usize,
+	pub end:          usize,
+	pub captures:     Vec<String>,
+	pub tuple:        Vec<usize>,
 	/// Located through the literal fallback: the pattern's `…` matched file
-	/// text verbatim, so `*** Replace` ellipses are literal too.
-	pub literal_gaps:    bool,
+	/// text verbatim, so `@@:rep` ellipses are literal too.
+	pub literal_gaps: bool,
+}
+
+impl Candidate {
+	pub const fn literal(start: usize, end: usize) -> Self {
+		Self { start, end, captures: Vec::new(), tuple: Vec::new(), literal_gaps: false }
+	}
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -2,6 +2,355 @@
 
 ## [Unreleased]
 
+## [19.5.1] - 2026-12-11
+
+### Added
+
+- Added `VcsGitRepo.logCommits` for structured Git history queries with commit range, path, and message filters ([#22495](https://github.com/can1357/oh-my-pi/pull/22495) by [@asuffield](https://github.com/asuffield)).
+- Added `VcsGitRepo.treeEntryInfo`, `readTreeDir`, and `readTreeBlob` to inspect Git tree entries, list directories, and read file contents without checking out a revision ([#22497](https://github.com/can1357/oh-my-pi/pull/22497) by [@asuffield](https://github.com/asuffield)).
+
+### Changed
+
+- `VcsDiffOptions.maxBytes` now limits the rendered patch, while `maxInputBytes` limits the size of file contents before rendering. Use `skipLargeFiles` to omit oversized files from the diff ([#22496](https://github.com/can1357/oh-my-pi/pull/22496) by [@asuffield](https://github.com/asuffield)).
+
+### Fixed
+
+- Fixed Git diff statistics (`numstat`) and change detection (`hasDiff`) for repositories that use reftable ([#22496](https://github.com/can1357/oh-my-pi/pull/22496) by [@asuffield](https://github.com/asuffield)).
+- Fixed a regression in 19.4.8 where X11 background clicks could land at the user's pointer instead of in the target window after an input device was re-registered ([#22379](https://github.com/can1357/oh-my-pi/pull/22379) by [@will-bogusz](https://github.com/will-bogusz)).
+- Fixed incorrect Latin-1 glyphs in snapcompact frames rendered with Menlo on macOS and similar fonts ([#22390](https://github.com/can1357/oh-my-pi/pull/22390) by [@will-bogusz](https://github.com/will-bogusz)).
+- Fixed Windows WPF scrolling with both `dx` and `dy`: when one axis is at its limit and the other has no scrollable container at the target, background scrolling now reports `BackgroundUnavailable` instead of `InputFailed`, allowing the default takeover fallback to retry with a real wheel event ([#22377](https://github.com/can1357/oh-my-pi/pull/22377) by [@will-bogusz](https://github.com/will-bogusz)).
+
+## [19.4.11] - 2026-12-10
+
+### Breaking Changes
+
+- `applyBinaryPatch` takes the expected result size and rejects a patch that would produce any other size before writing anything ([#22420](https://github.com/can1357/oh-my-pi/pull/22420) by [@H4vC](https://github.com/H4vC))
+
+### Fixed
+
+- Canary builds now clean up native addon caches left by older releases, as release builds do
+
+## [19.4.10] - 2026-12-09
+
+### Breaking Changes
+
+- `PipeStreamInfo.kind` replaces the `file` field. It identifies the stream as the job’s own output (`output`), a pipeline (`pipe`), or a redirected file (`file`).
+
+### Added
+
+- Embedded shell callers can now track and cancel background jobs individually, read their output by absolute line number, and subscribe to output and exit events without keeping the host process alive.
+- The embedded shell now provides `setsid`, including on macOS, where there is no system binary. Detached commands survive shell cancellation and teardown, and `setsid -f` returns immediately while the command continues running. Set `PI_DISABLE_SETSID_BUILTIN` to use the system binary where available.
+
+### Changed
+
+- The first Gemma 4 token count (`Encoding.Gemma4`) in each process now takes about half as long and increases peak memory usage by less than half as much ([#22322](https://github.com/can1357/oh-my-pi/pull/22322) by [@yaacovcorcos](https://github.com/yaacovcorcos)).
+
+### Fixed
+
+- `stageFiles` now waits up to two seconds for another Git process to release the index lock instead of failing immediately.
+- The built-in `mv -h` now matches macOS behavior: it replaces a destination symlink to a directory instead of moving the source into that directory. Use `mv --help` to display help.
+
+## [19.4.9] - 2026-12-08
+
+### Fixed
+
+- Fixed the commit helper so it runs `pre-commit`, `commit-msg`, and other Git hooks when `core.hooksPath` starts with `~/` ([#22113](https://github.com/can1357/oh-my-pi/issues/22113)).
+
+## [19.4.8] - 2026-12-07
+
+### Fixed
+
+- Fixed terminal text measurement, slicing, and wrapping to treat `ESC 7`, `ESC 8`, `ESC =`, and `ESC >` as zero-width control sequences.
+- Fixed built-in `touch`, `mkdir`, and `rm` to report the operating system’s actual error message ([#21917](https://github.com/can1357/oh-my-pi/pull/21917) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed built-in `grep`, `sed`, and `nl` to reject backreferences to capture groups in a different branch of a regular expression, matching GNU behavior ([#21905](https://github.com/can1357/oh-my-pi/pull/21905) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed background scrolling in iPhone Mirroring so it works after a takeover tap and honors requested distances up to 6,000 pixels instead of stopping after one wheel event ([#21928](https://github.com/can1357/oh-my-pi/pull/21928) by [@will-bogusz](https://github.com/will-bogusz), [#21923](https://github.com/can1357/oh-my-pi/pull/21923) by [@will-bogusz](https://github.com/will-bogusz)).
+- Fixed a crash that could affect Cinnamon or GTK 3 apps on the first X11 background click or keypress of a session ([#21941](https://github.com/can1357/oh-my-pi/pull/21941) by [@will-bogusz](https://github.com/will-bogusz)).
+- Fixed `Process.children`, `Process.killTree`, and `Process.terminate` missing child processes on gVisor (GKE Sandbox) when a thread exited during lookup or the main thread had already exited ([#21346](https://github.com/can1357/oh-my-pi/pull/21346) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed sloppy-mode edit matching so rules see only the edit text when `*** Find` headers are used.
+- Fixed `highlightCode` freezing the JavaScript thread on deeply nested JavaScript ([#21133](https://github.com/can1357/oh-my-pi/issues/21133)).
+- Fixed the embedded shell occasionally dropping the end of a command’s output on busy systems ([#21230](https://github.com/can1357/oh-my-pi/pull/21230) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed process substitution and large here-documents failing with “File exists” after an earlier shell process left temporary files behind ([#21225](https://github.com/can1357/oh-my-pi/pull/21225) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed an embedded shell issue that could drop output written to a named pipe and hang the next reader ([#21224](https://github.com/can1357/oh-my-pi/pull/21224) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed `omp worktree clear` removing registrations for worktrees that were locked or still pointed to an existing checkout through a relative path ([#21191](https://github.com/can1357/oh-my-pi/pull/21191) by [@sjawhar](https://github.com/sjawhar)).
+- Shell reads now fail with a clear error if input exceeds 256 MiB, rather than consuming memory indefinitely on an endless stream ([#21136](https://github.com/can1357/oh-my-pi/pull/21136) by [@itskaism](https://github.com/itskaism)).
+- Fixed shell commands such as `cp -R` failing on paths with doubled slashes inside a Git worktree ([#21255](https://github.com/can1357/oh-my-pi/issues/21255)).
+- Fixed built-in `lsof` on OverlayFS, including Docker filesystems, to list only processes holding the specified file open or, for a mount root, open files beneath that mount ([#21325](https://github.com/can1357/oh-my-pi/pull/21325) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed built-in `rsync` error reporting to match rsync 3.5.1 when `--keep-dirlinks` encounters a destination directory symlink with mismatched permissions or when a local receiver is stopped with `SIGUSR1` before transfer begins ([#21304](https://github.com/can1357/oh-my-pi/pull/21304) by [@sjawhar](https://github.com/sjawhar), [#21303](https://github.com/can1357/oh-my-pi/pull/21303) by [@sjawhar](https://github.com/sjawhar)).
+
+## [19.4.7] - 2026-12-06
+
+### Fixed
+
+- Fixed a closed or applied `EditSession` keeping its URL resolver callback alive, which held every session that had used the edit tool in memory until exit ([#22012](https://github.com/can1357/oh-my-pi/pull/22012) by [@H4vC](https://github.com/H4vC))
+
+## [19.4.6] - 2026-12-06
+
+### Added
+
+- Added `startConsoleInputReader`: reads the Windows stdin console's input in batches on a native thread, with its resizes
+- Added `OpenedApplication.inFrontOf` on macOS: the application that was in front when an open without `activate` or `reveal` started, when the opened application is in front instead once the open returns ([#21929](https://github.com/can1357/oh-my-pi/pull/21929) by [@will-bogusz](https://github.com/will-bogusz))
+
+### Fixed
+
+- Fixed macOS `computer.focusedWindow()` and the `focused` flag of `windows()` following the app that was in front earlier in the omp session instead of the one in front now: after you switched apps they returned that app's window, or `null` when it had no listed window. They now follow the app in front, as do `display("active")` and the `foreground` takeover mode ([#21919](https://github.com/can1357/oh-my-pi/pull/21919) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Windows takeover refusals reporting `Timeout` when you released a held mouse button or modifier just after the admission deadline; they now report `UserIntervened`, with nothing sent, even if the final poll sees it released ([#21896](https://github.com/can1357/oh-my-pi/pull/21896) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Windows WPF background scrolls partially applying oversized requests: either axis exceeding 273 steps after applying wheel settings now refuses before sending input, leaving the whole request to the real-wheel fallback ([#21893](https://github.com/can1357/oh-my-pi/pull/21893) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed shell `read -t` timing out partway through a regular file, where bash ignores the timeout and reads the whole line ([#21864](https://github.com/can1357/oh-my-pi/pull/21864) by [@itskaism](https://github.com/itskaism))
+- Fixed the macOS shell `open -R` exiting 0 without revealing the file in Finder ([#21871](https://github.com/can1357/oh-my-pi/issues/21871))
+
+## [19.4.5] - 2026-12-05
+
+### Breaking Changes
+
+- `DesktopCapabilities.displayCount` is now `displayCount?: number`, absent while the backend cannot tell how many displays it can use; it was always a number ([#19618](https://github.com/can1357/oh-my-pi/pull/19618) by [@will-bogusz](https://github.com/will-bogusz))
+
+### Fixed
+
+- Fixed macOS background drags reporting success when their slider or scroll bar did not move; a Chrome or Electron slider the drag left short is finished with a press at the release, and one that still cannot be confirmed throws `InputFailed` ([#19195](https://github.com/can1357/oh-my-pi/pull/19195) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed stale native addon caches never being reclaimed on Linux hosts running a systemd user session, such as most desktops and WSL
+- Fixed Wayland `capabilities()` reporting zero displays before the first capture; the count is now absent until known ([#19618](https://github.com/can1357/oh-my-pi/pull/19618) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Windows `computer` takeovers starting while you type, so your keys went into the target: a takeover now waits until the session has had no input for 5 s (pointer moves included) and you hold no mouse button or modifier, and returns `UserIntervened` with nothing sent if that does not come before the call's deadline; once started, a takeover still runs to the end if you type ([#20019](https://github.com/can1357/oh-my-pi/pull/20019) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Wayland window screenshots on Hyprland and wlroots cropping the wrong pixels after a monitor was moved or rescaled while the screen share stayed open, and a coordinate check there swapping in a new share that could time out the next still-screen screenshot
+- Fixed Wayland screenshots of a still screen failing after 5 s with `PipeWire frame timed out` on Hyprland and the wlroots compositors sway, river, labwc and wayfire: on those compositors the screen share now stays open between screenshots and closes after 120 s without a screenshot or coordinate input. Other compositors, GNOME and KDE included, still open and close a share for each screenshot ([#19615](https://github.com/can1357/oh-my-pi/pull/19615) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Windows `setValue` to set a WPF slider to a number in its range (at most 15 significant digits) or a combo box/list to the exact name of an exposed item, then read it back. The app must already be in front; these writes are refused behind other windows ([#20178](https://github.com/can1357/oh-my-pi/pull/20178) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Windows WPF `scroll` silently dropping posted wheel input: a WPF window in front with no Chromium/WebView2 child window scrolls the UI Automation scroll container under the point; other WPF scrolls throw `BackgroundUnavailable` with nothing sent, which the default background fallback reruns in takeover; a sent step whose movement cannot be read back throws `AxUnconfirmed`, and one that left the content in place throws `InputFailed` ([#19870](https://github.com/can1357/oh-my-pi/pull/19870) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed non-finite desktop scroll deltas reaching platform input; WPF UI Automation scrolls now refuse requests outside the posted wheel's signed 16-bit range before sending any input ([#19870](https://github.com/can1357/oh-my-pi/pull/19870) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed Windows `computer` `press()` on a WPF button or check box behind other windows being refused: it now requests the control's default action without bringing the window forward; a check box changes state without running its `Click` handler ([#20179](https://github.com/can1357/oh-my-pi/pull/20179) by [@will-bogusz](https://github.com/will-bogusz))
+
+## [19.4.4] - 2026-12-04
+
+### Fixed
+
+- Fixed a background `type` into a macOS Screen Sharing window quoting the characters that need Shift or Option, part of a typed password included; the refusal no longer describes the text ([#21671](https://github.com/can1357/oh-my-pi/pull/21671) by [@will-bogusz](https://github.com/will-bogusz))
+- Fixed `apps.open` by name missing apps whose display name carries an invisible direction mark, such as WhatsApp on macOS ([#21655](https://github.com/can1357/oh-my-pi/pull/21655) by [@will-bogusz](https://github.com/will-bogusz))
+- Upgrading omp no longer removes extracted native addons still in use by older sessions. Idle caches are reclaimed on a later startup ([#21596](https://github.com/can1357/oh-my-pi/issues/21596)).
+
+## [19.4.3] - 2026-12-04
+
+### Breaking Changes
+
+- Removed `TtyWriter`; nothing used it since the TUI writes terminal output through its own sink
+
+### Added
+
+- Added `ShellRunResult.outputIncomplete`, set when the output callback stopped receiving output before the command's output ended ([#18250](https://github.com/can1357/oh-my-pi/issues/18250))
+
+### Fixed
+
+- Fixed glob patterns treating a comma-less `{name}` as a brace group instead of literal braces ([#12179](https://github.com/can1357/oh-my-pi/issues/12179))
+- Fixed Windows desktop input refusals for targets with an unreadable integrity token to name the failing call and OS error and suggest an accessibility action ([#21393](https://github.com/can1357/oh-my-pi/issues/21393))
+
+## [19.4.2] - 2026-12-03
+
+### Breaking Changes
+
+- `TouchOwner` now receives file reports directly from `TouchSession`. `reportTouch()` and the JSON touch socket protocol have been removed.
+- `TouchSession` and `ShellFilesystem.onFileChange` now use the destination Git worktree’s ignore rules rather than the launch directory’s and skip writes outside Git worktrees. `resolveTouchScope()` and `TouchScope` have been removed; hosts can supply `FileChangePrivacy` to protect relocated state and session files.
+- `resolveSnapcompactFont()` now returns a promise. Font lookup no longer blocks the caller, and the first lookup reads less font data ([#21366](https://github.com/can1357/oh-my-pi/issues/21366)).
+
+### Added
+
+- Windows native addons for x64 and ARM64, including the addon embedded in standalone `omp.exe`, now carry timestamped Authenticode signatures from Stencil Labs, Inc.
+- `PI_DISABLE_TIMEOUT_BUILTIN` makes the shell's `timeout` run the system binary instead of the built-in, like `PI_DISABLE_NOHUP_BUILTIN` does for `nohup` ([#21503](https://github.com/can1357/oh-my-pi/pull/21503) by [@koeria](https://github.com/koeria))
+- Hosts can pass a `ShellDeadline` as the `deadline` option to `Shell.run` and pause or resume it without counting paused time against the run.
+- `ShellFilesystem.onFileChange` now reports file changes made by programs launched from the shell: the entire process tree on Linux when seccomp tracking is available, and Python, Node.js, and Bun processes on other platforms via `PI_TOUCH_SOCK`. Hosts can use `TouchSession` to receive reports and `hasSeccompTracking()` to check availability.
+
+### Changed
+
+- Unlabeled edges in Mermaid flowcharts and state diagrams now take a straighter route when one is available at the same length ([#21131](https://github.com/can1357/oh-my-pi/pull/21131) by [@loishi](https://github.com/loishi)).
+
+### Fixed
+
+- Fixed SIXEL table charts and other images with a transparent top edge appearing blank in Zellij ([#21524](https://github.com/can1357/oh-my-pi/issues/21524)).
+- The commit helper now honors `GIT_CONFIG_GLOBAL` for commit identity and hook configuration and runs hooks with the same `GIT_EXEC_PATH` and Git executable search order as `git commit`. This prevents affected formatter hooks from staging unselected files during selective commits ([#19819](https://github.com/can1357/oh-my-pi/issues/19819), [#20214](https://github.com/can1357/oh-my-pi/pull/20214) by [@JamieJ5926](https://github.com/JamieJ5926), [#21464](https://github.com/can1357/oh-my-pi/issues/21464)).
+- Fixed crashes and corrupted superscripts or subscripts after emphasized punctuation in `renderHtml` and `Reader` ([#21265](https://github.com/can1357/oh-my-pi/pull/21265) by [@eggpeat](https://github.com/eggpeat)).
+- The built-in `sed` now treats escaped dollar signs and carets in regular expressions as literal characters rather than anchors ([#21351](https://github.com/can1357/oh-my-pi/issues/21351)).
+- For background jobs launched as `env VAR=… program &`, `$!` now returns the program’s OS process ID so it can be passed to tools such as `o2ctl services add`. Other `env` forms and `xargs` or `find -exec` jobs still return virtual process IDs ([#21161](https://github.com/can1357/oh-my-pi/issues/21161), [#21235](https://github.com/can1357/oh-my-pi/pull/21235) by [@koeria](https://github.com/koeria)).
+- On Windows, `press()` no longer incorrectly returns `BackgroundUnavailable` for items in open WPF context menus or submenus when the app is already in the foreground ([#20177](https://github.com/can1357/oh-my-pi/pull/20177) by [@will-bogusz](https://github.com/will-bogusz)).
+- `FileLock.release()` frees the lock at once on Unix, also while a child process forked meanwhile has not started its program yet, instead of leaving it held until then ([#21514](https://github.com/can1357/oh-my-pi/pull/21514) by [@sjawhar](https://github.com/sjawhar))
+
+## [19.4.1] - 2026-12-01
+
+### Breaking Changes
+
+- x64 platforms now ship one native addon built for x86-64-v2 CPUs, named `pi_natives.<platform>-x64.node` to match the arm64 addons. The separate AVX2 build and the `PI_NATIVE_VARIANT` environment variable have been removed. This halves the linux-x64 package size.
+
+### Added
+
+- Added `ShellFilesystem.onAccess`, which reports how a shell run escalates its access: `read` (files read or directories listed), `write` (entries created, changed or removed) and `execute` (a program launched). Each kind is reported at most once.
+- Added `HighlightStream.preview()`, which highlights an unfinished line without advancing the stream ([#21202](https://github.com/can1357/oh-my-pi/pull/21202) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+
+### Changed
+
+- `highlightCode` now supports about 220 grammars, covering bat's full set plus Stencil's. New languages include Vue, Svelte, Less, Git Attributes, Blade, Gleam, CUDA, HLSL, Metal, WGSL, PTX, LLVM IR, and x86 and ARM64 assembly.
+- Shell reads now keep at most 256 MiB. Reads of input that never ends, such as `x=$(</dev/zero)`, `. /dev/stdin`, `mapfile` and bash `read`, now fail with `input exceeds 256 MiB, the most a read keeps` instead of filling memory until the command is cancelled ([#21136](https://github.com/can1357/oh-my-pi/pull/21136) by [@itskaism](https://github.com/itskaism)).
+
+### Fixed
+
+- Fixed sloppy-mode edit matcher digests starting with an internal marker when an edit uses `*** Find` headers. Rules that match an edit's content now see only the edit text.
+- Fixed `highlightCode` hanging and freezing the JavaScript thread on deeply nested JavaScript ([#21133](https://github.com/can1357/oh-my-pi/issues/21133)).
+- Fixed the embedded shell sometimes dropping the last output of a command on a busy system ([#21230](https://github.com/can1357/oh-my-pi/pull/21230) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed the embedded shell's process substitution and large here-documents failing with "File exists" when an earlier process with the same PID left its temporary file behind ([#21225](https://github.com/can1357/oh-my-pi/pull/21225) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed the embedded shell keeping a closed FIFO, pipe or socket open while waiting on it. This could lose a FIFO writer's output and hang the next reader ([#21224](https://github.com/can1357/oh-my-pi/pull/21224) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed `omp worktree clear` deleting Git worktree registrations that could still be in use, such as locked worktrees or ones whose relative `gitdir` points to an existing checkout ([#21191](https://github.com/can1357/oh-my-pi/pull/21191) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed shell commands such as `cp -R` failing with an internal error when a path inside a git work tree contains a doubled `/` (e.g. `${TMPDIR}/x` on macOS) ([#21255](https://github.com/can1357/oh-my-pi/issues/21255)).
+
+## [19.4.0] - 2026-11-30
+
+### Added
+
+- Added `MessageCounter`, which counts an agent message's tokens directly from its JavaScript object, counting tool-call arguments as their `JSON.stringify` text.
+- `countTokens` and `MessageCounter` can count tokens offline for more models: Gemma 3 and Gemma 4 E4B, Qwen 2–3.0 / Xiaomi MiMo (`Encoding.Qwen2`), MiniMax Text-01 through M3.x (`Encoding.MiniMax`), and Llama 4 / Meta Muse (`Encoding.Llama4`). `Encoding.Gemini4` gives approximate, count-only results for Gemini 4 Argon, Hydrogen, Carbon and Neon.
+- Added `EditStore.close()`, which clears the store and ignores any writes made after it ([#20981](https://github.com/can1357/oh-my-pi/pull/20981) by [@sjawhar](https://github.com/sjawhar)).
+- Commit creation now accepts a `hookSession` option, which passes the three OMP session variables to Git hooks without allowing arbitrary environment overrides ([#20364](https://github.com/can1357/oh-my-pi/issues/20364), [#20367](https://github.com/can1357/oh-my-pi/pull/20367) by [@Eridanus117](https://github.com/Eridanus117)).
+- `ShellRunResult` now has an `exited` field that reports whether `exit` or `set -e` ended the command ([#18879](https://github.com/can1357/oh-my-pi/issues/18879), [#21002](https://github.com/can1357/oh-my-pi/pull/21002) by [@Bensonluo](https://github.com/Bensonluo)).
+
+### Changed
+
+- Mermaid flowcharts and state diagrams with repeated edges render several times faster. Other flowcharts and state diagrams get smaller gains or no measurable change ([#21097](https://github.com/can1357/oh-my-pi/pull/21097) by [@loishi](https://github.com/loishi)).
+
+### Fixed
+
+- Fixed Mermaid flowchart and state diagram edge and label placement. Repeated edges between two nodes no longer move their stems onto a box corner. Long labels entering a box from the left no longer cover the box border or arrowhead. Labels now move to the nearest clear spot along their edge when their default position would overlap other content ([#21092](https://github.com/can1357/oh-my-pi/pull/21092) by [@loishi](https://github.com/loishi), [#20924](https://github.com/can1357/oh-my-pi/pull/20924) by [@loishi](https://github.com/loishi)).
+- Fixed standalone binaries failing to load `pi_natives` when another build of the same version starts at the same time and deletes its extracted addon ([#20438](https://github.com/can1357/oh-my-pi/issues/20438)).
+- SQLite lock protection now works under PRoot instead of warning that it is unavailable ([#18421](https://github.com/can1357/oh-my-pi/issues/18421)).
+- Word diffs in one-line edit previews now highlight whole words in Cyrillic, Greek, Arabic, Devanagari and other space-separated scripts, instead of single letters ([#21036](https://github.com/can1357/oh-my-pi/issues/21036)).
+- On Linux, `PowerAssertion.start()` and desktop application listing and launching no longer leave one idle thread per CPU behind the first time they are used ([#20385](https://github.com/can1357/oh-my-pi/pull/20385) by [@iliaal](https://github.com/iliaal)).
+- On Android/Termux, cleaning up leftover processes no longer fails after every turn ([#20984](https://github.com/can1357/oh-my-pi/issues/20984), [#20991](https://github.com/can1357/oh-my-pi/pull/20991) by [@koeria](https://github.com/koeria)).
+- On Linux, a PTY command waiting at a prompt is now detected when the shell polls the terminal before reading, as bash's timed `read` and BusyBox `sh` do ([#20219](https://github.com/can1357/oh-my-pi/issues/20219)).
+- The built-in `grep` now matches GNU grep more closely. Context separators appear between match groups across inputs, even with zero lines of context. With `-z`, counts, filenames and separators end with a NUL byte. In `-P` mode, `\d` matches only ASCII digits. In UTF-8 locales, POSIX classes recognize Unicode letters. If any locale named in the environment cannot be loaded, `grep` stays in the C locale. Locale-aware built-ins no longer crash on very long locale values that contain `;` ([#20986](https://github.com/can1357/oh-my-pi/pull/20986) by [@sjawhar](https://github.com/sjawhar), [#20574](https://github.com/can1357/oh-my-pi/pull/20574) by [@sjawhar](https://github.com/sjawhar), [#20927](https://github.com/can1357/oh-my-pi/pull/20927) by [@sjawhar](https://github.com/sjawhar), [#20900](https://github.com/can1357/oh-my-pi/pull/20900) by [@sjawhar](https://github.com/sjawhar), [#21027](https://github.com/can1357/oh-my-pi/pull/21027) by [@sjawhar](https://github.com/sjawhar)).
+- The built-in `rg --null-data` now uses NUL terminators consistently and finds matches anchored at the end of a record. `--replace` and `--vimgrep` no longer report a spurious empty match after each line ([#20574](https://github.com/can1357/oh-my-pi/pull/20574) by [@sjawhar](https://github.com/sjawhar)).
+- The built-in `sed` now matches GNU sed when several `w` commands write to the same file. It still writes to every `w` destination if a close fails or processing stops on an error ([#20957](https://github.com/can1357/oh-my-pi/pull/20957) by [@sjawhar](https://github.com/sjawhar)).
+- The built-in `env`, `xargs` and `find -exec` now resolve commands the way Linux does. Directories are reported as non-executable rather than missing, and an empty command name as not found. They refuse scripts whose `#!` interpreter is missing or not executable, and refuse a shell builtin name that `PATH` has only as a directory or non-executable file. A `PATH` entry they cannot search counts as permission denied. A relative `#!` interpreter is looked up from the working directory ([#20930](https://github.com/can1357/oh-my-pi/pull/20930) by [@sjawhar](https://github.com/sjawhar), [#21025](https://github.com/can1357/oh-my-pi/pull/21025) by [@sjawhar](https://github.com/sjawhar)).
+- Shell `read -t` now honors its timeout even when input never blocks, and cancelling the command stops the read ([#20795](https://github.com/can1357/oh-my-pi/pull/20795) by [@itskaism](https://github.com/itskaism)).
+- On macOS, completions, spelling suggestions and autocorrection now respect the language of multilingual input. Autocorrection no longer changes words the spell checker accepts ([#12475](https://github.com/can1357/oh-my-pi/pull/12475) by [@aleister1102](https://github.com/aleister1102)).
+
+## [19.3.0] - 2026-11-28
+
+### Breaking Changes
+
+- The embedded `cp`, `mv`, and `rm` no longer accept `-g` or `--progress`.
+- Snapcompact now uses one installed font per transcript and no longer bundles the bitmap or Silver fonts.
+- Removed `htmlToMarkdown`, `htmlToText`, and `LynxSession`. Use `renderHtml` for offline HTML conversion or `Reader` for URLs. Interactive terminal browsing is no longer available.
+- Outside `--posix`, the built-in `sed` now follows GNU sed replacement rules: `\u` and `\U` change case instead of introducing Unicode escapes. For example, `s/a/\u0041x/` now produces `0041x` rather than `Ax`. Other replacement escapes also follow GNU sed behavior ([#20932](https://github.com/can1357/oh-my-pi/pull/20932) by [@sjawhar](https://github.com/sjawhar)).
+
+### Added
+
+- Added `renderHtml` for offline HTML conversion to Markdown or plain text, and `Reader` for step-by-step URL reading using HTTP and browser access supplied by the host. Both select the main content by default, offer `mode: "full"` to retain all visible content, and let callers control how hidden content is handled. Reader mode preserves useful content such as tables, code indentation, and sign-in instructions while filtering unrelated page elements.
+- Added `analyzeBashApproval(command, dialect?)` to synchronously analyze Bash 5.3 or Zsh 5.9 syntax for command approval.
+- Added `spawnBreakaway(options)` to launch a detached Windows process outside the caller’s job objects when those jobs permit breakaway ([#20722](https://github.com/can1357/oh-my-pi/issues/20722)).
+- Native crash reports now include module base addresses and module-relative frame offsets (`raw_frames`) so stack traces can be resolved even for builds that ship without symbols ([#20948](https://github.com/can1357/oh-my-pi/pull/20948) by [@pedropaulovc](https://github.com/pedropaulovc)).
+
+### Changed
+
+- Standalone releases no longer extract a native addon into the user’s cache.
+- The embedded `ls` now uses spaces between columns regardless of `--tabsize`. When `LS_COLORS` is unset, it colors entries by file type rather than filename extension.
+- Cherry-picks, stash applies, and three-way patch applies now report conflicts when both sides edit adjacent lines, matching `git merge-file`.
+- Snapcompact produces smaller PNG frames without sacrificing smooth text rendering.
+
+### Fixed
+
+- `Process.terminate()` now reliably stops descendants that start their own sessions, and `Shell.abort()` now cancels runs queued behind another command on the same shell ([#17105](https://github.com/can1357/oh-my-pi/issues/17105)).
+- The Linux GNU native addon no longer requires `libm.so.6` to provide Perl’s `POSIX` `acosh` and `asinh` builtins.
+- Fixed Wayland capture crashes on unreadable portal frames while retaining support for readable shared-memory frames on older PipeWire versions ([#19647](https://github.com/can1357/oh-my-pi/issues/19647)).
+- Fixed the built-in `rsync --timeout` ending healthy transfers prematurely while waiting for a quiet peer on a busy system ([#20763](https://github.com/can1357/oh-my-pi/pull/20763) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed Mermaid flowchart edges entering top-rank nodes so they route around other nodes and display arrowheads ([#20781](https://github.com/can1357/oh-my-pi/pull/20781) by [@loishi](https://github.com/loishi)).
+- The built-in `grep` now matches GNU grep when `-s` suppresses directory errors and when `-m 0` skips matching, including with `-L` ([#20901](https://github.com/can1357/oh-my-pi/pull/20901) by [@sjawhar](https://github.com/sjawhar), [#20960](https://github.com/can1357/oh-my-pi/pull/20960) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed native memory growth when repeatedly running shell commands, searches, or other native operations with new `AbortSignal` objects ([#20895](https://github.com/can1357/oh-my-pi/pull/20895) by [@sjawhar](https://github.com/sjawhar)).
+- The built-in `sed` now matches GNU sed more closely when listing escaped bytes and newlines with `l`, disabling wrapping with `l 0`, continuing after `n`, editing files separately with `-i`, and applying `c` to negated or stepped addresses ([#20894](https://github.com/can1357/oh-my-pi/pull/20894) by [@sjawhar](https://github.com/sjawhar), [#20929](https://github.com/can1357/oh-my-pi/pull/20929) by [@sjawhar](https://github.com/sjawhar)).
+- Improved GNU sed compatibility for labels, script whitespace, missing final newlines, and output from `e` and `s///e`. Separate `R` commands now share a read position only when their filenames are spelled identically ([#20933](https://github.com/can1357/oh-my-pi/pull/20933) by [@sjawhar](https://github.com/sjawhar), [#20936](https://github.com/can1357/oh-my-pi/pull/20936) by [@sjawhar](https://github.com/sjawhar), [#20940](https://github.com/can1357/oh-my-pi/pull/20940) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed the built-in `sed` crashing on very large or deeply nested scripts.
+- The built-in `grep` now searches non-UTF-8 input byte by byte in the C locale. Locale-aware builtins recognize codeset-only locale names such as `LC_CTYPE=UTF-8` where supported, and case-insensitive `grep` and `sed` better match GNU behavior for bracket ranges and dotless `ı` ([#20935](https://github.com/can1357/oh-my-pi/pull/20935) by [@sjawhar](https://github.com/sjawhar), [#20959](https://github.com/can1357/oh-my-pi/pull/20959) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed a crash on macOS 14 when the `computer` tool brought a background app to the foreground ([#20951](https://github.com/can1357/oh-my-pi/issues/20951)).
+- Fixed the Bash tool crashing on Windows when low system memory prevented a large executable from starting ([#20947](https://github.com/can1357/oh-my-pi/pull/20947) by [@pedropaulovc](https://github.com/pedropaulovc)).
+- The built-in `bash` and `sh` now keep an inherited `$PWD` only if it points to their actual working directory ([#20931](https://github.com/can1357/oh-my-pi/pull/20931) by [@sjawhar](https://github.com/sjawhar)).
+
+## [19.2.1] - 2026-11-25
+
+### Added
+
+- Added `Shell.heldProcesses()` to inspect all live external processes held by a shell session, including background and `nohup` jobs, with their `nohup` status.
+- Added process utilities for finding processes by inherited environment variables, inspecting process details and output files, and terminating process families while preserving `nohup` processes when requested.
+- Added an in-process Perl 5.34 shell builtin with core language and regex support, common command-line options and modules, and shell-integrated file and command I/O, including support for `scheme://` paths and other shell builtins.
+
+### Fixed
+
+- Fixed timed-out, cancelled, or terminated shell and PTY commands leaving descendant processes running, including descendants in separate process groups or sessions.
+- Fixed cancelled filesystem searches continuing in the background and consuming CPU or blocking subsequent filesystem operations when multiple searches ran concurrently.
+
+## [19.2.0] - 2026-11-25
+
+### Breaking Changes
+
+- Removed the `watch` and `HEAD_WATCH_INTERVAL_MS` exports from `@oh-my-pi/pi-natives/vcs`; reread repository state when needed instead.
+
+### Added
+
+- Added `@oh-my-pi/pi-natives/file-poll` with `pollFile(file, onChange, intervalMs)` for detecting file metadata changes, including atomic saves and symlink retargets.
+- Added `truncateToTokens(input, maxTokens)` for safely truncating text to a token budget without splitting UTF-16 surrogate pairs.
+- Added `repairHeredocContinuations(script)` to repair supported shell here-document continuations.
+- Added `commitReconciled()` for publishing private-index commits safely when the shared index is locked.
+- Added transcript analysis APIs—`transcriptCalls()`, `transcriptGrep()`, `transcriptStats()`, and `transcriptMessages()`—for inspecting tool calls, reasoning, message content, matches, and call statistics across session transcripts.
+
+### Changed
+
+- OAuth callback handling now polls for callbacks at regular intervals instead of relying on directory watching.
+- Improved `tail -f` reliability for moved files, symlinks, network drives, and file-watcher failures by combining event-driven updates with polling fallback.
+- Persistent shell sessions no longer carry `set -e` into subsequent commands; other shell options continue to persist.
+- `ShellRunResult` now reports whether a command changed the working directory (`movedCwd`) or left errexit enabled (`errexit`).
+
+### Fixed
+
+- Fixed PTY sessions and child-process cleanup consuming native blocking-pool threads, which could prevent new terminals and other blocking operations from starting after enough terminals were open.
+- Fixed the Linux shell `open` command creating an excessive D-Bus thread pool on first use.
+- Fixed Windows Chromium and Electron captures and accessibility trees incorrectly reporting fully covered windows as current when covered by popup, tool, or click-through windows.
+- Fixed standalone binaries failing to start when the natives directory was read-only or owned by another user despite already containing the extracted addon.
+
+## [19.1.1] - 2026-11-23
+
+### Fixed
+
+- Fixed `grep()`, `glob()`, `fuzzyFind()`, `astGrep()`, `astEdit()`, and recursive shell search commands occasionally hanging on machines with many CPUs.
+- Fixed cancellation and timeout races in native search, file-matching, fuzzy-search, AST, and editing operations that could cause crashes or use-after-free errors.
+- Fixed `grep()` with a match limit reporting incomplete results instead of rejecting when its directory walk failed.
+- Fixed `@oh-my-pi/pi-natives` failing to load when installed from Bun's cache or when standalone binaries had extracted native addons from another build.
+- Fixed Linux Wayland accessibility and automation support for GTK dialogs, control values, and selected rows, list items, and tabs.
+- Fixed Linux PTY output occasionally including an extra blank line after a command exits.
+- Fixed keypad navigation keys being dropped when NumLock is off under the kitty keyboard protocol.
+- Fixed Wayland screenshots incorrectly timing out while waiting for the screen-share picker.
+- Improved Windows accessibility action reliability by reporting uncertain dispatches accurately and preventing actions from being sent after their reply wait has expired.
+- Fixed Windows automation of classic Win32 and WinForms buttons and checkboxes incorrectly activating the application or reporting success without performing the click.
+- Fixed macOS computer-control takeover restoration so the previously active window is restored correctly after automation ends, with failures reported when restoration cannot be confirmed.
+- Fixed macOS background keyboard and scroll events, including events sent through iPhone Mirroring, being lost or unexpectedly activating another window.
+- Fixed X11 typing of non-Latin and other characters outside the active keyboard layout.
+- Binary patches now refuse to apply when the target file does not match the version the patch was created from, preventing accidental replacement of changed files.
+- On Windows, aborting or timing out an in-process utility blocked on an open empty stdin pipe now terminates it without waiting for the pipe writer.
+
+### Removed
+
+- Removed the startup warning shown when a source checkout loads a native addon from another release; incompatible addons still produce an actionable error when a required symbol is unavailable.
+
+## [19.1.0] - 2026-11-21
+
+### Added
+
+- Added host-provided session commands to `Shell.run` (`commands`) and `shellReservedCommandNames()`
+
+### Fixed
+
+- Fixed grouped `sed` scripts such as `1{h;d};2{G}` being rejected when no semicolon precedes a closing brace.
+- Fixed the native addon failing to load when `HOME`, `PI_NATIVES_DIR`, or the installation path contains `?`.
+- `commitCreate()` now reports a `HeadMoved` error when `HEAD` changes after the expected-HEAD check, including changes made by a `commit-msg` hook.
+- Fixed macOS window reads for minimized windows so the requested window remains inspectable without being restored or replaced by a sibling window; unavailable menus and commands now report `WindowUnavailable`.
+- Fixed Windows captures and accessibility trees incorrectly reporting fully covered Chromium and Electron windows as current; they now report `covered` when those applications stop drawing while covered.
+- Fixed Windows `computer` `setValue` bringing classic Win32 and WinForms text-box windows to the foreground and directing subsequent keyboard input into them.
+
+## [19.0.1] - 2026-11-19
+
+### Fixed
+
+- Fixed omp freezing for seconds to minutes on WSL2 while saving sessions: Linux `FileLock` now locks a sidecar file instead of binding a socket, which takes about 10 ms per call there. Older omp versions still running do not see these locks, so restart them after updating ([#19704](https://github.com/can1357/oh-my-pi/pull/19704) by [@turgaybulut](https://github.com/turgaybulut))
+
 ## [19.0.0] - 2026-11-18
 
 ### Added
@@ -2181,292 +2530,4 @@
 
 - Updated addon filename resolution to include default filename fallback in both modern and baseline variant paths
 
-## [12.8.2] - 2026-02-17
-
-### Breaking Changes
-
-- Removed `getSystemInfo()` and `SystemInfo` from package exports, breaking consumers that imported system info APIs from this package
-
-## [12.8.0] - 2026-02-16
-
-### Added
-
-- Added support for x64 CPU variant selection with `TARGET_VARIANT` environment variable (modern/baseline) during build to optimize for specific ISA levels
-- Added automatic AVX2 detection on Linux, macOS, and Windows to select optimal native addon variant at runtime
-- Added `PI_NATIVE_VARIANT` environment variable to override CPU variant selection at runtime
-- Added support for multiple native addon variants per platform (modern with AVX2, baseline without AVX2) for improved performance portability
-
-### Changed
-
-- Changed native addon filename scheme to include CPU variant suffix for x64 builds (e.g., `pi_natives.linux-x64-modern.node`)
-- Changed embedded addon structure to support multiple variant files per platform instead of single file
-- Changed native addon loader to automatically select appropriate variant based on CPU capabilities or explicit override
-- Changed build output to include variant information in console messages
-
-### Removed
-
-- Removed fallback untagged `pi_natives.node` binary creation for native builds; platform-tagged variants are now required
-
-### Fixed
-
-- Fixed regex patterns containing literal braces (e.g. `${platform}`) failing with "repetition quantifier expects a valid decimal" by escaping `{`/`}` that don't form valid repetition quantifiers
-
-## [12.5.0] - 2026-02-15
-
-### Added
-
-- Added `recursive` option to `GlobOptions` to control whether simple patterns match recursively (defaults to true)
-
-### Changed
-
-- Changed default glob pattern behavior to always use recursive matching for simple patterns instead of requiring explicit `**/` prefix
-- Updated `fileType` filter documentation to clarify that symlinks match file/dir filters based on their target type
-
-## [12.4.0] - 2026-02-14
-
-### Added
-
-- Exported `sanitizeText` function to strip ANSI codes, remove binary garbage, and normalize line endings in text output
-
-## [12.1.0] - 2026-02-13
-
-### Added
-
-- Added `cache` option to `glob()`, `grep()`, and `fuzzyFind()` to enable shared filesystem scan caching
-- Added `invalidateFsScanCache()` function to manually invalidate filesystem scan cache entries
-
-## [11.14.0] - 2026-02-12
-
-### Added
-
-- Added `PtySession` class for PTY-backed interactive command execution with streaming output
-- Added `PtyStartOptions` interface to configure pseudo-terminal sessions with command, working directory, environment variables, and terminal dimensions
-- Added `PtyRunResult` interface to report command exit code, cancellation, and timeout status
-- Added `write()` method to send raw input to PTY stdin
-- Added `resize()` method to dynamically adjust PTY column and row dimensions
-- Added `kill()` method to force-terminate active commands
-
-## [11.3.0] - 2026-02-06
-
-### Added
-
-- OSC 52 fallback for clipboard operations over SSH/mosh connections
-- Termux support with `termux-clipboard-set` integration
-- Headless environment guards to prevent clipboard errors when no display server is available
-- Async clipboard API with improved error handling and fallback strategies
-
-### Changed
-
-- OSC 52 clipboard emission now only occurs in real terminal environments (when stdout is a TTY), preventing unnecessary output in piped or headless contexts
-- Improved error handling for OSC 52 writes to gracefully handle EPIPE errors when stdout is closed or piped to processes that exit early
-- Clipboard functions now return promises for better async handling
-- Native clipboard operations are now best-effort with graceful degradation
-
-## [11.0.0] - 2026-02-05
-
-### Removed
-
-- Removed legacy type aliases `WasmMatch` and `WasmSearchResult`
-
-## [10.6.0] - 2026-02-04
-
-### Changed
-
-- Added separate grep context before/after options in bindings
-
-## [10.2.2] - 2026-02-02
-
-### Added
-
-- Exported `getWorkProfile` function and `WorkProfile` type for work profiling capabilities
-
-## [10.2.0] - 2026-02-02
-
-### Breaking Changes
-
-- Replaced `find()` with `glob()` - update imports and function calls
-- Changed file type filtering from string values to `FileType` enum
-- Removed `abortShellExecution()` function - use `Shell.abort()` method instead
-- Removed `RequestOptions` parameter from `htmlToMarkdown()` - pass options directly
-
-### Added
-
-- Added `glob()` function for file discovery with glob pattern matching and .gitignore support
-- Added `Cancellable` interface for timeout and abort signal support across async operations
-- Added `FileType` enum to filter glob results by file type (File, Dir, Symlink)
-- Added `signal` parameter to shell operations for cancellation via AbortSignal
-
-### Changed
-
-- Renamed `find()` to `glob()` for file discovery operations
-- Renamed `FindMatch` to `GlobMatch` and `FindOptions` to `GlobOptions`
-- Moved timeout and abort signal handling into unified `Cancellable` interface across grep, glob, and shell modules
-- Updated `Shell.abort()` to accept optional abort reason parameter
-- Simplified `htmlToMarkdown()` signature by removing `RequestOptions` parameter
-
-### Removed
-
-- Removed `RequestOptions` type and `wrapRequestOptions()` utility function
-- Removed `abortShellExecution()` function; use `Shell.abort()` instead
-- Removed `executionId` parameter from `ShellExecuteOptions`
-
-## [10.1.0] - 2026-02-01
-
-### Breaking Changes
-
-- Changed `executionId` parameter type from `string` to `number` in `abortShellExecution()` and `ShellExecuteOptions`
-- Removed `sessionKey` field from `ShellExecuteOptions`
-
-### Added
-
-- Added `getWorkProfile()` function to retrieve work scheduling profiling data from a circular buffer of recent activity
-- Added `WorkProfile` type with folded stack format, markdown summary, SVG flamegraph, and sample metrics for profiling results
-
-## [9.8.0] - 2026-02-01
-
-### Breaking Changes
-
-- Removed `resize()` function; use `PhotonImage.resize()` method instead
-- Removed `terminateImageWorker()` function
-- Changed `PhotonImage.new_from_byteslice()` to `PhotonImage.parse()`
-- Changed `PhotonImage.get_bytes()` to `encode(ImageFormat.PNG, 100)`
-- Changed `PhotonImage.get_bytes_jpeg(quality)` to `encode(ImageFormat.JPEG, quality)`
-- Removed `get_width()` and `get_height()` methods; use `width` and `height` properties instead
-- Removed manual resource management via `free()` and `Symbol.dispose`
-
-### Added
-
-- Added automatic extraction of embedded native addon to `~/.omp/natives/<version>` on first run for compiled binaries
-- Added `embed:native` build script to embed platform-specific native addon payloads into compiled binaries
-- Exported `Shell` class for creating persistent shell sessions with `run()` method and session options
-- Exported `ShellOptions`, `ShellRunOptions`, and `ShellRunResult` types for shell session management
-- Exported `find()` function for file discovery with glob patterns and .gitignore support
-- Exported `FindOptions`, `FindMatch`, and `FindResult` types for file search operations
-- Exported `ImageFormat` enum for specifying output formats (PNG, JPEG, WEBP, GIF) in image encoding
-- Added `ImageFormat` enum for specifying output format (PNG, JPEG, WEBP, GIF) in `encode()` method
-- Added `SamplingFilter` as exported enum instead of object
-- Added `Shell` class with persistent session options (`sessionEnv`, `snapshotPath`) and a `run()` command API
-- Exported `getSystemInfo()` function and `SystemInfo` type for retrieving system information including distro, kernel, CPU, and disk details
-- Exported `copyToClipboard()` and `readImageFromClipboard()` functions for clipboard operations
-- Exported `ClipboardImage` type for clipboard image data with MIME type information
-- Added `wrapTextWithAnsi()` function to wrap text to a visible width while preserving ANSI escape codes across line breaks
-- Added native clipboard helpers for copying text and reading images via arboard
-
-### Changed
-
-- Enhanced native addon loading to prioritize extracted embedded addon for compiled binaries before falling back to system paths
-- Improved error messages to provide platform-specific guidance for addon loading failures, including manual download instructions for compiled binaries
-- Reorganized native bindings into modular type files with declaration merging via `NativeBindings` interface
-- Moved type definitions from implementation files to dedicated `types.ts` modules for better separation of concerns
-- Enhanced `SystemInfo` type with additional fields: `os`, `arch`, `hostname`, `shell`, `terminal`, `de`, `wm`, and `gpu`
-- Refactored module exports to use direct destructuring from native bindings instead of wrapper functions
-- Changed `PhotonImage` API to use instance methods (`resize()`, `encode()`) instead of standalone functions
-- Changed `PhotonImage` to use property accessors for `width` and `height` instead of getter methods
-- Embedded native addon payload for compiled binaries and extract to `~/.omp/natives/<version>` on first run
-
-## [9.7.0] - 2026-02-01
-
-### Added
-
-- Exported `killTree` function to kill a process and all its descendants using platform-native APIs
-- Exported `listDescendants` function to list all descendant PIDs of a process
-- Added `dev:native` npm script to build debug native binaries with `--dev` flag
-- Added `OMP_DEV` environment variable support for loading and debugging development native builds
-- Exported keyboard parsing and matching functions: `parseKey`, `parseKittySequence`, `matchesLegacySequence`, and `matchesKey` for terminal input handling
-- Exported `KeyEventType` enum and `ParsedKittyResult` type for Kitty keyboard protocol support
-- Added `parseKey` function to parse terminal input and return normalized key identifiers (e.g., "ctrl+c", "shift+tab")
-- Added `parseKittySequence` function to parse Kitty keyboard protocol sequences with codepoint, modifier, and event type information
-- Added `matchesLegacySequence` function to match legacy escape sequences for specific keys
-- Added `matchesKey` function to match input against key identifiers with support for modifiers and Kitty protocol
-
-### Changed
-
-- Modified native binary build process to support both debug and release builds via `--dev` flag
-- Updated native binary search to prioritize platform-tagged builds and separate debug/release candidates
-- Changed debug builds to output to `pi_natives.dev.node` instead of mixing with release artifacts
-- Improved native binary installation to use atomic rename operations and better fallback handling for Windows DLLs
-- Reordered native binary search candidates to prioritize platform-tagged builds and avoid loading stale cross-compiled binaries
-- Enhanced cross-compilation detection to prevent installing wrong-platform fallback binaries during cross-compilation builds
-
-### Fixed
-
-- Fixed potential issue where cross-compiled binaries could overwrite platform-specific native builds with incorrect architecture binaries
-
-## [9.6.4] - 2026-02-01
-
-### Breaking Changes
-
-- Changed callback signature for `find()` and `grep()` streaming callbacks to receive `(error, match)` instead of `(match)` for proper error handling
-
-## [9.6.2] - 2026-02-01
-
-### Breaking Changes
-
-- Renamed `EllipsisKind` enum to `Ellipsis`
-- Changed `TextInput` type parameter to `string` in `truncateToWidth()`, `visibleWidth()`, `sliceWithWidth()`, and `extractSegments()` functions—Uint8Array is no longer accepted
-- Removed `TextInput` type export from public API
-
-### Added
-
-- Added `visibleWidth()` function to measure the visible width of text, excluding ANSI codes
-
-### Changed
-
-- Reordered native module search paths to prioritize repository build artifacts
-- Improved JSDoc documentation for `truncateToWidth()` with clearer parameter descriptions and behavior details
-- Added early return optimization in `truncateToWidth()` to skip native call when text fits within maxWidth and padding is not requested
-- Added early return optimization in `sliceWithWidth()` to return empty result when length is zero or negative
-
-### Removed
-
-- Removed validation checks for `PhotonImage` and `SamplingFilter` native exports
-- Removed early return optimization in `truncateToWidth()` when text fits within maxWidth
-
-## [9.6.1] - 2026-02-01
-
-### Added
-
-- Added `matchesKittySequence` function to match Kitty protocol sequences for codepoint and modifier
-
-### Removed
-
-- Removed `visibleWidth` function from text utilities
-
-## [9.6.0] - 2026-02-01
-
-### Added
-
-- Support for cross-compilation via `CARGO_BUILD_TARGET` environment variable
-- Support for overriding platform and architecture detection via `TARGET_PLATFORM` and `TARGET_ARCH` environment variables
-
-### Changed
-
-- Native build script now searches for release artifacts in target-specific directories when cross-compiling
-
-## [9.5.0] - 2026-02-01
-
-### Added
-
-- Added `sortByMtime` option to `FindOptions` to sort results by modification time (most recent first) before applying limit
-- Added streaming callback support to `grep()` function via optional `onMatch` parameter for real-time match notifications
-- Exported `RequestOptions` type for timeout and abort signal configuration across native APIs
-- Exported `fuzzyFind` function for fuzzy file path search with gitignore support
-- Exported `FuzzyFindOptions`, `FuzzyFindMatch`, and `FuzzyFindResult` types for fuzzy search API
-- Added `fuzzyFind` export for fuzzy file path search with gitignore support
-
-### Changed
-
-- Changed `grep()` and `fuzzyFind()` to support timeout and abort signal handling via `RequestOptions`
-- Updated `GrepOptions` and `FuzzyFindOptions` to extend `RequestOptions` for consistent timeout/cancellation support
-- Refactored `htmlToMarkdown()` to support timeout and abort signal handling
-
-### Removed
-
-- Removed `grepDirect()` function (use `grep()` instead)
-- Removed `grepPool()` function (use `grep()` instead)
-- Removed `terminate()` export from grep module
-- Removed `terminateHtmlWorker` export from html module
-
-### Fixed
-
-- Fixed potential crashes when updating native binaries by using safe copy strategy that avoids overwriting in-memory binaries
+Older entries are archived in [packages/natives/CHANGELOG.md@94fbf2c7320b](https://github.com/can1357/oh-my-pi/blob/94fbf2c7320ba90ba377387f5263388a89307d7c/packages/natives/CHANGELOG.md).

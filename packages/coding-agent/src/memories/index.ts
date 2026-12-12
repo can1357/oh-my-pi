@@ -3,7 +3,15 @@ import type * as fsNode from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { type ApiKey, completeSimple, Effort, type Model, retryTransientCompletion } from "@oh-my-pi/pi-ai";
+import {
+	type ApiKey,
+	type AssistantMessage,
+	type CacheRetention,
+	completeSimple,
+	Effort,
+	type Model,
+	retryTransientCompletion,
+} from "@oh-my-pi/pi-ai";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
 import {
 	getAgentDbPath,
@@ -163,7 +171,7 @@ export function startMemoryStartupTask(options: {
 }
 
 interface MemoryInstructionSession {
-	sessionManager: Pick<AgentSession["sessionManager"], "getSessionFile">;
+	sessionManager: Pick<AgentSession["sessionManager"], "getSessionFile" | "getBranch" | "appendCustomEntry">;
 	agent?: { state: { messages: readonly unknown[] } };
 }
 
@@ -192,6 +200,41 @@ const memoryToolDeveloperInstructionsByRoot = new Map<string, MemoryToolDevelope
 
 function getMemoryInstructionSessionFile(session: MemoryInstructionSession): string | undefined {
 	return session.sessionManager.getSessionFile() ?? undefined;
+}
+
+// The session's branch records the snapshot its prompt was built from, so a resumed
+// process reuses it instead of rereading files another session may have changed.
+const MEMORY_SNAPSHOT_ENTRY_TYPE = "memory-snapshot";
+
+// The memory root is recorded with the snapshot: a session moved to another project must not reuse the old one.
+interface PersistedMemoryToolDeveloperInstructionsSnapshot extends MemoryToolDeveloperInstructionsSnapshot {
+	root: string;
+}
+
+function isPersistedMemoryToolDeveloperInstructionsSnapshot(
+	value: unknown,
+): value is PersistedMemoryToolDeveloperInstructionsSnapshot {
+	if (typeof value !== "object" || value === null) return false;
+	const { root, summary, learned } = value as { root?: unknown; summary?: unknown; learned?: unknown };
+	return typeof root === "string" && typeof summary === "string" && typeof learned === "string";
+}
+
+/** The latest recorded snapshot on the branch for `root`; an empty record (after `clear`) yields undefined. */
+function readPersistedMemoryToolDeveloperInstructionsSnapshot(
+	session: MemoryInstructionSession,
+	root: string,
+): MemoryToolDeveloperInstructionsSnapshot | undefined {
+	const branch = session.sessionManager.getBranch();
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const entry = branch[i];
+		if (entry.type === "custom" && entry.customType === MEMORY_SNAPSHOT_ENTRY_TYPE) {
+			if (!isPersistedMemoryToolDeveloperInstructionsSnapshot(entry.data) || entry.data.root !== root) {
+				return undefined;
+			}
+			return { summary: entry.data.summary, learned: entry.data.learned };
+		}
+	}
+	return undefined;
 }
 
 async function readMemoryToolDeveloperInstructionsSnapshot(
@@ -258,7 +301,10 @@ function cacheMemoryToolDeveloperInstructions(
  * `/memory clear`.
  */
 export function clearMemoryToolDeveloperInstructionsCache(session: MemoryInstructionSession | undefined): void {
-	if (session) memoryToolDeveloperInstructionsBySession.delete(session);
+	if (!session) return;
+	memoryToolDeveloperInstructionsBySession.delete(session);
+	// An empty record ends the recorded snapshot, so a resumed process rereads the files.
+	session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE);
 }
 
 /**
@@ -283,10 +329,16 @@ export async function refreshMemoryToolDeveloperInstructionsCacheAfterStartup(
 	const root = getMemoryRoot(agentDir, cwd);
 	const current = await readMemoryToolDeveloperInstructionsSnapshot(root, settings);
 	if (memoryConversationStarted(session)) return;
-	const baseline = memoryToolDeveloperInstructionsByRoot.get(root);
+	// This session's own record comes first: the per-root baseline is shared, and another session under
+	// the same root may have replaced it since this session's first build.
+	const recorded = readPersistedMemoryToolDeveloperInstructionsSnapshot(session, root);
 	const cachedLearned = cached && cached.sessionFile === sessionFile ? cached.snapshot?.learned : undefined;
-	const learned = cachedLearned ?? baseline?.learned ?? "";
+	const learned = recorded?.learned ?? cachedLearned ?? memoryToolDeveloperInstructionsByRoot.get(root)?.learned ?? "";
 	const snapshot = current ? { summary: current.summary, learned } : undefined;
+	// Record only a change: the first build may have recorded this snapshot under the pre-session cache key.
+	if (snapshot && (recorded?.summary !== snapshot.summary || recorded?.learned !== snapshot.learned)) {
+		session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, { root, ...snapshot });
+	}
 	cacheMemoryToolDeveloperInstructions(session, sessionFile, snapshot, settings);
 }
 
@@ -314,7 +366,14 @@ export async function buildMemoryToolDeveloperInstructions(
 	const cached = memoryToolDeveloperInstructionsBySession.get(session);
 	if (cached && cached.sessionFile === sessionFile) return cached.value;
 
-	const snapshot = await readMemoryToolDeveloperInstructionsSnapshot(root, settings);
+	const persisted = readPersistedMemoryToolDeveloperInstructionsSnapshot(session, root);
+	const snapshot = persisted ?? (await readMemoryToolDeveloperInstructionsSnapshot(root, settings));
+	if (!persisted && snapshot) {
+		session.sessionManager.appendCustomEntry(MEMORY_SNAPSHOT_ENTRY_TYPE, { root, ...snapshot });
+	}
+	// The per-root baseline is shared across sessions: only a fresh read of the files may set it, never one
+	// session's recorded snapshot.
+	if (!persisted) memoryToolDeveloperInstructionsByRoot.set(root, snapshot);
 	return cacheMemoryToolDeveloperInstructions(session, sessionFile, snapshot, settings);
 }
 
@@ -794,6 +853,14 @@ function extractPersistableMessages(payload: string): AgentMessage[] {
 	return messages;
 }
 
+/**
+ * Memory requests are one-shot: each sends a prompt built from one rollout (or
+ * the current raw memories) and nothing reads its prefix again. A cache write
+ * would only add the write premium on top of the input price, and Anthropic
+ * OAuth would otherwise default it to the 1h tier (twice the input price).
+ */
+const MEMORY_CACHE_RETENTION: CacheRetention = "none";
+
 /** Byte window used when streaming rollout head/tail for stage-1 input. */
 const STAGE1_ROLLOUT_WINDOW_BYTES = 1024 * 1024;
 
@@ -898,7 +965,7 @@ async function runStage1Job(options: {
 	| { kind: "no_output" }
 	| { kind: "failed"; reason: string }
 > {
-	const { claim, model, apiKey, modelMaxTokens, config } = options;
+	const { claim, modelMaxTokens, config } = options;
 	try {
 		const budgetTokens = Math.min(
 			config.phase1InputTokenLimit,
@@ -911,43 +978,18 @@ async function runStage1Job(options: {
 		});
 
 		// Billed to the session running the pipeline, whichever thread the rollout belongs to.
-		const journal = journalCompletion(options.session.sessionManager, { purpose: "memory:extract" });
-		const response = await retryTransientCompletion(
-			() => {
-				if (cfgOffline.get(options.session.settings) && options.session.model?.provider !== model.provider) {
-					throw new Error("Memory model provider differs from the active session provider");
-				}
-				return completeSimple(
-					model,
-					{
-						systemPrompt: [stageOneSystemTemplate],
-						messages: [{ role: "user", content: [{ type: "text", text: inputPrompt }], timestamp: Date.now() }],
-					},
-					{
-						apiKey,
-						sessionId: options.sessionId,
-						metadata: options.metadata,
-						maxTokens: Math.max(1024, Math.min(4096, Math.floor(modelMaxTokens * 0.2))),
-						reasoning: clampThinkingLevelForModel(model, Effort.Low),
-						// OpenAI chat-completions owns its transient retries in the HTTP
-						// transport; never restart that budget at the provider/oneshot layers.
-						maxHttpAttempts: model.api === "openai-completions" ? 3 : undefined,
-						onAttempt: message => journal?.(message, inputPrompt),
-					},
-				);
-			},
-			{ provider: model.provider, maxAttempts: model.api === "openai-completions" ? 1 : undefined },
-		);
+		const response = await completeMemoryPrompt(options, {
+			purpose: "memory:extract",
+			systemPrompt: stageOneSystemTemplate,
+			input: inputPrompt,
+			maxTokens: Math.max(1024, Math.min(4096, Math.floor(modelMaxTokens * 0.2))),
+			effort: Effort.Low,
+		});
 
 		if (response.stopReason === "error") {
 			return { kind: "failed", reason: response.errorMessage || "stage1 model error" };
 		}
-		const text = response.content
-			.filter((c): c is { type: "text"; text: string } => c.type === "text")
-			.map(c => c.text)
-			.join("\n")
-			.trim();
-		const parsed = parseJsonObject(text);
+		const parsed = parseResponseJsonObject(response);
 		if (!parsed) {
 			return { kind: "failed", reason: "stage1 JSON parse failure" };
 		}
@@ -1056,7 +1098,7 @@ async function runConsolidationModel(options: {
 		examples: ConsolidationSkillFileSchema[];
 	}>;
 }> {
-	const { memoryRoot, model, apiKey } = options;
+	const { memoryRoot } = options;
 	const rawMemories = await Bun.file(path.join(memoryRoot, "raw_memories.md")).text();
 	const rolloutSummaries = await readRolloutSummaries(memoryRoot);
 	const input = prompt.render(consolidationTemplate, {
@@ -1064,40 +1106,17 @@ async function runConsolidationModel(options: {
 		rollout_summaries: truncateByApproxTokens(rolloutSummaries, 12_000),
 	});
 
-	const journal = journalCompletion(options.session.sessionManager, { purpose: "memory:consolidate" });
-	const response = await retryTransientCompletion(
-		() => {
-			if (cfgOffline.get(options.session.settings) && options.session.model?.provider !== model.provider) {
-				throw new Error("Memory model provider differs from the active session provider");
-			}
-			return completeSimple(
-				model,
-				{
-					systemPrompt: [consolidationSystemTemplate],
-					messages: [{ role: "user", content: [{ type: "text", text: input }], timestamp: Date.now() }],
-				},
-				{
-					apiKey,
-					sessionId: options.sessionId,
-					metadata: options.metadata,
-					maxTokens: 8192,
-					reasoning: clampThinkingLevelForModel(model, Effort.Medium),
-					maxHttpAttempts: model.api === "openai-completions" ? 3 : undefined,
-					onAttempt: message => journal?.(message, input),
-				},
-			);
-		},
-		{ provider: model.provider, maxAttempts: model.api === "openai-completions" ? 1 : undefined },
-	);
+	const response = await completeMemoryPrompt(options, {
+		purpose: "memory:consolidate",
+		systemPrompt: consolidationSystemTemplate,
+		input,
+		maxTokens: 8192,
+		effort: Effort.Medium,
+	});
 	if (response.stopReason === "error") {
 		throw new Error(response.errorMessage || "phase2 model error");
 	}
-	const text = response.content
-		.filter((c): c is { type: "text"; text: string } => c.type === "text")
-		.map(c => c.text)
-		.join("\n")
-		.trim();
-	const parsed = parseJsonObject(text);
+	const parsed = parseResponseJsonObject(response);
 	if (!parsed) throw new Error("phase2 JSON parse failure");
 	const schemaOutput = parseConsolidationOutputSchema(parsed);
 	if (!schemaOutput) throw new Error("phase2 JSON schema validation failure");
@@ -1229,6 +1248,64 @@ function formatRolloutFilename(threadId: string, rolloutSlug: string | null): st
 		.slice(0, 20);
 	if (!normalized) return threadId;
 	return `${threadId}-${normalized}`;
+}
+
+/**
+ * One memory-pipeline completion: refused offline when the memory model's provider differs from the
+ * session's, journaled to the running session, and retried on transient failures.
+ */
+async function completeMemoryPrompt(
+	options: {
+		model: Model;
+		session: AgentSession;
+		apiKey: ApiKey;
+		sessionId: string;
+		metadata?: Record<string, unknown>;
+	},
+	request: { purpose: string; systemPrompt: string; input: string; maxTokens: number; effort: Effort },
+): Promise<AssistantMessage> {
+	const { model, session, apiKey } = options;
+	const journal = journalCompletion(session.sessionManager, { purpose: request.purpose });
+	return retryTransientCompletion(
+		() => {
+			if (cfgOffline.get(session.settings) && session.model?.provider !== model.provider) {
+				throw new Error("Memory model provider differs from the active session provider");
+			}
+			return completeSimple(
+				model,
+				{
+					systemPrompt: [request.systemPrompt],
+					messages: [{ role: "user", content: [{ type: "text", text: request.input }], timestamp: Date.now() }],
+				},
+				{
+					apiKey,
+					sessionId: options.sessionId,
+					metadata: options.metadata,
+					maxTokens: request.maxTokens,
+					reasoning: clampThinkingLevelForModel(model, request.effort),
+					cacheRetention: MEMORY_CACHE_RETENTION,
+					// OpenAI chat-completions owns its transient retries in the HTTP
+					// transport; never restart that budget at the provider/oneshot layers.
+					maxHttpAttempts: model.api === "openai-completions" ? 3 : undefined,
+				},
+			);
+		},
+		{
+			provider: model.provider,
+			maxAttempts: model.api === "openai-completions" ? 1 : undefined,
+			onAttempt: message => journal?.(message, request.input),
+		},
+	);
+}
+
+/** The JSON object a memory-model response answered with (its joined text blocks), if any. */
+function parseResponseJsonObject(response: AssistantMessage): Record<string, unknown> | undefined {
+	const text = response.content
+		.filter((c): c is { type: "text"; text: string } => c.type === "text")
+		.map(c => c.text)
+		.join("\n")
+		.trim();
+	return parseJsonObject(text);
 }
 
 function parseJsonObject(text: string): Record<string, unknown> | undefined {

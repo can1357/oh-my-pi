@@ -1,13 +1,22 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
 import { streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
 import { streamAppleFoundationModels } from "@oh-my-pi/pi-ai/providers/apple-foundation-models";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai/types";
 import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import * as natives from "@oh-my-pi/pi-natives";
 import { BEDROCK_TEST_CONTEXT, bedrockEvent, bedrockTestModel } from "./helpers/bedrock-stream";
+import { testModel } from "./helpers/uai2";
 
 const raw = '{"path":"repaired.txt","content":"hello';
 const tool = { name: "write", description: "Write a file", parameters: { type: "object" } };
+
+function expectRefusedTruncatedCall(result: AssistantMessage): void {
+	expect(result.stopReason).toBe("toolUse");
+	const call = result.content.find(block => block.type === "toolCall");
+	if (!call) throw new Error("Expected tool call");
+	expect(call.arguments).toEqual({ __parseError: expect.any(String), __rawJson: raw });
+	expect(() => validateToolArguments(tool, call)).toThrow("Tool call arguments are not valid JSON");
+}
 
 describe("final JSON tool-call boundaries", () => {
 	afterEach(() => vi.restoreAllMocks());
@@ -28,24 +37,17 @@ describe("final JSON tool-call boundaries", () => {
 				: []),
 			bedrockEvent("messageStop", JSON.stringify({ stopReason: "tool_use" })),
 		];
+		const body = new ReadableStream<Uint8Array>({
+			start(controller) {
+				for (const frame of frames) controller.enqueue(frame);
+				controller.close();
+			},
+		});
 		const result = await streamBedrock(bedrockTestModel(), BEDROCK_TEST_CONTEXT, {
 			bearerToken: "test-token",
-			fetch: async () =>
-				new Response(
-					new ReadableStream<Uint8Array>({
-						start(controller) {
-							for (const frame of frames) controller.enqueue(frame);
-							controller.close();
-						},
-					}),
-					{ headers: { "content-type": "application/vnd.amazon.eventstream" } },
-				),
+			fetch: async () => new Response(body, { headers: { "content-type": "application/vnd.amazon.eventstream" } }),
 		}).result();
-		expect(result.stopReason).toBe("toolUse");
-		const call = result.content.find(block => block.type === "toolCall");
-		if (!call) throw new Error("Expected tool call");
-		expect(call.arguments).toEqual({ __parseError: expect.any(String), __rawJson: raw });
-		expect(() => validateToolArguments(tool, call)).toThrow("Tool call arguments are not valid JSON");
+		expectRefusedTruncatedCall(result);
 	});
 
 	it("refuses truncated Apple Foundation Models arguments when the bridge finishes", async () => {
@@ -54,23 +56,7 @@ describe("final JSON tool-call boundaries", () => {
 			callback(null, JSON.stringify({ type: "done" }));
 			return 1;
 		});
-		const model = buildModel({
-			id: "on-device",
-			name: "On-device",
-			api: "apple-foundation-models",
-			provider: "apple",
-			baseUrl: "",
-			reasoning: false,
-			input: ["text"],
-			contextWindow: 8192,
-			maxTokens: 1024,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-		});
-		const result = await streamAppleFoundationModels(model, BEDROCK_TEST_CONTEXT, {}).result();
-		expect(result.stopReason).toBe("toolUse");
-		const call = result.content.find(block => block.type === "toolCall");
-		if (!call) throw new Error("Expected tool call");
-		expect(call.arguments).toEqual({ __parseError: expect.any(String), __rawJson: raw });
-		expect(() => validateToolArguments(tool, call)).toThrow("Tool call arguments are not valid JSON");
+		const model = testModel("apple-foundation-models", "apple", "on-device", { reasoning: false });
+		expectRefusedTruncatedCall(await streamAppleFoundationModels(model, BEDROCK_TEST_CONTEXT, {}).result());
 	});
 });

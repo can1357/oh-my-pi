@@ -1,7 +1,31 @@
 import { type NarrowContext, type } from "@oh-my-pi/omptype";
 import { AXES } from "@oh-my-pi/pi-catalog/compat/axes";
-import { MODEL_KINDS, RUNNER_API_KINDS } from "@oh-my-pi/pi-catalog/types";
+import { STANDARD_EFFORTS, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+import {
+	MODEL_KINDS,
+	MODEL_TOKENIZERS,
+	type OpenAIReasoningDisableMode,
+	type OpenAIReasoningFormat,
+	RUNNER_API_KINDS,
+	SPEECH_FORMATS,
+} from "@oh-my-pi/pi-catalog/types";
 import { once } from "@oh-my-pi/pi-utils";
+import {
+	isConfigurableFrameSize,
+	MAX_CONFIGURED_FRAME_SIZE,
+	MIN_CONFIGURED_FRAME_SIZE,
+	SHAPE_VARIANT_NAMES,
+} from "@oh-my-pi/snapcompact";
+import { PROVIDER_ENDPOINT_TYPES } from "./provider-endpoint-type";
+
+/** String vocabulary a catalog axis declares; `T` is the catalog type over that vocabulary. */
+function axisValues<T extends string>(axis: string): readonly T[] {
+	const values = (AXES[axis]?.values ?? []).filter((value): value is T => typeof value === "string");
+	if (values.length === 0) {
+		throw new Error(`catalog ${axis} axis declares no values`);
+	}
+	return values;
+}
 
 /**
  * Input modalities the catalog can express (`input-modalities` axis). A
@@ -9,17 +33,15 @@ import { once } from "@oh-my-pi/pi-utils";
  * schema runs, so the schema and the normalizer have to read the same list.
  */
 export function supportedInputModalities(): readonly string[] {
-	const declared = AXES["input-modalities"].values;
-	const modalities: string[] = [];
-	if (declared) {
-		for (const value of declared) {
-			if (typeof value === "string") modalities.push(value);
-		}
-	}
-	if (modalities.length === 0) {
-		throw new Error("catalog input-modalities axis declares no modalities");
-	}
-	return modalities;
+	return axisValues("input-modalities");
+}
+
+/**
+ * `compat.reasoningDisableMode` values the catalog encodes. The file normalizer
+ * drops any other value before the schema runs, so both read this list.
+ */
+export function reasoningDisableModes(): readonly OpenAIReasoningDisableMode[] {
+	return axisValues<OpenAIReasoningDisableMode>("reasoning-disable-mode");
 }
 
 function validateMaxContextWindow(
@@ -88,16 +110,20 @@ export const getModelsConfigSchemaBundle = once(() => {
 		"disableReasoningOnForcedToolChoice?": "boolean",
 		"disableReasoningOnToolChoice?": "boolean",
 		"disableReasoningWithTools?": "boolean",
-		"thinkingFormat?": '"openai" | "openrouter" | "zai" | "qwen" | "qwen-chat-template"',
+		"thinkingFormat?": type.enumerated(...axisValues<OpenAIReasoningFormat>("thinking-format")),
+		"reasoningDisableMode?": type.enumerated(...reasoningDisableModes()),
 		"qwenTemplateReasoningEffort?": "boolean",
 		"openRouterRouting?": OpenRouterRoutingSchema,
 		"vercelGatewayRouting?": VercelGatewayRoutingSchema,
 		"extraBody?": { "[string]": "unknown" },
 		"cacheControlFormat?": '"anthropic"',
+		"promptCacheSessionHeader?": "string",
+		"sessionHeader?": "string",
 		"supportsStrictMode?": "boolean",
 		"toolStrictMode?": '"all_strict" | "none"',
 		"streamIdleTimeoutMs?": "number >= 0",
 		"streamMarkupHealingPattern?": '"kimi" | "dsml" | "qwen" | "thinking"',
+		"supportsPromptCacheBreakpoints?": "boolean",
 		"supportsLongPromptCacheRetention?": "boolean",
 		"supportsReasoningParams?": "boolean",
 		"supportsReasoningSummary?": "boolean",
@@ -108,8 +134,10 @@ export const getModelsConfigSchemaBundle = once(() => {
 		"supportsConfigurationUpdate?": "boolean",
 		"supportsSteering?": "boolean",
 		"stripImageInput?": "boolean",
+		"neutralizeDeepseekSpecialTokens?": "boolean",
 		// anthropic-messages compat flags (same `compat` slot, per-api interpretation)
 		"supportsContextManagement?": "boolean",
+		"supportsNoneToolChoice?": "boolean",
 		"supportsEagerToolInputStreaming?": "boolean",
 		"allowAnthropicHeaderOverrides?": "boolean",
 		"requiresToolResultId?": "boolean",
@@ -138,7 +166,7 @@ export const getModelsConfigSchemaBundle = once(() => {
 	const ApiCompatSchema = OpenAICompatSchema.and(BedrockCompatSchema);
 
 	const ApiSchema = type(
-		'"openai-completions" | "openai-responses" | "openai-codex-responses" | "azure-openai-responses" | "anthropic-messages" | "bedrock-converse-stream" | "google-generative-ai" | "google-gemini-cli" | "google-vertex" | "openrouter-decisions" | "openai-decisions" | "google-decisions" | "workers-ai-systemone" | "liquid-systemone" | "nace-systemone" | "typesafe"',
+		'"openai-completions" | "openai-responses" | "openai-codex-responses" | "azure-openai-responses" | "anthropic-messages" | "bedrock-converse-stream" | "google-generative-ai" | "google-vertex" | "openrouter-decisions" | "openai-decisions" | "google-decisions" | "workers-ai-systemone" | "liquid-systemone" | "nace-systemone" | "typesafe"',
 	);
 
 	// Models may also name a runner API (web search is built in). `validateProviderConfiguration`
@@ -148,15 +176,16 @@ export const getModelsConfigSchemaBundle = once(() => {
 		type.enumerated(...Object.keys(RUNNER_API_KINDS).filter(api => api !== "web-search")),
 	);
 	const ModelKindSchema = type.enumerated(...MODEL_KINDS.filter(kind => kind !== "search"));
+	const SpeechFormatsSchema = type.enumerated(...SPEECH_FORMATS).array();
 	const ModelInputSchema = type.enumerated(...supportedInputModalities()).array();
 
-	const EffortSchema = type('"minimal" | "low" | "medium" | "high" | "xhigh" | "max"');
+	// A model may explicitly advertise persistent, but a range or default cannot opt the user in.
+	const StandardEffortSchema = type.enumerated(...STANDARD_EFFORTS);
+	const EffortSchema = type.enumerated(...THINKING_EFFORTS);
 
 	const ThinkingControlModeSchema = type(
 		'"effort" | "budget" | "google-level" | "anthropic-adaptive" | "anthropic-budget-effort"',
 	);
-
-	const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 	/**
 	 * Accepts the canonical `efforts` vocabulary plus the legacy
@@ -167,13 +196,13 @@ export const getModelsConfigSchemaBundle = once(() => {
 	const ModelThinkingSchema = type({
 		mode: ThinkingControlModeSchema,
 		"efforts?": EffortSchema.array(),
-		"defaultLevel?": EffortSchema,
+		"defaultLevel?": StandardEffortSchema,
 		"effortMap?": ReasoningEffortMapSchema,
 		"supportsDisplay?": "boolean",
 		"requiresEffort?": "boolean",
 		// Legacy range vocabulary (pre-efforts configs).
-		"minLevel?": EffortSchema,
-		"maxLevel?": EffortSchema,
+		"minLevel?": StandardEffortSchema,
+		"maxLevel?": StandardEffortSchema,
 		"levels?": EffortSchema.array(),
 	})
 		.narrow(
@@ -186,9 +215,9 @@ export const getModelsConfigSchemaBundle = once(() => {
 		.pipe((value: any) => {
 			let resolved = value.efforts ?? value.levels;
 			if (!resolved) {
-				const minIndex = EFFORT_ORDER.indexOf(value.minLevel!);
-				const maxIndex = EFFORT_ORDER.indexOf(value.maxLevel!);
-				resolved = EFFORT_ORDER.slice(minIndex, Math.max(minIndex, maxIndex) + 1);
+				const minIndex = STANDARD_EFFORTS.indexOf(value.minLevel!);
+				const maxIndex = STANDARD_EFFORTS.indexOf(value.maxLevel!);
+				resolved = STANDARD_EFFORTS.slice(minIndex, Math.max(minIndex, maxIndex) + 1);
 			}
 			return {
 				mode: value.mode,
@@ -200,8 +229,18 @@ export const getModelsConfigSchemaBundle = once(() => {
 			};
 		});
 
-	const ModelTokenizerSchema = type(
-		'"claude-v3" | "claude-v47" | "claude-v5" | "claude-v5-sonnet" | "qwen3" | "deepseek-v3" | "kimi-k2" | "glm5" | "cl100k" | "o200k"',
+	const ModelTokenizerSchema = type.enumerated(...MODEL_TOKENIZERS);
+
+	const SnapcompactShapeSchema = type({
+		variant: type.enumerated(...SHAPE_VARIANT_NAMES),
+		"frameSize?": "number",
+	}).narrow(
+		(value, ctx) =>
+			value.frameSize === undefined ||
+			isConfigurableFrameSize(value.frameSize) ||
+			ctx.mustBe(
+				`snapcompactShape.frameSize an integer from ${MIN_CONFIGURED_FRAME_SIZE} to ${MAX_CONFIGURED_FRAME_SIZE}`,
+			),
 	);
 
 	const RemoteCompactionSchema = type({
@@ -243,6 +282,7 @@ export const getModelsConfigSchemaBundle = once(() => {
 		"input?": ModelInputSchema,
 		"imageInputDecoder?": '"stb"',
 		"imageCountBudget?": "number",
+		"snapcompactShape?": SnapcompactShapeSchema,
 		"tokenizer?": ModelTokenizerSchema,
 		"supportsTools?": "boolean",
 		"cost?": {
@@ -256,6 +296,8 @@ export const getModelsConfigSchemaBundle = once(() => {
 			"long?": "number",
 		},
 		"premiumMultiplier?": "number",
+		"voice?": "string",
+		"speechFormats?": SpeechFormatsSchema,
 		"contextWindow?": "number",
 		"maxContextWindow?": "number",
 		"maxTokens?": "number",
@@ -303,6 +345,7 @@ export const getModelsConfigSchemaBundle = once(() => {
 		"input?": ModelInputSchema,
 		"imageInputDecoder?": '"stb"',
 		"imageCountBudget?": "number",
+		"snapcompactShape?": SnapcompactShapeSchema,
 		"tokenizer?": ModelTokenizerSchema,
 		"supportsTools?": "boolean",
 		"cost?": {
@@ -316,6 +359,8 @@ export const getModelsConfigSchemaBundle = once(() => {
 			"long?": "number",
 		},
 		"premiumMultiplier?": "number",
+		"voice?": "string",
+		"speechFormats?": SpeechFormatsSchema,
 		"contextWindow?": "number",
 		"maxContextWindow?": "number",
 		"maxTokens?": "number",
@@ -348,7 +393,7 @@ export const getModelsConfigSchemaBundle = once(() => {
 	});
 
 	const ProviderDiscoverySchema = type({
-		type: '"ollama" | "llama.cpp" | "lm-studio" | "openai-models-list" | "proxy" | "litellm" | "apple-foundation-models"',
+		type: '"ollama" | "llama.cpp" | "lm-studio" | "openai-models-list" | "proxy" | "litellm" | "openrouter" | "apple-foundation-models"',
 		"timeoutMs?": "number",
 		/**
 		 * Defaults to `true`. Set `false` to fetch the model list from
@@ -395,6 +440,12 @@ export const getModelsConfigSchemaBundle = once(() => {
 	const ProviderAuthSchema = type('"apiKey" | "none" | "oauth"');
 
 	const ProviderConfigSchema = type({
+		/**
+		 * Serving engine or gateway behind this provider (a catalog provider id).
+		 * Its models resolve that provider's catalog rules under this provider's
+		 * name; `api` defaults to `openai-completions`.
+		 */
+		"type?": type.enumerated(...PROVIDER_ENDPOINT_TYPES),
 		"baseUrl?": "string",
 		"apiKey?": "string",
 		"api?": ApiSchema,
@@ -427,7 +478,8 @@ export const getModelsConfigSchemaBundle = once(() => {
 		 * every model under this provider via the auth-gateway's
 		 * `POST /v1/pi/stream` endpoint instead of the per-provider SDK. The
 		 * provider's `baseUrl` must point at a compatible `omp auth-gateway`
-		 * and `apiKey` must carry the gateway bearer.
+		 * and `apiKey` must carry the gateway bearer. The provider's model list
+		 * comes from the gateway's `GET /v1/pi/models`.
 		 */
 		"transport?": '"pi-native"',
 	}).narrow((value, ctx) => {
@@ -442,6 +494,26 @@ export const getModelsConfigSchemaBundle = once(() => {
 
 	const ModelsConfigSchema = type({
 		"providers?": { "[string]": ProviderConfigSchema },
+		/**
+		 * Provider marks in Tern's pickers, by provider id: an icon name (`cpu`,
+		 * `provider:openai` for another provider's logo) or a path to a picture
+		 * (`.png`, `.jpg`, `.ico`, …). Kept out of `providers` so a build that
+		 * predates it, which rejects a provider entry holding nothing it knows,
+		 * still loads the file.
+		 */
+		"providerIcons?": { "[string]": "string" },
+		/**
+		 * Images one request may carry when no catalog rule and no model entry's
+		 * `imageCountBudget` names the host: a positive integer, or `"off"` to send
+		 * every image and let the endpoint enforce its own limit. Default 5.
+		 */
+		"fallbackImageCountBudget?": '"off" | number',
+	}).narrow((value, ctx) => {
+		const budget = value.fallbackImageCountBudget;
+		if (typeof budget === "number" && (!Number.isSafeInteger(budget) || budget <= 0)) {
+			return ctx.mustBe('fallbackImageCountBudget a positive integer or "off"');
+		}
+		return true;
 	});
 
 	return {

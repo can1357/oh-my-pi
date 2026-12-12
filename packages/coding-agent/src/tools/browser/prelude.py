@@ -26,15 +26,18 @@ def _make_browser():
         return value
 
     def _arguments(args, kwargs):
-        values = list(args)
-        while values and values[-1] is None:
-            values.pop()
-        values = [_encode_arg(value) for value in values]
         options = {
             key: _encode_arg(value)
             for key, value in kwargs.items()
             if value is not None
         }
+        values = list(args)
+        # Trailing `None`s are dropped as omitted arguments, but not when keyword options follow:
+        # `ariaSnapshot(None, interactive=True)` must keep the options in the second slot.
+        if not options:
+            while values and values[-1] is None:
+                values.pop()
+        values = [_encode_arg(value) for value in values]
         if options:
             values.append(options)
         return values
@@ -278,6 +281,9 @@ def _make_browser():
         async def setDialogs(self, *args, **kwargs):
             return await self._method("setDialogs", args, kwargs)
 
+        async def pageDialogs(self, *args, **kwargs):
+            return await self._method("pageDialogs", args, kwargs)
+
         async def observe(self, *args, **kwargs):
             return await self._method("observe", args, kwargs)
 
@@ -370,6 +376,9 @@ def _make_browser():
 
         async def select(self, *args, **kwargs):
             return await self._method("select", args, kwargs)
+
+        async def form(self, *args, **kwargs):
+            return await self._method("form", args, kwargs)
 
         async def uploadFile(self, *args, **kwargs):
             return await self._method("uploadFile", args, kwargs)
@@ -476,6 +485,9 @@ def _make_browser():
         async def downloads(self, *args, **kwargs):
             return await self._method("downloads", args, kwargs)
 
+        async def fetchFile(self, *args, **kwargs):
+            return await self._method("fetchFile", args, kwargs)
+
         async def console(self, *args, **kwargs):
             return await self._method("console", args, kwargs)
 
@@ -575,6 +587,33 @@ def _make_browser():
                 raise TypeError("tab.frame() expects a non-empty selector, name, or URL")
             return _Frame(self._name, selector_or_name_or_url)
 
+        async def act(self, intent, *, fill=None, select=None, threshold=None, dryRun=None):
+            """Pick the element `intent` describes with the judge, then click, fill or select it."""
+            if not isinstance(intent, str) or not intent.strip():
+                raise TypeError("tab.act() expects a non-empty intent string")
+            details = await _invoke(
+                "act",
+                {
+                    "name": self._name,
+                    "intent": intent,
+                    "fill": fill,
+                    "select": select,
+                    "threshold": threshold,
+                    "dry_run": dryRun,
+                },
+            )
+            return details.get("value")
+
+        async def expect(self, condition, *, threshold=None):
+            """Judge whether the page shows `condition`; returns True or False."""
+            if not isinstance(condition, str) or not condition.strip():
+                raise TypeError("tab.expect() expects a non-empty condition string")
+            details = await _invoke(
+                "expect",
+                {"name": self._name, "condition": condition, "threshold": threshold},
+            )
+            return details.get("value")
+
         async def run(self, code, *, timeout=None):
             """Run a JavaScript code string in this tab and return its value."""
             if not isinstance(code, str) or not code.strip():
@@ -660,6 +699,31 @@ def _make_browser():
         async def targets(self, *, app=None, timeout=None):
             """List the user's own pages `target` can adopt (Tern browser blocks or relay Chrome tabs)."""
             details = await _invoke("targets", {"app": app, "timeout": timeout}, quiet=True)
+            value = details.get("value")
+            return value if isinstance(value, list) else []
+
+        async def chromeDialogs(self):
+            """List the browser's native popups over omp's tabs (macOS): id, tab, kind, title, text, buttons, size."""
+            details = await _invoke("chromeDialogs", {}, quiet=True)
+            value = details.get("value")
+            return value if isinstance(value, list) else []
+
+        async def answerChromeDialog(self, dialog, button):
+            """Press `button` (case-insensitive; "Escape" dismisses) in popup `dialog`, an id chromeDialogs() listed."""
+            if not isinstance(dialog, (str, int)) or isinstance(dialog, bool) or str(dialog) == "":
+                raise TypeError("browser.answerChromeDialog() expects the popup id browser.chromeDialogs() listed")
+            if not isinstance(button, str) or not button.strip():
+                raise TypeError('browser.answerChromeDialog() expects a button name, such as "Allow" or "Escape"')
+            details = await _invoke(
+                "answerChromeDialog", {"dialog": str(dialog), "button": button}, quiet=True
+            )
+            return details.get("value")
+
+        async def allowDownloads(self, origin):
+            """Let `origin` start several downloads in the user's Chrome without its prompt (relay only)."""
+            if not isinstance(origin, str) or not origin:
+                raise TypeError('browser.allowDownloads() expects a site, such as "https://bank.example"')
+            details = await _invoke("allowDownloads", {"origin": origin})
             value = details.get("value")
             return value if isinstance(value, list) else []
 

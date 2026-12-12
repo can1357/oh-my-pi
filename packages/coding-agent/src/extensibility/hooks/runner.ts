@@ -6,7 +6,11 @@ import type { Model } from "@oh-my-pi/pi-ai";
 import type { ModelRegistry } from "../../config/model-registry";
 import type { SessionManager } from "../../session/session-manager";
 import { createNoOpUIContext } from "../utils";
-import { accumulateToolCallResult, buildAggregatedToolCallResult } from "../shared-events";
+import {
+	accumulateToolCallResult,
+	buildAggregatedToolCallResult,
+	dropMalformedContextMessages,
+} from "../shared-events";
 import type {
 	AppendEntryHandler,
 	BranchHandler,
@@ -384,7 +388,15 @@ export class HookRunner {
 					const handlerResult = await handler(event, ctx);
 
 					if (handlerResult && (handlerResult as ContextEventResult).messages) {
-						currentMessages = (handlerResult as ContextEventResult).messages!;
+						currentMessages = dropMalformedContextMessages(
+							(handlerResult as ContextEventResult).messages!,
+							count =>
+								this.emitError({
+									hookPath: hook.path,
+									event: "context",
+									error: `context handler returned ${count} message(s) without valid content; they were not sent`,
+								}),
+						);
 					}
 				} catch (err) {
 					const message = err instanceof Error ? err.message : String(err);

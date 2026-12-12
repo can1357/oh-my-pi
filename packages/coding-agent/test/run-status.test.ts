@@ -1,8 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import {
 	disposeProgramStatus,
 	holdBlockedStatus,
 	initProgramStatus,
+	promptZonesEnabled,
 	resendProgramStatus,
 	setProgramStatusEnabled,
 	setProgramStatusSupported,
@@ -10,13 +11,22 @@ import {
 	settleStartupRun,
 } from "@oh-my-pi/pi-coding-agent/utils/run-status";
 import * as titleGenerator from "@oh-my-pi/pi-coding-agent/utils/title-generator";
-import { setTerminalHeadless } from "@oh-my-pi/pi-utils";
-import { UserMessageComponent } from "@oh-my-pi/pi-tui/chat/user-message";
+import { captureTerminalWrites } from "./helpers/Ucodingagen27";
 
 // OSC 7501 Program Status Protocol reports, as the terminal parses them:
 // https://mitchellh.com/writing/program-status-osc7501
 const report = (body: string) => `\x1b]7501;${body}\x1b\\`;
 const CLEAR = report("state=clear");
+const status = (state: string, msg?: string, kind?: string) =>
+	report(
+		[
+			`state=${state}`,
+			...(kind ? [`kind=${kind}`] : []),
+			"app=omp",
+			...(msg ? [`msg=${Buffer.from(msg).toString("base64")}`] : []),
+		].join(":"),
+	);
+const question = (msg: string) => holdBlockedStatus({ state: "blocked", kind: "question", msg });
 
 /** Decode the `msg` value of a report back into the text a terminal would show. */
 function decodedMsg(sequence: string): Uint8Array {
@@ -26,21 +36,13 @@ function decodedMsg(sequence: string): Uint8Array {
 }
 
 describe("run status OSC 7501 reporting", () => {
-	let writes: string[] = [];
-	let prevHeadless = false;
-	let ttyDescriptor: PropertyDescriptor | undefined;
+	let writes: string[];
+	let restoreTerminal: () => void;
 
 	beforeEach(() => {
 		// The title is a separate surface with its own suite; keep its writes and spinner out of these.
 		vi.spyOn(titleGenerator, "setTerminalTitleState").mockImplementation(() => {});
-		prevHeadless = setTerminalHeadless(false);
-		ttyDescriptor = Object.getOwnPropertyDescriptor(process.stdout, "isTTY");
-		Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
-		writes = [];
-		spyOn(process.stdout, "write").mockImplementation((chunk: unknown) => {
-			writes.push(typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk as Uint8Array));
-			return true;
-		});
+		({ writes, restore: restoreTerminal } = captureTerminalWrites());
 		// Order-independent baseline: the UI owns the terminal, reporting on, idle reported.
 		initProgramStatus();
 		setProgramStatusEnabled(true);
@@ -50,29 +52,25 @@ describe("run status OSC 7501 reporting", () => {
 
 	afterEach(() => {
 		disposeProgramStatus();
+		restoreTerminal();
 		vi.restoreAllMocks();
-		if (ttyDescriptor) Object.defineProperty(process.stdout, "isTTY", ttyDescriptor);
-		else Reflect.deleteProperty(process.stdout, "isTTY");
-		setTerminalHeadless(prevHeadless);
 	});
 
 	it("writes each transition as a whole root record, once, with kind only when blocked and msg as one clean line", () => {
 		setRunStatus({ state: "working" });
 		setRunStatus({ state: "working" });
-		holdBlockedStatus({ state: "blocked", kind: "question", msg: "\x1b[1mWhich branch?\x1b[0m\n\tmain or dev?" })();
+		question("\x1b[1mWhich branch?\x1b[0m\n\tmain or dev?")();
 		setRunStatus({ state: "done" });
 		setRunStatus({ state: "error", msg: "boom" });
 		setRunStatus({ state: "error", msg: " \n " });
 
 		expect(writes).toEqual([
-			report("state=working:app=omp"),
-			report(
-				`state=blocked:kind=question:app=omp:msg=${Buffer.from("Which branch? main or dev?").toString("base64")}`,
-			),
-			report("state=working:app=omp"),
-			report("state=done:app=omp"),
-			report(`state=error:app=omp:msg=${Buffer.from("boom").toString("base64")}`),
-			report("state=error:app=omp"),
+			status("working"),
+			status("blocked", "Which branch? main or dev?", "question"),
+			status("working"),
+			status("done"),
+			status("error", "boom"),
+			status("error"),
 		]);
 	});
 
@@ -98,7 +96,7 @@ describe("run status OSC 7501 reporting", () => {
 		writes.length = 0;
 		initProgramStatus();
 		setRunStatus({ state: "idle" });
-		expect(writes).toEqual([report("state=idle:app=omp")]);
+		expect(writes).toEqual([status("idle")]);
 	});
 
 	it("clears the record when turned off and reports the current status when turned back on", () => {
@@ -109,78 +107,70 @@ describe("run status OSC 7501 reporting", () => {
 		holdBlockedStatus({ state: "blocked", kind: "permission" });
 		setProgramStatusEnabled(true);
 
-		expect(writes).toEqual([CLEAR, report("state=blocked:kind=permission:app=omp")]);
+		expect(writes).toEqual([CLEAR, status("blocked", undefined, "permission")]);
 	});
 
 	it("re-sends prompt-invalidated working and blocked records but never repeats a done result", () => {
 		setRunStatus({ state: "working" });
 		resendProgramStatus();
-		const release = holdBlockedStatus({ state: "blocked", kind: "permission", msg: "Approve the command?" });
+		const release = holdBlockedStatus({
+			state: "blocked",
+			kind: "permission",
+			msg: "Approve the command?",
+		});
 		resendProgramStatus();
 		release();
 		setRunStatus({ state: "done" });
 		resendProgramStatus();
 
 		expect(writes).toEqual([
-			report("state=working:app=omp"),
-			report("state=working:app=omp"),
-			report(`state=blocked:kind=permission:app=omp:msg=${Buffer.from("Approve the command?").toString("base64")}`),
-			report(`state=blocked:kind=permission:app=omp:msg=${Buffer.from("Approve the command?").toString("base64")}`),
-			report("state=working:app=omp"),
-			report("state=done:app=omp"),
+			status("working"),
+			status("working"),
+			status("blocked", "Approve the command?", "permission"),
+			status("blocked", "Approve the command?", "permission"),
+			status("working"),
+			status("done"),
 		]);
 	});
 
 	it("reports the newest open wait over the run's own transitions, then the run's current status", () => {
-		const blocked = (msg: string) =>
-			report(`state=blocked:kind=question:app=omp:msg=${Buffer.from(msg).toString("base64")}`);
 		setRunStatus({ state: "working" });
-		const first = holdBlockedStatus({ state: "blocked", kind: "question", msg: "Use Postgres?" });
+		const first = question("Use Postgres?");
 		// The run ends under the open wait: the user is still being asked.
 		setRunStatus({ state: "done" });
-		const second = holdBlockedStatus({ state: "blocked", kind: "question", msg: "Deploy now?" });
+		const second = question("Deploy now?");
 		second();
 		first();
 
 		expect(writes).toEqual([
-			report("state=working:app=omp"),
-			blocked("Use Postgres?"),
-			blocked("Deploy now?"),
-			blocked("Use Postgres?"),
-			report("state=done:app=omp"),
+			status("working"),
+			status("blocked", "Use Postgres?", "question"),
+			status("blocked", "Deploy now?", "question"),
+			status("blocked", "Use Postgres?", "question"),
+			status("done"),
 		]);
 	});
 
-	it("boots with a command-line prompt as working, never idle, and settles to idle only when no run reported", () => {
+	it.each([false, true])("holds startup as working until settlement (turn ran=%s)", ran => {
 		disposeProgramStatus();
 		writes.length = 0;
-
-		// The prompt runs: its own `working` and `done` replace the startup hold.
 		initProgramStatus({ startupRun: true });
-		setProgramStatusEnabled(true);
-		setRunStatus({ state: "working" });
-		setRunStatus({ state: "done" });
-		settleStartupRun();
-		expect(writes).toEqual([report("state=working:app=omp"), report("state=done:app=omp")]);
-
-		disposeProgramStatus();
-		writes.length = 0;
-
-		// The prompt fails before its turn starts: the hold goes back to idle.
-		initProgramStatus({ startupRun: true });
-		// The title separator shows the hold too, not only the record.
 		expect(titleGenerator.setTerminalTitleState).toHaveBeenLastCalledWith("working");
 		setProgramStatusEnabled(true);
+		if (ran) {
+			setRunStatus({ state: "working" });
+			setRunStatus({ state: "done" });
+		}
 		settleStartupRun();
-		expect(writes).toEqual([report("state=working:app=omp"), report("state=idle:app=omp")]);
+		expect(writes).toEqual([status("working"), status(ran ? "done" : "idle")]);
 	});
 
-	it("keeps prompt navigation before negotiation and suppresses redraws only after confirmation", () => {
-		const bubble = new UserMessageComponent("Run sleep 15");
-		const marked = () => bubble.render(40).join("").includes("\x1b]133;A\x07");
+	it("keeps prompt navigation before negotiation and suppresses prompt marks only after confirmation", () => {
+		// User messages can mark their scrollback rows while this reads true.
+		const marked = () => promptZonesEnabled();
 
 		// An unknown terminal may ignore OSC 7501; `agent_start` reports
-		// working before this bubble's first paint.
+		// working before the bubble reaches scrollback.
 		setRunStatus({ state: "working" });
 		expect(marked()).toBe(true);
 		setProgramStatusSupported(true);
@@ -199,7 +189,10 @@ describe("run status OSC 7501 reporting", () => {
 		setRunStatus({ state: "done" });
 		expect(marked()).toBe(true);
 		// A dialog opened after the run settled holds a droppable `blocked` record too.
-		const releaseIdle = holdBlockedStatus({ state: "blocked", kind: "permission" });
+		const releaseIdle = holdBlockedStatus({
+			state: "blocked",
+			kind: "permission",
+		});
 		expect(marked()).toBe(false);
 		releaseIdle();
 		expect(marked()).toBe(true);

@@ -60,8 +60,8 @@ use bstr::{BStr, BString, ByteSlice};
 use parking_lot::{MappedMutexGuard, Mutex, MutexGuard};
 use windows_sys::Win32::{
 	Foundation::{
-		ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, HANDLE, HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE,
-		NTSTATUS, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
+		ERROR_INVALID_PARAMETER, ERROR_MORE_DATA, FILETIME, HANDLE, HANDLE_FLAG_INHERIT,
+		INVALID_HANDLE_VALUE, NTSTATUS, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT,
 	},
 	System::{
 		Console::{
@@ -76,12 +76,13 @@ use windows_sys::Win32::{
 			JobObjectBasicAccountingInformation, JobObjectBasicProcessIdList,
 			QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
 		},
+		ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS},
 		SystemInformation::GetSystemDirectoryW,
 		Threading::{
 			CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT,
 			CreateEventW, CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
-			GetExitCodeProcess, INFINITE, InitializeProcThreadAttributeList, OpenProcess,
-			PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
+			GetExitCodeProcess, GetProcessTimes, INFINITE, InitializeProcThreadAttributeList,
+			OpenProcess, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
 			PROCESS_INFORMATION, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 			PROCESS_SUSPEND_RESUME, QueryFullProcessImageNameW, ResumeThread, STARTF_USESTDHANDLES,
 			STARTUPINFOEXW, STARTUPINFOW, SetEvent, TerminateProcess, UpdateProcThreadAttribute,
@@ -92,7 +93,9 @@ use windows_sys::Win32::{
 
 use super::{Dir, Leftover, Sessions, Shared, child_end};
 use crate::{
-	bash::{EnvView, ExitStatus, ExtProc, OsHandle, PgroupSpec, Signal, SpawnSpec, StdioSpec},
+	bash::{
+		EnvView, ExitStatus, ExtProc, OsHandle, PgroupSpec, ProcUsage, Signal, SpawnSpec, StdioSpec,
+	},
 	sys::{
 		cmdline,
 		job::{self, JobOps, JobPause},
@@ -522,8 +525,8 @@ impl Console {
 		let mut hpc: HPCON = 0;
 		// No `PSEUDOCONSOLE_INHERIT_CURSOR`: only with it does the console
 		// host query the cursor (`ESC[6n`) and wait for the reply before its
-		// clients run (the hang `omp-natives`' `pty.rs` answers for
-		// portable-pty, which sets it), so the discarded output needs none.
+		// clients run (the hang `omp-natives`' `pty.rs` answers for its
+		// pseudoconsole, which sets it), so the discarded output needs none.
 		// SAFETY: open handles (the console host duplicates them) and a
 		// writable `hpc`.
 		let hr =
@@ -672,6 +675,8 @@ fn is_system_find(path: &BStr) -> bool {
 
 /// Application name and mutable command line (both NUL-terminated).
 fn command(path: &BStr, argv: &[BString]) -> io::Result<(Vec<u16>, Vec<u16>)> {
+	let file = program(path)?;
+	let path = BStr::new(file.as_os_str().as_encoded_bytes());
 	let mut line = if cmdline::is_batch(path) {
 		cmdline::batch_command_line(path, argv.get(1..).unwrap_or_default())
 	} else if argv.is_empty() {
@@ -689,6 +694,16 @@ fn command(path: &BStr, argv: &[BString]) -> io::Result<(Vec<u16>, Vec<u16>)> {
 		wide(path)?
 	};
 	Ok((app, line))
+}
+
+/// The host file `path` runs, which decides how it is started: its host
+/// spelling ([`crate::sys::host_path`]: Git's `/usr/bin/env`), and for a
+/// missing `name` the `name.exe` a lookup found ([`omp_vfs::msys::with_exe`]);
+/// `CreateProcessW` adds no extension.
+fn program(path: &BStr) -> io::Result<std::path::PathBuf> {
+	let host = crate::sys::host_path(path)?;
+	Ok(omp_vfs::msys::with_exe(&host, |p| std::fs::metadata(p).map(|_| p.to_path_buf()))
+		.unwrap_or_else(|_| host.into_owned()))
 }
 
 /// `CREATE_UNICODE_ENVIRONMENT` block: `K=V\0…\0`, sorted by name without
@@ -920,7 +935,7 @@ pub(super) fn spawn(shared: &Arc<Shared>, spec: SpawnSpec<'_>) -> io::Result<Box
 	let argv = bridge_fds(argv, extra_fds, &mut pumps)?;
 	let (app, mut line) = command(path, &argv)?;
 	let env = env_block(env)?;
-	let cwd = wide(cwd)?;
+	let cwd = wide(BStr::new(crate::sys::host_path(cwd)?.as_os_str().as_encoded_bytes()))?;
 	let job = shared
 		.state
 		.job_for(pgroup, || JobConsole::new(shared.config.sessions, lineage.detached))?;
@@ -1174,6 +1189,10 @@ impl WinProc {
 }
 
 impl ExtProc for WinProc {
+	fn take_custody(&mut self) {
+		self.detached = false;
+	}
+
 	fn pid(&self) -> u32 {
 		self.pid
 	}
@@ -1213,6 +1232,46 @@ impl ExtProc for WinProc {
 	fn cont(&mut self) -> io::Result<()> {
 		let job = &self.inner.job;
 		job.pause.lock().resume(&Ops(job))
+	}
+
+	/// The process's CPU times and peak working set, read through the
+	/// process handle this keeps open (Windows counts no other `rusage`
+	/// fields; its page faults are all one kind).
+	fn usage(&mut self) -> Option<ProcUsage> {
+		if !self.tracker.lock().collected() {
+			return None;
+		}
+		let process = raw(&self.inner.process);
+		let [mut created, mut exited, mut kernel, mut user] = [FILETIME::default(); 4];
+		// SAFETY: our process handle; the four FILETIMEs are writable.
+		let timed = unsafe {
+			GetProcessTimes(process, &raw mut created, &raw mut exited, &raw mut kernel, &raw mut user)
+		} != 0;
+		// 100 ns ticks.
+		let ns =
+			|t: FILETIME| ((u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime)) * 100;
+		let size = size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+		let mut memory = PROCESS_MEMORY_COUNTERS { cb: size, ..PROCESS_MEMORY_COUNTERS::default() };
+		// SAFETY: our process handle; `memory` is a writable struct of `size`.
+		let counted = unsafe { K32GetProcessMemoryInfo(process, &raw mut memory, size) } != 0;
+		if !timed && !counted {
+			return None;
+		}
+		Some(ProcUsage {
+			user_ns: if timed { ns(user) } else { 0 },
+			sys_ns: if timed { ns(kernel) } else { 0 },
+			max_rss: if counted {
+				memory.PeakWorkingSetSize as u64
+			} else {
+				0
+			},
+			minor_faults: if counted {
+				u64::from(memory.PageFaultCount)
+			} else {
+				0
+			},
+			..ProcUsage::default()
+		})
 	}
 }
 

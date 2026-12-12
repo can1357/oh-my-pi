@@ -9,348 +9,209 @@ import type { BundledPiEntry } from "../../scripts/legacy-pi-virtual-module";
 
 const bundledEntries = await collectBundledPiEntries();
 const bundledModuleKeys = new Set(bundledEntries.map(entry => entry.key));
+const compiledOverrides = __buildLegacyPiPackageRootOverrides(true, bundledModuleKeys);
 
-async function runRegistryProbe(entries: BundledPiEntry[], source: string): Promise<unknown> {
-	// Bare package imports in the generated registry need the workspace links.
-	const packageRoot = path.join(path.dirname(url.fileURLToPath(import.meta.url)), "..", "..");
-	const registryPath = path.join(packageRoot, `.probe-legacy-pi-${Bun.randomUUIDv7()}.ts`);
+/** Renders a registry over `source`, imports it, and returns its `observed` export. */
+async function runRegistryProbe(entries: BundledPiEntry[], source: string, dir = path.join(import.meta.dir, "../..")) {
+	// Bare package imports in the generated registry need the workspace links (package dir by default).
+	const registryPath = path.join(dir, `.probe-legacy-pi-${Bun.randomUUIDv7()}.ts`);
 	await Bun.write(registryPath, `${__renderLegacyPiVirtualModule(entries)}\n${source}\n`);
 	try {
 		// Runtime-selected registry filename: static imports cannot exercise its generated module.
-		const registry = await import(url.pathToFileURL(registryPath).href);
-		return registry.observed;
+		return (await import(url.pathToFileURL(registryPath).href)).observed;
 	} finally {
 		await fs.rm(registryPath, { force: true });
 	}
 }
 
-// Regression for issue #3442: extension validation in compiled-binary mode
-// failed to resolve `@earendil-works/pi-ai/oauth` because the override map
-// only covered bare package roots — every non-wildcard subpath fell through
-// to `Bun.resolveSync`, which bunfs can't satisfy on Bun 1.3.14+, then the
-// `rewriteLegacyPiImports` catch left the original specifier in place and
-// Bun's native resolver couldn't find a peer install. The build plugin now
-// derives every module key from current package exports, so subpaths route to
-// the same `omp-legacy-pi-bundled:` virtual namespace as package roots without
-// a generated registry or duplicate key list.
+function entriesFor(...keys: string[]): BundledPiEntry[] {
+	return keys.map(key => {
+		const entry = bundledEntries.find(candidate => candidate.key === key);
+		if (!entry) throw new Error(`${key} is missing from the bundled registry`);
+		return entry;
+	});
+}
+
+const loader = (key: string) => `await BUNDLED_PI_MODULE_LOADERS[${JSON.stringify(key)}]()`;
+
+// Issue #3442: compiled-mode override maps covered only package roots, so subpaths such as
+// `@earendil-works/pi-ai/oauth` fell through to bunfs. Every exported module key now routes to
+// the `omp-legacy-pi-bundled:` virtual namespace.
 describe("legacy pi compat compiled-mode subpath overrides (issue #3442)", () => {
 	it("does not evaluate unrelated host modules while loading the registry", async () => {
-		using tempDir = TempDir.createSync("@omp-legacy-pi-loaders-");
-		const alphaPath = path.join(tempDir.path(), "alpha.ts");
-		const betaPath = path.join(tempDir.path(), "beta.ts");
-		const registryPath = path.join(tempDir.path(), "registry.ts");
-		await Bun.write(alphaPath, 'Reflect.set(globalThis, "__alphaLoads", 1);\nexport const value = "alpha";\n');
-		await Bun.write(betaPath, 'Reflect.set(globalThis, "__betaLoads", 1);\nexport const value = "beta";\n');
-		const registry = __renderLegacyPiVirtualModule([
-			{ key: "alpha", binding: "bundledAlpha", importSpecifier: url.pathToFileURL(alphaPath).href },
-			{ key: "beta", binding: "bundledBeta", importSpecifier: url.pathToFileURL(betaPath).href },
-		]);
-		await Bun.write(
-			registryPath,
-			`${registry}
-export const beforeAlpha = Reflect.get(globalThis, "__alphaLoads") ?? 0;
-export const beforeBeta = Reflect.get(globalThis, "__betaLoads") ?? 0;
-await BUNDLED_PI_MODULE_LOADERS.alpha();
-export const afterAlpha = Reflect.get(globalThis, "__alphaLoads") ?? 0;
-export const betaAfterAlpha = Reflect.get(globalThis, "__betaLoads") ?? 0;
-await BUNDLED_PI_MODULE_LOADERS.beta();
-export const finalAlpha = Reflect.get(globalThis, "__alphaLoads") ?? 0;
-export const finalBeta = Reflect.get(globalThis, "__betaLoads") ?? 0;
-`,
-		);
-		Reflect.deleteProperty(globalThis, "__alphaLoads");
-		Reflect.deleteProperty(globalThis, "__betaLoads");
+		using tempDir = TempDir.createSync("omp-legacy-pi-loaders-");
+		const modules = ["alpha", "beta"].map(key => {
+			const file = tempDir.join(`${key}.ts`);
+			return { key, file, entry: { key, binding: `bundled_${key}`, importSpecifier: url.pathToFileURL(file).href } };
+		});
+		for (const { key, file } of modules) await Bun.write(file, `Reflect.set(globalThis, "__${key}Loads", 1);\n`);
+		const counts =
+			'export const observed = []; const snap = () => observed.push(["alpha", "beta"].map(k => Reflect.get(globalThis, "__" + k + "Loads") ?? 0));';
+		const clear = () => modules.forEach(({ key }) => Reflect.deleteProperty(globalThis, `__${key}Loads`));
+		clear();
 		try {
-			// The generated registry has a runtime-selected temp path; importing it is the loading boundary under test.
-			const observed = await import(url.pathToFileURL(registryPath).href);
-			expect([
-				observed.beforeAlpha,
-				observed.beforeBeta,
-				observed.afterAlpha,
-				observed.betaAfterAlpha,
-				observed.finalAlpha,
-				observed.finalBeta,
-			]).toEqual([0, 0, 1, 0, 1, 1]);
+			const observed = await runRegistryProbe(
+				modules.map(module => module.entry),
+				`${counts}\nsnap();\n${loader("alpha")};\nsnap();\n${loader("beta")};\nsnap();`,
+				tempDir.path(),
+			);
+			expect(observed).toEqual([
+				[0, 0],
+				[1, 0],
+				[1, 1],
+			]);
 		} finally {
-			Reflect.deleteProperty(globalThis, "__alphaLoads");
-			Reflect.deleteProperty(globalThis, "__betaLoads");
+			clear();
 		}
 	});
 
-	it("serves @oh-my-pi/pi-ai/oauth through the bundled virtual namespace in compiled mode", () => {
-		const overrides = __buildLegacyPiPackageRootOverrides(true, bundledModuleKeys);
-		expect(overrides["@oh-my-pi/pi-ai/oauth"]).toBe("omp-legacy-pi-bundled:@oh-my-pi/pi-ai/oauth");
-	});
-
-	it("loads utility root-wildcard subpaths used by external image-link extensions", async () => {
-		const keys = ["@oh-my-pi/pi-utils/lru", "@oh-my-pi/pi-utils/marked"] as const;
-		const entries = bundledEntries.filter(entry => (keys as readonly string[]).includes(entry.key));
-		expect(entries.map(entry => entry.key).sort()).toEqual([...keys]);
-
-		const observed = await runRegistryProbe(
-			entries,
-			`const { Lexer } = await BUNDLED_PI_MODULE_LOADERS["@oh-my-pi/pi-utils/marked"]();
-const { LRUCache } = await BUNDLED_PI_MODULE_LOADERS["@oh-my-pi/pi-utils/lru"]();
+	it.each([
+		{
+			// External image-link extensions.
+			name: "utility root-wildcard subpaths",
+			keys: ["@oh-my-pi/pi-utils/lru", "@oh-my-pi/pi-utils/marked"],
+			source: `const { Lexer } = ${loader("@oh-my-pi/pi-utils/marked")};
+const { LRUCache } = ${loader("@oh-my-pi/pi-utils/lru")};
 const cache = new LRUCache({ max: 1 });
 cache.set("image", "photo.png");
-const paragraph = Lexer.lex("[photo.png](file:///tmp/photo.png)")[0];
-export const observed = {
-	cachedImage: cache.get("image"),
-	link: paragraph.tokens.map(token => ({ type: token.type, text: token.text, href: token.href })),
-};`,
-		);
-		expect(observed).toEqual({
-			cachedImage: "photo.png",
-			link: [{ type: "link", text: "photo.png", href: "file:///tmp/photo.png" }],
-		});
-		const overrides = __buildLegacyPiPackageRootOverrides(true, bundledModuleKeys);
-		for (const key of keys) expect(overrides[key]).toBe(`omp-legacy-pi-bundled:${key}`);
-	});
-
-	it("loads exported .js utility aliases from the same host modules", async () => {
-		const keys = [
-			"@oh-my-pi/pi-utils/lru",
-			"@oh-my-pi/pi-utils/lru.js",
-			"@oh-my-pi/pi-utils/marked",
-			"@oh-my-pi/pi-utils/marked.js",
-		];
-		const entries = bundledEntries.filter(entry => keys.includes(entry.key));
-		expect(entries.map(entry => entry.key).sort()).toEqual(keys);
-
-		const observed = await runRegistryProbe(
-			entries,
-			`const marked = await BUNDLED_PI_MODULE_LOADERS["@oh-my-pi/pi-utils/marked"]();
-const markedJs = await BUNDLED_PI_MODULE_LOADERS["@oh-my-pi/pi-utils/marked.js"]();
-const lru = await BUNDLED_PI_MODULE_LOADERS["@oh-my-pi/pi-utils/lru"]();
-const lruJs = await BUNDLED_PI_MODULE_LOADERS["@oh-my-pi/pi-utils/lru.js"]();
-const cache = new lruJs.LRUCache({ max: 1 });
-cache.set("image", "photo.png");
-export const observed = {
-	sharedLexer: markedJs.Lexer === marked.Lexer,
-	sharedCache: lruJs.LRUCache === lru.LRUCache,
-	text: markedJs.Lexer.lex(cache.get("image"))[0].text,
-};`,
-		);
-		expect(observed).toEqual({ sharedLexer: true, sharedCache: true, text: "photo.png" });
-		const overrides = __buildLegacyPiPackageRootOverrides(true, bundledModuleKeys);
-		for (const key of keys) expect(overrides[key]).toBe(`omp-legacy-pi-bundled:${key}`);
-	});
-
-	it("expands wildcard exports for concrete on-disk targets (issue #3442 follow-up)", () => {
-		// `pi-ai/oauth/anthropic` is exposed via the `./oauth/*` wildcard export;
-		// the original fix only bundled non-wildcard subpaths, so peer-only plugins
-		// importing `@(scope)/pi-ai/oauth/anthropic` (remapped via PI_SUBPATH_REMAPS
-		// from `@mariozechner/pi-ai/utils/oauth/anthropic`) still hit the bunfs
-		// fall-through. The generator now globs each wildcard's source pattern
-		// and registers every concrete `.ts` match against the virtual namespace.
-		const overrides = __buildLegacyPiPackageRootOverrides(true, bundledModuleKeys);
-		expect(overrides["@oh-my-pi/pi-ai/oauth/anthropic"]).toBe(
-			"omp-legacy-pi-bundled:@oh-my-pi/pi-ai/oauth/anthropic",
-		);
-		// Sanity: the wildcard expansion also reaches deeper subroots so plugins
-		// pinned to e.g. `@oh-my-pi/pi-ai/providers/openai` keep resolving.
-		expect(bundledModuleKeys.has("@oh-my-pi/pi-ai/oauth/anthropic")).toBe(true);
-		expect(bundledModuleKeys.has("@oh-my-pi/pi-ai/oauth/openai-codex")).toBe(true);
-	});
-
-	it("actually loads the shim's shared Pi translation through the bundled registry", async () => {
-		// The legacy shim performs the same Pi arg translation as the modern
-		// bridge and imports the shared helpers rather than copying them. Those
-		// use the explicit single-segment `providers/cursor-pi-args` target; wildcard
-		// exports may also match nested paths, whose registry coverage is tested below.
-		//
-		// Executing the generated registry is the contract — a key present in the
-		// override map still proves nothing if the module cannot be imported.
-		const key = "@oh-my-pi/pi-ai/providers/cursor-pi-args";
-		const entry = bundledEntries.find(candidate => candidate.key === key);
-		expect(entry).toBeDefined();
-
-		expect(
-			await runRegistryProbe(
-				[entry!],
-				`const mod = await BUNDLED_PI_MODULE_LOADERS[${JSON.stringify(key)}]();
+export const observed = [cache.get("image"), Lexer.lex("[photo.png](file:///tmp/photo.png)")[0].tokens.map(t => [t.type, t.text, t.href])];`,
+			expected: ["photo.png", [["link", "photo.png", "file:///tmp/photo.png"]]],
+		},
+		{
+			name: "exported .js utility aliases sharing host modules",
+			keys: [
+				"@oh-my-pi/pi-utils/lru",
+				"@oh-my-pi/pi-utils/lru.js",
+				"@oh-my-pi/pi-utils/marked",
+				"@oh-my-pi/pi-utils/marked.js",
+			],
+			source: `export const observed = [
+	(${loader("@oh-my-pi/pi-utils/marked.js")}).Lexer === (${loader("@oh-my-pi/pi-utils/marked")}).Lexer,
+	(${loader("@oh-my-pi/pi-utils/lru.js")}).LRUCache === (${loader("@oh-my-pi/pi-utils/lru")}).LRUCache,
+];`,
+			expected: [true, true],
+		},
+		{
+			// The legacy shim imports the shared Pi arg translation rather than copying it.
+			name: "the shim's shared Pi translation",
+			keys: ["@oh-my-pi/pi-ai/providers/cursor-pi-args"],
+			source: `const mod = ${loader("@oh-my-pi/pi-ai/providers/cursor-pi-args")};
 export const observed = [mod.piEscapeRegexLiteral("a.b*c"), mod.piJoinPath("src", "*.ts")];`,
-			),
-		).toEqual(["a\\.b\\*c", path.join("src", "*.ts")]);
-
-		const overrides = __buildLegacyPiPackageRootOverrides(true, bundledModuleKeys);
-		expect(overrides[key]).toBe(`omp-legacy-pi-bundled:${key}`);
-	});
-
-	it("loads catalog root and provider-model exports from the bundled graph", async () => {
-		const root = bundledEntries.find(entry => entry.key === "@oh-my-pi/pi-catalog");
-		const provider = bundledEntries.find(entry => entry.key === "@oh-my-pi/pi-catalog/provider-models");
-		if (!root || !provider) throw new Error("Catalog imports are missing from the bundled registry");
-
-		const observed = await runRegistryProbe(
-			[root, provider],
-			`const catalog = await BUNDLED_PI_MODULE_LOADERS["@oh-my-pi/pi-catalog"]();
-const providers = await BUNDLED_PI_MODULE_LOADERS["@oh-my-pi/pi-catalog/provider-models"]();
+			expected: ["a\\.b\\*c", path.join("src", "*.ts")],
+		},
+		{
+			name: "catalog root and provider-model exports",
+			keys: ["@oh-my-pi/pi-catalog", "@oh-my-pi/pi-catalog/provider-models"],
+			source: `const catalog = ${loader("@oh-my-pi/pi-catalog")};
+const providers = ${loader("@oh-my-pi/pi-catalog/provider-models")};
 const result = await catalog.createModelManager(providers.anthropicModelManagerOptions()).refresh("offline");
 export const observed = result.models.some(model => model.id === "claude-fable-5");`,
-		);
-		expect(observed).toBe(true);
-	});
-
-	it("loads catalog build exports through the bundled registry in compiled mode", async () => {
-		const key = "@oh-my-pi/pi-catalog/build";
-		const entry = bundledEntries.find(candidate => candidate.key === key);
-		if (!entry) throw new Error("Catalog build import is missing from the bundled registry");
-
-		const observed = await runRegistryProbe(
-			[entry],
-			`const { buildModel } = await BUNDLED_PI_MODULE_LOADERS[${JSON.stringify(key)}]();
-export const observed = buildModel({
-	id: "custom-model",
-	name: "OpenAI: Sample (latest)",
-	api: "openai-completions",
-	provider: "custom",
-	baseUrl: "https://api.example.com/v1",
-	reasoning: false,
-	input: ["text"],
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-	contextWindow: 128000,
-	maxTokens: 8192,
+			expected: true,
+		},
+		{
+			name: "catalog build exports",
+			keys: ["@oh-my-pi/pi-catalog/build"],
+			source: `export const observed = (${loader("@oh-my-pi/pi-catalog/build")}).buildModel({
+	id: "custom-model", name: "OpenAI: Sample (latest)", api: "openai-completions", provider: "custom",
+	baseUrl: "https://api.example.com/v1", reasoning: false, input: ["text"],
+	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 128000, maxTokens: 8192,
 }).name;`,
-		);
-		expect(observed).toBe("Sample");
-		const overrides = __buildLegacyPiPackageRootOverrides(true, bundledModuleKeys);
-		expect(overrides[key]).toBe(`omp-legacy-pi-bundled:${key}`);
+			expected: "Sample",
+		},
+		{
+			// Extension nodes must share the host pi-tui's reactive runtime, theme and painter registries.
+			name: "pi-tui's root, JSX runtime and nested modules",
+			keys: [
+				"@oh-my-pi/pi-tui",
+				"@oh-my-pi/pi-tui/jsx-runtime",
+				"@oh-my-pi/pi-tui/theme/runtime",
+				"@oh-my-pi/pi-tui/term/painters/md",
+			],
+			source: `const ui = ${loader("@oh-my-pi/pi-tui")};
+const runtime = ${loader("@oh-my-pi/pi-tui/jsx-runtime")};
+export const observed = [ui.isUiNode(runtime.jsx("text", { text: "x" })), typeof (${loader("@oh-my-pi/pi-tui/theme/runtime")}).currentTheme];`,
+			expected: [true, "function"],
+		},
+	])("loads $name through the bundled registry", async ({ keys, source, expected }) => {
+		expect(await runRegistryProbe(entriesFor(...keys), source)).toEqual(expected);
 	});
 
-	it("expands web search provider wildcard exports for compiled plugin imports", () => {
-		const overrides = __buildLegacyPiPackageRootOverrides(true, bundledModuleKeys);
-		const providerKeys = [
-			"@oh-my-pi/pi-coding-agent/web/search/providers/xai",
-			"@oh-my-pi/pi-coding-agent/web/search/providers/tinyfish",
-			"@oh-my-pi/pi-coding-agent/web/search/providers/firecrawl",
-			"@oh-my-pi/pi-coding-agent/web/search/providers/duckduckgo",
-		] as const;
-
-		for (const key of providerKeys) {
-			expect(bundledModuleKeys.has(key)).toBe(true);
-			expect(overrides[key]).toBe(`omp-legacy-pi-bundled:${key}`);
-		}
-	});
-
-	it("serves coding-agent registry wildcard exports in compiled mode", () => {
-		const key = "@oh-my-pi/pi-coding-agent/registry/agent-registry";
-		const overrides = __buildLegacyPiPackageRootOverrides(true, bundledModuleKeys);
+	it.each([
+		"@oh-my-pi/pi-ai/oauth",
+		// Wildcard exports expand to concrete on-disk targets (#3442 follow-up).
+		"@oh-my-pi/pi-ai/oauth/anthropic",
+		"@oh-my-pi/pi-ai/oauth/openai-codex",
+		"@oh-my-pi/pi-coding-agent/web/search/providers/xai",
+		"@oh-my-pi/pi-coding-agent/web/search/providers/tinyfish",
+		"@oh-my-pi/pi-coding-agent/web/search/providers/firecrawl",
+		"@oh-my-pi/pi-coding-agent/web/search/providers/duckduckgo",
+		"@oh-my-pi/pi-coding-agent/registry/agent-registry",
+		// `*` matches across `/`; a real extension (`quota-hud.ts`) broke on this nested key.
+		"@oh-my-pi/pi-coding-agent/slash-commands/helpers/active-oauth-account",
+	])("bundles %s behind its virtual specifier", key => {
 		expect(bundledModuleKeys.has(key)).toBe(true);
-		expect(overrides[key]).toBe(`omp-legacy-pi-bundled:${key}`);
+		expect(compiledOverrides[key]).toBe(`omp-legacy-pi-bundled:${key}`);
 	});
 
-	it("keeps coding-agent's root catch-all wildcards (./* / ./*.js) out of the bundle", () => {
-		// coding-agent exposes CLI entrypoints at the root; importing one from
-		// the virtual registry would expand the binary entry's transitive graph.
-		expect(bundledModuleKeys.has("@oh-my-pi/pi-coding-agent/cli")).toBe(false);
-		expect(bundledModuleKeys.has("@oh-my-pi/pi-coding-agent/main")).toBe(false);
-		expect(bundledModuleKeys.has("@oh-my-pi/pi-coding-agent/cli.js")).toBe(false);
-		expect(bundledModuleKeys.has("@oh-my-pi/pi-coding-agent/main.js")).toBe(false);
+	it.each([
+		// coding-agent's root catch-all wildcards would pull the binary entry's whole graph.
+		"@oh-my-pi/pi-coding-agent/cli",
+		"@oh-my-pi/pi-coding-agent/main",
+		"@oh-my-pi/pi-coding-agent/cli.js",
+		"@oh-my-pi/pi-coding-agent/main.js",
+		// Worker entries throw without `parentPort` on the main thread (#3508).
+		"@oh-my-pi/pi-coding-agent/eval/js/worker-entry",
+	])("keeps %s out of the bundle", key => {
+		expect(bundledModuleKeys.has(key)).toBe(false);
 	});
 
-	it("does not bundle main-thread-unsafe worker entrypoints", () => {
-		// Worker entry modules throw at top level unless `parentPort` exists.
-		// The compiled legacy registry is imported on the main thread while
-		// validating plugin extensions, so enumerating these files recreates the
-		// `js worker-entry: missing parentPort` failure from #3508.
-		expect(bundledModuleKeys.has("@oh-my-pi/pi-coding-agent/eval/js/worker-entry")).toBe(false);
-	});
-
-	it("maps every bundled key (minus shimmed roots + typebox) to its virtual specifier in compiled mode", () => {
-		const overrides = __buildLegacyPiPackageRootOverrides(true, bundledModuleKeys);
-		const missing: string[] = [];
-		for (const key of bundledModuleKeys) {
-			// pi-ai/pi-coding-agent/pi-tui roots intentionally use the legacy compat
-			// shims (they re-attach `Type`, `defineTool`, `decodeKittyPrintable`, etc.
-			// dropped from the canonical package surfaces); typebox is served via
-			// TYPEBOX_SHIM_PATH.
-			if (
-				key === "@oh-my-pi/pi-ai" ||
-				key === "@oh-my-pi/pi-coding-agent" ||
-				key === "@oh-my-pi/pi-tui" ||
-				key === "typebox"
-			)
-				continue;
-			if (overrides[key] !== `omp-legacy-pi-bundled:${key}`) {
-				missing.push(key);
-			}
-		}
+	it("maps every bundled key except shimmed roots and typebox to its virtual specifier", () => {
+		// pi-ai/pi-coding-agent roots use the legacy shims; typebox is served via TYPEBOX_SHIM_PATH.
+		const shimmed = new Set(["@oh-my-pi/pi-ai", "@oh-my-pi/pi-coding-agent", "typebox"]);
+		const missing = [...bundledModuleKeys].filter(
+			key => !shimmed.has(key) && compiledOverrides[key] !== `omp-legacy-pi-bundled:${key}`,
+		);
 		expect(missing).toEqual([]);
+		expect(compiledOverrides).not.toHaveProperty("typebox");
 	});
 
 	it("does not register subpath overrides in dev/install mode", () => {
 		const overrides = __buildLegacyPiPackageRootOverrides(false);
 		expect(overrides).not.toHaveProperty("@oh-my-pi/pi-ai/oauth");
 		expect(overrides).not.toHaveProperty("@oh-my-pi/pi-coding-agent/tools");
-		// Dev keeps only the historical shim entries so canonical subpath
-		// imports continue to flow through `Bun.resolveSync` against the live
-		// monorepo / installed `node_modules` tree.
 	});
 
-	it("never emits a virtual specifier for typebox via the override map", () => {
-		// typebox is routed through `TYPEBOX_SHIM_PATH` + a dedicated onResolve
-		// hook; mirroring it in the override map would double-register and the
-		// virtual loader would race the dedicated shim path.
-		const overrides = __buildLegacyPiPackageRootOverrides(true, bundledModuleKeys);
-		expect(overrides).not.toHaveProperty("typebox");
-	});
-
-	it("bundles nested wildcard subpaths so a compiled extension can import them", () => {
-		// Node matches `*` in an `exports` pattern across `/`, so
-		// `./slash-commands/*` genuinely serves
-		// `slash-commands/helpers/active-oauth-account`. Enumerating only the
-		// top level left every nested key out of the compiled registry, so the
-		// import resolved from source and failed inside a binary — which is how
-		// a real extension (`quota-hud.ts`) broke on this exact specifier.
-		expect(bundledModuleKeys.has("@oh-my-pi/pi-coding-agent/slash-commands/helpers/active-oauth-account")).toBe(true);
-	});
-
-	it("loads pi-tui native/* modules through the bundled registry in compiled mode (issue #14834)", async () => {
-		// `native/*` was only reachable through pi-tui's root `./*` catch-all, which
-		// the generator skips, so extensions importing it failed inside the binary.
-		const keys = ["@oh-my-pi/pi-tui/native/overlay", "@oh-my-pi/pi-tui/native/spans"] as const;
-		const entries = bundledEntries.filter(entry => (keys as readonly string[]).includes(entry.key));
-		expect(entries.map(entry => entry.key).sort()).toEqual([...keys]);
+	it("registers the explicit cli-commands export in the bundled registry (issue #22254)", async () => {
+		// The explicit `./cli-commands` export is what puts the module in the registry;
+		// `coding-agent`'s skipped root `./*` never served it, so an extension importing
+		// `@oh-my-pi/pi-coding-agent/cli-commands` from a compiled binary found no loader.
+		const key = "@oh-my-pi/pi-coding-agent/cli-commands";
+		const entry = bundledEntries.find(candidate => candidate.key === key);
+		if (!entry) throw new Error("Cli-commands import is missing from the bundled registry");
 
 		const observed = await runRegistryProbe(
-			entries,
-			`const { actionBar, actionButton } = await BUNDLED_PI_MODULE_LOADERS["@oh-my-pi/pi-tui/native/overlay"]();
-const { plainLine } = await BUNDLED_PI_MODULE_LOADERS["@oh-my-pi/pi-tui/native/spans"]();
-export const observed = { role: actionBar([actionButton("Go", "go")]).p.role, line: plainLine("\\x1b[1ma\\n b\\x1b[0m") };`,
+			[entry],
+			`const { isSubcommand } = await BUNDLED_PI_MODULE_LOADERS[${JSON.stringify(key)}]();\nexport const observed = [isSubcommand("login"), isSubcommand("nope")];`,
 		);
-		expect(observed).toEqual({ role: "omp.actions", line: "a b" });
+		expect(observed).toEqual([true, false]);
 		const overrides = __buildLegacyPiPackageRootOverrides(true, bundledModuleKeys);
-		for (const key of keys) expect(overrides[key]).toBe(`omp-legacy-pi-bundled:${key}`);
+		expect(overrides[key]).toBe(`omp-legacy-pi-bundled:${key}`);
 	});
 
-	it("serves pi-tui root-level, nested, and index spellings from the host graph (issue #15659)", async () => {
-		// pi-tui's root `./*` catch-all and `x/index` spellings used to stay out of
-		// the registry, so a compiled extension loaded those specifiers from its
-		// own node_modules and saw a second `TERMINAL` / theme record.
-		const keys = [
-			"@oh-my-pi/pi-tui/terminal-capabilities",
-			"@oh-my-pi/pi-tui/chat/svg-figure",
-			"@oh-my-pi/pi-tui/theme",
-			"@oh-my-pi/pi-tui/theme/index",
-		] as const;
-		const entries = bundledEntries.filter(entry => (keys as readonly string[]).includes(entry.key));
-		expect(entries.map(entry => entry.key).sort()).toEqual([...keys].sort());
+	it("loads autolearn settings through the bundled registry in compiled mode (issue #16454)", async () => {
+		// coding-agent's root `./*` catch-all stays out of the registry, so a subpath
+		// only that catch-all serves has no loader and an extension importing it fails.
+		const key = "@oh-my-pi/pi-coding-agent/autolearn/settings";
+		const entry = bundledEntries.find(candidate => candidate.key === key);
+		if (!entry) throw new Error("Autolearn settings import is missing from the bundled registry");
 
 		const observed = await runRegistryProbe(
-			entries,
-			`const theme = await BUNDLED_PI_MODULE_LOADERS["@oh-my-pi/pi-tui/theme"]();
-const themeIndex = await BUNDLED_PI_MODULE_LOADERS["@oh-my-pi/pi-tui/theme/index"]();
-const svg = await BUNDLED_PI_MODULE_LOADERS["@oh-my-pi/pi-tui/chat/svg-figure"]();
-const caps = await BUNDLED_PI_MODULE_LOADERS["@oh-my-pi/pi-tui/terminal-capabilities"]();
-export const observed = {
-	theme: theme.setThemeInstance === themeIndex.setThemeInstance,
-	svg: typeof svg.svgFigurePalette,
-	caps: typeof caps.setTerminalImageProtocol,
-};`,
+			[entry],
+			`const { cfgAutolearnEnabled } = await BUNDLED_PI_MODULE_LOADERS[${JSON.stringify(key)}]();
+export const observed = cfgAutolearnEnabled.id;`,
 		);
-		expect(observed).toEqual({ theme: true, svg: "function", caps: "function" });
+		expect(observed).toBe("autolearn.enabled");
 		const overrides = __buildLegacyPiPackageRootOverrides(true, bundledModuleKeys);
-		for (const key of keys) expect(overrides[key]).toBe(`omp-legacy-pi-bundled:${key}`);
+		expect(overrides[key]).toBe(`omp-legacy-pi-bundled:${key}`);
 	});
 });

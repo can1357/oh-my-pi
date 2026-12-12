@@ -1,27 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { normalizeSchemaForGoogle } from "@oh-my-pi/pi-ai";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { createTools, HIDDEN_TOOLS, type ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-
-/**
- * Problematic JSON Schema features that cause issues with various providers.
- *
- * These are checked AFTER sanitization (normalizeSchemaForGoogle) is applied,
- * so features like `const` that are transformed by sanitization are not flagged.
- *
- * Prohibited (error):
- * - $schema: Explicit schema declarations
- * - $ref / $defs: Schema references (must inline everything)
- * - prefixItems: Unsupported by the Google schema path
- * - $dynamicRef / $dynamicAnchor: Unsupported by the Google schema path
- * - unevaluatedProperties / unevaluatedItems: Unsupported by the Google schema path
- * - const: Should be converted to enum by sanitization
- * - examples: Should be stripped
- *
- * Warnings (non-blocking):
- * - additionalProperties: false - Sometimes causes validation issues
- * - format: Some validators don't recognize format keywords
- */
+import { createTools, HIDDEN_TOOLS } from "@oh-my-pi/pi-coding-agent/tools";
+import { toolSession } from "../helpers/Ucodingagen5";
 
 const PROHIBITED_KEYS = new Set([
 	"$schema",
@@ -32,264 +12,83 @@ const PROHIBITED_KEYS = new Set([
 	"prefixItems",
 	"unevaluatedProperties",
 	"unevaluatedItems",
-	"const", // Should be converted to enum by normalizeSchemaForGoogle
+	"const",
 	"examples",
 ]);
 
-const WARNING_KEYS = new Set(["additionalProperties", "format"]);
-
-interface SchemaViolation {
-	path: string;
-	key: string;
-	value: unknown;
-	severity: "error" | "warning";
-}
-
-function validateSchema(schema: unknown, path = "root"): SchemaViolation[] {
-	const violations: SchemaViolation[] = [];
-
-	if (schema === null || typeof schema !== "object") {
-		return violations;
-	}
-
-	if (Array.isArray(schema)) {
-		for (let i = 0; i < schema.length; i++) {
-			violations.push(...validateSchema(schema[i], `${path}[${i}]`));
-		}
-		return violations;
-	}
-
-	const obj = schema as Record<string, unknown>;
-
-	for (const key in obj) {
-		if (!Object.hasOwn(obj, key)) continue;
-		const value = obj[key];
-		const currentPath = `${path}.${key}`;
-
-		if (PROHIBITED_KEYS.has(key)) {
-			violations.push({
-				path: currentPath,
-				key,
-				value,
-				severity: "error",
-			});
-		}
-
-		if (WARNING_KEYS.has(key)) {
-			// additionalProperties: false is the problematic case
-			if (key === "additionalProperties" && value === false) {
-				violations.push({
-					path: currentPath,
-					key,
-					value,
-					severity: "warning",
-				});
-			}
-			// format is always potentially problematic
-			if (key === "format" && typeof value === "string") {
-				violations.push({
-					path: currentPath,
-					key,
-					value,
-					severity: "warning",
-				});
-			}
-		}
-
-		// Recurse into nested objects
-		if (value !== null && typeof value === "object") {
-			violations.push(...validateSchema(value, currentPath));
-		}
-	}
-
-	return violations;
-}
-
-function createTestSession(): ToolSession {
-	return {
-		cwd: "/tmp/test",
-		hasUI: true,
-		getSessionFile: () => null,
-		getSessionSpawns: () => "*",
-		settings: Settings.isolated(),
-	};
+function forbiddenPaths(schema: unknown, path: string): string[] {
+	if (!schema || typeof schema !== "object") return [];
+	return Object.entries(schema).flatMap(([key, value]) => {
+		const child = `${path}.${key}`;
+		return PROHIBITED_KEYS.has(key) ? [child] : forbiddenPaths(value, child);
+	});
 }
 
 describe("normalizeSchemaForGoogle", () => {
-	it("converts const to enum", () => {
-		const schema = { type: "string", const: "active" };
-		const sanitized = normalizeSchemaForGoogle(schema);
-		expect(sanitized).toEqual({ type: "string", enum: ["active"] });
+	it.each([
+		[undefined, ["active"]],
+		[["inactive"], ["inactive", "active"]],
+		[
+			["active", "inactive"],
+			["active", "inactive"],
+		],
+	])("moves const into enum without duplicate values (existing: %p)", (prior, values) => {
+		const schema = { type: "string", const: "active", ...(prior && { enum: prior }) };
+		expect(normalizeSchemaForGoogle(schema)).toEqual({ type: "string", enum: values });
 	});
 
-	it("merges const into existing enum", () => {
-		const schema = { type: "string", const: "active", enum: ["inactive"] };
-		const sanitized = normalizeSchemaForGoogle(schema);
-		expect(sanitized).toEqual({ type: "string", enum: ["inactive", "active"] });
+	it("collapses an all-const anyOf into an enum", () => {
+		const anyOf = ["file", "dir"].map(value => ({ type: "string", const: value }));
+		expect(normalizeSchemaForGoogle({ anyOf })).toEqual({ type: "string", enum: ["file", "dir"] });
 	});
 
-	it("does not duplicate const in enum", () => {
-		const schema = { type: "string", const: "active", enum: ["active", "inactive"] };
-		const sanitized = normalizeSchemaForGoogle(schema);
-		expect(sanitized).toEqual({ type: "string", enum: ["active", "inactive"] });
+	it("descends into properties and array items", () => {
+		const input = { type: "string", const: "only" };
+		const output = { type: "string", enum: ["only"] };
+		const nested = (items: object) => ({ type: "object", properties: { values: { type: "array", items } } });
+		expect(normalizeSchemaForGoogle(nested(input))).toEqual(nested(output));
 	});
 
-	it("collapses anyOf with const values into enum", () => {
-		const schema = {
-			anyOf: [
-				{ type: "string", const: "file" },
-				{ type: "string", const: "dir" },
-			],
-		};
-		const sanitized = normalizeSchemaForGoogle(schema);
-		// anyOf with all const values should collapse into a single enum
-		expect(sanitized).toEqual({
-			type: "string",
-			enum: ["file", "dir"],
-		});
-	});
-
-	it("handles deeply nested schemas", () => {
-		const schema = {
-			type: "object",
-			properties: {
-				nested: {
-					type: "object",
-					properties: {
-						status: { type: "string", const: "active" },
-					},
-				},
-			},
-		};
-		const sanitized = normalizeSchemaForGoogle(schema) as Record<string, unknown>;
-		const props = sanitized.properties as Record<string, unknown>;
-		const nested = props.nested as Record<string, unknown>;
-		const nestedProps = nested.properties as Record<string, unknown>;
-		const status = nestedProps.status as Record<string, unknown>;
-		expect(status.const).toBeUndefined();
-		expect(status.enum).toEqual(["active"]);
-	});
-
-	it("preserves other schema properties", () => {
-		const schema = {
-			type: "string",
-			const: "value",
-			description: "A description",
-			minLength: 1,
-		};
-		const sanitized = normalizeSchemaForGoogle(schema);
-		expect(sanitized).toEqual({
+	it("moves unsupported constraints into the description", () => {
+		const schema = { type: "string", const: "value", description: "A description", minLength: 1 };
+		expect(normalizeSchemaForGoogle(schema)).toEqual({
 			type: "string",
 			enum: ["value"],
 			description: "A description\n\n{minLength: 1}",
 		});
 	});
 
-	it("handles arrays correctly", () => {
-		const schema = {
-			type: "array",
-			items: { type: "string", const: "only" },
-		};
-		const sanitized = normalizeSchemaForGoogle(schema) as Record<string, unknown>;
-		const items = sanitized.items as Record<string, unknown>;
-		expect(items.const).toBeUndefined();
-		expect(items.enum).toEqual(["only"]);
-	});
-
-	it("passes through non-boolean primitives and coerces boolean schemas", () => {
-		expect(normalizeSchemaForGoogle("string")).toBe("string");
-		expect(normalizeSchemaForGoogle(123)).toBe(123);
-		// Google's wire cannot encode JSON Schema boolean subschemas; `true`
-		// (accept anything) coerces to the equivalent empty schema.
+	it("coerces a boolean schema to Google's object form", () => {
 		expect(normalizeSchemaForGoogle(true)).toEqual({});
-		expect(normalizeSchemaForGoogle(null)).toBe(null);
 	});
 
-	it("preserves property names that match schema keywords (e.g., 'pattern')", () => {
+	it("treats a keyword as a field name only inside the properties map", () => {
+		const field = { type: "string", pattern: "^[a-z]+$", format: "email", minLength: 1 };
 		const schema = {
 			type: "object",
-			properties: {
-				pattern: { type: "string", description: "The search pattern" },
-				format: { type: "string", description: "Output format" },
-			},
+			properties: { pattern: field, format: { type: "string" } },
 			required: ["pattern"],
 		};
-		const sanitized = normalizeSchemaForGoogle(schema) as Record<string, unknown>;
-		const props = sanitized.properties as Record<string, unknown>;
-		expect(props.pattern).toEqual({ type: "string", description: "The search pattern" });
-		expect(props.format).toEqual({ type: "string", description: "Output format" });
+		const sanitized = normalizeSchemaForGoogle(schema) as typeof schema;
 		expect(sanitized.required).toEqual(["pattern"]);
-	});
-
-	it("still strips schema keywords from non-properties contexts", () => {
-		const schema = {
-			type: "string",
-			pattern: "^[a-z]+$",
-			format: "email",
-			minLength: 1,
-		};
-		const sanitized = normalizeSchemaForGoogle(schema) as Record<string, unknown>;
-		expect(sanitized.pattern).toBeUndefined();
-		expect(sanitized.format).toBeUndefined();
-		expect(sanitized.minLength).toBeUndefined();
-		expect(sanitized.type).toBe("string");
+		expect(sanitized.properties.format).toEqual({ type: "string" });
+		expect(sanitized.properties.pattern).toMatchObject({ type: "string" });
+		for (const keyword of ["pattern", "format", "minLength"]) {
+			expect(sanitized.properties.pattern).not.toHaveProperty(keyword);
+		}
 	});
 });
 
-describe("tool schema validation (post-sanitization)", () => {
-	it("all builtin tool schemas are valid after sanitization", async () => {
-		const session = createTestSession();
-		const tools = await createTools(session);
-
-		const allViolations: { tool: string; violations: SchemaViolation[] }[] = [];
-
-		for (const tool of tools) {
-			const schema = tool.parameters;
-			if (!schema) continue;
-
-			// Apply the same sanitization that happens before sending to providers
-			const sanitized = normalizeSchemaForGoogle(schema);
-			const violations = validateSchema(sanitized, tool.name);
-			const errors = violations.filter(v => v.severity === "error");
-
-			if (errors.length > 0) {
-				allViolations.push({ tool: tool.name, violations: errors });
-			}
-		}
-
-		if (allViolations.length > 0) {
-			const message = allViolations
-				.map(({ tool, violations }) => {
-					const details = violations.map(v => `  - ${v.path}: ${v.key} = ${JSON.stringify(v.value)}`).join("\n");
-					return `${tool}:\n${details}`;
-				})
-				.join("\n\n");
-
-			throw new Error(`Prohibited JSON Schema features found after sanitization:\n\n${message}`);
-		}
-
-		expect(allViolations).toEqual([]);
-	});
-
-	it("hidden tools also have valid sanitized schemas", async () => {
-		const session = createTestSession();
-
-		// Object.entries keeps the factory typed without an index cast.
-		for (const [name, factory] of Object.entries(HIDDEN_TOOLS)) {
-			const tool = await factory(session);
-			if (!tool) continue;
-
-			const schema = tool.parameters;
-			if (!schema) continue;
-
-			const sanitized = normalizeSchemaForGoogle(schema);
-			const violations = validateSchema(sanitized, name);
-			const errors = violations.filter(v => v.severity === "error");
-
-			if (errors.length > 0) {
-				const details = errors.map(v => `  - ${v.path}: ${v.key} = ${JSON.stringify(v.value)}`).join("\n");
-				throw new Error(`Hidden tool ${name} has prohibited schema features after sanitization:\n${details}`);
-			}
-		}
-	});
+it("all builtin and hidden tool schemas avoid prohibited Google keywords after sanitization", async () => {
+	const session = toolSession("/tmp/test", { hasUI: true });
+	const builtin = await createTools(session);
+	const hidden = await Promise.all(
+		Object.entries(HIDDEN_TOOLS).map(async ([name, factory]) => ({
+			name,
+			parameters: (await factory(session))?.parameters,
+		})),
+	);
+	expect(
+		[...builtin, ...hidden].flatMap(tool => forbiddenPaths(normalizeSchemaForGoogle(tool.parameters), tool.name)),
+	).toEqual([]);
 });

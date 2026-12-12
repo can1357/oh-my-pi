@@ -1,0 +1,92 @@
+// Catalog entry and deployment contract for "google-ai-ultra": Gemini on the
+// signed-in user's Google AI plan, through the Gemini Interactions API's
+// per-user quota method.
+
+provider "google-ai-ultra" {
+	default-model "gemini-4-neon"
+	// The authored rows are the whole contract: same-id rows on other Gemini
+	// hosts carry other limits, prices, and display names.
+	skip-cross-provider-reference-fills #true
+	use-model-names-in-picker #true
+	// Google Search grounding (`google_search` tool) runs on the per-user quota
+	// method; searches go to Flash-Lite, which draws the shared monthly
+	// allowance slowest. The plan serves no image model: every Nano Banana id
+	// answers "not supported for per-user quota requests" (2026-12-08).
+	web-search "gemini"
+	web-search-model "gemini-3.5-flash-lite"
+
+	// Per-user quota Interactions requests on generativelanguage.googleapis.com
+	// allow up to 200 images and 120 MB of inline image data. A custom baseUrl
+	// or another wire API keeps the unbudgeted floor.
+	on-api "google-interactions" {
+		catalog-endpoint-budgets #true
+		official-image-count-budget 200
+		inline-image-byte-budget 120000000
+		// Interactions requests for the plan's bundled models bill a fixed 1,089
+		// visual tokens per image at default resolution.
+		models "gemini-4-hydrogen" "gemini-4-neon" "gemini-4-carbon" "gemini-3.5-flash-lite" {
+			image-tokenization {
+				regime "fixed"
+				verified #true
+				tokens 1089
+			}
+		}
+	}
+
+	// The per-user quota scope authorizes generation only: models.list and
+	// models.get answer 403, so the roster is the four release IDs Google
+	// serves on the plan (anything else is refused before inference). Limits
+	// are Google's published ones. The plan's monthly allowance covers the request; seeded at $0
+	// so `pricing-peer` mirrors `google`'s Gemini API list price at build time.
+	seed api="google-interactions" base-url="https://generativelanguage.googleapis.com/v1beta" bundle="always" precedence="seed" {
+		model "gemini-4-hydrogen" name="Gemini 4 Hydrogen" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=65536
+			supports-tools #true
+		}
+		model "gemini-4-neon" name="Gemini 4 Neon" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=65536
+			supports-tools #true
+		}
+		model "gemini-4-carbon" name="Gemini 4 Carbon" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=65536
+			supports-tools #true
+		}
+		model "gemini-3.5-flash-lite" name="Gemini 3.5 Flash-Lite" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1048576 max-tokens=65536
+			supports-tools #true
+		}
+	}
+
+	// `thinking_level` values this endpoint accepts per model (each rejects the
+	// others with 400 invalid_request), with Google's recommended defaults.
+	// Measured against the live endpoint on 2026-11-26.
+	models "gemini-4-hydrogen" "gemini-4-neon" {
+		thinking-mode "effort"
+		thinking-efforts "low" "medium" "high" "xhigh"
+		thinking-default-level "high"
+	}
+	models "gemini-4-carbon" {
+		thinking-mode "effort"
+		thinking-efforts "low" "medium" "high"
+		thinking-default-level "medium"
+	}
+	// Thinking cannot be switched off on these models.
+	models "gemini-3.5-flash-lite" {
+		thinking-requires-effort #true
+		thinking-mode "effort"
+		thinking-efforts "minimal" "low" "medium" "high"
+		thinking-default-level "low"
+	}
+}

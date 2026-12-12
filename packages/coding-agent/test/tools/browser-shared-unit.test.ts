@@ -288,6 +288,60 @@ describe("ensureSharedBrowser", () => {
 		expect(stub.units.get(NAME)?.state).toBe("exited");
 	});
 
+	it("waits for a freshly started Chrome whose DevTools endpoint answers late instead of stopping it", async () => {
+		// Regression (#21292): Chrome printed `DevTools listening on ws://…` but its first /json/version
+		// probe went unanswered; the single probe stopped the healthy Chrome and failed the open.
+		stub.launch = () => ({ readyMatch: devtools(9150), pids: [7171] });
+		let probes = 0;
+		spyOn(attach, "probeCdpStatus").mockImplementation(async () => (++probes >= 3 ? 200 : null));
+
+		const endpoint = await attachShared();
+
+		expect(new URL(endpoint.wsEndpoint).port).toBe("9150");
+		expect(stub.opens).toHaveLength(1);
+		expect(stub.stops).toEqual([]);
+		expect(stub.units.get(NAME)?.state).toBe("running");
+		await endpoint.lease.release();
+	});
+
+	it("drops the daemon lease when the open is aborted while a fresh Chrome's endpoint stays silent", async () => {
+		stub.launch = () => ({ readyMatch: devtools(9170), pids: [9191] });
+		const controller = new AbortController();
+		spyOn(attach, "probeCdpStatus").mockImplementation(async () => {
+			controller.abort();
+			return null;
+		});
+
+		await expect(ensureSharedBrowser({ projectDir, headless: true, signal: controller.signal })).rejects.toThrow();
+
+		expect(stub.leases.size).toBe(0);
+	});
+
+	it("reports that Chrome exited, not that it was silent, when it dies after printing its DevTools endpoint", async () => {
+		stub.launch = () => ({ readyMatch: devtools(9160), pids: [8181] });
+		spyOn(attach, "probeCdpStatus").mockImplementation(async () => {
+			const unit = stub.units.get(NAME);
+			if (unit) {
+				unit.state = "exited";
+				unit.exitCode = 0;
+				unit.pids = [];
+			}
+			return null;
+		});
+
+		const error = await attachShared().then(
+			() => undefined,
+			(err: unknown) => err,
+		);
+
+		expect(error).toBeInstanceOf(Error);
+		const message = (error as Error).message;
+		expect(message).toContain("exited with code 0 after printing its DevTools endpoint");
+		expect(message).not.toContain("did not answer");
+		// Nothing left to stop: the exit was Chrome's own.
+		expect(stub.stops).toEqual([]);
+	});
+
 	it("drops the daemon lease once when the handle is disposed, and a later reconnect does not retake it", async () => {
 		seedLiveUnit(9201);
 		answering.add(9201);
@@ -304,91 +358,126 @@ describe("ensureSharedBrowser", () => {
 		await drainMicrotasks();
 		expect(stub.opens).toHaveLength(opens);
 	});
+
+	describe.skipIf(process.platform === "win32")("when a Chrome outside the daemon holds the profile", () => {
+		// An omp 18 broker's Chrome keeps running on the same profile across an upgrade, and the
+		// daemon adopts nothing it did not start: the new Chrome exits 21 on the profile's lock.
+		const CHROME_OUTPUT =
+			"Failed to create /profile/SingletonLock: File exists (17)\nFailed to create a ProcessSingleton for your profile directory.";
+		let profile: string;
+		let holder: Bun.Subprocess<"pipe", "pipe", "ignore"> | undefined;
+
+		beforeEach(() => {
+			profile = path.join(runtimeDir, `${NAME}.profile`);
+			fs.mkdirSync(profile, { recursive: true });
+			stub.launch = () => ({ state: "failed", exitCode: 21, pids: [], readyMatch: undefined });
+			stub.logs.set(`unit-${NAME}`, CHROME_OUTPUT);
+		});
+
+		afterEach(async () => {
+			holder?.kill();
+			await holder?.exited;
+			holder = undefined;
+		});
+
+		/**
+		 * Starts a live Chromium-named process and locks the profile for it, as Chrome does. Resolves to its
+		 * executable and pid.
+		 */
+		async function holdProfile(): Promise<{ browser: string; pid: number }> {
+			const browser = path.join(tmp, "chromium");
+			fs.symlinkSync(process.execPath, browser);
+			const child = Bun.spawn(
+				[
+					browser,
+					"--eval",
+					'process.stdout.write("ready\\n"); await Bun.stdin.text()',
+					`--user-data-dir=${profile}`,
+				],
+				{ stdin: "pipe", stdout: "pipe", stderr: "ignore" },
+			);
+			holder = child;
+			const readiness = child.stdout.getReader();
+			await readiness.read();
+			readiness.releaseLock();
+			fs.symlinkSync(`${os.hostname()}-${child.pid}`, path.join(profile, "SingletonLock"));
+			return { browser, pid: child.pid };
+		}
+
+		async function attachError(): Promise<Error> {
+			const error = await attachShared().then(
+				() => undefined,
+				(err: unknown) => err,
+			);
+			expect(error).toBeInstanceOf(Error);
+			return error as Error;
+		}
+
+		it("names the live process holding the profile instead of Chrome's ProcessSingleton output", async () => {
+			const { browser, pid } = await holdProfile();
+
+			const { message } = await attachError();
+
+			expect(message).toContain(`held by ${browser} (pid ${pid})`);
+			expect(message).not.toContain("ProcessSingleton");
+			expect(stub.leases.size).toBe(0);
+		});
+
+		it("keeps the existing error when the daemon refuses the start", async () => {
+			// A daemon that refused the start may still run its own Chrome on the profile.
+			await holdProfile();
+			stub.beforeOpen = () => {
+				throw new Error("daemon connection reset");
+			};
+
+			const { message } = await attachError();
+
+			expect(message).toContain("daemon connection reset");
+			expect(message).not.toContain("held by");
+		});
+	});
 });
 
-describe("shared browser lease across daemon reconnects", () => {
-	it("retakes the lease without replacing or waiting when the same generation is still live", async () => {
-		seedLiveUnit(9301, "g-same");
-		answering.add(9301);
-		const endpoint = await attachShared();
-		const describes = stub.describes;
+it.each(["same", "different", "exited"])("handles daemon reconnect when the browser generation is %s", async state => {
+	const unit = seedLiveUnit(9301, "g-before");
+	answering.add(9301);
+	const endpoint = await attachShared();
+	if (state === "different") seedLiveUnit(9302, "g-after");
+	if (state === "exited") unit.state = "exited";
+	const describes = stub.describes;
+	stub.restart();
+	await settleRetake(stub, describes);
 
-		stub.restart();
-		await settleRetake(stub, describes);
-
-		const retake = stub.opens.at(-1)!;
-		expect(stub.opens).toHaveLength(2);
-		expect(retake).toMatchObject({ key: NAME, replace: false, awaitReady: false, lease: true });
-		const [retaken] = [...stub.leases.keys()];
-		expect(retaken).toBeDefined();
-		// Dispose now releases the retaken lease, so Chrome can idle-stop.
-		await endpoint.lease.release();
-		expect(stub.released).toEqual([retaken!]);
-	});
-
-	it("does not lease a different generation that replaced the browser while the daemon was away", async () => {
-		seedLiveUnit(9401, "g-before");
-		answering.add(9401);
-		const endpoint = await attachShared();
-		seedLiveUnit(9402, "g-after");
-		const describes = stub.describes;
-
-		stub.restart();
-		await settleRetake(stub, describes);
-
+	if (state !== "same") {
 		expect(stub.opens).toHaveLength(1);
 		expect(stub.leases.size).toBe(0);
 		await endpoint.lease.release();
 		expect(stub.released).toEqual([]);
-	});
-
-	it("does not restart a browser that exited while the daemon was away", async () => {
-		seedLiveUnit(9501, "g-gone");
-		answering.add(9501);
-		await attachShared();
-		stub.units.get(NAME)!.state = "exited";
-		const describes = stub.describes;
-
-		stub.restart();
-		await settleRetake(stub, describes);
-
-		expect(stub.opens).toHaveLength(1);
-	});
+		return;
+	}
+	expect(stub.opens).toHaveLength(2);
+	expect(stub.opens.at(-1)).toMatchObject({ key: NAME, replace: false, awaitReady: false, lease: true });
+	const retaken = [...stub.leases.keys()];
+	expect(retaken).toHaveLength(1);
+	await endpoint.lease.release();
+	expect(stub.released).toEqual(retaken);
 });
 
-describe("stopSharedBrowserIfUnreachable", () => {
-	it("stops a browser whose endpoint stayed silent on both probes", async () => {
-		seedLiveUnit(9601, "g-wedged");
-		const probes: string[] = [];
-
-		const stopped = await stopSharedBrowserIfUnreachable(
-			{ projectDir, daemonName: NAME },
-			{ client: stub, probe: async endpoint => (probes.push(endpoint), false) },
-		);
-
-		expect(stopped).toBe(true);
-		expect(probes).toHaveLength(2);
-		expect(stub.stops).toEqual([{ unit: `unit-${NAME}`, generation: "g-wedged" }]);
-	});
-
-	it("leaves alone a browser another session replaced between the failed probes and the stop", async () => {
-		seedLiveUnit(9701, "g-stale");
-		let probes = 0;
-
-		const stopped = await stopSharedBrowserIfUnreachable(
-			{ projectDir, daemonName: NAME },
-			{
-				client: stub,
-				probe: async () => {
-					// Another session's replacement lands while this check still holds the old snapshot.
-					if (++probes === 2) seedLiveUnit(9702, "g-fresh");
-					return false;
-				},
+it.each([false, true])("stops a silent endpoint only if its generation is unchanged (replaced: %p)", async replaced => {
+	seedLiveUnit(9601, "g-wedged");
+	let probes = 0;
+	const stopped = await stopSharedBrowserIfUnreachable(
+		{ projectDir, daemonName: NAME },
+		{
+			client: stub,
+			probe: async () => {
+				if (++probes === 2 && replaced) seedLiveUnit(9602, "g-fresh");
+				return false;
 			},
-		);
-
-		expect(stopped).toBe(false);
-		expect(stub.stops).toEqual([{ unit: `unit-${NAME}`, generation: "g-stale" }]);
-		expect(stub.units.get(NAME)).toMatchObject({ generation: "g-fresh", state: "running" });
-	});
+		},
+	);
+	expect(stopped).toBe(!replaced);
+	expect(probes).toBe(2);
+	expect(stub.stops).toEqual([{ unit: `unit-${NAME}`, generation: "g-wedged" }]);
+	if (replaced) expect(stub.units.get(NAME)).toMatchObject({ generation: "g-fresh", state: "running" });
 });

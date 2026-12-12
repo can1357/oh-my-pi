@@ -1,56 +1,20 @@
-/**
- * Regression: dense recall must only score vectors stamped with the active
- * embedding model. `reconcileEmbeddingModel` deliberately retains stale-model
- * vectors on disk while a rebuild runs (or after a failed batch), so recall —
- * both the linear `vectorSimilarities` path and the polyphonic vector voice —
- * has to exclude them itself. Otherwise a query embedded under the new model is
- * compared against vectors from a different model, producing meaningless
- * similarity scores (and, across a dimension change, zero-padded cosine).
- */
-
+// Dense recall must exclude vectors retained during a model rebuild.
 import { Database } from "bun:sqlite";
 import { describe, expect, it } from "bun:test";
 
 import { type BeamMemoryState, initBeam } from "@oh-my-pi/pi-mnemopi/core/beam";
 import { recall } from "@oh-my-pi/pi-mnemopi/core/beam/recall";
-import { currentEmbeddingModel } from "@oh-my-pi/pi-mnemopi/core/embeddings";
+import { currentEmbeddingModel, denseMinCosineForModel } from "@oh-my-pi/pi-mnemopi/core/embeddings";
 import { Mnemopi } from "@oh-my-pi/pi-mnemopi/core/memory";
 import { PolyphonicRecallEngine } from "@oh-my-pi/pi-mnemopi/core/polyphonic-recall";
-import { closeQuietly, openDatabase } from "@oh-my-pi/pi-mnemopi/db";
+import { openDatabase } from "@oh-my-pi/pi-mnemopi/db";
+import { environment } from "./helpers/Umnemopi1";
+import { beamState, closing } from "./helpers/Umnemopi2";
+import { withMnemopiRuntimeOptions } from "../src/core/runtime-options";
 
 const OLD_MODEL = "BAAI/bge-small-en-v1.5";
 const NEW_MODEL = "intfloat/multilingual-e5-large";
 const ACTIVE_MODEL = currentEmbeddingModel();
-
-function makeBeam(): BeamMemoryState {
-	const db = openDatabase(":memory:", { create: true, readwrite: true });
-	initBeam(db);
-	return {
-		db,
-		sessionId: "test-session",
-		authorId: null,
-		authorType: null,
-		channelId: "test-session",
-		useCloud: false,
-		pluginManager: null,
-		annotations: null,
-		triples: null,
-		episodicGraph: null,
-		veracityConsolidator: null,
-		caches: { timestampParse: new Map(), extractionBuffer: [] },
-		config: {
-			workingMemoryLimit: 1000,
-			workingMemoryTtlHours: 24,
-			recencyHalflifeHours: 72,
-			vecWeight: 0.5,
-			ftsWeight: 0.3,
-			importanceWeight: 0.2,
-			useCloud: false,
-			localLlmEnabled: false,
-			maxEpisodeChars: 100_000,
-		},
-	};
-}
 
 function insertWorking(beam: BeamMemoryState, id: string, content: string): void {
 	const timestamp = new Date().toISOString();
@@ -71,47 +35,25 @@ function seedEmbedding(db: Database, memoryId: string, model: string, vector: re
 }
 
 describe("stale-model vectors are excluded from dense recall", () => {
-	it("linear recall scores only embeddings stamped with the active model", async () => {
-		const beam = makeBeam();
-		try {
-			insertWorking(beam, "fresh", "alpha checklist note");
-			insertWorking(beam, "stale", "alpha checklist note from the old model");
-			// Identical vectors: without the model filter both would score cosine 1.
-			seedEmbedding(beam.db, "fresh", ACTIVE_MODEL, [1, 0]);
-			seedEmbedding(beam.db, "stale", "some-other-model", [1, 0]);
-
-			const results = await recall(beam, "alpha checklist", 5, {
-				queryEmbedding: [1, 0],
-				queryTime: new Date().toISOString(),
-				updateRecallCounts: false,
-			});
-
-			const byId = new Map(results.map(result => [result.id, result]));
-			expect(byId.get("fresh")?.dense_score ?? 0).toBeGreaterThan(0);
-			// The stale-model row still surfaces through FTS but contributes no dense score.
-			const stale = byId.get("stale");
-			expect(stale).toBeDefined();
-			expect(stale?.dense_score ?? 0).toBe(0);
-		} finally {
-			closeQuietly(beam.db);
+	it("linear and polyphonic recall exclude stale-model vectors", async () => {
+		using db = closing(openDatabase(":memory:"));
+		initBeam(db);
+		const beam = beamState(db, "test-session");
+		for (const [id, model] of [
+			["fresh", ACTIVE_MODEL],
+			["stale", "some-other-model"],
+		] as const) {
+			insertWorking(beam, id, `alpha checklist ${id}`);
+			seedEmbedding(db, id, model, [1, 0]);
 		}
-	});
-
-	it("polyphonic vector voice ignores embeddings stamped with a different model", () => {
-		const beam = makeBeam();
-		try {
-			insertWorking(beam, "fresh", "alpha checklist note");
-			insertWorking(beam, "stale", "alpha checklist note from the old model");
-			seedEmbedding(beam.db, "fresh", ACTIVE_MODEL, [1, 0]);
-			seedEmbedding(beam.db, "stale", "some-other-model", [1, 0]);
-			const engine = new PolyphonicRecallEngine({ db: beam.db, sessionId: beam.sessionId });
-			const results = engine.vectorVoice([1, 0]);
-			const ids = results.map(result => result.memoryId);
-			expect(ids).toContain("fresh");
-			expect(ids).not.toContain("stale");
-		} finally {
-			closeQuietly(beam.db);
-		}
+		const results = await recall(beam, "alpha checklist", 5, { queryEmbedding: [1, 0], updateRecallCounts: false });
+		expect(results.find(result => result.id === "fresh")?.dense_score ?? 0).toBeGreaterThan(0);
+		// The stale-model row still matches FTS but contributes no dense score.
+		const stale = results.find(result => result.id === "stale");
+		expect(stale).toBeDefined();
+		expect(stale?.dense_score ?? 0).toBe(0);
+		const engine = new PolyphonicRecallEngine({ db, sessionId: beam.sessionId });
+		expect(engine.vectorVoice([1, 0]).map(result => result.memoryId)).toEqual(["fresh"]);
 	});
 
 	it("recall during a failed model rebuild keeps stale vectors on disk but out of scoring", async () => {
@@ -122,7 +64,7 @@ describe("stale-model vectors are excluded from dense recall", () => {
 			if (texts.length > 1) throw new Error("batch embed rejected");
 			yield texts.map(() => [1, 0, 0, 0]);
 		};
-		const db = new Database(":memory:");
+		using db = closing(new Database(":memory:"));
 		initBeam(db);
 		const ts = new Date().toISOString();
 		db.prepare(
@@ -134,25 +76,100 @@ describe("stale-model vectors are excluded from dense recall", () => {
 		seedEmbedding(db, "wm-1", OLD_MODEL, [1, 0, 0, 0]);
 		seedEmbedding(db, "wm-2", OLD_MODEL, [0, 1, 0, 0]);
 
-		const memory = new Mnemopi({ db, embeddings: { model: NEW_MODEL, provider: batchFailing } });
-		try {
-			await memory.flushExtractions();
-			// The failed rebuild must not have deleted the stale vector.
-			const stored = memory.conn.query("SELECT model FROM memory_embeddings WHERE memory_id = 'wm-1'").get() as {
-				model: string;
-			};
-			expect(stored.model).toBe(OLD_MODEL);
+		using memory = closing(new Mnemopi({ db, embeddings: { model: NEW_MODEL, provider: batchFailing } }));
+		await memory.flushExtractions();
+		// The failed rebuild must not have deleted the stale vector.
+		const stored = memory.conn.query("SELECT model FROM memory_embeddings WHERE memory_id = 'wm-1'").get() as {
+			model: string;
+		};
+		expect(stored.model).toBe(OLD_MODEL);
 
-			const results = await memory.recall("alpha launch checklist", 5);
-			const hit = results.find(result => result.id === "wm-1");
-			expect(hit).toBeDefined();
-			// The query vector ([1,0,0,0]) is identical to the stale stored vector, so
-			// without the model filter this hit would score dense cosine 1. The dense
-			// channel must stay closed while the rebuild is unfinished.
-			expect(hit?.dense_score ?? 0).toBe(0);
-		} finally {
-			memory.close();
-			db.close();
+		const results = await memory.recall("alpha launch checklist", 5);
+		const hit = results.find(result => result.id === "wm-1");
+		expect(hit).toBeDefined();
+		expect(hit?.dense_score ?? 0).toBe(0);
+	});
+});
+
+// Issue #21805: relevant Harrier/Qwen3 pairs score ~0.56-0.61 cosine, below the old
+// fixed 0.65 floor, so vector-only recall returned nothing. The floor is now
+// per-model with an embeddings.denseMinCosine override.
+const HARRIER = "microsoft/harrier-oss-v1-0.6b";
+const RELEVANT = [0.6, 0.8]; // cos 0.60 against query [1, 0]
+const DISTRACTOR = [0.45, 0.893029]; // cos 0.45
+
+function seedBand(db: Database, beam: BeamMemoryState, model: string): void {
+	insertWorking(beam, "relevant", "zebra quorum"); // no lexical overlap with the query below
+	insertWorking(beam, "distractor", "harbor lantern");
+	seedEmbedding(db, "relevant", model, RELEVANT);
+	seedEmbedding(db, "distractor", model, DISTRACTOR);
+}
+
+async function bandRecall(model: string, denseMinCosine?: number) {
+	using _isolated = environment({ MNEMOPI_DENSE_MIN_COSINE: undefined, MNEMOPI_VOICE_VECTOR: undefined });
+	using db = closing(openDatabase(":memory:"));
+	initBeam(db);
+	const beam = beamState(db, "test-session");
+	seedBand(db, beam, model);
+	return await withMnemopiRuntimeOptions({ embeddings: { model, denseMinCosine } }, async () => {
+		const results = await recall(beam, "xylophone", 5, { queryEmbedding: [1, 0], updateRecallCounts: false });
+		const engine = new PolyphonicRecallEngine({ db, sessionId: beam.sessionId });
+		return {
+			linear: results.map(result => result.id),
+			voice: engine.vectorVoice([1, 0]).map(result => result.memoryId),
+		};
+	});
+}
+
+describe("per-model dense cosine floor (#21805)", () => {
+	it("calibrates the floor by model family", () => {
+		expect(denseMinCosineForModel(HARRIER)).toBe(0.5);
+		expect(denseMinCosineForModel("Qwen/Qwen3-Embedding-0.6B")).toBe(0.5);
+		expect(denseMinCosineForModel(OLD_MODEL)).toBe(0.65);
+		expect(denseMinCosineForModel(NEW_MODEL)).toBe(0.65);
+		expect(denseMinCosineForModel("some-unknown-model")).toBe(0.65);
+	});
+
+	it("Harrier model: a 0.60-cosine vector-only hit is returned by both paths", async () => {
+		const { linear, voice } = await bandRecall(HARRIER);
+		expect(linear).toContain("relevant");
+		expect(voice).toContain("relevant");
+		expect(linear).not.toContain("distractor"); // cos 0.45 stays below the 0.50 Harrier floor
+	});
+
+	it("bge model: the same 0.60 hit stays below the 0.65 floor", async () => {
+		const { linear, voice } = await bandRecall(OLD_MODEL);
+		expect(linear).not.toContain("relevant");
+		expect(voice).not.toContain("relevant");
+	});
+
+	it("bge model: a NaN or 0 override is ignored, so the same 0.60 hit stays below the 0.65 floor", async () => {
+		for (const override of [Number.NaN, 0]) {
+			const { linear, voice } = await bandRecall(OLD_MODEL, override);
+			expect(linear).not.toContain("relevant");
+			expect(voice).not.toContain("relevant");
 		}
+	});
+
+	it("constructor plumbing: embeddings.denseMinCosine reaches recall through Mnemopi options", async () => {
+		using db = closing(new Database(":memory:"));
+		initBeam(db);
+		const beam = beamState(db, "test-session");
+		seedBand(db, beam, OLD_MODEL);
+		const provider = async function* embed(texts: readonly string[]) {
+			yield texts.map(() => [1, 0]);
+		};
+		using memory = closing(new Mnemopi({ db, embeddings: { model: OLD_MODEL, provider, denseMinCosine: 0.4 } }));
+		const results = await memory.recall("xylophone", 5);
+		expect(results.map(result => result.id)).toContain("relevant");
+	});
+
+	it("the embeddings.denseMinCosine override beats the family default", async () => {
+		const raised = await bandRecall(HARRIER, 0.7);
+		expect(raised.linear).not.toContain("relevant");
+		expect(raised.voice).not.toContain("relevant");
+		const lowered = await bandRecall(OLD_MODEL, 0.4);
+		expect(lowered.linear).toContain("relevant");
+		expect(lowered.voice).toContain("relevant");
 	});
 });

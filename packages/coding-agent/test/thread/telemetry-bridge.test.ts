@@ -1,5 +1,4 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
-import { MessageChannel } from "node:worker_threads";
 import type {
 	AgentTelemetryConfig,
 	AgentTelemetryWarning,
@@ -10,21 +9,16 @@ import type {
 } from "@oh-my-pi/pi-agent-core";
 import { context, type Span, SpanStatusCode, trace } from "@opentelemetry/api";
 import { AsyncLocalStorageContextManager } from "@opentelemetry/context-async-hooks";
-import {
-	BasicTracerProvider,
-	InMemorySpanExporter,
-	type ReadableSpan,
-	SimpleSpanProcessor,
-} from "@opentelemetry/sdk-trace-base";
+import { InMemorySpanExporter, type ReadableSpan, SimpleSpanProcessor, TracerProvider } from "@opentelemetry/sdk-trace";
 import type { MainThreadLink } from "../../src/thread/protocol";
-import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import type { WorkerPeer } from "../../src/thread/services";
 import { BridgedTracer, telemetryThreadService, toWorkerTelemetryConfig } from "../../src/thread/services/telemetry";
 import type { TelemetryProbe, TelemetryTestGlobals } from "../fixtures/telemetry-bridge-worker";
+import { spawnLinkedWorker } from "../helpers/t-coding-agen-34";
 
 describe("telemetry thread service", () => {
 	const exporter = new InMemorySpanExporter();
-	const provider = new BasicTracerProvider({ spanProcessors: [new SimpleSpanProcessor(exporter)] });
+	const provider = new TracerProvider({ spanProcessors: [new SimpleSpanProcessor({ exporter })] });
 	const tracer = provider.getTracer("telemetry-bridge-test");
 	let contextManager: AsyncLocalStorageContextManager | undefined;
 	let worker: Worker | undefined;
@@ -95,33 +89,12 @@ describe("telemetry thread service", () => {
 		parent = tracer.startSpan("execute_tool task");
 		const workerConfig = context.with(trace.setSpan(context.active(), parent), () => toWorkerTelemetryConfig(config));
 
-		const spawned = new Worker(new URL("../fixtures/telemetry-bridge-worker.ts", import.meta.url).href, {
-			type: "module",
-		});
-		worker = spawned;
-		const channel = new MessageChannel();
-		const counter = new SharedArrayBuffer(4);
-		const { promise: ready, resolve: onReady } = Promise.withResolvers<void>();
-		const readyListener = (event: MessageEvent): void => {
-			if (event.data?.ready) {
-				spawned.removeEventListener("message", readyListener);
-				onReady();
-			}
-		};
-		spawned.addEventListener("message", readyListener);
-		spawned.postMessage({ sync: channel.port2, counter }, [channel.port2]);
-		await ready;
-		const mainLink: MainThreadLink = new RpcLink(
-			{
-				send: frame => spawned.postMessage(frame),
-				listen: handler => {
-					const listener = (event: MessageEvent<RpcFrame>): void => handler(event.data);
-					spawned.addEventListener("message", listener);
-					return () => spawned.removeEventListener("message", listener);
-				},
-			},
-			{ name: "main↔telemetry-fixture", syncReplies: { port: channel.port1, counter: new Int32Array(counter) } },
+		const spawned = await spawnLinkedWorker(
+			new URL("../fixtures/telemetry-bridge-worker.ts", import.meta.url),
+			"main↔telemetry-fixture",
 		);
+		worker = spawned.worker;
+		const mainLink: MainThreadLink = spawned.link;
 		link = mainLink;
 		mainLink.handle("ping", nonce => nonce);
 		peer = { threadId: "w1", link: mainLink };

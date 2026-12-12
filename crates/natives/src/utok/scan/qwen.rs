@@ -18,8 +18,9 @@
 //! NFC is not this layer's concern: the engine normalizes before scanning
 //! (`BpeEncoding` nfc funnel).
 
+use xutf::Unit;
+
 use super::{cls, contraction_end, decode_at, ws_end};
-use crate::utok::utf::Unit;
 
 /// End of the piece starting at `pos` (`pos < units.len()`).
 pub fn next_piece<U: Unit>(units: &[U], pos: usize) -> usize {

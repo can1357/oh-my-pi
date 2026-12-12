@@ -1,81 +1,30 @@
 /**
- * Contract: exiting plan mode while a model turn is streaming interrupts that
- * turn immediately, rather than only affecting the next turn.
- *
- * Regression for #9699: `#enterPlanMode` steers a fresh plan context into a live
- * turn, but `#exitPlanMode` used to clear state without touching the in-flight
- * turn. The turn-start `plan-mode-active.md` block orders the model to keep
- * planning until it writes a plan, so a mid-turn user exit appeared to do nothing
- * — the agent kept acting in plan mode until it produced a plan. Exit must now
- * abort the streaming turn (mirroring `#exitVibeMode`).
+ * Exiting plan mode mid-stream aborts the in-flight turn (#9699).
+ * `/plan` turns plan mode fully off without approving the draft.
  */
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
-import { Agent, type StreamFn } from "@oh-my-pi/pi-agent-core";
+import { describe, expect, it, vi } from "bun:test";
+import type { StreamFn } from "@oh-my-pi/pi-agent-core";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { resetSettingsForTest, Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
+import { cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import { createAssistantMessage, createInMemoryAuthStorage } from "./helpers/agent-session-setup";
+import { createAssistantMessage } from "./helpers/agent-session-setup";
+import { useModeHarness } from "./helpers/tcodingagen19";
 
 describe("InteractiveMode plan mode exit", () => {
-	let tempDir: TempDir;
-	let authStorage: AuthStorage;
-	let session: AgentSession;
 	let streamFn: StreamFn | undefined;
-	let mode: InteractiveMode;
-	let modelRegistry: ModelRegistry;
-
-	beforeAll(async () => {
-		await initTheme();
-		tempDir = TempDir.createSync("@pi-plan-exit-");
-		authStorage = createInMemoryAuthStorage();
-		modelRegistry = new ModelRegistry(authStorage);
+	const h = useModeHarness({
+		eventBus: true,
+		setup: ({ authStorage }) => authStorage.keys.setRuntime("anthropic", "test-key"),
+		agent: {
+			streamFn: (...args) => {
+				if (!streamFn) throw new Error("No test stream configured");
+				return streamFn(...args);
+			},
+		},
 	});
 
-	beforeEach(async () => {
-		resetSettingsForTest();
-		await Settings.init({ inMemory: true, cwd: tempDir.path() });
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 to exist in registry");
-		// prompt() preflights credentials via modelRegistry.getApiKey; the in-memory
-		// auth storage has no anthropic key, so stub it.
-		vi.spyOn(modelRegistry, "getApiKey").mockResolvedValue("test-key");
-		streamFn = undefined;
-		session = new AgentSession({
-			agent: new Agent({
-				initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] },
-				streamFn: (...args) => {
-					if (!streamFn) throw new Error("No test stream configured");
-					return streamFn(...args);
-				},
-			}),
-			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
-			settings: Settings.isolated({}),
-			modelRegistry,
-		});
-		mode = new InteractiveMode(session, "test", undefined, undefined, undefined, new EventBus());
-	});
-
-	afterEach(async () => {
-		mode?.stop();
-		await session?.dispose();
-		vi.restoreAllMocks();
-		resetSettingsForTest();
-	});
-
-	afterAll(() => {
-		authStorage.close();
-		tempDir.removeSync();
-	});
-
-	it("aborts the in-flight turn when exited mid-stream", async () => {
+	it("aborts the in-flight turn when exited mid-stream (#9699)", async () => {
+		const { mode, session } = h;
 		const started = Promise.withResolvers<void>();
 		let abortReason: unknown;
 		streamFn = (_model, _context, options) => {
@@ -96,13 +45,10 @@ describe("InteractiveMode plan mode exit", () => {
 		};
 
 		await mode.handlePlanModeCommand();
-		expect(mode.planModeEnabled).toBe(true);
-
 		const prompt = session.prompt("Investigate and plan");
 		await started.promise;
 		expect(session.isStreaming).toBe(true);
 
-		// Exit plan mode while the turn is still streaming.
 		await mode.handlePlanModeCommand();
 		await prompt;
 
@@ -110,5 +56,31 @@ describe("InteractiveMode plan mode exit", () => {
 		expect(session.isStreaming).toBe(false);
 		expect(session.getPlanModeState()).toBeUndefined();
 		expect(abortReason).toBe(USER_INTERRUPT_LABEL);
+	});
+
+	it("exits in one toggle and starts a fresh plan on the next toggle", async () => {
+		const { mode, session } = h;
+		const { sessionManager } = session;
+		await mode.handlePlanModeCommand();
+		expect(sessionManager.buildSessionContext().mode).toBe("plan");
+
+		await mode.handlePlanModeCommand();
+		expect(sessionManager.buildSessionContext().mode).toBe("none");
+		expect(session.getPlanModeState()).toBeUndefined();
+
+		await mode.handlePlanModeCommand();
+		expect(sessionManager.buildSessionContext().mode).toBe("plan");
+		expect(session.getPlanModeState()?.reentry).toBe(false);
+	});
+
+	it("allows /plan to exit an active plan mode after plan.enabled is disabled", async () => {
+		await h.mode.handlePlanModeCommand();
+		cfgPlanEnabled.set(h.session.settings, false);
+		vi.spyOn(h.mode, "showHookConfirm").mockResolvedValue(true);
+
+		await h.mode.handlePlanModeCommand();
+
+		expect(h.mode.planModeEnabled).toBe(false);
+		expect(h.session.sessionManager.buildSessionContext().mode).toBe("none");
 	});
 });

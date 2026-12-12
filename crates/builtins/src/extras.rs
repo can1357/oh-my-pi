@@ -8,14 +8,14 @@
 //! [`run`] must be awaited on a tokio runtime: synchronous utilities run on its
 //! blocking pool, and process builtins use its timers.
 
-use std::sync::LazyLock;
+use std::{ffi::OsString, sync::LazyLock};
 
 use futures::future::BoxFuture;
 
 #[allow(unused_imports, reason = "the table names whichever modules the enabled features compile")]
 use super::*;
 pub use crate::{
-	host::{CommandRunner, CommandStatus, EnvChange, Invocation, ShellCommand},
+	host::{CommandRunner, CommandStatus, EnvChange, Invocation, ShellCommand, SourceSnapshot},
 	openfile::Fd,
 	speech::{SpeechAudio, SpeechHost, SpeechOutcome, SpeechRequest, SpeechVoice},
 };
@@ -45,6 +45,7 @@ macro_rules! for_each_extra {
 			utility [all(feature = "util.chmod", unix)] "chmod" chmod::Chmod;
 			utility [feature = "util.cksum"] "cksum" cksum::Cksum;
 			utility [feature = "util.cmp"] "cmp" cmp::Cmp;
+			utility [feature = "util.column"] "column" column::Column;
 			utility [feature = "util.comm"] "comm" comm::Comm;
 			utility [feature = "util.cp"] "cp" cp::Cp;
 			utility [feature = "util.combine"] "combine" combine::Combine;
@@ -93,6 +94,7 @@ macro_rules! for_each_extra {
 			)] "xdg-open" open::Open;
 			utility [all(feature = "util.open", windows)] "start" open::windows::Start;
 			utility [feature = "util.paste"] "paste" paste::Paste;
+			utility [feature = "util.perl"] "perl" perl::Perl;
 			utility [feature = "util.printenv"] "printenv" printenv::Printenv;
 			utility [feature = "util.readlink"] "readlink" readlink::Readlink;
 			utility [feature = "util.realpath"] "realpath" realpath::Realpath;
@@ -161,7 +163,7 @@ pub enum ExtraKind {
 
 type RunFn = fn(Invocation) -> BoxFuture<'static, i32>;
 
-type LacksFn = fn(Vec<String>) -> bool;
+type LacksFn = fn(Vec<OsString>) -> bool;
 
 /// One row of the table.
 struct Extra {
@@ -188,18 +190,26 @@ fn unknown_argument<T: clap::Parser>(argv: &[std::ffi::OsString]) -> bool {
 	matches!(T::try_parse_from(argv), Err(err) if err.kind() == clap::error::ErrorKind::UnknownArgument)
 }
 
-fn utility_lacks<U: Utility>(argv: Vec<String>) -> bool {
-	U::DEFERS_TO_PATH
-		&& U::rewrite_argv(argv.into_iter().map(Into::into).collect())
-			.is_ok_and(|argv| unknown_argument::<U>(&argv))
+fn utility_lacks<U: Utility>(argv: Vec<OsString>) -> bool {
+	utility_lacks_with::<U>(argv, |_| false)
 }
 
-fn async_utility_lacks<U: AsyncUtility>(argv: Vec<String>) -> bool {
-	U::rewrite_argv(argv.into_iter().map(Into::into).collect())
+fn utility_lacks_with<U: Utility>(argv: Vec<OsString>, unsupported: impl FnOnce(&U) -> bool) -> bool {
+	U::DEFERS_TO_PATH
+		&& U::rewrite_argv(argv).is_ok_and(|argv| {
+			match U::try_parse_from(argv) {
+				Ok(parsed) => unsupported(&parsed),
+				Err(err) => err.kind() == clap::error::ErrorKind::UnknownArgument,
+			}
+		})
+}
+
+fn async_utility_lacks<U: AsyncUtility>(argv: Vec<OsString>) -> bool {
+	U::rewrite_argv(argv)
 		.is_ok_and(|argv| unknown_argument::<U>(&argv))
 }
 
-fn process_lacks<P: Process>(argv: Vec<String>) -> bool {
+fn process_lacks<P: Process>(argv: Vec<OsString>) -> bool {
 	match P::try_parse_from(P::rewrite_argv(argv)) {
 		Ok(parsed) => parsed.lacks_option(),
 		Err(err) => err.kind() == clap::error::ErrorKind::UnknownArgument,
@@ -263,7 +273,11 @@ pub fn kind(name: &str) -> Option<ExtraKind> {
 /// option it does not implement, which a host program of that name may: the
 /// shell then runs `PATH`'s program instead. `false` for any other name.
 #[must_use]
-pub fn lacks_option(name: &str, argv: Vec<String>) -> bool {
+pub fn lacks_option(name: &str, argv: Vec<OsString>) -> bool {
+	#[cfg(all(feature = "util.chmod", target_os = "macos"))]
+	if name == chmod::Chmod::NAME {
+		return utility_lacks_with(argv, chmod::Chmod::has_acl_mode);
+	}
 	find(name).is_some_and(|extra| (extra.lacks)(argv))
 }
 
@@ -289,6 +303,7 @@ pub async fn run(invocation: Invocation) -> i32 {
 #[cfg(test)]
 mod tests {
 	use std::{
+		ffi::OsString,
 		io::{PipeReader, PipeWriter, Read as _, Write as _},
 		time::Duration,
 	};
@@ -305,7 +320,7 @@ mod tests {
 		let (stdout_reader, stdout_writer) = std::io::pipe().expect("stdout pipe");
 		let (stderr_reader, stderr_writer) = std::io::pipe().expect("stderr pipe");
 		let mut invocation = Invocation::new(
-			argv.iter().map(ToString::to_string).collect(),
+			argv.iter().map(OsString::from).collect(),
 			std::env::current_dir().expect("current dir"),
 			omp_vfs::Fs::native(),
 		);
@@ -328,8 +343,8 @@ mod tests {
 		(code, read_all(stdout), read_all(stderr))
 	}
 
-	fn argv(args: &[&str]) -> Vec<String> {
-		args.iter().map(ToString::to_string).collect()
+	fn argv(args: &[&str]) -> Vec<OsString> {
+		args.iter().map(OsString::from).collect()
 	}
 
 	/// Failure mode: an option only the host program has (`ps --forest`)

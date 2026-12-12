@@ -1,24 +1,26 @@
 import { Database } from "bun:sqlite";
-import { afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { getThemeByName, initTheme, type Theme } from "@oh-my-pi/pi-tui/theme";
-import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "@oh-my-pi/pi-tui/tools/streaming-output";
+import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES } from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import type { ReadToolDetails, ReadTruncationStats } from "@oh-my-pi/pi-tui/tools/read";
-import { formatTruncationMetaNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
+import type { ReadToolDetails, ReadTruncationStats } from "@oh-my-pi/pi-coding-agent/tools/details/read";
+import { formatTruncationMetaNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import { readToolRenderer } from "@oh-my-pi/pi-tui/tools/read";
+import { printRows } from "../../src/ui/print-rows";
+import { ToolBlock } from "../../src/ui/transcript/tool-block";
+import { toolCall, toolText } from "../helpers/tool-text";
 import { writeArchive } from "@oh-my-pi/pi-utils/ar";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+
+const restoreTheme = currentTheme();
+afterAll(() => setCurrentTheme(restoreTheme));
 
 function textOutput(result: AgentToolResult<ReadToolDetails>): string {
-	return result.content
-		.filter(block => block.type === "text")
-		.map(block => block.text)
-		.join("\n");
+	return result.content.flatMap(block => (block.type === "text" ? [block.text] : [])).join("\n");
 }
 
 function persistedResult(result: AgentToolResult<ReadToolDetails>): AgentToolResult<ReadToolDetails> {
@@ -32,14 +34,6 @@ describe("read truncation metadata", () => {
 	let root: string;
 	let session: ToolSession;
 	let tool: ReadTool;
-	let uiTheme: Theme;
-
-	beforeAll(async () => {
-		await initTheme(false, undefined, undefined, "dark", "light");
-		const theme = await getThemeByName("dark");
-		if (!theme) throw new Error("Expected dark theme");
-		uiTheme = theme;
-	});
 
 	beforeEach(async () => {
 		root = await fs.mkdtemp(path.join(os.tmpdir(), "read-truncation-metadata-"));
@@ -83,12 +77,9 @@ describe("read truncation metadata", () => {
 			firstLineExceedsLimit: false,
 			lastLinePartial: false,
 		} satisfies ReadTruncationStats);
-		expect(result.details?.meta?.truncation).toMatchObject({
-			shownRange: { start: 1, end: 49 },
-			nextOffset: 50,
-		});
 		const meta = result.details?.meta?.truncation;
 		if (!meta) throw new Error("Expected continuation metadata");
+		expect(meta).toMatchObject({ shownRange: { start: 1, end: 49 }, nextOffset: 50 });
 		expect(formatTruncationMetaNotice(meta)).toContain("Use :50- to continue");
 	});
 
@@ -131,29 +122,18 @@ describe("read truncation metadata", () => {
 			outputBytes: Buffer.byteLength(preview),
 		});
 		expect(result.details?.meta?.truncation?.nextOffset).toBeUndefined();
-		const rendered = readToolRenderer
-			.renderResult(result, { expanded: false, isPartial: false }, uiTheme, { path: "local://0.log:raw:2-2" })
-			.render(100)
-			.map(line => Bun.stripANSI(line))
-			.join("\n");
+		const rendered = toolText({ name: "read", args: { path: "local://0.log:raw:2-2" }, result, width: 100 });
 		expect(rendered).toContain("First line exceeds");
 		expect(rendered).not.toContain("Showing 0 of");
 	});
 
 	it("preserves the in-memory line cap and rendering of legacy metadata with or without display content", async () => {
-		const lines = Array.from(
-			{ length: DEFAULT_MAX_LINES + 5 },
-			(_, index) => `row-${String(index + 1).padStart(4, "0")}`,
-		);
+		const lines = Array.from({ length: DEFAULT_MAX_LINES + 5 }, (_, i) => `row-${String(i + 1).padStart(4, "0")}`);
 		await writeArchive(path.join(root, "rows.zip"), "zip", [["rows.txt", lines.join("\n")]]);
 		const result = persistedResult(await tool.execute("archive-lines", { path: "rows.zip:rows.txt" }));
 		const displayBody = lines.slice(0, DEFAULT_MAX_LINES).join("\n");
-		expect(textOutput(result)).toBe(
-			lines
-				.slice(0, DEFAULT_MAX_LINES)
-				.map((line, index) => `${index + 1}|${line}`)
-				.join("\n"),
-		);
+		const shown = lines.slice(0, DEFAULT_MAX_LINES);
+		expect(textOutput(result)).toBe(shown.map((line, index) => `${index + 1}|${line}`).join("\n"));
 		expect(result.details?.displayContent?.text).toBe(displayBody);
 		expect(result.details?.truncation).toMatchObject({
 			truncatedBy: "lines",
@@ -180,11 +160,12 @@ describe("read truncation metadata", () => {
 						details: { ...details, truncation: { ...details.truncation, content: displayBody } },
 					}),
 				);
-				const options = { expanded, isPartial: false };
-				const args = { path: "rows.zip:rows.txt" };
-				const current = readToolRenderer.renderResult({ ...result, details }, options, uiTheme, args).render(100);
-				const previous = readToolRenderer.renderResult(legacy, options, uiTheme, args).render(100);
-				expect(current).toEqual(previous);
+				const rows = (card: AgentToolResult<ReadToolDetails>) => {
+					const call = toolCall({ name: "read", args: { path: "rows.zip:rows.txt" }, result: card, expanded });
+					return printRows(() => ToolBlock({ call }), 100);
+				};
+				const current = rows({ ...result, details });
+				expect(current).toEqual(rows(legacy));
 				expect(current.map(line => Bun.stripANSI(line)).join("\n")).toContain("row-0001");
 			}
 		}
@@ -213,10 +194,7 @@ describe("read truncation metadata", () => {
 		async kind => {
 			// SQLite bounds each rendered row to 120 columns; 450 names cross the byte cap
 			// without hitting its separate 500-table cap. Other listings keep the full names.
-			const names = Array.from(
-				{ length: 450 },
-				(_, index) => `item-${String(index).padStart(4, "0")}-${"x".repeat(110)}`,
-			);
+			const names = Array.from({ length: 450 }, (_, i) => `item-${String(i).padStart(4, "0")}-${"x".repeat(110)}`);
 			let target: string;
 			if (kind === "directory") {
 				target = path.join(root, "listing");

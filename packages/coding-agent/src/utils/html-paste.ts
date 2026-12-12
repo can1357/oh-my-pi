@@ -8,19 +8,29 @@
  * element styled `white-space: pre*` (a code editor's copy, Tern's composer) its exact text.
  * HTML that is all preformatted and carries no image (code copied from an editor, a lone
  * code block) is pasted as that text alone, as its plain text would be.
+ *
+ * Copies from omp and Tern may carry exact RichText atoms alongside the external HTML fallback.
  */
 import type { ImageContent } from "@oh-my-pi/pi-ai";
-import { parseHtmlFragment, type TurndownNode } from "@oh-my-pi/pi-utils/turndown";
-import { createTurndown } from "./turndown";
+import TurndownService, { gfm, parseHtmlFragment, type TurndownNode } from "@oh-my-pi/pi-utils/turndown";
+import { flattenRichText, type RichText } from "@oh-my-pi/pi-wire";
+import { decodeClipboardImage, decodeRichTextClipboardHtml } from "../atoms/clipboard";
+import { richTextToPlainCopy } from "../atoms/format";
 
-/** One piece of a rich paste, in order: Markdown text or an image to attach. */
+/** One piece of a paste into a destination that only handles text and media. */
 export type HtmlPastePart = string | ImageContent;
+
+export type HtmlPasteParts = HtmlPastePart[] & {
+	/** Exact structured data for destinations that accept atoms. */
+	readonly richText?: RichText;
+	/** Matching bitmap bytes by attachment number minus one; absent slots are sparse. */
+	readonly images?: readonly (ImageContent | undefined)[];
+};
 
 /** Stands in for an image while the Markdown is built; split on afterwards. */
 const IMAGE_SLOT = "\uE000";
 const PREFORMATTED_STYLE = /white-space\s*:\s*(?:pre|pre-wrap|pre-line|break-spaces)\b/i;
 const NORMAL_WEIGHT_STYLE = /font-weight\s*:\s*(?:normal|[1-4]00)\b/i;
-const DATA_IMAGE_URL = /^data:(image\/[\w.+-]+);base64,([\s\S]*)$/i;
 /** Elements whose content is never text the user meant to paste. */
 const DROPPED = ["head", "title", "meta", "link", "style", "script", "noscript", "template"];
 /** Elements that start a line inside preformatted text. */
@@ -43,7 +53,33 @@ const LINE_ELEMENTS: Readonly<Record<string, true>> = {
  * `html` as paste parts: Markdown text with the images it carries between. Undefined when it
  * holds nothing to paste.
  */
-export function htmlToPaste(html: string): HtmlPastePart[] | undefined {
+export function htmlToPaste(html: string): HtmlPasteParts | undefined {
+	const clipboard = decodeRichTextClipboardHtml(html);
+	if (clipboard) {
+		const parts: HtmlPastePart[] = [];
+		const append = (rich: RichText) => {
+			for (const part of flattenRichText(rich)) {
+				if (typeof part !== "string") {
+					if (part.type === "paste") {
+						append(part.content);
+						continue;
+					}
+					if (part.type === "image" || part.type === "video") {
+						const image = clipboard.images[part.n - 1];
+						if (image) parts.push(image);
+						continue;
+					}
+				}
+				const plain = typeof part === "string" ? part : richTextToPlainCopy(part);
+				if (!plain) continue;
+				const last = parts[parts.length - 1];
+				if (typeof last === "string") parts[parts.length - 1] = last + plain;
+				else parts.push(plain);
+			}
+		};
+		append(clipboard.richText);
+		return Object.assign(parts, clipboard);
+	}
 	const root = parseHtmlFragment(html);
 	const images: ImageContent[] = [];
 	const markdown = allPreformatted(root) ? verbatim(root, images).trim() : convert(root, images);
@@ -56,9 +92,50 @@ export function htmlToPaste(html: string): HtmlPastePart[] | undefined {
 	return parts.some(part => typeof part !== "string" || part.trim()) ? parts : undefined;
 }
 
+/**
+ * The GFM converter rich pastes build on: `~~` strikethrough, unescaped heading periods, and
+ * single-space list markers, as the shared converter did before the web engine replaced it.
+ */
+function createPasteConverter(): TurndownService {
+	const turndown = new TurndownService({ headingStyle: "atx", codeBlockStyle: "fenced", bulletListMarker: "-" });
+	turndown.use(gfm);
+	// GFM spec uses ~~ (double tilde), not ~ (single)
+	turndown.addRule("strikethrough", {
+		filter: ["del", "s", "strike"],
+		replacement(content) {
+			return `~~${content}~~`;
+		},
+	});
+	// Unescape the backslash turndown inserts before periods in headings ("1." -> "1\.")
+	turndown.addRule("heading", {
+		filter: ["h1", "h2", "h3", "h4", "h5", "h6"],
+		replacement(content, node) {
+			const level = Number(node.nodeName.charAt(1));
+			const cleaned = content.replace(/\\([.])/g, "$1").trim();
+			return `\n\n${"#".repeat(level)} ${cleaned}\n\n`;
+		},
+	});
+	// Single space after the marker (turndown hardcodes three)
+	turndown.addRule("listItem", {
+		filter: "li",
+		replacement(content, node, options) {
+			const body = content.replace(/^\n+/, "").replace(/\n+$/, "\n").replace(/\n/gm, "\n  ");
+			const parent = node.parentNode;
+			let prefix = `${options.bulletListMarker} `;
+			if (parent?.nodeName === "OL") {
+				const start = parent.getAttribute("start");
+				const index = node.elementIndex ?? Array.prototype.indexOf.call(parent.children, node);
+				prefix = `${(start ? Number(start) : 1) + index}. `;
+			}
+			return prefix + body + (node.nextSibling ? "\n" : "");
+		},
+	});
+	return turndown;
+}
+
 /** Markdown of `root`, its `data:` images replaced by {@link IMAGE_SLOT}s appended to `images`. */
 function convert(root: TurndownNode, images: ImageContent[]): string {
-	const turndown = createTurndown();
+	const turndown = createPasteConverter();
 	turndown.escape = text => text;
 	turndown.remove(DROPPED);
 	turndown.addRule("lineBreak", { filter: "br", replacement: () => "\n" });
@@ -112,9 +189,9 @@ function verbatim(node: TurndownNode, images: ImageContent[]): string {
 
 /** A slot for `img`'s `data:` image, appended to `images`; its `alt` when the URL holds no image. */
 function image(img: TurndownNode, images: ImageContent[]): string {
-	const match = DATA_IMAGE_URL.exec(img.getAttribute("src") ?? "");
-	if (!match?.[1] || !match[2]) return img.getAttribute("alt") ?? "";
-	images.push({ type: "image", mimeType: match[1].toLowerCase(), data: match[2].replace(/\s+/g, "") });
+	const content = decodeClipboardImage(img);
+	if (!content) return img.getAttribute("alt") ?? "";
+	images.push(content);
 	return IMAGE_SLOT;
 }
 

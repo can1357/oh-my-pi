@@ -1,34 +1,18 @@
-import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
-import * as fs from "node:fs";
-import * as os from "node:os";
-import * as path from "node:path";
+import { expect, spyOn, test } from "bun:test";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import * as sessionAdvisors from "@oh-my-pi/pi-coding-agent/session/session-advisors";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { Snowflake } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
-
-let tempDir: string;
-let authStorage: AuthStorage;
-
-beforeEach(() => {
-	tempDir = path.join(os.tmpdir(), `pi-advisor-repeat-read-${Snowflake.next()}`);
-	fs.mkdirSync(tempDir, { recursive: true });
-	authStorage = createInMemoryAuthStorage();
-});
-
-afterEach(() => {
-	authStorage.close();
-	fs.rmSync(tempDir, { recursive: true, force: true });
-});
 
 // Issue #18834: advisors shared one tool session, so a sibling's reads counted
 // toward another advisor's "identical output N times" warning.
 test("each advisor's repeat-read warning counts only its own reads", async () => {
+	using dir = TempDir.createSync("pi-advisor-repeat-read-");
+	const authStorage = createInMemoryAuthStorage();
 	const RealSessionAdvisors = sessionAdvisors.SessionAdvisors;
 	let factory: sessionAdvisors.AdvisorToolFactory | undefined;
 	const advisorsSpy = spyOn(sessionAdvisors, "SessionAdvisors").mockImplementation(function (
@@ -38,15 +22,15 @@ test("each advisor's repeat-read warning counts only its own reads", async () =>
 		factory = options.tools;
 		return new RealSessionAdvisors(host, options);
 	} as never);
-	const file = path.join(tempDir, "probe.txt");
-	fs.writeFileSync(file, "unchanged\n");
+	const file = dir.join("probe.txt");
+	await Bun.write(file, "unchanged\n");
 	let session: AgentSession;
 	try {
 		({ session } = await createAgentSession({
-			cwd: tempDir,
-			agentDir: tempDir,
+			cwd: dir.path(),
+			agentDir: dir.path(),
 			authStorage,
-			modelRegistry: new ModelRegistry(authStorage, path.join(tempDir, "models.yml")),
+			modelRegistry: new ModelRegistry(authStorage, dir.join("models.yml")),
 			settings: Settings.isolated(),
 			sessionManager: SessionManager.inMemory(),
 			disableExtensionDiscovery: true,
@@ -61,6 +45,9 @@ test("each advisor's repeat-read warning counts only its own reads", async () =>
 			preloadedCustomToolPaths: [],
 			toolNames: ["read"],
 		}));
+	} catch (error) {
+		authStorage.close();
+		throw error;
 	} finally {
 		advisorsSpy.mockRestore();
 	}
@@ -83,5 +70,6 @@ test("each advisor's repeat-read warning counts only its own reads", async () =>
 		expect(JSON.stringify(afterReset.content)).not.toContain("identical output");
 	} finally {
 		await session.dispose();
+		authStorage.close();
 	}
 });

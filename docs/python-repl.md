@@ -14,9 +14,9 @@ It covers tool behavior, runner lifecycle, environment handling, execution seman
 - Python wrapper / NDJSON server: `src/eval/py/runner.py`
 - Prelude helpers loaded into every kernel: `src/eval/py/prelude.py`
 - Host-side subagent helper bridge: `src/eval/agent-bridge.ts`
-- Tool output renderer and view splitting: `packages/tui/src/tools/eval.ts`
-- Shared output capture: `packages/tui/src/tools/streaming-output.ts`
-- Interactive-mode renderer for user-triggered Python runs: `packages/tui/src/chat/eval-execution.ts`
+- Tool output renderer and view splitting: `packages/coding-agent/src/ui/tools/eval.tsx`
+- Shared output capture: `packages/coding-agent/src/tools/streaming-output.ts`
+- Interactive-mode renderer for user-triggered Python runs: `packages/coding-agent/src/ui/transcript/exec-run.tsx`
 - Runtime/env filtering and Python resolution: `src/eval/py/runtime.ts`
 
 ## What eval's Python backend is
@@ -35,7 +35,7 @@ Current tool input:
 }
 ```
 
-The session-scoped wire schema advertises only enabled runtimes ("py" and "js"). Python and JavaScript default on. The tool is `concurrency = "exclusive"` for foreground scheduling. Auto-backgrounding can return while a cell is still running, and kernel-defined tool requests have their own dispatch path; exclusive tool scheduling is not a global kernel lock. State persists across calls in `session` mode.
+The session-scoped wire schema advertises only enabled runtimes ("py" and "js"). Python and JavaScript default on. Foreground calls wait for the earlier `eval` calls of their batch. Auto-backgrounding can return while a cell is still running, and kernel-defined tool requests have their own dispatch path; exclusive tool scheduling is not a global kernel lock. State persists across calls in `session` mode.
 
 ## Kernel lifecycle
 
@@ -117,7 +117,7 @@ Unknown magic names raise `NameError: UsageError: ...` inside the cell.
 - `session` (default)
    - Reuses kernel sessions keyed by namespaced eval session id plus normalized cwd and interpreter.
    - Multiple owners can share the same retained kernel for that key.
-   - Foreground calls through the tool use exclusive scheduling; background cells and kernel-defined tool requests are separate.
+   - Foreground calls through the tool run in batch order; background cells and kernel-defined tool requests are separate.
    - A dead retained subprocess is replaced before execution.
    - If the subprocess dies during execution, the cell is not replayed because completion is uncertain. The next call starts a fresh kernel.
 - `per-call`
@@ -133,7 +133,7 @@ If a cell fails, definitions and mutations completed before the error can remain
 
 The host reapplies the session cwd before each cell and puts it first on `sys.path`. `%cd` or `os.chdir()` affects the rest of that cell, not the starting cwd of the next tool call. File-backed `%load` also sets `__file__` and adds the script directory to `sys.path`.
 
-Cells support top-level `await`, `async for`, and `async with` on a persistent asyncio event loop. Use top-level `await` rather than `asyncio.run()`, which cannot start a second loop in that thread. The last non-`None` expression is echoed like printing its `repr`, with the same images and views as `print`.
+Cells support top-level `await`, `async for`, and `async with` on a persistent asyncio event loop. `asyncio.run(...)` also works: the cell blocks while a worker thread runs the coroutine on a fresh event loop, then gets back its result or exception. Main-thread-only APIs such as `loop.add_signal_handler()` and `signal.signal()` fail inside that coroutine. Interrupting the cell cancels the coroutine, and the cell settles only once the call has stopped: a coroutine still running a second later gets `KeyboardInterrupt` raised in it, again every second, which also stops code that never yields to its event loop. The cleanup `asyncio.run()` does after the coroutine is never interrupted, so the cell also waits for jobs the coroutine started with `asyncio.to_thread()` or `run_in_executor(None, …)`; if one is still running 5 s after the interrupt, the host shuts the kernel down. The last non-`None` expression is echoed like printing its `repr`, with the same images and views as `print`.
 
 ## Environment filtering and runtime resolution
 
@@ -159,7 +159,7 @@ Session/bridge context is patched before each cell through `PI_SESSION_FILE`, `P
 
 ## Tool availability and mode selection
 
-The backend settings `eval.py` / `eval.js` default to `true`. Optional boolean environment flags `PI_PY` and `PI_JS` override their corresponding setting independently. `eval.tools.enabled` also defaults to `true`; turning it off removes the `tools` spawn fields and kernel-defined-tool guidance.
+The backend settings `eval.py` / `eval.js` default to `true`. Optional boolean environment flags `PI_PY` and `PI_JS` override their corresponding setting independently. `eval.tools.enabled` defaults to `false`; turning it on adds the `tools` spawn fields and kernel-defined-tool guidance.
 
 The tool's session-scoped schema lists only enabled runtimes. If Python preflight fails while another runtime is enabled, `eval` remains available for that runtime and a `py` call reports a Python-backend availability error with enabled alternatives.
 
@@ -171,21 +171,21 @@ The runner accepts a `{"type": "tool", "id", "op": "describe"|"call", ...}` requ
 
 ### Cell timeout
 
-`timeout` is in seconds and defaults to 30. `0` disables the cell timeout; nonzero values are clamped to `1..3600` seconds and by a positive `tools.maxTimeout` ceiling before being passed to `IdleTimeout`. The timeout is suspended while a host-side `wait()` on `agent()` / `completion()` handles is in flight: those calls emit reference-counted pause/resume events through `withBridgeTimeoutPause`, and a fresh timeout window begins when control returns.
+`timeout` is in seconds and defaults to 30. `0` disables the cell timeout unless a positive `tools.maxTimeout` caps it; nonzero values are clamped to `1..3600` seconds and by a positive `tools.maxTimeout` ceiling before being passed to `IdleTimeout`. The timeout is suspended while a host-side `wait()` on `agent()` / `completion()` handles is in flight: those calls emit reference-counted pause/resume events through `withBridgeTimeoutPause`, and a fresh timeout window begins when control returns.
 
 The pause/resume events are the sole mechanism that suspends the budget; `%pip` emits them while pip runs too. Compute, `stdout`/`stderr`, `log()`/`phase()`, and ordinary tool calls count against it. The tool combines caller, session, and watchdog abort signals with `AbortSignal.any(...)`; the backend does not arm a competing deadline. Backend availability discovery is also bounded by the cell's resolved timeout and cancellation signal.
 
 ### Auto-backgrounding
 
-`eval.autoBackground.enabled` (default `false`) allows a cell to become a managed eval job after `eval.autoBackground.thresholdMs` (default 60,000 ms), or earlier when a steering message arrives. A cell that finishes within the foreground wait returns normally. At job-manager capacity, execution stays foreground. Backgrounding does not extend or disable the cell watchdog.
+By default, a cell still running after 60 seconds returns a job ID and continues running. A shorter timeout or an incoming steering message can end the foreground wait sooner. At the job limit, the cell stays in the foreground. Use `wait` before relying on the cell’s result; backgrounding does not extend its timeout. In print and JSON modes, turning off `async.printWake` disables timed backgrounding unless you pass `--wait-async`.
 
 ### Kernel execution cancellation
 
 On abort/timeout:
 
-- The host sends `kill("SIGINT")` to the runner subprocess.
+- The host writes `{"type":"interrupt","id":…}` naming the cell, then interrupts it. On POSIX it sends `kill("SIGINT")` to the runner subprocess. On Windows, where Bun's `kill("SIGINT")` terminates the process, it sets a named auto-reset event (passed to the runner as `PI_PYTHON_INTERRUPT_EVENT`) that a runner thread turns into an in-process `SIGINT`.
 - The runner's exec-time signal handler raises `KeyboardInterrupt` inside the user code.
-- Result includes `cancelled=true`; a kernel timeout is annotated as `eval cell timed out after <n>s; kernel interrupted but remains running. Reset the kernel via { reset: true } if state appears corrupted.`
+- Result includes `cancelled=true`; a kernel timeout is annotated as `[timed out after <n>s; kernel interrupted, state kept]`, or `[timed out after <n>s; kernel killed, state gone]` when the kernel ignored the interrupt.
 - Between requests the runner installs `SIG_IGN` for SIGINT so a stray cancel does not tear down the kernel.
 
 If the runner does not emit `done` within 5s of the interrupt (`INTERRUPT_ESCALATION_MS` — e.g. stuck in C code holding the GIL), the host shuts the subprocess down (escalating `exit` → `SIGTERM` → `SIGKILL`), the cell is annotated as kernel-killed, and the kernel is recreated on the next call.
@@ -228,11 +228,11 @@ The runner sets `MPLBACKEND=Agg` as an environ default so figures render off-scr
 
 ### Storage and truncation
 
-Output is streamed through `OutputSink` in `packages/tui/src/tools/streaming-output.ts`. The default inline body budget is 50 KiB shared by retained head and tail, with middle elision and a per-line byte cap (`tools.outputMaxColumns`). Full sanitized text can spill to an uncapped artifact. Tool results include truncation metadata and `local://<id>.log` when persistence succeeds; an artifact I/O failure is reported separately and suppresses that ID.
+Output is streamed through `OutputSink` in `packages/coding-agent/src/tools/streaming-output.ts`. The default inline body budget is 50 KiB shared by retained head and tail, with middle elision and a per-line byte cap (`tools.outputMaxColumns`). Full sanitized text can spill to an uncapped artifact. Tool results include truncation metadata and `local://<id>.log` when persistence succeeds; an artifact I/O failure is reported separately and suppresses that ID.
 
 ### Renderer behavior
 
-- Tool renderer (`packages/tui/src/tools/eval.ts`):
+- Tool renderer (`packages/coding-agent/src/ui/tools/eval.tsx`):
    - shows code-cell blocks with per-cell status
    - collapsed preview defaults to 10 lines
    - supports expanded mode for all output retained in the tool result

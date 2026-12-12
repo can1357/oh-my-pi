@@ -345,8 +345,8 @@ error: expect(received).toBe(expected)
 Expected: 0
 Received: 1
 
-      at runFixture (/work/pi/packages/catalog/test/bundled-reference-laziness.test.ts:14:52)
-      at <anonymous> (/work/pi/packages/catalog/test/bundled-reference-laziness.test.ts:20:43)
+      at runFixture (/project/packages/catalog/test/bundled-reference-laziness.test.ts:14:52)
+      at <anonymous> (/project/packages/catalog/test/bundled-reference-laziness.test.ts:20:43)
 (fail) bundled model laziness > provider options and the bundled registry stay lazy [124.31ms]
 
  625 pass

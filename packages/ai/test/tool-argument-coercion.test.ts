@@ -1,1402 +1,496 @@
 import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
-import type { Tool, ToolCall } from "@oh-my-pi/pi-ai/types";
-import { validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
+import type { ToolCall } from "@oh-my-pi/pi-ai/types";
+import { type ValidateToolArgumentsOptions, validateToolArguments } from "@oh-my-pi/pi-ai/utils/validation";
 
-function createHistoryTool(keyword: "anyOf" | "oneOf"): Tool {
-	return {
-		name: "preview_history",
-		description: "",
-		parameters: {
-			type: "object",
-			properties: {
-				source_row_id: { type: ["string", "null"] },
-				expected_source_revision: { type: ["string", "null"] },
-				values: {
-					[keyword]: [
-						{
-							type: "object",
-							additionalProperties: false,
-							properties: {
-								form: { const: "salary" },
-								amount: { type: "string" },
-								currency: { enum: ["COP", "USD"] },
-								effectiveFrom: { type: "string" },
-							},
-							required: ["form", "amount", "currency", "effectiveFrom"],
-						},
-						{
-							type: "object",
-							additionalProperties: false,
-							properties: {
-								form: { const: "work" },
-								clientId: { type: "string" },
-								startDate: { type: "string" },
-								endDate: { type: ["string", "null"] },
-								staffingDiscountUntil: { type: ["string", "null"] },
-								staffingDiscountPercent: { type: ["string", "null"] },
-							},
-							required: [
-								"form",
-								"clientId",
-								"startDate",
-								"endDate",
-								"staffingDiscountUntil",
-								"staffingDiscountPercent",
-							],
-						},
-					],
-				},
-			},
-			required: ["source_row_id", "expected_source_revision", "values"],
-		} as never,
-	};
-}
+type Props = Record<string, unknown>;
+type Case = [title: string, schema: unknown, args: unknown, expected: unknown];
 
-function workHistoryArgs(): Record<string, unknown> {
-	return {
-		source_row_id: null,
-		expected_source_revision: null,
-		values: {
-			form: "work",
-			clientId: "synthetic-client",
-			startDate: "2026-09-14",
-			endDate: null,
-			staffingDiscountUntil: null,
-			staffingDiscountPercent: null,
-		},
-	};
-}
+const str = { type: "string" };
+const num = { type: "number" };
+const bool = { type: "boolean" };
+const nul = { type: "null" };
+const nullableStr = { type: ["string", "null"] };
+const open = (properties: Props, required = Object.keys(properties)) => ({ type: "object", properties, required });
+const closed = (properties: Props, required = Object.keys(properties)) => ({
+	...open(properties, required),
+	additionalProperties: false,
+});
 
-describe("Tool argument coercion", () => {
-	it("coerces numeric strings when schema expects number", () => {
-		const tool: Tool = {
-			name: "t1",
-			description: "",
-			parameters: type({ timeout: type("number") }),
-		};
-
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-1",
-			name: "t1",
-			arguments: { timeout: "300" },
-		};
-
-		const result = validateToolArguments(tool, toolCall) as { timeout: number };
-		expect(result.timeout).toBe(300);
-	});
-
-	it("stringifies object values when schema expects string", () => {
-		const tool: Tool = {
-			name: "object-string",
-			description: "",
-			parameters: type({ payload: type("string") }),
-		};
-
-		const result = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-object-string",
-			name: "object-string",
-			arguments: { payload: { a: 1, nested: ["x"] } },
-		}) as { payload: string };
-
-		expect(result.payload).toBe('{"a":1,"nested":["x"]}');
-	});
-	it("stringifies container values when a string union branch matches", () => {
-		const tool: Tool = {
-			name: "union-string",
-			description: "",
-			parameters: {
-				type: "object",
-				additionalProperties: false,
-				properties: {
-					payload: { anyOf: [{ type: "string" }, { type: "number" }] },
-				},
-				required: ["payload"],
-			} as never,
-		};
-
-		const result = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-union-object",
-			name: "union-string",
-			arguments: { payload: { a: 1 } },
-		}) as { payload: string };
-
-		expect(result.payload).toBe('{"a":1}');
-	});
-
-	it.each([1, "1"])("does not delete unrecognized keys diagnosed inside a failed union branch (value=%s)", value => {
-		const tool: Tool = {
-			name: "union-closed",
-			description: "",
-			parameters: {
-				type: "object",
-				additionalProperties: false,
-				properties: {
-					op: {
-						anyOf: [
-							{
-								type: "object",
-								additionalProperties: false,
-								properties: { kind: { type: "string" }, value: { type: "number" } },
-								required: ["kind", "value"],
-							},
-							{ type: "string" },
-						],
-					},
-				},
-				required: ["op"],
-			} as never,
-		};
-
-		// `extra` fails the closed object variant; deleting it would silently
-		// drop payload data on a branch guess. Must surface as a validation error.
-		expect(() =>
-			validateToolArguments(tool, {
-				type: "toolCall",
-				id: "call-union-extra-key",
-				name: "union-closed",
-				arguments: { op: { kind: "set", value, extra: "keep me" } },
-			}),
-		).toThrow(/op/);
-	});
-
-	it.each(["anyOf", "oneOf"] as const)(
-		"preserves required nullable data while coercing an unresolved %s candidate",
-		keyword => {
-			const tool: Tool = {
-				name: "union-required-null",
-				description: "",
-				parameters: {
-					type: "object",
-					properties: {
-						payload: {
-							[keyword]: [
-								{
-									type: "object",
-									additionalProperties: false,
-									properties: { count: { type: "number" } },
-									required: ["count"],
-								},
-								{
-									type: "object",
-									additionalProperties: false,
-									properties: { count: { type: "number" }, keep: { type: "null" } },
-									required: ["count", "keep"],
-								},
-							],
-						},
-					},
-					required: ["payload"],
-				} as never,
-			};
-			const args = { payload: { count: "1", keep: null } };
-
-			expect(
-				validateToolArguments(tool, {
-					type: "toolCall",
-					id: "required-null",
-					name: tool.name,
-					arguments: args,
-				}),
-			).toEqual({ payload: { count: 1, keep: null } });
-			expect(args).toEqual({ payload: { count: "1", keep: null } });
-		},
+function run(schema: unknown, args: unknown, options?: ValidateToolArgumentsOptions): unknown {
+	return validateToolArguments(
+		{ name: "t", description: "", parameters: schema as never },
+		{ type: "toolCall", id: "call", name: "t", arguments: args as ToolCall["arguments"] },
+		options,
 	);
+}
 
-	it("tries another matching union branch when the first normalization invalidates its candidate", () => {
-		const tool: Tool = {
-			name: "overlapping-nullable-union",
-			description: "",
-			parameters: {
-				type: "object",
-				properties: {
-					payload: {
-						anyOf: [
-							{
-								type: "object",
-								additionalProperties: false,
-								properties: {
-									x: { type: ["string", "null"] },
-									y: { type: ["string", "null"] },
-								},
-								minProperties: 1,
-							},
-							{
-								type: "object",
-								additionalProperties: false,
-								properties: {
-									x: { type: ["string", "null"] },
-									y: { type: ["string", "null"] },
-								},
-								required: ["x"],
-							},
-						],
-					},
-				},
-				required: ["payload"],
-			} as never,
-		};
+function errorOf(fn: () => unknown): string {
+	try {
+		fn();
+	} catch (error) {
+		return (error as Error).message;
+	}
+	throw new Error("expected a throw");
+}
+
+function passes(cases: Case[]): void {
+	it.each(cases)("%s", (_title, schema, args, expected) => {
+		expect(run(schema, args)).toEqual(expected);
+	});
+}
+
+const keywords = ["anyOf", "oneOf"] as const;
+
+const historySchema = (keyword: (typeof keywords)[number]) =>
+	open({
+		source_row_id: nullableStr,
+		expected_source_revision: nullableStr,
+		values: {
+			[keyword]: [
+				closed({ form: { const: "salary" }, amount: str, currency: { enum: ["COP", "USD"] }, effectiveFrom: str }),
+				closed({
+					form: { const: "work" },
+					clientId: str,
+					startDate: str,
+					endDate: nullableStr,
+					staffingDiscountUntil: nullableStr,
+					staffingDiscountPercent: nullableStr,
+				}),
+			],
+		},
+	});
+
+const workValues = (): Props => ({
+	form: "work",
+	clientId: "synthetic-client",
+	startDate: "2026-09-14",
+	endDate: null,
+	staffingDiscountUntil: null,
+	staffingDiscountPercent: null,
+});
+const historyArgs = (values: Props = workValues()): Props => ({
+	source_row_id: null,
+	expected_source_revision: null,
+	values,
+});
+
+// Branch b is only selectable through its `op` default.
+const defaultSelectedUnion = (keyword: (typeof keywords)[number]) => ({
+	[keyword]: [closed({ op: { const: "a" } }), closed({ op: { const: "b", default: "b" }, enabled: bool })],
+});
+
+describe("union-aware repairs", () => {
+	it.each([1, "1"])("does not delete unrecognized keys diagnosed inside a failed union branch (value=%s)", value => {
+		const schema = closed({ op: { anyOf: [closed({ kind: str, value: num }), str] } });
+		// `extra` fails the closed object variant; deleting it would silently drop payload data on a branch guess.
+		expect(() => run(schema, { op: { kind: "set", value, extra: "keep me" } })).toThrow(/op/);
+	});
+
+	it.each(keywords)("preserves required nullable data while coercing an unresolved %s candidate", keyword => {
+		const schema = open({
+			payload: { [keyword]: [closed({ count: num }), closed({ count: num, keep: nul })] },
+		});
+		const args = { payload: { count: "1", keep: null } };
+		expect(run(schema, args)).toEqual({ payload: { count: 1, keep: null } });
+		expect(args).toEqual({ payload: { count: "1", keep: null } });
+	});
+
+	it("keeps nulls every overlapping union branch accepts", () => {
+		const xy = { x: nullableStr, y: nullableStr };
+		const schema = open({ payload: { anyOf: [{ ...closed(xy, []), minProperties: 1 }, closed(xy, ["x"])] } });
 		const args = { payload: { x: null, y: null } };
-
-		expect(
-			validateToolArguments(tool, {
-				type: "toolCall",
-				id: "overlapping-nullable-union",
-				name: tool.name,
-				arguments: args,
-			}),
-		).toEqual({ payload: { x: null } });
+		expect(run(schema, args)).toEqual({ payload: { x: null, y: null } });
 		expect(args).toEqual({ payload: { x: null, y: null } });
 	});
 
-	it.each(["anyOf", "oneOf"] as const)("retains required nested nulls through %s normalization", keyword => {
-		const tool = createHistoryTool(keyword);
-		const args = workHistoryArgs();
-
-		expect(
-			validateToolArguments(tool, {
-				type: "toolCall",
-				id: "history-preview",
-				name: tool.name,
-				arguments: args,
-			}),
-		).toEqual(workHistoryArgs());
+	it.each(keywords)("retains required nested nulls through %s normalization", keyword => {
+		expect(run(historySchema(keyword), historyArgs())).toEqual(historyArgs());
 	});
 
-	it("does not lose nested nulls while a later pass repairs the union discriminator", () => {
-		const tool = createHistoryTool("anyOf");
-		const args = workHistoryArgs();
-		args.values = { ...(args.values as Record<string, unknown>), form: " work " };
-
-		expect(
-			validateToolArguments(tool, {
-				type: "toolCall",
-				id: "history-preview",
-				name: tool.name,
-				arguments: args,
-			}),
-		).toEqual(workHistoryArgs());
-	});
-
-	it.each(["anyOf", "oneOf"] as const)(
-		"composes null cleanup and discriminator repair within a valid %s branch",
-		keyword => {
-			const tool: Tool = {
-				name: "repair_union",
-				description: "",
-				parameters: {
-					type: "object",
-					properties: {
-						values: {
-							[keyword]: ["a", "b"].map(op => ({
-								type: "object",
-								additionalProperties: false,
-								properties: {
-									op: { const: op },
-									note: { type: "string" },
-									label: { type: "string", default: "untitled" },
-								},
-								required: ["op", "label"],
-							})),
-						},
-					},
-					required: ["values"],
-				} as never,
-			};
-
-			expect(
-				validateToolArguments(tool, {
-					type: "toolCall",
-					id: "history-preview",
-					name: tool.name,
-					arguments: { values: { op: " a ", note: null, label: null } },
-				}),
-			).toEqual({ values: { op: "a", label: "untitled" } });
-			expect(() =>
-				validateToolArguments(tool, {
-					type: "toolCall",
-					id: "history-preview",
-					name: tool.name,
-					arguments: { values: { op: "unknown", note: null, label: null } },
-				}),
-			).toThrow("Validation failed");
-		},
-	);
-
-	it.each(["anyOf", "oneOf"] as const)(
-		"composes default discriminators and boolean coercion inside a %s candidate",
-		keyword => {
-			const tool: Tool = {
-				name: "repair_default_discriminator",
-				description: "",
-				parameters: {
-					type: "object",
-					properties: {
-						values: {
-							[keyword]: [
-								{
-									type: "object",
-									additionalProperties: false,
-									properties: { op: { const: "a" } },
-									required: ["op"],
-								},
-								{
-									type: "object",
-									additionalProperties: false,
-									properties: {
-										op: { const: "b", default: "b" },
-										enabled: { type: "boolean" },
-									},
-									required: ["op", "enabled"],
-								},
-							],
-						},
-					},
-					required: ["values"],
-				} as never,
-			};
-			// The default selects b, authorizing its existing unknown-key repair.
-			const args = { values: { op: null, enabled: "true", extra: "discard only after selection" } };
-
-			expect(
-				validateToolArguments(tool, {
-					type: "toolCall",
-					id: "history-preview",
-					name: tool.name,
-					arguments: args,
-				}),
-			).toEqual({ values: { op: "b", enabled: true } });
-			expect(args).toEqual({ values: { op: null, enabled: "true", extra: "discard only after selection" } });
-			expect(() =>
-				validateToolArguments(tool, {
-					type: "toolCall",
-					id: "history-preview",
-					name: tool.name,
-					arguments: { values: { op: null, enabled: "unknown" } },
-				}),
-			).toThrow("Validation failed");
-		},
-	);
-
-	it.each(["anyOf", "oneOf"] as const)(
-		"reconsiders null cleanup after identifier repair makes a %s branch viable",
-		keyword => {
-			const tool: Tool = {
-				name: "repair_identifier",
-				description: "",
-				parameters: {
-					type: "object",
-					properties: {
-						values: {
-							[keyword]: ["a", "b"].map(op => ({
-								type: "object",
-								properties: {
-									op: { const: op },
-									path: { type: "string", maxLength: 7 },
-									note: { type: "string" },
-								},
-								required: ["op", "path"],
-							})),
-						},
-					},
-					required: ["values"],
-				} as never,
-			};
-
-			expect(
-				validateToolArguments(tool, {
-					type: "toolCall",
-					id: "history-preview",
-					name: tool.name,
-					arguments: { values: { op: "a", path: "file.ts\n", note: null } },
-				}),
-			).toEqual({ values: { op: "a", path: "file.ts" } });
-		},
-	);
-
-	it("still rejects ambiguous oneOf matches", () => {
-		const tool: Tool = {
-			name: "ambiguous",
-			description: "",
-			parameters: {
-				type: "object",
-				properties: { values: { oneOf: [{ type: "object" }, { type: "object" }] } },
-				required: ["values"],
-			} as never,
-		};
-
-		expect(() =>
-			validateToolArguments(tool, {
-				type: "toolCall",
-				id: "history-preview",
-				name: tool.name,
-				arguments: { values: { endDate: null } },
-			}),
-		).toThrow("Validation failed");
-	});
-
-	it("keeps the salary branch payload intact through normalization", () => {
-		const tool = createHistoryTool("anyOf");
-		const args = {
-			source_row_id: null,
-			expected_source_revision: null,
-			values: { form: "salary", amount: "100", currency: "USD", effectiveFrom: "2026-09-14" },
-		};
-
-		expect(
-			validateToolArguments(tool, {
-				type: "toolCall",
-				id: "history-preview",
-				name: tool.name,
-				arguments: args,
-			}),
-		).toEqual(args);
+	it("keeps nested nulls while a later pass repairs the union discriminator, and keeps the salary branch intact", () => {
+		const schema = historySchema("anyOf");
+		expect(run(schema, historyArgs({ ...workValues(), form: " work " }))).toEqual(historyArgs());
+		const salary = historyArgs({ form: "salary", amount: "100", currency: "USD", effectiveFrom: "2026-09-14" });
+		expect(run(schema, salary)).toEqual(salary);
 	});
 
 	it("rejects missing, non-nullable, and wrong-branch values", () => {
-		const tool = createHistoryTool("anyOf");
-		const work = workHistoryArgs().values as Record<string, unknown>;
-		const missing = { ...work };
+		const missing = workValues();
 		delete missing.endDate;
 		const invalidValues = [
 			missing,
-			{ ...work, clientId: null },
-			{ ...work, form: "salary" },
+			{ ...workValues(), clientId: null },
+			{ ...workValues(), form: "salary" },
 			{ form: "salary", amount: "100", currency: "EUR", effectiveFrom: "2026-09-14" },
 		];
-
 		for (const values of invalidValues) {
-			expect(() =>
-				validateToolArguments(tool, {
-					type: "toolCall",
-					id: "history-preview",
-					name: tool.name,
-					arguments: { ...workHistoryArgs(), values },
-				}),
-			).toThrow("Validation failed");
+			expect(() => run(historySchema("anyOf"), historyArgs(values))).toThrow("Validation failed");
 		}
+	});
+
+	it.each(keywords)("composes null cleanup and discriminator repair within a valid %s branch", keyword => {
+		const schema = open({
+			values: {
+				[keyword]: ["a", "b"].map(op =>
+					closed({ op: { const: op }, note: str, label: { type: "string", default: "untitled" } }, [
+						"op",
+						"label",
+					]),
+				),
+			},
+		});
+		expect(run(schema, { values: { op: " a ", note: null, label: null } })).toEqual({
+			values: { op: "a", label: "untitled" },
+		});
+		expect(() => run(schema, { values: { op: "unknown", note: null, label: null } })).toThrow("Validation failed");
+	});
+
+	it.each(keywords)("composes default discriminators and boolean coercion inside a %s candidate", keyword => {
+		const schema = open({ values: defaultSelectedUnion(keyword) });
+		// The default selects b, authorizing its existing unknown-key repair.
+		const args = { values: { op: null, enabled: "true", extra: "discard only after selection" } };
+		expect(run(schema, args)).toEqual({ values: { op: "b", enabled: true } });
+		expect(args).toEqual({ values: { op: null, enabled: "true", extra: "discard only after selection" } });
+		expect(() => run(schema, { values: { op: null, enabled: "unknown" } })).toThrow("Validation failed");
+	});
+
+	it.each(keywords)("reconsiders null cleanup after identifier repair makes a %s branch viable", keyword => {
+		const schema = open({
+			values: {
+				[keyword]: ["a", "b"].map(op =>
+					open({ op: { const: op }, path: { type: "string", maxLength: 7 }, note: str }, ["op", "path"]),
+				),
+			},
+		});
+		expect(run(schema, { values: { op: "a", path: "file.ts\n", note: null } })).toEqual({
+			values: { op: "a", path: "file.ts" },
+		});
 	});
 
 	it("preserves content whitespace while composing nested null and boolean repairs", () => {
-		const tool: Tool = {
-			name: "content-union",
-			description: "",
-			parameters: {
-				type: "object",
-				properties: {
-					content: {
-						anyOf: [
-							{
-								type: "object",
-								properties: {
-									enabled: { type: "boolean" },
-									path: { type: "string" },
-									note: { type: "string" },
-								},
-								required: ["enabled", "path"],
-							},
-							{ type: "null" },
-						],
-					},
-				},
-				required: ["content"],
-			} as never,
-		};
-		const arguments_ = { content: { enabled: "true", path: "literal\n", note: null } };
-		expect(
-			validateToolArguments(tool, { type: "toolCall", id: "content", name: tool.name, arguments: arguments_ }),
-		).toEqual({
-			content: { enabled: true, path: "literal\n" },
+		const schema = open({
+			content: { anyOf: [open({ enabled: bool, path: str, note: str }, ["enabled", "path"]), nul] },
 		});
-		expect(arguments_).toEqual({ content: { enabled: "true", path: "literal\n", note: null } });
-	});
-
-	it("does not authorize destructive nested repairs through an unselected ancestor union", () => {
-		const tool: Tool = {
-			name: "nested-union",
-			description: "",
-			parameters: {
-				type: "object",
-				properties: {
-					op: {
-						anyOf: [
-							{
-								type: "object",
-								properties: {
-									value: { type: "number" },
-									nested: {
-										anyOf: [
-											{
-												type: "object",
-												additionalProperties: false,
-												properties: {
-													op: { const: "a" },
-													enabled: { type: "boolean" },
-													note: { type: "string" },
-												},
-												required: ["op", "enabled"],
-											},
-											{ type: "null" },
-										],
-									},
-								},
-								required: ["value", "nested"],
-							},
-							{ type: "string" },
-						],
-					},
-				},
-				required: ["op"],
-			} as never,
-		};
-		expect(() =>
-			validateToolArguments(tool, {
-				type: "toolCall",
-				id: "nested",
-				name: tool.name,
-				arguments: { op: { value: "1", nested: { op: "a", enabled: "true", note: null, extra: "keep me" } } },
-			}),
-		).toThrow();
+		const args = { content: { enabled: "true", path: "literal\n", note: null } };
+		expect(run(schema, args)).toEqual({ content: { enabled: true, path: "literal\n" } });
+		expect(args).toEqual({ content: { enabled: "true", path: "literal\n", note: null } });
 	});
 
 	it.each(["wrapped", null])("allows nested default-selected repairs under a selected ancestor (kind=%s)", kind => {
-		const tool: Tool = {
-			name: "selected-nested-union",
-			description: "",
-			parameters: {
-				anyOf: [
-					{ type: "object", properties: { kind: { const: "none" } }, required: ["kind"] },
-					{
-						type: "object",
-						properties: {
-							kind: { const: "wrapped", default: "wrapped" },
-							nested: {
-								anyOf: [
-									{
-										type: "object",
-										additionalProperties: false,
-										properties: { op: { const: "a" } },
-										required: ["op"],
-									},
-									{
-										type: "object",
-										additionalProperties: false,
-										properties: { op: { const: "b", default: "b" }, enabled: { type: "boolean" } },
-										required: ["op", "enabled"],
-									},
-								],
-							},
-						},
-						required: ["kind", "nested"],
-					},
-				],
-			} as never,
+		const schema = {
+			anyOf: [
+				open({ kind: { const: "none" } }),
+				open({ kind: { const: "wrapped", default: "wrapped" }, nested: defaultSelectedUnion("anyOf") }),
+			],
 		};
-		expect(
-			validateToolArguments(tool, {
-				type: "toolCall",
-				id: "selected-nested",
-				name: tool.name,
-				arguments: { kind, nested: { op: null, enabled: "true", extra: "discard after selection" } },
-			}),
-		).toEqual({ kind: "wrapped", nested: { op: "b", enabled: true } });
-	});
-
-	it("still applies lossless repairs inside union branches", () => {
-		const tool: Tool = {
-			name: "union-lossless",
-			description: "",
-			parameters: {
-				type: "object",
-				additionalProperties: false,
-				properties: {
-					payload: { anyOf: [{ type: "number" }, { type: "boolean" }] },
-				},
-				required: ["payload"],
-			} as never,
-		};
-
-		const result = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-union-numeric-string",
-			name: "union-lossless",
-			arguments: { payload: "300" },
-		}) as { payload: number };
-		expect(result.payload).toBe(300);
-	});
-
-	it("stringifies array values when schema expects string", () => {
-		const tool: Tool = {
-			name: "array-string",
-			description: "",
-			parameters: type({ payload: type("string") }),
-		};
-
-		const result = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-array-string",
-			name: "array-string",
-			arguments: { payload: ["a", 2, true] },
-		}) as { payload: string };
-
-		expect(result.payload).toBe('["a",2,true]');
-	});
-
-	it("coerces numeric 0 and 1 to booleans", () => {
-		const tool: Tool = {
-			name: "numeric-booleans",
-			description: "",
-			parameters: type({ enabled: type("boolean"), disabled: type("boolean") }),
-		};
-
-		const result = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-numeric-booleans",
-			name: "numeric-booleans",
-			arguments: { enabled: 1, disabled: 0 },
-		}) as { enabled: boolean; disabled: boolean };
-
-		expect(result).toEqual({ enabled: true, disabled: false });
-	});
-
-	it("coerces booleans to numeric 0 and 1", () => {
-		const tool: Tool = {
-			name: "boolean-numbers",
-			description: "",
-			parameters: type({ enabled: type("number"), disabled: type("number.integer") }),
-		};
-
-		const result = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-boolean-numbers",
-			name: "boolean-numbers",
-			arguments: { enabled: true, disabled: false },
-		}) as { enabled: number; disabled: number };
-
-		expect(result).toEqual({ enabled: 1, disabled: 0 });
-	});
-
-	it("rejects numeric boolean values other than 0 or 1", () => {
-		const tool: Tool = {
-			name: "invalid-numeric-boolean",
-			description: "",
-			parameters: type({ enabled: type("boolean") }),
-		};
-
-		expect(() =>
-			validateToolArguments(tool, {
-				type: "toolCall",
-				id: "call-invalid-numeric-boolean",
-				name: "invalid-numeric-boolean",
-				arguments: { enabled: 2 },
-			}),
-		).toThrow('Validation failed for tool "invalid-numeric-boolean"');
-	});
-
-	it("keeps raw in-band blocks out of validation errors", () => {
-		const tool: Tool = {
-			name: "raw-debug",
-			description: "",
-			parameters: type({ input: type("string") }),
-		};
-		const rawBlock = '<|start|>assistant<|channel|>commentary to=functions.edit <|message|>{"input":"x"}}<|call|>';
-
-		expect(() =>
-			validateToolArguments(tool, {
-				type: "toolCall",
-				id: "call-raw-debug",
-				name: "raw-debug",
-				arguments: {},
-				rawBlock,
-			}),
-		).toThrow('Validation failed for tool "raw-debug"');
-		expect(() =>
-			validateToolArguments(tool, {
-				type: "toolCall",
-				id: "call-raw-debug",
-				name: "raw-debug",
-				arguments: {},
-				rawBlock,
-			}),
-		).not.toThrow(rawBlock);
-	});
-
-	it("coerces common string boolean forms", () => {
-		const tool: Tool = {
-			name: "string-booleans",
-			description: "",
-			parameters: type({
-				t: type("boolean"),
-				f: type("boolean"),
-				one: type("boolean"),
-				zero: type("boolean"),
-				yes: type("boolean"),
-				no: type("boolean"),
-				on: type("boolean"),
-				off: type("boolean"),
-			}),
-		};
-
-		const result = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-string-booleans",
-			name: "string-booleans",
-			arguments: {
-				t: "TRUE",
-				f: "false",
-				one: "1",
-				zero: "0",
-				yes: "yes",
-				no: "NO",
-				on: "on",
-				off: "OFF",
-			},
-		}) as Record<string, boolean>;
-
-		expect(result).toEqual({
-			t: true,
-			f: false,
-			one: true,
-			zero: false,
-			yes: true,
-			no: false,
-			on: true,
-			off: false,
+		expect(run(schema, { kind, nested: { op: null, enabled: "true", extra: "discard after selection" } })).toEqual({
+			kind: "wrapped",
+			nested: { op: "b", enabled: true },
 		});
 	});
 
-	it("parses JSON arrays in string values when schema expects array", () => {
-		const tool: Tool = {
-			name: "t3",
-			description: "",
-			parameters: type({ items: type("number").array() }),
-		};
-
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-3",
-			name: "t3",
-			arguments: { items: "[1, 2, 3]" },
-		};
-
-		const result = validateToolArguments(tool, toolCall) as { items: number[] };
-		expect(result.items).toEqual([1, 2, 3]);
-	});
-
-	it("wraps a plain string in a singleton array when schema expects string array", () => {
-		const tool: Tool = {
-			name: "t3b",
-			description: "",
-			parameters: type({ paths: type("string").array() }),
-		};
-
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-3b",
-			name: "t3b",
-			arguments: { paths: "src/**/*.ts" },
-		};
-
-		const result = validateToolArguments(tool, toolCall) as { paths: string[] };
-		expect(result.paths).toEqual(["src/**/*.ts"]);
-	});
-
-	it("wraps bracket and brace glob strings when schema expects string array", () => {
-		const tool: Tool = {
-			name: "glob_paths",
-			description: "",
-			parameters: type({ paths: type("string").array() }),
-		};
-
-		const bracketResult = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-bracket-glob",
-			name: "glob_paths",
-			arguments: { paths: "[a-z]*.ts" },
-		}) as { paths: string[] };
-		const numericBracketResult = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-numeric-bracket-glob",
-			name: "glob_paths",
-			arguments: { paths: "[0-9]*.ts" },
-		}) as { paths: string[] };
-		const braceResult = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-brace-glob",
-			name: "glob_paths",
-			arguments: { paths: "{src,test}/**/*.ts" },
-		}) as { paths: string[] };
-
-		expect(bracketResult.paths).toEqual(["[a-z]*.ts"]);
-		expect(numericBracketResult.paths).toEqual(["[0-9]*.ts"]);
-		expect(braceResult.paths).toEqual(["{src,test}/**/*.ts"]);
-	});
-
-	it("wraps a singleton object in an array when schema expects object array", () => {
-		const tool: Tool = {
-			name: "todo_like",
-			description: "",
-			parameters: type({
-				ops: type.array(
-					type({
-						op: type.unit("init"),
-						list: type.array(
-							type({
-								phase: type("string"),
-								items: type("string").array(),
-							}),
-						),
-					}),
-				),
-			}),
-		};
-
-		const result = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-singleton-object-array",
-			name: "todo_like",
-			arguments: {
-				ops: {
-					op: "init",
-					list: [{ phase: "Repro", items: ["capture"] }],
-				},
-			},
-		});
-
-		expect(result).toEqual({
-			ops: [{ op: "init", list: [{ phase: "Repro", items: ["capture"] }] }],
-		});
-	});
-
-	it("parses a JSON array string when schema expects object array", () => {
-		const tool: Tool = {
-			name: "todo_like_json_array",
-			description: "",
-			parameters: type({
-				ops: type.array(
-					type({
-						op: type.unit("init"),
-						list: type.array(
-							type({
-								phase: type("string"),
-								items: type("string").array(),
-							}),
-						),
-					}),
-				),
-			}),
-		};
-
-		const result = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-json-array-object-array",
-			name: "todo_like_json_array",
-			arguments: {
-				ops: JSON.stringify([{ op: "init", list: [{ phase: "Repro", items: ["capture"] }] }]),
-			},
-		});
-
-		expect(result).toEqual({
-			ops: [{ op: "init", list: [{ phase: "Repro", items: ["capture"] }] }],
-		});
-	});
-
-	it("parses a double-encoded JSON array string when schema expects object array", () => {
-		const tool: Tool = {
-			name: "todo_like_double_json_array",
-			description: "",
-			parameters: type({
-				ops: type.array(
-					type({
-						op: type.unit("init"),
-						list: type.array(
-							type({
-								phase: type("string"),
-								items: type("string").array(),
-							}),
-						),
-					}),
-				),
-			}),
-		};
-		const encodedOps = JSON.stringify([{ op: "init", list: [{ phase: "Repro", items: ["capture"] }] }]);
-
-		const result = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-double-json-array-object-array",
-			name: "todo_like_double_json_array",
-			arguments: {
-				ops: JSON.stringify(encodedOps),
-			},
-		});
-
-		expect(result).toEqual({
-			ops: [{ op: "init", list: [{ phase: "Repro", items: ["capture"] }] }],
-		});
-	});
-
-	it("parses a JSON object string as singleton when schema expects object array", () => {
-		const tool: Tool = {
-			name: "todo_like_json_object",
-			description: "",
-			parameters: type({
-				ops: type.array(
-					type({
-						op: type.unit("init"),
-						list: type.array(
-							type({
-								phase: type("string"),
-								items: type("string").array(),
-							}),
-						),
-					}),
-				),
-			}),
-		};
-
-		const result = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-json-object-array",
-			name: "todo_like_json_object",
-			arguments: {
-				ops: JSON.stringify({ op: "init", list: [{ phase: "Repro", items: ["capture"] }] }),
-			},
-		});
-
-		expect(result).toEqual({
-			ops: [{ op: "init", list: [{ phase: "Repro", items: ["capture"] }] }],
-		});
-	});
-
-	it("does not wrap malformed JSON array strings into object arrays", () => {
-		const tool: Tool = {
-			name: "todo_like_malformed_json_array",
-			description: "",
-			parameters: type({
-				ops: type.array(
-					type({
-						op: type.unit("init"),
-						list: type.array(
-							type({
-								phase: type("string"),
-								items: type("string").array(),
-							}),
-						),
-					}),
-				),
-			}),
-		};
-
-		let thrown: Error | undefined;
-		try {
-			validateToolArguments(tool, {
-				type: "toolCall",
-				id: "call-malformed-json-array",
-				name: "todo_like_malformed_json_array",
-				arguments: {
-					ops: '[{"op":"init","list":[{"phase":"Repro","items":["capture"]}]',
-				},
-			});
-		} catch (error) {
-			if (error instanceof Error) thrown = error;
-			else throw error;
-		}
-
-		expect(thrown?.message).toContain("ops must be an array");
-		expect(thrown?.message).not.toContain("ops/0");
-		expect(thrown?.message).not.toContain('"normalized"');
-	});
-
-	it("wraps a singleton number in an array when schema expects number array", () => {
-		const tool: Tool = {
-			name: "numeric_list",
-			description: "",
-			parameters: type({ values: type("number").array() }),
-		};
-
-		const result = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-singleton-number-array",
-			name: "numeric_list",
-			arguments: { values: 7 },
-		});
-
-		expect(result).toEqual({ values: [7] });
-	});
-
-	it("does not wrap singleton values for array expectations from failed union branches", () => {
-		const entry = type({ id: type("number") });
-		const tool: Tool = {
-			name: "union_shape",
-			description: "",
-			parameters: type.union([type.array(entry), entry]),
-		};
-
-		const result = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-union-shape",
-			name: "union_shape",
-			arguments: { id: "1" },
-		});
-
-		expect(result).toEqual({ id: 1 });
-	});
-
-	it("does not wrap singleton values for JSON Schema anyOf array branches", () => {
-		const tool: Tool = {
-			name: "json_schema_union",
-			description: "",
-			parameters: {
-				type: "object",
-				properties: {
-					target: {
-						anyOf: [
+	it.each(keywords)("keeps root refs while composing null, enum, and type repairs in %s", keyword => {
+		const schema = {
+			...open({
+				values: {
+					[keyword]: [
+						open(
 							{
-								type: "array",
-								items: {
-									type: "object",
-									properties: { a: { type: "boolean" } },
-									required: ["a"],
-									additionalProperties: false,
-								},
+								name: { $ref: "#/$defs/Name" },
+								op: { $ref: "#/$defs/Op" },
+								enabled: { $ref: "#/$defs/Enabled" },
+								note: str,
 							},
-							{
-								type: "object",
-								properties: { a: { type: "boolean" } },
-								required: ["a"],
-								additionalProperties: false,
-							},
-						],
-					},
+							["name", "op", "enabled"],
+						),
+						nul,
+					],
 				},
-				required: ["target"],
-				additionalProperties: false,
-			},
-		};
-
-		// The bug would silently coerce `{ a: "true" }` into `[{ a: true }]` by
-		// wrapping the object to satisfy the failed `anyOf` array branch and
-		// then coercing the inner string into a boolean. Branch tracking keeps
-		// the wrap from firing so the wrong shape never makes it through.
-		expect(() =>
-			validateToolArguments(tool, {
-				type: "toolCall",
-				id: "call-jsonschema-union",
-				name: "json_schema_union",
-				arguments: { target: { a: "true" } },
 			}),
-		).toThrow("Validation failed");
-	});
-
-	it("still wraps nested array fields inside a tag-selected Zod union branch", () => {
-		const tool: Tool = {
-			name: "tagged_union",
-			description: "",
-			parameters: type.union([
-				type({ type: type.unit("indices"), indices: type("number").array() }),
-				type({ type: type.unit("all") }),
-			]),
+			$defs: { Name: str, Op: { const: "a" }, Enabled: bool },
 		};
-
-		const result = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-tagged-union",
-			name: "tagged_union",
-			arguments: { type: "indices", indices: 1 },
+		expect(run(schema, { values: { name: "Ada", op: " a ", enabled: "true", note: null } })).toEqual({
+			values: { name: "Ada", op: "a", enabled: true },
 		});
-
-		expect(result).toEqual({ type: "indices", indices: [1] });
-	});
-
-	it("still wraps nested array fields inside a tag-selected JSON Schema anyOf branch", () => {
-		const tool: Tool = {
-			name: "tagged_json_union",
-			description: "",
-			parameters: {
-				anyOf: [
-					{
-						type: "object",
-						properties: {
-							type: { const: "indices" },
-							indices: { type: "array", items: { type: "number" } },
-						},
-						required: ["type", "indices"],
-						additionalProperties: false,
-					},
-					{
-						type: "object",
-						properties: { type: { const: "all" } },
-						required: ["type"],
-						additionalProperties: false,
-					},
-				],
-			},
-		};
-
-		const result = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-tagged-json-union",
-			name: "tagged_json_union",
-			arguments: { type: "indices", indices: 1 },
-		});
-
-		expect(result).toEqual({ type: "indices", indices: [1] });
-	});
-
-	it("parses JSON objects in string values when schema expects object", () => {
-		const tool: Tool = {
-			name: "t4",
-			description: "",
-			parameters: type({ payload: type({ a: type("number") }) }),
-		};
-
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-4",
-			name: "t4",
-			arguments: { payload: '{"a": 1}' },
-		};
-
-		const result = validateToolArguments(tool, toolCall);
-		expect(result.payload).toEqual({ a: 1 });
-	});
-
-	it("preserves unknown root fields after Zod validation so tools can reject disabled arguments", () => {
-		const tool: Tool = {
-			name: "t4b",
-			description: "",
-			parameters: type({ command: type("string") }),
-		};
-
-		const result = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-4b",
-			name: "t4b",
-			arguments: { command: "echo hi", async: true },
-		});
-
-		expect(result).toEqual({ command: "echo hi", async: true });
-	});
-
-	it("coerces JSON-stringified records emitted for Zod record fields", () => {
-		const tool: Tool = {
-			name: "t4c",
-			description: "",
-			parameters: type({ env: type.record(type("string"), type("string")) }),
-		};
-
-		const result = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-4c",
-			name: "t4c",
-			arguments: { env: '{"FOO":"bar"}' },
-		});
-
-		expect(result).toEqual({ env: { FOO: "bar" } });
+		expect(() => run(schema, { values: { name: null, op: "a", enabled: true } })).toThrow("Validation failed");
 	});
 
 	it("upgrades draft-07-shaped JSON Schema without $schema before validation", () => {
-		const tool: Tool = {
-			name: "json_schema",
-			description: "",
-			parameters: {
-				type: "object",
-				properties: {
-					item: { $ref: "#/definitions/Item" },
-					name: { type: "string", nullable: true },
-					pair: {
-						type: "array",
-						items: [{ type: "string" }, { type: "integer" }],
-						additionalItems: false,
-					},
-				},
-				required: ["item", "name", "pair"],
-				definitions: {
-					Item: { type: "string" },
-				},
-			},
+		const schema = {
+			...open({
+				item: { $ref: "#/definitions/Item" },
+				name: { type: "string", nullable: true },
+				pair: { type: "array", items: [str, { type: "integer" }], additionalItems: false },
+			}),
+			definitions: { Item: str },
 		};
-
-		const valid = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-json-ok",
-			name: "json_schema",
-			arguments: { item: "ok", name: null, pair: ["a", 1] },
+		expect(run(schema, { item: "ok", name: null, pair: ["a", 1] })).toEqual({
+			item: "ok",
+			name: null,
+			pair: ["a", 1],
 		});
-		expect(valid).toEqual({ item: "ok", name: null, pair: ["a", 1] });
-
-		expect(() =>
-			validateToolArguments(tool, {
-				type: "toolCall",
-				id: "call-json-bad",
-				name: "json_schema",
-				arguments: { item: "ok", name: null, pair: ["a", "not-an-integer"] },
-			}),
-		).toThrow("integer");
-
-		expect(() =>
-			validateToolArguments(tool, {
-				type: "toolCall",
-				id: "call-json-extra",
-				name: "json_schema",
-				arguments: { item: "ok", name: null, pair: ["a", 1, "extra"] },
-			}),
-		).toThrow("false schema");
+		expect(() => run(schema, { item: "ok", name: null, pair: ["a", "not-an-integer"] })).toThrow("integer");
+		expect(() => run(schema, { item: "ok", name: null, pair: ["a", 1, "extra"] })).toThrow("false schema");
 	});
+});
 
-	it.each(["anyOf", "oneOf"] as const)(
-		"keeps root refs while composing null, enum, and type repairs in %s",
-		keyword => {
-			const tool: Tool = {
-				name: "root_refs",
-				description: "",
-				parameters: {
-					type: "object",
-					$defs: { Name: { type: "string" }, Op: { const: "a" }, Enabled: { type: "boolean" } },
-					properties: {
-						values: {
-							[keyword]: [
-								{
-									type: "object",
-									properties: {
-										name: { $ref: "#/$defs/Name" },
-										op: { $ref: "#/$defs/Op" },
-										enabled: { $ref: "#/$defs/Enabled" },
-										note: { type: "string" },
-									},
-									required: ["name", "op", "enabled"],
-								},
-								{ type: "null" },
-							],
-						},
-					},
-					required: ["values"],
-				},
-			};
-			const call: ToolCall = {
-				type: "toolCall",
-				id: "root-refs",
-				name: tool.name,
-				arguments: { values: { name: "Ada", op: " a ", enabled: "true", note: null } },
-			};
-			expect(validateToolArguments(tool, call)).toEqual({ values: { name: "Ada", op: "a", enabled: true } });
-			expect(() =>
-				validateToolArguments(tool, { ...call, arguments: { values: { name: null, op: "a", enabled: true } } }),
-			).toThrow("Validation failed");
-		},
-	);
+const pathsSchema = type({ paths: type("string").array() });
+const opsSchema = type({ ops: type.array(type({ op: type.unit("init"), items: type("string").array() })) });
+const initOp = { op: "init", items: ["capture"] };
+const editsSchema = type({ edits: type.array(type({ target: type("string"), content: type("string") })) });
+const edit = { target: "13#cf", content: "..." };
+const noteTagsSchema = type({
+	note: type.union([type("string"), type.unit(null)]),
+	tags: type("string")
+		.array()
+		.default(() => []),
+});
+const boolForms: Record<string, boolean> = {
+	TRUE: true,
+	false: false,
+	1: true,
+	0: false,
+	yes: true,
+	NO: false,
+	on: true,
+	OFF: false,
+};
+const textSchema = type.union([type("string").array(), type("string")]);
 
-	it("parses nested JSON arrays in string values", () => {
-		const tool: Tool = {
-			name: "t5",
-			description: "",
-			parameters: type({ payload: type({ items: type("number").array() }) }),
-		};
-
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-5",
-			name: "t5",
-			arguments: { payload: { items: "[4, 5]" } },
-		};
-
-		const result = validateToolArguments(tool, toolCall) as { payload: { items: number[] } };
-		expect(result.payload.items).toEqual([4, 5]);
-	});
-
-	it("coerces JSON-stringified object arrays when schema expects array of objects", () => {
-		const tool: Tool = {
-			name: "t9",
-			description: "",
-			parameters: type({
-				a: type("string"),
-				b: type.array(
-					type({
-						k: type("string"),
-					}),
-				),
-			}),
-		};
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-9",
-			name: "t9",
-			arguments: {
-				a: "hello",
-				b: '[{"k":"y"}]',
+describe("type coercion", () => {
+	passes([
+		["numeric string → number", type({ timeout: type("number") }), { timeout: "300" }, { timeout: 300 }],
+		[
+			"double-encoded numeric string → number",
+			type({ timeout: type("number") }),
+			{ timeout: '"300"' },
+			{ timeout: 300 },
+		],
+		[
+			"numeric string → optional number",
+			type({ tick_size: type("number").optional() }),
+			{ tick_size: "1.0" },
+			{ tick_size: 1 },
+		],
+		[
+			"object → JSON string",
+			type({ payload: type("string") }),
+			{ payload: { a: 1, nested: ["x"] } },
+			{ payload: '{"a":1,"nested":["x"]}' },
+		],
+		[
+			"array → JSON string",
+			type({ payload: type("string") }),
+			{ payload: ["a", 2, true] },
+			{ payload: '["a",2,true]' },
+		],
+		[
+			"container → JSON string via a matching string union branch",
+			closed({ payload: { anyOf: [str, num] } }),
+			{ payload: { a: 1 } },
+			{ payload: '{"a":1}' },
+		],
+		[
+			"lossless repair inside a union",
+			closed({ payload: { anyOf: [num, bool] } }),
+			{ payload: "300" },
+			{ payload: 300 },
+		],
+		[
+			"numeric 0/1 → booleans",
+			type({ enabled: type("boolean"), disabled: type("boolean") }),
+			{ enabled: 1, disabled: 0 },
+			{ enabled: true, disabled: false },
+		],
+		[
+			"booleans → numeric 1/0",
+			type({ enabled: type("number"), disabled: type("number.integer") }),
+			{ enabled: true, disabled: false },
+			{ enabled: 1, disabled: 0 },
+		],
+		[
+			"common string boolean forms",
+			open(Object.fromEntries(Object.keys(boolForms).map(key => [key, bool]))),
+			Object.fromEntries(Object.keys(boolForms).map(key => [key, key])),
+			boolForms,
+		],
+		...["src/**/*.ts", "[a-z]*.ts", "[0-9]*.ts", "{src,test}/**/*.ts"].map((path): Case => [
+			`wraps plain/glob string ${path} into a string array`,
+			pathsSchema,
+			{ paths: path },
+			{ paths: [path] },
+		]),
+		["wraps a singleton number", type({ values: type("number").array() }), { values: 7 }, { values: [7] }],
+		["wraps a singleton object", opsSchema, { ops: initOp }, { ops: [initOp] }],
+		["parses a JSON object string as a singleton", opsSchema, { ops: JSON.stringify(initOp) }, { ops: [initOp] }],
+		[
+			"does not wrap for an array expectation from a failed union branch",
+			type.union([type.array(type({ id: type("number") })), type({ id: type("number") })]),
+			{ id: "1" },
+			{ id: 1 },
+		],
+		[
+			"wraps nested arrays inside a tag-selected union branch",
+			type.union([
+				type({ type: type.unit("indices"), indices: type("number").array() }),
+				type({ type: type.unit("all") }),
+			]),
+			{ type: "indices", indices: 1 },
+			{ type: "indices", indices: [1] },
+		],
+		[
+			"wraps nested arrays inside a tag-selected JSON Schema anyOf branch",
+			{
+				anyOf: [
+					closed({ type: { const: "indices" }, indices: { type: "array", items: num } }),
+					closed({ type: { const: "all" } }),
+				],
 			},
-		};
-		const result = validateToolArguments(tool, toolCall);
-		expect(result.b).toEqual([{ k: "y" }]);
+			{ type: "indices", indices: 1 },
+			{ type: "indices", indices: [1] },
+		],
+		[
+			"preserves unknown root fields so tools can reject disabled arguments",
+			type({ command: type("string") }),
+			{ command: "echo hi", async: true },
+			{ command: "echo hi", async: true },
+		],
+		[
+			"drops extra keys on a rejecting root schema",
+			type({ "+": "reject", op: type("string") }),
+			{ op: "fix", timeout: "300" },
+			{ op: "fix" },
+		],
+		[
+			"drops extra keys on nested rejecting schemas",
+			type({ "+": "reject", config: type({ "+": "reject", host: type("string") }) }),
+			{ config: { host: "example.com", port: 443 } },
+			{ config: { host: "example.com" } },
+		],
+	]);
+
+	it("rejects numeric booleans other than 0/1 and keeps raw in-band blocks out of the error", () => {
+		const rawBlock = '<|start|>assistant<|channel|>commentary to=functions.edit <|message|>{"input":"x"}}<|call|>';
+		expect(() => run(type({ enabled: type("boolean") }), { enabled: 2 })).toThrow('Validation failed for tool "t"');
+		const message = errorOf(() =>
+			validateToolArguments(
+				{ name: "t", description: "", parameters: type({ input: type("string") }) },
+				{ type: "toolCall", id: "call", name: "t", arguments: {}, rawBlock },
+			),
+		);
+		expect(message).toContain('Validation failed for tool "t"');
+		expect(message).not.toContain(rawBlock);
 	});
 
-	it("coerces JSON-stringified root arguments containing array-of-object fields", () => {
-		const tool: Tool = {
-			name: "t10",
-			description: "",
-			parameters: type({
-				a: type("string"),
-				b: type.array(
-					type({
-						k: type("string"),
-					}),
-				),
+	it("does not wrap malformed JSON array strings into object arrays", () => {
+		const message = errorOf(() => run(opsSchema, { ops: '[{"op":"init","items":["capture"]}' }));
+		expect(message).toContain("ops must be an array");
+		expect(message).not.toContain("ops/0");
+		expect(message).not.toContain('"normalized"');
+	});
+
+	it.each<[string, unknown, unknown]>([
+		[
+			// Wrapping `{ a: "true" }` to satisfy the failed array branch would coerce it into `[{ a: true }]`.
+			"does not wrap singletons for a failed JSON Schema anyOf array branch",
+			closed({ target: { anyOf: [{ type: "array", items: closed({ a: bool }) }, closed({ a: bool })] } }),
+			{ target: { a: "true" } },
+		],
+		[
+			"still rejects ambiguous oneOf matches",
+			open({ values: { oneOf: [{ type: "object" }, { type: "object" }] } }),
+			{ values: { endDate: null } },
+		],
+		[
+			"does not authorize destructive nested repairs through an unselected ancestor union",
+			open({
+				op: {
+					anyOf: [
+						open({
+							value: num,
+							nested: {
+								anyOf: [closed({ op: { const: "a" }, enabled: bool, note: str }, ["op", "enabled"]), nul],
+							},
+						}),
+						str,
+					],
+				},
 			}),
-		};
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-10",
-			name: "t10",
-			arguments: '{"a":"hello","b":"[{\\"k\\":\\"y\\"}]"}' as unknown as Record<string, unknown>,
-		};
-		const result = validateToolArguments(tool, toolCall);
-		expect(result).toEqual({
-			a: "hello",
-			b: [{ k: "y" }],
-		});
+			{ op: { value: "1", nested: { op: "a", enabled: "true", note: null, extra: "keep me" } } },
+		],
+		["does not heal deeply broken JSON strings", editsSchema, { edits: '[{"target": invalid json here}]' }],
+		[
+			"does not remap when the schema has multiple fields",
+			type({ input: type("string"), path: type("string") }),
+			{ other: "hello", path: "file.ts" },
+		],
+		["does not remap when there is no string candidate", type({ input: type("string") }), { other: 123 }],
+	])("%s", (_title, schema, args) => {
+		expect(() => run(schema, args)).toThrow("Validation failed");
 	});
+});
 
-	it("iteratively coerces when both root arguments and nested fields are JSON strings", () => {
-		const tool: Tool = {
-			name: "t7",
-			description: "",
-			parameters: type({
-				path: type("string"),
-				edits: type.array(
-					type({
-						target: type("string"),
-						new_content: type("string"),
-					}),
-				),
-			}),
-		};
-
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-7",
-			name: "t7",
-			arguments:
-				'{"path":"somefile.js","edits":"[{\\"target\\":\\"13#cf\\",\\"new_content\\":\\"...\\"}]"}' as unknown as Record<
-					string,
-					unknown
-				>,
-		};
-
-		const result = validateToolArguments(tool, toolCall);
-		expect(result.path).toBe("somefile.js");
-		expect(result.edits).toEqual([{ target: "13#cf", new_content: "..." }]);
-	});
-
-	it("coerces quoted edit arrays before stripping optional null fields", () => {
-		const textSchema = type.union([type("string").array(), type("string")]);
-		const tool: Tool = {
-			name: "atom-like-edit",
-			description: "",
-			parameters: type({
-				path: type("string"),
+describe("JSON string repair", () => {
+	passes([
+		[
+			"JSON array string → number[]",
+			type({ items: type("number").array() }),
+			{ items: "[1, 2, 3]" },
+			{ items: [1, 2, 3] },
+		],
+		[
+			"nested JSON array string",
+			type({ payload: type({ items: type("number").array() }) }),
+			{ payload: { items: "[4, 5]" } },
+			{ payload: { items: [4, 5] } },
+		],
+		[
+			"JSON object string → object",
+			type({ payload: type({ a: type("number") }) }),
+			{ payload: '{"a": 1}' },
+			{ payload: { a: 1 } },
+		],
+		[
+			"JSON object string → record",
+			type({ env: type.record(type("string"), type("string")) }),
+			{ env: '{"FOO":"bar"}' },
+			{ env: { FOO: "bar" } },
+		],
+		["JSON array string → object array", opsSchema, { ops: JSON.stringify([initOp]) }, { ops: [initOp] }],
+		[
+			"double-encoded JSON array string → object array",
+			opsSchema,
+			{ ops: JSON.stringify(JSON.stringify([initOp])) },
+			{ ops: [initOp] },
+		],
+		[
+			"nested JSON strings at multiple levels",
+			type({ payload: type({ flags: type("boolean").array(), meta: type({ count: type("number") }) }) }),
+			{ payload: JSON.stringify({ flags: JSON.stringify([true, false]), meta: JSON.stringify({ count: 3 }) }) },
+			{ payload: { flags: [true, false], meta: { count: 3 } } },
+		],
+		[
+			"JSON root string whose field is a JSON object-array string",
+			editsSchema,
+			JSON.stringify({ edits: JSON.stringify([edit]) }),
+			{ edits: [edit] },
+		],
+		[
+			"JSON root string with null and JSON array fields",
+			noteTagsSchema,
+			JSON.stringify({ note: null, tags: JSON.stringify(["a", "b"]) }),
+			{ note: null, tags: ["a", "b"] },
+		],
+		[
+			"JSON array of JSON-serialized objects",
+			editsSchema,
+			{ edits: JSON.stringify([JSON.stringify(edit)]) },
+			{ edits: [edit] },
+		],
+		[
+			"quoted edit arrays before stripping optional null fields",
+			type({
 				edits: type.array(
 					type({
 						loc: type("string"),
@@ -1407,1194 +501,367 @@ describe("Tool argument coercion", () => {
 					}),
 				),
 			}),
-		};
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-atom-like-edit",
-			name: "atom-like-edit",
-			arguments: {
-				path: "orcid.ts",
-				edits: '[{"loc":"276ka-282vu","pre":null,"set":["line"],"post":null,"sub":null}]',
-			},
-		};
+			{ edits: '[{"loc":"276ka-282vu","pre":null,"set":["line"],"post":null,"sub":null}]' },
+			{ edits: [{ loc: "276ka-282vu", set: ["line"] }] },
+		],
+		[
+			"heals an extra ] before the closing brace",
+			editsSchema,
+			{ edits: '[{"target": "fn_foo#ABCD", "content": "code}"}]}]' },
+			{ edits: [{ target: "fn_foo#ABCD", content: "code}" }] },
+		],
+		[
+			"heals the wrong closing bracket type",
+			editsSchema,
+			{ edits: '[{"target": "fn_bar#1234", "content": "return 1}"}}' },
+			{ edits: [{ target: "fn_bar#1234", content: "return 1}" }] },
+		],
+		[
+			"heals literal backslash-n between tokens",
+			editsSchema,
+			{ edits: '[{"target": "fn_foo#ABCD~", "content": "return 1;\\n"}\\n]' },
+			{ edits: [{ target: "fn_foo#ABCD~", content: "return 1;\n" }] },
+		],
+		[
+			"heals trailing junk after a balanced container",
+			editsSchema,
+			{ edits: '[{"target": "fn_foo", "content": "replace"}]\n</invoke>' },
+			{ edits: [{ target: "fn_foo", content: "replace" }] },
+		],
+		[
+			"heals trailing wrapper braces from malformed nested JSON",
+			editsSchema,
+			{ edits: '[{"target":"38#BR","content":"line 1"}]}\n' },
+			{ edits: [{ target: "38#BR", content: "line 1" }] },
+		],
+		[
+			"parses JSON strings containing raw newlines inside string values",
+			type({ phases: type.array(type({ name: type("string"), details: type("string").optional() })) }),
+			{ phases: '[{"name":"Investigation","details":"line one\nline two"}]' },
+			{ phases: [{ name: "Investigation", details: "line one\nline two" }] },
+		],
+	]);
+});
 
-		const result = validateToolArguments(tool, toolCall) as { edits: Array<Record<string, unknown>> };
-		expect(result.edits).toEqual([{ loc: "276ka-282vu", set: ["line"] }]);
-	});
-
-	it("coerces array strings with trailing wrapper braces from malformed nested JSON", () => {
-		const tool: Tool = {
-			name: "t16",
-			description: "",
-			parameters: type({
-				path: type("string"),
-				edits: type.array(
-					type({
-						op: type("string"),
-						pos: type("string"),
-						end: type("string"),
-						lines: type("string").array(),
-					}),
-				),
-			}),
-		};
-
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-16",
-			name: "t16",
-			arguments: {
-				path: "packages/coding-agent/src/prompts/tools/bash.md",
-				edits: '[{"op":"replace","pos":"38#BR","end":"39#QY","lines":["line 1","line 2"]}]}\n',
-			},
-		};
-
-		const result = validateToolArguments(tool, toolCall);
-		expect(result.edits).toEqual([
-			{
-				op: "replace",
-				pos: "38#BR",
-				end: "39#QY",
-				lines: ["line 1", "line 2"],
-			},
-		]);
-	});
-	it("iteratively coerces nested array items that are JSON-serialized objects", () => {
-		const tool: Tool = {
-			name: "t8",
-			description: "",
-			parameters: type({
-				path: type("string"),
-				edits: type.array(
-					type({
-						target: type("string"),
-						new_content: type("string"),
-					}),
-				),
-			}),
-		};
-
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-8",
-			name: "t8",
-			arguments: {
-				path: "somefile.js",
-				edits: '["{\\"target\\":\\"13#cf\\",\\"new_content\\":\\"...\\"}"]',
-			},
-		};
-
-		const result = validateToolArguments(tool, toolCall);
-		expect(result.edits).toEqual([{ target: "13#cf", new_content: "..." }]);
-	});
-
-	it("accepts null for optional properties by treating them as omitted", () => {
-		const tool: Tool = {
-			name: "t11",
-			description: "",
-			parameters: type({
-				requiredText: type("string"),
-				optionalCount: type("number").optional(),
-			}),
-		};
-
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-11",
-			name: "t11",
-			arguments: { requiredText: "ok", optionalCount: null },
-		};
-
-		const result = validateToolArguments(tool, toolCall);
-		expect(result).toEqual({ requiredText: "ok" });
-	});
-
-	it("strips empty strings from optional properties before schema validation", () => {
-		const tool: Tool = {
-			name: "mcp-like",
-			description: "",
-			parameters: {
-				type: "object",
-				properties: {
-					namespace: { type: "string" },
-					fieldSelector: { type: "string", pattern: "^.+$" },
-					limit: { type: "number" },
-				},
-				required: ["namespace"],
-				additionalProperties: false,
-			},
-		};
-
-		const result = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-empty-optionals",
-			name: "mcp-like",
-			arguments: { namespace: "kube-system", fieldSelector: "", limit: "" },
-		});
-
-		expect(result).toEqual({ namespace: "kube-system" });
-	});
-
-	it("preserves schema-valid empty strings on optional properties", () => {
-		const tool: Tool = {
-			name: "empty-string-tool",
-			description: "",
-			parameters: type({
+describe("null and empty-string handling", () => {
+	passes([
+		[
+			"null on an optional property is treated as omitted",
+			type({ requiredText: type("string"), optionalCount: type("number").optional() }),
+			{ requiredText: "ok", optionalCount: null },
+			{ requiredText: "ok" },
+		],
+		[
+			"string 'null' and null on optional properties are stripped",
+			type({ path: type("string"), move: type("string").optional(), optBool: type("boolean").optional() }),
+			{ path: "file.ts", move: "null", optBool: "null" },
+			{ path: "file.ts" },
+		],
+		[
+			"string 'null' on a required string is kept",
+			type({ path: type("string") }),
+			{ path: "null" },
+			{ path: "null" },
+		],
+		[
+			"empty strings on optional properties are stripped when the schema rejects them",
+			closed({ namespace: str, fieldSelector: { type: "string", pattern: "^.+$" }, limit: num }, ["namespace"]),
+			{ namespace: "kube-system", fieldSelector: "", limit: "" },
+			{ namespace: "kube-system" },
+		],
+		[
+			"schema-valid empty strings on optional properties are kept",
+			type({
 				requiredText: type("string"),
 				optionalText: type("string").optional(),
 				optionalEnum: type.enumeration(["", "clear"]).optional(),
 			}),
-		};
-
-		const result = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-valid-empty-optionals",
-			name: "empty-string-tool",
-			arguments: { requiredText: "ok", optionalText: "", optionalEnum: "" },
-		});
-
-		expect(result).toEqual({ requiredText: "ok", optionalText: "", optionalEnum: "" });
-	});
-
-	it("drops null optional properties nested in array objects", () => {
-		const tool: Tool = {
-			name: "t12",
-			description: "",
-			parameters: type({
-				edits: type.array(
-					type({
-						target: type("string"),
-						pos: type("string").optional(),
-						end: type("string").optional(),
-					}),
-				),
-			}),
-		};
-
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-12",
-			name: "t12",
-			arguments: { edits: [{ target: "a", pos: null, end: "e" }] },
-		};
-
-		const result = validateToolArguments(tool, toolCall);
-		expect(result).toEqual({ edits: [{ target: "a", end: "e" }] });
-	});
-
-	it("drops null while preserving valid empty-string optional properties in anyOf object branches", () => {
-		const opSchema = type.union([
+			{ requiredText: "ok", optionalText: "", optionalEnum: "" },
+			{ requiredText: "ok", optionalText: "", optionalEnum: "" },
+		],
+		[
+			"null optionals nested in array items are dropped",
 			type({
-				op: type.unit("add_task"),
-				phase: type("string"),
-				content: type("string"),
+				edits: type.array(
+					type({ target: type("string"), pos: type("string").optional(), end: type("string").optional() }),
+				),
 			}),
+			{ edits: [{ target: "a", pos: null, end: "e" }] },
+			{ edits: [{ target: "a", end: "e" }] },
+		],
+		[
+			"null dropped while valid empty strings kept in union object branches",
 			type({
-				op: type.unit("update"),
-				id: type("string"),
-				status: type("string").optional(),
-				content: type("string").optional(),
-				notes: type("string").optional(),
-			}),
-		]);
-
-		const tool: Tool = {
-			name: "t13",
-			description: "",
-			parameters: type({
-				ops: type.array(opSchema),
-			}),
-		};
-
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-13",
-			name: "t13",
-			arguments: {
-				ops: [
-					{
-						op: "update",
-						id: "task-1",
-						status: "completed",
-						content: null,
-						notes: "",
-					},
-				],
-			},
-		};
-
-		const result = validateToolArguments(tool, toolCall);
-		expect(result).toEqual({
-			ops: [
-				{
-					op: "update",
-					id: "task-1",
-					notes: "",
-					status: "completed",
-				},
-			],
-		});
-	});
-
-	it("parses double-encoded numeric strings when schema expects number", () => {
-		const tool: Tool = {
-			name: "t6",
-			description: "",
-			parameters: type({ timeout: type("number") }),
-		};
-
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-6",
-			name: "t6",
-			arguments: { timeout: '"300"' },
-		};
-
-		const result = validateToolArguments(tool, toolCall) as { timeout: number };
-		expect(result.timeout).toBe(300);
-	});
-
-	it("coerces numeric string for Optional<number> (anyOf:[number,null])", () => {
-		const tool: Tool = {
-			name: "t14",
-			description: "",
-			parameters: type({ tick_size: type("number").optional() }),
-		};
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-14",
-			name: "t14",
-			arguments: { tick_size: "1.0" },
-		};
-		const result = validateToolArguments(tool, toolCall);
-		expect(result.tick_size).toBe(1);
-	});
-
-	it("leaves Optional<number> as undefined when absent", () => {
-		const tool: Tool = {
-			name: "t15",
-			description: "",
-			parameters: type({ tick_size: type("number").optional() }),
-		};
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-15",
-			name: "t15",
-			arguments: {},
-		};
-		const result = validateToolArguments(tool, toolCall);
-		expect(result.tick_size).toBeUndefined();
-	});
-
-	it("strips string 'null' on optional string field", () => {
-		const tool: Tool = {
-			name: "edit-tool",
-			description: "",
-			parameters: type({
-				path: type("string"),
-				move: type("string").optional(),
-			}),
-		};
-
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-edit",
-			name: "edit-tool",
-			arguments: { path: "file.ts", move: "null" },
-		};
-
-		const result = validateToolArguments(tool, toolCall);
-		expect(result).toEqual({ path: "file.ts" });
-	});
-
-	it("errors on string 'null' for required field", () => {
-		const tool: Tool = {
-			name: "required-tool",
-			description: "",
-			parameters: type({
-				path: type("string"),
-			}),
-		};
-
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-required",
-			name: "required-tool",
-			arguments: { path: "null" },
-		};
-
-		// Should NOT strip - path is required, so validation should pass
-		// (the string "null" is a valid string)
-		const result = validateToolArguments(tool, toolCall);
-		expect(result).toEqual({ path: "null" });
-	});
-
-	it("strips string 'null' and actual null on multiple optional fields", () => {
-		const tool: Tool = {
-			name: "multi-optional",
-			description: "",
-			parameters: type({
-				required: type("string"),
-				optBool: type("boolean").optional(),
-				optString: type("string").optional(),
-			}),
-		};
-
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-multi",
-			name: "multi-optional",
-			arguments: { required: "value", optBool: "null", optString: null },
-		};
-
-		const result = validateToolArguments(tool, toolCall);
-		expect(result).toEqual({ required: "value" });
-	});
-
-	it("heals stringified array with extra bracket at end", () => {
-		const tool: Tool = {
-			name: "heal-1",
-			description: "",
-			parameters: type({
-				path: type("string"),
-				edits: type.array(
-					type({
-						target: type("string"),
-						content: type("string"),
-					}),
+				ops: type.array(
+					type.union([
+						type({ op: type.unit("add_task"), content: type("string") }),
+						type({
+							op: type.unit("update"),
+							content: type("string").optional(),
+							notes: type("string").optional(),
+						}),
+					]),
 				),
 			}),
-		};
-
-		// Model wrote "]}]" at the end instead of "}]" -- extra ] between " and }
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-heal-1",
-			name: "heal-1",
-			arguments: {
-				path: "foo.ts",
-				edits: '[{"target": "fn_foo#ABCD", "content": "code}"}]}]',
-			},
-		};
-
-		const result = validateToolArguments(tool, toolCall);
-		expect(result.edits).toEqual([{ target: "fn_foo#ABCD", content: "code}" }]);
-	});
-
-	it("heals stringified array with wrong bracket type at end", () => {
-		const tool: Tool = {
-			name: "heal-2",
-			description: "",
-			parameters: type({
-				path: type("string"),
-				edits: type.array(
-					type({
-						target: type("string"),
-						content: type("string"),
-					}),
-				),
-			}),
-		};
-
-		// Model wrote "}}" at the end instead of "}]" -- wrong bracket type
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-heal-2",
-			name: "heal-2",
-			arguments: {
-				path: "bar.ts",
-				edits: '[{"target": "fn_bar#1234", "content": "return 1}"}}',
-			},
-		};
-
-		const result = validateToolArguments(tool, toolCall);
-		expect(result.edits).toEqual([{ target: "fn_bar#1234", content: "return 1}" }]);
-	});
-
-	it("heals stringified array with literal backslash-n between tokens", () => {
-		const tool: Tool = {
-			name: "heal-esc-1",
-			description: "",
-			parameters: type({
-				edits: type.array(type({ target: type("string"), content: type("string") })),
-			}),
-		};
-
-		// LLM emits literal \n between the closing } and ]
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-heal-esc-1",
-			name: "heal-esc-1",
-			arguments: {
-				edits: '[{"target": "fn_foo#ABCD~", "content": "return 1;\\n"}\\n]',
-			},
-		};
-
-		const result = validateToolArguments(tool, toolCall);
-		expect(result.edits).toEqual([{ target: "fn_foo#ABCD~", content: "return 1;\n" }]);
-	});
-
-	it("heals stringified array with trailing junk after balanced container", () => {
-		const tool: Tool = {
-			name: "heal-trail-1",
-			description: "",
-			parameters: type({
-				edits: type.array(type({ target: type("string"), op: type("string") })),
-			}),
-		};
-
-		// LLM appends \n</invoke> after the valid JSON
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-heal-trail-1",
-			name: "heal-trail-1",
-			arguments: {
-				edits: '[{"target": "fn_foo", "op": "replace"}]\n</invoke>',
-			},
-		};
-
-		const result = validateToolArguments(tool, toolCall);
-		expect(result.edits).toEqual([{ target: "fn_foo", op: "replace" }]);
-	});
-
-	it("does not heal deeply broken JSON strings", () => {
-		const tool: Tool = {
-			name: "heal-3",
-			description: "",
-			parameters: type({
-				edits: type.array(type({ target: type("string") })),
-			}),
-		};
-
-		// Structural error deep in the middle -- should NOT be healed
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-heal-3",
-			name: "heal-3",
-			arguments: {
-				edits: '[{"target": invalid json here}]',
-			},
-		};
-
-		expect(() => validateToolArguments(tool, toolCall)).toThrow("Validation failed");
-	});
-	it("parses JSON-stringified array containing raw newlines inside string values", () => {
-		const tool: Tool = {
-			name: "todo_like",
-			description: "",
-			parameters: type({
-				phases: type.array(
-					type({
-						name: type("string"),
-						tasks: type.array(
-							type({
-								content: type("string"),
-								details: type("string").optional(),
-							}),
-						),
-					}),
-				),
-			}),
-		};
-
-		// Stringified phases array where one `details` value contains a raw newline,
-		// which `JSON.parse` rejects unless the control char is escaped.
-		const stringifiedPhases =
-			'[{"name":"Investigation","tasks":[{"content":"Locate code","details":"line one\nline two"}]}]';
-
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-rawnl",
-			name: "todo_like",
-			arguments: { phases: stringifiedPhases },
-		};
-
-		const result = validateToolArguments(tool, toolCall) as {
-			phases: Array<{ name: string; tasks: Array<{ content: string; details?: string }> }>;
-		};
-		expect(result.phases).toEqual([
-			{
-				name: "Investigation",
-				tasks: [{ content: "Locate code", details: "line one\nline two" }],
-			},
-		]);
-	});
-	it("substitutes the schema default when a required field arrives as null", () => {
-		const tool: Tool = {
-			name: "t-defaulted-null",
-			description: "",
-			parameters: type({
-				note: type.union([type("string"), type.unit(null)]),
-				tags: type("string")
-					.array()
-					.default(() => []),
-			}),
-		};
-
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-defaulted-null",
-			name: "t-defaulted-null",
-			arguments: { note: null, tags: null },
-		};
-
-		const result = validateToolArguments(tool, toolCall) as { note: string | null; tags: string[] };
-		expect(result).toEqual({ note: null, tags: [] });
-	});
+			{ ops: [{ op: "update", content: null, notes: "" }] },
+			{ ops: [{ op: "update", notes: "" }] },
+		],
+		[
+			"schema default substituted for a required null",
+			noteTagsSchema,
+			{ note: null, tags: null },
+			{ note: null, tags: [] },
+		],
+		[
+			"null kept where the property schema accepts it",
+			open({ id: str, note: nullableStr, assignee: { anyOf: [str, nul] } }, ["id"]),
+			{ id: "1", note: null, assignee: null },
+			{ id: "1", note: null, assignee: null },
+		],
+		[
+			"null dropped where the property schema rejects it",
+			open({ id: str, note: nullableStr, label: str }, ["id"]),
+			{ id: "1", label: null, note: "x" },
+			{ id: "1", note: "x" },
+		],
+	]);
 
 	it("clones the substituted default so per-call mutations stay local", () => {
-		const tool: Tool = {
-			name: "t-defaulted-isolation",
-			description: "",
-			parameters: type({
-				tags: type("string")
-					.array()
-					.default(() => []),
-			}),
-		};
-
-		const first = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-iso-1",
-			name: "t-defaulted-isolation",
-			arguments: { tags: null },
-		}) as { tags: string[] };
+		const first = run(noteTagsSchema, { note: null, tags: null }) as { tags: string[] };
 		first.tags.push("leak");
-
-		const second = validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-iso-2",
-			name: "t-defaulted-isolation",
-			arguments: { tags: null },
-		}) as { tags: string[] };
-
-		expect(second.tags).toEqual([]);
-	});
-
-	it("deserializes a stringified JSON root with null and stringified-array fields together", () => {
-		const tool: Tool = {
-			name: "t-root-json-null",
-			description: "",
-			parameters: type({
-				note: type.union([type("string"), type.unit(null)]),
-				tags: type("string")
-					.array()
-					.default(() => []),
-			}),
-		};
-
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-root-json-null",
-			name: "t-root-json-null",
-			arguments: JSON.stringify({ note: null, tags: JSON.stringify(["a", "b"]) }) as unknown as Record<
-				string,
-				unknown
-			>,
-		};
-
-		const result = validateToolArguments(tool, toolCall);
-		expect(result).toEqual({ note: null, tags: ["a", "b"] });
-	});
-
-	it("deserializes nested JSON strings at multiple levels", () => {
-		const tool: Tool = {
-			name: "t-nested-json",
-			description: "",
-			parameters: type({
-				payload: type({
-					flags: type("boolean").array(),
-					meta: type({ count: type("number") }),
-				}),
-			}),
-		};
-
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-nested-json",
-			name: "t-nested-json",
-			arguments: {
-				payload: JSON.stringify({
-					flags: JSON.stringify([true, false]),
-					meta: JSON.stringify({ count: 3 }),
-				}),
-			},
-		};
-
-		const result = validateToolArguments(tool, toolCall);
-		expect(result).toEqual({
-			payload: {
-				flags: [true, false],
-				meta: { count: 3 },
-			},
-		});
-	});
-
-	it("tolerates extra keys on a rejecting object schema", () => {
-		const tool: Tool = {
-			name: "t-strict-root",
-			description: "",
-			parameters: type({
-				"+": "reject",
-				op: type("string"),
-			}),
-		};
-
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-strict-root",
-			name: "t-strict-root",
-			arguments: { op: "fix", timeout: "300" },
-		};
-
-		// Extras on strict schemas are dropped during validation rather than
-		// surfaced as a hard error — equivalent to converting every object to
-		// loose semantics for the purposes of tool dispatch.
-		const result = validateToolArguments(tool, toolCall) as Record<string, unknown>;
-		expect(result.op).toBe("fix");
-		expect(result.timeout).toBeUndefined();
-	});
-
-	it("tolerates extra keys on nested rejecting object schemas", () => {
-		const tool: Tool = {
-			name: "t-strict-nested",
-			description: "",
-			parameters: type({
-				"+": "reject",
-				config: type({
-					"+": "reject",
-					host: type("string"),
-				}),
-			}),
-		};
-
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-strict-nested",
-			name: "t-strict-nested",
-			arguments: { config: { host: "example.com", port: 443 } },
-		};
-
-		// Nested strict objects also tolerate extras; the inner key is stripped
-		// so validation succeeds against the schema's declared shape.
-		const result = validateToolArguments(tool, toolCall) as { config: Record<string, unknown> };
-		expect(result.config.host).toBe("example.com");
-	});
-
-	it("tolerates extras on JSON Schema parameters with additionalProperties: false", () => {
-		const tool: Tool = {
-			name: "t-json-strict",
-			description: "",
-			parameters: {
-				type: "object",
-				properties: {
-					op: { type: "string" },
-				},
-				required: ["op"],
-				additionalProperties: false,
-			},
-		};
-
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-json-strict",
-			name: "t-json-strict",
-			arguments: { op: "fix", timeout: 300 },
-		};
-
-		const result = validateToolArguments(tool, toolCall) as Record<string, unknown>;
-		expect(result.op).toBe("fix");
+		expect(run(noteTagsSchema, { note: null, tags: null })).toEqual({ note: null, tags: [] });
 	});
 
 	it("keeps unknown root keys a closed schema would drop only when keepUnknownRootKeys is set", () => {
 		// Regression (#16317): a lenient tool (yield) lost root fields the model sent beside
 		// `data` because the unrecognized-key repair deleted them and validation then passed.
-		const tool: Tool = {
-			name: "t-keep-root",
-			description: "",
-			parameters: {
-				type: "object",
-				properties: {
-					count: { type: "number" },
-					nested: { type: "object", properties: { inner: { type: "string" } }, additionalProperties: false },
-				},
-				additionalProperties: false,
-			},
-		};
-		const toolCall: ToolCall = {
-			type: "toolCall",
-			id: "call-keep-root",
-			name: "t-keep-root",
-			arguments: { count: "3", nested: { inner: "v", stray: 1 }, findings: ["a", "b"] },
-		};
-
-		expect(validateToolArguments(tool, toolCall)).toEqual({ count: 3, nested: { inner: "v" } });
+		const schema = closed({ count: num, nested: closed({ inner: str }, []) }, []);
+		const args = { count: "3", nested: { inner: "v", stray: 1 }, findings: ["a", "b"] };
+		expect(run(schema, args)).toEqual({ count: 3, nested: { inner: "v" } });
 		// Root extra survives; nested extras and type repairs still apply.
-		expect(validateToolArguments(tool, toolCall, { keepUnknownRootKeys: true })).toEqual({
+		expect(run(schema, args, { keepUnknownRootKeys: true })).toEqual({
 			count: 3,
 			nested: { inner: "v" },
 			findings: ["a", "b"],
 		});
 
 		// Names that shadow Object.prototype come back as own fields, never as a prototype swap.
-		const special = JSON.parse('{"count":1,"constructor":"c","__proto__":{"polluted":true}}') as Record<
-			string,
-			unknown
-		>;
-		const kept = validateToolArguments(
-			tool,
-			{ ...toolCall, arguments: special },
-			{ keepUnknownRootKeys: true },
-		) as Record<string, unknown>;
+		const special = JSON.parse('{"count":1,"constructor":"c","__proto__":{"polluted":true}}');
+		const kept = run(schema, special, { keepUnknownRootKeys: true }) as Props;
 		expect(Object.getOwnPropertyDescriptor(kept, "constructor")?.value).toBe("c");
 		expect(Object.hasOwn(kept, "__proto__")).toBe(true);
 		expect(Object.getPrototypeOf(kept)).toBe(Object.prototype);
 		expect("polluted" in kept).toBe(false);
 	});
+});
 
-	describe("string|array union (regression: #1788)", () => {
-		// `search` and `gh` tools declare `paths`/`pr` as `union(string, array<string>)`
-		// so the LLM can pass a single path or many. Some providers (Z.AI / GLM)
-		// double-serialize array tool-call arguments into JSON strings, which the
-		// union accepts as a string — silently feeding the downstream tool a literal
-		// `["a","b"]` path string.
-		const unionTool: Tool = {
-			name: "search",
-			description: "",
-			parameters: type({
-				pattern: type("string"),
-				paths: type.union([type("string"), type("string").array().atLeastLength(1)]),
+describe("string|array union (regression: #1788)", () => {
+	// `search`/`gh` declare `paths` as union(string, array<string>). Some providers (Z.AI / GLM)
+	// double-serialize arrays into JSON strings, which the union would accept as a literal path.
+	const pathsUnion = type.union([type("string"), type("string").array().atLeastLength(1)]);
+	const searchSchema = type({ pattern: type("string"), paths: pathsUnion });
+	const search = (paths: unknown) => ({ pattern: "name", paths });
+
+	passes([
+		["parses a JSON single-element array", searchSchema, search('["package.json"]'), search(["package.json"])],
+		[
+			"parses a JSON multi-element array",
+			searchSchema,
+			search('["package.json","App.tsx"]'),
+			search(["package.json", "App.tsx"]),
+		],
+		["keeps a plain string path", searchSchema, search("package.json"), search("package.json")],
+		["keeps a bracket glob that is not JSON", searchSchema, search("[abc]"), search("[abc]")],
+		["keeps JSON-array strings the array branch rejects", searchSchema, search("[1]"), search("[1]")],
+		[
+			"does not coerce JSON-shaped strings for string-only schemas",
+			type({ value: type("string") }),
+			{ value: '["not-a-list"]' },
+			{ value: '["not-a-list"]' },
+		],
+		[
+			"re-runs union coercion after the root arguments are JSON-parsed",
+			searchSchema,
+			JSON.stringify(search('["package.json"]')),
+			search(["package.json"]),
+		],
+		[
+			"re-runs union coercion after a nested object field is JSON-parsed",
+			type({ payload: type({ paths: pathsUnion }) }),
+			{ payload: JSON.stringify({ paths: '["package.json"]' }) },
+			{ payload: { paths: ["package.json"] } },
+		],
+	]);
+});
+
+describe("double-JSON-encoded object keys", () => {
+	const todoSchema = type({ ops: type.array(type({ op: type("string"), task: type("string").optional() })) });
+	const labelSchema = type({ label: type("string") });
+	const done = { op: "done", task: "Resolve failures" };
+
+	passes([
+		[
+			"unwraps keys in array items",
+			todoSchema,
+			{ ops: [{ '"op"': "done", '"task"': "Resolve failures" }] },
+			{ ops: [done] },
+		],
+		["unwraps a key at the root", labelSchema, { '"label"': "hi" }, { label: "hi" }],
+		[
+			"peels multiple encoding layers off a key",
+			labelSchema,
+			{ [JSON.stringify(JSON.stringify("label"))]: "hi" },
+			{ label: "hi" },
+		],
+		[
+			"does not clobber an existing decoded sibling",
+			type({ value: type("string") }),
+			{ value: "real", '"value"': "encoded" },
+			{ value: "real", '"value"': "encoded" },
+		],
+		[
+			"unwraps keys exposed after a JSON-string field is parsed",
+			type({ payload: type({ op: type("string") }) }),
+			{ payload: JSON.stringify({ '"op"': "done" }) },
+			{ payload: { op: "done" } },
+		],
+		[
+			"unwraps keys when the entire payload is a JSON string",
+			todoSchema,
+			JSON.stringify({ ops: [{ '"op"': "done", '"task"': "Resolve failures" }] }),
+			{ ops: [done] },
+		],
+		[
+			"unwraps keys inside a JSON-array string on a string|array union",
+			type({ items: type.union([type("string"), type.array(type({ op: type("string") }))]) }),
+			{ items: JSON.stringify([{ '"op"': "done" }]) },
+			{ items: [{ op: "done" }] },
+		],
+	]);
+});
+
+describe("single-string-field coercion", () => {
+	passes([
+		[
+			"remaps a lone string to the single required string field",
+			type({ input: type("string") }),
+			{ _input: "hello payload" },
+			{ input: "hello payload" },
+		],
+		[
+			"does not remap when the target is present with the wrong type",
+			type({ input: type("string") }),
+			{ input: 123, _input: "hello" },
+			{ input: "123" },
+		],
+	]);
+
+	it("rejects an ambiguous two-string payload identically in either key order", () => {
+		const schema = type({ path: type("string") });
+		const [first, second] = [
+			{ alpha: "A.txt", beta: "B.txt" },
+			{ beta: "B.txt", alpha: "A.txt" },
+		].map(args => errorOf(() => run(schema, args)).split("Received arguments:")[0]);
+		// Only the echoed payload may differ, since that is the model's own arguments verbatim.
+		expect(second).toBe(first);
+		expect(first).toContain('Validation failed for tool "t"');
+		expect(first).toContain("path must be a string (was missing)");
+	});
+});
+
+describe("Missing-argument errors", () => {
+	it("lists every parameter with its requirement when a call misses a required argument", () => {
+		const message = errorOf(() =>
+			run(open({ path: str, old_string: str, replace_all: bool }, ["path", "old_string"]), {
+				file_path: "a.ts",
+				old_string: "x",
 			}),
-		};
-
-		it("parses a JSON-encoded single-element array into a real array", () => {
-			const result = validateToolArguments(unionTool, {
-				type: "toolCall",
-				id: "u1",
-				name: "search",
-				arguments: { pattern: "name", paths: '["package.json"]' },
-			}) as { paths: unknown };
-			expect(result.paths).toEqual(["package.json"]);
-		});
-
-		it("parses a JSON-encoded multi-element array into a real array", () => {
-			const result = validateToolArguments(unionTool, {
-				type: "toolCall",
-				id: "u2",
-				name: "search",
-				arguments: { pattern: "name", paths: '["package.json","App.tsx"]' },
-			}) as { paths: unknown };
-			expect(result.paths).toEqual(["package.json", "App.tsx"]);
-		});
-
-		it("parses a JSON-encoded array containing an absolute path", () => {
-			const result = validateToolArguments(unionTool, {
-				type: "toolCall",
-				id: "u3",
-				name: "search",
-				arguments: { pattern: "name", paths: '["/home/user/project/package.json"]' },
-			}) as { paths: unknown };
-			expect(result.paths).toEqual(["/home/user/project/package.json"]);
-		});
-
-		it("preserves a plain string path (no brackets) untouched", () => {
-			const result = validateToolArguments(unionTool, {
-				type: "toolCall",
-				id: "u4",
-				name: "search",
-				arguments: { pattern: "name", paths: "package.json" },
-			}) as { paths: unknown };
-			expect(result.paths).toBe("package.json");
-		});
-
-		it("preserves a real array path untouched", () => {
-			const result = validateToolArguments(unionTool, {
-				type: "toolCall",
-				id: "u5",
-				name: "search",
-				arguments: { pattern: "name", paths: ["package.json", "App.tsx"] },
-			}) as { paths: unknown };
-			expect(result.paths).toEqual(["package.json", "App.tsx"]);
-		});
-
-		it("leaves a glob-style string with brackets untouched when it does not parse as JSON", () => {
-			// `[abc]` is a glob char class; not valid JSON without quoted members.
-			const result = validateToolArguments(unionTool, {
-				type: "toolCall",
-				id: "u6",
-				name: "search",
-				arguments: { pattern: "name", paths: "[abc]" },
-			}) as { paths: unknown };
-			expect(result.paths).toBe("[abc]");
-		});
-
-		it("preserves JSON-array-shaped strings that do not satisfy the array branch", () => {
-			const result = validateToolArguments(unionTool, {
-				type: "toolCall",
-				id: "u7",
-				name: "search",
-				arguments: { pattern: "name", paths: "[1]" },
-			}) as { paths: unknown };
-			expect(result.paths).toBe("[1]");
-		});
-
-		it("does not coerce JSON-shape strings when the schema only accepts string", () => {
-			const stringOnly: Tool = {
-				name: "string_only",
-				description: "",
-				parameters: type({ value: type("string") }),
-			};
-			const result = validateToolArguments(stringOnly, {
-				type: "toolCall",
-				id: "u8",
-				name: "string_only",
-				arguments: { value: '["not-a-list"]' },
-			}) as { value: unknown };
-			expect(result.value).toBe('["not-a-list"]');
-		});
-
-		it("re-runs union coercion after the root arguments object is JSON-parsed", () => {
-			// Some providers double-encode the entire arguments object — the call
-			// arrives with `arguments` as the JSON string of an object whose own
-			// `paths` field is itself a JSON-encoded array. Both layers must
-			// unwind for the search bug fix (#1788) to actually take effect.
-			const rootStringArgs = JSON.stringify({
-				pattern: "name",
-				paths: '["package.json"]',
-			}) as unknown as Record<string, unknown>;
-			const result = validateToolArguments(unionTool, {
-				type: "toolCall",
-				id: "u9",
-				name: "search",
-				arguments: rootStringArgs,
-			}) as { pattern: string; paths: unknown };
-			expect(result.pattern).toBe("name");
-			expect(result.paths).toEqual(["package.json"]);
-		});
-
-		it("re-runs union coercion after a nested object field is JSON-parsed", () => {
-			const nestedTool: Tool = {
-				name: "nested_search",
-				description: "",
-				parameters: type({
-					payload: type({
-						paths: type.union([type("string"), type("string").array().atLeastLength(1)]),
-					}),
-				}),
-			};
-			const result = validateToolArguments(nestedTool, {
-				type: "toolCall",
-				id: "u10",
-				name: "nested_search",
-				arguments: {
-					payload: JSON.stringify({
-						paths: '["package.json"]',
-					}),
-				},
-			}) as { payload: { paths: unknown } };
-			expect(result.payload.paths).toEqual(["package.json"]);
-		});
+		);
+		expect(message).toContain("Expected parameters: path (required), old_string (required), replace_all (optional)");
 	});
 
-	describe("double-JSON-encoded object keys", () => {
-		const opsTool: Tool = {
-			name: "todo",
-			description: "",
-			parameters: type({
-				ops: type.array(
-					type({
-						op: type("string"),
-						task: type("string").optional(),
-					}),
-				),
-			}),
-		};
-
-		it("unwraps keys serialized one extra time (reported case)", () => {
-			const result = validateToolArguments(opsTool, {
-				type: "toolCall",
-				id: "dk1",
-				name: "todo",
-				arguments: {
-					ops: [
-						{ '"op"': "done", '"task"': "Resolve failures" },
-						{ '"op"': "start", '"task"': "Draft response" },
-					],
-				},
-			}) as { ops: Array<{ op: string; task?: string }> };
-			expect(result.ops).toEqual([
-				{ op: "done", task: "Resolve failures" },
-				{ op: "start", task: "Draft response" },
-			]);
-		});
-
-		it("unwraps a double-encoded key at the root", () => {
-			const tool: Tool = {
-				name: "rooted",
-				description: "",
-				parameters: type({ label: type("string") }),
-			};
-			const result = validateToolArguments(tool, {
-				type: "toolCall",
-				id: "dk2",
-				name: "rooted",
-				arguments: { '"label"': "hi" },
-			}) as { label: string };
-			expect(result.label).toBe("hi");
-		});
-
-		it("peels multiple layers of accidental encoding off a key", () => {
-			const tool: Tool = {
-				name: "deep",
-				description: "",
-				parameters: type({ label: type("string") }),
-			};
-			const result = validateToolArguments(tool, {
-				type: "toolCall",
-				id: "dk3",
-				name: "deep",
-				// Key serialized twice: real name `label` -> `"label"` -> `"\"label\""`.
-				arguments: { [JSON.stringify(JSON.stringify("label"))]: "hi" },
-			}) as { label: string };
-			expect(result.label).toBe("hi");
-		});
-
-		it("does not clobber an existing decoded sibling key", () => {
-			const tool: Tool = {
-				name: "clobber",
-				description: "",
-				parameters: type({ value: type("string") }),
-			};
-			const result = validateToolArguments(tool, {
-				type: "toolCall",
-				id: "dk4",
-				name: "clobber",
-				arguments: { value: "real", '"value"': "encoded" },
-			}) as { value: string };
-			expect(result.value).toBe("real");
-		});
-
-		it("unwraps keys exposed after a JSON-string field is parsed", () => {
-			const tool: Tool = {
-				name: "wrap",
-				description: "",
-				parameters: type({
-					payload: type({ op: type("string") }),
-				}),
-			};
-			const result = validateToolArguments(tool, {
-				type: "toolCall",
-				id: "dk5",
-				name: "wrap",
-				arguments: {
-					payload: JSON.stringify({ '"op"': "done" }),
-				},
-			}) as { payload: { op: string } };
-			expect(result.payload.op).toBe("done");
-		});
-
-		it("unwraps keys when the entire arguments payload is a JSON string", () => {
-			const result = validateToolArguments(opsTool, {
-				type: "toolCall",
-				id: "dk7",
-				name: "todo",
-				// Whole arg object stringified, with each op key double-encoded.
-				arguments: JSON.stringify({
-					ops: [{ '"op"': "done", '"task"': "Resolve failures" }],
-				}) as unknown as Record<string, unknown>,
-			}) as { ops: Array<{ op: string; task?: string }> };
-			expect(result.ops).toEqual([{ op: "done", task: "Resolve failures" }]);
-		});
-
-		it("unwraps keys inside a JSON-array string on a string|array union", () => {
-			const tool: Tool = {
-				name: "union",
-				description: "",
-				parameters: type({
-					items: type.union([type("string"), type.array(type({ op: type("string") }))]),
-				}),
-			};
-			const result = validateToolArguments(tool, {
-				type: "toolCall",
-				id: "dk8",
-				name: "union",
-				// Array value double-serialized AND each object key double-encoded.
-				arguments: { items: JSON.stringify([{ '"op"': "done" }]) },
-			}) as { items: Array<{ op: string }> };
-			expect(result.items).toEqual([{ op: "done" }]);
-		});
+	it("leaves unlisted parameters unlabelled when a composed keyword can require them", () => {
+		const schema = { ...open({ path: str, content: str }, ["path"]), anyOf: [{ required: ["content"] }] };
+		expect(errorOf(() => run(schema, { file: "a.ts" }))).toContain("Expected parameters: path (required), content\n");
 	});
 
-	describe("single-string-field coercion", () => {
-		it("remaps a different string field to the single required string field when target is absent", () => {
-			const tool: Tool = {
-				name: "single-arg",
-				description: "",
-				parameters: type({ input: type("string") }),
-			};
-			const result = validateToolArguments(tool, {
-				type: "toolCall",
-				id: "c1",
-				name: "single-arg",
-				arguments: { _input: "hello payload" },
-			}) as { input: string };
-			expect(result).toEqual({ input: "hello payload" });
-		});
-
-		it("leaves arguments alone when the target field is present but has the wrong type", () => {
-			const tool: Tool = {
-				name: "single-arg",
-				description: "",
-				parameters: type({ input: type("string") }),
-			};
-			const result = validateToolArguments(tool, {
-				type: "toolCall",
-				id: "c2",
-				name: "single-arg",
-				arguments: { input: 123, _input: "hello" },
-			}) as { input: string };
-			expect(result.input).toBe("123");
-		});
-
-		it("does not remap when the schema has multiple fields", () => {
-			const tool: Tool = {
-				name: "multi-arg",
-				description: "",
-				parameters: type({ input: type("string"), path: type("string") }),
-			};
-			expect(() =>
-				validateToolArguments(tool, {
-					type: "toolCall",
-					id: "c3",
-					name: "multi-arg",
-					arguments: { other: "hello", path: "file.ts" },
-				}),
-			).toThrow();
-		});
-
-		it("does not remap when there is no string candidate", () => {
-			const tool: Tool = {
-				name: "single-arg",
-				description: "",
-				parameters: type({ input: type("string") }),
-			};
-			expect(() =>
-				validateToolArguments(tool, {
-					type: "toolCall",
-					id: "c4",
-					name: "single-arg",
-					arguments: { other: 123 },
-				}),
-			).toThrow();
-		});
-
-		it("rejects an ambiguous two-string payload identically in either key order", () => {
-			const tool: Tool = {
-				name: "delete_this_file",
-				description: "",
-				parameters: type({ path: type("string") }),
-			};
-			const orders: Record<string, unknown>[] = [
-				{ alpha: "A.txt", beta: "B.txt" },
-				{ beta: "B.txt", alpha: "A.txt" },
-			];
-			const errors = orders.map(args => {
-				try {
-					validateToolArguments(tool, {
-						type: "toolCall",
-						id: "c-amb",
-						name: "delete_this_file",
-						arguments: args,
-					});
-					return null;
-				} catch (err) {
-					return (err as Error).message;
-				}
-			});
-
-			// Both key orders must fail the same way. Only the echoed payload
-			// differs, since that is the model's own arguments verbatim.
-			expect(errors[0]).not.toBeNull();
-			expect(errors[1]).not.toBeNull();
-			expect(errors[1]!.split("Received arguments:")[0]).toEqual(errors[0]!.split("Received arguments:")[0]);
-			expect(errors[0]).toContain('Validation failed for tool "delete_this_file"');
-			expect(errors[0]).toContain("path must be a string (was missing)");
-		});
+	it("adds no parameter list when every argument is present but mistyped", () => {
+		expect(errorOf(() => run(open({ count: num }), { count: { n: 1 } }))).not.toContain("Expected parameters");
 	});
 });
 
 describe("In-band arg spill healing", () => {
-	const todoTool: Tool = {
-		name: "todo",
-		description: "",
-		parameters: type({
-			op: type.enumeration(["append", "done", "drop", "init", "rm", "start", "view"]),
-			task: type("string").optional(),
-			phase: type("string").optional(),
-		}),
-	};
-
-	function run(tool: Tool, args: Record<string, unknown>): Record<string, unknown> {
-		return validateToolArguments(tool, {
-			type: "toolCall",
-			id: "call-spill",
-			name: tool.name,
-			arguments: args,
-		}) as Record<string, unknown>;
-	}
-
-	it("heals the wrong-closer spill delivered via native tool calling", () => {
-		// Exact payload observed in the wild: the model closed the value with
-		// </arg_key>, so the provider parser swallowed the next pair into `op`.
-		const result = run(todoTool, {
-			op: "done</arg_key>\n<arg_key>task</arg_key>\n<arg_value>Unify history column property",
-		});
-		expect(result).toEqual({ op: "done", task: "Unify history column property" });
+	const todoSchema = type({
+		op: type.enumeration(["append", "done", "drop", "init", "rm", "start", "view"]),
+		task: type("string").optional(),
+		phase: type("string").optional(),
 	});
+	const content = "docs: emit </arg_key>\n<arg_key>path</arg_key>\n<arg_value>src/a.ts</arg_value> pairs";
 
-	it("heals a missing closer before the next inlined pair", () => {
-		const result = run(todoTool, {
-			op: "done\n<arg_key>task</arg_key>\n<arg_value>Unify history column property</arg_value>",
-		});
-		expect(result).toEqual({ op: "done", task: "Unify history column property" });
-	});
-
-	it("strips a stray wrong closer with a trailing </tool_call>", () => {
-		const result = run(todoTool, { op: "view</arg_key>\n</tool_call>" });
-		expect(result).toEqual({ op: "view" });
-	});
-
-	it("coerces recovered pair values against the schema", () => {
-		const tool: Tool = {
-			name: "spill-coerce",
-			description: "",
-			parameters: type({
-				op: type.enumeration(["read"]),
-				count: type("number").optional(),
+	passes([
+		[
+			// Observed in the wild: closing the value with </arg_key> made the parser swallow the next pair into `op`.
+			"heals the wrong-closer spill delivered via native tool calling",
+			todoSchema,
+			{ op: "done</arg_key>\n<arg_key>task</arg_key>\n<arg_value>Unify history column property" },
+			{ op: "done", task: "Unify history column property" },
+		],
+		[
+			"heals a missing closer before the next inlined pair",
+			todoSchema,
+			{ op: "done\n<arg_key>task</arg_key>\n<arg_value>Unify history column property</arg_value>" },
+			{ op: "done", task: "Unify history column property" },
+		],
+		[
+			"strips a stray wrong closer with a trailing </tool_call>",
+			todoSchema,
+			{ op: "view</arg_key>\n</tool_call>" },
+			{ op: "view" },
+		],
+		[
+			"coerces recovered pair values against the schema",
+			type({ op: type.enumeration(["read"]), count: type("number").optional() }),
+			{ op: "read</arg_key>\n<arg_key>count</arg_key>\n<arg_value>3" },
+			{ op: "read", count: 3 },
+		],
+		[
+			"never overwrites an existing argument with a spilled pair",
+			todoSchema,
+			{ op: "done</arg_key>\n<arg_key>task</arg_key>\n<arg_value>spilled", task: "original" },
+			{ op: "done", task: "original" },
+		],
+		[
+			// Observed in the wild (task tool): the model dropped `</arg_value><arg_key>` between pairs, so
+			// `tasks` and the pair after it ran into `context` and the call failed with "Missing `tasks`".
+			"heals pairs whose <arg_key> opener is missing",
+			type({
+				context: type("string"),
+				tasks: type({ task: type("string") }).array(),
+				summary: type("string").optional(),
 			}),
-		};
-		const result = run(tool, {
-			op: "read</arg_key>\n<arg_key>count</arg_key>\n<arg_value>3",
-		});
-		expect(result).toEqual({ op: "read", count: 3 });
-	});
+			{
+				context:
+					'Make surgical edits to three files.\n\ntasks</arg_key><arg_value>[{"task": "Edit config.go"}]\n\nsummary</arg_key><arg_value>Edit three files',
+			},
+			{
+				context: "Make surgical edits to three files.",
+				tasks: [{ task: "Edit config.go" }],
+				summary: "Edit three files",
+			},
+		],
+		[
+			"leaves valid calls with tag-like string content untouched",
+			type({ content: type("string") }),
+			{ content },
+			{ content },
+		],
+	]);
 
-	it("never overwrites an existing argument with a spilled pair", () => {
-		const result = run(todoTool, {
-			op: "done</arg_key>\n<arg_key>task</arg_key>\n<arg_value>spilled",
-			task: "original",
-		});
-		expect(result).toEqual({ op: "done", task: "original" });
-	});
-
-	it("leaves valid calls with tag-like string content untouched", () => {
-		const tool: Tool = {
-			name: "spill-content",
-			description: "",
-			parameters: type({ content: type("string") }),
-		};
-		const content = "docs: emit </arg_key>\n<arg_key>path</arg_key>\n<arg_value>src/a.ts</arg_value> pairs";
-		const result = run(tool, { content });
-		expect(result).toEqual({ content });
+	it.each([
+		["a name that does not open a line", "done task</arg_key><arg_value>Unify history column property"],
+		// Opener-less names are split only at a line start; a preceding closer keeps main's behaviour.
+		["a name delimited only by a preceding closer", "done</arg_key>task</arg_key><arg_value>Unify history"],
+	])("leaves %s in the value, where it has no <arg_key> opener", (_label, op) => {
+		expect(() => run(todoSchema, { op })).toThrow('Validation failed for tool "t"');
 	});
 });

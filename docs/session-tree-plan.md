@@ -11,14 +11,14 @@ The session is stored as an append-only entry log, but runtime behavior is tree-
 - Every non-header entry has `id` and `parentId`.
 - The active position is `leafId` in `SessionManager`.
 - Appending an entry always creates a child of the current leaf.
-- Branching does **not** rewrite history; it only changes where the leaf points before the next append.
+- Moving the leaf within a session does **not** rewrite history; it only changes where the leaf points before the next append.
 
 Key files:
 
 - `packages/coding-agent/src/session/session-manager.ts` — tree data model, traversal, leaf movement, branch/session extraction
 - `packages/coding-agent/src/session/session-context.ts` — `buildSessionContext` context reconstruction (resolved root→leaf LLM context, compaction/branch-summary replay)
 - `packages/coding-agent/src/session/agent-session.ts` — `/tree` navigation flow, summarization, hook/event emission
-- `packages/tui/src/overlays/tree-selector.ts` — interactive tree UI behavior and filtering
+- `packages/coding-agent/src/ui/overlays/pickers/tree-selector.tsx` — interactive tree UI behavior and filtering
 - `packages/coding-agent/src/modes/controllers/selector-controller.ts` — selector orchestration for `/tree` and `/branch`
 - `packages/coding-agent/src/slash-commands/builtin-session.ts` — command routing (`/tree`, `/branch`)
 - `packages/coding-agent/src/modes/controllers/input-controller.ts` — double-escape behavior and `app.session.tree`/`app.session.fork` keybinding wiring
@@ -77,8 +77,7 @@ Flow:
 4. Optionally summarize abandoned entries (hook-provided summary or built-in summarizer).
 5. Compute the new leaf target:
    - selecting a **user** message or user-invoked skill/collaboration custom prompt: leaf moves to its parent; the original draft and image attachments are returned for editor restoration
-   - selecting another **custom_message** other than a skill-prompt injection: same parent/prefill rule (text only)
-   - selecting an agent/autoload skill-prompt injection or any other entry: leaf = selected entry id
+   - selecting any other entry (assistant/tool messages, notices and other custom messages, an agent/autoload skill-prompt injection): leaf = selected entry, extended through the recorded tool results of the tool-call batch it sits in
 6. Apply leaf move:
    - with summary: `branchWithSummary(newLeafId, ...)`
    - without summary and `newLeafId === null`: `resetLeaf()`
@@ -89,16 +88,17 @@ Important: summary entries are attached at the **new navigation position**, not 
 
 ## `/branch` and programmatic file branching
 
-Both user-facing commands stay in the current session file:
+The two user-facing commands differ only in their picker:
 
-- `/tree` opens the entry-tree selector with filters, labels, and optional summaries.
+- `/tree` opens the entry-tree selector with filters and labels.
 - `/branch` (alias `/rewind`) opens the fullscreen transcript rewind selector.
-- Transcript rewind calls `navigateTree(entryId, { summarize: false })`. User-request targets rewind past the prompt and replace the editor draft; other targets land on the selected entry.
+- Both, and a turn's Edit and Retry actions, run one rewind in the current session file through `AgentSession.navigateTree(entryId, { allowAskReopen: true, requireIdle: true })`: running work stops first, a user-request target rewinds past itself and replaces the editor draft, any other target is kept along with the recorded tool results that complete its tool-call batch, the summary prompt and `ask` re-answer apply to both pickers, and the status toast's Undo moves the leaf back.
+- `AgentSession.branch(entryId)` and `AgentSession.fork(entryId)` are the programmatic ways to move onto a new session file; `/fork` and a turn's Fork action use `fork`.
 - `doubleEscapeAction` controls only the empty-editor double-Escape shortcut: `rewind` (default), `tree`, or `none`. It does not change `/branch` routing.
 
-The separate `AgentSession.branch(entryId)` API, used by extension/hook command contexts, still creates a new file (or an in-memory replacement):
+The `AgentSession.branch(entryId)` API, also used by extension/hook command contexts, creates a new file (or an in-memory replacement):
 
-- Source must be a **user message**.
+- Source must be a **user request** (a plain user message or a user-invoked skill/collaboration prompt).
 - Returns selected user text and image attachments for draft restoration.
 - A root prompt starts `newSession({ parentSession: previousSessionFile })`, carrying the prior title and title source.
 - Otherwise it calls `createBranchedSession(selectedEntry.parentId)` to copy history up to the prompt boundary.
@@ -139,7 +139,7 @@ Label persistence:
 
 Tree selector behavior (`tree-selector.ts`):
 
-- Flattens tree for navigation, keeps active-path highlighting, and prioritizes displaying the active branch first.
+- Flattens tree for navigation and keeps active-path highlighting; at each fork the side branches nest above the line that goes on (the active branch, else the largest), which stays at the fork's depth.
 - Supports filter modes: `default`, `no-tools`, `user-only`, `labeled-only`, `all`.
    - `default` suppresses settings/bookkeeping entries: `label`, `custom`, model/thinking/service-tier/title changes, `model_usage`, credential pins, session initialization, TTSR injections, mode changes, and reset boundaries.
    - `user-only` includes ordinary user messages and user-invoked skill/collaboration custom prompts.
@@ -149,7 +149,7 @@ Tree selector behavior (`tree-selector.ts`):
 Command routing:
 
 - `/tree` always opens the tree selector.
-- `/branch` (alias `/rewind`) always opens the transcript rewind selector and performs same-file navigation.
+- `/branch` (alias `/rewind`) always opens the transcript rewind selector; its pick runs the same in-file rewind as `/tree`.
 
 ## Extension and hook touchpoints for tree operations
 
@@ -185,7 +185,7 @@ Adjacent but related lifecycle hooks:
 
 - `branch()` cannot target `null`; use `resetLeaf()` for root-before-first-entry state.
 - `branchWithSummary()` supports `null` target and records `fromId: "root"`.
-- Selecting the current leaf in `/tree` is normally a UI no-op, except interactive `ask` re-answer. Direct `navigateTree()` and transcript rewind can still rewind past a current-leaf user message.
+- Selecting the current leaf is normally a no-op, except interactive `ask` re-answer and a current-leaf user request, which still rewinds past itself.
 - Requested summarization requires an active model. Built-in summary generation also requires a provider credential; hook-supplied summaries and navigation with no abandoned entries do not invoke that credential check.
 - If summarization is aborted, navigation is cancelled and leaf is unchanged.
 - In-memory sessions never return a branch file path from `createBranchedSession`, though their in-memory entries are replaced.

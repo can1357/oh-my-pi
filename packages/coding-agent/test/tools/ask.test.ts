@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import { agentLoop, type AgentToolContext } from "@oh-my-pi/pi-agent-core";
 import type { AgentLoopConfig } from "@oh-my-pi/pi-agent-core/types";
 import * as ai from "@oh-my-pi/pi-ai";
@@ -15,10 +15,13 @@ import type {
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { AskTool, recoverAskHtml } from "@oh-my-pi/pi-coding-agent/tools/ask";
 import { ToolAbortError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
-import { TERMINAL } from "@oh-my-pi/pi-tui";
-import { tagImageAttachmentSource } from "@oh-my-pi/pi-tui/prompt/image-source";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
+import { tagImageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
+import { ToolError } from "@oh-my-pi/pi-coding-agent/tools/tool-errors";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+
+const restoreTheme = currentTheme();
+afterAll(() => setCurrentTheme(restoreTheme));
 
 // 1x1 transparent PNG.
 const TINY_PNG_BASE64 =
@@ -67,14 +70,16 @@ type FormDialog = (
 	dialogOptions?: ExtensionUIDialogOptions,
 ) => Promise<ExtensionFormDialogResult | undefined>;
 
-function createContext(args: {
+interface PromptUi {
 	formDialog?: FormDialog;
 	select?: Select;
 	input?: Input;
 	editor?: Editor;
 	abort?: () => void;
 	steeringSignal?: AbortSignal;
-}): AgentToolContext {
+}
+
+function createContext(args: PromptUi): AgentToolContext {
 	const unexpected = async () => {
 		throw new Error("unexpected prompt");
 	};
@@ -92,6 +97,10 @@ function createContext(args: {
 	} as unknown as AgentToolContext;
 }
 
+function ask(ui: PromptUi, html = DB_FORM, overrides: Partial<ToolSession> = {}) {
+	return new AskTool(createSession(overrides)).execute("ask", { html }, undefined, undefined, createContext(ui));
+}
+
 function label(option: ExtensionUISelectItem | undefined): string | undefined {
 	return typeof option === "string" ? option : option?.label;
 }
@@ -101,55 +110,60 @@ function text(result: { content: { type: string; text?: string }[] }): string | 
 	return block?.type === "text" ? block.text : undefined;
 }
 
-beforeAll(async () => {
-	await initTheme(false);
-});
-
 afterEach(() => {
 	vi.restoreAllMocks();
 });
 
 describe("AskTool form dialog", () => {
-	it("returns the submitted form data as JSON and each field's question and answer", async () => {
-		const formDialog = vi.fn<FormDialog>(async () => ({ data: { store: "redis", ttl: 7 } }));
-		const result = await new AskTool(createSession()).execute(
-			"call-1",
-			{ html: DB_FORM },
-			undefined,
-			undefined,
-			createContext({ formDialog }),
+	it("returns JSON and field labels, keeping normalized option notes separate", async () => {
+		const data = { store: "redis", ttl: 7 };
+		const note = {
+			name: "store",
+			question: "Session store",
+			option: "Redis",
+			value: "redis",
+			text: "  shared\ncache ",
+		};
+		const result = await ask({ formDialog: async () => ({ data, notes: [note] }) });
+		expect(text(result)).toBe(
+			`User answers:\n${JSON.stringify(data, null, 2)}\nOption notes:\n- Session store: Redis [store="redis"] — shared cache`,
 		);
-
-		expect(formDialog.mock.calls[0]?.[0]).toBe(DB_FORM);
-		expect(text(result)).toBe(`User answers:\n${JSON.stringify({ store: "redis", ttl: 7 }, null, 2)}`);
 		expect(result.details).toEqual({
 			answers: [
 				{ name: "store", question: "Session store", answer: "Redis" },
 				{ name: "ttl", question: "Lifetime (days)", answer: "7" },
 			],
+			notes: [note],
 		});
 	});
-	it("passes selected option notes separately from form data", async () => {
-		const notes = [
-			{ name: "store", question: "Session store", option: "Redis", value: "redis", text: "  shared\ncache " },
-		];
-		const result = await new AskTool(createSession()).execute(
-			"call-notes",
-			{ html: DB_FORM },
-			undefined,
-			undefined,
-			createContext({ formDialog: async () => ({ data: { store: "redis" }, notes }) }),
-		);
 
+	it("carries free-text images as content blocks and renumbers their markers past the notes'", async () => {
+		const image = { type: "image" as const, data: TINY_PNG_BASE64, mimeType: "image/png" };
+		const note = {
+			name: "store",
+			question: "Session store",
+			option: "SQLite",
+			value: "sqlite",
+			text: "[Image #1] no service needed",
+			images: [image],
+		};
+		const result = await ask({
+			formDialog: async () => ({
+				data: { store: "sqlite", ttl: "[Image #1] from the board" },
+				notes: [note],
+				images: new Map([["ttl", [image]]]),
+			}),
+		});
+
+		// The note keeps #1; the field's marker shifts past the note's image.
 		expect(text(result)).toBe(
-			`User answers:\n${JSON.stringify({ store: "redis" }, null, 2)}\nOption notes:\n- Session store: Redis [store="redis"] — shared cache`,
+			`User answers:\n${JSON.stringify({ store: "sqlite", ttl: "[Image #2] from the board" }, null, 2)}\nOption notes:\n- Session store: SQLite [store="sqlite"] — [Image #1] no service needed`,
 		);
-		expect(result.details).toEqual({
-			answers: [
-				{ name: "store", question: "Session store", answer: "Redis" },
-				{ name: "ttl", question: "Lifetime (days)", answer: "" },
-			],
-			notes,
+		expect(result.content.map(block => block.type)).toEqual(["text", "image", "image"]);
+		expect(result.details?.answers[1]).toEqual({
+			name: "ttl",
+			question: "Lifetime (days)",
+			answer: "[Image #2] from the board",
 		});
 	});
 
@@ -160,23 +174,12 @@ describe("AskTool form dialog", () => {
 			return { data: { store: "sqlite" } };
 		};
 		const settings = Settings.isolated({ "ask.timeout": 30, "ask.notify": "off" });
-		await new AskTool(createSession()).execute(
-			"a",
-			{ html: DB_FORM },
-			undefined,
-			undefined,
-			createContext({ formDialog }),
-		);
-		await new AskTool(createSession({ settings })).execute(
-			"b",
-			{ html: DB_FORM },
-			undefined,
-			undefined,
-			createContext({ formDialog }),
-		);
-		await new AskTool(
-			createSession({ settings, getPlanModeState: () => ({ enabled: true, planFilePath: "/tmp/plan.md" }) }),
-		).execute("c", { html: DB_FORM }, undefined, undefined, createContext({ formDialog }));
+		await ask({ formDialog });
+		await ask({ formDialog }, DB_FORM, { settings });
+		await ask({ formDialog }, DB_FORM, {
+			settings,
+			getPlanModeState: () => ({ enabled: true, planFilePath: "/tmp/plan.md" }),
+		});
 
 		expect(timeouts).toEqual([undefined, 30_000, undefined]);
 	});
@@ -185,13 +188,9 @@ describe("AskTool form dialog", () => {
 		const notes = [
 			{ name: "store", question: "Session store", option: "SQLite", value: "sqlite", text: "no service needed" },
 		];
-		const result = await new AskTool(createSession()).execute(
-			"call-timeout",
-			{ html: DB_FORM },
-			undefined,
-			undefined,
-			createContext({ formDialog: async () => ({ data: { store: "sqlite", ttl: 30 }, notes, timedOut: true }) }),
-		);
+		const result = await ask({
+			formDialog: async () => ({ data: { store: "sqlite", ttl: 30 }, notes, timedOut: true }),
+		});
 
 		expect(text(result)).toBe(
 			`No answer before the timeout; submitted the form's current values:\n${JSON.stringify({ store: "sqlite", ttl: 30 }, null, 2)}\nOption notes:\n- Session store: SQLite [store="sqlite"] — no service needed`,
@@ -201,12 +200,9 @@ describe("AskTool form dialog", () => {
 	});
 
 	it("gives no answer when a timeout leaves a required field empty", async () => {
-		const result = await new AskTool(createSession()).execute(
-			"call-timeout-required",
-			{ html: '<form><input name="transport" required></form>' },
-			undefined,
-			undefined,
-			createContext({ formDialog: async () => ({ data: { transport: "" }, timedOut: true }) }),
+		const result = await ask(
+			{ formDialog: async () => ({ data: { transport: "" }, timedOut: true }) },
+			'<form><input name="transport" required></form>',
 		);
 		expect(text(result)).toContain("no answer was given");
 		expect(result.details).toEqual({ answers: [], timedOut: true });
@@ -214,13 +210,7 @@ describe("AskTool form dialog", () => {
 
 	it("aborts the turn when the user cancels the form", async () => {
 		const abort = vi.fn();
-		const outcome = new AskTool(createSession()).execute(
-			"call-cancel",
-			{ html: DB_FORM },
-			undefined,
-			undefined,
-			createContext({ formDialog: async () => undefined, abort }),
-		);
+		const outcome = ask({ formDialog: async () => undefined, abort });
 
 		await expect(outcome).rejects.toThrow(new ToolAbortError("Ask tool was cancelled by the user"));
 		expect(abort).toHaveBeenCalledTimes(1);
@@ -228,18 +218,12 @@ describe("AskTool form dialog", () => {
 
 	it("surfaces a failed form dialog as a tool error without aborting the turn", async () => {
 		const abort = vi.fn();
-		const outcome = new AskTool(createSession()).execute(
-			"call-failed",
-			{ html: DB_FORM },
-			undefined,
-			undefined,
-			createContext({
-				formDialog: async () => {
-					throw new Error("ACP client failed the formDialog elicitation: Unsupported ACP elicitation form");
-				},
-				abort,
-			}),
-		);
+		const outcome = ask({
+			formDialog: async () => {
+				throw new Error("ACP client failed the formDialog elicitation: Unsupported ACP elicitation form");
+			},
+			abort,
+		});
 
 		const error = await outcome.then(
 			() => undefined,
@@ -252,12 +236,9 @@ describe("AskTool form dialog", () => {
 
 	it("tells the model a form without named controls needs one, without showing it", async () => {
 		const formDialog = vi.fn<FormDialog>();
-		const result = await new AskTool(createSession()).execute(
-			"call-unnamed",
-			{ html: "<form><p>Pick one</p><label><input type='radio' value='a'> A</label></form>" },
-			undefined,
-			undefined,
-			createContext({ formDialog }),
+		const result = await ask(
+			{ formDialog },
+			"<form><p>Pick one</p><label><input type='radio' value='a'> A</label></form>",
 		);
 
 		expect(text(result)).toContain("no named controls");
@@ -265,29 +246,45 @@ describe("AskTool form dialog", () => {
 		expect(formDialog).not.toHaveBeenCalled();
 	});
 
+	const radio = (name: string, value: string) =>
+		`<label><input type="radio" name="${name}" value="${value}"> ${value}</label>`;
+	const group = (...radios: string[]) => `<fieldset><legend>Sharing</legend>${radios.join("")}</fieldset>`;
+	const common = radio("shared_sources", "common");
+	const personal = radio("personal_auto", "personal");
+	it.each([
+		{ shape: "different radio names in one fieldset", body: group(common, personal), valid: false },
+		{ shape: "shared radio name", body: group(common, radio("shared_sources", "personal")), valid: true },
+		{ shape: "lone radio", body: group(common), valid: true },
+		{ shape: "different fieldsets", body: group(common) + group(personal), valid: true },
+	])("validates $shape before showing the form", async ({ body, valid }) => {
+		const formDialog = vi.fn<FormDialog>(async () => ({ data: { shared_sources: "common" } }));
+		const result = await ask({ formDialog }, `<form>${body}</form>`);
+		expect(formDialog).toHaveBeenCalledTimes(valid ? 1 : 0);
+		if (valid) {
+			expect(result.details?.answers[0]).toMatchObject({ name: "shared_sources", answer: "common" });
+		} else {
+			expect(result.details).toEqual({ answers: [] });
+			for (const label of ["shared_sources", "personal_auto", "Sharing"]) expect(text(result)).toContain(label);
+		}
+	});
+
 	it("closes for a message the user queued without cancelling the turn, but stays open for other interrupts", async () => {
-		const ask = (source: string) => {
+		const interrupt = (source: string) => {
 			const steering = new AbortController();
 			const abort = vi.fn();
 			const formDialog: FormDialog = async (_html, options) => {
 				steering.abort(source);
 				return options?.signal?.aborted ? undefined : { data: { store: "sqlite" } };
 			};
-			const outcome = new AskTool(createSession()).execute(
-				`call-${source}`,
-				{ html: DB_FORM },
-				undefined,
-				undefined,
-				createContext({ formDialog, abort, steeringSignal: steering.signal }),
-			);
+			const outcome = ask({ formDialog, abort, steeringSignal: steering.signal });
 			return { outcome, abort };
 		};
 
-		const user = ask("user");
+		const user = interrupt("user");
 		await expect(user.outcome).rejects.toThrow("Ask interrupted by message");
 		expect(user.abort).not.toHaveBeenCalled();
 
-		const irc = ask("irc");
+		const irc = interrupt("irc");
 		expect((await irc.outcome).details?.answers[0]).toMatchObject({ name: "store", answer: "SQLite" });
 	});
 
@@ -301,13 +298,7 @@ describe("AskTool form dialog", () => {
 			steering.abort("user");
 			return undefined;
 		};
-		const outcome = new AskTool(createSession()).execute(
-			"call-given",
-			{ html: DB_FORM },
-			undefined,
-			undefined,
-			createContext({ formDialog, steeringSignal: steering.signal }),
-		);
+		const outcome = ask({ formDialog, steeringSignal: steering.signal });
 
 		const error = await outcome.then(
 			() => undefined,
@@ -387,21 +378,28 @@ describe("AskTool form dialog", () => {
 	});
 
 	it("does not emit terminal notifications for non-terminal prompt surfaces", async () => {
-		const sendNotification = spyOn(TERMINAL, "sendNotification").mockImplementation(() => {});
-		await new AskTool(
-			createSession({ hasUI: false, canPromptUser: true, settings: Settings.isolated({ "ask.notify": "on" }) }),
-		).execute(
-			"call-acp",
-			{ html: DB_FORM },
-			undefined,
-			undefined,
-			createContext({ formDialog: async () => ({ data: { store: "sqlite" } }) }),
-		);
-		expect(sendNotification).not.toHaveBeenCalled();
+		const notify = spyOn(terminalSession, "notifyTerminal").mockImplementation(() => {});
+		await ask({ formDialog: async () => ({ data: { store: "sqlite" } }) }, DB_FORM, {
+			hasUI: false,
+			canPromptUser: true,
+			settings: Settings.isolated({ "ask.notify": "on" }),
+		});
+		expect(notify).not.toHaveBeenCalled();
 	});
 });
 
 describe("AskTool without a form surface", () => {
+	it("asks and returns the only field when its wrapping label names it with for", async () => {
+		const input = vi.fn<Input>(async () => "Ship it");
+		const result = await ask(
+			{ input },
+			`<form><label for="probe">Anything to add? <input id="probe" name="probe"></label></form>`,
+		);
+
+		expect(input.mock.calls.map(([title]) => title)).toEqual(["Anything to add?"]);
+		expect(result.details?.answers).toEqual([{ name: "probe", question: "Anything to add?", answer: "Ship it" }]);
+	});
+
 	it("asks each named field in order and builds the form data", async () => {
 		const selects: { title: string; options: (string | undefined)[]; initialIndex?: number }[] = [];
 		const select: Select = async (title, options, dialogOptions) => {
@@ -415,10 +413,9 @@ describe("AskTool without a form surface", () => {
 		};
 		const input = vi.fn<Input>(async () => "7");
 		const editor = vi.fn<Editor>(async () => "Keep it simple");
-		const result = await new AskTool(createSession()).execute(
-			"call-fallback",
-			{
-				html: `<form>
+		const result = await ask(
+			{ select, input, editor },
+			`<form>
   <input type="hidden" name="version" value="2">
   <fieldset>
     <legend>Session store</legend>
@@ -433,10 +430,6 @@ describe("AskTool without a form surface", () => {
   <label>Lifetime (days) <input type="number" name="ttl" placeholder="30"></label>
   <label>Notes <textarea name="notes">draft</textarea></label>
 </form>`,
-			},
-			undefined,
-			undefined,
-			createContext({ select, input, editor }),
 		);
 
 		expect(selects[0]).toEqual({
@@ -458,10 +451,9 @@ describe("AskTool without a form surface", () => {
 	it("titles each prompt with the form text around its field", async () => {
 		const select = vi.fn<Select>(async () => "Share it");
 		const input = vi.fn<Input>(async () => "4");
-		await new AskTool(createSession()).execute(
-			"call-context",
-			{
-				html: `<form>
+		await ask(
+			{ select, input },
+			`<form>
   <p>Both jobs read the same base image.</p>
   <ul><li>build: needs the toolchain</li><li>test: only the runtime</li></ul>
   <pre>FROM debian:12</pre>
@@ -475,10 +467,6 @@ describe("AskTool without a form surface", () => {
   </fieldset>
   <p>Both answers can change later.</p>
 </form>`,
-			},
-			undefined,
-			undefined,
-			createContext({ select, input }),
 		);
 
 		// The paragraph right before the group is its question, so it shows once, last.
@@ -503,19 +491,14 @@ describe("AskTool without a form surface", () => {
 			titles.push(title);
 			return label(options[0]);
 		};
-		await new AskTool(createSession()).execute(
-			"call-intervening",
-			{
-				html: `<form>
+		await ask(
+			{ select },
+			`<form>
   <label><input type="radio" name="plan" value="basic" checked> Basic</label>
   <p>Choose a compliant region</p>
   <label>Region <select name="region"><option value="us">US</option><option value="eu">EU</option></select></label>
   <label><input type="radio" name="plan" value="premium"> Premium</label>
 </form>`,
-			},
-			undefined,
-			undefined,
-			createContext({ select }),
 		);
 
 		expect(titles).toEqual(["plan", "Choose a compliant region\n\nRegion"]);
@@ -531,10 +514,9 @@ describe("AskTool without a form surface", () => {
 		// A blank Other answer returns to the options.
 		const typed = ["  ", " MySQL 8 ", "terraform"];
 		const input = vi.fn<Input>(async () => typed.shift());
-		const result = await new AskTool(createSession()).execute(
-			"call-other",
-			{
-				html: `<form>
+		const result = await ask(
+			{ select, input },
+			`<form>
   <p>Replica policy: retain one database in each region.</p>
   <fieldset><legend>Database</legend>
     <label><input type="radio" name="db" value="postgres" checked> Postgres</label>
@@ -546,10 +528,6 @@ describe("AskTool without a form surface", () => {
     <label><input type="checkbox" name="tools" value="lint"> Lint</label>
   </fieldset>
 </form>`,
-			},
-			undefined,
-			undefined,
-			createContext({ select, input }),
 		);
 
 		expect(input.mock.calls.map(call => call[0])).toEqual([
@@ -571,12 +549,9 @@ describe("AskTool without a form surface", () => {
 			titles.push(title);
 			return answers.shift();
 		};
-		const result = await new AskTool(createSession()).execute(
-			"call-validate",
-			{ html: `<form><label>Port <input type="number" name="port" required></label></form>` },
-			undefined,
-			undefined,
-			createContext({ input }),
+		const result = await ask(
+			{ input },
+			`<form><label>Port <input type="number" name="port" required></label></form>`,
 		);
 
 		expect(titles).toHaveLength(3);
@@ -589,12 +564,9 @@ describe("AskTool without a form surface", () => {
 	it("omits a lone checkbox the user leaves unchecked", async () => {
 		const select: Select = async (_title, options) =>
 			options.map(label).find(option => option?.endsWith("Done selecting"));
-		const result = await new AskTool(createSession()).execute(
-			"call-flag",
-			{ html: `<form><label><input type="checkbox" name="force" value="yes"> Force push</label></form>` },
-			undefined,
-			undefined,
-			createContext({ select }),
+		const result = await ask(
+			{ select },
+			`<form><label><input type="checkbox" name="force" value="yes"> Force push</label></form>`,
 		);
 
 		expect(text(result)).toBe("User answers:\n{}");
@@ -602,13 +574,7 @@ describe("AskTool without a form surface", () => {
 
 	it("aborts the turn when the user cancels a later field", async () => {
 		const abort = vi.fn();
-		const outcome = new AskTool(createSession()).execute(
-			"call-cancel-later",
-			{ html: DB_FORM },
-			undefined,
-			undefined,
-			createContext({ select: async () => "SQLite", editor: async () => undefined, abort }),
-		);
+		const outcome = ask({ select: async () => "SQLite", editor: async () => undefined, abort });
 
 		await expect(outcome).rejects.toBeInstanceOf(ToolAbortError);
 		expect(abort).toHaveBeenCalledTimes(1);
@@ -616,30 +582,22 @@ describe("AskTool without a form surface", () => {
 });
 
 describe("AskTool without an interactive UI", () => {
-	it("aborts the turn in an ordinary session", async () => {
-		const abort = vi.fn();
-		const outcome = new AskTool(createSession()).execute("call-headless", { html: DB_FORM }, undefined, undefined, {
-			hasUI: false,
-			abort,
-		} as unknown as AgentToolContext);
-
-		await expect(outcome).rejects.toThrow(new ToolAbortError("Ask tool requires interactive mode"));
-		expect(abort).toHaveBeenCalledTimes(1);
-	});
-
-	it("tells a headless fork's model to answer in its final message instead of aborting", async () => {
-		const abort = vi.fn();
-		const outcome = new AskTool(createSession({ hasUI: false, advertiseHeadlessAsk: true })).execute(
-			"call-fork",
-			{ html: DB_FORM },
-			undefined,
-			undefined,
-			{ hasUI: false, abort } as unknown as AgentToolContext,
-		);
-
-		await expect(outcome).rejects.toBeInstanceOf(ToolError);
-		expect(abort).not.toHaveBeenCalled();
-	});
+	it.each([false, true])(
+		"only aborts headless cells without a final-message fallback (%s)",
+		async advertiseHeadlessAsk => {
+			const abort = vi.fn();
+			const outcome = new AskTool(createSession({ hasUI: false, advertiseHeadlessAsk })).execute(
+				"headless",
+				{ html: DB_FORM },
+				undefined,
+				undefined,
+				{ hasUI: false, abort } as unknown as AgentToolContext,
+			);
+			if (advertiseHeadlessAsk) await expect(outcome).rejects.toBeInstanceOf(ToolError);
+			else await expect(outcome).rejects.toThrow(new ToolAbortError("Ask tool requires interactive mode"));
+			expect(abort).toHaveBeenCalledTimes(advertiseHeadlessAsk ? 0 : 1);
+		},
+	);
 });
 
 describe("recoverAskHtml", () => {
@@ -686,13 +644,7 @@ describe("AskTool option note images", () => {
 			data: { store: "redis" },
 			notes: [{ ...notes[0]!, images: [tagged] }, notes[1]!],
 		}));
-		const result = await new AskTool(createSession()).execute(
-			"call-note-images",
-			{ html: DB_FORM },
-			undefined,
-			undefined,
-			createContext({ formDialog }),
-		);
+		const result = await ask({ formDialog });
 
 		expect(result.content).toEqual([
 			{
@@ -726,7 +678,7 @@ describe("AskTool option note images", () => {
 		let tempDir: TempDir;
 
 		beforeEach(async () => {
-			tempDir = await TempDir.create("@omp-ask-describe-");
+			tempDir = await TempDir.create("omp-ask-describe-");
 			vi.spyOn(ai, "completeSimple").mockImplementation(
 				(async () =>
 					({
@@ -754,25 +706,16 @@ describe("AskTool option note images", () => {
 		});
 
 		function run(model: Model<Api>, getApiKey: () => Promise<string | undefined> = async () => "test-key") {
-			return new AskTool(
-				createSession({
-					settings: Settings.isolated({ "ask.notify": "off" }),
-					getActiveModel: () => model,
-					getArtifactsDir: () => tempDir.path(),
-					getSessionId: () => "session",
-					modelRegistry: {
-						getAvailable: () => [visionModel],
-						getApiKey,
-						resolver: () => async () => "test-key",
-					} as unknown as ToolSession["modelRegistry"],
-				}),
-			).execute(
-				"call-describe",
-				{ html: DB_FORM },
-				undefined,
-				undefined,
-				createContext({ formDialog: async () => ({ data: { store: "redis" }, notes: [notes[0]!] }) }),
-			);
+			return ask({ formDialog: async () => ({ data: { store: "redis" }, notes: [notes[0]!] }) }, DB_FORM, {
+				getActiveModel: () => model,
+				getArtifactsDir: () => tempDir.path(),
+				getSessionId: () => "session",
+				modelRegistry: {
+					getAvailable: () => [visionModel],
+					getApiKey,
+					resolver: () => async () => "test-key",
+				} as unknown as ToolSession["modelRegistry"],
+			});
 		}
 
 		it("follows each note image with a vision-model description", async () => {
@@ -791,5 +734,90 @@ describe("AskTool option note images", () => {
 
 			expect(result.content.slice(1)).toEqual([image]);
 		});
+	});
+});
+
+const DECK_FORM = `<form>
+  <p>Which findings should I fix?</p>
+  <booldeck yes="Fix" no="Ignore">
+    <card name="n_plus_one"><p>N+1 queries in /orders</p><p>12 queries per page.</p></card>
+    <card name="stale_badge"><p>Badge count lags after logout</p></card>
+    <card name="flaky"><p>Flaky upload test</p></card>
+  </booldeck>
+</form>`;
+
+describe("AskTool booldeck deck", () => {
+	it("returns swiped cards as booleans, a skipped card left out, each answer shown as its side's label", async () => {
+		const formDialog = vi.fn<FormDialog>(async () => ({ data: { n_plus_one: true, stale_badge: false } }));
+		const result = await new AskTool(createSession()).execute(
+			"call-deck",
+			{ html: DECK_FORM },
+			undefined,
+			undefined,
+			createContext({ formDialog }),
+		);
+		const body = text(result)!;
+		expect(JSON.parse(body.slice(body.indexOf("{")))).toEqual({ n_plus_one: true, stale_badge: false });
+		expect(result.details?.answers).toEqual([
+			{ name: "n_plus_one", question: "N+1 queries in /orders", answer: "Fix" },
+			{ name: "stale_badge", question: "Badge count lags after logout", answer: "Ignore" },
+			{ name: "flaky", question: "Flaky upload test", answer: "" },
+		]);
+	});
+
+	it("lists each card's note under its verdict, a skipped card's without a value", async () => {
+		const notes = [
+			{ name: "n_plus_one", question: "N+1 queries in /orders", option: "Fix", value: true, text: "list only" },
+			{ name: "flaky", question: "Flaky upload test", option: "Skip", text: "needs a repro" },
+		];
+		const formDialog = vi.fn<FormDialog>(async () => ({ data: { n_plus_one: true }, notes }));
+		const result = await new AskTool(createSession()).execute(
+			"call-deck-notes",
+			{ html: DECK_FORM },
+			undefined,
+			undefined,
+			createContext({ formDialog }),
+		);
+		expect(text(result)).toBe(
+			`User answers:\n${JSON.stringify({ n_plus_one: true }, null, 2)}\nOption notes:\n- N+1 queries in /orders: Fix [n_plus_one=true] — list only\n- Flaky upload test: Skip [flaky] — needs a repro`,
+		);
+	});
+
+	it("asks card by card without a form surface, the first card titled with the form's text", async () => {
+		const titles: string[] = [];
+		const picks = ["Fix", "Skip", "Ignore"];
+		const select = vi.fn<Select>(async (title, options) => {
+			titles.push(title);
+			expect(options.map(label)).toEqual(["Fix", "Ignore", "Skip"]);
+			return picks.shift();
+		});
+		const result = await new AskTool(createSession()).execute(
+			"call-deck-fallback",
+			{ html: DECK_FORM },
+			undefined,
+			undefined,
+			createContext({ select }),
+		);
+		const body = text(result)!;
+		expect(JSON.parse(body.slice(body.indexOf("{")))).toEqual({ n_plus_one: true, flaky: false });
+		expect(titles[0]).toBe("Which findings should I fix?\n\n12 queries per page.\n\nN+1 queries in /orders");
+		expect(titles[1]).toBe("Badge count lags after logout");
+	});
+
+	it("refuses a deck beside other controls or with an unnamed card, naming each problem", async () => {
+		const formDialog = vi.fn<FormDialog>();
+		const html = `<form><booldeck><card><p>No name here</p></card></booldeck><label>Why <input name="why"></label></form>`;
+		const result = await new AskTool(createSession()).execute(
+			"call-deck-bad",
+			{ html },
+			undefined,
+			undefined,
+			createContext({ formDialog }),
+		);
+		expect(formDialog).not.toHaveBeenCalled();
+		const body = text(result)!;
+		expect(body).toContain("other controls (why)");
+		expect(body).toContain("Cards without a `name`: No name here.");
+		expect(body).not.toContain("sharing a name");
 	});
 });

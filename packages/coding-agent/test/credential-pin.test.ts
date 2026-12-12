@@ -49,7 +49,7 @@ describe("credential pins", () => {
 			savedEnv[key] = process.env[key];
 			delete process.env[key];
 		}
-		tempDir = TempDir.createSync("@pi-credential-pin-");
+		tempDir = TempDir.createSync("pi-credential-pin-");
 		const store = new SqliteAuthCredentialStore(new Database(":memory:"));
 		await store.saveOAuth("anthropic", mintOAuthCredential("a"));
 		await store.saveOAuth("anthropic", mintOAuthCredential("b"));
@@ -104,22 +104,6 @@ describe("credential pins", () => {
 		expect(manager.getCredentialPins().get("anthropic")?.lastUsedAt).toBe(newPinnedAt);
 	});
 
-	test("seeding re-pins the recorded account in a store with no session stickiness", () => {
-		const manager = SessionManager.create(tempDir.path(), tempDir.path());
-		const sessionId = manager.getSessionId();
-		const hash = credentialPinHash("anthropic", { accountId: "account-b", email: "b@example.com" });
-		if (!hash) throw new Error("expected a pin hash");
-		manager.appendCredentialPin("anthropic", hash);
-
-		// Fresh process: no sticky exists yet (the broker-mode resume scenario).
-		expect(storage.oauth.accounts("anthropic", sessionId).some(account => account.active)).toBe(false);
-
-		seedCredentialPins(storage, manager, sessionId);
-
-		const active = storage.oauth.accounts("anthropic", sessionId).find(account => account.active);
-		expect(active?.accountId).toBe("account-b");
-	});
-
 	test("pins are org-scoped: the same account in two orgs re-pins the matching org credential", async () => {
 		const store = new SqliteAuthCredentialStore(new Database(":memory:"));
 		await store.saveOAuth("anthropic", mintOAuthCredential("x", { orgId: "org-1" }));
@@ -141,67 +125,29 @@ describe("credential pins", () => {
 		expect(active?.orgId).toBe("org-2");
 	});
 
-	test("seeding never clobbers a live sticky from the same process", () => {
-		const manager = SessionManager.create(tempDir.path(), tempDir.path());
+	test.each([
+		["fresh process", "b", undefined, 0, "account-b"],
+		["different live account", "b", "account-a", 0, "account-a"],
+		["older sticky for same account", "b", "account-b", -600_000, "account-b"],
+		["newer sticky for same account", "b", "account-b", 60_000, "account-b"],
+		["removed account", "gone", undefined, 0, undefined],
+	] as const)("seeds a file pin: %s", (_name, pinned, sticky, delta, expected) => {
+		const manager = SessionManager.inMemory();
 		const sessionId = manager.getSessionId();
-		const accounts = storage.oauth.accounts("anthropic", sessionId);
-		const accountA = accounts.find(account => account.accountId === "account-a");
-		expect(storage.sessions.pin("anthropic", sessionId, accountA!.credentialId)).toBe(true);
-
-		const hash = credentialPinHash("anthropic", { accountId: "account-b", email: "b@example.com" });
+		const getAccounts = () => storage.oauth.accounts("anthropic", sessionId);
+		const hash = credentialPinHash("anthropic", { accountId: `account-${pinned}`, email: `${pinned}@example.com` });
 		manager.appendCredentialPin("anthropic", hash!);
+		const pinTime = manager.getCredentialPins().get("anthropic")!.lastUsedAt;
+		if (sticky) {
+			const account = getAccounts().find(candidate => candidate.accountId === sticky);
+			const info = sticky === "account-b" ? { restoredAtMs: pinTime + delta } : undefined;
+			storage.sessions.pin("anthropic", sessionId, account!.credentialId, info);
+		}
+		expect(getAccounts().find(account => account.active)?.accountId).toBe(sticky);
 		seedCredentialPins(storage, manager, sessionId);
-
-		const active = storage.oauth.accounts("anthropic", sessionId).find(account => account.active);
-		expect(active?.accountId).toBe("account-a");
-	});
-
-	test("seeding advances a same-account sticky that is older than the session-file pin", () => {
-		const manager = SessionManager.create(tempDir.path(), tempDir.path());
-		const sessionId = manager.getSessionId();
-		const hash = credentialPinHash("anthropic", { accountId: "account-b", email: "b@example.com" });
-		manager.appendCredentialPin("anthropic", hash!);
-		const pinLastUsedAt = manager.getCredentialPins().get("anthropic")!.lastUsedAt;
-		const accountB = storage.oauth
-			.accounts("anthropic", sessionId)
-			.find(account => account.accountId === "account-b");
-		// A lazily-persisted sticky for the same account, older than the session's last turn.
-		storage.sessions.pin("anthropic", sessionId, accountB!.credentialId, { restoredAtMs: pinLastUsedAt - 600_000 });
-
-		seedCredentialPins(storage, manager, sessionId);
-
-		const active = storage.oauth.accounts("anthropic", sessionId).find(account => account.active);
-		expect(active?.accountId).toBe("account-b");
-		expect(active?.lastUsedAtMs).toBe(pinLastUsedAt);
-	});
-
-	test("seeding never rewinds a same-account sticky that is newer than the pin", () => {
-		const manager = SessionManager.create(tempDir.path(), tempDir.path());
-		const sessionId = manager.getSessionId();
-		const hash = credentialPinHash("anthropic", { accountId: "account-b", email: "b@example.com" });
-		manager.appendCredentialPin("anthropic", hash!);
-		const newerUse = manager.getCredentialPins().get("anthropic")!.lastUsedAt + 60_000;
-		const accountB = storage.oauth
-			.accounts("anthropic", sessionId)
-			.find(account => account.accountId === "account-b");
-		storage.sessions.pin("anthropic", sessionId, accountB!.credentialId, { restoredAtMs: newerUse });
-
-		seedCredentialPins(storage, manager, sessionId);
-
-		expect(storage.oauth.accounts("anthropic", sessionId).find(account => account.active)?.lastUsedAtMs).toBe(
-			newerUse,
-		);
-	});
-
-	test("seeding is a no-op when the pinned account is no longer stored", () => {
-		const manager = SessionManager.create(tempDir.path(), tempDir.path());
-		const sessionId = manager.getSessionId();
-		const hash = credentialPinHash("anthropic", { accountId: "account-gone" });
-		manager.appendCredentialPin("anthropic", hash!);
-
-		seedCredentialPins(storage, manager, sessionId);
-
-		expect(storage.oauth.accounts("anthropic", sessionId).some(account => account.active)).toBe(false);
+		const active = getAccounts().find(account => account.active);
+		expect(active?.accountId).toBe(expected);
+		if (sticky === "account-b") expect(active?.lastUsedAtMs).toBe(pinTime + Math.max(0, delta));
 	});
 
 	test("recording appends the serving account's hash once and dedupes repeats", () => {

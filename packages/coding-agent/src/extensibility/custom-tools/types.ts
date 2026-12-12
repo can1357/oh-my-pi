@@ -9,6 +9,7 @@ import type { type as ArkType } from "@oh-my-pi/omptype";
 import type * as TypeBox from "@oh-my-pi/omptype/typebox";
 import type * as zod from "@oh-my-pi/omptype/zod";
 import type {
+	AgentToolContext,
 	AgentToolResult,
 	AgentToolUpdateCallback,
 	ToolApproval,
@@ -18,8 +19,7 @@ import type {
 } from "@oh-my-pi/pi-agent-core";
 import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type { FetchImpl, Model, Static, TSchema } from "@oh-my-pi/pi-ai";
-import type { Component } from "@oh-my-pi/pi-tui";
-import type { NativeToolView, RenderResultOptions } from "@oh-my-pi/pi-tui/tools/renderer";
+import type { RenderResultOptions } from "../../tools/details/renderer";
 import type { logger as PiLogger } from "@oh-my-pi/pi-utils";
 import type { Rule } from "../../capability/rule";
 import type { ModelRegistry } from "../../config/model-registry";
@@ -28,9 +28,9 @@ import type { ExecOptions, ExecResult } from "../../exec/exec";
 import type { HookUIContext } from "../../extensibility/hooks/types";
 import type * as PiCodingAgent from "../../index";
 import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
-import type { Theme } from "@oh-my-pi/pi-tui/theme";
+import type { ExtensionRender, ExtensionTheme } from "../extensions/render-types";
 import type { ReadonlySessionManager } from "../../session/session-manager";
-import type { TodoItem } from "@oh-my-pi/pi-tui/tools/todo";
+import type { TodoItem } from "../../tools/details/todo";
 import type { RetryErrorUpdate } from "../shared-events";
 
 /** Alias for clarity */
@@ -40,7 +40,7 @@ export type CustomToolUIContext = HookUIContext;
 export type { ExecOptions, ExecResult } from "../../exec/exec";
 /** Re-export for custom tools to use in execute signature */
 export type { AgentToolResult, AgentToolUpdateCallback, ToolApproval, ToolApprovalDecision, ToolTier };
-/** Display state handed to `renderCall`/`renderResult`; owned by pi-tui. */
+/** Display state handed to `renderCall`/`renderResult`. */
 export type { RenderResultOptions };
 
 /** Pending action entry consumed by the hidden resolve tool */
@@ -106,6 +106,12 @@ export interface CustomToolContext {
 	localProtocolOptions?: LocalProtocolOptions;
 	/** Whether to auto-approve all destructive tool operations (--auto-approve CLI flag) */
 	autoApprove?: boolean;
+	/** The calling tool call's UI, when it can reach the user (MCP elicitations ask through it). */
+	ui?: AgentToolContext["ui"];
+	/** Whether {@link ui} can reach the user for this call. */
+	hasUI?: boolean;
+	/** The calling tool call, for its steering signal. */
+	toolCall?: AgentToolContext["toolCall"];
 }
 
 /** Session event passed to onSession callback */
@@ -119,11 +125,11 @@ export type CustomToolSessionEvent =
 	| {
 			reason: "auto_compaction_start";
 			trigger: "threshold" | "overflow" | "idle" | "incomplete";
-			action: "context-full" | "remote" | "handoff" | "shake" | "snapcompact";
+			action: "context-full" | "remote" | "handoff" | "shake" | "spotlight" | "smolscan" | "snapcompact";
 	  }
 	| {
 			reason: "auto_compaction_end";
-			action: "context-full" | "remote" | "handoff" | "shake" | "snapcompact";
+			action: "context-full" | "remote" | "handoff" | "shake" | "spotlight" | "smolscan" | "snapcompact";
 			result: CompactionResult | undefined;
 			aborted: boolean;
 			willRetry: boolean;
@@ -246,26 +252,23 @@ export interface CustomTool<TParams extends TSchema = TSchema, TDetails = any> {
 
 	/** Called on session lifecycle events - use to reconstruct state or cleanup resources */
 	onSession?: (event: CustomToolSessionEvent, ctx: CustomToolContext) => void | Promise<void>;
-	/** Custom rendering for tool call display - return a Component */
-	renderCall?: (args: Static<TParams>, options: RenderResultOptions, theme: Theme) => Component;
+	/**
+	 * Custom rendering for tool call display: pi-tui nodes (drawn in the terminal and in Tern) or a
+	 * rows object `{ render(width): string[] }` (drawn in the terminal; Tern shows the generic card).
+	 */
+	renderCall?: (
+		args: Static<TParams>,
+		options: RenderResultOptions,
+		theme: ExtensionTheme,
+	) => ExtensionRender | undefined;
 
-	/** Custom rendering for tool result display - return a Component */
+	/** Custom rendering for tool result display; same contract as {@link renderCall}. */
 	renderResult?: (
 		result: CustomToolResult<TDetails>,
 		options: RenderResultOptions,
-		theme: Theme,
+		theme: ExtensionTheme,
 		args?: Static<TParams>,
-	) => Component;
-
-	/** Semantic call view for TSP terminals (the native counterpart of {@link renderCall}). */
-	describeCall?: (args: Static<TParams>, options: RenderResultOptions) => NativeToolView | undefined;
-
-	/** Semantic result view for TSP terminals (the native counterpart of {@link renderResult}). */
-	describeResult?: (
-		result: CustomToolResult<TDetails>,
-		options: RenderResultOptions,
-		args?: Static<TParams>,
-	) => NativeToolView | undefined;
+	) => ExtensionRender | undefined;
 }
 
 /** Factory function that creates a custom tool or array of tools */

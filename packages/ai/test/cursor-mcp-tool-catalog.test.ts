@@ -10,126 +10,52 @@ const tool = (name: string, parameters: TSchema = { type: "object", properties: 
 	parameters,
 });
 
+const string = { type: "string" };
+const number = { type: "number" };
+const integer = { type: "integer" };
+function object(properties: Record<string, object>, required?: string[], closed = false) {
+	return { type: "object", properties, ...(required && { required }), ...(closed && { additionalProperties: false }) };
+}
+const token = { element_token: string };
+const coordinates = { x: number, y: number };
+const oneOf = (closed = false) => [object(token, ["element_token"], closed), object(coordinates, ["x", "y"], closed)];
+const nestedCombiners = object({ where: { oneOf: oneOf() } }, ["where"]);
+
 describe("cursor buildMcpToolDefinitions", () => {
-	it("forwards the write transport alongside preview-staging devices so xd:// resolution stays reachable", () => {
-		// A Cursor session with xdev on: ast_edit is a mounted device, write is the
-		// xd:// transport carried top-level. ast_edit always stages a preview whose
-		// resolution rides `write xd://resolve` / `write xd://reject`.
-		const defs = buildMcpToolDefinitions([
-			tool("read"),
-			tool("write"),
-			tool("bash"),
-			tool("todo"),
-			tool("ast_edit"),
-			tool("task"),
-		]);
-		const names = defs.map(def => def.name);
-
-		expect(names).toContain("ast_edit");
-		expect(names).toContain("task");
-		// `write` is the sole native-filtered tool re-included: without it the
-		// staged preview can never be resolved and the SoftToolRequirement('write')
-		// escalation aborts the turn.
-		expect(names).toContain("write");
-		expect(names).not.toContain("read");
-		expect(names).not.toContain("bash");
-		expect(names).not.toContain("todo");
-
-		// The forwarded write must be a routable pi-agent MCP tool, so Cursor
-		// dispatches it back through the coding-agent write tool's xd:// handler.
-		const writeDef = defs.find(def => def.name === "write");
-		expect(writeDef?.providerIdentifier).toBe("pi-agent");
-		expect(writeDef?.toolName).toBe("write");
+	it("forwards routable bash when preview-staging tools need their previews resolved", () => {
+		const names = ["read", "write", "bash", "todo", "ast_edit", "task"];
+		const defs = buildMcpToolDefinitions(names.map(name => tool(name)));
+		expect(defs.map(def => def.name).sort()).toEqual(["ast_edit", "bash", "task"]);
+		expect(defs.find(def => def.name === "bash")).toMatchObject({ providerIdentifier: "pi-agent", toolName: "bash" });
 	});
 
-	it("keeps write out when only native tools are advertised (no pi-agent device needs resolution)", () => {
+	it("keeps bash out when only native tools are advertised (no pi-agent tool needs resolution)", () => {
 		const names = buildMcpToolDefinitions([tool("read"), tool("write"), tool("bash")]).map(def => def.name);
 		expect(names).toEqual([]);
 	});
 
-	it("advertises lsp, which Cursor has no native equivalent for", () => {
-		// `lsp` is deliberately absent from the native-filtered set: Cursor's own
-		// tools cover none of definition/references/rename, so filtering it out
-		// leaves the model with no way to reach them at all.
-		const defs = buildMcpToolDefinitions([tool("read"), tool("bash"), tool("lsp")]);
-
-		const lspDef = defs.find(def => def.name === "lsp");
-		expect(lspDef).toBeDefined();
-		expect(lspDef?.providerIdentifier).toBe("pi-agent");
-		expect(lspDef?.toolName).toBe("lsp");
+	it.each(["lsp", "edit"])("advertises %s because there is no equivalent native tool", name => {
+		const definitions = buildMcpToolDefinitions([tool("read"), tool("bash"), tool(name)]);
+		expect(definitions.find(def => def.name === name)).toMatchObject({
+			providerIdentifier: "pi-agent",
+			toolName: name,
+		});
+		expect(definitions.map(def => def.name)).not.toContain("read");
 	});
 
-	it("advertises hashline edit, which Cursor has no native equivalent for", () => {
-		// Native StrReplace is `editToolCall`, not hashline. Filtering `edit`
-		// would leave the model with no way to apply a tagged section rewrite.
-		const defs = buildMcpToolDefinitions([tool("read"), tool("bash"), tool("edit")]);
-		const editDef = defs.find(def => def.name === "edit");
-		expect(editDef).toBeDefined();
-		expect(editDef?.providerIdentifier).toBe("pi-agent");
-		expect(editDef?.toolName).toBe("edit");
-		expect(defs.map(def => def.name)).not.toContain("read");
-	});
-
-	it("preserves nested combiners by default and when projection is disabled", () => {
-		const schema = {
-			type: "object",
-			properties: {
-				where: {
-					oneOf: [
-						{ type: "object", properties: { element_token: { type: "string" } }, required: ["element_token"] },
-						{
-							type: "object",
-							properties: { x: { type: "number" }, y: { type: "number" } },
-							required: ["x", "y"],
-						},
-					],
-				},
-			},
-			required: ["where"],
-		};
-		const composedTool = tool("composed", schema);
-		const wireSchema = toolWireSchema(composedTool);
-
-		for (const definitions of [
-			buildMcpToolDefinitions([composedTool]),
-			buildMcpToolDefinitions([composedTool], false),
-		]) {
-			const advertised = decodeJsonValue(definitions[0].inputSchema);
-
+	it("only projects nested schema combiners when requested and never mutates the canonical schema", () => {
+		const composed = tool("composed", nestedCombiners);
+		const canonical = toolWireSchema(composed);
+		const original = structuredClone(canonical);
+		const decode = (projection?: boolean) =>
+			decodeJsonValue(buildMcpToolDefinitions([composed], projection)[0]?.inputSchema);
+		for (const projection of [undefined, false]) {
+			const advertised = decode(projection);
 			expect(hasCompositionKeyword(advertised)).toBe(true);
-			expect(advertised).toEqual(wireSchema as typeof advertised);
+			expect(advertised).toEqual(canonical as typeof advertised);
 		}
-	});
-
-	it("projects nested combiners only when requested and leaves the canonical wire schema untouched", () => {
-		const schema = {
-			type: "object",
-			properties: {
-				where: {
-					oneOf: [
-						{ type: "object", properties: { element_token: { type: "string" } }, required: ["element_token"] },
-						{
-							type: "object",
-							properties: { x: { type: "number" }, y: { type: "number" } },
-							required: ["x", "y"],
-						},
-					],
-				},
-			},
-			required: ["where"],
-		};
-		const composedTool = tool("composed", schema);
-		const wireSchema = toolWireSchema(composedTool);
-		const originalWireSchema = structuredClone(wireSchema);
-
-		const [definition] = buildMcpToolDefinitions([composedTool], true);
-		const advertised = decodeJsonValue(definition.inputSchema);
-
-		// Cursor rejects the request outright if any composition keyword survives
-		// anywhere in an advertised schema for models that require projection.
-		expect(hasCompositionKeyword(advertised)).toBe(false);
-		// The canonical schema, which still validates arguments locally, is untouched.
-		expect(wireSchema).toEqual(originalWireSchema);
+		expect(hasCompositionKeyword(decode(true))).toBe(false);
+		expect(canonical).toEqual(original);
 	});
 });
 
@@ -147,76 +73,27 @@ function hasCompositionKeyword(value: unknown, insideProperties = false): boolea
 }
 
 describe("sanitizeSchemaForCursor", () => {
-	it("merges anyOf object branches: union properties, intersection of required", () => {
-		const schema = {
-			anyOf: [
-				{
-					type: "object",
-					properties: { id: { type: "string" }, mode: { type: "string" } },
-					required: ["id", "mode"],
-				},
-				{ type: "object", properties: { id: { type: "string" } }, required: ["id"] },
-			],
-		};
-		expect(sanitizeSchemaForCursor(schema)).toEqual({
-			type: "object",
-			properties: { id: { type: "string" }, mode: {} },
-			required: ["id"],
-		});
+	it("merges anyOf object branches with union properties and intersection required", () => {
+		const schema = { anyOf: [object({ id: string, mode: string }, ["id", "mode"]), object({ id: string }, ["id"])] };
+		expect(sanitizeSchemaForCursor(schema)).toEqual(object({ id: string, mode: {} }, ["id"]));
 	});
 
-	it("preserves property guidance from closed oneOf object branches", () => {
-		const schema = {
-			oneOf: [
-				{
-					type: "object",
-					properties: { element_token: { type: "string" } },
-					required: ["element_token"],
-					additionalProperties: false,
-				},
-				{
-					type: "object",
-					properties: { x: { type: "number" }, y: { type: "number" } },
-					required: ["x", "y"],
-					additionalProperties: false,
-				},
-			],
-		};
-		expect(sanitizeSchemaForCursor(schema)).toEqual({
-			type: "object",
-			properties: { element_token: { type: "string" }, x: { type: "number" }, y: { type: "number" } },
-		});
+	it("preserves property guidance from closed oneOf branches", () => {
+		expect(sanitizeSchemaForCursor({ oneOf: oneOf(true) })).toEqual(object({ ...token, ...coordinates }));
 	});
 
-	it("widens properties omitted by an anyOf or oneOf branch", () => {
-		for (const combiner of ["anyOf", "oneOf"] as const) {
-			const schema = {
-				[combiner]: [
-					{ type: "object", properties: { x: { type: "string" } }, required: ["x"] },
-					{ type: "object", properties: { y: { type: "number" } }, required: ["y"] },
-				],
-			};
-			const accepted = { x: 1, y: 2 };
-			const projected = sanitizeSchemaForCursor(schema);
-
-			expect(isJsonSchemaValueValid(schema, accepted)).toBe(true);
-			expect(projected).toEqual({ type: "object", properties: { x: {}, y: {} } });
-			expect(isJsonSchemaValueValid(projected, accepted)).toBe(true);
-		}
+	it.each(["anyOf", "oneOf"])("widens properties omitted by a %s branch", combiner => {
+		const schema = { [combiner]: [object({ x: string }, ["x"]), object({ y: number }, ["y"])] };
+		const accepted = { x: 1, y: 2 };
+		const projected = sanitizeSchemaForCursor(schema);
+		expect(isJsonSchemaValueValid(schema, accepted)).toBe(true);
+		expect(projected).toEqual(object({ x: {}, y: {} }));
+		expect(isJsonSchemaValueValid(projected, accepted)).toBe(true);
 	});
 
-	it("merges allOf object branches with the union of their required fields", () => {
-		const schema = {
-			allOf: [
-				{ type: "object", properties: { a: { type: "string" } }, required: ["a"] },
-				{ type: "object", properties: { b: { type: "number" } }, required: ["b"] },
-			],
-		};
-		expect(sanitizeSchemaForCursor(schema)).toEqual({
-			type: "object",
-			properties: { a: { type: "string" }, b: { type: "number" } },
-			required: ["a", "b"],
-		});
+	it("merges allOf with the union of required fields", () => {
+		const schema = { allOf: [object({ a: string }, ["a"]), object({ b: integer }, ["b"])] };
+		expect(sanitizeSchemaForCursor(schema)).toEqual(object({ a: string, b: integer }, ["a", "b"]));
 	});
 
 	it("widens unrepresentable scalar and mixed unions to accept-all instead of narrowing", () => {
@@ -263,20 +140,14 @@ describe("sanitizeSchemaForCursor", () => {
 	});
 
 	it("removes every composition keyword recursively without mutating the input", () => {
-		const schema = {
-			type: "object",
-			properties: {
-				nested: {
-					type: "array",
-					items: {
-						allOf: [
-							{ type: "object", properties: { a: { type: "string" } }, required: ["a"] },
-							{ type: "object", properties: { b: { oneOf: [{ type: "number" }, { type: "integer" }] } } },
-						],
-					},
+		const schema = object({
+			nested: {
+				type: "array",
+				items: {
+					allOf: [object({ a: string }), object({ b: { oneOf: [number, integer] } })],
 				},
 			},
-		};
+		});
 		const original = structuredClone(schema);
 		const projected = sanitizeSchemaForCursor(schema);
 		expect(hasCompositionKeyword(projected)).toBe(false);

@@ -22,6 +22,7 @@
 #![allow(clippy::trivially_copy_pass_by_ref, reason = "napi env idiom")]
 #![feature(alloc_error_hook)]
 
+pub mod altgr;
 pub mod appearance;
 pub mod applefm;
 pub mod ast;
@@ -29,9 +30,13 @@ pub mod audio;
 pub mod block;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 mod bundled_libc;
+pub mod chromium;
 pub mod clipboard;
+pub mod console_input;
 pub mod console_threads;
 pub mod crash_handler;
+#[cfg(target_os = "linux")]
+mod dbus_rt;
 pub mod desktop;
 pub mod devicecheck;
 pub mod diff;
@@ -47,7 +52,6 @@ pub mod held_files;
 pub mod highlight;
 /// HDiffPatch single-stream binary patch application.
 pub mod hpatch;
-pub mod html;
 /// Local IPC over Unix domain sockets / Windows named pipes.
 pub mod ipc;
 pub mod js;
@@ -56,6 +60,7 @@ pub mod line_match;
 pub mod live;
 pub mod memory;
 pub mod mermaid;
+mod nonce;
 pub mod oauth_callback;
 /// PDF inspection and Markdown conversion.
 pub mod pdf;
@@ -66,6 +71,7 @@ pub mod spelling;
 pub mod svg;
 pub mod utok;
 pub mod vcs;
+pub mod web;
 pub use omp_ast::language;
 
 pub mod power;
@@ -82,8 +88,8 @@ pub mod task;
 pub(crate) mod testing;
 pub mod text;
 pub mod tokens;
+pub mod transcripts;
 pub mod tts;
-pub mod tty_writer;
 pub(crate) mod utils;
 pub mod vectors;
 pub mod workspace;
@@ -106,7 +112,7 @@ use napi_derive::{module_init, napi};
 #[cfg(target_os = "windows")]
 const NAPI_TOKIO_MAX_WORKER_THREADS: usize = 4;
 /// Cap on Tokio's lazily-grown blocking pool (used by `spawn_blocking` offloads
-/// such as `iso_start`/`iso_stop`/`pty.start`/`walk_diff`). Threads here are
+/// such as `iso_start`/`iso_stop`/`walk_diff`). Threads here are
 /// created on demand, not at load, so this only bounds peak fan-out.
 #[cfg(target_os = "windows")]
 const NAPI_TOKIO_MAX_BLOCKING_THREADS: usize = 8;

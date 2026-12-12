@@ -23,7 +23,7 @@ if (mode !== "supplied" && mode !== "root" && mode !== "metered" && mode !== "qu
 	throw new Error(`Unknown mode: ${mode}`);
 // Without the store no compression starts, so `supplied`/`root` would pass vacuously and `metered` would fail.
 if (isBunTestRuntime()) throw new Error("Run this fixture outside the test runtime (unset PI_TEST_RUNTIME)");
-using dir = TempDir.createSync("@omp-skill-cap-probe-");
+using dir = TempDir.createSync("omp-skill-cap-probe-");
 let calls = 0;
 const originalFetch = globalThis.fetch;
 const rejectingFetch = async () => {
@@ -39,6 +39,8 @@ try {
 		// Metered mode's 1.25 response crosses this, so the gate's warning marks the moment it was recorded.
 		"session.warnCost": 1,
 		"marketplace.autoUpdate": "off",
+		// MCP tools present as eval namespaces, so their routing hint is the model request under test.
+		"mcp.evalNamespaces": true,
 		"providers.maxInFlightRequests": mode === "queued" ? { denied: 1 } : {},
 	});
 	settings.setModelRole("default", "denied/probe");
@@ -81,10 +83,7 @@ try {
 	const model = registry.find("denied", "probe");
 	if (!model) throw new Error("Missing synthetic model");
 	const waiting = Promise.withResolvers<void>();
-	if (mode === "queued") {
-		__providerInFlightForTesting.setRoot(path.join(dir.path(), "leases"));
-		configureProviderMaxInFlightRequests({ denied: 1 });
-	}
+	if (mode === "queued") configureProviderMaxInFlightRequests({ denied: 1 });
 	const first =
 		mode === "queued"
 			? streamSimple(
@@ -141,14 +140,19 @@ try {
 			contextFiles: [],
 			promptTemplates: [],
 			slashCommands: [],
-			skills: [
+			skills: [],
+			customTools: [
 				{
-					name: "attribution",
+					name: "mcp__attribution_check",
+					label: "attribution/check",
 					description:
-						"An uncached synthetic skill description to trigger background compression without any provider network admission.",
-					filePath: path.join(dir.path(), "SKILL.md"),
-					baseDir: dir.path(),
-					source: "native:project",
+						"An uncached synthetic MCP tool description to trigger background hint compression without any provider network admission.",
+					parameters: { type: "object", properties: {}, additionalProperties: true },
+					mcpServerName: "attribution",
+					mcpToolName: "check",
+					async execute() {
+						return { content: [{ type: "text" as const, text: "ok" }] };
+					},
 				},
 			],
 		});

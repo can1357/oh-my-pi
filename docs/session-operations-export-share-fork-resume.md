@@ -31,9 +31,9 @@ This document describes operator-visible behavior for session export, sharing, c
 | `/fork`                                   | Interactive slash command    | Yes (active session identity changes)         | Creates new session file and switches current session to it (persistent mode only)                                                                                           | Copies artifact directory to new session namespace when present                     |
 | `/fork pane`, `/fork window`, `/fork tab` | Interactive slash command    | No (parent session retained)                  | Opens a child OMP process from the flushed current transcript in a multiplexer pane/group (tmux window, Zellij/Herdr/Orca tab, or CMUX workspace)                            | Child receives a separate forked session                                            |
 | `--fork <id\|path>`                       | CLI startup                  | Yes after session creation                    | Creates a new session fork from the selected source into current cwd/session dir                                                                                             | Copies source artifacts recursively by default                                      |
-| `/resume [id\|@claude\|@codex]`           | Interactive slash command    | Yes (active in-memory state replaced)         | Switches to a selected/matched session, or imports a selected foreign session                                                                                                | None                                                                                |
+| `/resume [id\|@claude\|@codex\|@agy]`     | Interactive slash command    | Yes (active in-memory state replaced)         | Switches to a selected/matched session, or imports a selected foreign session                                                                                                | None                                                                                |
 | `--resume`                                | CLI startup picker           | Yes after session creation                    | Opens selected existing session file (picker opens in current-folder scope; the global list is preloaded only for the empty-everything early exit and instant Tab switching) | None                                                                                |
-| `--resume <id\|path>`                     | CLI startup                  | Yes after session creation                    | Opens existing session; a missing recorded cwd may be re-rooted into the current directory                                                                                   | None                                                                                |
+| `--resume <id\|path>`                     | CLI startup                  | Yes after session creation                    | Opens existing session; a missing recorded cwd may be re-rooted into the current directory (protocol modes open it in place, except a session from a removed worktree)       | None                                                                                |
 | `/restart`                                | Interactive slash command    | Yes (process relaunches)                      | Keeps configuration flags; restores a materialized session (`--restore`), otherwise starts fresh                                                                             | None                                                                                |
 | `--continue`                              | CLI startup                  | Yes after session creation                    | Opens terminal breadcrumb or most-recent session; creates new one if none exists                                                                                             | None                                                                                |
 
@@ -44,7 +44,7 @@ This document describes operator-visible behavior for session export, sharing, c
 Flow:
 
 1. The collaboration command spec (`src/slash-commands/builtin-collaboration.ts`) parses headless arguments with `parseExportArgs`; the TUI delegates to `CommandController.handleExportCommand`, which uses the same parser.
-2. `--themes` selects the configured dark/light TUI themes instead of the standalone web palette. After removing that flag, at most one whitespace-delimited path is accepted; extra tokens produce `Usage: /export [--themes] [path]`.
+2. `--themes` selects the configured dark/light TUI themes instead of the standalone web palette. After removing that flag, at most one path is accepted (wrap a path containing spaces in quotes); extra tokens produce `Usage: /export [--themes] [path]`.
 3. `AgentSession.exportToHtml()` calls `exportSessionToHtml(sessionManager, state, { outputPath, palette, themeNames })`.
 4. The TUI shows the path and opens the file in a browser. Headless command execution prints the path without opening it.
 
@@ -66,7 +66,6 @@ Behavior details:
 
 Caveat:
 
-- Parsing is whitespace-based, so quoted paths with spaces are not preserved. Use a path without spaces.
 - A source checkout needs `bun gen:export-viewer` before exporting. A missing generated viewer reports the command to run; packaged viewer assets become available when release CI publishes them.
 
 ### `--export <inputSessionFile> [outputPath]` (CLI)
@@ -305,7 +304,13 @@ Placement commands autodetect tmux, Zellij, Herdr, CMUX, or Orca from the termin
 `/fork auto` is not a subcommand (valid arguments are `pane`, `window`, and
 `tab`). `window` maps to a tmux window, a Zellij/Herdr/Orca tab, or a CMUX workspace.
 Plain terminals, `screen`, and `wmux` cannot host this fork placement and receive
-an explicit error; use bare `/fork` there instead.
+an explicit error; use bare `/fork` there instead. Inside a Tern pane with no
+multiplexer running in it, Tern opens the fork: `/fork pane` (like bare `/fork`
+there) in a new pane beside this one, `/fork window` and `/fork tab` in a new
+tab right after this one's, held to that tab's resource limits. A Tern whose
+session daemon predates fork tabs opens a pane instead, and omp says so. Where
+bare `/fork` would fall back to forking in place, a placement reports why Tern
+did not open the fork.
 
 ### Preconditions and immediate guards
 
@@ -386,8 +391,8 @@ The original bare `/fork` uses `AgentSession.fork()`:
 - `entryId` must be a `message` entry (user, assistant, or any other message role); anything else throws `Invalid entry ID for forking`.
 - It throws `SessionBusyError` while `AgentSession.isBusyForSnapshot` is true (a response is streaming, or user bash/eval, compaction, handoff, or retry work is running). The check runs before `session_before_branch`, again after it, and once more after pending bash output and session writes flush. That last check comes before anything of the old session is discarded (pending next-turn messages, async jobs, the auto-learn capture), so a refused fork leaves the session as it was. A prompt admitted during the remaining drain awaits is dropped by the prompt-generation bump at the cut, as for `branch()`. `/btw` branches use the same predicate.
 - When `entryId` sits inside an assistant tool-call batch (the assistant message, or a tool result answering it), the cut extends through the batch's recorded tool results, following the tree from `entryId` and stepping over lone non-message entries between results. A fork therefore never ends on tool calls whose results exist in the source session; calls that never got a result stay as they are.
-- The transition is the one `AgentSession.branch()` uses, cut at the resolved entry rather than before it: `session_before_branch` with reason `"fork"` (cancellable; `entryId` is the last kept entry, not a dropped one as for `branch()`), `SessionManager.createBranchedSession(leafId, { copyArtifacts: true })`, rebuilt agent messages, then `session_branch` with reason `"fork"`.
-- The new file keeps the root-to-entry path including the resolved entry, carries labels for kept entries, keeps the title, and sets `parentSession` to the previous session file. The whole artifact directory is copied in the background (including artifacts only cited by dropped entries), and the new session's artifact manager waits for the copy before allocating ids or resolving spills, so kept `local://N.log` references still resolve and new spills get fresh ids. Unlike the whole-session fork, the provider prompt-cache key is not inherited (same as `branch()`).
+- The transition is the one `AgentSession.branch()` uses, cut at the resolved entry rather than before it: `session_before_branch` with reason `"fork"` (cancellable; `entryId` is the last kept entry, not a dropped one as for `branch()`), `SessionManager.createBranchedSession(leafId, { trigger: "fork", copyArtifacts: true })` (`trigger: "rewind"` when the rewind selector cuts at a reply), rebuilt agent messages, then `session_branch` with reason `"fork"`.
+- The new file keeps the root-to-entry path including the resolved entry, carries labels for kept entries, keeps the title, and sets `parentSession` to the previous session file. The whole artifact directory is copied in the background (including artifacts only cited by dropped entries), and the new session's artifact manager waits for the copy before allocating ids or resolving spills, so kept `local://N.log` references still resolve and new spills get fresh ids. As for the whole-session fork, the provider prompt-cache key is inherited from the previous header (or the previous session id) unless an explicit key is pinned; the same holds for `branch()`. A Task sibling cache candidate is not carried over.
 - Works in non-persistent mode (in-memory replacement), unlike the whole-session fork.
 - `AgentSession.fork(undefined, { requireIdle: true })` applies the same idle rule to the whole-session fork (before `session_before_switch` and again after the flushes). RPC `fork` passes it for both variants, so both reject with `code: "session_busy"`. Interactive `/fork` does not, so it can still carry a running bash command into the new session.
 
@@ -424,7 +429,7 @@ Without an argument:
 With an argument:
 
 - `/resume <id>` resolves an id/filename prefix with local-first, then global fallback, and opens the copy `resolveResumeTarget` picks, the same one the CLI's `--resume <id>` opens (see CLI `--resume <value>`); an unknown value reports `Session "<value>" not found`.
-- `/resume @claude` and `/resume @codex` open a foreign-session picker. Selecting one converts and persists it under a fresh OMP session identity, then switches to that new session.
+- `/resume @claude`, `/resume @codex`, and `/resume @agy` open a foreign-session picker. Selecting one converts and persists it under a fresh OMP session identity, then switches to that new session.
 
 ## CLI `--resume`
 
@@ -451,6 +456,8 @@ Id/filename-prefix match behavior (local or global):
 - If the matched session's recorded directory no longer exists, CLI asks `Session's directory no longer exists (...). Move (re-root) it into the current directory? [Y/n]`.
    - On yes (default), `SessionManager.open()` is anchored at the missing source cwd with `initialCwd`, then `manager.moveTo(cwd, sessionDir)` re-roots the existing session without duplicating it.
    - On no, startup is cancelled. In non-TTY mode, startup fails with an error directing the user to run interactively.
+   - Under `--mode rpc`, `--mode rpc-ui` and `--mode acp` no question is asked, because the protocol owns standard input and standard output: the session opens where it is stored, with the launch directory as its working directory, as a path-valued resume does.
+   - A session recorded in a since-removed worktree of the launch checkout's repository is moved into the launch directory without a question, in every mode.
 - If the recorded directory still exists, the matched session is opened directly. Startup later changes the process/project scope to the resumed session's cwd and reloads cwd-scoped settings and plugin caches. It is not implicitly forked.
 
 Path-valued resume opens directly rather than using the missing-directory move
@@ -471,11 +478,13 @@ session daemon relaunches omp panes with it after a crash: omp reports
 `omp_restore=1` (OSC 1337 user variable) beside its session file to say it
 understands the flag. `/restart` relaunches with it too.
 
-A subagent whose turn the process teardown cut off counts as left mid-turn, even
-though the teardown was clean: its owner's shutdown aborts the run with
-`INTERRUPTED_TURN_ERROR` and records its `session_exit` as a process exit
-(`postmortem.Reason.EXIT`), both for a first run the task executor drives and for
-a revived agent's turn the lifecycle teardown disposes.
+A turn the process teardown cut off counts as left mid-turn, even though the
+teardown was clean: a process-exit dispose (`postmortem.Reason.EXIT`, also used by
+`/restart`) aborts the session's own turn with `INTERRUPTED_TURN_ERROR` and records
+its `session_exit` as a process exit. The task executor treats that abort of a
+foreground `task` call like the job manager's shutdown of a background one: it
+aborts the subagent's run the same way and disposes it with a process exit, as the
+lifecycle teardown does for a revived agent's turn.
 
 1. **Subagents first.** Every persisted subagent transcript under the session
    (`<session>/<AgentId>.jsonl`, nested ones included) that its process left
@@ -491,7 +500,11 @@ a revived agent's turn the lifecycle teardown disposes.
    unfinished tool calls get "outcome unknown" results and an interrupted-turn
    abort ends it. That turn is then retried as `/retry` does: a batch whose every
    call was cut off runs again; otherwise the model answers from where the
-   transcript stops.
+   transcript stops. A batch holding a `task` call whose subagents went on in step 1
+   (matched through the `parentToolCallId` in their `session_init`) never runs
+   again, which would spawn them twice: a hidden `restored-subagents` notice names
+   them, and the model answers from the cut-off results. Restored subagents get the
+   same rule for their own children.
 
 Nothing is continued when the last turn finished, failed, or the user interrupted
 it, or when a normal exit was recorded after it (the user quit with it
@@ -520,17 +533,22 @@ This is startup-only behavior; there is no interactive `/continue` slash command
 
 ## Restart
 
-Interactive `/restart` performs normal teardown, flushes postmortem cleanup and
-stdout, then relaunches the CLI. `restartArgv()` preserves launch configuration
-flags but strips original prompts/`@file` positionals and one-shot session
-selectors (`--session`, `--resume`, `--restore`, `--continue`, `--fork`, and
-foreign imports). It adds `--restore <session-file>` only when the session
-actually exists on disk, so the subagents the teardown cut off mid-turn go on in
-the new process (see [CLI `--restore`](#cli---restore)); an in-memory or
-never-materialized session restarts fresh.
+Interactive `/restart` tears down as a process exit (`postmortem.Reason.EXIT`): the
+session's turn and every running subagent, foreground or background, are cut off
+rather than stopped. It then flushes postmortem cleanup and stdout and relaunches
+the CLI. `restartArgv()` preserves launch configuration flags but strips original
+prompts/`@file` positionals and one-shot session selectors (`--session`,
+`--resume`, `--restore`, `--continue`, `--fork`, and foreign imports). The relaunch
+puts `--restore <session-file>` right after the command, only when the session
+actually exists on disk, so the
+new process goes on with what the teardown cut off exactly as it would after a
+crash (see [CLI `--restore`](#cli---restore)); an in-memory or never-materialized
+session restarts fresh.
 
-POSIX uses process-image replacement when available. Windows or a failed exec
-falls back to spawning the replacement with inherited terminal streams.
+POSIX uses process-image replacement when available. On Windows, a launcher
+keeps the terminal attached and starts each replacement after the old
+interactive process exits. It returns the final process's exit status. A failed
+POSIX exec falls back to spawning with inherited terminal streams.
 
 ## How session switching actually mutates runtime state
 
@@ -606,7 +624,6 @@ When session manager is created with `SessionManager.inMemory()` (`--no-session`
 ## Known implementation caveats (as of current code)
 
 - `/share` custom-share failures do not degrade to the default encrypted share flow; they terminate the TUI command with an error.
-- `/export` argument tokenization does not preserve quoted paths with spaces.
 - `/delete` treats deletion as best-effort: it attempts to delete the current
   session JSONL and artifact directory, logs any deletion failure, and still
   creates and switches to a new session. A failed or partial deletion can leave

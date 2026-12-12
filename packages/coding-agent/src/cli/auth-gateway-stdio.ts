@@ -110,6 +110,8 @@ export async function runAuthGatewayStdio(): Promise<void> {
 		listModels: () => GATEWAY_MODEL_KINDS.flatMap(kind => registry.getAvailable(kind)),
 	});
 	const route = async (req: Request): Promise<Response> => {
+		// Spotlight's `model` names a Stencil Cloud model, not an omp model selector.
+		if (new URL(req.url).pathname === "/v1/spotlight") return router.route(req, STDIO_PEER);
 		// Unparseable bodies pass through for the route to reject in its own wire format.
 		const body: unknown = req.body
 			? await req

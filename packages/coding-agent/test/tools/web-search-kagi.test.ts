@@ -1,9 +1,10 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it, setSystemTime, vi } from "bun:test";
+import { afterAll, afterEach, describe, expect, it, setSystemTime, vi } from "bun:test";
 import type { AuthStorage, FetchImpl } from "@oh-my-pi/pi-ai";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { type KagiSearchRequest, searchWithKagi } from "@oh-my-pi/pi-coding-agent/web/kagi";
 import { KagiProvider, searchKagi } from "@oh-my-pi/pi-coding-agent/web/search/providers/kagi";
 import { SearchProviderError } from "@oh-my-pi/pi-coding-agent/web/search/types";
+import { mockFetch } from "../helpers/fetch-mock";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
 const providerAuthStorage = createInMemoryAuthStorage();
@@ -16,345 +17,140 @@ afterAll(() => {
 	providerAuthStorage.close();
 });
 
-const fakeAuthStorage = {
+let token: string | undefined = "test-kagi-key";
+const auth = {
 	keys: {
-		get: async () => process.env.KAGI_API_KEY ?? undefined,
-		resolver: () => async () => process.env.KAGI_API_KEY ?? undefined,
-		source: () => (process.env.KAGI_API_KEY ? { kind: "env", concrete: true } : undefined),
+		get: async () => token,
+		resolver: () => async () => token,
+		source: () => (token ? { kind: "env", concrete: true } : undefined),
 	},
 } as unknown as AuthStorage;
 
-describe("Kagi web search error handling", () => {
-	beforeEach(() => {
-		process.env.KAGI_API_KEY = "test-kagi-key";
-	});
+afterEach(() => {
+	token = "test-kagi-key";
+	vi.restoreAllMocks();
+	setSystemTime();
+});
 
-	afterEach(() => {
-		vi.restoreAllMocks();
-		delete process.env.KAGI_API_KEY;
-	});
+const json = (body: unknown, status = 200) => mockFetch(() => Response.json(body, { status }));
+const read = (data: unknown, meta?: { trace: string }) => searchWithKagi("test", { fetch: json({ data, meta }) }, auth);
 
+describe("Kagi errors", () => {
 	it("maps auth failures to a compact provider-tagged error", async () => {
-		const fetchMock: FetchImpl = async () =>
-			new Response(JSON.stringify({ error: [{ code: 401, message: "Invalid API key or access denied." }] }), {
-				status: 401,
-				headers: { "Content-Type": "application/json" },
-			});
-
-		try {
-			await searchKagi({ query: "kagi test", authStorage: fakeAuthStorage, fetch: fetchMock });
-			expect.unreachable("expected searchKagi to throw");
-		} catch (error) {
-			expect(error).toBeInstanceOf(SearchProviderError);
-			expect(error).toMatchObject({ provider: "kagi", status: 401 });
-			expect((error as Error).message).toBe("kagi: 401 unauthorized");
-		}
+		const fetch = json({ error: [{ code: 401, message: "Invalid API key or access denied." }] }, 401);
+		const failure: unknown = await searchKagi({ query: "test", authStorage: auth, fetch }).catch(error => error);
+		expect(failure).toBeInstanceOf(SearchProviderError);
+		expect(failure).toMatchObject({ provider: "kagi", status: 401, message: "kagi: 401 unauthorized" });
 	});
 
-	it("falls back to plain text for non-JSON error bodies", async () => {
-		const fetchMock: FetchImpl = async () => new Response("service unavailable", { status: 503 });
-
-		await expect(searchWithKagi("plain text error", { fetch: fetchMock }, fakeAuthStorage)).rejects.toThrow(
-			"Kagi API error (503): service unavailable",
-		);
+	it.each([
+		[503, "service unavailable", "Kagi API error (503): service unavailable"],
+		[502, "", "Kagi API error (502)"],
+		[200, "<html>not json</html>", "Kagi API returned an invalid response: invalid JSON"],
+		[200, '["unexpected"]', "Kagi API returned an invalid response: expected an object envelope"],
+		[200, '{"errors":[{"code":429,"message":"quota exceeded"}]}', "Kagi API error (429): quota exceeded"],
+	])("maps HTTP %s envelope %p to a specific error", async (status, body, expected) => {
+		const fetch = mockFetch(() => new Response(body, { status }));
+		await expect(searchWithKagi("test", { fetch }, auth)).rejects.toThrow(expected);
 	});
 
-	it("maps HTTP 5xx errors with empty body", async () => {
-		const fetchMock: FetchImpl = async () => new Response("", { status: 502 });
-
-		await expect(searchWithKagi("empty error", { fetch: fetchMock }, fakeAuthStorage)).rejects.toThrow(
-			"Kagi API error (502)",
-		);
-	});
-
-	it("reports malformed success responses as Kagi API errors", async () => {
-		const invalidJsonFetch: FetchImpl = async () => new Response("<html>not json</html>", { status: 200 });
-		const invalidEnvelopeFetch: FetchImpl = async () =>
-			new Response(JSON.stringify(["unexpected"]), {
-				status: 200,
-				headers: { "Content-Type": "application/json" },
-			});
-
-		await expect(searchWithKagi("invalid json", { fetch: invalidJsonFetch }, fakeAuthStorage)).rejects.toThrow(
-			"Kagi API returned an invalid response: invalid JSON",
-		);
-		await expect(
-			searchWithKagi("invalid envelope", { fetch: invalidEnvelopeFetch }, fakeAuthStorage),
-		).rejects.toThrow("Kagi API returned an invalid response: expected an object envelope");
-	});
-
-	it("recognizes errors plural in a successful HTTP envelope", async () => {
-		const fetchMock: FetchImpl = async () =>
-			new Response(JSON.stringify({ errors: [{ code: 429, message: "quota exceeded" }] }), {
-				status: 200,
-				headers: { "Content-Type": "application/json" },
-			});
-
-		await expect(searchWithKagi("envelope error", { fetch: fetchMock }, fakeAuthStorage)).rejects.toThrow(
-			"Kagi API error (429): quota exceeded",
-		);
-	});
 	it("applies the configured timeout at the provider fetch boundary", async () => {
-		const timeoutSignal = new AbortController().signal;
-		const timeoutSpy = vi.spyOn(AbortSignal, "timeout").mockReturnValue(timeoutSignal);
-		let fetchSignal: AbortSignal | null | undefined;
-		const fetchMock: FetchImpl = async (_input, init) => {
-			fetchSignal = init?.signal;
-			return new Response(JSON.stringify({ meta: { trace: "req-timeout" }, data: {} }), {
-				status: 200,
-				headers: { "Content-Type": "application/json" },
-			});
-		};
-
+		const deadline = new AbortController().signal;
+		const timer = vi.spyOn(AbortSignal, "timeout").mockReturnValue(deadline);
+		const fetch = mockFetch((_, init) => {
+			expect(init?.signal).toBe(deadline);
+			return Response.json({ data: {} });
+		});
 		await new KagiProvider().search({
-			query: "slow kagi search",
+			query: "test",
 			systemPrompt: "",
 			authStorage: providerAuthStorage,
 			model: kagiModel,
 			modelRegistry,
 			timeoutMs: 180_000,
-			fetch: fetchMock,
+			fetch,
 		});
-
-		expect(timeoutSpy).toHaveBeenCalledWith(180_000);
-		expect(fetchSignal).toBe(timeoutSignal);
+		expect(timer).toHaveBeenCalledWith(180_000);
 	});
 });
 
-describe("Kagi search result parsing", () => {
-	beforeEach(() => {
-		process.env.KAGI_API_KEY = "test-kagi-key";
-		setSystemTime(new Date("2026-05-25T00:00:00Z"));
-	});
-
-	afterEach(() => {
-		vi.restoreAllMocks();
-		delete process.env.KAGI_API_KEY;
-		setSystemTime();
-	});
-
-	it("parses categorized response with search + video + news + related_search", async () => {
-		const fetchMock: FetchImpl = async () =>
-			new Response(
-				JSON.stringify({
-					meta: { trace: "req-success" },
-					data: {
-						search: [
-							{
-								url: "https://example.com/article",
-								title: "Example Article",
-								snippet: "Example snippet text",
-								time: "2025-06-01T00:00:00Z",
-							},
-						],
-						video: [
-							{
-								url: "https://example.com/video",
-								title: "Example Video",
-								snippet: "Video description",
-								time: "2025-06-02T00:00:00Z",
-							},
-						],
-						news: [
-							{
-								url: "https://example.com/news",
-								title: "Breaking News",
-								snippet: "News snippet",
-								time: "2025-06-03T00:00:00Z",
-							},
-						],
-						related_search: [
-							{
-								title: "Related One",
-								url: "https://example.com/rs1",
-								props: { question: "related query one" },
-							},
-							{
-								title: "Related Two",
-								url: "https://example.com/rs2",
-								props: { question: "related query two" },
-							},
-						],
-					},
-				}),
-				{ status: 200, headers: { "Content-Type": "application/json" } },
-			);
-
-		const result = await searchWithKagi("success case", { fetch: fetchMock }, fakeAuthStorage);
-
-		expect(result.requestId).toBe("req-success");
-		expect(result.sources).toHaveLength(3);
-		expect(result.sources[0]).toMatchObject({
-			title: "Example Article",
-			url: "https://example.com/article",
-			snippet: "Example snippet text",
-			publishedDate: "2025-06-01T00:00:00Z",
-		});
-		expect(result.sources[1]).toMatchObject({ title: "[Video] Example Video", url: "https://example.com/video" });
-		expect(result.sources[2]).toMatchObject({ title: "[News] Breaking News", url: "https://example.com/news" });
-		expect(result.relatedQuestions).toEqual(["related query one", "related query two"]);
-		expect(result.answer).toBeUndefined();
-	});
-
-	it("accepts documented result aliases and skips malformed items", async () => {
-		const fetchMock: FetchImpl = async () =>
-			new Response(
-				JSON.stringify({
-					data: {
-						search: [
-							null,
-							{ title: "Missing URL" },
-							{
-								href: "https://example.com/alias",
-								name: "Alias Result",
-								description: "Alias description",
-							},
-						],
-						related_search: { invalid: true },
-					},
-				}),
-				{ status: 200, headers: { "Content-Type": "application/json" } },
-			);
-
-		const result = await searchWithKagi("aliases", { fetch: fetchMock }, fakeAuthStorage);
-
-		expect(result.sources).toEqual([
+describe("Kagi result parsing", () => {
+	it("categorizes results and extracts related questions and the direct answer", async () => {
+		const item = (title: string) => ({ title, url: `https://example.com/${title}` });
+		const date = "2025-06-01T00:00:00Z";
+		const result = await read(
 			{
-				title: "Alias Result",
-				url: "https://example.com/alias",
-				snippet: "Alias description",
-				publishedDate: undefined,
+				search: [{ ...item("Article"), snippet: "Example snippet", time: date }],
+				video: [item("Video")],
+				news: [item("News")],
+				related_search: [{ ...item("Related"), props: { question: "related query" } }],
+				direct_answer: [{ ...item("Answer"), snippet: "Direct answer text." }],
 			},
-		]);
-		expect(result.relatedQuestions).toEqual([]);
+			{ trace: "req-success" },
+		);
+		expect(result).toMatchObject({
+			requestId: "req-success",
+			answer: "Direct answer text.",
+			relatedQuestions: ["related query"],
+			sources: [
+				{ ...item("Article"), snippet: "Example snippet", publishedDate: date },
+				{ ...item("Video"), title: "[Video] Video" },
+				{ ...item("News"), title: "[News] News" },
+			],
+		});
 	});
 
-	it("parses direct_answer into the answer field", async () => {
-		const fetchMock: FetchImpl = async () =>
-			new Response(
-				JSON.stringify({
-					meta: { trace: "req-answer" },
-					data: {
-						search: [{ url: "https://example.com", title: "Result", snippet: "Snippet" }],
-						direct_answer: [
-							{
-								url: "https://example.com/answer",
-								title: "Direct Answer",
-								snippet: "This is a direct answer.",
-							},
-						],
-					},
-				}),
-				{ status: 200, headers: { "Content-Type": "application/json" } },
-			);
-
-		const result = await searchWithKagi("question", { fetch: fetchMock }, fakeAuthStorage);
-
-		expect(result.answer).toBe("This is a direct answer.");
+	it("accepts alias fields, drops malformed entries and leaves an absent answer undefined", async () => {
+		const url = "https://example.com/alias";
+		const result = await read({
+			search: [null, { title: "Missing URL" }, { href: url, name: "Alias", description: "Alias description" }],
+			related_search: { invalid: true },
+		});
+		expect(result.sources).toEqual([{ title: "Alias", url, snippet: "Alias description", publishedDate: undefined }]);
+		expect(result.relatedQuestions).toEqual([]);
+		expect(result.answer).toBeUndefined();
 	});
 
 	it("returns empty results for an empty data object", async () => {
-		const fetchMock: FetchImpl = async () =>
-			new Response(JSON.stringify({ meta: { trace: "req-empty" }, data: {} }), {
-				status: 200,
-				headers: { "Content-Type": "application/json" },
-			});
-
-		const result = await searchWithKagi("no results", { fetch: fetchMock }, fakeAuthStorage);
-
-		expect(result.sources).toHaveLength(0);
-		expect(result.relatedQuestions).toHaveLength(0);
-		expect(result.answer).toBeUndefined();
-	});
-
-	it.each([
-		["day", "2026-05-24"],
-		["week", "2026-05-18"],
-		["month", "2026-04-25"],
-		["year", "2025-05-25"],
-	] as const)("maps recency %s to filters.after %s", async (recency, expected) => {
-		let requestBody: KagiSearchRequest | undefined;
-
-		const fetchMock: FetchImpl = async (input, init) => {
-			const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-			if (urlStr === "https://kagi.com/api/v1/search") {
-				requestBody = JSON.parse(init?.body as string) as KagiSearchRequest;
-				return new Response(JSON.stringify({ meta: { trace: "req-recency" }, data: { search: [] } }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				});
-			}
-			return new Response("not mocked", { status: 500 });
-		};
-
-		await searchWithKagi("recency test", { recency, fetch: fetchMock }, fakeAuthStorage);
-
-		expect(requestBody?.filters?.after).toBe(expected);
-	});
-
-	it("canonicalizes Google-style directives into the upstream query", async () => {
-		let requestBody: KagiSearchRequest | undefined;
-
-		const fetchMock: FetchImpl = async (input, init) => {
-			const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-			if (urlStr === "https://kagi.com/api/v1/search") {
-				requestBody = JSON.parse(init?.body as string) as KagiSearchRequest;
-				return new Response(JSON.stringify({ meta: { trace: "req-directives" }, data: { search: [] } }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				});
-			}
-			return new Response("not mocked", { status: 500 });
-		};
-
-		await searchKagi({
-			query: "x domain:kagi.com until:2025",
-			authStorage: fakeAuthStorage,
-			fetch: fetchMock,
-		});
-		expect(requestBody?.query).toBe("x site:kagi.com before:2025-01-01");
-
-		await searchKagi({ query: "plain kagi query", authStorage: fakeAuthStorage, fetch: fetchMock });
-		expect(requestBody?.query).toBe("plain kagi query");
-	});
-
-	it("uses a Bearer authorization header", async () => {
-		let capturedAuth: string | null = null;
-		const fetchMock: FetchImpl = async (input, init) => {
-			const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-			if (urlStr === "https://kagi.com/api/v1/search") {
-				capturedAuth =
-					init?.headers instanceof Headers
-						? init.headers.get("Authorization")
-						: typeof init?.headers === "object" && init?.headers !== null
-							? (init.headers as Record<string, string>).Authorization
-							: null;
-				return new Response(JSON.stringify({ meta: { trace: "req-auth" }, data: { search: [] } }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				});
-			}
-			return new Response("not mocked", { status: 500 });
-		};
-
-		await searchWithKagi("auth test", { fetch: fetchMock }, fakeAuthStorage);
-
-		expect(capturedAuth ?? "null").toBe("Bearer test-kagi-key");
+		expect(await read({})).toMatchObject({ sources: [], relatedQuestions: [] });
 	});
 });
 
-describe("KagiProvider.isAvailable", () => {
-	afterEach(() => {
-		delete process.env.KAGI_API_KEY;
+function captureRequest(assert: (body: KagiSearchRequest, headers: Headers) => void) {
+	const request = vi.fn<FetchImpl>(async (input, init) => {
+		const url = input instanceof Request ? input.url : String(input);
+		expect(url).toBe("https://kagi.com/api/v1/search");
+		assert(JSON.parse(String(init?.body)) as KagiSearchRequest, new Headers(init?.headers));
+		return Response.json({ data: {} });
 	});
+	return request;
+}
 
-	it("returns true when a credential is present", () => {
-		process.env.KAGI_API_KEY = "test-key";
-		expect(new KagiProvider().isAvailable(fakeAuthStorage)).toBe(true);
+it.each([
+	["day", "2026-05-24"],
+	["week", "2026-05-18"],
+	["month", "2026-04-25"],
+	["year", "2025-05-25"],
+] as const)("maps recency %s to filters.after %s and authenticates with Bearer", async (recency, expected) => {
+	setSystemTime(new Date("2026-05-25T00:00:00Z"));
+	const fetch = captureRequest((body, headers) => {
+		expect(body.filters?.after).toBe(expected);
+		expect(headers.get("authorization")).toBe("Bearer test-kagi-key");
 	});
+	await searchWithKagi("test", { recency, fetch }, auth);
+	expect(fetch).toHaveBeenCalledTimes(1);
+});
 
-	it("returns false when no credential is present", () => {
-		delete process.env.KAGI_API_KEY;
-		expect(new KagiProvider().isAvailable(fakeAuthStorage)).toBe(false);
-	});
+it.each([
+	["x domain:kagi.com until:2025", "x site:kagi.com before:2025-01-01"],
+	["plain kagi query", "plain kagi query"],
+])("sends canonical upstream query %p", async (query, expected) => {
+	const fetch = captureRequest(body => expect(body.query).toBe(expected));
+	await searchKagi({ query, authStorage: auth, fetch });
+	expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+it.each([true, false])("availability reflects credential presence (%p)", available => {
+	token = available ? "test-kagi-key" : undefined;
+	expect(new KagiProvider().isAvailable(auth)).toBe(available);
 });

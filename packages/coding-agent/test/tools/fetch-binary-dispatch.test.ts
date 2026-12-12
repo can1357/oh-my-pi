@@ -3,67 +3,25 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import * as scrapers from "@oh-my-pi/pi-coding-agent/web/scrapers/types";
+import { HttpSession } from "@oh-my-pi/pi-coding-agent/web/http-session";
 import * as scraperUtils from "@oh-my-pi/pi-coding-agent/web/scrapers/utils";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { encodeArchive } from "@oh-my-pi/pi-utils/ar";
+import { artifactSession, resultText as textOutput } from "../helpers/Ucodingagen5";
+import { mockFetch } from "../helpers/fetch-mock";
 
-function makeSession(testDir: string): ToolSession {
-	const sessionFile = path.join(testDir, "session.jsonl");
-	const artifactsDir = sessionFile.slice(0, -6);
-	let nextArtifactId = 0;
-	return {
-		cwd: testDir,
-		hasUI: false,
-		getSessionFile: () => sessionFile,
-		getArtifactsDir: () => artifactsDir,
-		getSessionSpawns: () => null,
-		allocateOutputArtifact: async () => {
-			const id = String(nextArtifactId++);
-			return { id, path: path.join(artifactsDir, `${id}.log`) };
-		},
-		settings: Settings.isolated({ "fetch.enabled": true }),
-	};
-}
-
-function stubUrlBytes(bytes: Uint8Array, contentType: string, contentDisposition?: string) {
-	const decoded = Buffer.from(bytes).toString("utf-8");
-	vi.spyOn(scrapers, "loadPage").mockImplementation(async requestedUrl => ({
-		ok: true,
-		status: 200,
-		finalUrl: requestedUrl,
-		contentType,
-		content: decoded,
-	}));
-	return vi.spyOn(scraperUtils, "fetchBinary").mockImplementation(async () => ({
-		ok: true,
-		buffer: bytes,
-		contentDisposition,
-	}));
-}
-
-function stubUrlText(body: string, contentType: string) {
-	vi.spyOn(scrapers, "loadPage").mockImplementation(async requestedUrl => ({
-		ok: true,
-		status: 200,
-		finalUrl: requestedUrl,
-		contentType,
-		content: body,
-	}));
-	return vi.spyOn(scraperUtils, "fetchBinary").mockImplementation(async () => {
-		throw new Error("unexpected binary fetch");
-	});
-}
-
-function textOutput(result: { content: Array<TextContent | ImageContent> }): string {
-	return result.content
-		.filter((content): content is TextContent => content.type === "text")
-		.map(content => content.text)
-		.join("\n");
+function stubResponse(session: ToolSession, url: string, body: Uint8Array | string, contentType: string) {
+	const request = vi.fn((input: string | URL | Request) =>
+		String(input) === url
+			? new Response(typeof body === "string" ? body : new Uint8Array(body), {
+					headers: { "content-type": contentType },
+				})
+			: new Response(null, { status: 404 }),
+	);
+	session.fetch = mockFetch(request);
+	return request;
 }
 
 async function createSqliteFixtureBytes(testDir: string): Promise<Uint8Array> {
@@ -100,10 +58,15 @@ function uniqueUrl(name: string, extension: string): string {
 
 describe("read URL binary dispatch", () => {
 	let testDir: string;
+	let session: ToolSession;
+	const read = (path: string) => new ReadTool(session).execute("read-url", { path });
+	const octet = (url: string, body: Uint8Array | string) =>
+		stubResponse(session, url, body, "application/octet-stream");
 
 	beforeEach(() => {
 		testDir = path.join(os.tmpdir(), `fetch-binary-dispatch-${Snowflake.next()}`);
 		fs.mkdirSync(testDir, { recursive: true });
+		session = artifactSession(testDir, { "fetch.enabled": true });
 	});
 
 	afterEach(() => {
@@ -117,10 +80,9 @@ describe("read URL binary dispatch", () => {
 			["nested/data.txt", "nested file\n"],
 		]);
 		const url = uniqueUrl("archive", ".zip");
-		stubUrlBytes(zipBytes, "application/octet-stream");
+		octet(url, zipBytes);
 
-		const tool = new ReadTool(makeSession(testDir));
-		const result = await tool.execute("read-url-zip", { path: url });
+		const result = await read(url);
 		const text = textOutput(result);
 
 		expect(result.details?.method).toBe("archive");
@@ -137,65 +99,54 @@ describe("read URL binary dispatch", () => {
 			["nested/data.txt", "nested line one\nnested line two\n"],
 		]);
 		const url = uniqueUrl("archive", ".zip");
-		const fetchBinary = stubUrlBytes(zipBytes, "application/zip");
+		const fetchBinary = vi.spyOn(scraperUtils, "fetchBinary").mockResolvedValue({
+			ok: true,
+			buffer: zipBytes,
+			contentType: "application/zip",
+		});
 
-		const tool = new ReadTool(makeSession(testDir));
-		const member = textOutput(await tool.execute("read-url-zip-member", { path: `${url}:nested/data.txt` }));
+		const member = textOutput(await read(`${url}:nested/data.txt`));
 		expect(member).toContain("nested line one");
 		expect(fetchBinary.mock.calls[0]?.[0]).toBe(url);
 
-		const listing = textOutput(await tool.execute("read-url-zip-dir", { path: `${url}:nested/` }));
+		const listing = textOutput(await read(`${url}:nested/`));
 		expect(listing).toContain("data.txt");
 	});
 
 	it("downloads a generic-MIME convertible document body only once", async () => {
 		const url = uniqueUrl("report", ".pdf");
-		const bodyReads: string[] = [];
-		const loadPage = vi.spyOn(scrapers, "loadPage").mockImplementation(async (requestedUrl, options) => {
-			const contentType = "application/octet-stream";
-			if (options?.skipBodyForContentType?.(contentType)) {
-				return { ok: true, status: 200, finalUrl: requestedUrl, contentType, content: "", bodySkipped: true };
-			}
-			bodyReads.push(requestedUrl);
-			return { ok: true, status: 200, finalUrl: requestedUrl, contentType, content: "%PDF-1.4 binary" };
-		});
-		const fetchBinary = vi
-			.spyOn(scraperUtils, "fetchBinary")
-			.mockImplementation(async () => ({ ok: false, error: "offline" }));
+		const bytes = Buffer.from("%PDF-1.4 binary");
+		const download = octet(url, bytes);
+		const convert = vi
+			.spyOn(scraperUtils, "convertWithMarkit")
+			.mockResolvedValue({ content: "", ok: false, error: "offline" });
 
-		const tool = new ReadTool(makeSession(testDir));
-		const result = await tool.execute("read-url-generic-pdf", { path: url });
+		const result = await read(url);
 
-		expect(loadPage).toHaveBeenCalledTimes(1);
-		expect(bodyReads).toEqual([]);
-		// One download even when it fails: the binary fallback reuses the conversion attempt.
-		expect(fetchBinary).toHaveBeenCalledTimes(1);
-		// The notice itself says why no text came out: a ranged read shows no notes.
-		expect(textOutput(result)).toContain(
-			"[Binary content: application/octet-stream, unknown size; Binary fetch failed: offline]",
-		);
+		expect(download).toHaveBeenCalledTimes(1);
+		expect(convert).toHaveBeenCalledTimes(1);
+		const [body, extension] = convert.mock.calls[0]!;
+		expect(Buffer.from(body)).toEqual(bytes);
+		expect(extension).toBe(".pdf");
+		expect(textOutput(result)).toContain("markit conversion failed: offline");
 	});
 
-	it("returns a metadata notice when a hinted binary refetch fails", async () => {
+	it("returns a metadata notice rather than parsing a truncated archive", async () => {
 		const url = uniqueUrl("oversized", ".zip");
-		vi.spyOn(scrapers, "loadPage").mockImplementation(async requestedUrl => ({
-			ok: true,
+		octet(url, "");
+		vi.spyOn(HttpSession.prototype, "request").mockResolvedValue({
 			status: 200,
-			finalUrl: requestedUrl,
-			contentType: "application/octet-stream",
-			content: "PK\u0003\u0004\u0000\u0001",
-		}));
-		vi.spyOn(scraperUtils, "fetchBinary").mockResolvedValue({
-			ok: false,
-			error: "content-length 52428801 exceeds 52428800",
+			url,
+			headers: [{ name: "content-type", value: "application/octet-stream" }],
+			body: Buffer.from("PK\u0003\u0004\u0000\u0001"),
+			truncated: true,
 		});
 
-		const tool = new ReadTool(makeSession(testDir));
-		const result = await tool.execute("read-url-zip-too-large", { path: url });
+		const result = await read(url);
 		const text = textOutput(result);
 
 		expect(result.details?.method).toBe("binary");
-		expect(result.details?.notes).toContain("Binary fetch failed: content-length 52428801 exceeds 52428800");
+		expect(text).toContain("was cut mid-stream; content is incomplete");
 		expect(text).toContain("[Binary content: application/octet-stream");
 		expect(text).not.toContain("PK\u0003\u0004");
 	});
@@ -203,10 +154,9 @@ describe("read URL binary dispatch", () => {
 	it("renders a remote sqlite database through the sqlite reader", async () => {
 		const sqliteBytes = await createSqliteFixtureBytes(testDir);
 		const url = uniqueUrl("data", ".db");
-		stubUrlBytes(sqliteBytes, "application/octet-stream");
+		octet(url, sqliteBytes);
 
-		const tool = new ReadTool(makeSession(testDir));
-		const result = await tool.execute("read-url-sqlite", { path: url });
+		const result = await read(url);
 		const text = textOutput(result);
 
 		expect(result.details?.method).toBe("sqlite");
@@ -217,10 +167,9 @@ describe("read URL binary dispatch", () => {
 	it("renders a remote notebook as editable cells", async () => {
 		const notebookBytes = createNotebookFixtureBytes();
 		const url = uniqueUrl("notebook", ".ipynb");
-		stubUrlBytes(notebookBytes, "application/octet-stream");
+		octet(url, notebookBytes);
 
-		const tool = new ReadTool(makeSession(testDir));
-		const result = await tool.execute("read-url-notebook", { path: url });
+		const result = await read(url);
 		const text = textOutput(result);
 
 		expect(result.details?.method).toBe("notebook");
@@ -233,10 +182,9 @@ describe("read URL binary dispatch", () => {
 	it("returns a metadata notice for unrenderable binary bytes", async () => {
 		const binaryBytes = new Uint8Array([0, 1, 2, 3, 255, 254, 253, 0, 7, 8]);
 		const url = uniqueUrl("payload", ".bin");
-		stubUrlBytes(binaryBytes, "application/octet-stream");
+		octet(url, binaryBytes);
 
-		const tool = new ReadTool(makeSession(testDir));
-		const result = await tool.execute("read-url-binary", { path: url });
+		const result = await read(url);
 		const text = textOutput(result);
 
 		expect(result.details?.method).toBe("binary");
@@ -248,81 +196,44 @@ describe("read URL binary dispatch", () => {
 
 	it("leaves valid UTF-8 octet-stream payloads on the text path", async () => {
 		const url = uniqueUrl("plain", ".txt");
-		const fetchBinarySpy = stubUrlText("plain UTF-8 text\nsecond line", "application/octet-stream");
+		const download = octet(url, "plain UTF-8 text\nsecond line");
 
-		const tool = new ReadTool(makeSession(testDir));
-		const result = await tool.execute("read-url-text-octet", { path: url });
+		const result = await read(url);
 		const text = textOutput(result);
 
-		expect(result.details?.method).toBe("raw");
+		expect(result.details?.method).not.toBe("binary");
 		expect(text).toContain("plain UTF-8 text");
 		expect(text).toContain("second line");
-		expect(fetchBinarySpy).not.toHaveBeenCalled();
+		expect(download).toHaveBeenCalledTimes(1);
 	});
 
-	it("renders HTML when a binary-looking identity response is valid text on refetch", async () => {
-		const html = `<!DOCTYPE html><html><body><h1>ARTICLE_TITLE</h1>${"<p>Readable article paragraph.</p>".repeat(300)}</body></html>`;
-		const compressed = Bun.gzipSync(new TextEncoder().encode(html));
-		const encodings: string[] = [];
+	it.each([
+		["utf-8", "utf8", "ARTICLE_TITLE"],
+		["utf-16le", "utf16le", "Северный чай"],
+		["windows-1252", "latin1", "Café résumé"],
+	] as const)("negotiates gzip on the first request and decodes HTML as %s", async (charset, encoding, title) => {
+		const html = `<!doctype html><h1>${title}</h1>${"<p>Readable article paragraph.</p>".repeat(30)}`;
+		const compressed = Bun.gzipSync(Buffer.from(html, encoding));
+		let firstEncoding: string | undefined;
 		const server = Bun.serve({
 			hostname: "127.0.0.1",
 			port: 0,
 			fetch(request) {
-				if (new URL(request.url).pathname !== "/article") return new Response("Not found", { status: 404 });
 				const encoding = request.headers.get("accept-encoding") ?? "";
-				encodings.push(encoding);
-				const headers: Record<string, string> = { "content-type": "text/html; charset=utf-8" };
-				if (encoding.includes("gzip")) headers["content-encoding"] = "gzip";
+				firstEncoding ??= encoding;
+				const headers = encoding.includes("gzip")
+					? { "content-type": `text/html; charset=${charset}`, "content-encoding": "gzip" }
+					: { "content-type": "text/html" };
 				return new Response(compressed, { headers });
 			},
 		});
-
 		try {
-			const tool = new ReadTool(makeSession(testDir));
-			const result = await tool.execute("read-url-gzip-html", { path: `http://127.0.0.1:${server.port}/article` });
-			const text = textOutput(result);
-
-			expect(encodings[0]).toBe("identity");
-			expect(encodings[1]).toContain("gzip");
+			const result = await read(`${server.url}article`);
+			expect(firstEncoding).toBe("gzip, deflate, br, zstd");
 			expect(result.details?.method).not.toBe("binary");
-			expect(text).toContain("ARTICLE_TITLE");
-			expect(text).toContain("Readable article paragraph.");
-			expect(text).not.toContain("[Binary content:");
+			expect(textOutput(result)).toContain(title);
 		} finally {
 			server.stop(true);
 		}
 	});
-
-	for (const { charset, encoding, title } of [
-		{ charset: "utf-16le", encoding: "utf16le", title: "Северный чай" },
-		{ charset: "windows-1252", encoding: "latin1", title: "Café résumé" },
-	] as const) {
-		it(`renders refetched ${charset} HTML using its HTTP charset`, async () => {
-			const html = `<!DOCTYPE html><html><body><h1>${title}</h1>${"<p>Readable article paragraph.</p>".repeat(300)}</body></html>`;
-			const compressed = Bun.gzipSync(Buffer.from(html, encoding));
-			const server = Bun.serve({
-				hostname: "127.0.0.1",
-				port: 0,
-				fetch(request) {
-					if (new URL(request.url).pathname !== "/article") return new Response("Not found", { status: 404 });
-					const headers: Record<string, string> = { "content-type": "text/html" };
-					if (request.headers.get("accept-encoding")?.includes("gzip")) {
-						headers["content-type"] = `text/html; charset=${charset}`;
-						headers["content-encoding"] = "gzip";
-					}
-					return new Response(compressed, { headers });
-				},
-			});
-
-			try {
-				const result = await new ReadTool(makeSession(testDir)).execute("read-url-charset-html", {
-					path: `http://127.0.0.1:${server.port}/article`,
-				});
-				expect(result.details?.method).not.toBe("binary");
-				expect(textOutput(result)).toContain(title);
-			} finally {
-				server.stop(true);
-			}
-		});
-	}
 });

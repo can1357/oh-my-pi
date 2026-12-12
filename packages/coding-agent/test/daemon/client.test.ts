@@ -1,21 +1,37 @@
-// Integration tests: every case drives a real daemon process in a private runtime
-// dir (see test/fixtures/daemon-harness.ts); state is observed by polling with a deadline.
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+// Integration tests on isolated daemon endpoints (see test/fixtures/daemon-harness.ts).
+import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout, vi } from "bun:test";
 import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
-import { procmgr } from "@oh-my-pi/pi-utils";
+import { IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
+import { procmgr, withTimeout } from "@oh-my-pi/pi-utils";
+import { getSessionsDir } from "@oh-my-pi/pi-utils/dirs";
+import { SESSION_LEASES_CAPABILITY } from "../../src/session/move-control";
+import { sessionDirForCwd } from "../../src/session/session-paths";
+import { daemonBuildId } from "../../src/daemon/build";
 import { closeDaemonClient, daemonClient, probeDaemon } from "../../src/daemon/client";
-import { daemonTokenPath } from "../../src/daemon/paths";
 import {
-	type DaemonClient,
+	daemonDbPath,
+	daemonEndpoint,
+	daemonLaunchClaimPath,
+	daemonStartFailurePath,
+	daemonTokenPath,
+} from "../../src/daemon/paths";
+import {
+	DAEMON_PROTOCOL_VERSION,
 	type DaemonCompletionEvent,
+	type DaemonResults,
 	GLOBAL_SCOPE,
 	type ProcSpec,
-	type UnitSnapshot,
 } from "../../src/daemon/protocol";
 import { daemonLockHeld, IsolatedDaemon, isAlive, waitFor } from "../fixtures/daemon-harness";
 
+setDefaultTimeout(60_000);
+
 const SHELL = process.platform === "win32" ? procmgr.resolveWindowsShell() : "/bin/sh";
+const FIXTURES = path.join(import.meta.dir, "..", "fixtures");
+/** Well under the client's 10s start timeout: a backed-off start must not wait it out. */
+const START_REJECT_BOUND_MS = 3_000;
 
 let harness: IsolatedDaemon;
 
@@ -27,6 +43,7 @@ afterEach(async () => {
 	await harness.dispose();
 });
 
+/** Read per call: the harness points `OMP_DAEMON_DIR` at its own dir. */
 function parentEnv(): Record<string, string> {
 	const env: Record<string, string> = {};
 	for (const name in process.env) {
@@ -40,56 +57,323 @@ function shProc(script: string): ProcSpec {
 	return { application: SHELL, args: ["-c", script], env: parentEnv(), cwd: harness.dir, pty: false };
 }
 
-async function describeUnit(client: DaemonClient, id: string): Promise<UnitSnapshot> {
-	return (await client.request({ op: "describe", unit: id })).unit;
+async function client() {
+	const connected = await daemonClient();
+	harness.track(connected.welcome.daemon.pid);
+	return connected;
 }
 
 /** Collects a child's stdout and resolves lines as they arrive. */
-class LineReader {
-	readonly #lines: string[] = [];
-	#buffer = "";
-
-	constructor(stream: ReadableStream<Uint8Array>) {
-		void (async () => {
-			const decoder = new TextDecoder();
-			for await (const chunk of stream) {
-				this.#buffer += decoder.decode(chunk, { stream: true });
-				let newline = this.#buffer.indexOf("\n");
-				while (newline >= 0) {
-					this.#lines.push(this.#buffer.slice(0, newline));
-					this.#buffer = this.#buffer.slice(newline + 1);
-					newline = this.#buffer.indexOf("\n");
-				}
-			}
-		})().catch(() => {
-			// The child was killed mid-read; `next()` times out naming what was missing.
-		});
-	}
-
-	async next(what: string): Promise<string> {
-		const line = await waitFor(() => this.#lines.shift(), what, 30_000);
-		return line;
-	}
+function lineReader(stream: ReadableStream<Uint8Array>): (what: string) => Promise<string> {
+	const lines: string[] = [];
+	const decoder = new TextDecoder();
+	let buffer = "";
+	void (async () => {
+		for await (const chunk of stream) {
+			const parts = (buffer + decoder.decode(chunk, { stream: true })).split("\n");
+			buffer = parts.pop() ?? "";
+			lines.push(...parts);
+		}
+	})().catch(() => {
+		// The child was killed mid-read; the next read times out naming what was missing.
+	});
+	return what => waitFor(() => lines.shift(), what, 30_000);
 }
 
+/**
+ * An in-process stand-in daemon on the harness endpoint: it welcomes with an older build and answers
+ * each `upgrade` with the next scripted reply. After a `reexec: true` it drops the connection and
+ * welcomes later clients with this process's own build. It can also drop the old link after welcome.
+ */
+async function scriptedDaemon(
+	replies: Array<DaemonResults["upgrade"]>,
+	{
+		handoverOnWelcome = false,
+		caps = {},
+		successorCaps = caps,
+	}: {
+		handoverOnWelcome?: boolean;
+		caps?: Record<string, number>;
+		successorCaps?: Record<string, number>;
+	} = {},
+) {
+	let build = "0.0.1+1";
+	let upgrades = 0;
+	const waiters: Array<{ count: number; resolve: () => void }> = [];
+	const connections = new Set<IpcConnection>();
+	const server = await IpcServer.listen(daemonEndpoint(), { framing: "lines" }, connection => {
+		connections.add(connection);
+		let welcomed = false;
+		connection.start(
+			line => {
+				if (!welcomed) {
+					welcomed = true;
+					connection.send(
+						JSON.stringify({
+							v: DAEMON_PROTOCOL_VERSION,
+							daemon: { pid: process.pid, build, startedAt: 1 },
+							caps,
+						}),
+					);
+					if (handoverOnWelcome) {
+						handoverOnWelcome = false;
+						build = daemonBuildId();
+						caps = successorCaps;
+						connection.end();
+					}
+					return;
+				}
+				const request = JSON.parse(line) as { id: string; op: string };
+				if (request.op !== "upgrade") {
+					connection.send(JSON.stringify({ id: request.id, ok: true, result: { pid: process.pid, build } }));
+					return;
+				}
+				upgrades++;
+				const reply = replies.shift() ?? { reexec: false, reason: "not-newer" };
+				connection.send(JSON.stringify({ id: request.id, ok: true, result: reply }));
+				for (const waiter of waiters.filter(w => w.count <= upgrades)) {
+					waiters.splice(waiters.indexOf(waiter), 1);
+					waiter.resolve();
+				}
+				if (reply.reexec) {
+					build = daemonBuildId();
+					caps = successorCaps;
+					connection.end();
+				}
+			},
+			() => connections.delete(connection),
+		);
+	});
+	return {
+		get upgrades() {
+			return upgrades;
+		},
+		/** Resolves once `count` upgrade requests arrived in total. */
+		upgraded(count: number): Promise<void> {
+			if (upgrades >= count) return Promise.resolve();
+			const { promise, resolve } = Promise.withResolvers<void>();
+			waiters.push({ count, resolve });
+			return promise;
+		},
+		async close() {
+			for (const connection of connections) connection.destroy();
+			await server.close();
+		},
+	};
+}
+
+it("a daemon declining a lease handoff does not block saving a session or moving its journal", async () => {
+	const old = await scriptedDaemon([{ reexec: false, reason: "busy" }]);
+	try {
+		const root = await fs.realpath(harness.dir);
+		const source = path.join(root, "before");
+		const destination = path.join(root, "after");
+		await fs.mkdir(source);
+		const env = { ...parentEnv(), PI_CODING_AGENT_DIR: path.join(harness.dir, "profile") };
+		const writer = Bun.spawn(
+			[
+				process.execPath,
+				"-e",
+				`
+			import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+			const manager = SessionManager.create(process.argv[1]);
+			manager.appendCustomEntry("saved-on-old-daemon", { value: 42 });
+			await manager.ensureOnDisk();
+			await manager.close();
+			process.stdout.write(manager.getSessionId());
+		`,
+				source,
+			],
+			{ env, stdout: "pipe", stderr: "pipe" },
+		);
+		const [code, id, errors] = await Promise.all([
+			writer.exited,
+			new Response(writer.stdout).text(),
+			new Response(writer.stderr).text(),
+		]);
+		expect(code, errors).toBe(0);
+		const writerAttempts = old.upgrades;
+		expect(writerAttempts).toBeGreaterThan(0);
+		const mover = Bun.spawn(
+			[process.execPath, path.join(import.meta.dir, "../../src/cli.ts"), "mv", source, destination],
+			{
+				env,
+				stdout: "pipe",
+				stderr: "pipe",
+			},
+		);
+		const [moved, stdout, stderr] = await Promise.all([
+			mover.exited,
+			new Response(mover.stdout).text(),
+			new Response(mover.stderr).text(),
+		]);
+		expect(moved, stderr).toBe(0);
+		expect(stdout.trim()).toBe(destination);
+		const bucket = sessionDirForCwd(destination, getSessionsDir(env.PI_CODING_AGENT_DIR));
+		const file = (await fs.readdir(bucket)).find(name => name.endsWith(`_${id}.jsonl`));
+		if (!file) throw new Error(`Moved journal missing for ${id}`);
+		expect(await Bun.file(path.join(bucket, file)).text()).toContain("saved-on-old-daemon");
+		expect(old.upgrades).toBeGreaterThan(writerAttempts);
+	} finally {
+		await old.close();
+	}
+});
+
+it("a lease capability probe uses the successor when an older daemon accepts the handoff", async () => {
+	const capability = SESSION_LEASES_CAPABILITY;
+	const old = await scriptedDaemon([{ reexec: true }], { successorCaps: { [capability.kind]: capability.version } });
+	try {
+		const client = await probeDaemon({ strict: true, capability });
+		if (!client) throw new Error("Handoff did not yield a lease-capable connection");
+		try {
+			expect(await client.request({ op: "ping" })).toEqual({ pid: process.pid, build: daemonBuildId() });
+			expect(old.upgrades).toBe(1);
+		} finally {
+			client.close();
+		}
+	} finally {
+		await old.close();
+	}
+});
+
+it("an older daemon that already supports leases is not replaced for a lease probe", async () => {
+	const capability = SESSION_LEASES_CAPABILITY;
+	const daemon = await scriptedDaemon([], { caps: { [capability.kind]: capability.version } });
+	try {
+		const client = await probeDaemon({ strict: true, capability });
+		if (!client) throw new Error("Compatible daemon not returned");
+		try {
+			expect(await client.request({ op: "ping" })).toEqual({ pid: process.pid, build: "0.0.1+1" });
+			expect(daemon.upgrades).toBe(0);
+		} finally {
+			client.close();
+		}
+	} finally {
+		await daemon.close();
+	}
+});
+
+describe("daemon client upgrade deferral", () => {
+	afterEach(() => {
+		vi.useRealTimers();
+	});
+
+	it("asks a busy daemon again until it upgrades, then talks to the successor", async () => {
+		const daemon = await scriptedDaemon([
+			// A daemon from before refusal reasons: busy is its only refusal to an older-daemon upgrade.
+			{ reexec: false },
+			{ reexec: false, reason: "busy" },
+			{ reexec: true },
+		]);
+		vi.useFakeTimers();
+		try {
+			const connected = await daemonClient();
+			expect(daemon.upgrades).toBe(1);
+			vi.advanceTimersByTime(5_000);
+			await daemon.upgraded(2);
+			// Replies arrive in order: once the ping is answered, the client has handled the second refusal.
+			await connected.request({ op: "ping" });
+			// Backoff: the second refusal doubles the wait.
+			vi.advanceTimersByTime(9_999);
+			await connected.request({ op: "ping" });
+			expect(daemon.upgrades).toBe(2);
+			// The accepting daemon drops the link; a reconnect sink makes the client dial the successor.
+			const reconnected = Promise.withResolvers<void>();
+			const offReconnect = connected.onReconnect(() => reconnected.resolve());
+			vi.advanceTimersByTime(1);
+			vi.useRealTimers();
+			await daemon.upgraded(3);
+			await reconnected.promise;
+			offReconnect();
+			expect(await connected.request({ op: "ping" })).toEqual({ pid: process.pid, build: daemonBuildId() });
+			expect(connected.welcome.daemon.build).toBe(daemonBuildId());
+			expect(daemon.upgrades).toBe(3);
+		} finally {
+			await closeDaemonClient();
+			await daemon.close();
+		}
+	});
+
+	it("does not ask again after a not-newer or no-exe refusal", async () => {
+		for (const reply of [
+			{ reexec: false, reason: "not-newer" },
+			{ reexec: false, reason: "no-exe" },
+		] as const) {
+			const daemon = await scriptedDaemon([reply]);
+			vi.useFakeTimers();
+			try {
+				const connected = await daemonClient();
+				vi.advanceTimersByTime(10 * 60_000);
+				// The round trip flushes any retry the timers would have sent first.
+				await connected.request({ op: "ping" });
+				expect(daemon.upgrades).toBe(1);
+			} finally {
+				vi.useRealTimers();
+				await closeDaemonClient();
+				await daemon.close();
+			}
+		}
+	});
+});
+
 describe("daemon client", () => {
+	it("talks to the successor when the old daemon disconnects just after welcome", async () => {
+		const daemon = await scriptedDaemon([], { handoverOnWelcome: true });
+		const dial = IpcConnection.connect.bind(IpcConnection);
+		const connect = vi.spyOn(IpcConnection, "connect").mockImplementationOnce(async (endpoint, options) => {
+			const conn = await dial(endpoint, options);
+			const start = conn.start.bind(conn);
+			// Deliver welcome and EOF in one turn so the old link is already closed before upgrade starts.
+			vi.spyOn(conn, "start").mockImplementationOnce((onLine, onClose) => {
+				let welcome: string | undefined;
+				start(
+					line => {
+						welcome = line;
+					},
+					reason => {
+						if (welcome !== undefined) onLine(welcome);
+						onClose(reason);
+					},
+				);
+			});
+			return conn;
+		});
+		const connected = daemonClient("startup-only");
+		try {
+			const ping = connected.then(client => client.request({ op: "ping" }));
+			expect(await withTimeout(ping, 3_000, "The daemon successor did not answer")).toEqual({
+				pid: process.pid,
+				build: daemonBuildId(),
+			});
+		} finally {
+			connect.mockRestore();
+			void connected.then(
+				client => client.close(),
+				() => {},
+			);
+			await daemon.close();
+		}
+	});
+
 	it("converges two processes that start at once with no daemon on one daemon", async () => {
-		const fixture = path.join(import.meta.dir, "..", "fixtures", "daemon-client-pid.ts");
 		const children = [0, 1].map(() =>
-			Bun.spawn([process.execPath, fixture], { stdin: "pipe", stdout: "pipe", stderr: "ignore", env: parentEnv() }),
+			Bun.spawn([process.execPath, path.join(FIXTURES, "daemon-client-pid.ts")], {
+				stdin: "pipe",
+				stdout: "pipe",
+				stderr: "ignore",
+				env: parentEnv(),
+			}),
 		);
 		try {
-			const readers = children.map(child => new LineReader(child.stdout));
+			const readers = children.map(child => lineReader(child.stdout));
 			// Both are loaded and waiting before either may dial: the start really races.
-			for (const reader of readers) expect(await reader.next("child ready")).toBe("ready");
+			for (const next of readers) expect(await next("child ready")).toBe("ready");
 			for (const child of children) {
 				child.stdin.write("go\n");
 				await child.stdin.flush();
 			}
 			const answers = await Promise.all(
-				readers.map(
-					async reader => JSON.parse(await reader.next("daemon pid")) as { pid?: number; error?: string },
-				),
+				readers.map(async next => JSON.parse(await next("daemon pid")) as { pid?: number; error?: string }),
 			);
 			for (const answer of answers) if (answer.pid !== undefined) harness.track(answer.pid);
 			expect(answers.map(answer => answer.error)).toEqual([undefined, undefined]);
@@ -105,15 +389,45 @@ describe("daemon client", () => {
 			for (const child of children) child.kill("SIGKILL");
 			await Promise.all(children.map(child => child.exited));
 		}
-	}, 60_000);
+	});
+
+	it("starts the daemon outside the spawning process's cwd and project dotenv", async () => {
+		// The shared daemon outlives its spawner and serves every project: holding a project dir as cwd
+		// blocks removing it on Windows, and that project's dotenv values would reach every service (#22264).
+		const project = await fs.mkdtemp(path.join(os.tmpdir(), "omp-proj-"));
+		try {
+			await Bun.write(path.join(project, ".env"), "OMP_DAEMON_LAUNCH_PROBE=from-project-dotenv\n");
+			const child = Bun.spawn([process.execPath, path.join(FIXTURES, "daemon-host-launch.ts")], {
+				cwd: project,
+				stdout: "pipe",
+				stderr: "ignore",
+				env: parentEnv(),
+			});
+			const answer = JSON.parse((await new Response(child.stdout).text()).trim()) as {
+				pid?: number;
+				probe?: string | null;
+				error?: string;
+			};
+			await child.exited;
+			if (answer.pid !== undefined) harness.track(answer.pid);
+			expect(answer.error).toBeUndefined();
+			// The spawner itself loaded the project's dotenv file.
+			expect(answer.probe).toBe("from-project-dotenv");
+			const launch = (await Bun.file(path.join(harness.dir, "daemon-launch.json")).json()) as {
+				cwd: string;
+				probe: string | null;
+			};
+			expect(await fs.realpath(launch.cwd)).toBe(await fs.realpath(harness.dir));
+			expect(launch.probe).toBeNull();
+		} finally {
+			await fs.rm(project, { recursive: true, force: true });
+		}
+	});
 
 	it("rejects a client holding the wrong token at once instead of retrying until the start timeout", async () => {
-		const first = await daemonClient();
-		const daemonPid = first.welcome.daemon.pid;
-		harness.track(daemonPid);
+		const daemonPid = (await client()).welcome.daemon.pid;
 		// Keeps the daemon from idling out while the shared client is replaced.
-		const keep = await probeDaemon();
-		expect(keep).toBeDefined();
+		const keep = (await probeDaemon())!;
 		await closeDaemonClient();
 		const realToken = await fs.readFile(daemonTokenPath(), "utf8");
 		try {
@@ -121,13 +435,48 @@ describe("daemon client", () => {
 			// A retry loop would end in the 10s "did not answer" error instead of the daemon's verdict.
 			await expect(daemonClient()).rejects.toThrow(/authentication failed/);
 			// Nothing replaced the daemon that refused the token.
-			const ping = await keep!.request({ op: "ping" });
-			expect(ping.pid).toBe(daemonPid);
+			expect((await keep.request({ op: "ping" })).pid).toBe(daemonPid);
 		} finally {
 			await fs.writeFile(daemonTokenPath(), realToken);
-			keep?.close();
+			keep.close();
 		}
-	}, 60_000);
+	});
+
+	it.skipIf(process.platform === "win32" || process.getuid?.() === 0)(
+		"reports a denied daemon socket without waiting for startup or launching a daemon",
+		async () => {
+			// Deny the native socket dial while leaving the daemon token readable.
+			const blocked = path.join(harness.dir, "blocked");
+			await fs.mkdir(blocked);
+			await fs.symlink(path.join(blocked, "daemon.sock"), daemonEndpoint());
+			await fs.chmod(blocked, 0o000);
+			try {
+				const startedAt = Date.now();
+				await expect(daemonClient("startup-only")).rejects.toMatchObject({ code: "EACCES" });
+				expect(Date.now() - startedAt).toBeLessThan(START_REJECT_BOUND_MS);
+				expect(await Bun.file(daemonLaunchClaimPath()).exists()).toBe(false);
+			} finally {
+				await fs.chmod(blocked, 0o700);
+			}
+		},
+	);
+
+	it("reports a daemon that fails to start and backs off instead of respawning it per dial", async () => {
+		// A store that is not a database fails every start the same way, before the daemon listens.
+		// Everything stays local: no endpoint is ever reachable, so each dial fails at once.
+		await Bun.write(daemonDbPath(), "not a sqlite database, not a sqlite database, not a sqlite database");
+		await expect(daemonClient()).rejects.toThrow(/omp daemon failed to start at /);
+		// Let any daemon still starting from that dial finish failing.
+		await waitFor(() => !daemonLockHeld(), "failed daemon exit", 10_000);
+		const recorded = await fs.readFile(daemonStartFailurePath(), "utf8");
+
+		// Inside the backoff window a caller fails at once with the recorded diagnostic and spawns nothing.
+		const startedAt = Date.now();
+		await expect(daemonClient()).rejects.toThrow(/Next start attempt after/);
+		expect(Date.now() - startedAt).toBeLessThan(START_REJECT_BOUND_MS);
+		expect(daemonLockHeld()).toBe(false);
+		expect(await fs.readFile(daemonStartFailurePath(), "utf8")).toBe(recorded);
+	});
 
 	it("probeDaemon resolves undefined and starts nothing when no daemon runs", async () => {
 		expect(await probeDaemon()).toBeUndefined();
@@ -143,15 +492,13 @@ describe("daemon client", () => {
 			expect(daemonLockHeld()).toBe(false);
 			await Bun.sleep(50);
 		}
-	}, 30_000);
+	});
 
 	it("rejects an aborted open and releases the lease its late answer grants", async () => {
-		const client = await daemonClient();
-		harness.track(client.welcome.daemon.pid);
+		const daemon = await client();
 		const key = "abort-open";
-		const ref = { kind: "proc", scope: GLOBAL_SCOPE, key };
 		const controller = new AbortController();
-		const opening = client.open(
+		const opening = daemon.open(
 			{
 				kind: "proc",
 				scope: GLOBAL_SCOPE,
@@ -162,7 +509,7 @@ describe("daemon client", () => {
 			controller.signal,
 		);
 		const started = await waitFor(async () => {
-			const { units } = await client.request({ op: "list", kind: "proc" });
+			const { units } = await daemon.request({ op: "list", kind: "proc" });
 			return units.find(unit => unit.key === key && unit.pids.length > 0);
 		}, "unit launch");
 		harness.track(...started.pids);
@@ -171,40 +518,34 @@ describe("daemon client", () => {
 		await expect(opening).rejects.toThrow(/aborted/);
 
 		// Readiness answers the abandoned open; the client must give the granted lease back.
-		await client.request({ op: "send", unit: ref, data: "go\n" });
+		await daemon.request({ op: "send", unit: { kind: "proc", scope: GLOBAL_SCOPE, key }, data: "go\n" });
 		// This client's connection stays open: only a released lease lets `idleMs: 0` stop the unit.
 		await waitFor(async () => {
-			const unit = await describeUnit(client, started.id);
+			const { unit } = await daemon.request({ op: "describe", unit: started.id });
 			return unit.state === "exited" || unit.state === "failed";
 		}, "the unleased unit to stop");
 		await waitFor(() => !isAlive(started.pids[0]), "the unit process to exit");
-	}, 60_000);
+	});
 
 	it("fires onReconnect and redelivers an unacked completion after the daemon is killed", async () => {
-		const client = await daemonClient();
-		const firstPid = client.welcome.daemon.pid;
-		harness.track(firstPid);
+		const daemon = await client();
+		const firstPid = daemon.welcome.daemon.pid;
 		let reconnects = 0;
-		const removeReconnect = client.onReconnect(() => {
+		const removeReconnect = daemon.onReconnect(() => {
 			reconnects++;
 		});
 		const deliveries: { event: DaemonCompletionEvent; daemonPid: number }[] = [];
-		const removeSink = client.onCompletion("owner-reconnect", event => {
-			deliveries.push({ event, daemonPid: client.welcome.daemon.pid });
+		const removeSink = daemon.onCompletion("owner-reconnect", event => {
+			deliveries.push({ event, daemonPid: daemon.welcome.daemon.pid });
 			// The first delivery stays unacked.
 			if (deliveries.length === 1) throw new Error("sink failed before ack");
 		});
 		try {
 			// Requests on one connection are handled in order: the subscription is in place after this.
-			await client.request({ op: "ping" });
+			await daemon.request({ op: "ping" });
 			// Leased: an unleased `idleMs: 0` unit is stopped as idle at once, and a stopped unit reports no completion.
-			await client.open({
-				kind: "proc",
-				scope: GLOBAL_SCOPE,
-				key: "completes",
-				owner: "owner-reconnect",
-				proc: shProc("exit 3"),
-			});
+			const proc = shProc("exit 3");
+			await daemon.open({ kind: "proc", scope: GLOBAL_SCOPE, key: "completes", owner: "owner-reconnect", proc });
 			await waitFor(() => deliveries.length >= 1, "first completion delivery");
 			// Crash the daemon with the completion unacked and no request in flight.
 			process.kill(firstPid, "SIGKILL");
@@ -216,20 +557,18 @@ describe("daemon client", () => {
 			harness.track(redelivered.daemonPid);
 			expect(reconnects).toBeGreaterThanOrEqual(1);
 			expect(redelivered.event.completionId).toBe(deliveries[0].event.completionId);
-			expect(redelivered.event.unit.key).toBe("completes");
-			expect(redelivered.event.unit.exitCode).toBe(3);
+			expect(redelivered.event.unit).toMatchObject({ key: "completes", exitCode: 3 });
 		} finally {
 			removeSink();
 			removeReconnect();
 		}
-	}, 60_000);
+	});
 
 	it("tunnels bytes sent immediately after attach to a proc unit and its output back", async () => {
-		const client = await daemonClient();
-		harness.track(client.welcome.daemon.pid);
-		const { unit } = await client.open({ kind: "proc", scope: GLOBAL_SCOPE, key: "cat", proc: shProc("exec cat") });
+		const daemon = await client();
+		const { unit } = await daemon.open({ kind: "proc", scope: GLOBAL_SCOPE, key: "cat", proc: shProc("exec cat") });
 		harness.track(...unit.pids);
-		const tunnel = await client.attach(unit.id);
+		const tunnel = await daemon.attach(unit.id);
 		try {
 			// Written before any reader is installed on either side.
 			tunnel.send("first line\n");
@@ -247,5 +586,5 @@ describe("daemon client", () => {
 		} finally {
 			tunnel.close();
 		}
-	}, 60_000);
+	});
 });

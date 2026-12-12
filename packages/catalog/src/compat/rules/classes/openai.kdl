@@ -1,6 +1,15 @@
 // Model-lineage compat for "openai"; regenerated from the frozen census using class taxonomy selectors.
 
 class "openai" {
+	// Snapcompact frames: an 8px advance on a 22px pitch (`8on22-bw`). Patch
+	// billing is area-proportional, so 1568 is already optimal.
+	snapcompact-variant "8on22-bw"
+	revision "=6.1" {
+		// Terra alone was measured: 25% fewer prompt tokens with near-tied held-out recall.
+		models token="terra" {
+			snapcompact-variant "8on16-bw"
+		}
+	}
 	// Replaces the o-series mandatory-reasoning fallback. o-series and GPT-5+
 	// reject explicit sampling params (`temperature`, `top_p`) with a 400 on
 	// every serving host (#5606), whichever API fronts them.
@@ -65,6 +74,34 @@ class "openai" {
 	revision ">=6 <7" {
 		supports-configuration-update #true
 	}
+	// GPT-6.2 never reads or writes the prompt cache for the top-level Responses
+	// `instructions` field (openai/codex#62312): it bills at the full input rate
+	// every turn, on API keys and ChatGPT sign-in alike, while a leading
+	// `developer` input item with the same text caches. GPT-6.1 caches both.
+	revision "=6.2" {
+		uncached-instructions #true
+	}
+	// GPT-6.2 drops a reasoning item from a later request when content before it
+	// was inserted or edited; the API reports the drop as `input_transformations`
+	// with `prefix_mismatch`. Prefix-bound models keep already-sent tool results
+	// unchanged. `<10` keeps separator-collapsed ids (`gpt-52-codex` parses as 52) off it.
+	// https://developers.openai.com/api/docs/guides/reasoning#reasoning-item-removal-across-requests
+	// https://developers.openai.com/api/docs/guides/keep-prefix-unchanged
+	// Scoped to the Responses APIs that replay reasoning items: the flag also drives
+	// Claude-only paths (Bedrock Converse, Anthropic-wire gateways), which would send
+	// Anthropic's thinking-binding controls for a GPT model.
+	on-api "openai-responses" "openai-codex-responses" "azure-openai-responses" {
+		revision ">=6.2 <10" {
+			thinking-prefix-binding #true
+		}
+		// GPT-6.3 Astra accepts native audio inputs (`input_audio`) on every Responses
+		// host, Codex included (openai/codex#33932 forwards them). Video reads are a
+		// deployment contract: see `supports-video-read` in providers/openai.kdl.
+		// https://developers.openai.com/api/docs/guides/audio-understanding
+		models "gpt-6.3-astra*" {
+			input-modalities "text" "image" "audio"
+		}
+	}
 	// Codex SKUs: the advertised 400K figure includes the output budget; the
 	// true prompt window is 272K. Spark budgets are its own family's.
 	family "codex" {
@@ -87,6 +124,22 @@ class "openai" {
 			web-search-model "gpt-6-luna"
 			hosted-image #true
 			image-model "gpt-image-2"
+		}
+		// Healthcare configurations search their dedicated clinical index only
+		// when the healthcare id itself runs `web_search`; the gpt-6-luna swap
+		// would search the general web instead.
+		// https://help.openai.com/en/articles/20001656
+		models "gpt-6-astra-healthcare" {
+			web-search-model "gpt-6-astra-healthcare"
+		}
+		models "gpt-6.1-sol-healthcare" {
+			web-search-model "gpt-6.1-sol-healthcare"
+		}
+		models "gpt-6.2-astra-healthcare" {
+			web-search-model "gpt-6.2-astra-healthcare"
+		}
+		models "gpt-6.2-sol-healthcare" {
+			web-search-model "gpt-6.2-sol-healthcare"
 		}
 	}
 	on-api "openai-codex-responses" {

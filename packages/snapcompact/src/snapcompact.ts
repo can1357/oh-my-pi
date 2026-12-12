@@ -2,7 +2,7 @@
  * Snapcompact compaction: archive conversation history as dense bitmap images.
  *
  * Instead of asking an LLM to summarize discarded history, the serialized
- * conversation is rendered into PNG frames of pixel-font text that vision
+ * conversation is rendered into PNG frames using a single installed font that vision
  * models read back directly, like an archivist at a snapcompact frame
  * reader. Frames are `frameSize` wide; their height hugs the text rows
  * actually printed, with a 64px floor for vision processors that reject
@@ -15,14 +15,14 @@
  * which exposed that the prose-tuned dense cells erase the line numbers and
  * indentation that code/search output depends on:
  *
- * - **Anthropic** (`11on16-bw`): 8x13 glyphs on an 11px advance (extra
+ * - **Anthropic** (`11on16-bw`): 11px advance (extra
  *   letter-spacing), black ink. On the tool-result bench, tracking the
  *   readable cell beat plain `8on16-bw` (opus-4.8 f1 .806 vs .755) and far
  *   beat the prior dense `6x12-dim` (.351, which fell below the OCR ~16px/char
  *   floor and abstained). Opus 4.7+/Fable/Mythos ingest high-res natively
  *   (2576px edge, 4,784 visual-token cap), so those lines get 1932px frames:
  *   same bill, fewer frames. Older Claude lines downscale past 1568px.
- * - **Google** (`8on22-bw` @2048): 8x13 glyphs on a 22px pitch (extra line
+ * - **Google** (`8on22-bw` @2048): 22px pitch (extra line
  *   spacing), black ink. Leading lifted gemini-3.5-flash to f1 .934 vs .807
  *   for `8on16-bw` and .287 for the prior `doc-8on16-sent-dim`. Gemini 3.x
  *   bills a fixed `media_resolution` budget per image (default 1,120 tokens)
@@ -46,16 +46,18 @@
  * `image-max-edge`, e.g. Cursor) gets frames rendered at that edge instead,
  * so glyphs reach the model at the size they were drawn.
  *
- * The whole pass is local and deterministic — no LLM call, no API key, no
- * latency beyond rendering. Rasterization and PNG encoding happen in native
+ * Frame generation is local — no LLM call or API key. Glyph appearance
+ * depends on the installed font. Rasterization and PNG encoding happen in native
  * code (`renderSnapcompactPng` in `crates/natives/src/snapcompact.rs`).
  * Frames persist in the compaction entry's `preserveData` and are
  * re-attached to the compaction summary message on every context rebuild.
  */
 
 import { type } from "@oh-my-pi/omptype";
-import type { Api, ImageContent, Message, Model, TextContent } from "@oh-my-pi/pi-ai";
+import type { Api, ImageContent, Message, Model, TextContent, UserContentBlock } from "@oh-my-pi/pi-ai";
+import { getProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { reachesBudgetedHost } from "@oh-my-pi/pi-ai/providers/anthropic-state";
+import { isCatalogEndpointUrl } from "@oh-my-pi/pi-catalog/compat/catalog-endpoint";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import {
 	type ImageSize,
@@ -64,10 +66,12 @@ import {
 	imageTokens,
 	resolveImageMaxEdge,
 	resolveImageTokenization,
+	resolveSnapcompactDenseMaxFrameSize,
+	resolveSnapcompactFrameSize,
+	resolveSnapcompactVariant,
 } from "@oh-my-pi/pi-catalog/compat/image-tokenization";
 import { resolveImageCountBudget, resolveInlineImageByteBudget } from "@oh-my-pi/pi-catalog/compat/request-size";
-import { classifyModel, compareRevision, parseRevision } from "@oh-my-pi/pi-catalog/identity";
-import { renderSnapcompactPng, snapcompactSupportedChars } from "@oh-my-pi/pi-natives";
+import { renderSnapcompactPng, resolveSnapcompactFont } from "@oh-my-pi/pi-natives";
 import { formatGroupedPaths, isRecord, prompt, withLoopPhase } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import fileOperationsTemplate from "./prompts/file-operations.md" with { type: "text" };
@@ -77,18 +81,14 @@ import snapcompactSummaryPrompt from "./prompts/snapcompact-summary.md" with { t
 // Shapes
 // ============================================================================
 
-/** One eval-validated frame shape: font, cell, ink, repetition, and size. */
+/** One frame shape: cell geometry, ink, repetition, and size. */
 export interface Shape {
-	/** Bundled font in the native renderer. */
-	font: "5x8" | "8x8" | "6x12" | "8x13" | "silver";
-	/** Target cell advance in pixels; differing from the font's natural cell
-	 *  renders via Lanczos stretch (anti-aliased RGB frame). */
+	/** Target cell advance in pixels. */
 	cellWidth: number;
 	/** Target cell pitch in pixels. */
 	cellHeight: number;
-	/** `false` → glyphs drawn at natural size on the cell pitch (8on16);
-	 *  `true`/`undefined` → legacy auto Lanczos stretch when cell ≠ natural. */
-	stretch?: boolean;
+	/** CJK grids use one cell per glyph; narrower grids use two for wide glyphs. */
+	wideCells?: false;
 	/** Ink: `sent` cycles six hues at sentence boundaries; `bw` is black. */
 	variant: "sent" | "bw";
 	/** Print stopwords in dim ink (research `dim`/`sent-dim` variants). */
@@ -112,31 +112,17 @@ export interface Shape {
 /** Geometry half of a {@link Shape}: everything except provider billing. */
 export type ShapeGeometry = Omit<Shape, "frameTokenEstimate" | "frameTokensVerified" | "imageDetail">;
 
-/**
- * Frame variants exercised by the SQuAD evals in `research/` that the native
- * renderer reproduces faithfully, keyed by their research names. Font codes:
- * `8x8u` unscii square cell, `8x8r` unscii with every line printed twice
- * (redundancy coding), `6x6u` unscii Lanczos-squeezed to 6x6 (densest
- * readable cell), `5x8` the X.org legacy font on its 2576px frame, `6x12`
- * and `8x13` the X.org misc fonts, `8on16` 8x13 glyphs on an 8x16 cell pitch
- * (no stretch, extra leading), `8on22` the same glyphs on a 22px pitch (more
- * leading), `11on16` the same glyphs on an 11px advance (more tracking),
- * `silver16` the embedded Silver TrueType font on a 16px grid for CJK and
- * other non-Latin text, and `doc-` prefixed shapes a two-column word-wrapped
- * newspaper layout. Ink: `sent` cycles six hues at sentence boundaries, `bw`
- * is plain black, `-dim` suffix prints stopwords in gray.
- */
+/** Grid variants retain their historical names; all render with one installed face. */
 export const SHAPE_VARIANTS = {
-	"8x8r-bw": { font: "8x8", cellWidth: 8, cellHeight: 8, variant: "bw", lineRepeat: 2, frameSize: 1568 },
-	"8x8r-sent": { font: "8x8", cellWidth: 8, cellHeight: 8, variant: "sent", lineRepeat: 2, frameSize: 1568 },
-	"8x8u-bw": { font: "8x8", cellWidth: 8, cellHeight: 8, variant: "bw", lineRepeat: 1, frameSize: 1568 },
-	"8x8u-sent": { font: "8x8", cellWidth: 8, cellHeight: 8, variant: "sent", lineRepeat: 1, frameSize: 1568 },
-	"6x6u-bw": { font: "8x8", cellWidth: 6, cellHeight: 6, variant: "bw", lineRepeat: 1, frameSize: 1568 },
-	"6x6u-sent": { font: "8x8", cellWidth: 6, cellHeight: 6, variant: "sent", lineRepeat: 1, frameSize: 1568 },
-	"5x8-bw": { font: "5x8", cellWidth: 5, cellHeight: 8, variant: "bw", lineRepeat: 1, frameSize: 2576 },
-	"5x8-sent": { font: "5x8", cellWidth: 5, cellHeight: 8, variant: "sent", lineRepeat: 1, frameSize: 2576 },
+	"8x8r-bw": { cellWidth: 8, cellHeight: 8, variant: "bw", lineRepeat: 2, frameSize: 1568 },
+	"8x8r-sent": { cellWidth: 8, cellHeight: 8, variant: "sent", lineRepeat: 2, frameSize: 1568 },
+	"8x8u-bw": { cellWidth: 8, cellHeight: 8, variant: "bw", lineRepeat: 1, frameSize: 1568 },
+	"8x8u-sent": { cellWidth: 8, cellHeight: 8, variant: "sent", lineRepeat: 1, frameSize: 1568 },
+	"6x6u-bw": { cellWidth: 6, cellHeight: 6, variant: "bw", lineRepeat: 1, frameSize: 1568 },
+	"6x6u-sent": { cellWidth: 6, cellHeight: 6, variant: "sent", lineRepeat: 1, frameSize: 1568 },
+	"5x8-bw": { cellWidth: 5, cellHeight: 8, variant: "bw", lineRepeat: 1, frameSize: 2576 },
+	"5x8-sent": { cellWidth: 5, cellHeight: 8, variant: "sent", lineRepeat: 1, frameSize: 2576 },
 	"6x12-dim": {
-		font: "6x12",
 		cellWidth: 6,
 		cellHeight: 12,
 		variant: "bw",
@@ -144,67 +130,56 @@ export const SHAPE_VARIANTS = {
 		lineRepeat: 1,
 		frameSize: 1568,
 	},
-	"8x13-bw": { font: "8x13", cellWidth: 8, cellHeight: 13, variant: "bw", lineRepeat: 1, frameSize: 1568 },
+	"8x13-bw": { cellWidth: 8, cellHeight: 13, variant: "bw", lineRepeat: 1, frameSize: 1568 },
 	"8on16-bw": {
-		font: "8x13",
 		cellWidth: 8,
 		cellHeight: 16,
-		stretch: false,
 		variant: "bw",
 		lineRepeat: 1,
 		frameSize: 1568,
 	},
 	"8on22-bw": {
-		font: "8x13",
 		cellWidth: 8,
 		cellHeight: 22,
-		stretch: false,
 		variant: "bw",
 		lineRepeat: 1,
 		frameSize: 1568,
 	},
 	"11on16-bw": {
-		font: "8x13",
 		cellWidth: 11,
 		cellHeight: 16,
-		stretch: false,
 		variant: "bw",
 		lineRepeat: 1,
 		frameSize: 1568,
 	},
-	"silver16-bw": {
-		font: "silver",
+	"cjk16-bw": {
+		wideCells: false,
 		cellWidth: 16,
-		cellHeight: 16,
+		// Extra leading makes the row direction unambiguous to vision readers.
+		cellHeight: 22,
 		variant: "bw",
 		lineRepeat: 1,
 		frameSize: 1568,
 	},
 	"doc-8on16-bw": {
-		font: "8x13",
 		cellWidth: 8,
 		cellHeight: 16,
-		stretch: false,
 		variant: "bw",
 		columns: 2,
 		lineRepeat: 1,
 		frameSize: 1568,
 	},
 	"doc-8on16-sent": {
-		font: "8x13",
 		cellWidth: 8,
 		cellHeight: 16,
-		stretch: false,
 		variant: "sent",
 		columns: 2,
 		lineRepeat: 1,
 		frameSize: 1568,
 	},
 	"doc-8on16-sent-dim": {
-		font: "8x13",
 		cellWidth: 8,
 		cellHeight: 16,
-		stretch: false,
 		variant: "sent",
 		stopwordDim: true,
 		columns: 2,
@@ -224,6 +199,23 @@ export function isShapeVariantName(value: unknown): value is ShapeVariantName {
 	return typeof value === "string" && value in SHAPE_VARIANTS;
 }
 
+/** Smallest configurable frame edge: the renderer's 64px floor, which still
+ *  fits at least one row and column of every variant's cell. */
+export const MIN_CONFIGURED_FRAME_SIZE = 64;
+/** Largest configurable frame edge: the largest any variant renders at. */
+export const MAX_CONFIGURED_FRAME_SIZE = 2576;
+
+/** Whether `value` is a frame edge a configured shape may set: an integer in
+ *  [{@link MIN_CONFIGURED_FRAME_SIZE}, {@link MAX_CONFIGURED_FRAME_SIZE}]. */
+export function isConfigurableFrameSize(value: unknown): value is number {
+	return (
+		typeof value === "number" &&
+		Number.isSafeInteger(value) &&
+		value >= MIN_CONFIGURED_FRAME_SIZE &&
+		value <= MAX_CONFIGURED_FRAME_SIZE
+	);
+}
+
 /** Wire API families with distinct default shapes and request hints. */
 type ApiFamily = "anthropic" | "google" | "openai" | "unknown";
 
@@ -238,7 +230,6 @@ function apiFamily(api?: Api): ApiFamily {
 		case "azure-openai-responses":
 			return "openai";
 		case "google-generative-ai":
-		case "google-gemini-cli":
 		case "google-vertex":
 			return "google";
 		default:
@@ -302,7 +293,7 @@ export function plannedFrameTokens(shape: Shape): number {
 
 /** Eval-validated shapes, keyed by the provider family they won on. */
 export const SHAPES = {
-	/** `11on16-bw`: 8x13 glyphs on an 11px advance (extra tracking), black ink.
+	/** `11on16-bw`: 11px advance (extra tracking), black ink.
 	 *  Tool-result legibility bench (real search/read/find output, structure QA)
 	 *  on opus-4.8: f1 .806 vs .755 for plain `8on16-bw` and .351 for the prior
 	 *  `6x12-dim` default — letter-spacing the readable cell wins; the dense
@@ -323,10 +314,9 @@ export const SHAPES = {
 
 /** In-memory shapes may carry optional keys as `undefined`. */
 const ShapeSchema = type({
-	font: "'5x8' | '8x8' | '6x12' | '8x13' | 'silver'",
 	cellWidth: "number > 0",
 	cellHeight: "number > 0",
-	"stretch?": "boolean | undefined",
+	"wideCells?": "false | undefined",
 	variant: "'sent' | 'bw'",
 	"stopwordDim?": "boolean | undefined",
 	"columns?": "1 | 2 | undefined",
@@ -342,8 +332,8 @@ export function isShape(value: unknown): value is Shape {
 	return ShapeSchema.allows(value);
 }
 
-/** Eval-winning variant per wire family (fallback when the model id matches
- *  no known reader line). */
+/** Eval-winning variant per wire family (fallback when the catalog has no
+ *  `snapcompact-variant` rule for the reader). */
 const FAMILY_VARIANT: Record<ApiFamily, ShapeVariantName> = {
 	anthropic: "11on16-bw",
 	google: "8on22-bw",
@@ -369,80 +359,63 @@ export interface IdealShape {
 	frameSize?: number;
 }
 
-/** Eval-winning format per model line. The wire API only identifies the
- *  gateway — a Claude served through Vertex or OpenRouter still reads best
- *  with its own shape. Classified Anthropic models use the shared catalog
- *  identity parser; remaining model lines use first-match regex rules and fall
- *  back to the API family's winner at the standard 1568px frame. */
-const HIGH_RES_ANTHROPIC_VARIANT = { variant: "11on16-bw", frameSize: 1932 } as const satisfies IdealShape;
-const MODEL_VARIANTS: readonly (readonly [RegExp, IdealShape])[] = [
-	// Versionless Fable/Mythos aliases (e.g. `claude-fable-latest`) never parse
-	// a numeric version, so keep them on the high-res tier by name — every
-	// Fable/Mythos line reads it natively.
-	[/claude.*(fable|mythos)/i, HIGH_RES_ANTHROPIC_VARIANT],
-	// Older Claude lines downscale past 1568px — keep the safe size.
-	[/claude/i, { variant: "11on16-bw" }],
-	// Gemini 3.x bills a fixed 1,120-token budget per image regardless of
-	// pixels: 2048px packs more chars per frame at the same bill.
-	[/gemini/i, { variant: "8on22-bw", frameSize: 2048 }],
-	// gpt-5.5 patch billing is area-proportional; 1568 is already optimal.
-	[/gpt|codex/i, { variant: "8on22-bw" }],
-	// kimi-k3 chunked bench: `8on22-bw` scored f1 .915 @ $0.66 vs .813 on `8on16-bw` ($0.70);
-	// 1568 wins on chars/$ (image processor downscales past 1792px).
-	[/kimi/i, { variant: "8on22-bw" }],
-	// glm-4.6v .780 mono via direct vendor routing.
-	[/glm/i, { variant: "8on16-bw" }],
-];
-
-/** Eval-ideal format for a model id, or undefined when unmeasured. */
-export function idealShapeVariant(modelId: string): IdealShape | undefined {
-	const identity = classifyModel("", modelId, { lenient: true });
-	const revision = identity.revision === undefined ? undefined : parseRevision(identity.revision);
-	const opusFloor = parseRevision("4.7");
-	if (
-		identity.class === "anthropic" &&
-		(identity.family === "fable" ||
-			identity.family === "mythos" ||
-			(identity.family === "opus" &&
-				revision !== undefined &&
-				opusFloor !== undefined &&
-				compareRevision(revision, opusFloor) >= 0))
-	) {
-		// Opus 4.7+ and Fable/Mythos read high-res natively: same recall and
-		// cost as 1568, a third fewer frames. 1932 is the largest *square* not
-		// downscaled under Anthropic's 4,784 visual-token cap ((1932/28)² =
-		// 69² = 4,761 ≤ 4,784 28px patches), and staying below 2000px clears
-		// the stricter ≤2000px limit for requests with more than 20 images.
-		return HIGH_RES_ANTHROPIC_VARIANT;
-	}
-	return MODEL_VARIANTS.find(([pattern]) => pattern.test(modelId))?.[1];
+/** Eval-ideal format for a model, from its catalog `snapcompact-variant` and
+ *  `snapcompact-frame-size` rules, keyed by the reader's lineage: the wire API
+ *  only identifies the gateway, so a Claude served through Vertex or
+ *  OpenRouter still reads best with its own shape. A frame size without a grid
+ *  rule sizes the wire family's grid, and one outside
+ *  {@link isConfigurableFrameSize} leaves the grid's own. Undefined when
+ *  unmeasured. */
+export function idealShapeVariant(modelId: string, target?: ShapeTarget): IdealShape | undefined {
+	const reader = { ...target, id: modelId };
+	const pinned = resolveSnapcompactVariant(reader);
+	const size = resolveSnapcompactFrameSize(reader);
+	const frameSize = isConfigurableFrameSize(size) ? size : undefined;
+	const variant = isShapeVariantName(pinned) ? pinned : undefined;
+	if (variant === undefined && frameSize === undefined) return undefined;
+	const ideal: IdealShape = { variant: variant ?? FAMILY_VARIANT[apiFamily(target?.api)] };
+	if (frameSize !== undefined) ideal.frameSize = frameSize;
+	return ideal;
 }
 
 /** What will read the frames: the model id (shape and billing), the wire API
- *  (request hints, fallback billing), and optionally the host and parsed
- *  identity of a built model. */
+ *  (request hints, fallback billing), and optionally the host, parsed
+ *  identity and configured shape of a built model. */
 export interface ShapeTarget {
 	api?: Api;
 	id?: string;
 	provider?: string;
 	identity?: ImageTokenizationTarget["identity"];
+	snapcompactShape?: Model["snapcompactShape"];
 }
 
 /**
  * Pick the frame shape for a reader. An explicit `variant` (anything but
- * `"auto"`) forces that geometry; otherwise the model id selects the
- * eval-winning shape — and frame size — for its model line, falling back to
- * the API family's winner when the model is unmeasured. Either way the frame
- * is no wider than the host's catalog `image-max-edge`. Billing (token
- * estimate, detail hint) is computed for the resolved frame size from the
- * model's catalog image rule. Accepts a full pi-ai `Model` or any
- * `{ api, id }` subset.
+ * `"auto"`) forces that geometry; otherwise the model's configured shape
+ * (`snapcompactShape`), else its catalog shape rules, select the shape — and
+ * frame size — falling back to the API family's winner when the model is
+ * unmeasured. Either way the frame is no wider than the host's catalog
+ * `image-max-edge`. Billing (token estimate, detail hint) is computed for
+ * the resolved frame size from the model's catalog image rule. Accepts a
+ * full pi-ai `Model` or any `{ api, id }` subset.
  */
 export function resolveShape(model?: ShapeTarget, variant?: ShapeVariantName | "auto"): Shape {
 	if (variant && variant !== "auto") return priceShape(fitHostImageEdge(SHAPE_VARIANTS[variant], model), model);
-	const ideal = model?.id ? idealShapeVariant(model.id) : undefined;
+	const ideal = configuredShape(model) ?? (model?.id ? idealShapeVariant(model.id, model) : undefined);
 	const base = SHAPE_VARIANTS[ideal?.variant ?? FAMILY_VARIANT[apiFamily(model?.api)]];
 	return priceShape(fitHostImageEdge(ideal?.frameSize ? { ...base, frameSize: ideal.frameSize } : base, model), model);
+}
+
+/** The model's configured shape. An unknown variant name is ignored, and a
+ *  frame size outside {@link isConfigurableFrameSize} falls back to the
+ *  variant's own. */
+function configuredShape(target: ShapeTarget | undefined): IdealShape | undefined {
+	const configured = target?.snapcompactShape;
+	if (!configured || !isShapeVariantName(configured.variant)) return undefined;
+	const { frameSize } = configured;
+	return isConfigurableFrameSize(frameSize)
+		? { variant: configured.variant, frameSize }
+		: { variant: configured.variant };
 }
 
 /** Shrink `base` to the longest image edge `target`'s host passes to the model. */
@@ -468,37 +441,27 @@ function isCjkHeavyText(text: string): boolean {
 	return wideChars >= CJK_HEAVY_MIN_WIDE_CHARS && wideChars / graphicChars >= CJK_HEAVY_WIDE_RATIO;
 }
 
-/**
- * Pick the frame shape for `text`. Explicit variants remain forced. Auto first
- * resolves the model/provider default, then selects the Silver CJK grid when
- * the default font cannot safely render the text or wide CJK glyphs dominate
- * the transcript and Silver can render it safely.
- */
+/** Pick the reader's grid, using wider cells with extra leading for CJK-heavy text in auto mode. */
 export function resolveShapeForText(text: string, model?: ShapeTarget, variant?: ShapeVariantName | "auto"): Shape {
-	if (variant && variant !== "auto") return resolveShape(model, variant);
-	return resolveShapeAndScan(text, model, variant).shape;
+	const shape = resolveShape(model, variant);
+	if ((variant === undefined || variant === "auto") && !configuredShape(model) && isCjkHeavyText(text)) {
+		return resolveShape(model, "cjk16-bw");
+	}
+	return shape;
 }
 
-/** A shape picked for a text, with the text's {@link RenderabilityScan} under that shape. */
+/** A shape picked for a text, with its whole-transcript renderability verdict. */
 export interface ShapeScan extends RenderabilityScan {
 	shape: Shape;
 }
 
-/**
- * {@link resolveShapeForText} plus the {@link scanRenderability} verdict for the
- * picked shape. Auto resolution already scans `text` with the shape it picks, so
- * this reuses that pass instead of normalizing a long transcript twice.
- */
-export function resolveShapeAndScan(text: string, model?: ShapeTarget, variant?: ShapeVariantName | "auto"): ShapeScan {
-	const shape = resolveShape(model, variant);
-	const scan = scanRenderability(text, { shape });
-	if (variant && variant !== "auto") return { shape, ...scan };
-	const silver = resolveShape(model, "silver16-bw");
-	if (!scan.isSafe || (shape.font !== "silver" && isCjkHeavyText(text))) {
-		const silverScan = scanRenderability(text, { shape: silver });
-		if (silverScan.isSafe) return { shape: silver, ...silverScan };
-	}
-	return { shape, ...scan };
+/** Select grid geometry and check that a single installed font can cover the text. */
+export async function resolveShapeAndScan(
+	text: string,
+	model?: ShapeTarget,
+	variant?: ShapeVariantName | "auto",
+): Promise<ShapeScan> {
+	return { shape: resolveShapeForText(text, model, variant), ...(await scanRenderability(text)) };
 }
 
 // ============================================================================
@@ -536,6 +499,9 @@ export const FRAME_TOKEN_ESTIMATE = 5024;
  *  standing request bodies at large context windows. */
 export const FRAME_DATA_BYTES_ESTIMATE = 170_000;
 
+/** Frame edge {@link FRAME_DATA_BYTES_ESTIMATE} was measured at. */
+const FRAME_DATA_BYTES_EDGE = 1932;
+
 /** Frame payload cap for a deployment without a catalog `inline-image-byte-budget`:
  *  an unmeasured backend can accept the HTTP body and still fail mid-stream
  *  with opaque 5xx errors. Keep this independent from visual-token budgeting:
@@ -558,22 +524,21 @@ export function frameDataBytesBudget(model: Model | undefined): number {
 const AREA_PRICED_VARIANTS: readonly ShapeGeometry[] = [SHAPE_VARIANTS["8on22-bw"], SHAPE_VARIANTS["11on16-bw"]];
 
 /** Frame-count cap a `budget` of base64 bytes implies for frames rendered by
- *  `shape`. {@link AREA_PRICED_VARIANTS} below 1932px are charged
+ *  `shape`. {@link AREA_PRICED_VARIANTS} below {@link FRAME_DATA_BYTES_EDGE} are charged
  *  {@link FRAME_DATA_BYTES_ESTIMATE} scaled by pixel area; every other shape
  *  pays the full estimate. */
 export function maxFramesForDataBudget(shape: ShapeGeometry, budget: number): number {
 	const areaPriced = AREA_PRICED_VARIANTS.some(
 		variant =>
-			variant.font === shape.font &&
 			variant.cellWidth === shape.cellWidth &&
 			variant.cellHeight === shape.cellHeight &&
-			variant.stretch === shape.stretch &&
+			variant.wideCells === shape.wideCells &&
 			variant.variant === shape.variant &&
 			variant.stopwordDim === shape.stopwordDim &&
 			variant.columns === shape.columns &&
 			variant.lineRepeat === shape.lineRepeat,
 	);
-	const areaRatio = areaPriced ? (shape.frameSize / HIGH_RES_ANTHROPIC_VARIANT.frameSize) ** 2 : 1;
+	const areaRatio = areaPriced ? (shape.frameSize / FRAME_DATA_BYTES_EDGE) ** 2 : 1;
 	const frameBytes = Math.min(FRAME_DATA_BYTES_ESTIMATE, Math.ceil(FRAME_DATA_BYTES_ESTIMATE * areaRatio));
 	return Math.max(1, Math.floor(budget / frameBytes));
 }
@@ -587,11 +552,21 @@ export function frameDataBytes(frames: readonly Pick<Frame, "data">[]): number {
  *  (strictest mainstream measured: Groq ~5). */
 export const DEFAULT_PROVIDER_IMAGE_BUDGET = 5;
 
+let fallbackProviderImageBudget = DEFAULT_PROVIDER_IMAGE_BUDGET;
+
+/** Set the budget for a deployment no catalog rule or model entry budgets (models.yml
+ *  `fallbackImageCountBudget`): a positive count, `"off"` for no count clamp, or
+ *  `undefined` for {@link DEFAULT_PROVIDER_IMAGE_BUDGET}. */
+export function setFallbackProviderImageBudget(budget: number | "off" | undefined): void {
+	fallbackProviderImageBudget =
+		budget === "off" ? Number.POSITIVE_INFINITY : (budget ?? DEFAULT_PROVIDER_IMAGE_BUDGET);
+}
+
 /** Most images one request to `model`'s deployment may carry, archive,
  *  system-prompt and tool-result imaging combined. */
 export function providerImageBudget(model: Model | undefined): number {
 	return (
-		(model ? resolveImageCountBudget(model, reachesBudgetedHost(model)) : undefined) ?? DEFAULT_PROVIDER_IMAGE_BUDGET
+		(model ? resolveImageCountBudget(model, reachesBudgetedHost(model)) : undefined) ?? fallbackProviderImageBudget
 	);
 }
 
@@ -602,7 +577,19 @@ export function providerFrameBudget(model: Model | undefined): number {
 
 /** Whether `model` may get a fresh `read` result as frames (catalog `snapcompact-image-reads`, opt-in). */
 export function readerImagesReadResults(model: Model): boolean {
-	return resolveCatalogPolicy(model).snapcompactImageReads === true;
+	const policy = resolveCatalogPolicy(model).snapcompactImageReads;
+	if (policy === true) return true;
+	if (policy === "catalog-endpoint") {
+		return (
+			!model.transport && !getProviderHooks(model.provider)?.stream && isCatalogEndpointUrl(model, model.baseUrl)
+		);
+	}
+	return false;
+}
+
+/** Whether `model` reads an archive's kept text in place of its frames (catalog `snapcompact-text-archive`, opt-in). */
+export function readerTakesArchiveText(model: Model): boolean {
+	return resolveCatalogPolicy(model).snapcompactTextArchive === true;
 }
 
 /** Key under `CompactionEntry.preserveData` holding the frame archive. */
@@ -623,8 +610,9 @@ export interface Frame {
 	rows: number;
 	/** Characters actually printed onto this frame. */
 	chars: number;
-	/** Shape metadata (absent on legacy frames, which are 5x8 `sent`). */
-	font?: Shape["font"];
+	/** Font label on frames written by the old bundled-font renderer. */
+	font?: string;
+	/** Shape ink metadata (absent on legacy frames, which used `sent`). */
 	variant?: Shape["variant"];
 	lineRepeat?: number;
 	/** 2 on two-column doc frames; absent on row-major grid frames. */
@@ -1232,6 +1220,9 @@ const CHAR_FOLD: Record<string, string> = {
  *  collapsing at a one-cell cost. */
 export const NEWLINE_GLYPH = "\u2588";
 
+/** Private-use glyphs (including Nerd Font icons) have no portable meaning. */
+const PRIVATE_USE = /\p{Co}+/gu;
+
 /** Collapsed in one pass: whitespace plus zero-width format characters (ZWSP,
  *  BOM, directional marks — JS `\s` already counts BOM as whitespace, so they
  *  must fold here, before the per-character pass). */
@@ -1243,13 +1234,12 @@ const LINE_BREAK = /[\n\r\u2028\u2029]/;
 /** Leading/trailing spaces or newline glyphs add no information to a frame. */
 const EDGE_RUNS = /^[ \u2588]+|[ \u2588]+$/g;
 
-/** Glyph-less code points skipped outright instead of printing `?`: controls
- *  (bare ESC/BEL/NUL — full ANSI sequences are stripped beforehand),
- *  combining marks the fonts cannot compose, and lone surrogates. */
-const UNRENDERABLE = /[\p{Cc}\p{Mn}\p{Me}\p{Cs}]/u;
+/** Control characters that aren't used as layout markers are stripped. */
+const CONTROL_CHAR = /\p{Cc}/u;
+/** Scalars the fixed-cell renderer cannot represent as standalone glyphs. */
+const UNRENDERABLE = /[\p{Cc}\p{Mn}\p{Me}\p{Cs}\p{Noncharacter_Code_Point}]/u;
 
-/** Combining marks NFKD splits off accented letters; dropped so the base
- *  letter prints without the diacritic the bundled fonts cannot compose. */
+/** Marks removed when deriving an ASCII compatibility fold. */
 const COMBINING_MARKS = /\p{M}+/gu;
 
 /** Status-like pictographs that carry meaning in tool output; all other emoji
@@ -1281,28 +1271,7 @@ const EMOJI_FOLD: Record<string, string> = {
 
 const EMOJI_PICTOGRAPH = /\p{Extended_Pictographic}/u;
 
-export interface NormalizeOptions {
-	/** Shape whose font is tried before the embedded Silver fallback. */
-	shape?: Pick<Shape, "font">;
-	/** Native font name when a full shape is not available. */
-	font?: Shape["font"];
-}
-
-interface NormalizedText {
-	text: string;
-	totalGraphics: number;
-	fallbackCount: number;
-}
-
-/**
- * Aggressive single-code-point ASCII fold via Unicode NFKD: decompose the
- * compatibility form (fullwidth, super/subscripts, ligatures, circled and
- * math-styled alphanumerics, Roman numerals, vulgar fractions, …), strip the
- * combining marks, and keep the ASCII/Latin-1 skeleton — routing any residual
- * punctuation back through {@link CHAR_FOLD}. Returns `undefined` when the code
- * point has no decomposition or still leaves an undrawable glyph, so the
- * caller falls back to `?`.
- */
+/** The ASCII and Latin-1 range used by compatibility folds. */
 function isAsciiOrLatin1(cp: number): boolean {
 	return (cp >= 0x20 && cp < 0x7f) || (cp >= 0xa0 && cp <= 0xff);
 }
@@ -1324,132 +1293,168 @@ function foldToAscii(ch: string): string | undefined {
 	return out;
 }
 
-function renderableUnicodeChars(chars: readonly string[], font: Shape["font"] | undefined): ReadonlySet<string> {
-	if (chars.length === 0) return new Set();
-	const text = chars.join("");
-	const primaryFont = font ?? "5x8";
-	const supported = new Set(snapcompactSupportedChars(primaryFont, text));
-	if (primaryFont !== "silver") {
-		for (const ch of snapcompactSupportedChars("silver", text)) supported.add(ch);
-	}
-	return supported;
-}
-
 function normalizedInputChars(text: string): string[] {
 	const stripped = text.includes("\u001b") ? Bun.stripANSI(text) : text;
 	const collapsed = stripped
+		.replace(PRIVATE_USE, "")
 		// A run of pure format chars (BOM is both \s and Cf) vanishes; only a
 		// run containing genuine whitespace separates words.
 		.replace(COLLAPSIBLE, run => (LINE_BREAK.test(run) ? NEWLINE_GLYPH : /[^\p{Cf}]/u.test(run) ? " " : ""))
 		.replace(EDGE_RUNS, "");
-	return [...collapsed];
+	return [...collapsed.normalize("NFC")];
 }
 
-function candidateUnicodeChars(chars: readonly string[]): string[] {
-	const unique = new Set<string>();
-	for (const ch of chars) {
-		const cp = ch.codePointAt(0);
-		if (cp === undefined || isAsciiOrLatin1(cp) || ch === DIM_ON || ch === DIM_OFF || ch === NEWLINE_GLYPH) {
-			continue;
-		}
-		if (
-			CHAR_FOLD[ch] !== undefined ||
-			(cp >= 0x2500 && cp <= 0x257f) ||
-			EMOJI_FOLD[ch] !== undefined ||
-			EMOJI_PICTOGRAPH.test(ch) ||
-			foldToAscii(ch) !== undefined ||
-			UNRENDERABLE.test(ch)
-		) {
-			continue;
-		}
-		unique.add(ch);
-	}
-	return [...unique];
-}
-
-function normalizeWithStats(text: string, options?: NormalizeOptions): NormalizedText {
-	const chars = normalizedInputChars(text);
-	const font = options?.font ?? options?.shape?.font;
-	const supported = renderableUnicodeChars(candidateUnicodeChars(chars), font);
+/** Prepare text for framing without substituting missing glyphs. */
+export function normalize(text: string): string {
 	const out: string[] = [];
-	let totalGraphics = 0;
-	let fallbackCount = 0;
-
-	for (const ch of chars) {
+	for (const ch of normalizedInputChars(text)) {
 		const cp = ch.codePointAt(0);
 		if (cp === undefined) continue;
-		if (isAsciiOrLatin1(cp)) {
-			out.push(ch);
-			totalGraphics++;
-			continue;
-		}
-		if (ch === DIM_ON || ch === DIM_OFF || ch === NEWLINE_GLYPH) {
+		if (isAsciiOrLatin1(cp) || ch === DIM_ON || ch === DIM_OFF || ch === NEWLINE_GLYPH) {
 			out.push(ch);
 			continue;
 		}
-		const emoji = EMOJI_FOLD[ch];
-		if (emoji !== undefined) {
-			out.push(emoji);
-			totalGraphics++;
-			continue;
-		}
-		const fold = CHAR_FOLD[ch];
+		const fold = EMOJI_FOLD[ch] ?? CHAR_FOLD[ch];
 		if (fold !== undefined) {
 			out.push(fold);
-			totalGraphics++;
 			continue;
 		}
 		if (cp >= 0x2500 && cp <= 0x257f) {
 			out.push(cp === 0x2502 || cp === 0x2503 ? "|" : cp === 0x2500 || cp === 0x2501 ? "-" : "+");
-			totalGraphics++;
 			continue;
 		}
-		if (!EMOJI_PICTOGRAPH.test(ch) && supported.has(ch)) {
-			out.push(ch);
-			totalGraphics++;
+		const ascii = foldToAscii(ch);
+		if (ascii !== undefined) out.push(ascii);
+		else if (!EMOJI_PICTOGRAPH.test(ch) && !CONTROL_CHAR.test(ch)) out.push(ch);
+	}
+	return out.join("").replace(/ +/g, " ").replace(EDGE_RUNS, "");
+}
+
+/** The renderer lays out by code point, so uncomposed marks cannot be drawn on their base glyph. */
+async function fontForText(normalized: string): Promise<number | null> {
+	const chars = new Set<string>();
+	for (const ch of normalized) {
+		if (ch === " " || ch === "\n" || ch === DIM_ON || ch === DIM_OFF || ch === NEWLINE_GLYPH) continue;
+		if (UNRENDERABLE.test(ch)) return null;
+		chars.add(ch);
+	}
+	return resolveSnapcompactFont([...chars].join(""));
+}
+
+/** Glyph printed in place of a character that no single face shares with the rest of the transcript. */
+const FALLBACK_GLYPH = "?";
+
+/** Largest share of graphic characters that may degrade to {@link FALLBACK_GLYPH} before the transcript stays text. */
+const MAX_FALLBACK_RATIO = 0.05;
+
+/** Layout and ink-toggle characters: they take no glyph from the face. */
+const LAYOUT_CHARS: ReadonlySet<string> = new Set([" ", "\n", DIM_ON, DIM_OFF, NEWLINE_GLYPH]);
+
+/** One installed face for a transcript, and the characters it cannot draw. Built by {@link fitToSingleFont}; applied to text by {@link applyFit}. */
+interface FontFit {
+	fontId: number;
+	/** Characters printed as {@link FALLBACK_GLYPH}. */
+	dropped: ReadonlySet<string>;
+	/** Whether {@link applyFit} changes text: a character falls back, or an undrawable scalar is removed. */
+	rewrites: boolean;
+	/** Share of graphic characters that fell back to {@link FALLBACK_GLYPH}. */
+	fallbackRatio: number;
+}
+
+/**
+ * Pick one installed face for normalized text. A face that covers every character
+ * is used as is. Otherwise ASCII is admitted first, then the other characters most
+ * frequent first, each only while some face still covers the admitted set; the rest
+ * fall back to `?`, so a handful of stray glyphs must not veto the whole transcript.
+ * Noncharacters and other scalars the renderer cannot draw are removed without
+ * counting (`normalize` already folds combining marks away). Null when no face
+ * covers even plain ASCII. Face lookups run on a native worker: the first one in a
+ * process reads every installed font.
+ */
+async function fitToSingleFont(normalized: string): Promise<FontFit | null> {
+	const counts = new Map<string, number>();
+	let graphics = 0;
+	let undrawable = false;
+	for (const ch of normalized) {
+		if (LAYOUT_CHARS.has(ch)) continue;
+		if (UNRENDERABLE.test(ch)) {
+			undrawable = true;
 			continue;
 		}
-		const folded = foldToAscii(ch);
-		if (folded !== undefined) {
-			out.push(folded);
-			totalGraphics++;
-		} else if (EMOJI_PICTOGRAPH.test(ch)) {
-		} else if (!UNRENDERABLE.test(ch)) {
-			out.push("?");
-			totalGraphics++;
-			fallbackCount++;
+		graphics++;
+		counts.set(ch, (counts.get(ch) ?? 0) + 1);
+	}
+
+	let admitted = FALLBACK_GLYPH;
+	const rest: string[] = [];
+	for (const ch of counts.keys()) {
+		if (ch.codePointAt(0)! < 0x80) admitted += ch;
+		else rest.push(ch);
+	}
+	let fontId = await resolveSnapcompactFont(admitted);
+	if (fontId == null) return null;
+	rest.sort((a, b) => counts.get(b)! - counts.get(a)!);
+
+	// Coverable sets are closed under subsets, so admitting a whole chunk at once
+	// picks exactly what one-by-one admission would; only a chunk that fails is split.
+	const dropped = new Set<string>();
+	const pending: string[][] = rest.length > 0 ? [rest] : [];
+	for (let chunk = pending.pop(); chunk; chunk = pending.pop()) {
+		const covering = await resolveSnapcompactFont(admitted + chunk.join(""));
+		if (covering != null) {
+			admitted += chunk.join("");
+			fontId = covering;
+		} else if (chunk.length === 1) {
+			dropped.add(chunk[0]);
+		} else {
+			const mid = chunk.length >> 1;
+			pending.push(chunk.slice(mid), chunk.slice(0, mid));
 		}
 	}
 
-	return { text: out.join("").replace(/ +/g, " ").replace(EDGE_RUNS, ""), totalGraphics, fallbackCount };
+	let fallbackCount = 0;
+	for (const ch of dropped) fallbackCount += counts.get(ch)!;
+	return {
+		fontId,
+		dropped,
+		rewrites: dropped.size > 0 || undrawable,
+		fallbackRatio: graphics > 0 ? fallbackCount / graphics : 0,
+	};
 }
 
-/**
- * Prepare text for printing: strip ANSI escape sequences, collapse horizontal
- * whitespace runs, fold unsupported symbols (including box drawing to ASCII),
- * preserve Unicode glyphs that either the selected font or embedded Silver
- * fallback can render, and drop decorative emoji instead of printing `?`.
- */
-export function normalize(text: string, options?: NormalizeOptions): string {
-	return normalizeWithStats(text, options).text;
+/** {@link fitToSingleFont} that also refuses a transcript too degraded to read. */
+async function fitForFrames(normalized: string): Promise<FontFit | null> {
+	const fit = await fitToSingleFont(normalized);
+	return fit && fit.fallbackRatio <= MAX_FALLBACK_RATIO ? fit : null;
 }
 
-/** Verdict of {@link scanRenderability}. */
+/** Text as the fit's face will draw it. Only for text headed into a frame: stored and plain text keeps every character. */
+function applyFit(text: string, fit: FontFit): string {
+	if (!fit.rewrites) return text;
+	const out: string[] = [];
+	for (const ch of text) {
+		if (LAYOUT_CHARS.has(ch)) out.push(ch);
+		else if (UNRENDERABLE.test(ch)) continue;
+		else out.push(fit.dropped.has(ch) ? FALLBACK_GLYPH : ch);
+	}
+	return out.join("");
+}
+
+/** Whether the printable text can be drawn with one installed face. */
 export interface RenderabilityScan {
-	/** At most 5% of graphic characters hit the `?` fallback. */
+	/** At most 5% of graphic characters would hit the `?` fallback. */
 	isSafe: boolean;
-	/** Share of graphic characters the font cannot draw. */
+	/** Share of graphic characters the chosen face cannot draw; 1 when no face covers even ASCII. */
 	unrenderableRatio: number;
 }
 
-/**
- * Scan text with the same font-aware path as {@link normalize}; unsafe means
- * more than 5% of graphic characters would hit the `?` fallback.
- */
-export function scanRenderability(text: string, options?: NormalizeOptions): RenderabilityScan {
-	const normalized = normalizeWithStats(text, options);
-	const unrenderableRatio = normalized.totalGraphics > 0 ? normalized.fallbackCount / normalized.totalGraphics : 0;
-	return { isSafe: unrenderableRatio <= 0.05, unrenderableRatio };
+/** Check whether the normalized transcript can become PNGs without losing more than a few glyphs. */
+export async function scanRenderability(text: string): Promise<RenderabilityScan> {
+	const normalized = normalize(text);
+	if (normalized.length === 0) return { isSafe: true, unrenderableRatio: 0 };
+	const fit = await fitToSingleFont(normalized);
+	if (!fit) return { isSafe: false, unrenderableRatio: 1 };
+	return { isSafe: fit.fallbackRatio <= MAX_FALLBACK_RATIO, unrenderableRatio: fit.fallbackRatio };
 }
 
 // ============================================================================
@@ -1508,7 +1513,7 @@ export function dimStopwords(text: string): string {
 const DOC_GUTTER = 3;
 
 /** East Asian Wide / Fullwidth code points that occupy two grid cells when a
- *  narrow bitmap shape draws them through the Silver fallback. Mirrors
+ *  narrow grid draws them with a double advance. Mirrors
  *  `is_wide` in `crates/natives/src/snapcompact.rs`; the two MUST stay in
  *  sync or native layout and this capacity math disagree on cell counts. */
 function isWideCodePoint(cp: number): boolean {
@@ -1540,10 +1545,9 @@ function charCells(ch: string, wideCells: boolean): number {
 	return wideCells && cp !== undefined && isWideCodePoint(cp) ? 2 : 1;
 }
 
-/** Wide code points span two cells in every shape except the square-celled
- *  Silver shape, which sizes each cell for a full-width glyph already. */
-function usesWideCells(shape: Pick<Shape, "font">): boolean {
-	return shape.font !== "silver";
+/** Wide code points span two cells unless the grid already uses full-width CJK cells. */
+function usesWideCells(shape: Pick<Shape, "wideCells">): boolean {
+	return shape.wideCells !== false;
 }
 
 /** Total grid cells a string occupies (ignoring row wrapping/pads). */
@@ -1670,13 +1674,13 @@ export function geometry(shape: Shape, size: number = shape.frameSize): Geometry
 
 const NEWLINES = /\n/g;
 
-function nativeRenderOptions(shape: Shape, size: number) {
+function nativeRenderOptions(shape: Shape, size: number, fontId: number) {
 	return {
 		size,
-		font: shape.font,
+		fontId,
 		cellWidth: shape.cellWidth,
 		cellHeight: shape.cellHeight,
-		stretch: shape.stretch,
+		wideCells: shape.wideCells,
 		variant: shape.variant,
 		lineRepeat: shape.lineRepeat,
 		columns: shape.columns,
@@ -1706,13 +1710,20 @@ function renderedChars(text: string, shape: Shape, geo: Geometry): number {
 	return count;
 }
 
-/** Render one snapcompact frame from already-normalized text. Doc shapes
- *  (`columns === 2`) expect one page of `\n`-joined pre-wrapped lines. */
+/** Render one snapcompact frame from already-normalized text. Unlike {@link renderMany} and
+ *  {@link compact}, nothing falls back to `?` here: the text must be covered by one installed
+ *  face as is. Doc shapes (`columns === 2`) expect one page of `\n`-joined pre-wrapped lines. */
 export async function render(text: string, shape: Shape, size: number = shape.frameSize): Promise<RenderedFrame> {
+	const fontId = await fontForText(text);
+	if (fontId == null) throw new Error("No installed font covers the snapcompact text");
+	return renderWithFont(text, shape, size, fontId);
+}
+
+async function renderWithFont(text: string, shape: Shape, size: number, fontId: number): Promise<RenderedFrame> {
 	const geo = geometry(shape, size);
 	const { cols, rows } = geo;
 	const chars = renderedChars(text, shape, geo);
-	const data = await renderSnapcompactPng(text, nativeRenderOptions(shape, size));
+	const data = await renderSnapcompactPng(text, nativeRenderOptions(shape, size, fontId));
 	return { data, cols, rows, chars };
 }
 
@@ -1742,13 +1753,18 @@ export interface RenderManyOptions {
 
 /**
  * Render arbitrary text into snapcompact PNG frames as LLM image blocks
- * (first page first). Empty/whitespace-only input yields no frames.
+ * (first page first). Empty input or text no single installed face covers yields no frames.
  */
 export async function renderMany(text: string, options?: RenderManyOptions): Promise<ImageContent[]> {
 	const shape = options?.shape ?? resolveShapeForText(text, options?.model);
 	const frameSize = options?.frameSize ?? shape.frameSize;
 	const geo = geometry(shape, frameSize);
-	const normalized = normalize(text, { shape });
+	const normalizedText = normalize(text);
+	const fit = normalizedText ? await fitForFrames(normalizedText) : null;
+	if (!fit) return [];
+	const normalized = applyFit(normalizedText, fit);
+	if (!normalized) return [];
+	const { fontId } = fit;
 	const cap = options?.maxFrames;
 	// Build the per-frame texts in order first (cheap, synchronous), then fan
 	// the native PNG renders out concurrently — render() is async/off-thread,
@@ -1767,7 +1783,7 @@ export async function renderMany(text: string, options?: RenderManyOptions): Pro
 			pageTexts.push(shape.stopwordDim ? dimStopwords(page) : page);
 		}
 	}
-	const rendered = await Promise.all(pageTexts.map(page => render(page, shape, frameSize)));
+	const rendered = await Promise.all(pageTexts.map(page => renderWithFont(page, shape, frameSize, fontId)));
 	return rendered.map(frame => ({
 		type: "image",
 		data: frame.data,
@@ -1779,10 +1795,17 @@ export async function renderMany(text: string, options?: RenderManyOptions): Pro
 /** Frames needed to hold `text` at the given shape/size, without rendering.
  *  For doc shapes this wraps the text once and counts pages of `2 * rows`
  *  lines; for grid shapes it divides by the frame capacity. */
-export function frames(text: string, options?: Pick<RenderManyOptions, "shape" | "model" | "frameSize">): number {
+export async function frames(
+	text: string,
+	options?: Pick<RenderManyOptions, "shape" | "model" | "frameSize">,
+): Promise<number> {
 	const shape = options?.shape ?? resolveShapeForText(text, options?.model);
 	const geo = geometry(shape, options?.frameSize ?? shape.frameSize);
-	const normalized = normalize(text, { shape });
+	const normalizedText = normalize(text);
+	const fit = normalizedText ? await fitForFrames(normalizedText) : null;
+	if (!fit) return 0;
+	const normalized = applyFit(normalizedText, fit);
+	if (!normalized) return 0;
 	const wideCells = usesWideCells(shape);
 	if (shape.columns === 2) return Math.ceil(wrap(normalized, geo.cols, wideCells).length / (2 * geo.rows));
 	return paginateCells(normalized, geo.capacity, geo.cols, wideCells).length;
@@ -1859,17 +1882,53 @@ export function archiveSourceText(archive: Archive): string | undefined {
 	return text.length > 0 ? elideDataUrls(toPlainText(text), "archive") : undefined;
 }
 
-/** Build the text used to choose and preflight a font-aware snapcompact shape. */
+/** Build the same transcript used by compaction before choosing a font. */
 export function renderabilityProbeText(
 	serialized: string,
 	previousPreserveData?: Record<string, unknown>,
 	previousSummary?: string,
+	includeThinking?: boolean,
 ): string {
-	const previousArchive = getPreservedArchive(previousPreserveData);
-	const previousText = previousArchive ? (archiveSourceText(previousArchive) ?? "") : "";
-	if (previousText.length > 0) return `${previousText}${NEWLINE_GLYPH}${serialized}`;
-	if (previousSummary) return `${previousSummary}${NEWLINE_GLYPH}${serialized}`;
-	return serialized;
+	return archiveSource(
+		serialized,
+		getPreservedArchive(previousPreserveData),
+		previousSummary,
+		includeThinking === false,
+	).text;
+}
+
+function archiveSource(
+	serialized: string,
+	previousArchive: Archive | undefined,
+	previousSummary: string | undefined,
+	excludeThinking: boolean,
+): { text: string; includedPreviousSummary: boolean } {
+	const previousTextRaw =
+		excludeThinking && previousArchive
+			? sourceForReaderWithoutThinking(previousArchive)
+			: (previousArchive?.text ??
+				[previousArchive?.textHead, previousArchive?.textTail]
+					.filter((part): part is string => typeof part === "string" && part.length > 0)
+					.join(NEWLINE_GLYPH));
+	// Older archives may retain private-use icons, reasoned sections, or sliced data URLs.
+	const healed = elideDataUrls(previousTextRaw.replace(PRIVATE_USE, ""), "archive");
+	const previousText = excludeThinking && healed ? textWithoutThinking(healed) : healed;
+	const recent = normalize(serialized);
+	if (previousText) {
+		return {
+			text: elideDataUrls(recent ? `${previousText}${NEWLINE_GLYPH}${recent}` : previousText),
+			includedPreviousSummary: false,
+		};
+	}
+	if (previousSummary) {
+		const lead = excludeThinking ? textWithoutThinking(previousSummary) : previousSummary;
+		const head = `${PREVIOUS_SUMMARY_HEAD} ${normalize(lead)}`;
+		return {
+			text: elideDataUrls(recent ? `${head} [Recent conversation] ${recent}` : head),
+			includedPreviousSummary: true,
+		};
+	}
+	return { text: elideDataUrls(recent), includedPreviousSummary: false };
 }
 
 /** A frame payload that can be priced before it is materialized. */
@@ -2043,10 +2102,7 @@ export function historyBlocks(archive: Archive, options: HistoryBlockOptions = {
  * fit, priced as {@link historyBlocks} prices them, and replaces each run of dropped frames with one omission notice.
  * Returns `blocks` itself when every frame fits.
  */
-export function capFrameDataBytes(
-	blocks: (TextContent | ImageContent)[],
-	maxFrameDataBytes: number,
-): (TextContent | ImageContent)[] {
+export function capFrameDataBytes(blocks: UserContentBlock[], maxFrameDataBytes: number): UserContentBlock[] {
 	const kept = new Set<number>();
 	let usedBytes = 0;
 	let dropped = false;
@@ -2062,7 +2118,7 @@ export function capFrameDataBytes(
 	}
 	if (!dropped) return blocks;
 
-	const capped: (TextContent | ImageContent)[] = [];
+	const capped: UserContentBlock[] = [];
 	let omittedFrames = 0;
 	let omittedBytes = 0;
 	const flushOmitted = (): void => {
@@ -2091,17 +2147,64 @@ export function capFrameDataBytes(
 
 /** Denser companion of `high` for the foveated archive middle: same family and
  *  frame size (identical per-frame bill) but a tighter cell. Returns `high`
- *  unchanged for doc layouts, TrueType Unicode shapes, or when no denser
- *  variant exists (foveation off). */
-function denseCompanion(high: Shape, api: Api | undefined): Shape {
-	if (high.columns === 2 || high.font === "silver") return high;
+ *  unchanged for doc layouts, CJK grids, frames larger than the reader's
+ *  `snapcompact-dense-max-frame-size`, or when no denser variant exists
+ *  (foveation off). */
+export function denseCompanion(high: Shape, reader?: ShapeTarget): Shape {
+	if (high.columns === 2 || high.wideCells === false) return high;
+	const maxEdge = reader ? resolveSnapcompactDenseMaxFrameSize(reader) : undefined;
+	if (maxEdge !== undefined && high.frameSize > maxEdge) return high;
 	const low: Shape = {
-		...SHAPE_VARIANTS[FAMILY_VARIANT_LOW[apiFamily(api)]],
+		...SHAPE_VARIANTS[FAMILY_VARIANT_LOW[apiFamily(reader?.api)]],
 		frameSize: high.frameSize,
 		frameTokenEstimate: high.frameTokenEstimate,
 		...(high.imageDetail && { imageDetail: high.imageDetail }),
 	};
 	return geometry(low).capacity > geometry(high).capacity ? low : high;
+}
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+/**
+ * Whether every frame of `archive` is laid out as {@link compact} lays one out
+ * in `shape` for `reader`: the edge, grid, ink and detail hint of `shape` or of
+ * its dense companion for the foveated middle. Frames without shape metadata
+ * (older renderers) are the legacy sentence-ink grid. An externalized frame
+ * payload is read through `resolveFrameData`, at most once.
+ */
+export function archiveInShape(
+	archive: Archive,
+	shape: Shape,
+	reader: ShapeTarget | undefined,
+	resolveFrameData?: HistoryBlockOptions["resolveFrameData"],
+): boolean {
+	const tiers = [shape, denseCompanion(shape, reader)].map(tier => ({ tier, ...geometry(tier) }));
+	const laidOut = archive.frames.every(frame =>
+		tiers.some(
+			({ tier, cols, rows }) =>
+				frame.cols === cols &&
+				frame.rows === rows &&
+				(frame.variant ?? "sent") === tier.variant &&
+				(frame.lineRepeat ?? 1) === tier.lineRepeat &&
+				(frame.columns ?? 1) === (tier.columns ?? 1) &&
+				(frame.stopwordDim ?? false) === (tier.stopwordDim ?? false) &&
+				frame.detail === tier.imageDetail,
+		),
+	);
+	const first = archive.frames[0];
+	if (!laidOut || !first) return laidOut;
+	// Grids collide across cells and edges (8x8 cells at 1536 px and 6x6 at 1152 px are both 192x192), and all
+	// frames of an archive share one edge: the first frame's PNG header (IHDR width) holds it. A header that does
+	// not read as one is not in any shape.
+	const data = isUnresolvedBlobReference(first.data) ? resolveFrameData?.(first.data)?.read() : first.data;
+	const header = data === undefined ? undefined : Buffer.from(data.slice(0, 32), "base64");
+	return (
+		header !== undefined &&
+		header.length >= 24 &&
+		header.subarray(0, 8).equals(PNG_SIGNATURE) &&
+		header.toString("latin1", 12, 16) === "IHDR" &&
+		header.readUInt32BE(16) === shape.frameSize
+	);
 }
 
 /** One planned frame: the source slice and the shape (quality tier) to render. */
@@ -2126,6 +2229,12 @@ function planFrames(pages: readonly string[], shape: Shape): PlanFrame[] {
 	return pages.map(text => ({ text, shape }));
 }
 
+/** Align UTF-16 budget cuts to a Unicode scalar boundary. */
+function scalarBoundary(text: string, offset: number): number {
+	const unit = text.charCodeAt(offset);
+	return unit >= 0xdc00 && unit <= 0xdfff ? offset - 1 : offset;
+}
+
 /**
  * Lay out the accumulated archive `text` (oldest→newest) with text at both
  * chronological edges and images in the middle. One HQ-capacity stays verbatim
@@ -2140,8 +2249,8 @@ function planArchive(text: string, high: Shape, low: Shape, maxFrames: number): 
 		return { frames: [], textHead: text, textTail: "", keptText: text, truncatedChars: 0 };
 	}
 	if (maxFrames < 1) {
-		const textHead = text.slice(0, edgeCap);
-		const textTail = text.slice(text.length - edgeCap);
+		const textHead = text.slice(0, scalarBoundary(text, edgeCap));
+		const textTail = text.slice(scalarBoundary(text, text.length - edgeCap));
 		return {
 			frames: [],
 			textHead,
@@ -2151,9 +2260,11 @@ function planArchive(text: string, high: Shape, low: Shape, maxFrames: number): 
 		};
 	}
 
-	const textHead = text.slice(0, edgeCap);
-	const textTail = text.slice(text.length - edgeCap);
-	const imageText = text.slice(edgeCap, text.length - edgeCap);
+	const headEnd = scalarBoundary(text, edgeCap);
+	const tailStart = scalarBoundary(text, text.length - edgeCap);
+	const textHead = text.slice(0, headEnd);
+	const textTail = text.slice(tailStart);
+	const imageText = text.slice(headEnd, tailStart);
 	if (imageText.length === 0) {
 		return { frames: [], textHead: text, textTail: "", keptText: text, truncatedChars: 0 };
 	}
@@ -2193,14 +2304,16 @@ function planArchive(text: string, high: Shape, low: Shape, maxFrames: number): 
 	}
 
 	// Foveate the imaged middle: HQ edges, dense center, drop the oldest dense slice.
-	const capLo = geometry(low).capacity;
 	const imageEdgeFrames = Math.min(HQ_EDGE_FRAMES, Math.floor((maxFrames - 1) / 2));
 	const headPages = hiPages.slice(0, imageEdgeFrames);
 	const tailPages = imageEdgeFrames > 0 ? hiPages.slice(hiPages.length - imageEdgeFrames) : [];
 	const imageHead = headPages.join("");
 	const imageTail = tailPages.join("");
 	const middleSource = imageText.slice(imageHead.length, imageText.length - imageTail.length);
-	let middlePages = paginateCells(middleSource, capLo, geometry(low).cols, usesWideCells(low));
+	let middlePages =
+		low === high
+			? hiPages.slice(imageEdgeFrames, hiPages.length - imageEdgeFrames)
+			: paginateCells(middleSource, geometry(low).capacity, geometry(low).cols, usesWideCells(low));
 	const middleBudget = maxFrames - 2 * imageEdgeFrames;
 	let truncatedChars = 0;
 	let middleText = middleSource;
@@ -2515,7 +2628,8 @@ const COMPACT_LOOP_PHASE = "compaction.snapcompact";
  * of the archive as `[Summary of earlier history]` so no continuity is lost.
  *
  * Building the source and planning the layout run as separate
- * `compaction.snapcompact` loop phases with an event-loop turn between them.
+ * `compaction.snapcompact` loop phases with an event-loop turn between them;
+ * the font lookup between planning and rendering runs on a native worker.
  */
 export async function compact<TMessage = Message>(
 	preparation: CompactionPreparation<TMessage>,
@@ -2531,42 +2645,19 @@ export async function compact<TMessage = Message>(
 		const serialized = serializeConversation(llmMessages, options);
 		const previousArchive = getPreservedArchive(previousPreserveData);
 		const excludeThinking = options?.includeThinking === false;
-		const previousTextRaw =
-			excludeThinking && previousArchive
-				? sourceForReaderWithoutThinking(previousArchive)
-				: (previousArchive?.text ??
-					[previousArchive?.textHead, previousArchive?.textTail]
-						.filter((part): part is string => typeof part === "string" && part.length > 0)
-						.join(NEWLINE_GLYPH));
-		// Legacy archives may carry `¶think:` sections from before includeThinking
-		// existed, and any archive may carry an earlier summary's reasoning legend;
-		// scrub both when this compaction excludes thinking so the re-rendered
-		// archive stops replaying reasoning (issue #6093). They may also carry data
-		// URLs a pre-guard slice cut at any offset; heal those in archive context
-		// before the text is folded into the new source.
-		const previousTextHealed = elideDataUrls(previousTextRaw, "archive");
-		const previousText =
-			excludeThinking && previousTextHealed.length > 0
-				? textWithoutThinking(previousTextHealed)
-				: previousTextHealed;
-		const hasPreviousText = previousText.length > 0;
-		const includedPreviousSummary = !hasPreviousText && !!previousSummary;
-		const shapeProbeText = renderabilityProbeText(serialized, previousPreserveData, previousSummary);
-		const baseShape = options?.shape ?? resolveShapeForText(shapeProbeText, options?.model);
+		const { text: archiveText, includedPreviousSummary } = archiveSource(
+			serialized,
+			previousArchive,
+			previousSummary,
+			excludeThinking,
+		);
+		const baseShape = options?.shape ?? resolveShapeForText(archiveText, options?.model);
 		const frameSize = options?.frameSize ?? baseShape.frameSize;
 		const high = frameSize === baseShape.frameSize ? baseShape : { ...baseShape, frameSize };
-		const low = denseCompanion(high, options?.model?.api);
+		const low = denseCompanion(high, options?.model);
 		// The engine default caps archive growth; a caller-supplied maxFrames only
 		// lowers it further (an upper limit), never raising it past the default.
 		const maxFrames = Math.max(1, Math.min(options?.maxFrames ?? MAX_FRAMES_DEFAULT, MAX_FRAMES_DEFAULT));
-
-		let archiveText = normalize(serialized, { shape: high });
-
-		if (includedPreviousSummary && previousSummary) {
-			const lead = excludeThinking ? textWithoutThinking(previousSummary) : previousSummary;
-			const head = `${PREVIOUS_SUMMARY_HEAD} ${normalize(lead, { shape: high })}`;
-			archiveText = archiveText.length > 0 ? `${head} [Recent conversation] ${archiveText}` : head;
-		}
 
 		// An archive persisted without `text` (written before the text-first layout)
 		// holds its middle only as frames, which cannot be re-rendered: the new
@@ -2579,52 +2670,58 @@ export async function compact<TMessage = Message>(
 					(excludeThinking ? unscopedTailLength(previousArchive) : 0)
 				: 0);
 
-		// Re-compacting a snapcompacted history unfolds the prior archive's source
-		// text and treats it as one coherent transcript: the previous kept source
-		// ages in ahead of the new history, then the whole thing is re-rendered.
-		if (hasPreviousText) {
-			archiveText = archiveText.length > 0 ? `${previousText}${NEWLINE_GLYPH}${archiveText}` : previousText;
-		}
-		// Data URLs must never reach planArchive: its edge slices are structure-
-		// blind, and a split payload replays as broken image input on every later
-		// request. previousText is already strictly healed above; this source-mode
-		// pass covers intact URLs in fresh user/assistant text, which the
-		// serializer never truncates.
-		return { archiveText: elideDataUrls(archiveText), high, low, maxFrames, droppedChars, includedPreviousSummary };
+		return { archiveText, high, low, maxFrames, droppedChars, includedPreviousSummary };
 	});
 	await Bun.sleep(0);
 
-	const { high, includedPreviousSummary } = source;
-	const geo = geometry(high);
-	const planned = withLoopPhase(COMPACT_LOOP_PHASE, () => {
-		const layout = planArchive(source.archiveText, high, source.low, source.maxFrames);
-		// Re-render the planned frames, carrying any open dim span across every
-		// boundary: textHead → frames → textTail.
-		let dimOpen = layout.textHead.lastIndexOf(DIM_ON) > layout.textHead.lastIndexOf(DIM_OFF);
-		const newFrames: Promise<Frame>[] = [];
-		for (const planned of layout.frames) {
-			let pageText: string = dimOpen ? DIM_ON + planned.text : planned.text;
-			dimOpen = pageText.lastIndexOf(DIM_ON) > pageText.lastIndexOf(DIM_OFF);
-			if (planned.shape.stopwordDim) pageText = dimStopwords(pageText);
-			newFrames.push(
-				render(pageText, planned.shape).then(rendered => ({
-					data: rendered.data,
-					mimeType: "image/png",
-					cols: rendered.cols,
-					rows: rendered.rows,
-					chars: rendered.chars,
-					font: planned.shape.font,
-					variant: planned.shape.variant,
-					lineRepeat: planned.shape.lineRepeat,
-					...(planned.shape.columns === 2 ? { columns: 2 } : {}),
-					...(planned.shape.stopwordDim ? { stopwordDim: true } : {}),
-					...(planned.shape.imageDetail ? { detail: planned.shape.imageDetail } : {}),
-				})),
-			);
-		}
-		return { layout, newFrames, dimOpen };
-	});
-	const { layout, newFrames, dimOpen } = planned;
+	const { archiveText, high, includedPreviousSummary } = source;
+	const planned = archiveText
+		? withLoopPhase(COMPACT_LOOP_PHASE, () => planArchive(archiveText, high, source.low, source.maxFrames))
+		: undefined;
+	// Only the imaged middle needs a face. The text edges and the stored source keep every
+	// character, so a later compaction on a machine with more fonts still sees the original.
+	const fit = planned ? await fitForFrames(planned.frames.map(frame => frame.text).join("")) : null;
+	const { layout, newFrames, dimOpen } = withLoopPhase(
+		COMPACT_LOOP_PHASE,
+		(): { layout: ArchiveLayout; newFrames: Promise<Frame>[]; dimOpen: boolean } => {
+			const newFrames: Promise<Frame>[] = [];
+			if (!planned || !fit) {
+				const layout = {
+					frames: [],
+					textHead: archiveText,
+					textTail: "",
+					keptText: archiveText,
+					truncatedChars: 0,
+				};
+				return { layout, newFrames, dimOpen: false };
+			}
+			// Re-render the planned frames, carrying any open dim span across every
+			// boundary: textHead → frames → textTail.
+			let dimOpen = planned.textHead.lastIndexOf(DIM_ON) > planned.textHead.lastIndexOf(DIM_OFF);
+			for (const frame of planned.frames) {
+				let pageText: string = dimOpen ? DIM_ON + frame.text : frame.text;
+				dimOpen = pageText.lastIndexOf(DIM_ON) > pageText.lastIndexOf(DIM_OFF);
+				if (frame.shape.stopwordDim) pageText = dimStopwords(pageText);
+				newFrames.push(
+					renderWithFont(applyFit(pageText, fit), frame.shape, frame.shape.frameSize, fit.fontId).then(
+						rendered => ({
+							data: rendered.data,
+							mimeType: "image/png",
+							cols: rendered.cols,
+							rows: rendered.rows,
+							chars: rendered.chars,
+							variant: frame.shape.variant,
+							lineRepeat: frame.shape.lineRepeat,
+							...(frame.shape.columns === 2 ? { columns: 2 } : {}),
+							...(frame.shape.stopwordDim ? { stopwordDim: true } : {}),
+							...(frame.shape.imageDetail ? { detail: frame.shape.imageDetail } : {}),
+						}),
+					),
+				);
+			}
+			return { layout: planned, newFrames, dimOpen };
+		},
+	);
 	const truncatedChars = source.droppedChars + layout.truncatedChars;
 
 	const textHead = layout.textHead;
@@ -2633,11 +2730,13 @@ export async function compact<TMessage = Message>(
 
 	const frames = await Promise.all(newFrames);
 	const totalChars = frames.reduce((sum, frame) => sum + frame.chars, 0) + textChars;
-	const frameCols: number[] = [];
-	for (const frame of frames) {
-		if (!frameCols.includes(frame.cols)) frameCols.push(frame.cols);
+	// Every grid the frames are drawn in, in reading order: when a long
+	// archive's middle uses the dense companion, its rows (and, from a Claude
+	// shape, columns) differ from the edge frames'.
+	const grids: { cols: number; rows: number }[] = [];
+	for (const { cols, rows } of frames) {
+		if (!grids.some(grid => grid.cols === cols && grid.rows === rows)) grids.push({ cols, rows });
 	}
-	const summaryCols = frameCols.length > 0 ? frameCols.join(" or ") : geo.cols;
 
 	const { readFiles, modifiedFiles } = computeFileLists(fileOps);
 	const files = formatFileList(readFiles, modifiedFiles, fileOps.read);
@@ -2648,10 +2747,8 @@ export async function compact<TMessage = Message>(
 	} else {
 		summary = prompt.render(snapcompactSummaryPrompt, {
 			frameCount: frames.length,
-			multipleFrames: frames.length > 1,
 			docColumns: high.columns === 2,
-			cols: summaryCols,
-			rows: geo.rows,
+			grids,
 			sentenceInk: high.variant === "sent",
 			stopwordDimmed: high.stopwordDim === true,
 			lineRepeated: high.lineRepeat > 1,

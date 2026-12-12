@@ -1,9 +1,10 @@
 import { discoveryVocabulary } from "../src/compat/taxonomy";
 import {
 	getBracketStrippedModelIdCandidates,
-	getLongestModelLikeIdSegment,
 	getModelLikeIdSegments,
+	getScopedIdSuffixAlias,
 } from "../src/identity/id";
+import { shouldReplaceReference } from "../src/identity/reference";
 import type { Api, Model } from "../src/types";
 
 export type CanonicalModelSource = "override" | "bundled" | "heuristic" | "fallback";
@@ -70,26 +71,10 @@ const FAMILY_EXTRACTION_PATTERNS = [
 	new RegExp(`(?:^|[/:._-])((?:${FAMILY_TOKEN_ALTERNATION})[-a-z0-9.]+(?:[-_/][a-z0-9.]+)*)(?::|$)`, "i"),
 ] as const;
 
-function shouldReplaceReference(existing: Model<Api> | undefined, candidate: Model<Api>): boolean {
-	if (!existing) return true;
-	if (candidate.contextWindow !== existing.contextWindow) {
-		return (candidate.contextWindow ?? 0) > (existing.contextWindow ?? 0);
-	}
-	if (candidate.maxTokens !== existing.maxTokens) {
-		return (candidate.maxTokens ?? 0) > (existing.maxTokens ?? 0);
-	}
-	return existing.provider !== "openai" && candidate.provider === "openai";
-}
-
 function buildCanonicalSuffixAliasMap(references: ReadonlyMap<string, Model<Api>>): Map<string, string> {
 	const aliases = new Map<string, string>();
 	for (const reference of references.values()) {
-		const slashIndex = reference.id.lastIndexOf("/");
-		if (slashIndex === -1) {
-			continue;
-		}
-		const suffix = reference.id.slice(slashIndex + 1);
-		const alias = getLongestModelLikeIdSegment(suffix);
+		const alias = getScopedIdSuffixAlias(reference.id);
 		if (!alias) {
 			continue;
 		}
@@ -110,7 +95,7 @@ export function buildCanonicalReferenceData(models: Iterable<Model<Api>>): Canon
 	const references = new Map<string, Model<Api>>();
 	for (const candidate of models) {
 		const existing = references.get(candidate.id);
-		if (shouldReplaceReference(existing, candidate)) {
+		if (shouldReplaceReference(existing, candidate, false)) {
 			references.set(candidate.id, candidate);
 		}
 	}

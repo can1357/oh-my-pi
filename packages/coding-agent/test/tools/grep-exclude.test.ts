@@ -2,10 +2,10 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { GrepTool } from "../../src/tools/grep";
+import { toolSession } from "../helpers/ucodingagen7";
 
 describe("grep `!glob` exclusions", () => {
 	let cwd: string;
@@ -13,13 +13,7 @@ describe("grep `!glob` exclusions", () => {
 
 	beforeEach(async () => {
 		cwd = await fs.mkdtemp(path.join(os.tmpdir(), "pi-grep-exclude-"));
-		const session: ToolSession = {
-			cwd,
-			hasUI: false,
-			getSessionFile: () => null,
-			getSessionSpawns: () => "*",
-			settings: Settings.isolated(),
-		};
+		const session: ToolSession = toolSession(cwd, { getSessionSpawns: () => "*" });
 		tool = new GrepTool(session);
 		for (const name of [
 			"src/app.ts",

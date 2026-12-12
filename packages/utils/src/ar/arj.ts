@@ -1,28 +1,16 @@
-import { readUInt16LE, readUInt32LE } from "./bytes";
+import { assertByteRange, readUInt16LE, readUInt32LE } from "./bytes";
 import { crc32 } from "./checksums";
 import { ArchiveError } from "./error";
-import { assertArchiveMemberSizeField, assertEntryCount, assertIndexSize, assertInMemorySize } from "./limits";
-import { decompressLhStatic, dosTimeToMs } from "./lzh";
+import { assertArchiveMemberSizeField, assertEntryCount, assertIndexSize } from "./limits";
+import { decompressLhStatic, dosTimeToMs, MsbBitReader } from "./lzh";
 import { assertArchivePathBytes, assertArchivePathString, normalizeArchiveEntryPath } from "./paths";
-import { type ByteSource, readAllBytes } from "./source";
+import { type ByteSource, readWholeArchive } from "./source";
 import type { ArchiveIndexEntry, FormatReader, FormatReadOptions, MemberSource } from "./types";
 
 const ARJ_SIGNATURE_0 = 0x60;
 const ARJ_SIGNATURE_1 = 0xea;
 const ARJ_MAX_BASIC_HEADER = 2600;
 const LEGACY_DECODER = new TextDecoder("windows-1252");
-
-function assertRange(bytes: Uint8Array, start: number, end: number, what: string): void {
-	if (
-		!Number.isSafeInteger(start) ||
-		!Number.isSafeInteger(end) ||
-		start < 0 ||
-		end < start ||
-		end > bytes.byteLength
-	) {
-		throw new ArchiveError(`Invalid ARJ archive: truncated ${what}`);
-	}
-}
 
 function readCString(bytes: Uint8Array, start: number, end: number, field: string): { value: string; next: number } {
 	let terminator = start;
@@ -40,7 +28,7 @@ interface ArjBlock {
 }
 
 function parseArjBlock(bytes: Uint8Array, offset: number, options: FormatReadOptions): ArjBlock {
-	assertRange(bytes, offset, offset + 4, "header signature");
+	assertByteRange(bytes, offset, offset + 4, "header signature", "ARJ");
 	if (bytes[offset] !== ARJ_SIGNATURE_0 || bytes[offset + 1] !== ARJ_SIGNATURE_1) {
 		throw new ArchiveError("Invalid ARJ header signature");
 	}
@@ -50,19 +38,19 @@ function parseArjBlock(bytes: Uint8Array, offset: number, options: FormatReadOpt
 	if (bodySize < 30 || bodySize > ARJ_MAX_BASIC_HEADER) throw new ArchiveError("Invalid ARJ basic header size");
 	const bodyStart = offset + 4;
 	const bodyEnd = bodyStart + bodySize;
-	assertRange(bytes, bodyStart, bodyEnd + 4, "basic header");
+	assertByteRange(bytes, bodyStart, bodyEnd + 4, "basic header", "ARJ");
 	if (crc32(bytes.subarray(bodyStart, bodyEnd)) !== readUInt32LE(bytes, bodyEnd)) {
 		throw new ArchiveError("Invalid ARJ basic header CRC32");
 	}
 	let cursor = bodyEnd + 4;
 	let extensionCount = 0;
 	for (;;) {
-		assertRange(bytes, cursor, cursor + 2, "extended header size");
+		assertByteRange(bytes, cursor, cursor + 2, "extended header size", "ARJ");
 		const extensionSize = readUInt16LE(bytes, cursor);
 		cursor += 2;
 		if (extensionSize === 0) break;
 		if (++extensionCount > 65_535) throw new ArchiveError("Invalid ARJ archive: too many extended headers");
-		assertRange(bytes, cursor, cursor + extensionSize + 4, "extended header");
+		assertByteRange(bytes, cursor, cursor + extensionSize + 4, "extended header", "ARJ");
 		if (crc32(bytes.subarray(cursor, cursor + extensionSize)) !== readUInt32LE(bytes, cursor + extensionSize)) {
 			throw new ArchiveError("Invalid ARJ extended header CRC32");
 		}
@@ -72,35 +60,8 @@ function parseArjBlock(bytes: Uint8Array, offset: number, options: FormatReadOpt
 	return { bodyStart, bodySize, nextOffset: cursor, metadataSize: cursor - offset, isEnd: false };
 }
 
-class ArjBitReader {
-	readonly #bytes: Uint8Array;
-	#position = 0;
-
-	constructor(bytes: Uint8Array) {
-		this.#bytes = bytes;
-	}
-
-	read(count: number): number {
-		if (!Number.isInteger(count) || count < 0 || count > 24 || this.#position + count > this.#bytes.byteLength * 8) {
-			throw new ArchiveError("Invalid ARJ method-4 compressed data: truncated bitstream");
-		}
-		let value = 0;
-		for (let index = 0; index < count; index++) {
-			const position = this.#position++;
-			value = value * 2 + ((this.#bytes[position >>> 3]! >>> (7 - (position & 7))) & 1);
-		}
-		return value;
-	}
-
-	assertZeroPadding(): void {
-		while (this.#position < this.#bytes.byteLength * 8) {
-			if (this.read(1) !== 0) throw new ArchiveError("Invalid ARJ method-4 compressed data: non-zero trailing bits");
-		}
-	}
-}
-
 function decompressArjMethod4(packed: Uint8Array, outSize: number): Uint8Array {
-	const reader = new ArjBitReader(packed);
+	const reader = new MsbBitReader(packed, "ARJ method-4");
 	const output = new Uint8Array(outSize);
 	let outputPosition = 0;
 	while (outputPosition < outSize) {
@@ -208,15 +169,7 @@ export const readArj: FormatReader = async (
 	source: ByteSource,
 	options: FormatReadOptions,
 ): Promise<ArchiveIndexEntry[]> => {
-	assertInMemorySize(source.size, options.limits);
-	let bytes: Uint8Array;
-	try {
-		bytes = await readAllBytes(source);
-	} catch (error) {
-		if (error instanceof ArchiveError) throw error;
-		throw new ArchiveError(`Unable to read ARJ archive: ${error instanceof Error ? error.message : String(error)}`);
-	}
-	if (bytes.byteLength !== source.size) throw new ArchiveError("Invalid ARJ archive: truncated data");
+	const bytes = await readWholeArchive(source, options.limits, "ARJ");
 	if (!sniffArj(bytes)) throw new ArchiveError("Invalid ARJ archive header");
 
 	const main = parseArjBlock(bytes, 0, options);
@@ -267,7 +220,7 @@ export const readArj: FormatReader = async (
 		assertArchivePathString(rawPath, "member path", options.limits.maxPathBytes);
 		assertArchiveMemberSizeField(size, rawPath || "<unnamed>");
 		const dataStart = block.nextOffset;
-		assertRange(bytes, dataStart, dataStart + packedSize, "member data");
+		assertByteRange(bytes, dataStart, dataStart + packedSize, "member data", "ARJ");
 		offset = dataStart + packedSize;
 		const path = normalizeArchiveEntryPath(rawPath);
 		if (!path) continue;

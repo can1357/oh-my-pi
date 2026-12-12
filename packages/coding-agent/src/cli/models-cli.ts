@@ -1,32 +1,25 @@
 /**
- * `omp models` — list, search, and refresh available models.
- *
- * Subcommands:
- * - `ls` (default): list available chat models grouped by provider.
- * - `find <substring>`: list models of the selected kind whose provider, id, or name contains the substring.
- * - `refresh`: force an online catalog re-fetch (ignoring the model cache TTL),
- *   then list. This is the supported replacement for `rm -rf ~/.omp/models.db`
- *   when a provider ships a new model that the 24h cache has not picked up yet.
- *
- * `ls`/`find` use the cache when fresh (`online-if-uncached`); only `refresh`
- * forces the network (`online`).
+ * `omp models` — list (`ls`, default), search (`find <substring>`), and `refresh` available models.
+ * `ls`/`find` use the cache when fresh (`online-if-uncached`); only `refresh` forces the network
+ * (`online`), the supported replacement for deleting `~/.omp/models.db` when the 24h cache lags.
  */
-import type { Api, Effort, Model } from "@oh-my-pi/pi-ai";
+import type { Api, Model } from "@oh-my-pi/pi-ai";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { getEffectiveTokenCost, getModelPricingStatus } from "@oh-my-pi/pi-catalog/models";
 import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
-import { type ModelKind, type ModelPricingStatus, modelKind } from "@oh-my-pi/pi-catalog/types";
-import { formatNumber, getProjectDir } from "@oh-my-pi/pi-utils";
+import { type ModelKind, modelKind } from "@oh-my-pi/pi-catalog/types";
+import { formatNumber, getProjectDir, isRecord } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import type { ConfigError } from "../config/config-file";
 import { ModelRegistry } from "../config/model-registry";
+import { SKIPPED_MODELS_CONFIG_ENTRIES_STAGE } from "../config/models-config";
+import { setCommandConfigValuesEnabled } from "../config/resolve-config-value";
 import { Settings } from "../config/settings";
 import { discoverAndLoadExtensions, ExtensionRunner, emitSessionShutdownEvent } from "../extensibility/extensions";
-import { discoverAuthStorage } from "../sdk";
+import { cfgDisabledExtensions, cfgExtensions } from "../extensibility/settings";
+import { discoverSessionAuthStorage as discoverAuthStorage } from "../session/auth-broker-config";
 import { SessionManager } from "../session/session-manager";
 import { EventBus } from "../utils/event-bus";
-
-import { cfgDisabledExtensions, cfgExtensions } from "../extensibility/settings";
 
 export type ModelsAction = "ls" | "find" | "refresh";
 
@@ -47,17 +40,8 @@ export interface ModelsCommandArgs {
 	};
 }
 
-/**
- * Known action keywords. Any other first token (e.g. `openai-codex`) is treated
- * as a provider/substring filter for the default `ls` view, so every provider
- * name doubles as an `omp models <provider>` shortcut.
- */
-const KNOWN_ACTIONS: Record<string, ModelsAction> = {
-	ls: "ls",
-	list: "ls",
-	find: "find",
-	refresh: "refresh",
-};
+/** Action keywords; any other first token (e.g. `openai-codex`) filters the `ls` view, so `omp models <provider>` works. */
+const KNOWN_ACTIONS: Record<string, ModelsAction> = { ls: "ls", list: "ls", find: "find", refresh: "refresh" };
 
 /** Resolve the two positional args into an action + filter (provider names fall through to `ls`). */
 export function resolveModelsArgs(
@@ -65,42 +49,11 @@ export function resolveModelsArgs(
 	second: string | undefined,
 ): { action: ModelsAction; pattern: string | undefined } {
 	const known = first === undefined ? undefined : KNOWN_ACTIONS[first];
-	if (known) {
-		return { action: known, pattern: second };
-	}
-	return { action: "ls", pattern: first };
-}
-
-interface ModelJson {
-	provider: string;
-	kind: ModelKind;
-	id: string;
-	selector: string;
-	name: string;
-	contextWindow: number | null;
-	maxTokens: number | null;
-	reasoning: boolean;
-	/** Supported thinking efforts when the model thinks, otherwise null. */
-	thinking: readonly Effort[] | null;
-	input: ("text" | "image")[];
-	cost: Model<Api>["cost"];
-	pricingStatus: ModelPricingStatus;
-}
-
-interface ModelsJson {
-	models: ModelJson[];
+	return known ? { action: known, pattern: second } : { action: "ls", pattern: first };
 }
 
 function writeLine(line = ""): void {
 	process.stdout.write(`${line}\n`);
-}
-
-function writeModelsConfigError(error: Error): void {
-	writeLine(chalk.yellow("Warning: models.yml validation failed — custom providers disabled"));
-	for (const line of error.message.split("\n")) {
-		writeLine(`  ${line}`);
-	}
-	writeLine();
 }
 
 function formatLimit(n: number | null): string {
@@ -108,12 +61,11 @@ function formatLimit(n: number | null): string {
 }
 
 function byProviderThenId(left: Model<Api>, right: Model<Api>): number {
-	const providerCmp = left.provider.localeCompare(right.provider);
-	if (providerCmp !== 0) return providerCmp;
-	return left.id.localeCompare(right.id);
+	return left.provider.localeCompare(right.provider) || left.id.localeCompare(right.id);
 }
 
-function toModelJson(model: Model<Api>): ModelJson {
+/** One `--json` row; `compat` holds sparse overrides in force with `extraBody` values redacted, null when none. */
+function toModelJson(model: Model<Api>) {
 	// Scalar legs report the card in force now, not the one current when the row was built.
 	const { input, output, cacheRead, cacheWrite } = getEffectiveTokenCost(model.cost);
 	return {
@@ -129,70 +81,71 @@ function toModelJson(model: Model<Api>): ModelJson {
 		input: model.input,
 		cost: { ...model.cost, input, output, cacheRead, cacheWrite },
 		pricingStatus: getModelPricingStatus(model),
+		compat: compatOverridesJson(model.compatConfig),
 	};
 }
 
-type ColumnAlign = "left" | "right";
-
-interface BoxColumn {
-	header: string;
-	align?: ColumnAlign;
+/** `extraBody` may carry credentials, so only its keys are reported. */
+function compatOverridesJson(config: object | undefined): Record<string, unknown> | null {
+	if (!config || !Object.keys(config).length) return null;
+	const out = redactCompatBody(config);
+	if (isRecord(out.whenThinking)) out.whenThinking = redactCompatBody(out.whenThinking);
+	return out;
 }
 
-/** Right- or left-pad a plain (ANSI-free) cell to `width` display columns. */
-function padCell(text: string, width: number, align: ColumnAlign = "left"): string {
-	const space = width - Bun.stringWidth(text);
-	if (space <= 0) return text;
-	const fill = " ".repeat(space);
-	return align === "right" ? fill + text : text + fill;
+function redactCompatBody(config: object): Record<string, unknown> {
+	const out: Record<string, unknown> = { ...config };
+	if (isRecord(out.extraBody)) {
+		out.extraBody = Object.fromEntries(Object.keys(out.extraBody).map(key => [key, "[redacted]"]));
+	}
+	return out;
 }
 
-/**
- * Render `rows` as a box-drawing table. Cells must be plain text (no ANSI); the
- * header row is bolded and the borders dimmed (both no-ops on non-TTY output).
- */
-function boxTable(columns: BoxColumn[], rows: string[][]): string[] {
-	const widths = columns.map((column, index) =>
-		Math.max(Bun.stringWidth(column.header), ...rows.map(row => Bun.stringWidth(row[index] ?? ""))),
+const MODEL_COLUMNS: readonly { header: string; right?: boolean }[] = [
+	{ header: "model" },
+	{ header: "context", right: true },
+	{ header: "max-out", right: true },
+	{ header: "thinking" },
+	{ header: "images" },
+];
+
+/** Box-drawing table of plain-text (ANSI-free) cells; bold header and dim borders are no-ops off a TTY. */
+function boxTable(rows: string[][]): string[] {
+	const widths = MODEL_COLUMNS.map((column, index) =>
+		Math.max(Bun.stringWidth(column.header), ...rows.map(row => Bun.stringWidth(row[index]!))),
 	);
 	const bar = chalk.dim("│");
-	const segments = widths.map(width => "─".repeat(width + 2));
+	const rule = (left: string, middle: string, right: string) =>
+		chalk.dim(`${left}${widths.map(width => "─".repeat(width + 2)).join(middle)}${right}`);
 	const renderRow = (cells: string[], bold: boolean): string => {
-		const padded = columns.map((column, index) => {
-			const cell = padCell(cells[index] ?? "", widths[index]!, column.align);
-			return bold ? chalk.bold(cell) : cell;
+		const padded = MODEL_COLUMNS.map((column, index) => {
+			const cell = cells[index]!;
+			const fill = " ".repeat(Math.max(0, widths[index]! - Bun.stringWidth(cell)));
+			const aligned = column.right ? fill + cell : cell + fill;
+			return bold ? chalk.bold(aligned) : aligned;
 		});
 		return `${bar} ${padded.join(` ${bar} `)} ${bar}`;
 	};
-	const lines = [chalk.dim(`┌${segments.join("┬")}┐`)];
-	lines.push(
+	return [
+		rule("┌", "┬", "┐"),
 		renderRow(
-			columns.map(column => column.header),
+			MODEL_COLUMNS.map(column => column.header),
 			true,
 		),
-	);
-	lines.push(chalk.dim(`├${segments.join("┼")}┤`));
-	for (const row of rows) {
-		lines.push(renderRow(row, false));
-	}
-	lines.push(chalk.dim(`└${segments.join("┴")}┘`));
-	return lines;
+		rule("├", "┼", "┤"),
+		...rows.map(row => renderRow(row, false)),
+		rule("└", "┴", "┘"),
+	];
 }
 
-/**
- * The two registry reads the listing performs. Structural so the renderer can be
- * exercised without booting a full {@link ModelRegistry}.
- */
+/** The two registry reads the listing performs; structural so rendering needs no full {@link ModelRegistry}. */
 export interface ModelsListingSource {
 	/** Return models available for the selected catalog kind, or every kind for `all`. */
 	getAvailable(kind?: ModelKind | "all"): Model<Api>[];
 	getError(): ConfigError | undefined;
 }
 
-/**
- * Render `omp models ls`/`find` as one box table per provider, selecting chat
- * models by default or the caller-requested catalog kind.
- */
+/** Render `omp models ls`/`find` as one box table per provider, for chat models by default or the requested kind. */
 export function renderProviderModels(
 	source: ModelsListingSource,
 	action: ModelsAction,
@@ -202,45 +155,34 @@ export function renderProviderModels(
 ): void {
 	const available = source.getAvailable(kind);
 	const needle = pattern?.toLowerCase();
-	let filtered = available;
-
-	if (needle) {
-		let exactFound = false;
-		if (action !== "find") {
-			const exact = available.filter(m => m.provider.toLowerCase() === needle);
-			if (exact.length > 0) {
-				filtered = exact;
-				exactFound = true;
-			}
-		}
-		if (!exactFound) {
-			filtered = available.filter(
-				model =>
-					model.id.toLowerCase().includes(needle) ||
-					model.provider.toLowerCase().includes(needle) ||
-					`${model.provider}/${model.id}`.toLowerCase().includes(needle) ||
-					model.name.toLowerCase().includes(needle),
-			);
-		}
-	}
-
+	// `ls <provider>` prefers an exact provider match; otherwise (and always for `find`) match by substring.
+	const exact = needle && action !== "find" ? available.filter(m => m.provider.toLowerCase() === needle) : [];
+	const filtered = !needle
+		? available
+		: exact.length > 0
+			? exact
+			: available.filter(
+					model =>
+						`${model.provider}/${model.id}`.toLowerCase().includes(needle) ||
+						model.name.toLowerCase().includes(needle),
+				);
+	const sorted = filtered.toSorted(byProviderThenId);
 	const configError = source.getError();
+	const configWarning =
+		configError?.other?.stage === SKIPPED_MODELS_CONFIG_ENTRIES_STAGE
+			? "Warning: models.yml validation failed — the entries named below were skipped"
+			: "Warning: models.yml validation failed — custom providers disabled";
 
 	if (json) {
-		if (configError) {
-			process.stderr.write(
-				`Warning: models.yml validation failed — custom providers disabled\n${configError.message}\n`,
-			);
-		}
-		const output: ModelsJson = { models: filtered.slice().sort(byProviderThenId).map(toModelJson) };
-		writeLine(JSON.stringify(output));
+		if (configError) process.stderr.write(`${configWarning}\n${configError.message}\n`);
+		writeLine(JSON.stringify({ models: sorted.map(toModelJson) }));
 		return;
 	}
-
 	if (configError) {
-		writeModelsConfigError(configError);
+		writeLine(chalk.yellow(configWarning));
+		for (const line of configError.message.split("\n")) writeLine(`  ${line}`);
+		writeLine();
 	}
-
 	if (available.length === 0) {
 		writeLine("No models available. Set API keys in environment variables.");
 		return;
@@ -250,19 +192,8 @@ export function renderProviderModels(
 		return;
 	}
 
-	// One section per provider: bold heading + a box table of that provider's models.
-	const byProvider = new Map<string, Model<Api>[]>();
-	for (const model of filtered.slice().sort(byProviderThenId)) {
-		let group = byProvider.get(model.provider);
-		if (!group) {
-			group = [];
-			byProvider.set(model.provider, group);
-		}
-		group.push(model);
-	}
-
 	let firstProvider = true;
-	for (const [provider, models] of byProvider) {
+	for (const [provider, models] of Map.groupBy(sorted, model => model.provider)) {
 		if (!firstProvider) writeLine();
 		firstProvider = false;
 		writeLine(`${chalk.bold.cyan(provider)} ${chalk.dim(`(${models.length})`)}`);
@@ -275,26 +206,14 @@ export function renderProviderModels(
 			// models the catalog marks text-only (`compat.stripImageInput`, #9697).
 			sendsImageInputOnWire(model) ? "yes" : "no",
 		]);
-		for (const line of boxTable(
-			[
-				{ header: "model" },
-				{ header: "context", align: "right" },
-				{ header: "max-out", align: "right" },
-				{ header: "thinking" },
-				{ header: "images" },
-			],
-			rows,
-		)) {
-			writeLine(line);
-		}
+		for (const line of boxTable(rows)) writeLine(line);
 	}
 }
 
 /**
- * Options for {@link runModelsListing}: render the catalog from a caller-supplied
- * registry. Loads extensions (CLI `-e` paths and configured `settings.extensions`)
- * and discovers their providers before rendering so extension-contributed models
- * appear (issue #905). The caller is responsible for refreshing built-in providers.
+ * Options for {@link runModelsListing}: render the catalog from a caller-supplied registry after loading
+ * extensions (CLI `-e` paths and `settings.extensions`) and discovering their providers (issue #905).
+ * The caller is responsible for refreshing built-in providers.
  */
 export interface RunModelsListingOptions {
 	modelRegistry: ModelRegistry;
@@ -315,54 +234,33 @@ export interface RunModelsListingOptions {
 }
 
 export async function runModelsListing(options: RunModelsListingOptions): Promise<void> {
-	const {
-		modelRegistry,
-		cwd,
-		action = "ls",
-		pattern,
-		json = false,
-		kind = "chat",
-		additionalExtensionPaths = [],
-		settingsExtensions = [],
-		disabledExtensionIds = [],
-		disableExtensionDiscovery = false,
-	} = options;
-
-	const eventBus = new EventBus();
-	const configuredPaths = disableExtensionDiscovery
-		? additionalExtensionPaths
-		: [...additionalExtensionPaths, ...settingsExtensions];
+	const { modelRegistry, cwd, action = "ls", additionalExtensionPaths = [] } = options;
+	const discover = !options.disableExtensionDiscovery;
 	const extensionsResult = await discoverAndLoadExtensions(
-		configuredPaths,
+		discover ? [...additionalExtensionPaths, ...(options.settingsExtensions ?? [])] : additionalExtensionPaths,
 		cwd,
-		eventBus,
-		disableExtensionDiscovery ? undefined : disabledExtensionIds,
-		{ ambient: !disableExtensionDiscovery, includeAmbientHooks: false },
+		new EventBus(),
+		discover ? (options.disabledExtensionIds ?? []) : undefined,
+		{ ambient: discover, includeAmbientHooks: false },
 	);
+	const { extensions, runtime, errors } = extensionsResult;
 	const extensionRunner =
-		extensionsResult.extensions.length > 0
-			? new ExtensionRunner(
-					extensionsResult.extensions,
-					extensionsResult.runtime,
-					cwd,
-					SessionManager.inMemory(cwd),
-					modelRegistry,
-				)
+		extensions.length > 0
+			? new ExtensionRunner(extensions, runtime, cwd, SessionManager.inMemory(cwd), modelRegistry)
 			: undefined;
 
 	try {
-		for (const { path: extPath, error } of extensionsResult.errors) {
+		for (const { path: extPath, error } of errors) {
 			process.stderr.write(`Failed to load extension: ${extPath}: ${error}\n`);
 		}
-
 		// Mirror sdk.ts: drain pending provider registrations into the registry.
-		const activeSources = extensionsResult.extensions.map(extension => extension.path);
+		const activeSources = extensions.map(extension => extension.path);
 		modelRegistry.syncExtensionSources(activeSources);
 		modelRegistry.clearSourceRegistrations(new Set(activeSources));
-		for (const { name, config, sourceId } of extensionsResult.runtime.pendingProviderRegistrations) {
+		for (const { name, config, sourceId } of runtime.pendingProviderRegistrations) {
 			modelRegistry.registerProvider(name, config, sourceId);
 		}
-		extensionsResult.runtime.pendingProviderRegistrations = [];
+		runtime.pendingProviderRegistrations = [];
 		// Discover runtime (extension) provider catalogs now that they are registered.
 		await modelRegistry.refreshRuntimeProviders(action === "refresh" ? "online" : "online-if-uncached");
 
@@ -370,62 +268,61 @@ export async function runModelsListing(options: RunModelsListingOptions): Promis
 			process.stderr.write(`${chalk.yellow(`Warning: ${warning}`)}\n`);
 		}
 		// A failed fetch otherwise looks identical to a provider with no models.
-		for (const { provider, status, error } of modelRegistry.getRuntimeDiscoveryFailures()) {
+		for (const { provider, status, error } of modelRegistry.getDiscoveryFailures({
+			runtimeOnly: action !== "refresh",
+		})) {
 			const detail = error?.replace(/\s+/g, " ").trim();
 			process.stderr.write(
 				`${chalk.yellow(`Warning: ${provider} model discovery failed (${status}): ${detail}`)}\n`,
 			);
 		}
-		renderProviderModels(modelRegistry, action, pattern, json, kind);
+		renderProviderModels(modelRegistry, action, options.pattern, options.json ?? false, options.kind ?? "chat");
 	} finally {
 		await emitSessionShutdownEvent(extensionRunner);
 	}
 }
 
 /**
- * Entry point for the standalone `omp models` command: bootstraps auth storage,
- * settings, and the model registry, force/cache-refreshes built-in providers per
- * the chosen action, then delegates to {@link runModelsListing}.
+ * Entry point for the standalone `omp models` command: bootstraps auth storage, settings, and the
+ * model registry, force/cache-refreshes built-in providers per action, then runs {@link runModelsListing}.
  */
-export async function runModelsCommand(command: ModelsCommandArgs): Promise<void> {
-	const { action, pattern } = command;
-	const json = command.flags.json ?? false;
-	const kind = command.flags.kind ?? "chat";
-
-	if (action === "find" && (!pattern || pattern.trim().length === 0)) {
+export async function runModelsCommand({ action, pattern, flags }: ModelsCommandArgs): Promise<void> {
+	if (action === "find" && !pattern?.trim()) {
 		process.stderr.write("`omp models find` requires a search substring, e.g. `omp models find minimax`\n");
 		process.exitCode = 1;
 		return;
 	}
 
 	const cwd = getProjectDir();
-	const settings = await Settings.init({ cwd, configFiles: command.flags.config });
+	const settings = await Settings.init({ cwd, configFiles: flags.config });
 	const authStorage = await discoverAuthStorage(undefined, { settings });
+	const refresh = action === "refresh";
+	// Listing is metadata-only: never run `!command` API keys or headers. Only an
+	// explicit `refresh` may mint command-backed credentials for live discovery.
+	if (!refresh) setCommandConfigValuesEnabled(false);
 	try {
 		const modelRegistry = new ModelRegistry(authStorage);
-
-		if (action === "refresh" && !json && process.stderr.isTTY) {
+		if (refresh && !flags.json && process.stderr.isTTY) {
 			process.stderr.write("Refreshing models from all providers…\n");
 		}
 		await modelRegistry.refresh(
-			action === "refresh" ? "online" : "online-if-uncached",
-			action === "refresh" ? { refreshCommandCredentials: true } : undefined,
+			refresh ? "online" : "online-if-uncached",
+			refresh ? { refreshCommandCredentials: true } : undefined,
 		);
-
-		const cliExtensionPaths = command.flags.extensions ?? [];
 		await runModelsListing({
 			modelRegistry,
 			cwd,
 			action,
 			pattern,
-			json,
-			kind,
-			additionalExtensionPaths: cliExtensionPaths,
+			json: flags.json ?? false,
+			kind: flags.kind ?? "chat",
+			additionalExtensionPaths: flags.extensions ?? [],
 			settingsExtensions: cfgExtensions.get(settings),
 			disabledExtensionIds: cfgDisabledExtensions.get(settings),
-			disableExtensionDiscovery: Boolean(command.flags.noExtensions),
+			disableExtensionDiscovery: Boolean(flags.noExtensions),
 		});
 	} finally {
+		setCommandConfigValuesEnabled(true);
 		authStorage.close();
 	}
 }

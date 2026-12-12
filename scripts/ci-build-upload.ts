@@ -8,7 +8,8 @@
 // Usage:
 //   bun scripts/ci-build-upload.ts <tag> <file>...    # all 8 release binaries
 // The viewer is read from packages/coding-agent/export-assets and must exactly
-// match src/export/html/viewer.generated.json before any network request.
+// match the src/export/html/viewer.generated.json generated with it (both come
+// from the linux-x64 release_binary leg) before any network request.
 //
 // Runs in ci.yml's `release_build` job (which npm and the Homebrew tap wait
 // for), on the binaries this run built. Requests the job's GitHub OIDC token
@@ -19,14 +20,34 @@
 // PUTs each file to its presigned R2 URL, then publishes the build. Any non-2xx
 // answer fails the run.
 //
+// Before anything is sent, the build's manifest (product, version, channel,
+// source, every file's target/size/sha256; packages/coding-agent/src/cli/build-manifest.ts)
+// is signed with Stencil Labs' Cloud KMS key (scripts/codesign.ts, the job's
+// OIDC token) and checked against the keys clients pin. The manifest and its
+// signature ship as two more web files, which updaters fetch from
+// /web/omp/<version>/ and trust instead of the service's answer. A build that
+// cannot be signed is not published.
+//
 // Environment:
 //   ACTIONS_ID_TOKEN_REQUEST_URL / ACTIONS_ID_TOKEN_REQUEST_TOKEN  set by Actions
+//   GITHUB_SHA / GITHUB_REPOSITORY  the manifest's source, set by Actions
 //   BUILD_URL       service origin (default https://build.stencil.so)
 // Uploads go through `curl`.
 
+import * as fs from "node:fs/promises";
+import * as os from "node:os";
 import * as path from "node:path";
 import { $ } from "bun";
+import {
+	type BuildManifest,
+	buildManifestFileNames,
+	buildManifestMessage,
+	encodeBuildManifest,
+	STENCIL_RELEASE_KEYS,
+	verifyBuildManifest,
+} from "../packages/coding-agent/src/cli/build-manifest";
 import { enumerateChangelogVersions } from "./ci-release-notes";
+import { stencilSigner } from "./codesign";
 
 const PRODUCT = "omp";
 const AUDIENCE = "build.stencil.so";
@@ -147,6 +168,45 @@ async function describeViewer(): Promise<{ file: string; entry: BuildFile }> {
 	};
 }
 
+/**
+ * Sign the manifest of `described` with the Stencil key, check it the way clients
+ * do, and write the manifest and its signature as web files to upload.
+ */
+async function signManifest(
+	version: string,
+	channel: Channel,
+	described: readonly BuildFile[],
+): Promise<{ file: string; entry: BuildFile }[]> {
+	const commit = process.env.GITHUB_SHA ?? "";
+	const repo = process.env.GITHUB_REPOSITORY ?? "";
+	if (!/^[0-9a-f]{40}$/.test(commit) || !repo) throw new Error("GITHUB_SHA/GITHUB_REPOSITORY unset: run in Actions");
+	const manifest: BuildManifest = {
+		product: PRODUCT,
+		version,
+		channel,
+		source: `${repo}@${commit}`,
+		files: described.map(d => ({ name: d.name, target: `${d.platform}-${d.arch}`, size: d.size, sha256: d.sha256 })),
+	};
+	const bytes = encodeBuildManifest(manifest);
+	const signature = await (await stencilSigner()).signMessage(buildManifestMessage(bytes));
+	verifyBuildManifest(bytes, signature, STENCIL_RELEASE_KEYS);
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-build-manifest-"));
+	const names = buildManifestFileNames(PRODUCT);
+	const signed: { file: string; entry: BuildFile }[] = [];
+	for (const [name, data] of [
+		[names.manifest, bytes],
+		[names.signature, signature],
+	] as const) {
+		const file = path.join(dir, name);
+		await Bun.write(file, data);
+		signed.push({
+			file,
+			entry: { name, platform: "web", arch: "wasm32", kind: "web", ...(await fingerprint(file)) },
+		});
+	}
+	return signed;
+}
+
 /** fetch() that throws with the response body on any non-2xx answer. */
 async function request(what: string, url: string, init: RequestInit, attempts = 1): Promise<Response> {
 	for (let attempt = 1; ; attempt++) {
@@ -209,6 +269,11 @@ async function main(): Promise<void> {
 	described.push(viewer.entry);
 	files.push(viewer.file);
 	console.log(`${viewer.entry.name}\tweb-wasm32\t${viewer.entry.size}\t${viewer.entry.sha256}`);
+	for (const signed of await signManifest(version, channel, described)) {
+		described.push(signed.entry);
+		files.push(signed.file);
+		console.log(`${signed.entry.name}\tweb-wasm32\t${signed.entry.size}\t${signed.entry.sha256}`);
+	}
 	const notes = releaseNotes(await Bun.file(CHANGELOG).text(), version);
 
 	const token = await oidcToken();

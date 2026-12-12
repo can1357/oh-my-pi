@@ -1,4 +1,4 @@
-Folder: {{folder}}{{#if summary}} — {{summary}}{{/if}}
-{{#each entries}}  - {{this}}
-{{/each}}{{#if more}}  … {{more}}
-{{/if}}
+Folder: {{folder}}{% if summary %} — {{summary}}{% endif %}
+{% for entry in entries %}  - {{ entry }}
+{% endfor %}{% if more %}  … {{more}}
+{% endif %}

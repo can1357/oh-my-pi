@@ -9,7 +9,7 @@
  *
  * Implementations: `server.ts` (daemon), `client.ts` ({@link DaemonClient}).
  */
-import type { DaemonRestartPolicy, ProcSpec, UnitPolicy, UnitScope, UnitSnapshot } from "@oh-my-pi/pi-tui/tools/daemon";
+import type { DaemonRestartPolicy, ProcSpec, UnitPolicy, UnitScope, UnitSnapshot } from "./daemon-types";
 
 export type { DaemonRestartPolicy, ProcSpec, UnitPolicy, UnitScope, UnitSnapshot };
 
@@ -30,6 +30,12 @@ export const DAEMON_PTY_ROWS = 40;
 export const DAEMON_OUTPUT_PATTERN_FLAGS = "mu";
 /** How long restored units wait for their clients to reconnect before idle timers resume. */
 export const DAEMON_RESUME_LEASE_GRACE_MS = 15_000;
+/** Env var overriding {@link DAEMON_RESUME_LEASE_GRACE_MS} (milliseconds) in the daemon; for tests. */
+export const DAEMON_RESUME_LEASE_GRACE_ENV = "OMP_DAEMON_RESUME_LEASE_GRACE_MS";
+/** How long an idle daemon (no connection, no unit holding it) lingers before it exits. */
+export const DAEMON_IDLE_EXIT_GRACE_MS = 3_000;
+/** Env var overriding {@link DAEMON_IDLE_EXIT_GRACE_MS} (milliseconds) in the daemon; documented in `docs/environment-variables.md`. */
+export const DAEMON_IDLE_EXIT_GRACE_ENV = "OMP_DAEMON_IDLE_GRACE_MS";
 
 export type DaemonSignal = "SIGINT" | "SIGTERM" | "SIGHUP" | "SIGQUIT" | "SIGKILL";
 
@@ -67,6 +73,12 @@ export interface OpenRequest {
 	label?: string;
 	/** `proc` units: the command. Module kinds ignore it. */
 	proc?: ProcSpec;
+	/**
+	 * `proc` units: pid of a running process of the daemon's user to supervise in place of
+	 * launching `proc` (see {@link UnitSnapshot.adopted}). Refused while a live unit has this
+	 * identity or already owns the pid.
+	 */
+	adopt?: number;
 	/** Module-specific launch parameters, read only when the unit is created. */
 	params?: unknown;
 	/** Overrides of the kind's default policy. */
@@ -98,6 +110,8 @@ export type DaemonOp =
 	| ({ op: "open" } & OpenRequest)
 	| { op: "release"; lease: string }
 	| { op: "stop"; unit: UnitRef; timeoutMs: number; generation?: string }
+	/** Remove an adopted `proc` unit from the board without signalling its process. */
+	| { op: "detach"; unit: UnitRef }
 	| { op: "restart"; unit: UnitRef }
 	| { op: "mode"; unit: UnitRef; mode: "persist" | "session" | "detached" }
 	| {
@@ -140,8 +154,12 @@ export type DaemonOp =
 	| { op: "shutdown" };
 
 export interface DaemonLogs {
+	/**
+	 * The output's lines in plain text, as a terminal shows them once replayed: a
+	 * redrawn line appears once, in its last state; `grep` filters these lines.
+	 */
 	text: string;
-	/** PTY output replayed into rendered terminal rows; empty for non-PTY units. */
+	/** PTY output replayed into styled terminal rows; empty for non-PTY units and `grep` reads. */
 	terminalOutput: string;
 	cursor: number;
 	unit: UnitSnapshot;
@@ -156,6 +174,8 @@ export interface DaemonResults {
 	open: OpenResult;
 	release: Record<string, never>;
 	stop: { unit: UnitSnapshot };
+	/** The removed unit's last snapshot, not a process exit. */
+	detach: { unit: UnitSnapshot };
 	restart: { unit: UnitSnapshot };
 	mode: { unit: UnitSnapshot };
 	logs: DaemonLogs;
@@ -167,9 +187,21 @@ export interface DaemonResults {
 	register: { unit: UnitSnapshot };
 	unregister: { removed: boolean };
 	subscribe: Record<string, never>;
-	upgrade: { reexec: boolean };
+	/**
+	 * `reason` explains a refusal. Daemons before it was added send none; clients only ask a daemon
+	 * older than themselves with an `exe`, so for those a missing reason means `busy`.
+	 */
+	upgrade: { reexec: true } | { reexec: false; reason?: DaemonUpgradeRefusal };
 	shutdown: Record<string, never>;
 }
+
+/**
+ * Why a daemon stayed on its build after `upgrade`:
+ * - `no-exe`: the hello carried no command to re-exec.
+ * - `not-newer`: the client's build is not newer than the daemon's.
+ * - `busy`: open touch routes, session claims or project moves pin the current image; ask again later.
+ */
+export type DaemonUpgradeRefusal = "no-exe" | "not-newer" | "busy";
 
 export type DaemonResult<O extends DaemonOp["op"]> = DaemonResults[O];
 

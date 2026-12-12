@@ -8,11 +8,12 @@ import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { agentLoop } from "@oh-my-pi/pi-agent-core/agent-loop";
 import type { AgentMessage, AgentTool } from "@oh-my-pi/pi-agent-core/types";
-import type { FetchImpl, Message, Model } from "@oh-my-pi/pi-ai";
+import type { FetchImpl, Model } from "@oh-my-pi/pi-ai";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { createUserMessage } from "./helpers";
+import { llmMessages } from "./helpers/uagent1";
 
 const fable: Model<"anthropic-messages"> = buildModel({
 	id: "claude-fable-5",
@@ -77,9 +78,6 @@ const plainTurnEvents: WireEvent[] = [
 	{ type: "message_stop" },
 ];
 
-const encodeSse = (events: WireEvent[]): string =>
-	events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join("");
-
 /** Serves each request the next scripted turn; `hang` keeps the last turn's body open until the request aborts. */
 function scriptedFetch(turns: WireEvent[][], hang = false): FetchImpl {
 	let served = 0;
@@ -89,7 +87,11 @@ function scriptedFetch(turns: WireEvent[][], hang = false): FetchImpl {
 		const keepOpen = hang && index === turns.length - 1;
 		const body = new ReadableStream<Uint8Array>({
 			start(controller) {
-				controller.enqueue(new TextEncoder().encode(encodeSse(events)));
+				controller.enqueue(
+					new TextEncoder().encode(
+						events.map(event => `event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`).join(""),
+					),
+				);
 				if (!keepOpen) {
 					controller.close();
 					return;
@@ -124,19 +126,13 @@ function recordingReadTool(calls: string[]): AgentTool<typeof readParameters> {
 	};
 }
 
-const toLlm = (messages: AgentMessage[]): Message[] =>
-	messages.filter(
-		(message): message is Message =>
-			message.role === "user" || message.role === "assistant" || message.role === "toolResult",
-	);
-
 function runLoop(fetch: FetchImpl, calls: string[], signal?: AbortSignal) {
 	return agentLoop(
 		[createUserMessage("Read a.txt")],
 		{ systemPrompt: [""], messages: [], tools: [recordingReadTool(calls)] },
 		{
 			model: createMockModel({ responses: [] }).model,
-			convertToLlm: toLlm,
+			convertToLlm: llmMessages,
 			getToolContext: () => ({}),
 			speculativeToolExecution: { enabled: true },
 		},
@@ -150,6 +146,13 @@ function runLoop(fetch: FetchImpl, calls: string[], signal?: AbortSignal) {
 				signal: options?.signal,
 			}),
 	);
+}
+
+/** The run's assistant turn, which must carry no tool call. */
+function expectNoToolCallTurn(messages: AgentMessage[]) {
+	const turn = messages.find(message => message.role === "assistant");
+	expect(turn?.role === "assistant" && turn.content.some(block => block.type === "toolCall")).toBe(false);
+	return turn;
 }
 
 describe("agent loop after a server-side fallback handoff", () => {
@@ -166,8 +169,7 @@ describe("agent loop after a server-side fallback handoff", () => {
 		const messages = await runLoop(scriptedFetch([handoffEvents, plainTurnEvents]), calls).result();
 
 		expect(calls).toEqual([]);
-		const turn = messages.find(message => message.role === "assistant");
-		expect(turn?.role === "assistant" && turn.content.some(block => block.type === "toolCall")).toBe(false);
+		expectNoToolCallTurn(messages);
 	});
 
 	it("keeps the declined call out of a turn the user aborts after the handoff", async () => {
@@ -186,8 +188,6 @@ describe("agent loop after a server-side fallback handoff", () => {
 		const messages = await loop.result();
 
 		expect(calls).toEqual([]);
-		const turn = messages.find(message => message.role === "assistant");
-		expect(turn?.role === "assistant" && turn.stopReason).toBe("aborted");
-		expect(turn?.role === "assistant" && turn.content.some(block => block.type === "toolCall")).toBe(false);
+		expect(expectNoToolCallTurn(messages)).toMatchObject({ stopReason: "aborted" });
 	});
 });

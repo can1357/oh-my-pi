@@ -1,16 +1,13 @@
 import * as fs from "node:fs/promises";
-import { disambiguateDisplayLabels, replaceTabs, shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
-import { formatBytes, sanitizeText } from "@oh-my-pi/pi-utils";
+import { disambiguateDisplayLabels, shortenPath } from "../utils/render-utils";
+import { replaceTabs } from "../utils/text-width";
+import { errorMessage, formatBytes, sanitizeText } from "@oh-my-pi/pi-utils";
 import { InternalUrlRouter, type LocalFileEntry, type LocalProtocolOptions, listLocalFiles } from "../internal-urls";
 import { getEditorCommand, openEditorOnPath } from "../utils/external-editor";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import type { InteractiveModeContext } from "./types";
 
 const PICKER_TITLE = "Open local:// file in external editor";
-
-function errorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
 
 /** Error text safe for the UI: strips ANSI/C0 bytes and tabs, shortens home paths. */
 function showErrorMessage(error: unknown): string {
@@ -90,6 +87,8 @@ async function pickLocalFile(
 	const choice = await ctx.showHookSelector(
 		PICKER_TITLE,
 		files.map((file, i) => ({ label: displayLabels[i]!, description: formatBytes(file.size) })),
+		undefined,
+		{ kind: "user" },
 	);
 	if (!choice) return undefined;
 	const chosenIndex = displayLabels.indexOf(choice);
@@ -132,14 +131,10 @@ export async function openLocalFileInEditor(ctx: InteractiveModeContext, target?
 
 	let exitCode: number;
 	try {
-		ctx.ui.stop();
-		exitCode = await openEditorOnPath(editorCmd, chosen.path);
+		exitCode = await ctx.suspend(() => openEditorOnPath(editorCmd, chosen.path));
 	} catch (error) {
 		ctx.showWarning(`Failed to open external editor: ${showErrorMessage(error)}`);
 		return;
-	} finally {
-		ctx.ui.start();
-		ctx.ui.requestRender();
 	}
 
 	if (exitCode !== 0) {

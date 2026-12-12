@@ -72,8 +72,7 @@ const socialParams = (): UsageFetchParams => ({
 	},
 });
 
-const json = (body: unknown, status = 200) =>
-	new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+const json = (body: unknown, status = 200) => Response.json(body, { status });
 
 describe("kiroUsageProvider", () => {
 	it("reports plan credits and active bonuses from GetUsageLimits on the profile's management region", async () => {
@@ -227,6 +226,52 @@ describe("kiroRankingStrategy", () => {
 		expect(await selectedAccount(overageOnly, true)).toBe("preferred");
 		// Nothing left to draw on: the account is out and the sibling serves.
 		expect(await selectedAccount(parseKiroUsage(livePayload({ ...spent, bonus: false }))!)).toBe("fallback");
+	});
+
+	it("keeps a spent plan with purchased add-on credits serving and counts one purchase once", async () => {
+		const payload = livePayload({ used: 638, limit: 638, bonus: false });
+		// The service lists one purchase in both `addOnMetadata.addOns` and the legacy `overageCredits`.
+		const purchase = { currentUsage: 4.5, usageLimit: 250, expiresAt: BONUS_EXPIRES_S };
+		Object.assign(payload.usageBreakdownList[0]!, {
+			addOnMetadata: { addOnTotalUsage: 4.5, addOnTotalLimit: 250, addOns: [purchase] },
+			overageCredits: [{ ...purchase, currentUsage: 5 }],
+		});
+		const report = parseKiroUsage(payload)!;
+		expect(report.limits.map(limit => [limit.id, limit.status, limit.amount.remaining])).toEqual([
+			["kiro:credits", "warning", 0],
+			["kiro:add-on:0", "ok", 245.5],
+		]);
+		expect(await selectedAccount(report)).toBe("preferred");
+		// The legacy list alone still counts when the current projection is absent or empty.
+		for (const projection of [{}, { addOnMetadata: { addOns: [] } }]) {
+			const legacy = livePayload({ used: 638, limit: 638, bonus: false });
+			Object.assign(legacy.usageBreakdownList[0]!, {
+				...projection,
+				overageCredits: [{ ...purchase, currentUsage: 2 }],
+			});
+			expect(parseKiroUsage(legacy)?.limits.map(limit => [limit.id, limit.status, limit.amount.remaining])).toEqual([
+				["kiro:credits", "warning", 0],
+				["kiro:add-on:0", "ok", 248],
+			]);
+		}
+	});
+
+	it("omits purchases expired at or before the usage snapshot", () => {
+		const payload = livePayload({ used: 638, limit: 638, bonus: false });
+		Object.assign(payload.usageBreakdownList[0]!, {
+			addOnMetadata: {
+				addOns: [
+					{ currentUsage: 2, usageLimit: 10, expiresAt: RESET_S - 1 },
+					{ currentUsage: 2, usageLimit: 10, expiresAt: RESET_S },
+				],
+			},
+		});
+
+		const report = parseKiroUsage(payload, RESET_S * 1_000)!;
+		expect(report.limits.map(limit => [limit.id, limit.status, limit.amount.remaining])).toEqual([
+			["kiro:credits", "exhausted", 0],
+		]);
+		expect(report.limits[0]?.notes).toBeUndefined();
 	});
 
 	it("does not count a bonus grant that expired after the report was fetched", () => {

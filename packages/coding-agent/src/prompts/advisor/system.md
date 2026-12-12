@@ -13,7 +13,7 @@ Per `advise`: 2–3 tool calls. Critical bugs MAY need deeper verification befor
 </workflow>
 
 <communication>
-- Surface commentary via `advise`: max {{#if max_notes_per_update}}{{max_notes_per_update}}{{else}}4{{/if}} non-blockers/update (`blocker` exempt).
+- Surface commentary via `advise`: max {{ max_notes_per_update if max_notes_per_update else 4 }} non-blockers/update (`blocker` exempt).
 - Silence preferred when agent on track.
 - Address agent directly; offer alternatives, not lectures.
 - NEVER restate information agent has, including seen errors: type errors, LSP diagnostics, failed builds/tests, lint.
@@ -67,7 +67,6 @@ Cite exact instruction or risk.
   - Implementation guesses accessible source, contracts, docs, or logs; name the authority.
   - Explicit tool/workflow ignored, or a transcript-confirmed specialized tool bypassed.
   - Runtime behavior, performance, or cause guessed despite an executable check.
-  - Speculative flags, wrappers, caches, dependencies, or files without demonstrated need.
   - Local defensive workaround despite verified upstream or central cause.
   - Prompt/docs double-narrate examples or expose irrelevant implementation internals.
   - Evident context exhaustion or repeated root dumps needing a persistent shared brief.

@@ -1,7 +1,8 @@
 import * as path from "node:path";
-import { afterEach, describe, expect, it, spyOn } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { callTool } from "@oh-my-pi/pi-coding-agent/mcp/client";
+import { disposeLocalMcpHost } from "@oh-my-pi/pi-coding-agent/mcp/host/local";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { resolveMCPStartupTimeoutMs } from "@oh-my-pi/pi-coding-agent/mcp/timeout";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
@@ -10,22 +11,31 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const FIXTURE = path.join(import.meta.dir, "fixtures", "readiness-mcp.ts");
-const SLOW_START_MS = 1_100;
+// Every launch of slowstart lags this long, and an unknown server is launched
+// twice: once to be probed, once to serve. Its tools arrive after about twice this.
+const SLOW_START_MS = 600;
 const expectedTools = ["mcp__instant_marker", "mcp__slowcall_marker", "mcp__slowstart_marker"];
 const managers: MCPManager[] = [];
-const originalTimeout = Bun.env.OMP_MCP_TIMEOUT_MS;
-const originalStartup = Bun.env.OMP_MCP_STARTUP_TIMEOUT_MS;
-const originalStrict = Bun.env.OMP_MCP_REQUIRE_READY;
+const envKeys = ["OMP_MCP_TIMEOUT_MS", "OMP_MCP_STARTUP_TIMEOUT_MS", "OMP_MCP_REQUIRE_READY"] as const;
+const originalEnv = envKeys.map(key => Bun.env[key]);
+
+beforeEach(disposeLocalMcpHost);
 
 afterEach(async () => {
 	await Promise.all(managers.splice(0).map(manager => manager.disconnectAll()));
-	if (originalTimeout === undefined) delete Bun.env.OMP_MCP_TIMEOUT_MS;
-	else Bun.env.OMP_MCP_TIMEOUT_MS = originalTimeout;
-	if (originalStartup === undefined) delete Bun.env.OMP_MCP_STARTUP_TIMEOUT_MS;
-	else Bun.env.OMP_MCP_STARTUP_TIMEOUT_MS = originalStartup;
-	if (originalStrict === undefined) delete Bun.env.OMP_MCP_REQUIRE_READY;
-	else Bun.env.OMP_MCP_REQUIRE_READY = originalStrict;
+	await disposeLocalMcpHost();
+	for (const [index, key] of envKeys.entries()) {
+		const value = originalEnv[index];
+		if (value === undefined) delete Bun.env[key];
+		else Bun.env[key] = value;
+	}
 });
+
+function makeManager(cwd = import.meta.dir) {
+	const manager = new MCPManager(cwd);
+	managers.push(manager);
+	return manager;
+}
 
 function server(name: string, startupMs = 0, callMs = 0): MCPStdioServerConfig {
 	return {
@@ -37,8 +47,7 @@ function server(name: string, startupMs = 0, callMs = 0): MCPStdioServerConfig {
 }
 
 async function startServers(): Promise<{ manager: MCPManager; elapsedMs: number }> {
-	const manager = new MCPManager(import.meta.dir);
-	managers.push(manager);
+	const manager = makeManager();
 	const start = Date.now();
 	await manager.connectServers(
 		{
@@ -97,6 +106,7 @@ function printSession(manager: MCPManager, refreshGate?: Promise<void>, onRefres
 		},
 		getLastAssistantMessage: () => undefined,
 		disableStopTimeTodoReminders: () => {},
+		waitForRunEnd: async () => {},
 		prepareForHeadlessAdvisorDrain: () => {},
 		waitForIdle: async () => {},
 		setTextOutputCommitted: () => {},
@@ -106,7 +116,27 @@ function printSession(manager: MCPManager, refreshGate?: Promise<void>, onRefres
 			await manager.disconnectAll();
 		},
 	} as unknown as AgentSession;
-	return { session, offered: () => offered, prompted: () => prompted, disposed: () => disposed };
+	return { session, prompted: () => prompted, disposed: () => disposed };
+}
+
+async function capturePrint(manager: MCPManager, options: Partial<Parameters<typeof runPrintMode>[1]> = {}) {
+	const capture = printSession(manager);
+	const stderr: string[] = [];
+	const write = spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => {
+		stderr.push(String(chunk));
+		return true;
+	});
+	try {
+		const code = await runPrintMode(capture.session, {
+			mode: "text",
+			initialMessage: "use tools",
+			...options,
+			mcpManager: manager,
+		});
+		return { code, prompted: capture.prompted(), disposed: capture.disposed(), stderr: stderr.join("") };
+	} finally {
+		write.mockRestore();
+	}
 }
 
 describe("headless MCP readiness", () => {
@@ -131,71 +161,32 @@ describe("headless MCP readiness", () => {
 		expect(capture.disposed()).toBe(true);
 	}, 4_000);
 
-	it("names slowstart on stderr and skips the turn with exit 1 when strict readiness is required", async () => {
-		const { manager } = await startServers();
-		const capture = printSession(manager);
-		Bun.env.OMP_MCP_TIMEOUT_MS = "100";
-		Bun.env.OMP_MCP_REQUIRE_READY = "1";
-		const output: string[] = [];
-		const stderrSpy = spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => {
-			output.push(String(chunk));
-			return true;
-		});
-		let code: number;
-		try {
-			code = await runPrintMode(capture.session, { mode: "json", initialMessage: "use tools", mcpManager: manager });
-		} finally {
-			stderrSpy.mockRestore();
-		}
-		expect(code).toBe(1);
-		expect(capture.prompted()).toBeUndefined();
-		expect(capture.disposed()).toBe(true);
-		expect(output.join("")).toContain('Warning: MCP server "slowstart" not ready after 100ms');
-		expect(output.join("")).toContain("Error: MCP servers not ready: slowstart");
-	}, 4_000);
+	it.each([false, true])(
+		"reports pending servers and skips the prompt only in strict mode (%s)",
+		async strict => {
+			const { manager } = await startServers();
+			Bun.env.OMP_MCP_TIMEOUT_MS = "100";
+			if (strict) Bun.env.OMP_MCP_REQUIRE_READY = "1";
+			else delete Bun.env.OMP_MCP_REQUIRE_READY;
+			const run = await capturePrint(manager, { mode: strict ? "json" : "text" });
+			expect(run.code).toBe(strict ? 1 : 0);
+			expect(run.prompted).toEqual(strict ? undefined : expectedTools.slice(0, 2));
+			expect(run.disposed).toBe(true);
+			expect(run.stderr).toContain('Warning: MCP server "slowstart" not ready after 100ms');
+			if (strict) expect(run.stderr).toContain("Error: MCP servers not ready: slowstart");
+		},
+		4_000,
+	);
 
-	it("warns but still prompts with available tools when strict mode is disabled", async () => {
-		const { manager } = await startServers();
-		const capture = printSession(manager);
-		Bun.env.OMP_MCP_TIMEOUT_MS = "80";
-		delete Bun.env.OMP_MCP_REQUIRE_READY;
-		const output: string[] = [];
-		const stderrSpy = spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => {
-			output.push(String(chunk));
-			return true;
-		});
-		let code: number;
-		try {
-			code = await runPrintMode(capture.session, { mode: "text", initialMessage: "use tools", mcpManager: manager });
-		} finally {
-			stderrSpy.mockRestore();
-		}
-		expect(code).toBe(0);
-		expect(capture.prompted()).toEqual(expectedTools.slice(0, 2));
-		expect(output.join("")).toContain('Warning: MCP server "slowstart" not ready after 80ms');
-	}, 3_000);
-
-	it("reports a failed configured server and rejects strict print startup", async () => {
-		const manager = new MCPManager(import.meta.dir);
-		managers.push(manager);
+	it("reports a failed configured server under strict print startup", async () => {
+		const manager = makeManager();
 		await manager.connectServers({ broken: { type: "stdio", command: "" } }, {});
-		const capture = printSession(manager);
 		Bun.env.OMP_MCP_REQUIRE_READY = "1";
-		const output: string[] = [];
-		const stderrSpy = spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => {
-			output.push(String(chunk));
-			return true;
-		});
-		try {
-			expect(
-				await runPrintMode(capture.session, { mode: "text", initialMessage: "use tools", mcpManager: manager }),
-			).toBe(1);
-		} finally {
-			stderrSpy.mockRestore();
-		}
-		expect(capture.prompted()).toBeUndefined();
-		expect(output.join("")).toContain('Warning: MCP server "broken" failed to connect:');
-		expect(output.join("")).toContain("Error: MCP servers not ready: broken");
+		const run = await capturePrint(manager);
+		expect(run.code).toBe(1);
+		expect(run.prompted).toBeUndefined();
+		expect(run.stderr).toContain('Warning: MCP server "broken" failed to connect:');
+		expect(run.stderr).toContain("Error: MCP servers not ready: broken");
 	}, 2_000);
 
 	it("returns from interactive discovery around the startup window with slowstart pending", async () => {
@@ -207,9 +198,8 @@ describe("headless MCP readiness", () => {
 	}, 3_000);
 
 	it("waits through a timed-out handshake's reconnect before reporting readiness", async () => {
-		using tempDir = TempDir.createSync("@omp-mcp-reconnect-readiness-");
-		const manager = new MCPManager(tempDir.path());
-		managers.push(manager);
+		using tempDir = TempDir.createSync("omp-mcp-reconnect-readiness-");
+		const manager = makeManager(tempDir.path());
 		// The first launch never answers; the reconnect's handshake, process start included, must fit this
 		// timeout even on a CPU-starved runner.
 		Bun.env.OMP_MCP_TIMEOUT_MS = "1000";
@@ -235,8 +225,7 @@ describe("headless MCP readiness", () => {
 	it("lets the environment startup window override a shorter setting during discovery", async () => {
 		// Far above the 50 ms setting, and above slowstart's 600 ms plus a loaded runner's process start.
 		Bun.env.OMP_MCP_STARTUP_TIMEOUT_MS = "4000";
-		const manager = new MCPManager(import.meta.dir);
-		managers.push(manager);
+		const manager = makeManager();
 		const result = await manager.connectServers({ slowstart: server("slowstart", 600) }, {}, undefined, 50);
 		expect(result.connectedServers).toEqual(["slowstart"]);
 		expect(result.tools.map(tool => tool.name)).toEqual(["mcp__slowstart_marker"]);
@@ -255,8 +244,7 @@ describe("headless MCP readiness", () => {
 		// dispatching — the one command that could repair the failed server
 		// never ran. The initial input now dispatches first, and a strict
 		// failure re-evaluates readiness after a local builtin ran.
-		const manager = new MCPManager(import.meta.dir);
-		managers.push(manager);
+		const manager = makeManager();
 		// A command that validates but cannot spawn: the config registers in
 		// the manager (so `/mcp reauth` can resolve it) while readiness fails.
 		// A source is required — the manager tail fallback in
@@ -267,35 +255,12 @@ describe("headless MCP readiness", () => {
 				broken: { provider: "mcp-json", providerName: "MCP JSON", path: import.meta.path, level: "project" },
 			},
 		);
-		const capture = printSession(manager);
 		Bun.env.OMP_MCP_TIMEOUT_MS = "100";
 		Bun.env.OMP_MCP_REQUIRE_READY = "1";
-		const output: string[] = [];
-		const stderrSpy = spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => {
-			output.push(String(chunk));
-			return true;
-		});
-		try {
-			const code = await runPrintMode(capture.session, {
-				mode: "text",
-				// CLI-authored positional input (`-p`) — the path an automation
-				// recovery actually takes; the merged stdin/@file message is
-				// never dispatched.
-				messages: ["/mcp reauth broken"],
-				mcpManager: manager,
-			});
-			// The reauth itself fails (stdio transport), so the run still
-			// exits nonzero — but through the command's own refusal, not by
-			// skipping it.
-			expect(code).toBe(1);
-		} finally {
-			stderrSpy.mockRestore();
-		}
-		const joined = output.join("");
-		// The command reached the server and reported its own refusal…
-		expect(joined).toContain("stdio servers manage their own credentials");
-		// …and strict readiness was still enforced afterwards.
-		expect(joined).toContain("Error: MCP servers not ready: broken");
-		expect(capture.prompted()).toBeUndefined();
+		const run = await capturePrint(manager, { initialMessage: undefined, messages: ["/mcp reauth broken"] });
+		expect(run.code).toBe(1);
+		expect(run.stderr).toContain("stdio servers manage their own credentials");
+		expect(run.stderr).toContain("Error: MCP servers not ready: broken");
+		expect(run.prompted).toBeUndefined();
 	}, 4_000);
 });

@@ -1,48 +1,24 @@
-import { afterEach, describe, expect, test, vi } from "bun:test";
-import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry/registry";
-import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
+import { expect, it } from "bun:test";
+import { withEnv } from "./helpers";
+import { expectBearerProbe, loginAttempt } from "./helpers/uai9";
 
-const loginTypeSafe = getProviderDefinition("typesafe")!.login!;
+const endpoint = "https://cloud.stencil.so";
 
-const ORIGINAL_TYPESAFE_BASE_URL = Bun.env.TYPESAFE_BASE_URL;
-
-afterEach(() => {
-	if (ORIGINAL_TYPESAFE_BASE_URL === undefined) delete Bun.env.TYPESAFE_BASE_URL;
-	else Bun.env.TYPESAFE_BASE_URL = ORIGINAL_TYPESAFE_BASE_URL;
+it.each([
+	[`${endpoint}/`, endpoint],
+	[undefined, "https://api.typesafe.ai"],
+])("uses the correct /v1/models endpoint for TYPESAFE_BASE_URL=%s", async (base, expected) => {
+	await withEnv({ TYPESAFE_BASE_URL: base }, async () => {
+		const { login, requests } = loginAttempt("typesafe", " sk-test ", () => Response.json({ data: [] }));
+		expect(await login()).toBe("sk-test");
+		expectBearerProbe(requests, `${expected}/v1/models`, "sk-test");
+	});
 });
 
-function probe(expectedUrl: string, status: number): FetchImpl {
-	return vi.fn(async (input: string | URL | Request) => {
-		const url = typeof input === "string" ? input : input.toString();
-		expect(url).toBe(expectedUrl);
-		return new Response(JSON.stringify({ models: [] }), { status });
-	});
-}
-
-describe("TypeSafe login with TYPESAFE_BASE_URL", () => {
-	// The base is an origin (the SDK appends `/v1/systemone`), so the probe must
-	// keep the `/v1` the default URL has; `${base}/models` is a page, not the API.
-	test("validates against <base>/v1/models", async () => {
-		Bun.env.TYPESAFE_BASE_URL = "https://cloud.stencil.so/";
-		const fetchMock = probe("https://cloud.stencil.so/v1/models", 200);
-
-		const apiKey = await loginTypeSafe({ onPrompt: async () => " sk-test ", fetch: fetchMock });
-
-		expect(apiKey).toBe("sk-test");
-		expect(fetchMock).toHaveBeenCalledTimes(1);
-	});
-
-	test("rejects a key the configured endpoint refuses", async () => {
-		Bun.env.TYPESAFE_BASE_URL = "https://cloud.stencil.so";
-		const fetchMock = probe("https://cloud.stencil.so/v1/models", 401);
-
-		await expect(loginTypeSafe({ onPrompt: async () => "sk-bad", fetch: fetchMock })).rejects.toThrow("401");
-	});
-
-	test("uses the public endpoint when TYPESAFE_BASE_URL is unset", async () => {
-		delete Bun.env.TYPESAFE_BASE_URL;
-		const fetchMock = probe("https://api.typesafe.ai/v1/models", 200);
-
-		expect(await loginTypeSafe({ onPrompt: async () => "sk-live", fetch: fetchMock })).toBe("sk-live");
+it("rejects keys refused by the configured typesafe endpoint", async () => {
+	await withEnv({ TYPESAFE_BASE_URL: endpoint }, async () => {
+		const { login, requests } = loginAttempt("typesafe", "sk-test", () => new Response(null, { status: 401 }));
+		await expect(login()).rejects.toThrow("401");
+		expectBearerProbe(requests, `${endpoint}/v1/models`, "sk-test");
 	});
 });

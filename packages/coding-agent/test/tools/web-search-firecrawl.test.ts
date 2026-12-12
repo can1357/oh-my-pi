@@ -1,393 +1,187 @@
-import { afterAll, describe, expect, it, vi } from "bun:test";
-import type { AuthStorage, FetchImpl } from "@oh-my-pi/pi-ai";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
+import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import { resolveFirecrawlUrl } from "@oh-my-pi/pi-coding-agent/web/firecrawl";
 import { FirecrawlProvider, searchFirecrawl } from "@oh-my-pi/pi-coding-agent/web/search/providers/firecrawl";
 import { SearchProviderError } from "@oh-my-pi/pi-coding-agent/web/search/types";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { recordingFetch, webSearchParams, withEnv } from "../helpers/Ucodingagen4";
 
 const TEST_KEY = "test-firecrawl-key";
-
-function createFirecrawlFixture(authStorage: AuthStorage) {
-	const modelRegistry = new ModelRegistry(authStorage);
-	const model = modelRegistry.find("web", "firecrawl");
-	if (!model) throw new Error("Expected bundled web/firecrawl model");
-	return { model, modelRegistry };
-}
+const SESSION_ID = "session-firecrawl-test";
+const NO_FIRECRAWL_ENV = { FIRECRAWL_API_KEY: undefined, FIRECRAWL_BASE_URL: undefined, FIRECRAWL_API_URL: undefined };
 
 const providerAuthStorage = createInMemoryAuthStorage();
 providerAuthStorage.keys.setRuntime("firecrawl", TEST_KEY);
-const providerFixture = createFirecrawlFixture(providerAuthStorage);
-
 const keylessAuthStorage = createInMemoryAuthStorage();
-const keylessFixture = createFirecrawlFixture(keylessAuthStorage);
-const keylessResolverSpy = vi.spyOn(keylessAuthStorage.keys, "resolver").mockImplementation((provider, options) => {
-	expect(provider).toBe("firecrawl");
-	expect(options?.sessionId).toBe("session-firecrawl-test");
-	return async () => undefined;
-});
-const keylessSourceSpy = vi.spyOn(keylessAuthStorage.keys, "source").mockImplementation(provider => {
-	expect(provider).toBe("firecrawl");
-	return undefined;
-});
+vi.spyOn(keylessAuthStorage.keys, "resolver").mockImplementation(() => async () => undefined);
+vi.spyOn(keylessAuthStorage.keys, "source").mockReturnValue(undefined);
 
 afterAll(() => {
-	keylessResolverSpy.mockRestore();
-	keylessSourceSpy.mockRestore();
 	providerAuthStorage.close();
 	keylessAuthStorage.close();
 });
 
-function makeParams(query: string, authStorage: AuthStorage = providerAuthStorage) {
-	const fixture =
-		authStorage === providerAuthStorage
-			? providerFixture
-			: authStorage === keylessAuthStorage
-				? keylessFixture
-				: createFirecrawlFixture(authStorage);
-	return {
-		query,
-		authStorage,
-		...fixture,
-		systemPrompt: "Firecrawl test prompt",
-		sessionId: "session-firecrawl-test",
-	} as const;
+const params = (query: string, authStorage: AuthStorage = providerAuthStorage) =>
+	webSearchParams("firecrawl", authStorage, query, SESSION_ID);
+
+/** A fresh auth storage whose resolver answers `keys` in turn. */
+function rotatingAuthStorage(keys: readonly string[]) {
+	const authStorage = createInMemoryAuthStorage();
+	let resolutions = 0;
+	vi.spyOn(authStorage.keys, "resolver").mockImplementation((provider, options) => {
+		expect(provider).toBe("firecrawl");
+		expect(options?.sessionId).toBe(SESSION_ID);
+		return async () => keys[resolutions++];
+	});
+	return { authStorage, resolutions: () => resolutions };
 }
 
-function getHeader(headers: RequestInit["headers"] | undefined, name: string): string | null {
-	if (!headers) return null;
-	if (headers instanceof Headers) return headers.get(name);
-	if (Array.isArray(headers)) {
-		return headers.find(([key]) => key.toLowerCase() === name.toLowerCase())?.[1] ?? null;
-	}
-	const record = headers as Record<string, string>;
-	return record[name] ?? record[name.toLowerCase()] ?? null;
-}
+const storages: AuthStorage[] = [];
+afterEach(() => {
+	for (const storage of storages.splice(0)) storage.close();
+});
 
 describe("Firecrawl web search provider", () => {
 	it("sends the Firecrawl POST request and maps web results", async () => {
-		const captured: { url?: string; init?: RequestInit; body?: unknown } = {};
-
-		const fetchMock: FetchImpl = async (input, init) => {
-			captured.url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-			captured.init = init;
-			captured.body = JSON.parse(String(init?.body ?? "null")) as unknown;
-			return new Response(
-				JSON.stringify({
-					id: "firecrawl-request-123",
-					data: {
-						web: [
-							{
-								title: "Firecrawl result one",
-								url: "https://example.com/one",
-								description: "Description snippet",
-								markdown: "Ignored markdown",
-							},
-							{
-								title: "Firecrawl result two",
-								url: "https://example.com/two",
-								description: null,
-								markdown: "Markdown fallback snippet",
-							},
-						],
-					},
-				}),
-				{ status: 200, headers: { "Content-Type": "application/json" } },
-			);
-		};
-
+		const { fetch, requests } = recordingFetch(() => ({
+			id: "firecrawl-request-123",
+			data: {
+				web: [
+					{ title: "One", url: "https://example.com/one", description: "Description", markdown: "Ignored" },
+					{ title: "Two", url: "https://example.com/two", description: null, markdown: "Markdown fallback" },
+				],
+			},
+		}));
 		const response = await searchFirecrawl({
-			...makeParams("firecrawl query"),
+			...params("firecrawl query"),
 			numSearchResults: 2,
 			recency: "month",
-			fetch: fetchMock,
+			fetch,
 		});
 
-		expect(captured.url).toBe("https://api.firecrawl.dev/v2/search");
-		expect(captured.init?.method).toBe("POST");
-		expect(getHeader(captured.init?.headers, "Authorization")).toBe(`Bearer ${TEST_KEY}`);
-		expect(getHeader(captured.init?.headers, "Content-Type")).toBe("application/json");
-		expect(captured.body).toEqual({
-			query: "firecrawl query",
-			limit: 2,
-			sources: [{ type: "web" }],
-			tbs: "qdr:m",
-		});
+		const [request] = requests;
+		expect(request.url.href).toBe("https://api.firecrawl.dev/v2/search");
+		expect(request.init?.method).toBe("POST");
+		expect(request.headers.get("Authorization")).toBe(`Bearer ${TEST_KEY}`);
+		expect(request.headers.get("Content-Type")).toBe("application/json");
+		expect(request.body).toEqual({ query: "firecrawl query", limit: 2, sources: [{ type: "web" }], tbs: "qdr:m" });
 		expect(response).toEqual({
 			provider: "firecrawl",
 			sources: [
-				{
-					title: "Firecrawl result one",
-					url: "https://example.com/one",
-					snippet: "Description snippet",
-				},
-				{
-					title: "Firecrawl result two",
-					url: "https://example.com/two",
-					snippet: "Markdown fallback snippet",
-				},
+				{ title: "One", url: "https://example.com/one", snippet: "Description" },
+				{ title: "Two", url: "https://example.com/two", snippet: "Markdown fallback" },
 			],
 			requestId: "firecrawl-request-123",
 			authMode: "api_key",
 		});
 	});
-	it("maps before:/after: to a cdr tbs and strips dates from the operator query", async () => {
-		const captured: { body?: unknown } = {};
-		const fetchMock: FetchImpl = async (_input, init) => {
-			captured.body = JSON.parse(String(init?.body ?? "null")) as unknown;
-			return new Response(JSON.stringify({ data: { web: [] } }), {
-				status: 200,
-				headers: { "Content-Type": "application/json" },
-			});
-		};
 
-		await searchFirecrawl({
-			...makeParams("bun runtime site:github.com/oven-sh intitle:install after:2024-01-01 before:2024-06-30"),
-			recency: "month",
-			fetch: fetchMock,
-		});
-
-		expect(captured.body).toEqual({
-			query: "bun runtime site:github.com/oven-sh intitle:install",
-			limit: 10,
-			sources: [{ type: "web" }],
-			// Explicit absolute bounds take precedence over the qdr:m recency window.
+	it.each([
+		{
+			name: "maps before:/after: to a cdr tbs, over the recency window, and strips dates from the query",
+			query: "bun runtime site:github.com/oven-sh intitle:install after:2024-01-01 before:2024-06-30",
+			recency: "month" as const,
+			sent: "bun runtime site:github.com/oven-sh intitle:install",
 			tbs: "cdr:1,cd_min:01/01/2024,cd_max:06/30/2024",
-		});
-	});
-
-	it("re-emits non-date operators in the query while keeping recency tbs", async () => {
-		const captured: { body?: unknown } = {};
-		const fetchMock: FetchImpl = async (_input, init) => {
-			captured.body = JSON.parse(String(init?.body ?? "null")) as unknown;
-			return new Response(JSON.stringify({ data: { web: [] } }), {
-				status: 200,
-				headers: { "Content-Type": "application/json" },
-			});
-		};
-
-		await searchFirecrawl({
-			...makeParams('"exact phrase" -site:reddit.com filetype:pdf'),
-			recency: "week",
-			fetch: fetchMock,
-		});
-
-		expect(captured.body).toEqual({
+		},
+		{
+			name: "re-emits non-date operators while keeping the recency tbs",
 			query: '"exact phrase" -site:reddit.com filetype:pdf',
-			limit: 10,
-			sources: [{ type: "web" }],
+			recency: "week" as const,
+			sent: '"exact phrase" -site:reddit.com filetype:pdf',
 			tbs: "qdr:w",
-		});
+		},
+	])("$name", async ({ query, recency, sent, tbs }) => {
+		const { fetch, requests } = recordingFetch(() => ({ data: { web: [] } }));
+		await searchFirecrawl({ ...params(query), recency, fetch });
+		expect(requests[0].body).toEqual({ query: sent, limit: 10, sources: [{ type: "web" }], tbs });
 	});
 
 	it("uses the initially resolved credential for the first authenticated request", async () => {
-		let resolutionCount = 0;
-		const authStorage = createInMemoryAuthStorage();
-		const resolverSpy = vi.spyOn(authStorage.keys, "resolver").mockImplementation((provider, options) => {
-			expect(provider).toBe("firecrawl");
-			expect(options?.sessionId).toBe("session-firecrawl-test");
-			return async () => {
-				resolutionCount += 1;
-				return resolutionCount === 1 ? "initial-firecrawl-key" : undefined;
-			};
-		});
-		const fetchMock: FetchImpl = async (_input, init) => {
-			expect(getHeader(init?.headers, "Authorization")).toBe("Bearer initial-firecrawl-key");
-			return new Response(JSON.stringify({ data: { web: [] } }), {
-				status: 200,
-				headers: { "Content-Type": "application/json" },
-			});
-		};
-
-		try {
-			const response = await searchFirecrawl({
-				...makeParams("credential reuse", authStorage),
-				fetch: fetchMock,
-			});
-
-			expect(response.authMode).toBe("api_key");
-			expect(resolutionCount).toBe(1);
-		} finally {
-			resolverSpy.mockRestore();
-			authStorage.close();
-		}
+		const keys = ["initial-firecrawl-key"];
+		const { authStorage, resolutions } = rotatingAuthStorage(keys);
+		storages.push(authStorage);
+		const { fetch, requests } = recordingFetch(() => ({ data: { web: [] } }));
+		const response = await searchFirecrawl({ ...params("credential reuse", authStorage), fetch });
+		expect(requests.map(request => request.headers.get("Authorization"))).toEqual([`Bearer ${keys[0]}`]);
+		expect(response.authMode).toBe("api_key");
+		expect(resolutions()).toBe(1);
 	});
 
 	it("retries with a rotated credential after the seeded key is rejected", async () => {
-		const resolvedKeys = ["initial-firecrawl-key", "rotated-firecrawl-key"] as const;
-		let resolutionCount = 0;
-		const authStorage = createInMemoryAuthStorage();
-		const resolverSpy = vi.spyOn(authStorage.keys, "resolver").mockImplementation((provider, options) => {
-			expect(provider).toBe("firecrawl");
-			expect(options?.sessionId).toBe("session-firecrawl-test");
-			return async () => resolvedKeys[resolutionCount++];
-		});
-		const authorizationHeaders: Array<string | null> = [];
-		const fetchMock: FetchImpl = async (_input, init) => {
-			authorizationHeaders.push(getHeader(init?.headers, "Authorization"));
-			if (authorizationHeaders.length === 1) {
-				return new Response("credential rejected", { status: 401 });
-			}
-			if (authorizationHeaders.length === 2) {
-				return new Response(JSON.stringify({ id: "rotated-firecrawl-request", data: { web: [] } }), {
-					status: 200,
-					headers: { "Content-Type": "application/json" },
-				});
-			}
-			throw new Error("unexpected Firecrawl request");
-		};
-
-		try {
-			const response = await searchFirecrawl({
-				...makeParams("credential rotation", authStorage),
-				fetch: fetchMock,
-			});
-
-			expect(authorizationHeaders).toEqual(["Bearer initial-firecrawl-key", "Bearer rotated-firecrawl-key"]);
-			expect(resolutionCount).toBe(2);
-			expect(response).toMatchObject({
-				requestId: "rotated-firecrawl-request",
-				authMode: "api_key",
-			});
-		} finally {
-			resolverSpy.mockRestore();
-			authStorage.close();
-		}
+		const keys = ["initial-firecrawl-key", "rotated-firecrawl-key"];
+		const { authStorage, resolutions } = rotatingAuthStorage(keys);
+		storages.push(authStorage);
+		const { fetch, requests } = recordingFetch(() =>
+			requests.length === 1
+				? new Response("credential rejected", { status: 401 })
+				: { id: "rotated-firecrawl-request", data: { web: [] } },
+		);
+		const response = await searchFirecrawl({ ...params("credential rotation", authStorage), fetch });
+		expect(requests.map(request => request.headers.get("Authorization"))).toEqual(keys.map(key => `Bearer ${key}`));
+		expect(resolutions()).toBe(2);
+		expect(response).toMatchObject({ requestId: "rotated-firecrawl-request", authMode: "api_key" });
 	});
 
 	it.each([
 		[401, "firecrawl: 401 unauthorized"],
 		[402, "firecrawl: 402 credits exhausted"],
 	] as const)("maps HTTP %d to a SearchProviderError", async (status, message) => {
-		const fetchMock: FetchImpl = async () => new Response("upstream rejected", { status });
-
-		try {
-			await searchFirecrawl({ ...makeParams("bad auth"), fetch: fetchMock });
-			expect.unreachable("expected searchFirecrawl to throw");
-		} catch (error) {
-			expect(error).toBeInstanceOf(SearchProviderError);
-			expect(error).toMatchObject({ provider: "firecrawl", status, message });
-		}
+		const { fetch } = recordingFetch(() => new Response("upstream rejected", { status }));
+		const error = await searchFirecrawl({ ...params("bad auth"), fetch }).catch((cause: unknown) => cause);
+		expect(error).toBeInstanceOf(SearchProviderError);
+		expect(error).toMatchObject({ provider: "firecrawl", status, message });
 	});
 
-	it("joins the auto chain in hosted keyless mode, keyless only without a credential or self-hosted endpoint", () => {
-		const originalApiKey = process.env.FIRECRAWL_API_KEY;
-		const originalBaseUrl = process.env.FIRECRAWL_BASE_URL;
-		const originalApiUrl = process.env.FIRECRAWL_API_URL;
-		delete process.env.FIRECRAWL_API_KEY;
-		delete process.env.FIRECRAWL_BASE_URL;
-		delete process.env.FIRECRAWL_API_URL;
-		try {
+	it("joins the auto chain in hosted keyless mode, keyless only without a credential or self-hosted endpoint", async () => {
+		await withEnv(NO_FIRECRAWL_ENV, () => {
 			const provider = new FirecrawlProvider();
 			expect(provider.isAvailable(keylessAuthStorage)).toBe(true);
 			expect(provider.isKeyless(keylessAuthStorage)).toBe(true);
 			expect(provider.isKeyless(providerAuthStorage)).toBe(false);
 			process.env.FIRECRAWL_BASE_URL = "http://localhost:3002";
 			expect(provider.isKeyless(keylessAuthStorage)).toBe(false);
-		} finally {
-			if (originalApiKey === undefined) delete process.env.FIRECRAWL_API_KEY;
-			else process.env.FIRECRAWL_API_KEY = originalApiKey;
-			if (originalBaseUrl === undefined) delete process.env.FIRECRAWL_BASE_URL;
-			else process.env.FIRECRAWL_BASE_URL = originalBaseUrl;
-			if (originalApiUrl === undefined) delete process.env.FIRECRAWL_API_URL;
-			else process.env.FIRECRAWL_API_URL = originalApiUrl;
-		}
+		});
 	});
 
 	it("errors instead of falling back to hosted keyless mode when a configured credential does not resolve", async () => {
 		const authStorage = createInMemoryAuthStorage();
+		storages.push(authStorage);
 		// A `models.yml` apiKey whose `!command` failed: configured, but resolves to nothing.
-		const sourceSpy = vi.spyOn(authStorage.keys, "source").mockReturnValue({ kind: "config", concrete: true });
-		let requests = 0;
-		try {
-			await expect(
-				searchFirecrawl({
-					...makeParams("private query", authStorage),
-					fetch: () => {
-						requests++;
-						return Promise.resolve(new Response("{}", { status: 200 }));
-					},
-				}),
-			).rejects.toThrow("Firecrawl credentials could not be resolved");
-			expect(requests).toBe(0);
-		} finally {
-			sourceSpy.mockRestore();
-			authStorage.close();
-		}
+		vi.spyOn(authStorage.keys, "source").mockReturnValue({ kind: "config", concrete: true });
+		const { fetch, requests } = recordingFetch();
+		await expect(searchFirecrawl({ ...params("private query", authStorage), fetch })).rejects.toThrow(
+			"Firecrawl credentials could not be resolved",
+		);
+		expect(requests).toHaveLength(0);
 	});
 
 	it("uses a self-hosted endpoint and accepts Firecrawl v1 array responses", async () => {
-		const originalBaseUrl = process.env.FIRECRAWL_BASE_URL;
-		process.env.FIRECRAWL_BASE_URL = "http://localhost:3002/v1/";
-		let requestUrl = "";
-		try {
-			const fetchMock: FetchImpl = async input => {
-				requestUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-				return new Response(
-					JSON.stringify({
-						success: true,
-						data: [{ title: "Legacy result", url: "https://example.com/legacy", snippet: "Legacy snippet" }],
-					}),
-					{ status: 200, headers: { "Content-Type": "application/json" } },
-				);
-			};
-			const response = await searchFirecrawl({
-				...makeParams("legacy query", keylessAuthStorage),
-				fetch: fetchMock,
-			});
-
-			expect(requestUrl).toBe("http://localhost:3002/v1/search");
-			expect(response.sources).toEqual([
-				{ title: "Legacy result", url: "https://example.com/legacy", snippet: "Legacy snippet" },
-			]);
-		} finally {
-			if (originalBaseUrl === undefined) delete process.env.FIRECRAWL_BASE_URL;
-			else process.env.FIRECRAWL_BASE_URL = originalBaseUrl;
-		}
+		const { fetch, requests } = recordingFetch(() => ({
+			success: true,
+			data: [{ title: "Legacy result", url: "https://example.com/legacy", snippet: "Legacy snippet" }],
+		}));
+		const response = await withEnv({ FIRECRAWL_BASE_URL: "http://localhost:3002/v1/" }, () =>
+			searchFirecrawl({ ...params("legacy query", keylessAuthStorage), fetch }),
+		);
+		expect(requests[0].url.href).toBe("http://localhost:3002/v1/search");
+		expect(response.sources).toEqual([
+			{ title: "Legacy result", url: "https://example.com/legacy", snippet: "Legacy snippet" },
+		]);
 	});
 
 	it("uses keyless mode when no API key is configured (no Authorization header)", async () => {
-		const captured: { url?: string; init?: RequestInit; body?: unknown } = {};
-
-		const fetchMock: FetchImpl = async (input, init) => {
-			captured.url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-			captured.init = init;
-			captured.body = JSON.parse(String(init?.body ?? "null")) as unknown;
-			return new Response(
-				JSON.stringify({
-					id: "keyless-request-456",
-					data: {
-						web: [
-							{
-								title: "Keyless result",
-								url: "https://example.com/keyless",
-								description: "Result from keyless Firecrawl",
-							},
-						],
-					},
-				}),
-				{ status: 200, headers: { "Content-Type": "application/json" } },
-			);
-		};
-
-		const response = await searchFirecrawl({
-			...makeParams("keyless query", keylessAuthStorage),
-			fetch: fetchMock,
-		});
-
-		expect(captured.url).toBe("https://api.firecrawl.dev/v2/search");
-		expect(captured.init?.method).toBe("POST");
-		expect(getHeader(captured.init?.headers, "Authorization")).toBeNull();
-		expect(getHeader(captured.init?.headers, "Content-Type")).toBe("application/json");
+		const { fetch, requests } = recordingFetch(() => ({
+			id: "keyless-request-456",
+			data: { web: [{ title: "Keyless", url: "https://example.com/keyless", description: "From keyless" }] },
+		}));
+		const response = await searchFirecrawl({ ...params("keyless query", keylessAuthStorage), fetch });
+		expect(requests[0].url.href).toBe("https://api.firecrawl.dev/v2/search");
+		expect(requests[0].init?.method).toBe("POST");
+		expect(requests[0].headers.get("Authorization")).toBeNull();
 		expect(response).toEqual({
 			provider: "firecrawl",
-			sources: [
-				{
-					title: "Keyless result",
-					url: "https://example.com/keyless",
-					snippet: "Result from keyless Firecrawl",
-				},
-			],
+			sources: [{ title: "Keyless", url: "https://example.com/keyless", snippet: "From keyless" }],
 			requestId: "keyless-request-456",
 			authMode: "keyless",
 		});
@@ -395,63 +189,25 @@ describe("Firecrawl web search provider", () => {
 });
 
 describe("resolveFirecrawlUrl", () => {
-	const withBaseUrl = (baseUrl: string | undefined, run: () => void): void => {
-		const originalBaseUrl = process.env.FIRECRAWL_BASE_URL;
-		const originalApiUrl = process.env.FIRECRAWL_API_URL;
-		delete process.env.FIRECRAWL_API_URL;
-		if (baseUrl === undefined) delete process.env.FIRECRAWL_BASE_URL;
-		else process.env.FIRECRAWL_BASE_URL = baseUrl;
-		try {
-			run();
-		} finally {
-			if (originalBaseUrl === undefined) delete process.env.FIRECRAWL_BASE_URL;
-			else process.env.FIRECRAWL_BASE_URL = originalBaseUrl;
-			if (originalApiUrl === undefined) delete process.env.FIRECRAWL_API_URL;
-			else process.env.FIRECRAWL_API_URL = originalApiUrl;
-		}
-	};
-
-	it("defaults to the hosted v2 API when no base URL is configured", () => {
-		withBaseUrl(undefined, () => {
-			expect(resolveFirecrawlUrl("/search")).toBe("https://api.firecrawl.dev/v2/search");
-			expect(resolveFirecrawlUrl("/scrape")).toBe("https://api.firecrawl.dev/v2/scrape");
+	it.each([
+		[undefined, "https://api.firecrawl.dev/v2"],
+		["http://localhost:3002", "http://localhost:3002/v2"],
+		["http://localhost:3002/", "http://localhost:3002/v2"],
+		["http://localhost:3002/v1/", "http://localhost:3002/v1"],
+		["http://localhost:3002/firecrawl/", "http://localhost:3002/firecrawl/v2"],
+	])("resolves base URL %p under %s", async (baseUrl, expected) => {
+		await withEnv({ FIRECRAWL_BASE_URL: baseUrl, FIRECRAWL_API_URL: undefined }, () => {
+			expect(resolveFirecrawlUrl("/search")).toBe(`${expected}/search`);
+			expect(resolveFirecrawlUrl("/scrape")).toBe(`${expected}/scrape`);
 		});
 	});
 
-	it("appends /v2 without doubling the slash for a bare self-hosted origin", () => {
-		withBaseUrl("http://localhost:3002", () => {
-			expect(resolveFirecrawlUrl("/search")).toBe("http://localhost:3002/v2/search");
-			expect(resolveFirecrawlUrl("/scrape")).toBe("http://localhost:3002/v2/scrape");
-		});
-	});
-
-	it("appends /v2 without doubling the slash for a bare origin with a trailing slash", () => {
-		withBaseUrl("http://localhost:3002/", () => {
-			expect(resolveFirecrawlUrl("/search")).toBe("http://localhost:3002/v2/search");
-			expect(resolveFirecrawlUrl("/scrape")).toBe("http://localhost:3002/v2/scrape");
-		});
-	});
-
-	it("preserves an explicitly configured API version", () => {
-		withBaseUrl("http://localhost:3002/v1/", () => {
-			expect(resolveFirecrawlUrl("/search")).toBe("http://localhost:3002/v1/search");
-			expect(resolveFirecrawlUrl("/scrape")).toBe("http://localhost:3002/v1/scrape");
-		});
-	});
-
-	it("keeps a path prefix and appends /v2 under it", () => {
-		withBaseUrl("http://localhost:3002/firecrawl/", () => {
-			expect(resolveFirecrawlUrl("/search")).toBe("http://localhost:3002/firecrawl/v2/search");
-			expect(resolveFirecrawlUrl("/scrape")).toBe("http://localhost:3002/firecrawl/v2/scrape");
-		});
-	});
-
-	it("rejects a non-HTTP base URL or one carrying credentials", () => {
-		withBaseUrl("ftp://localhost:3002", () => {
-			expect(() => resolveFirecrawlUrl("/scrape")).toThrow("expected an HTTP or HTTPS URL");
-		});
-		withBaseUrl("http://user:pass@localhost:3002", () => {
-			expect(() => resolveFirecrawlUrl("/scrape")).toThrow("URL credentials are not allowed");
+	it.each([
+		["ftp://localhost:3002", "expected an HTTP or HTTPS URL"],
+		["http://user:pass@localhost:3002", "URL credentials are not allowed"],
+	])("rejects base URL %s", async (baseUrl, message) => {
+		await withEnv({ FIRECRAWL_BASE_URL: baseUrl, FIRECRAWL_API_URL: undefined }, () => {
+			expect(() => resolveFirecrawlUrl("/scrape")).toThrow(message);
 		});
 	});
 });

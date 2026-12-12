@@ -12,13 +12,7 @@ import * as fileTransfer from "../../src/ssh/file-transfer";
 import type { ToolSession } from "../../src/tools";
 import { GrepTool } from "../../src/tools/grep";
 import { fakeSshTransport } from "../helpers/fake-ssh-transport";
-
-function textOf(result: { content: Array<{ type: string; text?: string }> }): string {
-	return result.content
-		.filter(part => part.type === "text")
-		.map(part => part.text ?? "")
-		.join("\n");
-}
+import { resultText as textOf, toolSession } from "../helpers/ucodingagen7";
 
 // The fake remote is the local filesystem behind a POSIX shell.
 describe.skipIf(process.platform === "win32")("grep ssh:// directory scopes", () => {
@@ -47,13 +41,10 @@ describe.skipIf(process.platform === "win32")("grep ssh:// directory scopes", ()
 		} as CapabilityResult<unknown>);
 		fakeSshTransport(() => fixture);
 		InternalUrlRouter.resetForTests();
-		const session: ToolSession = {
-			cwd: fixture,
-			hasUI: false,
-			getSessionFile: () => null,
+		const session: ToolSession = toolSession(fixture, {
 			getSessionSpawns: () => "*",
 			settings: Settings.isolated({ "grep.contextBefore": 0, "grep.contextAfter": 0 }),
-		};
+		});
 		tool = new GrepTool(session);
 	});
 

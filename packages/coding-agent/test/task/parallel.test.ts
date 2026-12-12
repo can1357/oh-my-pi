@@ -4,29 +4,25 @@ import { mapWithConcurrencyLimit, mapWithConcurrencyLimitAllSettled } from "@oh-
 describe("mapWithConcurrencyLimitAllSettled", () => {
 	it("waits for valid siblings after one item rejects and keeps input order", async () => {
 		const started: number[] = [];
-		const secondGate = Promise.withResolvers<void>();
-		const secondStarted = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
 		const thirdStarted = Promise.withResolvers<void>();
 		const pending = mapWithConcurrencyLimitAllSettled([0, 1, 2], 2, async item => {
 			started.push(item);
 			if (item === 0) throw new Error("first failed");
-			if (item === 1) {
-				secondStarted.resolve();
-				await secondGate.promise;
-			}
-			if (item === 2) thirdStarted.resolve();
+			if (item === 1) await release.promise;
+			else thirdStarted.resolve();
 			return `item-${item}`;
 		});
-		await secondStarted.promise;
+		// The third item starts in the slot the rejected first item freed, while the second still runs.
 		await thirdStarted.promise;
-		secondGate.resolve();
+		release.resolve();
 		const settled = await pending;
 		expect(started).toEqual([0, 1, 2]);
 		expect(settled.results.map(result => result?.status)).toEqual(["rejected", "fulfilled", "fulfilled"]);
-		const second = settled.results[1];
-		const third = settled.results[2];
-		expect(second).toEqual({ status: "fulfilled", value: "item-1" });
-		expect(third).toEqual({ status: "fulfilled", value: "item-2" });
+		expect(settled.results.slice(1)).toEqual([
+			{ status: "fulfilled", value: "item-1" },
+			{ status: "fulfilled", value: "item-2" },
+		]);
 	});
 
 	it("stops scheduling after cancellation while awaiting an already launched sibling", async () => {
@@ -45,7 +41,6 @@ describe("mapWithConcurrencyLimitAllSettled", () => {
 			},
 			controller.signal,
 		);
-
 		await firstStarted.promise;
 		controller.abort();
 		release.resolve();
@@ -62,30 +57,22 @@ describe("mapWithConcurrencyLimit", () => {
 		const siblingStarted = Promise.withResolvers<void>();
 		const siblingCleaningUp = Promise.withResolvers<void>();
 		const releaseCleanup = Promise.withResolvers<void>();
-		const siblingAborted = Promise.withResolvers<void>();
-
 		const pending = mapWithConcurrencyLimit([0, 1], 2, async (item, _index, signal) => {
 			if (item === 0) {
 				await siblingStarted.promise;
 				throw new Error("first failed");
 			}
-
+			const aborted = Promise.withResolvers<void>();
+			signal.addEventListener("abort", () => aborted.resolve(), { once: true });
 			siblingStarted.resolve();
-			signal.addEventListener("abort", () => siblingAborted.resolve(), { once: true });
-			await siblingAborted.promise;
+			await aborted.promise;
 			siblingCleaningUp.resolve();
 			await releaseCleanup.promise;
 			return item;
 		});
 		let settled = false;
-		void pending.then(
-			() => {
-				settled = true;
-			},
-			() => {
-				settled = true;
-			},
-		);
+		const done = () => void (settled = true);
+		void pending.then(done, done);
 
 		await siblingCleaningUp.promise;
 		for (let turn = 0; turn < 5; turn++) await Promise.resolve();

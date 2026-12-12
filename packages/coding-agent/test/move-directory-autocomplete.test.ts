@@ -1,30 +1,26 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
 import { buildDirectoryArgumentCompletions } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-completions";
-import { getProjectDir, removeWithRetries, setProjectDir } from "@oh-my-pi/pi-utils";
-
-const originalProjectDir = getProjectDir();
+import { getProjectDir, setProjectDir, TempDir } from "@oh-my-pi/pi-utils";
 
 describe("/move directory autocomplete", () => {
-	let root = "";
-	let projectDir = "";
+	let dir: TempDir;
+	let originalProjectDir: string;
 	const complete = buildDirectoryArgumentCompletions();
 	const values = async (prefix: string) => (await complete(prefix))?.map(item => item.value) ?? null;
 
 	beforeEach(async () => {
-		root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-move-autocomplete-"));
-		projectDir = path.join(root, "project");
-		await fs.mkdir(path.join(projectDir, "alpha"), { recursive: true });
-		await fs.mkdir(path.join(projectDir, "beta"));
-		await fs.mkdir(path.join(root, "sibling"));
-		setProjectDir(projectDir);
+		originalProjectDir = getProjectDir();
+		dir = TempDir.createSync("omp-move-autocomplete-");
+		await fs.mkdir(dir.join("project", "alpha"), { recursive: true });
+		await fs.mkdir(dir.join("project", "beta"));
+		await fs.mkdir(dir.join("sibling"));
+		setProjectDir(dir.join("project"));
 	});
 
 	afterEach(async () => {
 		setProjectDir(originalProjectDir);
-		await removeWithRetries(root);
+		await dir.remove();
 	});
 
 	test("a directory named without a trailing separator completes the separator, not its first child", async () => {
@@ -40,13 +36,13 @@ describe("/move directory autocomplete", () => {
 	});
 
 	test("absolute prefixes stay absolute", async () => {
-		const absolute = `${root.replaceAll("\\", "/")}/`;
+		const absolute = `${dir.path().replaceAll("\\", "/")}/`;
 		expect(await values(`${absolute}sib`)).toEqual([`${absolute}sibling/`]);
 		expect(await values(absolute)).toEqual([`${absolute}project/`, `${absolute}sibling/`]);
 	});
 
 	test.if(process.platform === "win32")("a trailing backslash lists children on Windows", async () => {
-		const absolute = root.replaceAll("\\", "/");
-		expect(await values(`${root}\\`)).toEqual([`${absolute}/project/`, `${absolute}/sibling/`]);
+		const absolute = dir.path().replaceAll("\\", "/");
+		expect(await values(`${dir.path()}\\`)).toEqual([`${absolute}/project/`, `${absolute}/sibling/`]);
 	});
 });

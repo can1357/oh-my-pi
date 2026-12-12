@@ -4,6 +4,15 @@ provider "amazon-bedrock" {
 	default-model "us.anthropic.claude-opus-5-5"
 	image-count-budget 90
 
+	on-api "bedrock-converse-stream" {
+		// Converse enforces `maxTokens: 1` as a true total-generation cap (the
+		// warmer zeroes adaptive thinking budgets) and the replay runs to
+		// terminal usage, so a refresh bills one output token. Models that do
+		// not cache never confirm an entry, so the warmer stops on their first
+		// response.
+		prompt-cache-refresh "replay"
+	}
+
 	// The Converse assembler positions content blocks by wire index
 	// (`amazon-bedrock.ts`), so a block can land above text already rendered.
 	stream-revision "possible"
@@ -110,6 +119,28 @@ provider "amazon-bedrock" {
 		thinking-efforts "low" "high" "max"
 		thinking-default-level "max"
 		thinking-requires-effort #true
+	}
+	// residue: the inference-profile prefixes also leave the K3.1 rows in the
+	// "unknown" class. Bedrock's K3.1 Pro Highspeed model card documents
+	// low/medium/high/xhigh/max with max as the default. Converse rejects
+	// `temperature` on K3.1 with a 400 ("This model doesn't support the
+	// temperature field") (#20239).
+	models "*.moonshotai.kimi-k3.1" {
+		thinking-mode "effort"
+		thinking-efforts "low" "medium" "high" "xhigh" "max"
+		thinking-default-level "max"
+		thinking-requires-effort #true
+		supports-sampling-params #false
+		// The K3.1 rows arrive with maxTokens equal to the 1048576 context
+		// window. Every request then needs the whole window, so the
+		// output-budget fit sizes the cap from a local prompt estimate. When the
+		// estimate is low, prompt plus cap exceeds the window, and Bedrock
+		// rejects the request ("The task request was rejected by the target").
+		// Moonshot documents a 131072 default output budget for the K3 series:
+		// https://platform.kimi.ai/docs/api/chat
+		limits-patch {
+			max-tokens 131072
+		}
 	}
 	// The Qwen rows arrive with maxTokens copied from the upstream context
 	// window (262000 on a 262144 window), so a request that does not set an

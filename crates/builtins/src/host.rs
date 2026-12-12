@@ -207,6 +207,8 @@ pub(crate) struct Host {
 	/// The embedding application's speech synthesizer; `None` when it has
 	/// none.
 	speech:                Option<Arc<dyn SpeechHost>>,
+	/// Immutable input supplied by an enclosing command, if any.
+	pub(crate) source_snapshot: Option<Arc<SourceSnapshot>>,
 	/// The memory-backed stdout and stderr of an async utility; `None` for a
 	/// sync one, whose writers deliver on every write.
 	async_out:             Option<AsyncStreams>,
@@ -241,6 +243,43 @@ fn handle_metadata(file: &OpenFile) -> Option<Metadata> {
 		OpenFile::Vfs(file) => file.metadata().ok(),
 		OpenFile::Stream(_) => None,
 	}
+}
+
+/// Whether `file` is the null device: on Unix a character device that is
+/// `/dev/null` itself (the same device and inode), on Windows a character
+/// device that is no console (`NUL`).
+#[cfg(unix)]
+fn is_null_device(file: &OpenFile) -> bool {
+	use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
+
+	let OpenFile::File(file) = file else {
+		return false;
+	};
+	match (file.metadata(), std::fs::metadata("/dev/null")) {
+		(Ok(meta), Ok(null)) => {
+			meta.file_type().is_char_device() && meta.dev() == null.dev() && meta.ino() == null.ino()
+		},
+		_ => false,
+	}
+}
+
+#[cfg(windows)]
+fn is_null_device(file: &OpenFile) -> bool {
+	use std::{io::IsTerminal as _, os::windows::io::AsRawHandle as _};
+
+	use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_CHAR, GetFileType};
+
+	let OpenFile::File(file) = file else {
+		return false;
+	};
+	// SAFETY: the handle is owned by `file`, which outlives the call.
+	let char_device = unsafe { GetFileType(file.as_raw_handle()) } == FILE_TYPE_CHAR;
+	char_device && !file.is_terminal()
+}
+
+#[cfg(not(any(unix, windows)))]
+const fn is_null_device(_file: &OpenFile) -> bool {
+	false
 }
 
 /// Metadata of the regular file backing a utility's stdout (see
@@ -523,8 +562,9 @@ impl ShellPaths {
 		// Scoped to the command's own cancellation (the operand's token under
 		// `timeout`), so a utility reading a host file stops when it fires
 		// instead of draining the file first: `timeout 1 cat /dev/zero` never
-		// returned.
-		let filesystem = fs.blocking();
+		// returned. The host files the command changes are reported once it
+		// (every clone of this resolver) is done.
+		let filesystem = fs.begin_changes().blocking();
 		let filesystem = match cancel {
 			Some(token) => filesystem.with_cancellation(token),
 			None => filesystem,
@@ -664,114 +704,46 @@ fn virtual_descriptor_path(fd: i32) -> PathBuf {
 	PathBuf::from(format!("omp-descriptor://{fd}"))
 }
 
-/// The native path for a POSIX-style alias the shell accepts on Windows: an
-/// MSYS drive path (`/c/x`, `/mnt/c/x`) becomes `C:\\x`, the `/tmp` tree
-/// lands in the system temporary directory, and `/dev/null` is the null
-/// device `NUL`. Elsewhere every path is native.
+/// The native path for a POSIX-style alias the shell accepts on Windows
+/// ([`omp_vfs::msys::native`]: `/c/x`, `/tmp`, `/dev/null`, Git's `/usr/bin`).
+/// Elsewhere every path is native.
 #[allow(clippy::missing_const_for_fn, reason = "Windows implementation allocates")]
 pub(crate) fn normalize_shell_path(path: &Path) -> std::borrow::Cow<'_, Path> {
 	#[cfg(windows)]
+	if let Some(native) = path
+		.to_str()
+		.and_then(|text| omp_vfs::msys::native(text.as_bytes()))
 	{
-		match msys::native(path, &std::env::temp_dir) {
-			Some(native) => std::borrow::Cow::Owned(native),
-			None => std::borrow::Cow::Borrowed(path),
-		}
+		return std::borrow::Cow::Owned(native);
 	}
-	#[cfg(not(windows))]
-	{
-		std::borrow::Cow::Borrowed(path)
-	}
+	std::borrow::Cow::Borrowed(path)
 }
 
-/// MSYS path aliases on Windows; see [`normalize_shell_path`].
-#[cfg(any(windows, test))]
-mod msys {
-	use std::path::PathBuf;
-
-	/// The native spelling of `path`, or `None` when it is no alias.
-	/// `temp_dir` supplies the directory `/tmp` stands for.
-	pub(super) fn native(path: &std::path::Path, temp_dir: &dyn Fn() -> PathBuf) -> Option<PathBuf> {
-		let text = path.to_str()?;
-		if text == "/dev/null" {
-			return Some(PathBuf::from("NUL"));
-		}
-		if let Some((letter, tail)) = omp_vfs::msys_drive(text.as_bytes()) {
-			// `tail` is a suffix of `text` cut after an ASCII `/`.
-			let tail = std::str::from_utf8(tail).ok()?;
-			let mut native = format!("{}:\\", char::from(letter));
-			native.extend(tail.chars().map(|ch| if ch == '/' { '\\' } else { ch }));
-			return Some(PathBuf::from(native));
-		}
-		tmp(text.strip_prefix('/')?, temp_dir)
-	}
-
-	/// `tmp/...` (after the leading `/`) under `temp_dir()`, after resolving
-	/// `.` and `..` as POSIX would; `None` when the result leaves `/tmp`.
-	fn tmp(rest: &str, temp_dir: &dyn Fn() -> PathBuf) -> Option<PathBuf> {
-		let mut stack: Vec<&str> = Vec::new();
-		for name in rest.split(['/', '\\']) {
-			match name {
-				"" | "." => {},
-				".." => {
-					stack.pop();
-				},
-				name if name.contains(':') => return None,
-				name => stack.push(name),
-			}
-		}
-		let (first, inner) = stack.split_first()?;
-		if *first != "tmp" {
-			return None;
-		}
-		let mut native = temp_dir();
-		native.extend(inner);
-		Some(native)
-	}
-
-	#[cfg(test)]
-	mod tests {
-		use std::path::{Path, PathBuf};
-
-		use super::native;
-
-		fn translate(path: &str) -> Option<PathBuf> {
-			native(Path::new(path), &|| PathBuf::from("T"))
-		}
-
-		#[test]
-		fn drive_aliases_become_drive_paths() {
-			assert_eq!(translate("/c/Users/x"), Some(PathBuf::from(r"C:\Users\x")));
-			assert_eq!(translate("/mnt/d/a/b"), Some(PathBuf::from(r"D:\a\b")));
-			assert_eq!(translate("/c"), Some(PathBuf::from(r"C:\")));
-			assert_eq!(translate("/cc/x"), None);
-			assert_eq!(translate("relative/c"), None);
-		}
-
-		#[test]
-		fn tmp_maps_under_the_temp_dir() {
-			assert_eq!(translate("/tmp/f"), Some(PathBuf::from("T").join("f")));
-			assert_eq!(translate("/tmp/../tmp/f"), Some(PathBuf::from("T").join("f")));
-			assert_eq!(translate("/tmp/../etc"), None);
-			assert_eq!(translate("/var/tmp"), None);
-		}
-
-		#[test]
-		fn dev_null_is_the_null_device() {
-			assert_eq!(translate("/dev/null"), Some(PathBuf::from("NUL")));
-			assert_eq!(translate("/dev/nullx"), None);
-		}
-	}
-}
-
-/// Read the calling process's file-creation mask without changing it.
+/// The calling process's file-creation mask, probed without changing it and
+/// cached for the life of the process.
 ///
-/// Linux and Android use `/proc/self/status` when available. Other Unix
-/// systems (and an unavailable `/proc`) require a forked probe: the fork has
-/// a cost in a large multithreaded host, but only the child changes its mask.
-/// Returns `None` if the probe cannot be created or read. The result is not
-/// cached, since another host component may change the process mask.
+/// Linux and Android read `/proc/self/status` when available. Other Unix
+/// systems (and an unavailable `/proc`) need a forked probe, which in a large
+/// multithreaded host copies the address space and takes every allocator
+/// lock: hence one successful probe per process (a failed one is retried on
+/// the next call; `None` until one succeeds). The cache relies on nothing in
+/// the process changing its mask once threads run: the shell applies its
+/// `umask` only to the files it creates and to its children (after fork), the
+/// standalone shell host reads and restores its mask while still
+/// single-threaded, and the JavaScript host never sets `process.umask`.
 #[cfg(unix)]
 pub fn read_process_umask() -> Option<u32> {
+	static MASK: OnceLock<u32> = OnceLock::new();
+	if let Some(&mask) = MASK.get() {
+		return Some(mask);
+	}
+	let mask = read_umask_uncached()?;
+	Some(*MASK.get_or_init(|| mask))
+}
+
+/// One uncached read of the process mask (see [`read_process_umask`]).
+#[cfg(unix)]
+fn read_umask_uncached() -> Option<u32> {
 	#[cfg(any(target_os = "linux", target_os = "android"))]
 	if let Some(mask) = std::fs::read_to_string("/proc/self/status")
 		.ok()
@@ -829,6 +801,7 @@ fn probe_process_umask() -> Option<u32> {
 	Some(u32::from_ne_bytes(bytes))
 }
 
+/// The cached process mask ([`read_process_umask`]), `0o022` if unreadable.
 #[cfg(unix)]
 pub(crate) fn process_umask() -> u32 {
 	read_process_umask().unwrap_or(0o022)
@@ -935,6 +908,12 @@ impl Host {
 			return false;
 		};
 		handle_metadata(self.stdin.file()).is_some_and(|stdin| stdout.matches(&stdin))
+	}
+
+	/// Whether stdout is the null device (`>/dev/null`).
+	/// Always `false` unless the utility set [`Utility::CHECKS_STDOUT_PATH`].
+	pub fn stdout_is_null_device(&self) -> bool {
+		self.stdout_handle.as_ref().is_some_and(is_null_device)
 	}
 
 	/// Looks up an exported shell variable.
@@ -1363,6 +1342,24 @@ impl RunningCommand {
 	}
 }
 
+/// A file read once by a utility, for the child shell to use without
+/// reopening its path. This is input to the source loader, not a VFS mount.
+pub struct SourceSnapshot {
+	/// Absolute path the file was read from.
+	pub path:  String,
+	/// Exact bytes read from that path.
+	pub bytes: Vec<u8>,
+}
+
+impl std::fmt::Debug for SourceSnapshot {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("SourceSnapshot")
+			.field("path", &self.path)
+			.field("len", &self.bytes.len())
+			.finish()
+	}
+}
+
 /// A command a utility asks its [`CommandRunner`] to run, in one of two
 /// kinds:
 ///
@@ -1376,8 +1373,9 @@ impl RunningCommand {
 ///
 /// Either way, environment changes, [`ShellCommand::current_dir`] and
 /// [`ShellCommand::stdin`] apply the same way. Stdin defaults to the null
-/// device, as GNU `xargs` and `find -exec` give their children; stdout and
-/// stderr are the utility's own.
+/// device, as GNU `xargs` and `find -exec` give their children. Stdout and
+/// stderr are the utility's own unless overridden with
+/// [`ShellCommand::stdout`] and [`ShellCommand::stderr`].
 pub struct ShellCommand {
 	argv:    Vec<OsString>,
 	argv0:   Option<OsString>,
@@ -1385,7 +1383,10 @@ pub struct ShellCommand {
 	line:    Option<OsString>,
 	cwd:     Option<PathBuf>,
 	stdin:   Option<Fd>,
+	stdout:  Option<Fd>,
+	stderr:  Option<Fd>,
 	env:     Vec<EnvChange>,
+	source_snapshot: Option<Arc<SourceSnapshot>>,
 	/// Signal numbers to deliver to the command while it runs.
 	signals: Option<flume::Receiver<i32>>,
 }
@@ -1406,7 +1407,18 @@ impl ShellCommand {
 	/// A command running `argv`; `argv[0]` names the builtin or program.
 	#[must_use]
 	pub fn new(argv: Vec<OsString>) -> Self {
-		Self { argv, argv0: None, line: None, cwd: None, stdin: None, env: Vec::new(), signals: None }
+		Self {
+			argv,
+			argv0: None,
+			line: None,
+			cwd: None,
+			stdin: None,
+			stdout: None,
+			stderr: None,
+			env: Vec::new(),
+			source_snapshot: None,
+			signals: None,
+		}
 	}
 
 	/// A command line `source` for the invoking shell to parse and run in a
@@ -1419,7 +1431,10 @@ impl ShellCommand {
 			line: Some(source.into()),
 			cwd: None,
 			stdin: None,
+			stdout: None,
+			stderr: None,
 			env: Vec::new(),
+			source_snapshot: None,
 			signals: None,
 		}
 	}
@@ -1461,6 +1476,28 @@ impl ShellCommand {
 	/// Takes the command's stdin; `None` means the null device.
 	pub fn take_stdin(&mut self) -> Option<Fd> {
 		self.stdin.take()
+	}
+
+	/// Takes the command's stdout; `None` means the utility's stdout.
+	pub fn take_stdout(&mut self) -> Option<Fd> {
+		self.stdout.take()
+	}
+
+	/// Takes the command's stderr; `None` means the utility's stderr.
+	pub fn take_stderr(&mut self) -> Option<Fd> {
+		self.stderr.take()
+	}
+
+	/// Supplies an immutable input to the child shell's snapshot loader.
+	#[must_use]
+	pub fn source_snapshot(mut self, file: SourceSnapshot) -> Self {
+		self.source_snapshot = Some(Arc::new(file));
+		self
+	}
+
+	/// Takes the snapshot before dispatching the child shell.
+	pub fn take_source_snapshot(&mut self) -> Option<Arc<SourceSnapshot>> {
+		self.source_snapshot.take()
 	}
 
 	/// Takes the channel of signals for the command
@@ -1517,6 +1554,18 @@ impl ShellCommand {
 	/// Feeds `stdin` to the command as fd 0.
 	pub fn stdin(mut self, stdin: Fd) -> Self {
 		self.stdin = Some(stdin);
+		self
+	}
+
+	/// Sends the command's fd 1 to `stdout` instead of the utility's stdout.
+	pub fn stdout(mut self, stdout: Fd) -> Self {
+		self.stdout = Some(stdout);
+		self
+	}
+
+	/// Sends the command's fd 2 to `stderr` instead of the utility's stderr.
+	pub fn stderr(mut self, stderr: Fd) -> Self {
+		self.stderr = Some(stderr);
 		self
 	}
 
@@ -1594,8 +1643,10 @@ fn cancelled_command() -> io::Error {
 /// writing to the utility's descriptors. The runner itself is dropped when the
 /// invocation is cancelled or ends.
 ///
-/// A command runs with the utility's stdout and stderr, its own
-/// [`ShellCommand::take_stdin`] (else the null device), receiving the signals
+/// A command runs with its own [`ShellCommand::take_stdin`] (else the null
+/// device), its own [`ShellCommand::take_stdout`] (else the utility's stdout),
+/// and its own [`ShellCommand::take_stderr`] (else the utility's stderr),
+/// receiving the signals
 /// of [`ShellCommand::take_signals`], in
 /// [`ShellCommand::dir`] (else the invocation's working directory), with
 /// [`ShellCommand::env_changes`] applied to that command only. A command line
@@ -1841,6 +1892,8 @@ impl ChildEnv {
 	/// to inherited, so a caller that leaves them alone MUST redirect them.
 	pub fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> io::Result<std::process::Command> {
 		let cwd = native_working_dir(&self.filesystem, &self.cwd)?;
+		// The child runs outside the process: the filesystem's sink hears of it.
+		self.filesystem.note_access(omp_vfs::FileAccess::Execute, None);
 		let mut command = std::process::Command::new(program);
 		command
 			.current_dir(cwd)
@@ -1873,10 +1926,10 @@ impl ChildEnv {
 /// Standard input for a utility builtin: the command's fd 0 plus the
 /// cancellation flag.
 ///
-/// On unix, when fd 0 is a descriptor whose reads can block (a pipe, FIFO,
-/// terminal, socket or device), reads wait for readiness in short
-/// slices so an abort or `timeout` is observed even when input never arrives on
-/// a blocked pipe. A cancelled read fails with [`omp_vfs::cancelled`], not EOF,
+/// When fd 0 is a descriptor whose reads can block (on unix, a pipe, FIFO,
+/// terminal, socket or device; on Windows, a pipe), reads wait for readiness
+/// in short slices so an abort or `timeout` is observed even when input never
+/// arrives. A cancelled read fails with [`omp_vfs::cancelled`], not EOF,
 /// so a utility never reports a result for input it did not finish reading
 /// (`timeout 1 md5sum - < big` printed a checksum of a prefix); it unwinds
 /// rather than leaving a detached thread writing to descriptors the host has
@@ -1885,11 +1938,27 @@ pub(crate) struct Stdin {
 	file:   OpenFile,
 	#[cfg_attr(not(unix), allow(dead_code, reason = "readiness polling is unix-only"))]
 	fd:     Option<i32>,
+	/// Whether fd 0 is a Windows pipe, decided once here rather than by a
+	/// `GetFileType` before every read.
+	#[cfg_attr(not(windows), allow(dead_code, reason = "Windows pipes have no pollable descriptor"))]
+	pipe:   bool,
 	/// The command's cancellation. A provider-backed fd 0 (`< virtual://f`) has
 	/// no descriptor to poll, and the facade that opened it is usually the
 	/// outer command's, not this command's (a `timeout` operand), so its reads
 	/// are raced against this command's token directly.
 	cancel: CommandCancel,
+}
+
+/// Whether fd 0 needs the Windows pipe readiness probe; `false` off Windows
+/// and for a provider-backed or in-process fd 0.
+#[cfg(windows)]
+fn is_pipe_file(file: &OpenFile) -> bool {
+	matches!(file, OpenFile::File(file) if crate::openfile::is_pipe(file))
+}
+
+#[cfg(not(windows))]
+const fn is_pipe_file(_file: &OpenFile) -> bool {
+	false
 }
 
 impl Stdin {
@@ -1910,7 +1979,8 @@ impl Stdin {
 	pub fn try_clone(&self) -> io::Result<Self> {
 		let file = self.file.try_clone()?;
 		let fd = pollable_fd(&file);
-		Ok(Self { file, fd, cancel: self.cancel.clone() })
+		let pipe = is_pipe_file(&file);
+		Ok(Self { file, fd, pipe, cancel: self.cancel.clone() })
 	}
 
 	/// Whether the command was cancelled, for utilities that read fd 0's
@@ -1950,6 +2020,13 @@ impl Read for Stdin {
 			// SAFETY: `fd` is owned by the live `OpenFile` held in this struct.
 			let fd = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
 			omp_vfs::wait_readable(fd, || self.cancel.fired())?;
+		}
+		#[cfg(windows)]
+		if self.pipe
+			&& !buf.is_empty()
+			&& let OpenFile::File(file) = &self.file
+		{
+			omp_vfs::wait_pipe_readable(file, || self.cancel.fired())?;
 		}
 		match (&self.file, &self.cancel.token) {
 			(OpenFile::Vfs(file), Some(token)) => file.read_until_cancelled(buf, token),
@@ -2160,7 +2237,7 @@ pub struct Invocation {
 	/// diagnostics (`sg` runs `ast-grep` and still says `sg`).
 	pub name:           String,
 	/// The arguments, `argv[0]` included.
-	pub argv:           Vec<String>,
+	pub argv:           Vec<OsString>,
 	/// The exported environment.
 	pub env:            HashMap<String, String>,
 	/// The shell's working directory, which relative paths resolve against.
@@ -2186,15 +2263,18 @@ pub struct Invocation {
 	/// The embedding application's speech synthesizer, which `say` speaks
 	/// through; `None` leaves `say` to the system's.
 	pub speech:         Option<Arc<dyn SpeechHost>>,
+	/// Immutable input carried by the invoking shell, for the snapshot loader.
+	pub source_snapshot: Option<Arc<SourceSnapshot>>,
 }
 
 impl Invocation {
 	/// An invocation of `argv` (named by `argv[0]`) in `cwd` on `fs`, with no
 	/// environment, closed stdio, no cancellation, and no command runner.
 	#[must_use]
-	pub fn new(argv: Vec<String>, cwd: PathBuf, fs: omp_vfs::Fs) -> Self {
+	pub fn new(argv: Vec<OsString>, cwd: PathBuf, fs: omp_vfs::Fs) -> Self {
+		let name = argv.first().map(|arg| arg.to_string_lossy().into_owned()).unwrap_or_default();
 		Self {
-			name: argv.first().cloned().unwrap_or_default(),
+			name,
 			argv,
 			env: HashMap::new(),
 			cwd,
@@ -2205,6 +2285,7 @@ impl Invocation {
 			commands: None,
 			reported_error: None,
 			speech: None,
+			source_snapshot: None,
 		}
 	}
 
@@ -2223,6 +2304,7 @@ impl Invocation {
 			commands,
 			reported_error,
 			speech,
+			source_snapshot,
 		} = self;
 		Opened {
 			name: if name.is_empty() { default_name.to_string() } else { name },
@@ -2239,6 +2321,7 @@ impl Invocation {
 			commands,
 			reported_error,
 			speech,
+			source_snapshot,
 		}
 	}
 }
@@ -2247,7 +2330,7 @@ impl Invocation {
 /// closed one.
 pub(crate) struct Opened {
 	pub name:           String,
-	pub argv:           Vec<String>,
+	pub argv:           Vec<OsString>,
 	pub env:            HashMap<String, String>,
 	pub cwd:            PathBuf,
 	pub stdio:          [Option<OpenFile>; 3],
@@ -2256,6 +2339,7 @@ pub(crate) struct Opened {
 	pub cancel:         Option<CancellationToken>,
 	pub commands:       Option<Box<dyn CommandRunner>>,
 	pub reported_error: Option<Arc<AtomicBool>>,
+	pub source_snapshot: Option<Arc<SourceSnapshot>>,
 	pub speech:         Option<Arc<dyn SpeechHost>>,
 }
 
@@ -2337,7 +2421,7 @@ struct Prepared<P> {
 /// failure).
 fn prepare<P: clap::Parser>(invocation: Invocation, spec: Spec) -> Result<Prepared<P>, i32> {
 	let mut invocation = invocation.open(spec.name);
-	let argv: Vec<OsString> = std::mem::take(&mut invocation.argv).into_iter().map(OsString::from).collect();
+	let argv = std::mem::take(&mut invocation.argv);
 	let [_, stdout, stderr] = &invocation.stdio;
 
 	let argv = match (spec.rewrite_argv)(argv) {
@@ -2565,6 +2649,7 @@ fn build_host(invocation: Opened, spec: Spec) -> Result<Host, i32> {
 		cancel: token,
 		reported_error,
 		speech,
+		source_snapshot,
 		..
 	} = invocation;
 	let (stdin, stdout, stderr_file) = match (or_null(stdin), or_null(stdout), or_null(stderr_file)) {
@@ -2648,6 +2733,7 @@ fn build_host(invocation: Opened, spec: Spec) -> Result<Host, i32> {
 
 	Ok(Host {
 		stdin: Stdin {
+			pipe:   is_pipe_file(&stdin),
 			file:   stdin,
 			fd:     stdin_fd,
 			cancel: command_cancel,
@@ -2669,6 +2755,7 @@ fn build_host(invocation: Opened, spec: Spec) -> Result<Host, i32> {
 		commands: None,
 		reported_error,
 		speech,
+		source_snapshot,
 		async_out,
 		stdin_source: None,
 	})
@@ -2710,6 +2797,25 @@ pub(crate) const INTERRUPTED_EXIT_CODE: i32 = 130;
 /// Exit status of a process builtin given arguments it cannot parse.
 pub(crate) const INVALID_USAGE_EXIT_CODE: i32 = 2;
 
+/// Parses an operand as text, replacing non-UTF-8 bytes with U+FFFD, for
+/// process builtins whose selectors are text (`ps`, `pgrep`, `lsof`): clap's
+/// `String` parser would refuse such an operand as a usage error instead.
+#[derive(Clone, Copy)]
+pub(crate) struct LossyString;
+
+impl clap::builder::TypedValueParser for LossyString {
+	type Value = String;
+
+	fn parse_ref(
+		&self,
+		_cmd: &clap::Command,
+		_arg: Option<&clap::Arg>,
+		value: &std::ffi::OsStr,
+	) -> Result<String, clap::Error> {
+		Ok(value.to_string_lossy().into_owned())
+	}
+}
+
 /// A process builtin (`ps`, `top`, `sleep`, `pgrep`, `pkill`, `pidwait`, `lsof`): an
 /// async body that needs nothing of the shell beyond a [`ProcContext`].
 pub(crate) trait Process: clap::Parser + Send + Sync + 'static {
@@ -2719,7 +2825,7 @@ pub(crate) trait Process: clap::Parser + Send + Sync + 'static {
 
 	/// Rewrites raw `argv` (command name included) before clap parses it;
 	/// the identity unless overridden (`top` normalizes its flags).
-	fn rewrite_argv(argv: Vec<String>) -> Vec<String> {
+	fn rewrite_argv(argv: Vec<OsString>) -> Vec<OsString> {
 		argv
 	}
 
@@ -2918,7 +3024,7 @@ pub(crate) async fn run_process<P: Process>(invocation: Invocation) -> i32 {
 }
 
 /// [`run_process`] against an existing context.
-pub(crate) async fn run_process_in<P: Process>(argv: Vec<String>, context: &ProcContext) -> i32 {
+pub(crate) async fn run_process_in<P: Process>(argv: Vec<OsString>, context: &ProcContext) -> i32 {
 	let command = match P::try_parse_from(argv) {
 		Ok(command) => command,
 		Err(error) => {
@@ -3021,7 +3127,7 @@ mod testing {
 	use parking_lot::Mutex;
 
 	use super::{
-		Arc, AsyncStreams, AsyncUtility, AtomicBool, CommandCancel, GuardedStream, HashMap, Host, OpenFile,
+		Arc, AsyncStreams, AsyncUtility, AtomicBool, CancellationToken, CommandCancel, GuardedStream, HashMap, Host, OpenFile,
 		OsString, PathBuf, Read, ShellPaths, Sigpipe, SigpipeGuard, Spec, Stdin, StreamWriter, Utility, Write,
 		async_out_for, io, openfile, output_handle, run_caught, run_caught_async,
 	};
@@ -3137,6 +3243,7 @@ mod testing {
 			};
 			let host = Self {
 				stdin:                 Stdin {
+					pipe:   false,
 					file:   OpenFile::stream(stdin),
 					fd:     None,
 					cancel: command_cancel.clone(),
@@ -3163,6 +3270,7 @@ mod testing {
 				commands:              None,
 				reported_error:        None,
 				speech:                None,
+				source_snapshot:       None,
 				async_out,
 				stdin_source:          None,
 			};
@@ -3362,10 +3470,34 @@ mod testing {
 		cwd: &std::path::Path,
 		env: &[(&str, &str)],
 	) -> (i32, String, String) {
+		let (code, stdout, stderr) = run_extra_bytes(argv, stdin.as_bytes(), cwd, env).await;
+		(code, String::from_utf8_lossy_owned(stdout), String::from_utf8_lossy_owned(stderr))
+	}
+
+	/// [`run_extra`] with raw byte streams: `stdin` in, stdout and stderr out
+	/// unconverted.
+	pub(crate) async fn run_extra_bytes(
+		argv: &[&str],
+		stdin: &[u8],
+		cwd: &std::path::Path,
+		env: &[(&str, &str)],
+	) -> (i32, Vec<u8>, Vec<u8>) {
+		run_extra_cancellable(argv, stdin, cwd, env, None).await
+	}
+
+	/// [`run_extra_bytes`] that `cancel` cancels, as the shell cancels a
+	/// command it kills.
+	pub(crate) async fn run_extra_cancellable(
+		argv: &[&str],
+		stdin: &[u8],
+		cwd: &std::path::Path,
+		env: &[(&str, &str)],
+		cancel: Option<CancellationToken>,
+	) -> (i32, Vec<u8>, Vec<u8>) {
 		use std::io::Seek;
 
 		let mut input = tempfile::tempfile().expect("stdin file");
-		input.write_all(stdin.as_bytes()).expect("write stdin");
+		input.write_all(stdin).expect("write stdin");
 		input.rewind().expect("rewind stdin");
 		let output = tempfile::tempfile().expect("stdout file");
 		let error = tempfile::tempfile().expect("stderr file");
@@ -3378,7 +3510,7 @@ mod testing {
 			error.try_clone().expect("stderr"),
 		);
 		let mut invocation = crate::extras::Invocation::new(
-			argv.iter().map(ToString::to_string).collect(),
+			argv.iter().map(OsString::from).collect(),
 			cwd.to_path_buf(),
 			omp_vfs::Fs::native(),
 		);
@@ -3389,13 +3521,14 @@ mod testing {
 			crate::extras::Fd::File(error.try_clone().expect("stderr")),
 		];
 		invocation.commands = Some(Box::new(runner));
+		invocation.cancel = cancel;
 		let code = crate::extras::run(invocation).await;
 
 		let read = |mut file: std::fs::File| {
-			let mut text = String::new();
+			let mut bytes = Vec::new();
 			file.rewind().expect("rewind capture");
-			file.read_to_string(&mut text).expect("read capture");
-			text
+			file.read_to_end(&mut bytes).expect("read capture");
+			bytes
 		};
 		(code, read(output), read(error))
 	}
@@ -3412,7 +3545,7 @@ mod testing {
 		let output = tempfile::tempfile().expect("stdout file");
 		let error = tempfile::tempfile().expect("stderr file");
 		let mut invocation = crate::extras::Invocation::new(
-			argv.iter().map(ToString::to_string).collect(),
+			argv.iter().map(OsString::from).collect(),
 			std::env::current_dir().expect("current dir"),
 			omp_vfs::Fs::native(),
 		);
@@ -3431,6 +3564,94 @@ mod testing {
 			text
 		};
 		(code, read(output), read(error))
+	}
+
+	/// Spawns `sleep <seconds>` and returns it once its exec has finished.
+	/// `spawn` returns while the child's exec is still under way: for a
+	/// moment `/proc/<pid>/comm` and `/proc/<pid>/cmdline` show this test
+	/// process, then the cmdline is empty, until the kernel sets the child's,
+	/// so a name or `-f` pattern selector misses it. The kernel sets the name
+	/// before the command line, so waiting for `sleep <seconds>` there covers
+	/// both. Fails the test, the child killed and reaped, when it shows no such
+	/// command line within 10 s.
+	#[cfg(unix)]
+	pub(crate) fn sleeper(seconds: &str) -> std::process::Child {
+		#[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+		let mut child = std::process::Command::new("sleep").arg(seconds).spawn().expect("spawn sleep");
+		#[cfg(target_os = "linux")]
+		{
+			let pid = child.id();
+			let path = format!("/proc/{pid}/cmdline");
+			let expected = format!("sleep\0{seconds}\0");
+			let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+			loop {
+				let read = std::fs::read(&path);
+				if read.as_ref().is_ok_and(|bytes| bytes.as_slice() == expected.as_bytes()) {
+					break;
+				}
+				if std::time::Instant::now() >= deadline {
+					let shown = read.map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
+					let killed = child.kill();
+					let reaped = child.wait();
+					panic!(
+						"sleep pid {pid} shows no command line {expected:?} within 10 s; last read: {shown:?}; killed: {killed:?}; reaped: {reaped:?}"
+					);
+				}
+				std::thread::sleep(std::time::Duration::from_millis(1));
+			}
+		}
+		child
+	}
+
+	/// This thread's file system user ID switched to `nobody`'s (65534) while
+	/// the guard lives, or `None`, with the reason on stderr, where the thread
+	/// cannot switch it: in a process that is not root, or where the switch
+	/// does not take (a root without `CAP_SETUID`, or a user namespace that
+	/// does not map 65534). `setfsuid` changes the calling thread only, and
+	/// leaving 0 also clears `CAP_FOWNER`, `CAP_DAC_OVERRIDE` and the other
+	/// file capabilities from the thread's effective set, so the thread meets
+	/// the checks a user who owns nothing meets. Dropping the guard, during a
+	/// failed assertion's unwinding too, gives the thread its previous ID and
+	/// those capabilities back. It is not `Send`: only the thread that took it
+	/// may put it back.
+	///
+	/// Linux only: `setfsuid` is Linux's.
+	#[cfg(target_os = "linux")]
+	pub(crate) struct AsNobody {
+		previous: libc::uid_t,
+		_thread:  std::marker::PhantomData<*const ()>,
+	}
+
+	#[cfg(target_os = "linux")]
+	impl AsNobody {
+		pub(crate) fn new() -> Option<Self> {
+			// SAFETY: `geteuid` only reads this process's effective user ID.
+			if unsafe { libc::geteuid() } != 0 {
+				eprintln!("skipped: not root, so this thread cannot take another file system user ID");
+				return None;
+			}
+			// SAFETY: `setfsuid` changes this thread's file system user ID only.
+			let previous = unsafe { libc::setfsuid(65_534) } as libc::uid_t;
+			// `setfsuid` reports no failure, but a second call returns the ID
+			// in force, which shows whether the first one took.
+			// SAFETY: as above.
+			let current = unsafe { libc::setfsuid(65_534) };
+			if current != 65_534 {
+				// SAFETY: as above.
+				unsafe { libc::setfsuid(previous) };
+				eprintln!("skipped: setfsuid(65534) did not take, so this thread keeps file system user ID {current}");
+				return None;
+			}
+			Some(Self { previous, _thread: std::marker::PhantomData })
+		}
+	}
+
+	#[cfg(target_os = "linux")]
+	impl Drop for AsNobody {
+		fn drop(&mut self) {
+			// SAFETY: as in `new`, on the thread that took the guard.
+			unsafe { libc::setfsuid(self.previous) };
+		}
 	}
 
 	/// The [`CommandRunner`](super::CommandRunner) of [`run_extra`]: runs a
@@ -3487,7 +3708,7 @@ mod testing {
 			&mut self,
 			mut command: super::ShellCommand,
 		) -> futures::future::BoxFuture<'static, io::Result<super::CommandStatus>> {
-			use super::{CommandStatus, EnvChange};
+			use super::{CommandStatus, EnvChange, Fd};
 
 			let prepared = (|| {
 				let mut runner = self.dup()?;
@@ -3516,15 +3737,39 @@ mod testing {
 						_ => crate::extras::Fd::Closed,
 					},
 				};
+				match command.take_stdout() {
+					Some(Fd::File(file)) => runner.stdout = file,
+					Some(Fd::Closed) => match openfile::null()? {
+						OpenFile::File(file) => {
+							runner.stdout = Arc::try_unwrap(file).map_err(|_| io::Error::other("shared null device"))?;
+						},
+						_ => return Err(io::Error::other("null device without a native descriptor")),
+					},
+					Some(Fd::Vfs(_)) | None => {},
+				}
+				match command.take_stderr() {
+					Some(Fd::File(file)) => runner.stderr = file,
+					Some(Fd::Closed) => match openfile::null()? {
+						OpenFile::File(file) => {
+							runner.stderr = Arc::try_unwrap(file).map_err(|_| io::Error::other("shared null device"))?;
+						},
+						_ => return Err(io::Error::other("null device without a native descriptor")),
+					},
+					Some(Fd::Vfs(_)) | None => {},
+				}
 				Ok::<_, io::Error>((runner, stdin))
 			})();
 			// Outside the engine, a command line runs as `sh -c <source>`.
-			let mut argv: Vec<String> = match command.source() {
-				Some(source) => vec!["sh".into(), "-c".into(), source.to_string_lossy().into_owned()],
-				None => command.args().iter().map(|arg| arg.to_string_lossy().into_owned()).collect(),
+			let mut argv: Vec<OsString> = match command.source() {
+				Some(source) => vec![
+					OsString::from("sh"),
+					OsString::from("-c"),
+					source.to_os_string(),
+				],
+				None => command.args().to_vec(),
 			};
-			let name = argv.first().cloned().unwrap_or_default();
-			let argv0 = command.presented_argv0().map(|argv0| argv0.to_string_lossy().into_owned());
+			let name = argv.first().map(|arg| arg.to_string_lossy().into_owned()).unwrap_or_default();
+			let argv0 = command.presented_argv0().map(|argv0| argv0.to_os_string());
 			let signals = command.take_signals();
 			Box::pin(async move {
 				let (runner, stdin) = prepared?;
@@ -3650,12 +3895,13 @@ mod testing {
 
 	/// Runs the shell builtins a test command line may name; `None` for any
 	/// other name.
-	fn builtin(runner: &TestRunner, argv: &[String]) -> io::Result<Option<u8>> {
+	fn builtin(runner: &TestRunner, argv: &[OsString]) -> io::Result<Option<u8>> {
 		let mut stdout = &runner.stdout;
 		let mut stderr = &runner.stderr;
-		Ok(Some(match argv.first().map(String::as_str) {
+		let joined = || argv[1..].iter().map(|arg| arg.to_string_lossy()).collect::<Vec<_>>().join(" ");
+		Ok(Some(match argv.first().map(|arg| arg.to_string_lossy()).as_deref() {
 			Some("echo") => {
-				writeln!(stdout, "{}", argv[1..].join(" "))?;
+				writeln!(stdout, "{}", joined())?;
 				0
 			},
 			Some("true") => 0,
@@ -3669,7 +3915,7 @@ mod testing {
 				if dir.is_dir() {
 					0
 				} else {
-					writeln!(stderr, "cd: {}: No such file or directory", argv[1..].join(" "))?;
+					writeln!(stderr, "cd: {}: No such file or directory", joined())?;
 					1
 				}
 			},
@@ -3948,7 +4194,7 @@ mod testing {
 		use super::MemStream;
 		use crate::host::{
 			Arc, AsyncUtility, AtomicBool, CommandCancel, GuardedStream, Host, OpenFile, Sigpipe, StreamWriter,
-			Write, async_out_for, run_caught_async,
+			Write, async_out_for,
 		};
 
 		/// Writes a line to stdout and a note to stderr, knowing nothing of
@@ -4004,7 +4250,7 @@ mod testing {
 			drop(reader);
 			host.set_test_stdout(OpenFile::from(writer));
 
-			let code = run_caught_async::<Chatty>(Chatty, &mut host).await;
+			let code = crate::host::run_caught_async::<Chatty>(Chatty, &mut host).await;
 
 			assert_eq!(code, crate::host::SIGPIPE_EXIT_CODE);
 			assert_eq!(capture.err(), "");
@@ -4228,7 +4474,15 @@ mod testing {
 
 #[cfg(test)]
 #[allow(unused_imports, reason = "used by utility test modules, which are feature-gated")]
-pub(crate) use testing::{Capture, TestRunner, run_async_util, run_extra, run_proc, run_util};
+pub(crate) use testing::{
+	Capture, TestRunner, run_async_util, run_extra, run_extra_bytes, run_extra_cancellable, run_proc, run_util,
+};
+#[cfg(all(test, target_os = "linux"))]
+#[allow(unused_imports, reason = "used by the rm and touch test modules, which are feature-gated")]
+pub(crate) use testing::AsNobody;
 #[cfg(all(test, unix, feature = "util.grep"))]
 pub(crate) use testing::tree_with_sparse_file;
+#[cfg(all(test, unix))]
+#[allow(unused_imports, reason = "used by process utility test modules, which are feature-gated")]
+pub(crate) use testing::sleeper;
 

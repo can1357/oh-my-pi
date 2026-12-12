@@ -1,473 +1,333 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, mock, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { buildSkillPromptMessage, renderSkillPromptMessage } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
-import { dispatchRpcSkillPrompt, tryRunRpcSkillCommand } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import {
+	dispatchRpcSkillPrompt,
+	type RpcSkillCommandSession,
+	tryRunRpcSkillCommand,
+} from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
 import {
 	RpcExtensionUserMessageTracker,
 	RpcPromptResults,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-prompt-results";
-import { type CustomMessage, SKILL_PROMPT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/messages";
-import { removeWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import type { RpcPromptResultFrame } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { SKILL_PROMPT_MESSAGE_TYPE, USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
+import { removeWithRetries, Snowflake, withTimeout } from "@oh-my-pi/pi-utils";
+import { createTestSession, disposeTestSessions, holdApiKey, onDispose } from "./helpers/t-agent-session-7";
 
-const skillPromptBuilder = {
-	buildUserSkillPrompt: buildSkillPromptMessage,
-	renderUserSkillPrompt: renderSkillPromptMessage,
-};
+type PromptCustomMessage = RpcSkillCommandSession["promptCustomMessage"];
+
+const BODY = "Review the supplied code carefully.";
+const image = { type: "image" as const, data: "fake-png", mimeType: "image/png" };
+const WAIT_MS = 5_000;
+
+let dir: string;
+let skillPath: string;
+
+beforeEach(async () => {
+	dir = await fs.mkdtemp(path.join(os.tmpdir(), `omp-rpc-skill-${Snowflake.next()}-`));
+	skillPath = path.join(dir, "SKILL.md");
+	await Bun.write(skillPath, `---\nname: reviewer\ndescription: Review code\n---\n\n${BODY}\n`);
+});
+
+afterEach(async () => {
+	vi.restoreAllMocks();
+	await disposeTestSessions();
+	await removeWithRetries(dir);
+});
+
+/** A session exposing the `reviewer` skill (unless `skills` is given) with `promptCustomMessage`. */
+function skillSession(
+	promptCustomMessage: PromptCustomMessage,
+	skills = [{ name: "reviewer", description: "Review code", filePath: skillPath, baseDir: dir, source: "project" }],
+): RpcSkillCommandSession {
+	return {
+		buildUserSkillPrompt: buildSkillPromptMessage,
+		renderUserSkillPrompt: async (skill, input, body) => renderSkillPromptMessage(skill, input, body),
+		skillsSettings: { enableSkillCommands: true },
+		skills,
+		promptCustomMessage,
+	} as RpcSkillCommandSession;
+}
+
+/** Records every dispatched message and its options, admitting each prompt. */
+function recordingSession() {
+	const promptCustomMessage = mock<PromptCustomMessage>(async (_message, options) => {
+		options?.onPromptAdmitted?.();
+		return true;
+	});
+	return { session: skillSession(promptCustomMessage), calls: promptCustomMessage.mock.calls };
+}
 
 describe("tryRunRpcSkillCommand", () => {
-	test("dispatches registered /skill commands as skill prompt messages", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), `omp-rpc-skill-${Snowflake.next()}-`));
-		const skillPath = path.join(dir, "SKILL.md");
-		await Bun.write(
-			skillPath,
-			"---\nname: reviewer\ndescription: Review code\n---\n\nReview the supplied code carefully.\n",
-		);
-
-		let message: Pick<CustomMessage, "attribution" | "content" | "customType" | "details" | "display"> | undefined;
-		let options: { streamingBehavior?: "steer" | "followUp" | "aside"; queueChipText?: string } | undefined;
-
-		const handled = await tryRunRpcSkillCommand(
-			{
-				...skillPromptBuilder,
-				skillsSettings: { enableSkillCommands: true },
-				skills: [
-					{ name: "reviewer", description: "Review code", filePath: skillPath, baseDir: dir, source: "project" },
-				],
-				async promptCustomMessage(nextMessage: typeof message, nextOptions?: typeof options) {
-					message = nextMessage;
-					options = nextOptions;
-					return true;
-				},
-			},
-			"/skill:reviewer focus on risks",
-		);
-
-		expect(handled).toEqual({ agentInvoked: true });
-		expect(message?.customType).toBe(SKILL_PROMPT_MESSAGE_TYPE);
-		expect(message?.content).toContain("Review the supplied code carefully.");
-		expect(message?.content).toContain(`[Skill directory: ${dir}]`);
-		expect(message?.content).toContain("focus on risks");
-		expect(message?.display).toBe(true);
-		expect(message?.attribution).toBe("user");
-		expect(options).toEqual({ streamingBehavior: "steer", queueChipText: "/skill:reviewer focus on risks" });
-
-		await removeWithRetries(dir);
-	});
-
-	test("honors the RPC prompt streaming behavior for registered /skill commands", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), `omp-rpc-skill-${Snowflake.next()}-`));
-		const skillPath = path.join(dir, "SKILL.md");
-		await Bun.write(
-			skillPath,
-			"---\nname: reviewer\ndescription: Review code\n---\n\nReview the supplied code carefully.\n",
-		);
-
-		let options: { streamingBehavior?: "steer" | "followUp" | "aside" } | undefined;
-		try {
-			const handled = await tryRunRpcSkillCommand(
-				{
-					...skillPromptBuilder,
-					skillsSettings: { enableSkillCommands: true },
-					skills: [
-						{
-							name: "reviewer",
-							description: "Review code",
-							filePath: skillPath,
-							baseDir: dir,
-							source: "project",
-						},
-					],
-					async promptCustomMessage(nextMessage, nextOptions) {
-						expect(nextMessage.customType).toBe(SKILL_PROMPT_MESSAGE_TYPE);
-						options = nextOptions;
-						return true;
-					},
-				},
-				"/skill:reviewer wait for the current turn",
-				"followUp",
-			);
-
-			expect(handled).toEqual({ agentInvoked: true });
-			expect(options?.streamingBehavior).toBe("followUp");
-		} finally {
-			await removeWithRetries(dir);
-		}
+	test.each([
+		{ behavior: undefined, expected: "steer" },
+		{ behavior: "followUp" as const, expected: "followUp" },
+	])("dispatches a registered /skill command as a skill prompt ($expected)", async ({ behavior, expected }) => {
+		const { session, calls } = recordingSession();
+		expect(await tryRunRpcSkillCommand(session, "/skill:reviewer focus on risks", behavior)).toEqual({
+			agentInvoked: true,
+		});
+		const [[message, options]] = calls;
+		expect(message).toMatchObject({ customType: SKILL_PROMPT_MESSAGE_TYPE, display: true, attribution: "user" });
+		for (const part of [BODY, `[Skill directory: ${dir}]`, "focus on risks"]) expect(message.content).toContain(part);
+		expect(options).toMatchObject({ streamingBehavior: expected, queueChipText: "/skill:reviewer focus on risks" });
 	});
 
 	test("preserves attached images in skill prompt messages", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), `omp-rpc-skill-${Snowflake.next()}-`));
-		const skillPath = path.join(dir, "SKILL.md");
-		await Bun.write(
-			skillPath,
-			"---\nname: reviewer\ndescription: Review code\n---\n\nReview the supplied code carefully.\n",
-		);
-
-		let message: Pick<CustomMessage, "attribution" | "content" | "customType" | "details" | "display"> | undefined;
-		const image = { type: "image" as const, data: "fake-png", mimeType: "image/png" };
-
-		try {
-			const handled = await tryRunRpcSkillCommand(
-				{
-					...skillPromptBuilder,
-					skillsSettings: { enableSkillCommands: true },
-					skills: [
-						{
-							name: "reviewer",
-							description: "Review code",
-							filePath: skillPath,
-							baseDir: dir,
-							source: "project",
-						},
-					],
-					async promptCustomMessage(nextMessage) {
-						message = nextMessage;
-						return true;
-					},
-				},
-				"/skill:reviewer inspect screenshot",
-				"steer",
-				[image],
-			);
-
-			expect(handled).toEqual({ agentInvoked: true });
-			expect(message?.customType).toBe(SKILL_PROMPT_MESSAGE_TYPE);
-			expect(Array.isArray(message?.content)).toBe(true);
-			expect(message?.content).toEqual([
-				{ type: "text", text: expect.stringContaining("Review the supplied code carefully.") },
-				image,
-			]);
-		} finally {
-			await removeWithRetries(dir);
-		}
+		const { session, calls } = recordingSession();
+		expect(await tryRunRpcSkillCommand(session, "/skill:reviewer inspect screenshot", "steer", [image])).toEqual({
+			agentInvoked: true,
+		});
+		expect(calls[0]?.[0].content).toEqual([{ type: "text", text: expect.stringContaining(BODY) }, image]);
 	});
 
-	test("ignores unknown skill commands so normal prompt handling can continue", async () => {
-		const handled = await tryRunRpcSkillCommand(
-			{
-				...skillPromptBuilder,
-				skillsSettings: { enableSkillCommands: true },
-				skills: [],
-				async promptCustomMessage() {
-					throw new Error("should not dispatch unknown skills");
-				},
-			},
-			"/skill:missing",
-		);
-
-		expect(handled).toBe(false);
-	});
-
-	test("does not steal builtin slash-command arguments that mention registered skills", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), `omp-rpc-skill-${Snowflake.next()}-`));
-		const skillPath = path.join(dir, "SKILL.md");
-		await Bun.write(
-			skillPath,
-			"---\nname: reviewer\ndescription: Review code\n---\n\nReview the supplied code carefully.\n",
-		);
-
-		let dispatched = false;
-		try {
-			const handled = await tryRunRpcSkillCommand(
-				{
-					...skillPromptBuilder,
-					skillsSettings: { enableSkillCommands: true },
-					skills: [
-						{
-							name: "reviewer",
-							description: "Review code",
-							filePath: skillPath,
-							baseDir: dir,
-							source: "project",
-						},
-					],
-					async promptCustomMessage() {
-						dispatched = true;
-						return true;
-					},
-				},
-				"/compact /skill:reviewer",
-			);
-
-			expect(handled).toBe(false);
-			expect(dispatched).toBe(false);
-		} finally {
-			await removeWithRetries(dir);
-		}
+	test.each([
+		{ label: "unknown skill commands", text: "/skill:missing" },
+		{ label: "builtin slash-command arguments that mention registered skills", text: "/compact /skill:reviewer" },
+	])("leaves $label to normal prompt handling", async ({ text }) => {
+		const { session, calls } = recordingSession();
+		expect(await tryRunRpcSkillCommand(session, text)).toBe(false);
+		expect(calls).toHaveLength(0);
 	});
 });
 
 async function settleUntil(condition: () => boolean, timeoutMs = 5000): Promise<void> {
 	const deadline = Date.now() + timeoutMs;
-	while (Date.now() < deadline) {
-		if (condition()) return;
+	while (!condition()) {
+		if (Date.now() >= deadline) throw new Error("condition not met while settling");
 		await Bun.sleep(1);
 	}
-	if (!condition()) throw new Error("condition not met while settling");
-}
-
-/** Prompt-result plumbing for an idle session; frames land in `frames`. */
-function promptResultsFor(id: string, frames: object[] = []) {
-	const results = new RpcPromptResults(
-		{ isRunActive: false, isStreaming: false, hasAdmittedSubmission: false, queuedMessageCount: 0 },
-		frame => frames.push(frame),
-	);
-	return { ticket: results.begin(id), results };
 }
 
 describe("dispatchRpcSkillPrompt", () => {
-	test("answers the prompt command once admitted, before the skill dispatch completes", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), `omp-rpc-skill-${Snowflake.next()}-`));
-		const skillPath = path.join(dir, "SKILL.md");
-		await Bun.write(
-			skillPath,
-			"---\nname: reviewer\ndescription: Review code\n---\n\nReview the supplied code carefully.\n",
-		);
-
-		const dispatchGate = Promise.withResolvers<void>();
-		let promptCustomMessageCalls = 0;
-		const result = await dispatchRpcSkillPrompt({
-			...promptResultsFor("cmd-1"),
-			session: {
-				...skillPromptBuilder,
-				skillsSettings: { enableSkillCommands: true },
-				skills: [
-					{ name: "reviewer", description: "Review code", filePath: skillPath, baseDir: dir, source: "project" },
-				],
-				async promptCustomMessage(_message, options) {
-					promptCustomMessageCalls += 1;
-					options?.onPromptAdmitted?.();
-					await dispatchGate.promise;
-					return true;
-				},
+	/** Dispatch `message` using an idle stub, or observe a real session when provided. */
+	function dispatch(
+		session: RpcSkillCommandSession,
+		options: {
+			message?: string;
+			onResult?: (frame: RpcPromptResultFrame) => void;
+			real?: AgentSession;
+			onError?: (error: Error) => void;
+			images?: (typeof image)[];
+			isCurrent?: () => boolean;
+		} = {},
+	) {
+		const results = new RpcPromptResults(
+			options.real ?? {
+				isRunActive: false,
+				isStreaming: false,
+				hasAdmittedSubmission: false,
+				queuedMessageCount: 0,
 			},
-			message: "/skill:reviewer go",
+			frame => options.onResult?.(frame),
+		);
+		if (options.real) onDispose(options.real.subscribe(event => results.observe(event)));
+		return dispatchRpcSkillPrompt({
+			ticket: results.begin("cmd"),
+			results,
+			session,
+			message: options.message ?? "/skill:reviewer go",
 			streamingBehavior: undefined,
-			onError: () => {},
+			onError: options.onError ?? (() => {}),
 			extensionUserMessageTracker: new RpcExtensionUserMessageTracker(),
+			images: options.images,
+			isCurrent: options.isCurrent,
 		});
+	}
 
-		// The answer waits for admission (onPromptAdmitted, above) but not for the
-		// rest of the dispatch pipeline: with the gate still closed, awaiting the
-		// pipeline (usage preflight, compaction, provider calls) would hang this
-		// call forever — it returns once admitted regardless.
+	function recordDispatch(session: RpcSkillCommandSession, real?: AgentSession, images?: (typeof image)[]) {
+		const frames: object[] = [];
+		const reported = Promise.withResolvers<void>();
+		const response = dispatch(session, {
+			real,
+			images,
+			onResult: frame => {
+				frames.push(frame);
+				reported.resolve();
+			},
+		}).then(data => {
+			frames.push({ type: "response", id: "cmd", data });
+		});
+		return { frames, response, reported: reported.promise };
+	}
+
+	test("answers the prompt command once admitted, before the skill dispatch completes", async () => {
+		// With the gate closed, awaiting the rest of the pipeline (usage preflight, compaction,
+		// provider calls) would hang; the answer only waits for admission.
+		const dispatchGate = Promise.withResolvers<void>();
+		let calls = 0;
+		const result = await dispatch(
+			skillSession(async (_message, options) => {
+				calls += 1;
+				options?.onPromptAdmitted?.();
+				await dispatchGate.promise;
+				return true;
+			}),
+		);
 		expect(result).toEqual({ agentInvoked: true });
-
 		dispatchGate.resolve();
-		await settleUntil(() => promptCustomMessageCalls === 1);
-		expect(promptCustomMessageCalls).toBe(1);
-
-		await removeWithRetries(dir);
+		await settleUntil(() => calls === 1);
 	});
 
 	test("does not answer before admission, unlike the pre-fix immediate ack", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), `omp-rpc-skill-${Snowflake.next()}-`));
-		const skillPath = path.join(dir, "SKILL.md");
-		await Bun.write(skillPath, "---\nname: reviewer\ndescription: Review code\n---\n\nBody.\n");
-
 		const admissionGate = Promise.withResolvers<void>();
-		const promptCustomMessageCalled = Promise.withResolvers<void>();
+		const called = Promise.withResolvers<void>();
 		let settled = false;
-		const resultPromise = dispatchRpcSkillPrompt({
-			...promptResultsFor("cmd-1b"),
-			session: {
-				...skillPromptBuilder,
-				skillsSettings: { enableSkillCommands: true },
-				skills: [
-					{ name: "reviewer", description: "Review code", filePath: skillPath, baseDir: dir, source: "project" },
-				],
-				async promptCustomMessage(_message, options) {
-					promptCustomMessageCalled.resolve();
-					await admissionGate.promise;
-					options?.onPromptAdmitted?.();
-					return true;
-				},
-			},
-			message: "/skill:reviewer go",
-			streamingBehavior: undefined,
-			onError: () => {},
-			extensionUserMessageTracker: new RpcExtensionUserMessageTracker(),
-		});
+		const resultPromise = dispatch(
+			skillSession(async (_message, options) => {
+				called.resolve();
+				await admissionGate.promise;
+				options?.onPromptAdmitted?.();
+				return true;
+			}),
+		);
 		void resultPromise.then(() => {
 			settled = true;
 		});
-
-		// Wait past the real SKILL.md read (I/O, not just a microtask) so the
-		// dispatch pipeline has actually reached admission, then flush pending
-		// microtasks: resultPromise is still blocked on admissionGate, which
-		// only resolve() below can release.
-		await promptCustomMessageCalled.promise;
+		// Past the real SKILL.md read, flush microtasks: only admission can release the answer.
+		await called.promise;
 		for (let i = 0; i < 10; i++) await Promise.resolve();
 		expect(settled).toBe(false);
-
 		admissionGate.resolve();
 		expect(await resultPromise).toEqual({ agentInvoked: true });
+	});
 
-		await removeWithRetries(dir);
+	test("does not dispatch after a submission is cancelled during skill argument authorization", async () => {
+		const { session, calls } = recordingSession();
+		const rendering = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		const render = session.renderUserSkillPrompt;
+		session.renderUserSkillPrompt = async (skill, input, body) => {
+			rendering.resolve();
+			await release.promise;
+			return render(skill, input, body);
+		};
+		let current = true;
+		const response = dispatch(session, { isCurrent: () => current });
+		await rendering.promise;
+		current = false;
+		release.resolve();
+
+		expect(await response).toBe("cancelled");
+		expect(calls).toHaveLength(0);
 	});
 
 	test("returns null for non-skill messages", async () => {
-		const result = await dispatchRpcSkillPrompt({
-			...promptResultsFor("cmd-2"),
-			session: {
-				...skillPromptBuilder,
-				skillsSettings: { enableSkillCommands: true },
-				skills: [],
-				async promptCustomMessage() {
-					return true;
-				},
-			},
-			message: "just a normal prompt",
-			streamingBehavior: undefined,
-			onError: () => {},
-			extensionUserMessageTracker: new RpcExtensionUserMessageTracker(),
-		});
-		expect(result).toBeNull();
+		expect(await dispatch(recordingSession().session, { message: "just a normal prompt" })).toBeNull();
 	});
 
 	test("a late dispatch failure surfaces through onError, not the answer", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), `omp-rpc-skill-${Snowflake.next()}-`));
-		const skillPath = path.join(dir, "SKILL.md");
-		await Bun.write(skillPath, "---\nname: reviewer\ndescription: Review code\n---\n\nBody.\n");
-
 		const errors: Error[] = [];
-		await dispatchRpcSkillPrompt({
-			...promptResultsFor("cmd-3"),
-			session: {
-				...skillPromptBuilder,
-				skillsSettings: { enableSkillCommands: true },
-				skills: [
-					{ name: "reviewer", description: "Review code", filePath: skillPath, baseDir: dir, source: "project" },
-				],
-				async promptCustomMessage() {
-					throw new Error("dispatch pipeline exploded");
-				},
-			},
-			message: "/skill:reviewer go",
-			streamingBehavior: undefined,
-			onError: error => errors.push(error),
-			extensionUserMessageTracker: new RpcExtensionUserMessageTracker(),
+		const session = skillSession(async () => {
+			throw new Error("dispatch pipeline exploded");
 		});
-
+		await dispatch(session, { onError: error => errors.push(error) });
 		await settleUntil(() => errors.length === 1);
 		expect(errors.map(error => error.message)).toEqual(["dispatch pipeline exploded"]);
-
-		await removeWithRetries(dir);
 	});
 
 	test("rejects before answering when the skill file cannot be read", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), `omp-rpc-skill-${Snowflake.next()}-`));
-		const missingSkillPath = path.join(dir, "SKILL.md");
+		await fs.rm(skillPath);
+		const { session, calls } = recordingSession();
+		await expect(dispatch(session)).rejects.toThrow();
+		expect(calls).toHaveLength(0);
+	});
 
-		let promptCustomMessageCalls = 0;
-		await expect(
-			dispatchRpcSkillPrompt({
-				...promptResultsFor("cmd-4"),
-				session: {
-					...skillPromptBuilder,
-					skillsSettings: { enableSkillCommands: true },
-					skills: [
-						{
-							name: "reviewer",
-							description: "Review code",
-							filePath: missingSkillPath,
-							baseDir: dir,
-							source: "project",
-						},
-					],
-					async promptCustomMessage() {
-						promptCustomMessageCalls += 1;
-						return true;
+	test.each([
+		{ name: "reports aborted when a real skill prompt is dropped during turn setup", withImage: false },
+		{ name: "reports aborted when a real skill prompt is dropped during image preparation", withImage: true },
+	])(
+		"$name",
+		async ({ withImage }) => {
+			const laterRelease = Promise.withResolvers<void>();
+			const {
+				session: real,
+				modelRegistry,
+				mock: model,
+			} = createTestSession({
+				responses: [
+					async () => {
+						await laterRelease.promise;
+						return { content: ["Later"] };
 					},
-				},
-				message: "/skill:reviewer go",
-				streamingBehavior: undefined,
-				onError: () => {},
-				extensionUserMessageTracker: new RpcExtensionUserMessageTracker(),
-			}),
-		).rejects.toThrow();
-		expect(promptCustomMessageCalls).toBe(0);
-
-		await removeWithRetries(dir);
-	});
-
-	test("emits a non-invoked completion frame when the dispatch bails before the turn starts", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), `omp-rpc-skill-${Snowflake.next()}-`));
-		const skillPath = path.join(dir, "SKILL.md");
-		await Bun.write(skillPath, "---\nname: reviewer\ndescription: Review code\n---\n\nBody.\n");
-
-		const frames: object[] = [];
-		const result = await dispatchRpcSkillPrompt({
-			...promptResultsFor("cmd-5", frames),
-			session: {
-				...skillPromptBuilder,
-				skillsSettings: { enableSkillCommands: true },
-				skills: [
-					{ name: "reviewer", description: "Review code", filePath: skillPath, baseDir: dir, source: "project" },
 				],
-				// Simulates the abort-overtakes-preflight race: promptCustomMessage
-				// bails before agent.prompt() runs, so no agent_end is ever emitted.
-				async promptCustomMessage() {
-					return false;
-				},
-			},
-			message: "/skill:reviewer go",
-			streamingBehavior: undefined,
-			onError: () => {},
-			extensionUserMessageTracker: new RpcExtensionUserMessageTracker(),
-		});
-
-		expect(result).toEqual({ agentInvoked: true });
-		await settleUntil(() => frames.length === 1);
-		expect(frames).toEqual([
-			{ type: "prompt_result", id: "cmd-5", agentInvoked: false, status: "completed", sessionSettled: true },
-		]);
-
-		await removeWithRetries(dir);
-	});
+			});
+			onDispose(() => laterRelease.resolve());
+			const getApiKey = modelRegistry.getApiKey;
+			let hold: { reached: Promise<void>; release: () => void };
+			if (withImage) {
+				const reached = Promise.withResolvers<void>();
+				const release = Promise.withResolvers<void>();
+				onDispose(() => release.resolve());
+				vi.spyOn(imageLoading, "normalizeModelContextImages").mockImplementation(async images => {
+					if (images?.length) {
+						reached.resolve();
+						await release.promise;
+					}
+					return images;
+				});
+				hold = { reached: reached.promise, release: release.resolve };
+			} else {
+				hold = holdApiKey(modelRegistry);
+			}
+			const command = recordDispatch(
+				skillSession((message, options) => real.promptCustomMessage(message, options)),
+				real,
+				withImage ? [image] : undefined,
+			);
+			await withTimeout(hold.reached, WAIT_MS, "Skill did not reach the hold");
+			if (withImage) {
+				expect(command.frames).toEqual([]);
+			} else {
+				await withTimeout(command.response, WAIT_MS, "Skill was not admitted before turn setup");
+				// holdApiKey holds every call; keep this skill blocked but let Q fetch its key normally.
+				modelRegistry.getApiKey = getApiKey;
+			}
+			await withTimeout(real.abort({ reason: USER_INTERRUPT_LABEL }), WAIT_MS, "Abort did not finish");
+			const started = Promise.withResolvers<void>();
+			const unsubscribe = real.subscribe(event => {
+				if (event.type === "agent_start") started.resolve();
+			});
+			const later = real.prompt("later");
+			try {
+				await withTimeout(
+					Promise.race([
+						started.promise,
+						later.then(() => {
+							throw new Error("Q settled without starting");
+						}),
+					]),
+					WAIT_MS,
+					"Q never started",
+				);
+			} finally {
+				unsubscribe();
+			}
+			hold.release();
+			await withTimeout(command.response, WAIT_MS, "No skill command response after the drop");
+			laterRelease.resolve();
+			await withTimeout(later, WAIT_MS, "Q did not finish");
+			await withTimeout(command.reported, WAIT_MS, "No skill prompt_result");
+			const flushed = Promise.withResolvers<void>();
+			setImmediate(flushed.resolve);
+			await withTimeout(flushed.promise, WAIT_MS, "Result did not flush");
+			expect(model.calls).toHaveLength(1);
+			expect(command.frames).toEqual([
+				{ type: "response", id: "cmd", data: { agentInvoked: true } },
+				expect.objectContaining({ type: "prompt_result", id: "cmd", agentInvoked: true, status: "aborted" }),
+			]);
+		},
+		45_000,
+	);
 
 	test("forwards attached images to promptCustomMessage", async () => {
-		const dir = await fs.mkdtemp(path.join(os.tmpdir(), `omp-rpc-skill-${Snowflake.next()}-`));
-		const skillPath = path.join(dir, "SKILL.md");
-		await Bun.write(skillPath, "---\nname: reviewer\ndescription: Review code\n---\n\nBody.\n");
-
-		let message: Pick<CustomMessage, "attribution" | "content" | "customType" | "details" | "display"> | undefined;
-		const image = { type: "image" as const, data: "fake-png", mimeType: "image/png" };
-
-		try {
-			const result = await dispatchRpcSkillPrompt({
-				...promptResultsFor("cmd-img"),
-				session: {
-					...skillPromptBuilder,
-					skillsSettings: { enableSkillCommands: true },
-					skills: [
-						{
-							name: "reviewer",
-							description: "Review code",
-							filePath: skillPath,
-							baseDir: dir,
-							source: "project",
-						},
-					],
-					async promptCustomMessage(nextMessage, options) {
-						message = nextMessage;
-						options?.onPromptAdmitted?.();
-						return true;
-					},
-				},
-				message: "/skill:reviewer go",
-				streamingBehavior: undefined,
-				onError: () => {},
-				extensionUserMessageTracker: new RpcExtensionUserMessageTracker(),
-				images: [image],
-			});
-
-			expect(result).toEqual({ agentInvoked: true });
-			expect(Array.isArray(message?.content)).toBe(true);
-			expect(message?.content).toEqual([{ type: "text", text: expect.stringContaining("Body.") }, image]);
-		} finally {
-			await removeWithRetries(dir);
-		}
+		const { session, calls } = recordingSession();
+		expect(await dispatch(session, { images: [image] })).toEqual({ agentInvoked: true });
+		expect(calls[0]?.[0].content).toEqual([{ type: "text", text: expect.stringContaining(BODY) }, image]);
 	});
 });

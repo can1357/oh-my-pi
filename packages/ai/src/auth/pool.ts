@@ -1,9 +1,10 @@
 import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { providerPauseReason, providerPauseRevision } from "../registry/oauth";
 import { logger } from "@oh-my-pi/pi-utils";
-import { resolveCredentialIdentityKey, serializeCredential } from "./sqlite-credential-store";
+import { credentialDataMatches, resolveCredentialIdentityKey, serializeCredential } from "./sqlite-credential-store";
 import type { BlockStoreHealth } from "./blocks";
 import type { AccountPolicies } from "./policy";
+import type { CredentialSources } from "./sources";
 import type { AuthCredentialStore } from "./store";
 import { REMOTE_REFRESH_SENTINEL } from "./types";
 import type {
@@ -14,6 +15,7 @@ import type {
 	AuthCredentialSnapshotEntry,
 	AuthStorageData,
 	CredentialDisabledEvent,
+	CredentialSource,
 	CredentialsApi,
 	DisabledCredentialSummary,
 	OAuthCredential,
@@ -31,12 +33,12 @@ function fingerprintOAuthBearer(bearer: string): string {
 }
 /**
  * Strip broker-invisible secrets before a credential crosses the wire: the
- * refresh token becomes the sentinel and the Kiro OIDC client secret is
- * dropped. Every broker-bound path (snapshot, upsert, refresh reply) uses this.
+ * refresh token becomes the sentinel and the Kiro OIDC client secret and DPoP
+ * key are dropped. Every broker-bound path (snapshot, upsert, refresh reply) uses this.
  */
 export function redactCredentialForWire(credential: AuthCredential): SnapshotCredential {
 	if (credential.type === "api_key") return credential;
-	const { kiroClientSecret: _kiroClientSecret, ...withoutSecrets } = credential;
+	const { kiroClientSecret: _kiroClientSecret, dpopKey: _dpopKey, ...withoutSecrets } = credential;
 	return { ...withoutSecrets, refresh: REMOTE_REFRESH_SENTINEL };
 }
 
@@ -94,6 +96,8 @@ function storedCredentialArraysEqual(left: StoredCredential[], right: StoredCred
 export interface CredentialPoolOptions {
 	policies: AccountPolicies;
 	blockHealth: BlockStoreHealth;
+	/** Lent logins, shared across store replacements; the store overlays them on its own rows. */
+	sources: CredentialSources;
 	/** Called whenever a provider's credential set changed locally. */
 	onReset: (provider: string) => void;
 }
@@ -148,16 +152,6 @@ export class CredentialPool implements CredentialsApi {
 	/** Reset session affinity and round-robin state after a local credential change. */
 	reset(provider: string): void {
 		this.#options.onReset(provider);
-	}
-
-	/** Re-list one provider and adopt its persisted rows in memory. */
-	reloadProvider(provider: string): StoredAuthCredential[] {
-		const rows = this.#store.listAuthCredentials(provider);
-		this.replace(
-			provider,
-			rows.map(row => ({ id: row.id, credential: row.credential })),
-		);
-		return rows;
 	}
 
 	/** Persist a login-entered API key. */
@@ -245,9 +239,9 @@ export class CredentialPool implements CredentialsApi {
 		};
 	}
 
-	bump(reason: string): void {
+	bump(reason: string, localMutation = true): void {
 		this.#generation += 1;
-		this.#store.acknowledgeLocalChanges?.();
+		if (localMutation) this.#store.acknowledgeLocalChanges?.();
 		for (const listener of Array.from(this.#generationListeners)) {
 			try {
 				listener(this.#generation);
@@ -316,7 +310,7 @@ export class CredentialPool implements CredentialsApi {
 
 		const dedupedGrouped = new Map<string, StoredCredential[]>();
 		for (const [provider, entries] of grouped.entries()) {
-			const deduped = await this.pruneDuplicates(provider, entries);
+			const deduped = entries.length > 1 ? await this.pruneDuplicates(provider, entries) : entries;
 			this.#options.policies.validateFor(
 				provider,
 				deduped.map(entry => entry.credential),
@@ -326,13 +320,14 @@ export class CredentialPool implements CredentialsApi {
 			}
 		}
 
+		// Reload only adopts persisted rows. pruneDuplicates acknowledges its own deletes.
 		const removedProviders = new Set(this.#loaded.keys());
 		for (const [provider, entries] of dedupedGrouped) {
-			this.replace(provider, entries);
+			this.replace(provider, entries, false);
 			removedProviders.delete(provider);
 		}
 		for (const provider of removedProviders) {
-			this.replace(provider, []);
+			this.replace(provider, [], false);
 		}
 	}
 
@@ -356,13 +351,13 @@ export class CredentialPool implements CredentialsApi {
 	 * @param provider - Provider name (e.g., "anthropic", "openai")
 	 * @param stored - Array of stored credentials to cache
 	 */
-	replace(provider: string, stored: StoredCredential[]): void {
+	replace(provider: string, stored: StoredCredential[], localMutation = true): void {
 		if (stored.length === 0) {
 			this.#loaded.delete(provider);
 		} else {
 			this.#loaded.set(provider, stored);
 		}
-		this.#cache(provider, stored);
+		this.#cache(provider, stored, localMutation);
 	}
 
 	/**
@@ -378,7 +373,7 @@ export class CredentialPool implements CredentialsApi {
 	}
 
 	/** Caches `stored` for `provider` unless it is paused, bumping the generation on change. */
-	#cache(provider: string, stored: StoredCredential[]): void {
+	#cache(provider: string, stored: StoredCredential[], localMutation = true): void {
 		const credentials = providerPauseReason(provider) === undefined ? stored : [];
 		const current = this.#data.get(provider) ?? [];
 		if (storedCredentialArraysEqual(current, credentials)) return;
@@ -397,7 +392,7 @@ export class CredentialPool implements CredentialsApi {
 		} else {
 			this.#data.set(provider, credentials);
 		}
-		this.bump("credentials");
+		this.bump("credentials", localMutation);
 	}
 
 	noteBearer(provider: string, bearer: string, credentialId: number | undefined): void {
@@ -448,6 +443,7 @@ export class CredentialPool implements CredentialsApi {
 	}
 
 	async pruneDuplicates(provider: string, entries: StoredCredential[]): Promise<StoredCredential[]> {
+		if (entries.length < 2) return entries;
 		const seen = new Set<string>();
 		const kept: StoredCredential[] = [];
 		const removed: StoredCredential[] = [];
@@ -474,6 +470,7 @@ export class CredentialPool implements CredentialsApi {
 			for (const entry of removed) {
 				await this.#store.deleteAuthCredential(entry.id, "deduplicated duplicate credential");
 			}
+			this.#store.acknowledgeLocalChanges?.();
 			this.reset(provider);
 		}
 		return kept.reverse();
@@ -655,7 +652,8 @@ export class CredentialPool implements CredentialsApi {
 		return rows;
 	}
 
-	async upsertOAuth(provider: string, credential: OAuthCredential): Promise<void> {
+	/** Store an interactively logged-in OAuth credential; resolves with the row id now holding it. */
+	async upsertOAuth(provider: string, credential: OAuthCredential): Promise<number | undefined> {
 		const prospectiveCredentials = this.dedupe(provider, [
 			...this.#store.listAuthCredentials(provider).map(entry => entry.credential),
 			credential,
@@ -671,6 +669,16 @@ export class CredentialPool implements CredentialsApi {
 			stored.map(entry => ({ id: entry.id, credential: entry.credential })),
 		);
 		this.reset(provider);
+		return stored.find(entry => entry.credential.type === "oauth" && entry.credential.access === credential.access)
+			?.id;
+	}
+
+	setSource(provider: string, source: CredentialSource): void {
+		this.#options.sources.set(provider, source);
+	}
+
+	removeSource(provider: string): void {
+		this.#options.sources.remove(provider);
 	}
 
 	/**
@@ -817,6 +825,32 @@ export class CredentialPool implements CredentialsApi {
 			return true;
 		}
 		return false;
+	}
+
+	/**
+	 * Compare-and-set disable for the auth-broker `POST
+	 * /v1/credential/:id/disable-if-matches` route. `expectedWireData` is the
+	 * serialized credential a broker client mirrors, i.e. the
+	 * {@link redactCredentialForWire} form, so the row's redacted form is
+	 * compared first; the store CAS then runs against the raw row, so a rotation
+	 * landing between the two also wins.
+	 */
+	disableIfWireMatches(
+		id: number,
+		expectedWireData: string,
+		disabledCause: string,
+	): "disabled" | "mismatch" | "missing" {
+		this.#syncPause();
+		for (const [provider, entries] of this.#data) {
+			const index = entries.findIndex(entry => entry.id === id);
+			if (index === -1) continue;
+			const { credential } = entries[index]!;
+			if (!credentialDataMatches(provider, redactCredentialForWire(credential), expectedWireData)) return "mismatch";
+			return this.#tryDisableCredentialAtIfMatches(provider, index, credential, disabledCause)
+				? "disabled"
+				: "mismatch";
+		}
+		return "missing";
 	}
 
 	/**

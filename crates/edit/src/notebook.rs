@@ -8,11 +8,11 @@ use std::{
 	collections::HashSet,
 	fmt::{NumBuffer, Write as _},
 	path::Path,
-	sync::LazyLock,
 };
 
-use regex::Regex;
 use serde_json::{Map, Value};
+use uuid::Uuid;
+use xutf::{GeneralCategory, Ucd};
 
 /// Notebook decode/encode failure. `Display` is the exact model-facing text.
 #[derive(Debug, thiserror::Error)]
@@ -73,18 +73,34 @@ pub struct ParsedVirtualCell {
 	pub source:     String,
 }
 
-static CELL_MARKER_RE: LazyLock<Regex> = LazyLock::new(|| {
-	Regex::new(r"^# %% \[(code|markdown|raw)\](?: cell:(\d+))?$")
-		.expect("valid notebook cell marker regex")
-});
-static ESCAPABLE_MARKER_RE: LazyLock<Regex> = LazyLock::new(|| {
-	Regex::new(r"^# %%+ \[(?:code|markdown|raw)\](?: cell:\d+)?$")
-		.expect("valid notebook escape regex")
-});
-static ESCAPED_MARKER_RE: LazyLock<Regex> = LazyLock::new(|| {
-	Regex::new(r"^# %%%+ \[(?:code|markdown|raw)\](?: cell:\d+)?$")
-		.expect("valid notebook unescape regex")
-});
+/// Parses a cell-marker body, including its optional decimal index.
+fn cell_marker_body(body: &str) -> Option<(NotebookCellType, Option<&str>)> {
+	let (kind, rest) = body.strip_prefix(" [")?.split_once(']')?;
+	let cell_type = NotebookCellType::parse(kind)?;
+	if rest.is_empty() {
+		return Some((cell_type, None));
+	}
+	let index = rest.strip_prefix(" cell:")?;
+	(!index.is_empty() && index.chars().all(is_cell_index_digit)).then_some((cell_type, Some(index)))
+}
+
+/// Whether a cell index accepts this decimal digit.
+fn is_cell_index_digit(c: char) -> bool {
+	c.is_ascii_digit() || !c.is_ascii() && c.general_category() == GeneralCategory::DecimalNumber
+}
+
+/// Parses exactly two percent signs, followed by a cell-marker body.
+fn parse_cell_marker(line: &str) -> Option<(NotebookCellType, Option<usize>)> {
+	let (cell_type, index) = cell_marker_body(line.strip_prefix("# %%")?)?;
+	Some((cell_type, index.and_then(|value| value.parse().ok())))
+}
+
+/// Recognizes a marker whose percent prefix may contain extra signs.
+fn is_marker_like(line: &str, prefix: &str) -> bool {
+	line
+		.strip_prefix(prefix)
+		.is_some_and(|body| cell_marker_body(body.trim_start_matches('%')).is_some())
+}
 
 fn escape_marker_like_source_lines(source: &str) -> String {
 	if !source.contains("# %%") {
@@ -93,7 +109,7 @@ fn escape_marker_like_source_lines(source: &str) -> String {
 	source
 		.split('\n')
 		.map(|line| {
-			if ESCAPABLE_MARKER_RE.is_match(line) {
+			if is_marker_like(line, "# %%") {
 				line.replacen("# %", "# %%", 1)
 			} else {
 				line.to_owned()
@@ -104,7 +120,7 @@ fn escape_marker_like_source_lines(source: &str) -> String {
 }
 
 fn unescape_marker_like_line(line: &str) -> String {
-	if ESCAPED_MARKER_RE.is_match(line) {
+	if is_marker_like(line, "# %%%") {
 		line.replacen("# %%", "# %", 1)
 	} else {
 		line.to_owned()
@@ -206,7 +222,7 @@ pub fn parse_notebook_editable_text(
 	};
 
 	for line in lines {
-		if let Some(captures) = CELL_MARKER_RE.captures(line) {
+		if let Some((cell_type, cell_index)) = parse_cell_marker(line) {
 			if let Some((cell_type, cell_index, source_lines)) = current.take() {
 				cells.push(ParsedVirtualCell {
 					cell_type,
@@ -214,12 +230,6 @@ pub fn parse_notebook_editable_text(
 					source: source_lines.join("\n"),
 				});
 			}
-			let cell_type =
-				NotebookCellType::parse(captures.get(1).expect("cell type capture").as_str())
-					.expect("validated marker type");
-			let cell_index = captures
-				.get(2)
-				.and_then(|value| value.as_str().parse().ok());
 			current = Some((cell_type, cell_index, Vec::new()));
 		} else if let Some((_, _, source_lines)) = current.as_mut() {
 			source_lines.push(unescape_marker_like_line(line));
@@ -277,6 +287,12 @@ pub fn apply_notebook_editable_text(
 		.and_then(Value::as_array)
 		.expect("validated cells");
 	let parsed_cells = parse_notebook_editable_text(text, display)?;
+	let needs_cell_ids = object.get("nbformat").and_then(Value::as_u64) == Some(4)
+		&& object
+			.get("nbformat_minor")
+			.and_then(Value::as_u64)
+			.is_some_and(|minor| minor >= 5);
+	let mut used_cell_ids = None;
 	let mut used_original_cells = HashSet::new();
 	let mut next_cells = Vec::with_capacity(parsed_cells.len());
 
@@ -310,7 +326,25 @@ pub fn apply_notebook_editable_text(
 			}
 			next_cells.push(Value::Object(cell));
 		} else {
-			next_cells.push(create_notebook_cell(parsed.cell_type, &parsed.source));
+			let mut cell = create_notebook_cell(parsed.cell_type, &parsed.source);
+			if needs_cell_ids {
+				let used_cell_ids = used_cell_ids.get_or_insert_with(|| {
+					original_cells
+						.iter()
+						.filter_map(|cell| Uuid::try_parse(cell.get("id")?.as_str()?).ok())
+						.collect::<HashSet<_>>()
+				});
+				let id = loop {
+					// A new identity is needed even after an unrelated cell was
+					// deleted in an earlier save.
+					let candidate = Uuid::new_v4();
+					if used_cell_ids.insert(candidate) {
+						break candidate.simple().to_string();
+					}
+				};
+				cell["id"] = Value::String(id);
+			}
+			next_cells.push(cell);
 		}
 	}
 
@@ -558,20 +592,67 @@ mod tests {
 		assert_eq!(notebook["cells"][1]["source"], serde_json::json!(["print('new')\n"]));
 	}
 
+	fn cell_id(cell: &Value) -> &str {
+		let id = cell["id"]
+			.as_str()
+			.expect("nbformat 4.5 cells require an ID");
+		assert!((1..=64).contains(&id.len()));
+		assert!(
+			id.bytes()
+				.all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+		);
+		id
+	}
+
+	#[test]
+	fn editing_one_cell_keeps_another_cells_numeric_metadata() {
+		let original = r#"{"cells":[{"id":"a","cell_type":"markdown","metadata":{"fit_coefficient":1e-23},"source":""},{"id":"b","cell_type":"markdown","metadata":{},"source":""}],"metadata":{},"nbformat":4,"nbformat_minor":5}"#;
+		let mut editable = notebook_to_editable_text(original, "fixture.ipynb").unwrap();
+		editable.push_str("\nnew text");
+		let saved =
+			serialize_edited_notebook_text(Some(original), &editable, "fixture.ipynb").unwrap();
+		let notebook: Value = serde_json::from_str(&saved).unwrap();
+		assert_eq!(notebook["cells"][1]["source"], serde_json::json!(["new text"]));
+		// Check the decimal with an independent parser.
+		let coefficient = saved
+			.lines()
+			.find_map(|line| line.trim().strip_prefix("\"fit_coefficient\": "))
+			.unwrap()
+			.parse::<f64>()
+			.unwrap();
+		assert_eq!(coefficient.to_bits(), 1e-23_f64.to_bits());
+	}
+
 	#[test]
 	fn duplicate_or_missing_indices_create_fresh_cells() {
-		let original: Value = serde_json::from_str(MIXED_FIXTURE).unwrap();
+		let mut original: Value = serde_json::from_str(MIXED_FIXTURE).unwrap();
+		original["cells"][0]["id"] = Value::from("omp-0");
 		let text = "# %% [code] cell:0\na\n# %% [raw] cell:0\nb\n# %% [markdown]\nc";
 		let next = apply_notebook_editable_text(&original, text, "mixed.ipynb").unwrap();
 		assert_eq!(next["cells"][0]["execution_count"], 7);
-		assert_eq!(
-			next["cells"][1],
-			serde_json::json!({"cell_type":"raw","metadata":{},"source":["b"]})
-		);
-		assert_eq!(
-			next["cells"][2],
-			serde_json::json!({"cell_type":"markdown","metadata":{},"source":["c"]})
-		);
+		let cells = next["cells"].as_array().unwrap();
+		assert_eq!(cell_id(&cells[0]), "omp-0");
+		assert_eq!(cells.iter().map(cell_id).collect::<HashSet<_>>().len(), 3);
+		for (cell, kind, source) in [(&cells[1], "raw", "b"), (&cells[2], "markdown", "c")] {
+			assert_eq!(cell["cell_type"], kind);
+			assert_eq!(cell["metadata"], serde_json::json!({}));
+			assert_eq!(cell["source"], serde_json::json!([source]));
+		}
+	}
+
+	#[test]
+	fn inserting_after_a_deleted_cell_save_uses_a_different_id() {
+		let display = "notes.ipynb";
+		let first = serialize_edited_notebook_text(None, "# %% [markdown]\nfirst", display).unwrap();
+		let deleted = serialize_edited_notebook_text(Some(&first), "", display).unwrap();
+		let second =
+			serialize_edited_notebook_text(Some(&deleted), "# %% [markdown]\nsecond", display)
+				.unwrap();
+		let first: Value = serde_json::from_str(&first).unwrap();
+		let deleted: Value = serde_json::from_str(&deleted).unwrap();
+		let second: Value = serde_json::from_str(&second).unwrap();
+		assert_eq!(deleted["cells"], serde_json::json!([]));
+		assert_ne!(cell_id(&first["cells"][0]), cell_id(&second["cells"][0]));
 	}
 
 	#[test]
@@ -584,6 +665,18 @@ mod tests {
 		assert_eq!(notebook["nbformat_minor"], 5);
 		assert_eq!(notebook["cells"][0]["execution_count"], Value::Null);
 		assert_eq!(notebook["cells"][0]["outputs"], serde_json::json!([]));
+		cell_id(&notebook["cells"][0]);
+	}
+
+	#[test]
+	fn adding_a_cell_does_not_change_an_older_notebook_format() {
+		let original = r#"{"cells":[],"metadata":{},"nbformat":4,"nbformat_minor":4}"#;
+		let saved =
+			serialize_edited_notebook_text(Some(original), "# %% [raw]\ntext", "old.ipynb").unwrap();
+		let notebook: Value = serde_json::from_str(&saved).unwrap();
+		assert_eq!(notebook["nbformat_minor"], 4);
+		assert_eq!(notebook["cells"][0]["source"], serde_json::json!(["text"]));
+		assert!(notebook["cells"][0].get("id").is_none());
 	}
 
 	#[test]

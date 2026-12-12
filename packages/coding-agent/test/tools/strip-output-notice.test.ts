@@ -1,15 +1,10 @@
-/**
- * Round-trip contract between `appendOutputNotice` (via `formatOutputNotice`)
- * and `stripOutputNotice`: anything the tool wrapper bakes into the LLM-facing
- * content body, the TUI renderer must be able to peel off so the styled
- * `⟨…⟩` warning line doesn't double-print next to the verbatim body text.
- *
- * Regression: bash/eval/ssh/browser/read all printed the same `[Showing …]`
- * string twice — once from the body content, once as the styled warning line.
- */
 import { describe, expect, it } from "bun:test";
-import { type OutputMeta, stripGeneratedOutputNotice, stripOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
-import { formatOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
+import {
+	formatOutputNotice,
+	type OutputMeta,
+	stripGeneratedOutputNotice,
+	stripOutputNotice,
+} from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import { outputMeta } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
 
 const truncation: OutputMeta = {
@@ -46,43 +41,17 @@ const limitsOnly: OutputMeta = {
 };
 
 describe("stripOutputNotice", () => {
-	it("removes the exact notice appended by the wrapper for middle elision", () => {
-		const body = "line1\nline2\n[…4ln elided…]\nline7\nline8";
-		const notice = formatOutputNotice(truncation);
-		const combined = body + notice;
-
-		// Round-trip: the wrapper appends, the renderer peels off exactly.
-		expect(stripOutputNotice(combined, truncation)).toBe(body);
-	});
-
-	it("removes the notice for tail truncation including artifact reference", () => {
-		const body = "long output…";
-		const notice = formatOutputNotice(tailTruncation);
-		expect(notice).toContain("local://abc123.log");
-
-		expect(stripOutputNotice(body + notice, tailTruncation)).toBe(body);
-	});
-
-	it("removes the notice for limit-only meta (no truncation)", () => {
-		const body = "results…";
-		const notice = formatOutputNotice(limitsOnly);
-		expect(notice).toContain("matches limit reached");
-
-		expect(stripOutputNotice(body + notice, limitsOnly)).toBe(body);
-	});
-
-	it("matches the trimEnd()'d body the renderer actually sees", () => {
-		// bash.ts/eval.ts call `.trimEnd()` on the body before passing it in.
-		// The notice itself ends with `]`, so trimEnd is a no-op on its tail;
-		// confirm the strip still succeeds when the renderer hands us either
-		// the trimmed or untrimmed form.
-		const body = "the output";
-		const combined = `${body}${formatOutputNotice(truncation)}\n\n`;
-
-		// renderer trims, then strips
-		expect(stripOutputNotice(combined.trimEnd(), truncation)).toBe(body);
-		// renderer strips first
-		expect(stripOutputNotice(combined, truncation).trimEnd()).toBe(body);
+	it.each([
+		["middle truncation", truncation, "[Showing"],
+		["tail truncation with artifact", tailTruncation, "local://abc123.log"],
+		["match limit", limitsOnly, "matches limit reached"],
+	] as const)("strips the wrapper's %s notice so the renderer doesn't print it twice", (_, meta, marker) => {
+		const body = "first line\nsecond line";
+		const notice = formatOutputNotice(meta);
+		expect(notice).toContain(marker);
+		const wrapped = `${body}${notice}\n\n`;
+		expect(stripOutputNotice(wrapped.trimEnd(), meta)).toBe(body);
+		expect(stripOutputNotice(wrapped, meta).trimEnd()).toBe(body);
 	});
 
 	it("returns input unchanged when meta has no notice-emitting fields", () => {
@@ -100,16 +69,13 @@ describe("stripOutputNotice", () => {
 		expect(stripOutputNotice(streaming, truncation)).toBe(streaming);
 	});
 
-	it("strips result-limit notices without metadata, with or without retry advice", () => {
-		const atCap: OutputMeta = { limits: { resultLimit: { reached: 200 } } };
-		const combined: OutputMeta = {
-			limits: {
-				resultLimit: { reached: 100, suggestion: 200 },
-				columnTruncated: { maxColumn: 512, unit: "chars" },
-			},
-		};
-		expect(stripGeneratedOutputNotice(`body${formatOutputNotice(atCap)}`)).toBe("body");
-		expect(stripGeneratedOutputNotice(`body${formatOutputNotice(combined)}`)).toBe("body");
+	it.each<OutputMeta["limits"]>([
+		{ resultLimit: { reached: 200 } },
+		{ resultLimit: { reached: 200, requested: 400 } },
+		{ resultLimit: { reached: 100, suggestion: 200 }, columnTruncated: { maxColumn: 512, unit: "chars" } },
+	])("strips result-limit notices even without metadata", limits => {
+		const notice = formatOutputNotice({ limits });
+		expect(stripGeneratedOutputNotice(`body${notice}`)).toBe("body");
 	});
 
 	it("only strips the trailing occurrence, not a coincidental earlier match", () => {

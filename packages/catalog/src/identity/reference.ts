@@ -8,9 +8,9 @@
  * may strip `search`-style markers and prefers cache-pricing-complete
  * references, both of which would be wrong for canonical coalescing.
  */
-import { collapseVocabulary, discoveryVocabulary } from "../compat/taxonomy";
+import { collapseVocabulary, discoveryVocabulary, frontierMarkerPlain } from "../compat/taxonomy";
 import type { Api, Model, ThinkingConfig } from "../types";
-import { getBracketStrippedModelIdCandidates, getLongestModelLikeIdSegment, getModelLikeIdSegments } from "./id";
+import { getBracketStrippedModelIdCandidates, getModelLikeIdSegments, getScopedIdSuffixAlias } from "./id";
 export interface ModelReferenceIndex {
 	exact: Map<string, Model<Api>>;
 	suffixAlias: Map<string, Model<Api>>;
@@ -40,9 +40,15 @@ export function isZeroCostXaiOAuthReference(candidate: Model<Api>): boolean {
 	);
 }
 
-// Prefer the reference with the largest limits and complete cache pricing, then
-// first-party OpenAI entries.
-function shouldReplaceReference(existing: Model<Api> | undefined, candidate: Model<Api>): boolean {
+/**
+ * Whether `candidate` should replace `existing` as the reference for an id: largest limits win, then
+ * (with `preferCachePricing`) complete cache pricing, then first-party OpenAI entries.
+ */
+export function shouldReplaceReference(
+	existing: Model<Api> | undefined,
+	candidate: Model<Api>,
+	preferCachePricing: boolean,
+): boolean {
 	if (!existing) return true;
 	if (candidate.contextWindow !== existing.contextWindow) {
 		return (candidate.contextWindow ?? 0) > (existing.contextWindow ?? 0);
@@ -50,10 +56,12 @@ function shouldReplaceReference(existing: Model<Api> | undefined, candidate: Mod
 	if (candidate.maxTokens !== existing.maxTokens) {
 		return (candidate.maxTokens ?? 0) > (existing.maxTokens ?? 0);
 	}
-	const existingHasCachePricing = existing.cost.cacheRead > 0 || existing.cost.cacheWrite > 0;
-	const candidateHasCachePricing = candidate.cost.cacheRead > 0 || candidate.cost.cacheWrite > 0;
-	if (candidateHasCachePricing !== existingHasCachePricing) {
-		return candidateHasCachePricing;
+	if (preferCachePricing) {
+		const existingHasCachePricing = existing.cost.cacheRead > 0 || existing.cost.cacheWrite > 0;
+		const candidateHasCachePricing = candidate.cost.cacheRead > 0 || candidate.cost.cacheWrite > 0;
+		if (candidateHasCachePricing !== existingHasCachePricing) {
+			return candidateHasCachePricing;
+		}
 	}
 	return existing.provider !== "openai" && candidate.provider === "openai";
 }
@@ -73,7 +81,7 @@ export function buildModelReferenceIndex(models: Iterable<Model<Api>>): ModelRef
 			continue;
 		}
 		const key = normalizeReferenceKey(candidate.id);
-		if (shouldReplaceReference(exact.get(key), candidate)) {
+		if (shouldReplaceReference(exact.get(key), candidate, true)) {
 			exact.set(key, candidate);
 		}
 	}
@@ -83,16 +91,11 @@ export function buildModelReferenceIndex(models: Iterable<Model<Api>>): ModelRef
 function buildSuffixAliasMap(exactReferences: ReadonlyMap<string, Model<Api>>): Map<string, Model<Api>> {
 	const aliases = new Map<string, Model<Api>>();
 	for (const reference of exactReferences.values()) {
-		const slashIndex = reference.id.lastIndexOf("/");
-		if (slashIndex === -1) {
-			continue;
-		}
-		const suffix = reference.id.slice(slashIndex + 1);
-		const alias = getLongestModelLikeIdSegment(suffix);
+		const alias = getScopedIdSuffixAlias(reference.id);
 		if (!alias) {
 			continue;
 		}
-		if (shouldReplaceReference(aliases.get(alias), reference)) {
+		if (shouldReplaceReference(aliases.get(alias), reference, true)) {
 			aliases.set(alias, reference);
 		}
 	}
@@ -183,6 +186,17 @@ export function inheritReferenceThinking(
 	if (!reference?.thinking) return undefined;
 	if (reference.provider !== provider) return undefined;
 	return reference.thinking;
+}
+
+/**
+ * The reference `modelId` may borrow cost from. A serving-route marker (`:tee`, `-maas`) names the
+ * base weights at a route-specific price, so only a reference on a marked route lends cost.
+ */
+export function costReference<T extends { id: string }>(modelId: string, reference: T | undefined): T | undefined {
+	if (reference && frontierMarkerPlain(modelId) !== undefined && frontierMarkerPlain(reference.id) === undefined) {
+		return undefined;
+	}
+	return reference;
 }
 
 /** Resolve a (possibly proxied/affixed) model id to its bundled upstream reference. */

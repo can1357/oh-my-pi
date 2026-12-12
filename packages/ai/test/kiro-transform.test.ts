@@ -2,16 +2,14 @@ import { describe, expect, test } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { transformKiroRequest } from "@oh-my-pi/pi-ai/providers/kiro/transform";
-import type { AssistantMessage, Context, Message, Model, ToolResultMessage, Usage } from "@oh-my-pi/pi-ai/types";
-import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import type { AssistantMessage, Context, Message, Model, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { assistantMessage } from "./helpers/tai8";
+import { testModel, userMessage as user } from "./helpers/uai7";
 
 const lookupTool = { name: "lookup", description: "Look up a path.", parameters: type({ path: "string" }) };
-const zero = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-const zeroUsage: Usage = { ...zero, totalTokens: 0, cost: { ...zero, total: 0 } };
-
 function createModel(options: { thinking?: Model["thinking"]; contextWindow?: number } = {}) {
-	return buildModel({
+	return testModel({
 		id: "kiro-test-model",
 		name: "Kiro test model",
 		api: "kiro-api",
@@ -20,35 +18,17 @@ function createModel(options: { thinking?: Model["thinking"]; contextWindow?: nu
 		reasoning: options.thinking !== undefined,
 		...(options.thinking ? { thinking: options.thinking } : {}),
 		input: ["text", "image"],
-		cost: zero,
 		contextWindow: options.contextWindow ?? 32_000,
 		maxTokens: 4_096,
-	}) as Model<"kiro-api">;
+	});
 }
 
-function assistant(content: AssistantMessage["content"], stopReason: AssistantMessage["stopReason"] = "stop") {
-	return {
-		role: "assistant",
-		content,
-		stopReason,
-		api: "kiro-api",
-		provider: "kiro",
-		model: "kiro-test-model",
-		usage: zeroUsage,
-		timestamp: 1,
-	} satisfies AssistantMessage;
+function assistant(content: AssistantMessage["content"]) {
+	return assistantMessage(content, { api: "kiro-api", provider: "kiro", model: "kiro-test-model", timestamp: 1 });
 }
 const toolCalls = (ids: string[]) =>
-	assistant(
-		ids.map(id => ({ type: "toolCall" as const, id, name: "lookup", arguments: { path: id } })),
-		"toolUse",
-	);
+	assistant(ids.map(id => ({ type: "toolCall", id, name: "lookup", arguments: { path: id } })));
 const text = (t: string) => assistant([{ type: "text", text: t }]);
-const user = (content: Extract<Message, { role: "user" }>["content"]): Message => ({
-	role: "user",
-	content,
-	timestamp: 0,
-});
 const png = (data = "aGVsbG8=") => ({ type: "image" as const, data, mimeType: "image/png" });
 function toolResult(
 	toolCallId: string,
@@ -145,14 +125,15 @@ describe("Kiro request transformation", () => {
 		expect(results.map(result => result.toolUseId)).toEqual(uses.map(use => use.toolUseId));
 	});
 
-	test("maps adaptive effort with the output cap, GPT reasoning effort, and omits both when disabled", () => {
+	test("maps adaptive effort with the output cap, GPT reasoning effort, and thinking off to the advertised off value", () => {
 		const context: Context = { messages: [user("Think")] };
 		const adaptive = createModel({
 			thinking: {
 				mode: "anthropic-adaptive",
 				efforts: [Effort.Low, Effort.High],
-				defaultLevel: Effort.Low,
+				defaultLevel: Effort.High,
 				supportsDisplay: true,
+				suppressWhenOff: true,
 			},
 		});
 		expect(
@@ -167,15 +148,26 @@ describe("Kiro request transformation", () => {
 			max_tokens: 4_096,
 		});
 		const gpt = createModel({
-			thinking: { mode: "effort", efforts: [Effort.Low, Effort.Medium, Effort.High], defaultLevel: Effort.Medium },
+			thinking: {
+				mode: "effort",
+				efforts: [Effort.Minimal, Effort.Low, Effort.High],
+				defaultLevel: Effort.High,
+				effortMap: { [Effort.Minimal]: "none" },
+				suppressWhenOff: true,
+			},
 		});
-		expect(transformKiroRequest(gpt, context, { reasoning: Effort.High }).additionalModelRequestFields).toEqual({
-			reasoning: { mode: "standard", effort: "high" },
+		expect(transformKiroRequest(gpt, context, { reasoning: Effort.Low }).additionalModelRequestFields).toEqual({
+			reasoning: { effort: "low" },
 		});
-		expect(
-			transformKiroRequest(adaptive, context, { reasoning: Effort.High, disableReasoning: true })
-				.additionalModelRequestFields,
-		).toBeUndefined();
+		// Omitted fields make Kiro apply the schema default (`high` here), so off must be sent explicitly.
+		for (const off of [{}, { reasoning: Effort.High, disableReasoning: true }]) {
+			expect(transformKiroRequest(adaptive, context, off).additionalModelRequestFields).toEqual({
+				thinking: { type: "disabled" },
+			});
+			expect(transformKiroRequest(gpt, context, off).additionalModelRequestFields).toEqual({
+				reasoning: { effort: "none" },
+			});
+		}
 	});
 
 	test("cuts a tool result over the 800 KB service limit with an omitted-bytes marker", () => {

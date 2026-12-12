@@ -1,3 +1,5 @@
+import { sseResponse, toolResult as replayedToolResult } from "./helpers/tai8";
+import { assistant as replayedAssistant } from "./helpers/tai7";
 import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
@@ -8,7 +10,7 @@ import {
 	streamOpenAIResponses,
 } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry/registry";
-import type { AssistantMessage, Context, FetchImpl, Tool, ToolChoice } from "@oh-my-pi/pi-ai/types";
+import type { Context, FetchImpl, Tool, ToolChoice } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { seedModels } from "@oh-my-pi/pi-catalog/compat/providers";
 
@@ -17,19 +19,19 @@ const encodedMuseCredential = JSON.stringify({
 	apiKey: "LLM|subscription-key",
 });
 
-const usage: AssistantMessage["usage"] = {
-	input: 0,
-	output: 0,
-	cacheRead: 0,
-	cacheWrite: 0,
-	totalTokens: 0,
-	cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-};
-
-function sseResponse(events: unknown[]): Response {
-	return new Response(`${events.map(event => `data: ${JSON.stringify(event)}`).join("\n\n")}\n\n`, {
-		headers: { "content-type": "text/event-stream" },
+async function credentials(expires: number, refresh: string) {
+	const storage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")), {
+		usageProviderResolver: () => undefined,
 	});
+	await storage.credentials.reload();
+	await storage.credentials.set("muse-code", {
+		type: "oauth",
+		access: encodedMuseCredential,
+		refresh,
+		expires,
+		accountId: "meta-account-1",
+	});
+	return { storage, [Symbol.dispose]: () => storage.close() };
 }
 
 describe("Muse Code provider", () => {
@@ -48,57 +50,24 @@ describe("Muse Code provider", () => {
 	});
 
 	test("keeps Meta PAYG and Muse subscription credentials in separate provider pools", async () => {
-		const storage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")), {
-			usageProviderResolver: () => undefined,
-		});
-		try {
-			await storage.credentials.reload();
-			await storage.credentials.set("meta", [{ type: "api_key", key: "LLM|payg-key", source: "login" }]);
-			await storage.credentials.set("muse-code", [
-				{
-					type: "oauth",
-					access: encodedMuseCredential,
-					refresh: "meta-refresh",
-					expires: Date.now() + 3_600_000,
-					accountId: "meta-account-1",
-				},
-			]);
-
-			expect(await storage.keys.get("meta", "payg-session")).toBe("LLM|payg-key");
-			expect(await storage.keys.get("muse-code", "muse-session")).toBe(encodedMuseCredential);
-			expect(
-				await storage.limits.markReached("muse-code", "muse-session", {
-					apiKey: encodedMuseCredential,
-					retryAfterMs: 60_000,
-				}),
-			).toMatchObject({ switched: false });
-			expect(await storage.keys.get("muse-code", "muse-session")).toBe(encodedMuseCredential);
-			expect(await storage.keys.get("meta", "payg-session")).toBe("LLM|payg-key");
-		} finally {
-			storage.close();
-		}
+		using fixture = await credentials(Date.now() + 3_600_000, "meta-refresh");
+		const { storage } = fixture;
+		await storage.credentials.set("meta", { type: "api_key", key: "LLM|payg-key", source: "login" });
+		expect(await storage.keys.get("meta", "payg-session")).toBe("LLM|payg-key");
+		expect(await storage.keys.get("muse-code", "muse-session")).toBe(encodedMuseCredential);
+		expect(
+			await storage.limits.markReached("muse-code", "muse-session", {
+				apiKey: encodedMuseCredential,
+				retryAfterMs: 60_000,
+			}),
+		).toMatchObject({ switched: false });
+		expect(await storage.keys.get("muse-code", "muse-session")).toBe(encodedMuseCredential);
+		expect(await storage.keys.get("meta", "payg-session")).toBe("LLM|payg-key");
 	});
 
 	test("accepts stale stored expiry for Muse device credentials without refresh", async () => {
-		const storage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")), {
-			usageProviderResolver: () => undefined,
-		});
-		try {
-			await storage.credentials.reload();
-			await storage.credentials.set("muse-code", [
-				{
-					type: "oauth",
-					access: encodedMuseCredential,
-					refresh: "",
-					expires: Date.now() - 60_000,
-					accountId: "meta-account-1",
-				},
-			]);
-
-			expect(await storage.keys.get("muse-code", "stale-expiry-session")).toBe(encodedMuseCredential);
-		} finally {
-			storage.close();
-		}
+		using fixture = await credentials(Date.now() - 60_000, "");
+		expect(await fixture.storage.keys.get("muse-code", "stale-expiry-session")).toBe(encodedMuseCredential);
 	});
 
 	test("omits tool_choice on api.meta.ai, which accepts only auto", () => {
@@ -124,7 +93,6 @@ describe("Muse Code provider", () => {
 		// api.meta.ai also rejects tool names over 64 characters (#9130), and omp
 		// caps MCP names at exactly 64, so such a name must go out unprefixed.
 		const mcpName = "mcp__long_server_name_tool_name_tool_name_tool_name_too_139vuzq6";
-		expect(mcpName).toHaveLength(64);
 		const tools: Tool[] = [
 			{ name: "bash", description: "Run a command.", parameters: type({ command: "string" }) },
 			{ name: "web_search", description: "Search the web.", parameters: type({ query: "string" }) },
@@ -136,24 +104,17 @@ describe("Muse Code provider", () => {
 				tools,
 				messages: [
 					{ role: "user", content: "list files", timestamp: 1 },
-					{
-						role: "assistant",
-						content: [{ type: "toolCall", id: "call_ls", name: "bash", arguments: { command: "ls" } }],
+					replayedAssistant([{ type: "toolCall", id: "call_ls", name: "bash", arguments: { command: "ls" } }], {
 						api: "openai-responses",
 						provider,
 						model: model.id,
-						usage,
 						stopReason: "toolUse",
 						timestamp: 2,
-					},
-					{
-						role: "toolResult",
-						toolCallId: "call_ls",
+					}),
+					replayedToolResult("call_ls", "README.md", {
 						toolName: "bash",
-						content: [{ type: "text", text: "README.md" }],
-						isError: false,
 						timestamp: 3,
-					},
+					}),
 					{ role: "user", content: "search for omp", timestamp: 4 },
 				],
 			};
@@ -181,22 +142,18 @@ describe("Muse Code provider", () => {
 			return { body: body!, result };
 		};
 
-		const muse = await runTurn("muse-code");
-		expect(muse.body.tools.map(tool => tool.name)).toEqual(["_bash", "_web_search", mcpName]);
-		expect(muse.body.input.filter(item => item.type === "function_call").map(item => item.name)).toEqual(["_bash"]);
-		expect(muse.result.content).toEqual([
-			expect.objectContaining({ type: "toolCall", name: "web_search", arguments: { query: "omp" } }),
-			expect.objectContaining({ type: "toolCall", name: mcpName, arguments: { query: "omp" } }),
-		]);
-
-		// Direct Meta API keys are not attested and keep the plain names.
-		const meta = await runTurn("meta");
-		expect(meta.body.tools.map(tool => tool.name)).toEqual(["bash", "web_search", mcpName]);
-		expect(meta.body.input.filter(item => item.type === "function_call").map(item => item.name)).toEqual(["bash"]);
-		expect(meta.result.content).toEqual([
-			expect.objectContaining({ type: "toolCall", name: "web_search" }),
-			expect.objectContaining({ type: "toolCall", name: mcpName }),
-		]);
+		for (const provider of ["muse-code", "meta"] as const) {
+			const prefix = provider === "muse-code" ? "_" : "";
+			const { body, result } = await runTurn(provider);
+			expect(body.tools.map(tool => tool.name)).toEqual([`${prefix}bash`, `${prefix}web_search`, mcpName]);
+			expect(body.input.filter(item => item.type === "function_call").map(item => item.name)).toEqual([
+				`${prefix}bash`,
+			]);
+			expect(result.content).toMatchObject([
+				{ type: "toolCall", name: "web_search", arguments: { query: "omp" } },
+				{ type: "toolCall", name: mcpName, arguments: { query: "omp" } },
+			]);
+		}
 	});
 
 	test("forces a named tool_choice under the wire name it declares", () => {

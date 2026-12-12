@@ -2,6 +2,89 @@
 
 ## [Unreleased]
 
+### Added
+
+- Use `/fast` and `/ultrafast` in panel-owned chats to toggle speed, or add `on` or `off` to set it explicitly.
+
+## [19.4.9] - 2026-12-08
+
+### Fixed
+
+- Fixed an “Another debugger is already attached” error when opening or controlling a Chrome tab while another omp session is using the same browser. Sessions can now share the tab.
+
+## [19.4.8] - 2026-12-07
+
+### Changed
+
+- The side panel’s `.` and `c` shortcuts for continuing now respect omp’s `input.continueShortcuts` setting ([#22034](https://github.com/can1357/oh-my-pi/issues/22034)).
+
+## [19.4.5] - 2026-12-05
+
+### Fixed
+
+- Fixed a relay tab keeping a password manager's frame visible when its page finished loading after omp emptied it
+
+## [19.4.2] - 2026-12-03
+
+### Added
+
+- Track Chrome downloads started in popups and new tabs, and wait for a specific file by name. The extension now requests Chrome’s `contentSettings` permission so a site can download multiple files without prompting.
+
+### Fixed
+
+- Tabs that open a PDF or another extension’s page no longer stay hidden until their URL changes. Once the page loads, omp reports the tab’s destination to the agent.
+
+## [19.4.0] - 2026-11-30
+
+### Added
+
+- Added a session switcher to the side panel that lists your previous chats so you can pick one and continue it.
+
+### Fixed
+
+- Fixed starting a new chat showing "omp is working in another tab" for the chat you just left. The new chat now takes over the tab, and a tab already in use by another chat offers both "New chat here" and "Open chat".
+- Fixed the side panel repeating a running step's label in the working row below it.
+
+## [19.2.0] - 2026-11-25
+
+### Fixed
+
+- Fixed relay sessions leaving an unwanted “omp” tab group in Chrome’s bookmarks bar after closing relay tabs.
+
+## [19.1.1] - 2026-11-23
+
+### Fixed
+
+- The side panel’s Connection settings now show the browser’s specific reason when it refuses the native host (for example, because native messaging is blocked by enterprise policy), instead of incorrectly suggesting that the host may be missing.
+
+## [19.1.0] - 2026-11-21
+
+### Breaking Changes
+
+- The omp extension now uses a pinned Chrome extension ID and connects to the browser relay through its native host. Reinstall the extension using Chrome’s “Load unpacked” flow; the relay port and token options have been removed.
+
+### Added
+
+- Added an omp Chrome side panel with session model selection, role shortcuts, thinking controls, input shortcuts, message queuing, and run interruption controls.
+- Added browser interaction features including page overlays, image and element picking, Teach, scheduled shortcuts, and GIF export.
+
+### Changed
+
+- The Chrome side panel shows brief labels for tool steps with structured intents.
+- The extension now keeps registered installations up to date across omp upgrades and reloads when idle.
+- Browser relay ports are assigned automatically and discovered locally by terminal clients, while sidebar chats continue using their existing connection.
+- Side panel sessions now control the connected Chrome browser directly instead of opening a separate headless browser.
+
+### Fixed
+
+- Improved relay recovery so Chrome reconnects automatically when the native host is unavailable or a stale connection drops.
+
+## [19.0.1] - 2026-11-19
+
+### Fixed
+
+- The browser relay extension survives a browser whose loaded permission set predates the `downloads` permission: the service worker keeps working without download pairing instead of crashing before it ever connects ([#19659](https://github.com/can1357/oh-my-pi/pull/19659) by [@pavel-kalmykov](https://github.com/pavel-kalmykov))
+
 ## [18.22.1] - 2026-11-17
 
 ### Fixed

@@ -7,7 +7,7 @@
  * compat per request.
  */
 
-import RULES from "./compat/rules.json" with { type: "json" };
+import rules from "./compat/rules.json" with { type: "json" };
 import { resolveDiscoveryApi, resolveModelPolicy } from "./compat/resolve";
 import type { ModelIdentity } from "./compat/types";
 import { resolveModelTokenizer } from "./model-tokenizer";
@@ -20,16 +20,7 @@ import {
 	NO_RECURRING_TARIFF,
 	parseDatedCostCards,
 } from "./pricing";
-import {
-	type AntigravityModelWireProfile,
-	type Api,
-	type EffectiveTokenCost,
-	MODEL_KINDS,
-	type Model,
-	type ModelAccountAccess,
-	type ModelCost,
-	type ModelSpec,
-} from "./types";
+import { type Api, type EffectiveTokenCost, MODEL_KINDS, type Model, type ModelCost, type ModelSpec } from "./types";
 import { cleanModelName } from "./utils";
 
 function numberField(source: object, key: string): number | undefined {
@@ -43,8 +34,8 @@ function objectPayload(value: unknown): object | undefined {
 }
 
 /** Narrow a compiled `input-modalities` axis value to the model input union. */
-function isInputModalities(value: unknown): value is ("text" | "image")[] {
-	return Array.isArray(value) && value.every(entry => entry === "text" || entry === "image");
+function isInputModalities(value: unknown): value is ("text" | "image" | "audio")[] {
+	return Array.isArray(value) && value.every(entry => entry === "text" || entry === "image" || entry === "audio");
 }
 
 /**
@@ -52,7 +43,7 @@ function isInputModalities(value: unknown): value is ("text" | "image")[] {
  * corrections (`cost-patch`, `limits-patch`, `long-context-cost`,
  * `context-window-floor`) overwrite upstream values; selection metadata
  * (`priority`, `apply-patch-tool-type`, `service-tier-cost`,
- * `requires-cursor-tool-schema-projection`, `requires-tool-result-image-hoisting`,
+ * `requires-cursor-tool-schema-projection`, `replays-cursor-thinking-from-content`, `requires-tool-result-image-hoisting`,
  * `supports-assistant-prefill`) is rule-owned; `context-promotion-target` fills
  * only when the spec left it unset.
  */
@@ -124,12 +115,8 @@ function applyCatalogAssignments<TApi extends Api>(model: Model<TApi>, catalog: 
 	) {
 		model.pricingStatus = pricingStatus;
 	}
-	const requiresCursorToolSchemaProjection = catalog.requiresCursorToolSchemaProjection;
-	if (requiresCursorToolSchemaProjection === true) {
-		model.requiresCursorToolSchemaProjection = true;
-	} else {
-		delete model.requiresCursorToolSchemaProjection;
-	}
+	setRuleOwnedFlag(model, "requiresCursorToolSchemaProjection", catalog.requiresCursorToolSchemaProjection);
+	setRuleOwnedFlag(model, "replaysCursorThinkingFromContent", catalog.replaysCursorThinkingFromContent);
 	if (catalog.toolSchemasInContext === false) {
 		model.toolSchemasInContext = false;
 	} else {
@@ -155,6 +142,16 @@ function applyCatalogAssignments<TApi extends Api>(model: Model<TApi>, catalog: 
 	if (typeof contextPromotionTarget === "string" && model.contextPromotionTarget === undefined) {
 		model.contextPromotionTarget = contextPromotionTarget;
 	}
+}
+
+/** A rule-owned flag the row carries only while its rule sets it to `#true`. */
+function setRuleOwnedFlag(
+	model: Model<Api>,
+	key: "requiresCursorToolSchemaProjection" | "replaysCursorThinkingFromContent",
+	value: unknown,
+): void {
+	if (value === true) model[key] = true;
+	else delete model[key];
 }
 
 /** The parsed dated cards of a row's `cost-patch` and `cost-fallback`. */
@@ -364,42 +361,6 @@ export function applyCatalogCorrections(
 }
 
 /**
- * Lower discovered Antigravity per-SKU output caps to the host's
- * `max-tokens-ceiling`. The transport sends a profile's `maxOutputTokens`
- * verbatim, so a roster value above the ceiling (Claude 4.x advertises 65,536;
- * Cloud Code Assist 400s past 64,000, #3067) must be corrected here as the
- * row's `maxTokens` is.
- */
-function capAntigravityWireProfiles(
-	model: Pick<Model<Api>, "antigravityWireProfiles" | "accountAccess">,
-	ceiling: unknown,
-): void {
-	if (typeof ceiling !== "number") return;
-	const cap = (
-		profiles: Readonly<Record<string, AntigravityModelWireProfile>> | undefined,
-	): Readonly<Record<string, AntigravityModelWireProfile>> | undefined => {
-		if (profiles === undefined) return undefined;
-		let capped: Record<string, AntigravityModelWireProfile> | undefined;
-		for (const [wireId, profile] of Object.entries(profiles)) {
-			if (profile.maxOutputTokens === undefined || profile.maxOutputTokens <= ceiling) continue;
-			capped ??= { ...profiles };
-			capped[wireId] = { ...profile, maxOutputTokens: ceiling };
-		}
-		return capped ?? profiles;
-	};
-	model.antigravityWireProfiles = cap(model.antigravityWireProfiles);
-	if (model.accountAccess === undefined) return;
-	let accountAccess: Record<string, ModelAccountAccess> | undefined;
-	for (const [accountKey, access] of Object.entries(model.accountAccess)) {
-		const profiles = cap(access.antigravityWireProfiles);
-		if (profiles === access.antigravityWireProfiles) continue;
-		accountAccess ??= { ...model.accountAccess };
-		accountAccess[accountKey] = { ...access, antigravityWireProfiles: profiles };
-	}
-	if (accountAccess !== undefined) model.accountAccess = accountAccess;
-}
-
-/**
  * Direct first-party OpenAI Responses endpoints (api.openai.com, Azure OpenAI
  * deployments). Gates GA computer-use detection; identity supplies the model
  * generation.
@@ -464,26 +425,6 @@ export function buildDiscoveredModel(spec: ModelSpec<Api>, providerType: string)
 	return buildModel({ ...spec, api, providerType });
 }
 
-/** Every dated card instant in the compiled rules, ascending; collected on first use. */
-let ruleCardInstants: number[] | undefined;
-
-function collectRuleCardInstants(value: unknown, out: number[]): void {
-	if (Array.isArray(value)) {
-		for (const item of value) collectRuleCardInstants(item, out);
-		return;
-	}
-	if (typeof value !== "object" || value === null) return;
-	for (const key in value) {
-		const child: unknown = Reflect.get(value, key);
-		if (key === "effectiveFrom" && typeof child === "string") {
-			const instant = Date.parse(child);
-			if (Number.isFinite(instant)) out.push(instant);
-		} else {
-			collectRuleCardInstants(child, out);
-		}
-	}
-}
-
 /**
  * The first instant after `now` at which {@link buildModel} could select a
  * different dated price card for a spec carrying `cost`: the next
@@ -492,13 +433,8 @@ function collectRuleCardInstants(value: unknown, out: number[]): void {
  * identical to a fresh one until then. `Infinity` when no change is pending.
  */
 export function nextBuildPriceChange(cost: ModelCost, now: number): number {
-	if (ruleCardInstants === undefined) {
-		const instants: number[] = [];
-		collectRuleCardInstants(RULES, instants);
-		ruleCardInstants = instants.sort((a, b) => a - b);
-	}
 	let next = Number.POSITIVE_INFINITY;
-	for (const instant of ruleCardInstants) {
+	for (const instant of rules.priceChanges) {
 		if (instant > now) {
 			next = instant;
 			break;
@@ -535,7 +471,12 @@ export function buildModel<TApi extends Api>(spec: ModelSpec<TApi>): Model<TApi>
 	};
 	applyCatalogAssignments(model, policy.catalog);
 	applyCatalogCorrections(model, policy.catalog);
-	capAntigravityWireProfiles(model, policy.catalog.maxTokensCeiling);
+	if (spec.priorityLane !== undefined) {
+		// The lane bills under its own listed id's rules (cache-write rate,
+		// long-context tier, dated cards), as its standalone row did.
+		const { priorityLane: lane, requestModelId: _, ...standard } = spec;
+		model.priorityLane = { ...lane, cost: buildModel({ ...standard, id: lane.id, cost: lane.cost }).cost };
+	}
 	// Configured kinds and lifetimes replace catalog values rather than merging with them.
 	if (spec.kindConfig !== undefined) model.kind = spec.kindConfig;
 	if (spec.promptCacheConfig !== undefined) model.promptCache = { ...spec.promptCacheConfig };

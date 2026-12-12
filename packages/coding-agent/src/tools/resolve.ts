@@ -1,210 +1,149 @@
+/** Staged-action commands, as bash commands (`resolve "<reason>"`) or tools: `resolve`/`reject` apply/discard the pending
+ *  preview, `propose` submits the plan; the preview reminder and plan-mode prompt teach the call shape, not the system prompt. */
+import { type } from "@oh-my-pi/omptype";
+import type { AgentTool, AgentToolResult, CustomMessage } from "@oh-my-pi/pi-agent-core";
+import { errorMessage, isRecord, prompt } from "@oh-my-pi/pi-utils";
+import resolveReminderPrompt from "../prompts/system/resolve-reminder.md" with { type: "text" };
+import resolveUnsatisfiedPrompt from "../prompts/system/resolve-unsatisfied.md" with { type: "text" };
+import type { Tool, ToolSession } from ".";
 import {
-	RESOLVE_DEVICE_NAME,
-	REJECT_DEVICE_NAME,
-	PROPOSE_DEVICE_NAME,
-	type ResolutionDeviceName,
+	PROPOSE_COMMAND_NAME,
+	REJECT_COMMAND_NAME,
+	RESOLVE_COMMAND_NAME,
 	type ResolveAction,
 	type ResolveDetails,
 	type ResolveInvocation,
-} from "@oh-my-pi/pi-tui/tools/resolve";
-/**
- * Resolution devices: staged work is finalized through plain-text writes to
- * always-available `xd://` URLs — no tool schema, no JSON protocol.
- *
- *   write xd://resolve   reason text  → APPLY the pending staged preview
- *   write xd://reject    reason text  → DISCARD the pending staged preview
- *   write xd://propose   plan <slug>  → submit the plan for approval (plan mode)
- *
- * Nothing rides the system prompt: the flows that stage work teach the call
- * shape at the moment it becomes relevant (the preview reminder for
- * resolve/reject, the plan-mode prompt for propose).
- *
- * Rendering rides the write tool's xd:// delegation: renderers.ts keys the
- * resolve renderer under `resolve` and `reject` so device writes and legacy
- * `resolve` tool transcripts draw the same block.
- */
-import type { AgentToolResult, CustomMessage } from "@oh-my-pi/pi-agent-core";
+} from "./details/resolve";
+import { earlierCalls, everyCall } from "./earlier-calls";
+import { createReportIssueTool, isAutoQaEnabled } from "./report-tool-issue";
+import { toolCommandCallName, toolCommandDispatches } from "./tool-commands";
+import { ToolError } from "./tool-errors";
 
-import { prompt } from "@oh-my-pi/pi-utils";
+/** Model-visible banner on a staged preview: its diff matches applied-edit output, so without it the model reads the change as applied. */
+export const PREVIEW_PENDING_NOTICE =
+	"Staged as a proposal — files NOT modified yet. To apply: `resolve <one-sentence reason>`. To discard: `reject <one-sentence reason>`.";
 
-import { parseXdUrl, XD_URL_PREFIX } from "@oh-my-pi/pi-tui/tools/xd-url";
-import { splitUrlScheme } from "@oh-my-pi/pi-tui/tools/url-scheme-host";
-
-import resolveReminderPrompt from "../prompts/system/resolve-device-reminder.md" with { type: "text" };
-
-import type { ToolSession } from ".";
-
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
-import { unwrapHashlineHeaderPath } from "./hashline-header-path";
-import type { XdevDispatch } from "./xdev";
-
-/** The plain-text resolution device URLs (`xd://resolve`, …). */
-export const RESOLVE_DEVICE_PATH = `${XD_URL_PREFIX}${RESOLVE_DEVICE_NAME}`;
-export const REJECT_DEVICE_PATH = `${XD_URL_PREFIX}${REJECT_DEVICE_NAME}`;
-export const PROPOSE_DEVICE_PATH = `${XD_URL_PREFIX}${PROPOSE_DEVICE_NAME}`;
-
-/**
- * Model-visible banner prepended to a staged preview's tool result text. The
- * TUI badge (`⟨proposed⟩`) never reaches the model, and preview diffs are
- * byte-identical to applied-edit output — without this line the model reads
- * the result as an already-applied change.
- */
-export const PREVIEW_PENDING_NOTICE = `Staged as a proposal — files NOT modified yet. To apply: write a one-sentence reason to ${RESOLVE_DEVICE_PATH}. To discard: write to ${REJECT_DEVICE_PATH}.`;
-
-/** One-line usage string returned by `read xd://<device>` — the only "docs" these devices carry. */
-export function resolutionDeviceUsage(device: ResolutionDeviceName): string {
-	switch (device) {
-		case RESOLVE_DEVICE_NAME:
-			return `Write a one-sentence reason as plain text to ${RESOLVE_DEVICE_PATH} to APPLY the pending staged action (e.g. a tool preview).`;
-		case REJECT_DEVICE_NAME:
-			return `Write a one-sentence reason as plain text to ${REJECT_DEVICE_PATH} to DISCARD the pending staged action (e.g. a tool preview).`;
-		case PROPOSE_DEVICE_NAME:
-			return `Write your plan's <slug> (matching local://<slug>-plan.md) as plain text to ${PROPOSE_DEVICE_PATH} to submit the plan for approval. Valid only while plan mode is active.`;
-	}
-}
-
-/** Path of a (possibly partial) write tool call, or undefined. */
-function toolCallWritePath(toolCall: { name: string; arguments?: Record<string, unknown> }): string | undefined {
-	if (toolCall.name !== "write") return undefined;
-	const args = toolCall.arguments;
-	return typeof args?.path === "string" ? args.path : typeof args?.file_path === "string" ? args.file_path : undefined;
-}
-
-/**
- * Whether an assistant tool call is a `write` targeting `xd://resolve` or
- * `xd://reject`. Used as the SoftToolRequirement compliance check while a
- * preview is pending — a plain `write` elsewhere resolves nothing.
- */
-export function isPreviewResolutionToolCall(toolCall: { name: string; arguments?: Record<string, unknown> }): boolean {
-	const path = toolCallWritePath(toolCall);
-	if (path === undefined) return false;
-	const device = parseXdUrl(path)?.name;
-	return device === RESOLVE_DEVICE_NAME || device === REJECT_DEVICE_NAME;
-}
-
-/** Whether an assistant tool call is a `write` targeting `xd://propose` (plan-mode decision detection). */
-export function isProposeToolCall(toolCall: { name: string; arguments?: Record<string, unknown> }): boolean {
-	const path = toolCallWritePath(toolCall);
-	return path !== undefined && parseXdUrl(path)?.name === PROPOSE_DEVICE_NAME;
-}
-
-/** Exposes dispatched device names so loop exemptions need not exempt every write. */
-export function writeDeviceName(toolCall: { name: string; arguments?: Record<string, unknown> }): string | undefined {
-	const path = toolCallWritePath(toolCall);
-	if (path === undefined) return undefined;
-	const target = unwrapHashlineHeaderPath(path);
-	return splitUrlScheme(target)?.scheme === "xd" ? (parseXdUrl(target)?.name ?? undefined) : undefined;
-}
-
-/**
- * The XdevDispatch metadata carried on a completed `write` execution result, or
- * `undefined` when the execution was not a device dispatch. Consumers check
- * `.tool` (e.g. `PROPOSE_DEVICE_NAME` for plan-mode decision tracking and the
- * event-controller's plan-approval hook).
- */
-export function writeDeviceDispatch(toolName: string, result: unknown): XdevDispatch | undefined {
-	if (toolName !== "write") return undefined;
-	if (!result || typeof result !== "object" || !("details" in result)) return undefined;
-	const details = result.details;
-	if (!details || typeof details !== "object" || !("xdev" in details)) return undefined;
-	const xdev = details.xdev;
-	if (!xdev || typeof xdev !== "object" || !("tool" in xdev) || !("mode" in xdev)) return undefined;
-	// Envelope verified above; the write tool stored a real XdevDispatch here.
-	return xdev as XdevDispatch;
-}
-
-/** Handler installed by plan mode; `xd://propose` dispatches the written plan title to it. */
+/** Handler installed by plan mode; `propose` hands the plan title to it. */
 export type PlanProposalHandler = (title: string) => Promise<AgentToolResult<unknown>>;
 
-/** Parse a completed `write` dispatch targeting `xd://resolve` or `xd://reject`. */
-export function resolveDispatchDetails(toolName: string, result: unknown): ResolveDetails | undefined {
-	const dispatch = writeDeviceDispatch(toolName, result);
-	if (!dispatch || (dispatch.tool !== RESOLVE_DEVICE_NAME && dispatch.tool !== REJECT_DEVICE_NAME)) return undefined;
-	const inner = dispatch.inner;
-	if (!inner || typeof inner !== "object") return undefined;
-	const action = "action" in inner ? inner.action : undefined;
-	const reason = "reason" in inner ? inner.reason : undefined;
-	if ((action !== "apply" && action !== "discard") || typeof reason !== "string") return undefined;
+type ToolCallLike = { name: string; arguments?: Record<string, unknown> };
+
+interface StagedAction {
+	label: string;
+	sourceToolName: string;
+	apply(reason: string): Promise<AgentToolResult<unknown>>;
+	reject?(reason: string): Promise<AgentToolResult<unknown> | undefined>;
+}
+
+function isResolutionCommand(name: string | undefined): boolean {
+	return name === RESOLVE_COMMAND_NAME || name === REJECT_COMMAND_NAME;
+}
+
+/** Whether a tool call runs `resolve` or `reject`, directly or via `bash` (SoftToolRequirement compliance check). */
+export function isPreviewResolutionToolCall(toolCall: ToolCallLike): boolean {
+	return isResolutionCommand(toolCommandCallName(toolCall) ?? toolCall.name);
+}
+
+/** Whether an assistant tool call runs `propose`, directly or as a `bash` command (plan-mode decision detection). */
+export function isProposeToolCall(toolCall: ToolCallLike): boolean {
+	return (toolCommandCallName(toolCall) ?? toolCall.name) === PROPOSE_COMMAND_NAME;
+}
+
+function parseResolveInvocation(value: Record<string, unknown>): ResolveInvocation | undefined {
+	const { action, reason } = value;
+	return (action === "apply" || action === "discard") && typeof reason === "string" ? { action, reason } : undefined;
+}
+
+function parseResolveDetails(value: unknown): ResolveDetails | undefined {
+	if (!isRecord(value)) return undefined;
+	const invocation = parseResolveInvocation(value);
+	if (!invocation) return undefined;
+	const { sourceToolName, label } = value;
 	return {
-		action,
-		reason,
-		...("sourceToolName" in inner && typeof inner.sourceToolName === "string"
-			? { sourceToolName: inner.sourceToolName }
-			: {}),
-		...("label" in inner && typeof inner.label === "string" ? { label: inner.label } : {}),
-		...("sourceResultDetails" in inner ? { sourceResultDetails: inner.sourceResultDetails } : {}),
+		...invocation,
+		...(typeof sourceToolName === "string" ? { sourceToolName } : {}),
+		...(typeof label === "string" ? { label } : {}),
+		...("sourceResultDetails" in value ? { sourceResultDetails: value.sourceResultDetails } : {}),
 	};
 }
 
-/** Monotonic suffix making each staged preview's pending-invoker id UNIQUE, so
- *  stacked previews never clobber one another by label. */
+/** Resolution details of a completed `resolve`/`reject`, direct or the last one dispatched by `bash`. */
+export function resolveDispatchDetails(toolName: string, result: unknown): ResolveDetails | undefined {
+	if (isResolutionCommand(toolName)) return isRecord(result) ? parseResolveDetails(result.details) : undefined;
+	for (const dispatch of toolCommandDispatches(toolName, result).toReversed()) {
+		if (dispatch.mode !== "execute" || !isResolutionCommand(dispatch.tool)) continue;
+		const details = parseResolveDetails(dispatch.inner);
+		if (details) return details;
+	}
+	return undefined;
+}
+
+/** Details of a successful `propose`, direct or the last one dispatched by `bash`; `undefined` when no plan was submitted. */
+export function proposeDispatchDetails(toolName: string, result: unknown): unknown {
+	if (toolName === PROPOSE_COMMAND_NAME) {
+		return isRecord(result) && result.isError !== true ? result.details : undefined;
+	}
+	return toolCommandDispatches(toolName, result).findLast(
+		dispatch => dispatch.tool === PROPOSE_COMMAND_NAME && dispatch.mode === "execute" && dispatch.exitCode === 0,
+	)?.inner;
+}
+
+/** Monotonic suffix making each staged preview's pending-invoker id unique, so stacked previews never clobber one another. */
 let pendingPreviewSeq = 0;
 
 /**
- * Register a non-forcing resolve-protocol handler for a staged preview. Wraps the
- * caller's apply/reject into an onInvoked closure and stores it on the tool-choice
- * queue's pending-invoker registry under a UNIQUE id. A `write` to `xd://resolve`
- * or `xd://reject` dispatches to it; the agent-loop's SoftToolRequirement
- * lifecycle injects the preview reminder and escalates to a forced `write` only
- * if the model declines — so a compliant turn pays ZERO tool_choice change (no
- * prompt-cache messages-cache invalidation).
- *
- * This is the canonical entry point for any tool that wants preview/apply
- * semantics. No session-level abstraction is needed: callers pass their
- * apply/reject functions directly. Resolution requires the `write` tool to be
- * active — the session's soft requirement names it.
+ * Register a staged preview's handler as a pending invoker that `resolve`/`reject` dispatch to. Non-forcing:
+ * the agent-loop forces a call only if the model declines, so a compliant turn keeps tool_choice and the prompt cache.
  */
-export function queueResolveHandler(
-	session: ToolSession,
-	options: {
-		label: string;
-		sourceToolName: string;
-		apply(reason: string): Promise<AgentToolResult<unknown>>;
-		reject?(reason: string): Promise<AgentToolResult<unknown> | undefined>;
-	},
-): void {
+export function queueResolveHandler(session: ToolSession, options: StagedAction): void {
 	const queue = session.getToolChoiceQueue?.();
 	if (!queue) return;
-
-	// Unique per preview: stacked/sequential previews each get their own entry.
-	const id = `pending-action:${options.sourceToolName}:${pendingPreviewSeq++}`;
-
-	const onInvoked = async (input: unknown): Promise<AgentToolResult<unknown>> => {
-		const result = await runResolveInvocation(input as ResolveInvocation, {
-			sourceToolName: options.sourceToolName,
-			label: options.label,
-			apply: options.apply,
-			reject: options.reject,
-			onApplyError: () => {
-				// Apply threw (e.g. ast_edit overlapping replacements). Keep the preview
-				// pending under the SAME id so the model can reject or fix-and-retry;
-				// runResolveInvocation rethrows, so the success-path removal below is skipped.
-				queue.registerPendingInvoker(id, options.sourceToolName, onInvoked);
-			},
-		});
-		// Resolved (apply succeeded, or discard): consume the staged action exactly once.
+	const { sourceToolName, label } = options;
+	const id = `pending-action:${sourceToolName}:${pendingPreviewSeq++}`;
+	const onInvoked = async (input: unknown): Promise<AgentToolResult<ResolveDetails>> => {
+		const invocation = isRecord(input) ? parseResolveInvocation(input) : undefined;
+		if (!invocation) throw new ToolError("Invalid resolution: expected an action and a reason.");
+		const { action, reason } = invocation;
+		let result: AgentToolResult<unknown> | undefined;
+		if (action === "apply") {
+			try {
+				result = await options.apply(reason);
+			} catch (error) {
+				// Keep the preview pending under the SAME id so the model can reject or fix-and-retry
+				// (e.g. overlapping ast_edit replacements); the rethrow skips the removal below.
+				try {
+					queue.registerPendingInvoker(id, sourceToolName, onInvoked);
+				} catch {
+					// Requeue failure must not mask the original apply failure.
+				}
+				if (error instanceof ToolError) throw error;
+				throw new ToolError(`Apply failed: ${errorMessage(error)}`);
+			}
+		} else {
+			result = await options.reject?.(reason);
+		}
+		// Resolved: consume the staged action exactly once.
 		queue.removePendingInvoker(id);
-		return result;
+		const details: ResolveDetails = { action, reason, sourceToolName, label };
+		if (result == null)
+			return { content: [{ type: "text", text: `Discarded: ${label}. Reason: ${reason}` }], details };
+		const sourceResult = result.details != null ? { sourceResultDetails: result.details } : {};
+		return { ...result, details: { ...details, ...sourceResult } };
 	};
-
-	// NON-FORCING: register so a resolution-device write can dispatch here WITHOUT
-	// changing tool_choice. The agent-loop injects the reminder (from the
-	// SoftToolRequirement the session builds) and forces a `write` turn only on
-	// non-compliance.
-	queue.registerPendingInvoker(id, options.sourceToolName, onInvoked);
+	queue.registerPendingInvoker(id, sourceToolName, onInvoked);
 }
 
-/**
- * The canonical preview reminder. The resolve mechanism owns the wording; the
- * agent-loop delivers it via the session's `SoftToolRequirement.reminder` (injected
- * once per pending-preview head) instead of a host-side steer, so it lands as a
- * stable mid-history append and never churns the cached prefix.
- */
-export function buildResolveReminderMessage(sourceToolName: string): CustomMessage {
+/** The preview reminder, delivered via `SoftToolRequirement.reminder` as a mid-history append that keeps the cached prefix. */
+export function buildResolveReminderMessage(
+	session: Pick<ToolSession, "toolCommands">,
+	sourceToolName: string,
+): CustomMessage {
+	const isCommand = session.toolCommands !== undefined;
+	const content = prompt.render(resolveReminderPrompt, { toolName: sourceToolName, isCommand, bashToolName: "bash" });
 	return {
 		role: "custom",
 		customType: "resolve-reminder",
-		content: prompt.render(resolveReminderPrompt, { toolName: sourceToolName }).trim(),
+		content: content.trim(),
 		display: false,
 		details: { toolName: sourceToolName },
 		attribution: "agent",
@@ -212,122 +151,105 @@ export function buildResolveReminderMessage(sourceToolName: string): CustomMessa
 	};
 }
 
-/**
- * Invocation runner for queued pending-preview handlers. Discriminates on
- * action, routes through the caller's apply/reject, and wraps the resulting
- * tool payload with `ResolveDetails` so the renderer and event-controller see
- * a consistent shape.
- */
-async function runResolveInvocation(
-	params: ResolveInvocation,
-	options: {
-		sourceToolName: string;
-		label: string;
-		apply(reason: string): Promise<AgentToolResult<unknown>>;
-		reject?(reason: string): Promise<AgentToolResult<unknown> | undefined>;
-		/** Invoked synchronously when `apply()` throws, before the error is rethrown.
-		 *  The queued caller uses this to re-push the pending invoker so the
-		 *  pending preview survives a failed apply (e.g. overlapping ast_edit
-		 *  replacements) and the model can reject or fix-and-retry. */
-		onApplyError?(error: unknown): void;
-	},
-): Promise<AgentToolResult<ResolveDetails>> {
-	const baseDetails: ResolveDetails = {
-		action: params.action,
-		reason: params.reason,
-		sourceToolName: options.sourceToolName,
-		label: options.label,
-	};
-	if (params.action === "apply") {
-		let result: AgentToolResult<unknown>;
-		try {
-			result = await options.apply(params.reason);
-		} catch (error) {
-			try {
-				options.onApplyError?.(error);
-			} catch {
-				// Requeue hook must not mask the original apply failure.
-			}
-			if (error instanceof ToolError) throw error;
-			const message = error instanceof Error ? error.message : String(error);
-			throw new ToolError(`Apply failed: ${message}`);
-		}
-		return {
-			...result,
-			details: {
-				...baseDetails,
-				...(result.details != null ? { sourceResultDetails: result.details } : {}),
-			},
-		};
-	}
-	if (options.reject != null) {
-		const result = await options.reject(params.reason);
-		if (result != null) {
-			return {
-				...result,
-				details: {
-					...baseDetails,
-					...(result.details != null ? { sourceResultDetails: result.details } : {}),
-				},
-			};
-		}
-	}
-	return {
-		content: [{ type: "text" as const, text: `Discarded: ${options.label}. Reason: ${params.reason}` }],
-		details: baseDetails,
-	};
+/** Skipped-result notice for a `bash` call, made while a preview is pending, whose leading command is not `resolve`/`reject`. */
+export function buildResolveUnsatisfiedNotice(toolCall: ToolCallLike, sourceToolName: string): string {
+	const invokedCommand = toolCommandCallName(toolCall);
+	const vars = { toolName: sourceToolName, transportToolName: toolCall.name, invokedCommand };
+	return prompt.render(resolveUnsatisfiedPrompt, vars).trim();
 }
 
-/**
- * Execute a resolution-device write. `text` is the raw plain-text body:
- * - `xd://resolve` / `xd://reject` → the reason; dispatches to the pending
- *   preview invoker (in-flight queue directive first).
- * - `xd://propose` → the plan title; dispatches to the plan-proposal handler
- *   installed by plan mode.
- */
-export async function dispatchResolutionDevice(
-	session: ToolSession,
-	device: ResolutionDeviceName,
-	text: string,
-): Promise<{ result: AgentToolResult<unknown>; xdev: XdevDispatch }> {
-	const body = text.trim();
-	if (device === PROPOSE_DEVICE_NAME) {
-		const handler = session.peekPlanProposalHandler?.();
-		if (!handler) {
-			throw new ToolError(
-				`No plan is awaiting approval — ${PROPOSE_DEVICE_PATH} only accepts a plan title while plan mode is active.`,
-			);
-		}
-		const result = await handler(body);
-		return { result, xdev: { tool: device, mode: "execute", args: { title: body }, inner: result.details } };
-	}
+function isAgentToolResult(value: unknown): value is AgentToolResult<unknown> {
+	return isRecord(value) && Array.isArray(value.content);
+}
 
-	const action: ResolveAction = device === RESOLVE_DEVICE_NAME ? "apply" : "discard";
-	const xdevBase: XdevDispatch = { tool: device, mode: "execute", args: { reason: body } };
+/** Apply or discard the pending staged action; with nothing pending, discarding succeeds (the end-state holds) and applying fails. */
+async function resolvePendingAction(
+	session: ToolSession,
+	action: ResolveAction,
+	rawReason: string,
+): Promise<AgentToolResult<unknown>> {
+	const reason = rawReason.trim();
 	const invoker = session.peekQueueInvoker?.() ?? session.peekPendingInvoker?.();
-	if (!invoker) {
-		session.clearPendingInvokers?.();
-		const proposeHint = session.peekPlanProposalHandler?.()
-			? ` To submit the plan for approval, write its title to ${PROPOSE_DEVICE_PATH} instead.`
-			: "";
-		// Rejecting is a request to reach the "no staged change" end-state, which
-		// already holds when nothing is pending — honor it as a successful
-		// cancellation instead of surfacing a hard error. Apply still errors.
-		if (action === "discard") {
-			const details: ResolveDetails = { action, reason: body };
-			return {
-				result: {
-					content: [{ type: "text", text: `Nothing to reject; no pending action remains.${proposeHint}` }],
-					details,
-				},
-				xdev: { ...xdevBase, inner: details },
-			};
-		}
+	if (invoker) {
+		const result = await invoker({ action, reason } satisfies ResolveInvocation);
+		if (!isAgentToolResult(result)) throw new ToolError("The pending action returned no result.");
+		return result;
+	}
+	session.clearPendingInvokers?.();
+	const proposeHint = session.peekPlanProposalHandler?.()
+		? ` To submit the plan for approval, use \`${PROPOSE_COMMAND_NAME}\` with its title instead.`
+		: "";
+	if (action === "apply") {
 		throw new ToolError(
-			`No pending action to apply — ${RESOLVE_DEVICE_PATH} is only valid while a staged preview is pending.${proposeHint}`,
+			`No pending action to apply — \`${RESOLVE_COMMAND_NAME}\` is only valid while a staged preview is pending.${proposeHint}`,
 		);
 	}
-	const invocation: ResolveInvocation = { action, reason: body };
-	const result = (await invoker(invocation)) as AgentToolResult<ResolveDetails>;
-	return { result, xdev: { ...xdevBase, inner: result.details } };
+	const text = `Nothing to reject; no pending action remains.${proposeHint}`;
+	return { content: [{ type: "text", text }], details: { action, reason } satisfies ResolveDetails };
+}
+
+const reasonSchema = (gerund: string) =>
+	type({
+		reason: type("string").describe(`One-sentence reason for ${gerund} the pending staged action.`),
+		"+": "reject",
+	});
+const resolveSchema = reasonSchema("applying");
+const rejectSchema = reasonSchema("discarding");
+
+const proposeSchema = type({
+	title: type("string").describe("Plan slug matching local://<slug>-plan.md."),
+	"+": "reject",
+});
+
+const COMMAND_TOOL_FLAGS = { strict: true, intent: "omit", approval: "read" } as const;
+const STAGED_ACTION_TOOLS = [
+	{ action: "apply", name: RESOLVE_COMMAND_NAME, label: "Resolve", verb: "Apply", parameters: resolveSchema },
+	{ action: "discard", name: REJECT_COMMAND_NAME, label: "Reject", verb: "Discard", parameters: rejectSchema },
+] as const;
+
+/** Tools behind the session's single-string special commands: `resolve`, `reject`, `propose`, and `report_issue` under Auto-QA. */
+export function specialToolCommands(session: ToolSession): Tool[] {
+	const tools: Tool[] = STAGED_ACTION_TOOLS.map(
+		({ action, name, label, verb, parameters }): AgentTool<typeof resolveSchema> => ({
+			...COMMAND_TOOL_FLAGS,
+			name,
+			label,
+			summary: `${verb} the pending staged action`,
+			description: `${verb} the pending staged action (e.g. a tool preview), giving a one-sentence reason.`,
+			parameters,
+			execute: async (_toolCallId, params) => resolvePendingAction(session, action, params.reason),
+		}),
+	);
+	const propose: AgentTool<typeof proposeSchema> = {
+		...COMMAND_TOOL_FLAGS,
+		name: PROPOSE_COMMAND_NAME,
+		label: "Propose",
+		summary: "Submit the plan for approval",
+		description:
+			"Submit the plan for approval by its <slug> (matching local://<slug>-plan.md). Valid only while plan mode is active.",
+		parameters: proposeSchema,
+		async execute(_toolCallId, params, signal, _onUpdate, context) {
+			// The plan is what this turn produced: everything the model sent before it, its plan write included,
+			// lands first (#22180).
+			const earlier = earlierCalls(context, signal, everyCall);
+			if (earlier) await earlier;
+			const handler = session.peekPlanProposalHandler?.();
+			if (!handler) {
+				throw new ToolError(
+					`No plan is awaiting approval — \`${PROPOSE_COMMAND_NAME}\` only accepts a plan title while plan mode is active.`,
+				);
+			}
+			// Plan mode needs the verdict as the calling run's own result: a run backgrounded while the user
+			// decides ends the turn undecided, and the agent proposes again (#21296).
+			const release = context?.awaitingVerdict?.();
+			try {
+				return await handler(params.title.trim());
+			} finally {
+				release?.();
+			}
+		},
+	};
+	tools.push(propose);
+	if (isAutoQaEnabled(session.settings)) tools.push(createReportIssueTool(session));
+	return tools;
 }

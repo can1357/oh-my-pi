@@ -1,433 +1,300 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
+import { beforeAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as path from "node:path";
-import { Agent } from "@oh-my-pi/pi-agent-core";
-import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { InputController } from "@oh-my-pi/pi-coding-agent/modes/controllers/input-controller";
-import { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
+import type { InteractiveMode } from "@oh-my-pi/pi-coding-agent/modes/interactive-mode";
 import * as loopCondition from "@oh-my-pi/pi-coding-agent/modes/loop-condition";
 import type { LoopConditionVerdict } from "@oh-my-pi/pi-coding-agent/modes/loop-condition";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
-import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { TempDir } from "@oh-my-pi/pi-utils";
-
 import { cfgLoopMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
-
-async function flushMicrotasks(): Promise<void> {
-	await Promise.resolve();
-	await Promise.resolve();
-	await Promise.resolve();
-}
+import type { SubmittedUserInput } from "@oh-my-pi/pi-coding-agent/modes/types";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { useModeHarness } from "./helpers/tcodingagen19";
 
 describe("InteractiveMode loop auto-submit", () => {
-	let authStorage: AuthStorage;
+	const harness = useModeHarness({}, "all");
 	let mode: InteractiveMode;
 	let session: AgentSession;
-	let tempDir: TempDir;
 	let pendingInput: Promise<SubmittedUserInput> | undefined;
+	/** Session activity flags the loop gate reads; every test starts idle. */
+	const busy = { isCompacting: false, isStreaming: false, hasPostPromptWork: false, isRunActive: false };
 
 	beforeAll(async () => {
-		initTheme();
-		resetSettingsForTest();
-		tempDir = TempDir.createSync("@pi-loop-auto-submit-");
-		await Settings.init({ inMemory: true, cwd: tempDir.path() });
-		authStorage = await AuthStorage.create(path.join(tempDir.path(), "testauth.db"));
-		const modelRegistry = new ModelRegistry(authStorage);
-		const model = modelRegistry.find("anthropic", "claude-sonnet-4-5");
-		if (!model) throw new Error("Expected claude-sonnet-4-5 test model");
-
-		session = new AgentSession({
-			agent: new Agent({ initialState: { model, systemPrompt: ["Test"], tools: [], messages: [] } }),
-			sessionManager: SessionManager.create(tempDir.path(), tempDir.path()),
-			settings: Settings.isolated(),
-			modelRegistry,
+		({ mode, session } = harness);
+		const filePath = path.join(harness.dir, "recap.md");
+		await Bun.write(filePath, "---\nname: recap\n---\nSummarize recent changes.\n");
+		mode.skillCommands.set("skill:recap", {
+			name: "recap",
+			description: "",
+			filePath,
+			baseDir: harness.dir,
+			source: "test",
 		});
-		mode = new InteractiveMode(session, "test");
-		mode.ui.requestRender = vi.fn();
 	});
 
 	beforeEach(() => {
+		vi.useFakeTimers();
 		cfgLoopMode.set(settings, "prompt");
 		vi.spyOn(mode, "addMessageToChat").mockReturnValue([]);
-		vi.spyOn(mode, "ensureLoadingAnimation").mockImplementation(() => {});
+		vi.spyOn(mode, "ensureWorkingRow").mockImplementation(() => {});
+		for (const key in busy) {
+			busy[key as keyof typeof busy] = false;
+			Object.defineProperty(session, key, { configurable: true, get: () => busy[key as keyof typeof busy] });
+		}
 	});
 
 	afterEach(async () => {
 		mode.disableLoopMode("Loop mode disabled.");
 		mode.cancelPendingSubmission();
-		if (mode.onInputCallback) {
-			mode.onInputCallback({ text: "", cancelled: true, started: false });
-		}
+		mode.composer.setDraft("");
+		mode.onInputCallback?.({ text: "", cancelled: true, started: false });
 		await pendingInput;
 		pendingInput = undefined;
 		mode.vibeModeEnabled = false;
-		Reflect.deleteProperty(session, "isCompacting");
-		Reflect.deleteProperty(session, "isStreaming");
-		Reflect.deleteProperty(session, "hasPostPromptWork");
+		for (const key in busy) Reflect.deleteProperty(session, key);
 		vi.useRealTimers();
 		vi.restoreAllMocks();
 	});
 
-	afterAll(async () => {
-		mode.stop();
-		await session.dispose();
-		authStorage.close();
-		tempDir.removeSync();
-		resetSettingsForTest();
-	});
-
-	it("does not resolve the next loop prompt while compaction is running", async () => {
-		vi.useFakeTimers();
-		let compacting = true;
-		Object.defineProperty(session, "isCompacting", { configurable: true, get: () => compacting });
-		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => false });
-
-		mode.loopModeEnabled = true;
-		mode.loopPrompt = "repeat this";
+	/** Enables the loop (with `prompt`, when given) and collects what `getUserInput` resolves. */
+	function armLoop(prompt?: string): SubmittedUserInput[] {
 		const resolved: SubmittedUserInput[] = [];
+		mode.loopModeEnabled = true;
+		if (prompt !== undefined) mode.loopPrompt = prompt;
 		pendingInput = mode.getUserInput();
 		void pendingInput.then(input => resolved.push(input));
+		return resolved;
+	}
 
-		vi.advanceTimersByTime(800);
-		await flushMicrotasks();
-		expect(resolved).toHaveLength(0);
+	/** Fires the loop timer and drains the follow-up microtasks. */
+	async function tick(ms = 800): Promise<void> {
+		vi.advanceTimersByTime(ms);
+		for (let i = 0; i < 3; i++) await Promise.resolve();
+	}
 
-		compacting = false;
-		vi.advanceTimersByTime(800);
-		await flushMicrotasks();
+	function stubCondition(verdict: LoopConditionVerdict, command = "test -f GO") {
+		mode.loopCondition = { command, until: false };
+		return vi.spyOn(loopCondition, "evaluateLoopCondition").mockResolvedValue(verdict);
+	}
 
-		expect(resolved).toHaveLength(1);
-		expect(resolved[0].text).toBe("repeat this");
-	});
-
-	it("does not recompact when a compact loop turn starts another prompt before resubmitting", async () => {
-		vi.useFakeTimers();
-		cfgLoopMode.set(settings, "compact");
-		let streaming = false;
-		Object.defineProperty(session, "isCompacting", { configurable: true, get: () => false });
-		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => streaming });
-		const compact = vi.spyOn(mode, "handleCompactCommand").mockImplementation(async () => {
-			streaming = true;
-			return "ok";
+	/** A condition that stays in flight until the returned `pending` settles. */
+	function inFlightCondition() {
+		const pending = Promise.withResolvers<LoopConditionVerdict>();
+		let signal: AbortSignal | undefined;
+		vi.spyOn(loopCondition, "evaluateLoopCondition").mockImplementation(async (_condition, options) => {
+			signal = options.signal;
+			return await pending.promise;
 		});
+		mode.loopCondition = { command: "sleep 30", until: false };
+		return { pending, aborted: () => signal?.aborted };
+	}
 
-		mode.loopModeEnabled = true;
-		mode.loopPrompt = "repeat after compact";
-		const resolved: SubmittedUserInput[] = [];
-		pendingInput = mode.getUserInput();
-		void pendingInput.then(input => resolved.push(input));
-
-		vi.advanceTimersByTime(800);
-		await flushMicrotasks();
-		expect(compact).toHaveBeenCalledTimes(1);
-		expect(resolved).toHaveLength(0);
-
-		streaming = false;
-		vi.advanceTimersByTime(800);
-		await flushMicrotasks();
-
-		expect(compact).toHaveBeenCalledTimes(1);
-		expect(resolved).toHaveLength(1);
-		expect(resolved[0].text).toBe("repeat after compact");
-	});
-
-	it("does not resolve the next loop prompt while post-prompt background work is pending", async () => {
-		vi.useFakeTimers();
-		let hasPendingWork = true;
-		Object.defineProperty(session, "isCompacting", { configurable: true, get: () => false });
-		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => false });
-		Object.defineProperty(session, "hasPostPromptWork", { configurable: true, get: () => hasPendingWork });
-
-		mode.loopModeEnabled = true;
-		mode.loopPrompt = "deliver this";
-		const resolved: SubmittedUserInput[] = [];
-		pendingInput = mode.getUserInput();
-		void pendingInput.then(input => resolved.push(input));
-
-		// Loop timer fires while an idle-flush / delivery turn is still pending.
-		vi.advanceTimersByTime(800);
-		await flushMicrotasks();
-		expect(resolved).toHaveLength(0);
-
-		// Background delivery completes; loop may now fire.
-		hasPendingWork = false;
-		vi.advanceTimersByTime(800);
-		await flushMicrotasks();
-
-		expect(resolved).toHaveLength(1);
-		expect(resolved[0].text).toBe("deliver this");
-	});
-
-	it("disables reset loops when vibe blocks the session transition", async () => {
-		vi.useFakeTimers();
-		cfgLoopMode.set(settings, "reset");
-		mode.vibeModeEnabled = true;
-		mode.loopModeEnabled = true;
-		mode.loopPrompt = "do not resubmit";
-		const showStatus = vi.spyOn(mode, "showStatus");
-		const resolved: SubmittedUserInput[] = [];
-		pendingInput = mode.getUserInput();
-		void pendingInput.then(input => resolved.push(input));
-
-		vi.advanceTimersByTime(800);
-		await flushMicrotasks();
-
+	function expectResetLoopDisabled(resolved: SubmittedUserInput[], showStatus: unknown): void {
 		expect(resolved).toHaveLength(0);
 		expect(mode.loopModeEnabled).toBe(false);
 		expect(mode.loopPrompt).toBeUndefined();
 		expect(showStatus).toHaveBeenCalledWith("Exit vibe mode before using reset loops. Loop mode disabled.");
+	}
+
+	// A paused run (`agent_pause` while background work holds it open) is not the
+	// end of an iteration: neither the condition nor the budget runs until it ends.
+	it.each(["isCompacting", "hasPostPromptWork", "isRunActive"] as const)(
+		"holds the next iteration, its condition, and its budget while %s",
+		async flag => {
+			busy[flag] = true;
+			const evaluate = stubCondition({ kind: "continue" });
+			const limit = { kind: "iterations", initial: 3, remaining: 3 } as const;
+			mode.loopLimit = { ...limit };
+			const resolved = armLoop("check progress");
+
+			await tick();
+			expect(resolved).toHaveLength(0);
+			expect(evaluate).not.toHaveBeenCalled();
+			expect(mode.loopLimit).toEqual(limit);
+
+			busy[flag] = false;
+			await tick();
+			expect(evaluate.mock.calls.map(call => call[0])).toEqual([{ command: "test -f GO", until: false }]);
+			expect(mode.loopLimit).toEqual({ ...limit, remaining: 2 });
+			expect(resolved.map(input => input.text)).toEqual(["check progress"]);
+			expect(mode.loopModeEnabled).toBe(true);
+		},
+	);
+
+	it("holds the next iteration while the composer has a draft, then submits once it empties", async () => {
+		const limit = { kind: "iterations", initial: 3, remaining: 3 } as const;
+		mode.loopLimit = { ...limit };
+		const resolved = armLoop("check progress");
+		mode.composer.setDraft("half-typed message");
+
+		await tick();
+		await tick();
+		expect(resolved).toHaveLength(0);
+		expect(mode.composer.text()).toBe("half-typed message");
+		expect(mode.loopLimit).toEqual(limit);
+
+		mode.composer.setDraft("");
+		await tick();
+		expect(resolved.map(input => input.text)).toEqual(["check progress"]);
+		expect(mode.loopLimit).toEqual({ ...limit, remaining: 2 });
+	});
+
+	it("ends a loop whose time limit passed while the composer held a draft, keeping the draft", async () => {
+		mode.loopLimit = { kind: "duration", durationMs: 60_000, deadlineMs: Date.now() - 1 };
+		const resolved = armLoop("check progress");
+		mode.composer.setDraft("half-typed message");
+
+		await tick();
+		expect(resolved).toHaveLength(0);
+		expect(mode.loopModeEnabled).toBe(false);
+		expect(mode.composer.text()).toBe("half-typed message");
+	});
+
+	it("holds the next iteration for an image-only draft and resumes once its chip is deleted", async () => {
+		const resolved = armLoop("check progress");
+		mode.composer.attachImage({ type: "image", mimeType: "image/png", data: "AAAA" });
+
+		await tick();
+		expect(resolved).toHaveLength(0);
+
+		mode.composer.field.fieldSelection!.anchor = 0;
+		mode.composer.setCursor(mode.composer.text().length);
+		mode.composer.cutSelection();
+		await tick();
+		expect(resolved.map(input => input.text)).toEqual(["check progress"]);
+	});
+
+	it("does not recompact when a compact loop turn starts another prompt before resubmitting", async () => {
+		cfgLoopMode.set(settings, "compact");
+		const compact = vi.spyOn(mode, "handleCompactCommand").mockImplementation(async () => {
+			busy.isStreaming = true;
+			return "ok";
+		});
+		const resolved = armLoop("repeat after compact");
+
+		await tick();
+		expect(compact).toHaveBeenCalledTimes(1);
+		expect(resolved).toHaveLength(0);
+
+		busy.isStreaming = false;
+		await tick();
+		expect(compact).toHaveBeenCalledTimes(1);
+		expect(resolved.map(input => input.text)).toEqual(["repeat after compact"]);
+	});
+
+	it("disables reset loops when vibe blocks the session transition", async () => {
+		cfgLoopMode.set(settings, "reset");
+		mode.vibeModeEnabled = true;
+		const showStatus = vi.spyOn(mode, "showStatus");
+		const resolved = armLoop("do not resubmit");
+
+		await tick();
+		expectResetLoopDisabled(resolved, showStatus);
 	});
 
 	it("reports waiting, running, paused, resumed, and disabled loop states", async () => {
-		const setLoopModeStatus = vi.spyOn(mode.statusLine, "setLoopModeStatus");
-
+		const limit = { kind: "iterations", initial: 3, remaining: 3 } as const;
 		await mode.handleLoopCommand("3");
-		expect(setLoopModeStatus).toHaveBeenLastCalledWith({
-			state: "waiting",
-			limit: { kind: "iterations", initial: 3, remaining: 3 },
-		});
-
-		mode.setLoopPrompt("repeat this");
-		expect(setLoopModeStatus).toHaveBeenLastCalledWith({
-			state: "running",
-			limit: { kind: "iterations", initial: 3, remaining: 3 },
-		});
-
-		mode.pauseLoop();
-		expect(setLoopModeStatus).toHaveBeenLastCalledWith({
-			state: "paused",
-			limit: { kind: "iterations", initial: 3, remaining: 3 },
-		});
-
-		mode.setLoopPrompt("resume this");
-		expect(setLoopModeStatus).toHaveBeenLastCalledWith({
-			state: "running",
-			limit: { kind: "iterations", initial: 3, remaining: 3 },
-		});
-
+		expect(mode.statusLine.facts().loop).toEqual({ state: "waiting", limit });
+		const steps: [() => void, "running" | "paused"][] = [
+			[() => mode.setLoopPrompt("repeat this"), "running"],
+			[() => mode.pauseLoop(), "paused"],
+			[() => mode.setLoopPrompt("resume this"), "running"],
+		];
+		for (const [step, state] of steps) {
+			step();
+			expect(mode.statusLine.facts().loop).toEqual({ state, limit });
+		}
 		mode.disableLoopMode();
-		expect(setLoopModeStatus).toHaveBeenLastCalledWith(undefined);
+		expect(mode.statusLine.facts().loop).toBeUndefined();
+	});
+
+	it("replaces an active loop's prompt with /loop <prompt>; a bare /loop turns it off", async () => {
+		await mode.handleLoopCommand("3");
+		mode.setLoopPrompt("first body");
+		expect(await mode.handleLoopCommand("second body")).toBe("second body");
+		expect(mode.loopModeEnabled).toBe(true);
+		expect(mode.loopPrompt).toBe("second body");
+		expect(await mode.handleLoopCommand("")).toBeUndefined();
+		expect(mode.loopModeEnabled).toBe(false);
 	});
 
 	describe("continue condition", () => {
-		function idleSession(): void {
-			Object.defineProperty(session, "isCompacting", { configurable: true, get: () => false });
-			Object.defineProperty(session, "isStreaming", { configurable: true, get: () => false });
-			Object.defineProperty(session, "hasPostPromptWork", { configurable: true, get: () => false });
-		}
-
-		function armLoop(prompt: string): SubmittedUserInput[] {
-			const resolved: SubmittedUserInput[] = [];
-			mode.loopModeEnabled = true;
-			mode.loopPrompt = prompt;
-			pendingInput = mode.getUserInput();
-			void pendingInput.then(input => resolved.push(input));
-			return resolved;
-		}
-
-		it("submits the next iteration when the condition says continue", async () => {
-			vi.useFakeTimers();
-			idleSession();
-			const evaluate = vi.spyOn(loopCondition, "evaluateLoopCondition").mockResolvedValue({ kind: "continue" });
-			mode.loopCondition = { command: "test -f GO", until: false };
-
-			const resolved = armLoop("keep going");
-			vi.advanceTimersByTime(800);
-			await flushMicrotasks();
-
-			expect(evaluate).toHaveBeenCalledTimes(1);
-			expect(evaluate.mock.calls[0][0]).toEqual({ command: "test -f GO", until: false });
-			expect(resolved).toHaveLength(1);
-			expect(resolved[0].text).toBe("keep going");
-			expect(mode.loopModeEnabled).toBe(true);
-		});
-
-		it("disables the loop and submits nothing when the condition says halt", async () => {
-			vi.useFakeTimers();
-			idleSession();
-			vi.spyOn(loopCondition, "evaluateLoopCondition").mockResolvedValue({
-				kind: "halt",
-				message: "Loop condition `bun test` is now satisfied. Loop mode disabled.",
-			});
+		// A halted iteration never ran, so `/loop 3 --until ...` keeps all 3 remaining.
+		it("disables the loop without submitting or spending budget when the condition halts", async () => {
+			const message = "Loop condition `bun test` is now satisfied. Loop mode disabled.";
+			stubCondition({ kind: "halt", message }, "bun test");
 			const showStatus = vi.spyOn(mode, "showStatus");
-			mode.loopCondition = { command: "bun test", until: true };
-
-			const resolved = armLoop("fix the tests");
-			vi.advanceTimersByTime(800);
-			await flushMicrotasks();
-
-			expect(resolved).toHaveLength(0);
-			expect(mode.loopModeEnabled).toBe(false);
-			expect(showStatus).toHaveBeenCalledWith("Loop condition `bun test` is now satisfied. Loop mode disabled.");
-		});
-
-		// A halted iteration never ran, so it must not spend the user's budget:
-		// `/loop 3 --until ...` that stops early should still report 3 remaining.
-		it("does not consume the iteration budget when the condition halts", async () => {
-			vi.useFakeTimers();
-			idleSession();
-			vi.spyOn(loopCondition, "evaluateLoopCondition").mockResolvedValue({ kind: "halt", message: "stop" });
-			mode.loopCondition = { command: "bun test", until: true };
 			const limit = { kind: "iterations", initial: 3, remaining: 3 } as const;
 			mode.loopLimit = { ...limit };
 			const observed = mode.loopLimit;
+			const resolved = armLoop("fix the tests");
 
-			armLoop("fix the tests");
-			vi.advanceTimersByTime(800);
-			await flushMicrotasks();
-
+			await tick();
+			expect(resolved).toHaveLength(0);
+			expect(mode.loopModeEnabled).toBe(false);
+			expect(showStatus).toHaveBeenCalledWith(message);
 			expect(observed).toEqual(limit);
 		});
 
-		// Esc between iterations must kill the child process and skip the
-		// iteration without tearing down loop mode, and the late verdict that
-		// arrives afterwards must not resurrect the cancelled iteration.
+		// Esc between iterations kills the condition and skips the iteration without
+		// tearing down loop mode; the late verdict must not resurrect it.
 		it("aborts an in-flight condition on pause and ignores its late verdict", async () => {
-			vi.useFakeTimers();
-			idleSession();
-			const pending = Promise.withResolvers<LoopConditionVerdict>();
-			let captured: AbortSignal | undefined;
-			vi.spyOn(loopCondition, "evaluateLoopCondition").mockImplementation(async (_condition, options) => {
-				captured = options.signal;
-				return await pending.promise;
-			});
-			mode.loopCondition = { command: "sleep 30", until: false };
-
+			const { pending, aborted } = inFlightCondition();
 			const resolved = armLoop("keep going");
-			vi.advanceTimersByTime(800);
-			await flushMicrotasks();
-
-			expect(captured?.aborted).toBe(false);
+			await tick();
+			expect(aborted()).toBe(false);
 
 			mode.pauseLoop();
-			expect(captured?.aborted).toBe(true);
+			expect(aborted()).toBe(true);
 			expect(mode.loopModeEnabled).toBe(true);
 			expect(mode.loopModePaused).toBe(true);
 
 			pending.resolve({ kind: "continue" });
-			await flushMicrotasks();
-
+			await tick(0);
 			expect(resolved).toHaveLength(0);
 			expect(mode.loopModeEnabled).toBe(true);
 		});
 
-		// A manual submit while the gate is still running supersedes it: the
-		// stale-verdict guard alone would let a `sleep 30`-style condition (or a
-		// mutating command) keep running concurrently with the replacement turn
-		// for up to the configured timeout instead of being killed immediately.
-		it("aborts an in-flight condition as soon as a manual prompt supersedes it", async () => {
-			vi.useFakeTimers();
-			idleSession();
-			const pending = Promise.withResolvers<LoopConditionVerdict>();
-			let captured: AbortSignal | undefined;
-			vi.spyOn(loopCondition, "evaluateLoopCondition").mockImplementation(async (_condition, options) => {
-				captured = options.signal;
-				return await pending.promise;
-			});
-			mode.loopCondition = { command: "sleep 30", until: false };
+		// A manual submit supersedes the gate even when it repeats the loop prompt;
+		// otherwise a `sleep 30`-style condition keeps running beside the new turn.
+		it.each(["a different manual prompt", "keep going"])(
+			"aborts an in-flight condition when a manual prompt (%s) supersedes it",
+			async manual => {
+				const { aborted } = inFlightCondition();
+				armLoop("keep going");
+				await tick();
+				expect(aborted()).toBe(false);
 
-			armLoop("keep going");
-			vi.advanceTimersByTime(800);
-			await flushMicrotasks();
+				mode.setLoopPrompt(manual);
+				expect(aborted()).toBe(true);
+			},
+		);
 
-			expect(captured?.aborted).toBe(false);
-
-			mode.setLoopPrompt("a different manual prompt");
-			expect(captured?.aborted).toBe(true);
-		});
-
-		// A manual submit that happens to repeat the current loop prompt still
-		// supersedes the pending gate: an equality check on the prompt text alone
-		// would leave a `sleep 30`-style condition running concurrently with the
-		// resubmitted turn instead of aborting it immediately.
-		it("aborts an in-flight condition when the manual submission repeats the loop prompt", async () => {
-			vi.useFakeTimers();
-			idleSession();
-			const pending = Promise.withResolvers<LoopConditionVerdict>();
-			let captured: AbortSignal | undefined;
-			vi.spyOn(loopCondition, "evaluateLoopCondition").mockImplementation(async (_condition, options) => {
-				captured = options.signal;
-				return await pending.promise;
-			});
-			mode.loopCondition = { command: "sleep 30", until: false };
-
-			armLoop("keep going");
-			vi.advanceTimersByTime(800);
-			await flushMicrotasks();
-
-			expect(captured?.aborted).toBe(false);
-
-			mode.setLoopPrompt("keep going");
-			expect(captured?.aborted).toBe(true);
-		});
-
-		// /vibe enabled while the gate is awaiting must kill a reset loop: the
-		// pre-gate guard is stale by then, and handleClearCommand would only
-		// warn while the iteration still submitted without resetting. Goes
-		// through the real /vibe command so the vibeModeEnabled transition is
-		// exercised instead of assigned directly.
-		it("disables a reset loop when vibe is enabled while the condition is in flight", async () => {
-			vi.useFakeTimers();
+		// The pre-gate vibe guard is stale once the condition is awaiting; the loop
+		// must disable on the entering /vibe transition, settled or still activating.
+		it.each([
+			["after /vibe settles", true],
+			["while /vibe tool activation is in flight", false],
+		])("disables a reset loop when the condition resolves %s", async (_label, vibeSettles) => {
 			cfgLoopMode.set(settings, "reset");
-			idleSession();
-			const pending = Promise.withResolvers<LoopConditionVerdict>();
-			vi.spyOn(loopCondition, "evaluateLoopCondition").mockImplementation(async () => await pending.promise);
-			const clear = vi.spyOn(mode, "handleClearCommand");
-			const showStatus = vi.spyOn(mode, "showStatus");
-			vi.spyOn(session, "activateVibeTools").mockResolvedValue();
-			mode.loopCondition = { command: "sleep 30", until: false };
-
-			const resolved = armLoop("reset me");
-			vi.advanceTimersByTime(800);
-			await flushMicrotasks();
-
-			await mode.handleVibeModeCommand();
-			expect(mode.vibeModeEnabled).toBe(true);
-			pending.resolve({ kind: "continue" });
-			await flushMicrotasks();
-
-			expect(clear).not.toHaveBeenCalled();
-			expect(resolved).toHaveLength(0);
-			expect(mode.loopModeEnabled).toBe(false);
-			expect(mode.loopPrompt).toBeUndefined();
-			expect(showStatus).toHaveBeenCalledWith("Exit vibe mode before using reset loops. Loop mode disabled.");
-		});
-
-		// The condition can resolve while /vibe tool activation is still in
-		// flight: vibeModeEnabled is still false, but the reset must not run
-		// concurrently with the toolset switch. The loop must disable on the
-		// entering transition, not just the settled flag.
-		it("disables a reset loop when the condition resolves during vibe activation", async () => {
-			vi.useFakeTimers();
-			cfgLoopMode.set(settings, "reset");
-			idleSession();
-			const pending = Promise.withResolvers<LoopConditionVerdict>();
-			vi.spyOn(loopCondition, "evaluateLoopCondition").mockImplementation(async () => await pending.promise);
+			const { pending } = inFlightCondition();
 			const clear = vi.spyOn(mode, "handleClearCommand");
 			const showStatus = vi.spyOn(mode, "showStatus");
 			const vibeGate = Promise.withResolvers<void>();
+			if (vibeSettles) vibeGate.resolve();
 			vi.spyOn(session, "activateVibeTools").mockImplementation(() => vibeGate.promise);
-			mode.loopCondition = { command: "sleep 30", until: false };
-
 			const resolved = armLoop("reset me");
-			vi.advanceTimersByTime(800);
-			await flushMicrotasks();
+			await tick();
 
 			const vibeEnter = mode.handleVibeModeCommand();
-			await flushMicrotasks();
-			expect(mode.vibeModeEnabled).toBe(false);
+			if (vibeSettles) await vibeEnter;
+			else await tick(0);
+			expect(mode.vibeModeEnabled).toBe(vibeSettles);
 
 			pending.resolve({ kind: "continue" });
-			await flushMicrotasks();
-
+			await tick(0);
 			expect(clear).not.toHaveBeenCalled();
-			expect(resolved).toHaveLength(0);
-			expect(mode.loopModeEnabled).toBe(false);
-			expect(mode.loopPrompt).toBeUndefined();
-			expect(showStatus).toHaveBeenCalledWith("Exit vibe mode before using reset loops. Loop mode disabled.");
+			expectResetLoopDisabled(resolved, showStatus);
 
 			vibeGate.resolve();
 			await vibeEnter;
@@ -436,87 +303,30 @@ describe("InteractiveMode loop auto-submit", () => {
 	});
 
 	it("resubmits a /skill: prompt dispatched inline by the submit handler", async () => {
-		vi.useFakeTimers();
-		const skillPath = path.join(tempDir.path(), "recap.md");
-		await Bun.write(skillPath, "---\nname: recap\n---\nSummarize recent changes.\n");
-		mode.skillCommands.set("skill:recap", {
-			name: "recap",
-			description: "",
-			filePath: skillPath,
-			baseDir: tempDir.path(),
-			source: "test",
-		});
 		new InputController(mode).setupEditorSubmitHandler();
 		const promptCustomMessage = vi.spyOn(session, "promptCustomMessage").mockResolvedValue(true);
-		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => false });
-		Object.defineProperty(session, "isCompacting", { configurable: true, get: () => false });
-
 		mode.disableLoopMode();
-		mode.loopModeEnabled = true;
-		const resolved: SubmittedUserInput[] = [];
-		pendingInput = mode.getUserInput();
-		void pendingInput.then(input => resolved.push(input));
+		const resolved = armLoop();
 
-		await mode.editor.onSubmit?.("/skill:recap go");
-
+		await mode.composer.onSubmit?.("/skill:recap go", ["/skill:recap go"]);
 		expect(promptCustomMessage).toHaveBeenCalledTimes(1);
 		expect(mode.loopPrompt).toBe("/skill:recap go");
 		expect(resolved).toHaveLength(0);
 
-		vi.advanceTimersByTime(800);
-		await flushMicrotasks();
-
-		expect(resolved).toHaveLength(1);
-		expect(resolved[0].text).toBe("/skill:recap go");
-		mode.skillCommands.delete("skill:recap");
+		await tick();
+		expect(resolved.map(input => input.text)).toEqual(["/skill:recap go"]);
 	});
 
-	it("paints no optimistic user row for a resubmitted /skill: loop prompt", async () => {
-		vi.useFakeTimers();
-		const skillPath = path.join(tempDir.path(), "recap.md");
-		await Bun.write(skillPath, "---\nname: recap\n---\nSummarize recent changes.\n");
-		mode.skillCommands.set("skill:recap", {
-			name: "recap",
-			description: "",
-			filePath: skillPath,
-			baseDir: tempDir.path(),
-			source: "test",
-		});
-		Object.defineProperty(session, "isCompacting", { configurable: true, get: () => false });
-		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => false });
+	// A plain loop prompt paints an optimistic user row; a skill's row comes from
+	// the dispatched custom message instead.
+	it.each([
+		["/skill:recap go", 0],
+		["repeat this", 1],
+	])("paints the right optimistic user rows when resubmitting %s", async (prompt, rows) => {
+		const resolved = armLoop(prompt);
 
-		mode.loopModeEnabled = true;
-		mode.loopPrompt = "/skill:recap go";
-		const resolved: SubmittedUserInput[] = [];
-		pendingInput = mode.getUserInput();
-		void pendingInput.then(input => resolved.push(input));
-
-		vi.advanceTimersByTime(800);
-		await flushMicrotasks();
-
-		expect(resolved).toHaveLength(1);
-		expect(resolved[0].text).toBe("/skill:recap go");
-		// A plain loop prompt paints one; the skill row comes from the dispatched
-		// custom message instead.
-		expect(mode.addMessageToChat).not.toHaveBeenCalled();
-		mode.skillCommands.delete("skill:recap");
-	});
-
-	it("paints an optimistic user row for a resubmitted plain loop prompt", async () => {
-		vi.useFakeTimers();
-		Object.defineProperty(session, "isCompacting", { configurable: true, get: () => false });
-		Object.defineProperty(session, "isStreaming", { configurable: true, get: () => false });
-
-		mode.loopModeEnabled = true;
-		mode.loopPrompt = "repeat this";
-		const resolved: SubmittedUserInput[] = [];
-		pendingInput = mode.getUserInput();
-		void pendingInput.then(input => resolved.push(input));
-
-		vi.advanceTimersByTime(800);
-		await flushMicrotasks();
-
-		expect(resolved).toHaveLength(1);
-		expect(mode.addMessageToChat).toHaveBeenCalledTimes(1);
+		await tick();
+		expect(resolved.map(input => input.text)).toEqual([prompt]);
+		expect(mode.addMessageToChat).toHaveBeenCalledTimes(rows);
 	});
 });

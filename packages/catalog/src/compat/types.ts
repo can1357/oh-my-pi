@@ -5,7 +5,7 @@
  * `behavior.ts`, `resolve.ts`) exposes to consumers.
  */
 import type { Effort } from "../effort";
-import type { Api, KindApiKind, ThinkingControlMode, TokenCost } from "../types";
+import type { Api, KindApiKind, ModelTokenizer, ThinkingControlMode, TokenCost } from "../types";
 import type { RevisionOp } from "./revision";
 
 /** Class-membership matcher kinds, most to least specific. */
@@ -176,6 +176,8 @@ export interface CompiledDiscovery {
 	trailingMarkers: string[];
 	/** Markers stripped only for proxy-reference recovery, never canonical coalescing. */
 	referenceOnlyTrailingMarkers: string[];
+	/** The reference-only markers the frontier chart folds into the model they serve. */
+	frontierTrailingMarkers: string[];
 	/** Provider → reviewed base ids the generator projects `-pro` reasoning aliases from. */
 	proReasoningAliases: Record<string, string[]>;
 	/** Providers swept for stale generated pro aliases during regeneration. */
@@ -341,6 +343,8 @@ export interface CompiledRetryResetTimezone {
 
 /** Compiled runtime behavior vocabulary (`runtime/behavior.kdl`). */
 export interface CompiledBehavior {
+	/** Upstream raw-text tokenizer assignments by exact, lowercased bare wire ID. */
+	modelTokenizers: Record<string, ModelTokenizer>;
 	openaiResponsesHeuristic?: CompiledResponsesHeuristic;
 	modelOperations: CompiledModelOperations[];
 	cursorEffort?: CompiledCursorEffort;
@@ -402,6 +406,8 @@ export type CompiledAuthValidation =
 			kind: "models-endpoint";
 			label?: string;
 			url: string;
+			/** Model id the response roster must list; proves plan entitlement, not just key validity. */
+			model?: string;
 			/** Env var holding an alternate base URL; `baseUrlPath` is appended to it. */
 			baseUrlEnv?: string;
 			/** Path segment ensured on the `baseUrlEnv` value (appended when absent) before `baseUrlPath` is applied — e.g. `/v1` for bases that may be bare origins. */
@@ -454,6 +460,10 @@ export interface CompiledCredentialMap {
 	projectId?: CompiledCredentialField;
 	apiEndpoint?: CompiledCredentialField;
 	enterpriseUrl?: CompiledCredentialField;
+	/** Dot path to the refresh token's remaining lifetime in seconds (`OAuthCredentials.refreshExpires`). */
+	refreshExpiresIn?: string;
+	/** Granted scopes (`OAuthCredentials.scope`), usually the response's `scope`. */
+	scope?: CompiledCredentialField;
 }
 
 /** Bearer GET that enriches credentials with identity fields. */
@@ -464,16 +474,17 @@ export interface CompiledUserinfo {
 }
 
 /**
- * One token-endpoint style request. `params` values may use `{placeholders}`
- * (`code`, `state`, `redirect_uri`, `code_verifier`, `client_id`,
- * `client_secret`, `refresh_token`, `device_code`, `scope`, `base`).
+ * One token-endpoint style request. String `params` values may use
+ * `{placeholders}` (`code`, `state`, `redirect_uri`, `code_verifier`,
+ * `client_id`, `client_secret`, `refresh_token`, `device_code`, `scope`,
+ * `base`); numeric values go out as JSON numbers.
  */
 export interface CompiledOAuthRequest {
 	url: CompiledAuthValue;
 	body: "form" | "json";
 	/** Include the grant's standard parameter set before `params`. */
 	standard: boolean;
-	params: Record<string, string>;
+	params: Record<string, string | number>;
 	headers: Record<string, string>;
 	timeoutMs?: number;
 }
@@ -481,10 +492,14 @@ export interface CompiledOAuthRequest {
 /** Callback transport configuration for authorization-code logins. */
 export interface CompiledCallback {
 	port: number;
+	/** Env var overriding `port` (`0` = random free port). */
+	portEnv?: string;
 	path: string;
 	hostname: string;
 	redirectUri?: CompiledAuthValue;
 	portFallback: boolean;
+	/** Second port the provider has also registered for this redirect URI. */
+	fallbackPort?: number;
 	manualOnly: boolean;
 	/** Temporarily receive a custom-scheme redirect through the native OS handler. */
 	nativeScheme: boolean;
@@ -557,15 +572,36 @@ export type CompiledLogin =
 	| CompiledDeviceCodeLogin
 	| CompiledCustomLogin;
 
+/**
+ * Token-endpoint refusals that prove a refresh grant dead: a 400/401 whose
+ * RFC 6749 `error` code is in `codes`, unless its `error_description` equals
+ * `exceptDescription`.
+ */
+export interface CompiledDeadGrant {
+	codes: string[];
+	exceptDescription?: string;
+}
+
 /** Refresh-token grant declared for a provider. */
 export type CompiledRefresh =
 	| { kind: "none" }
-	| { kind: "hook"; hook: string }
+	| {
+			kind: "hook";
+			hook: string;
+			/** Refresh once the access token is this close to expiry; the engine default otherwise. */
+			windowMs?: number;
+	  }
 	| {
 			kind: "request";
 			token: CompiledOAuthRequest;
 			/** Stored credential fields that must be present before refreshing. */
 			require: string[];
+			/** Sent space-joined as `scope`; a 400 `invalid_scope` retries once without it. */
+			scopes?: string[];
+			/** Refresh once the access token is this close to expiry; the engine default otherwise. */
+			windowMs?: number;
+			/** When set, only these refusals disable the login; every other refresh failure keeps it. */
+			deadGrant?: CompiledDeadGrant;
 			credential: CompiledCredentialMap;
 			userinfo?: CompiledUserinfo;
 			afterRefresh?: string;
@@ -580,6 +616,14 @@ export interface CompiledAuthProvider {
 	allowsMissingApiKey?: boolean;
 	/** Login-sourced API keys use the provider's subscription quota rather than metered billing. */
 	loginSubscription?: boolean;
+	/**
+	 * Concurrent LLM request ceiling for this provider's plan, per credential:
+	 * requests queue in a credential-scoped lane through the slot broker on
+	 * the same best-effort path as ordinary limits (with no broker, or a lost
+	 * one, the request still dispatches under this process's own lane). A
+	 * settings entry may lower it, never raise it.
+	 */
+	maxInFlight?: number;
 	/** Qualify credential and usage-report identity by org when an email may have multiple subscriptions. */
 	orgScopedIdentity?: boolean;
 	/** Environment variables carrying this provider's own OAuth bearer, excluding borrowed API-key aliases. */
@@ -588,13 +632,61 @@ export interface CompiledAuthProvider {
 	nativeAuthApis?: string[];
 	available?: boolean;
 	showInLoginList?: boolean;
+	/**
+	 * Unix ms before which login pickers leave the provider out (a launch); it
+	 * stays reachable by id, and stored logins keep serving requests.
+	 */
+	listedFrom?: number;
 	/** Why the provider is turned off: no login, and no credential of any source reaches it. */
 	disabled?: string;
+	/** When {@link disabled} takes effect (`disabled … from="<instant>"`, Unix ms); always in effect when absent. */
+	disabledFrom?: number;
+	/**
+	 * The `/login` menu this provider shares with related sign-in methods
+	 * (`login-group` in `auth/_order.kdl`): `title` heads the menu, `label` is
+	 * its row in the roster, `order` (from 1) is this member's place in it.
+	 */
+	loginGroup?: { title: string; label: string; order: number };
+	/**
+	 * Provider id whose brand logo this provider shows, for a regional or
+	 * alternate deployment of another provider's product (`kimi-code` for
+	 * `kimi-code-global`).
+	 */
+	logo?: string;
 	/** Account risk a user must accept (by typing "yes") before a new login starts. */
 	loginWarning?: string;
+	/**
+	 * What every surface calls the provider once an account is linked (such as
+	 * "Acme Pro plan"); `name` stays the pre-sign-in `/login` label.
+	 */
+	connectedName?: string;
+	/**
+	 * One transcript line shown when a session starts using one of the provider's
+	 * models (such as "Using your Acme Pro plan").
+	 */
+	activeNotice?: string;
+	/** Shown once after each successful sign-in (such as the terms requests follow). */
+	loginNotice?: string;
+	/** The host's page where the user turns this app's access on or off. */
+	manageUrl?: string;
+	/** Public label for the host's account management link. */
+	manageLabel?: string;
+	/**
+	 * OAuth scope a login must hold for the provider to serve requests. A login
+	 * whose granted scope lacks it stays signed in with the provider off.
+	 */
+	requiredScope?: string;
 	storeAs?: string;
 	callbackPort?: number;
 	pasteCode?: boolean;
+	/**
+	 * Logins are bound to a key that must stay on this machine (such as a DPoP
+	 * key), so they stay in the local `agent.db`: the auth broker neither stores
+	 * nor refreshes them.
+	 */
+	deviceBound?: boolean;
+	/** Revokes the grant at the provider. A `label` opts into separate local sign-out and disconnect actions. */
+	signOut?: { hook: string; label?: string };
 	apiKeyFormat: "bearer" | "structured";
 	expiry?: "jwt-or-never";
 	/** `api-key`: an OAuth login persists only `credentials.access` as a plain API key. */
@@ -642,7 +734,7 @@ export interface CompiledSeedModel {
 	provider: string;
 	baseUrl: string;
 	reasoning: boolean;
-	input: ("text" | "image")[];
+	input: ("text" | "image" | "audio")[];
 	/** Wire model id sent upstream when it differs from the row id (`request-model-id`). */
 	requestModelId?: string;
 	supportsTools?: boolean;
@@ -680,6 +772,10 @@ export interface CompiledProvider {
 	automaticDefault?: boolean;
 	/** Env vars consulted, in order, for the runtime API-key fallback. */
 	envVars?: string[];
+	/** The provider's own managed API base URL when its deployment has one (chat, discovery, usages, search). */
+	baseUrl?: string;
+	/** Env var naming an alternate base URL for that deployment; consumers keep override resolution in code. */
+	baseUrlEnv?: string;
 	/** The runtime creates a model manager even without a valid API key. */
 	allowUnauthenticated?: boolean;
 	/** Successful runtime discovery replaces bundled provider models instead of merging. */
@@ -688,6 +784,8 @@ export interface CompiledProvider {
 	skipCrossProviderReferenceFills?: boolean;
 	/** Runtime discovery keeps a bundled row's display name instead of the live one. */
 	keepBundledNames?: boolean;
+	/** Use the catalog display name instead of the model ID on model picker rows. */
+	useModelNamesInPicker?: boolean;
 	/** Present only for providers enrolled in `generate-models.ts` discovery. */
 	discovery?: CompiledProviderDiscovery;
 	/** Non-chat model kinds mapped to their runtime transport APIs. */
@@ -696,10 +794,48 @@ export interface CompiledProvider {
 	seed?: CompiledSeed;
 }
 
+/**
+ * What an endpoint type names: a self-hosted serving engine or a gateway that
+ * fronts other hosts. Declared by `endpoint-type` at a provider root.
+ */
+export type EndpointKind = "engine" | "gateway";
+
+/**
+ * One sufficient fingerprint of an endpoint type (`detect` under
+ * `endpoint-type`); every present field must hold. Entry fields test every
+ * entry of the `{base}/models` listing (an empty or unreadable listing never
+ * matches them); header fields test every probed response; `get` names one
+ * root-relative GET whose 2xx body carries the check.
+ */
+export interface EndpointDetectRule {
+	/** Every `/models` entry's `owned_by` equals this literal (`owned-by`). */
+	ownedBy?: string;
+	/** Every `/models` entry has exactly these keys, sorted (`entry-keys`). */
+	entryKeys?: string[];
+	/** Every `/models` entry has at least these keys, sorted (`entry-has`). */
+	entryHas?: string[];
+	/** Some probed response's `Server` header value starts with this (`server`). */
+	server?: string;
+	/** Some probed response carries a header whose lowercased name starts with this (`header-prefix`). */
+	headerPrefix?: string;
+	/** Root-relative path (base URL minus a trailing `/v1`) that must answer 2xx; a JSON body unless `textPrefix` is set (`get`). */
+	get?: string;
+	/** Dotted path into the `get` JSON body that must be present (`json-key`). */
+	jsonKey?: string;
+	/** String the `jsonKey` value must equal (`json-equals`). */
+	jsonEquals?: string;
+	/** Text the `get` body must start with (`text-prefix`). */
+	textPrefix?: string;
+}
+
 /** The complete compiled rule tree persisted as `rules.json`. */
 export interface CompiledCompatRules {
 	/** Compiled-format version; bump on incompatible shape changes. */
 	version: 1;
+	/** Hash of the serialized policy alone, excluding `hash` and `priceChanges`. */
+	hash: string;
+	/** Distinct effective price-change instants in the policy, ascending (Unix ms). */
+	priceChanges: number[];
 	/** Every compiled source file, `rules/`-relative, sorted. */
 	files: string[];
 	taxonomy: CompiledTaxonomy;
@@ -708,6 +844,24 @@ export interface CompiledCompatRules {
 	auth: CompiledAuth;
 	/** Catalog provider entries keyed by provider id, sorted. */
 	providers: Record<string, CompiledProvider>;
+	/**
+	 * Provider ids a custom provider may name as its endpoint type (models.yml
+	 * `type`), keyed by id, sorted. Custom models then resolve that provider's
+	 * rules under their own provider name.
+	 */
+	endpointTypes: Record<string, EndpointKind>;
+	/**
+	 * Other engine names that serve an endpoint type's wire (`alias` under
+	 * `endpoint-type`), mapped to that type, sorted. models.yml `type` values
+	 * naming one resolve to its type.
+	 */
+	endpointTypeAliases: Record<string, string>;
+	/**
+	 * Fingerprints of endpoint types (`detect` under `endpoint-type`), keyed by
+	 * type, sorted; each type's rules keep declaration order. A type matches
+	 * when any of its rules does.
+	 */
+	endpointTypeDetection: Record<string, EndpointDetectRule[]>;
 }
 
 /** Structured identity of one classified model. */

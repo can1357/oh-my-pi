@@ -113,7 +113,7 @@ static KIMI_K2: LazyLock<BpeEncoding> = LazyLock::new(|| BpeEncoding {
 // Pattern: glm-5.tokenizer.json pre_tokenizer Split regex, verified equal
 // to data/families.json glm5.pre — and character-identical to tiktoken's
 // cl100k_base pattern, so the runtime splitter aliases the cl100k scanner
-// (`scan::cl100k`) instead of duplicating it; `glm_scan_tests` below proves
+// (`scan::cl100k`) instead of duplicating it; `cl100k_scan_tests` below proves
 // byte-identical piece boundaries against the GLM reference regex.
 // `ignore_merges: true` — whole-piece vocab hits bypass merging; the
 // engine's encode_piece short-circuit implements exactly this (proven by
@@ -132,7 +132,58 @@ static GLM5: LazyLock<BpeEncoding> = LazyLock::new(|| BpeEncoding {
 	ignore_merges: true,
 });
 
-/// Resolve the BPE encoding for a non-Claude family.
+// ── Qwen 2 / MiMo ───────────────────────────────────────────────────────
+// Qwen2.5-7B-Instruct tokenizer.json (tools/pack-hf.ts): Qwen 2, 2.5 and
+// 3.0 and every Xiaomi MiMo release publish the same vocab, merges, NFC
+// normalizer and pre-tokenizer. The Split regex is cl100k_base's with a
+// single-codepoint `\p{N}`, so the runtime splitter is the cl100k scanner at
+// a digit-run limit of one (`cl100k_scan_tests` below). Merges run in
+// vocabulary-id order and build every entry (the pack asserts both).
+
+/// Reference regex, kept as the dev/test differential oracle for the
+/// single-digit cl100k scanner.
+#[cfg(test)]
+pub(crate) const QWEN2_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+static QWEN2: LazyLock<BpeEncoding> = LazyLock::new(|| BpeEncoding {
+	table:         RankTable::parse(include_bytes!("../../data/qwen2.bin.zst")),
+	splitter:      Splitter::Qwen2,
+	nfc:           true,
+	ignore_merges: false,
+});
+
+// ── MiniMax ─────────────────────────────────────────────────────────────
+// MiniMax-M1-80k tokenizer.json (tools/pack-hf.ts): vocab, merges, normalizer
+// and pre-tokenizer are hash-identical from Text-01 through M3.1. The Split
+// regex is character-identical to tiktoken's o200k_base pattern, so the
+// runtime splitter aliases the o200k scanner; fixtures/minimax.json proves
+// the boundaries against HF `tokenizers`. NFC normalizer. Merges run in
+// vocabulary-id order and build every entry, so rank merging follows HF's
+// merge list (the pack asserts both).
+
+static MINIMAX: LazyLock<BpeEncoding> = LazyLock::new(|| BpeEncoding {
+	table:         RankTable::parse(include_bytes!("../../data/minimax.bin.zst")),
+	splitter:      Splitter::O200k,
+	nfc:           true,
+	ignore_merges: false,
+});
+
+// ── Llama 4 / Muse ──────────────────────────────────────────────────────
+// Muse Glimmer 30B tokenizer.json (tools/pack-hf.ts); Llama 4 Scout/Maverick
+// and Muse Spark Open ship the same vocab, merges and pre-tokenizer. o200k
+// split pattern (scanner alias, as MiniMax), no normalizer.
+// `ignore_merges: true`, though the tiktoken-style merges list (every split of
+// every entry) already builds each whole-piece entry, so the flag changes no
+// count.
+
+static LLAMA4: LazyLock<BpeEncoding> = LazyLock::new(|| BpeEncoding {
+	table:         RankTable::parse(include_bytes!("../../data/llama4.bin.zst")),
+	splitter:      Splitter::O200k,
+	nfc:           false,
+	ignore_merges: true,
+});
+
+/// Resolve a byte-BPE family backed by a UTOK1 rank table.
 pub(crate) fn bpe_for(enc: Encoding) -> &'static BpeEncoding {
 	match enc {
 		Encoding::O200kBase => &O200K_BASE,
@@ -141,17 +192,21 @@ pub(crate) fn bpe_for(enc: Encoding) -> &'static BpeEncoding {
 		Encoding::DeepSeekV3 => &DEEPSEEK3,
 		Encoding::KimiK2 => &KIMI_K2,
 		Encoding::Glm5 => &GLM5,
-		_ => unreachable!("count-only families (claude, jev) never reach bpe_for"),
+		Encoding::Qwen2 => &QWEN2,
+		Encoding::MiniMax => &MINIMAX,
+		Encoding::Llama4 => &LLAMA4,
+		_ => unreachable!("only UTOK1 families reach bpe_for"),
 	}
 }
 
 #[cfg(test)]
-mod glm_scan_tests {
-	//! Differential justifying the cl100k-scanner alias: piece boundaries
-	//! from `Splitter::Cl100k` vs the GLM-5 reference regex, over the
-	//! corpus, every glm5 fixture text, and seeded random CJK/Latin mixes.
+mod cl100k_scan_tests {
+	//! Differentials justifying the cl100k-scanner aliases: piece boundaries
+	//! from `Splitter::Cl100k` vs the GLM-5 reference regex and from
+	//! `Splitter::Qwen2` vs the Qwen 2 one, over the corpus, the family's
+	//! fixture texts, and seeded random CJK/Latin mixes.
 
-	use super::GLM5_PATTERN;
+	use super::{GLM5_PATTERN, QWEN2_PATTERN};
 	use crate::utok::pretoken::Splitter;
 
 	/// splitmix64 (same scheme as tests/openai.rs).
@@ -197,14 +252,13 @@ mod glm_scan_tests {
 		out
 	}
 
-	#[test]
-	fn glm_cl100k_alias_matches_reference_regex() {
-		let reference = Splitter::new(&[GLM5_PATTERN]);
-		let scanner = Splitter::Cl100k;
+	/// Piece boundaries of `scanner` and the `pattern` regex agree on the
+	/// corpus, every text of `fixture`, and seeded random strings.
+	fn assert_matches_reference(scanner: &Splitter, pattern: &str, fixture: &str) {
+		let reference = Splitter::new(&[pattern]);
 		let corpus: Vec<String> =
 			serde_json::from_str(include_str!("../../fixtures/corpus.json")).unwrap();
-		let fixture: serde_json::Value =
-			serde_json::from_str(include_str!("../../fixtures/glm5.json")).unwrap();
+		let fixture: serde_json::Value = serde_json::from_str(fixture).unwrap();
 		let fixture_texts: Vec<String> = fixture["cases"]
 			.as_array()
 			.unwrap()
@@ -223,5 +277,23 @@ mod glm_scan_tests {
 				"piece boundaries diverge on {text:?}"
 			);
 		}
+	}
+
+	#[test]
+	fn glm_cl100k_alias_matches_reference_regex() {
+		assert_matches_reference(
+			&Splitter::Cl100k,
+			GLM5_PATTERN,
+			include_str!("../../fixtures/glm5.json"),
+		);
+	}
+
+	#[test]
+	fn qwen2_single_digit_scanner_matches_reference_regex() {
+		assert_matches_reference(
+			&Splitter::Qwen2,
+			QWEN2_PATTERN,
+			include_str!("../../fixtures/qwen2.json"),
+		);
 	}
 }

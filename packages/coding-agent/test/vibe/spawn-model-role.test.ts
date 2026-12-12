@@ -1,66 +1,33 @@
-/**
- * Contract: a vibe worker's spawn options carry the pre-expansion model role
- * and an id built from the worker name the user passed in.
- *
- * `#resolveWorker` expands the bundled worker's role alias (`good` -> `task` ->
- * `@task`, `fast` -> `sonic` -> `@smol`) into concrete patterns, so the role
- * survives only as a separate field forwarded across `ResolvedVibeWorker` ->
- * `VibeRecord` -> `#buildSpawnOptions` -> `runSubprocess`. The executor keys the
- * child's inherited `retry.fallbackChains` entry off it; drop any link in that
- * chain and vibe children silently retry on the `default` role's chain.
- *
- * The id keeps only `[A-Za-z0-9_-]` from that name and falls back to a
- * generated name when nothing survives.
- */
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import * as path from "node:path";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { MemorySessionStorage } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import type { ExecutorOptions } from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import * as nameGenerator from "@oh-my-pi/pi-coding-agent/task/name-generator";
-import type { SingleResult } from "@oh-my-pi/pi-tui/tools/task";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import type { VibeCli } from "@oh-my-pi/pi-tui/tools/vibe";
+import type { VibeCli } from "@oh-my-pi/pi-coding-agent/tools/details/vibe";
 import { VibeSessionRegistry } from "@oh-my-pi/pi-coding-agent/vibe/runtime";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
-function makeParentSession(settings: Settings): ToolSession {
-	return {
-		cwd: "/tmp",
-		settings,
-		asyncJobManager: new AsyncJobManager({ onJobComplete: () => {} }),
-		getSessionId: () => "parent-session",
-		// No session file: spawn skips lifecycle persistence and stays in-memory.
-		getSessionFile: () => null,
-		getArtifactsDir: () => null,
-		taskDepth: 0,
-		enableLsp: false,
-	} as unknown as ToolSession;
-}
+import { finishedVibeRun, vibeParent } from "../helpers/Ucodingagen20";
 
 /** Spawn one worker and capture the ExecutorOptions the vibe path hands the executor. */
 async function spawnAndCaptureOptions(cli: VibeCli, settings: Settings, name?: string): Promise<ExecutorOptions> {
 	const captured = Promise.withResolvers<ExecutorOptions>();
 	vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
 		captured.resolve(options);
-		return {
-			index: 0,
-			id: options.id,
-			agent: options.agent.name,
-			agentSource: "bundled",
-			task: options.task,
-			exitCode: 0,
-			output: "done",
-			stderr: "",
-			truncated: false,
-			durationMs: 1,
-			tokens: 0,
-			requests: 0,
-		} as SingleResult;
+		return finishedVibeRun(options);
 	});
 
 	const registry = VibeSessionRegistry.global();
-	await registry.spawn(makeParentSession(settings), { cli, name, prompt: "work" });
+	await registry.spawn(vibeParent(new AsyncJobManager({ onJobComplete: () => {} }), { settings }), {
+		cli,
+		name,
+		prompt: "work",
+	});
 	return captured.promise;
 }
 
@@ -71,45 +38,24 @@ describe("vibe worker spawn options", () => {
 		AgentRegistry.resetGlobalForTests();
 	});
 
-	it("forwards the `task` role behind the `good` worker's expanded patterns", async () => {
-		const options = await spawnAndCaptureOptions(
-			"good",
-			Settings.isolated({
-				modelRoles: { default: "anthropic/opus", task: "anthropic/sonnet" },
-			}),
-		);
-
-		expect(options.modelOverride).toEqual(["anthropic/sonnet"]);
-		expect(options.modelRole).toBe("task");
-	});
-
-	it("forwards the `smol` role behind the `fast` worker's expanded patterns", async () => {
-		const options = await spawnAndCaptureOptions(
-			"fast",
-			Settings.isolated({
-				modelRoles: { default: "anthropic/opus", smol: "fast/hy3" },
-			}),
-		);
-
-		expect(options.modelOverride).toEqual(["fast/hy3"]);
-		expect(options.modelRole).toBe("smol");
-	});
-
-	it("keeps the role identity when a per-agent model override replaces the alias", async () => {
-		// `task.agentModelOverrides` wins over the agent definition, and an explicit
-		// selector carries no role — the child must then inherit `default`, not
-		// capture the routing of whichever role happens to name the same model.
-		const options = await spawnAndCaptureOptions(
-			"good",
-			Settings.isolated({
-				modelRoles: { default: "anthropic/opus", task: "anthropic/sonnet" },
-				"task.agentModelOverrides": { task: "openai-codex/sol" },
-			}),
-		);
-
-		expect(options.modelOverride).toEqual(["openai-codex/sol"]);
-		expect(options.modelRole).toBeUndefined();
-	});
+	it.each([
+		["good", "task", "anthropic/sonnet", undefined],
+		["fast", "smol", "fast/hy3", undefined],
+		["good", "task", "anthropic/sonnet", "openai-codex/sol"],
+	] as const)(
+		"preserves the %s worker's routing role unless a concrete override replaces it (%s)",
+		async (cli, role, model, override) => {
+			const options = await spawnAndCaptureOptions(
+				cli,
+				Settings.isolated({
+					modelRoles: { default: "anthropic/opus", [role]: model },
+					...(override && { "task.agentModelOverrides": { task: override } }),
+				}),
+			);
+			expect(options.modelOverride).toEqual([override ?? model]);
+			expect(options.modelRole).toBe(override ? undefined : role);
+		},
+	);
 
 	it("restricts the first spawn to the worker agent's account pool, as revival does", async () => {
 		// Without it a worker runs unrestricted until it is parked and revived.
@@ -127,17 +73,70 @@ describe("vibe worker spawn options", () => {
 		expect(options.oauthAccountPools).toEqual({ anthropic: ["email:a@example.com|org:org-a"] });
 	});
 
-	it("keeps only [A-Za-z0-9_-] from a custom worker name", async () => {
-		const options = await spawnAndCaptureOptions("good", Settings.isolated(), "../My Worker!");
+	it("stores, restores, and retains workers using the parent journal's storage", async () => {
+		using dir = TempDir.createSync("omp-vibe-storage-");
+		const storage = new MemorySessionStorage();
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		try {
+			const jobs = new AsyncJobManager({ onJobComplete: () => {} });
+			const parent = vibeParent(jobs, {
+				cwd: dir.path(),
+				getSessionId: () => manager.getSessionId(),
+				getSessionFile: () => manager.getSessionFile() ?? null,
+				sessionManager: manager,
+			});
+			vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+				const childFile = path.resolve(options.artifactsDir!, `${options.id}.jsonl`);
+				await options.sessionStorage?.writeText(
+					childFile,
+					`${JSON.stringify({ type: "session", id: options.id, cwd: dir.path() })}\n` +
+						`${JSON.stringify({ type: "session_init", id: "init", systemPrompt: ["worker"] })}\n`,
+				);
+				AgentRegistry.global().register({
+					id: options.id,
+					displayName: options.id,
+					kind: "sub",
+					parentId: options.parentAgentId,
+					session: null,
+					sessionFile: childFile,
+					sessionStorage: options.sessionStorage,
+					status: "parked",
+				});
+				return finishedVibeRun(options);
+			});
 
-		expect(options.id).toBe("MyWorker");
+			const { id } = await VibeSessionRegistry.global().spawn(parent, {
+				cli: "good",
+				name: "Worker",
+				prompt: "work",
+			});
+			await jobs.waitForAll();
+
+			VibeSessionRegistry.resetGlobalForTests();
+			AgentRegistry.resetGlobalForTests();
+			const restored = VibeSessionRegistry.global();
+			expect(await restored.rehydrate(parent)).toBe(1);
+			expect(AgentRegistry.global().get(id)?.status).toBe("parked");
+
+			// Without a live ref, kill can retain the transcript only by finding its persisted init.
+			AgentRegistry.resetGlobalForTests();
+			await restored.kill(parent, id);
+			expect(AgentRegistry.global().get(id)?.status).toBe("aborted");
+
+			VibeSessionRegistry.resetGlobalForTests();
+			AgentRegistry.resetGlobalForTests();
+			expect(await VibeSessionRegistry.global().rehydrate(parent)).toBe(0);
+			expect(AgentRegistry.global().get(id)?.status).toBe("aborted");
+		} finally {
+			await manager.close();
+		}
 	});
 
-	it("falls back to a generated name when nothing in the custom name survives", async () => {
+	it.each([
+		["../My Worker!", "MyWorker"],
+		["!!!", "GeneratedWorker"],
+	])("sanitizes a custom worker name (%s), falling back when empty", async (name, id) => {
 		vi.spyOn(nameGenerator, "generateTaskName").mockReturnValue("GeneratedWorker");
-
-		const options = await spawnAndCaptureOptions("good", Settings.isolated(), "!!!");
-
-		expect(options.id).toBe("GeneratedWorker");
+		expect((await spawnAndCaptureOptions("good", Settings.isolated(), name)).id).toBe(id);
 	});
 });

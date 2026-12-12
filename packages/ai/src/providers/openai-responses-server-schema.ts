@@ -10,8 +10,6 @@
 
 import { type } from "@oh-my-pi/omptype";
 import type {
-	EasyInputMessage,
-	ResponseCreateParams,
 	ResponseFunctionToolCall,
 	ResponseInputContent,
 	ResponseInputItem,
@@ -283,12 +281,6 @@ export const inputItemSchema = userMessageItemSchema
 	// Tolerated but not bridged (file_search_call, web_search_call, …).
 	.or(unbridgedInputItemSchema);
 
-// Variant types alias the canonical SDK union members so the walker can
-// narrow them cleanly. The convenience "message" shape (no `type` field) maps
-// to EasyInputMessage; the explicit form maps to ResponseInputItem.Message.
-export type OpenAIResponsesUserItem = EasyInputMessage | ResponseInputItem.Message;
-export type OpenAIResponsesSystemItem = EasyInputMessage | ResponseInputItem.Message;
-export type OpenAIResponsesAssistantItem = EasyInputMessage | ResponseOutputMessage;
 export type OpenAIResponsesReasoningItem = ResponseReasoningItem;
 export type OpenAIResponsesFunctionCallItem = ResponseFunctionToolCall;
 export type OpenAIResponsesFunctionCallOutputItem = ResponseInputItem.FunctionCallOutput;
@@ -300,7 +292,6 @@ export type OpenAIResponsesComputerCallItem = typeof computerCallItemSchema.infe
 export type OpenAIResponsesComputerCallOutputItem = typeof computerCallOutputItemSchema.infer;
 export type OpenAIResponsesInputImageBlock = typeof inputImageBlockSchema.infer;
 export type OpenAIResponsesInputFileBlock = typeof inputFileBlockSchema.infer;
-export type OpenAIResponsesOutputRefusalBlock = typeof outputRefusalSchema.infer;
 
 // ─── Tools ──────────────────────────────────────────────────────────────────
 
@@ -363,9 +354,6 @@ export const toolChoiceSchema = type("'auto' | 'none' | 'required'")
 
 export const reasoningConfigSchema = type({
 	"effort?": "string",
-	// `none` maps to hideThinkingSummary; auto/concise/detailed mean "show
-	// summary". pi-ai has no per-level plumbing for the latter — walker logs
-	// once and treats them as default.
 	"summary?": "'auto' | 'concise' | 'detailed' | 'none' | null",
 });
 
@@ -407,14 +395,6 @@ export const openaiResponsesRequestSchema = type({
 	"truncation?": "unknown",
 });
 
-/**
- * Public types are sourced from the OpenAI SDK so the gateway stays in
- * lock-step with the canonical API surface; the schemas above are runtime
- * validators for the subset we actually accept.
- */
-export type OpenAIResponsesRequest = ResponseCreateParams;
-export type OpenAIResponsesInputItem = ResponseInputItem;
 export type OpenAIResponsesTool = ResponsesTool;
-export type OpenAIResponsesToolChoice = NonNullable<ResponseCreateParams["tool_choice"]>;
 export type OpenAIResponsesInputContent = ResponseInputContent;
 export type OpenAIResponsesOutputContent = ResponseOutputMessage["content"][number];

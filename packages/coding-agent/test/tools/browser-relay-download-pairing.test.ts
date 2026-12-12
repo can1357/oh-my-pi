@@ -1,55 +1,37 @@
 import { expect, it } from "bun:test";
-import {
-	DOWNLOAD_LOOKUP_MS,
-	DOWNLOAD_PAIRING_MS,
-	DownloadPairing,
-} from "../../../browser-relay/extension/download-pairing";
+import { DOWNLOAD_PAIRING_MS, DownloadPairing } from "../../../browser-relay/extension/download-pairing";
 
 const URL = "https://example.com/r.csv";
 
-it("pairs each reported download with Chrome's next item of its URL", () => {
+it("names the tab whose page reported each of Chrome's items of a URL, in order", () => {
 	const pairing = new DownloadPairing(() => 0);
-	pairing.report("a", URL);
-	pairing.created(1, URL);
-	pairing.report("b", URL);
-	pairing.created(2, "https://example.com/other.csv");
-	pairing.created(3, URL);
-	expect([pairing.idFor("a"), pairing.idFor("b")]).toEqual([1, 3]);
-	pairing.forget("a");
-	expect(pairing.idFor("a")).toBeUndefined();
+	pairing.report("a", 1, URL);
+	expect(pairing.created(URL)).toBe(1);
+	pairing.report("b", 2, URL);
+	expect(pairing.created("https://example.com/other.csv")).toBeUndefined();
+	expect(pairing.created(URL)).toBe(2);
+	// Every report pairs once.
+	expect(pairing.created(URL)).toBeUndefined();
+	// A burst of reports before any of Chrome's items still pairs in order.
+	for (let i = 0; i < 50; i++) pairing.report(`g${i}`, i, URL);
+	const tabs = Array.from({ length: 50 }, () => pairing.created(URL));
+	expect([tabs[0], tabs[49]]).toEqual([0, 49]);
 });
 
-it("lets a report Chrome never made an item for expire instead of taking a later download's item", () => {
+it("pairs a download a frame's second session reported again only once", () => {
+	const pairing = new DownloadPairing(() => 0);
+	pairing.report("a", 1, URL);
+	pairing.report("a", 1, URL);
+	expect(pairing.created(URL)).toBe(1);
+	expect(pairing.created(URL)).toBeUndefined();
+});
+
+it("lets a report Chrome never made an item for expire instead of naming the tab of a later download", () => {
 	let now = 0;
 	const pairing = new DownloadPairing(() => now);
-	pairing.report("refused", URL);
+	pairing.report("refused", 1, URL);
 	now += DOWNLOAD_PAIRING_MS + 1;
-	pairing.report("retry", URL);
-	pairing.created(7, URL);
-	expect(pairing.idFor("retry")).toBe(7);
-	expect(pairing.idFor("refused")).toBeUndefined();
-});
-
-it("pairs a burst of reports that come before any of Chrome's items, in order", () => {
-	const pairing = new DownloadPairing(() => 0);
-	for (let i = 0; i < 50; i++) pairing.report(`g${i}`, URL);
-	for (let i = 0; i < 50; i++) pairing.created(i, URL);
-	expect([pairing.idFor("g0"), pairing.idFor("g49")]).toEqual([0, 49]);
-});
-
-it("keeps every running download's pair however many run, and drops a pair once nobody will look it up", () => {
-	let now = 0;
-	const pairing = new DownloadPairing(() => now);
-	for (let id = 0; id < 300; id++) {
-		pairing.report(`g${id}`, `${URL}?${id}`);
-		pairing.created(id, `${URL}?${id}`);
-	}
-	expect(pairing.idFor("g0")).toBe(0);
-	pairing.finished(1, "interrupted");
-	expect(pairing.idFor("g1")).toBeUndefined();
-	pairing.finished(2, "complete");
-	now += DOWNLOAD_LOOKUP_MS + 1;
-	expect(pairing.idFor("g2")).toBe(2);
-	pairing.finished(3, "complete");
-	expect([pairing.idFor("g2"), pairing.idFor("g3"), pairing.idFor("g0")]).toEqual([undefined, 3, 0]);
+	pairing.report("retry", 2, URL);
+	expect(pairing.created(URL)).toBe(2);
+	expect(pairing.created(URL)).toBeUndefined();
 });

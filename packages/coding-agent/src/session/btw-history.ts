@@ -1,9 +1,10 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import { type BtwHistoryRecord, type BtwHistoryTurn, getBtwLatestTurn } from "@oh-my-pi/pi-tui/overlays/btw-history";
+import { type BtwHistoryRecord, type BtwHistoryTurn, getBtwLatestTurn } from "./btw-history-model";
 import { acquireFileLock, type FileLockHandle, isEnoent, logger, toError } from "@oh-my-pi/pi-utils";
 import { writeFileAtomically } from "../utils/atomic-file";
+import { BTW_HISTORY_DIR } from "./artifacts-dir-entries";
 
 export {
 	type BtwHistoryRecord,
@@ -13,7 +14,7 @@ export {
 	getBtwRecordInject,
 	getBtwTurns,
 	getBtwTurnKey,
-} from "@oh-my-pi/pi-tui/overlays/btw-history";
+} from "./btw-history-model";
 
 const imageSchema = type({ type: "'image'", data: "string", mimeType: "string" });
 const turnFields = {
@@ -102,7 +103,7 @@ async function readTitle(filePath: string): Promise<string | undefined> {
 }
 
 function historyDirectory(artifactsDir: string, scope: string | undefined): string {
-	const root = path.join(artifactsDir, "btw-history");
+	const root = path.join(artifactsDir, BTW_HISTORY_DIR);
 	if (scope === undefined) return root;
 	// Session ids come from session headers; never let one escape the history root.
 	const segment = /^[\w-]+$/.test(scope) ? scope : new Bun.CryptoHasher("sha256").update(scope).digest("hex");

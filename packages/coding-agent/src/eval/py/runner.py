@@ -9,6 +9,7 @@ Host -> wrapper:
   {"type": "tool", "id": str, "op": "describe", "names": [str]}
   {"type": "tool", "id": str, "op": "call", "name": str, "args": dict}
   {"type": "tool_cancel", "id": str}              # caller gave up: cancel an async tool call
+  {"type": "memory", "id": str, "releaseAbove": int?}  # measure; above releaseAbove and idle, release first
   {"type": "interrupt", "id": str}                # interrupt this cell; a SIGINT follows
   {"type": "exit"}                                # graceful shutdown
 
@@ -21,6 +22,7 @@ Wrapper -> host:
                               "detail"?: str, "url"?: str, "providerFile"?: dict}}
   {"type": "status",      "id": ..., "event": {"op": str, ...}}
   {"type": "reply",       "id": ..., "value": <tool envelope>}
+                              (memory: {"footprint": int|null, "released"?: {"caches": int, "footprint": int|null}})
   {"type": "error",       "id": ..., "ename": str, "evalue": str, "traceback": [str]}
   {"type": "done",        "id": ..., "status": "ok"|"error",
                               "executionCount": int, "cancelled": bool}
@@ -41,6 +43,7 @@ import builtins
 import codecs
 import contextvars
 import functools
+import gc
 import inspect
 import io
 import itertools
@@ -205,7 +208,6 @@ def _flush_stream_proxies(rid: str) -> None:
 class _RunnerState:
     def __init__(self) -> None:
         self.execution_count: int = 0
-        self.namespace_revision: int = 0
         self.cancel_requested: bool = False
         # User globals — kept across requests when running in session mode.
         self.user_ns: dict[str, Any] = {
@@ -240,644 +242,13 @@ _CURRENT_DISPLAYED_MATPLOTLIB_FIGURE_IDS: contextvars.ContextVar[set[int] | None
         default=None,
     )
 )
+# Per run: the small views each print site sent, or -1 once it sent a full-size one.
+_CURRENT_VIEW_SITES: contextvars.ContextVar[dict[str, int] | None] = contextvars.ContextVar(
+    "omp_view_sites", default=None
+)
 
 
 _STATE = _RunnerState()
-
-_SHADOW_SNAPSHOT_MAX_DEPTH = 16
-_SHADOW_SNAPSHOT_MAX_NODES = 2000
-_SHADOW_SNAPSHOT_MAX_STRING_BYTES = 8 * 1024 * 1024
-_SHADOW_UNSUPPORTED = object()
-
-# Class attribute on the prelude `_ToolProxy` identifying the genuine tool
-# bridge. A retained non-JSON-safe user `tool` binding is omitted from the
-# shadow snapshot exactly like the genuine bridge, so snapshot absence alone
-# cannot tell them apart (see `_shadow_tool_available`).
-_TOOL_BRIDGE_MARKER = "__omp_tool_bridge__"
-
-# Runner-owned reference to the genuine prelude tool bridge, captured on first
-# sighting: kernel init executes the prelude before user cells, so the first
-# `tool` binding observed by the planner is the installed bridge. Identity
-# (`is`) plus the marker above defeats both retained shadows and spoofed
-# markers; the residual is a hostile `%run` script that both runs before any
-# plan and reproduces the marker.
-_TRUSTED_TOOL_BRIDGE: dict[str, Any] = {}
-
-
-def _tool_binding_state(user_ns: dict[str, Any]) -> str:
-    """Reserved `tool` binding identity: absent, intact, or shadowed.
-
-    Absent with nothing ever captured is the bare-harness norm (no bridge
-    installed at all). Absent after a capture means user deletion. Present
-    means intact only for the captured genuine bridge carrying the marker.
-    """
-    if "tool" not in user_ns:
-        return "absent" if _TRUSTED_TOOL_BRIDGE.get("bridge") is None else "shadowed"
-    current = user_ns["tool"]
-    trusted = _TRUSTED_TOOL_BRIDGE.get("bridge")
-    if trusted is None:
-        if getattr(current, _TOOL_BRIDGE_MARKER, False) is True:
-            _TRUSTED_TOOL_BRIDGE["bridge"] = current
-            return "intact"
-        return "shadowed"
-    return "intact" if current is trusted else "shadowed"
-
-
-def _shadow_identity_state() -> dict[str, str]:
-    """Reserved-binding identity relevant to speculation, for the snapshot digest.
-
-    Out-of-band namespace changes (async tasks, background threads) that replace
-    `tool` or `str` may leave no JSON-safe trace and bump no revision; without
-    this the digest would still match and stale plans would verify. Predicates
-    mirror the planner gates exactly (`str` membership matches the seed in
-    `_emit_shadow_plan`; `tool` matches `_shadow_tool_available`).
-    """
-    user_ns = _STATE.user_ns
-    return {
-        "str": "shadowed" if "str" in user_ns else "absent",
-        "tool": _tool_binding_state(user_ns),
-    }
-
-def _copy_shadow_value(value: Any, depth: int, state: dict[str, Any]) -> Any:
-    """Copy exact JSON-safe values without invoking user protocols."""
-    if depth > _SHADOW_SNAPSHOT_MAX_DEPTH:
-        return _SHADOW_UNSUPPORTED
-    state["nodes"] += 1
-    if state["nodes"] > _SHADOW_SNAPSHOT_MAX_NODES:
-        return _SHADOW_UNSUPPORTED
-    value_type = type(value)
-    if value is None or value_type is bool or value_type is int:
-        return value
-    if value_type is float:
-        return value if value == value and value not in (float("inf"), float("-inf")) else _SHADOW_UNSUPPORTED
-    if value_type is str:
-        state["bytes"] += len(value.encode("utf-8"))
-        return value if state["bytes"] <= _SHADOW_SNAPSHOT_MAX_STRING_BYTES else _SHADOW_UNSUPPORTED
-    if value_type not in (list, tuple, dict) or id(value) in state["seen"]:
-        return _SHADOW_UNSUPPORTED
-    state["seen"].add(id(value))
-    try:
-        if value_type in (list, tuple):
-            copied = [_copy_shadow_value(item, depth + 1, state) for item in value]
-            return copied if all(item is not _SHADOW_UNSUPPORTED for item in copied) else _SHADOW_UNSUPPORTED
-        copied_dict: dict[str, Any] = {}
-        for key, item in value.items():
-            if type(key) is not str:
-                return _SHADOW_UNSUPPORTED
-            copied = _copy_shadow_value(item, depth + 1, state)
-            if copied is _SHADOW_UNSUPPORTED:
-                return _SHADOW_UNSUPPORTED
-            copied_dict[key] = copied
-        return copied_dict
-    finally:
-        state["seen"].discard(id(value))
-
-
-def _snapshot_user_namespace() -> dict[str, Any]:
-    values: dict[str, Any] = {}
-    snapshot_state: dict[str, Any] = {"nodes": 0, "bytes": 0, "seen": set()}
-    for key, value in _STATE.user_ns.items():
-        if key.startswith("_"):
-            continue
-        copied = _copy_shadow_value(value, 0, snapshot_state)
-        if copied is not _SHADOW_UNSUPPORTED:
-            values[key] = copied
-    return values
-
-
-def _shadow_tool_available(snapshot: dict[str, Any], user_ns: dict[str, Any]) -> bool:
-    """Whether a speculative `tool.read` may reach the genuine bridge.
-
-    A JSON-safe user value is visible in the snapshot; anything else goes
-    through the binding identity, which also covers bare harnesses ("absent"
-    with nothing ever captured stays available as before).
-    """
-    if "tool" in snapshot:
-        return False
-    # A JSON-safe user value is visible above; anything else goes through the
-    # binding identity, which also covers bare harnesses ("absent" with nothing
-    # ever captured stays available as before).
-    return _tool_binding_state(user_ns) in ("intact", "absent")
-
-def _shadow_snapshot_digest(values: dict[str, Any]) -> str:
-    payload = json.dumps(
-        {"identity": _shadow_identity_state(), "values": values},
-        ensure_ascii=False,
-        separators=(",", ":"),
-        sort_keys=True,
-    )
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
-
-
-def _emit_shadow_snapshot(req: dict) -> None:
-    rid = str(req.get("id"))
-    if _STATE.active_executions != 0:
-        _emit({"type": "shadow_snapshot", "id": rid, "eligible": False, "reason": "kernel is busy"})
-        return
-    values = _snapshot_user_namespace()
-    _emit(
-        {
-            "type": "shadow_snapshot",
-            "id": rid,
-            "eligible": True,
-            "revision": _STATE.namespace_revision,
-            "digest": _shadow_snapshot_digest(values),
-            "values": values,
-        }
-    )
-
-
-def _shadow_span(node: ast.AST, line_offsets: list[int]) -> dict[str, int]:
-    start_line = max(1, int(getattr(node, "lineno", 1)))
-    end_line = max(start_line, int(getattr(node, "end_lineno", start_line)))
-    start = line_offsets[start_line - 1] + int(getattr(node, "col_offset", 0))
-    end = line_offsets[end_line - 1] + int(getattr(node, "end_col_offset", 0))
-    return {"start": start, "end": end}
-
-
-def _shadow_dependencies(expression: dict[str, Any], output: set[str] | None = None) -> set[str]:
-    output = output if output is not None else set()
-    kind = expression.get("kind")
-    if kind == "operation_result":
-        output.add(str(expression["operationId"]))
-    elif kind == "property":
-        _shadow_dependencies(expression["target"], output)
-    elif kind in ("array", "concat"):
-        for item in expression["items"]:
-            _shadow_dependencies(item, output)
-    elif kind == "object":
-        for entry in expression["entries"]:
-            _shadow_dependencies(entry["value"], output)
-    elif kind == "transform":
-        _shadow_dependencies(expression["input"], output)
-        if expression.get("argument") is not None:
-            _shadow_dependencies(expression["argument"], output)
-    return output
-
-
-
-
-def _shadow_expression_is_string(expression: dict[str, Any]) -> bool:
-    kind = expression.get("kind")
-    if kind == "literal":
-        return type(expression.get("value")) is str
-    if kind == "concat":
-        return True
-    return kind == "transform" and expression.get("name") in (
-        "Python.str",
-        "JSON.stringify",
-        "Array.join",
-    )
-
-
-def _shadow_expression(
-    node: ast.AST,
-    environment: dict[str, dict[str, Any]],
-    snapshot: dict[str, Any] | None = None,
-) -> dict[str, Any] | None:
-    if isinstance(node, ast.Constant) and (
-        node.value is None or type(node.value) in (bool, int, float, str)
-    ):
-        if type(node.value) is float and (
-            node.value != node.value or node.value in (float("inf"), float("-inf"))
-        ):
-            return None
-        return {"kind": "literal", "value": node.value}
-    if isinstance(node, ast.Name):
-        return environment.get(node.id, {"kind": "snapshot", "name": node.id})
-    if isinstance(node, (ast.List, ast.Tuple)):
-        items = [_shadow_expression(item, environment, snapshot) for item in node.elts]
-        return (
-            {"kind": "array", "items": items}
-            if all(item is not None for item in items)
-            else None
-        )
-    if isinstance(node, ast.Dict):
-        entries: list[dict[str, Any]] = []
-        for key, value in zip(node.keys, node.values):
-            if not isinstance(key, ast.Constant) or type(key.value) is not str:
-                return None
-            projected = _shadow_expression(value, environment, snapshot)
-            if projected is None:
-                return None
-            entries.append({"key": key.value, "value": projected})
-        return {"kind": "object", "entries": entries}
-    if isinstance(node, ast.Subscript):
-        target = _shadow_expression(node.value, environment, snapshot)
-        key = _shadow_expression(node.slice, environment, snapshot)
-        if target is None or key is None or key.get("kind") != "literal":
-            return None
-        if type(key.get("value")) not in (str, int):
-            return None
-        return {"kind": "property", "target": target, "property": key["value"]}
-    if isinstance(node, ast.JoinedStr):
-        items: list[dict[str, Any]] = []
-        for value in node.values:
-            if isinstance(value, ast.Constant) and type(value.value) is str:
-                items.append({"kind": "literal", "value": value.value})
-            elif isinstance(value, ast.FormattedValue):
-                if value.conversion != -1 or value.format_spec is not None:
-                    return None
-                projected = _shadow_expression(value.value, environment, snapshot)
-                if projected is None:
-                    return None
-                items.append({"kind": "transform", "name": "Python.str", "input": projected})
-            else:
-                return None
-        return {"kind": "concat", "items": items}
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        left = _shadow_expression(node.left, environment, snapshot)
-        right = _shadow_expression(node.right, environment, snapshot)
-        return (
-            {"kind": "concat", "items": [left, right]}
-            if left is not None
-            and right is not None
-            and _shadow_expression_is_string(left)
-            and _shadow_expression_is_string(right)
-            else None
-        )
-    if isinstance(node, ast.Call) and not node.keywords:
-        if (
-            isinstance(node.func, ast.Name)
-            and node.func.id == "str"
-            and node.func.id not in environment
-            and (snapshot is None or "str" not in snapshot)
-            and len(node.args) == 1
-        ):
-            projected = _shadow_expression(node.args[0], environment, snapshot)
-            return (
-                {"kind": "transform", "name": "Python.str", "input": projected}
-                if projected is not None
-                else None
-            )
-    return None
-
-
-def _shadow_static_value(
-    expression: dict[str, Any], snapshot: dict[str, Any]
-) -> tuple[bool, Any]:
-    kind = expression.get("kind")
-    if kind == "literal":
-        return True, expression.get("value")
-    if kind == "snapshot":
-        name = str(expression.get("name"))
-        return (True, snapshot[name]) if name in snapshot else (False, None)
-    if kind == "array":
-        values = [_shadow_static_value(item, snapshot) for item in expression["items"]]
-        return (
-            (True, [value for _, value in values])
-            if all(ok for ok, _ in values)
-            else (False, None)
-        )
-    if kind == "object":
-        values = [
-            (entry["key"], _shadow_static_value(entry["value"], snapshot))
-            for entry in expression["entries"]
-        ]
-        return (
-            (True, {key: value for key, (_, value) in values})
-            if all(ok for _, (ok, _) in values)
-            else (False, None)
-        )
-    if kind == "property":
-        ok, target = _shadow_static_value(expression["target"], snapshot)
-        if not ok:
-            return False, None
-        property_name = expression["property"]
-        if type(target) is dict and type(property_name) is str and property_name in target:
-            return True, target[property_name]
-        if type(target) is list and type(property_name) is int and 0 <= property_name < len(target):
-            return True, target[property_name]
-        return False, None
-    if kind == "concat":
-        values = [_shadow_static_value(item, snapshot) for item in expression["items"]]
-        return (
-            (True, "".join(str(value) for _, value in values))
-            if all(ok for ok, _ in values)
-            else (False, None)
-        )
-    return False, None
-
-
-def _shadow_call_kind(node: ast.AST, tool_available: bool = True) -> str | None:
-    if isinstance(node, ast.Await):
-        node = node.value
-    if not isinstance(node, ast.Call):
-        return None
-    if (
-        isinstance(node.func, ast.Attribute)
-        and isinstance(node.func.value, ast.Name)
-        and node.func.value.id == "tool"
-        and node.func.attr == "read"
-        and tool_available
-    ):
-        return "read"
-    return None
-
-
-def _emit_shadow_plan(req: dict) -> None:
-    rid = str(req.get("id"))
-    if _STATE.active_executions != 0:
-        _emit({"type": "shadow_plan", "id": rid, "eligible": False, "reason": "kernel is busy"})
-        return
-    code = req.get("code")
-    if type(code) is not str:
-        _emit({"type": "shadow_plan", "id": rid, "eligible": False, "reason": "code is not a string"})
-        return
-    try:
-        module = ast.parse(code, mode="exec")
-    except SyntaxError:
-        _emit({"type": "shadow_plan", "id": rid, "eligible": False, "reason": "incomplete or invalid Python"})
-        return
-    snapshot = _snapshot_user_namespace()
-    try:
-        # Whole-cell validity gate: `ast.parse` accepts cells that `compile()`
-        # rejects (e.g. use-before-global), while authoritative
-        # `_compile_source()` raises SyntaxError before any bridge call.
-        # Mirror its filename/mode/flags (top-level await stays legal) and
-        # fail closed with zero operations plus an invalidating barrier.
-        compile(module, "<cell>", "exec", flags=_TLA_FLAG)
-    except SyntaxError:
-        _emit(
-            {
-                "type": "shadow_plan",
-                "id": rid,
-                "eligible": True,
-                "revision": _STATE.namespace_revision,
-                "digest": _shadow_snapshot_digest(snapshot),
-                "values": snapshot,
-                "operations": [],
-                "controls": [],
-                "barrier": {
-                    "kind": "barrier",
-                    "reason": "cell does not compile",
-                    "span": {"start": 0, "end": len(code)},
-                },
-            }
-        )
-        return
-    # Mirror the `_compile_source` whole-cell instrumentation skip: when the
-    # cell binds `__omp_with_call_site__` anywhere, authoritative execution
-    # runs zero instrumented calls, so the planner must admit zero operations
-    # (per-call scoping is undecidable across call order; fail closed).
-    if _cell_binds_call_site_helper(module):
-        _emit(
-            {
-                "type": "shadow_plan",
-                "id": rid,
-                "eligible": True,
-                "revision": _STATE.namespace_revision,
-                "digest": _shadow_snapshot_digest(snapshot),
-                "values": snapshot,
-                "operations": [],
-                "controls": [],
-                "barrier": {
-                    "kind": "barrier",
-                    "reason": "Python call-site helper binding changed",
-                    "span": {"start": 0, "end": len(code)},
-                },
-            }
-        )
-        return
-    tool_available = _shadow_tool_available(snapshot, _STATE.user_ns)
-    line_offsets = [0]
-    for line in code.splitlines(keepends=True):
-        line_offsets.append(line_offsets[-1] + len(line))
-    operations: list[dict[str, Any]] = []
-    controls: list[dict[str, Any]] = []
-    environment: dict[str, dict[str, Any]] = {}
-    # A retained `str` binding shadows the builtin even when the JSON-safe snapshot
-    # omits it (function values are never JSON-safe), so snapshot absence alone
-    # cannot prove the builtin is intact. Seed the same snapshot-ref shape Name
-    # resolution falls back to: the `str(...)` call gate below then fails closed,
-    # and any other use resolves unresolvable. (`del str` needs no seed: removing
-    # the binding restores builtin resolution authoritatively too.)
-    if "str" in _STATE.user_ns:
-        environment["str"] = {"kind": "snapshot", "name": "str"}
-    occurrences: dict[str, int] = {}
-    source_order = 0
-    barrier: dict[str, Any] | None = None
-
-    def add_operation(
-        expression_node: ast.AST,
-        dynamic_path: list[str],
-        control_dependencies: list[str],
-    ) -> dict[str, Any] | None:
-        nonlocal source_order
-        # Unawaited `tool.read(...)` never reaches the bridge: the kernel tool
-        # attribute is async, so a bare call only builds a coroutine. Admit an
-        # operation only for the awaited form; anything else fails closed via
-        # the caller's barrier path below.
-        if not isinstance(expression_node, ast.Await):
-            return None
-        call_node = expression_node.value
-        kind = _shadow_call_kind(call_node, tool_available)
-        if not isinstance(call_node, ast.Call) or kind != "read":
-            return None
-        if call_node.keywords or len(call_node.args) != 1:
-            return None
-        argument_ir = _shadow_expression(call_node.args[0], environment, snapshot)
-        if argument_ir is None:
-            return None
-        call_span = _shadow_span(call_node, line_offsets)
-        static_site = f"py:{call_span['start']}"
-        path_key = f"{static_site}:{'/'.join(dynamic_path)}"
-        occurrence = occurrences.get(path_key, 0)
-        occurrences[path_key] = occurrence + 1
-        operation_id = f"{path_key}:{occurrence}"
-        operation = {
-            "kind": "tool",
-            "call": {
-                "id": operation_id,
-                "siteId": static_site,
-                "dynamicPath": list(dynamic_path),
-                "occurrence": occurrence,
-                "name": kind,
-                "args": argument_ir,
-                "dependencies": sorted(_shadow_dependencies(argument_ir)),
-                "controlDependencies": list(control_dependencies),
-                "sourceOrder": source_order,
-                "span": call_span,
-            },
-        }
-        source_order += 1
-        operations.append(operation)
-        return operation
-
-    def project_statements(
-        statements: list[ast.stmt],
-        dynamic_path: list[str],
-        control_dependencies: list[str],
-    ) -> bool:
-        nonlocal barrier
-        for statement in statements:
-            if isinstance(statement, (ast.Assign, ast.AnnAssign)):
-                target = (
-                    statement.targets[0]
-                    if isinstance(statement, ast.Assign) and len(statement.targets) == 1
-                    else getattr(statement, "target", None)
-                )
-                value_node = statement.value
-                if not isinstance(target, ast.Name) or value_node is None:
-                    barrier = {
-                        "kind": "barrier",
-                        "reason": "unsupported Python assignment",
-                        "span": _shadow_span(statement, line_offsets),
-                    }
-                    return False
-                if target.id == "tool":
-                    barrier = {
-                        "kind": "barrier",
-                        "reason": "Python tool binding changed",
-                        "span": _shadow_span(statement, line_offsets),
-                    }
-                    return False
-                operation = add_operation(value_node, dynamic_path, control_dependencies)
-                if operation is not None:
-                    environment[target.id] = {"kind": "operation_result", "operationId": operation["call"]["id"]}
-                    continue
-                projected = _shadow_expression(value_node, environment, snapshot)
-                if projected is None:
-                    barrier = {
-                        "kind": "barrier",
-                        "reason": "unsupported Python assignment value",
-                        "span": _shadow_span(value_node, line_offsets),
-                    }
-                    return False
-                if not _shadow_static_value(projected, snapshot)[0]:
-                    barrier = {
-                        "kind": "barrier",
-                        "reason": "unsupported Python assignment value",
-                        "span": _shadow_span(value_node, line_offsets),
-                    }
-                    return False
-                environment[target.id] = projected
-                continue
-            if isinstance(statement, ast.Expr):
-                if add_operation(statement.value, dynamic_path, control_dependencies) is not None:
-                    continue
-                projected = _shadow_expression(statement.value, environment, snapshot)
-                if projected is not None and _shadow_static_value(projected, snapshot)[0]:
-                    continue
-                barrier = {
-                    "kind": "barrier",
-                    "reason": "unsupported Python statement",
-                    "span": _shadow_span(statement, line_offsets),
-                }
-                return False
-            if isinstance(statement, ast.If):
-                test = _shadow_expression(statement.test, environment, snapshot)
-                if test is None:
-                    barrier = {
-                        "kind": "barrier",
-                        "reason": "unsupported Python condition",
-                        "span": _shadow_span(statement.test, line_offsets),
-                    }
-                    return False
-                ok, selected = _shadow_static_value(test, snapshot)
-                conditional_id = f"py:{_shadow_span(statement, line_offsets)['start']}:if"
-                if ok:
-                    branch = statement.body if selected else statement.orelse
-                    if not project_statements(
-                        branch,
-                        [*dynamic_path, "if:true" if selected else "if:false"],
-                        control_dependencies,
-                    ):
-                        return False
-                    continue
-                controls.append(
-                    {
-                        "kind": "conditional",
-                        "id": conditional_id,
-                        "test": test,
-                        "consequentPath": "if:true",
-                        "alternatePath": "if:false",
-                        "span": _shadow_span(statement, line_offsets),
-                    }
-                )
-                if not project_statements(
-                    statement.body,
-                    [*dynamic_path, "if:true"],
-                    [*control_dependencies, conditional_id],
-                ):
-                    return False
-                if not project_statements(
-                    statement.orelse,
-                    [*dynamic_path, "if:false"],
-                    [*control_dependencies, conditional_id],
-                ):
-                    return False
-                continue
-            if isinstance(statement, ast.For) and isinstance(statement.target, ast.Name):
-                if statement.target.id == "tool":
-                    barrier = {
-                        "kind": "barrier",
-                        "reason": "Python tool binding changed",
-                        "span": _shadow_span(statement.target, line_offsets),
-                    }
-                    return False
-                iterable = _shadow_expression(statement.iter, environment, snapshot)
-                ok, values = _shadow_static_value(iterable, snapshot) if iterable is not None else (False, None)
-                if not ok or type(values) is not list or len(values) > 32:
-                    barrier = {
-                        "kind": "barrier",
-                        "reason": "unbounded or dynamic Python loop",
-                        "span": _shadow_span(statement, line_offsets),
-                    }
-                    return False
-                controls.append(
-                    {
-                        "kind": "loop",
-                        "id": f"py:{_shadow_span(statement, line_offsets)['start']}:loop",
-                        "iterable": iterable,
-                        "iterations": len(values),
-                        "span": _shadow_span(statement, line_offsets),
-                    }
-                )
-                previous = environment.get(statement.target.id)
-                for index, value in enumerate(values):
-                    environment[statement.target.id] = {"kind": "literal", "value": value}
-                    if not project_statements(
-                        statement.body,
-                        [*dynamic_path, f"loop:{index}"],
-                        control_dependencies,
-                    ):
-                        return False
-                if values:
-                    environment[statement.target.id] = {"kind": "literal", "value": values[-1]}
-                elif previous is None:
-                    environment.pop(statement.target.id, None)
-                else:
-                    environment[statement.target.id] = previous
-                if statement.orelse and not project_statements(
-                    statement.orelse,
-                    [*dynamic_path, "loop:else"],
-                    control_dependencies,
-                ):
-                    return False
-                continue
-            barrier = {
-                "kind": "barrier",
-                "reason": "unsupported Python statement",
-                "span": _shadow_span(statement, line_offsets),
-            }
-            return False
-        return True
-
-    project_statements(module.body, [], [])
-    _emit(
-        {
-            "type": "shadow_plan",
-            "id": rid,
-            "eligible": True,
-            "revision": _STATE.namespace_revision,
-            "digest": _shadow_snapshot_digest(snapshot),
-            "values": snapshot,
-            "operations": operations,
-            "controls": controls,
-            "barrier": barrier,
-        }
-    )
 
 def _drain_captured_stdout() -> None:
     """Forward bytes written to the captured fd 1 as stdout frames.
@@ -1015,6 +386,28 @@ def _magic_line_indices(lines: list[str]) -> set[int]:
     return indices
 
 
+# Blank lines plus `//`, `/* */`, and `#` comments, matched from the start of a cell.
+_COMMENT_PREAMBLE_RE = re.compile(r"(?:\s+|//[^\n]*|/\*.*?\*/|#[^\n]*)*", re.DOTALL)
+
+
+def _strip_c_comment_preamble(source: str) -> str:
+    """Blank the C-style comment preamble some models put atop Python cells.
+
+    Only text before the first statement is touched, and only when it contains a
+    ``//`` or ``/* */`` comment (neither can open valid Python). Stripped spans
+    become newlines so traceback line numbers still match the submitted source.
+    """
+    end = _COMMENT_PREAMBLE_RE.match(source).end()
+    # Keep the first statement's own indentation; Python reports it as before.
+    line_start = source.rfind("\n", 0, end) + 1
+    if not source[line_start:end].strip():
+        end = line_start
+    preamble = source[:end]
+    if "//" not in preamble and "/*" not in preamble:
+        return source
+    return "\n" * preamble.count("\n") + source[end:]
+
+
 def transform_cell(source: str) -> str:
     """Translate IPython-style magics + shell escapes into plain Python.
 
@@ -1032,8 +425,12 @@ def transform_cell(source: str) -> str:
     Python tokenization identifies command lines outside strings and comments.
     Real command payloads are skipped before resuming lexical scanning so shell
     quoting cannot change how subsequent Python source is interpreted.
+
+    A leading ``//`` / ``/* */`` comment preamble is blanked first; see
+    :func:`_strip_c_comment_preamble`.
     """
 
+    source = _strip_c_comment_preamble(source)
     if "%" not in source and "!" not in source:
         return source
 
@@ -1163,8 +560,8 @@ _SHELL_OUTPUT_MAX_LINES = 3000
 _SHELL_RESULT_CAPTURE_BYTES = _SHELL_OUTPUT_MAX_BYTES
 _PIP_LINE_SCAN_CHARS = 64 * 1024
 _SHELL_TRUNCATION_NOTICE = (
-    f"[output truncated: shell helper exceeded {_SHELL_OUTPUT_MAX_BYTES} bytes "
-    f"or {_SHELL_OUTPUT_MAX_LINES} lines; remaining output discarded]\n"
+    f"[shell output truncated: over {_SHELL_OUTPUT_MAX_BYTES} bytes "
+    f"or {_SHELL_OUTPUT_MAX_LINES} lines]\n"
 )
 
 
@@ -1838,15 +1235,25 @@ def __omp_shell(cmd: str) -> _ShellResult:
 #
 # `print` and the trailing-expression echo write plain text to stdout, which is
 # all the model sees. Images additionally go out as `image` frames (model and
-# user); data frames, Markdown objects, large structures and strings holding a
-# JSON object or array go out as `view` frames carrying the exact text they
-# printed, which the host shows in place of that text.
+# user); data frames, Markdown objects, structures and strings holding a JSON
+# object or array go out as `view` frames carrying the exact text they printed,
+# which the host shows in place of that text.
+#
+# A view replaces a span of a line, so a print keeps only a view that ends its
+# line alone (a label may lead it); one beside another view or before more text
+# would tear the line apart. Each view names the print statement (`site`) that
+# printed it. A short one-line structure is `small`: the host shows it only
+# beside a full-size view of the same site, so a loop's values render alike.
 
 
 _REAL_PRINT = builtins.print
 _PLAIN_TEXT_TYPES = frozenset({str, int, float, complex, bool, bytes, type(None)})
-# Structured values and JSON text get a JSON view only when their text is long or multi-line.
+# Structured values and JSON text printed on one line this short are small views.
 _JSON_VIEW_MIN_CHARS = 80
+# Small views a print site sends before it sends a full-size one; past that its values stay text.
+_SMALL_VIEWS_PER_SITE = 64
+# Blank to the end of the line: what may follow a view a print keeps.
+_LINE_END_RE = re.compile(r"[ \t]*\r?\n")
 # The host drops views whose JSON exceeds 32 KiB; don't build hopeless ones.
 _JSON_VIEW_MAX_CHARS = 32 * 1024
 _MAX_SAFE_JSON_INTEGER = (1 << 53) - 1
@@ -1865,13 +1272,18 @@ def _flush_stdout_proxy(rid: str) -> None:
         stream.flush_rid(rid)
 
 
-def _emit_view(text: str, view: dict) -> None:
+def _emit_view(text: str, view: dict, site: str | None, small: bool) -> None:
     """Emit a view of ``text``, which the cell already printed to stdout."""
     rid = _CURRENT_RID.get()
     if rid is None:
         return
     _flush_stdout_proxy(rid)
-    _emit({"type": "view", "id": rid, "text": text, "view": view})
+    frame = {"type": "view", "id": rid, "text": text, "view": view}
+    if site is not None:
+        frame["site"] = site
+    if small:
+        frame["small"] = True
+    _emit(frame)
 
 
 def _emit_image(image: dict) -> None:
@@ -2013,20 +1425,16 @@ def _json_view(value: Any, text: str) -> dict | None:
     value_type = type(value)
     if value_type.__repr__ is not base.__repr__ or value_type.__str__ is not base.__str__:
         return None
-    if not _json_view_sized(text):
+    if len(text) > _JSON_VIEW_MAX_CHARS:
         return None
     return {"kind": "json", "value": _json_safe(value)}
 
 
 def _json_text_view(value: str, text: str) -> dict | None:
     """JSON view of a string holding a JSON object or array; ``text`` is what it printed as."""
-    if not _json_view_sized(text) or not _JSON_TEXT_START_RE.match(value):
+    if len(text) > _JSON_VIEW_MAX_CHARS or not _JSON_TEXT_START_RE.match(value):
         return None
     return {"kind": "json", "value": _json_safe(json.loads(value))}
-
-
-def _json_view_sized(text: str) -> bool:
-    return (len(text) > _JSON_VIEW_MIN_CHARS or "\n" in text) and len(text) <= _JSON_VIEW_MAX_CHARS
 
 
 def _module_instance(value: Any, module: Any, name: str) -> bool:
@@ -2320,12 +1728,44 @@ def _rich_value(value: Any, to_text: Callable[[Any], str]) -> tuple[str, list[tu
     return text, [] if view is None else [("view", view)]
 
 
-def _emit_rich(text: str, parts: list[tuple[str, dict]]) -> None:
+def _emit_rich(text: str, parts: list[tuple[str, dict]], site: str | None = None) -> None:
+    """Emit ``text``'s images and views; small views only from a ``site`` within its allowance."""
+    sites = _CURRENT_VIEW_SITES.get()
     for kind, payload in parts:
         if kind == "image":
             _emit_image(payload)
+            continue
+        small = payload["kind"] == "json" and len(text) <= _JSON_VIEW_MIN_CHARS and "\n" not in text
+        if site is not None and sites is not None:
+            if not small:
+                sites[site] = -1
+            else:
+                sent = sites.get(site, 0)
+                if sent >= _SMALL_VIEWS_PER_SITE:
+                    continue
+                if sent >= 0:
+                    sites[site] = sent + 1
+        elif small:
+            continue
+        _emit_view(text, payload, site, small)
+
+
+def _whole_line_views(rendered: list[tuple[str, list[tuple[str, dict]]]], sep: str, end: str) -> list[bool]:
+    """Whether each printed argument keeps its view: only one ending its line alone, a label before it."""
+    line = sep.join(text for text, _ in rendered) + end
+    keep: list[bool] = []
+    start = 0
+    last_view_stop = -1
+    for text, parts in rendered:
+        stop = start + len(text)
+        if any(kind == "view" for kind, _ in parts):
+            line_start = line.rfind("\n", 0, start) + 1
+            keep.append(last_view_stop < line_start and _LINE_END_RE.match(line, stop) is not None)
+            last_view_stop = stop
         else:
-            _emit_view(text, payload)
+            keep.append(False)
+        start = stop + len(sep)
+    return keep
 
 
 def _is_cell_stdout(stream: Any) -> bool:
@@ -2349,8 +1789,11 @@ def _rich_print(
         return
     rendered = [_rich_value(arg, str) for arg in args]
     _REAL_PRINT(*(text for text, _ in rendered), sep=sep, end=end, file=file, flush=flush)
-    for text, parts in rendered:
-        _emit_rich(text, parts)
+    keep = _whole_line_views(rendered, " " if sep is None else sep, "\n" if end is None else end)
+    caller = sys._getframe(1)
+    site = f"{caller.f_code.co_filename}:{caller.f_lineno}"
+    for (text, parts), whole in zip(rendered, keep):
+        _emit_rich(text, parts if whole else [part for part in parts if part[0] == "image"], site)
 
 
 builtins.print = _rich_print
@@ -2402,8 +1845,22 @@ os.environ.setdefault("MPLBACKEND", "Agg")
 # ---------------------------------------------------------------------------
 
 
+# Genuine prelude helpers that are synchronous in Python but awaited in JS,
+# keyed by name. Models carry `await sh(...)` across languages; awaiting the
+# plain return value raises TypeError after the cell's earlier statements ran,
+# so `_compile_source` drops that `await` while the name binds the helper.
+_SYNC_HELPERS: dict[str, Callable[..., Any]] = {}
+
+
+def _register_sync_helpers(*helpers: Callable[..., Any]) -> None:
+    """Prelude hook: record the helpers `_compile_source` may un-await."""
+    for helper in helpers:
+        _SYNC_HELPERS[helper.__name__] = helper
+
+
 def _install_builtins(ns: dict) -> None:
     ns["__omp_emit_status"] = _emit_status
+    ns["__omp_register_sync_helpers"] = _register_sync_helpers
     ns["__omp_emit_image"] = _emit_image_dict
     ns["__omp_magic"] = __omp_magic
     ns["__omp_magic_async"] = __omp_magic_async
@@ -2465,95 +1922,54 @@ async def _run_compiled_async(code, ns: dict, *, want_value: bool) -> Any:
 
 
 
-_CALL_SITE_HELPER_NAME = "__omp_with_call_site__"
-
-# Runner-owned reference to the genuine instrumentation helper. The helper is
-# defined by the eval prelude inside the user namespace, so the first callable
-# observed there is trusted: kernel init always executes the prelude before
-# user cells. Any later replacement is pollution from a retained cell.
-_TRUSTED_CALL_SITE_HELPERS: dict[str, Any] = {}
-
-
-def _restore_call_site_helper(ns: dict) -> None:
-    """Reinstall the genuine helper after retained-cell pollution.
-
-    A previous cell can assign or delete `__omp_with_call_site__`; without
-    this, the next rewritten `tool.read(...)` would resolve to
-    user-controlled state and change ordinary eval behavior even with
-    speculation disabled.
-    """
-    current = ns.get(_CALL_SITE_HELPER_NAME)
-    trusted = _TRUSTED_CALL_SITE_HELPERS.get(_CALL_SITE_HELPER_NAME)
-    if trusted is None:
-        if callable(current):
-            _TRUSTED_CALL_SITE_HELPERS[_CALL_SITE_HELPER_NAME] = current
-        return
-    if current is not trusted:
-        ns[_CALL_SITE_HELPER_NAME] = trusted
-
-
-def _cell_binds_call_site_helper(module: ast.Module) -> bool:
-    """Whether the cell binds the reserved helper name in any scope."""
+def _cell_bound_names(module: ast.Module) -> set[str]:
+    """Names the cell may bind in any scope; `*` when it star-imports."""
+    names: set[str] = set()
     for node in ast.walk(module):
         if isinstance(node, ast.Name):
-            if node.id == _CALL_SITE_HELPER_NAME and isinstance(node.ctx, (ast.Store, ast.Del)):
-                return True
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            if node.name == _CALL_SITE_HELPER_NAME:
-                return True
-        elif isinstance(node, ast.arg):
-            if node.arg == _CALL_SITE_HELPER_NAME:
-                return True
+            if isinstance(node.ctx, (ast.Store, ast.Del)):
+                names.add(node.id)
         elif isinstance(node, ast.alias):
-            if node.asname == _CALL_SITE_HELPER_NAME:
-                return True
-        elif isinstance(node, ast.ExceptHandler):
-            if node.name == _CALL_SITE_HELPER_NAME:
-                return True
-    return False
+            names.add(node.asname or node.name.partition(".")[0])
+        elif isinstance(node, ast.arg):
+            names.add(node.arg)
+        else:
+            # defs, classes, `except ... as`, match captures and `**rest`
+            for attr in ("name", "rest"):
+                value = getattr(node, attr, None)
+                if isinstance(value, str):
+                    names.add(value)
+    return names
 
-class _ShadowCallSiteTransformer(ast.NodeTransformer):
-    def __init__(self, line_offsets: list[int]) -> None:
-        self._line_offsets = line_offsets
+class _SyncHelperAwaitStripper(ast.NodeTransformer):
+    """Rewrite `await helper(...)` to `helper(...)` for the given helper names."""
 
-    def visit_Call(self, node: ast.Call) -> ast.AST:
-        transformed = self.generic_visit(node)
-        if (
-            not isinstance(transformed, ast.Call)
-            or _shadow_call_kind(transformed) != "read"
-            or transformed.keywords
-            or len(transformed.args) != 1
-        ):
-            return transformed
-        if any(
-            isinstance(child, (ast.Await, ast.Yield, ast.YieldFrom, ast.NamedExpr))
-            for child in ast.walk(transformed)
-        ):
-            return transformed
-        # Passing the callable and evaluated argument keeps `locals()` in the
-        # user cell's frame; a thunk would introduce a lambda frame.
-        site_id = f"py:{_shadow_span(node, self._line_offsets)['start']}"
-        wrapped = ast.Call(
-            func=ast.Name(id=_CALL_SITE_HELPER_NAME, ctx=ast.Load()),
-            args=[
-                ast.Constant(value=site_id),
-                transformed.func,
-                transformed.args[0],
-            ],
-            keywords=[],
-        )
-        return ast.copy_location(wrapped, node)
+    def __init__(self, names: frozenset[str]) -> None:
+        self._names = names
+
+    def visit_Await(self, node: ast.Await) -> ast.AST:
+        self.generic_visit(node)
+        call = node.value
+        if isinstance(call, ast.Call) and isinstance(call.func, ast.Name) and call.func.id in self._names:
+            return call
+        return node
 
 
 def _compile_source(
-    source: str, filename: str = "<cell>"
+    source: str, ns: dict, filename: str = "<cell>"
 ) -> tuple[Any, Any | None, bool]:
     module = ast.parse(source, filename, "exec")
-    line_offsets = [0]
-    for line in source.splitlines(keepends=True):
-        line_offsets.append(line_offsets[-1] + len(line))
-    if _CALL_SITE_HELPER_NAME not in source or not _cell_binds_call_site_helper(module):
-        module = _ShadowCallSiteTransformer(line_offsets).visit(module)
+    bound = _cell_bound_names(module)
+    # A name the cell may rebind keeps its `await`: the binding at run time
+    # could be async.
+    if "*" not in bound:
+        sync = frozenset(
+            name
+            for name, helper in _SYNC_HELPERS.items()
+            if name not in bound and ns.get(name) is helper
+        )
+        if sync:
+            module = _SyncHelperAwaitStripper(sync).visit(module)
     ast.fix_missing_locations(module)
     if not module.body:
         return None, None, False
@@ -2591,8 +2007,7 @@ def _prepare_file_source(
 
 def _exec_source(source: str, ns: dict) -> None:
     """Synchronous source execution for legacy magic helpers."""
-    _restore_call_site_helper(ns)
-    body_code, expr_code, has_expr = _compile_source(source)
+    body_code, expr_code, has_expr = _compile_source(source, ns)
     if body_code is None:
         return
     _run_compiled_sync(body_code, ns, want_value=False)
@@ -2613,8 +2028,7 @@ async def _exec_source_async(
     its value like ``print(repr(value))`` (with the same images and views).
     Top-level ``await`` / ``async for`` / ``async with`` is permitted; awaited
     regions yield to other requests in the runner's persistent event loop."""
-    _restore_call_site_helper(ns)
-    body_code, expr_code, has_expr = _compile_source(source, filename)
+    body_code, expr_code, has_expr = _compile_source(source, ns, filename)
     _prepare_file_source(source, ns, filename, linecache_source)
     if body_code is None:
         return
@@ -2623,6 +2037,273 @@ async def _exec_source_async(
         value = await _run_compiled_async(expr_code, ns, want_value=True)
         if value is not None:
             _echo_value(value)
+
+
+# ---------------------------------------------------------------------------
+# asyncio.run from cells
+# ---------------------------------------------------------------------------
+
+
+_STDLIB_ASYNCIO_RUN = asyncio.run
+# Its keyword arguments: ``debug``, and from Python 3.12 ``loop_factory``.
+_ASYNCIO_RUN_KEYWORDS = frozenset(inspect.signature(_STDLIB_ASYNCIO_RUN).parameters) - {"main"}
+# From Python 3.14 the stdlib takes any awaitable, before only coroutines.
+_ASYNCIO_RUN_TAKES_AWAITABLES = sys.version_info >= (3, 14)
+# A blocking wait wakes for SIGINT on POSIX but not on Windows, where the
+# interrupt handler runs only once the main thread executes bytecode again.
+_ASYNCIO_RUN_POLL_SECONDS = 0.1 if os.name == "nt" else None
+# How long an interrupted call may go on running its coroutine before
+# KeyboardInterrupt is raised in its worker, and again after each further such
+# wait. The host ends the kernel when a cell has not settled 5 s after its
+# interrupt.
+_ASYNCIO_RUN_STOP_SECONDS = 1.0
+
+if sys.version_info >= (3, 11):
+    _AsyncioRunner = asyncio.Runner
+else:
+
+    class _AsyncioRunner:
+        """``asyncio.Runner`` for Python 3.9 and 3.10: their ``asyncio.run`` in two halves."""
+
+        def __init__(self, *, debug: bool | None = None) -> None:
+            self._debug = debug
+            self._loop: asyncio.AbstractEventLoop | None = None
+
+        def run(self, main: Any) -> Any:
+            self._loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(self._loop)
+            if self._debug is not None:
+                self._loop.set_debug(self._debug)
+            return self._loop.run_until_complete(main)
+
+        def close(self) -> None:
+            loop = self._loop
+            if loop is None:
+                return
+            try:
+                asyncio.runners._cancel_all_tasks(loop)  # the helper their asyncio.run calls
+                loop.run_until_complete(loop.shutdown_asyncgens())
+                loop.run_until_complete(loop.shutdown_default_executor())
+            finally:
+                asyncio.set_event_loop(None)
+                loop.close()
+
+
+def _set_async_exc(thread: int, exc: type[BaseException] | None) -> None:
+    """Raise ``exc`` in ``thread`` when it next runs bytecode; ``None`` drops one not raised yet."""
+    try:
+        import ctypes
+
+        set_async_exc = ctypes.pythonapi.PyThreadState_SetAsyncExc
+    except (ImportError, AttributeError):
+        return  # not CPython: the host ends the kernel if the call never stops
+    set_async_exc(ctypes.c_ulong(thread), None if exc is None else ctypes.py_object(exc))
+
+
+def _call_soon_in(loop: asyncio.AbstractEventLoop, callback: Callable[[], Any]) -> None:
+    try:
+        loop.call_soon_threadsafe(callback)
+    except RuntimeError:
+        pass  # the worker loop already closed
+
+
+class _OffloadedAsyncioRun:
+    """One ``asyncio.run`` call a cell made, run by a worker thread.
+
+    The cell waits on ``done``, not on the thread: an interrupted
+    ``Thread.join`` can mark a live thread stopped (CPython before 3.13).
+    """
+
+    __slots__ = (
+        "main",
+        "kwargs",
+        "tracked",
+        "lock",
+        "done",
+        "started",
+        "cancelled",
+        "thread",
+        "raised",
+        "task",
+        "result",
+        "error",
+    )
+
+    def __init__(self, main: Any, kwargs: dict) -> None:
+        self.main = main
+        self.kwargs = kwargs
+        # ``call`` runs what the stdlib accepts itself, so an interrupt can
+        # stop it; anything else meets the stdlib's own validation.
+        self.tracked = kwargs.keys() <= _ASYNCIO_RUN_KEYWORDS and (
+            asyncio.iscoroutine(main) or (_ASYNCIO_RUN_TAKES_AWAITABLES and inspect.isawaitable(main))
+        )
+        self.lock = threading.Lock()
+        self.done = threading.Event()
+        self.started = False  # the worker took the call: an interrupted cell waits for ``done``
+        self.cancelled = False  # the cell was interrupted
+        self.thread: int | None = None  # the worker, while ``track`` awaits ``main``
+        self.raised = False  # ``interrupt`` raised KeyboardInterrupt in the worker
+        self.task: asyncio.Task | None = None  # the worker loop's main task
+        self.result: Any = None
+        self.error: BaseException | None = None
+
+    def run(self, context: contextvars.Context) -> None:
+        """Worker thread body: the call, in the cell's context."""
+        try:
+            with self.lock:
+                if self.cancelled:
+                    return  # interrupted before the worker started: ``stop`` closed ``main``
+                self.started = True
+            self.result = context.run(self.call)
+        except BaseException as exc:  # noqa: BLE001 - re-raised in the waiting cell
+            self.error = exc
+        finally:
+            # ``call`` leaves no KeyboardInterrupt from ``interrupt`` pending.
+            self.done.set()
+
+    def call(self) -> Any:
+        """The stdlib ``asyncio.run`` in its two halves; ``interrupt`` reaches the first only.
+
+        The second cleans up after the coroutine: it cancels leftover tasks,
+        closes async generators and waits for the default executor's jobs. No
+        interrupt cuts it short, so an interrupted call returns only once no
+        job it started runs.
+        """
+        if not self.tracked:
+            return _STDLIB_ASYNCIO_RUN(self.main, **self.kwargs)  # which rejects it, running nothing
+        runner = _AsyncioRunner(**self.kwargs)
+        try:
+            return runner.run(self.track())
+        finally:
+            self.end_interrupts()
+            runner.close()
+
+    async def track(self) -> Any:
+        """Await ``main`` as the worker loop's main task; ``interrupt`` reaches the worker only meanwhile."""
+        with self.lock:
+            if self.cancelled:
+                self.close_main()
+                raise asyncio.CancelledError
+            self.task = asyncio.current_task()
+            self.thread = threading.get_ident()
+        try:
+            return await self.main
+        finally:
+            # Before the task completes: a KeyboardInterrupt landing in the loop after that would
+            # leave the task's loop.stop() callback queued, and the cleanup would run it.
+            self.end_interrupts()
+
+    def end_interrupts(self) -> None:
+        """Keep ``interrupt`` from the worker, dropping a KeyboardInterrupt it raised that has not landed.
+
+        One that lands while this runs is dropped too: the call already ends, and the waiting cell
+        raises its own KeyboardInterrupt.
+        """
+        while True:
+            try:
+                with self.lock:
+                    self.thread = None
+                    if self.raised:
+                        _set_async_exc(threading.get_ident(), None)
+                return
+            except KeyboardInterrupt:
+                pass
+
+    def close_main(self) -> None:
+        """Close ``main`` once it can no longer run, sparing a never-awaited warning."""
+        if asyncio.iscoroutine(self.main):
+            self.main.close()
+
+    def stop(self) -> None:
+        """Stop the call for an interrupt of the cell; returns once none of it runs.
+
+        Cancels the coroutine, then, while the worker still runs it, raises
+        ``KeyboardInterrupt`` in the worker every ``_ASYNCIO_RUN_STOP_SECONDS``
+        and at once on each further interrupt, as repeated Ctrl+C would in a
+        script: a cancellation never reaches code that does not yield to the
+        loop. The cleanup after the coroutine is never interrupted, so this
+        also waits for the jobs it started on the default executor; the host
+        bounds that wait by ending the kernel 5 s after the interrupt.
+        """
+        # Every step repeats safely, so a further interrupt landing anywhere restarts it without grace.
+        deadline: float | None = None
+        while True:
+            try:
+                with self.lock:
+                    self.cancelled = True
+                    started = self.started
+                    task = self.task
+                if not started:
+                    # The worker, if it ever runs, sees ``cancelled`` and returns without running ``main``.
+                    self.close_main()
+                    return
+                if deadline is None:
+                    if task is not None:  # else ``track`` sees ``cancelled`` before awaiting
+                        _call_soon_in(task.get_loop(), task.cancel)
+                    deadline = time.monotonic() + _ASYNCIO_RUN_STOP_SECONDS
+                while not self.done.wait(deadline - time.monotonic()):
+                    self.interrupt()
+                    deadline = time.monotonic() + _ASYNCIO_RUN_STOP_SECONDS
+                return
+            except BaseException:  # noqa: BLE001 - interrupted again: no more grace
+                deadline = 0.0
+
+    def interrupt(self) -> None:
+        """Raise ``KeyboardInterrupt`` in the worker while it runs the coroutine, never in the cleanup."""
+        with self.lock:
+            if self.thread is None:
+                return
+            # Raised under the lock, so ``end_interrupts`` can drop it if it has not landed.
+            _set_async_exc(self.thread, KeyboardInterrupt)
+            self.raised = True
+            task = self.task
+        if task is not None:
+            # It lands only once the worker runs bytecode: wake the loop from a long select().
+            _call_soon_in(task.get_loop(), lambda: None)
+
+
+@functools.wraps(_STDLIB_ASYNCIO_RUN)
+def _asyncio_run(main: Any, **kwargs: Any) -> Any:
+    """``asyncio.run`` that also works in a cell.
+
+    Cells run on the kernel's event loop, where the stdlib ``asyncio.run``
+    refuses to start. Called there, this does what the stdlib ``asyncio.run``
+    does (a fresh loop; leftover tasks, async generators and the default
+    executor shut down after) on a worker thread in a copy of the caller's
+    context, blocks until it returns, and hands back its result or exception.
+    An interrupt of the cell propagates once the call has stopped, jobs on its
+    default executor included (see ``_OffloadedAsyncioRun.stop``).
+    Anywhere else (no running loop, or another loop, as in a nested call) it
+    is the stdlib function, errors included.
+    """
+    try:
+        running = asyncio.get_running_loop()
+    except RuntimeError:
+        running = None
+    if running is None or running is not _STATE.loop:
+        return _STDLIB_ASYNCIO_RUN(main, **kwargs)
+    call = _OffloadedAsyncioRun(main, kwargs)
+    worker = threading.Thread(
+        target=call.run,
+        args=(contextvars.copy_context(),),
+        name="omp-asyncio-run",
+        daemon=True,
+    )
+    try:
+        # Guarded too: an interrupt can land while start() waits for the new
+        # thread, which may already be running the call.
+        worker.start()
+        while not call.done.wait(_ASYNCIO_RUN_POLL_SECONDS):
+            pass
+    except BaseException:
+        call.stop()
+        raise
+    if call.error is not None:
+        raise call.error
+    return call.result
+
+
+asyncio.run = _asyncio_run
 
 
 # ---------------------------------------------------------------------------
@@ -2705,6 +2386,53 @@ def _end_exec_sigint() -> None:
         _install_idle_sigint()
 
 
+_INTERRUPT_EVENT_ENV = "PI_PYTHON_INTERRUPT_EVENT"
+_SYNCHRONIZE = 0x00100000
+_INFINITE = 0xFFFFFFFF
+_WAIT_OBJECT_0 = 0
+
+
+def _interrupt_running_cell() -> None:
+    """Deliver SIGINT to the main thread as a console Ctrl+C would.
+
+    Between cells SIGINT is ignored; the handler check also keeps a stale
+    interrupt from reaching the default handler, which ends the process.
+    """
+    if _STATE.active_executions > 0 and signal.getsignal(signal.SIGINT) is _exec_sigint_handler:
+        signal.raise_signal(signal.SIGINT)
+
+
+def _start_windows_interrupt_watcher() -> None:
+    """Interrupt the running cell each time the host sets its named event.
+
+    The host cannot signal the runner on Windows: Bun's ``kill("SIGINT")``
+    there terminates the process, and the control channel is not read while a
+    cell runs (see ``_serve_windows``). ``raise_signal`` runs Python's C
+    handler, which wakes ``time.sleep`` and the event loop like Ctrl+C.
+    """
+    name = os.environ.pop(_INTERRUPT_EVENT_ENV, None)
+    if os.name != "nt" or not name:
+        return
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenEventW.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR)
+    kernel32.OpenEventW.restype = wintypes.HANDLE
+    kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    handle = kernel32.OpenEventW(_SYNCHRONIZE, False, name)
+    if not handle:
+        sys.__stderr__.write(f"omp: cannot open interrupt event {name}: WinError {ctypes.get_last_error()}\n")
+        return
+
+    def watch() -> None:
+        while kernel32.WaitForSingleObject(handle, _INFINITE) == _WAIT_OBJECT_0:
+            _interrupt_running_cell()
+
+    threading.Thread(target=watch, name="omp-interrupt-watcher", daemon=True).start()
+
+
 _MANAGED_ENV_KEYS = (
     "PI_SESSION_FILE",
     "PI_ARTIFACTS_DIR",
@@ -2712,6 +2440,9 @@ _MANAGED_ENV_KEYS = (
     "PI_TOOL_BRIDGE_TOKEN",
     "PI_TOOL_BRIDGE_SESSION",
     "PI_EVAL_LOCAL_ROOTS",
+    "PI_TOUCH_SOCK",
+    "PI_TOUCH_ID",
+    "PI_TOUCH_SYNC",
 )
 
 
@@ -2918,17 +2649,206 @@ def _handle_tool_request(req: dict) -> None:
         _CURRENT_RID.reset(token)
 
 
+# ---------------------------------------------------------------------------
+# Memory requests
+# ---------------------------------------------------------------------------
+
+_LRU_CACHE_WRAPPER = type(functools.lru_cache(maxsize=None)(lambda: None))
+
+
+@functools.cache
+def _footprint_reader() -> Callable[[], int] | None:
+    """Reader of the bytes this process holds in RAM, compressed or swapped out; ``None`` off macOS, Linux and Windows.
+
+    macOS: ``phys_footprint`` (Activity Monitor's Memory column). Linux: resident plus swapped.
+    Windows: private bytes.
+    """
+    if sys.platform.startswith("linux"):
+
+        def read_linux() -> int:
+            total = 0
+            with open("/proc/self/status", encoding="ascii") as status:
+                for line in status:
+                    key, _, value = line.partition(":")
+                    if key in ("VmRSS", "VmSwap"):
+                        total += int(value.split()[0]) * 1024
+            return total
+
+        return read_linux
+
+    import ctypes
+
+    if sys.platform == "darwin":
+
+        class RusageInfoV0(ctypes.Structure):
+            _fields_ = [("uuid", ctypes.c_uint8 * 16)] + [
+                (name, ctypes.c_uint64)
+                for name in (
+                    "user_time",
+                    "system_time",
+                    "pkg_idle_wkups",
+                    "interrupt_wkups",
+                    "pageins",
+                    "wired_size",
+                    "resident_size",
+                    "phys_footprint",
+                    "proc_start_abstime",
+                    "proc_exit_abstime",
+                )
+            ]
+
+        proc_pid_rusage = ctypes.CDLL(None).proc_pid_rusage
+        proc_pid_rusage.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+        proc_pid_rusage.restype = ctypes.c_int
+
+        def read_darwin() -> int:
+            info = RusageInfoV0()
+            if proc_pid_rusage(os.getpid(), 0, ctypes.byref(info)) != 0:
+                raise OSError("proc_pid_rusage failed")
+            return int(info.phys_footprint)
+
+        return read_darwin
+
+    if os.name == "nt":
+        from ctypes import wintypes
+
+        class ProcessMemoryCountersEx(ctypes.Structure):
+            _fields_ = [("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD)] + [
+                (name, ctypes.c_size_t)
+                for name in (
+                    "PeakWorkingSetSize",
+                    "WorkingSetSize",
+                    "QuotaPeakPagedPoolUsage",
+                    "QuotaPagedPoolUsage",
+                    "QuotaPeakNonPagedPoolUsage",
+                    "QuotaNonPagedPoolUsage",
+                    "PagefileUsage",
+                    "PeakPagefileUsage",
+                    "PrivateUsage",
+                )
+            ]
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+        get_info = kernel32.K32GetProcessMemoryInfo
+        get_info.argtypes = [wintypes.HANDLE, ctypes.POINTER(ProcessMemoryCountersEx), wintypes.DWORD]
+        get_info.restype = wintypes.BOOL
+
+        def read_windows() -> int:
+            counters = ProcessMemoryCountersEx()
+            counters.cb = ctypes.sizeof(counters)
+            if not get_info(kernel32.GetCurrentProcess(), ctypes.byref(counters), counters.cb):
+                raise ctypes.WinError(ctypes.get_last_error())
+            return int(counters.PrivateUsage)
+
+        return read_windows
+
+    return None
+
+
+def _memory_footprint() -> int | None:
+    """Bytes this process holds (see ``_footprint_reader``), or ``None`` when the platform does not say."""
+    try:
+        reader = _footprint_reader()
+        return reader() if reader else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _cell_caches() -> list[Any]:
+    """``functools.lru_cache``/``cache`` wrappers of functions defined in cells: globals and methods of cell classes."""
+    found: dict[int, Any] = {}
+
+    def visit(value: Any) -> None:
+        if isinstance(value, (staticmethod, classmethod)):
+            value = value.__func__
+        if (
+            isinstance(value, _LRU_CACHE_WRAPPER)
+            and getattr(getattr(value, "__wrapped__", None), "__globals__", None) is _STATE.user_ns
+        ):
+            found[id(value)] = value
+
+    for value in list(_STATE.user_ns.values()):
+        visit(value)
+        if isinstance(value, type) and value.__module__ == "__main__":
+            for member in list(vars(value).values()):
+                visit(member)
+    return list(found.values())
+
+
+def _trim_heap() -> None:
+    """Return the pages glibc keeps after frees to the OS; other allocators offer no such call."""
+    if not sys.platform.startswith("linux"):
+        return
+    try:
+        import ctypes
+
+        ctypes.CDLL(None).malloc_trim(0)
+    except (OSError, AttributeError):
+        pass  # not glibc (musl has no malloc_trim)
+
+
+def _release_memory() -> int:
+    """Clear the caches of cell-defined functions, collect garbage and trim the heap; returns how many caches held entries."""
+    cleared = 0
+    for cache in _cell_caches():
+        if cache.cache_info().currsize:
+            cache.cache_clear()
+            cleared += 1
+    gc.collect()
+    _trim_heap()
+    return cleared
+
+
+def _start_memory_request(req: dict) -> None:
+    """Serve a memory request on its own thread, so a release never blocks the control channel."""
+    threading.Thread(
+        target=_handle_memory_request,
+        args=(req,),
+        name=f"omp-memory-{req.get('id')}",
+        daemon=True,
+    ).start()
+
+
+def _handle_memory_request(req: dict) -> None:
+    """Reply with the footprint; above ``releaseAbove`` with no cell or tool call in flight, release memory first."""
+    rid = str(req.get("id"))
+    status = "ok"
+    _emit({"type": "started", "id": rid})
+    try:
+        footprint = _memory_footprint()
+        reply: dict[str, Any] = {"footprint": footprint}
+        threshold = req.get("releaseAbove")
+        if (
+            footprint is not None
+            and isinstance(threshold, int)
+            and footprint > threshold
+            and not _STATE.executing_tasks
+            and not _TOOL_CALLS
+        ):
+            reply["released"] = {"caches": _release_memory(), "footprint": _memory_footprint()}
+        _emit({"type": "reply", "id": rid, "value": reply})
+    except BaseException as exc:  # noqa: BLE001 - protocol errors must settle the request
+        status = "error"
+        _emit_error(rid, exc)
+    finally:
+        _emit(
+            {
+                "type": "done",
+                "id": rid,
+                "status": status,
+                "executionCount": _STATE.execution_count,
+                "cancelled": False,
+            }
+        )
+
+
 async def _handle_request_async(req: dict) -> None:
     rid = str(req.get("id"))
-    execution_reserved = bool(req.pop("_execution_reserved", False))
-    execution_started = False
     token = _CURRENT_RID.set(rid)
     displayed_matplotlib_token = _CURRENT_DISPLAYED_MATPLOTLIB_FIGURE_IDS.set(set())
+    view_sites_token = _CURRENT_VIEW_SITES.set({})
     _STATE.capture_rid = rid
-    reset_call_occurrences = _STATE.user_ns.get("__omp_reset_call_occurrences__")
-    if callable(reset_call_occurrences):
-        reset_call_occurrences()
-    _STATE.namespace_revision += 1
     _STATE.user_ns["__omp_run_id__"] = rid
     _STATE.cancel_requested = False
     _STATE.execution_count += 1
@@ -2974,11 +2894,7 @@ async def _handle_request_async(req: dict) -> None:
             )
             return
 
-        if execution_reserved:
-            _install_exec_sigint()
-        else:
-            _begin_exec_sigint()
-        execution_started = True
+        _begin_exec_sigint()
         task = asyncio.current_task()
         _STATE.executing_tasks[rid] = task
         try:
@@ -3040,8 +2956,7 @@ async def _handle_request_async(req: dict) -> None:
         _flush_stream_proxies(rid)
         _CURRENT_RID.reset(token)
         _CURRENT_DISPLAYED_MATPLOTLIB_FIGURE_IDS.reset(displayed_matplotlib_token)
-        if execution_reserved and not execution_started:
-            _end_exec_sigint()
+        _CURRENT_VIEW_SITES.reset(view_sites_token)
 
 
 def _emit_error(rid: str, exc: BaseException, source_filename: str | None = None) -> None:
@@ -3074,35 +2989,6 @@ def _emit_error(rid: str, exc: BaseException, source_filename: str | None = None
         }
     )
 
-
-def _admit_shadow_run(req: dict) -> bool:
-    expected_revision = req.get("expectedShadowRevision")
-    expected_digest = req.get("expectedShadowDigest")
-    if expected_revision is not None or expected_digest is not None:
-        values = _snapshot_user_namespace()
-        eligible = (
-            _STATE.active_executions == 0
-            and expected_revision == _STATE.namespace_revision
-            and expected_digest == _shadow_snapshot_digest(values)
-        )
-        if not eligible:
-            rid = str(req.get("id"))
-            _STATE.executing_tasks.pop(rid, None)
-            _STATE.interrupt_ids.discard(rid)
-            _emit(
-                {
-                    "type": "done",
-                    "id": rid,
-                    "status": "ok",
-                    "executionCount": _STATE.execution_count,
-                    "cancelled": False,
-                    "admissionRejected": True,
-                }
-            )
-            return False
-    _STATE.active_executions += 1
-    req["_execution_reserved"] = True
-    return True
 
 # ---------------------------------------------------------------------------
 # Main loop
@@ -3149,10 +3035,13 @@ def _read_stdin(loop: asyncio.AbstractEventLoop, queue: asyncio.Queue, stdin) ->
         if req.get("type") == "tool_cancel":
             _cancel_tool_request(str(req.get("id")))
             continue
+        if req.get("type") == "memory":
+            _start_memory_request(req)
+            continue
         if req.get("type") == "interrupt":
             _request_interrupt(loop, str(req.get("id")))
             continue
-        if req.get("type") not in ("exit", "shadow_snapshot", "shadow_plan"):
+        if req.get("type") != "exit":
             _STATE.executing_tasks[str(req.get("id"))] = None
         loop.call_soon_threadsafe(queue.put_nowait, req)
     loop.call_soon_threadsafe(queue.put_nowait, {"type": "exit"})
@@ -3195,14 +3084,6 @@ async def _serve_posix(loop: asyncio.AbstractEventLoop, stdin) -> None:
             req = await queue.get()
             if req.get("type") == "exit":
                 break
-            if req.get("type") == "shadow_snapshot":
-                _emit_shadow_snapshot(req)
-                continue
-            if req.get("type") == "shadow_plan":
-                _emit_shadow_plan(req)
-                continue
-            if not _admit_shadow_run(req):
-                continue
             task = asyncio.create_task(_handle_request_async(req))
             tasks.add(task)
             task.add_done_callback(_task_done)
@@ -3241,22 +3122,17 @@ async def _serve_windows(loop: asyncio.AbstractEventLoop, stdin) -> None:
             continue
         if req.get("type") == "exit":
             break
-        if req.get("type") == "shadow_snapshot":
-            _emit_shadow_snapshot(req)
-            continue
-        if req.get("type") == "shadow_plan":
-            _emit_shadow_plan(req)
-            continue
         if req.get("type") == "tool":
             _start_tool_request(req)
             continue
         if req.get("type") == "tool_cancel":
             _cancel_tool_request(str(req.get("id")))
             continue
+        if req.get("type") == "memory":
+            _start_memory_request(req)
+            continue
         if req.get("type") == "interrupt":
             continue  # read only between cells, after the cell it named settled
-        if not _admit_shadow_run(req):
-            continue
         try:
             await _handle_request_async(req)
         except asyncio.CancelledError:
@@ -3271,6 +3147,7 @@ async def _main_async() -> None:
     _install_idle_sigint()
     _start_parent_watchdog()
     _start_capture_drain()
+    _start_windows_interrupt_watcher()
 
     stdin = _CONTROL_IN
     if stdin is None:

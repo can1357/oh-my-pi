@@ -14,13 +14,18 @@
  */
 import { type AgentMessage, isNonBlankContext, joinAdditionalContext } from "@oh-my-pi/pi-agent-core";
 import type { CompactionPreparation, CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantRetryRecovery, ImageContent, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantRetryRecovery, ToolResultMessage, UserContentBlock } from "@oh-my-pi/pi-ai";
 import type { Rule } from "../capability/rule";
-import type { Goal } from "@oh-my-pi/pi-tui/tools/goal";
+import type { Goal } from "../tools/details/goal";
 import type { GoalModeState } from "../goals/state";
 import type { BranchSummaryEntry, CompactionEntry, SessionEntry } from "../session/session-entries";
 import type { CacheWarmingAction, CacheWarmingRentMethod } from "../session/cache-warmer";
-import type { TodoItem } from "@oh-my-pi/pi-tui/tools/todo";
+import type { TodoItem } from "../tools/details/todo";
+import type { BashToolDetails } from "../tools/details/bash";
+import type { EditToolDetails } from "../tools/details/edit";
+import type { GlobToolDetails } from "../tools/details/glob";
+import type { GrepToolDetails } from "../tools/details/grep";
+import type { ReadToolDetails } from "../tools/details/read";
 
 // ============================================================================
 // Session Events
@@ -210,6 +215,33 @@ export interface ContextEvent {
 }
 
 /**
+ * `messages` without the ones a `context` handler returned that no provider can serialize: a user or
+ * developer message whose `content` is neither a string nor a block array, or an assistant or tool
+ * result without a block array (#20910). `onDropped` gets their count when there are any.
+ */
+export function dropMalformedContextMessages<T extends { role: string }>(
+	messages: T[],
+	onDropped: (count: number) => void,
+): T[] {
+	const valid = messages.filter(message => {
+		if (typeof message !== "object" || message === null) return false;
+		const content = "content" in message ? message.content : undefined;
+		switch (message.role) {
+			case "user":
+			case "developer":
+				return typeof content === "string" || Array.isArray(content);
+			case "assistant":
+			case "toolResult":
+				return Array.isArray(content);
+			default:
+				return true;
+		}
+	});
+	if (valid.length !== messages.length) onDropped(messages.length - valid.length);
+	return valid;
+}
+
+/**
  * Fired when an agent loop starts (once per user prompt).
  */
 export interface AgentStartEvent {
@@ -257,13 +289,13 @@ export interface TurnEndEvent {
 export interface AutoCompactionStartEvent {
 	type: "auto_compaction_start";
 	reason: "threshold" | "overflow" | "idle" | "incomplete";
-	action: "context-full" | "remote" | "handoff" | "shake" | "snapcompact";
+	action: "context-full" | "remote" | "handoff" | "shake" | "spotlight" | "smolscan" | "snapcompact";
 }
 
 /** Fired when auto-compaction ends */
 export interface AutoCompactionEndEvent {
 	type: "auto_compaction_end";
-	action: "context-full" | "remote" | "handoff" | "shake" | "snapcompact";
+	action: "context-full" | "remote" | "handoff" | "shake" | "spotlight" | "smolscan" | "snapcompact";
 	result: CompactionResult | undefined;
 	aborted: boolean;
 	willRetry: boolean;
@@ -335,6 +367,82 @@ export interface TodoReminderEvent {
 }
 
 // ============================================================================
+// Tool Events
+// ============================================================================
+
+/** Identifies a tool invocation; shared by tool_call and tool_result payloads. */
+export interface ToolEventIdentity {
+	toolCallId: string;
+	/** ID of the eval, kernel-defined tool, or `bash` invocation that dispatched this call. Absent for direct calls. */
+	parentToolCallId?: string;
+}
+
+interface ToolResultEventBase extends ToolEventIdentity {
+	type: "tool_result";
+	/** Tool input parameters */
+	input: Record<string, unknown>;
+	/** Full content array (text, images, audio, and video references) */
+	content: UserContentBlock[];
+	/** Whether the tool execution was an error */
+	isError: boolean;
+}
+
+/** Tool result event for bash tool */
+export interface BashToolResultEvent extends ToolResultEventBase {
+	toolName: "bash";
+	details: BashToolDetails | undefined;
+}
+
+/** Tool result event for read tool */
+export interface ReadToolResultEvent extends ToolResultEventBase {
+	toolName: "read";
+	details: ReadToolDetails | undefined;
+}
+
+/** Tool result event for edit tool */
+export interface EditToolResultEvent extends ToolResultEventBase {
+	toolName: "edit";
+	details: EditToolDetails | undefined;
+}
+
+/** Tool result event for write tool */
+export interface WriteToolResultEvent extends ToolResultEventBase {
+	toolName: "write";
+	details: undefined;
+}
+
+/** Tool result event for grep tool */
+export interface GrepToolResultEvent extends ToolResultEventBase {
+	toolName: "grep";
+	details: GrepToolDetails | undefined;
+}
+
+/** Tool result event for glob tool */
+export interface GlobToolResultEvent extends ToolResultEventBase {
+	toolName: "glob";
+	details: GlobToolDetails | undefined;
+}
+
+/** Tool result event for custom/unknown tools */
+export interface CustomToolResultEvent extends ToolResultEventBase {
+	toolName: string;
+	details: unknown;
+}
+
+/**
+ * Fired after a tool executes; handlers can modify the result.
+ * Use toolName to discriminate and get typed details.
+ */
+export type ToolResultEvent =
+	| BashToolResultEvent
+	| ReadToolResultEvent
+	| EditToolResultEvent
+	| WriteToolResultEvent
+	| GrepToolResultEvent
+	| GlobToolResultEvent
+	| CustomToolResultEvent;
+
+// ============================================================================
 // Shared Event Result Shapes
 // ============================================================================
 
@@ -356,12 +464,12 @@ export interface ToolCallEventResult {
 	 * revisions (each sees the original `event.input`). Not applied to `computer` tool calls.
 	 *
 	 * For model-issued tool calls the event fires at arg-prep time in the agent loop, before
-	 * concurrency scheduling, `tool_execution_start`, and the approval gate: the revision is
+	 * access scheduling, `tool_execution_start`, and the approval gate: the revision is
 	 * revalidated against the tool schema and becomes what the loop schedules, displays, persists,
 	 * and executes — the user always approves what actually runs. For dispatches the loop never
-	 * sees (nested `write xd://` device calls, Cursor direct execution) the tool wrapper applies
-	 * the revision before its own approval gate; a revised nested xd:// input forfeits the outer
-	 * write gate's approval and faces the full prompt again.
+	 * sees (a tool command run inside a `bash` call, Cursor direct execution) the tool wrapper applies
+	 * the revision before its own approval gate; a revised nested tool command input forfeits the outer
+	 * bash gate's approval and faces the full prompt again.
 	 */
 	input?: Record<string, unknown>;
 	/**
@@ -416,8 +524,8 @@ export function buildAggregatedToolCallResult(
  * Allows handlers to modify tool results and attach passive context.
  */
 export interface ToolResultEventResult {
-	/** Replacement content array (text and images) */
-	content?: (TextContent | ImageContent)[];
+	/** Replacement content array (text, images, audio, and video references) */
+	content?: UserContentBlock[];
 	/** Replacement details */
 	details?: unknown;
 	/** Override isError flag */
@@ -448,9 +556,9 @@ export interface SessionBeforeSwitchResult {
 export interface CacheWarmingDecisionEvent {
 	type: "cache_warming_decision";
 	/**
-	 * How the refresh would be sent: "prewarm" (`max_tokens: 0`, no output billed) or "replay" (one-token
-	 * replay cut off at its first output). Absent when the request cannot be refreshed without changing its
-	 * cache key.
+	 * How the refresh would be sent: "prewarm" (`max_tokens: 0`, no output billed) or "replay" (under a
+	 * one-token output cap the wire enforces). Absent when the request cannot be refreshed: refreshing would
+	 * change its cache key, or the endpoint refuses its pre-warm.
 	 */
 	method?: CacheWarmingRentMethod;
 	/** Price of this refresh: a cache read of the prompt, plus the expected billed output for a replay. */

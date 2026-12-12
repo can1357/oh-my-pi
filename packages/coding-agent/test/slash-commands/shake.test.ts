@@ -1,147 +1,88 @@
 import { describe, expect, it, vi } from "bun:test";
 import { CommandController } from "@oh-my-pi/pi-coding-agent/modes/controllers/command-controller";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import type { ShakeMode } from "@oh-my-pi/pi-coding-agent/session/shake-types";
-import { executeAcpBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/acp-builtins";
-import { executeBuiltinSlashCommand } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-registry";
-import type { SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
+import type { ShakeMode, ShakeResult } from "@oh-my-pi/pi-coding-agent/session/compaction";
+import { acpSlash, tuiSlash } from "../helpers/codingagen-29";
 
-function acpRuntime() {
-	const shake = vi.fn(async (mode: ShakeMode) => ({
-		mode,
-		toolResultsDropped: 1,
-		blocksDropped: 0,
-		imagesDropped: mode === "images" ? 1 : undefined,
-		tokensFreed: 100,
-	}));
-	const output = vi.fn();
-	const runtime = { session: { shake }, output } as unknown as SlashCommandRuntime;
-	return { shake, output, runtime };
-}
-
-function tuiRuntime() {
-	const handleShakeCommand = vi.fn(async () => {});
-	const setText = vi.fn();
-	const showWarning = vi.fn();
-	const runtime = {
-		ctx: {
-			editor: { setText } as unknown as InteractiveModeContext["editor"],
-			handleShakeCommand,
-			showWarning,
-		} as unknown as InteractiveModeContext,
+describe("/shake dispatch", () => {
+	const acp = () => {
+		const shake = vi.fn(async (mode: ShakeMode) => ({
+			mode,
+			toolResultsDropped: 1,
+			blocksDropped: 0,
+			tokensFreed: 100,
+		}));
+		return { shake, ...acpSlash({ shake }) };
 	};
-	return { handleShakeCommand, setText, showWarning, runtime };
-}
+	const tui = () => tuiSlash({ handleShakeCommand: vi.fn(async () => {}) });
 
-describe("/shake dispatch (ACP)", () => {
-	it("defaults to elide with no subcommand", async () => {
-		const h = acpRuntime();
-		await executeAcpBuiltinSlashCommand("/shake", h.runtime);
-		expect(h.shake).toHaveBeenCalledWith("elide");
+	it.each([
+		["/shake", "elide"],
+		["/shake elide", "elide"],
+		["/shake images", "images"],
+		["/shake thinking", "thinking"],
+	])("runs %j in %s mode over ACP and the TUI", async (input, mode) => {
+		const a = acp();
+		await a.run(input);
+		expect(a.shake).toHaveBeenCalledWith(mode);
+		const t = tui();
+		expect(await t.run(input)).toBe(true);
+		expect(t.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
+		expect(t.handleShakeCommand).toHaveBeenCalledWith(mode);
 	});
 
-	it("parses each explicit mode", async () => {
-		for (const mode of ["elide", "images", "thinking"] as const) {
-			const h = acpRuntime();
-			await executeAcpBuiltinSlashCommand(`/shake ${mode}`, h.runtime);
-			expect(h.shake).toHaveBeenCalledWith(mode);
-		}
-	});
-
-	it("rejects an unknown mode without invoking shake", async () => {
-		const h = acpRuntime();
-		const result = await executeAcpBuiltinSlashCommand("/shake bogus", h.runtime);
-		expect(h.shake).not.toHaveBeenCalled();
-		expect(result).toEqual({ consumed: true, failed: true });
-		expect((h.output.mock.calls[0]?.[0] as string) ?? "").toContain("bogus");
-	});
-});
-
-describe("/shake dispatch (TUI)", () => {
-	it("routes the parsed mode to handleShakeCommand and clears the editor", async () => {
-		const h = tuiRuntime();
-		const handled = await executeBuiltinSlashCommand("/shake images", h.runtime);
-		expect(handled).toBe(true);
-		expect(h.setText).toHaveBeenCalledWith("");
-		expect(h.handleShakeCommand).toHaveBeenCalledWith("images");
-	});
-
-	it("defaults to elide for a bare /shake", async () => {
-		const h = tuiRuntime();
-		await executeBuiltinSlashCommand("/shake", h.runtime);
-		expect(h.handleShakeCommand).toHaveBeenCalledWith("elide");
-	});
-
-	it("warns on an unknown mode and does not run a shake", async () => {
-		const h = tuiRuntime();
-		await executeBuiltinSlashCommand("/shake nope", h.runtime);
-		expect(h.handleShakeCommand).not.toHaveBeenCalled();
-		expect(h.showWarning).toHaveBeenCalled();
+	it("rejects an unknown mode without shaking", async () => {
+		const a = acp();
+		expect(await a.run("/shake bogus")).toEqual({ consumed: true, failed: true });
+		expect(a.shake).not.toHaveBeenCalled();
+		expect(a.printed()).toContain("bogus");
+		const t = tui();
+		await t.run("/shake nope");
+		expect(t.handleShakeCommand).not.toHaveBeenCalled();
+		expect(t.showWarning).toHaveBeenCalled();
 	});
 });
+
 describe("CommandController /shake", () => {
-	it("reports thinking-only drops and rebuilds the transcript", async () => {
-		const rebuildChatFromMessages = vi.fn();
-		const invalidate = vi.fn();
-		const requestRender = vi.fn();
-		const showStatus = vi.fn();
+	const shakeThinking = async (counts: Partial<ShakeResult>) => {
 		const ctx = {
 			session: {
 				shake: vi.fn(async () => ({
-					mode: "thinking" as const,
+					mode: "thinking",
 					toolResultsDropped: 0,
 					blocksDropped: 0,
-					thinkingBlocksDropped: 2,
 					tokensFreed: 0,
+					...counts,
 				})),
 			},
-			rebuildChatFromMessages,
-			statusLine: { invalidate },
-			ui: { requestRender },
-			showStatus,
+			rebuildChatFromMessages: vi.fn(),
+			statusLine: { refresh: vi.fn() },
+			shell: { host: { replayHistory: vi.fn() } },
+			showStatus: vi.fn(),
 			showError: vi.fn(),
-		} as unknown as InteractiveModeContext;
+		};
+		await new CommandController(ctx as unknown as InteractiveModeContext).handleShakeCommand("thinking");
+		const redraws = [ctx.rebuildChatFromMessages, ctx.statusLine.refresh, ctx.shell.host.replayHistory];
+		return {
+			redrawn: redraws.map(fn => fn.mock.calls.length),
+			statuses: ctx.showStatus.mock.calls.map(call => call[0]),
+		};
+	};
 
-		await new CommandController(ctx).handleShakeCommand("thinking");
-
-		expect(rebuildChatFromMessages).toHaveBeenCalledTimes(1);
-		expect(invalidate).toHaveBeenCalledTimes(1);
-		expect(requestRender).toHaveBeenCalledTimes(1);
-		expect(showStatus).toHaveBeenCalledWith("Dropped 2 thinking blocks from this session.");
+	it.each([
+		[{ thinkingBlocksDropped: 2, interruptedThinkingNotesDropped: 0 }, "2 thinking blocks"],
+		[{ thinkingBlocksDropped: 0, interruptedThinkingNotesDropped: 1 }, "1 interrupted-thinking note"],
+	])("reports dropping %p without replacing the visible transcript", async (counts, description) => {
+		expect(await shakeThinking(counts)).toEqual({
+			redrawn: [0, 1, 0],
+			statuses: [expect.stringContaining(`Shaken: dropped ${description} from the model context.`)],
+		});
 	});
 
 	it("reports kept thinking without rebuilding the transcript", async () => {
-		const rebuildChatFromMessages = vi.fn();
-		const invalidate = vi.fn();
-		const requestRender = vi.fn();
-		const showStatus = vi.fn();
-		const ctx = {
-			session: {
-				shake: vi.fn(async () => ({
-					mode: "thinking" as const,
-					toolResultsDropped: 0,
-					blocksDropped: 0,
-					thinkingBlocksDropped: 0,
-					thinkingBlocksKept: 3,
-					tokensFreed: 0,
-				})),
-			},
-			rebuildChatFromMessages,
-			statusLine: { invalidate },
-			ui: { requestRender },
-			showStatus,
-			showError: vi.fn(),
-		} as unknown as InteractiveModeContext;
-
-		await new CommandController(ctx).handleShakeCommand("thinking");
-
+		const { redrawn, statuses } = await shakeThinking({ thinkingBlocksDropped: 0, thinkingBlocksKept: 3 });
 		// Nothing changed on disk or on screen, so only the status line speaks.
-		expect(rebuildChatFromMessages).not.toHaveBeenCalled();
-		expect(invalidate).not.toHaveBeenCalled();
-		expect(requestRender).not.toHaveBeenCalled();
-		expect(showStatus).toHaveBeenCalledTimes(1);
-		const status = showStatus.mock.calls[0]?.[0] as string;
-		expect(status).toContain("3 thinking blocks");
-		expect(status).toContain("kept");
+		expect(redrawn).toEqual([0, 0, 0]);
+		expect(statuses).toEqual([expect.stringMatching(/3 thinking blocks.*kept|kept.*3 thinking blocks/)]);
 	});
 });

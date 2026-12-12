@@ -1,9 +1,10 @@
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
-import { type Component, getSegmenter } from "@oh-my-pi/pi-tui";
+import { batch } from "@oh-my-pi/pi-tui";
+import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
-import { formatThinkingForDisplay, hasDisplayableThinking } from "@oh-my-pi/pi-tui/chat/thinking-display";
-import type { AssistantMessageComponent } from "@oh-my-pi/pi-tui/chat/assistant-message";
+import { formatThinkingForDisplay, hasDisplayableThinking } from "../../session/transcript/thinking-display";
+import type { AssistantView } from "../types";
 
 export const STREAMING_REVEAL_FRAME_MS = 1000 / 30;
 export const MIN_STEP = 3;
@@ -11,63 +12,44 @@ export const CATCHUP_FRAMES = 8;
 
 type AssistantContentBlock = AssistantMessage["content"][number];
 type DisplayThinkingContentBlock = Extract<AssistantContentBlock, { type: "thinking" }> & { rawThinking?: string };
-/** The concrete streaming-reveal target is an {@link AssistantMessageComponent}; the
- *  Component intersection is what lets the reveal request component-scoped renders
- *  through {@link TUI.requestComponentRender} instead of forcing a full-tree walk. */
-type StreamingRevealComponent = Pick<AssistantMessageComponent, "updateContent"> & Component;
+/** Where the reveal draws: the streaming reply's signals (each frame is a transient update). */
+type StreamingRevealTarget = Pick<AssistantView, "message" | "transient">;
+type GraphemeCounter = (index: number, text: string) => number;
 type GraphemeSlicer = (index: number, text: string, units: number) => string;
 
 type StreamingRevealControllerOptions = {
 	getSmoothStreaming(): boolean;
 	getHideThinkingBlock(): boolean;
 	getProseOnlyThinking(): boolean;
-	/** Called after each reveal tick with the component whose subtree changed;
-	 *  callers scope the render to that subtree (a full tree walk here at 30fps
-	 *  costs 5% of CPU on its own and drives the Box/Container overhead that
-	 *  cascades into another ~15% — see issue #4377). */
-	requestRender(component: Component): void;
 };
 
 const graphemeCountCache = new LRUCache<string, number>({ max: 128 });
 
 function countGraphemes(text: string): number {
-	if (text.length === 0) return 0;
 	const cached = graphemeCountCache.get(text);
 	if (cached !== undefined) return cached;
-	let count = 0;
-	for (const _segment of getSegmenter().segment(text)) {
-		count += 1;
-	}
+	const { count } = segmentFrom(text, 0, Infinity);
 	graphemeCountCache.set(text, count);
 	return count;
 }
 
-/** Count graphemes of `text` from code-unit offset `start`, also reporting the
- *  start offset of the final grapheme (where an append could extend a cluster). */
-function countGraphemesFrom(text: string, start: number): { count: number; tailStart: number } {
-	let count = 0;
-	let tailStart = start;
-	for (const seg of getSegmenter().segment(start === 0 ? text : text.slice(start))) {
-		count += 1;
-		tailStart = start + seg.index;
-	}
-	return { count, tailStart };
-}
-/** Segment `text` from code-unit offset `start`, walking up to `clusters`
- *  graphemes. Returns the code-unit END of the final cluster walked, its START
- *  (`lastStart`), and how many clusters were found (`count` may be less than
- *  `clusters` if the suffix is shorter than requested). */
+/** Walk up to `clusters` graphemes of `text` from code-unit offset `start`: the end and
+ *  start (`lastStart`) of the final cluster walked, and how many were found. */
 function segmentFrom(text: string, start: number, clusters: number): { end: number; lastStart: number; count: number } {
 	let count = 0;
 	let lastStart = start;
 	let end = start;
-	for (const seg of getSegmenter().segment(start === 0 ? text : text.slice(start))) {
+	for (const seg of segmentGraphemes(start === 0 ? text : text.slice(start))) {
 		count += 1;
 		lastStart = start + seg.index;
-		end = start + seg.index + seg.segment.length;
+		end = lastStart + seg.segment.length;
 		if (count >= clusters) break;
 	}
 	return { end, lastStart, count };
+}
+
+function prefixTo(text: string, end: number): string {
+	return end >= text.length ? text : text.slice(0, end);
 }
 
 /** Memoizes per-block grapheme counts across reveal ticks. Streaming blocks only
@@ -79,98 +61,58 @@ export class BlockUnitCounter {
 
 	count(index: number, text: string): number {
 		const entry = this.#entries.get(index);
-		if (entry !== undefined) {
-			if (entry.text === text) return entry.count;
-			if (entry.count > 0 && text.length > entry.text.length && text.startsWith(entry.text)) {
-				const tail = countGraphemesFrom(text, entry.tailStart);
-				const next = { text, count: entry.count - 1 + tail.count, tailStart: tail.tailStart };
-				this.#entries.set(index, next);
-				return next.count;
-			}
-		}
-		const full = countGraphemesFrom(text, 0);
-		this.#entries.set(index, { text, count: full.count, tailStart: full.tailStart });
-		return full.count;
+		if (entry?.text === text) return entry.count;
+		const resume =
+			entry !== undefined && entry.count > 0 && text.length > entry.text.length && text.startsWith(entry.text);
+		const tail = segmentFrom(text, resume ? entry.tailStart : 0, Infinity);
+		const count = resume ? entry.count - 1 + tail.count : tail.count;
+		this.#entries.set(index, { text, count, tailStart: tail.lastStart });
+		return count;
 	}
 
 	reset(): void {
 		this.#entries.clear();
 		this.#sliceEntries.clear();
 	}
-	/** Slice `text` to its first `units` graphemes. Memoized across reveal ticks:
-	 *  streaming blocks grow only by appending and the reveal target advances
-	 *  monotonically, so a previously sliced prefix is reused and only the suffix
-	 *  from the boundary cluster is re-segmented. Only an exact (text, units) hit
-	 *  skips segmentation entirely — an append can extend the boundary cluster, so
-	 *  the incremental path still re-segments from that cluster's start. */
+
+	/** Slice `text` to its first `units` graphemes. Blocks only append and the reveal only
+	 *  advances, so the previous slice is resumed from its boundary cluster (an append can
+	 *  extend that cluster); only an exact (text, units) hit skips segmentation. */
 	slice(index: number, text: string, units: number): string {
 		if (units <= 0 || text.length === 0) return "";
 		const entry = this.#sliceEntries.get(index);
-		if (entry !== undefined && entry.text === text && entry.units === units) {
-			return entry.end >= text.length ? text : text.slice(0, entry.end);
-		}
-		if (entry !== undefined && (entry.text === text || text.startsWith(entry.text)) && units >= entry.units) {
-			const extra = units - entry.units + 1;
-			const seg = segmentFrom(text, entry.lastStart, extra);
-			this.#sliceEntries.set(index, { text, units, end: seg.end, lastStart: seg.lastStart });
-			return seg.end >= text.length ? text : text.slice(0, seg.end);
-		}
-		const seg = segmentFrom(text, 0, units);
+		if (entry?.text === text && entry.units === units) return prefixTo(text, entry.end);
+		const resume = entry !== undefined && text.startsWith(entry.text) && units >= entry.units;
+		const seg = resume ? segmentFrom(text, entry.lastStart, units - entry.units + 1) : segmentFrom(text, 0, units);
 		this.#sliceEntries.set(index, { text, units, end: seg.end, lastStart: seg.lastStart });
-		return seg.end >= text.length ? text : text.slice(0, seg.end);
+		return prefixTo(text, seg.end);
 	}
 }
 
 function sliceGraphemes(text: string, units: number): string {
-	if (units <= 0 || text.length === 0) return "";
-	let count = 0;
-	for (const { index, segment } of getSegmenter().segment(text)) {
-		count += 1;
-		if (count >= units) {
-			const end = index + segment.length;
-			return end >= text.length ? text : text.slice(0, end);
-		}
-	}
-	return text;
+	return units <= 0 || text.length === 0 ? "" : prefixTo(text, segmentFrom(text, 0, units).end);
 }
 
-export function visibleUnits(message: AssistantMessage, hideThinking: boolean, proseOnly = true): number {
+/** Text a block reveals, or undefined when it reveals nothing (non-text, hidden or undisplayable thinking). */
+function revealedText(block: AssistantContentBlock, hideThinking: boolean, proseOnly: boolean): string | undefined {
+	if (block.type === "text") return block.text;
+	if (block.type !== "thinking" || hideThinking) return undefined;
+	const formatted = formatThinkingForDisplay(block.thinking, proseOnly);
+	return hasDisplayableThinking(block.thinking, formatted) ? formatted : undefined;
+}
+
+export function visibleUnits(
+	message: AssistantMessage,
+	hideThinking: boolean,
+	proseOnly = true,
+	countOf: GraphemeCounter = (_index, text) => countGraphemes(text),
+): number {
 	let total = 0;
-	for (const block of message.content) {
-		if (block.type === "text") {
-			total += countGraphemes(block.text);
-		} else if (block.type === "thinking" && !hideThinking) {
-			const formatted = formatThinkingForDisplay(block.thinking, proseOnly);
-			if (hasDisplayableThinking(block.thinking, formatted)) {
-				total += countGraphemes(formatted);
-			}
-		}
+	for (let i = 0; i < message.content.length; i++) {
+		const text = revealedText(message.content[i]!, hideThinking, proseOnly);
+		if (text !== undefined) total += countOf(i, text);
 	}
 	return total;
-}
-
-function revealTextBlock(
-	block: Extract<AssistantContentBlock, { type: "text" }>,
-	remaining: number,
-	units: number,
-	index: number,
-	sliceOf: GraphemeSlicer,
-): AssistantContentBlock {
-	if (remaining <= 0) return block.text.length === 0 ? block : { ...block, text: "" };
-	if (remaining >= units) return block;
-	return { ...block, text: sliceOf(index, block.text, remaining) };
-}
-
-function revealThinkingBlock(
-	block: Extract<AssistantContentBlock, { type: "thinking" }>,
-	remaining: number,
-	units: number,
-	index: number,
-	sliceOf: GraphemeSlicer,
-): AssistantContentBlock {
-	if (remaining <= 0) return block.thinking.length === 0 ? block : { ...block, thinking: "" };
-	if (remaining >= units) return block;
-	return { ...block, thinking: sliceOf(index, block.thinking, remaining) };
 }
 
 export function buildDisplayMessage(
@@ -178,35 +120,19 @@ export function buildDisplayMessage(
 	revealed: number,
 	hideThinking: boolean,
 	proseOnly = true,
-	countOf: (index: number, text: string) => number = (_index, text) => countGraphemes(text),
+	countOf: GraphemeCounter = (_index, text) => countGraphemes(text),
 	sliceOf: GraphemeSlicer = (_index, text, units) => sliceGraphemes(text, units),
 ): AssistantMessage {
 	let remaining = Math.max(0, Math.floor(revealed));
-	const content: AssistantContentBlock[] = [];
-	for (let i = 0; i < target.content.length; i++) {
-		const block = target.content[i]!;
-		if (block.type === "text") {
-			const units = countOf(i, block.text);
-			content.push(revealTextBlock(block, remaining, units, i, sliceOf));
-			remaining = Math.max(0, remaining - units);
-		} else if (block.type === "thinking" && !hideThinking) {
-			const formatted = formatThinkingForDisplay(block.thinking, proseOnly);
-			if (hasDisplayableThinking(block.thinking, formatted)) {
-				const units = countOf(i, formatted);
-				const displayBlock: DisplayThinkingContentBlock = {
-					...block,
-					thinking: formatted,
-					rawThinking: block.thinking,
-				};
-				content.push(revealThinkingBlock(displayBlock, remaining, units, i, sliceOf));
-				remaining = Math.max(0, remaining - units);
-			} else {
-				content.push(block);
-			}
-		} else {
-			content.push(block);
-		}
-	}
+	const content = target.content.map((block, i): AssistantContentBlock | DisplayThinkingContentBlock => {
+		const text = revealedText(block, hideThinking, proseOnly);
+		if (text === undefined) return block;
+		const units = countOf(i, text);
+		const shown = remaining <= 0 ? "" : remaining >= units ? text : sliceOf(i, text, remaining);
+		remaining = Math.max(0, remaining - units);
+		if (block.type === "text") return shown === block.text ? block : { ...block, text: shown };
+		return block.type === "thinking" ? { ...block, thinking: shown, rawThinking: block.thinking } : block;
+	});
 	return { ...target, content };
 }
 
@@ -221,29 +147,25 @@ function snapBlockFields(content: AssistantMessage["content"]): SnappedBlock[] |
 	const snapped: SnappedBlock[] = [];
 	for (const block of content) {
 		const fields = Object.entries(block);
-		for (const [, value] of fields) {
-			if (typeof value === "object" && value !== null) return undefined;
-		}
+		if (fields.some(([, value]) => typeof value === "object" && value !== null)) return undefined;
 		snapped.push({ block, fields });
 	}
 	return snapped;
 }
 
-/** Whether `content` holds the very blocks snapped, each with every field still
- *  `===` its snapped value. Strings are immutable, so an unchanged field is
- *  the same reference and the check is O(fields); an in-place rewrite
- *  (`block.text = …`) swaps the reference and fails it. A `true` proves the
- *  content equals the snap-time clone; a `false` proves nothing. */
+/** Whether `content` holds the very blocks snapped with every field still `===` (O(fields):
+ *  an in-place `block.text = …` swaps the string reference). `true` proves equality with the
+ *  snap-time clone; `false` proves nothing. */
 function unchangedSinceSnap(snapped: SnappedBlock[], content: AssistantMessage["content"]): boolean {
-	if (snapped.length !== content.length) return false;
-	for (let i = 0; i < snapped.length; i++) {
-		const { block, fields } = snapped[i]!;
-		if (content[i] !== block || Object.keys(block).length !== fields.length) return false;
-		for (const [key, value] of fields) {
-			if (Reflect.get(block, key) !== value) return false;
-		}
-	}
-	return true;
+	return (
+		snapped.length === content.length &&
+		snapped.every(
+			({ block, fields }, i) =>
+				content[i] === block &&
+				Object.keys(block).length === fields.length &&
+				fields.every(([key, value]) => Reflect.get(block, key) === value),
+		)
+	);
 }
 
 export function nextStep(backlog: number): number {
@@ -251,25 +173,20 @@ export function nextStep(backlog: number): number {
 }
 
 export class StreamingRevealController {
-	readonly #getSmoothStreaming: () => boolean;
-	readonly #getHideThinkingBlock: () => boolean;
-	readonly #getProseOnlyThinking: () => boolean;
-	readonly #requestRender: (component: Component) => void;
+	readonly #options: StreamingRevealControllerOptions;
 	#target: AssistantMessage | undefined;
-	#component: StreamingRevealComponent | undefined;
+	#component: StreamingRevealTarget | undefined;
 	#timer: NodeJS.Timeout | undefined;
 	#revealed = 0;
 	#targetDirty = false;
-	// Immutable deep clone of the leading content snapped at the tool-call
-	// boundary. Kept independent of the live message so an in-place provider
-	// rewrite of a previously emitted block (e.g. OpenAI Responses replacing
-	// streamed text with authoritative terminal content) is still detected —
-	// aliasing the live array would make the equality check compare it to itself.
-	#snappedToolBoundaryContent: AssistantMessage["content"] | undefined;
-	// Live blocks + field values recorded with the clone: while the leading
-	// content is frozen (every flush of a tool-arg stream) they prove equality
-	// in O(blocks) without walking the text; any mismatch defers to the clone.
-	#snappedToolBoundaryBlocks: SnappedBlock[] | undefined;
+	// Snapped at the tool-call boundary. `content` is an immutable deep clone kept
+	// independent of the live message so an in-place provider rewrite of a
+	// previously emitted block (e.g. OpenAI Responses replacing streamed text with
+	// authoritative terminal content) is still detected — aliasing the live array
+	// would compare it to itself. `blocks` (live blocks + field values) proves
+	// equality in O(blocks) while the leading content is frozen (every flush of a
+	// tool-arg stream); any mismatch defers to the clone.
+	#snap: { content: AssistantMessage["content"]; blocks: SnappedBlock[] | undefined } | undefined;
 	#hideThinkingBlock = false;
 	#proseOnlyThinking = true;
 	#smoothStreaming = true;
@@ -279,110 +196,61 @@ export class StreamingRevealController {
 		this.#unitCounter.slice(index, text, units);
 
 	constructor(options: StreamingRevealControllerOptions) {
-		this.#getSmoothStreaming = options.getSmoothStreaming;
-		this.#getHideThinkingBlock = options.getHideThinkingBlock;
-		this.#getProseOnlyThinking = options.getProseOnlyThinking;
-		this.#requestRender = options.requestRender;
-	}
-	#build(target: AssistantMessage, revealed: number): AssistantMessage {
-		return buildDisplayMessage(
-			target,
-			revealed,
-			this.#hideThinkingBlock,
-			this.#proseOnlyThinking,
-			this.#countOf,
-			this.#sliceOf,
-		);
+		this.#options = options;
 	}
 
-	begin(component: StreamingRevealComponent, message: AssistantMessage, hasToolCalls: boolean): void {
+	begin(component: StreamingRevealTarget, message: AssistantMessage, hasToolCalls: boolean): void {
 		this.stop();
 		this.#component = component;
-		// Reveal counts narration as answer text, matching how the component renders it.
-		message = presentNarrationAsAnswer(message);
-		this.#target = message;
-		this.#revealed = 0;
-		this.#hideThinkingBlock = this.#getHideThinkingBlock();
-		this.#proseOnlyThinking = this.#getProseOnlyThinking();
-		this.#smoothStreaming = this.#getSmoothStreaming();
+		message = this.#adopt(message);
+		const total = this.#visibleUnits(message);
 		if (!this.#smoothStreaming) {
-			const total = this.#visibleUnits(message);
-			component.updateContent(this.#build(message, total), { transient: true });
+			this.#show(component, message, total);
 			return;
 		}
-		const total = this.#visibleUnits(message);
 		if (hasToolCalls) {
 			// A tool call is a transcript-order boundary: finish any leading
 			// assistant text before EventController renders the separate tool card.
 			this.#revealed = total;
-			component.updateContent(this.#build(message, this.#revealed), {
-				transient: true,
-			});
+			this.#show(component, message, total);
 			this.#snapToolBoundary(message.content);
 			return;
 		}
-		this.#renderCurrent();
+		this.#show(component, message, this.#revealed);
 		this.#syncTimer(total);
 	}
 
 	setTarget(message: AssistantMessage, hasToolCalls: boolean): void {
-		message = presentNarrationAsAnswer(message);
-		this.#target = message;
-		this.#hideThinkingBlock = this.#getHideThinkingBlock();
-		this.#proseOnlyThinking = this.#getProseOnlyThinking();
-		this.#smoothStreaming = this.#getSmoothStreaming();
-		if (!this.#component) return;
-		if (!this.#smoothStreaming) {
-			const total = this.#visibleUnits(message);
-			this.#revealed = total;
-			this.#targetDirty = false;
-			this.#stopTimer();
-			this.#component.updateContent(this.#build(message, total), { transient: true });
-			return;
-		}
+		message = this.#adopt(message);
+		const component = this.#component;
+		if (!component) return;
 		const total = this.#visibleUnits(message);
-		if (hasToolCalls) {
-			let alreadySnapped = false;
-			if (this.#revealed === total && this.#snappedToolBoundaryContent !== undefined) {
-				const blocks = this.#snappedToolBoundaryBlocks;
-				if (blocks !== undefined && unchangedSinceSnap(blocks, message.content)) {
-					alreadySnapped = true;
-				} else if (Bun.deepEquals(this.#snappedToolBoundaryContent, message.content)) {
-					alreadySnapped = true;
-					// Equal by value, not by reference (e.g. a block object was
-					// replaced): re-anchor the fast check on the live blocks.
-					this.#snappedToolBoundaryBlocks = snapBlockFields(message.content);
-				}
-			}
+		if (!this.#smoothStreaming || hasToolCalls) {
 			// A tool call is a transcript-order boundary: finish any leading
 			// assistant text before EventController renders the separate tool card.
+			const alreadySnapped = this.#smoothStreaming && this.#revealed === total && this.#isSnapped(message.content);
 			this.#revealed = total;
 			this.#targetDirty = false;
 			this.#stopTimer();
 			if (alreadySnapped) return;
-			this.#component.updateContent(this.#build(message, this.#revealed), {
-				transient: true,
-			});
-			this.#snapToolBoundary(message.content);
+			this.#show(component, message, total);
+			if (this.#smoothStreaming) this.#snapToolBoundary(message.content);
 			return;
 		}
-		this.#snappedToolBoundaryContent = undefined;
-		this.#snappedToolBoundaryBlocks = undefined;
-		if (this.#revealed > total) {
-			this.#revealed = total;
-		}
+		this.#snap = undefined;
+		this.#revealed = Math.min(this.#revealed, total);
 		if (this.#revealed < total) {
 			// Behind: the running reveal tick renders the newest target at the
 			// cadence; skip the redundant per-delta render (the reveal cadence
 			// bounds markdown work even when the provider deltas arrive faster).
 			this.#targetDirty = false;
-			this.#syncTimer(total);
+			this.#startTimer();
 			return;
 		}
 		// Caught up: defer the render to the next reveal tick so a burst of
 		// post-catch-up deltas coalesces into one render instead of one per
 		// token. The tick always renders the latest target — nothing is lost.
-		if (!this.#timer) this.#startTimer();
+		this.#startTimer();
 		this.#targetDirty = true;
 	}
 
@@ -392,14 +260,8 @@ export class StreamingRevealController {
 		this.#component = undefined;
 		this.#revealed = 0;
 		this.#targetDirty = false;
-		this.#snappedToolBoundaryContent = undefined;
-		this.#snappedToolBoundaryBlocks = undefined;
+		this.#snap = undefined;
 		this.#unitCounter.reset();
-	}
-
-	#snapToolBoundary(content: AssistantMessage["content"]): void {
-		this.#snappedToolBoundaryContent = structuredClone(content);
-		this.#snappedToolBoundaryBlocks = snapBlockFields(content);
 	}
 
 	/**
@@ -408,14 +270,15 @@ export class StreamingRevealController {
 	 * mid-stream so the reveal controller doesn't keep rendering with stale values.
 	 */
 	resyncVisibility(): void {
-		if (!this.#target || !this.#component) return;
-		this.#hideThinkingBlock = this.#getHideThinkingBlock();
-		this.#proseOnlyThinking = this.#getProseOnlyThinking();
-		// Recalculate visible units — hiding thinking blocks may reduce the total,
-		// and the reveal position may now exceed it.
-		const total = this.#visibleUnits(this.#target);
+		const target = this.#target;
+		const component = this.#component;
+		if (!target || !component) return;
+		this.#hideThinkingBlock = this.#options.getHideThinkingBlock();
+		this.#proseOnlyThinking = this.#options.getProseOnlyThinking();
+		// Hiding thinking blocks may reduce the total below the reveal position.
+		const total = this.#visibleUnits(target);
 		this.#revealed = Math.min(this.#revealed, total);
-		this.#renderCurrent();
+		this.#show(component, target, this.#revealed);
 		this.#syncTimer(total);
 	}
 
@@ -425,57 +288,75 @@ export class StreamingRevealController {
 	 * running tick to keep drawing partial prefixes until the next provider delta.
 	 */
 	resyncSmoothStreaming(): void {
-		this.#smoothStreaming = this.#getSmoothStreaming();
-		if (this.#smoothStreaming || !this.#target || !this.#component) return;
+		this.#smoothStreaming = this.#options.getSmoothStreaming();
+		const target = this.#target;
+		const component = this.#component;
+		if (this.#smoothStreaming || !target || !component) return;
 		this.#stopTimer();
 		this.#targetDirty = false;
-		this.#revealed = this.#visibleUnits(this.#target);
-		this.#renderCurrent();
+		this.#revealed = this.#visibleUnits(target);
+		this.#show(component, target, this.#revealed);
+	}
+
+	/** Make `message` the reveal target and re-read the settings it renders with. */
+	#adopt(message: AssistantMessage): AssistantMessage {
+		// Reveal counts narration as answer text, matching how the component renders it.
+		this.#target = presentNarrationAsAnswer(message);
+		this.#hideThinkingBlock = this.#options.getHideThinkingBlock();
+		this.#proseOnlyThinking = this.#options.getProseOnlyThinking();
+		this.#smoothStreaming = this.#options.getSmoothStreaming();
+		return this.#target;
+	}
+
+	#snapToolBoundary(content: AssistantMessage["content"]): void {
+		this.#snap = { content: structuredClone(content), blocks: snapBlockFields(content) };
+	}
+
+	#isSnapped(content: AssistantMessage["content"]): boolean {
+		const snap = this.#snap;
+		if (!snap) return false;
+		if (snap.blocks !== undefined && unchangedSinceSnap(snap.blocks, content)) return true;
+		if (!Bun.deepEquals(snap.content, content)) return false;
+		// Equal by value, not by reference (e.g. a block object was replaced):
+		// re-anchor the fast check on the live blocks.
+		snap.blocks = snapBlockFields(content);
+		return true;
 	}
 
 	/** Total reveal units of `message`, memoized per block across ticks. */
 	#visibleUnits(message: AssistantMessage): number {
-		let total = 0;
-		for (let i = 0; i < message.content.length; i++) {
-			const block = message.content[i]!;
-			if (block.type === "text") {
-				total += this.#unitCounter.count(i, block.text);
-			} else if (block.type === "thinking" && !this.#hideThinkingBlock) {
-				const formatted = formatThinkingForDisplay(block.thinking, this.#proseOnlyThinking);
-				if (hasDisplayableThinking(block.thinking, formatted)) {
-					total += this.#unitCounter.count(i, formatted);
-				}
-			}
-		}
-		return total;
+		return visibleUnits(message, this.#hideThinkingBlock, this.#proseOnlyThinking, this.#countOf);
 	}
 
-	#renderCurrent(): void {
-		if (!this.#target || !this.#component) return;
-		// Every controller render is an in-flight streaming snapshot, even when
-		// smooth reveal has temporarily caught up to the current target. The
-		// message_end handler performs the only stable non-transient render.
-		this.#component.updateContent(this.#build(this.#target, this.#revealed), { transient: true });
+	/** Every controller render is an in-flight streaming snapshot, even when smooth
+	 *  reveal has caught up; the message_end handler performs the only stable render. */
+	#show(component: StreamingRevealTarget, target: AssistantMessage, revealed: number): void {
+		const message = buildDisplayMessage(
+			target,
+			revealed,
+			this.#hideThinkingBlock,
+			this.#proseOnlyThinking,
+			this.#countOf,
+			this.#sliceOf,
+		);
+		batch(() => {
+			component.transient.set(true);
+			component.message.set(message);
+		});
 	}
 
-	#syncTimer(total = this.#target ? this.#visibleUnits(this.#target) : 0): void {
-		if (!this.#target || !this.#component || this.#revealed >= total) {
-			this.#stopTimer();
-			return;
-		}
-		this.#startTimer();
+	#syncTimer(total: number): void {
+		if (this.#revealed >= total) this.#stopTimer();
+		else this.#startTimer();
 	}
 
 	#startTimer(): void {
 		if (this.#timer) return;
-		this.#timer = setInterval(() => {
-			this.#tick();
-		}, STREAMING_REVEAL_FRAME_MS);
+		this.#timer = setInterval(() => this.#tick(), STREAMING_REVEAL_FRAME_MS);
 		this.#timer.unref?.();
 	}
 
 	#stopTimer(): void {
-		if (!this.#timer) return;
 		clearInterval(this.#timer);
 		this.#timer = undefined;
 	}
@@ -492,19 +373,13 @@ export class StreamingRevealController {
 			if (this.#targetDirty) {
 				this.#targetDirty = false;
 				this.#revealed = total;
-				this.#renderCurrent();
-				this.#requestRender(component);
+				this.#show(component, target, total);
 			}
 			this.#stopTimer();
 			return;
 		}
 		this.#revealed = Math.min(total, this.#revealed + nextStep(total - this.#revealed));
-		component.updateContent(this.#build(target, this.#revealed), {
-			transient: true,
-		});
-		this.#requestRender(component);
-		if (this.#revealed >= total) {
-			this.#stopTimer();
-		}
+		this.#show(component, target, this.#revealed);
+		if (this.#revealed >= total) this.#stopTimer();
 	}
 }

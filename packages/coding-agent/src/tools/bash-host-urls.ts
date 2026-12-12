@@ -1,15 +1,8 @@
 /**
- * Internal URLs in a command a host shell runs.
- *
- * The embedded shell opens `local://…`, `skill://…` and the other file-backed
- * schemes itself and hands the programs it spawns the files they alias
- * (`crates/shell/src/host/urls.rs`); a named service and a pty command run
- * in that shell too, as a process of their own. Only a client terminal (ACP)
- * runs a command under a shell omp does not provide, which knows none of the
- * schemes. {@link hostCommandUrls} gives such a command the same result: every
- * word naming a URL the session backs with a file is rewritten to that file
- * before the shell sees it, under the rules the embedded shell applies to an
- * external's arguments. Everything else is left exactly as written.
+ * Internal URLs in a command a host shell runs. The embedded shell resolves `local://`, `skill://` and the
+ * other file-backed schemes itself (`crates/shell/src/host/urls.rs`); only a client terminal (ACP) runs a
+ * command under a shell that knows none of them. {@link hostCommandUrls} gives such a command the same
+ * result, under the rules the embedded shell applies to an external's arguments.
  */
 import * as fs from "node:fs/promises";
 import { ShellFsOp } from "@oh-my-pi/pi-natives";
@@ -101,45 +94,26 @@ function substitutionEnd(text: string, start: number): number {
 	return -1;
 }
 
-class HostUrls {
-	readonly #backing: UrlBacking;
-	readonly #cmd: boolean;
-	readonly #resolved = new Map<string, Promise<string | undefined>>();
-
-	constructor(backing: UrlBacking, cmd: boolean) {
-		this.#backing = backing;
-		this.#cmd = cmd;
-	}
-
-	/** `command` with here-document bodies, which are input rather than command text, left alone. */
-	async command(command: string): Promise<string> {
-		if (!command.includes("://")) return command;
-		const out: string[] = [];
-		const pending: { delimiter: string; tabs: boolean }[] = [];
-		let code: string[] = [];
-		const flush = async () => {
-			if (code.length > 0) out.push(await this.#code(code.join("\n")));
-			code = [];
-		};
-		for (const line of command.split("\n")) {
-			const open = pending[0];
-			if (open) {
-				out.push(line);
-				if ((open.tabs ? line.replace(/^\t+/, "") : line) === open.delimiter) pending.shift();
-				continue;
-			}
-			code.push(line);
-			for (const match of line.matchAll(HEREDOC)) {
-				pending.push({ delimiter: match[2] ?? match[3] ?? match[4], tabs: match[1] === "-" });
-			}
-			if (pending.length > 0) await flush();
+/**
+ * `command` as `shell` should run it: every word naming a URL that `backing` resolves is rewritten
+ * to the host file, attached options, redirections, variable assignments and `$(…)` included.
+ * `omp` commands, here-document bodies, message text, and URLs nothing backs stay as written.
+ */
+export async function hostCommandUrls(command: string, backing: UrlBacking, shell?: string): Promise<string> {
+	if (!command.includes("://")) return command;
+	const cmd = shell !== undefined && isCmdShell(shell);
+	const resolved = new Map<string, Promise<string | undefined>>();
+	const resolveHost = (url: string): Promise<string | undefined> => {
+		let host = resolved.get(url);
+		if (!host) {
+			host = backing(url).catch(() => undefined);
+			resolved.set(url, host);
 		}
-		await flush();
-		return out.join("\n");
-	}
+		return host;
+	};
 
 	/** Command text without here-document bodies, word by word. */
-	async #code(text: string): Promise<string> {
+	async function code(text: string): Promise<string> {
 		if (!text.includes("://")) return text;
 		let out = "";
 		// `omp` resolves the URLs it is given itself (`omp read skill://x:1-20`): once a command
@@ -153,22 +127,20 @@ class HostUrls {
 					sawUrl = false;
 				}
 				out += token.raw;
-				continue;
-			}
-			if (!token.value.includes("://")) {
+			} else if (!token.value.includes("://")) {
 				omp ||= !sawUrl && isOmp(token.value);
 				out += token.raw;
-				continue;
+			} else {
+				sawUrl = true;
+				out += omp ? token.raw : await word(token.raw, token.value);
 			}
-			sawUrl = true;
-			out += omp ? token.raw : await this.#word(token.raw, token.value);
 		}
 		return out;
 	}
 
 	/** One word naming a URL: its spelling with the URL's file in place, or as written. */
-	async #word(raw: string, value: string): Promise<string> {
-		if (raw.includes("$(")) return this.#substitutions(raw);
+	async function word(raw: string, value: string): Promise<string> {
+		if (raw.includes("$(")) return substitutions(raw);
 		// Any other expansion decides the word's text only once the shell runs it.
 		if (/[$`]/.test(raw)) return raw;
 		const redirect = REDIRECT.exec(raw)?.[0] ?? "";
@@ -177,15 +149,15 @@ class HostUrls {
 		if (at === undefined) return raw;
 		const url = operand.slice(at);
 		if (namesNothing(url)) return raw;
-		const host = await this.#host(url);
+		const host = await resolveHost(url);
 		if (host === undefined) return raw;
 		// Words after a URL make it message text, unless a file has exactly that name.
 		if (/\s/.test(url) && !(await fs.lstat(host).then(Boolean, () => false))) return raw;
-		return redirect + spellWord(operand.slice(0, at), host, url, this.#cmd, raw.endsWith(url));
+		return redirect + spellWord(operand.slice(0, at), host, url, cmd, raw.endsWith(url));
 	}
 
 	/** A word holding `$(…)`: outside single quotes, each substitution is a command of its own. */
-	async #substitutions(raw: string): Promise<string> {
+	async function substitutions(raw: string): Promise<string> {
 		let out = "";
 		let quote = "";
 		for (let i = 0; i < raw.length; i++) {
@@ -203,7 +175,7 @@ class HostUrls {
 			} else if (ch === "$" && raw[i + 1] === "(" && raw[i + 2] !== "(") {
 				const end = substitutionEnd(raw, i + 2);
 				if (end >= 0) {
-					out += `$(${await this.#code(raw.slice(i + 2, end))})`;
+					out += `$(${await code(raw.slice(i + 2, end))})`;
 					i = end;
 					continue;
 				}
@@ -213,21 +185,27 @@ class HostUrls {
 		return out;
 	}
 
-	#host(url: string): Promise<string | undefined> {
-		let host = this.#resolved.get(url);
-		if (!host) {
-			host = this.#backing(url).catch(() => undefined);
-			this.#resolved.set(url, host);
+	// Here-document bodies are input rather than command text: left alone.
+	const out: string[] = [];
+	const pending: { delimiter: string; tabs: boolean }[] = [];
+	let chunk: string[] = [];
+	const flush = async () => {
+		if (chunk.length > 0) out.push(await code(chunk.join("\n")));
+		chunk = [];
+	};
+	for (const line of command.split("\n")) {
+		const open = pending[0];
+		if (open) {
+			out.push(line);
+			if ((open.tabs ? line.replace(/^\t+/, "") : line) === open.delimiter) pending.shift();
+			continue;
 		}
-		return host;
+		chunk.push(line);
+		for (const match of line.matchAll(HEREDOC)) {
+			pending.push({ delimiter: match[2] ?? match[3] ?? match[4], tabs: match[1] === "-" });
+		}
+		if (pending.length > 0) await flush();
 	}
-}
-
-/**
- * `command` as `shell` should run it: every word naming a URL that `backing` resolves is rewritten
- * to the host file, attached options, redirections, variable assignments and `$(…)` included.
- * `omp` commands, here-document bodies, message text, and URLs nothing backs stay as written.
- */
-export function hostCommandUrls(command: string, backing: UrlBacking, shell?: string): Promise<string> {
-	return new HostUrls(backing, shell !== undefined && isCmdShell(shell)).command(command);
+	await flush();
+	return out.join("\n");
 }

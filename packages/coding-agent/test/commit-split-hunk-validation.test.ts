@@ -24,116 +24,51 @@ index 3333333..4444444 100644
  }
 `;
 
+type Change =
+	| { path: string; kind: "all" }
+	| { path: string; kind: "indices"; indices: number[] }
+	| { path: string; kind: "lines"; start: number; end: number };
+
+async function propose(groups: Change[][], changelogTargets: string[] = []) {
+	vi.spyOn(vcs, "requireGit").mockReturnValue({ diffText: async () => STAGED_DIFF } as unknown as VcsGitRepo);
+	const state: CommitAgentState = {
+		overview: { files: ["src/a.ts", "src/b.ts"], stat: "", numstat: [], scopeCandidates: "", isWideScope: false },
+	};
+	const { details } = await createSplitCommitTool("/repo", state, changelogTargets).execute(
+		"split-commit",
+		{
+			commits: groups.map(changes => ({
+				changes,
+				type: "fix",
+				scope: null,
+				summary: "Fixed split commit coverage",
+			})),
+		},
+		undefined,
+		{} as never,
+	);
+	return { details, proposal: state.splitProposal };
+}
+
 describe("split_commit hunk selector validation", () => {
-	afterEach(() => {
-		vi.restoreAllMocks();
-	});
+	afterEach(() => vi.restoreAllMocks());
 
-	it("rejects hunk index selectors that match no parsed hunk", async () => {
-		vi.spyOn(vcs, "requireGit").mockReturnValue({
-			diffText: async () => STAGED_DIFF,
-		} as unknown as VcsGitRepo);
-		const state: CommitAgentState = {
-			overview: { files: ["src/a.ts", "src/b.ts"], stat: "", numstat: [], scopeCandidates: "", isWideScope: false },
-		};
-		const tool = createSplitCommitTool("/repo", state, []);
-
-		const result = await tool.execute(
-			"split-commit",
-			{
-				commits: [
-					{
-						changes: [{ path: "src/a.ts", kind: "indices", indices: [2] }],
-						type: "fix",
-						scope: null,
-						summary: "Fixed invalid selector handling",
-					},
-					{
-						changes: [{ path: "src/b.ts", kind: "all" }],
-						type: "fix",
-						scope: null,
-						summary: "Fixed split commit coverage",
-					},
-				],
-			},
-			undefined,
-			{} as never,
-		);
-
-		expect(result.details.valid).toBe(false);
-		expect(result.details.errors).toContain("Commit 1: No hunks selected for src/a.ts");
-		expect(state.splitProposal).toBeUndefined();
-	});
-
-	it("rejects line selectors that overlap no parsed hunk", async () => {
-		vi.spyOn(vcs, "requireGit").mockReturnValue({
-			diffText: async () => STAGED_DIFF,
-		} as unknown as VcsGitRepo);
-		const state: CommitAgentState = {
-			overview: { files: ["src/a.ts", "src/b.ts"], stat: "", numstat: [], scopeCandidates: "", isWideScope: false },
-		};
-		const tool = createSplitCommitTool("/repo", state, []);
-
-		const result = await tool.execute(
-			"split-commit",
-			{
-				commits: [
-					{
-						changes: [{ path: "src/a.ts", kind: "lines", start: 50, end: 60 }],
-						type: "fix",
-						scope: null,
-						summary: "Fixed invalid line selectors",
-					},
-					{
-						changes: [{ path: "src/b.ts", kind: "all" }],
-						type: "fix",
-						scope: null,
-						summary: "Fixed split commit coverage",
-					},
-				],
-			},
-			undefined,
-			{} as never,
-		);
-
-		expect(result.details.valid).toBe(false);
-		expect(result.details.errors).toContain("Commit 1: No hunks selected for src/a.ts");
-		expect(state.splitProposal).toBeUndefined();
+	const invalid: Change[] = [
+		{ path: "src/a.ts", kind: "indices", indices: [2] },
+		{ path: "src/a.ts", kind: "lines", start: 50, end: 60 },
+	];
+	it.each(invalid)("rejects $kind selectors matching no parsed hunk", async change => {
+		const { details, proposal } = await propose([[change], [{ path: "src/b.ts", kind: "all" }]]);
+		expect(details.valid).toBe(false);
+		expect(details.errors).toContain("Commit 1: No hunks selected for src/a.ts");
+		expect(proposal).toBeUndefined();
 	});
 
 	it("allows deferred changelog targets that are not in the staged diff yet", async () => {
-		vi.spyOn(vcs, "requireGit").mockReturnValue({
-			diffText: async () => STAGED_DIFF,
-		} as unknown as VcsGitRepo);
-		const state: CommitAgentState = {
-			overview: { files: ["src/a.ts", "src/b.ts"], stat: "", numstat: [], scopeCandidates: "", isWideScope: false },
-		};
-		const tool = createSplitCommitTool("/repo", state, ["packages/coding-agent/CHANGELOG.md"]);
-
-		const result = await tool.execute(
-			"split-commit",
-			{
-				commits: [
-					{
-						changes: [
-							{ path: "src/a.ts", kind: "all" },
-							{ path: "src/b.ts", kind: "all" },
-							{ path: "packages/coding-agent/CHANGELOG.md", kind: "all" },
-						],
-						type: "fix",
-						scope: null,
-						summary: "Fixed deferred changelog validation",
-					},
-				],
-			},
-			undefined,
-			{} as never,
-		);
-
-		expect(result.details.valid).toBe(true);
-		expect(result.details.errors).not.toContain("Commit 1: No diff found for packages/coding-agent/CHANGELOG.md");
-		expect(state.splitProposal?.commits[0]?.changes.map(change => change.path)).toContain(
-			"packages/coding-agent/CHANGELOG.md",
-		);
+		const changelog = "packages/coding-agent/CHANGELOG.md";
+		const changes = ["src/a.ts", "src/b.ts", changelog].map(path => ({ path, kind: "all" as const }));
+		const { details, proposal } = await propose([changes], [changelog]);
+		expect(details.valid).toBe(true);
+		expect(proposal?.commits[0]?.changes.map(change => change.path)).toContain(changelog);
 	});
 });

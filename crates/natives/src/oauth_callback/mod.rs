@@ -53,7 +53,6 @@ use darwin as platform;
 use linux as platform;
 use napi::{Env, Error, Result, bindgen_prelude::PromiseRaw};
 use napi_derive::napi;
-use notify::{RecursiveMode, Watcher as _};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 #[cfg(test)]
@@ -88,14 +87,11 @@ static WSL_KERNEL: LazyLock<bool> = LazyLock::new(|| false);
 const JOURNAL_VERSION: u32 = 1;
 const JOURNAL_LIMIT: u64 = 1024 * 1024;
 const CALLBACK_LIMIT: u64 = 16 * 1024;
-// Fallback for a directory watch that failed to start or missed an event; the
-// watch itself wakes the claim as soon as the relay links the callback in.
-#[cfg(not(test))]
+// How often a wait retries claiming the callback. A person finishing a browser
+// flow sets the pace, so polling adds no noticeable latency and needs no
+// directory watch (whose failure modes, such as exhausted inotify instances,
+// would only cost latency anyway).
 const POLL_INTERVAL: Duration = Duration::from_millis(200);
-// Long enough in tests that a wake by the watch and a wake by the poll stay
-// far apart even on a loaded runner, so the tests can tell them apart.
-#[cfg(test)]
-const POLL_INTERVAL: Duration = Duration::from_secs(2);
 const CLEANUP_TIMEOUT_MS: u32 = 15_000;
 const SETUP_TIMEOUT_MS: u32 = 30_000;
 const DEFAULT_WAIT_TIMEOUT_MS: u32 = 300_000;
@@ -370,7 +366,7 @@ fn start_blocking(core: &Core, cancel: CancelToken) -> AnyResult<StartOutcome> {
 		cancel
 			.heartbeat()
 			.map_err(|error| anyhow!(error.to_string()))?;
-		let id = transaction_id()?;
+		let id = crate::nonce::random_id()?;
 		let directory = root.join(&id);
 		ensure_private_dir(&directory)?;
 		let context =
@@ -650,34 +646,6 @@ async fn wait_for_callback_async(
 	cancel: &CancelToken,
 ) -> AnyResult<String> {
 	let claim = path.with_file_name(format!("callback.claimed-{transaction}-{wait}"));
-	// Any change in the transaction directory retries the claim; the permit
-	// `notify_one` stores covers an event landing between a failed rename and
-	// the next await, so the watch is armed before the first attempt.
-	let changed = Arc::new(tokio::sync::Notify::new());
-	let watcher = path.parent().and_then(|directory| {
-		let changed = Arc::clone(&changed);
-		// A failed watch (e.g. exhausted inotify instances) only costs latency,
-		// so the wait falls back to polling; logged because that fallback
-		// is otherwise invisible.
-		let mut watcher =
-			match notify::recommended_watcher(move |_: notify::Result<notify::Event>| {
-				changed.notify_one();
-			}) {
-				Ok(watcher) => watcher,
-				Err(error) => {
-					log::warn!("OAuth callback watcher unavailable, polling instead: {error}");
-					return None;
-				},
-			};
-		if let Err(error) = watcher.watch(directory, RecursiveMode::NonRecursive) {
-			log::warn!(
-				"OAuth callback watch on {} failed, polling instead: {error}",
-				directory.display()
-			);
-			return None;
-		}
-		Some(watcher)
-	});
 	loop {
 		cancel
 			.heartbeat()
@@ -689,7 +657,6 @@ async fn wait_for_callback_async(
 			Ok(()) => break,
 			Err(error) if error.kind() == io::ErrorKind::NotFound => {
 				tokio::select! {
-					() = changed.notified() => {},
 					() = tokio::time::sleep(POLL_INTERVAL) => {},
 					_ = cancel.wait() => {
 						cancel.heartbeat().map_err(|error| anyhow!(error.to_string()))?;
@@ -700,7 +667,6 @@ async fn wait_for_callback_async(
 			Err(error) => return Err(error).context("failed to claim native OAuth callback"),
 		}
 	}
-	drop(watcher);
 	let result = async {
 		cancel
 			.heartbeat()
@@ -751,54 +717,6 @@ pub(super) fn validate_transaction_id(id: &str) -> AnyResult<()> {
 		bail!("invalid native OAuth transaction id");
 	}
 	Ok(())
-}
-
-fn transaction_id() -> AnyResult<String> {
-	const HEX: &[u8; 16] = b"0123456789abcdef";
-
-	let mut bytes = [0_u8; 16];
-	fill_random(&mut bytes)?;
-	let mut id = String::with_capacity(32);
-	for byte in bytes {
-		id.push(char::from(HEX[usize::from(byte >> 4)]));
-		id.push(char::from(HEX[usize::from(byte & 0x0f)]));
-	}
-	Ok(id)
-}
-
-#[cfg(unix)]
-fn fill_random(bytes: &mut [u8; 16]) -> AnyResult<()> {
-	use std::io::Read as _;
-
-	File::open("/dev/urandom")
-		.context("failed to open the operating-system random source")?
-		.read_exact(bytes)
-		.context("failed to generate OAuth ownership nonce")
-}
-
-#[cfg(target_os = "windows")]
-fn fill_random(bytes: &mut [u8; 16]) -> AnyResult<()> {
-	let mut guid = windows_sys::core::GUID::default();
-	// SAFETY: `guid` is a live writable GUID for the duration of the call.
-	let result = unsafe { windows_sys::Win32::System::Com::CoCreateGuid(&raw mut guid) };
-	if result < 0 {
-		bail!("failed to generate OAuth ownership nonce (HRESULT {result:#010x})");
-	}
-	// SAFETY: a GUID and the destination are both exactly 16 bytes and do not
-	// overlap.
-	unsafe {
-		std::ptr::copy_nonoverlapping(
-			std::ptr::from_ref(&guid).cast::<u8>(),
-			bytes.as_mut_ptr(),
-			bytes.len(),
-		);
-	}
-	Ok(())
-}
-
-#[cfg(not(any(unix, target_os = "windows")))]
-fn fill_random(_bytes: &mut [u8; 16]) -> AnyResult<()> {
-	bail!("native OAuth callbacks are unsupported on this platform")
 }
 
 fn environment_home(env: &BTreeMap<String, String>) -> Option<PathBuf> {
