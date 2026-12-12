@@ -20,7 +20,7 @@ import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { sendOperatorMessage } from "../registry/agent-chat";
 import { collectTrayInput, runsInlineAgent, TrayFeed, TrayMainActivity } from "./tray";
 import { type FleetRow, FleetThreads } from "./fleet-threads";
-import { TangentFeed } from "./tangents";
+import { type TanDispatch, TangentFeed } from "./tangents";
 import { FLEET_SENT_MESSAGE_TYPE, type FleetSentDetails } from "../ui/fleet/types";
 import type { JobWidgetRegistry } from "../job-widgets/types";
 import { type TrackSegment } from "./view-model/chrome/segment-track";
@@ -7994,6 +7994,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	handleTangentEscape(): boolean {
 		return this.#tangents.handleEscape();
+	}
+
+	dispatchTangent(work: string, start: number): TanDispatch {
+		return this.#tangents.dispatch(work, start);
 	}
 
 	submitBtwFollowUp(question: string, images?: ImageContent[]): Promise<boolean> {
