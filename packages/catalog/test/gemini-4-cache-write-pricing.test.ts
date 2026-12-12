@@ -1,6 +1,6 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import { buildModel } from "../src/build";
-import { calculateUsageCost } from "../src/models";
+import { calculateUsageCost, getBundledModel, getEffectiveTokenCost } from "../src/models";
 import type { Api, Model, ModelSpec, Provider, TokenCost } from "../src/types";
 import { spec } from "./helpers/ucatalog2";
 
@@ -10,7 +10,7 @@ const SWITCH = Date.parse("2027-01-12T08:00:00Z");
 const BEFORE = SWITCH - 1;
 
 const gemini = (provider: Provider, api: Api, id: string, cost: TokenCost) =>
-	spec(api, provider, id, { reasoning: true, input: ["text", "image"], cost }) as ModelSpec<Api>;
+	spec(api, provider, id, { reasoning: true, input: ["text", "image"], cost });
 const rates = ({ input, output, cacheRead, cacheWrite }: TokenCost): TokenCost => ({
 	input,
 	output,
@@ -80,6 +80,16 @@ describe("Gemini 4 paid cache writes (2027-01-12)", () => {
 		// Neon and Hydrogen do carry the paid-write rate on Vertex.
 		const vertexNeon = gemini("google-vertex", "google-vertex", "gemini-4-neon", UNPRICED);
 		expect(costAt(SWITCH, vertexNeon)).toEqual({ input: 3, output: 15, cacheRead: 0.15, cacheWrite: 3.75 });
+		// Vertex Hydrogen switches only its write leg at the boundary; the
+		// upstream base legs survive untouched.
+		const vertexHydrogen = gemini("google-vertex", "google-vertex", "gemini-4-hydrogen", {
+			input: 1.5,
+			output: 7.5,
+			cacheRead: 0.075,
+			cacheWrite: 0,
+		});
+		expect(costAt(BEFORE, vertexHydrogen)).toEqual({ input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0 });
+		expect(costAt(SWITCH, vertexHydrogen)).toEqual({ input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 1.875 });
 		// Gemini 3 and earlier keep free implicit cache writes.
 		const flash = gemini("google", "google-generative-ai", "gemini-3.8-flash", {
 			input: 0.75,
@@ -90,18 +100,26 @@ describe("Gemini 4 paid cache writes (2027-01-12)", () => {
 		expect(costAt(SWITCH, flash)).toEqual({ input: 0.75, output: 3.75, cacheRead: 0.075, cacheWrite: 0 });
 	});
 
-	it("declares the five-minute entry lifetime on Google hosts only", () => {
-		for (const [provider, api] of [
-			["google", "google-generative-ai"],
-			["google-vertex", "google-vertex"],
-		] as const) {
-			const model = gemini(provider, api, "gemini-4-neon", UNPRICED);
-			expect(buildAt(SWITCH, model).promptCache, `${provider} lifetime`).toEqual({ short: 300 });
-		}
-		// Gemini 3 keeps the undeclared lifetime, and resellers do not inherit Google's.
-		const flash = gemini("google", "google-generative-ai", "gemini-3.8-flash", UNPRICED);
-		expect(buildAt(SWITCH, flash).promptCache).toBeUndefined();
-		const resold = gemini("openrouter", "openrouter", "google/gemini-4-neon", UNPRICED);
-		expect(buildAt(SWITCH, resold).promptCache).toBeUndefined();
+	it("ships the schedule in the bundled rows", () => {
+		const neon = getBundledModel("google", "gemini-4-neon");
+		expect(rates(getEffectiveTokenCost(neon.cost, BEFORE))).toEqual({
+			input: 3,
+			output: 15,
+			cacheRead: 0.15,
+			cacheWrite: 0,
+		});
+		expect(rates(getEffectiveTokenCost(neon.cost, SWITCH))).toEqual({
+			input: 3,
+			output: 15,
+			cacheRead: 0.15,
+			cacheWrite: 3.75,
+		});
+		const hydrogen = getBundledModel("google-vertex", "gemini-4-hydrogen");
+		expect(rates(getEffectiveTokenCost(hydrogen.cost, SWITCH))).toEqual({
+			input: 1.5,
+			output: 7.5,
+			cacheRead: 0.075,
+			cacheWrite: 1.875,
+		});
 	});
 });

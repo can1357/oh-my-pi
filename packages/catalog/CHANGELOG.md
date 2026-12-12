@@ -10,7 +10,7 @@
 
 ### Changed
 
-- Gemini 4 cache writes are priced at 1.25x the input rate from 2027-01-12 on the Gemini API (and for Neon and Hydrogen on Vertex), so usage estimates show the paid-write rate from that date; cache reads stay at a 95% discount. Google-hosted Gemini 4 models also record their five-minute cache-entry lifetime, so expiry-aware compaction no longer plans on a hit past it ([#22670](https://github.com/can1357/oh-my-pi/pull/22670) by [@zhaob1n](https://github.com/zhaob1n))
+- Gemini 4 cache writes are priced at 1.25x the input rate from 2027-01-12 on the Gemini API (and for Neon and Hydrogen on Vertex) at the published Standard rate; cache reads stay at a 95% discount. Recorded usage costs still exclude the write premium, because Google's usage metadata reports no cache-write token count ([#22670](https://github.com/can1357/oh-my-pi/pull/22670) by [@zhaob1n](https://github.com/zhaob1n))
 
 ### Removed
 

@@ -243,19 +243,6 @@ class "gemini" {
 		}
 	}
 
-	// Gemini 4 cache entries carry a documented 5-minute minimum window from
-	// 2027-01-12 (see the paid-cache-write cards above); omp records that as
-	// the entry lifetime so expiry accounting never plans on a hit past it.
-	// No `prompt-cache-refresh` is declared: Google offers no rent-the-entry
-	// request, so the warmer stays off for these models.
-	on "google" "google-vertex" {
-		revision ">=4 <5" {
-			prompt-cache {
-				short 300
-			}
-		}
-	}
-
 	revision ">=3" {
 		// Replaces the Google multimodal function-response baseline.
 		multimodal-function-response #true
