@@ -62,7 +62,7 @@ import {
 	signalListLabel,
 } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { isDsmlLeakRecoveryTarget, removeDsmlToolMarkupLeak } from "@oh-my-pi/pi-ai/utils/dsml-leak";
-import { cloneJsonTree, Laps, logger, sanitizeText, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
+import { cloneJsonTree, Laps, logger, sanitizeText, structuredCloneJSON } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { LiveSteeringChannel } from "./live-steering";
 import { agentPauseGate } from "./pause";
@@ -1394,10 +1394,20 @@ function resolveAsides(entries: AsideMessage[] | undefined): AgentMessage[] {
 			if (message) out.push(message);
 		}
 	} catch (error) {
-		discardAsides(out, toError(error));
+		discardAsides(out, discardReason(error));
 		throw error;
 	}
 	return out;
+}
+
+/** Converts a thrown value to a discard reason without throwing, so discard always runs before the rethrow. */
+function discardReason(value: unknown): Error {
+	if (value instanceof Error) return value;
+	try {
+		return new Error(String(value));
+	} catch {
+		return new Error("Non-error value thrown");
+	}
 }
 
 function discardAsides(messages: readonly AgentMessage[], error: Error): void {
@@ -2144,7 +2154,7 @@ async function runLoopBody(
 			try {
 				followUpMessages = signal?.aborted ? [] : (await config.getFollowUpMessages?.(signal)) || [];
 			} catch (error) {
-				discardAsides(asideMessages, toError(error));
+				discardAsides(asideMessages, discardReason(error));
 				throw error;
 			}
 			yieldLaps.lap("followUpMs");
