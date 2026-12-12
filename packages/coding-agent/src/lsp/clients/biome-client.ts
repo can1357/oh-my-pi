@@ -101,7 +101,7 @@ export class BiomeClient implements LinterClient {
 	readonly #identity: string;
 
 	constructor(
-		config: Pick<ServerConfig, "command" | "resolvedCommand" | "args">,
+		config: Pick<ServerConfig, "command" | "resolvedCommand" | "args"> & Partial<ServerConfig>,
 		private readonly cwd: string,
 	) {
 		this.#command = config.resolvedCommand ?? config.command;

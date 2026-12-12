@@ -32,7 +32,8 @@ beforeEach(() => {
 });
 afterEach(() => tmp.remove());
 
-const client = (command: string) => new BiomeClient({ command: "biome", resolvedCommand: command }, dir);
+const client = (command: string) =>
+	new BiomeClient({ command: "biome", fileTypes: [".ts"], rootMarkers: [], resolvedCommand: command }, dir);
 
 describe("BiomeClient format", () => {
 	test("formats the supplied content instead of stale on-disk content", async () => {
