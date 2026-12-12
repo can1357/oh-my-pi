@@ -16,7 +16,7 @@ const states: MnemopiSessionState[] = [];
 const dirs: TempDir[] = [];
 
 function startSession(overrides: Record<string, unknown>): { state: MnemopiSessionState; tools: ToolSession } {
-	const dir = TempDir.createSync("@mnemopi-recall-features-");
+	const dir = TempDir.createSync("mnemopi-recall-features-");
 	dirs.push(dir);
 	const settings = Settings.isolated({
 		"memory.backend": "mnemopi",

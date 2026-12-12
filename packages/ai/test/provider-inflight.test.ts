@@ -36,14 +36,14 @@ function nextLimiterWait(provider = "tests"): Promise<void> {
 }
 
 /** Mock whose first call blocks until released; each call answers `reply <n>`. */
-function gatedMock() {
+function gatedMock(provider = "tests") {
 	const started = Promise.withResolvers<void>();
 	const release = Promise.withResolvers<void>();
 	let calls = 0;
 	let active = 0;
 	let maxActive = 0;
 	const mock = createMockModel({
-		provider: "tests",
+		provider,
 		handler: async () => {
 			const call = ++calls;
 			maxActive = Math.max(maxActive, ++active);
@@ -304,5 +304,391 @@ describe("provider in-flight request limits", () => {
 
 		await expect(stream.result()).rejects.toThrow("cancel acquired request");
 		expect(mock.calls).toHaveLength(0);
+	});
+
+	test("applies a plan cap in a credential-scoped lane through the configured broker", async () => {
+		registerMockApi();
+		const scopes: string[] = [];
+		const providers: string[] = [];
+		const released: string[] = [];
+		configureProviderSlotBroker({
+			async acquire(provider, _limit, _signal, options) {
+				providers.push(provider);
+				const scope = options?.scope ?? "";
+				scopes.push(scope);
+				return () => released.push(scope);
+			},
+		});
+		const mock = createMockModel({
+			provider: "coralbricks-subscription",
+			handler: () => ({ content: ["reply"] }),
+		});
+
+		const first = await streamSimple(mock.model, context(), { apiKey: "cb-test" }).result();
+		const second = await streamSimple(mock.model, context(), { apiKey: "cb-test" }).result();
+		const otherKey = await streamSimple(mock.model, context(), { apiKey: "cb-other" }).result();
+
+		expect(first.content).toEqual([{ type: "text", text: "reply" }]);
+		expect(second.content).toEqual([{ type: "text", text: "reply" }]);
+		expect(otherKey.content).toEqual([{ type: "text", text: "reply" }]);
+		expect(providers).toEqual(["coralbricks-subscription", "coralbricks-subscription", "coralbricks-subscription"]);
+		expect(scopes).toHaveLength(3);
+		expect(scopes[0]).toMatch(/^shared:coralbricks-subscription:/);
+		expect(scopes[1]).toBe(scopes[0]);
+		expect(scopes[2]).not.toBe(scopes[0]);
+		expect(released).toEqual(scopes);
+	});
+
+	test("surfaces a broker rejection instead of dispatching", async () => {
+		registerMockApi();
+		configureProviderSlotBroker({
+			async acquire() {
+				throw new Error("broker unavailable");
+			},
+		});
+		const mock = createMockModel({
+			provider: "coralbricks-subscription",
+			handler: () => ({ content: ["reply"] }),
+		});
+
+		await expect(streamSimple(mock.model, context(), { apiKey: "cb-test" }).result()).rejects.toThrow(
+			"broker unavailable",
+		);
+		expect(mock.calls).toHaveLength(0);
+	});
+
+	test("runs different subscription credentials in parallel lanes", async () => {
+		registerMockApi();
+		configureProviderSlotBroker({
+			async acquire() {
+				return () => {};
+			},
+		});
+		const entered = Promise.withResolvers<void>();
+		const bothEntered = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		let active = 0;
+		const mock = createMockModel({
+			provider: "coralbricks-subscription",
+			handler: async () => {
+				active++;
+				if (active === 1) entered.resolve();
+				if (active === 2) bothEntered.resolve();
+				await gate.promise;
+				return { content: ["reply"] };
+			},
+		});
+
+		const first = streamSimple(mock.model, context(), { apiKey: "cb-one" }).result();
+		await entered.promise;
+		const second = streamSimple(mock.model, context(), { apiKey: "cb-two" }).result();
+		await bothEntered.promise;
+		expect(active).toBe(2);
+		gate.resolve();
+		await Promise.all([first, second]);
+	});
+
+	test("keys the shared lane by the environment credential", async () => {
+		registerMockApi();
+		const previous = process.env.CORAL_SUBSCRIPTION_KEY;
+		process.env.CORAL_SUBSCRIPTION_KEY = "cb-env";
+		try {
+			const scopes: string[] = [];
+			configureProviderSlotBroker({
+				async acquire(_provider, _limit, _signal, options) {
+					scopes.push(options?.scope ?? "");
+					return () => {};
+				},
+			});
+			const mock = createMockModel({
+				provider: "coralbricks-subscription",
+				handler: () => ({ content: ["reply"] }),
+			});
+
+			await streamSimple(mock.model, context()).result();
+			await streamSimple(mock.model, context(), { apiKey: "cb-env" }).result();
+			await stream(mock.model, context(), { apiKey: "" }).result();
+
+			expect(scopes).toHaveLength(3);
+			expect(scopes[0]).toBe(scopes[1]);
+			expect(scopes[2]).toBe(scopes[0]);
+		} finally {
+			if (previous === undefined) delete process.env.CORAL_SUBSCRIPTION_KEY;
+			else process.env.CORAL_SUBSCRIPTION_KEY = previous;
+		}
+	});
+
+	test("releases the shared lane when aborting after acquisition", async () => {
+		registerMockApi();
+		const scopes: string[] = [];
+		const released: string[] = [];
+		const controller = new AbortController();
+		configureProviderSlotBroker({
+			async acquire(_provider, _limit, _signal, options) {
+				const scope = options?.scope ?? "";
+				scopes.push(scope);
+				controller.abort(new Error("cancel acquired shared request"));
+				return () => released.push(scope);
+			},
+		});
+		const mock = createMockModel({
+			provider: "coralbricks-subscription",
+			handler: () => ({ content: ["reply"] }),
+		});
+
+		await expect(
+			streamSimple(mock.model, context(), { apiKey: "cb-test", signal: controller.signal }).result(),
+		).rejects.toThrow("cancel acquired shared request");
+		expect(mock.calls).toHaveLength(0);
+		expect(released).toEqual(scopes);
+	});
+
+	test("dispatches under the local lane when no broker is configured", async () => {
+		registerMockApi();
+		configureProviderSlotBroker(undefined);
+		const entered = Promise.withResolvers<void>();
+		const bothEntered = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		let active = 0;
+		const mock = createMockModel({
+			provider: "coralbricks-subscription",
+			handler: async () => {
+				active++;
+				if (active === 1) entered.resolve();
+				if (active === 2) bothEntered.resolve();
+				await gate.promise;
+				return { content: ["reply"] };
+			},
+		});
+
+		const first = streamSimple(mock.model, context(), { apiKey: "cb-one" }).result();
+		await entered.promise;
+		const queuedWait = nextLimiterWait("coralbricks-subscription");
+		const queued = streamSimple(mock.model, context(), { apiKey: "cb-one" }).result();
+		await queuedWait;
+		const other = streamSimple(mock.model, context(), { apiKey: "cb-two" }).result();
+		await bothEntered.promise;
+		expect(active).toBe(2);
+		gate.resolve();
+		await Promise.all([first, queued, other]);
+		expect(mock.calls).toHaveLength(3);
+	});
+
+	test("caps a settings override at the plan's limit", async () => {
+		registerMockApi();
+		const { mock, started, release, maxActive } = gatedMock("coralbricks-subscription");
+		const options = {
+			apiKey: "cb-test",
+			maxInFlightRequests: { "coralbricks-subscription": 4 },
+		};
+
+		const first = streamSimple(mock.model, context(), options).result();
+		await started;
+		const secondQueued = nextLimiterWait("coralbricks-subscription");
+		const second = streamSimple(mock.model, context(), options).result();
+		await secondQueued;
+		expect(mock.calls).toHaveLength(1);
+
+		release();
+		await Promise.all([first, second]);
+		expect(maxActive()).toBe(1);
+		expect(mock.calls).toHaveLength(2);
+	});
+
+	test("does not take the client broker lane for a pi-native request under an auth plan cap", async () => {
+		configureProviderSlotBroker(undefined);
+		const model = {
+			...testModel("openai-completions", "coralbricks-subscription", "deepseek-v4.1-flash-value", {
+				baseUrl: "https://gateway.test",
+			}),
+			transport: "pi-native" as const,
+		};
+		const message = {
+			role: "assistant",
+			content: [{ type: "text", text: "reply" }],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: {
+				input: 0,
+				output: 0,
+				cacheRead: 0,
+				cacheWrite: 0,
+				totalTokens: 0,
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+			},
+			stopReason: "stop",
+			timestamp: 0,
+		};
+		const body = `data: ${JSON.stringify({ type: "done", reason: "stop", message })}\n\ndata: [DONE]\n\n`;
+		const entered = Promise.withResolvers<void>();
+		const bothEntered = Promise.withResolvers<void>();
+		const gate = Promise.withResolvers<void>();
+		let calls = 0;
+		let active = 0;
+		let maxActive = 0;
+		const fetch = async () => {
+			const call = ++calls;
+			maxActive = Math.max(maxActive, ++active);
+			if (call === 1) entered.resolve();
+			if (call === 2) bothEntered.resolve();
+			try {
+				if (call === 1) await gate.promise;
+				return new Response(body, { headers: { "content-type": "text/event-stream" } });
+			} finally {
+				active--;
+			}
+		};
+		const options = { apiKey: "gw-bearer", fetch };
+
+		const first = streamSimple(model, context(), options).result();
+		await entered.promise;
+		const second = streamSimple(model, context(), options).result();
+		await bothEntered.promise;
+		gate.resolve();
+		const results = await Promise.all([first, second]);
+
+		expect(results.map(result => result.content)).toEqual([
+			[{ type: "text", text: "reply" }],
+			[{ type: "text", text: "reply" }],
+		]);
+		expect(maxActive).toBe(2);
+		expect(calls).toBe(2);
+	});
+
+	test("scopes the shared lane by the credential a resolver returns", async () => {
+		registerMockApi();
+		const scopes: string[] = [];
+		configureProviderSlotBroker({
+			async acquire(_provider, _limit, _signal, options) {
+				scopes.push(options?.scope ?? "");
+				return () => {};
+			},
+		});
+		const mock = createMockModel({
+			provider: "coralbricks-subscription",
+			handler: () => ({ content: ["reply"] }),
+		});
+
+		await streamSimple(mock.model, context(), { apiKey: async () => "cb-resolved-one" }).result();
+		await streamSimple(mock.model, context(), { apiKey: "cb-resolved-one" }).result();
+		await streamSimple(mock.model, context(), { apiKey: async () => "cb-resolved-two" }).result();
+
+		expect(scopes).toHaveLength(3);
+		expect(scopes[1]).toBe(scopes[0]);
+		expect(scopes[2]).not.toBe(scopes[0]);
+		expect(scopes[0]).toMatch(/^shared:coralbricks-subscription:/);
+	});
+
+	test("dispatches through a legacy broker that ignores the scope option", async () => {
+		registerMockApi();
+		let acquireCalls = 0;
+		configureProviderSlotBroker({
+			async acquire() {
+				acquireCalls++;
+				return () => {};
+			},
+		});
+		const mock = createMockModel({
+			provider: "coralbricks-subscription",
+			handler: () => ({ content: ["reply"] }),
+		});
+
+		const result = await streamSimple(mock.model, context(), { apiKey: "cb-test" }).result();
+		expect(result.content).toEqual([{ type: "text", text: "reply" }]);
+		expect(acquireCalls).toBe(1);
+		expect(mock.calls).toHaveLength(1);
+	});
+
+	test("scopes the shared lane by an explicit Authorization header bearer", async () => {
+		registerMockApi();
+		const scopes: string[] = [];
+		configureProviderSlotBroker({
+			async acquire(_provider, _limit, _signal, options) {
+				scopes.push(options?.scope ?? "");
+				return () => {};
+			},
+		});
+		const mock = createMockModel({
+			provider: "coralbricks-subscription",
+			handler: () => ({ content: ["reply"] }),
+		});
+		const shared = { headers: { Authorization: "Bearer cb-header-shared" } };
+
+		await streamSimple(mock.model, context(), { apiKey: "cb-one", ...shared }).result();
+		await streamSimple(mock.model, context(), { apiKey: "cb-two", ...shared }).result();
+		await streamSimple(mock.model, context(), {
+			apiKey: "cb-one",
+			headers: { authorization: "Bearer cb-header-other" },
+		}).result();
+
+		expect(scopes).toHaveLength(3);
+		expect(scopes[1]).toBe(scopes[0]);
+		expect(scopes[2]).not.toBe(scopes[0]);
+	});
+
+	test("keeps the last Authorization when one header bag repeats it in another casing", async () => {
+		registerMockApi();
+		const scopes: string[] = [];
+		configureProviderSlotBroker({
+			async acquire(_provider, _limit, _signal, options) {
+				scopes.push(options?.scope ?? "");
+				return () => {};
+			},
+		});
+		const mock = createMockModel({
+			provider: "coralbricks-subscription",
+			handler: () => ({ content: ["reply"] }),
+		});
+
+		await streamSimple(mock.model, context(), {
+			apiKey: "cb-one",
+			headers: { authorization: "Bearer cb-old", Authorization: "Bearer cb-live" },
+		}).result();
+		await streamSimple(mock.model, context(), {
+			apiKey: "cb-two",
+			headers: { Authorization: "Bearer cb-live" },
+		}).result();
+
+		expect(scopes).toHaveLength(2);
+		expect(scopes[1]).toBe(scopes[0]);
+	});
+
+	test("serializes raw stream() calls on a pi-native model under the plan cap", async () => {
+		configureProviderSlotBroker(undefined);
+		const model = {
+			...testModel("openai-completions", "coralbricks-subscription", "deepseek-v4.1-flash-value", {
+				baseUrl: "https://gateway.test",
+			}),
+			transport: "pi-native" as const,
+		};
+		const started = Promise.withResolvers<void>();
+		const release = Promise.withResolvers<void>();
+		let fetches = 0;
+		const fetchMock = async () => {
+			fetches++;
+			if (fetches === 1) {
+				started.resolve();
+				await release.promise;
+			}
+			return new Response(
+				`data: ${JSON.stringify({ id: "chatcmpl-test", object: "chat.completion.chunk", created: 0, model: "deepseek-v4.1-flash-value", choices: [{ index: 0, delta: { role: "assistant", content: "ok" }, finish_reason: null }] })}\n\ndata: ${JSON.stringify({ id: "chatcmpl-test", object: "chat.completion.chunk", created: 0, model: "deepseek-v4.1-flash-value", choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`,
+				{ headers: { "content-type": "text/event-stream" } },
+			);
+		};
+
+		const first = stream(model, context(), { apiKey: "gw-bearer", fetch: fetchMock })
+			.result()
+			.catch(() => undefined);
+		await started.promise;
+		const waiting = nextLimiterWait("coralbricks-subscription");
+		const second = stream(model, context(), { apiKey: "gw-bearer", fetch: fetchMock })
+			.result()
+			.catch(() => undefined);
+		await waiting;
+		expect(fetches).toBe(1);
+		release.resolve();
+		await Promise.all([first, second]);
+		expect(fetches).toBe(2);
 	});
 });

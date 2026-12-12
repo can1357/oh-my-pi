@@ -66,7 +66,6 @@ import { GithubTool } from "./gh";
 import { GitlabTool } from "./gl";
 import { GlobTool } from "./glob";
 import { GrepTool } from "./grep";
-import { isSessionIrcEnabled } from "../irc/messaging";
 import { FindTool, isFindEnabled } from "./jfind";
 import { LearnTool } from "./learn";
 import { ManageSkillTool } from "./manage-skill";
@@ -80,6 +79,7 @@ import { type PlanProposalHandler, specialToolCommands } from "./resolve";
 import { SecurityScanTool } from "./security-scan";
 import { supportsExternalThinking, ThinkTool } from "./think";
 import { TodoTool } from "./todo";
+import { supportsVideoRead, VideoReadTool } from "./video-read";
 import { WriteTool } from "./write";
 import type * as VibeTools from "./vibe";
 import { WaitTool } from "./wait";
@@ -90,7 +90,6 @@ import {
 	cfgAskEnabled,
 	cfgAstEditEnabled,
 	cfgAstGrepEnabled,
-	cfgAsyncEnabled,
 	cfgCheckpointEnabled,
 	cfgDebugEnabled,
 	cfgFindEnabled,
@@ -98,7 +97,6 @@ import {
 	cfgGitlabEnabled,
 	cfgGlobEnabled,
 	cfgGrepEnabled,
-	cfgLaunchEnabled,
 	cfgSecurityEnabled,
 	cfgTodoEnabled,
 	cfgToolsCommands,
@@ -175,6 +173,8 @@ export interface FileChangeReport {
 export interface ToolSession {
 	/** Current working directory */
 	cwd: string;
+	/** Child checkout selected for this cwd at the last system-prompt build. Never starts discovery. */
+	getActiveRepoRoot?: () => string | undefined;
 	/** Agent-owned database references, released independently from other sessions. */
 	[DSM_REFERENCES]?: DsmReferenceOwner;
 	/** Cost gate of the session tree, forwarded to subagents. */
@@ -196,6 +196,14 @@ export interface ToolSession {
 	 * false for print, RPC, ACP, and subagent sessions. See `CreateAgentSessionOptions.tuiTranscript`.
 	 */
 	tuiTranscript?: boolean;
+	/** Allow ordinary bash/eval calls to promote after their foreground window (default true). */
+	timedPromotion?: boolean;
+	/** Inherited from the root host, including in subagents. Omitted by headless embeddings. */
+	readonly backgroundLifecycle?: "interactive" | "externalHost";
+	/** An external host that waits for shell jobs with a finite `timeout` (`-p --wait-async`). */
+	readonly waitShellJobs?: boolean;
+	/** A subagent that cannot hand off must finish its anonymous jobs. */
+	readonly strictJobScope?: boolean;
 	/** Whether this session has begun disposal. */
 	isDisposed?: () => boolean;
 	/**
@@ -309,9 +317,9 @@ export interface ToolSession {
 	outputSchemaMode?: StructuredSubagentSchemaMode;
 	/** Whether to include the yield tool by default */
 	requireYieldTool?: boolean;
-	/** Session starts with a prewalk hand-off armed. Keeps `todo` in yield-gated
-	 *  (subagent) registries: the prewalk plan nudge + todo gate need it. */
-	prewalkArmed?: boolean;
+	/** Prewalk claims `todo` (its plan nudge + todo gate need it): offered whatever `todo.enabled` says,
+	 *  including in yield-gated (subagent) registries. */
+	prewalkOwnsTodo?: boolean;
 	/**
 	 * Constrain the active set to the caller's explicit built-in names (plus a
 	 * required yield tool). Suppresses automatic tool-set expansion.
@@ -347,6 +355,7 @@ export interface ToolSession {
 				| "appendModelUsage"
 				| "getArtifactsDir"
 				| "getSessionStorageDirs"
+				| "getStorage"
 				| "branchNavigationRevision"
 				| "getRecapJournalPath"
 			>
@@ -470,6 +479,8 @@ export interface ToolSession {
 	mcpManager?: MCPManagerApi;
 	/** This session's view of {@link mcpManager}; subagents it spawns start from it. Unset for the owner. */
 	mcpToolScope?: MCPToolScope;
+	/** MCP servers this session is limited to (agent `mcp:`); absent = every server, empty = none. */
+	mcpServers?: readonly string[];
 	/** Brings this session's MCP tools up to its shared manager's current view; set for sessions following a manager they do not own (the owner is refreshed by the manager itself). */
 	syncMCPTools?: () => Promise<void>;
 	/** Local protocol root to propagate to nested subagents and eval-created agents. */
@@ -606,6 +617,15 @@ export interface ToolSession {
 	getTelemetry?: () => AgentTelemetryConfig | undefined;
 	/** Return image attachments visible to tools for resolving labels such as `Image #1`. */
 	getImageAttachments?: () => ImageAttachmentEntry[];
+	/** Resolve a session-authorized client `video_id` to its local video file path for `video_read`. */
+	resolveVideoAttachment?: (videoId: string) => string | undefined;
+	/** Total inline media bytes already in conversation history toward the 512 MiB `video_read` request limit. */
+	getVideoInlineMediaBytes?: () => number;
+	/** Persist a durable session copy of an attached or read video/audio file under `local://`. */
+	keepMediaFile?: (
+		absolutePath: string,
+		kind: "video" | "audio",
+	) => Promise<{ url: string; filePath: string } | undefined>;
 }
 
 export type ToolFactory = (session: ToolSession) => Tool | null | Promise<Tool | null>;
@@ -651,6 +671,7 @@ export const HIDDEN_TOOLS: Record<HiddenToolName, ToolFactory> = {
 	think: () => new ThinkTool(),
 	yield: s => new YieldTool(s),
 	goal: s => new GoalTool(s),
+	video_read: s => new VideoReadTool(s),
 };
 
 export type ToolName = BuiltinToolName;
@@ -717,6 +738,7 @@ async function buildBuiltinToolPlan(
 	const goalModeActive = !restrictToolNames && goalEnabled && session.getGoalModeState?.()?.enabled === true;
 	const externalThinkingActive =
 		cfgExternalThinking.get(session.settings) && supportsExternalThinking(session.getActiveModel?.());
+	const videoReadActive = !restrictToolNames && supportsVideoRead(session.getActiveModel?.());
 	if (goalModeActive && requestedTools && !requestedTools.includes("goal")) {
 		requestedTools.push("goal");
 	}
@@ -836,7 +858,7 @@ async function buildBuiltinToolPlan(
 		if (name === "eval") return allowEval;
 		if (name === "debug") return cfgDebugEnabled.get(session.settings);
 		if (name === "todo")
-			return (!includeYield || session.prewalkArmed === true) && cfgTodoEnabled.get(session.settings);
+			return session.prewalkOwnsTodo === true || (!includeYield && cfgTodoEnabled.get(session.settings));
 		if (name === "glob") return cfgGlobEnabled.get(session.settings);
 		if (name === "grep") return cfgGrepEnabled.get(session.settings);
 		if (name === "find") return isFindEnabled(session);
@@ -855,13 +877,6 @@ async function buildBuiltinToolPlan(
 				cfgCheckpointEnabled.get(session.settings) &&
 				((session.taskDepth ?? 0) === 0 || requestedTools !== undefined)
 			);
-		if (name === "wait") {
-			return (
-				cfgAsyncEnabled.get(session.settings) ||
-				(session.enableIrc !== false && isSessionIrcEnabled(session)) ||
-				cfgLaunchEnabled.get(session.settings)
-			);
-		}
 		if (name === "retain" || name === "recall" || name === "reflect") {
 			return ["hindsight", "mnemopi"].includes(cfgMemoryBackend.get(session.settings));
 		}
@@ -903,7 +918,11 @@ async function buildBuiltinToolPlan(
 		...(externalThinkingActive ? ["think"] : []),
 		...(includeYield ? ["yield"] : []),
 		...(goalModeActive ? ["goal"] : []),
+		...(videoReadActive ? ["video_read"] : []),
 	];
+	if (requestedTools && videoReadActive && !names.includes("video_read")) {
+		names.push("video_read");
+	}
 	return { requestedTools, names, isAllowed: isToolAllowed };
 }
 

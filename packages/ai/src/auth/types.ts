@@ -903,6 +903,39 @@ export type OAuthLoginController = OAuthController & {
 	onPrompt: (prompt: OAuthPrompt) => Promise<string>;
 };
 
+/** Tokens and account identity a {@link CredentialSource} lends; never a refresh token. */
+export type SourcedOAuthCredential = Omit<OAuthCredentials, "refresh">;
+
+/** One login a {@link CredentialSource} lends. */
+export interface SourcedCredential {
+	/**
+	 * Stable name of the login within its source (e.g. an upstream file name).
+	 * The row id derives from it, so session pins and blocks survive re-lists.
+	 */
+	key: string;
+	credential: SourcedOAuthCredential;
+}
+
+/**
+ * Lends OAuth logins that something else keeps fresh (a CLIProxyAPI server, a
+ * vault) to one provider's pool; registered with {@link CredentialsApi.setSource}.
+ * The logins rank, rotate, and get rate-limited like stored ones but live only
+ * in this process: omp never persists them, never sends them to an auth broker,
+ * and never refreshes them. When a lent token nears expiry or the provider
+ * rejects it, omp asks {@link CredentialSource.fetch} for the current one.
+ */
+export interface CredentialSource {
+	/** Every login the source lends now. Called on registration, every {@link CredentialSource.pollMs}, and on `credentials.revalidate()`. */
+	list(signal?: AbortSignal): Promise<SourcedCredential[]>;
+	/**
+	 * The source's current tokens for `key`, or `null` once it no longer lends
+	 * that login. A token equal to the one omp holds counts as no renewal.
+	 */
+	fetch(key: string, signal?: AbortSignal): Promise<SourcedOAuthCredential | null>;
+	/** Re-list interval in milliseconds; default 60 000. */
+	pollMs?: number;
+}
+
 /** Stored credential pool operations used by the AuthStorage facade. */
 export interface CredentialsApi {
 	/** Read the current credential snapshot generation. */
@@ -1027,6 +1060,14 @@ export interface CredentialsApi {
 	 * (the broker server's HTTP handler does this).
 	 */
 	snapshot(): AuthCredentialSnapshot;
+	/**
+	 * Lend `source`'s logins to `provider`'s pool, replacing the source it had
+	 * (see {@link CredentialSource}). A lent login for an account the store
+	 * already holds stays hidden behind the stored one. Main thread only.
+	 */
+	setSource(provider: string, source: CredentialSource): void;
+	/** Withdraw `provider`'s {@link CredentialSource} and the logins it lent. */
+	removeSource(provider: string): void;
 }
 
 /** Provider API-key resolution and runtime/configuration overrides. */
@@ -1369,6 +1410,8 @@ export interface UsageApi {
 	/** Fetch usage reports for configured providers, optionally restricted to one provider. */
 	reports(options?: {
 		provider?: Provider;
+		/** A periodic status refresh: only cached data for on-demand providers. */
+		background?: boolean;
 		baseUrlResolver?: (provider: Provider) => string | undefined;
 		signal?: AbortSignal;
 	}): Promise<UsageReport[] | null>;

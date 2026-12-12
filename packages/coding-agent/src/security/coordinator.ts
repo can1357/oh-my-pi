@@ -654,7 +654,7 @@ export class SecurityCoordinator {
 					userInitiated: false,
 				});
 				await session.waitForIdle();
-				// With `async.enabled`, `task` workers run in the background and the coordinator
+				// Nonblocking `task` workers run in the background and the coordinator
 				// may end its turn awaiting them; their delivered results wake it to publish. The
 				// run ends once nothing can wake it anymore. A publication ends the wait early,
 				// but the turn that published still finishes.

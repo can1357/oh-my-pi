@@ -296,6 +296,7 @@ describe("browser run cancellation", () => {
 			await second.track(async () => {
 				expect([firstOwn, firstReplaced, NativePromise]).not.toContain(Promise);
 				expect(Object.isFrozen(Promise)).toBe(false);
+				// oxlint-disable-next-line unicorn/no-single-promise-in-promise-methods -- the run's own Promise.all is under test
 				void Promise.all([facade.fail()]).catch(reason => {
 					throw reason;
 				});
@@ -355,7 +356,7 @@ describe("browser run cancellation", () => {
 
 	it("keeps a real worker alive through floated browser and continuation rejections", async () => {
 		vi.useRealTimers();
-		using directory = TempDir.createSync("@omp-browser-rejections-");
+		using directory = TempDir.createSync("omp-browser-rejections-");
 		const worker = directory.join("worker.ts");
 		await Bun.write(
 			worker,

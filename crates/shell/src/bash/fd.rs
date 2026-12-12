@@ -338,6 +338,20 @@ impl FdRef {
 		}
 	}
 
+	/// Original standard output slot, including a parent unit's replacement.
+	pub(crate) fn std_output(&self) -> Option<StdFd> {
+		match self.origin() {
+			FdOrigin::Std(fd @ (StdFd::Stdout | StdFd::Stderr)) => Some(fd),
+			FdOrigin::Host => self.unit_output(),
+			_ => None,
+		}
+	}
+
+	/// The output slot installed by a tracked unit, as opposed to a run stream.
+	pub(crate) fn unit_output(&self) -> Option<StdFd> {
+		self.0.state.lock().file_ref().and_then(File::unit_output)
+	}
+
 	/// Whether this descriptor leads to an observed visible run stream.
 	pub fn observes_output(&self) -> bool {
 		self

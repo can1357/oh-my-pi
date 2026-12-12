@@ -24,7 +24,7 @@ it("buildBinjaEnv disables plugins, prepends the API dir, copies BN_USER_DIRECTO
 
 // The shims are `#!/bin/sh` scripts standing in for a Python interpreter.
 describe.skipIf(process.platform === "win32")("Binary Ninja interpreter probe", () => {
-	const dir = TempDir.createSync("@binja-runtime-");
+	const dir = TempDir.createSync("binja-runtime-");
 	const install = dir.join("install");
 	const shims = {
 		ok: "exit 0",

@@ -131,6 +131,7 @@ export type AuthAvailabilityTable = Record<string, ProviderAuthAvailability>;
 /** `usage.reports` options on the wire. */
 export interface WireUsageReportsOptions {
 	provider?: Provider;
+	background?: boolean;
 	baseUrls?: BaseUrlTable;
 	signal?: AbortSignal;
 }
@@ -328,7 +329,7 @@ export type MainStreamSimple = (
  */
 export interface WireProviderConfig extends Omit<
 	ProviderConfigInput,
-	"streamSimple" | "stream" | "generateImage" | "webSearch" | "discoverModels" | "usage"
+	"streamSimple" | "stream" | "generateImage" | "webSearch" | "discoverModels" | "usage" | "credentials"
 > {
 	streamOnMain?: MainStreamSimple;
 	/** The provider `stream` hook, run on main like {@link streamOnMain}. */

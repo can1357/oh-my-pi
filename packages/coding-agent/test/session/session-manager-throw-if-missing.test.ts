@@ -4,7 +4,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 it("SessionManager.open with throwIfMissing fails closed on missing or empty files, without writing", async () => {
-	await using root = await TempDir.create("@pi-open-throw-missing-");
+	await using root = await TempDir.create("pi-open-throw-missing-");
 	const missing = path.join(root.path(), "missing.jsonl");
 	const empty = path.join(root.path(), "empty.jsonl");
 	await Bun.write(empty, "");
@@ -16,7 +16,7 @@ it("SessionManager.open with throwIfMissing fails closed on missing or empty fil
 });
 
 it("SessionManager.open still mints at a missing path without the flag, keeping --session working", async () => {
-	await using root = await TempDir.create("@pi-open-mint-default-");
+	await using root = await TempDir.create("pi-open-mint-default-");
 	const fresh = path.join(root.path(), "fresh.jsonl");
 	const manager = await SessionManager.open(fresh, undefined, undefined, { initialCwd: root.path() });
 	expect(manager.getSessionFile()).toBe(path.resolve(fresh));

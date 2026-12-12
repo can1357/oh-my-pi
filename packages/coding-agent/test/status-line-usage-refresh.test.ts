@@ -27,7 +27,7 @@ const USAGE_ONLY: Partial<StatusLineSettings> = {
 	separator: "powerline-thin",
 };
 
-type Fetch = (signal?: AbortSignal) => Promise<unknown>;
+type Fetch = (signal?: AbortSignal, background?: boolean) => Promise<unknown>;
 type Identity = { accountId: string; email?: string; orgId?: string };
 
 function session(fetchUsageReports: Fetch, provider = "anthropic", extra: StatusSessionStub = {}): AgentViewSession {
@@ -191,6 +191,36 @@ describe("status line usage refresh", () => {
 		expect(disposedCalls).toBe(0);
 	});
 
+	it.each(["google-ai-ultra", "anthropic"])(
+		"only allows Ultra probes after an Ultra turn while viewing %s",
+		async provider => {
+			let emit!: (event: { type: string }) => void;
+			let probes = 0;
+			const line = statusLine(
+				session(
+					async (_signal, background) => {
+						if (!background) probes++;
+						return [];
+					},
+					provider,
+					{
+						subscribe(listener: typeof emit) {
+							emit = listener;
+							return () => {};
+						},
+					},
+				),
+			);
+			await refresh(line);
+			await refresh(line, HOUR);
+			expect(probes).toBe(0);
+			emit({ type: "turn_end" });
+			await refresh(line);
+			await refresh(line, HOUR);
+			expect(probes).toBe(provider === "google-ai-ultra" ? 1 : 0);
+		},
+	);
+
 	it("backs off after the startup timeout when usage fetching hangs", async () => {
 		let calls = 0;
 		const line = statusLine(
@@ -290,7 +320,7 @@ describe("status line usage refresh", () => {
 
 		/** agent.db where the host records which saved resets it has warned about. */
 		function openStorage(): Promise<AgentStorage> {
-			noticeDir ??= TempDir.createSync("@omp-reset-notice-");
+			noticeDir ??= TempDir.createSync("omp-reset-notice-");
 			return AgentStorage.open(path.join(noticeDir.path(), "agent.db"));
 		}
 

@@ -41,10 +41,20 @@ discovery {
 		"nvfp4" "fp8" "fp4" "bf16" "int8" "int4" \
 		"thinking" "minimal" "low" "medium" "high" "xhigh" "free"
 	// Identity-preserving ONLY when recovering bundled metadata for a proxied
-	// id, never during canonical coalescing: Perplexity's `sonar-pro-search`
+	// id or matching catalog metrics (`int`/`tps`, so edits here change picker
+	// scores), never during canonical coalescing: Perplexity's `sonar-pro-search`
 	// is a distinct model from `sonar-pro`, while `claude-opus-4-6-search`
-	// on a proxy should still inherit upstream pricing/limits.
-	reference-only-trailing-marker "search"
+	// on a proxy should still inherit upstream pricing/limits. OpenRouter's
+	// `:tee` entries serve the base weights inside a trusted execution
+	// environment as a separately priced catalog entry, and Vertex AI names
+	// its managed open-model endpoints `<model>-maas`.
+	reference-only-trailing-marker "search" "tee" "maas"
+	// The reference-only markers naming a separately priced serving route of
+	// the model it serves: the frontier chart folds the route into that model,
+	// and custom-model cost fallback never borrows a price across one.
+	// `search` stays out: `sonar-pro-search` keeps its own point and a proxied
+	// `-search` id still inherits upstream pricing.
+	frontier-fold-trailing-marker "tee" "maas"
 	// Vendor-lineage tokens anchoring generator-side canonical-family
 	// extraction and attached-version separator insertion (`gpt5` -> `gpt-5`).
 	// Broader than class taxonomy on purpose: open-weight lineages without a

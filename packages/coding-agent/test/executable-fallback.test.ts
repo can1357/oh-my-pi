@@ -80,7 +80,7 @@ describe("executable fallback on unlinked binary", () => {
 	it.skipIf(process.platform !== "linux")(
 		"spawns a sameBuild worker from the running build, not the one renamed over the binary",
 		() => {
-			using dir = utils.TempDir.createSync("@omp-worker-running-build-");
+			using dir = utils.TempDir.createSync("omp-worker-running-build-");
 			const omp = path.join(dir.path(), "omp");
 			const upgrade = path.join(dir.path(), "omp.new");
 			// A private copy of this runtime stands in for the running compiled omp.
@@ -116,7 +116,7 @@ process.stdout.write(Bun.spawnSync([exe, "-e", "console.log('running build')"]).
 	it.skipIf(process.platform === "win32")(
 		"restarts through the stable launcher, not the versioned build it resolves to",
 		() => {
-			using dir = utils.TempDir.createSync("@omp-versioned-launcher-");
+			using dir = utils.TempDir.createSync("omp-versioned-launcher-");
 			const build = path.join(dir.path(), "installs", "19.4.2", "omp");
 			const latest = path.join(dir.path(), "installs", "latest");
 			fs.mkdirSync(path.dirname(build), { recursive: true });

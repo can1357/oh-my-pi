@@ -3,7 +3,10 @@
 use std::collections::BTreeSet;
 
 use super::{
-	format::HL_FILE_HASH_EXAMPLES,
+	format::{
+		HL_CUT_KEYWORD, HL_FILE_HASH_EXAMPLES, HL_GAP_AFTER, HL_GAP_BEFORE, HL_HEADER_COLON,
+		HL_PAYLOAD_REPLACE, HL_PUT_KEYWORD,
+	},
 	messages::{anchored_context_lines, format_context_rows, json_quote},
 };
 use crate::{
@@ -268,13 +271,21 @@ fn current_tag_advice(actual_file_hash: &str, offer_resend: bool) -> String {
 
 /// Diagnostic for input whose only content is a section header.
 ///
-/// With no ops to apply, it names the file's current tag to put them under. No
-/// rows are shown, so ops on rows the model has not seen still hit the
-/// seen-line guard.
+/// With no ops to apply, it names the file's current tag to put them under and
+/// the op forms that go there. No rows are shown, so ops on rows the model has
+/// not seen still hit the seen-line guard.
 pub fn format_header_only_message(path: &str, actual_file_hash: &str) -> String {
+	let put = HL_PUT_KEYWORD;
+	let cut = HL_CUT_KEYWORD;
+	let colon = HL_HEADER_COLON;
+	let (before, after) = (HL_GAP_BEFORE, HL_GAP_AFTER);
+	let payload = HL_PAYLOAD_REPLACE;
 	format!(
 		"Edit rejected for {path}: no ops follow the header; put them under this file's current \
-		 tag, #{actual_file_hash}."
+		 tag, #{actual_file_hash}. Each op goes on its own line below the header: `{put} \
+		 N.=M{colon}` replaces lines N-M and `{put} {before}N{colon}` or `{put} {after}N{colon}` \
+		 inserts before or after line N, each followed by `{payload}`-prefixed body rows; `{cut} \
+		 N.=M` deletes lines N-M."
 	)
 }
 

@@ -209,6 +209,47 @@ func (v *ImageContentDetail) UnmarshalJSON(data []byte) error {
 	return unknownValue("ImageContentDetail", s)
 }
 
+// Inline audio attachment carried in user or tool-result messages.
+type AudioContent struct {
+	// Base64-encoded audio bytes.
+	Data            string   `json:"data"`
+	MimeType        string   `json:"mimeType"`
+	Format          *string  `json:"format,omitempty"`
+	SampleRate      *float64 `json:"sampleRate,omitempty"`
+	DurationSeconds *float64 `json:"durationSeconds,omitempty"`
+	SourcePath      *string  `json:"sourcePath,omitempty"`
+	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
+	// Encoding writes them back, over a declared field with the same key.
+	Extra map[string]json.RawMessage `json:"-"`
+}
+
+func (v *AudioContent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "AudioContent", v.decodeFrom)
+}
+
+func (v *AudioContent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out AudioContent
+	d := fieldDecoder{raw: raw, owner: "AudioContent", open: true}
+	d.constant("type", "audio")
+	d.required("data", &out.Data)
+	d.required("mimeType", &out.MimeType)
+	d.optional("format", &out.Format)
+	d.optional("sampleRate", &out.SampleRate)
+	d.optional("durationSeconds", &out.DurationSeconds)
+	d.optional("sourcePath", &out.SourcePath)
+	out.Extra = d.rest()
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v AudioContent) MarshalJSON() ([]byte, error) {
+	type plain AudioContent
+	return encodeObject(plain(v), `"type":"audio"`, v.Extra)
+}
+
 type ToolCall struct {
 	ID               string                     `json:"id"`
 	Name             string                     `json:"name"`
@@ -325,6 +366,7 @@ type UserContentVariant interface {
 
 func (TextContent) isUserContent()  {}
 func (ImageContent) isUserContent() {}
+func (AudioContent) isUserContent() {}
 
 func (v UserContent) MarshalJSON() ([]byte, error) {
 	return encodeVariant("UserContent", v.Value)
@@ -345,6 +387,8 @@ func (v *UserContent) decodeFrom(raw map[string]json.RawMessage) error {
 		value, err = decodeVariant[TextContent](raw)
 	case "image":
 		value, err = decodeVariant[ImageContent](raw)
+	case "audio":
+		value, err = decodeVariant[AudioContent](raw)
 	default:
 		return unknownValue("UserContent.type", tag)
 	}
@@ -500,6 +544,8 @@ type Usage struct {
 	Aiu             map[string]json.RawMessage `json:"aiu,omitempty"`
 	// The model reports AI credits and this call's billing frame never arrived.
 	AiuMissing *bool `json:"aiuMissing,omitempty"`
+	// The provider reported no token counts: they and `cost` are unknown, not zero.
+	TokensMissing *bool `json:"tokensMissing,omitempty"`
 	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
 	// Encoding writes them back, over a declared field with the same key.
 	Extra map[string]json.RawMessage `json:"-"`
@@ -527,6 +573,7 @@ func (v *Usage) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("credits", &out.Credits)
 	d.optional("aiu", &out.Aiu)
 	d.optional("aiuMissing", &out.AiuMissing)
+	d.optional("tokensMissing", &out.TokensMissing)
 	out.Extra = d.rest()
 	if d.err != nil {
 		return d.err
@@ -1701,12 +1748,13 @@ func (v *AssistantMessageEvent) decodeFrom(raw map[string]json.RawMessage) error
 type Effort string
 
 const (
-	EffortMinimal Effort = "minimal"
-	EffortLow     Effort = "low"
-	EffortMedium  Effort = "medium"
-	EffortHigh    Effort = "high"
-	EffortXhigh   Effort = "xhigh"
-	EffortMax     Effort = "max"
+	EffortMinimal    Effort = "minimal"
+	EffortLow        Effort = "low"
+	EffortMedium     Effort = "medium"
+	EffortHigh       Effort = "high"
+	EffortXhigh      Effort = "xhigh"
+	EffortMax        Effort = "max"
+	EffortPersistent Effort = "persistent"
 )
 
 func (v *Effort) UnmarshalJSON(data []byte) error {
@@ -1715,7 +1763,7 @@ func (v *Effort) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch value := Effort(s); value {
-	case EffortMinimal, EffortLow, EffortMedium, EffortHigh, EffortXhigh, EffortMax:
+	case EffortMinimal, EffortLow, EffortMedium, EffortHigh, EffortXhigh, EffortMax, EffortPersistent:
 		*v = value
 		return nil
 	}
@@ -1726,14 +1774,15 @@ func (v *Effort) UnmarshalJSON(data []byte) error {
 type ThinkingLevel string
 
 const (
-	ThinkingLevelInherit ThinkingLevel = "inherit"
-	ThinkingLevelOff     ThinkingLevel = "off"
-	ThinkingLevelMinimal ThinkingLevel = "minimal"
-	ThinkingLevelLow     ThinkingLevel = "low"
-	ThinkingLevelMedium  ThinkingLevel = "medium"
-	ThinkingLevelHigh    ThinkingLevel = "high"
-	ThinkingLevelXhigh   ThinkingLevel = "xhigh"
-	ThinkingLevelMax     ThinkingLevel = "max"
+	ThinkingLevelInherit    ThinkingLevel = "inherit"
+	ThinkingLevelOff        ThinkingLevel = "off"
+	ThinkingLevelMinimal    ThinkingLevel = "minimal"
+	ThinkingLevelLow        ThinkingLevel = "low"
+	ThinkingLevelMedium     ThinkingLevel = "medium"
+	ThinkingLevelHigh       ThinkingLevel = "high"
+	ThinkingLevelXhigh      ThinkingLevel = "xhigh"
+	ThinkingLevelMax        ThinkingLevel = "max"
+	ThinkingLevelPersistent ThinkingLevel = "persistent"
 )
 
 func (v *ThinkingLevel) UnmarshalJSON(data []byte) error {
@@ -1742,7 +1791,7 @@ func (v *ThinkingLevel) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch value := ThinkingLevel(s); value {
-	case ThinkingLevelInherit, ThinkingLevelOff, ThinkingLevelMinimal, ThinkingLevelLow, ThinkingLevelMedium, ThinkingLevelHigh, ThinkingLevelXhigh, ThinkingLevelMax:
+	case ThinkingLevelInherit, ThinkingLevelOff, ThinkingLevelMinimal, ThinkingLevelLow, ThinkingLevelMedium, ThinkingLevelHigh, ThinkingLevelXhigh, ThinkingLevelMax, ThinkingLevelPersistent:
 		*v = value
 		return nil
 	}
@@ -1753,15 +1802,16 @@ func (v *ThinkingLevel) UnmarshalJSON(data []byte) error {
 type ConfiguredThinkingLevel string
 
 const (
-	ConfiguredThinkingLevelAuto    ConfiguredThinkingLevel = "auto"
-	ConfiguredThinkingLevelInherit ConfiguredThinkingLevel = "inherit"
-	ConfiguredThinkingLevelOff     ConfiguredThinkingLevel = "off"
-	ConfiguredThinkingLevelMinimal ConfiguredThinkingLevel = "minimal"
-	ConfiguredThinkingLevelLow     ConfiguredThinkingLevel = "low"
-	ConfiguredThinkingLevelMedium  ConfiguredThinkingLevel = "medium"
-	ConfiguredThinkingLevelHigh    ConfiguredThinkingLevel = "high"
-	ConfiguredThinkingLevelXhigh   ConfiguredThinkingLevel = "xhigh"
-	ConfiguredThinkingLevelMax     ConfiguredThinkingLevel = "max"
+	ConfiguredThinkingLevelAuto       ConfiguredThinkingLevel = "auto"
+	ConfiguredThinkingLevelInherit    ConfiguredThinkingLevel = "inherit"
+	ConfiguredThinkingLevelOff        ConfiguredThinkingLevel = "off"
+	ConfiguredThinkingLevelMinimal    ConfiguredThinkingLevel = "minimal"
+	ConfiguredThinkingLevelLow        ConfiguredThinkingLevel = "low"
+	ConfiguredThinkingLevelMedium     ConfiguredThinkingLevel = "medium"
+	ConfiguredThinkingLevelHigh       ConfiguredThinkingLevel = "high"
+	ConfiguredThinkingLevelXhigh      ConfiguredThinkingLevel = "xhigh"
+	ConfiguredThinkingLevelMax        ConfiguredThinkingLevel = "max"
+	ConfiguredThinkingLevelPersistent ConfiguredThinkingLevel = "persistent"
 )
 
 func (v *ConfiguredThinkingLevel) UnmarshalJSON(data []byte) error {
@@ -1770,7 +1820,7 @@ func (v *ConfiguredThinkingLevel) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch value := ConfiguredThinkingLevel(s); value {
-	case ConfiguredThinkingLevelAuto, ConfiguredThinkingLevelInherit, ConfiguredThinkingLevelOff, ConfiguredThinkingLevelMinimal, ConfiguredThinkingLevelLow, ConfiguredThinkingLevelMedium, ConfiguredThinkingLevelHigh, ConfiguredThinkingLevelXhigh, ConfiguredThinkingLevelMax:
+	case ConfiguredThinkingLevelAuto, ConfiguredThinkingLevelInherit, ConfiguredThinkingLevelOff, ConfiguredThinkingLevelMinimal, ConfiguredThinkingLevelLow, ConfiguredThinkingLevelMedium, ConfiguredThinkingLevelHigh, ConfiguredThinkingLevelXhigh, ConfiguredThinkingLevelMax, ConfiguredThinkingLevelPersistent:
 		*v = value
 		return nil
 	}
@@ -2630,6 +2680,37 @@ func (v *SessionState) decodeFrom(raw map[string]json.RawMessage) error {
 	return nil
 }
 
+type PublishedShellJob struct {
+	ID          string   `json:"id"`
+	Token       int64    `json:"token"`
+	Label       string   `json:"label"`
+	ObserveOnly bool     `json:"observeOnly"`
+	Streams     bool     `json:"streams"`
+	Pid         *int64   `json:"pid,omitempty"`
+	DeadlineAt  *float64 `json:"deadlineAt,omitempty"`
+}
+
+func (v *PublishedShellJob) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "PublishedShellJob", v.decodeFrom)
+}
+
+func (v *PublishedShellJob) decodeFrom(raw map[string]json.RawMessage) error {
+	var out PublishedShellJob
+	d := fieldDecoder{raw: raw, owner: "PublishedShellJob"}
+	d.required("id", &out.ID)
+	d.required("token", &out.Token)
+	d.required("label", &out.Label)
+	d.required("observeOnly", &out.ObserveOnly)
+	d.required("streams", &out.Streams)
+	d.optional("pid", &out.Pid)
+	d.optional("deadlineAt", &out.DeadlineAt)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
 type BashResult struct {
 	Output      string `json:"output"`
 	Cancelled   bool   `json:"cancelled"`
@@ -2638,8 +2719,10 @@ type BashResult struct {
 	TotalBytes  int64  `json:"totalBytes"`
 	OutputLines int64  `json:"outputLines"`
 	OutputBytes int64  `json:"outputBytes"`
-	ExitCode    *int64 `json:"exitCode,omitempty"`
-	TimedOut    *bool  `json:"timedOut,omitempty"`
+	// Jobs the command left running, independent of its own exit code.
+	BackgroundJobs []PublishedShellJob `json:"backgroundJobs,omitempty"`
+	ExitCode       *int64              `json:"exitCode,omitempty"`
+	TimedOut       *bool               `json:"timedOut,omitempty"`
 	// The shell stopped delivering output before the command's output ended, so `output` lacks its tail; `exitCode` is still the command's own.
 	OutputIncomplete    *bool   `json:"outputIncomplete,omitempty"`
 	ArtifactID          *string `json:"artifactId,omitempty"`
@@ -2686,6 +2769,7 @@ func (v *BashResult) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("totalBytes", &out.TotalBytes)
 	d.required("outputLines", &out.OutputLines)
 	d.required("outputBytes", &out.OutputBytes)
+	d.optional("backgroundJobs", &out.BackgroundJobs)
 	d.optional("exitCode", &out.ExitCode)
 	d.optional("timedOut", &out.TimedOut)
 	d.optional("outputIncomplete", &out.OutputIncomplete)
@@ -3038,6 +3122,7 @@ type RestoredQueuedMessage struct {
 	Text     string          `json:"text"`
 	RichText json.RawMessage `json:"richText,omitempty"`
 	Images   []ImageContent  `json:"images,omitempty"`
+	Audios   []AudioContent  `json:"audios,omitempty"`
 }
 
 func (v *RestoredQueuedMessage) UnmarshalJSON(data []byte) error {
@@ -3050,6 +3135,7 @@ func (v *RestoredQueuedMessage) decodeFrom(raw map[string]json.RawMessage) error
 	d.required("text", &out.Text)
 	d.optional("richText", &out.RichText)
 	d.optional("images", &out.Images)
+	d.optional("audios", &out.Audios)
 	if d.err != nil {
 		return d.err
 	}
@@ -3239,6 +3325,8 @@ type SessionStats struct {
 	Cost              float64         `json:"cost"`
 	SessionFile       *string         `json:"sessionFile,omitempty"`
 	Credits           *SessionCredits `json:"credits,omitempty"`
+	// Calls whose provider reported no token counts: `tokens` and `cost` undercount them.
+	TokensMissingCalls *int64 `json:"tokensMissingCalls,omitempty"`
 	// Server-reported AI credits of the session and its subagent tree.
 	Aiu          *SessionAiu        `json:"aiu,omitempty"`
 	RoutedModels map[string]float64 `json:"routedModels,omitempty"`
@@ -3265,6 +3353,7 @@ func (v *SessionStats) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("cost", &out.Cost)
 	d.optional("sessionFile", &out.SessionFile)
 	d.optional("credits", &out.Credits)
+	d.optional("tokensMissingCalls", &out.TokensMissingCalls)
 	d.optional("aiu", &out.Aiu)
 	d.optional("routedModels", &out.RoutedModels)
 	d.optional("editRejections", &out.EditRejections)
@@ -3775,6 +3864,8 @@ const (
 	AutoCompactionActionRemote      AutoCompactionAction = "remote"
 	AutoCompactionActionHandoff     AutoCompactionAction = "handoff"
 	AutoCompactionActionShake       AutoCompactionAction = "shake"
+	AutoCompactionActionSpotlight   AutoCompactionAction = "spotlight"
+	AutoCompactionActionSmolscan    AutoCompactionAction = "smolscan"
 	AutoCompactionActionSnapcompact AutoCompactionAction = "snapcompact"
 )
 
@@ -3784,7 +3875,7 @@ func (v *AutoCompactionAction) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch value := AutoCompactionAction(s); value {
-	case AutoCompactionActionContextFull, AutoCompactionActionRemote, AutoCompactionActionHandoff, AutoCompactionActionShake, AutoCompactionActionSnapcompact:
+	case AutoCompactionActionContextFull, AutoCompactionActionRemote, AutoCompactionActionHandoff, AutoCompactionActionShake, AutoCompactionActionSpotlight, AutoCompactionActionSmolscan, AutoCompactionActionSnapcompact:
 		*v = value
 		return nil
 	}
@@ -4607,6 +4698,56 @@ func (v AdvisorYieldedEvent) MarshalJSON() ([]byte, error) {
 	return encodeObject(plain(v), `"type":"advisor_yielded"`, nil)
 }
 
+// The primary loop is parked at a turn boundary until its advisors catch up on review.
+type AdvisorCatchupStartEvent struct {
+	// Named advisors being waited on; the default advisor is not listed.
+	Advisors []string `json:"advisors"`
+}
+
+func (v *AdvisorCatchupStartEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "AdvisorCatchupStartEvent", v.decodeFrom)
+}
+
+func (v *AdvisorCatchupStartEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out AdvisorCatchupStartEvent
+	d := fieldDecoder{raw: raw, owner: "AdvisorCatchupStartEvent"}
+	d.constant("type", "advisor_catchup_start")
+	d.required("advisors", &out.Advisors)
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v AdvisorCatchupStartEvent) MarshalJSON() ([]byte, error) {
+	type plain AdvisorCatchupStartEvent
+	return encodeObject(plain(v), `"type":"advisor_catchup_start"`, nil)
+}
+
+// The wait announced by the matching `advisor_catchup_start` ended.
+type AdvisorCatchupEndEvent struct{}
+
+func (v *AdvisorCatchupEndEvent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "AdvisorCatchupEndEvent", v.decodeFrom)
+}
+
+func (v *AdvisorCatchupEndEvent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out AdvisorCatchupEndEvent
+	d := fieldDecoder{raw: raw, owner: "AdvisorCatchupEndEvent"}
+	d.constant("type", "advisor_catchup_end")
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v AdvisorCatchupEndEvent) MarshalJSON() ([]byte, error) {
+	type plain AdvisorCatchupEndEvent
+	return encodeObject(plain(v), `"type":"advisor_catchup_end"`, nil)
+}
+
 // Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`.
 type TtsrTriggeredEvent struct {
 	Rules []map[string]json.RawMessage `json:"rules"`
@@ -4866,6 +5007,8 @@ func (ModelChangedEvent) isRpcAgentEvent()           {}
 func (ConfigWarningsChangedEvent) isRpcAgentEvent()  {}
 func (AdvisorCostChangedEvent) isRpcAgentEvent()     {}
 func (AdvisorYieldedEvent) isRpcAgentEvent()         {}
+func (AdvisorCatchupStartEvent) isRpcAgentEvent()    {}
+func (AdvisorCatchupEndEvent) isRpcAgentEvent()      {}
 func (TtsrTriggeredEvent) isRpcAgentEvent()          {}
 func (TodoReminderEvent) isRpcAgentEvent()           {}
 func (TodoAutoClearEvent) isRpcAgentEvent()          {}
@@ -4945,6 +5088,10 @@ func (v *RpcAgentEvent) decodeFrom(raw map[string]json.RawMessage) error {
 		value, err = decodeVariant[AdvisorCostChangedEvent](raw)
 	case "advisor_yielded":
 		value, err = decodeVariant[AdvisorYieldedEvent](raw)
+	case "advisor_catchup_start":
+		value, err = decodeVariant[AdvisorCatchupStartEvent](raw)
+	case "advisor_catchup_end":
+		value, err = decodeVariant[AdvisorCatchupEndEvent](raw)
 	case "ttsr_triggered":
 		value, err = decodeVariant[TtsrTriggeredEvent](raw)
 	case "todo_reminder":
@@ -5929,7 +6076,9 @@ type SelectUiRequest struct {
 	CheckedIndices []int64 `json:"checkedIndices,omitempty"`
 	// Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set.
 	MarkableCount *int64 `json:"markableCount,omitempty"`
-	Timeout       *int64 `json:"timeout,omitempty"`
+	// The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise.
+	Approval *bool  `json:"approval,omitempty"`
+	Timeout  *int64 `json:"timeout,omitempty"`
 }
 
 func (v *SelectUiRequest) UnmarshalJSON(data []byte) error {
@@ -5949,6 +6098,7 @@ func (v *SelectUiRequest) decodeFrom(raw map[string]json.RawMessage) error {
 	d.optional("selectionMarker", &out.SelectionMarker)
 	d.optional("checkedIndices", &out.CheckedIndices)
 	d.optional("markableCount", &out.MarkableCount)
+	d.optional("approval", &out.Approval)
 	d.optional("timeout", &out.Timeout)
 	if d.err != nil {
 		return d.err
@@ -7147,6 +7297,8 @@ func (ModelChangedEvent) isRpcNotification()            {}
 func (ConfigWarningsChangedEvent) isRpcNotification()   {}
 func (AdvisorCostChangedEvent) isRpcNotification()      {}
 func (AdvisorYieldedEvent) isRpcNotification()          {}
+func (AdvisorCatchupStartEvent) isRpcNotification()     {}
+func (AdvisorCatchupEndEvent) isRpcNotification()       {}
 func (TtsrTriggeredEvent) isRpcNotification()           {}
 func (TodoReminderEvent) isRpcNotification()            {}
 func (TodoAutoClearEvent) isRpcNotification()           {}
@@ -7263,6 +7415,10 @@ func (v *RpcNotification) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[AdvisorCostChangedEvent](raw)
 	case "advisor_yielded":
 		value, err = decodeVariant[AdvisorYieldedEvent](raw)
+	case "advisor_catchup_start":
+		value, err = decodeVariant[AdvisorCatchupStartEvent](raw)
+	case "advisor_catchup_end":
+		value, err = decodeVariant[AdvisorCatchupEndEvent](raw)
 	case "ttsr_triggered":
 		value, err = decodeVariant[TtsrTriggeredEvent](raw)
 	case "todo_reminder":
@@ -7352,6 +7508,8 @@ func (ModelChangedEvent) isRpcServerFrame()            {}
 func (ConfigWarningsChangedEvent) isRpcServerFrame()   {}
 func (AdvisorCostChangedEvent) isRpcServerFrame()      {}
 func (AdvisorYieldedEvent) isRpcServerFrame()          {}
+func (AdvisorCatchupStartEvent) isRpcServerFrame()     {}
+func (AdvisorCatchupEndEvent) isRpcServerFrame()       {}
 func (TtsrTriggeredEvent) isRpcServerFrame()           {}
 func (TodoReminderEvent) isRpcServerFrame()            {}
 func (TodoAutoClearEvent) isRpcServerFrame()           {}
@@ -7478,6 +7636,10 @@ func (v *RpcServerFrame) UnmarshalJSON(data []byte) error {
 		value, err = decodeVariant[AdvisorCostChangedEvent](raw)
 	case "advisor_yielded":
 		value, err = decodeVariant[AdvisorYieldedEvent](raw)
+	case "advisor_catchup_start":
+		value, err = decodeVariant[AdvisorCatchupStartEvent](raw)
+	case "advisor_catchup_end":
+		value, err = decodeVariant[AdvisorCatchupEndEvent](raw)
 	case "ttsr_triggered":
 		value, err = decodeVariant[TtsrTriggeredEvent](raw)
 	case "todo_reminder":

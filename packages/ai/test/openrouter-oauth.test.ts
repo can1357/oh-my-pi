@@ -4,14 +4,20 @@ import { captureFetch, expectBearerProbe, loginWith } from "./helpers/uai9";
 const KEY_EXCHANGE_URL = "https://openrouter.ai/api/v1/auth/keys";
 const REGISTERED_PORT = 54549;
 
-/** Windows reserves dynamic port ranges (WinNAT/Hyper-V) that can cover the registered port. */
+/**
+ * Windows reserves dynamic port ranges (WinNAT/Hyper-V) that can cover the registered port, and any
+ * local process may hold it on one loopback stack. Probe both stacks the callback server binds:
+ * `localhost` alone resolves to `::1` and misses an IPv4-only holder of the port.
+ */
 function canBind(port: number): boolean {
-	try {
-		Bun.serve({ port, hostname: "localhost", fetch: () => new Response() }).stop(true);
-		return true;
-	} catch {
-		return false;
-	}
+	return ["127.0.0.1", "::1"].every(hostname => {
+		try {
+			Bun.serve({ port, hostname, fetch: () => new Response() }).stop(true);
+			return true;
+		} catch {
+			return false;
+		}
+	});
 }
 
 describe("OpenRouter OAuth flow", () => {
