@@ -216,6 +216,26 @@ function seriesColors(
 	return picked;
 }
 
+/** Program stylesheet (TSP `s`) carrying the figure series colors to Tern. */
+export const FIGURE_SERIES_SHEET = "omp-figure-series";
+
+/** Hue turns (degrees) of series 2…6 from the accent: a triad first, then the hues between. */
+const SERIES_TURNS = [120, 240, 60, 180, 300] as const;
+/** Least OKLCH chroma of a turned series color, so a gray accent still yields hues. */
+const SERIES_MIN_CHROMA = 0.12;
+
+/**
+ * The {@link FIGURE_SERIES_SHEET}. Tern draws a figure's `var(--c1)`…`var(--c6)` from its `--fig-c1`…`--fig-c6`,
+ * the theme's six syntax colors, which repeat in many built-in themes (titanium's keyword and type colors are one
+ * blue, dark-retro's are three ambers), so a reply's charts and ```svg figures drew several series in one color
+ * there. The sheet keeps series 1 the accent Tern shows and turns it around the hue wheel at the accent's lightness
+ * for the rest: apart in every theme, and following Tern's theme and its switches without a resend. `--fig-c*`
+ * are Tern's own variables on `.sf-md` and `.sf-image`, not a documented styling hook.
+ */
+export const FIGURE_SERIES_CSS = `.sf-md,.sf-image{--fig-c1:var(--omp-accent,var(--accent));${SERIES_TURNS.map(
+	(turn, at) => `--fig-c${at + 2}:oklch(from var(--fig-c1) l max(c,${SERIES_MIN_CHROMA}) calc(h + ${turn}))`,
+).join(";")}}`;
+
 /**
  * An SVG ready to draw in a theme: `var(--token)` colors resolved from the
  * palette, and the root given the text color (`currentColor`), a sans-serif
