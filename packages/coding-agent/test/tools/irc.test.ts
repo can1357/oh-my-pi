@@ -5,6 +5,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { IrcBus, type IrcBusApi } from "@oh-my-pi/pi-coding-agent/irc/bus";
 import { executeSend } from "@oh-my-pi/pi-coding-agent/irc/messaging";
 import { type IrcDeliveryReceipt, type IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
+import { USER_AWAIT_ID } from "@oh-my-pi/pi-coding-agent/registry/agent-awaits";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -587,6 +588,32 @@ describe("IRC", () => {
 			relay.resolve();
 			expect((await wait.waiting).details).toMatchObject({ op: "wait", interrupted: true });
 			expect(main.delivered.map(msg => msg.body)).toEqual(["all green"]);
+		});
+
+		it.each([
+			["Main", "you"],
+			[USER_AWAIT_ID, "the user"],
+		])("ends a reply wait when the live turn blocks on %s with its relay pending", async (target, expected) => {
+			const { session } = createRealSession();
+			sessions.push(session);
+			session.agent.state.isStreaming = true;
+			const relay = Promise.withResolvers<void>();
+			session.trackIrcReply(relay.promise);
+			registry.register({ id: "0-Live", displayName: "task", kind: "sub", session, status: "running" });
+			Object.assign(registerFake("Main", "main").session, { hasIrcInterrupts: () => false });
+			await send("Main", "0-Live", "status?");
+			const wait = mainWait();
+			await settleUntil(() => registry.awaits.waitersOn("0-Live").length > 0, "Main to wait for 0-Live");
+
+			const release = registry.awaits.hold("0-Live", [target], { interruptible: false });
+			try {
+				await settleUntil(wait.settled, `the block on ${target} to end the wait before the relay settles`);
+				expect(textOf(await wait.waiting)).toContain(`\`0-Live\` is waiting on ${expected}`);
+			} finally {
+				release();
+				session.agent.state.isStreaming = false;
+				relay.resolve();
+			}
 		});
 
 		it("keeps a wait for an agent live when it began until its turn's relayed reply is out", async () => {

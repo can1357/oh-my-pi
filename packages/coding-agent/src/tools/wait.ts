@@ -599,7 +599,11 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 					// A woken agent's automatic reply (its turn's relayed output) goes out after the turn settles idle,
 					// which the registry reports first: none can come only once those relays are through. A relay that
 					// fails (its session's link closed) sends nothing, so it counts as through.
-					relays = asked.map(id => messaging.registry.get(id)?.session?.waitForIrcReplies());
+					relays = asked.map(id => {
+						const session = messaging.registry.get(id)?.session;
+						// A live turn blocked on the caller or user cannot finish its relay until they act.
+						return session?.isStreaming ? undefined : session?.waitForIrcReplies();
+					});
 				} catch (error) {
 					// The next change checks again; the reply wait's window ends it otherwise.
 					skipLateRead(error, "Reply check");
