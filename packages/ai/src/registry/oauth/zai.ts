@@ -47,18 +47,21 @@ function isSuccessCode(code: unknown): boolean {
 }
 
 /**
- * The failure message carries the envelope code: Z.ai rejects an expired biz
- * token with HTTP 200 and `code: 401`, and that status is what marks the
- * stored session as dead instead of retrying it.
+ * Z.ai rejects an expired biz token with HTTP 200 and `code: 401`. That code
+ * marks the failure `definitive`, so the stored session is disabled instead of
+ * retried whatever `msg` says.
  */
 function unwrapEnvelope(body: unknown, operation: string, kind: ZaiTokenStage): unknown {
 	if (body && typeof body === "object" && ("code" in body || "success" in body)) {
 		const envelope = body as { code?: unknown; msg?: string; data?: unknown; success?: unknown };
 		if (envelope.success === false || !isSuccessCode(envelope.code)) {
-			const code = envelope.code == null ? "" : ` (code ${String(envelope.code)})`;
-			throw new AIError.OAuthError(`Z.ai ${operation} failed: ${envelope.msg ?? "no message"}${code}`, {
+			const code = envelope.code == null ? undefined : String(envelope.code);
+			const suffix = code === undefined ? "" : ` (code ${code})`;
+			throw new AIError.OAuthError(`Z.ai ${operation} failed: ${envelope.msg ?? "no message"}${suffix}`, {
 				kind,
 				provider: "zai",
+				code,
+				definitive: code === "401" ? true : undefined,
 			});
 		}
 		return "data" in envelope ? envelope.data : envelope;
@@ -66,11 +69,21 @@ function unwrapEnvelope(body: unknown, operation: string, kind: ZaiTokenStage): 
 	return body;
 }
 
-async function getJson(url: string, headers: Record<string, string>, fetchImpl: FetchImpl): Promise<unknown> {
+function requestSignal(signal: AbortSignal | undefined): AbortSignal {
+	const timeout = AbortSignal.timeout(30_000);
+	return signal ? AbortSignal.any([signal, timeout]) : timeout;
+}
+
+async function getJson(
+	url: string,
+	headers: Record<string, string>,
+	fetchImpl: FetchImpl,
+	signal: AbortSignal | undefined,
+): Promise<unknown> {
 	const response = await fetchImpl(url, {
 		method: "GET",
 		headers,
-		signal: AbortSignal.timeout(30_000),
+		signal: requestSignal(signal),
 	});
 	const responseBody = await response.text();
 	if (!response.ok) {
@@ -87,12 +100,13 @@ async function postJson(
 	body: Record<string, string | number>,
 	headers: Record<string, string>,
 	fetchImpl: FetchImpl,
+	signal: AbortSignal | undefined,
 ): Promise<unknown> {
 	const response = await fetchImpl(url, {
 		method: "POST",
 		headers: { ...headers, "Content-Type": "application/json" },
 		body: JSON.stringify(body),
-		signal: AbortSignal.timeout(30_000),
+		signal: requestSignal(signal),
 	});
 	const responseBody = await response.text();
 	if (!response.ok) {
@@ -125,9 +139,13 @@ function trimmedString(value: unknown): string | undefined {
  * ZCode's business-login endpoint. The biz APIs reject the raw OAuth token;
  * they require this token.
  */
-async function businessLogin(oauthAccessToken: string, fetchImpl: FetchImpl): Promise<string> {
+async function businessLogin(
+	oauthAccessToken: string,
+	fetchImpl: FetchImpl,
+	signal: AbortSignal | undefined,
+): Promise<string> {
 	const data = unwrapEnvelope(
-		await postJson(BUSINESS_LOGIN_URL, { token: oauthAccessToken }, {}, fetchImpl),
+		await postJson(BUSINESS_LOGIN_URL, { token: oauthAccessToken }, {}, fetchImpl, signal),
 		"business login",
 		"token-exchange",
 	) as { access_token?: unknown; accessToken?: unknown } | undefined;
@@ -162,11 +180,16 @@ interface ProjectToken {
  * Coding Plan key → POST its ID to `access_tokens`. The key is resolved on
  * every call, so a key deleted in the console is recreated on the next refresh.
  */
-async function issueProjectToken(bizToken: string, fetchImpl: FetchImpl, kind: ZaiTokenStage): Promise<ProjectToken> {
+async function issueProjectToken(
+	bizToken: string,
+	fetchImpl: FetchImpl,
+	kind: ZaiTokenStage,
+	signal: AbortSignal | undefined,
+): Promise<ProjectToken> {
 	const auth = { Authorization: `Bearer ${bizToken}` };
 
 	const customer = unwrapEnvelope(
-		await getJson(`${BIZ_BASE}/api/biz/customer/getCustomerInfo`, auth, fetchImpl),
+		await getJson(`${BIZ_BASE}/api/biz/customer/getCustomerInfo`, auth, fetchImpl, signal),
 		"customer lookup",
 		kind,
 	) as { organizations?: ZaiOrganization[] } | undefined;
@@ -184,13 +207,13 @@ async function issueProjectToken(bizToken: string, fetchImpl: FetchImpl, kind: Z
 	}
 
 	const keysUrl = `${BIZ_BASE}/api/biz/v1/organization/${organizationId}/projects/${projectId}/api_keys`;
-	const existing = asKeyArray(unwrapEnvelope(await getJson(keysUrl, auth, fetchImpl), "api key list", kind)).find(
-		key => key.name === KEY_NAME,
-	);
+	const existing = asKeyArray(
+		unwrapEnvelope(await getJson(keysUrl, auth, fetchImpl, signal), "api key list", kind),
+	).find(key => key.name === KEY_NAME);
 	const keyRecord =
 		existing ??
 		(unwrapEnvelope(
-			await postJson(keysUrl, { name: KEY_NAME, usageScene: CODING_PLAN_USAGE_SCENE }, auth, fetchImpl),
+			await postJson(keysUrl, { name: KEY_NAME, usageScene: CODING_PLAN_USAGE_SCENE }, auth, fetchImpl, signal),
 			"api key create",
 			kind,
 		) as Record<string, unknown> | undefined);
@@ -212,6 +235,7 @@ async function issueProjectToken(bizToken: string, fetchImpl: FetchImpl, kind: Z
 			{ clientType: "zcode", clientVersion: ZCODE_CLIENT_VERSION },
 			auth,
 			fetchImpl,
+			signal,
 		),
 		"project token",
 		kind,
@@ -232,22 +256,23 @@ async function issueProjectToken(bizToken: string, fetchImpl: FetchImpl, kind: Z
 
 /** Replaces the short-lived OAuth token with a project token and keeps the biz token to issue the next one. */
 export const zaiProjectTokenHook: AfterExchangeHook = async (credentials, context) => {
-	const bizToken = await businessLogin(credentials.access, context.fetch);
+	const bizToken = await businessLogin(credentials.access, context.fetch, context.signal);
 	return {
 		...credentials,
-		...(await issueProjectToken(bizToken, context.fetch, "token-exchange")),
+		...(await issueProjectToken(bizToken, context.fetch, "token-exchange", context.signal)),
 		refresh: bizToken,
 	};
 };
 
 /** Issues the next project token from the stored biz token. Z.ai offers no biz-token refresh, so its expiry ends the session. */
-export const refreshZaiProjectTokenHook: RefreshHook = async credentials => {
+export const refreshZaiProjectTokenHook: RefreshHook = async (credentials, signal) => {
 	// Logins from before project tokens stored a permanent `id.secret` key and no biz token.
 	if (!credentials.refresh) {
 		throw new AIError.OAuthError("Z.ai credentials predate project tokens; run /login zai-coding-plan again", {
 			kind: "token-refresh",
 			provider: "zai",
+			definitive: true,
 		});
 	}
-	return { ...credentials, ...(await issueProjectToken(credentials.refresh, fetch, "token-refresh")) };
+	return { ...credentials, ...(await issueProjectToken(credentials.refresh, fetch, "token-refresh", signal)) };
 };

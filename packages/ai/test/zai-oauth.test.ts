@@ -2,6 +2,7 @@ import type { Mock } from "bun:test";
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { getProviderDefinition } from "@oh-my-pi/pi-ai/registry";
+import { refreshProviderOAuthToken } from "@oh-my-pi/pi-ai/registry/oauth";
 import * as nativeSchemeCallback from "@oh-my-pi/pi-ai/registry/oauth/native-scheme-callback";
 import type { OAuthCredentials, OAuthController } from "@oh-my-pi/pi-ai/registry/oauth/types";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
@@ -42,10 +43,9 @@ async function loginZai(fetch?: FetchImpl, options: OAuthController = {}): Promi
 	return credentials;
 }
 
-async function refreshZai(credentials: OAuthCredentials): Promise<OAuthCredentials> {
-	const refresh = getProviderDefinition("zai-coding-plan")?.refreshToken;
-	if (!refresh) throw new Error("zai-coding-plan refresh is unavailable");
-	return refresh(credentials);
+// `zai-coding-plan` stores its credential as `zai`, so the stored provider owns refresh.
+async function refreshZai(credentials: OAuthCredentials, signal?: AbortSignal): Promise<OAuthCredentials> {
+	return refreshProviderOAuthToken("zai", credentials, signal);
 }
 
 function makeBizFetch(
@@ -61,6 +61,7 @@ function makeBizFetch(
 	const fetchMock: FetchImpl = async (input, init) => {
 		const url = input instanceof Request ? input.url : String(input);
 		const method = init?.method ?? "GET";
+		init?.signal?.throwIfAborted();
 		const body = typeof init?.body === "string" && init.body ? JSON.parse(init.body) : undefined;
 		requests.push({ url, method, body, authorization: new Headers(init?.headers).get("Authorization") });
 		switch (url) {
@@ -348,9 +349,9 @@ describe("zai oauth flow", () => {
 			expect(requests.every(r => r.authorization === "Bearer biz-token")).toBe(true);
 		});
 
-		it("reports an expired biz token as a dead grant so the login is disabled, not retried", async () => {
+		it("reports an expired biz token as a dead grant even when its message reads as transient", async () => {
 			const { fetchMock } = makeBizFetch({
-				keyListResponse: Response.json({ code: 401, msg: "token expired or incorrect" }),
+				keyListResponse: Response.json({ code: 401, msg: "service unavailable" }),
 			});
 			vi.spyOn(globalThis, "fetch").mockImplementation(fetchMock as typeof fetch);
 
@@ -358,7 +359,20 @@ describe("zai oauth flow", () => {
 
 			expect(error).toBeInstanceOf(AIError.OAuthError);
 			expect(error).toHaveProperty("kind", "token-refresh");
-			expect(AIError.isDefinitiveOAuthFailure(String(error))).toBe(true);
+			expect(AIError.isDefinitiveOAuthFailure(error)).toBe(true);
+		});
+
+		it("stops issuing requests once the refresh is aborted", async () => {
+			const { fetchMock, requests } = makeBizFetch();
+			const controller = new AbortController();
+			vi.spyOn(globalThis, "fetch").mockImplementation((async (input, init) => {
+				const response = await fetchMock(input, init);
+				controller.abort();
+				return response;
+			}) as typeof fetch);
+
+			await expect(refreshZai(stored, controller.signal)).rejects.toThrow();
+			expect(requests.map(r => r.url)).toEqual([CUSTOMER_URL]);
 		});
 
 		it("asks for a new sign-in when the stored login predates project tokens", async () => {
@@ -369,6 +383,7 @@ describe("zai oauth flow", () => {
 			);
 
 			expect(error).toBeInstanceOf(AIError.OAuthError);
+			expect(AIError.isDefinitiveOAuthFailure(error)).toBe(true);
 			expect(fetchSpy).not.toHaveBeenCalled();
 		});
 	});
