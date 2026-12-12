@@ -89,6 +89,19 @@ describe("invalidateGithubCacheForBashCommand", () => {
 		{ name: "nothing for read-only `gh issue view`", command: "gh issue view 5", drop: [], keep: [["issue", 5]] },
 		{ name: "a command chained after another", command: "git add -A && gh issue close 1", drop: [["issue", 1]] },
 		{
+			// bash reads the here-doc body as payload, so the `gh` line after it runs.
+			name: "a command after a here-doc body that only looks like an open ANSI-C quote",
+			command: "cat <<EOF\n$'\\'\nEOF\ngh issue close 1",
+			drop: [["issue", 1]],
+			keep: [["issue", 5]],
+		},
+		{
+			// dash has no `$'...'` quoting: the apostrophe closes the string and `gh` runs after the semicolon.
+			name: "a command after `$'` text a shell without ANSI-C quoting splits at the semicolon",
+			command: "echo $'a\\'; gh issue close 2",
+			drop: [["issue", 2]],
+		},
+		{
 			name: "a quoted issue URL",
 			command: "gh issue close 'https://github.com/quoted/repo/issues/33'",
 			drop: [["issue", 33, "quoted/repo"]],

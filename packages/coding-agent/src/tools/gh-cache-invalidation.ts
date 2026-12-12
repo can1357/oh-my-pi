@@ -11,7 +11,7 @@ import { parseGitUrl } from "../extensibility/plugins/git-url";
 import { formatRepoRef, parsePositiveDecimalInt } from "./gh-common";
 import { invalidateAllForNumber, invalidateAllForRepo, invalidatePullRequestsForRepo } from "./github-cache";
 import { isGitlabHostSegment } from "../utils/gitlab";
-import { tokenizeShellSegments } from "./shell-tokenize";
+import { tokenizeConservativeShellSegments } from "./shell-tokenize";
 
 function words(list: string): string[] {
 	return list.trim().split(/\s+/);
@@ -149,10 +149,14 @@ function invalidateForMutation(cli: ForgeCli, tokens: readonly string[]): void {
 	for (const target of targets) invalidateAllForNumber(target.number, target.urlRepo ?? repo);
 }
 
-/** Drop `github-cache` rows for any `gh`/`glab` issue/PR mutation embedded in `command`; no-op otherwise. */
+/**
+ * Drop `github-cache` rows for any `gh`/`glab` issue/PR mutation embedded in `command`; no-op otherwise. Every
+ * reading of the command is tried (see {@link tokenizeConservativeShellSegments}): a quote the shell would not open
+ * must not hide a mutation behind it, and a spurious clear costs one refetch.
+ */
 export function invalidateGithubCacheForBashCommand(command: string): void {
 	if (!command || (!command.includes("gh") && !command.includes("glab"))) return;
-	for (const segment of tokenizeShellSegments(command)) {
+	for (const segment of tokenizeConservativeShellSegments(command)) {
 		for (const cli of FORGE_CLIS) invalidateForMutation(cli, segment);
 	}
 }
@@ -220,7 +224,7 @@ export async function invalidateGithubCacheForBashResult(
 	result: { exitCode?: number },
 ): Promise<void> {
 	if (result.exitCode !== 0 || !command.includes("push")) return;
-	for (const tokens of tokenizeShellSegments(command)) {
+	for (const tokens of tokenizeConservativeShellSegments(command)) {
 		try {
 			const repo = await pushedRepo(tokens, cwd);
 			if (repo) invalidatePullRequestsForRepo(repo);
