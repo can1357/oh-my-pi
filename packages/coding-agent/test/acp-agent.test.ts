@@ -75,6 +75,7 @@ import { createTestSession, disposeTestSessions, harnessDir } from "./helpers/t-
 
 import { cfgMcpAcpServers, cfgMcpStartupTimeoutMs } from "@oh-my-pi/pi-coding-agent/mcp/settings";
 import { cfgPlanAutosave, cfgPlanAutosaveDir, cfgPlanEnabled } from "@oh-my-pi/pi-coding-agent/plan-mode/settings";
+import { cfgLoopMode } from "@oh-my-pi/pi-coding-agent/modes/settings";
 
 /** Validates an ACP wire payload against the in-house protocol schemas. */
 function expectAcpStructure(schema: Validator<unknown>, value: unknown): void {
@@ -2065,8 +2066,8 @@ describe("ACP agent", () => {
 		await promptText(harness, sessionId, "/reload-plugins");
 
 		const names = advertisedCommands(harness, sessionId).map(command => command.name);
-		expect(names).toEqual(expect.arrayContaining(["fast", "retry", "force", "handoff", "skill:sample"]));
-		const hidden = ["settings", "copy", "plan", "loop", "login", "new", "fork", "btw", "delete", "resume"];
+		expect(names).toEqual(expect.arrayContaining(["fast", "retry", "force", "loop", "handoff", "skill:sample"]));
+		const hidden = ["settings", "copy", "plan", "login", "new", "fork", "btw", "delete", "resume"];
 		hidden.push("agents", "extensions", "hotkeys");
 		expect(names.filter(name => hidden.includes(name))).toEqual([]);
 	});
@@ -2091,6 +2092,92 @@ describe("ACP agent", () => {
 		expect(commands.find(command => command.name === "my-ext-cmd")?.description).toBe("Extension command");
 		expect(names.filter(name => name === "fast")).toHaveLength(1);
 		expect(names).not.toContain("model:foo");
+	});
+
+	/** Waits until the loop has completed `count` model turns and sits idle between iterations. */
+	async function waitForLoopTurns(session: FakeAgentSession, count: number): Promise<void> {
+		await until(() => session.promptCalls.length >= count && !session.isStreaming, 600, 10);
+	}
+
+	it("ACP loop mode: /loop with inline prompt re-submits until the limit is reached", async () => {
+		const { harness, sessionId, session } = await openSession();
+
+		const response = await promptText(harness, sessionId, "/loop 2 say hi");
+
+		// Limit 2 → the first turn plus 2 auto-resubmits (one limit iteration per resubmit,
+		// same accounting as the TUI loop).
+		expect(session.promptCalls).toEqual(["say hi", "say hi", "say hi"]);
+		expectAcpStructure(zPromptResponse, response);
+		expect(response.stopReason).toBe("end_turn");
+		const texts = chunkTexts(harness, sessionId);
+		expect(texts.some(text => text.startsWith("Loop mode enabled."))).toBe(true);
+		expect(texts.some(text => text.includes("Loop limit reached"))).toBe(true);
+		expectAcpNotifications(harness.updates);
+	});
+
+	it("ACP loop mode: cancel pauses the loop, the next prompt resumes it, /loop disables it", async () => {
+		const { harness, sessionId, session } = await openSession();
+
+		const loopResponse = promptText(harness, sessionId, "/loop 100 hi");
+		await waitForLoopTurns(session, 2);
+		await harness.agent.cancel({ sessionId });
+		expect((await loopResponse).stopReason).toBe("cancelled");
+
+		// Paused: no further iterations fire after the cancel.
+		await Bun.sleep(1_000);
+		expect(session.promptCalls).toEqual(["hi", "hi"]);
+
+		// The next client prompt resumes the loop as the new loop prompt.
+		const resumedResponse = promptText(harness, sessionId, "next");
+		await waitForLoopTurns(session, 3);
+		await harness.agent.cancel({ sessionId });
+		expect((await resumedResponse).stopReason).toBe("cancelled");
+		expect(session.promptCalls).toEqual(["hi", "hi", "next"]);
+		await Bun.sleep(1_000);
+		expect(session.promptCalls).toEqual(["hi", "hi", "next"]);
+
+		// /loop again disables loop mode entirely; a normal prompt then runs once.
+		await promptText(harness, sessionId, "/loop");
+		expect(session.promptCalls).toEqual(["hi", "hi", "next"]);
+		const finalResponse = await promptText(harness, sessionId, "after");
+		expect(finalResponse.stopReason).toBe("end_turn");
+		expect(session.promptCalls).toEqual(["hi", "hi", "next", "after"]);
+	});
+
+	it("ACP loop mode: a new client prompt takes over as the new loop prompt", async () => {
+		const { harness, sessionId, session } = await openSession();
+
+		const loopResponse = promptText(harness, sessionId, "/loop 50 hi");
+		await waitForLoopTurns(session, 2);
+		const takeoverResponse = promptText(harness, sessionId, "takeover");
+		// The old loop request settles so the takeover prompt can own the loop.
+		expect((await loopResponse).stopReason).toBe("end_turn");
+
+		await waitForLoopTurns(session, 3);
+		await harness.agent.cancel({ sessionId });
+		expect((await takeoverResponse).stopReason).toBe("cancelled");
+		expect(session.promptCalls.indexOf("takeover")).toBe(2);
+		expect(session.promptCalls.filter(call => call === "hi")).toHaveLength(2);
+		await Bun.sleep(1_000);
+		expect(session.promptCalls).toHaveLength(3);
+	});
+
+	it("ACP loop mode: loop.mode=reset rolls a new session between iterations", async () => {
+		const { harness, sessionId, session } = await openSession({}, () => {
+			cfgLoopMode.set(Settings.instance, "reset");
+		});
+		const idBefore = session.sessionManager.getSessionId();
+
+		const response = await promptText(harness, sessionId, "/loop 2 say hi");
+
+		expect(session.promptCalls).toEqual(["say hi", "say hi", "say hi"]);
+		expect(response.stopReason).toBe("end_turn");
+		// Each inter-iteration gap rolled a new durable session; the ACP session
+		// id and the event stream stay stable across the switch.
+		expect(session.sessionManager.getSessionId()).not.toBe(idBefore);
+		expect(chunkTexts(harness, sessionId).filter(text => text === "Loop: new session started.")).toHaveLength(2);
+		expect(chunkTexts(harness, sessionId).some(text => text.includes("Loop limit reached"))).toBe(true);
+		expect(harness.updates.every(update => update.sessionId === sessionId)).toBe(true);
 	});
 
 	it("executes skill commands through custom skill messages", async () => {

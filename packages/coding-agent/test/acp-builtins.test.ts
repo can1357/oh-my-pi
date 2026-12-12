@@ -289,7 +289,6 @@ describe("ACP builtin slash commands", () => {
 		"/tree",
 		"/branch",
 		"/plan",
-		"/loop",
 		"/hotkeys",
 		"/extensions",
 		"/agents",

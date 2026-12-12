@@ -33,6 +33,7 @@ import {
 } from "../config/model-presets";
 import { describeLoopCondition } from "../modes/loop-condition";
 import { describeLoopLimitRuntime } from "../modes/loop-limit";
+import { acpLoop } from "../modes/acp/acp-loop";
 import type { InteractiveModeContext } from "../modes/types";
 import ratchetKickoffPrompt from "../prompts/ratchet-kickoff.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
@@ -42,7 +43,7 @@ import type { SamplingParameter } from "../session/session-entries";
 import { CLI_THINKING_LEVELS } from "../thinking/cli-levels";
 import { getConfiguredThinkingLevelMetadata } from "../thinking/levels";
 import { noThinkingMessage, resolveThinkingArgument } from "./helpers/effort";
-import { parseSubcommand, usage } from "./helpers/parse";
+import { commandConsumed, parseSubcommand, usage } from "./helpers/parse";
 import { handleSecurityCommand } from "./helpers/security";
 import { inlineChoice, replyHandlers, subcommands, thenClear, toggleTarget } from "./helpers/spec-handlers";
 import { buildArgumentCompletions, buildEffortArgumentCompletions } from "./builtin-completions";
@@ -405,6 +406,8 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			return `Toggle loop mode. While enabled, the next prompt you send re-submits after every yield. Bound it with a count/duration, or gate it with \`--until '<cmd>'\` / \`--while '<cmd>'\` — the command's exit status decides whether the next iteration runs. ${formatKeyHint("escape")} suspends the ongoing loop. While a loop runs, typed messages steer it once; /loop <prompt> replaces its prompt and a bare /loop disables it.`;
 		},
 		inlineHint: "[count|duration] [--while|--until '<cmd>'] [prompt]",
+		acpDescription: "Toggle loop mode (re-submit the prompt after every yield)",
+		acpInputHint: "[count|duration] [--while|--until '<cmd>'] [prompt]",
 		allowArgs: true,
 		getTuiAutocompleteDescription: runtime => {
 			if (!runtime.ctx.loopModeEnabled) return "Loop: off";
@@ -423,6 +426,17 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			// Surface any inline prompt so the dispatcher returns it and the normal
 			// submit flow runs the first loop iteration (recording it as the loop prompt).
 			if (prompt) return { prompt };
+		},
+		handle: async (command, runtime) => {
+			// ACP/text-mode loop: state lives in modes/acp/acp-loop.ts; AcpAgent
+			// re-submits the loop prompt inside the owning prompt request after
+			// each yield (see its #scheduleLoopIteration).
+			const result = acpLoop.handleCommand(runtime.session, command.args);
+			for (const message of result.messages) {
+				await runtime.output(message);
+			}
+			if (result.prompt) return { prompt: result.prompt };
+			return commandConsumed();
 		},
 	},
 	{
