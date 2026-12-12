@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- On macOS, a `computer` background drag that no slider or scroll bar value confirms, such as a middle-button drag, now says in its result that nothing read back what it changed, instead of returning as a plain success ([#22655](https://github.com/can1357/oh-my-pi/pull/22655) by [@will-bogusz](https://github.com/will-bogusz))
+- On macOS, a `computer` background drag whose outcome nothing reads back, such as a middle-button drag or a slider drag that need not move it, now says so in its result instead of returning as a plain success ([#22655](https://github.com/can1357/oh-my-pi/pull/22655) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.5.1] - 2026-12-11
 

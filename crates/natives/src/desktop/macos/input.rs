@@ -2834,11 +2834,7 @@ fn background_gesture(
 			let post = guarded_keys(post, &key_guard);
 			background_drag(source, to, to_wid, window, &path, button, &keys, &post)?;
 			let Some((control, before)) = tracked else {
-				control::report_drag_note(
-					"the drag was sent, but nothing read back what it changed; read the target before \
-					 retrying"
-						.to_owned(),
-				);
+				note_unread_drag();
 				return Ok(());
 			};
 			// The value under `at` on a native control's straight-line scale; a
@@ -2867,7 +2863,10 @@ fn background_gesture(
 			};
 			let steppable = control.steps.zip(control.range);
 			match drag_check(&drag, !keys.is_empty(), steppable.is_some()) {
-				DragCheck::Done => Ok(()),
+				DragCheck::Unread => {
+					note_unread_drag();
+					Ok(())
+				},
 				DragCheck::Confirm => {
 					// A web slider, read here when the drag held keys, publishes
 					// what the drag did only once a hit test reaches it
@@ -3481,8 +3480,9 @@ struct TrackedDrag<'a> {
 /// after the release.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum DragCheck {
-	/// The control could not move: done without a read, as on `main`.
-	Done,
+	/// The control need not have moved: done without reading its value
+	/// ([`note_unread_drag`]).
+	Unread,
 	/// Its value is read back ([`tracked_drag_outcome`]).
 	Confirm,
 	/// A slider a web page draws, which takes `AXIncrement` and `AXDecrement`
@@ -3491,6 +3491,15 @@ enum DragCheck {
 	/// thumb, pressed at the release ([`after_web_drag`],
 	/// [`finish_thumbless_drag`]).
 	StepOn,
+}
+
+/// Tells the caller that a background drag was sent and nothing read back
+/// what it changed.
+fn note_unread_drag() {
+	control::report_drag_note(
+		"the drag was sent, but nothing read back what it changed; read the target before retrying"
+			.to_owned(),
+	);
 }
 
 fn drag_check(drag: &TrackedDrag<'_>, keys_held: bool, steppable: bool) -> DragCheck {
@@ -3516,7 +3525,7 @@ fn drag_check(drag: &TrackedDrag<'_>, keys_held: bool, steppable: bool) -> DragC
 	// A track press can move a web slider even at its limit, and it may run
 	// the other way: its thumb is checked after release.
 	if !drag.moved || (!steppable && (at_limit || sub_step)) {
-		DragCheck::Done
+		DragCheck::Unread
 	} else if steppable && !keys_held {
 		DragCheck::StepOn
 	} else {
@@ -9626,19 +9635,19 @@ mod tests {
 		assert_eq!(drag_check(&slider(0.0, 75.0, true), false, false), DragCheck::Confirm);
 		// Native controls at the release's limit, or with no motion along
 		// their track, need no change. A web slider's direction is not known.
-		assert_eq!(drag_check(&slider(100.0, 100.0, true), false, false), DragCheck::Done);
-		assert_eq!(drag_check(&slider(0.0, 0.0, true), false, false), DragCheck::Done);
+		assert_eq!(drag_check(&slider(100.0, 100.0, true), false, false), DragCheck::Unread);
+		assert_eq!(drag_check(&slider(0.0, 0.0, true), false, false), DragCheck::Unread);
 		assert_eq!(
 			drag_check(&drag("AXScrollBar", 100.0, 70.0, 100.0, true), false, false),
-			DragCheck::Done
+			DragCheck::Unread
 		);
 		assert_eq!(drag_check(&slider(100.0, 100.0, true), false, true), DragCheck::StepOn);
-		assert_eq!(drag_check(&slider(40.0, 75.0, false), false, false), DragCheck::Done);
+		assert_eq!(drag_check(&slider(40.0, 75.0, false), false, false), DragCheck::Unread);
 		assert_eq!(drag_check(&slider(100.0, 0.0, true), false, false), DragCheck::Confirm);
 		// A native slider pressed and released within the tolerance of its
 		// value (a drag shorter than its step) need not change it; one
 		// released past it must.
-		assert_eq!(drag_check(&slider(50.0, 50.8, true), false, false), DragCheck::Done);
+		assert_eq!(drag_check(&slider(50.0, 50.8, true), false, false), DragCheck::Unread);
 		assert_eq!(drag_check(&slider(50.0, 51.5, true), false, false), DragCheck::Confirm);
 		assert_eq!(drag_check(&slider(50.0, 50.8, true), false, true), DragCheck::StepOn);
 		// A knob grabbed off-centre and dragged back over its value moves it
