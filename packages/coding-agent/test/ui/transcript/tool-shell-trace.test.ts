@@ -140,6 +140,33 @@ describe("a bash call's shell presentation", () => {
 		expect(replay.output).toBe("first\n");
 	});
 
+	it("releases restored bash frames when their cards go away and can replay the retained archives", async () => {
+		const command = "echo archived";
+		const run = await executeBash(command, { cwd: tempDir.path(), timeout: 5000, onTrace: () => {} });
+		if (!run.trace) throw new Error("Expected a run trace");
+		const archive = JSON.stringify(persistedShellTrace(run.trace));
+		const traces = Array.from({ length: 4 }, () => {
+			const trace: unknown = JSON.parse(archive);
+			if (!isShellTrace(trace)) throw new Error("Expected a persisted trace");
+			return trace;
+		});
+		const show = async (index: number) => {
+			const call = new ToolCall({ id: `restored-${index}`, name: "bash", args: { command } });
+			call.setArgsComplete();
+			call.updateResult({ content: [], details: { trace: traces[index] } }, false);
+			const frame = await nextPresentation(call, value => value.timeline.length > 0);
+			return { call, rows: new WeakRef(frame.rows) };
+		};
+		const cards = await Promise.all(traces.map((_, index) => show(index)));
+		const rows = cards.map(card => card.rows);
+		for (const card of cards.splice(0)) card.call.dispose();
+		expect(await liveAfterGc(rows)).toBeLessThanOrEqual(1);
+
+		const { call } = await show(0);
+		expect(presentationOf(call)?.rows.some(row => row.state === "ok")).toBe(true);
+		call.dispose();
+	});
+
 	// A result lives in the transcript for the whole session; the native run it was bound to must not.
 	it("keeps a finished run for the card drawing it, not for the result the transcript keeps", async () => {
 		const cwd = tempDir.path();

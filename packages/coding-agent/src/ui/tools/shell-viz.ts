@@ -8,7 +8,7 @@
  * iterations, the values it bound) and threads the run's output in.
  */
 import { setImmediate } from "node:timers/promises";
-import { RunTrace } from "@oh-my-pi/pi-natives";
+import { RunTrace, type ShellVisualization } from "@oh-my-pi/pi-natives";
 import { type Accessor, signal } from "@oh-my-pi/pi-tui";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ShellTrace, ShellVizPreferences, ShellVizPresentation } from "@oh-my-pi/pi-wire";
@@ -24,13 +24,31 @@ import {
 /** A frame's semantic data, or null while native work is pending. */
 export type ShellFrame = ShellVizPresentation | null | undefined;
 
-const kFrame = Symbol("shellViz.frame");
 interface CachedFrame {
 	readonly key: string;
 	readonly revision: number | undefined;
 	readonly read: Accessor<ShellFrame>;
 }
-type FrameOwner = (ShellTrace | RunTrace) & { [kFrame]?: CachedFrame };
+
+export interface ShellFrameOwner {
+	readonly live: RunTrace | undefined;
+	restored?: Promise<ShellVisualization | undefined>;
+	frame?: CachedFrame;
+}
+
+// Cards showing the same run share its frame. A snapshot in the session ledger must not
+// keep either the frame or the native archive alive after the last card goes away.
+const owners = new WeakMap<RunTrace | ShellTrace, WeakRef<ShellFrameOwner>>();
+
+export function shellFrameOwner(trace: ShellTrace): ShellFrameOwner {
+	const live = attachedShellVisualization(trace);
+	const key = live ?? trace;
+	const held = owners.get(key)?.deref();
+	if (held) return held;
+	const owner = { live };
+	owners.set(key, new WeakRef(owner));
+	return owner;
+}
 
 // A history rebuild can request many cards at once. Leave room for other native work.
 const frameSlots = new Semaphore(2);
@@ -58,21 +76,19 @@ export function presentShellScript(
 /**
  * Present a live run or a stored trace. Output is attached by the caller so an
  * output-only result need not reduce the journal or re-render its source.
- * `live` is the run the caller holds for `trace`: the trace's own binding is
- * weak, so a caller that must keep presenting the run keeps it. `polled`: its
- * executor may still poll the run (a streaming result, a running job's frame).
+ * `polled`: the executor may still poll the run (a streaming result, a running job's frame).
  */
 export function presentShellTrace(
 	trace: ShellTrace,
 	preferences: ShellVizPreferences,
 	polled: boolean,
-	live: RunTrace | undefined = attachedShellVisualization(trace),
+	owner: ShellFrameOwner,
 ): ShellFrame {
-	const owner: FrameOwner = live ?? trace;
+	const { live } = owner;
 	const revision = live?.version();
 	const options = shellPresentationOptions(preferences, trace, true);
 	const key = JSON.stringify(options);
-	const cached = owner[kFrame];
+	const cached = owner.frame;
 	if (cached?.key === key && cached.revision === revision) return cached.read();
 
 	// An actively polled RunTrace shares its lock with snapshot(). Do not leave
@@ -93,7 +109,7 @@ export function presentShellTrace(
 			try {
 				// Neither archive serialization nor native rendering is on the paint stack.
 				await setImmediate();
-				const source = live ?? (await restoreShellVisualization(trace));
+				const source = live ?? (await (owner.restored ??= restoreShellVisualization(trace)));
 				return source && decodeShellPresentation(await source.presentAsync(options));
 			} catch (error) {
 				return unavailable(error);
@@ -105,8 +121,6 @@ export function presentShellTrace(
 		read = frame;
 	}
 
-	const next = { key, revision, read };
-	if (cached) owner[kFrame] = next;
-	else Object.defineProperty(owner, kFrame, { value: next, writable: true });
+	owner.frame = { key, revision, read };
 	return read();
 }
