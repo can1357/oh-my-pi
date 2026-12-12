@@ -3155,7 +3155,8 @@ export class ExtensionRunner {
 					if (result.systemPrompt !== undefined) {
 						currentSystemPrompt =
 							typeof result.systemPrompt === "string" ? [result.systemPrompt] : result.systemPrompt;
-						systemPromptEdits.push({ extensionPath: ext.resolvedPath, systemPrompt: currentSystemPrompt });
+						// A snapshot: the next handler receives this array and may edit it in place.
+						systemPromptEdits.push({ extensionPath: ext.resolvedPath, systemPrompt: [...currentSystemPrompt] });
 					}
 				}
 			}

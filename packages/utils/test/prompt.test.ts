@@ -202,6 +202,23 @@ describe("renderTracked", () => {
 		expect(prompt.renderTracked(joined, { items: pair }, pair)).toEqual({ text: "a/b", ranges: [[], []] });
 	});
 
+	it("reports each standalone interpolation of a tracked string, never a literal or an inline one", () => {
+		const docs = "CATALOG";
+		const source = "CATALOG\n\n{{ docs }}\n\nmid\n\n{{ docs }}\ninline {{ docs }}";
+		const result = prompt.renderTracked(source, { docs }, [docs]);
+		expect(result.text).toBe(prompt.render(source, { docs }));
+		expect(result.ranges).toEqual([
+			[
+				{ start: 9, end: 16 },
+				{ start: 23, end: 30 },
+			],
+		]);
+
+		const multiline = "one\ntwo";
+		const indented = prompt.renderTracked("<list>\n  {{ multiline }}\n</list>", { multiline }, [multiline]);
+		expect(texts(indented)).toEqual([["  one\n  two"]]);
+	});
+
 	it("closes a code fence the text leaves open, with the opening marker", () => {
 		expect(prompt.closeCodeFence("~~~ts\ncode")).toBe("~~~ts\ncode\n~~~");
 		expect(prompt.closeCodeFence("```\nclosed\n```\n")).toBe("```\nclosed\n```\n");

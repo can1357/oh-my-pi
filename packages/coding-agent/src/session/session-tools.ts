@@ -227,6 +227,8 @@ interface SessionToolsOptions {
 	presentationPinnedToolNames?: ReadonlySet<string>;
 	/** MCP tool names whose current registry entries came from the manager snapshot. */
 	mcpManagerToolNames?: Iterable<string>;
+	/** Tools the SDK caller supplied (`customTools`, `mcpTools`); they keep precedence over extension tools. */
+	sdkCustomToolNames?: Iterable<string>;
 	/** Registers the hidden `goal` tool when goal mode is enabled at runtime. */
 	ensureGoalRegistered?: () => Promise<boolean>;
 	/**
@@ -534,6 +536,7 @@ export class SessionTools {
 	#hasNativeTool: SessionToolsOptions["hasNativeTool"];
 	#rpcHostToolNames = new Set<string>();
 	#mcpManagerToolNames = new Set<string>();
+	#sdkCustomToolNames = new Set<string>();
 	#extensionMcpTools = new Map<string, AgentTool>();
 	#toolCommands: ToolCommandState | undefined;
 	#pendingToolRosterDelta: { added: Set<string>; removed: Set<string> } | undefined;
@@ -586,8 +589,14 @@ export class SessionTools {
 	 * drop it before the request. Cleared when the turn ends.
 	 */
 	#turnSystemPromptOverride: string[] | undefined;
-	/** The latest per-turn override, the base its hook was given, and each extension's edit; kept after the turn ends. */
-	#lastTurnSystemPromptOverride: { prompt: string[]; base: string[]; edits: readonly SystemPromptEdit[] } | undefined;
+	/**
+	 * The latest per-turn override, the base its hook was given with that base's sources as of the commit (a
+	 * later rebuild replaces {@link #systemPromptSources}, not the text the override still holds), and each
+	 * extension's edit; kept after the turn ends.
+	 */
+	#lastTurnSystemPromptOverride:
+		| { prompt: string[]; base: string[]; baseSources: SystemPromptSources; edits: readonly SystemPromptEdit[] }
+		| undefined;
 	#lastAppliedToolSignature: string | undefined;
 	/** Tool signature matching the startup `baseSystemPrompt`, used by no-op reconciles before the first commit. */
 	#initialToolSignature: string | undefined;
@@ -698,6 +707,7 @@ export class SessionTools {
 		this.#builtInToolNames = new Set(options.builtInToolNames ?? []);
 		this.#hasNativeTool = options.hasNativeTool;
 		this.#mcpManagerToolNames = new Set(options.mcpManagerToolNames ?? []);
+		this.#sdkCustomToolNames = new Set(options.sdkCustomToolNames ?? []);
 		if (options.mcpManagerToolNames === undefined) {
 			for (const name of this.#toolRegistry.keys()) {
 				if (isMCPToolName(name)) this.#mcpManagerToolNames.add(name);
@@ -807,7 +817,7 @@ export class SessionTools {
 		let sources = this.#systemPromptSources;
 		const override = this.#lastTurnSystemPromptOverride;
 		if (override && effective === override.prompt) {
-			sources = rebaseSystemPromptSources(sources, override.base, UNATTRIBUTED_PROMPT_TEXT);
+			sources = override.baseSources;
 			for (const edit of override.edits) {
 				sources = rebaseSystemPromptSources(sources, edit.systemPrompt, {
 					kind: "extension",
@@ -837,7 +847,8 @@ export class SessionTools {
 	 */
 	setTurnSystemPromptOverride(prompt: string[], base: string[], edits: readonly SystemPromptEdit[]): void {
 		this.#turnSystemPromptOverride = prompt;
-		this.#lastTurnSystemPromptOverride = { prompt, base, edits };
+		const baseSources = rebaseSystemPromptSources(this.#systemPromptSources, base, UNATTRIBUTED_PROMPT_TEXT);
+		this.#lastTurnSystemPromptOverride = { prompt, base, baseSources, edits };
 		this.#host.agent.setSystemPrompt(prompt);
 	}
 
@@ -1276,11 +1287,14 @@ export class SessionTools {
 				? "builtin"
 				: isMCPToolName(name)
 					? "mcp"
-					: this.#rpcHostToolNames.has(name)
+					: this.#rpcHostToolNames.has(name) || this.#sdkCustomToolNames.has(name)
 						? "sdk"
 						: "extension";
 			const sourceInfo: SourceInfo = {
-				path: registeredFilesystemSourcePath(this.#host.extensionRunner(), name) ?? `<${source}:${name}>`,
+				// An SDK tool outranks any extension registering its name, so the runner's file is not its origin.
+				path:
+					(source === "sdk" ? undefined : registeredFilesystemSourcePath(this.#host.extensionRunner(), name)) ??
+					`<${source}:${name}>`,
 				source,
 				scope: "temporary",
 				origin: "top-level",

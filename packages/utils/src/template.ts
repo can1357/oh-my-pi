@@ -68,7 +68,10 @@ type Slot = { before: Placement[]; replacement?: Placement[]; after: Placement[]
 
 /** Options for one {@link Template.render} call. */
 export interface RenderOptions {
-	/** Objects whose `for` iterations are reported as {@link TemplateMark}s. */
+	/**
+	 * Values whose rendering is reported as {@link TemplateMark}s: an object for each `for` iteration over it, a
+	 * non-empty string for each output tag standing alone on its line that renders an equal string.
+	 */
 	tracked?: ReadonlySet<unknown>;
 	/** Render `undefined`/`null` as nothing instead of throwing; for user-authored templates. */
 	lenient?: boolean;
@@ -593,6 +596,8 @@ class Writer {
 	#pendingBlank = false;
 	#fence?: string;
 	#placed = false;
+	/** Marks whose last line is the current one; the line's end closes them. */
+	readonly #lineMarks: { item: unknown; start: number; marks: LineMark[] }[] = [];
 
 	/** Whether the next text starts a line. */
 	get atLineStart(): boolean {
@@ -627,6 +632,13 @@ class Writer {
 		this.#valueEnd = 0;
 		this.#statement = false;
 		this.#output = false;
+		for (const { item, start, marks } of this.#lineMarks) marks.push({ item, start, end: this.lines.length });
+		this.#lineMarks.length = 0;
+	}
+
+	/** Report `item` over the lines from `start` through the current one, once the current line ends. */
+	markThroughLine(item: unknown, start: number, marks: LineMark[]): void {
+		this.#lineMarks.push({ item, start, marks });
 	}
 
 	#separate(): void {
@@ -1164,7 +1176,11 @@ function renderNodes(nodes: Node[], scope: Scope, writer: Writer, context: Rende
 				} else {
 					const text = stringify(value, node, context);
 					if (node.indent === undefined) writer.value(text);
-					else writer.block(text, node.indent);
+					else {
+						const start = text && context.tracked?.has(text) && writer.atLineStart ? writer.lines.length : -1;
+						writer.block(text, node.indent);
+						if (start >= 0) writer.markThroughLine(text, start, context.marks);
+					}
 				}
 				break;
 			}

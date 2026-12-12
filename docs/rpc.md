@@ -647,7 +647,8 @@ part of `systemPrompt` and `dumpTools` came from:
   handler injected, `label` = extension path), `sdk`, and `unattributed` (text no
   recorded source accounts for). `path` is set when the text came from a file.
 - `tools[i]` names the origin of `dumpTools[i]`: `builtin`, `extension` (with the
-  extension's `path`), `mcp` (with `mcpServer`), `sdk`, or `unknown`.
+  extension's `path`), `mcp` (with `mcpServer`), `sdk` (an SDK `customTools` entry or
+  an RPC host tool), or `unknown`.
 
 `queuedMessages` holds the same displayable queue-chip text as the `queue_update`
 event below. Use this text with `remove_queued_message`, subject to its pending-queue

@@ -558,6 +558,8 @@ export interface BuildSystemPromptOptions {
 	resolvedCustomPromptSource?: PromptInputSource;
 	/** Raw template rendered with the default prompt's live context. */
 	systemPromptTemplate?: string;
+	/** File `systemPromptTemplate` was read from, labelling it in the prompt's sources. */
+	systemPromptTemplatePath?: string;
 	/**
 	 * Compiled `systemPromptTemplates` setting, matched against `model`. The selected file replaces
 	 * only the bundled default and is read only then: explicit and discovered (`SYSTEM.md`/
@@ -848,7 +850,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	const inlineToolDescriptors = providedInlineToolDescriptors ?? false;
 	const resolvedCwd = cwd ?? getProjectDir();
 	let resolvedSystemPromptTemplate = options.systemPromptTemplate;
-	let templateFile: string | undefined;
+	let templateFile = options.systemPromptTemplate === undefined ? undefined : options.systemPromptTemplatePath;
 	let resolvedCustomPromptInput = providedResolvedCustomPrompt;
 	let customPromptSource = options.resolvedCustomPromptSource;
 	const hasExplicitCustomPrompt = customPrompt !== undefined || providedResolvedCustomPrompt !== undefined;
@@ -1196,6 +1198,19 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 			path: rule.path,
 		})),
 	];
+	// Block 0 also records each standalone interpolation of a tool catalog, however many slots render it.
+	const catalogs = [
+		{ text: toolInventory, identity: { id: "tool-inventory", kind: "tool-inventory", label: "tool descriptions" } },
+		{
+			text: toolCommandDocs,
+			identity: { id: "tool-commands", kind: "tool-commands", label: "tool command catalog" },
+		},
+	] as const satisfies readonly { text: string; identity: SourceIdentity }[];
+	const trackedCatalogs = catalogs.filter(
+		(catalog, index) => catalog.text && catalogs.findIndex(other => other.text === catalog.text) === index,
+	);
+	const block0Items = [...sourceItems, ...trackedCatalogs.map(catalog => catalog.text)];
+	const block0Identities = [...sourceIdentities, ...trackedCatalogs.map(catalog => catalog.identity)];
 	const selectedTemplate = resolvedCustomPrompt
 		? customSystemPromptTemplate
 		: (resolvedSystemPromptTemplate ?? systemPromptTemplate);
@@ -1256,7 +1271,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	let rendered: prompt.TrackedRender;
 	try {
 		// A user-authored template renders missing values as nothing; bundled ones are strict.
-		rendered = prompt.renderTracked(selectedTemplate, data, sourceItems, {
+		rendered = prompt.renderTracked(selectedTemplate, data, block0Items, {
 			lenient: !resolvedCustomPrompt && resolvedSystemPromptTemplate !== undefined,
 			name: templateFile,
 		});
@@ -1270,10 +1285,10 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 			error: String(error),
 		});
 		resolvedSystemPromptTemplate = undefined;
-		rendered = prompt.renderTracked(systemPromptTemplate, data, sourceItems);
+		rendered = prompt.renderTracked(systemPromptTemplate, data, block0Items);
 	}
 	const systemPrompt = [rendered.text];
-	const sources = trackedSources(rendered, 0, sourceIdentities);
+	const sources: SystemPromptSource[] = [];
 	let spanCount = 0;
 	const addSpan = (identity: Omit<SourceIdentity, "id">, block: number, start: number, end: number) => {
 		sources.push({ ...identity, id: `${identity.kind}-${spanCount++}`, block, start, end });
@@ -1296,20 +1311,10 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		return end;
 	};
 
+	// Each block's whole-block root goes in first: the sort keeps it ahead of a tracked source spanning the same
+	// range, so that source, the later one, labels the text.
 	if (resolvedCustomPrompt) {
 		addSpan({ kind: "base", label: "omp custom system prompt template" }, 0, 0, rendered.text.length);
-		addPartSpans(
-			{
-				text: resolvedCustomPrompt,
-				kind: "custom-prompt",
-				label: customPromptSource?.path ?? "custom system prompt",
-				path: customPromptSource?.path,
-				imports: customPromptSource?.imports,
-			},
-			0,
-			rendered.text,
-			0,
-		);
 	} else if (resolvedSystemPromptTemplate !== undefined) {
 		addSpan(
 			{ kind: "template", label: templateFile ?? "system prompt template", path: templateFile },
@@ -1320,11 +1325,22 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	} else {
 		addSpan({ kind: "base", label: "omp system prompt" }, 0, 0, rendered.text.length);
 	}
-	for (const [kind, label, text] of [
-		["tool-inventory", "tool descriptions", toolInventory],
-		["tool-commands", "tool command catalog", toolCommandDocs],
-	] as const) {
-		addPartSpans({ text, kind, label }, 0, rendered.text, 0);
+	sources.push(...trackedSources(rendered, 0, block0Identities));
+	if (resolvedCustomPrompt) {
+		// The resolved input's own source: a `customPrompt` path read here carries its file too.
+		const resolvedSource = customPromptInput?.source;
+		addPartSpans(
+			{
+				text: resolvedCustomPrompt,
+				kind: "custom-prompt",
+				label: resolvedSource?.path ?? "custom system prompt",
+				path: resolvedSource?.path,
+				imports: resolvedSource?.imports,
+			},
+			0,
+			rendered.text,
+			0,
+		);
 	}
 	for (const prelude of evalPreludes) {
 		const guidance = prelude.guidance?.trim();
@@ -1342,8 +1358,8 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 	const projectPrompt = trimTracked(prompt.renderDocumentTracked(project, sourceItems));
 	if (projectPrompt.text) {
 		const block = systemPrompt.length;
-		sources.push(...trackedSources(projectPrompt, block, sourceIdentities));
 		addSpan({ kind: "project-context", label: "omp project context" }, block, 0, projectPrompt.text.length);
+		sources.push(...trackedSources(projectPrompt, block, sourceIdentities));
 		// The append slot closes the block; its parts were placed verbatim, in order.
 		let cursor = resolvedAppendPrompt ? projectPrompt.text.lastIndexOf(resolvedAppendPrompt.trim()) : -1;
 		if (cursor >= 0) {
