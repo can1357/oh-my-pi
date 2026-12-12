@@ -17,6 +17,7 @@ import {
 	getBtwTurns,
 } from "../../../session/btw-history-model";
 import { BtwAnswerBody, topicSpans } from "./btw-answer";
+import { sanitizeDisplayText } from "../../../extensibility/inventory/display-text";
 import { BtwImages, btwQuestionText } from "./btw-question";
 
 export interface BtwNoteProps {
@@ -83,7 +84,7 @@ export function BtwNote(props: BtwNoteProps): JSXNode {
 		return untrack(() => {
 			const menu = props.host.menu(record, folded);
 			const latest = getBtwLatestTurn(record);
-			const topic = record.title ?? btwQuestionText(record);
+			const topic = sanitizeDisplayText(record.title ?? btwQuestionText(record));
 			if (folded) {
 				return (
 					<row
@@ -126,7 +127,7 @@ export function BtwNote(props: BtwNoteProps): JSXNode {
 					</row>
 					{getBtwTurns(record).map((turn, index) => (
 						<col key={`turn-${index}`} role="omp.btw.note.turn" gap="sm">
-							{index > 0 && <md role="omp.btw.followup" text={btwQuestionText(turn)} />}
+							{index > 0 && <md role="omp.btw.followup" text={sanitizeDisplayText(btwQuestionText(turn))} />}
 							<BtwImages images={turn.images} showImages={props.showImages} />
 							<BtwTurnBody turn={turn} inject={props.host.injectState(record, index)} />
 						</col>

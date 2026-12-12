@@ -7,7 +7,8 @@ import { ImageNode } from "../../transcript/messages/image";
 /** Show the composer's attachment labels without exposing the model's tags or opening paths from question text. */
 export function btwQuestionText(turn: Pick<BtwHistoryTurn, "question" | "images">): string {
 	if (!turn.images?.length) return turn.question;
-	const ranges = legacyVisionRanges(turn.question, turn.images.length);
+	// A /btw turn stores only images; other media markers have no preview to pair with.
+	const ranges = legacyVisionRanges(turn.question, turn.images.length).filter(range => range.atom.type === "image");
 	return richTextToMarkdownView(richTextFromRanges(turn.question, ranges)).text;
 }
 

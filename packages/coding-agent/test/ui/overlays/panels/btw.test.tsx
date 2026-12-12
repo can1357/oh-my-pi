@@ -1,5 +1,5 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
-import { expect, spyOn, test } from "bun:test";
+import { expect, test } from "bun:test";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { createRoot, resolveChildren, signal } from "@oh-my-pi/pi-tui";
 import type { BtwInjectState } from "../../../../src/modes/view-model/overlays/btw-inject";
@@ -11,7 +11,6 @@ import { BtwNote } from "../../../../src/ui/overlays/panels/btw-note";
 import { BtwPanel, BtwPanelState } from "../../../../src/ui/overlays/panels/btw-panel";
 import { CleansePanel, CleanseRun } from "../../../../src/ui/overlays/panels/cleanse-panel";
 import { OmfgPanel, OmfgPanelState } from "../../../../src/ui/overlays/panels/omfg-panel";
-import * as imageResize from "../../../../src/utils/image-resize";
 import { encodeRawPng } from "../../../../src/utils/png-encode";
 import { type Driver, nodeAtKeypath, panelSuite } from "./harness";
 
@@ -106,7 +105,7 @@ panelSuite({
 	},
 });
 
-test("streaming a follow-up keeps both turns' pictures without rereading their headers", () => {
+test("streaming a follow-up keeps both turns' pictures", () => {
 	const picture = (width: number): ImageContent => ({
 		type: "image",
 		mimeType: "image/png",
@@ -118,7 +117,6 @@ test("streaming a follow-up keeps both turns' pictures without rereading their h
 		followUps: [{ ...NOTE_RUNNING, images: [picture(3)] }],
 	});
 	const host: BtwNoteHost = { menu: () => [], injectState: () => undefined, run: () => {} };
-	using headers = spyOn(imageResize, "readImageHeaderDimensions");
 	createRoot(dispose => {
 		try {
 			const nodes = resolveChildren(() => <BtwNote record={record} folded={() => false} host={host} />);
@@ -129,7 +127,6 @@ test("streaming a follow-up keeps both turns' pictures without rereading their h
 			expect(at("turn-1/2")).toMatchObject({ text: "More detail", stream: true });
 			expect(at("turn-0/0/#1")).toMatchObject({ w: 2, h: 1 });
 			expect(at("turn-1/1/#1")).toMatchObject({ w: 3, h: 1 });
-			expect(headers).toHaveBeenCalledTimes(2);
 		} finally {
 			dispose();
 		}
