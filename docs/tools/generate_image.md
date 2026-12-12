@@ -61,6 +61,7 @@ The custom tool is registered only when `generate_image.enabled=true` (default `
 - Image edit: provide one or more `input` images plus `changes` and a subject that identifies each image role.
 - Text rendering: use `text`; the prompt instructs callers to request sharp, legible, correctly spelled short text.
 - Model selection: set `model` to pin one available image catalog model for the request. Omit it to use the `image` role and its fallback chain.
+- For direct OpenAI API generation and edits, select `openai/gpt-image-2.6-sunburst` or `openai/gpt-image-2.6-flare`. The `2.5` variants are also available. These use API billing, not a Codex subscription.
 
 ## Side Effects
 
