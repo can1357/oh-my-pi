@@ -1,5 +1,5 @@
 import * as path from "node:path";
-import { type SummaryResult, summarizeCodeAsync } from "@oh-my-pi/pi-natives";
+import { parseCodeStatus, type SummaryResult, summarizeCodeAsync, wasmGrammarFor } from "@oh-my-pi/pi-natives";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { isMarkdownPath } from "../utils/lang-from-path";
 import type { ToolSession } from "../sdk";
@@ -26,6 +26,27 @@ export const MAX_SUMMARY_LINES = 20_000;
 /** Prose files (Markdown flavors and plain text) skip summarization unless `read.summarize.prose` opts them in. */
 export function isProseSummaryPath(filePath: string): boolean {
 	return isMarkdownPath(filePath) || path.extname(filePath).toLowerCase() === ".txt";
+}
+
+/** Recognize direct interpreters and the simple env and env -S forms without evaluating arguments. */
+function shebangLanguage(filePath: string, code: string): string | undefined {
+	if (!code.startsWith("#!") || path.extname(filePath)) return undefined;
+	// Native path inference also knows Makefile (Wasm) and shell profiles (built in).
+	// Probe a blank line so syntax errors in the body can't override a known filename.
+	if (wasmGrammarFor({ path: filePath }) || parseCodeStatus({ path: filePath, code: "\n" }).parsed) return undefined;
+
+	const [line] = code.split(/[\r\n]/, 1);
+	const [command, arg, splitArg] = line
+		.slice(2)
+		.trim()
+		.split(/[ \t]+/, 3);
+	const interpreter = path.posix.basename(command) === "env" ? (arg === "-S" ? splitArg : arg) : command;
+	if (!interpreter || interpreter.startsWith("-") || interpreter.includes("=")) return undefined;
+	const name = path.posix.basename(interpreter);
+	if (/^python(?:[23](?:\.\d+)?)?$/.test(name)) return "python";
+	if (name === "node" || name === "nodejs") return "javascript";
+	if (name === "sh" || name === "bash" || name === "dash" || name === "ksh" || name === "zsh") return "bash";
+	return undefined;
 }
 
 export function routeReadThroughBridge(
@@ -72,9 +93,10 @@ export async function trySummarize(
 		const cacheKey = `${absolutePath}\0${Bun.hash(code)}\0${Object.values(folds).join(",")}`;
 		const memoized = cache.get(cacheKey);
 		if (memoized !== undefined) return memoized || null;
-		await ensureGrammar({ path: absolutePath });
+		const grammar = { path: absolutePath, lang: shebangLanguage(absolutePath, code) };
+		await ensureGrammar(grammar);
 		throwIfAborted(signal);
-		const result = await summarizeCodeAsync({ code, path: absolutePath, ...folds });
+		const result = await summarizeCodeAsync({ code, ...grammar, ...folds });
 		const usable = result.parsed && result.elided ? result : false;
 		cache.set(cacheKey, usable);
 		return usable || null;
