@@ -28,6 +28,23 @@ test.each([
 	expect(buildModel(seedModels(provider).find(model => model.id === id)!).kind).toBe(kind);
 });
 
+test("OpenAI Sunburst and Flare use the Images API without a Responses carrier", () => {
+	const seeds = seedModels("openai");
+	for (const id of [
+		"gpt-image-2.5-sunburst",
+		"gpt-image-2.5-flare",
+		"gpt-image-2.6-sunburst",
+		"gpt-image-2.6-flare",
+	]) {
+		expect(buildModel(seeds.find(model => model.id === id)!)).toMatchObject({
+			kind: "image",
+			api: "openai-images",
+			baseUrl: "https://api.openai.com/v1",
+			input: ["text", "image"],
+		});
+	}
+});
+
 test("api-level kinds and chat providers' grounding capability", () => {
 	expect(probe("typesafe", "typesafe").kind).toBe("judge");
 	expect(probe("web", "web-search").kind).toBe("search");

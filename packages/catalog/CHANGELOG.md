@@ -21,6 +21,7 @@
 - GPT-6.3 Astra can now reuse cached system prompts through third-party Responses proxies ([#22716](https://github.com/can1357/oh-my-pi/pull/22716) by [@TatsukiMeng](https://github.com/TatsukiMeng))
 - `generate_image` with an OpenAI API key no longer fails with "The requested model 'gpt-5-search-api' is not supported with the Responses API": OpenAI discovery no longer lists the Chat-Completions-only search models (`gpt-5-search-api`, `*-search-preview`) as Responses models ([#22594](https://github.com/can1357/oh-my-pi/issues/22594))
 - Snapcompact keeps more history on Codex GPT-6.3 Astra, GPT-6.2 Astra and GPT-6.2 Sol when the available context limits the archive ([#22642](https://github.com/can1357/oh-my-pi/pull/22642) by [@will-bogusz](https://github.com/will-bogusz))
+- Added GPT Image 2.5 and 2.6 Sunburst and Flare for generation and editing with an OpenAI API key ([#22698](https://github.com/can1357/oh-my-pi/pull/22698) by [@camjac251](https://github.com/camjac251), building on [#14373](https://github.com/can1357/oh-my-pi/pull/14373) by [@dannyisbad](https://github.com/dannyisbad)).
 
 ### Removed
 
