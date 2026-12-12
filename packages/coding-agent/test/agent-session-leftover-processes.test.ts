@@ -317,8 +317,8 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		alsoRestore: Array<{ mockRestore(): void }> = [],
 	): Promise<void> {
 		const spies = [
-			vi.spyOn(natives, "listProcessesWithEnvPrefix").mockImplementation(scan),
-			vi.spyOn(natives, "processInfo").mockImplementation(lookup),
+			vi.spyOn(natives, "listProcessesWithEnvPrefixAsync").mockImplementation(async () => scan()),
+			vi.spyOn(natives, "processInfoAsync").mockImplementation(async pids => lookup(pids)),
 			...alsoRestore,
 		];
 		try {
@@ -445,6 +445,65 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 				expect(reminder).not.toContain(`pid ${child.pid}`);
 			},
 		);
+	});
+
+	it("excludes a job's new wrapper published by the event loop during the final scan", async () => {
+		const jobs = new AsyncJobManager({});
+		const session = createSession({ asyncJobManager: jobs });
+		const wrapper = sentinel(1, 1, "env -i wrapper", false);
+		const child = sentinel(2, wrapper.pid, "sleep 20");
+		const leftover = sentinel(3, 1, "sleep 306");
+		let jobPids: number[] = [];
+		const endJob = registerJob(jobs, () => jobPids);
+		let registered = false;
+		const listing = vi.spyOn(services, "listRegisteredServicePids").mockImplementation(async () => {
+			registered = true;
+			return [];
+		});
+		await withStubbedTable(
+			jobs,
+			endJob,
+			session,
+			() => {
+				if (!registered) return [leftover];
+				queueMicrotask(() => {
+					jobPids = [wrapper.pid];
+				});
+				return [child, leftover];
+			},
+			pids => (pids.includes(wrapper.pid) ? [wrapper] : []),
+			async () => {
+				const [reminder] = await stopTurn(session);
+				expect(reminder).toContain(`pid ${leftover.pid} (`);
+				expect(reminder).not.toContain(`pid ${child.pid} (`);
+			},
+			[listing],
+		);
+	});
+
+	it.each(["cancelled", "writer started"])("keeps project jobs unfrozen if %s during the scan", async change => {
+		const jobs = new AsyncJobManager({});
+		const session = createSession({ asyncJobManager: jobs });
+		const freeze = vi.spyOn(jobs, "freezeProjectJobs");
+		const cancel = new AbortController();
+		const writer = Promise.withResolvers<void>();
+		session.holdProjectMoveInput();
+		try {
+			const move = session.awaitProjectMoveSafePoint(cancel.signal);
+			if (change === "cancelled") {
+				cancel.abort();
+				await expect(move).rejects.toMatchObject({ name: "AbortError" });
+			} else {
+				session.trackPostPromptTaskForTests(writer.promise);
+				await expect(move).rejects.toThrow("independent writer");
+			}
+			expect(freeze).not.toHaveBeenCalled();
+		} finally {
+			writer.resolve();
+			session.releaseProjectMoveInput();
+			await session.dispose();
+			await jobs.dispose();
+		}
 	});
 
 	it("does not remind subagents", async () => {

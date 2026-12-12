@@ -3463,6 +3463,9 @@ export interface LineRange {
  */
 export declare function listProcessesWithEnvPrefix(name: string, prefix: string): Array<TaggedProcess>
 
+/** Like [`list_processes_with_env_prefix`], but scans on libuv's thread pool. */
+export declare function listProcessesWithEnvPrefixAsync(name: string, prefix: string): Promise<Array<TaggedProcess>>
+
 /**
  * Walk the workspace once and return tree entries plus AGENTS.md candidates.
  *
@@ -4092,6 +4095,9 @@ export interface PredictedWord {
  * skipped), from one process-table scan. Empty on Windows.
  */
 export declare function processInfo(pids: Array<number>): Array<TaggedProcess>
+
+/** Like [`process_info`], but scans on libuv's thread pool. */
+export declare function processInfoAsync(pids: Array<number>): Promise<Array<TaggedProcess>>
 
 /**
  * Regular files a process's stdout/stderr (fd 1/2) point at; a field is

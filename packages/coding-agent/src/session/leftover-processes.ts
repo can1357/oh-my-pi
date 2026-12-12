@@ -121,7 +121,7 @@ export class LeftoverProcessTracker {
 
 	/** Leftover roots; undefined when the service registry cannot be read. */
 	async #listRoots(sessionId: string): Promise<LeftoverProcess[] | undefined> {
-		const leftovers = this.#listOutsideJobs(sessionId, []);
+		const leftovers = await this.#listOutsideJobs(sessionId, []);
 		if (leftovers.length === 0) return leftovers;
 		// Services started by the bash tool carry the tag too: only consult the daemon when
 		// there is something to exclude them from.
@@ -140,7 +140,7 @@ export class LeftoverProcessTracker {
 	 * watcher loop's `sleep`), so its pids are read right before the scan and again once the process table is read,
 	 * both before roots are chosen: one it started in between, or under a wrapper it started then, is left out too.
 	 */
-	#listOutsideJobs(sessionId: string, excludedPids: readonly number[]): LeftoverProcess[] {
+	#listOutsideJobs(sessionId: string, excludedPids: readonly number[]): Promise<LeftoverProcess[]> {
 		return listLeftoverProcesses(
 			sessionId,
 			heldShellProcesses(sessionId),

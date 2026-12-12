@@ -14983,7 +14983,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** In-flight streams and foreground tools finish (or park the *whole* batch); never abort to move. */
 	async awaitProjectMoveSafePoint(signal: AbortSignal): Promise<void> {
-		for (;;) {
+		const ready = (): boolean => {
 			signal.throwIfAborted();
 			if (
 				this.isDisposed ||
@@ -15006,11 +15006,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					`Cannot freeze session ${this.sessionId}: background work or a session transition is active`,
 				);
 			}
-			if (
+			return (
 				(!this.isStreaming && !this.hasAdmittedSubmission) ||
 				(this.agent.isPaused && this.#admittedSubmissionCount <= 1)
-			)
-				break;
+			);
+		};
+		while (!ready()) {
 			const wake = Promise.withResolvers<void>();
 			const notify = (): void => wake.resolve();
 			this.#projectMoveWake = notify;
@@ -15023,12 +15024,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 		}
 
-		const owner = this.#eval.getKernelOwnerId();
+		const hasWriter = (): boolean => {
+			const owner = this.#eval.getKernelOwnerId();
+			return this.hasPostPromptWork || livePythonKernelsOwnedBy(owner).length > 0 || hasVmContextOwnedBy(owner);
+		};
+		// A sibling can cancel the freeze or a writer can start while the process table is being read.
 		if (
-			this.hasPostPromptWork ||
-			livePythonKernelsOwnedBy(owner).length ||
-			hasVmContextOwnedBy(owner) ||
-			listLeftoverProcesses(this.sessionId, heldShellProcesses(this.sessionId), [], () => []).length
+			hasWriter() ||
+			(await listLeftoverProcesses(this.sessionId, heldShellProcesses(this.sessionId), [], () => [])).length ||
+			!ready() ||
+			hasWriter()
 		) {
 			throw new Error(`Cannot freeze session ${this.sessionId}: an independent writer is still running`);
 		}

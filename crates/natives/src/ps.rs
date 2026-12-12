@@ -349,11 +349,28 @@ pub fn list_processes_with_env_prefix(name: String, prefix: String) -> Result<Ve
 	scan::with_env_prefix(&name, &prefix).map_err(|err| napi::Error::from_reason(err.to_string()))
 }
 
+/// Like [`list_processes_with_env_prefix`], but scans on libuv's thread pool.
+#[napi]
+pub fn list_processes_with_env_prefix_async(
+	name: String,
+	prefix: String,
+) -> task::Promise<Vec<TaggedProcess>> {
+	task::blocking("list_processes_with_env_prefix", (), move |_| {
+		list_processes_with_env_prefix(name, prefix)
+	})
+}
+
 /// The record of each of `pids` that is alive (zombies and unknown pids
 /// skipped), from one process-table scan. Empty on Windows.
 #[napi]
 pub fn process_info(pids: Vec<i32>) -> Result<Vec<TaggedProcess>> {
 	scan::info(&pids).map_err(|err| napi::Error::from_reason(err.to_string()))
+}
+
+/// Like [`process_info`], but scans on libuv's thread pool.
+#[napi]
+pub fn process_info_async(pids: Vec<i32>) -> task::Promise<Vec<TaggedProcess>> {
+	task::blocking("process_info", (), move |_| process_info(pids))
 }
 
 /// Regular files a process's stdout/stderr (fd 1/2) point at; a field is

@@ -17,8 +17,8 @@
 import {
 	type HeldProcess,
 	killProcessFamily,
-	listProcessesWithEnvPrefix,
-	processInfo,
+	listProcessesWithEnvPrefixAsync,
+	processInfoAsync,
 	type TaggedProcess,
 } from "@oh-my-pi/pi-natives";
 
@@ -54,17 +54,21 @@ export interface LeftoverProcess {
  * before any root is chosen: pids that keep changing (a running job's externals) and were
  * started during the scan go through the same ancestry checks as the rest.
  */
-export function listLeftoverProcesses(
+export async function listLeftoverProcesses(
 	sessionId: string,
 	held: readonly HeldProcess[],
 	excludedPids: Iterable<number>,
 	excludedAfterScan: () => Iterable<number>,
-): LeftoverProcess[] {
+): Promise<LeftoverProcess[]> {
 	if (!sessionId) return [];
-	const procs = ownedTagged(sessionId, listProcessesWithEnvPrefix(BASH_SESSION_ENV, `${sessionId}@`));
-	const seen = new Set(procs.map(proc => proc.pid));
-	const unseen = held.filter(proc => !seen.has(proc.pid)).map(proc => proc.pid);
-	if (unseen.length > 0) procs.push(...processInfo(unseen));
+	const tagged = await listProcessesWithEnvPrefixAsync(BASH_SESSION_ENV, `${sessionId}@`);
+	const procs = tagged.length > 0 ? await ownedTagged(sessionId, tagged) : tagged;
+	if (held.length > 0) {
+		const seen = new Set(procs.map(proc => proc.pid));
+		const unseen = held.filter(proc => !seen.has(proc.pid)).map(proc => proc.pid);
+		if (unseen.length > 0) procs.push(...(await processInfoAsync(unseen)));
+	}
+	if (procs.length === 0) return [];
 	const detached = new Set(held.filter(proc => proc.detached).map(proc => proc.pid));
 	const excluded = new Set(excludedPids);
 	for (const pid of excludedAfterScan()) excluded.add(pid);
@@ -76,15 +80,16 @@ export function listLeftoverProcesses(
 	if (excluded.size > 0) {
 		const known = new Map(procs.map(proc => [proc.pid, proc.ppid]));
 		const attempted = new Set<number>();
-		let frontier = new Set<number>(excluded);
+		const frontier = new Set<number>(excluded);
 		for (const ppid of known.values()) if (ppid > 1 && !known.has(ppid)) frontier.add(ppid);
 		while (frontier.size > 0) {
-			frontier = new Set([...frontier].filter(pid => !attempted.has(pid)));
-			for (const pid of frontier) attempted.add(pid);
-			for (const proc of processInfo([...frontier])) {
+			const batch = [...frontier];
+			frontier.clear();
+			for (const pid of batch) attempted.add(pid);
+			for (const proc of await processInfoAsync(batch)) {
 				known.set(proc.pid, proc.ppid);
 				realPpids.set(proc.pid, proc.ppid);
-				if (proc.ppid > 1 && proc.ppid !== proc.pid && !known.has(proc.ppid)) frontier.add(proc.ppid);
+				if (proc.ppid > 1 && !known.has(proc.ppid) && !attempted.has(proc.ppid)) frontier.add(proc.ppid);
 			}
 		}
 	}
@@ -106,13 +111,13 @@ function detachedItself(proc: TaggedProcess, ownTag: string): boolean {
  * The processes of `tagged` (scanned for `sessionId`'s tag prefix) this omp process owns: those
  * its own bash calls tagged, and those whose tagging omp is gone. A tag's owner is live while a
  * process holds its pid that started no later than the tagged process; one started after it took
- * a reused pid. `lookup` resolves the owner pids ({@link processInfo}).
+ * a reused pid. `lookup` resolves the owner pids ({@link processInfoAsync}).
  */
-export function ownedTagged(
+export async function ownedTagged(
 	sessionId: string,
 	tagged: readonly TaggedProcess[],
-	lookup: (pids: number[]) => TaggedProcess[] = processInfo,
-): TaggedProcess[] {
+	lookup: (pids: number[]) => Promise<TaggedProcess[]> = processInfoAsync,
+): Promise<TaggedProcess[]> {
 	const prefix = `${sessionId}@`;
 	const ownerOf = (proc: TaggedProcess): number | undefined => {
 		const owner = proc.envValue?.startsWith(prefix) ? proc.envValue.slice(prefix.length) : "";
@@ -123,7 +128,7 @@ export function ownedTagged(
 		const owner = ownerOf(proc);
 		if (owner !== undefined && owner !== process.pid) foreign.add(owner);
 	}
-	const holders = new Map(foreign.size > 0 ? lookup([...foreign]).map(proc => [proc.pid, proc]) : []);
+	const holders = new Map(foreign.size > 0 ? (await lookup([...foreign])).map(proc => [proc.pid, proc]) : []);
 	return tagged.filter(proc => {
 		const owner = ownerOf(proc);
 		if (owner === undefined) return false;
