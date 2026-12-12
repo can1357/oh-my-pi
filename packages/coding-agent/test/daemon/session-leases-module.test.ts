@@ -108,6 +108,27 @@ it("holds session IDs globally but limits reentry and release to the granted con
 	expect(await f.call(cli, "claim", { profile: "/other", key })).toBe(true);
 });
 
+it("only a newer attempt at the same offline enrollment can replace an unanswered grant", async () => {
+	const f = fixture();
+	const key = "session:a";
+	const params = { profile, key, enrollment: { token: "draft", attempt: 1 } };
+	const retry = { ...params, enrollment: { token: "draft", attempt: 3 } };
+	expect(await f.call(writer, "claim", params)).toBe(true);
+	expect(await f.call(other, "claim", { ...retry, enrollment: { token: "different", attempt: 3 } })).toBe(false);
+	expect(await f.call(other, "claim", { ...retry, profile: "/other" })).toBe(false);
+	const { token } = await f.begin();
+	await expect(f.call(other, "claim", retry)).rejects.toThrow("in progress");
+	await f.call(cli, "endMove", { token });
+	expect(await f.call(other, "claim", retry)).toBe(true);
+	// A delayed second attempt and cleanup of the first cannot displace the third.
+	expect(await f.call(cli, "claim", { ...params, enrollment: { token: "draft", attempt: 2 } })).toBe(false);
+	await f.call(writer, "release", { profile, key });
+	f.module.disconnected(writer);
+	expect(await f.claim(cli, "a")).toBe(false);
+	await f.call(other, "release", { profile, key });
+	expect(await f.claim(cli, "a")).toBe(true);
+});
+
 it("updates the granting owner's move metadata without reacquiring and keeps in-flight snapshots stable", async () => {
 	const f = fixture();
 	const key = "session:a";

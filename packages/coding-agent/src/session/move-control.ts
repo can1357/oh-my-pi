@@ -6,6 +6,12 @@ export const SESSION_LEASES_KIND = "session-leases";
 /** Only this module version can coordinate journal ownership and project moves. */
 export const SESSION_LEASES_CAPABILITY = { kind: SESSION_LEASES_KIND, version: 1 };
 
+/** Private to one offline claim. A delayed attempt must never displace a newer grant. */
+export interface LeaseEnrollment {
+	token: string;
+	attempt: number;
+}
+
 export interface ProjectPathMove {
 	from: string;
 	to: string;

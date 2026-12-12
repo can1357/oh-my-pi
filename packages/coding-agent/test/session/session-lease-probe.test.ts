@@ -152,6 +152,60 @@ describe("session lease bridge", () => {
 		expect(await peer.call(SESSION_LEASES_KIND, "probe", params)).toEqual([false]);
 	}, 15_000);
 
+	it("reclaims a granted draft on the first retry while the timed-out bridge is still connected", async () => {
+		await using daemon = await IsolatedDaemon.create();
+		using dir = TempDir.createSync("omp-lease-lost-reply-");
+		let manager: SessionManager;
+		{
+			using idleEnrollment = spyOn(globalThis, "setInterval");
+			manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
+			const timer = idleEnrollment.mock.results[0];
+			if (timer?.type === "return") clearInterval(timer.value);
+		}
+		const file = manager.getSessionFile()!;
+		const params = { profile: getSessionsDir(), ids: [manager.getSessionId()] };
+		const peer = await daemonClient();
+		daemon.track(peer.welcome.daemon.pid);
+		let stale: Worker | undefined;
+		try {
+			try {
+				manager.appendMessage({ role: "user", content: "first", timestamp: Date.now() });
+				{
+					const waitForReply = Atomics.wait;
+					using _loseReply = spyOn(Atomics, "wait").mockImplementationOnce((...args) => {
+						Reflect.apply(waitForReply, Atomics, args);
+						return "timed-out" as const;
+					});
+					using _defer = spyOn(Worker.prototype, "terminate").mockImplementationOnce(function (this: Worker) {
+						stale = this;
+					});
+					manager.appendMessage(createAssistantMessage("second"));
+				}
+				expect(stale).toBeInstanceOf(Worker);
+				await expect(manager.flush()).rejects.toThrow("timed out");
+				expect(fs.existsSync(file)).toBe(false);
+				expect(await peer.call(SESSION_LEASES_KIND, "probe", params)).toEqual([true]);
+
+				manager.appendMessage({ role: "user", content: "third", timestamp: Date.now() });
+				await manager.flush();
+				expect(await peer.call(SESSION_LEASES_KIND, "probe", params)).toEqual([true]);
+				const saved = await SessionManager.open(file, dir.path(), new FileSessionStorage(), {
+					suppressBreadcrumb: true,
+				});
+				try {
+					expect(saved.getEntries()).toEqual(manager.getEntries());
+				} finally {
+					await saved.close();
+				}
+			} finally {
+				await manager.close();
+			}
+			expect(await peer.call(SESSION_LEASES_KIND, "probe", params)).toEqual([false]);
+		} finally {
+			stale?.terminate();
+		}
+	}, 15_000);
+
 	it("does not turn an explicit refusal after a timeout into an unlocked write", async () => {
 		await using daemon = await IsolatedDaemon.create();
 		using dir = TempDir.createSync("omp-lease-refused-");

@@ -8,10 +8,13 @@ import { SESSION_LEASE_WORKER_ARG } from "../cli/worker-selectors";
 import { daemonDir, daemonEndpoint } from "../daemon/paths";
 import { DAEMON_DIR_ENV, DAEMON_TCP_ENV, type DaemonClient } from "../daemon/protocol";
 import type * as LiveProjectMove from "./live-project-move";
-import { SESSION_LEASES_KIND, type MoveControl, type SessionOwnerInfo } from "./move-control";
+import { SESSION_LEASES_KIND, type LeaseEnrollment, type MoveControl, type SessionOwnerInfo } from "./move-control";
 
 export type LeaseRequest =
-	| { method: "claim"; params: { profile: string; key: string; session?: SessionOwnerInfo } }
+	| {
+			method: "claim";
+			params: { profile: string; key: string; session?: SessionOwnerInfo; enrollment?: LeaseEnrollment };
+	  }
 	| { method: "release"; params: { profile: string; key: string } }
 	| { method: "updateOwner"; params: { profile: string; key: string; session: SessionOwnerInfo } }
 	| { method: "probe"; params: { profile: string; ids: readonly string[] } };
@@ -108,7 +111,7 @@ class LeaseBridge {
 		if (Atomics.wait(this.#state, 0, seen, 10_000) === "timed-out") {
 			const handoff = Atomics.load(this.#state, 2);
 			if (!handoff || Atomics.wait(this.#state, 0, seen, handoff) === "timed-out") {
-				// The daemon could still have acquired a lease. Closing its connection reclaims it.
+				// Stop using this connection immediately; the daemon may see its close after a retry.
 				this.close();
 				throw new LeaseTimeoutError(this.endpoint, `Session lease ${request.method} timed out`);
 			}
@@ -151,6 +154,7 @@ interface HeldLease {
 	key: string;
 	profile: string;
 	session?: SessionOwnerInfo;
+	enrollment?: LeaseEnrollment;
 	client?: LeaseBridge;
 	share: boolean;
 	refs: number;
@@ -199,9 +203,12 @@ function enrollOffline(client: LeaseBridge): void {
 	for (const [lease, endpoint] of offline) {
 		if (endpoint !== client.endpoint) continue;
 		try {
+			// The old connection may still own this key when a timed-out batch retries.
+			const enrollment = (lease.enrollment ??= { token: crypto.randomUUID(), attempt: 0 });
+			enrollment.attempt++;
 			const granted = client.request({
 				method: "claim",
-				params: { profile: lease.profile, key: lease.key, session: lease.session },
+				params: { profile: lease.profile, key: lease.key, session: lease.session, enrollment },
 			});
 			if (granted === null) return; // Endpoint present but still no running daemon.
 			if (!granted) throw new Error(`Another writer holds ${lease.key}; cannot enroll an offline session`);
@@ -214,6 +221,7 @@ function enrollOffline(client: LeaseBridge): void {
 	for (const [lease, endpoint] of offline) {
 		if (endpoint !== client.endpoint) continue;
 		lease.client = client;
+		lease.enrollment = undefined;
 		clearEnrollmentFailure(lease);
 		offline.delete(lease);
 	}

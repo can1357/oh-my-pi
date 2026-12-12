@@ -1,6 +1,7 @@
 import * as path from "node:path";
 import { errorMessage, isRecord, logger } from "@oh-my-pi/pi-utils";
 import {
+	type LeaseEnrollment,
 	type MoveControl,
 	type ProjectPathMove,
 	remapMovePath,
@@ -19,6 +20,7 @@ interface Lease {
 	profile: string;
 	refs: number;
 	session?: SessionOwnerInfo;
+	enrollment?: LeaseEnrollment;
 }
 
 interface Participant {
@@ -54,6 +56,16 @@ function strings(value: unknown): value is string[] {
 	return Array.isArray(value) && value.every(nonempty);
 }
 
+function isEnrollment(value: unknown): value is LeaseEnrollment {
+	return (
+		isRecord(value) &&
+		nonempty(value.token) &&
+		typeof value.attempt === "number" &&
+		Number.isSafeInteger(value.attempt) &&
+		value.attempt > 0
+	);
+}
+
 function sessionInfo(value: unknown, key: string): value is SessionOwnerInfo {
 	return (
 		isRecord(value) &&
@@ -73,6 +85,18 @@ function sameOwnerInfo(current: SessionOwnerInfo | undefined, next: SessionOwner
 		current.cwd === next.cwd &&
 		(current.directories?.length ?? 0) === (next.directories?.length ?? 0) &&
 		(current.directories?.every((dir, index) => next.directories?.[index] === dir) ?? true)
+	);
+}
+
+/** A timed-out bridge may have received a grant but not delivered it to the writer. */
+function canReclaim(lease: Lease, profile: string, enrollment?: LeaseEnrollment, session?: SessionOwnerInfo): boolean {
+	return (
+		enrollment !== undefined &&
+		lease.enrollment?.token === enrollment.token &&
+		enrollment.attempt > lease.enrollment.attempt &&
+		lease.profile === profile &&
+		lease.refs === 1 &&
+		(session ? sameOwnerInfo(lease.session, session) : !lease.session)
 	);
 }
 
@@ -249,15 +273,18 @@ export class SessionLeasesModule implements DaemonModule {
 					throw this.#fenceError(reserved);
 				}
 			}
-			if (lease) {
-				if (!reentrant) return false;
+			const { enrollment } = raw;
+			if (enrollment !== undefined && !isEnrollment(enrollment)) throw new Error("Invalid session enrollment");
+			if (lease && reentrant) {
 				if (raw.session && this.#fences.size && !sameOwnerInfo(lease.session, raw.session)) {
 					throw new Error("Cannot update session owner information during a project move");
 				}
 				lease.refs++;
 				if (raw.session) lease.session = raw.session;
 			} else {
-				this.#claims.set(key, { owner, profile, refs: 1, session: raw.session });
+				// Replace rather than reenter: disconnecting the old owner cannot release this grant.
+				if (lease && !canReclaim(lease, profile, enrollment, raw.session)) return false;
+				this.#claims.set(key, { owner, profile, refs: 1, session: raw.session, enrollment });
 			}
 			return true;
 		}
