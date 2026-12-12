@@ -1,5 +1,6 @@
 import * as fsSync from "node:fs";
 import * as os from "node:os";
+import * as path from "node:path";
 import * as tty from "node:tty";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { AudioContent, ImageContent, Model } from "@oh-my-pi/pi-ai";
@@ -138,7 +139,7 @@ import {
 } from "./session/session-listing";
 import { ForkSourceNotFoundError, SessionManager, SessionMoveRefusedError } from "./session/session-manager";
 import { readSessionHeaderPrefix } from "./session/session-header-id";
-import { readCwdIdentity, sessionDirForCwd } from "./session/session-paths";
+import { sessionDirForCwd } from "./session/session-paths";
 import { forkIfMovedAway } from "./session/session-transfer";
 import { shouldShowStartupSplash } from "./startup-splash";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
@@ -1079,18 +1080,35 @@ async function assertResumeMatchesExplicitCwd(
 	explicitCwd: string | undefined,
 ): Promise<void> {
 	if (!explicitCwd || !recordedCwd) return;
+	if (path.resolve(recordedCwd) === path.resolve(explicitCwd)) return;
 	if (!(await directoryIsEnterable(recordedCwd))) return;
-	// One directory under two spellings (a symlink, letter case on a case-insensitive volume) is a match.
-	const recorded = readCwdIdentity(recordedCwd);
-	const explicit = readCwdIdentity(explicitCwd);
-	if (recorded && explicit && recorded.dev === explicit.dev && recorded.ino === explicit.ino) return;
+	if (await isSameDirectory(recordedCwd, explicitCwd)) return;
 	throw new SessionResolutionError(
 		`Session "${sessionArg}" was recorded in ${recordedCwd}, not in --cwd ${explicitCwd}.`,
-		`Drop --cwd to resume it in ${recordedCwd}, or use --fork ${sessionArg} with --cwd ${explicitCwd} to continue it as a new session there.`,
+		`Drop --cwd to resume it in ${recordedCwd}, or replace the resume flag with --fork ${sessionArg} to continue it as a new session in ${explicitCwd}.`,
 	);
 }
 
-/** The cwd in a session file's header; `undefined` for a missing file, which the open reports as not found. */
+/**
+ * Whether two paths name one directory: the same spelling, or the same device and inode (a symlink,
+ * letter case on a case-insensitive volume). A path that is gone names no directory.
+ */
+async function isSameDirectory(a: string, b: string): Promise<boolean> {
+	if (path.resolve(a) === path.resolve(b)) return true;
+	let stats: [fsSync.BigIntStats, fsSync.BigIntStats];
+	try {
+		stats = await Promise.all([fsSync.promises.stat(a, { bigint: true }), fsSync.promises.stat(b, { bigint: true })]);
+	} catch (err) {
+		if (isEnoent(err) || isEnotdir(err)) return false;
+		throw err;
+	}
+	const [statA, statB] = stats;
+	// Volumes without file IDs report inode 0 for every directory: compare canonical paths there.
+	if (statA.ino === 0n || statB.ino === 0n) return normalizePathForComparison(a) === normalizePathForComparison(b);
+	return statA.dev === statB.dev && statA.ino === statB.ino;
+}
+
+/** The cwd in a session file's header; `undefined` when the file is missing or holds no valid header, which the open then reports. */
 async function readRecordedCwd(sessionPath: string): Promise<string | undefined> {
 	try {
 		return (await readSessionHeaderPrefix(sessionPath))?.header.cwd;
@@ -2138,6 +2156,11 @@ export async function runRootCommand(
 		);
 		const autoResumed = !explicitSessionSelection && parsedArgs.continue === true;
 
+		const noticeStayed = (target: string) => {
+			const notice = `Could not switch to resumed project ${target}; staying in ${cwd}.`;
+			if (isInteractive) notifs.push({ kind: "warn", message: notice });
+			else writeStartupNotice(parsedArgs, `${chalk.yellow(notice)}\n`);
+		};
 		/** Moves startup into a resumed session's recorded project, re-resolving its settings-derived scope. */
 		const adoptResumedProject = async (manager: SessionManager, recordedCwd: string | undefined) => {
 			const previousCwd = cwd;
@@ -2148,11 +2171,7 @@ export async function runRootCommand(
 				manager,
 			);
 			cwd = resumedProject.cwd;
-			if (resumedProject.chdirFailed) {
-				const notice = `Could not switch to resumed project ${resumedProject.chdirFailed}; staying in ${cwd}.`;
-				if (isInteractive) notifs.push({ kind: "warn", message: notice });
-				else writeStartupNotice(parsedArgs, `${chalk.yellow(notice)}\n`);
-			}
+			if (resumedProject.chdirFailed) noticeStayed(resumedProject.chdirFailed);
 			if (cwd !== previousCwd) {
 				// Keep session construction on the destination even past an explicit --cwd: the picker
 				// and imports may choose another project's session (`--resume <id>` refuses a mismatch).
@@ -2160,7 +2179,17 @@ export async function runRootCommand(
 				scopedModels = await resolveStartupScopedModels();
 			}
 		};
-		if ((typeof parsedArgs.resume === "string" || foreignSource) && sessionManager && !parsedArgs.noSession) {
+		if (typeof parsedArgs.resume === "string" && parsedArgs.cwd && sessionManager && !parsedArgs.noSession) {
+			// The check before the open let this session through, so it stays in --cwd: the open's own cwd, not
+			// the header's, which may have become enterable (or been moved by another process) since the check.
+			const openedCwd = sessionManager.getCwd();
+			if (await isSameDirectory(openedCwd, cwd)) {
+				await adoptResumedProject(sessionManager, openedCwd);
+			} else {
+				sessionManager.setCwdWithoutRelocation(cwd);
+				noticeStayed(openedCwd);
+			}
+		} else if ((typeof parsedArgs.resume === "string" || foreignSource) && sessionManager && !parsedArgs.noSession) {
 			await adoptResumedProject(sessionManager, sessionManager.getRecordedCwd() ?? sessionManager.getCwd());
 		}
 

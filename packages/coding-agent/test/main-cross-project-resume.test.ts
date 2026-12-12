@@ -219,6 +219,21 @@ describe("runRootCommand — cross-project --resume", () => {
 		expect(preloadedDestinationAtCreation).toBe(true);
 	}, 15_000);
 
+	it.each([
+		["the open", 1],
+		["the switch", 2],
+	] as const)(
+		"stays in an explicit --cwd when access to the recorded directory returns before %s",
+		async (_name, denials) => {
+			vi.spyOn(pluginHelpers, "preloadPluginRoots").mockResolvedValue(undefined);
+			const denied = denyProbe("access", target => path.basename(target) === "resumed", denials);
+			const { parsed, managerCwd } = await resume(isolatedSettings(), ["--cwd", launchProject]);
+			expect(denied.remaining).toBe(0);
+			expect(getProjectDir()).toBe(launchProject);
+			expect([managerCwd, parsed.cwd]).toEqual([launchProject, launchProject]);
+		},
+	);
+
 	it("still switches to the project of a session picked past an explicit --cwd", async () => {
 		vi.spyOn(SessionManager, "listForPicker").mockResolvedValue({
 			sessions: [resumedSession],
