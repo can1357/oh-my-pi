@@ -127,6 +127,7 @@ import {
 	isOpenAIResponsesRefusedEncryptedReasoningError,
 	isOpenAIResponsesStalePreviousResponseError,
 	isStrictToolsDisabledForScope,
+	modelSupportsVideoRead,
 	markOpenAIPromptCacheBoundaries,
 	readOpenRouterRawMetadata,
 	type OpenAIPromptCacheBoundary,
@@ -1885,8 +1886,15 @@ export function buildParams(
 	const toolNaming = responsesToolNaming(model);
 	// Functions an `additional_tools` item declares, so returned calls map back to their tool too.
 	const addedFunctionTools: Tool[] = [];
+	// A kept prefix whose tools lack `video_read` (an earlier build's record) cannot gain it, since an
+	// `additional_tools` item cannot carry it: until a new epoch declares it, a video goes as for a model without
+	// `video_read`, by its preview.
+	const inputModel: Model<"openai-responses"> =
+		keepsPrefix && kept && modelSupportsVideoRead(model) && !kept.tools?.some(tool => tool.type === "video_read")
+			? { ...model, compat: { ...model.compat, supportsVideoRead: false } }
+			: model;
 	const messages = buildResponsesInput({
-		model,
+		model: inputModel,
 		context,
 		strictResponsesPairing,
 		supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
