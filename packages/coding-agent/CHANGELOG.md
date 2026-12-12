@@ -4,6 +4,7 @@
 
 ### Added
 
+- Extensions can subscribe to `mcp_tools_refreshed` to adjust the active MCP tools each time MCP servers connect, reconnect, or change their tool lists ([#22583](https://github.com/can1357/oh-my-pi/pull/22583) by [@rjshrjndrn](https://github.com/rjshrjndrn)).
 - Choose `/effort persistent` or `--thinking persistent` on supported Codex models such as GPT-6.3 Astra for long-running work with a renewable task deadline.
 - Read a file or directory at a Git revision with `git://show/<rev>:<path>`, without checking it out.
 
@@ -29,7 +30,6 @@
 - Removed the `read` tool's `rev` parameter; read files at a revision with `git://show/<rev>:<path>` instead.
 - `/fast` and `/ultrafast` now update the model indicator in Tern without a redundant popup. Unsupported speeds show a warning instead, with `/fast on` suggested when available.
 - Charts and SVG figures now draw their six series colors (`--c1`…`--c6`) distinct in every theme; in themes such as `mahogany` and `onyx` the first two series of a stacked bar no longer share one color ([#22605](https://github.com/can1357/oh-my-pi/issues/22605))
-- Extensions can subscribe to `mcp_tools_refreshed` to adjust the active MCP tools each time MCP servers connect, reconnect, or change their tool lists ([#22583](https://github.com/can1357/oh-my-pi/pull/22583) by [@rjshrjndrn](https://github.com/rjshrjndrn)).
 
 ## [19.5.1] - 2026-12-11
 
