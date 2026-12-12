@@ -2260,7 +2260,11 @@ function createSubagentRunMonitor(args: RunMonitorArgs): SubagentRunMonitor {
 		progress.extractedToolData = { ...extracted, [toolName]: [...(extracted?.[toolName] ?? []), data] };
 		if (toolName === "yield") {
 			const item = isRecord(data) ? data : undefined;
-			yieldCalled = endsRunOnYield(item, activeSession !== null && activeSession.forcedFinalYield);
+			const endsRun = endsRunOnYield(item, activeSession !== null && activeSession.forcedFinalYield);
+			// A sibling of the call that completed a workpool batch can deliver its open-batch result
+			// later (a slow `tool_result` hook): keep its data, but it does not reopen the ended run.
+			if (yieldCalled && !endsRun) return;
+			yieldCalled = endsRun;
 			yieldFailed = item?.status === "aborted";
 			if (yieldCalled) {
 				pendingYieldCalls.clear();

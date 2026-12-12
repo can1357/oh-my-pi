@@ -267,23 +267,61 @@ describe("runSubprocess soft request budget", () => {
 		expect(fake.prompts[1]?.text).not.toContain(absent);
 	});
 
-	it("a forced message's earlier keyed yield does not run the budget check while a later yield is pending", async () => {
-		const keyedEnd = (id: string, key: number, batchOpen: boolean): AgentSessionEvent => ({
-			type: "tool_execution_end",
-			toolCallId: id,
-			toolName: "yield",
-			result: {
-				content: [{ type: "text", text: "Result submitted." }],
-				details: {
-					status: "success",
-					key,
-					data: `item ${key}`,
-					type: ["notes"],
-					...(batchOpen ? { batchOpen } : {}),
-				},
-			},
-			isError: false,
+	const keyedEnd = (
+		id: string,
+		key: number,
+		batch: { batchOpen?: true; complete?: true } = {},
+	): AgentSessionEvent => ({
+		type: "tool_execution_end",
+		toolCallId: id,
+		toolName: "yield",
+		result: {
+			content: [{ type: "text", text: "Result submitted." }],
+			details: { status: "success", key, data: `item ${key}`, type: ["notes"], ...batch },
+		},
+		isError: false,
+	});
+	const twoKeyedYields = {
+		role: "assistant",
+		content: [
+			{ type: "toolCall", id: "first", name: "yield", arguments: { key: 1, data: "item 1" } },
+			{ type: "toolCall", id: "second", name: "yield", arguments: { key: 2, data: "item 2" } },
+		],
+		stopReason: "toolUse",
+	};
+	const twoItemPool = {
+		getWorkPoolYieldItems: () => [
+			{ id: "batch#1", index: 1 },
+			{ id: "batch#2", index: 2 },
+		],
+	};
+
+	it.each([
+		["the forced last reminder", true],
+		["a free-running turn", false],
+	])("under %s, a sibling's result landing after the completing yield keeps the run delivered", async (_, forced) => {
+		// Key 1 reached the tool last and completed the pool, but key 2's slower `tool_result` hook
+		// delivers its open-batch result after it.
+		const fake = scoutSession((handle, index) => {
+			if (forced && index === 1) {
+				for (let i = 1; i <= 3; i++) handle.say(assistantText(`exploring ${i}`, i === 3 ? "aborted" : "stop"));
+				return;
+			}
+			handle.say(twoKeyedYields);
+			handle.emit(keyedEnd("first", 1, { complete: true }));
+			handle.emit(keyedEnd("second", 2, forced ? { batchOpen: true } : {}));
 		});
+		Object.assign(fake.session, twoItemPool);
+
+		const result = await runScout("LateSiblingScout", fake, { outputSchema: {} });
+
+		expect(result).toMatchObject({ aborted: false, exitCode: 0 });
+		expect(AgentRegistry.global().get("LateSiblingScout")?.lifecycle?.acceptedAt).toBeNumber();
+		expect(fake.prompts).toHaveLength(forced ? 2 : 1);
+		expect(result.extractedToolData?.yield).toHaveLength(2);
+	});
+
+	it("a forced message's earlier keyed yield does not run the budget check while a later yield is pending", async () => {
 		const fake = scoutSession((handle, index) => {
 			if (index === 1) {
 				for (let i = 1; i <= 3; i++) handle.say(assistantText(`exploring ${i}`, i === 3 ? "aborted" : "stop"));
@@ -292,23 +330,11 @@ describe("runSubprocess soft request budget", () => {
 			// Requests 4-7 sit inside the grace window; the forced message's own request is the 8th,
 			// where the hard abort (3 + 5) fires once nothing it carries is still pending.
 			burn(handle, 4, "extra request");
-			handle.say({
-				role: "assistant",
-				content: [
-					{ type: "toolCall", id: "first", name: "yield", arguments: { key: 1, data: "item 1" } },
-					{ type: "toolCall", id: "second", name: "yield", arguments: { key: 2, data: "item 2" } },
-				],
-				stopReason: "toolUse",
-			});
-			handle.emit(keyedEnd("first", 1, true));
-			handle.emit(keyedEnd("second", 2, false));
+			handle.say(twoKeyedYields);
+			handle.emit(keyedEnd("first", 1, { batchOpen: true }));
+			handle.emit(keyedEnd("second", 2));
 		});
-		Object.assign(fake.session, {
-			getWorkPoolYieldItems: () => [
-				{ id: "batch#1", index: 1 },
-				{ id: "batch#2", index: 2 },
-			],
-		});
+		Object.assign(fake.session, twoItemPool);
 
 		const result = await runScout("BatchBudgetScout", fake, { outputSchema: {} });
 
