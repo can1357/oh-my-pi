@@ -4,7 +4,7 @@
 
 ### Added
 
-- `listProcessesWithEnvPrefixAsync` and `processInfoAsync` let callers scan the process table without blocking JavaScript ([#PRNUM](https://github.com/can1357/oh-my-pi/pull/PRNUM) by [@itskaism](https://github.com/itskaism)).
+- `listProcessesWithEnvPrefixAsync` and `processInfoAsync` let callers scan the process table without blocking JavaScript ([#22683](https://github.com/can1357/oh-my-pi/pull/22683) by [@itskaism](https://github.com/itskaism)).
 
 ## [19.5.1] - 2026-12-11
 
