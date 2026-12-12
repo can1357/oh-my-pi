@@ -27,6 +27,12 @@ export type IdleCompactionGateInput = {
 			isUserTurn: boolean;
 			/** One-shot identity change since the last user submission; independent of observed cache entries. */
 			modelSwitched?: boolean;
+			/**
+			 * The model's own compaction trigger, set when its threshold pass would compact this context.
+			 * A switched submission runs from it even below the idle threshold: the threshold pass compacts
+			 * anyway, and the prefix-free methods suit a cold target better than its warm-prefix ones.
+			 */
+			compactionTriggerTokens?: number;
 			promptCacheStatus?: PromptCacheStatus;
 			lastAssistantTimestamp?: number;
 	  }
@@ -82,7 +88,9 @@ export function evaluateIdleCompactionGate(input: IdleCompactionGateInput): Idle
 	// Persistent entries do not expire, but an entry for the old model does not warm the new one.
 	if (!switched && model !== undefined && isPromptCachePersistent(model))
 		return { shouldRun: false, reason: "persistent-cache" };
-	if (contextTokens < thresholdTokens) return { shouldRun: false, reason: "below-threshold" };
+	const trigger = switched && input.mode === "cold-resume" ? input.compactionTriggerTokens : undefined;
+	const runAtTokens = trigger === undefined ? thresholdTokens : Math.min(thresholdTokens, trigger);
+	if (contextTokens < runAtTokens) return { shouldRun: false, reason: "below-threshold" };
 
 	const plan = resolveIdleCompactionPlan(model, settings, { spotlightAvailable });
 	if (input.mode === "idle-timer") {
@@ -94,7 +102,7 @@ export function evaluateIdleCompactionGate(input: IdleCompactionGateInput): Idle
 			methods: plan.warmPrefixMethods,
 			delayMs: computeIdleCompactionDelayMs(input.promptCacheEntry, settings.idleTimeoutSeconds, input.nowMs),
 			contextTokens,
-			thresholdTokens,
+			thresholdTokens: runAtTokens,
 		};
 	}
 
@@ -124,6 +132,6 @@ export function evaluateIdleCompactionGate(input: IdleCompactionGateInput): Idle
 		methods: plan.coldResumeMethods,
 		coldReason,
 		contextTokens,
-		thresholdTokens,
+		thresholdTokens: runAtTokens,
 	};
 }

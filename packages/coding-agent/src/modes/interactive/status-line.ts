@@ -188,6 +188,8 @@ export class SessionStatusLine implements StatusLineModel {
 	readonly #prs = new Map<string, { at: number; pr: { number: number; url: string } | null }>();
 	#usageKey = "";
 	#usageFetchedAt = 0;
+	/** A completed Ultra turn may probe its allowance; every other repaint is cache-only for Ultra. */
+	#usageAfterTurn = false;
 	/** Timestamp of the failed turn the last forced usage refresh answered. */
 	#usageFailedAt: number | undefined;
 	#usageInFlight = false;
@@ -581,8 +583,7 @@ export class SessionStatusLine implements StatusLineModel {
 	 * entry still warm past its expiry (a warming refresh in flight) needs no wakeup: the refresh's events repaint.
 	 */
 	#syncCacheExpiryTimer(status: StatusFacts["promptCache"], now: number): void {
-		const expiresAt =
-			status?.state === "warm" && status.ttlMs !== undefined ? status.touchedAt + status.ttlMs : undefined;
+		const expiresAt = status?.state === "warm" ? status.expiresAt : undefined;
 		const at = expiresAt !== undefined && expiresAt > now && !this.#disposed ? expiresAt : undefined;
 		if (at === this.#cacheExpiryAt) return;
 		clearTimeout(this.#cacheExpiryTimer);
@@ -615,6 +616,9 @@ export class SessionStatusLine implements StatusLineModel {
 				this.#queueBump("tool");
 				return;
 			}
+			if (event.type === "turn_end" && (session.state.model ?? session.model)?.provider === "google-ai-ultra") {
+				this.#usageAfterTurn = true;
+			}
 			if (event.type === "agent_start" || event.type === "turn_end") this.#markVcsStale();
 			else if (event.type === "agent_end") this.#settleVcs();
 			this.#queueBump("session");
@@ -633,6 +637,7 @@ export class SessionStatusLine implements StatusLineModel {
 		};
 		this.#quota.set(undefined);
 		this.#usageKey = "";
+		this.#usageAfterTurn = false;
 	}
 
 	/** A full session refresh also covers tool progress in the same event burst. */
@@ -775,6 +780,7 @@ export class SessionStatusLine implements StatusLineModel {
 				output: stats.output,
 				cacheRead: stats.cacheRead,
 				cacheWrite: stats.cacheWrite,
+				agentCache: sessionManager.getAssistantCacheStatistics(),
 				orchestrationInput: stats.orchestrationInput,
 				orchestrationOutput: stats.orchestrationOutput,
 				premiumRequests: stats.premiumRequests,
@@ -1008,7 +1014,8 @@ export class SessionStatusLine implements StatusLineModel {
 			this.#usageFetchedAt = 0;
 		}
 		const ttl = statusLineHost.usageRefreshIntervalMs() ?? USAGE_TTL_MS;
-		if (this.#usageInFlight || (this.#usageFetchedAt > 0 && Date.now() - this.#usageFetchedAt < ttl)) return;
+		if (this.#usageInFlight) return;
+		if (!this.#usageAfterTurn && this.#usageFetchedAt > 0 && Date.now() - this.#usageFetchedAt < ttl) return;
 		this.#usageInFlight = true;
 		this.#usageTimer = setTimeout(
 			() => void this.#fetchUsage(session, key, { provider, modelId, identity }),
@@ -1030,6 +1037,7 @@ export class SessionStatusLine implements StatusLineModel {
 			if (this.#usageSequence !== sequence || !this.#usageInFlight) return;
 			this.#usageInFlight = false;
 			if (this.#usageKey === key) this.#usageFetchedAt = Date.now();
+			if (this.#usageAfterTurn) this.#usagePoll.set(this.#usagePoll.peek() + 1);
 		};
 		const deadline = setTimeout(() => {
 			controller.abort();
@@ -1037,7 +1045,9 @@ export class SessionStatusLine implements StatusLineModel {
 		}, USAGE_TIMEOUT_MS);
 		deadline.unref?.();
 		try {
-			const reports = await statusLineHost.fetchUsageReports(session, controller.signal);
+			const background = !this.#usageAfterTurn;
+			this.#usageAfterTurn = false;
+			const reports = await statusLineHost.fetchUsageReports(session, controller.signal, background);
 			if (this.#disposed || this.#session !== session || this.#usageKey !== key) return;
 			if (sequence < this.#usageApplied) return;
 			this.#usageApplied = sequence;

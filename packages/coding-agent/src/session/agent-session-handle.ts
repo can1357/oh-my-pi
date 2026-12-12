@@ -201,6 +201,8 @@ export interface AgentViewSessionManager extends AgentSessionManagerHandle {
 	getLeafId(): string | null;
 	/** How many times the active branch's context was compacted. */
 	getCompactionCount(): number;
+	/** Prompt-cache token counters for this session's own assistant turns since the latest compaction or reset. */
+	getAssistantCacheStatistics(): { input: number; cacheRead: number; cacheWrite: number };
 	/** The newest entry that moves the conversation, when the active branch ends at it (`conversationTip`). */
 	getConversationTip(): SessionEntry | undefined;
 	/**
@@ -387,7 +389,7 @@ export interface AgentViewSession extends AgentSessionHandle {
 	/** Whether advisors bill through a subscription. */
 	isAdvisorUsingSubscription(): boolean;
 	/** Provider usage reports for the active account. */
-	fetchUsageReports(signal?: AbortSignal): Promise<UsageReport[] | null>;
+	fetchUsageReports(signal?: AbortSignal, background?: boolean): Promise<UsageReport[] | null>;
 	/** Snapshot of the session's async jobs. */
 	getAsyncJobSnapshot(options?: { recentLimit?: number }): AsyncJobSnapshot | null;
 	/** Tree of the session's async jobs. */

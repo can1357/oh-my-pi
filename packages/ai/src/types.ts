@@ -116,7 +116,7 @@ export interface TokenTaskBudget {
 
 export type MessageAttribution = "user" | "agent";
 
-export type NativeToolMarker = { type: "computer" };
+export type NativeToolMarker = { type: "computer" } | { type: "video_read"; execution: "client" };
 
 export type ToolChoice =
 	| "auto"
@@ -228,6 +228,12 @@ export function serviceTierFamily(model: ServiceTierModel): ServiceTierFamily | 
 /**
  * Reduce a per-family tier map to the single wire tier for `model` — the entry
  * for the model's family, or `undefined` when the model has no family.
+ *
+ * An `ultrafast` selection a model cannot send degrades to `priority` when that
+ * model realizes Fast (Codex models whose discovered tier list omits Ultrafast,
+ * GPT-6.3 Astra, a relay that advertises only Fast): a selection made on a
+ * supporting model keeps Fast when the session switches to one that lacks it,
+ * instead of leaving the turn untiered.
  */
 export function resolveModelServiceTier(
 	tiers: ServiceTierByFamily | null | undefined,
@@ -235,7 +241,10 @@ export function resolveModelServiceTier(
 ): ServiceTier | undefined {
 	if (!tiers) return undefined;
 	const family = serviceTierFamily(model);
-	return family ? tiers[family] : undefined;
+	if (!family) return undefined;
+	const tier = tiers[family];
+	if (tier !== "ultrafast" || shouldSendServiceTier(tier, model)) return tier;
+	return realizesPriorityServiceTier("priority", model) ? "priority" : tier;
 }
 
 /**
@@ -912,7 +921,7 @@ export interface StreamOptions {
 	 * and that usage. Ends in an `error` event, sending nothing, when the
 	 * request has budget thinking, a forced `tool_choice`, or structured
 	 * output, which the endpoint rejects. Other providers ignore the flag and generate normally,
-	 * so callers gate it on `isPromptCachePrewarmSupported`.
+	 * so callers gate it on `promptCacheRefresh` returning "prewarm".
 	 */
 	prewarm?: boolean;
 }
@@ -939,6 +948,9 @@ export interface LiveSteerClaim {
 	/** Not delivered: the caller sends the input with its next request. */
 	reject(): void;
 }
+
+/** Reasoning summary detail level (Responses/Converse `reasoning.summary`); provider options use `null` to suppress it. */
+export type ReasoningSummary = "auto" | "concise" | "detailed";
 
 // Unified options with reasoning passed to streamSimple() and completeSimple()
 export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
@@ -968,6 +980,8 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	 * Useful when the UI hides thinking blocks anyway and the summary is wasted bandwidth.
 	 */
 	hideThinkingSummary?: boolean;
+	/** Request a visible reasoning summary at this level, with or without an effort; `hideThinkingSummary` wins. */
+	reasoningSummary?: ReasoningSummary;
 	/**
 	 * Show the progress updates a model writes between tool calls instead of
 	 * reasoning summaries, where it writes them (Anthropic `thinking.display:
@@ -1176,6 +1190,48 @@ export interface ImageContent {
 	url?: string;
 }
 
+/** Audio input block carried in user or tool-result messages for native audio models. */
+export interface AudioContent {
+	type: "audio";
+	/** Base64-encoded audio bytes. */
+	data: string;
+	/** Audio media type (e.g. `audio/mpeg`, `audio/wav`, `audio/mp4`, `audio/ogg`, `audio/webm`, `audio/pcm`). */
+	mimeType: string;
+	/** Optional audio format descriptor (required for headerless `audio/pcm`). */
+	format?: {
+		type: string;
+		sampleRate?: number;
+	};
+	/** Probed duration in seconds, when available. */
+	durationSeconds?: number;
+	/** Local path or `local://` session URL where the source file is kept. */
+	sourcePath?: string;
+}
+
+/** Client-backed video attachment for native `video_read` models, with an optional contact-sheet fallback preview. */
+export interface VideoReferenceContent {
+	type: "video";
+	/** Client video identifier (1..64 UTF-8 bytes) referenced by `input_video_reference` and `video_read` calls. */
+	videoId: string;
+	/** Local path or `local://` session URL where the video file is kept. */
+	sourcePath: string;
+	/** Container MIME type (e.g. `video/mp4`). */
+	mimeType: string;
+	/** Contact-sheet preview image used for UI display and fallback on models without native `video_read`. */
+	preview?: ImageContent;
+	/** Optional probed stream metadata. */
+	metadata?: {
+		durationSeconds?: number;
+		width?: number;
+		height?: number;
+		sourceFps?: number;
+		hasAudio?: boolean;
+	};
+}
+
+/** Content blocks permitted inside user, developer, and tool-result messages. */
+export type UserContentBlock = TextContent | ImageContent | AudioContent | VideoReferenceContent;
+
 export type ComputerAction =
 	| {
 			type: "click";
@@ -1206,7 +1262,49 @@ export interface ComputerToolCallMetadata {
 	pendingSafetyChecks: ComputerSafetyCheck[];
 }
 
-export type ToolCallProviderMetadata = ComputerToolCallMetadata;
+export interface VideoMetadataToolCallMetadata {
+	type: "video_metadata";
+	providerItemId: string;
+	execution: "client" | "server";
+	videoId?: string;
+	fileId?: string;
+}
+
+export interface VideoReadFrameCrop {
+	x: number;
+	y: number;
+	width: number;
+	height: number;
+}
+
+export interface VideoReadFrameSize {
+	width: number;
+	height: number;
+}
+
+export interface VideoReadFrameOptions {
+	fps: number;
+	crop?: VideoReadFrameCrop | null;
+	size?: VideoReadFrameSize | null;
+}
+
+export interface VideoReadToolCallMetadata {
+	type: "video_read";
+	providerItemId: string;
+	execution: "client" | "server";
+	videoId?: string;
+	fileId?: string;
+	startSeconds: number;
+	endSeconds: number;
+	modalities: ("frames" | "audio")[];
+	frames?: VideoReadFrameOptions | null;
+	compression?: number | null;
+}
+
+export type ToolCallProviderMetadata =
+	| ComputerToolCallMetadata
+	| VideoMetadataToolCallMetadata
+	| VideoReadToolCallMetadata;
 
 export type ComputerScreenshotRef =
 	| { type: "computer_screenshot"; image_url: string; file_id?: never }
@@ -1218,7 +1316,45 @@ export interface ComputerToolResultMetadata {
 	acknowledgedSafetyChecks: ComputerSafetyCheck[];
 }
 
-export type ToolResultProviderMetadata = ComputerToolResultMetadata;
+export interface VideoMetadataWireOutput {
+	duration_seconds: number;
+	width: number;
+	height: number;
+	source_fps?: number | null;
+	has_audio: boolean;
+}
+
+export interface VideoMetadataToolResultMetadata {
+	type: "video_metadata";
+	execution: "client" | "server";
+	output: VideoMetadataWireOutput | string;
+}
+
+export interface VideoReadFrameWireOutput {
+	timestamp_seconds: number;
+	image_url: string;
+}
+
+export interface VideoReadAudioWireOutput {
+	start_seconds: number;
+	audio_url: string;
+}
+
+export interface VideoReadMediaWireOutput {
+	frames?: VideoReadFrameWireOutput[] | null;
+	audio?: VideoReadAudioWireOutput | null;
+}
+
+export interface VideoReadToolResultMetadata {
+	type: "video_read";
+	execution: "client" | "server";
+	output: VideoReadMediaWireOutput | string;
+}
+
+export type ToolResultProviderMetadata =
+	| ComputerToolResultMetadata
+	| VideoMetadataToolResultMetadata
+	| VideoReadToolResultMetadata;
 
 export interface ToolCall {
 	type: "toolCall";
@@ -1426,7 +1562,7 @@ export interface ProviderInputTransformation {
 
 export interface UserMessage {
 	role: "user";
-	content: string | (TextContent | ImageContent)[];
+	content: string | UserContentBlock[];
 	/** Structured prompt; projected to provider content only at the request boundary. */
 	richText?: readonly RichTextPart[];
 	/** Original sender and body of a parent-agent IRC steer, for transcript presentation only. */
@@ -1450,7 +1586,7 @@ export interface UserMessage {
 
 export interface DeveloperMessage {
 	role: "developer";
-	content: string | (TextContent | ImageContent)[];
+	content: string | UserContentBlock[];
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
 	/** True if the message was injected by the system (e.g., auto-continue) and initiates a fresh run rather than continuing the current one. */
@@ -1669,7 +1805,7 @@ export interface ToolResultMessage<TDetails = unknown> {
 	role: "toolResult";
 	toolCallId: string;
 	toolName: string;
-	content: (TextContent | ImageContent)[]; // Supports text and images
+	content: UserContentBlock[];
 	details?: TDetails;
 	isError: boolean;
 	/** Who initiated this message for billing/attribution semantics. */
@@ -1682,6 +1818,14 @@ export interface ToolResultMessage<TDetails = unknown> {
 	 * omitted from provider requests and token counts.
 	 */
 	collapsedAt?: number;
+	/**
+	 * Set when this result is the stub left behind by collapsing a paired
+	 * `toolCall` exchange: the call keeps an empty argument object and this
+	 * result carries a one-line note. Unlike `collapsedAt`, a stub still reaches
+	 * the provider — dropping it would orphan the kept `toolCall` — so it is
+	 * excluded from collapse planning without being hidden from the request.
+	 */
+	collapsedStub?: boolean;
 	/** Provider-native metadata required to faithfully replay this result. */
 	providerMetadata?: ToolResultProviderMetadata;
 	/**

@@ -1,11 +1,16 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import type { AgentTool, ToolApproval } from "@oh-my-pi/pi-agent-core";
 import { customToolToDefinition } from "@oh-my-pi/pi-coding-agent/sdk";
+import type {
+	ExtensionUIDialogOptions,
+	ExtensionUISelectItem,
+} from "@oh-my-pi/pi-coding-agent/extensibility/extensions";
 import {
 	type ApprovalMode,
 	canToolAllowAvoidPrompt,
 	denyError,
 	formatApprovalPrompt,
+	presentApproval,
 	requestApproval,
 	requiresApproval,
 	resolveApproval,
@@ -332,16 +337,22 @@ describe("sloppy edit approval", () => {
 		["mixed internal+workspace", `${section("local://notes")}\n${section("src/config.go")}`, "write"],
 		["all-internal", `${section("local://notes")}\n${section("local://scratch")}`, "read"],
 		["writable internal target", section("vault://notes/test.md"), "write"],
-		["quoted workspace markers", section("local://notes", "old", "*** Edit File: src/a.ts\n\\@@:open src/b.ts"), "read"],
+		[
+			"quoted workspace markers",
+			section("local://notes", "old", "*** Edit File: src/a.ts\n\\@@:open src/b.ts"),
+			"read",
+		],
 		["section body naming an internal path", section("src/config.go", "[local://notes]", "updated"), "write"],
 	] satisfies [string, string, "read" | "write"][])("tiers a %s payload as %s", (_label, input, tier) => {
 		expect(editTool.approval?.({ input })).toBe(tier);
 	});
 
 	it("shows files from sloppy section headers only", () => {
-		expect(formatApprovalPrompt(editTool, { input: section("src/config.go", "\\@@:open local://notes", "*** Edit File: src/phantom.go") })).toBe(
-			"Allow tool: edit\nFile: src/config.go",
-		);
+		expect(
+			formatApprovalPrompt(editTool, {
+				input: section("src/config.go", "\\@@:open local://notes", "*** Edit File: src/phantom.go"),
+			}),
+		).toBe("Allow tool: edit\nFile: src/config.go");
 		const input = `${section("local://notes")}\n${section("src/config.go")}`;
 		expect(promptLines(editTool, { input })).toEqual([
 			"Allow tool: edit",
@@ -1024,5 +1035,52 @@ describe("canToolAllowAvoidPrompt", () => {
 		[{ "tools.approvalMode": "write", "tools.approval": { bash: "deny" } }, false],
 	] satisfies [Overrides, boolean][])("settings %j → %p", (overrides, expected) => {
 		expect(canToolAllowAvoidPrompt("bash", "exec", { settings: Settings.isolated(overrides) })).toBe(expected);
+	});
+});
+
+describe("presentApproval", () => {
+	/** A host without an approval dialog: only `select`, recording what each prompt was given. */
+	function selectOnlyUi(answer: string | undefined) {
+		const calls: { options: ExtensionUISelectItem[]; dialogOptions?: ExtensionUIDialogOptions }[] = [];
+		const select = async (
+			_title: string,
+			options: ExtensionUISelectItem[],
+			dialogOptions?: ExtensionUIDialogOptions,
+		) => {
+			calls.push({ options, dialogOptions });
+			return answer;
+		};
+		return { select, calls };
+	}
+
+	it("cancels a pending select when the caller's signal aborts", async () => {
+		const controller = new AbortController();
+		let dialogSignal: AbortSignal | undefined;
+		// Like the RPC and TUI dialogs: open until answered, resolving undefined once its signal aborts.
+		const select = (_title: string, _options: ExtensionUISelectItem[], dialogOptions?: ExtensionUIDialogOptions) => {
+			dialogSignal = dialogOptions?.signal;
+			const { promise, resolve } = Promise.withResolvers<string | undefined>();
+			dialogSignal?.addEventListener("abort", () => resolve(undefined), { once: true });
+			return promise;
+		};
+		const answer = presentApproval(
+			{ select },
+			{ full: "Allow tool: bash", compact: "Allow bash" },
+			controller.signal,
+		);
+		expect(dialogSignal?.aborted).toBe(false);
+		controller.abort();
+		expect(await answer).toBe("deny");
+		expect(dialogSignal?.aborted).toBe(true);
+	});
+
+	it("prefers the host's approval dialog when it has one", async () => {
+		const { select, calls } = selectOnlyUi("Approve");
+		const answer = await presentApproval(
+			{ select, approve: async () => "session" },
+			{ full: "Allow tool: bash", compact: "Allow bash", session: "Approve for this session" },
+		);
+		expect(answer).toBe("session");
+		expect(calls).toEqual([]);
 	});
 });

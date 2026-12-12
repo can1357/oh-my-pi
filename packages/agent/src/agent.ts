@@ -689,12 +689,16 @@ export class Agent {
 		this.#inheritedToolDescriptions = new InheritedToolDescriptions(this.normalizedTools(), owner);
 	}
 
-	#toolOptions(): NormalizeToolsOptions {
+	#toolOptions(model: Model | undefined = this.#state.model): NormalizeToolsOptions {
 		return {
 			injectIntent: this.#intentTracing,
 			intentDescription: this.#intentDescription,
 			pruneDescriptions: this.#pruneToolDescriptions,
 			inheritedDescriptions: this.#inheritedToolDescriptions,
+			supportsVideoRead:
+				model?.compat !== undefined &&
+				"supportsVideoRead" in model.compat &&
+				model.compat.supportsVideoRead === true,
 		};
 	}
 
@@ -977,19 +981,24 @@ export class Agent {
 	}
 
 	#toolsForModel(model: Model): AgentTool[] {
-		if (model.api !== "cursor-agent" || !this.#getCursorTools) return this.#state.tools;
+		const supportsVideoRead =
+			model.compat !== undefined && "supportsVideoRead" in model.compat && model.compat.supportsVideoRead === true;
+		const baseTools = supportsVideoRead
+			? this.#state.tools
+			: this.#state.tools.filter(tool => tool.native?.type !== "video_read");
+		if (model.api !== "cursor-agent" || !this.#getCursorTools) return baseTools;
 		const cursorTools = this.#getCursorTools();
-		if (cursorTools.length === 0) return this.#state.tools;
+		if (cursorTools.length === 0) return baseTools;
 
-		const names = new Set(this.#state.tools.map(tool => tool.name));
+		const names = new Set(baseTools.map(tool => tool.name));
 		let merged: AgentTool[] | undefined;
 		for (const tool of cursorTools) {
 			if (names.has(tool.name)) continue;
-			merged ??= this.#state.tools.slice();
+			merged ??= baseTools.slice();
 			merged.push(tool);
 			names.add(tool.name);
 		}
-		return merged ?? this.#state.tools;
+		return merged ?? baseTools;
 	}
 
 	/**

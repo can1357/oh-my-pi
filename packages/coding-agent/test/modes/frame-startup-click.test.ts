@@ -81,6 +81,27 @@ it("replays the last click on the predicted bar once the session's input is read
 	expect(routes["status.model"]).toHaveBeenCalledTimes(2);
 });
 
+it("shows Persistent as a glyph alone and updates Tern's choices when the model changes", async () => {
+	const { frame, ui } = await predictedFrame();
+	await using _ui = ui;
+	const actions = sessionRoutes();
+	for (const compactThinkingLevel of [true, false]) {
+		const levels = ["off", "auto", "high", "max", "persistent"];
+		const settings = () => ({ ...prediction.settings(), compactThinkingLevel });
+		frame.setStatusLine(
+			{ settings, facts: () => ({ ...prediction.facts(), thinkingLevel: "persistent" }) },
+			{ actions, effortLevels: () => levels },
+		);
+		expect(ui.node("effort").p).toMatchObject({ level: "persistent", levels });
+		if (!compactThinkingLevel) expect(ui.node("row", "effort").c).toEqual([ui.node("effort").id]);
+		frame.setStatusLine(
+			{ settings, facts: prediction.facts },
+			{ actions, effortLevels: () => ["off", "auto", "high"] },
+		);
+		expect(ui.node("effort").p).toMatchObject({ level: "high", levels: ["off", "auto", "high"] });
+	}
+});
+
 it("drops a click on the predicted bar when the mode stops before its input is ready", async () => {
 	const { frame, ui } = await predictedFrame();
 	await using _ui = ui;

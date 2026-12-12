@@ -185,7 +185,8 @@ describe("edit on a remote handler-written URL", () => {
 			getSessionFile: () => path.join(dir.path(), "session.jsonl"),
 			getSessionSpawns: () => "*",
 			getArtifactsDir: () => path.join(dir.path(), "artifacts"),
-			settings: Settings.isolated(),
+			// Reads tag remote files and number their lines only in hashline display mode.
+			settings: Settings.isolated({ "edit.mode": "hashline" }),
 		} as unknown as ToolSession;
 		const read = async (target: string) => text(await new ReadTool(session).execute("read", { path: target }));
 		const edit = (mode: EditMode) => new EditTool(session, mode);
@@ -409,7 +410,9 @@ describe("edit on a remote handler-written URL", () => {
 		const path = `/tmp/${unique}.txt`;
 		const url = `remotetest://host${path}`;
 		remote.files.set(path, "before\n");
-		const args = { input: `*** Edit File: ${url}\n*** Find\nbefore\n*** Replace\n@@:open ${url}\n@@:find\nbefore\n@@:rep\nafter` };
+		const args = {
+			input: `*** Edit File: ${url}\n*** Find\nbefore\n*** Replace\n@@:open ${url}\n@@:find\nbefore\n@@:rep\nafter`,
+		};
 		const tool = edit("sloppy");
 		expect(tool.matcherPaths(args)).toBeUndefined();
 		expect((await tool.execute("retired", args)).isError).toBe(true);

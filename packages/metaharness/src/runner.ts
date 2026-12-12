@@ -155,7 +155,7 @@ Model / agent:
                                  source = mount /work/pi read-only + prebuilt linux deps tree; TS changes
                                  apply per-trial with no rebuild. local = pack a tarball. published = npm.
       --version <v>              omp version for published install (default: latest)
-      --thinking <level>         off|minimal|low|medium|high|xhigh|max
+      --thinking <level>         off|minimal|low|medium|high|xhigh|max|persistent
 
       --tarball <path>           Reuse a prebuilt omp tarball (implies --install local, --no-build)
       --no-build                 Skip packing; reuse newest tarball in bench dir (--install local)
