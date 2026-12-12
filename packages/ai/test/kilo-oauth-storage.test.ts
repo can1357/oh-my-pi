@@ -133,6 +133,16 @@ describe("kilo UTS credential identity", () => {
 			await storage.credentials.reload();
 			expect(disableCredential).not.toHaveBeenCalled();
 			expect(storage.credentials.list("kilo")).toHaveLength(2);
+
+			// Session account pools must also enforce the authoritative host identityKey:
+			// a legacy-restricted session admits only row 10; a UTS-restricted session admits only row 11.
+			storage.sessions.restrict("kilo", "sess-legacy", [`account:${SUB}`]);
+			const legacyPick = await storage.keys.getWithCredential("kilo", "sess-legacy");
+			expect(legacyPick?.credentialId).toBe(10);
+
+			storage.sessions.restrict("kilo", "sess-uts", [`oauth:account:${SUB}`]);
+			const utsPick = await storage.keys.getWithCredential("kilo", "sess-uts");
+			expect(utsPick?.credentialId).toBe(11);
 		} finally {
 			storage.close();
 			remote.close();
