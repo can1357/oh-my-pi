@@ -188,6 +188,8 @@ export interface AgentLifecycleApi {
 	manages(registry: AgentRegistryApi): boolean;
 	/** True while a park is disposing this agent's session. */
 	isParking(id: string, expected?: AgentRefExpectation): boolean;
+	/** True while this agent's killed transcript is reopened or its session revived. */
+	isReviving(id: string): boolean;
 	/** Dispose the live session of an adopted agent and mark it `parked`. */
 	park(id: string): Promise<void>;
 	/** Return the live session, reviving it if parked or killed. */
@@ -409,6 +411,10 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		return Boolean(
 			park && !park.cancelled && (expected === undefined || park.ref === expected || park.ref.session === expected),
 		);
+	}
+
+	isReviving(id: string): boolean {
+		return this.#reopens.has(id) || this.#revivals.has(id);
 	}
 
 	/**
