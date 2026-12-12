@@ -4767,6 +4767,7 @@ const innerErrorDetailSchema = type({
 	"code?": optionalCodexString,
 	"type?": optionalCodexString,
 	"message?": optionalCodexString,
+	"resets_at?": "unknown",
 });
 
 const codexErrorDetailSchema = type("unknown").pipe(raw => {
@@ -4835,12 +4836,15 @@ export function createCodexProviderStreamError(rawEvent: Record<string, unknown>
 		event.type === "error"
 			? formatCodexErrorEvent(rawEvent, code, message)
 			: (formatCodexFailure(rawEvent) ?? "Codex response failed");
+	const resetsAt = nestedError?.resets_at;
+	// Keep the absolute deadline so recovery can compute the remaining wait after stream cleanup.
+	const resetTime = typeof resetsAt === "number" && resetsAt > 0 ? new Date(resetsAt * 1000).toJSON() : undefined;
 	// The nested error's headers are the specific source; the event's own apply when they carry no retry hint.
 	const nestedHeaders = getHeadersFromError(nestedError);
 	const headers =
 		getRetryAfterMsFromHeaders(nestedHeaders) === undefined ? getHeadersFromError(rawEvent) : nestedHeaders;
 	return new CodexProviderStreamError(
-		formattedMessage,
+		resetTime ? `${formattedMessage}. Your limit will reset at ${resetTime}.` : formattedMessage,
 		isRetryableCodexFailureEvent(rawEvent),
 		code || undefined,
 		headers,

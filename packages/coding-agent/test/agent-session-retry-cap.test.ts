@@ -19,8 +19,10 @@ import { unregisterCustomApis } from "@oh-my-pi/pi-ai/api-registry";
 import * as envApiKey from "@oh-my-pi/pi-ai/env-api-key";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { createMockModel, type MockModel, type MockResponse, registerMockApi } from "@oh-my-pi/pi-ai/providers/mock";
+import { createCodexProviderStreamError } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
 import * as aiStream from "@oh-my-pi/pi-ai/stream";
 import { opencodeGoUsageProvider } from "@oh-my-pi/pi-ai/usage/opencode-go";
+import { openaiCodexUsageProvider } from "@oh-my-pi/pi-ai/usage/openai-codex";
 import { kCursorExecResolved, kStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import type { Model } from "@oh-my-pi/pi-catalog/types";
@@ -37,6 +39,7 @@ import {
 	applied,
 	bundled,
 	emptyUsage,
+	finalizedErrorStream,
 	lastAssistant,
 	MINI,
 	recordEvents,
@@ -652,6 +655,79 @@ describe("AgentSession retry delay cap", () => {
 		expect(events("auto_retry_end")).toEqual([expect.objectContaining({ success: true })]);
 		expect(lastAssistant(session).stopReason).toBe("stop");
 		expect(session.isRetrying).toBe(false);
+	});
+
+	it.each(["timed", "hintless"])("handles a %s Codex stream quota error with stale usage", async timing => {
+		const provider = "openai-codex";
+		const sessionId = "codex-stream-quota-reset";
+		const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+		const usageProvider = { ...openaiCodexUsageProvider, fetchUsage: async () => null };
+		const storage = await isolatedStorage({
+			usageProviderResolver: id => (id === provider ? usageProvider : undefined),
+		});
+		await storage.credentials.set(provider, [
+			{
+				type: "oauth",
+				access: "codex-test-access",
+				refresh: "codex-test-refresh",
+				expires: Date.now() + DAY,
+				accountId: "codex-test-account",
+			},
+		]);
+		await storage.keys.get(provider, sessionId);
+		expect(
+			storage.usage.ingestHeaders(
+				provider,
+				{
+					"x-codex-primary-used-percent": "99",
+					"x-codex-primary-window-minutes": "300",
+					"x-codex-primary-reset-at": String(resetsAt),
+				},
+				{ sessionId, responseStatus: 200 },
+			),
+		).toBe(true);
+
+		const { session, requested, times, events } = await run({
+			model: CODEX,
+			registry: new ModelRegistry(storage, path.join(tempDir.path(), "models.yml")),
+			pool: sessionId,
+			settings: { ...WAIT_FOR_RESET, "retry.maxDelayMs": 300_000 },
+			replies: async ({ model, n }) => {
+				if (n > 1) return { content: ["resumed after quota reset"] };
+				const failure = await AIError.finalize(
+					createCodexProviderStreamError({
+						type: "error",
+						status: 429,
+						error: {
+							type: "usage_limit_reached",
+							message: "The usage limit has been reached",
+							...(timing === "timed" ? { resets_at: resetsAt } : {}),
+						},
+					}),
+					{ api: model.api, provider, model: model.id },
+				);
+				return finalizedErrorStream(model, failure);
+			},
+		});
+
+		if (timing === "hintless") {
+			expect(requested).toEqual([CODEX]);
+			expect(events("auto_retry_start")).toEqual([]);
+			expect(events("auto_retry_end")).toEqual([
+				expect.objectContaining({
+					success: false,
+					finalError: expect.stringContaining("exceeds retry.maxDelayMs"),
+				}),
+			]);
+			return;
+		}
+		const [start, ...moreStarts] = events("auto_retry_start");
+		expect(moreStarts).toEqual([]);
+		expect(start.delayMs).toBeGreaterThan(3_590_000);
+		expect(start.delayMs).toBeLessThanOrEqual(3_600_000);
+		expect(requested).toEqual([CODEX, CODEX]);
+		expect(times[1]).toBeGreaterThanOrEqual(resetsAt * 1000);
+		expect(lastAssistant(session).content).toEqual([{ type: "text", text: "resumed after quota reset" }]);
 	});
 
 	it.each([

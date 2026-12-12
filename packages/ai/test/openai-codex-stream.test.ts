@@ -506,6 +506,28 @@ describe("openai-codex streaming", () => {
 			expect(result.stopReason).toBe("error");
 			expect(extractProviderRetryHint("openai-codex", result.errorMessage)).toBe(expectedDelay);
 		});
+
+		it("keeps the failed response's quota reset over a shorter Retry-After", async () => {
+			const resetsAt = Math.floor(Date.now() / 1000) + 3600;
+			const failure = {
+				type: "response.failed",
+				response: {
+					status: "failed",
+					error: {
+						code: "usage_limit_reached",
+						message: "The usage limit has been reached",
+						resets_at: resetsAt,
+					},
+				},
+				headers: { "Retry-After": "30" },
+			};
+			const result =
+				transport === "sse" ? (await runCodexSseEvents([failure])).result : await runCodexWebSocketEvent(failure);
+			expect(result.stopReason).toBe("error");
+			const delay = extractProviderRetryHint("openai-codex", result.errorMessage);
+			expect(delay).toBeGreaterThan(3_590_000);
+			expect(delay).toBeLessThanOrEqual(3_600_000);
+		});
 	});
 
 	it("surfaces result-bearing native images with stale generating status", async () => {
