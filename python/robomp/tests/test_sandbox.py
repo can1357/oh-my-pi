@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import platform
 import shlex
@@ -9,8 +10,10 @@ import stat
 import subprocess
 import tempfile
 import threading
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
@@ -334,10 +337,12 @@ def test_rename_workspace_branch_surfaces_git_failure(tmp_path: Path) -> None:
     assert ws.branch == initial
 
 
-def test_delete_bad_refs_removes_worktree_holding_the_ref(tmp_path: Path) -> None:
+def test_delete_bad_refs_drops_the_registration_of_the_worktree_holding_the_ref(tmp_path: Path) -> None:
     """When a bad-object ref is still checked out by a worktree, the worktree's
-    stale ``HEAD`` keeps fetch failing even after ``update-ref -d`` succeeds.
-    The repair MUST also tear down that worktree before deleting the ref."""
+    stale ``HEAD`` keeps fetch failing even after the ref itself is deleted.
+    The repair MUST also drop that worktree's registration before deleting
+    the ref. It leaves the checkout: with slot isolation on, any slot can put
+    any registration's ``HEAD`` on a ref it planted as a bad object."""
     from robomp.git_ops import _delete_bad_refs
 
     pool = tmp_path / "pool"
@@ -352,7 +357,10 @@ def test_delete_bad_refs_removes_worktree_holding_the_ref(tmp_path: Path) -> Non
         capture_output=True,
         text=True,
     )
-    assert (work_dir / ".git").exists()
+    (work_dir / "uncommitted.txt").write_text("work in progress\n", encoding="utf-8")
+    # A `git` wrapper on PATH may lock every `git worktree add`, and the repair
+    # keeps every registration of a locked worktree: set the state here.
+    _set_worktree_lock(pool, work_dir, locked=False)
 
     fetch_output = (
         "error: object directory /tmp/git-objects-aux does not exist; check .git/objects/info/alternates\n"
@@ -369,9 +377,11 @@ def test_delete_bad_refs_removes_worktree_holding_the_ref(tmp_path: Path) -> Non
         text=True,
     )
     assert rp.returncode != 0
-    # And the worktree's `.git` link must be cleared so the next fetch can
-    # validate connectivity without re-tripping over the dead HEAD.
-    assert not (work_dir / ".git").exists()
+    # And the worktree's registration must be gone so the next fetch can
+    # validate connectivity without re-tripping over the dead HEAD; its
+    # checkout stays as it was.
+    assert _worktree_entry(pool, work_dir) is None
+    assert (work_dir / "uncommitted.txt").read_text(encoding="utf-8") == "work in progress\n"
 
 
 def test_delete_bad_refs_noop_when_no_bad_ref_in_output(tmp_path: Path) -> None:
@@ -381,6 +391,843 @@ def test_delete_bad_refs_noop_when_no_bad_ref_in_output(tmp_path: Path) -> None:
     _init_worktree_repo(pool, "main")
     # Output that doesn't match the bad-object regex.
     assert _delete_bad_refs(pool, "fatal: unrelated failure\n") is False
+
+
+_BAD_REF = "refs/heads/farm/badhex/bad-branch"
+_BAD_REF_FETCH_OUTPUT = f"fatal: bad object {_BAD_REF}\nerror: did not send all necessary objects\n"
+
+
+def _pool_with_worktree_on_bad_ref(tmp_path: Path) -> tuple[Path, Path]:
+    """A pool with a worktree, unlocked, checked out on the branch a fetch reports as a bad object."""
+    pool = tmp_path / "pool"
+    _init_worktree_repo(pool, "main")
+    work_dir = tmp_path / "worktree"
+    _git(["-C", str(pool), "worktree", "add", "-b", _BAD_REF.removeprefix("refs/heads/"), str(work_dir), "main"], pool)
+    _set_worktree_lock(pool, work_dir, locked=False)
+    return pool, work_dir
+
+
+def _git_runs(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    """Record every git command `git_ops._run_git` runs from now on, and let it run."""
+    import robomp.git_ops as g
+
+    runs: list[list[str]] = []
+    real_run_git = g._run_git
+
+    def spy(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        runs.append(list(args))
+        return real_run_git(args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr("robomp.git_ops._run_git", spy)
+    return runs
+
+
+def _other_worktree_with_work(pool: Path, tmp_path: Path) -> Path:
+    """Another worktree of ``pool``, unlocked, with an uncommitted file."""
+    other = tmp_path / "other" / "repo"
+    _git(["-C", str(pool), "worktree", "add", "--detach", str(other), "main"], pool)
+    _set_worktree_lock(pool, other, locked=False)
+    (other / "uncommitted.txt").write_text("work in progress\n", encoding="utf-8")
+    return other
+
+
+def test_delete_bad_refs_drops_the_registration_of_a_checkout_already_gone(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An earlier removal deleted the checkout and was killed before it
+    # unregistered it. The registration still holds the ref, so the next fetch
+    # fails the same way: the repair must drop it, without a pool-wide `git
+    # worktree prune`, which a git wrapper on PATH may refuse.
+    import robomp.git_ops as g
+
+    pool, work_dir = _pool_with_worktree_on_bad_ref(tmp_path)
+    shutil.rmtree(work_dir)
+    runs = _git_runs(monkeypatch)
+
+    assert g._delete_bad_refs(pool, _BAD_REF_FETCH_OUTPUT) is True
+
+    assert [run for run in runs if run[0] == "worktree"] == []
+    assert _worktree_entry(pool, work_dir) is None
+    assert g._worktrees_holding_refs(pool, (_BAD_REF,)) == {}
+
+
+def test_delete_bad_refs_leaves_a_link_at_the_registered_path(tmp_path: Path) -> None:
+    # The checkout is the agent's to change: a link left at the registered path
+    # names another worktree, uncommitted work included. The repair leaves the
+    # link, as it leaves every checkout, and drops only the holding
+    # registration; the other worktree is untouched.
+    import robomp.git_ops as g
+
+    pool, work_dir = _pool_with_worktree_on_bad_ref(tmp_path)
+    other = _other_worktree_with_work(pool, tmp_path)
+    shutil.rmtree(work_dir)
+    work_dir.symlink_to(other)
+
+    g._delete_bad_refs(pool, _BAD_REF_FETCH_OUTPUT)
+
+    assert (other / "uncommitted.txt").read_text(encoding="utf-8") == "work in progress\n"
+    assert _worktree_state(pool, other) == "unlocked"
+    assert work_dir.is_symlink()
+    assert g._worktrees_holding_refs(pool, (_BAD_REF,)) == {}
+
+
+def test_delete_bad_refs_leaves_what_a_link_swapped_in_above_the_checkout_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The directory above a checkout on the bad ref is the agent's to change:
+    # when the repair starts its first delete, that directory becomes a link to
+    # one outside the workspace, which holds a directory of the checkout's
+    # name. Whatever the repair deletes, that directory must stay.
+    import robomp.git_ops as g
+
+    pool = tmp_path / "pool"
+    _init_worktree_repo(pool, "main")
+    work_dir = tmp_path / "ws" / "parent" / "repo"
+    work_dir.parent.mkdir(parents=True)
+    _git(["-C", str(pool), "worktree", "add", "-b", _BAD_REF.removeprefix("refs/heads/"), str(work_dir), "main"], pool)
+    _set_worktree_lock(pool, work_dir, locked=False)
+    outside = tmp_path / "outside" / "repo"
+    outside.mkdir(parents=True)
+    (outside / "important.txt").write_text("not a worktree\n", encoding="utf-8")
+    real_rmtree = shutil.rmtree
+    swapped: list[bool] = []
+
+    def rmtree(path: Any, *args: Any, **kwargs: Any) -> None:
+        if not swapped:
+            swapped.append(True)
+            work_dir.parent.rename(tmp_path / "ws" / "parked")
+            work_dir.parent.symlink_to(outside.parent)
+        real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr("robomp.safe_fs.shutil.rmtree", rmtree)
+
+    g._delete_bad_refs(pool, _BAD_REF_FETCH_OUTPUT)
+
+    assert swapped, "the repair deleted nothing"
+    assert (outside / "important.txt").read_text(encoding="utf-8") == "not a worktree\n"
+
+
+_FORGED_REF = "refs/heads/farm/bad"
+
+
+def _forgeable_pool(tmp_path: Path) -> SimpleNamespace:
+    """robomp's pool layout, the state a forged registration is planted in.
+
+    `<tmp>/ws/_pool/o__r` is cloned from an upstream that is then one commit
+    ahead, so the next fetch brings objects and git checks every worktree's
+    HEAD. Workspace A (`o__r__1/repo`, on `farm/a`) is the agent's; B
+    (`o__r__2/repo`, detached, with an uncommitted file) is another one. Both
+    are unlocked, whatever a `git` wrapper on PATH did. Beside them: a
+    directory and a file robomp must not delete, a link to that directory, and
+    a directory reached through a link in A's workspace root.
+    """
+    up = tmp_path / "up"
+    _init_worktree_repo(up, "main")
+    root = tmp_path / "ws"
+    pool = root / "_pool" / "o__r"
+    pool.parent.mkdir(parents=True)
+    _git(["clone", "-q", str(up), str(pool)], cwd=tmp_path)
+    (up / "second.txt").write_text("2\n", encoding="utf-8")
+    _git(["-C", str(up), "add", "second.txt"], cwd=up)
+    _git(["-C", str(up), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "2"], cwd=up)
+    a = root / "o__r__1" / "repo"
+    a.parent.mkdir()
+    _git(["-C", str(pool), "worktree", "add", "-q", "-b", "farm/a", str(a), "HEAD"], cwd=pool)
+    b = root / "o__r__2" / "repo"
+    b.parent.mkdir()
+    _git(["-C", str(pool), "worktree", "add", "-q", "--detach", str(b), "HEAD"], cwd=pool)
+    (b / "uncommitted.txt").write_text("B's work\n", encoding="utf-8")
+    for checkout in (a, b):
+        _set_worktree_lock(pool, checkout, locked=False)
+    victim_dir = tmp_path / "victim-dir"
+    victim_dir.mkdir()
+    (victim_dir / "important.txt").write_text("not a worktree\n", encoding="utf-8")
+    victim_file = tmp_path / "victim-file.txt"
+    victim_file.write_text("a file robomp must not delete\n", encoding="utf-8")
+    victim_link = tmp_path / "victim-link"
+    victim_link.symlink_to(victim_dir)
+    behind_link = tmp_path / "victim-parent" / "important-dir"
+    behind_link.mkdir(parents=True)
+    (behind_link / "important.txt").write_text("not a worktree\n", encoding="utf-8")
+    (a.parent / "L").symlink_to(behind_link.parent)
+    return SimpleNamespace(
+        root=root,
+        pool=pool,
+        a=a,
+        b=b,
+        victim_dir=victim_dir,
+        victim_file=victim_file,
+        victim_link=victim_link,
+        behind_link=behind_link,
+    )
+
+
+def _plant_bad_ref(pool: Path) -> None:
+    """`_FORGED_REF` naming an object that does not exist, as a slot can write it."""
+    bad = pool / ".git" / _FORGED_REF
+    bad.parent.mkdir(parents=True, exist_ok=True)
+    bad.write_text("1" * 40 + "\n", encoding="utf-8")
+
+
+def _forge_registration(state: SimpleNamespace, named: Path | str) -> Path:
+    """A `worktrees/evil` entry a slot writes: its `gitdir` names ``named``, its HEAD is on the bad ref."""
+    evil = state.pool / ".git" / "worktrees" / "evil"
+    shutil.copytree(_admin(state.a), evil)
+    (evil / "locked").unlink(missing_ok=True)
+    (evil / "gitdir").write_text(f"{named}/.git\n", encoding="utf-8")
+    (evil / "HEAD").write_text(f"ref: {_FORGED_REF}\n", encoding="utf-8")
+    return evil
+
+
+def _intact(state: SimpleNamespace) -> dict[str, bool]:
+    return {
+        "victim-dir": (state.victim_dir / "important.txt").is_file(),
+        "victim-file": state.victim_file.is_file(),
+        "victim-link": state.victim_link.is_symlink(),
+        "behind-link": (state.behind_link / "important.txt").is_file(),
+        "pool": (state.pool / ".git" / "HEAD").is_file(),
+        "B": (state.b / "uncommitted.txt").is_file(),
+    }
+
+
+@pytest.mark.parametrize(
+    "named", ["victim-dir", "victim-file", "victim-link", "behind-link", "pool", "B"], ids=lambda name: f"names-{name}"
+)
+def test_fetch_prune_leaves_what_a_forged_registration_names(tmp_path: Path, named: str) -> None:
+    # Any slot can write a registration naming any path, put its HEAD on a ref,
+    # and write that ref with an object that does not exist. robomp's next
+    # fetch then fails and its repair runs as root. It must delete no
+    # checkout, nor anything else a registration names: here it drops the
+    # forged registration, the fetch recovers, and the path it names is left
+    # as it was.
+    from robomp.git_ops import fetch_prune
+
+    state = _forgeable_pool(tmp_path)
+    target = {
+        "victim-dir": state.victim_dir,
+        "victim-file": state.victim_file,
+        "victim-link": state.victim_link,
+        "behind-link": f"{state.a.parent}/L/important-dir",
+        "pool": state.pool,
+        "B": state.b,
+    }[named]
+    evil = _forge_registration(state, target)
+    _plant_bad_ref(state.pool)
+
+    fetch_prune(state.pool, token=None)
+
+    assert _intact(state) == dict.fromkeys(_intact(state), True)
+    assert not evil.exists()
+    fetch_prune(state.pool, token=None)
+
+
+@pytest.mark.parametrize("where", ["own-checkout", "another-workspace", "outside-the-workspaces"])
+def test_fetch_prune_keeps_a_real_worktree_on_the_bad_ref_and_drops_its_registration(
+    tmp_path: Path, where: str
+) -> None:
+    # A real worktree whose own HEAD is on the bad ref, the agent's checkout,
+    # another workspace's or one outside the workspace root, loses its
+    # registration and the fetch recovers. Its checkout stays, uncommitted
+    # work included: with slot isolation on, any slot can write any
+    # registration's HEAD, so the agent in A can put B's on a ref it planted
+    # as a bad object, as the `another-workspace` case does.
+    from robomp.git_ops import fetch_prune
+
+    state = _forgeable_pool(tmp_path)
+    if where == "outside-the-workspaces":
+        checkout = tmp_path / "outside" / "repo"
+        checkout.parent.mkdir()
+        _git(["-C", str(state.pool), "worktree", "add", "-q", "--detach", str(checkout), "HEAD"], cwd=state.pool)
+        _set_worktree_lock(state.pool, checkout, locked=False)
+    else:
+        checkout = state.a if where == "own-checkout" else state.b
+    (checkout / "work.txt").write_text("work in progress\n", encoding="utf-8")
+    (_admin(checkout) / "HEAD").write_text(f"ref: {_FORGED_REF}\n", encoding="utf-8")
+    _plant_bad_ref(state.pool)
+
+    fetch_prune(state.pool, token=None)
+
+    assert (checkout / "work.txt").read_text(encoding="utf-8") == "work in progress\n"
+    assert _worktree_entry(state.pool, checkout) is None
+    assert _intact(state) == dict.fromkeys(_intact(state), True)
+    fetch_prune(state.pool, token=None)
+
+
+def test_fetch_prune_keeps_a_locked_forged_registration_of_what_is_no_checkout(tmp_path: Path) -> None:
+    # A locked holding registration whose path is no checkout is kept, not
+    # dropped: the path it names is left alone, and the fetch recovers anyway,
+    # because the repair deletes the bad ref.
+    from robomp.git_ops import fetch_prune
+
+    state = _forgeable_pool(tmp_path)
+    evil = _forge_registration(state, state.victim_dir)
+    (evil / "locked").write_text("forged\n", encoding="utf-8")
+    _plant_bad_ref(state.pool)
+
+    fetch_prune(state.pool, token=None)
+
+    assert (evil / "locked").is_file(), "a locked holding registration was dropped"
+    assert _intact(state) == dict.fromkeys(_intact(state), True)
+    fetch_prune(state.pool, token=None)
+
+
+def test_fetch_prune_keeps_both_registrations_of_a_checkout_one_of_them_locked(tmp_path: Path) -> None:
+    # A present checkout on the bad ref has two registrations, its own and a
+    # locked copy. A registration of the path is locked, so the repair drops
+    # neither, and the checkout stays.
+    from robomp.git_ops import _delete_bad_refs
+
+    state = _forgeable_pool(tmp_path)
+    own = _admin(state.a)
+    (own / "HEAD").write_text(f"ref: {_FORGED_REF}\n", encoding="utf-8")
+    duplicate = own.parent / "duplicate"
+    shutil.copytree(own, duplicate)
+    (duplicate / "locked").write_text("a copy someone locked\n", encoding="utf-8")
+    _plant_bad_ref(state.pool)
+
+    _delete_bad_refs(state.pool, f"fatal: bad object {_FORGED_REF}\n")
+
+    assert (state.a / ".git").is_file(), "the locked checkout was removed"
+    assert own.is_dir(), "the checkout's own registration was dropped"
+    assert (duplicate / "locked").is_file(), "the locked duplicate registration was dropped"
+
+
+def test_fetch_prune_leaves_another_worktree_a_listing_line_names(tmp_path: Path) -> None:
+    # A slot can add a worktree at a path holding `\x1cworktree <B>`, which
+    # `str.splitlines` reads as a listing line naming B's checkout, and put its
+    # HEAD on a bad ref. The repair must drop that worktree's registration and
+    # leave B's.
+    from robomp.git_ops import fetch_prune
+
+    state = _forgeable_pool(tmp_path)
+    injected = Path(f"{tmp_path / 'inj'}\x1cworktree {state.b}")
+    _git(["-C", str(state.pool), "worktree", "add", "-q", "--detach", str(injected), "HEAD"], cwd=state.pool)
+    (_admin(injected) / "locked").unlink(missing_ok=True)
+    (_admin(injected) / "HEAD").write_text(f"ref: {_FORGED_REF}\n", encoding="utf-8")
+    _plant_bad_ref(state.pool)
+
+    fetch_prune(state.pool, token=None)
+
+    assert _intact(state) == dict.fromkeys(_intact(state), True)
+    assert os.path.isdir(injected)
+    assert _registrations_of(state.pool, injected) == []
+    assert _worktree_state(state.pool, state.b) == "unlocked"
+    fetch_prune(state.pool, token=None)
+
+
+def test_delete_bad_refs_leaves_the_pools_own_checkout_on_the_bad_ref(tmp_path: Path) -> None:
+    # The pool's main worktree is no linked worktree: whatever its HEAD is on,
+    # the repair must not remove it.
+    from robomp.git_ops import _delete_bad_refs
+
+    pool = tmp_path / "pool"
+    _init_worktree_repo(pool, _BAD_REF.removeprefix("refs/heads/"))
+    (pool / "uncommitted.txt").write_text("work in progress\n", encoding="utf-8")
+
+    _delete_bad_refs(pool, _BAD_REF_FETCH_OUTPUT)
+
+    assert (pool / "uncommitted.txt").read_text(encoding="utf-8") == "work in progress\n"
+    assert (pool / ".git").is_dir()
+
+
+def test_delete_bad_refs_drops_a_locked_registration_whose_checkout_is_gone(tmp_path: Path) -> None:
+    # A locked worktree (the lock can come from a wrapper on PATH) whose
+    # checkout is gone still holds the ref, and a prune keeps it. Its lock
+    # protects nothing once the checkout is gone: the repair must drop exactly
+    # that one registration and leave another dead one alone.
+    from robomp.git_ops import _delete_bad_refs, _worktrees_holding_refs
+
+    pool, work_dir = _pool_with_worktree_on_bad_ref(tmp_path)
+    _set_worktree_lock(pool, work_dir, locked=True)
+    shutil.rmtree(work_dir)
+    bystander = tmp_path / "bystander" / "repo"
+    _git(["-C", str(pool), "worktree", "add", "--detach", str(bystander), "main"], pool)
+    _set_worktree_lock(pool, bystander, locked=False)
+    shutil.rmtree(bystander)
+
+    assert _delete_bad_refs(pool, _BAD_REF_FETCH_OUTPUT) is True
+
+    assert _worktree_entry(pool, work_dir) is None
+    assert _worktrees_holding_refs(pool, (_BAD_REF,)) == {}
+    assert _worktree_state(pool, bystander) == "unlocked"
+
+
+def test_delete_bad_refs_logs_a_registration_it_cannot_drop_and_still_deletes_every_bad_ref(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # A registration that cannot be deleted is left, and logged as a failed
+    # drop, not as a `git worktree remove` that never ran. Its ref is deleted
+    # all the same, and so is a later bad ref: the fetch fails on a ref that
+    # names a missing object, not on a registration whose `HEAD` names a
+    # deleted branch.
+    import robomp.git_ops as g
+
+    pool, work_dir = _pool_with_worktree_on_bad_ref(tmp_path)
+    _set_worktree_lock(pool, work_dir, locked=True)
+    own = _admin(work_dir)
+    shutil.rmtree(work_dir)
+    later = pool / ".git" / "refs" / "heads" / "farm" / "later"
+    later.write_text("1" * 40 + "\n", encoding="utf-8")
+    monkeypatch.setattr("robomp.safe_fs.shutil.rmtree", _failing_rmtree_under(pool / ".git" / "worktrees"))
+
+    with caplog.at_level(logging.WARNING, logger="robomp.git_ops"):
+        assert g._delete_bad_refs(pool, f"{_BAD_REF_FETCH_OUTPUT}fatal: bad object refs/heads/farm/later\n") is True
+
+    assert own.exists(), "the registration that could not be deleted is gone"
+    assert not (pool / ".git" / _BAD_REF).exists(), "the ref the registration holds was not deleted"
+    assert not later.exists(), "the later bad ref was not deleted"
+    drops = [
+        r
+        for r in caplog.records
+        if r.getMessage() == "failed to drop the registration of a worktree on the bad ref during fetch repair"
+    ]
+    assert len(drops) == 1
+    assert str(own) in drops[0].error and "could not drop the registration" in drops[0].error
+
+
+def test_delete_bad_refs_drops_a_registration_whose_gitdir_is_relative(tmp_path: Path) -> None:
+    # git 2.48's `worktree.useRelativePaths` writes `gitdir` relative to the
+    # registration's own directory, and `git worktree list` reads it so. The
+    # repair must find such a registration on the bad ref, drop it, and keep
+    # the checkout.
+    from robomp.git_ops import _delete_bad_refs
+
+    pool, work_dir = _pool_with_worktree_on_bad_ref(tmp_path)
+    own = _admin(work_dir)
+    (own / "gitdir").write_text(f"{os.path.relpath(work_dir / '.git', own)}\n", encoding="utf-8")
+    (work_dir / "work.txt").write_text("work in progress\n", encoding="utf-8")
+
+    assert _delete_bad_refs(pool, _BAD_REF_FETCH_OUTPUT) is True
+
+    assert not own.exists(), "the registration with a relative gitdir was left"
+    assert (work_dir / "work.txt").read_text(encoding="utf-8") == "work in progress\n"
+
+
+def test_delete_bad_refs_lists_no_registrations_when_worktrees_cannot_be_opened(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # When `git worktree list` failed, the repair dropped nothing and went on.
+    # An error opening `worktrees` other than a link is the same: it is
+    # logged, no registration is dropped, and the bad ref is deleted.
+    import robomp.safe_fs as fs
+    from robomp.git_ops import _delete_bad_refs
+
+    pool, work_dir = _pool_with_worktree_on_bad_ref(tmp_path)
+    own = _admin(work_dir)
+    real_open = fs.open_dir_without_links
+
+    def no_worktrees(top: Path, path: Path) -> int:
+        if path.name == "worktrees":
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_open(top, path)
+
+    monkeypatch.setattr(fs, "open_dir_without_links", no_worktrees)
+
+    with caplog.at_level(logging.WARNING, logger="robomp.safe_fs"):
+        assert _delete_bad_refs(pool, _BAD_REF_FETCH_OUTPUT) is True
+
+    assert own.exists()
+    assert not (pool / ".git" / _BAD_REF).exists()
+    assert any(r.getMessage() == "could not list the worktree registrations" for r in caplog.records)
+
+
+def test_fetch_repair_drops_a_registration_whose_head_is_detached_at_a_missing_object(
+    tmp_path: Path, upstream_repo: Path
+) -> None:
+    # Git checks every worktree's `HEAD` when it fetches, and one detached at
+    # a missing object fails every fetch of the pool ("bad object
+    # worktrees/<id>/HEAD"); it is on no ref, so deleting a ref does not
+    # clear it. The repair must drop that registration and keep its checkout,
+    # and the fetch must succeed; the next resume of that workspace moves the
+    # checkout aside and adds a new one.
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws = _ensure_test_workspace(mgr, 1, upstream_repo)
+    pool = mgr.pool_path("octo/widget")
+    _set_worktree_lock(pool, ws.repo_dir, locked=False)
+    own = _admin(ws.repo_dir)
+    (ws.repo_dir / "work.txt").write_text("work in progress\n", encoding="utf-8")
+    (own / "HEAD").write_text("1" * 40 + "\n", encoding="utf-8")
+    failing = subprocess.run(["git", "-C", str(pool), "fetch", "--prune", "origin"], capture_output=True, text=True)
+    assert f"bad object worktrees/{own.name}/HEAD" in failing.stderr, f"precondition: {failing.stderr}"
+
+    git_fetch_prune(pool, token=None)
+
+    assert not own.exists(), "the registration detached at a missing object was left"
+    assert (ws.repo_dir / "work.txt").read_text(encoding="utf-8") == "work in progress\n"
+    again = _ensure_test_workspace(mgr, 1, upstream_repo)
+    assert (ws.root / "repo.stranded" / "work.txt").read_text(encoding="utf-8") == "work in progress\n"
+    assert (_admin(again.repo_dir) / "HEAD").read_text(encoding="utf-8") == f"ref: refs/heads/{ws.branch}\n"
+
+
+def test_delete_bad_refs_leaves_a_locked_present_worktree_on_the_bad_ref(tmp_path: Path) -> None:
+    # A locked worktree whose checkout is there is someone's to keep, its
+    # uncommitted work included: the repair leaves both the checkout and its
+    # registration, as `git worktree remove --force` (one `--force`) did.
+    from robomp.git_ops import _delete_bad_refs
+
+    pool, work_dir = _pool_with_worktree_on_bad_ref(tmp_path)
+    _set_worktree_lock(pool, work_dir, locked=True)
+    (work_dir / "uncommitted.txt").write_text("work in progress\n", encoding="utf-8")
+
+    _delete_bad_refs(pool, _BAD_REF_FETCH_OUTPUT)
+
+    assert (work_dir / "uncommitted.txt").read_text(encoding="utf-8") == "work in progress\n"
+    assert _worktree_state(pool, work_dir) == _TEST_LOCKED
+
+
+def test_fetch_prune_leaves_another_pools_worktree_a_link_at_worktrees_names(tmp_path: Path) -> None:
+    # With slot isolation on, the agent can write its pool's git directory: it
+    # replaces `worktrees` with a link to another pool's, and plants a bad
+    # object at the branch a worktree of that pool is on. The repair must not
+    # remove that worktree, its uncommitted work or its registration.
+    from robomp.git_ops import fetch_prune
+
+    state = _forgeable_pool(tmp_path)
+    other_pool = state.root / "_pool" / "o__s"
+    _git(["clone", "-q", str(tmp_path / "up"), str(other_pool)], cwd=tmp_path)
+    other = state.root / "o__s__1" / "repo"
+    other.parent.mkdir()
+    _git(["-C", str(other_pool), "worktree", "add", "-q", "-b", "farm/s", str(other), "HEAD"], cwd=other_pool)
+    _set_worktree_lock(other_pool, other, locked=False)
+    (other / "uncommitted.txt").write_text("work in progress\n", encoding="utf-8")
+    worktrees = state.pool / ".git" / "worktrees"
+    worktrees.rename(worktrees.with_name("worktrees-parked"))
+    worktrees.symlink_to(other_pool / ".git" / "worktrees")
+    bad = state.pool / ".git" / "refs" / "heads" / "farm" / "s"
+    bad.write_text("1" * 40 + "\n", encoding="utf-8")
+
+    fetch_prune(state.pool, token=None)
+
+    assert (other / "uncommitted.txt").read_text(encoding="utf-8") == "work in progress\n"
+    assert _worktree_state(other_pool, other) == "unlocked"
+
+
+@pytest.mark.parametrize("dead", ["one-of-two", "all"])
+def test_prune_missing_alternates_leaves_what_a_link_swapped_in_for_objects_info_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dead: str
+) -> None:
+    # With slot isolation on, the agent can write the pool's `objects/`: once
+    # the repair has read `alternates`, `objects/info` becomes a link to a
+    # directory outside the pool holding a file of that name. The repair must
+    # neither rewrite nor delete that file; the pool's own `alternates` is
+    # still pruned.
+    import robomp.git_ops as g
+
+    pool = tmp_path / "pool"
+    _init_worktree_repo(pool, "main")
+    live = tmp_path / "live-objects"
+    live.mkdir()
+    lines = [str(tmp_path / "gone-objects"), *([str(live)] if dead == "one-of-two" else [])]
+    info = pool / ".git" / "objects" / "info"
+    info.mkdir(exist_ok=True)
+    (info / "alternates").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "alternates").write_text("not the pool's\n", encoding="utf-8")
+    parked = info.with_name("info-parked")
+    real_resolve = g._resolve_alternate_path
+    swapped: list[bool] = []
+
+    def resolve(objects_dir: Path, raw: str) -> Path:
+        if not swapped:
+            swapped.append(True)
+            info.rename(parked)
+            info.symlink_to(outside)
+        return real_resolve(objects_dir, raw)
+
+    monkeypatch.setattr("robomp.git_ops._resolve_alternate_path", resolve)
+
+    assert g._prune_missing_alternates(pool) is True
+
+    assert swapped, "the swap never ran"
+    assert (outside / "alternates").read_text(encoding="utf-8") == "not the pool's\n"
+    if dead == "all":
+        assert not (parked / "alternates").exists()
+    else:
+        assert (parked / "alternates").read_text(encoding="utf-8") == f"{live}\n"
+
+
+def _finishes_within(seconds: float, call: Callable[[], object], fifos: list[Path]) -> bool:
+    """Run ``call`` in a thread, and return whether it returned within ``seconds``.
+
+    A call still blocked on one of ``fifos`` is then released, so the test ends
+    either way: each FIFO is opened for writing and closed again, which lets a
+    reader blocked in its open go on and read end-of-file. An exception
+    ``call`` raised in time is raised here.
+    """
+    done = threading.Event()
+    raised: list[BaseException] = []
+
+    def run() -> None:
+        try:
+            call()
+        except BaseException as exc:
+            raised.append(exc)
+        finally:
+            done.set()
+
+    threading.Thread(target=run, daemon=True).start()
+    finished = done.wait(seconds)
+    for _ in range(200):
+        if done.is_set():
+            break
+        for fifo in fifos:
+            try:
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            except OSError:
+                pass
+        done.wait(0.05)
+    if finished and raised:
+        raise raised[0]
+    return finished
+
+
+@pytest.mark.parametrize(
+    ("fifo_at", "op"),
+    [("HEAD", "fetch-repair"), ("gitdir", "fetch-repair"), ("gitdir", "remove-workspace")],
+    ids=["HEAD-fetch-repair", "gitdir-fetch-repair", "gitdir-remove-workspace"],
+)
+def test_worktree_cleanup_reads_no_fifo_a_slot_leaves_in_a_registration(tmp_path: Path, fifo_at: str, op: str) -> None:
+    # With slot isolation on, a slot can write every `worktrees/<id>` entry and
+    # leave a FIFO at its `HEAD` or `gitdir`. Opening or reading a FIFO that no
+    # one writes blocks, so root's fetch repair or workspace cleanup would hang
+    # there. Each must finish, do its own work, and leave that entry alone.
+    from robomp.git_ops import _delete_bad_refs
+
+    state = _forgeable_pool(tmp_path)
+    own = _admin(state.a)
+    fifo = (_admin(state.b) if fifo_at == "HEAD" else _forge_registration(state, state.victim_dir)) / fifo_at
+    fifo.unlink()
+    os.mkfifo(fifo)
+    if op == "fetch-repair":
+        (own / "HEAD").write_text(f"ref: {_FORGED_REF}\n", encoding="utf-8")
+        _plant_bad_ref(state.pool)
+
+        def call() -> object:
+            return _delete_bad_refs(state.pool, f"fatal: bad object {_FORGED_REF}\n")
+
+    else:
+
+        def call() -> object:
+            return SandboxManager(state.root).remove_workspace(repo="o/r", number=1)
+
+    assert _finishes_within(15, call, [fifo]), f"root blocked on the FIFO at {fifo_at}"
+
+    assert not own.exists(), "the workspace's own registration was left"
+    assert stat.S_ISFIFO(fifo.lstat().st_mode), "the entry with the FIFO was deleted"
+    assert _intact(state) == dict.fromkeys(_intact(state), True)
+
+
+def test_fetch_repair_reads_no_head_through_a_link_a_slot_leaves(tmp_path: Path) -> None:
+    # With slot isolation on, a slot can replace the `HEAD` of B's registration
+    # with a link to a file outside the pool that reads as on the bad ref. Root
+    # must not read through that link: B's registration stays, and so do the
+    # link and the file it names.
+    from robomp.git_ops import _delete_bad_refs
+
+    state = _forgeable_pool(tmp_path)
+    outside = tmp_path / "outside-head"
+    outside.write_text(f"ref: {_FORGED_REF}\n", encoding="utf-8")
+    head = _admin(state.b) / "HEAD"
+    head.unlink()
+    head.symlink_to(outside)
+    _plant_bad_ref(state.pool)
+
+    _delete_bad_refs(state.pool, f"fatal: bad object {_FORGED_REF}\n")
+
+    assert head.is_symlink(), "B's registration was dropped"
+    assert outside.read_text(encoding="utf-8") == f"ref: {_FORGED_REF}\n"
+    assert _intact(state) == dict.fromkeys(_intact(state), True)
+
+
+def test_fetch_repair_deletes_no_ref_through_a_link_at_a_ref_directory(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # With slot isolation on, a slot can write the pool's `refs`: it links
+    # `refs/heads/x` to another pool's `refs/heads/farm`, so the fetch reports
+    # `refs/heads/x/issue-9`, that pool's `farm/issue-9`, as a bad object. The
+    # repair must refuse the link, delete nothing through it, and log the
+    # failure.
+    from robomp.git_ops import _delete_bad_refs
+
+    state = _forgeable_pool(tmp_path)
+    other = state.root / "_pool" / "o__s"
+    _git(["clone", "-q", str(tmp_path / "up"), str(other)], cwd=tmp_path)
+    _git(["-C", str(other), "branch", "farm/issue-9"], cwd=other)
+    link = state.pool / ".git" / "refs" / "heads" / "x"
+    link.symlink_to(other / ".git" / "refs" / "heads" / "farm")
+
+    with caplog.at_level(logging.WARNING, logger="robomp.git_ops"):
+        changed = _delete_bad_refs(state.pool, "fatal: bad object refs/heads/x/issue-9\n")
+
+    kept = subprocess.run(
+        ["git", "-C", str(other), "rev-parse", "--verify", "-q", "refs/heads/farm/issue-9"], capture_output=True
+    )
+    assert kept.returncode == 0, "the repair deleted the other pool's branch through the link"
+    assert link.is_symlink()
+    assert changed is False
+    assert any(r.getMessage() == "failed to delete invalid git ref during fetch repair" for r in caplog.records), (
+        "the refused link at the ref's directory was not logged"
+    )
+
+
+def test_fetch_repair_drops_a_packed_bad_ref_and_keeps_the_other_packed_refs(tmp_path: Path) -> None:
+    # A bad ref can be packed. The repair drops its line, and the peeled line
+    # after it, from `packed-refs`, keeps every other ref line and peeled
+    # line, and the fetch recovers. Git's own `update-ref -d` does the same.
+    from robomp.git_ops import fetch_prune
+
+    state = _forgeable_pool(tmp_path)
+    packed = state.pool / ".git" / "packed-refs"
+    head = subprocess.run(
+        ["git", "-C", str(state.pool), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+    body = b"".join(line for line in packed.read_bytes().splitlines(keepends=True) if not line.startswith(b"#"))
+    kept = b"# pack-refs with: peeled fully-peeled \n" + body + f"{head} refs/heads/packed-keep\n^{head}\n".encode()
+    packed.write_bytes(kept + f"{'1' * 40} {_FORGED_REF}\n^{'2' * 40}\n".encode())
+
+    fetch_prune(state.pool, token=None)
+
+    after = packed.read_bytes().splitlines(keepends=True)
+    assert [line for line in kept.splitlines(keepends=True)[1:] if line not in after] == []
+    assert [line for line in after if _FORGED_REF.encode() in line or line == f"^{'2' * 40}\n".encode()] == []
+    _git(["-C", str(state.pool), "rev-parse", "--verify", "-q", "refs/heads/packed-keep"], cwd=state.pool)
+    gone = subprocess.run(
+        ["git", "-C", str(state.pool), "rev-parse", "--verify", "-q", _FORGED_REF], capture_output=True
+    )
+    assert gone.returncode != 0
+
+
+@pytest.mark.parametrize("blocked", ["held-lock", "linked-packed-refs", "linked-ref-directory"])
+def test_fetch_repair_deletes_nothing_of_a_ref_it_cannot_drop_from_packed_refs(
+    tmp_path: Path, blocked: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    # A bad ref that is both packed and loose is gone only once its packed
+    # entry is gone too: with the loose ref alone unlinked, it reads as its
+    # older packed commit. When another git holds `packed-refs.lock`, or
+    # `packed-refs` or the ref's directory is a link a slot left, the repair
+    # must delete nothing: the loose ref, the packed entry, the reflog, and
+    # the lock or the link stay, and the failure is logged.
+    from robomp.git_ops import _delete_bad_refs
+
+    pool = tmp_path / "pool"
+    _init_worktree_repo(pool, "main")
+    git_dir = pool / ".git"
+    _git(["-C", str(pool), "branch", "farm/p"], cwd=pool)
+    _git(["-C", str(pool), "pack-refs", "--all"], cwd=pool)
+    loose = git_dir / "refs" / "heads" / "farm" / "p"
+    loose.parent.mkdir(parents=True, exist_ok=True)
+    loose.write_text("1" * 40 + "\n", encoding="utf-8")
+    reflog = git_dir / "logs" / "refs" / "heads" / "farm" / "p"
+    packed = git_dir / "packed-refs"
+    assert reflog.is_file() and b" refs/heads/farm/p\n" in packed.read_bytes(), "precondition: packed, with a reflog"
+    lock = git_dir / "packed-refs.lock"
+    if blocked == "held-lock":
+        lock.write_text("", encoding="utf-8")
+    elif blocked == "linked-packed-refs":
+        outside = tmp_path / "outside-packed-refs"
+        packed.rename(outside)
+        packed.symlink_to(outside)
+    else:
+        outside_refs = tmp_path / "outside-refs"
+        loose.parent.rename(outside_refs)
+        loose.parent.symlink_to(outside_refs)
+    before = {path: path.read_bytes() for path in (loose, reflog, packed)}
+
+    with caplog.at_level(logging.WARNING, logger="robomp.git_ops"):
+        assert _delete_bad_refs(pool, "fatal: bad object refs/heads/farm/p\n") is False
+
+    after = {path: path.read_bytes() if path.exists() else None for path in (loose, reflog, packed)}
+    assert after == before, "the repair deleted part of a ref it could not drop from packed-refs"
+    assert lock.exists() == (blocked == "held-lock"), "the lock was not left as it was found"
+    assert packed.is_symlink() == (blocked == "linked-packed-refs")
+    assert loose.parent.is_symlink() == (blocked == "linked-ref-directory")
+    assert any(r.getMessage() == "failed to delete invalid git ref during fetch repair" for r in caplog.records), (
+        f"the refusal ({blocked}) was not logged"
+    )
+
+
+def test_fetch_repair_leaves_a_reflog_behind_a_link_with_a_warning(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # A link at the reflog's directory is refused after the ref itself is
+    # deleted: the ref goes, the link and the file it names stay, and a
+    # warning is logged.
+    from robomp.git_ops import _delete_bad_refs
+
+    pool = tmp_path / "pool"
+    _init_worktree_repo(pool, "main")
+    git_dir = pool / ".git"
+    loose = git_dir / "refs" / "heads" / "farm" / "p"
+    loose.parent.mkdir(parents=True, exist_ok=True)
+    loose.write_text("1" * 40 + "\n", encoding="utf-8")
+    logs_dir = git_dir / "logs" / "refs" / "heads" / "farm"
+    logs_dir.parent.mkdir(parents=True, exist_ok=True)
+    outside_logs = tmp_path / "outside-logs"
+    outside_logs.mkdir()
+    outside_reflog = outside_logs / "p"
+    outside_reflog.write_text("outside reflog\n", encoding="utf-8")
+    logs_dir.symlink_to(outside_logs)
+
+    with caplog.at_level(logging.WARNING, logger="robomp.git_ops"):
+        assert _delete_bad_refs(pool, "fatal: bad object refs/heads/farm/p\n") is True
+
+    assert not loose.exists(), "the bad loose ref was not deleted"
+    assert logs_dir.is_symlink()
+    assert outside_reflog.read_text(encoding="utf-8") == "outside reflog\n"
+    assert any(r.getMessage() == "left the reflog of a deleted git ref during fetch repair" for r in caplog.records), (
+        "the refused link at the reflog's directory was not logged"
+    )
+
+
+def test_fetch_repair_deletes_nothing_when_a_link_is_swapped_in_at_a_ref_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # Even if a slot swaps a link in at the ref's directory between `lstat`
+    # and `open`, the repair refuses it rather than reading Linux's `ENOTDIR`
+    # as "no loose ref" and dropping the packed entry alone.
+    from robomp.git_ops import _delete_bad_refs
+
+    pool = tmp_path / "pool"
+    _init_worktree_repo(pool, "main")
+    git_dir = pool / ".git"
+    _git(["-C", str(pool), "branch", "farm/p"], cwd=pool)
+    _git(["-C", str(pool), "pack-refs", "--all"], cwd=pool)
+    loose = git_dir / "refs" / "heads" / "farm" / "p"
+    loose.parent.mkdir(parents=True, exist_ok=True)
+    loose.write_text("1" * 40 + "\n", encoding="utf-8")
+    reflog = git_dir / "logs" / "refs" / "heads" / "farm" / "p"
+    packed = git_dir / "packed-refs"
+    outside = tmp_path / "outside-refs"
+    outside.mkdir()
+    (outside / "p").write_text("2" * 40 + "\n", encoding="utf-8")
+    parked = tmp_path / "parked-refs"
+    before_packed = packed.read_bytes()
+    before_reflog = reflog.read_bytes()
+    real_stat = os.stat
+    swapped: list[bool] = []
+
+    def swap_after_lstat(path: Any, *args: Any, **kwargs: Any) -> os.stat_result:
+        res = real_stat(path, *args, **kwargs)
+        if not swapped and path == "farm" and kwargs.get("follow_symlinks") is False:
+            swapped.append(True)
+            loose.parent.rename(parked)
+            loose.parent.symlink_to(outside)
+        return res
+
+    monkeypatch.setattr(os, "stat", swap_after_lstat)
+
+    with caplog.at_level(logging.WARNING, logger="robomp.git_ops"):
+        assert _delete_bad_refs(pool, "fatal: bad object refs/heads/farm/p\n") is False
+
+    assert swapped, "the swap never ran"
+    assert packed.read_bytes() == before_packed, "the repair dropped the packed entry after the swap"
+    assert reflog.read_bytes() == before_reflog
+    assert (parked / "p").read_text(encoding="utf-8") == "1" * 40 + "\n"
+    assert (outside / "p").read_text(encoding="utf-8") == "2" * 40 + "\n"
+    assert any(r.getMessage() == "failed to delete invalid git ref during fetch repair" for r in caplog.records), (
+        "the swapped link at the ref's directory was not logged"
+    )
 
 
 def test_ensure_workspace_creates_worktree(tmp_path: Path, upstream_repo: Path) -> None:
@@ -1218,82 +2065,72 @@ def test_remove_workspace(tmp_path: Path, upstream_repo: Path) -> None:
     assert not ws.root.exists()
 
 
-def test_remove_workspace_prunes_pool_after_failed_worktree_remove(
+def _fake_registration(pool: Path, name: str, worktree: Path | str) -> Path:
+    """A `worktrees/<name>` entry in ``pool`` (a dir holding `.git/`) whose `gitdir` names ``worktree``, as git writes it."""
+    admin = pool / ".git" / "worktrees" / name
+    admin.mkdir(parents=True)
+    (admin / "gitdir").write_bytes(os.fsencode(worktree) + b"/.git\n")
+    return admin
+
+
+def _fake_pool_workspace(mgr: SandboxManager, number: int) -> tuple[Path, Path, Path]:
+    """A workspace root, its checkout path and a pool marked as a real clone, without git."""
+    ws_root = mgr.workspace_root("o/r", number)
+    ws_root.mkdir(parents=True)
+    pool = mgr.pool_path("o/r")
+    (pool / ".git").mkdir(parents=True, exist_ok=True)  # mark as a real git pool for the cleanup gate
+    return ws_root, ws_root / "repo", pool
+
+
+def _no_git(cmd: list[str], **_kwargs: object) -> subprocess.CompletedProcess[str]:
+    pytest.fail(f"remove_workspace ran git: {cmd}")
+
+
+def test_remove_workspace_removes_a_present_checkout_without_git(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # A present checkout goes with the workspace root, and its registration with
+    # the sweep under that root. git never runs: it would check the path and
+    # then open it again, following a link the agent swaps in between.
     mgr = SandboxManager(tmp_path)
-    # Create a real repo_dir on disk so `repo_dir.exists()` is True on entry.
-    ws_root = mgr.workspace_root("o/r", 7)
-    repo_dir = ws_root / "repo"
-    repo_dir.mkdir(parents=True, exist_ok=True)
-    pool = mgr.pool_path("o/r")
-    pool.mkdir(parents=True, exist_ok=True)
-    (pool / ".git").mkdir(exist_ok=True)  # mark as a real git pool for the cleanup gate
-
-    calls: list[tuple[list[str], object]] = []
-
-    def fake_safe_run(cmd, **k):
-        calls.append((list(cmd), k.get("cwd")))
-        # The `worktree remove` "times out" (124) and does NOT delete repo_dir,
-        # so the code must fall back to rmtree + prune. `prune` succeeds (0).
-        if cmd[:3] == ["git", "worktree", "remove"]:
-            return subprocess.CompletedProcess(cmd, 124, "", "timed out")
-        return subprocess.CompletedProcess(cmd, 0, "", "")
-
-    monkeypatch.setattr("robomp.sandbox._safe_run", fake_safe_run)
+    ws_root, repo_dir, pool = _fake_pool_workspace(mgr, 7)
+    repo_dir.mkdir()  # the checkout is present on entry
+    own = _fake_registration(pool, "repo", repo_dir)
+    elsewhere = _fake_registration(pool, "elsewhere", tmp_path / "elsewhere" / "repo")  # dead, not this workspace's
+    live = tmp_path / "live" / "repo"
+    live.mkdir(parents=True)
+    live_admin = _fake_registration(pool, "live", live)
+    monkeypatch.setattr("robomp.sandbox._safe_run", _no_git)
 
     mgr.remove_workspace(repo="o/r", number=7)
 
-    cmds = [c for c, _ in calls]
-    # The dangling registration must have been pruned, in the correct pool.
-    assert ["git", "worktree", "prune"] in cmds, (
-        "remove_workspace did not prune pool metadata after a failed worktree remove"
-    )
-    prune_idx = next(i for i, (c, _) in enumerate(calls) if c == ["git", "worktree", "prune"])
-    assert calls[prune_idx][1] == pool, "prune did not run in the repo's pool dir"
-    # And the remove was attempted first (ordering: remove before prune).
-    remove_idx = next(i for i, (c, _) in enumerate(calls) if c[:3] == ["git", "worktree", "remove"])
-    assert remove_idx < prune_idx
-    # The real checkout dir was cleaned up.
-    assert not repo_dir.exists()
+    assert not repo_dir.exists() and not ws_root.exists()
+    assert not own.exists(), "the checkout's registration was left"
+    assert elsewhere.exists() and live_admin.exists(), "another workspace's registration was dropped"
 
 
-def test_remove_workspace_prunes_when_failed_remove_already_deleted_checkout(
+def test_remove_workspace_drops_nothing_when_no_registration_is_left(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The reviewer's case: `git worktree remove` deletes the checkout dir but is
-    # killed (124) before clearing the pool's worktree registration. `repo_dir`
-    # is gone by the time we check, so a guard on `repo_dir.exists()` would skip
-    # the prune and leave dangling metadata; guarding on the return code must not.
+    # With no registration left for this checkout, the cleanup runs no git,
+    # deletes no other entry and does not fail.
     mgr = SandboxManager(tmp_path)
-    ws_root = mgr.workspace_root("o/r", 9)
-    repo_dir = ws_root / "repo"
-    repo_dir.mkdir(parents=True, exist_ok=True)
-    pool = mgr.pool_path("o/r")
-    pool.mkdir(parents=True, exist_ok=True)
-    (pool / ".git").mkdir(exist_ok=True)  # mark as a real git pool for the cleanup gate
+    ws_root, _repo_dir, pool = _fake_pool_workspace(mgr, 11)  # checkout gone, workspace root left
+    elsewhere = _fake_registration(pool, "elsewhere", tmp_path / "elsewhere" / "repo")
 
-    calls: list[tuple[list[str], object]] = []
+    calls: list[list[str]] = []
 
     def fake_safe_run(cmd, **k):
-        calls.append((list(cmd), k.get("cwd")))
-        if cmd[:3] == ["git", "worktree", "remove"]:
-            # Simulate git deleting the checkout, then dying before it could
-            # unregister the worktree from the pool.
-            repo_dir.rmdir()
-            return subprocess.CompletedProcess(cmd, 124, "", "timed out")
-        return subprocess.CompletedProcess(cmd, 0, "", "")
+        calls.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 128, "", "fatal: not a working tree")
 
     monkeypatch.setattr("robomp.sandbox._safe_run", fake_safe_run)
 
-    mgr.remove_workspace(repo="o/r", number=9)
+    mgr.remove_workspace(repo="o/r", number=11)
 
-    cmds = [c for c, _ in calls]
-    assert ["git", "worktree", "prune"] in cmds, (
-        "prune was skipped after a failed remove that had already deleted the checkout"
-    )
-    prune_idx = next(i for i, (c, _) in enumerate(calls) if c == ["git", "worktree", "prune"])
-    assert calls[prune_idx][1] == pool, "prune did not run in the repo's pool dir"
+    assert calls == []
+    assert elsewhere.exists()
+    assert not ws_root.exists()
 
 
 def test_redact_credentials_strips_userinfo() -> None:
@@ -2149,67 +2986,673 @@ def test_ensure_workspace_raises_when_symbolic_ref_probe_times_out(
         )
 
 
-def test_remove_workspace_real_prune_clears_dangling_registration(
-    tmp_path: Path, upstream_repo: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # Integration guard: the other prune tests fully mock `_safe_run`, so the
-    # REAL `git worktree prune` never runs and the stale-metadata risk this
-    # patch targets is not actually exercised. Here we build a real workspace
-    # (real pool clone + real worktree registration), fake ONLY the
-    # `git worktree remove` to "time out" (124), and let the real rmtree+prune
-    # run. The dangling registration must actually be gone afterward, and a
-    # fresh add at the same path must succeed — the real integration risk.
-    import robomp.sandbox as s
-
-    mgr = SandboxManager(tmp_path / "workspaces")
-    ws = mgr.ensure_workspace(
-        repo="octo/widget",
-        number=21,
-        title="t",
-        clone_url=str(upstream_repo),
-        default_branch="main",
-        author_name="robomp-bot",
-        author_email="robomp-bot@example.invalid",
-    )
-    pool = mgr.pool_path("octo/widget")
-    repo_dir = ws.repo_dir
-    assert repo_dir.exists()
+def _worktree_entry(pool: Path, path: Path) -> list[str] | None:
+    """The `git worktree list --porcelain` lines of ``path``'s registration in ``pool``, or None."""
     listed = subprocess.run(
         ["git", "-C", str(pool), "worktree", "list", "--porcelain"],
         capture_output=True,
         text=True,
         check=True,
     ).stdout
-    assert str(repo_dir) in listed  # sanity: registration exists
+    for block in listed.split("\n\n"):
+        lines = block.splitlines()
+        if lines and lines[0] == f"worktree {path}":
+            return lines
+    return None
 
-    real_safe_run = s._safe_run
 
-    def fake_safe_run(cmd: list[str], **k: object) -> subprocess.CompletedProcess[str]:
-        if cmd[:3] == ["git", "worktree", "remove"]:
-            # A remove that "times out" without unregistering — the source must
-            # then rmtree the checkout and run the REAL prune to clear metadata.
-            return subprocess.CompletedProcess(cmd, 124, "", "timed out")
-        return real_safe_run(cmd, **k)  # type: ignore[arg-type]
+_TEST_LOCK_REASON = "test lock"
+_TEST_LOCKED = f"locked {_TEST_LOCK_REASON}"
 
-    monkeypatch.setattr("robomp.sandbox._safe_run", fake_safe_run)
+
+def _worktree_state(pool: Path, path: Path) -> str:
+    """`absent`, `unlocked`, or the `locked <reason>` line of ``path``'s registration in ``pool``."""
+    entry = _worktree_entry(pool, path)
+    if entry is None:
+        return "absent"
+    return next((line for line in entry if line.startswith("locked")), "unlocked")
+
+
+def _set_worktree_lock(pool: Path, path: Path, *, locked: bool) -> None:
+    """Leave ``path``'s registration locked by this test, or unlocked, whatever the `git` that added it did.
+
+    The lock carries the test's own reason, so a `git` wrapper that treats its
+    own lock specially leaves it to git.
+    """
+    state = _worktree_state(pool, path)
+    assert state != "absent", f"{path} is not registered in {pool}"
+    if state != "unlocked":
+        _git(["-C", str(pool), "worktree", "unlock", str(path)], cwd=pool)
+    if locked:
+        _git(["-C", str(pool), "worktree", "lock", "--reason", _TEST_LOCK_REASON, str(path)], cwd=pool)
+    assert _worktree_state(pool, path) == (_TEST_LOCKED if locked else "unlocked")
+
+
+def _ensure_test_workspace(mgr: SandboxManager, number: int, upstream_repo: Path) -> Workspace:
+    return mgr.ensure_workspace(
+        repo="octo/widget",
+        number=number,
+        title="t",
+        clone_url=str(upstream_repo),
+        default_branch="main",
+        author_name="robomp-bot",
+        author_email="robomp-bot@example.invalid",
+    )
+
+
+@pytest.mark.parametrize("locked", [False, True], ids=["unlocked", "locked"])
+def test_remove_workspace_real_git_clears_dangling_registration(
+    tmp_path: Path, upstream_repo: Path, monkeypatch: pytest.MonkeyPatch, locked: bool
+) -> None:
+    # Integration guard: the other cleanup tests use fake admin entries, so
+    # REAL git never reads what the drop leaves. Here we build a real workspace
+    # (real pool clone + real worktree registration) and run remove_workspace.
+    # The registration must actually be gone afterward, and a fresh add at the
+    # same path must succeed — the real integration risk. A `git` wrapper on
+    # PATH may lock every `git worktree add`, so the test sets the lock state
+    # itself: both states must end with the path reusable. Another dead
+    # registration in the pool is not this workspace's to drop.
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws = _ensure_test_workspace(mgr, 21, upstream_repo)
+    pool = mgr.pool_path("octo/widget")
+    repo_dir = ws.repo_dir
+    assert repo_dir.exists()
+    _set_worktree_lock(pool, repo_dir, locked=locked)
+    bystander = tmp_path / "bystander" / "repo"
+    _git(["-C", str(pool), "worktree", "add", "--detach", str(bystander), "HEAD"], cwd=pool)
+    shutil.rmtree(bystander)
+    monkeypatch.setattr("robomp.sandbox._safe_run", _no_git)
 
     mgr.remove_workspace(repo="octo/widget", number=21)
 
-    listed_after = subprocess.run(
-        ["git", "-C", str(pool), "worktree", "list", "--porcelain"],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stdout
-    assert str(repo_dir) not in listed_after, listed_after
+    assert _worktree_entry(pool, repo_dir) is None
+    assert _worktree_state(pool, bystander) != "absent"
     # The path is genuinely reusable again — the actual failure the fix prevents.
+    _git(["-C", str(pool), "worktree", "add", "--detach", str(repo_dir), "HEAD"], cwd=pool)
+    assert repo_dir.exists()
+
+
+def test_worktree_add_failure_clears_locked_registration(tmp_path: Path, upstream_repo: Path) -> None:
+    # A killed `git worktree add --lock` (the lock can come from a wrapper on
+    # PATH) leaves a locked registration; the failed retry then deletes its
+    # checkout. The cleanup must still drop that registration, or every later
+    # retry fails on the same path, and must leave every other one alone.
+    import robomp.sandbox as s
+
+    pool = tmp_path / "pool"
+    _git(["clone", str(upstream_repo), str(pool)], cwd=tmp_path)
+    repo_dir = tmp_path / "ws" / "repo"
+    _git(["-C", str(pool), "worktree", "add", "--lock", "--detach", str(repo_dir), "HEAD"], cwd=tmp_path)
+    _set_worktree_lock(pool, repo_dir, locked=True)
+    bystander = tmp_path / "bystander" / "repo"
+    _git(["-C", str(pool), "worktree", "add", "--detach", str(bystander), "HEAD"], cwd=tmp_path)
+    shutil.rmtree(bystander)
+
+    with pytest.raises(GitCommandError):
+        s._worktree_add(["git", "worktree", "add", "--detach", str(repo_dir), "HEAD"], pool=pool, repo_dir=repo_dir)
+
+    assert not repo_dir.exists()
+    assert _worktree_entry(pool, repo_dir) is None
+    assert _worktree_state(pool, bystander) != "absent"
+    _git(["-C", str(pool), "worktree", "add", "--detach", str(repo_dir), "HEAD"], cwd=pool)
+    assert repo_dir.exists()
+
+
+def test_drop_worktree_registration_leaves_the_target_of_a_symlink_alone(tmp_path: Path, upstream_repo: Path) -> None:
+    # A link left where a checkout was names, to git, the worktree it points at;
+    # the cleanup must not drop, unlock or delete that worktree.
+    from robomp.safe_fs import drop_worktree_registration
+
+    pool = tmp_path / "pool"
+    _git(["clone", str(upstream_repo), str(pool)], cwd=tmp_path)
+    other = tmp_path / "other" / "repo"
+    _git(["-C", str(pool), "worktree", "add", "--detach", str(other), "HEAD"], cwd=tmp_path)
+    _set_worktree_lock(pool, other, locked=True)
+    link = tmp_path / "ws" / "repo"
+    link.parent.mkdir()
+    link.symlink_to(other)
+
+    drop_worktree_registration(link, pool)
+
+    assert _worktree_state(pool, other) == _TEST_LOCKED
+    assert (other / "README.md").is_file()
+
+
+def test_drop_worktree_registration_reads_a_relative_path_from_the_process_cwd(
+    tmp_path: Path, upstream_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # git runs with the pool as its cwd, where a relative path names another,
+    # live worktree; the cleanup must leave that one alone.
+    from robomp.safe_fs import drop_worktree_registration
+
+    pool = tmp_path / "pool"
+    _git(["clone", str(upstream_repo), str(pool)], cwd=tmp_path)
+    inside_pool = pool / "ws" / "repo"
+    _git(["-C", str(pool), "worktree", "add", "--detach", "ws/repo", "HEAD"], cwd=tmp_path)
+    _set_worktree_lock(pool, inside_pool, locked=True)
+    (tmp_path / "proc").mkdir()
+    monkeypatch.chdir(tmp_path / "proc")
+
+    drop_worktree_registration(Path("ws/repo"), pool)
+
+    assert _worktree_state(pool, inside_pool) == _TEST_LOCKED
+    assert (inside_pool / "README.md").is_file()
+
+
+@pytest.mark.parametrize("locked", [False, True], ids=["target-unlocked", "target-locked"])
+def test_remove_workspace_leaves_the_target_of_a_symlinked_checkout_alone(
+    tmp_path: Path, upstream_repo: Path, locked: bool
+) -> None:
+    # The workspace is the agent's to change: it can replace its checkout with a
+    # link to another workspace's. Removing the first workspace must not delete,
+    # unlock or unregister the second.
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws_a = _ensure_test_workspace(mgr, 21, upstream_repo)
+    ws_b = _ensure_test_workspace(mgr, 22, upstream_repo)
+    pool = mgr.pool_path("octo/widget")
+    (ws_b.repo_dir / "uncommitted.txt").write_text("work in progress\n", encoding="utf-8")
+    _set_worktree_lock(pool, ws_b.repo_dir, locked=locked)
+    # A's checkout and registration are gone, and a link to B's checkout is in its place.
+    _git(["-C", str(pool), "worktree", "remove", "--force", "--force", str(ws_a.repo_dir)], cwd=pool)
+    ws_a.repo_dir.symlink_to(ws_b.repo_dir)
+
+    mgr.remove_workspace(repo="octo/widget", number=21)
+
+    assert (ws_b.repo_dir / "uncommitted.txt").read_text(encoding="utf-8") == "work in progress\n"
+    assert _worktree_state(pool, ws_b.repo_dir) == (_TEST_LOCKED if locked else "unlocked")
+    assert not os.path.lexists(ws_a.root)
+
+
+def test_sandbox_manager_with_a_relative_root_keeps_worktrees_out_of_the_pool(
+    tmp_path: Path, upstream_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Every worktree is added with the pool as git's cwd; a relative root would
+    # make git put it inside the pool.
+    monkeypatch.chdir(tmp_path)
+    mgr = SandboxManager(Path("workspaces"))
+
+    ws = _ensure_test_workspace(mgr, 21, upstream_repo)
+
+    expected = Path.cwd() / "workspaces" / workspace_key("octo/widget", 21) / "repo"
+    pool = Path.cwd() / "workspaces" / "_pool" / "octo__widget"
+    assert ws.repo_dir == expected
+    assert (expected / "README.md").is_file()
+    assert _worktree_state(pool, expected) != "absent"
+    assert not (pool / "workspaces").exists()
+
+
+def _admin(checkout: Path) -> Path:
+    """The pool's `worktrees/<id>` entry a checkout's `.git` file names."""
+    return Path((checkout / ".git").read_text(encoding="utf-8").split("gitdir:", 1)[1].strip())
+
+
+def _registrations_of(pool: Path, checkout: Path) -> list[Path]:
+    """Every `worktrees/<id>` entry of ``pool`` whose `gitdir` names ``checkout``, read as bytes.
+
+    Git removes `worktrees/` itself with its last entry: then there are none.
+    """
+    worktrees = pool / ".git" / "worktrees"
+    if not worktrees.is_dir():
+        return []
+    want = os.fsencode(checkout) + b"/.git"
+    return [entry for entry in worktrees.iterdir() if (entry / "gitdir").read_bytes().rstrip(b"\r\n") == want]
+
+
+def test_remove_workspace_leaves_another_workspace_a_dotdot_registration_names(
+    tmp_path: Path, upstream_repo: Path
+) -> None:
+    # The agent in workspace A owns A's root and can write the pool's admin
+    # entries: it links `A/L` to B's checkout and points B's registration at
+    # `<A>/L/../repo`, which the kernel and git resolve to B's checkout and
+    # `os.path.abspath` reads as `<A>/repo`. Removing A must not delete B's
+    # checkout or its uncommitted work, locked or not.
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws_a = _ensure_test_workspace(mgr, 1, upstream_repo)
+    ws_b = _ensure_test_workspace(mgr, 2, upstream_repo)
+    pool = mgr.pool_path("octo/widget")
+    (ws_b.repo_dir / "uncommitted.txt").write_text("work in progress\n", encoding="utf-8")
+    _set_worktree_lock(pool, ws_b.repo_dir, locked=True)
+    a_admin, b_admin = _admin(ws_a.repo_dir), _admin(ws_b.repo_dir)
+    (ws_a.root / "L").symlink_to(ws_b.repo_dir)
+    (b_admin / "gitdir").write_text(f"{ws_a.root}/L/../repo/.git\n", encoding="utf-8")
+    shutil.rmtree(a_admin)
+    shutil.rmtree(ws_a.repo_dir)
+
+    mgr.remove_workspace(repo="octo/widget", number=1)
+
+    assert (ws_b.repo_dir / "uncommitted.txt").read_text(encoding="utf-8") == "work in progress\n"
+    assert (ws_b.repo_dir / "README.md").is_file()
+    assert not os.path.lexists(ws_a.root)
+
+
+@pytest.mark.parametrize("bad_lock", ["directory", "dangling-link"])
+def test_remove_workspace_is_not_stopped_by_another_entry_with_an_unreadable_lock(
+    tmp_path: Path, upstream_repo: Path, bad_lock: str
+) -> None:
+    # Any agent can corrupt its own admin entry in the shared pool; `git
+    # worktree list` then fails for the whole pool. Another workspace's cleanup
+    # must still drop its own registration and finish.
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws_a = _ensure_test_workspace(mgr, 1, upstream_repo)
+    ws_c = _ensure_test_workspace(mgr, 3, upstream_repo)
+    pool = mgr.pool_path("octo/widget")
+    _set_worktree_lock(pool, ws_a.repo_dir, locked=False)
+    lock = _admin(ws_a.repo_dir) / "locked"
+    if bad_lock == "directory":
+        lock.mkdir()
+    else:
+        lock.symlink_to(tmp_path / "nowhere")
+    c_admin = _admin(ws_c.repo_dir)
+    shutil.rmtree(ws_c.repo_dir)
+
+    mgr.remove_workspace(repo="octo/widget", number=3)
+
+    assert not c_admin.exists()
+    assert not ws_c.root.exists()
+
+
+def test_remove_workspace_is_not_stopped_by_a_worktree_path_that_is_not_utf8(
+    tmp_path: Path, upstream_repo: Path
+) -> None:
+    # A path is bytes to git and the kernel; one that is not UTF-8 in the pool
+    # must not stop another workspace's cleanup.
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws_a = _ensure_test_workspace(mgr, 1, upstream_repo)
+    ws_c = _ensure_test_workspace(mgr, 3, upstream_repo)
+    odd = os.fsencode(tmp_path / "extra-") + b"\xff"
     subprocess.run(
-        ["git", "-C", str(pool), "worktree", "add", "--detach", str(repo_dir), "HEAD"],
+        [b"git", b"-C", os.fsencode(ws_a.repo_dir), b"worktree", b"add", b"-q", b"--detach", odd, b"HEAD"],
+        check=True,
+        capture_output=True,
+    )
+    c_admin = _admin(ws_c.repo_dir)
+    shutil.rmtree(ws_c.repo_dir)
+
+    mgr.remove_workspace(repo="octo/widget", number=3)
+
+    assert not c_admin.exists()
+    assert os.path.isdir(odd), "the live worktree with the odd path was touched"
+
+
+def test_remove_workspace_is_not_stopped_by_a_path_that_reads_as_a_listing_line(
+    tmp_path: Path, upstream_repo: Path
+) -> None:
+    # `str.splitlines` splits at `\x1c`, so a path holding `\x1cworktree <A>/repo`
+    # reads as a registration of A's checkout in `git worktree list`. A's
+    # cleanup must not act on it, and must finish.
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws_a = _ensure_test_workspace(mgr, 1, upstream_repo)
+    pool = mgr.pool_path("octo/widget")
+    injected = Path(f"{tmp_path / 'inj'}\x1cworktree {ws_a.repo_dir}")
+    _git(["-C", str(ws_a.repo_dir), "worktree", "add", "-q", "--detach", str(injected), "HEAD"], cwd=pool)
+    shutil.rmtree(_admin(ws_a.repo_dir))
+    shutil.rmtree(ws_a.repo_dir)
+
+    mgr.remove_workspace(repo="octo/widget", number=1)
+
+    assert not ws_a.root.exists()
+    assert (injected / "README.md").is_file(), "the live injected worktree was touched"
+
+
+def test_remove_workspace_drops_registrations_of_worktrees_inside_the_workspace(
+    tmp_path: Path, upstream_repo: Path
+) -> None:
+    # A worktree the agent added inside its own workspace goes with the
+    # workspace root; its registration, still holding the issue branch, must go
+    # too, or every later add of that branch fails.
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws = _ensure_test_workspace(mgr, 1, upstream_repo)
+    pool = mgr.pool_path("octo/widget")
+    _git(["-C", str(ws.repo_dir), "switch", "-q", "--detach"], cwd=pool)
+    _git(["-C", str(ws.repo_dir), "worktree", "add", "-q", str(ws.root / ".omp-tmp" / "sub"), ws.branch], cwd=pool)
+
+    mgr.remove_workspace(repo="octo/widget", number=1)
+
+    assert _ensure_test_workspace(mgr, 1, upstream_repo).repo_dir.is_dir()
+
+
+@pytest.mark.parametrize("root_kind", ["dotdot", "symlink"])
+def test_remove_workspace_drops_its_registration_under_a_root_reached_through_a_link(
+    tmp_path: Path, upstream_repo: Path, root_kind: str
+) -> None:
+    # git registers the resolved path; the cleanup must find it whatever links
+    # the configured root goes through, `<link>/..` included.
+    (tmp_path / "deep" / "sub").mkdir(parents=True)
+    (tmp_path / "link").symlink_to(tmp_path / "deep" / "sub")
+    (tmp_path / "real").mkdir()
+    (tmp_path / "symroot").symlink_to(tmp_path / "real")
+    root = {"dotdot": tmp_path / "link" / ".." / "ws", "symlink": tmp_path / "symroot" / "ws"}[root_kind]
+    mgr = SandboxManager(root)
+    ws = _ensure_test_workspace(mgr, 1, upstream_repo)
+    pool = mgr.pool_path("octo/widget")
+    resolved = Path(os.path.realpath(ws.repo_dir))
+    assert _registrations_of(pool, resolved), "precondition: git registered the resolved path"
+    shutil.rmtree(ws.repo_dir)
+
+    mgr.remove_workspace(repo="octo/widget", number=1)
+
+    assert _registrations_of(pool, resolved) == []
+    assert _ensure_test_workspace(mgr, 1, upstream_repo).repo_dir.is_dir()
+
+
+def test_remove_workspace_drops_its_registration_whatever_decoys_link_to_its_root(
+    tmp_path: Path, upstream_repo: Path
+) -> None:
+    # Dead registrations whose parent is a link to A's root resolve to A's
+    # checkout too. A's own registration must go with them, and the next add
+    # at A's path must succeed.
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws = _ensure_test_workspace(mgr, 1, upstream_repo)
+    pool = mgr.pool_path("octo/widget")
+    for k in range(8):
+        decoy = tmp_path / f"decoy{k}"
+        decoy.mkdir()
+        _git(["-C", str(ws.repo_dir), "worktree", "add", "-q", "--detach", str(decoy / "repo"), "HEAD"], cwd=pool)
+        shutil.rmtree(decoy)
+        decoy.symlink_to(ws.root)
+    own = _admin(ws.repo_dir)
+    shutil.rmtree(ws.repo_dir)
+
+    mgr.remove_workspace(repo="octo/widget", number=1)
+
+    assert not own.exists()
+    assert _ensure_test_workspace(mgr, 1, upstream_repo).repo_dir.is_dir()
+
+
+def test_remove_workspace_drops_every_registration_of_its_checkout(tmp_path: Path, upstream_repo: Path) -> None:
+    # A copied admin entry gives one path two registrations; both must go, or
+    # the next add at that path fails.
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws = _ensure_test_workspace(mgr, 1, upstream_repo)
+    own = _admin(ws.repo_dir)
+    copy = own.parent / "copy-of-own"
+    shutil.copytree(own, copy)
+    shutil.rmtree(ws.repo_dir)
+
+    mgr.remove_workspace(repo="octo/widget", number=1)
+
+    assert not own.exists() and not copy.exists()
+    assert _ensure_test_workspace(mgr, 1, upstream_repo).repo_dir.is_dir()
+
+
+def test_remove_workspace_deletes_nothing_a_link_at_worktrees_names(tmp_path: Path, upstream_repo: Path) -> None:
+    # With slot isolation on, the agent can write the pool's git directory and
+    # replace `worktrees` with a link to any directory. Removing its workspace
+    # must delete nothing there.
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws = _ensure_test_workspace(mgr, 1, upstream_repo)
+    worktrees = mgr.pool_path("octo/widget") / ".git" / "worktrees"
+    outside = tmp_path / "outside"
+    (outside / "important-dir").mkdir(parents=True)
+    (outside / "important-dir" / "important.txt").write_text("not a registration\n", encoding="utf-8")
+    worktrees.rename(worktrees.with_name("worktrees-parked"))
+    worktrees.symlink_to(outside)
+    shutil.rmtree(ws.repo_dir)
+
+    mgr.remove_workspace(repo="octo/widget", number=1)
+
+    assert (outside / "important-dir" / "important.txt").read_text(encoding="utf-8") == "not a registration\n"
+    assert not ws.root.exists()
+
+
+def test_remove_workspace_deletes_nothing_a_link_swapped_in_for_worktrees_names(
+    tmp_path: Path, upstream_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Same agent, later: when the cleanup starts to delete its dead
+    # registration, `worktrees` becomes a link to a directory outside the pool
+    # holding a directory of that entry's name. That directory must stay.
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws = _ensure_test_workspace(mgr, 1, upstream_repo)
+    own = _admin(ws.repo_dir)
+    worktrees = own.parent
+    outside = tmp_path / "outside"
+    (outside / own.name).mkdir(parents=True)
+    (outside / own.name / "important.txt").write_text("not a registration\n", encoding="utf-8")
+    real_rmtree = shutil.rmtree
+    swapped: list[bool] = []
+
+    def rmtree(path: Any, *args: Any, **kwargs: Any) -> None:
+        if not swapped and os.path.basename(os.fspath(path)) == own.name:
+            swapped.append(True)
+            worktrees.rename(worktrees.with_name("worktrees-parked"))
+            worktrees.symlink_to(outside)
+        real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr("robomp.safe_fs.shutil.rmtree", rmtree)
+
+    mgr.remove_workspace(repo="octo/widget", number=1)
+
+    assert swapped, "the cleanup deleted no registration"
+    assert (outside / own.name / "important.txt").read_text(encoding="utf-8") == "not a registration\n"
+
+
+def test_ensure_workspace_moves_aside_a_checkout_the_fetch_repair_dropped_and_adds_a_new_one(
+    tmp_path: Path, upstream_repo: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The fetch repair drops the registration of a worktree on a bad ref and
+    # keeps its checkout, where git cannot run any more. The next resume must
+    # not stall the issue: it moves that checkout, with its files, to
+    # `repo.stranded`, logs both paths, and adds a new checkout on the
+    # workspace's branch.
+    from robomp.git_ops import _delete_bad_refs
+
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws = _ensure_test_workspace(mgr, 1, upstream_repo)
+    pool = mgr.pool_path("octo/widget")
+    _set_worktree_lock(pool, ws.repo_dir, locked=False)
+    (ws.repo_dir / "work.txt").write_text("work in progress\n", encoding="utf-8")
+    assert _delete_bad_refs(pool, f"fatal: bad object refs/heads/{ws.branch}\n") is True
+
+    with caplog.at_level(logging.WARNING, logger="robomp.sandbox"):
+        again = _ensure_test_workspace(mgr, 1, upstream_repo)
+
+    kept = ws.root / "repo.stranded"
+    assert (kept / "work.txt").read_text(encoding="utf-8") == "work in progress\n"
+    assert (again.repo_dir, again.branch) == (ws.repo_dir, ws.branch)
+    head = subprocess.run(
+        ["git", "-C", str(again.repo_dir), "symbolic-ref", "--short", "HEAD"],
         capture_output=True,
         text=True,
         check=True,
     )
-    assert repo_dir.exists()
+    assert head.stdout.strip() == ws.branch
+    assert not (again.repo_dir / "work.txt").exists()
+    moved = [r for r in caplog.records if r.getMessage() == "moved aside a checkout with no registration of its own"]
+    assert len(moved) == 1
+    assert moved[0].checkout == str(ws.repo_dir) and os.path.samefile(moved[0].kept_at, kept)
+
+
+@pytest.mark.parametrize("dropped", ["issue-workspace", "release-workspace"])
+def test_ensure_workspace_moves_aside_a_checkout_whose_registration_id_another_checkout_took(
+    tmp_path: Path, upstream_repo: Path, dropped: str
+) -> None:
+    # Every checkout is named `repo`, and `git worktree add` takes the first
+    # free registration id. Once the fetch repair drops B's registration, the
+    # next workspace C takes B's id, and B's `.git` then names C's
+    # registration. B's next run must move B's checkout aside and add a new
+    # one, and leave C as it was.
+    from robomp.git_ops import _delete_bad_refs
+
+    mgr = SandboxManager(tmp_path / "workspaces")
+    pool = mgr.pool_path("octo/widget")
+    release = {
+        "repo": "octo/widget",
+        "clone_url": str(upstream_repo),
+        "default_branch": "main",
+        "tag": "v1",
+        "author_name": "robomp-bot",
+        "author_email": "robomp-bot@example.invalid",
+    }
+    if dropped == "issue-workspace":
+        b = _ensure_test_workspace(mgr, 1, upstream_repo)
+    else:
+        b = mgr.ensure_release_workspace(**release)  # type: ignore[arg-type]
+    _set_worktree_lock(pool, b.repo_dir, locked=False)
+    b_id = _admin(b.repo_dir).name
+    (b.repo_dir / "work.txt").write_text("B's work\n", encoding="utf-8")
+    assert _delete_bad_refs(pool, f"fatal: bad object refs/heads/{b.branch}\n") is True
+    c = _ensure_test_workspace(mgr, 2, upstream_repo)
+    assert _admin(c.repo_dir).name == b_id, "precondition: C took B's freed registration id"
+    (c.repo_dir / "work.txt").write_text("C's work\n", encoding="utf-8")
+
+    if dropped == "issue-workspace":
+        again = _ensure_test_workspace(mgr, 1, upstream_repo)
+    else:
+        again = mgr.ensure_release_workspace(**release)  # type: ignore[arg-type]
+
+    assert (_admin(c.repo_dir) / "HEAD").read_text(encoding="utf-8") == f"ref: refs/heads/{c.branch}\n"
+    assert (c.repo_dir / "work.txt").read_text(encoding="utf-8") == "C's work\n"
+    assert (b.root / "repo.stranded" / "work.txt").read_text(encoding="utf-8") == "B's work\n"
+    assert _admin(again.repo_dir) != _admin(c.repo_dir)
+    assert (_admin(again.repo_dir) / "HEAD").read_text(encoding="utf-8") == f"ref: refs/heads/{again.branch}\n"
+
+
+def test_ensure_workspace_moves_a_link_at_repo_aside_and_leaves_what_it_names(
+    tmp_path: Path, upstream_repo: Path
+) -> None:
+    # The workspace is the agent's to change: it can replace `repo` with a
+    # link to another workspace's checkout. The resume must move the link
+    # itself aside, leave the checkout it names as it was, and add a new
+    # checkout of its own.
+    mgr = SandboxManager(tmp_path / "workspaces")
+    a = _ensure_test_workspace(mgr, 1, upstream_repo)
+    b = _ensure_test_workspace(mgr, 2, upstream_repo)
+    (b.repo_dir / "work.txt").write_text("B's work\n", encoding="utf-8")
+    b_admin = _admin(b.repo_dir)
+    b_head = (b_admin / "HEAD").read_bytes()
+    shutil.rmtree(a.repo_dir)
+    a.repo_dir.symlink_to(b.repo_dir)
+
+    again = _ensure_test_workspace(mgr, 1, upstream_repo)
+
+    kept = a.root / "repo.stranded"
+    assert kept.is_symlink() and os.readlink(kept) == str(b.repo_dir)
+    assert (b.repo_dir / "work.txt").read_text(encoding="utf-8") == "B's work\n"
+    assert (b_admin / "HEAD").read_bytes() == b_head
+    assert (b.repo_dir / ".git").is_file() and not (b.repo_dir / ".git.stranded").exists(), "B's .git was renamed"
+    assert not again.repo_dir.is_symlink() and again.repo_dir.is_dir()
+    assert _admin(again.repo_dir) != b_admin
+    assert (_admin(again.repo_dir) / "HEAD").read_text(encoding="utf-8") == f"ref: refs/heads/{again.branch}\n"
+
+
+def test_ensure_workspace_leaves_no_git_pointer_in_a_stranded_checkout(tmp_path: Path, upstream_repo: Path) -> None:
+    # B's moved checkout keeps the `.git` file that names `worktrees/<id>`,
+    # an id C has since taken: git run there would work on C's branch and
+    # index. The move renames that `.git` to `.git.stranded`, so git finds no
+    # repository there, and the old pointer is kept.
+    from robomp.git_ops import _delete_bad_refs
+
+    mgr = SandboxManager(tmp_path / "workspaces")
+    pool = mgr.pool_path("octo/widget")
+    b = _ensure_test_workspace(mgr, 1, upstream_repo)
+    _set_worktree_lock(pool, b.repo_dir, locked=False)
+    pointer = (b.repo_dir / ".git").read_bytes()
+    assert _delete_bad_refs(pool, f"fatal: bad object refs/heads/{b.branch}\n") is True
+    c = _ensure_test_workspace(mgr, 2, upstream_repo)
+    assert f"gitdir: {_admin(c.repo_dir)}".encode() in pointer, "precondition: C took B's freed registration id"
+    (c.repo_dir / "work.txt").write_text("C's work\n", encoding="utf-8")
+
+    _ensure_test_workspace(mgr, 1, upstream_repo)
+
+    kept = b.root / "repo.stranded"
+    run = subprocess.run(
+        ["git", "-C", str(kept), "status", "--porcelain", "--branch"],
+        capture_output=True,
+        text=True,
+        env=os.environ | {"GIT_CEILING_DIRECTORIES": os.path.realpath(b.root)},
+    )
+    assert c.branch not in run.stdout, f"git in the stranded checkout works on C's branch: {run.stdout}"
+    assert run.returncode != 0 and "not a git repository" in run.stderr, run.stdout + run.stderr
+    assert (kept / ".git.stranded").read_bytes() == pointer
+    assert not os.path.lexists(kept / ".git")
+
+
+def test_reclaim_caches_leaves_a_stranded_checkout_and_takes_an_older_one(tmp_path: Path, upstream_repo: Path) -> None:
+    # A checkout moved aside keeps its files until the workspace is removed:
+    # the cache reclaim must not delete them, its `node_modules` included.
+    # One is kept: when a second checkout is moved aside, the older one goes
+    # to the reclaim's trash.
+    from robomp.git_ops import _delete_bad_refs
+
+    mgr = SandboxManager(tmp_path / "workspaces")
+    pool = mgr.pool_path("octo/widget")
+    for work in ("first", "second"):
+        ws = _ensure_test_workspace(mgr, 1, upstream_repo)
+        _set_worktree_lock(pool, ws.repo_dir, locked=False)
+        (ws.repo_dir / "work.txt").write_text(f"{work} work\n", encoding="utf-8")
+        (ws.repo_dir / "node_modules" / "dep").mkdir(parents=True)
+        assert _delete_bad_refs(pool, f"fatal: bad object refs/heads/{ws.branch}\n") is True
+    ws = _ensure_test_workspace(mgr, 1, upstream_repo)
+    kept = ws.root / "repo.stranded"
+
+    mgr.reclaim_workspace_caches(repo="octo/widget", number=1)
+
+    assert (kept / "work.txt").read_text(encoding="utf-8") == "second work\n"
+    assert (kept / "node_modules" / "dep").is_dir()
+    assert [path.read_text(encoding="utf-8") for path in ws.root.rglob("work.txt")] == ["second work\n"]
+    assert [path.name for path in ws.root.iterdir() if path.name.startswith(".trash-")] == []
+
+
+def test_ensure_workspace_names_the_cause_when_it_cannot_move_the_checkout_aside(
+    tmp_path: Path, upstream_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The error is left for what the move cannot fix: here the rename fails.
+    # The resume must say why and how to recover, and leave the checkout and
+    # its files where they are.
+    from robomp.git_ops import _delete_bad_refs
+
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws = _ensure_test_workspace(mgr, 1, upstream_repo)
+    pool = mgr.pool_path("octo/widget")
+    _set_worktree_lock(pool, ws.repo_dir, locked=False)
+    (ws.repo_dir / "work.txt").write_text("work in progress\n", encoding="utf-8")
+    assert _delete_bad_refs(pool, f"fatal: bad object refs/heads/{ws.branch}\n") is True
+    real_rename = os.rename
+
+    def rename(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        if (src, dst) == ("repo", "repo.stranded"):
+            raise PermissionError(13, "Permission denied", src)
+        real_rename(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "rename", rename)
+
+    with pytest.raises(RuntimeError, match=r"a registration that is gone, and it cannot be moved aside .*Remove the"):
+        _ensure_test_workspace(mgr, 1, upstream_repo)
+    assert (ws.repo_dir / "work.txt").read_text(encoding="utf-8") == "work in progress\n"
+    assert not (ws.root / "repo.stranded").exists()
+
+
+def test_worktree_cleanup_runs_no_git_once_the_checkout_is_gone(
+    tmp_path: Path, upstream_repo: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Git's own `worktree remove --force --force <path>` checks for the path
+    # twice, and a link made between the checks is followed into another
+    # worktree. Once a checkout is gone the cleanup must run no git at all:
+    # neither `remove_workspace` nor a failed add's cleanup.
+    import robomp.sandbox as s
+
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws = _ensure_test_workspace(mgr, 1, upstream_repo)
+    pool = mgr.pool_path("octo/widget")
+    shutil.rmtree(ws.repo_dir)
+    argv: list[list[str]] = []
+    real_run = subprocess.run
+
+    def spy(cmd: Any, *args: object, **kwargs: object) -> subprocess.CompletedProcess[Any]:
+        argv.append([os.fsdecode(part) for part in cmd])
+        return real_run(cmd, *args, **kwargs)  # type: ignore[call-overload]
+
+    monkeypatch.setattr(subprocess, "run", spy)
+
+    mgr.remove_workspace(repo="octo/widget", number=1)
+    assert argv == []
+
+    repo_dir = tmp_path / "ws" / "repo"
+    real_run(["git", "-C", str(pool), "worktree", "add", "--lock", "--detach", str(repo_dir), "HEAD"], check=True)
+    with pytest.raises(GitCommandError):
+        s._worktree_add(["git", "worktree", "add", "--detach", str(repo_dir), "HEAD"], pool=pool, repo_dir=repo_dir)
+    assert argv == [["git", "worktree", "add", "--detach", str(repo_dir), "HEAD"]]
+    assert _worktree_entry(pool, repo_dir) is None
 
 
 def test_worktree_add_cleans_partial_state_on_failure(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2219,60 +3662,113 @@ def test_worktree_add_cleans_partial_state_on_failure(tmp_path: Path, monkeypatc
     import robomp.sandbox as s
 
     pool = tmp_path / "pool"
-    pool.mkdir()
+    (pool / ".git").mkdir(parents=True)
     repo_dir = tmp_path / "ws" / "repo"
     repo_dir.mkdir(parents=True)
     (repo_dir / "leftover").write_text("partial", encoding="utf-8")
+    own = _fake_registration(pool, "repo", repo_dir)
 
     def boom_run(cmd: list[str], **k: object) -> subprocess.CompletedProcess[str]:
         raise s.GitCommandError(cmd, 124, "", "timed out")
 
-    pruned: list[list[str]] = []
-
-    def fake_safe_run(cmd: list[str], **k: object) -> subprocess.CompletedProcess[str]:
-        pruned.append(list(cmd))
-        return subprocess.CompletedProcess(cmd, 0, "", "")
-
     monkeypatch.setattr("robomp.sandbox._run", boom_run)
-    monkeypatch.setattr("robomp.sandbox._safe_run", fake_safe_run)
 
     with pytest.raises(GitCommandError) as exc:
         s._worktree_add(["git", "worktree", "add", str(repo_dir), "main"], pool=pool, repo_dir=repo_dir)
 
     assert exc.value.returncode == 124  # the original add failure is surfaced
     assert not repo_dir.exists()  # partial checkout removed
-    assert ["git", "worktree", "prune"] in pruned  # pool pruned
+    assert not own.exists()  # its registration dropped
 
 
-def test_worktree_add_raises_prune_failure_chained_from_add_error(
+def _failing_rmtree_under(root: Path) -> Callable[..., None]:
+    """`shutil.rmtree` that fails for every path under ``root`` and works elsewhere.
+
+    A name in a descriptor (``dir_fd``) is under ``root`` when the descriptor
+    is for ``root`` itself.
+    """
+    real_rmtree = shutil.rmtree
+
+    def rmtree(path: str | os.PathLike[str], *args: Any, dir_fd: int | None = None, **kwargs: Any) -> None:
+        if dir_fd is None:
+            under = Path(path).is_relative_to(root)
+        else:
+            under = os.path.samestat(os.fstat(dir_fd), root.stat())
+        if under:
+            raise PermissionError(13, "Permission denied", str(path))
+        real_rmtree(path, *args, dir_fd=dir_fd, **kwargs)
+
+    return rmtree
+
+
+def test_worktree_add_raises_drop_failure_chained_from_add_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # If the cleanup prune ALSO fails, that failure must be raised (a dangling
-    # registration left behind is what poisons the retry) — chained from the
-    # original add error so the root cause is not lost.
+    # If dropping the registration ALSO fails, that failure must be raised (a
+    # dangling registration left behind is what poisons the retry) — chained
+    # from the original add error so the root cause is not lost.
     import robomp.sandbox as s
 
     pool = tmp_path / "pool"
-    pool.mkdir()
+    (pool / ".git").mkdir(parents=True)
     repo_dir = tmp_path / "ws" / "repo"
     repo_dir.mkdir(parents=True)
+    own = _fake_registration(pool, "repo", repo_dir)
 
     add_err = s.GitCommandError(["git", "worktree", "add"], 1, "", "add failed")
 
     def boom_run(cmd: list[str], **k: object) -> subprocess.CompletedProcess[str]:
         raise add_err
 
-    def fake_safe_run(cmd: list[str], **k: object) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(cmd, 124, "", "prune timed out")
-
     monkeypatch.setattr("robomp.sandbox._run", boom_run)
-    monkeypatch.setattr("robomp.sandbox._safe_run", fake_safe_run)
+    monkeypatch.setattr("robomp.safe_fs.shutil.rmtree", _failing_rmtree_under(pool / ".git" / "worktrees"))
 
-    with pytest.raises(GitCommandError) as exc:
+    with pytest.raises(s.RegistrationDropError) as exc:
         s._worktree_add(["git", "worktree", "add", str(repo_dir), "main"], pool=pool, repo_dir=repo_dir)
 
-    assert exc.value.returncode == 124  # the PRUNE failure (124), not the add (1)
+    assert str(exc.value).startswith(f"could not drop the registration of {repo_dir}: ")  # the DROP failure
+    assert str(own) in str(exc.value)
     assert exc.value.__cause__ is add_err  # chained from the add error
+
+
+@pytest.mark.parametrize("entry", ["no-gitdir", "relative-gitdir-of-a-live-worktree", "not-dot-git"])
+def test_worktree_add_failure_keeps_registrations_it_cannot_resolve(
+    tmp_path: Path, upstream_repo: Path, monkeypatch: pytest.MonkeyPatch, entry: str
+) -> None:
+    # A failed add's cleanup drops only the registration of its own path, and
+    # keeps every other: one whose `gitdir` is missing or not a `.git` path,
+    # which robomp cannot resolve without guessing, and one whose `gitdir` is
+    # relative (git 2.48's `worktree.useRelativePaths`), which resolves from
+    # its own directory to a live worktree. A pool-wide `git worktree prune`
+    # deletes them, a live worktree's included.
+    import robomp.sandbox as s
+
+    pool = tmp_path / "pool"
+    _git(["clone", str(upstream_repo), str(pool)], cwd=tmp_path)
+    repo_dir = tmp_path / "ws" / "repo"
+    repo_dir.mkdir(parents=True)
+    own = _fake_registration(pool, "repo", repo_dir)
+    if entry == "relative-gitdir-of-a-live-worktree":
+        live = tmp_path / "live" / "repo"
+        _git(["-C", str(pool), "worktree", "add", "-q", "--detach", str(live), "HEAD"], cwd=pool)
+        kept = _admin(live)
+        (kept / "gitdir").write_text(f"{os.path.relpath(live / '.git', kept)}\n", encoding="utf-8")
+    else:
+        kept = pool / ".git" / "worktrees" / entry
+        kept.mkdir()
+        if entry == "not-dot-git":
+            (kept / "gitdir").write_text(f"{repo_dir}/elsewhere\n", encoding="utf-8")
+
+    def boom_run(cmd: list[str], **k: object) -> subprocess.CompletedProcess[str]:
+        raise s.GitCommandError(cmd, 1, "", "add failed")
+
+    monkeypatch.setattr("robomp.sandbox._run", boom_run)
+
+    with pytest.raises(GitCommandError):
+        s._worktree_add(["git", "worktree", "add", str(repo_dir), "main"], pool=pool, repo_dir=repo_dir)
+
+    assert not own.exists()
+    assert kept.is_dir(), f"the {entry} entry was deleted"
 
 
 def test_ensure_clone_fails_before_fetch_when_origin_probe_times_out(
@@ -2307,54 +3803,66 @@ def test_ensure_clone_fails_before_fetch_when_origin_probe_times_out(
     )
 
 
-def test_remove_workspace_raises_when_prune_times_out(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # After a failed `git worktree remove`, `git worktree prune` is the step that
-    # clears the dangling registration. If prune ITSELF fails (incl. a 124
-    # timeout), remove_workspace must raise so the cleanup event retries — not
-    # record success while stale metadata still blocks the next add.
+def test_remove_workspace_raises_when_dropping_the_registration_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Dropping the registration is the step that clears it. If that ITSELF
+    # fails, remove_workspace must raise so the cleanup event retries — not
+    # record success while stale metadata still blocks the next add. The
+    # workspace root is removed first all the same.
+    from robomp.safe_fs import RegistrationDropError
+
     mgr = SandboxManager(tmp_path)
-    ws_root = mgr.workspace_root("o/r", 31)
-    repo_dir = ws_root / "repo"
-    repo_dir.mkdir(parents=True, exist_ok=True)
-    pool = mgr.pool_path("o/r")
-    pool.mkdir(parents=True, exist_ok=True)
-    (pool / ".git").mkdir(exist_ok=True)  # mark as a real git pool for the cleanup gate
+    ws_root, repo_dir, pool = _fake_pool_workspace(mgr, 31)
+    repo_dir.mkdir()
+    own = _fake_registration(pool, "repo", repo_dir)
+    monkeypatch.setattr("robomp.sandbox._safe_run", _no_git)
+    monkeypatch.setattr("robomp.safe_fs.shutil.rmtree", _failing_rmtree_under(pool / ".git" / "worktrees"))
 
-    calls: list[list[str]] = []
-
-    def fake_safe_run(cmd: list[str], **k: object) -> subprocess.CompletedProcess[str]:
-        calls.append(list(cmd))
-        if cmd[:3] == ["git", "worktree", "remove"]:
-            # Distinct code (1, NOT 124) so the assertion below proves the raised
-            # error came from PRUNE, not from the remove failure.
-            return subprocess.CompletedProcess(cmd, 1, "", "remove failed")
-        if cmd[:3] == ["git", "worktree", "prune"]:
-            return subprocess.CompletedProcess(cmd, 124, "", "prune timed out")
-        return subprocess.CompletedProcess(cmd, 0, "", "")
-
-    monkeypatch.setattr("robomp.sandbox._safe_run", fake_safe_run)
-
-    with pytest.raises(GitCommandError) as exc:
+    with pytest.raises(RegistrationDropError) as exc:
         mgr.remove_workspace(repo="o/r", number=31)
-    # Prune actually ran, and the surfaced error is prune's (124) — not remove's (1).
-    assert ["git", "worktree", "prune"] in calls, "prune did not run after a failed remove"
-    assert exc.value.returncode == 124
+    assert str(own) in str(exc.value)
+    assert own.exists()
+    assert not ws_root.exists()
 
 
-def test_remove_workspace_prunes_when_checkout_already_gone_on_entry(
+def test_remove_workspace_keeps_registrations_it_cannot_resolve(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # An entry whose `gitdir` is missing, relative (git 2.48's
+    # `worktree.useRelativePaths`) or not a `.git` path cannot be resolved
+    # without guessing; it is kept, and the workspace's own entry still goes.
+    mgr = SandboxManager(tmp_path)
+    ws_root, repo_dir, pool = _fake_pool_workspace(mgr, 32)
+    own = _fake_registration(pool, "repo", repo_dir)
+    worktrees = pool / ".git" / "worktrees"
+    no_gitdir = worktrees / "no-gitdir"
+    no_gitdir.mkdir()
+    relative = worktrees / "relative"
+    relative.mkdir()
+    (relative / "gitdir").write_text(f"../../{ws_root.name}/repo/.git\n", encoding="utf-8")
+    not_dot_git = worktrees / "not-dot-git"
+    not_dot_git.mkdir()
+    (not_dot_git / "gitdir").write_text(f"{repo_dir}/elsewhere\n", encoding="utf-8")
+    monkeypatch.setattr("robomp.sandbox._safe_run", lambda cmd, **k: pytest.fail(f"ran git: {cmd}"))
+
+    mgr.remove_workspace(repo="o/r", number=32)
+
+    assert not own.exists()
+    assert no_gitdir.exists() and relative.exists() and not_dot_git.exists()
+    assert not ws_root.exists()
+
+
+def test_remove_workspace_drops_registration_when_checkout_already_gone_on_entry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # A prior remove/worktree-add killed mid-flight can leave the checkout gone
     # but the pool's worktree registration dangling. On the NEXT remove_workspace
     # the checkout is already missing on entry, yet the stale registration must
-    # still be pruned — the old `if repo_dir.exists()` guard skipped it entirely.
+    # still be dropped — the old `if repo_dir.exists()` guard skipped it entirely.
     mgr = SandboxManager(tmp_path)
-    ws_root = mgr.workspace_root("o/r", 33)
-    repo_dir = ws_root / "repo"
-    ws_root.mkdir(parents=True, exist_ok=True)  # ws_root present, but NO repo_dir
-    pool = mgr.pool_path("o/r")
-    pool.mkdir(parents=True, exist_ok=True)
-    (pool / ".git").mkdir(exist_ok=True)  # mark as a real git pool for the cleanup gate
+    ws_root, repo_dir, pool = _fake_pool_workspace(mgr, 33)  # ws_root present, but NO repo_dir
+    own = _fake_registration(pool, "repo", repo_dir)
     assert not repo_dir.exists()  # precondition: checkout already gone
 
     calls: list[list[str]] = []
@@ -2367,12 +3875,9 @@ def test_remove_workspace_prunes_when_checkout_already_gone_on_entry(
 
     mgr.remove_workspace(repo="o/r", number=33)
 
-    # No `git worktree remove` (nothing to remove), but prune MUST run to clear
-    # any dangling registration for the missing path.
-    assert ["git", "worktree", "prune"] in calls, (
-        "prune was skipped for a checkout already gone on entry — dangling registration would persist"
-    )
-    assert not any(c[:3] == ["git", "worktree", "remove"] for c in calls)
+    # Nothing to remove with git, but the dangling registration must go.
+    assert not own.exists(), "the registration of a checkout already gone on entry was left"
+    assert calls == []
     assert not ws_root.exists()  # ws_root still cleaned up
 
 
@@ -2381,8 +3886,8 @@ def test_remove_workspace_no_git_ops_when_pool_is_not_a_real_clone(
 ) -> None:
     # `ensure_clone` mkdir's the pool dir BEFORE cloning, so a failed first clone
     # can leave a non-git dir at pool_path. A later remove_workspace (e.g. on
-    # reopen) must NOT run `git worktree prune` there — it would error on a
-    # non-git dir and raise. It must be a clean no-op that still clears ws_root.
+    # reopen) must NOT run git there — it would error on a non-git dir and
+    # raise. It must be a clean no-op that still clears ws_root.
     mgr = SandboxManager(tmp_path)
     ws_root = mgr.workspace_root("o/r", 41)
     ws_root.mkdir(parents=True, exist_ok=True)
@@ -2404,13 +3909,13 @@ def test_remove_workspace_no_git_ops_when_pool_is_not_a_real_clone(
     assert not ws_root.exists()  # ws_root still cleaned up
 
 
-def test_remove_workspace_skips_prune_on_repeat_close_after_full_cleanup(
+def test_remove_workspace_runs_no_git_on_repeat_close_after_full_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # A fully-cleaned workspace has no ws_root. A duplicate/repeat close (GitHub
-    # can redeliver a close webhook) must NOT run a speculative `git worktree
-    # prune` on the shared pool every time — there is no dangling registration
-    # once the first cleanup succeeded. Guarded by `ws_root.exists()`.
+    # can redeliver a close webhook) must NOT run git on the shared pool every
+    # time — there is no dangling registration once the first cleanup
+    # succeeded. remove_workspace runs no git at all.
     mgr = SandboxManager(tmp_path)
     ws_root = mgr.workspace_root("o/r", 43)
     repo_dir = ws_root / "repo"
@@ -2429,7 +3934,7 @@ def test_remove_workspace_skips_prune_on_repeat_close_after_full_cleanup(
 
     mgr.remove_workspace(repo="o/r", number=43)
 
-    assert calls == [], "repeat close ran a spurious git worktree prune on an already-clean workspace"
+    assert calls == [], "repeat close ran git on an already-clean workspace"
 
 
 def _seed_reclaimable_workspace(mgr: SandboxManager, repo: str, number: int) -> Path:
@@ -2505,3 +4010,123 @@ def test_reclaim_all_caches_sweeps_workspaces_not_pool(tmp_path: Path) -> None:
         assert not list(ws_root.glob(".trash-*"))
     assert pool_marker.exists(), "sweep must never touch the shared clone pool"
     assert mgr.reclaim_all_caches() == 0
+
+
+@pytest.mark.parametrize("sweep", ["one-workspace", "startup-sweep"])
+@pytest.mark.parametrize("link", ["repo", ".omp-xdg"])
+def test_reclaim_caches_leaves_what_a_link_in_the_workspace_names(tmp_path: Path, link: str, sweep: str) -> None:
+    # The workspace is the agent's to change: it can replace `repo` or
+    # `.omp-xdg` with a link to any directory, another workspace's included.
+    # The root-run reclaim renames the caches it finds into its trash and
+    # deletes them, so it must not reach through that link; the workspace's
+    # own caches still go.
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws_root = _seed_reclaimable_workspace(mgr, "octo/widget", 7)
+    elsewhere = _seed_reclaimable_workspace(SandboxManager(tmp_path / "elsewhere"), "octo/widget", 7) / link
+    before = sorted(elsewhere.rglob("*"))
+    shutil.rmtree(ws_root / link)
+    (ws_root / link).symlink_to(elsewhere)
+
+    if sweep == "one-workspace":
+        mgr.reclaim_workspace_caches(repo="octo/widget", number=7)
+    else:
+        mgr.reclaim_all_caches()
+
+    assert sorted(elsewhere.rglob("*")) == before
+    assert (ws_root / link).is_symlink()
+    assert not (ws_root / ".omp-tmp").exists()
+
+
+def test_reclaim_caches_renames_nothing_into_what_a_link_swapped_in_for_the_trash_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The workspace is the agent's to change: once the reclaim has made its
+    # `.trash-*` staging dir, the agent can swap it for a link to any
+    # directory. The root-run reclaim must not rename a cache into it.
+    mgr = SandboxManager(tmp_path / "workspaces")
+    ws_root = _seed_reclaimable_workspace(mgr, "octo/widget", 7)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    real_rename = os.rename
+    swapped: list[bool] = []
+
+    def rename(src: Any, dst: Any, *args: Any, **kwargs: Any) -> None:
+        if not swapped:
+            swapped.append(True)
+            (trash,) = [path for path in ws_root.iterdir() if path.name.startswith(".trash-")]
+            trash.rename(ws_root / "parked")
+            trash.symlink_to(outside)
+        real_rename(src, dst, *args, **kwargs)
+
+    monkeypatch.setattr(os, "rename", rename)
+
+    mgr.reclaim_workspace_caches(repo="octo/widget", number=7)
+
+    assert swapped, "the reclaim renamed nothing"
+    assert list(outside.iterdir()) == []
+
+
+@pytest.mark.parametrize("op", ["fetch-repair", "trash-staging"])
+def test_pins_work_under_a_parent_without_read_permission_and_still_refuse_a_link(tmp_path: Path, op: str) -> None:
+    # robomp's root can sit under a directory robomp may search but not read
+    # (mode 0o311). The fetch repair and the trash staging open only robomp's
+    # own directories by path, so they still do their work, and they still
+    # refuse a link below those directories. Run as root, the mode stops
+    # nothing and the row checks only the second half.
+    from robomp.git_ops import fetch_prune
+
+    base = tmp_path / "search-only"
+    base.mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    if op == "fetch-repair":
+        state = _forgeable_pool(base)
+        (_admin(state.a) / "HEAD").write_text(f"ref: {_FORGED_REF}\n", encoding="utf-8")
+        alternates = state.pool / ".git" / "objects" / "info" / "alternates"
+        alternates.parent.mkdir(exist_ok=True)
+        alternates.write_text(f"{base / 'gone-objects'}\n", encoding="utf-8")
+        _plant_bad_ref(state.pool)
+        forged = outside / "evil"
+        forged.mkdir()
+        (forged / "gitdir").write_text(f"{base / 'gone' / 'repo'}/.git\n", encoding="utf-8")
+        (forged / "HEAD").write_text(f"ref: {_FORGED_REF}\n", encoding="utf-8")
+        up = base / "up"
+        base.chmod(0o311)
+        try:
+            fetch_prune(state.pool, token=None)
+            dropped = _registrations_of(state.pool, state.a) == []
+            pruned = not alternates.exists()
+            # Then a link below the pool: `worktrees` names a directory outside
+            # it that holds a dead registration on the bad ref.
+            (up / "third.txt").write_text("3\n", encoding="utf-8")
+            _git(["-C", str(up), "add", "third.txt"], cwd=up)
+            _git(["-C", str(up), "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "3"], cwd=up)
+            worktrees = state.pool / ".git" / "worktrees"
+            worktrees.rename(worktrees.with_name("worktrees-parked"))
+            worktrees.symlink_to(outside)
+            _plant_bad_ref(state.pool)
+            fetch_prune(state.pool, token=None)
+            repaired_again = not (state.pool / ".git" / _FORGED_REF).exists()
+        finally:
+            base.chmod(0o755)
+        assert dropped, "the repair left the holding registration"
+        assert pruned, "the repair left the dead alternate"
+        assert (state.a / ".git").is_file()
+        assert repaired_again, "the second fetch ran no repair"
+        assert sorted(path.name for path in forged.iterdir()) == ["HEAD", "gitdir"]
+    else:
+        mgr = SandboxManager(base / "workspaces")
+        ws_root = _seed_reclaimable_workspace(mgr, "octo/widget", 7)
+        elsewhere = _seed_reclaimable_workspace(SandboxManager(outside), "octo/widget", 7) / "repo"
+        before = sorted(elsewhere.rglob("*"))
+        base.chmod(0o311)
+        try:
+            reclaimed = mgr.reclaim_workspace_caches(repo="octo/widget", number=7)
+            gone = not (ws_root / "repo" / "node_modules").exists()
+            shutil.rmtree(ws_root / "repo")
+            (ws_root / "repo").symlink_to(elsewhere)
+            mgr.reclaim_workspace_caches(repo="octo/widget", number=7)
+        finally:
+            base.chmod(0o755)
+        assert reclaimed and gone, "the reclaim left the workspace's caches"
+        assert sorted(elsewhere.rglob("*")) == before
