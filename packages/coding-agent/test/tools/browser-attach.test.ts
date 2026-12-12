@@ -17,6 +17,7 @@ import { createBrowserPrelude, resolveBrowserKind } from "@oh-my-pi/pi-coding-ag
 import {
 	attachPageWithTimeout,
 	buildSpawnArgs,
+	defaultChromiumProfile,
 	findFreeCdpPort,
 	findReusableCdp,
 	gracefulKillTreeOnce,
@@ -532,24 +533,24 @@ describe("pickElectronTarget", () => {
 					return new Response("ok");
 				},
 			});
-			// Bun drops `--user-data-dir`, so the stand-in Chromium posts the Preferences of the profile the case expects.
-			const root = JSON.stringify(dir.join("profiles"));
-			const file = profile
-				? JSON.stringify(path.join(profile, "Default", "Preferences"))
-				: `${root} + "/" + require("node:fs").readdirSync(${root})[0] + "/Default/Preferences"`;
-			const childScript = `let body = "{}"; try { body = await Bun.file(${file}).text(); } catch {} await fetch(${JSON.stringify(marker.url.href)}, { method: "POST", body });`;
 			const exe = await copyBun(dir.join(process.platform === "win32" ? "chromium.exe" : "chromium"));
-			const args = ["--eval", childScript, ...(profile ? [`--user-data-dir=${profile}`] : [])];
 			const profiles = vi.spyOn(piUtils, "getBrowserProfilesDir").mockReturnValue(dir.join("profiles"));
 			const controller = new AbortController();
 			const signal = controller.signal;
-			// A launch that fails, or opens without the stand-in posting, shows as that outcome.
-			const opening = acquireBrowser({ kind: "spawned", path: exe, args }, { cwd: process.cwd(), signal }).then(
-				() => "opened",
-				(error: unknown) => error,
-			);
+			let opening: Promise<unknown> = Promise.resolve();
 			try {
+				const owned = path.join(defaultChromiumProfile(exe), "Default", "Preferences");
+				// Bun drops `--user-data-dir`, so the stand-in Chromium posts the Preferences of the profile it is given.
+				const file = JSON.stringify(profile ? path.join(profile, "Default", "Preferences") : owned);
+				const childScript = `let body = "{}"; try { body = await Bun.file(${file}).text(); } catch {} await fetch(${JSON.stringify(marker.url.href)}, { method: "POST", body });`;
+				const args = ["--eval", childScript, ...(profile ? [`--user-data-dir=${profile}`] : [])];
+				// A launch that fails, or opens without the stand-in posting, shows as that outcome.
+				opening = acquireBrowser({ kind: "spawned", path: exe, args }, { cwd: process.cwd(), signal }).then(
+					() => "opened",
+					(error: unknown) => error,
+				);
 				expect(await Promise.race([started.promise, opening])).toEqual(expected);
+				expect(await Bun.file(owned).exists()).toBe(own);
 			} finally {
 				controller.abort();
 				await opening;
