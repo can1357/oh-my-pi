@@ -34,7 +34,9 @@ Configured CLI arguments are retained, except the built-in `lsp-proxy` mode.
 Relative `--config-path` values resolve from the session directory.
 
 All automatic and explicit Biome diagnostic requests share one native scan slot within an OMP process.
+Worker-thread subagents route their requests to the main thread's scheduler and share that slot.
 Pending requests for the same target state share an attempt, but each consumer can cancel independently.
+A changed target state supersedes requests made earlier, even when their target reads finish later.
 Completed results and active dependency/configuration snapshots are not reused for later requests.
 Queued cancellation starts no process.
 When an active scan loses its last consumer, OMP cancels its native descendants and joins cleanup before admitting another scan.

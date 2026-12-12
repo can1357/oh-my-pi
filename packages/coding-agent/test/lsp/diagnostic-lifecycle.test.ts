@@ -5,7 +5,7 @@ import { Settings } from "../../src/config/settings";
 import { clearLinterClientCache } from "../../src/lsp/clients";
 import { BiomeClient } from "../../src/lsp/clients/biome-client";
 import * as biomeProcess from "../../src/lsp/clients/biome-process";
-import { scheduleBiomeScan } from "../../src/lsp/clients/biome-scheduler";
+import { nextBiomeRequest, scheduleBiomeScan } from "../../src/lsp/clients/biome-scheduler";
 import * as lspClient from "../../src/lsp/client";
 import * as lspConfig from "../../src/lsp/config";
 import { DeferredDiagnostics } from "../../src/lsp/deferred-diagnostics";
@@ -346,7 +346,14 @@ describe("incomplete diagnostic outcomes", () => {
 			],
 		]);
 		const release = Promise.withResolvers<Diagnostic[]>();
-		const blocker = scheduleBiomeScan({}, `${target}.blocker`, "blocker", cwd, () => release.promise);
+		const blocker = scheduleBiomeScan(
+			{},
+			nextBiomeRequest(),
+			`${target}.blocker`,
+			"blocker",
+			cwd,
+			() => release.promise,
+		);
 		const joined = Promise.withResolvers<void>();
 		let requests = 0;
 		let attempts = 0;
@@ -355,6 +362,7 @@ describe("incomplete diagnostic outcomes", () => {
 		vi.spyOn(BiomeClient.prototype, "lint").mockImplementation((file, signal) => {
 			const pending = scheduleBiomeScan(
 				{},
+				nextBiomeRequest(),
 				file,
 				"unchanged",
 				cwd,
@@ -596,7 +604,7 @@ describe("shared diagnostic ownership and freshness", () => {
 		await Bun.write(target, "export const value = 1;\n");
 		const release = Promise.withResolvers<Diagnostic[]>();
 		const started = Promise.withResolvers<void>();
-		const blocker = scheduleBiomeScan({}, "blocker.ts", "blocker", "project", () => {
+		const blocker = scheduleBiomeScan({}, nextBiomeRequest(), "blocker.ts", "blocker", "project", () => {
 			started.resolve();
 			return release.promise;
 		});
@@ -612,7 +620,7 @@ describe("shared diagnostic ownership and freshness", () => {
 			[
 				"biome",
 				server((_path, signal) => {
-					const pending = scheduleBiomeScan({}, target, "unchanged", "project", run, signal);
+					const pending = scheduleBiomeScan({}, nextBiomeRequest(), target, "unchanged", "project", run, signal);
 					joined.resolve();
 					return pending;
 				}),
@@ -620,7 +628,15 @@ describe("shared diagnostic ownership and freshness", () => {
 		]);
 		const { session, queued } = sessionFixture();
 		const automatic = new DeferredDiagnostics(session).begin(target);
-		const auto = scheduleBiomeScan({}, target, "unchanged", "project", run, automatic.signal).then(diagnostics => {
+		const auto = scheduleBiomeScan(
+			{},
+			nextBiomeRequest(),
+			target,
+			"unchanged",
+			"project",
+			run,
+			automatic.signal,
+		).then(diagnostics => {
 			automatic.onDeferredDiagnostics({
 				messages: diagnostics.map(item => item.message),
 				summary: "1 error(s)",

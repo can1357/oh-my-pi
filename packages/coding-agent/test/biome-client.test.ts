@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
@@ -32,8 +32,7 @@ beforeEach(() => {
 });
 afterEach(() => tmp.remove());
 
-const client = (command: string) =>
-	new BiomeClient({ command: "biome", fileTypes: [".ts"], rootMarkers: [], resolvedCommand: command }, dir);
+const client = (command: string) => new BiomeClient({ command: "biome", resolvedCommand: command }, dir);
 
 describe("BiomeClient format", () => {
 	test("formats the supplied content instead of stale on-disk content", async () => {
@@ -76,6 +75,83 @@ fs.writeFileSync(target, ${JSON.stringify(formatted)});
 });
 
 describe("BiomeClient lint", () => {
+	test("a request whose target read finishes after a newer request's scan started cannot cancel it", async () => {
+		const started = path.join(dir, "started");
+		const release = path.join(dir, "release");
+		const log = path.join(dir, "attempts");
+		const command = writeFakeExecutable(
+			dir,
+			"biome-request-order",
+			`
+const fs = require("node:fs");
+const target = process.argv.at(-1);
+const content = fs.readFileSync(target, "utf8").trim();
+fs.appendFileSync(${JSON.stringify(log)}, content + "\\n");
+fs.writeFileSync(${JSON.stringify(started)}, "started");
+while (!fs.existsSync(${JSON.stringify(release)})) await Bun.sleep(10);
+console.log(JSON.stringify({diagnostics:[{message:content, severity:"error", category:"lint/test",
+	location:{path:target,start:{line:1,column:1},end:{line:1,column:2}}}]}));
+process.exit(1);
+`,
+		);
+		const target = path.join(dir, "target.ts");
+		await Bun.write(target, "x\n");
+		const biome = client(command);
+		const realFile = Bun.file.bind(Bun);
+		const staleRead = Promise.withResolvers<void>();
+		const finishStaleRead = Promise.withResolvers<void>();
+		let held = false;
+		// Hold the first request's bytes until the newer request starts its native scan.
+		const fileSpy = spyOn(Bun, "file").mockImplementation((source, options) => {
+			const file = realFile(source as string, options);
+			if (held || String(source) !== target) return file;
+			held = true;
+			const bytes = file.arrayBuffer();
+			file.arrayBuffer = async () => {
+				const read = await bytes;
+				staleRead.resolve();
+				await finishStaleRead.promise;
+				return read;
+			};
+			return file;
+		});
+		try {
+			const stale = biome.lint(target).then(
+				() => "completed",
+				error => String(error),
+			);
+			await staleRead.promise;
+			await Bun.write(target, "y\n");
+			const latest = biome.lint(target).then(
+				diagnostics => diagnostics.map(diagnostic => diagnostic.message),
+				error => String(error),
+			);
+			// The real child publishes readiness through the filesystem; fake timers cannot drive it.
+			const deadline = Date.now() + 5_000;
+			while (!(await Bun.file(started).exists())) {
+				if (Date.now() > deadline) throw new Error(`Fixture did not create ${started}`);
+				await Bun.sleep(10);
+			}
+			finishStaleRead.resolve();
+			const staleOutcome = await stale;
+			await Bun.write(release, "release");
+			expect({
+				stale: staleOutcome,
+				latest: await latest,
+				attempts: (await Bun.file(log).text()).trim().split("\n"),
+			}).toEqual({
+				stale: expect.stringMatching(/superseded by a newer target state/),
+				latest: ["y"],
+				attempts: ["y"],
+			});
+		} finally {
+			finishStaleRead.resolve();
+			await Bun.write(release, "release");
+			fileSpy.mockRestore();
+			await biome.dispose();
+		}
+	}, 10_000);
+
 	test("cancels a hung Biome process when diagnostics are aborted", async () => {
 		const command = writeFakeExecutable(dir, "biome-hang", "setInterval(() => {}, 60_000);\n");
 		await Bun.write(path.join(dir, "example.ts"), "export const value = 1;\n");

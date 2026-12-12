@@ -3,9 +3,30 @@ import * as path from "node:path";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import type { Diagnostic, DiagnosticSeverity, LinterClient, ServerConfig } from "../types";
 import { BiomeCleanupError, runBiome } from "./biome-process";
-import { disposeBiomeScans, scheduleBiomeScan } from "./biome-scheduler";
+import { disposeBiomeScans, nextBiomeRequest, scheduleBiomeScan } from "./biome-scheduler";
 
 export const BIOME_ROOT_MARKERS = ["biome.json", "biome.jsonc"] as const;
+
+/** The executable, arguments and project directory of the client a lint runs for. */
+export interface BiomeLintClient {
+	readonly command: string;
+	readonly args: string[];
+	readonly cwd: string;
+}
+
+/** Runs a lint for `client` on the thread whose scheduler bounds the process's native scans. */
+export type BiomeLintRoute = (client: BiomeLintClient, filePath: string, signal: AbortSignal) => Promise<Diagnostic[]>;
+
+let lintRoute: BiomeLintRoute | undefined;
+
+/**
+ * Send every lint of this thread's clients through `route`. Each thread loads
+ * its own scheduler, so a subagent worker routes its lints to the main
+ * thread's, which serves the whole process.
+ */
+export function setBiomeLintRoute(route: BiomeLintRoute): void {
+	lintRoute = route;
+}
 
 /** Run a linter CLI; a spawn failure surfaces as `exitCode: -1` with the error in stderr. */
 export async function runLinterCli(
@@ -73,13 +94,14 @@ export class BiomeClient implements LinterClient {
 	}
 
 	readonly #lifetime = new AbortController();
-	readonly #formatting = new Set<Promise<string>>();
+	/** Formatting runs and routed lints, which `dispose` joins. */
+	readonly #pending = new Set<Promise<unknown>>();
 	readonly #command: string;
 	readonly #args: string[];
 	readonly #identity: string;
 
 	constructor(
-		config: ServerConfig,
+		config: Pick<ServerConfig, "command" | "resolvedCommand" | "args">,
 		private readonly cwd: string,
 	) {
 		this.#command = config.resolvedCommand ?? config.command;
@@ -89,12 +111,13 @@ export class BiomeClient implements LinterClient {
 
 	format(filePath: string, content: string, signal?: AbortSignal): Promise<string> {
 		const combined = signal ? AbortSignal.any([signal, this.#lifetime.signal]) : this.#lifetime.signal;
-		const pending = this.#format(filePath, content, combined);
-		this.#formatting.add(pending);
-		void pending.then(
-			() => this.#formatting.delete(pending),
-			() => this.#formatting.delete(pending),
-		);
+		return this.#join(this.#format(filePath, content, combined));
+	}
+
+	#join<T>(pending: Promise<T>): Promise<T> {
+		this.#pending.add(pending);
+		const forget = () => this.#pending.delete(pending);
+		void pending.then(forget, forget);
 		return pending;
 	}
 
@@ -113,6 +136,12 @@ export class BiomeClient implements LinterClient {
 	async lint(filePath: string, signal?: AbortSignal): Promise<Diagnostic[]> {
 		const combined = signal ? AbortSignal.any([signal, this.#lifetime.signal]) : this.#lifetime.signal;
 		combined.throwIfAborted();
+		if (lintRoute) {
+			// The route carries the lifetime signal, so disposal cancels the request there.
+			return this.#join(lintRoute({ command: this.#command, args: this.#args, cwd: this.cwd }, filePath, combined));
+		}
+		// Numbered before the reads below, which can finish after a later request's.
+		const request = nextBiomeRequest();
 		const resolvedCwd = await fs.realpath(this.cwd).catch(() => path.resolve(this.cwd));
 		const target = await fs.realpath(path.resolve(resolvedCwd, filePath));
 		if (!(await fs.stat(target)).isFile()) throw reportError("target is not a regular file");
@@ -120,6 +149,7 @@ export class BiomeClient implements LinterClient {
 		combined.throwIfAborted();
 		return scheduleBiomeScan(
 			this,
+			request,
 			target,
 			state,
 			this.#identity,
@@ -217,6 +247,6 @@ export class BiomeClient implements LinterClient {
 	async dispose(): Promise<void> {
 		const scans = disposeBiomeScans(this);
 		this.#lifetime.abort(new Error("Biome client disposed"));
-		await Promise.all([scans, Promise.allSettled(this.#formatting)]);
+		await Promise.all([scans, Promise.allSettled(this.#pending)]);
 	}
 }

@@ -1,11 +1,12 @@
-import { expect, test } from "bun:test";
+import { expect, spyOn, test } from "bun:test";
+import * as os from "node:os";
 import { createRoot } from "@oh-my-pi/pi-tui";
 import { paintNode } from "@oh-my-pi/pi-tui/term/paint";
-import { CORPUS_NOW, corpusEnvironment } from "@oh-my-pi/pi-tui/testing/corpus";
+import { CORPUS_NOW, corpusEnvironment, describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import "../../../src/ui/styles/tools/lsp";
 import { type LspArgs, lspPresenter } from "../../../src/ui/tools/lsp";
 import { toolText } from "../../helpers/tool-text";
-import { toolNode, toolScreenSuite } from "./presenter-corpus";
+import { bodyNodes, toolNode, toolScreenSuite } from "./presenter-corpus";
 
 toolScreenSuite("lsp", "lsp", lspPresenter);
 
@@ -62,4 +63,41 @@ test("mixed diagnostics retain the incomplete server reason in the parsed termin
 	});
 	expect(painted).toContain("successful server finding");
 	expect(painted).toContain("biome: native process was killed");
+});
+
+test.each([true, false])("shortens home paths in incomplete diagnostics on both surfaces (findings=%s)", findings => {
+	const home = spyOn(os, "homedir").mockReturnValue("/home/alice");
+	try {
+		const text = [
+			...(findings ? ["a.ts:1:1 [error] [healthy] successful server finding"] : []),
+			"Warning a.ts: diagnostics incomplete: biome: bad /home/alice/p/biome.json",
+		].join("\n");
+		const args = { action: "diagnostics", file: "a.ts" };
+		const result = { content: [{ type: "text" as const, text }] };
+		const native = createRoot(dispose => {
+			try {
+				const view = lspPresenter.result!(
+					result,
+					{ expanded: false, isPartial: false, argsComplete: true, executionStarted: true },
+					args,
+				);
+				return JSON.stringify(bodyNodes(view?.body).map(node => describeTree(node, corpusEnvironment("dark"))));
+			} finally {
+				dispose();
+			}
+		});
+		for (const [surface, shown] of Object.entries({
+			native,
+			folded: toolText({ name: "lsp", args, result }),
+			expanded: toolText({ name: "lsp", args, result, expanded: true }),
+		})) {
+			expect({
+				surface,
+				shortened: shown.includes("bad ~/p/biome.json"),
+				leaked: shown.includes("/home/alice"),
+			}).toEqual({ surface, shortened: true, leaked: false });
+		}
+	} finally {
+		home.mockRestore();
+	}
 });

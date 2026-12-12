@@ -14,6 +14,8 @@ interface Scan {
 	target: string;
 	state: string;
 	identity: string;
+	/** The latest {@link nextBiomeRequest} number among the scan's requests. */
+	request: number;
 	controller: AbortController;
 	consumers: Set<Consumer>;
 	run: (signal: AbortSignal) => Promise<Diagnostic[]>;
@@ -29,6 +31,18 @@ let active: Scan | undefined;
 let unregisterCleanup: (() => void) | undefined;
 let stopping = false;
 let cleanupFailure: string | undefined;
+let lastRequest = 0;
+
+const SUPERSEDED = "Biome diagnostics cancelled: superseded by a newer target state";
+
+/**
+ * Number a request when it is made, before it awaits anything. Requests read
+ * the target before admission, and those reads can finish out of order, so
+ * admission order does not tell which request is newer.
+ */
+export function nextBiomeRequest(): number {
+	return ++lastRequest;
+}
 
 function cancellationReason(signal?: AbortSignal): Error {
 	const reason = signal?.reason;
@@ -107,9 +121,13 @@ async function drain(): Promise<void> {
 	}
 }
 
-/** One native diagnostic tree per process, shared across clients and projects. */
+/**
+ * One native diagnostic tree per process, shared across clients and projects.
+ * `request` is the request's {@link nextBiomeRequest} number.
+ */
 export function scheduleBiomeScan(
 	owner: object,
+	request: number,
 	target: string,
 	state: string,
 	identity: string,
@@ -120,15 +138,19 @@ export function scheduleBiomeScan(
 	if (stopping || cleanupFailure) {
 		return Promise.reject(new Error(cleanupFailure ?? "Biome diagnostics cancelled: shutting down"));
 	}
-	// A changed target state supersedes requests for the target's older states,
-	// regardless of which client or mutation tool requested them. A request for
-	// the same state under another identity (project, executable or arguments)
-	// queues behind them instead.
-	for (const scan of [...queue, ...(active ? [active] : [])]) {
+	// A changed target state supersedes requests made earlier for the target's
+	// other states, regardless of which client or mutation tool requested them.
+	// A request made earlier than live work for another state is the stale one:
+	// its read finished late, and it cancels nothing. A request for the same
+	// state under another identity (project, executable or arguments) queues
+	// behind them instead.
+	const live = [...queue, ...(active ? [active] : [])];
+	if (live.some(scan => scan.target === target && scan.state !== state && scan.request > request)) {
+		return Promise.reject(new Error(SUPERSEDED));
+	}
+	for (const scan of live) {
 		if (scan.target !== target || scan.state === state) continue;
-		for (const consumer of scan.consumers) {
-			cancel(scan, consumer, new Error("Biome diagnostics cancelled: superseded by a newer target state"));
-		}
+		for (const consumer of scan.consumers) cancel(scan, consumer, new Error(SUPERSEDED));
 	}
 	// Only pending requests coalesce: an active attempt may have read old config/dependencies.
 	let scan = queue.find(item => item.target === target && item.state === state && item.identity === identity);
@@ -137,8 +159,20 @@ export function scheduleBiomeScan(
 			return Promise.reject(new Error("Biome diagnostics incomplete: diagnostic queue is full"));
 		}
 		const { promise: done, resolve: finish } = Promise.withResolvers<void>();
-		scan = { target, state, identity, run, controller: new AbortController(), consumers: new Set(), done, finish };
+		scan = {
+			target,
+			state,
+			identity,
+			request,
+			run,
+			controller: new AbortController(),
+			consumers: new Set(),
+			done,
+			finish,
+		};
 		queue.push(scan);
+	} else {
+		scan.request = Math.max(scan.request, request);
 	}
 	const { promise, resolve, reject } = Promise.withResolvers<Diagnostic[]>();
 	const requestedScan = scan;

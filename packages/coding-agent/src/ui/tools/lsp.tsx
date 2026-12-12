@@ -8,6 +8,7 @@
  * (retry)` then a per-action body.
  */
 import type { TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire";
+import { shortenEmbeddedPaths } from "../../utils/render-utils";
 import type { ToolHead, ToolPresenter, ToolView } from "./contract";
 import { resultText } from "./default";
 import { registerToolPresenter } from "./registry";
@@ -201,7 +202,14 @@ export const lspPresenter: ToolPresenter<LspArgs> = {
 				term: lspTerm(args, { result: true, error: message }),
 			});
 		}
-		const lines = text.split("\n");
+		// Both the native body and terminal facts use these display-only status lines.
+		const lines = text
+			.split("\n")
+			.map(line =>
+				!DIAGNOSTIC.test(line.trim()) && DIAGNOSTIC_STATUS.test(line)
+					? shortenEmbeddedPaths(cleanText(line))
+					: line,
+			);
 		const diagnostics: LspDiagnostic[] = [];
 		for (const line of lines) {
 			const match = DIAGNOSTIC.exec(line.trim());
@@ -213,9 +221,7 @@ export const lspPresenter: ToolPresenter<LspArgs> = {
 				});
 		}
 		if (diagnostics.length > 0) {
-			const diagnosticNotes = lines
-				.filter(line => !DIAGNOSTIC.test(line.trim()) && DIAGNOSTIC_STATUS.test(line))
-				.map(cleanText);
+			const diagnosticNotes = lines.filter(line => !DIAGNOSTIC.test(line.trim()) && DIAGNOSTIC_STATUS.test(line));
 			const counts: Record<string, number> = {};
 			for (const diagnostic of diagnostics) counts[diagnostic.severity] = (counts[diagnostic.severity] ?? 0) + 1;
 			const tone: TspTone | undefined = counts.error ? "error" : counts.warning ? "warning" : undefined;
@@ -266,7 +272,7 @@ export const lspPresenter: ToolPresenter<LspArgs> = {
 		return {
 			head: lspHead(args, callMeta(args)),
 			preview: { lines: TEXT_PREVIEW },
-			body: text ? <ansi text={text} /> : undefined,
+			body: text ? <ansi text={lines.join("\n")} /> : undefined,
 			term: lspTerm(args, {
 				result: true,
 				lines: answer,
