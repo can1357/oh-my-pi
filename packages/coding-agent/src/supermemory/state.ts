@@ -64,7 +64,11 @@ export interface SupermemoryRetainInput {
 }
 
 interface RetentionCursorData {
-	version: 1;
+	/**
+	 * 2 counts {@link messages} without the answer to a text-less (image- or emoji-only) prompt, which
+	 * belongs to no window; 1, written by earlier builds, counted it (see `#reconciledMessages`).
+	 */
+	version: 1 | 2;
 	/** Server, account and namespace (see `#scope`); a cursor only applies to the same ones. */
 	scope: string;
 	/** Transcript the turns were counted in; a branched copy has a new id and must not adopt it. */
@@ -127,7 +131,7 @@ function isRetentionCursor(data: unknown): data is RetentionCursorData {
 		typeof data === "object" &&
 		data !== null &&
 		"version" in data &&
-		data.version === 1 &&
+		(data.version === 1 || data.version === 2) &&
 		"scope" in data &&
 		typeof data.scope === "string" &&
 		"transcriptId" in data &&
@@ -342,7 +346,8 @@ export class SupermemorySessionState implements SupermemorySessionStateApi {
 		if (data?.scope === this.#scope()) {
 			// A cursor counted in a view that held more turns (an earlier build) must not stall retention.
 			this.lastRetainedTurn = Math.min(data.turn, turns);
-			this.#retainedMessages = data.messages;
+			this.#retainedMessages =
+				data.version === 1 ? this.#reconciledMessages(path, start, data.messages) : data.messages;
 			this.#windowStart = Math.min(data.windowStart, this.lastRetainedTurn);
 			return;
 		}
@@ -403,6 +408,24 @@ export class SupermemorySessionState implements SupermemorySessionStateApi {
 			bestDepth = at;
 		}
 		return best;
+	}
+
+	/**
+	 * The message count of a version-1 cursor in the current view. Earlier builds kept the answer to a
+	 * text-less prompt, so their count can exceed the current one at the same boundary: compared raw, the
+	 * first continuation after a resume would not grow past it and the window would never be refreshed.
+	 */
+	#reconciledMessages(path: readonly SessionEntry[], start: number, counted: number): number {
+		const current = new Set(this.#retainable(path, start));
+		let earlier = 0;
+		let now = 0;
+		for (const entry of this.#retainable(path, start, true)) {
+			if (earlier >= counted) break;
+			const messages = extractMessages([entry], 0, CUSTOM_TURNS).length;
+			earlier += messages;
+			if (current.has(entry)) now += messages;
+		}
+		return now;
 	}
 
 	/** After a `/tree` move off the branch the in-memory cursor describes, re-derives it from the active one; jobs queued for the old branch go stale. */
@@ -782,8 +805,9 @@ export class SupermemorySessionState implements SupermemorySessionStateApi {
 	 * `/memory enqueue` sends what the user asked for, all of it. Either way an answer counts only with
 	 * its user turn, so a continuation of a turn retention never saw, or the answer to an image- or
 	 * emoji-only prompt (no turn, as {@link countUserTurns} counts them), cannot land in an older window.
+	 * `textlessTurns` keeps such answers, as earlier builds did, to read their cursors' message counts.
 	 */
-	#retainable(path: readonly SessionEntry[], start: number): SessionEntry[] {
+	#retainable(path: readonly SessionEntry[], start: number, textlessTurns = false): SessionEntry[] {
 		const own = path.slice(start);
 		const inRun = this.automatic && this.#config.autoRetain ? new Set<string>() : undefined;
 		if (inRun) {
@@ -810,7 +834,9 @@ export class SupermemorySessionState implements SupermemorySessionStateApi {
 			const turnStart =
 				(entry.type === "message" && entry.message.role === "user") ||
 				(entry.type === "custom_message" && isUserTurnInitiator(entry));
-			if (turnStart) turnRetainable = isUserTurn(entry, CUSTOM_TURNS) && (inRun?.has(entry.id) ?? true);
+			if (turnStart) {
+				turnRetainable = (textlessTurns || isUserTurn(entry, CUSTOM_TURNS)) && (inRun?.has(entry.id) ?? true);
+			}
 			if (entry.type !== "message" && !turnStart) {
 				retainable.push(entry);
 				continue;
@@ -970,7 +996,7 @@ export class SupermemorySessionState implements SupermemorySessionStateApi {
 		// nothing retained.
 		if (!this.automatic || !this.#config.autoRetain) return;
 		this.session.sessionManager.appendCustomEntry(RETENTION_CURSOR_ENTRY_TYPE, {
-			version: 1,
+			version: 2,
 			scope: this.#scope(),
 			transcriptId: this.transcriptId,
 			turn,

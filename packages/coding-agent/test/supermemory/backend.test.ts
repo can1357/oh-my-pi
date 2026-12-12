@@ -612,6 +612,54 @@ describe("supermemoryBackend", () => {
 		expect(sent.some(([, , content]) => String(content).includes("cat"))).toBe(false);
 	});
 
+	it("refreshes the last window for a continuation after resuming an earlier build's cursor past an image-only prompt", async () => {
+		const create = vi
+			.spyOn(SupermemoryClient.prototype, "addDocument")
+			.mockResolvedValue({ id: "d", status: "queued" });
+		const session = makeSession({ settings: { "supermemory.retainEveryNTurns": 1 } });
+		await start(session);
+		session.addTurn("one");
+		await session.endTurn();
+		const entries = session.sessionManager.getEntries();
+		const at = new Date(0).toISOString();
+		session.emitStart();
+		entries.push(
+			{
+				type: "message",
+				id: "u-image",
+				parentId: null,
+				timestamp: at,
+				message: { role: "user", content: [{ type: "image", data: "AAAA", mimeType: "image/png" }], timestamp: 0 },
+			} as never,
+			{
+				type: "message",
+				id: "a-image",
+				parentId: null,
+				timestamp: at,
+				message: { role: "assistant", content: [{ type: "text", text: "the picture shows a cat" }], timestamp: 0 },
+			} as never,
+		);
+		await session.endTurn();
+		session.addTurn("two");
+		await session.endTurn();
+		await session.getSupermemorySessionState()?.dispose();
+		// The cursors as an earlier build wrote them: version 1, counting the image answer in turn two's boundary.
+		for (const entry of entries) {
+			if (entry.type !== "custom" || entry.customType !== "supermemory_retention") continue;
+			const data = entry.data as { messages: number };
+			entry.data = { ...data, version: 1, messages: data.messages === 4 ? 5 : data.messages };
+		}
+		create.mockClear();
+
+		await start(session);
+		session.addAnswer("continued answer to two");
+		await session.endTurn();
+		const refreshed = create.mock.calls.map(call => [call[1]?.metadata?.turnStart, call[1]?.content]);
+		expect(refreshed).toHaveLength(1);
+		expect(refreshed[0]?.[0]).toBe(1);
+		expect(String(refreshed[0]?.[1])).toContain("continued answer to two");
+	});
+
 	it("/memory clear revokes a recall that was still being prepared", async () => {
 		spyRecall();
 		const session = makeSession();
