@@ -6,7 +6,7 @@ use std::{
 	ffi::{OsStr, OsString},
 	fs,
 	io::{self, Read, Write},
-	path::{Path, PathBuf},
+	path::{Component, Path, PathBuf},
 	process::{Command, Stdio},
 	sync::OnceLock,
 };
@@ -612,7 +612,7 @@ impl GitRepo {
 	pub fn checkout(&self, rev: &str) -> Result<()> {
 		let repo = self.gix()?;
 		let (target, symbolic) = resolve_checkout_target(&repo, rev)?;
-		checkout_tree(self, &repo, target, false)?;
+		checkout_tree(self, &repo, target, false, false)?;
 		write_head(self.info().head_path.as_path(), symbolic.as_deref(), target)?;
 		Ok(())
 	}
@@ -748,7 +748,7 @@ impl GitRepo {
 		let repo = self.gix()?;
 		let id = resolve_commit(&repo, target.unwrap_or("HEAD"))?;
 		if mode == ResetMode::Hard {
-			checkout_tree(self, &repo, id, true)?;
+			checkout_tree(self, &repo, id, true, false)?;
 		} else if mode == ResetMode::Mixed {
 			self.read_tree(&id.to_hex().to_string(), None)?;
 		}
@@ -1008,7 +1008,7 @@ impl GitRepo {
 		let admin = register_worktree(path, &self.info().common_dir, &head)?;
 		let linked = Self::require(path)?;
 		let linked_repo = linked.gix()?;
-		checkout_tree(&linked, &linked_repo, id, true)?;
+		checkout_tree(&linked, &linked_repo, id, true, true)?;
 		if options.keep_changes {
 			self.seed_worktree_changes(path, &admin, id)?;
 		}
@@ -1217,6 +1217,10 @@ impl GitRepo {
 		// `remove_entries` keeps the path backing even when it drops every
 		// entry, and gix's checkout asserts the two are empty together; a
 		// clone that already matches the target tree must not enter it.
+		// Clean files take their index executable bit before the checkout writes
+		// anything, so a failure here cannot leave the clone half written.
+		#[cfg(unix)]
+		set_index_executable_bits(path, &target, |entry_path| write.contains(entry_path))?;
 		let changed = if write.is_empty() {
 			None
 		} else {
@@ -1226,6 +1230,13 @@ impl GitRepo {
 				.checkout_options(gix::worktree::stack::state::attributes::Source::IdMapping)
 				.map_err(|err| Error::backend("git worktree add", err))?;
 			checkout_options.overwrite_existing = true;
+			// Git writes each entry's executable bit on checkout whatever
+			// core.filemode says; gix takes its capability from core.filemode and
+			// drops the bit when off.
+			#[cfg(unix)]
+			{
+				checkout_options.fs.executable_bit = true;
+			}
 			let progress = gix::progress::Discard;
 			let interrupt = std::sync::atomic::AtomicBool::new(false);
 			let outcome = gix::worktree::state::checkout(
@@ -1261,9 +1272,8 @@ impl GitRepo {
 			{
 				entry.stat = written.stat;
 			} else {
-				let metadata = gix::index::fs::Metadata::from_path_no_follow(
-					&path.join(entry_path.to_path_lossy()),
-				)?;
+				let full = path.join(entry_path.to_path_lossy());
+				let metadata = gix::index::fs::Metadata::from_path_no_follow(&full)?;
 				entry.stat = gix::index::entry::Stat::from_fs(&metadata)
 					.map_err(|err| Error::backend("git worktree add", err))?;
 			}
@@ -2183,11 +2193,15 @@ fn resolve_checkout_target(
 	Ok((resolve_commit(repo, branch.as_deref().unwrap_or(rev))?, branch))
 }
 
+/// `creating` is true only for a new worktree: there the executable bits are
+/// forced from the index. Checkout and reset keep gix's core.filemode handling,
+/// so a file git ignores under core.filemode=false keeps its disk mode.
 fn checkout_tree(
 	owner: &GitRepo,
 	repo: &gix::Repository,
 	commit: gix::hash::ObjectId,
 	overwrite: bool,
+	creating: bool,
 ) -> Result<()> {
 	let tree = commit_tree(repo, &commit)?;
 	let mut target = repo
@@ -2210,6 +2224,13 @@ fn checkout_tree(
 	if !collisions.is_empty() {
 		return Err(Error::Conflict { paths: collisions });
 	}
+	// Before anything is written or removed: gix sets an overwritten file's
+	// executable bit after writing its content, so a failure there would leave
+	// the checkout half done.
+	#[cfg(unix)]
+	if creating {
+		set_index_executable_bits(owner.root(), &target, |_| false)?;
+	}
 	let target_paths: BTreeSet<String> = target
 		.entries()
 		.iter()
@@ -2228,6 +2249,13 @@ fn checkout_tree(
 		.checkout_options(gix::worktree::stack::state::attributes::Source::IdMapping)
 		.map_err(|e| Error::backend("git checkout", e))?;
 	opts.overwrite_existing = true;
+	// A new worktree gets each entry's executable bit whatever core.filemode
+	// says; gix takes its capability from core.filemode and drops the bit when
+	// off. Forcing it on an existing worktree makes gix fchmod files git ignores.
+	#[cfg(unix)]
+	if creating {
+		opts.fs.executable_bit = true;
+	}
 	let progress = gix::progress::Discard;
 	let interrupt = std::sync::atomic::AtomicBool::new(false);
 	gix::worktree::state::checkout(
@@ -2400,6 +2428,9 @@ fn index_diff_paths(left: &gix::index::File, right: &gix::index::File) -> BTreeS
 
 /// Point the stat cache of every index entry outside `dirty` at the file now
 /// under `root`, so entries whose content matches the index read as clean.
+/// A clean regular file also takes the executable bit its entry records: with
+/// `core.filemode` off git ignores exec-bit edits, so the disk bit a clone
+/// copied can disagree with the index.
 fn refresh_clean_index_stats(
 	index: &mut gix::index::File,
 	root: &Path,
@@ -2409,15 +2440,156 @@ fn refresh_clean_index_stats(
 		if dirty.contains(entry_path) {
 			continue;
 		}
-		let Ok(metadata) =
-			gix::index::fs::Metadata::from_path_no_follow(&root.join(entry_path.to_path_lossy()))
-		else {
+		let full = root.join(entry_path.to_path_lossy());
+		#[cfg(unix)]
+		{
+			if entry.mode == gix::index::entry::Mode::FILE
+				|| entry.mode == gix::index::entry::Mode::FILE_EXECUTABLE
+			{
+				set_executable_bit(
+					root,
+					&full,
+					entry.mode == gix::index::entry::Mode::FILE_EXECUTABLE,
+				)?;
+			}
+		}
+		let Ok(metadata) = gix::index::fs::Metadata::from_path_no_follow(&full) else {
 			continue;
 		};
 		entry.stat = gix::index::entry::Stat::from_fs(&metadata)
 			.map_err(|err| Error::backend("git worktree add", err))?;
 	}
 	Ok(())
+}
+
+/// Give every regular file the executable bit its index entry records, except
+/// the entries `skip` names. Run before a checkout writes, so a failure here
+/// leaves nothing half written.
+#[cfg(unix)]
+fn set_index_executable_bits(
+	root: &Path,
+	index: &gix::index::File,
+	skip: impl Fn(&gix::bstr::BStr) -> bool,
+) -> Result<()> {
+	for entry in index.entries() {
+		let entry_path = entry.path(index);
+		if skip(entry_path) {
+			continue;
+		}
+		if entry.mode == gix::index::entry::Mode::FILE
+			|| entry.mode == gix::index::entry::Mode::FILE_EXECUTABLE
+		{
+			let full = root.join(entry_path.to_path_lossy());
+			set_executable_bit(root, &full, entry.mode == gix::index::entry::Mode::FILE_EXECUTABLE)?;
+		}
+	}
+	Ok(())
+}
+
+/// Set or clear the executable bit of a regular file under `root`, the way
+/// git's checkout does: an executable file's readers also execute, and its
+/// owner always does. The file is opened beneath `root` one component at a
+/// time without following a symlink, and the mode changes on that verified
+/// descriptor, so no later path lookup can reach outside the clone. A missing
+/// file, a non-regular file, a path with a `..` component, or a path with a
+/// symlink or an unopenable component is left alone.
+#[cfg(unix)]
+fn set_executable_bit(root: &Path, path: &Path, executable: bool) -> std::io::Result<()> {
+	use std::os::unix::fs::PermissionsExt;
+	let Ok(relative) = path.strip_prefix(root) else {
+		return Ok(());
+	};
+	let mut names = Vec::new();
+	for component in relative.components() {
+		let Component::Normal(name) = component else {
+			return Ok(());
+		};
+		names.push(name);
+	}
+	let Some((file_name, dir_names)) = names.split_last() else {
+		return Ok(());
+	};
+	let Some(file) = open_beneath(root, dir_names, file_name)? else {
+		return Ok(());
+	};
+	let meta = file.metadata()?;
+	if !meta.file_type().is_file() {
+		return Ok(());
+	}
+	let current = meta.permissions().mode() & 0o7777;
+	let mode = current & 0o777;
+	let wanted = if executable {
+		mode | 0o100 | ((mode & 0o444) >> 2)
+	} else {
+		mode & !0o111
+	};
+	if wanted != current {
+		file.set_permissions(fs::Permissions::from_mode(wanted))?;
+	}
+	Ok(())
+}
+
+/// Open `file_name` beneath `root` through the directories `dir_names`, never
+/// following a symlink. `None` means the path is absent, leaves `root`, or has
+/// no permission the owner can open with; the caller leaves it alone.
+#[cfg(unix)]
+fn open_beneath(
+	root: &Path,
+	dir_names: &[&OsStr],
+	file_name: &OsStr,
+) -> io::Result<Option<fs::File>> {
+	let mut dir = match fs::File::open(root) {
+		Ok(dir) => dir,
+		Err(err) if leaves_alone(&err) => return Ok(None),
+		Err(err) => return Err(err),
+	};
+	for name in dir_names {
+		match open_entry(&dir, name, libc::O_DIRECTORY) {
+			Ok(next) => dir = next,
+			Err(err) if leaves_alone(&err) => return Ok(None),
+			Err(err) => return Err(err),
+		}
+	}
+	// A read-only file cannot be opened for writing and a write-only file cannot
+	// be opened for reading, so try both before giving up on the file.
+	for access in [libc::O_RDONLY, libc::O_WRONLY] {
+		match open_entry(&dir, file_name, access) {
+			Ok(file) => return Ok(Some(file)),
+			Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {},
+			Err(err) if leaves_alone(&err) => return Ok(None),
+			Err(err) => return Err(err),
+		}
+	}
+	Ok(None)
+}
+
+/// `openat` of `name` inside `dir` with the access flags `access`, refusing to
+/// follow a symlink.
+#[cfg(unix)]
+fn open_entry(dir: &fs::File, name: &OsStr, access: libc::c_int) -> io::Result<fs::File> {
+	use std::os::fd::{AsRawFd, FromRawFd};
+	use std::os::unix::ffi::OsStrExt;
+	let name = std::ffi::CString::new(name.as_bytes())
+		.map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+	let flags = access | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+	// SAFETY: `dir` is an open descriptor and `name` is NUL-terminated and alive for the call.
+	let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags) };
+	if fd < 0 {
+		return Err(io::Error::last_os_error());
+	}
+	// SAFETY: `openat` returned a new descriptor that nothing else owns.
+	Ok(unsafe { fs::File::from_raw_fd(fd) })
+}
+
+/// Whether an open error means the path is not a file under the clone to chmod:
+/// absent, a symlink, not a directory, a device with no reader or writer, or no
+/// permission to open it.
+#[cfg(unix)]
+fn leaves_alone(err: &io::Error) -> bool {
+	matches!(
+		err.kind(),
+		io::ErrorKind::NotFound | io::ErrorKind::InvalidInput | io::ErrorKind::PermissionDenied
+	) || matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR | libc::ENXIO))
 }
 
 fn collect_clone_reconciliation_paths(
@@ -4431,6 +4603,135 @@ mod tests {
 			);
 		}
 		let _ = repo.worktree_remove(&linked, true);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn clone_first_worktree_takes_each_index_exec_bit_when_filemode_is_off() {
+		use std::os::unix::fs::PermissionsExt;
+
+		let (temp, _) = fixture();
+		fs::write(temp.path().join("run.sh"), "#!/bin/sh\necho ok\n").unwrap();
+		fs::set_permissions(temp.path().join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+		git(temp.path(), &["add", "run.sh"]);
+		git(temp.path(), &["commit", "-qm", "run"]);
+		// Git ignores exec-bit edits with core.filemode off, so the tree reads
+		// clean while the disk disagrees with the index: run.sh is 100755 there
+		// but 0644 on disk, and a is 100644 there but 0755 on disk.
+		git(temp.path(), &["config", "core.filemode", "false"]);
+		fs::set_permissions(temp.path().join("run.sh"), fs::Permissions::from_mode(0o644)).unwrap();
+		fs::set_permissions(temp.path().join("a"), fs::Permissions::from_mode(0o755)).unwrap();
+		let repo = GitRepo::require(temp.path()).unwrap();
+		if !clone_works_on(temp.path()) {
+			return;
+		}
+
+		// The linked worktree lives in its own scratch directory, so no run
+		// shares a path with another.
+		let scratch = TempDir::new().unwrap();
+		let linked = scratch.path().join("linked-exec-bits");
+		let added = repo
+			.worktree_add(&linked, "HEAD", WorktreeAddOptions {
+				detach:       true,
+				clone:        WorktreeClone::Auto,
+				keep_changes: false,
+			})
+			.unwrap();
+		assert!(
+			added.cloned_with.is_some(),
+			"worktree add took the checkout path, not the clone: {:?}",
+			added.clone_error
+		);
+
+		let mode_of = |name: &str| {
+			fs::metadata(linked.join(name))
+				.unwrap()
+				.permissions()
+				.mode()
+				& 0o777
+		};
+		assert_eq!(mode_of("a") & 0o111, 0, "a is 100644 in the index");
+		assert_eq!(mode_of("run.sh") & 0o111, 0o111, "run.sh is 100755 in the index");
+		let _ = repo.worktree_remove(&linked, true);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn reset_hard_leaves_exec_bits_alone_when_filemode_is_off() {
+		use std::os::unix::fs::PermissionsExt;
+
+		let (temp, repo) = fixture();
+		fs::write(temp.path().join("run.sh"), "#!/bin/sh\necho ok\n").unwrap();
+		fs::set_permissions(temp.path().join("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+		git(temp.path(), &["add", "run.sh"]);
+		git(temp.path(), &["commit", "-qm", "run"]);
+		// Git ignores exec-bit edits with core.filemode off, so this edit is
+		// invisible to git and reset --hard must leave the disk mode alone.
+		git(temp.path(), &["config", "core.filemode", "false"]);
+		fs::set_permissions(temp.path().join("run.sh"), fs::Permissions::from_mode(0o644)).unwrap();
+
+		repo.reset(ResetMode::Hard, Some("HEAD")).unwrap();
+
+		assert_eq!(
+			fs::metadata(temp.path().join("run.sh")).unwrap().permissions().mode() & 0o777,
+			0o644,
+			"reset --hard changed the disk mode of a file git ignores under core.filemode=false"
+		);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn set_executable_bit_gives_a_write_only_file_an_owner_that_can_run_it() {
+		use std::os::unix::fs::PermissionsExt;
+
+		let dir = TempDir::new().unwrap();
+		let file = dir.path().join("owner.sh");
+		fs::write(&file, "echo\n").unwrap();
+		fs::set_permissions(&file, fs::Permissions::from_mode(0o200)).unwrap();
+
+		set_executable_bit(dir.path(), &file, true).unwrap();
+
+		let mode = fs::metadata(&file).unwrap().permissions().mode();
+		assert_eq!(mode & 0o777, 0o300, "a 100755 entry must be executable by its owner");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn set_executable_bit_stays_inside_the_clone_behind_a_symlinked_parent() {
+		use std::os::unix::fs::{PermissionsExt, symlink};
+
+		let clone = TempDir::new().unwrap();
+		let outside = TempDir::new().unwrap();
+		fs::write(outside.path().join("run.sh"), "echo\n").unwrap();
+		fs::set_permissions(outside.path().join("run.sh"), fs::Permissions::from_mode(0o644))
+			.unwrap();
+		symlink(outside.path(), clone.path().join("link")).unwrap();
+
+		set_executable_bit(clone.path(), &clone.path().join("link/run.sh"), true).unwrap();
+
+		let mode = fs::metadata(outside.path().join("run.sh"))
+			.unwrap()
+			.permissions()
+			.mode();
+		assert_eq!(mode & 0o777, 0o644, "the chmod reached a file outside the clone");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn set_executable_bit_stays_inside_the_clone_for_a_parent_dir_component() {
+		use std::os::unix::fs::PermissionsExt;
+
+		let base = TempDir::new().unwrap();
+		let clone = base.path().join("clone");
+		fs::create_dir(&clone).unwrap();
+		fs::write(base.path().join("run.sh"), "echo\n").unwrap();
+		fs::set_permissions(base.path().join("run.sh"), fs::Permissions::from_mode(0o644))
+			.unwrap();
+
+		set_executable_bit(&clone, &clone.join("../run.sh"), true).unwrap();
+
+		let mode = fs::metadata(base.path().join("run.sh")).unwrap().permissions().mode();
+		assert_eq!(mode & 0o777, 0o644, "the chmod reached a file outside the clone");
 	}
 
 	#[cfg(unix)]
