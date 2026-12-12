@@ -131,6 +131,7 @@ export type AuthAvailabilityTable = Record<string, ProviderAuthAvailability>;
 /** `usage.reports` options on the wire. */
 export interface WireUsageReportsOptions {
 	provider?: Provider;
+	background?: boolean;
 	baseUrls?: BaseUrlTable;
 	signal?: AbortSignal;
 }
