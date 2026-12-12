@@ -15,6 +15,7 @@
 - Switching models with `/switch` or Alt+P now applies immediately, even when the context exceeds the new model's window. Compaction runs before your next message, starting with spotlight → shake (even below the idle compaction threshold when the new model would compact anyway), and you can dismiss it from the composer. Cancelling compaction no longer cancels the switch.
 - In a terminal ask form, PgUp/PgDn now page through a question taller than the card before moving to the previous or next question ([#22645](https://github.com/can1357/oh-my-pi/pull/22645) by [@RiriAgent](https://github.com/RiriAgent)).
 - The mouse wheel over a terminal ask form now scrolls a question taller than the card, then the transcript once the question's edge is reached ([#22646](https://github.com/can1357/oh-my-pi/pull/22646) by [@RiriAgent](https://github.com/RiriAgent)).
+- Installing, upgrading, or uninstalling a marketplace plugin from a TUI `/marketplace` command or the plugin browser now updates skills, slash commands, and task agents without `/reload-plugins` ([#22704](https://github.com/can1357/oh-my-pi/pull/22704) by [@clssck](https://github.com/clssck)).
 
 ### Fixed
 
@@ -28,7 +29,7 @@
 - `omp -p` runs whose subagents ran on worker threads no longer exit with code 1 and "the event loop drained while it was still pending" while the last subagent session shuts down ([#22629](https://github.com/can1357/oh-my-pi/pull/22629) by [@Dangerboi](https://github.com/Dangerboi))
 - A printed `tab.observe()` element now lists its states right after its role (`[5] checkbox checked=false "…"`), so the output's column cap cuts a paragraph-long label before a checkbox's `checked=false` ([#22652](https://github.com/can1357/oh-my-pi/pull/22652) by [@will-bogusz](https://github.com/will-bogusz))
 - A Chromium the browser tool starts from an `app` executable path on omp's own profile now has printing off and no password-leak dialog, like managed Chromium ([#22653](https://github.com/can1357/oh-my-pi/pull/22653) by [@will-bogusz](https://github.com/will-bogusz))
-- Running sessions stop advertising removed marketplace skills after a plugin upgrade, including upgrades made from another shell ([#22704](https://github.com/can1357/oh-my-pi/pull/22704) by [@clssck](https://github.com/clssck)).
+- Running sessions stop advertising removed marketplace skills after a plugin upgrade, including upgrades made from another shell. A change made from another process refreshes skills only; run `/reload-plugins` to pick up its slash commands and task agents ([#22704](https://github.com/can1357/oh-my-pi/pull/22704) by [@clssck](https://github.com/clssck)).
 - In Tern, consecutive reasoning summaries now share one timeline and timer instead of starting another “Thinking…” section.
 - Shake no longer leaves `[shaken ~N tokens …]` placeholders inside past tool calls, which led models to repeat those calls with the placeholder as their input. A large tool input is now dropped together with its output, and sessions shaken by earlier versions show those inputs intact again.
 - Fixed raw SSE diagnostics keeping large decoded stream chunks in memory through short captured lines and event names ([#22612](https://github.com/can1357/oh-my-pi/pull/22612) by [@brendangreenley](https://github.com/brendangreenley)).

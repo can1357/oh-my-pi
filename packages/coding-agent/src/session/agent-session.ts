@@ -11321,6 +11321,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		laps.lap("mcpMs");
 		await this.#tools.refreshChangedPluginSkills(isCurrent);
+		laps.lap("pluginSkillsMs");
 		for (let attempt = 0; attempt < AGENT_START_POLICY_MAX_ATTEMPTS; attempt++) {
 			await this.#memory.transition;
 			laps.lap("memoryMs");
