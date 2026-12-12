@@ -30,6 +30,9 @@ export interface ToolCallLoopTurn {
 	readonly unresolvedToolCallIds?: readonly string[];
 }
 
+/** The part of a tool result the loop guard reads: its id, its text, and whether its tool flagged it useless. */
+export type ToolCallResult = Pick<ToolResultMessage, "toolCallId" | "content" | "useless" | "noop">;
+
 /**
  * Details needed to steer the model away from a tool-call loop.
  *
@@ -110,7 +113,7 @@ function summarizeText(text: string, limit: number): string {
 	return summary;
 }
 
-function summarizeToolResult(toolResults: readonly ToolResultMessage[], toolCallId: string): string {
+function summarizeToolResult(toolResults: readonly ToolCallResult[], toolCallId: string): string {
 	const result = toolResults.find(candidate => candidate.toolCallId === toolCallId);
 	if (!result) return "";
 
@@ -152,13 +155,41 @@ export class ToolCallLoopGuard {
 	}
 
 	/** A poll flagged `noop` is an ordinary call even when its tool is exempt, so an empty poll loop still trips the guard. */
-	#isExemptCall(call: ToolCall, toolResults: readonly ToolResultMessage[]): boolean {
+	#isExemptCall(call: ToolCall, toolResults: readonly ToolCallResult[]): boolean {
 		return this.#isExempt(call) && toolResults.find(result => result.toolCallId === call.id)?.noop !== true;
 	}
 
 	/** Records one completed turn and reports repetitions at or beyond the threshold. */
 	recordTurn(turn: ToolCallLoopTurn): RepeatedToolCallDetection | null {
 		const toolCalls = turn.message.content.filter((part): part is ToolCall => part.type === "toolCall");
+		return this.#recordCalls(
+			toolCalls,
+			turn.toolResults,
+			turn.injectedContext === true,
+			turn.unresolvedToolCallIds,
+			normalizeAssistantText(turn.message),
+		);
+	}
+
+	/**
+	 * Records one call a script made inside a turn, counted as a turn of its own. `unresolved`: the call named no tool,
+	 * so nothing ran; it counts toward the unresolved streak as a model call that resolved to nothing does.
+	 */
+	recordCall(
+		call: ToolCall,
+		toolResult: ToolCallResult | undefined,
+		unresolved: boolean,
+	): RepeatedToolCallDetection | null {
+		return this.#recordCalls([call], toolResult ? [toolResult] : [], false, unresolved ? [call.id] : undefined, "");
+	}
+
+	#recordCalls(
+		toolCalls: readonly ToolCall[],
+		toolResults: readonly ToolCallResult[],
+		injectedContext: boolean,
+		unresolvedToolCallIds: readonly string[] | undefined,
+		assistantText: string,
+	): RepeatedToolCallDetection | null {
 		if (toolCalls.length === 0) {
 			this.#lastHash = undefined;
 			this.#count = 0;
@@ -167,21 +198,21 @@ export class ToolCallLoopGuard {
 			this.#unresolvedCount = 0;
 			return null;
 		}
-		const unresolvedIds = turn.unresolvedToolCallIds;
+		const unresolvedIds = unresolvedToolCallIds;
 		if (unresolvedIds !== undefined && toolCalls.every(tc => unresolvedIds.includes(tc.id))) {
 			// Nothing ran, so no state changed: varying the missing name or its
 			// arguments is still no progress. Exemptions cover real polling
 			// tools; a call that resolved to nothing polls nothing.
 			this.#unresolvedCount++;
-		} else if (toolCalls.every(tc => this.#isExemptCall(tc, turn.toolResults))) {
+		} else if (toolCalls.every(tc => this.#isExemptCall(tc, toolResults))) {
 			// An exempt poll its tool flagged useless (a wait that elapsed or found
 			// nothing to wait for) is skipped, so alternating it with a repeated call
 			// cannot hide the loop. Any other exempt turn, failures included, may have
 			// changed state (finished jobs, a message, injected context), so it ends
 			// the repetition.
 			const idle =
-				!turn.injectedContext &&
-				toolCalls.every(tc => turn.toolResults.find(result => result.toolCallId === tc.id)?.useless === true);
+				!injectedContext &&
+				toolCalls.every(tc => toolResults.find(result => result.toolCallId === tc.id)?.useless === true);
 			if (!idle) {
 				this.#lastHash = undefined;
 				this.#count = 0;
@@ -202,7 +233,6 @@ export class ToolCallLoopGuard {
 			.map(tc => JSON.stringify([tc.name, normalizeToolCallValue(tc.arguments)]))
 			.sort();
 		const normalizedHash = JSON.stringify(normalizedCalls);
-		const assistantText = normalizeAssistantText(turn.message);
 		// The normalized fingerprint only continues the run when the assistant's
 		// own text repeats too, which keeps narration-varying iteration out of
 		// the detector. Argument keys that name paths, files or URLs, and keys
@@ -226,24 +256,29 @@ export class ToolCallLoopGuard {
 		// The unresolved streak wins a tie: "that tool does not exist" is the
 		// corrective an identical miss needs, not "change the arguments".
 		if (this.#unresolvedCount >= this.#threshold) {
-			return this.#detection("unresolved_tool_call", toolCalls[toolCalls.length - 1]!, this.#unresolvedCount, turn);
+			return this.#detection(
+				"unresolved_tool_call",
+				toolCalls[toolCalls.length - 1]!,
+				this.#unresolvedCount,
+				toolResults,
+			);
 		}
 		if (this.#count < this.#threshold) return null;
-		const reportCall = toolCalls.find(tc => !this.#isExemptCall(tc, turn.toolResults)) ?? toolCalls[0]!;
-		return this.#detection("repeated_tool_call", reportCall, this.#count, turn);
+		const reportCall = toolCalls.find(tc => !this.#isExemptCall(tc, toolResults)) ?? toolCalls[0]!;
+		return this.#detection("repeated_tool_call", reportCall, this.#count, toolResults);
 	}
 
 	#detection(
 		kind: RepeatedToolCallDetection["kind"],
 		reportCall: ToolCall,
 		count: number,
-		turn: ToolCallLoopTurn,
+		toolResults: readonly ToolCallResult[],
 	): RepeatedToolCallDetection {
 		return {
 			kind,
 			toolName: reportCall.name,
 			count,
-			resultSummary: summarizeToolResult(turn.toolResults, reportCall.id),
+			resultSummary: summarizeToolResult(toolResults, reportCall.id),
 			argumentsSummary: summarizeText(
 				JSON.stringify(canonicalizeToolCallValue(reportCall.arguments)),
 				ARGUMENT_SUMMARY_LIMIT,
