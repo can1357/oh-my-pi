@@ -5330,7 +5330,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				// cases they own (STB WebP), so this stays the backstop for everything
 				// else, and it runs before the blob broker uploads any of these bytes.
 				transformed = await dropUnreadableContextImages(transformed, transformModel);
-				transformed = await blobBroker.decorateContext(transformed, transformModel);
+				transformed = await blobBroker.decorateContext(transformed, transformModel, signal);
 				// Byte budget after decoration: URL/file-referenced images carry no inline bytes.
 				transformed = clampProviderContextImageBytes(transformed, transformModel);
 				// Keep per-request volatility out of the system prompt: the date/cwd
@@ -5419,7 +5419,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					currentCostGate,
 				),
 			),
-			() => blobBroker.current,
+			() => blobBroker,
 		);
 		// Outbound credential-pattern redaction follows THIS session's `secrets.enabled` per
 		// request, not the process-wide switch (the newest effect holder's): concurrent ACP/SDK

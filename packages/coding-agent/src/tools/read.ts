@@ -155,8 +155,11 @@ import {
 	splitPdfImageReadPath,
 } from "./read-pdf";
 import { ternShowsMedia } from "./tern-media";
+import { isGeminiFilesUploadEnabled } from "../blob-broker/settings";
+import { isOfficialGeminiModel } from "../utils/gemini-endpoint";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
 import {
+	MAX_GEMINI_MEDIA_UPLOAD_BYTES,
 	VideoError,
 	buildVideoContactSheetPng,
 	extractVideoFramePng,
@@ -1782,10 +1785,15 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	}
 
 	#mediaCeilingBytes(): number {
-		return mediaCeilingBytesForModel(this.session.getActiveModel?.());
+		const allowGeminiFilesUpload = this.session.settings ? isGeminiFilesUploadEnabled(this.session.settings) : false;
+		return mediaCeilingBytesForModel(this.session.getActiveModel?.(), { allowGeminiFilesUpload });
 	}
 
 	#audioEncodedBudgetBytes(model: Model | undefined): number {
+		const allowGeminiFilesUpload = this.session.settings ? isGeminiFilesUploadEnabled(this.session.settings) : false;
+		if (allowGeminiFilesUpload && model && isOfficialGeminiModel(model)) {
+			return Math.ceil((MAX_GEMINI_MEDIA_UPLOAD_BYTES * 4) / 3);
+		}
 		const mediaBudget = inlineMediaEncodedBudgetForModel(model);
 		// OpenAI Responses accepts 50 MiB audio data URLs directly when not throttled by a tighter KDL host cap.
 		if (model?.api === "openai-responses" && model.provider !== "openrouter") {

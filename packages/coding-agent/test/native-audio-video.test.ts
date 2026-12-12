@@ -1,10 +1,14 @@
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AudioContent, Context, Model, VideoDataContent } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { LiveImageUrlService } from "@oh-my-pi/pi-coding-agent/blob-broker/live-service";
+import { ProviderFileCache } from "@oh-my-pi/pi-coding-agent/blob-broker/provider-file-types";
+import { ProviderFileManager } from "@oh-my-pi/pi-coding-agent/blob-broker/provider-files";
+import { createGeminiProviderFileClient } from "@oh-my-pi/pi-coding-agent/blob-broker/provider-files-gemini";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
@@ -22,7 +26,13 @@ import {
 	splitAudioReadTarget,
 	transcodeAudioToFormat,
 } from "@oh-my-pi/pi-coding-agent/utils/audio";
-import { probeVideo, sliceVideoBuffer } from "@oh-my-pi/pi-coding-agent/utils/video";
+import {
+	MAX_GEMINI_MEDIA_UPLOAD_BYTES,
+	MAX_INLINE_MEDIA_BYTES,
+	mediaCeilingBytesForModel,
+	probeVideo,
+	sliceVideoBuffer,
+} from "@oh-my-pi/pi-coding-agent/utils/video";
 import { $which, removeWithRetries } from "@oh-my-pi/pi-utils";
 
 const hasFfmpeg = Boolean($which("ffmpeg") && $which("ffprobe"));
@@ -345,6 +355,465 @@ describe.skipIf(!hasFfmpeg)("audio utils and ReadTool audio/video contracts", ()
 		expect(coverRead.content.some(c => c.type === "video_data" || c.type === "video")).toBe(false);
 		const coverAudio = coverRead.content.find((c): c is AudioContent => c.type === "audio");
 		expect(coverAudio?.mimeType).toBe("audio/mp4");
+	});
+
+	it("allows >15 MiB video and audio reads on official Gemini when media.geminiFilesAutoUpload is enabled", async () => {
+		const mp4Bytes = await Bun.file(mp4Path).bytes();
+		const padSize = 16 * 1024 * 1024;
+		const freeBox = Buffer.alloc(padSize);
+		freeBox.writeUInt32BE(padSize, 0);
+		freeBox.write("free", 4, "ascii");
+		const bigMp4Path = path.join(testDir, "big-clip.mp4");
+		await Bun.write(bigMp4Path, Buffer.concat([mp4Bytes, freeBox]));
+
+		const wavBytes = Buffer.from(await Bun.file(wavPath).bytes());
+		const junkChunk = Buffer.alloc(padSize);
+		junkChunk.write("JUNK", 0, "ascii");
+		junkChunk.writeUInt32LE(padSize - 8, 4);
+		const bigWavBytes = Buffer.concat([wavBytes, junkChunk]);
+		bigWavBytes.writeUInt32LE(bigWavBytes.byteLength - 8, 4);
+		const bigWavPath = path.join(testDir, "big-tone.wav");
+		await Bun.write(bigWavPath, bigWavBytes);
+
+		const offRead = new ReadTool(readSession(testDir, geminiModel()));
+		const offVideo = await offRead.execute("read-big-v-off", { path: bigMp4Path });
+		expect(offVideo.content.some(c => c.type === "video_data")).toBe(false);
+		expect(offVideo.content.some(c => c.type === "image")).toBe(true);
+
+		const offAudio = await offRead.execute("read-big-a-off", { path: bigWavPath });
+		const offAudioBlock = offAudio.content.find((c): c is AudioContent => c.type === "audio");
+		expect(offAudioBlock?.mimeType).toBe("audio/mp4");
+
+		const autoUploadSession = {
+			...readSession(testDir, geminiModel()),
+			settings: Settings.isolated({ "images.noAutoResize": true, "media.geminiFilesAutoUpload": true }),
+		} as unknown as ToolSession;
+		const onRead = new ReadTool(autoUploadSession);
+		const onVideo = await onRead.execute("read-big-v-on", { path: bigMp4Path });
+		expect(onVideo.content.some(c => c.type === "video_data")).toBe(true);
+
+		const onAudio = await onRead.execute("read-big-a-on", { path: bigWavPath });
+		const onAudioBlock = onAudio.content.find((c): c is AudioContent => c.type === "audio");
+		expect(onAudioBlock?.mimeType).toBe("audio/wav");
+	});
+});
+
+describe("Gemini Files API upload polling and persistence", () => {
+	it("polls PROCESSING uploads until ACTIVE, fails on FAILED, and scopes ProviderFileManager auto-upload", async () => {
+		const model = geminiModel();
+		let pollCount = 0;
+		const client = createGeminiProviderFileClient(
+			model,
+			"test-goog-key",
+			async (input, init) => {
+				const url = String(input);
+				if (url === "https://generativelanguage.googleapis.com/upload/v1beta/files") {
+					expect(init?.headers).toMatchObject({ "X-Goog-Upload-Command": "start" });
+					return new Response(null, {
+						status: 200,
+						headers: { "X-Goog-Upload-URL": "https://upload.example/session-1" },
+					});
+				}
+				if (url === "https://upload.example/session-1") {
+					return Response.json({
+						file: {
+							name: "files/vid123",
+							uri: "https://generativelanguage.googleapis.com/v1beta/files/vid123",
+							mimeType: "video/mp4",
+							state: "PROCESSING",
+							expirationTime: "2099-01-01T00:00:00Z",
+						},
+					});
+				}
+				if (url === "https://generativelanguage.googleapis.com/v1beta/files/vid123") {
+					pollCount++;
+					return Response.json({
+						name: "files/vid123",
+						uri: "https://generativelanguage.googleapis.com/v1beta/files/vid123",
+						mimeType: "video/mp4",
+						state: pollCount === 1 ? "PROCESSING" : "ACTIVE",
+						expirationTime: "2099-01-01T00:00:00Z",
+					});
+				}
+				return new Response(null, { status: 404 });
+			},
+			{ pollInitialDelayMs: 0, pollMaxDelayMs: 0 },
+		);
+		if (!client) throw new Error("expected Gemini file client");
+
+		const handle = await client.upload({ bytes: new Uint8Array([1, 2, 3]), mimeType: "video/mp4" });
+		expect(pollCount).toBe(2);
+		expect(handle).toMatchObject({
+			provider: "google",
+			id: "files/vid123",
+			uri: "https://generativelanguage.googleapis.com/v1beta/files/vid123",
+			mimeType: "video/mp4",
+		});
+
+		const failingClient = createGeminiProviderFileClient(
+			model,
+			"test-goog-key",
+			async input => {
+				const url = String(input);
+				if (url.endsWith("/upload/v1beta/files")) {
+					return new Response(null, {
+						status: 200,
+						headers: { "X-Goog-Upload-URL": "https://upload.example/fail" },
+					});
+				}
+				if (url === "https://upload.example/fail") {
+					return Response.json({
+						file: {
+							name: "files/bad1",
+							uri: "https://generativelanguage.googleapis.com/v1beta/files/bad1",
+							mimeType: "video/mp4",
+							state: "PROCESSING",
+							expirationTime: "2099-01-01T00:00:00Z",
+						},
+					});
+				}
+				return Response.json({
+					file: {
+						name: "files/bad1",
+						uri: "https://generativelanguage.googleapis.com/v1beta/files/bad1",
+						mimeType: "video/mp4",
+						state: "FAILED",
+						expirationTime: "2099-01-01T00:00:00Z",
+						error: { message: "bad codec" },
+					},
+				});
+			},
+			{ pollInitialDelayMs: 0, pollMaxDelayMs: 0 },
+		);
+		await expect(failingClient!.upload({ bytes: new Uint8Array([1, 2, 3]), mimeType: "video/mp4" })).rejects.toThrow(
+			/bad codec/,
+		);
+
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-pfiles-"));
+		try {
+			const uploadedMimeTypes: string[] = [];
+			const cache = new ProviderFileCache(path.join(tempDir, "cache.json"), { saveDebounceMs: 10_000 });
+			const manager = new ProviderFileManager(cache, async () => "cred-1", [
+				() => ({
+					provider: "google",
+					supportedMediaTypes: ["image", "audio", "video_data"],
+					upload: async req => {
+						uploadedMimeTypes.push(req.mimeType);
+						return {
+							provider: "google",
+							id: "files/bigvid",
+							uri: "https://generativelanguage.googleapis.com/v1beta/files/bigvid",
+							mimeType: req.mimeType,
+							bytes: req.bytes.byteLength,
+							expiresAt: Date.now() + 3_600_000,
+							delete: { method: "DELETE", url: "https://generativelanguage.googleapis.com/v1beta/files/bigvid" },
+						};
+					},
+					delete: async () => {},
+				}),
+			]);
+
+			const smallAudio: AudioContent = {
+				type: "audio",
+				data: Buffer.alloc(10, 1).toBase64(),
+				mimeType: "audio/mpeg",
+			};
+			const bigImage = { type: "image" as const, data: Buffer.alloc(500, 2).toBase64(), mimeType: "image/png" };
+			const bigVideo: VideoDataContent = {
+				type: "video_data",
+				data: Buffer.alloc(200, 3).toBase64(),
+				mimeType: "video/mp4",
+			};
+			const sourceContext: Context = {
+				messages: [{ role: "user", content: [smallAudio, bigImage, bigVideo], timestamp: 1 }],
+			};
+
+			const decorated = await manager.decorateContext(sourceContext, model, {
+				minBytes: 100,
+				onlyTypes: ["audio", "video_data"],
+			});
+			expect(uploadedMimeTypes).toEqual(["video/mp4"]);
+			const originalMsg = sourceContext.messages[0]!;
+			const decoratedMsg = decorated.messages[0]!;
+			if (originalMsg.role !== "user" || !Array.isArray(originalMsg.content)) throw new Error("expected user");
+			if (decoratedMsg.role !== "user" || !Array.isArray(decoratedMsg.content)) throw new Error("expected user");
+			expect((originalMsg.content[2] as VideoDataContent).providerFile).toBeUndefined();
+			expect((decoratedMsg.content[0] as AudioContent).providerFile).toBeUndefined();
+			expect((decoratedMsg.content[1] as { providerFile?: unknown }).providerFile).toBeUndefined();
+			expect((decoratedMsg.content[2] as VideoDataContent).providerFile).toMatchObject({
+				provider: "google",
+				uri: "https://generativelanguage.googleapis.com/v1beta/files/bigvid",
+			});
+
+			// Calling decorateContext without onlyTypes also uploads fresh video_data even though model.input lists "video".
+			const freshVideo: VideoDataContent = {
+				type: "video_data",
+				data: Buffer.alloc(200, 9).toBase64(),
+				mimeType: "video/mp4",
+			};
+			const unfilteredContext: Context = {
+				messages: [{ role: "user", content: [freshVideo], timestamp: 2 }],
+			};
+			const decoratedUnfiltered = await manager.decorateContext(unfilteredContext, model, { minBytes: 100 });
+			manager.save();
+			expect(uploadedMimeTypes).toEqual(["video/mp4", "video/mp4"]);
+			const unfilteredMsg = decoratedUnfiltered.messages[0]!;
+			if (unfilteredMsg.role !== "user" || !Array.isArray(unfilteredMsg.content)) throw new Error("expected user");
+			expect((unfilteredMsg.content[0] as VideoDataContent).providerFile).toMatchObject({
+				provider: "google",
+				uri: "https://generativelanguage.googleapis.com/v1beta/files/bigvid",
+			});
+		} finally {
+			await removeWithRetries(tempDir);
+		}
+	});
+
+	it("starts a fresh upload when an earlier waiter aborts the in-flight upload", async () => {
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-pfiles-abort-"));
+		try {
+			const model = geminiModel();
+			const cache = new ProviderFileCache(path.join(tempDir, "cache.json"), { saveDebounceMs: 10_000 });
+			let attempt = 0;
+			const firstStarted = Promise.withResolvers<void>();
+			const manager = new ProviderFileManager(cache, async () => "cred-abort", [
+				() => ({
+					provider: "google",
+					supportedMediaTypes: ["image", "audio", "video_data"],
+					upload: async req => {
+						const current = ++attempt;
+						if (current === 1) {
+							firstStarted.resolve();
+							const aborted = Promise.withResolvers<never>();
+							req.signal?.addEventListener("abort", () => aborted.reject(new Error("aborted upload 1")), {
+								once: true,
+							});
+							return await aborted.promise;
+						}
+						return {
+							provider: "google",
+							id: `files/attempt-${current}`,
+							uri: `https://generativelanguage.googleapis.com/v1beta/files/attempt-${current}`,
+							mimeType: req.mimeType,
+							bytes: req.bytes.byteLength,
+							expiresAt: Date.now() + 3_600_000,
+							delete: {
+								method: "DELETE",
+								url: `https://generativelanguage.googleapis.com/v1beta/files/attempt-${current}`,
+							},
+						};
+					},
+					delete: async () => {},
+				}),
+			]);
+
+			const video: VideoDataContent = {
+				type: "video_data",
+				data: Buffer.alloc(128, 4).toBase64(),
+				mimeType: "video/mp4",
+			};
+			const context: Context = { messages: [{ role: "user", content: [video], timestamp: 1 }] };
+			const abortController = new AbortController();
+			const firstPromise = manager.decorateContext(context, model, { signal: abortController.signal });
+			await firstStarted.promise;
+			abortController.abort();
+			await expect(firstPromise).rejects.toThrow(/aborted/i);
+
+			const second = await manager.decorateContext(context, model);
+			const msg = second.messages[0];
+			if (msg?.role !== "user" || !Array.isArray(msg.content)) throw new Error("expected decorated user message");
+			expect(attempt).toBe(2);
+			expect((msg.content[0] as VideoDataContent).providerFile?.uri).toBe(
+				"https://generativelanguage.googleapis.com/v1beta/files/attempt-2",
+			);
+		} finally {
+			await removeWithRetries(tempDir);
+		}
+	});
+
+	it("gates Gemini auto-upload by setting, handles per-request budget overflow, and restricts audio/video uploads to supported wires", async () => {
+		const officialGemini = geminiModel();
+		const customGemini = buildModel({
+			id: "gemini-4-neon",
+			name: "gemini-4-neon",
+			api: "google-generative-ai",
+			provider: "google",
+			baseUrl: "https://proxy.example.invalid/v1beta",
+			reasoning: true,
+			input: ["text", "image", "audio", "video"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 1_000_000,
+			maxTokens: 65_536,
+		});
+		expect(mediaCeilingBytesForModel(officialGemini)).toBe(MAX_INLINE_MEDIA_BYTES);
+		expect(mediaCeilingBytesForModel(officialGemini, { allowGeminiFilesUpload: true })).toBe(
+			MAX_GEMINI_MEDIA_UPLOAD_BYTES,
+		);
+		expect(mediaCeilingBytesForModel(customGemini, { allowGeminiFilesUpload: true })).toBe(MAX_INLINE_MEDIA_BYTES);
+
+		const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-live-media-"));
+		let uploadCount = 0;
+		const fetchSpy = spyOn(globalThis, "fetch").mockImplementation((async (input: string | URL | Request) => {
+			const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+			if (url === "https://generativelanguage.googleapis.com/upload/v1beta/files") {
+				uploadCount++;
+				return new Response(null, {
+					status: 200,
+					headers: { "X-Goog-Upload-URL": `https://upload.example/session-${uploadCount}` },
+				});
+			}
+			if (url.startsWith("https://upload.example/session-")) {
+				const idx = uploadCount;
+				return Response.json({
+					file: {
+						name: `files/bigvid${idx}`,
+						uri: `https://generativelanguage.googleapis.com/v1beta/files/bigvid${idx}`,
+						mimeType: "video/mp4",
+						state: "ACTIVE",
+						expirationTime: "2099-01-01T00:00:00Z",
+					},
+				});
+			}
+			if (url === "https://api.openai.com/v1/files") {
+				uploadCount++;
+				return Response.json({
+					id: `file-openai-${uploadCount}`,
+					bytes: 4,
+					status: "processed",
+				});
+			}
+			return new Response(null, { status: 404 });
+		}) as typeof globalThis.fetch);
+
+		const disabledService = new LiveImageUrlService(
+			Settings.isolated({ "images.urls.enabled": false }, { agentDir: tempDir }),
+			() => tempDir,
+			async () => "test-goog-key",
+		);
+		const optInService = new LiveImageUrlService(
+			Settings.isolated(
+				{ "images.urls.enabled": false, "media.geminiFilesAutoUpload": true },
+				{ agentDir: tempDir },
+			),
+			() => tempDir,
+			async () => "test-goog-key",
+		);
+		const providerFilesService = new LiveImageUrlService(
+			Settings.isolated(
+				{ "images.urls.enabled": true, "images.urls.backends": ["provider-files"] },
+				{ agentDir: tempDir },
+			),
+			() => tempDir,
+			async () => "test-cred",
+		);
+		try {
+			const bigVideo: VideoDataContent = {
+				type: "video_data",
+				data: Buffer.alloc(16 * 1024 * 1024, 5).toBase64(),
+				mimeType: "video/mp4",
+			};
+			const bigContext: Context = { messages: [{ role: "user", content: [bigVideo], timestamp: 1 }] };
+
+			// Default opt-out never uploads to Gemini Files when images.urls.enabled is false.
+			expect(await disabledService.decorateContext(bigContext, officialGemini)).toBe(bigContext);
+			expect(uploadCount).toBe(0);
+
+			// With media.geminiFilesAutoUpload enabled, a >20 MiB encoded video auto-uploads and keeps providerFile on fallback.
+			const decoratedBig = await optInService.decorateContext(bigContext, officialGemini);
+			expect(uploadCount).toBe(1);
+			const bigMsg1 = decoratedBig.messages[0];
+			if (bigMsg1?.role !== "user" || !Array.isArray(bigMsg1.content)) throw new Error("expected decorated message");
+			expect((bigMsg1.content[0] as VideoDataContent).providerFile?.uri).toBe(
+				"https://generativelanguage.googleapis.com/v1beta/files/bigvid1",
+			);
+			expect(await optInService.fallbackContext(decoratedBig, officialGemini)).toBe(decoratedBig);
+
+			// Two clips individually under 15 MiB raw (~13.3M & ~14.7M base64) overflow 20 MiB combined: upload largest only.
+			const mediumClip: VideoDataContent = {
+				type: "video_data",
+				data: Buffer.alloc(10 * 1024 * 1024, 7).toBase64(),
+				mimeType: "video/mp4",
+			};
+			const largerClip: VideoDataContent = {
+				type: "video_data",
+				data: Buffer.alloc(11 * 1024 * 1024, 8).toBase64(),
+				mimeType: "video/mp4",
+			};
+			const combinedContext: Context = {
+				messages: [{ role: "user", content: [mediumClip, largerClip], timestamp: 2 }],
+			};
+			const decoratedCombined = await optInService.decorateContext(combinedContext, officialGemini);
+			expect(uploadCount).toBe(2);
+			const combinedMsg = decoratedCombined.messages[0];
+			if (combinedMsg?.role !== "user" || !Array.isArray(combinedMsg.content))
+				throw new Error("expected combined message");
+			expect((combinedMsg.content[0] as VideoDataContent).providerFile).toBeUndefined();
+			expect((combinedMsg.content[1] as VideoDataContent).providerFile?.uri).toBe(
+				"https://generativelanguage.googleapis.com/v1beta/files/bigvid2",
+			);
+
+			// Combined inline restoration still exceeds budget, so fallback preserves providerFile.
+			expect(await optInService.fallbackContext(decoratedCombined, officialGemini)).toBe(decoratedCombined);
+
+			// A single 10 MiB clip fits the inline budget on fallback, restores inline, and invalidates its cached handle.
+			const singleContext: Context = { messages: [{ role: "user", content: [mediumClip], timestamp: 3 }] };
+			const uploadedSingle = await providerFilesService.decorateContext(singleContext, officialGemini);
+			expect(uploadCount).toBe(3);
+			const restoredSingle = await providerFilesService.fallbackContext(uploadedSingle, officialGemini);
+			const restoredMsg = restoredSingle.messages[0];
+			if (restoredMsg?.role !== "user" || !Array.isArray(restoredMsg.content))
+				throw new Error("expected restored message");
+			expect((restoredMsg.content[0] as VideoDataContent).providerFile).toBeUndefined();
+			expect((restoredMsg.content[0] as VideoDataContent).data).toBe(mediumClip.data);
+
+			const reuploadedSingle = await providerFilesService.decorateContext(restoredSingle, officialGemini);
+			expect(uploadCount).toBe(4);
+			const reuploadedMsg = reuploadedSingle.messages[0];
+			if (reuploadedMsg?.role !== "user" || !Array.isArray(reuploadedMsg.content))
+				throw new Error("expected reuploaded message");
+			expect((reuploadedMsg.content[0] as VideoDataContent).providerFile?.uri).toBe(
+				"https://generativelanguage.googleapis.com/v1beta/files/bigvid4",
+			);
+
+			// OpenAI Responses files client declares image-only wire support: never upload audio/video even if model lists them.
+			const openAiAudioVideoModel = buildModel({
+				id: "gpt-4.1",
+				name: "GPT 4.1",
+				api: "openai-responses",
+				provider: "openai",
+				baseUrl: "https://api.openai.com/v1",
+				reasoning: false,
+				input: ["text", "image", "audio", "video"],
+				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+				contextWindow: 128_000,
+				maxTokens: 4096,
+			});
+			const mixedContext: Context = {
+				messages: [
+					{
+						role: "user",
+						content: [
+							{ type: "image", data: Buffer.from([1, 2, 3]).toBase64(), mimeType: "image/png" },
+							{ type: "audio", data: Buffer.from([4, 5, 6]).toBase64(), mimeType: "audio/mpeg" },
+							{ type: "video_data", data: Buffer.from([7, 8, 9]).toBase64(), mimeType: "video/mp4" },
+						],
+						timestamp: 4,
+					},
+				],
+			};
+			const openAiDecorated = await providerFilesService.decorateContext(mixedContext, openAiAudioVideoModel);
+			expect(uploadCount).toBe(5);
+			const openAiMsg = openAiDecorated.messages[0];
+			if (openAiMsg?.role !== "user" || !Array.isArray(openAiMsg.content)) throw new Error("expected openai msg");
+			expect((openAiMsg.content[0] as { providerFile?: { id?: string } }).providerFile?.id).toBe("file-openai-5");
+			expect((openAiMsg.content[1] as AudioContent).providerFile).toBeUndefined();
+			expect((openAiMsg.content[2] as VideoDataContent).providerFile).toBeUndefined();
+		} finally {
+			disabledService.dispose();
+			optInService.dispose();
+			providerFilesService.dispose();
+			fetchSpy.mockRestore();
+			await removeWithRetries(tempDir);
+		}
 	});
 });
 

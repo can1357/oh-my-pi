@@ -8,7 +8,7 @@
  * identity (e.g. Anthropic's resize memo) stay warm.
  */
 
-import type { Context, ImageContent, Message, Model, UserContentBlock } from "@oh-my-pi/pi-ai";
+import type { Context, ImageContent, MediaContent, Message, Model, UserContentBlock } from "@oh-my-pi/pi-ai";
 import { rejectsRemoteImageUrls } from "@oh-my-pi/pi-catalog/compat/remote-image-urls";
 
 /** Responses/Chat APIs whose `image_url` accepts arbitrary https URLs. */
@@ -45,13 +45,13 @@ function isImageBearing(message: Message): message is ImageBearingMessage {
 	return message.role === "user" || message.role === "developer" || message.role === "toolResult";
 }
 
-function mapContextImages(context: Context, mapBlock: (block: ImageContent) => ImageContent): Context {
+function mapContextMedia(context: Context, mapBlock: (block: MediaContent) => MediaContent): Context {
 	let messagesChanged = false;
 	const messages = context.messages.map(message => {
 		if (!isImageBearing(message) || !Array.isArray(message.content)) return message;
 		let contentChanged = false;
 		const content = message.content.map((block): UserContentBlock => {
-			if (block.type !== "image") return block;
+			if (block.type !== "image" && block.type !== "audio" && block.type !== "video_data") return block;
 			const next = mapBlock(block);
 			if (next !== block) contentChanged = true;
 			return next;
@@ -68,8 +68,8 @@ function mapContextImages(context: Context, mapBlock: (block: ImageContent) => I
  * block (by identity) to its stable URL, or `undefined` to leave it inline.
  */
 export function decorateContextImages(context: Context, urlFor: (block: ImageContent) => string | undefined): Context {
-	return mapContextImages(context, block => {
-		if (block.url || block.providerFile) return block;
+	return mapContextMedia(context, block => {
+		if (block.type !== "image" || block.url || block.providerFile) return block;
 		const url = urlFor(block);
 		return url ? { ...block, url } : block;
 	});
@@ -78,9 +78,9 @@ export function decorateContextImages(context: Context, urlFor: (block: ImageCon
 /** Attach provider-native file references without disturbing independent URL mirrors. */
 export function decorateContextProviderFiles(
 	context: Context,
-	referenceFor: (block: ImageContent) => ImageContent["providerFile"] | undefined,
+	referenceFor: (block: MediaContent) => MediaContent["providerFile"] | undefined,
 ): Context {
-	return mapContextImages(context, block => {
+	return mapContextMedia(context, block => {
 		if (block.url) return block;
 		const providerFile = referenceFor(block);
 		if (!providerFile || providerFile === block.providerFile) return block;
@@ -90,19 +90,32 @@ export function decorateContextProviderFiles(
 
 /** True when any user/developer/toolResult message carries an image block. */
 export function contextHasImages(context: Context): boolean {
-	return someContextImage(context, () => true);
+	return someContextMedia(context, block => block.type === "image");
+}
+
+/**
+ * Strip `providerFile` references from media blocks without touching URL mirrors,
+ * restoring inline bytes when falling back from rejected provider files without URL backends.
+ */
+export function inlineProviderFileBlocks(context: Context): Context {
+	return mapContextMedia(context, block => {
+		if (!block.providerFile) return block;
+		const { providerFile: _providerFile, ...rest } = block;
+		return rest;
+	});
 }
 
 /**
  * Rewrite a decorated context back to pure inline base64 for a provider
- * retry: URLs are dropped, and URL-only placeholder blocks (lazy frames with
- * empty `data`) are filled through `resolveData`. A placeholder whose bytes
- * cannot be produced becomes a text note rather than an empty image the
- * provider would reject.
+ * retry: URLs on images are dropped, and URL-only placeholder blocks (lazy
+ * frames with empty `data`) are filled through `resolveData`. External `url`
+ * properties on audio/video blocks without `providerFile` stay untouched.
+ * A placeholder whose bytes cannot be produced becomes a text note rather than
+ * an empty image the provider would reject.
  */
 export async function inlineContextImages(
 	context: Context,
-	resolveData: (block: ImageContent) => Promise<string | null>,
+	resolveData: (block: MediaContent) => Promise<string | null>,
 ): Promise<Context> {
 	let messagesChanged = false;
 	const messages = await Promise.all(
@@ -111,8 +124,14 @@ export async function inlineContextImages(
 			let contentChanged = false;
 			const content = await Promise.all(
 				message.content.map(async (block): Promise<UserContentBlock> => {
-					if (block.type !== "image" || (!block.url && !block.providerFile)) return block;
+					if (block.type === "text" || block.type === "video") return block;
+					if (block.type !== "image" && !block.providerFile) return block;
+					if (block.type === "image" && !block.url && !block.providerFile) return block;
 					contentChanged = true;
+					if (block.type !== "image") {
+						const { providerFile: _providerFile, ...rest } = block;
+						return rest;
+					}
 					const { url: _url, providerFile: _providerFile, ...rest } = block;
 					if (rest.data.length > 0) return rest;
 					const data = await resolveData(block);
@@ -128,22 +147,25 @@ export async function inlineContextImages(
 	return messagesChanged ? { ...context, messages } : context;
 }
 
-/** True when any outgoing image block carries a provider-native reference. */
+/** True when any outgoing media block carries a provider-native reference. */
 export function contextHasProviderFiles(context: Context): boolean {
-	return someContextImage(context, block => block.providerFile !== undefined);
+	return someContextMedia(context, block => block.providerFile !== undefined);
 }
 
 /** True when any outgoing image block carries a URL mirror. */
 export function contextHasImageUrls(context: Context): boolean {
-	return someContextImage(context, block => block.url !== undefined);
+	return someContextMedia(context, block => block.type === "image" && block.url !== undefined);
 }
 
-/** True when an image block of any user/developer/toolResult message satisfies `matches`. */
-function someContextImage(context: Context, matches: (block: ImageContent) => boolean): boolean {
+/** True when an image/audio/video_data block of any user/developer/toolResult message satisfies `matches`. */
+function someContextMedia(context: Context, matches: (block: MediaContent) => boolean): boolean {
 	return context.messages.some(
 		message =>
 			isImageBearing(message) &&
 			Array.isArray(message.content) &&
-			message.content.some(block => block.type === "image" && matches(block)),
+			message.content.some(
+				block =>
+					(block.type === "image" || block.type === "audio" || block.type === "video_data") && matches(block),
+			),
 	);
 }
