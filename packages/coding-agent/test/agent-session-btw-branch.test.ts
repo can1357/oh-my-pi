@@ -90,7 +90,9 @@ async function btwSession({ inMemory, model, onBranch }: BtwOptions = {}) {
 function branch(session: AgentSession, question = "question", sessionId?: string, images?: ImageContent[]) {
 	const { sessionManager } = session;
 	const leafId = sessionManager.getLeafId()!;
-	return session.branchFromBtw(question, btwAssistant(), leafId, sessionId ?? sessionManager.getSessionId(), images);
+	return session.branchFromBtw(question, btwAssistant(), leafId, sessionId ?? sessionManager.getSessionId(), {
+		images,
+	});
 }
 
 afterEach(async () => {

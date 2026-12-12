@@ -2,7 +2,16 @@ import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AudioContent, Context, Model, VideoDataContent } from "@oh-my-pi/pi-ai";
+import * as videoModule from "@oh-my-pi/pi-coding-agent/utils/video";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type {
+	AudioContent,
+	Context,
+	ImageContent,
+	Model,
+	VideoDataContent,
+	VideoReferenceContent,
+} from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { LiveImageUrlService } from "@oh-my-pi/pi-coding-agent/blob-broker/live-service";
@@ -16,6 +25,10 @@ import { resolveBlobRefsInEntriesSync } from "@oh-my-pi/pi-coding-agent/session/
 import { prepareEntryForPersistence } from "@oh-my-pi/pi-coding-agent/session/session-persistence";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
+import { renderAttachmentSourceNotice } from "@oh-my-pi/pi-coding-agent/session/attachment-source-notice";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { toRestoredQueuedMessage } from "@oh-my-pi/pi-coding-agent/session/queued-messages";
+import { tagImageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
 import {
 	type AudioInputTarget,
 	audioInputTargetForModel,
@@ -29,9 +42,9 @@ import {
 import {
 	MAX_GEMINI_MEDIA_UPLOAD_BYTES,
 	MAX_INLINE_MEDIA_BYTES,
-	MediaSizeLimitError,
 	mediaCeilingBytesForModel,
 	probeVideo,
+	MediaSizeLimitError,
 	sliceVideoBuffer,
 } from "@oh-my-pi/pi-coding-agent/utils/video";
 import { $which, removeWithRetries } from "@oh-my-pi/pi-utils";
@@ -481,6 +494,166 @@ describe.skipIf(!hasFfmpeg)("audio utils and ReadTool audio/video contracts", ()
 		expect(endSec).toBeLessThan(20);
 		const fitted = await sliceVideoBuffer(noisyPath, startSec, endSec, cap);
 		expect(fitted.buffer.length).toBeLessThanOrEqual(cap);
+	});
+
+	it("materializes video attachments for native video models, preserves gpt-6.3-astra references, and falls back to contact sheets", async () => {
+		const preview: ImageContent = { type: "image", data: "cG5n", mimeType: "image/png" };
+		const meta = await probeVideo(mp4Path);
+		const tagged = tagImageAttachmentSource(preview, mp4Path, "video", {
+			metadata: {
+				durationSeconds: meta.durationSec,
+				width: meta.width,
+				height: meta.height,
+				sourceFps: meta.fps,
+				hasAudio: meta.audioCodec !== undefined,
+			},
+		});
+		const notice = renderAttachmentSourceNotice(tagged, 1);
+		expect(notice?.details.videoMetadata?.durationSeconds).toBeGreaterThan(3);
+		const history: AgentMessage[] = [
+			{
+				role: "custom",
+				customType: notice!.customType,
+				content: notice!.content,
+				details: notice!.details,
+				display: false,
+				attribution: "user",
+				timestamp: 1,
+			},
+			{
+				role: "user",
+				content: [{ type: "text", text: "Check clip" }, tagged],
+				timestamp: 2,
+			},
+		];
+
+		const gemini = geminiModel();
+		const geminiLlm = convertToLlm(history, gemini);
+		const materialized = await normalizeProviderContextMediaForModel({ messages: geminiLlm }, gemini);
+		const gemUser = materialized.messages.find(m => m.role === "user");
+		expect(gemUser && Array.isArray(gemUser.content) ? gemUser.content[1] : undefined).toMatchObject({
+			type: "video_data",
+			mimeType: "video/mp4",
+			sourcePath: mp4Path,
+			preview,
+			hasAudio: true,
+		});
+
+		const astra = buildModel({
+			id: "gpt-6.3-astra",
+			name: "gpt-6.3-astra",
+			api: "openai-responses",
+			provider: "openai",
+			baseUrl: "https://api.openai.com/v1",
+			reasoning: true,
+			input: ["text", "image", "audio"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 1_000_000,
+			maxTokens: 65_536,
+			compat: { supportsVideoRead: true },
+		});
+		const astraNormalized = await normalizeProviderContextMediaForModel(
+			{ messages: convertToLlm(history, astra) },
+			astra,
+		);
+		const astraUser = astraNormalized.messages.find(m => m.role === "user");
+		expect(astraUser && Array.isArray(astraUser.content) ? astraUser.content[1] : undefined).toMatchObject({
+			type: "video",
+			sourcePath: mp4Path,
+			preview,
+		});
+
+		const claude = buildModel({
+			id: "claude-sonnet-4-6",
+			name: "claude-sonnet-4-6",
+			api: "anthropic-messages",
+			provider: "anthropic",
+			baseUrl: "https://api.anthropic.com",
+			reasoning: true,
+			input: ["text", "image"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 16_384,
+		});
+		const claudeLlm = convertToLlm(history, claude);
+		const claudeUser = claudeLlm.find(m => m.role === "user");
+		expect(claudeUser && Array.isArray(claudeUser.content) ? claudeUser.content[1] : undefined).toEqual(tagged);
+
+		// Missing backing file leaves VideoReferenceContent + preview untouched so vision-guard degrades cleanly.
+		const missingRef: VideoReferenceContent = {
+			type: "video",
+			videoId: "vid_missing",
+			sourcePath: path.join(testDir, "missing.mp4"),
+			mimeType: "video/mp4",
+			preview,
+		};
+		const missingCtx: Context = {
+			messages: [{ role: "user", content: [{ type: "text", text: "watch" }, missingRef], timestamp: 3 }],
+		};
+		expect(await normalizeProviderContextMediaForModel(missingCtx, gemini)).toBe(missingCtx);
+	});
+
+	it("reuses materialized video blocks across requests and does not retry a video that cannot be materialized", async () => {
+		const gemini = geminiModel();
+		const contextFor = (ref: VideoReferenceContent): Context => ({
+			messages: [{ role: "user", content: [{ type: "text", text: "watch" }, ref], timestamp: 1 }],
+		});
+		const blocksOf = (ctx: Context) => {
+			const user = ctx.messages[0];
+			if (user?.role !== "user" || !Array.isArray(user.content)) throw new Error("expected user content");
+			return user.content;
+		};
+		const mkvRef: VideoReferenceContent = {
+			type: "video",
+			videoId: "vid_mkv",
+			sourcePath: mkvPath,
+			mimeType: "video/x-matroska",
+		};
+		const first = blocksOf(await normalizeProviderContextMediaForModel(contextFor(mkvRef), gemini));
+		const second = blocksOf(await normalizeProviderContextMediaForModel(contextFor(mkvRef), gemini));
+		expect(first[1]).toMatchObject({ type: "video_data", mimeType: "video/mp4", sourcePath: mkvPath });
+		expect(second[1]).toBe(first[1]);
+
+		const brokenPath = path.join(testDir, "broken.mkv");
+		await Bun.write(brokenPath, "not a video");
+		const brokenRef: VideoReferenceContent = { ...mkvRef, videoId: "vid_broken", sourcePath: brokenPath };
+		const remuxSpy = spyOn(videoModule, "remuxVideoToMp4Buffer");
+		try {
+			const brokenCtx = contextFor(brokenRef);
+			expect(await normalizeProviderContextMediaForModel(brokenCtx, gemini)).toBe(brokenCtx);
+			expect(await normalizeProviderContextMediaForModel(brokenCtx, gemini)).toBe(brokenCtx);
+			expect(remuxSpy).toHaveBeenCalledTimes(1);
+		} finally {
+			remuxSpy.mockRestore();
+		}
+	});
+
+	it("tells the model when a materialized video had to be re-encoded", async () => {
+		const reencodedPath = path.join(testDir, "reencoded.mkv");
+		await fs.copyFile(mkvPath, reencodedPath);
+		const remuxSpy = spyOn(videoModule, "remuxVideoToMp4Buffer").mockResolvedValue({
+			buffer: Buffer.from(await Bun.file(mp4Path).bytes()),
+			mimeType: "video/mp4",
+			reencoded: true,
+		});
+		try {
+			const ref: VideoReferenceContent = {
+				type: "video",
+				videoId: "vid_reencoded",
+				sourcePath: reencodedPath,
+				mimeType: "video/x-matroska",
+			};
+			const normalized = await normalizeProviderContextMediaForModel(
+				{ messages: [{ role: "user", content: [ref], timestamp: 1 }] },
+				geminiModel(),
+			);
+			const user = normalized.messages[0];
+			if (user?.role !== "user" || !Array.isArray(user.content)) throw new Error("expected user content");
+			expect(user.content.map(block => block.type)).toEqual(["text", "video_data"]);
+			expect(user.content[0]).toMatchObject({ text: expect.stringContaining(`${reencodedPath} was re-encoded`) });
+		} finally {
+			remuxSpy.mockRestore();
+		}
 	});
 
 	it("remuxes non-mp4 containers to MP4 for native video reads", async () => {
@@ -1049,5 +1222,24 @@ describe("session persistence for native media", () => {
 		} finally {
 			await removeWithRetries(tempDir);
 		}
+	});
+});
+
+describe("queued audio restore contract", () => {
+	it("restores audio blocks and metadata via toRestoredQueuedMessage", () => {
+		const audio: AudioContent = {
+			type: "audio",
+			data: Buffer.from("audio").toBase64(),
+			mimeType: "audio/mpeg",
+			durationSeconds: 3,
+		};
+		const restored = toRestoredQueuedMessage({
+			role: "user",
+			content: [audio],
+			timestamp: 1,
+		});
+		expect(restored.text).toBe("[Audio]");
+		expect(restored.richText).toEqual([{ type: "audio", n: 1 }]);
+		expect(restored.audios).toEqual([audio]);
 	});
 });

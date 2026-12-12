@@ -69,7 +69,10 @@ describe("InputController escape behavior", () => {
 	it("runs /btw as a builtin side request instead of steering the active stream", async () => {
 		const t = setup({ session: { isStreaming: true } });
 		await t.submit("/btw why is it doing that?");
-		expect(t.fn.handleBtwCommand).toHaveBeenCalledWith("why is it doing that?", undefined);
+		expect(t.fn.handleBtwCommand).toHaveBeenCalledWith(
+			"why is it doing that?",
+			expect.objectContaining({ images: undefined }),
+		);
 		expect(t.session.prompt).not.toHaveBeenCalled();
 		expect(t.addToHistory.mock.calls.map(([text]) => text)).toContain("/btw why is it doing that?");
 	});

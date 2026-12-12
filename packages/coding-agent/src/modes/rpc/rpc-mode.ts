@@ -328,7 +328,7 @@ export async function runRpcSkillCommand(
 	onPromptQueued?: (queued: readonly AgentMessage[]) => void,
 ): Promise<boolean> {
 	const built = prebuilt ?? (await session.buildUserSkillPrompt(invocation.skill, invocation));
-	return session.promptCustomMessage(createSkillPromptMessage(built, images), {
+	return session.promptCustomMessage(createSkillPromptMessage(built, { images }), {
 		streamingBehavior,
 		queueChipText: built.details.prompt,
 		onPromptAdmitted,

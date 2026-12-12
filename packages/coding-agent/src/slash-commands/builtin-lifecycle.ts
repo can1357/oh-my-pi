@@ -1,7 +1,7 @@
-import { clearSubmittedText, refuseImages, restoreDetachedDraft, runWithDetachedDraft } from "./helpers/draft";
+import { clearSubmittedText, refuseAttachments, restoreDetachedDraft, runWithDetachedDraft } from "./helpers/draft";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { DraftAttachments } from "../ui/composer/attachments";
 import { CompactionCancelledError, ManualCompactionNoOpError } from "@oh-my-pi/pi-agent-core/compaction";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, logger, setProjectDir } from "@oh-my-pi/pi-utils";
@@ -129,7 +129,7 @@ async function handleCompact(command: ParsedSlashCommand, runtime: SlashCommandR
 
 async function handleCompactTui(command: ParsedSlashCommand, runtime: TuiSlashCommandRuntime): Promise<void> {
 	const parsed = parseCompactionCommand(command);
-	if (!("error" in parsed) && parsed.mode === "handoff" && refuseImages(command, runtime)) return;
+	if (!("error" in parsed) && parsed.mode === "handoff" && refuseAttachments(command, runtime)) return;
 	clearSubmittedText(runtime);
 	if ("error" in parsed) {
 		runtime.ctx.showWarning(parsed.error);
@@ -140,12 +140,7 @@ async function handleCompactTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 	// A switch still applying (or rolling back) decides which conversation is live.
 	if (origin && ctx.session.isSessionTransitioning) await ctx.session.waitForSessionTransition();
 	if (origin && !continuesConversation(ctx.sessionManager, origin)) {
-		restoreDetachedDraft(
-			ctx.composer,
-			runtime.input?.richText ?? command.text,
-			runtime.input?.images,
-			runtime.input?.imageLinks,
-		);
+		restoreDetachedDraft(ctx.composer, runtime.input?.richText ?? command.text, runtime.input);
 		ctx.showWarning(`Conversation changed before /${command.name} ran; returned it to the editor`);
 		return;
 	}
@@ -192,10 +187,10 @@ function commandText(command: ParsedSlashCommand): string {
 
 /** TUI handler for a command that takes its whole draft, images included; an unsent draft returns to the editor. */
 function wholeDraftHandler(
-	run: (ctx: InteractiveModeContext, text: string, images: ImageContent[] | undefined) => Promise<boolean>,
+	run: (ctx: InteractiveModeContext, text: string, attachments: DraftAttachments | undefined) => Promise<boolean>,
 ): SlashCommandSpec["handleTui"] {
 	return (command, runtime) =>
-		runWithDetachedDraft(command, runtime, () => run(runtime.ctx, commandText(command), runtime.input?.images), {
+		runWithDetachedDraft(command, runtime, () => run(runtime.ctx, commandText(command), runtime.input), {
 			restoreText: true,
 		});
 }
@@ -205,7 +200,7 @@ function textOnlyHandler(
 	run: (ctx: InteractiveModeContext, text: string) => Promise<void>,
 ): SlashCommandSpec["handleTui"] {
 	return async (command, runtime) => {
-		if (refuseImages(command, runtime)) return;
+		if (refuseAttachments(command, runtime)) return;
 		const text = commandText(command);
 		clearSubmittedText(runtime);
 		await run(runtime.ctx, text);
@@ -738,7 +733,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		description: "Ask a side question, or browse this session's BTW history",
 		inlineHint: "[question]",
 		allowArgs: true,
-		handleTui: wholeDraftHandler((ctx, question, images) => ctx.handleBtwCommand(question, images)),
+		handleTui: wholeDraftHandler((ctx, question, attachments) => ctx.handleBtwCommand(question, attachments)),
 	},
 	{
 		name: "tan",
@@ -746,7 +741,7 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		description: "Run a full background agent on tangential work",
 		inlineHint: "<work>",
 		allowArgs: true,
-		handleTui: wholeDraftHandler((ctx, work, images) => ctx.handleTanCommand(work, images)),
+		handleTui: wholeDraftHandler((ctx, work, attachments) => ctx.handleTanCommand(work, attachments?.images)),
 	},
 	{
 		name: "omfg",

@@ -6,6 +6,7 @@ import { type BuiltSkillPromptMessage, getSkillSlashCommandName, parseSkillInvoc
 import { type CustomMessage, SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "../session/messages";
 import type { AgentSession } from "../session/agent-session";
 import type { DroppedPrompt } from "../session/agent-session-types";
+import type { DraftAttachments } from "../ui/composer/attachments";
 import type { InteractiveModeContext } from "./types";
 
 type SkillCommandHost = Pick<
@@ -25,7 +26,7 @@ type SkillPromptMessage = Pick<
 	"customType" | "content" | "display" | "details" | "attribution"
 > & {
 	customType: typeof SKILL_PROMPT_MESSAGE_TYPE;
-	content: string | (TextContent | ImageContent)[];
+	content: string | (TextContent | ImageContent | AudioContent)[];
 	display: true;
 	details: SkillPromptDetails;
 	attribution: "user";
@@ -36,11 +37,9 @@ type SkillPromptOptions = {
 	queueChipText: string;
 };
 
-interface InvokeSkillCommandOptions {
+interface InvokeSkillCommandOptions extends DraftAttachments {
 	propagateErrors?: boolean;
 	queueOnly?: boolean;
-	images?: ImageContent[];
-	imageLinks?: (string | undefined)[];
 	richText?: readonly RichTextPart[];
 	/**
 	 * Paint the built row before the awaited dispatch so a slow preflight (memory
@@ -64,31 +63,45 @@ export interface BuiltSkillCommandPrompt {
 }
 
 /** Keep attachment atoms in the draft even when images arrived through an out-of-band input. */
-export function createSkillPromptMessage(built: BuiltSkillPromptMessage, images?: ImageContent[]): SkillPromptMessage {
+export function createSkillPromptMessage(
+	built: BuiltSkillPromptMessage,
+	attachments?: DraftAttachments,
+): SkillPromptMessage {
+	const images = attachments?.images;
+	const audios = attachments?.audios;
 	let details = built.details;
-	if (images?.length && details.richText) {
-		const slots = new Set<number>();
+	if ((images?.length || audios?.length) && details.richText) {
+		const imageSlots = new Set<number>();
+		const audioSlots = new Set<number>();
 		const collect = (parts: readonly RichTextPart[]): void => {
 			for (const part of parts) {
 				if (typeof part === "string") continue;
 				if (part.type === "paste") collect(flattenRichText(part.content));
-				else if (part.type === "image" || part.type === "video") slots.add(part.n);
+				else if (part.type === "image" || part.type === "video") imageSlots.add(part.n);
+				else if (part.type === "audio") audioSlots.add(part.n);
 			}
 		};
 		collect(details.richText);
 		let richText: RichTextPart[] | undefined;
-		for (let n = 1; n <= images.length; n++) {
-			if (slots.has(n)) continue;
+		for (let n = 1; n <= (images?.length ?? 0); n++) {
+			if (imageSlots.has(n)) continue;
 			richText ??= [...details.richText];
 			if (richText.length) richText.push(" ");
 			richText.push({ type: "image", n });
 		}
+		for (let n = 1; n <= (audios?.length ?? 0); n++) {
+			if (audioSlots.has(n)) continue;
+			richText ??= [...details.richText];
+			if (richText.length) richText.push(" ");
+			richText.push({ type: "audio", n });
+		}
 		if (richText) details = { ...details, richText };
 	}
-	const content: SkillPromptMessage["content"] = images?.length
+	const media = [...(images ?? []), ...(audios ?? [])];
+	const content: SkillPromptMessage["content"] = media.length
 		? built.message
-			? [{ type: "text", text: built.message }, ...images]
-			: images
+			? [{ type: "text", text: built.message }, ...media]
+			: media
 		: built.message;
 	return { customType: SKILL_PROMPT_MESSAGE_TYPE, content, display: true, details, attribution: "user" };
 }
@@ -109,7 +122,7 @@ export async function buildSkillCommandPrompt(
 	},
 	text: string,
 	streamingBehavior: "steer" | "followUp",
-	images?: ImageContent[],
+	attachments?: DraftAttachments,
 	context?: string,
 	richText?: readonly RichTextPart[],
 ): Promise<BuiltSkillCommandPrompt | undefined> {
@@ -129,7 +142,7 @@ export async function buildSkillCommandPrompt(
 			}
 		: parsed;
 	const built = await ctx.session.buildUserSkillPrompt(skill, input);
-	const message = createSkillPromptMessage(built, images);
+	const message = createSkillPromptMessage(built, attachments);
 	return {
 		message,
 		options: {
@@ -161,7 +174,7 @@ export async function submitCliPrompt(
 		ctx,
 		text.slice(commandStart),
 		options.streamingBehavior ?? "steer",
-		options.images,
+		options,
 		text.slice(0, commandStart),
 	);
 	if (built) await ctx.session.promptCustomMessage(built.message, built.options);
@@ -178,14 +191,7 @@ export async function invokeSkillCommandFromText(
 	let optimistic = false;
 	let reachedSession = false;
 	try {
-		const built = await buildSkillCommandPrompt(
-			ctx,
-			text,
-			streamingBehavior,
-			options?.images,
-			undefined,
-			options?.richText,
-		);
+		const built = await buildSkillCommandPrompt(ctx, text, streamingBehavior, options, undefined, options?.richText);
 		if (!built) {
 			restoreUndeliveredList(ctx, text, options);
 			return false;
@@ -231,6 +237,7 @@ function restoreUndeliveredList(
 		text: options.richText ? richTextToPlainCopy(options.richText) : text,
 		...(options.richText && { richText: options.richText }),
 		...(options.images?.length && { images: options.images }),
+		...(options.audios?.length && { audios: options.audios }),
 		followUps: options.followUps,
 	});
 }

@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AudioContent, ImageContent, Message } from "@oh-my-pi/pi-ai";
 import { jsx, type KeyEvent, type PasteEvent, type Signal, signal, untrack } from "@oh-my-pi/pi-tui";
 import { replaceTabs } from "../../utils/text-width";
 import type { RichTextPart, TspMenuEntry } from "@oh-my-pi/pi-wire";
@@ -30,6 +30,7 @@ import { BtwAside, type BtwAsideDelivery, type BtwAsideHandBack, showInAsideCard
 import { TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { copyToClipboard } from "../../utils/clipboard";
 import { BtwHistoryPanel, btwHistorySheet } from "../../ui/overlays/panels/btw-history-panel";
+import type { DraftAttachments } from "../../ui/composer/attachments";
 import { BtwHistoryModel } from "../../ui/overlays/panels/btw-history-panel-model";
 import { btwQuestionText } from "../../ui/overlays/panels/btw-question";
 import { BtwPanel, BtwPanelState } from "../../ui/overlays/panels/btw-panel";
@@ -53,6 +54,7 @@ interface BtwRequest extends BtwTurnStart {
 	abortController: AbortController;
 	question: string;
 	images?: ImageContent[];
+	audios?: AudioContent[];
 	leafId: string | null;
 	sessionId: string;
 	session: AgentViewSession;
@@ -266,9 +268,9 @@ export class BtwController {
 	}
 
 	/** Sends a composer draft to the focused note's topic; false when no follow-up started. */
-	submitFollowUp(question: string, images?: ImageContent[]): Promise<boolean> {
+	submitFollowUp(question: string, attachments?: DraftAttachments): Promise<boolean> {
 		const id = this.#focus.peek();
-		return id === undefined ? Promise.resolve(false) : this.startFollowUp(id, question, undefined, images);
+		return id === undefined ? Promise.resolve(false) : this.startFollowUp(id, question, undefined, attachments);
 	}
 
 	canBranch(): boolean {
@@ -354,8 +356,8 @@ export class BtwController {
 		request.panel.markBranching();
 		try {
 			await this.flush();
-			const { question, sessionId, images } = request;
-			await this.ctx.handleBtwBranch(question, completed.assistantMessage, leafId, sessionId, images);
+			const { question, sessionId, images, audios } = request;
+			await this.ctx.handleBtwBranch(question, completed.assistantMessage, leafId, sessionId, { images, audios });
 			return true;
 		} catch (error) {
 			return this.#error(`Cannot branch /btw: ${toError(error).message}`);
@@ -611,7 +613,10 @@ export class BtwController {
 	/** Puts a message back in front of the composer's draft, with its images. */
 	#restoreDraft(message: BtwSpanMessage): void {
 		const { draft } = message;
-		restoreDetachedDraft(this.ctx.composer, draft.richText ?? draft.text, message.images, draft.imageLinks);
+		restoreDetachedDraft(this.ctx.composer, draft.richText ?? draft.text, {
+			images: message.images,
+			imageLinks: draft.imageLinks && [...draft.imageLinks],
+		});
 	}
 
 	/** Sends messages to main as the user's own, each once the one before was admitted, so they keep their order. */
@@ -625,10 +630,17 @@ export class BtwController {
 		span.starting = true;
 		let started = false;
 		try {
-			started = await this.#start(message.question, span.record?.id, undefined, message.images, undefined, {
-				span,
-				message,
-			});
+			started = await this.#start(
+				message.question,
+				span.record?.id,
+				undefined,
+				{ images: message.images },
+				undefined,
+				{
+					span,
+					message,
+				},
+			);
 		} finally {
 			span.starting = false;
 			if (!started) span.answering = false;
@@ -1022,25 +1034,25 @@ export class BtwController {
 	 * Ask a side question; resolves `false` when no question started and no history opened.
 	 * `title` heads the topic instead of the question, e.g. `/sitrep` rather than its expanded template.
 	 */
-	start(question: string, images?: ImageContent[], title?: string): Promise<boolean> {
-		return this.#start(question, undefined, undefined, images, title);
+	start(question: string, attachments?: DraftAttachments, title?: string): Promise<boolean> {
+		return this.#start(question, undefined, undefined, attachments, title);
 	}
 
 	async startFollowUp(
 		recordId: string,
 		question: string,
 		signal?: AbortSignal,
-		images?: ImageContent[],
+		attachments?: DraftAttachments,
 	): Promise<boolean> {
 		if (!question.trim()) return false;
-		return this.#start(question, recordId, signal, images);
+		return this.#start(question, recordId, signal, attachments);
 	}
 
 	async #start(
 		question: string,
 		recordId?: string,
 		signal?: AbortSignal,
-		images?: ImageContent[],
+		attachments?: DraftAttachments,
 		title?: string,
 		spanTurn?: { span: BtwSpan; message: BtwSpanMessage },
 	): Promise<boolean> {
@@ -1094,11 +1106,12 @@ export class BtwController {
 			this.#activeRequest?.panel.close();
 			const leafId = this.#sessionManager.getLeafId();
 			const request: BtwRequest = {
-				...beginBtwTurn(trimmedQuestion, leafId, previous, images, title),
+				...beginBtwTurn(trimmedQuestion, leafId, previous, attachments, title),
 				panel: new BtwPanelState(title),
 				abortController: new AbortController(),
 				question: trimmedQuestion,
-				images,
+				images: attachments?.images,
+				audios: attachments?.audios,
 				leafId,
 				sessionId,
 				session: viewSession,
@@ -1186,7 +1199,7 @@ export class BtwController {
 			canFollowUp: record => !this.#busy() && !isRunning(record) && !this.#answering(),
 			onFollowUp: (record, question, signal, images) =>
 				historySessionId === this.#sessionManager.getSessionId()
-					? this.startFollowUp(record.id, question, signal, images)
+					? this.startFollowUp(record.id, question, signal, { images })
 					: Promise.resolve(false),
 			onPasteImage: () => this.ctx.handleImagePaste(),
 			onPasteImagePath: path => this.ctx.handleImagePathPaste(path),
@@ -1341,6 +1354,7 @@ export class BtwController {
 			const { replyText, assistantMessage, messages } = await runBtwTurn(request.session, {
 				question: request.question,
 				images: request.images,
+				audios: request.audios,
 				history: request.history,
 				// A span carries its earlier turns whole, lookups included, not only their saved text.
 				...(replay?.length ? { replay: [...replay] } : {}),
@@ -1371,6 +1385,7 @@ export class BtwController {
 					request.images,
 					{ inject: request.injectEnabled, working: true },
 					startedAt,
+					request.audios,
 				),
 				...messages,
 			);

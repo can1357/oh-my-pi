@@ -393,14 +393,15 @@ describe("interactive native input ingress", () => {
 	});
 
 	it.each([
-		["tan", "handleTanCommand"],
-		["btw", "handleBtwCommand"],
+		["tan", "handleTanCommand", [originalImage]],
+		// `/btw` takes the whole draft's attachments.
+		["btw", "handleBtwCommand", expect.objectContaining({ images: [originalImage] })],
 	] as const)(
 		"Enter /%s takes its images out of the composer, so the next draft cannot send them",
-		async (command, handler) => {
+		async (command, handler, attachments) => {
 			const g = gate();
 			const h = await createHarness(() => {});
-			const handle = vi.fn(async (_text: string, _images?: ImageContent[]) => {
+			const handle = vi.fn(async (_text: string, _attachments?: unknown) => {
 				await g.hold();
 				return true;
 			});
@@ -413,9 +414,7 @@ describe("interactive native input ingress", () => {
 				h.editor.setRichText(draftParts(h.editor, "newer [Image #1]"));
 			});
 
-			expect(handle).toHaveBeenCalledWith('fix this block <IMG id="1" path="local://original.png"/>', [
-				originalImage,
-			]);
+			expect(handle).toHaveBeenCalledWith('fix this block <IMG id="1" path="local://original.png"/>', attachments);
 			expect(h.draft()).toEqual({ images: [newerImage], links: ["local://newer.jpg"] });
 			await h.pressSubmit(ENTER);
 			expect(h.prompt).toHaveBeenCalledWith('newer <IMG id="1" path="local://newer.jpg"/>', {

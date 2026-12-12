@@ -18,6 +18,7 @@
 - `read` sends video, and audio to Gemini, OpenRouter and OpenAI-compatible hosts, natively to models that accept it; `path:start-end` reads a clip, and audio is converted to a format the model accepts ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 - Inline audio and video that would push a request past the provider's limit is dropped oldest first, with a note telling the model how to read it again ([#22568](https://github.com/can1357/oh-my-pi/pull/22568) by [@qt715](https://github.com/qt715))
 - `media.geminiFilesAutoUpload` (off by default) uploads audio and video too large to send inline through the Gemini Files API on Google AI Studio ([#22569](https://github.com/can1357/oh-my-pi/pull/22569) by [@qt715](https://github.com/qt715))
+- Videos you paste or `@`-mention are sent natively to models with video input, and Tern previews attached audio and video ([#22570](https://github.com/can1357/oh-my-pi/pull/22570) by [@qt715](https://github.com/qt715))
 
 ### Changed
 
@@ -67,6 +68,7 @@
 - Reopening or switching to a session whose only thinking level came from a temporary retry fallback now uses the configured default thinking level instead of the fallback's ([#19394](https://github.com/can1357/oh-my-pi/pull/19394) by [@eggpeat](https://github.com/eggpeat))
 - Spotlight's compacted view of a fixed-width ASCII table keeps an empty cell in its column instead of shifting later values left ([#22433](https://github.com/can1357/oh-my-pi/pull/22433) by [@eggpeat](https://github.com/eggpeat))
 - Fixed the SDK examples and README quick reference so they work with the published package APIs ([#19192](https://github.com/can1357/oh-my-pi/pull/19192) by [@eggpeat](https://github.com/eggpeat))
+- Audio attachments are no longer lost when a queued prompt is restored, a `/btw` question branches, or you rewind to an earlier prompt ([#22570](https://github.com/can1357/oh-my-pi/pull/22570) by [@qt715](https://github.com/qt715))
 
 ### Removed
 

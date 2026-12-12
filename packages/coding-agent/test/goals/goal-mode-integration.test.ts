@@ -304,7 +304,10 @@ describe("InteractiveMode goal mode integration", () => {
 			},
 			{ clearEditor: false },
 		);
-		mode.composer.setRichText(["later ", { type: "image", n: 1 }], [laterImage], ["file:///later.png"]);
+		mode.composer.setRichText(["later ", { type: "image", n: 1 }], {
+			images: [laterImage],
+			imageLinks: ["file:///later.png"],
+		});
 
 		expect(mode.cancelPendingSubmission()).toBe(true);
 		expect(mode.composer.expandedText()).toBe(

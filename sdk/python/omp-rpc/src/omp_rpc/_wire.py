@@ -1105,6 +1105,8 @@ class BtwHistoryTurn:
     updated_at: int
     images: tuple[ImageContent, ...] | None = None
     """Images attached to the question."""
+    audios: tuple[AudioContent, ...] | None = None
+    """Audio clips attached to the question."""
     error: str | None = None
 
 
@@ -1120,6 +1122,8 @@ class BtwHistoryRecord:
     leaf_id: str | None
     images: tuple[ImageContent, ...] | None = None
     """Images attached to the question."""
+    audios: tuple[AudioContent, ...] | None = None
+    """Audio clips attached to the question."""
     error: str | None = None
     follow_ups: tuple[BtwHistoryTurn, ...] | None = None
 
@@ -2707,6 +2711,7 @@ def parse_btw_history_turn(value: object, path: str = "BtwHistoryTurn") -> BtwHi
         created_at=required(payload, "createdAt", decode_int, path),
         updated_at=required(payload, "updatedAt", decode_int, path),
         images=optional(payload, "images", array(parse_image_content), path),
+        audios=optional(payload, "audios", array(parse_audio_content), path),
         error=optional(payload, "error", decode_str, path),
     )
 
@@ -2722,6 +2727,7 @@ def parse_btw_history_record(value: object, path: str = "BtwHistoryRecord") -> B
         id=required(payload, "id", decode_str, path),
         leaf_id=required(payload, "leafId", nullable(decode_str), path),
         images=optional(payload, "images", array(parse_image_content), path),
+        audios=optional(payload, "audios", array(parse_audio_content), path),
         error=optional(payload, "error", decode_str, path),
         follow_ups=optional(payload, "followUps", array(parse_btw_history_turn), path),
     )

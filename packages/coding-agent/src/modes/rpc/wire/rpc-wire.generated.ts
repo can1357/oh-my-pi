@@ -912,6 +912,8 @@ export interface BtwHistoryTurn {
 	updatedAt: number;
 	/** Images attached to the question. */
 	images?: ImageContent[];
+	/** Audio clips attached to the question. */
+	audios?: AudioContent[];
 	error?: string;
 }
 
@@ -926,6 +928,8 @@ export interface BtwHistoryRecord {
 	leafId: string | null;
 	/** Images attached to the question. */
 	images?: ImageContent[];
+	/** Audio clips attached to the question. */
+	audios?: AudioContent[];
 	error?: string;
 	followUps?: BtwHistoryTurn[];
 }

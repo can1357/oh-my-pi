@@ -148,7 +148,9 @@ describe("structured composer drafts", () => {
 	test("cuts partial chips structurally and remaps sparse image clipboard slots without guessing from plain markers", () =>
 		createRoot(dispose => {
 			const composer = new Composer();
-			composer.setRichText(["[Image #3] ", { type: "image", n: 3 }, " ", secret], [undefined, undefined, image]);
+			composer.setRichText(["[Image #3] ", { type: "image", n: 3 }, " ", secret], {
+				images: [undefined, undefined, image],
+			});
 			const [picture, lock] = composer.chipRanges();
 			expect(picture?.data).toEqual({ type: "image", n: 1 });
 			composer.field.fieldSelection!.anchor = picture!.from + 1;
@@ -175,7 +177,7 @@ describe("structured composer drafts", () => {
 			const draft = [secret, " ", { type: "image", n: 1 }] as const;
 			const submitted: (readonly RichTextPart[])[] = [];
 			const composer = new Composer({ onSubmit: (_text, rich) => submitted.push(rich) });
-			composer.setRichText(draft, [image]);
+			composer.setRichText(draft, { images: [image] });
 			const text = composer.text();
 			composer.field.handlers.onSend?.(text, { type: "send", key: "input", text });
 			expect(submitted).toEqual([draft]);
@@ -244,7 +246,7 @@ describe("structured composer drafts", () => {
 	test("never offers a GitHub reference for the number in a chip's own label", () =>
 		createRoot(async dispose => {
 			const composer = new Composer({ autocomplete: promptProvider() });
-			composer.setRichText(["see ", { type: "image", n: 1 }], [image]);
+			composer.setRichText(["see ", { type: "image", n: 1 }], { images: [image] });
 			sendKey(composer.node, composer.field, key("x"));
 			sendKey(composer.node, composer.field, key("\x7f"));
 			await settle();

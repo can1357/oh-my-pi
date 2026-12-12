@@ -461,6 +461,7 @@ export const stateDefs = {
 		{
 			question: "string",
 			"images?": doc("ImageContent[]", "Images attached to the question."),
+			"audios?": doc("AudioContent[]", "Audio clips attached to the question."),
 			answer: "string",
 			status: "BtwStatus",
 			createdAt: "number.integer",
@@ -473,6 +474,7 @@ export const stateDefs = {
 		{
 			question: "string",
 			"images?": doc("ImageContent[]", "Images attached to the question."),
+			"audios?": doc("AudioContent[]", "Audio clips attached to the question."),
 			answer: "string",
 			status: "BtwStatus",
 			createdAt: "number.integer",
