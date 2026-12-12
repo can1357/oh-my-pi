@@ -360,8 +360,7 @@ function branchUsageAnchor(
 /** A terminal payload rejection may be byte-sized history or irreducible media, not necessarily token overflow. */
 function payloadRejectionNotice(storedTokens: number, contextWindow: number): string {
 	const limit = "The request exceeds a size or media budget (HTTP 413 or equivalent)";
-	const remedies =
-		"Reduce or remove oversized media from the live request, shrink older history, or raise the provider/proxy body limit.";
+	const remedies = "Shorten the request, remove oversized media, or shrink older history.";
 	if (contextWindow <= 0) {
 		return `${limit}, and this model has no known context window to compare against — this is NOT necessarily a token-context problem. ${remedies}`;
 	}

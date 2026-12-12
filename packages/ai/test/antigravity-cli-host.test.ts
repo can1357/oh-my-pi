@@ -127,6 +127,7 @@ function readResult(writer: StepWriter, text: string): ToolResultMessage {
 it.each([
 	{ oversized: "history", compact: true },
 	{ oversized: "new input", compact: false },
+	{ oversized: "request plus developer guidance and result", compact: false },
 	{ oversized: "tool results plus steering", compact: false },
 ])(
 	"rejects oversized UTF-8 $oversized before dispatch and only requests useful compaction",
@@ -138,7 +139,13 @@ it.each([
 		});
 		try {
 			const messages: Message[] = [user("first")];
-			if (oversized === "tool results plus steering") {
+			if (oversized === "request plus developer guidance and result") {
+				messages.push(
+					{ role: "developer", content: "é".repeat(25_000), timestamp: 0 },
+					assistantMessage([{ type: "toolCall", id: "a", name: "read", arguments: { path: "a" } }]),
+					toolResultMessage("a", "x".repeat(100_000)),
+				);
+			} else if (oversized === "tool results plus steering") {
 				const output = "é".repeat(30_000);
 				messages.push(
 					assistantMessage([
@@ -148,8 +155,8 @@ it.each([
 					toolResultMessage("a", output),
 					toolResultMessage("b", output),
 					user("x".repeat(20_000)),
-					// The combined text fits without the checkpoint framing.
-					{ role: "developer", content: "y".repeat(9_800), timestamp: 0 },
+					// The combined input fits without the opening checkpoint.
+					{ role: "developer", content: "y".repeat(9_450), timestamp: 0 },
 				);
 			} else {
 				const large = "é".repeat(75_000);

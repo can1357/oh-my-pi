@@ -11,7 +11,7 @@ import { assistantMessage } from "./helpers/agent-session-9";
 
 const harness = useSessionHarness();
 
-it.each(["tool result", "follow-up", "oversized tool result"])(
+it.each(["tool result", "follow-up", "oversized tool result", "oversized request and result", "compaction disabled"])(
 	"respects the Antigravity CLI replay budget: %s",
 	async tail => {
 		const model = getBundledModel("antigravity-cli", "gemini-4-neon");
@@ -44,7 +44,8 @@ it.each(["tool result", "follow-up", "oversized tool result"])(
 				};
 			},
 		});
-		const messages: Message[] = [userMessage("Inspect both logs")];
+		const request = tail === "oversized request and result" ? "x".repeat(60_000) : "Inspect both logs";
+		const messages: Message[] = [userMessage(request)];
 		for (const id of ["old", "recent"]) {
 			messages.push(assistantMessage(model, [{ type: "toolCall", id, name: "read", arguments: { path: id } }]), {
 				role: "toolResult",
@@ -64,7 +65,7 @@ it.each(["tool result", "follow-up", "oversized tool result"])(
 		const { session, sessionManager } = harness.create({
 			model,
 			messages,
-			settings: { "compaction.enabled": true, "compaction.methodOrder": ["shake"] },
+			settings: { "compaction.enabled": tail !== "compaction disabled", "compaction.methodOrder": ["shake"] },
 			agent: {
 				streamFn: (model, context) => {
 					const stream = new AssistantMessageEventStream();
@@ -80,16 +81,29 @@ it.each(["tool result", "follow-up", "oversized tool result"])(
 		});
 		for (const message of messages) sessionManager.appendMessage(message);
 		const compactions: string[] = [];
+		const warnings: string[] = [];
 		session.subscribe(event => {
 			if (event.type === "auto_compaction_start") compactions.push(event.action);
+			if (event.type === "notice" && event.source === "compaction" && event.level === "warning") {
+				warnings.push(event.message);
+			}
 		});
 		try {
 			if (tail === "follow-up") await session.prompt("Report the findings");
 			else await session.agent.continue();
 			await session.waitForIdle();
-			if (tail === "oversized tool result") {
-				expect(session.getLastAssistantMessage()?.errorMessage).toContain("conversation replay");
+			if (tail !== "tool result" && tail !== "follow-up") {
+				const failure = session.getLastAssistantMessage();
+				expect(failure?.errorMessage).toContain("conversation replay");
 				expect(prompts).toHaveLength(0);
+				expect(compactions).toEqual([]);
+				expect(failure && AIError.isPayloadRejection(failure)).toBe(tail === "compaction disabled");
+				if (tail === "compaction disabled") {
+					expect(failure?.errorStatus).toBeUndefined();
+					expect(warnings).toHaveLength(1);
+					expect(warnings[0]).toContain("history");
+					expect(warnings[0]).not.toMatch(/proxy|body limit/i);
+				}
 				const old = session.agent.state.messages.find(
 					message => message.role === "toolResult" && message.toolCallId === "old",
 				);
@@ -97,7 +111,6 @@ it.each(["tool result", "follow-up", "oversized tool result"])(
 					type: "text",
 					text: expect.stringContaining("old log\n"),
 				});
-				expect(compactions).toEqual([]);
 				return;
 			}
 			expect(compactions).toEqual(["shake"]);
