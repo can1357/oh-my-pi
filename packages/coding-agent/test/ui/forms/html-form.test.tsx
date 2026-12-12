@@ -41,6 +41,8 @@ const choice = (type: string, name: string, value: string, label: string, checke
 /** `count` paragraphs, the i-th reading `text(i)`. */
 const paragraphs = (count: number, text: (i: number) => string) =>
 	Array.from({ length: count }, (_, i) => `<p>${text(i)}</p>`).join("");
+const marked = (from: number, count: number, text = "") =>
+	`<ul>${Array.from({ length: count }, (_, i) => `<li>R${from + i}${text}</li>`).join("")}</ul>`;
 /** A two-option radio question `Question n`, with `after` below its options. */
 const question = (n: number, after = "") =>
 	`<fieldset><legend>Question ${n}</legend>${choice("radio", `q${n}`, "a", `Q${n} first`, true)}${choice("radio", `q${n}`, "b", `Q${n} second`)}${after}</fieldset>`;
@@ -109,6 +111,14 @@ function formTerm(html: string, options: FormTermOptions = {}) {
 				.screen()
 				.slice(-rows)
 				.some(row => row.includes(text)),
+		marks: () =>
+			term
+				.screen()
+				.slice(-rows)
+				.flatMap(row => {
+					const mark = /\bR(\d+)\b/.exec(row);
+					return mark ? [Number(mark[1])] : [];
+				}),
 		/** The hardware cursor's row as plain text, split at the cursor: the cells before it and `cells` under it. */
 		caret(cells = 1): { before: string; at: string } | undefined {
 			const cursor = term.cursor();
@@ -758,6 +768,111 @@ test("Down reads text below a question's last option before leaving, and Up scro
 	term.press("up");
 	expect([model.active(), model.row()]).toEqual([1, last]);
 	expect(shows("Other:")).toBe(true);
+});
+
+test("PageDown and PageUp page through a question taller than the card before opening the next or previous one", () => {
+	using f = formTerm(
+		`<form>
+			<fieldset><legend>First question</legend>${marked(1, 12)}${choice("radio", "a", "alpha", "Alpha", true)}${choice("radio", "a", "beta", "Beta")}${marked(13, 30)}<p>FIRST-END</p></fieldset>
+			<fieldset><legend>Second question</legend>${choice("radio", "b", "gamma", "Gamma", true)}${choice("radio", "b", "delta", "Delta")}</fieldset>
+		</form>`,
+		{ columns: 60 },
+	);
+	const { term, model, shows, marks } = f;
+	expect(shows("Alpha")).toBe(true);
+	expect(shows("FIRST-END")).toBe(false);
+	term.press("pageDown");
+	expect([model.active(), model.row()]).toEqual([0, 0]);
+	expect(shows("Alpha")).toBe(false);
+	const page = marks();
+	const last = page.at(-1)!;
+	term.press("pageDown");
+	expect(marks()).toEqual(Array.from({ length: page.length }, (_, i) => last + i));
+	repeatUntil(
+		() => term.press("pageDown"),
+		() => shows("FIRST-END"),
+		10,
+	);
+	expect(shows("FIRST-END")).toBe(true);
+	expect(model.active()).toBe(0);
+	term.press("pageDown");
+	expect(model.active()).toBe(1);
+	expect(shows("Gamma")).toBe(true);
+
+	term.press("pageUp");
+	expect([model.active(), model.row()]).toEqual([0, 0]);
+	expect(shows("First question")).toBe(false);
+	const pages = repeatUntil(
+		() => term.press("pageUp"),
+		() => shows("First question"),
+		12,
+	);
+	expect(shows("First question")).toBe(true);
+	expect(pages).toBeGreaterThan(0);
+	expect(pages).toBeLessThan(12);
+	expect([model.active(), model.row()]).toEqual([0, 0]);
+	term.press("pageUp");
+	expect(shows("First question")).toBe(true);
+	expect([model.active(), model.row()]).toEqual([0, 0]);
+});
+
+test("PageDown and PageUp page through every field of a question with several fields before leaving it", () => {
+	using f = formTerm(
+		`<form>
+			<fieldset><legend>First question</legend>${choice("radio", "a", "alpha", "Alpha", true)}${choice("radio", "a", "beta", "Beta")}</fieldset>
+			<fieldset><legend>Second question</legend><p>SECOND-START</p>${marked(1, 12)}${choice("radio", "b", "gamma", "Gamma", true)}${choice("radio", "b", "delta", "Delta")}<label>Reason <input type="text" name="why"></label>${marked(13, 20)}<p>SECOND-END</p></fieldset>
+		</form>`,
+		{ columns: 60 },
+	);
+	const { term, model, shows } = f;
+	term.press("pageDown");
+	expect(model.active()).toBe(1);
+	expect(shows("Reason")).toBe(true);
+	repeatUntil(
+		() => term.press("pageDown"),
+		() => shows("SECOND-END") || model.active() !== 1,
+		10,
+	);
+	expect(shows("SECOND-END")).toBe(true);
+	expect(model.active()).toBe(1);
+	term.press("pageDown");
+	expect(model.active()).toBe("submit");
+
+	term.press("pageUp");
+	repeatUntil(
+		() => term.press("down"),
+		() => model.active() === 2,
+		6,
+	);
+	expect(model.active()).toBe(2);
+	expect(shows("SECOND-START")).toBe(false);
+	repeatUntil(
+		() => term.press("pageUp"),
+		() => shows("SECOND-START") || model.active() !== 2,
+		10,
+	);
+	expect(shows("SECOND-START")).toBe(true);
+	expect(model.active()).toBe(2);
+	term.press("pageUp");
+	expect(model.active()).toBe(0);
+});
+
+test("PageUp after a resize pages from the rows on screen", () => {
+	using f = formTerm(
+		`<form><fieldset><legend>Only question</legend>${choice("radio", "a", "alpha", "Alpha", true)}${choice("radio", "a", "beta", "Beta")}${marked(1, 40, ` ${"wrapping words ".repeat(5)}`)}</fieldset></form>`,
+		{ columns: 40 },
+	);
+	const { term, marks } = f;
+	repeatUntil(
+		() => term.press("pageDown"),
+		() => marks().includes(40),
+		60,
+	);
+	expect(marks()).toContain(40);
+	term.resize(120, 16);
+	const top = Math.min(...marks());
+	term.press("pageUp");
+	expect(Math.min(...marks())).toBeLessThan(top);
 });
 
 test("arrow keys read a tall gap between fields in the same question before moving focus", () => {

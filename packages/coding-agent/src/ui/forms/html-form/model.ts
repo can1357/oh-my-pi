@@ -195,7 +195,17 @@ export class HtmlFormModel {
 	 * Undefined before the first paint and in Tern, where arrow keys never scroll.
 	 */
 	painted:
-		| { active: Active; row: number; above: number; below: number; upReveal: number; downReveal: number }
+		| {
+				active: Active;
+				row: number;
+				rows: number;
+				above: number;
+				below: number;
+				questionAbove: number;
+				questionBelow: number;
+				upReveal: number;
+				downReveal: number;
+		  }
 		| undefined;
 	/** Set by a key that scrolled the card or stopped at the top of the form: the scroll stays. */
 	#keepScroll = false;
@@ -612,6 +622,29 @@ export class HtmlFormModel {
 		if (field !== undefined) this.#enter(field);
 	}
 
+	#page(delta: 1 | -1): void {
+		const painted = this.painted;
+		if (painted !== undefined) {
+			const here = this.#paintedHere();
+			const scroll = untrack(this.scroll);
+			const step = Math.max(1, painted.rows - 1);
+			if (!here) {
+				this.scroll.set(scroll - delta * step);
+				this.#keepScroll = true;
+				return;
+			}
+			const shown = Math.max(-here.questionBelow, Math.min(scroll, here.questionAbove));
+			if (delta < 0 ? shown < here.questionAbove : shown > -here.questionBelow) {
+				this.scroll.set(Math.max(-here.questionBelow, Math.min(shown - delta * step, here.questionAbove)));
+				this.#keepScroll = true;
+				return;
+			}
+		}
+		const active = untrack(this.active);
+		this.jumpQuestion(delta);
+		if (untrack(this.active) === active) this.#keepScroll = true;
+	}
+
 	/** Move through the field's rows, scroll through the gap, then enter the neighbouring field's nearest row. */
 	#move(delta: 1 | -1): void {
 		const active = untrack(this.active);
@@ -849,7 +882,7 @@ export class HtmlFormModel {
 		const here = this.#paintedHere();
 		const scroll = untrack(this.scroll);
 		// The scroll actually on screen: a resize may have shrunk what fits.
-		const shown = here ? Math.max(-here.below, Math.min(scroll, here.above)) : scroll;
+		const shown = here ? Math.max(-here.questionBelow, Math.min(scroll, here.questionAbove)) : scroll;
 		const box = this.#activeBox();
 		const vim = box && this.vim(box);
 		const vimNormal = vim && untrack(vim.mode) === "normal" && vim.pendingText() === "";
@@ -932,7 +965,7 @@ export class HtmlFormModel {
 		}
 		const active = untrack(this.active);
 		if (id === "pageUp" || id === "pageDown") {
-			this.jumpQuestion(id === "pageDown" ? 1 : -1);
+			this.#page(id === "pageDown" ? 1 : -1);
 			return true;
 		}
 		if (active === "submit") return this.#submitKey(key);

@@ -963,12 +963,15 @@ function paintHtmlForm(node: UiNode, cx: PaintContext): Block {
 	model.painted = {
 		active: view.active,
 		row: view.row,
+		rows,
 		above: Math.max(0, offset - boundaryUp),
 		below: Math.max(0, Math.min(boundaryDown, lines.length) - (offset + rows)),
+		questionAbove: Math.max(0, offset - column.groupStart),
+		questionBelow: Math.max(0, Math.min(column.groupEnd, lines.length) - (offset + rows)),
 		upReveal: offset + rows - column.focusEnd,
 		downReveal: column.focusStart - offset,
 	};
-	offset -= Math.max(-model.painted.below, Math.min(model.scroll(), model.painted.above));
+	offset -= Math.max(-model.painted.questionBelow, Math.min(model.scroll(), model.painted.questionAbove));
 	const content: string[] = [];
 	const scrolls = lines.length > rows;
 	const thumb = scrolls ? Math.max(1, Math.floor((rows * rows) / lines.length)) : 0;
