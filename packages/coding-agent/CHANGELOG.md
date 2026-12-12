@@ -4,7 +4,7 @@
 
 ### Added
 
-- Extensions can track manual compactions and handoffs with `manual_compaction_start` and `manual_compaction_end`, including failures, cancellations and skips.
+- Extensions can track manual compactions and handoffs with `manual_compaction_start` and `manual_compaction_end`, including failures, cancellations and skips ([#22668](https://github.com/can1357/oh-my-pi/pull/22668) by [@wufei-png](https://github.com/wufei-png)).
 - Choose `/effort persistent` or `--thinking persistent` on supported Codex models such as GPT-6.3 Astra for long-running work with a renewable task deadline.
 - Read a file or directory at a Git revision with `git://show/<rev>:<path>`, without checking it out.
 
