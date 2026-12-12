@@ -25,11 +25,11 @@ export function parseIsoTimestamp(value: unknown): number | undefined {
 	return Number.isFinite(parsed) ? parsed : undefined;
 }
 
-/** Maps a used fraction to the standard quota status thresholds. */
-export function usageStatus(usedFraction: number | undefined): UsageStatus {
+/** Maps a used fraction to the quota status, allowing for provider-specific warning thresholds. */
+export function usageStatus(usedFraction: number | undefined, warningAt = 0.9): UsageStatus {
 	if (usedFraction === undefined) return "unknown";
 	if (usedFraction >= 1) return "exhausted";
-	if (usedFraction >= 0.9) return "warning";
+	if (usedFraction >= warningAt) return "warning";
 	return "ok";
 }
 

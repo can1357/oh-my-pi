@@ -5,6 +5,7 @@ import { getStreamingPartialJson } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { extractProviderRetryHint } from "@oh-my-pi/pi-ai/utils/retry-after";
 import { batch, isSettled, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { formatDuration, isRecord, logger, sanitizeText } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD, toolIntentLabel } from "@oh-my-pi/pi-wire";
 import { extractTextContent } from "../../commit/utils";
@@ -12,6 +13,8 @@ import { settings } from "../../config/settings";
 import type { PlanApprovalDetails } from "../../plan-mode/approved-plan";
 import type { AgentSessionEvent } from "../../session/agent-session";
 import { type AgentViewSession, isLocalAgentSession } from "../../session/agent-session-handle";
+import { compactionLabel } from "../../session/compaction/labels";
+import { completedCompactionMethod, getCompactionPresentation } from "../../session/compaction/presentation";
 import { journalCompletion } from "../../session/model-usage-journal";
 import type { RequestTrace } from "../../session/request-trace";
 import type { WakeSources } from "../../session/agent-session-events";
@@ -53,6 +56,7 @@ import type { WorkingSpec } from "../../ui/dock";
 import { textContent } from "../../session/transcript/transcript-entry";
 import {
 	assistantHasVisibleContent,
+	assistantShowsError,
 	assistantUsageIsBilled,
 	normalizeToolArgs,
 	splitAssistantMessageToolTimeline,
@@ -87,6 +91,7 @@ import {
 	cfgTerminalShowProgress,
 } from "../settings";
 import type { AssistantView, InteractiveModeContext, PendingTool } from "../types";
+import { feedback, noticeFeedback } from "../view-model/chrome/status-notice";
 import { displaceableBy } from "../utils/displaceable";
 import { TurnUsageTally, turnElapsedMs } from "../view-model/overlays/usage-row";
 import { isWarpCliAgentProtocolActive } from "../warp-events";
@@ -437,7 +442,11 @@ export class EventController {
 	// restored when the banner clears at the next `agent_start` (see
 	// #handleMessageEnd / #handleAgentStart).
 	#pinnedErrorComponent: AssistantView | undefined = undefined;
-	#pinnedErrorMessage: AssistantMessage | undefined = undefined;
+	/**
+	 * The pinned turn's message and the error text it ended with: giving up, the session may
+	 * rewrite the message's own errorMessage ("Retry budget exhausted after …").
+	 */
+	#pinnedError: { readonly message: AssistantMessage; readonly text: string } | undefined = undefined;
 	#restorePinnedErrorInline = true;
 	#retrySupersededAssistantComponents = new Map<string, AssistantView>();
 	#retrySupersededAssistantQueue: AssistantView[] = [];
@@ -1746,7 +1755,7 @@ export class EventController {
 		this.#lastAgentEndAt = undefined;
 		this.#stepCaption = undefined;
 		this.#pinnedErrorComponent = undefined;
-		this.#pinnedErrorMessage = undefined;
+		this.#pinnedError = undefined;
 		this.#restorePinnedErrorInline = true;
 		this.#retryPending = this.ctx.viewSession.isRetrying;
 		this.composerPrediction.cancel();
@@ -1931,7 +1940,7 @@ export class EventController {
 		// must stay hidden rather than resurfacing as a stale inline error.
 		if (this.#restorePinnedErrorInline) this.#pinnedErrorComponent?.errorPinned.set(false);
 		this.#pinnedErrorComponent = undefined;
-		this.#pinnedErrorMessage = undefined;
+		this.#pinnedError = undefined;
 		this.#restorePinnedErrorInline = true;
 		this.ctx.clearPinnedError();
 		this.ctx.clearWorking("retry");
@@ -1987,7 +1996,7 @@ export class EventController {
 				// Native: the task call's `agent` nodes already settled in place
 				// (its terminal async update); the agent's receipt (with the tray), else
 				// a toast, stands in for the delivery, which draws no task job natively.
-				if (!this.ctx.drawsFleetReceipts()) this.ctx.showStatus(taskJobToast);
+				if (!this.ctx.drawsFleetReceipts()) this.ctx.showStatus(taskJobToast, feedback.hint);
 			} else {
 				this.ctx.addMessageToChat(event.message);
 				if (event.message.role !== "custom" || event.message.display) {
@@ -2422,7 +2431,7 @@ export class EventController {
 		} else if (event.level === "warning") {
 			this.ctx.showWarning(message);
 		} else {
-			this.ctx.showStatus(message);
+			this.ctx.showStatus(message, noticeFeedback(event.source));
 		}
 	}
 
@@ -2912,12 +2921,12 @@ export class EventController {
 					AIError.is(AIError.classifyMessage(event.message), AIError.Flag.EmptyResponse);
 				lastAssistant.errorPinned.set(true);
 				this.#pinnedErrorComponent = lastAssistant;
-				this.#pinnedErrorMessage = event.message;
+				this.#pinnedError = { message: event.message, text: event.message.errorMessage };
 				this.#restorePinnedErrorInline = !recoverableEmptyOutput;
 				if (!recoverableEmptyOutput) {
 					const usageLimit = AIError.is(AIError.classifyMessage(event.message), AIError.Flag.UsageLimit);
 					const model = this.ctx.viewSession.model;
-					this.ctx.showPinnedError(
+					this.#pinError(
 						usageLimit
 							? usageLimitLabel(
 									event.message.errorMessage,
@@ -2925,6 +2934,7 @@ export class EventController {
 									model?.provider === event.message.provider ? model.baseUrl : undefined,
 								)
 							: event.message.errorMessage,
+						event.message,
 					);
 				}
 			}
@@ -3545,28 +3555,21 @@ export class EventController {
 	}
 
 	#buildAutoCompactionSpec(event: Extract<AgentSessionEvent, { type: "auto_compaction_start" }>): WorkingSpec {
+		const facts = getCompactionPresentation(event);
 		const reasonText =
 			event.reason === "overflow"
 				? "Context overflow detected, "
 				: event.reason === "incomplete"
 					? "Response incomplete, "
-					: event.reason === "idle"
-						? "Idle "
+					: event.reason === "idle" && !facts?.trigger
+						? "Idle: "
 						: "";
-		const actionLabel =
-			event.action === "remote"
-				? "Auto server compaction"
-				: event.action === "handoff"
-					? "Auto-handoff"
-					: event.action === "shake"
-						? "Auto-shake"
-						: event.action === "spotlight"
-							? "Auto-spotlight"
-							: event.action === "smolscan"
-								? "Auto-smolscan"
-								: event.action === "snapcompact"
-									? "Auto-snapcompact"
-									: "Auto context-full maintenance";
+		const actionLabel = compactionLabel(
+			facts ? facts.method : event.action,
+			"running",
+			currentTheme().symbols,
+			facts?.trigger,
+		);
 		return {
 			label: `${reasonText}${actionLabel}…`,
 			startedAt: Date.now(),
@@ -3644,66 +3647,40 @@ export class EventController {
 			this.#compactionWorkingSpecs.delete(this.ctx.viewSession);
 		}
 		this.ctx.clearWorking("compaction");
-		const isHandoffAction = event.action === "handoff";
-		const isRemoteAction = event.action === "remote";
-		const isShakeAction = event.action === "shake";
-		const isSpotlightAction = event.action === "spotlight";
-		const isSmolscanAction = event.action === "smolscan";
-		const isSnapcompactAction = event.action === "snapcompact";
+		const facts = getCompactionPresentation(event);
+		const method = facts ? facts.method : completedCompactionMethod(event.result, event.action);
+		const label = (phase: "pending" | "done") =>
+			compactionLabel(method, phase, currentTheme().symbols, facts?.trigger);
 		if (event.aborted) {
-			this.ctx.showStatus(
-				isHandoffAction
-					? "Auto-handoff cancelled"
-					: isRemoteAction
-						? "Auto server compaction cancelled"
-						: isShakeAction
-							? "Auto-shake cancelled"
-							: isSpotlightAction
-								? "Auto-spotlight cancelled"
-								: isSmolscanAction
-									? "Auto-smolscan cancelled"
-									: isSnapcompactAction
-										? "Auto-snapcompact cancelled"
-										: "Auto context-full maintenance cancelled",
-			);
-		} else if (isShakeAction || isSpotlightAction) {
-			// Shake produces no CompactionResult; rebuild on success, suppress benign skips.
-			// The fallback path (`errorMessage` set, `skipped` false) means shake reclaimed
-			// some tokens before deciding the threshold still wasn't cleared — rebuild so
-			// the chat reflects the dropped regions even though a context-full pass follows.
+			this.ctx.showStatus(`${label("pending")} cancelled`);
+		} else if (event.action === "shake" || event.action === "spotlight") {
+			// Model-only edits leave the existing chat and pending reply in place.
 			if (event.errorMessage) {
-				if (!event.skipped) {
-					this.ctx.rebuildChatFromMessages();
-					this.ctx.statusLine.refresh();
-				}
+				if (!event.skipped) this.ctx.statusLine.refresh();
 				this.ctx.showWarning(event.errorMessage);
 			} else if (!event.skipped) {
 				this.ctx.lastAssistantUsage = undefined;
-				this.ctx.rebuildChatFromMessages();
 				this.ctx.statusLine.refresh();
-				this.ctx.showStatus("Auto-shake completed");
+				this.ctx.showStatus(label("done"), feedback.state);
 			}
 		} else if (event.result) {
 			this.ctx.rebuildChatFromMessages();
 			this.ctx.statusLine.refresh();
+			if (event.errorMessage) this.ctx.showWarning(event.errorMessage);
+			else if (!event.skipped) this.ctx.showStatus(label("done"), feedback.state);
 		} else if (event.errorMessage) {
 			this.ctx.showWarning(event.errorMessage);
-		} else if (isHandoffAction) {
+		} else if (event.skipped) {
+			// Nothing changed: do not claim a successful compaction or handoff.
+		} else if (event.action === "handoff") {
 			this.ctx.clearTransientSessionUi();
 			this.ctx.lastAssistantUsage = undefined;
 			await this.ctx.renderInitialMessages();
 			this.ctx.statusLine.refresh();
 			await this.ctx.reloadTodos();
-			this.ctx.showStatus("Auto-handoff completed");
-		} else if (event.skipped) {
-			// Benign skip: no model selected, no candidate models available, or nothing
-			// to compact yet. Not a failure — suppress the warning.
-		} else if (isSnapcompactAction) {
-			this.ctx.showWarning("Auto-snapcompact maintenance failed; continuing without maintenance");
-		} else if (isRemoteAction) {
-			this.ctx.showWarning("Auto server compaction failed; continuing without maintenance");
+			this.ctx.showStatus(label("done"), feedback.state);
 		} else {
-			this.ctx.showWarning("Auto context-full maintenance failed; continuing without maintenance");
+			this.ctx.showWarning(`${label("pending")} failed; continuing without maintenance`);
 		}
 		this.ctx.syncComposerState();
 		await this.ctx.flushCompactionQueue({ willRetry: event.willRetry });
@@ -3728,9 +3705,9 @@ export class EventController {
 		// `auto_retry_end` marks the attempt recovered or superseded, or restores
 		// its error when the saga fails without accounting for it.
 		const model = this.ctx.viewSession.model;
-		const provider = this.#pinnedErrorMessage?.provider ?? model?.provider;
+		const provider = this.#pinnedError?.message.provider ?? model?.provider;
 		this.#pinnedErrorComponent = undefined;
-		this.#pinnedErrorMessage = undefined;
+		this.#pinnedError = undefined;
 		this.#restorePinnedErrorInline = true;
 		this.ctx.clearPinnedError();
 		const usageLimit =
@@ -3767,7 +3744,10 @@ export class EventController {
 	async #handleAutoRetryEnd(event: Extract<AgentSessionEvent, { type: "auto_retry_end" }>): Promise<void> {
 		this.#retryPending = false;
 		this.ctx.clearWorking("retry");
-		const pinnedError = this.#pinnedErrorMessage?.errorMessage;
+		const pinned = this.#pinnedError;
+		// The error as the turn ended it, or as the session rewrote it giving up: a spent retry
+		// budget reports the former as finalError, an empty-output cap the latter.
+		const pinnedError = pinned && (pinned.text === event.finalError ? pinned.text : pinned.message.errorMessage);
 		const terminalFailurePinned =
 			!event.success &&
 			this.#pinnedErrorComponent !== undefined &&
@@ -3777,7 +3757,7 @@ export class EventController {
 		if (!event.success && this.#pinnedErrorComponent && !terminalFailurePinned) {
 			this.#pinnedErrorComponent.errorPinned.set(false);
 			this.#pinnedErrorComponent = undefined;
-			this.#pinnedErrorMessage = undefined;
+			this.#pinnedError = undefined;
 			this.#restorePinnedErrorInline = true;
 			this.ctx.clearPinnedError();
 			stalePinnedErrorCleared = true;
@@ -3798,7 +3778,7 @@ export class EventController {
 			}
 			if (!terminalFailurePinned && this.#pinnedErrorComponent === component) {
 				this.#pinnedErrorComponent = undefined;
-				this.#pinnedErrorMessage = undefined;
+				this.#pinnedError = undefined;
 				this.#restorePinnedErrorInline = true;
 			}
 			appliedRetryUpdate = true;
@@ -3823,13 +3803,24 @@ export class EventController {
 				const terminalError = this.#restorePinnedErrorInline
 					? `Retry failed after ${event.attempt} attempts: ${event.finalError || pinnedError || "Unknown error"}`
 					: (pinnedError ?? event.finalError);
-				if (terminalError) this.ctx.showPinnedError(terminalError);
+				if (terminalError && pinned) this.#pinError(terminalError, pinned.message);
 				this.#restorePinnedErrorInline = true;
 			} else {
 				this.ctx.showError(`Retry failed after ${event.attempt} attempts: ${event.finalError || "Unknown error"}`);
 			}
 		}
 		this.#ensureWorkingLoaderWhileStreaming();
+	}
+
+	/**
+	 * Pins `text`, `message`'s turn-ending error, over the composer, where it outlives the
+	 * transcript's scroll. Not in Tern when the reply shows the error itself: Tern draws that copy
+	 * (its card, with Retry, Copy error and Switch model) where a terminal hides it while pinned,
+	 * so a banner would repeat it.
+	 */
+	#pinError(text: string, message: AssistantMessage): void {
+		if (this.ctx.shell.native() && assistantShowsError(message)) return;
+		this.ctx.showPinnedError(text);
 	}
 
 	async #handleRetryFallbackApplied(
@@ -3844,7 +3835,7 @@ export class EventController {
 	async #handleRetryFallbackSucceeded(
 		event: Extract<AgentSessionEvent, { type: "retry_fallback_succeeded" }>,
 	): Promise<void> {
-		this.ctx.showStatus(`Fallback succeeded on ${event.model}`);
+		this.ctx.showStatus(`Fallback succeeded on ${event.model}`, feedback.hint);
 	}
 
 	async #handleTtsrTriggered(event: Extract<AgentSessionEvent, { type: "ttsr_triggered" }>): Promise<void> {

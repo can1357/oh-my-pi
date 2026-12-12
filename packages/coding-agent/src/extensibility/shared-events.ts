@@ -14,7 +14,7 @@
  */
 import { type AgentMessage, isNonBlankContext, joinAdditionalContext } from "@oh-my-pi/pi-agent-core";
 import type { CompactionPreparation, CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
-import type { AssistantRetryRecovery, ImageContent, TextContent, ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { AssistantRetryRecovery, ToolResultMessage, UserContentBlock } from "@oh-my-pi/pi-ai";
 import type { Rule } from "../capability/rule";
 import type { Goal } from "../tools/details/goal";
 import type { GoalModeState } from "../goals/state";
@@ -381,8 +381,8 @@ interface ToolResultEventBase extends ToolEventIdentity {
 	type: "tool_result";
 	/** Tool input parameters */
 	input: Record<string, unknown>;
-	/** Full content array (text and images) */
-	content: (TextContent | ImageContent)[];
+	/** Full content array (text, images, audio, and video references) */
+	content: UserContentBlock[];
 	/** Whether the tool execution was an error */
 	isError: boolean;
 }
@@ -524,8 +524,8 @@ export function buildAggregatedToolCallResult(
  * Allows handlers to modify tool results and attach passive context.
  */
 export interface ToolResultEventResult {
-	/** Replacement content array (text and images) */
-	content?: (TextContent | ImageContent)[];
+	/** Replacement content array (text, images, audio, and video references) */
+	content?: UserContentBlock[];
 	/** Replacement details */
 	details?: unknown;
 	/** Override isError flag */
@@ -556,9 +556,9 @@ export interface SessionBeforeSwitchResult {
 export interface CacheWarmingDecisionEvent {
 	type: "cache_warming_decision";
 	/**
-	 * How the refresh would be sent: "prewarm" (`max_tokens: 0`, no output billed) or "replay" (one-token
-	 * replay cut off at its first output). Absent when the request cannot be refreshed without changing its
-	 * cache key.
+	 * How the refresh would be sent: "prewarm" (`max_tokens: 0`, no output billed) or "replay" (under a
+	 * one-token output cap the wire enforces). Absent when the request cannot be refreshed: refreshing would
+	 * change its cache key, or the endpoint refuses its pre-warm.
 	 */
 	method?: CacheWarmingRentMethod;
 	/** Price of this refresh: a cache read of the prompt, plus the expected billed output for a replay. */

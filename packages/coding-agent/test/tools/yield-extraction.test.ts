@@ -23,6 +23,10 @@ it("extracts valid yield payloads and ignores details without status", () => {
 	expect(handler?.extractData?.(yieldEvent({}, true))).toBeUndefined();
 });
 
+it("ignores a failed yield event even when its details look like a success", () => {
+	expect(handler?.extractData?.(yieldEvent({ status: "success", data: { ok: true } }, true))).toBeUndefined();
+});
+
 it.each([
 	["untyped", { data: { ok: true } }, true],
 	["string-typed", { type: "summary" }, true],

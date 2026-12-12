@@ -137,12 +137,22 @@ export interface CustomMessageEntry extends EntryBase {
 	display: boolean;
 }
 
+/** Bookkeeping in raw subagent transcripts; not broadcast as live collab entries. */
+export interface CustomEntry extends EntryBase {
+	type: "custom";
+	customType: string;
+	data?: unknown;
+}
+
 export interface CompactionEntry extends EntryBase {
 	type: "compaction";
 	summary: string;
 	shortSummary?: string;
 	firstKeptEntryId: string;
 	tokensBefore: number;
+	tokensAfter?: number;
+	method?: string;
+	warning?: string;
 }
 
 export interface BranchSummaryEntry extends EntryBase {
@@ -166,6 +176,7 @@ export interface ThinkingLevelChangeEntry extends EntryBase {
 export type SessionEntry =
 	| MessageEntry
 	| CustomMessageEntry
+	| CustomEntry
 	| CompactionEntry
 	| BranchSummaryEntry
 	| ModelChangeEntry
@@ -197,7 +208,15 @@ export type AgentEvent =
 	| { type: "tool_execution_end"; toolCallId: string; toolName: string; result: unknown; isError?: boolean }
 	| { type: "notice"; level: "info" | "warning" | "error"; message: string; source?: string }
 	| { type: "auto_compaction_start"; reason: string; action: string }
-	| { type: "auto_compaction_end"; aborted: boolean; willRetry: boolean; errorMessage?: string; skipped?: boolean }
+	| {
+			type: "auto_compaction_end";
+			action?: string;
+			result?: Pick<CompactionEntry, "summary" | "firstKeptEntryId" | "tokensBefore"> & { details?: unknown };
+			aborted: boolean;
+			willRetry: boolean;
+			errorMessage?: string;
+			skipped?: boolean;
+	  }
 	| { type: "auto_retry_start"; attempt: number; maxAttempts: number; delayMs: number; errorMessage: string }
 	| { type: "auto_retry_end"; success: boolean; attempt: number; finalError?: string }
 	| { type: "thinking_level_changed"; thinkingLevel?: string };

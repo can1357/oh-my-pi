@@ -21,6 +21,7 @@ import {
 	type ProviderPayload,
 	type ProviderSessionState,
 	type SimpleStreamOptions,
+	standardEffort,
 	type Tool,
 	type Usage,
 	withAuth,
@@ -35,6 +36,7 @@ import { calculateOpenAIUsageAccounting } from "@oh-my-pi/pi-ai/providers/openai
 import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { normalizeSystemPrompts, stripOpenAIResponsesOutputOnlyStatusesForReplay } from "@oh-my-pi/pi-ai/utils";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
+import type { StandardEffort } from "@oh-my-pi/pi-catalog/effort";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -654,33 +656,6 @@ function formatAdditionalContext(context: string[] | undefined): string {
 }
 
 /**
- * Maps the non-special `ThinkingLevel` values to their `Effort` counterparts.
- * Exhaustive over the union; throws for `Off`/`Inherit` to surface logic
- * errors in callers that forgot to filter those out. Never use a TS cast for
- * this — `ThinkingLevel` is a string-union over distinct concepts (Off /
- * Inherit are not Efforts), and a cast hides the contract.
- */
-function effortFromThinkingLevel(level: ThinkingLevel): Effort {
-	switch (level) {
-		case ThinkingLevel.Minimal:
-			return Effort.Minimal;
-		case ThinkingLevel.Low:
-			return Effort.Low;
-		case ThinkingLevel.Medium:
-			return Effort.Medium;
-		case ThinkingLevel.High:
-			return Effort.High;
-		case ThinkingLevel.XHigh:
-			return Effort.XHigh;
-		case ThinkingLevel.Max:
-			return Effort.Max;
-		case ThinkingLevel.Off:
-		case ThinkingLevel.Inherit:
-			throw new Error(`effortFromThinkingLevel: ${level} must be handled by caller`);
-	}
-}
-
-/**
  * Resolves the reasoning effort to send on a compaction LLM call.
  *
  * - Explicit `Off` → `undefined` (omit reasoning entirely; the user said no thinking).
@@ -697,8 +672,7 @@ function effortFromThinkingLevel(level: ThinkingLevel): Effort {
  */
 function resolveCompactionEffort(model: Model, level: ThinkingLevel | undefined): Effort | undefined {
 	if (level === ThinkingLevel.Off) return undefined;
-	const requested: Effort =
-		level === undefined || level === ThinkingLevel.Inherit ? Effort.High : effortFromThinkingLevel(level);
+	const requested = level === undefined || level === ThinkingLevel.Inherit ? Effort.High : level;
 	return clampThinkingLevelForModel(model, requested);
 }
 
@@ -1775,7 +1749,9 @@ function openAiCompatSupportsImageDetailOriginal(model: Model): boolean {
 async function buildCompactionV2TurnBody(
 	model: Model<"openai-responses" | "azure-openai-responses" | "openai-codex-responses">,
 	context: Context,
-	options: Pick<OpenAIResponsesOptions, "reasoning" | "sessionId" | "promptCacheKey" | "textVerbosity">,
+	options: Pick<OpenAIResponsesOptions, "sessionId" | "promptCacheKey" | "textVerbosity"> & {
+		reasoning?: StandardEffort;
+	},
 	/** The live session's provider state, so the body replays its `configuration_update` effort items. */
 	providerSessionState?: Map<string, ProviderSessionState>,
 ): Promise<OpenAICodexCompactionBody> {
@@ -2180,7 +2156,7 @@ export async function compact(
 				return { turnBody: codexBody, codexShaped: true, hasHistory, retainedUserItems };
 			}
 			const turnOptions = {
-				reasoning: resolveCompactionEffort(model, summaryOptions.thinkingLevel),
+				reasoning: standardEffort(resolveCompactionEffort(model, summaryOptions.thinkingLevel)),
 				sessionId: summaryOptions.sessionId,
 				promptCacheKey: summaryOptions.remotePromptCacheKey,
 				textVerbosity: summaryOptions.textVerbosity,

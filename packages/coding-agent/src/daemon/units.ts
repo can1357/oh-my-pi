@@ -71,10 +71,7 @@ const INHERITED_FDS_META = "inherited_fds";
 const LOG_FILE = "output.log";
 const PREVIOUS_LOG_FILE = "output.previous.log";
 const SERVICE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,47}$/;
-const DAEMON_SPAWN_OPTIONS = resolveDaemonSpawnOptions({
-	platform: process.platform,
-	hostHasInheritableConsole: hostHasInheritableConsole(),
-});
+const HOST_HAS_INHERITABLE_CONSOLE = hostHasInheritableConsole();
 
 const SIGNAL_NUMBER: Record<DaemonSignal, number> = {
 	SIGINT: os.constants.signals.SIGINT,
@@ -1982,7 +1979,11 @@ export class UnitTable {
 				cwd: proc.cwd,
 				env: proc.env,
 				stdio: ["ignore", output.fd, output.fd],
-				...DAEMON_SPAWN_OPTIONS,
+				...resolveDaemonSpawnOptions({
+					platform: process.platform,
+					hostHasInheritableConsole: HOST_HAS_INHERITABLE_CONSOLE,
+					window: proc.window,
+				}),
 			});
 			child.unref();
 			const state = { exited: false };

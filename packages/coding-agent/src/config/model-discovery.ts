@@ -39,7 +39,7 @@ import {
 	type OpenAICompat,
 	runnerApiKind,
 } from "@oh-my-pi/pi-catalog/types";
-import { Effort, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+import { Effort, STANDARD_EFFORTS, type StandardEffort } from "@oh-my-pi/pi-catalog/effort";
 import { parseServiceTierIds } from "@oh-my-pi/pi-catalog/utils";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { ProviderDiscovery } from "./models-config-schema";
@@ -304,7 +304,7 @@ type OllamaDiscoveredModelMetadata = {
 	reasoning?: boolean;
 	/** `/api/show` `tools` capability; `undefined` when the server reports no capabilities. */
 	supportsTools?: boolean;
-	input: ("text" | "image")[];
+	input: ("text" | "image" | "audio")[];
 	contextWindow?: number;
 };
 
@@ -1092,8 +1092,8 @@ function extractOpenAIModelsListOutputTask(item: {
  * Reasoning tiers omp can send as `reasoning_effort` on OpenAI-compatible
  * chat routes. `none` is the wire off-switch rather than an effort tier,
  * `minimal` is rejected upstream by the GPT-6 generation, and `ultra` has no
- * omp effort equivalent (it fans out to subagents), so all three are dropped
- * from server-advertised ladders.
+ * omp effort equivalent (it fans out to subagents). Persistent is a Codex
+ * mode, not a compatible chat effort. Drop all four from these ladders.
  */
 const ADVERTISED_REASONING_EFFORTS: readonly Effort[] = [
 	Effort.Low,
@@ -1214,15 +1214,15 @@ function advisoryEffortEntries(value: unknown): string[] {
 
 /**
  * A row's requested → served aliases (`{"medium": "high"}` for a low/high/max
- * route). Any omp effort may be requested; served values must be ladder tiers.
+ * route). Any ordinary depth may be requested; served values must be ladder tiers.
  */
 function extractReasoningEffortMap(value: unknown): Partial<Record<Effort, Effort>> | undefined {
 	if (!isRecord(value)) return undefined;
 	let effortMap: Partial<Record<Effort, Effort>> | undefined;
 	for (const [rawRequested, rawServed] of Object.entries(value)) {
-		const requested = rawRequested.toLowerCase() as Effort;
+		const requested = rawRequested.toLowerCase() as StandardEffort;
 		const served = advertisedReasoningEffort(rawServed);
-		if (served !== undefined && THINKING_EFFORTS.includes(requested)) (effortMap ??= {})[requested] = served;
+		if (served !== undefined && STANDARD_EFFORTS.includes(requested)) (effortMap ??= {})[requested] = served;
 	}
 	return effortMap;
 }

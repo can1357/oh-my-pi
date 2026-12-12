@@ -10,8 +10,11 @@
  * opened above the page. While it is up the inline surface sends nothing and
  * takes no input; it catches up when the page closes. Two pages in a row
  * share one screen surface when they have the same role. A parked inline
- * transcript (`surface.coverInline`) uses that same cover, with the current
- * regions as its content; uncovering the inline surface sends only its changes.
+ * transcript (`surface.coverInline`) uses a screen surface too, with the current
+ * regions as its content, which Tern draws in place of the inline surface
+ * (`inline:true`); uncovering the inline surface sends only its changes. A
+ * terminal without the `inline` feature would draw it as a page, so there the
+ * inline surface shows the current regions itself.
  *
  * A page whose only child is a `picker` or `prefs` node is no page: those
  * kinds are sheets of their own, so the child goes into `layer` bare, over
@@ -120,7 +123,7 @@ export class NativeSurfaces {
 			...this.#shared(),
 			...(options.role === undefined ? {} : { role: options.role }),
 			surface: { ...surface, layer: below },
-			active: () => page() === undefined && !surface.coverInline?.(),
+			active: () => page() === undefined && !this.#covered(),
 			parentOf: top => this.#parentOf(top, undefined),
 		});
 		const split = (dock: boolean): readonly UiNode[] => {
@@ -159,9 +162,14 @@ export class NativeSurfaces {
 		this.#connection = connection;
 		this.#inline.start(connection);
 		this.#unwatch = createRoot(dispose => {
-			effect(() => this.#sync(this.#page(), this.#options.surface.coverInline?.() === true));
+			effect(() => this.#sync(this.#page(), this.#covered()));
 			return dispose;
 		});
+	}
+
+	/** Whether a parked inline transcript is covered: the terminal draws a screen surface in its place (`inline`). */
+	#covered(): boolean {
+		return this.#options.surface.coverInline?.() === true && this.#connection?.hasFeature("inline") === true;
 	}
 
 	/** Close every surface; `keep` leaves the inline surface's `main` in scrollback (and adoptable). */
@@ -245,6 +253,7 @@ export class NativeSurfaces {
 			...this.#shared(),
 			surface: this.#pageSurface,
 			mode: "screen",
+			...(page ? {} : { inline: true }),
 			...(role === undefined ? {} : { role }),
 			parentOf: top => this.#parentOf(top, this.#page()),
 		});
