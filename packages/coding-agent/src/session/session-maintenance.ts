@@ -6642,6 +6642,9 @@ export class SessionMaintenance {
 		}
 		// Every threshold caller and strategy goes through here, so the fixed-context gate lives here once.
 		if (reason === "threshold" && !explicitNewContextRequest) {
+			// A competing threshold pass would invalidate the background handoff's snapshot.
+			if (this.isBackgroundCompacting) return COMPACTION_CHECK_NONE;
+
 			const deadEnd = this.#thresholdFixedContextDeadEnd();
 			if (deadEnd) return deadEnd;
 		}
