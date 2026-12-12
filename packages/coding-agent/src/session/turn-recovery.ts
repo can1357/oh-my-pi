@@ -443,6 +443,8 @@ export interface IssuedRequest {
 	readonly model: Model;
 	readonly thinkingLevel: ThinkingLevel | undefined;
 	readonly isFallback: boolean;
+	/** Position among this session's requests; a reply that settles after a newer one keeps that one's credit. */
+	readonly sequence: number;
 }
 /** Tags an assistant message with its {@link IssuedRequest}; not serialized into session history. */
 export const kIssuedRequest = Symbol("issued-request");
@@ -505,7 +507,9 @@ export class TurnRecovery {
 	 * clear it. The id — not the file — is the anchor because an unpersisted
 	 * session has no file, and comparing two `undefined`s would never invalidate.
 	 */
-	#lastServed: { attribution: ServingModel; sessionId: string } | undefined;
+	#lastServed: { attribution: ServingModel; sessionId: string; sequence?: number } | undefined;
+	/** Requests issued so far; numbers each {@link IssuedRequest}. */
+	#issuedRequests = 0;
 	/**
 	 * Session whose current model was reached by fallback routing rather than by
 	 * the configured primary, or `undefined` when it was not. Tracked separately
@@ -666,7 +670,12 @@ export class TurnRecovery {
 
 	/** The {@link IssuedRequest} for a main-loop request that goes out on `model` now. */
 	issuedRequest(model: Model): IssuedRequest {
-		return { model, thinkingLevel: this.#host.thinkingLevel(), isFallback: this.#fallbackRouted };
+		return {
+			model,
+			thinkingLevel: this.#host.thinkingLevel(),
+			isFallback: this.#fallbackRouted,
+			sequence: ++this.#issuedRequests,
+		};
 	}
 
 	/** Consumes any queued Anthropic fallback credit handle for the retry turn. */
@@ -734,7 +743,9 @@ export class TurnRecovery {
 		// probed context window, may be newer.
 		const switched = issued !== undefined && !routedModelsAreEqual(issued.model, current);
 		const model = switched ? issued.model : current;
-		if (model) {
+		// Message handlers run concurrently, so an older reply can settle after a newer one.
+		const stale = issued !== undefined && issued.sequence < (this.#lastServed?.sequence ?? 0);
+		if (model && !stale) {
 			const level = issued ? issued.thinkingLevel : this.#host.thinkingLevel();
 			this.#lastServed = {
 				attribution: {
@@ -745,6 +756,7 @@ export class TurnRecovery {
 					contextWindow: model.contextWindow,
 				},
 				sessionId: this.#host.sessionManager.getSessionId(),
+				sequence: issued?.sequence,
 			};
 		}
 		// Independent of the retry saga below: a usage-aware fallback is applied

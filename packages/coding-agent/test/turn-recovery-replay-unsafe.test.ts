@@ -104,8 +104,20 @@ function msg(content: Block[], extra: Partial<AssistantMessage> = {}, from: Mode
 
 function codexQuota(content: Block[] = []): AssistantMessage {
 	const failed = msg(content, { errorMessage: QUOTA }, codex);
-	(failed as IssuedAssistantMessage)[kIssuedRequest] = { model: codex, thinkingLevel: undefined, isFallback: false };
+	(failed as IssuedAssistantMessage)[kIssuedRequest] = {
+		model: codex,
+		thinkingLevel: undefined,
+		isFallback: false,
+		sequence: 1,
+	};
 	return failed;
+}
+
+/** A finished text reply tagged with the request it answers. */
+function servedReply(issued: IssuedRequest): AssistantMessage {
+	const message = msg([TEXT], { stopReason: "stop", errorMessage: undefined }, issued.model);
+	(message as IssuedAssistantMessage)[kIssuedRequest] = issued;
+	return message;
 }
 
 function reminderText(message: AgentMessage | undefined): string {
@@ -745,20 +757,26 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		const recovery = new TurnRecovery(host, {
 			initialRetryFallback: { role: "default", originalSelector: SONNET, originalThinkingLevel: undefined },
 		});
-		const reply = (issued: IssuedRequest) => {
-			const message = msg([TEXT], { stopReason: "stop", errorMessage: undefined }, issued.model);
-			(message as IssuedAssistantMessage)[kIssuedRequest] = issued;
-			return message;
-		};
-
 		// The primary took this request before the fallback was armed.
-		await recovery.onAssistantSettledSuccessfully(reply({ model, thinkingLevel: undefined, isFallback: false }));
+		await recovery.onAssistantSettledSuccessfully(
+			servedReply({ model, thinkingLevel: undefined, isFallback: false, sequence: 0 }),
+		);
 		expect(recovery.servingModel).toMatchObject({ selector: SONNET, isFallback: false });
 		expect(succeeded).toEqual([]);
 
-		await recovery.onAssistantSettledSuccessfully(reply(recovery.issuedRequest(mini)));
+		await recovery.onAssistantSettledSuccessfully(servedReply(recovery.issuedRequest(mini)));
 		expect(recovery.servingModel).toMatchObject({ selector: MINI, isFallback: true });
 		expect(succeeded).toEqual([MINI]);
+	});
+
+	it("keeps a newer reply's credit when an older reply settles after it", async () => {
+		const recovery = rec({}, mini);
+		const older = recovery.issuedRequest(model);
+		const newer = recovery.issuedRequest(mini);
+
+		await recovery.onAssistantSettledSuccessfully(servedReply(newer));
+		await recovery.onAssistantSettledSuccessfully(servedReply(older));
+		expect(recovery.servingModel).toMatchObject({ selector: MINI });
 	});
 
 	// Gemini reports MALFORMED_FUNCTION_CALL when the model transcribes the call as text; a stream dying after text
