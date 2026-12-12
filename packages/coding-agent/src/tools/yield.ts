@@ -29,6 +29,12 @@ import { buildOutputValidator, formatAllValidationIssues } from "./output-schema
 
 const YIELD_FORMAT_HINT = 'Submit success as {"data":<your output>} or failure as {"error":"message"}.';
 
+/** Whether a yield call of this call's message comes after it. */
+function hasLaterYield(context: AgentToolContext | undefined): boolean {
+	const call = context?.toolCall;
+	return call !== undefined && call.toolCalls.slice(call.index + 1).some(other => other.name === "yield");
+}
+
 export interface YieldDetails {
 	/** Successful result payload; omitted when a terminal `type` finalizes the submitted sections. */
 	data?: unknown;
@@ -38,6 +44,8 @@ export interface YieldDetails {
 	type?: string | string[];
 	/** True when this incremental workpool yield completed every item in the active batch. */
 	complete?: boolean;
+	/** True when a forced-final workpool yield was accepted but a later yield of the same message may still land. */
+	batchOpen?: boolean;
 	/**
 	 * Set when the yield tool exhausted its in-tool schema-retry budget
 	 * (MAX_SCHEMA_RETRIES) and accepted the data anyway. Surfaced so the
@@ -497,6 +505,16 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	): Promise<AgentToolResult<YieldDetails>> {
 		signal?.throwIfAborted();
 		const result = this.#submit(params);
+		// Under the forced last reminder the first accepted yield would end the run and abort its siblings;
+		// a keyed yield with a later yield in the same message leaves the run to that last yield.
+		if (
+			result.details.complete !== true &&
+			this.#workPoolBatchKey !== "" &&
+			this.#runEndsOnForcedYield() &&
+			hasLaterYield(context)
+		) {
+			result.details.batchOpen = true;
+		}
 		const { status, type } = result.details;
 		if (endsRunOnYield(result.details, this.#runEndsOnForcedYield())) {
 			// Returning this result can synchronously abort the batch in afterToolCall.
