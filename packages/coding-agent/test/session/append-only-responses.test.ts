@@ -1930,13 +1930,14 @@ function expectKeptTools(requests: WireRequest[]): void {
 /**
  * An append-only GPT-6.3 Astra session at each GPT-6.2 target's host: the session switches to the model before its
  * first request, `drive` runs, and `assert` reads every request, rebuilt into its logical input, with the
- * `video_read` declaration the session's tool makes. The inventory's checks are GPT-6.2's, so these rows make their
- * own.
+ * `video_read` declaration the session's tool makes. `extensions` gives each session its own extensions. The
+ * inventory's checks are GPT-6.2's, so these rows make their own.
  */
 function astraRows(
 	name: string,
 	drive: (fixture: SessionFixture) => Promise<void>,
 	assert: (requests: WireRequest[], session: AgentSession, declaration: VideoReadDeclaration) => void,
+	extensions: () => ExtensionFactory[] = () => [],
 ): void {
 	for (const target of APPEND_ONLY_TARGETS) {
 		it(`${name} / ${ASTRA} ${target.direct ? "api.openai.com" : "gateway"}`, async () => {
@@ -1948,7 +1949,7 @@ function astraRows(
 				await withSession(
 					dir,
 					target,
-					{ extensions: [capture.extension] },
+					{ extensions: [...extensions(), capture.extension] },
 					async fixture => {
 						const { session, registry } = fixture;
 						const astra = findModel(registry, ASTRA);
@@ -2045,4 +2046,69 @@ inventory(
 		},
 	}),
 	APPEND_ONLY_TARGETS,
+);
+
+/** A payload hook that drops `video_read` from the first request's tools: the kept prefix then lacks it. */
+function withoutVideoReadOnFirstRequest(): ExtensionFactory {
+	let first = true;
+	return pi => {
+		pi.on("before_provider_request", event => {
+			const payload = event.payload;
+			if (!first || !isRecord(payload) || !Array.isArray(payload.tools)) return undefined;
+			first = false;
+			return { ...payload, tools: payload.tools.filter(tool => !isVideoRead(tool)) };
+		});
+	};
+}
+
+/** Whether `items` carry an image part, as a video sent as its contact-sheet preview does. */
+function carriesImage(items: readonly ResponsesInputItem[]): boolean {
+	return items.some(
+		item => Array.isArray(item.content) && item.content.some(part => isRecord(part) && part.type === "input_image"),
+	);
+}
+
+/**
+ * The requests of a session whose kept prefix lacks `video_read`, with a video at the second: no request sends a video
+ * reference without declaring `video_read`, the video request carries the contact-sheet preview, and the prefix holds.
+ */
+function expectVideoAsPreview(requests: WireRequest[]): void {
+	expect(requests, "requests").toHaveLength(3);
+	const [first, video] = requests;
+	expect(first!.tools?.filter(isVideoRead), "the first request's video_read declarations").toEqual([]);
+	for (const [index, request] of requests.entries()) {
+		if (videoReadDeclarations(request).length > 0) continue;
+		expect(videoReferences(request), `request ${index + 1}'s video references without video_read`).toEqual([]);
+	}
+	expect(carriesImage(tail(first!, video!)), "the video request carries the preview").toBe(true);
+	expectKeptTools(requests);
+	expectSequence(requests);
+}
+
+// A kept prefix whose tools lack `video_read` (as a record an earlier build wrote does; here a payload hook drops the
+// tool from the first request) cannot gain it, since an `additional_tools` item cannot carry it. Until a new epoch
+// declares it, a video goes as its contact-sheet preview, as for a model without `video_read`, and the prefix holds.
+astraRows(
+	"a kept prefix without video_read sends a later video as its preview",
+	async ({ session, dir }) => {
+		await session.prompt("First turn.");
+		await promptWithVideo(session, dir, "Check the attached clip.");
+		await session.prompt("After the clip.");
+	},
+	expectVideoAsPreview,
+	() => [withoutVideoReadOnFirstRequest()],
+);
+
+// The same holds when `video_read` is switched on only after the epoch's first request went out without it.
+astraRows(
+	"video_read switched on after the first request sends a later video as its preview",
+	async ({ session, dir }) => {
+		await session.setActiveToolsByName(session.getActiveToolNames().filter(name => name !== "video_read"));
+		await session.prompt("First turn.");
+		await session.setActiveToolsByName([...session.getActiveToolNames(), "video_read"]);
+		expect(session.getActiveToolNames(), "the session's tools after the first request").toContain("video_read");
+		await promptWithVideo(session, dir, "Check the attached clip.");
+		await session.prompt("After the clip.");
+	},
+	expectVideoAsPreview,
 );
