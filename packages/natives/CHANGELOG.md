@@ -76,6 +76,7 @@
 - Fixed shell commands such as `cp -R` failing on paths with doubled slashes inside a Git worktree ([#21255](https://github.com/can1357/oh-my-pi/issues/21255)).
 - Fixed built-in `lsof` on OverlayFS, including Docker filesystems, to list only processes holding the specified file open or, for a mount root, open files beneath that mount ([#21325](https://github.com/can1357/oh-my-pi/pull/21325) by [@sjawhar](https://github.com/sjawhar)).
 - Fixed built-in `rsync` error reporting to match rsync 3.5.1 when `--keep-dirlinks` encounters a destination directory symlink with mismatched permissions or when a local receiver is stopped with `SIGUSR1` before transfer begins ([#21304](https://github.com/can1357/oh-my-pi/pull/21304) by [@sjawhar](https://github.com/sjawhar), [#21303](https://github.com/can1357/oh-my-pi/pull/21303) by [@sjawhar](https://github.com/sjawhar)).
+- On Linux, `PowerAssertion` with `idle` or `system` now inhibits `login1` `"sleep"` (falling back to `"idle"` if polkit denies `"sleep"` in non-local sessions) so `swayidle`, KDE PowerDevil, and `hypridle` can still lock and power off displays unless `display` is requested ([#21931](https://github.com/can1357/oh-my-pi/pull/21931) by [@ners](https://github.com/ners))
 
 ## [19.4.7] - 2026-12-06
 

@@ -71,7 +71,12 @@ export const cfgLiveSleepPrevention = register({
 			"Keep the machine awake for the whole connected live call, including while listening and between turns; manual locking still works",
 		options: [
 			{ value: "off", label: "Off", description: "Hold nothing beyond power.sleepPrevention during agent turns" },
-			{ value: "idle", label: "Prevent Idle Sleep", description: "Keep the system awake (macOS `caffeinate -i`)" },
+			{
+				value: "idle",
+				label: "Prevent Idle Sleep",
+				description:
+					"Keep the system awake (macOS `caffeinate -i`; Linux `login1` `sleep` inhibitor; `idle` if polkit denies it outside a local seat)",
+			},
 			{
 				value: "display",
 				label: "Prevent Display Sleep",
