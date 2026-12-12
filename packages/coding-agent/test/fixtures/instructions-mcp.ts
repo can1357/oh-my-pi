@@ -88,6 +88,8 @@ function buildResult(method: string): Record<string, unknown> {
 							inputSchema: defaultInputSchema(),
 						},
 					];
+			if (process.argv.includes("--two-tools"))
+				return { tools: [...tools, { name: "extra", inputSchema: defaultInputSchema() }] };
 			return { tools };
 		}
 		case "tools/call":

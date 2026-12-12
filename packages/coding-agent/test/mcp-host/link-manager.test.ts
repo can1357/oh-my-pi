@@ -7,7 +7,14 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { encodeHostError, MCP_RESTART_METHOD, MCP_STATUS_METHOD } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
+import {
+	encodeHostError,
+	MCP_LIVE_METHOD,
+	MCP_NO_STORE,
+	MCP_RESTART_METHOD,
+	MCP_STATUS_METHOD,
+	OmpMeta,
+} from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
 import { reconnectMcpManagerServer } from "@oh-my-pi/pi-coding-agent/mcp/oauth-reauth";
@@ -15,7 +22,7 @@ import type { McpConnectionStatusEvent } from "@oh-my-pi/pi-coding-agent/mcp/sta
 import type { MCPTool } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
 import type { MCPHttpServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
-import { FakeHost, type FakeTunnel, type Message, paramsOf, settled, unauthorized } from "./link-fake-host";
+import { FakeHost, type FakeTunnel, type Message, metaOf, paramsOf, settled, unauthorized } from "./link-fake-host";
 
 const TIMEOUT_ENV = "OMP_MCP_TIMEOUT_MS";
 const SERVER = "srv";
@@ -122,6 +129,51 @@ describe("MCPManager on a scripted host", () => {
 		answers[method] = (message, tunnel) =>
 			refused.has(tunnel) ? { error: encodeHostError(unauthorized()) } : normally?.(message, tunnel);
 	}
+
+	it("never publishes a stored catalog if the host reports failure before the list arrives", async () => {
+		answers["server/discover"] = () => ({ result: { capabilities: { tools: {} }, instructions: "cached" } });
+		answers["tools/list"] = (_message, tunnel) => {
+			tunnel.push({ method: MCP_STATUS_METHOD, params: { era: "modern", state: "failed", links: 2 } });
+			return { result: TOOLS };
+		};
+		const mounted: string[] = [];
+		manager.setOnToolsChanged(async tools => {
+			for (const tool of tools) mounted.push(tool.name);
+		});
+		const result = await manager.connectServers({ [SERVER]: { type: "http", url: URL } }, {}, undefined, 0);
+		expect(result.connectedServers).toEqual([]);
+		expect(result.errors.has(SERVER)).toBe(true);
+		expect((await manager.waitForStartup(0)).failed.map(entry => entry.name)).toEqual([SERVER]);
+		expect(mounted).toEqual([]);
+		expect(manager.getTools()).toEqual([]);
+		expect(manager.getServerInstructions().has(SERVER)).toBe(false);
+		expect(events.map(event => event.type)).toEqual(["connecting", "failed"]);
+	});
+
+	it.each(["tools/call", "resources/read", "prompts/get"])(
+		"keeps the mount when the upstream exits immediately after a live %s reply",
+		async method => {
+			const tunnel = await connect();
+			answers[method] = () => undefined;
+			const pending =
+				method === "tools/call"
+					? ping()
+					: method === "resources/read"
+						? manager.readServerResource(SERVER, "doc://one")
+						: manager.executePrompt(SERVER, "greet");
+			const { id } = await tunnel.next(method);
+			const result =
+				method === "tools/call" ? PONG : method === "resources/read" ? { contents: [] } : { messages: [] };
+			// The failure arrives before the caller can process or render the reply.
+			tunnel.push({ method: MCP_LIVE_METHOD });
+			tunnel.push({ id, result });
+			tunnel.push({ method: MCP_STATUS_METHOD, params: { era: "modern", state: "failed", links: 1 } });
+			await pending;
+			expect(manager.getTools().map(tool => tool.mcpToolName)).toEqual(["ping"]);
+			expect(manager.getConnectionStatus(SERVER)).toBe("connected");
+			expect(events.some(event => event.type === "failed")).toBe(false);
+		},
+	);
 
 	it("does not call a server connected when the reload after a re-attach failed", async () => {
 		const first = await connect();
@@ -315,6 +367,83 @@ describe("MCPManager on a scripted host", () => {
 		expect(host.tunnels).toHaveLength(1);
 	});
 
+	it("keeps a subagent's private tools private across withdrawal and prunes only dropped grants", async () => {
+		const first = await connect();
+		manager.openToolScope("loader");
+		manager.openToolScope("sibling");
+		const retained = { name: "retained", inputSchema: { type: "object" } };
+		const dropped = { ...retained, name: "dropped" };
+		const visible = (scope?: string) => manager.getTools(scope).map(tool => tool.mcpToolName);
+		answers["tools/list"] = () => ({ result: { tools: [...TOOLS.tools, retained, dropped] } });
+		answers["tools/call"] = () => {
+			first.push({ method: "notifications/tools/list_changed", params: {} });
+			first.push({ method: MCP_LIVE_METHOD });
+			return { result: PONG };
+		};
+		const release = manager.trackToolCall("loader", "load");
+		try {
+			await manager.getTools("loader")[0]!.execute!("load", {}, noop, noCtx);
+		} finally {
+			release();
+		}
+		expect(visible("loader")).toContain("retained");
+		expect(visible()).toEqual(["ping"]);
+		manager.openToolScope("parked", "loader");
+		const grants = manager.closeToolScope("parked");
+
+		// A replacement daemon serves the same list from cache. The owner's first call fails.
+		const attached = nextStatus("connected");
+		host.replace();
+		await attached;
+		answers["tools/call"] = (_message, tunnel) => {
+			tunnel.push({ method: MCP_STATUS_METHOD, params: { era: "modern", state: "failed", links: 1 } });
+			return { error: encodeHostError(unauthorized()) };
+		};
+		await ping();
+		expect(visible("loader")).toEqual([]);
+		answers["tools/list"] = (_message, tunnel) => {
+			tunnel.push({ method: MCP_LIVE_METHOD });
+			return { result: { tools: [...TOOLS.tools, retained] } };
+		};
+		await manager.restartServer(SERVER);
+		expect(visible()).toEqual(["ping"]);
+		expect(visible("sibling")).toEqual(["ping"]);
+		expect(visible("loader")).toEqual(["ping", "retained"]);
+		manager.openToolScope("parked", null);
+		manager.grantToolScope("parked", grants);
+		expect(visible("parked")).toEqual(["ping", "retained"]);
+		expect(manager.closeToolScope("loader").map(grant => grant.tool)).toEqual(["retained"]);
+	});
+
+	it("restores a withdrawn legacy server after a 401 and a live authenticated reload", async () => {
+		host.era = "legacy";
+		const statuses: McpConnectionStatusEvent[] = [];
+		answers["server/discover"] = (message, tunnel) => {
+			const live = metaOf(message)[OmpMeta.cache] === MCP_NO_STORE;
+			if (live) tunnel.push({ method: MCP_LIVE_METHOD });
+			return { result: { capabilities: { tools: {} }, instructions: live ? "authenticated" : "cached" } };
+		};
+		await manager.connectServers({ [SERVER]: minted() }, {}, event => statuses.push(event), 0);
+		await manager.waitForStartup(0);
+		const first = host.tunnel;
+		expect(manager.getServerInstructions().get(SERVER)).toBe("cached");
+		fs.writeFileSync(tokenFile, "Bearer token-2");
+		answers["tools/call"] = (_message, tunnel) => {
+			if (tunnel !== first) return { result: PONG };
+			// The host reports the failed initialize before the link sees its 401.
+			tunnel.push({ method: MCP_STATUS_METHOD, params: { era: "legacy", state: "failed", links: 1 } });
+			return { error: encodeHostError(unauthorized()) };
+		};
+		answers["tools/list"] = message =>
+			metaOf(message)[OmpMeta.cache] === MCP_NO_STORE ? { result: TOOLS } : { result: { tools: [] } };
+		expect((await ping()).content[0]).toEqual({ type: "text", text: "pong" });
+		expect((await manager.waitForStartup(0)).connected).toEqual([SERVER]);
+		expect(authorization(host.tunnel)).toBe("Bearer token-2");
+		expect(manager.getTools().map(tool => tool.mcpToolName)).toEqual(["ping"]);
+		expect(manager.getServerInstructions().get(SERVER)).toBe("authenticated");
+		expect(statuses.map(event => event.type)).toEqual(["connecting", "connected", "failed", "connected"]);
+	});
+
 	it("refreshes a token the era probe refuses on the first connect", async () => {
 		// The server rotated its token after omp read the old one.
 		host.onResolve = () => fs.writeFileSync(tokenFile, "Bearer token-2");
@@ -356,23 +485,30 @@ describe("MCPManager on a scripted host", () => {
 	});
 
 	it("refreshes once when the reload after a refresh is refused as well", async () => {
+		host.era = "legacy";
+		answers["server/discover"] = () => ({ result: { capabilities: { tools: {} }, instructions: "cached" } });
 		const first = await connect(minted());
-		refuseOn("tools/call", new Set([first]));
+		answers["tools/call"] = (_message, tunnel) => {
+			if (tunnel !== first) {
+				tunnel.push({ method: MCP_LIVE_METHOD });
+				return { result: PONG };
+			}
+			tunnel.push({ method: MCP_STATUS_METHOD, params: { era: "legacy", state: "failed", links: 1 } });
+			return { error: encodeHostError(unauthorized()) };
+		};
 		// Whatever is minted, the server refuses to describe itself to it.
-		const normally = answers["server/discover"];
-		answers["server/discover"] = (message, tunnel) =>
-			tunnel === first ? normally?.(message, tunnel) : { error: encodeHostError(unauthorized()) };
-		const failed = nextStatus("failed");
+		answers["server/discover"] = () => ({ error: encodeHostError(unauthorized()) });
 		fs.writeFileSync(tokenFile, "Bearer token-2");
 
 		const result = await ping();
-		await failed;
-		await settled();
+		await manager.waitForStartup(0);
 
 		// One refresh served the call; the refused reload ended the recovery instead of minting again.
 		expect(result.content[0]).toEqual({ type: "text", text: "pong" });
 		expect(host.tunnels).toHaveLength(2);
 		expect(manager.getConnectionStatus(SERVER)).toBe("disconnected");
+		expect(manager.getTools()).toEqual([]);
+		expect(manager.getServerInstructions().has(SERVER)).toBe(false);
 	});
 
 	it("refreshes once when an optional catalog listing is forbidden on fresh credentials too", async () => {

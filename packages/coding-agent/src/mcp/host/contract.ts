@@ -28,8 +28,8 @@ import type { JsonRpcError, MCPRequestIdFormat } from "../types";
 
 /** Daemon unit kind and `call` module name. */
 export const MCP_MODULE_KIND = "mcp";
-/** `mcp` module protocol version advertised in the daemon's caps. */
-export const MCP_MODULE_VERSION = 1;
+/** Version 2 requires per-attachment `omp/live` before a result or the exit that follows it. */
+export const MCP_MODULE_VERSION = 2;
 
 /**
  * `call("mcp", MCP_RESOLVE_METHOD, McpServerSpec)`: the server's era, probing
@@ -213,6 +213,13 @@ export const MCP_NO_STORE = "no-store";
 
 /** Host → session notification carrying an {@link McpUpstreamStatus}: once on attach, then on every change. */
 export const MCP_STATUS_METHOD = "omp/status";
+
+/**
+ * Host → session notification without params, sent once per attachment right
+ * before the first response whose result the upstream itself just returned.
+ * Answers from the store, failures and subscriptions never send it.
+ */
+export const MCP_LIVE_METHOD = "omp/live";
 
 /**
  * Session → host notification: stop the upstream now and forget its crash

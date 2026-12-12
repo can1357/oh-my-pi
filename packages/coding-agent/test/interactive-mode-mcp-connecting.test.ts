@@ -67,6 +67,20 @@ describe("InteractiveMode MCP connection status", () => {
 		expect(transcript).not.toContain("Connecting to MCP servers");
 	});
 
+	it("replaces a failed server's status when its commands return", async () => {
+		const { term } = h;
+		await term.start();
+		emit(
+			{ type: "connecting", serverNames: ["alpha"] },
+			{ type: "connected", serverName: "alpha" },
+			{ type: "failed", serverName: "alpha", error: "missing command" },
+		);
+		await term.waitFor(screen => screen.join("\n").includes("missing command"));
+		emit({ type: "connected", serverName: "alpha" });
+		await term.waitFor(screen => screen.join("\n").includes("Connected to MCP server: alpha."));
+		expect(term.screen().join("\n")).not.toContain("missing command");
+	});
+
 	it("appends the completed MCP status after its connecting line retired into scrollback", async () => {
 		const { term, mode } = h;
 		await term.start();

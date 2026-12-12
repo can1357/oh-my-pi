@@ -47,6 +47,10 @@ There are no deferred or cached tool handles in the session: a server that has n
 
 `getConnectionStatus(name)` reports `connected` once discovery and `tools/list` succeeded on the link's current attachment, `connecting` during a connect, reconnect or re-attach, and `disconnected` otherwise; `waitForStartup` and print-mode readiness use the same test, so a server whose reload failed is not counted as ready even though its previous tools stay registered. `getServerRuntime(name)` returns the host's view (`McpUpstreamStatus`): era, `idle`/`starting`/`running`/`failed`, pid, how many sessions are attached, and the last exit. `/mcp list` shows it.
 
+The host can return a stored catalog before it starts the server. A cached reply does not prove that the server works, even if another session uses the same process. If the server fails before its first live reply on this attachment, OMP withholds or removes its commands and instructions. OMP reports one failure and shows the server as `disconnected`. A live reply counts as soon as it reaches the session, before OMP renders the result.
+
+While the commands are unavailable, OMP keeps the access grants for each session. After recovery, only the original sessions can use their private commands. OMP discards grants for commands that the server no longer offers.
+
 ### Tool calls
 
 `MCPTool` calls through the connection's link. Deadlines, progress-based deadline extension and abort live in the link; on abort or deadline it sends `notifications/cancelled`. A failure the host marks retryable (the request never reached the server) is retried once after a reconnect; a request that may have reached the server is never replayed. A tool-result auth challenge can trigger the auth handler and one retry.
@@ -55,9 +59,9 @@ There are no deferred or cached tool handles in the session: a server that has n
 
 There is no reconnect ladder, crash breaker or background retry schedule in the session; restarting servers is the host's job.
 
-- `reconnectServer(name, { manual })` re-resolves credentials. If they changed, the link retargets to the new identity. A manual reconnect (`/mcp reconnect`) additionally sends `omp/restart`, which stops the upstream and clears the host's crash guard; automatic recovery never restarts an upstream, because a modern one is shared with other sessions. Then discovery and catalogs are reloaded.
+- `reconnectServer(name, { manual })` re-resolves credentials. If the credentials or host changed, a manual reconnect (`/mcp reconnect`) moves the link to the new unit. Otherwise it sends `omp/restart` to stop the upstream and clear the crash guard. To restore withdrawn commands, OMP requests discovery and the tool list directly from the server, even after a host change. A successful reconnect clears the failure and preserves disabled commands.
 - If the tunnel is lost (daemon restart), the link fails its in-flight requests as non-retryable, re-attaches, re-sends its roots, and the manager re-opens subscriptions and reloads catalogs.
-- A 401/403 from a remote server, including one from the first era probe, calls the manager's refresh hook once; fresh headers retarget the link and the request is retried once. Resource subscriptions of the old identity are not replayed; the manager re-derives them from the reloaded catalog.
+- After a 401 or 403, OMP refreshes credentials once and retries the request. This includes a refusal during the first protocol probe. If the server failed before its first reply, OMP restores the commands and instructions only after live discovery and a successful tool list. OMP derives resource subscriptions from the new catalog.
 - A handshake-era HTTP server that expired its session answers 404: the host retires that session and the retried call opens a new one.
 - `/mcp test`, the OAuth discovery probe and other one-off connections pass `live: true`, which sends the `no-store` hint so every answer comes from the server, not the store.
 
@@ -115,7 +119,7 @@ Subprocess units survive a daemon re-exec with their pipes; sessions re-attach a
 
 ### Where the host runs
 
-`mcpHostAccess()` picks the daemon's `mcp` module when sharing is held on and the daemon advertises the module; otherwise, or on any error, the in-process host (`LocalMcpHost`) runs the same units inside the session, shared only between managers of that process and stopped with their last lease.
+When `mcp.shared` is on, OMP uses the daemon only if its `mcp` module supports the same protocol version. Version 2 reports the first live reply on each attachment. If a busy daemon still runs version 1, OMP hosts MCP servers in-process until a compatible daemon is available. The in-process host shares servers only within that process and stops them with their last lease.
 
 ## Failure modes
 
@@ -125,7 +129,7 @@ Subprocess units survive a daemon re-exec with their pipes; sessions re-attach a
 | Invalid server config | that server is skipped with a validation error |
 | Server cannot start or connect | error recorded for that server; status `failed` with exit code and stderr tail; others continue |
 | Server slower than the startup window | no tools at startup; they register when it answers |
-| Server exits with requests in flight | those requests fail (non-retryable) with exit code and stderr; the next request starts a new process |
+| Server exits after it has answered on this attachment | commands stay available; requests in flight fail without replay, and the next request starts a new process |
 | Server crashes repeatedly | crash guard: requests fail immediately for 30 s; `/mcp reconnect` clears it |
 | Daemon restarts | links re-attach; in-flight requests fail and are not replayed |
 | Daemon unreachable | the in-process host is used |

@@ -545,6 +545,8 @@ After editing, use:
 - `/mcp reauth <name>` to replace managed OAuth credentials, or `/mcp unauth <name>` to remove them
 - `/mcp resources`, `/mcp prompts`, and `/mcp notifications` to inspect non-tool MCP capabilities
 
+On resume, OMP can show commands from a stored catalog before the server starts. If the server fails before its first live reply, OMP reports the failure and removes its commands and instructions. OMP can restore them automatically after a credential refresh. Otherwise, fix the server and run `/mcp reconnect <name>`. OMP waits for a live reply before it restores commands. Disabled commands stay disabled, and private commands stay private.
+
 ## Validation rules OMP enforces
 
 From `validateServerConfig()` in `packages/coding-agent/src/mcp/config.ts`:

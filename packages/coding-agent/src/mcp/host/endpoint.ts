@@ -36,6 +36,7 @@ import {
 	encodeHostError,
 	encodeJsonLine,
 	JsonLineDecoder,
+	MCP_LIVE_METHOD,
 	MCP_NO_STORE,
 	MCP_RESTART_METHOD,
 	MCP_ROOTS_METHOD,
@@ -191,6 +192,11 @@ class Link {
 	readonly listens = new Map<RequestId, Listen>();
 	roots: McpRoot[] = [];
 	closed = false;
+	/** {@link MCP_LIVE_METHOD} was sent: this link already received a result straight from the upstream. */
+	liveSent = false;
+	/** Non-subscription requests that can still deliver this link's first live result. */
+	pendingReplies = 0;
+	deferredExit?: { jsonrpc: string; method: string; params: McpUpstreamStatus };
 	#queue: string[] = [];
 	#blocked = false;
 
@@ -632,7 +638,16 @@ export class McpEndpoint implements ModuleUnit {
 			exit: this.#state === "failed" ? this.#lastExit : undefined,
 		};
 		const message = { jsonrpc: "2.0", method: MCP_STATUS_METHOD, params: status };
-		for (const link of this.#links) link.send(message);
+		for (const link of this.#links) {
+			// A peer can finish a request and exit before its result crosses the shared fetch.
+			// Only that link's outstanding replies can prove it live. A newer state supersedes the exit.
+			if (status.exit && !link.liveSent && link.pendingReplies > 0) {
+				link.deferredExit = message;
+			} else {
+				link.deferredExit = undefined;
+				link.send(message);
+			}
+		}
 	}
 
 	#setState(state: McpUpstreamStatus["state"]): void {
@@ -728,18 +743,35 @@ export class McpEndpoint implements ModuleUnit {
 					}
 				: undefined;
 		let response: unknown;
+		let live = false;
+		link.pendingReplies++;
 		try {
-			const result = await this.#answer(link, method, forwarded, meta[OmpMeta.cache], controller.signal, onProgress);
-			response = { jsonrpc: "2.0", id, result };
+			const answer = await this.#answer(link, method, forwarded, meta[OmpMeta.cache], controller.signal, onProgress);
+			live = answer.live;
+			response = { jsonrpc: "2.0", id, result: answer.result };
 		} catch (error) {
 			response = errorResponse(id, this.#encode(error));
 		}
-		// A cancelled or disconnected request was removed from the table and gets no response.
-		if (link.requests.get(id) !== controller) return;
-		link.requests.delete(id);
-		link.send(response);
+		link.pendingReplies--;
+		// Cancelled or disconnected requests neither receive a response nor prove liveness.
+		const deliver = link.requests.get(id) === controller;
+		if (deliver) link.requests.delete(id);
+		if (deliver && live) {
+			if (!link.liveSent) {
+				link.liveSent = true;
+				link.send(notification(MCP_LIVE_METHOD, {}));
+			}
+			link.send(response);
+		}
+		// Without a live reply, publish the failure before returning a stored result or an error.
+		if (link.deferredExit && (link.liveSent || link.pendingReplies === 0)) {
+			link.send(link.deferredExit);
+			link.deferredExit = undefined;
+		}
+		if (deliver && !live) link.send(response);
 	}
 
+	/** The result for one request of `link`; `live` when the upstream returned it rather than the store. */
 	async #answer(
 		link: Link,
 		method: string,
@@ -747,7 +779,7 @@ export class McpEndpoint implements ModuleUnit {
 		hint: unknown,
 		signal: AbortSignal,
 		onProgress: ((progress: Record<string, unknown>) => void) | undefined,
-	): Promise<Record<string, unknown>> {
+	): Promise<{ result: Record<string, unknown>; live: boolean }> {
 		// The store is bypassed for results that are not cacheable, for MRTR retries, and on request.
 		if (
 			!isCacheableMethod(method) ||
@@ -757,7 +789,7 @@ export class McpEndpoint implements ModuleUnit {
 		) {
 			this.#served = link;
 			try {
-				return await this.#call(method, params, { signal, onProgress });
+				return { result: await this.#call(method, params, { signal, onProgress }), live: true };
 			} catch (error) {
 				this.#noteUnknownTool(method, error);
 				throw error;
@@ -765,7 +797,7 @@ export class McpEndpoint implements ModuleUnit {
 		}
 		const key = cacheParamsKey(params);
 		const entry = this.#stored(method, key);
-		if (entry && isFresh(entry)) return entry.result;
+		if (entry && isFresh(entry)) return { result: entry.result, live: false };
 		if (entry && hint === MCP_STALE_OK) {
 			const meta = isRecord(params._meta) ? params._meta : requestMeta();
 			this.#revalidate(meta, [DISCOVER_METHOD, ...LIST_METHODS], Number.POSITIVE_INFINITY);
@@ -773,10 +805,11 @@ export class McpEndpoint implements ModuleUnit {
 				this.#refetch(method, params, key);
 			}
 			const stored = isRecord(entry.result._meta) ? entry.result._meta : undefined;
-			return { ...entry.result, _meta: { ...stored, [OmpMeta.stale]: true } };
+			return { result: { ...entry.result, _meta: { ...stored, [OmpMeta.stale]: true } }, live: false };
 		}
 		this.#served = link;
-		return await this.#join(this.#flight(method, params, key, !mayAskUser(params)), signal, onProgress);
+		const result = await this.#join(this.#flight(method, params, key, !mayAskUser(params)), signal, onProgress);
+		return { result, live: true };
 	}
 
 	/** A `tools/call` rejected as invalid while a tools list is stored suggests the list is out of date. */

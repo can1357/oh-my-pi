@@ -2,16 +2,25 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, mock,
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { AuthStorage } from "@oh-my-pi/pi-ai";
+import { AuthStorage, type Context } from "@oh-my-pi/pi-ai";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { reset as resetCapabilityCache } from "@oh-my-pi/pi-coding-agent/capability";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { HostLink } from "@oh-my-pi/pi-coding-agent/mcp/link";
 import { MCPManager } from "@oh-my-pi/pi-coding-agent/mcp/manager";
+import {
+	isMcpConnectionStatusEvent,
+	MCP_CONNECTION_STATUS_EVENT_CHANNEL,
+	type McpConnectionStatusEvent,
+} from "@oh-my-pi/pi-coding-agent/mcp/startup-events";
 import type { MCPStdioServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { type CreateAgentSessionOptions, createAgentSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import {
@@ -36,6 +45,9 @@ const INSTRUCTIONS_SECTION = "## MCP Server Instructions";
 const CONTEXT_MODE_ROUTE = '- "ctx_execute" → `mcp__context_mode_ctx_execute`';
 const CONTEXT_MODE_MCP_TOOL_NAME = "mcp__context_mode_ctx_execute";
 const USER_APPEND_MARKER = "USER_APPEND_SENTINEL_7d13f2: prefer Bun APIs over Node APIs.";
+/** Fixture tools of the `peers` and `off` servers; their extra argv keeps the identical fixture command from deduplicating. */
+const PEERS_TOOL_NAME = "mcp__peers_do_thing";
+const OFF_TOOL_NAME = "mcp__off_do_thing";
 
 /**
  * Polls `read` until `done` accepts its value or 12s elapse. Deferred discovery is
@@ -59,6 +71,56 @@ const server = (...args: string[]): MCPStdioServerConfig => ({
 const promptOf = (session: AgentSession) => session.systemPrompt.join("\n");
 const textOf = (result: { content: { type: string; text?: string }[] } | undefined) =>
 	result?.content.find(part => part.type === "text")?.text;
+/** Every MCP command name `text` mentions, sorted. */
+const mcpNamesIn = (text: string) => [...new Set(text.match(/mcp__\w+/g) ?? [])].sort();
+/** What the model saw in one provider request: its system prompt and every text part. */
+const requestText = (context: Context) =>
+	[
+		...(context.systemPrompt ?? []),
+		...context.messages.flatMap(message =>
+			typeof message.content === "string"
+				? [message.content]
+				: message.content.flatMap(part => (part.type === "text" ? [part.text] : [])),
+		),
+	].join("\n");
+/** MCP commands the session's bash dispatcher runs. */
+const mountedMcpNames = (session: AgentSession) =>
+	session
+		.getToolCommandEntries()
+		.map(entry => entry.name)
+		.filter(name => name.startsWith("mcp__"))
+		.sort();
+
+/**
+ * Runs one user turn whose first model reply calls `bash` once per command
+ * `commandsFor` picks from the provider request; returns each command's output.
+ */
+async function runBash(
+	session: AgentSession,
+	commandsFor: (context: Context) => string[],
+): Promise<Map<string, string | undefined>> {
+	const ids = new Map<string, string>();
+	const mock = createMockModel({
+		responses: [
+			context => ({
+				content: commandsFor(context).map(command => {
+					const id = `bash-${Snowflake.next()}`;
+					ids.set(id, command);
+					return { type: "toolCall" as const, id, name: "bash", arguments: { command } };
+				}),
+			}),
+			{ content: ["done"] },
+		],
+	});
+	session.agent.streamFn = mock.stream;
+	await session.prompt("go");
+	const outputs = new Map<string, string | undefined>();
+	for (const message of session.agent.state.messages) {
+		const command = message.role === "toolResult" ? ids.get(message.toolCallId) : undefined;
+		if (command !== undefined && message.role === "toolResult") outputs.set(command, textOf(message));
+	}
+	return outputs;
+}
 
 describe("createAgentSession MCP server instructions (deferred UI)", () => {
 	let tempDir: string;
@@ -76,6 +138,9 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 		originalAgentDir = getAgentDir();
 		setAgentDir(isolatedAgentDir);
 		authStorage = await AuthStorage.create(":memory:");
+		// Turns stream from a mock model; prompt preflight still needs a key per provider.
+		authStorage.keys.setRuntime("openai", "test-key");
+		authStorage.keys.setRuntime("anthropic", "test-key");
 		modelRegistry = new ModelRegistry(authStorage);
 	});
 
@@ -128,6 +193,37 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 			await session.dispose();
 		}
 	}
+
+	/** Opens `sessionManager`'s transcript as an interactive session, collecting SDK event-bus MCP statuses. */
+	async function withInteractiveSession(
+		sessionManager: SessionManager,
+		model: CreateAgentSessionOptions["model"],
+		run: (session: AgentSession, mcpManager: MCPManager, events: McpConnectionStatusEvent[]) => Promise<void>,
+	): Promise<void> {
+		const events: McpConnectionStatusEvent[] = [];
+		const eventBus = new EventBus();
+		eventBus.on(MCP_CONNECTION_STATUS_EVENT_CHANNEL, event => {
+			if (isMcpConnectionStatusEvent(event)) events.push(event);
+		});
+		const { session, mcpManager } = await createAgentSession({
+			...bareSessionOptions(),
+			cwd: tempDir,
+			agentDir: tempDir,
+			modelRegistry,
+			sessionManager,
+			settings: Settings.isolated({}),
+			model,
+			enableMCP: true,
+			hasUI: true,
+			eventBus,
+		});
+		try {
+			await run(session, mcpManager!, events);
+		} finally {
+			await session.dispose();
+		}
+	}
+	const failuresIn = (events: McpConnectionStatusEvent[]) => events.filter(event => event.type === "failed");
 
 	it("omits an opted-out server's instructions and the empty heading, and keeps its tools", async () => {
 		writeServers({ instr: { ...server(), instructions: false } });
@@ -324,4 +420,155 @@ describe("createAgentSession MCP server instructions (deferred UI)", () => {
 			await manager.disconnectAll();
 		}
 	}, 20_000);
+
+	// A server that cannot mount reports one failure. A filtered server contributes neither a route nor a failure.
+	it.each([
+		{ label: "openai", model: getBundledModel("openai", "gpt-4o-mini") },
+		// Prefix-bound: a resumed transcript keeps its prompt unless a rebuild reproduces it.
+		{ label: "anthropic", model: getBundledModel("anthropic", "claude-opus-5-5") },
+	])(
+		"advertises only dispatchable MCP routes after discovery on resume ($label)",
+		async ({ model }) => {
+			const sessionDir = path.join(tempDir, "sessions");
+			writeServers({ instr: server(), peers: server("--peers"), off: server("--off") });
+			let sessionFile: string | undefined;
+			await withInteractiveSession(SessionManager.create(tempDir, sessionDir), model, async session => {
+				await eventually(
+					() => mcpNamesIn(promptOf(session)),
+					names => names.length === 3,
+				);
+				const outputs = await runBash(session, () => [PEERS_TOOL_NAME, OFF_TOOL_NAME]);
+				expect(outputs.get(PEERS_TOOL_NAME)).toContain(TOOL_RESULT);
+				expect(outputs.get(OFF_TOOL_NAME)).toContain(TOOL_RESULT);
+				sessionFile = session.sessionManager.getSessionFile();
+			});
+
+			writeServers({
+				instr: server(),
+				peers: { type: "stdio", command: path.join(tempDir, "missing-mcp-server") },
+				off: { ...server("--off"), enabled: false },
+			});
+			// A resumed CLI is a new process: no cached read of the edited config survives it.
+			resetCapabilityCache();
+			await withInteractiveSession(
+				await SessionManager.open(sessionFile!, sessionDir),
+				model,
+				async (session, _mcpManager, events) => {
+					await eventually(
+						() => events,
+						() => failuresIn(events).length > 0 && events.some(event => event.type === "connected"),
+					);
+					let advertised: string[] = [];
+					const outputs = await runBash(session, context => {
+						advertised = mcpNamesIn(requestText(context));
+						return [...advertised, PEERS_TOOL_NAME];
+					});
+					expect(advertised).toEqual([MCP_TOOL_NAME]);
+					expect(mountedMcpNames(session)).toEqual(advertised);
+					expect(outputs.get(MCP_TOOL_NAME)).toContain(TOOL_RESULT);
+					expect(outputs.get(PEERS_TOOL_NAME)).not.toContain(TOOL_RESULT);
+					expect(failuresIn(events)).toEqual([expect.objectContaining({ serverName: "peers" })]);
+					expect(events.filter(event => event.type === "connected")).toEqual([
+						{ type: "connected", serverName: "instr" },
+					]);
+					expect(JSON.stringify(events)).not.toContain('"off"');
+				},
+			);
+		},
+		30_000,
+	);
+
+	// The host can serve a stored catalog without starting the upstream.
+	it("withdraws a stored-catalog mount whose server cannot start and remounts it on restart", async () => {
+		const sessionDir = path.join(tempDir, "sessions");
+		// The config stays the same in both runs; only the program it runs breaks.
+		const peersScript = path.join(tempDir, "peers-server.ts");
+		fs.copyFileSync(FIXTURE_PATH, peersScript);
+		const extra = "mcp__peers_extra";
+		writeServers({
+			instr: server(),
+			peers: { type: "stdio", command: process.execPath, args: [peersScript, "--two-tools"] },
+		});
+		const model = getBundledModel("openai", "gpt-4o-mini");
+		let sessionFile: string | undefined;
+		await withInteractiveSession(
+			SessionManager.create(tempDir, sessionDir),
+			model,
+			async (session, mcpManager, events) => {
+				await eventually(
+					() => mountedMcpNames(session),
+					names => names.length === 3,
+				);
+				expect((await runBash(session, () => [PEERS_TOOL_NAME])).get(PEERS_TOOL_NAME)).toContain(TOOL_RESULT);
+				// The server answered, so its exit keeps the mount and the next call starts it again.
+				process.kill(mcpManager.getServerRuntime("peers")!.pid!);
+				await eventually(
+					() => mcpManager.getServerRuntime("peers")?.state,
+					state => state === "failed",
+				);
+				expect((await runBash(session, () => [PEERS_TOOL_NAME])).get(PEERS_TOOL_NAME)).toContain(TOOL_RESULT);
+				expect(failuresIn(events)).toEqual([]);
+				sessionFile = session.sessionManager.getSessionFile();
+			},
+		);
+
+		fs.writeFileSync(peersScript, "process.exit(1);\n");
+		await withInteractiveSession(
+			await SessionManager.open(sessionFile!, sessionDir),
+			model,
+			async (session, mcpManager, events) => {
+				// Until a start fails, the stored catalog's mount stands.
+				await eventually(
+					() => mountedMcpNames(session),
+					names => names.length === 3,
+				);
+				expect(mountedMcpNames(session)).toContain(extra);
+				await session.setActiveToolsByName(session.getEnabledToolNames().filter(name => name !== extra));
+				expect(mountedMcpNames(session)).toEqual([MCP_TOOL_NAME, PEERS_TOOL_NAME]);
+				expect(failuresIn(events)).toEqual([]);
+				expect((await runBash(session, () => [PEERS_TOOL_NAME])).get(PEERS_TOOL_NAME)).not.toContain(TOOL_RESULT);
+				await eventually(
+					() => mountedMcpNames(session),
+					names => names.length === 1,
+				);
+				expect(mountedMcpNames(session)).toEqual([MCP_TOOL_NAME]);
+				expect(mcpManager.getServerInstructions().has("peers")).toBe(false);
+				expect(failuresIn(events)).toEqual([
+					{
+						type: "failed",
+						serverName: "peers",
+						error: "MCP server failed to start",
+						sourcePath: path.join(tempDir, ".mcp.json"),
+					},
+				]);
+				// Retrying reaches no command and reports nothing more; the healthy mount still runs.
+				const retried = await runBash(session, () => [PEERS_TOOL_NAME, MCP_TOOL_NAME]);
+				expect(retried.get(PEERS_TOOL_NAME)).not.toContain(TOOL_RESULT);
+				expect(retried.get(MCP_TOOL_NAME)).toContain(TOOL_RESULT);
+				expect(failuresIn(events)).toHaveLength(1);
+
+				// A host move takes a new attachment to the same stored catalog, without a restart.
+				const link = mcpManager.getConnection("peers")!.transport;
+				if (!(link instanceof HostLink)) throw new Error("Missing host link");
+				spyOn(link, "hostMoved").mockResolvedValueOnce(true);
+				await expect(mcpManager.restartServer("peers")).rejects.toThrow(/Failed to restart MCP server/);
+				expect(mcpManager.getConnectionStatus("peers")).toBe("disconnected");
+				expect(mcpManager.getServerInstructions().has("peers")).toBe(false);
+				expect(mountedMcpNames(session)).toEqual([MCP_TOOL_NAME]);
+				expect(events.at(-1)).toMatchObject({ type: "failed", serverName: "peers" });
+				// A restart on the same host must not restore the commands either.
+				await expect(mcpManager.restartServer("peers")).rejects.toThrow(/Failed to restart MCP server/);
+				expect(mountedMcpNames(session)).toEqual([MCP_TOOL_NAME]);
+
+				fs.copyFileSync(FIXTURE_PATH, peersScript);
+				await mcpManager.restartServer("peers");
+				expect(events.at(-1)).toEqual({ type: "connected", serverName: "peers" });
+				expect(mcpManager.getTools().map(tool => tool.name)).toContain(extra);
+				expect(session.getEnabledToolNames()).not.toContain(extra);
+				expect(mountedMcpNames(session)).toEqual([MCP_TOOL_NAME, PEERS_TOOL_NAME]);
+				expect(mcpManager.getServerInstructions().has("peers")).toBe(true);
+				expect((await runBash(session, () => [PEERS_TOOL_NAME])).get(PEERS_TOOL_NAME)).toContain(TOOL_RESULT);
+			},
+		);
+	}, 30_000);
 });

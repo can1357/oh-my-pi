@@ -353,6 +353,34 @@ describe("AgentSession refreshMCPTools rebuild skipping", () => {
 		expect(session.getEnabledToolNames()).not.toContain(SEARCH.name);
 	});
 
+	it("keeps a disabled MCP tool disabled when its withdrawn server returns", async () => {
+		const { session } = newSession();
+		const lookup = mcp("lookup");
+		const withdrawn = new Set([SEARCH.name, FETCH.name]);
+		await session.refreshMCPTools([SEARCH, FETCH]);
+		await session.setActiveToolsByName(["read", FETCH.name]);
+
+		await session.refreshMCPTools([], withdrawn);
+		await session.refreshMCPTools([], withdrawn);
+		await session.refreshMCPTools([]);
+		expect(session.getEnabledToolNames().filter(name => name.startsWith("mcp__"))).toEqual([]);
+
+		await session.refreshMCPTools([SEARCH, FETCH, lookup], new Set());
+		expect(session.getEnabledToolNames()).toEqual(expect.arrayContaining(["read", FETCH.name, lookup.name]));
+		expect(session.getEnabledToolNames()).not.toContain(SEARCH.name);
+	});
+
+	it("enables a tool as new once its withdrawal ended without it", async () => {
+		const { session } = newSession();
+		await session.refreshMCPTools([SEARCH, FETCH]);
+		await session.setActiveToolsByName(["read", FETCH.name]);
+		await session.refreshMCPTools([FETCH], new Set([SEARCH.name]));
+		await session.refreshMCPTools([FETCH], new Set());
+
+		await session.refreshMCPTools([SEARCH, FETCH], new Set());
+		expect(session.getEnabledToolNames()).toEqual(expect.arrayContaining(["read", FETCH.name, SEARCH.name]));
+	});
+
 	/** Rebuild stub that parks its next call while armed until `release()`, then throws `error` if given. */
 	function rebuildGate(armed = true) {
 		let started = Promise.withResolvers<void>();

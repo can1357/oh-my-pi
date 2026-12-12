@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import { createMCPJsonRpcError } from "@oh-my-pi/pi-coding-agent/mcp/errors";
-import { MCP_NO_STORE, MCP_STALE_OK, mcpIdentity, OmpMeta } from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
+import {
+	MCP_LIVE_METHOD,
+	MCP_NO_STORE,
+	MCP_STALE_OK,
+	mcpIdentity,
+	OmpMeta,
+} from "@oh-my-pi/pi-coding-agent/mcp/host/contract";
 import type { McpEndpoint } from "@oh-my-pi/pi-coding-agent/mcp/host/endpoint";
 import { cacheParamsKey, McpStore } from "@oh-my-pi/pi-coding-agent/mcp/host/store";
 import { MCPMeta } from "@oh-my-pi/pi-coding-agent/mcp/protocol";
@@ -144,6 +150,57 @@ describe("McpEndpoint requests", () => {
 		const [answerA, answerB] = await Promise.all([a.response(1), b.response(9)]);
 		expect(answerA.result).toEqual(answerB.result);
 		expect(upstreams.count("resources/list")).toBe(1);
+	});
+
+	it("tells a link of its first upstream result just before the response, never of stored answers or failures", async () => {
+		store.put(IDENTITY, "tools/list", "{}", { tools: [{ name: "stored" }] }, 60_000);
+		store.put(IDENTITY, "resources/list", "{}", { resources: [] }, 0);
+		upstreams.handler = method => {
+			if (method === "prompts/get") throw createMCPJsonRpcError("stdio", { code: -32603, message: "broken" });
+			if (method === "tools/call") return { resultType: "complete", content: [], isError: true };
+			return undefined;
+		};
+		const link = attachLink(endpoint);
+		const other = attachLink(endpoint);
+		link.request("sub", "subscriptions/listen", { notifications: { toolsListChanged: true } });
+
+		expect(await link.call(1, "prompts/get", { name: "p" })).toMatchObject({ error: { message: "broken" } });
+		await link.status({ state: "running" });
+		// Fresh in the store, whether as put above or as the host's own revalidation after the start stored it.
+		expect(await link.call(2, "tools/list")).toMatchObject({ result: { tools: expect.any(Array) } });
+		expect(await link.call(3, "resources/list", {}, STALE_OK)).toMatchObject({
+			result: { _meta: { [OmpMeta.stale]: true } },
+		});
+		expect(link.named(MCP_LIVE_METHOD)).toHaveLength(0);
+
+		const answer = await link.call(4, "tools/call", { name: "alpha" });
+		expect(answer.result).toEqual({ resultType: "complete", content: [], isError: true });
+		const proof = link.messages.findIndex(message => message.method === MCP_LIVE_METHOD);
+		expect(proof).toBeGreaterThanOrEqual(0);
+		expect(proof).toBeLessThan(link.messages.indexOf(answer));
+
+		await link.call(5, "tools/call", { name: "alpha" });
+		expect(link.named(MCP_LIVE_METHOD)).toHaveLength(1);
+		expect(other.named(MCP_LIVE_METHOD)).toHaveLength(0);
+	});
+
+	it("tells every link that joined a shared upstream fetch", async () => {
+		const gate = Promise.withResolvers<void>();
+		upstreams.handler = async method => {
+			if (method !== "resources/list") return undefined;
+			await gate.promise;
+			return { resultType: "complete", resources: [], ttlMs: 0 };
+		};
+		const a = attachLink(endpoint);
+		const b = attachLink(endpoint);
+		a.request(1, "resources/list");
+		b.request(9, "resources/list");
+		await until(() => upstreams.count("resources/list") === 1, "the shared fetch");
+		gate.resolve();
+		await Promise.all([a.response(1), b.response(9)]);
+
+		expect(a.named(MCP_LIVE_METHOD)).toHaveLength(1);
+		expect(b.named(MCP_LIVE_METHOD)).toHaveLength(1);
 	});
 
 	it("keeps reads that may ask the user apart: own store entry, never a shared fetch", async () => {
