@@ -55,27 +55,38 @@ describe("collab link format", () => {
 	});
 
 	it.each([
-		[`https://relay.example.com/r/${roomId}#${keyText}`, `wss://relay.example.com/r/${roomId}`],
-		[`${roomId}#${keyText}`, `${DEFAULT_RELAY_URL}/r/${roomId}`],
-		[`relay.example.com:8443/r/${roomId}#${keyText}`, `wss://relay.example.com:8443/r/${roomId}`],
-		[`https://my.omp.sh/#${roomId}#${keyText}`, `${DEFAULT_RELAY_URL}/r/${roomId}`],
-		// macOS Foundation re-encodes the legacy separator.
-		[`https://my.omp.sh/#${roomId}%23${keyText}`, `${DEFAULT_RELAY_URL}/r/${roomId}`],
 		[
+			"parses secure relay URL",
+			`https://relay.example.com/r/${roomId}#${keyText}`,
+			`wss://relay.example.com/r/${roomId}`,
+		],
+		["parses bare hash link", `${roomId}#${keyText}`, `${DEFAULT_RELAY_URL}/r/${roomId}`],
+		[
+			"parses explicit relay host and port",
+			`relay.example.com:8443/r/${roomId}#${keyText}`,
+			`wss://relay.example.com:8443/r/${roomId}`,
+		],
+		["parses web hash separators", `https://my.omp.sh/#${roomId}#${keyText}`, `${DEFAULT_RELAY_URL}/r/${roomId}`],
+		// macOS Foundation re-encodes the legacy separator.
+		["parses web encoded separator", `https://my.omp.sh/#${roomId}%23${keyText}`, `${DEFAULT_RELAY_URL}/r/${roomId}`],
+		[
+			"parses HTTP wrapper relay address",
 			`http://web.example/collab/#relay.example.com:8443/r/${roomId}.${keyText}`,
 			`wss://relay.example.com:8443/r/${roomId}`,
 		],
 		[
+			"parses HTTPS wrapper WebSocket URL",
 			`https://web.example/collab/#wss://relay.example.com/r/${roomId}.${keyText}`,
 			`wss://relay.example.com/r/${roomId}`,
 		],
 		// Browser wrapper fragments win over relay-like web paths.
 		[
+			"parses wrapper fragment before relay-like path",
 			`https://web.example/r/abcdefghij#relay.example.com/r/${roomId}.${keyText}`,
 			`wss://relay.example.com/r/${roomId}`,
 		],
-		[`my.omp.sh/#${roomId}.${keyText}`, `${DEFAULT_RELAY_URL}/r/${roomId}`],
-	])("parses %s", (link, wsUrl) => {
+		["parses bare web dot link", `my.omp.sh/#${roomId}.${keyText}`, `${DEFAULT_RELAY_URL}/r/${roomId}`],
+	])("%s", (_label, link, wsUrl) => {
 		const result = parsed(link);
 		expect(result.wsUrl).toBe(wsUrl);
 		expect(result.roomId).toBe(roomId);

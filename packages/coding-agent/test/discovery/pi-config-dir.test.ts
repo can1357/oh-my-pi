@@ -17,11 +17,21 @@ afterEach(() => {
 describe("getConfigDirs user base", () => {
 	const agentDir = path.resolve(os.tmpdir(), "omp-custom-agent-dir");
 
-	test.each<[Record<string, string>, string, string]>([
-		[{ PI_CONFIG_DIR: ".config/omp" }, "commands", path.resolve(os.homedir(), ".config/omp", "agent", "commands")],
+	test.each<[string, Record<string, string>, string, string]>([
+		[
+			"relative PI_CONFIG_DIR uses HOME for commands",
+			{ PI_CONFIG_DIR: ".config/omp" },
+			"commands",
+			path.resolve(os.homedir(), ".config/omp", "agent", "commands"),
+		],
 		// #18684: `omp agents unpack` writes to $PI_CODING_AGENT_DIR/agents; discovery must read there too.
-		[{ PI_CODING_AGENT_DIR: agentDir }, "agents", path.join(agentDir, "agents")],
-	])("env %p puts the %s user dir at %s", (env, subdir, expected) => {
+		[
+			"PI_CODING_AGENT_DIR uses the temporary agent directory",
+			{ PI_CODING_AGENT_DIR: agentDir },
+			"agents",
+			path.join(agentDir, "agents"),
+		],
+	])("%s", (_label, env, subdir, expected) => {
 		// Apply directory env the way process startup does: set env, then rebuild the resolver.
 		for (const key of ENV_KEYS) restoreEnvValue(key, env[key]);
 		__resetDirsFromEnvForTests();
