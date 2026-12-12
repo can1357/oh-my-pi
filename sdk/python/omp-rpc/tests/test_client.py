@@ -1960,6 +1960,20 @@ class RpcClientTests(unittest.TestCase):
         self.assertEqual(len(messages), 1)
         self.assertEqual(messages[0]["content"][0]["text"], "streaming snapshot")
 
+    def test_env_none_value_removes_an_inherited_variable(self) -> None:
+        # Inherited, `V2_MESSAGES_BUSY=1` makes the server refuse to page; a
+        # None value in `env` keeps it out of the child, which then pages.
+        with (
+            mock.patch.dict(os.environ, {"V2_MESSAGES_BUSY": "1"}),
+            self.make_client(
+                server=V2_MESSAGES_SERVER, env={"V2_MESSAGES_BUSY": None}
+            ) as client,
+        ):
+            page = client.get_messages_page()
+
+        self.assertEqual(page.total_messages, 1)
+        self.assertIsNone(page.next_cursor)
+
     def test_collect_events_returns_turn_events(self) -> None:
         with self.make_client() as client:
             client.prompt("slow")

@@ -11,6 +11,7 @@ import tempfile
 import threading
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 
 import pytest
 
@@ -31,11 +32,11 @@ from robomp.sandbox import (
     SandboxManager,
     Workspace,
     _chown_workspace,
+    _git_env_for_repo,
     _prepare_slot_runtime_env,
     _prepare_slot_tmpdir,
     _provision_runtime_dirs,
     _reap_slot,
-    _safe_directory_env,
     _share_git_metadata_with_slots,
     _slot_pids,
     _slot_subprocess_kwargs,
@@ -44,6 +45,9 @@ from robomp.sandbox import (
     rename_workspace_branch,
     workspace_key,
 )
+
+if TYPE_CHECKING:
+    from tests.conftest import GitConfigSeries
 
 
 def _git(args: list[str], cwd: Path) -> None:
@@ -786,14 +790,148 @@ def test_provision_runtime_dirs_replaces_tmpdir_symlink_and_creates_xdg_tree(tmp
     assert (tmp_path / ".omp-xdg" / "cache" / "bun-install").is_dir()
 
 
-def test_safe_directory_env_scopes_single_repo_path(tmp_path: Path) -> None:
+def _tree(root: Path) -> dict[str, str | None]:
+    """Every path under ``root``, links not followed: a regular file's content, else None."""
+    tree: dict[str, str | None] = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in [*dirnames, *filenames]:
+            path = Path(dirpath) / name
+            regular = path.is_file() and not path.is_symlink()
+            tree[path.relative_to(root).as_posix()] = path.read_text(encoding="utf-8") if regular else None
+    return tree
+
+
+def test_provision_runtime_dirs_gives_the_agent_home_only_the_models_config(tmp_path: Path, operator_omp: Path) -> None:
+    # Without an agent home the agent and the repo commands get a home of
+    # their own under the workspace, made here so `_chown_workspace` hands it
+    # to the slot. It holds copies of robomp's model configuration files and
+    # nothing else of the operator's: no `.env`, `config.yml`, credential
+    # store, broker token or netrc.
+    ws_root = tmp_path / "ws"
+
+    _provision_runtime_dirs(ws_root)
+    _provision_runtime_dirs(ws_root)
+
+    agent_dir = operator_omp / ".omp" / "agent"
+    assert _tree(ws_root / ".omp-home") == {
+        "agent": None,
+        "agent/.omp": None,
+        "agent/.omp/agent": None,
+        **{
+            f"agent/.omp/agent/{name}": (agent_dir / name).read_text(encoding="utf-8")
+            for name in ("models.yml", "models.yaml", "models.json")
+        },
+    }
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "source"),
+    [
+        ("OMP_PROFILE", "x", ".omp/profiles/x/agent"),
+        ("PI_PROFILE", "x", ".omp/profiles/x/agent"),
+        ("PI_CONFIG_DIR", ".foo", ".foo/agent"),
+        ("PI_CODING_AGENT_DIR", "operator-home/.omp/profiles/x/agent", ".omp/profiles/x/agent"),
+    ],
+    ids=["OMP_PROFILE", "PI_PROFILE", "PI_CONFIG_DIR", "PI_CODING_AGENT_DIR"],
+)
+def test_provision_runtime_dirs_copies_the_models_config_robomp_resolves(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator_omp: Path, key: str, value: str, source: str
+) -> None:
+    # The models config comes from robomp's own omp agent dir, as omp resolves
+    # it from robomp's env (a relative `PI_CODING_AGENT_DIR` from robomp's cwd),
+    # and goes to the agent's `~/.omp/agent`.
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(key, value)
+    ws_root = tmp_path / "ws"
+
+    _provision_runtime_dirs(ws_root)
+
+    agent_dir = ws_root / ".omp-home" / "agent" / ".omp" / "agent"
+    assert os.listdir(agent_dir) == ["models.yml"]
+    assert (agent_dir / "models.yml").read_bytes() == (operator_omp / source / "models.yml").read_bytes()
+
+
+@pytest.mark.parametrize(
+    ("key", "value"),
+    [("OMP_PROFILE", "Bad!"), ("PI_PROFILE", "Bad!"), ("OMP_PROFILE", "con"), ("OMP_PROFILE", "x.")],
+    ids=["OMP_PROFILE", "PI_PROFILE", "windows-device-name", "trailing-dot"],
+)
+def test_provision_runtime_dirs_refuses_a_profile_omp_refuses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, operator_omp: Path, key: str, value: str
+) -> None:
+    # omp will not start with a profile name it cannot use (`normalizeProfileName`
+    # in packages/utils/src/dirs.ts). Provisioning raises, naming the variable,
+    # before it makes the home (`.omp-tmp` and the `.omp-xdg` dirs come first):
+    # it copies no models file from a dir omp would not read, and once the
+    # variable is fixed the next provisioning copies the right one.
+    monkeypatch.setenv(key, value)
+    ws_root = tmp_path / "ws"
+
+    with pytest.raises(ValueError, match=key):
+        _provision_runtime_dirs(ws_root)
+    assert not os.path.lexists(ws_root / ".omp-home")
+
+    monkeypatch.delenv(key)
+    _provision_runtime_dirs(ws_root)
+    agent_dir = ws_root / ".omp-home" / "agent" / ".omp" / "agent"
+    assert (agent_dir / "models.yml").read_bytes() == (operator_omp / ".omp" / "agent" / "models.yml").read_bytes()
+
+
+@pytest.mark.parametrize("slot_change", ["omp-home-link", "config-root-link"])
+def test_provision_runtime_dirs_changes_nothing_at_omp_home(
+    tmp_path: Path, operator_omp: Path, slot_change: str
+) -> None:
+    # Once `_chown_workspace` has run, the slot owns the workspace and can put a
+    # link at `.omp-home` or in it. The next provisioning, as root, makes and
+    # changes nothing there, so nothing where the link points.
+    ws_root = tmp_path / "ws"
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    _provision_runtime_dirs(ws_root)
+    planted = ws_root / ".omp-home" if slot_change == "omp-home-link" else ws_root / ".omp-home" / "agent" / ".omp"
+    shutil.rmtree(planted)
+    planted.symlink_to(elsewhere, target_is_directory=True)
+
+    _provision_runtime_dirs(ws_root)
+
+    assert os.listdir(elsewhere) == []
+    assert os.readlink(planted) == str(elsewhere)
+
+
+def test_provision_runtime_dirs_makes_omp_home_again_after_a_slot_deleted_it(
+    tmp_path: Path, operator_omp: Path
+) -> None:
+    ws_root = tmp_path / "ws"
+    _provision_runtime_dirs(ws_root)
+    shutil.rmtree(ws_root / ".omp-home")
+
+    _provision_runtime_dirs(ws_root)
+
+    agent_dir = ws_root / ".omp-home" / "agent" / ".omp" / "agent"
+    assert not agent_dir.is_symlink()
+    assert (agent_dir / "models.yml").read_bytes() == (operator_omp / ".omp" / "agent" / "models.yml").read_bytes()
+
+
+def test_git_env_for_repo_whitelists_only_the_repo_path(tmp_path: Path, git_config: GitConfigSeries) -> None:
     repo_dir = tmp_path / "repo"
 
-    assert _safe_directory_env(repo_dir) == {
-        "GIT_CONFIG_COUNT": "1",
-        "GIT_CONFIG_KEY_0": "safe.directory",
-        "GIT_CONFIG_VALUE_0": str(repo_dir),
-    }
+    env = _git_env_for_repo(repo_dir)
+
+    assert git_config.entries(env) == [("safe.directory", str(repo_dir))]
+    assert env["GIT_TERMINAL_PROMPT"] == "0"
+
+
+def test_git_env_for_repo_appends_after_inherited_git_config(
+    tmp_path: Path, git_config: GitConfigSeries, inherited_git_config: list[tuple[str, str]]
+) -> None:
+    # The caller's own GIT_CONFIG_* entries stay ahead of safe.directory, and no
+    # slot is left past the count.
+    repo_dir = tmp_path / "repo"
+
+    env = _git_env_for_repo(repo_dir)
+
+    assert git_config.entries(env) == [*inherited_git_config, ("safe.directory", str(repo_dir))]
+    assert git_config.past_count(env) == {}
 
 
 def test_slot_subprocess_kwargs_run_as_slot_on_linux_root(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1083,8 +1221,10 @@ def test_ensure_workspace_invokes_slot_chown(
 
 
 def test_ensure_workspace_provisions_and_slot_owns_runtime_dirs(
-    tmp_path: Path, upstream_repo: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, upstream_repo: Path, monkeypatch: pytest.MonkeyPatch, operator_omp: Path
 ) -> None:
+    # No agent home (`operator_omp`): the agent and the repo commands get a
+    # home of their own in the workspace, which the slot owns too.
     owned: dict[Path, tuple[int, int]] = {}
     runtime_paths: list[Path] = []
     real_chown = _chown_workspace
@@ -1100,11 +1240,15 @@ def test_ensure_workspace_provisions_and_slot_owns_runtime_dirs(
             ws_root / ".omp-xdg" / "cache",
             ws_root / ".omp-xdg" / "cache" / "omp",
             ws_root / ".omp-xdg" / "cache" / "bun-install",
+            ws_root / ".omp-home" / "agent",
         ]
         runtime_paths.extend(paths)
         for path in paths:
             assert path.is_dir()
             owned[path] = (slot_uid, slot_uid)
+        agent_dir = ws_root / ".omp-home" / "agent" / ".omp" / "agent"
+        assert not agent_dir.is_symlink()
+        assert (agent_dir / "models.yml").read_bytes() == (operator_omp / ".omp" / "agent" / "models.yml").read_bytes()
         # Same rationale as test_ensure_workspace_invokes_slot_chown: hand
         # the tree to the slot so the subsequent `git config` works under
         # real slot permissions in CI.
@@ -1134,6 +1278,7 @@ def test_ensure_workspace_provisions_and_slot_owns_runtime_dirs(
         ws.root / ".omp-xdg" / "cache",
         ws.root / ".omp-xdg" / "cache" / "omp",
         ws.root / ".omp-xdg" / "cache" / "bun-install",
+        ws.root / ".omp-home" / "agent",
     }
     assert set(owned.values()) == {(2001, 2001)}
 
@@ -1454,11 +1599,7 @@ def test_push_force_with_lease_refuses_when_origin_moved(tmp_path: Path, upstrea
     )
 
 
-def test_run_git_injects_safe_directory_and_subprocess_identity(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from robomp.git_ops import _run_git
-
+def _capture_run_git_call(monkeypatch: pytest.MonkeyPatch) -> dict[str, object]:
     captured: dict[str, object] = {}
 
     def fake_run(cmd: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -1467,6 +1608,15 @@ def test_run_git_injects_safe_directory_and_subprocess_identity(
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     monkeypatch.setattr("robomp.git_ops.subprocess.run", fake_run)
+    return captured
+
+
+def test_run_git_injects_safe_directory_and_subprocess_identity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from robomp.git_ops import _run_git
+
+    captured = _capture_run_git_call(monkeypatch)
 
     _run_git(
         ["status"],
@@ -1491,6 +1641,54 @@ def test_run_git_injects_safe_directory_and_subprocess_identity(
     assert captured["group"] == 2001
     assert captured["extra_groups"] == [2000]
     assert captured["umask"] == 0o002
+
+
+@pytest.mark.parametrize("inherited_git_config", [(1, (1, 4))], ids=["inherited-1-stale-1-4"], indirect=True)
+def test_run_git_appends_safe_directory_after_inherited_git_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    git_config: GitConfigSeries,
+    inherited_git_config: list[tuple[str, str]],
+) -> None:
+    # The caller's own GIT_CONFIG_* entries stay ahead of safe.directory, and no
+    # slot is left past the count.
+    from robomp.git_ops import _run_git
+
+    captured = _capture_run_git_call(monkeypatch)
+
+    _run_git(["status"], cwd=tmp_path, token=None, safe_directory=Path("/x"))
+
+    env = captured["env"]
+    assert isinstance(env, dict)
+    assert git_config.entries(env) == [*inherited_git_config, ("safe.directory", "/x")]
+    assert git_config.past_count(env) == {}
+
+
+def test_run_git_appends_extra_env_series_after_inherited_git_config(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    git_config: GitConfigSeries,
+    inherited_git_config: list[tuple[str, str]],
+) -> None:
+    # A local remote's safe.directory reaches `_run_git` as an `extra_env` series
+    # (`_explicit_remote_env`); it goes after the inherited entries, not over them.
+    from robomp.git_ops import _explicit_remote_env, _run_git
+
+    remote = tmp_path / "upstream.git"
+    extra_env = _explicit_remote_env(str(remote), cwd=tmp_path)
+    assert extra_env is not None
+    captured = _capture_run_git_call(monkeypatch)
+
+    _run_git(["fetch", str(remote)], cwd=tmp_path, token=None, extra_env=extra_env, safe_directory=Path("/x"))
+
+    env = captured["env"]
+    assert isinstance(env, dict)
+    assert git_config.entries(env) == [
+        *inherited_git_config,
+        ("safe.directory", str(remote)),
+        ("safe.directory", "/x"),
+    ]
+    assert git_config.past_count(env) == {}
 
 
 def test_run_git_scopes_token_and_scrubs_parent_auth_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

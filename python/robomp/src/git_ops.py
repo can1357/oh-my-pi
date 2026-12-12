@@ -119,6 +119,11 @@ _SHARED_OMP_GID = 2000
 _AGENT_HOME = Path("/srv/agent-home")
 
 
+def _agent_home() -> Path | None:
+    """The image's agent home, when there is one: the one test of it for provisioning and every launch's HOME."""
+    return _AGENT_HOME if _AGENT_HOME.is_dir() else None
+
+
 def _slot_permissions_active(slot_uid: int | None) -> bool:
     return slot_uid is not None and platform.system() == "Linux" and os.geteuid() == 0
 
@@ -130,11 +135,150 @@ def _slot_subprocess_kwargs(slot_uid: int | None) -> dict[str, Any]:
     return {"user": slot_uid, "group": slot_uid, "extra_groups": [_SHARED_OMP_GID], "umask": 0o002}
 
 
-def _append_safe_directory(env: dict[str, str], repo_dir: Path) -> None:
+_GIT_CONFIG_SLOT_RE = re.compile(r"GIT_CONFIG_(?:KEY|VALUE)_(\d+)")
+
+
+def _is_git_config_series_key(name: str) -> bool:
+    return name == "GIT_CONFIG_COUNT" or _GIT_CONFIG_SLOT_RE.fullmatch(name) is not None
+
+
+def _git_config_series(env: Mapping[str, str]) -> list[tuple[str, str]]:
+    """The `GIT_CONFIG_COUNT`/`KEY_<n>`/`VALUE_<n>` entries git reads from ``env``, in order."""
     count = int(env.get("GIT_CONFIG_COUNT", "0"))
-    env[f"GIT_CONFIG_KEY_{count}"] = "safe.directory"
-    env[f"GIT_CONFIG_VALUE_{count}"] = str(repo_dir)
+    return [(env.get(f"GIT_CONFIG_KEY_{i}", ""), env.get(f"GIT_CONFIG_VALUE_{i}", "")) for i in range(count)]
+
+
+def _append_git_config(env: dict[str, str], key: str, value: str) -> None:
+    """Add ``key=value`` after the `GIT_CONFIG_*` series ``env`` already carries.
+
+    Every inherited entry (the caller's numbered `GIT_CONFIG_*` entries) keeps
+    its slot and the new one takes the next. Any slot ``env`` holds past the new
+    count is dropped, so no stale entry is left for git or a later append to
+    read.
+    """
+    count = int(env.get("GIT_CONFIG_COUNT", "0"))
+    env[f"GIT_CONFIG_KEY_{count}"] = key
+    env[f"GIT_CONFIG_VALUE_{count}"] = value
     env["GIT_CONFIG_COUNT"] = str(count + 1)
+    for name in [name for name in env if (slot := _GIT_CONFIG_SLOT_RE.fullmatch(name)) and int(slot[1]) > count]:
+        del env[name]
+
+
+def _append_safe_directory(env: dict[str, str], repo_dir: Path) -> None:
+    _append_git_config(env, "safe.directory", str(repo_dir))
+
+
+def _is_inherited_git_config_key(name: str) -> bool:
+    """A variable that hands git config to a child: the `GIT_CONFIG_*` series or `GIT_CONFIG_PARAMETERS`."""
+    return name == "GIT_CONFIG_PARAMETERS" or _is_git_config_series_key(name)
+
+
+def _safe_directory_overlay(base: Mapping[str, str], repo_dir: Path) -> dict[str, str | None]:
+    """Overlay that leaves ``safe.directory=<repo_dir>`` as the only git config once merged over ``base``.
+
+    For a process from the checkout (`host_tools._launch_env`): robomp's own
+    series and `GIT_CONFIG_PARAMETERS` (a credential helper, an
+    `http.extraHeader`) must not reach it, so each inherited one maps to None,
+    which removes it.
+    """
+    overlay: dict[str, str | None] = dict.fromkeys((name for name in base if _is_inherited_git_config_key(name)), None)
+    overlay.update({"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "safe.directory", "GIT_CONFIG_VALUE_0": str(repo_dir)})
+    return overlay
+
+
+# Variables that name a file git reads config from (`GIT_CONFIG_SYSTEM`, and
+# `GIT_CONFIG`, the file `git config` reads and writes), a TLS client
+# certificate or key git presents to a server (`GIT_SSL_CERT`, `GIT_SSL_KEY`) or
+# to an HTTPS proxy (`GIT_PROXY_SSL_CERT`, `GIT_PROXY_SSL_KEY`), or a program git
+# runs (`GIT_SSH_COMMAND` and `GIT_SSH` for ssh, `GIT_PROXY_COMMAND` for
+# `git://`, `GIT_EXEC_PATH` for its helpers such as `git-remote-https`); and the
+# two that make git ask for that certificate's passphrase
+# (`GIT_SSL_CERT_PASSWORD_PROTECTED`, `GIT_PROXY_SSL_CERT_PASSWORD_PROTECTED`).
+# An operator's file or program can hold or fetch a credential. Blank, each
+# names none (a blank `GIT_SSL_CERT` makes every HTTPS connection of git fail
+# closed); git cannot run with a blank `GIT_CONFIG`, `GIT_SSH_COMMAND` or
+# `GIT_SSH`, so those name the process's own `.gitconfig` and plain `ssh`. The
+# CA settings (`GIT_SSL_CAINFO`, `GIT_SSL_CAPATH`, `GIT_PROXY_SSL_CAINFO`) name
+# only certificates git trusts, no credential, and pass unchanged.
+_GIT_FILE_AND_PROGRAM_ENV_KEYS: tuple[str, ...] = (
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG",
+    "GIT_SSL_CERT",
+    "GIT_SSL_KEY",
+    "GIT_SSL_CERT_PASSWORD_PROTECTED",
+    "GIT_PROXY_SSL_CERT",
+    "GIT_PROXY_SSL_KEY",
+    "GIT_PROXY_SSL_CERT_PASSWORD_PROTECTED",
+    "GIT_SSH_COMMAND",
+    "GIT_SSH",
+    "GIT_PROXY_COMMAND",
+    "GIT_EXEC_PATH",
+)
+# The operator's pager and editors, set to the value git itself treats as none
+# (git(1): an empty `GIT_PAGER` launches no pager; `:` is the editor that git
+# does not run, `launch_specified_editor` in editor.c). Unset, git would fall
+# back to `$PAGER`, `$VISUAL` or `$EDITOR`.
+_GIT_OFF_ENV_VALUES: dict[str, str] = {"GIT_PAGER": "", "GIT_EDITOR": ":", "GIT_SEQUENCE_EDITOR": ":"}
+# Variables removed from both launches, even when `ROBOMP_AGENT_ENV` lists them.
+# git acts on any value of most of them, an empty one included (git(1)): an
+# external diff program (blank: "cannot run"), a template dir whose hooks `git
+# init` and `git clone` copy, certificate checks skipped (`GIT_SSL_NO_VERIFY`,
+# "to any value"), and the selectors that point git at another repository, work
+# tree, index, object store or namespace (blank `GIT_DIR`: "not a git
+# repository").
+# The traces git documents would also turn off with an empty, "0" or "false"
+# value (git(1)), but a blank `GIT_TRACE_REDACT` is a false boolean
+# (`git_parse_maybe_bool_text` in parse.c) that stops git redacting the
+# Authorization header in a curl trace (http.c), so removal, which leaves every
+# name at git's own default, is the one rule. omp removes the first six
+# selectors from its `bash` (`GIT_REPO_LOCATION_ENV_NAMES` in
+# packages/utils/src/env.ts); the repo commands robomp runs need it here.
+_GIT_UNSET_ENV_KEYS: tuple[str, ...] = (
+    "GIT_EXTERNAL_DIFF",
+    "GIT_TEMPLATE_DIR",
+    "GIT_SSL_NO_VERIFY",
+    "GIT_TRACE",
+    "GIT_TRACE_FSMONITOR",
+    "GIT_TRACE_PACK_ACCESS",
+    "GIT_TRACE_PACKET",
+    "GIT_TRACE_PACKFILE",
+    "GIT_TRACE_PERFORMANCE",
+    "GIT_TRACE_REFS",
+    "GIT_TRACE_SETUP",
+    "GIT_TRACE_SHALLOW",
+    "GIT_TRACE_CURL",
+    "GIT_TRACE_CURL_NO_DATA",
+    "GIT_TRACE2",
+    "GIT_TRACE2_EVENT",
+    "GIT_TRACE2_PERF",
+    "GIT_TRACE_REDACT",
+    "GIT_DIR",
+    "GIT_COMMON_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+)
+
+
+def _operator_config_overlay(base: Mapping[str, str], home: Path, *, agent_home: bool) -> dict[str, str | None]:
+    """Overlay giving a process from the checkout ``home`` as HOME and none of the operator's git files or programs.
+
+    git's global config is ``home``'s `.gitconfig` (with an agent home, `XDG_CONFIG_HOME` is its `.config`), system
+    config is off, and each variable of `_GIT_FILE_AND_PROGRAM_ENV_KEYS`, `_GIT_OFF_ENV_VALUES` and
+    `_GIT_UNSET_ENV_KEYS` that ``base`` sets names none of the operator's; None means the variable is removed.
+    `host_tools._launch_env` merges it over robomp's env for the agent and the repo commands.
+    """
+    own_config = str(home / ".gitconfig")
+    overlay: dict[str, str | None] = {"HOME": str(home), "GIT_CONFIG_GLOBAL": own_config, "GIT_CONFIG_NOSYSTEM": "1"}
+    if agent_home:
+        overlay["XDG_CONFIG_HOME"] = str(home / ".config")
+    neutral = {"GIT_CONFIG": own_config, "GIT_SSH_COMMAND": "ssh", "GIT_SSH": "ssh"}
+    overlay.update({name: neutral.get(name, "") for name in _GIT_FILE_AND_PROGRAM_ENV_KEYS if name in base})
+    overlay.update({name: value for name, value in _GIT_OFF_ENV_VALUES.items() if name in base})
+    overlay.update(dict.fromkeys((name for name in _GIT_UNSET_ENV_KEYS if name in base), None))
+    return overlay
 
 
 def _local_remote_safe_directory(remote_url: str, *, cwd: Path) -> Path | None:
@@ -221,16 +365,24 @@ def _run_git(
     to another host, following `url.*.insteadOf` to `ext::`/ssh/file helpers,
     or running workspace hooks with the token in the environment.
 
+    The caller's numbered `GIT_CONFIG_COUNT`/`KEY_<n>`/`VALUE_<n>` series is
+    kept: the entries of an `extra_env` series and then `safe_directory` are
+    appended after it rather than written over its slots. That series is the
+    only part of the caller's git config this promises to keep: a call with a
+    token and `auth_url` reads no system or global config.
+
     A returncode of 0 returns the populated `CompletedProcess`. Non-zero exit
     returns the same shape; callers either `_check` it or inspect manually
     (e.g. when probing for ref existence). Stdout/stderr are always
     credential-redacted before being returned.
     """
     env = _git_subprocess_env()
-    if user is not None and _AGENT_HOME.is_dir():
-        env["HOME"] = str(_AGENT_HOME)
+    if user is not None and (agent_home := _agent_home()) is not None:
+        env["HOME"] = str(agent_home)
     if extra_env:
-        env.update(extra_env)
+        env.update({name: value for name, value in extra_env.items() if not _is_git_config_series_key(name)})
+        for key, value in _git_config_series(extra_env):
+            _append_git_config(env, key, value)
     if safe_directory is not None:
         _append_safe_directory(env, safe_directory)
 

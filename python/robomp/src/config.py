@@ -72,6 +72,10 @@ class Settings(BaseSettings):
     model: str = Field("anthropic/claude-sonnet-4-6", alias="ROBOMP_MODEL")
     provider: str | None = Field(None, alias="ROBOMP_PROVIDER")
     thinking_level: ThinkingLevel = Field("high", alias="ROBOMP_THINKING")
+    # Comma-separated names of robomp's env variables the agent gets on top of
+    # `host_tools._LAUNCH_ENV_NAMES`: its model credentials. The repo commands
+    # never get them.
+    agent_env_raw: str = Field("OMP_AUTH_BROKER_URL,OMP_AUTH_BROKER_TOKEN", alias="ROBOMP_AGENT_ENV")
 
     # Runtime
     max_concurrency: int = Field(8, alias="ROBOMP_MAX_CONCURRENCY")
@@ -345,6 +349,11 @@ class Settings(BaseSettings):
     def pick_model(self) -> str:
         """Random selection from the pool (uniform). One-element pools return that one."""
         return random.choice(self.model_pool)
+
+    @property
+    def agent_env_names(self) -> tuple[str, ...]:
+        """The names `ROBOMP_AGENT_ENV` lists, in order."""
+        return tuple(piece.strip() for piece in self.agent_env_raw.split(",") if piece.strip())
 
     @property
     def release_model_pool(self) -> tuple[str, ...]:
