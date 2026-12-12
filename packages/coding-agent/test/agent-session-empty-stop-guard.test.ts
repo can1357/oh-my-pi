@@ -57,6 +57,16 @@ const thinkingStop = (thinking: string, extra: MockResponse = {}): MockResponse 
 });
 const orphanedToolUseStop = () => thinkingStop("I should call a tool next.", { stopReason: "toolUse" });
 const thinkingOnlyStop = () => thinkingStop("I should inspect the next file.");
+const emptyToolUseStop = (): MockResponse => ({
+	content: [],
+	stopReason: "toolUse",
+	usage: { output: 0, cacheRead: 100 },
+});
+const reportedOutputToolUseStop = (): MockResponse => ({
+	content: [],
+	stopReason: "toolUse",
+	usage: { output: 192, cacheRead: 100 },
+});
 const emptyProviderResponse = (): MockResponse => ({
 	content: [{ type: "thinking", thinking: "I finished reasoning but omitted the final answer." }],
 	stopReason: "error",
@@ -291,6 +301,23 @@ describe("AgentSession empty stop guard", () => {
 		for (const text of present) expect(diagnostic).toContain(text);
 		for (const text of absent) expect(diagnostic).not.toContain(text);
 		expect(diagnostic).not.toMatch(/filter|dropped|generated and/i);
+	});
+
+	it.each([
+		["with no blocks", emptyToolUseStop, "stopReason=toolUse, delivered: text=0 toolCalls=0 reasoning=0"],
+		["with reasoning only", orphanedToolUseStop, "stopReason=toolUse, delivered: text=0 toolCalls=0 reasoning=1"],
+		[
+			"that reports output tokens",
+			reportedOutputToolUseStop,
+			"stopReason=toolUse, delivered: text=0 toolCalls=0 reasoning=0; provider reported 192 output tokens",
+		],
+	] as const)("names the stop reason and delivered block counts when a toolUse stop %s exhausts the retry cap", async (_label, response, expected) => {
+		const h = await createHarness(times(4, response));
+
+		await h.run("answer without tools");
+
+		expect(h.retryEnds).toEqual([expect.objectContaining({ success: false, attempt: 3 })]);
+		expect(h.retryEnds[0]?.finalError).toContain(expected);
 	});
 
 	it("ends auto-retry state when empty stop retries hit the cap, then grants a fresh retry budget", async () => {
