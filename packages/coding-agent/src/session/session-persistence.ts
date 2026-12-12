@@ -254,6 +254,7 @@ function shellTraceRef(details: Record<string, unknown>, blobStore: BlobStore): 
 	const json = JSON.stringify(trace);
 	if (json.length < BLOB_EXTERNALIZE_THRESHOLD) return undefined;
 	const ref = blobStore.putPackedSync(Buffer.from(json, "utf8"));
+	if (ref === undefined) return undefined;
 	rememberShellTraceRef(blobStore, trace, ref);
 	return ref;
 }

@@ -191,11 +191,11 @@ export const BLOB_PACK_REF_RE = /\bblobpack:([0-9a-f]{16}):(\d{1,15}):(\d{1,15})
 export const BLOB_PACK_FILE_RE = /^([0-9a-f]{16})\.zpack$/;
 const BLOB_PACK_EXACT_RE = /^blobpack:([0-9a-f]{16}):(\d{1,15}):(\d{1,15}):([a-f0-9]{64})$/;
 const BLOB_PACK_MAGIC = Buffer.from("OMPPACK1");
-/** A writer starts a new pack past this size, so no single file grows without bound. */
+/** A writer starts a new pack past this size, so no single file grows without bound; no record starts past it. */
 const BLOB_PACK_ROTATE_BYTES = 64 * 1024 * 1024;
 const BLOB_PACK_ZSTD_LEVEL = 3;
-/** Largest frame a ref may name; a record is one shell trace, far below this. */
-const BLOB_PACK_MAX_FRAME_BYTES = 1024 * 1024 * 1024;
+/** Largest frame a pack takes or a ref may name; a persisted shell trace is capped near 1.3 MiB before compression. */
+const BLOB_PACK_MAX_FRAME_BYTES = 4 * 1024 * 1024;
 
 export interface BlobPackRef {
 	pack: string;
@@ -211,8 +211,10 @@ export function parseBlobPackRef(value: unknown): BlobPackRef | null {
 	if (!match) return null;
 	const offset = Number(match[2]);
 	const length = Number(match[3]);
-	// A frame never exceeds one buffer; a larger length is a damaged ref, not a read to attempt.
-	if (offset < BLOB_PACK_MAGIC.length || length === 0 || length > BLOB_PACK_MAX_FRAME_BYTES) return null;
+	// A writer never appends at or past the rotation size, nor a frame over the maximum; anything else is a
+	// damaged or hostile ref, not a read or write to attempt.
+	if (offset < BLOB_PACK_MAGIC.length || offset >= BLOB_PACK_ROTATE_BYTES) return null;
+	if (length === 0 || length > BLOB_PACK_MAX_FRAME_BYTES) return null;
 	return { pack: match[1]!, offset, length, hash: match[4]! };
 }
 
@@ -247,10 +249,16 @@ interface WritablePack {
 /**
  * Append `frame` at the end of `pack`. False when the file under the pack's path is not the one
  * this writer has been filling (removed, or recreated empty), so the frame is not at the
- * tracked offset; the caller moves to a new pack.
+ * tracked offset; the caller moves to a new pack. A removed pack is not recreated.
  */
 function appendPackFrame(pack: WritablePack, frame: Uint8Array): boolean {
-	const fd = fs.openSync(pack.path, "a");
+	let fd: number;
+	try {
+		fd = fs.openSync(pack.path, fs.constants.O_WRONLY | fs.constants.O_APPEND);
+	} catch (err) {
+		if (isEnoent(err)) return false;
+		throw err;
+	}
 	try {
 		for (let written = 0; written < frame.length;) {
 			written += fs.writeSync(fd, frame, written, frame.length - written);
@@ -378,12 +386,13 @@ export class BlobStore {
 
 	/**
 	 * Store `data` as one zstd frame appended to this store's current pack and return its
-	 * `blobpack:` reference. Packs hold many small records in a few files, where
+	 * `blobpack:` reference, or undefined when the compressed record exceeds the largest frame
+	 * a ref may name. Packs hold many small records in a few files, where
 	 * {@link putSync} would write one file per record. Returns once the frame is in the
 	 * kernel page cache, so a session line written afterwards never references bytes
 	 * that are not there.
 	 */
-	putPackedSync(data: Buffer): string {
+	putPackedSync(data: Buffer): string | undefined {
 		const hash = blobHash(data, undefined);
 		let frame: Uint8Array | undefined;
 		// A second attempt only follows a pack that `omp gc` removed under this writer.
@@ -399,6 +408,7 @@ export class BlobStore {
 				continue;
 			}
 			frame ??= Bun.zstdCompressSync(data, { level: BLOB_PACK_ZSTD_LEVEL });
+			if (frame.length > BLOB_PACK_MAX_FRAME_BYTES) return undefined;
 			let landed: boolean;
 			try {
 				landed = appendPackFrame(pack, frame);
@@ -440,13 +450,46 @@ export class BlobStore {
 	}
 
 	/**
+	 * Whether {@link restorePackFrameSync} may put `frame` back at its ref's offset: the local pack is
+	 * missing, or is a pack whose bytes in that range are only zeros (a hole, or past its end) or
+	 * `frame` itself. Anything else holds other records, which a write there would destroy.
+	 */
+	canRestorePackFrameSync(ref: string, frame: Uint8Array): boolean {
+		const parsed = parseBlobPackRef(ref);
+		if (!parsed || frame.length !== parsed.length) return false;
+		let fd: number;
+		try {
+			fd = fs.openSync(blobPackPath(this.dir, parsed.pack), "r");
+		} catch (err) {
+			if (isEnoent(err)) return true;
+			throw err;
+		}
+		try {
+			const header = Buffer.alloc(BLOB_PACK_MAGIC.length);
+			const headerBytes = fs.readSync(fd, header, 0, header.length, 0);
+			if (!header.subarray(0, headerBytes).equals(BLOB_PACK_MAGIC.subarray(0, headerBytes))) return false;
+			const existing = Buffer.alloc(parsed.length);
+			const read = fs.readSync(fd, existing, 0, parsed.length, parsed.offset);
+			for (let i = 0; i < read; i++) {
+				if (existing[i] !== 0 && existing[i] !== frame[i]) return false;
+			}
+			return true;
+		} finally {
+			fs.closeSync(fd);
+		}
+	}
+
+	/**
 	 * Put a frame copied from another machine back at its ref's offset, so the ref resolves here.
-	 * The caller verified it with {@link decodeBlobPackFrame}. A pack holding the same bytes there
-	 * already is left alone; the rest of a recreated pack stays a hole.
+	 * The caller verified it with {@link decodeBlobPackFrame} and {@link canRestorePackFrameSync}.
+	 * A pack holding the same bytes there already is left alone; the rest of a recreated pack
+	 * stays a hole.
 	 */
 	restorePackFrameSync(ref: string, frame: Uint8Array): void {
 		const parsed = parseBlobPackRef(ref);
-		if (!parsed || frame.length !== parsed.length) throw new Error(`Invalid blob pack frame for ${ref}`);
+		if (!parsed || !this.canRestorePackFrameSync(ref, frame)) {
+			throw new Error(`Blob pack frame for ${ref} is invalid or would overwrite other records`);
+		}
 		const existing = this.#readPackFrame(parsed);
 		if (existing?.equals(frame)) return;
 		const file = blobPackPath(this.dir, parsed.pack);

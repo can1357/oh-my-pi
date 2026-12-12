@@ -281,8 +281,8 @@ describe("runGcCommand blob sweep", () => {
 	});
 
 	test("--apply keeps a blob pack a gzip-compressed transcript references and deletes an unreferenced one", async () => {
-		const kept = new BlobStore(getBlobsDir(root)).putPackedSync(Buffer.from('{"script":"make"}'));
-		const orphan = new BlobStore(getBlobsDir(root)).putPackedSync(Buffer.from("never referenced\n"));
+		const kept = new BlobStore(getBlobsDir(root)).putPackedSync(Buffer.from('{"script":"make"}'))!;
+		const orphan = new BlobStore(getBlobsDir(root)).putPackedSync(Buffer.from("never referenced\n"))!;
 		const keptPack = blobPackPath(getBlobsDir(root), parseBlobPackRef(kept)!.pack);
 		const orphanPack = blobPackPath(getBlobsDir(root), parseBlobPackRef(orphan)!.pack);
 		expect(keptPack).not.toBe(orphanPack);

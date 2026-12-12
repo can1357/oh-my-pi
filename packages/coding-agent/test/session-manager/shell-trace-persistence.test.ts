@@ -104,11 +104,47 @@ describe("blob packs", () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-blob-pack-"));
 		try {
 			const store = new BlobStore(dir);
-			const first = store.putPackedSync(Buffer.from("same record"));
+			const first = store.putPackedSync(Buffer.from("same record"))!;
 			fs.rmSync(blobPackPath(dir, parseBlobPackRef(first)!.pack));
-			const second = store.putPackedSync(Buffer.from("same record"));
+			const second = store.putPackedSync(Buffer.from("same record"))!;
 			expect(second).not.toBe(first);
 			expect(store.getPackedSync(second)?.toString()).toBe("same record");
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("does not recreate a removed pack when the next record is new", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-blob-pack-"));
+		try {
+			const store = new BlobStore(dir);
+			const removed = blobPackPath(dir, parseBlobPackRef(store.putPackedSync(Buffer.from("first record")))!.pack);
+			fs.rmSync(removed);
+			const next = store.putPackedSync(Buffer.from("second record"))!;
+			expect(fs.existsSync(removed)).toBe(false);
+			expect(store.getPackedSync(next)?.toString()).toBe("second record");
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("rejects refs a writer never produces: past the rotation size or longer than the largest frame", () => {
+		const hash = "0".repeat(64);
+		expect(parseBlobPackRef(`blobpack:0123456789abcdef:8:64:${hash}`)).not.toBeNull();
+		expect(parseBlobPackRef(`blobpack:0123456789abcdef:${64 * 1024 * 1024}:64:${hash}`)).toBeNull();
+		expect(parseBlobPackRef(`blobpack:0123456789abcdef:8:${4 * 1024 * 1024 + 1}:${hash}`)).toBeNull();
+	});
+
+	it("refuses to restore a frame over different bytes of a local pack", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-blob-pack-"));
+		try {
+			const store = new BlobStore(dir);
+			const ref = store.putPackedSync(Buffer.from("local record"))!;
+			const other = Buffer.alloc(parseBlobPackRef(ref)!.length, 0xab);
+			expect(store.canRestorePackFrameSync(ref, other)).toBe(false);
+			expect(() => store.restorePackFrameSync(ref, other)).toThrow(/overwrite/);
+			expect(store.getPackedSync(ref)?.toString()).toBe("local record");
+			expect(store.canRestorePackFrameSync(ref, store.getPackFrameSync(ref)!)).toBe(true);
 		} finally {
 			fs.rmSync(dir, { recursive: true, force: true });
 		}

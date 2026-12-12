@@ -40,7 +40,8 @@ Small records that would otherwise become thousands of files (persisted bash she
 - reference string stored in entries: `blobpack:<pack>:<offset>:<length>:<sha256>`, where the hash is of the decompressed record; a frame that does not decompress to it reads as missing
 - a record identical to one already in the writer's current pack reuses its ref
 - `omp gc --blobs` deletes a pack only when no transcript references any record in it and it is older than the write grace
-- `omp session pack` carries each referenced frame as a `blobs/<sha256-of-frame>` member mapped by `manifest.blobPackFrames` (archive version 2, written only when the session has pack refs); `omp session unpack` writes each frame back at its ref's offset
+- `omp session pack` carries each referenced frame as a `blobs/<sha256-of-frame>` member mapped by `manifest.blobPackFrames` (archive version 2, written only when the session has pack refs); `omp session unpack` writes each frame back at its ref's offset, and refuses the whole archive before writing anything when a local pack holds other bytes in that range
+- a ref whose offset is at or past the rotation size, or whose frame is longer than 4 MiB, is rejected as malformed; a record whose compressed frame would exceed 4 MiB is not packed (a shell trace then stays inline)
 
 ## Artifact boundary (session-local)
 

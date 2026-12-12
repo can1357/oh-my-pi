@@ -163,6 +163,20 @@ describe("omp session pack/unpack archive", () => {
 		expect((await unpackSession(archive, { cwd: cloudCwd() })).mode).toBe("created");
 	});
 
+	it("refuses a pack record whose local pack holds other bytes there, before writing anything", async () => {
+		const { archive, id, packRef } = await packLaptopSession();
+		const parsed = parseBlobPackRef(packRef)!;
+		const localPack = blobPackPath(getBlobsDir(), parsed.pack);
+		const localBytes = Buffer.concat([Buffer.from("OMPPACK1"), Buffer.alloc(parsed.offset + parsed.length, 0x5a)]);
+		fs.mkdirSync(path.dirname(localPack), { recursive: true });
+		fs.writeFileSync(localPack, localBytes);
+
+		await expect(unpackSession(archive, { cwd: cloudCwd() })).rejects.toThrow(/would overwrite/);
+		expect(await findSessionFiles(id)).toEqual([]);
+		expect(fs.readFileSync(localPack).equals(localBytes)).toBe(true);
+		expect(fs.readdirSync(getBlobsDir()).filter(name => name !== "packs")).toEqual([]);
+	});
+
 	it("rejects a tampered blob before writing anything", async () => {
 		const { archive, id } = await packLaptopSession();
 		let blobName = "";

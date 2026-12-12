@@ -661,9 +661,19 @@ export async function unpackSession(archivePath: string, options: UnpackSessionO
 	const sessionDir = options.sessionDir ? path.resolve(options.sessionDir) : SessionManager.getDefaultSessionDir(cwd);
 	const arrival: SessionTransferDetails = { kind: "arrived", fromCwd: recordedCwd, cwd };
 
+	// A pack record goes back at the offset its ref names; one whose local pack holds other bytes
+	// there would destroy other sessions' records, so the archive is refused before anything is written.
+	const blobStore = new BlobStore(getBlobsDir());
+	for (const [ref, frame] of contents.packFrames) {
+		if (!blobStore.canRestorePackFrameSync(ref, frame)) {
+			throw new SessionTransferError(
+				`Cannot unpack ${archive}: blob pack record ${ref} would overwrite different local data. Nothing was unpacked.`,
+			);
+		}
+	}
+
 	// Blobs first: the loader hydrates image refs while the journal is opened.
 	// Content-addressed and verified, so an aborted unpack leaves nothing wrong.
-	const blobStore = new BlobStore(getBlobsDir());
 	for (const [hash, bytes] of contents.blobs) {
 		await blobStore.put(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), { hash });
 	}
