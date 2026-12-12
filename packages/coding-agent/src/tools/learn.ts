@@ -9,7 +9,13 @@ import { localBackend } from "../memory-backend/local-backend";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import learnDescription from "../prompts/tools/learn.md" with { type: "text" };
 import type { ToolSession } from ".";
-import { hasRecallBackend, rememberToolFact, requireHindsight, requireMnemopi } from "./memory-tool-support";
+import {
+	hasRecallBackend,
+	rememberToolFact,
+	requireHindsight,
+	requireMnemopi,
+	requireSupermemory,
+} from "./memory-tool-support";
 
 const lessonFields = {
 	memory: type("string").describe("the durable, self-contained lesson to remember (what, when, why)"),
@@ -56,7 +62,7 @@ function isClaimedSkillName(name: string): boolean {
 
 /**
  * Persists a lesson to long-term memory and, given a `skill` payload, mints/enhances a managed skill.
- * Gated behind `autolearn.enabled` plus a `hindsight`, `mnemopi`, or `local` memory backend.
+ * Gated behind `autolearn.enabled` plus a `hindsight`, `mnemopi`, `supermemory`, or `local` memory backend.
  */
 export class LearnTool implements AgentTool<LearnSchema> {
 	readonly name = "learn";
@@ -150,6 +156,13 @@ export class LearnTool implements AgentTool<LearnSchema> {
 			);
 			if (!result || result.stored === 0) throw new Error("Lesson was empty after sanitization; nothing stored.");
 			return "Lesson stored";
+		}
+		if (backend === "supermemory") {
+			// Throws before queueing when the outbox cannot persist the lesson, so no skill is written either.
+			await requireSupermemory(this.session).enqueueRetain(toolCallId, [
+				{ content: params.memory, context: params.context, source: "coding-agent-learn" },
+			]);
+			return "Lesson queued for retention";
 		}
 		const state = requireHindsight(this.session);
 		// Throws before queueing when global scope has no destination or the outbox cannot persist the lesson.

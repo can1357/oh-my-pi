@@ -20,7 +20,8 @@ import {
 	cfgHindsightRetainMission,
 	cfgHindsightScoping,
 } from "@oh-my-pi/pi-coding-agent/hindsight/settings";
-import { HindsightRetainQueue, type HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
+import type { HindsightSessionState } from "@oh-my-pi/pi-coding-agent/hindsight/state";
+import { MemoryOutboxQueue } from "@oh-my-pi/pi-coding-agent/memory-backend/outbox";
 import type { AgentSessionEventListener } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
@@ -571,7 +572,7 @@ describe("hindsightBackend cwd rebind", () => {
 		const parked = Promise.withResolvers<void>();
 		const gate = Promise.withResolvers<void>();
 		let flushes = 0;
-		vi.spyOn(HindsightRetainQueue.prototype, "flush").mockImplementation(async () => {
+		vi.spyOn(MemoryOutboxQueue.prototype, "flush").mockImplementation(async () => {
 			if (++flushes > 1) return;
 			parked.resolve();
 			await gate.promise;

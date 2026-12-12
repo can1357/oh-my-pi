@@ -67,7 +67,7 @@ See [Session tree](/docs/session-tree).
 | `/memory view` | Show the memory text currently added to the session. `/memory` alone does the same. |
 | `/memory stats`, `/memory diagnose` | Show memory statistics or run diagnostics. |
 | `/memory queue`, `/memory sync` | Show memory updates waiting to be merged, or merge them now. |
-| `/memory clear` | Delete stored memory. Alias: `/memory reset`. |
+| `/memory clear` | Delete stored memory; server backends clear only local state. Alias: `/memory reset`. |
 | `/memory enqueue` | Schedule memory maintenance. Alias: `/memory rebuild`. |
 | `/memory mm list\|show\|refresh\|history\|seed\|delete\|reload` | Manage mental models on the Hindsight memory backend. |
 | `/local [name]` | Open one of the session's `local://` scratch files in your editor. With no name, pick from a list. |

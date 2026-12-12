@@ -1,8 +1,9 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { parseEnv } from "node:util";
-import { getAgentDir, getConfigRootDir, getProjectDir, refreshDirsFromEnv } from "./dirs";
+import { getAgentDir, getConfigRootDir, getProjectDir, refreshDirsFromEnv, resolveEquivalentPath } from "./dirs";
 import { homeDir, launchProjectDir } from "./dotenv-pin";
+import { isEnoent, isEnotdir } from "./fs-error";
 import { isBunTestRuntime } from "./test-runtime";
 
 export * from "./test-runtime";
@@ -389,6 +390,109 @@ for (const file of [projectEnv, agentEnv, piEnv, homeEnv]) {
 			if (file === projectEnv) projectEnvNamesLoadedByOmp.add(key);
 		}
 	}
+}
+
+/** The names `dirs` reads to choose the agent and config dirs, and so which `.env` files are the user's own. */
+const DIR_SELECTING_ENV_NAMES = ["PI_CODING_AGENT_DIR", "PI_CONFIG_DIR", "PI_PROFILE", "OMP_PROFILE"] as const;
+
+/**
+ * Carries the protected names of {@link launchDotenvNameSet} to child processes and restarts, which rescan a
+ * directory that may no longer be the launch project (after `/move`) while the values it planted stay in the
+ * environment they inherit. Comma-separated names; `*` stands for every name. A project setting it can only
+ * add names.
+ */
+const LAUNCH_DOTENV_NAMES_ENV = "PI_LAUNCH_DOTENV_NAMES";
+/**
+ * The names the marker carries: the dir selectors and Supermemory's connection variables, which its config
+ * asks about. Not every name a project defines: a large mode file would bloat every child's environment.
+ */
+const PROTECTED_LAUNCH_ENV_NAMES = new Set(
+	[...DIR_SELECTING_ENV_NAMES, "SUPERMEMORY_API_KEY", "SUPERMEMORY_BASE_URL", "SUPERMEMORY_NAMESPACE"].map(name =>
+		foldOtelEnvName(name, process.platform),
+	),
+);
+/** A launch-dir dotenv file larger than this is not read; it counts as naming every variable. */
+const MAX_SCANNED_DOTENV_BYTES = 1024 * 1024;
+
+/**
+ * Names `file` defines (an `OMP_` name also as its `PI_` alias, as {@link parseEnvFile} mirrors it): `[]`
+ * when it does not exist, `undefined` when it exists but is not a regular file within
+ * {@link MAX_SCANNED_DOTENV_BYTES} or cannot be read. Opened non-blocking, so a FIFO cannot stall startup.
+ */
+function dotenvNames(file: string): string[] | undefined {
+	let fd: number;
+	try {
+		fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+	} catch (error) {
+		return isEnoent(error) || isEnotdir(error) ? [] : undefined;
+	}
+	try {
+		const stat = fs.fstatSync(fd);
+		if (!stat.isFile() || stat.size > MAX_SCANNED_DOTENV_BYTES) return undefined;
+		const names = Object.keys(parseEnv(fs.readFileSync(fd, "utf8")));
+		return [...names, ...names.flatMap(name => (name.startsWith("OMP_") ? [`PI_${name.slice(4)}`] : []))];
+	} catch {
+		return undefined;
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
+// Names a dotenv file of the launch project or the process cwd defines, among the files Bun's autoload or
+// OMP's merge can read, plus those a parent process found ({@link LAUNCH_DOTENV_NAMES_ENV}). Decided by
+// name alone: values cannot tell a project's value from a launcher's (a shell export and a dotenv entry may
+// agree, and the CLI bootstrap's `setProfile` rewrites the profile names before this module loads).
+// Captured at startup: the values stay in `Bun.env` after the project directory changes or the files are
+// edited. `*`: a file could not be read safely, so it may name anything.
+const launchDotenvNameSet: ReadonlySet<string> = (() => {
+	// `homeDir` is `os.homedir()`, which Bun reads from the exec environment or the account database, never
+	// from a dotenv file: a project cannot make its own directory the user's home, whose `.env` is theirs.
+	const home = resolveEquivalentPath(homeDir);
+	const launchDirs = [...new Set([launchProjectDir, process.cwd()].map(dir => resolveEquivalentPath(dir)))].filter(
+		dir => dir !== home,
+	);
+	// `.env`, `.env.local` and each mode's pair (Bun picks the mode from `BUN_ENV` or `NODE_ENV`); a
+	// `.env.example` documenting names is never loaded.
+	const files = [".env", ".env.local"];
+	for (const mode of new Set(["development", "production", "test", Bun.env.NODE_ENV, Bun.env.BUN_ENV])) {
+		if (mode) files.push(`.env.${mode}`, `.env.${mode}.local`);
+	}
+	const defined = launchDirs.map(dir => ({
+		dir,
+		names: new Set(
+			files
+				.flatMap(file => dotenvNames(path.join(dir, file)) ?? ["*"])
+				.map(name => foldOtelEnvName(name, process.platform)),
+		),
+	}));
+	// Launched from the user's agent or config dir: its `.env` is theirs, unless a launch dir's files name a
+	// dir selector, so a checkout cannot designate itself the trusted root.
+	const selects = defined.some(
+		({ names }) =>
+			names.has("*") || DIR_SELECTING_ENV_NAMES.some(name => names.has(foldOtelEnvName(name, process.platform))),
+	);
+	const userDirs = new Set(selects ? [] : [getConfigRootDir(), getAgentDir()].map(dir => resolveEquivalentPath(dir)));
+	const names = new Set([
+		...(Bun.env[LAUNCH_DOTENV_NAMES_ENV]?.split(",").filter(Boolean) ?? []),
+		...defined.flatMap(({ dir, names }) => (userDirs.has(dir) ? [] : [...names])),
+	]);
+	const carried = [...names].filter(name => name === "*" || PROTECTED_LAUNCH_ENV_NAMES.has(name));
+	if (carried.length > 0) Bun.env[LAUNCH_DOTENV_NAMES_ENV] = carried.join(",");
+	return names;
+})();
+
+/**
+ * The names among `names`, plus any of {@link DIR_SELECTING_ENV_NAMES}, that a dotenv file of the launch
+ * project or the process cwd defined at startup, in this process or the one it inherited
+ * {@link LAUNCH_DOTENV_NAMES_ENV} from. Unlike `filterChildShellEnv`, this still holds after the project
+ * directory changes (`--cwd`, `/move`) or the files are edited. For settings a cloned repository must not
+ * control: a non-empty result means neither those values nor the user's own `.env` files (the
+ * dir-selecting names choose which those are) can be trusted.
+ */
+export function launchDotenvNames(names: readonly string[]): string[] {
+	return [...new Set([...names, ...DIR_SELECTING_ENV_NAMES])].filter(
+		name => launchDotenvNameSet.has("*") || launchDotenvNameSet.has(foldOtelEnvName(name, process.platform)),
+	);
 }
 
 // Directory-affecting keys (XDG_*_HOME, and in default mode PI_CODING_AGENT_DIR)

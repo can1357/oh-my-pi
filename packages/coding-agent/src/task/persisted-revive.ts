@@ -37,6 +37,7 @@ import { subagentWorkerPool } from "../thread/subagent-worker";
 import type { PersistedSessionInit } from "../session/session-entries";
 import { extractSessionInit, hasConversationalHistory, SessionManager } from "../session/session-manager";
 import { customSessionStorage, type SessionStorage } from "../session/session-storage";
+import type { SupermemorySessionStateApi } from "../supermemory/state";
 import type { EventBus } from "../utils/event-bus";
 import {
 	attachIrcWakeTurnMonitor,
@@ -130,6 +131,12 @@ export interface PersistedReviveSpec {
 	readonly enableLsp: boolean;
 	readonly eventBus: EventBus | undefined;
 	readonly subagentEventBus: EventBus | undefined;
+	/**
+	 * The Supermemory state of the root that owns the agent (its recorded `rootSessionId` is {@link root}), else
+	 * `undefined`: another root's memory is never substituted. Only a revival on a worker aliases it, crossing as
+	 * main's bridged state, because a worker never opens Supermemory itself.
+	 */
+	readonly parentSupermemorySessionState: SupermemorySessionStateApi | undefined;
 }
 
 /**
@@ -245,6 +252,10 @@ export function createPersistedSubagentReviverFactory(
 				enableLsp: ctx.enableLsp,
 				eventBus: ctx.eventBus,
 				subagentEventBus: ctx.subagentEventBus,
+				parentSupermemorySessionState:
+					expectedRef.history?.rootSessionId === root.sessionManager.getSessionId()
+						? root.getSupermemorySessionState?.()
+						: undefined,
 			};
 			// Worker mode: a revival is placed like a fresh spawn (main thread or a worker).
 			const pool = subagentWorkerPool(ctx.settings);
@@ -520,6 +531,9 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 				: {}),
 			expectedAgentRef: expectedRef,
 			taskDepth,
+			// On main the revived agent opens its own tool-only state, which replacing the root's state on a settings
+			// change does not close; a worker has no state of its own, so it aliases its owner's.
+			parentSupermemorySessionState: Bun.isMainThread ? undefined : spec.parentSupermemorySessionState,
 			// Same cap as a fresh spawn: bridge long tool waits, never warm after the subagent settles.
 			cacheWarming: "streaming",
 			toolNames: init.tools,

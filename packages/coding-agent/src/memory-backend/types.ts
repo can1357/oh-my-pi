@@ -11,10 +11,11 @@ import type { ModelRegistry } from "../config/model-registry";
 import type { Settings } from "../config/settings";
 import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { MnemopiSessionStateApi } from "../mnemopi/state";
+import type { SupermemoryForkedRecall, SupermemorySessionStateApi } from "../supermemory/state";
 import type { AgentSession } from "../session/agent-session";
 import type { SessionManager } from "../session/session-manager";
 
-export type MemoryBackendId = "off" | "local" | "hindsight" | "mnemopi" | "sharpshooter";
+export type MemoryBackendId = "off" | "local" | "hindsight" | "mnemopi" | "sharpshooter" | "supermemory";
 
 export interface MemoryBackendStatus {
 	backend: MemoryBackendId;
@@ -91,6 +92,9 @@ export interface MemoryBackendStartOptions {
 	taskDepth: number;
 	parentHindsightSessionState?: HindsightSessionStateApi;
 	parentMnemopiSessionState?: MnemopiSessionStateApi;
+	parentSupermemorySessionState?: SupermemorySessionStateApi;
+	/** A top-level fork's (`/tan`) copy of its parent's delivered Supermemory recall. */
+	forkedSupermemoryRecall?: SupermemoryForkedRecall;
 }
 
 /** A successful recall, including an empty result, staged until user-turn delivery. */
@@ -127,6 +131,7 @@ export interface MemoryBackend {
 	 * differ for a subagent reads it here, not from its own session state.
 	 * `sessionManager` is passed by the first rebuild, which runs before `session` exists, so a
 	 * backend that records per-session state can resume it from the session file.
+	 * `hasParentSupermemoryState` marks a subagent started with a parent Supermemory state to alias.
 	 */
 	buildDeveloperInstructions(
 		agentDir: string,
@@ -135,6 +140,7 @@ export interface MemoryBackend {
 		session?: AgentSession,
 		taskDepth?: number,
 		sessionManager?: SessionManager,
+		hasParentSupermemoryState?: boolean,
 	): Promise<string | undefined>;
 
 	/** Wipe all persisted state for this backend (slash `/memory clear`). */

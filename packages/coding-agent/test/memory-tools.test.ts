@@ -294,6 +294,44 @@ describe("memory tool factories", () => {
 	});
 });
 
+describe("Supermemory tools", () => {
+	const SUPERMEMORY_ENV = ["SUPERMEMORY_API_KEY", "SUPERMEMORY_BASE_URL", "SUPERMEMORY_NAMESPACE"] as const;
+	const savedSupermemoryEnv = new Map(SUPERMEMORY_ENV.map(name => [name, Bun.env[name]]));
+	const supermemorySession = () => makeSession(Settings.isolated({ "memory.backend": "supermemory" }));
+	beforeEach(() => {
+		Bun.env.SUPERMEMORY_API_KEY = "sm-synthetic-key";
+		Bun.env.SUPERMEMORY_BASE_URL = "http://127.0.0.1:1";
+		delete Bun.env.SUPERMEMORY_NAMESPACE;
+	});
+	afterEach(() => {
+		for (const [name, value] of savedSupermemoryEnv) {
+			if (value === undefined) delete Bun.env[name];
+			else Bun.env[name] = value;
+		}
+	});
+
+	it("factories offer recall/retain/memory_edit but never reflect, and only once configured", () => {
+		const configured = supermemorySession();
+		expect(MemoryRetainTool.createIf(configured)).toBeInstanceOf(MemoryRetainTool);
+		expect(MemoryRecallTool.createIf(configured)).toBeInstanceOf(MemoryRecallTool);
+		expect(MemoryEditTool.createIf(configured)).toBeInstanceOf(MemoryEditTool);
+		expect(MemoryReflectTool.createIf(configured)).toBeNull();
+
+		Bun.env.SUPERMEMORY_BASE_URL = "http://sm.test";
+		expect(MemoryRecallTool.createIf(supermemorySession())).toBeNull();
+		expect(MemoryEditTool.createIf(supermemorySession())).toBeNull();
+	});
+
+	it("retain rejects a global item instead of queueing it in the project namespace", async () => {
+		const enqueueRetain = vi.fn(async () => {});
+		const session = Object.assign(supermemorySession(), { getSupermemorySessionState: () => ({ enqueueRetain }) });
+		await expect(
+			retain(session as never, [{ content: "project fact" }, { content: "cross-project fact", scope: "global" }]),
+		).rejects.toThrow("Global memory scope is not available with the supermemory memory backend.");
+		expect(enqueueRetain).not.toHaveBeenCalled();
+	});
+});
+
 describe("Hindsight memory tools", () => {
 	it("persists a multi-item call to the outbox without the API, then flushes it as one retainBatch", async () => {
 		const { spy } = spyRetainBatch();
@@ -1196,4 +1234,26 @@ describe("Mnemopi recall, reflect, and edit", () => {
 			expect(textOf(missing)).toContain("not found");
 		},
 	);
+
+	it("memory_edit rejects id-less forget, invalidate and update before touching the banks", async () => {
+		const edit = vi.spyOn(registerMnemopiState(), "editScopedMemory");
+		const tool = MemoryEditTool.createIf(mnemopiSession())!;
+		for (const op of ["forget", "invalidate", "update"] as const) {
+			await expect(tool.execute("call", { op, content: "x" })).rejects.toThrow(`memory_edit ${op} requires id.`);
+		}
+		expect(edit).not.toHaveBeenCalled();
+	});
+
+	it("memory_edit rejects preview_forget, naming recall then forget by id, and changes nothing", async () => {
+		const state = registerMnemopiState();
+		const session = mnemopiSession();
+		await retain(session, [{ content: "old build server runs on port 9000" }]);
+
+		await expect(
+			MemoryEditTool.createIf(session)!.execute("call", { op: "preview_forget", query: "old build server" }),
+		).rejects.toThrow("preview_forget is only available with Supermemory. Use `recall` to find the memories");
+		expect((await state.recallResultsScoped("build server")).map(memory => memory.content)).toContain(
+			"old build server runs on port 9000",
+		);
+	});
 });

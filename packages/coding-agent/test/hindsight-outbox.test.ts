@@ -440,6 +440,28 @@ describe("Hindsight retain outbox", () => {
 		await owner;
 	});
 
+	it("re-drains a mid-flush event published alongside a retried copy of it", async () => {
+		const host = fixture();
+		await host.retain("before-flush", "written before the snapshot");
+
+		const stall = Promise.withResolvers<void>();
+		const requested = Promise.withResolvers<void>();
+		gate = stall.promise;
+		onRequest = () => requested.resolve();
+		const owner = host.state.flushRetainQueue();
+		await requested.promise;
+		// A retried tool call overlaps the original: one publishes the event, the other finds it and adds nothing.
+		await Promise.all([host.retain("mid-flush", "written mid-flush"), host.retain("mid-flush", "written mid-flush")]);
+		stall.resolve();
+		onRequest = undefined;
+		gate = undefined;
+
+		// The owner's re-drain delivers it; nothing waits on disk for the debounce timer.
+		await owner;
+		expect(accepted.map(item => item.content)).toEqual(["written before the snapshot", "written mid-flush"]);
+		expect(await events()).toEqual([]);
+	});
+
 	it("does not re-drain right after a failed drain, for the owner or a waiter", async () => {
 		const host = fixture();
 		await host.retain("before-flush", "written before the snapshot");
