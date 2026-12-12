@@ -137,7 +137,20 @@ function readLaunchEnv(): ReadonlyMap<string, string> | undefined {
 		const value = Bun.env[key];
 		if (value !== undefined) values.set(key, value);
 	}
+	// This copy is read after the CLI bootstrap's `setProfile`: undo its writes, so it holds the exec
+	// environment, as procfs does.
+	for (const [key, { before, after }] of getBootstrapEnvWrites()) {
+		if (values.get(key) !== after) continue;
+		if (before === undefined) values.delete(key);
+		else values.set(key, before);
+	}
 	return values;
+}
+
+/** The value `key` held before the CLI bootstrap's `setProfile` replaced it with `value` (which may be a deletion); otherwise `value`. */
+function beforeBootstrap(key: string, value: string | undefined): string | undefined {
+	const write = getBootstrapEnvWrites().get(key);
+	return write && write.after === value ? write.before : value;
 }
 
 const launchEnvValues = readLaunchEnv();
@@ -391,9 +404,10 @@ export function withOmpOtelEnv<T>(fn: () => T): T {
 const DIR_SELECTING_ENV_NAMES = ["PI_CODING_AGENT_DIR", "PI_CONFIG_DIR", "PI_PROFILE", "OMP_PROFILE"] as const;
 
 // The values that selected the agent and config dirs above (so `agentEnv` and `piEnv`): the merge below can
-// add more (a profile named in the user's own agent `.env`), which relocated nothing.
+// add more (a profile named in the user's own agent `.env`), which relocated nothing. Taken as they reached
+// the CLI bootstrap: one its `setProfile` replaced or deleted was still offered, by the launcher or a project.
 const dirSelectingEnv = DIR_SELECTING_ENV_NAMES.flatMap(name => {
-	const value = Bun.env[name];
+	const value = beforeBootstrap(name, Bun.env[name]);
 	return value === undefined ? [] : [[name, value] as const];
 });
 
@@ -424,18 +438,11 @@ const launchDotenvNameSet: ReadonlySet<string> = (() => {
 	// the mode from `BUN_ENV` as well as `NODE_ENV`). Without one, the filter decides by value, which
 	// `${VAR}` expansion against a later-merged `.env` or a mode file it does not read can defeat: every
 	// name the files define is refused, at the cost of a shell export the project's files also name.
+	// Values are judged as they reached the CLI bootstrap (see {@link beforeBootstrap}): its own `setProfile`
+	// writes relay the launcher's `--profile` or environment, or a project value, never a new source.
 	const dotenvSourced = (dir: string): ((key: string, value?: string) => boolean) => {
-		if (launchEnvValues) {
-			// The CLI bootstrap's `setProfile` wrote some names before this snapshot was read (procfs predates
-			// it, `--no-env-file`'s copy does not): judge both sides by the value the bootstrap replaced, so its
-			// own writes count as the launcher's while a project value it relayed or overwrote still does not.
-			const writes = getBootstrapEnvWrites();
-			const relayed = (key: string, value: string | undefined) => {
-				const write = writes.get(key);
-				return write && write.after === value ? write.before : value;
-			};
-			return (key, value = Bun.env[key]) => relayed(key, launchEnvValues.get(key)) !== relayed(key, value);
-		}
+		if (launchEnvValues)
+			return (key, value = beforeBootstrap(key, Bun.env[key])) => launchEnvValues.get(key) !== value;
 		const named = new Set<string>();
 		// The files Bun's autoload and OMP's merge can read: `.env`, `.env.local` and each mode's pair
 		// (a `.env.example` documenting names is not loaded, so its names stay usable).
@@ -444,7 +451,8 @@ const launchDotenvNameSet: ReadonlySet<string> = (() => {
 		for (const mode of modes) if (mode) files.push(`.env.${mode}`, `.env.${mode}.local`);
 		for (const file of files) for (const key in parseEnvFile(path.join(dir, file))) named.add(foldEnvName(key));
 		const filtered = filterChildShellEnvInternal(Bun.env, dir);
-		return (key, value = Bun.env[key]) => named.has(foldEnvName(key)) || filtered[key] !== value;
+		return (key, value = beforeBootstrap(key, Bun.env[key])) =>
+			named.has(foldEnvName(key)) || beforeBootstrap(key, filtered[key]) !== value;
 	};
 	const launch = launchDirs.map(dir => ({ dir, plantedIn: dotenvSourced(dir) }));
 	// A dir-selecting value a project file supplied chose the agent and config dirs, and so their `.env`

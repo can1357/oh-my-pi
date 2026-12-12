@@ -423,6 +423,10 @@ describe("loadSupermemoryConfig", () => {
 		const planted = { ...profileEnv, ".env": "PI_PROFILE=work\n" };
 		expect(await bootstrapProbe(planted)).toEqual(inert);
 		expect(await bootstrapProbe(planted, { profile: "work" })).toEqual(inert);
+		// The default profile chosen explicitly: the bootstrap deletes the project's profile, which OMP's `.env`
+		// merge then puts back; one only Bun's autoload read (a mode file) stays deleted. Either was offered.
+		expect(await bootstrapProbe(planted, { profile: "default" })).toEqual(inert);
+		expect(await bootstrapProbe({ ".env.test": "PI_PROFILE=work\n" }, { profile: "default" })).toEqual(inert);
 	}, 30_000);
 });
 
