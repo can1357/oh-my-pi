@@ -3,12 +3,13 @@ import type { ReactNode } from "react";
 import type { Tone } from "../parts";
 import { Badge, InvalidArg, Kv, KvGrid, Output, PathText, ResultText, Row } from "../parts";
 import type { ToolRenderer, ToolRenderProps } from "../types";
-import { detailsRecord, normalizeWs, num, resultTextOf, str, truncate } from "../util";
+import { detailsRecord, normalizeWs, num, resultTextOf, shortenEmbeddedPaths, str, truncate } from "../util";
 
 /** `file:line:col [severity] message` — the diagnostics line format the tool emits. */
 const DIAG_RE = /^(.*):(\d+):(\d+)\s+\[(\w+)\]\s*(.*)$/;
 /** Bare `file:line:col` location line (references, definitions, implementations). */
 const LOC_RE = /^(.+):(\d+):(\d+)$/;
+const DIAGNOSTIC_STATUS = /diagnostics incomplete|no diagnostics report yet|still indexing|unverified|servers failed/i;
 /** Actions whose result text is a list of locations. */
 const LOCATION_ACTIONS: Record<string, true> = {
 	definition: true,
@@ -74,8 +75,12 @@ function DiagnosticRows({ text, rows }: { text: string; rows: DiagRow[] }): Reac
 	const errMatch = text.match(/(\d+)\s+error\(s\)/);
 	const warnMatch = text.match(/(\d+)\s+warning\(s\)/);
 	const shown = rows.slice(0, MAX_ROWS);
+	const notes = text.split("\n").filter(line => !DIAG_RE.test(line.trim()) && DIAGNOSTIC_STATUS.test(line));
 	return (
 		<>
+			{notes.length > 0 && (
+				<Output text={shortenEmbeddedPaths(notes.join("\n"))} title="diagnostic status" maxLines={MAX_ROWS} />
+			)}
 			{(errMatch || warnMatch) && (
 				<span className="tv-badges">
 					{errMatch && (
@@ -105,6 +110,13 @@ function DiagnosticRows({ text, rows }: { text: string; rows: DiagRow[] }): Reac
 			</div>
 		</>
 	);
+}
+
+/** Diagnostics text without a parsed finding: clean, failed or unverified servers, whose reasons may embed paths. */
+function DiagnosticText({ result }: Pick<ToolRenderProps, "result">): ReactNode {
+	const text = resultTextOf(result).trim();
+	if (!text) return null;
+	return <Output text={shortenEmbeddedPaths(text)} error={result?.isError === true} maxLines={12} />;
 }
 
 function LocationRows({ text, rows }: { text: string; rows: LocRow[] }): ReactNode {
@@ -202,6 +214,8 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 				<DiagnosticRows text={text} rows={diags} />
 			) : locs.length > 0 ? (
 				<LocationRows text={text} rows={locs} />
+			) : action === "diagnostics" ? (
+				<DiagnosticText result={result} />
 			) : (
 				<ResultText result={result} maxLines={12} />
 			)}

@@ -8,11 +8,13 @@
  * (retry)` then a per-action body.
  */
 import type { TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire";
+import { shortenEmbeddedPaths } from "../../utils/render-utils";
 import type { ToolHead, ToolPresenter, ToolView } from "./contract";
 import { resultText } from "./default";
 import { registerToolPresenter } from "./registry";
 import { fileHref } from "./file-common";
 import { countText, FileRow, inlineErrorView } from "./search-common";
+import { cleanText } from "./agent-common";
 
 /** The args lsp shows; models may send `null` for an unused optional arg. */
 export interface LspArgs {
@@ -41,6 +43,8 @@ export type LspTerm = {
 	/** Plain head facts (counts). */
 	readonly facts?: readonly string[];
 	readonly diagnostics?: readonly LspDiagnostic[];
+	/** Non-diagnostic answer lines, including incomplete-server reasons. */
+	readonly diagnosticNotes?: readonly string[];
 	/** Listed locations (references, definitions). */
 	readonly locations?: readonly LspLocationFile[];
 	/** Hover markdown. */
@@ -116,6 +120,7 @@ const DIAGNOSTICS_PREVIEW = 8;
 const TEXT_PREVIEW = 4;
 
 const DIAGNOSTIC = /^(.+?:\d+:\d+)\s+\[(\w+)\]\s+(.*)$/;
+const DIAGNOSTIC_STATUS = /diagnostics incomplete|no diagnostics report yet|still indexing|unverified|servers failed/i;
 const LOCATIONS = /^Found (\d+) (definition|type definition|implementation|reference)\(s\):$/;
 const NONE_FOUND = /^No .* found\.?$/;
 
@@ -197,7 +202,14 @@ export const lspPresenter: ToolPresenter<LspArgs> = {
 				term: lspTerm(args, { result: true, error: message }),
 			});
 		}
-		const lines = text.split("\n");
+		// Both the native body and terminal facts use these display-only status lines.
+		const lines = text
+			.split("\n")
+			.map(line =>
+				!DIAGNOSTIC.test(line.trim()) && DIAGNOSTIC_STATUS.test(line)
+					? shortenEmbeddedPaths(cleanText(line))
+					: line,
+			);
 		const diagnostics: LspDiagnostic[] = [];
 		for (const line of lines) {
 			const match = DIAGNOSTIC.exec(line.trim());
@@ -209,6 +221,7 @@ export const lspPresenter: ToolPresenter<LspArgs> = {
 				});
 		}
 		if (diagnostics.length > 0) {
+			const diagnosticNotes = lines.filter(line => !DIAGNOSTIC.test(line.trim()) && DIAGNOSTIC_STATUS.test(line));
 			const counts: Record<string, number> = {};
 			for (const diagnostic of diagnostics) counts[diagnostic.severity] = (counts[diagnostic.severity] ?? 0) + 1;
 			const tone: TspTone | undefined = counts.error ? "error" : counts.warning ? "warning" : undefined;
@@ -218,17 +231,20 @@ export const lspPresenter: ToolPresenter<LspArgs> = {
 				head: lspHead(args, [countSpans(counts)]),
 				...(tone ? { tone } : {}),
 				preview: { lines: DIAGNOSTICS_PREVIEW },
-				body: diagnostics.map((diagnostic, i) => {
-					const icon = SEVERITY_ICON[diagnostic.severity] ?? SEVERITY_ICON.info!;
-					return (
-						<row key={`d${i}`} role="omp.tool.diagnostic">
-							<icon name={icon.name} tone={icon.tone} aria={diagnostic.severity} />
-							<text spans={[{ s: "mono muted", t: diagnostic.location }]} wrap="none" />
-							<text spans={[{ t: diagnostic.message }]} wrap="word" grow={1} />
-						</row>
-					);
-				}),
-				term: lspTerm(args, { result: true, facts, diagnostics }),
+				body: [
+					...diagnosticNotes.map((note, i) => <text key={`note${i}`} spans={[{ t: note }]} wrap="word" />),
+					...diagnostics.map((diagnostic, i) => {
+						const icon = SEVERITY_ICON[diagnostic.severity] ?? SEVERITY_ICON.info!;
+						return (
+							<row key={`d${i}`} role="omp.tool.diagnostic">
+								<icon name={icon.name} tone={icon.tone} aria={diagnostic.severity} />
+								<text spans={[{ s: "mono muted", t: diagnostic.location }]} wrap="none" />
+								<text spans={[{ t: diagnostic.message }]} wrap="word" grow={1} />
+							</row>
+						);
+					}),
+				],
+				term: lspTerm(args, { result: true, facts, diagnostics, diagnosticNotes }),
 			};
 		}
 		const locations = LOCATIONS.exec(lines[0]?.trim() ?? "");
@@ -256,7 +272,7 @@ export const lspPresenter: ToolPresenter<LspArgs> = {
 		return {
 			head: lspHead(args, callMeta(args)),
 			preview: { lines: TEXT_PREVIEW },
-			body: text ? <ansi text={text} /> : undefined,
+			body: text ? <ansi text={lines.join("\n")} /> : undefined,
 			term: lspTerm(args, {
 				result: true,
 				lines: answer,

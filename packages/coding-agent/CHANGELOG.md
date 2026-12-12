@@ -23,6 +23,15 @@
 - rejected `/fast` and `/ultrafast` commands now fail instead of reporting success to ACP hosts
 - Removed `KEY=value` environment-assignment guessing from pasted secret detection; pasting now flags only known credential patterns, connection-URL passwords, and standalone high-entropy tokens.
 - Tern shows compaction results once, on the token divider. Model switches, speed changes, tool toggles and settings saves no longer repeat what’s on screen. Command output and warnings stay readable in chat.
+- Automatic and explicit Biome diagnostics no longer overlap native scans within one process, and cancellation stops owned native descendants before the next scan ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
+- Biome diagnostics use each target's applicable nested or external project without bypassing operator binary-source restrictions ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
+- Failed, cancelled and unusable diagnostic reports remain visible beside successful findings, including late reports and terminal/native diagnostic cards ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
+- RPC stdin EOF cancels a session's Biome scans without discarding diagnostic outcomes that settle before the session is disposed. An in-flight write keeps its own diagnostic outcome when its session owner is disposed ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
+- Unusable Biome reports retain the CLI's stderr cause instead of reporting only a missing or malformed JSON report ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
+- Writes now report incomplete Biome diagnostics when a project has a Biome configuration but no Biome executable can be found ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
+- Biome diagnostics now discover configurations in a file's directory or any ancestor up to the filesystem root, including for files outside the session's project ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
+- Failures, cancellations and pipeline timeouts from any diagnostic server now remain visible as incomplete, including late reports with no findings ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
+- A successful explicit `lsp` diagnostics call supersedes a file's older late diagnostics; later late diagnostics do not repeat the findings it showed, and still report an error it no longer showed when a write brings it back ([#22572](https://github.com/can1357/oh-my-pi/pull/22572) by [@sjawhar](https://github.com/sjawhar)).
 
 ### Removed
 

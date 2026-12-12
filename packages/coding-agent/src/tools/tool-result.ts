@@ -65,8 +65,8 @@ export class ToolResultBuilder<TDetails extends DetailsWithMeta> {
 		return this;
 	}
 
-	diagnostics(summary: string, messages: string[]): this {
-		this.#meta.diagnostics(summary, messages);
+	diagnostics(summary: string, messages: string[], incomplete = false): this {
+		this.#meta.diagnostics(summary, messages, incomplete);
 		return this;
 	}
 

@@ -7,6 +7,7 @@ import type { ThreadService } from "../services";
 import { agentsThreadService } from "./agents";
 import { asyncJobsThreadService } from "./async-jobs";
 import { authService } from "./auth";
+import { biomeThreadService } from "./biome";
 import { executorThreadService } from "./executor";
 import { identityThreadService } from "./identity";
 import { integrationsThreadService } from "./integrations";
@@ -27,6 +28,7 @@ export const THREAD_SERVICES: readonly ThreadService[] = [
 	authService,
 	agentsThreadService,
 	lspThreadService,
+	biomeThreadService,
 	telemetryThreadService,
 	memoryThreadService,
 	integrationsThreadService,

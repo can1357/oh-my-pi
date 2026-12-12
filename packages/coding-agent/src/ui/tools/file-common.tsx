@@ -10,6 +10,8 @@ import type { JSXNode } from "@oh-my-pi/pi-tui";
 import { shortenHome } from "@oh-my-pi/pi-tui/text/sanitize";
 import { parseArchivePathCandidates } from "@oh-my-pi/pi-utils/ar";
 import { tryFileUri } from "../../utils/file-links";
+import { shortenEmbeddedPaths } from "../../utils/render-utils";
+import { hasUnverifiedDiagnostics, type IncompleteDiagnostics } from "../../tools/details/lsp";
 import { cleanText } from "./agent-common";
 
 /** LSP diagnostics a write or edit reports for one file. */
@@ -18,6 +20,8 @@ export interface FileDiagnostics {
 	readonly messages: readonly string[];
 	readonly summary: string;
 	readonly errored: boolean;
+	readonly unreported?: readonly string[];
+	readonly incomplete?: readonly IncompleteDiagnostics[];
 }
 
 /** A parsed `file:line:col [severity] [source] message (code)` diagnostic. */
@@ -156,7 +160,7 @@ export function DiagnosticsSection(props: {
 	readonly withPath?: boolean;
 }): JSXNode {
 	const diagnostics = props.diagnostics;
-	if (!diagnostics || diagnostics.messages.length === 0) return undefined;
+	if (!diagnostics || (diagnostics.messages.length === 0 && !hasUnverifiedDiagnostics(diagnostics))) return undefined;
 	const parsed: ParsedDiagnostic[] = [];
 	const unparsed: string[] = [];
 	for (const message of diagnostics.messages) {
@@ -203,6 +207,9 @@ export function DiagnosticsSection(props: {
 			role="omp.tool.diagnostics"
 			term={{ diagnostics }}
 		>
+			{hasUnverifiedDiagnostics(diagnostics) ? (
+				<text spans={[{ t: shortenEmbeddedPaths(cleanText(diagnostics.summary)), s: "warning" }]} wrap="word" />
+			) : undefined}
 			{shown}
 		</section>
 	);
@@ -214,14 +221,17 @@ export function diagnosticsBadge(
 ): { text: string; tone: TspTone } | undefined {
 	let count = 0;
 	let errored = false;
+	let incomplete = false;
 	for (const file of files) {
 		if (!file) continue;
 		count += file.messages.length;
 		errored ||= file.errored;
+		incomplete ||= hasUnverifiedDiagnostics(file);
 	}
-	if (count === 0) return undefined;
+	if (count === 0 && !incomplete) return undefined;
+	const findings = count === 1 ? "1 diagnostic" : `${count} diagnostics`;
 	return {
-		text: count === 1 ? "1 diagnostic" : `${count} diagnostics`,
+		text: incomplete ? (count > 0 ? `${findings} · incomplete` : "diagnostics incomplete") : findings,
 		tone: errored ? "error" : "warning",
 	};
 }

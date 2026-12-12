@@ -266,8 +266,9 @@ export function formatOutputNotice(meta: OutputMeta | undefined): string {
 
 	const notice = parts.length ? `\n\n[${parts.join(". ")}]` : "";
 	const d = meta.diagnostics;
-	if (!d || d.messages.length === 0) return notice;
-	return `${notice}\n\nLSP Diagnostics (${d.summary}):\n${formatGroupedDiagnosticMessages(d.messages)}`;
+	if (!d) return notice;
+	const messages = d.messages.length > 0 ? `:\n${formatGroupedDiagnosticMessages(d.messages)}` : "";
+	return `${notice}\n\nLSP Diagnostics (${d.summary})${messages}`;
 }
 
 /**

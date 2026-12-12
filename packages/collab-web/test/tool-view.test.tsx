@@ -235,3 +235,74 @@ it("shows checkout notices for both a single edit result and individual files in
 		);
 	}
 });
+
+it("keeps incomplete-server status beside parsed diagnostic findings in shared sessions and exports", () => {
+	const html = render("lsp", {
+		args: { action: "diagnostics", file: "a.ts" },
+		result: result(
+			{},
+			[
+				"1 error(s):",
+				"a.ts:1:1 [error] successful finding",
+				"Warning a.ts: diagnostics incomplete: biome: native scan killed",
+			].join("\n"),
+		),
+	});
+	expect(html).toContain("successful finding");
+	expect(html).toContain("biome: native scan killed");
+});
+
+const MISSING_BIOME = "diagnostics incomplete: biome: Biome executable not found for /home/alice/project: biome";
+const SHORTENED_BIOME = "Biome executable not found for ~/project: biome";
+
+it("shows home directories as ~ in diagnostic status notes beside parsed findings", () => {
+	const html = render("lsp", {
+		args: { action: "diagnostics", file: "a.ts" },
+		result: result(
+			{},
+			["1 error(s):", "a.ts:1:1 [error] successful finding", `Warning a.ts: ${MISSING_BIOME}`].join("\n"),
+		),
+	});
+	expect(html).toContain("successful finding");
+	expect(html).toContain(SHORTENED_BIOME);
+	expect(html).not.toContain("/home/alice");
+});
+
+it.each([
+	{
+		servers: "every server failed",
+		text: `Error a.ts: all language servers failed\nWarning a.ts: ${MISSING_BIOME}`,
+		isError: true,
+	},
+	{
+		servers: "a clean server beside a failed one",
+		text: `no issues from typescript\nWarning a.ts: ${MISSING_BIOME}`,
+		isError: false,
+	},
+])("shows home directories as ~ in LSP diagnostics without findings when $servers", ({ text, isError }) => {
+	const html = render("lsp", {
+		args: { action: "diagnostics", file: "a.ts" },
+		result: { ...result({}, text), isError },
+	});
+	expect(html).toContain(SHORTENED_BIOME);
+	expect(html).not.toContain("/home/alice");
+	expect(html.includes("tv-pre--error")).toBe(isError);
+});
+
+it("shows home directories as ~ in write and edit diagnostic summaries, not in file contents", () => {
+	const diagnostics = { server: "biome", messages: [], summary: MISSING_BIOME, errored: false };
+	const write = render("write", {
+		args: { path: "/repo/a.ts", content: "// copied from /home/alice/project/a.ts" },
+		result: result({ diagnostics }),
+	});
+	expect(write).toContain(SHORTENED_BIOME);
+	expect(write).not.toContain("not found for /home/alice");
+	expect(write).toContain("// copied from /home/alice/project/a.ts");
+	const edit = render("edit", {
+		args: { path: "/repo/a.ts" },
+		result: result({ diff: "-old /home/alice/project/a.ts\n+new /home/alice/project/a.ts", diagnostics }),
+	});
+	expect(edit).toContain(SHORTENED_BIOME);
+	expect(edit).not.toContain("not found for /home/alice");
+	expect(edit).toContain("new /home/alice/project/a.ts");
+});

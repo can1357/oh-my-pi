@@ -6,6 +6,7 @@ import { compactionEntryLabel } from "../../../../coding-agent/src/session/compa
 import type { ActiveTool, ConnectionPhase } from "../../lib/client";
 import { fmtTokens } from "../../lib/format";
 import type { ToolRenderHost } from "../../tool-render";
+import { shortenEmbeddedPaths } from "../../tool-render/util";
 import { Markdown, StreamingMarkdown } from "./Markdown";
 import { ThinkingBlock } from "./ThinkingBlock";
 import { ToolCard } from "./ToolCard";
@@ -90,6 +91,20 @@ function MsgContent({ content }: { content: string | readonly (TextContent | Ima
 			})}
 		</>
 	);
+}
+
+/**
+ * `customType` of late LSP diagnostics (coding-agent's `LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE`, whose module the
+ * browser bundle does not load).
+ */
+const LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE = "lsp-late-diagnostic";
+
+/** Late diagnostics name files and failure reasons by absolute path: show home directories as `~`. */
+function lateDiagnosticsDisplay(
+	content: string | readonly (TextContent | ImageContent)[],
+): string | readonly (TextContent | ImageContent)[] {
+	if (typeof content === "string") return shortenEmbeddedPaths(content);
+	return content.map(block => (block.type === "text" ? { ...block, text: shortenEmbeddedPaths(block.text) } : block));
 }
 
 function AssistantBody({
@@ -228,11 +243,15 @@ const EntryRow = memo(function EntryRow({ entry, results, active, host }: EntryR
 				);
 			}
 			if (!entry.display) return null;
+			const content =
+				entry.customType === LSP_LATE_DIAGNOSTIC_MESSAGE_TYPE
+					? lateDiagnosticsDisplay(entry.content)
+					: entry.content;
 			return (
 				<Row kind="custom" gutter="" title={entry.timestamp}>
 					<div className="tr-custom">
 						<span className="tr-chip">{compaction ?? entry.customType}</span>
-						<MsgContent content={entry.content} />
+						<MsgContent content={content} />
 					</div>
 				</Row>
 			);

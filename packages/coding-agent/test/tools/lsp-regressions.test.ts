@@ -1573,7 +1573,7 @@ describe("lsp regressions", () => {
 		const output = await runLsp({ action: "diagnostics", file: "first.ts;waiting.ts;untouched.ts" });
 
 		expect(output).toContain("Unresolved reference");
-		expect(output).toContain("waiting.ts: no diagnostics report");
+		expect(output).toContain("waiting.ts: diagnostics incomplete: lint:");
 		expect(output).toContain("unverified: untouched.ts");
 	});
 

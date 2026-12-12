@@ -2,7 +2,7 @@
 import type { ReactNode } from "react";
 import { Badge, Badges, CodeBlock, InvalidArg, Note, Output, PathText, ResultText } from "../parts";
 import type { ToolRenderer, ToolRenderProps } from "../types";
-import { detailsRecord, isRecord, languageFromPath, str } from "../util";
+import { detailsRecord, isRecord, languageFromPath, shortenEmbeddedPaths, str } from "../util";
 
 /** Subset of the write tool's `details` payload the web renderer surfaces. */
 interface WriteDiagnostics {
@@ -54,7 +54,7 @@ function Body({ args, result }: ToolRenderProps): ReactNode {
 					diagnostics?.summary && (
 						<Badge tone={diagnostics.errored ? "err" : "warn"}>
 							{diagnostics.server ? `${diagnostics.server}: ` : ""}
-							{diagnostics.summary}
+							{shortenEmbeddedPaths(diagnostics.summary)}
 						</Badge>
 					),
 				]}
