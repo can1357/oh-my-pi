@@ -111,6 +111,7 @@ import {
 	applyWireModelIdTransform,
 	buildResponsesDeltaInput,
 	buildResponsesInput,
+	type BuildResponsesInputOptions,
 	clearOpenAIStrictToolsState,
 	createOpenAIStrictToolsState,
 	disableStrictToolsForScope,
@@ -1894,12 +1895,9 @@ export function buildParams(
 	const declaresVideoRead = kept
 		? kept.tools?.some(tool => tool.type === "video_read")
 		: context.tools?.some(tool => tool.native?.type === "video_read");
-	const inputModel: Model<"openai-responses"> =
-		prefixStore && modelSupportsVideoRead(model) && !declaresVideoRead
-			? { ...model, compat: { ...model.compat, supportsVideoRead: false } }
-			: model;
-	const messages = buildResponsesInput({
-		model: inputModel,
+	const inputModel =
+		prefixStore && modelSupportsVideoRead(model) && !declaresVideoRead ? withoutVideoRead(model) : model;
+	const inputOptions: Omit<BuildResponsesInputOptions<"openai-responses">, "model"> = {
 		context,
 		strictResponsesPairing,
 		supportsImageDetailOriginal: model.compat.supportsImageDetailOriginal,
@@ -1928,7 +1926,10 @@ export function buildParams(
 		repairOrphanOutputs: true,
 		toolNaming,
 		dropEncryptedReasoning,
-	});
+	};
+	const messages = buildResponsesInput({ ...inputOptions, model: inputModel });
+	// The conversation's items, which follow the system prompt's.
+	const conversationItems = messages.length;
 
 	const systemPrompts = keptSystemPrompt?.systemPrompt ?? normalizeSystemPrompts(context.systemPrompt);
 	const appendOnlySystemPrompt: OpenAIResponsesSystemPrompt | undefined =
@@ -2040,6 +2041,20 @@ export function buildParams(
 				}
 			}
 		}
+	}
+	// A request declares `video_read` only in its top-level tools. When its final ones lack it while its input needs it
+	// (`extraBody` tools replace the built ones, or a forced tool its host cannot name narrows them), its conversation
+	// is built again as for a model without `video_read`, so its videos go as their previews. Such a request keeps no
+	// prefix, or starts one without `video_read`, whose later requests send previews too. This runs before the kept
+	// effort updates go into the input.
+	if (
+		prefixStore &&
+		videoItems &&
+		!finalToolsDeclareVideoRead(params.tools, options?.extraBody, keepsPrefix ? kept : undefined)
+	) {
+		addedFunctionTools.length = 0;
+		messages.length -= conversationItems;
+		for (const item of buildResponsesInput({ ...inputOptions, model: withoutVideoRead(model) })) messages.push(item);
 	}
 	if (toolNaming && (context.tools || kept || addedFunctionTools.length > 0)) {
 		// Built from what was declared, so returned calls map back to their tool
@@ -2320,6 +2335,26 @@ function carriesToolCredentials(tools: unknown): boolean {
 		Array.isArray(tools) &&
 		tools.some(tool => isRecord(tool) && tool.type === "mcp" && (tool.authorization != null || tool.headers != null))
 	);
+}
+
+/** `model` as a model without `video_read`: a video goes as its contact-sheet preview. */
+function withoutVideoRead(model: Model<"openai-responses">): Model<"openai-responses"> {
+	return { ...model, compat: { ...model.compat, supportsVideoRead: false } };
+}
+
+/**
+ * Whether a request's final top-level tools declare `video_read`: the tools of the prefix it keeps, which go over
+ * the rest, else the `extraBody` tools `applyOpenAIExtraBody` puts over the built ones, else the built ones.
+ */
+function finalToolsDeclareVideoRead(
+	built: OpenAIResponsesSamplingParams["tools"],
+	extraBody: Record<string, unknown> | undefined,
+	kept: OpenAIResponsesPrefix | undefined,
+): boolean {
+	let tools: unknown = built;
+	if (kept) tools = kept.tools;
+	else if (extraBody && Object.hasOwn(extraBody, "tools")) tools = extraBody.tools;
+	return Array.isArray(tools) && tools.some(tool => isRecord(tool) && tool.type === "video_read");
 }
 
 /**
