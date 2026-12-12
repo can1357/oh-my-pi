@@ -16,13 +16,16 @@ import {
 	streamOpenAIResponses,
 } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import type {
+	AssistantMessage,
 	Context,
 	DeveloperMessage,
 	FetchImpl,
 	Model,
 	ProviderSessionState,
 	Tool,
+	ToolResultMessage,
 	UserMessage,
+	VideoReferenceContent,
 } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type {
@@ -150,21 +153,50 @@ const VIDEO_READ: Tool = {
 	native: { type: "video_read", execution: "client" },
 };
 
-/** A user turn with an attached video and its 1x1 contact-sheet preview. */
-function videoUser(text: string, timestamp: number): UserMessage {
+/** An attached video with its 1x1 contact-sheet preview. */
+function videoBlock(videoId: string): VideoReferenceContent {
 	const preview = {
 		type: "image",
 		data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+M8AAAMBAQDJ/pLvAAAAAElFTkSuQmCC",
 		mimeType: "image/png",
 	} as const;
-	const video = {
-		type: "video",
-		videoId: "vid_1",
-		sourcePath: "/tmp/clip.mp4",
-		mimeType: "video/mp4",
-		preview,
-	} as const;
-	return { role: "user", content: [{ type: "text", text }, video], timestamp };
+	return { type: "video", videoId, sourcePath: "/tmp/clip.mp4", mimeType: "video/mp4", preview };
+}
+
+/** A user turn with an attached video. */
+function videoUser(text: string, timestamp: number): UserMessage {
+	return { role: "user", content: [{ type: "text", text }, videoBlock("vid_1")], timestamp };
+}
+
+/** A tool batch of `model`: a call to `lookup`, and its result, which carries a video. */
+function videoToolBatch(model: Model<"openai-responses">, call: number, timestamp: number) {
+	const id = `call_${call}|fc_${call}`;
+	const turn: AssistantMessage = {
+		role: "assistant",
+		content: [{ type: "toolCall", id, name: "lookup", arguments: { tag: "CLIP", aliases: [] } }],
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "toolUse",
+		timestamp,
+	};
+	const result: ToolResultMessage = {
+		role: "toolResult",
+		toolCallId: id,
+		toolName: "lookup",
+		content: [{ type: "text", text: "The record's clip." }, videoBlock(`vid_${call + 1}`)],
+		isError: false,
+		timestamp: timestamp + 1,
+	};
+	return [turn, result];
 }
 
 /** GPT-6.3 Astra at `baseUrl`: it binds its prompt prefix and reads attached videos with `video_read`. */
@@ -845,5 +877,57 @@ for (const baseUrl of [OPENAI, GATEWAY]) {
 			expect(JSON.stringify(sent[2]?.input), "the forced request's preview").toContain('"input_image"');
 			expectAppendedInput(sent[1], sent[3]);
 		});
+
+		test("extra-body MCP credentials after kept video references send a video as its preview", async () => {
+			const { sent, run } = harness(astraModel(baseUrl), undefined, [tool(false), VIDEO_READ]);
+			const credentialed = { ...MCP_SERVER, authorization: "Bearer mcp-token" };
+			const firstUser = user(FIRST, 1);
+			const clip = videoUser("Check the attached clip.", 3);
+			const nextUser = user(NEXT, 5);
+			const first = await run([firstUser]);
+			const second = await run([firstUser, first, clip]);
+			const third = await run([firstUser, first, clip, second, nextUser], { extraBody: { tools: [credentialed] } });
+			await run([firstUser, first, clip, second, nextUser, third, user("Fourth turn", 7)]);
+			expect(JSON.stringify(sent[1]?.input), "the kept video reference").toContain("input_video_reference");
+			expect(sent[2]?.tools, "the credentialed request's tools").toEqual([credentialed]);
+			expectDeclaredVideoReferences(sent);
+			expect(JSON.stringify(sent[2]?.input), "the credentialed request's preview").toContain('"input_image"');
+			expectAppendedInput(sent[1], sent[3]);
+		});
+
+		// The kept effort updates sit at places counted in the items the kept requests send, where each tool batch that
+		// carries a video adds a user message after its outputs. A request rebuilt for its previews keeps no prefix: it
+		// puts in none of them and sends its own effort.
+		for (const kind of ["a forced tool the host cannot name", "extra-body MCP credentials"] as const) {
+			test(`a request with ${kind} rebuilt for its video previews puts in no kept effort update`, async () => {
+				const credentials = kind === "extra-body MCP credentials";
+				const model = astraModel(baseUrl, credentials);
+				const { sent, run } = harness(model, undefined, [tool(false), INSPECT, VIDEO_READ]);
+				const exceptional: AppendOnlyOptions = credentials
+					? { extraBody: { tools: [{ ...MCP_SERVER, authorization: "Bearer mcp-token" }] } }
+					: { toolChoice: { type: "tool", name: INSPECT.name } };
+				const firstUser = user(FIRST, 1);
+				const first = await run([firstUser]);
+				const reads = [
+					firstUser,
+					first,
+					user("Read both clips.", 2),
+					...videoToolBatch(model, 1, 3),
+					...videoToolBatch(model, 2, 5),
+				];
+				const second = await run(reads);
+				const changed = [...reads, second, user(NEXT, 7)];
+				const third = await run(changed, { reasoning: "low" });
+				await run([...changed, third, user("Fourth turn", 9)], { ...exceptional, reasoning: "low" });
+				expect(JSON.stringify(sent[1]?.input), "the kept video references").toContain("input_video_reference");
+				expect(effortUpdates(sent[2]), "the effort change's update").toEqual([
+					{ type: "configuration_update", reasoning: { effort: "low" } },
+				]);
+				expectDeclaredVideoReferences(sent);
+				expect(effortUpdates(sent[3]), "the rebuilt request's effort updates").toEqual([]);
+				expect(sent[3]?.reasoning, "the rebuilt request's effort").toMatchObject({ effort: "low" });
+				expect(JSON.stringify(sent[3]?.input), "the rebuilt request's previews").toContain('"input_image"');
+			});
+		}
 	});
 }
