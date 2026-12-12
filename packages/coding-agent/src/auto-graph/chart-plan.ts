@@ -503,6 +503,42 @@ const SEQUENCE_LABEL =
 
 const MONTH = /^(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b/i;
 
+/** Headers naming a period: a year (`2024`, `FY2024`, `FY24`) or a half (`H1`, `H2 2025`). */
+const PERIOD_HEADER = /^(?:(?:fy\s?)?(?:19|20)\d\d|fy\s?\d\d|h[12])\b/i;
+
+/** Whether `header` names an ordered step (a date, month, year, half, quarter or run): columns of them are an axis. */
+function stepHeader(header: string): boolean {
+	return (
+		parseCell(header).kind === "date" ||
+		MONTH.test(header) ||
+		SEQUENCE_LABEL.test(header) ||
+		PERIOD_HEADER.test(header)
+	);
+}
+
+/**
+ * The measures when they are {@link MIN_LINE_ROWS} or more step columns ({@link stepHeader}) of one quantity,
+ * totals and averages left out (`Q1 | Q2 | Q3 | Q4 | Total`), whose `rows` share one scale (typical sizes within
+ * {@link QUANTITY_SPREAD}× of each other: `Revenue 120` beside `Customers 4500` are metrics of their own);
+ * undefined otherwise.
+ */
+function stepRun(measures: readonly TableColumn[], rows: readonly number[]): TableColumn[] | undefined {
+	const steps = measures.filter(column => !AGGREGATE.test(column.header));
+	const first = steps[0];
+	if (!first || steps.length < MIN_LINE_ROWS) return undefined;
+	const run = steps.every(
+		column => stepHeader(column.header) && !column.mixed && column.dim === first.dim && column.unit === first.unit,
+	);
+	if (!run) return undefined;
+	const grid = steps.map(column =>
+		rows.map(row => {
+			const cell = column.cells[row];
+			return isNumber(cell) && cell.value > 0 ? cell.value : Number.NaN;
+		}),
+	);
+	return pairSpread(grid) < QUANTITY_SPREAD ? steps : undefined;
+}
+
 /** Distinct series colors (`c1`…`c6`): the most segments a stacked bar tells apart. */
 const SERIES_COLORS = 6;
 
@@ -1039,6 +1075,11 @@ function guessShape(table: TableAnalysis): ChartPlan | undefined {
 		if (before && after) return plan("paired", [before, after]);
 	}
 	if (rows.length === 2 && measures.length === 1) return undefined;
+	// Ordered steps across the columns (`Q1 | Q2 | Q3 | Q4`, `Jan | Feb | …`, `2023 | 2024 | …`) of one quantity
+	// beside a few named rows that are not an axis themselves: each row is a line through them in a color of its
+	// own, where a heatmap's one hue or bars grouped by step hid each row's trend.
+	const steps = label && !order && rows.length >= 2 && rows.length <= MAX_LINES ? stepRun(measures, rows) : undefined;
+	if (steps) return plan("line", steps, true);
 	if (order === "temporal" && calendarRows(rows, label, measures)) return plan("calendar", measures);
 	if (order && rows.length >= MIN_LINE_ROWS) {
 		const lead = measures[0]!.dim;
@@ -1760,11 +1801,9 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 	const longEnough = table.rows.length >= MIN_LINE_ROWS;
 	if (plan.kind === "line" && !plan.transpose && !(ordered && longEnough)) {
 		if (ordered) return undefined;
-		const across = plan.series.every(index => {
-			const header = table.columns[index]?.header ?? "";
-			return parseCell(header).kind === "date" || MONTH.test(header) || SEQUENCE_LABEL.test(header);
-		});
-		return buildChart(table, across ? { ...plan, kind: "multiples", transpose: true } : { ...plan, kind: "grouped" });
+		// Rows across ordered step columns are lines through them (panels of their own where units differ).
+		const across = plan.series.every(index => stepHeader(table.columns[index]?.header ?? ""));
+		return buildChart(table, across ? { ...plan, transpose: true } : { ...plan, kind: "grouped" });
 	}
 	// A few named alternatives still show a tradeoff; an unnamed cloud needs enough points to show a pattern.
 	const minScatter = label?.role === "label" ? MIN_TRADEOFF_ROWS : MIN_SCATTER_ROWS;
@@ -1939,7 +1978,18 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 	const intervals = plan.transpose ? undefined : foldEstimate(series);
 	const lead = intervals?.series[0];
 	let estimate: ChartSeries | undefined;
-	let kind = plan.transpose && plan.kind !== "stat" ? "multiples" : fitKind(plan.kind, series, x !== undefined);
+	// A transposed table's rows are panels of their own, except rows of one scale running through ordered steps:
+	// lines on a shared axis.
+	const oneScale =
+		plan.transpose &&
+		plan.kind === "line" &&
+		pairSpread(
+			categories.map((_, at) =>
+				series.map(entry => ((entry.points[at]?.value ?? 0) > 0 ? entry.points[at]!.value : Number.NaN)),
+			),
+		) < QUANTITY_SPREAD;
+	let kind =
+		plan.transpose && plan.kind !== "stat" && !oneScale ? "multiples" : fitKind(plan.kind, series, x !== undefined);
 	// Values mostly written `a–b` draw as intervals whatever bars, dumbbell or dots were asked for; panels
 	// of several quantities stay panels unless a range chart was asked for.
 	if (

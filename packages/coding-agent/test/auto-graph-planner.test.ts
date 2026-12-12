@@ -42,6 +42,47 @@ describe("local guess", () => {
 		expect(planChart(commits)).toBeUndefined();
 	});
 
+	it("draws rows across period columns as one line each, not a one-hue heatmap", () => {
+		const quarters = analyzeTable(
+			["Product", "Q1 2026", "Q2 2026", "Q3 2026", "Q4 2026"],
+			[
+				["Widgets", "12.4", "14.1", "13.2", "16.8"],
+				["Gadgets", "8.7", "9.3", "11.6", "10.2"],
+				["Gizmos", "4.2", "5.9", "7.8", "9.1"],
+			],
+		);
+		const spec = buildChart(quarters, planChart(quarters)!)!;
+		expect(spec.kind).toBe("line");
+		expect(spec.series.map(entry => entry.name)).toEqual(["Widgets", "Gadgets", "Gizmos"]);
+		expect(spec.categories).toEqual(["Q1 2026", "Q2 2026", "Q3 2026", "Q4 2026"]);
+	});
+
+	it("keeps rows that are themselves an ordered axis as its x, whatever the columns name", () => {
+		const workers = analyzeTable(
+			["Workers", "Run 1", "Run 2", "Run 3", "Run 4"],
+			[
+				["1", "100", "104", "98", "101"],
+				["2", "190", "185", "196", "188"],
+				["4", "350", "362", "341", "355"],
+				["8", "610", "598", "640", "622"],
+			],
+		);
+		expect(planChart(workers)?.transpose).toBe(false);
+	});
+
+	it("does not overlay rows of unlike sizes across period columns on one axis", () => {
+		const kpis = analyzeTable(
+			["Metric", "Q1", "Q2", "Q3", "Q4"],
+			[
+				["Revenue", "120", "130", "150", "170"],
+				["Customers", "4500", "4700", "5200", "5600"],
+				["NPS", "42", "44", "41", "47"],
+			],
+		);
+		const plan = planChart(kpis)!;
+		expect(plan.kind === "line" && plan.transpose).toBe(false);
+	});
+
 	it("does not turn a commit subject ending in ‘default’ into a baseline", () => {
 		const commits = analyzeTable(
 			["Commit", "Subject", "Files"],

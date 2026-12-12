@@ -568,7 +568,9 @@ function comparesLike(
 	const { kind } = spec;
 	const rowShaded = kind === "heatmap" && spec.shading === "row";
 	if (metricRows !== undefined) {
-		const apart = spec.transposed || kind === "change" || kind === "stat" || kind === "bullet" || rowShaded;
+		// A transposed line draws its rows on one axis: they are not apart.
+		const apart =
+			(spec.transposed && kind !== "line") || kind === "change" || kind === "stat" || kind === "bullet" || rowShaded;
 		if (metricRows >= SURE_METRICS && !apart) return false;
 		if (metricRows < 0.5 && kind === "multiples" && spec.transposed) return false;
 	}
