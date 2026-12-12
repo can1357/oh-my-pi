@@ -158,7 +158,11 @@ export function createExactSecurityOAuthResolver(
 				signal: context.signal,
 			});
 			provenance.record({ apiKey: resolution.apiKey, oauthAccess: resolution.accessToken });
-			return resolution.apiKey;
+			return {
+				apiKey: resolution.apiKey,
+				credentialId: resolution.credentialId ?? account.credentialId,
+				oauthAccess: resolution.accessToken,
+			};
 		};
 		return resolver;
 	};

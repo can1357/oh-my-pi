@@ -187,6 +187,7 @@ type DryBalanceBenchTarget =
 			account: string;
 			apiKey: string;
 			credentialId?: number;
+			oauthAccess?: string;
 	  }
 	| {
 			ok: false;
@@ -407,10 +408,20 @@ async function runBenchRequest(
 	// from under our snapshot (Anthropic rotates refresh tokens on every use).
 	// The bench measures one account, so the switch step intentionally declines.
 	const apiKey: ApiKeyResolver = async ({ lastChance, error }) => {
-		if (error === undefined) return initialKey;
+		if (error === undefined) {
+			return credentialId !== undefined
+				? { apiKey: initialKey, credentialId, oauthAccess: target.oauthAccess }
+				: initialKey;
+		}
 		if (lastChance || credentialId === undefined) return undefined;
 		const refreshed = await authStorage.oauth.accessById(model.provider, credentialId, { forceRefresh: true });
-		return refreshed?.ok ? refreshed.apiKey : undefined;
+		return refreshed?.ok
+			? {
+					apiKey: refreshed.apiKey,
+					credentialId: refreshed.credentialId ?? credentialId,
+					oauthAccess: refreshed.accessToken,
+				}
+			: undefined;
 	};
 	try {
 		const context: Context = {
@@ -469,7 +480,13 @@ async function resolveBenchTargets(
 		seen.add(key);
 		const account = extractAccount(entry);
 		if (entry.ok) {
-			targets.push({ ok: true, account, apiKey: entry.apiKey, credentialId: entry.credentialId });
+			targets.push({
+				ok: true,
+				account,
+				apiKey: entry.apiKey,
+				credentialId: entry.credentialId,
+				oauthAccess: entry.accessToken,
+			});
 		} else {
 			targets.push({ ok: false, account, error: entry.error });
 		}

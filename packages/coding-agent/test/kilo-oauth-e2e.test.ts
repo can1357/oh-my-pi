@@ -207,10 +207,8 @@ async function stderrOf(proc: Bun.Subprocess<"pipe", "pipe", "pipe">): Promise<s
 	return childStderr.get(proc) ?? "";
 }
 
-let cleanup: (() => Promise<void>) | undefined;
-afterEach(async () => {
-	// Reap every child on every exit path before fixtures stop: close stdin
-	// or terminate, await `.exited`, and drain stderr, with short deadlines.
+/** Reap every tracked child process: close stdin, terminate, await exit, and drain stderr. */
+async function reapLiveChildren(): Promise<void> {
 	for (const proc of liveChildren) {
 		try {
 			proc.stdin.end();
@@ -236,6 +234,11 @@ afterEach(async () => {
 		childStderr.delete(proc);
 		childStderrDone.delete(proc);
 	}
+}
+
+let cleanup: (() => Promise<void>) | undefined;
+afterEach(async () => {
+	await reapLiveChildren();
 	await cleanup?.();
 	cleanup = undefined;
 });
@@ -565,11 +568,17 @@ describe.skipIf(process.platform === "win32")("kilo UTS CLI end-to-end", () => {
 			"stdout ended",
 		);
 		await Promise.race([short.exited, Bun.sleep(5_000)]);
-		// A live RPC child left running at test end is reaped by the shared
-		// `afterEach` teardown (close stdin / terminate / await exited), so
-		// an early assertion failure can never leak it.
-		spawnCli(agentDir, ["--mode", "rpc", "--no-ui"], env);
-		expect(liveChildren.size).toBeGreaterThan(0);
+		// A live RPC child left running at test end is terminated by the shared
+		// teardown (`reapLiveChildren`, also called by `afterEach`), so an early
+		// assertion failure cannot leak a background subprocess.
+		const rpc = spawnCli(agentDir, ["--mode", "rpc", "--no-ui"], env);
+		expect(rpc.exitCode).toBeNull();
+		expect(rpc.signalCode).toBeNull();
+		await reapLiveChildren();
+		const reaped = await Promise.race([rpc.exited.then(() => true), Bun.sleep(1_000).then(() => false)]);
+		expect(reaped).toBe(true);
+		expect(rpc.exitCode !== null || rpc.signalCode !== null).toBe(true);
+		expect(liveChildren.size).toBe(0);
 	}, 30_000);
 
 	it("omits the broker-held Kilo row from logout accounts and rejects direct logout by id", async () => {
