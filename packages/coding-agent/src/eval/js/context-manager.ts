@@ -10,12 +10,13 @@ function workerThreads(): typeof WorkerThreads {
 	if (!workerThreadsCache) workerThreadsCache = require("node:worker_threads") as typeof WorkerThreads;
 	return workerThreadsCache;
 }
-import { isRecord, logger, Snowflake, workerHostEntry } from "@oh-my-pi/pi-utils";
+import { getAgentCacheDir, isCompiledBinary, isRecord, logger, Snowflake, workerHostEntry } from "@oh-my-pi/pi-utils";
 import {
 	createWorkerHandle,
 	createWorkerSubprocess,
 	listenWorkerErrors,
 	logWorkerMessage,
+	resolveExecutablePath,
 	resolveWorkerSpawnCmd,
 	workerEnvFromParent,
 } from "../../subprocess/worker-client";
@@ -44,6 +45,7 @@ import {
 	type EvalToolInvokeResult,
 	parseEvalToolDescriptors,
 } from "../types";
+import { embeddedJsEvalWorkerHash, embeddedJsEvalWorkerZstPath } from "./embedded-standalone-worker";
 import { BUN_STUB_MESSAGE, jsKernelEnv } from "./kernel-env";
 import { callSessionTool, describeBridgeCall, type JsStatusEvent } from "./tool-bridge";
 import type { FileChange } from "../../tools/file-changes";
@@ -1046,10 +1048,44 @@ function spawnBunWorker(): JsEvalWorkerHandle {
 	}
 }
 
+/**
+ * Extract the embedded standalone JS eval worker once per build hash on Windows compiled binaries
+ * so the subprocess can boot under `BUN_BE_BUN=1` (normal Bun runtime resolver).
+ */
+// ponytail: works around Bun's Windows compiled-binary resolver bug where bare package imports
+// whose entry lives in a subdirectory fail without BUN_BE_BUN=1; delete once Bun fixes it upstream.
+function ensureWindowsStandaloneWorkerScript(): string | null {
+	if (process.platform !== "win32" || !isCompiledBinary()) return null;
+	if (!embeddedJsEvalWorkerZstPath || !embeddedJsEvalWorkerHash) return null;
+	const dir = path.join(getAgentCacheDir(), "eval-js");
+	const target = path.join(dir, `worker-${embeddedJsEvalWorkerHash}.mjs`);
+	if (fs.existsSync(target)) return target;
+	fs.mkdirSync(dir, { recursive: true });
+	const tmp = path.join(dir, `worker-${embeddedJsEvalWorkerHash}.${process.pid}.${Date.now()}.tmp`);
+	try {
+		const compressed = fs.readFileSync(embeddedJsEvalWorkerZstPath);
+		fs.writeFileSync(tmp, Bun.zstdDecompressSync(compressed));
+		fs.renameSync(tmp, target);
+	} catch (error) {
+		try {
+			fs.unlinkSync(tmp);
+		} catch {}
+		if (!fs.existsSync(target)) throw error;
+	}
+	return target;
+}
+
 function spawnJsProcess(sessionId?: string): JsEvalWorkerHandle {
+	const baseSpawn = resolveWorkerSpawnCmd(JS_EVAL_PROCESS_ARG, { sameBuild: true });
+	const standaloneWorker = ensureWindowsStandaloneWorkerScript();
+	const spawnCommand = standaloneWorker
+		? { cmd: [resolveExecutablePath(), standaloneWorker], cwd: baseSpawn.cwd }
+		: baseSpawn;
+	const baseEnv = jsKernelEnv(workerEnvFromParent());
+	const env = standaloneWorker ? { ...baseEnv, BUN_BE_BUN: "1" } : baseEnv;
 	const spawned = createWorkerSubprocess<WorkerOutbound>({
-		spawnCommand: resolveWorkerSpawnCmd(JS_EVAL_PROCESS_ARG, { sameBuild: true }),
-		env: jsKernelEnv(workerEnvFromParent()),
+		spawnCommand,
+		env,
 		exitLabel: "JS eval worker",
 		detached: shouldDetachKernel(process.platform),
 		reportCleanExit: true,

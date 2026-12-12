@@ -5,6 +5,7 @@ import { APP_NAME, USER_AGENT, VERSION } from "@oh-my-pi/pi-utils/dirs";
 import { embeddedAddonFiles, type NativeEmbedTarget } from "../../natives/scripts/embed-native";
 import { author } from "../package.json" with { type: "json" };
 import { buildDocsIndexPayload } from "./generate-docs-index";
+import { embeddedJsEvalWorkerFiles } from "./embed-js-eval-worker";
 import { embeddedRelayExtensionFiles } from "./embed-relay-extension";
 import { createJsonParsePlugin } from "./json-parse-plugin";
 import { createLegacyPiVirtualModulePlugin } from "./legacy-pi-virtual-module";
@@ -61,6 +62,7 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 	if (options.skipBuiltinCodesign) {
 		Bun.env.BUN_NO_CODESIGN_MACHO_BINARY = "1";
 	}
+	const isWindowsTarget = options.target ? options.target.startsWith("bun-windows") : process.platform === "win32";
 	try {
 		const output = await Bun.build({
 			entrypoints: [options.entrypoint],
@@ -69,6 +71,7 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 			files: {
 				...(options.native ? await embeddedAddonFiles(options.native) : {}),
 				...(await embeddedRelayExtensionFiles()),
+				...(isWindowsTarget ? await embeddedJsEvalWorkerFiles(options.repoRoot) : {}),
 			},
 			define: {
 				"process.env.PI_COMPILED": JSON.stringify("true"),
@@ -110,7 +113,7 @@ export async function compileCodingAgent(options: CodingAgentCompileOptions): Pr
 		if (!output.success) {
 			throw new Error(`Coding-agent binary bundle failed:\n${output.logs.map(log => log.message).join("\n")}`);
 		}
-		if (options.target ? options.target.startsWith("bun-windows") : process.platform === "win32") {
+		if (isWindowsTarget) {
 			await brandWindowsExecutable(output.outputs[0].path, OMP_WINDOWS_BRANDING);
 		}
 	} finally {
