@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Gemini 4 Carbon, Hydrogen and Neon on Devin's own host now carry up to 80 images per request (`official-image-count-budget`) instead of Devin's 60; other models keep their counts and a custom Devin base URL stays at 40 ([#21881](https://github.com/can1357/oh-my-pi/pull/21881) by [@will-bogusz](https://github.com/will-bogusz))
+
 ### Fixed
 
 - Model ids that drop the dot in their version (Venice's `openai-gpt-55`, `claude-opus-45`) now read as GPT-5.5 and Claude 4.5 instead of version 55 and 45, so they get their real lines' reasoning efforts, image sizing, tokenizer and delegation behavior
@@ -64,10 +68,6 @@
 ### Fixed
 
 - Google AI Ultra sessions now retain up to 200 images per request and preserve full 80-frame snapcompact archives, accounting for images at the measured billing rate of 1,089 tokens each ([#22388](https://github.com/can1357/oh-my-pi/pull/22388) by [@will-bogusz](https://github.com/will-bogusz)).
-
-### Changed
-
-- Gemini 4 Carbon, Hydrogen and Neon on Devin's own host now carry up to 80 images per request (`official-image-count-budget`) instead of Devin's 60; other models keep their counts and a custom Devin base URL stays at 40 ([#21881](https://github.com/can1357/oh-my-pi/pull/21881) by [@will-bogusz](https://github.com/will-bogusz))
 
 ## [19.4.10] - 2026-12-09
 
