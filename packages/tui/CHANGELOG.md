@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- Persistent thinking now uses a single infinity symbol in the Unicode and Nerd Font presets.
+
 ## [19.5.1] - 2026-12-11
 
 ### Added

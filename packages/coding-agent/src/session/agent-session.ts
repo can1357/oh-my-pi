@@ -59,6 +59,7 @@ import {
 import type {
 	AnthropicFallbackCreditHandle,
 	AssistantMessage,
+	AudioContent,
 	CodexCompactionContext,
 	Context,
 	ImageContent,
@@ -77,6 +78,7 @@ import type {
 	ServiceTierFamily,
 	SimpleStreamOptions,
 	TextContent,
+	UserContentBlock,
 	ToolCall,
 	ToolChoice,
 	ToolResultMessage,
@@ -413,7 +415,10 @@ import type {
 import { SHUTDOWN_CONSOLIDATE_BUDGET_MS } from "./agent-session-types";
 import { writeArtifact } from "./artifacts";
 import { type PowerAssertionHandle, startPowerAssertion } from "./power-assertion-backend";
-import { renderAttachmentSourceNotice } from "./attachment-source-notice";
+import { renderAttachmentSourceNotice, renderAudioAttachmentSourceNotice } from "./attachment-source-notice";
+import { imageAttachmentSource, tagImageAttachmentSource } from "../utils/image-source";
+import { persistSessionMediaFile, resolveSessionMediaPath } from "../utils/media-file";
+import { inlineDataUrlLength } from "../utils/audio";
 import { formatArtifactErrorNotice, type OutputMeta, stripOutputNotice } from "../tools/output-meta-format";
 import { truncateMiddle } from "../tools/streaming-output";
 import {
@@ -2898,7 +2903,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			magicKeywordEnabled: keyword => this.#magicKeywordEnabled(keyword),
 			emit: event => this.#emit(event),
 			emitSessionEvent: event => this.#emitSessionEvent(event),
-			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 		};
 		this.#models = new ModelControls(modelControlsHost, {
 			scopedModels: config.scopedModels,
@@ -3287,6 +3291,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			toolRegistry: config.toolRegistry,
 			createVibeTools: config.createVibeTools,
 			createThinkTool: config.createThinkTool,
+			createVideoReadTool: config.createVideoReadTool,
 			builtInToolNames: config.builtInToolNames,
 			hasNativeTool: config.hasNativeTool,
 			mcpManagerToolNames: config.mcpManagerToolNames,
@@ -3695,7 +3700,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				for (let counted = 0; cut < live.messages.length && counted < prefixLength; cut++) {
 					if (!isDateCwdReminderControl(live.messages[cut]!)) counted++;
 				}
-				return { ...live, messages: live.messages.slice(0, cut) };
+				const messages =
+					config.persistentThinking?.replayPrefix(live.messages, cut, model) ?? live.messages.slice(0, cut);
+				return { ...live, messages };
 			},
 			obfuscateTextForProvider: text => this.#obfuscateTextForProvider(text),
 			obfuscatePreparationForProvider: preparation => this.#obfuscatePreparationForProvider(preparation),
@@ -9447,6 +9454,94 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#providerBoundary.getImageAttachments();
 	}
 
+	/**
+	 * Resolve a session-authorized `video_id` to an existing local video file path for `video_read`.
+	 * Strictly matches videos attached or read in this session; never opens arbitrary model-supplied paths.
+	 */
+	resolveVideoAttachment(videoId: string): string | undefined {
+		if (!videoId) return undefined;
+		const resolveCandidate = (sourcePath: string | undefined): string | undefined => {
+			if (!sourcePath) return undefined;
+			const located = resolveSessionMediaPath(sourcePath, this.sessionManager);
+			if (!located) return undefined;
+			return fs.existsSync(located) ? located : undefined;
+		};
+		const messages = this.agent.state.messages;
+		for (let i = messages.length - 1; i >= 0; i--) {
+			const message = messages[i];
+			if (!message) continue;
+			if (message.role === "custom" && message.customType === "video-attachment" && isRecord(message.details)) {
+				const idx = typeof message.details.index === "number" ? message.details.index : undefined;
+				const ref = typeof message.details.ref === "number" ? message.details.ref : undefined;
+				const candidateId =
+					typeof message.details.videoId === "string" && message.details.videoId.length > 0
+						? message.details.videoId
+						: idx !== undefined
+							? `vid_${ref ?? idx}`
+							: undefined;
+				if (candidateId === videoId) {
+					const kept = typeof message.details.keptPath === "string" ? message.details.keptPath : undefined;
+					const orig = typeof message.details.path === "string" ? message.details.path : undefined;
+					const resolved = resolveCandidate(kept) ?? resolveCandidate(orig);
+					if (resolved) return resolved;
+				}
+				continue;
+			}
+			if (message.role === "fileMention") {
+				for (let j = message.files.length - 1; j >= 0; j--) {
+					const file = message.files[j];
+					if (file?.video?.videoId === videoId) {
+						const resolved = resolveCandidate(file.video.sourcePath);
+						if (resolved) return resolved;
+					}
+				}
+				continue;
+			}
+			if (
+				(message.role === "user" || message.role === "developer" || message.role === "toolResult") &&
+				Array.isArray(message.content)
+			) {
+				for (let j = message.content.length - 1; j >= 0; j--) {
+					const block = message.content[j];
+					if (block?.type === "video" && block.videoId === videoId) {
+						const resolved = resolveCandidate(block.sourcePath);
+						if (resolved) return resolved;
+					}
+				}
+			}
+		}
+		return undefined;
+	}
+
+	/** Total inline media data-URL bytes already carried in session history toward the 512 MiB request cap. */
+	getVideoInlineMediaBytes(): number {
+		let total = 0;
+		for (const message of this.agent.state.messages) {
+			if (message.role === "toolResult" && message.providerMetadata?.type === "video_read") {
+				const output = message.providerMetadata.output;
+				if (output && typeof output === "object") {
+					if (Array.isArray(output.frames)) {
+						for (const frame of output.frames) total += frame.image_url.length;
+					}
+					if (output.audio) total += output.audio.audio_url.length;
+				}
+			}
+			if (
+				(message.role === "user" || message.role === "developer" || message.role === "toolResult") &&
+				Array.isArray(message.content)
+			) {
+				for (const block of message.content) {
+					if (block.type === "audio") {
+						total += inlineDataUrlLength(block.mimeType, Math.floor((block.data.length * 3) / 4));
+					} else if (block.type === "image") {
+						total += inlineDataUrlLength(block.mimeType, Math.floor((block.data.length * 3) / 4));
+					}
+				}
+			}
+		}
+		return total;
+	}
+
 	buildDisplaySessionContext(model = this.model): SessionContext {
 		return this.#withEvalStateContext(this.#providerBoundary.buildDisplaySessionContext(model));
 	}
@@ -10154,25 +10249,62 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#atomRefs.syncFromBranch(this.sessionManager.getBranch());
 	}
 
+	async #ensureKeptVideoFiles(images: readonly ImageContent[] | undefined): Promise<ImageContent[] | undefined> {
+		if (!images?.length) return images ? [...images] : undefined;
+		let changed = false;
+		const out = await Promise.all(
+			images.map(async image => {
+				const source = imageAttachmentSource(image);
+				if (!source || source.kind !== "video" || source.keptPath) return image;
+				const kept = await persistSessionMediaFile(source.path, "video", this.sessionManager);
+				if (!kept) return image;
+				changed = true;
+				return tagImageAttachmentSource(image, source.path, "video", {
+					keptPath: kept.url,
+					videoId: source.videoId,
+				});
+			}),
+		);
+		return changed ? out : [...images];
+	}
+
 	#createAttachmentSourceNotices(
 		images: readonly ImageContent[] | undefined,
 		timestamp: number,
 		imageRefs?: readonly number[],
+		audios?: readonly AudioContent[],
+		audioRefs?: readonly number[],
 	): CustomMessage[] {
-		if (!images?.length) return [];
 		const notices: CustomMessage[] = [];
-		for (let index = 0; index < images.length; index++) {
-			const notice = renderAttachmentSourceNotice(images[index]!, index + 1, { ref: imageRefs?.[index] });
-			if (!notice) continue;
-			notices.push({
-				role: "custom",
-				customType: notice.customType,
-				content: notice.content,
-				details: notice.details,
-				display: false,
-				attribution: "user",
-				timestamp,
-			});
+		if (images?.length) {
+			for (let index = 0; index < images.length; index++) {
+				const notice = renderAttachmentSourceNotice(images[index]!, index + 1, { ref: imageRefs?.[index] });
+				if (!notice) continue;
+				notices.push({
+					role: "custom",
+					customType: notice.customType,
+					content: notice.content,
+					details: notice.details,
+					display: false,
+					attribution: "user",
+					timestamp,
+				});
+			}
+		}
+		if (audios?.length) {
+			for (let index = 0; index < audios.length; index++) {
+				const notice = renderAudioAttachmentSourceNotice(audios[index]!, index + 1, { ref: audioRefs?.[index] });
+				if (!notice) continue;
+				notices.push({
+					role: "custom",
+					customType: notice.customType,
+					content: notice.content,
+					details: notice.details,
+					display: false,
+					attribution: "user",
+					timestamp,
+				});
+			}
 		}
 		return notices;
 	}
@@ -10456,7 +10588,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		text: string,
 		document: RichText | undefined,
 		user: boolean,
-		options?: { deferMentions?: boolean; images?: readonly ImageContent[] },
+		options?: { deferMentions?: boolean; images?: readonly ImageContent[]; audios?: readonly AudioContent[] },
 	) {
 		const sessionId = this.sessionId;
 		let parts = user ? this.#parseUserAtoms(document ?? text) : flattenRichText(document ?? text);
@@ -10474,13 +10606,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const hasRichText = document !== undefined || parts.some(part => typeof part !== "string");
 		let richText: readonly RichTextPart[] | undefined = hasRichText ? parts : undefined;
 		let imageRefs: number[] | undefined;
+		let audioRefs: number[] | undefined;
 		if (user && !options?.deferMentions && sessionId === this.sessionId) {
-			const bound = this.#atomRefs.bindSubmission(richText, options?.images);
+			const bound = this.#atomRefs.bindSubmission(richText, options?.images, options?.audios);
 			richText = bound.richText;
 			imageRefs = bound.imageRefs;
+			audioRefs = bound.audioRefs;
 		}
 		const display = richTextToPlainCopy(richText ?? parts);
-		return { richText, display, imageRefs, model: richText ? richTextToLlmText(richText, { obfuscator }) : display };
+		return {
+			richText,
+			display,
+			imageRefs,
+			audioRefs,
+			model: richText ? richTextToLlmText(richText, { obfuscator }) : display,
+		};
 	}
 
 	async #dispatchPrompt(
@@ -10556,7 +10696,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			templated,
 			options?.synthetic || templated !== typedText ? undefined : options?.richText,
 			!options?.synthetic && options?.attribution !== "agent",
-			{ images: options?.images },
+			{ images: options?.images, audios: options?.audios },
 		);
 		if (this.#promptGeneration !== preflightGeneration) {
 			this.#reportDroppedPrompt(typedText, options, followUps);
@@ -10609,6 +10749,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				attribution: promptAttribution,
 				prependMessages: prependNotices,
 				rawText: typedText,
+				audios: options?.audios,
 				onPromptQueued: options?.onPromptQueued,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				preparedInput: input,
@@ -10635,18 +10776,24 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			!options?.synthetic && !hasPendingUserDirective ? this.#todo.createEagerTodoPrelude(expandedText) : undefined;
 		const eagerTaskPrelude =
 			!options?.synthetic && !hasPendingUserDirective ? this.#todo.createEagerTaskPrelude(expandedText) : undefined;
+		const imagesWithKeptVideos = await this.#ensureKeptVideoFiles(options?.images);
 		const attachmentSourceNotices = this.#createAttachmentSourceNotices(
-			options?.images,
+			imagesWithKeptVideos,
 			submittedAt,
 			input.imageRefs,
+			options?.audios,
+			input.audioRefs,
 		);
-		const normalizedImages = await this.#normalizeImagesForModel(options?.images);
+		const normalizedImages = await this.#normalizeImagesForModel(imagesWithKeptVideos);
 
-		const userContent: (TextContent | ImageContent)[] = [
+		const userContent: UserContentBlock[] = [
 			{ type: "text", text: options?.synthetic ? expandedText : input.display },
 		];
 		if (normalizedImages?.length) {
 			userContent.push(...normalizedImages);
+		}
+		if (options?.audios?.length) {
+			userContent.push(...options.audios);
 		}
 
 		// An agent-started run may have begun during the awaits above.
@@ -10678,11 +10825,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				outcome.sessionClaimed = this.agent.state.isStreaming;
 				throw new AgentBusyError();
 			}
-			const queued = await this.#queueUserMessage(expandedText, options?.images, streamingBehavior, {
+			const queued = await this.#queueUserMessage(expandedText, imagesWithKeptVideos, streamingBehavior, {
 				timestamp: submittedAt,
 				attribution: promptAttribution,
 				prependMessages: prependNotices,
 				rawText: typedText,
+				audios: options?.audios,
 				preprocessed: { images: normalizedImages },
 				preparedInput: input,
 				onPromptAdmitted: onPromptQueuedAdmitted,
@@ -11402,6 +11550,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					snapshotStore: this.#evalToolSession
 						? getEditStore(this.#evalToolSession)
 						: (this.editStore ??= new EditStore()),
+					keepMediaFile: (absolutePath, kind) => persistSessionMediaFile(absolutePath, kind, this.sessionManager),
 					signal: setupAbort.signal,
 				});
 				// Attached-file images follow images.noAutoResize for the WebP pass too; other payloads keep the cap.
@@ -11818,6 +11967,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			timestamp: submittedAt,
 			attribution: options?.attribution,
 			richText: expanded === text ? options?.richText : undefined,
+			audios: options?.audios,
 			rawText: text,
 			onPromptQueued: options?.onPromptQueued,
 		});
@@ -11883,6 +12033,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				timestamp: submittedAt,
 				attribution: options?.attribution,
 				richText: expandedText === text ? options?.richText : undefined,
+				audios: options?.audios,
 				rawText: text,
 				onPromptQueued: options?.onPromptQueued,
 			});
@@ -12034,7 +12185,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			rawText?: string;
 			/** Original structured prompt for raw queue admission, or a previously prepared input. */
 			richText?: readonly RichTextPart[];
-			preparedInput?: { richText?: readonly RichTextPart[]; display: string; model: string; imageRefs?: number[] };
+			audios?: AudioContent[];
+			preparedInput?: {
+				richText?: readonly RichTextPart[];
+				display: string;
+				model: string;
+				imageRefs?: number[];
+				audioRefs?: number[];
+			};
 			/** Set only when image normalization already ran for this prompt; its presence suppresses it here. */
 			preprocessed?: { images?: ImageContent[] };
 			/** Called synchronously once the message is pushed onto its queue. See {@link PromptOptions.onPromptAdmitted}. */
@@ -12079,7 +12237,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const sessionGeneration = this.#sessionGeneration;
 		const input =
 			options?.preparedInput ??
-			(await this.#prepareUserInput(text, options?.richText, attribution === "user", { images }));
+			(await this.#prepareUserInput(text, options?.richText, attribution === "user", {
+				images,
+				audios: options?.audios,
+			}));
 		const richText = input.richText;
 		const notice =
 			!options?.preparedInput && attribution === "user"
@@ -12095,15 +12256,23 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// sendCustomMessage aside path (queueAside), which never touches this flag.
 		if (mode !== "aside") this.#advisors.autoResumeSuppressed = false;
 		// The pre-dispatch re-check in prompt() arrives with normalization already done.
+		const imagesWithKeptVideos = preprocessed ? images : await this.#ensureKeptVideoFiles(images);
 		const attachmentSourceNotices = this.#createAttachmentSourceNotices(
-			images,
+			imagesWithKeptVideos,
 			timestamp ?? Date.now(),
 			input.imageRefs,
+			options?.audios,
+			input.audioRefs,
 		);
-		const normalizedImages = preprocessed ? preprocessed.images : await this.#normalizeImagesForModel(images);
-		const content: (TextContent | ImageContent)[] = [{ type: "text", text: input.display }];
+		const normalizedImages = preprocessed
+			? preprocessed.images
+			: await this.#normalizeImagesForModel(imagesWithKeptVideos);
+		const content: UserContentBlock[] = [{ type: "text", text: input.display }];
 		if (normalizedImages?.length) {
 			content.push(...normalizedImages);
+		}
+		if (options?.audios?.length) {
+			content.push(...options.audios);
 		}
 		if (
 			(mode !== "aside" && this.#sessionGeneration !== sessionGeneration) ||
@@ -12178,7 +12347,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#pushQueuedUserMessage(
 		mode: "steer" | "followUp",
 		companions: readonly AgentMessage[],
-		content: (TextContent | ImageContent)[],
+		content: UserContentBlock[],
 		attribution: MessageAttribution,
 		timestamp: number,
 		rawText: string,
@@ -15665,6 +15834,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} catch (error) {
 			logger.warn("think tool reconcile after model change failed", { error: String(error) });
 		}
+
+		try {
+			await this.#tools.reconcileVideoReadTool();
+		} catch (error) {
+			logger.warn("video_read tool reconcile after model change failed", { error: String(error) });
+		}
 	}
 
 	#closeCodexProviderSessionsForHistoryRewrite(): void {
@@ -17825,7 +18000,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 *  positional markers resolvable on resubmit. */
 	#extractUserMessageImages(content: UserMessage["content"] | CustomMessage["content"]): ImageContent[] {
 		if (!Array.isArray(content)) return [];
-		return content.filter((c): c is ImageContent => c.type === "image");
+		const blocks: readonly UserContentBlock[] = content;
+		return blocks.filter((c): c is ImageContent => c.type === "image");
 	}
 
 	/**
@@ -17936,11 +18112,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#stats.getContextUsage(options);
 	}
 
-	/** Whether `model` reads history behind a native compaction that its window cannot hold. */
-	switchOverrunsNativeCompaction(model: Model): boolean {
-		return this.#maintenance.overrunsNativeCompaction(model);
-	}
-
 	/**
 	 * Monotonic counter that changes whenever the in-flight pending context
 	 * snapshot is set or cleared. Status-line context memoization keys on this so
@@ -17950,11 +18121,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#stats.revision;
 	}
 
-	async fetchUsageReports(signal?: AbortSignal): Promise<UsageReport[] | null> {
+	async fetchUsageReports(signal?: AbortSignal, background = false): Promise<UsageReport[] | null> {
 		const authStorage = this.#modelRegistry.authStorage;
 		if (!authStorage.usage.reports) return null;
 		const reports = await authStorage.usage.reports({
 			baseUrlResolver: provider => this.#modelRegistry.getProviderBaseUrl?.(provider),
+			background,
 			signal,
 		});
 		// Every fresh usage snapshot doubles as the salvage-sweep heartbeat: the

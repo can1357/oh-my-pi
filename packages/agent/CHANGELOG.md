@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+### Added
+
+- `ThinkingLevel.Persistent` selects long-running reasoning on models that offer it.
+
+### Fixed
+
+- Shake no longer rewrites tool-call arguments with placeholders or compacted excerpts, which models copied into new calls; an oversized call input is reclaimed by collapsing its whole exchange into an emptied call plus a note in its result.
+
 ## [19.5.1] - 2026-12-11
 
 ### Added
