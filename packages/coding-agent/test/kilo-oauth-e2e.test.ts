@@ -483,6 +483,7 @@ describe.skipIf(process.platform === "win32")("kilo UTS CLI end-to-end", () => {
 			spawnCli(agentDir, ["-p", "--provider", "kilo", "--model", "kilo-oauth-fixture", "hi"], {
 				...baseEnv,
 				CI: "true",
+				PI_TEST_RUNTIME: "0",
 			}),
 		);
 		expect(answer.stdout).toContain("hi");
