@@ -6,7 +6,7 @@ import type { Tool } from "../types";
  * could not be told apart, so that request is rejected before it is sent.
  */
 export function toolNamesByWire(
-	tools: readonly Tool[] | undefined,
+	tools: readonly Pick<Tool, "name">[] | undefined,
 	encode: (name: string) => string,
 ): Map<string, string> {
 	const names = new Map<string, string>();

@@ -1130,6 +1130,18 @@ export function shouldDropAutoToolChoiceForReasoning(
 	);
 }
 
+/**
+ * Whether a model keeps every earlier input item for the rest of a compaction epoch: it binds reasoning to its
+ * prompt prefix (`thinking.prefixBinding`), runs on OpenAI Responses and takes its system prompt as developer
+ * items. Its conversation sends the first request's tools, reasoning and `text.format` again, and carries each
+ * later change as an appended item (a prompt change, `additional_tools`, `configuration_update`).
+ */
+export function isAppendOnlyResponsesModel(model: Model | undefined): boolean {
+	if (model?.api !== "openai-responses" || model.thinking?.prefixBinding !== true || !model.reasoning) return false;
+	const compat = model.compat;
+	return !!compat && "supportsDeveloperRole" in compat && compat.supportsDeveloperRole === true;
+}
+
 export function resolveOpenAICompatPolicy<TApi extends Api>(
 	model: Model<TApi>,
 	options: ResolveOpenAICompatPolicyOptions,
@@ -2323,6 +2335,13 @@ export interface BuildResponsesInputOptions<TApi extends Api> {
 	strictResponsesPairing: boolean;
 	supportsImageDetailOriginal: boolean;
 	systemRole?: "system" | "developer";
+	/** Send a developer message marked `promptChange` with the developer role (append-only models). */
+	developerPromptChanges?: boolean;
+	/**
+	 * Converts a developer message's `additionalTools` into an `additional_tools` item at its place in the input
+	 * (append-only models). Without it, such a message sends nothing.
+	 */
+	convertAdditionalTools?: (tools: Tool[]) => ResponseInputItem.AdditionalTools["tools"];
 	nativeHistory?: {
 		/**
 		 * Replay same-provider native history. `false` marks a cold provider
@@ -2655,6 +2674,12 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 		if (msg.role !== "toolResult") flushPendingToolResultMedia();
 		const dropEncryptedReasoning = position < encryptedReasoningFloor;
 		if (msg.role === "user" || msg.role === "developer") {
+			if (msg.role === "developer" && msg.additionalTools) {
+				const tools = options.convertAdditionalTools?.(msg.additionalTools);
+				if (tools?.length) messages.push({ type: "additional_tools", role: "developer", tools });
+				msgIndex++;
+				continue;
+			}
 			const providerPayload = (msg as { providerPayload?: AssistantMessage["providerPayload"] }).providerPayload;
 			const historyItems = options.nativeHistory
 				? getOpenAIResponsesHistoryItems(providerPayload, options.model.provider)
@@ -2700,7 +2725,7 @@ export function buildResponsesInput<TApi extends Api>(options: BuildResponsesInp
 					? msg.content.toWellFormed()
 					: undefined;
 			messages.push({
-				role: "user",
+				role: options.developerPromptChanges && msg.role === "developer" && msg.promptChange ? "developer" : "user",
 				content:
 					developerText !== undefined
 						? escapeControlTokens

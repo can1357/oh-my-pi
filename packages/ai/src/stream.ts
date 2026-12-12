@@ -1829,6 +1829,7 @@ function mapOptionsForApi<TApi extends Api>(
 				promptCache: options?.promptCache,
 				storeResponses: options?.storeResponses,
 				preferWebsockets: options?.preferWebsockets,
+				openAIResponsesPrefix: options?.openAIResponsesPrefix,
 			});
 
 		case "azure-openai-responses":

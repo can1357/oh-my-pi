@@ -4,6 +4,7 @@ export * from "@oh-my-pi/pi-catalog/types";
 import type { Type } from "@oh-my-pi/omptype";
 import type { ToolEffect } from "./tool-effects";
 import type { AnthropicSlowModeHooks } from "./providers/anthropic-slow-mode";
+import type { OpenAIResponsesPrefixStore } from "./providers/openai-responses-prefix";
 import type {
 	DeleteArgs,
 	DeleteResult,
@@ -964,6 +965,11 @@ export interface SimpleStreamOptions extends Omit<StreamOptions, "apiKey"> {
 	apiKey?: ApiKey;
 	reasoning?: Effort;
 	/**
+	 * The conversation's kept prefix for an append-only OpenAI Responses model (`isAppendOnlyResponsesModel`):
+	 * the main conversation's requests send its fields and report each accepted change. Other models ignore it.
+	 */
+	openAIResponsesPrefix?: OpenAIResponsesPrefixStore;
+	/**
 	 * Force-disable reasoning for the request even when the model supports it.
 	 * Takes precedence over `reasoning`. Useful for fast utility calls
 	 * (e.g. title generation) where the model would otherwise burn the entire
@@ -1587,6 +1593,10 @@ export interface UserMessage {
 export interface DeveloperMessage {
 	role: "developer";
 	content: string | UserContentBlock[];
+	/** A change to the system prompt: an append-only OpenAI Responses model reads it with the developer role. */
+	promptChange?: true;
+	/** Tools declared at this message's place in an append-only OpenAI Responses model's input, not at the top level. */
+	additionalTools?: Tool[];
 	/** Who initiated this message for billing/attribution semantics. */
 	attribution?: MessageAttribution;
 	/** True if the message was injected by the system (e.g., auto-continue) and initiates a fresh run rather than continuing the current one. */

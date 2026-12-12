@@ -68,10 +68,12 @@ import type {
 	Message,
 	Model,
 	TextContent,
+	Tool,
 	UserContentBlock,
 	UserMessage,
 	VideoReferenceContent,
 } from "@oh-my-pi/pi-ai";
+import { isAppendOnlyResponsesModel } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { copyPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { isRecord, logger, prompt } from "@oh-my-pi/pi-utils";
 import { COLLAB_PROMPT_MESSAGE_TYPE, type RichText } from "@oh-my-pi/pi-wire";
@@ -82,6 +84,12 @@ import liveEndedTemplate from "../live/prompts/live-ended.md" with { type: "text
 import voiceRequestTemplate from "../live/prompts/voice-request.md" with { type: "text" };
 import userInterjectionTemplate from "../prompts/steering/user-interjection.md" with { type: "text" };
 import { cleanTinyMessage, formatTitleConversationContext, type TitleConversationTurn } from "../tiny/message-preproc";
+import {
+	ADDITIONAL_TOOLS_MESSAGE_TYPE,
+	appendOnlyMessageScope,
+	appendOnlyModelKey,
+	SYSTEM_PROMPT_CHANGE_MESSAGE_TYPE,
+} from "./append-only-responses";
 
 export {
 	type BranchSummaryMessage,
@@ -1180,6 +1188,7 @@ interface ConvertArrayMemo {
 	projection?: object;
 	includeInterruptedThinking: boolean;
 	supportsVideoRead: boolean;
+	appendOnlyKey: string | undefined;
 	length: number;
 	output: Message[];
 	tail: AgentMessage | undefined;
@@ -1281,6 +1290,33 @@ function convertOne(m: AgentMessage, interruptedNext: boolean, obfuscator?: Secr
 		}
 		case "custom": {
 			if (m.excludeFromContext || !isCustomMessageContent(m.content)) return [];
+			// Sent only to the append-only model they were made for (see `convertMessageAt`).
+			if (m.customType === SYSTEM_PROMPT_CHANGE_MESSAGE_TYPE) {
+				return [
+					{
+						role: "developer",
+						content: customMessageContentToLlmContent(m.content),
+						promptChange: true,
+						attribution: m.attribution,
+						timestamp: m.timestamp,
+					},
+				];
+			}
+			if (m.customType === ADDITIONAL_TOOLS_MESSAGE_TYPE) {
+				const details = m.details;
+				if (!isRecord(details) || !Array.isArray(details.tools)) return [];
+				// Written by `AppendOnlyResponses.toolAddition` from the main loop's tool declarations.
+				const additionalTools: Tool[] = details.tools;
+				return [
+					{
+						role: "developer",
+						content: customMessageContentToLlmContent(m.content),
+						additionalTools,
+						attribution: m.attribution,
+						timestamp: m.timestamp,
+					},
+				];
+			}
 			if (isSteeringUserMessage(m)) {
 				const converted = convertMessageToLlm(wrapSteeringUserMessage(m));
 				return converted ? [converted] : [];
@@ -1506,6 +1542,7 @@ function convertMessageAt(
 	messages: AgentMessage[],
 	index: number,
 	includeInterruptedThinking: boolean,
+	appendOnlyKey: string | undefined,
 	voice: VoiceScope,
 	convert: (m: AgentMessage, interruptedNext: boolean) => Message[],
 	supportsVideoRead = false,
@@ -1524,6 +1561,14 @@ function convertMessageAt(
 		}
 	}
 	if (!includeInterruptedThinking && m.role === "custom" && m.customType === INTERRUPTED_THINKING_MESSAGE_TYPE) {
+		return NO_LLM_MESSAGES;
+	}
+	// A prompt change or tool addition reaches only the append-only model it was made for.
+	if (
+		m.role === "custom" &&
+		(m.customType === SYSTEM_PROMPT_CHANGE_MESSAGE_TYPE || m.customType === ADDITIONAL_TOOLS_MESSAGE_TYPE) &&
+		(appendOnlyKey === undefined || appendOnlyMessageScope(m)?.modelKey !== appendOnlyKey)
+	) {
 		return NO_LLM_MESSAGES;
 	}
 	const change = liveVoiceScopeChange(m);
@@ -1567,6 +1612,7 @@ export function convertMessagesForContextView(messages: AgentMessage[], model?: 
 	const includeInterruptedThinking = model !== undefined && readerIncludesThinking(model);
 	const supportsVideoRead =
 		model?.compat !== undefined && "supportsVideoRead" in model.compat && model.compat.supportsVideoRead === true;
+	const appendOnlyKey = model && isAppendOnlyResponsesModel(model) ? appendOnlyModelKey(model) : undefined;
 	const result: ContextViewMessage[] = [];
 	const voice: VoiceScope = { open: false };
 	for (let sourceIndex = 0; sourceIndex < modelMessages.length; sourceIndex++) {
@@ -1574,6 +1620,7 @@ export function convertMessagesForContextView(messages: AgentMessage[], model?: 
 			modelMessages,
 			sourceIndex,
 			includeInterruptedThinking,
+			appendOnlyKey,
 			voice,
 			convertOne,
 			supportsVideoRead,
@@ -1642,13 +1689,15 @@ export function convertToLlm(messages: AgentMessage[], model?: Model, obfuscator
 	const includeInterruptedThinking = model !== undefined && readerIncludesThinking(model);
 	const supportsVideoRead =
 		model?.compat !== undefined && "supportsVideoRead" in model.compat && model.compat.supportsVideoRead === true;
+	const appendOnlyKey = model && isAppendOnlyResponsesModel(model) ? appendOnlyModelKey(model) : undefined;
 	const memo = convertArrayCache.get(messages);
 	const reusable =
 		memo !== undefined &&
 		memo.generation === convertGeneration &&
 		memo.projection === projection &&
 		memo.includeInterruptedThinking === includeInterruptedThinking &&
-		memo.supportsVideoRead === supportsVideoRead;
+		memo.supportsVideoRead === supportsVideoRead &&
+		memo.appendOnlyKey === appendOnlyKey;
 	const tail = len > 0 ? messages[len - 1] : undefined;
 
 	// Exact-repeat: same array, same length, same trailing identity → reuse the
@@ -1695,7 +1744,15 @@ export function convertToLlm(messages: AgentMessage[], model?: Model, obfuscator
 			prefixOutputLen = out.length;
 			prefixVoiceOpen = voice.open;
 		}
-		const fragment = convertMessageAt(messages, i, includeInterruptedThinking, voice, convert, supportsVideoRead);
+		const fragment = convertMessageAt(
+			messages,
+			i,
+			includeInterruptedThinking,
+			appendOnlyKey,
+			voice,
+			convert,
+			supportsVideoRead,
+		);
 		for (const msg of fragment) out.push(msg);
 	}
 	if (len === 0) prefixOutputLen = 0;
@@ -1707,6 +1764,7 @@ export function convertToLlm(messages: AgentMessage[], model?: Model, obfuscator
 		projection,
 		includeInterruptedThinking,
 		supportsVideoRead,
+		appendOnlyKey,
 		length: len,
 		output: out,
 		tail,

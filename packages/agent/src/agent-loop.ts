@@ -1410,6 +1410,13 @@ function discardAsides(messages: readonly AgentMessage[], error: Error): void {
 	}
 }
 
+/** `queued`, the input a stop boundary delivers, with the host's prelude (`getQueuedRunPrelude`) ahead of it. */
+function withQueuedRunPrelude(config: AgentLoopConfig, queued: AgentMessage[]): AgentMessage[] {
+	if (queued.length === 0) return queued;
+	const prelude = config.getQueuedRunPrelude?.();
+	return prelude?.length ? [...prelude, ...queued] : queued;
+}
+
 async function runLoopBody(
 	currentContext: AgentContext,
 	newMessages: AgentMessage[],
@@ -2113,7 +2120,7 @@ async function runLoopBody(
 						// Stop boundary: only steering (live user input) forces another turn here. Leave
 						// asides for the outer drain below so a passive aside can't trigger an extra model
 						// turn ahead of a queued follow-up — the outer drain batches asides + follow-ups together.
-						pendingMessages = steering;
+						pendingMessages = withQueuedRunPrelude(config, steering);
 					}
 				}
 			}
@@ -2149,9 +2156,12 @@ async function runLoopBody(
 			}
 			yieldLaps.lap("followUpMs");
 			if (lateSteering.length > 0 || asideMessages.length > 0 || followUpMessages.length > 0) {
-				// Set as pending so the inner loop processes them before stopping.
-				pendingMessages = [...lateSteering, ...asideMessages, ...followUpMessages];
-				if (lateSteering.length > 0 || followUpMessages.length > 0) deliveryLaps = yieldLaps;
+				// Set as pending so the inner loop processes them before stopping; queued input gets the host's
+				// prelude ahead of it.
+				const queued = [...lateSteering, ...asideMessages, ...followUpMessages];
+				const deliversQueued = lateSteering.length > 0 || followUpMessages.length > 0;
+				pendingMessages = deliversQueued ? withQueuedRunPrelude(config, queued) : queued;
+				if (deliversQueued) deliveryLaps = yieldLaps;
 				continue;
 			}
 
