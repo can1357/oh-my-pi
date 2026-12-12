@@ -2537,7 +2537,8 @@ export async function runRootCommand(
 			}
 			throw error;
 		}
-		recordSessionActivation(session.sessionManager);
+		// Restore advances the activation together with its full recovery set.
+		if (!(isInteractive && parsedArgs.restore)) recordSessionActivation(session.sessionManager);
 		scheduleMarketplaceAutoUpdate(marketplaceAutoUpdateOptions);
 
 		// Cold revive: a `parked` subagent restored from disk has no in-memory reviver, so install one bound to

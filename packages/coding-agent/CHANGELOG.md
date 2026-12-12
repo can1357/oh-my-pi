@@ -15,6 +15,7 @@
 - Switching models with `/switch` or Alt+P now applies immediately, even when the context exceeds the new model's window. Compaction runs before your next message, starting with spotlight → shake (even below the idle compaction threshold when the new model would compact anyway), and you can dismiss it from the composer. Cancelling compaction no longer cancels the switch.
 
 ### Fixed
+- A second `omp --restore` no longer misses subagents that were not restarted when the first restore was interrupted; the full recovery set is persisted before any child starts. ([#21711](https://github.com/can1357/oh-my-pi/pull/21711) by [@jchanghong023](https://github.com/jchanghong023)).
 
 - In Tern, consecutive reasoning summaries now share one timeline and timer instead of starting another “Thinking…” section.
 - Shake no longer leaves `[shaken ~N tokens …]` placeholders inside past tool calls, which led models to repeat those calls with the placeholder as their input. A large tool input is now dropped together with its output, and sessions shaken by earlier versions show those inputs intact again.
