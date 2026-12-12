@@ -56,7 +56,7 @@ import {
 } from "./agents-protocol";
 import { RemoteAgentLifecycle, RemoteAgentRegistry, RemoteIrcBus } from "./agents-remote";
 import { ownWorkerToolScope } from "./integrations";
-import { trackWorkerSubscription } from "./support";
+import { holdingWorker, trackWorkerSubscription } from "./support";
 
 /** Boot globals of {@link agentsThreadService}: main's singletons and this worker's session bridge. */
 export interface AgentsThreadGlobals {
@@ -64,24 +64,6 @@ export interface AgentsThreadGlobals {
 	readonly lifecycle: AgentLifecycleManager;
 	readonly bus: IrcBus;
 	readonly bridge: MainSessionBridge;
-}
-
-/**
- * Run `call`, holding `peer`'s worker (and its idle shutdown off) until it settles, or until
- * `wait` aborts: the caller stopped waiting, and the answer may never come.
- */
-async function holdingWorker<R>(peer: WorkerPeer, call: () => Promise<R>, wait?: AbortSignal): Promise<R> {
-	const release = peer.retain?.();
-	if (release && wait) {
-		if (wait.aborted) release();
-		else wait.addEventListener("abort", release, { once: true });
-	}
-	try {
-		return await call();
-	} finally {
-		if (release) wait?.removeEventListener("abort", release);
-		release?.();
-	}
 }
 
 function registerSessionErrors(): void {
@@ -356,7 +338,7 @@ function serveLifecycle(bridge: MainSessionBridge): RpcServe<AgentLifecycleManag
 	};
 }
 
-function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
+function serveBus(peer: WorkerPeer, bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 	return {
 		send: (bus, msg) => bus.send(msg),
 		sentSince: (bus, from, to, sinceTs) => bus.sentSince(from, to, sinceTs),
@@ -387,7 +369,10 @@ function serveBus(bridge: MainSessionBridge): RpcServe<IrcBus, IrcBusProtocol> {
 			};
 			// `exit` aborts this before it drops tracked subscriptions, so the receiver is still ours here.
 			bridge.exited.signal.addEventListener("abort", onExit, { once: true });
-			const detach = bridge.track(bus.attachReceiver(agentId, receive));
+			// A delivery main awaits can outlast the worker's session (the receiver is detached after `closed`).
+			const detach = bridge.track(
+				bus.attachReceiver(agentId, async message => holdingWorker(peer, async () => receive(message))),
+			);
 			return rpcSync(() => {
 				bridge.exited.signal.removeEventListener("abort", onExit);
 				detach();
@@ -420,7 +405,7 @@ function installMain(peer: WorkerPeer): void {
 		(value): value is AgentLifecycleManager => value instanceof AgentLifecycleManager,
 		serveLifecycle(bridge),
 	);
-	link.exportClass(IRC_BUS_KIND, (value): value is IrcBus => value instanceof IrcBus, serveBus(bridge));
+	link.exportClass(IRC_BUS_KIND, (value): value is IrcBus => value instanceof IrcBus, serveBus(peer, bridge));
 	link.importClass<SessionHostClient, SessionHostProtocol>(
 		AGENT_SESSION_HOST_KIND,
 		remote => new SessionHostClient(remote),

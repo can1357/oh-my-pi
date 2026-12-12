@@ -27,6 +27,8 @@ import type { SubagentWorkerInit, SubagentWorkerReady, WorkerThreadLink } from "
 import { type RpcFrame, RpcLink } from "../../src/thread/rpc";
 import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
+import { asyncJobsThreadService } from "../../src/thread/services/async-jobs";
+import { RemoteAsyncJobManager } from "../../src/thread/services/async-jobs-remote";
 import { identityThreadService } from "../../src/thread/services/identity";
 
 /** What a worker-side peer handle reports about a session homed elsewhere. */
@@ -105,6 +107,10 @@ export interface AgentsProbe {
 	receive(id: string): Promise<void>;
 	/** Bodies the receiver of `id` took. */
 	received(id: string): Promise<string[]>;
+	/** Attach a bus receiver for `id` here whose deliveries wait for {@link releaseTeardown}. */
+	receiveHeld(id: string): Promise<void>;
+	/** Register a job without `outputs` on `manager` (main's) whose body ignores abort until {@link releaseTeardown}. */
+	startJob(manager: unknown): Promise<void>;
 }
 
 /** Test-only boot globals of the probe service. */
@@ -197,6 +203,13 @@ const probe: AgentsProbe = {
 		});
 	},
 	received: async id => receivedBodies.get(id) ?? [],
+	receiveHeld: async id => {
+		IrcBus.global().attachReceiver(id, () => heldUntilReleased());
+	},
+	startJob: async manager => {
+		if (!(manager instanceof RemoteAsyncJobManager)) throw new Error("expected a remote job manager");
+		manager.register("extension", "held", () => heldUntilReleased().then(() => "done"), { ownerId: "Held" });
+	},
 	open: async (id, options) => {
 		const session = await makeSession(id, options.gated === true, options);
 		const registry = AgentRegistry.global();
@@ -340,7 +353,12 @@ const probeService: ThreadService = {
 	},
 };
 
-const services: readonly ThreadService[] = [identityThreadService, agentsThreadService, probeService];
+const services: readonly ThreadService[] = [
+	identityThreadService,
+	agentsThreadService,
+	asyncJobsThreadService,
+	probeService,
+];
 
 function isInit(value: unknown): value is SubagentWorkerInit {
 	return (
