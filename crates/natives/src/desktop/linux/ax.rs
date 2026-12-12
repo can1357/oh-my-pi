@@ -165,6 +165,18 @@ async fn live_states(accessible: &AccessibleProxy<'_>) -> Option<StateSet> {
 		.filter(|states| !states.contains(State::Defunct))
 }
 
+/// Refuses a value write to an element that reports itself disabled, read
+/// right before the write.
+async fn refuse_disabled(accessible: &AccessibleProxy<'_>) -> CoreResult<()> {
+	if live_states(accessible)
+		.await
+		.is_some_and(|states| !state_enabled(states))
+	{
+		return Err(DesktopError::ax_failed(DISABLED));
+	}
+	Ok(())
+}
+
 fn unanswered(who: &str, within: Duration) -> DesktopError {
 	DesktopError::timeout(format!(
 		"AT-SPI: {who} did not answer within {} s. An app answers no accessibility request while it \
@@ -1332,6 +1344,7 @@ async fn write_text(
 		CoreResult::Ok(read().await)
 	};
 	let old = read().await;
+	refuse_disabled(accessible).await?;
 	let actual = replace(value).await?;
 	if actual.as_deref() == Some(value) {
 		return Ok(());
@@ -1947,12 +1960,6 @@ impl AxBackend for AtSpiAx {
 					.as_accessible_proxy(&self.connection)
 					.await
 					.map_err(|err| DesktopError::ax_failed(err.to_string()))?;
-				if live_states(&accessible)
-					.await
-					.is_some_and(|states| !state_enabled(states))
-				{
-					return Err(DesktopError::ax_failed(DISABLED));
-				}
 				let interfaces = accessible
 					.get_interfaces()
 					.await
@@ -1987,6 +1994,7 @@ impl AxBackend for AtSpiAx {
 				if !numeric.is_finite() {
 					return Err(DesktopError::ax_failed("AT-SPI numeric value must be finite"));
 				}
+				refuse_disabled(&accessible).await?;
 				write_value(&self.connection, &name, &object, numeric).await
 			})
 			.map_err(|error| text_write_error(unconfirmed(error), emptied))
@@ -5189,18 +5197,15 @@ mod tests {
 			assert!(performed(&log).is_empty());
 		}
 
-		/// A slider that takes any write, reporting `states`; `None` never
-		/// answers the read.
+		/// A slider reporting `states`, or never answering their read (`None`).
 		struct Slider(Option<u64>);
-
+		#[allow(clippy::unused_self, reason = "every fake slider has one role and interface set")]
 		#[interface(name = "org.a11y.atspi.Accessible")]
 		impl Slider {
-			#[allow(clippy::unused_self, reason = "every fake slider is a slider")]
 			fn get_role(&self) -> u32 {
 				Role::Slider as u32
 			}
 
-			#[allow(clippy::unused_self, reason = "every fake slider has the same interfaces")]
 			fn get_interfaces(&self) -> Vec<&'static str> {
 				vec!["org.a11y.atspi.Accessible", "org.a11y.atspi.Action", "org.a11y.atspi.Value"]
 			}
@@ -5214,7 +5219,6 @@ mod tests {
 		}
 
 		struct SliderValue(Arc<Mutex<f64>>);
-
 		#[interface(name = "org.a11y.atspi.Value")]
 		impl SliderValue {
 			#[zbus(property)]
@@ -5231,14 +5235,11 @@ mod tests {
 		#[test]
 		fn only_an_enabled_control_a_person_could_see_is_pressed_or_written() {
 			const ENABLED: u64 = State::Enabled as u64 | State::Sensitive as u64;
-			const VISIBLE: u64 = State::Visible as u64;
 			let slider = AxHandle::AtSpi(ObjectRefOwned::from_static_str_unchecked(PEER, "/slider"));
-			// Disabled; in a hidden part of a Qt window; scrolled out of view;
-			// states that never arrive.
 			for (states, refusal) in [
-				(Some(VISIBLE | State::Showing as u64), Some("disabled")),
+				(Some(State::Visible as u64 | State::Showing as u64), Some("disabled")),
 				(Some(ENABLED), Some("not shown")),
-				(Some(ENABLED | VISIBLE), None),
+				(Some(ENABLED | State::Visible as u64), None),
 				(None, None),
 			] {
 				let log = ComboLog::default();
@@ -5260,26 +5261,26 @@ mod tests {
 						.unwrap()
 				});
 				let pressed = ax.perform(&slider, "press");
-				let performed = log.performed.lock().unwrap().clone();
-				let wrote = ax.set_value(&slider, "50");
+				let wrote = ax
+					.set_value(&slider, "50")
+					.map(|()| value.lock().unwrap().to_string());
 				let Some(reason) = refusal else {
 					pressed.unwrap();
-					assert_eq!(performed, ["Slide"]);
-					wrote.unwrap();
-					assert_eq!(value.lock().unwrap().to_string(), "50");
+					assert_eq!(*log.performed.lock().unwrap(), ["Slide"]);
+					assert_eq!(wrote.unwrap(), "50");
 					continue;
 				};
 				let error = pressed.unwrap_err();
 				assert_eq!(error.code, ErrorCode::AxFailed, "{}", error.message);
 				assert!(error.message.contains(reason), "{}", error.message);
-				assert!(performed.is_empty());
-				// A hidden control's value is written, a disabled one's is not;
-				// a named action goes to both.
+				assert!(log.performed.lock().unwrap().is_empty());
+				// A hidden control's value is written; a named action goes to both.
 				if reason == "disabled" {
-					assert_eq!(wrote.unwrap_err().message, error.message);
+					let refused = wrote.unwrap_err();
+					assert_eq!((refused.code, refused.message), (error.code, error.message));
 					assert_eq!(value.lock().unwrap().to_string(), "20");
 				} else {
-					wrote.unwrap();
+					assert_eq!(wrote.unwrap(), "50");
 				}
 				ax.perform(&slider, "click").unwrap();
 				assert_eq!(*log.performed.lock().unwrap(), ["Slide"]);
