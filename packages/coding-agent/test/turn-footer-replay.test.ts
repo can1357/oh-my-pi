@@ -128,6 +128,43 @@ describe("rebuilt transcript turn footers", () => {
 		expect(screen).toContain(`${symbols.symbol("icon.input")} 1.5K  ${symbols.symbol("icon.output")} 15`);
 	});
 
+	it("shows each request's own cost when request.cost is selected", () => {
+		const ctx = createInteractiveModeContext({
+			settings: Settings.isolated({ "display.usage.items": ["turn.cost", "request.cost"] }),
+		});
+		const helpers = new UiHelpers(ctx);
+		ctx.addMessageToChat = (message, options) => helpers.addMessageToChat(message, options);
+		const priced = (message: AgentMessage, total: number): AgentMessage => {
+			const answer = message as AssistantMessage;
+			return { ...answer, usage: { ...answer.usage, cost: { ...answer.usage.cost, total } } };
+		};
+		helpers.renderSessionContext({
+			messages: [
+				user("list the files", AT),
+				priced(assistant(call, 1_000, 10, AT + 1_000), 0.0042),
+				{
+					role: "toolResult",
+					toolCallId: "call-1",
+					toolName: "bash",
+					content: [{ type: "text", text: "a.txt" }],
+					isError: false,
+					timestamp: AT + 2_000,
+				} as unknown as AgentMessage,
+				priced(assistant("One file: a.txt.", 2_000, 20, AT + 3_000), 0.45),
+			],
+		} as unknown as SessionContext);
+
+		const screen = createTestTerminal(() => ({ main: ctx.shell.transcript.blocks().map(block => block.node) }), {
+			columns: 120,
+			rows: 200,
+		})
+			.screen()
+			.map(line => line.trim());
+		// Each request row carries its own call's cost; the footer sums the turn.
+		expect(screen.filter(line => line === "$0.0042" || line === "$0.450")).toEqual(["$0.0042", "$0.450"]);
+		expect(screen).toContain("$0.45 this turn");
+	});
+
 	it("draws no request row when the selected request items have nothing to show", () => {
 		const ctx = createInteractiveModeContext({
 			settings: Settings.isolated({ "display.usage.items": ["turn.tokens", "request.cache"] }),

@@ -1005,6 +1005,7 @@ export const cfgDisplayUsageItems = register({
 			{ value: "request.cache", label: "Request cache", description: "Cache-read tokens" },
 			{ value: "request.ttft", label: "Request TTFT", description: "Time to first token" },
 			{ value: "request.rate", label: "Request speed", description: "Output tokens per second" },
+			{ value: "request.cost", label: "Request cost", description: "What this API call cost" },
 		],
 	},
 });

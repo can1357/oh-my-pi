@@ -17,6 +17,7 @@ import {
 	type RequestUsage,
 } from "../../../modes/view-model/overlays/usage-row";
 import { outputRate } from "../../../utils/token-rate";
+import { formatCost } from "../../../modes/view-model/overlays/agent-hub-renderer";
 import "../../styles/panels/usage-row";
 
 export interface UsageRowProps extends RequestUsage {
@@ -75,6 +76,8 @@ function sharedMetrics(props: RequestUsage): (UsageMetric & { readonly label?: s
 		metrics.push({ label: "cache", icon: "icon.cache", value: formatNumber(cacheRead) });
 	if (items.has("request.ttft") && ttftMs && ttftMs > 0)
 		metrics.push({ label: "ttft", icon: "icon.time", value: `${(ttftMs / 1000).toFixed(1)}s` });
+	const cost = usage.cost?.total;
+	if (items.has("request.cost") && cost !== undefined && cost > 0) metrics.push({ value: formatCost(cost) });
 	return metrics;
 }
 
