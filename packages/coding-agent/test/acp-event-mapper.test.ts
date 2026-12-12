@@ -13,6 +13,7 @@ import {
 	mapAgentSessionEventToAcpSessionUpdates,
 	mapToolKind,
 	normalizeReplayToolArguments,
+	buildUserMessageChunks,
 } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-event-mapper";
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -689,5 +690,16 @@ describe("ACP event mapper", () => {
 			const result = { content: [{ type: "text", text: "data" }], details: { resolvedPath: file } };
 			expect(one(end("read", result), { cwd: dir }).locations).toEqual([{ path: file }]);
 		});
+	});
+
+	it("names replayed audio and video, so an audio-only prompt still shows up", () => {
+		const chunks = buildUserMessageChunks("session-1", [
+			{ type: "audio", data: "QUFB", mimeType: "audio/wav", durationSeconds: 2 },
+			{ type: "video_data", data: "VklE", mimeType: "video/mp4" },
+		]);
+		expect(chunks.map(({ update }) => ("content" in update ? update.content : undefined))).toEqual([
+			{ type: "text", text: "[Audio: [audio/wav] 2.0s]" },
+			{ type: "text", text: "[Video: [video/mp4]]" },
+		]);
 	});
 });

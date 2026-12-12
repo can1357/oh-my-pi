@@ -1,7 +1,7 @@
 import * as os from "node:os";
 import * as path from "node:path";
 import { AgentBusyError, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AudioContent, ImageContent, Model, VideoDataContent } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { stripRawHttpRequestDiagnostics } from "@oh-my-pi/pi-ai/utils/http-inspector";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
@@ -124,6 +124,9 @@ import {
 	TTS_SPEED_OPTIONS,
 } from "../../tts/models";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
+import { isDirectNativeVideoMime } from "../../utils/video";
+import type { PromptClips, PromptMedia } from "../../session/agent-session-types";
+import { type FittedClips, fitPromptClips } from "../../session/prompt-clips";
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 import { createAcpClientBridge } from "./acp-client-bridge";
 import { AcpDisplayTerminals } from "./acp-display-terminals";
@@ -209,12 +212,6 @@ async function readAcpSessionHandles(): Promise<Record<string, string>> {
 	}
 }
 
-type AgentImageContent = {
-	type: "image";
-	data: string;
-	mimeType: string;
-};
-
 type PromptQueueState = {
 	promise: Promise<void>;
 	release: (() => void) | undefined;
@@ -228,6 +225,11 @@ type PromptQueueState = {
  * created and resolves the wire response `cancelled` without starting the run.
  */
 type PromptDispatchCancellation = { cancelled: boolean };
+
+/** What a client's prompt blocks carry, its clips fitted to the session's model. */
+interface PromptBlocks extends PromptMedia, PromptClips {
+	text: string;
+}
 
 type PromptTurnState = {
 	abortController: AbortController;
@@ -441,6 +443,8 @@ type ManagedSessionRecord = {
 	// inside the dispatch window). Marked by cancel(); consumed at slot
 	// creation so a stop never leaves a prompt streaming behind the client's back.
 	pendingPromptDispatches: Array<PromptDispatchCancellation>;
+	/** Aborts the clips being converted for this session; `session/cancel` and a close stop them. */
+	clipFittings: Set<AbortController>;
 	liveMessageId: string | undefined;
 	liveMessageProgress: { textEmitted: boolean; thoughtEmitted: boolean } | undefined;
 	toolArgsById: Map<string, unknown>;
@@ -1131,6 +1135,7 @@ export class AcpAgent implements Agent {
 				promptCapabilities: {
 					embeddedContext: true,
 					image: true,
+					audio: true,
 				},
 				sessionCapabilities: {
 					list: {},
@@ -1344,9 +1349,9 @@ export class AcpAgent implements Agent {
 					await previousTurn.cleanup;
 				}
 				if (record.planModelSync) await record.planModelSync;
+				const converted = await this.#convertPromptBlocks(record, params.prompt);
 				this.#throwIfRecordClosed(record);
 
-				const converted = this.#convertPromptBlocks(params.prompt);
 				const pendingPrompt = Promise.withResolvers<PromptResponse>();
 				record.promptTurn = {
 					abortController: new AbortController(),
@@ -1373,7 +1378,7 @@ export class AcpAgent implements Agent {
 				// queued behind a cancelled predecessor): settle the wire
 				// response cancelled instead of starting a run the client
 				// has already stopped.
-				if (cancellation.cancelled) {
+				if (cancellation.cancelled || !converted) {
 					const cleanup = this.#beginCancelCleanup(record, record.promptTurn);
 					// Observe the cleanup barrier: an abort that hangs past the timeout
 					// closes the managed session instead of surfacing an unhandled rejection
@@ -1394,7 +1399,7 @@ export class AcpAgent implements Agent {
 				// failure for the wire instead of letting transport.ts wrap it as a generic
 				// -32603 internal error.
 				const owningTurn = record.promptTurn;
-				this.#runPromptOrCommand(record, converted.text, converted.images).catch((error: unknown) => {
+				this.#runPromptOrCommand(record, converted).catch((error: unknown) => {
 					if (!this.#ownsSettlement(record, owningTurn)) {
 						logger.debug("ACP prompt run rejected after cancel/supersede", { error });
 						return;
@@ -1504,9 +1509,10 @@ export class AcpAgent implements Agent {
 		}
 	}
 
-	async #runPromptOrCommand(record: ManagedSessionRecord, text: string, images: AgentImageContent[]): Promise<void> {
+	async #runPromptOrCommand(record: ManagedSessionRecord, prompt: PromptBlocks): Promise<void> {
+		const { text, omitted, images, audios, videos } = prompt;
 		const promptTurn = record.promptTurn;
-		const skillResult = await this.#tryRunSkillCommand(record, text, images);
+		const skillResult = await this.#tryRunSkillCommand(record, prompt);
 		if (skillResult || !this.#ownsSettlement(record, promptTurn)) {
 			return;
 		}
@@ -1579,10 +1585,17 @@ export class AcpAgent implements Agent {
 			},
 		});
 		if (!this.#ownsSettlement(record, promptTurn)) return;
+		const promptOptions = {
+			images,
+			typedText: text,
+			...(audios?.length ? { audios } : {}),
+			...(videos?.length ? { videos } : {}),
+			...(omitted?.length ? { omitted } : {}),
+		};
 		if (builtinResult !== false) {
 			if ("prompt" in builtinResult) {
 				const residualBaseline = new Set(record.extensionUserMessageTasks);
-				const residualAgentInvoked = await record.session.prompt(builtinResult.prompt, { images });
+				const residualAgentInvoked = await record.session.prompt(builtinResult.prompt, promptOptions);
 				// A residual prompt can itself resolve locally (extension command,
 				// custom-TS command, file prompt template). No agent turn means no
 				// `agent_end`, so the prompt turn must be settled here — same pairing
@@ -1604,7 +1617,7 @@ export class AcpAgent implements Agent {
 		}
 
 		const extensionPromptBaseline = new Set(record.extensionUserMessageTasks);
-		const agentInvoked = await record.session.prompt(text, { images });
+		const agentInvoked = await record.session.prompt(text, promptOptions);
 		// Extension and custom-TS commands are handled locally inside session.prompt().
 		// An ACP extension command can still call pi.sendUserMessage(), which starts
 		// an async nested prompt through the extension runtime. Keep the ACP turn
@@ -1618,15 +1631,11 @@ export class AcpAgent implements Agent {
 		}
 	}
 
-	async #tryRunSkillCommand(
-		record: ManagedSessionRecord,
-		text: string,
-		images: AgentImageContent[],
-	): Promise<boolean> {
+	async #tryRunSkillCommand(record: ManagedSessionRecord, prompt: PromptBlocks): Promise<boolean> {
 		if (!record.session.skillsSettings?.enableSkillCommands) {
 			return false;
 		}
-		const parsed = parseSkillInvocation(text, [text]);
+		const parsed = parseSkillInvocation(prompt.text, [prompt.text]);
 		if (!parsed) {
 			return false;
 		}
@@ -1635,7 +1644,7 @@ export class AcpAgent implements Agent {
 			return false;
 		}
 		const built = await record.session.buildUserSkillPrompt(skill, parsed);
-		await record.session.promptCustomMessage(createSkillPromptMessage(built, { images }), {
+		await record.session.promptCustomMessage(createSkillPromptMessage(built, prompt), {
 			streamingBehavior: "steer",
 		});
 		return true;
@@ -1649,6 +1658,7 @@ export class AcpAgent implements Agent {
 		for (const cancellation of record.pendingPromptDispatches) {
 			cancellation.cancelled = true;
 		}
+		for (const fitting of record.clipFittings) fitting.abort();
 		const promptTurn = record.promptTurn;
 		// A turn whose cancel cleanup is still unwinding counts as in
 		// flight: a repeated cancel notification must reuse that barrier
@@ -1922,14 +1932,23 @@ export class AcpAgent implements Agent {
 		this.#throwIfRecordClosed(record);
 
 		const promptBlocks = toSteeringPromptBlocks(params.prompt);
-		const converted = this.#convertPromptBlocks(promptBlocks);
-		if (converted.text.length === 0 && converted.images.length === 0) {
+		const queue = steeringQueueFromMeta(params._meta);
+		const converted = await this.#convertPromptBlocks(record, promptBlocks);
+		this.#throwIfRecordClosed(record);
+		// Cancelled while its clips were converted: like a steer in the abort window, the host keeps its content.
+		if (!converted) return { outcome: "promptRequired", queue };
+		const { text, images, audios, videos, omitted } = converted;
+		if (!text && !images?.length && !audios?.length && !videos?.length && !omitted?.length) {
 			throw RequestError.invalidParams({ method: SESSION_STEERING_METHOD }, "prompt is empty");
 		}
-		const queue = steeringQueueFromMeta(params._meta);
 
 		try {
-			const admitted = await record.session.joinActiveTurn(converted.text, converted.images, { queue });
+			const admitted = await record.session.joinActiveTurn(text, images, {
+				queue,
+				...(audios?.length ? { audios } : {}),
+				...(videos?.length ? { videos } : {}),
+				...(omitted?.length ? { omitted } : {}),
+			});
 			if (!admitted) {
 				// Not admitted only when no client prompt owns the turn:
 				// idle (nothing to inject into — the host resubmits
@@ -2164,6 +2183,7 @@ export class AcpAgent implements Agent {
 			extensionsConfigured: false,
 			closedError: undefined,
 			pendingPromptDispatches: [],
+			clipFittings: new Set(),
 			extensionUserMessageTasks: new Set(),
 			lifetimeUnsubscribe: undefined,
 			commandMetadataUnsubscribe: undefined,
@@ -2652,9 +2672,18 @@ export class AcpAgent implements Agent {
 		}
 	}
 
-	#convertPromptBlocks(blocks: PromptRequest["prompt"]): { text: string; images: AgentImageContent[] } {
+	/**
+	 * Split ACP prompt blocks into text and media, with the clips fitted to the session's model. Undefined when
+	 * `session/cancel` or a close stopped the conversion.
+	 */
+	async #convertPromptBlocks(
+		record: ManagedSessionRecord,
+		blocks: PromptRequest["prompt"],
+	): Promise<PromptBlocks | undefined> {
 		const textParts: string[] = [];
-		const images: AgentImageContent[] = [];
+		const images: ImageContent[] = [];
+		const audios: AudioContent[] = [];
+		const videos: VideoDataContent[] = [];
 		for (const block of blocks) {
 			switch (block.type) {
 				case "text":
@@ -2668,7 +2697,7 @@ export class AcpAgent implements Agent {
 					// blocks reach here without the `_session/steering`
 					// validation, and a mixed shape (a string blob plus a
 					// non-string text key) would otherwise inject the raw
-					// field value as text instead of the image. The `in`
+					// field value as text instead of the media payload. The `in`
 					// checks narrow the union; the typeof checks keep a
 					// malformed arm from winning it.
 					if ("text" in block.resource && typeof block.resource.text === "string") {
@@ -2676,14 +2705,22 @@ export class AcpAgent implements Agent {
 					} else if (
 						"blob" in block.resource &&
 						typeof block.resource.blob === "string" &&
-						typeof block.resource.mimeType === "string" &&
-						block.resource.mimeType.startsWith("image/")
+						typeof block.resource.mimeType === "string"
 					) {
-						// `embeddedContext: true` covers both text and blob resources, but
-						// blobs aren't directly consumable by the LLM. Route image blobs
-						// to the images array so the user's intent survives; everything
-						// else falls back to the URI placeholder below.
-						images.push({ type: "image", data: block.resource.blob, mimeType: block.resource.mimeType });
+						const baseMime = block.resource.mimeType.split(";", 1)[0].trim().toLowerCase();
+						if (baseMime.startsWith("image/")) {
+							// `embeddedContext: true` covers both text and blob resources, but
+							// blobs aren't directly consumable by the LLM. Route supported
+							// image/audio/video blobs to their attachment arrays so the user's
+							// intent survives; everything else falls back to the URI placeholder.
+							images.push({ type: "image", data: block.resource.blob, mimeType: baseMime });
+						} else if (baseMime.startsWith("audio/")) {
+							audios.push({ type: "audio", data: block.resource.blob, mimeType: baseMime });
+						} else if (isDirectNativeVideoMime(baseMime)) {
+							videos.push({ type: "video_data", data: block.resource.blob, mimeType: baseMime });
+						} else {
+							textParts.push(`[embedded resource: ${block.resource.uri}]`);
+						}
 					} else {
 						textParts.push(`[embedded resource: ${block.resource.uri}]`);
 					}
@@ -2692,14 +2729,24 @@ export class AcpAgent implements Agent {
 					textParts.push(block.title ?? block.name ?? block.uri);
 					break;
 				case "audio":
-					textParts.push("[audio omitted]");
+					audios.push({ type: "audio", data: block.data, mimeType: block.mimeType });
 					break;
 			}
 		}
-		return {
-			text: textParts.join("\n\n").trim(),
-			images,
-		};
+		const text = textParts.join("\n\n").trim();
+		if (audios.length === 0 && videos.length === 0) return { text, images };
+		const fitting = new AbortController();
+		record.clipFittings.add(fitting);
+		let fitted: FittedClips;
+		try {
+			fitted = await fitPromptClips(record.session, { audios, videos }, fitting.signal);
+		} catch (error) {
+			if (fitting.signal.aborted) return undefined;
+			throw error;
+		} finally {
+			record.clipFittings.delete(fitting);
+		}
+		return fitting.signal.aborted ? undefined : { text, images, ...fitted };
 	}
 
 	async #pushConfigOptionUpdate(record: ManagedSessionRecord): Promise<void> {
@@ -3823,6 +3870,7 @@ export class AcpAgent implements Agent {
 
 	async #closeManagedSession(sessionId: string, record: ManagedSessionRecord): Promise<void> {
 		record.closedError ??= RequestError.resourceNotFound(sessionId);
+		for (const fitting of record.clipFittings) fitting.abort();
 		this.#sessions.delete(sessionId);
 		await this.#cancelPromptForClose(record);
 		await this.#disposeSessionRecord(record);
@@ -3885,6 +3933,7 @@ export class AcpAgent implements Agent {
 				records.map(async ([sessionId, record]) => {
 					try {
 						record.closedError ??= RequestError.resourceNotFound(sessionId);
+						for (const fitting of record.clipFittings) fitting.abort();
 						await this.#cancelPromptForClose(record, abortReason);
 						await this.#disposeSessionRecord(record, reason);
 					} catch (error) {

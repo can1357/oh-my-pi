@@ -562,6 +562,8 @@ export async function prepareAudioContent(
 		target?: AudioInputTarget;
 		/** Prepare only `[startSec, endSec)` of the recording. */
 		range?: { readonly startSec: number; readonly endSec: number };
+		/** The file's bytes as base64, when the caller has them: sent instead of reading and encoding the file again. */
+		base64?: string;
 		/** Extract waveform peaks for UI rendering (default true; clips never get them). */
 		waveform?: boolean;
 	},
@@ -588,14 +590,19 @@ export async function prepareAudioContent(
 	const sourceMime = detected === undefined ? undefined : canonicalAudioMime(detected);
 	const accepted = sourceMime !== undefined && target.accepts(sourceMime);
 	const withWaveform = options?.waveform !== false && !range;
-	const finish = async (bytes: Buffer, mimeType: string, transcoded: boolean): Promise<PreparedAudioResult> => {
+	const finish = async (
+		bytes: Buffer | string,
+		mimeType: string,
+		transcoded: boolean,
+	): Promise<PreparedAudioResult> => {
+		const pcmSource = transcoded || typeof bytes === "string" ? undefined : bytes;
 		const waveform = withWaveform
-			? await extractAudioWaveform(absolutePath, AUDIO_WAVEFORM_BINS, signal, transcoded ? undefined : bytes)
+			? await extractAudioWaveform(absolutePath, AUDIO_WAVEFORM_BINS, signal, pcmSource)
 			: undefined;
 		return {
 			audio: {
 				type: "audio",
-				data: bytes.toBase64(),
+				data: typeof bytes === "string" ? bytes : bytes.toBase64(),
 				mimeType,
 				...(durationSec !== undefined ? { durationSeconds: durationSec } : {}),
 				...(options?.sourcePath ? { sourcePath: options.sourcePath } : {}),
@@ -609,7 +616,8 @@ export async function prepareAudioContent(
 	// A standalone audio file holds nothing but audio; other containers (`.mp4`, `.mkv`) may carry video or cover art.
 	const standalone = isAudioPath(absolutePath) || sourceMime === "audio/webm";
 	if (!range && standalone && accepted && inlineDataUrlLength(sourceMime, byteSize) <= target.maxEncodedBytes) {
-		return await finish(Buffer.from(await Bun.file(absolutePath).arrayBuffer()), sourceMime, false);
+		const verbatim = options?.base64 ?? Buffer.from(await Bun.file(absolutePath).arrayBuffer());
+		return await finish(verbatim, sourceMime, false);
 	}
 
 	if (!findMediaBinary("ffmpeg")) {
@@ -695,7 +703,7 @@ export async function prepareAudioContent(
 export async function prepareAudioBytes(
 	bytes: Uint8Array,
 	mimeType: string,
-	options: { target: AudioInputTarget; signal?: AbortSignal; sourcePath?: string },
+	options: { target: AudioInputTarget; signal?: AbortSignal; sourcePath?: string; base64?: string },
 ): Promise<PreparedAudioResult> {
 	const canonical = canonicalAudioMime(mimeType);
 	const { target } = options;
@@ -725,6 +733,7 @@ export async function prepareAudioBytes(
 			sourcePath: options.sourcePath,
 			mimeType: canonical,
 			target,
+			base64: options.base64,
 			waveform: false,
 		});
 	} finally {

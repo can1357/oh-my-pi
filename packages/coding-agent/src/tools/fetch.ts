@@ -5,9 +5,16 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import { getEnvApiKey, type ImageContent, type TextContent } from "@oh-my-pi/pi-ai";
+import {
+	type AudioContent,
+	getEnvApiKey,
+	type Model,
+	type UserContentBlock,
+	type VideoDataContent,
+} from "@oh-my-pi/pi-ai";
 import { resolveApiKeyOnce } from "@oh-my-pi/pi-ai/auth-retry";
 import { resolveXaiBaseUrl, XAI_DEFAULT_BASE_URL } from "@oh-my-pi/pi-ai/providers/xai-base-url";
+import { sendsAudioInputOnWire, sendsVideoInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { notebookToEditableText, type ReaderRemoteBackend } from "@oh-my-pi/pi-natives";
 import { $env, errorMessage, formatBytes, openSqliteReader, USER_AGENT } from "@oh-my-pi/pi-utils";
 import {
@@ -20,6 +27,7 @@ import {
 } from "@oh-my-pi/pi-utils/ar";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { Settings } from "../config/settings";
+import { isGeminiFilesUploadEnabled } from "../blob-broker/settings";
 import type { ToolSession } from "../sdk";
 import { URL_SEARCH_DIR } from "../session/artifacts-dir-entries";
 import { DEFAULT_MAX_BYTES, truncateHead, truncateHeadBytes } from "./streaming-output";
@@ -27,6 +35,18 @@ import { webpExclusionForModel } from "../utils/image-input";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
 import { resolveGitlabApiToken } from "../utils/gitlab";
 import { redactUrlForLog } from "../utils/redact-url";
+import { TempDir } from "@oh-my-pi/pi-utils/temp";
+import { canonicalAudioMime, knownAudioFormat } from "@oh-my-pi/pi-ai/utils/audio-mime";
+import { assertVideoFits } from "../session/prompt-clips";
+import { audioMimeForPath } from "../utils/audio-preview";
+import { AudioError, AudioSizeLimitError, audioInputTargetForModel, prepareAudioBytes } from "../utils/audio";
+import {
+	DIRECT_NATIVE_VIDEO_MIMES,
+	MediaSizeLimitError,
+	probeVideo,
+	VideoError,
+	videoMimeForPath,
+} from "../utils/video";
 import { CONVERTIBLE_EXTENSIONS } from "../utils/markit";
 import { configuredFirecrawlBaseUrl, findFirecrawlApiKey } from "../web/firecrawl";
 import { findParallelApiKey } from "../web/parallel";
@@ -95,13 +115,16 @@ interface FetchImagePayload {
 	mimeType: string;
 }
 
-type FetchRenderResult = RenderResult & { image?: FetchImagePayload };
+type FetchMediaPayload = AudioContent | VideoDataContent;
+type FetchRenderResult = RenderResult & { image?: FetchImagePayload; media?: FetchMediaPayload };
 
 /** The request identity every rendered result carries. */
 type ResultBase = Pick<RenderResult, "url" | "finalUrl" | "fetchedAt" | "notes">;
 
 interface RenderContext {
 	session: ToolSession;
+	/** Text is all the caller uses, so audio and video bodies are not downloaded. */
+	textOnly?: boolean;
 	raw: boolean;
 	timeout: number;
 	signal: AbortSignal | undefined;
@@ -203,10 +226,69 @@ function archiveFormatHint(mime: string, extensionHint: string): ArchiveFormat |
 	return ARCHIVE_FORMAT_HINTS.find(([, hints]) => hints.includes(extensionHint) || hints.includes(mime))?.[0];
 }
 
-/** Audio and video have no converter; report their MIME without downloading the body. */
-function shouldSkipBodyDownload(contentType: string): boolean {
+function takesMedia(kind: "audio" | "video", model: Model | undefined): model is Model {
+	return model !== undefined && (kind === "audio" ? sendsAudioInputOnWire(model) : sendsVideoInputOnWire(model));
+}
+
+/** What a video block says about its clip, or `{}` for audio; undefined when `bytes` hold no `kind` ffprobe can read. */
+async function probeMediaBytes(
+	bytes: Uint8Array,
+	kind: "audio" | "video",
+	signal: AbortSignal | undefined,
+): Promise<Pick<VideoDataContent, "durationSeconds" | "width" | "height" | "hasAudio"> | undefined> {
+	const tmp = await TempDir.create("@pi-fetch-media-");
+	try {
+		// No extension: ffprobe must recognize the content, not trust the server's label.
+		const file = tmp.join("payload");
+		await Bun.write(file, bytes);
+		const meta = await probeVideo(file, signal);
+		if (kind === "audio") return meta.hasAudio ? {} : undefined;
+		if (meta.videoCodec === undefined) return undefined;
+		return {
+			...(meta.durationSec !== undefined ? { durationSeconds: meta.durationSec } : {}),
+			...(meta.width !== undefined ? { width: meta.width } : {}),
+			...(meta.height !== undefined ? { height: meta.height } : {}),
+			hasAudio: meta.hasAudio,
+		};
+	} catch (error) {
+		if (signal?.aborted) throw new ToolAbortError();
+		if (error instanceof VideoError) return undefined;
+		throw error;
+	} finally {
+		await tmp.remove().catch(() => {});
+	}
+}
+
+/** Skip downloading audio/video bodies unless the MIME type can be inlined on the active model wire. */
+function shouldSkipBodyDownload(contentType: string, model?: Model): boolean {
 	const mime = normalizeMime(contentType);
-	return mime.startsWith("audio/") || mime.startsWith("video/");
+	if (knownAudioFormat(mime)) return !takesMedia("audio", model);
+	if (DIRECT_NATIVE_VIDEO_MIMES.has(mime)) return !takesMedia("video", model);
+	if (mime.startsWith("audio/") || mime.startsWith("video/")) return true;
+	return false;
+}
+
+function resolveMediaKindAndMime(
+	mime: string,
+	extensionHint: string,
+	model?: Model,
+): { kind: "audio" | "video"; mimeType: string } | null {
+	if (knownAudioFormat(mime)) return { kind: "audio", mimeType: canonicalAudioMime(mime) };
+	if (DIRECT_NATIVE_VIDEO_MIMES.has(mime)) return { kind: "video", mimeType: mime };
+	const generic =
+		mime.length === 0 || mime === "application/octet-stream" || mime === "binary/octet-stream" || mime === "unknown";
+	if (!generic || !extensionHint) return null;
+	const probeName = `file${extensionHint}`;
+	const videoMime = videoMimeForPath(probeName);
+	const audioMime = audioMimeForPath(probeName);
+	if (videoMime && DIRECT_NATIVE_VIDEO_MIMES.has(videoMime) && audioMime) {
+		if (takesMedia("video", model)) return { kind: "video", mimeType: videoMime };
+		if (takesMedia("audio", model)) return { kind: "audio", mimeType: audioMime };
+		return { kind: "video", mimeType: videoMime };
+	}
+	if (videoMime && DIRECT_NATIVE_VIDEO_MIMES.has(videoMime)) return { kind: "video", mimeType: videoMime };
+	if (audioMime) return { kind: "audio", mimeType: audioMime };
+	return null;
 }
 
 function sampleLooksBinary(text: string): boolean {
@@ -386,7 +468,9 @@ async function renderBinaryPayload(
 /** Fetch a URL through the native reader and render it to text (or an inline image). */
 async function renderUrl(url: string, ctx: RenderContext): Promise<FetchRenderResult> {
 	const { session, raw, timeout, signal } = ctx;
-	const excludeWebP = webpExclusionForModel(session.getActiveModel?.());
+	const activeModel = session.getActiveModel?.();
+	const mediaModel = ctx.textOnly ? undefined : activeModel;
+	const excludeWebP = webpExclusionForModel(activeModel);
 	const fetchedAt = new Date().toISOString();
 	if (signal?.aborted) throw new ToolAbortError();
 
@@ -413,7 +497,7 @@ async function renderUrl(url: string, ctx: RenderContext): Promise<FetchRenderRe
 		timeoutMs: timeout * 1000,
 		signal,
 		fetch: session.fetch,
-		skipBody: shouldSkipBodyDownload,
+		skipBody: contentType => shouldSkipBodyDownload(contentType, mediaModel),
 	});
 	const base: ResultBase = { url, finalUrl: output.url || url, fetchedAt, notes: output.notes };
 	const contentType = output.responseHeaders.find(({ name }) => name.toLowerCase() === "content-type")?.value;
@@ -421,7 +505,7 @@ async function renderUrl(url: string, ctx: RenderContext): Promise<FetchRenderRe
 	if (output.status === 204) {
 		return result({ ...base, notes: [...base.notes, "HTTP 204 No Content"] }, mime, "no-content", "");
 	}
-	if (output.kind === "blob") return renderBlob(base, output, ctx, { excludeWebP });
+	if (output.kind === "blob") return renderBlob(base, output, ctx, { excludeWebP, model: mediaModel });
 	const wall = output.verdict === "wall";
 	if (output.kind === "failed" || (wall && !raw)) {
 		// The reader's notes already name the failure: HTTP status, wall and transport cause.
@@ -437,12 +521,12 @@ async function renderBlob(
 	base: ResultBase,
 	output: ReadOutput,
 	ctx: RenderContext,
-	{ excludeWebP }: { excludeWebP?: true },
+	{ excludeWebP, model }: { excludeWebP?: true; model?: Model },
 ): Promise<FetchRenderResult> {
 	const { finalUrl, notes } = base;
 	const mime = normalizeMime(output.mime ?? "");
 	const bytes = output.bytes;
-	if (!bytes || output.truncated || (bytes.byteLength === 0 && shouldSkipBodyDownload(mime))) {
+	if (!bytes || output.truncated || (bytes.byteLength === 0 && shouldSkipBodyDownload(mime, model))) {
 		const notice = binaryResult(base, mime, "binary", buildBinaryNotice(finalUrl, mime));
 		return { ...notice, truncated: output.truncated ?? false };
 	}
@@ -493,19 +577,72 @@ async function renderBlob(
 		notes.push(
 			`Image MIME type ${imageMimeType} is unsupported for inline model serialization; returning text metadata only`,
 		);
-	} else if (markitExt) {
-		const converted = await convertWithMarkit(bytes, markitExt, ctx.timeout, ctx.signal);
-		if (converted.ok && converted.content.trim().length > 50) {
-			notes.push("Converted with markit");
-			return binaryResult(base, mime, "markit", converted.content);
+	} else {
+		const mediaSpec = resolveMediaKindAndMime(mime, extHint, model);
+		if (mediaSpec && takesMedia(mediaSpec.kind, model)) {
+			const probed = await probeMediaBytes(bytes, mediaSpec.kind, ctx.signal);
+			if (!probed) {
+				notes.push(
+					`The body labeled ${mediaSpec.mimeType} could not be read as ${mediaSpec.kind}, so it is not attached`,
+				);
+				return renderBinaryPayload(base, mime, extHint, bytes);
+			}
+			const allowGeminiFilesUpload = ctx.session.settings ? isGeminiFilesUploadEnabled(ctx.session.settings) : false;
+			if (mediaSpec.kind === "audio") {
+				const target = audioInputTargetForModel(model, { allowGeminiFilesUpload });
+				const fetched = `Fetched audio content (${mediaSpec.mimeType}, ${formatBytes(bytes.byteLength)})`;
+				try {
+					const prepared = await prepareAudioBytes(bytes, mediaSpec.mimeType, { target, signal: ctx.signal });
+					const { audio } = prepared;
+					const note = prepared.transcoded ? `, transcoded to ${audio.mimeType} for ${target.label}` : "";
+					return { ...binaryResult(base, audio.mimeType, "audio", `${fetched}${note}.`), media: audio };
+				} catch (error) {
+					if (ctx.signal?.aborted) throw new ToolAbortError();
+					if (!(error instanceof AudioError)) throw error;
+					notes.push(error.message);
+					const method = error instanceof AudioSizeLimitError ? "audio-too-large" : "audio-unsupported";
+					return binaryResult(
+						base,
+						mediaSpec.mimeType,
+						method,
+						`${fetched}, but it cannot be inlined: ${error.message}`,
+					);
+				}
+			}
+			try {
+				assertVideoFits(bytes.byteLength, model, { allowGeminiFilesUpload });
+			} catch (error) {
+				if (!(error instanceof MediaSizeLimitError)) throw error;
+				notes.push(error.message);
+				const content = `Fetched video content (${mediaSpec.mimeType}), but it is too large (${formatBytes(bytes.byteLength)}) to inline.`;
+				return binaryResult(base, mediaSpec.mimeType, "video-too-large", content);
+			}
+			const content = `Fetched video content (${mediaSpec.mimeType}, ${formatBytes(bytes.byteLength)}).`;
+			const media: VideoDataContent = {
+				type: "video_data",
+				data: Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toBase64(),
+				mimeType: mediaSpec.mimeType,
+				...probed,
+			};
+			return {
+				...binaryResult(base, mediaSpec.mimeType, mediaSpec.kind, content),
+				media,
+			};
 		}
-		notes.push(
-			converted.ok
-				? "markit conversion produced no usable output"
-				: converted.error
-					? `markit conversion failed: ${converted.error}`
-					: "markit conversion failed",
-		);
+		if (markitExt) {
+			const converted = await convertWithMarkit(bytes, markitExt, ctx.timeout, ctx.signal);
+			if (converted.ok && converted.content.trim().length > 50) {
+				notes.push("Converted with markit");
+				return binaryResult(base, mime, "markit", converted.content);
+			}
+			notes.push(
+				converted.ok
+					? "markit conversion produced no usable output"
+					: converted.error
+						? `markit conversion failed: ${converted.error}`
+						: "markit conversion failed",
+			);
+		}
 	}
 	return renderBinaryPayload(base, mime, extHint, bytes);
 }
@@ -515,6 +652,7 @@ export interface ReadUrlEntry {
 	artifactPath?: string;
 	details: ReadUrlToolDetails;
 	image?: FetchImagePayload;
+	media?: FetchMediaPayload;
 	output: string;
 	content: string;
 }
@@ -534,13 +672,13 @@ export async function fetchReadUrl(
 	session: ToolSession,
 	params: { path: string; raw?: boolean },
 	signal?: AbortSignal,
-	options?: { ensureArtifact?: boolean },
+	options?: { ensureArtifact?: boolean; textOnly?: boolean },
 ): Promise<ReadUrlEntry> {
 	const { path: url, raw = false } = params;
 	const timeout = clampTimeout("fetch", 30, cfgToolsMaxTimeout.get(session.settings));
 	if (signal?.aborted) throw new ToolAbortError();
 
-	const ctx: RenderContext = { session, raw, timeout, signal };
+	const ctx: RenderContext = { session, raw, timeout, signal, textOnly: options?.textOnly };
 	let result =
 		(raw ? null : ((await renderUrlArchiveMember(url, ctx)) ?? (await renderUrlJsonQuery(url, ctx)))) ??
 		(await renderUrl(url, ctx));
@@ -571,6 +709,7 @@ export async function fetchReadUrl(
 			notes: result.notes,
 		},
 		image: result.image,
+		media: result.media,
 		output,
 		content: result.content,
 	};
@@ -665,7 +804,7 @@ export async function materializeReadUrlToFile(
 	signal?: AbortSignal,
 ): Promise<{ path: string; details: ReadUrlToolDetails }> {
 	if (!cfgFetchEnabled.get(session.settings)) throw new ToolError("URL reads are disabled by settings.");
-	const { content, details } = await fetchReadUrl(session, params, signal);
+	const { content, details } = await fetchReadUrl(session, params, signal, { textOnly: true });
 	// A failed fetch is not an empty document: searching it would report a false miss.
 	if (isFailedReadUrlMethod(details.method)) {
 		const target = redactUrlForLog(details.url, "omit") + (params.raw ? ":raw" : "");
@@ -721,10 +860,9 @@ export async function readUrlEntryResult(
 		...entry.details,
 		truncated: Boolean(entry.details.truncated || needsArtifact),
 	};
-	const content: Array<TextContent | ImageContent> = [
-		{ type: "text", text: needsArtifact ? truncation.content : entry.output },
-	];
+	const content: UserContentBlock[] = [{ type: "text", text: needsArtifact ? truncation.content : entry.output }];
 	if (entry.image) content.push({ type: "image", data: entry.image.data, mimeType: entry.image.mimeType });
+	if (entry.media) content.push(entry.media);
 
 	const builder = toolResult(details).content(content).sourceUrl(details.finalUrl);
 	if (needsArtifact) builder.truncation(truncation, { direction: "head", artifactId });

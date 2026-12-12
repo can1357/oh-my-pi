@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AudioContent, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent, TextContent, VideoDataContent } from "@oh-my-pi/pi-ai";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import type { PromptFollowUp } from "./agent-session-types";
 
@@ -8,9 +8,10 @@ export interface PreparedFollowUp {
 	modelText: string;
 	rawText: string;
 	richText?: readonly RichTextPart[];
-	content: (TextContent | ImageContent | AudioContent)[];
+	content: (TextContent | ImageContent | AudioContent | VideoDataContent)[];
 	images?: readonly ImageContent[];
 	audios?: readonly AudioContent[];
+	videos?: readonly VideoDataContent[];
 	attachments: readonly AgentMessage[];
 }
 

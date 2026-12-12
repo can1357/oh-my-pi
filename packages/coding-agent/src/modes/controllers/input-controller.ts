@@ -1621,20 +1621,17 @@ export class InputController {
 
 	async #runInputHandlers(
 		text: string,
-		images?: ImageContent[],
-		imageLinks?: (string | undefined)[],
+		attachments: DraftAttachments,
 		richText?: readonly RichTextPart[],
-	): Promise<
-		| {
-				text: string;
-				images?: ImageContent[];
-				imageLinks?: (string | undefined)[];
-				richText?: readonly RichTextPart[];
-		  }
-		| undefined
-	> {
+	): Promise<(DraftAttachments & { text: string; richText?: readonly RichTextPart[] }) | undefined> {
+		let { images, imageLinks, audios, audioLinks } = attachments;
 		const masked = this.ctx.session.obfuscator?.obfuscate(text) ?? text;
-		const result = await this.ctx.session.extensionRunner?.emitInput(masked, images, "interactive");
+		const result = await this.ctx.session.extensionRunner?.emitInput({
+			text: masked,
+			images,
+			audios,
+			source: "interactive",
+		});
 		if (result?.handled) return undefined;
 		if (result?.text !== undefined && result.text !== masked) {
 			text = result.text.trim();
@@ -1645,8 +1642,12 @@ export class InputController {
 			images = result.images;
 			imageLinks = await materializeImageChipLinks(images, this.ctx.sessionManager);
 		}
-		if (!text && !images?.length && !richText?.length) return undefined;
-		return { text, images, imageLinks, richText };
+		if (result?.audios !== undefined) {
+			audios = result.audios;
+			audioLinks = undefined;
+		}
+		if (!text && !images?.length && !audios?.length && !richText?.length) return undefined;
+		return { text, images, imageLinks, audios, audioLinks, richText };
 	}
 
 	setupEditorSubmitHandler(): void {
@@ -1656,8 +1657,8 @@ export class InputController {
 			const submittedAudios = [...this.ctx.composer.pendingAudios];
 			const captured = this.#captureDraft(raw.trim(), document);
 			let { text, richText, images: inputImages, imageLinks: inputImageLinks } = captured;
-			const { audios: inputAudios, audioLinks: inputAudioLinks } = captured;
-			// The submission's attachments as they stand: the input hooks below may replace its images.
+			let { audios: inputAudios, audioLinks: inputAudioLinks } = captured;
+			// The submission's attachments as they stand: the input hooks below may replace them.
 			const attachments = (): DraftAttachments => ({
 				images: inputImages,
 				imageLinks: inputImageLinks,
@@ -1837,7 +1838,7 @@ export class InputController {
 				// A startup-deferred extension's input hook must see the first submission.
 				if (this.ctx.session.hasPendingDeferredExtensions) await this.ctx.session.loadDeferredExtensions();
 				if (runner?.hasHandlers("input")) {
-					const input = await this.#runInputHandlers(text, inputImages, inputImageLinks, richText);
+					const input = await this.#runInputHandlers(text, attachments(), richText);
 					if (!input) {
 						// The handler consumed the submission. The editor text was reset
 						// before this callback ran, so anything in it now is a newer draft;
@@ -1846,6 +1847,7 @@ export class InputController {
 						return;
 					}
 					({ text, richText, images: inputImages, imageLinks: inputImageLinks } = input);
+					({ audios: inputAudios, audioLinks: inputAudioLinks } = input);
 					hasInputImages = (inputImages?.length ?? 0) > 0;
 				}
 			} finally {
@@ -2962,9 +2964,8 @@ export class InputController {
 		if (this.ctx.composer.afterAttachments(() => void this.handleFollowUp())) return;
 		const composer = this.ctx.composer;
 		const captured = this.#captureDraft(composer.expandedText().trim(), composer.richText());
-		let { text, richText, images, imageLinks } = captured;
-		const { audios, audioLinks } = captured;
-		// The submission's attachments as they stand: the input hooks below may replace its images.
+		let { text, richText, images, imageLinks, audios, audioLinks } = captured;
+		// The submission's attachments as they stand: the input hooks below may replace them.
 		const attachments = (): DraftAttachments => ({ images, imageLinks, audios, audioLinks });
 		if (!text && !images && !audios && !richText?.length) return;
 
@@ -2998,9 +2999,9 @@ export class InputController {
 				if (this.ctx.session.hasPendingDeferredExtensions) await this.ctx.session.loadDeferredExtensions();
 				if (this.ctx.session.extensionRunner?.hasHandlers("input")) {
 					try {
-						const input = await this.#runInputHandlers(text, images, imageLinks, richText);
+						const input = await this.#runInputHandlers(text, attachments(), richText);
 						if (!input) return;
-						({ text, richText, images, imageLinks } = input);
+						({ text, richText, images, imageLinks, audios, audioLinks } = input);
 					} catch (error) {
 						restoreDetachedDraft(this.ctx.composer, richText ?? text, attachments());
 						this.ctx.showError(error instanceof Error ? error.message : String(error));

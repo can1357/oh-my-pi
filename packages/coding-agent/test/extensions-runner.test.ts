@@ -2986,15 +2986,21 @@ describe("ExtensionRunner", () => {
 			bareRunner([inlineExtension("input-transform", { input: handlers })]);
 
 		it("applies image-only removal independently of text and omits unchanged images from a text-only result", async () => {
-			expect(await inputRunner(() => ({ images: [] })).emitInput("keep text", [image], "interactive")).toEqual({
+			expect(
+				await inputRunner(() => ({ images: [] })).emitInput({
+					text: "keep text",
+					images: [image],
+					source: "interactive",
+				}),
+			).toEqual({
 				images: [],
 			});
 			expect(
-				await inputRunner(event => ({ text: event.text.toUpperCase() })).emitInput(
-					"rewrite me",
-					[image],
-					"interactive",
-				),
+				await inputRunner(event => ({ text: event.text.toUpperCase() })).emitInput({
+					text: "rewrite me",
+					images: [image],
+					source: "interactive",
+				}),
 			).toEqual({ text: "REWRITE ME" });
 		});
 
@@ -3007,7 +3013,7 @@ describe("ExtensionRunner", () => {
 					return {};
 				},
 			);
-			expect(await runner.emitInput("original text", [image], "rpc")).toEqual({});
+			expect(await runner.emitInput({ text: "original text", images: [image], source: "rpc" })).toEqual({});
 			expect(nextEvent?.text).toBe("original text");
 			expect(nextEvent?.images).toEqual([image]);
 		});

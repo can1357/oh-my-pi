@@ -78,6 +78,7 @@ import type {
 	UserContentBlock,
 	UserMessage,
 	VideoDataContent,
+	AudioContent,
 	ImageContent,
 	VideoReferenceContent,
 } from "@oh-my-pi/pi-ai";
@@ -104,6 +105,7 @@ export {
 
 import { formatExitCodeNotice } from "../tools/details/bash";
 import { formatOutputNotice } from "../tools/output-meta-format";
+import type { PromptClips } from "./agent-session-types";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 
 /**
@@ -1609,6 +1611,15 @@ function registerVideoReferences(messages: readonly AgentMessage[]): void {
 		countMessageAs(message, { ...message, content } as AgentMessage);
 		countedWith.set(message, companion);
 	}
+}
+
+/** The content blocks of a prompt's audio and video, then a line for each clip left out. */
+export function promptClipBlocks(clips: PromptClips | undefined): (AudioContent | VideoDataContent | TextContent)[] {
+	return [
+		...(clips?.audios ?? []),
+		...(clips?.videos ?? []),
+		...(clips?.omitted ?? []).map((text): TextContent => ({ type: "text", text })),
+	];
 }
 
 /** Tokens `messages` cost in a request, attached videos priced as what the model is sent for them. */

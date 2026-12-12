@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, MediaContent } from "@oh-my-pi/pi-ai";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import { expandUnwrappedPastes, legacyTextToRichText, richTextToPlainCopy, withAttachmentAtoms } from "../atoms";
 import { MAGIC_KEYWORDS } from "../modes/magic-keywords";
@@ -16,26 +16,19 @@ function queuedTextContent(message: AgentMessage): string | undefined {
 	return undefined;
 }
 
-function queuedImageContent(message: AgentMessage): ImageContent[] | undefined {
+/** `message`'s blocks of one media type that kept their bytes; undefined when it has none. */
+function queuedMedia<T extends MediaContent["type"]>(
+	message: AgentMessage,
+	type: T,
+): Extract<MediaContent, { type: T }>[] | undefined {
 	if (!("content" in message) || typeof message.content === "string") return undefined;
-	const images: ImageContent[] = [];
+	const media: Extract<MediaContent, { type: T }>[] = [];
 	for (const part of message.content) {
-		if (part.type === "image" && typeof part.data === "string" && typeof part.mimeType === "string") {
-			images.push(part);
+		if (part.type === type && "data" in part && typeof part.data === "string" && typeof part.mimeType === "string") {
+			media.push(part as Extract<MediaContent, { type: T }>);
 		}
 	}
-	return images.length > 0 ? images : undefined;
-}
-
-function queuedAudioContent(message: AgentMessage): AudioContent[] | undefined {
-	if (!("content" in message) || typeof message.content === "string") return undefined;
-	const audios: AudioContent[] = [];
-	for (const part of message.content) {
-		if (part.type === "audio" && typeof part.data === "string" && typeof part.mimeType === "string") {
-			audios.push(part);
-		}
-	}
-	return audios.length > 0 ? audios : undefined;
+	return media.length > 0 ? media : undefined;
 }
 
 /** Whether a queued message should render in the queue UI. */
@@ -172,7 +165,7 @@ export function readMessageRichText(message: AgentMessage): readonly RichTextPar
  * attachment gets a chip: plain text never names one, and a restored draft drops audio no chip names.
  */
 export function queueChipRichText(message: AgentMessage): readonly RichTextPart[] {
-	const audios = queuedAudioContent(message)?.length;
+	const audios = queuedMedia(message, "audio")?.length;
 	const skill =
 		message.role === "custom" && message.customType === SKILL_PROMPT_MESSAGE_TYPE
 			? (message.details as Partial<SkillPromptDetails> | undefined)
@@ -190,7 +183,7 @@ export function queueChipRichText(message: AgentMessage): readonly RichTextPart[
 			return withAttachmentAtoms(rich, { audios });
 		}
 	}
-	return withAttachmentAtoms([], { images: queuedImageContent(message)?.length, audios });
+	return withAttachmentAtoms([], { images: queuedMedia(message, "image")?.length, audios });
 }
 
 /** Human-readable text shown for a queued-message chip. */
@@ -201,7 +194,13 @@ export function queueChipText(message: AgentMessage): string {
 	return (
 		customText ??
 		queuedTextContent(message) ??
-		(queuedImageContent(message) ? "[Image]" : queuedAudioContent(message) ? "[Audio]" : "")
+		(queuedMedia(message, "image")
+			? "[Image]"
+			: queuedMedia(message, "audio")
+				? "[Audio]"
+				: queuedMedia(message, "video_data")
+					? "[Video]"
+					: "")
 	);
 }
 
@@ -209,6 +208,13 @@ export function queueChipText(message: AgentMessage): string {
 export function toRestoredQueuedMessage(message: AgentMessage): RestoredQueuedMessage {
 	const richText = queueChipRichText(message);
 	const text = readMessageRichText(message) ? richTextToPlainCopy(richText) : queueChipText(message);
-	const audios = queuedAudioContent(message);
-	return { text, richText, images: queuedImageContent(message), ...(audios ? { audios } : {}) };
+	const audios = queuedMedia(message, "audio");
+	const videos = queuedMedia(message, "video_data");
+	return {
+		text,
+		richText,
+		images: queuedMedia(message, "image"),
+		...(audios ? { audios } : {}),
+		...(videos ? { videos } : {}),
+	};
 }

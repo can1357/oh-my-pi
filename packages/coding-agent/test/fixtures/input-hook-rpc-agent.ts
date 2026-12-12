@@ -16,6 +16,7 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 // Input handler contract, keyed by message prefix:
 //   "consume:"   -> handled, never reaches the agent
 //   "transform:" -> replaced with untrimmed text
+//   "clips:"     -> text reports the clips the hook saw; "clips: drop" also removes the audio
 //   "slow:"      -> unchanged, after many I/O round trips so a later submission would overtake it if unordered
 //   "hold:"      -> unchanged once a clear reaches its session_clear hook
 // Session switches take the same detour, so a frame sent right after `new_session` is read before it commits.
@@ -34,6 +35,10 @@ const extension = await loadExtensionFromFactory(
 			if (event.source !== "rpc") throw new Error(`unexpected input source ${event.source}`);
 			if (event.text.startsWith("consume:")) return { handled: true };
 			if (event.text.startsWith("transform:")) return { text: "  transformed by hook\n" };
+			if (event.text.startsWith("clips:")) {
+				const text = `saw ${event.audios?.length ?? 0} audio, ${event.videos?.length ?? 0} video`;
+				return event.text === "clips: drop" ? { text, audios: [] } : { text };
+			}
 			if (event.text.startsWith("slow:")) await ioDetour();
 			if (event.text.startsWith("hold:")) await clearing.promise;
 			return undefined;

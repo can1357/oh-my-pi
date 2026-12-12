@@ -80,7 +80,9 @@ describe("tryRunRpcSkillCommand", () => {
 
 	test("preserves attached images in skill prompt messages", async () => {
 		const { session, calls } = recordingSession();
-		expect(await tryRunRpcSkillCommand(session, "/skill:reviewer inspect screenshot", "steer", [image])).toEqual({
+		expect(
+			await tryRunRpcSkillCommand(session, "/skill:reviewer inspect screenshot", "steer", { images: [image] }),
+		).toEqual({
 			agentInvoked: true,
 		});
 		expect(calls[0]?.[0].content).toEqual([{ type: "text", text: expect.stringContaining(BODY) }, image]);

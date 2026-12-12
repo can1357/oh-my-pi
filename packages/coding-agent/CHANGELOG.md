@@ -12,10 +12,13 @@
 - `media.geminiFilesAutoUpload` (off by default) uploads audio and video too large to send inline through the Gemini Files API on Google AI Studio ([#22569](https://github.com/can1357/oh-my-pi/pull/22569) by [@qt715](https://github.com/qt715))
 - A failed Gemini Files upload is reported to you and the model, and not repeated for five minutes ([#22569](https://github.com/can1357/oh-my-pi/pull/22569) by [@qt715](https://github.com/qt715))
 - Videos you paste or `@`-mention are sent natively to models with video input, and Tern previews attached audio and video ([#22570](https://github.com/can1357/oh-my-pi/pull/22570) by [@qt715](https://github.com/qt715))
+- RPC, the Go, Python and Rust SDKs, and ACP accept audio and inline video in prompts, and `fetch` returns audio and video URLs as media for models that accept them ([#22571](https://github.com/can1357/oh-my-pi/pull/22571) by [@qt715](https://github.com/qt715))
+- Extension `input` handlers can see and replace attached `audios` and `videos` ([#22571](https://github.com/can1357/oh-my-pi/pull/22571) by [@qt715](https://github.com/qt715))
 
 ### Changed
 
 - A custom model's explicit `input` list in `models.yml` now wins over the catalog's built-in modality rules for its model line ([#22540](https://github.com/can1357/oh-my-pi/pull/22540) by [@qt715](https://github.com/qt715))
+- RPC `steer` and `follow_up` answer with an error when the message was cancelled before it was queued, and the TypeScript client throws it ([#22571](https://github.com/can1357/oh-my-pi/pull/22571) by [@qt715](https://github.com/qt715))
 
 ### Fixed
 

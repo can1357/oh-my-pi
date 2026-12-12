@@ -20,9 +20,16 @@ import { ProviderFileCache } from "@oh-my-pi/pi-coding-agent/blob-broker/provide
 import { ProviderFileManager } from "@oh-my-pi/pi-coding-agent/blob-broker/provider-files";
 import { createGeminiProviderFileClient } from "@oh-my-pi/pi-coding-agent/blob-broker/provider-files-gemini";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { AcpAgent } from "@oh-my-pi/pi-coding-agent/modes/acp/acp-agent";
+import {
+	fitAbortAndRestoreQueueResponse,
+	fitRemoveQueuedMessageResponse,
+} from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-mode";
+import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { BlobStore } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import type { SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { resolveBlobRefsInEntriesSync } from "@oh-my-pi/pi-coding-agent/session/session-loader";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { prepareEntryForPersistence } from "@oh-my-pi/pi-coding-agent/session/session-persistence";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
@@ -49,8 +56,14 @@ import {
 	sliceVideoBuffer,
 } from "@oh-my-pi/pi-coding-agent/utils/video";
 import { persistSessionMediaFile } from "@oh-my-pi/pi-coding-agent/utils/media-file";
+import { isGeminiFilesUploadEnabled } from "@oh-my-pi/pi-coding-agent/blob-broker/settings";
+import * as audioModule from "@oh-my-pi/pi-coding-agent/utils/audio";
+import { encodePcm16Wav } from "@oh-my-pi/pi-coding-agent/stt/wav";
+import type { PromptClips, PromptMedia } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
+import { fitPromptClips } from "@oh-my-pi/pi-coding-agent/session/prompt-clips";
 import * as videoModule from "@oh-my-pi/pi-coding-agent/utils/video";
 import { $which, removeWithRetries } from "@oh-my-pi/pi-utils";
+import type { AgentSideConnection, InitializeRequest } from "@oh-my-pi/pi-utils/acp";
 
 const hasFfmpeg = Boolean($which("ffmpeg") && $which("ffprobe"));
 
@@ -1627,5 +1640,420 @@ describe("queued audio restore contract", () => {
 		expect(restored.text).toBe("[Audio]");
 		expect(restored.richText).toEqual([{ type: "audio", n: 1 }]);
 		expect(restored.audios).toEqual([audio]);
+	});
+});
+
+class AcpMediaTestSession {
+	sessionManager: SessionManager;
+	sessionId: string;
+	model: Model | undefined = geminiModel();
+	modelRegistry = { awaitBackgroundRefresh: async (): Promise<void> => {} };
+	thinkingLevel: string | undefined;
+	customCommands: [] = [];
+	skills: [] = [];
+	skillsSettings = { enableSkillCommands: false };
+	extensionRunner = undefined;
+	settings = Settings.isolated();
+	setHostMcpManager = (): void => {};
+	subscribeCommandMetadataChanged = (): (() => void) => () => {};
+	readonly promptCalls: Array<{
+		text: string;
+		images?: ImageContent[];
+		audios?: AudioContent[];
+		videos?: VideoDataContent[];
+		omitted?: readonly string[];
+	}> = [];
+	readonly joinCalls: Array<{
+		text: string;
+		images?: ImageContent[];
+		queue?: "steering" | "followUp";
+		audios?: AudioContent[];
+		videos?: VideoDataContent[];
+		omitted?: readonly string[];
+	}> = [];
+
+	constructor(cwd: string, sessionDir: string) {
+		this.sessionManager = SessionManager.create(cwd, sessionDir);
+		this.sessionId = this.sessionManager.getSessionId();
+	}
+
+	getAvailableModels = () => [geminiModel()];
+	getAvailableThinkingLevels = () => [];
+	getPlanModeState = () => undefined;
+	setClientBridge = () => {};
+	setMcpServerInstructionsSource = () => {};
+	registerSessionChangeCallback = () => () => {};
+	subscribe = () => () => {};
+	refreshMCPTools = async () => {};
+	abort = async () => {};
+	dispose = async () => {};
+	prompt = async (text: string, options?: PromptMedia & PromptClips) => {
+		this.promptCalls.push({
+			text,
+			images: options?.images,
+			...(options?.audios ? { audios: options.audios } : {}),
+			...(options?.videos ? { videos: options.videos } : {}),
+			...(options?.omitted ? { omitted: options.omitted } : {}),
+		});
+		return false;
+	};
+	joinActiveTurn = async (
+		text: string,
+		images?: ImageContent[],
+		options?: PromptClips & { queue?: "steering" | "followUp" },
+	) => {
+		this.joinCalls.push({
+			text,
+			images,
+			queue: options?.queue,
+			...(options?.audios ? { audios: options.audios } : {}),
+			...(options?.videos ? { videos: options.videos } : {}),
+			...(options?.omitted ? { omitted: options.omitted } : {}),
+		});
+		return true;
+	};
+}
+
+/** Runs `use` with an ACP agent that has one open session. */
+async function withAcpMediaAgent(
+	use: (agent: AcpAgent, session: AcpMediaTestSession, sessionId: string) => Promise<void>,
+): Promise<void> {
+	const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-acp-clips-"));
+	const abortController = new AbortController();
+	try {
+		const sessions: AcpMediaTestSession[] = [];
+		const connection = {
+			sessionUpdate: async () => {},
+			extNotification: async () => {},
+			signal: abortController.signal,
+			closed: Promise.withResolvers<void>().promise,
+		} as unknown as AgentSideConnection;
+		const agent = new AcpAgent(
+			connection,
+			async cwd => {
+				const session = new AcpMediaTestSession(cwd, path.join(root, "sessions"));
+				sessions.push(session);
+				return session as unknown as AgentSession;
+			},
+			new AcpMediaTestSession(root, path.join(root, "initial")) as unknown as AgentSession,
+		);
+		const { sessionId } = await agent.newSession({ cwd: root, mcpServers: [] });
+		await use(agent, sessions[0]!, sessionId);
+	} finally {
+		abortController.abort();
+		await removeWithRetries(root);
+	}
+}
+
+describe("ACP and RPC audio/video support", () => {
+	it("advertises ACP audio capability and forwards audio blocks plus audio/video resource blobs on prompts and steering", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-acp-media-"));
+		const cwd = path.join(root, "cwd");
+		const abortController = new AbortController();
+		try {
+			await fs.mkdir(cwd, { recursive: true });
+			const sessions: AcpMediaTestSession[] = [];
+			const connection = {
+				sessionUpdate: async () => {},
+				extNotification: async () => {},
+				signal: abortController.signal,
+				closed: Promise.withResolvers<void>().promise,
+			} as unknown as AgentSideConnection;
+			const agent = new AcpAgent(
+				connection,
+				async sessionCwd => {
+					const session = new AcpMediaTestSession(sessionCwd, path.join(root, "sessions"));
+					sessions.push(session);
+					return session as unknown as AgentSession;
+				},
+				new AcpMediaTestSession(cwd, path.join(root, "initial")) as unknown as AgentSession,
+			);
+
+			const init = await agent.initialize({ protocolVersion: 1, clientCapabilities: {} } as InitializeRequest);
+			expect(init.agentCapabilities?.promptCapabilities).toEqual(
+				expect.objectContaining({ image: true, audio: true }),
+			);
+
+			const { sessionId } = await agent.newSession({ cwd, mcpServers: [] });
+			const response = await agent.prompt({
+				sessionId,
+				prompt: [
+					{ type: "text", text: "analyze these" },
+					{ type: "audio", data: "QVVESU8=", mimeType: "audio/mpeg" },
+					{ type: "resource", resource: { uri: "file:///voice.wav", blob: "V0FW", mimeType: "audio/wav" } },
+					{ type: "resource", resource: { uri: "file:///clip.mp4", blob: "TVA0", mimeType: "video/mp4" } },
+					{ type: "resource", resource: { uri: "file:///movie.mkv", blob: "TUtW", mimeType: "video/x-matroska" } },
+				],
+			});
+			expect(response.stopReason).toBe("end_turn");
+			expect(sessions[0]?.promptCalls).toEqual([
+				{
+					text: "analyze these\n\n[embedded resource: file:///movie.mkv]",
+					images: [],
+					audios: [
+						{ type: "audio", data: "QVVESU8=", mimeType: "audio/mpeg" },
+						{ type: "audio", data: "V0FW", mimeType: "audio/wav" },
+					],
+					videos: [{ type: "video_data", data: "TVA0", mimeType: "video/mp4" }],
+				},
+			]);
+
+			const steering = await agent.extMethod("_session/steering", {
+				sessionId,
+				_meta: { steering: { queue: "followUp" } },
+				prompt: [
+					{ type: "audio", data: "U1RFRVI=", mimeType: "audio/mpeg" },
+					{ type: "resource", resource: { uri: "file:///steer.mp4", blob: "U1RS", mimeType: "video/mp4" } },
+				],
+			});
+			expect(steering).toEqual({ outcome: "injected", queue: "followUp" });
+			expect(sessions[0]?.joinCalls).toEqual([
+				{
+					text: "",
+					images: [],
+					queue: "followUp",
+					audios: [{ type: "audio", data: "U1RFRVI=", mimeType: "audio/mpeg" }],
+					videos: [{ type: "video_data", data: "U1RS", mimeType: "video/mp4" }],
+				},
+			]);
+		} finally {
+			abortController.abort();
+			await removeWithRetries(root);
+		}
+	});
+
+	it.skipIf(!hasFfmpeg)("prepares ACP audio for OpenAI Responses and names audio it cannot prepare", async () => {
+		const root = await fs.mkdtemp(path.join(os.tmpdir(), "omp-acp-audio-prep-"));
+		const cwd = path.join(root, "cwd");
+		const abortController = new AbortController();
+		try {
+			await fs.mkdir(cwd, { recursive: true });
+			const flacPath = path.join(root, "voice.flac");
+			await runTestFfmpeg(["-f", "lavfi", "-i", "sine=frequency=440:duration=1", "-c:a", "flac", flacPath]);
+			const flacBase64 = (await Bun.file(flacPath).bytes()).toBase64();
+			const sessions: AcpMediaTestSession[] = [];
+			const connection = {
+				sessionUpdate: async () => {},
+				extNotification: async () => {},
+				signal: abortController.signal,
+				closed: Promise.withResolvers<void>().promise,
+			} as unknown as AgentSideConnection;
+			const agent = new AcpAgent(
+				connection,
+				async sessionCwd => {
+					const session = new AcpMediaTestSession(sessionCwd, path.join(root, "sessions"));
+					session.model = astraModel();
+					sessions.push(session);
+					return session as unknown as AgentSession;
+				},
+				new AcpMediaTestSession(cwd, path.join(root, "initial")) as unknown as AgentSession,
+			);
+			const { sessionId } = await agent.newSession({ cwd, mcpServers: [] });
+			await agent.prompt({
+				sessionId,
+				prompt: [
+					{ type: "text", text: "listen" },
+					{ type: "audio", data: flacBase64, mimeType: "audio/flac" },
+					{ type: "resource", resource: { uri: "file:///noise.flac", blob: "Tk9JU0U=", mimeType: "audio/flac" } },
+				],
+			});
+			const [call] = sessions[0]?.promptCalls ?? [];
+			expect(call?.audios).toHaveLength(1);
+			expect(call?.audios?.[0]?.mimeType).toBe("audio/mp4");
+			expect(await audioDurationOf(root, call!.audios![0]!)).toBeCloseTo(1, 0);
+			expect(call?.text).toBe("listen");
+			expect(call?.omitted).toEqual([expect.stringMatching(/^\[audio omitted: /)]);
+		} finally {
+			abortController.abort();
+			await removeWithRetries(root);
+		}
+	});
+
+	it("names clips the ACP session's model cannot take instead of storing them", async () => {
+		await withAcpMediaAgent(async (agent, session, sessionId) => {
+			session.model = { ...geminiModel(), name: "Text Only", input: ["text"] };
+			const clips = [
+				{ type: "audio" as const, data: "V0FW", mimeType: "audio/wav" },
+				{
+					type: "resource" as const,
+					resource: { uri: "file:///clip.mp4", blob: "TVA0", mimeType: "video/mp4" },
+				},
+			];
+			await agent.prompt({ sessionId, prompt: [{ type: "text", text: "hi" }, ...clips] });
+			const omitted = [
+				"[audio omitted: Text Only does not take audio input]",
+				"[video omitted: Text Only does not take video input]",
+			];
+			expect(session.promptCalls).toEqual([{ text: "hi", images: [], omitted }]);
+			await agent.extMethod("_session/steering", { sessionId, prompt: clips });
+			expect(session.joinCalls).toEqual([{ text: "", images: [], queue: "steering", omitted }]);
+		});
+	});
+
+	it("stops converting a clip when the ACP client cancels or closes the session", async () => {
+		await withAcpMediaAgent(async (agent, session, sessionId) => {
+			session.model = astraModel();
+			let started = Promise.withResolvers<void>();
+			const prepare = spyOn(audioModule, "prepareAudioBytes").mockImplementation((_bytes, _mime, options) => {
+				started.resolve();
+				const stopped = Promise.withResolvers<never>();
+				options!.signal!.addEventListener("abort", () => stopped.reject(options!.signal!.reason), { once: true });
+				return stopped.promise;
+			});
+			try {
+				const prompt = [{ type: "audio" as const, data: "V0FW", mimeType: "audio/flac" }];
+				const settle = (run: Promise<unknown>) =>
+					run.then(
+						value => ({ value }),
+						(error: unknown) => ({ error }),
+					);
+				const steer = () => agent.extMethod("_session/steering", { sessionId, prompt });
+
+				let pending = settle(agent.prompt({ sessionId, prompt }));
+				await started.promise;
+				await agent.cancel({ sessionId });
+				expect(await pending).toMatchObject({ value: { stopReason: "cancelled" } });
+
+				started = Promise.withResolvers<void>();
+				pending = settle(steer());
+				await started.promise;
+				await agent.cancel({ sessionId });
+				expect(await pending).toMatchObject({ value: { outcome: "promptRequired" } });
+
+				started = Promise.withResolvers<void>();
+				pending = settle(steer());
+				await started.promise;
+				await agent.closeSession({ sessionId });
+				expect(await pending).toHaveProperty("error");
+				expect(session.promptCalls).toEqual([]);
+				expect(session.joinCalls).toEqual([]);
+			} finally {
+				prepare.mockRestore();
+			}
+		});
+	});
+
+	it("waits for model discovery, and completes clips named by reference that leave out optional fields", async () => {
+		const session = {
+			model: { ...geminiModel(), input: ["text"] } as Model,
+			settings: Settings.isolated(),
+			startupModelRebind: Bun.sleep(5).then(() => {
+				session.model = geminiModel();
+			}),
+		};
+		const providerFile = {
+			provider: "google" as const,
+			uri: "https://generativelanguage.googleapis.com/v1beta/files/x",
+		};
+		const fitted = await fitPromptClips(session, {
+			audios: [{ url: "https://example.invalid/a.mp3", mimeType: "audio/mpeg" } as AudioContent],
+			videos: [{ providerFile, mimeType: "video/mp4" } as VideoDataContent],
+		});
+		expect(fitted).toEqual({
+			audios: [{ type: "audio", data: "", url: "https://example.invalid/a.mp3", mimeType: "audio/mpeg" }],
+			videos: [{ type: "video_data", data: "", providerFile, mimeType: "video/mp4" }],
+			omitted: [],
+		});
+	});
+
+	it("keeps a client's recording as it came after probing its length for OpenAI, and still converts raw PCM", async () => {
+		const session = { model: astraModel(), settings: Settings.isolated() };
+		const samples = new Int16Array(16_000).map((_, index) => Math.round(8_000 * Math.sin(index / 8)));
+		const pcm = Buffer.from(samples.buffer).toString("base64");
+		const wav = Buffer.from(encodePcm16Wav([samples], 16_000)).toString("base64");
+		const fitted = await fitPromptClips(session, {
+			audios: [
+				{ type: "audio", data: wav, mimeType: "audio/x-wav" },
+				{ type: "audio", data: pcm, mimeType: "audio/pcm", format: { type: "audio/pcm", sampleRate: 16_000 } },
+			],
+		});
+		const expected = { type: "audio", data: wav, mimeType: "audio/wav" };
+		expect(fitted.audios).toEqual([expect.objectContaining(expected), expect.objectContaining(expected)]);
+		if (hasFfmpeg) expect(fitted.audios[0]?.durationSeconds).toBeCloseTo(1, 1);
+	});
+
+	it("sends a client's accepted recording as it came, cleaning up base64 a provider would refuse", async () => {
+		const session = { model: geminiModel(), settings: Settings.isolated() };
+		const data = Buffer.alloc(90, 7).toString("base64");
+		const wrapped = `${data.slice(0, 76)}\r\n${data.slice(76)}`;
+		const fitted = await fitPromptClips(session, {
+			audios: [data, wrapped].map(text => ({ type: "audio", data: text, mimeType: "audio/mp3" })),
+		});
+		expect(fitted).toEqual({
+			audios: [data, data].map(text => ({ type: "audio", data: text, mimeType: "audio/mpeg" })),
+			videos: [],
+			omitted: [],
+		});
+	});
+
+	it("leaves out a client's video over the model's limit and refuses containers no model takes", async () => {
+		const model = geminiModel();
+		const settings = Settings.isolated();
+		const ceiling = mediaCeilingBytesForModel(model, {
+			allowGeminiFilesUpload: isGeminiFilesUploadEnabled(settings),
+		});
+		const clip = (mimeType: string, data: string): VideoDataContent => ({ type: "video_data", mimeType, data });
+		const small = clip("video/mp4; codecs=avc1", "TVA0");
+		const ceilingSpy = spyOn(videoModule, "mediaCeilingBytesForModel").mockReturnValue(8);
+		try {
+			const big = clip("video/mp4", Buffer.alloc(9).toString("base64"));
+			const fitted = await fitPromptClips(
+				{ model, settings },
+				{ videos: [big, small, clip("video/x-matroska", "TUtW")] },
+			);
+			expect(ceiling).toBeGreaterThan(8);
+			expect(fitted.videos).toEqual([clip("video/mp4", "TVA0")]);
+			expect(fitted.omitted).toHaveLength(2);
+			expect(fitted.omitted[0]).toStartWith("[video omitted: ");
+			expect(fitted.omitted[1]).toContain("video/x-matroska");
+		} finally {
+			ceilingSpy.mockRestore();
+		}
+	});
+
+	it("preserves audios and videos in RPC queue-restore responses until byte limits are exceeded", () => {
+		const audio: AudioContent = { type: "audio", mimeType: "audio/wav", data: "V0FW" };
+		const video: VideoDataContent = { type: "video_data", mimeType: "video/mp4", data: "TVA0" };
+
+		const removed = { text: "draft", audios: [audio], videos: [video] };
+		const fullRemoved = fitRemoveQueuedMessageResponse("rm-media", removed, Number.MAX_SAFE_INTEGER);
+		const removedBytes = Buffer.byteLength(JSON.stringify(fullRemoved));
+		expect(fitRemoveQueuedMessageResponse("rm-media", removed, removedBytes)).toEqual({
+			id: "rm-media",
+			type: "response",
+			command: "remove_queued_message",
+			success: true,
+			data: { removed: true, audios: [audio], videos: [video] },
+		});
+		expect(fitRemoveQueuedMessageResponse("rm-media", removed, removedBytes - 1)).toEqual({
+			id: "rm-media",
+			type: "response",
+			command: "remove_queued_message",
+			success: true,
+			data: { removed: true, audioVideoDropped: true },
+		});
+		const mixed = { ...removed, images: [{ type: "image" as const, mimeType: "image/png", data: "AAAA" }] };
+		expect(fitRemoveQueuedMessageResponse("rm-mixed", mixed, removedBytes - 1)).toMatchObject({
+			data: { removed: true, imagesDropped: true, audioVideoDropped: true },
+		});
+
+		const restored = {
+			steering: [{ text: "steer clip", audios: [audio] }],
+			followUp: [{ text: "follow video", videos: [video] }],
+		};
+		const fullRestored = fitAbortAndRestoreQueueResponse("restore-media", restored, Number.MAX_SAFE_INTEGER);
+		const restoredBytes = Buffer.byteLength(JSON.stringify(fullRestored));
+		expect(fitAbortAndRestoreQueueResponse("restore-media", restored, restoredBytes)).toEqual(fullRestored);
+		expect(fitAbortAndRestoreQueueResponse("restore-media", restored, restoredBytes - 1)).toEqual({
+			id: "restore-media",
+			type: "response",
+			command: "abort_and_restore_queue",
+			success: true,
+			data: {
+				steering: [{ text: "steer clip" }],
+				followUp: [{ text: "follow video" }],
+				audioVideoDropped: true,
+			},
+		});
 	});
 });

@@ -783,11 +783,13 @@ prompt-template expansion, and queue insertion:
 | Main-session Enter or Ctrl+Enter                                            | `"interactive"` |
 | `prompt`, `steer`, `follow_up`, or `abort_and_prompt` in RPC or RPC UI mode | `"rpc"`         |
 
-Handlers run in extension/registration order. Returned `text` and `images`
+Handlers run in extension/registration order. Attached audio is in `audios`, and
+video clips an RPC client sent are in `videos`; a video attached in the TUI is a
+contact sheet among `images`. Returned `text`, `images`, `audios` and `videos`
 replacements feed subsequent handlers; omitted fields preserve the current value,
-and `images: []` removes attachments. Replacement text is trimmed before dispatch.
+and an empty array removes those attachments. Replacement text is trimmed before dispatch.
 `handled: true` stops the remaining handlers and normal dispatch. Empty text with
-no remaining images also stops normal dispatch. Work explicitly scheduled by a
+no remaining attachments also stops normal dispatch. Work explicitly scheduled by a
 handler through `sendUserMessage` or `sendMessage` is not discarded.
 
 This is an ingress event, not a user-role message event. Queue delivery and replay

@@ -474,7 +474,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		await initExtensions(session);
 		expect(session.getAllToolNames()).not.toContain("late_active_tool");
 		startupGate.resolve();
-		await runnerOf(session).emitInput("probe", undefined, "interactive");
+		await runnerOf(session).emitInput({ text: "probe", images: undefined, source: "interactive" });
 
 		expect(errors).toEqual([]);
 		expect(session.getAllToolNames()).toEqual(expect.arrayContaining(["late_active_tool", "late_inactive_tool"]));

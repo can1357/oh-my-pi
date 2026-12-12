@@ -98,7 +98,7 @@ function deliverPastesToComposer(t: { fn: { shell: { paste: Mock<(text: string) 
 function inputHookRunner(hook: (text: string) => Promise<void> | void) {
 	return {
 		hasHandlers: (event: string) => event === "input",
-		emitInput: async (text: string) => {
+		emitInput: async ({ text }: { text: string }) => {
 			await hook(text);
 			return undefined;
 		},

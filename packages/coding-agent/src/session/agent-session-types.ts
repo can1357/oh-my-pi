@@ -19,6 +19,7 @@ import type {
 	ServiceTierByFamily,
 	SimpleStreamOptions,
 	ToolChoice,
+	VideoDataContent,
 } from "@oh-my-pi/pi-ai";
 import type { postmortem } from "@oh-my-pi/pi-utils";
 import type { AdvisorConfig } from "../advisor/advisor-config-types";
@@ -532,14 +533,22 @@ export interface AgentSessionConfig {
 	showsTitle?: boolean;
 }
 
-/** Options for AgentSession.prompt(). */
 /** Media a prompt carries besides its text. */
 export interface PromptMedia {
 	images?: ImageContent[];
 	audios?: AudioContent[];
+	/** Clips sent as they are (RPC, ACP). The composer attaches a video as its contact sheet, among `images`. */
+	videos?: VideoDataContent[];
 }
 
-export interface PromptOptions {
+/** The media of a prompt besides its images. */
+export interface PromptClips extends Pick<PromptMedia, "audios" | "videos"> {
+	/** A line for each clip left out because the model cannot take it, sent after the text and media. */
+	omitted?: readonly string[];
+}
+
+/** Options for AgentSession.prompt(). */
+export interface PromptOptions extends PromptMedia, PromptClips {
 	/** The submitted document. The string input is only its routing projection. */
 	richText?: readonly RichTextPart[];
 	/** Original submission time when the host has already displayed the prompt. */
@@ -562,10 +571,6 @@ export interface PromptOptions {
 	 * drops the prompt before reaching the agent (default: false).
 	 */
 	throwOnDrop?: boolean;
-	/** Image attachments. */
-	images?: ImageContent[];
-	/** Audio recording attachments. */
-	audios?: AudioContent[];
 	/** Queue behavior while streaming. `"aside"` is non-interrupting — it does not steer/follow-up
 	 *  an in-flight tool batch, injecting at the next step boundary instead (see
 	 *  AgentSession.sendUserMessage's `deliverAs: "aside"`). */
@@ -624,15 +629,11 @@ export interface PromptOptions {
  *  setup), so it was never persisted to the session. A prompt carrying
  *  {@link PromptOptions.followUps} is also reported when its setup throws or the
  *  extension command it ran fails, so the follow-ups are never lost with it. */
-export interface DroppedPrompt {
+export interface DroppedPrompt extends PromptMedia {
 	/** Original structured draft, when supplied. */
 	richText?: readonly RichTextPart[];
 	/** The prompt exactly as typed, before template/command expansion. */
 	text: string;
-	/** Image attachments submitted with the prompt. */
-	images?: ImageContent[];
-	/** Audio attachments submitted with the prompt. */
-	audios?: AudioContent[];
 	/** Why the session refused it (e.g. the cost cap), for hosts to show beside the restored text; absent for an abort. */
 	reason?: string;
 	/** {@link PromptOptions.followUps} that were never sent, in order. */
@@ -640,16 +641,12 @@ export interface DroppedPrompt {
 }
 
 /** One queued list item: plain SDK input or a complete structured composer draft. */
-export type PromptFollowUp =
-	| string
-	| { text: string; richText: readonly RichTextPart[]; images?: ImageContent[]; audios?: AudioContent[] };
+export type PromptFollowUp = string | (PromptMedia & { text: string; richText: readonly RichTextPart[] });
 
 /** Options for AgentSession.followUp(). */
-export interface FollowUpOptions {
+export interface FollowUpOptions extends PromptClips {
 	/** Structured prompt brought back to the editor on dequeue. */
 	richText?: readonly RichTextPart[];
-	/** Audio recording attachments. */
-	audios?: AudioContent[];
 	/** Enqueue as a hidden developer message instead of a user follow-up. */
 	synthetic?: boolean;
 	/** Whether to expand file-based prompt templates (default: true). */
@@ -661,11 +658,9 @@ export interface FollowUpOptions {
 }
 
 /** Options for AgentSession.steer(). */
-export interface SteerOptions {
+export interface SteerOptions extends PromptClips {
 	/** Structured prompt brought back to the editor on dequeue. */
 	richText?: readonly RichTextPart[];
-	/** Audio recording attachments. */
-	audios?: AudioContent[];
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
 	/** Called synchronously with the messages pushed onto the steering queue. See {@link PromptOptions.onPromptQueued}. */
@@ -773,11 +768,9 @@ export interface ResetSessionContextResult {
 }
 
 /** Queued user content restored to the editor. */
-export type RestoredQueuedMessage = {
+export type RestoredQueuedMessage = PromptMedia & {
 	text: string;
 	richText?: RichText;
-	images?: ImageContent[];
-	audios?: AudioContent[];
 };
 
 /** Queue labels for legacy RPC consumers and exact documents for the editor and dock. */

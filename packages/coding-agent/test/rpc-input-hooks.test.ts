@@ -45,6 +45,28 @@ describe("RPC native input handlers", () => {
 		expect(userTexts(await client.getMessages())).toEqual(["  transformed by hook\n"]);
 	}, 30_000);
 
+	test("handlers see and replace clips, and a clip the model cannot take is named in the prompt", async () => {
+		const clips = {
+			audios: [{ type: "audio" as const, data: "V0FW", mimeType: "audio/wav" }],
+			videos: [{ type: "video_data" as const, data: "TVA0", mimeType: "video/mp4" }],
+		};
+		await client.promptAndWait("clips: keep", undefined, clips);
+		await client.promptAndWait("clips: drop", undefined, clips);
+		const messages = await client.getMessages();
+		const [kept, dropped] = userTexts(messages);
+		expect(kept).toMatch(/^saw 1 audio, 1 video\[audio omitted: .+ audio input\]\[video omitted: .+ video input\]$/);
+		expect(dropped).toMatch(/^saw 1 audio, 1 video\[video omitted: .+ video input\]$/);
+		// The model takes neither, so no clip bytes are kept in the session.
+		expect(JSON.stringify(messages)).not.toContain("V0FW");
+		expect(JSON.stringify(messages)).not.toContain("TVA0");
+	}, 30_000);
+
+	test("a steer dropped before it was queued fails instead of being acknowledged", async () => {
+		const [steer] = await Promise.allSettled([client.steer("hold: never queued"), client.clearContext()]);
+		expect(steer.status).toBe("rejected");
+		expect(userTexts(await client.getMessages())).toEqual([]);
+	}, 30_000);
+
 	test("a later prompt does not overtake an earlier one whose handler is still running", async () => {
 		const results = new Map<string, RpcPromptResultFrame>();
 		const bothSettled = Promise.withResolvers<void>();

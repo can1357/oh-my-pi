@@ -2930,30 +2930,29 @@ export class ExtensionRunner {
 	}
 
 	/** Emit input event. Transforms chain, "handled" short-circuits. */
-	async emitInput(
-		text: string,
-		images: ImageContent[] | undefined,
-		source: "interactive" | "rpc" | "extension",
-	): Promise<InputEventResult> {
+	async emitInput(input: Omit<InputEvent, "type">): Promise<InputEventResult> {
 		if (!this.hasHandlers("input")) return {};
 		const ctx = this.createContext();
-		let currentText = text;
-		let currentImages = images;
+		const current: InputEvent = { type: "input", ...input };
 
 		for (const ext of this.extensions) {
 			for (const handler of ext.handlers.get("input") ?? []) {
-				const event: InputEvent = { type: "input", text: currentText, images: currentImages, source };
+				const event = { ...current };
 				const result = (await this.#runHandlerWithTimeout(handler, event, ctx, ext, extensionHandlerTimeoutMs)) as
 					| InputEventResult
 					| undefined;
 				if (result?.handled) return result;
-				if (typeof result?.text === "string") currentText = result.text;
-				if (Array.isArray(result?.images)) currentImages = result.images;
+				if (typeof result?.text === "string") current.text = result.text;
+				if (Array.isArray(result?.images)) current.images = result.images;
+				if (Array.isArray(result?.audios)) current.audios = result.audios;
+				if (Array.isArray(result?.videos)) current.videos = result.videos;
 			}
 		}
 		const transformed: InputEventResult = {};
-		if (currentText !== text) transformed.text = currentText;
-		if (currentImages !== images) transformed.images = currentImages;
+		if (current.text !== input.text) transformed.text = current.text;
+		if (current.images !== input.images) transformed.images = current.images;
+		if (current.audios !== input.audios) transformed.audios = current.audios;
+		if (current.videos !== input.videos) transformed.videos = current.videos;
 		return transformed;
 	}
 

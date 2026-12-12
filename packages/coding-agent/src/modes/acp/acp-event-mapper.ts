@@ -16,6 +16,7 @@ import type { SchemeSpec } from "../../internal-urls/types";
 import type { AgentSessionEvent } from "../../session/agent-session";
 import { ASYNC_RESULT_MESSAGE_TYPE } from "../../session/async-job-delivery";
 import type { AsyncResultDetails } from "../../ui/transcript/messages/async-cards";
+import { formatMediaPlaceholder } from "../../ui/tools/default";
 import { resolveToCwd, splitPathAndSelPreferringLiteralSync } from "../../tools/path-utils";
 import type { TodoStatus } from "../../tools/details/todo";
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
@@ -450,6 +451,9 @@ export function buildUserMessageChunks(
 				const mimeType = extractStringProperty<BinaryLikeContent>(item, "mimeType");
 				if (data && mimeType)
 					blocks.push({ type: "image", data: resolveImageData?.(data, mimeType) ?? data, mimeType });
+			} else if (type === "audio" || type === "video" || type === "video_data") {
+				// Named, not resent: a client shows what its user attached, and a clip can outgrow a frame.
+				blocks.push({ type: "text", text: formatMediaPlaceholder(item as { type: string }) ?? `[${type}]` });
 			}
 		}
 	}

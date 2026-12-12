@@ -62,6 +62,7 @@ import type {
 	AssistantMessage,
 	AssistantMessageEvent,
 	AssistantMessageEventStream,
+	AudioContent,
 	Context,
 	ImageContent,
 	Model,
@@ -77,6 +78,7 @@ import type {
 	TSchema,
 	UsageProvider,
 	UserMessage,
+	VideoDataContent,
 } from "@oh-my-pi/pi-ai";
 import type { OAuthCredentials, OAuthLoginCallbacks } from "@oh-my-pi/pi-ai/oauth/types";
 import type { KeyEvent } from "@oh-my-pi/pi-tui";
@@ -1711,6 +1713,10 @@ export interface InputEvent {
 	type: "input";
 	text: string;
 	images?: ImageContent[];
+	/** Audio clips attached to the input. */
+	audios?: AudioContent[];
+	/** Video clips an RPC client sent; a video attached in the TUI is a contact sheet among `images`. */
+	videos?: VideoDataContent[];
 	source: "interactive" | "rpc" | "extension";
 }
 
@@ -2058,6 +2064,10 @@ export interface InputEventResult {
 	text?: string;
 	/** Replace any pending images */
 	images?: ImageContent[];
+	/** Replace the audio clips; an empty array sends none */
+	audios?: AudioContent[];
+	/** Replace the video clips; an empty array sends none */
+	videos?: VideoDataContent[];
 }
 
 /** Result from user_bash event handler */

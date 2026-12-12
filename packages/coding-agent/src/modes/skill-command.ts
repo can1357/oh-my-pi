@@ -1,12 +1,17 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AudioContent, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent, TextContent, VideoDataContent } from "@oh-my-pi/pi-ai";
 import { flattenRichText, type RichTextPart } from "@oh-my-pi/pi-wire";
 import { richTextToPlainCopy } from "../atoms/format";
 import { withAttachmentAtoms } from "../atoms/transform";
 import { type BuiltSkillPromptMessage, getSkillSlashCommandName, parseSkillInvocation } from "../extensibility/skills";
-import { type CustomMessage, SKILL_PROMPT_MESSAGE_TYPE, type SkillPromptDetails } from "../session/messages";
+import {
+	type CustomMessage,
+	SKILL_PROMPT_MESSAGE_TYPE,
+	type SkillPromptDetails,
+	promptClipBlocks,
+} from "../session/messages";
 import type { AgentSession } from "../session/agent-session";
-import type { DroppedPrompt, PromptMedia } from "../session/agent-session-types";
+import type { DroppedPrompt, PromptClips, PromptMedia } from "../session/agent-session-types";
 import type { DraftAttachments } from "../ui/composer/attachments";
 import type { InteractiveModeContext } from "./types";
 
@@ -27,7 +32,7 @@ type SkillPromptMessage = Pick<
 	"customType" | "content" | "display" | "details" | "attribution"
 > & {
 	customType: typeof SKILL_PROMPT_MESSAGE_TYPE;
-	content: string | (TextContent | ImageContent | AudioContent)[];
+	content: string | (TextContent | ImageContent | AudioContent | VideoDataContent)[];
 	display: true;
 	details: SkillPromptDetails;
 	attribution: "user";
@@ -64,7 +69,10 @@ export interface BuiltSkillCommandPrompt {
 }
 
 /** Keep attachment atoms in the draft even when images arrived through an out-of-band input. */
-export function createSkillPromptMessage(built: BuiltSkillPromptMessage, attached?: PromptMedia): SkillPromptMessage {
+export function createSkillPromptMessage(
+	built: BuiltSkillPromptMessage,
+	attached?: PromptMedia & PromptClips,
+): SkillPromptMessage {
 	const images = attached?.images;
 	const audios = attached?.audios;
 	let details = built.details;
@@ -74,7 +82,7 @@ export function createSkillPromptMessage(built: BuiltSkillPromptMessage, attache
 			richText: withAttachmentAtoms(details.richText, { images: images?.length, audios: audios?.length }),
 		};
 	}
-	const media = [...(images ?? []), ...(audios ?? [])];
+	const media = [...(images ?? []), ...promptClipBlocks(attached)];
 	const content: SkillPromptMessage["content"] = media.length
 		? built.message
 			? [{ type: "text", text: built.message }, ...media]
