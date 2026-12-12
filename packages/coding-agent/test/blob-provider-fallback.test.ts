@@ -8,6 +8,7 @@ import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { resolveInlineImageByteBudget } from "@oh-my-pi/pi-catalog/compat/request-size";
 import { ImageUrlService } from "@oh-my-pi/pi-coding-agent/blob-broker/service";
 import { wrapStreamFnWithBlobUrlFallback } from "@oh-my-pi/pi-coding-agent/blob-broker/stream-fallback";
+import { inlineMediaEncodedBudgetForModel } from "@oh-my-pi/pi-coding-agent/utils/video";
 
 const model: Model = buildModel({
 	id: "gpt-4.1",
@@ -170,5 +171,50 @@ describe("provider-file stream fallback", () => {
 		expect(kept.length).toBeGreaterThan(0);
 		expect(kept.length).toBeLessThanOrEqual(withinBudget);
 		expect(kept).toEqual(ids.slice(ids.length - kept.length));
+	});
+
+	it("limits restored inline audio and video bytes before retrying, as on the first request", async () => {
+		const geminiModel = buildModel({
+			id: "gemini-4-neon",
+			name: "gemini-4-neon",
+			api: "google-generative-ai",
+			provider: "google",
+			baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+			reasoning: true,
+			input: ["text", "image", "audio", "video"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 1_000_000,
+			maxTokens: 65_536,
+		});
+		const budget = inlineMediaEncodedBudgetForModel(geminiModel);
+		const recording = "A".repeat(Math.ceil(budget * 0.6));
+		const audioTurn = (index: number): Context["messages"][number] => ({
+			role: "user",
+			content: [{ type: "audio", data: recording, mimeType: "audio/wav" }],
+			timestamp: index,
+		});
+		class InlineMediaFallback extends ImageUrlService {
+			constructor() {
+				super("/tmp/provider-fallback-test", [], { daemon: false });
+			}
+			override async fallbackContext(): Promise<Context> {
+				return { messages: [audioTurn(1), audioTurn(2)] };
+			}
+		}
+		const attempts: Context[] = [];
+		const base: StreamFn = (_model, attempt) => {
+			attempts.push(attempt);
+			return scriptedStream(attempts.length === 1 ? "error" : "success");
+		};
+		const wrapped = wrapStreamFnWithBlobUrlFallback(base, () => new InlineMediaFallback());
+
+		expect(await eventTypes(await wrapped(geminiModel, imageContext("url")))).toEqual(["start", "done"]);
+		const retried = attempts[1]?.messages ?? [];
+		const audioByTurn = retried.map(entry =>
+			entry.role === "user" && Array.isArray(entry.content)
+				? entry.content.some(block => block.type === "audio")
+				: false,
+		);
+		expect(audioByTurn).toEqual([false, true]);
 	});
 });

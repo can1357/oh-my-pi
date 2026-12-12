@@ -9,7 +9,7 @@ import type { Context } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { logger } from "@oh-my-pi/pi-utils";
-import { clampProviderContextImageBytes } from "../session/provider-image-budget";
+import { clampProviderContextImageBytes, clampProviderContextMediaBytes } from "../session/provider-image-budget";
 import { contextHasImageUrls, contextHasProviderFiles } from "./context-images";
 import type { ImageUrlService } from "./service";
 
@@ -64,8 +64,9 @@ export function wrapStreamFnWithBlobUrlFallback(
 						event.error.stopReason === "error" &&
 						!AIError.isContextOverflow(event.error, model.contextWindow ?? undefined)
 					) {
+						// Same byte budgets as the first request: a fallback restores inline image, audio, and video bytes.
 						const fallback = clampProviderContextImageBytes(
-							await broker.fallbackContext(attemptContext, model),
+							clampProviderContextMediaBytes(await broker.fallbackContext(attemptContext, model), model),
 							model,
 							evictionStepPercent?.(),
 						);
