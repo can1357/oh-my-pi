@@ -9,11 +9,13 @@ export const USAGE_ITEMS = [
 	"turn.cost",
 	"request.stamp",
 	"request.delta",
+	"request.duration",
 	"request.input",
 	"request.output",
 	"request.cache",
 	"request.ttft",
 	"request.rate",
+	"request.cost",
 ] as const;
 
 export type UsageItem = (typeof USAGE_ITEMS)[number];
@@ -27,7 +29,8 @@ export function showsUsage(items: ReadonlySet<UsageItem>, scope: "turn" | "reque
 }
 
 /** The token buckets usage lines count. */
-export type UsageCounts = Pick<Usage, "input" | "output" | "cacheRead" | "cacheWrite" | "orchestration">;
+export type UsageCounts = Pick<Usage, "input" | "output" | "cacheRead" | "cacheWrite" | "orchestration"> &
+	Partial<Pick<Usage, "cost">>;
 
 /** Billed prompt tokens: input, cache writes and provider orchestration input (cache reads stay apart). */
 export function billedInput(usage: UsageCounts): number {

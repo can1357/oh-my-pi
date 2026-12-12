@@ -225,7 +225,15 @@ const migrationCases: MigrationCase[] = [
 	// The turn footer always showed; the old toggles added the request row's metrics and its Δ.
 	[
 		{ display: { showTokenUsage: true, showTurnTime: true } },
-		{ "display.usage.items": [...USAGE_ITEMS.filter(item => item !== "request.delta"), "request.delta"] },
+		// Request cost and duration never showed before, so they do not migrate on.
+		{
+			"display.usage.items": [
+				...USAGE_ITEMS.filter(
+					item => item !== "request.delta" && item !== "request.cost" && item !== "request.duration",
+				),
+				"request.delta",
+			],
+		},
 	],
 	[{ display: { showTokenUsage: false, showTurnTime: true } }, { "display.usage.items": [...DEFAULT_USAGE_ITEMS] }],
 	// Quoted-dotted `false` too: it must still override a lower layer's migrated `true`.

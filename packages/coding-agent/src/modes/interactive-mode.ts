@@ -1551,7 +1551,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#focusController.target ?? this.session;
 	}
 	get assistantImagesVisible(): boolean {
-		return cfgTerminalShowImages.get(this.settings);
+		return this.#display.showImages();
 	}
 	get tableChartsVisible(): boolean {
 		return this.#focusController.target === undefined;

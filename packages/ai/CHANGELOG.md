@@ -5,6 +5,7 @@
 ### Added
 
 - Codex requests and the OpenAI-compatible gateway now accept `persistent` reasoning on supported models such as GPT-6.3 Astra.
+- Native judges answer through GitHub Copilot decision models with the stored Copilot login, on each credential's own plan or enterprise host, honoring `COPILOT_INTEGRATION_ID` ([#22722](https://github.com/can1357/oh-my-pi/pull/22722) by [@Xytronix](https://github.com/Xytronix))
 
 ### Changed
 
@@ -15,6 +16,7 @@
 
 ### Fixed
 
+- Auth-gateway judgment routes now send the routed model's configured headers, including `models.yml` header overrides
 - Fixed Kimi receiving a dot instead of available reasoning on tool calls after a model switch, and Responses repeating that reasoning in visible history.
 - Chat Completions and Ollama now show distinct native and inline thinking together, without repeating mirrored text or showing placeholders.
 - Fixed the OpenAI-compatible Responses gateway ignoring `reasoning.summary` levels and `reasoning.effort: "none"`; requests that only set or hide the summary keep the model's default effort instead of forcing `medium`.
