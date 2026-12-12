@@ -88,7 +88,11 @@ export function countNewlines(text: string): number {
  */
 export function truncate(str: string, maxLen: number, ellipsis = "…"): string {
 	if (str.length <= maxLen) return str;
-	const sliceLen = Math.max(0, maxLen - ellipsis.length);
+	let sliceLen = Math.max(0, maxLen - ellipsis.length);
+	// Don't cut between the two halves of a surrogate pair (emoji, many CJK
+	// extension characters): a lone high surrogate renders as U+FFFD.
+	const last = str.charCodeAt(sliceLen - 1);
+	if (last >= 0xd800 && last <= 0xdbff) sliceLen--;
 	return `${str.slice(0, sliceLen)}${ellipsis}`;
 }
 

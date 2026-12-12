@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Truncated text no longer ends in a broken character (`�`) when the cut falls inside an emoji or other character outside the Basic Multilingual Plane ([#22589](https://github.com/can1357/oh-my-pi/pull/22589) by [@sarankumar1325](https://github.com/sarankumar1325)).
+
 ## [19.5.1] - 2026-12-11
 
 ### Fixed
