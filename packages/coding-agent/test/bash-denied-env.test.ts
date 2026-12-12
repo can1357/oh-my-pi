@@ -90,7 +90,7 @@ describe.skipIf(process.platform === "win32")("bash.deniedEnvVars", () => {
 			`import { extensionTheme } from ${modules.renderOutput};`,
 			`import { currentTheme } from ${modules.themeRuntime};`,
 			"const settings = await Settings.init({ inMemory: true, cwd: process.cwd() });",
-			'for (const id of ["async.enabled", "bash.autoBackground.enabled", "bashInterceptor.enabled"]) lookup(id).set(settings, false);',
+			'lookup("bashInterceptor.enabled").set(settings, false);',
 			"const out = {};",
 			...body,
 			"await Bun.write(Bun.stdout, JSON.stringify(out));",

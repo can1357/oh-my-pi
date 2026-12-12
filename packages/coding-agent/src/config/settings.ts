@@ -40,7 +40,7 @@ import { type Settings as SettingsCapabilityItem, settingsCapability } from "../
 import type { ModelRole } from "../config/model-roles";
 import { loadCapability } from "../discovery";
 import { AgentStorage, type AgentStorageApi } from "../session/agent-storage";
-import { type CompactionMethod, DEFAULT_COMPACTION_METHOD_ORDER } from "../session/compaction-methods";
+import { type CompactionMethod, DEFAULT_COMPACTION_METHOD_ORDER } from "../session/compaction";
 import { writeFileAtomically } from "../utils/atomic-file";
 import { isRegisteredSearchEngine } from "../web/search/provider";
 import { stringifyYamlConfig } from "@oh-my-pi/pi-utils/yaml-config";
@@ -68,6 +68,16 @@ import { isLightTheme } from "../ui/theme/service";
 
 /** Settings layer that supplies an effective value; see {@link Settings.getProvenance}. */
 export type SettingProvenance = "env" | "runtime" | "overlay" | "project" | "global" | "default";
+
+/** How each {@link SettingProvenance} reads in messages. */
+export const PROVENANCE_LABELS: Record<SettingProvenance, string> = {
+	env: "environment variable",
+	runtime: "session override",
+	overlay: "--config overlay",
+	project: "project config",
+	global: "global config",
+	default: "default",
+};
 
 /** Raw settings object as stored in YAML */
 export interface RawSettings {
@@ -847,8 +857,8 @@ export class Settings {
 	readonly warnState: WarnState = { invalid: new Map(), items: new Map() };
 	/** Change listeners bucketed by the `slot` of the setting they observe ({@link onEffectiveChange}). */
 	#changeListeners: (Set<SettingChangeListener> | undefined)[] = [];
-	/** Forwarders of every change into live {@link overlay} children. */
-	#childForwarders = new Set<SettingChangeListener>();
+	/** Listeners of every setting's changes, registered or not yet ({@link onAnyEffectiveChange}, {@link overlay} forwarders). */
+	#anyChangeListeners = new Set<SettingChangeListener>();
 	/** Instance this overlay reads through to ({@link overlay}); overlays never persist or write back. */
 	#parent: Settings | undefined;
 	/** A subagent-derived view inherits its parent's grant authority; host-created overlays do not. */
@@ -897,6 +907,7 @@ export class Settings {
 	#savePromise?: Promise<void>;
 	#projectSaveTimer?: NodeJS.Timeout;
 	#projectSavePromise?: Promise<void>;
+	#projectWritesFrozen = false;
 	/** In-flight layer refresh; concurrent strict reloads share it, others queue behind it. */
 	#activeReload?: { kind: LayerRefreshKind; promise: Promise<void> };
 	/** Whether {@link startWatching} is active. */
@@ -1077,12 +1088,12 @@ export class Settings {
 		const forward: SettingChangeListener = setting => {
 			const target = ref.deref();
 			if (!target) {
-				this.#childForwarders.delete(forward);
+				this.#anyChangeListeners.delete(forward);
 				return;
 			}
 			target.#applyParentChange(setting);
 		};
-		this.#childForwarders.add(forward);
+		this.#anyChangeListeners.add(forward);
 		return child;
 	}
 
@@ -1303,6 +1314,24 @@ export class Settings {
 	}
 
 	/**
+	 * Highest layer that replaces the global value of list `setting` instead of merging with it: a
+	 * runtime override (not a soft-pinned default), or a `--config` overlay / project value that is
+	 * `null` or empty. `undefined` when the global list is in effect.
+	 */
+	listReplacedBy(setting: AnySetting): SettingProvenance | undefined {
+		const segments = setting.segments;
+		if (getByPath(this.#overrides, segments) !== undefined && !this.#softPins.has(setting)) return "runtime";
+		for (const [layer, values] of [
+			["overlay", this.#configOverlay],
+			["project", projectLayerForMerge(this.#project)],
+		] as const) {
+			const value = getByPath(values, segments);
+			if (value === null || (Array.isArray(value) && value.length === 0)) return layer;
+		}
+		return this.#parent?.listReplacedBy(setting);
+	}
+
+	/**
 	 * Whether a runtime override — a CLI flag, a session-only write, an SDK override — sets `setting`
 	 * here or on an overlay parent. Such an override outranks the setting's environment variable; a
 	 * soft-pinned protocol default does not.
@@ -1497,11 +1526,11 @@ export class Settings {
 		if (!Object.is(setting.get(this), prev)) this.#notifyChange(setting);
 	}
 
-	/** Runs the listeners observing `setting`, then forwards the change to overlay children. */
+	/** Runs the listeners observing `setting`, then those observing every setting (overlay children included). */
 	#notifyChange(setting: AnySetting): void {
 		const listeners = this.#changeListeners[setting.slot];
 		if (listeners) runChangeListeners(listeners, setting);
-		if (this.#childForwarders.size > 0) runChangeListeners(this.#childForwarders, setting);
+		if (this.#anyChangeListeners.size > 0) runChangeListeners(this.#anyChangeListeners, setting);
 	}
 
 	/**
@@ -1513,6 +1542,17 @@ export class Settings {
 		for (const source of sources) (this.#changeListeners[source.slot] ??= new Set()).add(listener);
 		return () => {
 			for (const source of sources) this.#changeListeners[source.slot]?.delete(listener);
+		};
+	}
+
+	/**
+	 * Calls `listener` synchronously whenever any setting's effective value changes in this
+	 * instance, including settings registered after the call. Returns the unsubscribe.
+	 */
+	onAnyEffectiveChange(listener: SettingChangeListener): () => void {
+		this.#anyChangeListeners.add(listener);
+		return () => {
+			this.#anyChangeListeners.delete(listener);
 		};
 	}
 
@@ -1619,10 +1659,22 @@ export class Settings {
 		this.#syncConfigPolls();
 	}
 
-	/**
-	 * Flush any pending saves to disk.
-	 * Call before exit to ensure all changes are persisted.
-	 */
+	/** Drain debounced writes before journals and their workspace are handed to `omp mv`. */
+	async freezeProjectWrites(): Promise<void> {
+		this.#projectWritesFrozen = true;
+		try {
+			await this.flush();
+		} catch (error) {
+			this.#projectWritesFrozen = false;
+			throw error;
+		}
+	}
+
+	thawProjectWrites(): void {
+		this.#projectWritesFrozen = false;
+	}
+
+	/** Flush pending writes before exit or a change of workspace. */
 	async flush(): Promise<void> {
 		if (this.#mirror) return this.#forwardRefresh(this.#mirror, { op: "flush" });
 		if (this.#saveTimer) {
@@ -2241,6 +2293,7 @@ export class Settings {
 	 * Set a model role in the current project's settings layer.
 	 */
 	setProjectModelRole(role: ModelRole | string, modelId: string): void {
+		if (this.#projectWritesFrozen) throw new Error("Project settings are frozen for a move");
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "setProjectModelRole", role, modelId });
 		this.#setProjectModelRoleValue(role, modelId);
 		this.#captureRuntimeModelRoleOverride(role);
@@ -2250,6 +2303,7 @@ export class Settings {
 	 * Clear a model role from the current project's settings layer.
 	 */
 	clearProjectModelRole(role: ModelRole | string): void {
+		if (this.#projectWritesFrozen) throw new Error("Project settings are frozen for a move");
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "clearProjectModelRole", role });
 		this.#setProjectModelRoleValue(role, null);
 		this.#captureRuntimeModelRoleOverride(role);
@@ -3960,7 +4014,7 @@ export class Settings {
 			const imageSelector = (provider: string): string | undefined => {
 				// OpenRouter rows carry no gemini image-model swap (the gemini class
 				// binds to Google transports only), so its legacy target stays literal.
-				if (provider === "openrouter") return "openrouter/google/gemini-3-pro-image";
+				if (provider === "openrouter") return "openrouter/google/gemini-nano-banana-3";
 				const catalogProvider = legacyImageProviders[provider];
 				return catalogProvider ? bundledSelector(catalogProvider, model => model.imageModel) : undefined;
 			};

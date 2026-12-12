@@ -90,12 +90,13 @@ Argument handling:
 | `--session-id <uuid>`                   | Open the saved session with this ID (a lowercase UUID) as `--resume <uuid>` does, or start a new session under it when none exists, so a launcher can pass the same ID every time. With `--session-dir`, it looks only there. `--fork` and `--no-session` always start a session under the ID, which must then be unused. Fails beside `--continue`, `--resume` or `--restore`, or when the ID is unused where it looked but taken elsewhere. The provider session ID follows it unless `--provider-session-id` is set. |
 | `--from-claude`                         | Import a Claude Code session into OMP.                                                                                                                                                                                                                                                                        |
 | `--from-codex`                          | Import a Codex session into OMP.                                                                                                                                                                                                                                                                              |
+| `--from-agy`                            | Import an Antigravity CLI (`agy`) session into OMP.                                                                                                                                                                                                                                                           |
 | `--export <session>`                    | Export a session file to HTML and exit.                                                                                                                                                                                                                                                                       |
 | `--no-title`                            | Disable title auto-generation (equivalent to the `PI_NO_TITLE` [environment variable](./environment-variables.md)).                                                                                                                                                                                           |
 
 `--continue`, `--resume`, `--restore`, `--fork`, and foreign-session imports require
-persistence and cannot use `--no-session`. `--from-claude` and `--from-codex`
-are mutually exclusive and cannot be combined with `--continue`, `--resume`,
+persistence and cannot use `--no-session`. `--from-claude`, `--from-codex`, and
+`--from-agy` are mutually exclusive and cannot be combined with `--continue`, `--resume`,
 or `--fork`.
 
 #### Model selection
@@ -123,7 +124,7 @@ See [providers](./providers.md) and [models](./models.md) for model resolution.
 
 | Flag                  | Description                                                                                                                                               |
 | --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `--thinking <level>`  | Set the thinking level: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or `auto`.                                                             |
+| `--thinking <level>`  | Set the thinking level: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `persistent`, or `auto`.                                               |
 | `--hide-thinking`     | Hide thinking blocks in TUI output (display only; does not disable model thinking).                                                                       |
 | `--print-thoughts`    | Include thinking blocks in print-mode text output.                                                                                                        |
 | `--external-thinking` | Use a private scratchpad while disabling supported GPT/Claude/Gemini reasoning. Use at your own risk: providers have flagged this request shape as abuse. |
@@ -144,14 +145,16 @@ See [providers](./providers.md) and [models](./models.md) for model resolution.
 | Flag                       | Description                                                                                                                                                                                          |
 | -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `--tools <a,b,c>`          | Comma-separated list of tools to enable (default: tools enabled in settings; a tool whose setting is off stays off).                                                                                 |
-| `--no-tools`               | Restrict the session to the built-in tools named in `--tools` (none without it). Nothing else is loaded: no MCP servers, LSP, extensions (including extension-registered providers and hooks), custom tools, memory backend, auto-learn, Auto-QA or IRC. Subagents inherit the restriction. Goal and plan mode are unavailable. Cannot be combined with `--extension`, `--hook` or `--trusted-extension`. |
+| `--no-tools`               | Restrict the session to the built-in tools named in `--tools` (none without it). Nothing else is loaded: no MCP servers, LSP, extensions (including extension-registered providers and hooks), custom tools, memory backend, auto-learn, Auto-QA or IRC. Subagents inherit the restriction. With `--output-schema`, `yield` is also kept. Goal and plan mode are unavailable. Cannot be combined with `--extension`, `--hook` or `--trusted-extension`. |
 | `--no-lsp`                 | Disable LSP tools, formatting, and diagnostics.                                                                                                                                                      |
 | `--no-pty`                 | Disable PTY-based interactive bash execution.                                                                                                                                                        |
 | `--approval-mode <mode>`   | Override `tools.approvalMode` for this session (`always-ask`, `always-ask-cached`, `write`, or `yolo`). See [approval mode](./approval-mode.md).                                                     |
 | `--auto-approve`, `--yolo` | Force yolo tier approval; explicit tool/user policies and provider safety checks still apply.                                                                                                        |
 | `--advisor`                | Enable the advisor runtime (passively reviews each turn and injects notes). See [advisor / watchdog](./advisor-watchdog.md).                                                                         |
-| `--wait-async`             | Print mode: wait for this run's background jobs and start another turn in the same session with each result, even when `async.printWake` is off (the default is on). See [Headless / print mode](#headless--print-mode). |
+| `--wait-async` | Print mode: keep the run open for ordinary backgrounded calls and subagent results, even when `async.printWake` is off. See [Headless / print mode](#headless--print-mode). |
 | `--max-time <duration>`    | Stop the session after this duration (e.g. `600`, `10m`, `1h`).                                                                                                                                      |
+| `--output-schema <json\|path>` | Headless runs only: end the run with a `yield` whose data matches this schema (JTD or JSON Schema), given inline (a value starting with `{`) or as a file path. See [structured output](#structured-output---output-schema). |
+| `--output-schema-mode <mode>` | With `--output-schema`: `strict` (default) fails a result that violates the schema; `permissive` accepts data the `yield` tool let through after its retries, with a warning on stderr. |
 | `--motion <mode>`          | Animation preset: `full` (default), `reduced` (250 ms spinners, no shimmer or blink/fade) or `none` (static spinners and title). Streaming text is unaffected; see `--max-fps`. Overrides `tui.motion` and `PI_MOTION` for this run.                  |
 | `--spinner-interval <ms>`  | Milliseconds between spinner frames, terminal title included (default `80`, terminal title `250`; `0` = static). Overrides `tui.spinnerInterval` and `PI_SPINNER_INTERVAL` for this run.                                                                                  |
 | `--max-fps <n>`            | Repaint ceiling in frames per second (default `30`; `1`–`120`), streaming text included; keystroke echo keeps 30 fps. Overrides `tui.maxFps` and `PI_MAX_FPS` for this run.                                                                          |
@@ -226,27 +229,34 @@ Related flags for headless runs:
 - `--mode json` — emit structured events instead of rendered text.
 - `--no-title` — skip title auto-generation (also `PI_NO_TITLE`).
 - `--max-time <duration>` — bound the run.
-- `--wait-async` — keep the run alive for its background jobs even when `async.printWake` is off (below).
+- `--wait-async` — keep the run open for ordinary backgrounded calls and subagent results even when `async.printWake` is off (below).
 - `--warn-cost <usd>` / `--max-cost <usd>` — warn at, or stop sending model requests from, a spend.
 
-Print mode does not exit while the run's background jobs (`bash` or `task`
-calls run asynchronously, or slow calls auto-backgrounded) are still running:
-each job's result is delivered to the same session as it is in the TUI,
-starting another turn, and a turn may start further jobs (or child agents that
-message back). The process exits once the run ends — nothing streaming and
-nothing left that could resume it — and text mode prints the answer of the
-last turn. Bound unattended runs with `--max-time`.
+By default, print and JSON runs stay open for ordinary commands and eval cells
+that move to the background, and for background subagents. A result can start
+another turn in the same session. Text mode prints the answer of the last turn.
+Use `--max-time` to bound unattended runs.
 
-With `async.printWake: false`, print mode is single-shot: once its prompts are
-answered it disposes the session, which cancels background jobs the run
-started. Because no job result could reach the model, slow `bash` and `eval`
-calls are then not auto-backgrounded (`bash.autoBackground.enabled` and
-`eval.autoBackground.enabled` are forced off); they run in the foreground until
-their own timeout. `--wait-async` restores the waiting behavior for one run.
+With `async.printWake: false`, print and JSON runs return once their prompts are
+answered. Slow `bash` and `eval` calls stay in the foreground instead of moving
+to the background on a timer. `--wait-async` restores the default behavior for
+one run.
+
+When a shell command returns, any jobs it leaves running (such as `cmd &` or
+`nohup cmd &`) get their own job IDs. They do not keep a non-interactive run
+open, except that with `--wait-async` a job given a finite `timeout` holds a print
+run until it completes and its result reaches the model. Use `wait` before
+answering if you need any other job's results.
+
+Interactive sessions stop unregistered background work at session end, even
+with `nohup` or `disown`. Print, JSON, RPC, and ACP do not perform this cleanup
+and do not offer `o2ctl services`. Shell builtins still running in the background
+end when omp exits. Named services launched with bash's `name` option are
+available in every mode when `launch.enabled` is on.
 
 ```sh
-# Start a long build in the background, then react to its result in the same session
-omp -p --max-time 2h "Run the integration suite in the background and fix what fails"
+# Run a long command directly and use its result in the same session
+omp -p --max-time 2h "Run the integration suite and fix what fails"
 ```
 
 `--mode json` emits a session header followed by events as JSON lines.
@@ -255,6 +265,38 @@ messages arrive in `message_end`, and opaque provider replay payloads are omitte
 Terminal turn failures produce a nonzero exit status in both text and JSON modes.
 A run stopped by `--max-cost` exits with status `3`: the cap message goes to
 stderr (a `cost-gate` notice in JSON mode) and no answer is printed.
+
+#### Structured output (`--output-schema`)
+
+`--output-schema <json|path>` makes a headless run (`-p`, piped stdin, or
+`--mode text|json`) end with the `yield` tool, whose `data` is checked against the
+schema. Interactive, `rpc`, `rpc-ui` and `acp` launches are refused, and so is a
+launch that would open the session picker: pass a session id to `--resume`. Under
+`--no-tools` the run keeps the tools named in `--tools` plus `yield`; `todo` stays
+out while `yield` is required, unless prewalk claims it. `task` subagents the run
+starts default to the same schema and mode.
+
+```sh
+omp -p --no-tools --output-schema schema.json "Classify this change: $(git diff)" > result.json
+```
+
+- Text mode prints only the result as JSON and a newline on stdout; trust it only
+  at exit status `0`.
+- `--mode json` adds no event. The result is the `data` of the last successful
+  `yield` event (`tool_execution_end` with `toolName: "yield"`, `isError: false`
+  and `details.status: "success"`), valid only at exit status `0`. When that event
+  is a section (`type` is a list) or carries no `data`, the model answered in
+  sections: the result is their assembly, which only text mode prints.
+- A model that stops without calling `yield` gets up to three reminders; the last
+  one forces the tool.
+
+| Status | Meaning |
+| ------ | ------- |
+| `0` | A valid result was printed (in `permissive` mode it may still violate the schema; stderr says so). |
+| `1` | `--max-time` stopped a turn or the wait for background jobs, a turn failed, or a deliberate stop (Esc, an extension's `ctx.abort()`), as for any print run; also a refused command or a persistence failure after a valid result, which is still printed. |
+| `2` | Usage error, including an unreadable or invalid schema. |
+| `3` | `--max-cost` stopped the run. |
+| `4` | The run ended without a valid result, even if a command was refused or persistence failed too: no `yield` in time, a `yield` with an error, a result that fails the schema (`permissive` accepts only what the `yield` tool let through after its retries), a `yield` outdated by a later background result or any new input after it (a steer, a follow-up) and never replaced, a model whose `yield` calls are rejected 6 times in a row, a startup that ends without running (bare `--resume` with no sessions, an import with no sessions to import, a declined move), or a run that still has background work (jobs, subagents or pending results) with `async.printWake` off. |
 
 `plan.defaultOnStartup` is ignored in print mode because there is no plan-review
 UI. Use `--plan-yolo` for unattended planning and implementation.

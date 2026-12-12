@@ -97,6 +97,7 @@ interface ActiveMeter {
 	activeMs: number;
 	/** The open window's start; undefined while idle. */
 	since: number | undefined;
+	/** Last observed active timestamp for an open window. */
 	/** The session file the meter counts for. */
 	file: string | undefined;
 }
@@ -157,6 +158,7 @@ export class SessionStatusLine implements StatusLineModel {
 	 * place (`/resume`, `/move`, a fork) starts a fresh meter ({@link #meter}).
 	 */
 	readonly #meters = new WeakMap<AgentViewSession, ActiveMeter>();
+	readonly #openMeterWatchers = new Map<AgentViewSession, () => void>();
 	/** The active model's next tariff change, and the wakeup repainting the cost at it. */
 	#pricingTimer: NodeJS.Timeout | undefined;
 	#pricingAt: number | undefined;
@@ -360,6 +362,7 @@ export class SessionStatusLine implements StatusLineModel {
 
 	/** Zero the viewed session's active time; a running window is dropped too (its end then finds the meter idle). */
 	resetActiveTime(): void {
+		this.#clearOpenMeterWatcher(this.#session);
 		const meter = this.#meter();
 		if (meter.activeMs === 0 && meter.since === undefined) return;
 		meter.activeMs = 0;
@@ -369,22 +372,54 @@ export class SessionStatusLine implements StatusLineModel {
 	}
 
 	markActivityStart(): void {
+		const session = this.#session;
 		const meter = this.#meter();
 		if (meter.since !== undefined) return;
-		meter.since = Date.now();
-		this.#setBrandEdge(meter.since);
+		const now = Date.now();
+		meter.since = now;
+		this.#watchOpenMeter(session);
+		this.#setBrandEdge(now);
 		this.#syncClock();
 		this.refresh();
 	}
 
 	markActivityEnd(): void {
+		this.#clearOpenMeterWatcher(this.#session);
 		const meter = this.#meter();
 		if (meter.since === undefined) return;
-		meter.activeMs += Math.max(0, Date.now() - meter.since);
+		const now = Date.now();
+		meter.activeMs += Math.max(0, now - meter.since);
 		meter.since = undefined;
-		this.#setBrandEdge(Date.now());
+		this.#setBrandEdge(now);
 		this.#syncClock();
 		this.refresh();
+	}
+
+	#watchOpenMeter(session: AgentViewSession): void {
+		if (this.#openMeterWatchers.has(session)) return;
+		const unsubscribe = session.subscribeRunState(state => {
+			if (state !== "idle") return;
+			this.#clearOpenMeterWatcher(session);
+			const current = this.#meters.get(session);
+			if (current && current.since !== undefined) {
+				const now = Date.now();
+				current.activeMs += Math.max(0, now - current.since);
+				current.since = undefined;
+				if (session === this.#session) {
+					this.#setBrandEdge(now);
+					this.#syncClock();
+					this.refresh();
+				}
+			}
+		});
+		this.#openMeterWatchers.set(session, unsubscribe);
+	}
+
+	#clearOpenMeterWatcher(session: AgentViewSession): void {
+		const unsubscribe = this.#openMeterWatchers.get(session);
+		if (!unsubscribe) return;
+		this.#openMeterWatchers.delete(session);
+		unsubscribe();
 	}
 
 	/**
@@ -460,7 +495,14 @@ export class SessionStatusLine implements StatusLineModel {
 		if (session !== this.#session) {
 			this.#session = session;
 			this.#startupContext = undefined;
+			const existing = this.#meters.get(session);
+			if (existing?.since !== undefined && session.runStartedAt === undefined && !session.isStreaming) {
+				this.#clearOpenMeterWatcher(session);
+				existing.activeMs += Math.max(0, Date.now() - existing.since);
+				existing.since = undefined;
+			}
 			this.#attach(session);
+			this.#syncClock();
 		}
 		this.refresh();
 	}
@@ -511,6 +553,10 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#disposed = true;
 		this.#unsubscribe?.();
 		this.#unsubscribe = undefined;
+		for (const unsubscribe of this.#openMeterWatchers.values()) {
+			unsubscribe();
+		}
+		this.#openMeterWatchers.clear();
 		clearTimeout(this.#streamBump);
 		clearInterval(this.#clockTimer);
 		clearTimeout(this.#usageTimer);
@@ -535,8 +581,7 @@ export class SessionStatusLine implements StatusLineModel {
 	 * entry still warm past its expiry (a warming refresh in flight) needs no wakeup: the refresh's events repaint.
 	 */
 	#syncCacheExpiryTimer(status: StatusFacts["promptCache"], now: number): void {
-		const expiresAt =
-			status?.state === "warm" && status.ttlMs !== undefined ? status.touchedAt + status.ttlMs : undefined;
+		const expiresAt = status?.state === "warm" ? status.expiresAt : undefined;
 		const at = expiresAt !== undefined && expiresAt > now && !this.#disposed ? expiresAt : undefined;
 		if (at === this.#cacheExpiryAt) return;
 		clearTimeout(this.#cacheExpiryTimer);
@@ -577,7 +622,11 @@ export class SessionStatusLine implements StatusLineModel {
 		const unsubscribeRunState = session.subscribeRunState(state => {
 			if (state === "idle") this.markActivityEnd();
 		});
+		const unsubscribeSpeculation = session.subscribeSpeculationState?.(() => {
+			this.#queueBump("session");
+		});
 		this.#unsubscribe = () => {
+			unsubscribeSpeculation?.();
 			unsubscribeRunState();
 			unsubscribeEvents();
 		};
@@ -725,6 +774,7 @@ export class SessionStatusLine implements StatusLineModel {
 				output: stats.output,
 				cacheRead: stats.cacheRead,
 				cacheWrite: stats.cacheWrite,
+				agentCache: sessionManager.getAssistantCacheStatistics(),
 				orchestrationInput: stats.orchestrationInput,
 				orchestrationOutput: stats.orchestrationOutput,
 				premiumRequests: stats.premiumRequests,
@@ -886,8 +936,7 @@ export class SessionStatusLine implements StatusLineModel {
 		// Invalidated while this read ran (a turn ended, the cwd moved): read again.
 		if (this.#vcsStale) this.refresh();
 		if (generation !== this.#vcsGeneration) return;
-		const previous = this.#vcs.peek();
-		if (JSON.stringify(previous) !== JSON.stringify(next)) this.#vcs.set(next);
+		if (!Bun.deepEquals(this.#vcs.peek(), next)) this.#vcs.set(next);
 		const pr = next.pr ?? undefined;
 		if (pr?.url !== this.#lastPr?.url) {
 			this.#lastPr = pr;

@@ -29,6 +29,7 @@ import { createMockModel, type MockHandler } from "@oh-my-pi/pi-ai/providers/moc
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { logger } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage, createUserMessage, earlierSettledOf, withToolCall } from "./helpers";
 
 const baseModel = createMockModel({ responses: [] }).model;
@@ -739,6 +740,49 @@ describe("Agent", () => {
 			provider: mock.model.provider,
 			model: mock.model.id,
 		});
+	});
+
+	it("marks a throw nothing classifies as internal and logs it with its stack; a provider failure stays one", async () => {
+		const logged: unknown[] = [];
+		const unregister = logger.registerLogSink(event => {
+			if (event.message === "Agent run threw") logged.push(event.context?.error);
+		});
+		try {
+			const crash = new TypeError("request.instrument is not a function");
+			const { agent: crashed } = mockAgent(
+				[],
+				{},
+				{
+					streamFn: () => {
+						throw crash;
+					},
+				},
+			);
+			await crashed.prompt("go");
+			expect(lastAssistant(crashed)).toMatchObject({
+				stopReason: "error",
+				errorMessage: crash.message,
+				errorInternal: true,
+			});
+
+			const unavailable = Object.assign(new Error("Service Unavailable"), { status: 503 });
+			const { agent: rejected } = mockAgent(
+				[],
+				{},
+				{
+					streamFn: () => {
+						throw unavailable;
+					},
+				},
+			);
+			await rejected.prompt("go");
+			expect(lastAssistant(rejected)).toMatchObject({ stopReason: "error", errorStatus: 503 });
+			expect(lastAssistant(rejected).errorInternal).toBeUndefined();
+
+			expect(logged).toEqual([crash]);
+		} finally {
+			unregister();
+		}
 	});
 
 	it("on a failed partial stream, pairs completed tool calls with synthetic results and drops incomplete ones", async () => {

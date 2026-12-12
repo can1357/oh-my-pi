@@ -1094,6 +1094,19 @@ describe("ModelRegistry", () => {
 			expect(learned?.thinking).toEqual(unknown.thinking);
 		});
 
+		test("thinking overrides keep persistent's Codex mapping but cannot enable it on another transport", () => {
+			const thinking = { mode: "effort", efforts: [Effort.Low, Effort.Persistent] };
+			const registry = create({
+				"openai-codex": { modelOverrides: { "gpt-6.3-astra": { thinking } } },
+				anthropic: { modelOverrides: { "claude-opus-5-5": { thinking } } },
+			});
+			expect(registry.find("openai-codex", "gpt-6.3-astra")?.thinking).toMatchObject({
+				efforts: [Effort.Low, Effort.Persistent],
+				effortMap: { persistent: "disabled" },
+			});
+			expect(registry.find("anthropic", "claude-opus-5-5")?.thinking?.efforts).toEqual([Effort.Low]);
+		});
+
 		test("custom rows keep explicit thinking verbatim; overrides replace it but keep catalog prefix binding", () => {
 			const customThinking: ThinkingConfig = { mode: "anthropic-adaptive", efforts: [Effort.Minimal, Effort.High] };
 			const budget: ThinkingConfig = { mode: "budget", efforts: [Effort.Low, Effort.Medium] };
@@ -1311,6 +1324,19 @@ describe("ModelRegistry", () => {
 			// A gateway serving the same id decides for itself whether it accepts `reasoning_effort`.
 			expect(custom("my-gateway")).not.toHaveProperty("supportsReasoningEffort");
 			expect(custom("fireworks")).toMatchObject({ supportsReasoningEffort: false });
+		});
+
+		test("custom-model cost fallback never borrows a price across a TEE or MaaS route", () => {
+			const cost = (id: string) =>
+				finalizeCustomModel(
+					{ id, provider: "my-gateway", api: "openai-completions", baseUrl: "https://gateway.example/v1" },
+					{ useDefaults: true },
+				).cost;
+			// Only the base model's row matches: its price is not the route's.
+			expect(cost("kimi-k3.1-pro:tee").input).toBe(0);
+			expect(cost("deepseek-v4-flash-maas").input).toBe(0);
+			// A bundled row on the same route still prices it.
+			expect(cost("glm-5.1:tee").input).toBeGreaterThan(0);
 		});
 
 		test("an api change moves a custom model to a kind the new api serves and keeps one it still serves", () => {

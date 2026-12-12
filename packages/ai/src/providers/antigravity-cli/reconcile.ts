@@ -1,5 +1,4 @@
 /** Maps omp's per-step transcript onto one stateful agy turn. */
-import { createHash } from "node:crypto";
 import { prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import { matchesShakenText } from "@oh-my-pi/pi-utils/shake-text";
@@ -9,12 +8,14 @@ import type {
 	DeveloperMessage,
 	ImageContent,
 	Message,
-	TextContent,
 	ToolResultMessage,
+	UserContentBlock,
 	UserMessage,
 } from "../../types";
+import { flattenFallbackMediaBlocks } from "../vision-guard";
 import type { McpContent, McpToolOutput } from "./mcp-bridge";
 import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" };
+import resumeTurnTemplate from "./resume-turn.md" with { type: "text" };
 import toolResultBlockTemplate from "./tool-result-block.md" with { type: "text" };
 import toolResultReferenceTemplate from "./tool-result-reference.md" with { type: "text" };
 import transcriptTemplate from "./transcript.md" with { type: "text" };
@@ -93,7 +94,7 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 
 /** Fingerprint model-visible ordered content, excluding timestamps, usage and presentation metadata. */
 export function transcriptDigest(messages: readonly Message[]): string {
-	const hash = createHash("sha256");
+	const hash = new Bun.SHA256();
 	for (const message of messages) {
 		hash.update(stableStringifyJson(messageContent(message)));
 		hash.update("\n");
@@ -146,7 +147,8 @@ function holds(entry: LedgerEntry, message: Message): boolean {
 }
 
 /**
- * Replay earlier turns as labelled history, then send trailing input directly.
+ * Replay earlier turns as labelled history, then send trailing input directly. A replay without
+ * trailing input was rebuilt mid-turn (e.g. by compaction), so it asks agy to resume that turn.
  * Reject oversized replay instead of letting agy silently truncate its tail.
  */
 export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
@@ -186,6 +188,7 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 			blocks.push({ type: "text", text: `</${tag}>` });
 		}
 		blocks.push({ type: "text", text: "</conversation-checkpoint>" });
+		if (split === replay.length) blocks.push({ type: "text", text: prompt.render(resumeTurnTemplate, {}) });
 	}
 	for (const message of replay.slice(split)) {
 		if (isInputMessage(message)) blocks.push(...inputBlocks(message));
@@ -239,7 +242,7 @@ export function toolResultDelivery(result: ToolResultMessage): ToolResultDeliver
 	const texts: McpContent[] = [];
 	const images: ImageContent[] = [];
 	let textBytes = 0;
-	for (const part of result.content) {
+	for (const part of flattenFallbackMediaBlocks(result.content)) {
 		if (part.type === "image") {
 			images.push(part);
 		} else {
@@ -274,9 +277,9 @@ export function isInputMessage(message: Message): message is InputMessage {
 	return message.role === "user" || message.role === "developer";
 }
 
-function contentBlocks(content: string | readonly (TextContent | ImageContent)[]): ContentBlock[] {
+function contentBlocks(content: string | readonly UserContentBlock[]): ContentBlock[] {
 	if (typeof content === "string") return [{ type: "text", text: content }];
-	return content.map(part =>
+	return flattenFallbackMediaBlocks(content).map(part =>
 		part.type === "text"
 			? { type: "text", text: part.text }
 			: { type: "image", data: part.data, mimeType: part.mimeType },
@@ -327,7 +330,7 @@ function ledgerParts(message: Message): LedgerPart[] {
 			case "image":
 				parts.push({
 					type: "image",
-					value: createHash("sha256").update(part.mimeType).update("\n").update(part.data).digest("hex"),
+					value: new Bun.SHA256().update(part.mimeType).update("\n").update(part.data).digest("hex"),
 				});
 				break;
 			case "toolCall":

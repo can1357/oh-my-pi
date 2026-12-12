@@ -6,6 +6,42 @@
 
 - Added an `envRemove` option to `getShellConfig()`: the listed names (none when omitted) are left out of the returned env and reported as `ShellConfig.envRemove`; `removeEnvNames()` drops names from a copied env, and `DEFAULT_ENV_DENYLIST` exports the provider API keys the Python kernel withholds ([#22325](https://github.com/can1357/oh-my-pi/pull/22325) by [@itskaism](https://github.com/itskaism)).
 
+## [19.5.1] - 2026-12-11
+
+### Fixed
+
+- First-time installations of optional runtimes now time out after 10 minutes instead of hanging indefinitely ([#12276](https://github.com/can1357/oh-my-pi/issues/12276), [#22428](https://github.com/can1357/oh-my-pi/pull/22428) by [@Yahiro025](https://github.com/Yahiro025)).
+
+## [19.5.0] - 2026-12-11
+
+### Breaking Changes
+
+- Removed `getSessionOwnersDir()`. The daemon now tracks live session ownership, so there is no longer a per-session lock directory to inspect.
+
+### Added
+
+- Added `openSqliteReader` to open an existing SQLite database in query-only mode by default, even when its WAL sidecar files are missing on Apple platforms ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch)).
+- Added `mathCloserEnd` to `math-delimiters` to locate the end of a matching closing delimiter even when the enclosed content is not treated as math.
+
+### Fixed
+
+- Fixed plain prose containing adjacent words and no backslashes between `$` or `$$` delimiters being rendered as a run-together formula.
+
+## [19.4.10] - 2026-12-09
+
+### Breaking Changes
+
+- Removed `@oh-my-pi/pi-utils/xml`. Use `Bun.XML.parse` to parse XML documents.
+
+### Added
+
+- Added an `onComment` option to `readSseEvents`. Observers passed to `readSseJson` and `readSseJsonOrText` now receive SSE keep-alive comments as frames with the `comment` field set.
+
+### Changed
+
+- Markdown emphasis, link, and bracket matching ignores delimiters inside ANSI escape sequences ([#22350](https://github.com/can1357/oh-my-pi/pull/22350) by [@nurseiit](https://github.com/nurseiit))
+- Hex colors now follow Bun’s palette mapping in 16- and 256-color terminals. Truecolor output and style resets are unchanged.
+
 ## [19.4.9] - 2026-12-08
 
 ### Breaking Changes

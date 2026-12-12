@@ -1,0 +1,239 @@
+---
+group: Models & accounts
+slug: roles
+title: Models & roles
+lede: Pick models, adjust thinking effort, save presets, route work through built-in roles, and configure fallback chains.
+---
+
+omp separates **which model runs a request** from **how a task behaves**:
+
+- A **model** is a concrete `provider/model-id`, such as `anthropic/claude-opus-5-5` or `openai-codex/gpt-5.5`.
+- A **role** is a named routing slot—such as `default`, `smol`, or `slow`—that resolves to a model. Features and subagents point at roles, so changing a role updates everything that uses it.
+- A **preset** is a named snapshot of your role assignments and default thinking level that you can switch between with one command.
+
+Subagents layer behavior, instructions, and tool limits on top of roles; see [Subagents](/docs/subagents) for configuring specialists.
+
+You do not need to configure roles to start. Once a provider is authenticated, omp picks usable models automatically for unassigned built-in roles. Pin a role when you want predictable quality, latency, cost, or provider routing.
+
+## Quick actions
+
+| Action | In a session | From the shell |
+|---|---|---|
+| Open the model hub (models, roles, cycle order, fallbacks) | `/model` or `Alt+M` | — |
+| Switch model for this session only | `/switch <model>` or `Alt+P` | `omp --model <selector>` |
+| Cycle through your role models | `Ctrl+P` / `Shift+Ctrl+P` | — |
+| Change thinking effort | `/effort <level>` or `Shift+Tab` | `omp --thinking <level>` |
+| Switch a saved model preset | `/modelpreset switch <name>` | `omp --preset <name>` |
+
+## Switch models in a session
+
+Use `/switch` (or `Alt+P`) to change the active model for the current conversation without rewriting your saved role assignments. `/switch` accepts an exact `provider/model-id`, a fuzzy name like `opus`, a role alias like `@slow`, and an optional thinking suffix:
+
+```text
+/switch openai-codex/gpt-5.5:high
+/switch @smol
+```
+
+Press `Ctrl+P` to step forward through your quick-cycle roles (`Shift+Ctrl+P` steps backward). The default cycle is `smol`, `default`, `slow`, skipping any role without an available model. Change the order in `/model` under **Roles**, or in `~/.omp/agent/config.yml`:
+
+```yaml
+cycleOrder:
+  - default
+  - slow
+  - smol
+```
+
+To target a specific model or role for a single delegated step right from the prompt composer, type `^` to open model-tag completion (for example `^slow` or `^opus:high`).
+
+If a model supports an opt-in larger context window, toggle it for the session with `/extended-context [on|off|status]`.
+
+## Set thinking effort
+
+For reasoning-capable models, set how much thinking budget omp requests with `/effort` or cycle through available levels with `Shift+Tab`:
+
+```text
+/effort high
+/effort off
+/effort
+```
+
+Running `/effort` with no argument opens the thinking selector in the TUI (or prints the active level and available options). Ordinary levels are `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and `auto`. If you pick a depth a model does not support, omp snaps it to the nearest level that model accepts.
+
+On supported Codex models, use `/effort persistent` or `omp --model openai-codex/gpt-6.3-astra:persistent` for long-running tasks. Persistent asks the agent to follow work through to a verified result. The main agent gets time reminders and a task deadline (by default 24 hours, renewed after 12 hours of work). This does not extend a hard timeout or override a stop request. Neither `max` nor `auto` selects Persistent.
+
+You can also set effort per launch or pin it to a role:
+
+- Launch flag: `omp --thinking xhigh`
+- Config default: `defaultThinkingLevel` (default `high`)
+- Role or selector suffix: `openai-codex/gpt-5.5:xhigh`
+
+To hide thinking blocks in the transcript without turning reasoning off, pass `--hide-thinking` or set `hideThinkingBlock: true`.
+
+## Assign built-in roles
+
+Open `/model` (or press `Alt+M`) and open **Roles** to view both your explicit assignments and omp's automatic selections.
+
+1. Select a role.
+2. Pick a model from the available catalog (locked providers start `/login`).
+3. Optionally pick a thinking level for that role.
+
+Clear an explicit assignment to return that role to automatic selection. By default, changes save globally to `~/.omp/agent/config.yml`. Set `modelRoleStorage: project` to let the hub ask whether each change should save globally or to the current project's `.omp/config.yml` (roles omitted from the project file inherit the global assignment).
+
+You can also edit `modelRoles` directly in YAML:
+
+```yaml
+modelRoles:
+  default: anthropic/claude-opus-5-5
+  smol: google-ai-ultra/gemini-3.5-flash-lite
+  slow: openai-codex/gpt-5.5:xhigh
+  plan: anthropic/claude-opus-5-5:high
+  task: "@default"
+```
+
+Each role value accepts:
+
+| Form | Meaning | Example |
+|---|---|---|
+| Exact selector | Prefer `provider/model-id` in saved config so routing never drifts. | `anthropic/claude-opus-5-5` |
+| Ordered list | Comma-separated selectors tried left to right; first available match wins. | `anthropic/claude-opus-5-5,openai/gpt-5.5` |
+| Role alias | Reuse another role (`@role`; `*` means `@default`). | `commit: "@smol"` |
+| Thinking suffix | Pin reasoning effort whenever this role is selected. | `openai-codex/gpt-5.5:high` |
+
+### Override roles for one launch
+
+CLI flags and environment variables override roles for a single run without changing saved config:
+
+| Target | Flag | Environment variable | Precedence |
+|---|---|---|---|
+| Active session model | `--model <selector>` | — | Launch flag |
+| `smol` | `--smol <selector>` | `PI_SMOL_MODEL` | Flag, then env, then config/auto |
+| `slow` | `--slow <selector>` | `PI_SLOW_MODEL` | Flag, then env, then config/auto |
+| `plan` | `--plan <selector>` | `PI_PLAN_MODEL` | Flag, then env, then config/auto |
+
+### All built-in roles
+
+Chat roles route interactive sessions, background utilities, and subagents:
+
+| Role | What routes to it |
+|---|---|
+| `default` | Normal interactive turns and the main-session default. |
+| `smol` | Fast, low-cost utility work and the default handoff target for [Prewalk](/docs/prewalk). |
+| `slow` | Difficult reasoning and review where extra latency is acceptable. |
+| `vision` | Image inspection when a vision-capable model is needed. |
+| `plan` | Architecture and planning in [Plan mode](/docs/plan). |
+| `commit` | Commit-message generation. |
+| `tiny` | Very small background work such as titles, memory helpers, and speech cleanup (follows `smol` when unassigned). |
+| `memory` | Memory extraction and consolidation helpers. |
+| `task` | General [Subagent](/docs/subagents) work when an agent does not name another model. |
+| `advisor` | Independent review model for [Advisor](/docs/advisor) (seeks a separate strong model rather than inheriting `default`). |
+| `widget` | Generating live status widgets for long-running background jobs. |
+
+Specialized capability roles route non-chat models (they accept matching model kinds from authenticated providers):
+
+| Role | What routes to it |
+|---|---|
+| `image` | Image generation models. |
+| `web` | Web search engines and search-capable models. |
+| `speech` | Text-to-speech (`tts`) models. |
+| `dictation` | Speech-to-text (`stt`) models. |
+| `judge` | Fast yes/no judgment models used by `find`, tool interceptor rules, and `eval` `judge()`. |
+
+Extensions and custom subagents can also introduce custom role names. A custom role appears in `/model` once referenced in `modelRoles`, `cycleOrder`, or `modelTags`.
+
+## Save and switch model presets
+
+A **model preset** saves your entire `modelRoles` map and `defaultThinkingLevel` under one name—handy for switching between a high-reasoning setup, a fast budget setup, or a work/personal provider split.
+
+Save the current configuration:
+
+```text
+/modelpreset save deep
+```
+
+Switch presets in a session (or run `/modelpreset` with no arguments to pick from a list):
+
+```text
+/modelpreset switch deep
+/modelpreset list
+/modelpreset delete deep
+```
+
+To launch one session on a preset without modifying your saved config, pass `--preset`:
+
+```sh
+omp --preset deep "Audit the migration script"
+```
+
+Preset names must start with a letter and contain only letters, digits, `-`, or `_`. `/modelpreset save` writes to global `~/.omp/agent/config.yml` under `modelPresets`; project configs may also define presets for that repository.
+
+## Configure retry fallback chains
+
+Role assignments pick your preferred model. **Retry fallback chains** tell omp which model to try next when a request fails or hits a quota limit.
+
+Configure them in `/model` under **Roles** (add fallback rows under a role, or pick **New fallback**), or in `~/.omp/agent/config.yml`:
+
+```yaml
+retry:
+  modelFallback: true
+  fallbackOn: any
+  fallbackRevertPolicy: cooldown-expiry
+  fallbackChains:
+    default:
+      - openai-codex/gpt-5.5
+      - google-ai-ultra/gemini-4-neon
+    "google-ai-ultra/*":
+      - google/*
+      - google-vertex/*
+```
+
+Entries are tried from top to bottom; entries without valid credentials or catalog matches are skipped. A `default` chain also covers other roles that have no chain of their own.
+
+| Pattern | As a chain key | As a fallback entry |
+|---|---|---|
+| Role name (`default`, `vision`) | Protects that role's selected model. | Not valid as an entry; name a concrete model or wildcard. |
+| `provider/model-id` | Protects that exact model regardless of role. | Switches to that exact model; an optional `:level` suffix sets effort (omitting it inherits the turn's effort). |
+| `provider/*` | Protects any model from that provider. | Keeps the failing model ID and tries it on the named provider. |
+| `provider/prefix/*` | Protects IDs under that provider-side prefix. | Re-prefixes the bare model ID (for example `google/gemini-4-neon` to `openrouter/google/gemini-4-neon`). |
+
+By default, omp switches on any provider error (`retry.fallbackOn: any`) and returns to the primary model once its cooldown expires (`retry.fallbackRevertPolicy: cooldown-expiry`). If you want omp to switch before hitting a hard subscription cap, enable `retry.usageAwareFallback: true` (see [Speed, usage & cost](/docs/usage#rotate-across-multiple-accounts)).
+
+## Settings
+
+| Setting | Default | What it does |
+|---|---|---|
+| `modelRoles` | `{}` | Map of role names to model selectors, comma lists, or `@role` aliases. |
+| `modelRoleStorage` | `global` | `global` saves hub edits to the active profile; `project` prompts between global and `.omp/config.yml`. |
+| `defaultThinkingLevel` | `high` | Default reasoning effort (`off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `persistent`, `auto`). |
+| `cycleOrder` | `[smol, default, slow]` | Role order for `Ctrl+P` / `Shift+Ctrl+P`. |
+| `modelPresets` | `{}` | Named snapshots of `modelRoles` and `defaultThinkingLevel`, managed by `/modelpreset`. |
+| `modelTags` | `{}` | Display metadata (`name`, `color`, `hidden`) for built-in or custom roles. |
+| `modelProviderOrder` | `[]` | Preferred provider tie-breaking order when a bare model ID exists on multiple providers. |
+| `enabledModels` | `[]` | Allow-list of models (supports path-scoped entries). |
+| `retry.modelFallback` | `true` | Allow retry recovery to move along `retry.fallbackChains`. |
+| `retry.fallbackChains` | `{}` | Ordered fallback targets per role, model, or provider wildcard. |
+| `retry.fallbackOn` | `any` | Which failures trigger fallback: `any`, `usage-limit`, or `except-usage-limit`. |
+| `retry.fallbackRevertPolicy` | `cooldown-expiry` | `cooldown-expiry` returns to the primary after cooldown; `never` stays on the fallback. |
+| `retry.rateLimitWalksChain` | `false` | When `true`, walk the fallback chain immediately on rate limits even for turns with model-signed thinking blocks. |
+| `retry.waitForUsageReset` | `false` | When `true`, wait past `retry.maxDelayMs` for reported quota reset times (leave off for unattended runs). |
+| `retry.usageAwareFallback` | `false` | Proactively switch accounts or fallback models when a coding plan nears its limit. |
+| `retry.usageReservePct` | `10` | Remaining plan percentage treated as reserve margin when `usageAwareFallback` is on. |
+| `retry.usageReservePolicy` | `confirm` | Action inside the reserve margin: `confirm`, `auto`, or `fail-closed`. |
+| `providers.anthropic.serverSideFallback` | `false` | Opt in to Anthropic's server-side fallback for supported Claude models. |
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| `Ctrl+P` says only one role model is available | Open `/model` → **Roles** and make sure at least two roles in `cycleOrder` resolve to authenticated models. |
+| A role resolves to the same model as `default` | Unassigned roles often inherit `default` automatically. Pin the role explicitly in `/model` → **Roles** if you want a separate model. |
+| A fallback chain never triggers | Confirm `retry.modelFallback` is `true`, check `retry.fallbackOn`, verify the key matches the active role or `provider/model-id`, and confirm the fallback provider has valid credentials. |
+| `Unknown model` when switching or launching | Run `omp models find <name>` to see exact available `provider/model-id` selectors, or `omp models refresh` for newly released models. |
+| Image inspection reports no vision model | Assign `modelRoles.vision` to a model that supports image input; assigning a text-only model does not enable vision. |
+| Role changes disappear in another repository | Check `modelRoleStorage`. With `project`, assignments saved to `.omp/config.yml` apply only inside that repo. |
+
+## Related
+
+- [Providers](/docs/providers): sign in to providers and check which models are available.
+- [Speed, usage & cost](/docs/usage): fast/ultrafast/slow modes, usage meters, account rotation, and cost controls.
+- [Prewalk](/docs/prewalk): plan with a strong model and hand off automatically to a faster one at the first edit.
+- [Subagents](/docs/subagents): configure specialist agents and per-agent model overrides.

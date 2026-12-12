@@ -10,6 +10,8 @@ provider "antigravity-cli" {
 	preserves-max-output-tokens #false
 	// agy executes its control tools internally alongside the IDE MCP tools.
 	requires-native-tools #true
+	// Images go through agy's built-in `generate_image` (`images/antigravity-cli.ts`).
+	image-model "gemini-nano-banana-3"
 
 	// The roster `agy acp` 1.5.12 advertises in `session/new` config options
 	// (orchestrators omitted: they drive agy's own subagents, which this
@@ -19,6 +21,16 @@ provider "antigravity-cli" {
 	// seeded at $0 so `pricing-peer` mirrors each model's API list price at
 	// build time.
 	seed api="antigravity-acp" base-url="https://antigravity.google" bundle="always" {
+		// agy's `generate_image` tool, not a chat model: Google picks the image
+		// model server-side, Nano Banana 3 since 2026-12-08
+		// (https://antigravity.google/blog/nano-banana-3/). Limits are the Gemini
+		// API row's.
+		model "gemini-nano-banana-3" name="Nano Banana 3" {
+			reasoning #false
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=131072 max-tokens=65536
+		}
 		model "gemini-4-carbon" name="Gemini 4 Carbon" {
 			reasoning #true
 			input "text" "image"
@@ -89,6 +101,9 @@ provider "antigravity-cli" {
 		thinking-mode "effort"
 		thinking-efforts "low" "medium" "high" "xhigh"
 		thinking-default-level "medium"
+	}
+	models "gemini-nano-banana-3" {
+		kind "image"
 	}
 	// Unlike its siblings, agy 1.5.12 opens a Neon session at `high`.
 	models "gemini-4-neon" {

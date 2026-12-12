@@ -71,6 +71,7 @@ describe("AgentSession eager todo enforcement", () => {
 	async function createSession(
 		settingsOverride: Record<string, unknown> = {},
 		sessionOverride: Partial<AgentSessionConfig> = {},
+		sessionModel = model,
 	): Promise<void> {
 		// The bundled model keeps real Anthropic tool-choice handling; the mock only scripts and records turns.
 		mock = createMockModel({ handler: { content: ["done"] } });
@@ -94,7 +95,7 @@ describe("AgentSession eager todo enforcement", () => {
 		}) as unknown as AgentTool;
 		const agent = new Agent({
 			getApiKey: () => "test-key",
-			initialState: { model, systemPrompt: ["Test"], tools: [todoTool, bashTool], messages: [] },
+			initialState: { model: sessionModel, systemPrompt: ["Test"], tools: [todoTool, bashTool], messages: [] },
 			convertToLlm,
 			getToolChoice: () => session?.nextToolChoiceDirective(),
 			streamFn: mock.stream,
@@ -157,6 +158,19 @@ describe("AgentSession eager todo enforcement", () => {
 			toolChoice: undefined,
 			roles: [...calls[0]!.roles, "assistant", "user"],
 		});
+	});
+
+	it("offers the todo reminder without requiring the first call on a model that cannot force tools", async () => {
+		await createSession({}, {}, getBundledModel("anthropic", "claude-opus-5-5")!);
+		await session.prompt("list all work trees");
+
+		expect(observedCalls()).toEqual([
+			{
+				toolChoice: undefined,
+				roles: ["developer", "user"],
+				texts: [expect.stringContaining("Consider calling"), "list all work trees"],
+			},
+		]);
 	});
 
 	it("initializes todos once, then continues within the same user turn", async () => {

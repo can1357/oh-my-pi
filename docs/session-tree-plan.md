@@ -139,7 +139,7 @@ Label persistence:
 
 Tree selector behavior (`tree-selector.ts`):
 
-- Flattens tree for navigation, keeps active-path highlighting, and prioritizes displaying the active branch first.
+- Flattens tree for navigation and keeps active-path highlighting; at each fork the side branches nest above the line that goes on (the active branch, else the largest), which stays at the fork's depth.
 - Supports filter modes: `default`, `no-tools`, `user-only`, `labeled-only`, `all`.
    - `default` suppresses settings/bookkeeping entries: `label`, `custom`, model/thinking/service-tier/title changes, `model_usage`, credential pins, session initialization, TTSR injections, mode changes, and reset boundaries.
    - `user-only` includes ordinary user messages and user-invoked skill/collaboration custom prompts.

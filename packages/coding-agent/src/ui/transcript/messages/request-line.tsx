@@ -16,8 +16,8 @@
  * - Settled ({@link RequestNote}): a marker when the provider retried, the
  *   stream went silent for {@link SILENCE_RECORD_MS} or more, or the first
  *   token took a minute or more.
- * - `/debug request` ({@link RequestReport}): the session's latest request
- *   with every fact, response headers included, refreshed each second.
+ * - Report rows ({@link requestReportRows}): a request's every fact, response
+ *   headers included, for `/debug request` and Copy diagnostics.
  *
  * Terminal look: `omp.assistant.request` in `src/ui/styles/messages/assistant.ts`
  * (the spinner frame, then the rows from `term`); the note is an
@@ -28,7 +28,7 @@ import { type Accessor, computed, effect, type JSXNode, onCleanup, signal, untra
 import { sparkline } from "@oh-my-pi/pi-tui/term/painters/chart";
 import { formatBytes, formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
-import { type RequestMonitor, type RequestTrace, SILENCE_RECORD_MS } from "../../../session/request-trace";
+import { type RequestTrace, SILENCE_RECORD_MS } from "../../../session/request-trace";
 import { MessageDivider } from "./markers";
 
 /** Wait before showing the connection line, measured from request start or the last data frame. */
@@ -183,7 +183,7 @@ function detailRows(trace: RequestTrace, now: number): RequestRow[] {
 }
 
 /** Every fact of `trace` as rows: the phase, when it was sent, the details, and the response headers. */
-function reportRows(trace: RequestTrace, now: number): RequestRow[] {
+export function requestReportRows(trace: RequestTrace, now: number): RequestRow[] {
 	const rows: RequestRow[] = [
 		headRow(trace, requestPhase(trace, now)),
 		[{ t: `sent at ${new Date(trace.startedAt).toISOString()}`, s: "muted" }],
@@ -199,7 +199,7 @@ function reportRows(trace: RequestTrace, now: number): RequestRow[] {
 
 /** `trace` as plain text for a bug report or provider support (Copy diagnostics). */
 export function requestDiagnostics(trace: RequestTrace, now = Date.now()): string {
-	return reportRows(trace, now)
+	return requestReportRows(trace, now)
 		.map(row => row.map(span => span.t).join(""))
 		.join("\n");
 }
@@ -287,46 +287,6 @@ export function RequestLine(props: {
 				}
 			</section>
 		);
-}
-
-/**
- * The session's latest request, every fact refreshed each second, following
- * each new request as it is sent (`/debug request`). `monitor` is undefined for
- * a session homed on another thread.
- */
-export function RequestReport(props: { readonly monitor: RequestMonitor | undefined }): JSXNode {
-	const monitor = props.monitor;
-	if (!monitor) {
-		return (
-			<text spans={[{ t: "This session runs on another thread; its requests are traced there.", s: "muted" }]} />
-		);
-	}
-	const tick = signal(0);
-	const bump = (): void => tick.set(untrack(tick) + 1);
-	const timer = setInterval(bump, TICK_MS);
-	timer.unref?.();
-	const unsubscribe = monitor.subscribe(bump);
-	onCleanup(() => {
-		clearInterval(timer);
-		unsubscribe();
-	});
-	return (
-		<col role="omp.debug.request">
-			{() => {
-				tick();
-				const trace = monitor.last;
-				if (!trace) {
-					return (
-						<text
-							key="none"
-							spans={[{ t: "No request yet: the next one the agent sends shows here.", s: "muted" }]}
-						/>
-					);
-				}
-				return reportRows(trace, Date.now()).map((row, index) => <text key={`r${index}`} spans={row} />);
-			}}
-		</col>
-	);
 }
 
 /** The settled note's label; undefined for a request with nothing abnormal to remember. */

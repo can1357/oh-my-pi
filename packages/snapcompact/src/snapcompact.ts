@@ -54,8 +54,10 @@
  */
 
 import { type } from "@oh-my-pi/omptype";
-import type { Api, ImageContent, Message, Model, TextContent } from "@oh-my-pi/pi-ai";
+import type { Api, ImageContent, Message, Model, TextContent, UserContentBlock } from "@oh-my-pi/pi-ai";
+import { getProviderHooks } from "@oh-my-pi/pi-ai/provider-hooks";
 import { reachesBudgetedHost } from "@oh-my-pi/pi-ai/providers/anthropic-state";
+import { isCatalogEndpointUrl } from "@oh-my-pi/pi-catalog/compat/catalog-endpoint";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import {
 	type ImageSize,
@@ -64,6 +66,7 @@ import {
 	imageTokens,
 	resolveImageMaxEdge,
 	resolveImageTokenization,
+	resolveSnapcompactDenseMaxFrameSize,
 	resolveSnapcompactFrameSize,
 	resolveSnapcompactVariant,
 } from "@oh-my-pi/pi-catalog/compat/image-tokenization";
@@ -574,7 +577,14 @@ export function providerFrameBudget(model: Model | undefined): number {
 
 /** Whether `model` may get a fresh `read` result as frames (catalog `snapcompact-image-reads`, opt-in). */
 export function readerImagesReadResults(model: Model): boolean {
-	return resolveCatalogPolicy(model).snapcompactImageReads === true;
+	const policy = resolveCatalogPolicy(model).snapcompactImageReads;
+	if (policy === true) return true;
+	if (policy === "catalog-endpoint") {
+		return (
+			!model.transport && !getProviderHooks(model.provider)?.stream && isCatalogEndpointUrl(model, model.baseUrl)
+		);
+	}
+	return false;
 }
 
 /** Whether `model` reads an archive's kept text in place of its frames (catalog `snapcompact-text-archive`, opt-in). */
@@ -2092,10 +2102,7 @@ export function historyBlocks(archive: Archive, options: HistoryBlockOptions = {
  * fit, priced as {@link historyBlocks} prices them, and replaces each run of dropped frames with one omission notice.
  * Returns `blocks` itself when every frame fits.
  */
-export function capFrameDataBytes(
-	blocks: (TextContent | ImageContent)[],
-	maxFrameDataBytes: number,
-): (TextContent | ImageContent)[] {
+export function capFrameDataBytes(blocks: UserContentBlock[], maxFrameDataBytes: number): UserContentBlock[] {
 	const kept = new Set<number>();
 	let usedBytes = 0;
 	let dropped = false;
@@ -2111,7 +2118,7 @@ export function capFrameDataBytes(
 	}
 	if (!dropped) return blocks;
 
-	const capped: (TextContent | ImageContent)[] = [];
+	const capped: UserContentBlock[] = [];
 	let omittedFrames = 0;
 	let omittedBytes = 0;
 	const flushOmitted = (): void => {
@@ -2140,12 +2147,15 @@ export function capFrameDataBytes(
 
 /** Denser companion of `high` for the foveated archive middle: same family and
  *  frame size (identical per-frame bill) but a tighter cell. Returns `high`
- *  unchanged for doc layouts, CJK grids, or when no denser
- *  variant exists (foveation off). */
-function denseCompanion(high: Shape, api: Api | undefined): Shape {
+ *  unchanged for doc layouts, CJK grids, frames larger than the reader's
+ *  `snapcompact-dense-max-frame-size`, or when no denser variant exists
+ *  (foveation off). */
+export function denseCompanion(high: Shape, reader?: ShapeTarget): Shape {
 	if (high.columns === 2 || high.wideCells === false) return high;
+	const maxEdge = reader ? resolveSnapcompactDenseMaxFrameSize(reader) : undefined;
+	if (maxEdge !== undefined && high.frameSize > maxEdge) return high;
 	const low: Shape = {
-		...SHAPE_VARIANTS[FAMILY_VARIANT_LOW[apiFamily(api)]],
+		...SHAPE_VARIANTS[FAMILY_VARIANT_LOW[apiFamily(reader?.api)]],
 		frameSize: high.frameSize,
 		frameTokenEstimate: high.frameTokenEstimate,
 		...(high.imageDetail && { imageDetail: high.imageDetail }),
@@ -2168,7 +2178,7 @@ export function archiveInShape(
 	reader: ShapeTarget | undefined,
 	resolveFrameData?: HistoryBlockOptions["resolveFrameData"],
 ): boolean {
-	const tiers = [shape, denseCompanion(shape, reader?.api)].map(tier => ({ tier, ...geometry(tier) }));
+	const tiers = [shape, denseCompanion(shape, reader)].map(tier => ({ tier, ...geometry(tier) }));
 	const laidOut = archive.frames.every(frame =>
 		tiers.some(
 			({ tier, cols, rows }) =>
@@ -2294,14 +2304,16 @@ function planArchive(text: string, high: Shape, low: Shape, maxFrames: number): 
 	}
 
 	// Foveate the imaged middle: HQ edges, dense center, drop the oldest dense slice.
-	const capLo = geometry(low).capacity;
 	const imageEdgeFrames = Math.min(HQ_EDGE_FRAMES, Math.floor((maxFrames - 1) / 2));
 	const headPages = hiPages.slice(0, imageEdgeFrames);
 	const tailPages = imageEdgeFrames > 0 ? hiPages.slice(hiPages.length - imageEdgeFrames) : [];
 	const imageHead = headPages.join("");
 	const imageTail = tailPages.join("");
 	const middleSource = imageText.slice(imageHead.length, imageText.length - imageTail.length);
-	let middlePages = paginateCells(middleSource, capLo, geometry(low).cols, usesWideCells(low));
+	let middlePages =
+		low === high
+			? hiPages.slice(imageEdgeFrames, hiPages.length - imageEdgeFrames)
+			: paginateCells(middleSource, geometry(low).capacity, geometry(low).cols, usesWideCells(low));
 	const middleBudget = maxFrames - 2 * imageEdgeFrames;
 	let truncatedChars = 0;
 	let middleText = middleSource;
@@ -2642,7 +2654,7 @@ export async function compact<TMessage = Message>(
 		const baseShape = options?.shape ?? resolveShapeForText(archiveText, options?.model);
 		const frameSize = options?.frameSize ?? baseShape.frameSize;
 		const high = frameSize === baseShape.frameSize ? baseShape : { ...baseShape, frameSize };
-		const low = denseCompanion(high, options?.model?.api);
+		const low = denseCompanion(high, options?.model);
 		// The engine default caps archive growth; a caller-supplied maxFrames only
 		// lowers it further (an upper limit), never raising it past the default.
 		const maxFrames = Math.max(1, Math.min(options?.maxFrames ?? MAX_FRAMES_DEFAULT, MAX_FRAMES_DEFAULT));

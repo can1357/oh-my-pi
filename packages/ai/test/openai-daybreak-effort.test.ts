@@ -17,7 +17,7 @@ const GPT_56_MODEL_IDS = [
 	"gpt-5.6-terra",
 	"gpt-5.6-terra-pro",
 ];
-const GPT_56_EFFORTS = [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max];
+const GPT_56_EFFORTS = [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max] as const;
 
 const context = userContext("hello");
 

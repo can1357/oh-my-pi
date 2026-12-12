@@ -1,0 +1,370 @@
+---
+group: Reference & help
+slug: cli
+title: CLI reference
+lede: Look up any omp launch flag or subcommand and see exactly how to call it.
+---
+
+`omp` has one default command, which starts a coding session, and a set of subcommands for everything around a session: signing in, listing models, managing plugins, moving sessions, and collecting diagnostics.
+
+```sh
+omp [flags] [messages...]      # start a session (the default command)
+omp <command> [args] [flags]   # run a subcommand
+```
+
+If the first word is not a subcommand, omp treats it as a prompt. `omp "fix the build"` starts a session with that message; `omp models` lists models. `omp --help` lists commands and common flags, and `omp <command> --help` prints the flags for one command.
+
+## Start a session
+
+```sh
+# Interactive session
+omp
+
+# Interactive session with a first prompt
+omp "List all .ts files in src/"
+
+# Attach files or images to the first message
+omp @prompt.md @image.png "What does this screenshot show?"
+
+# Answer once and exit (print mode)
+omp -p "Summarize the last commit"
+
+# Continue the most recent session
+omp --continue "What did we decide?"
+```
+
+Rules for the default command:
+
+- `@path` attaches a file or image to the first message.
+- Piped input becomes prompt text and selects print mode: `git diff | omp "review this"`.
+- `--` ends flag parsing. Everything after it is message text, even if it looks like a flag.
+- Flags written before a subcommand apply only to `launch` and `acp`. `--profile` is the exception: it applies to every command.
+- A few plugin words (`list`, `remove`, `uninstall`, `marketplace`, `discover`, `upgrade`, `enable`, `disable`, `extensions`) print a hint to use `omp plugin` when they look like a management command. To send one as a prompt, write `omp launch list`.
+
+## Launch flags
+
+### Session and workspace
+
+| Flag | What it does |
+|---|---|
+| `--cwd <dir>` | Start in another directory. |
+| `--add-dir <dir>` | Add a second workspace directory. Repeatable. |
+| `--allow-home` | Allow starting in `~` instead of switching to a temporary directory. |
+| `--profile <name>` | Use a separate profile with its own sign-ins, sessions, settings, and caches. |
+| `--alias <command>` | Create a shell shortcut for the selected profile and exit. Use with `--profile`. |
+| `--config <file>` | Load an extra settings file on top of your settings for this run. Repeatable. |
+| `--session-dir <dir>` | Store and look up sessions in this directory. |
+| `--no-session` | Do not save the session. |
+
+### Resume and history
+
+| Flag | What it does |
+|---|---|
+| `-c`, `--continue` | Continue the previous session. |
+| `-r`, `--resume [id]` | Resume a session by ID prefix or file path. With no value, open the picker. `--session` is an alias. |
+| `--restore [id]` | Resume like `--resume`, then carry on with what the last process left unfinished: the interrupted turn and the subagents it was running. |
+| `--fork <session>` | Copy a saved session into a new one and continue there. |
+| `--from-claude` | Import a Claude Code session. |
+| `--from-codex` | Import a Codex session. |
+| `--export <file>` | Export a session file to HTML and exit. |
+| `--no-title` | Do not generate a session title. |
+
+See [Sessions](/docs/sessions) for what each of these does to your history.
+
+### Models and thinking
+
+| Flag | What it does |
+|---|---|
+| `--model <name>` | Model for this session. A bare name is matched loosely (`opus`); with a provider the ID must be exact (`openai/gpt-5.2`). |
+| `--smol <name>` | Model for the `smol` role (fast, cheap work). |
+| `--slow <name>` | Model for the `slow` role (thorough reasoning). |
+| `--plan <name>` | Model for the `plan` role. |
+| `--preset <name>` | Start on a saved model preset: its role models and default thinking level. |
+| `--models <a,b,c>` | Limit `Ctrl+P` model cycling to these patterns. |
+| `--thinking <level>` | Thinking level: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `persistent`, or `auto`. |
+| `--service-tier <tier>` | OpenAI service tier: `none`, `auto`, `default`, `flex`, `scale`, `priority`, or `ultrafast`. |
+| `--hide-thinking` | Hide thinking blocks in the transcript. The model still thinks. |
+| `--api-key <key>` | API key for this run. By default omp uses stored sign-ins and environment variables. |
+| `--provider <name>` | Legacy provider selector. Prefer `--model provider/id`. |
+| `--no-judge` | Run judge calls only on the active model's provider. |
+| `--no-spotlight` | Run Spotlight calls only on the active model's provider. |
+| `--offline` | Keep all auxiliary model calls on the active model's provider. This is not a network firewall. |
+| `--external-thinking` | Replace built-in reasoning with a private scratchpad on supported models. Providers have flagged this request shape as abuse; use at your own risk. |
+
+See [Models & roles](/docs/roles) for roles, presets, and thinking levels.
+
+### Plan, goal, and prewalk
+
+| Flag | What it does |
+|---|---|
+| `--goal <objective>` | Start a fresh interactive session in goal mode and begin work on the objective. Cannot be combined with a prompt or a resume flag. |
+| `--plan-yolo` | Start in read-only plan mode, approve the plan automatically, then switch models to implement it. |
+| `--plan-yolo-into <name>` | Model that implements a `--plan-yolo` plan. Defaults to the `smol` role. |
+| `--prewalk` | Plan on the active model, then switch to a faster model at the first edit. |
+| `--prewalk-into <name>` | Model that prewalk switches to. Defaults to the `smol` role. |
+| `--no-prewalk` | Turn prewalk off for this run, even if it is enabled in settings. |
+| `--advisor` | Turn on the advisor, a second model that reviews each turn. |
+
+See [Plan mode](/docs/plan), [Goals & loops](/docs/goal), [Prewalk](/docs/prewalk), and [Advisor](/docs/advisor).
+
+### Tools and approvals
+
+| Flag | What it does |
+|---|---|
+| `--tools <a,b,c>` | Enable only these tools. A tool that is off in settings stays off. |
+| `--no-tools` | Allow only the built-in tools named in `--tools`. Loads no MCP servers, language servers, extensions, custom tools, or memory. |
+| `--no-lsp` | Turn off language-server tools, formatting, and diagnostics. |
+| `--no-pty` | Run shell commands without a pseudo-terminal. |
+| `--approval-mode <mode>` | Approval mode for this session: `always-ask`, `always-ask-cached`, `write`, or `yolo`. |
+| `--auto-approve`, `--yolo` | Approve every tool call without asking. |
+
+See [Built-in tools](/docs/tools) for tool names and [Tool approvals](/docs/approvals) for the modes.
+
+### Extensions, skills, and context
+
+| Flag | What it does |
+|---|---|
+| `-e`, `--extension <path>` | Load an extension file. Repeatable. |
+| `--hook <path>` | Load a hook or extension file. Repeatable. |
+| `--trusted-extension <path>` | Load only these extension files, given as absolute paths, and skip extension discovery. Repeatable. |
+| `--plugin-dir <dir>` | Load a plugin from a directory. Repeatable. |
+| `--no-extensions` | Skip extension discovery. Explicit `-e` paths still load. |
+| `--skills <globs>` | Load only skills matching these patterns, such as `git-*,docker`. |
+| `--no-skills` | Do not load skills. |
+| `--no-rules` | Do not load rules. |
+| `--no-context-files` | Do not load context files such as `AGENTS.md` and `CLAUDE.md`. |
+| `--system-prompt <text>` | Replace the system prompt. |
+| `--system-prompt-template <file>` | Use a file as the system prompt template. Cannot be combined with `--system-prompt`. |
+| `--append-system-prompt <text>` | Append text or a file's contents to the system prompt. |
+
+### Print mode and automation
+
+| Flag | What it does |
+|---|---|
+| `-p`, `--print` | Process the prompt without the interactive UI, print the answer, and exit. |
+| `--mode <mode>` | Output mode: `text` (default), `json`, `rpc`, `rpc-ui`, or `acp`. |
+| `--print-thoughts` | Include thinking blocks in print-mode text output. |
+| `--wait-async` | In print mode, wait for background jobs and feed each result back to the session before exiting. |
+| `--max-time <duration>` | Stop the session after this long, such as `600`, `10m`, or `1h`. |
+| `--warn-cost <usd>` | Warn once when the session's spend, subagents included, reaches this amount. |
+| `--max-cost <usd>` | Stop sending model requests once spend reaches this amount. Print mode exits with status `3`. |
+| `--no-ui` | With `--mode rpc` or `--mode rpc-ui`, run extensions without UI. |
+
+See [Headless & CI](/docs/headless), [RPC](/docs/rpc), and [Editors (ACP)](/docs/acp).
+
+### Display
+
+| Flag | Default | What it does |
+|---|---|---|
+| `--motion <preset>` | `full` | Animation preset: `full`, `reduced`, or `none`. |
+| `--spinner-interval <ms>` | `80` | Milliseconds between spinner frames. `0` makes spinners static. |
+| `--max-fps <n>` | `30` | Repaint limit in frames per second, from `1` to `120`. |
+| `--prepaint <mode>` | `on` | Draw the prompt box before startup finishes: `on`, `off`, or `force`. |
+
+### Help and version
+
+| Flag | What it does |
+|---|---|
+| `-h`, `--help` | Show help for `omp` or a subcommand. |
+| `-v`, `--version` | Print the installed version. |
+
+## Subcommands
+
+Aliases appear once, next to the command they belong to.
+
+### Sessions and storage
+
+| Command | What it does |
+|---|---|
+| `omp share [session] [--gist]` | Share a saved session through an encrypted link. `--gist` uploads to a secret GitHub gist instead. |
+| `omp anonymize [session] [-o <dir>]` | Write a shareable copy of a session and its subagents with contents redacted. Defaults to the most recent session for the current directory. |
+| `omp session pack <session> <out.tar>` | Pack a session with its attachments to move it to another machine. |
+| `omp session unpack <archive.tar> --cwd <dir>` | Unpack a packed session into a project directory on this machine. |
+| `omp session moved <session> --to <label>` | Mark the local copy as moved, so resuming it later creates a fork. |
+| `omp session lease [--json] -- <id>...` | Report which sessions a running omp currently owns. |
+| `omp mv <source> <destination>` | Move a folder and its saved sessions, prompt history, and recaps. A daemon with session-lease support pauses live writers and resumes them at the new paths. Otherwise the move is uncoordinated. |
+| `omp gc [flags]` | Clean up storage. Shows what it would do unless you add `--apply`. Scope it with `--blobs`, `--archive`, `--wal`, `--stale`, `--compress`, or `--strip`. |
+| `omp play [file] [-s <speed>] [-i <seconds>]` | Replay a `/record` recording in the terminal. Space pauses, `q` quits. |
+| `omp clip [file] [-t <title>] [-d <description>]` | Upload a `/record` recording to live.omp.sh as a public clip and print its URL. |
+
+See [Sessions](/docs/sessions).
+
+### Sign-in and credentials
+
+| Command | What it does |
+|---|---|
+| `omp login [provider]` | Sign in to a provider from the terminal. With no provider, pick one from a list. Same as `/login`. |
+| `omp auth export` | Print every stored credential as JSON. Treat the output as a secret. |
+| `omp auth import <file>` | Merge exported credentials into this machine. Use `-` to read from standard input. |
+| `omp auth key` | Print the key that encrypts stored credentials, or set it with `omp auth key -`. |
+| `omp token <provider>` | Print the API key or access token for a provider. `-l` lists accounts, `-a <n>` picks one, `--force-refresh` refreshes it first. |
+| `omp auth-broker <action>` | Run or manage a shared credential vault for several machines. |
+| `omp auth-gateway <action>` | Run a local proxy that serves requests with your stored credentials. |
+
+See [Providers](/docs/providers) and [Credentials & secrets](/docs/secrets).
+
+### Models, usage, and cost
+
+| Command | What it does |
+|---|---|
+| `omp models` | List available chat models by provider. `--kind all` lists every kind; `--json` prints JSON. |
+| `omp models <provider>` | List one provider's models. |
+| `omp models find <text>` | Search models by name. |
+| `omp models refresh` | Fetch a fresh model catalog. |
+| `omp usage` | Show usage limits for every signed-in account. `-p <provider>` filters, `-r` redacts account names, `--history --days <n>` shows the trend. |
+| `omp usage clients [--days <n>]` | Break token use down by client. |
+| `omp usage accounts` | List each signed-in account's provider and identity key. |
+| `omp usage reset [target]` | List saved rate-limit resets, or spend one: `omp usage reset codex/3`. |
+| `omp usage invalidate` | Drop cached usage reports. |
+| `omp stats` | Open the local usage dashboard. `-s` prints a summary, `-j` prints JSON, `-p <port>` picks the port (default `3847`). |
+| `omp tiny-models list` | List the small local models used for titles, memory, and word completion. |
+| `omp tiny-models download <model>` | Download one of those models, or `all`. |
+
+See [Models & roles](/docs/roles) and [Speed, usage & cost](/docs/usage).
+
+### Plugins, skills, and settings
+
+`omp plugins` is an alias of `omp plugin`, and `omp skills` of `omp skill`.
+
+| Command | What it does |
+|---|---|
+| `omp plugin list` | List installed plugins. |
+| `omp plugin install <target>...` | Install an npm package, a marketplace plugin (`name@marketplace`), or a local path. `--scope user` (default) or `--scope project`. |
+| `omp plugin uninstall <name>...` | Remove a plugin. |
+| `omp plugin link <path>` | Link a local plugin directory for development. |
+| `omp plugin enable <name>`, `omp plugin disable <name>` | Turn an installed plugin on or off. |
+| `omp plugin upgrade [name]` | Upgrade one plugin, or all outdated plugins. |
+| `omp plugin discover [marketplace]` | Browse available plugins. |
+| `omp plugin marketplace <add\|remove\|update\|list>` | Manage marketplace sources. |
+| `omp plugin features <name>` | Show or change a plugin's optional features with `--enable`, `--disable`, or `--set`. |
+| `omp plugin config <list\|get\|set\|delete>` | Read or change a plugin's settings. |
+| `omp plugin doctor [--fix]` | Check plugin health and optionally repair it. |
+| `omp install <target>...` | Shortcut for `omp plugin install` and `omp plugin link`. |
+| `omp skill install [spec]...` | Install skills from the registry at skills.omp.sh. `-g` installs for your user. |
+| `omp skill update`, `omp skill uninstall <name>...` | Update or remove installed skills. |
+| `omp skill search <query>`, `omp skill info <spec>` | Find skills in the registry. |
+| `omp skill list [dir]` | List the skills a session in that directory would load. |
+| `omp skill publish [dir]` | Publish a skill. Run `omp skill` for the full publishing command list. |
+| `omp config list` | List every setting and its value. `--scope global` or `--scope project` shows only what that file sets. |
+| `omp config get <key>` | Print one setting. |
+| `omp config set <key> <value>` | Change a setting. |
+| `omp config reset <key>` | Restore a setting's default. |
+| `omp config path` | Print the settings directory. |
+| `omp config init-xdg` | Set up the XDG directory layout. |
+| `omp agents unpack` | Copy the bundled subagent definitions to `~/.omp/agent/agents` so you can edit them. `--project` writes to `./.omp/agents`. |
+| `omp ttsr <list\|test\|scan>` | List stream rules, test one against a snippet, or scan files. |
+
+See [Plugins & marketplaces](/docs/plugins), [Skills](/docs/skills), [Settings](/docs/settings), and [Stream rules](/docs/ttsr).
+
+### Git and project work
+
+`omp wt` is an alias of `omp worktree`.
+
+| Command | What it does |
+|---|---|
+| `omp git [revision] [-C <dir>]` | Open the fullscreen git view: diffs, staging, and a commit box. |
+| `omp commit` | Generate a commit message, update changelogs, and commit. `--dry-run` previews, `--push` pushes, `--no-changelog` skips changelogs, `-c <text>` adds context. |
+| `omp worktree [list]` | List managed worktrees. |
+| `omp worktree add <path> [commit]` | Add a linked git worktree. `-b <branch>` creates a branch, `-d` detaches. |
+| `omp worktree clear` | Remove managed worktrees. `-n` previews, `--all` includes live ones. |
+| `omp cleanse [request]` | Find project diagnostics, such as type errors, and fix them with parallel subagents. `-a` runs every checker, `-t` also runs tests, `-n <count>` caps the subagents. |
+| `omp find <query> [path]` | Search code by describing what it does. Prints matching files and line ranges. |
+
+See [Commits & git](/docs/commit).
+
+### Collaboration and streaming
+
+| Command | What it does |
+|---|---|
+| `omp join <link>` | Join a shared session. Same as `/join`. |
+| `omp collab list` | List sessions on this machine that are being shared. |
+| `omp collab link <id>` | Print the link for one of them. `--view` prints a view-only link. |
+| `omp stream [--title <text>]` | Broadcast your local sessions to your public live channel. |
+
+See [Collab & streaming](/docs/collab).
+
+### Background processes, shells, and remote hosts
+
+| Command | What it does |
+|---|---|
+| `omp ps` | List background processes omp is supervising. `-a` includes other projects and sessions. |
+| `omp ps logs <name> [-f]` | Show a process's output. `-f` keeps following. |
+| `omp ps stop <name>`, `omp ps kill <name>`, `omp ps restart <name>` | Control a process. |
+| `omp ps send <name> <text>` | Send input to a process, or a signal with `--signal SIGINT`. |
+| `omp shell` | Open an interactive shell console. `-C <dir>` sets the working directory. |
+| `omp zsh`, `omp bash`, `omp sh` | Run a shell on omp's built-in shell engine. All arguments go to the shell. |
+| `omp ssh add <name> --host <host>` | Save an SSH host. Also accepts `--user`, `--port`, `--key`, and `--scope project\|user`. |
+| `omp ssh list`, `omp ssh remove <name>` | List or remove saved hosts. |
+
+### Editors and integrations
+
+| Command | What it does |
+|---|---|
+| `omp acp` | Run omp as an ACP server for editors such as Zed. Accepts launch flags. |
+| `omp browser-relay install` | Install the omp Chrome extension so omp can drive your own browser tabs. `omp browser-relay sync` updates it. |
+
+See [Editors (ACP)](/docs/acp) and [Web & browser](/docs/web).
+
+### Setup, updates, and diagnostics
+
+| Command | What it does |
+|---|---|
+| `omp setup` | Run the onboarding wizard. |
+| `omp setup python`, `omp setup speech` | Install what an optional feature needs. `--check` only reports. |
+| `omp update` | Install the latest version. `-c` only checks, `-f` forces, `-l` updates plugins, `--canary` and `--stable` switch channels. |
+| `omp completions <bash\|zsh\|fish>` | Print a shell completion script. |
+| `omp debug <profile\|report\|memory> <pid>` | Collect a profile, a report bundle, or memory statistics from a running omp. Results land in `~/.omp/reports`. |
+| `omp read <path-or-url>` | Print what omp's `read` tool returns for a file, URL, or archive member. |
+| `omp search <query>` | Run a web search with your configured search providers. Aliases: `omp q`, `omp web-search`. |
+| `omp say <text>` | Speak text with the local speech engine. `--out <file>` writes a WAV file instead. |
+| `omp images [status\|doctor\|probe\|purge]` | Inspect the backends that publish images as URLs. Alias: `omp img`. |
+| `omp compress <file>...` | Rewrite a text file into a denser form for prompts and report what it drops. |
+
+See [Install & update](/docs/install) and [Troubleshooting](/docs/troubleshooting).
+
+## Turn on shell completions
+
+Completion scripts cover every command, action, and flag.
+
+```sh
+# zsh: add to ~/.zshrc
+eval "$(omp completions zsh)"
+
+# bash: add to ~/.bashrc
+eval "$(omp completions bash)"
+
+# fish: install once
+omp completions fish > ~/.config/fish/completions/omp.fish
+```
+
+Restart the shell, type `omp ` and press Tab.
+
+## Examples
+
+```sh
+# Start in another directory with a second workspace root
+omp --cwd apps/web --add-dir packages/ui "Fix the broken component test"
+
+# Start on a saved model preset
+omp --preset deep "Refactor the importer"
+
+# Work toward a goal from the first second
+omp --goal "Get the test suite green"
+
+# Pick a crashed session back up, subagents included
+omp --restore <session-id>
+
+# One bounded run for CI, with machine-readable output
+omp -p --mode json --no-session --max-time 10m --max-cost 2 \
+  "Check whether generated files are current" > events.jsonl
+
+# Read-only audit with approval prompts for anything that writes
+omp --tools read,grep,glob --approval-mode write "Audit the migration"
+```
+
+## Related
+
+- [Slash commands](/docs/slash): the commands you run inside a session
+- [Environment variables](/docs/env): variables that set the same things as some flags
+- [Headless & CI](/docs/headless): print mode, JSON output, and exit codes in depth
+- [Settings](/docs/settings): make a flag's behavior permanent

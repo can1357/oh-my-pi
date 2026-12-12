@@ -20,8 +20,6 @@ import { isRecord } from "../utils";
 export const THINKING_BINDING_CONTROLS_BETA = "thinking-binding-controls-2026-08-01";
 /** Gates `thinking.display: "updates"`. */
 export const THINKING_DISPLAY_UPDATES_BETA = "thinking-display-updates-2026-08-18";
-/** Lets a paused reply carry a resumption token (see `anthropic-resumption.ts`). */
-export const RESUMPTION_BETA = "resumption-2026-10-08";
 
 /** Ephemeral prefix-cache breakpoint marker. */
 export type CacheControlEphemeral = {
@@ -377,11 +375,6 @@ export type MessageCreateParams = {
 	fallback_credit_token?: string;
 	/** Message threads beta: start or continue a server-held conversation. */
 	thread?: ThreadParam;
-	/**
-	 * Resumption beta ({@link RESUMPTION_BETA}): `{type: "enabled"}` opts a reply
-	 * into resumption tokens; with `token`, the request continues that paused reply.
-	 */
-	resumption?: { type: "enabled"; token?: string };
 	/** Cache-diagnosis beta (`cache-diagnosis-2026-04-07`): the response this request follows. */
 	diagnostics?: { previous_message_id: string | null };
 };
@@ -509,8 +502,6 @@ export type StopDetails = {
 	explanation?: string | null;
 	fallback_credit_token?: string | null;
 	fallback_has_prefill_claim?: boolean | null;
-	/** Resumption beta: `available` carries the token that continues this paused reply. */
-	resumption?: { type: string; token?: string | null } | null;
 };
 
 export type MessageDelta = {
@@ -529,13 +520,13 @@ export type RawContentBlockDeltaEvent = {
 	type: "content_block_delta";
 	index: number;
 	delta: ContentBlockDelta;
-	/** Resumption beta: a resumed reply re-sends content the paused reply already delivered. */
+	/** The provider marked this delta as previously delivered. */
 	replayed?: boolean;
 };
 export type RawContentBlockStopEvent = {
 	type: "content_block_stop";
 	index: number;
-	/** Resumption beta: the pause cut this block; a resumed reply continues it. */
+	/** The provider ended this block before it was complete. */
 	incomplete?: boolean;
 };
 export type RawMessageDeltaEvent = {

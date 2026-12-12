@@ -103,6 +103,21 @@ export interface ToolCallResult extends ToolResult {
 	}[];
 }
 
+/** Compare the raw result facts, not their obfuscated presentation or a live/persisted message envelope. */
+export function sameToolResult(a: ToolCallResult | undefined, b: ToolCallResult | undefined): boolean {
+	if (a === b) return true;
+	if (!a || !b || (a.isError === true) !== (b.isError === true)) return false;
+	return (
+		Bun.deepEquals(a.content, b.content, true) &&
+		Bun.deepEquals(a.details, b.details, true) &&
+		Bun.deepEquals(
+			"providerMetadata" in a ? a.providerMetadata : undefined,
+			"providerMetadata" in b ? b.providerMetadata : undefined,
+			true,
+		)
+	);
+}
+
 export interface ToolCallOptions {
 	/** The tool call id (the node's `key`). */
 	readonly id: string;
@@ -191,12 +206,12 @@ function runningJob(result: ToolCallResult | undefined): boolean {
 
 /** A tool call's live state and its presenter's view of it. */
 export class ToolCall {
-	readonly id: string;
+	readonly #id: Signal<string>;
 	readonly name: string;
 	readonly label: string;
 	readonly presenter: ToolPresenter;
 	/** Wall-clock ms the model made the call (the concise row's clock). */
-	readonly calledAt: number;
+	readonly #calledAt: Signal<number>;
 	readonly #now: () => number;
 	readonly #args: Signal<unknown>;
 	readonly #displayArgs: Accessor<unknown>;
@@ -205,11 +220,13 @@ export class ToolCall {
 	readonly #startedAt = signal<number | undefined>(undefined);
 	readonly #settledAt = signal<number | undefined>(undefined);
 	readonly #result = signal<ToolCallResult | undefined>(undefined);
+	#rawResult: ToolCallResult | undefined;
 	readonly #partial = signal(false);
 	readonly #expanded = signal(false);
 	/** A native fold/unfold since the last expand change. */
 	readonly #fold = signal<boolean | undefined>(undefined);
 	readonly #sealed = signal(false);
+	readonly #backgroundParked = signal(false);
 	readonly #activityVisible = signal(true);
 	readonly #showImages = signal(true);
 	readonly #presentation = signal<ToolPresentation>("full");
@@ -249,7 +266,7 @@ export class ToolCall {
 	readonly view: Accessor<ToolView | undefined>;
 
 	constructor(options: ToolCallOptions) {
-		this.id = options.id;
+		this.#id = signal(options.id);
 		this.name = options.name;
 		this.label = options.label ?? options.name;
 		this.presenter =
@@ -261,7 +278,7 @@ export class ToolCall {
 					}) as ToolPresenter)
 				: defaultPresenter);
 		this.#now = options.now ?? Date.now;
-		this.calledAt = options.timestamp ?? this.#now();
+		this.#calledAt = signal(options.timestamp ?? this.#now());
 		this.#args = signal(options.args ?? {});
 		this.#obfuscator = options.obfuscator;
 		// Made under an owner (a screen building its rows), the call goes with it.
@@ -326,9 +343,9 @@ export class ToolCall {
 
 	#stateOf(renderContext: Readonly<Record<string, unknown>>): ToolViewState {
 		const startedAt = this.#startedAt();
-		const settledAt = this.#settledAt();
 		const result = this.#result();
-		const elapsedMs = startedAt === undefined ? undefined : (settledAt ?? untrack(() => this.#now())) - startedAt;
+		const elapsedMs =
+			startedAt === undefined ? undefined : (this.#settledAt() ?? untrack(() => this.#now())) - startedAt;
 		const cancelled = this.#sealed() && (result === undefined || this.#partial());
 		return {
 			// A native fold wins over the transcript's expand state until it changes.
@@ -381,6 +398,46 @@ export class ToolCall {
 		});
 	}
 
+	get id(): string {
+		return this.#id();
+	}
+
+	rename(id: string): void {
+		this.#id.set(id);
+	}
+
+	get calledAt(): number {
+		return this.#calledAt();
+	}
+
+	/** A resumed final card uses journal timings, not the clock that dated its live events. */
+	reconcileCompletion(
+		calledAt: number | undefined,
+		startedAt: number | undefined,
+		settledAt: number | undefined,
+	): void {
+		batch(() => {
+			if (calledAt !== undefined) this.#calledAt.set(calledAt);
+			this.#startedAt.set(startedAt);
+			if (settledAt !== undefined) this.#settledAt.set(settledAt);
+			this.#argsComplete.set(startedAt !== undefined);
+			this.#streamPreview.set(undefined);
+		});
+	}
+
+	/** No background frame or sticky shell trace from an earlier progress update may survive a repair. */
+	matchesCompletion(expected: ToolCallResult | undefined): boolean {
+		const shown = this.#result.peek();
+		return (
+			shown !== undefined &&
+			!this.#partial.peek() &&
+			!this.#backgroundParked.peek() &&
+			(!this.#shellTrace.peek() || resultTrace(shown, undefined) === this.#shellTrace.peek()) &&
+			(!this.#shellRanIn || Bun.deepEquals(resultRanIn(shown, undefined), this.#shellRanIn, true)) &&
+			sameToolResult(this.#rawResult, expected)
+		);
+	}
+
 	/** The args as they are now. */
 	get args(): unknown {
 		return this.#args.peek();
@@ -405,6 +462,7 @@ export class ToolCall {
 	/** A progress frame (`partial`) or the final result, settled at `at` (wall-clock ms: a replayed result's time; default now). */
 	updateResult(result: ToolCallResult, partial: boolean, at?: number): void {
 		const shown = providerDisplayData(result, this.#obfuscator?.(), partial);
+		this.#rawResult = result;
 		batch(() => {
 			const old = this.#shellTrace.peek();
 			if (this.#shell) {
@@ -416,6 +474,9 @@ export class ToolCall {
 			}
 			this.#result.set(shown);
 			this.#partial.set(partial);
+			if (!partial && (shown.details as { async?: { state?: string } } | undefined)?.async?.state !== "running") {
+				this.#backgroundParked.set(false);
+			}
 			if (!partial && this.#settledAt.peek() === undefined) this.#settledAt.set(at ?? this.#now());
 		});
 	}
@@ -429,6 +490,11 @@ export class ToolCall {
 	/** A native fold toggle. */
 	toggle(collapsed: boolean): void {
 		this.#fold.set(collapsed);
+	}
+
+	/** Marks this tool call as parked in the background (live viewport-only card). */
+	parkAsBackground(): void {
+		this.#backgroundParked.set(true);
 	}
 
 	/** No more events will arrive (turn over, or aborted while running). */
@@ -541,6 +607,7 @@ export class ToolCall {
 		const output = (): string => (result ? resultOutput(result) : "");
 		if (this.name === "bash") {
 			if (result) context.output = output();
+			context.frozen = this.#sealed() || (result !== undefined && !this.#partial() && !this.#backgroundParked());
 			context.expanded = this.#expanded();
 			context.previewLines = SHELL_PREVIEW_LINES;
 			const timeout =
@@ -564,6 +631,7 @@ export class ToolCall {
 		} else if (this.name === "task") {
 			context.hasResult = result !== undefined;
 			context.nowMs = untrack(() => this.#now());
+			context.frozen = this.#sealed() || (result !== undefined && !this.#partial());
 		} else if (this.name === "wait") {
 			context.openJob = this.#openJob();
 			context.toggleJob = this.#toggleJob;
@@ -1079,7 +1147,7 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 			badges={prop("badges")}
 			age={prop("age")}
 			took={prop("took")}
-			at={call.calledAt}
+			at={() => call.calledAt}
 			exit={prop("exit")}
 			note={prop("note")}
 			collapsed={prop("collapsed")}
