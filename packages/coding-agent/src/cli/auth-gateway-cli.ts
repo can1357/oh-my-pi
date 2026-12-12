@@ -46,6 +46,7 @@ import { ModelRegistry } from "../config/model-registry";
 import { cfgDisabledProviders, cfgModelProviderOrder } from "../config/model-settings";
 import { resolveExplicitModelRole, resolveProviderModelReference, resolveRoleChain } from "../config/model-resolver";
 import type { Settings } from "../config/settings";
+import { installDaemonProviderSlotBroker } from "../daemon/modules/provider-slots";
 import {
 	type AuthBrokerClientConfig,
 	applyUnpausedProviders,
@@ -613,6 +614,7 @@ async function runStatus(flags: AuthGatewayCommandArgs["flags"]): Promise<void> 
 }
 
 export async function runAuthGatewayCommand(cmd: AuthGatewayCommandArgs): Promise<void> {
+	installDaemonProviderSlotBroker();
 	switch (cmd.action) {
 		case "serve":
 			await runServe(cmd.flags);

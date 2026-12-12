@@ -115,6 +115,7 @@ import {
 	findCompactMode,
 	formatShakeSummary,
 	type HandoffGenerationOptions,
+	type IdleCompactionGateDecision,
 	isCompactionMethodUsable,
 	type PendingColdCompaction,
 	rankShakeRegionsWithSpotlight,
@@ -906,6 +907,16 @@ export class SessionMaintenance {
 		return this.#host.agent.tokenizer;
 	}
 
+	/**
+	 * First entry the active model reads past the compaction it reads (see `buildSessionContext`), or
+	 * undefined when it reads the whole branch. Pruning, shake and smolscan skip entries before it: they
+	 * are summarized away, so rewriting them only churns persisted history. A model that cannot replay a
+	 * newer native compaction reads the raw history behind it, so that history stays in reach.
+	 */
+	#readBoundaryId(entries: readonly SessionEntry[]): string | undefined {
+		return getReadableCompactionEntry(entries, this.#model)?.firstKeptEntryId;
+	}
+
 	/** Frame budget, blob resolution and reading model that rebuild a branch's context as the live session sends it. */
 	get #contextBuildOptions(): BuildSessionContextOptions {
 		return {
@@ -1052,7 +1063,7 @@ export class SessionMaintenance {
 
 	async #pruneToolOutputs(): Promise<{ prunedCount: number; tokensSaved: number } | undefined> {
 		const branchEntries = this.#host.sessionManager.getBranchView();
-		const keepBoundaryId = getLatestCompactionEntry(branchEntries)?.firstKeptEntryId;
+		const keepBoundaryId = this.#readBoundaryId(branchEntries);
 		const model = this.#host.model();
 		const result = pruneToolOutputs(
 			branchEntries,
@@ -1094,7 +1105,7 @@ export class SessionMaintenance {
 		const { supersedeReads, dropUseless } = this.#compactionSettings;
 		if (!supersedeReads && !dropUseless) return undefined;
 		const branchEntries = this.#host.sessionManager.getBranchView();
-		const keepBoundaryId = getLatestCompactionEntry(branchEntries)?.firstKeptEntryId;
+		const keepBoundaryId = this.#readBoundaryId(branchEntries);
 		const model = this.#host.model();
 		const result = pruneSupersededToolResults(
 			branchEntries,
@@ -1228,7 +1239,6 @@ export class SessionMaintenance {
 		};
 		assertCurrent();
 		const branchEntries = manager.getModelBranch();
-		const latestCompaction = getLatestCompactionEntry(branchEntries);
 		const savings: [entryIndex: number, tokens: number][] = [];
 		if (mode === "images") {
 			const delta: ShakeDelta = { ops: [], at: Date.now() };
@@ -1317,11 +1327,7 @@ export class SessionMaintenance {
 		const wire = this.#thinkingWire();
 		const config = this.#withPlanProtection<ShakeConfig>({
 			...(opts.config ?? AGGRESSIVE_SHAKE_CONFIG),
-			// Skip entries summarized away by the latest compaction — shaking them
-			// only churns persisted history with no prompt/cache effect. The cut is
-			// unconditional on the wire (see `buildSessionContext`), so a compaction
-			// the active model cannot replay still hides its prefix from the prompt.
-			keepBoundaryId: latestCompaction?.firstKeptEntryId,
+			keepBoundaryId: this.#readBoundaryId(branchEntries),
 			// A natively replayed turn measures 0 and keeps its thinking, as `/shake thinking` keeps it.
 			thinkingSavings: message => this.#thinkingSavings(message, wire) ?? 0,
 		});
@@ -1824,7 +1830,6 @@ export class SessionMaintenance {
 
 			if (selectedMethod === "spotlight" || selectedMethod === "shake") {
 				const pathEntries = snapshot?.entries ?? manager.getModelBranch();
-				const latestCompaction = getLatestCompactionEntry(pathEntries);
 				const beforeTokens = this.#projectCurrentBranchContextTokens();
 				const targetTokens = compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS;
 				const result =
@@ -1862,7 +1867,7 @@ export class SessionMaintenance {
 				}
 				const compactionResult: CompactionResult = {
 					summary: formatShakeSummary(result),
-					firstKeptEntryId: latestCompaction?.firstKeptEntryId ?? pathEntries[0]?.id ?? "",
+					firstKeptEntryId: this.#readBoundaryId(pathEntries) ?? pathEntries[0]?.id ?? "",
 					tokensBefore: beforeTokens,
 					details: {
 						method: selectedMethod,
@@ -3628,6 +3633,36 @@ export class SessionMaintenance {
 		return true;
 	}
 
+	/**
+	 * The cold-resume idle gate for a user submission on `model`, shared by the composer preview
+	 * ({@link getPendingColdCompaction}) and the pre-prompt run so both decide alike. Passes the
+	 * model's own compaction trigger when its threshold pass would compact this context, so a
+	 * switched submission runs the prefix-free methods first even below the idle threshold.
+	 */
+	#evaluateColdResume(
+		model: Model,
+		contextWindow: number,
+		settings: CompactionSettings,
+		modelSwitched: boolean,
+	): IdleCompactionGateDecision {
+		const storedTokens = this.#estimateStoredContextTokens();
+		const contextTokens = Math.max(storedTokens, this.#host.getContextUsage({ contextWindow })?.tokens ?? 0);
+		return evaluateIdleCompactionGate({
+			mode: "cold-resume",
+			model,
+			settings,
+			contextTokens,
+			spotlightAvailable: this.#isSpotlightAvailable(),
+			isUserTurn: true,
+			modelSwitched,
+			...(shouldCompact(contextTokens, contextWindow, settings)
+				? { compactionTriggerTokens: resolveThresholdTokens(contextWindow, settings) }
+				: {}),
+			promptCacheStatus: this.#host.getPromptCacheStatus(),
+			lastAssistantTimestamp: this.#host.findLastAssistantMessage()?.timestamp,
+		});
+	}
+
 	/** Preview the deferred cold-resume or model-switch compaction queued for the next user turn, if any. */
 	getPendingColdCompaction(): PendingColdCompaction | undefined {
 		const model = this.#model;
@@ -3637,20 +3672,12 @@ export class SessionMaintenance {
 		const compactionSettings = this.#compactionSettings;
 		if (!compactionSettings.idleEnabled) return undefined;
 		if (this.#isColdCompactionSuppressed()) return undefined;
-		const modelSwitched = this.#hasOutstandingModelSwitch(model);
-		const storedTokens = this.#estimateStoredContextTokens();
-		const currentTokens = Math.max(storedTokens, this.#host.getContextUsage({ contextWindow })?.tokens ?? 0);
-		const decision = evaluateIdleCompactionGate({
-			mode: "cold-resume",
+		const decision = this.#evaluateColdResume(
 			model,
-			settings: compactionSettings,
-			contextTokens: currentTokens,
-			spotlightAvailable: this.#isSpotlightAvailable(),
-			isUserTurn: true,
-			modelSwitched,
-			promptCacheStatus: this.#host.getPromptCacheStatus(),
-			lastAssistantTimestamp: this.#host.findLastAssistantMessage()?.timestamp,
-		});
+			contextWindow,
+			compactionSettings,
+			this.#hasOutstandingModelSwitch(model),
+		);
 		if (!decision.shouldRun || decision.mode !== "cold-resume") {
 			return undefined;
 		}
@@ -3695,19 +3722,7 @@ export class SessionMaintenance {
 		// the immediate idle timer, running here on cold resumption or a model
 		// switch with the user's actual followup query before the request goes out.
 		if (compactionSettings.idleEnabled && options?.isUserTurn && !suppressed) {
-			const storedTokens = this.#estimateStoredContextTokens();
-			const currentTokens = Math.max(storedTokens, this.#host.getContextUsage({ contextWindow })?.tokens ?? 0);
-			const idleDecision = evaluateIdleCompactionGate({
-				mode: "cold-resume",
-				model,
-				settings: compactionSettings,
-				contextTokens: currentTokens,
-				spotlightAvailable: this.#isSpotlightAvailable(),
-				isUserTurn: true,
-				modelSwitched,
-				promptCacheStatus: this.#host.getPromptCacheStatus(),
-				lastAssistantTimestamp: this.#host.findLastAssistantMessage()?.timestamp,
-			});
+			const idleDecision = this.#evaluateColdResume(model, contextWindow, compactionSettings, modelSwitched);
 			if (idleDecision.shouldRun && idleDecision.mode === "cold-resume") {
 				logger.debug("Cold-resumption idle compaction triggered before prompt", {
 					currentTokens: idleDecision.contextTokens,
@@ -7984,7 +7999,6 @@ export class SessionMaintenance {
 		if (!apiKey) {
 			throw new Error(`smolscan: no API key available for ${smolModel.provider}/${smolModel.id}`);
 		}
-		const latestCompaction = getLatestCompactionEntry(branchEntries);
 		const journal = journalCompletion(this.#host.sessionManager, {
 			purpose: "compaction:smolscan",
 			usageOnly: true,
@@ -7996,7 +8010,7 @@ export class SessionMaintenance {
 			smolModel,
 			apiKey,
 			reasoning: toReasoningEffort(concreteThinkingLevel(resolved.thinkingLevel)),
-			keepBoundaryId: latestCompaction?.firstKeptEntryId,
+			keepBoundaryId: this.#readBoundaryId(branchEntries),
 			query,
 			targetTokens,
 			saveArtifact: text => this.#host.sessionManager.saveArtifact(text),

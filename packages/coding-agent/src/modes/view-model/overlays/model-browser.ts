@@ -17,7 +17,7 @@ import { type ModelKind, type ModelPricingStatus, modelKind } from "@oh-my-pi/pi
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import type { TspPickerColumn, TspPickerMark } from "@oh-my-pi/pi-wire";
 import { configuredProviderIcon, logoIcon } from "../../../config/provider-icons";
-import { AUTO_THINKING, parseConfiguredThinkingLevel } from "../../../thinking/levels";
+import { AUTO_THINKING, automaticThinkingLevel, parseConfiguredThinkingLevel } from "../../../thinking/levels";
 import { type FuzzyFilterResult, type FuzzyMatch, FuzzyQuery, FuzzyText, fuzzyRank } from "../../../utils/fuzzy";
 import { type ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import { drainWork } from "../../../utils/sliced-work";
@@ -296,11 +296,13 @@ function* roleAssignmentsWork(
 ): Generator<void, RoleAssignments, undefined> {
 	const levelOf = (
 		role: string,
-		resolved: { explicitThinkingLevel: boolean; thinkingLevel?: ConfiguredThinkingLevel },
+		resolved: { model?: Model; explicitThinkingLevel: boolean; thinkingLevel?: ConfiguredThinkingLevel },
 	): ConfiguredThinkingLevel => {
 		if (resolved.explicitThinkingLevel && resolved.thinkingLevel !== undefined) return resolved.thinkingLevel;
-		if (role === "default")
-			return parseConfiguredThinkingLevel(settings.defaultThinkingLevel) ?? ThinkingLevel.Inherit;
+		if (role === "default") {
+			const level = parseConfiguredThinkingLevel(settings.defaultThinkingLevel);
+			return automaticThinkingLevel(resolved.model, level) ?? ThinkingLevel.Inherit;
+		}
 		return ThinkingLevel.Inherit;
 	};
 

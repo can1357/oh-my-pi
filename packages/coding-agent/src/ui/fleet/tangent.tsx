@@ -4,7 +4,8 @@
  * the `/btw` note. Its head is `tan`, the tangent's name, then what it was asked and its clock
  * while it runs, the receipt's facts once it settled (`✓ finished · 3m · 32K tok · $0.83`). Under
  * it, while it runs, one live line (the call in flight) or the last lines it thinks or writes; once
- * it settled, its report in full. Folded, one line.
+ * it settled, its report in full. Folded, one line. A `/tan` dispatch shows its card at once: until
+ * the small model names the agent, pulsing dots stand for the name and the card takes no acts.
  *
  * A click on the head points the composer at the tangent (`tan.focus=<id>`), and the card the
  * composer talks to rings; every control sends `tan.<verb>=<id>` (`modes/tangents` runs them).
@@ -30,8 +31,10 @@ export type TanBody =
 
 /** One tangent's card. */
 export interface TanCard {
-	/** The tangent's agent id. */
-	readonly id: string;
+	/** The card's node key: its agent id, or the key its `/tan` dispatch drew it under while naming. */
+	readonly key: string;
+	/** The tangent's agent id; absent while its dispatch names it. */
+	readonly id?: string;
 	readonly status: TanStatus;
 	/** What it was asked, on one line. */
 	readonly work: string;
@@ -71,9 +74,10 @@ const PULSE: readonly TspSpan[] = [{ s: "accent", t: "●", fx: "pulse" }];
 
 const PHASES: Readonly<Record<"thinking" | "writing", string>> = { thinking: "Thinking", writing: "Writing" };
 
-/** The tag and the name every face of a card leads with. */
-function tagSpans(id: string): TspSpan[] {
-	return [{ s: "accent", t: "tan" }, { t: "  " }, { s: "strong", t: id }];
+/** The tag and the name every face of a card leads with; the tag alone while the agent is named. */
+function tagSpans(id: string | undefined): TspSpan[] {
+	const tag: TspSpan = { s: "accent", t: "tan" };
+	return id === undefined ? [tag] : [tag, { t: "  " }, { s: "strong", t: id }];
 }
 
 /** A settled card's state as its head and folded line word it: `✓ finished`. */
@@ -176,7 +180,7 @@ export function TanNote(props: { readonly card: TanCard }): JSXNode {
 	if (card.folded) {
 		return (
 			<row
-				key={id}
+				key={card.key}
 				role="omp.tan.note.folded"
 				status={card.status}
 				align="center"
@@ -202,7 +206,7 @@ export function TanNote(props: { readonly card: TanCard }): JSXNode {
 	const status = card.status;
 	return (
 		<col
-			key={id}
+			key={card.key}
 			role={card.focused ? "omp.tan.note.active" : "omp.tan.note"}
 			status={status}
 			gap="sm"
@@ -213,10 +217,11 @@ export function TanNote(props: { readonly card: TanCard }): JSXNode {
 				role="omp.tan.note.head"
 				align="center"
 				gap="sm"
-				title={card.focused ? "Back to Main" : `Message ${id}`}
-				actions={{ click: `tan.focus=${id}` }}
+				title={id === undefined ? undefined : card.focused ? "Back to Main" : `Message ${id}`}
+				actions={id === undefined ? {} : { click: `tan.focus=${id}` }}
 			>
 				<text key="name" role="omp.tan.note.name" spans={tagSpans(id)} wrap="none" />
+				{id === undefined && <spinner key="naming" role="omp.tan.note.naming" style="dots" />}
 				{status === "running" ? (
 					<text
 						key="work"
@@ -239,11 +244,13 @@ export function TanNote(props: { readonly card: TanCard }): JSXNode {
 					/>
 				)}
 				{running && card.age !== undefined && <elapsed key="clock" age={card.age} format="short" />}
-				<row key="tools" role="omp.tan.note.tools" align="center" gap="xs">
-					{running && tool("open", "open", "Open its chat")}
-					{running && tool("stop", "stop", "Stop it")}
-					{tool("fold", "x", "Fold to one line")}
-				</row>
+				{id !== undefined && (
+					<row key="tools" role="omp.tan.note.tools" align="center" gap="xs">
+						{running && tool("open", "open", "Open its chat")}
+						{running && tool("stop", "stop", "Stop it")}
+						{tool("fold", "x", "Fold to one line")}
+					</row>
+				)}
 			</row>
 			<TanNoteBody card={card} />
 		</col>

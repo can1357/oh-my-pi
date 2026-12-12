@@ -1,5 +1,4 @@
 import { type AgentMessage, type AgentToolResult, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
 import type { ImageContent, Model, UsageReport } from "@oh-my-pi/pi-ai";
 import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
@@ -27,7 +26,7 @@ import {
 	applyModelPreset,
 	formatModelPresetSwitch,
 	isCleanModelPresetSwitch,
-	modelPresetSavedMessage,
+	modelPresetSaveOutcome,
 	roleModelCandidates,
 	saveModelPreset,
 } from "../../config/model-presets";
@@ -38,7 +37,7 @@ import {
 	resolveModelOverride,
 	resolveModelRoleValue,
 } from "../../config/model-resolver";
-import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
+import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { formatModelSelectorValue } from "../../config/model-selector";
 import { getRoleInfo } from "../../config/model-roles";
 import type { ModelSpeed } from "../../config/service-tier";
@@ -113,6 +112,7 @@ import { sanitizeDisplayWarnings, shortenPath } from "../../utils/render-utils";
 import { ToolAbortError } from "../../tools/tool-errors";
 import { captureBrowserSession } from "../../utils/browser-session";
 import { copyToClipboard } from "../../utils/clipboard";
+import { feedback } from "../view-model/chrome/status-notice";
 import { openPath } from "../../utils/open";
 import { setSessionTerminalTitle } from "../../utils/title-generator";
 import { createAgentsHubDeps } from "../agents-hub-deps";
@@ -728,6 +728,7 @@ export class SelectorController {
 						count > 0
 							? `Saved ${scope} WATCHDOG.yml — ${count} advisor${count === 1 ? "" : "s"} active.`
 							: `Saved ${scope} WATCHDOG.yml. Run /advisor on to activate the configured advisors.`,
+						feedback.state,
 					);
 				},
 				close: () => overlayHandle?.close(),
@@ -934,23 +935,18 @@ export class SelectorController {
 
 	/**
 	 * Session-only model switch (`/switch <selector>`, `/model <selector>`) for the viewed session:
-	 * applies the resolved model without persisting it. Compacts first when the
-	 * transcript exceeds the target's context window, mirroring an over-context
-	 * pick in the alt+p picker. A `speed` sets the main session's tier once the
-	 * switch lands, like `/fast` does. Failures surface as status errors.
+	 * applies the resolved model without persisting it, like a pick in the alt+p picker.
+	 * A `speed` sets the main session's tier once the switch lands, like `/fast` does.
+	 * Failures surface as status errors.
 	 */
 	async switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel, speed?: ModelSpeed): Promise<void> {
 		if (speed && this.ctx.focusedAgentId) {
 			this.ctx.showError(`A :${speed} suffix sets the main session's service tier; unfocus the subagent first.`);
 			return;
 		}
-		const contextTokens = this.ctx.viewSession.getContextUsage()?.tokens ?? 0;
-		const contextWindow = model.contextWindow ?? 0;
-		const overContext = contextWindow > 0 && contextTokens > contextWindow;
 		try {
-			await this.#applySessionModel(model, `${model.provider}/${model.id}`, thinkingLevel, overContext);
-			// A cancelled compaction keeps the old model, whose tier the speed must not touch.
-			if (speed && modelsAreEqual(this.ctx.session.model, model)) {
+			await this.#applySessionModel(model, `${model.provider}/${model.id}`, thinkingLevel);
+			if (speed) {
 				this.ctx.session.setModelSpeed(speed);
 				this.ctx.statusLine.refresh();
 			}
@@ -961,54 +957,31 @@ export class SelectorController {
 
 	/**
 	 * Apply a session-only model to the viewed session: update agent state but
-	 * never persist to settings. `compactFirst` runs compaction with the current
-	 * model before switching (the target cannot fit the transcript); the switch
-	 * runs in the before-flush hook so any prompt queued during compaction
-	 * executes on the target model, and the idempotent post-return call covers
-	 * the early "nothing to compact" return that skips the hook. A cancelled or
-	 * failed compaction keeps the current model. A focused subagent switches
-	 * directly: `/compact` drives the main session, and the agent's own context
-	 * maintenance recovers an oversized transcript on its next turn.
-	 * A failed `nativeOverrun` pass still switches; the target then compacts that history itself.
+	 * never persist to settings. The switch lands at once, even when the target
+	 * cannot hold the transcript: the target's own pre-prompt maintenance brings
+	 * the context down before its first request — the deferred model-switch pass
+	 * (`compaction.idleMethodOrder`, spotlight → shake by default, previewed in
+	 * the composer), then the threshold pass.
 	 */
 	async #applySessionModel(
 		model: Model,
 		selector: string,
 		thinkingLevel: ConfiguredThinkingLevel | undefined,
-		compactFirst: boolean,
-		beforeCompact?: () => void,
 	): Promise<void> {
-		const target = this.ctx.viewSession;
 		const focusedAgentId = this.ctx.focusedAgentId;
-		const apply = async () => {
-			// Without a slider level, the session's level carries over (clamped to the model).
-			await target.setModelTemporary(model, thinkingLevel);
-			this.ctx.statusLine.refresh();
-			this.ctx.updateEditorBorderColor();
-			if (focusedAgentId) {
-				this.ctx.showStatus(`Agent ${focusedAgentId} model: ${selector}`);
-				return;
-			}
-			const roleSelectorHint = actionKey("app.model.select", this.ctx.keybindings) || formatKeyHint("alt+m");
-			this.ctx.showStatus(`Session-only model: ${selector}. Use ${roleSelectorHint} or /model for roles.`);
-		};
-		const nativeOverrun = !compactFirst && !focusedAgentId && this.ctx.session.switchOverrunsNativeCompaction(model);
-		if ((!compactFirst && !nativeOverrun) || focusedAgentId) {
-			await apply();
+		// Without a slider level, the session's level carries over (clamped to the model).
+		await this.ctx.viewSession.setModelTemporary(model, thinkingLevel);
+		this.ctx.statusLine.refresh();
+		this.ctx.updateEditorBorderColor();
+		if (focusedAgentId) {
+			this.ctx.showStatus(`Agent ${focusedAgentId} model: ${selector}`, feedback.state);
 			return;
 		}
-		beforeCompact?.();
-		let switched = false;
-		const switchAfterCompaction = async (outcome: CompactionOutcome) => {
-			if (switched || outcome === "cancelled" || (outcome === "failed" && !nativeOverrun)) return;
-			switched = true;
-			await apply();
-		};
-		// The target reads what this pass writes: no provider-native method it cannot replay.
-		const outcome = await this.ctx.handleCompactCommand(undefined, undefined, switchAfterCompaction, {
-			readerModel: model,
-		});
-		await switchAfterCompaction(outcome);
+		const roleSelectorHint = actionKey("app.model.select", this.ctx.keybindings) || formatKeyHint("alt+m");
+		this.ctx.showStatus(
+			`Session-only model: ${selector}. Use ${roleSelectorHint} or /model for roles.`,
+			feedback.state,
+		);
 	}
 
 	/**
@@ -1068,10 +1041,9 @@ export class SelectorController {
 		const source = createModelBrowserSource(this.ctx.settings, model => viewed.effectiveServiceTier(model));
 		const size = this.ctx.shell.size;
 		const callbacks: ModelPickerProps["callbacks"] = {
-			onPick: (model, selector, { overContext, thinkingLevel }) =>
+			onPick: (model, selector, { thinkingLevel }) =>
 				queuePick(`model:${selector}:${thinkingLevel ?? ""}`, async isLatest => {
-					// The picker closes before a compaction so its loader is visible.
-					await this.#applySessionModel(model, selector, thinkingLevel, overContext, done);
+					await this.#applySessionModel(model, selector, thinkingLevel);
 					if (isLatest()) done();
 				}),
 			onPickRole: entry =>
@@ -1093,7 +1065,10 @@ export class SelectorController {
 					...cfgTaskAgentModelOverrides.get(this.ctx.settings),
 					task: selector,
 				});
-				this.ctx.showStatus(`Task subagent model (session-only): ${selector}. Use /agents to persist.`);
+				this.ctx.showStatus(
+					`Task subagent model (session-only): ${selector}. Use /agents to persist.`,
+					feedback.state,
+				);
 				done();
 			},
 			onKeepThinking: level => {
@@ -1218,7 +1193,7 @@ export class SelectorController {
 							}
 							this.#applyPickedThinking(isAuto, concreteThinking);
 						}
-						this.ctx.showStatus(`${defaultStatusLabel} model: ${selector ?? model.id}`);
+						this.ctx.showStatus(`${defaultStatusLabel} model: ${selector ?? model.id}`, feedback.state);
 					} else {
 						// Other roles (smol, slow, custom): update settings, not the current model.
 						const modelRoleValue = formatModelSelectorValue(selectorValue, thinkingLevel);
@@ -1230,6 +1205,7 @@ export class SelectorController {
 						const roleInfo = getRoleInfo(role, settings);
 						this.ctx.showStatus(
 							`${scopeLabel}${roleInfo?.tag ?? roleInfo?.name ?? role} model: ${selector ?? model.id}`,
+							feedback.state,
 						);
 					}
 					return true;
@@ -1258,6 +1234,7 @@ export class SelectorController {
 					const roleInfo = getRoleInfo(role, settings);
 					this.ctx.showStatus(
 						`${scopeLabel}${roleInfo?.tag ?? roleInfo?.name ?? role} role cleared — auto-selection applies`,
+						feedback.state,
 					);
 					// Clearing either persisted scope can also remove a captured
 					// runtime override. When that changes the effective default, or
@@ -1300,7 +1277,10 @@ export class SelectorController {
 								});
 								if (!switched) return;
 								this.#applyPickedThinking(effectiveIsAuto, concreteThinking);
-								this.ctx.showStatus(`Default model: ${fallbackModel.provider}/${fallbackModel.id}`);
+								this.ctx.showStatus(
+									`Default model: ${fallbackModel.provider}/${fallbackModel.id}`,
+									feedback.state,
+								);
 							}
 						}
 					}
@@ -1319,6 +1299,7 @@ export class SelectorController {
 						chain.length > 0
 							? `${roleInfo?.tag ?? roleInfo?.name ?? role} fallbacks: ${chain.join(" → ")}`
 							: `${roleInfo?.tag ?? roleInfo?.name ?? role} fallbacks cleared`,
+						feedback.state,
 					);
 				} catch (error) {
 					this.ctx.showError(error instanceof Error ? error.message : String(error));
@@ -1340,6 +1321,7 @@ export class SelectorController {
 					cfgCycleOrder.set(this.ctx.settings, order);
 					this.ctx.showStatus(
 						order.length > 0 ? `Quick-switch cycle: ${order.join(" → ")}` : "Quick-switch cycle cleared",
+						feedback.state,
 					);
 				} catch (error) {
 					this.ctx.showError(error instanceof Error ? error.message : String(error));
@@ -1355,6 +1337,7 @@ export class SelectorController {
 					const { described, summary } = update;
 					this.ctx.showStatus(
 						`Compaction limit for ${model.provider}/${model.id}: ${described}${summary ? ` · ${summary}` : ""}`,
+						feedback.state,
 					);
 					this.ctx.statusLine.refresh();
 					// The entry can move the model between window tiers; the open hub's
@@ -1383,7 +1366,9 @@ export class SelectorController {
 			onSavePreset: name => {
 				try {
 					saveModelPreset(this.ctx.settings, name);
-					this.ctx.showStatus(modelPresetSavedMessage(this.ctx.settings, name));
+					const { message, shadowed } = modelPresetSaveOutcome(this.ctx.settings, name);
+					if (shadowed) this.ctx.showWarning(message);
+					else this.ctx.showStatus(message, feedback.state);
 				} catch (error) {
 					this.ctx.showError(error instanceof Error ? error.message : String(error));
 				}
@@ -1396,7 +1381,7 @@ export class SelectorController {
 						this.ctx.statusLine.refresh();
 						this.ctx.updateEditorBorderColor();
 					}
-					if (isCleanModelPresetSwitch(result)) this.ctx.showStatus(message);
+					if (isCleanModelPresetSwitch(result)) this.ctx.showStatus(message, feedback.state);
 					else this.ctx.showWarning(message);
 				} catch (error) {
 					this.ctx.showError(error instanceof Error ? error.message : String(error));
@@ -1450,7 +1435,11 @@ export class SelectorController {
 					handle.close();
 					const name = connectedProviderName(providerId);
 					saveProviderIcon(configPath, providerId, choice).then(
-						() => this.ctx.showStatus(choice.kind === "default" ? `${name} icon reset` : `${name} icon saved`),
+						() =>
+							this.ctx.showStatus(
+								choice.kind === "default" ? `${name} icon reset` : `${name} icon saved`,
+								feedback.state,
+							),
 						error => this.ctx.showError(`Could not set the ${name} icon: ${errorMessage(error)}`),
 					);
 				},
@@ -1523,12 +1512,13 @@ export class SelectorController {
 						onSelect: async (name, marketplace, scope) => {
 							done();
 							const pluginId = `${name}@${marketplace}`;
-							this.ctx.showStatus(`Uninstalling ${pluginId}...`);
 							try {
-								await mgr.uninstallPlugin(pluginId, scope);
+								const uninstall = mgr.uninstallPlugin(pluginId, scope);
+								this.ctx.showStatus(`Uninstalling ${pluginId}…`, { until: uninstall });
+								await uninstall;
 								this.ctx.showStatus(`Uninstalled ${pluginId}`);
 							} catch (err) {
-								this.ctx.showStatus(`Uninstall failed: ${err}`);
+								this.ctx.showWarning(`Uninstall failed: ${err}`);
 							}
 						},
 						onCancel: done,
@@ -1558,13 +1548,14 @@ export class SelectorController {
 				callbacks: {
 					onSelect: async (name, marketplace) => {
 						done();
-						this.ctx.showStatus(`Installing ${name} from ${marketplace}...`);
 						try {
 							const force = installedIds.has(`${name}@${marketplace}`);
-							await mgr.installPlugin(name, marketplace, { force });
+							const install = mgr.installPlugin(name, marketplace, { force });
+							this.ctx.showStatus(`Installing ${name} from ${marketplace}…`, { until: install });
+							await install;
 							this.ctx.showStatus(`Installed ${name} from ${marketplace}`);
 						} catch (err) {
-							this.ctx.showStatus(`Install failed: ${err}`);
+							this.ctx.showWarning(`Install failed: ${err}`);
 						}
 					},
 					onCancel: done,
@@ -1800,7 +1791,7 @@ export class SelectorController {
 				done();
 				const reanswer = await this.#reanswerAsk(result.reopenAsk.html);
 				if (!reanswer) {
-					this.ctx.showStatus("Re-answer cancelled");
+					this.ctx.showStatus("Re-answer cancelled", feedback.state);
 					return;
 				}
 				result = await this.ctx.session.navigateTree(entryId, {
@@ -1813,13 +1804,13 @@ export class SelectorController {
 			}
 			if (result.aborted) {
 				done();
-				this.ctx.showStatus("Branch summarization cancelled");
+				this.ctx.showStatus("Branch summarization cancelled", feedback.state);
 				reopen?.();
 				return;
 			}
 			if (result.cancelled) {
 				done();
-				this.ctx.showStatus("Rewind cancelled");
+				this.ctx.showStatus("Rewind cancelled", feedback.state);
 				return;
 			}
 			const fastRewind =
@@ -1857,14 +1848,14 @@ export class SelectorController {
 			}
 			done();
 			if (result.askReanswerCommitted) {
-				this.ctx.showStatus("Navigated to selected point");
+				this.ctx.showStatus("Navigated to selected point", feedback.state);
 				// Unlike a live `ask`, a re-answer leaves the agent idle: resume it only now, after the
 				// rebuild, so the resumed turn never renders against the stale transcript (issue #6483).
 				this.ctx.session.resumeAfterAskReanswer();
 				return;
 			}
 			if (turn === "retry") {
-				this.ctx.showStatus("Retrying the turn");
+				this.ctx.showStatus("Retrying the turn", feedback.state);
 				return;
 			}
 			const moved =
@@ -1914,7 +1905,7 @@ export class SelectorController {
 		try {
 			const result = await this.ctx.session.navigateTree(leafId, { requireIdle: true });
 			if (result.cancelled) {
-				this.ctx.showStatus("Undo cancelled");
+				this.ctx.showStatus("Undo cancelled", feedback.state);
 				return;
 			}
 			await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
@@ -1935,7 +1926,7 @@ export class SelectorController {
 	 */
 	async runTurnAction(turn: TurnAct, message: TurnMessage, pending?: SubmittedUserInput): Promise<void> {
 		if (turn === "retry" && (this.ctx.composer.text().trim() || this.ctx.composer.pendingImages.length > 0)) {
-			this.ctx.showStatus("Send or clear the draft to retry this turn");
+			this.ctx.showStatus("Send or clear the draft to retry this turn", feedback.hint);
 			return;
 		}
 		const branch = this.ctx.sessionManager.getBranch();
@@ -2014,8 +2005,10 @@ export class SelectorController {
 									this.ctx.showStatus("Nothing to copy in that item");
 									return;
 								}
-								void copyToClipboard(content);
-								this.ctx.showStatus(`Copied ${label} to clipboard`);
+								void copyToClipboard(content).then(
+									() => this.ctx.showStatus(`Copied ${label} to clipboard`, feedback.receipt),
+									(error: unknown) => this.ctx.showWarning(errorMessage(error)),
+								);
 							},
 							onOpen: (href, label) => {
 								done();
@@ -2431,6 +2424,7 @@ export class SelectorController {
 				: movedProject
 					? `Resumed session in ${shortenPath(newCwd)}`
 					: "Resumed session",
+			target.movedFrom || movedProject ? feedback.hint : feedback.state,
 		);
 		if (directoryUnavailable) {
 			this.ctx.showWarning(
@@ -2493,12 +2487,12 @@ export class SelectorController {
 		);
 
 		if (!confirmed) {
-			this.ctx.showStatus("Delete cancelled");
+			this.ctx.showStatus("Delete cancelled", feedback.state);
 			return;
 		}
 
 		if (!(await this.#detachActiveSessionBeforeDeletion(sessionFile))) {
-			this.ctx.showStatus("Delete cancelled");
+			this.ctx.showStatus("Delete cancelled", feedback.state);
 			return;
 		}
 
@@ -2763,10 +2757,11 @@ export class SelectorController {
 			this.ctx.showStatus("Cannot pin an account while the session is streaming.");
 			return;
 		}
-		this.ctx.showStatus("Loading provider accounts…", { dim: true });
 		let accountList: SessionOAuthAccountList | undefined;
 		try {
-			accountList = await session.listCurrentProviderOAuthAccounts();
+			const loading = session.listCurrentProviderOAuthAccounts();
+			this.ctx.showStatus("Loading provider accounts…", { until: loading });
+			accountList = await loading;
 		} catch (error) {
 			this.ctx.showError(
 				`Could not load provider accounts: ${error instanceof Error ? error.message : String(error)}`,
@@ -2811,10 +2806,11 @@ export class SelectorController {
 
 	async showResetUsageSelector(): Promise<void> {
 		const session = this.ctx.session;
-		this.ctx.showStatus("Checking saved rate-limit resets…", { dim: true });
 		let statuses: ResetCreditAccountStatus[];
 		try {
-			statuses = await session.listResetCredits();
+			const loading = session.listResetCredits();
+			this.ctx.showStatus("Checking saved rate-limit resets…", { until: loading });
+			statuses = await loading;
 		} catch (error) {
 			this.ctx.showError(
 				sanitizeText(

@@ -4,14 +4,22 @@
 
 ### Added
 
-- `onTurnEnd` hooks receive `continuesTurn`, true when the next request is the rest of the same turn (after a `pause_turn` reply, also one whose tool calls ran; the continuation of a tool call cut at the output limit; a soft tool requirement's forced call; or the nudge after a leaked tool call) ([#22363](https://github.com/can1357/oh-my-pi/pull/22363) by [@sjawhar](https://github.com/sjawhar))
+- `ThinkingLevel.Persistent` selects long-running reasoning on models that offer it.
 
 ### Fixed
 
-- Preserved streamed assistant output when a watchdog timeout returns an empty error and discarded unfinished tool calls before turn recovery ([#22511](https://github.com/can1357/oh-my-pi/pull/22511) by [@yeongjunyoo](https://github.com/yeongjunyoo))
-- A collapsed tool exchange is now a real stub pair: its tool result sets `collapsedStub` and still reaches the model, so a second shake pass no longer re-collapses it for phantom savings
-- Shake prices a collapse at the stub it leaves behind (an emptied call plus its result note) instead of a one-line summary, so a tight budget is no longer overshot
-- Collapsing a tool exchange reports only the elided call arguments in `elidedOutputTokens`, not the surviving stub's own cost
+- Shake no longer rewrites tool-call arguments with placeholders or compacted excerpts, which models copied into new calls; an oversized call input is reclaimed by collapsing its whole exchange into an emptied call plus a note in its result.
+
+## [19.5.1] - 2026-12-11
+
+### Added
+
+- `onTurnEnd` hooks now receive a `continuesTurn` flag that indicates whether the next request resumes the current turn or starts a new one ([#22363](https://github.com/can1357/oh-my-pi/pull/22363) by [@sjawhar](https://github.com/sjawhar)).
+
+### Fixed
+
+- When a watchdog timeout returns an empty error, the agent now preserves streamed assistant output and discards unfinished tool calls before recovering the turn ([#22511](https://github.com/can1357/oh-my-pi/pull/22511) by [@yeongjunyoo](https://github.com/yeongjunyoo)).
+- Context compaction now keeps collapsed tool exchanges visible to the model as placeholders, counts those placeholders toward the token budget, and avoids counting the same savings twice. `elidedOutputTokens` reports only the removed tool-call arguments.
 
 ## [19.5.0] - 2026-12-11
 

@@ -161,12 +161,17 @@ function mediaBinaryFallbackPath(): string {
 	return dirs.join(path.delimiter);
 }
 
+/** Locate a system media binary on PATH or standard package-manager fallback dirs, or undefined if absent. */
+export function findMediaBinary(name: "ffmpeg" | "ffprobe"): string | undefined {
+	return $which(name) ?? $which(name, { PATH: mediaBinaryFallbackPath() }) ?? undefined;
+}
+
 /** Resolve a system media binary or throw a user-facing install hint. */
 export function requireMediaBinary(name: "ffmpeg" | "ffprobe"): string {
-	const found = $which(name) ?? $which(name, { PATH: mediaBinaryFallbackPath() });
+	const found = findMediaBinary(name);
 	if (!found) {
 		throw new VideoError(
-			`Video operations require ${name}, which was not found on PATH. Install it (e.g. \`brew install ffmpeg\`) and retry.`,
+			`Media operations require ${name}, which was not found on PATH. Install it (e.g. \`brew install ffmpeg\`) and retry.`,
 		);
 	}
 	return found;
@@ -186,7 +191,7 @@ interface FfprobeFormat {
 	format_name?: string;
 }
 
-function parseFrameRate(value: string | undefined): number | undefined {
+export function parseFrameRate(value: string | undefined): number | undefined {
 	if (!value || value === "0/0") return undefined;
 	const slash = value.indexOf("/");
 	if (slash === -1) {
@@ -246,7 +251,7 @@ export async function probeVideo(absolutePath: string, signal?: AbortSignal): Pr
 }
 
 /** Collects a media tool's stdout, stderr and exit code, killing it when `signal` aborts (reported as a `VideoError`). */
-async function waitForMediaProcess(
+export async function waitForMediaProcess(
 	child: {
 		readonly stdout: ReadableStream<Uint8Array>;
 		readonly stderr: ReadableStream<Uint8Array>;
@@ -281,7 +286,7 @@ function splitHms(totalSeconds: number): { hours: number; minutes: number; secon
 	return { hours, minutes, seconds };
 }
 
-function formatDurationLong(totalSeconds: number): string {
+export function formatDurationLong(totalSeconds: number): string {
 	const { hours, minutes, seconds } = splitHms(totalSeconds);
 	const parts: string[] = [];
 	if (hours > 0) parts.push(`${hours}h`);
