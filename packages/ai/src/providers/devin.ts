@@ -72,6 +72,7 @@ import {
 	transformMessages,
 } from "./transform-messages";
 import { failStream, finishStream } from "./assistant-stream";
+import { NON_AUDIO_PLACEHOLDER, NON_VIDEO_PLACEHOLDER } from "./vision-guard";
 
 /** Base host for Codeium/Windsurf's Cascade chat API (Connect protocol over HTTP/1.1). */
 export const DEVIN_API_URL = DEVIN_DEFAULT_BASE_URL;
@@ -775,6 +776,14 @@ function buildUserPrompt(msg: UserMessage | DeveloperMessage, messageId: string)
 				prompt += part.text;
 			} else if (part.type === "image") {
 				images.push(create(ImageDataSchema, { base64Data: part.data, mimeType: part.mimeType }));
+			} else if (part.type === "audio") {
+				prompt += `${prompt ? "\n" : ""}${NON_AUDIO_PLACEHOLDER}`;
+			} else if (part.type === "video" || part.type === "video_data") {
+				if (part.preview) {
+					images.push(create(ImageDataSchema, { base64Data: part.preview.data, mimeType: part.preview.mimeType }));
+				} else {
+					prompt += `${prompt ? "\n" : ""}${NON_VIDEO_PLACEHOLDER}`;
+				}
 			}
 		}
 	}
@@ -876,6 +885,16 @@ function buildChatMessagePrompts(
 					resultText += part.text;
 				} else if (part.type === "image") {
 					images.push(create(ImageDataSchema, { base64Data: part.data, mimeType: part.mimeType }));
+				} else if (part.type === "audio") {
+					resultText += `${resultText ? "\n" : ""}${NON_AUDIO_PLACEHOLDER}`;
+				} else if (part.type === "video" || part.type === "video_data") {
+					if (part.preview) {
+						images.push(
+							create(ImageDataSchema, { base64Data: part.preview.data, mimeType: part.preview.mimeType }),
+						);
+					} else {
+						resultText += `${resultText ? "\n" : ""}${NON_VIDEO_PLACEHOLDER}`;
+					}
 				}
 			}
 			prompts.push(

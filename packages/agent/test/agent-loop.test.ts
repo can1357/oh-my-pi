@@ -3256,6 +3256,30 @@ describe("agentLoop passive additionalContext", () => {
 		expect(textOf(result)).toContain("computer providerMetadata had an unsupported shape");
 	});
 
+	it("keeps audio and video blocks a tool returns instead of flagging them as malformed", async () => {
+		const audio = { type: "audio" as const, data: "QVVESU8=", mimeType: "audio/mpeg", durationSeconds: 2 };
+		const video = {
+			type: "video_data" as const,
+			data: "VklERU8=",
+			mimeType: "video/mp4",
+			durationSeconds: 4,
+			hasAudio: true,
+		};
+		const { messages } = await runLoop({
+			tools: [
+				tool({
+					name: "media",
+					execute: async () => ({ content: [{ type: "text", text: "clip" }, audio, video] }),
+				}),
+			],
+			responses: [{ content: [call("media", {}, "tool-media")] }, DONE],
+		});
+
+		const [result] = toolResults(messages);
+		expect(result.isError).toBeFalsy();
+		expect(result.content).toEqual([{ type: "text", text: "clip" }, audio, video]);
+	});
+
 	it("runs afterToolCall for a completed result even when the run aborts before the hook", async () => {
 		const controller = new AbortController();
 		let hookSawAbortedSignal = false;

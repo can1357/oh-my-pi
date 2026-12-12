@@ -22,7 +22,7 @@ test("model listing exposes one provider-qualified route per upstream model", as
 	expect(await response.json()).toEqual({ object: "list", data: [row("anthropic"), row("devin")] });
 });
 
-test("model listing keeps advertised inputs limited to text, image, and audio before video transport lands", async () => {
+test("model listing keeps /v1/models at text, image, and audio while /v1/pi/models preserves video", async () => {
 	const omni: Model<Api> = {
 		...createMockModel({ provider: "google", id: "gemini-4-neon" }),
 		input: ["text", "image", "audio", "video"],
@@ -36,5 +36,5 @@ test("model listing keeps advertised inputs limited to text, image, and audio be
 	const piList = (await (await fetch(`${gw.url}/v1/pi/models`)).json()) as {
 		models: Array<{ input: string[] }>;
 	};
-	expect(piList.models[0].input).toEqual(["text", "image", "audio"]);
+	expect(piList.models[0].input).toEqual(["text", "image", "audio", "video"]);
 });

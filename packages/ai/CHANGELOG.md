@@ -5,6 +5,7 @@
 ### Added
 
 - Codex requests and the OpenAI-compatible gateway now accept `persistent` reasoning on supported models such as GPT-6.3 Astra.
+- Added native audio and inline `video_data` wire encoding across Google (Gemini/Vertex/Interactions), OpenAI-compatible Chat Completions (including Qwen-Omni `use_audio_in_video`), and OpenRouter Responses ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715)).
 
 ### Changed
 

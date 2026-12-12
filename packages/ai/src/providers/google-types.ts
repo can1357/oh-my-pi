@@ -60,6 +60,12 @@ export interface FunctionResponsePart {
 	id?: string;
 }
 
+/** Video timing and sampling metadata attached to inline/file video parts. */
+export interface VideoMetadata {
+	startOffset?: string;
+	endOffset?: string;
+	fps?: number;
+}
 /**
  * A single piece of a `Content` message. Mirrors the SDK's union by keeping
  * every optional field — the model and the wire treat shape as discriminator.
@@ -70,6 +76,7 @@ export interface Part {
 	thoughtSignature?: string;
 	inlineData?: InlineDataPart;
 	fileData?: FileDataPart;
+	videoMetadata?: VideoMetadata;
 	functionCall?: FunctionCallPart;
 	functionResponse?: FunctionResponsePart;
 }

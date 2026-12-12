@@ -5,6 +5,7 @@
 ### Added
 
 - `ThinkingLevel.Persistent` selects long-running reasoning on models that offer it.
+- Context token estimation prices audio and video attachments using each model’s per-second media tokenization rates while preserving them through tool-result pruning ([#22567](https://github.com/can1357/oh-my-pi/pull/22567) by [@qt715](https://github.com/qt715)).
 
 ### Fixed
 
