@@ -6,7 +6,7 @@ import * as AIError from "../../error";
 import { agyGeminiDir, resolveAgyBinary } from "../../providers/antigravity-cli/binary";
 import {
 	AGY_OAUTH_CLIENT_ID,
-	agyCredentialEnv,
+	agySubprocessEnv,
 	exportAgyCredentials,
 	refreshAgyCredentials,
 } from "../../providers/antigravity-cli/credentials";
@@ -182,7 +182,8 @@ export async function loginAntigravityCli(ctrl: OAuthController): Promise<OAuthC
 				stdin: "pipe",
 				stdout: "pipe",
 				stderr: "pipe",
-				env: { ...Bun.env, ...agyCredentialEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
+				windowsHide: true,
+				env: { ...Bun.env, ...agySubprocessEnv() },
 			},
 		);
 		child = process;

@@ -156,6 +156,18 @@ export function agyCredentialEnv(): Record<string, string> {
 }
 
 /**
+ * Environment overrides for omp-managed `agy` subprocesses: forces headless
+ * file-based credential storage and disables agy's self-updater.
+ *
+ * `agy` only disables auto-update for the exact lowercase literal `"true"`
+ * (values like `"1"` are ignored, which lets its detached `--bg-updater`
+ * spawn `agy --version` and flash a console window on Windows).
+ */
+export function agySubprocessEnv(): Record<string, string> {
+	return { ...agyCredentialEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
+}
+
+/**
  * Atomically import a resolved grant into the account's private --gemini-dir.
  * Replacement and readback hold one lock for that directory, so a concurrent
  * stage cannot swap the shared token file between the rename and the check.

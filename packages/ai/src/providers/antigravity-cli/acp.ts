@@ -5,7 +5,7 @@
 import * as path from "node:path";
 import { ClientSideConnection, ndJsonStream, type SessionNotification } from "@oh-my-pi/pi-utils/acp";
 import { ProviderHttpError } from "../../error/classes";
-import { agyCredentialEnv } from "./credentials";
+import { agySubprocessEnv } from "./credentials";
 
 /** agy ≥1.5.14 retries silently and ends a turn whose retries all failed with one "⚠ <error>" line. */
 export const FINAL_NOTICE = /^\s*⚠\uFE0F?[^\S\n]*([^\n]+?)\s*$/;
@@ -67,7 +67,7 @@ export function spawnAgyAcp(launch: AgyAcpLaunch): AgyAcpProcess {
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "ignore",
-			env: { ...Bun.env, ...agyCredentialEnv(), AGY_CLI_DISABLE_AUTO_UPDATE: "1" },
+			env: { ...Bun.env, ...agySubprocessEnv() },
 		},
 	);
 	let closed = false;
