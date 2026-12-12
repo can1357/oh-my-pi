@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- MCP commands now run after `cd` in `bash` even when their tools have path-named arguments such as Azure DevOps `areaPath` ([#22656](https://github.com/can1357/oh-my-pi/issues/22656)).
+
 ## [19.6.0] - 2026-12-12
 
 ### Added
