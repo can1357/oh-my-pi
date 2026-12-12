@@ -658,6 +658,59 @@ describe("bash deadline translation", () => {
 	});
 });
 
+// The bash tool has no `cwd` kwarg; a Cursor frame's `working_directory` rides in the tool context instead. The
+// directory is compared on the first output line: bash appends a `[took …]` notice to slow runs.
+describe("Cursor shell working directory", () => {
+	it.each<["shell" | "shellStream", string]>([
+		["shell", "sub"],
+		["shellStream", "sub"],
+		["shell", "it's here"],
+	])("%s runs in working_directory %p", async (frame, dirName) => {
+		const dir = path.join(cwd, dirName);
+		await fs.mkdir(dir, { recursive: true });
+		const h = bridge({ tools: { bash: new BashTool(testSession()) }, getToolContext: yolo });
+		const args = create(ShellArgsSchema, { toolCallId: "s", command: "pwd -P", workingDirectory: dir });
+		const result = frame === "shell" ? await h.shell(args) : await h.shellStream(args, noStream);
+		expect(result.isError).toBe(false);
+		expect(textOf(result).split("\n")[0]).toBe(await fs.realpath(dir));
+		// Cursor's result frame reports this, so it must name where the command ran.
+		expect(result.details).toMatchObject({ cwd: dir });
+	});
+
+	it("runs in and reports the session directory when working_directory is unset", async () => {
+		const h = bridge({ tools: { bash: new BashTool(testSession()) }, getToolContext: yolo });
+		const result = await h.shell(create(ShellArgsSchema, { toolCallId: "s", command: "pwd -P" }));
+		expect(textOf(result).split("\n")[0]).toBe(await fs.realpath(cwd));
+		expect(result.details).toMatchObject({ cwd });
+	});
+
+	it("expands a working_directory under ~ as a shell would", async () => {
+		const h = bridge({ tools: { bash: new BashTool(testSession()) }, getToolContext: yolo });
+		const result = await h.shell(
+			create(ShellArgsSchema, { toolCallId: "s", command: "pwd -P", workingDirectory: "~" }),
+		);
+		expect(textOf(result).split("\n")[0]).toBe(await fs.realpath(os.homedir()));
+	});
+
+	// Approval must judge the command the model wrote and the directory it named, as it did when `cwd` was a kwarg.
+	it.each<[string, Record<string, unknown>]>([
+		["a whole-pipeline bash.patterns deny", { "bash.patterns": [{ match: "touch * | cat*", approval: "deny" }] }],
+		["a restricted folder", { "tools.restrictedFolders": ["sub"] }],
+	])("keeps %s in force for a frame with working_directory", async (_, policy) => {
+		const dir = path.join(cwd, "sub");
+		await fs.mkdir(dir);
+		const settings = Settings.isolated({ "tools.approvalMode": "yolo", ...policy });
+		const runner = { ...passthroughRunner(), cwd } as unknown as ExtensionRunner;
+		const inner: Tool = new BashTool(testSession({ settings }));
+		const bash = new ExtensionToolWrapper(inner, runner) as unknown as Tool;
+		const h = bridge({ tools: { bash }, getToolContext: contextOf(settings) });
+		const args = { toolCallId: "s", command: "touch ran.txt | cat", workingDirectory: dir };
+		const result = await h.shell(create(ShellArgsSchema, args));
+		expect(result.isError).toBe(true);
+		expect(await Bun.file(path.join(dir, "ran.txt")).exists()).toBe(false);
+	});
+});
+
 describe("CursorExecHandlers error results", () => {
 	const guidance: ToolResultMessage["content"] = [{ type: "text", text: "Enriched recovery guidance" }];
 	const failing = (name: string) =>
@@ -690,12 +743,9 @@ describe("CursorExecHandlers error results", () => {
 	});
 
 	it("omits unset optional kwargs from shellStream start events and execute args", async () => {
-		// shellStream bypasses executeTool(), so it must drop absent cwd/timeout itself or ArkType rejects the call.
+		// shellStream bypasses executeTool(), so it must drop an absent timeout itself or ArkType rejects the call.
 		const events: AgentEvent[] = [];
-		const { tool, calls: executeArgs } = recorder(
-			"bash",
-			type({ command: "string", "cwd?": "string", "timeout?": "number" }),
-		);
+		const { tool, calls: executeArgs } = recorder("bash", type({ command: "string", "timeout?": "number" }));
 		const h = bridge({ tools: { bash: tool }, emitEvent: e => events.push(e) });
 		const run = async (args: Parameters<CursorExecHandlers["shellStream"]>[0]) => {
 			events.length = 0;
@@ -713,7 +763,7 @@ describe("CursorExecHandlers error results", () => {
 		// Milliseconds on the wire; bash takes seconds.
 		const shell = { toolCallId: "b", command: "pwd", workingDirectory: "/tmp", timeout: 5_000, hardTimeout: 12_000 };
 		const kept = await run(create(ShellArgsSchema, shell));
-		for (const args of kept) expect(args).toStrictEqual({ command: "pwd", cwd: "/tmp", timeout: 12 });
+		for (const args of kept) expect(args).toStrictEqual({ command: "pwd", timeout: 12 });
 	});
 });
 

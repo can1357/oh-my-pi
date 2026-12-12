@@ -39,6 +39,12 @@ declare module "@oh-my-pi/pi-agent-core" {
 		providerSafetyApproved?: boolean;
 		/** Cursor exec bridge: `:raw` reads still return images as images, not decoded bytes Cursor rejects (#15630). */
 		rawImages?: boolean;
+		/**
+		 * Absolute directory a host-dispatched call runs in, set by the host and never from model input (the Cursor
+		 * bridge's shell `working_directory`). Bash starts there, a leading `cd` resolves from it, and
+		 * `tools.restrictedFolders` judges it in place of the session's directory.
+		 */
+		workingDirectory?: string;
 		/** A program consumes the result (eval's tool bridge, tool commands): no artifact spill or display notices; `:raw` reads whole. */
 		programmatic?: boolean;
 		/** Enclosing eval or `bash` invocation for a host-dispatched session tool. */

@@ -1462,7 +1462,11 @@ export class SessionTools {
 					onUpdate: never,
 					ctx: AgentToolContext | undefined,
 				) => {
-					const restrictions = approvalRestrictions(this.#host.settings, this.#host.sessionManager.getCwd());
+					const restrictions = approvalRestrictions(
+						this.#host.settings,
+						this.#host.sessionManager.getCwd(),
+						ctx?.workingDirectory,
+					);
 					// A restricted call is approved per call: a remembered ACP answer never covers it.
 					let cacheable = restrictedFolderReason(target, args, restrictions) === undefined;
 					const explicitAutoApprove = this.#isExplicitAutoApproveMode();

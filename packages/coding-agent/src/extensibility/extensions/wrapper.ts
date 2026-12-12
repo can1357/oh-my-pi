@@ -335,7 +335,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			approvalMode === "always-ask-cached"
 				? getApprovalGrants(approvalSettings?.getAgentDir(), this.runner.sessionId)
 				: undefined;
-		const restrictions = approvalRestrictions(approvalSettings, this.runner.cwd);
+		const restrictions = approvalRestrictions(approvalSettings, this.runner.cwd, context?.workingDirectory);
 		const secrets = context?.toolSecrets;
 		const toolName = this.tool.name;
 		const prepare = (input: typeof params): typeof params =>

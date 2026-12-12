@@ -7,7 +7,7 @@ import { describe, expect, it } from "bun:test";
 import * as os from "node:os";
 import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
-import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import type { AgentTool, AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createToolCommandHandler, toolCommandNames } from "@oh-my-pi/pi-coding-agent/exec/tool-command-host";
@@ -89,6 +89,26 @@ describe("createToolCommandHandler", () => {
 
 		expect(await handler(request("fake", ["--flag", "v"]))).toEqual({ stdout: "fake:v\n", stderr: "", exitCode: 0 });
 		expect(executed).toEqual([{ flag: "v" }]);
+	});
+
+	it("does not hand a dispatched tool the shell run's host-set working directory", async () => {
+		// The directory a host started the shell in must not stand in for where a tool command acts: approval would
+		// judge a restricted-folder check against it instead of the session's directory.
+		const contexts: unknown[] = [];
+		const tool = fakeTool([], {
+			async execute(_id, _args, _signal, _onUpdate, context) {
+				contexts.push(context);
+				return { content: [{ type: "text", text: "ok" }] };
+			},
+		});
+		const handler = createToolCommandHandler({
+			session: commandSession([tool]),
+			toolCallId: "call",
+			context: { workingDirectory: os.homedir() } as AgentToolContext,
+		});
+		expect((await handler(request("fake", ["--flag", "v"]))).exitCode).toBe(0);
+		expect(contexts).toHaveLength(1);
+		expect(contexts[0]).not.toHaveProperty("workingDirectory");
 	});
 
 	it("writes an error result to stderr with exit 1", async () => {

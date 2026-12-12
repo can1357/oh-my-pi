@@ -888,7 +888,8 @@ describe("Cursor exec dispatch", () => {
 			});
 			const blocks = turn.toolCalls();
 			expect(blocks).toHaveLength(1);
-			expect(blocks[0]).toMatchObject({ id: "call-shell", name: "bash", arguments: { timeout: seconds } });
+			expect(blocks[0]).toMatchObject({ id: "call-shell", name: "bash" });
+			expect(blocks[0].arguments).toStrictEqual({ command: "sleep 1", timeout: seconds });
 		},
 	);
 });
