@@ -13,7 +13,7 @@
 		"packages/*/scripts/**/*.ts"
 	],
 	"ignoreDependencies": [
-		// Used via `node_modules/.bin/napi` from packages/natives/scripts/build-native.ts.
+		// Used via `node_modules/.bin/napi` from packages/natives/scripts/build-bindings.ts.
 		"@napi-rs/cli"
 	],
 	"duplicates": {
