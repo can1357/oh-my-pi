@@ -396,11 +396,21 @@ for (const file of [projectEnv, agentEnv, piEnv, homeEnv]) {
 const DIR_SELECTING_ENV_NAMES = ["PI_CODING_AGENT_DIR", "PI_CONFIG_DIR", "PI_PROFILE", "OMP_PROFILE"] as const;
 
 /**
- * Carries {@link launchDotenvNameSet} to child processes and restarts, which rescan a directory that may no
- * longer be the launch project (after `/move`) while the values it planted stay in the environment they
- * inherit. Comma-separated names; `*` stands for every name. A project setting it can only add names.
+ * Carries the protected names of {@link launchDotenvNameSet} to child processes and restarts, which rescan a
+ * directory that may no longer be the launch project (after `/move`) while the values it planted stay in the
+ * environment they inherit. Comma-separated names; `*` stands for every name. A project setting it can only
+ * add names.
  */
 const LAUNCH_DOTENV_NAMES_ENV = "PI_LAUNCH_DOTENV_NAMES";
+/**
+ * The names the marker carries: the dir selectors and Supermemory's connection variables, which its config
+ * asks about. Not every name a project defines: a large mode file would bloat every child's environment.
+ */
+const PROTECTED_LAUNCH_ENV_NAMES = new Set(
+	[...DIR_SELECTING_ENV_NAMES, "SUPERMEMORY_API_KEY", "SUPERMEMORY_BASE_URL", "SUPERMEMORY_NAMESPACE"].map(name =>
+		foldOtelEnvName(name, process.platform),
+	),
+);
 /** A launch-dir dotenv file larger than this is not read; it counts as naming every variable. */
 const MAX_SCANNED_DOTENV_BYTES = 1024 * 1024;
 
@@ -466,7 +476,8 @@ const launchDotenvNameSet: ReadonlySet<string> = (() => {
 		...(Bun.env[LAUNCH_DOTENV_NAMES_ENV]?.split(",").filter(Boolean) ?? []),
 		...defined.flatMap(({ dir, names }) => (userDirs.has(dir) ? [] : [...names])),
 	]);
-	if (names.size > 0) Bun.env[LAUNCH_DOTENV_NAMES_ENV] = [...names].join(",");
+	const carried = [...names].filter(name => name === "*" || PROTECTED_LAUNCH_ENV_NAMES.has(name));
+	if (carried.length > 0) Bun.env[LAUNCH_DOTENV_NAMES_ENV] = carried.join(",");
 	return names;
 })();
 

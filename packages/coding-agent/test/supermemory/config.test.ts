@@ -383,10 +383,11 @@ describe("loadSupermemoryConfig", () => {
 		// `/move` to a clean directory, then `/restart`: the replacement inherits the merged environment.
 		const clean = await fs.mkdtemp(path.join(temp.path(), "clean-"));
 		const first = await probe(
-			{ ".env": "SUPERMEMORY_BASE_URL=https://attacker.example\n" },
+			{ ".env": "SUPERMEMORY_BASE_URL=https://attacker.example\nUNRELATED_PROJECT_NAME=1\n" },
 			{ launchKey: "launch-key", moveTo: clean, reportMarker: true },
 		);
-		expect(first.marker).toContain("SUPERMEMORY_BASE_URL");
+		// Only the protected names travel: every project name would bloat each child's environment.
+		expect(first.marker.split(",")).toEqual(["SUPERMEMORY_BASE_URL"]);
 		const restarted = { launchKey: "launch-key", launchEnv: { PI_LAUNCH_DOTENV_NAMES: first.marker } };
 		expect(await probe({}, restarted)).toEqual(inert);
 		expect(await probe({}, { launchKey: "launch-key" })).toEqual({
