@@ -1286,7 +1286,10 @@ jobs:
          !inputs.skip_npm }}
       # release_native_leaves must finish first: the core package lists the
       # leaf packages as lockstep-versioned optionalDependencies, so installs
-      # resolve them the moment the core version is live. release_build too:
+      # resolve them the moment the core version is live. Job success is not
+      # enough — npm can list a large leaf minutes after `npm publish` returns —
+      # so ci:release:publish also holds the core until the registry serves
+      # every leaf (waitUntilServed). release_build too:
       # binary updates install what build.stencil.so published (update-cli.ts),
       # and HTML exports load its pinned viewer, so the build service must lead npm.
       needs: [release_metadata, release_binary, release_smoke, release_build, release_native_leaves]
