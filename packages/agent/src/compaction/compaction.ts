@@ -751,7 +751,7 @@ export interface SummaryOptions {
 	 * `resolveCompactionEffort` for the conversion contract.
 	 */
 	thinkingLevel?: ThinkingLevel;
-	/** Session routing key for remote compaction transports with sticky provider sessions. */
+	/** Foreground routing key for native compaction and anchor for isolated local summary sessions. */
 	sessionId?: string;
 	/** Prompt-cache key for conventional summary requests, gated against the summarizing model. */
 	promptCacheKey?: string;
@@ -762,7 +762,7 @@ export interface SummaryOptions {
 	 * omitted; an explicit `undefined` means the remote target gets no key.
 	 */
 	remotePromptCacheKey?: string;
-	/** Mutable provider state used to keep Codex compaction on the live session identity. */
+	/** Provider state shared with native compaction (local summaries own an isolated map). */
 	providerSessionState?: Map<string, ProviderSessionState>;
 	/** Whether Codex remote compaction should prefer the provider WebSocket transport. */
 	preferWebsockets?: boolean;
@@ -810,6 +810,81 @@ export interface SummaryOptions {
 	 * the caller owns retries for the whole compaction attempt.
 	 */
 	oneshotRetry?: OneshotRetryOptions | false;
+}
+
+/** Routing segment identifying standalone local compaction requests to providers. */
+export const COMPACTION_SUMMARY_SESSION_MARKER = ":compact:";
+
+export interface IsolatedSummarySession {
+	/** Lazily allocated provider state map owned by this summary scope. */
+	readonly providerSessionState: Map<string, ProviderSessionState>;
+	/** Reuse one provider route for sequential history windows and the display summary. */
+	getPrimarySessionId(): string;
+	/** Allocate a separate route for an overlapping summary request. */
+	allocateConcurrentSibling(): string;
+	/** Initiate teardown of all allocated routes and close state this scope owns. */
+	release(): void;
+}
+
+function releaseSummaryRoute(provider: string, state: ProviderSessionState, sessionId: string): void {
+	try {
+		state.releaseSession?.(sessionId);
+	} catch (error) {
+		logger.warn("Failed to release compaction summary route", { provider, sessionId, error });
+	}
+}
+
+function createIsolatedSummarySession(foregroundSessionId: string | undefined): IsolatedSummarySession {
+	let providerSessionState: Map<string, ProviderSessionState> | undefined;
+	let baseId: string | undefined;
+	let primaryId: string | undefined;
+	let siblingIds: string[] | undefined;
+
+	function getBaseId(): string {
+		if (baseId === undefined) {
+			const foreground = foregroundSessionId?.trim();
+			// Do not inherit routing markers from arbitrary caller-supplied IDs.
+			const prefix =
+				foreground && !foreground.includes(":side:") && !foreground.includes(COMPACTION_SUMMARY_SESSION_MARKER)
+					? `${foreground}${COMPACTION_SUMMARY_SESSION_MARKER}`
+					: "compact:";
+			baseId = `${prefix}${crypto.randomUUID()}`;
+		}
+		return baseId;
+	}
+
+	return {
+		get providerSessionState() {
+			return (providerSessionState ??= new Map());
+		},
+		getPrimarySessionId() {
+			return (primaryId ??= getBaseId());
+		},
+		allocateConcurrentSibling() {
+			const siblings = (siblingIds ??= []);
+			const suffix = siblings.length === 0 ? "prefix" : `sibling-${siblings.length}`;
+			const id = `${getBaseId()}:${suffix}`;
+			siblings.push(id);
+			return id;
+		},
+		release() {
+			if (!providerSessionState || (primaryId === undefined && siblingIds === undefined)) return;
+			for (const [provider, state] of providerSessionState) {
+				if (primaryId !== undefined) releaseSummaryRoute(provider, state, primaryId);
+				if (siblingIds) {
+					for (const id of siblingIds) releaseSummaryRoute(provider, state, id);
+				}
+			}
+			for (const [provider, state] of providerSessionState) {
+				try {
+					state.close();
+				} catch (error) {
+					logger.warn("Failed to close compaction summary provider state", { provider, error });
+				}
+			}
+			providerSessionState.clear();
+		},
+	};
 }
 
 /**
@@ -941,6 +1016,29 @@ export async function generateSummary(
 	previousSummary?: string,
 	options?: SummaryOptions,
 ): Promise<string> {
+	return generateSummaryInScope(
+		currentMessages,
+		model,
+		reserveTokens,
+		apiKey,
+		signal,
+		customInstructions,
+		previousSummary,
+		options,
+	);
+}
+
+async function generateSummaryInScope(
+	currentMessages: AgentMessage[],
+	model: Model,
+	reserveTokens: number,
+	apiKey: ApiKey,
+	signal: AbortSignal | undefined,
+	customInstructions: string | undefined,
+	previousSummary: string | undefined,
+	options: SummaryOptions | undefined,
+	sharedScope?: IsolatedSummarySession,
+): Promise<string> {
 	const maxTokens = regularSummaryMaxTokens(model, reserveTokens, options?.summaryMaxTokens);
 
 	// Serialize conversation to text so model doesn't try to continue it
@@ -982,51 +1080,74 @@ export async function generateSummary(
 			end--;
 		}
 	}
-	do {
-		// Cancellation ends the fold: no window starts on an aborted signal.
-		if (signal?.aborted) throw new AIError.AbortError("Summarization aborted", { cause: signal.reason });
-		// The previous call's actual output is input to this one. Pack only
-		// this window, not the remaining windows against a hypothetical cap.
-		const escapedSummary = carriedSummary && escapeSummaryBoundaryTags(carriedSummary);
-		const carriedTokens = escapedSummary ? tokenizer.countTokens(escapedSummary, "strict") : 0;
-		const budgetTokens = Math.max(1, inputBudget - carriedTokens);
-		const { text, budget, end } = nextWindow(budgetTokens);
-		try {
-			carriedSummary = await summarizeConversationWindow(
-				budget.fits ? text : clampConversationToBudget(text, budgetTokens, budget.tokens),
-				escapedSummary,
-				model,
-				maxTokens,
-				apiKey,
-				signal,
-				customInstructions,
-				options,
-			);
-		} catch (error) {
-			// The catalog window can overstate what the provider actually accepts:
-			// `claude-sonnet-4-5` advertises 1M but is beta-gated to 200k on OAuth
-			// credentials (see `anthropic.ts` — the 1M beta is never advertised).
-			// Halve and re-plan rather than failing the whole compaction on a
-			// window size only the provider can tell us is wrong.
-			// Halve what was actually SENT, not the budget it was planned against:
-			// the rejection proves the plan was fiction, so converging on the real
-			// cap must not spend a call per level of an imaginary ladder. The cheap
-			// fit path never counted this window, so pay for the exact size here —
-			// one tokenization is nothing against the provider round trip already lost.
-			const sentTokens = budget.exact ? budget.tokens : tokenizer.countTokens(text, "strict");
-			const sent = Math.min(budgetTokens, sentTokens);
-			if (
-				!AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow) ||
-				sent <= minSummaryInputTokens(model)
-			) {
-				throw error;
+	let scope = sharedScope;
+	try {
+		do {
+			// Cancellation ends the fold: no window starts on an aborted signal.
+			if (signal?.aborted) throw new AIError.AbortError("Summarization aborted", { cause: signal.reason });
+			// The previous call's actual output is input to this one. Pack only
+			// this window, not the remaining windows against a hypothetical cap.
+			const escapedSummary = carriedSummary && escapeSummaryBoundaryTags(carriedSummary);
+			const carriedTokens = escapedSummary ? tokenizer.countTokens(escapedSummary, "strict") : 0;
+			const budgetTokens = Math.max(1, inputBudget - carriedTokens);
+			const { text, budget, end } = nextWindow(budgetTokens);
+			try {
+				const promptText = buildConversationSummaryPrompt(
+					budget.fits ? text : clampConversationToBudget(text, budgetTokens, budget.tokens),
+					escapedSummary,
+					customInstructions,
+					options,
+				);
+				if (options?.remoteEndpoint) {
+					carriedSummary = await requestRemoteSummary(
+						options.remoteEndpoint,
+						promptText,
+						model,
+						maxTokens,
+						apiKey,
+						signal,
+						options,
+					);
+				} else {
+					scope ??= createIsolatedSummarySession(options?.sessionId);
+					carriedSummary = await summarizeLocalConversationWindow(
+						promptText,
+						model,
+						maxTokens,
+						apiKey,
+						signal,
+						options,
+						scope,
+					);
+				}
+			} catch (error) {
+				// The catalog window can overstate what the provider actually accepts:
+				// `claude-sonnet-4-5` advertises 1M but is beta-gated to 200k on OAuth
+				// credentials (see `anthropic.ts` — the 1M beta is never advertised).
+				// Halve and re-plan rather than failing the whole compaction on a
+				// window size only the provider can tell us is wrong.
+				// Halve what was actually SENT, not the budget it was planned against:
+				// the rejection proves the plan was fiction, so converging on the real
+				// cap must not spend a call per level of an imaginary ladder. The cheap
+				// fit path never counted this window, so pay for the exact size here —
+				// one tokenization is nothing against the provider round trip already lost.
+				const sentTokens = budget.exact ? budget.tokens : tokenizer.countTokens(text, "strict");
+				const sent = Math.min(budgetTokens, sentTokens);
+				if (
+					!AIError.is(AIError.classify(error), AIError.Flag.ContextOverflow) ||
+					sent <= minSummaryInputTokens(model)
+				) {
+					throw error;
+				}
+				inputBudget = carriedTokens + Math.max(minSummaryInputTokens(model), Math.floor(sent / 2));
+				continue;
 			}
-			inputBudget = carriedTokens + Math.max(minSummaryInputTokens(model), Math.floor(sent / 2));
-			continue;
-		}
-		start = end;
-	} while (start < llmMessages.length);
-	return carriedSummary ?? "";
+			start = end;
+		} while (start < llmMessages.length);
+		return carriedSummary ?? "";
+	} finally {
+		if (sharedScope === undefined) scope?.release();
+	}
 }
 
 /** Summarizes `promptText` through the configured remote compaction endpoint. */
@@ -1053,7 +1174,9 @@ async function requestRemoteSummary(
 	return remote.summary;
 }
 
-/** One local summarization completion of `promptText` at the session's compaction effort; `oneshotKind` labels its telemetry. */
+type LocalSummaryKind = "compaction_summary" | "compaction_turn_prefix" | "compaction_short_summary";
+
+/** Dispatch a standalone local summary, using the sibling lane only for the concurrent turn prefix. */
 function completeSummaryPrompt(
 	promptText: string,
 	model: Model,
@@ -1061,8 +1184,11 @@ function completeSummaryPrompt(
 	apiKey: ApiKey,
 	signal: AbortSignal | undefined,
 	options: SummaryOptions | undefined,
-	oneshotKind: string,
+	scope: IsolatedSummarySession,
+	oneshotKind: LocalSummaryKind,
 ): Promise<AssistantMessage> {
+	if (signal?.aborted) throw new AIError.AbortError("Summarization aborted", { cause: signal.reason });
+	const short = oneshotKind === "compaction_short_summary";
 	return instrumentedCompleteSimple(
 		model,
 		{
@@ -1073,13 +1199,16 @@ function completeSummaryPrompt(
 			maxTokens,
 			signal,
 			apiKey,
-			reasoning: resolveCompactionEffort(model, options?.thinkingLevel),
+			// The 512-token display budget is for text, not reasoning.
+			reasoning: short ? undefined : resolveCompactionEffort(model, options?.thinkingLevel),
+			disableReasoning: short || undefined,
 			initiatorOverride: options?.initiatorOverride,
 			metadata: options?.metadata,
 			fetch: options?.fetch,
-			sessionId: options?.sessionId,
+			sessionId:
+				oneshotKind === "compaction_turn_prefix" ? scope.allocateConcurrentSibling() : scope.getPrimarySessionId(),
 			promptCacheKey: options?.promptCacheKey,
-			providerSessionState: options?.providerSessionState,
+			providerSessionState: scope.providerSessionState,
 			codexCompaction: localCodexCompaction(options),
 		},
 		{
@@ -1091,17 +1220,13 @@ function completeSummaryPrompt(
 	);
 }
 
-/** One summarization call over a single conversation window. */
-async function summarizeConversationWindow(
+/** Build the prompt shared by local and external history summarization. */
+function buildConversationSummaryPrompt(
 	conversationText: string,
 	escapedPreviousSummary: string | undefined,
-	model: Model,
-	maxTokens: number,
-	apiKey: ApiKey,
-	signal: AbortSignal | undefined,
 	customInstructions: string | undefined,
 	options: SummaryOptions | undefined,
-): Promise<string> {
+): string {
 	// Use update prompt if we have a previous summary, otherwise initial prompt
 	let basePrompt = escapedPreviousSummary ? UPDATE_SUMMARIZATION_PROMPT : SUMMARIZATION_PROMPT;
 	if (options?.promptOverride) {
@@ -1117,12 +1242,18 @@ async function summarizeConversationWindow(
 		promptText += `<previous-summary>\n${escapedPreviousSummary}\n</previous-summary>\n\n`;
 	}
 	promptText += formatAdditionalContext(options?.extraContext);
-	promptText += basePrompt;
+	return promptText + basePrompt;
+}
 
-	if (options?.remoteEndpoint) {
-		return requestRemoteSummary(options.remoteEndpoint, promptText, model, maxTokens, apiKey, signal, options);
-	}
-
+async function summarizeLocalConversationWindow(
+	promptText: string,
+	model: Model,
+	maxTokens: number,
+	apiKey: ApiKey,
+	signal: AbortSignal | undefined,
+	options: SummaryOptions | undefined,
+	scope: IsolatedSummarySession,
+): Promise<string> {
 	const response = await completeSummaryPrompt(
 		promptText,
 		model,
@@ -1130,6 +1261,7 @@ async function summarizeConversationWindow(
 		apiKey,
 		signal,
 		options,
+		scope,
 		"compaction_summary",
 	);
 
@@ -1313,11 +1445,12 @@ async function generateShortSummary(
 	model: Model,
 	reserveTokens: number,
 	apiKey: ApiKey,
-	signal?: AbortSignal,
-	options?: SummaryOptions,
+	signal: AbortSignal | undefined,
+	options: SummaryOptions,
+	scope: IsolatedSummarySession,
 ): Promise<string | undefined> {
 	const maxTokens = Math.min(512, Math.floor(0.2 * reserveTokens));
-	const llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(recentMessages);
+	const llmMessages = (options.convertToLlm ?? defaultConvertToLlm)(recentMessages);
 	const conversationText = serializeConversationForSummary(
 		llmMessages,
 		preferredDialect(model.id),
@@ -1328,12 +1461,12 @@ async function generateShortSummary(
 	if (historySummary) {
 		promptText += `<previous-summary>\n${escapeSummaryBoundaryTags(historySummary)}\n</previous-summary>\n\n`;
 	}
-	promptText += formatAdditionalContext(options?.extraContext);
+	promptText += formatAdditionalContext(options.extraContext);
 	promptText += SHORT_SUMMARY_PROMPT;
 
 	let outcome: ShortSummaryOutcome;
 	try {
-		if (options?.remoteEndpoint) {
+		if (options.remoteEndpoint) {
 			const text = await requestRemoteSummary(
 				options.remoteEndpoint,
 				promptText,
@@ -1345,33 +1478,15 @@ async function generateShortSummary(
 			);
 			outcome = { kind: "text", text };
 		} else {
-			const response = await instrumentedCompleteSimple(
+			const response = await completeSummaryPrompt(
+				promptText,
 				model,
-				{
-					systemPrompt: [SUMMARIZATION_SYSTEM_PROMPT],
-					messages: [{ role: "user", content: [{ type: "text", text: promptText }], timestamp: Date.now() }],
-				},
-				{
-					maxTokens,
-					signal,
-					apiKey,
-					// Display-only summary under a 512-token cap: reasoning would consume the
-					// whole budget. The full summary keeps the session's effort.
-					disableReasoning: true,
-					initiatorOverride: options?.initiatorOverride,
-					metadata: options?.metadata,
-					fetch: options?.fetch,
-					sessionId: options?.sessionId,
-					promptCacheKey: options?.promptCacheKey,
-					providerSessionState: options?.providerSessionState,
-					codexCompaction: localCodexCompaction(options),
-				},
-				{
-					telemetry: options?.telemetry,
-					oneshotKind: "compaction_short_summary",
-					completeImpl: options?.completeImpl,
-					retry: summaryOneshotRetry(options),
-				},
+				maxTokens,
+				apiKey,
+				signal,
+				options,
+				scope,
+				"compaction_short_summary",
 			);
 			switch (response.stopReason) {
 				case "aborted":
@@ -1385,13 +1500,7 @@ async function generateShortSummary(
 					break;
 				case "stop":
 				case "toolUse":
-					outcome = {
-						kind: "text",
-						text: response.content
-							.filter((c): c is { type: "text"; text: string } => c.type === "text")
-							.map(c => c.text)
-							.join("\n"),
-					};
+					outcome = { kind: "text", text: joinTextContent(response.content) };
 					break;
 			}
 		}
@@ -1865,7 +1974,6 @@ export async function compact(
 		recentMessages,
 		recentEntryIds,
 		lastSummarizedEntryId,
-		isSplitTurn,
 		tokensBefore,
 		previousSummary,
 		previousPreserveData,
@@ -2499,6 +2607,7 @@ export async function compact(
 
 	// Generate summaries (can be parallel if both needed) and merge into one
 	let summary: string;
+	let shortSummary: string | undefined = "Remote compaction";
 
 	if (nativeSummary !== undefined) {
 		// The API wrote a real summary; it is the entry text. The replayed
@@ -2513,59 +2622,18 @@ export async function compact(
 		// locally then (see remotePreserveReusable).
 		const inputTokens = getCompactionV2PreserveData(preserveData)?.usedTokens ?? 0;
 		summary = formatRemoteCompactionSummary(inputTokens);
-	} else if (isSplitTurn && turnPrefixMessages.length > 0) {
-		// Generate both summaries in parallel. The first failure aborts the other
-		// request with that failure as the reason, and compaction throws it only
-		// after both requests have stopped, so no summary request outlives the
-		// compaction that started it. The caller's signal, with its own reason,
-		// still reaches both requests.
-		const splitAbort = new AbortController();
-		const summarySignal = signal ? AbortSignal.any([signal, splitAbort.signal]) : splitAbort.signal;
-		const requests = [
-			messagesToSummarize.length > 0 || previousSummaryForCompaction
-				? generateSummary(
-						messagesToSummarize,
-						model,
-						reserveTokens,
-						apiKey,
-						summarySignal,
-						customInstructions,
-						previousSummaryForCompaction,
-						summaryOptions,
-					)
-				: Promise.resolve("No prior history."),
-			generateTurnPrefixSummary(turnPrefixMessages, model, reserveTokens, apiKey, summarySignal, summaryOptions),
-		] as const;
-		const [historyResult, turnPrefixResult] = await Promise.all(requests).catch(async (error: unknown) => {
-			splitAbort.abort(error);
-			await Promise.allSettled(requests);
-			throw error;
-		});
-		// Merge into single summary
-		summary = `${historyResult}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefixResult}`;
-	} else if (messagesToSummarize.length > 0) {
-		// Generate history summary from messages to summarize
-		summary = await generateSummary(
-			messagesToSummarize,
+	} else {
+		({ summary, shortSummary } = await generateCompactionSummaries(
+			preparation,
+			previousSummaryForCompaction,
 			model,
 			reserveTokens,
 			apiKey,
 			signal,
 			customInstructions,
-			previousSummaryForCompaction,
 			summaryOptions,
-		);
-	} else if (previousSummaryForCompaction) {
-		// No new messages to summarize, preserve previous summary
-		summary = previousSummaryForCompaction;
-	} else {
-		// No messages and no previous summary
-		summary = "No prior history.";
+		));
 	}
-
-	const shortSummary = usedRemoteCompaction
-		? "Remote compaction"
-		: await generateShortSummary(recentMessages, summary, model, reserveTokens, apiKey, signal, summaryOptions);
 
 	// Compute file lists and append to summary
 	const { readFiles, modifiedFiles } = snapcompact.computeFileLists(fileOps);
@@ -2614,6 +2682,72 @@ export async function compact(
 	};
 }
 
+/** Conventional summarization, possibly mixing an external endpoint and local provider requests. */
+async function generateCompactionSummaries(
+	preparation: CompactionPreparation,
+	previousSummary: string | undefined,
+	model: Model,
+	reserveTokens: number,
+	apiKey: ApiKey,
+	signal: AbortSignal | undefined,
+	customInstructions: string | undefined,
+	options: SummaryOptions,
+): Promise<{ summary: string; shortSummary: string | undefined }> {
+	const { messagesToSummarize, turnPrefixMessages, recentMessages, isSplitTurn } = preparation;
+	const scope = createIsolatedSummarySession(options.sessionId);
+	const summarizeHistory = (summarySignal: AbortSignal | undefined) =>
+		generateSummaryInScope(
+			messagesToSummarize,
+			model,
+			reserveTokens,
+			apiKey,
+			summarySignal,
+			customInstructions,
+			previousSummary,
+			options,
+			scope,
+		);
+
+	try {
+		let summary: string;
+		if (isSplitTurn && turnPrefixMessages.length > 0) {
+			// A failing request cancels its sibling; drain both before releasing any
+			// provider routes. A caller abort still reaches both with its own reason.
+			const splitAbort = new AbortController();
+			const summarySignal = signal ? AbortSignal.any([signal, splitAbort.signal]) : splitAbort.signal;
+			const requests = [
+				messagesToSummarize.length > 0 || previousSummary
+					? summarizeHistory(summarySignal)
+					: Promise.resolve("No prior history."),
+				generateTurnPrefixSummary(turnPrefixMessages, model, reserveTokens, apiKey, summarySignal, options, scope),
+			] as const;
+			const [history, turnPrefix] = await Promise.all(requests).catch(async (error: unknown) => {
+				splitAbort.abort(error);
+				await Promise.allSettled(requests);
+				throw error;
+			});
+			summary = `${history}\n\n---\n\n**Turn Context (split turn):**\n\n${turnPrefix}`;
+		} else {
+			summary =
+				messagesToSummarize.length > 0 ? await summarizeHistory(signal) : previousSummary || "No prior history.";
+		}
+
+		const shortSummary = await generateShortSummary(
+			recentMessages,
+			summary,
+			model,
+			reserveTokens,
+			apiKey,
+			signal,
+			options,
+			scope,
+		);
+		return { summary, shortSummary };
+	} finally {
+		scope.release();
+	}
+}
+
 /**
  * Generate a summary for a turn prefix (when splitting a turn).
  */
@@ -2622,18 +2756,19 @@ async function generateTurnPrefixSummary(
 	model: Model,
 	reserveTokens: number,
 	apiKey: ApiKey,
-	signal?: AbortSignal,
-	options?: SummaryOptions,
+	signal: AbortSignal | undefined,
+	options: SummaryOptions,
+	scope: IsolatedSummarySession,
 ): Promise<string> {
 	const maxTokens = Math.min(Math.floor(0.5 * reserveTokens), MAX_SUMMARY_TOKENS); // Smaller budget for turn prefix
 
-	const llmMessages = (options?.convertToLlm ?? defaultConvertToLlm)(messages);
+	const llmMessages = (options.convertToLlm ?? defaultConvertToLlm)(messages);
 	const conversationText = serializeConversationForSummary(
 		llmMessages,
 		preferredDialect(model.id),
 		resolveCatalogPolicy(model).classifierCotExtraction === true,
 	);
-	const promptText = `<conversation>\n${conversationText}\n</conversation>\n\n${formatAdditionalContext(options?.extraContext)}${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
+	const promptText = `<conversation>\n${conversationText}\n</conversation>\n\n${formatAdditionalContext(options.extraContext)}${TURN_PREFIX_SUMMARIZATION_PROMPT}`;
 	const response = await completeSummaryPrompt(
 		promptText,
 		model,
@@ -2641,8 +2776,13 @@ async function generateTurnPrefixSummary(
 		apiKey,
 		signal,
 		options,
+		scope,
 		"compaction_turn_prefix",
 	);
+
+	if (response.stopReason === "aborted") {
+		throw new AIError.AbortError("Turn prefix summarization aborted", { cause: signal?.reason });
+	}
 
 	if (response.stopReason === "error") {
 		throw createSummarizationError("Turn prefix summarization failed", response);

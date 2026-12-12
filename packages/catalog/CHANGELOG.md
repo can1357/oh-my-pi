@@ -42,6 +42,13 @@
 
 ### Added
 
+- Added the google-ai-ultra provider with Gemini 4 Hydrogen, Gemini 4 Neon, Gemini 4 Carbon, and Gemini 3.5 Flash-Lite included in the signed-in Google AI Ultra plan
+- Added the Google AI Ultra plan's accepted thinking levels per model, with thinking that cannot be switched off on Flash-Lite
+- Added Google AI Ultra's Gemini 3.5 Flash-Lite as the last fast-tier default so background work stays on the plan allowance
+- Added Gemini API list prices to Google AI Ultra models, so plan usage shows its pay-as-you-go equivalent cost
+- Added Nano Banana 3 (`google/gemini-nano-banana-3`, `openrouter/google/gemini-nano-banana-3`) and an Antigravity CLI image model (`antigravity-cli/gemini-nano-banana-3`)
+- Added Google Search grounding to Google AI Ultra plan models
+- Usage reports can distinguish server-measured context occupancy from local estimates.
 - Added the `google-ai-ultra` provider for signed-in Google AI Ultra subscribers, with Gemini 4 Hydrogen, Neon, and Carbon and Gemini 3.5 Flash-Lite. These models support Google Search grounding and each model’s available thinking levels; thinking is always on for Flash-Lite. Flash-Lite is the final fast-tier fallback, keeping background work within the plan allowance. Usage shows the equivalent pay-as-you-go cost at Gemini API list prices.
 - Added Nano Banana 3 image generation through Google (`google/gemini-nano-banana-3`), OpenRouter (`openrouter/google/gemini-nano-banana-3`), and Antigravity CLI (`antigravity-cli/gemini-nano-banana-3`).
 - Added `opencode-go/muse-ember-1.1-free` to the bundled OpenCode Go catalog.

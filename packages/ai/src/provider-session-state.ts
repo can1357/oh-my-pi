@@ -40,9 +40,10 @@
  *   very turn that rotated; it stays on its existing session-close path.
  */
 
+import { logger } from "@oh-my-pi/pi-utils";
 import { clearAnthropicFastModeFallback, resetAnthropicAccountState } from "./providers/anthropic-state";
 import { resetOpenAIResponsesAccountScopedState } from "./providers/openai-responses-state";
-import type { ProviderSessionState } from "./types";
+import type { ProviderSessionState, ServerManagedContextQuery } from "./types";
 
 /**
  * Reset the account-dependent lessons in `states`, keeping everything a
@@ -56,4 +57,22 @@ export function resetAccountScopedProviderSessionState(states: Map<string, Provi
 	clearAnthropicFastModeFallback(states);
 	resetAnthropicAccountState(states);
 	resetOpenAIResponsesAccountScopedState(states);
+}
+
+/** Whether a retained provider session authoritatively owns the given model's context. */
+export function providerManagesServerContext(
+	states: ReadonlyMap<string, ProviderSessionState> | undefined,
+	model: ServerManagedContextQuery["model"] | undefined,
+	sessionId: string | undefined,
+): boolean {
+	if (!states?.size || !model || !sessionId) return false;
+	for (const [key, state] of states) {
+		if (!state.managesServerContext) continue;
+		try {
+			if (state.managesServerContext({ model, sessionId }) === true) return true;
+		} catch (error) {
+			logger.warn("Provider server-context probe failed", { key, error: String(error) });
+		}
+	}
+	return false;
 }

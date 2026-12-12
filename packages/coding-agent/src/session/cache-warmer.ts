@@ -376,6 +376,8 @@ export interface CacheBridgeCompactor {
 	strategy(): CacheWarmingStrategy;
 	/** Prompt size from which `model`'s waits may be bridged with compaction (see {@link resolveBridgeCompactionThreshold}). */
 	thresholdTokens(model: Model<Api>): number;
+	/** Current context occupancy for the bridge pressure threshold; defaults to `getPromptTokens()` when omitted. */
+	contextTokens?(): number;
 	/** Cost inputs for compacting a `promptTokens` prompt, or undefined when no bridge-capable method can run now. */
 	estimate(promptTokens: number): CacheBridgeEstimate | undefined;
 	/**
@@ -1121,7 +1123,8 @@ export class CacheWarmer {
 	#compactCost(run: ActiveRun, promptTokens: number): number | undefined {
 		const bridge = this.#deps.bridge;
 		if (!bridge || run.bridgeFailed || bridge.strategy() === "keepalive") return undefined;
-		if (promptTokens < bridge.thresholdTokens(run.model)) return undefined;
+		const pressureTokens = bridge.contextTokens?.() ?? promptTokens;
+		if (pressureTokens < bridge.thresholdTokens(run.model)) return undefined;
 		if (this.#compactDeadline(run) === undefined) return undefined;
 		const estimate = bridge.estimate(promptTokens);
 		if (!estimate) return undefined;
@@ -1169,7 +1172,8 @@ export class CacheWarmer {
 		const continuationProbability = run.phase === "idle" ? IDLE_CONTINUATION_PROBABILITY : 1;
 		const economicsAvailable = promptTokens > 0 && (cacheHitCost > 0 || cacheMissCost > 0);
 		const expectedSavings = continuationProbability * missCost - warmCost;
-		const compactCost = run.phase === "streaming" ? this.#compactCost(run, promptTokens) : undefined;
+		const compactCost =
+			run.phase === "streaming" && economicsAvailable ? this.#compactCost(run, promptTokens) : undefined;
 		const deadline = this.#compactDeadline(run);
 		const compactNow = compactCost !== undefined && deadline !== undefined && decisionAt <= deadline;
 		const decision: CacheWarmingDecision = {

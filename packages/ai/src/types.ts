@@ -464,10 +464,22 @@ export function coerceServiceTierByFamily(value: unknown): ServiceTierByFamily |
 	}
 }
 
+export interface ServerManagedContextQuery {
+	readonly model: Pick<Model, "api" | "provider" | "id">;
+	/** Active provider routing session ID. */
+	readonly sessionId: string;
+}
+
 export interface ProviderSessionState {
 	close(): void;
 	/** Release one routing session after its final request, preserving shared provider fallbacks. */
 	releaseSession?(sessionId: string): void;
+	/**
+	 * Synchronous, side-effect-free probe for ownership of the active transcript.
+	 * Return true only for a live or cleanly resumable conversation on this
+	 * model whose server usage is authoritative across remote compaction.
+	 */
+	managesServerContext?(query: ServerManagedContextQuery): boolean;
 }
 
 /**
@@ -1765,6 +1777,12 @@ export interface AssistantMessage {
 	 * no error kind): a bug, hook, or gate in the harness, not a failed request. The agent logs its stack.
 	 */
 	errorInternal?: boolean;
+	/**
+	 * True when the provider rejected the request because it requires a shorter
+	 * history, even if the request fits the local context window. Routes directly
+	 * to history compaction without retry, fallback-model switch, or context promotion.
+	 */
+	errorRequiresCompaction?: boolean;
 	/**
 	 * Stable identifiers for request features the provider silently dropped
 	 * during this turn (e.g. `"priority"`). Set when a server-side rejection

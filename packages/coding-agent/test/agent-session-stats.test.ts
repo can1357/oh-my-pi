@@ -5,6 +5,7 @@ import type { AssistantMessage, Message, Model, ToolResultMessage, Usage } from 
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { estimateToolSchemaTokens } from "@oh-my-pi/pi-coding-agent/session/context-usage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionStatsTracker } from "@oh-my-pi/pi-coding-agent/session/session-stats";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createTestSession, disposeTestSessions, harnessDir, onDispose, sonnet } from "./helpers/t-agent-session-7";
 
@@ -114,6 +115,74 @@ describe("AgentSession session stats", () => {
 		expect(session.getSessionStats().contextUsage).toEqual(directUsage);
 	});
 
+	it("does not deduct rewritten history from the provider's occupied context", () => {
+		const model = sonnet();
+		const message = reply("Answer", {
+			usage: usage(400_000, 0, { contextTokens: 55_000, contextTokensSource: "server" }),
+			contextSnapshot: { promptTokens: 55_000, nonMessageTokens: 10_000, historyRewriteTokensRemoved: 40_000 },
+		});
+		const sessionManager = seeded([message]);
+		const { session, agent, modelRegistry } = createTestSession({ model, sessionManager });
+		const tracker = new SessionStatsTracker({ session, agent, modelRegistry, sessionManager, model: () => model });
+		expect(tracker.getServerManagedOccupancy(model)?.tokens).toBe(55_000);
+
+		tracker.rebaseAfterCompaction();
+		expect(tracker.getServerManagedOccupancy(model)).toBeUndefined();
+	});
+
+	it("charges only post-anchor messages and pending input above a server report", () => {
+		const model = sonnet();
+		const anchor = reply("Answer", { usage: usage(0, 0, { contextTokens: 50_000 }) });
+		const tail: Message = { role: "user", content: "Remember the next task", timestamp: 2 };
+		const pending: Message = { role: "user", content: "Start it now", timestamp: 3 };
+		const sessionManager = seeded([anchor, tail]);
+		const { session, agent, modelRegistry } = createTestSession({ model, sessionManager });
+		const tracker = new SessionStatsTracker({ session, agent, modelRegistry, sessionManager, model: () => model });
+
+		expect(tracker.getServerManagedOccupancy(model, [pending])?.tokens).toBe(
+			50_000 + agent.tokenizer.countMessage(tail) + agent.tokenizer.countMessage(pending),
+		);
+	});
+
+	it.each(["estimate", "billing only", "foreign model", "compaction", "reset", "pending snapshot"] as const)(
+		"rejects %s as server occupancy rather than reusing older usage",
+		mode => {
+			const model = sonnet();
+			const anchor = reply("Earlier server response", {
+				usage: usage(50_000, 0, { contextTokens: 50_000 }),
+			});
+			const sessionManager = seeded(mode === "pending snapshot" ? [] : [anchor]);
+			switch (mode) {
+				case "estimate":
+					sessionManager.appendMessage(
+						reply("Estimated", {
+							timestamp: 2,
+							usage: usage(1_000, 0, { contextTokens: 1_000, contextTokensSource: "estimate" }),
+						}),
+					);
+					break;
+				case "billing only":
+					sessionManager.appendMessage(reply("Billed", { timestamp: 2, usage: usage(1_000) }));
+					break;
+				case "foreign model":
+					sessionManager.appendMessage({ ...anchor, model: "other-model", timestamp: 2 });
+					break;
+				case "compaction":
+					sessionManager.appendCompaction("Summary", undefined, sessionManager.getLeafId()!, 50_000);
+					break;
+				case "reset":
+					sessionManager.appendResetBoundary();
+					break;
+			}
+			const { session, agent, modelRegistry } = createTestSession({ model, sessionManager });
+			const tracker = new SessionStatsTracker({ session, agent, modelRegistry, sessionManager, model: () => model });
+			if (mode === "pending snapshot") {
+				tracker.setPendingSnapshot({ promptTokens: 10_000, nonMessageTokens: 0, cutoffCount: 0 });
+			}
+			expect(tracker.getServerManagedOccupancy(model)).toBeUndefined();
+		},
+	);
+
 	it("treats legacy assistant messages without usage as zero-cost history", async () => {
 		// Written before assistant messages carried usage (or provider/model).
 		const legacy = { role: "assistant", content: [], timestamp: 2 } as unknown as AssistantMessage;
@@ -124,6 +193,8 @@ describe("AgentSession session stats", () => {
 		expect(stats.assistantMessages).toBe(1);
 		expect(stats.tokens).toEqual({ input: 0, output: 0, reasoning: 0, cacheRead: 0, cacheWrite: 0, total: 0 });
 		expect(stats.cost).toBe(0);
+		expect(session.lastPromptTokens()).toBe(0);
+		expect(session.bridgeContextTokens()).toBe(0);
 
 		// Lifecycle events still flow over the usage-less history.
 		const lifecycleEvents: string[] = [];

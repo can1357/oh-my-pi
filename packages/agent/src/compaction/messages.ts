@@ -328,6 +328,13 @@ export function defaultConvertToLlm(messages: AgentMessage[]): Message[] {
  */
 export function getMessageFromEntry(entry: SessionEntry): AgentMessage | undefined {
 	if (entry.type === "message") {
+		if (
+			entry.message.role === "assistant" &&
+			entry.message.stopReason === "error" &&
+			entry.message.errorRequiresCompaction === true
+		) {
+			return undefined;
+		}
 		return entry.message;
 	}
 	if (entry.type === "custom_message" && !entry.excludeFromContext) {

@@ -387,6 +387,21 @@ describe("streamSimple resolver auth retry", () => {
 		},
 	);
 
+	it("does not rotate credentials on errorRequiresCompaction even when the text parses as HTTP 403", async () => {
+		const body = "Rebuild failed: 403 steps are required";
+		const attempts = provider(() => ({
+			...errorMessage(body),
+			errorRequiresCompaction: true,
+		}));
+		const { result, eventTypes, contexts } = await run(resolver("credential-A", "credential-B"));
+		expect(contexts).toHaveLength(1);
+		expect(keysOf(attempts)).toEqual(["credential-A"]);
+		expect(eventTypes).toEqual(["start", "error"]);
+		expect(result?.stopReason).toBe("error");
+		expect(result?.errorRequiresCompaction).toBe(true);
+		expect(result?.errorMessage).toBe(body);
+	});
+
 	it("surfaces the original error when the resolver declines every retry", async () => {
 		const original = usageLimitError();
 		const attempts = provider(() => original);

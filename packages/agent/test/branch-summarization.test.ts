@@ -88,6 +88,35 @@ describe("branch summarization", () => {
 		expect(prompts[0]).not.toContain("NO_MATCH_SENTINEL_4076");
 	});
 
+	test("excludes display-only errorRequiresCompaction diagnostics while keeping ordinary branch dialogue", async () => {
+		const diagnosticText = "PROVIDER_REBUILD_DIAGNOSTIC_ONLY_DO_NOT_SUMMARIZE";
+		const ordinaryErrorText = "ORDINARY_ERROR_TEXT_KEPT_IN_BRANCH_SUMMARY";
+		const compactionRejection: AssistantMessage = {
+			...createAssistantMessage([{ type: "text", text: diagnosticText }], "error"),
+			errorMessage: "Rebuilding this conversation would require 503 hidden seed steps.",
+			errorRequiresCompaction: true,
+		};
+		const ordinaryError: AssistantMessage = {
+			...createAssistantMessage([{ type: "text", text: ordinaryErrorText }], "error"),
+			errorMessage: "Upstream stream interrupted after partial reply.",
+		};
+		const entries = chain(
+			user("Check the branch decision."),
+			createAssistantMessage([{ type: "text", text: "BRANCH_DECISION_KEEP_ME" }]),
+			compactionRejection,
+			ordinaryError,
+		);
+		const { prompts, completeImpl } = recordingSummarizer();
+
+		await summarize(entries, { completeImpl });
+
+		expect(prompts).toHaveLength(1);
+		expect(prompts[0]).toContain("Check the branch decision.");
+		expect(prompts[0]).toContain("BRANCH_DECISION_KEEP_ME");
+		expect(prompts[0]).toContain(ordinaryErrorText);
+		expect(prompts[0]).not.toContain(diagnosticText);
+	});
+
 	test("a Claude summarizer reads a compaction summary without its archived reasoning", async () => {
 		const summary = [
 			"- `¶user:`, `¶think:`, `¶ai:`, `¶call:`: user, assistant reasoning, assistant reply, tool call.",
