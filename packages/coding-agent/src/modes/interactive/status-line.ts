@@ -1034,8 +1034,12 @@ export class SessionStatusLine implements StatusLineModel {
 		// At the deadline the next refresh may run; a late answer still applies unless a newer one did.
 		// A fetch for a superseded key frees the slot but leaves the new key's TTL unstarted, and re-reads
 		// usage for the new key: the switch's own read found this fetch in flight. A turn that ended during
-		// the fetch re-reads too.
+		// the fetch re-reads too. Release runs once per fetch: after the deadline the slot may already belong
+		// to the next fetch, which the aborted fetch's `finally` must not free.
+		let released = false;
 		const release = (): void => {
+			if (released) return;
+			released = true;
 			if (this.#usageSequence !== sequence || !this.#usageInFlight) return;
 			this.#usageInFlight = false;
 			const current = this.#usageKey === key;
