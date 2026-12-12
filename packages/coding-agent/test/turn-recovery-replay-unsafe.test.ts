@@ -853,6 +853,7 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			expect(messages).toHaveLength(1);
 			expect(continues).toEqual([]);
 		}
+
 		const message = stalledTextTurn();
 		const { recovery, continues } = continuationHost(message);
 		recovery.setAutoRetryEnabled(false);
@@ -874,5 +875,56 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		expect(rec().isRetryableReasonlessAbort(aborted([boundary, { type: "text", text: "Partial answer" }]))).toBe(
 			false,
 		);
+	});
+
+	it("retries only plain cancellations without a terminal provider status or structured non-abort flags", () => {
+		const plain = msg([], { stopReason: "aborted", errorMessage: "Request was aborted" });
+		plain.errorId = AIError.create(AIError.Flag.Abort);
+		expect(rec().isRetryableReasonlessAbort(plain)).toBe(true);
+
+		const labelled = msg([], { stopReason: "aborted", errorMessage: "Streaming edit preview failed" });
+		expect(rec().isRetryableReasonlessAbort(labelled)).toBe(false);
+
+		const terminal = msg([], { stopReason: "aborted", errorMessage: "Request was aborted" });
+		terminal.errorId = AIError.create(AIError.Flag.Abort);
+		terminal.errorStatus = 404;
+		expect(rec().isRetryableReasonlessAbort(terminal)).toBe(false);
+
+		// A caller abort with an empty-message StreamTimeoutError keeps Timeout|Transient and
+		// falls back to generic display text; TurnRecovery must not rewrite it as reasonless.
+		const emptyTimeout = msg([], { stopReason: "aborted", errorMessage: "Request was aborted" });
+		emptyTimeout.errorId = AIError.create(AIError.Flag.Timeout, AIError.Flag.Transient);
+		expect(rec().isRetryableReasonlessAbort(emptyTimeout)).toBe(false);
+		expect(AIError.is(emptyTimeout.errorId, AIError.Flag.Timeout)).toBe(true);
+		expect(AIError.is(emptyTimeout.errorId, AIError.Flag.Abort)).toBe(false);
+	});
+
+	it("does not retry a raw 401 status id cancellation when tool-turn classification runs first", () => {
+		// Mirror agent-session.ts call order: classifyResolvedInterruptedToolTurn before isRetryableReasonlessAbort.
+		const emptyRawAuth = msg([], { stopReason: "aborted", errorMessage: "Request was aborted" });
+		emptyRawAuth.errorId = 401;
+		const emptyRecovery = new TurnRecovery(createHost(model, { messages: [emptyRawAuth] }));
+		expect(emptyRecovery.classifyResolvedInterruptedToolTurn(emptyRawAuth)).toBeUndefined();
+		expect(emptyRecovery.isRetryableReasonlessAbort(emptyRawAuth)).toBe(false);
+
+		const toolCall: AssistantMessage["content"][number] = {
+			type: "toolCall",
+			id: "call-401",
+			name: "bash",
+			arguments: { command: "pwd" },
+		};
+		const toolRawAuth = msg([toolCall], { stopReason: "aborted", errorMessage: "Request was aborted" });
+		toolRawAuth.errorId = 401;
+		const toolResult: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "call-401",
+			toolName: "bash",
+			content: [{ type: "text", text: "/workspace" }],
+			isError: false,
+			timestamp: Date.now(),
+		};
+		const toolRecovery = new TurnRecovery(createHost(model, { messages: [toolRawAuth, toolResult] }));
+		expect(toolRecovery.classifyResolvedInterruptedToolTurn(toolRawAuth)).toBeUndefined();
+		expect(toolRecovery.isRetryableReasonlessAbort(toolRawAuth)).toBe(false);
 	});
 });
