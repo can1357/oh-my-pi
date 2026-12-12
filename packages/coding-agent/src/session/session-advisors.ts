@@ -1641,9 +1641,7 @@ export class SessionAdvisors {
 			// Where the running review's messages begin; mid-review compaction moves it.
 			let advisorReviewStart = 0;
 			let advisorReviewCompacted = false;
-			// The advisor's own loop needs the same repeated-tool-call bound the
-			// primary gets from `LoopGuards`; nothing else stops it reissuing one
-			// failing call until the update is abandoned.
+			// Apply the advisor's tool-loop bounds before making another model request.
 			const advisorLoopGuard = new AdvisorLoopGuard({
 				settings: this.#host.settings,
 				name: advisorName,
