@@ -34,3 +34,20 @@ export function resolveCatalogPolicy(
 	catalogPolicyCache.set(key, policy);
 	return policy;
 }
+
+/** Credential forwarding rules belong to the credential provider, not an overridable endpoint type. */
+export function resolveCredentialProviderPolicy(model: CatalogPolicyInputs): Readonly<Record<string, unknown>> {
+	return resolveCatalogPolicy(
+		model.providerType && model.providerType !== model.provider ? { ...model, providerType: undefined } : model,
+	);
+}
+
+/** Canonical Responses base URL for a bearer restricted to a single deployment. */
+export function resolveResponsesBearerBaseUrl(target: CatalogPolicyInputs | string): string | undefined {
+	const model =
+		typeof target === "string"
+			? ({ provider: target, id: target, api: "openai-responses", reasoning: false } as const)
+			: target;
+	const baseUrl = resolveCredentialProviderPolicy(model).responsesBearerBaseUrl;
+	return typeof baseUrl === "string" ? baseUrl : undefined;
+}

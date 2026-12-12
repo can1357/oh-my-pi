@@ -107,11 +107,10 @@ export function resolvedApiKeyBearer(resolved: ApiKeyResolution): string | undef
 
 /**
  * Step (c) after {@link LimitsApi.rotate}: re-resolve the session credential,
- * or return `undefined` when quota exhaustion found no sibling, so the outer
- * retry layer honours the recorded backoff instead of resending a blocked
- * fallback. Other declines re-resolve: a peer may have refreshed the failed
- * bearer. A resolution after a sibling-unblock wait is marked so the retry
- * driver may resend a bearer it already tried. Shared by every rotating
+ * or return `undefined` when rotation explicitly declines retry or quota
+ * exhaustion found no sibling. Other declines re-resolve: a peer may have
+ * refreshed the failed bearer. A resolution after a sibling-unblock wait is
+ * marked so the retry driver may resend a bearer it already tried. Shared by every rotating
  * resolver (`KeyCascade.resolver`, the auth gateway, coding-agent
  * `createApiKeyResolver`).
  */
@@ -130,6 +129,7 @@ export async function resolveAfterRotation(
 	error: unknown,
 	resolve: () => Promise<ApiKeyResolution>,
 ): Promise<ApiKeyResolution> {
+	if (rotation.declineRetry) return undefined;
 	if (!rotation.switched) {
 		const message = error instanceof Error ? error.message : typeof error === "string" ? error : undefined;
 		if (isUsageLimit(error) || isUsageLimitOutcome(AIError.status(error), message)) return undefined;

@@ -1,3 +1,4 @@
+import { resolveCredentialProviderPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { type Api, IMAGE_GENERATION_APIS, type ImageGenerationApi, type Model } from "@oh-my-pi/pi-catalog/types";
 import * as AIError from "../error";
 import { getProviderHooks } from "../provider-hooks";
@@ -34,6 +35,9 @@ export async function generateImage(
 ): Promise<ImageGenerationResult> {
 	// A provider turned off in its auth rules is never called, even with a key passed in directly.
 	assertProviderEnabled(model.provider);
+	if (resolveCredentialProviderPolicy(model).responsesBearerBaseUrl !== undefined) {
+		throw new AIError.ValidationError(`Image generation cannot use ${model.provider} credentials`);
+	}
 	const hooks = getProviderHooks(model.provider);
 	if (hooks?.generateImage) return hooks.generateImage(model, request, options);
 	if (isFactoryDroidModel(model)) return generateFactoryDroidImage(model, request, options);

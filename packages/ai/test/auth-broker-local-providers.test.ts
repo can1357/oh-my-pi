@@ -10,8 +10,9 @@ import {
 	startAuthBroker,
 } from "@oh-my-pi/pi-ai/auth-broker";
 import { registerOAuthProvider, unregisterOAuthProviders } from "@oh-my-pi/pi-ai/registry/oauth";
+import { saveChatGPTRegistration, selectChatGPTRegistration } from "@oh-my-pi/pi-ai/oauth/openai-chatgpt-state";
 import type { OAuthCredentials } from "@oh-my-pi/pi-ai/registry/oauth/types";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { getAgentDir, setAgentDir, TempDir } from "@oh-my-pi/pi-utils";
 
 const TOKEN = "test-bearer";
 const UNSERVED = "test-unserved-oauth";
@@ -22,6 +23,8 @@ const loginCallbacks = { onAuth: () => {}, onPrompt: async () => "", onProgress:
 
 describe("logins an auth broker stores but does not serve", () => {
 	let temp: TempDir;
+	let brokerDb: Database;
+	let brokerStore: SqliteAuthCredentialStore;
 	let brokerStorage: AuthStorage;
 	let handle: AuthBrokerServerHandle;
 
@@ -76,7 +79,9 @@ describe("logins an auth broker stores but does not serve", () => {
 
 	beforeEach(async () => {
 		temp = await TempDir.create("auth-broker-local-providers-");
-		brokerStorage = new AuthStorage(new SqliteAuthCredentialStore(new Database(":memory:")));
+		brokerDb = new Database(":memory:");
+		brokerStore = new SqliteAuthCredentialStore(brokerDb);
+		brokerStorage = new AuthStorage(brokerStore);
 		handle = startAuthBroker({ storage: brokerStorage, ...BROKER_OPTIONS });
 	});
 
@@ -114,6 +119,137 @@ describe("logins an auth broker stores but does not serve", () => {
 		} finally {
 			storage.close();
 		}
+	});
+
+	test("rejects every ChatGPT credential-id route without touching local tokens or blocks", async () => {
+		const provider = "openai-chatgpt";
+		const credential = {
+			type: "oauth" as const,
+			access: "local-access",
+			refresh: "local-renewal",
+			expires: Date.now() + 3_600_000,
+			clientId: "issued-client",
+			issuer: "https://auth.openai.com",
+			subject: "person",
+			idToken: "local-identity",
+		};
+		const [row] = await brokerStorage.credentials.upsert(provider, credential);
+		const [legacyDisabled] = await brokerStorage.credentials.upsert(provider, {
+			...credential,
+			clientId: "legacy-disabled-client",
+		});
+		if (!row || !legacyDisabled) throw new Error("expected ChatGPT credentials");
+		// Old broker databases may retain a disabled ChatGPT row from before the hard-delete policy.
+		brokerDb
+			.query("UPDATE auth_credentials SET disabled_cause = ? WHERE id = ?")
+			.run("legacy disabled", legacyDisabled.id);
+		await brokerStorage.credentials.reload();
+		const blockedUntilMs = Date.now() + 60_000;
+		brokerStorage.blocks.upsert({
+			credentialId: row.id,
+			providerKey: "openai-chatgpt:oauth",
+			blockScope: "",
+			blockedUntilMs,
+		});
+		brokerStorage.blocks.upsert({
+			credentialId: row.id,
+			providerKey: "openai-chatgpt:oauth",
+			blockScope: "secondary",
+			blockedUntilMs,
+		});
+		const tokensBefore = brokerStore.listAllAuthCredentials(provider);
+		const blocksBefore = brokerStorage.blocks.list([row.id]);
+		const [unlisted] = await brokerStorage.credentials.upsert(UNSERVED, credential);
+		if (!unlisted) throw new Error("expected unlisted credential");
+		const client = new AuthBrokerClient({ url: handle.url, token: TOKEN });
+		const visibleSnapshot = await client.fetchSnapshot();
+		if (visibleSnapshot.status !== 200) throw new Error("broker returned no snapshot");
+		expect(visibleSnapshot.snapshot.credentials.some(entry => entry.id === unlisted.id)).toBe(true);
+		stopServing();
+		await brokerStorage.credentials.upsert("test-generation-bump", { type: "api_key", key: "test-key" });
+		const refresh = vi.spyOn(brokerStorage.oauth, "refresh");
+		const disable = vi.spyOn(brokerStorage.credentials, "disable");
+		const disableIfMatches = vi.spyOn(brokerStorage.credentials, "disableIfWireMatches");
+		const upsertBlock = vi.spyOn(brokerStorage.blocks, "upsert");
+		const deleteBlock = vi.spyOn(brokerStorage.blocks, "delete");
+		const deleteBlocks = vi.spyOn(brokerStorage.blocks, "deleteAll");
+		const snapshot = await client.fetchSnapshot();
+		if (snapshot.status !== 200) throw new Error("broker returned no snapshot");
+		expect(snapshot.snapshot.credentials.some(entry => entry.provider === provider)).toBe(false);
+		expect(snapshot.snapshot.credentials.some(entry => entry.id === unlisted.id)).toBe(false);
+		const request = (path: string, method: "POST" | "DELETE", body?: object) =>
+			fetch(new URL(path, handle.url), {
+				method,
+				headers: {
+					Authorization: `Bearer ${TOKEN}`,
+					...(body ? { "Content-Type": "application/json" } : {}),
+				},
+				...(body ? { body: JSON.stringify(body) } : {}),
+			});
+
+		await expect(client.uploadCredential(provider, credential)).rejects.toThrow("must stay on this device");
+		expect((await request("/v1/credential", "POST", { provider, credential })).status).toBe(400);
+		expect((await request(`/v1/credential/${row.id}/refresh`, "POST")).status).toBe(404);
+		expect((await request(`/v1/credential/${row.id}/disable`, "POST", { cause: "must not disable" })).status).toBe(
+			404,
+		);
+		expect(
+			(
+				await request(`/v1/credential/${row.id}/disable-if-matches`, "POST", {
+					cause: "must not disable",
+					expectedData: "not evaluated",
+				})
+			).status,
+		).toBe(404);
+		expect(
+			(
+				await request(`/v1/credential/${row.id}/block`, "POST", {
+					providerKey: "openai-chatgpt:oauth",
+					blockScope: "replacement",
+					blockedUntilMs: Date.now() + 120_000,
+				})
+			).status,
+		).toBe(404);
+		expect(
+			(
+				await request(`/v1/credential/${row.id}/block`, "DELETE", {
+					providerKey: "openai-chatgpt:oauth",
+					blockScope: "",
+				})
+			).status,
+		).toBe(404);
+		expect((await request(`/v1/credential/${row.id}/blocks`, "DELETE")).status).toBe(404);
+		expect((await request(`/v1/credential/${legacyDisabled.id}/refresh`, "POST")).status).toBe(404);
+		for (const id of [unlisted.id, 999999999]) {
+			expect((await request(`/v1/credential/${id}/refresh`, "POST")).status).toBe(404);
+			expect((await request(`/v1/credential/${id}/disable`, "POST", { cause: "not served" })).status).toBe(404);
+			expect(
+				(await request(`/v1/credential/${id}/disable-if-matches`, "POST", { expectedData: "not served" })).status,
+			).toBe(404);
+			expect(
+				(
+					await request(`/v1/credential/${id}/block`, "POST", {
+						providerKey: "test:oauth",
+						blockScope: "",
+						blockedUntilMs,
+					})
+				).status,
+			).toBe(404);
+			expect(
+				(await request(`/v1/credential/${id}/block`, "DELETE", { providerKey: "test:oauth", blockScope: "" }))
+					.status,
+			).toBe(404);
+			expect((await request(`/v1/credential/${id}/blocks`, "DELETE")).status).toBe(404);
+		}
+		expect(refresh).not.toHaveBeenCalled();
+		expect(disable).not.toHaveBeenCalled();
+		expect(disableIfMatches).not.toHaveBeenCalled();
+		expect(upsertBlock).not.toHaveBeenCalled();
+		expect(deleteBlock).not.toHaveBeenCalled();
+		expect(deleteBlocks).not.toHaveBeenCalled();
+		expect(await client.listDisabledCredentials()).toEqual([]);
+		expect(brokerStore.listAllAuthCredentials(provider)).toEqual(tokensBefore);
+		expect(brokerStorage.blocks.list([row.id])).toEqual(blocksBefore);
 	});
 
 	test("a broker-only client fails the upload instead of reporting a login that vanishes", async () => {
@@ -198,6 +334,75 @@ describe("logins an auth broker stores but does not serve", () => {
 				expect.objectContaining({ access: "access-2", refresh: "refresh-2" }),
 			]);
 		} finally {
+			leader.close();
+			peer.close();
+		}
+	});
+
+	test("two SQLite-backed hybrid stores share a ChatGPT refresh lease without uploading its rotated token", async () => {
+		const provider = "openai-chatgpt";
+		const exchangeStarted = Promise.withResolvers<void>();
+		const finishExchange = Promise.withResolvers<void>();
+		const refreshToken = vi.fn(async (current: OAuthCredentials) => {
+			exchangeStarted.resolve();
+			await finishExchange.promise;
+			return {
+				...current,
+				access: "chatgpt-access-2",
+				refresh: "chatgpt-refresh-2",
+				expires: Date.now() + 3_600_000,
+			};
+		});
+		const credential = {
+			type: "oauth" as const,
+			access: "chatgpt-access-1",
+			refresh: "chatgpt-refresh-1",
+			expires: Date.now() - 60_000,
+			clientId: "lease-client",
+			issuer: "https://auth.openai.com",
+			subject: "person",
+		};
+		registerOAuthProvider({
+			id: provider,
+			name: "ChatGPT lease test",
+			sourceId: SOURCE,
+			login: async () => credential,
+			refreshToken,
+		});
+		const leaderDb = await openAgentDb();
+		const leader = await openClient(leaderDb);
+		await leader.credentials.set(provider, [credential]);
+		const peerDb = await openAgentDb();
+		const peer = await openClient(peerDb);
+		const contended = Promise.withResolvers<void>();
+		const acquire = peerDb.tryAcquireCredentialRefreshLease.bind(peerDb);
+		vi.spyOn(peerDb, "tryAcquireCredentialRefreshLease").mockImplementation((id, owner, expiresAtMs) => {
+			const acquired = acquire(id, owner, expiresAtMs);
+			if (!acquired) contended.resolve();
+			return acquired;
+		});
+		const originalAgentDir = getAgentDir();
+		setAgentDir(temp.path());
+		try {
+			await saveChatGPTRegistration(credential);
+			await selectChatGPTRegistration(credential);
+			const first = leader.keys.get(provider);
+			await Promise.race([exchangeStarted.promise, first]);
+			const second = peer.keys.get(provider);
+			try {
+				await Promise.race([contended.promise, second]);
+			} finally {
+				finishExchange.resolve();
+			}
+			expect(await Promise.all([first, second])).toEqual(["chatgpt-access-2", "chatgpt-access-2"]);
+			expect(refreshToken).toHaveBeenCalledTimes(1);
+			expect(await readAgentDb(provider)).toEqual([
+				expect.objectContaining({ access: "chatgpt-access-2", refresh: "chatgpt-refresh-2" }),
+			]);
+			expect(brokerStorage.credentials.list(provider)).toEqual([]);
+		} finally {
+			finishExchange.resolve();
+			setAgentDir(originalAgentDir);
 			leader.close();
 			peer.close();
 		}

@@ -1,6 +1,7 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { getEnvApiKey } from "../env-api-key";
+import { activeChatGPTRegistration, CHATGPT_PROVIDER_ID } from "../registry/oauth/openai-chatgpt-state";
 import type { AuthCredential, OAuthCredential, SessionRestrictionLease, SessionsApi } from "./types";
 import type { AuthCredentialStore } from "./store";
 import type { CredentialPool } from "./pool";
@@ -94,7 +95,10 @@ export class SessionAffinity implements SessionsApi {
 
 	/** True when {@link restrict} limits `sessionId` for `provider`. */
 	isRestricted(provider: string, sessionId: string | undefined): boolean {
-		return sessionId !== undefined && this.#restrictions.get(provider)?.has(sessionId) === true;
+		return (
+			provider === CHATGPT_PROVIDER_ID ||
+			(sessionId !== undefined && this.#restrictions.get(provider)?.has(sessionId) === true)
+		);
 	}
 
 	/**
@@ -102,6 +106,18 @@ export class SessionAffinity implements SessionsApi {
 	 * session, otherwise only an OAuth credential whose identity key is allowed.
 	 */
 	allows(provider: string, sessionId: string | undefined, credential: AuthCredential): boolean {
+		if (provider === CHATGPT_PROVIDER_ID) {
+			const selected = activeChatGPTRegistration();
+			if (
+				!selected ||
+				credential.type !== "oauth" ||
+				credential.clientId !== selected.clientId ||
+				credential.issuer !== selected.issuer ||
+				credential.subject !== selected.subject
+			) {
+				return false;
+			}
+		}
 		const allowed = sessionId === undefined ? undefined : this.#restrictions.get(provider)?.get(sessionId)?.allowed;
 		if (allowed === undefined) return true;
 		if (credential.type !== "oauth") return false;

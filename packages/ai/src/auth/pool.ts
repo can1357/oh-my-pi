@@ -38,7 +38,12 @@ function fingerprintOAuthBearer(bearer: string): string {
  */
 export function redactCredentialForWire(credential: AuthCredential): SnapshotCredential {
 	if (credential.type === "api_key") return credential;
-	const { kiroClientSecret: _kiroClientSecret, dpopKey: _dpopKey, ...withoutSecrets } = credential;
+	const {
+		kiroClientSecret: _kiroClientSecret,
+		dpopKey: _dpopKey,
+		pendingChatGPTVerification: _pendingChatGPTVerification,
+		...withoutSecrets
+	} = credential;
 	return { ...withoutSecrets, refresh: REMOTE_REFRESH_SENTINEL };
 }
 

@@ -11,6 +11,7 @@ import { getEnvApiKey, getEnvApiKeyName } from "../env-api-key";
 import * as AIError from "../error";
 import { getProviderDefinition } from "../registry";
 import { assertProviderEnabled, providerPauseReason } from "../registry/oauth";
+import { CHATGPT_PROVIDER_ID } from "../registry/oauth/openai-chatgpt-state";
 import { AUTHENTICATED_SENTINEL, type ProviderDefinition } from "../registry/types";
 import type { SessionAffinity, SessionCredential } from "./affinity";
 import { type CredentialBlocks, providerTypeKey, serviceTierBlockScope } from "./blocks";
@@ -248,6 +249,13 @@ export class KeyCascade implements KeysApi {
 	 */
 	source(provider: string, { env = "dedicated" }: AuthSourceOptions = {}): AuthSource | undefined {
 		if (providerPauseReason(provider) !== undefined) return undefined;
+		if (provider === CHATGPT_PROVIDER_ID) {
+			return this.#deps.pool
+				.credentials(provider)
+				.some(credential => this.#deps.affinity.allows(provider, undefined, credential))
+				? { kind: "oauth", concrete: true }
+				: undefined;
+		}
 		if (this.#deps.overrides.runtimeKey(provider) !== undefined) return { kind: "runtime", concrete: true };
 		if (this.#deps.overrides.configKey(provider) !== undefined) return { kind: "config", concrete: true };
 		const bearing = this.#getAuthBearingCredentials(provider);
@@ -290,12 +298,13 @@ export class KeyCascade implements KeysApi {
 	 */
 	async peek(provider: string, options?: AuthPeekOptions): Promise<string | undefined> {
 		if (providerPauseReason(provider) !== undefined) return undefined;
-		const runtimeKey = this.#deps.overrides.runtimeKey(provider);
+		const subscription = provider === CHATGPT_PROVIDER_ID;
+		const runtimeKey = subscription ? undefined : this.#deps.overrides.runtimeKey(provider);
 		if (runtimeKey) {
 			return runtimeKey;
 		}
 
-		const configKey = this.#deps.overrides.configKey(provider);
+		const configKey = subscription ? undefined : this.#deps.overrides.configKey(provider);
 		if (configKey !== undefined) {
 			return await this.#deps.overrides.resolve(configKey);
 		}
@@ -311,7 +320,9 @@ export class KeyCascade implements KeysApi {
 		// and a refresh of one row resolve the same key; a row it rejects is skipped, as `get()` does.
 		const getApiKey = getProviderDefinition(provider)?.getApiKey;
 		const servable = (credential: AuthCredential): credential is OAuthCredential =>
-			credential.type === "oauth" && (!getApiKey || this.#encodeOAuthKey(getApiKey, credential) !== undefined);
+			credential.type === "oauth" &&
+			(!subscription || this.#deps.affinity.allows(provider, undefined, credential)) &&
+			(!getApiKey || this.#encodeOAuthKey(getApiKey, credential) !== undefined);
 		const oauthSelection =
 			this.#deps.selector.selectByType(
 				provider,
@@ -333,6 +344,7 @@ export class KeyCascade implements KeysApi {
 			if (getApiKey) return this.#encodeOAuthKey(getApiKey, oauthSelection.credential);
 			return oauthSelection.credential.access;
 		}
+		if (subscription) return undefined;
 
 		const loginApiKeySelection = this.#deps.selector.selectByType(
 			provider,
@@ -573,6 +585,19 @@ export class KeyCascade implements KeysApi {
 		const tierPreferring = options?.serviceTier !== undefined;
 		// What selection starts from; a pin installed while it runs outranks its choice.
 		const sessionBasis = this.#deps.affinity.get(provider, sessionId);
+		const rejectedId =
+			provider === CHATGPT_PROVIDER_ID && options?.rejectedAccessToken
+				? this.#deps.pool.idForBearer(provider, options.rejectedAccessToken)
+				: undefined;
+		if (provider === CHATGPT_PROVIDER_ID && options?.rejectedAccessToken) {
+			const failed = this.#deps.pool.entries(provider).find(entry => entry.id === rejectedId);
+			if (!failed || !this.#deps.affinity.allows(provider, sessionId, failed.credential)) {
+				throw new AIError.MissingApiKeyError(
+					provider,
+					"The ChatGPT account used for this request is no longer selected.",
+				);
+			}
+		}
 		try {
 			oauthResolved = await this.#deps.selector.resolveOAuth(
 				provider,
@@ -583,7 +608,12 @@ export class KeyCascade implements KeysApi {
 			if (!(error instanceof AIError.OAuthRefreshUnavailableError)) throw error;
 			oauthRefreshFailure = error;
 		}
-		if (oauthResolved) {
+		if (
+			oauthResolved &&
+			(provider !== CHATGPT_PROVIDER_ID ||
+				((rejectedId === undefined || oauthResolved.credentialId === rejectedId) &&
+					this.#deps.affinity.allows(provider, sessionId, oauthResolved.credential)))
+		) {
 			const serviceTierUnavailable = oauthResolved.serviceTierOffered === false;
 			if (serviceTierUnavailable && !restricted) {
 				const tierApiKey = await this.#resolveServiceTierApiKey(provider, sessionId, options, sessionBasis);
@@ -610,6 +640,12 @@ export class KeyCascade implements KeysApi {
 		}
 		if (restricted) {
 			if (oauthRefreshFailure) throw oauthRefreshFailure;
+			if (provider === CHATGPT_PROVIDER_ID) {
+				throw new AIError.MissingApiKeyError(
+					provider,
+					"No usable ChatGPT subscription session. Run /login openai-chatgpt to select or reconnect an account.",
+				);
+			}
 			throw new AIError.MissingApiKeyError(
 				provider,
 				`No API key for provider: ${provider} (session ${sessionId} is restricted to its OAuth account pool and none of those accounts is available)`,

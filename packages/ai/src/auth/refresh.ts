@@ -3,6 +3,7 @@ import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { isSqliteBusyError, logger, postmortem } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { normalizeOAuthCredentialExpiry, refreshProviderOAuthToken } from "../registry/oauth";
+import { ChatGPTPendingVerificationError } from "../registry/oauth/openai-chatgpt-tokens";
 import type { OAuthCredentials } from "../registry/oauth/types";
 import type { Provider } from "../types";
 import { raceSignal } from "./abort";
@@ -142,6 +143,13 @@ export function mergeRefreshedCredential<T extends OAuthCredential>(current: T, 
 		access: refreshed.access,
 		refresh: refreshed.refresh,
 		expires: refreshed.expires,
+		...(refreshed.idToken !== undefined || refreshed.pendingChatGPTVerification !== undefined
+			? {
+					idToken: refreshed.idToken,
+					scope: refreshed.scope ?? current.scope,
+					pendingChatGPTVerification: refreshed.pendingChatGPTVerification,
+				}
+			: {}),
 		accountId: refreshed.accountId ?? current.accountId,
 		email: refreshed.email ?? current.email,
 		projectId: refreshed.projectId ?? current.projectId,
@@ -407,6 +415,61 @@ export class OAuthRefresher {
 	): Promise<StoredOAuthRefreshResult<T>> {
 		if (this.#shuttingDown) return Promise.reject(new AIError.AbortError("OAuth refresh stopped during shutdown"));
 		return this.#track(this.#refreshStored(provider, options));
+	}
+
+	/** Remove the current local grant between exchanges, returning the exact grant to revoke. */
+	async removeLocalGrant(
+		provider: string,
+		id: number,
+		signal?: AbortSignal,
+	): Promise<StoredAuthCredential["credential"] | undefined> {
+		const { store, pool } = this.#deps;
+		const owner = crypto.randomUUID();
+		const deadline = Date.now() + OAUTH_REFRESH_OPERATION_TIMEOUT_MS;
+		for (;;) {
+			if (signal?.aborted) throw new AIError.AbortError("OAuth logout aborted");
+			if (!store.listAuthCredentials(provider).some(row => row.id === id)) return undefined;
+			if (!hasRefreshLeases(store, id)) {
+				throw new AIError.ConfigurationError(
+					"Cannot safely revoke this local OAuth credential without a refresh lease.",
+				);
+			}
+			const now = Date.now();
+			if (now >= deadline) {
+				throw new AIError.ConfigurationError("OAuth refresh is still active. Retry logout when it finishes.");
+			}
+			const holder = store.getCredentialRefreshLeaseHolder?.(id);
+			// A stalled owner may still be saving the replacement. Never take its lease
+			// just to delete the only local copy before that write can land.
+			const stalled =
+				holder && holder.expiresAtMs <= now && now - holder.expiresAtMs < OAUTH_REFRESH_STALLED_OWNER_MS;
+			if (!stalled && store.tryAcquireCredentialRefreshLease(id, owner, now + OAUTH_REFRESH_LEASE_TTL_MS)) {
+				try {
+					const rows = store.listAuthCredentials(provider);
+					const row = rows.find(entry => entry.id === id);
+					if (!row) return undefined;
+					const expected = serializeCredential(provider, row.credential);
+					if (
+						!expected ||
+						!store.tryDisableAuthCredentialIfMatches(id, expected.data, "deleted by user", {
+							owner,
+							nowMs: Date.now(),
+						})
+					) {
+						throw new AIError.ConfigurationError("OAuth credential changed before logout. Retry logout.");
+					}
+					pool.replace(
+						provider,
+						store.listAuthCredentials(provider).map(({ id, credential }) => ({ id, credential })),
+					);
+					pool.reset(provider);
+					return row.credential;
+				} finally {
+					store.releaseCredentialRefreshLease(id, owner);
+				}
+			}
+			await raceSignal(Bun.sleep(OAUTH_REFRESH_LEASE_POLL_MS), signal, "OAuth logout ownership wait aborted");
+		}
 	}
 
 	/** Keeps shutdown waiting until `pending` settles, so rotated tokens are persisted before exit. */
@@ -772,69 +835,78 @@ export class OAuthRefresher {
 			);
 
 			let refreshed: OAuthCredentials;
+			let pendingFailure: ChatGPTPendingVerificationError | undefined;
 			try {
 				refreshed = await Promise.race([options.refresh(current, refreshAbort.signal), backstopReached.promise]);
 			} catch (error) {
-				if (!options.isDefinitiveFailure?.(error)) return { failure: error };
-				if (takenOverFrom && leaseStore && leasedCredentialId !== undefined) {
-					// The owner whose lease lapsed may have spent this token and still be
-					// saving its successor. Give the lease back so it can, and fail this
-					// refresh as transient instead of disabling a login that may live.
-					this.#stalledRefreshes.set(row.id, {
-						refresh: current.refresh,
-						until: takenOverFrom.expiresAtMs + OAUTH_REFRESH_STALLED_OWNER_MS,
-					});
-					// Stop renewing first: a renewal after the hand-back would take it back.
-					leaseRenewalStop.abort();
-					await leaseRenewal;
-					// Never release this lease afterwards: a hand-back that landed left
-					// nothing to release, and one that did not must leave a recent owner.
-					keepLease = true;
-					const handedBack = await this.#handBackLease(leaseStore, leasedCredentialId, owner, takenOverFrom).catch(
-						(error: unknown) => {
+				if (error instanceof ChatGPTPendingVerificationError) {
+					pendingFailure = error;
+					refreshed = error.credential;
+				} else {
+					if (!options.isDefinitiveFailure?.(error)) return { failure: error };
+					if (takenOverFrom && leaseStore && leasedCredentialId !== undefined) {
+						// The owner whose lease lapsed may have spent this token and still be
+						// saving its successor. Give the lease back so it can, and fail this
+						// refresh as transient instead of disabling a login that may live.
+						this.#stalledRefreshes.set(row.id, {
+							refresh: current.refresh,
+							until: takenOverFrom.expiresAtMs + OAUTH_REFRESH_STALLED_OWNER_MS,
+						});
+						// Stop renewing first: a renewal after the hand-back would take it back.
+						leaseRenewalStop.abort();
+						await leaseRenewal;
+						// Never release this lease afterwards: a hand-back that landed left
+						// nothing to release, and one that did not must leave a recent owner.
+						keepLease = true;
+						const handedBack = await this.#handBackLease(
+							leaseStore,
+							leasedCredentialId,
+							owner,
+							takenOverFrom,
+						).catch((error: unknown) => {
 							// The lease then expires still naming this refresher, a recent holder.
 							logger.warn("OAuth refresh could not hand a taken-over lease back", {
 								credentialId: row.id,
 								error: String(error),
 							});
 							return false;
-						},
+						});
+						logger.warn("OAuth refresh token rejected after taking over a stalled refresher; not disabling", {
+							provider,
+							credentialId: row.id,
+							spentRefresh: tokenFingerprint(current.refresh),
+							handedBack,
+						});
+						// A transient failure, so the caller's failure policy applies to it.
+						return {
+							failure: new AIError.OAuthError(
+								`OAuth refresh for ${provider} waits for a stalled refresher that may still save its token`,
+								{ kind: "token-refresh", provider },
+							),
+						};
+					}
+					const disabledCause = options.disabledCause?.(error) ?? `oauth refresh failed: ${String(error)}`;
+					const disabled = this.#deps.store.tryDisableAuthCredentialIfMatches(
+						row.id,
+						serializedData,
+						disabledCause,
+						leasedCredentialId !== undefined ? { owner, nowMs: Date.now() } : undefined,
 					);
-					logger.warn("OAuth refresh token rejected after taking over a stalled refresher; not disabling", {
-						provider,
-						credentialId: row.id,
-						spentRefresh: tokenFingerprint(current.refresh),
-						handedBack,
-					});
-					// A transient failure, so the caller's failure policy applies to it.
-					return {
-						failure: new AIError.OAuthError(
-							`OAuth refresh for ${provider} waits for a stalled refresher that may still save its token`,
-							{ kind: "token-refresh", provider },
-						),
-					};
+					if (disabled) {
+						// Re-read: siblings may have been removed while the exchange ran.
+						this.#deps.pool.replace(
+							provider,
+							this.#deps.store
+								.listAuthCredentials(provider)
+								.filter(entry => entry.id !== row.id)
+								.map(entry => ({ id: entry.id, credential: entry.credential })),
+						);
+						this.#deps.pool.reset(provider);
+						this.#deps.pool.emitDisabled(credentialDisabledEvent(provider, row, disabledCause));
+						return { result: { credential: undefined, refreshed: false, removed: true } };
+					}
+					return await this.#storedOutcome(provider, row.id, options);
 				}
-				const disabledCause = options.disabledCause?.(error) ?? `oauth refresh failed: ${String(error)}`;
-				const disabled = this.#deps.store.tryDisableAuthCredentialIfMatches(
-					row.id,
-					serializedData,
-					disabledCause,
-					leasedCredentialId !== undefined ? { owner, nowMs: Date.now() } : undefined,
-				);
-				if (disabled) {
-					// Re-read: siblings may have been removed while the exchange ran.
-					this.#deps.pool.replace(
-						provider,
-						this.#deps.store
-							.listAuthCredentials(provider)
-							.filter(entry => entry.id !== row.id)
-							.map(entry => ({ id: entry.id, credential: entry.credential })),
-					);
-					this.#deps.pool.reset(provider);
-					this.#deps.pool.emitDisabled(credentialDisabledEvent(provider, row, disabledCause));
-					return { result: { credential: undefined, refreshed: false, removed: true } };
-				}
-				return await this.#storedOutcome(provider, row.id, options);
 			} finally {
 				leaseRenewalStop.abort();
 				await leaseRenewal;
@@ -851,7 +923,7 @@ export class OAuthRefresher {
 				refresh: tokenFingerprint(merged.refresh),
 				expires: merged.expires,
 			};
-			logger.info("OAuth token exchange succeeded", fingerprints);
+			if (!pendingFailure) logger.info("OAuth token exchange succeeded", fingerprints);
 			if (leaseRenewalError) {
 				logger.warn("OAuth refresh lost its lease before saving the exchanged token", fingerprints);
 				// The provider already consumed the old refresh token. The fenced save
@@ -876,10 +948,6 @@ export class OAuthRefresher {
 				this.#deps.store.updateAuthCredential(row.id, merged);
 			}
 			saved = true;
-			this.#deps.blocks.clearOAuthRefreshFailure(provider, row.id);
-			if (this.#mintsLocally(row.id)) {
-				this.#rememberMint(provider, row.id, merged);
-			}
 			// Re-read rather than reuse `rows`: siblings may have been removed while the exchange ran.
 			this.#deps.pool.replace(
 				provider,
@@ -887,6 +955,11 @@ export class OAuthRefresher {
 					.listAuthCredentials(provider)
 					.map(entry => ({ id: entry.id, credential: entry.credential })),
 			);
+			if (pendingFailure) return { failure: pendingFailure };
+			this.#deps.blocks.clearOAuthRefreshFailure(provider, row.id);
+			if (this.#mintsLocally(row.id)) {
+				this.#rememberMint(provider, row.id, merged);
+			}
 			return { result: { credential: merged, refreshed: true, removed: false } };
 		} finally {
 			if (leasedCredentialId !== undefined && leaseStore && !keepLease) {
@@ -1016,8 +1089,10 @@ export class OAuthRefresher {
 		if (
 			(error instanceof Error && error.name === "AbortError") ||
 			AIError.isDefinitiveOAuthFailure(error) ||
+			error instanceof ChatGPTPendingVerificationError ||
 			Date.now() >= current.expires ||
 			stored?.type !== "oauth" ||
+			stored.pendingChatGPTVerification !== undefined ||
 			stored.access !== current.access
 		) {
 			throw error;

@@ -875,6 +875,8 @@ export type RotateCredentialOptions = {
  */
 export interface CredentialRotation {
 	switched: boolean;
+	/** Do not retry this request through fallback credential resolution. */
+	declineRetry?: true;
 	afterSiblingWait?: boolean;
 	/** Explanation when a restricted pool is blocked and includes an OAuth organization rejection. */
 	poolUnavailableReason?: string;

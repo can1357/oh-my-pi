@@ -3,6 +3,13 @@ import { untilAborted } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { getProviderDefinition, PASTE_CODE_LOGIN_PROVIDERS } from "../registry";
 import { assertProviderEnabled, getOAuthProvider, loginRiskWarning } from "../registry/oauth";
+import type { ChatGPTLoginController } from "../registry/oauth/openai-chatgpt";
+import {
+	CHATGPT_PROVIDER_ID,
+	clearChatGPTRegistration,
+	selectChatGPTRegistration,
+	withChatGPTAccountMutation,
+} from "../registry/oauth/openai-chatgpt-state";
 import type { OAuthProviderId } from "../registry/oauth/types";
 import { type CredentialBlocks, providerTypeKey } from "./blocks";
 import type { SessionAffinity } from "./affinity";
@@ -95,7 +102,8 @@ export class OAuthAccounts implements OAuthApi {
 			);
 			if (answer.trim().toLowerCase() !== "yes") throw new AIError.LoginCancelledError();
 		}
-		const result = await def.login({
+		if (provider === CHATGPT_PROVIDER_ID) await this.#deps.pool.adoptExternalChanges();
+		const callbacks: ChatGPTLoginController & OAuthLoginController = {
 			onAuth: ctrl.onAuth,
 			onProgress: ctrl.onProgress,
 			onPrompt: ctrl.onPrompt,
@@ -103,7 +111,15 @@ export class OAuthAccounts implements OAuthApi {
 			onBrowserSession: ctrl.onBrowserSession,
 			signal: ctrl.signal,
 			fetch: ctrl.fetch,
-		});
+			...(provider === CHATGPT_PROVIDER_ID
+				? {
+						chatGPTActiveCredentials: this.#getStoredOAuthSelections(provider).map(
+							selection => selection.credential,
+						),
+					}
+				: {}),
+		};
+		const result = await def.login(callbacks);
 		if (typeof result === "string") {
 			// Some flows (e.g. ollama) return "" to signal that no key was entered.
 			if (!result) {
@@ -125,7 +141,15 @@ export class OAuthAccounts implements OAuthApi {
 		// Any legacy api_key rows from older versions will be cleaned up so they do not
 		// shadow the new OAuth row, while preserving other active OAuth credentials.
 		const storedAs = def.storeCredentialsAs ?? provider;
-		const credentialId = await this.#deps.pool.upsertOAuth(storedAs, newCredential);
+		const credentialId =
+			storedAs === CHATGPT_PROVIDER_ID
+				? await withChatGPTAccountMutation(async () => {
+						const id = await this.#deps.pool.upsertOAuth(storedAs, newCredential);
+						if (id === undefined) throw new AIError.ConfigurationError("ChatGPT session could not be saved.");
+						await selectChatGPTRegistration(newCredential);
+						return id;
+					})
+				: await this.#deps.pool.upsertOAuth(storedAs, newCredential);
 		// Re-login is the recovery path once the account's entitlement changed:
 		// verdicts against the old authorization must not outlive it.
 		if (credentialId !== undefined) this.#deps.blocks.clearForLogin(storedAs, credentialId);
@@ -161,6 +185,7 @@ export class OAuthAccounts implements OAuthApi {
 		credentialId: number,
 		options: OAuthSignOutOptions = {},
 	): Promise<OAuthSignOutResult> {
+		if (provider === CHATGPT_PROVIDER_ID) return this.#signOutChatGPT(credentialId, options);
 		const credential = this.#deps.pool.entries(provider).find(entry => entry.id === credentialId)?.credential;
 		if (!credential) return { removed: false };
 		const signOut = getProviderDefinition(provider)?.signOut;
@@ -176,6 +201,35 @@ export class OAuthAccounts implements OAuthApi {
 		return signOutError === undefined ? { removed } : { removed, signOutError };
 	}
 
+	async #signOutChatGPT(credentialId: number, options: OAuthSignOutOptions): Promise<OAuthSignOutResult> {
+		const provider = CHATGPT_PROVIDER_ID;
+		let signOutError: string | undefined;
+		const credential = await withChatGPTAccountMutation(async () => {
+			const current = await this.#deps.refresher.removeLocalGrant(provider, credentialId, options.signal);
+			if (!current) return undefined;
+			if (current.type === "oauth") {
+				try {
+					await clearChatGPTRegistration(current);
+				} catch {
+					signOutError = "The selected ChatGPT registration could not be cleared.";
+				}
+			}
+			return current;
+		});
+		if (!credential) return { removed: false };
+
+		// A reconnect can now save and select its own grant while the old grant is revoked.
+		if (credential.type === "oauth") {
+			try {
+				await getProviderDefinition(provider)?.signOut?.(credential, { signal: options.signal });
+			} catch (error) {
+				const detail = error instanceof Error ? error.message : String(error);
+				signOutError = signOutError ? `${signOutError} ${detail}` : detail;
+			}
+		}
+		return signOutError === undefined ? { removed: true } : { removed: true, signOutError };
+	}
+
 	async access(provider: string, sessionId?: string, options?: AuthApiKeyOptions): Promise<OAuthAccess | undefined> {
 		// Runtime / config overrides intentionally short-circuit OAuth: when the
 		// user has pinned an API key, they expect the OAuth identity to be
@@ -185,7 +239,11 @@ export class OAuthAccounts implements OAuthApi {
 			return undefined;
 		}
 		const resolved = await this.#deps.selector.resolveOAuth(provider, sessionId, options);
-		if (!resolved) return undefined;
+		if (
+			!resolved ||
+			(provider === CHATGPT_PROVIDER_ID && !this.#deps.affinity.allows(provider, sessionId, resolved.credential))
+		)
+			return undefined;
 		const { credential, credentialId } = resolved;
 		return {
 			accessToken: credential.access,
@@ -305,7 +363,10 @@ export class OAuthAccounts implements OAuthApi {
 				: undefined;
 		const activeLastUsedAtMs = activeCredentialId !== undefined ? sessionCredential?.lastUsedAtMs : undefined;
 		return this.#getStoredOAuthSelections(provider).map((selection, position) => {
-			const active = selection.credentialId === activeCredentialId;
+			const active =
+				provider === CHATGPT_PROVIDER_ID
+					? this.#deps.affinity.allows(provider, sessionId, selection.credential)
+					: selection.credentialId === activeCredentialId;
 			return {
 				position,
 				credentialId: selection.credentialId,
@@ -328,16 +389,21 @@ export class OAuthAccounts implements OAuthApi {
 	 * {@link OAuthAccounts.access}, but does not rank, round-robin, or
 	 * stop after the first usable account. Intended for diagnostics that must
 	 * exercise each stored account exactly once.
+	 * ChatGPT subscription access only resolves the selected registration.
 	 */
 	async accessAll(provider: string, options?: AuthApiKeyOptions): Promise<OAuthAccessResolution[]> {
 		if (this.#deps.overrides.has(provider)) {
 			return [];
 		}
+		const chatGPT = provider === CHATGPT_PROVIDER_ID;
+		if (chatGPT) await this.#deps.pool.adoptExternalChanges();
+		const selections = this.#getStoredOAuthSelections(provider);
+		const allowed = chatGPT
+			? selections.filter(selection => this.#deps.affinity.allows(provider, undefined, selection.credential))
+			: selections;
 		const providerKey = providerTypeKey(provider, "oauth");
 		return Promise.all(
-			this.#getStoredOAuthSelections(provider).map(selection =>
-				this.#resolveStoredOAuthAccess(provider, selection, providerKey, options),
-			),
+			allowed.map(selection => this.#resolveStoredOAuthAccess(provider, selection, providerKey, options)),
 		);
 	}
 
@@ -350,8 +416,8 @@ export class OAuthAccounts implements OAuthApi {
 	 * still-usable recent mint of that row. Either way exact-account affinity holds
 	 * for operations whose provenance and policy boundary are tied to one workspace.
 	 *
-	 * Returns `undefined` when the row does not exist for `provider` or an
-	 * explicit runtime/config API-key override suppresses OAuth.
+	 * Returns `undefined` when the row does not exist for `provider`, is not the
+	 * selected ChatGPT registration, or an explicit API-key override suppresses OAuth.
 	 */
 	async accessById(
 		provider: string,
@@ -361,10 +427,14 @@ export class OAuthAccounts implements OAuthApi {
 		if (this.#deps.overrides.has(provider)) {
 			return undefined;
 		}
+		const chatGPT = provider === CHATGPT_PROVIDER_ID;
+		if (chatGPT) await this.#deps.pool.adoptExternalChanges();
 		const selection = this.#getStoredOAuthSelections(provider).find(
 			candidate => candidate.credentialId === credentialId,
 		);
-		if (!selection) return undefined;
+		if (!selection || (chatGPT && !this.#deps.affinity.allows(provider, undefined, selection.credential))) {
+			return undefined;
+		}
 		const providerKey = providerTypeKey(provider, "oauth");
 		return this.#resolveStoredOAuthAccess(provider, selection, providerKey, options);
 	}

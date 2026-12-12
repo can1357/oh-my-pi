@@ -1,8 +1,9 @@
-import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
+import { resolveCatalogPolicy, resolveCredentialProviderPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { resolveResponsesWebSocketPreference } from "@oh-my-pi/pi-catalog/compat/responses-websocket";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { minimumSupportedEffort } from "@oh-my-pi/pi-catalog/model-thinking";
 import { $flag, cloneJsonTree, isUnexpectedSocketCloseMessage, logger, structuredCloneJSON } from "@oh-my-pi/pi-utils";
+import { NO_AUTH_SENTINEL } from "../auth-retry";
 import * as AIError from "../error";
 import { getEnvApiKey } from "../env-api-key";
 import type {
@@ -228,6 +229,25 @@ const OPENAI_RESPONSES_CHAIN_STALE_FAILURE_LIMIT = 3;
 const OPENAI_RESPONSES_MAX_TRANSIENT_STREAM_RETRIES = 1;
 const OPENAI_RESPONSES_TRANSIENT_STREAM_RETRY_DELAY_MS = 500;
 
+function enforceResponsesDeploymentPolicy(
+	params: OpenAIResponsesSamplingParams,
+	policy: Readonly<Record<string, unknown>>,
+): void {
+	if (policy.responsesStatelessOnly === true) {
+		params.store = false;
+		delete params.previous_response_id;
+		delete params.conversation;
+	}
+	if (policy.responsesBearerBaseUrl !== undefined && policy.omitMaxOutputTokens === true) {
+		delete params.max_output_tokens;
+	}
+	if (Array.isArray(policy.responsesOmitRequestFields)) {
+		for (const field of policy.responsesOmitRequestFields as (keyof OpenAIResponsesSamplingParams)[]) {
+			delete params[field];
+		}
+	}
+}
+
 function isOpenAIResponsesReplayUnsafeEvent(event: ResponseStreamEvent): boolean {
 	switch (event.type) {
 		case "response.output_text.delta":
@@ -238,7 +258,6 @@ function isOpenAIResponsesReplayUnsafeEvent(event: ResponseStreamEvent): boolean
 		case "response.custom_tool_call_input.delta":
 			return typeof event.delta === "string" && event.delta.length > 0;
 		case "response.reasoning_summary_part.done":
-			return true;
 		case "response.output_item.done":
 			return true;
 		default:
@@ -559,6 +578,7 @@ function isOpenAIResponsesStatefulEnabled(
 	options: OpenAIResponsesOptions | undefined,
 	model: Model<"openai-responses">,
 ): boolean {
+	if (resolveCredentialProviderPolicy(model).responsesStatelessOnly === true) return false;
 	// Chaining forces `store: true`, so a storing host whose storage is off
 	// must never chain — not even when the caller asks for it.
 	if (model.compat.storeResponses === true && !storesResponsesServerSide(model, options)) return false;
@@ -786,7 +806,13 @@ const streamOpenAIResponsesOnce = (
 			// the request headers route it to the parent's cache.
 			const routingSessionId = getOpenAIResponsesRoutingSessionId(options);
 			const promptCacheSessionId = getOpenAIPromptCacheKey(options);
-			const apiKey = options?.apiKey || getEnvApiKey(model.provider) || "";
+			const deployment = resolveCredentialProviderPolicy(model);
+			const bearerBaseUrl =
+				typeof deployment.responsesBearerBaseUrl === "string" ? deployment.responsesBearerBaseUrl : undefined;
+			const apiKey = options?.apiKey || (bearerBaseUrl ? "" : getEnvApiKey(model.provider)) || "";
+			if (bearerBaseUrl && (!apiKey || apiKey === NO_AUTH_SENTINEL || apiKey.startsWith("sk-"))) {
+				throw new AIError.MissingApiKeyError(model.provider, `Run /login ${model.provider} to sign in.`);
+			}
 			const { headers, copilotPremiumRequests, baseUrl, copilotCacheKey, copilotCacheSnapshot } =
 				resolveOpenAIRequestSetup(model, {
 					apiKey,
@@ -806,11 +832,23 @@ const streamOpenAIResponsesOnce = (
 				options?.providerSessionState,
 			));
 			const resolvedBaseUrl = (baseUrl ?? "https://api.openai.com/v1").replace(/\/+$/, "");
+			if (bearerBaseUrl) {
+				if (resolvedBaseUrl !== bearerBaseUrl) {
+					throw new AIError.ConfigurationError(`${model.provider} requests require ${bearerBaseUrl}`);
+				}
+				for (const name in headers) {
+					if (name !== "Authorization" && name.toLowerCase() === "authorization") delete headers[name];
+				}
+				headers.Authorization = `Bearer ${apiKey}`;
+			}
 			const requestUrl = `${resolvedBaseUrl}/responses`;
 			let transportSessions = providerSessionState?.transports;
-			attemptContext.mode ??= resolveResponsesWebSocketPreference(model, options?.preferWebsockets)
-				? "websocket"
-				: "sse";
+			attemptContext.mode ??=
+				deployment.supportsWebsockets === false
+					? "sse"
+					: resolveResponsesWebSocketPreference(model, options?.preferWebsockets)
+						? "websocket"
+						: "sse";
 			const idleTimeoutMs =
 				options?.streamIdleTimeoutMs ?? getOpenAIStreamIdleTimeoutMs(model.compat.streamIdleTimeoutMs);
 			const firstEventTimeoutMs =
@@ -881,6 +919,8 @@ const streamOpenAIResponsesOnce = (
 				const payload =
 					replacementPayload !== undefined ? (replacementPayload as OpenAIResponsesSamplingParams) : requestParams;
 				applyReasoningEffortFallbackForRequest(payload);
+				if (bearerBaseUrl) payload.stream = true;
+				enforceResponsesDeploymentPolicy(payload, deployment);
 				return payload;
 			};
 			// Rebuilt with each request so the table reflects the tools that
@@ -1015,7 +1055,12 @@ const streamOpenAIResponsesOnce = (
 						signal: requestSignal,
 						onRetry: retry => notifyProviderRetry(options, model, retry),
 						fetch: wrapFetchForCopilotFallback(
-							wrapFetchForRequestCompression(options?.fetch ?? fetch, model),
+							wrapFetchForRequestCompression(
+								bearerBaseUrl
+									? (input, init) => (options?.fetch ?? fetch)(input, { ...init, redirect: "error" })
+									: (options?.fetch ?? fetch),
+								model,
+							),
 							model.provider === "github-copilot",
 							resolveCopilotRequestIdentity(options?.headers),
 							copilotCacheKey,
@@ -1902,7 +1947,9 @@ export function buildParams(
 	if (model.reasoningMode && !options?.forceReasoningOff) {
 		params.reasoning = { ...params.reasoning, mode: model.reasoningMode };
 	}
-	applyResponsesStableEffort(model, params, messages, options, providerSessionState);
+	if (resolveCredentialProviderPolicy(model).responsesStableEffort !== false) {
+		applyResponsesStableEffort(model, params, messages, options, providerSessionState);
+	}
 
 	if (model.compat.isVercelGatewayHost) {
 		applyVercelResponsesCacheControls(params, model.compat, cacheRetention);

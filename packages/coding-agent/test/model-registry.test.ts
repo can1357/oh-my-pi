@@ -369,20 +369,14 @@ describe("ModelRegistry", () => {
 		test("pi-native providers take their roster from the gateway and keep the bundled one without it (#2555)", async () => {
 			// Background discovery once re-fetched openrouter's own catalog and dropped
 			// `transport: pi-native`, so `/model` switches 404'd on `${baseUrl}/chat/completions`.
-			const [kept, pruned] = getBundledModels("openai-codex").filter(model => modelKind(model) === "chat");
-			const gatewayOnly = row(
-				"openai-codex",
-				"gpt-gateway-only",
-				"openai-codex-responses",
-				"https://chatgpt.com/backend-api",
-				{
-					reasoning: true,
-					input: ["text", "image"],
-					contextWindow: 500_000,
-					maxTokens: 128_000,
-				},
-			);
-			const otherProvider = getBundledModels("anthropic")[0];
+			const [kept, pruned] = getBundledModels("anthropic").filter(model => modelKind(model) === "chat");
+			const gatewayOnly = row("anthropic", "gateway-only", "anthropic-messages", "https://api.anthropic.com", {
+				reasoning: true,
+				input: ["text", "image"],
+				contextWindow: 500_000,
+				maxTokens: 128_000,
+			});
+			const otherProvider = getBundledModels("openai")[0];
 			const rosterGateway = "http://localhost:4001";
 			const { fetch, requests } = routes({
 				[`${rosterGateway}/v1/pi/models`]: { models: [kept, gatewayOnly, otherProvider].map(toPiNativeModelSpec) },
@@ -390,7 +384,7 @@ describe("ModelRegistry", () => {
 			const registry = create(
 				{
 					openrouter: { baseUrl: GATEWAY, apiKey: "gateway-token", transport: "pi-native" },
-					"openai-codex": { baseUrl: rosterGateway, apiKey: "gateway-token", transport: "pi-native" },
+					anthropic: { baseUrl: rosterGateway, apiKey: "gateway-token", transport: "pi-native" },
 				},
 				{ fetch },
 			);
@@ -402,7 +396,7 @@ describe("ModelRegistry", () => {
 
 			expectOpenRouterOnGateway();
 			await registry.refreshProvider("openrouter", "online");
-			await registry.refreshProvider("openai-codex", "online");
+			await registry.refreshProvider("anthropic", "online");
 
 			expect(requests.map(request => request.url)).toEqual([
 				`${GATEWAY}/v1/pi/models`,
@@ -410,15 +404,46 @@ describe("ModelRegistry", () => {
 			]);
 			expect(requests[1].headers.get("Authorization")).toBe("Bearer gateway-token");
 			expectOpenRouterOnGateway();
-			expect(registry.find("openai-codex", "gpt-gateway-only")).toMatchObject({
+			expect(registry.find("anthropic", "gateway-only")).toMatchObject({
 				transport: "pi-native",
 				baseUrl: rosterGateway,
 				contextWindow: 500_000,
 				thinking: { efforts: gatewayOnly.thinking?.efforts },
 			});
-			expect(registry.find("openai-codex", kept.id)?.transport).toBe("pi-native");
-			expect(registry.find("openai-codex", pruned.id)).toBeUndefined();
-			expect(registry.find("openai-codex", otherProvider.id)).toBeUndefined();
+			expect(registry.find("anthropic", kept.id)?.transport).toBe("pi-native");
+			expect(registry.find("anthropic", pruned.id)).toBeUndefined();
+			expect(registry.find("anthropic", otherProvider.id)).toBeUndefined();
+		});
+
+		test("restricted pi-native providers retain configured and bundled models without discovery requests", async () => {
+			const bundled = getBundledModels("openai-chatgpt").find(model => modelKind(model) === "chat");
+			if (!bundled) throw new Error("Expected a bundled subscription model");
+			const { fetch, requests } = routes({});
+			const registry = create(
+				{
+					"openai-chatgpt": {
+						baseUrl: GATEWAY,
+						apiKey: "fixture-token",
+						transport: "pi-native",
+						api: "openai-responses",
+						discovery: { type: "openai-models-list" },
+						models: [{ id: "configured-subscription-model" }],
+					},
+				},
+				{ fetch },
+			);
+			for (const strategy of ["offline", "online"] as const) {
+				await registry.refreshProvider("openai-chatgpt", strategy);
+				expect(registry.find("openai-chatgpt", bundled.id)).toMatchObject({
+					baseUrl: GATEWAY,
+					transport: "pi-native",
+				});
+				expect(registry.find("openai-chatgpt", "configured-subscription-model")).toMatchObject({
+					baseUrl: GATEWAY,
+					transport: "pi-native",
+				});
+				expect(requests).toEqual([]);
+			}
 		});
 
 		test("provider base URL ignores a judge row's own endpoint after discovery (#20581)", async () => {

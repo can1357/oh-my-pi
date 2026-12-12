@@ -29,6 +29,7 @@ import type {
 import type { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream";
 import { litellmUsageProvider } from "@oh-my-pi/pi-ai/usage/litellm";
 import { buildDiscoveredModel, buildModel, nextBuildPriceChange } from "@oh-my-pi/pi-catalog/build";
+import { resolveResponsesBearerBaseUrl } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import {
 	cascadeRulesRevision,
 	catalogAxisProviders,
@@ -2637,6 +2638,7 @@ export class ModelRegistry {
 	 * configured (unresolved) bearer; undefined for a provider called directly.
 	 */
 	#piNativeGateway(providerId: string): { baseUrl: string; apiKey?: string } | undefined {
+		if (resolveResponsesBearerBaseUrl(providerId) !== undefined) return undefined;
 		const runtime = this.#runtimeProviderOverrides.get(providerId);
 		const config = this.#providerOverrides.get(providerId);
 		if ((runtime?.transport ?? config?.transport) !== "pi-native") return undefined;
@@ -3198,8 +3200,9 @@ export class ModelRegistry {
 				keylessProviders.add(providerName);
 			}
 
+			const restrictedDiscovery = resolveResponsesBearerBaseUrl(providerName) !== undefined;
 			const probeBaseUrl =
-				providerConfig.models?.length || providerConfig.discovery
+				!restrictedDiscovery && (providerConfig.models?.length || providerConfig.discovery)
 					? endpointTypeProbeBaseUrl(providerName, providerConfig)
 					: undefined;
 			if (probeBaseUrl) {
@@ -3210,7 +3213,11 @@ export class ModelRegistry {
 				});
 			}
 
-			if (providerConfig.discovery && (providerApi || providerConfig.discovery.type === "proxy")) {
+			if (
+				!restrictedDiscovery &&
+				providerConfig.discovery &&
+				(providerApi || providerConfig.discovery.type === "proxy")
+			) {
 				const disableStrictCompat = providerConfig.disableStrictTools ? { disableStrictTools: true } : undefined;
 				discoverableProviders.push({
 					provider: providerName,
@@ -4104,6 +4111,7 @@ export class ModelRegistry {
 		cacheProviderId: string | undefined,
 		authoritative: boolean,
 	): Promise<string | undefined> {
+		if (resolveResponsesBearerBaseUrl(providerId) !== undefined) return undefined;
 		const peekedKey = await this.#peekApiKeyForProvider(providerId);
 		if (isAuthenticated(peekedKey)) {
 			return peekedKey;

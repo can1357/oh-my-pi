@@ -1,6 +1,7 @@
 import { logger } from "@oh-my-pi/pi-utils";
 import * as AIError from "../error";
 import { getOAuthApiKey, getOAuthProvider } from "../registry/oauth";
+import { CHATGPT_PROVIDER_ID } from "../registry/oauth/openai-chatgpt-state";
 import type { Provider } from "../types";
 import type { CredentialRankingContext, CredentialRankingStrategy, PlanGate, UsageLimit, UsageReport } from "../usage";
 import { isWithinUsageReserve } from "../usage";
@@ -1337,6 +1338,8 @@ export class CredentialSelector {
 			if (rejectsUsage(usage)) return undefined;
 		}
 
+		const chatGPT = provider === CHATGPT_PROVIDER_ID;
+		if (chatGPT && !this.#deps.affinity.allows(provider, sessionId, selection.credential)) return undefined;
 		try {
 			// Refresh first through the broker-aware single-flighted machinery
 			// so transient failures surface as network errors (5-min temp block)
@@ -1376,6 +1379,7 @@ export class CredentialSelector {
 				}
 				if (rejectsUsage(usage)) return undefined;
 			}
+			if (chatGPT && !this.#deps.affinity.allows(provider, sessionId, updated)) return undefined;
 			this.#deps.pool.noteBearer(provider, result.apiKey, credentialId);
 			if (options?.recordAffinity !== false) {
 				this.#deps.affinity.recordSelection(

@@ -5,6 +5,7 @@
 ### Added
 
 - Codex requests and the OpenAI-compatible gateway now accept `persistent` reasoning on supported models such as GPT-6.3 Astra.
+- Added native Sign in with ChatGPT for eligible subscriptions via `/login openai-chatgpt`, alongside the existing OpenAI API-key and legacy Codex options.
 
 ### Changed
 

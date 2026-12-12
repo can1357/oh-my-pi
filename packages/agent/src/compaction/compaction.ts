@@ -35,7 +35,7 @@ import { joinTextContent } from "@oh-my-pi/pi-ai/utils/text-content";
 import { calculateOpenAIUsageAccounting } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { isSurvivingAssistant } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { normalizeSystemPrompts, stripOpenAIResponsesOutputOnlyStatusesForReplay } from "@oh-my-pi/pi-ai/utils";
-import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
+import { resolveCatalogPolicy, resolveResponsesBearerBaseUrl } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import type { StandardEffort } from "@oh-my-pi/pi-catalog/effort";
 import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
@@ -1037,6 +1037,9 @@ async function requestRemoteSummary(
 	signal: AbortSignal | undefined,
 	options: SummaryOptions,
 ): Promise<string> {
+	if (resolveResponsesBearerBaseUrl(model) !== undefined) {
+		throw new AIError.ConfigurationError("Remote compaction is not permitted for restricted bearer credentials");
+	}
 	const remote = await withAuth(
 		apiKey,
 		key =>

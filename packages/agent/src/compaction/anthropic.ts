@@ -24,6 +24,7 @@ import {
 	supportsAnthropicCompaction,
 	supportsBedrockConverseCompaction,
 } from "@oh-my-pi/pi-ai/providers/anthropic-compaction";
+import { resolveResponsesBearerBaseUrl } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import { type InstrumentedChatSpanOptions, instrumentedCompleteSimple } from "../telemetry";
 import type { AgentMessage } from "../types";
@@ -88,6 +89,7 @@ function declaresAnthropicCompaction(model: Model): boolean {
  * custom api qualifies through {@link declaresAnthropicCompaction}.
  */
 export function shouldUseAnthropicNativeCompaction(model: Model): boolean {
+	if (resolveResponsesBearerBaseUrl(model) !== undefined) return false;
 	if (isAnthropicMessagesModel(model)) return supportsAnthropicCompaction(model);
 	if (isBedrockConverseModel(model)) return supportsBedrockConverseCompaction(model);
 	return declaresAnthropicCompaction(model);
@@ -266,6 +268,9 @@ export async function requestAnthropicNativeCompaction(
 	signal: AbortSignal | undefined,
 	options: AnthropicNativeCompactionOptions,
 ): Promise<AnthropicNativeCompactionResponse> {
+	if (resolveResponsesBearerBaseUrl(model) !== undefined) {
+		throw new Error("Provider-native compaction is not permitted for restricted bearer credentials");
+	}
 	// Pure compaction policy checks must not load the provider; only an actual request needs it.
 	const reasoning = isAnthropicMessagesModel(model)
 		? (await import("@oh-my-pi/pi-ai/providers/anthropic")).resolveAnthropicCompactionEffort(
