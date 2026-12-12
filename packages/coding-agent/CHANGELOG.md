@@ -164,6 +164,10 @@
 - `/force` reports when the current model cannot force a tool (including Claude Opus 5.5 and Sonnet 5.5), and eager todos use a reminder instead of claiming a forced call ([#22468](https://github.com/can1357/oh-my-pi/issues/22468)).
 - On Windows, headed managed Chromium (`headed: true`) opens a visible desktop window instead of a hidden one ([#22459](https://github.com/can1357/oh-my-pi/issues/22459))
 
+### Fixed
+
+- Fixed tool commands rejecting an existing flag, a positional argument, or a boolean's `--no-` alias once a map parameter derived a flag of the same name, and restored the earlier binding of a bare `@FILE`/stdin JSON object that such a map flag took over; both arrived with map parameters becoming flags ([#22435](https://github.com/can1357/oh-my-pi/pull/22435) by [@Bensonluo](https://github.com/Bensonluo))
+
 ## [19.4.11] - 2026-12-10
 
 ### Breaking Changes

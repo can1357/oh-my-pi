@@ -384,6 +384,11 @@ function schemaLeaves(schema: JsonObject): SchemaLeaf[] {
 		.map(entry => entry.leaf);
 }
 
+function cliSpellings(leaf: SchemaLeaf): string[] {
+	const flag = flagName(leaf.path);
+	return !leaf.repeatable && leaf.kind === "boolean" && !leaf.values ? [flag, `no-${flag}`] : [flag];
+}
+
 function unambiguousCliLeaves(leaves: SchemaLeaf[]): { leaves: SchemaLeaf[]; ambiguousFields: string[] } {
 	const ownersBySpelling = new Map<string, Set<SchemaLeaf>>();
 	const addOwner = (spelling: string, leaf: SchemaLeaf): void => {
@@ -392,9 +397,7 @@ function unambiguousCliLeaves(leaves: SchemaLeaf[]): { leaves: SchemaLeaf[]; amb
 		ownersBySpelling.set(spelling, owners);
 	};
 	for (const leaf of leaves) {
-		const flag = flagName(leaf.path);
-		addOwner(flag, leaf);
-		if (!leaf.repeatable && leaf.kind === "boolean" && !leaf.values) addOwner(`no-${flag}`, leaf);
+		for (const spelling of cliSpellings(leaf)) addOwner(spelling, leaf);
 	}
 	const ambiguousLeaves = new Set<SchemaLeaf>();
 	for (const owners of ownersBySpelling.values()) {
@@ -409,6 +412,28 @@ function unambiguousCliLeaves(leaves: SchemaLeaf[]): { leaves: SchemaLeaf[]; amb
 		return false;
 	});
 	return { leaves: filtered, ambiguousFields };
+}
+
+function compileCliLeaves(schema: JsonObject) {
+	const all = schemaLeaves(schema);
+	// Before empty properties were exposed as flags, these leaves supplied all
+	// spellings. Reserve even previously ambiguous spellings from new owners.
+	const legacy = all.filter(leaf => !isRecord(leaf.schema.properties));
+	const introduced = all.filter(leaf => isRecord(leaf.schema.properties));
+	const prior = unambiguousCliLeaves(legacy).leaves;
+	const occupied = new Set(legacy.flatMap(cliSpellings));
+	const proposed = introduced.filter(leaf => cliSpellings(leaf).every(flag => !occupied.has(flag)));
+	const available = new Set([...prior, ...unambiguousCliLeaves(proposed).leaves]);
+	const leaves = all.filter(leaf => available.has(leaf));
+	const ambiguousFields = all
+		.filter(leaf => !available.has(leaf))
+		.map(leaf => leaf.path.map(field => JSON.stringify(field)).join("."));
+	return {
+		leaves,
+		ambiguousFields,
+		legacy: prior,
+		current: unambiguousCliLeaves(all).leaves,
+	};
 }
 
 function flagName(propertyPath: string[]): string {
@@ -468,7 +493,7 @@ function objectFieldsHelp(schema: JsonObject, prefix: string, required: boolean)
 /** Render complete command help directly from the live JSON schema. */
 export function renderToolHelp(definition: ToolCliDefinition): string {
 	const normalized = normalizeToolCliSchema(definition.schema);
-	const cli = unambiguousCliLeaves(schemaLeaves(normalized));
+	const cli = compileCliLeaves(normalized);
 	const leaves = cli.leaves;
 	const flagNames = new Set(leaves.map(leaf => flagName(leaf.path)));
 	const reservedFields = ["help", "json"].filter(
@@ -677,6 +702,7 @@ function bindLiteral(
 
 function bindSource(
 	leaves: SchemaLeaf[],
+	target: SchemaLeaf | undefined,
 	output: JsonObject,
 	overrides: JsonObject,
 	text: string,
@@ -689,7 +715,6 @@ function bindSource(
 		parsed = undefined;
 	}
 	if (isRecord(parsed)) {
-		const target = soleObjectTarget(leaves);
 		if (
 			target &&
 			!Object.hasOwn(output, target.path[0]!) &&
@@ -725,14 +750,15 @@ function validateRequired(schema: JsonObject, value: unknown, propertyPath: stri
 	}
 }
 
-/** Bind shell arguments entirely from a JSON schema; no tool-specific parser is involved. */
-export async function parseToolArgs(
-	schema: unknown,
+type ReturnTypeOfSource = Promise<{ origin: string; text: string } | undefined>;
+
+async function bindToolArgs(
+	leaves: SchemaLeaf[],
+	positionals: SchemaLeaf[],
+	target: SchemaLeaf | undefined,
 	argv: string[],
-	options: ToolCliParseOptions,
-): Promise<Record<string, unknown>> {
-	const normalized = normalizeToolCliSchema(schema);
-	const leaves = unambiguousCliLeaves(schemaLeaves(normalized)).leaves;
+	read: (index: number, argument: string) => ReturnTypeOfSource,
+): Promise<JsonObject> {
 	const output = createJsonObject();
 	const overrides = createJsonObject();
 	let optionsEnded = false;
@@ -745,7 +771,7 @@ export async function parseToolArgs(
 	for (let index = 0; index < argv.length; index += 1) {
 		const argument = argv[index]!;
 		if (optionsEnded) {
-			bindLiteral(leaves, output, overrides, argument, argument);
+			bindLiteral(positionals, output, overrides, argument, argument);
 			continue;
 		}
 		if (argument === "--") {
@@ -755,15 +781,15 @@ export async function parseToolArgs(
 		}
 		if (argument === "-" || (argument.startsWith("@") && argument.length > 1)) {
 			activeArrayLeaf = undefined;
-			const source = await readArgumentSource(argument, options);
-			bindSource(leaves, output, overrides, source!.text, source!.origin);
+			const source = await read(index, argument);
+			bindSource(positionals, target, output, overrides, source!.text, source!.origin);
 			continue;
 		}
 		if (argument === "-j" || argument === "--json" || argument.startsWith("--json=")) {
 			activeArrayLeaf = undefined;
 			const raw = argument.startsWith("--json=") ? argument.slice("--json=".length) : argv[++index];
 			if (raw === undefined) throw new ToolCliUsageError(`flag \`${argument}\` requires a value`);
-			const source = await readArgumentSource(raw, options);
+			const source = await read(index, raw);
 			let parsed: unknown;
 			try {
 				parsed = JSON.parse(source?.text ?? raw);
@@ -783,7 +809,7 @@ export async function parseToolArgs(
 				insertValue(overrides, activeArrayLeaf.path, coerce(activeArrayLeaf, argument, argument), true);
 				continue;
 			}
-			bindLiteral(leaves, output, overrides, argument, argument);
+			bindLiteral(positionals, output, overrides, argument, argument);
 			continue;
 		}
 		const equals = argument.indexOf("=");
@@ -817,7 +843,7 @@ export async function parseToolArgs(
 		if (negative) throw new ToolCliUsageError(`unknown flag \`${argument}\``);
 		const raw = inline ?? argv[++index];
 		if (raw === undefined) throw new ToolCliUsageError(`flag \`${argument}\` requires a value`);
-		const source = await readArgumentSource(raw, options);
+		const source = await read(index, raw);
 		insertValue(
 			overrides,
 			leaf.path,
@@ -830,7 +856,45 @@ export async function parseToolArgs(
 		const value = valueAt(overrides, leaf.path);
 		if (value !== undefined) insertValue(output, leaf.path, value, false);
 	}
-	validateRequired(normalized, output);
+	return output;
+}
+
+/** Bind shell arguments entirely from a JSON schema; no tool-specific parser is involved. */
+export async function parseToolArgs(
+	schema: unknown,
+	argv: string[],
+	options: ToolCliParseOptions,
+): Promise<Record<string, unknown>> {
+	const normalized = normalizeToolCliSchema(schema);
+	const cli = compileCliLeaves(normalized);
+	const primary = soleObjectTarget(cli.current);
+	const legacy = soleObjectTarget(cli.legacy);
+	const fallback = legacy !== primary ? legacy : undefined;
+	// A second binding pass may try the old sole-object shorthand, but the
+	// source at a given argv occurrence is read only once, even for @FILE.
+	const reads = new Map<number, ReturnTypeOfSource>();
+	const read = (index: number, argument: string): ReturnTypeOfSource => {
+		if (!fallback) return readArgumentSource(argument, options);
+		let pending = reads.get(index);
+		if (!pending) {
+			pending = readArgumentSource(argument, options);
+			reads.set(index, pending);
+		}
+		return pending;
+	};
+	let output = await bindToolArgs(cli.leaves, cli.leaves, primary, argv, read);
+	try {
+		validateRequired(normalized, output);
+	} catch (error) {
+		if (!fallback || Object.hasOwn(output, fallback.path[0]!)) throw error;
+		const prior = await bindToolArgs(cli.leaves, cli.leaves, fallback, argv, read);
+		try {
+			validateRequired(normalized, prior);
+		} catch {
+			throw error;
+		}
+		output = prior;
+	}
 	const materialized = materializeJsonValue(output);
 	if (!isRecord(materialized)) throw new ToolCliUsageError("arguments must be a JSON object");
 	return materialized;
