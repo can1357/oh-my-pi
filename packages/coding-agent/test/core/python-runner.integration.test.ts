@@ -776,6 +776,7 @@ describe.skipIf(!SHOULD_RUN)("python runner subprocess", () => {
 		"{'seed': 18446744073709551615, 'nested': [9007199254740991, 9007199254740992, -9007199254740992, True]}";
 	const jsonValue = { items: Array.from({ length: 30 }, (_, i) => i) };
 	const jsonText = JSON.stringify(jsonValue);
+	const longJson = `{'items': [${jsonValue.items.join(", ")}]}`;
 	const displayCases: [string, string, string, EvalDisplayOutput[]][] = [
 		[
 			"a long trailing dict echoes as text plus a JSON view with unsafe integers as decimal strings",
@@ -795,12 +796,49 @@ describe.skipIf(!SHOULD_RUN)("python runner subprocess", () => {
 				},
 			],
 		],
-		["short structures stay plain text", "print({'a': 1})\n[1, 2]", "{'a': 1}\n[1, 2]\n", []],
+		[
+			"a printed short structure is a small view of its print site; an echoed one is text only",
+			"print({'a': 1})\n[1, 2]",
+			"{'a': 1}\n[1, 2]\n",
+			[
+				{
+					type: "view",
+					text: "{'a': 1}",
+					view: { kind: "json", value: { a: 1 } },
+					site: expect.stringMatching(/:1$/),
+					small: true,
+				},
+			],
+		],
 		[
 			"JSON text prints as text plus a JSON view, other long strings as text only",
 			`print(${JSON.stringify(jsonText)})\nprint('{' + 'x' * 100)`,
 			`${jsonText}\n{${"x".repeat(100)}\n`,
-			[{ type: "view", text: jsonText, view: { kind: "json", value: jsonValue } }],
+			[
+				{
+					type: "view",
+					text: jsonText,
+					view: { kind: "json", value: jsonValue },
+					site: expect.stringMatching(/:1$/),
+				},
+			],
+		],
+		[
+			"a print keeps only a view ending its line alone, a label before it",
+			lines(
+				`d = ${JSON.stringify(jsonValue)}`,
+				"print('rows:', d)",
+				"print(d, 'total')",
+				"print(d, d)",
+				"print(d, d, sep='\\n')",
+			),
+			`rows: ${longJson}\n${longJson} total\n${longJson} ${longJson}\n${longJson}\n${longJson}\n`,
+			[2, 5, 5].map(line => ({
+				type: "view",
+				text: longJson,
+				view: { kind: "json", value: jsonValue },
+				site: expect.stringMatching(new RegExp(`:${line}$`)),
+			})),
 		],
 		[
 			"an image dict prints as a placeholder and emits the image with its metadata",
@@ -812,7 +850,14 @@ describe.skipIf(!SHOULD_RUN)("python runner subprocess", () => {
 			"Markdown objects print as their source with a markdown view",
 			lines("class Note:", "    def _repr_markdown_(self):", "        return '# Title'", "print(Note())"),
 			"# Title\n",
-			[{ type: "view", text: "# Title", view: { kind: "markdown", text: "# Title" } }],
+			[
+				{
+					type: "view",
+					text: "# Title",
+					view: { kind: "markdown", text: "# Title" },
+					site: expect.stringMatching(/:4$/),
+				},
+			],
 		],
 	];
 	it.each(displayCases)("%s", async (_, code, output, displayOutputs) => {
@@ -850,6 +895,7 @@ describe.skipIf(!SHOULD_RUN)("python runner subprocess", () => {
 							["1", "2", "b"],
 						],
 					},
+					site: expect.stringMatching(/:3$/),
 				},
 			]);
 

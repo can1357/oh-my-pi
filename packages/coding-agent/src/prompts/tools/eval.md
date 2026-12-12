@@ -79,20 +79,13 @@ No `read` needed before first use; the guide follows the first call's result (fu
 {% endfor %}
 {% endif %}
 </namespaces>
-{% for inlinePrelude in inlinePreludes %}
-
-<{{ inlinePrelude.name }}>
-Global `{{ inlinePrelude.name }}`, documented here in full (no `read` needed):
-{{ inlinePrelude.documentation }}
-</{{ inlinePrelude.name }}>
-{% endfor %}
 {% endif %}
 
 <critical>
 NEVER repeat successful setup. Kernel-loss notice means reload setup.
 </critical>
 
-{% if autoBackgroundEnabled %}
+{% if timedPromotion %}
 Long cells may auto-background and deliver later; the kernel stays busy.
 `timeout: 0` disables the cell deadline, not the foreground wait.
 {% endif %}

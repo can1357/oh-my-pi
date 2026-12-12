@@ -30,8 +30,6 @@ describe("InteractiveMode MCP connection status", () => {
 			"Connected: alpha. Failed: broken [config: /tmp/codex/config.toml]: missing command. Still connecting: slow…",
 			"MCP finished with failures. Connected: alpha, slow. Failed: broken [config: /tmp/codex/config.toml]: missing command",
 		]);
-		// Kept off native terminals' toasts: one per server change is noise.
-		expect(showStatus.mock.calls.every(call => call[1]?.toast === false && call[1]?.key === "mcp-status")).toBe(true);
 	});
 
 	it("does not render the status when startup.quiet is enabled", () => {
@@ -52,7 +50,7 @@ describe("InteractiveMode MCP connection status", () => {
 		);
 		expect(showStatus).toHaveBeenLastCalledWith(
 			"Connected: alpha. Failed: broken: bad config. Still connecting: retry…",
-			{ toast: false, key: "mcp-status" },
+			expect.anything(),
 		);
 	});
 

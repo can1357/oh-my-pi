@@ -33,7 +33,7 @@ import type {
 	TerminalDriver,
 } from "../driver/contract";
 import { dropCutImages, holdsImage } from "../driver/images/anchor";
-import { DEFAULT_CELL } from "../driver/images/fit";
+import { DEFAULT_CELL, layoutCell } from "../driver/images/fit";
 import type { TerminalImages } from "../driver/images/store";
 import { KITTY_PLACEHOLDER } from "../driver/images/kitty";
 import { clipViewportImages, maskOverlayImages } from "../driver/images/viewport";
@@ -277,9 +277,10 @@ interface Placed {
 }
 
 /**
- * The paint seam over a driver's image store: its rows, measured in the
- * terminal's reported cell size (a default until the terminal reports one),
- * and whether an image is still being prepared.
+ * The paint seam over a driver's image store: its rows, the layout cell (the
+ * reported cell reshaped to the displayed cell's aspect), the raster cell
+ * (the reported cell; a default until the terminal reports one), and whether
+ * an image is still being prepared.
  */
 export function driverImages(
 	images: Pick<TerminalImages, "rows" | "pending">,
@@ -287,7 +288,11 @@ export function driverImages(
 ): PaintImages {
 	return {
 		rows: (source, request) => images.rows(source, request),
-		cell: () => capabilities().cell ?? DEFAULT_CELL,
+		cell: () => {
+			const caps = capabilities();
+			return layoutCell(caps.cell ?? DEFAULT_CELL, caps.cellAspect);
+		},
+		rasterCell: () => capabilities().cell ?? DEFAULT_CELL,
 		pending: () => images.pending(),
 	};
 }
@@ -823,6 +828,11 @@ export class TermBackend {
 		this.#frame = setTimeout(() => this.renderNow(), wait);
 	}
 
+	/** Present the frame a change scheduled now instead of at its timer; nothing when none is pending. */
+	presentPending(): void {
+		if (this.#frameRequested) this.renderNow();
+	}
+
 	/** Paint and present a frame now. */
 	renderNow(): void {
 		if (!this.#running) return;
@@ -1123,7 +1133,7 @@ export class TermBackend {
 			const fullscreenSession = !flush && screen === "fullscreen";
 			const restore =
 				fullscreenSession && this.#options.images
-					? maskOverlayImages(rows, top, block.rows.length, left, overlayCols, this.#options.images.cell().w)
+					? maskOverlayImages(rows, top, block.rows.length, left, overlayCols, this.#options.images.rasterCell().w)
 					: undefined;
 			composite(rows, block, top, left, width, fullscreenSession);
 			restore?.();
@@ -1710,7 +1720,7 @@ export class TermBackend {
 			if (this.#options.images) {
 				const from = Math.max(0, -top);
 				const to = Math.min(block.rows.length, content - top);
-				clipViewportImages(window, top + from, block.rows, from, to, this.#options.images.cell().h);
+				clipViewportImages(window, top + from, block.rows, from, to, this.#options.images.rasterCell().h);
 			}
 			if (block.cursor && this.#surface.focused()) {
 				const row = top + block.cursor.row;

@@ -765,6 +765,24 @@ describe("AskTool booldeck deck", () => {
 		]);
 	});
 
+	it("lists each card's note under its verdict, a skipped card's without a value", async () => {
+		const notes = [
+			{ name: "n_plus_one", question: "N+1 queries in /orders", option: "Fix", value: true, text: "list only" },
+			{ name: "flaky", question: "Flaky upload test", option: "Skip", text: "needs a repro" },
+		];
+		const formDialog = vi.fn<FormDialog>(async () => ({ data: { n_plus_one: true }, notes }));
+		const result = await new AskTool(createSession()).execute(
+			"call-deck-notes",
+			{ html: DECK_FORM },
+			undefined,
+			undefined,
+			createContext({ formDialog }),
+		);
+		expect(text(result)).toBe(
+			`User answers:\n${JSON.stringify({ n_plus_one: true }, null, 2)}\nOption notes:\n- N+1 queries in /orders: Fix [n_plus_one=true] — list only\n- Flaky upload test: Skip [flaky] — needs a repro`,
+		);
+	});
+
 	it("asks card by card without a form surface, the first card titled with the form's text", async () => {
 		const titles: string[] = [];
 		const picks = ["Fix", "Skip", "Ignore"];

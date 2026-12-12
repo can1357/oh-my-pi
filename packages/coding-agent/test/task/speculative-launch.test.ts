@@ -94,7 +94,7 @@ describe("task speculative launch", () => {
 		const manager = createManager();
 		const tool = await TaskTool.create(
 			taskSession(
-				{ "async.enabled": true, "task.batch": true },
+				{ "task.batch": true },
 				{
 					asyncJobManager: manager,
 					getAgentId: () => null,
@@ -208,7 +208,7 @@ describe("discarded speculative launch", () => {
 		const manager = createManager();
 		const tool = await TaskTool.create(
 			taskSession(
-				{ "async.enabled": true, "task.batch": true },
+				{ "task.batch": true },
 				{
 					asyncJobManager: manager,
 					getAgentId: () => "Main",

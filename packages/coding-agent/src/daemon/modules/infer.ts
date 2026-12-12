@@ -397,9 +397,11 @@ export class InferConnection<Req extends { id: string }, Res extends { type: str
 	constructor(spec: () => Promise<InferOpenSpec>, onMessage: (message: Res) => void, onClose: (error: Error) => void) {
 		this.#onMessage = onMessage;
 		this.#onClose = onClose;
-		void this.#connect(spec).catch((error: unknown) =>
-			this.#end(error instanceof Error ? error : new Error(String(error))),
-		);
+		// `spec` runs after construction returns: callers' callbacks may reference the
+		// binding this constructor initializes (TDZ if invoked synchronously).
+		void Promise.resolve()
+			.then(() => this.#connect(spec))
+			.catch((error: unknown) => this.#end(error instanceof Error ? error : new Error(String(error))));
 		this.#armLinger();
 	}
 
