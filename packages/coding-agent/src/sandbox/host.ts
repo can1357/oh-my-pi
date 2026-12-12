@@ -28,6 +28,9 @@ import {
 	type ShellCommandRequest,
 	type ShellCommandResult,
 	type ShellCommands,
+	type HeldProcess,
+	type ShellJobEvent,
+	type ShellJobInfo,
 	type ShellFilesystem,
 	type ShellFsRequest,
 	type ShellFsResponse,
@@ -46,6 +49,7 @@ import {
 	encodeHostMessage,
 	type HostCommandOutcome,
 	type HostEvent,
+	type HostJobInfo,
 	type HostFileIdentity,
 	type HostRequest,
 	type HostResults,
@@ -59,13 +63,13 @@ import { killDescendants } from "./process";
 
 /** Cadence of the trace/pid poll while a run is in flight (matches `bash-executor`'s trace poll). */
 const RUN_POLL_MS = 80;
+/** Cadence of the held-externals push for idle shells that hold something or have live units. */
+const HELD_POLL_MS = 500;
 
 type RunRequest = Extract<HostRequest, { op: "shell.run" }>;
 type PtyStartRequest = Extract<HostRequest, { op: "pty.start" }>;
-type DispatchRequest = Exclude<
-	HostRequest,
-	{ op: "pty.write" | "pty.resize" | "fs.reply" | "cmd.reply" | "pty.start" | "call.abort" }
->;
+/** Requests with a reply, except `pty.start`, which answers on its own once the PTY started. */
+type DispatchRequest = Exclude<Extract<HostRequest, { id: number }>, { op: "pty.start" }>;
 
 /**
  * The proxy variables the backend sets or strips in this host's environment (`HTTP_PROXY`,
@@ -164,6 +168,13 @@ class SandboxHost {
 	#touch: Promise<HostTouch | undefined> | undefined;
 	#nextFsReq = 0;
 	#nextCmdReq = 0;
+	/** Per shell, the tracked units reported to the parent that have neither settled nor been released. */
+	readonly #units = new Map<number, Set<number>>();
+	/** Per shell, the held externals last sent (non-empty lists only). */
+	readonly #held = new Map<number, HeldProcess[]>();
+	readonly #heldTimer = setInterval(() => {
+		for (const id of new Set([...this.#units.keys(), ...this.#held.keys()])) this.#pushHeld(id);
+	}, HELD_POLL_MS).unref();
 
 	send(event: HostEvent): void {
 		this.#out.write(encodeHostMessage(event));
@@ -198,6 +209,16 @@ class SandboxHost {
 			case "call.abort":
 				this.#aborts.get(message.target)?.abort();
 				return;
+			case "shell.jobCancel":
+				this.#shells.get(message.shell)?.cancelJob(message.token);
+				return;
+			case "shell.jobRelease":
+				this.#shells.get(message.shell)?.releaseJob(message.token);
+				this.#forgetUnit(message.shell, message.token);
+				return;
+			case "shell.jobWatch":
+				this.#shells.get(message.shell)?.watchJobOutput(message.token, message.on);
+				return;
 			case "pty.start":
 				this.#startPty(message);
 				return;
@@ -211,6 +232,7 @@ class SandboxHost {
 	 * so this process exiting would not take them along); the process exits right after.
 	 */
 	async shutdown(): Promise<void> {
+		clearInterval(this.#heldTimer);
 		for (const pty of this.#ptys.values()) {
 			try {
 				pty.kill();
@@ -243,6 +265,60 @@ class SandboxHost {
 		}
 		this.#out.write(line);
 		this.#out.flush();
+	}
+
+	#track(id: number, shell: Shell): null {
+		this.#shells.set(id, shell);
+		// By id, never the Shell: the native TSFN holds this closure; capturing the Shell would block its kill-on-drop.
+		shell.onJobEvent((error, event) => {
+			if (!error) this.#jobEvent(id, event);
+		});
+		return null;
+	}
+
+	#jobEvent(id: number, event: ShellJobEvent): void {
+		const shell = this.#shells.get(id);
+		if (!shell) return;
+		let children: HostJobInfo[] | undefined;
+		if (event.kind === "settled") {
+			this.#forgetUnit(id, event.token);
+			children = event.children && this.#jobInfos(id, shell, event.children);
+		}
+		this.send({ ev: "shell.job", shell: id, event: { ...event, children } });
+	}
+
+	/** A shell without live units leaves {@link #units}, so the held poll stops for it once it holds nothing. */
+	#forgetUnit(id: number, token: number): void {
+		const units = this.#units.get(id);
+		if (units?.delete(token) && units.size === 0) this.#units.delete(id);
+	}
+
+	/** `jobs` with their streams as of now; the live ones join the shell's {@link #units}. */
+	#jobInfos(id: number, shell: Shell, jobs: ShellJobInfo[]): HostJobInfo[] {
+		return jobs.map(job => {
+			if (shell.jobExit(job.token) === null) {
+				let units = this.#units.get(id);
+				if (!units) this.#units.set(id, (units = new Set()));
+				units.add(job.token);
+			}
+			return { ...job, streams: shell.jobStreams(job.token)?.list() ?? [] };
+		});
+	}
+
+	/** Sends `shell.held` when what shell `id` holds changed since the last push. */
+	#pushHeld(id: number): void {
+		const shell = this.#shells.get(id);
+		if (!shell) return;
+		const held = shell.heldProcesses();
+		const last = this.#held.get(id) ?? [];
+		if (
+			held.length === last.length &&
+			held.every((p, i) => p.pid === last[i].pid && p.job === last[i].job && p.detached === last[i].detached)
+		)
+			return;
+		if (held.length > 0) this.#held.set(id, held);
+		else this.#held.delete(id);
+		this.send({ ev: "shell.held", shell: id, held });
 	}
 
 	#shell(id: number): Shell {
@@ -286,11 +362,9 @@ class SandboxHost {
 	async #dispatch(message: DispatchRequest): Promise<HostResults[keyof HostResults]> {
 		switch (message.op) {
 			case "shell.create":
-				this.#shells.set(message.shell, new Shell(message.options));
-				return null;
+				return this.#track(message.shell, new Shell(message.options));
 			case "shell.fork":
-				this.#shells.set(message.shell, this.#shell(message.from).fork());
-				return null;
+				return this.#track(message.shell, this.#shell(message.from).fork());
 			case "shell.adopt":
 				return this.#shell(message.shell).adopt(this.#shell(message.from));
 			case "shell.run":
@@ -300,11 +374,19 @@ class SandboxHost {
 				return null;
 			case "shell.jobs":
 				return this.#shell(message.shell).liveBackgroundJobCount();
-			case "shell.held":
-				return this.#shell(message.shell).heldProcesses();
+			case "shell.jobScan":
+				return (await this.#shell(message.shell).jobStreams(message.token)?.scan()) ?? null;
+			case "shell.jobLines":
+				return (
+					(await this.#shell(message.shell)
+						.jobStreams(message.token)
+						?.readLines(message.stream, message.request)) ?? null
+				);
 			case "shell.dispose":
 				// Dropping the last reference tears the session down (kill-on-drop), as in the parent.
 				this.#shells.delete(message.shell);
+				this.#units.delete(message.shell);
+				this.#held.delete(message.shell);
 				return null;
 			case "pty.kill":
 				this.#ptys.get(message.pty)?.kill();
@@ -387,6 +469,8 @@ class SandboxHost {
 				pids = live;
 				this.send({ ev: "shell.pids", id, pids });
 			}
+			// Before the reply too (the final poll): the parent's held mirror is current once the run settles.
+			this.#pushHeld(message.shell);
 		};
 		const touched = message.fs?.touch;
 		const touch = touched ? await (this.#touch ??= startTouch()) : undefined;
@@ -411,7 +495,7 @@ class SandboxHost {
 		const { fs, shell: shellId } = message;
 		const filesystem = this.#requestFilesystem(message);
 		try {
-			return await shell.run(
+			const result = await shell.run(
 				{
 					...message.run,
 					env,
@@ -430,12 +514,15 @@ class SandboxHost {
 								}
 							: undefined,
 					},
-					commands: message.commands ? this.#bridgeCommands(id, message.commands) : undefined,
+					commands: message.commands ? this.#bridgeCommands(id, shellId, message.commands) : undefined,
+					observeJobs: message.jobs !== undefined,
+					jobLimit: message.jobs?.limit,
 				},
 				(error, chunk) => {
 					if (!error) this.send({ ev: "shell.chunk", id, data: chunk });
 				},
 			);
+			return { ...result, jobs: this.#jobInfos(shellId, shell, result.jobs) };
 		} finally {
 			if (route) touch?.owner.revoke(route);
 			clearInterval(timer);
@@ -460,13 +547,15 @@ class SandboxHost {
 	}
 
 	/** Session tool commands of run `id`, each invocation answered by the parent (`cmd.request` → `cmd.reply`). */
-	#bridgeCommands(id: number, names: string[]): ShellCommands {
+	#bridgeCommands(id: number, shell: number, names: string[]): ShellCommands {
 		return {
 			names,
 			handler: async (request: ShellCommandRequest): Promise<ShellCommandResult> => {
 				const req = ++this.#nextCmdReq;
 				const { promise, resolve } = Promise.withResolvers<HostCommandOutcome>();
 				this.#cmdReplies.set(req, resolve);
+				// In-call adoption (`o2ctl services add x $!`) looks the pid up in the parent's held mirror.
+				this.#pushHeld(shell);
 				this.send({ ev: "cmd.request", id, req, request });
 				const outcome = await promise;
 				if (!outcome.ok) throw new Error(outcome.error);

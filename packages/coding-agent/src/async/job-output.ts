@@ -1,9 +1,12 @@
-import type { PipeStreamInfo, PipeStreams, Shell } from "@oh-my-pi/pi-natives";
+import type { PipeStreamInfo, PipeStreams } from "@oh-my-pi/pi-natives";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { replaceTabs } from "../utils/text-width";
 import type { AsyncJob } from "./job-manager";
 
 export type JobOutputKind = "output" | "pipe" | "file";
+
+/** What a job's streams are read through: a native `PipeStreams`, or a sandbox host's over RPC. */
+export type JobStreamSource = Pick<PipeStreams, "list" | "scan" | "readLines">;
 
 export interface JobOutputStreamInfo {
 	readonly id: number;
@@ -260,7 +263,7 @@ function streamInfo(info: PipeStreamInfo, sanitize?: Sanitizer): JobOutputStream
 
 function outputSet(
 	primary: LineJournal | undefined,
-	native: () => PipeStreams | null | undefined,
+	native: () => JobStreamSource | null | undefined,
 	sanitize?: Sanitizer,
 ): JobOutputSet {
 	return {
@@ -279,7 +282,11 @@ function outputSet(
 	};
 }
 
-export function shellJobOutputs(shell: Shell, token: number, sanitize?: Sanitizer): JobOutputSet {
+export function shellJobOutputs(
+	shell: { jobStreams(token: number): JobStreamSource | null },
+	token: number,
+	sanitize?: Sanitizer,
+): JobOutputSet {
 	return outputSet(undefined, () => shell.jobStreams(token), sanitize);
 }
 
