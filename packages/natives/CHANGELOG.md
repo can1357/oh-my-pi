@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed Windows `setValue` writing a WinForms or classic Win32 text field or combo box whose top-level window is disabled (a form behind its modal dialog, for instance): the app's handler ran and the call returned success. It now throws `InputFailed` with nothing written.
+
 ## [19.5.1] - 2026-12-11
 
 ### Added
