@@ -17,6 +17,7 @@ import type {
 	ToolResultMessage,
 	UserMessage,
 	VideoDataContent,
+	VideoReferenceContent,
 } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 function reader(provider: string, id: string, api: Model["api"] = "openai-completions"): Model {
@@ -367,5 +368,59 @@ describe("audio and video media tokenization", () => {
 		);
 		expect(imageSupOut.prunedCount).toBe(1);
 		expect(oldImageResult.content).toEqual([{ type: "text", text: "[Superseded by a newer read of this file]" }]);
+	});
+
+	test("prices VideoReferenceContent by wire mode and avoids double-counting fileMention contact sheets", () => {
+		const astra = buildModel({
+			id: "gpt-6.3-astra",
+			name: "gpt-6.3-astra",
+			api: "openai-responses",
+			provider: "openai",
+			baseUrl: "https://api.openai.com/v1",
+			reasoning: true,
+			input: ["text", "image", "audio"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 1_000_000,
+			maxTokens: 65_536,
+			compat: { supportsVideoRead: true },
+		});
+		const claude = reader("anthropic", "claude-sonnet-4-6", "anthropic-messages");
+		const preview: ImageContent = { type: "image", data: "cG5n", mimeType: "image/png" };
+		const videoRef: VideoReferenceContent = {
+			type: "video",
+			videoId: "vid_1",
+			sourcePath: "/tmp/clip.mp4",
+			mimeType: "video/mp4",
+			preview,
+			metadata: { durationSeconds: 5, hasAudio: true },
+		};
+		const geminiTok = new Tokenizer(gemini);
+		const astraTok = new Tokenizer(astra);
+		const claudeTok = new Tokenizer({ ...claude, input: ["text", "image"] });
+		expect(geminiTok.countsAlike(astra)).toBe(false);
+
+		const baseMsg: UserMessage = { role: "user", content: [], timestamp: 1 };
+		const refMsg: UserMessage = { role: "user", content: [videoRef], timestamp: 1 };
+		expect(geminiTok.countMessage(refMsg) - geminiTok.countMessage(baseMsg)).toBe(5 * (263 + 32));
+		expect(astraTok.countMessage(refMsg) - astraTok.countMessage(baseMsg)).toBe(0);
+		expect(claudeTok.countMessage(refMsg) - claudeTok.countMessage(baseMsg)).toBe(
+			claudeTok.imageTokens(undefined, undefined),
+		);
+
+		const baseMention = {
+			role: "fileMention",
+			files: [{ path: "clip.mp4", content: "" }],
+			timestamp: 1,
+		} as unknown as AgentMessage;
+		const dualMention = {
+			role: "fileMention",
+			files: [{ path: "clip.mp4", content: "", image: preview, video: videoRef }],
+			timestamp: 1,
+		} as unknown as AgentMessage;
+		expect(geminiTok.countMessage(dualMention) - geminiTok.countMessage(baseMention)).toBe(5 * (263 + 32));
+		expect(astraTok.countMessage(dualMention) - astraTok.countMessage(baseMention)).toBe(0);
+		expect(claudeTok.countMessage(dualMention) - claudeTok.countMessage(baseMention)).toBe(
+			claudeTok.imageTokens(undefined, undefined),
+		);
 	});
 });

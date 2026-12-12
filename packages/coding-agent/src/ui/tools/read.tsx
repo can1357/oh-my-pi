@@ -17,6 +17,7 @@ import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
 import { splitUrlScheme } from "../../internal-urls/url-scheme";
 import { type ReadToolDetails, readSelectorRangeStart, splitPathAndSel } from "../../tools/details/read";
+import { ternMediaKind } from "../../tools/tern-media";
 import {
 	formatArtifactErrorNotice,
 	formatFullOutputReference,
@@ -28,7 +29,7 @@ import type { ToolActivity, ToolHead, ToolPresenter, ToolResult, ToolView, ToolV
 import { resultText } from "./default";
 import { fileHref, pendingLinkPath } from "./file-common";
 import { READ_IMAGE_ROLE } from "../transcript/image-links";
-import { InlineMedia, inlineImageTerm } from "../transcript/messages/image";
+import { InlineMedia, inlineImageTerm, inlineMediaMaxFor } from "../transcript/messages/image";
 import { imageSize } from "../transcript/tool-block";
 import { isReadableUrlPath, readUrlPresenter } from "./read-url";
 import { registerToolPresenter } from "./registry";
@@ -425,7 +426,13 @@ function readResult(result: ToolResult<ReadToolDetails>, state: ToolViewState, a
 	const split = splitTarget(rawPath);
 	const warnings = readWarnings(details);
 	const mediaPath = details?.mediaPath;
-	const media = mediaPath && nativeSupports("media") ? <InlineMedia nodeKey="media" path={mediaPath} /> : undefined;
+	const isAudio = Boolean(
+		details?.contentType?.startsWith("audio/") || (mediaPath && ternMediaKind(mediaPath) === "audio"),
+	);
+	const media =
+		mediaPath && nativeSupports("media") ? (
+			<InlineMedia nodeKey="media" path={mediaPath} max={isAudio ? () => inlineMediaMaxFor("audio") : undefined} />
+		) : undefined;
 	const image = result.content.find(
 		block => block.type === "image" && typeof (block as { data?: unknown }).data === "string",
 	) as { data: string; mimeType: string } | undefined;

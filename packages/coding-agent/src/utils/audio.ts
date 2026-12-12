@@ -8,21 +8,35 @@
  * WAV files transcode to M4A via system ffmpeg.
  */
 import * as path from "node:path";
-import type { AudioContent, Context, Message, Model, UserContentBlock } from "@oh-my-pi/pi-ai";
-import { audioFormatFromMime } from "@oh-my-pi/pi-ai/providers/openai-shared";
-import { sendsAudioInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import type {
+	AudioContent,
+	Context,
+	Message,
+	Model,
+	UserContentBlock,
+	VideoDataContent,
+	VideoReferenceContent,
+} from "@oh-my-pi/pi-ai";
+import { audioFormatFromMime, modelSupportsVideoRead } from "@oh-my-pi/pi-ai/providers/openai-shared";
+import { sendsAudioInputOnWire, sendsVideoInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { logger } from "@oh-my-pi/pi-utils";
 import { LRUCache } from "@oh-my-pi/pi-utils/lru";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { audioMimeForPath, isAudioPath, isNativeResponsesAudioMime } from "./audio-preview";
 import { blobExtensionForMediaMimeType } from "./image-format";
+import { type MediaFileSession, resolveSessionMediaPath } from "./media-file";
 import {
 	findMediaBinary,
 	formatByteSize,
 	formatDurationLong,
+	isDirectNativeVideoMime,
+	mediaCeilingBytesForModel,
 	parseMediaTimeRange,
+	probeVideo,
+	remuxVideoToMp4Buffer,
 	runFfmpeg,
 	VideoError,
+	videoMimeForPath,
 	waitForMediaProcess,
 } from "./video";
 
@@ -625,25 +639,112 @@ function candidateSupportedAudioFormats(allowed: readonly string[]): readonly ("
 	return SUPPORTED_AUDIO_TRANSCODE_TARGETS.filter(format => allowed.includes(format));
 }
 
+export interface NormalizeProviderMediaOptions {
+	sessionManager?: Partial<MediaFileSession>;
+	allowGeminiFilesUpload?: boolean;
+}
+
+type MaterializedVideoPayload = Omit<VideoDataContent, "sourcePath" | "preview">;
+const materializedVideoCache = new LRUCache<string, MaterializedVideoPayload>({
+	max: 8,
+	maxSize: 64 * 1024 * 1024,
+	sizeCalculation: payload => Math.max(1, payload.data.length),
+});
+
+async function materializeVideoReferenceBlock(
+	block: VideoReferenceContent,
+	model: Model,
+	signal: AbortSignal | undefined,
+	options: NormalizeProviderMediaOptions | undefined,
+): Promise<VideoDataContent | undefined> {
+	signal?.throwIfAborted();
+	const resolvedPath = resolveSessionMediaPath(block.sourcePath, options?.sessionManager);
+	if (!resolvedPath) return undefined;
+	try {
+		const rawCeiling = mediaCeilingBytesForModel(model, {
+			allowGeminiFilesUpload: options?.allowGeminiFilesUpload,
+		});
+		const file = Bun.file(resolvedPath);
+		const stat = await file.stat();
+		const sourceMime = block.mimeType || videoMimeForPath(resolvedPath) || "video/mp4";
+		const cacheKey = `${resolvedPath}:${stat.size}:${Math.trunc(stat.mtimeMs)}:${rawCeiling}:${sourceMime}`;
+		let payload = materializedVideoCache.get(cacheKey);
+		if (!payload) {
+			let data: string;
+			let mimeType: string;
+			if (isDirectNativeVideoMime(sourceMime) && stat.size <= rawCeiling) {
+				const bytes = await file.bytes();
+				data = Buffer.from(bytes).toBase64();
+				mimeType = sourceMime;
+			} else {
+				const remuxed = await remuxVideoToMp4Buffer(resolvedPath, rawCeiling, signal);
+				data = remuxed.buffer.toBase64();
+				mimeType = remuxed.mimeType;
+			}
+			const hasProbedDuration =
+				block.metadata?.durationSeconds !== undefined &&
+				Number.isFinite(block.metadata.durationSeconds) &&
+				block.metadata.durationSeconds > 0;
+			const probed = hasProbedDuration
+				? undefined
+				: await probeVideo(resolvedPath, signal).catch(error => {
+						if (signal?.aborted) throw error;
+						return undefined;
+					});
+			const durationSeconds = block.metadata?.durationSeconds ?? probed?.durationSec;
+			const width = block.metadata?.width ?? probed?.width;
+			const height = block.metadata?.height ?? probed?.height;
+			const hasAudio = block.metadata?.hasAudio ?? (probed ? probed.audioCodec !== undefined : undefined);
+			payload = {
+				type: "video_data",
+				data,
+				mimeType,
+				...(durationSeconds !== undefined ? { durationSeconds } : {}),
+				...(width !== undefined ? { width } : {}),
+				...(height !== undefined ? { height } : {}),
+				...(hasAudio !== undefined ? { hasAudio } : {}),
+			};
+			materializedVideoCache.set(cacheKey, payload);
+		}
+		return {
+			...payload,
+			sourcePath: block.sourcePath,
+			...(block.preview ? { preview: block.preview } : {}),
+		};
+	} catch (error) {
+		if (signal?.aborted) throw error;
+		logger.warn("video: failed to materialize video reference, keeping preview fallback", {
+			sourcePath: block.sourcePath,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return undefined;
+	}
+}
+
 /**
  * Transcode outbound `audio` blocks when a model's `compat.openaiAudioFormats`
- * declares a narrower list of accepted input_audio formats (e.g. `wav`, `mp3`).
+ * declares a narrower list (e.g. `wav`, `mp3`), and materialize `video`
+ * references into `video_data` blocks when targeting native-video models
+ * without client-side `video_read`.
  */
 export async function normalizeProviderContextMediaForModel(
 	context: Context,
 	model: Model,
 	signal?: AbortSignal,
+	options?: NormalizeProviderMediaOptions,
 ): Promise<Context> {
-	if (!sendsAudioInputOnWire(model)) return context;
-	if (model.api !== "openai-completions" && model.api !== "openrouter" && model.api !== "openai-responses") {
-		return context;
-	}
 	const allowedFormats =
-		model.compat && "openaiAudioFormats" in model.compat ? model.compat.openaiAudioFormats : undefined;
-	if (!allowedFormats || allowedFormats.length === 0) return context;
-	const targetFormats = candidateSupportedAudioFormats(allowedFormats);
-	if (targetFormats.length === 0) return context;
-
+		sendsAudioInputOnWire(model) &&
+		(model.api === "openai-completions" || model.api === "openrouter" || model.api === "openai-responses") &&
+		model.compat &&
+		"openaiAudioFormats" in model.compat
+			? model.compat.openaiAudioFormats
+			: undefined;
+	const targetFormats =
+		allowedFormats && allowedFormats.length > 0 ? candidateSupportedAudioFormats(allowedFormats) : [];
+	const normalizeAudio = allowedFormats !== undefined && targetFormats.length > 0;
+	const normalizeVideoRefs = sendsVideoInputOnWire(model) && !modelSupportsVideoRead(model);
+	if (!normalizeAudio && !normalizeVideoRefs) return context;
 	let messages: Message[] | undefined;
 	for (let messageIndex = 0; messageIndex < context.messages.length; messageIndex++) {
 		const message = context.messages[messageIndex]!;
@@ -656,12 +757,29 @@ export async function normalizeProviderContextMediaForModel(
 		let content: UserContentBlock[] | undefined;
 		for (let partIndex = 0; partIndex < message.content.length; partIndex++) {
 			const part = message.content[partIndex]!;
-			if (part.type !== "audio" || part.url || part.providerFile || !part.data || part.data.startsWith("blob:")) {
+			if (normalizeVideoRefs && part.type === "video") {
+				const materialized = await materializeVideoReferenceBlock(part, model, signal, options);
+				if (!materialized) {
+					content?.push(part);
+					continue;
+				}
+				content ??= message.content.slice(0, partIndex);
+				content.push(materialized);
+				continue;
+			}
+			if (
+				!normalizeAudio ||
+				part.type !== "audio" ||
+				part.url ||
+				part.providerFile ||
+				!part.data ||
+				part.data.startsWith("blob:")
+			) {
 				content?.push(part);
 				continue;
 			}
 			const currentFormat = audioFormatFromMime(part.mimeType);
-			if (allowedFormats.includes(currentFormat)) {
+			if (allowedFormats!.includes(currentFormat)) {
 				content?.push(part);
 				continue;
 			}

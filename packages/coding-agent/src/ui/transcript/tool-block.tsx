@@ -21,6 +21,7 @@ import {
 	getOwner,
 	isUiNode,
 	type JSXNode,
+	nativeSupports,
 	Owner,
 	onCleanup,
 	runWithOwner,
@@ -61,9 +62,9 @@ import { toolPresenter } from "../tools/registry";
 import { attachedShellVisualization } from "../../tools/shell-viz";
 import { holdSettle, settledRevision } from "../shell/transcript";
 import { type ShellFrame, presentShellScript, presentShellTrace } from "../tools/shell-viz";
-import { imageBlob, inlineImageTerm } from "./messages/image";
+import { imageBlob, InlineMedia, inlineImageTerm, inlineMediaMaxFor } from "./messages/image";
 import { presenterRows } from "./figures/presented-block";
-import { RESULT_IMAGE_ROLE } from "./image-links";
+import { mediaFileTargetFromContent, RESULT_IMAGE_ROLE } from "./image-links";
 import { providerDisplayData, providerDisplayText } from "./provider-text";
 import { ShellVizState } from "./shell-viz-state";
 import type { ToolCommandResolver } from "../tools/tool-command";
@@ -100,6 +101,7 @@ export interface ToolCallResult extends ToolResult {
 		readonly text?: string;
 		readonly data?: string;
 		readonly mimeType?: string;
+		readonly sourcePath?: string;
 		readonly durationSeconds?: number;
 		readonly width?: number;
 		readonly height?: number;
@@ -382,9 +384,11 @@ export class ToolCall {
 			let view = call;
 			if (result) {
 				// The generic card names hidden images in its output; presenters get the result as it is.
+				const replaceImages = !this.#showImages();
+				const replaceMedia = replaceImages || !nativeSupports("media");
 				const shown =
 					by === defaultPresenter
-						? withImagesAsText(result, { images: !this.#showImages(), media: true })
+						? withImagesAsText(result, { images: replaceImages, media: replaceMedia })
 						: result;
 				const outcome = by.result?.(shown, state, args);
 				view = by.merge ? (outcome ?? call) : combineViews(call, outcome);
@@ -1052,7 +1056,7 @@ export function toolNodeProps(input: ToolNodeInput): ToolNodeProps {
 }
 
 /** A result's images as `image` nodes (shown under the body while images are on). */
-function imageNodes(result: ToolCallResult | undefined): JSXNode {
+function imageNodes(result: ToolCallResult | undefined): JSXNode[] {
 	return resultImages(result).map((image, index) => {
 		const bytes = Buffer.from(image.data, "base64");
 		const size = imageSize(bytes);
@@ -1067,6 +1071,30 @@ function imageNodes(result: ToolCallResult | undefined): JSXNode {
 			/>
 		);
 	});
+}
+
+interface ResultMedia {
+	readonly kind: "video" | "audio";
+	readonly path: string;
+}
+
+function resultMedia(result: ToolCallResult | undefined): ResultMedia[] {
+	if (!result || !nativeSupports("media")) return [];
+	const fallbackSource = readMediaPath(result.details);
+	const out: ResultMedia[] = [];
+	for (const block of result.content) {
+		if (block.type !== "audio" && block.type !== "video_data") continue;
+		const mediaPath = mediaFileTargetFromContent(block, fallbackSource);
+		if (!mediaPath) continue;
+		out.push({ kind: block.type === "video_data" ? "video" : "audio", path: mediaPath });
+	}
+	return out;
+}
+
+function mediaNodes(result: ToolCallResult | undefined): JSXNode[] {
+	return resultMedia(result).map((item, index) => (
+		<InlineMedia nodeKey={`media${index}`} path={item.path} max={() => inlineMediaMaxFor(item.kind)} />
+	));
 }
 
 /** Compact rows of an extension presenter, as the body text. */
@@ -1113,8 +1141,11 @@ export function ToolBlock(props: { readonly call: ToolCall }): JSXNode {
 			const props = untrack(node.props);
 			return "path" in props && props.path === readMediaPath(facts.result()?.details);
 		});
-		const images = facts.showImages() && !drawsImages ? imageNodes(facts.result()) : undefined;
-		return [view?.body, images];
+		const nodes =
+			facts.showImages() && !drawsImages
+				? [...imageNodes(facts.result()), ...mediaNodes(facts.result())]
+				: undefined;
+		return [view?.body, nodes];
 	});
 	const bodyNodes = structural(() => flattenNodes(body()));
 	const imageLinks = computed(() => imagePlaceholderLinks(facts.result()));

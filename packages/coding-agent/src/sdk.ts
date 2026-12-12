@@ -112,6 +112,7 @@ import "./discovery";
 import { LiveImageUrlService } from "./blob-broker/live-service";
 import { resolveProviderFileCredential } from "./blob-broker/provider-file-credential";
 import { wrapStreamFnWithBlobUrlFallback } from "./blob-broker/stream-fallback";
+import { isGeminiFilesUploadEnabled } from "./blob-broker/settings";
 import { initializeWithSettings } from "./discovery";
 import { setInvocationConfiguredExtensions, withOmpExtensionRootScope } from "./discovery/omp-extension-roots";
 import { disposeVmContextsByOwner } from "./eval/js/context-manager";
@@ -5325,7 +5326,10 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					transformModel,
 					!cfgImagesNoAutoResize.get(settings),
 				);
-				transformed = await normalizeProviderContextMediaForModel(transformed, transformModel, signal);
+				transformed = await normalizeProviderContextMediaForModel(transformed, transformModel, signal, {
+					sessionManager,
+					allowGeminiFilesUpload: isGeminiFilesUploadEnabled(settings),
+				});
 				// After the model-specific normalizers: they carry better wording for the
 				// cases they own (STB WebP), so this stays the backstop for everything
 				// else, and it runs before the blob broker uploads any of these bytes.

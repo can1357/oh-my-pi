@@ -2,7 +2,15 @@ import { afterAll, beforeAll, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import type { AudioContent, Context, Model, VideoDataContent } from "@oh-my-pi/pi-ai";
+import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
+import type {
+	AudioContent,
+	Context,
+	ImageContent,
+	Model,
+	VideoDataContent,
+	VideoReferenceContent,
+} from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { LiveImageUrlService } from "@oh-my-pi/pi-coding-agent/blob-broker/live-service";
@@ -16,6 +24,10 @@ import { resolveBlobRefsInEntriesSync } from "@oh-my-pi/pi-coding-agent/session/
 import { prepareEntryForPersistence } from "@oh-my-pi/pi-coding-agent/session/session-persistence";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
+import { renderAttachmentSourceNotice } from "@oh-my-pi/pi-coding-agent/session/attachment-source-notice";
+import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { toRestoredQueuedMessage } from "@oh-my-pi/pi-coding-agent/session/queued-messages";
+import { tagImageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
 import {
 	MediaSizeLimitError,
 	normalizeProviderContextMediaForModel,
@@ -327,6 +339,103 @@ describe.skipIf(!hasFfmpeg)("audio utils and ReadTool audio/video contracts", ()
 
 		await expect(sliceAudioBuffer(mp3Path, 0, 1, 64)).rejects.toThrow(/exceeds/);
 		await expect(sliceVideoBuffer(mp4Path, 0, 1, 64)).rejects.toThrow(/exceeds/);
+	});
+
+	it("materializes video attachments for native video models, preserves gpt-6.3-astra references, and falls back to contact sheets", async () => {
+		const preview: ImageContent = { type: "image", data: "cG5n", mimeType: "image/png" };
+		const meta = await probeVideo(mp4Path);
+		const tagged = tagImageAttachmentSource(preview, mp4Path, "video", {
+			metadata: {
+				durationSeconds: meta.durationSec,
+				width: meta.width,
+				height: meta.height,
+				sourceFps: meta.fps,
+				hasAudio: meta.audioCodec !== undefined,
+			},
+		});
+		const notice = renderAttachmentSourceNotice(tagged, 1);
+		expect(notice?.details.videoMetadata?.durationSeconds).toBeGreaterThan(3);
+		const history: AgentMessage[] = [
+			{
+				role: "custom",
+				customType: notice!.customType,
+				content: notice!.content,
+				details: notice!.details,
+				display: false,
+				attribution: "user",
+				timestamp: 1,
+			},
+			{
+				role: "user",
+				content: [{ type: "text", text: "Check clip" }, tagged],
+				timestamp: 2,
+			},
+		];
+
+		const gemini = geminiModel();
+		const geminiLlm = convertToLlm(history, gemini);
+		const materialized = await normalizeProviderContextMediaForModel({ messages: geminiLlm }, gemini);
+		const gemUser = materialized.messages.find(m => m.role === "user");
+		expect(gemUser && Array.isArray(gemUser.content) ? gemUser.content[1] : undefined).toMatchObject({
+			type: "video_data",
+			mimeType: "video/mp4",
+			sourcePath: mp4Path,
+			preview,
+			hasAudio: true,
+		});
+
+		const astra = buildModel({
+			id: "gpt-6.3-astra",
+			name: "gpt-6.3-astra",
+			api: "openai-responses",
+			provider: "openai",
+			baseUrl: "https://api.openai.com/v1",
+			reasoning: true,
+			input: ["text", "image", "audio"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 1_000_000,
+			maxTokens: 65_536,
+			compat: { supportsVideoRead: true },
+		});
+		const astraNormalized = await normalizeProviderContextMediaForModel(
+			{ messages: convertToLlm(history, astra) },
+			astra,
+		);
+		const astraUser = astraNormalized.messages.find(m => m.role === "user");
+		expect(astraUser && Array.isArray(astraUser.content) ? astraUser.content[1] : undefined).toMatchObject({
+			type: "video",
+			sourcePath: mp4Path,
+			preview,
+		});
+
+		const claude = buildModel({
+			id: "claude-sonnet-4-6",
+			name: "claude-sonnet-4-6",
+			api: "anthropic-messages",
+			provider: "anthropic",
+			baseUrl: "https://api.anthropic.com",
+			reasoning: true,
+			input: ["text", "image"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 16_384,
+		});
+		const claudeLlm = convertToLlm(history, claude);
+		const claudeUser = claudeLlm.find(m => m.role === "user");
+		expect(claudeUser && Array.isArray(claudeUser.content) ? claudeUser.content[1] : undefined).toEqual(tagged);
+
+		// Missing backing file leaves VideoReferenceContent + preview untouched so vision-guard degrades cleanly.
+		const missingRef: VideoReferenceContent = {
+			type: "video",
+			videoId: "vid_missing",
+			sourcePath: path.join(testDir, "missing.mp4"),
+			mimeType: "video/mp4",
+			preview,
+		};
+		const missingCtx: Context = {
+			messages: [{ role: "user", content: [{ type: "text", text: "watch" }, missingRef], timestamp: 3 }],
+		};
+		expect(await normalizeProviderContextMediaForModel(missingCtx, gemini)).toBe(missingCtx);
 	});
 
 	it("remuxes non-mp4 containers, transcodes oversized lossless audio, and excludes attached_pic streams", async () => {
@@ -868,5 +977,24 @@ describe("session persistence for native media", () => {
 		} finally {
 			await removeWithRetries(tempDir);
 		}
+	});
+});
+
+describe("queued audio restore contract", () => {
+	it("restores audio blocks and metadata via toRestoredQueuedMessage", () => {
+		const audio: AudioContent = {
+			type: "audio",
+			data: Buffer.from("audio").toBase64(),
+			mimeType: "audio/mpeg",
+			durationSeconds: 3,
+		};
+		const restored = toRestoredQueuedMessage({
+			role: "user",
+			content: [audio],
+			timestamp: 1,
+		});
+		expect(restored.text).toBe("[Audio]");
+		expect(restored.richText).toEqual([{ type: "audio", n: 1 }]);
+		expect(restored.audios).toEqual([audio]);
 	});
 });

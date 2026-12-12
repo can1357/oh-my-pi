@@ -1,10 +1,19 @@
-import type { Api, AssistantMessage, AudioContent, ImageContent, Model, VideoDataContent } from "@oh-my-pi/pi-ai";
+import type {
+	Api,
+	AssistantMessage,
+	AudioContent,
+	ImageContent,
+	Model,
+	VideoDataContent,
+	VideoReferenceContent,
+} from "@oh-my-pi/pi-ai";
 import {
 	NON_AUDIO_PLACEHOLDER,
 	NON_VIDEO_PLACEHOLDER,
 	sendsAudioInputOnWire,
 	sendsVideoInputOnWire,
 } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { modelSupportsVideoRead } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { renderDemotedThinking } from "@oh-my-pi/pi-ai/dialect/demotion";
 import { isFactoryDroidGeminiWire, keepsFactoryGeminiReasoning } from "@oh-my-pi/pi-ai/providers/factory-droid/gemini";
 import { ollamaChatDropsOwnThinking } from "@oh-my-pi/pi-ai/providers/ollama";
@@ -236,6 +245,20 @@ function isVideoContentBlock(value: unknown): value is VideoDataContent {
 		typeof value.mimeType === "string"
 	);
 }
+function isVideoReferenceBlock(value: unknown): value is VideoReferenceContent {
+	return isRecord(value) && value.type === "video" && typeof value.sourcePath === "string";
+}
+
+function estimateVideoReferenceTokens(block: VideoReferenceContent, rates: MediaTokenization): number {
+	const probedDuration =
+		typeof block.metadata?.durationSeconds === "number" &&
+		Number.isFinite(block.metadata.durationSeconds) &&
+		block.metadata.durationSeconds > 0
+			? block.metadata.durationSeconds
+			: UNKNOWN_REFERENCE_MEDIA_DURATION_SEC;
+	const perSec = rates.videoTokensPerSec + (block.metadata?.hasAudio === false ? 0 : rates.videoAudioTokensPerSec);
+	return Math.ceil(probedDuration * perSec);
+}
 
 function modelHonorsVideoClipOffsets(model: TokenizerModel | null | undefined): boolean {
 	return (
@@ -455,6 +478,7 @@ export class Tokenizer {
 	readonly #mediaTokenizationKey: string;
 	readonly #countsAudio: boolean;
 	readonly #countsVideo: boolean;
+	readonly #supportsVideoRead: boolean;
 	readonly #reasoningReader: ModelIdentity | undefined;
 	/** The counted model's identity, set even when filtering leaves no reasoning reader. */
 	readonly #model: ModelIdentity | undefined;
@@ -515,6 +539,7 @@ export class Tokenizer {
 		this.#mediaTokenizationKey = mediaTokenizationKeyForModel(model);
 		this.#countsAudio = modelCountsAudioOnWire(model);
 		this.#countsVideo = modelCountsVideoOnWire(model);
+		this.#supportsVideoRead = Boolean(model && modelSupportsVideoRead(model as Model));
 		this.#honorsVideoClipOffsets = modelHonorsVideoClipOffsets(model);
 		this.#reasoningReader = reasoningReplayReader(model);
 		this.#model = modelIdentity(model);
@@ -682,6 +707,11 @@ export class Tokenizer {
 		return this.#countAssistantWithOpaqueReplay(message, plan, excludeEncryptedReasoning, latestTurn);
 	}
 
+	#videoFallbackTokens(preview: ImageContent | undefined): number {
+		if (preview) return this.imageTokens(base64ImageSize(preview.data), preview.detail);
+		return this.countTokens(NON_VIDEO_PLACEHOLDER);
+	}
+
 	#priceMediaBlock(block: unknown): number {
 		if (isAudioContentBlock(block)) {
 			return this.#countsAudio
@@ -692,6 +722,11 @@ export class Tokenizer {
 			return this.#countsVideo
 				? estimateMediaBlockTokens(block, this.#mediaTokenization, this.#honorsVideoClipOffsets)
 				: this.countTokens(NON_VIDEO_PLACEHOLDER);
+		}
+		if (isVideoReferenceBlock(block)) {
+			if (this.#supportsVideoRead) return 0;
+			if (this.#countsVideo) return estimateVideoReferenceTokens(block, this.#mediaTokenization);
+			return this.#videoFallbackTokens(block.preview);
 		}
 		return 0;
 	}
@@ -710,6 +745,18 @@ export class Tokenizer {
 				if ("image" in file) total += this.#priceMediaBlock(file.image);
 				if ("audio" in file) total += this.#priceMediaBlock(file.audio);
 				if ("videoData" in file) total += this.#priceMediaBlock(file.videoData);
+				if ("video" in file && isVideoReferenceBlock(file.video)) {
+					const imageDeduction = isImageBlock(file.image)
+						? this.imageTokens(base64ImageSize(file.image.data), file.image.detail)
+						: 0;
+					if (this.#supportsVideoRead) {
+						total -= imageDeduction;
+					} else if (this.#countsVideo) {
+						total += estimateVideoReferenceTokens(file.video, this.#mediaTokenization) - imageDeduction;
+					} else if (imageDeduction === 0) {
+						total += this.#videoFallbackTokens(file.video.preview);
+					}
+				}
 			}
 		}
 		return total;
@@ -890,6 +937,7 @@ export class Tokenizer {
 			mediaTokenizationKeyForModel(model) === this.#mediaTokenizationKey &&
 			modelCountsAudioOnWire(model) === this.#countsAudio &&
 			modelCountsVideoOnWire(model) === this.#countsVideo &&
+			Boolean(model && modelSupportsVideoRead(model as Model)) === this.#supportsVideoRead &&
 			modelHonorsVideoClipOffsets(model) === this.#honorsVideoClipOffsets &&
 			reasoningReplayKey(model) === this.reasoningReplayKey &&
 			filtersReasoningHistory(model) === this.#filtersReasoningHistory &&

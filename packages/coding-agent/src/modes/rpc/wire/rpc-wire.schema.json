@@ -3894,6 +3894,13 @@
 					},
 					"description": "Images attached to the question."
 				},
+				"audios": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/AudioContent"
+					},
+					"description": "Audio clips attached to the question."
+				},
 				"error": {
 					"type": "string"
 				}
@@ -3944,6 +3951,13 @@
 						"$ref": "#/$defs/ImageContent"
 					},
 					"description": "Images attached to the question."
+				},
+				"audios": {
+					"type": "array",
+					"items": {
+						"$ref": "#/$defs/AudioContent"
+					},
+					"description": "Audio clips attached to the question."
 				},
 				"error": {
 					"type": "string"

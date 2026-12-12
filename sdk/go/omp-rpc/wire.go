@@ -3671,6 +3671,8 @@ type BtwHistoryTurn struct {
 	UpdatedAt int64     `json:"updatedAt"`
 	// Images attached to the question.
 	Images []ImageContent `json:"images,omitempty"`
+	// Audio clips attached to the question.
+	Audios []AudioContent `json:"audios,omitempty"`
 	Error  *string        `json:"error,omitempty"`
 }
 
@@ -3687,6 +3689,7 @@ func (v *BtwHistoryTurn) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("createdAt", &out.CreatedAt)
 	d.required("updatedAt", &out.UpdatedAt)
 	d.optional("images", &out.Images)
+	d.optional("audios", &out.Audios)
 	d.optional("error", &out.Error)
 	if d.err != nil {
 		return d.err
@@ -3705,7 +3708,9 @@ type BtwHistoryRecord struct {
 	ID        string    `json:"id"`
 	LeafID    *string   `json:"leafId"`
 	// Images attached to the question.
-	Images    []ImageContent   `json:"images,omitempty"`
+	Images []ImageContent `json:"images,omitempty"`
+	// Audio clips attached to the question.
+	Audios    []AudioContent   `json:"audios,omitempty"`
 	Error     *string          `json:"error,omitempty"`
 	FollowUps []BtwHistoryTurn `json:"followUps,omitempty"`
 }
@@ -3725,6 +3730,7 @@ func (v *BtwHistoryRecord) decodeFrom(raw map[string]json.RawMessage) error {
 	d.required("id", &out.ID)
 	d.nullable("leafId", &out.LeafID)
 	d.optional("images", &out.Images)
+	d.optional("audios", &out.Audios)
 	d.optional("error", &out.Error)
 	d.optional("followUps", &out.FollowUps)
 	if d.err != nil {

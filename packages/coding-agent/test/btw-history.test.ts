@@ -454,4 +454,32 @@ describe("BtwHistoryStore", () => {
 			expect((await fs.stat(entryPath("first"))).mode & 0o777).toBe(0o600);
 		}
 	});
+
+	it("persists AudioContent attachments including format metadata and rejects malformed audio payloads", async () => {
+		const store = await open();
+		const withAudio = record("audio-topic", {
+			audios: [
+				{
+					type: "audio",
+					data: Buffer.from("audio-bytes").toBase64(),
+					mimeType: "audio/pcm",
+					format: { type: "pcm", sampleRate: 16_000 },
+					durationSeconds: 2.5,
+					sourcePath: "local://attached-audio-1.pcm",
+				},
+			],
+		});
+		await store.upsert(withAudio);
+		await store.flush();
+		expect(await reopen()).toEqual([withAudio]);
+
+		await Bun.write(
+			entryPath("bad-audio"),
+			JSON.stringify({
+				...record("bad-audio"),
+				audios: [{ type: "audio", data: "abc", mimeType: "audio/mpeg", extraField: true }],
+			}),
+		);
+		await expect(open()).rejects.toThrow(/Invalid BTW history record/);
+	});
 });

@@ -1,11 +1,11 @@
 import { type AgentMessage, type AgentToolResult, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, Model, UsageReport } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent, Model, UsageReport } from "@oh-my-pi/pi-ai";
 import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { type JSXNode, type KeyEvent, signal, type UiNode, untrack } from "@oh-my-pi/pi-tui";
 import type { RichTextPart, TspSpan } from "@oh-my-pi/pi-wire";
-import { legacyTextToRichText, shiftImageAtoms } from "../../atoms";
+import { legacyTextToRichText, shiftAudioAtoms, shiftImageAtoms } from "../../atoms";
 import { actionKey, formatKeyHint } from "../../ui/keys/hints";
 import {
 	errorMessage,
@@ -1665,6 +1665,8 @@ export class SelectorController {
 			richText: composer.richText(),
 			images: composer.pendingImages.slice(),
 			links: composer.pendingImageLinks.slice(),
+			audios: composer.pendingAudios.slice(),
+			audioLinks: composer.pendingAudioLinks.slice(),
 		};
 		let summarizing = false;
 		let removeEscape: (() => void) | undefined;
@@ -1696,8 +1698,15 @@ export class SelectorController {
 				if (typeof target !== "string") {
 					// Cancelled before dispatch: there is no persisted turn to rewind past.
 					await this.#rebuildEditedTranscript();
-					if (target.richText) composer.setRichText(target.richText, target.images ?? [], target.imageLinks);
-					else composer.setDraft(target.text, target.images);
+					if (target.richText) {
+						composer.setRichText(
+							target.richText,
+							target.images ?? [],
+							target.imageLinks,
+							target.audios ?? [],
+							target.audioLinks,
+						);
+					} else composer.setDraft(target.text, target.images, target.audios);
 					if (turn === "retry") this.ctx.composer.submit();
 				}
 				done();
@@ -1818,19 +1827,26 @@ export class SelectorController {
 					result.editorRichText ??
 					(result.editorText !== undefined ? legacyTextToRichText(result.editorText) : undefined);
 				const restoredImages = result.editorImages ?? [];
+				const restoredAudios = result.editorAudios ?? [];
 				const later =
-					options.mergeDraft && (draft.richText.length > 0 || draft.images.length > 0) ? draft : undefined;
+					options.mergeDraft && (draft.richText.length > 0 || draft.images.length > 0 || draft.audios.length > 0)
+						? draft
+						: undefined;
 				if (later && restoredRich) {
 					// The prompt the turn took, then whatever was typed or attached since Enter.
+					const shiftedLater = shiftAudioAtoms(
+						shiftImageAtoms(later.richText, restoredImages.length),
+						restoredAudios.length,
+					);
 					composer.setRichText(
-						later.richText.length > 0
-							? [restoredRich, "\n", shiftImageAtoms(later.richText, restoredImages.length)]
-							: restoredRich,
+						later.richText.length > 0 ? [restoredRich, "\n", shiftedLater] : restoredRich,
 						[...restoredImages, ...later.images],
 						[...restoredImages.map(() => undefined), ...later.links],
+						[...restoredAudios, ...later.audios],
+						[...restoredAudios.map(() => undefined), ...later.audioLinks],
 					);
-				} else if (restoredRich) composer.setRichText(restoredRich, restoredImages);
-				else composer.setDraft(result.editorText ?? "", result.editorImages);
+				} else if (restoredRich) composer.setRichText(restoredRich, restoredImages, undefined, restoredAudios);
+				else composer.setDraft(result.editorText ?? "", result.editorImages, result.editorAudios);
 				if (turn === "retry") composer.submit();
 			}
 			done();
@@ -1887,7 +1903,15 @@ export class SelectorController {
 	 */
 	async #undoRewind(
 		leafId: string,
-		draft: { richText: readonly RichTextPart[]; images: ImageContent[]; links: (string | undefined)[] } | undefined,
+		draft:
+			| {
+					richText: readonly RichTextPart[];
+					images: ImageContent[];
+					links: (string | undefined)[];
+					audios: AudioContent[];
+					audioLinks: (string | undefined)[];
+			  }
+			| undefined,
 	): Promise<void> {
 		try {
 			const result = await this.ctx.session.navigateTree(leafId, { requireIdle: true });
@@ -1898,7 +1922,8 @@ export class SelectorController {
 			await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
 			await this.ctx.reloadTodos();
 			this.ctx.statusLine.refresh();
-			if (draft) this.ctx.composer.setRichText(draft.richText, draft.images, draft.links);
+			if (draft)
+				this.ctx.composer.setRichText(draft.richText, draft.images, draft.links, draft.audios, draft.audioLinks);
 			this.ctx.showStatus("Rewind undone");
 		} catch (error) {
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
@@ -1912,7 +1937,12 @@ export class SelectorController {
 	 * onto a new session holding the conversation up to the message, the old one kept on disk.
 	 */
 	async runTurnAction(turn: TurnAct, message: TurnMessage, pending?: SubmittedUserInput): Promise<void> {
-		if (turn === "retry" && (this.ctx.composer.text().trim() || this.ctx.composer.pendingImages.length > 0)) {
+		if (
+			turn === "retry" &&
+			(this.ctx.composer.text().trim() ||
+				this.ctx.composer.pendingImages.length > 0 ||
+				this.ctx.composer.pendingAudios.length > 0)
+		) {
 			this.ctx.showStatus("Send or clear the draft to retry this turn", feedback.hint);
 			return;
 		}

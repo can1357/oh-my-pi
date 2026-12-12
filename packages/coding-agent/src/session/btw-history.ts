@@ -17,9 +17,21 @@ export {
 } from "./btw-history-model";
 
 const imageSchema = type({ type: "'image'", data: "string", mimeType: "string" });
+const audioFormatSchema = type({ type: "string", "sampleRate?": "number", "+": "reject" });
+const audioSchema = type({
+	type: "'audio'",
+	data: "string",
+	mimeType: "string",
+	"format?": audioFormatSchema,
+	"durationSeconds?": "number",
+	"sourcePath?": "string",
+	"url?": "string",
+	"+": "reject",
+});
 const turnFields = {
 	question: "string",
 	"images?": imageSchema.array(),
+	"audios?": audioSchema.array(),
 	answer: "string",
 	status: "'running' | 'complete' | 'cancelled' | 'error' | 'interrupted'",
 	createdAt: "0 <= number <= 8640000000000000",
