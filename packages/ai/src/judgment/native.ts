@@ -27,7 +27,7 @@ import {
 	judgmentImagePatches,
 	resolveJudgmentImageInput,
 } from "@oh-my-pi/pi-catalog/compat/judgment-images";
-import { resolveJudgmentQuestionsMax } from "@oh-my-pi/pi-catalog/compat/judgment-questions";
+import { resolveJudgmentBasePath, resolveJudgmentQuestionsMax } from "@oh-my-pi/pi-catalog/compat/judgment-questions";
 import { TYPESAFE_DEFAULT_BASE_URL } from "@oh-my-pi/pi-catalog/discovery";
 import type { Api, FetchImpl } from "@oh-my-pi/pi-catalog/types";
 import { parseGitHubCopilotApiKey } from "@oh-my-pi/pi-catalog/wire/github-copilot";
@@ -35,7 +35,7 @@ import { $env, isRecord, parseImageMetadata, tryParseJson } from "@oh-my-pi/pi-u
 import { type ApiKey, withAuth } from "../auth-retry";
 import * as AIError from "../error";
 import { validateImageInput } from "../images/shared";
-import { resolveGitHubCopilotBaseUrl } from "../providers/github-copilot-headers";
+import { resolveCopilotRequestIdentity, resolveGitHubCopilotBaseUrl } from "../providers/github-copilot-headers";
 import { withInferenceUserAgent } from "../providers/inference-headers";
 import { redactSensitiveInObject } from "../providers/transform-messages";
 import type { ImageContent, Model, Usage } from "../types";
@@ -207,6 +207,8 @@ export interface NativeJudgeOptions extends NativeJudgeConnection {
 	provider?: string;
 	/** Defaults to {@link typesafeBaseUrl}. */
 	baseUrl?: string;
+	/** Path between the attempt's base URL and the wire's route (`judgment-base-path`); unset: none. */
+	basePath?: string;
 	/** Wire model id; defaults to {@link typesafeModel}. */
 	model?: string;
 	/** Per-attempt timeout; defaults to {@link DEFAULT_TIMEOUT_MS}. */
@@ -402,6 +404,7 @@ export class NativeJudge implements Judge {
 	readonly model: string;
 	readonly baseUrl: string;
 	readonly #wire: JudgmentWire;
+	readonly #basePath: string;
 	readonly #apiKey: ApiKey;
 	readonly #headers: Record<string, string> | undefined;
 	readonly #fetch: FetchImpl;
@@ -416,6 +419,7 @@ export class NativeJudge implements Judge {
 		this.#wire = JUDGMENT_WIRES[this.api];
 		this.provider = options.provider ?? TYPESAFE_PROVIDER;
 		this.baseUrl = (options.baseUrl ?? typesafeBaseUrl()).replace(/\/+$/, "");
+		this.#basePath = options.basePath ?? "";
 		this.model = options.model ?? typesafeModel();
 		this.#headers = options.headers;
 		this.#fetch = options.fetch ?? fetch;
@@ -589,23 +593,27 @@ export class NativeJudge implements Judge {
 		};
 	}
 
+	/**
+	 * Base URL and bearer for one attempt's credential. A GitHub Copilot credential is a JSON
+	 * envelope: its GitHub token is the bearer and its plan or enterprise endpoint the host, so a
+	 * rotated credential reaches its own account, as on the chat routes.
+	 */
+	#endpoint(key: string): { baseUrl: string; key: string } {
+		if (this.provider !== "github-copilot") return { baseUrl: this.baseUrl, key };
+		return {
+			baseUrl: resolveGitHubCopilotBaseUrl(this.baseUrl, key) ?? this.baseUrl,
+			key: parseGitHubCopilotApiKey(key).accessToken,
+		};
+	}
+
 	async #attempt(
 		body: string,
 		key: string,
 		signal: AbortSignal | undefined,
 		requestHeaders: Readonly<Record<string, string>> | undefined,
 	): Promise<{ payload: unknown; headers: Headers }> {
-		let baseUrl = this.baseUrl;
-		let token = key;
-		if (this.provider === "github-copilot") {
-			// A Copilot credential is a JSON envelope: its GitHub token is the bearer, and its plan or
-			// enterprise endpoint is the host, so a rotated credential reaches its own account. Copilot
-			// serves OpenAI Decisions under `/v1`, the route `supported_endpoints` names.
-			token = parseGitHubCopilotApiKey(key).accessToken;
-			const root = resolveGitHubCopilotBaseUrl(this.baseUrl, key) ?? this.baseUrl;
-			baseUrl = this.api === "openai-decisions" ? `${root}/v1` : root;
-		}
-		const target = this.#wire.target(baseUrl, this.model, token);
+		const endpoint = this.#endpoint(key);
+		const target = this.#wire.target(`${endpoint.baseUrl}${this.#basePath}`, this.model, endpoint.key);
 		const headers: Record<string, string> = {
 			...this.#headers,
 			...requestHeaders,
@@ -615,6 +623,7 @@ export class NativeJudge implements Judge {
 			Accept: "application/json",
 			"Content-Type": "application/json",
 		};
+		if (this.provider === "github-copilot") applyCopilotIdentity(headers, requestHeaders);
 		for (let attempt = 0; ; attempt++) {
 			signal?.throwIfAborted();
 			const timeout = AbortSignal.timeout(this.#timeoutMs);
@@ -650,6 +659,23 @@ export class NativeJudge implements Judge {
 }
 
 /**
+ * Copilot judge identity: a caller's explicit `Copilot-Integration-Id`, else `COPILOT_INTEGRATION_ID`,
+ * replaces the catalog's CLI default (the identity decision routes were verified with), as on the
+ * chat routes. Unset keeps the default; judges make no reverse retry on an identity denial.
+ */
+function applyCopilotIdentity(
+	headers: Record<string, string>,
+	requestHeaders: Readonly<Record<string, string>> | undefined,
+): void {
+	const identity = resolveCopilotRequestIdentity(requestHeaders);
+	if (identity === undefined) return;
+	for (const name of Object.keys(headers)) {
+		if (name.toLowerCase() === "copilot-integration-id") delete headers[name];
+	}
+	headers["Copilot-Integration-Id"] = identity;
+}
+
+/**
  * The {@link NativeJudge} for a catalog judge model: its API's dialect, wire id
  * (`requestModelId ?? id`), base URL, catalog question cap
  * (`judgment-questions-max`), and, for OpenRouter Decisions, the compat
@@ -665,12 +691,11 @@ export function createNativeJudge(model: Model, connection: NativeJudgeConnectio
 	}
 	return new NativeJudge({
 		...connection,
-		// Callers without resolved headers (the auth gateway) still send the model's own headers.
-		headers: connection.headers ?? model.headers,
 		api: model.api,
 		provider: model.provider,
 		model: model.requestModelId ?? model.id,
 		baseUrl: model.baseUrl,
+		basePath: resolveJudgmentBasePath(model),
 		maxQuestions: resolveJudgmentQuestionsMax(model),
 		supportsImages: nativeJudgmentSupportsImages(model),
 		imageInput: resolveJudgmentImageInput(model),
