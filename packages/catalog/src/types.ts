@@ -1281,9 +1281,9 @@ export interface ResolvedOpenAIResponsesCompat extends ResolvedOpenAISharedCompa
 	 */
 	supportsSteering: boolean;
 	/**
-	 * Whether the model never prompt-caches the top-level `instructions` field,
-	 * so system prompts must ride as leading `developer` input items on every
-	 * host. Rule-owned: GPT-6.2 and later (openai/codex#62312).
+	 * Send leading `developer` items to avoid uncached top-level `instructions`
+	 * unless the endpoint explicitly disables that role. Rule-owned: GPT-6.2
+	 * and later (openai/codex#62312).
 	 */
 	uncachedInstructions: boolean;
 	/** Inject the `# Juice: 0 !important` developer item when reasoning is forced off (gpt-5.6+). */
