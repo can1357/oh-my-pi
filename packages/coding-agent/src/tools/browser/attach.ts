@@ -259,7 +259,7 @@ export function normalizeAppArgs(exe: string, appArgs: string[] | undefined, cwd
 }
 
 /** Chrome 136+ ignores the debugging port on its default profile. Reuse and launch must pick the same isolated profile. */
-function defaultChromiumProfile(exe: string): string {
+export function defaultChromiumProfile(exe: string): string {
 	const slug = path
 		.basename(exe)
 		.replace(/\.exe$/i, "")

@@ -17,6 +17,7 @@ import { createBrowserPrelude, resolveBrowserKind } from "@oh-my-pi/pi-coding-ag
 import {
 	attachPageWithTimeout,
 	buildSpawnArgs,
+	defaultChromiumProfile,
 	findFreeCdpPort,
 	findReusableCdp,
 	gracefulKillTreeOnce,
@@ -46,6 +47,7 @@ import {
 	releaseTabsForOwner,
 } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-supervisor";
 import { Process, ProcessStatus } from "@oh-my-pi/pi-natives";
+import * as piUtils from "@oh-my-pi/pi-utils";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	type Browser,
@@ -508,6 +510,55 @@ describe("pickElectronTarget", () => {
 			await openError;
 		}
 	}, 10_000);
+
+	it.each([
+		{
+			name: "seeds omp's own profile",
+			own: true,
+			expected: { profile: { password_manager_leak_detection: false }, printing: { enabled: false } },
+		},
+		{ name: "leaves a caller's profile as it was", own: false, expected: { printing: { enabled: true } } },
+	])(
+		"$name with the dialog-suppressing preferences before it starts a Chromium from a path",
+		async ({ own, expected }) => {
+			await using dir = await TempDir.create("omp-browser-spawned-profile-");
+			const profile = own ? undefined : dir.join("mine");
+			if (profile) await Bun.write(path.join(profile, "Default", "Preferences"), JSON.stringify(expected));
+			const started = Promise.withResolvers<unknown>();
+			using marker = Bun.serve({
+				hostname: "127.0.0.1",
+				port: 0,
+				fetch: async request => {
+					started.resolve(await request.json());
+					return new Response("ok");
+				},
+			});
+			const exe = await copyBun(dir.join(process.platform === "win32" ? "chromium.exe" : "chromium"));
+			const profiles = vi.spyOn(piUtils, "getBrowserProfilesDir").mockReturnValue(dir.join("profiles"));
+			const controller = new AbortController();
+			const signal = controller.signal;
+			let opening: Promise<unknown> = Promise.resolve();
+			try {
+				const owned = path.join(defaultChromiumProfile(exe), "Default", "Preferences");
+				// Bun drops `--user-data-dir`, so the stand-in Chromium posts the Preferences of the profile it is given.
+				const file = JSON.stringify(profile ? path.join(profile, "Default", "Preferences") : owned);
+				const childScript = `let body = "{}"; try { body = await Bun.file(${file}).text(); } catch {} await fetch(${JSON.stringify(marker.url.href)}, { method: "POST", body });`;
+				const args = ["--eval", childScript, ...(profile ? [`--user-data-dir=${profile}`] : [])];
+				// A launch that fails, or opens without the stand-in posting, shows as that outcome.
+				opening = acquireBrowser({ kind: "spawned", path: exe, args }, { cwd: process.cwd(), signal }).then(
+					() => "opened",
+					(error: unknown) => error,
+				);
+				expect(await Promise.race([started.promise, opening])).toEqual(expected);
+				expect(await Bun.file(owned).exists()).toBe(own);
+			} finally {
+				controller.abort();
+				await opening;
+				profiles.mockRestore();
+			}
+		},
+		10_000,
+	);
 
 	test("reuses an explicit app without launch defaults but requires explicitly requested switches", async () => {
 		using cdp = serveJson();
