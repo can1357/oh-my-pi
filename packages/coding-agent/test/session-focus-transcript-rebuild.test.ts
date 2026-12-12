@@ -22,8 +22,10 @@ import { AgentRegistry, MAIN_AGENT_ID } from "@oh-my-pi/pi-coding-agent/registry
 import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
+import type { SessionInitEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import type { AgentProgress, TaskToolDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
+import { nativeShell } from "./helpers/native-shell";
 
 type ToolUpdate = Extract<AgentSessionEvent, { type: "tool_execution_update" }>;
 
@@ -211,7 +213,15 @@ function makeSession(
 		getAsyncJobSnapshot: () => ({ running: runningJobIds.map(id => ({ id })) }),
 		hasBuiltInTool: () => true,
 		requests: new RequestMonitor(),
-		sessionManager: { getCwd: () => process.cwd(), getEntries: () => messages, getConversationTip: () => undefined },
+		sessionManager: {
+			getCwd: () => process.cwd(),
+			getEntries: () => messages,
+			getEntriesView: () => messages,
+			getLeafId: () => null,
+			getSessionId: () => "fixture",
+			bodyRevision: 0,
+			getConversationTip: () => undefined,
+		},
 	};
 
 	return {
@@ -259,6 +269,8 @@ function createFixture(
 	});
 	const lifecycle = new AgentLifecycleManager(registry);
 	const ctx = createInteractiveModeContext({ session: main.session, initialChatRendered: false });
+	// The context layers defaults onto the stub. Fault injection and focus must target that same session.
+	main.session = ctx.session;
 	if (!smoothStreaming) ctx.settings = Settings.isolated({ "display.smoothStreaming": false });
 	ctx.clearTransientSessionUi = () => {
 		ctx.hud.queue.groups.set([]);
@@ -271,10 +283,11 @@ function createFixture(
 	ctx.renderSessionContext = helpers.renderSessionContext.bind(helpers);
 	ctx.renderSessionContextIncrementally = helpers.renderSessionContextIncrementally.bind(helpers);
 	ctx.renderInitialMessages = helpers.renderInitialMessages.bind(helpers);
+	ctx.parkView = helpers.parkView.bind(helpers);
 	const eventController = new EventController(ctx);
 	ctx.eventController = eventController;
 	const focus = new SessionFocusController(ctx, registry, () => lifecycle);
-	Object.defineProperty(ctx, "viewSession", { configurable: true, get: () => focus.target ?? main.session });
+	Object.defineProperty(ctx, "viewSession", { configurable: true, get: () => focus.target ?? ctx.session });
 	ctx.unsubscribe = main.session.subscribe(event => eventController.handleEvent(event));
 	cleanups.push(() => {
 		focus.dispose();
@@ -282,7 +295,7 @@ function createFixture(
 		ctx.eventController.dispose();
 		for (const component of ctx.pendingTools.values()) component.seal();
 	});
-	return { ctx, focus, main, worker };
+	return { ctx, focus, main, worker, helpers };
 }
 
 const rendered = (ctx: InteractiveModeContext) => renderTranscript(ctx).join("\n");
@@ -351,9 +364,42 @@ afterAll(() => {
 });
 
 describe("focus blackout and task progress across a focus rebuild", () => {
+	it("keeps main's mounted history on append but drops it if a parked prompt was replaced", async () => {
+		const messages = [user("MAIN_PROMPT", 1)];
+		const { ctx, focus } = createFixture(
+			makeSession(messages, false),
+			makeSession([user("WORKER_PROMPT", 2)], false),
+		);
+		await ctx.renderInitialMessages();
+		const mounted = ctx.shell.transcript.blocks()[0]!;
+		await focus.focusAgent("Worker");
+		expect(rendered(ctx)).toContain("WORKER_PROMPT");
+		expect(rendered(ctx)).not.toContain("MAIN_PROMPT");
+		await focus.unfocus();
+		expect(ctx.shell.transcript.blocks()[0]).toBe(mounted);
+		expect(rendered(ctx)).not.toContain("WORKER_PROMPT");
+
+		await focus.focusAgent("Worker");
+		messages.push(user("NEW_WHILE_AWAY", 3));
+		await focus.unfocus();
+		expect(ctx.shell.transcript.blocks()[0]).toBe(mounted);
+		expect(count(ctx, "MAIN_PROMPT")).toBe(1);
+		expect(count(ctx, "NEW_WHILE_AWAY")).toBe(1);
+		const later = ctx.transcriptBlocks.get(messages[1]!);
+
+		await focus.focusAgent("Worker");
+		messages[0] = user("REPLACED_PROMPT", 1);
+		await focus.unfocus();
+		expect(mounted.node.disposed).toBe(true);
+		expect(rendered(ctx)).not.toContain("MAIN_PROMPT");
+		expect(count(ctx, "REPLACED_PROMPT")).toBe(1);
+		expect(ctx.transcriptBlocks.get(messages[1]!)).toBe(later);
+	});
+
 	it("drains a lost completion into the transcript before rebuilding the main session", async () => {
 		const { ctx, focus, main } = createFixture();
 		await ctx.renderInitialMessages();
+		const waitCard = ctx.pendingTools.get("wait-1")!.block;
 		expect(rendered(ctx)).toContain("Wait");
 		expect(rendered(ctx)).not.toContain("Sleeper1");
 
@@ -368,6 +414,7 @@ describe("focus blackout and task progress across a focus rebuild", () => {
 		await returning;
 
 		expect(rendered(ctx)).toContain("Sleeper1 done");
+		expect(ctx.shell.transcript.blocks()).toContain(waitCard);
 		expect(ctx.pendingTools.has("wait-1")).toBe(false);
 	});
 
@@ -450,6 +497,339 @@ describe("live Cursor focus recovery without another delta", () => {
 		content: [text(value)],
 		timestamp,
 		...extra,
+	});
+
+	it("repairs an early tool completion without remounting earlier answers, tools, or grouped reads on Tern", async () => {
+		const finished = (id: string, name: string, value: string): ToolResultMessage => ({
+			role: "toolResult",
+			toolCallId: id,
+			toolName: name,
+			content: [text(value)],
+			isError: false,
+			timestamp: 5,
+		});
+		const messages = [
+			user("MAIN_PREFIX", 1),
+			reply("BASE_ANSWER", 2),
+			toolCallMessage("past-call", "grep", { pattern: "stable-pattern" }),
+			finished("past-call", "grep", "OLD_RESULT"),
+			toolCallMessage("past-read", "read", { path: "unchanged.ts" }),
+			finished("past-read", "read", "unchanged file"),
+		];
+		const main = makeSession(messages, true);
+		const { ctx, focus } = createFixture(main, makeSession([user("WORKER_PROMPT", 2)], false));
+		await using ui = await nativeShell(ctx.shell, { features: ["inline"] });
+		await ctx.renderInitialMessages();
+		const stable = ctx.shell.transcript.blocks();
+		const inline = ui.surface().id;
+		await main.emit(toolEnd("too-early", [text("NEW_RESULT")]));
+		await focus.focusAgent("Worker");
+		expect(ui.surface().mode).toBe("screen");
+		messages.push(
+			toolCallMessage("too-early", "grep", { pattern: "new-pattern" }),
+			finished("too-early", "grep", "NEW_RESULT"),
+		);
+		await focus.unfocus();
+
+		expect(ui.surface().id).toBe(inline);
+		const restored = ctx.shell.transcript.blocks();
+		for (const [i, old] of stable.entries()) expect(restored[i]).toBe(old);
+		expect(count(ctx, "NEW_RESULT")).toBe(1);
+		expect(rendered(ctx)).not.toContain("WORKER_PROMPT");
+	});
+
+	it("reconciles an unpersisted optimistic prompt and pending retry without dropping the surrounding history", async () => {
+		const messages = [user("KEPT_PROMPT", 1), reply("KEPT_REPLY", 2)];
+		const main = makeSession(messages, true);
+		const { ctx, focus, helpers } = createFixture(main);
+		await ctx.renderInitialMessages();
+		const stable = ctx.shell.transcript.blocks();
+		const [optimistic] = ctx.addMessageToChat(user("OPTIMISTIC_ONLY", 3));
+		ctx.parkView = () => helpers.parkView({ optimistic: true });
+		await focus.focusAgent("Worker");
+		messages.push(user("CANONICAL_PROMPT", 3));
+		await focus.unfocus();
+		expect(optimistic!.node.disposed).toBe(true);
+		expect(rendered(ctx)).not.toContain("OPTIMISTIC_ONLY");
+		expect(count(ctx, "CANONICAL_PROMPT")).toBe(1);
+		for (const [i, block] of stable.entries()) expect(ctx.shell.transcript.blocks()[i]).toBe(block);
+
+		ctx.parkView = helpers.parkView.bind(helpers);
+		await main.emit({ type: "auto_retry_start", attempt: 1, maxAttempts: 2, delayMs: 1, errorMessage: "temporary" });
+		await focus.focusAgent("Worker");
+		messages.push(reply("RETRIED_ANSWER", 4));
+		await focus.unfocus();
+		expect(count(ctx, "RETRIED_ANSWER")).toBe(1);
+		expect(ctx.shell.transcript.blocks()[0]).toBe(stable[0]);
+	});
+
+	it("leaves completed history intact when switching during a half-applied main event", async () => {
+		const messages = [user("DURABLE", 1), reply("DURABLE_ANSWER", 2)];
+		const main = makeSession(messages, true);
+		const { ctx, focus } = createFixture(main);
+		await ctx.renderInitialMessages();
+		const stable = ctx.shell.transcript.blocks();
+		const gate = Promise.withResolvers<void>();
+		const entered = Promise.withResolvers<void>();
+		const handling = ctx.eventController.runSerialized(async () => {
+			entered.resolve();
+			await gate.promise;
+		});
+		await entered.promise;
+		const workerRender = Promise.withResolvers<void>();
+		const park = ctx.parkView.bind(ctx);
+		ctx.parkView = () => {
+			park();
+			workerRender.resolve();
+		};
+		const focusing = focus.focusAgent("Worker");
+		await workerRender.promise;
+		gate.resolve();
+		await Promise.all([handling, focusing]);
+		messages.push(reply("AFTER_DISPATCH", 3));
+		await focus.unfocus();
+		expect(count(ctx, "AFTER_DISPATCH")).toBe(1);
+		for (const [i, block] of stable.entries()) expect(ctx.shell.transcript.blocks()[i]).toBe(block);
+	});
+
+	it("repairs a read group shared by a committed read and a discarded streaming preview", async () => {
+		const messages = [user("ORIGINAL", 1)];
+		const main = makeSession(messages, true);
+		const { ctx, focus } = createFixture(main, makeSession([], false), { smoothStreaming: false });
+		await ctx.renderInitialMessages();
+		const mounted = ctx.shell.transcript.blocks()[0];
+		const read = (id: string, path: string): ToolCall => ({
+			type: "toolCall",
+			id,
+			name: "read",
+			arguments: { path },
+		});
+		const old = read("durable-read", "durable-path.ts");
+		const persisted = reply("", 2, { stopReason: "toolUse", content: [old] });
+		const completed: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: old.id,
+			toolName: "read",
+			content: [text("read content")],
+			isError: false,
+			timestamp: 3,
+		};
+		await main.emit({ type: "message_start", message: persisted });
+		await main.emit(textDelta(persisted, ""));
+		const group = ctx.pendingTools.get(old.id)!.block;
+		await main.emit({ type: "message_end", message: persisted });
+		await main.emit({
+			type: "tool_execution_end",
+			toolCallId: old.id,
+			toolName: "read",
+			result: { content: completed.content, details: {} },
+			isError: false,
+		});
+		messages.push(persisted, completed);
+		await main.emit({ type: "message_end", message: completed });
+
+		const partial = reply("", 4, { content: [read("partial-read", "obsolete-path.ts")] });
+		main.setLiveAssistant(partial, []);
+		await main.emit({ type: "message_start", message: partial });
+		await main.emit(textDelta(partial, ""));
+		expect(ctx.pendingTools.get("partial-read")?.block).toBe(group);
+		await focus.focusAgent("Worker");
+		const final = reply("CORRECTED_REPLY", 4);
+		main.setLiveAssistant(null, []);
+		messages.push(final);
+		await focus.unfocus();
+		expect(ctx.shell.transcript.blocks()[0]).toBe(mounted);
+		expect(count(ctx, "durable-path.ts")).toBe(1);
+		expect(rendered(ctx)).not.toContain("obsolete-path.ts");
+		expect(count(ctx, "CORRECTED_REPLY")).toBe(1);
+	});
+
+	it("keeps earlier rows while a rewind replaces a retracted transient call with the rerun", async () => {
+		const messages = [user("KEPT_BEFORE_REWIND", 1), reply("KEPT_ANSWER", 2)];
+		const main = makeSession(messages, true);
+		const { ctx, focus } = createFixture(main, makeSession([], false), { smoothStreaming: false });
+		await ctx.renderInitialMessages();
+		const stable = ctx.shell.transcript.blocks();
+		Object.defineProperty(main.session, "isTtsrAbortPending", { configurable: true, value: true });
+		const abandoned = reply("STALE_ATTEMPT", 3, {
+			content: [grep("same-id", "discarded-pattern")],
+			stopReason: "aborted",
+		});
+		await main.emit({ type: "message_start", message: reply("", 3) });
+		await main.emit(textDelta(abandoned, ""));
+		await main.emit({ type: "message_end", message: abandoned });
+		await focus.focusAgent("Worker");
+		Object.defineProperty(main.session, "isTtsrAbortPending", { configurable: true, value: false });
+		messages.push(reply("", 4, { content: [grep("same-id", "rerun-pattern")], stopReason: "toolUse" }), {
+			role: "toolResult",
+			toolCallId: "same-id",
+			toolName: "grep",
+			content: [text("RERUN_RESULT")],
+			isError: false,
+			timestamp: 5,
+		});
+		await focus.unfocus();
+		for (const [i, block] of stable.entries()) expect(ctx.shell.transcript.blocks()[i]).toBe(block);
+		expect(rendered(ctx)).not.toContain("discarded-pattern");
+		expect(count(ctx, "rerun-pattern")).toBe(1);
+		expect(count(ctx, "RERUN_RESULT")).toBe(1);
+	});
+
+	it("preserves earlier rows when a background job finishes before its call returns", async () => {
+		const messages = [user("BEFORE_JOB", 1), backgroundTaskCall];
+		const main = makeSession(messages, true, ["job-bg"]);
+		const { ctx, focus } = createFixture(main);
+		await ctx.renderInitialMessages();
+		const prefix = ctx.shell.transcript.blocks()[0];
+		await main.emitToolUpdate(backgroundProgressUpdate("early-terminal-frame", "completed"));
+		await focus.focusAgent("Worker");
+		messages.push(backgroundTaskRunningResult);
+		await focus.unfocus();
+		expect(ctx.shell.transcript.blocks()[0]).toBe(prefix);
+		expect(count(ctx, "early-terminal-frame")).toBe(1);
+		expect(ctx.pendingTools.has("task-bg")).toBe(false);
+	});
+
+	it("adopts a running tool's replies without appending them twice when its result and cumulative frame both arrive", async () => {
+		const call = toolCallMessage("replying", "grep", { pattern: "match" });
+		const messages = [user("BEFORE_REPLIES", 1), call];
+		const main = makeSession(messages, true);
+		const { ctx, focus } = createFixture(main);
+		await ctx.renderInitialMessages();
+		const prefix = ctx.shell.transcript.blocks()[0];
+		const details = { replies: ["TOOL_REPLY_1", "TOOL_REPLY_1", "TOOL_REPLY_2"] };
+		await main.emitToolUpdate({
+			type: "tool_execution_update",
+			toolCallId: "replying",
+			toolName: "grep",
+			args: { pattern: "match" },
+			partialResult: { content: [text("working")], details },
+		});
+		await focus.focusAgent("Worker");
+		messages.push({
+			role: "toolResult",
+			toolCallId: "replying",
+			toolName: "grep",
+			content: [text("found")],
+			isError: false,
+			timestamp: 3,
+			details,
+		});
+		await focus.unfocus();
+		expect(ctx.shell.transcript.blocks()[0]).toBe(prefix);
+		expect(count(ctx, "TOOL_REPLY_1")).toBe(2);
+		expect(count(ctx, "TOOL_REPLY_2")).toBe(1);
+	});
+
+	it("keeps main's native history when a partial reply finishes off-screen and a newer reply is still live", async () => {
+		const messages = [user("ORIGINAL_PROMPT", 1)];
+		const main = makeSession(messages, true);
+		const { ctx, focus } = createFixture(main, makeSession([user("WORKER_PROMPT", 2)], false), {
+			smoothStreaming: false,
+		});
+		await using ui = await nativeShell(ctx.shell, { features: ["inline"] });
+		await ctx.renderInitialMessages();
+		const first = ctx.shell.transcript.blocks()[0];
+		const inline = ui.surface().id;
+		const partial = reply("UNCOMMITTED_TEXT", 3);
+		main.setLiveAssistant(partial, []);
+		await main.emit({ type: "message_start", message: partial });
+		await main.emit(textDelta(partial, "UNCOMMITTED_TEXT"));
+
+		await focus.focusAgent("Worker");
+		expect(ui.surface().mode).toBe("screen");
+		messages.push(reply("COMMITTED_IN_BACKGROUND", 3));
+		main.setLiveAssistant(reply("NEW_LIVE_REPLY", 4), []);
+		await focus.unfocus();
+
+		expect(ui.surface().id).toBe(inline);
+		expect(ctx.shell.transcript.blocks()[0]).toBe(first);
+		const visible = JSON.stringify(ui.surface().main.map(node => ui.tree(node.id)));
+		expect(visible).toContain("ORIGINAL_PROMPT");
+		expect(visible).toContain("COMMITTED_IN_BACKGROUND");
+		expect(visible).toContain("NEW_LIVE_REPLY");
+		expect(visible).not.toContain("UNCOMMITTED_TEXT");
+		expect(count(ctx, "COMMITTED_IN_BACKGROUND")).toBe(1);
+	});
+
+	it("joins a deferred read's off-screen result to its original path and keeps the open turn's usage", async () => {
+		const call = reply("", 2, {
+			stopReason: "toolUse",
+			content: [{ type: "toolCall", id: "cross-focus", name: "read", arguments: { path: "parked-source.ts" } }],
+		});
+		const messages = [user("READ_PROMPT", 1), call];
+		const { ctx, focus } = createFixture(makeSession(messages, true));
+		await ctx.renderInitialMessages();
+		const mounted = ctx.shell.transcript.blocks()[0];
+		await focus.focusAgent("Worker");
+		const last = reply("READ_FINISHED", 4);
+		messages.push(
+			{
+				role: "toolResult",
+				toolCallId: "cross-focus",
+				toolName: "read",
+				content: [text("file body")],
+				isError: false,
+				timestamp: 3,
+			},
+			last,
+		);
+		await focus.unfocus();
+		expect(ctx.shell.transcript.blocks()[0]).toBe(mounted);
+		expect(rendered(ctx)).toContain("parked-source.ts");
+		const block = ctx.transcriptBlocks.get(last)!;
+		const entry = ctx.transcriptEntry(block);
+		if (entry?.kind !== "assistant") throw new Error("Missing final assistant view");
+		expect(entry.view.turnUsage.peek()).toMatchObject({ input: 2, output: 2 });
+	});
+
+	it.each(["buffered", "live"] as const)(
+		"shows a parked grouped read whose %s completion has no new assistant call",
+		async delivery => {
+			const call = toolCallMessage("deferred-read", "read", { path: "deferred-result.ts" });
+			const main = makeSession([user("READ_PROMPT", 1), call], true);
+			const { ctx, focus } = createFixture(main);
+			await ctx.renderInitialMessages();
+			await focus.focusAgent("Worker");
+			const result: ToolResultMessage = {
+				role: "toolResult",
+				toolCallId: "deferred-read",
+				toolName: "read",
+				content: [text("read body")],
+				isError: false,
+				timestamp: 3,
+			};
+			if (delivery === "buffered") main.setLiveAssistant(null, [result]);
+			await focus.unfocus();
+			if (delivery === "live") {
+				await main.emit({
+					type: "tool_execution_end",
+					toolCallId: result.toolCallId,
+					toolName: "read",
+					result: { content: result.content, details: {} },
+					isError: false,
+				});
+			}
+			expect(count(ctx, "deferred-result.ts")).toBe(1);
+		},
+	);
+
+	it("catches up a second append during link resolution without replaying either the mounted prefix or the first append twice", async () => {
+		const messages = [user("PARKED_PREFIX", 1)];
+		const { ctx, focus } = createFixture(makeSession(messages, false));
+		await ctx.renderInitialMessages();
+		const mounted = ctx.shell.transcript.blocks()[0];
+		await focus.focusAgent("Worker");
+		const links = holdLinks(ctx, hrefs => hrefs.includes("one.md"));
+		messages.push(reply("FIRST_APPEND [one](one.md)", 2));
+		const returning = focus.unfocus();
+		await links.started;
+		messages.push(user("SECOND_APPEND", 3));
+		links.release();
+		await returning;
+		expect(ctx.shell.transcript.blocks()[0]).toBe(mounted);
+		expect(count(ctx, "FIRST_APPEND")).toBe(1);
+		expect(count(ctx, "SECOND_APPEND")).toBe(1);
 	});
 
 	async function roundTrip(main: SessionStub) {
@@ -851,5 +1231,37 @@ describe("live Cursor focus recovery without another delta", () => {
 		for (const needle of ["FIRST_NOTE", "SECOND_NOTE", "FIRST_PROMPT", "SECOND_PROMPT"]) {
 			expect(count(ctx, needle)).toBe(1);
 		}
+	});
+});
+
+describe("a focused subagent's shared context", () => {
+	it("opens the subagent's view, above its assignment, and stays out of the main view", async () => {
+		const worker = makeSession([user("AUDIT_THE_PARSER", 2)], false);
+		const init: SessionInitEntry = {
+			type: "session_init",
+			id: "init",
+			parentId: null,
+			timestamp: new Date(1).toISOString(),
+			systemPrompt: ["rules"],
+			task: "AUDIT_THE_PARSER",
+			tools: ["read"],
+			context: "HARDEN_THE_TOKENIZER before the release.",
+		};
+		worker.session.sessionManager.getEntries = () => [init];
+		const { ctx, focus } = createFixture(undefined, worker);
+		await ctx.renderInitialMessages();
+		expect(rendered(ctx)).not.toContain("shared context");
+
+		await focus.focusAgent("Worker");
+		const view = rendered(ctx);
+		expect(view.indexOf("shared context")).toBeGreaterThan(-1);
+		expect(view.indexOf("shared context")).toBeLessThan(view.indexOf("AUDIT_THE_PARSER"));
+		// Collapsed like the other summaries until the transcript is expanded.
+		expect(view).not.toContain("HARDEN_THE_TOKENIZER");
+		ctx.toolOutputExpanded = true;
+		expect(rendered(ctx)).toContain("HARDEN_THE_TOKENIZER");
+
+		await focus.unfocus();
+		expect(rendered(ctx)).not.toContain("shared context");
 	});
 });

@@ -1,6 +1,7 @@
 import {
 	type Agent,
 	AgentBusyError,
+	type AgentContinueOptions,
 	type AgentMessage,
 	isExcludedFromContext,
 	isSyntheticToolResultMessage,
@@ -28,6 +29,11 @@ import { fallbackCreditTargets } from "@oh-my-pi/pi-catalog/compat/fallback-cred
 import { resolveModelPolicy } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { isFireworksFastModelId, toFireworksBaseModelId } from "@oh-my-pi/pi-catalog/fireworks-model-id";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
+import {
+	getSupportedEfforts,
+	mapEffortToAnthropicAdaptiveEffort,
+	minimumSupportedEffort,
+} from "@oh-my-pi/pi-catalog/model-thinking";
 import { isUnexpectedSocketCloseMessage, logger, prompt, sleepLong, sleepUntil } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
 import type { ModelRegistry } from "../config/model-registry";
@@ -335,15 +341,17 @@ export interface TurnRecoveryHost {
 	unexpectedStopAbortSignal?(): AbortSignal;
 	sessionId(): string;
 	emitSessionEvent(event: AgentSessionEvent, options?: { detachExtensions?: boolean }): Promise<void>;
-	scheduleAgentContinue(options: {
-		source: string;
-		delayMs?: number;
-		generation?: number;
-		shouldContinue?: () => boolean;
-		/** Called when the scheduled continuation is dropped without running. */
-		onSkip?: () => void;
-		onError?: (error: unknown) => void;
-	}): void;
+	scheduleAgentContinue(
+		options: AgentContinueOptions & {
+			source: string;
+			delayMs?: number;
+			generation?: number;
+			shouldContinue?: () => boolean;
+			/** Called when the scheduled continuation is dropped without running. */
+			onSkip?: () => void;
+			onError?: (error: unknown) => void;
+		},
+	): void;
 	waitForSessionMessagePersistence(message: AssistantMessage): Promise<void>;
 	appendSessionMessage(message: AssistantMessage): void;
 	persistedAssistantEntryId(message: AssistantMessage): string | undefined;
@@ -518,10 +526,9 @@ export class TurnRecovery {
 	 */
 	#demotedReasoningRestoredFor: string | undefined;
 	/**
-	 * Whether the current retry saga already resampled a `reasoning_extraction`
-	 * refusal that arrived mid-stream. Cleared in `resolveRetry()`.
+	 * Model that already retried a reasoning-extraction refusal in this saga.
 	 */
-	#midStreamRefusalResampled = false;
+	#reasoningRefusalRetriedModel?: Model;
 	/** Memoized bootstrap answer, for the window before anything has served. */
 	#bootstrapCache:
 		| { model: Model; level: ThinkingLevel | undefined; routed: boolean; value: ServingModel }
@@ -921,12 +928,13 @@ export class TurnRecovery {
 
 	/**
 	 * Restores the configured primary after fallback cooldown expiry.
+	 * @param signal cancels the wait for the primary's credential; an abort leaves the model as it is.
 	 * @returns true when the active model was actually switched back to the
 	 * primary, so callers can re-run the pre-send context-fit check against the
 	 * reverted (possibly smaller) window before issuing the next request.
 	 */
-	maybeRestoreRetryFallbackPrimary(): Promise<boolean> {
-		return this.#maybeRestoreRetryFallbackPrimary();
+	maybeRestoreRetryFallbackPrimary(signal?: AbortSignal): Promise<boolean> {
+		return this.#maybeRestoreRetryFallbackPrimary(signal);
 	}
 
 	/**
@@ -1057,7 +1065,7 @@ export class TurnRecovery {
 	/** Resolve the pending retry promise; the saga is over, and so is its refusal walk. */
 	resolveRetry(): void {
 		this.#refusalWalkTried.clear();
-		this.#midStreamRefusalResampled = false;
+		this.#reasoningRefusalRetriedModel = undefined;
 		this.#accountPolicyRotationsRemaining.clear();
 		if (this.#retryResolve) {
 			this.#retryResolve();
@@ -2844,16 +2852,13 @@ export class TurnRecovery {
 		return true;
 	}
 
-	async #maybeRestoreRetryFallbackPrimary(): Promise<boolean> {
-		if (!this.#activeRetryFallback) return false;
-		if (this.#activeRetryFallback.pinned) return false;
+	async #maybeRestoreRetryFallbackPrimary(signal?: AbortSignal): Promise<boolean> {
+		const active = this.#activeRetryFallback;
+		if (!active) return false;
+		if (active.pinned) return false;
 		if (this.#getRetryFallbackRevertPolicy() !== "cooldown-expiry") return false;
 
-		const {
-			originalSelector: originalSelectorRaw,
-			originalThinkingLevel,
-			lastAppliedFallbackThinkingLevel,
-		} = this.#activeRetryFallback;
+		const { originalSelector: originalSelectorRaw, originalThinkingLevel, lastAppliedFallbackThinkingLevel } = active;
 		const originalSelector = parseRetryFallbackSelector(originalSelectorRaw, this.#host.modelRegistry);
 		if (!originalSelector) {
 			// Defensive: the stored selector is always produced by
@@ -2885,8 +2890,13 @@ export class TurnRecovery {
 			resolvedPrimary.model ?? this.#host.modelRegistry.find(originalSelector.provider, originalSelector.id);
 		if (!primaryModel) return false;
 		if (cfgOffline.get(this.#host.settings) && primaryModel.provider !== currentModel.provider) return false;
-		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, this.#host.sessionId());
+		// The run's abort cancels the lookup; a lookup it rejects ends the turn as that abort.
+		const apiKey = await this.#host.modelRegistry.getApiKey(primaryModel, this.#host.sessionId(), { signal });
 		if (!apiKey) return false;
+		// The lookup awaited: an abort, or an explicit model choice since then wins.
+		if (signal?.aborted || this.#activeRetryFallback !== active || this.#host.model() !== currentModel) {
+			return false;
+		}
 
 		const currentThinkingLevel = this.#host.configuredThinkingLevel();
 		const thinkingToApply =
@@ -3316,15 +3326,13 @@ export class TurnRecovery {
 			});
 		}
 
-		// A `reasoning_extraction` refusal that stopped output already streaming judged
-		// that sample, not the request: the same request on this model answers on the
-		// next try. Resample once per turn before walking the chain; a second refusal
-		// takes the existing path.
+		// Retry an interrupted sample once before consulting the operator's fallback chain.
+		const previouslyRetried = this.#reasoningRefusalRetriedModel;
 		const resampleMidStreamRefusal =
 			classifierRefusal &&
 			!retryBudgetExhausted &&
 			!stripDemotedReasoning &&
-			!this.#midStreamRefusalResampled &&
+			!previouslyRetried &&
 			message.stopDetails?.category === "reasoning_extraction" &&
 			message.content.some(
 				block =>
@@ -3333,12 +3341,13 @@ export class TurnRecovery {
 					(block.type === "text" && hasNonWhitespace(block.text)),
 			);
 		if (resampleMidStreamRefusal) {
-			this.#midStreamRefusalResampled = true;
 			delayMs = 0;
 			logger.info("Classifier refused a turn mid-stream; resampling it on the same model", {
 				model: currentModel ? `${currentModel.provider}/${currentModel.id}` : undefined,
 			});
 		}
+
+		if (stripDemotedReasoning || resampleMidStreamRefusal) this.#reasoningRefusalRetriedModel = currentModel;
 
 		if (
 			!staleOpenAIResponsesReplayError &&
@@ -3427,7 +3436,50 @@ export class TurnRecovery {
 			}
 		}
 
-		const terminalError = poolUnavailableReason ? `${errorMessage}\n\n${poolUnavailableReason}` : errorMessage;
+		// The provider stopped during reasoning, not before generation. If the configured chain
+		// cannot take over, give this request one smaller reasoning budget without rewriting history.
+		let firstRequestEffort: AgentContinueOptions["firstRequestEffort"];
+		if (
+			classifierRefusal &&
+			message.stopDetails?.category === "reasoning_extraction" &&
+			this.#retryAttempt === 2 &&
+			!retryBudgetExhausted &&
+			!switchedModel &&
+			!switchedCredential &&
+			!stripDemotedReasoning &&
+			currentModel &&
+			previouslyRetried &&
+			routedModelsAreEqual(currentModel, previouslyRetried) &&
+			message.content.length > 0 &&
+			message.content.every(b => b.type === "thinking" || b.type === "redactedThinking")
+		) {
+			const current = this.#host.agent.state.thinkingLevel;
+			const floor = minimumSupportedEffort(currentModel);
+			if (
+				current &&
+				floor &&
+				current !== floor &&
+				!this.#host.agent.state.disableReasoning &&
+				!currentModel.thinking?.unverified &&
+				getSupportedEfforts(currentModel).includes(current) &&
+				(currentModel.thinking?.mode !== "anthropic-adaptive" ||
+					mapEffortToAnthropicAdaptiveEffort(currentModel, current) !==
+						mapEffortToAnthropicAdaptiveEffort(currentModel, floor))
+			) {
+				firstRequestEffort = { model: currentModel, effort: floor };
+				delayMs = 0;
+				logger.info("Reasoning-only refusal repeated; using lower effort on one request", {
+					model: currentModel.id,
+					effort: floor,
+				});
+			}
+		}
+
+		const terminalCause = poolUnavailableReason ? `${errorMessage}\n\n${poolUnavailableReason}` : errorMessage;
+		const reasoningRefusal = classifierRefusal && message.stopDetails?.category === "reasoning_extraction";
+		const terminalError = reasoningRefusal
+			? `${terminalCause}\n\nUse /handoff --local to save your task and recorded tool activity for a fresh session without another model call.`
+			: terminalCause;
 
 		// Name the fallbacks the context guard skipped, so every saga exit below
 		// shows why no fallback was tried, not only its own reason.
@@ -3469,9 +3521,10 @@ export class TurnRecovery {
 			!switchedCredential &&
 			!switchedModel &&
 			!stripDemotedReasoning &&
-			!resampleMidStreamRefusal
+			!resampleMidStreamRefusal &&
+			!firstRequestEffort
 		) {
-			if (poolUnavailableReason) message.errorMessage = terminalError;
+			if (poolUnavailableReason || reasoningRefusal) message.errorMessage = terminalError;
 			// A prior attempt in this saga already announced `auto_retry_start`
 			// (retryAttempt was incremented for each call to this method, so > 1
 			// means at least one earlier attempt started the loop) but this
@@ -3594,6 +3647,7 @@ export class TurnRecovery {
 		// the in-flight prompt() (and the TUI retry indicator) hang forever.
 		this.#host.scheduleAgentContinue({
 			source: "automatic-retry",
+			firstRequestEffort,
 			delayMs: 1,
 			generation,
 			shouldContinue: () =>

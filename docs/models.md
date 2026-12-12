@@ -602,8 +602,8 @@ providers:
 ```
 
 An explicit `promptCache` replaces the model's catalog lifetimes rather than
-merging with them: `promptCache: {}` disables warming for that model, and a
-`short`-only value does not inherit a catalog `long` lifetime. For a matching
+merging with them: `promptCache: {}` drops them, so every tier is assumed to last
+5 min, and a `short`-only value does not inherit a catalog `long` lifetime. For a matching
 model, `modelOverrides.promptCache` has highest priority. A runtime-registered
 model definition replaces the matching YAML `models` definition for lifetime
 selection, even when the runtime `promptCache` is omitted: the actual effective
@@ -621,10 +621,16 @@ default to 5 min; `long` writes 1 h entries on the Anthropic, Vertex, Bedrock an
 and stays 5 min elsewhere. Claude on native Amazon Bedrock Converse has a 5 min TTL; 1 h is
 available only where both catalog metadata and the request wire support it. Claude on
 Bedrock Runtime or Mantle's Anthropic Messages route has a 5 min lifetime under existing
-request support; an explicit `long` request falls back to `short` when unsupported. Other Amazon Bedrock models,
-including Nova and GPT, are not enabled for warming. A model without a lifetime for the
-retention tier actually used is never warmed; custom models and `modelOverrides` can opt in
-with `promptCache` once the backing cache behavior is known. See `providers.cacheWarming` in
+request support; an explicit `long` request falls back to `short` when unsupported. A tier
+without a declared lifetime is assumed to last 5 min: the status line's cache marker and idle
+compaction on a cold resume count from it.
+
+Lifetimes alone do not warm a model: the warmer refreshes an entry only with the refresh the
+catalog declares for the provider's endpoint (`prompt-cache-refresh`). First-party Anthropic
+pre-warms with `max_tokens: 0`; Amazon Bedrock Converse replays under a one-token output cap,
+for any model whose responses report cache usage. Everything else — gateways and proxies
+reusing a provider id, Bedrock's Anthropic Messages routes, Factory Droid, OpenRouter (which
+bills a cancelled replay in full) — is left to expire. See `providers.cacheWarming` in
 [Settings](./settings.md).
 
 ## Usage costs and time-based pricing
@@ -933,7 +939,7 @@ fail when resolved for a request.
 - exact model id (provider inferred)
 - fuzzy/substring matching for bare ids (`opus`, `gpt-5.2`); a `provider/modelId` selector must match exactly
 - glob scope patterns in `--models` (e.g. `openai/*`, `*sonnet*`)
-- optional `:thinkingLevel` suffix (`off|minimal|low|medium|high|xhigh|max|auto|inherit`)
+- optional `:thinkingLevel` suffix (`off|minimal|low|medium|high|xhigh|max|persistent|auto|inherit`)
 - optional `:speed` suffix on `--model`, `/model`, `/switch` and `^` mentions (`fast|ultrafast|slow|std`), before or after the thinking suffix (`opus:high:fast`): sets the model family's service tier to priority, ultrafast, or flex, or clears it with `std`; a speed the model cannot run is refused, and an exact literal model id still wins
 - `@upstream` routing suffix on OpenRouter and Vercel Gateway selectors (for example, `openrouter/anthropic/claude-sonnet-5@anthropic:high`); an exact literal model id still wins
 
@@ -1207,7 +1213,8 @@ Reasoning / thinking:
 Custom models and overrides may define `thinking` with required `mode` and `efforts`, plus
 `defaultLevel`, `effortMap`, `supportsDisplay`, and `requiresEffort`. Modes are `effort`, `budget`,
 `google-level`, `anthropic-adaptive`, and `anthropic-budget-effort`. Efforts are ordered
-`minimal|low|medium|high|xhigh|max`. Legacy `levels` or `minLevel`/`maxLevel` shapes are normalized to
+`minimal|low|medium|high|xhigh|max`. Supported Codex models can also list `persistent` explicitly;
+a depth range never enables it. Legacy `levels` or `minLevel`/`maxLevel` shapes are normalized to
 `efforts`; explicit `efforts` wins over either.
 `requiresEffort` defaults to auto-detection; set it to `false` only when the
 configured backend has been verified to accept an explicit reasoning-off
@@ -1226,7 +1233,7 @@ the serving engine, or pick the dialect directly; for example,
 - `supportsReasoningEffort` — accept `reasoning_effort`. Default: endpoint/model policy; supported dialects can vary within a provider.
 - `supportsReasoningParams` — whether request shaping may send reasoning params at all. Default: auto (off for GitHub Copilot chat-completions).
 - `supportsReasoningSummary` — allow Responses reasoning summaries. Default: endpoint/model policy; set `false` for endpoints that reject `reasoning.summary`.
-- `reasoningEffortMap` — partial map from internal effort levels (`minimal|low|medium|high|xhigh|max`) to provider-specific strings (e.g. Fireworks GLM maps `minimal -> "none"`).
+- `reasoningEffortMap` — partial map from internal effort levels (`minimal|low|medium|high|xhigh|max|persistent`) to provider-specific strings (e.g. Fireworks GLM maps `minimal -> "none"`).
 - `thinkingFormat` — request shape for thinking: `"openai"` (`reasoning_effort`), `"openrouter"` (`reasoning: { effort }`), `"zai"` (`thinking: { type: "enabled" }`), `"kimi"` (`thinking: { type: "enabled", effort }`), `"qwen"` (top-level `enable_thinking`), `"qwen-chat-template"` (`chat_template_kwargs.enable_thinking`), or `"chat-template"` (the vLLM/SGLang template dialect: `chat_template_kwargs.thinking` and `chat_template_kwargs.enable_thinking` together, plus `chat_template_kwargs.reasoning_effort` for the selected effort). Default: endpoint/model policy including the provider `type`, normally `"openai"`.
 - `reasoningDisableMode` — escape hatch for the request `--thinking off` sends, when the one `thinkingFormat` implies does not turn the server's thinking off: `"omit"` or `"lowest-effort"` (no off payload; see above), `"none-effort"` (`reasoning_effort: "none"`), `"openrouter-enabled-false"` / `"cline-enabled-false"` (`reasoning: { enabled: false }`), `"venice-disable-thinking"` (`venice_parameters.disable_thinking`), `"zai-thinking-disabled"` (`thinking: { type: "disabled" }`), `"qwen-enable-thinking-false"` (top-level `enable_thinking: false`), `"qwen-template-false"` (`chat_template_kwargs.enable_thinking: false`), or `"chat-template-thinking-false"` (`chat_template_kwargs: { thinking: false, enable_thinking: false }`). Default: derived from `thinkingFormat`.
 - `qwenTemplateReasoningEffort` — route the selected effort onto the Qwen 3.8+ chat template's `reasoning_effort` kwarg (`chat_template_kwargs.reasoning_effort`, plus the top-level field on the `qwen` dialect). Default: catalog policy (enabled for Qwen 3.8+ on LM Studio, llama.cpp discovery, and vLLM). Set `false` for strict servers that reject unknown `chat_template_kwargs`; effort selections are then not sent for the Qwen dialects and the template runs at its own default.

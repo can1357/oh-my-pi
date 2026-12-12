@@ -151,7 +151,7 @@ export interface ThinkingConfig {
 	/** Provider-specific transport used to encode the selected effort. */
 	mode: ThinkingControlMode;
 	/**
-	 * Supported user-facing efforts, ordered least → most intensive. Never
+	 * Supported depths, least → most intensive, then any opt-in mode. Never
 	 * empty: a reasoning model without a controllable effort surface carries
 	 * `thinking: undefined` instead of an empty list.
 	 */
@@ -627,6 +627,8 @@ export interface OpenAICompat {
 	strictResponsesPairing?: boolean;
 	/** Whether the Responses API accepts the `detail: "original"` image hint. Default: true for OpenAI, Azure OpenAI, and Codex; false for other hosts. Explicit overrides win. */
 	supportsImageDetailOriginal?: boolean;
+	/** Whether the Responses API accepts the native `video_read` tool and `input_video_reference` user inputs. Default: rule-detected (`true` for GPT-6.3 Astra on Responses APIs). */
+	supportsVideoRead?: boolean;
 	/**
 	 * Whether the Responses endpoint accepts `configuration_update` input items
 	 * that change `reasoning.effort` mid-conversation while the request-level
@@ -1229,6 +1231,7 @@ export type ResolvedOpenAICompat = ResolvedOpenAISharedCompat &
 			| "thinkingKeep"
 			| "strictResponsesPairing"
 			| "supportsImageDetailOriginal"
+			| "supportsVideoRead"
 			| "supportsConfigurationUpdate"
 			| "supportsSteering"
 			| "stripImageInput"
@@ -1258,6 +1261,8 @@ export interface ResolvedOpenAIResponsesCompat extends ResolvedOpenAISharedCompa
 	supportsLongPromptCacheRetention: boolean;
 	strictResponsesPairing: boolean;
 	supportsImageDetailOriginal: boolean;
+	/** Whether the Responses endpoint accepts the native `video_read` tool and `input_video_reference` user inputs. */
+	supportsVideoRead?: boolean;
 	supportsObfuscationOptOut: boolean;
 	/**
 	 * Whether `reasoning.context: "all_turns"` (full cross-turn reasoning
@@ -1814,7 +1819,7 @@ export interface Model<TApi extends Api = Api> {
 	 * the consumer's fallback policy.
 	 */
 	tokenizer?: ModelTokenizer;
-	input: ("text" | "image")[];
+	input: ("text" | "image" | "audio")[];
 	/**
 	 * Decoder family used for image inputs when it has narrower format support
 	 * than OMP's general image pipeline. `stb` local backends reject WebP.
@@ -1969,6 +1974,10 @@ export interface Model<TApi extends Api = Api> {
 	 * Informational: omp's turns and compaction both use full Responses unless `PI_CODEX_RESPONSES_LITE` opts in.
 	 */
 	useResponsesLite?: boolean;
+	/** Explicit Codex `supported_reasoning_levels` evidence. Absent lists defer to the bundled policy. */
+	supportsPersistentThinking?: boolean;
+	/** Codex turn budget for a user-selected persistent turn, in seconds. */
+	persistentTurnBudget?: { budgetSeconds: number; refreshIntervalSeconds?: number };
 	/**
 	 * Service-tier ids the provider advertises for this model (Codex discovery
 	 * `service_tiers[].id`, or an OpenAI-compatible `/v1/models` row's

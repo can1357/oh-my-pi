@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, UserContentBlock } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { raceWithSignal } from "@oh-my-pi/pi-ai/utils/abort";
 import { dropReasoningDetailsEnvelopes } from "@oh-my-pi/pi-ai/utils/reasoning-source";
@@ -1872,7 +1872,7 @@ function getAdvisorTurnError(messages: readonly AgentMessage[]): Error | undefin
 	return new Error("Advisor turn ended without an assistant response");
 }
 
-type TextualContent = string | readonly (TextContent | ImageContent)[];
+type TextualContent = string | readonly UserContentBlock[];
 
 function obfuscateTextualContent(
 	obfuscator: SecretObfuscator,

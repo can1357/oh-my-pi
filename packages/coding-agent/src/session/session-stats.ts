@@ -347,13 +347,15 @@ export class SessionStatsTracker {
 		let anchorAssistant: AssistantMessage | undefined;
 		if (anchorEntry?.message.role === "assistant") {
 			const assistant = anchorEntry.message;
-			anchorAssistant = assistant;
 			anchorIndex = activeMessages.indexOf(assistant);
 			if (anchorIndex === -1) {
 				anchorIndex = activeMessages.findIndex(
 					message => message.role === "assistant" && message.timestamp === assistant.timestamp,
 				);
 			}
+			// A branch-local shake may have credited this anchor without altering the journal row.
+			const projected = activeMessages[anchorIndex];
+			if (projected?.role === "assistant") anchorAssistant = projected;
 		}
 
 		const anchorEpoch = anchorAssistant?.contextSnapshot?.compactionEpoch ?? 0;
@@ -540,38 +542,20 @@ export class SessionStatsTracker {
 		};
 	}
 
-	/**
-	 * Apply an estimated prompt-prefix reduction to the current provider anchor.
-	 *
-	 * History after the anchor is estimated live by {@link getContextBreakdown};
-	 * callers must pass only savings from entries already included in the
-	 * anchor's provider-reported prompt. Persisting the correction on the
-	 * assistant snapshot keeps reloads accurate, and the next successful
-	 * assistant response naturally replaces it with a fresh provider anchor.
-	 */
-	recordAnchoredHistoryRewrite(tokensRemoved: number): void {
-		if (!Number.isFinite(tokensRemoved) || tokensRemoved <= 0) return;
-
-		const branchEntries = this.#host.sessionManager.getBranchView();
-		const latestCompaction = getLatestCompactionEntry(branchEntries);
-		const compactionIndex = latestCompaction ? branchEntries.lastIndexOf(latestCompaction) : -1;
-		for (let index = branchEntries.length - 1; index > compactionIndex; index--) {
-			const entry = branchEntries[index];
-			if (entry.type !== "message" || !isTranscriptUsageAnchor(entry.message)) continue;
-			const assistant = entry.message;
-
-			if (!assistant.contextSnapshot) {
-				assistant.contextSnapshot = {
-					promptTokens: calculatePromptTokens(assistant.usage),
-					...this.#currentNonMessageSnapshot(),
-					compactionEpoch: this.#compactionEpoch,
-				};
-			}
-			const snapshot = assistant.contextSnapshot;
-			snapshot.historyRewriteTokensRemoved = (snapshot.historyRewriteTokensRemoved ?? 0) + Math.floor(tokensRemoved);
-			this.#contextUsageRevision++;
-			return;
-		}
+	/** Copy the projected anchor snapshot and credit the prefix that the provider previously billed. */
+	shakeAnchorSnapshot(
+		assistant: AssistantMessage,
+		tokensRemoved: number,
+	): NonNullable<AssistantMessage["contextSnapshot"]> {
+		const snapshot = assistant.contextSnapshot ?? {
+			promptTokens: calculatePromptTokens(assistant.usage),
+			...this.#currentNonMessageSnapshot(),
+			compactionEpoch: this.#compactionEpoch,
+		};
+		return {
+			...snapshot,
+			historyRewriteTokensRemoved: (snapshot.historyRewriteTokensRemoved ?? 0) + Math.floor(tokensRemoved),
+		};
 	}
 
 	/** Sets or clears the in-flight context snapshot. */

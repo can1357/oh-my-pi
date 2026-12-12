@@ -450,6 +450,31 @@ describe("openai-codex streaming", () => {
 		if (reasoning) expect(body.reasoning).toEqual(reasoning);
 	});
 
+	it.each([
+		[false, "disabled"],
+		[true, "low"],
+	] as const)("streamSimple distinguishes persistent from disableReasoning=%s", async (disableReasoning, expected) => {
+		const model = createCodexTestModel(undefined, {
+			id: "gpt-6.3-astra",
+			preferWebsockets: false,
+			compat: { reasoningDisableMode: "lowest-effort" },
+			thinking: {
+				mode: "effort",
+				efforts: [Effort.Persistent, Effort.Low, Effort.High],
+				effortMap: { persistent: "disabled" },
+			},
+		});
+		const fetch = captureFetch();
+		const result = await streamSimple(model, createCodexTestContext(), {
+			apiKey: createCodexTestToken(),
+			fetch,
+			reasoning: Effort.Persistent,
+			disableReasoning,
+		}).result();
+		expect(result.stopReason).toBe("stop");
+		expect(fetch.requests[0]!.body.reasoning).toMatchObject({ effort: expected });
+	});
+
 	describe.each(["websocket", "sse"] as const)("%s streamed retry advice", transport => {
 		it.each([
 			["top-level headers", "top", { "Retry-After": "425" }, 425_000, undefined],

@@ -1,5 +1,5 @@
 import * as crypto from "node:crypto";
-import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { Effort, type StandardEffort } from "@oh-my-pi/pi-catalog/effort";
 import {
 	hasVertexUrlTemplate,
 	isVertexAnthropicRawPredictUrl,
@@ -18,11 +18,13 @@ import {
 	resolveWireModelId,
 	withoutUnverifiedThinking,
 } from "@oh-my-pi/pi-catalog/model-thinking";
+import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
 import { resolveSamplingParameters } from "@oh-my-pi/pi-catalog/compat/resolve";
 import { $env, logger } from "@oh-my-pi/pi-utils";
 import { getCustomApi } from "./api-registry";
 import {
+	type ApiKey,
 	type ApiKeyResolution,
 	createAuthRetryKeyState,
 	isApiKeyResolver,
@@ -39,6 +41,7 @@ import { ProviderHttpError } from "./error";
 import { assertProviderEnabled } from "./registry/oauth";
 import { isConcurrencyCapExclusion, isUsageLimitOutcome } from "./error/rate-limit";
 import type { BedrockOptions } from "./providers/amazon-bedrock";
+import { mergeHeaders } from "./providers/anthropic-headers";
 import { reachesOfficialEndpoint } from "./providers/anthropic-state";
 import type { AnthropicOptions } from "./providers/anthropic";
 import type { AntigravityCliOptions } from "./providers/antigravity-cli";
@@ -123,16 +126,33 @@ function healLeakedThinking(model: Model<Api>, inner: AssistantMessageEventStrea
  * its own; a host running several processes installs one with
  * {@link configureProviderSlotBroker} (coding-agent: through its daemon).
  */
+export interface ProviderSlotAcquireOptions {
+	/**
+	 * Lane to queue in instead of the provider: requests sharing one scope
+	 * share one limit, other scopes of the same provider run independently.
+	 * Omit to queue by provider. A broker may ignore it; the request still
+	 * dispatches and this process's own lane bounds it.
+	 */
+	scope?: string;
+}
+
 export interface ProviderSlotBroker {
 	/**
 	 * Resolve with the slot's release once fewer than `limit` requests to
-	 * `provider` run across processes. Rejects with the abort reason when
-	 * `signal` aborts first. The release never throws.
+	 * `provider` (or `options.scope` when given) run across processes.
+	 * Rejects with the abort reason when `signal` aborts first. The release
+	 * never throws. Brokers are best-effort: a broker that cannot be reached
+	 * resolves immediately instead of refusing the request.
 	 */
-	acquire(provider: string, limit: number, signal?: AbortSignal): Promise<() => void>;
+	acquire(
+		provider: string,
+		limit: number,
+		signal?: AbortSignal,
+		options?: ProviderSlotAcquireOptions,
+	): Promise<() => void>;
 }
 
-/** One provider's requests in this process: how many run, and who waits, in arrival order. */
+/** One lane's requests in this process: how many run, and who waits, in arrival order. */
 interface LocalSlots {
 	running: number;
 	waiting: { limit: number; grant: () => void }[];
@@ -152,26 +172,84 @@ export function configureProviderSlotBroker(broker: ProviderSlotBroker | undefin
 	providerSlotBroker = broker;
 }
 
+/** Whether a host has installed a cross-process broker with {@link configureProviderSlotBroker}. */
+export function hasProviderSlotBroker(): boolean {
+	return providerSlotBroker !== undefined;
+}
+
+function normalizeInFlightLimit(value: unknown): number | undefined {
+	return typeof value === "number" && Number.isFinite(value) && value > 0 ? Math.max(1, Math.floor(value)) : undefined;
+}
+
+/** The settings entry for `provider`, capped by its auth rule's plan ceiling when one is declared. */
 function resolveProviderInFlightLimit(
 	provider: string,
+	plan: number | undefined,
 	options?: Pick<StreamOptions, "maxInFlightRequests">,
 ): number | undefined {
-	const limits = options?.maxInFlightRequests ?? configuredProviderMaxInFlightRequests;
-	const value = limits[provider];
-	if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return undefined;
-	return Math.max(1, Math.floor(value));
+	const configured = normalizeInFlightLimit(
+		(options?.maxInFlightRequests ?? configuredProviderMaxInFlightRequests)[provider],
+	);
+	if (configured === undefined) return plan;
+	return plan === undefined ? configured : Math.min(configured, plan);
 }
 
 /**
- * Take one of this process's slots for `provider`, waiting in arrival order
+ * Whether requests to `provider` wait for an in-flight slot under `limits`
+ * (`providers.maxInFlightRequests`) or its auth rule's plan cap.
+ */
+export function providerHasInFlightLimit(provider: string, limits: Record<string, number>): boolean {
+	return (
+		resolveProviderInFlightLimit(provider, authPolicyFor(provider)?.maxInFlight, { maxInFlightRequests: limits }) !==
+		undefined
+	);
+}
+
+/** The bearer an explicit `Authorization` header carries, without the scheme; undefined when absent or empty. */
+function authorizationBearer(headers: Record<string, string> | undefined): string | undefined {
+	if (!headers) return undefined;
+	for (const [key, value] of Object.entries(headers)) {
+		if (key.toLowerCase() !== "authorization") continue;
+		const trimmed = value.trim();
+		if (!trimmed) return undefined;
+		return /^bearer\s+/i.test(trimmed) ? trimmed.replace(/^bearer\s+/i, "") : trimmed;
+	}
+	return undefined;
+}
+
+/**
+ * Credential-scoped lane name: one plan slot per credential across the
+ * processes that share a slot broker (one config root through the daemon;
+ * separate roots, machines, or scripts do not meet). The credential is the
+ * effective outbound bearer: the merged
+ * `Authorization` header (model headers, then options `headers` and
+ * `extraHeaders`, later winning as on the wire) over the API key.
+ */
+function providerSlotScope(
+	provider: string,
+	apiKey: ApiKey | undefined,
+	model: Model<Api>,
+	options: { headers?: Record<string, string>; extraHeaders?: Record<string, string> } | undefined,
+): string {
+	const credential =
+		authorizationBearer(mergeHeaders(model.headers, options?.headers, options?.extraHeaders)) ??
+		(typeof apiKey === "string" && apiKey ? apiKey : undefined) ??
+		getEnvApiKey(provider);
+	const fingerprint = credential ? Bun.SHA256.hash(credential, "base64url").slice(0, 22) : "anonymous";
+	return `shared:${provider}:${fingerprint}`;
+}
+
+/**
+ * Take one of this process's slots in `lane`, waiting in arrival order
  * while `limit` of its requests run; a waiter with a higher limit passes one
  * with a lower. Rejects with the abort reason when `signal` aborts first.
+ * `provider` only labels wait observers and logs.
  */
-function acquireLocalSlot(provider: string, limit: number, signal?: AbortSignal): Promise<() => void> {
-	let slots = localSlots.get(provider);
+function acquireLocalSlot(lane: string, provider: string, limit: number, signal?: AbortSignal): Promise<() => void> {
+	let slots = localSlots.get(lane);
 	if (!slots) {
 		slots = { running: 0, waiting: [] };
-		localSlots.set(provider, slots);
+		localSlots.set(lane, slots);
 	}
 	const owned = slots;
 	let released = false;
@@ -179,7 +257,7 @@ function acquireLocalSlot(provider: string, limit: number, signal?: AbortSignal)
 		if (released) return;
 		released = true;
 		owned.running--;
-		grantLocalSlots(provider, owned);
+		grantLocalSlots(lane, owned);
 	};
 	if (owned.running < limit) {
 		owned.running++;
@@ -188,7 +266,7 @@ function acquireLocalSlot(provider: string, limit: number, signal?: AbortSignal)
 	if (signal?.aborted)
 		return Promise.reject(signal.reason ?? new AIError.AbortError("Provider request aborted before dispatch"));
 	providerInFlightWaitObserver?.(provider);
-	logger.debug("Provider in-flight limit blocked request", { provider, limit });
+	logger.debug("Provider in-flight limit blocked request", { provider, lane, limit });
 	const { promise, resolve, reject } = Promise.withResolvers<() => void>();
 	const waiter = {
 		limit,
@@ -206,8 +284,8 @@ function acquireLocalSlot(provider: string, limit: number, signal?: AbortSignal)
 	return promise;
 }
 
-/** Start every waiting request of `provider` that fits under its own limit, in arrival order. */
-function grantLocalSlots(provider: string, slots: LocalSlots): void {
+/** Start every waiting request of `lane` that fits under its own limit, in arrival order. */
+function grantLocalSlots(lane: string, slots: LocalSlots): void {
 	const waiting: LocalSlots["waiting"] = [];
 	for (const waiter of slots.waiting) {
 		if (slots.running < waiter.limit) {
@@ -218,20 +296,36 @@ function grantLocalSlots(provider: string, slots: LocalSlots): void {
 		}
 	}
 	slots.waiting = waiting;
-	if (slots.running === 0 && waiting.length === 0) localSlots.delete(provider);
+	if (slots.running === 0 && waiting.length === 0) localSlots.delete(lane);
 }
 
 /**
- * Take a slot for a request to `provider`: one of this process's, then the
- * broker's when one is installed. Resolves with the release of both.
+ * Take a slot for a request to `provider`: one of this process's first, in
+ * the credential-scoped lane when `sharedScope` names one, then the
+ * broker's when one is installed. Best-effort across processes: with no
+ * broker the local lane alone bounds the request, and a broker that goes
+ * away mid-wait lets it go ahead rather than refusing dispatch. The plan
+ * cap is the default limit on this path; a gateway that rejects over-limit
+ * concurrency is the backstop, not this lease.
+ * A request takes this process's slot before asking the broker, so
+ * cross-process order is arrival at the broker, not global arrival.
  */
-async function acquireProviderSlot(provider: string, limit: number, signal?: AbortSignal): Promise<() => void> {
-	const releaseLocal = await acquireLocalSlot(provider, limit, signal);
-	if (!providerSlotBroker) return releaseLocal;
+async function acquireProviderSlot(
+	provider: string,
+	limit: number,
+	signal?: AbortSignal,
+	sharedScope?: string,
+): Promise<() => void> {
+	const releaseLocal = await acquireLocalSlot(sharedScope ?? provider, provider, limit, signal);
 	try {
-		const releaseShared = await providerSlotBroker.acquire(provider, limit, signal);
+		const releaseShared = await providerSlotBroker?.acquire(
+			provider,
+			limit,
+			signal,
+			sharedScope ? { scope: sharedScope } : undefined,
+		);
 		return () => {
-			releaseShared();
+			releaseShared?.();
 			releaseLocal();
 		};
 	} catch (error) {
@@ -245,24 +339,43 @@ export const __providerInFlightForTesting = {
 	setWaitObserver(observer: ((provider: string) => void) | undefined): void {
 		providerInFlightWaitObserver = observer;
 	},
+	/** The installed broker, so a test can put back the exact instance it replaced. */
+	getBroker(): ProviderSlotBroker | undefined {
+		return providerSlotBroker;
+	},
 };
 
 function withProviderInFlightLimit<
-	TOptions extends Pick<StreamOptions, "signal" | "maxInFlightRequests" | "beforeDispatch">,
+	TOptions extends Pick<StreamOptions, "signal" | "maxInFlightRequests" | "beforeDispatch" | "headers"> & {
+		apiKey?: ApiKey;
+		extraHeaders?: Record<string, string>;
+	},
 >(
 	model: Model<Api>,
 	options: TOptions | undefined,
 	dispatch: (limited: boolean) => AssistantMessageEventStream,
+	planCapExempt = false,
 ): AssistantMessageEventStream {
 	// Leaked-thinking healing folds in here — the one shared provider-dispatch
 	// chokepoint — so the loop guard (which wraps this) sees healed events and all
 	// provider exits are covered by one wrap. Official first-party providers are
 	// exempt (see `healLeakedThinking`); healing is otherwise idempotent.
-	const limit = resolveProviderInFlightLimit(model.provider, options);
+	// `planCapExempt` is set only by the actual pi-native dispatch: it rides
+	// the gateway bearer, not the upstream credential the auth policy caps,
+	// and the gateway enforces that lane server-side, so only a
+	// user-configured limit applies client-side there. Keying the exemption
+	// on the model flag instead would also exempt raw `stream()` calls that
+	// dispatch upstream directly.
+	const policy = planCapExempt ? undefined : authPolicyFor(model.provider);
+	const limit = resolveProviderInFlightLimit(model.provider, policy?.maxInFlight, options);
 	if (limit === undefined) {
 		options?.beforeDispatch?.();
 		return healLeakedThinking(model, dispatch(false));
 	}
+	const sharedScope =
+		policy?.maxInFlight !== undefined
+			? providerSlotScope(model.provider, options?.apiKey, model, options)
+			: undefined;
 
 	const outer = new AssistantMessageEventStream();
 	void (async () => {
@@ -272,7 +385,7 @@ function withProviderInFlightLimit<
 			release = undefined;
 		};
 		try {
-			release = await acquireProviderSlot(model.provider, limit, options?.signal);
+			release = await acquireProviderSlot(model.provider, limit, options?.signal, sharedScope);
 			if (options?.signal?.aborted) {
 				throw options.signal.reason ?? new AIError.AbortError("Provider request aborted before dispatch");
 			}
@@ -994,6 +1107,10 @@ function streamSimpleRequest<TApi extends Api>(
 		);
 	}
 
+	if (requestOptions.reasoning === Effort.Persistent) {
+		requireSupportedEffort(model, requestOptions.reasoning);
+		if (model.api !== "openai-codex-responses") standardEffort(requestOptions.reasoning);
+	}
 	return withProbedThinking(model, context, requestOptions, streamSimpleDispatch);
 }
 
@@ -1009,28 +1126,33 @@ function streamSimpleDispatch<TApi extends Api>(
 	// extension-registered APIs can't accidentally override a configured
 	// pi-native transport.
 	if (model.transport === "pi-native") {
-		return withProviderInFlightLimit(model, requestOptions, () => {
-			const nativeOptions =
-				model.api === "bedrock-converse-stream"
-					? {
-							...requestOptions,
-							guardrailIdentifier: model.guardrailIdentifier ?? requestOptions.guardrailIdentifier,
-							guardrailVersion: model.guardrailVersion ?? requestOptions.guardrailVersion,
-							guardrailTrace: model.guardrailTrace ?? requestOptions.guardrailTrace,
-							// The model itself never crosses the wire — the client sends only
-							// `modelId` and the gateway resolves its own model — so the model's
-							// tags must be flattened in here or they are lost entirely. Per-call
-							// entries win per key; the merged map then wins per key over the
-							// gateway-resolved model's own tags in its `streamBedrock`.
-							requestMetadata:
-								model.requestMetadata || requestOptions.requestMetadata
-									? { ...model.requestMetadata, ...requestOptions.requestMetadata }
-									: undefined,
-							headers: forwardBedrockUserAgent(model.headers, requestOptions.headers),
-						}
-					: requestOptions;
-			return streamPiNative(model, context, nativeOptions);
-		});
+		return withProviderInFlightLimit(
+			model,
+			requestOptions,
+			() => {
+				const nativeOptions =
+					model.api === "bedrock-converse-stream"
+						? {
+								...requestOptions,
+								guardrailIdentifier: model.guardrailIdentifier ?? requestOptions.guardrailIdentifier,
+								guardrailVersion: model.guardrailVersion ?? requestOptions.guardrailVersion,
+								guardrailTrace: model.guardrailTrace ?? requestOptions.guardrailTrace,
+								// The model itself never crosses the wire — the client sends only
+								// `modelId` and the gateway resolves its own model — so the model's
+								// tags must be flattened in here or they are lost entirely. Per-call
+								// entries win per key; the merged map then wins per key over the
+								// gateway-resolved model's own tags in its `streamBedrock`.
+								requestMetadata:
+									model.requestMetadata || requestOptions.requestMetadata
+										? { ...model.requestMetadata, ...requestOptions.requestMetadata }
+										: undefined,
+								headers: forwardBedrockUserAgent(model.headers, requestOptions.headers),
+							}
+						: requestOptions;
+				return streamPiNative(model, context, nativeOptions);
+			},
+			true,
+		);
 	}
 
 	// A hooked provider keeps its api's option mapping; stream() then hands the request to the hook.
@@ -1155,7 +1277,7 @@ function maxTokensWithThinkingBudget(
 export const OUTPUT_FALLBACK_BUFFER = 4000;
 const ANTHROPIC_USE_INTERLEAVED_THINKING = Bun.env.PI_NO_INTERLEAVED_THINKING !== "1";
 
-export const ANTHROPIC_THINKING: Record<Effort, number> = {
+export const ANTHROPIC_THINKING: Record<StandardEffort, number> = {
 	minimal: 1024,
 	low: 4096,
 	medium: 8192,
@@ -1170,7 +1292,7 @@ export const ANTHROPIC_THINKING: Record<Effort, number> = {
  * dynamic budget (`-1`, from a custom or catalog budget) put no positive
  * number on the wire, so the effort default stands in for them.
  */
-function googleThinkingHeadroom(model: Model<Api>, effort: Effort, customBudgets?: ThinkingBudgets): number {
+function googleThinkingHeadroom(model: Model<Api>, effort: StandardEffort, customBudgets?: ThinkingBudgets): number {
 	const custom = customBudgets?.[effort];
 	if (custom !== undefined && custom > 0) return custom;
 	const catalog = model.thinking?.effortBudgets?.[effort];
@@ -1192,7 +1314,7 @@ function googleMaxOutputTokens(
 		: maxTokensWithThinkingBudget(baseMaxTokens, model.maxTokens, headroom);
 }
 
-const BEDROCK_CLAUDE_THINKING: Record<Effort, number> = {
+const BEDROCK_CLAUDE_THINKING: Record<StandardEffort, number> = {
 	minimal: 1024,
 	low: 2048,
 	medium: 8192,
@@ -1206,7 +1328,7 @@ function resolveBedrockThinkingBudget(
 	options?: SimpleStreamOptions,
 ): { budget: number; level: Effort } | null {
 	if (!options?.reasoning || !model.reasoning || options.disableReasoning || options.forceReasoningOff) return null;
-	const level = requireSupportedEffort(model, options.reasoning);
+	const level = standardEffort(requireSupportedEffort(model, options.reasoning));
 	const budget = options.thinkingBudgets?.[level] ?? BEDROCK_CLAUDE_THINKING[level];
 	return { budget, level };
 }
@@ -1290,7 +1412,22 @@ function resolveSupportedMappedReasoningEffort<TApi extends Api>(
 	return model.thinking?.efforts.includes(mappedEffort) ? mappedEffort : undefined;
 }
 
+/** Reject opt-in modes at transports and budget tables that accept only reasoning depths. */
+export function standardEffort(effort: Effort): StandardEffort;
+export function standardEffort(effort: Effort | undefined): StandardEffort | undefined;
+export function standardEffort(effort: Effort | undefined): StandardEffort | undefined {
+	if (effort === Effort.Persistent) throw new Error("Persistent reasoning requires a supported Codex model");
+	return effort;
+}
+
 function resolveOpenAiReasoningEffort<TApi extends Api>(
+	model: Model<TApi>,
+	options?: SimpleStreamOptions,
+): StandardEffort | undefined {
+	return standardEffort(resolveMappedReasoningEffort(model, options));
+}
+
+function resolveMappedReasoningEffort<TApi extends Api>(
 	model: Model<TApi>,
 	options?: SimpleStreamOptions,
 ): Effort | undefined {
@@ -1393,6 +1530,7 @@ function mapOptionsForApi<TApi extends Api>(
 	apiKey?: string,
 ): OptionsForApi<TApi> {
 	const options = normalizeMandatoryReasoningOptions(model, rawOptions);
+	const reasoningSummary = options?.hideThinkingSummary ? null : options?.reasoningSummary;
 	const simpleProviderOptions = getProviderDefinition(model.provider)?.mapSimpleOptions?.(options ?? {});
 	const base = {
 		temperature: options?.temperature,
@@ -1439,7 +1577,7 @@ function mapOptionsForApi<TApi extends Api>(
 		onDiscardedAttempt: options?.onDiscardedAttempt,
 		anthropicPrefixMismatchBehavior: options?.anthropicPrefixMismatchBehavior,
 		omitDemotedReasoning: options?.omitDemotedReasoning,
-		relocateDemotedReasoning: options?.relocateDemotedReasoning,
+		dumpRefusals: options?.dumpRefusals,
 		anthropicCompaction: options?.anthropicCompaction,
 		anthropicSlowMode: options?.anthropicSlowMode,
 		anthropicCacheKeepalive: options?.anthropicCacheKeepalive,
@@ -1473,7 +1611,7 @@ function mapOptionsForApi<TApi extends Api>(
 				});
 			}
 
-			let thinkingBudget = options.thinkingBudgets?.[reasoning] ?? ANTHROPIC_THINKING[reasoning];
+			let thinkingBudget = options.thinkingBudgets?.[reasoning] ?? ANTHROPIC_THINKING[standardEffort(reasoning)];
 			if (thinkingBudget <= 0) {
 				return castApi<"anthropic-messages">({
 					...base,
@@ -1579,7 +1717,8 @@ function mapOptionsForApi<TApi extends Api>(
 				// branch: the provider gates thinking only on `reasoning`, and the
 				// budget path below must not inflate a capped request for thinking
 				// that was turned off.
-				reasoning: options?.disableReasoning || options?.forceReasoningOff ? undefined : options?.reasoning,
+				reasoning:
+					options?.disableReasoning || options?.forceReasoningOff ? undefined : standardEffort(options?.reasoning),
 				thinkingBudgets: options?.thinkingBudgets,
 				toolChoice: mapAnthropicToolChoice(options?.toolChoice),
 				thinkingDisplay: options?.hideThinkingSummary ? "omitted" : undefined,
@@ -1638,7 +1777,7 @@ function mapOptionsForApi<TApi extends Api>(
 					reasoning: resolveOpenAiReasoningEffort(model, options),
 					toolChoice: mapOpenAiToolChoice(options?.toolChoice),
 					serviceTier: options?.serviceTier,
-					reasoningSummary: options?.hideThinkingSummary ? null : undefined,
+					reasoningSummary,
 					openrouterVariant: options?.openrouterVariant,
 					maxTokensExplicit: rawOptions?.maxTokens !== undefined,
 					disableReasoning: options?.disableReasoning,
@@ -1682,7 +1821,7 @@ function mapOptionsForApi<TApi extends Api>(
 				reasoning: resolveOpenAiReasoningEffort(model, options),
 				toolChoice: mapOpenAiToolChoice(options?.toolChoice),
 				serviceTier: options?.serviceTier,
-				reasoningSummary: options?.hideThinkingSummary ? null : undefined,
+				reasoningSummary,
 				openrouterVariant: options?.openrouterVariant,
 				maxTokensExplicit: rawOptions?.maxTokens !== undefined,
 				disableReasoning: options?.disableReasoning,
@@ -1699,7 +1838,7 @@ function mapOptionsForApi<TApi extends Api>(
 				reasoning: resolveOpenAiReasoningEffort(model, options),
 				toolChoice: mapOpenAiToolChoice(options?.toolChoice),
 				serviceTier: options?.serviceTier,
-				reasoningSummary: options?.hideThinkingSummary ? null : undefined,
+				reasoningSummary,
 				promptCache: options?.promptCache,
 				disableReasoning: options?.disableReasoning || options?.forceReasoningOff,
 				forceReasoningOff: options?.forceReasoningOff,
@@ -1708,13 +1847,13 @@ function mapOptionsForApi<TApi extends Api>(
 		case "openai-codex-responses":
 			return castApi<"openai-codex-responses">({
 				...base,
-				reasoning: resolveOpenAiReasoningEffort(model, options),
+				reasoning: resolveMappedReasoningEffort(model, options),
 				toolChoice: mapOpenAiToolChoice(options?.toolChoice),
 				serviceTier: options?.serviceTier,
 				preferWebsockets: options?.preferWebsockets,
 				codexCompaction: options?.codexCompaction,
 				codexAccessPrograms: options?.codexAccessPrograms,
-				reasoningSummary: options?.hideThinkingSummary ? null : undefined,
+				reasoningSummary,
 				textVerbosity: options?.textVerbosity,
 				disableReasoning: options?.disableReasoning,
 				forceReasoningOff: options?.forceReasoningOff,
@@ -1737,7 +1876,7 @@ function mapOptionsForApi<TApi extends Api>(
 			}
 
 			const googleModel = model as Model<"google-generative-ai">;
-			const effort = requireSupportedEffort(googleModel, reasoning);
+			const effort = standardEffort(requireSupportedEffort(googleModel, reasoning));
 
 			// Gemini 3+ models use thinkingLevel exclusively instead of thinkingBudget.
 			// https://ai.google.dev/gemini-api/docs/thinking#set-budget
@@ -1803,7 +1942,7 @@ function mapOptionsForApi<TApi extends Api>(
 			}
 
 			const vertexModel = model as Model<"google-vertex">;
-			const effort = requireSupportedEffort(vertexModel, reasoning);
+			const effort = standardEffort(requireSupportedEffort(vertexModel, reasoning));
 			const geminiModel = vertexModel as unknown as Model<"google-generative-ai">;
 
 			if (geminiModel.thinking?.mode === "google-level") {
@@ -1936,7 +2075,8 @@ function mapOptionsForApi<TApi extends Api>(
 			return castApi<"apple-foundation-models">({
 				...base,
 				toolChoice: options?.toolChoice,
-				reasoning: options?.disableReasoning || options?.forceReasoningOff ? undefined : options?.reasoning,
+				reasoning:
+					options?.disableReasoning || options?.forceReasoningOff ? undefined : standardEffort(options?.reasoning),
 			});
 		case "devin-agent": {
 			const devinModel = model as Model<"devin-agent">;
@@ -1954,7 +2094,7 @@ function mapOptionsForApi<TApi extends Api>(
 			const agyModel = model as Model<"antigravity-acp">;
 			const reasoning =
 				options?.reasoning && !options.disableReasoning && !options.forceReasoningOff && agyModel.reasoning
-					? requireSupportedEffort(agyModel, options.reasoning)
+					? standardEffort(requireSupportedEffort(agyModel, options.reasoning))
 					: undefined;
 			return castApi<"antigravity-acp">({ ...base, cwd: options?.cwd, reasoning });
 		}
