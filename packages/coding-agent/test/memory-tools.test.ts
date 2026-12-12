@@ -714,6 +714,50 @@ describe("Mnemopi backend lifecycle", () => {
 		db.close();
 	});
 
+	it("resolves the environment variable named by mnemopi.embeddingApiKey on each request", async () => {
+		const keyVariable = "OMP_MNEMOPI_TEST_EMBED_KEY";
+		const previousKey = Bun.env[keyVariable];
+		delete Bun.env[keyVariable];
+		const authorizations: (string | null)[] = [];
+		const server = Bun.serve({
+			port: 0,
+			fetch(request) {
+				const authorization = request.headers.get("authorization");
+				authorizations.push(authorization);
+				if (authorization !== "Bearer sk-embedding-test") return new Response("unauthorized", { status: 401 });
+				return Response.json({ data: [{ embedding: [0.25, 0.75], index: 0 }] });
+			},
+		});
+		try {
+			const settings = Settings.isolated({
+				...MNEMOPI_SETTINGS,
+				"mnemopi.noEmbeddings": false,
+				"mnemopi.embeddingModel": "bge-m3",
+				"mnemopi.embeddingApiUrl": `http://127.0.0.1:${server.port}/v1`,
+				"mnemopi.embeddingApiKey": keyVariable,
+				"mnemopi.dbPath": dbPath(),
+			});
+			const session = hostSession({ settings });
+			await mnemopiBackend.start({
+				session,
+				settings,
+				modelRegistry: MODEL_REGISTRY as never,
+				agentDir: tmp.path(),
+				taskDepth: 0,
+			});
+
+			registeredMnemopiState = getMnemopiSessionState(session);
+			if (!registeredMnemopiState) throw new Error("Mnemopi backend did not start");
+			Bun.env[keyVariable] = "sk-embedding-test";
+			await registeredMnemopiState.getScopedRetainTarget().memory.recall("embedding authentication");
+			expect(authorizations).toEqual(["Bearer sk-embedding-test"]);
+		} finally {
+			server.stop(true);
+			if (previousKey === undefined) delete Bun.env[keyVariable];
+			else Bun.env[keyVariable] = previousKey;
+		}
+	});
+
 	it("promotes aged working memory when the backend starts a top-level session (#10770)", async () => {
 		// `global` scoping with the shared `default` bank maps seed and started session to the same db.
 		const settings = Settings.isolated({
