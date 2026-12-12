@@ -20,7 +20,7 @@ import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { sendOperatorMessage } from "../registry/agent-chat";
 import { collectTrayInput, runsInlineAgent, TrayFeed, TrayMainActivity } from "./tray";
 import { type FleetRow, FleetThreads } from "./fleet-threads";
-import { TangentFeed } from "./tangents";
+import { type TanDispatch, TangentFeed } from "./tangents";
 import { FLEET_SENT_MESSAGE_TYPE, type FleetSentDetails } from "../ui/fleet/types";
 import type { JobWidgetRegistry } from "../job-widgets/types";
 import { type TrackSegment } from "./view-model/chrome/segment-track";
@@ -192,6 +192,7 @@ import { vocalizer } from "../tts/vocalizer";
 
 import type { StartupChangelogSelection } from "../utils/changelog";
 import { copyToClipboard, readTextFromClipboard } from "../utils/clipboard";
+import { resolveSessionMediaPath } from "../utils/media-file";
 import type { EventBus } from "../utils/event-bus";
 import { getEditorCommand, openInEditor } from "../utils/external-editor";
 
@@ -437,7 +438,12 @@ import {
 	cfgCompactionIdleThresholdTokens,
 	cfgCompactionIdleTimeoutSeconds,
 	cfgCompactionMethodOrder,
+	cfgCompactionModelThresholds,
+	cfgCompactionModelThresholdsEnabled,
+	cfgCompactionReserveTokens,
 	cfgCompactionSpotlightTargetTokens,
+	cfgCompactionThresholdPercent,
+	cfgCompactionThresholdTokens,
 } from "../session/context-settings";
 import { followTerminal, getThemeLoadError, onThemeChange, setSymbolPreset } from "../ui/theme/service";
 import {
@@ -549,6 +555,11 @@ const cfgLiveUiSettings = combine({
 	"composer.predictionAlternatives": cfgComposerPredictionAlternatives,
 	"compaction.enabled": cfgCompactionEnabled,
 	"compaction.methodOrder": cfgCompactionMethodOrder,
+	"compaction.thresholdPercent": cfgCompactionThresholdPercent,
+	"compaction.thresholdTokens": cfgCompactionThresholdTokens,
+	"compaction.reserveTokens": cfgCompactionReserveTokens,
+	"compaction.modelThresholds": cfgCompactionModelThresholds,
+	"compaction.modelThresholdsEnabled": cfgCompactionModelThresholdsEnabled,
 	"display.toolActivity": cfgDisplayToolActivity,
 	"display.shellVisualization": cfgDisplayShellVisualization,
 	"terminal.showImages": cfgTerminalShowImages,
@@ -1809,6 +1820,7 @@ export class InteractiveMode implements InteractiveModeContext {
 			onRenderError: (customType, error) =>
 				logger.warn("Extension message renderer failed", { customType, error: String(error) }),
 			imageLinks: (_message, images) => imageLinksForMessage(images, this.viewSession.sessionManager),
+			audioFile: source => resolveSessionMediaPath(source, this.viewSession.sessionManager),
 			showImages: this.#display.showImages,
 			skillPath: name => this.skillCommands.get(`skill:${name}`)?.filePath,
 			actions: () => true,
@@ -3783,6 +3795,13 @@ export class InteractiveMode implements InteractiveModeContext {
 				"compaction.idleThresholdTokens",
 				"compaction.idleMethodOrder",
 				"compaction.spotlightTargetTokens",
+				// The model's own trigger lowers the idle threshold for a pending switch.
+				"compaction.enabled",
+				"compaction.thresholdPercent",
+				"compaction.thresholdTokens",
+				"compaction.reserveTokens",
+				"compaction.modelThresholds",
+				"compaction.modelThresholdsEnabled",
 			)
 		) {
 			this.syncComposerState();
@@ -7977,6 +7996,10 @@ export class InteractiveMode implements InteractiveModeContext {
 
 	handleTangentEscape(): boolean {
 		return this.#tangents.handleEscape();
+	}
+
+	dispatchTangent(work: string, start: number): TanDispatch {
+		return this.#tangents.dispatch(work, start);
 	}
 
 	submitBtwFollowUp(question: string, images?: ImageContent[]): Promise<boolean> {

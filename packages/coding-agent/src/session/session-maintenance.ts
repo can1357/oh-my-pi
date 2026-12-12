@@ -115,6 +115,7 @@ import {
 	findCompactMode,
 	formatShakeSummary,
 	type HandoffGenerationOptions,
+	type IdleCompactionGateDecision,
 	isCompactionMethodUsable,
 	type PendingColdCompaction,
 	rankShakeRegionsWithSpotlight,
@@ -3627,6 +3628,36 @@ export class SessionMaintenance {
 		return true;
 	}
 
+	/**
+	 * The cold-resume idle gate for a user submission on `model`, shared by the composer preview
+	 * ({@link getPendingColdCompaction}) and the pre-prompt run so both decide alike. Passes the
+	 * model's own compaction trigger when its threshold pass would compact this context, so a
+	 * switched submission runs the prefix-free methods first even below the idle threshold.
+	 */
+	#evaluateColdResume(
+		model: Model,
+		contextWindow: number,
+		settings: CompactionSettings,
+		modelSwitched: boolean,
+	): IdleCompactionGateDecision {
+		const storedTokens = this.#estimateStoredContextTokens();
+		const contextTokens = Math.max(storedTokens, this.#host.getContextUsage({ contextWindow })?.tokens ?? 0);
+		return evaluateIdleCompactionGate({
+			mode: "cold-resume",
+			model,
+			settings,
+			contextTokens,
+			spotlightAvailable: this.#isSpotlightAvailable(),
+			isUserTurn: true,
+			modelSwitched,
+			...(shouldCompact(contextTokens, contextWindow, settings)
+				? { compactionTriggerTokens: resolveThresholdTokens(contextWindow, settings) }
+				: {}),
+			promptCacheStatus: this.#host.getPromptCacheStatus(),
+			lastAssistantTimestamp: this.#host.findLastAssistantMessage()?.timestamp,
+		});
+	}
+
 	/** Preview the deferred cold-resume or model-switch compaction queued for the next user turn, if any. */
 	getPendingColdCompaction(): PendingColdCompaction | undefined {
 		const model = this.#model;
@@ -3636,20 +3667,12 @@ export class SessionMaintenance {
 		const compactionSettings = this.#compactionSettings;
 		if (!compactionSettings.idleEnabled) return undefined;
 		if (this.#isColdCompactionSuppressed()) return undefined;
-		const modelSwitched = this.#hasOutstandingModelSwitch(model);
-		const storedTokens = this.#estimateStoredContextTokens();
-		const currentTokens = Math.max(storedTokens, this.#host.getContextUsage({ contextWindow })?.tokens ?? 0);
-		const decision = evaluateIdleCompactionGate({
-			mode: "cold-resume",
+		const decision = this.#evaluateColdResume(
 			model,
-			settings: compactionSettings,
-			contextTokens: currentTokens,
-			spotlightAvailable: this.#isSpotlightAvailable(),
-			isUserTurn: true,
-			modelSwitched,
-			promptCacheStatus: this.#host.getPromptCacheStatus(),
-			lastAssistantTimestamp: this.#host.findLastAssistantMessage()?.timestamp,
-		});
+			contextWindow,
+			compactionSettings,
+			this.#hasOutstandingModelSwitch(model),
+		);
 		if (!decision.shouldRun || decision.mode !== "cold-resume") {
 			return undefined;
 		}
@@ -3694,19 +3717,7 @@ export class SessionMaintenance {
 		// the immediate idle timer, running here on cold resumption or a model
 		// switch with the user's actual followup query before the request goes out.
 		if (compactionSettings.idleEnabled && options?.isUserTurn && !suppressed) {
-			const storedTokens = this.#estimateStoredContextTokens();
-			const currentTokens = Math.max(storedTokens, this.#host.getContextUsage({ contextWindow })?.tokens ?? 0);
-			const idleDecision = evaluateIdleCompactionGate({
-				mode: "cold-resume",
-				model,
-				settings: compactionSettings,
-				contextTokens: currentTokens,
-				spotlightAvailable: this.#isSpotlightAvailable(),
-				isUserTurn: true,
-				modelSwitched,
-				promptCacheStatus: this.#host.getPromptCacheStatus(),
-				lastAssistantTimestamp: this.#host.findLastAssistantMessage()?.timestamp,
-			});
+			const idleDecision = this.#evaluateColdResume(model, contextWindow, compactionSettings, modelSwitched);
 			if (idleDecision.shouldRun && idleDecision.mode === "cold-resume") {
 				logger.debug("Cold-resumption idle compaction triggered before prompt", {
 					currentTokens: idleDecision.contextTokens,

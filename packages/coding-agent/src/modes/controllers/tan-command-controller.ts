@@ -28,6 +28,7 @@ import { USER_TODO_EDIT_CUSTOM_TYPE } from "../../tools/todo";
 import type { TodoPhase } from "../../tools/details/todo";
 import { VIBE_TOOL_NAMES } from "../../tools/vibe";
 import type { InteractiveModeContext } from "../types";
+import { feedback } from "../view-model/chrome/status-notice";
 
 import { cfgTaskEnableLsp } from "../../task/settings";
 
@@ -222,7 +223,10 @@ export class TanCommandController {
 		const agentRegistry = AgentRegistry.global();
 		const label = `/tan ${previewWork(trimmedWork)}`;
 		const naming = generateTanName(session, trimmedWork);
-		this.ctx.showStatus("Naming background tan…", { until: naming });
+		// Tern draws the card now, its name pending; the job keeps the dispatch's clock.
+		const startTime = Date.now();
+		using card = this.ctx.dispatchTangent(trimmedWork, startTime);
+		this.ctx.showStatus("Naming background tan…", feedback.state);
 
 		await this.ctx.sessionManager.ensureOnDisk();
 		await this.ctx.sessionManager.flush();
@@ -490,8 +494,9 @@ export class TanCommandController {
 						}
 					}
 				},
-				{ ownerId, agentId: cloneId, request: trimmedWork },
+				{ ownerId, agentId: cloneId, request: trimmedWork, startTime },
 			);
+			card.start(cloneId);
 		} catch (error) {
 			if (cloneFile) await removeCloneSession(cloneFile);
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
@@ -510,7 +515,7 @@ export class TanCommandController {
 			attribution: "agent",
 			details: { jobId, agentId: cloneId, work: trimmedWork, sessionFile: cloneFile },
 		});
-		this.ctx.showStatus(`Dispatched background tan ${cloneId}`);
+		this.ctx.showStatus(`Dispatched background tan ${cloneId}`, feedback.state);
 		return true;
 	}
 }
