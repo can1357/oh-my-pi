@@ -16,11 +16,11 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { ASYNC_NOTIFY_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
 import { attachIrcWakeTurnMonitor } from "@oh-my-pi/pi-coding-agent/task/executor";
 import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import type { CoordinationDetails } from "@oh-my-pi/pi-coding-agent/tools/details/wait";
 import { WaitTool } from "@oh-my-pi/pi-coding-agent/tools/wait";
 import { logger } from "@oh-my-pi/pi-utils";
 import { createSessionDefaults } from "../helpers/session-defaults";
+import { toolSession } from "../helpers/tcodingagen12";
 import { until } from "../helpers/tcodingagen21";
 
 type IrcWakeObserver = (records: AgentMessage[]) => ((error?: unknown) => void | Promise<void>) | undefined;
@@ -418,6 +418,51 @@ describe("IRC", () => {
 			expect(bus.unansweredSends("0-Main", 0)).toEqual([]);
 		});
 
+		it("keeps a live handoff that succeeds while a later send waits on a failed revival", async () => {
+			vi.useFakeTimers();
+			const id = "0-Sub";
+			registry.register({ id, displayName: "task", kind: "sub", session: null, status: "idle" });
+			const handoff = Promise.withResolvers<void>();
+			const detach = bus.attachReceiver(id, () => handoff.promise);
+			const sentAt = Date.now();
+			const first = send("Main", id, "first ask");
+			detach();
+
+			registry.setStatus(id, "parked");
+			const revival = Promise.withResolvers<AgentSession>();
+			AgentLifecycleManager.global().adopt(id, { idleTtlMs: 0, revive: () => revival.promise });
+			const second = send("Main", id, "second ask");
+			handoff.resolve();
+			expect((await first).outcome).toBe("injected");
+			expect(bus.unansweredSends("Main", sentAt)).toMatchObject([{ ask: "second ask", delivering: true }]);
+
+			revival.reject(new Error("revival failed"));
+			expect((await second).outcome).toBe("failed");
+			expect(bus.unansweredSends("Main", sentAt)).toEqual([{ to: id, sentAt, promised: false, ask: "first ask" }]);
+			expect(bus.sentSince("Main", id, sentAt)).toBe(true);
+			expect(bus.lastMessageAt("Main", id)).toBe(sentAt);
+		});
+
+		it("does not let a slower handoff replace a newer success during rollback", async () => {
+			const id = "0-Sub";
+			registry.register({ id, displayName: "task", kind: "sub", session: null, status: "idle" });
+			const handoff = Promise.withResolvers<void>();
+			const detach = bus.attachReceiver(id, message => (message.body === "slow" ? handoff.promise : undefined));
+			const slow = send("Main", id, "slow");
+			expect((await send("Main", id, "newer")).outcome).toBe("injected");
+			detach();
+
+			registry.setStatus(id, "parked");
+			const revival = Promise.withResolvers<AgentSession>();
+			AgentLifecycleManager.global().adopt(id, { idleTtlMs: 0, revive: () => revival.promise });
+			const pending = send("Main", id, "pending");
+			handoff.resolve();
+			expect((await slow).outcome).toBe("injected");
+			revival.reject(new Error("revival failed"));
+			expect((await pending).outcome).toBe("failed");
+			expect(bus.unansweredSends("Main", 0)).toMatchObject([{ ask: "newer" }]);
+		});
+
 		it("takes back both of two sends whose revival fails, the earlier one too", async () => {
 			registry.register({ id: "0-Parked", displayName: "task", kind: "sub", session: null, status: "parked" });
 			const revival = Promise.withResolvers<AgentSession>();
@@ -484,43 +529,31 @@ describe("IRC", () => {
 			await settleUntil(() => text() !== undefined, "the send's answer");
 			expect(text()).toStartWith("Queued for 0-Slow");
 
-			const session = {
-				cwd: process.cwd(),
-				settings: Settings.isolated({ "launch.enabled": false }),
-				agentRegistry: registry,
-				getAgentId: () => "Main",
-			} as unknown as ToolSession;
-			let settled = false;
 			const interrupt = new AbortController();
-			const waiting = new WaitTool(session).execute("wait", {}, interrupt.signal);
-			const mark = () => {
-				settled = true;
-			};
-			void waiting.then(mark, mark);
+			const { waiting, settled } = mainWait(interrupt.signal);
 			await settleUntil(
-				() => settled || registry.awaits.waitersOn("0-Slow").length > 0,
+				() => settled() || registry.awaits.waitersOn("0-Slow").length > 0,
 				"the wait to hold on 0-Slow",
 			);
 			// The agent asked is being revived, not finished: the wait blocks for its answer.
-			expect(settled).toBe(false);
+			expect(settled()).toBe(false);
 
 			const revived = makeFakeSession();
 			revival.resolve(revived.session);
-			await settleUntil(() => settled || revived.delivered.length > 0, "the delivery to the revived session");
+			await settleUntil(() => settled() || revived.delivered.length > 0, "the delivery to the revived session");
 			// Revived, it is working on the message: still blocking.
-			expect(settled).toBe(false);
+			expect(settled()).toBe(false);
 			interrupt.abort(TOOL_INTERRUPT_ABORT_REASON);
 			expect((await waiting).details).toMatchObject({ op: "wait", interrupted: true });
 		});
 
 		/** The sender's real `wait`, as Main runs it, and whether it has returned. */
 		function mainWait(signal?: AbortSignal) {
-			const session = {
-				cwd: process.cwd(),
+			const session = toolSession({
 				settings: Settings.isolated({ "launch.enabled": false }),
 				agentRegistry: registry,
 				getAgentId: () => "Main",
-			} as unknown as ToolSession;
+			});
 			let settled = false;
 			const waiting = new WaitTool(session).execute("wait", {}, signal);
 			const mark = () => {
@@ -636,25 +669,6 @@ describe("IRC", () => {
 			await bus.send({ from: "0-Live", to: "Main", body: "all green" });
 			relay.resolve();
 			expect((await wait.waiting).details).toMatchObject({ op: "wait", interrupted: true });
-		});
-
-		it("ends a wait whose asked agent's relay fails as a turn that sent no reply", async () => {
-			const main = registerFake("Main", "main");
-			Object.assign(main.session, { hasIrcInterrupts: () => false });
-			// As a relay awaited over a closed worker link rejects.
-			const live = relayingSession(() => Promise.reject(new Error("rpc link closed")));
-			registry.register({ id: "0-Live", displayName: "task", kind: "sub", session: live.session, status: "idle" });
-			await bus.send({ from: "Main", to: "0-Live", body: "status?" });
-			const wait = mainWait();
-			await settleUntil(
-				() => wait.settled() || registry.awaits.waitersOn("0-Live").length > 0,
-				"the wait to hold on 0-Live",
-			);
-
-			turnSettles("0-Live", live.session);
-			const result = await wait.waiting;
-			expect(live.relayAsked()).toBe(true);
-			expect(textOf(result)).toContain("0-Live` finished its turn without replying");
 		});
 
 		/** `0-Live` asked by Main, its turn settled idle with its relay in flight, and Main's wait awaiting that relay. */

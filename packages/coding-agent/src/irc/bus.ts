@@ -54,8 +54,8 @@ interface SendMark {
 	/** The message's opening text (see {@link excerptOf}), for notices that quote an ask or a promise. */
 	excerpt: string;
 	/**
-	 * Set while the send is still being delivered: it was recorded before its recipient's revival. `prior` is the
-	 * record it replaced, restored if this send fails; `failed` marks a send taken back.
+	 * Set while the send is still being delivered: it was recorded before its recipient's revival. `prior` tracks
+	 * the previous send in start order, even if it finished later; `failed` marks a send taken back.
 	 */
 	delivery?: { prior: SendMark | undefined; failed: boolean };
 }
@@ -373,8 +373,16 @@ export class IrcBus implements IrcBusApi {
 
 	#record(table: Map<string, Map<string, SendMark>>, from: string, to: string, mark: SendMark): void {
 		const sent = this.#marks(table, from);
-		// Deliveries can settle out of order; keep the latest send.
-		if ((sent.get(to)?.seq ?? 0) < mark.seq) sent.set(to, mark);
+		const current = sent.get(to);
+		if (!current || current.seq < mark.seq) {
+			sent.set(to, mark);
+			return;
+		}
+		// A live handoff can succeed after newer sends started a revival. Keep it as their
+		// rollback point unless a newer send has already succeeded.
+		let delivery = current.delivery;
+		while (delivery?.prior && delivery.prior.seq > mark.seq) delivery = delivery.prior.delivery;
+		if (delivery) delivery.prior = mark;
 	}
 
 	/** Instance half of {@link IrcBus.recordReply}: records the job-carried reply on this bus. */

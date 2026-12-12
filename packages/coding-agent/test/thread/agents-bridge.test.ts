@@ -9,7 +9,6 @@ import type { EffectiveExtensionRoots } from "../../src/capability/types";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
 import { IrcBus } from "../../src/irc/bus";
-import type { IrcMessage } from "../../src/irc/irc-types";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
@@ -25,11 +24,11 @@ import type { ThreadService } from "../../src/thread/services";
 import { agentsThreadService } from "../../src/thread/services/agents";
 import { identityThreadService } from "../../src/thread/services/identity";
 import { SubagentWorker } from "../../src/thread/subagent-worker";
-import type { ToolSession } from "../../src/tools";
 import { WaitTool } from "../../src/tools/wait";
 import { WriteTool } from "../../src/tools/write";
 import type { AgentsProbe, AgentsProbeGlobals } from "../fixtures/agents-bridge-worker";
 import { mirrorOf, useAgentGlobals, waitFor } from "../helpers/t-coding-agen-34";
+import { toolSession } from "../helpers/tcodingagen12";
 
 const cleanups = useAgentGlobals();
 
@@ -346,19 +345,9 @@ describe("agent bridging across subagent workers", () => {
 		const { worker, probe } = await startWorker();
 		const registry = AgentRegistry.global();
 		// The sender's own session is reached through main, as a parked or revived sender's would be.
-		const notices: IrcMessage[] = [];
-		registry.register({
-			id: "Sender",
-			displayName: "Sender",
-			kind: "sub",
-			status: "idle",
-			session: {
-				deliverIrcMessage: async (message: IrcMessage) => {
-					notices.push(message);
-					return "injected";
-				},
-			} as unknown as AgentSession,
-		});
+		const sender = await mainSession("Sender");
+		const notices = vi.spyOn(sender, "deliverIrcMessage");
+		registry.register({ id: "Sender", displayName: "Sender", kind: "sub", status: "idle", session: sender });
 		registry.register({ id: "Slow", displayName: "Slow", kind: "sub", session: null, status: "parked" });
 		const revival = Promise.withResolvers<AgentSession>();
 		AgentLifecycleManager.global().adopt("Slow", { idleTtlMs: 0, revive: () => revival.promise });
@@ -368,9 +357,10 @@ describe("agent bridging across subagent workers", () => {
 		// The pool ends the idle worker before the revival settles.
 		worker.terminate("idle");
 		revival.reject(new Error("revive exploded"));
-		await waitFor(() => notices.length > 0);
-		expect(notices[0]).toMatchObject({ from: "Slow", to: "Sender", wakeRelay: true });
-		expect(notices[0]?.body).toContain("revive exploded");
+		await waitFor(() => notices.mock.calls.length > 0);
+		expect(notices.mock.calls[0]?.[0]).toMatchObject({ from: "Slow", to: "Sender", wakeRelay: true });
+		expect(notices.mock.calls[0]?.[0].body).toContain("revive exploded");
+		await notices.mock.results[0]?.value;
 	}, 20_000);
 
 	it("ends a wait on a worker-homed agent whose relay is cut off by its worker's end as a turn without a reply", async () => {
@@ -391,12 +381,11 @@ describe("agent bridging across subagent workers", () => {
 		// A wake-turn relay that has not gone out: W1's waitForIrcReplies stays pending in the worker.
 		await probe.holdIrcReply("W1");
 		const relayWaits = vi.spyOn(remote, "waitForIrcReplies");
-		const session = {
-			cwd: process.cwd(),
+		const session = toolSession({
 			settings: Settings.isolated({ "launch.enabled": false }),
 			agentRegistry: registry,
 			getAgentId: () => "Main",
-		} as unknown as ToolSession;
+		});
 		const waiting = new WaitTool(session).execute("wait", {});
 		await waitFor(() => registry.awaits.waitersOn("W1").length > 0);
 
