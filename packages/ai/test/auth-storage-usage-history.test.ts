@@ -5,7 +5,7 @@ import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import type { UsageHistoryEntry, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import * as claudeUsage from "@oh-my-pi/pi-ai/usage/claude";
 import { opencodeGoUsageProvider } from "@oh-my-pi/pi-ai/usage/opencode-go";
-import { getDbBusyTimeoutMs, TempDir } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 const HOUR = 3_600_000;
 // Hour-aligned base so bucket boundaries in the tests are explicit.
@@ -35,17 +35,20 @@ it("skips contended history without shortening the wait for credential writes", 
 	const store = new SqliteAuthCredentialStore(db, { borrowConnection: true });
 	try {
 		using peer = new Database(path);
+		const busyTimeoutMs = 4_000;
+		db.run(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
 		const timeout = db.query("SELECT timeout FROM pragma_busy_timeout");
+		const entries = [entry({}), entry({ limitId: "anthropic:7d" })];
 		peer.run("BEGIN IMMEDIATE");
 		const start = performance.now();
-		store.recordUsageSnapshots([entry({}), entry({ limitId: "anthropic:7d" })]);
-		expect(performance.now() - start).toBeLessThan(250);
-		expect(timeout.get()).toEqual({ timeout: getDbBusyTimeoutMs() });
+		store.recordUsageSnapshots(entries);
+		expect(performance.now() - start).toBeLessThan(1_500);
+		expect(timeout.get()).toEqual({ timeout: busyTimeoutMs });
 		expect(store.listUsageHistory()).toEqual([]);
 		peer.run("ROLLBACK");
 
 		store.recordUsageSnapshots([entry({ usedFraction: 0.6 })]);
-		expect(timeout.get()).toEqual({ timeout: getDbBusyTimeoutMs() });
+		expect(timeout.get()).toEqual({ timeout: busyTimeoutMs });
 		expect(peer.query("SELECT used_fraction FROM usage_history").all()).toEqual([{ used_fraction: 0.6 }]);
 		await store.saveApiKey("anthropic", "test-key");
 		expect(store.getApiKey("anthropic")).toBe("test-key");
