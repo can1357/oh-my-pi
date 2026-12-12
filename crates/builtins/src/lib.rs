@@ -28,6 +28,9 @@ mod stack;
 #[cfg(any(feature = "util.awk", feature = "util.perl"))]
 mod deep;
 mod stdio;
+/// Writes the programs a test runs from a child, so no fork holds them busy.
+#[cfg(all(test, unix, feature = "util.rsync"))]
+mod testprog;
 /// The shell's locale categories, shared by the locale-aware utilities.
 #[cfg(any(
 	feature = "util.column",

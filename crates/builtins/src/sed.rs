@@ -11635,14 +11635,10 @@ mod tests {
 	#[cfg(unix)]
 	#[test]
 	fn w_files_stay_unwritten_when_a_closed_reader_stops_sed() {
-		use crate::openfile::OpenFile;
-
 		let dir = tempfile::tempdir().unwrap();
 		let input: String = (1..=2000).map(|n| format!("{n}\n")).collect();
 		let (mut host, capture) = crate::host::Host::for_test("sed", input, dir.path());
-		let (reader, writer) = std::io::pipe().unwrap();
-		drop(reader);
-		host.set_test_stdout(OpenFile::from(writer));
+		host.set_test_stdout(crate::host::widowed_pipe());
 		let parsed = <Sed as clap::Parser>::try_parse_from(["sed", "-n", "-e", "1w out", "-e", "p"]).unwrap();
 		let code = crate::host::run_caught::<Sed>(parsed, &mut host);
 		assert_eq!((code, capture.err().as_str()), (crate::host::SIGPIPE_EXIT_CODE, ""));
