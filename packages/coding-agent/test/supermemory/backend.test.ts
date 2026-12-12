@@ -576,6 +576,42 @@ describe("supermemoryBackend", () => {
 		expect(create.mock.calls[0]?.[1]?.content).toContain("retried answer");
 	});
 
+	it("keeps the answer to an image-only prompt out of the previous turn's window", async () => {
+		const create = vi
+			.spyOn(SupermemoryClient.prototype, "addDocument")
+			.mockResolvedValue({ id: "d", status: "queued" });
+		const session = makeSession({ settings: { "supermemory.retainEveryNTurns": 1 } });
+		await start(session);
+		session.addTurn("one");
+		await session.endTurn();
+		const entries = session.sessionManager.getEntries();
+		const at = new Date(0).toISOString();
+		session.emitStart();
+		entries.push({
+			type: "message",
+			id: "u-image",
+			parentId: null,
+			timestamp: at,
+			message: { role: "user", content: [{ type: "image", data: "AAAA", mimeType: "image/png" }], timestamp: 0 },
+		} as never);
+		entries.push({
+			type: "message",
+			id: "a-image",
+			parentId: null,
+			timestamp: at,
+			message: { role: "assistant", content: [{ type: "text", text: "the picture shows a cat" }], timestamp: 0 },
+		} as never);
+		await session.endTurn();
+		session.addTurn("two");
+		await session.endTurn();
+
+		// Turn one's document is never re-sent with the unrelated answer; the next text turn opens its own window.
+		const sent = create.mock.calls.map(call => [call[1]?.id, call[1]?.metadata?.turnStart, call[1]?.content]);
+		expect(sent.map(([, turnStart]) => turnStart)).toEqual([0, 1]);
+		expect(sent[0]?.[0]).not.toBe(sent[1]?.[0]);
+		expect(sent.some(([, , content]) => String(content).includes("cat"))).toBe(false);
+	});
+
 	it("/memory clear revokes a recall that was still being prepared", async () => {
 		spyRecall();
 		const session = makeSession();

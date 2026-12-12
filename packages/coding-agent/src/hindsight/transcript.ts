@@ -96,7 +96,8 @@ export interface TranscriptTurnOptions {
 	customTurns?: boolean;
 }
 
-function isUserTurn(entry: SessionEntry, options?: TranscriptTurnOptions): boolean {
+/** Whether `entry` opens a user turn {@link countUserTurns} counts: one with substantive text, not an image- or emoji-only prompt. */
+export function isUserTurn(entry: SessionEntry, options?: TranscriptTurnOptions): boolean {
 	const text =
 		entry.type === "message" && entry.message.role === "user"
 			? extractUserText(entry.message)

@@ -2,7 +2,7 @@ import * as path from "node:path";
 import { errorMessage, escapeXmlText, logger, prompt, sanitizeText, truncate } from "@oh-my-pi/pi-utils";
 import { redactMemorySecrets } from "../memory-backend/redact";
 import { type HindsightMessage, prepareRetentionTranscript } from "../hindsight/content";
-import { countUserTurns, extractMessages, retentionStart, userTurnEntryIds } from "../hindsight/transcript";
+import { countUserTurns, extractMessages, isUserTurn, retentionStart, userTurnEntryIds } from "../hindsight/transcript";
 import {
 	cleanOutboxText,
 	MemoryOutbox,
@@ -773,32 +773,34 @@ export class SupermemorySessionState implements SupermemorySessionStateApi {
 	}
 
 	/**
-	 * The branch's entries from `start` that automatic retention may send: only messages written during
-	 * one of its runs, on any branch. In file order a start marker (`agent_start`) opens a run and a stop
-	 * (`agent_end`, dispose) closes it; whatever lies outside (another process with retention off, a
-	 * transcript used without Supermemory, turns from before it first ran) is never sent. A start counts
-	 * once a later stop of the same run closed it (a run can start several model loops), or while its own
-	 * state runs; a run a crash left open never counts. An answer counts only with its user turn, so a
-	 * continuation of a turn retention never saw cannot land in an older window. Without automatic
-	 * retention, `/memory enqueue` sends what the user asked for, all of it.
+	 * The branch's entries from `start` that retention may send. With automatic retention, only messages
+	 * written during one of its runs, on any branch. In file order a start marker (`agent_start`) opens a
+	 * run and a stop (`agent_end`, dispose) closes it; whatever lies outside (another process with
+	 * retention off, a transcript used without Supermemory, turns from before it first ran) is never sent.
+	 * A start counts once a later stop of the same run closed it (a run can start several model loops), or
+	 * while its own state runs; a run a crash left open never counts. Without automatic retention,
+	 * `/memory enqueue` sends what the user asked for, all of it. Either way an answer counts only with
+	 * its user turn, so a continuation of a turn retention never saw, or the answer to an image- or
+	 * emoji-only prompt (no turn, as {@link countUserTurns} counts them), cannot land in an older window.
 	 */
 	#retainable(path: readonly SessionEntry[], start: number): SessionEntry[] {
 		const own = path.slice(start);
-		if (!this.automatic || !this.#config.autoRetain) return own;
-		const entries = this.session.sessionManager.getEntries();
-		const lastStop = new Map<string | undefined, number>();
-		for (let index = 0; index < entries.length; index++) {
-			const marker = retentionMarker(entries[index]);
-			if (marker?.stoppedAt !== undefined) lastStop.set(marker.run, index);
-		}
-		const inRun = new Set<string>();
-		let on = false;
-		for (let index = 0; index < entries.length; index++) {
-			const entry = entries[index]!;
-			const marker = retentionMarker(entry);
-			if (marker?.started) on = (lastStop.get(marker.run) ?? -1) > index || marker.run === this.#runId;
-			else if (marker?.stoppedAt !== undefined) on = false;
-			else if (on && (entry.type === "message" || entry.type === "custom_message")) inRun.add(entry.id);
+		const inRun = this.automatic && this.#config.autoRetain ? new Set<string>() : undefined;
+		if (inRun) {
+			const entries = this.session.sessionManager.getEntries();
+			const lastStop = new Map<string | undefined, number>();
+			for (let index = 0; index < entries.length; index++) {
+				const marker = retentionMarker(entries[index]);
+				if (marker?.stoppedAt !== undefined) lastStop.set(marker.run, index);
+			}
+			let on = false;
+			for (let index = 0; index < entries.length; index++) {
+				const entry = entries[index]!;
+				const marker = retentionMarker(entry);
+				if (marker?.started) on = (lastStop.get(marker.run) ?? -1) > index || marker.run === this.#runId;
+				else if (marker?.stoppedAt !== undefined) on = false;
+				else if (on && (entry.type === "message" || entry.type === "custom_message")) inRun.add(entry.id);
+			}
 		}
 		const retainable: SessionEntry[] = [];
 		let turnRetainable = false;
@@ -808,12 +810,12 @@ export class SupermemorySessionState implements SupermemorySessionStateApi {
 			const turnStart =
 				(entry.type === "message" && entry.message.role === "user") ||
 				(entry.type === "custom_message" && isUserTurnInitiator(entry));
-			if (turnStart) turnRetainable = inRun.has(entry.id);
+			if (turnStart) turnRetainable = isUserTurn(entry, CUSTOM_TURNS) && (inRun?.has(entry.id) ?? true);
 			if (entry.type !== "message" && !turnStart) {
 				retainable.push(entry);
 				continue;
 			}
-			if (turnRetainable && inRun.has(entry.id)) retainable.push(entry);
+			if (turnRetainable && (inRun?.has(entry.id) ?? true)) retainable.push(entry);
 		}
 		return retainable;
 	}
