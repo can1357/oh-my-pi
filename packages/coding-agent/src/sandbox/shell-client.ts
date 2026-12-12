@@ -13,6 +13,9 @@ import * as path from "node:path";
 import {
 	type GrepMatch,
 	type HeldProcess,
+	type PipeStreamInfo,
+	type PipeStreamLines,
+	Process,
 	type PtyArgvStartOptions,
 	type PtyRunResult,
 	type ShellCommands,
@@ -20,17 +23,23 @@ import {
 	type ShellFsResponse,
 	type ShellRunOptions,
 	type ShellRunResult,
+	type ShellJobEvent,
+	type ShellJobExit,
+	type ShellJobInfo,
 	sandboxSupport,
 } from "@oh-my-pi/pi-natives";
 import { errorMessage, logger, settleWithin } from "@oh-my-pi/pi-utils";
 import { SANDBOX_HOST_ARG } from "../cli/worker-selectors";
 import { resolveCliEntryCmd, StderrTail, workerEnvFromParent } from "../subprocess/worker-client";
+import type { JobStreamSource } from "../async/job-output";
 import { quotePosixArgv } from "../utils/shell-quote";
 import {
 	decodeHostMessage,
 	encodeHostMessage,
 	type HostCommandOutcome,
 	type HostEvent,
+	type HostJobEvent,
+	type HostJobInfo,
 	type HostPtyStart,
 	type HostRequest,
 	type HostResults,
@@ -107,6 +116,8 @@ const HOST_EVENT_FIELDS: Record<Exclude<HostEvent, { ok: boolean }>["ev"], reado
 	"search.matches": ["id"],
 	"pty.data": ["pty"],
 	"pty.exit": ["pty"],
+	"shell.job": ["shell"],
+	"shell.held": ["shell"],
 	log: [],
 };
 
@@ -116,7 +127,9 @@ function isHostEvent(value: unknown): value is HostEvent {
 	const record = value as Record<string, unknown>;
 	if ("ok" in record) return typeof record.id === "number" && typeof record.ok === "boolean";
 	const fields =
-		typeof record.ev === "string" ? HOST_EVENT_FIELDS[record.ev as keyof typeof HOST_EVENT_FIELDS] : undefined;
+		typeof record.ev === "string" && Object.hasOwn(HOST_EVENT_FIELDS, record.ev)
+			? HOST_EVENT_FIELDS[record.ev as keyof typeof HOST_EVENT_FIELDS]
+			: undefined;
 	return fields !== undefined && fields.every(field => typeof record[field] === "number");
 }
 
@@ -132,10 +145,34 @@ interface PtyRoutes {
 	onFail(error: Error): void;
 }
 
-type Notification = Extract<HostRequest, { op: "pty.write" | "pty.resize" | "fs.reply" | "cmd.reply" | "call.abort" }>;
+/** The requests without a reply: they carry no `id`. */
+type Notification = Exclude<HostRequest, { id: number }>;
 /** A request awaiting a reply, before the connection numbers it. */
 type HostCall =
 	Exclude<HostRequest, Notification> extends infer R ? (R extends unknown ? Omit<R, "id"> : never) : never;
+
+/** Pids of the host processes alive now. */
+const liveHostPids = new Set<number>();
+/** Ancestors {@link runsInSandboxHost} looks at, past which a pid counts as outside. */
+const MAX_ANCESTRY = 64;
+
+/** Whether `pid` is a live sandbox host or descends from one: it runs inside the OS sandbox. */
+export function runsInSandboxHost(pid: number): boolean {
+	if (liveHostPids.size === 0) return false;
+	let current = Process.fromPid(pid);
+	for (let steps = 0; current && steps < MAX_ANCESTRY; steps++) {
+		if (liveHostPids.has(current.pid)) return true;
+		const { ppid } = current;
+		if (!ppid || ppid <= 1 || ppid === current.pid) return false;
+		const parent = Process.fromPid(ppid);
+		// Windows keeps an exited parent's pid, which a newer process may reuse: a real parent is never younger.
+		const born = current.startTime();
+		const parentBorn = parent?.startTime() ?? null;
+		if (born === null || parentBorn === null || parentBorn > born) return false;
+		current = parent;
+	}
+	return false;
+}
 
 /** One JSONL connection to a running host process. */
 export class SandboxHostConnection {
@@ -155,6 +192,8 @@ export class SandboxHostConnection {
 	readonly #shellFilesystems = new Map<number, { run: number; filesystem: ShellFilesystem }>();
 	/** Eval cells' touch routes opened and not yet closed: their changes live in the host. */
 	#openRoutes = 0;
+	/** Per host shell, the mirror of its tracked units and held externals. */
+	readonly #mirrors = new Map<number, HostShellMirror>();
 
 	private constructor(child: SandboxChild) {
 		this.#child = child;
@@ -219,6 +258,7 @@ export class SandboxHostConnection {
 			}
 		} else if (message.op === "shell.dispose") {
 			this.#shellFilesystems.delete(message.shell);
+			this.#mirrors.delete(message.shell);
 		} else if (message.op === "touch.open" || message.op === "touch.close") {
 			// Counted from the request on, so a retire racing the open's reply waits for the close.
 			if (message.op === "touch.open") this.#openRoutes++;
@@ -243,6 +283,12 @@ export class SandboxHostConnection {
 
 	notify(message: Notification): void {
 		if (!this.#failure) this.#write(encodeHostMessage(message));
+	}
+
+	/** Routes `shell.job`/`shell.held` of `mirror`'s host shell to it until the shell's disposal. */
+	attachShell(mirror: HostShellMirror): void {
+		mirror.attach(this);
+		if (!this.#failure) this.#mirrors.set(mirror.shell, mirror);
 	}
 
 	/** Routes `pty.data`/`pty.exit` of `pty` until it exits. */
@@ -279,7 +325,10 @@ export class SandboxHostConnection {
 	#start(): void {
 		void this.#readStdout();
 		const stderrDone = this.#readStderr();
+		const { pid } = this.#child;
+		if (pid > 0) liveHostPids.add(pid);
 		void this.#child.exited.then(async code => {
+			liveHostPids.delete(pid);
 			// Let the last stderr lines (the reason it died) land first.
 			await settleWithin(stderrDone, 200);
 			this.#fail(new Error(`Sandbox host exited unexpectedly (exit code ${code})${this.#stderrTail.suffix()}`));
@@ -304,6 +353,9 @@ export class SandboxHostConnection {
 		this.#ready.promise.catch(() => {});
 		for (const pending of this.#pending.values()) pending.reject(error);
 		this.#pending.clear();
+		// The host took its units down with it: each mirror settles its live ones as lost.
+		for (const mirror of this.#mirrors.values()) mirror.close();
+		this.#mirrors.clear();
 		this.#shellFilesystems.clear();
 		for (const pty of this.#ptys.values()) pty.onFail(error);
 		this.#ptys.clear();
@@ -446,6 +498,12 @@ export class SandboxHostConnection {
 			case "log":
 				logger.emitForeign({ ...event.record, timestamp: new Date(event.record.timestamp) });
 				return;
+			case "shell.job":
+				this.#mirrors.get(event.shell)?.event(event.event);
+				return;
+			case "shell.held":
+				this.#mirrors.get(event.shell)?.held(event.held);
+				return;
 		}
 	}
 }
@@ -567,6 +625,389 @@ export async function sandboxHostPids(agentSessionKey: string | undefined, works
 	return settled.flatMap(outcome => (outcome.status === "fulfilled" ? [outcome.value.pid] : []));
 }
 
+// ── Tracked units ────────────────────────────────────────────────────────────
+
+/** Most live tracked units one host shell may report; also the most children its parked settles carry. */
+const MAX_SHELL_UNITS = 256;
+/** Settles of units not reported yet that a mirror parks; the oldest is evicted. */
+const MAX_EARLY_SETTLES = 64;
+/** Released tokens a mirror remembers to drop their late settles; the oldest is forgotten. */
+const MAX_RELEASED = 4096;
+const MAX_HELD = 4096;
+const MAX_JOB_COMMAND = 16 * 1024;
+const MAX_JOB_STREAMS = 64;
+/** Characters of a stream's `producer`, `consumer` or `node` a mirror keeps: display text, cut. */
+const MAX_STREAM_TEXT = 4 * 1024;
+/** The per-line cut of a stream read that names none (native default). */
+const DEFAULT_MAX_LINE_BYTES = 4096;
+const MAX_SIGNAL = 32;
+const EXIT_KINDS: ReadonlySet<unknown> = new Set(["exited", "signaled", "cancelled", "lost"]);
+const STREAM_KINDS: ReadonlySet<unknown> = new Set(["output", "pipe", "file"]);
+
+/** A check of a value the (untrusted) host reports about units. */
+type Check = (value: unknown) => boolean;
+const isInt: Check = Number.isSafeInteger;
+const isNum: Check = value => typeof value === "number" && Number.isFinite(value);
+const isBool: Check = value => typeof value === "boolean";
+const isStr: Check = value => typeof value === "string";
+const opt =
+	(check: Check): Check =>
+	value =>
+		value === undefined || check(value);
+const listOf =
+	(check: Check, max: number): Check =>
+	value =>
+		Array.isArray(value) && value.length <= max && value.every(check);
+/** Every field of `T` passes its check (`Record<keyof T, …>` keeps the spec complete). */
+function shaped<T>(spec: Record<keyof T, Check>): Check {
+	const entries = Object.entries<Check>(spec);
+	return value =>
+		typeof value === "object" &&
+		value !== null &&
+		entries.every(([key, check]) => check((value as Record<string, unknown>)[key]));
+}
+const isToken: Check = value => isInt(value) && (value as number) > 0;
+const isStreams = listOf(
+	shaped<PipeStreamInfo>({
+		id: isInt,
+		kind: kind => STREAM_KINDS.has(kind),
+		producer: isStr,
+		consumer: isStr,
+		total: isNum,
+		open: isBool,
+		node: opt(isStr),
+		modified: isNum,
+		lines: isInt,
+		partial: isBool,
+		firstKeptLine: isInt,
+		binary: isBool,
+		replacedBy: opt(isInt),
+	}),
+	MAX_JOB_STREAMS,
+);
+const isJob = shaped<HostJobInfo>({
+	token: isToken,
+	parent: opt(isInt),
+	command: isStr,
+	pid: opt(isInt),
+	number: opt(isInt),
+	detached: isBool,
+	startedAt: isNum,
+	streams: isStreams,
+});
+const isExit = shaped<ShellJobExit>({
+	kind: kind => EXIT_KINDS.has(kind),
+	status: opt(isNum),
+	signal: opt(signal => isStr(signal) && (signal as string).length <= MAX_SIGNAL),
+	endedAt: isNum,
+});
+const isEventShape = shaped<HostJobEvent>({
+	token: isToken,
+	kind: kind => kind === "settled" || kind === "output",
+	exit: opt(isExit),
+	children: opt(listOf(isJob, MAX_SHELL_UNITS)),
+	stream: opt(isInt),
+	lines: opt(isInt),
+	modified: opt(isNum),
+});
+const isEvent: Check = value =>
+	isEventShape(value) && ((value as HostJobEvent).kind === "output" || isExit((value as HostJobEvent).exit));
+/** Any number of entries: past {@link MAX_HELD} they are dropped, not refused (ancestry still names their pids). */
+const isHeld = listOf(
+	shaped<HeldProcess>({
+		pid: pid => isInt(pid) && (pid as number) > 0 && (pid as number) < 2 ** 31,
+		detached: isBool,
+		job: opt(isInt),
+	}),
+	Number.POSITIVE_INFINITY,
+);
+/** A read of at most `max` lines, each cut at `maxLineBytes` (a UTF-8 cut leaves no more UTF-16 units). */
+const isLines = (max: number, maxLineBytes: number): Check =>
+	shaped<PipeStreamLines>({
+		id: isInt,
+		from: isInt,
+		lines: listOf(line => isStr(line) && (line as string).length <= maxLineBytes, max),
+		clipped: listOf(isInt, max),
+		firstKeptLine: isInt,
+		total: isInt,
+		partial: isBool,
+		open: isBool,
+		binary: isBool,
+	});
+
+/** `value` once `check` passed; otherwise the host broke the protocol and the caller kills the connection. */
+function checked<T>(value: unknown, check: Check, what: string): T {
+	if (!check(value)) throw new Error(`invalid ${what}`);
+	return value as T;
+}
+
+// A mirror keeps only copies of the checked fields: never the host's message, nor any key it added.
+
+/** `text` cut to `max` characters; copied, since a slice would keep the whole reported string alive. */
+function clip(text: string, max: number): string {
+	return text.length > max ? Buffer.from(text.slice(0, max)).toString() : text;
+}
+
+function ownExit({ kind, status, signal, endedAt }: ShellJobExit): ShellJobExit {
+	return { kind, status, signal, endedAt };
+}
+
+function ownStream({
+	id,
+	kind,
+	producer,
+	consumer,
+	total,
+	open,
+	node,
+	modified,
+	lines,
+	partial,
+	firstKeptLine,
+	binary,
+	replacedBy,
+}: PipeStreamInfo): PipeStreamInfo {
+	return {
+		id,
+		kind,
+		producer: clip(producer, MAX_STREAM_TEXT),
+		consumer: clip(consumer, MAX_STREAM_TEXT),
+		total,
+		open,
+		node: node === undefined ? undefined : clip(node, MAX_STREAM_TEXT),
+		modified,
+		lines,
+		partial,
+		firstKeptLine,
+		binary,
+		replacedBy,
+	};
+}
+
+/** `job` with only its stream 0: what `list()` is read for (where a notify starts). */
+function ownJob({ token, parent, command, pid, number, detached, startedAt, streams }: HostJobInfo): HostJobInfo {
+	const output = streams.find(stream => stream.id === 0);
+	return {
+		token,
+		parent,
+		command: clip(command, MAX_JOB_COMMAND),
+		pid,
+		number,
+		detached,
+		startedAt,
+		streams: output ? [ownStream(output)] : [],
+	};
+}
+
+interface MirroredUnit {
+	exit: ShellJobExit | null;
+	streams: JobStreamSource;
+}
+
+/**
+ * A host shell's tracked units and held externals as the host last reported them: the synchronous
+ * `ShellJobHost` surface of a {@link SandboxedShell}. Holds no reference to its SandboxedShell (the
+ * connection routes to it for the shell's whole life, and the finalizer must still fire).
+ */
+class HostShellMirror {
+	#connection: SandboxHostConnection | undefined;
+	#listener: ((error: Error | null, event: ShellJobEvent) => void) | undefined;
+	readonly #units = new Map<number, MirroredUnit>();
+	/** Settles of units not reported yet, by token (FIFO-evicted). */
+	readonly #early = new Map<number, HostJobEvent>();
+	/** Tokens grow per shell: a released one never comes back, so this filters stale settles exactly. */
+	readonly #released = new Set<number>();
+	#held: HeldProcess[] = [];
+	#closed = false;
+
+	constructor(readonly shell: number) {}
+
+	attach(connection: SandboxHostConnection): void {
+		this.#connection = connection;
+	}
+
+	onJobEvent(callback?: ((error: Error | null, event: ShellJobEvent) => void) | null): void {
+		this.#listener = callback ?? undefined;
+	}
+
+	jobExit(token: number): ShellJobExit | null {
+		return this.#units.get(token)?.exit ?? null;
+	}
+
+	cancelJob(token: number): boolean {
+		// A unit that exited in the host while its settle is still on the wire answers true: a job
+		// ending right at its deadline then reads as timed out.
+		if (this.#closed || this.#units.get(token)?.exit !== null) return false;
+		this.#connection?.notify({ op: "shell.jobCancel", shell: this.shell, token });
+		return true;
+	}
+
+	releaseJob(token: number): void {
+		if (this.#units.delete(token)) this.#release(token);
+	}
+
+	watchJobOutput(token: number, on: boolean): void {
+		if (this.#units.get(token)?.exit === null)
+			this.#connection?.notify({ op: "shell.jobWatch", shell: this.shell, token, on });
+	}
+
+	jobStreams(token: number): JobStreamSource | null {
+		return this.#closed ? null : (this.#units.get(token)?.streams ?? null);
+	}
+
+	heldProcesses(): HeldProcess[] {
+		return this.#held;
+	}
+
+	/** A run reply's units (at most `limit`), then the settles that arrived before it. */
+	announce(value: unknown, limit = MAX_SHELL_UNITS): ShellJobInfo[] {
+		const jobs = this.#add(checked<HostJobInfo[]>(value, listOf(isJob, limit), "job report").map(ownJob));
+		this.#replay(jobs);
+		// The host closed while this reply was on its way (a retire closes once the run settled): they are lost too.
+		if (this.#closed) this.close();
+		return jobs;
+	}
+
+	event(value: unknown): void {
+		const event = checked<HostJobEvent>(value, isEvent, "job event");
+		const { token } = event;
+		const unit = this.#units.get(token);
+		if (event.kind === "output") {
+			if (unit?.exit === null)
+				this.#emit({ kind: "output", token, stream: event.stream, lines: event.lines, modified: event.modified });
+			return;
+		}
+		if (this.#released.has(token)) {
+			// Released while its settle was on the wire: its children are released too, as natively.
+			for (const child of event.children ?? []) {
+				if (this.#units.has(child.token) || this.#released.has(child.token)) continue;
+				this.#early.delete(child.token);
+				this.#release(child.token);
+			}
+			return;
+		}
+		if (unit?.exit) return;
+		const settled: HostJobEvent = {
+			token,
+			kind: "settled",
+			exit: ownExit(event.exit!),
+			children: event.children?.map(ownJob),
+		};
+		if (unit) this.#settle(unit, settled);
+		else this.#park(settled);
+	}
+
+	held(value: unknown): void {
+		this.#held = checked<HeldProcess[]>(value, isHeld, "held processes")
+			.slice(0, MAX_HELD)
+			.map(({ pid, detached, job }) => ({ pid, detached, job }));
+	}
+
+	/** The host is gone and took its units along: each live one settles as lost. */
+	close(): void {
+		this.#closed = true;
+		this.#held = [];
+		const endedAt = Date.now();
+		for (const [token, unit] of this.#units) {
+			if (unit.exit) continue;
+			unit.exit = { kind: "lost", endedAt };
+			this.#emit({ kind: "settled", token, exit: unit.exit });
+		}
+	}
+
+	#add(jobs: HostJobInfo[]): ShellJobInfo[] {
+		let live = 0;
+		for (const unit of this.#units.values()) if (!unit.exit) live++;
+		if (live + jobs.length > MAX_SHELL_UNITS) throw new Error("invalid job count");
+		return jobs.map(({ streams, ...info }) => {
+			if (this.#units.has(info.token) || this.#released.has(info.token)) throw new Error("duplicate job token");
+			this.#units.set(info.token, { exit: null, streams: this.#streams(info.token, streams[0]) });
+			return info;
+		});
+	}
+
+	#release(token: number): void {
+		this.#released.add(token);
+		if (this.#released.size > MAX_RELEASED) this.#released.delete(this.#released.values().next().value!);
+		this.#connection?.notify({ op: "shell.jobRelease", shell: this.shell, token });
+	}
+
+	/** The run reply (or the parent's settle) that reports this unit is still on its way. */
+	#park(event: HostJobEvent): void {
+		this.#early.delete(event.token);
+		this.#early.set(event.token, event);
+		let children = 0;
+		for (const parked of this.#early.values()) children += parked.children?.length ?? 0;
+		while (this.#early.size > MAX_EARLY_SETTLES || children > MAX_SHELL_UNITS) {
+			const [token, oldest] = this.#early.entries().next().value!;
+			this.#early.delete(token);
+			children -= oldest.children?.length ?? 0;
+		}
+	}
+
+	#replay(jobs: readonly ShellJobInfo[]): void {
+		for (const { token } of jobs) {
+			const parked = this.#early.get(token);
+			const unit = this.#units.get(token);
+			if (!parked || !unit) continue;
+			this.#early.delete(token);
+			this.#settle(unit, parked);
+		}
+	}
+
+	#settle(unit: MirroredUnit, event: HostJobEvent): void {
+		// Set first: the settling unit no longer counts toward the live cap its children are added under.
+		unit.exit = event.exit ?? null;
+		let children: ShellJobInfo[] | undefined;
+		try {
+			children = event.children && this.#add(event.children);
+		} catch (error) {
+			// Still live: the connection's kill settles it as lost.
+			unit.exit = null;
+			throw error;
+		}
+		this.#emit({ kind: "settled", token: event.token, exit: event.exit, children });
+		if (children) this.#replay(children);
+	}
+
+	/** A throwing listener must not reach the connection's reader, which would kill the host. */
+	#emit(event: ShellJobEvent): void {
+		try {
+			this.#listener?.(null, event);
+		} catch (error) {
+			logger.warn("Sandboxed shell job listener failed", { error: errorMessage(error) });
+		}
+	}
+
+	/** Unit `token`'s streams: re-read and paged in the host over RPC; `list()` offers the reported stream 0 alone. */
+	#streams(token: number, output: PipeStreamInfo | undefined): JobStreamSource {
+		return {
+			list: () => (output ? [output] : []),
+			scan: async () =>
+				(await this.#read<PipeStreamInfo[]>({ op: "shell.jobScan", shell: this.shell, token }, isStreams))?.map(
+					ownStream,
+				) ?? [],
+			readLines: (stream, request) =>
+				this.#read(
+					{ op: "shell.jobLines", shell: this.shell, token, stream, request },
+					isLines(request.max, request.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES),
+				),
+		};
+	}
+
+	async #read<T>(
+		call: Extract<HostCall, { op: "shell.jobScan" | "shell.jobLines" }>,
+		check: Check,
+	): Promise<T | null> {
+		const connection = this.#connection;
+		if (!connection || this.#closed) return null;
+		const value: unknown = await connection.request(call);
+		if (value === null || check(value)) return value as T | null;
+		connection.kill("Sandbox host sent an invalid job stream reply");
+		throw new Error("invalid job stream reply");
+	}
+}
+
 // ── Shell ────────────────────────────────────────────────────────────────────
 
 /**
@@ -594,7 +1035,10 @@ const shellFinalizer = new FinalizationRegistry<{ host: Promise<SandboxHostConne
 	},
 );
 
-/** The `Shell` surface `bash-executor` uses, served by a shell inside a sandbox host. */
+/**
+ * The `Shell` surface `bash-executor` uses, served by a shell inside a sandbox host; its tracked units
+ * (`ShellJobHost`) are answered from the host's pushed mirror.
+ */
 export class SandboxedShell {
 	readonly #host: Promise<SandboxHostConnection>;
 	readonly #id = ++nextShellId;
@@ -605,10 +1049,14 @@ export class SandboxedShell {
 	#runAbort = { requested: false };
 	#connection: SandboxHostConnection | undefined;
 	#unusable = false;
+	readonly #mirror: HostShellMirror;
+	/** `ShellJobHost`: its units run inside the OS sandbox. */
+	readonly contained = true;
 
 	constructor(host: Promise<SandboxHostConnection>, init: { options: HostShellOptions } | { from: SandboxedShell }) {
 		this.#host = host;
 		const shell = this.#id;
+		const mirror = (this.#mirror = new HostShellMirror(shell));
 		this.#created =
 			"from" in init
 				? init.from.#created.then(() =>
@@ -618,6 +1066,7 @@ export class SandboxedShell {
 		host.then(
 			connection => {
 				this.#connection = connection;
+				connection.attachShell(mirror);
 			},
 			() => {
 				this.#unusable = true;
@@ -689,7 +1138,7 @@ export class SandboxedShell {
 				jobs: [],
 			};
 		}
-		return connection.request(
+		const reply = await connection.request(
 			{
 				op: "shell.run",
 				shell: this.#id,
@@ -706,6 +1155,7 @@ export class SandboxedShell {
 					: null,
 				commands: options.commands ? options.commands.names : null,
 				egress: options.egress,
+				jobs: options.observeJobs ? { limit: options.jobLimit } : undefined,
 			},
 			{
 				onChunk: onChunk ? chunk => onChunk(null, chunk) : undefined,
@@ -717,6 +1167,12 @@ export class SandboxedShell {
 				},
 			},
 		);
+		try {
+			return { ...reply, jobs: this.#mirror.announce(reply.jobs, options.observeJobs ? options.jobLimit : 0) };
+		} catch (error) {
+			connection.kill(`Sandbox host sent an invalid job report (${errorMessage(error)})`);
+			throw error;
+		}
 	}
 
 	/**
@@ -752,17 +1208,33 @@ export class SandboxedShell {
 		return connection.request({ op: "shell.jobs", shell: this.#id });
 	}
 
-	/** Externals the host's shell holds; none once the host is gone, which took them down with it. */
-	async heldProcesses(): Promise<HeldProcess[]> {
-		if (this.closed) return [];
-		await this.#created;
-		const connection = await this.#host;
-		try {
-			return await connection.request({ op: "shell.held", shell: this.#id });
-		} catch (error) {
-			if (this.closed) return [];
-			throw error;
-		}
+	onJobEvent(callback?: ((error: Error | null, event: ShellJobEvent) => void) | null): void {
+		this.#mirror.onJobEvent(callback);
+	}
+
+	jobExit(token: number): ShellJobExit | null {
+		return this.#mirror.jobExit(token);
+	}
+
+	cancelJob(token: number): boolean {
+		return this.#mirror.cancelJob(token);
+	}
+
+	releaseJob(token: number): void {
+		this.#mirror.releaseJob(token);
+	}
+
+	watchJobOutput(token: number, on: boolean): void {
+		this.#mirror.watchJobOutput(token, on);
+	}
+
+	jobStreams(token: number): JobStreamSource | null {
+		return this.#mirror.jobStreams(token);
+	}
+
+	/** Externals the host's shell holds, as last pushed; none once the host is gone, which took them down with it. */
+	heldProcesses(): HeldProcess[] {
+		return this.#mirror.heldProcesses();
 	}
 }
 

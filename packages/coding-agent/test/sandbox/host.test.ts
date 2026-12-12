@@ -3,11 +3,17 @@
  * parent sees through `SandboxHostConnection` / `SandboxedShell` regardless of containment.
  */
 import { Database } from "bun:sqlite";
-import { afterAll, beforeAll, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import type { SandboxChild } from "@oh-my-pi/pi-coding-agent/sandbox/types";
+import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
+import {
+	type ShellJobHost,
+	type ShellJobLaunch,
+	shellJobController,
+} from "@oh-my-pi/pi-coding-agent/exec/shell-job-controller";
 import { SANDBOX_HOST_PROTOCOL_VERSION } from "@oh-my-pi/pi-coding-agent/sandbox/host-protocol";
 import {
 	TOUCH_ID_ENV,
@@ -32,6 +38,8 @@ import {
 	ShellFsFileType,
 	type ShellFsRequest,
 	type ShellFsResponse,
+	type ShellJobEvent,
+	type ShellJobExit,
 	type ShellRunResult,
 } from "@oh-my-pi/pi-natives";
 import { isShellTrace } from "@oh-my-pi/pi-wire";
@@ -70,22 +78,33 @@ async function startPlainHost(): Promise<{
 	return { connection: await SandboxHostConnection.connect(contained), child };
 }
 
-/** A scripted stand-in for a host process: tests push its stdout lines and read what it was sent. */
-function fakeHost(): { child: SandboxChild; emit(line: string): void; nextWrite(): Promise<string> } {
+/**
+ * A scripted stand-in for a host process: tests push its stdout lines and read what it was sent;
+ * `respond` may answer each request it was sent with a message of its own.
+ */
+function fakeHost(respond?: (request: { id?: number; op: string; shell?: number }) => object | undefined): {
+	child: SandboxChild;
+	emit(line: string): void;
+	nextWrite(): Promise<string>;
+} {
 	const stdout = new TransformStream<Uint8Array, Uint8Array>();
 	const writer = stdout.writable.getWriter();
 	const encoder = new TextEncoder();
 	const exited = Promise.withResolvers<number>();
 	let exitCode: number | null = null;
 	let written = Promise.withResolvers<string>();
+	const emit = (line: string) => void writer.write(encoder.encode(`${line}\n`));
 	return {
 		child: {
 			// No process: the connection's descendant kill must not touch any real pid.
 			pid: 0,
 			stdin: {
 				write: data => {
-					written.resolve(typeof data === "string" ? data : new TextDecoder().decode(data));
+					const line = typeof data === "string" ? data : new TextDecoder().decode(data);
+					written.resolve(line);
 					written = Promise.withResolvers<string>();
+					const reply = respond?.(JSON.parse(line));
+					if (reply) emit(JSON.stringify(reply));
 				},
 				flush: () => {},
 				end: () => {},
@@ -101,7 +120,7 @@ function fakeHost(): { child: SandboxChild; emit(line: string): void; nextWrite(
 				exited.resolve(137);
 			},
 		},
-		emit: line => void writer.write(encoder.encode(`${line}\n`)),
+		emit,
 		nextWrite: () => written.promise,
 	};
 }
@@ -482,6 +501,397 @@ describe("sandbox host protocol (plain subprocess)", () => {
 		});
 		await connection.request({ op: "pty.kill", pty: 9003 });
 		expect((await killedExit.promise).cancelled).toBe(true);
+	});
+
+	it("tracks an observed `&` unit: it settles exited and its own output reads back", async () => {
+		const shell = newShell(host.connection);
+		const settled = Promise.withResolvers<ShellJobExit | undefined>();
+		shell.onJobEvent((_error, event) => event.kind === "settled" && settled.resolve(event.exit));
+		const { jobs } = await shell.run({
+			command: `(echo hi; ${externalSleep(0.3)}) & echo started`,
+			observeJobs: true,
+			jobLimit: 4,
+		});
+		expect(jobs).toHaveLength(1);
+		expect(await settled.promise).toMatchObject({ kind: "exited", status: 0 });
+		const read = await shell.jobStreams(jobs[0].token)?.readLines(0, { from: 1, max: 5 });
+		expect(read?.lines).toEqual(["hi"]);
+	});
+
+	it("reports an observed unit's external as held under its token, and cancels the unit", async () => {
+		const shell = newShell(host.connection);
+		const settled = Promise.withResolvers<ShellJobExit | undefined>();
+		shell.onJobEvent((_error, event) => event.kind === "settled" && settled.resolve(event.exit));
+		const { jobs } = await shell.run({
+			command: `${externalSleep(30)} & echo started`,
+			observeJobs: true,
+			jobLimit: 4,
+		});
+		const [job] = jobs;
+		expect(shell.heldProcesses()).toContainEqual(expect.objectContaining({ pid: job.pid, job: job.token }));
+		expect(shell.cancelJob(job.token)).toBe(true);
+		expect(await settled.promise).toMatchObject({ kind: "cancelled" });
+	});
+
+	it("streams a watched unit's output growth and scans its streams over RPC", async () => {
+		const shell = newShell(host.connection);
+		const events: ShellJobEvent[] = [];
+		const settled = Promise.withResolvers<void>();
+		shell.onJobEvent((_error, event) => {
+			events.push(event);
+			if (event.kind === "settled") settled.resolve();
+		});
+		// Alive past the host's 250 ms watch poll, which stops once the unit settled.
+		const { jobs } = await shell.run({
+			command: `(echo a; echo b; ${externalSleep(1)}) & echo started`,
+			observeJobs: true,
+			jobLimit: 4,
+		});
+		shell.watchJobOutput(jobs[0].token, true);
+		await settled.promise;
+		expect(events).toContainEqual(expect.objectContaining({ kind: "output", stream: 0, lines: 2 }));
+		const scanned = await shell.jobStreams(jobs[0].token)?.scan();
+		expect(scanned?.find(stream => stream.id === 0)?.lines).toBe(2);
+	});
+
+	it("pushes a unit's held pid before a tool command of the same run reaches the parent", async () => {
+		const shell = newShell(host.connection);
+		let seen: { held: unknown[]; pid: number } | undefined;
+		const commands: ShellCommands = {
+			names: ["omp_tool"],
+			handler: async request => {
+				seen = { held: [...shell.heldProcesses()], pid: Number(request.argv[0]) };
+				return { stdout: "", stderr: "", exitCode: 0 };
+			},
+		};
+		const settled = Promise.withResolvers<void>();
+		shell.onJobEvent((_error, event) => event.kind === "settled" && settled.resolve());
+		const { jobs } = await shell.run({
+			command: `${externalSleep(30)} & omp_tool $!`,
+			observeJobs: true,
+			jobLimit: 4,
+			commands,
+		});
+		expect(seen?.held).toContainEqual(expect.objectContaining({ pid: seen?.pid, job: jobs[0].token }));
+		expect(shell.cancelJob(jobs[0].token)).toBe(true);
+		await settled.promise;
+	});
+
+	it("refuses to adopt as a service a process the host started, whether or not a shell holds it", async () => {
+		const shell = newShell(host.connection);
+		const pid = Number((await run(shell, `${externalSleep(30)} & echo $!`)).output.trim());
+		const manager = new AsyncJobManager({});
+		const controller = shellJobController(manager);
+		try {
+			// No shell of this controller reports it: only its ancestry names the host.
+			expect(() => controller.prepareAdoption(pid, { ownerId: "Main" })).toThrow(/inside the OS sandbox/);
+			expect(controller.prepareAdoption(process.pid, { ownerId: "Main" })).toBeUndefined();
+		} finally {
+			process.kill(pid);
+			await manager.dispose();
+		}
+	});
+
+	it("keeps its host for a unit whose pipeline stage text is over 4 KiB", async () => {
+		const own = await startPlainHost();
+		try {
+			const shell = newShell(own.connection);
+			const stage = `{ : ${"a".repeat(5000)}; echo hi; ${externalSleep(1)}; }`;
+			const command = `${stage} | cat & ${externalSleep(0.5)}; echo started`;
+			const { jobs } = await shell.run({ command, observeJobs: true, jobLimit: 4 });
+			expect(jobs).toHaveLength(1);
+			expect(own.connection.closed).toBe(false);
+		} finally {
+			own.connection.kill("test done");
+		}
+	});
+});
+
+/** A sandboxed shell on a scripted host that answers its creation and its units' stream reads (with none). */
+interface FakeShell {
+	connection: SandboxHostConnection;
+	shell: SandboxedShell;
+	shellId: number;
+	sent: object[];
+	send(message: object): void;
+	/** Starts an observed run; resolves with its request id once the host got it. */
+	run(jobLimit?: number): Promise<{ id: number; result: Promise<ShellRunResult> }>;
+}
+
+/** `answer` gives the result of a request other than a run (default: null). */
+async function fakeShell(answer?: (request: { op: string }) => unknown): Promise<FakeShell> {
+	const sent: { id?: number; op: string; shell?: number }[] = [];
+	const created = Promise.withResolvers<number>();
+	let runSent: ((id: number) => void) | undefined;
+	const fake = fakeHost(request => {
+		sent.push(request);
+		if (request.op === "shell.create") created.resolve(request.shell!);
+		if (request.op === "shell.run") runSent?.(request.id!);
+		else if (request.id !== undefined) return { id: request.id, ok: true, result: answer?.(request) ?? null };
+	});
+	const connecting = SandboxHostConnection.connect(fake.child);
+	fake.emit(JSON.stringify({ ev: "ready", version: SANDBOX_HOST_PROTOCOL_VERSION }));
+	const connection = await connecting;
+	const shell = newShell(connection);
+	return {
+		connection,
+		shell,
+		shellId: await created.promise,
+		sent,
+		send: message => fake.emit(JSON.stringify(message)),
+		run: async (jobLimit = 8) => {
+			const id = Promise.withResolvers<number>();
+			runSent = id.resolve;
+			const result = shell.run({ command: "jobs", observeJobs: true, jobLimit });
+			return { id: await id.promise, result };
+		},
+	};
+}
+
+function unit(token: number, extra: object = {}): object {
+	return { token, command: `unit ${token}`, detached: false, startedAt: Date.now(), streams: [], ...extra };
+}
+
+function settle(shell: number, token: number, status: number, children?: object[]): object {
+	return {
+		ev: "shell.job",
+		shell,
+		event: { token, kind: "settled", exit: { kind: "exited", status, endedAt: Date.now() }, children },
+	};
+}
+
+function runReply(id: number, jobs: readonly object[]): object {
+	const result = { exitCode: 0, cancelled: false, timedOut: false, exited: false, outputIncomplete: false };
+	return { id, ok: true, result: { ...result, movedCwd: false, errexit: false, jobs } };
+}
+
+describe("sandboxed shell jobs (scripted host)", () => {
+	let manager: AsyncJobManager;
+
+	beforeEach(() => {
+		manager = new AsyncJobManager({});
+	});
+
+	afterEach(async () => {
+		manager.cancelAll();
+		await manager.dispose();
+	});
+
+	function launch(lifecycle: ShellJobLaunch["lifecycle"] = "externalHost"): ShellJobLaunch {
+		const timeout = { kind: "omitted" } as const;
+		const context = { sessionId: "s", toolCallId: "call", cwd: process.cwd(), startedAt: Date.now() };
+		return { ...context, manager, ownerId: "Main", timeout, strictScope: false, lifecycle };
+	}
+
+	/** Publishes the units of an observed run whose reply reports `jobs`, after the host sent `before`. */
+	async function publish(host: FakeShell, jobs: object[], before: object[] = []) {
+		const controller = shellJobController(manager);
+		const started = launch();
+		const admission = controller.admit(host.shell, started);
+		const run = await host.run();
+		for (const message of [...before, runReply(run.id, jobs)]) host.send(message);
+		return controller.publish(host.shell, (await run.result).jobs, started, admission);
+	}
+
+	it("publishes a unit that settled before its run's reply as a finished job", async () => {
+		const host = await fakeShell();
+		const [job] = await publish(host, [unit(1)], [settle(host.shellId, 1, 0)]);
+		const row = manager.getJob(job.id);
+		await row?.promise;
+		expect(row).toMatchObject({ status: "completed", resultText: "exit 0" });
+		host.connection.kill("test done");
+	});
+
+	it("publishes a child whose settle arrived before the parent's settle that reports it", async () => {
+		const host = await fakeShell();
+		const [parent] = await publish(host, [unit(1)]);
+		host.send(settle(host.shellId, 2, 3));
+		host.send(settle(host.shellId, 1, 0, [unit(2, { parent: 1 })]));
+		const row = manager.getJob(parent.id);
+		await row?.promise;
+		const child = manager.getAllJobs().find(job => job.id !== parent.id);
+		expect(row?.resultText).toContain(`proc://${child?.id}`);
+		await child?.promise;
+		expect(child?.errorText).toBe("exit 3");
+		host.connection.kill("test done");
+	});
+
+	it("drops a settle that arrives after its unit was released", async () => {
+		const host = await fakeShell();
+		const run = await host.run();
+		host.send(runReply(run.id, [unit(1)]));
+		await run.result;
+		host.shell.releaseJob(1);
+		// 63 early settles, the released unit's late one, then one more: parked, the late one would evict token 2's.
+		for (let token = 2; token <= 64; token++) host.send(settle(host.shellId, token, 0));
+		host.send(settle(host.shellId, 1, 0));
+		host.send(settle(host.shellId, 65, 0));
+		const next = await host.run();
+		host.send(runReply(next.id, [unit(2)]));
+		await next.result;
+		expect(host.shell.jobExit(1)).toBeNull();
+		expect(host.shell.jobExit(2)).toMatchObject({ kind: "exited", status: 0 });
+		expect(host.sent).toContainEqual({ op: "shell.jobRelease", shell: host.shellId, token: 1 });
+		host.connection.kill("test done");
+	});
+
+	it("releases the children a released unit's late settle reports", async () => {
+		const host = await fakeShell();
+		const run = await host.run();
+		host.send(runReply(run.id, [unit(1)]));
+		await run.result;
+		host.shell.releaseJob(1);
+		host.send(settle(host.shellId, 1, 0, [unit(2, { parent: 1 })]));
+		const next = await host.run();
+		host.send(runReply(next.id, []));
+		await next.result;
+		expect(host.sent).toContainEqual({ op: "shell.jobRelease", shell: host.shellId, token: 2 });
+		host.connection.kill("test done");
+	});
+
+	it("fails a job as lost when its host retires while the run reporting it is in flight", async () => {
+		const host = await fakeShell();
+		const controller = shellJobController(manager);
+		const started = launch();
+		const admission = controller.admit(host.shell, started);
+		const run = await host.run();
+		host.connection.retire();
+		host.send(runReply(run.id, [unit(1)]));
+		const [job] = controller.publish(host.shell, (await run.result).jobs, started, admission);
+		const row = manager.getJob(job.id);
+		await row?.promise;
+		expect(row).toMatchObject({ status: "failed", errorText: "lost: the shell ended" });
+	});
+
+	it("publishes a unit that exited before its run's reply as finished when the host retires meanwhile", async () => {
+		const host = await fakeShell();
+		const controller = shellJobController(manager);
+		const started = launch();
+		const admission = controller.admit(host.shell, started);
+		const run = await host.run();
+		host.connection.retire();
+		host.send(settle(host.shellId, 1, 0));
+		host.send(runReply(run.id, [unit(1)]));
+		const [job] = controller.publish(host.shell, (await run.result).jobs, started, admission);
+		const row = manager.getJob(job.id);
+		await row?.promise;
+		expect(row).toMatchObject({ status: "completed", resultText: "exit 0" });
+	});
+
+	it("fails a job as lost when its settle reports invalid children", async () => {
+		const host = await fakeShell();
+		const [job] = await publish(host, [unit(1)]);
+		host.send(settle(host.shellId, 1, 0, [unit(1)]));
+		const row = manager.getJob(job.id);
+		await row?.promise;
+		expect(host.connection.closed).toBe(true);
+		expect(row).toMatchObject({ status: "failed", errorText: "lost: the shell ended" });
+	});
+
+	it("fails a live job as lost when its host dies", async () => {
+		const host = await fakeShell();
+		const [job] = await publish(host, [unit(1)]);
+		host.connection.kill("host gone");
+		const row = manager.getJob(job.id);
+		await row?.promise;
+		expect(row).toMatchObject({ status: "failed", errorText: "lost: the shell ended" });
+	});
+
+	it("cuts a unit's long stream text and drops held externals past the bound, keeping the host", async () => {
+		const host = await fakeShell();
+		const stream = { id: 0, kind: "output", producer: "x".repeat(5000), consumer: "y".repeat(5000), node: "z" };
+		const counts = { total: 0, open: true, modified: 0, lines: 0, partial: false, firstKeptLine: 1, binary: false };
+		const run = await host.run();
+		host.send(runReply(run.id, [unit(1, { streams: [{ ...stream, ...counts }] })]));
+		await run.result;
+		const held = Array.from({ length: 4097 }, (_, index) => ({ pid: index + 2, detached: false }));
+		host.send({ ev: "shell.held", shell: host.shellId, held });
+		// The next run's reply follows the held push on the line: it has been handled once this settles.
+		const next = await host.run();
+		host.send(runReply(next.id, []));
+		await next.result;
+		const [listed] = host.shell.jobStreams(1)?.list() ?? [];
+		expect(listed).toMatchObject({ producer: "x".repeat(4096), consumer: "y".repeat(4096), node: "z" });
+		expect(host.shell.heldProcesses()).toHaveLength(4096);
+		expect(host.connection.closed).toBe(false);
+		host.connection.kill("test done");
+	});
+
+	it("kills the connection on a stream read with a line past its cut", async () => {
+		let line = "abc";
+		const host = await fakeShell(request =>
+			request.op === "shell.jobLines"
+				? {
+						id: 0,
+						from: 1,
+						lines: [line],
+						clipped: [],
+						firstKeptLine: 1,
+						total: 1,
+						partial: false,
+						open: true,
+						binary: false,
+					}
+				: null,
+		);
+		const run = await host.run();
+		host.send(runReply(run.id, [unit(1)]));
+		await run.result;
+		const streams = host.shell.jobStreams(1);
+		expect((await streams?.readLines(0, { from: 1, max: 1, maxLineBytes: 3 }))?.lines).toEqual(["abc"]);
+		line = "abcd";
+		await expect(streams?.readLines(0, { from: 1, max: 1, maxLineBytes: 3 })).rejects.toThrow(/invalid job stream/);
+		expect(host.connection.closed).toBe(true);
+	});
+
+	it("kills the connection on a job report over its limit or with a duplicate token, and on a bad held pid", async () => {
+		for (const [limit, jobs] of [
+			[1, [unit(1), unit(2)]],
+			[2, [unit(1), unit(1)]],
+		] as const) {
+			const host = await fakeShell();
+			const run = await host.run(limit);
+			host.send(runReply(run.id, jobs));
+			await expect(run.result).rejects.toThrow(/invalid job|duplicate job token/);
+			expect(host.connection.closed).toBe(true);
+		}
+		const host = await fakeShell();
+		host.send({ ev: "shell.held", shell: host.shellId, held: [{ pid: 1.5, detached: false }] });
+		await host.connection.exited;
+		expect(host.connection.closed).toBe(true);
+	});
+
+	it("evicts the oldest early settle past its bound without killing the connection", async () => {
+		const host = await fakeShell();
+		const run = await host.run();
+		for (let token = 1; token <= 65; token++) host.send(settle(host.shellId, token, 0));
+		host.send(runReply(run.id, [unit(1), unit(65)]));
+		await run.result;
+		expect(host.shell.jobExit(1)).toBeNull();
+		expect(host.shell.jobExit(65)).toMatchObject({ kind: "exited", status: 0 });
+		expect(host.connection.closed).toBe(false);
+		host.connection.kill("test done");
+	});
+
+	it("refuses to adopt a contained job's pid as a service, in its call and once published", async () => {
+		const controller = shellJobController(manager);
+		const held = [{ pid: 4242, detached: false, job: 1 }];
+		// The other side: an uncontained shell's unit is adoptable in its call.
+		const native = { onJobEvent: () => {}, heldProcesses: () => held } as unknown as ShellJobHost;
+		const nativeAdmission = controller.admit(native, launch("interactive"));
+		expect(controller.prepareAdoption(4242, { ownerId: "Main" })).toBeInstanceOf(Function);
+		nativeAdmission.release();
+		const host = await fakeShell();
+		const started = launch("interactive");
+		const admission = controller.admit(host.shell, started);
+		const run = await host.run();
+		host.send({ ev: "shell.held", shell: host.shellId, held });
+		host.send(runReply(run.id, [unit(1, { pid: 4242 })]));
+		const { jobs } = await run.result;
+		expect(() => controller.prepareAdoption(4242, { ownerId: "Main" })).toThrow(/inside the OS sandbox/);
+		controller.publish(host.shell, jobs, started, admission);
+		expect(() => controller.prepareAdoption(4242, { ownerId: "Main" })).toThrow(/inside the OS sandbox/);
+		host.connection.kill("test done");
 	});
 });
 
