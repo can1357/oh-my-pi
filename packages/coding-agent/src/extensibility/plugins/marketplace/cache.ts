@@ -195,6 +195,9 @@ export async function listCacheVersions(cacheDir: string, pluginId?: string): Pr
 		const match = /^([^_]+)___([^_]+)___(.+)$/.exec(entry.name);
 		if (!match) continue;
 		const [, market, name, version] = match;
+		// Older installers do not take the cache lock. During their two-rename swap the
+		// Date.now()-suffixed directories may be the only copies usable for publish or rollback.
+		if (/\.(?:staging|previous)-\d{13}$/.test(version)) continue;
 		if (!isValidNameSegment(market) || !isValidNameSegment(name) || !isValidVersionForCache(version)) continue;
 		if (!pluginId || `${name}@${market}` === pluginId) versions.push(entry.name);
 	}

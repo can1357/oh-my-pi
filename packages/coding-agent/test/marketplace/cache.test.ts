@@ -139,6 +139,26 @@ describe("plugin cache", () => {
 		expect(fs.existsSync(active)).toBe(false);
 	});
 
+	it.each(["publish", "rollback"] as const)("preserves both copies during an older CLI's %s", async outcome => {
+		const { cached } = await cacheSource("p");
+		const suffix = Date.now();
+		const staged = `${cached}.staging-${suffix}`;
+		const previous = `${cached}.previous-${suffix}`;
+		await Bun.write(path.join(staged, "plugin.json"), JSON.stringify({ name: "replacement" }));
+		await fsp.rename(cached, previous);
+
+		const { cached: orphan } = await cacheSource("p", "0.9.0");
+		const scope = outcome === "publish" ? "p@HexRaysSA" : undefined;
+		expect(await cleanOrphanedCache(cacheDir, new Set([cached]), scope)).toEqual({ removed: 1 });
+		expect(fs.existsSync(orphan)).toBe(false);
+		expect(await Bun.file(path.join(staged, "plugin.json")).json()).toEqual({ name: "replacement" });
+		expect(await Bun.file(path.join(previous, "plugin.json")).json()).toEqual({ name: "p" });
+		await fsp.rename(outcome === "publish" ? staged : previous, cached);
+		expect(await Bun.file(path.join(cached, "plugin.json")).json()).toEqual({
+			name: outcome === "publish" ? "replacement" : "p",
+		});
+	});
+
 	it("keeps live swap copies during cleanup and restores the old cache if promotion fails", async () => {
 		const { source, cached } = await cacheSource("p");
 		const { cached: orphan } = await cacheSource("p", "1.0.0.staging-456");

@@ -896,6 +896,30 @@ describe("MarketplaceManager", () => {
 		expect(fs.existsSync(active.installPath)).toBe(true);
 	});
 
+	it.each(["legacy", "missing"] as const)(
+		"does not recreate a lost user registry while recovering a %s project list",
+		async state => {
+			const [active] = await installHelloIn("user");
+			const list = path.join(root, "project_registries.json");
+			if (state === "legacy") put(list, { version: 1, registries: [] });
+			else fs.unlinkSync(list);
+			const user = path.join(root, "installed_plugins.json");
+			fs.renameSync(user, `${user}.bak`);
+			const preview = () => manager.validateInstallPlugin("hello-plugin", "test-marketplace", { scope: "project" });
+			await expect(preview()).rejects.toThrow(/installed_plugins\.json.*Restore/);
+			await expect(manager.cleanPluginCache()).rejects.toThrow(/installed_plugins\.json.*Restore/);
+			await expect(installHello({ scope: "project" })).rejects.toThrow(/installed_plugins\.json.*Restore/);
+			expect(fs.existsSync(user)).toBe(false);
+			expect(realLink("hello-plugin")).toBe(fs.realpathSync(active.installPath));
+
+			fs.renameSync(`${user}.bak`, user);
+			expect((await manager.cleanPluginCache()).removed).toBe(0);
+			expect(realLink("hello-plugin")).toBe(fs.realpathSync(active.installPath));
+			await manager.uninstallPlugin(HELLO, "user");
+			expect(fs.existsSync(active.installPath)).toBe(false);
+		},
+	);
+
 	it("skips cleanup when a restored project list is missing an owner and its reservation cannot be read", async () => {
 		await installHelloIn("user");
 		const list = path.join(root, "project_registries.json");

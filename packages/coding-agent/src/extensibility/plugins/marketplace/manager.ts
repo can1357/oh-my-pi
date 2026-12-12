@@ -1277,7 +1277,7 @@ export class MarketplaceManager {
 			references: owners?.references ?? {},
 			pinned: owners?.pinned ?? [],
 		};
-		if (dryRun) return { index, initialized: !!tracked };
+		if (dryRun) return { index, initialized: !!owners };
 
 		if (forgetMissing !== undefined) {
 			// Accept the path printed by doctor or its on-disk spelling, never a parent traversal.
@@ -1310,8 +1310,12 @@ export class MarketplaceManager {
 			return { index, initialized: true };
 		}
 
-		if (!owners) index.pinned = await listCacheVersions(this.#opts.pluginsCacheDir);
-		else if (!saved) index.recoveryPins = await listCacheVersions(this.#opts.pluginsCacheDir);
+		// A legacy or missing list doesn't imply a fresh install: an existing owner file
+		// means the user registry may need restoring, not replacing with an empty one.
+		if (!owners) {
+			index.pinned = await listCacheVersions(this.#opts.pluginsCacheDir);
+			await this.#ensureRegistryFile(this.#opts.installedRegistryPath);
+		} else if (!saved) index.recoveryPins = await listCacheVersions(this.#opts.pluginsCacheDir);
 		else {
 			// An older CLI rewrote the list without updating reservations. Even a known project
 			// may own a different version now. Don't mark the list tracked until every one is read.
@@ -1325,9 +1329,8 @@ export class MarketplaceManager {
 				(index.references[file] ??= {})[snapshot.identity] = [...snapshot.paths];
 			}
 		}
-		await this.#ensureRegistryFile(this.#opts.installedRegistryPath);
 		if (forgetMissing === undefined) await writeProjectRegistriesIndex(indexPath, index);
-		return { index, initialized: false };
+		return { index, initialized: !!owners };
 	}
 
 	/** Keep the cache target even when an alias inside an offline project can no longer be resolved. */
@@ -1362,6 +1365,7 @@ export class MarketplaceManager {
 			// Leave a damaged project list untouched. A project can still reserve its cache target;
 			// cleanup will merge the reservation when the list is readable again.
 			logger.warn("Marketplace cache index unavailable", { error: String(error) });
+			if (install) await readInstalledPluginsRegistry(user, "required");
 			if (scope === "user") return;
 			indexAvailable = false;
 			const owners = await readPluginCacheOwners(indexPath);
