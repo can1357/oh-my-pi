@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { gzipSync } from "node:zlib";
+import { matchesUsageAccount } from "@oh-my-pi/pi-ai/auth/usage-report";
 import { AuthStorage, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-storage";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import type { UsageFetchParams, UsageLimit, UsageReport } from "@oh-my-pi/pi-ai/usage";
@@ -296,7 +297,7 @@ describe("Devin account usage", () => {
 		expect(warnings).toEqual(["Devin user status fetch failed"]);
 	});
 
-	test("maps ACU consumption and limit for ACU-billed enterprise plans and falls back to nested devinInfo", async () => {
+	test("maps ACU consumption and limit for ACU-billed enterprise plans while preserving teamId org attribution", async () => {
 		// Real enterprise GetUserStatus responses omit devinInfo on the top-level planInfo,
 		// populating it only on userStatus.planStatus.planInfo while reporting -1 prompt credits.
 		const payload = toBinary(
@@ -361,7 +362,7 @@ describe("Devin account usage", () => {
 		expect(acu.scope).toEqual({
 			provider: "devin",
 			accountId: "user-ent-1",
-			orgId: "org-ent-42",
+			orgId: "devin-team$account-fallback",
 			tier: "Cognition Platform (Enterprise)",
 			windowId: "monthly",
 		});
@@ -369,11 +370,20 @@ describe("Devin account usage", () => {
 			source: "seat-management",
 			email: "eng@acme.com",
 			accountId: "user-ent-1",
-			orgId: "org-ent-42",
+			orgId: "devin-team$account-fallback",
 			orgName: "Acme Corp",
 			planType: "Cognition Platform (Enterprise)",
 			planEnd: PLAN_END_MS,
 		});
+		// Existing OAuth logins saved under userStatus.teamId must stay attributable.
+		expect(
+			matchesUsageAccount(report, {
+				provider: "devin",
+				email: "eng@acme.com",
+				accountId: "user-ent-1",
+				orgId: "devin-team$account-fallback",
+			}),
+		).toBe(true);
 	});
 
 	test("falls back to primaryAcuLimit, caps over-limit ACU, and respects overage funding", async () => {
