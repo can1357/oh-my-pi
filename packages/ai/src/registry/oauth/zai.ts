@@ -13,6 +13,7 @@
  * {@link OAuthCredentials.refresh} to issue the next one.
  */
 
+import { ptree } from "@oh-my-pi/pi-utils";
 import * as AIError from "../../error";
 import type { FetchImpl } from "../../types";
 import type { AfterExchangeHook, RefreshHook } from "../hooks/types";
@@ -69,11 +70,6 @@ function unwrapEnvelope(body: unknown, operation: string, kind: ZaiTokenStage): 
 	return body;
 }
 
-function requestSignal(signal: AbortSignal | undefined): AbortSignal {
-	const timeout = AbortSignal.timeout(30_000);
-	return signal ? AbortSignal.any([signal, timeout]) : timeout;
-}
-
 async function getJson(
 	url: string,
 	headers: Record<string, string>,
@@ -83,7 +79,7 @@ async function getJson(
 	const response = await fetchImpl(url, {
 		method: "GET",
 		headers,
-		signal: requestSignal(signal),
+		signal: ptree.combineSignals(signal, 30_000),
 	});
 	const responseBody = await response.text();
 	if (!response.ok) {
@@ -106,7 +102,7 @@ async function postJson(
 		method: "POST",
 		headers: { ...headers, "Content-Type": "application/json" },
 		body: JSON.stringify(body),
-		signal: requestSignal(signal),
+		signal: ptree.combineSignals(signal, 30_000),
 	});
 	const responseBody = await response.text();
 	if (!response.ok) {
