@@ -72,7 +72,6 @@ provider "opencode-go" {
 		thinking-mode "google-level"
 		thinking-efforts "low" "medium" "high"
 		thinking-requires-effort #true
-		input-modalities "text" "image"
 		limits-patch {
 			context-window 1048576
 			max-tokens 65536

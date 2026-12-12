@@ -247,6 +247,26 @@ class AudioContent(TypedDict):
     sampleRate: NotRequired[float]
     durationSeconds: NotRequired[float]
     sourcePath: NotRequired[str]
+    url: NotRequired[str]
+    providerFile: NotRequired[JsonObject]
+
+
+class VideoDataContent(TypedDict):
+    """Inline, remote-URL, or provider-uploaded video input block."""
+    type: Literal["video_data"]
+    data: str
+    """Base64-encoded video bytes, or empty when supplied via remote URL or `providerFile`."""
+    mimeType: str
+    durationSeconds: NotRequired[float]
+    width: NotRequired[float]
+    height: NotRequired[float]
+    fps: NotRequired[float]
+    hasAudio: NotRequired[bool]
+    startOffsetSec: NotRequired[float]
+    endOffsetSec: NotRequired[float]
+    sourcePath: NotRequired[str]
+    url: NotRequired[str]
+    providerFile: NotRequired[JsonObject]
 
 
 class ToolCall(TypedDict):
@@ -867,6 +887,10 @@ class RemoveQueuedMessageResult:
     removed: bool
     images: tuple[ImageContent, ...] | None = None
     """The removed message's images, so the client can restore them with its text."""
+    audios: tuple[AudioContent, ...] | None = None
+    """The removed message's audio attachments, so the client can restore them with its text."""
+    videos: tuple[VideoDataContent, ...] | None = None
+    """The removed message's inline video attachments, so the client can restore them with its text."""
     images_dropped: bool | None = None
     """Only ever `true`: the images exceeded the transport limit and were omitted; the removal still happened."""
 
@@ -883,6 +907,7 @@ class RestoredQueuedMessage:
     rich_text: JsonValue | None = None
     images: tuple[ImageContent, ...] | None = None
     audios: tuple[AudioContent, ...] | None = None
+    videos: tuple[VideoDataContent, ...] | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -1049,6 +1074,8 @@ class BtwHistoryTurn:
     updated_at: int
     images: tuple[ImageContent, ...] | None = None
     """Images attached to the question."""
+    audios: tuple[AudioContent, ...] | None = None
+    """Audio clips attached to the question."""
     error: str | None = None
 
 
@@ -1064,6 +1091,8 @@ class BtwHistoryRecord:
     leaf_id: str | None
     images: tuple[ImageContent, ...] | None = None
     """Images attached to the question."""
+    audios: tuple[AudioContent, ...] | None = None
+    """Audio clips attached to the question."""
     error: str | None = None
     follow_ups: tuple[BtwHistoryTurn, ...] | None = None
 
@@ -1881,7 +1910,7 @@ class LogoutResult:
     sign_out_error: str | None = None
 
 
-UserContent: TypeAlias = TextContent | ImageContent | AudioContent
+UserContent: TypeAlias = TextContent | ImageContent | AudioContent | VideoDataContent
 
 
 AssistantContent: TypeAlias = TextContent | ThinkingContent | RedactedThinkingContent | FallbackContent | AnthropicServerToolContent | ImageContent | ToolCall
@@ -1929,6 +1958,10 @@ parse_image_content = cast("Decoder[ImageContent]", open_record("type", frozense
 
 parse_audio_content = cast("Decoder[AudioContent]", open_record("type", frozenset({"audio"})))
 """Decodes a `AudioContent` open record: checks the discriminator and keeps every key."""
+
+
+parse_video_data_content = cast("Decoder[VideoDataContent]", open_record("type", frozenset({"video_data"})))
+"""Decodes a `VideoDataContent` open record: checks the discriminator and keeps every key."""
 
 
 parse_tool_call = cast("Decoder[ToolCall]", open_record("type", frozenset({"toolCall"})))
@@ -2059,7 +2092,7 @@ parse_select_option_detail = cast("Decoder[SelectOptionDetail]", open_record(Non
 """Decodes a `SelectOptionDetail` open record: checks the discriminator and keeps every key."""
 
 
-parse_user_content = cast("Decoder[UserContent]", open_record("type", frozenset({"text", "image", "audio"})))
+parse_user_content = cast("Decoder[UserContent]", open_record("type", frozenset({"text", "image", "audio", "video_data"})))
 """Decodes a `UserContent` open record: checks the discriminator and keeps every key."""
 
 
@@ -2412,6 +2445,8 @@ def parse_remove_queued_message_result(value: object, path: str = "RemoveQueuedM
     return RemoveQueuedMessageResult(
         removed=required(payload, "removed", decode_bool, path),
         images=optional(payload, "images", array(parse_image_content), path),
+        audios=optional(payload, "audios", array(parse_audio_content), path),
+        videos=optional(payload, "videos", array(parse_video_data_content), path),
         images_dropped=optional(payload, "imagesDropped", decode_bool, path),
     )
 
@@ -2430,6 +2465,7 @@ def parse_restored_queued_message(value: object, path: str = "RestoredQueuedMess
         rich_text=optional(payload, "richText", decode_json, path),
         images=optional(payload, "images", array(parse_image_content), path),
         audios=optional(payload, "audios", array(parse_audio_content), path),
+        videos=optional(payload, "videos", array(parse_video_data_content), path),
     )
 
 
@@ -2611,6 +2647,7 @@ def parse_btw_history_turn(value: object, path: str = "BtwHistoryTurn") -> BtwHi
         created_at=required(payload, "createdAt", decode_int, path),
         updated_at=required(payload, "updatedAt", decode_int, path),
         images=optional(payload, "images", array(parse_image_content), path),
+        audios=optional(payload, "audios", array(parse_audio_content), path),
         error=optional(payload, "error", decode_str, path),
     )
 
@@ -2626,6 +2663,7 @@ def parse_btw_history_record(value: object, path: str = "BtwHistoryRecord") -> B
         id=required(payload, "id", decode_str, path),
         leaf_id=required(payload, "leafId", nullable(decode_str), path),
         images=optional(payload, "images", array(parse_image_content), path),
+        audios=optional(payload, "audios", array(parse_audio_content), path),
         error=optional(payload, "error", decode_str, path),
         follow_ups=optional(payload, "followUps", array(parse_btw_history_turn), path),
     )
@@ -3678,20 +3716,28 @@ class WireClient:
     def _listen(self, frame_type: str, listener: Callable[..., None]) -> Callable[[], None]:
         raise NotImplementedError
 
-    def steer(self, message: str, *, images: Sequence[ImageContent] | None = None) -> None:
+    def steer(self, message: str, *, images: Sequence[ImageContent] | None = None, audios: Sequence[AudioContent] | None = None, videos: Sequence[VideoDataContent] | None = None) -> None:
         """Queue a steering message."""
         params: dict[str, object] = {}
         params["message"] = message
         if images is not None:
             params["images"] = list(images)
+        if audios is not None:
+            params["audios"] = list(audios)
+        if videos is not None:
+            params["videos"] = list(videos)
         self._command("steer", params)
 
-    def follow_up(self, message: str, *, images: Sequence[ImageContent] | None = None) -> None:
+    def follow_up(self, message: str, *, images: Sequence[ImageContent] | None = None, audios: Sequence[AudioContent] | None = None, videos: Sequence[VideoDataContent] | None = None) -> None:
         """Queue a follow-up message."""
         params: dict[str, object] = {}
         params["message"] = message
         if images is not None:
             params["images"] = list(images)
+        if audios is not None:
+            params["audios"] = list(audios)
+        if videos is not None:
+            params["videos"] = list(videos)
         self._command("follow_up", params)
 
     def remove_queued_message(self, message: str, queue: QueuedMessageQueue) -> RemoveQueuedMessageResult:
@@ -4604,6 +4650,7 @@ __all__ = [
     "UsageLimitWrapUp",
     "UserContent",
     "UserMessage",
+    "VideoDataContent",
     "WidgetPlacement",
     "parse_abort_and_deliver_queue_result",
     "parse_abort_and_restore_queue_result",
@@ -4788,4 +4835,5 @@ __all__ = [
     "parse_usage_limit_wrap_up",
     "parse_user_content",
     "parse_user_message",
+    "parse_video_data_content",
 ]

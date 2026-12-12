@@ -14,7 +14,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { type AgentMessage, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent, Model, VideoDataContent } from "@oh-my-pi/pi-ai";
 import { OAuthError } from "@oh-my-pi/pi-ai/error";
 import { getOAuthProviders, isLoginListed } from "@oh-my-pi/pi-ai/oauth";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
@@ -321,9 +321,11 @@ export async function runRpcSkillCommand(
 	onPromptAdmitted?: () => void,
 	images?: ImageContent[],
 	onPromptQueued?: (queued: readonly AgentMessage[]) => void,
+	audios?: AudioContent[],
+	videos?: VideoDataContent[],
 ): Promise<boolean> {
 	const built = prebuilt ?? (await session.buildUserSkillPrompt(invocation.skill, invocation));
-	return session.promptCustomMessage(createSkillPromptMessage(built, images), {
+	return session.promptCustomMessage(createSkillPromptMessage(built, images, audios, videos), {
 		streamingBehavior,
 		queueChipText: built.details.prompt,
 		onPromptAdmitted,
@@ -353,6 +355,8 @@ export async function dispatchRpcSkillPrompt(input: {
 	onError: (error: Error) => void;
 	extensionUserMessageTracker: RpcExtensionUserMessageTracker;
 	images?: ImageContent[];
+	audios?: AudioContent[];
+	videos?: VideoDataContent[];
 	isCurrent?: () => boolean | Promise<boolean>;
 }): Promise<RpcSkillCommandResult | "cancelled" | null> {
 	const invocation = resolveRpcSkillInvocation(input.session, input.message);
@@ -378,6 +382,8 @@ export async function dispatchRpcSkillPrompt(input: {
 				onPromptAdmitted,
 				input.images,
 				queued => input.results.queued(input.ticket, queued),
+				input.audios,
+				input.videos,
 			),
 		results: input.results,
 		onError: input.onError,
@@ -391,10 +397,22 @@ export async function tryRunRpcSkillCommand(
 	text: string,
 	streamingBehavior: "steer" | "followUp" = "steer",
 	images?: ImageContent[],
+	audios?: AudioContent[],
+	videos?: VideoDataContent[],
 ): Promise<RpcSkillCommandResult | false> {
 	const invocation = resolveRpcSkillInvocation(session, text);
 	if (!invocation) return false;
-	await runRpcSkillCommand(session, invocation, streamingBehavior, undefined, undefined, images);
+	await runRpcSkillCommand(
+		session,
+		invocation,
+		streamingBehavior,
+		undefined,
+		undefined,
+		images,
+		undefined,
+		audios,
+		videos,
+	);
 	return { agentInvoked: true };
 }
 
@@ -765,8 +783,14 @@ export function fitRemoveQueuedMessageResponse(
 		success: true,
 		data,
 	});
-	if (!removed?.images) return response({ removed: removed !== undefined });
-	const full = response({ removed: true, images: removed.images });
+	const hasAttachments = Boolean(removed?.images?.length || removed?.audios?.length || removed?.videos?.length);
+	if (!removed || !hasAttachments) return response({ removed: removed !== undefined });
+	const full = response({
+		removed: true,
+		...(removed.images?.length ? { images: removed.images } : {}),
+		...(removed.audios?.length ? { audios: removed.audios } : {}),
+		...(removed.videos?.length ? { videos: removed.videos } : {}),
+	});
 	return encodedBytes(full) <= maxBytes ? full : response({ removed: true, imagesDropped: true });
 }
 
@@ -790,7 +814,9 @@ export function fitAbortAndRestoreQueueResponse(
 	});
 	const full = response(restored);
 	if (encodedBytes(full) <= maxBytes) return full;
-	const imagesDropped = [...restored.steering, ...restored.followUp].some(entry => entry.images?.length);
+	const imagesDropped = [...restored.steering, ...restored.followUp].some(entry =>
+		Boolean(entry.images?.length || entry.audios?.length || entry.videos?.length),
+	);
 	const flags = imagesDropped ? { imagesDropped: true as const } : {};
 	const textOnly = {
 		steering: restored.steering.map(({ text }) => ({ text })),
@@ -2256,8 +2282,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			if (!(await isCurrent())) return "cancelled";
 			let text = command.message;
 			let images = command.images;
+			const audios = command.audios;
+			const videos = command.videos;
 			// The client's user is attending: peers this instance is talking to get a fresh wake budget.
-			if (text.trim() || images?.length) agentMesh()?.noteUserInput();
+			if (text.trim() || images?.length || audios?.length || videos?.length) agentMesh()?.noteUserInput();
 			const runner = session.extensionRunner;
 			if (runner?.hasHandlers("input")) {
 				const result = await runner.emitInput(text, images, "rpc");
@@ -2267,13 +2295,13 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				if (result.images !== undefined) images = result.images;
 			}
 			if (!(await isCurrent())) return "cancelled";
-			if (!text.trim() && !images?.length) return "local";
+			if (!text.trim() && !images?.length && !audios?.length && !videos?.length) return "local";
 			if (command.type === "steer") {
-				await session.steer(text, images);
+				await session.steer(text, images, audios?.length || videos?.length ? { audios, videos } : undefined);
 				return "admitted";
 			}
 			if (command.type === "follow_up") {
-				await session.followUp(text, images);
+				await session.followUp(text, images, audios?.length || videos?.length ? { audios, videos } : undefined);
 				return "admitted";
 			}
 			if (command.type === "prompt") {
@@ -2287,6 +2315,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 					onError: onPromptError(command.id, "prompt"),
 					extensionUserMessageTracker,
 					images,
+					audios,
+					videos,
 					isCurrent,
 				});
 				if (skillResult === "cancelled") return "cancelled";
@@ -2365,6 +2395,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 				startPrompt: onPromptAdmitted =>
 					session.prompt(text, {
 						images,
+						...(audios?.length ? { audios } : {}),
+						...(videos?.length ? { videos } : {}),
 						...(command.type === "prompt" ? { streamingBehavior: command.streamingBehavior } : {}),
 						onPromptAdmitted,
 						onPromptQueued: queued => promptResults.queued(ticket, queued),

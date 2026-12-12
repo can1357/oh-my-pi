@@ -1021,9 +1021,13 @@ export class Settings {
 	 */
 	static isolated(
 		overrides: Readonly<Record<string, unknown>> = {},
-		options: { storage?: AgentStorageApi | null } = {},
+		options: { storage?: AgentStorageApi | null; agentDir?: string } = {},
 	): Settings {
-		const instance = new Settings({ inMemory: true, overrides });
+		const instance = new Settings({
+			inMemory: true,
+			overrides,
+			...(options.agentDir !== undefined ? { agentDir: options.agentDir } : {}),
+		});
 		instance.#storage = options.storage ?? null;
 		instance.#rebuildMerged();
 		return instance;

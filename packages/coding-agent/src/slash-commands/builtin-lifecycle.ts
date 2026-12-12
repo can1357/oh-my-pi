@@ -1,7 +1,7 @@
 import { clearSubmittedText, refuseImages, restoreDetachedDraft, runWithDetachedDraft } from "./helpers/draft";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
 import { CompactionCancelledError, ManualCompactionNoOpError } from "@oh-my-pi/pi-agent-core/compaction";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { errorMessage, logger, setProjectDir } from "@oh-my-pi/pi-utils";
@@ -142,6 +142,8 @@ async function handleCompactTui(command: ParsedSlashCommand, runtime: TuiSlashCo
 			runtime.input?.richText ?? command.text,
 			runtime.input?.images,
 			runtime.input?.imageLinks,
+			runtime.input?.audios,
+			runtime.input?.audioLinks,
 		);
 		ctx.showWarning(`Conversation changed before /${command.name} ran; returned it to the editor`);
 		return;
@@ -189,12 +191,22 @@ function commandText(command: ParsedSlashCommand): string {
 
 /** TUI handler for a command that takes its whole draft, images included; an unsent draft returns to the editor. */
 function wholeDraftHandler(
-	run: (ctx: InteractiveModeContext, text: string, images: ImageContent[] | undefined) => Promise<boolean>,
+	run: (
+		ctx: InteractiveModeContext,
+		text: string,
+		images: ImageContent[] | undefined,
+		audios: AudioContent[] | undefined,
+	) => Promise<boolean>,
 ): SlashCommandSpec["handleTui"] {
 	return (command, runtime) =>
-		runWithDetachedDraft(command, runtime, () => run(runtime.ctx, commandText(command), runtime.input?.images), {
-			restoreText: true,
-		});
+		runWithDetachedDraft(
+			command,
+			runtime,
+			() => run(runtime.ctx, commandText(command), runtime.input?.images, runtime.input?.audios),
+			{
+				restoreText: true,
+			},
+		);
 }
 
 /** TUI handler for a text-only command: a draft with images is refused and returned to the editor. */
@@ -657,7 +669,9 @@ export const BUILTIN_LIFECYCLE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> =
 		description: "Ask a side question, or browse this session's BTW history",
 		inlineHint: "[question]",
 		allowArgs: true,
-		handleTui: wholeDraftHandler((ctx, question, images) => ctx.handleBtwCommand(question, images)),
+		handleTui: wholeDraftHandler((ctx, question, images, audios) =>
+			ctx.handleBtwCommand(question, images, undefined, audios),
+		),
 	},
 	{
 		name: "tan",

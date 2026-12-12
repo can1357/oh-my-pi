@@ -77,6 +77,7 @@ export function createOpenAIFileClient(
 
 	return {
 		provider: "openai",
+		supportedMediaTypes: ["image"],
 		async upload(uploadRequest: ProviderFileUploadRequest): Promise<ProviderFileHandle> {
 			const form = new FormData();
 			form.append("purpose", "vision");

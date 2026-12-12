@@ -1,6 +1,6 @@
 import * as path from "node:path";
 import { AgentBusyError, type AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AudioContent, ImageContent, Model, VideoDataContent } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { stripRawHttpRequestDiagnostics } from "@oh-my-pi/pi-ai/utils/http-inspector";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
@@ -113,6 +113,7 @@ import {
 	TTS_SPEED_OPTIONS,
 } from "../../tts/models";
 import type { ConfiguredThinkingLevel } from "../../utils/render-utils";
+import { isDirectNativeVideoMime } from "../../utils/video";
 import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 import { createAcpClientBridge } from "./acp-client-bridge";
 import {
@@ -192,12 +193,6 @@ async function readAcpSessionHandles(): Promise<Record<string, string>> {
 		return {};
 	}
 }
-
-type AgentImageContent = {
-	type: "image";
-	data: string;
-	mimeType: string;
-};
 
 type PromptQueueState = {
 	promise: Promise<void>;
@@ -1109,6 +1104,7 @@ export class AcpAgent implements Agent {
 				promptCapabilities: {
 					embeddedContext: true,
 					image: true,
+					audio: true,
 				},
 				sessionCapabilities: {
 					list: {},
@@ -1369,7 +1365,13 @@ export class AcpAgent implements Agent {
 				// flight on the session still lands on AgentSession's busy guard. Type that
 				// failure for the wire instead of letting transport.ts wrap it as a generic
 				// -32603 internal error.
-				this.#runPromptOrCommand(record, converted.text, converted.images).catch((error: unknown) => {
+				this.#runPromptOrCommand(
+					record,
+					converted.text,
+					converted.images,
+					converted.audios,
+					converted.videos,
+				).catch((error: unknown) => {
 					this.#finishPrompt(
 						record,
 						undefined,
@@ -1457,9 +1459,15 @@ export class AcpAgent implements Agent {
 		}
 	}
 
-	async #runPromptOrCommand(record: ManagedSessionRecord, text: string, images: AgentImageContent[]): Promise<void> {
+	async #runPromptOrCommand(
+		record: ManagedSessionRecord,
+		text: string,
+		images: ImageContent[],
+		audios: AudioContent[],
+		videos: VideoDataContent[],
+	): Promise<void> {
 		const promptTurn = record.promptTurn;
-		const skillResult = await this.#tryRunSkillCommand(record, text, images);
+		const skillResult = await this.#tryRunSkillCommand(record, text, images, audios, videos);
 		if (skillResult || promptTurn?.cancelRequested) {
 			return;
 		}
@@ -1523,10 +1531,15 @@ export class AcpAgent implements Agent {
 			},
 		});
 		if (promptTurn?.cancelRequested) return;
+		const promptOptions = {
+			images,
+			...(audios.length > 0 ? { audios } : {}),
+			...(videos.length > 0 ? { videos } : {}),
+		};
 		if (builtinResult !== false) {
 			if ("prompt" in builtinResult) {
 				const residualBaseline = new Set(record.extensionUserMessageTasks);
-				const residualAgentInvoked = await record.session.prompt(builtinResult.prompt, { images });
+				const residualAgentInvoked = await record.session.prompt(builtinResult.prompt, promptOptions);
 				// A residual prompt can itself resolve locally (extension command,
 				// custom-TS command, file prompt template). No agent turn means no
 				// `agent_end`, so the prompt turn must be settled here — same pairing
@@ -1551,7 +1564,7 @@ export class AcpAgent implements Agent {
 		}
 
 		const extensionPromptBaseline = new Set(record.extensionUserMessageTasks);
-		const agentInvoked = await record.session.prompt(text, { images });
+		const agentInvoked = await record.session.prompt(text, promptOptions);
 		// Extension and custom-TS commands are handled locally inside session.prompt().
 		// An ACP extension command can still call pi.sendUserMessage(), which starts
 		// an async nested prompt through the extension runtime. Keep the ACP turn
@@ -1567,7 +1580,9 @@ export class AcpAgent implements Agent {
 	async #tryRunSkillCommand(
 		record: ManagedSessionRecord,
 		text: string,
-		images: AgentImageContent[],
+		images: ImageContent[],
+		audios: AudioContent[],
+		videos: VideoDataContent[],
 	): Promise<boolean> {
 		if (!record.session.skillsSettings?.enableSkillCommands) {
 			return false;
@@ -1581,7 +1596,15 @@ export class AcpAgent implements Agent {
 			return false;
 		}
 		const built = await record.session.buildUserSkillPrompt(skill, parsed);
-		await record.session.promptCustomMessage(createSkillPromptMessage(built, images), { streamingBehavior: "steer" });
+		await record.session.promptCustomMessage(
+			createSkillPromptMessage(
+				built,
+				images,
+				audios.length > 0 ? audios : undefined,
+				videos.length > 0 ? videos : undefined,
+			),
+			{ streamingBehavior: "steer" },
+		);
 		return true;
 	}
 
@@ -1846,13 +1869,22 @@ export class AcpAgent implements Agent {
 
 		const promptBlocks = toSteeringPromptBlocks(params.prompt);
 		const converted = this.#convertPromptBlocks(promptBlocks);
-		if (converted.text.length === 0 && converted.images.length === 0) {
+		if (
+			converted.text.length === 0 &&
+			converted.images.length === 0 &&
+			converted.audios.length === 0 &&
+			converted.videos.length === 0
+		) {
 			throw RequestError.invalidParams({ method: SESSION_STEERING_METHOD }, "prompt is empty");
 		}
 		const queue = steeringQueueFromMeta(params._meta);
 
 		try {
-			const admitted = await record.session.joinActiveTurn(converted.text, converted.images, { queue });
+			const admitted = await record.session.joinActiveTurn(converted.text, converted.images, {
+				queue,
+				...(converted.audios.length > 0 ? { audios: converted.audios } : {}),
+				...(converted.videos.length > 0 ? { videos: converted.videos } : {}),
+			});
 			if (!admitted) {
 				// Not admitted only when no client prompt owns the turn:
 				// idle (nothing to inject into — the host resubmits
@@ -2511,9 +2543,16 @@ export class AcpAgent implements Agent {
 		}
 	}
 
-	#convertPromptBlocks(blocks: PromptRequest["prompt"]): { text: string; images: AgentImageContent[] } {
+	#convertPromptBlocks(blocks: PromptRequest["prompt"]): {
+		text: string;
+		images: ImageContent[];
+		audios: AudioContent[];
+		videos: VideoDataContent[];
+	} {
 		const textParts: string[] = [];
-		const images: AgentImageContent[] = [];
+		const images: ImageContent[] = [];
+		const audios: AudioContent[] = [];
+		const videos: VideoDataContent[] = [];
 		for (const block of blocks) {
 			switch (block.type) {
 				case "text":
@@ -2527,7 +2566,7 @@ export class AcpAgent implements Agent {
 					// blocks reach here without the `_session/steering`
 					// validation, and a mixed shape (a string blob plus a
 					// non-string text key) would otherwise inject the raw
-					// field value as text instead of the image. The `in`
+					// field value as text instead of the media payload. The `in`
 					// checks narrow the union; the typeof checks keep a
 					// malformed arm from winning it.
 					if ("text" in block.resource && typeof block.resource.text === "string") {
@@ -2535,14 +2574,22 @@ export class AcpAgent implements Agent {
 					} else if (
 						"blob" in block.resource &&
 						typeof block.resource.blob === "string" &&
-						typeof block.resource.mimeType === "string" &&
-						block.resource.mimeType.startsWith("image/")
+						typeof block.resource.mimeType === "string"
 					) {
-						// `embeddedContext: true` covers both text and blob resources, but
-						// blobs aren't directly consumable by the LLM. Route image blobs
-						// to the images array so the user's intent survives; everything
-						// else falls back to the URI placeholder below.
-						images.push({ type: "image", data: block.resource.blob, mimeType: block.resource.mimeType });
+						const baseMime = block.resource.mimeType.split(";", 1)[0].trim().toLowerCase();
+						if (baseMime.startsWith("image/")) {
+							// `embeddedContext: true` covers both text and blob resources, but
+							// blobs aren't directly consumable by the LLM. Route supported
+							// image/audio/video blobs to their attachment arrays so the user's
+							// intent survives; everything else falls back to the URI placeholder.
+							images.push({ type: "image", data: block.resource.blob, mimeType: baseMime });
+						} else if (baseMime.startsWith("audio/")) {
+							audios.push({ type: "audio", data: block.resource.blob, mimeType: baseMime });
+						} else if (isDirectNativeVideoMime(baseMime)) {
+							videos.push({ type: "video_data", data: block.resource.blob, mimeType: baseMime });
+						} else {
+							textParts.push(`[embedded resource: ${block.resource.uri}]`);
+						}
 					} else {
 						textParts.push(`[embedded resource: ${block.resource.uri}]`);
 					}
@@ -2551,13 +2598,15 @@ export class AcpAgent implements Agent {
 					textParts.push(block.title ?? block.name ?? block.uri);
 					break;
 				case "audio":
-					textParts.push("[audio omitted]");
+					audios.push({ type: "audio", data: block.data, mimeType: block.mimeType });
 					break;
 			}
 		}
 		return {
 			text: textParts.join("\n\n").trim(),
 			images,
+			audios,
+			videos,
 		};
 	}
 

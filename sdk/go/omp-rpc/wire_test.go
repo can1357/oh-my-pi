@@ -325,3 +325,24 @@ func TestResultDecoding(t *testing.T) {
 		t.Fatalf("command error: %v", err)
 	}
 }
+
+func TestToolResultMessageDecodesAudioAndVideoContent(t *testing.T) {
+	var message AgentMessage
+	line := `{"role":"toolResult","toolCallId":"c1","toolName":"read","content":[{"type":"text","text":"clip"},{"type":"audio","data":"QVVESU8=","mimeType":"audio/mpeg"},{"type":"video_data","data":"VklERU8=","mimeType":"video/mp4"}],"isError":false,"timestamp":1}`
+	if err := json.Unmarshal([]byte(line), &message); err != nil {
+		t.Fatalf("decode toolResult with audio/video: %v", err)
+	}
+	result, ok := message.Value.(ToolResultMessage)
+	if !ok {
+		t.Fatalf("got %#v", message.Value)
+	}
+	if len(result.Content) != 3 {
+		t.Fatalf("expected 3 content blocks, got %d (%#v)", len(result.Content), result.Content)
+	}
+	if audio, ok := result.Content[1].Value.(AudioContent); !ok || audio.MimeType != "audio/mpeg" {
+		t.Fatalf("audio block: %#v", result.Content[1].Value)
+	}
+	if video, ok := result.Content[2].Value.(VideoDataContent); !ok || video.MimeType != "video/mp4" {
+		t.Fatalf("video block: %#v", result.Content[2].Value)
+	}
+}

@@ -1193,7 +1193,7 @@ export interface ImageContent {
 /** Audio input block carried in user or tool-result messages for native audio models. */
 export interface AudioContent {
 	type: "audio";
-	/** Base64-encoded audio bytes. */
+	/** Base64-encoded audio bytes, or empty when supplied via remote URL or `providerFile`. */
 	data: string;
 	/** Audio media type (e.g. `audio/mpeg`, `audio/wav`, `audio/mp4`, `audio/ogg`, `audio/webm`, `audio/pcm`). */
 	mimeType: string;
@@ -1206,6 +1206,10 @@ export interface AudioContent {
 	durationSeconds?: number;
 	/** Local path or `local://` session URL where the source file is kept. */
 	sourcePath?: string;
+	/** Provider-native file reference preferred only by its matching provider. */
+	providerFile?: ProviderFileReference;
+	/** Optional https mirror or remote URI of `data`. */
+	url?: string;
 }
 
 /** Client-backed video attachment for native `video_read` models, with an optional contact-sheet fallback preview. */
@@ -1229,8 +1233,39 @@ export interface VideoReferenceContent {
 	};
 }
 
+/** Inline, remote-URL, or provider-uploaded video input block for models with native video input. */
+export interface VideoDataContent {
+	type: "video_data";
+	/** Base64-encoded video bytes, or empty when supplied via remote URL or `providerFile`. */
+	data: string;
+	/** Video container MIME type (e.g. `video/mp4`, `video/webm`, `video/quicktime`). */
+	mimeType: string;
+	/** Probed duration in seconds, when available. */
+	durationSeconds?: number;
+	width?: number;
+	height?: number;
+	/** Optional frame sampling rate hint (e.g. Gemini `videoMetadata.fps`). */
+	fps?: number;
+	/** Whether the video container carries an audio track; drives Qwen-Omni `use_audio_in_video` and token math. */
+	hasAudio?: boolean;
+	/** Clip start offset in seconds (Gemini `videoMetadata.startOffset`). */
+	startOffsetSec?: number;
+	/** Clip end offset in seconds (Gemini `videoMetadata.endOffset`). */
+	endOffsetSec?: number;
+	/** Local path or `local://` session URL where the source file is kept. */
+	sourcePath?: string;
+	/** Contact-sheet preview image used for UI display and fallback on models without native video input. */
+	preview?: ImageContent;
+	/** Provider-native file reference preferred only by its matching provider. */
+	providerFile?: ProviderFileReference;
+	/** Optional https mirror, `gs://`, or YouTube URL of the video. */
+	url?: string;
+}
+
+export type MediaContent = ImageContent | AudioContent | VideoDataContent;
+
 /** Content blocks permitted inside user, developer, and tool-result messages. */
-export type UserContentBlock = TextContent | ImageContent | AudioContent | VideoReferenceContent;
+export type UserContentBlock = TextContent | ImageContent | AudioContent | VideoReferenceContent | VideoDataContent;
 
 export type ComputerAction =
 	| {
@@ -1852,6 +1887,17 @@ export function* messageImageBlocks(messages: readonly Message[]): Generator<Ima
 		if (!Array.isArray(message.content)) continue;
 		for (const block of message.content) {
 			if (block.type === "image") yield block;
+		}
+	}
+}
+
+/** Yield every media block (`image`, `audio`, `video_data`) of user, developer, and toolResult messages, in order. */
+export function* messageMediaBlocks(messages: readonly Message[]): Generator<MediaContent> {
+	for (const message of messages) {
+		if (message.role !== "user" && message.role !== "developer" && message.role !== "toolResult") continue;
+		if (!Array.isArray(message.content)) continue;
+		for (const block of message.content) {
+			if (block.type === "image" || block.type === "audio" || block.type === "video_data") yield block;
 		}
 	}
 }

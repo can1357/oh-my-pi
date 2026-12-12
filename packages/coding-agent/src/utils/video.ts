@@ -8,11 +8,42 @@
  * anything timestamp-shaped is a seek position.
  */
 import * as path from "node:path";
+import { reachesBudgetedHost, type Model } from "@oh-my-pi/pi-ai";
+import { resolveInlineImageByteBudget } from "@oh-my-pi/pi-catalog/compat/request-size";
+import { isOfficialGeminiModel } from "./gemini-endpoint";
 import { rasterizeSvg } from "@oh-my-pi/pi-natives";
 import { isVideoPath } from "./video-preview";
 import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import { TempDir } from "@oh-my-pi/pi-utils/temp";
 import { $which } from "@oh-my-pi/pi-utils/which";
+
+export const DEFAULT_INLINE_MEDIA_ENCODED_BUDGET_BYTES = 20 * 1024 * 1024;
+export const MAX_INLINE_MEDIA_BYTES = Math.floor((DEFAULT_INLINE_MEDIA_ENCODED_BUDGET_BYTES * 3) / 4);
+export const MAX_GEMINI_MEDIA_UPLOAD_BYTES = 100 * 1024 * 1024;
+
+export const DIRECT_NATIVE_VIDEO_MIMES = new Set(["video/mp4", "video/webm", "video/quicktime"]);
+
+/** True when `mimeType` is directly accepted as an inline native video container without MP4 remuxing. */
+export function isDirectNativeVideoMime(mimeType: string | undefined): boolean {
+	return mimeType !== undefined && DIRECT_NATIVE_VIDEO_MIMES.has(mimeType);
+}
+
+/** Encoded (base64) inline media budget allowed for `model` (KDL limit tightened by the default inline budget). */
+export function inlineMediaEncodedBudgetForModel(model?: Model): number {
+	if (!model) return DEFAULT_INLINE_MEDIA_ENCODED_BUDGET_BYTES;
+	const kdlBudget = resolveInlineImageByteBudget(model, reachesBudgetedHost(model));
+	return kdlBudget !== undefined
+		? Math.min(DEFAULT_INLINE_MEDIA_ENCODED_BUDGET_BYTES, kdlBudget)
+		: DEFAULT_INLINE_MEDIA_ENCODED_BUDGET_BYTES;
+}
+
+/** Maximum raw media payload size accepted for `model` before base64 encoding exceeds the inline wire budget. */
+export function mediaCeilingBytesForModel(model?: Model, options?: { allowGeminiFilesUpload?: boolean }): number {
+	if (options?.allowGeminiFilesUpload === true && model && isOfficialGeminiModel(model)) {
+		return MAX_GEMINI_MEDIA_UPLOAD_BYTES;
+	}
+	return Math.floor((inlineMediaEncodedBudgetForModel(model) * 3) / 4);
+}
 
 const VIDEO_MIME_BY_EXT: Record<string, string> = {
 	".mp4": "video/mp4",
@@ -29,22 +60,58 @@ export function videoMimeForPath(filePath: string): string | undefined {
 	return VIDEO_MIME_BY_EXT[path.extname(filePath).toLowerCase()];
 }
 
-/** Frame (`clip.mp4:412`) or timestamp (`clip.mp4:1h5m42s`) subread selector. */
-export type VideoSelector = { kind: "frame"; frame: number } | { kind: "time"; seconds: number; raw: string };
+/** Frame (`clip.mp4:412`), timestamp (`clip.mp4:1h5m42s`), range (`clip.mp4:10-25`), or grid (`clip.mp4:grid`) subread selector. */
+export type VideoSelector =
+	| { kind: "frame"; frame: number }
+	| { kind: "time"; seconds: number; raw: string }
+	| { kind: "range"; startSec: number; endSec: number; raw: string }
+	| { kind: "grid" };
 
 const FRAME_SELECTOR_RE = /^(?:f|frame)?(\d+)$/i;
 const COLON_TIMESTAMP_RE = /^(?:(\d+):)?([0-5]?\d):([0-5]?\d(?:\.\d+)?)$/;
 const UNIT_TIMESTAMP_RE = /^(?:(\d+(?:\.\d+)?)h)?(?:(\d+(?:\.\d+)?)m)?(?:(\d+(?:\.\d+)?)s)?$/i;
 const BARE_SECONDS_RE = /^\d+\.\d+$/;
+const NON_NEGATIVE_NUMBER_RE = /^\d+(?:\.\d+)?$/;
+
+/** Parse a timestamp or bare second count into seconds, or null if invalid. */
+export function parseMediaTimestampOrSeconds(value: string): number | null {
+	const trimmed = value.trim();
+	if (NON_NEGATIVE_NUMBER_RE.test(trimmed)) {
+		const parsed = Number.parseFloat(trimmed);
+		return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+	}
+	return parseVideoTimestamp(trimmed);
+}
+
+/** Parse a `:start-end` media time range (seconds, `MM:SS`, `HH:MM:SS`, or unit durations). */
+export function parseMediaTimeRange(sel: string | undefined): { startSec: number; endSec: number; raw: string } | null {
+	if (!sel) return null;
+	const trimmed = sel.trim();
+	const dashIndex = trimmed.indexOf("-");
+	if (dashIndex <= 0 || dashIndex >= trimmed.length - 1) return null;
+	const left = trimmed.slice(0, dashIndex).trim();
+	const right = trimmed.slice(dashIndex + 1).trim();
+	const startSec = parseMediaTimestampOrSeconds(left);
+	const endSec = parseMediaTimestampOrSeconds(right);
+	if (startSec === null || endSec === null || endSec <= startSec) return null;
+	return { startSec, endSec, raw: trimmed };
+}
 
 /**
- * Parse a read-selector suffix for a video path. Bare integers are frame
- * indices; colon/unit timestamps and fractional seconds are seek positions.
- * Returns null when the suffix is not video-selector-shaped.
+ * Parse a read-selector suffix for a video path. `:grid` forces contact-sheet
+ * frames; `:start-end` selects a time clip range; bare integers are frame
+ * indices; timestamps are seek positions.
  */
 export function parseVideoSelector(sel: string | undefined): VideoSelector | null {
 	if (sel === undefined || sel.length === 0) return null;
 	const trimmed = sel.trim();
+	if (trimmed.toLowerCase() === "grid") {
+		return { kind: "grid" };
+	}
+	const range = parseMediaTimeRange(trimmed);
+	if (range) {
+		return { kind: "range", startSec: range.startSec, endSec: range.endSec, raw: range.raw };
+	}
 	const frameMatch = FRAME_SELECTOR_RE.exec(trimmed);
 	// A bare integer is always a frame index — timestamps need a unit, a colon,
 	// or a fraction, so `:412` means frame 412 while `:42s` seeks to 42 seconds.
@@ -98,6 +165,9 @@ export interface VideoMetadata {
 	readonly durationSec: number | undefined;
 	readonly videoCodec: string | undefined;
 	readonly audioCodec: string | undefined;
+	readonly hasAudio: boolean;
+	readonly audioSampleRate?: number;
+	readonly audioChannels?: number;
 	readonly width: number | undefined;
 	readonly height: number | undefined;
 	readonly fps: number | undefined;
@@ -184,6 +254,9 @@ interface FfprobeStream {
 	height?: number;
 	avg_frame_rate?: string;
 	r_frame_rate?: string;
+	sample_rate?: string;
+	channels?: number;
+	disposition?: { attached_pic?: number };
 }
 
 interface FfprobeFormat {
@@ -217,7 +290,7 @@ export async function probeVideo(absolutePath: string, signal?: AbortSignal): Pr
 			"-v",
 			"error",
 			"-show_entries",
-			"format=duration,format_name:stream=index,codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate",
+			"format=duration,format_name:stream=index,codec_type,codec_name,width,height,avg_frame_rate,r_frame_rate,sample_rate,channels:stream_disposition=attached_pic",
 			"-of",
 			"json",
 			absolutePath,
@@ -236,13 +309,22 @@ export async function probeVideo(absolutePath: string, signal?: AbortSignal): Pr
 	} catch {
 		throw new VideoError(`Could not probe video '${path.basename(absolutePath)}': unexpected ffprobe output.`);
 	}
-	const video = parsed.streams?.find(stream => stream.codec_type === "video");
+	const video = parsed.streams?.find(
+		stream => stream.codec_type === "video" && stream.disposition?.attached_pic !== 1,
+	);
 	const audio = parsed.streams?.find(stream => stream.codec_type === "audio");
 	const duration = parsed.format?.duration === undefined ? undefined : Number.parseFloat(parsed.format.duration);
+	const parsedSampleRate = audio?.sample_rate ? Number.parseInt(audio.sample_rate, 10) : undefined;
 	return {
 		durationSec: duration !== undefined && Number.isFinite(duration) && duration > 0 ? duration : undefined,
 		videoCodec: video?.codec_name,
 		audioCodec: audio?.codec_name,
+		hasAudio: audio !== undefined,
+		audioSampleRate:
+			parsedSampleRate !== undefined && Number.isFinite(parsedSampleRate) && parsedSampleRate > 0
+				? parsedSampleRate
+				: undefined,
+		audioChannels: typeof audio?.channels === "number" && audio.channels > 0 ? audio.channels : undefined,
 		width: video?.width,
 		height: video?.height,
 		fps: parseFrameRate(video?.avg_frame_rate) ?? parseFrameRate(video?.r_frame_rate),
@@ -383,7 +465,7 @@ async function tileThumbs(
  */
 export async function extractVideoFramePng(
 	absolutePath: string,
-	selector: VideoSelector,
+	selector: Extract<VideoSelector, { kind: "frame" | "time" }>,
 	signal?: AbortSignal,
 ): Promise<VideoPng> {
 	const tmp = await TempDir.create("omp-video-frame-");
@@ -419,6 +501,123 @@ export async function extractVideoFramePng(
 	}
 }
 
+/** Copy or re-encode a whole video or clip range into an MP4 payload bounded by `maxBytes`. */
+async function copyOrReencodeVideoToMp4(
+	absolutePath: string,
+	maxBytes: number,
+	options: { range?: { startSec: number; endSec: number }; overBudgetLabel: string; emptyLabel: string },
+	signal?: AbortSignal,
+): Promise<{ buffer: Buffer; mimeType: "video/mp4" }> {
+	const rangeArgs = options.range
+		? [
+				"-ss",
+				String(options.range.startSec),
+				"-t",
+				String(Math.max(0.05, options.range.endSec - options.range.startSec)),
+			]
+		: [];
+	const tmp = await TempDir.create(options.range ? "omp-video-slice-" : "omp-video-remux-");
+	try {
+		const copyOut = tmp.join("video-copy.mp4");
+		try {
+			await runFfmpeg(
+				[
+					...rangeArgs,
+					"-i",
+					absolutePath,
+					"-sn",
+					"-dn",
+					"-c",
+					"copy",
+					"-fs",
+					String(maxBytes + 1),
+					"-movflags",
+					"+faststart",
+					copyOut,
+				],
+				signal,
+			);
+			const copyFile = Bun.file(copyOut);
+			const copySize = copyFile.size;
+			if (copySize > 0 && copySize <= maxBytes) {
+				return { buffer: Buffer.from(await copyFile.bytes()), mimeType: "video/mp4" };
+			}
+		} catch (error) {
+			if (signal?.aborted) throw error;
+		}
+		const reencodeOut = tmp.join("video-reencode.mp4");
+		await runFfmpeg(
+			[
+				...rangeArgs,
+				"-i",
+				absolutePath,
+				"-sn",
+				"-dn",
+				"-vf",
+				"scale='min(1280,iw)':-2",
+				"-c:v",
+				"libx264",
+				"-preset",
+				"veryfast",
+				"-crf",
+				"28",
+				"-c:a",
+				"aac",
+				"-fs",
+				String(maxBytes + 1),
+				"-movflags",
+				"+faststart",
+				reencodeOut,
+			],
+			signal,
+		);
+		const outFile = Bun.file(reencodeOut);
+		const outSize = outFile.size;
+		if (outSize === 0) throw new VideoError(options.emptyLabel);
+		if (outSize > maxBytes) {
+			throw new VideoError(
+				`${options.overBudgetLabel} (${formatByteSize(outSize)}) exceeds ${formatByteSize(maxBytes)} limit; select a shorter :start-end range.`,
+			);
+		}
+		return { buffer: Buffer.from(await outFile.bytes()), mimeType: "video/mp4" };
+	} finally {
+		await tmp.remove().catch(() => {});
+	}
+}
+
+/** Remux or re-encode a non-MP4/WebM/MOV video file into an MP4 payload bounded by `maxBytes`. */
+export async function remuxVideoToMp4Buffer(
+	absolutePath: string,
+	maxBytes: number,
+	signal?: AbortSignal,
+): Promise<{ buffer: Buffer; mimeType: "video/mp4" }> {
+	return await copyOrReencodeVideoToMp4(
+		absolutePath,
+		maxBytes,
+		{ overBudgetLabel: "Remuxed video", emptyLabel: "Could not remux video to MP4." },
+		signal,
+	);
+}
+
+/** Extract a `[startSec, endSec]` clip bounded to `maxBytes`, re-encoding if stream-copy exceeds the budget. */
+export async function sliceVideoBuffer(
+	absolutePath: string,
+	startSec: number,
+	endSec: number,
+	maxBytes: number,
+	signal?: AbortSignal,
+): Promise<{ buffer: Buffer; mimeType: string }> {
+	return await copyOrReencodeVideoToMp4(
+		absolutePath,
+		maxBytes,
+		{
+			range: { startSec, endSec },
+			overBudgetLabel: "Sliced video",
+			emptyLabel: "Could not slice video range.",
+		},
+		signal,
+	);
+}
 /** ffmpeg `-q:v` JPEG qualities for HEIF stills: near-lossless, then a pass under half that size. */
 const STILL_IMAGE_JPEG_QUALITIES = [3, 12] as const;
 

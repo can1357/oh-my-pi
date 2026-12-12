@@ -9,7 +9,7 @@
 import { getBlob } from "@oh-my-pi/pi-tui/native/blobs";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
-import { blobExtensionForImageMimeType } from "../../utils/image-format";
+import { blobExtensionForImageMimeType, blobExtensionForMediaMimeType } from "../../utils/image-format";
 
 /**
  * Terminal role (`term.role`) of the result images a tool block appends under its view's body
@@ -24,11 +24,17 @@ export const READ_IMAGE_ROLE = "omp.tool.read.image";
 export function attachmentLinks(
 	richText: readonly RichTextPart[],
 	links: readonly (string | undefined)[] | undefined,
+	audioLinks?: readonly (string | undefined)[],
 ): readonly RichTextPart[] {
-	if (!links?.some(link => link !== undefined)) return richText;
+	const hasImageLinks = links?.some(link => link !== undefined) ?? false;
+	const hasAudioLinks = audioLinks?.some(link => link !== undefined) ?? false;
+	if (!hasImageLinks && !hasAudioLinks) return richText;
 	return richText.map(part => {
-		if (typeof part === "string" || (part.type !== "image" && part.type !== "video")) return part;
-		const link = links[part.n - 1];
+		if (typeof part === "string") return part;
+		let link: string | undefined;
+		if (part.type === "image" || part.type === "video") link = links?.[part.n - 1];
+		else if (part.type === "audio") link = audioLinks?.[part.n - 1];
+		else return part;
 		return link && link !== part.link ? { ...part, link } : part;
 	});
 }
@@ -48,10 +54,12 @@ const WRITTEN_LIMIT = 256;
 export function setImageBlobWriter(next: ImageBlobWriter): () => void {
 	writer = next;
 	written.clear();
+	mediaFileTargets.clear();
 	return () => {
 		if (writer !== next) return;
 		writer = undefined;
 		written.clear();
+		mediaFileTargets.clear();
 	};
 }
 
@@ -83,4 +91,66 @@ export function imageLinkTarget(blob: string | undefined, source?: string): stri
 		});
 		return undefined;
 	}
+}
+
+/** Whether `target` points to a local file path (bare path or `file://` URL). */
+export function isLocalFilePath(target: string | undefined): target is string {
+	if (!target) return false;
+	return !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(target) || target.startsWith("file://");
+}
+
+/** Resolve a bare local filesystem path or `file://` URL, returning undefined for other URL schemes. */
+export function resolveLocalMediaPath(target: string | undefined): string | undefined {
+	if (!target) return undefined;
+	if (target.startsWith("file://")) {
+		try {
+			return Bun.fileURLToPath(target);
+		} catch {
+			return undefined;
+		}
+	}
+	return isLocalFilePath(target) ? target : undefined;
+}
+
+const mediaFileTargets = new Map<string, string>();
+
+/**
+ * Resolve an inline or file-backed media payload to a filesystem path suitable for native Tern `<media>`
+ * nodes, writing decoded base64 payloads once via the registered blob writer when no local source exists.
+ */
+export function mediaFileTarget(data: string, mimeType: string | undefined, source?: string): string | undefined {
+	const localSource = resolveLocalMediaPath(source);
+	if (localSource) return localSource;
+	if (!data || data.startsWith("blob:") || !writer) return undefined;
+	const hash = Bun.hash(data).toString(16);
+	const cacheKey = `${mimeType ?? ""}:${hash}`;
+	const cached = mediaFileTargets.get(cacheKey);
+	if (cached) return cached;
+	try {
+		const buffer = Buffer.from(data, "base64");
+		const extension = blobExtensionForMediaMimeType(mimeType);
+		const { displayPath } = writer(buffer, { ...(extension ? { extension } : {}), hash });
+		if (mediaFileTargets.size >= WRITTEN_LIMIT) {
+			const oldest = mediaFileTargets.keys().next();
+			if (!oldest.done) mediaFileTargets.delete(oldest.value);
+		}
+		mediaFileTargets.set(cacheKey, displayPath);
+		return displayPath;
+	} catch (error) {
+		logger.warn("Failed to write a transcript media blob", {
+			mimeType,
+			error: error instanceof Error ? error.message : String(error),
+		});
+		return undefined;
+	}
+}
+
+/** Resolve the local file target for an `audio` or `video_data` content block. */
+export function mediaFileTargetFromContent(
+	block: { readonly type: string; readonly data?: string; readonly mimeType?: string; readonly sourcePath?: string },
+	fallbackSource?: string,
+): string | undefined {
+	if (block.type !== "audio" && block.type !== "video_data") return undefined;
+	const localSource = resolveLocalMediaPath(block.sourcePath) ?? resolveLocalMediaPath(fallbackSource);
+	return mediaFileTarget(block.data ?? "", block.mimeType, localSource);
 }

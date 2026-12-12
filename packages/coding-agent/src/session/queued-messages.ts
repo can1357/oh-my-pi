@@ -1,5 +1,5 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AudioContent, ImageContent, VideoDataContent } from "@oh-my-pi/pi-ai";
 import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import { expandUnwrappedPastes, legacyTextToRichText, richTextToPlainCopy } from "../atoms";
 import { MAGIC_KEYWORDS } from "../modes/magic-keywords";
@@ -25,6 +25,28 @@ function queuedImageContent(message: AgentMessage): ImageContent[] | undefined {
 		}
 	}
 	return images.length > 0 ? images : undefined;
+}
+
+function queuedAudioContent(message: AgentMessage): AudioContent[] | undefined {
+	if (!("content" in message) || typeof message.content === "string") return undefined;
+	const audios: AudioContent[] = [];
+	for (const part of message.content) {
+		if (part.type === "audio" && typeof part.data === "string" && typeof part.mimeType === "string") {
+			audios.push(part);
+		}
+	}
+	return audios.length > 0 ? audios : undefined;
+}
+
+function queuedVideoContent(message: AgentMessage): VideoDataContent[] | undefined {
+	if (!("content" in message) || typeof message.content === "string") return undefined;
+	const videos: VideoDataContent[] = [];
+	for (const part of message.content) {
+		if (part.type === "video_data" && typeof part.data === "string" && typeof part.mimeType === "string") {
+			videos.push(part);
+		}
+	}
+	return videos.length > 0 ? videos : undefined;
 }
 
 /** Whether a queued message should render in the queue UI. */
@@ -153,11 +175,16 @@ export function queueChipRichText(message: AgentMessage): readonly RichTextPart[
 		}
 	}
 	const images = queuedImageContent(message);
-	if (!images) return [];
+	const audios = queuedAudioContent(message);
+	if (!images && !audios) return [];
 	const richText: RichTextPart[] = [];
-	for (let i = 0; i < images.length; i++) {
-		if (i > 0) richText.push(" ");
+	for (let i = 0; i < (images?.length ?? 0); i++) {
+		if (richText.length > 0) richText.push(" ");
 		richText.push({ type: "image", n: i + 1 });
+	}
+	for (let i = 0; i < (audios?.length ?? 0); i++) {
+		if (richText.length > 0) richText.push(" ");
+		richText.push({ type: "audio", n: i + 1 });
 	}
 	return richText;
 }
@@ -167,12 +194,30 @@ export function queueChipText(message: AgentMessage): string {
 	const rich = readMessageRichText(message);
 	if (rich) return richTextToPlainCopy(rich).trim();
 	const customText = message.role === "custom" ? readQueueChipText(message.details) : undefined;
-	return customText ?? queuedTextContent(message) ?? (queuedImageContent(message) ? "[Image]" : "");
+	return (
+		customText ??
+		queuedTextContent(message) ??
+		(queuedImageContent(message)
+			? "[Image]"
+			: queuedAudioContent(message)
+				? "[Audio]"
+				: queuedVideoContent(message)
+					? "[Video]"
+					: "")
+	);
 }
 
 /** Converts a queued user message to editor-restorable content. */
 export function toRestoredQueuedMessage(message: AgentMessage): RestoredQueuedMessage {
 	const richText = queueChipRichText(message);
 	const text = readMessageRichText(message) ? richTextToPlainCopy(richText) : queueChipText(message);
-	return { text, richText, images: queuedImageContent(message) };
+	const audios = queuedAudioContent(message);
+	const videos = queuedVideoContent(message);
+	return {
+		text,
+		richText,
+		images: queuedImageContent(message),
+		...(audios ? { audios } : {}),
+		...(videos ? { videos } : {}),
+	};
 }

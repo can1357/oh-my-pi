@@ -1,4 +1,19 @@
-import type { Api, AssistantMessage, ImageContent, Model } from "@oh-my-pi/pi-ai";
+import type {
+	Api,
+	AssistantMessage,
+	AudioContent,
+	ImageContent,
+	Model,
+	VideoDataContent,
+	VideoReferenceContent,
+} from "@oh-my-pi/pi-ai";
+import {
+	NON_AUDIO_PLACEHOLDER,
+	NON_VIDEO_PLACEHOLDER,
+	sendsAudioInputOnWire,
+	sendsVideoInputOnWire,
+} from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { modelSupportsVideoRead } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { renderDemotedThinking } from "@oh-my-pi/pi-ai/dialect/demotion";
 import { isFactoryDroidGeminiWire, keepsFactoryGeminiReasoning } from "@oh-my-pi/pi-ai/providers/factory-droid/gemini";
 import { ollamaChatDropsOwnThinking } from "@oh-my-pi/pi-ai/providers/ollama";
@@ -18,6 +33,7 @@ import {
 	shouldDropTruncatedThinkingOnlyAssistant,
 } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { parseReasoningDetailsSignature, replaysSignedReasoningText } from "@oh-my-pi/pi-ai/utils/reasoning-source";
+import { resolveMediaTokenization, type MediaTokenization } from "@oh-my-pi/pi-catalog/compat/media-tokenization";
 import { resolveThinkingReplayTokens, type ThinkingReplayTokens } from "@oh-my-pi/pi-catalog/compat/thinking-replay";
 import type { ModelTokenizer } from "@oh-my-pi/pi-catalog/types";
 import * as natives from "@oh-my-pi/pi-natives";
@@ -61,6 +77,8 @@ type TokenizerModel = Pick<Model, "tokenizer"> &
 		thinking?: Model["thinking"];
 		reasoning?: boolean;
 		requestModelId?: string;
+		input?: Model["input"];
+		transport?: Model["transport"];
 	};
 
 /** The api/provider/model a {@link Tokenizer} counts for. */
@@ -206,9 +224,114 @@ function sumFragments(text: string | string[], perFragment: (t: string) => numbe
 	return Array.isArray(text) ? text.reduce((sum, t) => sum + perFragment(t), 0) : perFragment(text);
 }
 
+const UNKNOWN_REFERENCE_MEDIA_DURATION_SEC = 60;
+
 /** Whether `value`, a field of an app role read as data, is an image block a request can carry. */
 function isImageBlock(value: unknown): value is ImageContent {
 	return isRecord(value) && value.type === "image" && typeof value.data === "string";
+}
+
+function isAudioContentBlock(value: unknown): value is AudioContent {
+	return (
+		isRecord(value) && value.type === "audio" && typeof value.data === "string" && typeof value.mimeType === "string"
+	);
+}
+
+function isVideoContentBlock(value: unknown): value is VideoDataContent {
+	return (
+		isRecord(value) &&
+		value.type === "video_data" &&
+		typeof value.data === "string" &&
+		typeof value.mimeType === "string"
+	);
+}
+function isVideoReferenceBlock(value: unknown): value is VideoReferenceContent {
+	return isRecord(value) && value.type === "video" && typeof value.sourcePath === "string";
+}
+
+function estimateVideoReferenceTokens(block: VideoReferenceContent, rates: MediaTokenization): number {
+	const probedDuration =
+		typeof block.metadata?.durationSeconds === "number" &&
+		Number.isFinite(block.metadata.durationSeconds) &&
+		block.metadata.durationSeconds > 0
+			? block.metadata.durationSeconds
+			: UNKNOWN_REFERENCE_MEDIA_DURATION_SEC;
+	const perSec = rates.videoTokensPerSec + (block.metadata?.hasAudio === false ? 0 : rates.videoAudioTokensPerSec);
+	return Math.ceil(probedDuration * perSec);
+}
+
+function modelHonorsVideoClipOffsets(model: TokenizerModel | null | undefined): boolean {
+	return (
+		model?.api === "google-generative-ai" ||
+		model?.api === "google-gemini-cli" ||
+		model?.api === "google-vertex" ||
+		model?.api === "google-interactions"
+	);
+}
+
+function mediaBlockDurationSec(block: AudioContent | VideoDataContent, honorsClipOffsets: boolean): number {
+	const probedDuration =
+		typeof block.durationSeconds === "number" && Number.isFinite(block.durationSeconds) && block.durationSeconds > 0
+			? block.durationSeconds
+			: undefined;
+	if (
+		honorsClipOffsets &&
+		block.type === "video_data" &&
+		(block.startOffsetSec !== undefined || block.endOffsetSec !== undefined)
+	) {
+		const start =
+			block.startOffsetSec !== undefined && Number.isFinite(block.startOffsetSec) && block.startOffsetSec >= 0
+				? block.startOffsetSec
+				: 0;
+		const rawEnd =
+			block.endOffsetSec !== undefined && Number.isFinite(block.endOffsetSec) && block.endOffsetSec > 0
+				? block.endOffsetSec
+				: probedDuration;
+		if (rawEnd !== undefined) {
+			const effectiveEnd = probedDuration !== undefined ? Math.min(rawEnd, probedDuration) : rawEnd;
+			if (effectiveEnd > start) return effectiveEnd - start;
+		}
+	}
+	if (probedDuration !== undefined) return probedDuration;
+	if (block.data && !block.data.startsWith("blob:")) {
+		const bytes = Math.floor((block.data.length * 3) / 4);
+		if (bytes > 0) {
+			return block.type === "audio" ? Math.max(1, bytes / 16_000) : Math.max(1, bytes / 100_000);
+		}
+	}
+	const hasReference =
+		Boolean(block.providerFile?.uri || block.providerFile?.id) ||
+		(Boolean(block.url) && (!block.data.startsWith("blob:") || block.type === "video_data"));
+	if (hasReference) return UNKNOWN_REFERENCE_MEDIA_DURATION_SEC;
+	return 0;
+}
+
+function estimateMediaBlockTokens(
+	block: AudioContent | VideoDataContent,
+	rates: MediaTokenization,
+	honorsClipOffsets: boolean,
+): number {
+	const durationSec = mediaBlockDurationSec(block, honorsClipOffsets);
+	if (durationSec <= 0) return 0;
+	if (block.type === "audio") {
+		return Math.ceil(durationSec * rates.audioTokensPerSec);
+	}
+	const perSec = rates.videoTokensPerSec + (block.hasAudio === false ? 0 : rates.videoAudioTokensPerSec);
+	return Math.ceil(durationSec * perSec);
+}
+function mediaTokenizationKeyForModel(model: TokenizerModel | null | undefined): string {
+	const rates = resolveMediaTokenization(model ?? {});
+	return `${rates.audioTokensPerSec}:${rates.videoTokensPerSec}:${rates.videoAudioTokensPerSec}`;
+}
+
+function modelCountsAudioOnWire(model: TokenizerModel | null | undefined): boolean {
+	if (!model?.api || !model.input?.includes("audio")) return false;
+	return sendsAudioInputOnWire(model as Model);
+}
+
+function modelCountsVideoOnWire(model: TokenizerModel | null | undefined): boolean {
+	if (!model?.api || !model.input?.includes("video")) return false;
+	return sendsVideoInputOnWire(model as Model);
 }
 
 interface NativeTokenCount {
@@ -351,11 +474,17 @@ export class Tokenizer {
 	readonly #encoding: natives.Encoding | null;
 	readonly #frameBilling: snapcompact.FrameBilling;
 	readonly frameBillingKey: string;
+	readonly #mediaTokenization: MediaTokenization;
+	readonly #mediaTokenizationKey: string;
+	readonly #countsAudio: boolean;
+	readonly #countsVideo: boolean;
+	readonly #supportsVideoRead: boolean;
 	readonly #reasoningReader: ModelIdentity | undefined;
 	/** The counted model's identity, set even when filtering leaves no reasoning reader. */
 	readonly #model: ModelIdentity | undefined;
 	/** Whether the reader strips native reasoning items out of its Responses requests. */
 	readonly #filtersReasoningHistory: boolean;
+	readonly #honorsVideoClipOffsets: boolean;
 	/** Which turns the reader's encoder rebuilds a stripped reasoning item for, carrying the thinking text. */
 	readonly #rebuiltThinkingTurns: RebuiltThinkingTurns | null;
 	readonly #dropsOllamaThinking: boolean;
@@ -406,6 +535,12 @@ export class Tokenizer {
 		this.#encoding = tokenizerEncodingForModel(model);
 		this.#frameBilling = snapcompact.frameBilling(model ?? undefined);
 		this.frameBillingKey = snapcompact.frameBillingKey(this.#frameBilling);
+		this.#mediaTokenization = resolveMediaTokenization(model ?? {});
+		this.#mediaTokenizationKey = mediaTokenizationKeyForModel(model);
+		this.#countsAudio = modelCountsAudioOnWire(model);
+		this.#countsVideo = modelCountsVideoOnWire(model);
+		this.#supportsVideoRead = Boolean(model && modelSupportsVideoRead(model as Model));
+		this.#honorsVideoClipOffsets = modelHonorsVideoClipOffsets(model);
 		this.#reasoningReader = reasoningReplayReader(model);
 		this.#model = modelIdentity(model);
 		this.#filtersReasoningHistory = filtersReasoningHistory(model);
@@ -566,10 +701,65 @@ export class Tokenizer {
 
 	#measureMessage(message: AgentMessage, excludeEncryptedReasoning: boolean, latestTurn: boolean): number {
 		if (message.role === "toolResult" && message.collapsedAt !== undefined) return 0;
-		if (message.role !== "assistant") return this.#counter.count(message);
+		if (message.role !== "assistant") return this.#counter.count(message) + this.#mediaBlockTokens(message);
 		const plan = this.#replayPlan(message, excludeEncryptedReasoning, latestTurn);
 		if (!hasOpaqueThinkingSignature(message)) return this.#counter.count(message, plan);
 		return this.#countAssistantWithOpaqueReplay(message, plan, excludeEncryptedReasoning, latestTurn);
+	}
+
+	#videoFallbackTokens(preview: ImageContent | undefined): number {
+		if (preview) return this.imageTokens(base64ImageSize(preview.data), preview.detail);
+		return this.countTokens(NON_VIDEO_PLACEHOLDER);
+	}
+
+	#priceMediaBlock(block: unknown): number {
+		if (isAudioContentBlock(block)) {
+			return this.#countsAudio
+				? estimateMediaBlockTokens(block, this.#mediaTokenization, this.#honorsVideoClipOffsets)
+				: this.countTokens(NON_AUDIO_PLACEHOLDER);
+		}
+		if (isVideoContentBlock(block)) {
+			return this.#countsVideo
+				? estimateMediaBlockTokens(block, this.#mediaTokenization, this.#honorsVideoClipOffsets)
+				: this.countTokens(NON_VIDEO_PLACEHOLDER);
+		}
+		if (isVideoReferenceBlock(block)) {
+			if (this.#supportsVideoRead) return 0;
+			if (this.#countsVideo) return estimateVideoReferenceTokens(block, this.#mediaTokenization);
+			return this.#videoFallbackTokens(block.preview);
+		}
+		return 0;
+	}
+
+	#mediaBlockTokens(message: AgentMessage): number {
+		let total = 0;
+		if ("content" in message && Array.isArray(message.content)) {
+			for (const block of message.content) {
+				total += this.#priceMediaBlock(block);
+			}
+		}
+		const record: unknown = message;
+		if (isRecord(record) && record.role === "fileMention" && Array.isArray(record.files)) {
+			for (const file of record.files) {
+				if (!isRecord(file)) continue;
+				if ("image" in file) total += this.#priceMediaBlock(file.image);
+				if ("audio" in file) total += this.#priceMediaBlock(file.audio);
+				if ("videoData" in file) total += this.#priceMediaBlock(file.videoData);
+				if ("video" in file && isVideoReferenceBlock(file.video)) {
+					const imageDeduction = isImageBlock(file.image)
+						? this.imageTokens(base64ImageSize(file.image.data), file.image.detail)
+						: 0;
+					if (this.#supportsVideoRead) {
+						total -= imageDeduction;
+					} else if (this.#countsVideo) {
+						total += estimateVideoReferenceTokens(file.video, this.#mediaTokenization) - imageDeduction;
+					} else if (imageDeduction === 0) {
+						total += this.#videoFallbackTokens(file.video.preview);
+					}
+				}
+			}
+		}
+		return total;
 	}
 
 	/** Count the replayed summary once and strip opaque bytes before handing the turn to MessageCounter. */
@@ -744,6 +934,11 @@ export class Tokenizer {
 		return (
 			tokenizerEncodingForModel(model) === this.#encoding &&
 			snapcompact.frameBillingKey(snapcompact.frameBilling(model ?? undefined)) === this.frameBillingKey &&
+			mediaTokenizationKeyForModel(model) === this.#mediaTokenizationKey &&
+			modelCountsAudioOnWire(model) === this.#countsAudio &&
+			modelCountsVideoOnWire(model) === this.#countsVideo &&
+			Boolean(model && modelSupportsVideoRead(model as Model)) === this.#supportsVideoRead &&
+			modelHonorsVideoClipOffsets(model) === this.#honorsVideoClipOffsets &&
 			reasoningReplayKey(model) === this.reasoningReplayKey &&
 			filtersReasoningHistory(model) === this.#filtersReasoningHistory &&
 			rebuiltThinkingTurns(model) === this.#rebuiltThinkingTurns &&

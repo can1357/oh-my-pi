@@ -84,6 +84,7 @@ import type {
 	ToolResultMessage,
 	UsageReport,
 	UserMessage,
+	VideoDataContent,
 } from "@oh-my-pi/pi-ai";
 import { type Effort, SERVICE_TIER_UNAVAILABLE_FEATURE, serviceTierFamily, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -859,6 +860,8 @@ export interface NavigateTreeResult {
 	editorRichText?: RichText;
 	/** Image attachments indexed by image and video atoms in the draft. */
 	editorImages?: ImageContent[];
+	/** Audio attachments stored on the restored user message. */
+	editorAudios?: AudioContent[];
 	cancelled: boolean;
 	aborted?: boolean;
 	summaryEntry?: BranchSummaryEntry;
@@ -10262,6 +10265,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return tagImageAttachmentSource(image, source.path, "video", {
 					keptPath: kept.url,
 					videoId: source.videoId,
+					metadata: source.metadata,
 				});
 			}),
 		);
@@ -10750,6 +10754,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				prependMessages: prependNotices,
 				rawText: typedText,
 				audios: options?.audios,
+				videos: options?.videos,
 				onPromptQueued: options?.onPromptQueued,
 				onPromptAdmitted: onPromptQueuedAdmitted,
 				preparedInput: input,
@@ -10795,6 +10800,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (options?.audios?.length) {
 			userContent.push(...options.audios);
 		}
+		if (options?.videos?.length) {
+			userContent.push(...options.videos);
+		}
 
 		// An agent-started run may have begun during the awaits above.
 		if (!options?.streamingBehavior) await this.#waitOutAgentStartedRuns();
@@ -10831,6 +10839,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				prependMessages: prependNotices,
 				rawText: typedText,
 				audios: options?.audios,
+				videos: options?.videos,
 				preprocessed: { images: normalizedImages },
 				preparedInput: input,
 				onPromptAdmitted: onPromptQueuedAdmitted,
@@ -10995,13 +11004,26 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			typeof message.content === "string"
 				? []
 				: message.content.filter((part): part is ImageContent => part.type === "image");
+		const audios =
+			typeof message.content === "string"
+				? []
+				: message.content.filter((part): part is AudioContent => part.type === "audio");
+		const videos =
+			typeof message.content === "string"
+				? []
+				: message.content.filter((part): part is VideoDataContent => part.type === "video_data");
 		const richText =
 			message.customType === SKILL_PROMPT_MESSAGE_TYPE && message.attribution === "user"
 				? readSkillPromptDetails(message.details)?.richText
 				: undefined;
 		this.#reportDroppedPrompt(
 			options?.queueChipText ?? this.#getCustomMessageTextContent(message),
-			{ images: images.length > 0 ? images : undefined, richText },
+			{
+				images: images.length > 0 ? images : undefined,
+				audios: audios.length > 0 ? audios : undefined,
+				videos: videos.length > 0 ? videos : undefined,
+				richText,
+			},
 			followUps,
 		);
 	}
@@ -11968,6 +11990,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			attribution: options?.attribution,
 			richText: expanded === text ? options?.richText : undefined,
 			audios: options?.audios,
+			videos: options?.videos,
 			rawText: text,
 			onPromptQueued: options?.onPromptQueued,
 		});
@@ -12034,6 +12057,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				attribution: options?.attribution,
 				richText: expandedText === text ? options?.richText : undefined,
 				audios: options?.audios,
+				videos: options?.videos,
 				rawText: text,
 				onPromptQueued: options?.onPromptQueued,
 			});
@@ -12090,7 +12114,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async joinActiveTurn(
 		text: string,
 		images?: ImageContent[],
-		options?: { queue?: "steering" | "followUp" },
+		options?: { queue?: "steering" | "followUp"; audios?: AudioContent[]; videos?: VideoDataContent[] },
 	): Promise<boolean> {
 		// Liveness first: an idle session hands the content back
 		// (`promptRequired` at the ACP bridge) without validating it — the
@@ -12147,6 +12171,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return await this.#queueUserMessage(expandPromptTemplate(text, [...this.#promptTemplates]), images, mode, {
 			timestamp: Date.now(),
 			rawText: text,
+			audios: options?.audios,
+			videos: options?.videos,
 			requireActiveRun: true,
 			skipIdleDrain: true,
 		});
@@ -12186,6 +12212,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			/** Original structured prompt for raw queue admission, or a previously prepared input. */
 			richText?: readonly RichTextPart[];
 			audios?: AudioContent[];
+			videos?: VideoDataContent[];
 			preparedInput?: {
 				richText?: readonly RichTextPart[];
 				display: string;
@@ -12273,6 +12300,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		if (options?.audios?.length) {
 			content.push(...options.audios);
+		}
+		if (options?.videos?.length) {
+			content.push(...options.videos);
 		}
 		if (
 			(mode !== "aside" && this.#sessionGeneration !== sessionGeneration) ||
@@ -12388,11 +12418,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const timestamp = Date.now();
 			for (const item of released) {
 				const authorized = item.richText && this.#authorizeMentions(item.richText, this.sessionId);
-				const bound = this.#atomRefs.bindSubmission(authorized, item.images);
+				const bound = this.#atomRefs.bindSubmission(authorized, item.images, item.audios);
 				const rich = bound.richText;
 				const text = rich ? richTextToLlmText(rich, { obfuscator: this.#obfuscator }) : item.modelText;
 				const notice = this.#takeQueuedSessionAgentNotice(text, "followUp");
-				const attachments = this.#createAttachmentSourceNotices(item.images, timestamp, bound.imageRefs);
+				const attachments = this.#createAttachmentSourceNotices(
+					item.images,
+					timestamp,
+					bound.imageRefs,
+					item.audios,
+					bound.audioRefs,
+				);
 				this.#pushQueuedUserMessage(
 					"followUp",
 					notice ? [notice, ...attachments] : attachments,
@@ -12412,6 +12448,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await batch.prepare(async draft => {
 			const text = typeof draft === "string" ? draft : draft.text;
 			const images = typeof draft === "string" ? undefined : draft.images;
+			const audios = typeof draft === "string" ? undefined : draft.audios;
+			const videos = typeof draft === "string" ? undefined : draft.videos;
 			const templated = expandPromptTemplate(text, [...this.#promptTemplates]);
 			const source = typeof draft === "string" || templated !== text ? undefined : draft.richText;
 			const input = await this.#prepareUserInput(templated, source, true, { deferMentions: true });
@@ -12421,8 +12459,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				rawText: this.#providerBoundary.obfuscateText(text) ?? text,
 				modelText: input.model,
 				richText: input.richText,
-				content: [{ type: "text", text: input.display }, ...(normalized ?? [])],
+				content: [
+					{ type: "text", text: input.display },
+					...(normalized ?? []),
+					...(audios ?? []),
+					...(videos ?? []),
+				],
 				images,
+				audios,
+				videos,
 				attachments: [],
 			};
 		});
@@ -12442,7 +12487,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#reportDroppedPrompt(
 		text: string,
-		options: Pick<PromptOptions, "images" | "richText" | "synthetic"> | undefined,
+		options: Pick<PromptOptions, "images" | "audios" | "videos" | "richText" | "synthetic"> | undefined,
 		followUps: PromptFollowUps | undefined,
 		reason?: string,
 	): void {
@@ -12452,6 +12497,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			text: this.#providerBoundary.obfuscateText(text) ?? text,
 			...(options?.richText && { richText: options.richText }),
 			...(options?.images?.length && { images: options.images }),
+			...(options?.audios?.length && { audios: options.audios }),
+			...(options?.videos?.length && { videos: options.videos }),
 			...(reason !== undefined && { reason }),
 			...(unsent.length > 0 && { followUps: unsent }),
 		});
@@ -16422,7 +16469,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Created with the snapshot so the entry sits on the leaf the turn read.
 		const usageReporter =
 			args.onUsage ?? (args.purpose ? journalCompletion(this.sessionManager, { purpose: args.purpose }) : undefined);
-		const snapshot = this.#buildEphemeralSnapshot(args.promptText, history, promptImages, args.conversationKey);
+		const snapshot = this.#buildEphemeralSnapshot(
+			args.promptText,
+			history,
+			promptImages,
+			args.conversationKey,
+			args.promptAudios,
+		);
 		const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal, model);
 		assertEphemeralTurnReady();
 		const sideContext = await this.agent.buildSideRequestContext(llmMessages, undefined, args.signal);
@@ -16587,6 +16640,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		history?: readonly AgentMessage[],
 		images?: ImageContent[],
 		conversationKey?: string,
+		audios?: AudioContent[],
 	): AgentMessage[] {
 		const messages = [...this.messages];
 		const streaming = this.agent.state.streamMessage;
@@ -16640,7 +16694,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		}
 		const sidePrompt: AgentMessage = {
 			role: "user",
-			content: [{ type: "text", text: promptText }, ...(images ?? [])],
+			content: [{ type: "text", text: promptText }, ...(images ?? []), ...(audios ?? [])],
 			attribution: "agent",
 			timestamp: Date.now(),
 		};
@@ -17191,6 +17245,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	async branch(entryId: string): Promise<{
 		selectedText: string;
 		selectedImages: ImageContent[];
+		selectedAudios?: AudioContent[];
 		cancelled: boolean;
 	}> {
 		const queued = this.#enterSessionTransition(() => this.branch(entryId));
@@ -17207,11 +17262,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			request && (request.role === "user" || request.role === "custom")
 				? this.#extractUserMessageImages(request.content)
 				: [];
+		const selectedAudios =
+			request && (request.role === "user" || request.role === "custom")
+				? this.#extractUserMessageAudios(request.content)
+				: [];
 		const completed = await this.#branchIntoNewSession("branch", entryId, selectedEntry.parentId, {
 			copyArtifacts: true,
 			trigger: "rewind",
 		});
-		return { selectedText, selectedImages, cancelled: !completed };
+		return {
+			selectedText,
+			selectedImages,
+			...(selectedAudios.length > 0 ? { selectedAudios } : {}),
+			cancelled: !completed,
+		};
 	}
 
 	/**
@@ -17365,9 +17429,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		leafId: string,
 		sessionId: string,
 		images?: ImageContent[],
+		audios?: AudioContent[],
 	): Promise<{ cancelled: boolean; sessionFile: string | undefined }> {
 		const queued = this.#enterSessionTransition(() =>
-			this.branchFromBtw(question, assistantMessage, leafId, sessionId, images),
+			this.branchFromBtw(question, assistantMessage, leafId, sessionId, images, audios),
 		);
 		if (queued) return queued;
 		using _transition = this.#beginSessionTransition();
@@ -17451,7 +17516,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#rehydrateCheckpointRewindState();
 			this.sessionManager.appendMessage({
 				role: "user",
-				content: [{ type: "text", text: question }, ...(promotedImages ?? [])],
+				content: [{ type: "text", text: question }, ...(promotedImages ?? []), ...(audios ?? [])],
 				attribution: "user",
 				timestamp: Date.now(),
 			});
@@ -17749,6 +17814,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let editorText: string | undefined;
 		let editorRichText: RichText | undefined;
 		let editorImages: ImageContent[] | undefined;
+		let editorAudios: AudioContent[] | undefined;
 		// Set when the second-pass `ask` re-answer branch below actually commits a
 		// new sibling answer — the trigger for resuming the agent afterwards so the
 		// model consumes it, mirroring a live `ask` completion (issue #6483).
@@ -17766,6 +17832,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					? this.#extractUserMessageImages(request.content)
 					: [];
 			if (targetImages.length > 0) editorImages = targetImages;
+			const targetAudios =
+				request && (request.role === "user" || request.role === "custom")
+					? this.#extractUserMessageAudios(request.content)
+					: [];
+			if (targetAudios.length > 0) editorAudios = targetAudios;
 		} else if (
 			targetEntry.type === "message" &&
 			targetEntry.message.role === "toolResult" &&
@@ -17874,6 +17945,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				editorText,
 				editorRichText,
 				editorImages,
+				editorAudios,
 				cancelled: false,
 				summaryEntry,
 				sessionContext: rawContext,
@@ -17884,6 +17956,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			editorText,
 			editorRichText,
 			editorImages,
+			editorAudios,
 			cancelled: false,
 			summaryEntry,
 			sessionContext: stateContext,
@@ -18006,6 +18079,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (!Array.isArray(content)) return [];
 		const blocks: readonly UserContentBlock[] = content;
 		return blocks.filter((c): c is ImageContent => c.type === "image");
+	}
+
+	#extractUserMessageAudios(content: UserMessage["content"] | CustomMessage["content"]): AudioContent[] {
+		if (!Array.isArray(content)) return [];
+		const blocks: readonly UserContentBlock[] = content;
+		return blocks.filter((c): c is AudioContent => c.type === "audio");
 	}
 
 	/**

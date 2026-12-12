@@ -323,9 +323,13 @@ export class RpcPanelSession implements PanelSession {
 			if (response.command !== "abort_and_restore_queue")
 				throw new Error("unexpected response to abort_and_restore_queue");
 			const { steering, followUp, imagesDropped, truncated } = response.data;
+			const queued = [...steering, ...followUp];
 			if (truncated) this.#pushNotice("warning", "some queued messages were too large to hand back");
 			else if (imagesDropped) this.#pushNotice("warning", "queued images were too large to hand back");
-			return [...steering, ...followUp].map(message => ({ text: message.text, images: message.images ?? [] }));
+			if (queued.some(message => (message.audios?.length ?? 0) > 0 || (message.videos?.length ?? 0) > 0)) {
+				this.#pushNotice("warning", "queued audio or video attachments cannot be restored in the browser panel");
+			}
+			return queued.map(message => ({ text: message.text, images: message.images ?? [] }));
 		} finally {
 			this.#aborting = false;
 			this.#rebuildState();

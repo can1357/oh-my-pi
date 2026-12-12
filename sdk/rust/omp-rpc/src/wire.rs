@@ -353,6 +353,8 @@ pub struct AudioContent {
 	pub sample_rate: Option<f64>,
 	pub duration_seconds: Option<f64>,
 	pub source_path: Option<String>,
+	pub url: Option<String>,
+	pub provider_file: Option<Map<String, Value>>,
 	/// Every key not decoded into a declared field.
 	pub extra: Map<String, Value>,
 }
@@ -381,6 +383,12 @@ impl Serialize for AudioContent {
 		if let Some(value) = &self.source_path {
 			map.serialize_entry("sourcePath", value)?;
 		}
+		if let Some(value) = &self.url {
+			map.serialize_entry("url", value)?;
+		}
+		if let Some(value) = &self.provider_file {
+			map.serialize_entry("providerFile", value)?;
+		}
 		for (key, value) in &self.extra {
 			match key.as_str() {
 				"type" if self.r#type.is_some() => continue,
@@ -390,6 +398,8 @@ impl Serialize for AudioContent {
 				"sampleRate" if self.sample_rate.is_some() => continue,
 				"durationSeconds" if self.duration_seconds.is_some() => continue,
 				"sourcePath" if self.source_path.is_some() => continue,
+				"url" if self.url.is_some() => continue,
+				"providerFile" if self.provider_file.is_some() => continue,
 				_ => {}
 			}
 			map.serialize_entry(key, value)?;
@@ -409,6 +419,119 @@ impl<'de> Deserialize<'de> for AudioContent {
 			sample_rate: take(&mut extra, "sampleRate"),
 			duration_seconds: take(&mut extra, "durationSeconds"),
 			source_path: take(&mut extra, "sourcePath"),
+			url: take(&mut extra, "url"),
+			provider_file: take(&mut extra, "providerFile"),
+			extra,
+		})
+	}
+}
+
+/// Inline, remote-URL, or provider-uploaded video input block.
+///
+/// Open record: declared fields are decoded leniently (a value that does not fit stays
+/// in `extra`) and every other key is kept in `extra`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct VideoDataContent {
+	pub r#type: Option<LitVideoData>,
+	/// Base64-encoded video bytes, or empty when supplied via remote URL or `providerFile`.
+	pub data: Option<String>,
+	pub mime_type: Option<String>,
+	pub duration_seconds: Option<f64>,
+	pub width: Option<f64>,
+	pub height: Option<f64>,
+	pub fps: Option<f64>,
+	pub has_audio: Option<bool>,
+	pub start_offset_sec: Option<f64>,
+	pub end_offset_sec: Option<f64>,
+	pub source_path: Option<String>,
+	pub url: Option<String>,
+	pub provider_file: Option<Map<String, Value>>,
+	/// Every key not decoded into a declared field.
+	pub extra: Map<String, Value>,
+}
+
+impl Serialize for VideoDataContent {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		let mut map = serializer.serialize_map(None)?;
+		if let Some(value) = &self.r#type {
+			map.serialize_entry("type", value)?;
+		}
+		if let Some(value) = &self.data {
+			map.serialize_entry("data", value)?;
+		}
+		if let Some(value) = &self.mime_type {
+			map.serialize_entry("mimeType", value)?;
+		}
+		if let Some(value) = &self.duration_seconds {
+			map.serialize_entry("durationSeconds", value)?;
+		}
+		if let Some(value) = &self.width {
+			map.serialize_entry("width", value)?;
+		}
+		if let Some(value) = &self.height {
+			map.serialize_entry("height", value)?;
+		}
+		if let Some(value) = &self.fps {
+			map.serialize_entry("fps", value)?;
+		}
+		if let Some(value) = &self.has_audio {
+			map.serialize_entry("hasAudio", value)?;
+		}
+		if let Some(value) = &self.start_offset_sec {
+			map.serialize_entry("startOffsetSec", value)?;
+		}
+		if let Some(value) = &self.end_offset_sec {
+			map.serialize_entry("endOffsetSec", value)?;
+		}
+		if let Some(value) = &self.source_path {
+			map.serialize_entry("sourcePath", value)?;
+		}
+		if let Some(value) = &self.url {
+			map.serialize_entry("url", value)?;
+		}
+		if let Some(value) = &self.provider_file {
+			map.serialize_entry("providerFile", value)?;
+		}
+		for (key, value) in &self.extra {
+			match key.as_str() {
+				"type" if self.r#type.is_some() => continue,
+				"data" if self.data.is_some() => continue,
+				"mimeType" if self.mime_type.is_some() => continue,
+				"durationSeconds" if self.duration_seconds.is_some() => continue,
+				"width" if self.width.is_some() => continue,
+				"height" if self.height.is_some() => continue,
+				"fps" if self.fps.is_some() => continue,
+				"hasAudio" if self.has_audio.is_some() => continue,
+				"startOffsetSec" if self.start_offset_sec.is_some() => continue,
+				"endOffsetSec" if self.end_offset_sec.is_some() => continue,
+				"sourcePath" if self.source_path.is_some() => continue,
+				"url" if self.url.is_some() => continue,
+				"providerFile" if self.provider_file.is_some() => continue,
+				_ => {}
+			}
+			map.serialize_entry(key, value)?;
+		}
+		map.end()
+	}
+}
+
+impl<'de> Deserialize<'de> for VideoDataContent {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let mut extra = Map::<String, Value>::deserialize(deserializer)?;
+		Ok(Self {
+			r#type: take(&mut extra, "type"),
+			data: take(&mut extra, "data"),
+			mime_type: take(&mut extra, "mimeType"),
+			duration_seconds: take(&mut extra, "durationSeconds"),
+			width: take(&mut extra, "width"),
+			height: take(&mut extra, "height"),
+			fps: take(&mut extra, "fps"),
+			has_audio: take(&mut extra, "hasAudio"),
+			start_offset_sec: take(&mut extra, "startOffsetSec"),
+			end_offset_sec: take(&mut extra, "endOffsetSec"),
+			source_path: take(&mut extra, "sourcePath"),
+			url: take(&mut extra, "url"),
+			provider_file: take(&mut extra, "providerFile"),
 			extra,
 		})
 	}
@@ -587,6 +710,8 @@ pub enum UserContent {
 	Image(ImageContent),
 	/// Inline audio attachment carried in user or tool-result messages.
 	Audio(AudioContent),
+	/// Inline, remote-URL, or provider-uploaded video input block.
+	VideoData(VideoDataContent),
 }
 
 impl UserContent {
@@ -596,6 +721,7 @@ impl UserContent {
 			Some("text") => |value| serde_json::from_value(value).map(Self::Text),
 			Some("image") => |value| serde_json::from_value(value).map(Self::Image),
 			Some("audio") => |value| serde_json::from_value(value).map(Self::Audio),
+			Some("video_data") => |value| serde_json::from_value(value).map(Self::VideoData),
 			other => {
 				return Err(serde_json::Error::custom(format!("unknown UserContent type {other:?}")));
 			}
@@ -610,6 +736,7 @@ impl Serialize for UserContent {
 			Self::Text(member) => serialize_tagged(member, &[("type", "text")], serializer),
 			Self::Image(member) => serialize_tagged(member, &[("type", "image")], serializer),
 			Self::Audio(member) => serialize_tagged(member, &[("type", "audio")], serializer),
+			Self::VideoData(member) => serialize_tagged(member, &[("type", "video_data")], serializer),
 		}
 	}
 }
@@ -3490,6 +3617,12 @@ pub struct RemoveQueuedMessageResult {
 	/// The removed message's images, so the client can restore them with its text.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// The removed message's audio attachments, so the client can restore them with its text.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub audios: Option<Vec<AudioContent>>,
+	/// The removed message's inline video attachments, so the client can restore them with its text.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub videos: Option<Vec<VideoDataContent>>,
 	/// Only ever `true`: the images exceeded the transport limit and were omitted; the removal still happened.
 	#[serde(rename = "imagesDropped", default, skip_serializing_if = "Option::is_none")]
 	pub images_dropped: Option<bool>,
@@ -3510,6 +3643,8 @@ pub struct RestoredQueuedMessage {
 	pub images: Option<Vec<ImageContent>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub audios: Option<Vec<AudioContent>>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub videos: Option<Vec<VideoDataContent>>,
 }
 
 /// User-authored queued input withdrawn before the abort, oldest first.
@@ -3755,6 +3890,9 @@ pub struct BtwHistoryTurn {
 	/// Images attached to the question.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// Audio clips attached to the question.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub audios: Option<Vec<AudioContent>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub error: Option<String>,
 }
@@ -3775,6 +3913,9 @@ pub struct BtwHistoryRecord {
 	/// Images attached to the question.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// Audio clips attached to the question.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub audios: Option<Vec<AudioContent>>,
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub error: Option<String>,
 	#[serde(rename = "followUps", default, skip_serializing_if = "Option::is_none")]
@@ -5571,6 +5712,12 @@ pub struct PromptParams {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// Audio clips attached to the message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub audios: Option<Vec<AudioContent>>,
+	/// Inline or URL video clips attached to the message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub videos: Option<Vec<VideoDataContent>>,
 	#[serde(rename = "streamingBehavior", default, skip_serializing_if = "Option::is_none")]
 	pub streaming_behavior: Option<StreamingBehavior>,
 }
@@ -5581,6 +5728,12 @@ pub struct SteerParams {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// Audio clips attached to the message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub audios: Option<Vec<AudioContent>>,
+	/// Inline or URL video clips attached to the message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub videos: Option<Vec<VideoDataContent>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5589,6 +5742,12 @@ pub struct FollowUpParams {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// Audio clips attached to the message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub audios: Option<Vec<AudioContent>>,
+	/// Inline or URL video clips attached to the message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub videos: Option<Vec<VideoDataContent>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5608,6 +5767,12 @@ pub struct AbortAndPromptParams {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// Audio clips attached to the message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub audios: Option<Vec<AudioContent>>,
+	/// Inline or URL video clips attached to the message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub videos: Option<Vec<VideoDataContent>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -6179,6 +6344,27 @@ impl<'de> Deserialize<'de> for LitAudio {
 	}
 }
 
+/// The constant `"video_data"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct LitVideoData;
+
+impl Serialize for LitVideoData {
+	fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.serialize_str("video_data")
+	}
+}
+
+impl<'de> Deserialize<'de> for LitVideoData {
+	fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		let value = Value::deserialize(deserializer)?;
+		if value.as_str() == Some("video_data") {
+			Ok(Self)
+		} else {
+			Err(D::Error::custom(format!("expected \"video_data\", got {value}")))
+		}
+	}
+}
+
 /// The constant `"toolCall"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct LitToolCall;
@@ -6606,6 +6792,12 @@ pub struct PromptCommand {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// Audio clips attached to the message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub audios: Option<Vec<AudioContent>>,
+	/// Inline or URL video clips attached to the message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub videos: Option<Vec<VideoDataContent>>,
 	#[serde(rename = "streamingBehavior", default, skip_serializing_if = "Option::is_none")]
 	pub streaming_behavior: Option<StreamingBehavior>,
 }
@@ -6627,6 +6819,12 @@ pub struct SteerCommand {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// Audio clips attached to the message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub audios: Option<Vec<AudioContent>>,
+	/// Inline or URL video clips attached to the message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub videos: Option<Vec<VideoDataContent>>,
 }
 
 impl Command for SteerCommand {
@@ -6647,6 +6845,12 @@ pub struct FollowUpCommand {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// Audio clips attached to the message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub audios: Option<Vec<AudioContent>>,
+	/// Inline or URL video clips attached to the message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub videos: Option<Vec<VideoDataContent>>,
 }
 
 impl Command for FollowUpCommand {
@@ -6718,6 +6922,12 @@ pub struct AbortAndPromptCommand {
 	/// Images attached to the message.
 	#[serde(default, skip_serializing_if = "Option::is_none")]
 	pub images: Option<Vec<ImageContent>>,
+	/// Audio clips attached to the message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub audios: Option<Vec<AudioContent>>,
+	/// Inline or URL video clips attached to the message.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub videos: Option<Vec<VideoDataContent>>,
 }
 
 impl Command for AbortAndPromptCommand {

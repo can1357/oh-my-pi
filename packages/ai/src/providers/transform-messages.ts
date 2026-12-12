@@ -587,7 +587,8 @@ export function isReplayTurnBoundary(msg: Message): boolean {
 			(block.type === "text" && block.text.trim().length > 0) ||
 			block.type === "image" ||
 			block.type === "audio" ||
-			block.type === "video",
+			block.type === "video" ||
+			block.type === "video_data",
 	);
 }
 

@@ -2,7 +2,7 @@
  * Headless `/btw` turn lifecycle shared by the TUI controller and RPC mode:
  * record bookkeeping for a new topic or follow-up, and the ephemeral model turn.
  */
-import type { AssistantMessage, ImageContent, Message } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, AudioContent, ImageContent, Message } from "@oh-my-pi/pi-ai";
 import { prompt, Snowflake } from "@oh-my-pi/pi-utils";
 import btwUserPrompt from "../prompts/system/btw-user.md" with { type: "text" };
 import type { AgentSession } from "./agent-session";
@@ -24,11 +24,13 @@ export function beginBtwTurn(
 	previous?: BtwHistoryRecord,
 	images?: ImageContent[],
 	title?: string,
+	audios?: AudioContent[],
 ): BtwTurnStart {
 	const now = Date.now();
 	const turn: BtwHistoryTurn = {
 		question,
 		...(images?.length ? { images } : {}),
+		...(audios?.length ? { audios } : {}),
 		answer: "",
 		status: "running",
 		createdAt: now,
@@ -63,6 +65,8 @@ export function runBtwTurn(
 		question: string;
 		/** Images attached to this question; earlier turns replay their own. */
 		images?: ImageContent[];
+		/** Audio attachments sent with this question; earlier turns replay their own. */
+		audios?: AudioContent[];
 		history?: readonly BtwHistoryTurn[];
 		/** Ask for steering prompts in an `<inject>` block (the `btw.inject` setting). */
 		inject?: boolean;
@@ -80,6 +84,7 @@ export function runBtwTurn(
 			content: [
 				{ type: "text", text: prompt.render(btwUserPrompt, { question: turn.question, inject: args.inject }) },
 				...(turn.images ?? []),
+				...(turn.audios ?? []),
 			],
 			attribution: "agent",
 			timestamp: turn.createdAt,
@@ -108,6 +113,7 @@ export function runBtwTurn(
 	return session.runEphemeralTurn({
 		promptText: prompt.render(btwUserPrompt, { question: args.question, inject: args.inject }),
 		promptImages: args.images,
+		promptAudios: args.audios,
 		history,
 		conversationKey: args.conversationKey,
 		// /btw answers are read in full and saved to history: keep the

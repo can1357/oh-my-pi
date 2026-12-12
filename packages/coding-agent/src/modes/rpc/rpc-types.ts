@@ -9,12 +9,14 @@ import type { CompactionResult } from "@oh-my-pi/pi-agent-core/compaction";
 import type {
 	AssistantMessage,
 	AssistantMessageEvent,
+	AudioContent,
 	Effort,
 	ImageContent,
 	Model,
 	TextContent,
 	ThinkingContent,
 	ToolExample,
+	VideoDataContent,
 } from "@oh-my-pi/pi-ai";
 import type { BashResult } from "../../exec/bash-executor";
 import type { ContextUsage } from "../../extensibility/extensions/types";
@@ -53,13 +55,42 @@ export type RpcCommand =
 	| { id?: string; type: "negotiate_protocol"; protocolVersion: number }
 
 	// Prompting
-	| { id?: string; type: "prompt"; message: string; images?: ImageContent[]; streamingBehavior?: "steer" | "followUp" }
-	| { id?: string; type: "steer"; message: string; images?: ImageContent[] }
-	| { id?: string; type: "follow_up"; message: string; images?: ImageContent[] }
+	| {
+			id?: string;
+			type: "prompt";
+			message: string;
+			images?: ImageContent[];
+			audios?: AudioContent[];
+			videos?: VideoDataContent[];
+			streamingBehavior?: "steer" | "followUp";
+	  }
+	| {
+			id?: string;
+			type: "steer";
+			message: string;
+			images?: ImageContent[];
+			audios?: AudioContent[];
+			videos?: VideoDataContent[];
+	  }
+	| {
+			id?: string;
+			type: "follow_up";
+			message: string;
+			images?: ImageContent[];
+			audios?: AudioContent[];
+			videos?: VideoDataContent[];
+	  }
 	| { id?: string; type: "remove_queued_message"; message: string; queue: "steering" | "followUp" }
 	| { id?: string; type: "promote_queued_message"; message: string }
 	| { id?: string; type: "abort" }
-	| { id?: string; type: "abort_and_prompt"; message: string; images?: ImageContent[] }
+	| {
+			id?: string;
+			type: "abort_and_prompt";
+			message: string;
+			images?: ImageContent[];
+			audios?: AudioContent[];
+			videos?: VideoDataContent[];
+	  }
 	| { id?: string; type: "abort_and_restore_queue" }
 	| { id?: string; type: "abort_and_deliver_queue" }
 	| { id?: string; type: "resume" }
@@ -395,6 +426,10 @@ export interface RpcRemoveQueuedMessageResult {
 	removed: boolean;
 	/** The removed message's images, so the client can restore them with its text. */
 	images?: ImageContent[];
+	/** The removed message's audio attachments, so the client can restore them with its text. */
+	audios?: AudioContent[];
+	/** The removed message's inline video attachments, so the client can restore them with its text. */
+	videos?: VideoDataContent[];
 	/** Set when the images exceeded the transport limit and were omitted; the removal still happened. */
 	imagesDropped?: true;
 }
