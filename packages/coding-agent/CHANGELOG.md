@@ -9,6 +9,7 @@
 
 ### Changed
 
+- `/usage` now displays per-account remaining percentages, wraps narrow 3+ account layouts into readable rows, supports an opt-in multi-account status line `usage` segment, and distinguishes Google AI Ultra empty `200 {}` responses from HTTP/network errors ([#22634](https://github.com/can1357/oh-my-pi/pull/22634) by [@Theater-ahyeon](https://github.com/Theater-ahyeon)).
 - In Tern, `/tan` shows its card as soon as you send it, with animated dots until the tangent is named, instead of "Naming background tan…" and "Dispatched background tan …" lines in chat.
 - `omp usage` and `/usage` now show one Google AI Ultra monthly allowance and list each model's share below it. The status line shows the account total.
 - `/fast` and `/ultrafast` autocomplete now indicate when the current model has no matching speed tier
