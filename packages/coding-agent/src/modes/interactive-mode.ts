@@ -91,6 +91,7 @@ import { LSP_STARTUP_EVENT_CHANNEL, type LspStartupEvent } from "../lsp/startup-
 import type { MCPManager } from "../mcp";
 import {
 	formatMCPConnectionStatusMessage,
+	formatMCPLoginWarning,
 	isMcpConnectionStatusEvent,
 	MCP_CONNECTION_STATUS_EVENT_CHANNEL,
 	type McpConnectionFailure,
@@ -1760,6 +1761,22 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.mcpManager?.setAuthHandler((serverName, challenge) =>
 			this.session.waitForUser(() => new MCPCommandController(this).handleMCPAuthChallenge(serverName, challenge)),
 		);
+		if (this.mcpManager) {
+			// Every connect reports here, startup or not; a skipped login needs the user's action even under quiet
+			// startup. Each reason shows once per server until a connect with credentials.
+			const shownLoginWarnings = new Map<string, string>();
+			this.#eventBusUnsubscribers.push(
+				this.mcpManager.addConnectionStatusListener(event => {
+					if (event.type !== "connected") return;
+					if (!event.warning) {
+						shownLoginWarnings.delete(event.serverName);
+					} else if (shownLoginWarnings.get(event.serverName) !== event.warning) {
+						shownLoginWarnings.set(event.serverName, event.warning);
+						this.showWarning(formatMCPLoginWarning(event.serverName, event.warning));
+					}
+				}),
+			);
+		}
 		this.#eventBus = eventBus;
 		this.#subagentEventBus = subagentEventBus;
 		if (eventBus) {

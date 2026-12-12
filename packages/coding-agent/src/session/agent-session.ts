@@ -343,6 +343,7 @@ import { isRegisteredLocalSession, registerLocalSession } from "../thread/sessio
 import { prewarmSubagentWorker } from "../thread/subagent-worker";
 import { SubagentSpawnSignal } from "../thread/subagent-spawn-signal";
 import type { WorkPoolYieldItem } from "../task/workpool-yield";
+import { endsRunOnYield, yieldItem } from "../task/yield-sections";
 import type { AgentDefinition } from "../task/types";
 import type { AgentOutputManager } from "../task/output-manager";
 import { spawnRootSessionId } from "../task/root-session";
@@ -649,7 +650,12 @@ import { sessionTreeAiu, sumSubagentTreeCost } from "../modes/agent-hub-runtime"
 import type { AgentCostSnapshot, AgentTreeSpend } from "../modes/view-model/overlays/agent-hub-projection";
 import { registerPersistedSubagents } from "../registry/persisted-agents";
 import type { SessionObserverRegistry } from "../task/session-observer-registry";
-import { promptDigestOfEntry, SessionTools, type SessionToolsHost } from "./session-tools";
+import {
+	promptDigestOfEntry,
+	SessionTools,
+	type SessionToolsHost,
+	type SkillVisibilitySnapshot,
+} from "./session-tools";
 import { resolveWebsocketPreference } from "./settings-stream-fn";
 import { ToolChoiceQueue } from "./tool-choice-queue";
 import { planTurnPersistence, sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
@@ -3308,6 +3314,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			systemPromptSources: config.systemPromptSources,
 			systemPromptToolCatalog: config.systemPromptToolCatalog,
 			skills: config.skills,
+			initialSkillVisibility: config.initialSkillVisibility,
 			explicitSkills: config.explicitSkills,
 			skillWarnings: config.skillWarnings,
 			skillsSettings: config.skillsSettings,
@@ -13638,6 +13645,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#tools.hiddenSkillNames;
 	}
 
+	/** @internal Carries skill visibility into a warm revival of this session. */
+	snapshotSkillVisibility(): SkillVisibilitySnapshot | undefined {
+		return this.#tools.snapshotSkillVisibility();
+	}
+
 	/** Hide (`hidden`) or show skill `name` in the listing, for this session only (`ctx.hideSkill`). */
 	setSkillHidden(name: string, hidden: boolean): Promise<void> {
 		return this.#tools.setSkillHidden(name, hidden);
@@ -15515,17 +15527,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#isTerminalYieldToolResult(event: { toolName: string; isError?: boolean; result?: { details?: unknown } }): boolean {
 		if (event.toolName !== "yield" || event.isError) return false;
-		// The final reminder is outstanding: a section must end the run, or a pinned `toolChoice` repeats it.
-		if (this.forcedFinalYield) return true;
-		const details = event.result?.details;
-		if (!details || typeof details !== "object") return true;
-		const record = details as Record<string, unknown>;
-		return !(
-			record.status === "success" &&
-			Array.isArray(record.type) &&
-			record.type.length > 0 &&
-			record.type.every(item => typeof item === "string")
-		);
+		return endsRunOnYield(yieldItem(event.result?.details), this.forcedFinalYield);
 	}
 
 	#markTerminalYieldToolCall(toolCallId: string): void {
