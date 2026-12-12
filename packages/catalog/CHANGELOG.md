@@ -54,6 +54,7 @@
 
 ### Fixed
 
+- Fixed Devin (protobuf) requests failing with `Expected Uint8Array` when the outgoing payload crosses a JSON boundary (request hooks, SDK/RPC embeddings): the JSON round-trip turns the `bytes` field's `Uint8Array` into a plain object, and the protobuf encoder now rebuilds it instead of failing ([#22223](https://github.com/can1357/oh-my-pi/issues/22223)).
 - Muse Ember 1.1 can now recover from reworded thinking loops before exhausting its output budget ([#22357](https://github.com/can1357/oh-my-pi/pull/22357) by [@kaiserproger](https://github.com/kaiserproger))
 - Muse Ember models on OpenCode Go and Zen now use the Responses API with the `minimal` to `max` reasoning effort ladder, preventing early stops on multi-turn tool calls ([#22339](https://github.com/can1357/oh-my-pi/pull/22339) by [@beefsack](https://github.com/beefsack))
 - Fixed HTTP 400 validation errors on tool calls from OpenCode Go’s SubQ Savant 1.4 by switching it to the Responses API ([#22137](https://github.com/can1357/oh-my-pi/pull/22137) by [@evilmash](https://github.com/evilmash)).
