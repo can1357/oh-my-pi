@@ -4,6 +4,7 @@
 
 ### Added
 
+- `read` can now summarize extensionless shell, Python and Node.js scripts using the interpreter named in their shebang ([#22687](https://github.com/can1357/oh-my-pi/pull/22687) by [@pasmud](https://github.com/pasmud))
 - Choose `/effort persistent` or `--thinking persistent` on supported Codex models such as GPT-6.3 Astra for long-running work with a renewable task deadline.
 - Read a file or directory at a Git revision with `git://show/<rev>:<path>`, without checking it out.
 

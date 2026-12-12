@@ -19,6 +19,8 @@ export function beta(): number {
 }
 `;
 const markdown = `# Heading\n\nIntro.\n\n\`\`\`ts\n${ts}\`\`\`\n\nMore prose.\n`;
+const pythonBody = "def build():\n    a = 1\n    b = 2\n    c = a + b\n    return c\n";
+const bashBody = "build() {\n  echo one\n  echo two\n  echo three\n  echo four\n}\n";
 
 describe("read summary", () => {
 	let temp: TempDir;
@@ -85,6 +87,48 @@ describe("read summary", () => {
 		expect(details?.summary?.elidedSpans).toBe(2);
 		expect(details?.suffixResolution?.to).toBe(target);
 		expect(text.trimEnd()).toEndWith(`with ${target}:1-5,7-11]`);
+	});
+
+	it.each([
+		["#!/bin/bash", bashBody, "echo three"],
+		["#!/usr/bin/env python3", pythonBody, "c = a + b"],
+		[
+			"#!/usr/bin/env -S node --no-warnings",
+			"function build() {\n  const a = 1;\n  return a + 2;\n}\n",
+			"const a = 1;",
+		],
+	])("summarizes an extensionless script starting with %s", async (header, body, hidden) => {
+		await Bun.write(temp.join("build"), `${header}\n${body}`);
+		const { text, details } = await read("build");
+		expect(details?.summary?.elidedSpans).toBe(1);
+		expect(text).toContain("build()");
+		expect(text).not.toContain(hidden);
+	});
+
+	it("still returns the elided script body for raw and range reads", async () => {
+		const source = `#!/usr/bin/env python3\n${pythonBody}`;
+		await Bun.write(temp.join("build"), source);
+		expect((await read("build:raw")).text).toBe(source);
+		expect((await read("build:5-5")).text).toContain("c = a + b");
+	});
+
+	it("keeps an extensionless shell profile's grammar ahead of a conflicting shebang", async () => {
+		await Bun.write(temp.join(".bashrc"), `#!/usr/bin/env python3\n${bashBody}`);
+		const { text, details } = await read(".bashrc");
+		expect(details?.summary?.elidedSpans).toBe(1);
+		expect(text).not.toContain("echo three");
+	});
+
+	it.each([
+		["build", "#!/usr/bin/unknown python3"],
+		["build", "#!/usr/bin/env -S PYTHON=/usr/bin/python3 other"],
+		["build.sh", "#!/usr/bin/env python3"],
+		["profile", "#!/usr/bin/env python3"],
+	])("leaves %s verbatim when %s is not a fallback", async (file, header) => {
+		await Bun.write(temp.join(file), `${header}\n${pythonBody}`);
+		const { text, details } = await read(file);
+		expect(details?.summary).toBeUndefined();
+		expect(text).toContain("c = a + b");
 	});
 
 	it("records whether rows have prefixes for snapcompact", async () => {
