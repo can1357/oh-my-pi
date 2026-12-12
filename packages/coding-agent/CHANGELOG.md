@@ -4,6 +4,60 @@
 
 ### Added
 
+- A remappable redo shortcut (`tui.editor.redo`, default `Ctrl+^`) for the prompt editor when Vim mode is off ([#20587](https://github.com/can1357/oh-my-pi/issues/20587), [#20712](https://github.com/can1357/oh-my-pi/pull/20712) by [@softsock](https://github.com/softsock))
+- Each file a bash run or eval cell changes outside the edit tools (`sed -i`, redirections, the programs it runs, a JS cell's `node:fs`/`Bun.write` writes, eval's `sh()`/`write()`) now follows the call in the transcript as its own Edit or Write card
+- What the programs the agent runs write is now recorded as the agent's edits, so `/commit` and `commit.draft()` preselect it instead of listing it as Unrecorded: on Linux any program (`sed`, `rustfmt`, `cargo fix`, …), elsewhere Python, Node and Bun, under bash, `sh()` and in eval cells
+- `providers.openaiExternalWebAccess: false` limits OpenAI API web search to OpenAI's cached index with no live page fetches; healthcare models then search only their clinical index
+- MCP form elicitation labels an enum's choices with the `enumNames` a server pairs with its `enum` ("Allow once" instead of `ALLOW_ONCE`), and draws a server's Markdown `message` as emphasis and code instead of showing its `**` and backticks ([#21195](https://github.com/can1357/oh-my-pi/pull/21195) by [@akainth015](https://github.com/akainth015))
+- `/resume` rows show the `provider/model` of a session's last reply when it is available, and the search finds sessions by it ([#20513](https://github.com/can1357/oh-my-pi/pull/20513) by [@thekitaev](https://github.com/thekitaev))
+
+### Fixed
+
+- `/settings` and `/model` show changes immediately when your main config file is also listed in `PI_CONFIG_FILES` or `--config` ([#22221](https://github.com/can1357/oh-my-pi/issues/22221)).
+- Fixed `read` of a URL behind a login or bot wall labeling the HTTP 200 page a failed fetch and repeating a headless browser startup error as its cause ([#22236](https://github.com/can1357/oh-my-pi/issues/22236))
+- Resuming or switching to a session whose only saved thinking level came from a retry fallback now uses the configured default instead of keeping the fallback's effort ([#19394](https://github.com/can1357/oh-my-pi/pull/19394) by [@eggpeat](https://github.com/eggpeat))
+- Model switches and effort picks now remember an explicitly retained fallback effort after reopening, and anonymized sessions preserve whether each thinking change came from a retry fallback ([#19394](https://github.com/can1357/oh-my-pi/pull/19394) by [@eggpeat](https://github.com/eggpeat))
+- Switching to a session with no saved thinking choice now uses the same effort as opening it, including the default model's configured effort, instead of only the global thinking setting ([#19394](https://github.com/can1357/oh-my-pi/pull/19394) by [@eggpeat](https://github.com/eggpeat))
+- Switching to a session with no saved thinking choice now uses the thinking effort of the default model your model list allows, instead of an earlier model that list turns off ([#19394](https://github.com/can1357/oh-my-pi/pull/19394) by [@eggpeat](https://github.com/eggpeat))
+- Reopening a session keeps an effort chosen while a fallback model was in use, even when another fallback happened after that choice ([#19394](https://github.com/can1357/oh-my-pi/pull/19394) by [@eggpeat](https://github.com/eggpeat))
+- "Approve and compact context" on a plan session too small to compact now executes on the selected (or pre-plan) model instead of staying on the plan model; `/compact` and the model picker's compact-first switch report "Nothing to compact" as a warning instead of "Compaction failed" ([#21409](https://github.com/can1357/oh-my-pi/issues/21409))
+- `omp models` / `omp models find` no longer run `!command` API keys or headers from models.yml while listing; only `omp models refresh` runs them ([#21217](https://github.com/can1357/oh-my-pi/pull/21217) by [@dev-dami](https://github.com/dev-dami))
+- A mounted tool command's output over the artifact spill threshold now reaches a pipe or redirect whole (`tool > out.json`, `tool | jq`), instead of the shortened display view with an elision marker and artifact notice ([#21396](https://github.com/can1357/oh-my-pi/issues/21396))
+- Python installed through proto now works in `omp setup python --check` and Python eval ([#21364](https://github.com/can1357/oh-my-pi/issues/21364), [#21418](https://github.com/can1357/oh-my-pi/pull/21418) by [@J4ck1e2000](https://github.com/J4ck1e2000))
+- ACP prompts now return a JSON-RPC error when the final provider request fails instead of reporting a successful `end_turn` ([#11644](https://github.com/can1357/oh-my-pi/issues/11644), [#21417](https://github.com/can1357/oh-my-pi/pull/21417) by [@J4ck1e2000](https://github.com/J4ck1e2000))
+- Attached images keep their original size when the new `images.noAutoResize` is on, instead of always being resized to 1568 px ([#18196](https://github.com/can1357/oh-my-pi/issues/18196), [#20432](https://github.com/can1357/oh-my-pi/pull/20432) by [@JamieJ5926](https://github.com/JamieJ5926))
+- The bash tool schema now names the configured `tools.maxTimeout` ceiling and its effective clamp before the model calls the tool, so timeouts stay attainable ([#21328](https://github.com/can1357/oh-my-pi/issues/21328), [#21381](https://github.com/can1357/oh-my-pi/pull/21381) by [@koeria](https://github.com/koeria))
+- Quota-paused advisors retry the queued review without losing their conversation when a credential becomes available for their provider ([#20551](https://github.com/can1357/oh-my-pi/issues/20551), [#21145](https://github.com/can1357/oh-my-pi/pull/21145) by [@J4ck1e2000](https://github.com/J4ck1e2000))
+- Backgrounded `bash` and `eval` calls now show their deadline without implying the job has already stopped ([#21227](https://github.com/can1357/oh-my-pi/issues/21227), [#21250](https://github.com/can1357/oh-my-pi/pull/21250) by [@Bensonluo](https://github.com/Bensonluo))
+- Batch replace calls now let TTSR rules see the replacement text, so deleting a blocked phrase no longer trips the rule and multi-line replacements match ([#21261](https://github.com/can1357/oh-my-pi/pull/21261) by [@eggpeat](https://github.com/eggpeat))
+- Automatic soft-compaction summaries on the final fallback candidate now retry inside each provider request using the existing retry settings, without multiplying outer retries, bypassing usage-reset waits, or continuing after exhaustion ([#21137](https://github.com/can1357/oh-my-pi/pull/21137) by [@Maziar123](https://github.com/Maziar123))
+- Plan approval is refused on ACP clients that cannot show a confirmation form, so plan mode stays on instead of ending with no prompt ([#11686](https://github.com/can1357/oh-my-pi/issues/11686), [#20424](https://github.com/can1357/oh-my-pi/pull/20424) by [@JamieJ5926](https://github.com/JamieJ5926))
+- `wait` returns as soon as a background job finishes, or the call is cancelled, while the background-service daemon is still being reached, instead of holding until it answers ([#16303](https://github.com/can1357/oh-my-pi/issues/16303))
+- ACP tool calls waiting on `session/request_permission` emit `tool_approval_requested` / `tool_approval_resolved` to extensions, so status and hook extensions see the permission wait ([#18637](https://github.com/can1357/oh-my-pi/issues/18637))
+- A vibe worker steered as it yields keeps running and delivers the answer to the steer, instead of being reported dead as unrecoverable ([#16490](https://github.com/can1357/oh-my-pi/issues/16490))
+- Headless browsers on Linux that present as Windows report an x86 architecture and a Windows 11 platform version through client hints, instead of the host's `arm` and `10.0` ([#15979](https://github.com/can1357/oh-my-pi/issues/15979))
+- Chromium browser helpers report when a field or checkable control does not keep the requested input instead of silently succeeding ([#16356](https://github.com/can1357/oh-my-pi/issues/16356), [#21141](https://github.com/can1357/oh-my-pi/pull/21141) by [@J4ck1e2000](https://github.com/J4ck1e2000))
+- Browser `tab.run` keeps a failed run's own error when request interception cannot be reset afterwards, and stops a navigation it left pending so the reset no longer stalls ([#16617](https://github.com/can1357/oh-my-pi/issues/16617))
+- A browser run's own `page.on("dialog")` listener settles a dialog before the tab's default handling, so its accept no longer fails as already handled ([#16617](https://github.com/can1357/oh-my-pi/issues/16617))
+- Browser runs that throw or leave unawaited a non-`Error` value fail with its message (a CDP error reads `message (code N)`) instead of `[object Object]` or ending the tab worker ([#16617](https://github.com/can1357/oh-my-pi/issues/16617))
+- `find` on a single named file searches the whole file instead of a sketch of it, and reports an error instead of "no hits" when the file is too large to search in full ([#16027](https://github.com/can1357/oh-my-pi/issues/16027), [#16114](https://github.com/can1357/oh-my-pi/pull/16114) by [@yuzu-octopus](https://github.com/yuzu-octopus))
+- Cache warming stops refreshing the previous prompt after `/shake`, `/drop-images`, or tool-output pruning rewrites messages the warmed request already sent, so it no longer pays for a cache entry the next turn cannot read ([#20898](https://github.com/can1357/oh-my-pi/issues/20898))
+- `/pause` now shows “ready to suspend” when `vibe_wait` is only waiting on paused workers and no other work is active ([#17381](https://github.com/can1357/oh-my-pi/issues/17381), [#21143](https://github.com/can1357/oh-my-pi/pull/21143) by [@J4ck1e2000](https://github.com/J4ck1e2000))
+- A subagent revived from its stored session no longer keeps sending prompt-cache warming requests after it finishes; like a fresh task subagent, it warms only while running ([#21385](https://github.com/can1357/oh-my-pi/issues/21385))
+- The foreign config migration marker and task-agent cache now use their XDG state and cache directories when enabled, preserving completed migration reviews ([#21388](https://github.com/can1357/oh-my-pi/pull/21388) by [@Parsifa1](https://github.com/Parsifa1)).
+- The first snapcompact compaction in a process no longer freezes the TUI while it scans installed fonts (about 28 s on macOS) ([#21366](https://github.com/can1357/oh-my-pi/issues/21366))
+- Added the `input.continueShortcuts` setting to choose which of the `.` and `c` continue shortcuts are active; set it to `[]` to send both as normal messages ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
+- Added `continueShortcuts` to the RPC `get_state` response ([#22034](https://github.com/can1357/oh-my-pi/issues/22034))
+- Added `omp browser-relay chill`, which restarts Chrome with its tabs restored and without the "started debugging this browser" infobar while omp drives tabs (macOS and Linux)
+- Apple Universal Clipboard content pastes its plain text into the composer instead of the staged RTFD path ([#21382](https://github.com/can1357/oh-my-pi/pull/21382) by [@SenCha930511](https://github.com/SenCha930511)).
+- Sessions without an agent id no longer see other agents' evicted background-job records ([#21268](https://github.com/can1357/oh-my-pi/pull/21268) by [@eggpeat](https://github.com/eggpeat)).
+- Bash `pkill -f .` is refused also while a zombie or a process with an empty command line is in view, instead of signalling every other process ([#21318](https://github.com/can1357/oh-my-pi/pull/21318) by [@sjawhar](https://github.com/sjawhar))
+- `browser.open` no longer fails with "did not answer on its DevTools endpoint" when a freshly started shared Chromium is slow to serve its DevTools endpoint, and reports a Chrome that exited after printing that endpoint as an exit ([#21292](https://github.com/can1357/oh-my-pi/issues/21292))
+- An extension that keeps the base system prompt in `before_agent_start` (appending to it or changing its later blocks) no longer makes the first request repeat every MCP and extension tool command in a "Tool command inventory changed" notice ([#21168](https://github.com/can1357/oh-my-pi/issues/21168))
+- ACP clients now see a background `task` agent's new run after it is messaged once its first run ended: the run reports progress and its result on the original `task` call ([#21169](https://github.com/can1357/oh-my-pi/issues/21169))
+- In ACP plan mode, `propose` now waits for the plan approval as long as the user takes instead of being backgrounded after 60 s, which made the agent propose again every minute and pile up approval dialogs ([#21296](https://github.com/can1357/oh-my-pi/issues/21296))
+- Home and End in `/resume` jump to the first and last session
+- `edit` on files over 4 MB no longer stalls around the write re-parsing the whole file; syntax checks and syntax-aware diff context are skipped for such files ([#21323](https://github.com/can1357/oh-my-pi/issues/21323))
 - Choose `/effort persistent` or `--thinking persistent` on supported Codex models such as GPT-6.3 Astra for long-running work with a renewable task deadline.
 - Read a file or directory at a Git revision with `git://show/<rev>:<path>`, without checking it out.
 
@@ -300,6 +354,8 @@
 - Removed the `encourageEdits` setting. The agent is now always instructed to use `edit` for individual file edits rather than Python scripts run through `bash`; `sed` and `perl` remain allowed.
 
 ### Added
+
+### Fixed
 
 - Paste images into ask form text fields, Other answers and option notes. Tern and the TUI show them as colored image chips you can move across or delete in one keystroke.
 - `python` commands in the bash tool start in a few milliseconds: the shell hands each one to an interpreter it started in advance, with common standard modules already imported, and every command still runs in a process of its own; `PI_DISABLE_WARM_PYTHON=1` opts a command out.

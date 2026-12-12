@@ -319,7 +319,7 @@ export interface TurnRecoveryHost {
 	textOutputCommitted(): boolean;
 	thinkingLevel(): ThinkingLevel | undefined;
 	configuredThinkingLevel(): ConfiguredThinkingLevel | undefined;
-	setThinkingLevel(level: ConfiguredThinkingLevel | undefined): void;
+	setThinkingLevel(level: ConfiguredThinkingLevel | undefined, options?: { retryFallback?: boolean }): void;
 	/** Hard per-session effort ceiling on `model`; fallback recovery must never raise thinking above it. */
 	thinkingLevelCeiling(model: Model): Effort | undefined;
 	/** The session never switches to a retry fallback model (a per-call `model` subagent). */
@@ -2108,6 +2108,16 @@ export class TurnRecovery {
 	}
 
 	/**
+	 * Records a thinking level explicitly picked while a fallback is active.
+	 * The cooldown restore otherwise treats a pick equal to the level the hop
+	 * applied as untouched and reverts to the pre-fallback level; treating the
+	 * pick as the level to restore keeps it, matching a pick of any other level.
+	 */
+	noteExplicitThinkingLevel(level: ConfiguredThinkingLevel | undefined): void {
+		if (this.#activeRetryFallback) this.#activeRetryFallback.originalThinkingLevel = level;
+	}
+
+	/**
 	 * The primary model an active retry fallback stands in for: the model the
 	 * session normally goes back to (on resume, which starts on the role's own
 	 * model unless it is usage-limited, and under the default `cooldown-expiry`
@@ -2513,7 +2523,7 @@ export class TurnRecovery {
 			fallback: { from: currentSelector, ...options.cause },
 		});
 		this.#host.settings.getStorage()?.recordModelUsage(candidateSelector);
-		this.#host.setThinkingLevel(nextThinkingLevel);
+		this.#host.setThinkingLevel(nextThinkingLevel, { retryFallback: true });
 		if (!this.#activeRetryFallback) {
 			this.#activeRetryFallback = {
 				role,

@@ -281,7 +281,12 @@ import {
 } from "./session/retry-fallback-chains";
 import { describeUsageFallback } from "./session/retry-fallback-reason";
 import { kUsageLimitRequestProvider } from "./session/turn-recovery";
-import { getReadableCompactionEntry, getRestorableSessionModels } from "./session/session-context";
+import {
+	getReadableCompactionEntry,
+	getRestorableSessionModels,
+	resolveSessionThinking,
+	thinkingLevelWithoutSavedChoice,
+} from "./session/session-context";
 import { completionRecord, journalCompletion } from "./session/model-usage-journal";
 import { SessionManager } from "./session/session-manager";
 import { customSessionStorage } from "./session/session-storage";
@@ -341,7 +346,6 @@ import type { StructuredSubagentSchemaMode } from "./task/task-details";
 import {
 	AUTO_THINKING,
 	concreteThinkingLevel,
-	newSessionThinkingLevel,
 	parseConfiguredThinkingLevel,
 	parseThinkingLevel,
 	resolveConfiguredThinkingLevel,
@@ -2484,7 +2488,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let existingSession = logger.time("loadSessionContext", () => sessionManager.buildSessionContext());
 	await secrets.load(existingBranch, options.inheritedNamedSecrets);
 	const hasExistingSession = existingBranch.length > 0;
-	const hasThinkingEntry = existingBranch.some(entry => entry.type === "thinking_level_change");
+	const hasThinkingEntry = resolveSessionThinking(existingBranch).hasSavedThinkingEntry;
 	const hasServiceTierEntry = existingBranch.some(entry => entry.type === "service_tier_change");
 
 	// Saved model selectors use exact provider lookup, unlike configured model
@@ -2608,16 +2612,14 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				parseConfiguredThinkingLevel(existingSession.configuredThinkingLevel) ??
 				parseThinkingLevel(existingSession.thinkingLevel);
 		}
-		if (level === undefined && !hasThinkingEntry && restoredSessionThinkingLevel !== undefined) {
-			level = restoredSessionThinkingLevel;
-		}
 		if (level !== undefined) return level;
 		const roleLevel =
 			!hasExplicitModel && !hasThinkingEntry && defaultRoleSpec.explicitThinkingLevel
 				? defaultRoleSpec.thinkingLevel
 				: undefined;
-		return newSessionThinkingLevel(
+		return thinkingLevelWithoutSavedChoice(
 			selectedModel,
+			!hasThinkingEntry ? restoredSessionThinkingLevel : undefined,
 			roleLevel,
 			parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(settings)),
 		);

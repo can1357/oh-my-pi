@@ -1,6 +1,7 @@
 import type { Settings } from "../config/settings";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type {
 	ImageContent,
 	Message,
@@ -4657,12 +4658,18 @@ export class SessionManager {
 	}
 
 	/** Append a thinking level change as child of current leaf, then advance leaf. Returns entry id. */
-	appendThinkingLevelChange(thinkingLevel?: string, configured?: string): string {
+	appendThinkingLevelChange(
+		thinkingLevel?: string,
+		configured?: string,
+		options?: { retryFallback?: boolean },
+	): string {
 		const entry: ThinkingLevelChangeEntry = {
 			type: "thinking_level_change",
 			...this.#freshEntryFields(),
-			thinkingLevel: thinkingLevel ?? null,
+			// Legacy null replays as off; an unset effort uses the provider default instead.
+			thinkingLevel: thinkingLevel ?? ThinkingLevel.Inherit,
 			configured: configured ?? null,
+			...(options?.retryFallback === undefined ? {} : { retryFallback: options.retryFallback }),
 		};
 		this.#recordEntry(entry);
 		return entry.id;
