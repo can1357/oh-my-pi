@@ -282,32 +282,29 @@ export function relativePathWithinRoot(root: string, candidate: string): string 
 	return relativePathWithinNormalizedRoot(normalizedRoot, normalizedCandidate) || null;
 }
 
+/** Get the cwd, moving to an accessible fallback if it has been removed. */
+export function getAccessibleCwd(): string {
+	try {
+		return process.cwd();
+	} catch {
+		const candidates = [process.env.PWD, os.homedir(), os.tmpdir()];
+		for (const candidate of candidates) {
+			if (!candidate || !path.isAbsolute(candidate)) continue;
+			try {
+				process.chdir(candidate);
+				return candidate;
+			} catch {}
+		}
+		throw new Error("Unable to determine an accessible working directory");
+	}
+}
+
 let projectDir: string | undefined;
 
 /** Get the project directory. */
 export function getProjectDir(): string {
-	if (projectDir === undefined) {
-		let cwd: string | undefined;
-		try {
-			cwd = process.cwd();
-		} catch {
-			const candidates = [process.env.PWD, os.homedir(), os.tmpdir()];
-			for (const candidate of candidates) {
-				if (!candidate || !path.isAbsolute(candidate)) continue;
-				try {
-					process.chdir(candidate);
-					cwd = candidate;
-					break;
-				} catch {}
-			}
-			if (cwd === undefined) {
-				throw new Error("Unable to determine an accessible working directory");
-			}
-		}
-		// Normalize outside the fallback: a native-addon failure is not an inaccessible cwd,
-		// and must surface as itself instead of relocating the process.
-		projectDir = standardizeProjectPath(cwd);
-	}
+	// Keep native path errors separate from recovery of an inaccessible cwd.
+	projectDir ??= standardizeProjectPath(getAccessibleCwd());
 	return projectDir;
 }
 
