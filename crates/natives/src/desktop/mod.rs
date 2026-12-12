@@ -4901,12 +4901,16 @@ mod capture_tests {
 		{
 			// A field naming itself by its content reads the text written as
 			// both label and value: it is the same control while its role holds.
+			// The ref keeps the label it was read with, so its next action is
+			// refused.
 			let (mut worker, tree) = read_buttons(&[(2, "Street"), (3, "City")]);
 			tree.lock().after_write = Some(|tree, id| {
 				tree.titles.insert(id, "Cupertino");
 				tree.values.insert(id, "Cupertino");
 			});
 			set(&mut worker, "e3").unwrap();
+			assert_eq!(press(&mut worker, "e3").unwrap_err().code, ErrorCode::StaleRef);
+			assert!(tree.lock().pressed.is_empty());
 		}
 		{
 			let (mut worker, tree) = read_buttons(&[(2, "Street"), (3, "City")]);
