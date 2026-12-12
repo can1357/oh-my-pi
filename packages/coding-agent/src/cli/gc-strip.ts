@@ -118,6 +118,9 @@ function stripBlock(block: Record<string, unknown>): boolean {
 			// `partialArgs`/`streamIndex`: streaming state an interrupted openai-completions stream left behind.
 			return drop(block, ["thoughtSignature", "partialArgs", "streamIndex"]);
 		case "image":
+		case "audio":
+		case "video":
+		case "video_data":
 			return hasImageSource(block) && drop(block, ["providerFile"]);
 		default:
 			return false;

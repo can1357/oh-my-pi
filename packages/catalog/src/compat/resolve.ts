@@ -639,6 +639,12 @@ function detectOpenAICompat(
 			facts.is("glm") && facts.revGte("4.7") && (endpoint.hosts.url.zai || endpoint.hosts.url.zhipu),
 		clampOutputToModelMax: d.isLocalOpenAICompatBackend,
 		stripImageInput: false,
+		stripAudioInput: undefined,
+		stripVideoInput: undefined,
+		openaiAudioInputFormat: undefined,
+		openaiAudioFormats: undefined,
+		openaiVideoInputFormat: undefined,
+		useAudioInVideo: undefined,
 		rejectRootObjectUnion: false,
 		retryWithoutStrictOnGrammarError: false,
 		supportsPromptCacheKey: false,
@@ -796,6 +802,10 @@ function resolveOpenAIResponsesPolicy(
 		uncachedInstructions: false,
 		requiresReasoningOffJuiceInstruction: false,
 		stripImageInput: false,
+		stripAudioInput: undefined,
+		stripVideoInput: undefined,
+		supportsResponsesAudioInput: undefined,
+		supportsResponsesVideoInput: undefined,
 		reasoningEffortMap: {},
 		supportsReasoningParams: true,
 		supportsSamplingParams: true,
@@ -859,6 +869,8 @@ function resolveOpenAIResponsesPolicy(
 		promptCacheSessionHeader: undefined,
 		sessionHeader: undefined,
 		streamFirstEventTimeoutMs: isLocalServingBackend ? 0 : spec.compat?.streamFirstEventTimeoutMs,
+		openaiAudioInputFormat: undefined,
+		openaiAudioFormats: undefined,
 		streamIdleTimeoutMs: isLocalServingBackend
 			? LOCAL_OPENAI_COMPAT_STREAM_IDLE_TIMEOUT_MS
 			: spec.compat?.streamIdleTimeoutMs,
@@ -924,6 +936,8 @@ function pickResponsesOnly(compat: ResolvedOpenAIResponsesCompat): ResponsesOnly
 		supportsReasoningSummary: compat.supportsReasoningSummary,
 		statefulResponses: compat.statefulResponses,
 		isVercelGatewayHost: compat.isVercelGatewayHost,
+		supportsResponsesAudioInput: compat.supportsResponsesAudioInput,
+		supportsResponsesVideoInput: compat.supportsResponsesVideoInput,
 	} satisfies ResponsesOnlyCompat;
 }
 
@@ -974,6 +988,8 @@ function resolveAnthropicPolicy(
 		escapeBuiltinToolNames: false,
 		injectClaudeCodeInstruction: true,
 		stripImageInput: false,
+		stripAudioInput: undefined,
+		stripVideoInput: undefined,
 		// Unset means "canonical Anthropic image contract"; the request builder
 		// owns those numbers. The keys must exist for a KDL rule or a
 		// user-authored `compat` block to override them.
@@ -1051,6 +1067,8 @@ function resolveGooglePolicy(
 		requiresSkipThoughtSignatureOnFirstFunctionCall: false,
 		multimodalFunctionResponse: false,
 		stripImageInput: false,
+		stripAudioInput: undefined,
+		stripVideoInput: undefined,
 		// Unset means "no image contract": images go out as sent. Keys exist so
 		// a KDL rule or a user `compat` block can declare one.
 		maxImageDimension: undefined,

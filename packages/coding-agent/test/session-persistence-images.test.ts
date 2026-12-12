@@ -2,7 +2,7 @@ import { afterAll, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent, TextContent, VideoDataContent } from "@oh-my-pi/pi-ai";
 import { BlobStore, isBlobRef, lazyImageDataSync, parseBlobRef } from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import type { CompactionEntry, SessionMessageEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { resolveBlobRefsInEntries } from "@oh-my-pi/pi-coding-agent/session/session-loader";
@@ -225,5 +225,59 @@ describe("snapcompact frame persistence", () => {
 		const recovered = snapcompact.getPreservedArchive(entry.preserveData)!;
 		const blocks = snapcompact.historyBlocks(recovered, { maxFrameDataBytes: BUDGET });
 		expect(blocks).toEqual([{ type: "text", text }]);
+	});
+
+	it("externalizes and rehydrates AudioContent and VideoDataContent above MAX_PERSIST_CHARS without truncation", async () => {
+		const store = newStore();
+		const audioData = b64(400_000, 3);
+		const videoData = b64(400_000, 9);
+		expect(audioData.length).toBeGreaterThan(500_000);
+		const audio: AudioContent = { type: "audio", data: audioData, mimeType: "audio/mpeg", durationSeconds: 12 };
+		const video: VideoDataContent = {
+			type: "video_data",
+			data: videoData,
+			mimeType: "video/mp4",
+			durationSeconds: 8,
+		};
+		const userEntry = messageEntry(
+			{ role: "user", content: [{ type: "text", text: "check" }, audio, video], timestamp: 0 },
+			"user-av",
+		);
+		const persisted = JSON.parse(JSON.stringify(prepareEntryForPersistence(userEntry, store)));
+		expect(isBlobRef(persisted.message.content[1].data)).toBe(true);
+		expect(isBlobRef(persisted.message.content[2].data)).toBe(true);
+		await resolveBlobRefsInEntries([persisted], store);
+		expect(persisted.message.content[1]).toEqual(audio);
+		expect(persisted.message.content[2]).toEqual(video);
+	});
+
+	it("externalizes and rehydrates fileMention AudioContent and VideoDataContent under files[]", async () => {
+		const store = newStore();
+		const audioData = b64(400_000, 5);
+		const videoData = b64(400_000, 11);
+		const audio: AudioContent = { type: "audio", data: audioData, mimeType: "audio/mpeg", durationSeconds: 12 };
+		const video: VideoDataContent = {
+			type: "video_data",
+			data: videoData,
+			mimeType: "video/mp4",
+			durationSeconds: 8,
+		};
+		const mentionEntry = messageEntry(
+			{
+				role: "fileMention",
+				files: [
+					{ path: "clip.mp4", content: "Video clip", videoData: video },
+					{ path: "voice.mp3", content: "Audio clip", audio },
+				],
+				timestamp: 0,
+			} as unknown as AgentMessage,
+			"mention-av",
+		);
+		const persisted = JSON.parse(JSON.stringify(prepareEntryForPersistence(mentionEntry, store)));
+		expect(isBlobRef(persisted.message.files[0].videoData.data)).toBe(true);
+		expect(isBlobRef(persisted.message.files[1].audio.data)).toBe(true);
+		await resolveBlobRefsInEntries([persisted], store);
+		expect(persisted.message.files[0].videoData).toEqual(video);
+		expect(persisted.message.files[1].audio).toEqual(audio);
 	});
 });

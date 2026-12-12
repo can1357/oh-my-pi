@@ -122,9 +122,10 @@ async function renderToolResult(result: AgentToolResult<unknown>): Promise<Shell
 	for (const block of result.content) {
 		if (block.type === "text") text = appendLine(text, block.text);
 		else if (block.type === "image") images = appendLine(images, await encodeTerminalImage(block));
-		else if (block.type === "video" && block.preview)
+		else if ((block.type === "video" || block.type === "video_data") && block.preview)
 			images = appendLine(images, await encodeTerminalImage(block.preview));
 		else if (block.type === "audio") text = appendLine(text, `[audio: ${block.mimeType}]`);
+		else if (block.type === "video_data") text = appendLine(text, `[video: ${block.mimeType}]`);
 		else if (block.type === "video") text = appendLine(text, `[video: ${block.videoId}]`);
 	}
 	if (result.isError) return { stdout: images, stderr: text, exitCode: 1 };

@@ -339,6 +339,14 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"stream-first-event-timeout-ms": wire("streamFirstEventTimeoutMs", [...OAI, "google"]),
 	"stream-idle-timeout-ms": wire("streamIdleTimeoutMs", [...OAI, "anthropic", "bedrock", "google"]),
 	"strip-image-input": wire("stripImageInput", [...OAI, "anthropic", "google"]),
+	"strip-audio-input": wire("stripAudioInput", [...OAI, "anthropic", "google"]),
+	"strip-video-input": wire("stripVideoInput", [...OAI, "anthropic", "google"]),
+	"openai-audio-input-format": wire("openaiAudioInputFormat", [...OAI], "scalar", ["input-audio", "audio-url"]),
+	"openai-audio-formats": wire("openaiAudioFormats", [...OAI], "array"),
+	"openai-video-input-format": wire("openaiVideoInputFormat", ["openai"], "scalar", ["video-url", "input-video-raw"]),
+	"use-audio-in-video": wire("useAudioInVideo", ["openai"]),
+	"supports-responses-audio-input": wire("supportsResponsesAudioInput", ["openai-responses"]),
+	"supports-responses-video-input": wire("supportsResponsesVideoInput", ["openai-responses"]),
 	"supports-forced-tool-choice": wire("supportsForcedToolChoice", [...OAI, "anthropic", "bedrock"]),
 	"supports-none-tool-choice": wire("supportsNoneToolChoice", ["anthropic"]),
 	"sampling-parameters": wire("samplingParameters", [...OAI, "google"], "array", SAMPLING_PARAMETER_NAMES),
@@ -514,7 +522,12 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"discovery-api": { key: "discoveryApi", set: "catalog", shape: "scalar" },
 	"edit-prompt-variant": { key: "editPromptVariant", set: "catalog", shape: "scalar", values: ["full", "compact"] },
 	"edit-revision": { key: "editRevision", set: "catalog", shape: "scalar" },
-	"input-modalities": { key: "inputModalities", set: "catalog", shape: "array", values: ["text", "image", "audio"] },
+	"input-modalities": {
+		key: "inputModalities",
+		set: "catalog",
+		shape: "array",
+		values: ["text", "image", "audio", "video"],
+	},
 	kind: { key: "kind", set: "catalog", shape: "scalar", values: MODEL_KINDS },
 	"web-search": {
 		key: "webSearch",
@@ -532,6 +545,8 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	"hosted-image": { key: "hostedImage", set: "catalog", shape: "scalar", values: [true, false] },
 	/** How the model line bills an input image; shape and formulas in `./image-tokenization`. */
 	"image-tokenization": { key: "imageTokenization", set: "catalog", shape: "object" },
+	/** Billed input tokens per second of audio/video for local context estimation (`./media-tokenization`). */
+	"media-tokenization": { key: "mediaTokenization", set: "catalog", shape: "object" },
 	/**
 	 * Most images one request may carry, documents included where the host
 	 * counts them. Unassigned: unknown host, held to a conservative floor.
@@ -597,6 +612,13 @@ export const AXES: Readonly<Record<string, AxisDef>> = {
 	 */
 	"catalog-endpoint-budgets": {
 		key: "catalogEndpointBudgets",
+		set: "catalog",
+		shape: "scalar",
+		values: [true, false],
+	},
+	/** Whether Gemini 4+ accepts audio/video nested inside `functionResponse.parts` / `function_result`. */
+	"multimodal-function-response-media": {
+		key: "multimodalFunctionResponseMedia",
 		set: "catalog",
 		shape: "scalar",
 		values: [true, false],

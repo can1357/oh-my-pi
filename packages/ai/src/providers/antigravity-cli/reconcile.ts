@@ -12,7 +12,7 @@ import type {
 	UserContentBlock,
 	UserMessage,
 } from "../../types";
-import { flattenFallbackMediaBlocks } from "../vision-guard";
+import { flattenFallbackMediaBlocks, NON_AUDIO_PLACEHOLDER, NON_VIDEO_PLACEHOLDER } from "../vision-guard";
 import type { McpContent, McpToolOutput } from "./mcp-bridge";
 import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" };
 import resumeTurnTemplate from "./resume-turn.md" with { type: "text" };
@@ -20,7 +20,9 @@ import toolResultBlockTemplate from "./tool-result-block.md" with { type: "text"
 import toolResultReferenceTemplate from "./tool-result-reference.md" with { type: "text" };
 import transcriptTemplate from "./transcript.md" with { type: "text" };
 
-type LedgerPart = { type: "text"; text: string } | { type: "thinking" | "image" | "toolCall"; value: string };
+type LedgerPart =
+	| { type: "text"; text: string }
+	| { type: "thinking" | "image" | "audio" | "video" | "video_data" | "toolCall"; value: string };
 
 // agy 1.5.25 has truncated replay at 152,227 characters. Budget bytes and leave room for framing.
 const REPLAY_TEXT_LIMIT = 150_000;
@@ -174,6 +176,17 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 						case "image":
 							blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
 							break;
+						case "audio":
+							blocks.push({ type: "text", text: NON_AUDIO_PLACEHOLDER });
+							break;
+						case "video":
+						case "video_data":
+							if (part.preview) {
+								blocks.push({ type: "image", data: part.preview.data, mimeType: part.preview.mimeType });
+							} else {
+								blocks.push({ type: "text", text: NON_VIDEO_PLACEHOLDER });
+							}
+							break;
 						case "thinking":
 							blocks.push({ type: "text", text: `<thinking>${part.thinking}</thinking>` });
 							break;
@@ -295,7 +308,18 @@ function messageContent(message: Message): unknown {
 						case "text":
 							return [{ type: part.type, text: part.text }];
 						case "image":
+						case "audio":
+						case "video_data":
 							return [{ type: part.type, data: part.data, mimeType: part.mimeType }];
+						case "video":
+							return [
+								{
+									type: part.type,
+									videoId: part.videoId,
+									sourcePath: part.sourcePath,
+									mimeType: part.mimeType,
+								},
+							];
 						case "thinking":
 							return [{ type: part.type, thinking: part.thinking }];
 						case "toolCall":
@@ -328,9 +352,23 @@ function ledgerParts(message: Message): LedgerPart[] {
 				parts.push({ type: "thinking", value: part.thinking });
 				break;
 			case "image":
+			case "audio":
+			case "video_data":
 				parts.push({
-					type: "image",
+					type: part.type,
 					value: new Bun.SHA256().update(part.mimeType).update("\n").update(part.data).digest("hex"),
+				});
+				break;
+			case "video":
+				parts.push({
+					type: part.type,
+					value: new Bun.SHA256()
+						.update(part.mimeType)
+						.update("\n")
+						.update(part.videoId)
+						.update("\n")
+						.update(part.sourcePath)
+						.digest("hex"),
 				});
 				break;
 			case "toolCall":

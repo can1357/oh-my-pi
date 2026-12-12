@@ -3618,7 +3618,17 @@ function extractClaudeCodeFirstWireUserMessageText(messages: readonly Message[])
 		for (const block of content) {
 			if (block.type === "text" && block.text.trim()) return block.text;
 		}
-		if (content.some(block => block.type === "image")) return "";
+		if (
+			content.some(
+				block =>
+					block.type === "image" ||
+					block.type === "audio" ||
+					block.type === "video" ||
+					block.type === "video_data",
+			)
+		) {
+			return "";
+		}
 	}
 	return "";
 }

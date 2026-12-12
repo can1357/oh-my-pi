@@ -2,7 +2,7 @@
  * Tool output pruning utilities for compaction.
  */
 
-import type { ToolResultMessage } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ToolResultMessage, VideoDataContent, VideoReferenceContent } from "@oh-my-pi/pi-ai";
 import type { Tokenizer } from "../tokenizer";
 import type { AgentMessage, AgentToolCall } from "../types";
 import type { SessionEntry, SessionMessageEntry } from "./entries";
@@ -94,10 +94,21 @@ export interface PruneResult {
 
 const NOTHING_PRUNED: PruneResult = { prunedCount: 0, tokensSaved: 0, undo: () => {} };
 
-/** Blank `message` to `notice`, returning the step that restores it. */
+/** Extract audio/video attachments preserved across tool-result pruning; images are dropped. */
+function toolResultAudioVideoBlocks(
+	content: ToolResultMessage["content"],
+): Array<AudioContent | VideoDataContent | VideoReferenceContent> {
+	return content.filter(
+		(block): block is AudioContent | VideoDataContent | VideoReferenceContent =>
+			block.type === "audio" || block.type === "video" || block.type === "video_data",
+	);
+}
+
+/** Blank `message`'s text to `notice` while preserving audio/video attachments, returning the step that restores it. */
 function blankToolResult(message: ToolResultMessage, notice: string, prunedAt: number): () => void {
 	const { content, prunedAt: previousPrunedAt } = message;
-	message.content = [{ type: "text", text: notice }];
+	const preservedMedia = toolResultAudioVideoBlocks(content);
+	message.content = [{ type: "text", text: notice }, ...preservedMedia];
 	message.prunedAt = prunedAt;
 	invalidateMessageCache(message as AgentMessage);
 	return () => {
@@ -296,6 +307,22 @@ function estimatePrunedSavings(tokens: number, notice: string): number {
 	return Math.max(0, tokens - noticeTokens);
 }
 
+function estimatePrunedToolResultSavings(
+	message: ToolResultMessage,
+	beforeTokens: number,
+	notice: string,
+	tokenizer: Tokenizer,
+): number {
+	const preservedMedia = toolResultAudioVideoBlocks(message.content);
+	if (preservedMedia.length === 0) return estimatePrunedSavings(beforeTokens, notice);
+	const afterTokens = tokenizer.countMessage({
+		...message,
+		content: [{ type: "text", text: notice }, ...preservedMedia],
+		prunedAt: 1,
+	} as AgentMessage);
+	return Math.max(0, beforeTokens - afterTokens);
+}
+
 /**
  * Resolve the array index of the compaction boundary (`keepBoundaryId`). Entries
  * before this index are summarized away by the latest compaction and never sent,
@@ -433,7 +460,7 @@ function collectUselessResults(
 		if (exclude.has(message)) continue;
 		if (isProtectedToolResult(message, toolCalls.get(message.toolCallId), protectedTools)) continue;
 		const tokens = tokenizer.countMessage(message as AgentMessage);
-		if (estimatePrunedSavings(tokens, USELESS_NOTICE) <= 0) continue;
+		if (estimatePrunedToolResultSavings(message, tokens, USELESS_NOTICE, tokenizer) <= 0) continue;
 		candidates.push({ entry: entry as SessionMessageEntry, message, index: i, tokens, notice: USELESS_NOTICE });
 	}
 	return candidates;
@@ -527,7 +554,9 @@ export function pruneSupersededToolResults(
 	if (toPrune.length === 0) return NOTHING_PRUNED;
 
 	let tokensSaved = 0;
-	for (const candidate of toPrune) tokensSaved += estimatePrunedSavings(candidate.tokens, candidate.notice);
+	for (const candidate of toPrune) {
+		tokensSaved += estimatePrunedToolResultSavings(candidate.message, candidate.tokens, candidate.notice, tokenizer);
+	}
 
 	const prunedAt = Date.now();
 	const steps = toPrune.map(candidate => blankToolResult(candidate.message, candidate.notice, prunedAt));
@@ -621,7 +650,12 @@ export function pruneToolOutputs(
 		// guard above already excluded deeper, still-cached copies.
 		const superseded = supersededMessages?.has(message) ?? false;
 		const useless = uselessMessages?.has(message) ?? false;
-		const tooSmall = tokens < MIN_PRUNE_TOKENS;
+		const notice = superseded ? SUPERSEDED_NOTICE : useless ? USELESS_NOTICE : createPrunedNotice(tokens);
+		const hasPreservedMedia = message.content.some(
+			block => block.type === "audio" || block.type === "video" || block.type === "video_data",
+		);
+		const savings = estimatePrunedToolResultSavings(message, tokens, notice, tokenizer);
+		const tooSmall = hasPreservedMedia ? savings < MIN_PRUNE_TOKENS : tokens < MIN_PRUNE_TOKENS;
 		if (
 			!superseded &&
 			!useless &&
@@ -638,16 +672,18 @@ export function pruneToolOutputs(
 	}
 
 	for (const candidate of candidates) {
-		tokensSaved += estimatePrunedSavings(
+		const notice = candidate.superseded
+			? SUPERSEDED_NOTICE
+			: candidate.useless
+				? USELESS_NOTICE
+				: createPrunedNotice(candidate.tokens);
+		tokensSaved += estimatePrunedToolResultSavings(
+			candidate.entry.message as ToolResultMessage,
 			candidate.tokens,
-			candidate.superseded
-				? SUPERSEDED_NOTICE
-				: candidate.useless
-					? USELESS_NOTICE
-					: createPrunedNotice(candidate.tokens),
+			notice,
+			tokenizer,
 		);
 	}
-
 	if (tokensSaved < config.minimumSavings || candidates.length === 0) {
 		return NOTHING_PRUNED;
 	}

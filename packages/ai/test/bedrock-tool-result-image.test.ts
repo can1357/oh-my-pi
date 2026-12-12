@@ -1,8 +1,11 @@
 import { assistant as replayedAssistant } from "./helpers/tai7";
 import { testModel } from "./helpers/uai2";
 import { describe, expect, it } from "bun:test";
+import { streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
+import { NON_AUDIO_PLACEHOLDER, NON_VIDEO_PLACEHOLDER } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { bedrockRequest } from "./helpers/uai4";
-import type { AssistantMessage, Model, ToolResultMessage } from "@oh-my-pi/pi-ai/types";
+import { capturingBedrockFetch } from "./helpers/bedrock-stream";
+import type { AssistantMessage, Model, ToolResultMessage, UserContentBlock } from "@oh-my-pi/pi-ai/types";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 
 const PNG_DATA = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
@@ -76,5 +79,33 @@ describe("Bedrock tool-result image placement", () => {
 		expect(imageBytes(nested)).toEqual(hoist ? [] : [PNG_DATA]);
 		expect(imageBytes(siblings)).toEqual(hoist ? [PNG_DATA] : []);
 		if (isError) expect(nested.every(block => typeof block.text === "string")).toBe(true);
+	});
+
+	it("maps audio/video to omission placeholders while still rejecting unknown user content blocks", async () => {
+		const payload = await bedrockRequest<{ messages: { content: ContentBlock[] }[] }>(opus, {
+			messages: [
+				{
+					role: "user",
+					content: [
+						{ type: "audio", data: "QVVESU8=", mimeType: "audio/mpeg" },
+						{ type: "video_data", data: "VklERU8=", mimeType: "video/mp4" },
+					],
+					timestamp: 0,
+				},
+			],
+		});
+		expect(payload.messages[0]?.content.slice(0, 2)).toEqual([
+			{ text: NON_AUDIO_PLACEHOLDER },
+			{ text: NON_VIDEO_PLACEHOLDER },
+		]);
+
+		const bogus = { type: "document", data: "abc" } as unknown as UserContentBlock;
+		const failed = await streamBedrock(
+			opus,
+			{ messages: [{ role: "user", content: [{ type: "text", text: "hi" }, bogus], timestamp: 0 }] },
+			{ bearerToken: "test-token", fetch: capturingBedrockFetch({}) },
+		).result();
+		expect(failed.stopReason).toBe("error");
+		expect(failed.errorMessage).toContain("Unknown user content type");
 	});
 });
