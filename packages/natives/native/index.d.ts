@@ -5978,6 +5978,7 @@ export interface VcsLogOptions {
   grep?: string
   limit?: number
 }
+
 /** A staged file that still holds conflict markers. */
 export interface VcsMarkerHit {
   path: string
@@ -6118,6 +6119,7 @@ export declare enum VcsTreeNodeKind {
   Symlink = 'symlink',
   Submodule = 'submodule',
 }
+
 /** One path the index holds above stage 0. */
 export interface VcsUnmergedEntry {
   path: string
