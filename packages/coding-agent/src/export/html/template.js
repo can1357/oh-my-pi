@@ -476,6 +476,10 @@
         return div.innerHTML;
       }
 
+      function escapeDoubleQuotedAttribute(value) {
+        return value.replace(/[&"]/g, char => char === '&' ? '&amp;' : '&quot;');
+      }
+
       function canonicalizeMessage(text) {
         if (!text) return '';
         const trimmed = text.trim();
@@ -1139,7 +1143,8 @@
           const textBlocks = [];
           for (const block of content) {
             if (block.type === 'image') {
-              images += `<img src="data:${block.mimeType};base64,${block.data}" class="message-image" />`;
+              const src = escapeDoubleQuotedAttribute(`data:${block.mimeType};base64,${block.data}`);
+              images += `<img src="${src}" class="message-image" />`;
             } else if (block.type === 'text') {
               textBlocks.push(block.text);
             }

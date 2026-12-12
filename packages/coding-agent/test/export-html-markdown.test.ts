@@ -20,8 +20,8 @@ describe("HTML export Markdown", () => {
 	};
 	const imageSrc = `data:image/png;base64,${image.data}`;
 
-	test("renders skill prompts with Markdown and attached images like user messages, not raw JSON", () => {
-		const content = [{ type: "text", text: "**Review** this diagram" }, image];
+	function renderMixedRows(attachment: typeof image): Element[] {
+		const content = [{ type: "text", text: "**Review** this diagram" }, attachment];
 		const user = messageEntry("user", null, { role: "user", content });
 		const skill = {
 			type: "custom_message",
@@ -33,11 +33,26 @@ describe("HTML export Markdown", () => {
 			content,
 		};
 		const { document } = renderExportViewer([user, skill], skill.id);
-		for (const id of [user.id, skill.id]) {
-			const row = document.getElementById(`entry-${id}`)!;
-			expect(row.querySelector(".markdown-content")?.textContent?.trim()).toBe("Review this diagram");
-			expect(row.querySelector("strong")?.textContent).toBe("Review");
+		return [user.id, skill.id].map(id => document.getElementById(`entry-${id}`)!);
+	}
+
+	test("renders attached images above Markdown in user messages and skill prompts", () => {
+		for (const row of renderMixedRows(image)) {
+			const markdown = row.querySelector(".message-images ~ .markdown-content");
+			expect(markdown?.textContent?.trim()).toBe("Review this diagram");
+			expect(markdown?.querySelector("strong")?.textContent).toBe("Review");
 			expect(Array.from(row.querySelectorAll("img"), img => img.getAttribute("src"))).toEqual([imageSrc]);
+		}
+	});
+
+	test.each(["mimeType", "data"])("keeps punctuation in image %s inside the src attribute", field => {
+		const attachment = { ...image, [field]: '"A&amp;B"' };
+		for (const row of renderMixedRows(attachment)) {
+			const img = row.querySelector(".message-images > img")!;
+			expect(row.querySelectorAll("img")).toHaveLength(1);
+			expect(img.parentElement!.childNodes).toHaveLength(1);
+			expect(Array.from(img.attributes, attr => attr.name).sort()).toEqual(["class", "src"]);
+			expect(img.getAttribute("src")).toBe(`data:${attachment.mimeType};base64,${attachment.data}`);
 		}
 	});
 
