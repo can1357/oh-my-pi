@@ -69,3 +69,22 @@ export const cfgCollabAutoStart = register({
 		],
 	},
 });
+
+export const cfgCollabRpcAutoStart = register({
+	id: "collab.rpcAutoStart",
+	type: "enum",
+	values: ["off", "view", "control"] as const,
+	default: "off",
+	ui: {
+		tab: "interaction",
+		group: "Collab",
+		label: "Auto Start (RPC)",
+		description:
+			"Host sessions running in --mode rpc / rpc-ui via collab.relayUrl; separate from collab.autoStart so interactive-mode auto-hosting never silently opens rooms in RPC embedders, SDK hosts, or orchestrators",
+		options: [
+			{ value: "off", label: "Off", description: "RPC sessions never self-host" },
+			{ value: "view", label: "View", description: "Guests can watch but not drive" },
+			{ value: "control", label: "Control", description: "Guests get full control" },
+		],
+	},
+});

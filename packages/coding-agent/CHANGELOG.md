@@ -4,6 +4,16 @@
 
 ### Added
 
+- RPC sessions host collab rooms when `collab.rpcAutoStart` is `view` or `control`; the explicit policy stays in effect across `/new`, `/resume` and room rotation instead of falling back to the interactive `collab.autoStart` setting. When a plain `ws://` relay cannot serve a browser-safe join page, `/collab` shows only the terminal join link rather than advertising a `ws://` URL as a browser entry point.
+
+- `collab.rpcAutoStart` lets `omp --mode rpc` / `rpc-ui` sessions host a collab room (`off` by default), enabling live guest attach to headless or containerized agents. Context usage in the guest state broadcast comes from the session's shared accounting.
+
+### Changed
+
+- Collab hosting internals now depend on `CollabModeContext` instead of `InteractiveModeContext`; interactive behavior is unchanged.
+
+### Added
+
 - Choose `/effort persistent` or `--thinking persistent` on supported Codex models such as GPT-6.3 Astra for long-running work with a renewable task deadline.
 - Read a file or directory at a Git revision with `git://show/<rev>:<path>`, without checking it out.
 

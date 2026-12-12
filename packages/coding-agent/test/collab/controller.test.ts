@@ -758,6 +758,34 @@ describe("CollabController", () => {
 		expect(ctx.collabHost).toBeUndefined();
 	});
 
+	it("keeps an explicit autoStart access sticky across session rotation (rpc policy)", async () => {
+		// Interactive setting is off, but the mode passed its own opt-in: the room
+		// must reopen after /new with the mode's policy, not the interactive one.
+		const { ctx, state } = makeControllerContext({ autoStart: "off" });
+		controller = new CollabController(ctx);
+		controller.autoStart("control");
+		await settled(1);
+		const first = ctx.collabHost;
+		expect(first).toBeDefined();
+		switchSession(state);
+		await settled(2);
+		expect(ctx.collabHost).toBeDefined();
+		expect(ctx.collabHost).not.toBe(first);
+		expect(await hosts()).toMatchObject([{ instanceId: controller.instanceId, generation: 2, access: "control" }]);
+	});
+
+	it("explicit autoStart 'off' suppresses hosting even when the interactive setting says control", async () => {
+		const { ctx, state } = makeControllerContext({ autoStart: "control" });
+		controller = new CollabController(ctx);
+		controller.autoStart("off");
+		await controller.idle();
+		expect(ctx.collabHost).toBeUndefined();
+		switchSession(state);
+		await controller.idle();
+		expect(ctx.collabHost).toBeUndefined();
+		expect(publishSpy).toHaveBeenCalledTimes(0);
+	});
+
 	it("rechecks guest ownership after waiting for a session transition", async () => {
 		const { ctx, state } = makeControllerContext({ autoStart: "view" });
 		controller = new CollabController(ctx);
