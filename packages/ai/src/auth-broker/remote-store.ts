@@ -790,6 +790,12 @@ export class RemoteAuthCredentialStore implements AuthCredentialStore {
 		return this.#client.listDisabledCredentials(provider, signal);
 	}
 
+	/** Forget the provider's tombstones on the broker; 0 against brokers predating the route. */
+	forgetDisabledCredentials(provider: string, signal?: AbortSignal): Promise<number> {
+		this.#noteActivity();
+		return this.#client.forgetDisabledCredentials(provider, signal);
+	}
+
 	getCredentialBlock(credentialId: number, providerKey: string, blockScope: string): number | undefined {
 		this.#noteActivity();
 		// Expired rows are pruned on snapshot apply, not per read; filter inline.

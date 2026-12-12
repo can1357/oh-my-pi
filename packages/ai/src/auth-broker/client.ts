@@ -25,6 +25,7 @@ import type {
 	CredentialUploadRequest,
 	CredentialUploadResponse,
 	DisabledCredentialsResponse,
+	DisabledCredentialsForgetResponse,
 	HealthzResponse,
 	SnapshotResponse,
 	SnapshotStreamEvent,
@@ -48,6 +49,7 @@ import {
 	credentialRefreshResponseSchema,
 	credentialUploadResponseSchema,
 	disabledCredentialsResponseSchema,
+	disabledCredentialsForgetResponseSchema,
 	healthzResponseSchema,
 	snapshotResponseSchema,
 	snapshotStreamEventSchema,
@@ -66,6 +68,7 @@ const RESPONSE_SCHEMAS = {
 	credentialRefreshResponseSchema,
 	credentialUploadResponseSchema,
 	disabledCredentialsResponseSchema,
+	disabledCredentialsForgetResponseSchema,
 	healthzResponseSchema,
 	usageHistoryResponseSchema,
 	usageResponseSchema,
@@ -436,6 +439,25 @@ export class AuthBrokerClient {
 			return response.disabled;
 		} catch (error) {
 			if (error instanceof AuthBrokerError && error.status === 404) return [];
+			throw error;
+		}
+	}
+
+	/**
+	 * Hard-delete `provider`'s disabled tombstones and return how many went.
+	 * Returns 0 against brokers predating `DELETE /v1/credentials/disabled`
+	 * (404 no-route), which also list none.
+	 */
+	async forgetDisabledCredentials(provider: string, signal?: AbortSignal): Promise<number> {
+		const path = `/v1/credentials/disabled?${new URLSearchParams({ provider }).toString()}`;
+		try {
+			const response = await this.#request<DisabledCredentialsForgetResponse>("DELETE", path, {
+				schema: "disabledCredentialsForgetResponseSchema",
+				signal,
+			});
+			return response.forgotten;
+		} catch (error) {
+			if (error instanceof AuthBrokerError && error.status === 404 && isBrokerNoRouteBody(error.body)) return 0;
 			throw error;
 		}
 	}

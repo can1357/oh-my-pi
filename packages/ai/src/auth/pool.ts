@@ -795,6 +795,12 @@ export class CredentialPool implements CredentialsApi {
 		return this.#store.listDisabledCredentials(provider, signal);
 	}
 
+	/** Hard-delete `provider`'s tombstones so {@link listDisabled} no longer reports them; 0 when the store keeps none. */
+	async forgetDisabled(provider: string, signal?: AbortSignal): Promise<number> {
+		if (!this.#store.forgetDisabledCredentials) return 0;
+		return this.#store.forgetDisabledCredentials(provider, signal);
+	}
+
 	/**
 	 * Force the backing store to revalidate its credential snapshot, then
 	 * reload. Remote broker stores re-fetch the snapshot; local stores are

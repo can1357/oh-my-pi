@@ -134,6 +134,49 @@ describe("disabled credential tombstones", () => {
 		expect(await client.listDisabledCredentials()).toEqual([]);
 	});
 
+	test("forgetting deletes one provider's tombstones, never its active rows or another provider's, locally and via the broker", async () => {
+		const provider = "mcp_oauth:profile:default:https://mcp.example.test/mcp";
+		await saveDisabled(provider, mintOAuth(undefined, "refused"));
+		await saveDisabled(provider, mintOAuth("old@example.test"), "deleted by user");
+		await store.saveOAuth(provider, mintOAuth("alive@example.test"));
+		await saveDisabled("anthropic", mintOAuth("dead@example.test"));
+
+		const client = await connectClient();
+		expect(await client.credentials.forgetDisabled(provider)).toBe(2);
+		expect(await storage.credentials.listDisabled(provider)).toEqual([]);
+		expect(await client.credentials.listDisabled(provider)).toEqual([]);
+		expect(store.listAuthCredentials(provider).map(row => row.credential)).toEqual([
+			expect.objectContaining({ email: "alive@example.test" }),
+		]);
+		expect(await client.credentials.forgetDisabled(provider)).toBe(0);
+
+		expect(await storage.credentials.forgetDisabled("anthropic")).toBe(1);
+		expect(await storage.credentials.listDisabled()).toEqual([]);
+	});
+
+	test("client maps a broker without the forget route (404 no-route) to nothing forgotten, and surfaces other 404s", async () => {
+		const brokerAnswering = (body: string): AuthBrokerClient => {
+			const fetchImpl: typeof fetch = Object.assign(async () => new Response(body, { status: 404 }), {
+				preconnect: fetch.preconnect,
+			});
+			return new AuthBrokerClient({ url: "http://127.0.0.1:9", token: "unused", fetchImpl });
+		};
+		const noRoute = JSON.stringify({ error: "No route: DELETE /v1/credentials/disabled" });
+		expect(await brokerAnswering(noRoute).forgetDisabledCredentials("anthropic")).toBe(0);
+		await expect(brokerAnswering("not found").forgetDisabledCredentials("anthropic")).rejects.toThrow();
+	});
+
+	test("broker refuses a forget that names no provider instead of forgetting every provider's tombstones", async () => {
+		await saveDisabled("anthropic", mintOAuth("dead@example.test"));
+		await connectClient();
+		const response = await fetch(`${handle!.url}/v1/credentials/disabled`, {
+			method: "DELETE",
+			headers: { Authorization: `Bearer ${TOKEN}` },
+		});
+		expect(response.status).toBe(400);
+		expect(await storage.credentials.listDisabled("anthropic")).toHaveLength(1);
+	});
+
 	test("revalidateCredentials re-hydrates broker-side identity changes past a stale snapshot", async () => {
 		// The client connected before this credential existed (e.g. a re-login swapped an
 		// org-less row for an org-scoped one while a disk-cached snapshot was still fresh).

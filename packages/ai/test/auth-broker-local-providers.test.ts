@@ -254,4 +254,43 @@ describe("logins an auth broker stores but does not serve", () => {
 		// Served, yet not from agent.db: the broker holds it.
 		expect(await readAgentDb(UNSERVED)).toEqual([]);
 	});
+
+	test("forgetting tombstones clears the store that lists them: agent.db for a kept login, the broker otherwise", async () => {
+		registerUnserved(3_600_000);
+		stopServing();
+		const refusedCause = "oauth refresh failed: invalid_grant";
+		await brokerStorage.credentials.upsert(UNSERVED, { type: "oauth", ...LOGIN, email: "broker@x.io", expires: 0 });
+		await brokerStorage.credentials.upsert("anthropic", { type: "oauth", ...LOGIN, email: "dead@x.io", expires: 0 });
+		for (const row of [...brokerStorage.credentials.list(UNSERVED), ...brokerStorage.credentials.list("anthropic")]) {
+			await brokerStorage.credentials.disable(row.id, refusedCause);
+		}
+		const client = await openClient();
+		try {
+			await client.oauth.login(UNSERVED, loginCallbacks);
+			const agentDb = await openAgentDb();
+			try {
+				await agentDb.saveOAuth(UNSERVED, { ...LOGIN, email: "refused@x.io", expires: 0 });
+				const refused = agentDb
+					.listAuthCredentials(UNSERVED)
+					.find(row => row.credential.type === "oauth" && row.credential.email === "refused@x.io");
+				await agentDb.deleteAuthCredential(refused!.id, refusedCause);
+			} finally {
+				agentDb.close();
+			}
+			expect((await client.credentials.listDisabled(UNSERVED)).map(row => row.email)).toEqual(["refused@x.io"]);
+
+			expect(await client.credentials.forgetDisabled(UNSERVED)).toBe(1);
+			expect(await client.credentials.listDisabled(UNSERVED)).toEqual([]);
+			// The broker's tombstone for the kept provider is not what this client lists, so it stays.
+			expect((await brokerStorage.credentials.listDisabled(UNSERVED)).map(row => row.email)).toEqual([
+				"broker@x.io",
+			]);
+
+			expect(await client.credentials.forgetDisabled("anthropic")).toBe(1);
+			expect(await brokerStorage.credentials.listDisabled("anthropic")).toEqual([]);
+		} finally {
+			client.close();
+		}
+		expect(await readAgentDb(UNSERVED)).toEqual([expect.objectContaining({ email: LOGIN.email })]);
+	});
 });

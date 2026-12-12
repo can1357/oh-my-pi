@@ -204,6 +204,7 @@ class RemoteCredentials
 			disable: "call",
 			disableIfWireMatches: "callSync",
 			listDisabled: "call",
+			forgetDisabled: "call",
 			snapshot: "callSync",
 		},
 		"credentials.",

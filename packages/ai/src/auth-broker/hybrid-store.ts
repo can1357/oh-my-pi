@@ -138,6 +138,13 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 		return summaries;
 	}
 
+	/** Forget where {@link listDisabledCredentials} reads, so the provider's list comes back empty. */
+	forgetDisabledCredentials(provider: string, signal?: AbortSignal): Promise<number> {
+		return this.#localProviders.has(provider)
+			? this.#local.forgetDisabledCredentials(provider)
+			: this.#broker.forgetDisabledCredentials(provider, signal);
+	}
+
 	updateAuthCredential(id: number, credential: AuthCredential): void {
 		if (isLocalId(id)) this.#local.updateAuthCredential(-id, credential);
 		else this.#broker.updateAuthCredential(id, credential);

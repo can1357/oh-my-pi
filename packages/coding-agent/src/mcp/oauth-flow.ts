@@ -102,6 +102,13 @@ export interface MCPStoredOAuthCredential extends OAuthCredential {
 	 * credentials minted before it was kept.
 	 */
 	scope?: string;
+	/**
+	 * Set when the token response that minted the login named no `expires_in`:
+	 * `expires` is then a one-hour guess, not the token's real lifetime, so a
+	 * login that cannot refresh is still sent after it. Unset on credentials
+	 * minted before it was kept, which are treated as authoritative.
+	 */
+	expiresInferred?: boolean;
 }
 
 const DEFAULT_PORT = 3000;
@@ -373,6 +380,7 @@ export class MCPOAuthFlow extends OAuthCallbackFlow {
 	#resource?: string;
 	#requestedScope?: string;
 	#grantedScope?: string;
+	#expiresInferred = false;
 	/**
 	 * Details of a rejected dynamic client-registration attempt. Populated by
 	 * {@link #tryRegisterClient} when the provider advertises a registration
@@ -440,6 +448,11 @@ export class MCPOAuthFlow extends OAuthCallbackFlow {
 	 */
 	get grantedScope(): string | undefined {
 		return this.#grantedScope ?? this.#requestedScope;
+	}
+
+	/** Whether the token response named no `expires_in`, so the login's `expires` is a one-hour guess. */
+	get expiresInferred(): boolean {
+		return this.#expiresInferred;
 	}
 
 	async generateAuthUrl(state: string, redirectUri: string): Promise<{ url: string; instructions?: string }> {
@@ -582,6 +595,7 @@ export class MCPOAuthFlow extends OAuthCallbackFlow {
 		}
 
 		// Calculate expiry timestamp
+		this.#expiresInferred = data.expires_in === undefined;
 		const expiresIn = data.expires_in ?? 3600; // Default to 1 hour
 		const expires = Date.now() + expiresIn * 1000;
 		this.#grantedScope = typeof data.scope === "string" ? data.scope.trim() || undefined : undefined;

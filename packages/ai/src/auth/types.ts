@@ -1052,6 +1052,12 @@ export interface CredentialsApi {
 	 */
 	listDisabled(provider?: string, signal?: AbortSignal): Promise<DisabledCredentialSummary[]>;
 	/**
+	 * Hard-delete `provider`'s tombstones so {@link listDisabled} no longer reports
+	 * them; returns how many went. 0 when the backing store keeps no tombstones or
+	 * the remote broker predates `DELETE /v1/credentials/disabled`.
+	 */
+	forgetDisabled(provider: string, signal?: AbortSignal): Promise<number>;
+	/**
 	 * Build a redacted snapshot of all loaded credentials for the auth-broker
 	 * wire. OAuth refresh tokens are replaced with {@link REMOTE_REFRESH_SENTINEL}
 	 * so clients never see the actual refresh token.
