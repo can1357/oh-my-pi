@@ -1790,8 +1790,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#yieldTerminationPending = false;
 	#synchronouslyTerminatedYieldToolCallIds = new Set<string>();
-	/** Rejected yield calls whose reservation `afterToolCall` already released; the end event must not release it again. */
-	#releasedYieldToolCallIds = new Set<string>();
+	/**
+	 * Arguments of yield calls between their start and end events, so a call a hook turned into an error can
+	 * release its reservation by the key it was sent with (a hook may also replace the result's details).
+	 * `afterToolCall` takes the entry when it releases, so the end event cannot release the same call twice;
+	 * a disconnect clears it, since the end events of the calls in flight are no longer delivered.
+	 */
+	#yieldCallArgs = new Map<string, unknown>();
 	#providerSessionState = new Map<string, ProviderSessionState>();
 	/** Sessions a model switch took out of `#providerSessionState` and has not closed yet, with their keys. */
 	#retiredProviderSessions = new Map<ProviderSessionState, string>();
@@ -5306,10 +5311,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			resumeComputerUseForOwner(this.#eval.getKernelOwnerId());
 		}
 		// Bridged calls (Cursor) never reach `afterToolCall`; their end event carries the final `isError`.
-		if (event.type === "tool_execution_end" && event.toolName === "yield" && event.isError) {
-			if (!this.#releasedYieldToolCallIds.delete(event.toolCallId)) {
-				releaseRejectedYield(this.getToolByName("yield"), event.result?.details);
-			}
+		if (event.type === "tool_execution_start" && event.toolName === "yield") {
+			this.#yieldCallArgs.set(event.toolCallId, event.args);
+		}
+		if (event.type === "tool_execution_end" && event.toolName === "yield") {
+			const args = this.#yieldCallArgs.get(event.toolCallId);
+			this.#yieldCallArgs.delete(event.toolCallId);
+			if (event.isError && args !== undefined) releaseRejectedYield(this.getToolByName("yield"), args);
 		}
 		if (event.type === "tool_execution_end" && this.#isTerminalYieldToolResult(event)) {
 			const alreadyTerminated = this.#synchronouslyTerminatedYieldToolCallIds.delete(event.toolCallId);
@@ -6994,8 +7002,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#afterToolCall(ctx: AfterToolCallContext): AfterToolCallResult | undefined {
 		// ctx.isError is final here (after `tool_result` hooks): a flipped yield was not delivered.
 		if (ctx.toolCall.name === "yield" && ctx.isError) {
-			releaseRejectedYield(this.getToolByName("yield"), ctx.result?.details);
-			this.#releasedYieldToolCallIds.add(ctx.toolCall.id);
+			releaseRejectedYield(this.getToolByName("yield"), ctx.args);
+			this.#yieldCallArgs.delete(ctx.toolCall.id);
 		}
 		if (
 			this.#isTerminalYieldToolResult({
@@ -7833,6 +7841,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#disconnectFromAgent(): number {
 		const generation = ++this.#agentDisconnectGeneration;
+		this.#yieldCallArgs.clear();
 		if (this.#unsubscribeAgent) {
 			this.#unsubscribeAgent();
 			this.#unsubscribeAgent = undefined;

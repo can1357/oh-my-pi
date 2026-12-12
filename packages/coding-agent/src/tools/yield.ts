@@ -274,11 +274,14 @@ function wrapWorkPoolYieldParameters(items: readonly WorkPoolYieldItem[]): Recor
 	};
 }
 
+function findWorkPoolYieldItem(items: readonly WorkPoolYieldItem[], value: unknown): WorkPoolYieldItem | undefined {
+	return typeof value === "number" && Number.isInteger(value)
+		? items.find(candidate => candidate.index === value)
+		: undefined;
+}
+
 function resolveWorkPoolYieldItem(items: readonly WorkPoolYieldItem[], value: unknown): WorkPoolYieldItem {
-	const item =
-		typeof value === "number" && Number.isInteger(value)
-			? items.find(candidate => candidate.index === value)
-			: undefined;
+	const item = findWorkPoolYieldItem(items, value);
 	if (item) return item;
 	throw new Error(`key must be one of: ${items.map(candidate => candidate.index).join(", ")}`);
 }
@@ -555,13 +558,13 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	/**
 	 * Drop the reservation of a yield whose final result is an error after the tool accepted it (an
 	 * extension's `tool_result` hook can flip it): the item was not delivered, so its key must be
-	 * resendable and must not count toward the pool. A call the tool itself rejected carries no details.
-	 * A key of a replaced batch is ignored: it cannot name a reservation of the current one.
+	 * resendable and must not count toward the pool. Found by the call's own arguments, since a hook may
+	 * replace the result's details. A key of a replaced batch names no current item and is ignored.
 	 */
-	releaseRejected(details: unknown): void {
-		const type = yieldItem(details)?.type;
-		if (!Array.isArray(type)) return;
-		if (this.#workPoolItems().some(item => item.id === type[0])) this.#submittedWorkPoolItems.delete(type[0]);
+	releaseRejected(args: unknown): void {
+		if (!isRecord(args)) return;
+		const item = findWorkPoolYieldItem(this.#workPoolItems(), args.key);
+		if (item) this.#submittedWorkPoolItems.delete(item.id);
 	}
 
 	/** True while the last reminder has pinned `toolChoice` to `yield`: a keyed workpool yield ends the run only when it completes the pool. */
@@ -832,8 +835,8 @@ function remainingItemsText(index: number | undefined, remaining: readonly WorkP
  * Release the reservation of a yield result that ended as an error, through either a native tool or an
  * `ExtensionToolWrapper` proxy.
  */
-export function releaseRejectedYield(tool: AgentTool | undefined, details: unknown): void {
-	if (tool && "releaseRejected" in tool && typeof tool.releaseRejected === "function") tool.releaseRejected(details);
+export function releaseRejectedYield(tool: AgentTool | undefined, args: unknown): void {
+	if (tool && "releaseRejected" in tool && typeof tool.releaseRejected === "function") tool.releaseRejected(args);
 }
 
 interface TurnStateResettable {

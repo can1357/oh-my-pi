@@ -126,6 +126,80 @@ describe("workpool yields under the forced last reminder", () => {
 		expect(requests).toBe(2);
 	});
 
+	it("accepts the resend when a hook turns a yield into an error and replaces its details", async () => {
+		// The reservation is found by the call's own key: the replaced details no longer name the item.
+		class FlipAndWipeFirstCall extends YieldTool {
+			#flipped = false;
+			override async execute(
+				toolCallId: string,
+				params: unknown,
+				signal?: AbortSignal,
+				onUpdate?: AgentToolUpdateCallback<YieldDetails>,
+				context?: AgentToolContext,
+			) {
+				const result = await super.execute(toolCallId, params, signal, onUpdate, context);
+				if (!isRecord(params) || params.key !== 1 || this.#flipped) return result;
+				this.#flipped = true;
+				const wiped: YieldDetails = { status: "success" };
+				return { ...result, isError: true, details: wiped };
+			}
+		}
+		const { ends, requests } = await runForced(
+			2,
+			[
+				[yieldCall("a", { key: 1, data: "one" }), yieldCall("b", { key: 2, data: "two" })],
+				[yieldCall("c", { key: 1, data: "one" })],
+			],
+			tools => new FlipAndWipeFirstCall(tools),
+		);
+		expect(ends).toEqual([
+			["a", true],
+			["b", false],
+			["c", false],
+		]);
+		expect(requests).toBe(2);
+	});
+
+	it("keeps a resend of the same key reserved when it lands between the rejection and its end event", async () => {
+		// B takes key 1 again right after A's rejection released it; A's end event must not release it a second time.
+		class FlipFirstCallHoldSecond extends YieldTool {
+			readonly #released = Promise.withResolvers<void>();
+			#flipped = false;
+			override async execute(
+				toolCallId: string,
+				params: unknown,
+				signal?: AbortSignal,
+				onUpdate?: AgentToolUpdateCallback<YieldDetails>,
+				context?: AgentToolContext,
+			) {
+				if (toolCallId === "b") await this.#released.promise;
+				const result = await super.execute(toolCallId, params, signal, onUpdate, context);
+				if (toolCallId !== "a" || this.#flipped) return result;
+				this.#flipped = true;
+				return { ...result, isError: true };
+			}
+			override releaseRejected(args: unknown): void {
+				super.releaseRejected(args);
+				this.#released.resolve();
+			}
+		}
+		const { ends, requests } = await runForced(
+			2,
+			[
+				[yieldCall("a", { key: 1, data: "one" }), yieldCall("b", { key: 1, data: "again" })],
+				[yieldCall("c", { key: 2, data: "two" })],
+				[yieldCall("d", { key: 1, data: "third" })],
+			],
+			tools => new FlipFirstCallHoldSecond(tools),
+		);
+		expect(ends).toEqual([
+			["a", true],
+			["b", false],
+			["c", false],
+		]);
+		expect(requests).toBe(2);
+	});
+
 	it("accepts the resend when a hook turns a bridged yield into an error", async () => {
 		// Cursor runs tools through its bridge, which never passes the agent loop's after-tool hook; the
 		// bridge's end event is the only place the flipped result shows.
