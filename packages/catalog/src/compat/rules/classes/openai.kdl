@@ -94,13 +94,12 @@ class "openai" {
 		revision ">=6.2 <10" {
 			thinking-prefix-binding #true
 		}
-		// GPT-6.3 Astra accepts native audio inputs (`input_audio`) and client-side
-		// agentic video inspection (`video_read` + `input_video_reference`).
+		// GPT-6.3 Astra accepts native audio inputs (`input_audio`) on every Responses
+		// host, Codex included (openai/codex#33932 forwards them). Video reads are a
+		// deployment contract: see `supports-video-read` in providers/openai.kdl.
 		// https://developers.openai.com/api/docs/guides/audio-understanding
-		// https://developers.openai.com/api/docs/guides/tools-video-understanding
 		models "gpt-6.3-astra*" {
 			input-modalities "text" "image" "audio"
-			supports-video-read #true
 		}
 	}
 	// Codex SKUs: the advertised 400K figure includes the output budget; the

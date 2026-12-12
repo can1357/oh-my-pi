@@ -78,23 +78,20 @@ describe("ModelPicker", () => {
 	test.each([
 		{ query: "small", overContext: true },
 		{ query: "large", overContext: false },
-	])(
-		"over-context models stay selectable; picking $query reports overContext $overContext",
-		({ query, overContext }) => {
-			const models = [makeModel("a-small", 4096), makeModel("b-large")];
-			const { picker, text, onPick } = createPicker({
-				models,
-				scoped: true,
-				picker: { currentContextTokens: 6000 },
-			});
-			expect(text()).toContain("Session-only switch");
+	])("over-context models stay selectable; $query warns about compaction: $overContext", ({ query, overContext }) => {
+		const models = [makeModel("a-small", 4096), makeModel("b-large")];
+		const { picker, text, onPick } = createPicker({
+			models,
+			scoped: true,
+			picker: { currentContextTokens: 6000 },
+		});
+		expect(text()).toContain("Session-only switch");
 
-			picker.handleInput(query);
-			expect(text().includes("context>4.1k") && text().includes("compacts with current model")).toBe(overContext);
-			picker.handleInput("\n");
-			expect(onPick.mock.calls).toEqual([[models[overContext ? 0 : 1], expect.anything(), { overContext }]]);
-		},
-	);
+		picker.handleInput(query);
+		expect(text().includes("context>4.1k") && text().includes("compacts before the next turn")).toBe(overContext);
+		picker.handleInput("\n");
+		expect(onPick.mock.calls).toEqual([[models[overContext ? 0 : 1], expect.anything(), {}]]);
+	});
 
 	test("the slider can explicitly pick persistent but does not carry it to an unsupported row", () => {
 		const astra = getBundledModel("openai-codex", "gpt-6.3-astra")!;
@@ -113,11 +110,7 @@ describe("ModelPicker", () => {
 			}
 			picker.handleInput("\n");
 			expect(onPick.mock.calls).toEqual([
-				[
-					changeRow ? previous : astra,
-					expect.anything(),
-					changeRow ? { overContext: false } : { overContext: false, thinkingLevel: Effort.Persistent },
-				],
+				[changeRow ? previous : astra, expect.anything(), changeRow ? {} : { thinkingLevel: Effort.Persistent }],
 			]);
 		}
 	});

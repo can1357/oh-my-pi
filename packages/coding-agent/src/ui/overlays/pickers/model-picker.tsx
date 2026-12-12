@@ -351,13 +351,8 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 			callbacks.onPickTask?.(item.model, item.selector);
 			return;
 		}
-		const overContext = browser.isOverContext(item);
 		const thinkingLevel = pendingThinking(item.model);
-		callbacks.onPick(
-			item.model,
-			item.selector,
-			thinkingLevel === undefined ? { overContext } : { overContext, thinkingLevel },
-		);
+		callbacks.onPick(item.model, item.selector, thinkingLevel === undefined ? {} : { thinkingLevel });
 	};
 	browser.onCancel = () => {
 		const selected = browser.selected();

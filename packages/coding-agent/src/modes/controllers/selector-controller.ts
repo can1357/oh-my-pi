@@ -1,5 +1,4 @@
 import { type AgentMessage, type AgentToolResult, ThinkingLevel } from "@oh-my-pi/pi-agent-core";
-import type { CompactionOutcome } from "@oh-my-pi/pi-agent-core/compaction";
 import type { ImageContent, Model, UsageReport } from "@oh-my-pi/pi-ai";
 import { LoginCancelledError } from "@oh-my-pi/pi-ai/error";
 import * as path from "node:path";
@@ -32,7 +31,7 @@ import {
 	saveModelPreset,
 } from "../../config/model-presets";
 import { resolveAdvisorRoleSelection, resolveModelOverride, resolveModelRoleValue } from "../../config/model-resolver";
-import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
+import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import { formatModelSelectorValue } from "../../config/model-selector";
 import { getRoleInfo } from "../../config/model-roles";
 import type { ModelSpeed } from "../../config/service-tier";
@@ -923,23 +922,18 @@ export class SelectorController {
 
 	/**
 	 * Session-only model switch (`/switch <selector>`, `/model <selector>`) for the viewed session:
-	 * applies the resolved model without persisting it. Compacts first when the
-	 * transcript exceeds the target's context window, mirroring an over-context
-	 * pick in the alt+p picker. A `speed` sets the main session's tier once the
-	 * switch lands, like `/fast` does. Failures surface as status errors.
+	 * applies the resolved model without persisting it, like a pick in the alt+p picker.
+	 * A `speed` sets the main session's tier once the switch lands, like `/fast` does.
+	 * Failures surface as status errors.
 	 */
 	async switchSessionModel(model: Model, thinkingLevel?: ConfiguredThinkingLevel, speed?: ModelSpeed): Promise<void> {
 		if (speed && this.ctx.focusedAgentId) {
 			this.ctx.showError(`A :${speed} suffix sets the main session's service tier; unfocus the subagent first.`);
 			return;
 		}
-		const contextTokens = this.ctx.viewSession.getContextUsage()?.tokens ?? 0;
-		const contextWindow = model.contextWindow ?? 0;
-		const overContext = contextWindow > 0 && contextTokens > contextWindow;
 		try {
-			await this.#applySessionModel(model, `${model.provider}/${model.id}`, thinkingLevel, overContext);
-			// A cancelled compaction keeps the old model, whose tier the speed must not touch.
-			if (speed && modelsAreEqual(this.ctx.session.model, model)) {
+			await this.#applySessionModel(model, `${model.provider}/${model.id}`, thinkingLevel);
+			if (speed) {
 				this.ctx.session.setModelSpeed(speed);
 				this.ctx.statusLine.refresh();
 			}
@@ -950,57 +944,31 @@ export class SelectorController {
 
 	/**
 	 * Apply a session-only model to the viewed session: update agent state but
-	 * never persist to settings. `compactFirst` runs compaction with the current
-	 * model before switching (the target cannot fit the transcript); the switch
-	 * runs in the before-flush hook so any prompt queued during compaction
-	 * executes on the target model, and the idempotent post-return call covers
-	 * the early "nothing to compact" return that skips the hook. A cancelled or
-	 * failed compaction keeps the current model. A focused subagent switches
-	 * directly: `/compact` drives the main session, and the agent's own context
-	 * maintenance recovers an oversized transcript on its next turn.
-	 * A failed `nativeOverrun` pass still switches; the target then compacts that history itself.
+	 * never persist to settings. The switch lands at once, even when the target
+	 * cannot hold the transcript: the target's own pre-prompt maintenance brings
+	 * the context down before its first request — the deferred model-switch pass
+	 * (`compaction.idleMethodOrder`, spotlight → shake by default, previewed in
+	 * the composer), then the threshold pass.
 	 */
 	async #applySessionModel(
 		model: Model,
 		selector: string,
 		thinkingLevel: ConfiguredThinkingLevel | undefined,
-		compactFirst: boolean,
-		beforeCompact?: () => void,
 	): Promise<void> {
-		const target = this.ctx.viewSession;
 		const focusedAgentId = this.ctx.focusedAgentId;
-		const apply = async () => {
-			// Without a slider level, the session's level carries over (clamped to the model).
-			await target.setModelTemporary(model, thinkingLevel);
-			this.ctx.statusLine.refresh();
-			this.ctx.updateEditorBorderColor();
-			if (focusedAgentId) {
-				this.ctx.showStatus(`Agent ${focusedAgentId} model: ${selector}`, feedback.state);
-				return;
-			}
-			const roleSelectorHint = actionKey("app.model.select", this.ctx.keybindings) || formatKeyHint("alt+m");
-			this.ctx.showStatus(
-				`Session-only model: ${selector}. Use ${roleSelectorHint} or /model for roles.`,
-				feedback.state,
-			);
-		};
-		const nativeOverrun = !compactFirst && !focusedAgentId && this.ctx.session.switchOverrunsNativeCompaction(model);
-		if ((!compactFirst && !nativeOverrun) || focusedAgentId) {
-			await apply();
+		// Without a slider level, the session's level carries over (clamped to the model).
+		await this.ctx.viewSession.setModelTemporary(model, thinkingLevel);
+		this.ctx.statusLine.refresh();
+		this.ctx.updateEditorBorderColor();
+		if (focusedAgentId) {
+			this.ctx.showStatus(`Agent ${focusedAgentId} model: ${selector}`, feedback.state);
 			return;
 		}
-		beforeCompact?.();
-		let switched = false;
-		const switchAfterCompaction = async (outcome: CompactionOutcome) => {
-			if (switched || outcome === "cancelled" || (outcome === "failed" && !nativeOverrun)) return;
-			switched = true;
-			await apply();
-		};
-		// The target reads what this pass writes: no provider-native method it cannot replay.
-		const outcome = await this.ctx.handleCompactCommand(undefined, undefined, switchAfterCompaction, {
-			readerModel: model,
-		});
-		await switchAfterCompaction(outcome);
+		const roleSelectorHint = actionKey("app.model.select", this.ctx.keybindings) || formatKeyHint("alt+m");
+		this.ctx.showStatus(
+			`Session-only model: ${selector}. Use ${roleSelectorHint} or /model for roles.`,
+			feedback.state,
+		);
 	}
 
 	/**
@@ -1060,10 +1028,9 @@ export class SelectorController {
 		const source = createModelBrowserSource(this.ctx.settings, model => viewed.effectiveServiceTier(model));
 		const size = this.ctx.shell.size;
 		const callbacks: ModelPickerProps["callbacks"] = {
-			onPick: (model, selector, { overContext, thinkingLevel }) =>
+			onPick: (model, selector, { thinkingLevel }) =>
 				queuePick(`model:${selector}:${thinkingLevel ?? ""}`, async isLatest => {
-					// The picker closes before a compaction so its loader is visible.
-					await this.#applySessionModel(model, selector, thinkingLevel, overContext, done);
+					await this.#applySessionModel(model, selector, thinkingLevel);
 					if (isLatest()) done();
 				}),
 			onPickRole: entry =>
