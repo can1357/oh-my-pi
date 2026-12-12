@@ -28,6 +28,7 @@ const OPTION_TIERS = {
 	disableReasoning: "client",
 	forceReasoningOff: "client",
 	hideThinkingSummary: "client",
+	reasoningSummary: "client",
 	thinkingProgressUpdates: "client",
 	thinkingBudgets: "client",
 	toolChoice: "client",
@@ -45,7 +46,6 @@ const OPTION_TIERS = {
 	// A session that learned to leave other models' reasoning out of Claude
 	// requests must keep doing so through the gateway.
 	omitDemotedReasoning: "client",
-	relocateDemotedReasoning: "client",
 
 	// Attribution.
 	headers: "gateway",
@@ -108,6 +108,8 @@ const OPTION_TIERS = {
 	fallbacks: "server",
 	disableServerSideFallback: "server",
 	textVerbosity: "server",
+	// Writes request bodies to the gateway host's disk.
+	dumpRefusals: "server",
 } as const satisfies Record<keyof SimpleStreamOptions, OptionTier>;
 
 const TIERED_KEYS = Object.entries(OPTION_TIERS) as [keyof SimpleStreamOptions, OptionTier][];

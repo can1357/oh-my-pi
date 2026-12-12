@@ -668,16 +668,18 @@ describe("wrapLeakedThinkingStream", () => {
 		]);
 	});
 
-	it("keeps a text signature that arrives after the block's last delta", async () => {
-		// Gemini signs a reply with an empty part after its last chunk, so the signature appears at text_end.
-		const { result } = await run(s =>
+	it("keeps a text signature and suffix that arrive after the block's last delta", async () => {
+		// Gemini can sign a reply on text_end; Responses can finalize text not sent as deltas.
+		const { events, result } = await run(s =>
 			s
 				.emit("text_start", 0)
 				.emit("text_delta", 0, "7919 is")
-				.emit("text_delta", 0, " prime.")
-				.emit("text_end", 0, "", { textSignature: "reply-sig" })
+				.emit("text_end", 0, " prime.", { textSignature: "reply-sig" })
 				.done(),
 		);
+		expect(events.filter(event => event.type === "text_end")).toMatchObject([
+			{ contentIndex: 0, content: "7919 is prime." },
+		]);
 		expect(result.content).toEqual([{ type: "text", text: "7919 is prime.", textSignature: "reply-sig" }]);
 	});
 

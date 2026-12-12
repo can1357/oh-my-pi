@@ -1,12 +1,15 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 /**
  * The session tree (`/tree`): every entry of the session as a `tree` picker,
- * the branch holding the current leaf first, filter tabs (default, no tools,
+ * at each fork its side branches first and the line that went on last (at the
+ * fork's depth), filter tabs (default, no tools,
  * user only, labeled, all) and fuzzy search over entry text. Enter switches
  * to the selected entry (Shift+Enter summarizes the abandoned branch first);
  * Shift+L labels it (the label editor takes the preview pane).
  */
 import { batch, computed, type JSXNode, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { compactionEntryLabel, shakeDeltaMarker } from "../../../session/compaction/transcript-label";
 import { ConversationGraph, conversationGraphShown } from "./conversation-graph";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
@@ -184,6 +187,8 @@ function entryParts(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, Tree
 	const record = entry as Record<string, unknown> & { type: string };
 	switch (record.type) {
 		case "custom_message": {
+			const action = compactionEntryLabel(record, currentTheme().symbols);
+			if (action && record.customType !== "handoff") return [{ t: action, s: "borderAccent" }];
 			if (record.customType === "advisor") {
 				const { qualifier, text } = advisorTreeDisplay(record.details);
 				return [
@@ -192,12 +197,17 @@ function entryParts(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, Tree
 				];
 			}
 			return [
-				{ t: `[${String(record.customType)}]: `, s: "customMessageLabel" },
+				{ t: `[${action ?? String(record.customType)}]: `, s: "customMessageLabel" },
 				{ t: normalize(stripSystemWrapperTags(joinTextContent(record.content))), s: "muted" },
 			];
 		}
 		case "compaction":
-			return [{ t: `[compaction: ${Math.round(Number(record.tokensBefore) / 1000)}k tokens]`, s: "borderAccent" }];
+			return [
+				{
+					t: `[${compactionEntryLabel(record, currentTheme().symbols)}: ${Math.round(Number(record.tokensBefore) / 1000)}k tokens]`,
+					s: "borderAccent",
+				},
+			];
 		case "branch_summary":
 			return [{ t: "[branch summary]: ", s: "warning" }, { t: normalize(String(record.summary)) }];
 		case "model_change":
@@ -206,8 +216,12 @@ function entryParts(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, Tree
 			return [{ t: modelUsageLabel(record), s: "dim" }];
 		case "thinking_level_change":
 			return [{ t: `[thinking: ${String(record.thinkingLevel ?? "off")}]`, s: "dim" }];
-		case "custom":
-			return [{ t: `[custom: ${String(record.customType)}]`, s: "dim" }];
+		case "custom": {
+			const action = compactionEntryLabel(record, currentTheme().symbols);
+			return action
+				? [{ t: action, s: "borderAccent" }]
+				: [{ t: `[custom: ${String(record.customType)}]`, s: "dim" }];
+		}
 		case "label":
 			return [{ t: `[label: ${String(record.label ?? "(cleared)")}]`, s: "dim" }];
 		case "title_change":
@@ -233,7 +247,7 @@ interface Row {
 	readonly node: TreeSelectorNode;
 	readonly depth: number;
 	readonly parent: string | undefined;
-	/** Siblings under the same parent (branch heads have more than one). */
+	/** Branches of the fork a side branch's head leaves (more than one); 1 on a line going on at its fork's depth. */
 	readonly siblings: number;
 	readonly lastSibling: boolean;
 	/** Per guide level above the row: whether the fork it hangs under still has branches below it. */
@@ -288,26 +302,45 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	// Iterative walks throughout: a long linear session nests thousands of entries deep.
 	const parentOf = new Map<string, string | null>();
 	for (const root of props.roots) parentOf.set(root.entry.id, null);
+	const visited: TreeSelectorNode[] = [];
 	const unvisited = [...props.roots];
 	for (let node = unvisited.pop(); node; node = unvisited.pop()) {
+		visited.push(node);
 		for (const child of node.children) {
 			parentOf.set(child.entry.id, node.entry.id);
 			unvisited.push(child);
 		}
 	}
+	// Entries at and under each node; parents were visited before their children.
+	const sizeOf = new Map<TreeSelectorNode, number>();
+	for (let at = visited.length - 1; at >= 0; at--) {
+		const node = visited[at]!;
+		let size = 1;
+		for (const child of node.children) size += sizeOf.get(child)!;
+		sizeOf.set(node, size);
+	}
 	const activePath = new Set<string>();
 	for (let id: string | null | undefined = leafId; id; id = parentOf.get(id)) activePath.add(id);
-	/** `nodes` with the branch holding the current leaf first. */
-	const activeFirst = (nodes: readonly TreeSelectorNode[]): readonly TreeSelectorNode[] =>
-		nodes.length < 2
-			? nodes
-			: [...nodes].sort((a, b) => Number(activePath.has(b.entry.id)) - Number(activePath.has(a.entry.id)));
+	/**
+	 * `nodes` with the branch the line goes on along first: the one holding the current leaf, else the largest (the
+	 * newest of equals), so an abandoned stub, not the line that went on past it, is what nests as a side branch.
+	 */
+	const continuingFirst = (nodes: readonly TreeSelectorNode[]): readonly TreeSelectorNode[] => {
+		if (nodes.length < 2) return nodes;
+		let main = nodes.findIndex(node => activePath.has(node.entry.id));
+		if (main < 0)
+			for (let at = 0; at < nodes.length; at++)
+				if (main < 0 || sizeOf.get(nodes[at]!)! >= sizeOf.get(nodes[main]!)!) main = at;
+		return main === 0 ? nodes : [nodes[main]!, ...nodes.slice(0, main), ...nodes.slice(main + 1)];
+	};
 
 	/**
-	 * Rows in pre-order: a fork's branches nest one level deeper; a linear chain stays at its head's depth.
-	 * Only `live` subtrees (those holding a row that shows) count as branches, so a fork whose other branches the
-	 * filter hides entirely reads as a linear chain; `shown` picks the rows emitted. `forks` collects the entries
-	 * whose branches nest.
+	 * Rows in pre-order, laid out as the Branches graph lays out lanes: at a fork the first branch (the one holding
+	 * the current leaf) goes on at the fork's depth, the others nest one level deeper and come first, each closing
+	 * (`└─`) before the line they left goes on. Depth and guides so grow with side branches nested in side branches,
+	 * never with the number of forks along one line (every rewind leaves one). Only `live` subtrees (those holding a
+	 * row that shows) count as branches, so a fork whose other branches the filter hides entirely reads as a linear
+	 * chain; `shown` picks the rows emitted. `forks` collects the entries whose branches nest.
 	 */
 	const layout = (
 		live: (node: TreeSelectorNode) => boolean,
@@ -316,37 +349,52 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 		const out: Row[] = [];
 		const forks = new Set<string>();
 		const pending: Row[] = [];
-		/** Push the live `nodes` as siblings onto the `pending` stack so they pop in rendered order. */
+		/**
+		 * Push `nodes` (live, rendered order) as siblings onto the `pending` stack so they pop in rendered order;
+		 * `siblings` counts the whole fork they leave (a lone side branch still heads a branch).
+		 */
 		const pushSiblings = (
 			nodes: readonly TreeSelectorNode[],
 			depth: number,
 			parent: string | undefined,
 			guides: readonly boolean[],
+			siblings = nodes.length,
 		): void => {
-			const ordered = activeFirst(nodes).filter(live);
-			for (let index = ordered.length - 1; index >= 0; index--) {
-				const lastSibling = index === ordered.length - 1;
-				pending.push({ node: ordered[index]!, depth, parent, siblings: ordered.length, lastSibling, guides });
+			for (let index = nodes.length - 1; index >= 0; index--) {
+				const lastSibling = index === nodes.length - 1;
+				pending.push({ node: nodes[index]!, depth, parent, siblings, lastSibling, guides });
 			}
 		};
-		const liveRoots = props.roots.filter(live).length;
-		pushSiblings(props.roots, 0, undefined, []);
+		// Roots never go on from one another: the current leaf's comes first, the rest in order.
+		const roots = props.roots.filter(live);
+		const activeRoot = roots.findIndex(root => activePath.has(root.entry.id));
+		if (activeRoot > 0) roots.unshift(...roots.splice(activeRoot, 1));
+		pushSiblings(roots, 0, undefined, []);
 		for (let row = pending.pop(); row; row = pending.pop()) {
 			if (shown(row.node)) out.push(row);
 			const { node, depth, parent, siblings, lastSibling, guides } = row;
-			const fork = node.children.filter(live).length > 1;
-			if (fork) forks.add(node.entry.id);
-			const childDepth = fork || (liveRoots > 1 && parent === undefined) ? depth + 1 : depth;
 			// A branch head keeps its fork's guide running down its own branch while siblings follow it:
 			// whatever the filter hides, the rows under it show where they hang.
-			const forkGuide = siblings > 1 && depth > 0;
-			let below = guides;
-			if (childDepth !== depth || forkGuide) {
-				const fresh = Array.from({ length: childDepth }, (_, level) => guides[level] ?? false);
-				if (forkGuide) fresh[depth - 1] = !lastSibling;
-				below = fresh;
+			const below = siblings > 1 && depth > 0 ? guides.with(depth - 1, !lastSibling) : guides;
+			const children = continuingFirst(node.children.filter(live));
+			if (children.length > 1) forks.add(node.entry.id);
+			if (roots.length > 1 && parent === undefined) {
+				// Several roots: each one's entries hang under it.
+				pushSiblings(children, depth + 1, node.entry.id, [...below, false]);
+				continue;
 			}
-			pushSiblings(node.children, childDepth, node.entry.id, below);
+			// The line goes on at this depth once its side branches are drawn: pushed first, it pops last.
+			if (children[0])
+				pending.push({
+					node: children[0],
+					depth,
+					parent: node.entry.id,
+					siblings: 1,
+					lastSibling: true,
+					guides: below,
+				});
+			if (children.length > 1)
+				pushSiblings(children.slice(1), depth + 1, node.entry.id, [...below, false], children.length);
 		}
 		return { rows: out, forks };
 	};
@@ -355,10 +403,10 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	const nodeById = new Map(rows.map(row => [row.node.entry.id, row.node]));
 	const branches = branchRows(props.roots, nodeById, leafId);
 	const childOrder = new Map<TreeSelectorNode, readonly TreeSelectorNode[]>();
-	/** `node`'s children as rendered (the branch holding the current leaf first). */
+	/** `node`'s children, the branch its line goes on along first (see {@link continuingFirst}). */
 	const orderedChildren = (node: TreeSelectorNode): readonly TreeSelectorNode[] => {
 		let ordered = childOrder.get(node);
-		if (!ordered) childOrder.set(node, (ordered = activeFirst(node.children)));
+		if (!ordered) childOrder.set(node, (ordered = continuingFirst(node.children)));
 		return ordered;
 	};
 	const maxVisible = Math.max(
@@ -387,7 +435,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 			const stopped = message.stopReason && message.stopReason !== "stop" && message.stopReason !== "toolUse";
 			if (!joinTextContent(message.content).trim() && !stopped) return false;
 		}
-		const settings = SETTINGS_ENTRIES[entry.type] === true;
+		const settings = SETTINGS_ENTRIES[entry.type] === true && !shakeDeltaMarker(entry);
 		switch (filter()) {
 			case "user-only":
 				if (!isUserRequestEntry(entry)) return false;
@@ -529,7 +577,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 	/**
 	 * Branch targets in rendered order: for every fork (siblings under one
 	 * parent, or several roots), each branch's first visible row (its head, or
-	 * its first visible descendant when the filter hides the head), keyed by
+	 * the first visible row under it when the filter hides the head), keyed by
 	 * every raw branch head that leads to it.
 	 */
 	const branchTargets = computed(() => {
@@ -558,7 +606,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 				else byTarget.set(target.entry.id, { heads: [branch.entry.id], target });
 			}
 		};
-		addFork(activeFirst(props.roots));
+		addFork(continuingFirst(props.roots));
 		for (const row of rows) addFork(orderedChildren(row.node));
 		const ordered = [...byTarget.values()].sort(
 			(a, b) => visibleIndex.get(a.target.entry.id)! - visibleIndex.get(b.target.entry.id)!,
@@ -901,8 +949,10 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 			.map(part => rowText(part.t))
 			.join("");
 		const out: JSXNode[] = [];
-		if (entry.type === "message" || entry.type === "custom_message") {
-			// What `/copy` would take of the entry, shown as the transcript shows it.
+		const action = entry.type === "custom_message" ? compactionEntryLabel(entry, currentTheme().symbols) : undefined;
+		const isHandoff = "customType" in entry && entry.customType === "handoff";
+		if (entry.type === "message" || (entry.type === "custom_message" && (!action || isHandoff))) {
+			// Preview the unchanged clipboard content; marker-only entries below use their structured display label.
 			const target: Target = {
 				turnId: entry.id,
 				isUserTurn: isUserRequestEntry(entry),
@@ -910,7 +960,10 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 			};
 			const copy = targetCopy(target, collectBlocks(target));
 			out.push(
-				<text text={rowText(`${copy.label[0]!.toUpperCase()}${copy.label.slice(1)}`)} role="omp.picker.title" />,
+				<text
+					text={rowText(action ?? `${copy.label[0]!.toUpperCase()}${copy.label.slice(1)}`)}
+					role="omp.picker.title"
+				/>,
 			);
 			if (label) out.push(<text spans={[{ t: rowText(label), s: "warning" }]} />);
 			out.push(turnPreview(target, copy.content || parts));

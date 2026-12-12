@@ -354,6 +354,13 @@ export interface AgentPromptOptions {
 	toolChoice?: ToolChoice;
 }
 
+/** Controls a continuation without changing the model or the session's configured reasoning level. */
+export interface AgentContinueOptions {
+	queuedOnly?: boolean;
+	/** Apply to the first model dispatch only, and only if it still targets this model. */
+	firstRequestEffort?: { model: Model; effort: Effort };
+}
+
 /** Buffered Cursor exec-channel tool result waiting to be emitted after the assistant message. */
 interface CursorToolResultEntry {
 	toolResult: ToolResultMessage;
@@ -682,12 +689,16 @@ export class Agent {
 		this.#inheritedToolDescriptions = new InheritedToolDescriptions(this.normalizedTools(), owner);
 	}
 
-	#toolOptions(): NormalizeToolsOptions {
+	#toolOptions(model: Model | undefined = this.#state.model): NormalizeToolsOptions {
 		return {
 			injectIntent: this.#intentTracing,
 			intentDescription: this.#intentDescription,
 			pruneDescriptions: this.#pruneToolDescriptions,
 			inheritedDescriptions: this.#inheritedToolDescriptions,
+			supportsVideoRead:
+				model?.compat !== undefined &&
+				"supportsVideoRead" in model.compat &&
+				model.compat.supportsVideoRead === true,
 		};
 	}
 
@@ -970,19 +981,24 @@ export class Agent {
 	}
 
 	#toolsForModel(model: Model): AgentTool[] {
-		if (model.api !== "cursor-agent" || !this.#getCursorTools) return this.#state.tools;
+		const supportsVideoRead =
+			model.compat !== undefined && "supportsVideoRead" in model.compat && model.compat.supportsVideoRead === true;
+		const baseTools = supportsVideoRead
+			? this.#state.tools
+			: this.#state.tools.filter(tool => tool.native?.type !== "video_read");
+		if (model.api !== "cursor-agent" || !this.#getCursorTools) return baseTools;
 		const cursorTools = this.#getCursorTools();
-		if (cursorTools.length === 0) return this.#state.tools;
+		if (cursorTools.length === 0) return baseTools;
 
-		const names = new Set(this.#state.tools.map(tool => tool.name));
+		const names = new Set(baseTools.map(tool => tool.name));
 		let merged: AgentTool[] | undefined;
 		for (const tool of cursorTools) {
 			if (names.has(tool.name)) continue;
-			merged ??= this.#state.tools.slice();
+			merged ??= baseTools.slice();
 			merged.push(tool);
 			names.add(tool.name);
 		}
-		return merged ?? this.#state.tools;
+		return merged ?? baseTools;
 	}
 
 	/**
@@ -1850,12 +1866,12 @@ export class Agent {
 	 * Retry the current context or start a turn with queued input. Set `queuedOnly`
 	 * to drain the queue without making a model call on its own when nothing is delivered.
 	 */
-	continue(signal?: AbortSignal, options?: { queuedOnly?: boolean }): Promise<void> {
+	continue(signal?: AbortSignal, options?: AgentContinueOptions): Promise<void> {
 		// Queued-message hooks run before the loop and are this agent's work too.
 		return this.#inLogContext(() => this.#continue(signal, options));
 	}
 
-	async #continue(signal?: AbortSignal, options?: { queuedOnly?: boolean }) {
+	async #continue(signal?: AbortSignal, options?: AgentContinueOptions) {
 		if (this.#state.isStreaming) {
 			throw new AgentBusyError();
 		}
@@ -1905,7 +1921,7 @@ export class Agent {
 				if (literalTail === tail) throw new Error("Cannot continue from message role: assistant");
 			}
 
-			await this.#runLoop(undefined, undefined, signal, true);
+			await this.#runLoop(undefined, options, signal, true);
 		} finally {
 			this.#restoreUndeliveredQueuedMessages(continuationAbortController);
 			resolve();
@@ -1934,7 +1950,7 @@ export class Agent {
 	 */
 	async #runLoop(
 		messages?: AgentMessage[],
-		options?: AgentPromptOptions & { skipInitialSteeringPoll?: boolean },
+		options?: AgentPromptOptions & AgentContinueOptions & { skipInitialSteeringPoll?: boolean },
 		continuationSignal?: AbortSignal,
 		runStateClaimed = false,
 	) {
@@ -2068,6 +2084,8 @@ export class Agent {
 		};
 
 		let requestModel: Model | undefined;
+		let firstRequestEffort = options?.firstRequestEffort;
+		const retryTail = firstRequestEffort ? lastContextMessage(this.#state.messages) : undefined;
 		const config: AgentLoopConfig = {
 			model,
 			reasoning,
@@ -2170,7 +2188,16 @@ export class Agent {
 				requestModel = this.#state.model ?? model;
 				return requestModel;
 			},
-			getReasoning: () => this.#state.thinkingLevel,
+			getReasoning: () => {
+				const override = firstRequestEffort;
+				firstRequestEffort = undefined;
+				return override &&
+					override.model === requestModel &&
+					!this.#state.disableReasoning &&
+					lastContextMessage(this.#state.messages) === retryTail
+					? override.effort
+					: this.#state.thinkingLevel;
+			},
 			getDisableReasoning: () => this.#state.disableReasoning,
 			getServiceTier: this.#serviceTierResolver,
 			getSteeringMessages: async signal => {
