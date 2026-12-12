@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed X11 takeover and desktop input leaving a key or mouse button held for the whole X session when omp was killed mid-call; a watcher process now releases them ([#19531](https://github.com/can1357/oh-my-pi/pull/19531) by [@will-bogusz](https://github.com/will-bogusz))
+
 ## [19.5.1] - 2026-12-11
 
 ### Added
