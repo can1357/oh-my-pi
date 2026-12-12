@@ -539,7 +539,10 @@ export class MemoryOutboxQueue<E extends MemoryOutboxEvent, I> {
 	/** Resolves once every item of the call is durable; rejects, queueing nothing, when it cannot be. */
 	async enqueue(toolCallId: string, items: I[]): Promise<void> {
 		if (this.#closed) throw new Error(`${this.#options.label} retain queue is closed.`);
-		this.#pending += await this.#box.enqueue(this.#options.toEvents(toolCallId, items));
+		// Await first: `#pending += await …` reads the counter before publishing, so an overlapping
+		// enqueue's count would be overwritten and a drain in flight would not drain again for it.
+		const published = await this.#box.enqueue(this.#options.toEvents(toolCallId, items));
+		this.#pending += published;
 		if (this.#pending >= this.#options.flushBatchSize) {
 			void this.flush();
 			return;
