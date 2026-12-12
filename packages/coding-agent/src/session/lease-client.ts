@@ -87,8 +87,13 @@ class LeaseBridge {
 		// have published paths this realm has not received.
 	}
 
+	/** The daemon connection is gone; the daemon dropped every claim made through it. */
+	get lost(): boolean {
+		return Atomics.load(this.#state, 1) !== 0;
+	}
+
 	assertConnected(): void {
-		if (Atomics.load(this.#state, 1)) throw new Error("Session lease daemon connection was lost");
+		if (this.lost) throw new Error("Session lease daemon connection was lost");
 	}
 
 	request(request: LeaseRequest): boolean | boolean[] | null | undefined {
@@ -259,7 +264,8 @@ export function claimLease(
 				failed.delete(claim);
 				if (!failed.size) failedProfiles.delete(profile);
 			}
-			claim.client?.request({ method: "release", params: { profile, key } });
+			// A lost connection already released the claim daemon-side.
+			if (claim.client && !claim.client.lost) claim.client.request({ method: "release", params: { profile, key } });
 		},
 	};
 }

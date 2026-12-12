@@ -5284,20 +5284,26 @@ export interface SnapcompactRenderOptions {
 }
 
 /**
- * Start a detached Windows process outside this process's job objects.
+ * Start a detached process that does not belong to this process's tree.
  *
- * Like Bun's `detached` spawn, the child gets no console (`DETACHED_PROCESS`),
- * its own process group, and null stdio. Unlike it, the child also leaves
- * every job this process belongs to (`CREATE_BREAKAWAY_FROM_JOB`), so a
- * terminal host that terminates its job on close does not take the child
- * down. A job that forbids breakaway makes `CreateProcessW` fail with
- * `ERROR_ACCESS_DENIED`; the child is then started inside the job.
+ * Like Bun's `detached` spawn, the child gets its own session or process
+ * group and null stdio. Unlike it, the child also leaves this process's
+ * tree, so a host that tears down everything it spawned does not take the
+ * child down with this process:
+ * - Unix: a double fork. The intermediate child `setsid()`s, forks the real
+ *   child and exits, so the child is reparented to init (or the nearest
+ *   subreaper) instead of keeping this process as its PPID, which
+ *   PPID-walking tree killers follow regardless of sessions.
+ * - Windows: no console (`DETACHED_PROCESS`), and the child leaves every job
+ *   this process belongs to (`CREATE_BREAKAWAY_FROM_JOB`), so a terminal host
+ *   that terminates its job on close does not take it down. A job that
+ *   forbids breakaway makes `CreateProcessW` fail with `ERROR_ACCESS_DENIED`;
+ *   the child is then started inside the job.
  *
  * Returns the child's pid.
  *
  * # Errors
- * The spawn error, as a JS error whose `code` is errno-style; `ENOSYS` off
- * Windows.
+ * The spawn error, as a JS error whose `code` is errno-style.
  */
 export declare function spawnBreakaway(options: SpawnRawOptions): number
 
