@@ -35,7 +35,7 @@ import type {
 	UsageScope,
 	UsageWindow,
 } from "../usage";
-import { DAY_MS, parsePositiveTimestamp, usageStatus, WEEK_MS } from "./shared";
+import { buildUsageAmount, DAY_MS, parsePositiveTimestamp, usageStatus, WEEK_MS } from "./shared";
 
 const PROVIDER = "devin";
 // Seat management lives on the Cascade backend, never on the `api.devin.ai`
@@ -115,6 +115,34 @@ function devinCreditLimit(bucket: DevinCreditBucket, window: UsageWindow, scope:
 	};
 }
 
+/** ACU consumption against the plan-period cap for ACU-billed enterprise plans. */
+function devinAcuLimit(
+	planStatus: PlanStatus,
+	window: UsageWindow,
+	scope: UsageScope,
+	overageFunded: boolean,
+): UsageLimit | undefined {
+	const used = Number.isFinite(planStatus.acuConsumed) ? Math.max(0, planStatus.acuConsumed) : 0;
+	const limit =
+		Number.isFinite(planStatus.acuLimit) && planStatus.acuLimit > 0
+			? planStatus.acuLimit
+			: Number.isFinite(planStatus.primaryAcuLimit) && planStatus.primaryAcuLimit > 0
+				? planStatus.primaryAcuLimit
+				: undefined;
+	if (limit === undefined && used === 0) return undefined;
+	const remaining = limit !== undefined ? Math.max(0, limit - used) : undefined;
+	const amount = buildUsageAmount({ used, limit, remaining, unit: "credits" });
+	const status = usageStatus(amount.usedFraction);
+	return {
+		id: "devin:acu",
+		label: "ACU",
+		scope: { ...scope, windowId: window.id },
+		window,
+		amount,
+		status: status === "exhausted" && overageFunded ? "warning" : status,
+	};
+}
+
 interface DevinQuotaWindow {
 	id: "daily" | "weekly";
 	label: string;
@@ -179,10 +207,12 @@ function buildDevinReport(response: GetUserStatusResponse): UsageReport | null {
 	// `GetUserStatusResponse.plan_info` is the authoritative copy; the one nested
 	// under `plan_status` is the same message and only fills in for older servers.
 	const plan = response.planInfo ?? planStatus?.planInfo;
+	const topDevinInfo = plan?.devinInfo;
+	const nestedDevinInfo = planStatus?.planInfo?.devinInfo;
 	const email = userStatus.email.trim() || undefined;
 	const accountId = userStatus.userId.trim() || undefined;
-	const orgId = plan?.devinInfo?.orgId.trim() || userStatus.teamId.trim() || undefined;
-	const orgName = plan?.devinInfo?.accountDisplayName.trim() || undefined;
+	const orgId = topDevinInfo?.orgId.trim() || nestedDevinInfo?.orgId.trim() || userStatus.teamId.trim() || undefined;
+	const orgName = topDevinInfo?.accountDisplayName.trim() || nestedDevinInfo?.accountDisplayName.trim() || undefined;
 	const planName = plan?.planName.trim() || devinTierLabel(plan?.teamsTier ?? userStatus.teamsTier);
 
 	const scope: UsageScope = {
@@ -195,6 +225,7 @@ function buildDevinReport(response: GetUserStatusResponse): UsageReport | null {
 	const limits: UsageLimit[] = [];
 	if (planStatus) {
 		const planWindow = devinPlanWindow(planStatus);
+		const overageFunded = planStatus.overageBalanceMicros > 0n;
 		const buckets: DevinCreditBucket[] = [
 			{
 				id: "prompt",
@@ -222,6 +253,8 @@ function buildDevinReport(response: GetUserStatusResponse): UsageReport | null {
 			const limit = devinCreditLimit(bucket, planWindow, scope);
 			if (limit) limits.push(limit);
 		}
+		const acuLimit = devinAcuLimit(planStatus, planWindow, scope, overageFunded);
+		if (acuLimit) limits.push(acuLimit);
 		const quotas: DevinQuotaWindow[] = [
 			{
 				id: "daily",
@@ -242,7 +275,6 @@ function buildDevinReport(response: GetUserStatusResponse): UsageReport | null {
 				hidden: plan?.hideWeeklyQuota === true,
 			},
 		];
-		const overageFunded = planStatus.overageBalanceMicros > 0n;
 		for (const quota of quotas) {
 			if (devinQuotaApplies(quota, plan)) limits.push(devinQuotaLimit(quota, scope, overageFunded));
 		}
@@ -314,7 +346,8 @@ async function fetchDevinUsage(params: UsageFetchParams, ctx: UsageFetchContext)
 
 export const devinUsageProvider: UsageProvider = {
 	id: PROVIDER,
-	cacheVersion: 1,
+	// v2: ACU-billed accounts report devin:acu and fall back to planStatus.planInfo.devinInfo.
+	cacheVersion: 2,
 	fetchUsage: fetchDevinUsage,
 	supports: params => params.provider === PROVIDER && devinCredential(params.credential) !== undefined,
 	validatesCredentials: true,
