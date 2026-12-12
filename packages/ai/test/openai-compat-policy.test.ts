@@ -106,6 +106,23 @@ describe("OpenAI compat policy", () => {
 		expect(responses.reasoning as unknown).toEqual({ enabled: false });
 	});
 
+	it("keeps a learned OpenRouter off switch on the plain reasoning_effort field (#22021)", () => {
+		// Capability probing can learn `reasoning: { enabled: false }` on a host whose
+		// enabled dialect is still plain OpenAI. The off switch must not drag the
+		// Responses-style nested object onto an effort request.
+		const model = compatModel("openai-completions", {
+			thinkingFormat: "openai",
+			reasoningDisableMode: "openrouter-enabled-false",
+		});
+		const params = chatParams();
+		applyChatCompletionsCompatPolicy(
+			params,
+			resolveOpenAICompatPolicy(model, { endpoint: "chat-completions", reasoning: Effort.Low }),
+		);
+		expect(params.reasoning).toBeUndefined();
+		expect(params.reasoning_effort).toBe("low");
+	});
+
 	it("omits effort for both wire adapters from one catalog flag", () => {
 		const { chat, responses } = applyBoth({ omitReasoningEffort: true }, { reasoning: Effort.High });
 		expect(chat.reasoning_effort).toBeUndefined();

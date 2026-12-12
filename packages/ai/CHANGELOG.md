@@ -82,6 +82,7 @@
 - Fixed OpenRouter Gemini dropping text that accompanies structured tool output.
 - Switching to Claude no longer replays another model’s reasoning as assistant text, preventing reasoning-extraction refusals.
 - Google, OpenAI, and Anthropic HTTP errors are clearer when the server returns HTML. omp now retries transient Cloudflare 520–524 errors, malformed Gemini responses before output begins, and connection resets in Google streams ([#21799](https://github.com/can1357/oh-my-pi/pull/21799) by [@asuffield](https://github.com/asuffield)).
+- OpenAI-compatible Chat Completions keeps effort requests on `reasoning_effort` instead of the Responses-style nested `reasoning` object, including when reasoning is mandatory ([#22021](https://github.com/can1357/oh-my-pi/issues/22021))
 
 ## [19.4.9] - 2026-12-08
 
