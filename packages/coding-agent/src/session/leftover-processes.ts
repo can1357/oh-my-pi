@@ -137,8 +137,7 @@ export class LeftoverProcessTracker {
 
 	/**
 	 * Leftover roots outside `excludedPids` and the running jobs' processes. A running job keeps starting externals (a
-	 * watcher loop's `sleep`), so its pids are read right before the scan and again once the process table is read,
-	 * both before roots are chosen: one it started in between, or under a wrapper it started then, is left out too.
+	 * watcher loop's `sleep`), so sample its pids before the scan and after each lookup, including ancestry.
 	 */
 	#listOutsideJobs(sessionId: string, excludedPids: readonly number[]): Promise<LeftoverProcess[]> {
 		return listLeftoverProcesses(

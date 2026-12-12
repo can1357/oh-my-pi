@@ -50,9 +50,8 @@ export interface LeftoverProcess {
  * service units) or a process that detached itself in their tree. A held process the shell's
  * `nohup` started is `nohup` even though that `nohup` leaves SIGHUP unmasked.
  *
- * `excludedAfterScan` is read once the process table is collected and joins `excludedPids`
- * before any root is chosen: pids that keep changing (a running job's externals) and were
- * started during the scan go through the same ancestry checks as the rest.
+ * `excludedAfterScan` supplements `excludedPids` after the process scan and each ancestry
+ * batch. A running job can publish new externals during any of those waits.
  */
 export async function listLeftoverProcesses(
 	sessionId: string,
@@ -82,6 +81,7 @@ export async function listLeftoverProcesses(
 		const attempted = new Set<number>();
 		const frontier = new Set<number>(excluded);
 		for (const ppid of known.values()) if (ppid > 1 && !known.has(ppid)) frontier.add(ppid);
+		let tracedLateJobs = false;
 		while (frontier.size > 0) {
 			const batch = [...frontier];
 			frontier.clear();
@@ -90,6 +90,13 @@ export async function listLeftoverProcesses(
 				known.set(proc.pid, proc.ppid);
 				realPpids.set(proc.pid, proc.ppid);
 				if (proc.ppid > 1 && !known.has(proc.ppid) && !attempted.has(proc.ppid)) frontier.add(proc.ppid);
+			}
+			for (const pid of excludedAfterScan()) excluded.add(pid);
+			// The candidate walk already covers their wrappers. Walk one late set of job roots
+			// too, to protect tagged parents, but never let a busy job keep reseeding the walk.
+			if (frontier.size === 0 && !tracedLateJobs) {
+				tracedLateJobs = true;
+				for (const pid of excluded) if (!known.has(pid) && !attempted.has(pid)) frontier.add(pid);
 			}
 		}
 	}
@@ -198,5 +205,5 @@ export function leftoverRoots(
 
 /** SIGKILL all owned, unregistered leftover families, irrespective of SIGHUP disposition. */
 export function killLeftoverProcesses(leftovers: readonly LeftoverProcess[]): number {
-	return leftovers.length ? killProcessFamily(leftovers.map(proc => proc.pid)) : 0;
+	return leftovers.length ? killProcessFamily(leftovers) : 0;
 }

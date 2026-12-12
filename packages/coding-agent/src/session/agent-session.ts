@@ -15028,15 +15028,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			const owner = this.#eval.getKernelOwnerId();
 			return this.hasPostPromptWork || livePythonKernelsOwnedBy(owner).length > 0 || hasVmContextOwnedBy(owner);
 		};
-		// A sibling can cancel the freeze or a writer can start while the process table is being read.
-		if (
-			hasWriter() ||
-			(await listLeftoverProcesses(this.sessionId, heldShellProcesses(this.sessionId), [], () => [])).length ||
-			!ready() ||
-			hasWriter()
-		) {
+		const refuseWriter = (): never => {
 			throw new Error(`Cannot freeze session ${this.sessionId}: an independent writer is still running`);
-		}
+		};
+		if (hasWriter()) refuseWriter();
+		const leftovers = await untilAborted(signal, () =>
+			listLeftoverProcesses(this.sessionId, heldShellProcesses(this.sessionId), [], () => []),
+		);
+		// A sibling can cancel the freeze or a writer can start while the process table is being read.
+		if (!ready() || leftovers.length || hasWriter()) refuseWriter();
 		if (this.#asyncJobManager && !this.#moveJobsHeld) {
 			this.#asyncJobManager.freezeProjectJobs(this.#agentId);
 			this.#moveJobsHeld = true;

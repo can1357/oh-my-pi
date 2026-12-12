@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use napi::{
 	Env, JsString, Result,
-	bindgen_prelude::{PromiseRaw, Unknown},
+	bindgen_prelude::{Either, PromiseRaw, Unknown},
 };
 use napi_derive::napi;
 use omp_shell::proctree::{self as core_process, ProcessStatus as CoreProcessStatus};
@@ -381,26 +381,33 @@ pub fn process_output_files(pid: i32) -> ProcessOutputFiles {
 	ProcessOutputFiles { stdout: scan::output_file(pid, 1), stderr: scan::output_file(pid, 2) }
 }
 
-/// SIGKILL every process of the family of `pids`; returns the number
-/// signalled.
+/// A root from a process scan, including its start time in epoch milliseconds.
+#[napi(object)]
+pub struct ProcessIdentity {
+	pub pid:        i32,
+	pub started_at: f64,
+}
+
+/// SIGKILL the families of `roots`; returns the number signalled.
+/// Pass a scanned identity instead of a bare pid to skip a reused pid.
 ///
 /// One process-table snapshot, the ppid walk plus every group/session a
 /// member leads, then SIGCONT the stopped ones. Windows kills each pid's tree.
-#[napi]
-pub fn kill_process_family(pids: Vec<i32>) -> Result<u32> {
-	scan::kill_family(&pids).map_err(|err| napi::Error::from_reason(err.to_string()))
+#[napi(ts_args_type = "roots: ReadonlyArray<number | ProcessIdentity>")]
+pub fn kill_process_family(roots: Vec<Either<i32, ProcessIdentity>>) -> Result<u32> {
+	scan::kill_family(&roots).map_err(|err| napi::Error::from_reason(err.to_string()))
 }
 
 /// Environment-tagged process scans and family kills over the shell's
 /// process table.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod scan {
-	use std::io;
+	use std::{cell::LazyCell, io};
 
 	use omp_builtins::proc_sys;
 	use omp_shell::sys::proc::{self, ProcInfo, ProcState};
 
-	use super::TaggedProcess;
+	use super::{Either, ProcessIdentity, TaggedProcess};
 
 	pub fn with_env_prefix(name: &str, prefix: &str) -> io::Result<Vec<TaggedProcess>> {
 		let me = std::process::id() as i32;
@@ -460,13 +467,27 @@ mod scan {
 			.ok()
 	}
 
-	pub fn kill_family(pids: &[i32]) -> io::Result<u32> {
+	pub fn kill_family(requested: &[Either<i32, ProcessIdentity>]) -> io::Result<u32> {
 		let table = proc::list()?;
+		let epoch_ms = LazyCell::new(super::start_to_epoch_ms);
 		let roots: Vec<ProcInfo> = table
 			.iter()
-			.filter(|p| pids.contains(&p.pid))
+			.filter(|p| {
+				requested.iter().any(|root| match root {
+					Either::A(pid) => p.pid == *pid,
+					Either::B(id) => {
+						p.pid == id.pid
+							&& epoch_ms
+								.as_ref()
+								.is_some_and(|ms| ms(p.start) == id.started_at)
+					},
+				})
+			})
 			.cloned()
 			.collect();
+		if roots.is_empty() {
+			return Ok(0);
+		}
 		let members = proc::family(&table, &roots);
 		Ok(u32::try_from(proc::signal_each(&members, libc::SIGKILL)).unwrap_or(u32::MAX))
 	}
@@ -478,7 +499,7 @@ mod scan {
 mod scan {
 	use std::io;
 
-	use super::{TaggedProcess, core_process};
+	use super::{Either, ProcessIdentity, TaggedProcess, core_process, start_time_ms};
 
 	#[allow(clippy::unnecessary_wraps, reason = "matches the Unix scan, which can fail")]
 	pub const fn with_env_prefix(_name: &str, _prefix: &str) -> io::Result<Vec<TaggedProcess>> {
@@ -500,10 +521,14 @@ mod scan {
 	}
 
 	#[allow(clippy::unnecessary_wraps, reason = "matches the Unix kill, which can fail")]
-	pub fn kill_family(pids: &[i32]) -> io::Result<u32> {
-		Ok(pids
+	pub fn kill_family(roots: &[Either<i32, ProcessIdentity>]) -> io::Result<u32> {
+		Ok(roots
 			.iter()
-			.filter_map(|&pid| core_process::Process::from_pid(pid))
+			.filter_map(|root| match root {
+				Either::A(pid) => core_process::Process::from_pid(*pid),
+				Either::B(id) => core_process::Process::from_pid(id.pid)
+					.filter(|_| start_time_ms(id.pid) == Some(id.started_at)),
+			})
 			.map(|process| process.kill_tree(None))
 			.sum())
 	}
@@ -521,8 +546,8 @@ mod tests {
 	use omp_shell::sys::proc::{self, ProcState};
 
 	use super::{
-		TaggedProcess, kill_process_family, list_processes_with_env_prefix, process_info,
-		process_output_files,
+		Either, ProcessIdentity, TaggedProcess, kill_process_family, list_processes_with_env_prefix,
+		process_info, process_output_files,
 	};
 
 	const TAG: &str = "OMP_PS_TEST_TAG";
@@ -761,7 +786,10 @@ wait"#,
 		assert!(parent.ignores_hangup && !child.ignores_hangup && !plain.ignores_hangup);
 		assert_eq!(child.ppid, parent.pid);
 		assert_eq!((parent.ppid, plain.ppid), (root, root));
-		assert_eq!(kill_process_family(vec![root]).unwrap(), 4);
+		let started_at = process_info(vec![root]).unwrap()[0].started_at;
+		let stale = ProcessIdentity { pid: root, started_at: started_at - 1.0 };
+		assert_eq!(kill_process_family(vec![Either::B(stale)]).unwrap(), 0);
+		assert_eq!(kill_process_family(vec![Either::A(root)]).unwrap(), 4);
 		assert!(gone(plain.pid) && gone(parent.pid) && gone(child.pid));
 	}
 

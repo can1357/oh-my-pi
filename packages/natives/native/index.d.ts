@@ -3417,13 +3417,13 @@ export declare enum KeyEventType {
 }
 
 /**
- * SIGKILL every process of the family of `pids`; returns the number
- * signalled.
+ * SIGKILL the families of `roots`; returns the number signalled.
+ * Pass a scanned identity instead of a bare pid to skip a reused pid.
  *
  * One process-table snapshot, the ppid walk plus every group/session a
  * member leads, then SIGCONT the stopped ones. Windows kills each pid's tree.
  */
-export declare function killProcessFamily(pids: Array<number>): number
+export declare function killProcessFamily(roots: ReadonlyArray<number | ProcessIdentity>): number
 
 /**
  * Matches of one [`LineMatcher::match_lines`] call, column-wise.
@@ -4088,6 +4088,12 @@ export interface PredictedWord {
   suffix: string
   /** Engine-calibrated probability that `suffix` is exactly right. */
   confidence: number
+}
+
+/** A root from a process scan, including its start time in epoch milliseconds. */
+export interface ProcessIdentity {
+  pid: number
+  startedAt: number
 }
 
 /**
