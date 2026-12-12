@@ -180,6 +180,88 @@ function ensureDisplayPathSync(blobPath: string, displayPath: string, data: Buff
 	writeFileAtomicSync(displayPath, data);
 }
 
+/** Directory under the blob store holding append-only packs: `packs/<16-hex>.zpack`. */
+export const BLOB_PACKS_DIR = "packs";
+export const BLOB_PACK_PREFIX = "blobpack:";
+/**
+ * `blobpack:<pack>:<offset>:<length>:<sha256>`: the zstd frame at `offset`/`length` of
+ * `packs/<pack>.zpack`, whose decompressed bytes hash to `sha256`.
+ */
+export const BLOB_PACK_REF_RE = /\bblobpack:([0-9a-f]{16}):(\d{1,15}):(\d{1,15}):([a-f0-9]{64})\b/g;
+export const BLOB_PACK_FILE_RE = /^([0-9a-f]{16})\.zpack$/;
+const BLOB_PACK_EXACT_RE = /^blobpack:([0-9a-f]{16}):(\d{1,15}):(\d{1,15}):([a-f0-9]{64})$/;
+const BLOB_PACK_MAGIC = Buffer.from("OMPPACK1");
+/** A writer starts a new pack past this size, so no single file grows without bound. */
+const BLOB_PACK_ROTATE_BYTES = 64 * 1024 * 1024;
+const BLOB_PACK_ZSTD_LEVEL = 3;
+/** Largest frame a ref may name; a record is one shell trace, far below this. */
+const BLOB_PACK_MAX_FRAME_BYTES = 1024 * 1024 * 1024;
+
+export interface BlobPackRef {
+	pack: string;
+	offset: number;
+	length: number;
+	hash: string;
+}
+
+/** Parse a `blobpack:` reference; null for anything else, so a path never escapes the packs dir. */
+export function parseBlobPackRef(value: unknown): BlobPackRef | null {
+	if (typeof value !== "string" || !value.startsWith(BLOB_PACK_PREFIX)) return null;
+	const match = BLOB_PACK_EXACT_RE.exec(value);
+	if (!match) return null;
+	const offset = Number(match[2]);
+	const length = Number(match[3]);
+	// A frame never exceeds one buffer; a larger length is a damaged ref, not a read to attempt.
+	if (offset < BLOB_PACK_MAGIC.length || length === 0 || length > BLOB_PACK_MAX_FRAME_BYTES) return null;
+	return { pack: match[1]!, offset, length, hash: match[4]! };
+}
+
+/** The record bytes of a stored pack frame; null unless it decompresses to the ref's sha256. */
+export function decodeBlobPackFrame(ref: BlobPackRef, frame: Uint8Array): Buffer | null {
+	let data: Buffer;
+	try {
+		data = Buffer.from(Bun.zstdDecompressSync(frame));
+	} catch {
+		return null;
+	}
+	return blobHash(data, undefined) === ref.hash ? data : null;
+}
+
+export function isBlobPackRef(value: unknown): value is string {
+	return parseBlobPackRef(value) !== null;
+}
+
+/** Pack file path for `name` under the blob store `dir`. */
+export function blobPackPath(dir: string, name: string): string {
+	return path.join(dir, BLOB_PACKS_DIR, `${name}.zpack`);
+}
+
+interface WritablePack {
+	name: string;
+	path: string;
+	size: number;
+	/** Records already in this pack, by content hash. */
+	refs: Map<string, string>;
+}
+
+/**
+ * Append `frame` at the end of `pack`. False when the file under the pack's path is not the one
+ * this writer has been filling (removed, or recreated empty), so the frame is not at the
+ * tracked offset; the caller moves to a new pack.
+ */
+function appendPackFrame(pack: WritablePack, frame: Uint8Array): boolean {
+	const fd = fs.openSync(pack.path, "a");
+	try {
+		for (let written = 0; written < frame.length;) {
+			written += fs.writeSync(fd, frame, written, frame.length - written);
+		}
+		const stat = fs.fstatSync(fd);
+		return stat.nlink > 0 && stat.size === pack.size + frame.length;
+	} finally {
+		fs.closeSync(fd);
+	}
+}
+
 export class BlobStore {
 	constructor(readonly dir: string) {}
 
@@ -290,6 +372,128 @@ export class BlobStore {
 		} catch {
 			return false;
 		}
+	}
+
+	#pack?: WritablePack;
+
+	/**
+	 * Store `data` as one zstd frame appended to this store's current pack and return its
+	 * `blobpack:` reference. Packs hold many small records in a few files, where
+	 * {@link putSync} would write one file per record. Returns once the frame is in the
+	 * kernel page cache, so a session line written afterwards never references bytes
+	 * that are not there.
+	 */
+	putPackedSync(data: Buffer): string {
+		const hash = blobHash(data, undefined);
+		let frame: Uint8Array | undefined;
+		// A second attempt only follows a pack that `omp gc` removed under this writer.
+		for (let attempt = 0; attempt < 2; attempt++) {
+			const pack = this.#writablePack();
+			const known = pack.refs.get(hash);
+			if (known) {
+				// A ref reused for a line written now must keep its pack past `omp gc`'s write grace,
+				// as {@link putSync} refreshes a reused blob; a pack gone or cut short starts over.
+				const stored = fs.statSync(pack.path, { throwIfNoEntry: false });
+				if (stored && stored.size >= pack.size && touchReusedBlobSync(pack.path, stored.mtimeMs)) return known;
+				this.#pack = undefined;
+				continue;
+			}
+			frame ??= Bun.zstdCompressSync(data, { level: BLOB_PACK_ZSTD_LEVEL });
+			let landed: boolean;
+			try {
+				landed = appendPackFrame(pack, frame);
+			} catch (err) {
+				// A partial append leaves the size unknown: later records go to a new pack.
+				this.#pack = undefined;
+				throw err;
+			}
+			if (!landed) {
+				this.#pack = undefined;
+				continue;
+			}
+			const ref = `${BLOB_PACK_PREFIX}${pack.name}:${pack.size}:${frame.length}:${hash}`;
+			pack.size += frame.length;
+			pack.refs.set(hash, ref);
+			return ref;
+		}
+		throw new Error(`Blob pack in ${this.dir} was removed while writing`);
+	}
+
+	/**
+	 * Bytes of a `blobpack:` record; null when the ref is malformed, its pack is gone or
+	 * short, or the frame does not decompress to the recorded hash.
+	 */
+	getPackedSync(ref: string): Buffer | null {
+		const parsed = parseBlobPackRef(ref);
+		if (!parsed) return null;
+		const frame = this.#readPackFrame(parsed);
+		if (!frame) return null;
+		const data = decodeBlobPackFrame(parsed, frame);
+		if (!data) logger.warn("Blob pack record does not decode to its sha256", { ref });
+		return data;
+	}
+
+	/** The stored (compressed) frame of a `blobpack:` record, for copying it elsewhere unchanged. */
+	getPackFrameSync(ref: string): Buffer | null {
+		const parsed = parseBlobPackRef(ref);
+		return parsed ? this.#readPackFrame(parsed) : null;
+	}
+
+	/**
+	 * Put a frame copied from another machine back at its ref's offset, so the ref resolves here.
+	 * The caller verified it with {@link decodeBlobPackFrame}. A pack holding the same bytes there
+	 * already is left alone; the rest of a recreated pack stays a hole.
+	 */
+	restorePackFrameSync(ref: string, frame: Uint8Array): void {
+		const parsed = parseBlobPackRef(ref);
+		if (!parsed || frame.length !== parsed.length) throw new Error(`Invalid blob pack frame for ${ref}`);
+		const existing = this.#readPackFrame(parsed);
+		if (existing?.equals(frame)) return;
+		const file = blobPackPath(this.dir, parsed.pack);
+		fs.mkdirSync(path.dirname(file), { recursive: true });
+		const fd = fs.openSync(file, fs.existsSync(file) ? "r+" : "w+");
+		try {
+			fs.writeSync(fd, BLOB_PACK_MAGIC, 0, BLOB_PACK_MAGIC.length, 0);
+			for (let written = 0; written < frame.length;) {
+				written += fs.writeSync(fd, frame, written, frame.length - written, parsed.offset + written);
+			}
+		} finally {
+			fs.closeSync(fd);
+		}
+	}
+
+	#readPackFrame(parsed: BlobPackRef): Buffer | null {
+		let fd: number;
+		try {
+			fd = fs.openSync(blobPackPath(this.dir, parsed.pack), "r");
+		} catch (err) {
+			if (isEnoent(err)) return null;
+			throw err;
+		}
+		const frame = Buffer.allocUnsafe(parsed.length);
+		try {
+			return fs.readSync(fd, frame, 0, parsed.length, parsed.offset) === parsed.length ? frame : null;
+		} finally {
+			fs.closeSync(fd);
+		}
+	}
+
+	/** The pack appends go to; a new one past the rotation size or after the last was lost. */
+	#writablePack(): WritablePack {
+		const current = this.#pack;
+		if (current && current.size < BLOB_PACK_ROTATE_BYTES) return current;
+		const name = Snowflake.next();
+		const file = blobPackPath(this.dir, name);
+		try {
+			fs.writeFileSync(file, BLOB_PACK_MAGIC, { flag: "wx" });
+		} catch (err) {
+			if (!isEnoent(err)) throw err;
+			fs.mkdirSync(path.dirname(file), { recursive: true });
+			fs.writeFileSync(file, BLOB_PACK_MAGIC, { flag: "wx" });
+		}
+		const pack = { name, path: file, size: BLOB_PACK_MAGIC.length, refs: new Map<string, string>() };
+		this.#pack = pack;
+		return pack;
 	}
 }
 

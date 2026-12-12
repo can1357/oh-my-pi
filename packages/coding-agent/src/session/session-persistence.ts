@@ -1,12 +1,14 @@
 import type { CursorHistoryPayload } from "@oh-my-pi/pi-ai";
 import { isAnthropicServerToolHistoryBlock } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
-import { countNewlines, isRecord, stringifyJson } from "@oh-my-pi/pi-utils";
+import { countNewlines, isRecord, logger, stringifyJson } from "@oh-my-pi/pi-utils";
+import { isShellTrace } from "@oh-my-pi/pi-wire";
 import { PRESERVE_KEY as SNAPCOMPACT_PRESERVE_KEY } from "@oh-my-pi/snapcompact";
 import {
 	type BlobStore,
 	externalizeImageDataSync,
 	externalizeImageDataUrlSync,
 	isAudioDataUrl,
+	isBlobPackRef,
 	isBlobRef,
 	isImageDataUrl,
 } from "./blob-store";
@@ -209,6 +211,125 @@ function externalizeCursorHistoryRecords(entry: FileEntry, blobStore: BlobStore)
 export function forgetExternalizedBlobs(blobStore: BlobStore): void {
 	externalizedImageRefs.delete(blobStore);
 	externalizedCursorHistories.delete(blobStore);
+	externalizedShellTraces.delete(blobStore);
+}
+
+/** Packed refs of live shell traces, per blob store, so a rewrite does not pack the same trace again. */
+const externalizedShellTraces = new WeakMap<BlobStore, WeakMap<object, string>>();
+
+/** Lazy `details.trace` accessors the loader installed, by the `details` object holding them. */
+const lazyShellTraces = new WeakMap<object, { ref: string; get: () => unknown }>();
+
+function rememberShellTraceRef(blobStore: BlobStore, trace: object, ref: string): void {
+	let memo = externalizedShellTraces.get(blobStore);
+	if (!memo) {
+		memo = new WeakMap();
+		externalizedShellTraces.set(blobStore, memo);
+	}
+	memo.set(trace, ref);
+}
+
+/**
+ * True for `holder[key]` being a trace accessor {@link installLazyShellTraces} installed: walkers
+ * that scan every field skip it, so they do not read the trace back from its pack.
+ */
+export function isUnreadShellTrace(holder: object, key: string): boolean {
+	if (key !== "trace") return false;
+	const lazy = lazyShellTraces.get(holder);
+	return lazy !== undefined && Object.getOwnPropertyDescriptor(holder, key)?.get === lazy.get;
+}
+
+/**
+ * The `blobpack:` ref a tool result's shell trace persists as; undefined keeps the trace inline.
+ * A trace the loader installed keeps its ref without being read.
+ */
+function shellTraceRef(details: Record<string, unknown>, blobStore: BlobStore): string | undefined {
+	const lazy = lazyShellTraces.get(details);
+	if (lazy && isUnreadShellTrace(details, "trace")) return lazy.ref;
+	const trace = details.trace;
+	if (isBlobPackRef(trace)) return trace;
+	if (!isShellTrace(trace)) return undefined;
+	const cached = externalizedShellTraces.get(blobStore)?.get(trace);
+	if (cached) return cached;
+	const json = JSON.stringify(trace);
+	if (json.length < BLOB_EXTERNALIZE_THRESHOLD) return undefined;
+	const ref = blobStore.putPackedSync(Buffer.from(json, "utf8"));
+	rememberShellTraceRef(blobStore, trace, ref);
+	return ref;
+}
+
+/**
+ * Move a tool result's shell visualization trace (`details.trace`, up to about a megabyte per bash
+ * call) into a blob pack, keeping its `blobpack:` ref in the line. {@link installLazyShellTraces}
+ * reads it back when a replay first asks for it.
+ */
+function externalizeShellTrace(entry: FileEntry, blobStore: BlobStore): FileEntry {
+	if (entry.type !== "message" || entry.message.role !== "toolResult") return entry;
+	const details: unknown = entry.message.details;
+	if (!isRecord(details) || !Object.hasOwn(details, "trace")) return entry;
+	const ref = shellTraceRef(details, blobStore);
+	if (ref === undefined) return entry;
+	// Copy key by key: a spread would read the lazy accessor this keeps unread.
+	const persisted: Record<string, unknown> = {};
+	for (const key of Object.keys(details)) persisted[key] = key === "trace" ? ref : details[key];
+	return { ...entry, message: { ...entry.message, details: persisted } };
+}
+
+/**
+ * Turn each persisted `details.trace` ref in `entries` into an accessor that reads the trace from
+ * its pack on first use, so loading a session does not read every bash trace it holds. A record
+ * that is gone reads as no trace: the card draws the plain command.
+ */
+export function installLazyShellTraces(entries: readonly FileEntry[], blobStore: BlobStore): void {
+	for (const entry of entries) {
+		if (entry.type !== "message" || entry.message.role !== "toolResult") continue;
+		const details: unknown = entry.message.details;
+		if (!isRecord(details) || lazyShellTraces.has(details)) continue;
+		const ref = details.trace;
+		if (!isBlobPackRef(ref)) continue;
+		let loaded = false;
+		let warned = false;
+		let trace: unknown;
+		const unavailable = (error?: unknown): undefined => {
+			if (!warned) {
+				warned = true;
+				logger.warn("Stored shell trace is unavailable; rendering without visualization", {
+					ref,
+					...(error === undefined ? {} : { error: String(error) }),
+				});
+			}
+			return undefined;
+		};
+		// A property read must not throw: a failed read (EMFILE, EIO) reads as no trace and is retried
+		// on the next access; only a definite answer (the trace, or a record that is gone) is kept.
+		const get = (): unknown => {
+			if (loaded) return trace;
+			let data: Buffer | null;
+			try {
+				data = blobStore.getPackedSync(ref);
+			} catch (error) {
+				return unavailable(error);
+			}
+			loaded = true;
+			if (!data) return unavailable();
+			try {
+				trace = JSON.parse(data.toString("utf8"));
+			} catch (error) {
+				return unavailable(error);
+			}
+			if (isRecord(trace)) rememberShellTraceRef(blobStore, trace, ref);
+			return trace;
+		};
+		Object.defineProperty(details, "trace", {
+			configurable: true,
+			enumerable: true,
+			get,
+			set(value: unknown) {
+				Object.defineProperty(details, "trace", { value, writable: true, enumerable: true, configurable: true });
+			},
+		});
+		lazyShellTraces.set(details, { ref, get });
+	}
 }
 
 /** True for the snapcompact archive slot, `preserveData[PRESERVE_KEY]`. */
@@ -719,8 +840,11 @@ function stripWaitBashWidgets(entry: FileEntry): FileEntry {
 
 export function prepareEntryForPersistence(entry: FileEntry, blobStore: BlobStore): FileEntry {
 	if (entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE) return entry;
-	const projected = externalizeCursorHistoryRecords(
-		stripWaitBashWidgets(stripSpilledMcpStructuredContent(stripReplayedReasoningSignatures(entry))),
+	const projected = externalizeShellTrace(
+		externalizeCursorHistoryRecords(
+			stripWaitBashWidgets(stripSpilledMcpStructuredContent(stripReplayedReasoningSignatures(entry))),
+			blobStore,
+		),
 		blobStore,
 	);
 	try {

@@ -28,7 +28,15 @@ import {
 import { Settings } from "../config/settings";
 import type { Setting } from "../config/registry";
 
-import { BLOB_HASH_RE, BLOB_STAGING_RE, blobStagingPath } from "../session/blob-store";
+import {
+	BLOB_HASH_RE,
+	BLOB_PACK_FILE_RE,
+	BLOB_PACK_PREFIX,
+	BLOB_PACK_REF_RE,
+	BLOB_PACKS_DIR,
+	BLOB_STAGING_RE,
+	blobStagingPath,
+} from "../session/blob-store";
 import { listSessionsReadOnly, type SessionInfo, type SessionStatus } from "../session/session-listing";
 import { parseTerminalBreadcrumb } from "../session/session-paths";
 import {
@@ -469,7 +477,7 @@ async function collectReferencedBlobHashes(
 	sessionRoots: string[],
 	exactSessionFiles: string[],
 	track: ProgressTracker,
-): Promise<Set<string>> {
+): Promise<{ hashes: Set<string>; packs: Set<string> }> {
 	const files = new Map<string, string>();
 	const decoder = new TextDecoder();
 	for (const root of sessionRoots) {
@@ -486,16 +494,20 @@ async function collectReferencedBlobHashes(
 	}
 
 	const hashes = new Set<string>();
+	const packs = new Set<string>();
 	for (const file of track.each("Scanning transcripts for blob refs", [...files.values()])) {
 		// Keep raw-text matching: recoverable malformed records can still own blobs.
 		await scanSessionLinesIfPresent(file, line => {
-			for (const match of decoder.decode(line).matchAll(BLOB_REF_RE)) {
+			const text = decoder.decode(line);
+			for (const match of text.matchAll(BLOB_REF_RE)) {
 				const hash = match[1]?.toLowerCase();
 				if (hash && BLOB_HASH_RE.test(hash)) hashes.add(hash);
 			}
+			if (!text.includes(BLOB_PACK_PREFIX)) return;
+			for (const match of text.matchAll(BLOB_PACK_REF_RE)) packs.add(match[1]!);
 		});
 	}
-	return hashes;
+	return { hashes, packs };
 }
 
 /**
@@ -546,6 +558,33 @@ async function collectBreadcrumbSessionFiles(breadcrumbDir: string): Promise<str
 		files.set(normalizePathForComparison(sessionFile), sessionFile);
 	}
 	return [...files.values()];
+}
+
+interface PackCandidate {
+	name: string;
+	path: string;
+	bytes: number;
+	mtimeMs: number;
+}
+
+/** Blob packs (`<blobDir>/packs/<name>.zpack`), each referenced as a whole. */
+async function collectPackCandidates(blobDir: string): Promise<PackCandidate[]> {
+	let entries: string[];
+	try {
+		entries = await fs.readdir(path.join(blobDir, BLOB_PACKS_DIR));
+	} catch (error) {
+		if (codeOf(error) === "ENOENT") return [];
+		throw error;
+	}
+	const packs: PackCandidate[] = [];
+	for (const entry of entries) {
+		const name = entry.match(BLOB_PACK_FILE_RE)?.[1];
+		if (!name) continue;
+		const file = path.join(blobDir, BLOB_PACKS_DIR, entry);
+		const stat = await statIfPresent(file);
+		if (stat?.isFile()) packs.push({ name, path: file, bytes: stat.size, mtimeMs: stat.mtimeMs });
+	}
+	return packs;
 }
 
 async function collectBlobCandidates(blobDir: string, track: ProgressTracker): Promise<BlobScan> {
@@ -659,9 +698,10 @@ async function runBlobGc(options: ResolvedGcOptions, archiveSessionsRoot: string
 	}
 	const referenced = await collectReferencedBlobHashes(defaultRoots, [...exactSessionFiles.values()], options.track);
 	const { candidates, staging } = await collectBlobCandidates(blobDir, options.track);
+	const packs = await collectPackCandidates(blobDir);
 	const result: BlobGcResult = {
-		referenced: referenced.size,
-		candidates: candidates.length,
+		referenced: referenced.hashes.size + referenced.packs.size,
+		candidates: candidates.length + packs.length,
 		wouldDelete: 0,
 		deleted: 0,
 		bytes: 0,
@@ -670,11 +710,24 @@ async function runBlobGc(options: ResolvedGcOptions, archiveSessionsRoot: string
 
 	const deleteBeforeMs = Date.now() - GC_WRITE_GRACE_MS;
 	for (const candidate of options.track.each("Scanning blobs", candidates)) {
-		if (referenced.has(candidate.hash)) continue;
+		if (referenced.hashes.has(candidate.hash)) continue;
 		if (candidate.mtimeMs > deleteBeforeMs) continue;
 		if (options.apply && !(await deleteBlobCandidate(candidate, deleteBeforeMs, result))) continue;
 		result.wouldDelete += candidate.paths.length;
 		result.bytes += candidate.bytes;
+	}
+	// A pack is whole-file: any reference keeps every record in it.
+	for (const pack of packs) {
+		if (referenced.packs.has(pack.name)) continue;
+		if (pack.mtimeMs > deleteBeforeMs) continue;
+		if (options.apply) {
+			// A writer that appended since the listing keeps its pack; its new reference may not be on disk yet.
+			const current = await statIfPresent(pack.path);
+			if (!current || current.mtimeMs > deleteBeforeMs) continue;
+			await unlinkBlobFile(pack.path, result);
+		}
+		result.wouldDelete += 1;
+		result.bytes += pack.bytes;
 	}
 	// A live write renames its staging file away within milliseconds; one past
 	// the grace was left by a killed or crashed writer and nothing will claim it.

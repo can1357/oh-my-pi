@@ -14,7 +14,12 @@ import { type GcCommandFlags, type GcResult, runGcCommand } from "@oh-my-pi/pi-c
 import * as gcCompress from "@oh-my-pi/pi-coding-agent/cli/gc-compress";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AgentStorage } from "@oh-my-pi/pi-coding-agent/session/agent-storage";
-import { BlobStore, blobStagingPath } from "@oh-my-pi/pi-coding-agent/session/blob-store";
+import {
+	BlobStore,
+	blobPackPath,
+	blobStagingPath,
+	parseBlobPackRef,
+} from "@oh-my-pi/pi-coding-agent/session/blob-store";
 import * as sessionContext from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { FileSessionStorage, sessionStagingPath } from "@oh-my-pi/pi-coding-agent/session/session-storage";
@@ -273,6 +278,36 @@ describe("runGcCommand blob sweep", () => {
 		expect(applied.blobs).toMatchObject({ wouldDelete: 1, deleted: 1 });
 		expect(await exists(orphan.file)).toBe(false);
 		for (const kept of [referenced.file, fresh.file]) expect(await exists(kept)).toBe(true);
+	});
+
+	test("--apply keeps a blob pack a gzip-compressed transcript references and deletes an unreferenced one", async () => {
+		const kept = new BlobStore(getBlobsDir(root)).putPackedSync(Buffer.from('{"script":"make"}'));
+		const orphan = new BlobStore(getBlobsDir(root)).putPackedSync(Buffer.from("never referenced\n"));
+		const keptPack = blobPackPath(getBlobsDir(root), parseBlobPackRef(kept)!.pack);
+		const orphanPack = blobPackPath(getBlobsDir(root), parseBlobPackRef(orphan)!.pack);
+		expect(keptPack).not.toBe(orphanPack);
+		const session = path.join(sessionsDir(), "packed.jsonl.gz");
+		await fs.mkdir(path.dirname(session), { recursive: true });
+		await Bun.write(
+			session,
+			gzipSync(
+				jsonl([
+					header("packed"),
+					{
+						type: "message",
+						id: "r1",
+						message: { role: "toolResult", toolName: "bash", content: [], details: { trace: kept } },
+					},
+				]),
+			),
+		);
+		for (const file of [keptPack, orphanPack]) await agePath(file);
+
+		const applied = await blobGc();
+		expect(applied.blobs).toMatchObject({ deleted: 1 });
+		expect(await exists(keptPack)).toBe(true);
+		expect(await exists(orphanPack)).toBe(false);
+		expect(new BlobStore(getBlobsDir(root)).getPackedSync(kept)?.toString()).toBe('{"script":"make"}');
 	});
 
 	test.each([
