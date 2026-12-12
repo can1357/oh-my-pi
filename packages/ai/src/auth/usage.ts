@@ -119,11 +119,7 @@ export interface UsageServiceDeps {
 	logger: UsageLogger;
 }
 
-type UsageReportsOptions = {
-	provider?: Provider;
-	baseUrlResolver?: (provider: Provider) => string | undefined;
-	signal?: AbortSignal;
-};
+type UsageReportsOptions = NonNullable<Parameters<UsageApi["reports"]>[0]>;
 
 /**
  * Copy of `report` carrying the durable row id of the stored credential the
@@ -515,7 +511,7 @@ export class UsageService implements UsageApi {
 	/** Cache a credential report with jitter and failure cooldown. */
 	async #fetchUsageCached(
 		request: UsageRequestDescriptor,
-		options: { timeoutMs?: number } = {},
+		options: { timeoutMs?: number; background?: boolean } = {},
 	): Promise<UsageReport | null> {
 		const timeoutMs = options.timeoutMs;
 		const cacheKey = this.#deps.cache.reportKey(request);
@@ -527,10 +523,20 @@ export class UsageService implements UsageApi {
 		const cached = this.#deps.cache.get<UsageReport | null>(cacheKey);
 		// Fresh cache hit: return whatever's there (success or null fallback). An entry
 		// written under a longer interval than the current one counts as stale.
+		const providerImpl = this.providerFor(request.provider);
+		const floor = providerImpl?.minRefreshIntervalMs ?? 0;
 		const interval = this.#refreshIntervalMs;
-		if (cached && cached.expiresAt > now && (interval === null || cached.expiresAt - now <= interval)) {
+		if (
+			cached &&
+			cached.expiresAt > now &&
+			(interval === null ||
+				cached.expiresAt - now <= Math.max(interval, floor) ||
+				(floor > 0 && cached.value && now - cached.value.fetchedAt < floor))
+		) {
 			return cached.value;
 		}
+		// Status polling and credential selection never start or await an on-demand probe.
+		if (options.background && providerImpl?.onDemandOnly) return null;
 
 		if (interval === null) {
 			const lastGood = this.#deps.cache.lastGood(cacheKey);
@@ -556,7 +562,7 @@ export class UsageService implements UsageApi {
 				? report
 				: this.#fetchUsageCached(request, options);
 		}
-		const usageCacheEpoch = this.#deps.cache.epoch;
+		const usageCacheEpoch = this.#deps.cache.probeEpoch(floor > 0);
 		const refreshEpoch = this.#deps.cache.refreshEpoch(request.provider);
 		const recoveryEpoch = this.#deps.cache.recoveryEpoch(request.provider);
 		const promise = (async () => {
@@ -564,10 +570,10 @@ export class UsageService implements UsageApi {
 			// Block marks bump the generation too: a report racing a fresh 429 may
 			// predate it, so it answers this probe but is neither cached nor used
 			// to heal blocks.
-			const invalidated = usageCacheEpoch !== this.#deps.cache.epoch;
+			const invalidated = usageCacheEpoch !== this.#deps.cache.probeEpoch(floor > 0);
 			if (result !== null && typeof result !== "number") {
 				const report = result;
-				if (invalidated) return report;
+				if (invalidated) return floor > 0 ? null : report;
 				this.#deps.blocks.reconcileRequest(request, report);
 				// Success: stagger per-credential cache expiry so all accounts don't
 				// refresh in the same window — Anthropic / OpenAI rate-limit `/usage`
@@ -578,7 +584,7 @@ export class UsageService implements UsageApi {
 				const ttlMs = this.#refreshIntervalMs ?? USAGE_REPORT_TTL_MS;
 				this.#deps.cache.set(cacheKey, {
 					value: report,
-					expiresAt: Date.now() + ttlMs * (1 - Math.random() * 0.25),
+					expiresAt: Date.now() + Math.max(floor, ttlMs * (1 - Math.random() * 0.25)),
 				});
 				this.#recordUsageHistory(request, report);
 				return report;
@@ -587,7 +593,6 @@ export class UsageService implements UsageApi {
 			// re-hit the endpoint on every poll. Most providers serve the last good
 			// value through transient failures. Session-cookie providers can opt out
 			// so an expired login does not display stale quota indefinitely.
-			const providerImpl = this.providerFor(request.provider);
 			const retainLastGood = !invalidated && providerImpl?.retainLastGoodOnFailure !== false;
 			const lastGood = retainLastGood ? this.#deps.cache.lastGood(cacheKey) : null;
 			const failureBackoffMs = providerImpl?.failureBackoffMs ?? USAGE_FAILURE_BACKOFF_MS;
@@ -963,6 +968,7 @@ export class UsageService implements UsageApi {
 		// logins it lends rather than holds.
 		if (
 			credential.type === "oauth" &&
+			!this.providerFor(provider)?.onDemandOnly &&
 			!this.#deps.store.localUsageProviders?.().has(provider) &&
 			(this.#deps.store.coversUsage?.(provider, credential) ?? true)
 		) {
@@ -983,6 +989,7 @@ export class UsageService implements UsageApi {
 		}
 		return this.#fetchUsageCached(usageRequest(provider, usageCredential, options?.baseUrl), {
 			timeoutMs: options?.timeoutMs ?? this.requestTimeoutMs,
+			background: true,
 		});
 	}
 
@@ -1020,21 +1027,15 @@ export class UsageService implements UsageApi {
 	#fetchUsageRequests(
 		requests: readonly UsageRequestDescriptor[],
 		serializedProviders: ReadonlySet<Provider>,
+		background: boolean | undefined,
 	): Promise<Array<UsageReport | null>> {
 		const tails = new Map<Provider, Promise<void>>();
+		const options = { timeoutMs: this.requestTimeoutMs, background };
 		return Promise.all(
 			requests.map(request => {
-				if (!serializedProviders.has(request.provider)) {
-					return this.#fetchUsageCached(request, {
-						timeoutMs: this.requestTimeoutMs,
-					});
-				}
+				if (!serializedProviders.has(request.provider)) return this.#fetchUsageCached(request, options);
 				const tail = tails.get(request.provider) ?? Promise.resolve();
-				const current = tail.then(() =>
-					this.#fetchUsageCached(request, {
-						timeoutMs: this.requestTimeoutMs,
-					}),
-				);
+				const current = tail.then(() => this.#fetchUsageCached(request, options));
 				tails.set(
 					request.provider,
 					current.then(
@@ -1183,7 +1184,7 @@ export class UsageService implements UsageApi {
 		// aggregate cache freezes whichever set landed first).
 		const forcedRefresh = this.#deps.cache.forcedRefresh(requests);
 		const usageCacheEpoch = this.#deps.cache.epoch;
-		const cacheKey = `${this.#deps.cache.reportsKey(requests)}\0${usageCacheEpoch}`;
+		const cacheKey = `${this.#deps.cache.reportsKey(requests)}\0${usageCacheEpoch}\0${options?.background === true}`;
 
 		const inFlight = this.#usageReportsInFlight.get(cacheKey);
 		if (inFlight) return raceSignal(inFlight, options?.signal, "usage fetch aborted");
@@ -1199,7 +1200,7 @@ export class UsageService implements UsageApi {
 				});
 			}
 
-			const results = await this.#fetchUsageRequests(requests, forcedRefresh.providers);
+			const results = await this.#fetchUsageRequests(requests, forcedRefresh.providers, options?.background);
 			const reports = results.filter((report): report is UsageReport => report !== null);
 			const deduped = dedupeUsageReports(reports, this.logger);
 			// no outer cache write — see comment above.

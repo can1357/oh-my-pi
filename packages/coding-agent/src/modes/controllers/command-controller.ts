@@ -48,6 +48,8 @@ import { moveDirectorySource } from "../move-directory-source";
 import type { InteractiveModeContext } from "../../modes/types";
 import type { WorkingSpec } from "../../ui/dock";
 import { continuesConversation } from "../utils/conversation-position";
+import { compactionLabel } from "../../session/compaction/labels";
+import { completedCompactionMethod } from "../../session/compaction/presentation";
 import { computeSessionContextBreakdown, estimateSessionSnapcompactSavings } from "../../session/context-usage-runtime";
 import { buildSessionContextView } from "../../session/context-view";
 import { USER_INTERRUPT_LABEL } from "../../session/messages";
@@ -59,6 +61,7 @@ import { buildJobTree, jobTreeGuide, jobTreeIndent } from "../view-model/overlay
 import type { AuthStorage, OAuthAccountIdentity } from "../../session/auth-storage";
 import {
 	type CompactMode,
+	countShakenItems,
 	findCompactMode,
 	formatShakeSummary,
 	type ShakeMode,
@@ -101,6 +104,7 @@ import {
 	selectChangelogEntries,
 } from "../../utils/changelog";
 import { copyToClipboard } from "../../utils/clipboard";
+import { feedback } from "../view-model/chrome/status-notice";
 import { formatDumpArchiveReport, type SessionDumpArchive } from "../../session/session-dump-format";
 import { openPath } from "../../utils/open";
 import { resumeCommand } from "../../utils/resume-command";
@@ -108,9 +112,13 @@ import { setSessionTerminalTitle } from "../../utils/title-generator";
 import {
 	bindExhaustedUsageWindows,
 	collapseSharedUsageReports,
+	formatAllowance,
 	formatLimitTitle,
+	formatModelShares,
+	isCriticalAllowance,
 	shownWindowLabel,
 	summarizeUsageResetCredits,
+	usageUnavailable,
 } from "../../session/usage-display";
 import { formatAiuCredits } from "../../session/aiu-billing";
 import { formatRemainingOnlyTotal, isUsedOnlyAbsoluteAmount } from "../../slash-commands/helpers/usage-amounts";
@@ -157,7 +165,11 @@ import { bold } from "@oh-my-pi/pi-tui/theme/theme";
 const TERN_FORK_TIMEOUT_MS = 10_000;
 
 /** Fork failures after which Tern may still open the pane, so `/fork` must not also fork in place. */
-const TERN_FORK_UNCONFIRMED: Partial<Record<TernErrorKind, true>> = { closed: true, timeout: true, protocol: true };
+const TERN_FORK_UNCONFIRMED: Partial<Record<TernErrorKind, true>> = {
+	closed: true,
+	timeout: true,
+	protocol: true,
+};
 
 /** Rows `/session` spends on the builds that wrote the session, including the elision row. */
 const MAX_LISTED_BUILDS = 5;
@@ -332,12 +344,18 @@ export class CommandController {
 		}));
 		if (native) {
 			placement.set("sheet");
-			this.#showSheet(node, dispose, { page: false, head: options.head ?? options.title, focus: node });
+			this.#showSheet(node, dispose, {
+				page: false,
+				head: options.head ?? options.title,
+				focus: node,
+			});
 			return;
 		}
 		const { columns, rows } = untrack(size);
 		const inline = this.ctx.commandReportRows() ?? rows;
-		const height = renderBlock(node, columns, { env: staticEnvironment(currentTheme()) }).rows.length;
+		const height = renderBlock(node, columns, {
+			env: staticEnvironment(currentTheme()),
+		}).rows.length;
 		if (height > inline) {
 			placement.set("page");
 			this.#showSheet(node, dispose, { page: true, focus: node });
@@ -351,7 +369,10 @@ export class CommandController {
 
 	/** A titled markdown report; see {@link showCommandReport}. */
 	#showMarkdownPanel(title: string, markdown: string): void {
-		this.showCommandReport({ title, body: () => markdownView(markdown.trim()) });
+		this.showCommandReport({
+			title,
+			body: () => markdownView(markdown.trim()),
+		});
 	}
 
 	/** Roll a failed move back, applying each cwd through `applyCwdChange` as a return to where the session was. */
@@ -421,7 +442,7 @@ export class CommandController {
 			// The viewed session: the focused subagent's transcript (plus its own
 			// subagents) from a focused view, otherwise the main session.
 			const filePath = await this.ctx.viewSession.exportToHtml(outputPath, useUserThemes);
-			this.ctx.showStatus(`Session exported to: ${filePath}`);
+			this.ctx.showStatus(`Session exported to: ${filePath}`, feedback.receipt);
 			this.openInBrowser(filePath);
 		} catch (error: unknown) {
 			this.ctx.showError(`Failed to export session: ${error instanceof Error ? error.message : "Unknown error"}`);
@@ -499,9 +520,11 @@ export class CommandController {
 		}
 	}
 
-	handleAdvisorDumpCommand(isRaw = false) {
+	async handleAdvisorDumpCommand(isRaw = false): Promise<void> {
 		try {
-			const advisorHistory = this.ctx.session.formatAdvisorHistoryAsText({ compact: !isRaw });
+			const advisorHistory = this.ctx.session.formatAdvisorHistoryAsText({
+				compact: !isRaw,
+			});
 			if (advisorHistory === null) {
 				this.ctx.showError("Advisor is not active for this session.");
 				return;
@@ -510,8 +533,8 @@ export class CommandController {
 				this.ctx.showError("Advisor has no history yet.");
 				return;
 			}
-			copyToClipboard(advisorHistory);
-			this.ctx.showStatus("Advisor history copied to clipboard");
+			await copyToClipboard(advisorHistory);
+			this.ctx.showStatus("Advisor history copied to clipboard", feedback.receipt);
 		} catch (error: unknown) {
 			this.ctx.showError(
 				`Failed to copy advisor history: ${error instanceof Error ? error.message : "Unknown error"}`,
@@ -559,7 +582,7 @@ export class CommandController {
 			loaderView("Sharing session...", () => {
 				loader.abort();
 				restoreEditor();
-				this.ctx.showStatus("Share cancelled");
+				this.ctx.showStatus("Share cancelled", feedback.state);
 			}),
 		);
 		const restoreEditor = () => dialog.close();
@@ -584,7 +607,7 @@ export class CommandController {
 					if (parts.length > 0) this.ctx.showStatus(parts.join("\n"));
 					if (result.url) this.openInBrowser(result.url);
 				} else {
-					this.ctx.showStatus("Session shared");
+					this.ctx.showStatus("Session shared", feedback.receipt);
 				}
 			} catch (err) {
 				if (!loader.signal.aborted) {
@@ -807,7 +830,10 @@ export class CommandController {
 	async handleAdvisorStatusCommand(): Promise<void> {
 		const stats = this.ctx.session.getAdvisorStats();
 		if (!stats.configured) {
-			this.showCommandReport({ title: "Advisor Status", body: () => reportTextView("Advisor is disabled.") });
+			this.showCommandReport({
+				title: "Advisor Status",
+				body: () => reportTextView("Advisor is disabled."),
+			});
 			return;
 		}
 		// Render cached quota data without waiting for the network. Quota lines
@@ -925,7 +951,10 @@ export class CommandController {
 			info += `${currentTheme().fg("dim", "Cache Read:")} ${stats.tokens.cacheRead.toLocaleString()}\n`;
 		}
 		if (stats.cost > 0) info += `${currentTheme().fg("dim", "Cost:")} $${stats.cost.toFixed(4)}\n`;
-		this.showCommandReport({ title: "Advisor Status", body: () => reportTextView(info.trim()) });
+		this.showCommandReport({
+			title: "Advisor Status",
+			body: () => reportTextView(info.trim()),
+		});
 	}
 
 	/**
@@ -952,7 +981,10 @@ export class CommandController {
 		let info = `${currentTheme().fg("dim", "Running:")} ${tree.running.length}\n`;
 		if (tree.running.length === 0 && tree.recent.length === 0) {
 			info += `\n${currentTheme().fg("dim", "No async jobs yet.")}`;
-			this.showCommandReport({ title: "Background Jobs", body: () => reportTextView(info) });
+			this.showCommandReport({
+				title: "Background Jobs",
+				body: () => reportTextView(info),
+			});
 			return;
 		}
 
@@ -988,13 +1020,18 @@ export class CommandController {
 			}
 		}
 
-		this.showCommandReport({ title: "Background Jobs", body: () => reportTextView(info.trimEnd()) });
+		this.showCommandReport({
+			title: "Background Jobs",
+			body: () => reportTextView(info.trimEnd()),
+		});
 	}
 
 	async handleUsageCommand(reports?: UsageReport[] | null): Promise<void> {
 		let usageReports = reports ?? null;
 		if (!usageReports) {
-			const provider = this.ctx.session as { fetchUsageReports?: () => Promise<UsageReport[] | null> };
+			const provider = this.ctx.session as {
+				fetchUsageReports?: () => Promise<UsageReport[] | null>;
+			};
 			if (!provider.fetchUsageReports) {
 				const sessionAiu = this.ctx.session.getSessionStats().aiu;
 				if (sessionAiu) this.ctx.showUsageDashboard([], sessionAiu);
@@ -1102,7 +1139,10 @@ export class CommandController {
 			{ columns: () => size().columns, hour12: this.ctx.shell.hour12 },
 		);
 		// The viewer rebuilds its root as it changes view: its keys are taken on the sheet.
-		const { view, dispose } = createRoot(dispose => ({ dispose, view: contextViewerView(model) }));
+		const { view, dispose } = createRoot(dispose => ({
+			dispose,
+			view: contextViewerView(model),
+		}));
 		this.#showSheet(view, dispose, {
 			// A full-screen page in a terminal; natively a sheet titled by the open category.
 			page: !this.ctx.shell.native(),
@@ -1176,7 +1216,7 @@ export class CommandController {
 		if (action === "sync") {
 			try {
 				await backend.enqueue(agentDir, this.ctx.sessionManager.getCwd(), this.ctx.session);
-				this.ctx.showStatus("Memory consolidation ran.");
+				this.ctx.showStatus("Memory consolidation ran.", feedback.receipt);
 			} catch (error) {
 				this.ctx.showError(`Memory sync failed: ${error instanceof Error ? error.message : String(error)}`);
 			}
@@ -1257,7 +1297,9 @@ export class CommandController {
 	async #mmList(state: HindsightSessionState): Promise<void> {
 		const client: HindsightClientApi = state.client;
 		try {
-			const response = await client.listMentalModels(state.bankId, { detail: "metadata" });
+			const response = await client.listMentalModels(state.bankId, {
+				detail: "metadata",
+			});
 			const items = response.items ?? [];
 			if (items.length === 0) {
 				this.ctx.showStatus(`No mental models on bank ${state.bankId}.`);
@@ -1275,7 +1317,9 @@ export class CommandController {
 
 	async #mmShow(state: HindsightSessionState, id: string): Promise<void> {
 		try {
-			const model = await state.client.getMentalModel(state.bankId, id, { detail: "content" });
+			const model = await state.client.getMentalModel(state.bankId, id, {
+				detail: "content",
+			});
 			if (!model) {
 				this.ctx.showError(`Mental model not found: ${id}`);
 				return;
@@ -1305,7 +1349,9 @@ export class CommandController {
 				// silently regenerated by a bank-wide refresh sweep. Reading
 				// `detail: "content"` here is required because the trigger
 				// field is excluded from `detail: "metadata"`.
-				const list = await state.client.listMentalModels(state.bankId, { detail: "content" });
+				const list = await state.client.listMentalModels(state.bankId, {
+					detail: "content",
+				});
 				const items = list.items ?? [];
 				if (items.length === 0) {
 					this.ctx.showStatus(`No mental models on bank ${state.bankId}.`);
@@ -1394,7 +1440,9 @@ export class CommandController {
 				this.ctx.showStatus(`No built-in seeds apply to scoping=${config.scoping}.`);
 				return;
 			}
-			const list = await state.client.listMentalModels(state.bankId, { detail: "metadata" });
+			const list = await state.client.listMentalModels(state.bankId, {
+				detail: "metadata",
+			});
 			const existing = list.items ?? [];
 			let created = 0;
 			let skipped = 0;
@@ -1779,7 +1827,11 @@ export class CommandController {
 		if (!input) {
 			const result = await this.ctx.showHookCustom<MoveOverlayResult | undefined>(
 				(_ui, _theme, _keybindings, done) =>
-					moveOverlayView({ cwd: this.ctx.sessionManager.getCwd(), source: moveDirectorySource, onDone: done }),
+					moveOverlayView({
+						cwd: this.ctx.sessionManager.getCwd(),
+						source: moveDirectorySource,
+						onDone: done,
+					}),
 				{ overlay: true },
 			);
 			if (!result) return; // cancelled
@@ -1842,7 +1894,10 @@ export class CommandController {
 		});
 		if (moved && !quiet) {
 			this.ctx.present(() => successLineView(`Moved to ${resolvedPath}`));
-			await announceSessionMove(this.ctx.session, { fromCwd: cwd, cwd: resolvedPath });
+			await announceSessionMove(this.ctx.session, {
+				fromCwd: cwd,
+				cwd: resolvedPath,
+			});
 		}
 	}
 
@@ -1870,7 +1925,10 @@ export class CommandController {
 			if (this.ctx.session.isStreaming) {
 				await this.ctx.session.withQueueDrainPaused(() => this.ctx.session.abort({ reason: USER_INTERRUPT_LABEL }));
 			}
-			this.ctx.showWorking("maintenance", { label: `Creating worktree on ${branchName}…`, startedAt: Date.now() });
+			this.ctx.showWorking("maintenance", {
+				label: `Creating worktree on ${branchName}…`,
+				startedAt: Date.now(),
+			});
 			let worktree: SessionWorktree;
 			try {
 				worktree = await createSessionWorktree(cwd, this.ctx.settings, branchName, {
@@ -1900,7 +1958,11 @@ export class CommandController {
 			this.ctx.present(() => successLineView(formatSessionWorktreeSummary(worktree, cleanup.cleaned)));
 			return true;
 		});
-		if (created) await announceSessionMove(this.ctx.session, { fromCwd: created.sourceCwd, cwd: created.path });
+		if (created)
+			await announceSessionMove(this.ctx.session, {
+				fromCwd: created.sourceCwd,
+				cwd: created.path,
+			});
 		return created;
 	}
 
@@ -1912,7 +1974,11 @@ export class CommandController {
 	async runWorktreeHook(worktree: SessionWorktree): Promise<void> {
 		// The status row is a turn's while one runs: the hook shows there only when it is free.
 		const shown = this.ctx.working === undefined;
-		if (shown) this.ctx.showWorking("maintenance", { label: "Running post-checkout hook…", startedAt: Date.now() });
+		if (shown)
+			this.ctx.showWorking("maintenance", {
+				label: "Running post-checkout hook…",
+				startedAt: Date.now(),
+			});
 		let warnings: string[];
 		try {
 			warnings = await runSessionWorktreeHook(worktree, this.ctx.session);
@@ -2001,7 +2067,7 @@ export class CommandController {
 				return;
 			}
 			const name = sessionManager.getSessionName()!;
-			this.ctx.showStatus(`Session renamed to "${name}".`);
+			this.ctx.showStatus(`Session renamed to "${name}".`, feedback.state);
 		} catch (err) {
 			if (!isCurrent()) return;
 			this.ctx.showError(`Rename failed: ${err instanceof Error ? err.message : String(err)}`);
@@ -2142,7 +2208,12 @@ export class CommandController {
 
 	async handlePythonCommand(code: string, excludeFromContext = false): Promise<void> {
 		const isDeferred = this.ctx.session.isStreaming;
-		const run = new ExecRun({ kind: "eval", source: code, excluded: excludeFromContext, language: "python" });
+		const run = new ExecRun({
+			kind: "eval",
+			source: code,
+			excluded: excludeFromContext,
+			language: "python",
+		});
 		run.setExpanded(this.ctx.toolOutputExpanded);
 		this.ctx.pythonRun = run;
 		// Provisional until the session records the cell.
@@ -2193,7 +2264,11 @@ export class CommandController {
 		// plan-approval turn it aborted.
 		if (options?.internalGuidance) {
 			return this.executeCompaction(
-				{ internalGuidance: options.internalGuidance, suppressContinuation: true, ...(mode ? { mode } : {}) },
+				{
+					internalGuidance: options.internalGuidance,
+					suppressContinuation: true,
+					...(mode ? { mode } : {}),
+				},
 				false,
 				beforeFlush,
 				mode,
@@ -2258,11 +2333,15 @@ export class CommandController {
 		}
 		this.ctx.yieldCompaction = undefined;
 		// The request leaves; its position stays with the follow-ups it held until they flush.
-		this.ctx.compactionQueueOrigin = { sessionId: request.sessionId, leafId: request.leafId };
+		this.ctx.compactionQueueOrigin = {
+			sessionId: request.sessionId,
+			leafId: request.leafId,
+		};
 		this.ctx.updatePendingMessagesDisplay();
 		if (session.isCompacting) {
 			// Another pass (auto, or an extension's `ctx.compact()`) already compacts.
-			this.ctx.showStatus("Skipped queued compaction: context is already compacting");
+			const label = compactionLabel(request.mode, "pending", currentTheme().symbols);
+			this.ctx.showStatus(`${label} skipped: context is already compacting`);
 			while (session.isCompacting) {
 				await Bun.sleep(10);
 			}
@@ -2282,36 +2361,25 @@ export class CommandController {
 	 * TUI handler for `/shake`. `elide` drops heavy structural content,
 	 * `images` strips image blocks, and `thinking` drops the thinking blocks the
 	 * request rebuilds and clears interrupted-thinking notes, keeping the turns
-	 * it replays natively. Rebuilds the chat and reports counts.
+	 * it replays natively. Reports counts without changing visible history.
 	 */
 	async handleShakeCommand(mode: ShakeMode): Promise<void> {
 		let result: ShakeResult;
 		try {
 			result = await this.ctx.session.shake(mode);
 		} catch (error) {
-			this.ctx.showError(`Shake failed: ${error instanceof Error ? error.message : String(error)}`);
+			const label = compactionLabel("shake", "pending", currentTheme().symbols);
+			this.ctx.showError(`${label} failed: ${error instanceof Error ? error.message : String(error)}`);
 			return;
 		}
 
-		const dropped =
-			result.toolResultsDropped +
-			(result.toolResultsCompacted ?? 0) +
-			result.blocksDropped +
-			(result.blocksCompacted ?? 0) +
-			(result.proseDropped ?? 0) +
-			(result.proseCompacted ?? 0) +
-			(result.imagesDropped ?? 0) +
-			(result.thinkingBlocksDropped ?? 0) +
-			(result.interruptedThinkingNotesDropped ?? 0);
-		if (dropped === 0) {
-			// Replayed thinking was left in place: nothing to rebuild, but say so.
-			this.ctx.showStatus((result.thinkingBlocksKept ?? 0) > 0 ? formatShakeSummary(result) : "Nothing to shake.");
+		if (!countShakenItems(result)) {
+			this.ctx.showStatus(formatShakeSummary(result));
 			return;
 		}
-		this.ctx.rebuildChatFromMessages();
 		this.ctx.statusLine.refresh();
-		this.ctx.shell.host?.replayHistory();
-		this.ctx.showStatus(formatShakeSummary(result));
+		const label = compactionLabel(result.usedSpotlight ? "spotlight" : "shake", "done", currentTheme().symbols);
+		this.ctx.showStatus(formatShakeSummary(result, label));
 	}
 
 	async executeCompaction(
@@ -2326,7 +2394,11 @@ export class CommandController {
 		const effectiveMode = mode ?? baseOptions?.mode;
 		const options =
 			baseOptions || effectiveMode || readerModel
-				? { ...baseOptions, mode: effectiveMode, readerModel: readerModel ?? baseOptions?.readerModel }
+				? {
+						...baseOptions,
+						mode: effectiveMode,
+						readerModel: readerModel ?? baseOptions?.readerModel,
+					}
 				: undefined;
 		const session = this.ctx.session;
 		const background = effectiveMode !== undefined && findCompactMode(effectiveMode)?.background === true;
@@ -2344,8 +2416,8 @@ export class CommandController {
 		const inView = () =>
 			this.ctx.viewSession === session && (!background || this.ctx.sessionManager.getSessionId() === sessionId);
 
-		const verb = isAuto ? "Auto-compacting context" : "Compacting context";
-		const label = background ? `${verb} in the background` : verb;
+		const verb = compactionLabel(effectiveMode, "running", currentTheme().symbols);
+		const label = `${verb}${isAuto ? " automatically" : ""}${background ? " in the background" : ""}`;
 		const startedAt = Date.now();
 		let manualSpec: WorkingSpec | undefined;
 		if (background) {
@@ -2370,8 +2442,9 @@ export class CommandController {
 
 		let outcome: CompactionOutcome = "ok";
 		try {
+			let result;
 			try {
-				await session.compact(instructions, options);
+				result = await session.compact(instructions, options);
 			} finally {
 				if (background) {
 					this.ctx.hud.status.background.run.set(undefined);
@@ -2383,12 +2456,18 @@ export class CommandController {
 				}
 			}
 			if (inView()) {
-				this.ctx.rebuildChatFromMessages();
+				const method = completedCompactionMethod(result, effectiveMode);
+				const hasDivider = method !== "shake" && method !== "spotlight";
+				if (hasDivider) {
+					this.ctx.rebuildChatFromMessages();
+					// Rebuilding resets the transcript's emission ledger (#12140).
+					this.ctx.shell.host?.replayHistory({ preserveDock: true });
+				}
 				this.ctx.statusLine.refresh();
-				if (background) this.ctx.showStatus("Compaction complete");
-				// Rebuilding resets the transcript's emission ledger. Clear terminal
-				// scrollback before re-emitting its blocks (#12140).
-				this.ctx.shell.host?.replayHistory({ preserveDock: true });
+				this.ctx.showStatus(
+					compactionLabel(method, "done", currentTheme().symbols),
+					hasDivider ? feedback.state : undefined,
+				);
 			}
 		} catch (error) {
 			if (error instanceof ManualCompactionNoOpError) {
@@ -2396,12 +2475,22 @@ export class CommandController {
 				if (inView()) this.ctx.showWarning(error.message);
 			} else if (error instanceof CompactionCancelledError) {
 				outcome = "cancelled";
-				if (inView()) this.ctx.showError("Compaction cancelled");
+				if (inView()) {
+					const label = compactionLabel(effectiveMode, "pending", currentTheme().symbols);
+					this.ctx.showError(
+						error.message === "Compaction cancelled"
+							? `${label} cancelled`
+							: `${label} cancelled: ${error.message}`,
+					);
+				}
 			} else {
 				outcome = "failed";
 				const message = error instanceof Error ? error.message : String(error);
 				logger.error("Compaction failed", { error: message });
-				if (inView()) this.ctx.showError(`Compaction failed: ${message}`);
+				if (inView()) {
+					const label = compactionLabel(effectiveMode, "pending", currentTheme().symbols);
+					this.ctx.showError(`${label} failed: ${message}`);
+				}
 			}
 		}
 		// A plan approval may switch models before queued input can dispatch.
@@ -2442,7 +2531,9 @@ function truncateJobLabel(label: string, maxWidth: number): string {
 }
 
 function formatNumber(value: number, maxFractionDigits = 1): string {
-	return new Intl.NumberFormat("en-US", { maximumFractionDigits: maxFractionDigits }).format(value);
+	return new Intl.NumberFormat("en-US", {
+		maximumFractionDigits: maxFractionDigits,
+	}).format(value);
 }
 
 function resolveProviderAuthMode(authStorage: AuthStorage, provider: string): string {
@@ -2710,7 +2801,7 @@ function renderUsageBar(limit: UsageLimit, uiTheme: Theme, barWidth: number): st
 	else if (remainder >= 1 / 3) partial = "▒";
 	const leading = "█".repeat(fullCells) + partial;
 	const empty = "░".repeat(Math.max(0, barWidth - fullCells - (partial ? 1 : 0)));
-	const color = resolveStatusColor(limit.status);
+	const color = isCriticalAllowance(limit) ? "error" : resolveStatusColor(limit.status);
 	return `${uiTheme.fg(color, leading)}${uiTheme.fg("dim", empty)}`;
 }
 
@@ -2769,7 +2860,12 @@ export function renderUsageReports(
 
 		const limitGroups = new Map<
 			string,
-			{ label: string; windowLabel: string; limits: UsageLimit[]; reports: UsageReport[] }
+			{
+				label: string;
+				windowLabel: string;
+				limits: UsageLimit[];
+				reports: UsageReport[];
+			}
 		>();
 		for (const report of providerReports) {
 			for (const limit of report.limits) {
@@ -2836,7 +2932,7 @@ export function renderUsageReports(
 		for (const account of unavailableAccounts) {
 			if (account.provider !== provider) continue;
 			const label = replaceTabs(sanitizeText(account.label.replace(/[\r\n]+/g, " ")));
-			const status = " — usage unavailable";
+			const status = ` — ${provider === "google-ai-ultra" ? usageUnavailable(provider) : "usage unavailable"}`;
 			const boundedLabel = truncateToWidth(label, Math.max(0, availableWidth - 2 - visibleWidth(status)));
 			lines.push(`  ${uiTheme.fg("dim", truncateToWidth(`${boundedLabel}${status}`, availableWidth - 2))}`);
 		}
@@ -2940,7 +3036,12 @@ export function renderUsageReports(
 			});
 			const sortedLimits = entries.map(entry => entry.limit);
 			const sortedReports = entries.map(entry => entry.report);
-			return { group, sortedLimits, sortedReports, amountText: formatAggregateAmount(sortedLimits) };
+			return {
+				group,
+				sortedLimits,
+				sortedReports,
+				amountText: formatAggregateAmount(sortedLimits),
+			};
 		});
 
 		const sectionCount = renderableGroups.reduce((max, g) => Math.max(max, g.sortedLimits.length), 0);
@@ -2954,6 +3055,29 @@ export function renderUsageReports(
 
 			const windowSuffix = formatWindowSuffix(group.label, group.windowLabel, uiTheme);
 			lines.push(`${statusIcon} ${bold(group.label)} ${windowSuffix}`.trim());
+			if (provider === "google-ai-ultra") {
+				for (const [index, limit] of sortedLimits.entries()) {
+					const report = sortedReports[index]!;
+					const label = sanitizeText(
+						formatAccountLabel(limit, report, providerReports, index).replace(/[\r\n\t]+/g, " "),
+					);
+					const active = limitMatchesActiveAccount(report, limit, activeAccount);
+					const account = truncateToWidth(`${active ? "● " : ""}${label}`, availableWidth - 2);
+					lines.push(`  ${active ? uiTheme.fg("accent", account) : account}`);
+					const allowance = formatAllowance(limit)!;
+					const color = isCriticalAllowance(limit) ? "error" : resolveStatusColor(limit.status);
+					const width = Math.min(BAR_WIDTH_MAX, availableWidth - 3 - visibleWidth(allowance));
+					const stacked = width < COLUMN_WIDTH_MIN;
+					const barWidth = stacked ? Math.max(1, Math.min(BAR_WIDTH_MAX, availableWidth - 2)) : width;
+					const bar = renderUsageBar(limit, uiTheme, barWidth);
+					lines.push(`  ${bar}${stacked ? "\n  " : " "}${uiTheme.fg(color, allowance)}`);
+					const reset = resolveResetRange([limit], nowMs);
+					if (reset) lines.push(`  ${uiTheme.fg("dim", reset)}`);
+					for (const line of formatModelShares(limit))
+						lines.push(`  ${truncateToWidth(line, availableWidth - 2)}`);
+				}
+				continue;
+			}
 			const accountLabels = formatAccountHeaderRow(
 				sortedLimits,
 				sortedReports,

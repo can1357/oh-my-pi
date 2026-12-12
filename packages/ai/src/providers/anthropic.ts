@@ -7,7 +7,11 @@ import {
 import { isKimiCodeEndpoint } from "@oh-my-pi/pi-catalog/compat/kimi-code";
 import { hostMatchesUrl, isVertexRawPredictUrl, modelMatchesHost } from "@oh-my-pi/pi-catalog/hosts";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
-import { mapEffortToAnthropicAdaptiveEffort } from "@oh-my-pi/pi-catalog/model-thinking";
+import {
+	getSupportedStandardEfforts,
+	mapEffortToAnthropicAdaptiveEffort,
+	minimumSupportedEffort,
+} from "@oh-my-pi/pi-catalog/model-thinking";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { calculateCost, getBundledModel } from "@oh-my-pi/pi-catalog/models";
@@ -49,7 +53,6 @@ import type {
 	Context,
 	DeveloperMessage,
 	FetchImpl,
-	ImageContent,
 	Message,
 	Model,
 	ProviderInputTransformation,
@@ -69,6 +72,7 @@ import type {
 	ToolCall,
 	ToolResultMessage,
 	Usage,
+	UserContentBlock,
 } from "../types";
 import {
 	getHeaderCaseInsensitive,
@@ -169,7 +173,7 @@ import { isAnthropicNarrationSignature, servedModelFromAnthropicSignature } from
 import { getOpenAIPromptCacheKey } from "./openai-shared";
 import { applyInferenceHeaders } from "./inference-headers";
 import { hasAnthropicMessageControls, redactSensitiveCredentials, transformMessages } from "./transform-messages";
-import { NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
+import { flattenFallbackMediaBlocks, NON_VISION_IMAGE_PLACEHOLDER } from "./vision-guard";
 import { applyFinalizeResult } from "./assistant-stream";
 import {
 	injectedClientBaseUrl,
@@ -563,14 +567,14 @@ type AnthropicToolResultContent = string | AnthropicTextOrImageBlock[];
  * the attaching turn (`rejectUnsupportedMedia`); older turns keep their stub.
  */
 function convertContentBlocks(
-	content: (TextContent | ImageContent)[],
+	content: ReadonlyArray<UserContentBlock>,
 	options: { supportsImages: boolean; rejectUnsupportedMedia?: boolean },
 ): AnthropicToolResultContent {
 	const { supportsImages, rejectUnsupportedMedia = false } = options;
 	const blocks: AnthropicTextOrImageBlock[] = [];
 	let sawText = false;
 	let sawImage = false;
-	for (const block of content) {
+	for (const block of flattenFallbackMediaBlocks(content)) {
 		if (block.type === "text") {
 			const text = block.text.toWellFormed();
 			if (text.trim().length === 0) continue;
@@ -3840,11 +3844,12 @@ export function resolveAnthropicCompactionEffort(
 	const records = collectAnthropicControlRecords(messages);
 	if (!records.some(record => record.controls.effort)) return requested;
 	const inForce = planAnthropicEffortControls(undefined, messages, records, true, undefined, false).record?.tail;
-	if (!inForce) return requested && (model.thinking?.efforts.at(-1) ?? requested);
+	if (!inForce) return requested && (getSupportedStandardEfforts(model).at(-1) ?? requested);
 	if (requested && mapEffortToAnthropicAdaptiveEffort(model, requested) === inForce) return requested;
 	return (
-		model.thinking?.efforts?.findLast(effort => mapEffortToAnthropicAdaptiveEffort(model, effort) === inForce) ??
-		requested
+		getSupportedStandardEfforts(model).findLast(
+			effort => mapEffortToAnthropicAdaptiveEffort(model, effort) === inForce,
+		) ?? requested
 	);
 }
 
@@ -4177,9 +4182,8 @@ function buildParams(
 		? { model: effectiveModel, legacy: !compactionRequest && !signedReplay }
 		: undefined;
 	// `minimizeEffort` lowers only an effort a per-message control can carry.
-	const lowestEffort = model.thinking?.efforts[0];
+	const lowestEffort = options?.minimizeEffort ? minimumSupportedEffort(model) : undefined;
 	const minimizedEffort =
-		options?.minimizeEffort &&
 		outputConfigEffort !== undefined &&
 		lowestEffort !== undefined &&
 		model.compat.supportsPerMessageEffort === true &&

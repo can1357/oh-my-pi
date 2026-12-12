@@ -13,7 +13,7 @@ import {
 	getModelPreset,
 	getModelPresetNames,
 	type ModelPresetSwitchResult,
-	modelPresetSavedMessage,
+	modelPresetSaveOutcome,
 	modelPresetShadowOwner,
 	saveModelPreset,
 } from "@oh-my-pi/pi-coding-agent/config/model-presets";
@@ -408,9 +408,10 @@ describe("model presets", () => {
 			kind: "found",
 			preset: { modelRoles: { default: SONNET } },
 		});
-		expect(modelPresetSavedMessage(settings, "team")).toBe(
-			'Saved model preset "team" to the global config, but the project config still defines a preset of the same name, which takes precedence',
-		);
+		expect(modelPresetSaveOutcome(settings, "team")).toMatchObject({
+			shadowed: true,
+			message: expect.stringContaining("project config"),
+		});
 		expect(deleteModelPreset(settings, "team")).toBe("project");
 		expect(getModelPresetNames(settings)).toEqual(["team"]);
 	});

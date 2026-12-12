@@ -2,21 +2,53 @@
 
 ## [Unreleased]
 
-### Breaking Changes
-
-- Removed `StreamOptions.relocateDemotedReasoning`. Switching to Claude no longer adds foreign reasoning to tool results.
-
 ### Added
 
-- Set `StreamOptions.dumpRefusals` to save each request Anthropic refuses, with the reply streamed before the refusal (stop details and request id included), to `~/.omp/logs/http-400-requests/`; the error message gives the file's path. The refused message and its dump include a payload-free timeline of the events observed for that response, even on long streams. The request dump itself still contains private request and reply content.
+- Codex requests and the OpenAI-compatible gateway now accept `persistent` reasoning on supported models such as GPT-6.3 Astra.
+
+### Changed
+
+- Google AI Ultra usage now reports one shared monthly allowance per account, with each model's share of usage.
+- `resolveModelServiceTier` degrades an `ultrafast` family selection to `priority` on a model that cannot send Ultrafast but realizes Fast
 
 ### Fixed
 
-- On macOS, resuming, forking, rewinding, or running `/btw` on an Antigravity CLI conversation whose `agy` process has exited now restores the saved conversation instead of replaying the whole transcript, which failed outright once the transcript passed the replay size limit ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch))
+- Fixed the OpenAI-compatible Responses gateway ignoring `reasoning.summary` levels and `reasoning.effort: "none"`; requests that only set or hide the summary keep the model's default effort instead of forcing `medium`.
+- Fixed the OpenAI-compatible Responses gateway's `response.completed` output using different item IDs than the streamed `response.output_item.done` events.
+- Fixed OpenRouter side requests (composer predictions, idle recaps) missing the conversation's prompt cache: they now send the parent conversation's `session_id`, so sticky routing reaches the cache-warm provider ([#22582](https://github.com/can1357/oh-my-pi/pull/22582) by [@serverinspector](https://github.com/serverinspector)).
+- Fixed completed streaming text blocks appearing cut off when secrets are configured and the provider pauses before its next event ([#22608](https://github.com/can1357/oh-my-pi/issues/22608)).
+
+## [19.5.1] - 2026-12-11
+
+### Changed
+
+- Providers with a plan-imposed request cap now default to that cap in a per-credential lane; different credentials do not block each other, and requests still dispatch when no shared slot broker is configured ([#22493](https://github.com/can1357/oh-my-pi/pull/22493) by [@iamtimmy](https://github.com/iamtimmy))
+
+### Fixed
+
+- Fixed an uncaught error when aborting a Cowork HTTPS request that had already been rejected before it was sent ([#22421](https://github.com/can1357/oh-my-pi/pull/22421) by [@sjawhar](https://github.com/sjawhar)).
+- Fixed Antigravity CLI losing track of the active request when conversation history is compacted mid-turn ([#22492](https://github.com/can1357/oh-my-pi/pull/22492) by [@Dvitash](https://github.com/Dvitash)).
+- Fixed Qwen-Coder models on Ollama showing tool-call markup as chat text. Tool calls now preserve string arguments verbatim, handle embedded HTML without triggering spurious calls, and support Hermes-style JSON ([#22285](https://github.com/can1357/oh-my-pi/issues/22285), [#22359](https://github.com/can1357/oh-my-pi/pull/22359) by [@koeria](https://github.com/koeria)).
+
+## [19.5.0] - 2026-12-11
+
+### Breaking Changes
+
+- Removed `StreamOptions.relocateDemotedReasoning`. When switching to Claude, reasoning from other providers is no longer added to tool results.
+
+### Added
+
+- Added `claudeCacheKeepaliveHeldUntil(sessionId, requestId)` to report when an active Anthropic prompt-cache keepalive expires for a request.
+- Enable `StreamOptions.dumpRefusals` to save refused Anthropic requests and any reply streamed before the refusal to `~/.omp/logs/http-400-requests/`. The error includes the dump path. Refusal diagnostics include the request ID, stop details, and an event timeline without payloads, even for long streams. The dump itself can contain private request and reply content.
+
+### Fixed
+
+- On macOS, resuming, forking, rewinding, or running `/btw` after Antigravity CLI exits now restores the saved conversation, even if it exceeds the transcript replay limit ([#22434](https://github.com/can1357/oh-my-pi/pull/22434) by [@wolfiesch](https://github.com/wolfiesch)).
+- Fixed an invalid schema for MCP tools with a parameter named `properties` that caused OpenAI Codex to reject every turn ([#22536](https://github.com/can1357/oh-my-pi/issues/22536)).
 
 ### Removed
 
-- Anthropic subscription replies no longer automatically continue after a server pause, output limit or time limit. The partial reply is returned instead.
+- Anthropic subscription replies no longer continue automatically after a server pause or when an output or time limit is reached. The partial reply is returned instead.
 
 ## [19.4.10] - 2026-12-09
 
@@ -2288,31 +2320,4 @@
 - Fixed Anthropic OAuth (Claude Pro/Max subscription) requests hard-429ing (`Usage credits are required for long context requests`) on every beta-gated 1M model — e.g. `claude-sonnet-4-6`, which the default `task`/`smol`/`scout` subagent roles resolve to — regardless of prompt size, breaking all subagents. The 17.2.1 cowork request profile reintroduced the `context-1m-2025-08-07` beta for any model with a 1M catalog window, but subscription credentials have no long-context credit balance so Anthropic rejects the request outright. The beta is no longer advertised on OAuth requests; subscription accounts transparently get the standard 200k window. ([#7238](https://github.com/can1357/oh-my-pi/issues/7238))
 - Fixed OpenAI Codex Responses ignoring disabled cache retention when deriving `prompt_cache_key`, while preserving transport session identity ([#7219](https://github.com/can1357/oh-my-pi/issues/7219)).
 
-## [17.2.2] - 2026-07-31
-
-### Added
-
-- Added support for the `gmi-cloud` provider registry, including API-key paste login validation and integration with `@oh-my-pi/pi-catalog`.
-
-### Changed
-
-- Updated `AuthStorage.redeemResetCredit` to prioritize spending the soonest-expiring available saved reset credit, and improved error handling to distinguish between transport failures (`credit_list_failed`) and a genuine lack of credits.
-- Exported `SENSITIVE_TOKEN_RE` from `providers/transform-messages` to allow hosts to route credential shapes through reversible obfuscation instead of irreversible redaction.
-
-### Fixed
-
-- Fixed an issue where Cursor conversation checkpoints were incorrectly recorded as billable output tokens, ensuring accurate usage totals.
-- Fixed an issue in `AuthStorage.refreshStoredOAuthCredential` where expired OAuth credentials were returned without being refreshed when a credential mismatch occurred, which previously resulted in misleading "No API key found" errors.
-- Fixed Cursor history replay issues by preserving structured message order for assistant tool calls/results, retaining Kimi K3 thinking blocks, and preventing unsafe mid-session switches to K3.
-
-## [17.2.1] - 2026-07-30
-
-### Added
-
-- Added exact OAuth credential-row resolution by durable credential id. The targeted path refreshes only that row and never ranks, rotates, or falls back to sibling accounts.
-
-### Changed
-
-- Anthropic OAuth requests now reproduce Cowork's current `claude-desktop` request profile, including client/runtime metadata, beta selection, system and billing attestation, the 64K output cap, and stable HTTP/1.1 header ordering.
-
-Older entries are archived in [packages/ai/CHANGELOG.md@18b6e96cb664](https://github.com/can1357/oh-my-pi/blob/18b6e96cb664018b3154b5176f04bfa0740a36e3/packages/ai/CHANGELOG.md).
+Older entries are archived in [packages/ai/CHANGELOG.md@3b53a5c6228a](https://github.com/can1357/oh-my-pi/blob/3b53a5c6228a1836f3c9b0b70ac9930be12f0d81/packages/ai/CHANGELOG.md).

@@ -91,6 +91,9 @@ export function isLegacyImageDescription(message: AgentMessage): boolean {
 /** Hidden companion carrying the source path of a video contact sheet. */
 export const VIDEO_ATTACHMENT_TYPE = "video-attachment";
 
+/** Hidden companion carrying the source path of an audio recording attachment. */
+export const AUDIO_ATTACHMENT_TYPE = "audio-attachment";
+
 /** Hidden companion carrying the source path of a pasted or dropped image. */
 export const IMAGE_ATTACHMENT_TYPE = "image-attachment";
 
@@ -110,6 +113,7 @@ export function isHiddenUserCompanion(message: AgentMessage): boolean {
 		(MAGIC_KEYWORD_NOTICE_TYPES.has(message.customType) ||
 			message.customType === IMAGE_ATTACHMENT_DESCRIPTION_TYPE ||
 			message.customType === VIDEO_ATTACHMENT_TYPE ||
+			message.customType === AUDIO_ATTACHMENT_TYPE ||
 			message.customType === IMAGE_ATTACHMENT_TYPE)
 	);
 }

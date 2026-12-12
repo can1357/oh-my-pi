@@ -1,9 +1,13 @@
 import { afterEach, describe, expect, test, vi } from "bun:test";
 import { stripVTControlCharacters } from "node:util";
-import type { Model } from "@oh-my-pi/pi-ai";
+import { Effort, type Model } from "@oh-my-pi/pi-ai";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import type { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { ModelPickerOptions } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-picker";
+import type {
+	ModelPickerCallbacks,
+	ModelPickerOptions,
+} from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/model-picker";
 import type { ResolvedRoleModel } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { createModelBrowserSource } from "../src/modes/model-browser-source";
@@ -34,7 +38,7 @@ function createPicker(options: {
 		getAvailable: modelsFn,
 		getAll: modelsFn,
 	} as unknown as ModelRegistry;
-	const onPick = vi.fn<(model: Model, selector: string, meta: { overContext: boolean }) => void>();
+	const onPick = vi.fn<ModelPickerCallbacks["onPick"]>();
 	const onPickRole = vi.fn<(entry: ResolvedRoleModel) => void>();
 	const onCancel = vi.fn<() => void>();
 	const picker = mountLayer(
@@ -74,23 +78,42 @@ describe("ModelPicker", () => {
 	test.each([
 		{ query: "small", overContext: true },
 		{ query: "large", overContext: false },
-	])(
-		"over-context models stay selectable; picking $query reports overContext $overContext",
-		({ query, overContext }) => {
-			const models = [makeModel("a-small", 4096), makeModel("b-large")];
-			const { picker, text, onPick } = createPicker({
-				models,
-				scoped: true,
-				picker: { currentContextTokens: 6000 },
-			});
-			expect(text()).toContain("Session-only switch");
+	])("over-context models stay selectable; $query warns about compaction: $overContext", ({ query, overContext }) => {
+		const models = [makeModel("a-small", 4096), makeModel("b-large")];
+		const { picker, text, onPick } = createPicker({
+			models,
+			scoped: true,
+			picker: { currentContextTokens: 6000 },
+		});
+		expect(text()).toContain("Session-only switch");
 
-			picker.handleInput(query);
-			expect(text().includes("context>4.1k") && text().includes("compacts with current model")).toBe(overContext);
+		picker.handleInput(query);
+		expect(text().includes("context>4.1k") && text().includes("compacts before the next turn")).toBe(overContext);
+		picker.handleInput("\n");
+		expect(onPick.mock.calls).toEqual([[models[overContext ? 0 : 1], expect.anything(), {}]]);
+	});
+
+	test("the slider can explicitly pick persistent but does not carry it to an unsupported row", () => {
+		const astra = getBundledModel("openai-codex", "gpt-6.3-astra")!;
+		const previous = getBundledModel("openai-codex", "gpt-6.2-astra")!;
+		for (const changeRow of [false, true]) {
+			const { picker, text, onPick } = createPicker({
+				models: [astra, previous],
+				scoped: true,
+				picker: { currentSelector: `${astra.provider}/${astra.id}`, thinkingLevelFor: () => Effort.Max },
+			});
+			picker.handleInput("\x1b[C");
+			expect(text()).toContain("Persistent");
+			if (changeRow) {
+				picker.handleInput("6.2");
+				expect(text()).not.toContain("Persistent");
+			}
 			picker.handleInput("\n");
-			expect(onPick.mock.calls).toEqual([[models[overContext ? 0 : 1], expect.anything(), { overContext }]]);
-		},
-	);
+			expect(onPick.mock.calls).toEqual([
+				[changeRow ? previous : astra, expect.anything(), changeRow ? {} : { thinkingLevel: Effort.Persistent }],
+			]);
+		}
+	});
 
 	test("uses cached models for Enter while the catalog catch-up is still pending", () => {
 		const cached = makeModel("cached-fast");

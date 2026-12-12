@@ -348,8 +348,7 @@ CREATE TABLE composer_prediction_accepts (
 });
 
 describe("FileSessionStorage.writeTextSync", () => {
-	const expectOnlySession = async () =>
-		expect(await fsp.readdir(tempDir)).toEqual(["session.jsonl"]);
+	const expectOnlySession = async () => expect(await fsp.readdir(tempDir)).toEqual(["session.jsonl"]);
 
 	it("replaces the file identity so transcript tailers detect rewrites", () => {
 		storage.writeTextSync(sessionPath, "first\n");

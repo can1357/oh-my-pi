@@ -791,6 +791,7 @@ mod tests {
 	/// Windows lets it, where a test process outside the foreground is refused.
 	const FRONT: u32 = WM_APP + 14;
 	const BACK: u32 = WM_APP + 15;
+	const ONE_PAGE_AT_END: u32 = WM_APP + 16;
 	const WPF_LIST: &str = r#"
 Add-Type -ReferencedAssemblies PresentationFramework,PresentationCore,WindowsBase,System.Xaml,UIAutomationProvider,UIAutomationTypes,WindowsFormsIntegration,System.Windows.Forms,System.Drawing -TypeDefinition @'
 using System; using System.Windows; using System.Windows.Controls; using System.Windows.Interop;
@@ -905,15 +906,22 @@ public static class Fixture {
 	/// Two lists side by side in a horizontal `ScrollViewer`, each scrolling
 	/// vertically on its own: a horizontal scroll brings the second list under
 	/// a point the first list held. MARK prints the strip's horizontal offset,
-	/// then each list's vertical offset.
+	/// then each list's vertical offset. `ONE_PAGE_AT_END` removes the second
+	/// list, so nothing scrolls horizontally, and scrolls the first to its end.
 	const WPF_PAGER: &str = r#"
-Add-Type -ReferencedAssemblies PresentationFramework,PresentationCore,WindowsBase,System.Xaml -TypeDefinition @'
+Add-Type -ReferencedAssemblies PresentationFramework,PresentationCore,WindowsBase,System.Xaml,UIAutomationProvider,UIAutomationTypes -TypeDefinition @'
 using System; using System.Windows; using System.Windows.Controls; using System.Windows.Interop;
+using System.Windows.Automation.Peers; using System.Windows.Automation.Provider;
 public static class Pager {
 	static ScrollViewer strip; static double across; static double[] offsets = new double[2];
 	static IntPtr Hook(IntPtr hwnd, int message, IntPtr w, IntPtr l, ref bool handled) {
 		if (message == 0x8007) { strip.UpdateLayout(); Console.WriteLine("{0} {1} {2}", across, offsets[0], offsets[1]); Console.Out.Flush(); }
 		else if (message == 0x800E) Window.GetWindow(HwndSource.FromHwnd(hwnd).RootVisual).Activate();
+		else if (message == 0x8010) {
+			var pages = (StackPanel)strip.Content; var first = (ListBox)pages.Children[0];
+			pages.Children.RemoveAt(1); strip.UpdateLayout();
+			((IScrollProvider)UIElementAutomationPeer.CreatePeerForElement(first).GetPattern(PatternInterface.Scroll)).SetScrollPercent(-1, 100);
+			strip.UpdateLayout(); }
 		return IntPtr.Zero; }
 	public static void Run() {
 		var pages = new StackPanel { Orientation = Orientation.Horizontal };
@@ -1183,5 +1191,14 @@ public static class Pager {
 		);
 		assert_eq!(end[FIRST], start[FIRST], "the list that left the point must not scroll");
 		result.unwrap();
+		// The first list is back under the point at its end, and nothing
+		// scrolls horizontally: the real wheel decides, with nothing sent.
+		pager.post(ONE_PAGE_AT_END);
+		let pinned: [f64; 3] = pager.read();
+		assert!(pinned[FIRST] > 0.0, "the first list must be at its end: {pinned:?}");
+		let error = worker.execute(&request, &token).map(drop).unwrap_err();
+		assert_eq!(error.code, ErrorCode::BackgroundUnavailable, "{error}");
+		assert!(error.message.ends_with("; nothing was sent"), "{error}");
+		assert_eq!(pager.read::<3>(), pinned);
 	}
 }

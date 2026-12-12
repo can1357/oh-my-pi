@@ -11,6 +11,7 @@
  */
 
 import { type Type, type } from "@oh-my-pi/omptype";
+import { authPolicyFor } from "@oh-my-pi/pi-catalog/compat/auth";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { AuthCredentialSnapshotEntry, AuthStorage, StoredCredentialBlock } from "../auth-storage";
 import { parseBind } from "../utils/parse-bind";
@@ -892,11 +893,17 @@ export function startAuthBroker(opts: AuthBrokerServerOptions): AuthBrokerServer
 						// Credential selection only needs its own provider. Do not hold
 						// that request behind unrelated providers' cold usage probes.
 						const provider = url.searchParams.get("provider") ?? undefined;
-						const reports = (await opts.storage.usage.reports?.({ provider, signal: req.signal })) ?? [];
-						// Drop the `raw` field — it's the provider-specific upstream body,
-						// large and unstable. Everything UI-relevant lives in `limits` and
-						// `metadata`.
-						const trimmed = reports.map(({ raw: _raw, ...rest }) => rest);
+						// The client handles device-bound logins locally. Never probe the host's
+						// own on-demand account on its behalf or return a cached local report.
+						const reports =
+							(await opts.storage.usage.reports?.({ provider, signal: req.signal, background: true })) ?? [];
+						const trimmed = [];
+						for (const report of reports) {
+							if (authPolicyFor(report.provider)?.deviceBound) continue;
+							// The provider-specific upstream body is large and unstable.
+							const { raw: _raw, ...rest } = report;
+							trimmed.push(rest);
+						}
 						logger.info("auth-broker usage served", { peer, reports: trimmed.length });
 						return json(200, { generatedAt: Date.now(), reports: trimmed });
 					} catch (error) {

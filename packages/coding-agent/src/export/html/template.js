@@ -2,6 +2,7 @@
       'use strict';
 
       const marked = new globalThis.ompMarkdown.Marked();
+      const compactionEntryLabel = globalThis.ompCompactionEntryLabel;
       const THEME_STORAGE_KEY = 'omp-export-theme';
       const themeSelect = document.getElementById('theme-select');
       let themePreference = 'auto';
@@ -322,6 +323,8 @@
       function getSearchableText(entry, label) {
         const parts = [];
         if (label) parts.push(label);
+        const action = compactionEntryLabel(entry);
+        if (action) parts.push(action);
 
         switch (entry.type) {
           case 'message': {
@@ -329,7 +332,7 @@
             parts.push(msg.role);
             if (msg.content) parts.push(extractContent(msg.content));
             if (msg.role === 'bashExecution' && msg.command) parts.push(msg.command);
-            if (msg.role === 'jsExecution' && msg.code) parts.push(msg.code);
+            if ((msg.role === 'pythonExecution' || msg.role === 'jsExecution') && msg.code) parts.push(msg.code);
             break;
           }
           case 'custom_message':
@@ -379,7 +382,7 @@
           }
 
           // Apply filter mode
-          const isSettingsEntry = ['label', 'custom', 'model_change', 'thinking_level_change', 'mode_change', 'ttsr_injection', 'session_init', 'credential_pin'].includes(entry.type);
+          const isSettingsEntry = ['label', 'custom', 'model_change', 'thinking_level_change', 'mode_change', 'ttsr_injection', 'session_init', 'credential_pin'].includes(entry.type) && !(entry.type === 'custom' && compactionEntryLabel(entry));
           let passesFilter = true;
 
           switch (filterMode) {
@@ -502,6 +505,10 @@
        */
       function getTreeNodeDisplayHtml(entry, label) {
         const labelHtml = label ? `<span class="tree-label">[${escapeHtml(label)}]</span> ` : '';
+        const action = compactionEntryLabel(entry);
+        if (action && entry.type !== 'compaction' && entry.customType !== 'handoff') {
+          return labelHtml + `<span class="tree-compaction">${escapeHtml(action)}</span>`;
+        }
 
         switch (entry.type) {
           case 'message': {
@@ -538,21 +545,22 @@
               const cmd = truncate(normalizeTreeText(msg.command || ''));
               return labelHtml + `<span class="tree-role-tool">[bash]:</span> ${escapeHtml(cmd)}`;
             }
-            if (msg.role === 'jsExecution') {
+            if (msg.role === 'pythonExecution' || msg.role === 'jsExecution') {
+              const language = msg.role === 'pythonExecution' ? 'python' : 'js';
               const code = truncate(normalizeTreeText(msg.code || ''));
-              return labelHtml + `<span class="tree-role-tool">[js]:</span> ${escapeHtml(code)}`;
+              return labelHtml + `<span class="tree-role-tool">[${language}]:</span> ${escapeHtml(code)}`;
             }
             return labelHtml + `<span class="tree-muted">[${msg.role}]</span>`;
           }
           case 'compaction':
-            return labelHtml + `<span class="tree-compaction">[compaction: ${Math.round(entry.tokensBefore/1000)}k tokens]</span>`;
+            return labelHtml + `<span class="tree-compaction">[${escapeHtml(action)}: ${Math.round(entry.tokensBefore/1000)}k tokens]</span>`;
           case 'branch_summary': {
             const summary = truncate(normalizeTreeText(entry.summary || ''));
             return labelHtml + `<span class="tree-branch-summary">[branch summary]:</span> ${escapeHtml(summary)}`;
           }
           case 'custom_message': {
             const content = typeof entry.content === 'string' ? entry.content : extractContent(entry.content);
-            return labelHtml + `<span class="tree-custom">[${escapeHtml(entry.customType)}]:</span> ${escapeHtml(truncate(normalizeTreeText(content)))}`;
+            return labelHtml + `<span class="tree-custom">[${escapeHtml(action || entry.customType)}]:</span> ${escapeHtml(truncate(normalizeTreeText(content)))}`;
           }
           case 'model_change':
             return labelHtml + `<span class="tree-muted">[model: ${escapeHtml(entry.model)}]</span>`;
@@ -1222,14 +1230,15 @@
             return html;
           }
 
-          if (msg.role === 'jsExecution') {
-            const isError = msg.cancelled || (msg.exitCode !== 0 && msg.exitCode !== null);
+          if (msg.role === 'pythonExecution' || msg.role === 'jsExecution') {
+            const hasFailed = msg.exitCode != null && msg.exitCode !== 0;
+            const isError = msg.cancelled || hasFailed;
             let html = `<div class="tool-execution ${isError ? 'error' : 'success'}" id="${entryId}">${tsHtml}`;
             html += `<div class="tool-command">$ ${escapeHtml(msg.code)}</div>`;
             if (msg.output) html += formatExpandableOutput(msg.output, 10);
             if (msg.cancelled) {
               html += '<div style="color: var(--warning)">(cancelled)</div>';
-            } else if (msg.exitCode !== 0 && msg.exitCode !== null) {
+            } else if (hasFailed) {
               html += `<div style="color: var(--error)">(exit ${msg.exitCode})</div>`;
             }
             html += '</div>';
@@ -1250,11 +1259,13 @@
         }
 
 
+        const action = compactionEntryLabel(entry);
         if (entry.type === 'compaction') {
+          const before = `${entry.tokensBefore.toLocaleString()} tokens before compaction`;
           return `<div class="compaction" id="${entryId}" onclick="this.classList.toggle('expanded')">
-            <div class="compaction-label">[compaction]</div>
-            <div class="compaction-collapsed">Compacted from ${entry.tokensBefore.toLocaleString()} tokens</div>
-            <div class="compaction-content"><strong>Compacted from ${entry.tokensBefore.toLocaleString()} tokens</strong>\n\n${escapeHtml(entry.summary)}</div>
+            <div class="compaction-label">[${escapeHtml(action)}]</div>
+            <div class="compaction-collapsed">${before}</div>
+            <div class="compaction-content"><strong>${before}</strong>\n\n${escapeHtml(entry.summary)}</div>
           </div>`;
         }
 
@@ -1265,9 +1276,14 @@
           </div>`;
         }
 
+        if (action && entry.customType !== 'handoff' && (entry.type === 'custom' || entry.display)) {
+          return `<div class="hook-message" id="${entryId}">${tsHtml}
+            <div class="hook-type">${escapeHtml(action)}</div>
+          </div>`;
+        }
         if (entry.type === 'custom_message' && entry.display) {
           return `<div class="hook-message" id="${entryId}">${tsHtml}
-            <div class="hook-type">[${escapeHtml(entry.customType)}]</div>
+            <div class="hook-type">[${escapeHtml(action || entry.customType)}]</div>
             <div class="markdown-content">${safeMarkedParse(typeof entry.content === 'string' ? entry.content : JSON.stringify(entry.content))}</div>
           </div>`;
         }
