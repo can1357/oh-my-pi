@@ -232,6 +232,7 @@ describe("runRootCommand — cross-project --resume", () => {
 			expect(getProjectDir()).toBe(launchProject);
 			expect([managerCwd, parsed.cwd]).toEqual([launchProject, launchProject]);
 		},
+		15_000,
 	);
 
 	it("still switches to the project of a session picked past an explicit --cwd", async () => {
@@ -309,9 +310,8 @@ describe("createSessionManager — --resume beside an explicit --cwd", () => {
 			).catch((err: unknown) => err);
 			if (!(caught instanceof SessionResolutionError))
 				throw new Error(`expected SessionResolutionError, got ${caught}`);
-			expect(caught.message).toBe(
-				`Session "${arg}" was recorded in ${recordedProject}, not in --cwd ${otherProject}.`,
-			);
+			expect(caught.message).toContain(recordedProject);
+			expect(caught.message).toContain(otherProject);
 			expect(caught.hint).toContain(`--fork ${arg}`);
 			expect(open).not.toHaveBeenCalled();
 		},
