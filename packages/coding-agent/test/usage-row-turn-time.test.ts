@@ -6,11 +6,8 @@ import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
-import {
-	cfgDisplayShowRequestCost,
-	cfgDisplayShowTokenUsage,
-	cfgDisplayShowTurnTime,
-} from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgDisplayUsageItems } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { USAGE_ITEMS } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/usage-row";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -45,19 +42,6 @@ function assistantMessage(overrides: Partial<AssistantFixture> = {}): AssistantF
 	};
 }
 
-function assistantMessageWithCost(overrides: Partial<AssistantFixture> = {}): AssistantFixture {
-	const message = assistantMessage(overrides);
-	return {
-		billingMode: "metered",
-		...message,
-		usage: {
-			...message.usage,
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.25 },
-			...overrides.usage,
-		},
-	};
-}
-
 const userMessage = (): AgentMessage => ({ role: "user", content: "build it", timestamp: PROMPT_AT });
 const developer = (synthetic: boolean, userInitiated?: boolean): AgentMessage => ({
 	role: "developer",
@@ -79,6 +63,7 @@ const elapsedRows = (text: string): string[] => text.match(/Δ [^\s]+/g) ?? [];
 const transcriptText = (ctx: InteractiveModeContext): string => renderTranscript(ctx).join("\n");
 
 describe("usage row turn elapsed", () => {
+	const ALL_USAGE = new Set(USAGE_ITEMS);
 	const { usage } = assistantMessage();
 
 	it("puts the bare-delta prompt→yield time right after the timestamp, apart from the ttft", () => {
@@ -88,13 +73,14 @@ describe("usage row turn elapsed", () => {
 			ttftMs: 6_700,
 			timestamp: PROMPT_AT,
 			turnElapsedMs: 60_000,
+			items: ALL_USAGE,
 		});
 		expect(metrics.slice(0, 2)).toEqual([{ value: "2026-01-02 03:04:05" }, { value: TURN_ELAPSED_LABEL }]);
 		expect(metrics).toContainEqual({ icon: "icon.time", value: "6.7s" });
 	});
 
 	it("omits the delta when no elapsed is supplied", () => {
-		expect(usageMetrics({ usage }).some(metric => metric.value.includes("Δ"))).toBe(false);
+		expect(usageMetrics({ usage, items: ALL_USAGE }).some(metric => metric.value.includes("Δ"))).toBe(false);
 	});
 
 	it("rounds fractional elapsed so the label never prints a raw float", () => {
@@ -103,6 +89,7 @@ describe("usage row turn elapsed", () => {
 		const values = usageMetrics({
 			usage,
 			turnElapsedMs: 347.28381699998863,
+			items: ALL_USAGE,
 		}).map(metric => metric.value);
 		expect(values).toContain("Δ 347ms");
 		expect(values.join(" ")).not.toContain("347.28381699998863");
@@ -111,12 +98,10 @@ describe("usage row turn elapsed", () => {
 
 describe("transcript replay turn elapsed", () => {
 	/** Replay `messages` with token usage shown and the turn time on or off; returns the transcript text. */
-	function replay(messages: AgentMessage[], turnTime = true, showRequestCost?: boolean): string {
+	function replay(messages: AgentMessage[], turnTime = true): string {
 		const ctx = createInteractiveModeContext({
 			settings: Settings.isolated({
-				"display.showTokenUsage": true,
-				"display.showTurnTime": turnTime,
-				...(showRequestCost === undefined ? {} : { "display.showRequestCost": showRequestCost }),
+				"display.usage.items": USAGE_ITEMS.filter(item => turnTime || item !== "request.delta"),
 			}),
 		});
 		const helpers = new UiHelpers(ctx);
@@ -160,22 +145,13 @@ describe("transcript replay turn elapsed", () => {
 		if (_name === "enabled") expect(rendered).toContain(USAGE_LABEL);
 		expect(elapsedRows(rendered)).toEqual(Array.from({ length: count }, () => TURN_ELAPSED_LABEL));
 	});
-
-	it("shows request costs by default in replayed usage rows", () => {
-		expect(replay([user, assistantMessageWithCost()])).toContain("$0.250");
-	});
-
-	it("hides request costs when disabled in replayed usage rows", () => {
-		expect(replay([user, assistantMessageWithCost()], true, false)).not.toContain("$0.250");
-	});
 });
 
 describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 	beforeEach(async () => {
 		resetSettingsForTest();
 		await Settings.init({ inMemory: true, cwd: process.cwd() });
-		cfgDisplayShowTokenUsage.set(settings, true);
-		cfgDisplayShowTurnTime.set(settings, true);
+		cfgDisplayUsageItems.set(settings, [...USAGE_ITEMS]);
 	});
 	afterEach(() => {
 		vi.restoreAllMocks();
@@ -198,13 +174,9 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 		return { ctx, controller, helpers, streamState };
 	}
 
-	async function driveAssistantTurn(
-		controller: EventController,
-		input?: AgentMessage,
-		reply = assistantMessage(),
-	): Promise<void> {
+	async function driveAssistantTurn(controller: EventController, input?: AgentMessage): Promise<void> {
 		if (input) await controller.handleEvent({ type: "message_start", message: input });
-		const message = reply;
+		const message = assistantMessage();
 		await controller.handleEvent({ type: "message_start", message });
 		await controller.handleEvent({ type: "message_end", message });
 	}
@@ -219,57 +191,6 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 		expect(transcriptText(ctx)).toContain(USAGE_LABEL);
 	});
 
-	it("hides request costs in live usage rows when disabled", async () => {
-		const { ctx, controller } = createFixture();
-		cfgDisplayShowRequestCost.set(settings, false);
-		await driveAssistantTurn(controller, userMessage(), assistantMessageWithCost());
-		expect(transcriptText(ctx)).not.toContain("$0.250");
-	});
-
-	it("retains live cost-only rows with zero token counts when request costs are enabled", async () => {
-		const { ctx, controller } = createFixture();
-		const costOnly = assistantMessageWithCost({
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0.25, output: 0, cacheRead: 0, cacheWrite: 0, total: 0.25 },
-			},
-		});
-		await driveAssistantTurn(controller, userMessage(), costOnly);
-		expect(transcriptText(ctx)).toContain("$0.250");
-	});
-
-	it("shows `$` live for a metered override even when the provider has a stored subscription", async () => {
-		const auth = createInMemoryAuthStorage();
-		try {
-			await auth.credentials.set("anthropic", {
-				type: "oauth",
-				access: "oauth-tok",
-				refresh: "oauth-ref",
-				expires: Date.now() + 60_000,
-			});
-			const streamState = { isStreaming: false };
-			const ctx = createInteractiveModeContext({
-				viewSession: { modelRegistry: { authStorage: auth } },
-				session: {
-					get isStreaming() {
-						return streamState.isStreaming;
-					},
-				},
-			});
-			const controller = new EventController(ctx);
-			await driveAssistantTurn(controller, userMessage(), assistantMessageWithCost({ billingMode: "metered" }));
-			const rendered = transcriptText(ctx);
-			expect(rendered).toContain("$0.250");
-			expect(rendered).not.toContain("S0.250");
-		} finally {
-			auth.close();
-		}
-	});
-
 	it.each(["next run", "same run"])("clears a stale live prompt anchor in the %s", async when => {
 		const { ctx, controller } = createFixture();
 		controller.resetTranscriptAnchors();
@@ -280,6 +201,20 @@ describe("focus-attach mid-turn keeps the prompt→yield delta", () => {
 			await controller.handleEvent({ type: "agent_start" });
 		}
 		await driveAssistantTurn(controller, when === "same run" ? developer(true) : undefined);
+		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
+	});
+
+	it("times no prompt-less run from the prompt of an idle view shown again", async () => {
+		const { ctx, controller } = createFixture();
+		controller.resetTranscriptAnchors();
+		await driveAssistantTurn(controller, userMessage());
+		await controller.handleEvent({ type: "agent_end", messages: [] });
+		const anchors = controller.parkAnchors();
+		if (!anchors) throw new Error("an idle view parks its anchors");
+		controller.resetTranscriptAnchors();
+		controller.restoreParkedAnchors(anchors);
+		await controller.handleEvent({ type: "agent_start" });
+		await driveAssistantTurn(controller);
 		expect(elapsedRows(transcriptText(ctx))).toEqual([TURN_ELAPSED_LABEL]);
 	});
 
@@ -297,7 +232,7 @@ describe("AgentSession synthetic follow-up marking", () => {
 	let modelRegistry: ModelRegistry;
 
 	beforeAll(() => {
-		dir = TempDir.createSync("@pi-turn-time-");
+		dir = TempDir.createSync("pi-turn-time-");
 		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		modelRegistry = new ModelRegistry(authStorage, dir.join("models.yml"));

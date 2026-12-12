@@ -38,6 +38,11 @@ export function toolResultReplies(details: unknown): readonly string[] {
 	return details.replies.filter((reply): reply is string => typeof reply === "string");
 }
 
+/** A result may contain identical replies, or share its text with another call's result. */
+export function resultReplyKey(toolCallId: string, index: number): string {
+	return `${toolCallId}:${index}`;
+}
+
 /** Assistant message drawing reply text. No provider turn backs it, so its identity fields stay empty. */
 export function replyDisplayMessage(text: string, errorMessage?: string): AssistantMessage {
 	return {

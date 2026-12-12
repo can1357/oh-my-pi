@@ -22,7 +22,7 @@ export function redactUrlForLog(url: string, query: "redact-sensitive" | "omit" 
 		}
 		return parsed.toString();
 	} catch {
-		// An unparseable URL can still carry credentials.
-		return url.split(/[?#]/, 1)[0].replace(/^([^:/?#]+:\/\/)[^/@]*@/, "$1");
+		// An unparseable URL can still carry credentials, whose password may hold `/` or `@`: drop through the last `@`.
+		return url.split(/[?#]/, 1)[0].replace(/^([^:/?#]+:\/\/)[^?#]*@/, "$1");
 	}
 }

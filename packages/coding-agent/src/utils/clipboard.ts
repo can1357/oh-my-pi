@@ -4,6 +4,7 @@ import {
 	readImageFromClipboard as nativeReadImageFromClipboard,
 	readTextFromClipboard as nativeReadTextFromClipboard,
 } from "@oh-my-pi/pi-natives/clipboard";
+import { OMP_RICHTEXT_MIME } from "../atoms/clipboard";
 import { isSsh } from "@oh-my-pi/pi-tui/driver/mux/detect";
 import { activeTerminalDriver, writeTerminalSequence } from "@oh-my-pi/pi-tui/driver/session";
 import { isWsl } from "@oh-my-pi/pi-utils";
@@ -135,13 +136,13 @@ let macClipboardWrite = Promise.resolve();
  * @param text - UTF-8 text to place on the clipboard.
  * @param options - Fullscreen selection can target the client terminal alone (SSH),
  * and request its active driver’s multiplexer envelope. Other callers keep their ordinary route.
- * `html` is the copy's rich flavor (see `htmlWithImages`).
+ * `html` and `richText` carry the document's styled and structured flavors.
  */
 export async function copyToClipboard(
 	text: string,
-	options?: { terminalOnly?: boolean; passthrough?: boolean; html?: string },
+	options?: { terminalOnly?: boolean; passthrough?: boolean; html?: string; richText?: string },
 ): Promise<void> {
-	const rich = options?.html !== undefined;
+	const rich = options?.html !== undefined || options?.richText !== undefined;
 	if (!rich) copyThroughTerminal(text, options);
 	// A selection made over SSH belongs to the client, never to a desktop on the server.
 	if (!options?.terminalOnly) await copyNatively(text);
@@ -157,15 +158,20 @@ const OSC5522_CHUNK = 3072;
  * `wdata` packets (the type base64 in their metadata), and the empty `wdata`
  * that ends it.
  */
-function copyThroughTerminal(text: string, options?: { passthrough?: boolean; html?: string }): void {
+function copyThroughTerminal(
+	text: string,
+	options?: { passthrough?: boolean; html?: string; richText?: string },
+): void {
 	if (!process.stdout.isTTY) return;
 	let osc = `\x1b]52;c;${Buffer.from(text).toString("base64")}\x07`;
-	if (options?.html !== undefined) {
+	if (options?.html !== undefined || options?.richText !== undefined) {
 		osc += "\x1b]5522;type=write\x07";
 		for (const [mime, data] of [
 			["text/plain", text],
-			["text/html", options.html],
+			["text/html", options?.html],
+			[OMP_RICHTEXT_MIME, options?.richText],
 		] as const) {
+			if (data === undefined) continue;
 			const head = `\x1b]5522;type=wdata:mime=${Buffer.from(mime).toString("base64")};`;
 			const bytes = Buffer.from(data);
 			for (let at = 0; at < bytes.length; at += OSC5522_CHUNK) {

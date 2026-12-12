@@ -1,18 +1,18 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
-import type { AgentToolCall, SpeculativeOperationSink } from "@oh-my-pi/pi-agent-core";
+import type { AgentToolCall, SpeculativeLaunchAuthorizer } from "@oh-my-pi/pi-agent-core";
 import type { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { createSpeculativeToolExecutionConfig } from "@oh-my-pi/pi-coding-agent/speculation/host";
 import { TaskTool } from "@oh-my-pi/pi-coding-agent/task";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { BatchArgsScanner, type TaskLaunchSession } from "@oh-my-pi/pi-coding-agent/task/speculative-launch";
+import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
+import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { mockDiscovery, taskResult, taskSession, testAgent, useJobManagers } from "../helpers/Ucodingagen10";
+import { fakeSession, mockCreateAgentSession } from "../helpers/ucodingagen9";
 
-const sink: SpeculativeOperationSink = {
-	maxInFlight: 2,
-	admit: async () => undefined,
+const authorizer: SpeculativeLaunchAuthorizer = {
 	authorizeLaunch: async () => ({ allowed: true }),
-	close: () => {},
 };
 
 /** Observable lifecycle of one mocked subagent run, keyed by agent id. */
@@ -94,14 +94,14 @@ describe("task speculative launch", () => {
 		const manager = createManager();
 		const tool = await TaskTool.create(
 			taskSession(
-				{ "async.enabled": true, "task.batch": true },
+				{ "task.batch": true },
 				{
 					asyncJobManager: manager,
 					getAgentId: () => null,
 				},
 			),
 		);
-		const session = await tool.speculation.stream?.open({ coordinator: sink, parentToolCallId: toolCall.id });
+		const session = await tool.speculation.stream.open({ coordinator: authorizer, parentToolCallId: toolCall.id });
 		if (!session) throw new Error("expected a task launch session");
 		return { tool, manager, session: session as TaskLaunchSession };
 	}
@@ -197,6 +197,76 @@ describe("task speculative launch", () => {
 	});
 });
 
+describe("discarded speculative launch", () => {
+	const createManager = useJobManagers();
+	beforeEach(() => mockDiscovery([testAgent()]));
+
+	// #22001: an agent aborted mid-turn because its call changed after launch
+	// has no job and no call result, so nothing ever reports it. It must end
+	// killed, not idle → parked as a resumable child that never reported back.
+	it("kills the agent it started instead of leaving it resumable", async () => {
+		const manager = createManager();
+		const tool = await TaskTool.create(
+			taskSession(
+				{ "task.batch": true },
+				{
+					asyncJobManager: manager,
+					getAgentId: () => "Main",
+					agentRegistry: AgentRegistry.global(),
+					agentLifecycle: () => AgentLifecycleManager.global(),
+				},
+			),
+		);
+		const session = (await tool.speculation.stream.open({
+			coordinator: authorizer,
+			parentToolCallId: toolCall.id,
+		})) as TaskLaunchSession;
+
+		const reading = Promise.withResolvers<void>();
+		const aborted = Promise.withResolvers<void>();
+		const fake = fakeSession({
+			onPrompt: async child => {
+				child.say({
+					role: "assistant",
+					content: [{ type: "toolCall", id: "read-1", name: "read", arguments: { path: "src" } }],
+					stopReason: "toolUse",
+				});
+				reading.resolve();
+				await aborted.promise;
+			},
+			onAbort: () => aborted.resolve(),
+			extra: { model: { api: "anthropic-messages" } },
+		});
+		mockCreateAgentSession(() => {
+			AgentRegistry.global().register({
+				id: "Alpha",
+				displayName: "Alpha",
+				kind: "sub",
+				parentId: "Main",
+				session: fake.session,
+				status: "running",
+			});
+			return fake.session;
+		});
+		const killed = Promise.withResolvers<void>();
+		AgentRegistry.global().onChange(event => {
+			if (event.ref.id === "Alpha" && event.ref.status === "aborted") killed.resolve();
+		});
+
+		session.update(toolCall, alphaClosed);
+		await reading.promise;
+		session.finalize({
+			toolCall,
+			args: { ...args, tasks: [{ ...args.tasks[0], task: "Do something else." }, args.tasks[1]] },
+		});
+		await killed.promise;
+
+		expect(AgentRegistry.global().get("Alpha")?.session).toBeFalsy();
+		expect(AgentLifecycleManager.global().has("Alpha")).toBe(false);
+		expect(fake.disposes).toBe(1);
+	});
+});
+
 describe("speculative launch authorization", () => {
 	it("allows launches only under auto-allow approval without lifecycle handlers", async () => {
 		const launch = { tool: { name: "task", approval: "exec" as const }, toolCall, args: { context: "ctx" } };
@@ -211,7 +281,7 @@ describe("speculative launch authorization", () => {
 			};
 			return createSpeculativeToolExecutionConfig(settings, session, {
 				hasHandlers: event => handlers && event === "tool_call",
-			}).host?.authorizeLaunch?.(launch);
+			}).host?.authorizeLaunch(launch);
 		};
 
 		expect(await authorize("yolo", false)).toMatchObject({ allowed: true });

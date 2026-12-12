@@ -48,7 +48,7 @@ function makeSession(
 	freshAgents = false,
 	deliveries?: Array<{ id: string; text: string }>,
 ): ToolSession {
-	const manager = new AsyncJobManager({ retentionMs: 0 });
+	const manager = new AsyncJobManager({});
 	if (deliveries) {
 		manager.registerDeliverySink("Main", (id, text) => {
 			deliveries.push({ id, text });
@@ -406,6 +406,31 @@ describe("WorkPool dispatch", () => {
 		expect(workpool.batches.map(batch => batch.agentId)).toEqual(["fresh-1", "fresh-2"]);
 		expect(workpool.batches.every(batch => batch.items.length === 1)).toBe(true);
 		expect(workpool.status().freshAgents).toBe(true);
+	});
+
+	it("per-pool freshAgents overrides the setting for that pool only", async () => {
+		const session = makeSession([], 1, false);
+		const { gates, spy } = gatedFirstTurns();
+		const followSpy = vi.spyOn(executor, "runSubagentFollowUpTurn");
+		const fresh = new WorkPool(session, { name: "audit", policy: POLICY, freshAgents: true });
+		const reuse = pool(session, "impl");
+		expect(reuse.status().freshAgents).toBe(false);
+		expect(
+			new WorkPool(makeSession([], 1, true), { name: "pinned", policy: POLICY, freshAgents: false }).status()
+				.freshAgents,
+		).toBe(false);
+
+		fresh.push(["one", "two"]);
+		await until(() => gates.size === 1);
+		gates.get("audit-1")?.resolve();
+		await until(() => gates.size === 2);
+		gates.get("audit-2")?.resolve();
+		await finishPool(session, fresh);
+
+		expect(spy).toHaveBeenCalledTimes(2);
+		expect(followSpy).not.toHaveBeenCalled();
+		expect(fresh.batches.map(batch => batch.agentId)).toEqual(["audit-1", "audit-2"]);
+		expect(fresh.status().freshAgents).toBe(true);
 	});
 
 	it("close drops queued items but lets the in-flight turn finish", async () => {

@@ -172,7 +172,7 @@ describe("read tool URL handling", () => {
 			const pageUrl = "https://example.com/parallel-page";
 			session.fetch = mockFetch(input => {
 				if (String(input) === pageUrl) return page(`<main>${"Local parallel-page prose. ".repeat(8)}</main>`);
-				if (String(input) !== "https://api.parallel.ai/v1beta/extract") return notFound();
+				if (String(input) !== "https://api.parallel.ai/v1/extract") return notFound();
 				return Response.json({
 					extract_id: "extract-fetch-1",
 					results: [{ url: pageUrl, title: "Parallel Page", excerpts: ["Parallel-rendered content. ".repeat(8)] }],

@@ -10,8 +10,9 @@ import { parseAgent } from "./agents";
 import type { AgentSource } from "./task-details";
 import type { AgentDefinition } from "./types";
 
-// Release changes also invalidate parser output and tool-name normalization.
-const CACHE_VERSION = `${packageJson.version}:1`;
+// Release changes also invalidate parser output and tool-name normalization. Bump the
+// revision whenever the parser gains a field (2: `memory`, 3: `skills`, 4: `mcp`), so a same-version cache reparses.
+const CACHE_VERSION = `${packageJson.version}:4`;
 const READ_FLAGS = constants.O_RDONLY | constants.O_NONBLOCK;
 
 interface CachedAgent {
@@ -65,14 +66,17 @@ function isCachedAgent(entry: unknown, filePath: string): entry is CachedAgent {
 		typeof agent.systemPrompt === "string" &&
 		(agent.tools === undefined || isStringArray(agent.tools)) &&
 		(agent.spawns === undefined || agent.spawns === "*" || isStringArray(agent.spawns)) &&
+		(agent.mcp === undefined || isStringArray(agent.mcp)) &&
 		(agent.model === undefined || isStringArray(agent.model)) &&
 		(agent.autoloadSkills === undefined || isStringArray(agent.autoloadSkills)) &&
+		(agent.skills === undefined || isStringArray(agent.skills)) &&
 		(agent.thinkingLevel === undefined ||
 			(typeof agent.thinkingLevel === "string" &&
 				parseConfiguredThinkingLevel(agent.thinkingLevel) === agent.thinkingLevel)) &&
 		(agent.blocking === undefined || typeof agent.blocking === "boolean") &&
 		(agent.structured === undefined || typeof agent.structured === "boolean") &&
 		(agent.readSummarize === undefined || typeof agent.readSummarize === "boolean") &&
+		(agent.memory === undefined || typeof agent.memory === "boolean") &&
 		(agent.prewalk === undefined || typeof agent.prewalk === "boolean" || typeof agent.prewalk === "string") &&
 		(agent.advisor === undefined || typeof agent.advisor === "boolean" || typeof agent.advisor === "string")
 	);

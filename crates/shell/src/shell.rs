@@ -30,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 pub use crate::git::GIT_REPO_LOCATION_ENV_VARS;
 use crate::{
 	bash::{
-		PipeMirror, PipeTap, TapSite,
+		JobToken, PipeMirror, PipeTap, TapSite, exported_function_name,
 		trace::{RunTrace, SegmentSource, viz::model::NodeKey},
 	},
 	cancel::{AbortReason, AbortToken, CancelToken},
@@ -41,9 +41,10 @@ use crate::{
 	output_decode::CaptureDecoder,
 	session::{
 		Children, Image, LatestImage, RunOptions, RunOutcome, RunStdio, Session, SessionConfig,
-		SessionError,
+		SessionError, UnitControl,
 	},
 	taps::PipeTaps,
+	units::{UnitExit, UnitFamily, UnitInfo, UnitListener},
 	vfs::VfsFs,
 };
 
@@ -58,13 +59,16 @@ struct ShellSessionCore {
 	filesystem: Fs,
 	/// The shell's working directory after the last command.
 	cwd:        BString,
+	/// Survivors of the current public command, moved into its result.
+	jobs:       Vec<UnitInfo>,
 	/// `errexit` was on when the last run ended.
 	errexit:    bool,
 }
 
 impl ShellSessionCore {
 	/// Record where a finished run left the shell.
-	fn track(&mut self, outcome: &RunOutcome) {
+	fn track(&mut self, outcome: &mut RunOutcome) {
+		self.jobs.append(&mut outcome.units);
 		self.cwd.clone_from(&outcome.cwd);
 		self.errexit = outcome.errexit;
 	}
@@ -198,46 +202,50 @@ pub struct ShellOptions {
 }
 
 struct ShellRunConfig {
-	command:    String,
-	cwd:        Option<String>,
-	env:        Option<HashMap<String, String>>,
-	minimizer:  Option<minimizer::MinimizerConfig>,
+	observe_jobs: bool,
+	job_limit:    Option<u32>,
+	command:      String,
+	cwd:          Option<String>,
+	env:          Option<HashMap<String, String>>,
+	minimizer:    Option<minimizer::MinimizerConfig>,
 	/// Replaces the session filesystem for this run only.
-	filesystem: Option<Fs>,
+	filesystem:   Option<Fs>,
 	/// Mirrors the run's pipeline pipes.
-	pipe_taps:  Option<Arc<PipeTaps>>,
+	pipe_taps:    Option<Arc<PipeTaps>>,
 	/// Folds the run's engine events.
-	trace:      Option<Arc<RunTrace>>,
+	trace:        Option<Arc<RunTrace>>,
 	/// The speech synthesizer `say` speaks through.
-	speech:     Option<Arc<dyn SpeechHost>>,
+	speech:       Option<Arc<dyn SpeechHost>>,
 	/// The run's session commands; they end when the run's config is
 	/// dropped.
-	commands:   Option<RunLease>,
+	commands:     Option<RunLease>,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct ShellRunOptions {
-	pub command:    String,
-	pub cwd:        Option<String>,
-	pub env:        Option<HashMap<String, String>>,
-	pub timeout_ms: Option<u32>,
+	pub observe_jobs: bool,
+	pub job_limit:    Option<u32>,
+	pub command:      String,
+	pub cwd:          Option<String>,
+	pub env:          Option<HashMap<String, String>>,
+	pub timeout_ms:   Option<u32>,
 	/// Filesystem for this run only; the session filesystem when `None`.
-	pub filesystem: Option<Fs>,
+	pub filesystem:   Option<Fs>,
 	/// Receives a copy of every byte crossing the run's pipeline pipes; with
 	/// a `trace` too, each stream names its writer's node in it
 	/// ([`PipeStreamInfo::node`](crate::PipeStreamInfo::node)).
-	pub pipe_taps:  Option<Arc<PipeTaps>>,
+	pub pipe_taps:    Option<Arc<PipeTaps>>,
 	/// Folds the run's engine events into a live model of `command`
 	/// (built over the same command text).
-	pub trace:      Option<Arc<RunTrace>>,
+	pub trace:        Option<Arc<RunTrace>>,
 	/// The application's speech synthesizer, which `say` speaks through
 	/// when it has one configured; `None` leaves `say` to the system's.
-	pub speech:     Option<Arc<dyn SpeechHost>>,
+	pub speech:       Option<Arc<dyn SpeechHost>>,
 	/// Commands the host provides for this run ([`crate::commands`]):
 	/// resolved after the shell's builtins, pi's tools and extras, and before
 	/// shell functions, aliases and `PATH`; ended with the run, so a
 	/// background job that outlives it cannot reach the handler.
-	pub commands:   Option<SessionCommands>,
+	pub commands:     Option<SessionCommands>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -251,6 +259,7 @@ pub struct MinimizerResult {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ShellRunResult {
+	pub jobs:        Vec<UnitInfo>,
 	pub exit_code:   Option<i32>,
 	pub cancelled:   bool,
 	pub timed_out:   bool,
@@ -290,6 +299,7 @@ pub type ShellExecuteResult = ShellRunResult;
 type ActiveSession = Arc<parking_lot::Mutex<Option<SessionHandles>>>;
 
 struct SessionHandles {
+	units:    UnitControl,
 	/// The live externals of the session's run in flight.
 	children: Children,
 	/// The session's state at its last command boundary.
@@ -298,11 +308,16 @@ struct SessionHandles {
 
 impl SessionHandles {
 	fn of(session: &Session) -> Self {
-		Self { children: session.children(), image: session.latest_image() }
+		Self {
+			children: session.children(),
+			image:    session.latest_image(),
+			units:    session.units(),
+		}
 	}
 }
 
 pub struct Shell {
+	unit_family: Arc<UnitFamily>,
 	session:     Arc<TokioMutex<Option<ShellSessionCore>>>,
 	abort_state: ShellAbortState,
 	config:      ShellConfig,
@@ -369,6 +384,7 @@ impl Shell {
 	fn with_config(config: ShellConfig) -> Self {
 		Self {
 			session: Arc::new(TokioMutex::new(None)),
+			unit_family: Arc::default(),
 			abort_state: ShellAbortState::default(),
 			config,
 			active: ActiveSession::default(),
@@ -430,21 +446,24 @@ impl Shell {
 	) -> Result<ShellRunResult> {
 		let taps = options.pipe_taps.clone();
 		let run_config = ShellRunConfig {
-			command:    options.command,
-			cwd:        options.cwd,
-			env:        options.env,
-			minimizer:  self.config.minimizer.clone(),
-			filesystem: options.filesystem,
-			pipe_taps:  options.pipe_taps,
-			trace:      options.trace,
-			speech:     options.speech,
-			commands:   options.commands.as_ref().map(RunLease::new),
+			observe_jobs: options.observe_jobs,
+			job_limit:    options.job_limit,
+			command:      options.command,
+			cwd:          options.cwd,
+			env:          options.env,
+			minimizer:    self.config.minimizer.clone(),
+			filesystem:   options.filesystem,
+			pipe_taps:    options.pipe_taps,
+			trace:        options.trace,
+			speech:       options.speech,
+			commands:     options.commands.as_ref().map(RunLease::new),
 		};
 		let result = run_shell_session(
 			self.session.clone(),
 			self.abort_state.clone(),
 			self.active.clone(),
 			self.config.clone(),
+			self.unit_family.clone(),
 			self.process,
 			self.mounts.clone(),
 			run_config,
@@ -484,12 +503,44 @@ impl Shell {
 	/// left running included. Empty once the session is gone. Never blocks on
 	/// the session lock held by a running command.
 	#[must_use]
-	pub fn held_processes(&self) -> Vec<(i32, bool)> {
+	pub fn held_processes(&self) -> Vec<(i32, bool, Option<JobToken>)> {
 		self
 			.active
 			.lock()
 			.as_ref()
 			.map_or_else(Vec::new, |active| active.children.held())
+	}
+
+	fn units(&self) -> Option<UnitControl> {
+		self.active.lock().as_ref().map(|s| s.units.clone())
+	}
+
+	pub fn cancel_job(&self, token: JobToken) -> bool {
+		self.units().is_some_and(|u| u.cancel(token))
+	}
+
+	pub fn release_job(&self, token: JobToken) {
+		if let Some(u) = self.units() {
+			u.release(token);
+		}
+	}
+
+	pub fn job_exit(&self, token: JobToken) -> Option<UnitExit> {
+		self.units()?.exit(token)
+	}
+
+	pub fn job_streams(&self, token: JobToken) -> Option<Arc<PipeTaps>> {
+		self.units()?.streams(token)
+	}
+
+	pub fn watch_job_output(&self, token: JobToken, on: bool) {
+		if let Some(u) = self.units() {
+			u.watch_output(token, on);
+		}
+	}
+
+	pub fn set_job_listener(&self, listener: Option<UnitListener>) {
+		self.unit_family.set_listener(listener);
 	}
 
 	/// Number of live external background jobs tracked by the persistent
@@ -528,6 +579,8 @@ pub async fn execute_shell(
 		extras:        options.extras,
 	};
 	let run_config = ShellRunConfig {
+		observe_jobs: false,
+		job_limit: None,
 		command: options.command,
 		cwd: options.cwd,
 		env: options.env,
@@ -572,15 +625,17 @@ pub async fn execute_shell_streams(
 		extras:        options.extras,
 	};
 	let run_config = ShellRunConfig {
-		command:    options.command,
-		cwd:        options.cwd,
-		env:        options.env,
-		minimizer:  None,
-		filesystem: None,
-		pipe_taps:  None,
-		trace:      None,
-		speech:     None,
-		commands:   None,
+		command:      options.command,
+		cwd:          options.cwd,
+		env:          options.env,
+		observe_jobs: false,
+		job_limit:    None,
+		minimizer:    None,
+		filesystem:   None,
+		pipe_taps:    None,
+		trace:        None,
+		speech:       None,
+		commands:     None,
 	};
 	run_shell_oneshot_streams(config, run_config, streams, cancel_token).await
 }
@@ -613,6 +668,7 @@ const CANCEL_READER_GRACE: Duration = Duration::from_millis(1250);
 
 /// What a run reports when it ends normally.
 struct CommandResult {
+	jobs:        Vec<UnitInfo>,
 	status:      i32,
 	exited:      bool,
 	minimized:   Option<MinimizerResult>,
@@ -625,13 +681,14 @@ impl CommandResult {
 	/// How a command that started in `started_in` ended, as `session` now
 	/// stands.
 	fn ended(
-		session: &ShellSessionCore,
+		session: &mut ShellSessionCore,
 		started_in: &[u8],
 		status: i32,
 		exited: bool,
 		minimized: Option<MinimizerResult>,
 	) -> Self {
 		Self {
+			jobs: std::mem::take(&mut session.jobs),
 			status,
 			exited,
 			minimized,
@@ -643,6 +700,7 @@ impl CommandResult {
 
 	fn into_run_result(self) -> ShellRunResult {
 		ShellRunResult {
+			jobs:        self.jobs,
 			exit_code:   Some(self.status),
 			cancelled:   false,
 			timed_out:   false,
@@ -658,6 +716,7 @@ impl CommandResult {
 /// The result of a run cancelled by `reason`.
 const fn cancelled_result(reason: AbortReason) -> ShellRunResult {
 	ShellRunResult {
+		jobs:        Vec::new(),
 		exit_code:   None,
 		cancelled:   matches!(reason, AbortReason::Signal),
 		timed_out:   matches!(reason, AbortReason::Timeout),
@@ -674,6 +733,7 @@ async fn run_shell_session(
 	abort_state: ShellAbortState,
 	active: ActiveSession,
 	config: ShellConfig,
+	unit_family: Arc<UnitFamily>,
 	process: bool,
 	mounts: Mounts,
 	run_config: ShellRunConfig,
@@ -693,7 +753,9 @@ async fn run_shell_session(
 			let core = if let Some(core) = &mut *session_guard {
 				core
 			} else {
-				let core = create_session_as(&config, Some(&tokio_cancel), process, mounts).await?;
+				let core =
+					create_session_as(&config, Some(&tokio_cancel), process, mounts, unit_family)
+						.await?;
 				*active.lock() = Some(SessionHandles::of(&core.session));
 				session_guard.insert(core)
 			};
@@ -716,6 +778,12 @@ async fn run_shell_session(
 			// spares them). One that had to be dropped, or that failed, leaves
 			// the session in an unknown state: end it.
 			let usable = matches!(graceful, Ok(Ok(Ok(_))));
+			if let Ok(Ok(Ok(result))) = &graceful
+				&& let Some(unit) = active.lock().as_ref().map(|a| a.units.clone()) {
+				// Cancellation raced the output reader, after native publication
+				// but before this result could expose any ids.
+				if let Some(job) = result.jobs.first() { unit.discard_job_group(job.token); }
+			}
 			if graceful.is_err() {
 				// Dropping the run stops the command with `KILL`.
 				run_task.abort();
@@ -1047,7 +1115,7 @@ async fn create_session_for_run(
 	config: &ShellConfig,
 	cancel_token: Option<&CancellationToken>,
 ) -> Result<ShellSessionCore> {
-	create_session_as(config, cancel_token, false, Mounts::default()).await
+	create_session_as(config, cancel_token, false, Mounts::default(), Arc::default()).await
 }
 
 /// [`create_session_for_run`] with `mounts` in front of its filesystem; with
@@ -1057,6 +1125,7 @@ async fn create_session_as(
 	cancel_token: Option<&CancellationToken>,
 	process: bool,
 	mounts: Mounts,
+	family: Arc<UnitFamily>,
 ) -> Result<ShellSessionCore> {
 	let cancel = cancel_token.cloned().unwrap_or_default();
 	let runtime = tokio::runtime::Handle::current();
@@ -1085,15 +1154,12 @@ async fn create_session_as(
 		extras: config.extras.clone(),
 		output_decoding: None,
 	};
-	let session = match &config.seed {
-		Some(image) => Session::restore(session_config, image),
-		None if process => Session::for_process(session_config),
-		None => Session::new(session_config),
-	}
-	.map_err(|err| Error::msg(format!("Failed to initialize shell: {err}")))?;
+	let session = Session::for_shell(session_config, config.seed.as_ref(), process, family)
+		.map_err(|err| Error::msg(format!("Failed to initialize shell: {err}")))?;
 	let mut core = ShellSessionCore {
 		session,
 		slot,
+		jobs: Vec::new(),
 		filesystem: config.filesystem.clone(),
 		cwd,
 		errexit: false,
@@ -1177,7 +1243,7 @@ async fn run_process_command(
 			.session
 			.run_with(run, process_stdio(), cancel_token.clone())
 			.await;
-		if let Ok(outcome) = &result {
+		if let Ok(outcome) = &mut result {
 			session.track(outcome);
 		}
 		if let Err(err) = drain_dropped_files(&session.slot, &cancel_token).await
@@ -1199,11 +1265,11 @@ async fn run_setup(
 	command: String,
 	cancel: &CancellationToken,
 ) -> Result<()> {
-	let outcome = core
+	let mut outcome = core
 		.session
 		.run_with(RunOptions::new(command), null_stdio()?, cancel.clone())
 		.await?;
-	core.track(&outcome);
+	core.track(&mut outcome);
 	Ok(())
 }
 
@@ -1225,7 +1291,7 @@ fn is_macos_malloc_stack_logging_var(key: &str) -> bool {
 }
 
 fn should_skip_env_var(key: &str) -> bool {
-	if key.starts_with("BASH_FUNC_") && key.ends_with("%%") {
+	if exported_function_name(key.as_bytes()).is_some() {
 		return true;
 	}
 	if is_macos_malloc_stack_logging_var(key) {
@@ -1314,9 +1380,27 @@ struct CommandScope<'a> {
 	options:   &'a ShellRunConfig,
 	env:       Vec<(BString, BString)>,
 	cancel:    CancellationToken,
+	/// One publication/admission group across a minimizer's internal scripts.
+	group:     Option<SegmentGroup>,
 	/// No run of the command has started yet: the first turns `errexit`
 	/// off, so an earlier command's `set -e` never stops this one.
 	first_run: AtomicBool,
+}
+
+struct SegmentGroup {
+	id:        Arc<std::sync::OnceLock<crate::bash::RunId>>,
+	published: bool,
+	units:     UnitControl,
+}
+
+impl Drop for SegmentGroup {
+	fn drop(&mut self) {
+		if !self.published
+			&& let Some(id) = self.id.get()
+		{
+			self.units.discard_group(*id);
+		}
+	}
 }
 
 impl<'a> CommandScope<'a> {
@@ -1326,6 +1410,7 @@ impl<'a> CommandScope<'a> {
 			env: command_env(options.env.as_ref()),
 			cancel,
 			first_run: AtomicBool::new(true),
+			group: None,
 		}
 	}
 
@@ -1337,6 +1422,8 @@ impl<'a> CommandScope<'a> {
 		reported_error: Option<Arc<AtomicBool>>,
 	) -> RunOptions {
 		RunOptions {
+			observe_units: self.options.observe_jobs,
+			unit_limit: self.options.job_limit,
 			command,
 			env: self.env.clone(),
 			cwd,
@@ -1385,8 +1472,10 @@ impl PipeTap for TracedTaps {
 			.open_pipe(producer.text, consumer, self.node(producer))
 	}
 
-	fn file(&self, command: TapSite<'_>, path: &BStr) {
-		self.taps.add_file(command.text, path, self.node(command));
+	fn file(&self, command: TapSite<'_>, path: &BStr, append: bool) {
+		self
+			.taps
+			.add_file(command.text, path, append, self.node(command));
 	}
 }
 
@@ -1484,13 +1573,23 @@ async fn run_shell_command_in_filesystem(
 ) -> Result<CommandResult> {
 	let cwd = requested_cwd(session, options.cwd.as_deref()).await?;
 	let started_in = cwd.clone().unwrap_or_else(|| session.cwd.clone());
-	let scope = CommandScope::new(options, cancel_token);
+	let mut scope = CommandScope::new(options, cancel_token);
 
 	let minimizer_mode = if let Some(config) = options.minimizer.as_ref() {
 		minimizer::engine::mode_for(&options.command, config)
 	} else {
 		minimizer::engine::MinimizerMode::None
 	};
+
+	if options.observe_jobs
+		&& matches!(minimizer_mode, minimizer::engine::MinimizerMode::SegmentedChain)
+	{
+		scope.group = Some(SegmentGroup {
+			id:        Arc::default(),
+			units:     session.session.units(),
+			published: false,
+		});
+	}
 
 	let (status, exited, minimized) = match minimizer_mode {
 		minimizer::engine::MinimizerMode::SegmentedChain => {
@@ -1500,6 +1599,16 @@ async fn run_shell_command_in_filesystem(
 			run_shell_command_single(session, &scope, cwd, on_chunk, minimizer_mode).await?
 		},
 	};
+
+	if let Some(mut group) = scope.group.take()
+		&& !scope.cancel.is_cancelled()
+	{
+		if let Some(id) = group.id.get() {
+			session.jobs.extend(group.units.publish_group(*id));
+		}
+		// All submissions have ended; disarm the error/abort guard.
+		group.published = true;
+	}
 
 	Ok(CommandResult::ended(session, &started_in, status, exited, minimized))
 }
@@ -1805,9 +1914,9 @@ async fn run_shell_command_once(
 	run.text_capture = true;
 	let mut result = session
 		.session
-		.run_with(run, stdio, cancel_token.clone())
+		.run_in_group(run, stdio, cancel_token.clone(), scope.group.as_ref().map(|g| g.id.clone()))
 		.await;
-	if let Ok(outcome) = &result {
+	if let Ok(outcome) = &mut result {
 		session.track(outcome);
 	}
 
@@ -1949,9 +2058,9 @@ async fn run_shell_command_streams_in_filesystem(
 	let run = scope.run_options(command, cwd, None);
 	let mut result = session
 		.session
-		.run_with(run, stdio, cancel_token.clone())
+		.run_in_group(run, stdio, cancel_token.clone(), scope.group.as_ref().map(|g| g.id.clone()))
 		.await;
-	if let Ok(outcome) = &result {
+	if let Ok(outcome) = &mut result {
 		session.track(outcome);
 	}
 

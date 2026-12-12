@@ -250,6 +250,17 @@ describe("SessionAnonymizer", () => {
 		expect(at(result, "mountedTools")).toEqual(["ast_grep", tools[2]]);
 	});
 
+	test("replaces a session_init's skill names with placeholders shared by its hidden-skill list", () => {
+		const result = anonymizer.entry({
+			type: "session_init",
+			skills: ["acme-deploy", "invoiceParser"],
+			hiddenSkills: ["invoiceParser"],
+		});
+		expect(at(result, "skills")).toEqual([ph("acme-deploy"), ph("invoiceParser")]);
+		expect(at(result, "hiddenSkills")).toEqual([ph("invoiceParser")]);
+		expect(at(result, "skills", 0)).toMatch(PLACEHOLDER);
+	});
+
 	test("rewrites shell commands keeping programs, known flags, operators, and env references", () => {
 		const acme = ph("acme");
 		expect(
@@ -457,14 +468,5 @@ describe("SessionAnonymizer", () => {
 		expect(JSON.stringify(first)).not.toMatch(/acme|3f2a9c01/);
 		// Equal stamps stay comparable after anonymization, so build changes remain visible.
 		expect(at(second, "runtime")).toEqual(at(first, "runtime"));
-	});
-
-	test("preserves assistant billingMode through anonymization", () => {
-		const out = json(
-			msg({ role: "assistant", billingMode: "subscription", usage: { input: 10, output: 5 } }),
-			msg({ role: "assistant", billingMode: "metered", usage: { input: 10, output: 5 } }),
-		);
-		expect(out).toContain('"billingMode":"subscription"');
-		expect(out).toContain('"billingMode":"metered"');
 	});
 });

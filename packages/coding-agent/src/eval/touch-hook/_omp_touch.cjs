@@ -2,17 +2,16 @@
 /**
  * Report what a Node or Bun process's own file I/O is about to change, for the omp host.
  *
- * `install(getRoute, getScope)` wraps, once per realm, the functions that change files: `node:fs`'s
+ * `install(getRoute)` wraps, once per realm, the functions that change files: `node:fs`'s
  * (sync, callback and `fs.promises`), `Bun.write`, and a `Bun.file()`'s `write`, `writer`, `delete`
- * and `unlink`. Before the process changes a host path, the wrapper sends a binary Touch frame
- * to the daemon's touch channel and waits for a one-byte ACK, sent after the host snapshots the path.
+ * and `unlink`. Before the process changes a candidate path, the wrapper sends a FilteredTouch
+ * frame to the daemon's touch channel and waits for the host's one-byte snapshot decision.
  * The channel is a Unix socket on POSIX and a named pipe (`\\.\pipe\…`) on Windows; `net.connect(path)`
  * opens either, from the worker thread `_omp_touch_worker.cjs`. `_omp_pyhook.py` speaks the same wire.
  *
- * The scope (`getScope()`, else `PI_TOUCH_ROOTS`, `PI_TOUCH_SKIP` and `PI_TOUCH_SYNC`) bounds the
- * work: paths outside every root, or below a skipped directory name, are dropped before any I/O.
- * With `sync` (eval cells) the host may flush mid-run, so every write is reported, not only a path's
- * first.
+ * Skip bulk directory names, paths outside a checkout, and directories the host has rejected.
+ * The host evaluates Git ignore rules. Eval cells (a route provider or `PI_TOUCH_SYNC=1`)
+ * may flush mid-run, so every eligible write is reported, not only a path's first.
  *
  * Two loaders: `_omp_preload.cjs` (every Node or Bun process the host launches, through
  * `NODE_OPTIONS`/`BUN_OPTIONS`; the route comes from `PI_TOUCH_SOCK` and `PI_TOUCH_ID`) and the JS
@@ -28,59 +27,68 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { fileURLToPath } = require("node:url");
 
-// Never commit material, and written in bulk: caches, git's own files, installed packages.
-const BASE_SKIPPED = new Set(["__pycache__", ".git", "node_modules", "site-packages", "dist-packages"]);
 const { O_WRONLY, O_RDWR, O_APPEND, O_CREAT, O_TRUNC } = fs.constants;
 const WRITE_FLAGS = O_WRONLY | O_RDWR | O_APPEND | O_CREAT | O_TRUNC;
 // Windows paths compare case-insensitively.
 const FOLD_CASE = process.platform === "win32";
+const SEP = FOLD_CASE ? "\\\\" : "/";
+const SKIPPED_PART = new RegExp(
+	`(?:^|${SEP})(?:\\.git|\\.jj|__pycache__|node_modules|site-packages|dist-packages)(?:${SEP}|$)`,
+	FOLD_CASE ? "i" : "",
+);
+const POSIX_PARENT = /(?:^|\/)\.\.(?:\/|$)/;
+const POLICY_FILE = new RegExp(`${SEP}\\.git(?:ignore)?(?:${SEP})?$`, FOLD_CASE ? "i" : "");
+const GIT_MARKER = new RegExp(`${SEP}\\.git(?:${SEP})?$`, FOLD_CASE ? "i" : "");
 
 // What each write function is about to change, from its arguments (and `this`, for a Bun file):
-// `{ path, walk }` targets, `walk` for every file below a directory.
-const first = args => [{ path: args[0] }];
-const firstTree = args => [{ path: args[0], walk: true }];
+// A directory is walked by the host.
+const first = args => [args[0]];
+const second = args => [args[1]];
 const FS_TARGETS = {
 	writeFile: first,
 	appendFile: first,
 	truncate: first,
 	unlink: first,
-	rm: firstTree,
-	rmdir: firstTree,
-	rename: args => [
-		{ path: args[0], walk: true },
-		{ path: args[1], walk: true },
-	],
-	copyFile: args => [{ path: args[1] }],
-	cp: args => [{ path: args[1], walk: true }],
-	link: args => [{ path: args[1] }],
+	rm: first,
+	// Ordinary mkdirs need no snapshot; creating a checkout marker changes cached membership.
+	mkdir: args => {
+		try {
+			const file = hostPath(args[0]);
+			return file !== undefined && GIT_MARKER.test(file) ? first(args) : [];
+		} catch {
+			return []; // Let mkdir itself handle invalid path arguments.
+		}
+	},
+	rmdir: first,
+	rename: args => [args[0], args[1]],
+	copyFile: second,
+	cp: second,
+	link: second,
 	open: args => (writes(args[1]) ? first(args) : []),
 };
 
 let activeRoute;
-let activeScope;
 let installed = false;
 
 /**
- * Report to the `{ sock, id }` route `getRoute()` returns, within the `{ roots, skip, sync }`
- * scope `getScope()` returns. Omitted providers use `PI_TOUCH_*` in the environment. Wraps the
- * write functions on the first call.
+ * Report to the active eval cell's `{ sock, id }` route, or nowhere outside a cell.
+ * A preload without a route provider uses `PI_TOUCH_*` from the process environment.
  */
-function install(getRoute, getScope) {
+function install(getRoute) {
 	activeRoute = getRoute;
-	activeScope = getScope;
 	if (installed) return;
 	installed = true;
 	for (const name in FS_TARGETS) {
-		wrap(fs, name, FS_TARGETS[name]);
-		wrap(fs, `${name}Sync`, FS_TARGETS[name]);
-		wrap(fs.promises, name, FS_TARGETS[name]);
+		const directoryOp = name === "rm" || name === "rmdir" || name === "rename" || name === "cp";
+		wrap(fs, name, FS_TARGETS[name], directoryOp);
+		wrap(fs, `${name}Sync`, FS_TARGETS[name], directoryOp);
+		wrap(fs.promises, name, FS_TARGETS[name], directoryOp);
 	}
 	wrap(fs, "createWriteStream", args => (writes(streamFlags(args[1])) ? first(args) : []));
 	if (typeof Bun !== "undefined") {
-		wrap(Bun, "write", args => [{ path: bunPath(args[0]) }]);
+		wrap(Bun, "write", args => [bunPath(args[0])]);
 		const file = Object.getPrototypeOf(Bun.file("."));
-		for (const name of ["write", "writer", "delete", "unlink"])
-			wrap(file, name, (_args, self) => [{ path: bunPath(self) }]);
+		for (const name of ["write", "writer", "delete", "unlink"]) wrap(file, name, (_args, self) => [bunPath(self)]);
 	}
 	// Node: ESM importers of `node:fs` see the wrappers too. Bun's namespaces stay snapshots.
 	require("node:module").syncBuiltinESMExports?.();
@@ -98,7 +106,7 @@ function trackedBuiltin(specifier, namespace) {
 	return module ? { ...namespace, ...module, default: module } : namespace;
 }
 
-function wrap(owner, name, targets) {
+function wrap(owner, name, targets, directoryOp = false) {
 	const original = owner[name];
 	if (typeof original !== "function") return;
 	const logged = function (...args) {
@@ -106,7 +114,8 @@ function wrap(owner, name, targets) {
 			const route = activeRoute ? activeRoute() : process.env;
 			const sock = activeRoute ? route?.sock : route.PI_TOUCH_SOCK;
 			const id = activeRoute ? route?.id : route.PI_TOUCH_ID;
-			if (sock && id) logTargets(sock, id, targets(args, this));
+			if (sock && id)
+				logTargets(sock, id, targets(args, this), Boolean(activeRoute) || route.PI_TOUCH_SYNC === "1", directoryOp);
 		}
 		return Reflect.apply(original, this, args);
 	};
@@ -133,69 +142,13 @@ function bunPath(target) {
 	return target;
 }
 
-// The scope of the current write, parsed once per distinct value: an env string, or the array a
-// `getScope` hands back. `roots` are `{ path, prefix }` (case-folded on Windows); `skip` a Set.
-const parsedScope = { roots: [], skip: BASE_SKIPPED, sync: false };
-let rootsKey;
-let skipKey;
-
-function currentScope() {
-	let roots, skip, sync;
-	if (activeScope) {
-		const given = activeScope();
-		roots = given?.roots;
-		skip = given?.skip;
-		sync = given?.sync === true;
-	} else {
-		const env = process.env;
-		roots = env.PI_TOUCH_ROOTS;
-		skip = env.PI_TOUCH_SKIP;
-		sync = env.PI_TOUCH_SYNC === "1";
-	}
-	if (roots !== rootsKey) {
-		rootsKey = roots;
-		parsedScope.roots = listOf(roots).map(root => {
-			const resolved = fold(hostPath(root));
-			return { path: resolved, prefix: resolved.endsWith(path.sep) ? resolved : resolved + path.sep };
-		});
-	}
-	if (skip !== skipKey) {
-		skipKey = skip;
-		const names = listOf(skip);
-		parsedScope.skip =
-			names.length === 0 ? BASE_SKIPPED : new Set([...BASE_SKIPPED, ...names.map(FOLD_CASE ? fold : byteKey)]);
-	}
-	parsedScope.sync = sync;
-	return parsedScope;
-}
-
-/** The non-empty entries of a delimited env value or a list. */
-function listOf(value) {
-	const list = typeof value === "string" ? value.split(path.delimiter) : (value ?? []);
-	return list.filter(Boolean);
-}
-
-function fold(value) {
-	return FOLD_CASE ? value.toLowerCase() : value;
-}
-
-/** Whether `file` is inside a root (any, with none) and below no skipped directory name within it. */
-function inScope(file, { roots, skip }) {
-	const key = fold(file);
-	let start = roots.length === 0 ? 0 : -1;
-	for (const root of roots) {
-		if (key === root.path || key.startsWith(root.prefix)) {
-			start = Math.min(key.length, root.prefix.length);
-			break;
-		}
-	}
-	return (
-		start >= 0 &&
-		!key
-			.slice(start)
-			.split(path.sep)
-			.some(part => skip.has(part))
-	);
+/** A skipped basename before `..` need not contain the destination; let the host resolve it. */
+function skipped(file) {
+	if (!SKIPPED_PART.test(file)) return false;
+	if (FOLD_CASE) return true;
+	if (file.endsWith("/..")) return false;
+	const up = file.lastIndexOf("/../");
+	return up < 0 || SKIPPED_PART.test(file.slice(up + 3));
 }
 
 // Set while reporting, so nothing the client does reaches a wrapper again.
@@ -206,35 +159,143 @@ let routeSock;
 let routeId;
 let routeFailed = false;
 const seen = new Set();
+// Only physical directory names. Never reuse a previous realpath of a logical spelling.
+const directories = new Map();
+const MAX_DIRECTORIES = 4096;
+
+function forgetPolicy() {
+	directories.clear();
+	seen.clear();
+}
+
+function rememberDirectory(dir, eligible) {
+	if (directories.size >= MAX_DIRECTORIES && !directories.has(dir)) directories.clear();
+	directories.set(dir, eligible);
+}
+
+// Unix path keys are latin1-encoded bytes. Pass ASCII directly, but don't let fs UTF-8 encode a byte name.
+function nativePath(file) {
+	return FOLD_CASE || !/[^\x00-\x7f]/.test(file) ? file : Buffer.from(file, "latin1");
+}
+
+function physical(dir) {
+	return fs.realpathSync.native(nativePath(dir), { encoding: FOLD_CASE ? "utf8" : "latin1" });
+}
+
+function eligibleDirectory(dir) {
+	let eligible = directories.get(dir);
+	if (eligible !== undefined) return eligible;
+	// The logical path check may not see a bulk directory hidden behind a symlink.
+	if (SKIPPED_PART.test(dir)) {
+		rememberDirectory(dir, false);
+		return false;
+	}
+	const visited = [];
+	for (;;) {
+		visited.push(dir);
+		const marker = fs.statSync(nativePath(path.join(dir, ".git")), { throwIfNoEntry: false });
+		if (marker && (marker.isDirectory() || marker.isFile())) {
+			eligible = true;
+			break;
+		}
+		const parent = path.dirname(dir);
+		if (parent === dir) {
+			eligible = false;
+			break;
+		}
+		dir = parent;
+		eligible = directories.get(dir);
+		if (eligible !== undefined) break;
+	}
+	for (let i = visited.length - 1; i >= 0; i--) rememberDirectory(visited[i], eligible);
+	return eligible;
+}
+
+/** false: skip. null: ambiguous, defer to the host without learning. Otherwise the physical parent. */
+function candidateParent(file, directoryOp) {
+	try {
+		// File-only operations need only the physical parent. The host checks the
+		// leaf before ACK 3; only structural operations may target a checkout itself.
+		const entry = directoryOp ? fs.lstatSync(nativePath(file), { throwIfNoEntry: false }) : undefined;
+		if (entry?.isDirectory()) return eligibleDirectory(physical(file)) ? null : false;
+		if (entry && !entry.isFile()) return null;
+		const immediate = path.dirname(file);
+		let dir = immediate;
+		for (;;) {
+			let real;
+			try {
+				real = physical(dir);
+			} catch (error) {
+				// A writer can create missing parent directories. Inherit from the nearest
+				// existing one, but don't cache the missing suffix or a hint on its behalf.
+				if (
+					error.code !== "ENOENT" ||
+					path.basename(dir) === ".." ||
+					fs.lstatSync(nativePath(dir), { throwIfNoEntry: false })
+				)
+					return null;
+				const parent = path.dirname(dir);
+				if (parent === dir) return null;
+				dir = parent;
+				continue;
+			}
+			if (!eligibleDirectory(real)) return false;
+			return dir === immediate && (!directoryOp || entry) ? real : null;
+		}
+	} catch {
+		// Inaccessible path, marker or parent. Never turn uncertainty into a negative cache entry.
+		return null;
+	}
+}
 // The worker owns a reusable connection while the writing thread waits on the shared ACK state.
 let relay;
+// Until the frame is on the channel: starting the relay worker and connecting, which a loaded machine slows.
+const SEND_TIMEOUT_MS = 10_000;
+// From the frame on the channel to its ACK. The broker answers within its own receipt timeout (1.5s).
 const ACK_TIMEOUT_MS = 2000;
 const MAX_PATH_BYTES = 65536;
 
 /**
- * Send each in-scope target to the host's touch channel and wait for its ACK: the host snapshots the
+ * Send each target to the host's touch channel and wait for its ACK: the host snapshots the
  * file (or every file below a directory) before the write goes ahead. Never throws.
  */
-function logTargets(sock, id, targets) {
+function logTargets(sock, id, targets, sync, directoryOp) {
 	if (targets.length === 0) return;
 	logging = true;
+	let policyChanged = false;
 	try {
 		if (sock !== routeSock || id !== routeId) {
 			routeSock = sock;
 			routeId = id;
 			routeFailed = typeof id !== "string" || id.length < 1 || id.length > 64 || /[^A-Za-z0-9_-]/.test(id);
-			seen.clear();
+			forgetPolicy();
 		}
 		if (routeFailed) return;
-		const scope = currentScope();
 		for (const target of targets) {
-			const file = hostPath(target.path);
-			if (file === undefined || !inScope(file, scope)) continue;
-			if (!scope.sync) {
-				if (seen.has(file)) continue;
-				seen.add(file);
+			const file = hostPath(target);
+			if (file === undefined) continue;
+			const skip = skipped(file);
+			if (POLICY_FILE.test(file) && (!skip || !skipped(path.dirname(file)))) {
+				// Re-report each rule edit, even in a previously ignored directory. File-only
+				// ignores got ACK 1 and may also stop being ignored after this mutation.
+				policyChanged = true;
+				forgetPolicy();
 			}
-			if (!report(sock, id, file)) {
+			if (skip) continue;
+			const parent = candidateParent(file, directoryOp);
+			if (parent === false) continue;
+			const key = !sync && parent !== null ? path.join(parent, path.basename(file)) : undefined;
+			if (key !== undefined && seen.has(key)) continue;
+			const ack = report(sock, id, file);
+			if (ack === 3 && parent !== null) {
+				// A symlinked parent might have been retargeted while awaiting the host.
+				try {
+					if (physical(path.dirname(file)) === parent) rememberDirectory(parent, false);
+				} catch {
+					// Parent disappeared; discard the hint, but still process the next target.
+				}
+			} else if (ack === 1 && key !== undefined) seen.add(key);
+			else if (ack === 2) {
 				routeFailed = true;
 				break;
 			}
@@ -242,6 +303,9 @@ function logTargets(sock, id, targets) {
 	} catch {
 		// Best effort: an operation must not fail because reporting did.
 	} finally {
+		// In particular, a rename has two pre-mutation targets. Neither one's old
+		// rules should seed tracking for the filesystem after that rename.
+		if (policyChanged) forgetPolicy();
 		logging = false;
 	}
 }
@@ -270,16 +334,16 @@ function stopRelay(client) {
 	void client.worker.terminate().catch(() => {});
 }
 
-/** One request/ACK round trip; false only when the connection failed or timed out. */
+/** One request/ACK round trip. 2 is a local transport failure, never a wire ACK. */
 function report(sock, id, file) {
 	const size = FOLD_CASE ? Buffer.byteLength(file) : file.length;
-	if (size === 0 || size > MAX_PATH_BYTES || file.includes("\0")) return true;
+	if (size === 0 || size > MAX_PATH_BYTES || file.includes("\0")) return 0;
 	const length = 3 + id.length + size;
 	// Unpooled so the worker can take ownership of exactly this frame.
 	const frame = Buffer.allocUnsafeSlow(4 + length);
 	frame.writeUInt32LE(length, 0);
 	frame[4] = 1; // version
-	frame[5] = 1; // Touch
+	frame[5] = 10; // FilteredTouch
 	frame[6] = id.length;
 	frame.write(id, 7, id.length, "ascii");
 	frame.write(file, 7 + id.length, size, FOLD_CASE ? "utf8" : "latin1");
@@ -287,13 +351,17 @@ function report(sock, id, file) {
 	const { worker, ack } = client;
 	Atomics.store(ack, 0, -1);
 	worker.postMessage(frame, [frame.buffer]);
-	if (Atomics.wait(ack, 0, -1, ACK_TIMEOUT_MS) === "timed-out") {
+	// The worker moves -1 to -2 once the frame is written, then to the ACK. Only the host's answer is
+	// held to the ACK budget: a cold relay must not cost a cell its tracking (a failed report ends the route).
+	if (
+		Atomics.wait(ack, 0, -1, SEND_TIMEOUT_MS) === "timed-out" ||
+		Atomics.wait(ack, 0, -2, ACK_TIMEOUT_MS) === "timed-out"
+	) {
 		// A late ACK must not satisfy the next route's request.
 		stopRelay(client);
-		return false;
+		return 2;
 	}
-	// A refusal only rejects this request, not the shared connection.
-	return Atomics.load(ack, 0) !== 2;
+	return Atomics.load(ack, 0);
 }
 
 // POSIX keys map each filesystem byte to one character. `/`, `.` and `..` still work
@@ -311,11 +379,15 @@ function hostPath(value) {
 	if (Buffer.isBuffer(value)) value = value.toString(FOLD_CASE ? "utf8" : "latin1");
 	else if (typeof value !== "string") return undefined;
 	else if (!FOLD_CASE) value = byteKey(value);
-	if (FOLD_CASE || path.isAbsolute(value)) return path.resolve(value);
-	// process.cwd() decodes UTF-8. Recover the actual directory bytes if that may have been lossy.
-	const cwd = process.cwd();
-	const base = cwd.includes("\uFFFD") ? fs.realpathSync.native(".", { encoding: "latin1" }) : byteKey(cwd);
-	return path.resolve(base, value);
+	if (FOLD_CASE) return path.resolve(value);
+	if (!path.isAbsolute(value)) {
+		// process.cwd() decodes UTF-8. Recover the actual directory bytes if that may have been lossy.
+		const cwd = process.cwd();
+		const base = cwd.includes("\uFFFD") ? fs.realpathSync.native(".", { encoding: "latin1" }) : byteKey(cwd);
+		value = base.endsWith("/") ? base + value : `${base}/${value}`;
+	}
+	// POSIX traverses a symlink before its following `..`; lexical resolution would report another file.
+	return POSIX_PARENT.test(value) ? value : path.normalize(value);
 }
 
 module.exports = { install, trackedBuiltin };

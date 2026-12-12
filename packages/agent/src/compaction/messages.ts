@@ -5,6 +5,7 @@ import type {
 	ProviderPayload,
 	TextContent,
 	ToolResultMessage,
+	UserContentBlock,
 } from "@oh-my-pi/pi-ai";
 import { prompt } from "@oh-my-pi/pi-utils";
 import type { AgentMessage } from "../types";
@@ -45,6 +46,12 @@ export interface BranchSummaryMessage {
 	timestamp: number;
 }
 
+/** Why an idle compaction ran, for the transcript divider rather than provider replay. */
+export interface IdleCompactionInfo {
+	readonly trigger: "idle-timer" | "cold-resume" | "model-switch";
+	readonly fallbackFrom?: string;
+}
+
 export interface CompactionSummaryMessage {
 	role: "compactionSummary";
 	/** Runtime replay state: a spoken delegation was still open at the retained-history boundary. */
@@ -56,6 +63,7 @@ export interface CompactionSummaryMessage {
 	tokensAfter?: number;
 	/** Harness compaction method that produced this summary (display metadata). */
 	method?: string;
+	idle?: IdleCompactionInfo;
 	providerPayload?: ProviderPayload;
 	/** Runtime-only ordered archive blocks for snapcompact: old text region,
 	 *  imaged middle, then new text region. When present, `summary` is already
@@ -90,7 +98,7 @@ declare module "../types" {
 }
 export type ConvertToLlm = (messages: AgentMessage[]) => Message[];
 
-function getPrunedToolResultContent(message: ToolResultMessage): (TextContent | ImageContent)[] {
+function getPrunedToolResultContent(message: ToolResultMessage): UserContentBlock[] {
 	if (message.prunedAt === undefined) {
 		return message.content;
 	}
@@ -99,7 +107,7 @@ function getPrunedToolResultContent(message: ToolResultMessage): (TextContent | 
 	const firstTextIndex = message.content.findIndex(content => content.type === "text");
 	if (firstTextIndex < 0) return [{ type: "text", text }, ...message.content];
 
-	const content: (TextContent | ImageContent)[] = [];
+	const content: UserContentBlock[] = [];
 	for (let index = 0; index < message.content.length; index++) {
 		const block = message.content[index];
 		if (block.type !== "text") content.push(block);
@@ -145,6 +153,7 @@ export interface CompactionSummaryMessageOptions {
 	warning?: string;
 	/** Harness compaction method that produced this summary (e.g. "remote", "soft", "handoff"). */
 	method?: string;
+	idle?: IdleCompactionInfo;
 	/** Estimated context tokens after the rewrite, for display alongside `tokensBefore`. */
 	tokensAfter?: number;
 	/** See {@link CompactionSummaryMessage.historyRewriteAt}. */
@@ -165,6 +174,7 @@ export function createCompactionSummaryMessage(
 		retainedPrompts,
 		warning,
 		method,
+		idle,
 		tokensAfter,
 		historyRewriteAt,
 	} = options;
@@ -178,6 +188,7 @@ export function createCompactionSummaryMessage(
 		tokensBefore,
 		tokensAfter,
 		method,
+		idle,
 		providerPayload,
 		blocks: blocks && blocks.length > 0 ? blocks : undefined,
 		retainedPrompts: retainedPrompts && retainedPrompts.length > 0 ? retainedPrompts : undefined,
@@ -287,18 +298,23 @@ export function convertMessageToLlm(message: AgentMessage): Message | undefined 
 	}
 
 	switch (message.role) {
-		case "user":
-			return { ...message, attribution: message.attribution ?? "user" };
+		case "user": {
+			const { richText: _richText, ...user } = message;
+			return { ...user, attribution: user.attribution ?? "user" };
+		}
 		case "developer":
 			return { ...message, attribution: message.attribution ?? "agent" };
 		case "assistant":
 			return message;
-		case "toolResult":
+		case "toolResult": {
+			const toolResult = message as ToolResultMessage;
+			if (toolResult.collapsedAt !== undefined) return undefined;
 			return {
-				...message,
-				content: getPrunedToolResultContent(message as ToolResultMessage),
-				attribution: message.attribution ?? "agent",
+				...toolResult,
+				content: getPrunedToolResultContent(toolResult),
+				attribution: toolResult.attribution ?? "agent",
 			};
+		}
 		default:
 			return undefined;
 	}

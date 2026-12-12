@@ -10,7 +10,7 @@ describe("extension/hook loader process.exit guard (#3680)", () => {
 	let project: TempDir;
 
 	beforeEach(() => {
-		project = TempDir.createSync("@omp-exit-guard-");
+		project = TempDir.createSync("omp-exit-guard-");
 	});
 
 	afterEach(() => {
@@ -151,7 +151,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
 
-const dir = TempDir.createSync("@omp-deferred-quit-");
+const dir = TempDir.createSync("omp-deferred-quit-");
 await Settings.init({ inMemory: true, cwd: dir.path() });
 initTheme();
 const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"));
@@ -255,5 +255,102 @@ await Bun.sleep(10_000);
 		});
 
 		expect(process.exit).toBe(originalExit);
+	});
+
+	it("skips restoring stdin listeners when activeTerminalDriver() changes during withHostGuard", async () => {
+		const { exitCode, stdout, stderr } = await runProbe(`
+import { withHostGuard } from "@oh-my-pi/pi-coding-agent/extensibility/utils";
+import { activeTerminalDriver, claimTerminal, releaseTerminal } from "@oh-my-pi/pi-tui/driver/session";
+import { ProcessTerminalInput } from "@oh-my-pi/pi-tui/driver/process/terminal-input";
+
+const fakeDriver = { stop: () => Promise.resolve() };
+
+// (a) null -> fakeDriver: driver listener survives on stdin while extension listener is removed.
+const driverListenerA = () => {};
+const extListenerA = () => {};
+await withHostGuard(async () => {
+	claimTerminal(fakeDriver, async () => {}, { data: driverListenerA });
+	process.stdin.on("data", driverListenerA);
+	process.stdin.on("data", extListenerA);
+});
+if (activeTerminalDriver() !== fakeDriver) throw new Error("expected fakeDriver to remain active");
+if (!process.stdin.rawListeners("data").includes(driverListenerA)) {
+	throw new Error("expected driverListenerA to survive null -> fakeDriver");
+}
+if (process.stdin.rawListeners("data").includes(extListenerA)) {
+	throw new Error("expected extListenerA to be removed on null -> fakeDriver");
+}
+process.stdin.removeListener("data", driverListenerA);
+
+// (b) fakeDriver -> null: active driver stops inside withHostGuard, removing its own
+// driverListener and pausing stdin, while a module adds extListener and calls resume().
+const driverListener = () => {};
+const extListener = () => {};
+process.stdin.on("data", driverListener);
+process.stdin.resume();
+await withHostGuard(async () => {
+	releaseTerminal(fakeDriver);
+	process.stdin.removeListener("data", driverListener);
+	process.stdin.pause();
+	process.stdin.on("data", extListener);
+	process.stdin.resume();
+});
+if (activeTerminalDriver() !== null) throw new Error("expected activeTerminalDriver() to be null");
+if (process.stdin.rawListeners("data").includes(extListener)) {
+	throw new Error("expected extListener to be removed");
+}
+if (process.stdin.rawListeners("data").includes(driverListener)) {
+	throw new Error("expected driverListener not to be re-added");
+}
+if (!process.stdin.isPaused()) {
+	throw new Error("expected stdin.isPaused() to be true");
+}
+
+// (c) null -> fakeDriver -> null: innerListener added during withHostGuard is stripped.
+const innerListener = () => {};
+await withHostGuard(async () => {
+	claimTerminal(fakeDriver, async () => {});
+	releaseTerminal(fakeDriver);
+	process.stdin.on("data", innerListener);
+});
+if (process.stdin.rawListeners("data").includes(innerListener)) {
+	throw new Error("expected innerListener to be stripped on null -> fakeDriver -> null");
+}
+
+// (d) ProcessTerminalInput.stdinListeners() is non-empty before start() and preserved across withHostGuard.
+const input = new ProcessTerminalInput(
+	{ write: () => {} },
+	{
+		stdin: process.stdin,
+		stdout: { columns: 80, rows: 24, on: () => {}, off: () => {} },
+		probeTimeoutMs: 5,
+	},
+);
+const listeners = input.stdinListeners();
+if (!listeners.data || !listeners.end || !listeners.close || !listeners.error) {
+	throw new Error("expected ProcessTerminalInput.stdinListeners() to return { data, end, close, error } before start()");
+}
+const extListenerD = () => {};
+try {
+	await withHostGuard(async () => {
+		claimTerminal(fakeDriver, async () => {}, listeners);
+		await input.start();
+		process.stdin.on("data", extListenerD);
+	});
+	if (!process.stdin.rawListeners("data").includes(listeners.data)) {
+		throw new Error("expected ProcessTerminalInput data listener to survive withHostGuard");
+	}
+	if (process.stdin.rawListeners("data").includes(extListenerD)) {
+		throw new Error("expected extListenerD to be removed after withHostGuard");
+	}
+} finally {
+	input.stop();
+	releaseTerminal(fakeDriver);
+}
+process.stdout.write("ok\\n");
+`);
+		expect(stderr).toBe("");
+		expect(exitCode).toBe(0);
+		expect(stdout).toContain("ok");
 	});
 });

@@ -11,11 +11,9 @@ import { InternalUrlRouter } from "../internal-urls";
 import { replaceTabs } from "../utils/text-width";
 import { sessionLocalProtocolOptions } from "../internal-urls/context";
 import { encodeLocalPath } from "../modes/local-file-editor";
-import { createModelBrowserSource } from "../modes/model-browser-source";
 import { getConfiguredThinkingLevelMetadata } from "../thinking/levels";
 import { expandTilde } from "../tools/path-utils";
 import type { SubcommandDef, TuiSlashCommandRuntime } from "./types";
-import { createModelMentionSource, type ModelMentionCandidateSource } from "../autocomplete/model-mention";
 
 /** Options shared by the declarative subcommand completers. */
 interface SubcommandCompletionOptions {
@@ -86,6 +84,27 @@ export function buildEffortInlineHint(runtime: TuiSlashCommandRuntime): (argumen
 		buildSubcommandInlineHint(
 			runtime.ctx.viewSession.getAvailableEffortSelectors().map(name => ({ name, description: "" })),
 		)(argumentText);
+}
+
+/** `/compact` modes to offer: `spotlight` only once Spotlight is known to serve the session's Stencil account. */
+function offeredCompactModes(modes: SubcommandDef[], runtime: TuiSlashCommandRuntime): SubcommandDef[] {
+	return runtime.ctx.session.offersSpotlightCompaction() ? modes : modes.filter(mode => mode.name !== "spotlight");
+}
+
+/** getArgumentCompletions for `/compact <mode>`: the {@link offeredCompactModes}. */
+export function buildCompactArgumentCompletions(
+	modes: SubcommandDef[],
+	runtime: TuiSlashCommandRuntime,
+): (argumentPrefix: string) => AutocompleteItem[] | null {
+	return argumentPrefix => buildArgumentCompletions(offeredCompactModes(modes, runtime))(argumentPrefix);
+}
+
+/** getInlineHint for `/compact <mode>` from the same modes as the dropdown. */
+export function buildCompactInlineHint(
+	modes: SubcommandDef[],
+	runtime: TuiSlashCommandRuntime,
+): (argumentText: string) => string | null {
+	return argumentText => buildSubcommandInlineHint(offeredCompactModes(modes, runtime))(argumentText);
 }
 
 /**
@@ -214,48 +233,27 @@ export function buildStaticInlineHint(hint: string): (argumentText: string) => s
 }
 
 /**
- * Build getArgumentCompletions for `/switch <model>`, ordered like the alt+p
- * picker for the same query: a leading `@` lists configured role aliases
- * (ctrl+p cycle roles first, in cycle order); anything else lists the
- * session's cycle scope (or every authenticated model) as `provider/id`,
- * fuzzy-ranked with the picker's role/MRU/provider affinity. Any `:level`
- * suffix already typed is kept out of the match and re-appended. Returning
- * role matches also keeps `@smol` from falling through to `@`-file mention
- * completion.
+ * getArgumentCompletions for a model-selector argument (`/model`, `/switch`) that starts with `@`:
+ * configured role aliases, ctrl+p cycle roles first in cycle order, keeping any typed `:suffix`.
+ * Other arguments are completed by the model mention palette; listing roles here also keeps `@smol`
+ * from falling through to `@`-file mention completion.
  */
-export function buildModelSelectorCompletions(
+export function buildModelRoleCompletions(
 	runtime: TuiSlashCommandRuntime,
 ): (argumentPrefix: string) => AutocompleteItem[] | null {
-	let rankModels: ModelMentionCandidateSource | undefined;
 	return (argumentPrefix: string) => {
-		if (argumentPrefix.includes(" ")) return null;
+		if (!argumentPrefix.startsWith("@") || argumentPrefix.includes(" ")) return null;
 		const suffixIndex = argumentPrefix.indexOf(":");
 		const suffix = suffixIndex === -1 ? "" : argumentPrefix.slice(suffixIndex);
-		const query = suffixIndex === -1 ? argumentPrefix : argumentPrefix.slice(0, suffixIndex);
+		const lower = (suffixIndex === -1 ? argumentPrefix : argumentPrefix.slice(0, suffixIndex)).toLowerCase();
+		const { settings } = runtime.ctx;
 		const matches: AutocompleteItem[] = [];
-		if (query.startsWith("@")) {
-			const { settings } = runtime.ctx;
-			const lower = query.toLowerCase();
-			for (const role of new Set([...cfgCycleOrder.get(settings), ...getKnownRoleIds(settings)])) {
-				const configured = settings.getModelRole(role);
-				if (!configured) continue;
-				const alias = formatModelRoleAlias(role);
-				if (!alias.toLowerCase().includes(lower)) continue;
-				matches.push({ value: `${alias}${suffix} `, label: alias, description: configured });
-			}
-		} else {
-			rankModels ??= createModelMentionSource({
-				source: createModelBrowserSource(runtime.ctx.settings, model =>
-					runtime.ctx.session.effectiveServiceTier(model),
-				),
-				registry: runtime.ctx.session.modelRegistry,
-				scopedModels: () => runtime.ctx.session.scopedModels.map(entry => entry.model),
-			});
-			// Later keystrokes list whatever a retry of failed provider discovery recovers.
-			void rankModels.retryDiscovery?.();
-			for (const { selector, model } of rankModels(query)) {
-				matches.push({ value: `${selector}${suffix} `, label: selector, description: model.name });
-			}
+		for (const role of new Set([...cfgCycleOrder.get(settings), ...getKnownRoleIds(settings)])) {
+			const configured = settings.getModelRole(role);
+			if (!configured) continue;
+			const alias = formatModelRoleAlias(role);
+			if (!alias.toLowerCase().includes(lower)) continue;
+			matches.push({ value: `${alias}${suffix} `, label: alias, description: configured });
 		}
 		return matches.length > 0 ? matches : null;
 	};

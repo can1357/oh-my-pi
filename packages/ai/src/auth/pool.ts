@@ -4,6 +4,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { credentialDataMatches, resolveCredentialIdentityKey, serializeCredential } from "./sqlite-credential-store";
 import type { BlockStoreHealth } from "./blocks";
 import type { AccountPolicies } from "./policy";
+import type { CredentialSources } from "./sources";
 import type { AuthCredentialStore } from "./store";
 import { REMOTE_REFRESH_SENTINEL } from "./types";
 import type {
@@ -14,6 +15,7 @@ import type {
 	AuthCredentialSnapshotEntry,
 	AuthStorageData,
 	CredentialDisabledEvent,
+	CredentialSource,
 	CredentialsApi,
 	DisabledCredentialSummary,
 	OAuthCredential,
@@ -29,17 +31,6 @@ const MAX_PENDING_DISABLED_EVENTS = 32;
 function fingerprintOAuthBearer(bearer: string): string {
 	return Bun.SHA256.hash(bearer, "base64url");
 }
-
-/** Whether `credential` uses subscription billing (OAuth, or a login API key on an opted-in provider). */
-export function isSubscriptionCredential(provider: string, credential: AuthCredential): boolean {
-	if (credential.type === "oauth") return true;
-	return (
-		authPolicyFor(provider)?.loginSubscription === true &&
-		credential.type === "api_key" &&
-		credential.source === "login"
-	);
-}
-
 /**
  * Strip broker-invisible secrets before a credential crosses the wire: the
  * refresh token becomes the sentinel and the Kiro OIDC client secret and DPoP
@@ -105,6 +96,8 @@ function storedCredentialArraysEqual(left: StoredCredential[], right: StoredCred
 export interface CredentialPoolOptions {
 	policies: AccountPolicies;
 	blockHealth: BlockStoreHealth;
+	/** Lent logins, shared across store replacements; the store overlays them on its own rows. */
+	sources: CredentialSources;
 	/** Called whenever a provider's credential set changed locally. */
 	onReset: (provider: string) => void;
 }
@@ -132,6 +125,8 @@ export class CredentialPool implements CredentialsApi {
 	#generation = 1;
 	#generationListeners: Set<(generation: number) => void> = new Set();
 	#closed = false;
+	/** The reload a {@link CredentialPool.poll} started for an external commit, joined by concurrent polls. */
+	#externalReload: Promise<boolean> | undefined;
 
 	#store: AuthCredentialStore;
 	#options: CredentialPoolOptions;
@@ -161,16 +156,6 @@ export class CredentialPool implements CredentialsApi {
 		this.#options.onReset(provider);
 	}
 
-	/** Re-list one provider and adopt its persisted rows in memory. */
-	reloadProvider(provider: string): StoredAuthCredential[] {
-		const rows = this.#store.listAuthCredentials(provider);
-		this.replace(
-			provider,
-			rows.map(row => ({ id: row.id, credential: row.credential })),
-		);
-		return rows;
-	}
-
 	/** Persist a login-entered API key. */
 	async storeLoginApiKey(provider: string, key: string): Promise<void> {
 		const credential: ApiKeyCredential = { type: "api_key", key, source: "login" };
@@ -196,10 +181,29 @@ export class CredentialPool implements CredentialsApi {
 	/**
 	 * Reload state after another process commits to the backing store, then
 	 * notify snapshot consumers even when only credential blocks changed.
+	 *
+	 * The store reports a commit once, to the first poll that asks. A poll made
+	 * while that poll is still reloading waits for its reload (and then polls
+	 * again) instead of returning `false` over a half-reloaded pool.
 	 */
 	async poll(): Promise<boolean> {
+		const inFlight = this.#externalReload;
+		if (inFlight) {
+			const reloaded = await inFlight;
+			return (await this.poll()) || reloaded;
+		}
 		const pollExternalChanges = this.#store.pollExternalChanges?.bind(this.#store);
 		if (!pollExternalChanges?.()) return false;
+		const reload = this.#reloadExternalCommit();
+		this.#externalReload = reload;
+		try {
+			return await reload;
+		} finally {
+			if (this.#externalReload === reload) this.#externalReload = undefined;
+		}
+	}
+
+	async #reloadExternalCommit(): Promise<boolean> {
 		const previousGeneration = this.#generation;
 		await this.reload();
 		if (this.#generation === previousGeneration) this.bump("external-store");
@@ -690,6 +694,14 @@ export class CredentialPool implements CredentialsApi {
 			?.id;
 	}
 
+	setSource(provider: string, source: CredentialSource): void {
+		this.#options.sources.set(provider, source);
+	}
+
+	removeSource(provider: string): void {
+		this.#options.sources.remove(provider);
+	}
+
 	/**
 	 * Remove credential for a provider.
 	 */
@@ -730,7 +742,12 @@ export class CredentialPool implements CredentialsApi {
 
 	/** OAuth and provider-opted-in login API keys use subscription billing. */
 	hasSubscription(provider: string): boolean {
-		return this.credentials(provider).some(credential => isSubscriptionCredential(provider, credential));
+		const credentials = this.credentials(provider);
+		if (credentials.some(credential => credential.type === "oauth")) return true;
+		return (
+			authPolicyFor(provider)?.loginSubscription === true &&
+			credentials.some(credential => credential.type === "api_key" && credential.source === "login")
+		);
 	}
 
 	/**

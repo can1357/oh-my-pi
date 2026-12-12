@@ -46,7 +46,6 @@ import {
 	type TspOverlayProps,
 	type TspPickerProps,
 } from "@oh-my-pi/pi-wire";
-import type { UiEvent } from "../events";
 import type { CanvasProps, UiNode } from "../node";
 import { type Accessor, computed, createRoot, effect, untrack } from "../reactive";
 import { isSettled, type Surface } from "../surface";
@@ -139,12 +138,6 @@ export interface NativeFrame {
 	readonly blobs: ReadonlySet<string>;
 }
 
-/** A terminal event resolved to its node: the path from its top-level node, and the {@link UiEvent} it means. */
-export interface ResolvedEvent {
-	readonly path: readonly UiNode[];
-	readonly event: UiEvent;
-}
-
 function escapeSegment(segment: string): string {
 	return segment.replace(/[%/~^]/g, c => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
 }
@@ -171,18 +164,31 @@ function longestIncreasing(values: readonly number[]): Set<number> {
 	return out;
 }
 
-/** Collect blob ids referenced by `props` (an image's `blob`, editor decorations, picker item and scope marks). */
+function collectPropNodeBlobs(value: unknown, out: Set<string>): void {
+	if (typeof value !== "object" || value === null || Array.isArray(value)) return;
+	const node = value as { p?: unknown; c?: unknown };
+	if (typeof node.p === "object" && node.p !== null && !Array.isArray(node.p)) {
+		collectBlobs(node.p as Props, out);
+	}
+	if (Array.isArray(node.c)) {
+		for (const child of node.c) collectPropNodeBlobs(child, out);
+	}
+}
+
+/** Collect blob ids referenced by `props` (an image's `blob`, hovercards, editor decorations, picker/mark items). */
 function collectBlobs(props: Props, out: Set<string>): void {
 	for (const name in props) {
 		const value = props[name];
 		if (name === "blob" && typeof value === "string") out.add(value);
+		else if (name === "hovercard") collectPropNodeBlobs(value, out);
 		else if (Array.isArray(value)) {
 			for (const item of value) {
-				const entry = item as { blob?: unknown; mark?: { blob?: unknown } | null } | null;
+				const entry = item as { blob?: unknown; mark?: { blob?: unknown } | null; hovercard?: unknown } | null;
 				const blob = entry?.blob;
 				if (typeof blob === "string") out.add(blob);
 				const markBlob = entry?.mark?.blob;
 				if (typeof markBlob === "string") out.add(markBlob);
+				if (entry?.hovercard !== undefined) collectPropNodeBlobs(entry.hovercard, out);
 			}
 		}
 	}
@@ -233,9 +239,13 @@ export class Reconciler {
 	#layer!: Rec;
 	/** Regions the terminal's document lacks: the next frame adds them first (a fresh open, a keep-close). */
 	#missingRegions: readonly RegionId[] = REGION_IDS;
+	/** Regions the terminal holds in a state no longer known ({@link Reconciler.resync}): the next frame deletes them first. */
+	#staleRegions: readonly RegionId[] = [];
 	#layerHoists: readonly Hoist[] = NO_HOISTS;
 	#focusDirty = true;
 	#sentFocus: string | null = null;
+	/** `main` shows another document from its next pass on ({@link Reconciler.renew}). */
+	#renewing = false;
 	/** Centered sheets that fill a narrow pane: once tall, they stay full while they live. */
 	readonly #filling = new WeakSet<UiNode>();
 	#frame = 0;
@@ -244,6 +254,7 @@ export class Reconciler {
 	#ops: TspOp[] = [];
 	#late: TspOp[] = [];
 	#removed: Rec[] = [];
+	readonly #settles: Rec[] = [];
 	#blobs = new Set<string>();
 
 	constructor(surface: Surface, root: string, env: NativeEnvironment, onDirty: () => void) {
@@ -257,7 +268,7 @@ export class Reconciler {
 	/** Whether a frame would have something to send. */
 	get dirty(): boolean {
 		for (const region of [this.#main, this.#dock, this.#layer]) if (region.dirty || region.childDirty) return true;
-		return this.#focusDirty || this.#missingRegions.length > 0;
+		return this.#focusDirty || this.#missingRegions.length > 0 || this.#staleRegions.length > 0;
 	}
 
 	/** The wire id `node` is described under, if it is. */
@@ -275,7 +286,10 @@ export class Reconciler {
 		this.#ops = [];
 		this.#late = [];
 		this.#removed = [];
+		this.#settles.length = 0;
 		this.#blobs = new Set();
+		for (const id of this.#staleRegions) this.#ops.push(["del", id]);
+		this.#staleRegions = [];
 		// A document starts as its root alone; the regions are the program's to add.
 		for (const id of this.#missingRegions) this.#ops.push(["add", id, this.#root, null, { id, k: "col" }]);
 		this.#missingRegions = [];
@@ -315,6 +329,9 @@ export class Reconciler {
 			ops.push(["del", rec.id]);
 			this.#release(rec);
 		}
+		// Deleting even a nested child clears Tern's settle hint on the whole block, so settles go last;
+		// a block deleted this frame takes none.
+		for (const rec of this.#settles) if (!rec.released) ops.push(["settle", rec.id]);
 		// Deleted ids are free again once their `del` is out.
 		for (const rec of this.#removed) if (rec.released) this.#ids.delete(rec.id);
 		return { ops, blobs: this.#blobs };
@@ -334,7 +351,17 @@ export class Reconciler {
 		this.#layerHoists = NO_HOISTS;
 		this.#sentFocus = null;
 		this.#missingRegions = REGION_IDS;
+		this.#staleRegions = [];
 		this.#init();
+	}
+
+	/**
+	 * Describe the whole surface again over a document the terminal still holds but that may lack
+	 * what a lost frame carried: the next frame deletes the regions, then adds them anew.
+	 */
+	resync(): void {
+		this.reset();
+		this.#staleRegions = REGION_IDS;
 	}
 
 	/**
@@ -389,6 +416,16 @@ export class Reconciler {
 		for (const region of [this.#main, this.#dock, this.#layer]) for (const rec of region.kids) this.#release(rec);
 		this.#disposeRegions?.();
 		this.#disposeRegions = undefined;
+	}
+
+	/**
+	 * `main` shows another document (another session's transcript): its next pass describes the
+	 * nodes it places under fresh wire ids, none taking over the id of a node that left it, so Tern
+	 * sees every block it held go and starts the view at the new document's end.
+	 */
+	renew(): void {
+		this.#renewing = true;
+		this.#markDirty(this.#main);
 	}
 
 	/** Describe again the settled `main` block holding `node`: the program changed it after it was final. */
@@ -529,10 +566,9 @@ export class Reconciler {
 		return out;
 	}
 
-	#visit(rec: Rec): void {
+	#visit(rec: Rec, next?: Rec): void {
 		if (rec.dirty && rec.settled && rec.parent === this.#main) {
-			const before = this.#main.kids[this.#main.kids.indexOf(rec) + 1]?.id ?? null;
-			this.#republish(rec, this.#main, before);
+			this.#republish(rec, this.#main, next?.id ?? null);
 			return;
 		}
 		if (rec.dirty) {
@@ -544,7 +580,10 @@ export class Reconciler {
 		}
 		if (rec.childDirty) {
 			rec.childDirty = false;
-			for (const kid of rec.kids) if (kid.dirty || kid.childDirty) this.#visit(kid);
+			for (let i = 0; i < rec.kids.length; i++) {
+				const kid = rec.kids[i]!;
+				if (kid.dirty || kid.childDirty) this.#visit(kid, rec.kids[i + 1]);
+			}
 		}
 		if (rec.hoisting) this.#gatherHoists(rec);
 		if (rec.node && rec.parent === this.#main && !rec.settled && isSettled(rec.node)) this.#settle(rec);
@@ -762,11 +801,16 @@ export class Reconciler {
 			if (match && (match.released || match.placed === this.#frame)) match = undefined;
 			slots.push(match);
 		}
-		// Old children that may be taken over by a node replacing them (their node retired, not placed again).
+		// Old children that may be taken over by a node replacing them (their node retired, not placed
+		// again); none in a renewed `main`, whose nodes belong to another document.
+		const renewing = rec === this.#main && this.#renewing;
+		if (renewing) this.#renewing = false;
 		let vacant: Map<string, Rec> | undefined;
-		for (const kid of old) {
-			if (kid.node?.disposed && kid.parent === rec && !slots.includes(kid))
-				(vacant ??= new Map()).set(`${kid.kind}\0${kid.slot}`, kid);
+		let claimed: Set<Rec | undefined> | undefined;
+		for (const kid of renewing ? NO_RECORDS : old) {
+			if (!kid.node?.disposed || kid.parent !== rec) continue;
+			claimed ??= new Set(slots);
+			if (!claimed.has(kid)) (vacant ??= new Map()).set(`${kid.kind}\0${kid.slot}`, kid);
 		}
 		for (let i = 0; i < placements.length; i++) {
 			const placement = placements[i]!;
@@ -995,7 +1039,7 @@ export class Reconciler {
 	 */
 	#settle(rec: Rec): void {
 		rec.settled = true;
-		if (this.#env.hasFeature("settle")) this.#late.push(["settle", rec.id]);
+		if (this.#env.hasFeature("settle")) this.#settles.push(rec);
 		const drop = (r: Rec): void => {
 			r.stop?.();
 			r.stop = null;

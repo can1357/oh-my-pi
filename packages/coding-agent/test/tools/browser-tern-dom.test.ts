@@ -177,6 +177,7 @@ describe("TernTab on native DOM reads", () => {
 			by: "text",
 			value: "Sign in",
 			limit: 1,
+			visibleOnly: true,
 		});
 		expect(fake.requests[1]!.op).toMatchObject({ read: "resolve", ref: "e1-5", action: "click", stable: 2 });
 		expect(inputEvents(fake)).toEqual([CLICK_AT_40_20]);
@@ -197,17 +198,29 @@ describe("TernTab on native DOM reads", () => {
 		]);
 	});
 
-	it("spends one re-centring wheel on a covered element, then names what covers it", async () => {
-		const { fake, tab } = await actionTab(() => ({
-			state: "covered",
-			node: BUTTON,
-			point: [40, 20],
-			scroll: { at: [400, 300], dx: 0, dy: -80 },
-			coveredBy: { ref: "e1-8", tag: "div", role: "dialog", name: "Cookies", states: [], rect: [0, 0, 800, 60] },
-		}));
+	it("spends one re-centring wheel on a covered element, then names the cover and its buttons", async () => {
+		const cover = { ref: "e1-8", tag: "div", role: "dialog", name: "Cookies", states: [], rect: [0, 0, 800, 60] };
+		const buttons = [
+			{ ...BUTTON, ref: "e1-9", name: "Accept" },
+			{ ...BUTTON, ref: "e1-10", tag: "input", name: undefined, value: "Reject all" },
+		];
+		const { fake, tab } = await nativeTab(request => {
+			if (request.read === "query") {
+				if (request.value === cover.ref) return { nodes: [cover], total: 1 };
+				if (request.root === cover.ref && request.visibleOnly) return { nodes: buttons, total: buttons.length };
+				return query;
+			}
+			return {
+				state: "covered",
+				node: BUTTON,
+				point: [40, 20],
+				scroll: { at: [400, 300], dx: 0, dy: -80 },
+				coveredBy: cover,
+			};
+		});
 		actionBudget(tab, 150);
 		await expect(tab.click("#under")).rejects.toThrow(
-			/tab\.click\("#under"\) timed out after \d+ms: the element is covered by div\[role=dialog\] "Cookies" \(1 match\(es\)\)/,
+			/tab\.click\("#under"\) timed out after \d+ms: the element is covered by div\[role=dialog\] "Cookies"; its buttons: "Accept", "Reject all" \(1 match\(es\)\)/,
 		);
 		expect(inputEvents(fake)).toEqual([[{ type: "wheel", x: 400, y: 300, dx: 0, dy: -80, mods: [] }]]);
 	});
@@ -344,12 +357,12 @@ describe("TernTab on native DOM reads", () => {
 				},
 				select: args => {
 					kitCalls.push(["select", args]);
-					return ["ca"];
+					return { value: "ca", label: "Canada", index: 2 };
 				},
 			},
 		);
 		await tab.observe();
-		expect(await (await tab.id(1)).select("ca")).toEqual(["ca"]);
+		expect(await (await tab.id(1)).select("ca")).toEqual({ value: "ca", label: "Canada", index: 2 });
 		expect(kitCalls).toEqual([
 			["markAll", [{ engine: "pierce", query: 'select[name="state"][class="a \\"b\\""]' }]],
 			["unmark", [["t1"]]],

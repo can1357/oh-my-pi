@@ -165,8 +165,6 @@ export class BtwHistoryModel implements DictationTarget {
 	nativeScroll: ScrollRequest | undefined;
 	#copied: { id: string; text: string } | undefined;
 	readonly #spaceHold: SpaceHoldGesture | undefined;
-	/** Image-path pastes in flight: what they hand back as text (an unreadable path) is typed, not re-attached. */
-	#pathPastes = 0;
 
 	// Terminal geometry: written by the painter as it draws, read by paging and the wheel.
 	listScroll = 0;
@@ -338,22 +336,16 @@ export class BtwHistoryModel implements DictationTarget {
 			void this.options.onPasteImage();
 			return;
 		}
-		const paths =
-			this.options.onPasteImagePath && this.#pathPastes === 0 ? extractImagePastePathsFromText(text) : undefined;
+		const paths = this.options.onPasteImagePath ? extractImagePastePathsFromText(text) : undefined;
 		if (paths) {
 			void this.#pastePaths(paths);
 			return;
 		}
-		this.#insert(text);
+		this.insertText(text);
 	}
 
 	async #pastePaths(paths: readonly string[]): Promise<void> {
-		this.#pathPastes++;
-		try {
-			for (const path of paths) await this.options.onPasteImagePath!(path);
-		} finally {
-			this.#pathPastes--;
-		}
+		for (const path of paths) await this.options.onPasteImagePath!(path);
 	}
 
 	/** Replace the draft's `from`..`to` with `text` on one line, the caret after it; the line's length. */
@@ -363,8 +355,8 @@ export class BtwHistoryModel implements DictationTarget {
 		return line.length;
 	}
 
-	/** Type `text` (one line) at the follow-up's caret. */
-	#insert(text: string): void {
+	/** Type `text` (one line) at the follow-up's caret, never read as a pasted path. */
+	insertText(text: string): void {
 		const draft = this.composer?.draft;
 		if (draft) this.#splice(draft, draft.cursor, draft.cursor, text);
 	}
@@ -389,7 +381,7 @@ export class BtwHistoryModel implements DictationTarget {
 	/** Replace the volatile text with the final `text`. */
 	commitVolatileText(text: string): void {
 		this.clearVolatileText();
-		this.#insert(text);
+		this.insertText(text);
 	}
 
 	/** A spoken submit command sends the follow-up. */
@@ -417,7 +409,7 @@ export class BtwHistoryModel implements DictationTarget {
 		const step = hold.process(key.id, typed?.length ?? 0);
 		if (step === "swallow") return true;
 		if (step !== "type" || typed === undefined) return false;
-		this.#insert(typed);
+		this.insertText(typed);
 		hold.recordTyped(typed.length);
 		return true;
 	}

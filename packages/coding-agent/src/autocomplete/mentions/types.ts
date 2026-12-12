@@ -7,14 +7,27 @@
  * and unambiguous strong matches shine cleanly.
  */
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
-import type { TspPickerColumn, TspPickerGroup, TspPickerItem } from "@oh-my-pi/pi-wire";
+import type { RichTextAtom, TspPickerColumn, TspPickerGroup, TspPickerItem } from "@oh-my-pi/pi-wire";
+import type { ModelSpeed } from "../../config/service-tier";
+import type { ModelMentionModifier } from "../../session/model-mention-syntax";
 import type { AutocompleteItem } from "../autocomplete";
 
-/** Built-in mention categories, with Files first by default. `vcs` holds repository refs and GitHub items alike. */
-export type MentionCategoryId = "files" | "models" | "chat" | "vcs" | "mcp" | "ssh";
+/**
+ * Built-in mention categories, with Files first by default. `vcs` holds repository refs and GitHub
+ * items alike; `integrations` holds MCP resources and mentionable eval preludes (computer, browser).
+ */
+export type MentionCategoryId = "files" | "models" | "chat" | "vcs" | "integrations" | "ssh" | "secrets";
 
 /** Canonical display order: Files always lead unless another scope is locked or clearly wins. */
-export const MENTION_CATEGORY_ORDER: readonly MentionCategoryId[] = ["files", "models", "chat", "vcs", "mcp", "ssh"];
+export const MENTION_CATEGORY_ORDER: readonly MentionCategoryId[] = [
+	"files",
+	"models",
+	"chat",
+	"vcs",
+	"integrations",
+	"ssh",
+	"secrets",
+];
 
 /**
  * Normalized match strength across heterogeneous sources. Lower is stronger.
@@ -33,7 +46,7 @@ export const MATCH_TIER = {
 export type MatchTier = (typeof MATCH_TIER)[keyof typeof MATCH_TIER];
 
 /** A scope of the palette's scope bar: one category the user can lock a mention to. */
-export type MentionScopeId = "files" | "models" | "chat" | "git" | "mcp" | "ssh";
+export type MentionScopeId = "files" | "models" | "chat" | "git" | "integrations" | "ssh" | "secrets";
 
 /**
  * What a Git mention narrows to: one kind of repository ref, one kind of GitHub item, or `github`
@@ -59,8 +72,18 @@ export interface MentionQuery {
 	readonly quoted?: boolean;
 	/** Preserved `:line` or `:start-end` suffix on a file mention. */
 	readonly fileLineSuffix?: string;
-	/** Typed `:effort` fragment on a model mention (`""` right after `:`, `"h"` for `:h`). */
-	readonly modelEffortSuffix?: string;
+	/** Typed `:<effort>`/`:<speed>` suffix on a model mention. */
+	readonly modelSuffix?: MentionModelSuffix;
+}
+
+/** The modifier suffix being typed on a model mention (`opus:high:f`). */
+export interface MentionModelSuffix {
+	/** Lowercased fragment after the last colon: `""` right after `:`, `"f"` for `:f`. */
+	readonly typed: string;
+	/** Complete effort or speed segment before it (`high`); completions skip its kind. */
+	readonly fixed?: ModelMentionModifier;
+	/** The whole model body as typed (`opus:high:f`), matched against literal ids that contain colons. */
+	readonly literal: string;
 }
 
 /** Interactive thinking-effort metadata attached to model mention items. */
@@ -75,6 +98,8 @@ export interface MentionModelEffort {
 	readonly selected: Effort | "auto";
 	/** Provider id shown as dim context beside the effort slider. */
 	readonly provider: string;
+	/** Tagged speed the row inserts; kept when the slider changes the effort. */
+	readonly speed?: ModelSpeed;
 }
 
 /** One candidate item emitted by a {@link MentionSource}. */
@@ -93,6 +118,8 @@ export interface MentionItem extends AutocompleteItem {
 	readonly pickerItem: TspPickerItem;
 	/** Present on model rows so the contextual thinking-effort slider renders. */
 	readonly modelEffort?: MentionModelEffort;
+	/** Structured secret reference to insert instead of the row's plaintext token. Contains no value. */
+	readonly secretAtom?: Extract<RichTextAtom, { type: "secret" }>;
 }
 
 /** Result returned by one source for a single query. */

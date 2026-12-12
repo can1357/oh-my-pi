@@ -20,7 +20,7 @@ describe("sharpshooter memory backend", () => {
 	});
 
 	it("injects only populated project decision files", async () => {
-		using root = TempDir.createSync("@omp-sharpshooter-");
+		using root = TempDir.createSync("omp-sharpshooter-");
 		const agentDir = root.join("agent");
 		const cwd = root.join("project");
 		await fs.mkdir(cwd, { recursive: true });
@@ -45,7 +45,7 @@ describe("sharpshooter memory backend", () => {
 	});
 
 	it("dispatches ACP queue and sync commands to backend hooks", async () => {
-		using dir = TempDir.createSync("@omp-sharpshooter-acp-");
+		using dir = TempDir.createSync("omp-sharpshooter-acp-");
 		const cwd = dir.path();
 		const settings = Settings.isolated({ "memory.backend": "sharpshooter" });
 		const session = { settings } as AgentSession;

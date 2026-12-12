@@ -25,7 +25,7 @@ import { logger } from "@oh-my-pi/pi-utils";
 import { widthEpoch } from "../../text/width";
 import type { FramePlan } from "../contract";
 import { alternatePlacement, rasterDamage } from "../images/viewport";
-import type { KeyboardScreenModes } from "../io";
+import type { ScreenSwitch } from "../io";
 import {
 	ALT_ENTER,
 	ALT_LEAVE,
@@ -138,8 +138,8 @@ export interface FrameWriterOptions {
 	readonly schedule?: (callback: () => void, ms: number) => () => void;
 	/** Cursor position report, 0-based; null when the terminal does not answer in time. */
 	readonly queryCursor?: () => Promise<{ readonly row: number; readonly col: number } | null>;
-	/** Bytes keeping keyboard reporting alive across alternate-screen switches. */
-	readonly keyboardScreenModes?: () => KeyboardScreenModes;
+	/** Bytes keeping per-screen modes (keyboard reporting, alternate scroll) right across alternate-screen switches. */
+	readonly switchScreen?: (alternate: boolean) => ScreenSwitch;
 	readonly images?: FrameImages;
 	/** The frame source can answer `replay` invalidations (otherwise resizes never replay). */
 	readonly canReplay?: () => boolean;
@@ -321,10 +321,12 @@ export class FrameWriter {
 		return this.#recovery;
 	}
 
-	/** Whether the alternate screen is active (fullscreen frame or resize borrow). */
-	get alternateScreen(): boolean {
-		return this.#alt;
-	}
+	/** The latest alternate-screen leave until the sink reports it delivered; a dropped queue replays it. */
+	#unflushedLeaveAlt = "";
+	#leaveAltSeq = 0;
+	/** The latest leave still needs a delivery watch once it is written. */
+	#watchLeaveAlt = false;
+	#stoppedRestore: { readonly leaveAlt: string; readonly idempotent: string } | null = null;
 
 	/**
 	 * Start writing below the cursor. `cursor` is its 0-based position when
@@ -334,6 +336,8 @@ export class FrameWriter {
 	start(cursor?: { readonly row: number; readonly col: number } | null, deferShellLine = false): void {
 		this.#epoch++;
 		this.#started = true;
+		this.#unflushedLeaveAlt = "";
+		this.#stoppedRestore = null;
 		this.#shown = [];
 		this.#cursorRow = 0;
 		this.#cursorCol = 0;
@@ -545,16 +549,21 @@ export class FrameWriter {
 		// Do not take a cached transcript flush through the renderer when urgently handing back alt.
 		const deferred = emergency && this.#alt ? undefined : this.#deferred;
 		this.#deferred = undefined;
+		const leaveAlt = this.#alt ? this.#leaveAlt() : "";
+		const pendingLeaveAlt = leaveAlt || this.#unflushedLeaveAlt;
+		this.#stoppedRestore = {
+			leaveAlt: pendingLeaveAlt,
+			idempotent: `${pendingLeaveAlt ? ALT_LEAVE : ""}${AUTOWRAP_ON}${CURSOR_SHOW}`,
+		};
 		if (deferred) {
 			// The cursor is where the viewport starts (an alternate-screen exit restores it there); a viewport
 			// still on screen is blanked first, so the frame streams down from its top.
-			let prefix = this.#alt ? this.#leaveAlt() : "";
+			let prefix = leaveAlt;
 			if (this.#stale) prefix += this.#preErase();
 			this.#stale = false;
 			this.#paintInline(deferred, prefix);
 		}
-		let out = "";
-		if (this.#alt) out += this.#leaveAlt();
+		let out = deferred ? "" : leaveAlt;
 		if (this.#partialShellLine) {
 			// Nothing took the normal-screen cursor. Even CR would move the next shell output.
 			this.#send(`${out}${AUTOWRAP_ON}${CURSOR_SHOW}`);
@@ -573,15 +582,51 @@ export class FrameWriter {
 			pen.goto(0);
 			out += `${pen.out}\r`;
 		}
-		out += `${AUTOWRAP_ON}${CURSOR_SHOW}`;
 		this.#visible = true;
-		this.#send(out);
+		this.#send(`${out}${AUTOWRAP_ON}${CURSOR_SHOW}`);
+	}
+
+	/** Clear any pending restore state once the async drain has flushed. */
+	clearPendingRestore(): void {
+		this.#unflushedLeaveAlt = "";
+		this.#stoppedRestore = null;
+	}
+
+	/** Re-emit pending restore bytes after a sink drop or in-flight interruption. */
+	reemitRestore(mode: "full" | "idempotent" | "leave-alt" = "full"): void {
+		if (mode === "leave-alt") {
+			if (!this.#unflushedLeaveAlt) return;
+			const leaveAlt = this.#unflushedLeaveAlt;
+			this.#unflushedLeaveAlt = "";
+			this.#sink.write(leaveAlt);
+			return;
+		}
+		const stopped = this.#stoppedRestore;
+		if (!stopped) return;
+		if (mode === "idempotent") {
+			this.#sink.write(stopped.idempotent);
+			return;
+		}
+		this.#stoppedRestore = null;
+		this.#unflushedLeaveAlt = "";
+		this.#sink.write(`${stopped.leaveAlt}${AUTOWRAP_ON}${CURSOR_SHOW}`);
 	}
 
 	/** Write to the sink; a failed write stops the writer for good (fail-stop: no retry, no acknowledgement). */
 	#send(data: string): void {
 		try {
 			this.#sink.write(data);
+			if (this.#watchLeaveAlt) {
+				// A delivered leave must not be replayed later (it would pop the Kitty keyboard stack twice).
+				this.#watchLeaveAlt = false;
+				const seq = this.#leaveAltSeq;
+				void this.#sink.flush().then(
+					() => {
+						if (seq === this.#leaveAltSeq) this.#unflushedLeaveAlt = "";
+					},
+					() => {},
+				);
+			}
 		} catch (error) {
 			this.#epoch++;
 			this.#started = false;
@@ -870,11 +915,12 @@ export class FrameWriter {
 		this.#altNormalizedEpoch = widthEpoch();
 		this.#visible = undefined;
 		this.#expectEcho = this.#echoes();
-		return `${ALT_ENTER}${this.#options.keyboardScreenModes?.().enterAlt ?? ""}`;
+		const modes = this.#options.switchScreen?.(true);
+		return `${modes?.before ?? ""}${ALT_ENTER}${modes?.after ?? ""}`;
 	}
 
 	#leaveAlt(): string {
-		const modes = this.#options.keyboardScreenModes?.();
+		const modes = this.#options.switchScreen?.(false);
 		this.#alt = false;
 		this.#fullscreen = false;
 		this.#altShown = null;
@@ -885,7 +931,11 @@ export class FrameWriter {
 		this.#visible = undefined;
 		this.#altPlacements = undefined;
 		this.#expectEcho = this.#echoes();
-		return `${modes?.leaveAltBefore ?? ""}${ALT_LEAVE}${modes?.leaveAltAfter ?? ""}`;
+		const out = `${modes?.before ?? ""}${ALT_LEAVE}${modes?.after ?? ""}`;
+		this.#unflushedLeaveAlt = out;
+		this.#leaveAltSeq++;
+		this.#watchLeaveAlt = true;
+		return out;
 	}
 
 	/** Warp re-reports its size on alternate-screen toggles (a multiplexer absorbs them). */

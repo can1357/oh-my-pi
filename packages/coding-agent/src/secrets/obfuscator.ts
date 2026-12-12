@@ -1,3 +1,6 @@
+import { buildLiteralDetector, compileLiteralTest } from "@oh-my-pi/pi-utils/regex/literal-test";
+import { SECRET_ID_RE } from "./id";
+import { isReservedWireReferenceBase } from "../atoms/wire-reference";
 import {
 	buildHashBase,
 	buildKeyedReplacementRun,
@@ -32,7 +35,7 @@ import {
 	trailingOutsidePreservedPlaceholderChunk,
 	transformOutsidePlaceholdersTracked,
 } from "./placeholder-scan";
-import { advanceRegexAfterEmptyMatch, compileSecretRegex, requiredLiteral } from "./regex";
+import { advanceRegexAfterEmptyMatch, compileSecretRegex, regexMayMatchWhitespace, requiredLiteral } from "./regex";
 import { RegistryRevision, TrackedMap, TrackedSet } from "./registry-revision";
 import {
 	ensureDistinctReplacement,
@@ -83,6 +86,14 @@ interface CompiledRegexEntry {
 	 */
 	scanProbe: RegExp | null;
 	ignoreCase: boolean;
+	/** A match, or what its lookahead reads, can include whitespace, so it can cross a token boundary. */
+	spansWhitespace: boolean;
+	/**
+	 * Global search for `scanProbes` of a `spansWhitespace` entry. Its matches
+	 * start at or after one (a leading or lookbehind literal), so a stream holds
+	 * text from the first one no match covers yet. Null otherwise.
+	 */
+	streamProbe: RegExp | null;
 }
 
 /** One regex-entry match: the entry's index and the match's range. */
@@ -111,8 +122,84 @@ interface CollectedRegexMatch {
 	scanContext: RegexMatchContext;
 }
 
+export interface NamedSecretEntry {
+	readonly id: string;
+	readonly value: string;
+	readonly ephemeral: boolean;
+	readonly n?: number;
+}
+
+export interface SecretPlaceholderInfo {
+	readonly id?: string;
+	readonly n?: number;
+	readonly ephemeral?: boolean;
+}
+
+interface NamedPlaceholderInfo extends SecretPlaceholderInfo {
+	readonly id: string;
+	readonly ephemeral: boolean;
+}
+
+interface RegisteredNamedSecret {
+	readonly value: string;
+	readonly placeholder: string;
+	readonly info: NamedPlaceholderInfo;
+}
+
+interface DeobfuscationMapping {
+	readonly secret: string;
+	readonly recursive: boolean;
+	/** No static or regex-scanned secret owns this token. */
+	readonly namedOnly?: true;
+}
+
+const ANONYMOUS_PLACEHOLDER_INFO: SecretPlaceholderInfo = Object.freeze({});
+
 export type JsonValue = string | number | boolean | null | JsonValue[] | { [key: string]: JsonValue | undefined };
 export type JsonRecord = { [key: string]: JsonValue | undefined };
+
+/**
+ * Trailing characters a stream holds while a regex entry without probes can
+ * match whitespace: a longer secret spanning several tokens can show its first
+ * ones before its last one arrives.
+ */
+const STREAM_SPAN_WINDOW = 64;
+
+const WHITESPACE_RE = /\s/;
+
+/** The largest index in `floor..end` that starts a token (follows whitespace), else `floor`. */
+function tokenBoundary(text: string, end: number, floor: number): number {
+	for (let at = end; at > floor; at--) if (WHITESPACE_RE.test(text[at - 1]!)) return at;
+	return floor;
+}
+
+/** Lower `cut` to the earliest still-arriving prefix of `literal`, never before the settled `from`. */
+function arrivingStart(text: string, literal: string, ignoreCase: boolean, from: number, cut: number): number {
+	const first = Math.max(0, text.length - literal.length + 1);
+	if (ignoreCase) {
+		const needle = literal.toLowerCase();
+		for (let at = first; at < cut; at++)
+			if (needle.startsWith(text.slice(at).toLowerCase())) return Math.max(at, from);
+	} else {
+		for (let at = first; at < cut; at++) {
+			let n = 0;
+			while (at + n < text.length && text.charCodeAt(at + n) === literal.charCodeAt(n)) n++;
+			if (at + n === text.length) return Math.max(at, from);
+		}
+	}
+	return cut;
+}
+
+/** Lowest start among matches one list has and the other lacks. */
+function firstDifference(a: readonly RegexMatchSpan[], b: readonly RegexMatchSpan[]): number | undefined {
+	const key = (match: RegexMatchSpan) => `${match.entry}:${match.start}:${match.end}`;
+	const inA = new Set(a.map(key));
+	const inB = new Set(b.map(key));
+	let first: number | undefined;
+	for (const match of a) if (!inB.has(key(match))) first = Math.min(first ?? match.start, match.start);
+	for (const match of b) if (!inA.has(key(match))) first = Math.min(first ?? match.start, match.start);
+	return first;
+}
 
 const EMPTY_SECRET_VALUES: ReadonlySet<string> = new Set();
 const NO_VALUES: readonly string[] = [];
@@ -156,6 +243,12 @@ interface TextScan {
 	output: string | undefined;
 }
 
+/** History and short-lived tool/stream batches age their scans independently. */
+interface BatchScans {
+	entries: Map<string, TextScan>;
+	generation: number;
+}
+
 interface RegexScanMemo {
 	text: string;
 	revision: number;
@@ -165,38 +258,6 @@ interface RegexScanMemo {
 	sharedSize: number;
 	ranges: Array<{ start: number; end: number }>;
 	scan: ReplaceRegexScan;
-}
-
-/**
- * One non-global regex matching any of `literals` anywhere: `test()` is true
- * exactly when some literal occurs, in a single scan instead of one
- * `includes` per literal. Undefined when there is nothing to detect.
- */
-function buildLiteralDetector(literals: readonly string[], flags?: string): RegExp | undefined {
-	if (literals.length === 0) return undefined;
-	return new RegExp(literalTrie(literals.map(literal => [...literal])), flags);
-}
-
-/**
- * Alternation of code-point sequences with shared prefixes factored out, so
- * the engine compares a common prefix (`SECRET_1`, `SECRET_2`, …) once per
- * position instead of once per literal. A sequence that ends where others
- * continue makes them redundant for an existence test, so they are dropped.
- */
-function literalTrie(words: readonly string[][]): string {
-	const branches = new Map<string, string[][]>();
-	for (const word of words) {
-		if (word.length === 0) return "";
-		const rest = branches.get(word[0]!);
-		if (rest === undefined) branches.set(word[0]!, [word.slice(1)]);
-		else rest.push(word.slice(1));
-	}
-	const alternatives: string[] = [];
-	for (const [head, rests] of branches) {
-		const tail = rests.length === 1 ? RegExp.escape(rests[0]!.join("")) : literalTrie(rests);
-		alternatives.push(RegExp.escape(head) + (tail === "" || rests.length === 1 ? tail : `(?:${tail})`));
-	}
-	return alternatives.join("|");
 }
 
 function isUnicode(regex: RegExp): boolean {
@@ -236,27 +297,23 @@ export class SecretObfuscator {
 	/** Registry version; see the class invariant. Declared first: the tracked fields below bind to it. */
 	readonly #revision = new RegistryRevision();
 
-	/** Plain secrets: secret → index (known at construction) */
-	#plainMappings = new TrackedMap<string, number>(this.#revision);
+	/** Effective reversible mappings, with named values taking priority over configured plain entries. */
+	readonly #plainMappings = new TrackedMap<string, string>(this.#revision);
+	readonly #namedSecrets = new TrackedMap<string, RegisteredNamedSecret>(this.#revision);
+	readonly #placeholderToNamed = new TrackedMap<string, NamedPlaceholderInfo>(this.#revision);
+	/** Plain state to restore after the last named owner of a value is removed. */
+	readonly #namedPlainOrigins = new Map<string, { placeholder: string | undefined; configured: boolean }>();
 
 	/** Regex entries (compiled at construction; not frozen at runtime, frozen arrays iterate measurably slower) */
 	readonly #regexEntries: readonly CompiledRegexEntry[];
-
-	/** All obfuscate-mode mappings: index → { secret, placeholder } */
-	#obfuscateMappings = new TrackedMap<number, { secret: string; placeholder: string }>(this.#revision);
+	/** Reusable placeholders for discovered regex values without a plain mapping. */
+	readonly #regexPlaceholders = new TrackedMap<string, string>(this.#revision);
 
 	/** Replace-mode plain mappings: secret → replacement */
 	#replaceMappings = new TrackedMap<string, string>(this.#revision);
 
-	/** Reverse lookup for LIVE deobfuscation (provider output, tool-call args):
-	 *  keyed placeholder → secret plus recursion policy. Only placeholders this
-	 *  obfuscator generated under the per-install key (and their friendly-name-
-	 *  independent aliases) live here, so a prompt-injected model cannot synthesize
-	 *  one without the key. */
-	#deobfuscateMap = new TrackedMap<string, { secret: string; recursive: boolean }>(this.#revision);
-
-	/** Exact placeholder tokens generated by this obfuscator revision (no aliases). */
-	#generatedPlaceholders = new TrackedSet<string>(this.#revision);
+	/** Keyed tokens (and their bare aliases) available for tool execution. */
+	readonly #deobfuscateMap = new TrackedMap<string, DeobfuscationMapping>(this.#revision);
 
 	/** Deterministic replace chunks emitted by this obfuscator, used to keep re-obfuscation idempotent. */
 	#generatedReplaceChunks = new TrackedSet<string>(this.#revision);
@@ -270,11 +327,8 @@ export class SecretObfuscator {
 	 *  placeholder existed) and would survive verbatim in provider-visible text. */
 	#configuredSecretValues = new SecretValueSet(undefined, this.#revision);
 
-	/** Every secret value with an obfuscate-mode mapping (mirrors `#obfuscateMappings`). */
+	/** Regex-discovered values; configured and named literals are tracked separately. */
 	#mintedSecretValues = new SecretValueSet(undefined, this.#revision);
-
-	/** First obfuscate index minted for each secret value (`#findObfuscateIndex` without a scan). */
-	#obfuscateIndexBySecret = new TrackedMap<string, number>(this.#revision);
 
 	/** Regex values seen in the current obfuscate input, used to keep friendly labels from exposing normalized matches that are discovered later in the same pass. */
 	#currentRegexSecretValues = new SecretValueSet();
@@ -287,10 +341,11 @@ export class SecretObfuscator {
 
 	/** Literal-derived data (sorted mappings and detectors), valid for the recorded mapping versions. */
 	#sortedReplaceEntries: [string, string][] | undefined;
-	#sortedPlainEntries: [string, number][] | undefined;
+	#sortedPlainEntries: [string, string][] | undefined;
 	#literalDetector: RegExp | undefined;
-	/** Literals, `$$` and case-sensitive probes in one regex; see {@link #mayNeedRedaction}. */
-	#cleanDetector: RegExp | undefined;
+	/** Only whitespace-bearing literals can cross a streamed token boundary. */
+	#streamLiterals: readonly string[] | undefined;
+	#cleanDetector: ((text: string) => boolean) | undefined;
 	/** Configured literals only (no `$$`); `null` when there are none. See {@link #isRedactionIdentity}. */
 	#configuredLiteralDetector: RegExp | null | undefined;
 	#literalCachePlainVersion = -1;
@@ -298,16 +353,16 @@ export class SecretObfuscator {
 
 	/** Probes of case-sensitive probed regex entries. */
 	readonly #rawProbes: readonly string[];
+	readonly #caselessProbes: readonly string[];
+	readonly #caselessMode: "i" | "iu";
+	readonly #unprobedRegexEntries: readonly CompiledRegexEntry[];
 	/** Matches any probe of a case-sensitive / case-insensitive probed regex entry; undefined when there are none. */
 	readonly #rawProbeDetector: RegExp | undefined;
 	readonly #caselessProbeDetector: RegExp | undefined;
 
-	/** Per-string results kept across batches; only read and written while a {@link batch} is open. */
-	readonly #scans = new Map<string, TextScan>();
-	/** Whether a {@link batch} is open. */
-	#inBatch = false;
-	/** Outermost batches started so far; stamps {@link TextScan.batch}. */
-	#batchCount = 0;
+	readonly #historyScans: BatchScans = { entries: new Map(), generation: 0 };
+	readonly #transientScans: BatchScans = { entries: new Map(), generation: 0 };
+	#batchScans: BatchScans | undefined;
 	/** Shared-values {@link SecretValueSet.contentKey} → epoch, so equal sets from different batches share memoized outputs. */
 	readonly #epochByContent = new Map<string, number>();
 	#epochCount = 0;
@@ -321,14 +376,15 @@ export class SecretObfuscator {
 	/** Placeholder base hash → owner key, used to avoid ambiguous placeholders. */
 	#placeholderBaseOwners = new TrackedMap<string, string>(this.#revision);
 
-	/** Next available index for regex match discoveries */
-	#nextIndex: number;
+	#hasConfiguredSecrets: boolean;
+	#lastEphemeralIndex = 0;
 
-	/** Whether any secrets were configured */
-	#hasAny: boolean;
-
-	/** Outbound obfuscation switch (`secrets.enabled`); deobfuscation stays active either way. */
+	/** Outbound obfuscation switch (`secrets.enabled`); tool substitution stays active either way. */
 	#obfuscating = true;
+	#forcingOutputRedaction = false;
+	#projectionRevision = -1;
+	#projectionKey: object | undefined;
+	#forcedProjectionKey: object | undefined;
 
 	/**
 	 * Private per-install (or per-process) key for the keyed placeholder digest.
@@ -382,15 +438,22 @@ export class SecretObfuscator {
 						: null;
 				const derived = declared === null ? requiredLiteral(regex) : undefined;
 				const scanProbes = derived === undefined ? declared : gateableProbes(regex, [derived]);
+				const spansWhitespace = regexMayMatchWhitespace(regex);
+				const probe = declared && probeDetector(regex, declared);
 				regexEntries.push({
 					regex,
 					mode,
 					replacement: entry.replacement,
 					friendlyName: entry.friendlyName,
-					probe: declared && probeDetector(regex, declared),
+					probe,
 					scanProbes,
-					scanProbe: scanProbes && probeDetector(regex, scanProbes),
+					scanProbe: scanProbes === declared ? probe : scanProbes && probeDetector(regex, scanProbes),
 					ignoreCase: regex.ignoreCase,
+					spansWhitespace,
+					streamProbe:
+						spansWhitespace && scanProbes
+							? buildLiteralDetector(scanProbes, regex.ignoreCase ? (isUnicode(regex) ? "giu" : "gi") : "g")!
+							: null,
 				});
 			} catch {
 				// Invalid regex — skip silently (validation happens at load time)
@@ -401,12 +464,11 @@ export class SecretObfuscator {
 		this.#rawProbeDetector = buildLiteralDetector(this.#rawProbes);
 		const caseless = regexEntries.filter(entry => entry.ignoreCase && entry.scanProbes !== null);
 		// `iu` folding matches a superset of what `i` does on ASCII probes, so one detector covers both kinds.
-		this.#caselessProbeDetector = buildLiteralDetector(
-			caseless.flatMap(entry => entry.scanProbes!),
-			caseless.some(entry => isUnicode(entry.regex)) ? "iu" : "i",
-		);
-		let index = 0;
-		let hasRealSec = regexEntries.length > 0;
+		this.#caselessProbes = caseless.flatMap(entry => entry.scanProbes!);
+		this.#caselessMode = caseless.some(entry => isUnicode(entry.regex)) ? "iu" : "i";
+		this.#caselessProbeDetector = buildLiteralDetector(this.#caselessProbes, this.#caselessMode);
+		this.#unprobedRegexEntries = regexEntries.filter(entry => entry.scanProbe === null);
+		let hasConfiguredSecrets = regexEntries.length > 0;
 		for (const entry of entries) {
 			if (entry.type !== "plain") continue;
 			const mode = entry.mode ?? "obfuscate";
@@ -416,20 +478,16 @@ export class SecretObfuscator {
 					continue;
 				}
 				const placeholder = this.#createPlaceholder(entry.content, entry.friendlyName);
-				this.#plainMappings.set(entry.content, index);
-				this.#registerObfuscateMapping(index, entry.content, placeholder);
-				index++;
-				hasRealSec = true;
+				this.#plainMappings.set(entry.content, placeholder);
+				hasConfiguredSecrets = true;
 			} else {
 				// replace mode
 				const replacement = entry.replacement ?? this.#generateSecretReplacement(entry.content);
 				this.#replaceMappings.set(entry.content, replacement);
-				hasRealSec = true;
+				hasConfiguredSecrets = true;
 			}
 		}
-
-		this.#nextIndex = index;
-		this.#hasAny = hasRealSec;
+		this.#hasConfiguredSecrets = hasConfiguredSecrets;
 	}
 
 	/**
@@ -456,12 +514,130 @@ export class SecretObfuscator {
 		return key;
 	}
 
-	/** Single write path for obfuscate mappings so every derived index stays in step. */
-	#registerObfuscateMapping(index: number, secret: string, placeholder: string): void {
-		this.#obfuscateMappings.set(index, { secret, placeholder });
-		this.#generatedPlaceholders.add(placeholder);
-		this.#mintedSecretValues.add(secret);
-		if (!this.#obfuscateIndexBySecret.has(secret)) this.#obfuscateIndexBySecret.set(secret, index);
+	/** Opaque identity for cached projections using this obfuscator's current registry and mode. */
+	get projectionKey(): object {
+		if (this.#projectionRevision !== this.#revision.value) {
+			this.#projectionKey = undefined;
+			this.#forcedProjectionKey = undefined;
+			this.#projectionRevision = this.#revision.value;
+		}
+		return this.#forcingOutputRedaction && !this.#obfuscating
+			? (this.#forcedProjectionKey ??= {})
+			: (this.#projectionKey ??= {});
+	}
+
+	registerNamedSecret(id: string, value: string, options?: { ephemeral?: boolean; n?: number }): string {
+		if (!SECRET_ID_RE.test(id)) throw new Error("Invalid secret ID");
+		if (value.length === 0) throw new Error("A secret cannot be empty");
+		if (value === this.#getKey()) {
+			throw new Error("Encryption keys cannot be registered as named secrets");
+		}
+
+		const previous = this.#namedSecrets.get(id);
+		const ephemeral = options?.ephemeral ?? false;
+		const n =
+			options?.n ??
+			(ephemeral
+				? ((previous?.info.ephemeral ? previous.info.n : undefined) ?? this.nextEphemeralIndex())
+				: undefined);
+		if (previous?.value === value && previous.info.ephemeral === ephemeral && previous.info.n === n) {
+			return this.#placeholderForCurrentInput(previous.placeholder);
+		}
+		if (previous !== undefined) this.removeNamedSecret(id);
+		if (ephemeral && n !== undefined) this.#lastEphemeralIndex = Math.max(this.#lastEphemeralIndex, n);
+
+		if (!this.#namedPlainOrigins.has(value)) {
+			this.#namedPlainOrigins.set(value, {
+				placeholder: this.#plainMappings.get(value),
+				configured: this.#configuredSecretValues.has(value),
+			});
+		}
+		this.#configuredSecretValues.add(value);
+		const placeholder = this.#createPlaceholder(value, ephemeral ? `SECRET${n ?? 1}` : id, false, true);
+		const info = Object.freeze({ id, ephemeral, n });
+		this.#plainMappings.set(value, placeholder);
+		this.#namedSecrets.set(id, { value, placeholder, info });
+		this.#placeholderToNamed.set(placeholder, info);
+		const bare = placeholderWithoutFriendlyName(placeholder);
+		if (bare !== undefined) this.#placeholderToNamed.set(bare, info);
+		return placeholder;
+	}
+
+	placeholderForNamedSecret(id: string): string | undefined {
+		const entry = this.#namedSecrets.get(id);
+		return entry === undefined ? undefined : this.#placeholderForCurrentInput(entry.placeholder);
+	}
+
+	/** Metadata for the exact ID even if multiple names share a keyed alias. */
+	describeNamedSecret(id: string): SecretPlaceholderInfo | undefined {
+		return this.#namedSecrets.get(id)?.info;
+	}
+
+	/** Display metadata only: recognizing a token never exposes its underlying value. */
+	describePlaceholder(placeholder: string): SecretPlaceholderInfo | undefined {
+		const named = this.#placeholderToNamed.get(placeholder);
+		if (named !== undefined) return named;
+		if (this.#lookupLiveAlias(placeholder) === undefined) return undefined;
+		const bare = placeholderWithoutFriendlyName(placeholder);
+		return (bare === undefined ? undefined : this.#placeholderToNamed.get(bare)) ?? ANONYMOUS_PLACEHOLDER_INFO;
+	}
+
+	removeNamedSecret(id: string): boolean {
+		const entry = this.#namedSecrets.get(id);
+		if (entry === undefined) return false;
+		this.#namedSecrets.delete(id);
+
+		const remaining = this.findNamedSecretIdByValue(entry.value);
+		if (remaining !== undefined) {
+			this.#plainMappings.set(entry.value, this.#namedSecrets.get(remaining)!.placeholder);
+		} else {
+			const original = this.#namedPlainOrigins.get(entry.value)!;
+			this.#namedPlainOrigins.delete(entry.value);
+			if (original.placeholder !== undefined) this.#plainMappings.set(entry.value, original.placeholder);
+			else this.#plainMappings.delete(entry.value);
+			if (!original.configured) this.#configuredSecretValues.delete(entry.value);
+		}
+		this.#removeNamedToken(entry.placeholder, id);
+		const bare = placeholderWithoutFriendlyName(entry.placeholder);
+		if (bare !== undefined) this.#removeNamedToken(bare, id);
+		return true;
+	}
+
+	#removeNamedToken(placeholder: string, id: string): void {
+		if (this.#placeholderToNamed.get(placeholder)?.id !== id) return;
+		let remaining: NamedPlaceholderInfo | undefined;
+		for (const entry of this.#namedSecrets.values()) {
+			if (entry.placeholder === placeholder || placeholderWithoutFriendlyName(entry.placeholder) === placeholder) {
+				remaining = entry.info;
+			}
+		}
+		if (remaining !== undefined) {
+			this.#placeholderToNamed.set(placeholder, remaining);
+		} else {
+			this.#placeholderToNamed.delete(placeholder);
+			if (this.#deobfuscateMap.get(placeholder)?.namedOnly) this.#deobfuscateMap.delete(placeholder);
+		}
+	}
+
+	getNamedSecrets(): NamedSecretEntry[] {
+		return Array.from(this.#namedSecrets.values(), ({ value, info }) => ({ ...info, value }));
+	}
+
+	hasNamedSecret(id: string): boolean {
+		return this.#namedSecrets.has(id);
+	}
+
+	findNamedSecretIdByValue(value: string): string | undefined {
+		let id: string | undefined;
+		// Insertion order: the most recently registered name wins outbound for a shared value.
+		for (const entry of this.#namedSecrets.values()) {
+			if (entry.value === value) id = entry.info.id;
+		}
+		return id;
+	}
+
+	nextEphemeralIndex(): number {
+		return ++this.#lastEphemeralIndex;
 	}
 
 	/** Drop literal-derived caches built for older literal mappings. */
@@ -474,6 +650,7 @@ export class SecretObfuscator {
 		this.#sortedPlainEntries = undefined;
 		this.#literalDetector = undefined;
 		this.#cleanDetector = undefined;
+		this.#streamLiterals = undefined;
 		this.#configuredLiteralDetector = undefined;
 		this.#literalCachePlainVersion = plainVersion;
 		this.#literalCacheReplaceVersion = replaceVersion;
@@ -494,7 +671,7 @@ export class SecretObfuscator {
 		return this.#sortedReplaceEntries;
 	}
 
-	get #plainEntries(): [string, number][] {
+	get #plainEntries(): [string, string][] {
 		this.#syncLiteralCaches();
 		this.#sortedPlainEntries ??= [...this.#plainMappings].sort((a, b) => b[0].length - a[0].length);
 		return this.#sortedPlainEntries;
@@ -513,15 +690,17 @@ export class SecretObfuscator {
 	}
 
 	/**
-	 * One pass ruling out, at once, every configured literal, `$$`, and every
-	 * case-sensitive regex probe. `false` means the text is literal-free and no
-	 * case-sensitive probed entry can match; only on a hit do the separate
-	 * detectors say which.
+	 * Rule out literals, placeholders and every probed regex together. Regexes
+	 * without a required literal still run on a miss.
 	 */
 	#mayNeedRedaction(text: string): boolean {
 		this.#syncLiteralCaches();
-		this.#cleanDetector ??= buildLiteralDetector(["$$", ...this.#configuredLiterals, ...this.#rawProbes])!;
-		return this.#cleanDetector.test(text);
+		this.#cleanDetector ??= compileLiteralTest(
+			["$$", ...this.#configuredLiterals, ...this.#rawProbes],
+			this.#caselessProbes,
+			this.#caselessMode,
+		);
+		return this.#cleanDetector(text);
 	}
 
 	/** Whether this pass will mint a keyed placeholder from a regex match. */
@@ -541,12 +720,12 @@ export class SecretObfuscator {
 	}
 
 	hasSecrets(): boolean {
-		return this.#hasAny;
+		return this.#hasConfiguredSecrets || this.#namedSecrets.size > 0;
 	}
 
 	/** Whether outbound text is currently obfuscated: secrets exist and obfuscation is switched on. */
 	obfuscates(): boolean {
-		return this.#hasAny && this.#obfuscating;
+		return (this.#obfuscating || this.#forcingOutputRedaction) && this.hasSecrets();
 	}
 
 	/**
@@ -554,7 +733,20 @@ export class SecretObfuscator {
 	 * placeholders minted earlier keep deobfuscating so prior turns stay readable.
 	 */
 	setObfuscating(enabled: boolean): void {
+		if (this.#obfuscating === enabled) return;
 		this.#obfuscating = enabled;
+		this.#revision.bump();
+	}
+
+	/** Finish redacting already-dispatched output even if the outbound setting changed. Synchronous only. */
+	withOutputRedaction<T>(operation: () => T): T {
+		if (this.#forcingOutputRedaction) return operation();
+		this.#forcingOutputRedaction = true;
+		try {
+			return operation();
+		} finally {
+			this.#forcingOutputRedaction = false;
+		}
 	}
 
 	/**
@@ -607,11 +799,90 @@ export class SecretObfuscator {
 		}
 	}
 
-	/** Every non-empty regex-entry match in `text`, in entry order. */
-	#regexMatches(text: string): RegexMatchSpan[] {
+	/**
+	 * Where a still-growing `text` can be cut for display: the end of the
+	 * longest prefix that {@link obfuscate} redacts the same way however the text
+	 * goes on. The cut sits on a whitespace boundary before the trailing token
+	 * (it can still grow into a secret or a placeholder), before a configured
+	 * literal still arriving, and before any match it would sever or that
+	 * reaches the end. A regex entry whose matches can include whitespace also
+	 * holds text from the first of its probes no match covers yet, or, without
+	 * probes, the last {@link STREAM_SPAN_WINDOW} characters.
+	 *
+	 * `from` resumes from a cut this returned for a prefix of `text`: scanning
+	 * starts there and the result is never below it. Mints no placeholders.
+	 */
+	streamPrefixEnd(text: string, from = 0): number {
+		if (!this.obfuscates()) return text.length;
+		let end = tokenBoundary(text, text.length, from);
+		if (end === from) return from;
+		const spans: [number, number][] = [];
+		this.#syncLiteralCaches();
+		this.#streamLiterals ??= this.#configuredLiterals.filter(literal => WHITESPACE_RE.test(literal));
+		for (const literal of this.#streamLiterals) {
+			for (let at = text.indexOf(literal, from); at !== -1; at = text.indexOf(literal, at + 1)) {
+				spans.push([at, at + literal.length]);
+			}
+			end = arrivingStart(text, literal, false, from, end);
+		}
+		const matches = this.#regexMatches(text, from);
+		for (const match of matches) {
+			spans.push([match.start, match.end]);
+			// A match reaching the end can still grow.
+			if (match.end === text.length) end = Math.min(end, match.start);
+		}
+		for (const [index, entry] of this.#regexEntries.entries()) {
+			if (entry.spansWhitespace) end = this.#spanHold(index, entry, text, from, end, matches);
+		}
+		for (;;) {
+			end = tokenBoundary(text, Math.max(end, from), from);
+			const severed = spans.find(([start, spanEnd]) => start < end && end < spanEnd);
+			if (severed !== undefined) {
+				end = severed[0];
+				continue;
+			}
+			if (end === from) return from;
+			// A match can depend on context past its end (lookahead, `\b`, `$`):
+			// the prefix must reproduce the whole text's matches before the cut.
+			const differs = firstDifference(
+				this.#regexMatches(text.slice(0, end), from),
+				matches.filter(match => match.start < end),
+			);
+			if (differs === undefined) return end;
+			end = differs;
+		}
+	}
+
+	/** Where text a `spansWhitespace` entry may still match from begins in a stream. */
+	#spanHold(
+		index: number,
+		entry: CompiledRegexEntry,
+		text: string,
+		from: number,
+		cut: number,
+		matches: readonly RegexMatchSpan[],
+	): number {
+		const probe = entry.streamProbe;
+		if (probe === null) return Math.min(cut, text.length - STREAM_SPAN_WINDOW);
+		let hold = cut;
+		for (const literal of entry.scanProbes!) hold = arrivingStart(text, literal, entry.ignoreCase, from, hold);
+		probe.lastIndex = from;
+		for (let found = probe.exec(text); found !== null && found.index < hold; found = probe.exec(text)) {
+			const at = found.index;
+			if (!matches.some(match => match.entry === index && match.start <= at && at < match.end)) hold = at;
+		}
+		probe.lastIndex = 0;
+		return hold;
+	}
+
+	/** Every non-empty regex-entry match in `text` starting at or after `from`, in entry order. */
+	#regexMatches(text: string, from = 0): RegexMatchSpan[] {
 		const matches: RegexMatchSpan[] = [];
-		for (const [entry, { regex }] of this.#regexEntries.entries()) {
-			regex.lastIndex = 0;
+		for (const [entry, { regex, scanProbe }] of this.#regexEntries.entries()) {
+			// A lookbehind probe can precede `from`. Only gate fresh scans; resuming
+			// should neither miss its context nor repeatedly search the settled prefix.
+			if (from === 0 && scanProbe && !scanProbe.test(text)) continue;
+			regex.lastIndex = from;
 			for (;;) {
 				const match = regex.exec(text);
 				if (match === null) break;
@@ -633,17 +904,18 @@ export class SecretObfuscator {
 	obfuscate(text: string, sharedRegexSecretValues?: ReadonlySet<string>): string {
 		if (!this.obfuscates()) return text;
 		const sharedValues = sharedRegexSecretValues ?? EMPTY_SECRET_VALUES;
-		if (!this.#inBatch) return this.#obfuscateNow(text, sharedValues);
+		const batch = this.#batchScans;
+		if (!batch) return this.#obfuscateNow(text, sharedValues);
 		const epoch = this.#sharedEpoch(sharedValues);
 		const revision = this.#revision.value;
-		const memo = this.#scans.get(text);
+		const memo = batch.entries.get(text);
 		if (memo !== undefined && memo.outputRevision === revision && memo.outputEpoch === epoch) {
-			memo.batch = this.#batchCount;
+			memo.batch = batch.generation;
 			return memo.output!;
 		}
 		const result = this.#obfuscateNow(text, sharedValues);
 		// A call that minted is recomputed next time: its result may differ once the mint is known.
-		const scan = this.#scans.get(text);
+		const scan = batch.entries.get(text);
 		if (scan !== undefined && epoch !== undefined && this.#revision.value === revision) {
 			scan.output = result;
 			scan.outputRevision = revision;
@@ -754,20 +1026,23 @@ export class SecretObfuscator {
 	 * list) so each string is scanned once for both. Per-string scans and
 	 * outputs carry to later batches, so history re-sent every request is not
 	 * rescanned; strings no batch read for {@link SCAN_RETENTION_BATCHES}
-	 * batches are dropped. Nested calls join the outer batch.
+	 * batches of their own kind are dropped. In particular, tool and stream
+	 * batches between provider requests cannot evict the history. Nested calls
+	 * join the outer batch (including a single settled assistant stream turn).
 	 */
-	batch<T>(run: () => T): T {
-		if (this.#inBatch) return run();
-		this.#inBatch = true;
-		this.#batchCount++;
+	batch<T>(run: () => T, kind: "history" | "transient" = "transient"): T {
+		if (this.#batchScans) return run();
+		const batch = kind === "history" ? this.#historyScans : this.#transientScans;
+		this.#batchScans = batch;
+		batch.generation++;
 		try {
 			return run();
 		} finally {
-			this.#inBatch = false;
-			if (this.#batchCount % SCAN_RETENTION_BATCHES === 0) {
-				const oldest = this.#batchCount - SCAN_RETENTION_BATCHES;
-				for (const [text, scan] of this.#scans) {
-					if (scan.batch <= oldest) this.#scans.delete(text);
+			this.#batchScans = undefined;
+			if (batch.generation % SCAN_RETENTION_BATCHES === 0) {
+				const oldest = batch.generation - SCAN_RETENTION_BATCHES;
+				for (const [text, scan] of batch.entries) {
+					if (scan.batch <= oldest) batch.entries.delete(text);
 				}
 			}
 		}
@@ -827,13 +1102,12 @@ export class SecretObfuscator {
 		({ text: result, origin } = this.#stripUnsafeFriendlyPrefixes(result, origin));
 
 		// 2. Process obfuscate-mode plain secrets
-		for (const [secret, index] of this.#plainEntries) {
-			const mapping = this.#obfuscateMappings.get(index)!;
+		for (const [secret, placeholder] of this.#plainEntries) {
 			({ text: result, origin } = this.#replaceOutsidePlaceholdersTracked(
 				result,
 				origin,
 				secret,
-				this.#placeholderForCurrentInput(mapping.placeholder),
+				this.#placeholderForCurrentInput(placeholder),
 				"F",
 			));
 		}
@@ -922,19 +1196,11 @@ export class SecretObfuscator {
 						origin = replaceRange(origin, match.start, match.end, obfuscated.origin);
 						continue;
 					}
-					// obfuscate mode — get or create stable index
-					let index = this.#findObfuscateIndex(match.canonicalValue);
-					if (index === undefined) {
-						index = this.#nextIndex++;
-						const placeholder = this.#createPlaceholder(
-							match.canonicalValue,
-							entry.friendlyName,
-							match.recursive,
-						);
-						this.#registerObfuscateMapping(index, match.canonicalValue, placeholder);
-					}
-					const mapping = this.#obfuscateMappings.get(index)!;
-					const placeholder = this.#placeholderForCurrentInput(mapping.placeholder);
+					const placeholder = this.#placeholderForRegexChunk(
+						match.canonicalValue,
+						entry.friendlyName,
+						match.recursive,
+					);
 					result = replaceRange(result, match.start, match.end, placeholder);
 					origin = replaceRange(origin, match.start, match.end, "F".repeat(placeholder.length));
 				}
@@ -950,7 +1216,7 @@ export class SecretObfuscator {
 		return result;
 	}
 
-	/** Deobfuscate keyed placeholders for provider output, tool-call arguments, replay, and display. */
+	/** Restore keyed placeholders for actual tool execution. */
 	deobfuscate(text: string): string {
 		return this.#deobfuscate(text);
 	}
@@ -967,17 +1233,18 @@ export class SecretObfuscator {
 	// fallback (leave the token as opaque, unresolved text) when the prefix
 	// is itself secret-shaped; an exact full-token match is unaffected, since
 	// that was minted by this instance and carries no forgery risk.
-	#lookupLiveAlias(placeholder: string): { secret: string; recursive: boolean } | undefined {
+	#lookupLiveAlias(placeholder: string): DeobfuscationMapping | undefined {
 		const direct = this.#deobfuscateMap.get(placeholder);
 		if (direct !== undefined) return direct;
-		const body = placeholder.slice(2, -2);
-		const match = /^([A-Z0-9]+)_([A-Z0-9]{4,}(?::[ULCM])?)$/.exec(body);
-		if (match === null || this.#prefixIsSecretShaped(match[1]!)) return undefined;
-		return this.#deobfuscateMap.get(`$$${match[2]}$$`);
+		const bare = placeholderWithoutFriendlyName(placeholder);
+		if (bare === undefined || this.#prefixIsSecretShaped(placeholder.slice(2, placeholder.indexOf("_")))) {
+			return undefined;
+		}
+		return this.#deobfuscateMap.get(bare);
 	}
 
 	#deobfuscate(text: string): string {
-		if (!this.#hasAny || !text.includes("$$")) return text;
+		if (!this.hasSecrets() || !text.includes("$$")) return text;
 		let result = text;
 		for (;;) {
 			let shouldContinue = false;
@@ -996,13 +1263,13 @@ export class SecretObfuscator {
 
 	/** Deep-walk an object, deobfuscating string values for LIVE paths (keyed placeholders only). */
 	deobfuscateObject<T>(obj: T): T {
-		if (!this.#hasAny) return obj;
+		if (!this.hasSecrets()) return obj;
 		return deepWalkStrings(obj, s => this.deobfuscate(s));
 	}
 
 	/** Deep-walk an object, obfuscating all string values. */
 	obfuscateObject<T>(obj: T): T {
-		if (!this.#hasAny) return obj;
+		if (!this.obfuscates()) return obj;
 		return deepWalkStrings(obj, s => this.obfuscate(s));
 	}
 
@@ -1238,12 +1505,7 @@ export class SecretObfuscator {
 		return entry.probe === null || entry.probe.test(text);
 	}
 
-	/** Find the obfuscate index for a known secret value. */
-	#findObfuscateIndex(secret: string): number | undefined {
-		return this.#plainMappings.get(secret) ?? this.#obfuscateIndexBySecret.get(secret);
-	}
-
-	#createPlaceholder(secret: string, friendlyName?: string, recursive: boolean = false): string {
+	#createPlaceholder(secret: string, friendlyName?: string, recursive = false, named = false): string {
 		const hint = inferCaseHint(secret);
 		// Key the base on the EXACT secret value, never a case-folded form. The
 		// case hint is only a model-visible label. If two distinct secrets that
@@ -1277,7 +1539,7 @@ export class SecretObfuscator {
 		const preferredBase = this.#resolvePreferredPlaceholderBase(baseKey);
 		const preferredPlaceholder = buildPlaceholder(hint, preferredBase, sanitizedFriendlyName);
 		if (!this.#placeholderConflicts(preferredPlaceholder, secret)) {
-			this.#registerDeobfuscationAlias(preferredPlaceholder, secret, recursive);
+			this.#registerDeobfuscationAlias(preferredPlaceholder, secret, recursive, named);
 			return preferredPlaceholder;
 		}
 
@@ -1285,7 +1547,7 @@ export class SecretObfuscator {
 			const fallbackBase = this.#reserveFallbackPlaceholderBase(baseKey, attempt);
 			const placeholder = buildPlaceholder(hint, fallbackBase, sanitizedFriendlyName);
 			if (!this.#placeholderConflicts(placeholder, secret)) {
-				this.#registerDeobfuscationAlias(placeholder, secret, recursive);
+				this.#registerDeobfuscationAlias(placeholder, secret, recursive, named);
 				return placeholder;
 			}
 		}
@@ -1300,6 +1562,7 @@ export class SecretObfuscator {
 				attempt === 0
 					? buildHashBase(this.#getKey(), baseKey)
 					: buildHashBase(this.#getKey(), `${baseKey}\0${attempt}`);
+			if (isReservedWireReferenceBase(base)) continue;
 			const owner = this.#placeholderBaseOwners.get(base);
 			if (owner !== undefined && owner !== baseKey) continue;
 			this.#placeholderBaseOwners.set(base, baseKey);
@@ -1312,7 +1575,7 @@ export class SecretObfuscator {
 		for (let attempt = startAttempt; ; attempt++) {
 			const owner = `${baseKey}\0collision\0${attempt}`;
 			const base = buildHashBase(this.#getKey(), `${baseKey}\0collision\0${attempt}`);
-			if (this.#placeholderBaseOwners.has(base)) continue;
+			if (isReservedWireReferenceBase(base) || this.#placeholderBaseOwners.has(base)) continue;
 			this.#placeholderBaseOwners.set(base, owner);
 			return base;
 		}
@@ -1360,14 +1623,14 @@ export class SecretObfuscator {
 	// `"TOKABC123"` could never match against that same case-sensitive
 	// pattern). Any of these means the text is meant to be redacted, not
 	// stamped unredacted onto every use of this secret.
-	/** `rawProbeHit`, when the caller already knows no case-sensitive probe occurs, skips that detector. */
-	#collectRegexSecretValues(text: string, rawProbeHit?: boolean): Set<string> {
-		const values = new Set<string>();
-		// One combined scan per case mode rules out every probed entry at once;
-		// only when some probe occurs do entries check their own probes.
-		const rawHit = rawProbeHit ?? this.#rawProbeDetector?.test(text) ?? false;
-		const caselessHit = this.#caselessProbeDetector?.test(text) ?? false;
-		for (const entry of this.#regexEntries) {
+	/** On a combined detector miss, only regexes without a required literal can match. */
+	#collectRegexSecretValues(text: string, probesPossible = true): ReadonlySet<string> {
+		const entries = probesPossible ? this.#regexEntries : this.#unprobedRegexEntries;
+		if (!entries.length) return EMPTY_SECRET_VALUES;
+		let values: Set<string> | undefined;
+		const rawHit = probesPossible && this.#rawProbeDetector?.test(text);
+		const caselessHit = probesPossible && this.#caselessProbeDetector?.test(text);
+		for (const entry of entries) {
 			if (entry.scanProbe !== null && !((entry.ignoreCase ? caselessHit : rawHit) && entry.scanProbe.test(text))) {
 				continue;
 			}
@@ -1379,15 +1642,22 @@ export class SecretObfuscator {
 					advanceRegexAfterEmptyMatch(entry.regex, text);
 					continue;
 				}
-				values.add(match[0]);
+				(values ??= new Set()).add(match[0]);
 			}
 			entry.regex.lastIndex = 0;
 		}
-		return values;
+		return values ?? EMPTY_SECRET_VALUES;
 	}
 
 	collectRegexSecretValuesForObfuscation(text: string): ReadonlySet<string> {
 		return this.#collectStandalone(text).values;
+	}
+
+	/** Collect shared values and report whether this text could change at the current revision. */
+	collectTextForObfuscation(text: string, shared: SecretValueSet): boolean {
+		const { values, literalFree } = this.#collectStandalone(text);
+		for (const value of values) shared.add(value);
+		return values.size !== 0 || !literalFree;
 	}
 
 	/**
@@ -1396,9 +1666,10 @@ export class SecretObfuscator {
 	 */
 	#scanText(text: string): TextScan {
 		const literalVersion = this.#literalVersion;
-		const cached = this.#inBatch ? this.#scans.get(text) : undefined;
-		if (cached !== undefined) {
-			cached.batch = this.#batchCount;
+		const batch = this.#batchScans;
+		const cached = batch?.entries.get(text);
+		if (batch && cached !== undefined) {
+			cached.batch = batch.generation;
 			if (cached.literalVersion !== literalVersion) {
 				cached.literalVersion = literalVersion;
 				cached.literalFree = this.#isLiteralFree(text);
@@ -1407,9 +1678,9 @@ export class SecretObfuscator {
 		}
 		// Clean text (the common case) is ruled out in one combined pass.
 		const mayNeedRedaction = this.#mayNeedRedaction(text);
-		const rawValues = this.#collectRegexSecretValues(text, mayNeedRedaction ? undefined : false);
+		const rawValues = this.#collectRegexSecretValues(text, mayNeedRedaction);
 		const scan: TextScan = {
-			batch: this.#batchCount,
+			batch: batch?.generation ?? 0,
 			initialValues: rawValues.size === 0 ? NO_VALUES : [...rawValues],
 			literalVersion,
 			literalFree: !mayNeedRedaction || this.#isLiteralFree(text),
@@ -1419,7 +1690,7 @@ export class SecretObfuscator {
 			outputEpoch: -1,
 			output: undefined,
 		};
-		if (this.#inBatch) this.#scans.set(text, scan);
+		batch?.entries.set(text, scan);
 		return scan;
 	}
 
@@ -1433,13 +1704,15 @@ export class SecretObfuscator {
 		const scan = this.#scanText(text);
 		if (scan.initialValues.length === 0 && scan.literalFree)
 			return { values: EMPTY_SECRET_VALUES, literalFree: true };
-		const values = new Set(scan.initialValues);
 		const reusable =
-			this.#inBatch && this.#currentRegexSecretValues.size === 0 && this.#sharedRegexSecretValues.size === 0;
+			this.#batchScans !== undefined &&
+			this.#currentRegexSecretValues.size === 0 &&
+			this.#sharedRegexSecretValues.size === 0;
 		if (reusable && scan.collectedValues !== undefined && scan.collectedRevision === this.#revision.value) {
 			return { values: new Set(scan.collectedValues), literalFree: scan.literalFree };
 		}
 		const revision = this.#revision.value;
+		const values = new Set(scan.initialValues);
 		// Add regex values that only appear once replace-mode literals and regexes are applied.
 		this.#applyReplaceLiteralsCollectingRegexValues(text, values);
 		if (reusable && this.#revision.value === revision) {
@@ -1459,8 +1732,9 @@ export class SecretObfuscator {
 		for (const [secret, replacement] of this.#replaceEntries) {
 			({ text: result, origin } = this.#replaceOutsidePlaceholdersTracked(result, origin, secret, replacement, "I"));
 		}
-		for (const secretValue of this.#collectRegexSecretValues(result)) {
-			values.add(secretValue);
+		// Both callers seed `values` from the input scan. Only replacement output can add a new value.
+		if (result !== text) {
+			for (const secretValue of this.#collectRegexSecretValues(result)) values.add(secretValue);
 		}
 		for (const secretValue of this.#collectRegexSecretValuesAfterRegexReplacements(result, origin)) {
 			values.add(secretValue);
@@ -1515,11 +1789,10 @@ export class SecretObfuscator {
 	}
 
 	#placeholderForCurrentInput(placeholder: string): string {
-		const unprefixed = placeholderWithoutFriendlyName(placeholder);
-		if (unprefixed === undefined) return placeholder;
-		const match = /^([A-Z0-9]+)_/.exec(placeholder.slice(2, -2));
-		if (match === null || !this.#prefixIsSecretShaped(match[1]!)) return placeholder;
-		return unprefixed;
+		const bare = placeholderWithoutFriendlyName(placeholder);
+		return bare !== undefined && this.#prefixIsSecretShaped(placeholder.slice(2, placeholder.indexOf("_")))
+			? bare
+			: placeholder;
 	}
 
 	#stripUnsafeFriendlyPrefixes(text: string, origin: string): { text: string; origin: string } {
@@ -1531,8 +1804,7 @@ export class SecretObfuscator {
 			const match = PLACEHOLDER_RE.exec(text);
 			if (match === null) break;
 			const placeholder = match[0];
-			const unprefixed = placeholderWithoutFriendlyName(placeholder);
-			const replacement = unprefixed !== undefined ? this.#placeholderForCurrentInput(placeholder) : placeholder;
+			const replacement = this.#placeholderForCurrentInput(placeholder);
 			if (replacement === placeholder) {
 				resumePlaceholderScanAfterRejectedCandidate(match);
 				continue;
@@ -1562,17 +1834,17 @@ export class SecretObfuscator {
 		}
 	}
 
-	#registerDeobfuscationAlias(placeholder: string, secret: string, recursive: boolean): void {
+	#registerDeobfuscationAlias(placeholder: string, secret: string, recursive: boolean, named: boolean): void {
+		const mapping: DeobfuscationMapping = named ? { secret, recursive, namedOnly: true } : { secret, recursive };
+		this.#registerDeobfuscationToken(placeholder, mapping);
+		const bare = placeholderWithoutFriendlyName(placeholder);
+		if (bare !== undefined) this.#registerDeobfuscationToken(bare, mapping);
+	}
+
+	#registerDeobfuscationToken(placeholder: string, mapping: DeobfuscationMapping): void {
 		const existing = this.#deobfuscateMap.get(placeholder);
-		if (existing === undefined || existing.secret === secret) {
-			this.#deobfuscateMap.set(placeholder, { secret, recursive });
-		}
-		const unprefixed = placeholderWithoutFriendlyName(placeholder);
-		if (unprefixed !== undefined) {
-			const existingUnprefixed = this.#deobfuscateMap.get(unprefixed);
-			if (existingUnprefixed === undefined || existingUnprefixed.secret === secret) {
-				this.#deobfuscateMap.set(unprefixed, { secret, recursive });
-			}
+		if (existing === undefined || (!mapping.namedOnly && existing.secret === mapping.secret)) {
+			this.#deobfuscateMap.set(placeholder, mapping);
 		}
 	}
 
@@ -1622,11 +1894,7 @@ export class SecretObfuscator {
 	// `#prefixIsSecretShaped` above guards against that, shared with the
 	// deobfuscate-direction check in `#deobfuscate`.
 	#isGeneratedPlaceholder(placeholder: string): boolean {
-		if (this.#deobfuscateMap.has(placeholder)) return true;
-		const match = /^([A-Z0-9]+)_([A-Z0-9]{4,}(?::[ULCM])?)$/.exec(placeholder.slice(2, -2));
-		if (match === null) return false;
-		if (this.#prefixIsSecretShaped(match[1]!)) return false;
-		return this.#deobfuscateMap.has(`$$${match[2]}$$`);
+		return this.#lookupLiveAlias(placeholder) !== undefined;
 	}
 
 	// Replace `search` with `replacement` outside known generated placeholders while
@@ -1699,14 +1967,14 @@ export class SecretObfuscator {
 		return { text: outText, origin: outOrigin };
 	}
 
-	#placeholderForRegexChunk(secret: string, friendlyName: string | undefined): string {
-		let index = this.#findObfuscateIndex(secret);
-		if (index === undefined) {
-			index = this.#nextIndex++;
-			const placeholder = this.#createPlaceholder(secret, friendlyName);
-			this.#registerObfuscateMapping(index, secret, placeholder);
+	#placeholderForRegexChunk(secret: string, friendlyName: string | undefined, recursive = false): string {
+		let placeholder = this.#plainMappings.get(secret) ?? this.#regexPlaceholders.get(secret);
+		if (placeholder === undefined) {
+			placeholder = this.#createPlaceholder(secret, friendlyName, recursive);
+			this.#regexPlaceholders.set(secret, placeholder);
+			this.#mintedSecretValues.add(secret);
 		}
-		return this.#placeholderForCurrentInput(this.#obfuscateMappings.get(index)!.placeholder);
+		return this.#placeholderForCurrentInput(placeholder);
 	}
 
 	#obfuscateOutsidePlaceholdersTracked(

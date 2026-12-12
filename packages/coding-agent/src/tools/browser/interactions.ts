@@ -3,6 +3,7 @@ import { untilAborted } from "@oh-my-pi/pi-utils";
 import { ToolError } from "../tool-errors";
 import type {
 	BoundingBox,
+	ClickOptions,
 	ElementHandle,
 	Frame,
 	JSHandle,
@@ -18,7 +19,8 @@ import { splitKeyCombo, ternKey } from "./tern/keys";
 import { devtoolsFrameId } from "./frames";
 import { untilAbortedOrReleased } from "./op-timeouts";
 import { CANCELLED_RELEASE_POINT, OVERLAY_HOST_TAG } from "./relay/protocol";
-import type { SelectOptionChoice, SelectOptionInput } from "./select-options";
+import { checkSubmittedValues, readSubmittedState } from "./forms";
+import type { SelectOptionChoice, SelectOptionInput, SelectResult } from "./select-options";
 import {
 	createFilePicker,
 	openUploadSources,
@@ -37,6 +39,15 @@ export interface ClickAtOptions {
 	button?: MouseButton;
 	/** Number of clicks to dispatch (2 double-clicks), as `tab.click`'s `count`. */
 	count?: number;
+}
+
+/** Options a click on an element takes on top of {@link ClickAtOptions}. */
+export interface ClickElementOptions extends ClickAtOptions {
+	/**
+	 * Milliseconds to keep waiting for an element covering the target to go away (an overlay, a backdrop) before the
+	 * click is refused; without it a covered target is refused once it holds still.
+	 */
+	waitUnobscured?: number;
 }
 
 /** Options accepted by pointer movement. */
@@ -63,12 +74,18 @@ export interface ScrollOptions {
 	selector?: string;
 }
 
+/** What an element handle's `click()` takes: Puppeteer's options and {@link ClickElementOptions.waitUnobscured}. */
+export type HandleClickOptions = Readonly<ClickOptions> & Pick<ClickElementOptions, "waitUnobscured">;
+
 /** A browser element handle with omp's additional interaction methods. */
-export type InteractionHandle = ElementHandle & {
-	dblclick(): Promise<void>;
+export type InteractionHandle = Omit<ElementHandle, "select" | "type"> & {
+	click(options?: HandleClickOptions): Promise<void>;
+	dblclick(options?: Pick<ClickElementOptions, "waitUnobscured">): Promise<void>;
 	check(): Promise<void>;
 	uncheck(): Promise<void>;
-	select(...values: SelectOptionInput[]): Promise<string[]>;
+	/** Resolves to a warning when the field changed but nothing its form submits did ({@link typeIntoElement}). */
+	type(text: string, options?: Readonly<KeyboardTypeOptions>): Promise<string | undefined>;
+	select(...values: SelectOptionInput[]): Promise<SelectResult>;
 	highlight(options?: HighlightOptions): Promise<void>;
 };
 
@@ -79,7 +96,17 @@ interface ClickPoint {
 
 type ActionabilityResult =
 	| { ok: true; x: number; y: number }
-	| { ok: false; reason: string; coveredBy?: string; detached?: true };
+	| {
+			ok: false;
+			reason: string;
+			/** The element on top of the target, as `<tag#id.class>`. */
+			coveredBy?: string;
+			/** What the cover or the dialog it belongs to says ({@link describeCover}), to append to `coveredBy`. */
+			coverDetail?: string;
+			/** Whether {@link coverDetail} names a dialog, which closing would clear. */
+			coverDialog?: boolean;
+			detached?: true;
+	  };
 
 interface PageRect {
 	left: number;
@@ -92,9 +119,11 @@ interface PageRect {
 
 interface PageRoot {
 	host?: PageElement;
+	getElementById?(id: string): PageElement | null;
 }
 
 interface PageShadowRoot {
+	readonly children: ArrayLike<PageElement>;
 	elementFromPoint(x: number, y: number): PageElement | null;
 }
 
@@ -111,11 +140,18 @@ interface PageElement {
 	id: string;
 	readonly isConnected: boolean;
 	type: string;
+	value?: string;
 	checked: boolean;
 	files: unknown;
 	inert: boolean;
 	readonly labels?: ArrayLike<PageElement> | null;
 	matches(selector: string): boolean;
+	closest(selector: string): PageElement | null;
+	readonly innerText: string;
+	readonly textContent: string | null;
+	checkVisibility?(options?: { visibilityProperty: boolean }): boolean;
+	readonly children: ArrayLike<PageElement>;
+	assignedElements?(options: { flatten: boolean }): PageElement[];
 	readonly classList: ArrayLike<string>;
 	readonly dataset: Record<string, string>;
 	readonly style: Record<string, string>;
@@ -136,6 +172,7 @@ interface PageElement {
 
 interface PageDocument {
 	elementFromPoint(x: number, y: number): PageElement | null;
+	querySelectorAll(selector: string): ArrayLike<PageElement>;
 	createElement(tag: string): PageElement;
 	getElementById(id: string): PageElement | null;
 	documentElement: { append(element: PageElement): void };
@@ -248,6 +285,91 @@ export function composedContains(ancestor: unknown, descendant: unknown): boolea
 	return false;
 }
 
+/**
+ * Page function (self-contained; serialisable via `.toString()`): what an element covering a click target says, as a
+ * suffix for its `covered by <tag>` description. A cover inside a dialog gives that dialog's text; a cover with text of
+ * its own gives that; a text-less cover, as a modal's backdrop, gives the text of the dialog it most likely belongs to
+ * (one holding the cover, else the last shown one, else the last hidden one), since a backdrop can outlive its dialog.
+ */
+export function describeCover(cover: unknown): { detail: string; dialog: boolean } {
+	const DIALOGS = '[role="dialog"], [role="alertdialog"], [aria-modal="true"], .modal, dialog';
+	const BUTTONS = 'button, [role="button" i], input[type="button" i], input[type="submit" i]';
+	const flat = (text: string | null | undefined): string => (text ?? "").replace(/\s+/g, " ").trim();
+	const clip = (text: string | null | undefined): string => {
+		const value = flat(text);
+		return value.length > 200 ? `${value.slice(0, 199)}…` : value;
+	};
+	const page = globalThis as unknown as PageGlobals;
+	const shown = (element: PageElement): boolean =>
+		element.checkVisibility ? element.checkVisibility() : element.getClientRects().length > 0;
+	const element = cover as PageElement;
+	const labels = new Set<string>();
+	const buttonsIn = (scope: PageElement): void => {
+		if (labels.size >= 5) return;
+		if (scope.matches(BUTTONS) && scope.getClientRects().length > 0) {
+			const style = page.getComputedStyle(scope);
+			if (
+				style.visibility !== "hidden" &&
+				style.visibility !== "collapse" &&
+				(scope.checkVisibility?.({ visibilityProperty: true }) ?? true)
+			) {
+				const root = scope.getRootNode();
+				const refs = flat(scope.getAttribute("aria-labelledby"));
+				const referenced =
+					refs &&
+					flat(
+						refs
+							.split(" ")
+							.map(id => root.getElementById?.(id)?.textContent)
+							.join(" "),
+					);
+				const label =
+					referenced ||
+					flat(scope.getAttribute("aria-label")) ||
+					flat(scope.matches("input") ? scope.value : scope.innerText) ||
+					flat(scope.getAttribute("title"));
+				if (label) labels.add(label);
+			}
+		}
+		const children = scope.assignedElements?.({ flatten: true }) ?? scope.shadowRoot?.children ?? scope.children;
+		for (let i = 0; i < children.length && labels.size < 5; i++) buttonsIn(children[i]!);
+	};
+	const describe = (detail: string, dialog?: PageElement) => {
+		buttonsIn(element);
+		if (labels.size === 0 && dialog && dialog !== element) buttonsIn(dialog);
+		const suffix = labels.size
+			? `; its buttons: ${Array.from(labels, label => JSON.stringify(label)).join(", ")}`
+			: "";
+		return { detail: `${detail}${suffix}`, dialog: dialog !== undefined };
+	};
+	let container: PageElement | null = element;
+	while (container && !container.matches(DIALOGS)) {
+		container = container.assignedSlot ?? container.parentElement ?? container.getRootNode().host ?? null;
+	}
+	if (container) {
+		const text = clip(container.innerText);
+		if (text) return describe(container === element ? ` saying "${text}"` : `; its dialog says "${text}"`, container);
+	}
+	// The page itself under the point says nothing about what covers the target.
+	const own = element.matches("html, body") ? "" : clip(element.innerText);
+	if (own) return describe(` saying "${own}"`);
+	let nearby: { element: PageElement; text: string; visible: boolean } | undefined;
+	for (const candidate of Array.from(page.document.querySelectorAll(DIALOGS))) {
+		// A hidden element's innerText is its textContent.
+		const text = clip(candidate.innerText);
+		if (!text) continue;
+		const visible = shown(candidate);
+		if (!nearby || visible || !nearby.visible) nearby = { element: candidate, text, visible };
+	}
+	if (!nearby) return describe("");
+	return describe(`; nearby dialog${nearby.visible ? "" : " (hidden)"} says "${nearby.text}"`, nearby.element);
+}
+
+/** `covered by <tag>` and what the cover says, as a refusal names it. */
+function coverRefusal(result: ActionabilityResult): string {
+	return result.ok ? "" : `covered by ${result.coveredBy}${result.coverDetail ?? ""}`;
+}
+
 interface ClickFlags {
 	viaLabel: boolean;
 }
@@ -257,6 +379,7 @@ function checkClickActionable(
 	el: unknown,
 	{ viaLabel }: ClickFlags,
 	contains: typeof composedContains,
+	describe: typeof describeCover,
 ): ActionabilityResult {
 	const element = el as unknown as PageElement;
 	const page = globalThis as unknown as PageGlobals;
@@ -333,16 +456,26 @@ function checkClickActionable(
 			.slice(0, 2)
 			.map(name => `.${name}`)
 			.join("");
-		return { ok: false as const, reason: "covered", coveredBy: `<${tag}${id}${classes}>` };
+		const { detail, dialog } = describe(topElement);
+		return {
+			ok: false as const,
+			reason: "covered",
+			coveredBy: `<${tag}${id}${classes}>`,
+			coverDetail: detail,
+			coverDialog: dialog,
+		};
 	}
 	return { ok: true as const, x: x - rect.left, y: y - rect.top };
 }
 
-/** {@link checkClickActionable} with {@link composedContains} bound in, as one self-contained page function. */
+/**
+ * {@link checkClickActionable} with {@link composedContains} and {@link describeCover} bound in, as one self-contained
+ * page function.
+ */
 const clickActionableInPage = new Function(
 	"el",
 	"flags",
-	`return (${checkClickActionable.toString()})(el, flags, ${composedContains.toString()});`,
+	`return (${checkClickActionable.toString()})(el, flags, ${composedContains.toString()}, ${describeCover.toString()});`,
 ) as (el: unknown, flags: ClickFlags) => ActionabilityResult;
 
 /**
@@ -373,8 +506,10 @@ async function actionableClickPoint(
 	handle: ElementHandle,
 	label: string,
 	signal: AbortSignal | undefined,
-	options: ClickAtOptions,
+	options: ClickElementOptions,
 ): Promise<ClickPoint> {
+	const waitUnobscured = options.waitUnobscured ?? 0;
+	const coverDeadline = Date.now() + waitUnobscured;
 	await untilAborted(signal, () =>
 		handle.evaluate(el => {
 			const element = el as unknown as PageElement;
@@ -393,10 +528,15 @@ async function actionableClickPoint(
 			if (!result.ok && result.detached) throw new ElementDetachedError(label);
 			// ElementHandle.boundingBox() is relative to the main frame; elementFromPoint() above is frame-local.
 			if (stable && result.ok && current) return { x: current.x + result.x, y: current.y + result.y };
-			if (stable && !result.ok && result.coveredBy) {
-				throw new ToolError(`${label} blocked: covered by ${result.coveredBy}`);
+			// A cover counts once the target holds still and any `waitUnobscured` grace is over.
+			if (stable && !result.ok && result.coveredBy && Date.now() >= coverDeadline) {
+				const next =
+					waitUnobscured > 0
+						? `; still covered after waiting ${waitUnobscured}ms${result.coverDialog ? "; close the dialog first" : ""}`
+						: `; pass { waitUnobscured: ms } to wait for it to clear${result.coverDialog ? ", or close the dialog first" : ""}`;
+				throw new ToolError(`${label} blocked: ${coverRefusal(result)}${next}`);
 			}
-			refusal = result.ok ? "still moving" : result.coveredBy ? `covered by ${result.coveredBy}` : result.reason;
+			refusal = result.ok ? "still moving" : result.coveredBy ? coverRefusal(result) : result.reason;
 			previous = current;
 			await untilAborted(signal, () => Bun.sleep(34));
 		}
@@ -453,7 +593,7 @@ export async function refuseCoveredTarget(
 		result = await isClickActionable(handle, signal);
 	}
 	if (result.ok || !result.coveredBy) return result;
-	let coveredBy = result.coveredBy;
+	let coveredBy = coverRefusal(result);
 	let previous = await untilAborted(signal, () => handle.boundingBox());
 	try {
 		while (true) {
@@ -462,14 +602,14 @@ export async function refuseCoveredTarget(
 			const current = await untilAborted(signal, () => handle.boundingBox());
 			result = await isClickActionable(handle, signal);
 			if (result.ok || !result.coveredBy) return result;
-			coveredBy = result.coveredBy;
+			coveredBy = coverRefusal(result);
 			// A cover counts once the element holds still, as for a click: an overlay may be animating away.
 			const stable = sameBox(previous, current);
-			if (stable) throw new ToolError(`${label} blocked: covered by ${coveredBy}`);
+			if (stable) throw new ToolError(`${label} blocked: ${coveredBy}`);
 			previous = current;
 		}
 	} catch (error) {
-		if (signal?.aborted) throw new ClickRefusedError(`covered by ${coveredBy}`, { cause: signal.reason });
+		if (signal?.aborted) throw new ClickRefusedError(coveredBy, { cause: signal.reason });
 		throw error;
 	}
 }
@@ -534,7 +674,7 @@ export async function clickElement(
 	handle: ElementHandle,
 	label: string,
 	signal?: AbortSignal,
-	options: ClickAtOptions = {},
+	options: ClickElementOptions = {},
 ): Promise<void> {
 	const point = await actionableClickPoint(handle, label, signal, options);
 	const watch = await untilAborted(signal, () =>
@@ -823,16 +963,23 @@ async function focusTextEntryTarget(
 	action: "fill" | "type into",
 	label: string,
 	signal?: AbortSignal,
-): Promise<TextFieldSelection | undefined> {
+): Promise<{ selection?: TextFieldSelection; customHost: boolean }> {
 	const state = await untilAborted(signal, () =>
 		handle.evaluate(
 			(el, replacing, textTypes, namespace) => {
+				interface Ancestor {
+					localName?: string;
+					parentElement: Ancestor | null;
+					parentNode: { host?: Ancestor } | null;
+				}
 				const node = el as unknown as {
 					isConnected?: boolean;
 					namespaceURI?: string;
 					localName?: string;
 					type?: string;
 					value: string;
+					parentElement: Ancestor | null;
+					parentNode: { host?: Ancestor } | null;
 					selectionStart: number | null;
 					selectionEnd: number | null;
 					validity: { badInput: boolean };
@@ -841,8 +988,17 @@ async function focusTextEntryTarget(
 					focus?: () => void;
 					matches(selector: string): boolean;
 					contains(other: unknown): boolean;
+					addEventListener?(type: "focus", listener: () => void): void;
+					removeEventListener?(type: "focus", listener: () => void): void;
 					getRootNode(): {
-						activeElement?: { isContentEditable?: boolean; contains(other: unknown): boolean } | null;
+						activeElement?: {
+							isContentEditable?: boolean;
+							namespaceURI?: string;
+							localName?: string;
+							type?: string;
+							contains(other: unknown): boolean;
+							closest?(selector: string): unknown;
+						} | null;
 					};
 					ownerDocument: {
 						createRange(): { selectNodeContents(node: unknown): void };
@@ -859,7 +1015,14 @@ async function focusTextEntryTarget(
 					selection?.removeAllRanges();
 					selection?.addRange(range);
 				}
+				// Whether the field itself took focus, even if its focus handler then moved it on.
+				let tookFocus = false;
+				const onFocus = () => {
+					tookFocus = true;
+				};
+				node.addEventListener?.("focus", onFocus);
 				node.focus?.();
+				node.removeEventListener?.("focus", onFocus);
 				if (node.isConnected === false) return { refusal: "detached" as const };
 				if (node.matches(":disabled")) return { refusal: "disabled" as const };
 				if (node.readOnly) return { refusal: "read-only" as const };
@@ -878,7 +1041,35 @@ async function focusTextEntryTarget(
 					(!kind &&
 						!!active &&
 						(node.contains(active) || (active.isContentEditable === true && active.contains(node))));
-				if (!focused) return { refusal: kind ? ("field-unfocused" as const) : ("unfocused" as const) };
+				if (!focused) {
+					// A field whose focus handler moves focus on to another text field (a picker opening its own
+					// input over it) takes typed keys there, the way a user's keys go: nothing to verify on this one.
+					// Focus some other field already held while this one never took it is no handoff.
+					const handedOff =
+						kind &&
+						!replacing &&
+						tookFocus &&
+						!!active &&
+						!active.contains(node) &&
+						// A modal dialog is no picker field: it makes the target inert. Its root is the active
+						// element's own, which the page-level modal check cannot see into when it is a shadow root.
+						!active.closest?.("dialog:modal") &&
+						active.namespaceURI === namespace &&
+						(active.localName === "textarea" ||
+							(active.localName === "input" && !!active.type && textTypes.includes(active.type)));
+					if (handedOff) return { customHost: false, handedOff: true };
+					return { refusal: kind ? ("field-unfocused" as const) : ("unfocused" as const) };
+				}
+				// A control inside a custom element (a date picker) may show text its host never submits; the caller
+				// then compares the form's submitted values around the input. Walks out of shadow roots to their hosts.
+				let customHost = false;
+				for (
+					let current: Ancestor | null = node;
+					current && !customHost;
+					current = current.parentElement ?? current.parentNode?.host ?? null
+				) {
+					customHost = current.localName?.includes("-") === true;
+				}
 				if (kind && !replacing) {
 					const selection: TextFieldSelection = {
 						kind,
@@ -887,15 +1078,17 @@ async function focusTextEntryTarget(
 						end: node.selectionEnd,
 						badInput: node.validity.badInput,
 					};
-					return { selection };
+					return { selection, customHost };
 				}
-				return {};
+				return { customHost };
 			},
 			action === "fill",
 			TEXT_ENTRY_INPUT_TYPES,
 			HTML_NAMESPACE,
 		),
 	);
+	// A modal dialog makes the field behind it inert and may hold focus in its own field: that is no handoff.
+	if (state.handedOff) await refuseCoveredTarget(handle, label, signal, { modalOnly: true, scroll: true });
 	if (state.refusal === "unfocused" || state.refusal === "field-unfocused") {
 		await refuseCoveredTarget(handle, label, signal, { modalOnly: true, scroll: true });
 		if (state.refusal === "field-unfocused") throw new ToolError(`${label}: the field did not take focus`);
@@ -904,7 +1097,7 @@ async function focusTextEntryTarget(
 	} else if (state.refusal) {
 		throw new ToolError(`Cannot ${action} a ${state.refusal} element`);
 	}
-	return state.selection;
+	return { selection: state.selection, customHost: state.customHost ?? false };
 }
 
 /**
@@ -939,16 +1132,33 @@ async function typeKeys(
 	}
 }
 
-/** Focus a text-entry target, then type `text` so an abort stops before the next key; see {@link typeKeys}. */
+/**
+ * Focus a text-entry target, then type `text` so an abort stops before the next key; see {@link typeKeys}.
+ * Inside a custom element, resolves to a warning when the field changed but nothing its form submits did
+ * ({@link checkSubmittedValues}).
+ */
 export async function typeIntoElement(
 	handle: ElementHandle,
 	text: string,
 	label: string,
 	signal?: AbortSignal,
 	options?: Readonly<KeyboardTypeOptions>,
-): Promise<void> {
-	const selection = await focusTextEntryTarget(handle, "type into", label, signal);
+): Promise<string | undefined> {
+	const { selection, customHost } = await focusTextEntryTarget(handle, "type into", label, signal);
+	const before = customHost ? await readSubmittedState(handle, label, signal) : undefined;
 	await typeKeys(handle.frame.page(), text, signal, options);
+	await confirmTypedText(handle, text, selection, label, signal);
+	return before && (await checkSubmittedValues(handle, before, label, signal));
+}
+
+/** Check a typed field holds `text` where its selection was, when that position is known. */
+async function confirmTypedText(
+	handle: ElementHandle,
+	text: string,
+	selection: TextFieldSelection | undefined,
+	label: string,
+	signal?: AbortSignal,
+): Promise<void> {
 	// Enter can submit a form. Other control characters are not necessarily text edits, either.
 	if (!text || !selection || /\p{Cc}/u.test(text)) return;
 	const { kind, value, start, end, badInput } = selection;
@@ -1016,14 +1226,30 @@ const FIELD_KEY_EVENTS = `function (key) {
  * viewport/stability/enabled preconditions wait on `requestAnimationFrame`
  * and `IntersectionObserver` callbacks that a backgrounded headless tab never
  * delivers (#12892). Typing stops at the next key once `signal` aborts.
+ *
+ * Inside a custom element, a field that changed while nothing its form submits did gets the host's value set the way
+ * its picker would, and resolves to a warning when that does not take either ({@link checkSubmittedValues}). A
+ * control outside one costs no extra page call.
  */
 export async function fillViaHandle(
 	handle: ElementHandle,
 	value: string,
 	label: string,
 	signal?: AbortSignal,
+): Promise<string | undefined> {
+	const { customHost } = await focusTextEntryTarget(handle, "fill", label, signal);
+	const before = customHost ? await readSubmittedState(handle, label, signal) : undefined;
+	await fillFocusedTarget(handle, value, label, signal);
+	return before && (await checkSubmittedValues(handle, before, label, signal));
+}
+
+/** The fill after {@link focusTextEntryTarget}: see {@link fillViaHandle}. */
+async function fillFocusedTarget(
+	handle: ElementHandle,
+	value: string,
+	label: string,
+	signal?: AbortSignal,
 ): Promise<void> {
-	await focusTextEntryTarget(handle, "fill", label, signal);
 	const prepared = await untilAborted(signal, () =>
 		handle.evaluate(
 			(el, wanted, pickerTypes, textTypes, namespace) => {
@@ -1210,12 +1436,16 @@ export async function fillViaHandle(
 			}
 			throwIfAborted(signal);
 			try {
-				await untilAborted(signal, () => page.keyboard.sendCharacter(value));
-				let end = value.length;
-				while (end > 0 && /\p{Cc}/u.test(value.charAt(end - 1))) end--;
+				// A leading plus is valid numeric text but Chromium may leave a number input in badInput
+				// state when it is inserted. Remove it and surrounding whitespace before native insertion.
+				const inserted =
+					prepared.kind === "number" && isNumberText(value) ? value.trim().replace(/^\+/, "") : value;
+				await untilAborted(signal, () => page.keyboard.sendCharacter(inserted));
+				let end = inserted.length;
+				while (end > 0 && /\p{Cc}/u.test(inserted.charAt(end - 1))) end--;
 				// A trailing low surrogate ends the code point its high surrogate starts.
-				const start = end > 1 && (value.codePointAt(end - 2) ?? 0) > 0xffff ? end - 2 : end - 1;
-				const key = value.slice(start, end);
+				const start = end > 1 && (inserted.codePointAt(end - 2) ?? 0) > 0xffff ? end - 2 : end - 1;
+				const key = inserted.slice(start, end);
 				if (key) {
 					// The insert is done; a page that navigated or dropped the field in answer has no field to tell.
 					await untilAborted(signal, () =>
@@ -1465,7 +1695,7 @@ export async function clickQueryHandlerText(
 	label: string,
 	timeoutMs: number,
 	signal?: AbortSignal,
-	options: ClickAtOptions = {},
+	options: ClickElementOptions = {},
 ): Promise<void> {
 	const timeoutSignal = AbortSignal.timeout(timeoutMs);
 	const clickSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal;
@@ -1602,7 +1832,7 @@ export async function highlightElement(
 /**
  * Select options by string (value before label), explicit label/value, or zero-based index, as
  * `normalizeSelectOptions` returns them, so a bad choice fails before the element is looked up.
- * Return the values selected after the page's input and change handlers have run.
+ * Return the chosen option(s) after the page's input and change handlers have run ({@link SelectResult}).
  * A single `<select>` takes the first match. Unmatched choices leave it untouched.
  */
 export async function selectElementOptions(
@@ -1610,7 +1840,7 @@ export async function selectElementOptions(
 	choices: SelectOptionChoice[],
 	label: string,
 	signal?: AbortSignal,
-): Promise<string[]> {
+): Promise<SelectResult> {
 	const outcome = (await untilAborted(signal, () =>
 		handle.evaluate((el, vals) => {
 			interface SelectOption {
@@ -1661,12 +1891,12 @@ export async function selectElementOptions(
 			select.dispatchEvent(new page.Event("input", { bubbles: true }));
 			select.dispatchEvent(new page.Event("change", { bubbles: true }));
 			// The handlers ran inside dispatchEvent and may have reset the choice or replaced the options.
-			const selected = Array.from(select.options)
+			const chosen = Array.from(select.options)
 				.filter(option => option.selected)
-				.map(option => option.value);
-			return { selected };
+				.map(({ value, label, index }) => ({ value, label, index }));
+			return { selected: select.multiple ? chosen : (chosen[0] ?? null) };
 		}, choices),
-	)) as { missing: unknown[] } | { selected: string[] } | null;
+	)) as { missing: unknown[] } | { selected: SelectResult } | null;
 	if (!outcome) throw new ToolError(`${label} requires a <select> element`);
 	if ("missing" in outcome)
 		throw new ToolError(

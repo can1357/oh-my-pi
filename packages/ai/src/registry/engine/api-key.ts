@@ -57,6 +57,7 @@ async function runValidation(
 				provider,
 				apiKey,
 				modelsUrl,
+				model: validate.model,
 				headers,
 				signal: options.signal,
 				fetch: options.fetch,

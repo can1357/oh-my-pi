@@ -220,7 +220,26 @@ describe("ACP event mapper", () => {
 			status: "pending",
 			rawInput: args,
 			content: [text("$ npm run check")],
+			_meta: { intent: "Running command" },
 		} as unknown as Update);
+	});
+
+	it("exposes the brief intent label as _meta.intent on command and other tool starts", () => {
+		expect(one(start("bash", { command: "ls" }, { intent: "  Listing files: why not  " }))).toMatchObject({
+			title: "$ ls",
+			_meta: { intent: "Listing files" },
+		});
+		const read = one(start("read", { path: "README.md" }, { intent: "Reading docs" }));
+		expect(read).toMatchObject({ title: "Reading docs", _meta: { intent: "Reading docs" } });
+	});
+
+	it("omits _meta.intent when the call has no intent", () => {
+		for (const update of [
+			one(start("bash", { command: "ls" })),
+			one(start("read", { path: "a" }, { intent: " " })),
+		]) {
+			expect("_meta" in update).toBe(false);
+		}
 	});
 
 	it.each([
@@ -264,6 +283,26 @@ describe("ACP event mapper", () => {
 		expect(update.sessionUpdate).toBe("tool_call_update");
 		expect(update.content?.filter(block => block.type === "diff")).toEqual(diffs);
 		expect(update.locations).toEqual(locations.map(location => ({ path: location })));
+	});
+
+	it.each([
+		["single-file edit", { path: "single.ts", firstChangedLine: 7 }, [{ path: "single.ts", line: 7 }]],
+		[
+			"multi-file edit",
+			{
+				perFileResults: [
+					{ path: "a.ts", firstChangedLine: 3 },
+					{ path: "b.ts", firstChangedLine: 42 },
+				],
+			},
+			[
+				{ path: "a.ts", line: 3 },
+				{ path: "b.ts", line: 42 },
+			],
+		],
+	])("reports the changed line on %s locations", (_name, details, locations) => {
+		const update = one(end("edit", { content: [{ type: "text", text: "applied" }], details }));
+		expect(update.locations).toEqual(locations);
 	});
 
 	it("resolves live image blob refs for ACP content without expanding rawOutput", () => {
@@ -475,6 +514,7 @@ describe("ACP event mapper", () => {
 			expected: {
 				title: "Checking timing",
 				rawInput: { i: "Checking timing: Does Retry-After override the timer?" },
+				_meta: { intent: "Checking timing" },
 			},
 		},
 		{
@@ -482,7 +522,12 @@ describe("ACP event mapper", () => {
 			toolName: "task",
 			args: { tasks: [] },
 			intent: "Waiting for agents",
-			expected: { name: "task", title: "Waiting for agents", kind: "other" },
+			expected: {
+				name: "task",
+				title: "Waiting for agents",
+				kind: "other",
+				_meta: { intent: "Waiting for agents" },
+			},
 		},
 		{
 			name: "a control-URL write",

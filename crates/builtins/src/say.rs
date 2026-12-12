@@ -651,7 +651,7 @@ mod tests {
 			input.rewind().expect("rewind stdin");
 			let output = tempfile::tempfile().expect("stdout file");
 			let error = tempfile::tempfile().expect("stderr file");
-			let argv = std::iter::once("say").chain(args.iter().copied()).map(str::to_owned).collect();
+			let argv = std::iter::once("say").chain(args.iter().copied()).map(OsString::from).collect();
 			let mut invocation = Invocation::new(argv, self.dir.path().to_path_buf(), self.fs.clone());
 			invocation.env = HashMap::from([("PATH".to_owned(), self.path.clone())]);
 			invocation.stdio = [

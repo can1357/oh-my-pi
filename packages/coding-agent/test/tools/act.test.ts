@@ -1,10 +1,14 @@
 import { afterEach, describe, expect, it, mock, spyOn } from "bun:test";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { cfgModelRoles } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import * as judgmentBridge from "@oh-my-pi/pi-coding-agent/eval/judgment-bridge";
 import type { ChainJudge } from "@oh-my-pi/pi-coding-agent/judgment";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/sdk";
 import {
 	type ActCandidate,
+	intentParent,
 	shortlistCandidates,
 	unresolvedLookAlikes,
 } from "@oh-my-pi/pi-coding-agent/tools/act/candidates";
@@ -16,6 +20,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/act/decide";
 import { snapshotCandidates } from "@oh-my-pi/pi-coding-agent/tools/browser/act";
 import { axCandidates } from "@oh-my-pi/pi-coding-agent/tools/computer/act";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 
 /** A Wolt-style "Your orders" panel: three "Order again" buttons, two of them told apart only by their card. */
 const ORDERS = `- dialog "Your orders" [ref=e1]:
@@ -57,6 +62,27 @@ const PHOTOS = `- figure "A cup of espresso served in Ventimiglia, Italy" [ref=e
   - link [ref=e8] [cursor=pointer]:
     - /url: https://en.wikipedia.org/wiki/File:Victoria_Arduino.jpg
     - img [ref=e9]`;
+
+/** A bank's open navigation menu: `javascript:void(0)` links, one "Kredi Kartı" under each of two menus. */
+const MENUS = `- navigation [ref=e1]:
+  - list [ref=e2]:
+    - listitem [ref=e3]:
+      - link "Hesap ve Ürün" [ref=e4] [cursor=pointer]:
+        - /url: javascript:void(0)
+      - list [ref=e5]:
+        - listitem [ref=e6]:
+          - link "Hesap" [ref=e7] [cursor=pointer]:
+            - /url: javascript:void(0)
+        - listitem [ref=e8]:
+          - link "Kredi Kartı" [ref=e9] [cursor=pointer]:
+            - /url: javascript:void(0)
+    - listitem [ref=e10]:
+      - link "Kart" [ref=e11] [cursor=pointer]:
+        - /url: javascript:void(0)
+      - list [ref=e12]:
+        - listitem [ref=e13]:
+          - link "Kredi Kartı" [ref=e14] [cursor=pointer]:
+            - /url: javascript:void(0)`;
 
 function byRef(candidates: readonly ActCandidate[], ref: string): ActCandidate {
 	const candidate = candidates.find(entry => entry.ref === ref);
@@ -191,6 +217,50 @@ const SETTINGS = `- window "Wi-Fi" [ref=e1] app=System Settings (focused)
     - textfield "Search" [ref=e15]: "wifi" (focused)
     - popupbutton "Ask to join networks" [ref=e16]: "Notify" actions=showMenu`;
 
+describe("tab.act menus", () => {
+	it("reads the menu item each submenu link sits under", () => {
+		const candidates = snapshotCandidates(MENUS);
+		expect(byRef(candidates, "e7").menu).toBe("Hesap ve Ürün");
+		expect(byRef(candidates, "e14").menu).toBe("Kart");
+		expect(byRef(candidates, "e4").menu).toBeUndefined();
+	});
+
+	it("reads the parent an intent names", () => {
+		expect(intentParent("click 'Hesap' under the Hesap ve Ürün menu")).toBe("Hesap ve Ürün");
+		expect(intentParent("Kart › Kredi Kartı")).toBe("Kart");
+		expect(intentParent("Kart > Kredi Kartı")).toBe("Kart");
+		expect(intentParent("Sign in under the 'Account' dropdown")).toBe("Account");
+		expect(intentParent("Sign in")).toBeUndefined();
+		expect(intentParent("click Settings in the header")).toBeUndefined();
+	});
+
+	const session = { settings: Settings.isolated() } as unknown as ToolSession;
+	const pickIn = async (intent: string, probabilities: Record<string, number>) => {
+		const asked: string[][] = [];
+		spyOn(judgmentBridge, "sessionJudge").mockReturnValue({
+			judge: async ({ questions }: { questions: { target: { criteria: Record<string, unknown> } } }) => {
+				asked.push(Object.keys(questions.target.criteria));
+				return { answers: { target: { type: "choice", probabilities } } };
+			},
+		} as unknown as ChainJudge);
+		const candidates = snapshotCandidates(MENUS);
+		const decision = await pickTarget(session, { intent, page: {}, candidates, handle: "tab", verb: "click" });
+		return { decision, asked: asked[0] ?? [] };
+	};
+
+	it("chooses among the named menu's items, so the parent item cannot win", async () => {
+		const { decision, asked } = await pickIn("click 'Hesap' under the Hesap ve Ürün menu", { e7: 0.9, none: 0.1 });
+		expect(decision.ref).toBe("e7");
+		expect(asked).toContain("e7");
+		expect(asked).not.toContain("e4");
+	});
+
+	it("tells same-named items apart by the menu path the intent gives", async () => {
+		const { decision } = await pickIn("Kart › Kredi Kartı", { e14: 0.9, none: 0.1 });
+		expect(decision).toMatchObject({ ref: "e14", menu: "Kart" });
+	});
+});
+
 describe("win.act candidates", () => {
 	it("reads AX lines into controls named by the text around them", () => {
 		const candidates = axCandidates(SETTINGS);
@@ -287,6 +357,75 @@ describe("act gating", () => {
 		expect(isActEnabled(session("on"))).toBe(true);
 		expect(isActEnabled(session("off"))).toBe(false);
 		expect(isActEnabled(session("auto"))).toBe(false);
+	});
+
+	it.each([false, true])("tracks judge, catalog, credential and active provider changes (full catalog: %s)", full => {
+		const provider = "act-gate-test";
+		const selector = `${provider}/decision`;
+		const local = getBundledModel("local", "qwen2.5-1.5b")!;
+		const settings = Settings.isolated({
+			modelRoles: { judge: selector },
+			"retry.fallbackChains": { judge: [] },
+			"act.enabled": "auto",
+			"models.noJudge": true,
+		});
+		const auth = createInMemoryAuthStorage();
+		const registry = new ModelRegistry(auth, "/nonexistent/act-gate-models.yml", { settings });
+		const source = `ext://${provider}`;
+		const register = (api: "typesafe" | "openai-completions") =>
+			registry.registerProvider(
+				provider,
+				{
+					api,
+					apiKey: "test-key",
+					baseUrl: "https://example.invalid",
+					models: [
+						{
+							id: "decision",
+							name: "Decision",
+							kind: api === "typesafe" ? "judge" : "chat",
+							reasoning: false,
+							input: ["text"],
+							cost: local.cost,
+							contextWindow: 8192,
+							maxTokens: 1024,
+						},
+					],
+				},
+				source,
+			);
+		try {
+			register("typesafe");
+			if (full) registry.getAll("all");
+			const native = registry.find(provider, "decision")!;
+			let active = native;
+			const toolSession: ToolSession = {
+				settings,
+				modelRegistry: registry,
+				cwd: process.cwd(),
+				hasUI: false,
+				getActiveModel: () => active,
+				getSessionFile: () => null,
+				getSessionSpawns: () => null,
+			};
+			expect(isActEnabled(toolSession)).toBe(true);
+			active = local;
+			expect(isActEnabled(toolSession)).toBe(false);
+			active = native;
+			auth.keys.removeConfig(provider);
+			expect(isActEnabled(toolSession)).toBe(false);
+			auth.keys.setRuntime(provider, "test-key");
+			expect(isActEnabled(toolSession)).toBe(true);
+			cfgModelRoles.override(settings, { judge: `${local.provider}/${local.id}` });
+			expect(isActEnabled(toolSession)).toBe(false);
+			cfgModelRoles.override(settings, { judge: selector });
+			expect(isActEnabled(toolSession)).toBe(true);
+			register("openai-completions");
+			expect(isActEnabled(toolSession)).toBe(false);
+		} finally {
+			registry.clearSourceRegistrations(source);
+			auth.close();
+		}
 	});
 
 	it("refuses a call while off, naming why", () => {

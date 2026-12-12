@@ -1,5 +1,4 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
-import { type CredentialsApi, isSubscriptionCredential, type RequestBillingMode } from "@oh-my-pi/pi-ai";
 import { flattenLine, normalizeLineEndings, shortenHomeIn } from "@oh-my-pi/pi-tui/text/sanitize";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
 import { previewLine, TRUNCATE_LENGTHS } from "../../utils/render-utils";
@@ -150,35 +149,23 @@ export function resolveAssistantErrorPresentation(
 }
 
 /**
+ * Whether the reply's view shows its full error presentation ({@link resolveAssistantErrorPresentation}):
+ * a reply that made tool calls shows none.
+ */
+export function assistantShowsError(message: AssistantAgentMessage): boolean {
+	return !message.content.some(content => content.type === "toolCall");
+}
+
+/**
  * Whether an assistant turn's `usage` reflects work the operator was billed
  * for. Empty automated turns from providers that emit `usage: 0` collapse to
  * `false`, but any input, output, cache, or premium request keeps the row so
  * cost transparency survives — the live path and the resume/rebuild path
  * agree turn-by-turn.
  */
-export function assistantUsageIsBilled(
-	usage: AssistantAgentMessage["usage"],
-	options?: { includeCost?: boolean },
-): boolean {
+export function assistantUsageIsBilled(usage: AssistantAgentMessage["usage"]): boolean {
 	if (usage.input > 0 || usage.output > 0) return true;
 	if (usage.cacheRead > 0 || usage.cacheWrite > 0) return true;
 	if ((usage.premiumRequests ?? 0) > 0) return true;
-	if (options?.includeCost && Number.isFinite(usage.cost?.total) && (usage.cost?.total ?? 0) > 0) return true;
 	return false;
-}
-
-/**
- * Billing classification for one assistant request.
- * Prefers the mode recorded when the request ran, falls back to the exact stored
- * credential row by `credentialId`, and leaves unknown billing `undefined`.
- */
-export function resolveRequestBillingMode(
-	message: Pick<AssistantAgentMessage, "provider" | "billingMode" | "credentialId">,
-	authStorage: { credentials?: Pick<CredentialsApi, "list"> } | undefined,
-): RequestBillingMode | undefined {
-	if (message.billingMode !== undefined) return message.billingMode;
-	if (message.credentialId === undefined) return undefined;
-	const entry = authStorage?.credentials?.list(message.provider).find(row => row.id === message.credentialId);
-	if (!entry) return undefined;
-	return isSubscriptionCredential(message.provider, entry.credential) ? "subscription" : "metered";
 }
