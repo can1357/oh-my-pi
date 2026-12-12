@@ -228,6 +228,36 @@ test("UserMessage plays attached recordings where the host shows media, and leav
 	}
 });
 
+// A sent video showed only its contact sheet; a host that shows `media` (Tern) plays the file in its place.
+test("UserMessage plays an attached video in its contact sheet's place where the host shows media", () => {
+	const model: UserMessageModel = {
+		richText: [{ type: "video", n: 1, dims: { w: 960, h: 468 }, link: "/tmp/clip.mp4" }, " whats this video"],
+		images: [{ type: "image", mimeType: "image/png", data: PNG_1X1 }],
+	};
+	const pictures = () => {
+		const surface = createSurface(() => ({ main: <UserMessage model={model} /> }));
+		try {
+			return surface
+				.main()[0]!
+				.children()
+				.flatMap(node => (node.kind === "row" ? node.children() : []))
+				.map(node => {
+					const props = node.props();
+					return { kind: node.kind, path: "path" in props ? props.path : undefined };
+				});
+		} finally {
+			surface.dispose();
+		}
+	};
+	expect(pictures()).toEqual([{ kind: "image", path: undefined }]);
+	setNativeRenderingForTest(true);
+	try {
+		expect(pictures()).toEqual([{ kind: "media", path: "/tmp/clip.mp4" }]);
+	} finally {
+		setNativeRenderingForTest(false);
+	}
+});
+
 test("UserMessage expands temporary unwrapped pastes inline while keeping wrapped attachments as hovercard chips", () => {
 	const surface = createSurface(() => ({
 		main: (

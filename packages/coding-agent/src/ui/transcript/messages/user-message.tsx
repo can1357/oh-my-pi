@@ -44,7 +44,10 @@ export interface SentPrompt {
 /** What a user bubble shows. */
 export interface UserMessageModel {
 	readonly richText: readonly RichTextPart[];
-	/** Attached images in chip order (`#1` first); only `image/*` ones show as thumbnails. */
+	/**
+	 * Attached images in chip order (`#1` first); only `image/*` ones show as thumbnails, and a video's
+	 * contact sheet gives way to a player where the host shows `media`.
+	 */
 	readonly images?: readonly ImagePart[];
 	/** Files of the attachments by chip number − 1 (chips and thumbnails open them). */
 	readonly imageLinks?: readonly (string | undefined)[];
@@ -225,13 +228,21 @@ export function UserMessage(props: { model: UserMessageModel }): JSXNode {
 		return spans.sort((a, b) => (a.from ?? 0) - (b.from ?? 0));
 	};
 	const actions = (): boolean => !synthetic && read(model.actions) === true;
-	const thumbs = synthetic
+	const media = !synthetic && nativeSupports("media");
+	// A video the host can play takes its contact sheet's place: the file its chip was attached from.
+	const videoFiles = new Map<number, string>();
+	if (media) {
+		for (const part of model.richText) {
+			if (typeof part !== "string" && part.type === "video" && part.link) videoFiles.set(part.n, part.link);
+		}
+	}
+	const pictures = synthetic
 		? []
-		: (model.images ?? []).flatMap((image, i) => (image.mimeType.startsWith("image/") ? [{ image, i }] : []));
-	const players =
-		synthetic || !nativeSupports("media")
-			? []
-			: (model.audioFiles ?? []).flatMap((path, i) => (path ? [{ path, i }] : []));
+		: (model.images ?? []).flatMap((image, i) => {
+				const video = videoFiles.get(i + 1);
+				return video || image.mimeType.startsWith("image/") ? [{ image, i, video }] : [];
+			});
+	const players = media ? (model.audioFiles ?? []).flatMap((path, i) => (path ? [{ path, i }] : [])) : [];
 	const badges = (): { text: string; steered: boolean }[] => {
 		const out: { text: string; steered: boolean }[] = [];
 		if (model.liveSteered) out.push({ text: "steered", steered: true });
@@ -270,18 +281,22 @@ export function UserMessage(props: { model: UserMessageModel }): JSXNode {
 			<Show when={actions}>
 				<UserTools model={model} />
 			</Show>
-			{thumbs.length > 0 && (
+			{pictures.length > 0 && (
 				<Show when={() => read(model.showImages) !== false}>
 					<row gap="sm" wrap align="start" role="omp.user.images">
-						{thumbs.map(({ image, i }) => (
-							<ImageNode
-								image={image}
-								nodeKey={`#${i + 1}`}
-								alt={`#${i + 1}`}
-								title={`#${i + 1}`}
-								path={() => (read(model.linkImages) === true ? model.imageLinks?.[i] : undefined)}
-							/>
-						))}
+						{pictures.map(({ image, i, video }) =>
+							video ? (
+								<media key={`vid#${i + 1}`} role="omp.user.video" path={video} />
+							) : (
+								<ImageNode
+									image={image}
+									nodeKey={`#${i + 1}`}
+									alt={`#${i + 1}`}
+									title={`#${i + 1}`}
+									path={() => (read(model.linkImages) === true ? model.imageLinks?.[i] : undefined)}
+								/>
+							),
+						)}
 					</row>
 				</Show>
 			)}
