@@ -467,6 +467,44 @@ describe("AgentLifecycleManager", () => {
 		expect(onRelease).toHaveBeenCalledTimes(1);
 	});
 
+	it("releases an agent adopted during concurrent disposes, and the dispose with the later deadline waits for it", async () => {
+		const heldGate = Promise.withResolvers<void>();
+		const lateGate = Promise.withResolvers<void>();
+		const lateHookStarted = Promise.withResolvers<void>();
+		registerIdleSub("held-Sub", null);
+		lifecycle.adopt("held-Sub", { idleTtlMs: 0, onRelease: () => heldGate.promise });
+
+		// The first dispose gives up at once; the second one waits for everything the manager still releases.
+		const early = lifecycle.dispose(Date.now());
+		let laterSettled = false;
+		const later = lifecycle.dispose(Date.now() + 30_000).then(() => {
+			laterSettled = true;
+		});
+		await early;
+
+		registerIdleSub("late-Sub", null);
+		lifecycle.adopt("late-Sub", {
+			idleTtlMs: 0,
+			onRelease: () => {
+				lateHookStarted.resolve();
+				return lateGate.promise;
+			},
+		});
+		await lateHookStarted.promise;
+		heldGate.resolve();
+		// A macrotask turn runs every pending microtask first: a drain that stopped after the pass over the releases it
+		// saw at dispose time would have settled `later` by now, with the late hook still gated.
+		const turn = Promise.withResolvers<void>();
+		setImmediate(turn.resolve);
+		await turn.promise;
+		expect(laterSettled).toBe(false);
+
+		lateGate.resolve();
+		await later;
+		expect(laterSettled).toBe(true);
+		expect(registry.get("late-Sub")).toBeUndefined();
+	});
+
 	it("does not let one stuck adopted agent block sibling disposal", async () => {
 		const stuck = gatedSessionStub();
 		const sibling = makeSessionStub();
