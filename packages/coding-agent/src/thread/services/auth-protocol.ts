@@ -73,6 +73,7 @@ import type {
 	UsageLimitMarkResult,
 	UsageProvider,
 	UsageReport,
+	UsageUnavailableDetail,
 	SimpleStreamOptions,
 } from "@oh-my-pi/pi-ai";
 import type {
@@ -264,6 +265,7 @@ export type AuthStorageProtocol = {
 	/** Sync hooks of the returned provider are `rpcSync` wrappers. */
 	"usage.providerFor": RpcMethod<[provider: Provider], UsageProvider | undefined>;
 	"usage.authRejection": RpcMethod<[provider: Provider, credentialId: number], number | undefined>;
+	"usage.unavailableDetail": RpcMethod<[provider: Provider, credentialId: number], UsageUnavailableDetail | undefined>;
 	"usage.reportingModelIds": RpcMethod<
 		[provider: Provider, modelIds: readonly string[], reports: readonly UsageReport[]],
 		string[]

@@ -20,6 +20,7 @@ import type {
 	UsageReport,
 	UsageResetCredit,
 	UsageResetCredits,
+	UsageUnavailableDetail,
 } from "../usage";
 
 /** Default remaining quota protected for accounts without an explicit policy override. */
@@ -1456,6 +1457,11 @@ export interface UsageApi {
 	 * row's most recently collected report, including reports read from cache.
 	 */
 	authRejection(provider: Provider, credentialId: number): number | undefined;
+	/**
+	 * Diagnostic detail for the active usage failure cooldown of this stored
+	 * row's most recently collected report, including reports read from cache.
+	 */
+	unavailableDetail?(provider: Provider, credentialId: number): UsageUnavailableDetail | undefined;
 	/**
 	 * Return model ids whose live reports map to a quantitative usage scope.
 	 * Provider strategies supply model/tier mapping when available; otherwise
