@@ -227,7 +227,8 @@ async function runToExit(proc: Bun.Subprocess<"pipe", "pipe", "pipe">): Promise<
 	return { stdout, stderr };
 }
 
-describe("kilo UTS CLI end-to-end", () => {
+// POSIX-only: relies on PATH-shadowed `open`/`xdg-open` scripts to block native browser launches.
+describe.skipIf(process.platform === "win32")("kilo UTS CLI end-to-end", () => {
 	it("preload blocks fetches to non-loopback hosts", async () => {
 		const proc = Bun.spawn(
 			[process.execPath, "--preload", kiloPreload, "-e", 'await fetch("https://example.com/")'],
