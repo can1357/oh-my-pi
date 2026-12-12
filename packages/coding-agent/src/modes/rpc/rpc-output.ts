@@ -4,19 +4,20 @@ import { isRecord, logger, TempDir, toError } from "@oh-my-pi/pi-utils";
 import type { BunFile } from "bun";
 
 const READ_BYTES = 64 * 1024;
-// Undelivered bytes on disk; fits a maximum (64 MiB) v2 logical frame, about 87 MiB of chunk lines.
+// Undelivered bytes above which delivery must keep progressing; fits a maximum (64 MiB) v2 logical frame, about
+// 87 MiB of chunk lines.
 const DEFAULT_MAX_SPOOL_BYTES = 128 * 1024 * 1024;
 // Appends move to a fresh spool file at this size, so delivered bytes are freed while a reader lags.
 const DEFAULT_SEGMENT_BYTES = 16 * 1024 * 1024;
-const DEFAULT_CLOSE_STALL_MS = 30_000;
+const DEFAULT_STALL_MS = 30_000;
 
 export interface RpcOutputWriterOptions {
-	/** Maximum undelivered bytes held on disk. */
+	/** Undelivered bytes above which delivery fails once it makes no progress for `stallMs`. */
 	maxSpoolBytes?: number;
 	/** Spool file size at which appends move to a new file. */
 	segmentBytes?: number;
-	/** Once closing, how long delivery may make no progress before it fails. */
-	closeStallMs?: number;
+	/** While closing or over `maxSpoolBytes`, how long delivery may make no progress before it fails. */
+	stallMs?: number;
 }
 
 /**
@@ -98,7 +99,11 @@ interface Spool {
 	written: number;
 }
 
-/** Synchronous event producers spill to disk while the RPC reader applies backpressure. */
+/**
+ * Synchronous event producers spill to disk while the RPC reader applies backpressure. A burst may spool past
+ * `maxSpoolBytes` before the pump gets an event-loop turn, so the limit fails only a reader that also stops
+ * accepting writes; a reader that keeps draining is never cut off.
+ */
 export class RpcOutputWriter {
 	/** Oldest first: the pump reads the head, appends go to the tail. */
 	readonly #spools: Spool[] = [];
@@ -112,8 +117,9 @@ export class RpcOutputWriter {
 	readonly #held = new Map<string, HeldDelta>();
 	readonly #maxSpoolBytes: number;
 	readonly #segmentBytes: number;
-	readonly #closeStallMs: number;
-	#closeTimer: NodeJS.Timeout | undefined;
+	readonly #stallMs: number;
+	/** Armed while closing or over the spool limit; every completed write re-arms it. */
+	#stallTimer: NodeJS.Timeout | undefined;
 	#completion: { promise: Promise<void>; resolve: () => void; reject: (error: Error) => void } | undefined;
 
 	constructor(
@@ -123,7 +129,7 @@ export class RpcOutputWriter {
 	) {
 		this.#maxSpoolBytes = options.maxSpoolBytes ?? DEFAULT_MAX_SPOOL_BYTES;
 		this.#segmentBytes = options.segmentBytes ?? DEFAULT_SEGMENT_BYTES;
-		this.#closeStallMs = options.closeStallMs ?? DEFAULT_CLOSE_STALL_MS;
+		this.#stallMs = options.stallMs ?? DEFAULT_STALL_MS;
 		sink.on("drain", this.#onDrain);
 		sink.on("error", this.#onError);
 		sink.on("close", this.#onClose);
@@ -181,13 +187,8 @@ export class RpcOutputWriter {
 		}
 		if (this.#failure) throw this.#failure;
 		if (this.#pendingWrites || this.#spools.length || this.#pumping) {
-			if (!this.#completion) {
-				this.#completion = Promise.withResolvers<void>();
-				// Each completed write re-arms it: a slow reader finishes, one that stopped fails.
-				this.#closeTimer = setTimeout(() => {
-					this.#fail(new Error(`RPC output delivery made no progress for ${this.#closeStallMs}ms`));
-				}, this.#closeStallMs);
-			}
+			this.#completion ??= Promise.withResolvers<void>();
+			this.#armStall();
 			await this.#completion.promise;
 		}
 		this.sink.off("drain", this.#onDrain);
@@ -223,16 +224,13 @@ export class RpcOutputWriter {
 				this.#fail(error);
 				return;
 			}
-			this.#closeTimer?.refresh();
+			this.#stallTimer?.refresh();
 			this.#settle();
 		});
 	}
 
 	#append(line: string): void {
 		const bytes = Buffer.from(line);
-		// Check before allocating or writing: a frame over the limit is never partly spooled.
-		if (bytes.length > this.#maxSpoolBytes - this.#unread)
-			throw new Error(`RPC output spool limit of ${this.#maxSpoolBytes} undelivered bytes exceeded`);
 		let spool = this.#spools.at(-1);
 		if (!spool || spool.written >= this.#segmentBytes) {
 			const dir = TempDir.createSync("omp-rpc-output-");
@@ -256,6 +254,18 @@ export class RpcOutputWriter {
 			spool.written += written;
 			this.#unread += written;
 		}
+		if (this.#unread > this.#maxSpoolBytes) this.#armStall();
+	}
+
+	#armStall(): void {
+		this.#stallTimer ??= setTimeout(() => {
+			this.#fail(new Error(`RPC output delivery made no progress for ${this.#stallMs}ms`));
+		}, this.#stallMs);
+	}
+
+	#disarmStall(): void {
+		clearTimeout(this.#stallTimer);
+		this.#stallTimer = undefined;
 	}
 
 	#onDrain = (): void => {
@@ -285,6 +295,7 @@ export class RpcOutputWriter {
 				if (bytes.length !== end - spool.read) throw new Error("RPC output spool ended before delivery completed");
 				this.#unread -= end - spool.read;
 				spool.read = end;
+				if (!this.#closing && this.#unread <= this.#maxSpoolBytes) this.#disarmStall();
 				this.#write(bytes);
 				if (spool.read === spool.written) this.#removeSpool(spool);
 			}
@@ -331,16 +342,14 @@ export class RpcOutputWriter {
 
 	#settle(): void {
 		if (!this.#pendingWrites && !this.#spools.length && !this.#pumping && !this.#failure) {
-			clearTimeout(this.#closeTimer);
-			this.#closeTimer = undefined;
+			this.#disarmStall();
 			this.#completion?.resolve();
 		}
 	}
 
 	#fail(error: unknown): void {
 		if (this.#failure) return;
-		clearTimeout(this.#closeTimer);
-		this.#closeTimer = undefined;
+		this.#disarmStall();
 		this.#failure = toError(error);
 		this.#held.clear();
 		try {
