@@ -306,7 +306,7 @@ function accountFirstIdentityKey(provider: string, credential: AuthCredential): 
 	const sub = normalizeStoredAccountId(credential.accountId);
 	if (!sub) return null;
 	const org = normalizeStoredAccountId(credential.orgId);
-	return org ? `account:${sub}|org:${org}` : `account:${sub}`;
+	return org ? `oauth:account:${sub}|org:${org}` : `oauth:account:${sub}`;
 }
 
 export function resolveCredentialIdentityKey(provider: string, credential: AuthCredential): string | null {
@@ -369,8 +369,9 @@ export function matchesReplacementCredential(
 	}
 	const accountFirstKey = accountFirstIdentityKey(provider, incoming);
 	if (accountFirstKey !== null) {
-		return existingIdentityKey === accountFirstKey || accountFirstIdentityKey(provider, existing) === accountFirstKey;
+		return accountFirstIdentityKey(provider, existing) === accountFirstKey;
 	}
+	if (accountFirstIdentityKey(provider, existing) !== null) return false;
 	const incomingIdentifiers = extractOAuthCredentialIdentifiers(incoming);
 	const incomingIdentityKey = resolveProviderCredentialIdentityKey(
 		authPolicyFor(provider)?.orgScopedIdentity === true,

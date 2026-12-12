@@ -38,13 +38,13 @@ describe("kilo UTS credential identity", () => {
 		await save("personal");
 		await save("org-a", { orgId: "org-a", orgName: "Org A" });
 		await save("org-b", { orgId: "org-b", orgName: "Org B" });
-		expectIdentities(`account:${SUB}`, `account:${SUB}|org:org-a`, `account:${SUB}|org:org-b`);
+		expectIdentities(`oauth:account:${SUB}`, `oauth:account:${SUB}|org:org-a`, `oauth:account:${SUB}|org:org-b`);
 	});
 
 	it("updates the same account+org row in place even when the email changes", async () => {
 		await save("org-a", { orgId: "org-a" });
 		await save("org-a-renewed", { orgId: "org-a", email: "other@example.com" });
-		expectIdentities(`account:${SUB}|org:org-a`);
+		expectIdentities(`oauth:account:${SUB}|org:org-a`);
 		const [row] = fixture.store.listAuthCredentials("kilo");
 		expect(row?.credential).toMatchObject({ access: "access-org-a-renewed", email: "other@example.com" });
 	});
@@ -55,19 +55,44 @@ describe("kilo UTS credential identity", () => {
 		// sentinel refresh; it must land on the same identity key (in place),
 		// not a second legacy row.
 		await save("org-broker", { orgId: "org-a", refresh: REMOTE_REFRESH_SENTINEL });
-		expectIdentities(`account:${SUB}|org:org-a`);
+		expectIdentities(`oauth:account:${SUB}|org:org-a`);
 		const [row] = fixture.store.listAuthCredentials("kilo");
 		expect(row?.credential).toMatchObject({ refresh: REMOTE_REFRESH_SENTINEL });
 
 		await save("personal-broker", { refresh: REMOTE_REFRESH_SENTINEL });
-		expectIdentities(`account:${SUB}|org:org-a`, `account:${SUB}`);
+		expectIdentities(`oauth:account:${SUB}|org:org-a`, `oauth:account:${SUB}`);
 	});
 
 	it("keeps a legacy refresh-less row separate from UTS rows", async () => {
 		await save("legacy", { refresh: "", orgId: undefined });
 		await save("personal");
 		await save("org-a", { orgId: "org-a" });
-		expectIdentities(`email:${EMAIL}`, `account:${SUB}`, `account:${SUB}|org:org-a`);
+		expectIdentities(`email:${EMAIL}`, `oauth:account:${SUB}`, `oauth:account:${SUB}|org:org-a`);
+	});
+
+	it("keeps pre-migration account-keyed and email-less legacy rows separate from Personal UTS logins", async () => {
+		// Pre-migration legacy row with persisted `account:<sub>` identity key.
+		await save("legacy-pre-migration", { refresh: "", email: undefined, orgId: undefined });
+		{
+			using db = new Database(fixture.dbPath);
+			db.query("UPDATE auth_credentials SET identity_key = ? WHERE provider = 'kilo'").run(`account:${SUB}`);
+		}
+		await save("personal");
+		expectIdentities(`account:${SUB}`, `oauth:account:${SUB}`);
+		const rows = fixture.store.listAuthCredentials("kilo");
+		expect(rows.map(row => row.credential)).toEqual([
+			expect.objectContaining({ access: "access-legacy-pre-migration", refresh: "" }),
+			expect.objectContaining({ access: "access-personal", refresh: "rt-personal" }),
+		]);
+
+		// Re-saving an email-less legacy row updates the legacy row only and leaves the UTS row intact.
+		await save("legacy-renewed", { refresh: "", email: undefined, orgId: undefined });
+		expectIdentities(`account:${SUB}`, `oauth:account:${SUB}`);
+		const afterLegacyRenew = fixture.store.listAuthCredentials("kilo");
+		expect(afterLegacyRenew.map(row => row.credential)).toEqual([
+			expect.objectContaining({ access: "access-legacy-renewed", refresh: "" }),
+			expect.objectContaining({ access: "access-personal", refresh: "rt-personal" }),
+		]);
 	});
 });
 
@@ -536,7 +561,7 @@ describe("kilo UTS refresh no-replay through AuthStorage", () => {
 		globalThis.fetch = (async () => {
 			// Remove row X while row A's forced preflight is in flight, compacting
 			// the live pool so row A moves from index 1 -> 0 and row B moves to index 1.
-			fixture.store.deleteAuthCredential(rowX.id);
+			await fixture.store.deleteAuthCredential(rowX.id, "logout");
 			return Response.json({
 				refresh_token: "rt-row-a-rotated",
 				refresh_token_expires_in: 86_400,
