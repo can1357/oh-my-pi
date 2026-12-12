@@ -48,6 +48,9 @@ const RULE_CASES: &[(&str, &str, bool, Match)] = &[
 	("{a,b}.txt", "a.txt", false, Match::Ignore),
 	("{a,b}.txt", "b.txt", false, Match::Ignore),
 	("{a,b}.txt", "c.txt", false, Match::None),
+	("{a,{}}b", "b", false, Match::None),
+	("{a,{}}b", "ab", false, Match::Ignore),
+	("{}b", "b", false, Match::Ignore),
 	("a**b", "axyb", false, Match::Ignore),
 	("a**b", "a/b", false, Match::None),
 	("doc/*.txt", "doc/x.txt", false, Match::Ignore),
@@ -163,6 +166,13 @@ fn parse_framing() {
 	assert_eq!(rules.matched(b"keep.log", false), Match::Whitelist);
 	assert_eq!(rules.matched(b"x.txt", false), Match::Ignore);
 	assert!(Rules::parse(b"# only a comment\n\n   \n").is_empty());
+}
+
+#[test]
+fn bom_after_invalid_first_line_stays_part_of_the_pattern() {
+	let rules = Rules::parse(b"\xff\n\xEF\xBB\xBFx\n");
+	assert_eq!(rules.matched(b"x", false), Match::None);
+	assert_eq!(rules.matched("\u{feff}x".as_bytes(), false), Match::Ignore);
 }
 
 #[test]
