@@ -327,6 +327,412 @@ describe("/mcp auth commands", () => {
 		});
 	});
 
+	describe("pinned authorization server", () => {
+		const PIN = "https://auth.example.com";
+		const A_TOKEN_URL = "https://other.example.com/token";
+		const seedCredential = (tokenUrl: string, issuer?: string) =>
+			authStorage.credentials.set(oauthFlow.mcpOAuthCredentialId(EXPANDED_SERVER_URL), {
+				type: "oauth",
+				...freshTokens("old-access"),
+				tokenUrl,
+				...(issuer === undefined ? {} : { issuer }),
+				clientId: "a-client",
+				clientSecret: "a-secret",
+				scope: "foreign.scope",
+				resource: EXPANDED_SERVER_URL,
+			} as oauthFlow.MCPStoredOAuthCredential);
+		const pinnedMetadata = { issuer: PIN, ...ENDPOINTS, client_id: "b-client" };
+		const FOREIGN_ISSUER = "https://foreign.example.com";
+
+		test("does not reuse credentials or scopes bound to a foreign token endpoint", async () => {
+			await writeEnvServer({
+				oauth: { authorizationServer: PIN, clientId: "a-client" },
+				auth: {
+					type: "oauth",
+					tokenUrl: A_TOKEN_URL,
+					issuer: FOREIGN_ISSUER,
+					clientId: "a-client",
+					clientSecret: "a-secret",
+				},
+			});
+			await seedCredential(A_TOKEN_URL);
+			acceptConnect();
+			const tokenRequests: URLSearchParams[] = [];
+			routeFetch({ [AUTH_SERVER_METADATA]: pinnedMetadata, [TOKEN_URL]: tokenEndpoint(tokenRequests) });
+			const authUrls = loginViaAuthUrl(true);
+
+			await reauth();
+
+			expect(authUrls[0]?.searchParams.get("client_id")).toBe("b-client");
+			expect(tokenRequests[0]?.get("client_id")).toBe("b-client");
+			expect(tokenRequests[0]?.has("client_secret")).toBe(false);
+
+			// Step-up: the foreign grant's scope must not be merged in.
+			await seedCredential(A_TOKEN_URL);
+			const { controller } = createController();
+			await controller.handleMCPAuthChallenge("envserver", {
+				wwwAuthenticate: ['Bearer error="insufficient_scope" scope="orders.write"'],
+			});
+			const scope = authUrls.at(-1)?.searchParams.get("scope") ?? "";
+			expect(scope.split(" ")).toContain("orders.write");
+			expect(scope).not.toContain("foreign.scope");
+		});
+
+		test("keeps a configured public client id when the auth block records no issuer", async () => {
+			await writeEnvServer({
+				oauth: { authorizationServer: PIN, clientId: "public-client" },
+				auth: { type: "oauth", tokenUrl: A_TOKEN_URL, clientId: "public-client" },
+			});
+			acceptConnect();
+			const tokenRequests: URLSearchParams[] = [];
+			routeFetch({
+				[AUTH_SERVER_METADATA]: { issuer: PIN, ...ENDPOINTS },
+				[TOKEN_URL]: tokenEndpoint(tokenRequests),
+			});
+			const authUrls = loginViaAuthUrl(true);
+
+			await reauth();
+
+			expect(authUrls[0]?.searchParams.get("client_id")).toBe("public-client");
+			expect(tokenRequests[0]?.get("client_id")).toBe("public-client");
+			expect(tokenRequests[0]?.has("client_secret")).toBe(false);
+			const saved = await savedServer();
+			expect(saved.auth).toMatchObject({ issuer: PIN, clientId: "public-client" });
+		});
+
+		test("drops a legacy quick-add client mirror whose stored credential records another issuer", async () => {
+			await writeEnvServer({
+				oauth: { authorizationServer: PIN, clientId: "a-client" },
+				auth: { type: "oauth", tokenUrl: TOKEN_URL, clientId: "a-client" },
+			});
+			await seedCredential(TOKEN_URL, FOREIGN_ISSUER);
+			acceptConnect();
+			const tokenRequests: URLSearchParams[] = [];
+			routeFetch({ [AUTH_SERVER_METADATA]: pinnedMetadata, [TOKEN_URL]: tokenEndpoint(tokenRequests) });
+			const authUrls = loginViaAuthUrl(true);
+
+			await reauth();
+
+			expect(authUrls[0]?.searchParams.get("client_id")).toBe("b-client");
+			expect(tokenRequests[0]?.get("client_id")).toBe("b-client");
+			expect(tokenRequests[0]?.has("client_secret")).toBe(false);
+			const saved = await savedServer();
+			expect(saved.auth).toMatchObject({ issuer: PIN, clientId: "b-client" });
+			expect(saved.oauth?.clientId).toBeUndefined();
+		});
+
+		test("drops a quick-add client mirror after the pin moves to another issuer", async () => {
+			rejectConnect(new Error("HTTP 401: Unauthorized"));
+			const tokenRequests: URLSearchParams[] = [];
+			routeFetch({
+				"https://mcp.example.com/.well-known/oauth-protected-resource/mcp": {
+					resource: EXPANDED_SERVER_URL,
+					authorization_servers: [FOREIGN_ISSUER],
+				},
+				[`${FOREIGN_ISSUER}/.well-known/oauth-authorization-server`]: {
+					issuer: FOREIGN_ISSUER,
+					authorization_endpoint: `${FOREIGN_ISSUER}/authorize`,
+					token_endpoint: TOKEN_URL,
+					client_id: "a-client",
+				},
+				[AUTH_SERVER_METADATA]: pinnedMetadata,
+				[TOKEN_URL]: tokenEndpoint(tokenRequests),
+			});
+			const authUrls = loginViaAuthUrl(true);
+			const { controller, showError } = createController();
+
+			await controller.handle(`/mcp add quickadd --url ${EXPANDED_SERVER_URL}`);
+
+			expect(showError).not.toHaveBeenCalled();
+			const added = await savedServer("quickadd");
+			expect(added.auth).toMatchObject({ issuer: FOREIGN_ISSUER, clientId: "a-client" });
+			expect(added.oauth?.clientId).toBe("a-client");
+
+			await writeEnvServer({ ...added, oauth: { ...added.oauth, authorizationServer: PIN } }, "quickadd");
+			await controller.handle("/mcp reauth quickadd");
+
+			expect(showError).not.toHaveBeenCalled();
+			expect(authUrls.at(-1)?.searchParams.get("client_id")).toBe("b-client");
+			expect(tokenRequests.at(-1)?.get("client_id")).toBe("b-client");
+			const saved = await savedServer("quickadd");
+			expect(saved.auth).toMatchObject({ issuer: PIN, clientId: "b-client" });
+			expect(saved.oauth?.clientId).toBeUndefined();
+		});
+
+		test("reuses a stored credential bound to the pinned issuer", async () => {
+			await writeEnvServer({ oauth: { authorizationServer: PIN } });
+			await seedCredential(TOKEN_URL, PIN);
+			acceptConnect();
+			const tokenRequests: URLSearchParams[] = [];
+			routeFetch({ [AUTH_SERVER_METADATA]: pinnedMetadata, [TOKEN_URL]: tokenEndpoint(tokenRequests) });
+			const authUrls = loginViaAuthUrl(true);
+
+			await reauth();
+
+			expect(authUrls[0]?.searchParams.get("client_id")).toBe("a-client");
+			expect(tokenRequests[0]?.get("client_id")).toBe("a-client");
+			expect(tokenRequests[0]?.get("client_secret")).toBe("a-secret");
+		});
+
+		test("registers a client through a pinned issuer's split metadata documents", async () => {
+			await writeEnvServer({ oauth: { authorizationServer: PIN } });
+			acceptConnect();
+			let registrations = 0;
+			const tokenRequests: URLSearchParams[] = [];
+			routeFetch({
+				[AUTH_SERVER_METADATA]: { issuer: PIN, registration_endpoint: `${PIN}/register` },
+				[`${PIN}/.well-known/openid-configuration`]: { issuer: PIN, ...ENDPOINTS },
+				[`${PIN}/register`]: () => {
+					registrations++;
+					return { client_id: "pinned-dcr-client" };
+				},
+				[TOKEN_URL]: tokenEndpoint(tokenRequests),
+			});
+			const authUrls = loginViaAuthUrl(true);
+
+			await reauth();
+
+			expect(registrations).toBe(1);
+			expect(authUrls[0]?.searchParams.get("client_id")).toBe("pinned-dcr-client");
+			expect(tokenRequests[0]?.get("client_id")).toBe("pinned-dcr-client");
+			expect(credentialFor(authStorage, EXPANDED_SERVER_URL)).toMatchObject({ clientId: "pinned-dcr-client" });
+		});
+
+		test.each([
+			["standard metadata", pinnedMetadata],
+			[
+				"nested metadata",
+				{
+					issuer: PIN,
+					oauth: {
+						issuer: FOREIGN_ISSUER,
+						authorization_url: ENDPOINTS.authorization_endpoint,
+						token_url: TOKEN_URL,
+						client_id: "b-client",
+					},
+				},
+			],
+		])("does not reuse a client from another issuer sharing the token endpoint with %s", async (_, metadata) => {
+			await writeEnvServer({
+				oauth: { authorizationServer: PIN },
+				auth: {
+					type: "oauth",
+					tokenUrl: TOKEN_URL,
+					issuer: FOREIGN_ISSUER,
+					clientId: "a-client",
+					clientSecret: "a-secret",
+				},
+			});
+			await seedCredential(TOKEN_URL, FOREIGN_ISSUER);
+			acceptConnect();
+			const tokenRequests: URLSearchParams[] = [];
+			routeFetch({ [AUTH_SERVER_METADATA]: metadata, [TOKEN_URL]: tokenEndpoint(tokenRequests) });
+			const authUrls = loginViaAuthUrl(true);
+
+			await reauth();
+
+			expect(authUrls[0]?.searchParams.get("client_id")).toBe("b-client");
+			expect(tokenRequests[0]?.get("client_id")).toBe("b-client");
+			expect(tokenRequests[0]?.has("client_secret")).toBe(false);
+			expect(credentialFor(authStorage, EXPANDED_SERVER_URL)).toMatchObject({ issuer: PIN });
+			const saved = await savedServer();
+			expect(saved.auth).toMatchObject({ issuer: PIN });
+			// A managed id must not be echoed into explicit config, or it would bypass issuer binding next time.
+			expect(saved.oauth?.clientId).toBeUndefined();
+		});
+
+		const CHALLENGED_RESOURCE = "https://api.example.com/mcp";
+		const METADATA_RESOURCE = "https://gateway.example.com/mcp";
+		const ISSUER_RESOURCE = "https://auth.example.com/issuer-default";
+
+		test.each([
+			["metadata is absent", undefined, CHALLENGED_RESOURCE, CHALLENGED_RESOURCE],
+			["metadata omits resource", {}, CHALLENGED_RESOURCE, CHALLENGED_RESOURCE],
+			["metadata names a resource", { resource: METADATA_RESOURCE }, CHALLENGED_RESOURCE, METADATA_RESOURCE],
+			["neither metadata nor the challenge names a resource", undefined, undefined, ISSUER_RESOURCE],
+		])("preserves pinned audience precedence when %s", async (_, metadata, challenged, resource) => {
+			await writeEnvServer({ oauth: { authorizationServer: PIN } });
+			const body = {
+				authorization_url: "https://inline.example.com/authorize",
+				token_url: "https://inline.example.com/token",
+				resource: challenged,
+			};
+			rejectConnect(new Error(`HTTP 401: ${JSON.stringify(body)}`));
+			const tokenRequests: URLSearchParams[] = [];
+			routeFetch({
+				[AUTH_SERVER_METADATA]: { ...pinnedMetadata, resource: ISSUER_RESOURCE },
+				[TOKEN_URL]: tokenEndpoint(tokenRequests),
+				...(metadata && { "https://mcp.example.com/.well-known/oauth-protected-resource/mcp": metadata }),
+			});
+			const authUrls = loginViaAuthUrl(true);
+
+			await reauth();
+
+			expect(authUrls[0]?.origin).toBe("https://auth.example.com");
+			expect(authUrls[0]?.searchParams.get("resource")).toBe(resource);
+			expect(tokenRequests[0]?.get("resource")).toBe(resource);
+			expect(credentialFor(authStorage, EXPANDED_SERVER_URL)).toMatchObject({ resource });
+		});
+
+		test.each([
+			["a resource-only body", { resource: CHALLENGED_RESOURCE }],
+			[
+				"a resource beside an incomplete nested endpoint block",
+				{ resource: CHALLENGED_RESOURCE, oauth: { authorization_url: "https://inline.example.com/authorize" } },
+			],
+			[
+				"a resource inside an incomplete nested endpoint block",
+				{ oauth: { authorization_url: "https://inline.example.com/authorize", resource: CHALLENGED_RESOURCE } },
+			],
+		])("pins audience to the resource named by %s in a JSON 401", async (_, body) => {
+			await writeEnvServer({ oauth: { authorizationServer: PIN } });
+			rejectConnect(new Error(`HTTP 401: ${JSON.stringify(body)}`));
+			const tokenRequests: URLSearchParams[] = [];
+			routeFetch({
+				[AUTH_SERVER_METADATA]: { ...pinnedMetadata, resource: ISSUER_RESOURCE },
+				[TOKEN_URL]: tokenEndpoint(tokenRequests),
+			});
+			const authUrls = loginViaAuthUrl(true);
+
+			await reauth();
+
+			expect(authUrls[0]?.origin).toBe(PIN);
+			expect(authUrls[0]?.searchParams.get("resource")).toBe(CHALLENGED_RESOURCE);
+			expect(tokenRequests[0]?.get("resource")).toBe(CHALLENGED_RESOURCE);
+			expect(credentialFor(authStorage, EXPANDED_SERVER_URL)).toMatchObject({ resource: CHALLENGED_RESOURCE });
+		});
+
+		test("pins audience to a JSON 401 body's resource over a WWW-Authenticate endpoint challenge's resource", async () => {
+			await writeEnvServer({ oauth: { authorizationServer: PIN } });
+			const challenge = `Bearer realm="https://inline.example.com/authorize" token_url="https://inline.example.com/token" resource="https://header.example.com/mcp"`;
+			rejectConnect(
+				new Error(
+					`HTTP 401: ${JSON.stringify({ resource: CHALLENGED_RESOURCE })} [WWW-Authenticate: ${challenge}]`,
+				),
+			);
+			const tokenRequests: URLSearchParams[] = [];
+			routeFetch({
+				[AUTH_SERVER_METADATA]: { ...pinnedMetadata, resource: ISSUER_RESOURCE },
+				[TOKEN_URL]: tokenEndpoint(tokenRequests),
+			});
+			const authUrls = loginViaAuthUrl(true);
+
+			await reauth();
+
+			expect(authUrls[0]?.origin).toBe(PIN);
+			expect(authUrls[0]?.searchParams.get("resource")).toBe(CHALLENGED_RESOURCE);
+			expect(tokenRequests[0]?.get("resource")).toBe(CHALLENGED_RESOURCE);
+			expect(credentialFor(authStorage, EXPANDED_SERVER_URL)).toMatchObject({ resource: CHALLENGED_RESOURCE });
+		});
+
+		test.each([
+			["connection rejection, metadata is absent", "connect", undefined],
+			["connection rejection, metadata omits resource", "connect", {}],
+			["tool authChallenge after an anonymous handshake", "challenge", undefined],
+		] as const)("pins audience to a bare challenged resource for a %s", async (_, via, metadata) => {
+			await writeEnvServer({ oauth: { authorizationServer: PIN } });
+			const wwwAuthenticate = `Bearer resource="${CHALLENGED_RESOURCE}"`;
+			if (via === "connect") rejectConnect(new Error(`HTTP 401: WWW-Authenticate: ${wwwAuthenticate}`));
+			else acceptConnect();
+			const tokenRequests: URLSearchParams[] = [];
+			routeFetch({
+				[AUTH_SERVER_METADATA]: { ...pinnedMetadata, resource: ISSUER_RESOURCE },
+				[TOKEN_URL]: tokenEndpoint(tokenRequests),
+				...(metadata && { "https://mcp.example.com/.well-known/oauth-protected-resource/mcp": metadata }),
+			});
+			const authUrls = loginViaAuthUrl(true);
+
+			if (via === "connect") await reauth();
+			else {
+				const { controller, showError } = createController();
+				await controller.handleMCPAuthChallenge("envserver", { wwwAuthenticate: [wwwAuthenticate] });
+				expect(showError).not.toHaveBeenCalled();
+			}
+
+			expect(authUrls[0]?.origin).toBe(PIN);
+			expect(authUrls[0]?.searchParams.get("resource")).toBe(CHALLENGED_RESOURCE);
+			expect(tokenRequests[0]?.get("resource")).toBe(CHALLENGED_RESOURCE);
+			expect(credentialFor(authStorage, EXPANDED_SERVER_URL)).toMatchObject({ resource: CHALLENGED_RESOURCE });
+		});
+
+		test("prefers the triggering tool challenge's resource over the probe's", async () => {
+			await writeEnvServer({ oauth: { authorizationServer: PIN } });
+			rejectConnect(new Error('HTTP 401: WWW-Authenticate: Bearer resource="https://probe.example.com/mcp"'));
+			const tokenRequests: URLSearchParams[] = [];
+			routeFetch({
+				[AUTH_SERVER_METADATA]: { ...pinnedMetadata, resource: ISSUER_RESOURCE },
+				[TOKEN_URL]: tokenEndpoint(tokenRequests),
+			});
+			const authUrls = loginViaAuthUrl(true);
+
+			const { controller, showError } = createController();
+			await controller.handleMCPAuthChallenge("envserver", {
+				wwwAuthenticate: [`Bearer resource="${CHALLENGED_RESOURCE}"`],
+			});
+
+			expect(showError).not.toHaveBeenCalled();
+			expect(authUrls[0]?.origin).toBe(PIN);
+			expect(authUrls[0]?.searchParams.get("resource")).toBe(CHALLENGED_RESOURCE);
+			expect(tokenRequests[0]?.get("resource")).toBe(CHALLENGED_RESOURCE);
+			expect(credentialFor(authStorage, EXPANDED_SERVER_URL)).toMatchObject({ resource: CHALLENGED_RESOURCE });
+		});
+
+		test("prefers the triggering tool challenge's resource metadata over the probe's", async () => {
+			await writeEnvServer({ oauth: { authorizationServer: PIN } });
+			rejectConnect(
+				new Error('HTTP 401: WWW-Authenticate: Bearer resource_metadata="https://mcp.example.com/probe-prm"'),
+			);
+			const tokenRequests: URLSearchParams[] = [];
+			routeFetch({
+				[AUTH_SERVER_METADATA]: { ...pinnedMetadata, resource: ISSUER_RESOURCE },
+				[TOKEN_URL]: tokenEndpoint(tokenRequests),
+				"https://mcp.example.com/probe-prm": { resource: "https://probe.example.com/mcp" },
+				"https://mcp.example.com/tool-prm": { resource: CHALLENGED_RESOURCE },
+			});
+			const authUrls = loginViaAuthUrl(true);
+
+			const { controller, showError } = createController();
+			await controller.handleMCPAuthChallenge("envserver", {
+				wwwAuthenticate: ['Bearer resource_metadata="https://mcp.example.com/tool-prm"'],
+			});
+
+			expect(showError).not.toHaveBeenCalled();
+			expect(authUrls[0]?.searchParams.get("resource")).toBe(CHALLENGED_RESOURCE);
+			expect(tokenRequests[0]?.get("resource")).toBe(CHALLENGED_RESOURCE);
+			expect(credentialFor(authStorage, EXPANDED_SERVER_URL)).toMatchObject({ resource: CHALLENGED_RESOURCE });
+		});
+
+		test("prefers the triggering tool challenge's scope over the probe's", async () => {
+			await writeEnvServer({ oauth: { authorizationServer: PIN } });
+			rejectConnect(new Error('HTTP 401: WWW-Authenticate: Bearer scope="probe.read"'));
+			routeFetch({ [AUTH_SERVER_METADATA]: pinnedMetadata, [TOKEN_URL]: tokenEndpoint([]) });
+			const authUrls = loginViaAuthUrl(true);
+
+			const { controller, showError } = createController();
+			await controller.handleMCPAuthChallenge("envserver", { wwwAuthenticate: ['Bearer scope="tool.write"'] });
+
+			expect(showError).not.toHaveBeenCalled();
+			expect(authUrls[0]?.searchParams.get("scope")).toBe("tool.write");
+		});
+
+		test("explicit oauth client credentials win under a pin", async () => {
+			await writeEnvServer({
+				oauth: { authorizationServer: PIN, clientId: "cfg-client", clientSecret: "cfg-secret" },
+			});
+			await seedCredential(A_TOKEN_URL);
+			acceptConnect();
+			const tokenRequests: URLSearchParams[] = [];
+			routeFetch({ [AUTH_SERVER_METADATA]: pinnedMetadata, [TOKEN_URL]: tokenEndpoint(tokenRequests) });
+			const authUrls = loginViaAuthUrl(true);
+
+			await reauth();
+
+			expect(authUrls[0]?.searchParams.get("client_id")).toBe("cfg-client");
+			expect(tokenRequests[0]?.get("client_id")).toBe("cfg-client");
+			expect(tokenRequests[0]?.get("client_secret")).toBe("cfg-secret");
+		});
+	});
+
 	test("Esc cancels even when OAuth login has not registered its signal listener yet", async () => {
 		// Esc can land before OAuthCallbackFlow listens to ctrl.signal (e.g. during
 		// DCR or discovery); #handleOAuthFlow must race the login against its own abort.

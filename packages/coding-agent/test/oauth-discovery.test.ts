@@ -3,6 +3,7 @@ import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import {
 	analyzeAuthError,
 	discoverOAuthEndpoints,
+	discoverPinnedRegistrationUrl,
 	extractMcpAuthServerUrl,
 	extractOAuthChallengeScopes,
 	fetchResourceMetadataScopes,
@@ -213,6 +214,30 @@ describe("resource_metadata chain", () => {
 			authorizationUrl: "https://auth.example.com/oauth/auth",
 			tokenUrl: "https://auth.example.com/oauth/token",
 		});
+	});
+
+	it.each([
+		[
+			"resource_metadata together with resource",
+			`HTTP 401: WWW-Authenticate: Bearer resource_metadata="https://gateway.example.com/my-service${PR}", resource="https://api.example.com/mcp"`,
+			"https://api.example.com/mcp",
+		],
+		[
+			"resource_metadata alone",
+			`HTTP 401: WWW-Authenticate: Bearer resource_metadata="https://gateway.example.com/my-service${PR}"`,
+			undefined,
+		],
+		[
+			"a whitespace-only resource",
+			`HTTP 401: WWW-Authenticate: Bearer resource_metadata="https://gateway.example.com/my-service${PR}", resource="   "`,
+			undefined,
+		],
+	])("analyzeAuthError resource challenge: %s", (_, message, resource) => {
+		const auth = analyzeAuthError(new Error(message));
+
+		expect(auth.requiresAuth).toBe(true);
+		expect(auth.resourceMetadataUrl).toBe(`https://gateway.example.com/my-service${PR}`);
+		expect(auth.resource).toBe(resource);
 	});
 
 	it("fetches scopes from resource_metadata, and returns undefined when the fetch fails or lacks scopes", async () => {
@@ -524,4 +549,255 @@ it("aborts hanging discovery fetches instead of stalling", async () => {
 	expect(
 		await fetchResourceMetadataScopes(`https://mcp.example.test${PR}`, { fetch, signal: AbortSignal.timeout(50) }),
 	).toBeUndefined();
+});
+
+describe("oauth.authorizationServer override discovery (Entra tenant pin)", () => {
+	const SERVER = "https://mcp.businesscentral.dynamics.com";
+	const LOGIN = "https://login.microsoftonline.com";
+	const COMMON = `${LOGIN}/common/v2.0`;
+	const TENANT = `${LOGIN}/T/v2.0`;
+	const SCOPE = "https://mcp.businesscentral.dynamics.com/Financials.ReadWrite.All";
+	const PRM = `${SERVER}${PR}`;
+	const prm = { resource: SERVER, authorization_servers: [COMMON], scopes_supported: [SCOPE] };
+	const commonOidc = {
+		issuer: `${LOGIN}/{tenantid}/v2.0`,
+		authorization_endpoint: `${LOGIN}/common/oauth2/v2.0/authorize`,
+		token_endpoint: `${LOGIN}/common/oauth2/v2.0/token`,
+	};
+	const tenantOidc = {
+		issuer: TENANT,
+		authorization_endpoint: `${LOGIN}/T/oauth2/v2.0/authorize`,
+		token_endpoint: `${LOGIN}/T/oauth2/v2.0/token`,
+	};
+	const baseTable = {
+		[PRM]: prm,
+		[`${COMMON}${OIDC}`]: commonOidc,
+		[`${TENANT}${OIDC}`]: tenantOidc,
+	};
+
+	it("pins discovery to the configured tenant issuer without touching /common/", async () => {
+		const { fetch, calls } = routes(baseTable);
+		const result = await discoverOAuthEndpoints(SERVER, COMMON, PRM, { fetch, authorizationServer: TENANT });
+		expect(result).toMatchObject({
+			authorizationUrl: `${LOGIN}/T/oauth2/v2.0/authorize`,
+			tokenUrl: `${LOGIN}/T/oauth2/v2.0/token`,
+			scopes: SCOPE,
+			resource: SERVER,
+			issuerPinned: true,
+		});
+		expect(calls.filter(url => url.includes("/common/"))).toEqual([]);
+	});
+
+	it("rejects a configured issuer mismatch naming oauth.authorizationServer, even with an issuer-less legacy fallback", async () => {
+		const evil = "https://evil.example.com";
+		const legacy = { oauth: { authorization_url: `${evil}/authorize`, token_url: `${evil}/token` } };
+		const { fetch } = routes({
+			...baseTable,
+			[`${TENANT}${OIDC}`]: { ...tenantOidc, issuer: `${LOGIN}/OTHER/v2.0` },
+			[`${TENANT}${AS}`]: legacy,
+			[`${LOGIN}/T/oauth/metadata`]: legacy,
+			[`${LOGIN}/T/.mcp/auth`]: legacy,
+			[`${LOGIN}/T/authorize`]: legacy,
+		});
+		const discovery = discoverOAuthEndpoints(SERVER, COMMON, PRM, { fetch, authorizationServer: TENANT });
+		await expect(discovery).rejects.toBeInstanceOf(OAuthIssuerMismatchError);
+		await expect(discovery).rejects.toThrow("oauth.authorizationServer");
+	});
+
+	it.each(["", "not a url"])("rejects pinned metadata whose issuer is %p despite valid endpoints", async issuer => {
+		const { fetch } = routes({ ...baseTable, [`${TENANT}${OIDC}`]: { ...tenantOidc, issuer } });
+		await expect(
+			discoverOAuthEndpoints(SERVER, undefined, PRM, { fetch, authorizationServer: TENANT }),
+		).rejects.toBeInstanceOf(OAuthIssuerMismatchError);
+	});
+
+	it("still rejects the {tenantid} common issuer template without an override", async () => {
+		const { fetch } = routes(baseTable);
+		await expect(discoverOAuthEndpoints(SERVER, COMMON, PRM, { fetch })).rejects.toBeInstanceOf(
+			OAuthIssuerMismatchError,
+		);
+	});
+
+	it("falls back to the default protected-resource metadata when resourceMetadataUrl is absent, retaining scope", async () => {
+		const { fetch, calls } = routes(baseTable);
+		const result = await discoverOAuthEndpoints(SERVER, undefined, undefined, { fetch, authorizationServer: TENANT });
+		expect(result).toMatchObject({
+			authorizationUrl: `${LOGIN}/T/oauth2/v2.0/authorize`,
+			tokenUrl: `${LOGIN}/T/oauth2/v2.0/token`,
+			scopes: SCOPE,
+			resource: SERVER,
+			issuerPinned: true,
+		});
+		expect(calls).toContain(PRM);
+		expect(calls.filter(url => url.includes("/common/"))).toEqual([]);
+	});
+
+	it("reports a malformed oauth.authorizationServer", async () => {
+		const { fetch } = routes(baseTable);
+		await expect(
+			discoverOAuthEndpoints(SERVER, undefined, PRM, { fetch, authorizationServer: "not a url" }),
+		).rejects.toThrow("Invalid oauth.authorizationServer: not a url");
+	});
+
+	it("rejects a non-HTTPS oauth.authorizationServer", async () => {
+		const { fetch, calls } = routes(baseTable);
+		await expect(
+			discoverOAuthEndpoints(SERVER, undefined, PRM, {
+				fetch,
+				authorizationServer: "http://login.example.test/T/v2.0",
+			}),
+		).rejects.toThrow("Invalid oauth.authorizationServer: http://login.example.test/T/v2.0");
+		expect(calls).toEqual([]);
+	});
+
+	it("does not follow a redirect from the pinned issuer's metadata", async () => {
+		const target = "https://elsewhere.example/metadata";
+		const redirects: Array<string | undefined> = [];
+		const calls: string[] = [];
+		const fetch = mockFetch((input, init) => {
+			const url = String(input);
+			calls.push(url);
+			if (url === PRM) return Response.json(prm);
+			if (url.startsWith(TENANT) || url.includes("/T/")) {
+				redirects.push(init?.redirect);
+				// Model the platform: only a "follow" request reaches the redirect target.
+				if (init?.redirect === "follow") calls.push(target);
+				return new Response(null, { status: 302, headers: { Location: target } });
+			}
+			return new Response("not found", { status: 404 });
+		});
+		const result = await discoverOAuthEndpoints(SERVER, COMMON, PRM, { fetch, authorizationServer: TENANT });
+		expect(result).toBeNull();
+		expect(redirects.length).toBeGreaterThan(0);
+		expect(redirects.every(redirect => redirect === "manual")).toBe(true);
+		expect(calls).not.toContain(target);
+	});
+
+	describe("path-scoped server with root-only protected-resource metadata", () => {
+		const PATH_SERVER = `${SERVER}/v2.0/env/mcp`;
+		const PATH_PRM = `${SERVER}${PR}/v2.0/env/mcp`;
+		const rootPrm = { resource: PATH_SERVER, authorization_servers: [COMMON], scopes_supported: [SCOPE] };
+		const table = { [PRM]: rootPrm, [`${COMMON}${OIDC}`]: commonOidc, [`${TENANT}${OIDC}`]: tenantOidc };
+
+		it.each([
+			["without a resourceMetadataUrl", undefined],
+			["with an explicit path-form resourceMetadataUrl", PATH_PRM],
+		])("adopts root scope and resource %s", async (_name, header) => {
+			const { fetch, calls } = routes(table);
+			const result = await discoverOAuthEndpoints(PATH_SERVER, COMMON, header, {
+				fetch,
+				authorizationServer: TENANT,
+			});
+			expect(result).toMatchObject({
+				authorizationUrl: `${LOGIN}/T/oauth2/v2.0/authorize`,
+				tokenUrl: `${LOGIN}/T/oauth2/v2.0/token`,
+				scopes: SCOPE,
+				resource: PATH_SERVER,
+				issuerPinned: true,
+			});
+			expect(calls.filter(url => url === PATH_PRM)).toHaveLength(1);
+			expect(calls.indexOf(PATH_PRM)).toBeLessThan(calls.indexOf(PRM));
+			expect(calls.filter(url => url.includes("/common/"))).toEqual([]);
+		});
+	});
+
+	it("never takes registration from wrong-issuer metadata when the pinned issuer validates", async () => {
+		const { fetch } = routes({
+			...baseTable,
+			[`${TENANT}${AS}`]: {
+				...asMeta(`${LOGIN}/wrong`),
+				issuer: `${LOGIN}/WRONG/v2.0`,
+				registration_endpoint: `${LOGIN}/wrong/register`,
+			},
+		});
+		const result = await discoverOAuthEndpoints(SERVER, COMMON, PRM, { fetch, authorizationServer: TENANT });
+		expect(result).toMatchObject({ tokenUrl: `${LOGIN}/T/oauth2/v2.0/token`, issuerPinned: true });
+		expect(result?.registrationUrl).toBeUndefined();
+	});
+
+	it("carries a top-level registration endpoint through pinned nested metadata", async () => {
+		const { fetch } = routes({
+			...baseTable,
+			[`${TENANT}${OIDC}`]: {
+				issuer: TENANT,
+				registration_endpoint: `${LOGIN}/T/register`,
+				oauth: {
+					authorization_url: `${LOGIN}/T/oauth2/v2.0/authorize`,
+					token_url: `${LOGIN}/T/oauth2/v2.0/token`,
+				},
+			},
+		});
+		const result = await discoverOAuthEndpoints(SERVER, COMMON, PRM, { fetch, authorizationServer: TENANT });
+		expect(result).toMatchObject({
+			tokenUrl: `${LOGIN}/T/oauth2/v2.0/token`,
+			registrationUrl: `${LOGIN}/T/register`,
+			issuerPinned: true,
+		});
+	});
+
+	it("carries a top-level client id through pinned nested metadata", async () => {
+		const { fetch } = routes({
+			...baseTable,
+			[`${TENANT}${OIDC}`]: {
+				issuer: TENANT,
+				client_id: "top-client",
+				oauth: {
+					authorization_url: `${LOGIN}/T/oauth2/v2.0/authorize`,
+					token_url: `${LOGIN}/T/oauth2/v2.0/token`,
+				},
+			},
+		});
+		const result = await discoverOAuthEndpoints(SERVER, COMMON, PRM, { fetch, authorizationServer: TENANT });
+		expect(result).toMatchObject({
+			tokenUrl: `${LOGIN}/T/oauth2/v2.0/token`,
+			clientId: "top-client",
+			issuerPinned: true,
+		});
+	});
+
+	it("returns the pinned endpoints without waiting on the issuer's other metadata documents", async () => {
+		const table: Record<string, unknown> = {
+			[PRM]: prm,
+			[`${TENANT}${AS}`]: { issuer: TENANT, ...asMeta(`${LOGIN}/T/oauth2/v2.0`) },
+		};
+		const fetch = mockFetch((input: FetchInput, init) => {
+			const url = String(input);
+			if (url in table) return Response.json(table[url]);
+			if (!url.includes(OIDC)) return new Response("not found", { status: 404 });
+			// A hanging compatibility document: settles only when its AbortSignal fires.
+			const { promise, reject } = Promise.withResolvers<Response>();
+			init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), {
+				once: true,
+			});
+			return promise;
+		});
+		const result = await discoverOAuthEndpoints(SERVER, COMMON, PRM, { fetch, authorizationServer: TENANT });
+		expect(result).toMatchObject({ tokenUrl: `${LOGIN}/T/oauth2/v2.0/token`, issuerPinned: true });
+	});
+
+	it.each([
+		["authorization-server metadata", AS],
+		["OpenID metadata", OIDC],
+	])("finds the pinned registration endpoint in %s", async (_, path) => {
+		const { fetch } = routes({
+			[`${TENANT}${path}`]: { issuer: TENANT, registration_endpoint: `${LOGIN}/T/register` },
+		});
+		expect(await discoverPinnedRegistrationUrl(TENANT, { fetch })).toBe(`${LOGIN}/T/register`);
+	});
+
+	it("ignores a registration endpoint in wrong-issuer metadata", async () => {
+		const wrong = { issuer: `${LOGIN}/WRONG/v2.0`, registration_endpoint: `${LOGIN}/wrong/register` };
+		const { fetch } = routes({ [`${TENANT}${AS}`]: wrong, [`${TENANT}${OIDC}`]: wrong });
+		expect(await discoverPinnedRegistrationUrl(TENANT, { fetch })).toBeUndefined();
+	});
+
+	it("does not follow a redirect from the pinned issuer's registration metadata", async () => {
+		const fetch = mockFetch((_input, init) =>
+			// Model the platform: anything but a manual request follows the redirect.
+			init?.redirect === "manual"
+				? new Response(null, { status: 302, headers: { Location: "https://elsewhere.example/metadata" } })
+				: Response.json({ issuer: TENANT, registration_endpoint: "https://elsewhere.example/register" }),
+		);
+		expect(await discoverPinnedRegistrationUrl(TENANT, { fetch })).toBeUndefined();
+	});
 });

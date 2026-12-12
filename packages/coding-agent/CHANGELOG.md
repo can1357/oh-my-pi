@@ -801,6 +801,7 @@
 - The all-projects `/resume` view ranks sessions by recency or search relevance rather than grouping them by folder. Each result still names its folder, and compatible Tern clients can scroll large session lists more quickly.
 - Bash `pgrep`, `pkill` and `pidwait` treat unquoted pattern words as a single phrase rather than matching each word separately.
 - Grouped providers in `/login` now show whether any of their sign-in methods is connected.
+- MCP servers accept `oauth.authorizationServer` to pin an HTTPS OAuth issuer when the protected resource advertises an authority whose metadata names a different one (e.g. Microsoft Entra `/common`); discovery uses only that issuer and requires an exact `issuer` match ([#21423](https://github.com/can1357/oh-my-pi/pull/21423) by [@marosgonda](https://github.com/marosgonda))
 
 ### Fixed
 

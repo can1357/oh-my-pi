@@ -23,6 +23,9 @@ import { MCPManager } from "./manager";
 import {
 	analyzeAuthError,
 	discoverOAuthEndpoints,
+	extractOAuthChallengeResource,
+	extractOAuthChallengeResourceMetadataUrl,
+	extractOAuthChallengeScopes,
 	fetchResourceMetadataScopes,
 	insufficientScopeOf,
 	type OAuthEndpoints,
@@ -430,10 +433,17 @@ export async function resolveMcpOAuthEndpointsFromServer(
 		connectionError = toError(error);
 	}
 
+	// An explicit `oauth.authorizationServer` pins the issuer: it wins over the
+	// server's `WWW-Authenticate` hint and over inline endpoints in an error body.
+	const authorizationServer = config.oauth?.authorizationServer;
+
 	if (connectionSucceeded && !opts.authChallenge) {
 		const discovered =
 			"url" in config && config.url
-				? await discoverOAuthEndpoints(config.url, undefined, undefined, { signal: opts.signal })
+				? await discoverOAuthEndpoints(config.url, undefined, undefined, {
+						signal: opts.signal,
+						authorizationServer,
+					})
 				: null;
 		if (!discovered) {
 			throw new McpReauthRefusalError("Server connection succeeded without OAuth; reauthorization is not required.");
@@ -443,23 +453,38 @@ export async function resolveMcpOAuthEndpointsFromServer(
 
 	// Tool calls can carry richer RFC 6750/RFC 9728 hints than the original
 	// connection error. Feed those hints through the same analyzer so
-	// resource_metadata and scope reach protected-resource discovery.
+	// resource_metadata, resource, and scope reach discovery.
 	const authError = opts.authChallenge
 		? new Error(`${connectionError?.message ?? "HTTP 401"}\n${opts.authChallenge.wwwAuthenticate.join("\n")}`)
 		: connectionError!;
 	const authResult = analyzeAuthError(authError, "url" in config ? config.url : undefined);
-	let oauth = authResult.authType === "oauth" ? (authResult.oauth ?? null) : null;
+	// The probe error precedes the tool's challenge in `authError`; its first-match
+	// resource would shadow the audience the triggering challenge actually asks for.
+	const challengeError = opts.authChallenge ? new Error(opts.authChallenge.wwwAuthenticate.join("\n")) : undefined;
+	const challengedResource = (challengeError && extractOAuthChallengeResource(challengeError)) || authResult.resource;
+	// Likewise for scope and resource_metadata, but only a pin replaces the probe's values.
+	const resourceMetadataUrl =
+		(authorizationServer !== undefined && challengeError
+			? extractOAuthChallengeResourceMetadataUrl(challengeError)
+			: undefined) || authResult.resourceMetadataUrl;
+	const protectedScopes =
+		(authorizationServer !== undefined && challengeError ? extractOAuthChallengeScopes(challengeError) : undefined) ??
+		authResult.scopes;
+	let oauth = authorizationServer === undefined && authResult.authType === "oauth" ? (authResult.oauth ?? null) : null;
 
 	if (!oauth && (config.type === "http" || config.type === "sse") && config.url) {
-		oauth = await discoverOAuthEndpoints(config.url, authResult.authServerUrl, authResult.resourceMetadataUrl, {
-			protectedScopes: authResult.scopes,
+		oauth = await discoverOAuthEndpoints(config.url, authResult.authServerUrl, resourceMetadataUrl, {
+			protectedScopes,
 			signal: opts.signal,
+			authorizationServer,
+			// A pin replaces the inline endpoints, not the resource's audience hint.
+			challengedResource: authorizationServer === undefined ? undefined : challengedResource,
 		});
 	}
-	if (oauth && !oauth.scopes && authResult.resourceMetadataUrl) {
+	if (oauth && !oauth.scopes && resourceMetadataUrl) {
 		// JSON-error-body path skips `discoverOAuthEndpoints`; fetch the
 		// advertised protected-resource metadata for the required scopes.
-		const scopes = await fetchResourceMetadataScopes(authResult.resourceMetadataUrl);
+		const scopes = await fetchResourceMetadataScopes(resourceMetadataUrl);
 		if (scopes) oauth = { ...oauth, scopes };
 	}
 
@@ -491,6 +516,8 @@ export interface McpOAuthFlowRunOptions extends McpOAuthFlowPresentation {
 	serverUrl?: string;
 	registrationUrl?: string;
 	issuerUrl?: string;
+	/** The issuer came from an explicit `oauth.authorizationServer` pin. */
+	issuerPinned?: boolean;
 	resource?: string;
 	stripSameOriginResource?: boolean;
 	callbackPort?: number;
@@ -574,6 +601,7 @@ export async function runMcpOAuthFlow(opts: McpOAuthFlowRunOptions): Promise<OAu
 				tokenUrl: opts.tokenUrl,
 				registrationUrl: opts.registrationUrl,
 				issuerUrl: opts.issuerUrl,
+				issuerPinned: opts.issuerPinned,
 				clientId: resolvedClientId,
 				clientSecret: resolvedClientSecret,
 				scopes: opts.scopes || undefined,
@@ -622,6 +650,7 @@ export async function runMcpOAuthFlow(opts: McpOAuthFlowRunOptions): Promise<OAu
 			type: "oauth",
 			...credentials,
 			tokenUrl: opts.tokenUrl,
+			issuer: opts.issuerUrl,
 			clientId: flow.resolvedClientId?.trim() || resolvedClientId,
 			clientSecret: flow.registeredClientSecret ?? resolvedClientSecret,
 			resource: flow.resource,
@@ -682,6 +711,7 @@ export function persistMcpOAuthResult(
 	result: OAuthFlowResult,
 	opts: {
 		tokenUrl: string;
+		issuer?: string;
 		resource?: string;
 		stripSameOriginResource?: boolean;
 		clientId?: string;
@@ -699,6 +729,7 @@ export function persistMcpOAuthResult(
 			type: "oauth",
 			credentialId: result.credentialId,
 			tokenUrl: opts.tokenUrl,
+			issuer: opts.issuer,
 			clientId,
 			clientSecret: opts.userClientSecret,
 			resource,
@@ -797,11 +828,30 @@ export async function reauthorizeMcpServer(
 	// DCR secrets are embedded in the stored credential and never echoed back
 	// into config files.
 	const runtimeAuth = currentAuth ? expandEnvVarsDeep(currentAuth) : undefined;
-	const configuredClientId = runtimeBaseConfig.oauth?.clientId?.trim() || undefined;
 	const configuredClientSecret = runtimeBaseConfig.oauth?.clientSecret;
 	const existingCredential = lookupMcpOAuthCredentialForServer(authStorage, currentAuth, serverUrl)?.credential;
-	const persistedClientId = runtimeAuth?.clientId?.trim() || undefined;
-	const storedClientId = existingCredential?.clientId?.trim() || undefined;
+	// A pinned issuer must not inherit a client registered with another
+	// authorization server: token endpoints need not be unique per issuer.
+	const pinned = oauth.issuerPinned === true;
+	const storedBound = !pinned || existingCredential?.issuer === oauth.issuerUrl;
+	const persistedBound = !pinned || runtimeAuth?.issuer === oauth.issuerUrl;
+	// Older writebacks copied the managed client ID into `oauth.clientId`. Proof of
+	// the copy is another recorded issuer: the auth block's, or, for issuer-less
+	// quick-add blocks, the stored credential's when it holds the same client ID.
+	// An issuer-less block with no such credential may hold the user's own public
+	// client, which has no secret to tell it apart.
+	const recordedIssuer =
+		runtimeAuth?.issuer ??
+		(existingCredential?.clientId === currentAuth?.clientId ? existingCredential?.issuer : undefined);
+	const mirroredClientId =
+		pinned &&
+		recordedIssuer !== undefined &&
+		recordedIssuer !== oauth.issuerUrl &&
+		configuredClientSecret === undefined &&
+		found.config.oauth?.clientId === currentAuth?.clientId;
+	const configuredClientId = mirroredClientId ? undefined : runtimeBaseConfig.oauth?.clientId?.trim() || undefined;
+	const persistedClientId = persistedBound ? runtimeAuth?.clientId?.trim() || undefined : undefined;
+	const storedClientId = storedBound ? existingCredential?.clientId?.trim() || undefined : undefined;
 	const discoveredClientId = oauth.clientId?.trim() || undefined;
 	// A metadata-advertised client is only a fallback. Prefer DCR when the
 	// authorization server explicitly offers it, while retaining configured
@@ -842,7 +892,9 @@ export async function reauthorizeMcpServer(
 			? baseScopes
 			: [
 					...new Set(
-						`${existingCredential?.scope ?? ""} ${baseScopes} ${stepUpScopes}`.split(/\s+/).filter(Boolean),
+						`${storedBound ? (existingCredential?.scope ?? "") : ""} ${baseScopes} ${stepUpScopes}`
+							.split(/\s+/)
+							.filter(Boolean),
 					),
 				].join(" ");
 
@@ -858,6 +910,7 @@ export async function reauthorizeMcpServer(
 		prompt: found.config.oauth?.prompt,
 		registrationUrl: oauth.registrationUrl,
 		issuerUrl: oauth.issuerUrl,
+		issuerPinned: oauth.issuerPinned,
 		serverUrl,
 		resource: oauthResource,
 		stripSameOriginResource: oauthResourceIsFallback,
@@ -907,10 +960,11 @@ export async function reauthorizeMcpServer(
 			// fallback on the next load) before the fresh auth block is added.
 			persistMcpOAuthResult(clearMcpClientAuthSurface(baseConfig), oauthResult, {
 				tokenUrl: oauth.tokenUrl,
-				// Do not turn a configured-only secret into a persisted oauth
-				// client pair by echoing the discovered client id.
+				issuer: oauth.issuerUrl,
+				// Don't echo a managed client ID into the explicit configuration
+				// under a pin, or pair a configured-only secret with a discovered ID.
 				clientId: oauth.clientId,
-				persistOAuthClientId: !hasConfiguredOnlySecret,
+				persistOAuthClientId: !hasConfiguredOnlySecret && (!pinned || configuredClientId !== undefined),
 				userClientSecret,
 				resource: oauthResource,
 				stripSameOriginResource: oauthResourceIsFallback,

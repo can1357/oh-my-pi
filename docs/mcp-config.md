@@ -284,6 +284,7 @@ profile for untrusted checkouts.
 	"redirectUri": "...",
 	"callbackPort": 3334,
 	"callbackPath": "/oauth/callback",
+	"authorizationServer": "https://login.example.com/tenant/v2.0",
 	"prompt": "consent"
 }
 ```
@@ -293,6 +294,8 @@ Use `oauth` when the MCP server requires explicit OAuth client, scope, or callba
 A configured `oauth.scope` is the exact scope set OMP requests on the initial authorization and on `/mcp reauth`; it takes precedence over scopes advertised by the protected resource or its authentication challenge. Without it, OMP requests the advertised scopes. An `insufficient_scope` step-up challenge still adds the scopes it names to the ones already granted. Authorization-server `scopes_supported` is a catalogue of available scopes, not a request to grant all of them. OMP does not copy that catalogue into the login request. If the resource advertises no scopes, set `oauth.scope` to the scopes allowed for your registered client (for example, `"openid"` for an OpenID Connect login), or leave it unset to use the authorization server's defaults.
 
 Scopes from resource-server-hosted `/oauth/metadata` and `/.mcp/auth` documents are also preserved, including nested `oauth`, `authorization`, and `auth` blocks. Their `scopes_supported` arrays are not treated as resource requirements when those paths are probed on an explicitly identified authorization server.
+
+`authorizationServer` pins the OAuth authorization server issuer (an absolute `https:` URL; other schemes such as `http:` are rejected with `Invalid oauth.authorizationServer`). It supersedes any `authorization_servers` the protected resource advertises, and must exactly match the `issuer` in that server's metadata. Use it when the advertised authority differs from the issuer it returns (for example a tenant-neutral authority whose metadata names a tenant-specific issuer). While pinned, OMP reads the protected resource's `resource` and scopes from the first protected-resource metadata document that responds, trying the `resource_metadata` challenge URL, the RFC 9728 path form, then the origin root. The authorization servers listed in that metadata are never queried, and issuer metadata redirects are not followed. If protected-resource metadata names no resource, the resource from the authentication challenge (the `resource=` parameter of the `WWW-Authenticate` header or an inline 401 body) takes priority over the issuer's default. While pinned, a stored client is reused only if it was registered with that exact issuer.
 
 `prompt` controls the OAuth `prompt` authorization parameter. By default OMP omits it, except that a requested `offline_access` scope defaults to `"consent"` so the provider can issue refresh access. Set it explicitly to a provider-supported value such as `"consent"` or `"select_account"`, or to `""` to force omission.
 
