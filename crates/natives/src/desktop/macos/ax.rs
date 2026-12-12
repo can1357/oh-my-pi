@@ -3684,8 +3684,6 @@ mod tests {
 		};
 		let read = batch(&before, &before);
 		let registered = element_props(&read, 0, WalkBounds::Skip).unwrap();
-		// The value reads the written text; another text; an AX element,
-		// which is not decoded.
 		for (value, confirmed) in [(&*written as &CFType, true), (&other, false), (&element, false)] {
 			let mut registry = AxRegistry::default();
 			let reference = registry.register(

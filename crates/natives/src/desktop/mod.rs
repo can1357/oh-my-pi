@@ -4900,9 +4900,8 @@ mod capture_tests {
 		}
 		{
 			// A field naming itself by its content reads the text written as
-			// both label and value: it is the same control while its role holds.
-			// The ref keeps the label it was read with, so its next action is
-			// refused.
+			// both label and value: it is the same control while its role holds,
+			// and its ref, not re-keyed, refuses the next action.
 			let (mut worker, tree) = read_buttons(&[(2, "Street"), (3, "City")]);
 			tree.lock().after_write = Some(|tree, id| {
 				tree.titles.insert(id, "Cupertino");
