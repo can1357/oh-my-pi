@@ -36,6 +36,7 @@ import type { MeshPeer } from "../../src/irc/mesh-protocol";
 import * as sessionIndex from "../../src/session/session-index";
 import * as sessionPaths from "../../src/session/session-paths";
 import * as githubCache from "../../src/tools/github-cache";
+import { github } from "../../src/utils/github";
 import { Composer } from "../../src/ui/composer/composer";
 import { key, sendKey } from "../ui/composer/harness";
 
@@ -365,10 +366,15 @@ describe("PeerMentions", () => {
 describe("GithubMentionPart (the GitHub half of Git)", () => {
 	afterEach(() => vi.restoreAllMocks());
 
-	it("identifies a known number's kind from the prefetched index and narrows @git:pr:/@git:issue:", async () => {
-		vi.spyOn(vcs, "git").mockReturnValue({ info: () => ({}) } as never);
-		vi.spyOn(ghCommon, "tryResolveCurrentRepo").mockResolvedValue("owner/repo");
+	it("finds indexed PRs and issues from a nested directory without making it the forge lookup cwd", async () => {
+		const root = "/repo";
+		vi.spyOn(vcs, "git").mockReturnValue({ info: () => ({ repoRoot: root }) } as never);
+		vi.spyOn(github, "available").mockReturnValue(true);
+		const lookup = vi
+			.spyOn(ghCommon, "tryResolveCurrentRepo")
+			.mockImplementation(async cwd => (cwd === root ? "owner/repo" : undefined));
 		vi.spyOn(githubCache, "resolveGithubCacheAuthKey").mockReturnValue("key");
+		vi.spyOn(githubCache, "getForgeIndexFreshnessSync").mockReturnValue(Date.now());
 		vi.spyOn(githubCache, "readForgeIndexSync").mockReturnValue([
 			{
 				kind: "issue",
@@ -380,9 +386,11 @@ describe("GithubMentionPart (the GitHub half of Git)", () => {
 				fetchedAt: 0,
 			},
 		]);
-		const part = new GithubMentionPart(() => "/repo");
+		const part = new GithubMentionPart(() => path.join(root, "docs"));
+		part.warm();
 		// One async pass resolves the repo and reads the index; sync queries are deterministic after.
 		await part.queryAsync(ask("@git:#12"), signal(), () => {});
+		expect(lookup.mock.calls.map(([cwd]) => cwd)).toEqual([root]);
 		expect(inserts(part.querySync(ask("@git:#12")))).toEqual(["issue://12"]);
 		// Unknown to the index: both kinds stay candidates.
 		expect(inserts(part.querySync(ask("@git:#99")))).toEqual(["pr://99", "issue://99"]);

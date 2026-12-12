@@ -15,6 +15,7 @@
 - Switching models with `/switch` or Alt+P now applies immediately, even when the context exceeds the new model's window. Compaction runs before your next message, starting with spotlight → shake (even below the idle compaction threshold when the new model would compact anyway), and you can dismiss it from the composer. Cancelling compaction no longer cancels the switch.
 
 ### Fixed
+- On Windows, GitHub `@` mention lookups now run from the Git workspace root instead of the subdirectory OMP was opened in, so background `gh` queries no longer keep that subdirectory busy when it is deleted or moved. ([#21708](https://github.com/can1357/oh-my-pi/pull/21708) by [@jchanghong023](https://github.com/jchanghong023)).
 
 - Launches with `--append-system-prompt`, which Tern passes to every omp it starts, show the first frame right away instead of ~300 ms later
 - ACP `tool_call` locations for edits carry the first changed line, so hosts such as Zed follow the edit instead of reopening the file at its first line ([#22551](https://github.com/can1357/oh-my-pi/pull/22551) by [@brainrake](https://github.com/brainrake))
