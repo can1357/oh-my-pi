@@ -168,4 +168,29 @@ describe("logout account selector", () => {
 			authStorage.close();
 		}
 	});
+
+	it("labels Kilo logins with account and org, distinguishing Personal from org logins", () => {
+		const kiloRow = (id: number, overrides: Record<string, string | undefined>): StoredAuthCredential => ({
+			id,
+			provider: "kilo",
+			disabledCause: null,
+			credential: {
+				type: "oauth",
+				access: "synthetic-access",
+				refresh: "synthetic-refresh",
+				expires: Date.now() + 60_000,
+				accountId: "user-123",
+				...overrides,
+			},
+		});
+		const accounts = toLogoutAccounts("kilo", [
+			kiloRow(1, { email: "person@example.com" }),
+			kiloRow(2, { email: "person@example.com", orgId: "org-9", orgName: "Org Nine" }),
+			kiloRow(3, { orgId: "org-10" }),
+		]);
+		const byId = new Map(accounts.map(account => [account.credentialId, account.label]));
+		expect(byId.get(1)).toBe("person@example.com (Personal)");
+		expect(byId.get(2)).toBe("person@example.com (Org Nine)");
+		expect(byId.get(3)).toBe("user-123 (org-10)");
+	});
 });

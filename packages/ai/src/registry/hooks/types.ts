@@ -17,6 +17,8 @@ export type RefreshHook = (credentials: OAuthCredentials, signal?: AbortSignal) 
 /** What removing a login asks of its provider (`sign-out hook=…`). */
 export interface SignOutOptions {
 	signal?: AbortSignal;
+	/** Fetch implementation for the revocation call; defaults to global fetch. */
+	fetch?: FetchImpl;
 }
 
 /** Revoke an account's grant upstream when its login is removed; may throw after a failed revocation. */

@@ -1,0 +1,10 @@
+auth "kilo-device" {
+	name "Kilo Gateway (headless/device)"
+	login "custom" hook="kilo-device"
+	refresh hook="kilo"
+	sign-out hook="kilo" label="Disconnect Kilo Gateway"
+	manage-url "https://uts.kiloapps.io/signin/apps"
+	api-key-format "bearer"
+	device-bound #true
+	store-as "kilo"
+}

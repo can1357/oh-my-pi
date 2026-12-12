@@ -1,0 +1,302 @@
+/**
+ * E2E for the UTS Kilo login: spawns the real `cli.ts` against a loopback UTS
+ * fixture (base overridden by env) with disposable agent dirs. Covers the
+ * loopback login, the SSH device flow, `token --list` / `--force-refresh`, an
+ * inference request carrying the bearer and no organization header, and RPC
+ * logout (revoke with the stored refresh token only).
+ */
+import { afterEach, describe, expect, it } from "bun:test";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { complete } from "@oh-my-pi/pi-ai";
+import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import { TempDir } from "@oh-my-pi/pi-utils";
+
+const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
+const SUB = "user-123";
+
+function jwt(claims: Record<string, unknown>): string {
+	const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+	return `${encode({ alg: "none", typ: "JWT" })}.${encode(claims)}.sig`;
+}
+
+const inferenceAccess = (tag: string) => jwt({ sub: SUB, org: "org-9", email: "jwt@example.com", tag });
+const profileAccess = jwt({ sub: SUB, org: "org-9" });
+
+interface RecordedRequest {
+	path: string;
+	body: string;
+	authorization: string | null;
+	orgHeader: string | null;
+}
+
+function startFixture() {
+	const requests: RecordedRequest[] = [];
+	const tokens = (refreshToken: string, accessTag: string) =>
+		Response.json({
+			access_token: "top-level-must-be-ignored",
+			issued_tokens: [
+				{
+					access_token: profileAccess,
+					token_type: "Bearer",
+					scope: "kilo-gateway:profile.read",
+					audience: "kilo-gateway",
+					expires_in: 3600,
+				},
+				{
+					access_token: inferenceAccess(accessTag),
+					token_type: "Bearer",
+					scope: "kilo-gateway:inference",
+					audience: "kilo-gateway",
+					expires_in: 3600,
+					refresh_token: refreshToken,
+				},
+			],
+		});
+	let serverBase = "";
+	const server: Bun.Server<unknown> = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(req: Request): Promise<Response> {
+			const url = new URL(req.url);
+			const body = req.method === "POST" ? await req.text() : "";
+			requests.push({
+				path: url.pathname,
+				body,
+				authorization: req.headers.get("authorization"),
+				orgHeader: req.headers.get("x-kilocode-organizationid"),
+			});
+			if (url.pathname === "/device_authorization") {
+				return Response.json({
+					device_code: "dc-1",
+					user_code: "ABCD-EFGH",
+					verification_uri: `${serverBase}/device`,
+					expires_in: 300,
+					interval: 1,
+				});
+			}
+			if (url.pathname === "/token") {
+				const params = new URLSearchParams(body);
+				const grant = params.get("grant_type");
+				if (grant === "urn:ietf:params:oauth:grant-type:device_code") return tokens("rt-device", "device");
+				if (grant === "authorization_code") return tokens("rt-loopback", "loopback");
+				if (grant === "refresh_token") return tokens("rt-rotated", "rotated");
+				return new Response(JSON.stringify({ error: "unsupported_grant_type" }), { status: 400 });
+			}
+			if (url.pathname === "/api/v1/profile") {
+				return Response.json({ sub: SUB, org: "org-9", email: "profile@example.com", orgName: "Org Nine" });
+			}
+			if (url.pathname === "/revoke") return new Response(null, { status: 200 });
+			if (url.pathname === "/api/v1/chat/completions") {
+				const frame = (delta: unknown, finish: string | null) =>
+					`data: ${JSON.stringify({ id: "x", object: "chat.completion.chunk", created: 0, model: "m", choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
+				return new Response(
+					frame({ role: "assistant", content: "hi" }, null) + frame({}, "stop") + "data: [DONE]\n\n",
+					{ headers: { "content-type": "text/event-stream" } },
+				);
+			}
+			return new Response("not found", { status: 404 });
+		},
+	});
+	serverBase = `http://127.0.0.1:${server.port}`;
+	return { server, requests, base: serverBase };
+}
+
+/** Line-buffered stdout reader for a spawned child. */
+function lineReader(stream: ReadableStream<Uint8Array>) {
+	const lines: string[] = [];
+	const seen: string[] = [];
+	let buffer = "";
+	const waiters: Array<(line: string) => void> = [];
+	void (async () => {
+		for await (const chunk of stream) {
+			buffer += new TextDecoder().decode(chunk);
+			let newline = buffer.indexOf("\n");
+			while (newline >= 0) {
+				const line = buffer.slice(0, newline).replace(/\r$/, "");
+				seen.push(line);
+				buffer = buffer.slice(newline + 1);
+				const waiter = waiters.shift();
+				if (waiter) waiter(line);
+				else lines.push(line);
+				newline = buffer.indexOf("\n");
+			}
+		}
+	})();
+	return {
+		lines,
+		seen,
+		nextLine(predicate: (line: string) => boolean): Promise<string> {
+			const index = lines.findIndex(predicate);
+			if (index >= 0) return Promise.resolve(lines.splice(index, 1)[0]);
+			const { promise, resolve } = Promise.withResolvers<string>();
+			const check = (line: string) => {
+				if (predicate(line)) resolve(line);
+				else waiters.push(check);
+			};
+			waiters.push(check);
+			return promise;
+		},
+	};
+}
+
+let cleanup: (() => Promise<void>) | undefined;
+afterEach(async () => {
+	await cleanup?.();
+	cleanup = undefined;
+});
+
+function spawnCli(agentDir: string, args: string[], env: Record<string, string | undefined>) {
+	fs.mkdirSync(agentDir, { recursive: true });
+	const cleanEnv: Record<string, string> = {};
+	for (const [key, value] of Object.entries({ ...process.env, ...env })) {
+		if (value !== undefined) cleanEnv[key] = value;
+	}
+	return Bun.spawn([process.execPath, cliEntry, ...args], {
+		cwd: agentDir,
+		env: cleanEnv,
+		stdin: "pipe",
+		stdout: "pipe",
+		stderr: "pipe",
+		timeout: 90_000,
+	});
+}
+
+async function runToExit(proc: Bun.Subprocess<"pipe", "pipe", "pipe">): Promise<{ stdout: string; stderr: string }> {
+	const [stdout, stderr, code] = await Promise.all([
+		new Response(proc.stdout).text(),
+		new Response(proc.stderr).text(),
+		proc.exited,
+	]);
+	expect(code, stderr).toBe(0);
+	return { stdout, stderr };
+}
+
+describe("kilo UTS CLI end-to-end", () => {
+	it("logs in via loopback, lists and force-refreshes the token, sends inference without an org header, and logs out over RPC", async () => {
+		const fixture = startFixture();
+		const root = TempDir.createSync("omp-kilo-e2e-");
+		const agentDir = root.join("agent");
+		cleanup = async () => {
+			fixture.server.stop(true);
+			await root.remove();
+		};
+		const baseEnv = {
+			PI_CODING_AGENT_DIR: agentDir,
+			OMP_KILO_UTS_BASE_URL: fixture.base,
+			OMP_KILO_GATEWAY_BASE_URL: `${fixture.base}/api/v1`,
+			PI_TEST_RUNTIME: "1",
+			NO_COLOR: "1",
+		};
+
+		// Loopback login (desktop): the authorize URL names the child's
+		// 127.0.0.1 callback; drive it like a browser with the fixture issuer.
+		const login = spawnCli(agentDir, ["login", "kilo"], {
+			...baseEnv,
+			DISPLAY: ":0",
+			SSH_CONNECTION: undefined,
+			SSH_TTY: undefined,
+			CI: undefined,
+		});
+		const loginLines = lineReader(login.stdout);
+		const authorizeLine = await loginLines.nextLine(line => line.startsWith(`${fixture.base}/authorize?`));
+		const authorize = new URL(authorizeLine.trim());
+		const redirectUri = authorize.searchParams.get("redirect_uri") ?? "";
+		const state = authorize.searchParams.get("state") ?? "";
+		expect(redirectUri).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/callback$/);
+		const callback = await fetch(`${redirectUri}?iss=${fixture.base}&state=${state}&code=code-1`);
+		expect(callback.status).toBe(200);
+		const [loginStderr, loginCode] = await Promise.all([new Response(login.stderr).text(), login.exited]);
+		expect(loginCode, loginStderr).toBe(0);
+		expect(loginLines.seen.join("\n")).toContain("Logged in");
+		const tokenPost = fixture.requests.find(r => r.path === "/token" && r.body.includes("authorization_code"));
+		expect(new URLSearchParams(tokenPost?.body ?? "").get("code_verifier")).toBeTruthy();
+
+		// `token kilo --list` names the account with its org.
+		const list = await runToExit(spawnCli(agentDir, ["token", "kilo", "--list"], { ...baseEnv, CI: "true" }));
+		expect(list.stdout).toContain("profile@example.com (Org Nine)");
+
+		// `--force-refresh` rotates through /token and prints the new bearer.
+		const refreshed = await runToExit(
+			spawnCli(agentDir, ["token", "kilo", "--force-refresh"], { ...baseEnv, CI: "true" }),
+		);
+		const access = refreshed.stdout.trim().split("\n").at(-1) ?? "";
+		expect(access).toBe(inferenceAccess("rotated"));
+		const refreshPost = fixture.requests.find(
+			r => r.path === "/token" && r.body.includes("grant_type=refresh_token"),
+		);
+		expect(new URLSearchParams(refreshPost?.body ?? "").get("refresh_token")).toBe("rt-loopback");
+		expect(refreshPost?.authorization).toBeNull();
+
+		// Inference with the minted bearer: gateway sees the bearer, never an org header.
+		const model = buildModel({
+			id: "kilo-e2e",
+			name: "kilo-e2e",
+			api: "openai-completions",
+			provider: "kilo",
+			baseUrl: `${fixture.base}/api/v1`,
+			reasoning: false,
+			input: ["text"],
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+			contextWindow: 200_000,
+			maxTokens: 1024,
+		});
+		const answer = await complete(
+			model,
+			{ messages: [{ role: "user", content: "hi", timestamp: 0 }] },
+			{ apiKey: access },
+		);
+		expect(answer.content).toEqual([{ type: "text", text: "hi" }]);
+		const inference = fixture.requests.find(r => r.path === "/api/v1/chat/completions");
+		expect(inference?.authorization).toBe(`Bearer ${access}`);
+		expect(inference?.orgHeader).toBeNull();
+
+		// RPC logout revokes the currently stored (rotated) refresh token.
+		const rpc = spawnCli(agentDir, ["--mode", "rpc", "--no-ui"], { ...baseEnv, CI: "true" });
+		const rpcLines = lineReader(rpc.stdout);
+		rpc.stdin.write(`${JSON.stringify({ id: 1, type: "get_logout_accounts", providerId: "kilo" })}\n`);
+		await rpc.stdin.flush();
+		const accountsLine = await rpcLines.nextLine(line => line.includes('"id":1') || line.includes('"id": 1'));
+		const accounts = JSON.parse(accountsLine) as { data?: { accounts?: Array<{ credentialId: number }> } };
+		const credentialId = accounts.data?.accounts?.[0]?.credentialId;
+		expect(credentialId).toBeTypeOf("number");
+		rpc.stdin.write(`${JSON.stringify({ id: 2, type: "logout", providerId: "kilo", credentialId })}\n`);
+		await rpc.stdin.flush();
+		const logoutLine = await rpcLines.nextLine(line => line.includes('"id":2') || line.includes('"id": 2'));
+		expect(logoutLine).toContain('"success":true');
+		rpc.kill("SIGKILL");
+		await rpc.exited;
+
+		const revoke = fixture.requests.find(r => r.path === "/revoke");
+		expect(revoke).toBeTruthy();
+		expect(new URLSearchParams(revoke?.body ?? "").get("token")).toBe("rt-rotated");
+		expect(revoke?.authorization).toBeNull();
+		expect(revoke?.body).not.toContain(access);
+	}, 240_000);
+
+	it("uses the device flow over SSH (no loopback callback advertised)", async () => {
+		const fixture = startFixture();
+		const root = TempDir.createSync("omp-kilo-e2e-ssh-");
+		const agentDir = root.join("agent");
+		cleanup = async () => {
+			fixture.server.stop(true);
+			await root.remove();
+		};
+		const proc = spawnCli(agentDir, ["login", "kilo"], {
+			PI_CODING_AGENT_DIR: agentDir,
+			OMP_KILO_UTS_BASE_URL: fixture.base,
+			OMP_KILO_GATEWAY_BASE_URL: `${fixture.base}/api/v1`,
+			PI_TEST_RUNTIME: "1",
+			NO_COLOR: "1",
+			SSH_CONNECTION: "203.0.113.1 22",
+			DISPLAY: undefined,
+			CI: undefined,
+		});
+		const done = await runToExit(proc);
+		expect(done.stdout).toContain(`${fixture.base}/device`);
+		expect(done.stdout).toContain("Enter code: ABCD-EFGH");
+		expect(done.stdout).toContain("Logged in");
+		expect(fixture.requests.some(r => r.path === "/device_authorization")).toBe(true);
+		expect(fixture.requests.some(r => r.body.includes("device_code"))).toBe(true);
+	}, 180_000);
+});

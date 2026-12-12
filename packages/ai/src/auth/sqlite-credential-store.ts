@@ -29,7 +29,12 @@ import {
 	readCredentialMasterKey,
 	storeCredentialMasterKey,
 } from "./credential-cipher";
-import type { AuthCredentialStore, CredentialRefreshLeaseFence, CredentialRefreshLeaseHolder } from "./store";
+import type {
+	AuthCredentialStore,
+	CredentialRefreshLeaseFence,
+	CredentialRefreshLeaseHolder,
+	RefreshCheckpointReservation,
+} from "./store";
 import type {
 	AuthCredential,
 	DisabledCredentialSummary,
@@ -287,8 +292,24 @@ function resolveProviderCredentialIdentityKey(orgScoped: boolean, identifiers: s
  * `email:<address>|org:<id>` for org-scoped providers. `null` for an API key or
  * an OAuth credential without any account, email, project, or org identity.
  */
+/**
+ * Stable identity key for a UTS Kilo login: the JWT `sub` (and `org` when an
+ * organization login was chosen), independent of email. Legacy Kilo rows
+ * (`refresh: ""`, no UTS grant) never take this key, so they stay separate.
+ */
+export function utsKiloIdentityKey(provider: string, credential: AuthCredential): string | null {
+	if (provider !== "kilo" || credential.type !== "oauth") return null;
+	if (!credential.refresh || credential.refresh === "__remote__") return null;
+	const sub = normalizeStoredAccountId(credential.accountId);
+	if (!sub) return null;
+	const org = normalizeStoredAccountId(credential.orgId);
+	return org ? `account:${sub}|org:${org}` : `account:${sub}`;
+}
+
 export function resolveCredentialIdentityKey(provider: string, credential: AuthCredential): string | null {
 	if (credential.type === "api_key") return null;
+	const utsKey = utsKiloIdentityKey(provider, credential);
+	if (utsKey !== null) return utsKey;
 	// Explicit fields precede token claims of the same kind. When the policy's
 	// preferred field is present no JWT claim can change the resulting key.
 	const orgScoped = authPolicyFor(provider)?.orgScopedIdentity === true;
@@ -342,6 +363,10 @@ export function matchesReplacementCredential(
 			return existingToken !== undefined && existingToken === incomingToken;
 		}
 		return false;
+	}
+	const utsKey = utsKiloIdentityKey(provider, incoming);
+	if (utsKey !== null) {
+		return existingIdentityKey === utsKey || utsKiloIdentityKey(provider, existing) === utsKey;
 	}
 	const incomingIdentifiers = extractOAuthCredentialIdentifiers(incoming);
 	const incomingIdentityKey = resolveProviderCredentialIdentityKey(
@@ -550,6 +575,9 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#releaseCredentialRefreshLeaseStmt: Statement;
 	#getCredentialStateStmt: Statement;
 	#holdsCredentialRefreshLeaseStmt: Statement;
+	#getRefreshCheckpointStmt: Statement;
+	#upsertRefreshCheckpointStmt: Statement;
+	#clearRefreshCheckpointStmt: Statement;
 	#credentialBlockReconcileAfter: Map<string, number> = new Map();
 	#insertUsageHistoryStmt: Statement;
 	#lastUsageHistoryStmt: Statement;
@@ -566,6 +594,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		this.#cipher = options.cipher;
 		this.#encrypt = options.encrypt === true && options.cipher !== undefined;
 		this.#initializeSchema();
+		SqliteAuthCredentialStore.#ensureAuthRefreshCheckpointsTable(this.#db);
 		this.#dataVersion = this.#readDataVersion();
 		this.#authRevision = this.#readAuthRevision();
 		this.#localAuthRevision = this.#readLocalAuthRevision();
@@ -667,6 +696,18 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			);
 			this.#holdsCredentialRefreshLeaseStmt = prepare(
 				"SELECT 1 FROM auth_credential_refresh_leases WHERE credential_id = ? AND owner = ? AND expires_at_ms > ?",
+			);
+			this.#getRefreshCheckpointStmt = prepare(
+				"SELECT fingerprint, state, retry_after_ms FROM auth_refresh_checkpoints WHERE credential_id = ?",
+			);
+			this.#upsertRefreshCheckpointStmt = prepare(
+				`INSERT INTO auth_refresh_checkpoints (credential_id, fingerprint, state, retry_after_ms, owner, updated_at)
+				VALUES (?, ?, ?, ?, ?, ${SQLITE_NOW_EPOCH})
+				ON CONFLICT(credential_id) DO UPDATE SET fingerprint = excluded.fingerprint, state = excluded.state,
+					retry_after_ms = excluded.retry_after_ms, owner = excluded.owner, updated_at = excluded.updated_at`,
+			);
+			this.#clearRefreshCheckpointStmt = prepare(
+				"DELETE FROM auth_refresh_checkpoints WHERE credential_id = ? AND fingerprint = ?",
 			);
 			this.#insertUsageHistoryStmt = prepare(
 				"INSERT INTO usage_history (recorded_at, provider, account_key, email, account_id, limit_id, label, window_label, used_fraction, status, resets_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1048,6 +1089,19 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			);
 			return 0;
 		}
+	}
+
+	static #ensureAuthRefreshCheckpointsTable(db: Database): void {
+		db.run(`
+			CREATE TABLE IF NOT EXISTS auth_refresh_checkpoints (
+				credential_id INTEGER PRIMARY KEY,
+				fingerprint TEXT NOT NULL,
+				state TEXT NOT NULL,
+				retry_after_ms INTEGER,
+				owner TEXT NOT NULL,
+				updated_at INTEGER NOT NULL
+			);
+		`);
 	}
 
 	static #ensureAuthCredentialRefreshLeasesTable(db: Database): void {
@@ -1490,6 +1544,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 
 	#createAuthCredentialRefreshLeasesTable(): void {
 		SqliteAuthCredentialStore.#ensureAuthCredentialRefreshLeasesTable(this.#db);
+		SqliteAuthCredentialStore.#ensureAuthRefreshCheckpointsTable(this.#db);
 	}
 
 	#migrateAuthSchema(fromVersion: number): void {
@@ -2291,6 +2346,63 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		} catch {
 			// Ignore lease release failures; expired leases are stealable.
 		}
+	}
+
+	/**
+	 * Reserve one strict single-use refresh token for exchange, durably and
+	 * atomically. A different fingerprint supersedes the old checkpoint (its
+	 * rotation committed and persisted a successor); the same fingerprint in
+	 * `reserved` state is an unresolved reservation whose token may already
+	 * be spent, so it blocks instead of allowing a replay.
+	 */
+	reserveRefreshCheckpoint(
+		credentialId: number,
+		refreshFingerprint: string,
+		owner: string,
+		nowMs: number,
+	): RefreshCheckpointReservation {
+		const reserve = this.#db.transaction(() => {
+			const row = this.#getRefreshCheckpointStmt.get(credentialId) as
+				| { fingerprint: string; state: string; retry_after_ms: number | null }
+				| undefined;
+			if (!row || row.fingerprint !== refreshFingerprint) {
+				this.#upsertRefreshCheckpointStmt.run(credentialId, refreshFingerprint, "reserved", null, owner);
+				return { state: "reserved" } as RefreshCheckpointReservation;
+			}
+			if (row.state === "blocked") return { state: "blocked" } as RefreshCheckpointReservation;
+			if (row.state === "retry" && row.retry_after_ms !== null && row.retry_after_ms > nowMs) {
+				return { state: "retry", retryAfterMs: row.retry_after_ms - nowMs } as RefreshCheckpointReservation;
+			}
+			if (row.state === "retry") {
+				this.#upsertRefreshCheckpointStmt.run(credentialId, refreshFingerprint, "reserved", null, owner);
+				return { state: "reserved" } as RefreshCheckpointReservation;
+			}
+			return { state: "blocked" } as RefreshCheckpointReservation;
+		});
+		return reserve.immediate();
+	}
+
+	recordRefreshCheckpointRetry(
+		credentialId: number,
+		refreshFingerprint: string,
+		retryAfterMs: number,
+		nowMs: number,
+	): void {
+		this.#upsertRefreshCheckpointStmt.run(
+			credentialId,
+			refreshFingerprint,
+			"retry",
+			nowMs + Math.max(0, retryAfterMs),
+			"refresh",
+		);
+	}
+
+	blockRefreshCheckpoint(credentialId: number, refreshFingerprint: string): void {
+		this.#upsertRefreshCheckpointStmt.run(credentialId, refreshFingerprint, "blocked", null, "refresh");
+	}
+
+	clearRefreshCheckpoint(credentialId: number, refreshFingerprint: string): void {
+		this.#clearRefreshCheckpointStmt.run(credentialId, refreshFingerprint);
 	}
 
 	recordUsageSnapshots(entries: UsageHistoryEntry[]): void {

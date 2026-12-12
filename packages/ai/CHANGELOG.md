@@ -8,6 +8,7 @@
 
 ### Changed
 
+- Kilo Gateway sign-in now uses UTS OAuth: Personal and organization logins coexist, tokens rotate on refresh, and Disconnect revokes the login at UTS. Headless hosts sign in with a device code (`omp login kilo-device`). `omp token kilo` refreshes an expiring bearer before printing it; a models.yml `!omp token kilo` command value stays cached for that omp process (a 401 retry re-runs it).
 - Google AI Ultra usage now reports one shared monthly allowance per account, with each model's share of usage.
 - `resolveModelServiceTier` degrades an `ultrafast` family selection to `priority` on a model that cannot send Ultrafast but realizes Fast
 

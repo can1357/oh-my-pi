@@ -17,7 +17,7 @@ function nonEmpty(value: string | undefined): string | undefined {
 	return trimmed && trimmed.length > 0 ? trimmed : undefined;
 }
 
-function oauthLabel(row: StoredAuthCredential): string {
+function oauthLabel(row: StoredAuthCredential, kilo = false): string {
 	const credential = row.credential;
 	if (credential.type !== "oauth") return `API key #${row.id}`;
 	const base =
@@ -29,6 +29,11 @@ function oauthLabel(row: StoredAuthCredential): string {
 	// Two subscriptions (orgs) can share one email — the org is the only
 	// user-visible way to tell which row a logout will remove.
 	const org = nonEmpty(credential.orgName) ?? nonEmpty(credential.orgId);
+	if (kilo) {
+		// UTS Kilo logins are bound per account+org: show email or account ID
+		// with the org name/ID, or Personal when the login chose no org.
+		return org && org !== base ? `${base} (${org})` : `${base} (Personal)`;
+	}
 	return org && org !== base ? `${base} (${org})` : base;
 }
 
@@ -101,11 +106,16 @@ export function toLogoutAccounts(
 						? { manage: { label: policy.manageLabel ?? "Manage access", url: policy.manageUrl } }
 						: {}),
 				};
+	const kilo = provider === "kilo" || loginProvider === "kilo" || loginProvider === "kilo-device";
 	return credentials
 		.map(row => {
 			const credential = row.credential;
 			const linked = credential.type === "oauth" && connection !== undefined;
-			const label = linked ? (nonEmpty(credential.email) ?? "Account") : oauthLabel(row);
+			const label = kilo
+				? oauthLabel(row, true)
+				: linked
+					? (nonEmpty(credential.email) ?? "Account")
+					: oauthLabel(row);
 			const detail = linked
 				? providerAccessOff(loginProvider, credential.scope)
 					? `Connected · ${connectedProviderName(loginProvider)} off`
