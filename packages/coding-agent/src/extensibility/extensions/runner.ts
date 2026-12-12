@@ -768,6 +768,16 @@ export class ExtensionRunner {
 	#pendingMcpNotifications: Array<Omit<McpNotificationEvent, "type">> = [];
 
 	/**
+	 * Latest `mcp_tools_refreshed` tool names received via {@link emitMcpToolsRefreshed}
+	 * before {@link initialize} has run. Only the newest refresh matters, so one slot is
+	 * enough. Replayed once in {@link initialize}.
+	 */
+	#pendingMcpToolsRefreshed: string[] | undefined;
+	/** Aborted by {@link cancelMcpToolsRefreshed}; skips `mcp_tools_refreshed` deliveries not yet started. */
+	#mcpToolsRefreshedCancel = new AbortController();
+	#mcpToolsRefreshedDeliveries = 0;
+
+	/**
 	 * Timers scheduled by extensions through the sanctioned `ctx.setInterval` /
 	 * `ctx.setTimeout` helpers. Callbacks run with the same isolation as handler
 	 * dispatch — a throw is logged and routed through {@link onError} instead of
@@ -1139,6 +1149,22 @@ export class ExtensionRunner {
 				});
 			}
 		});
+
+		// Replay the last MCP tool refresh that ran before initialize, with the same ordering.
+		// The snapshot stays in the field until the microtask runs: a newer refresh emitted
+		// before then clears it, so the older tool names never reach handlers last.
+		if (this.#pendingMcpToolsRefreshed) {
+			queueMicrotask(() => {
+				const pendingMcpToolNames = this.#pendingMcpToolsRefreshed;
+				this.#pendingMcpToolsRefreshed = undefined;
+				if (!pendingMcpToolNames) return;
+				this.#deliverMcpToolsRefreshed(pendingMcpToolNames).catch((error: unknown) => {
+					logger.warn("mcp_tools_refreshed handler threw during initialize flush", {
+						error: error instanceof Error ? error.message : String(error),
+					});
+				});
+			});
+		}
 	}
 
 	/**
@@ -1190,6 +1216,52 @@ export class ExtensionRunner {
 			return;
 		}
 		await this.emit({ type: "mcp_notification", ...event });
+	}
+
+	/**
+	 * Report the MCP tools the manager now provides to extension handlers.
+	 *
+	 * Before {@link initialize}, extension actions such as `getActiveTools` throw, so
+	 * the newest tool names are held and replayed once initialize wires the runtime.
+	 */
+	async emitMcpToolsRefreshed(toolNames: ReadonlySet<string>): Promise<void> {
+		if (!this.hasHandlers("mcp_tools_refreshed")) return;
+		if (!this.#initialized) {
+			this.#pendingMcpToolsRefreshed = [...toolNames];
+			return;
+		}
+		this.#pendingMcpToolsRefreshed = undefined;
+		await this.#deliverMcpToolsRefreshed([...toolNames]);
+	}
+
+	async #deliverMcpToolsRefreshed(toolNames: string[]): Promise<void> {
+		this.#mcpToolsRefreshedDeliveries++;
+		try {
+			await this.#emitTo(
+				this.extensions,
+				{ type: "mcp_tools_refreshed", toolNames },
+				this.#mcpToolsRefreshedCancel.signal,
+			);
+		} finally {
+			this.#mcpToolsRefreshedDeliveries--;
+		}
+	}
+
+	/**
+	 * Drops `mcp_tools_refreshed` deliveries that no handler has started yet: the
+	 * snapshot held for the initialize replay, and each extension still waiting for
+	 * its turn. A handler that already started runs to completion.
+	 *
+	 * @returns whether a delivery was pending, so the caller can report the tools later.
+	 */
+	cancelMcpToolsRefreshed(): boolean {
+		const pending = this.#mcpToolsRefreshedDeliveries > 0 || this.#pendingMcpToolsRefreshed !== undefined;
+		this.#pendingMcpToolsRefreshed = undefined;
+		if (this.#mcpToolsRefreshedDeliveries > 0) {
+			this.#mcpToolsRefreshedCancel.abort();
+			this.#mcpToolsRefreshedCancel = new AbortController();
+		}
+		return pending;
 	}
 
 	/** Emits a session stop pass that can be cancelled with the active settle signal. */
@@ -2461,9 +2533,14 @@ export class ExtensionRunner {
 		return result;
 	}
 
+	/**
+	 * `cancel` skips each extension whose delivery turn arrives after it aborts;
+	 * a handler that already started runs to completion.
+	 */
 	async #emitTo<TEvent extends RunnerEmitEvent>(
 		extensions: readonly Extension[],
 		event: TEvent,
+		cancel?: AbortSignal,
 	): Promise<RunnerEmitResult<TEvent>> {
 		// Defer the per-event context allocation (and the Promise.race/Bun.sleep
 		// timeout machinery) to the first matching handler. Streaming sessions emit
@@ -2504,6 +2581,10 @@ export class ExtensionRunner {
 						event: event.type,
 						timeoutMs,
 					});
+				}
+				if (cancel?.aborted) {
+					turn?.release();
+					continue;
 				}
 				ctx ??= this.createContext();
 
