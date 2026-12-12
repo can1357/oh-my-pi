@@ -293,6 +293,8 @@ pub(super) fn set_combo(
 	}
 	// SAFETY: GetDlgCtrlID reads the native control's identifier.
 	let id = unsafe { GetDlgCtrlID(hwnd) } as u32 & 0xffff;
+	// After the reads, whose handlers run app code, and before a write.
+	let enabled_root = || super::window::ensure_window_enabled(super::window::root(hwnd), "written");
 	match plan(enabled, style, candidate_index) {
 		ComboPlan::Refuse => Err(failed()),
 		ComboPlan::NoItem => Err(DesktopError::ax_failed(
@@ -300,6 +302,7 @@ pub(super) fn set_combo(
 			 was written",
 		)),
 		ComboPlan::Select(index) => {
+			enabled_root()?;
 			writing.set(true);
 			if send(hwnd, CB_SETCURSEL, index, 0)? != index as isize {
 				return Err(failed());
@@ -344,6 +347,7 @@ pub(super) fn set_combo(
 					"the combo box edit is disabled or read-only; nothing was written",
 				));
 			}
+			enabled_root()?;
 			// Typed text that matches no item leaves the combo with no list
 			// selection; without this the app reads the previously selected item
 			// next to the new text. Clearing the selection also empties the edit,
@@ -472,6 +476,8 @@ pub(super) fn set_edit(
 	if multiline && (style & WS_CHILD == 0 || parent.is_null()) {
 		return Err(unsent("the multi-line text field has no control parent to notify"));
 	}
+	// After the reads, whose handlers run app code.
+	super::window::ensure_window_enabled(super::window::root(hwnd), "written")?;
 	control::check()?;
 	if send(hwnd, WM_SETTEXT, 0, wide.as_ptr() as isize, true)? == 0 {
 		return Err(DesktopError::ax_failed(
@@ -805,11 +811,11 @@ mod tests {
 	fn edit_values_are_written_without_focus_and_refused_when_read_only() {
 		use windows_sys::Win32::UI::{
 			Controls::{EM_GETMODIFY, EM_SETREADONLY},
-			Input::KeyboardAndMouse::GetFocus,
+			Input::KeyboardAndMouse::{EnableWindow, GetFocus},
 			WindowsAndMessaging::{
 				CreateWindowExW, DestroyWindow, EN_CHANGE, ES_AUTOHSCROLL, ES_MULTILINE, ES_NUMBER,
-				ES_UPPERCASE, GWLP_USERDATA, GWLP_WNDPROC, GetWindowTextW, SendMessageW,
-				SetWindowLongPtrW, WM_SETTEXT, WNDPROC, WS_CHILD, WS_OVERLAPPED,
+				ES_UPPERCASE, GWLP_USERDATA, GWLP_WNDPROC, GetWindowTextW, SendMessageW, SetParent,
+				SetWindowLongPtrW, WM_SETTEXT, WNDPROC, WS_CHILD, WS_OVERLAPPED, WS_POPUP,
 			},
 		};
 
@@ -929,6 +935,34 @@ mod tests {
 				.to_string();
 			assert!(error.contains("nothing was written"), "{error}");
 			assert_eq!(read(edit), "new value");
+			// Behind a modal dialog: its owner is disabled, the field is not; a
+			// field in the dialog, a window the owner owns, is still written.
+			let behind = child(ES_AUTOHSCROLL);
+			let dialog = CreateWindowExW(
+				0,
+				wide("STATIC").as_ptr(),
+				wide("").as_ptr(),
+				WS_POPUP,
+				0,
+				0,
+				100,
+				100,
+				parent,
+				std::ptr::null_mut(),
+				std::ptr::null_mut(),
+				std::ptr::null(),
+			);
+			let inside = child(ES_AUTOHSCROLL);
+			assert!(!dialog.is_null());
+			assert_eq!(SetParent(inside, dialog), parent);
+			EnableWindow(parent, 0);
+			let error = set_edit(behind, "other", true, Some(false)).unwrap_err();
+			assert_eq!(error.code, crate::desktop::error::ErrorCode::InputFailed, "{error}");
+			assert_eq!(read(behind), "old");
+			set_edit(inside, "other", true, Some(false)).unwrap();
+			assert_eq!(read(inside), "other");
+			EnableWindow(parent, 1);
+			DestroyWindow(dialog);
 			// The control changes what it stores; when UI Automation cannot say
 			// the field is unprotected, the mismatch is reported without its text.
 			let upper = child(ES_UPPERCASE);
@@ -1169,9 +1203,9 @@ mod tests {
 				ICC_USEREX_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
 			},
 			WindowsAndMessaging::{
-				CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWN, CBS_HASSTRINGS,
-				CreateWindowExW, DestroyWindow, GWLP_WNDPROC, GetWindowTextW, SendMessageW,
-				SetWindowLongPtrW, WNDPROC, WS_CHILD, WS_OVERLAPPED,
+				CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWN, CBS_DROPDOWNLIST,
+				CBS_HASSTRINGS, CreateWindowExW, DestroyWindow, GWLP_WNDPROC, GetWindowTextW,
+				SendMessageW, SetWindowLongPtrW, WNDPROC, WS_CHILD, WS_OVERLAPPED,
 			},
 		};
 		let wide = |text: &str| text.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
@@ -1234,6 +1268,34 @@ mod tests {
 			assert!(error.contains("\"green\""), "{error}");
 			assert_eq!(ITEM_NAME_READS.with(|count| count.get()), 0);
 			assert_eq!(SendMessageW(hwnd, CB_GETCURSEL, 0, 0), 1);
+			// Behind a modal dialog: its owner is disabled, the combo box is not.
+			windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(parent, 0);
+			for (text, arm) in [("red", "select"), ("purple", "edit")] {
+				let error = set_combo(hwnd, text, true, false).unwrap_err();
+				assert_eq!(error.code, crate::desktop::error::ErrorCode::InputFailed, "{arm}: {error}");
+				assert_eq!(SendMessageW(hwnd, CB_GETCURSEL, 0, 0), 1, "{arm}");
+			}
+			// A refusal that writes nothing keeps its own error there.
+			let list = CreateWindowExW(
+				0,
+				combo.as_ptr(),
+				empty.as_ptr(),
+				WS_CHILD | (CBS_DROPDOWNLIST | CBS_HASSTRINGS) as u32,
+				0,
+				0,
+				100,
+				200,
+				parent,
+				8 as _,
+				std::ptr::null_mut(),
+				std::ptr::null(),
+			);
+			SendMessageW(list, CB_ADDSTRING, 0, wide("red").as_ptr() as isize);
+			let error = set_combo(list, "purple", true, false).unwrap_err();
+			assert_eq!(error.code, crate::desktop::error::ErrorCode::AxFailed, "{error}");
+			assert!(error.message.contains("no matching item"), "{error}");
+			assert_eq!(SendMessageW(list, CB_GETCURSEL, 0, 0), -1);
+			windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow(parent, 1);
 			SendMessageW(info.hwndItem, windows_sys::Win32::UI::Controls::EM_SETREADONLY, 1, 0);
 			let error = set_combo(combo_target(info.hwndItem), "purple", true, false).unwrap_err();
 			assert!(error.to_string().contains("read-only"));
