@@ -1242,7 +1242,7 @@ impl LegacyPress {
 		if !legacy_window(root) {
 			return Err(refusal);
 		}
-		window::ensure_root_enabled(root, "pressed")?;
+		window::ensure_window_enabled(root, "pressed")?;
 		control::check()?;
 		control::dispatching()?;
 		self.action.do_default_action().map_err(ax_error)?;

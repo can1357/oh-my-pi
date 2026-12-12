@@ -82,18 +82,17 @@ pub(super) fn root(hwnd: HWND) -> HWND {
 	if root.is_null() { hwnd } else { root }
 }
 
-/// Refuses `hwnd` when its top-level window is disabled: a modal dialog, for
-/// one, disables its owner, not the controls in it, which still read enabled.
-/// `undone` names what was not done ("pressed", "written").
-pub(super) fn ensure_root_enabled(hwnd: HWND, undone: &str) -> CoreResult<()> {
-	let root = root(hwnd);
+/// Refuses a control's top-level `window` when it is disabled: a modal dialog,
+/// for one, disables its owner, not the controls in it, which still read
+/// enabled. `undone` names what was not done ("pressed", "written").
+pub(super) fn ensure_window_enabled(window: HWND, undone: &str) -> CoreResult<()> {
 	// SAFETY: IsWindowEnabled only queries the handle.
-	if unsafe { IsWindowEnabled(root) } != 0 {
+	if unsafe { IsWindowEnabled(window) } != 0 {
 		return Ok(());
 	}
 	Err(DesktopError::input_failed(format!(
 		"window {} is disabled (behind a dialog, for instance); nothing was {undone}",
-		root.expose_provenance()
+		window.expose_provenance()
 	)))
 }
 
