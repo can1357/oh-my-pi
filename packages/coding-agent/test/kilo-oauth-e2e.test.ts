@@ -109,7 +109,8 @@ function startFixture() {
 							name: "Kilo OAuth Fixture",
 							context_length: 200_000,
 							max_completion_tokens: 1024,
-							pricing: { unit: "per_token", prompt: 0, completion: 0 },
+							top_provider: { context_length: 200_000, max_completion_tokens: 1024 },
+							pricing: { prompt: "0", completion: "0" },
 						},
 					],
 				});
@@ -480,7 +481,7 @@ describe.skipIf(process.platform === "win32")("kilo UTS CLI end-to-end", () => {
 		// and no bearer is passed to the child; the fixture sees the fresh
 		// inference bearer, the fixture model, and no organization header.
 		const answer = await runToExit(
-			spawnCli(agentDir, ["-p", "--provider", "kilo", "--model", "kilo-oauth-fixture", "hi"], {
+			spawnCli(agentDir, ["-p", "--no-session", "--provider", "kilo", "--model", "kilo-oauth-fixture", "hi"], {
 				...baseEnv,
 				CI: "true",
 				PI_TEST_RUNTIME: "0",
