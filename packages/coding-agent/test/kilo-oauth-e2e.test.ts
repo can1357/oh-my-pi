@@ -9,7 +9,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { readLines, TempDir } from "@oh-my-pi/pi-utils";
 import { startTestBroker } from "./helpers/t-coding-agen-41";
 
 const cliEntry = path.resolve(import.meta.dir, "../src/cli.ts");
@@ -132,11 +132,10 @@ function startFixture() {
 	return { server, requests, base: serverBase };
 }
 
-/** Line-buffered stdout reader for a spawned child. */
+/** Line-buffered stdout reader for a spawned child, backed by the shared `readLines` utility. */
 function lineReader(stream: ReadableStream<Uint8Array>) {
 	const lines: string[] = [];
 	const seen: string[] = [];
-	let buffer = "";
 	let streamError: Error | undefined;
 	const decoder = new TextDecoder("utf-8");
 	const waiters: Array<{
@@ -156,17 +155,9 @@ function lineReader(stream: ReadableStream<Uint8Array>) {
 	};
 	void (async () => {
 		try {
-			for await (const chunk of stream) {
-				buffer += decoder.decode(chunk, { stream: true });
-				let newline = buffer.indexOf("\n");
-				while (newline >= 0) {
-					deliver(buffer.slice(0, newline).replace(/\r$/, ""));
-					buffer = buffer.slice(newline + 1);
-					newline = buffer.indexOf("\n");
-				}
+			for await (const rawLine of readLines(stream)) {
+				deliver(decoder.decode(rawLine).replace(/\r$/, ""));
 			}
-			buffer += decoder.decode();
-			if (buffer.length > 0) deliver(buffer.replace(/\r$/, ""));
 		} catch (error) {
 			streamError = error instanceof Error ? error : new Error(String(error));
 		}
