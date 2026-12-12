@@ -6,9 +6,12 @@
 
 - The terminal `chart` painter draws `line` and `area` charts and `scatter` plots in braille, and bars of several series as grouped or stacked horizontal rows, with a value axis, a legend, and a color and marker per series ([#22733](https://github.com/can1357/oh-my-pi/pull/22733) by [@Xytronix](https://github.com/Xytronix))
 
+## [19.6.0] - 2026-12-12
+
 ### Changed
 
 - Persistent thinking now uses a single infinity symbol in the Unicode and Nerd Font presets.
+
 ### Fixed
 
 - Fixed long sessions in Tern losing recent prompts and replies while keeping old tool cards ([#22592](https://github.com/can1357/oh-my-pi/pull/22592) by [@kevcube](https://github.com/kevcube)).
