@@ -674,7 +674,15 @@ export class KeyCascade implements KeysApi {
 			provenance.record(resolved);
 			return resolved;
 		};
-		return async ({ lastChance, error, signal, previousKey, serviceTier, exactCredentialId, rejectedAccessToken: ctxRejected }) => {
+		return async ({
+			lastChance,
+			error,
+			signal,
+			previousKey,
+			serviceTier,
+			exactCredentialId,
+			rejectedAccessToken: ctxRejected,
+		}) => {
 			const rejectedAccessToken = ctxRejected ?? provenance.accessFor(previousKey);
 			if (error === undefined) {
 				return resolve({ signal, serviceTier });

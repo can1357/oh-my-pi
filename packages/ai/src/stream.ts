@@ -1027,7 +1027,7 @@ function streamSimpleRequest<TApi extends Api>(
 					tagWithheldTier(result);
 					outer.end(result);
 				}
-				} catch (error) {
+			} catch (error) {
 				if (
 					!emittedReplayUnsafeEvent &&
 					isRetryableUpstreamError(

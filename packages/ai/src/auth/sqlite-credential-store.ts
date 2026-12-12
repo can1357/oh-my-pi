@@ -716,9 +716,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 				`UPDATE auth_refresh_checkpoints SET retry_after_ms = ?
 				WHERE credential_id = ? AND fingerprint = ? AND owner = ? AND retry_after_ms IS NULL`,
 			);
-			this.#deleteRefreshCheckpointStmt = prepare(
-				"DELETE FROM auth_refresh_checkpoints WHERE credential_id = ?",
-			);
+			this.#deleteRefreshCheckpointStmt = prepare("DELETE FROM auth_refresh_checkpoints WHERE credential_id = ?");
 			this.#insertUsageHistoryStmt = prepare(
 				"INSERT INTO usage_history (recorded_at, provider, account_key, email, account_id, limit_id, label, window_label, used_fraction, status, resets_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
 			);
@@ -2427,7 +2425,13 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 		// immediate transaction begins makes the commit itself FULL.
 		const previous = this.#db.query("PRAGMA synchronous").get() as { synchronous?: number } | null;
 		const previousName =
-			previous?.synchronous === 0 ? "OFF" : previous?.synchronous === 2 ? "FULL" : previous?.synchronous === 3 ? "EXTRA" : "NORMAL";
+			previous?.synchronous === 0
+				? "OFF"
+				: previous?.synchronous === 2
+					? "FULL"
+					: previous?.synchronous === 3
+						? "EXTRA"
+						: "NORMAL";
 		this.#db.run("PRAGMA synchronous=FULL");
 		try {
 			return reserve.immediate();

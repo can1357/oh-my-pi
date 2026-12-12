@@ -103,7 +103,6 @@ function tokenFingerprint(token: unknown): string {
 	return new Bun.CryptoHasher("sha256").update(token).digest("hex").slice(0, 8);
 }
 
-
 function retryAfterMsOf(error: unknown): number | undefined {
 	if (error instanceof Error && "retryAfterMs" in error) {
 		const value = error.retryAfterMs;
@@ -783,8 +782,7 @@ export class OAuthRefresher {
 			// to leak and no backstop rejection is left unhandled; the outer
 			// `finally` still leaves the lease.
 			const checkpointStore = this.#deps.store;
-			const strictSingleUse =
-				provider === "kilo" && current.refresh.length > 0 && current.refresh !== "__remote__";
+			const strictSingleUse = provider === "kilo" && current.refresh.length > 0 && current.refresh !== "__remote__";
 			// A local Kilo exchange with a real refresh token must hold a live
 			// lease and the durable reservation capability; missing either must
 			// never fall through to an unshared POST. Broker/lent sentinel rows

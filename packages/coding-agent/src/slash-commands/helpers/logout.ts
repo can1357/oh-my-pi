@@ -43,7 +43,9 @@ function oauthLabel(row: StoredAuthCredential, kilo = false): string {
 		// named "Personal" never collide, and duplicate org names stay distinct.
 		if (credential.refresh.length === 0) return `${base} (legacy)`;
 		if (orgId !== undefined) {
-			return orgName !== undefined ? `${base} (Organization: ${orgName} [${orgId}])` : `${base} (Organization: [${orgId}])`;
+			return orgName !== undefined
+				? `${base} (Organization: ${orgName} [${orgId}])`
+				: `${base} (Organization: [${orgId}])`;
 		}
 		if (orgName !== undefined) return `${base} (Organization: ${orgName})`;
 		return `${base} (Personal)`;
@@ -129,8 +131,7 @@ export function toLogoutAccounts(
 			// shared broker credential for every client. Direct/stale logout
 			// by id is rejected in `logoutCredential` with the manage URL.
 			if (kilo && credential.type === "oauth" && credential.refresh === REMOTE_REFRESH_SENTINEL) return [];
-			const legacyKilo =
-				kilo && credential.type === "oauth" && credential.refresh.length === 0;
+			const legacyKilo = kilo && credential.type === "oauth" && credential.refresh.length === 0;
 			// Only a real local UTS grant (a refresh token this client holds)
 			// may offer Disconnect; a refresh-less legacy row gets the plain
 			// local Sign out and never calls `/revoke`.
@@ -211,11 +212,7 @@ export async function logoutCredential(
 	// Broker/lent Kilo rows are never removed from here: `removeById` would
 	// forward a broker-wide disable. Reject before either removal call and
 	// point at the UTS manage page.
-	if (
-		kiloRow &&
-		row?.credential.type === "oauth" &&
-		row.credential.refresh === REMOTE_REFRESH_SENTINEL
-	) {
+	if (kiloRow && row?.credential.type === "oauth" && row.credential.refresh === REMOTE_REFRESH_SENTINEL) {
 		const manageUrl = authPolicyFor(loginProvider)?.manageUrl ?? authPolicyFor(provider)?.manageUrl;
 		return {
 			removed: false,

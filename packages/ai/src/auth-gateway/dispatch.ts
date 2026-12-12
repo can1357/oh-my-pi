@@ -267,7 +267,15 @@ export function buildGatewayApiKeyResolver(
 	// token a 401 rejected is looked up from the bearer that request sent.
 	const provenance = createOAuthProvenance();
 	provenance.record(initialKey);
-	return async ({ lastChance, error, signal, previousKey, serviceTier, exactCredentialId, rejectedAccessToken: ctxRejected }) => {
+	return async ({
+		lastChance,
+		error,
+		signal,
+		previousKey,
+		serviceTier,
+		exactCredentialId,
+		rejectedAccessToken: ctxRejected,
+	}) => {
 		if (initialKey.apiKey === NO_AUTH_SENTINEL && initialKey.credentialId === undefined) {
 			return error === undefined ? initialKey : undefined;
 		}

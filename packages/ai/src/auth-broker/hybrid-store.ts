@@ -232,7 +232,6 @@ export class HybridAuthCredentialStore implements AuthCredentialStore, Credentia
 			this.#local.recordRefreshCheckpointRetry(-credentialId, refreshFingerprint, owner, retryAfterMs, nowMs);
 	}
 
-
 	replaceAuthCredentials(provider: string, credentials: AuthCredential[]): Promise<StoredAuthCredential[]> {
 		return this.#saveLogin(provider, store => store.replaceAuthCredentials(provider, credentials));
 	}

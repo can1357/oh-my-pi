@@ -2372,7 +2372,10 @@ export class SessionAdvisors {
 		// stated window like the primary retry loop instead of burning the
 		// runtime's three 1s retries and dropping the batch.
 		const timedRateLimit =
-			!usageLimit && !accountBoundDenial && retryAfterMs !== undefined && AIError.is(errorId, AIError.Flag.Transient);
+			!usageLimit &&
+			!accountBoundDenial &&
+			retryAfterMs !== undefined &&
+			AIError.is(errorId, AIError.Flag.Transient);
 		if (!assistantFailure && !accountPolicyDenial && !usageLimit && !timedRateLimit) return false;
 
 		const currentSelector = formatRetryFallbackSelector(currentModel, advisor.thinkingLevel);

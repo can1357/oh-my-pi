@@ -253,7 +253,9 @@ describe("kilo UTS refresh no-replay through AuthStorage", () => {
 		}
 		// The next reservation observes the persisted successor and supersedes.
 		expect(fixture.store.tryAcquireCredentialRefreshLease?.(row.id, "owner-next", Date.now() + 120_000)).toBe(true);
-		expect(fixture.store.reserveRefreshCheckpoint?.(row.id, sha256Hex("rt-rotated"), "owner-next", Date.now())).toEqual({
+		expect(
+			fixture.store.reserveRefreshCheckpoint?.(row.id, sha256Hex("rt-rotated"), "owner-next", Date.now()),
+		).toEqual({
 			state: "reserved",
 		});
 	});

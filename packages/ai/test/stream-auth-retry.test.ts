@@ -416,7 +416,10 @@ describe("streamSimple resolver auth retry", () => {
 			const attempts = provider(() =>
 				errorMessage("403 usage_limit_reached: you have hit your Kilo usage limit, insufficient_quota", 403),
 			);
-			const { contexts, result } = await run(kiloResolver(() => rowB), kiloModel);
+			const { contexts, result } = await run(
+				kiloResolver(() => rowB),
+				kiloModel,
+			);
 			expect(contexts.filter(ctx => ctx.error !== undefined)).toHaveLength(0);
 			expect(keysOf(attempts)).toEqual(["key-a"]);
 			expect(result?.stopReason).toBe("error");
@@ -439,7 +442,10 @@ describe("streamSimple resolver auth retry", () => {
 
 		it("never rotates to a sibling when the exact-row refresh fails", async () => {
 			const attempts = provider(() => errorMessage("401 unauthorized", 401));
-			const { contexts, result } = await run(kiloResolver(() => rowB), kiloModel);
+			const { contexts, result } = await run(
+				kiloResolver(() => rowB),
+				kiloModel,
+			);
 			expect(keysOf(attempts)).toEqual(["key-a"]);
 			expect(result?.stopReason).toBe("error");
 			expect(contexts.filter(ctx => ctx.error !== undefined)).toHaveLength(1);

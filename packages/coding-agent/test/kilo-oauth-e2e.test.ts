@@ -235,10 +235,7 @@ afterEach(async () => {
 		} catch {
 			// Already exited.
 		}
-		const exited = await Promise.race([
-			proc.exited.then(() => true),
-			Bun.sleep(2_000).then(() => false),
-		]);
+		const exited = await Promise.race([proc.exited.then(() => true), Bun.sleep(2_000).then(() => false)]);
 		if (!exited) {
 			try {
 				proc.kill("SIGKILL");

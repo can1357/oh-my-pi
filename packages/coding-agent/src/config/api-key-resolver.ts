@@ -73,7 +73,15 @@ export function createApiKeyResolver(
 		provenance.record(resolved);
 		return resolved;
 	};
-	return async ({ lastChance, error, signal, previousKey, serviceTier, exactCredentialId, rejectedAccessToken: ctxRejected }) => {
+	return async ({
+		lastChance,
+		error,
+		signal,
+		previousKey,
+		serviceTier,
+		exactCredentialId,
+		rejectedAccessToken: ctxRejected,
+	}) => {
 		const rejectedAccessToken = ctxRejected ?? provenance.accessFor(previousKey);
 		if (error === undefined) {
 			return resolveKey({ serviceTier });
