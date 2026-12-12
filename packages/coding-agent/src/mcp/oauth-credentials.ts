@@ -36,26 +36,46 @@ export function hasMcpAuthorizationHeader(config: MCPServerConfig): boolean {
 	return Object.keys(config.headers ?? {}).some(header => header.toLowerCase() === "authorization");
 }
 
-export function lookupMcpOAuthCredentialForServer(
-	authStorage: AuthStorage | null | undefined,
+/**
+ * The credential ids a lookup consults, in order: the auth block's explicit id (a `mcp_oauth:profile:` id only when
+ * it is this server's own), then, unless `allowUrlKeyedFallback` is false, the server URL's keyed ids.
+ */
+function mcpOAuthCredentialIdCandidates(
 	auth: MCPAuthConfig | undefined,
 	serverUrl: string | undefined,
-	options: { allowUrlKeyedFallback?: boolean } = {},
-): MCPOAuthCredentialLookup | undefined {
-	if (!authStorage) return undefined;
-	if (auth && auth.type !== "oauth") return undefined;
+	allowUrlKeyedFallback: boolean,
+): string[] {
+	if (auth && auth.type !== "oauth") return [];
 	const urlKeyedCredentialIds = mcpOAuthCredentialIdsForServerUrl(serverUrl);
+	const ids: string[] = [];
 	if (
 		auth?.credentialId &&
 		(!auth.credentialId.startsWith("mcp_oauth:profile:") || urlKeyedCredentialIds.includes(auth.credentialId))
 	) {
-		const credential = authStorage.credentials.get(auth.credentialId);
-		if (credential?.type === "oauth") {
-			return { credentialId: auth.credentialId, credential };
+		ids.push(auth.credentialId);
+	}
+	if (allowUrlKeyedFallback) {
+		for (const credentialId of urlKeyedCredentialIds) {
+			if (!ids.includes(credentialId)) ids.push(credentialId);
 		}
 	}
-	if (options.allowUrlKeyedFallback === false) return undefined;
-	for (const credentialId of urlKeyedCredentialIds) {
+	return ids;
+}
+
+/** The credential ids {@link lookupMcpOAuthCredential} consults for `config`, in order. */
+function mcpOAuthCredentialIdsForConfig(config: MCPServerConfig): string[] {
+	if (config.type !== "http" && config.type !== "sse") {
+		return mcpOAuthCredentialIdCandidates(config.auth, undefined, true);
+	}
+	// A client-supplied bearer header disables the URL-keyed fallback.
+	return mcpOAuthCredentialIdCandidates(config.auth, config.url, !hasMcpAuthorizationHeader(config));
+}
+
+function lookupFirstMcpOAuthCredential(
+	authStorage: AuthStorage,
+	credentialIds: readonly string[],
+): MCPOAuthCredentialLookup | undefined {
+	for (const credentialId of credentialIds) {
 		const credential = authStorage.credentials.get(credentialId);
 		if (credential?.type === "oauth") {
 			return { credentialId, credential };
@@ -64,18 +84,48 @@ export function lookupMcpOAuthCredentialForServer(
 	return undefined;
 }
 
+export function lookupMcpOAuthCredentialForServer(
+	authStorage: AuthStorage | null | undefined,
+	auth: MCPAuthConfig | undefined,
+	serverUrl: string | undefined,
+	options: { allowUrlKeyedFallback?: boolean } = {},
+): MCPOAuthCredentialLookup | undefined {
+	if (!authStorage) return undefined;
+	return lookupFirstMcpOAuthCredential(
+		authStorage,
+		mcpOAuthCredentialIdCandidates(auth, serverUrl, options.allowUrlKeyedFallback !== false),
+	);
+}
+
 export function lookupMcpOAuthCredential(
 	authStorage: AuthStorage | null | undefined,
 	config: MCPServerConfig,
 ): MCPOAuthCredentialLookup | undefined {
-	const auth = config.auth;
-	if (config.type !== "http" && config.type !== "sse") {
-		return lookupMcpOAuthCredentialForServer(authStorage, auth, undefined);
+	if (!authStorage) return undefined;
+	return lookupFirstMcpOAuthCredential(authStorage, mcpOAuthCredentialIdsForConfig(config));
+}
+
+/** Disable cause prefix of a stored MCP OAuth login whose refresh its authorization server definitively refused. */
+const MCP_OAUTH_REFRESH_REJECTED_CAUSE = "oauth refresh failed: ";
+
+/**
+ * Whether `config`'s server held an OAuth login that its authorization server refused on refresh, with nothing since:
+ * the newest torn-down row among the ids {@link lookupMcpOAuthCredential} consults was torn down by a refused
+ * refresh. Durable, so it holds on a retry and in every process sharing the store. Row ids grow with each login, so
+ * a newer login's removal (`/mcp logout`) supersedes it, and a newer login is an active row that lookup returns first.
+ */
+export async function isMcpOAuthLoginRefreshRejected(
+	authStorage: AuthStorage,
+	config: MCPServerConfig,
+	signal?: AbortSignal,
+): Promise<boolean> {
+	let newest: DisabledCredentialSummary | undefined;
+	for (const credentialId of mcpOAuthCredentialIdsForConfig(config)) {
+		for (const row of await authStorage.credentials.listDisabled(credentialId, signal)) {
+			if (!newest || row.id > newest.id) newest = row;
+		}
 	}
-	if (hasMcpAuthorizationHeader(config)) {
-		return lookupMcpOAuthCredentialForServer(authStorage, auth, config.url, { allowUrlKeyedFallback: false });
-	}
-	return lookupMcpOAuthCredentialForServer(authStorage, auth, config.url);
+	return newest?.cause.startsWith(MCP_OAUTH_REFRESH_REJECTED_CAUSE) === true;
 }
 
 export function selectMcpOAuthRefreshMaterial(
@@ -85,12 +135,14 @@ export function selectMcpOAuthRefreshMaterial(
 	return credential.tokenUrl ? credential : auth;
 }
 
-/** Whether `credential` can be renewed by a refresh grant: it holds a refresh token and a token endpoint is known. */
-export function canRefreshMcpOAuthCredential(
+/** What keeps `credential` from being renewed by a refresh grant, or undefined when it can be. */
+export function mcpOAuthRefreshBlocker(
 	credential: MCPStoredOAuthCredential,
 	auth: MCPAuthConfig | undefined,
-): boolean {
-	return Boolean(credential.refresh && selectMcpOAuthRefreshMaterial(credential, auth)?.tokenUrl);
+): "refresh_token" | "token_endpoint" | undefined {
+	if (!credential.refresh) return "refresh_token";
+	if (!selectMcpOAuthRefreshMaterial(credential, auth)?.tokenUrl) return "token_endpoint";
+	return undefined;
 }
 
 /**
@@ -197,7 +249,7 @@ export async function refreshStoredManagedMcpOAuthCredential(
 		credentialFromRow: credential => credential,
 		forceRefresh: opts.forceRefresh,
 		refreshSkewMs: 5 * 60_000,
-		canRefresh: current => canRefreshMcpOAuthCredential(current, opts.auth),
+		canRefresh: current => mcpOAuthRefreshBlocker(current, opts.auth) === undefined,
 		refresh: (current, signal) =>
 			current.refresh === REMOTE_REFRESH_SENTINEL
 				? refreshBrokeredMcpOAuthCredential(authStorage, row.id, provider, signal)
