@@ -1,6 +1,6 @@
 /** @jsxImportSource @oh-my-pi/pi-tui */
 import { expect, test } from "bun:test";
-import type { TspKvProps, TspPickerProps } from "@oh-my-pi/pi-wire";
+import type { TspPickerProps } from "@oh-my-pi/pi-wire";
 import { fullscreenMenuView } from "../../../../src/modes/controllers/selector-views";
 import { nativeShell } from "../../../helpers/native-shell";
 import { Effort } from "@oh-my-pi/pi-ai";
@@ -162,14 +162,54 @@ test("model preview shows the role binding and does not repeat an exact model", 
 	};
 	await using shown = await showHub(host);
 	const { ui } = shown;
-	const preview = () => {
-		const { items } = ui.node("kv").p as unknown as TspKvProps;
-		const value = items.find(item => item.k === "Model")?.v;
-		return Array.isArray(value) ? value.map(span => span.t).join("") : value;
+	const preview = (key: string) => {
+		const node = ui.tree(ui.node("kv").id);
+		if (node.k !== "kv" || !node.p?.items) throw new Error("missing preview items");
+		const value = node.p.items.find(item => item.k === key)?.v;
+		return typeof value === "string" ? value : value?.map(span => span.t).join("");
 	};
-	expect(preview()).toBe(`@slow → ${model}`);
+	expect(preview("Model")).toBe(`@slow → ${model}`);
+	expect(preview("Candidates")).toBeUndefined();
 	ui.send({ ev: "select", sf: ui.sf, id: ui.node("picker").id, item: "agent:bundled:scout" });
-	expect(preview()).toBe(model);
+	expect(preview("Model")).toBe(model);
+	expect(preview("Candidates")).toBeUndefined();
+});
+
+test("model preview preserves and sanitizes selectors and fallback candidates", async () => {
+	const model = "anthropic/claude-sonnet-4-5";
+	const candidates = ["openai/not-listed", model];
+	for (const fixture of [
+		{ source: "@slow,\r\n openai/gpt-5", patterns: candidates, resolved: model, display: "@slow,openai/gpt-5", detail: `@slow,openai/gpt-5 → ${model}`, chain: candidates.join(", ") },
+		{ source: ["@slow"], patterns: candidates, resolved: model, display: "@slow", detail: `@slow → ${model}`, chain: candidates.join(", ") },
+		{ source: ["@slow"], patterns: candidates, resolved: undefined, display: "@slow", detail: "@slow", chain: candidates.join(", ") },
+		{ source: ["@slow"], patterns: ["openai/not-listed"], resolved: undefined, display: "@slow", detail: "@slow", chain: "openai/not-listed" },
+		{ source: ["openai/not-listed", model], patterns: [" openai/not-listed ", " anthropic/claude-sonnet-4-5 "], resolved: model, display: "auto", detail: `openai/not-listed,anthropic/claude-sonnet-4-5 → ${model}`, chain: undefined },
+	]) {
+		const host = deps("normal");
+		const load = host.loadAgents;
+		host.loadAgents = async () => (await load()).map(agent => agent.name === "dev" ? { ...agent, overrideModel: Array.isArray(fixture.source) ? undefined : fixture.source, model: Array.isArray(fixture.source) ? fixture.source : undefined } : agent);
+		host.effectiveModelSelection = () => ({ source: fixture.source, patterns: fixture.patterns });
+		const seen: string[][] = [];
+		host.resolvePatterns = patterns => { seen.push([...patterns]); return fixture.resolved; };
+		await using shown = await showHub(host);
+		const { ui } = shown;
+		const node = ui.tree(ui.node("kv").id);
+		if (node.k !== "kv" || !node.p?.items) throw new Error("missing preview items");
+		const items = node.p.items;
+		const text = (key: string) => {
+			const value = items.find(item => item.k === key)?.v;
+			return typeof value === "string" ? value : value?.map(span => span.t).join("");
+		};
+		expect(text("Model")).toBe(fixture.detail);
+		expect(text("Model")).not.toMatch(/[\r\n]/);
+		expect(text("Candidates")).toBe(fixture.chain);
+		const pickerNode = ui.tree(ui.node("picker").id);
+		if (pickerNode.k !== "picker") throw new Error("missing picker node");
+		expect(pickerNode.p?.items?.find(item => item.id === "agent:project:dev")?.facts?.model).toEqual(
+			Array.isArray(fixture.source) ? [{ t: "auto", s: "dim" }] : fixture.display,
+		);
+		expect(seen).toEqual([fixture.patterns]);
+	}
 });
 
 test("model preview reuses only the current selection and settings revision, including unresolved models", async () => {

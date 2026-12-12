@@ -56,6 +56,7 @@ export type AgentsHubBody =
 				/** Configured selector before role expansion; omitted for the session model. */
 				readonly selector?: string;
 				readonly resolved?: string;
+				readonly candidates?: string;
 				readonly prewalk?: string;
 				readonly advisor?: string;
 				readonly path?: string;
@@ -133,15 +134,23 @@ function listRows(
 	hover: string | null,
 	width: number,
 	rows: number,
-): string[] {
+): { lines: string[]; scroll: number; visible: number } {
 	const lines: string[] = [];
+	const candidateLines = body.detail?.candidates
+		? wrap(`candidates: ${body.detail.candidates}`, Math.max(1, width - 1)).map(line => ` ${line}`)
+		: [];
+	const budget = Math.max(0, rows - LIST_TOP - DETAIL_ROWS - 3);
+	const shownCandidates = candidateLines.slice(0, budget);
+	if (candidateLines.length > budget && shownCandidates.length > 0)
+		shownCandidates[shownCandidates.length - 1] = truncate(`${shownCandidates[shownCandidates.length - 1]}…`, width);
 	const query = body.search.text;
 	const searchText = query
 		? theme.style("accent", caretText(query, body.search.cursor))
 		: theme.style("dim", "type to filter");
 	lines.push(truncate(` ${theme.style("muted", "search:")} ${searchText}`, width), "");
-	const visible = Math.max(3, rows - LIST_TOP - DETAIL_ROWS);
-	const scroll = Math.max(0, Math.min(body.scroll, Math.max(0, body.rows.length - visible)));
+	const visible = Math.max(3, rows - LIST_TOP - DETAIL_ROWS - shownCandidates.length);
+	const maxScroll = Math.max(0, body.rows.length - visible);
+	const scroll = Math.max(0, Math.min(maxScroll, Math.max(body.selected - visible + 1, Math.min(body.scroll, body.selected))));
 	let nameWidth = 0;
 	for (const row of body.rows) if (row.name !== undefined) nameWidth = Math.max(nameWidth, visibleWidth(row.name));
 	const cursorGlyph = theme.style("accent", theme.symbols.symbol("nav.cursor"));
@@ -174,7 +183,7 @@ function listRows(
 		if (row.id === hover) line = theme.bg("selectedBg", line + " ".repeat(Math.max(0, width - visibleWidth(line))));
 		lines.push(line);
 	}
-	while (lines.length < rows - DETAIL_ROWS) lines.push("");
+	while (lines.length < rows - DETAIL_ROWS - shownCandidates.length) lines.push("");
 	lines.push(theme.style("border", "─".repeat(Math.max(1, width))));
 	const detail = body.detail;
 	if (!detail) lines.push(theme.style("dim", " Select an agent to inspect"), "", "");
@@ -183,13 +192,14 @@ function listRows(
 		const model = detail.selector ? replaceTabs(detail.selector) : theme.style("dim", "(session model)");
 		const resolved = detail.resolved ? ` ${theme.style("dim", "→")} ${theme.style("success", detail.resolved)}` : "";
 		lines.push(truncate(` ${theme.style("muted", "model:")} ${model}${resolved}`, width));
+		for (const candidate of shownCandidates) lines.push(theme.style("dim", candidate));
 		const flag = (label: string, value: string | undefined): string =>
 			`${theme.style("muted", `${label}:`)} ${value ? theme.style("success", value) : theme.style("dim", "off")}`;
 		const flags = [flag("prewalk", detail.prewalk), flag("advisor", detail.advisor)];
 		if (detail.path) flags.push(theme.style("dim", detail.path));
 		lines.push(truncate(` ${flags.join("   ")}`, width));
 	}
-	return lines.slice(0, rows);
+	return { lines: lines.slice(0, rows), scroll, visible };
 }
 
 /** The description field as the old editor drew it: `> ` gutter, two-space continuation, a `▏` caret. */
@@ -328,9 +338,8 @@ function paintAgentsHub(node: UiNode, cx: PaintContext): Block {
 	const bodyCol = 2 + geometry.sidebar + 3;
 	const view = term.body;
 	if (view.kind === "list") {
-		body.push(...listRows(theme, view, hover, bodyWidth, bodyRows));
-		const visible = Math.max(3, bodyRows - LIST_TOP - DETAIL_ROWS);
-		const scrollTop = Math.max(0, Math.min(view.scroll, Math.max(0, view.rows.length - visible)));
+		const { lines, visible, scroll: scrollTop } = listRows(theme, view, hover, bodyWidth, bodyRows);
+		body.push(...lines);
 		for (let i = scrollTop; i < Math.min(view.rows.length, scrollTop + visible); i++)
 			hits.push({
 				row: 2 + LIST_TOP + i - scrollTop,

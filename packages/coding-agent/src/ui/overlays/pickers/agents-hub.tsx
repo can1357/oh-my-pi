@@ -27,8 +27,8 @@ import type {
 	TspPickerScope,
 	TspSpan,
 } from "@oh-my-pi/pi-wire";
-import type { EffectiveAgentModelSelection } from "../../../config/model-resolver";
-import { sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
+import { type EffectiveAgentModelSelection, normalizeModelPatternList } from "../../../config/model-resolver";
+import { sanitizeDisplayLineField, sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
 import {
 	buildBrowserItems,
 	type ModelBrowserItem,
@@ -193,6 +193,10 @@ export function parseGeneratedAgentSpec(raw: string): GeneratedAgentSpec {
 	return spec;
 }
 
+function displayModelSelector(value: string | string[] | undefined): string | undefined {
+	return sanitizeDisplayLineField(normalizeModelPatternList(value).join(","));
+}
+
 function rowId(row: ListRow): string {
 	return row.kind === "new" ? NEW_ROW : `agent:${row.agent.source}:${row.agent.name}`;
 }
@@ -324,7 +328,7 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 
 	// Keep one preview for this selection, not a catalog cache shared between agents or hub opens.
 	let modelPreview:
-		| { agent: HubAgent; revision: number; override?: string; selector?: string; resolved?: string }
+		| { agent: HubAgent; revision: number; override?: string; selector?: string; resolved?: string; candidates?: string }
 		| undefined;
 	const modelFor = (agent: HubAgent) => {
 		const settingsRevision = deps.browserSource.revision;
@@ -335,14 +339,19 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 		)
 			return modelPreview;
 		const { source, patterns } = deps.effectiveModelSelection(agent);
-		const selector = Array.isArray(source) ? source.join(",") : source;
-		const resolved = deps.resolvePatterns(patterns);
+		const selector = displayModelSelector(source);
+		const resolved = sanitizeDisplayLineField(deps.resolvePatterns(patterns));
+		const showCandidates =
+			(patterns.length > 1 || (patterns.length > 0 && !resolved)) &&
+			displayModelSelector(patterns) !== selector;
+		const candidates = showCandidates ? sanitizeDisplayLineField(patterns.join(", ")) : undefined;
 		modelPreview = {
 			agent,
 			revision: settingsRevision,
 			override: agent.overrideModel,
 			selector,
 			resolved: resolved === selector ? undefined : resolved,
+			candidates,
 		};
 		return modelPreview;
 	};
@@ -398,7 +407,7 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 
 	/** A property chip's short value. */
 	const propertySummary = (agent: HubAgent, property: PropertyKind): string => {
-		if (property === "model") return agent.overrideModel ?? "auto";
+		if (property === "model") return displayModelSelector(agent.overrideModel) ?? "auto";
 		return (
 			(property === "prewalk" ? deps.effectivePrewalkPattern(agent) : deps.effectiveAdvisorPattern(agent)) ?? "off"
 		);
@@ -885,7 +894,7 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 			dot: agent.disabled ? "muted" : "success",
 			disabled: agent.disabled ? "Disabled · space to enable" : undefined,
 			facts: {
-				model: agent.overrideModel ? agent.overrideModel : [span("auto", "dim")],
+				model: displayModelSelector(agent.overrideModel) ?? [span("auto", "dim")],
 				prewalk: prewalk ?? [span("off", "dim")],
 				advisor: advisor ?? [span("off", "dim")],
 				source: SOURCE_LABEL[agent.source],
@@ -977,13 +986,14 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 				<md text="Describe what the agent should do; the architect drafts its name, when to use it and its system prompt." />,
 			];
 		const agent = row.agent;
-		const { selector, resolved } = modelFor(agent);
+		const { selector, resolved, candidates } = modelFor(agent);
 		const model = [selector ? span(selector, "mono") : span("session model", "dim")];
 		if (resolved) model.push(span(" → ", "dim"), span(resolved, "mono success"));
 		const prewalk = deps.effectivePrewalkPattern(agent);
 		const advisor = deps.effectiveAdvisorPattern(agent);
 		const facts: TspKvProps["items"][number][] = [
 			{ k: "Model", v: model },
+			...(candidates ? [{ k: "Candidates", v: [span(candidates, "mono")] }] : []),
 			{ k: "Prewalk", v: [prewalk ? span(prewalk, "mono") : span("off", "dim")] },
 			{ k: "Advisor", v: [advisor ? span(advisor, "mono") : span("off", "dim")] },
 			{ k: "Status", v: [agent.disabled ? span("Disabled", "warning") : span("Enabled", "success")] },
@@ -1025,7 +1035,8 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 			if (value.length > 0) value.push(span("  "));
 			value.push(span(t, s));
 		};
-		if (agent.overrideModel) badge(agent.overrideModel, "warning");
+		const override = displayModelSelector(agent.overrideModel);
+		if (override) badge(override, "warning");
 		const prewalk = deps.effectivePrewalkPattern(agent);
 		if (prewalk) badge(`pre:${prewalk}`, "dim");
 		const advisor = deps.effectiveAdvisorPattern(agent);
@@ -1055,7 +1066,7 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 					<text spans={[span("Select an agent to inspect", "dim")]} />
 				</section>
 			);
-		const { selector, resolved } = modelFor(agent);
+		const { selector, resolved, candidates } = modelFor(agent);
 		const model = [selector ? span(selector) : span("(session model)", "dim")];
 		if (resolved) model.push(span(" → ", "dim"), span(resolved, "success"));
 		const prewalk = deps.effectivePrewalkPattern(agent);
@@ -1071,6 +1082,7 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 					]}
 					layout="inline"
 				/>
+				{candidates && <text spans={[span("candidates: ", "muted"), span(candidates)]} wrap="word" />}
 				{agent.filePath && <text spans={[span(shortenPath(agent.filePath), "path dim")]} truncate="middle" />}
 			</section>
 		);
@@ -1341,7 +1353,7 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 			name: agent.name,
 			disabled: agent.disabled,
 			source: SOURCE_LABEL[agent.source].toLowerCase(),
-			override: agent.overrideModel,
+			override: displayModelSelector(agent.overrideModel),
 			prewalk: deps.effectivePrewalkPattern(agent),
 			advisor: deps.effectiveAdvisorPattern(agent),
 		};
@@ -1362,11 +1374,12 @@ export function AgentsHub(props: AgentsHubProps): JSXNode {
 		const agent = selectedAgent();
 		let detail: Extract<AgentsHubBody, { kind: "list" }>["detail"];
 		if (agent) {
-			const { selector, resolved } = modelFor(agent);
+			const { selector, resolved, candidates } = modelFor(agent);
 			detail = {
 				description: agent.description,
 				selector,
 				resolved,
+				candidates,
 				prewalk: deps.effectivePrewalkPattern(agent),
 				advisor: deps.effectiveAdvisorPattern(agent),
 				path: agent.filePath ? shortenPath(agent.filePath) : undefined,

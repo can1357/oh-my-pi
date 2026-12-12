@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- The `/agents` view shows configured model aliases next to the resolved model, lists expanded fallback candidates for inspection, and displays unchanged exact selectors only once ([#22593](https://github.com/can1357/oh-my-pi/pull/22593) by [@Luxingzhi0505](https://github.com/Luxingzhi0505)).
+
 ## [19.5.1] - 2026-12-11
 
 ### Added
