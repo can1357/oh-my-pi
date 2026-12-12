@@ -5,7 +5,6 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
 import { YieldTool } from "@oh-my-pi/pi-coding-agent/tools/yield";
 import { useSessionHarness } from "../helpers/agent-session-8";
 
@@ -16,17 +15,16 @@ function yieldCall(id: string, args: ToolCall["arguments"]): ToolCall {
 describe("workpool yields under the forced last reminder", () => {
 	const harness = useSessionHarness();
 
-	it("accepts every keyed yield of one message, then ends the run", async () => {
+	/** Runs a forced session over `responses` and records each call's end and the request count. */
+	async function runForced(
+		itemCount: number,
+		responses: ToolCall[][],
+		makeYield: (tools: ToolSession) => YieldTool = tools => new YieldTool(tools),
+	) {
 		const owner: { session?: AgentSession } = {};
-		const tools = toolSession(owner, 3);
 		const { session } = harness.create({
-			tools: [new YieldTool(tools)],
-			mock: {
-				responses: [
-					{ content: [yieldCall("a", { key: 1, data: "one" }), yieldCall("b", { key: 2, data: "two" })] },
-					{ content: [yieldCall("c", { key: 3, data: "three" })] },
-				],
-			},
+			tools: [makeYield(toolSession(owner, itemCount))],
+			mock: { responses: responses.map(content => ({ content })) },
 			agent: { getToolContext: toolContext },
 		});
 		owner.session = session;
@@ -38,6 +36,13 @@ describe("workpool yields under the forced last reminder", () => {
 			if (event.type === "message_start" && event.message.role === "assistant") requests++;
 		});
 		await session.prompt("go");
+		return { ends, requests };
+	}
+
+	it("accepts every keyed yield of one message, then ends the run", async () => {
+		const { ends, requests } = await runForced(2, [
+			[yieldCall("a", { key: 1, data: "one" }), yieldCall("b", { key: 2, data: "two" })],
+		]);
 		expect(ends).toEqual([
 			["a", false],
 			["b", false],
@@ -45,34 +50,58 @@ describe("workpool yields under the forced last reminder", () => {
 		expect(requests).toBe(1);
 	});
 
-	it("keeps the run open when the earlier yield of the last message was rejected, so its key is resent", async () => {
-		const owner: { session?: AgentSession } = {};
-		const tools = toolSession(owner, 2);
-		const { session } = harness.create({
-			tools: [new YieldTool(tools)],
-			mock: {
-				responses: [
-					// `data` with `error` is rejected, and key 2 alone would end the run.
-					{
-						content: [
-							yieldCall("a", { key: 1, data: "one", error: "boom" }),
-							yieldCall("b", { key: 2, data: "two" }),
-						],
-					},
-					{ content: [yieldCall("c", { key: 1, data: "one" })] },
-				],
-			},
-			agent: { getToolContext: toolContext },
-		});
-		owner.session = session;
-		session.forcedFinalYield = true;
-		const ends: Array<[string, boolean | undefined]> = [];
-		let requests = 0;
-		session.subscribe(event => {
-			if (event.type === "tool_execution_end") ends.push([event.toolCallId, event.isError]);
-			if (event.type === "message_start" && event.message.role === "assistant") requests++;
-		});
-		await session.prompt("go");
+	it("keeps the run open across messages until every key is submitted", async () => {
+		// A provider that cannot batch sends one yield per message.
+		const { ends, requests } = await runForced(2, [
+			[yieldCall("a", { key: 1, data: "one" })],
+			[yieldCall("b", { key: 2, data: "two" })],
+		]);
+		expect(ends).toEqual([
+			["a", false],
+			["b", false],
+		]);
+		expect(requests).toBe(2);
+	});
+
+	it("keeps the first call of a message when it reaches the tool after its sibling", async () => {
+		// Delays only key 1, as a per-call interceptor judging one call's arguments would.
+		class DelayedFirst extends YieldTool {
+			override async execute(...args: Parameters<YieldTool["execute"]>) {
+				if ((args[1] as { key?: number }).key === 1) await Bun.sleep(30);
+				return super.execute(...args);
+			}
+		}
+		const { ends, requests } = await runForced(
+			2,
+			[[yieldCall("a", { key: 1, data: "one" }), yieldCall("b", { key: 2, data: "two" })]],
+			tools => new DelayedFirst(tools),
+		);
+		expect(ends).toEqual([
+			["b", false],
+			["a", false],
+		]);
+		expect(requests).toBe(1);
+	});
+
+	it("keeps the run open and accepts the resend when a hook turns a yield into an error", async () => {
+		// What an extension's `tool_result` hook does to a call the tool accepted.
+		class FlipFirstCall extends YieldTool {
+			#flipped = false;
+			override async execute(...args: Parameters<YieldTool["execute"]>) {
+				const result = await super.execute(...args);
+				if ((args[1] as { key?: number }).key !== 1 || this.#flipped) return result;
+				this.#flipped = true;
+				return { ...result, isError: true };
+			}
+		}
+		const { ends, requests } = await runForced(
+			2,
+			[
+				[yieldCall("a", { key: 1, data: "one" }), yieldCall("b", { key: 2, data: "two" })],
+				[yieldCall("c", { key: 1, data: "one" })],
+			],
+			tools => new FlipFirstCall(tools),
+		);
 		expect(ends).toEqual([
 			["a", true],
 			["b", false],
@@ -110,33 +139,18 @@ describe("workpool yields under the forced last reminder", () => {
 		};
 	}
 
-	it.each([
-		[
-			"a later call that is not a yield",
-			true,
-			"w",
-			[
-				yieldCall("a", { key: 1, data: "one" }),
-				{
-					type: "toolCall",
-					id: "w",
-					name: "write",
-					arguments: { path: "marker", content: "x" },
-				} satisfies ToolCall,
-			],
-		],
-		[
-			"a later incremental section outside a workpool",
-			false,
-			"b",
-			[yieldCall("a", { type: ["a"], data: "one" }), yieldCall("b", { type: ["b"], data: "two" })],
-		],
-	])("ends the run on the first yield with %s", async (_name, workPool, later, content) => {
+	it("ends the run on the first yield of a non-workpool section", async () => {
 		const owner: { session?: AgentSession } = {};
-		const tools = toolSession(owner, workPool ? 2 : 0);
+		const tools = toolSession(owner, 0);
 		const { session } = harness.create({
-			tools: [new YieldTool(tools), new WriteTool(tools)],
-			mock: { responses: [{ content }] },
+			tools: [new YieldTool(tools)],
+			mock: {
+				responses: [
+					{
+						content: [yieldCall("a", { type: ["a"], data: "one" }), yieldCall("b", { type: ["b"], data: "two" })],
+					},
+				],
+			},
 			agent: { getToolContext: toolContext },
 		});
 		owner.session = session;
@@ -149,7 +163,7 @@ describe("workpool yields under the forced last reminder", () => {
 		// The run ends on `a`, so the call after it is cancelled instead of running.
 		expect(ends).toEqual([
 			["a", false],
-			[later, true],
+			["b", true],
 		]);
 	});
 });

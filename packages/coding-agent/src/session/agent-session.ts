@@ -306,6 +306,7 @@ import type { ImageAttachmentEntry, ToolSession } from "../tools";
 import { resolveApproval } from "../tools/approval";
 import { type AskToolDetails } from "../tools/details/ask";
 import { recoverAskHtml } from "../tools/ask";
+import { releaseRejectedYield } from "../tools/yield";
 import {
 	armIdleCloseForOwner,
 	cancelIdleCloseForOwner,
@@ -6983,6 +6984,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#afterToolCall(ctx: AfterToolCallContext): AfterToolCallResult | undefined {
+		// ctx.isError is final here (after `tool_result` hooks): a flipped yield was not delivered.
+		if (ctx.toolCall.name === "yield" && ctx.isError) {
+			releaseRejectedYield(this.getToolByName("yield"), ctx.result?.details);
+		}
 		if (
 			this.#isTerminalYieldToolResult({
 				toolName: ctx.toolCall.name,

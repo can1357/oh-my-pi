@@ -29,21 +29,6 @@ import { buildOutputValidator, formatAllValidationIssues } from "./output-schema
 
 const YIELD_FORMAT_HINT = 'Submit success as {"data":<your output>} or failure as {"error":"message"}.';
 
-/** Whether a yield call of this call's message comes after it. */
-function hasLaterYield(context: AgentToolContext | undefined): boolean {
-	const call = context?.toolCall;
-	return call !== undefined && call.toolCalls.slice(call.index + 1).some(other => other.name === "yield");
-}
-
-/** Whether a yield call of this call's message before it is not among the `accepted` ones. */
-function hasRejectedEarlierYield(context: AgentToolContext | undefined, accepted: ReadonlySet<string>): boolean {
-	const call = context?.toolCall;
-	return (
-		call !== undefined &&
-		call.toolCalls.slice(0, call.index).some(other => other.name === "yield" && !accepted.has(other.id))
-	);
-}
-
 export interface YieldDetails {
 	/** Successful result payload; omitted when a terminal `type` finalizes the submitted sections. */
 	data?: unknown;
@@ -54,8 +39,8 @@ export interface YieldDetails {
 	/** True when this incremental workpool yield completed every item in the active batch. */
 	complete?: boolean;
 	/**
-	 * True when a forced-final workpool yield was accepted but leaves the run open: a later yield of the same
-	 * message may still land, or an earlier one was rejected and its key must be resent.
+	 * True when a forced-final workpool yield was accepted but the pool is not complete: the run stays open
+	 * until every key is submitted, so the remaining keys can arrive in this message or in later ones.
 	 */
 	batchOpen?: boolean;
 	/**
@@ -509,7 +494,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	}
 
 	async execute(
-		toolCallId: string,
+		_toolCallId: string,
 		params: unknown,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<YieldDetails>,
@@ -517,13 +502,13 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	): Promise<AgentToolResult<YieldDetails>> {
 		signal?.throwIfAborted();
 		const result = this.#submit(params);
-		// Under the forced last reminder the first accepted yield would end the run and abort its siblings;
-		// a keyed yield with a later yield in the same message leaves the run to that last yield.
-		const forcedBatchYield =
-			result.details.complete !== true && this.#workPoolBatchKey !== "" && this.#runEndsOnForcedYield();
-		if (forcedBatchYield && hasLaterYield(context)) result.details.batchOpen = true;
+		const forcedFinal = this.#runEndsOnForcedYield();
+		const forcedBatchYield = forcedFinal && this.#workPoolBatchKey !== "";
+		// Under the forced last reminder a keyed yield ends the run only once the whole pool is in; the
+		// model may send the keys in one message or one per message, depending on what its provider allows.
+		if (forcedBatchYield && result.details.complete !== true) result.details.batchOpen = true;
 		const { status, type } = result.details;
-		if (endsRunOnYield(result.details, this.#runEndsOnForcedYield())) {
+		if (endsRunOnYield(result.details, forcedFinal)) {
 			// Returning this result can synchronously abort the batch in afterToolCall.
 			const earlier = earlierCalls(context, signal, everyCall);
 			if (earlier) {
@@ -538,15 +523,25 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 					}
 					throw error;
 				}
-				// The last yield of a forced message ends the run, but a rejected earlier one still owes its
-				// key: keep the run open so the next pinned turn resends it.
-				if (forcedBatchYield && hasRejectedEarlierYield(context, this.#acceptedCalls(context))) {
-					result.details.batchOpen = true;
+				// An earlier call of the message may have been rejected after this one counted it (its
+				// reservation is released then): the pool is not complete after all.
+				if (result.details.complete === true) {
+					const items = this.#workPoolItems();
+					const remaining = items.filter(item => !this.#submittedWorkPoolItems.has(item.id));
+					if (remaining.length > 0) {
+						result.details.complete = undefined;
+						if (forcedBatchYield) result.details.batchOpen = true;
+						const submitted = items.find(item => item.id === type?.[0]);
+						result.content = [
+							{
+								type: "text",
+								text: `Item ${submitted?.index} submitted. Remaining item(s): ${remaining.map(item => item.index).join(", ")}.`,
+							},
+						];
+					}
 				}
 			}
 		}
-		// Only a forced batch yield consults the record (to find a rejected earlier call).
-		if (forcedBatchYield && context?.toolCall) this.#acceptedCalls(context).add(toolCallId);
 		// A cancelled submission never breaks a streak of rejected attempts. An error
 		// report or data-less finalize ends the empty streak, but did not validate data.
 		this.#emptyResultFailures = 0;
@@ -558,23 +553,17 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		return result;
 	}
 
-	#acceptedBatch: { calls: unknown; ids: Set<string> } | undefined;
-
 	/**
-	 * Ids of this message's yield calls that were accepted. Keyed by the message's call list, so the set
-	 * restarts with the next message and stays as small as one message.
+	 * Drop the reservation of a yield whose final result is an error after the tool accepted it (an
+	 * extension's `tool_result` hook can flip it): the item was not delivered, so its key must be
+	 * resendable and must not count toward the pool. A call the tool itself rejected carries no details.
 	 */
-	#acceptedCalls(context: AgentToolContext | undefined): Set<string> {
-		const calls = context?.toolCall?.toolCalls;
-		let batch = this.#acceptedBatch;
-		if (batch === undefined || batch.calls !== calls) {
-			batch = { calls, ids: new Set() };
-			this.#acceptedBatch = batch;
-		}
-		return batch.ids;
+	releaseRejected(details: unknown): void {
+		const type = yieldItem(details)?.type;
+		if (this.#workPoolBatchKey !== "" && Array.isArray(type)) this.#submittedWorkPoolItems.delete(type[0]);
 	}
 
-	/** True while the last reminder has pinned `toolChoice` to `yield`: the next accepted yield ends the run, unless it is a `batchOpen` yield that leaves the run open. */
+	/** True while the last reminder has pinned `toolChoice` to `yield`: a keyed workpool yield ends the run only when it completes the pool. */
 	#runEndsOnForcedYield(): boolean {
 		const owner = this.#session.getAgentSession?.();
 		return owner !== undefined && isLocalAgentSession(owner) && owner.forcedFinalYield;
@@ -834,6 +823,14 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		return undefined;
 	}
 }
+/**
+ * Release the reservation of a yield result that ended as an error, through either a native tool or an
+ * `ExtensionToolWrapper` proxy.
+ */
+export function releaseRejectedYield(tool: AgentTool | undefined, details: unknown): void {
+	if (tool && "releaseRejected" in tool && typeof tool.releaseRejected === "function") tool.releaseRejected(details);
+}
+
 interface TurnStateResettable {
 	resetTurnState(): void;
 }

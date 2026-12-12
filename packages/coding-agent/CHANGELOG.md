@@ -18,7 +18,7 @@
 
 ### Fixed
 
-- Subagents in a workpool that send several items in one message after their last reminder no longer lose all but the first: each `yield` of that message is accepted before the run ends, so the batch no longer fails on the missing items ([#22719](https://github.com/can1357/oh-my-pi/pull/22719) by [@Dangerboi](https://github.com/Dangerboi))
+- Subagents in a workpool no longer lose items after their last reminder: the run stays open until every item is submitted, so items sent in one message, or one per message on providers that cannot send several at once, are all kept, and a key whose result an extension turned into an error can be resent ([#22719](https://github.com/can1357/oh-my-pi/pull/22719) by [@Dangerboi](https://github.com/Dangerboi))
 - Typing into a cold session no longer offers or starts Spotlight compaction for a Stencil account whose Spotlight access is unconfirmed: the pending-compaction chip shows the next method while omp checks access, then switches to Spotlight once access is confirmed
 - <kbd>Home</kbd>/<kbd>End</kbd> in the Agent Hub now select the first/last agent in the roster and the first/last row in Activity ([#22675](https://github.com/can1357/oh-my-pi/issues/22675))
 - Launches with `--append-system-prompt`, which Tern passes to every omp it starts, show the first frame right away instead of ~300 ms later
