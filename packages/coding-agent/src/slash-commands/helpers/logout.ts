@@ -243,7 +243,9 @@ export async function logoutCredential(
 	// A refresh-less legacy row holds no grant to revoke: remove it locally
 	// only, never through the revoke endpoint.
 	const legacyWithoutRefresh =
-		signOutPolicy?.requireRefreshToken === true && row?.credential.type === "oauth" && row.credential.refresh.length === 0;
+		signOutPolicy?.requireRefreshToken === true &&
+		row?.credential.type === "oauth" &&
+		row.credential.refresh.length === 0;
 	const { removed, signOutError } =
 		action === "sign-out-local" || legacyWithoutRefresh
 			? { removed: await authStorage.credentials.removeById(provider, credentialId), signOutError: undefined }
