@@ -15,6 +15,7 @@
 - Switching models with `/switch` or Alt+P now applies immediately, even when the context exceeds the new model's window. Compaction runs before your next message, starting with spotlight → shake (even below the idle compaction threshold when the new model would compact anyway), and you can dismiss it from the composer. Cancelling compaction no longer cancels the switch.
 
 ### Fixed
+- Local MCP disconnect waits for its last server process to exit so its working directory can be reused immediately ([#21709](https://github.com/can1357/oh-my-pi/pull/21709) by [@jchanghong023](https://github.com/jchanghong023)).
 
 - Launches with `--append-system-prompt`, which Tern passes to every omp it starts, show the first frame right away instead of ~300 ms later
 - ACP `tool_call` locations for edits carry the first changed line, so hosts such as Zed follow the edit instead of reopening the file at its first line ([#22551](https://github.com/can1357/oh-my-pi/pull/22551) by [@brainrake](https://github.com/brainrake))

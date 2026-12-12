@@ -373,8 +373,8 @@ export interface McpAttachRequest {
 /** A session's hold on a unit. */
 export interface McpAttachment {
 	tunnel: McpTunnel;
-	/** Drop the unit lease; the unit stops once nothing else holds it. Idempotent. */
-	release(): void;
+	/** Drop the unit lease. If this starts a local shutdown, returns its completion. Idempotent. */
+	release(): void | Promise<void>;
 }
 
 /** Where the units live. One implementation fronts the daemon, the other runs them in this process. */

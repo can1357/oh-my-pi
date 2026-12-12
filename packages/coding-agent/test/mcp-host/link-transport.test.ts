@@ -322,4 +322,28 @@ describe("HostLink", () => {
 		expect(link.reattaching).toBe(false);
 		expect(host.tunnels).toHaveLength(1);
 	});
+
+	it("close waits for the host's release before it resolves", async () => {
+		const releaseGate = Promise.withResolvers<void>();
+		host.releaseGate = releaseGate.promise;
+		try {
+			const link = await connected();
+			expect(host.tunnels[0].released).toBe(false);
+
+			let closed = false;
+			const closing = link.close().then(() => {
+				closed = true;
+			});
+			await settled();
+			expect(host.tunnels[0].released).toBe(true);
+			expect(closed).toBe(false);
+
+			releaseGate.resolve();
+			await closing;
+			expect(closed).toBe(true);
+		} finally {
+			releaseGate.resolve();
+			host.releaseGate = undefined;
+		}
+	});
 });
