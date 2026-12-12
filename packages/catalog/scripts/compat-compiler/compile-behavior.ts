@@ -4,14 +4,14 @@
  * Ports the o2 runtime-behavior grammar (openai-responses-heuristic,
  * model-operations, cursor-effort, cursor-model-parameter, quota-tiers,
  * hosted-default) and adds the pi-only nodes: api-routes, model-limits,
- * exclude-discovery-modes, exclude-models, plan-requirement, pricing-peer,
+ * discovery-modes, exclude-models, plan-requirement, pricing-peer,
  * retry-reset-timezone, and role-defaults.
  * Every node kind is optional; per-node shapes are strict.
  */
 import type {
 	CompiledApiRoutes,
 	CompiledBehavior,
-	CompiledExcludeDiscoveryModes,
+	CompiledDiscoveryModes,
 	CompiledExcludeModels,
 	CompiledMatchList,
 	CompiledModelLimits,
@@ -22,7 +22,7 @@ import type {
 	CompiledQuotaRule,
 	CompiledResponsesHeuristic,
 } from "../../src/compat/types";
-import { MODEL_TOKENIZERS } from "../../src/types";
+import { MODEL_TOKENIZERS, RUNNER_APIS } from "../../src/types";
 import {
 	type KdlNodeView,
 	malformed,
@@ -251,12 +251,33 @@ function parseExcludeModels(node: KdlNodeView): CompiledExcludeModels {
 	return { provider, match };
 }
 
-function parseExcludeDiscoveryModes(node: KdlNodeView): CompiledExcludeDiscoveryModes {
-	ensureLeaf(node, ["provider"]);
-	if (node.props.filter(prop => prop.name === "provider").length !== 1) malformed(node);
+function parseDiscoveryModes(node: KdlNodeView): CompiledDiscoveryModes {
+	const children = ensureContainer(node, ["provider"]);
 	const provider = requiredProp(node, "provider");
-	const modes = positionalStrings(node);
-	if (!provider || modes.length === 0 || new Set(modes).size !== modes.length) malformed(node);
+	if (!provider || children.length === 0) malformed(node);
+	const modes: CompiledDiscoveryModes["modes"] = Object.create(null);
+	for (const child of children) {
+		ensureLeaf(child, []);
+		const values = positionalStrings(child);
+		switch (child.name) {
+			case "runner": {
+				const [mode, apiName] = values;
+				const api = RUNNER_APIS.find(candidate => candidate === apiName && candidate !== "local-inference");
+				if (values.length !== 2 || !mode || !api || Object.hasOwn(modes, mode)) malformed(child);
+				modes[mode] = api;
+				break;
+			}
+			case "exclude":
+				if (values.length === 0) malformed(child);
+				for (const mode of values) {
+					if (!mode || Object.hasOwn(modes, mode)) malformed(child);
+					modes[mode] = null;
+				}
+				break;
+			default:
+				unexpected(child, node.name);
+		}
+	}
 	return { provider, modes };
 }
 
@@ -323,7 +344,7 @@ export function compileBehavior(source: { file: string; text: string } | undefin
 		hostedDefaults: [],
 		apiRoutes: [],
 		modelLimits: [],
-		excludeDiscoveryModes: [],
+		discoveryModes: [],
 		excludeModels: [],
 		retiredProviders: [],
 		referenceIsolatedProviders: [],
@@ -400,9 +421,12 @@ export function compileBehavior(source: { file: string; text: string } | undefin
 			case "model-limits":
 				behavior.modelLimits.push(parseModelLimits(node));
 				break;
-			case "exclude-discovery-modes":
-				behavior.excludeDiscoveryModes.push(parseExcludeDiscoveryModes(node));
+			case "discovery-modes": {
+				const rule = parseDiscoveryModes(node);
+				if (behavior.discoveryModes.some(entry => entry.provider === rule.provider)) malformed(node);
+				behavior.discoveryModes.push(rule);
 				break;
+			}
 			case "exclude-models":
 				behavior.excludeModels.push(parseExcludeModels(node));
 				break;

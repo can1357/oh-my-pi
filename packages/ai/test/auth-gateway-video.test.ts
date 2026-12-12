@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import { decodeGatewayJobId, encodeGatewayJobId } from "@oh-my-pi/pi-ai/providers/video-server";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import type { Api, Model, ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import { isRecord } from "@oh-my-pi/pi-utils";
 import { type Gateway, startGateway, type UpstreamCall } from "./helpers/tai7";
 
 const VIDEO_BYTES = new Uint8Array([0, 0, 0, 24, 0x66, 0x74, 0x79, 0x70]);
@@ -134,6 +135,50 @@ describe("auth-gateway asynchronous video generation", () => {
 		expect(response.headers.get("content-length")).toBe(String(VIDEO_BYTES.byteLength));
 		expect(new Uint8Array(await response.arrayBuffer())).toEqual(VIDEO_BYTES);
 		expect(harness.calls.at(-1)).toMatchObject({ url: `${UPSTREAM_JOB}/content`, auth: "Bearer openrouter-secret" });
+	});
+
+	it.each(["completed", "failed"])("handles a %s LiteLLM video job", async status => {
+		const baseUrl = "https://litellm.example.com/v1";
+		const upstreamId = "video_opaque";
+		const upstreamJob = `${baseUrl}/videos/${upstreamId}`;
+		const failure = { code: "generation_failed", message: "The video could not be generated" };
+		await using harness = await startGateway({
+			keys: { litellm: "litellm-secret" },
+			models: [{ ...videoModel("movie", "openrouter-video", "video"), provider: "litellm", baseUrl }],
+			upstream: ({ url, method, json }) => {
+				if (url === `${baseUrl}/videos` && method === "POST") {
+					expect(json).toEqual({ model: "movie", prompt: "A lighthouse in a storm" });
+					return Response.json({ id: upstreamId, object: "video", status: "queued", error: null, usage: null });
+				}
+				if (url === upstreamJob && method === "GET") {
+					return Response.json({
+						id: upstreamId,
+						object: "video",
+						status,
+						error: status === "failed" ? failure : null,
+						usage: { duration_seconds: 4 },
+					});
+				}
+				if (url === `${upstreamJob}/content` && method === "GET") {
+					return new Response(VIDEO_BYTES, { headers: { "Content-Type": "video/mp4" } });
+				}
+				return new Response(null, { status: 404 });
+			},
+		});
+		const response = await harness.post("/v1/videos", { model: "litellm/movie", prompt: "A lighthouse in a storm" });
+		expect(response.status).toBe(202);
+		const submitted = await response.json();
+		if (!isRecord(submitted) || typeof submitted.id !== "string") throw new Error("Missing gateway video job id");
+		const { id } = submitted;
+		const polled = await harness.get(`/v1/videos/${id}`);
+		expect(polled.status).toBe(200);
+		if (status === "failed") {
+			expect(await polled.json()).toMatchObject({ status, error: failure.message });
+		} else {
+			expect(await polled.json()).toMatchObject({ status });
+			const content = await harness.get(`/v1/videos/${id}/content`);
+			expect(new Uint8Array(await content.arrayBuffer())).toEqual(VIDEO_BYTES);
+		}
 	});
 
 	it("rejects garbage ids, unknown encoded models, and models on the wrong API before upstream dispatch", async () => {

@@ -356,7 +356,10 @@ behavior {
         route "openai-completions" prefix="openai/" strip-prefix=#true
     }
     model-limits provider="github-copilot" { limits "gpt-5.6" context=272000 max-tokens=128000 }
-    exclude-discovery-modes "embedding" "moderation" provider="litellm"
+    discovery-modes provider="litellm" {
+        runner "embedding" "openai-embeddings"
+        exclude "moderation"
+    }
     exclude-models provider="nanogpt" substring="embed" substring="tts"
     plan-requirement provider="openai-codex" { tier "pro" substring="-spark" }
     retry-reset-timezone provider="zhipu-coding-plan" base-url="https://open.bigmodel.cn/api/coding/paas/v4" offset="+08:00"
@@ -372,7 +375,9 @@ behavior {
 
 `retry-reset-timezone` matches the provider ID first; `base-url` also applies its offset to custom IDs using the same upstream endpoint. An explicit timezone in the response overrides either assumption.
 
-`exclude-discovery-modes` takes one or more exact, case-sensitive upstream mode strings plus `provider=`; discovery mappers preserve missing, malformed, and unknown modes unless the provider policy explicitly lists them. Matcher properties on `route` / `exclude-models` / `tier` nodes are `exact=` / `prefix=` / `substring=` / `glob=`, repeatable. `strip-prefix=#true` on a prefix route strips the matched prefix off the wire id. Values are copied verbatim from the TS constants they replaced; runtime accessors live in `src/compat/behavior.ts`.
+`discovery-modes` matches exact, case-sensitive upstream mode strings. `runner "<mode>" "<api>"` assigns a non-chat transport; `exclude "<mode>" …` removes unsupported rows. Missing, malformed, and unlisted modes take the normal discovery path.
+
+Matcher properties on model-id `route` / `exclude-models` / `tier` nodes are `exact=` / `prefix=` / `substring=` / `glob=`, repeatable. `strip-prefix=#true` on a prefix route strips the matched prefix off the wire id. Runtime accessors live in `src/compat/behavior.ts`.
 
 `model-tokenizer "<family>" "<id>" …` assigns a raw-text tokenizer to exact wire IDs, compared case-insensitively after the last `/`. A nested gateway prefix does not change the tokenizer, but an unlisted variant or rolling alias does not inherit it. `ModelSpec.tokenizer` takes precedence, followed by `requestModelId` when it differs from the catalog ID.
 

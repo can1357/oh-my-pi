@@ -3772,6 +3772,7 @@ export class ModelRegistry {
 			return `${providerConfig.provider}:lm-studio-${reasoning}context-v2`;
 		}
 		if (providerConfig.discovery.type === "litellm") {
+			// rich-v12 invalidates rosters that dropped runner-capable groups.
 			// rich-v11 invalidates rows that borrowed another provider's
 			// reasoning-effort pin, and `/v1/models` fallback rows cached before a
 			// flat `context_window` was read or that borrowed its effort map.
@@ -3785,9 +3786,9 @@ export class ModelRegistry {
 			// rich-v7 invalidates incomplete /v2/model/info rosters cached before
 			// pagination. rich-v6 moved decisions-mode groups to the Decisions
 			// runner; rich-v5 filtered known non-conversational modes. Bump this
-			// namespace alongside the catalog package's `litellm:rich-vN` when
+			// namespace alongside the catalog package's `litellm:scoped-vN` when
 			// discovery behavior changes.
-			return `${providerConfig.provider}:litellm-rich-v11`;
+			return `${providerConfig.provider}:litellm-rich-v12`;
 		}
 		return providerConfig.provider;
 	}

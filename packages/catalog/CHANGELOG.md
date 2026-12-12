@@ -14,6 +14,7 @@
 ### Fixed
 
 - `generate_image` with an OpenAI API key no longer fails with "The requested model 'gpt-5-search-api' is not supported with the Responses API": OpenAI discovery no longer lists the Chat-Completions-only search models (`gpt-5-search-api`, `*-search-preview`) as Responses models ([#22594](https://github.com/can1357/oh-my-pi/issues/22594))
+- LiteLLM discovery now lists speech, transcription, embedding, image, rerank, and video models under their own kinds without adding them to the chat roster ([#22688](https://github.com/can1357/oh-my-pi/issues/22688)).
 
 ## [19.5.1] - 2026-12-11
 

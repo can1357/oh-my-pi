@@ -16,6 +16,7 @@
 
 ### Fixed
 
+- `omp models PROVIDER --kind` now lists LiteLLM speech, transcription, embedding, image, rerank, and video models under their own kinds instead of dropping them ([#22688](https://github.com/can1357/oh-my-pi/issues/22688)).
 - Launches with `--append-system-prompt`, which Tern passes to every omp it starts, show the first frame right away instead of ~300 ms later
 - ACP `tool_call` locations for edits carry the first changed line, so hosts such as Zed follow the edit instead of reopening the file at its first line ([#22551](https://github.com/can1357/oh-my-pi/pull/22551) by [@brainrake](https://github.com/brainrake))
 - Magic keywords in a `/skill:` draft now glow in the sent skill card, as they do in a user bubble ([#22575](https://github.com/can1357/oh-my-pi/issues/22575)).

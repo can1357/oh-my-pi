@@ -4,8 +4,8 @@ import { toClinePassPublicModelId } from "../cline-pass-model-id";
 import {
 	apiRouteExactModelIds,
 	apiRouteFor,
+	discoveryModeApi,
 	isBareIdReferenceProvider,
-	isExcludedDiscoveryMode,
 	isExcludedModel,
 	isLikelyOpenAIResponsesId,
 	modelLimitsFor,
@@ -3761,9 +3761,9 @@ function warnLiteLLMMetadataFallback(managementBaseUrl: string, failure: LiteLLM
 	});
 }
 
-/** Exclude only known non-conversational modes; unknown and non-string modes remain selectable for aliases. */
-export function isSelectableLiteLLMModelMode(mode: unknown): boolean {
-	return typeof mode !== "string" || !isExcludedDiscoveryMode("litellm", mode);
+/** Whether a LiteLLM discovery row can be served by chat or a runner. */
+export function isSelectableLiteLLMModel(entry: Record<string, unknown>): boolean {
+	return liteLLMModeApi(entry) !== null;
 }
 
 export function normalizeLiteLLMManagementBaseUrl(baseUrl: string): string {
@@ -3813,6 +3813,10 @@ function getLiteLLMParams(entry: LiteLLMRichModelEntry): LiteLLMRichModelEntry |
 
 function getLiteLLMMetadataValue(entry: LiteLLMRichModelEntry, key: string): unknown {
 	return entry[key] ?? (isRecord(entry.model_info) ? entry.model_info[key] : undefined);
+}
+
+function liteLLMModeApi(entry: LiteLLMRichModelEntry): Api | null | undefined {
+	return discoveryModeApi("litellm", getLiteLLMMetadataValue(entry, "mode"));
 }
 
 /**
@@ -3911,21 +3915,18 @@ function classifyLiteLLMApiRoute(entry: LiteLLMRichModelEntry | undefined, id: s
 	return isLikelyOpenAIResponsesModelId(modelId) ? "openai" : "unknown";
 }
 
-/**
- * Transport for a LiteLLM model group: `mode: "decisions"` answers only on the
- * proxy's `/v1/decisions` route, OpenAI-backed groups use Responses, and every
- * other group uses `fallbackApi`.
- */
+/** Route a selectable LiteLLM model to its runner, Responses for OpenAI groups, or the configured fallback. */
 export function resolveLiteLLMApi(
 	entry: Record<string, unknown> | undefined,
 	id: string,
 	fallbackApi: Api = "openai-completions",
 ): Api {
-	if (entry && getLiteLLMMetadataValue(entry, "mode") === "decisions") return "openai-decisions";
+	const runner = entry && liteLLMModeApi(entry);
+	if (runner) return runner;
 	return classifyLiteLLMApiRoute(entry, id) === "openai" ? "openai-responses" : fallbackApi;
 }
 
-/** `kind` a LiteLLM row takes on `api`: runner apis (Decisions → judge) leave the chat roster; chat transports add nothing. */
+/** Keep single-purpose runner APIs out of the chat roster. */
 function liteLLMRunnerKind(api: Api): { kind?: ModelKind } {
 	const kind = runnerApiKind(api);
 	return kind ? { kind } : {};
@@ -4236,7 +4237,7 @@ async function fetchLiteLLMRichEndpoint<TApi extends Api>(
 	for (const entry of entries) {
 		if (isLiteLLMUnusableSentinelPlaceholder(entry)) continue;
 		const modelId = getLiteLLMRichModelId(entry);
-		if (!isSelectableLiteLLMModelMode(getLiteLLMMetadataValue(entry, "mode"))) {
+		if (!isSelectableLiteLLMModel(entry)) {
 			if (modelId) {
 				excludedModelIds.add(modelId);
 				deduped.delete(modelId);
@@ -4383,7 +4384,7 @@ export function litellmModelManagerOptions(config?: ProviderConfig): ModelManage
 				baseUrl,
 				apiKey,
 				mapModel: (entry, defaults) => {
-					if (!isSelectableLiteLLMModelMode(entry.mode)) return null;
+					if (!isSelectableLiteLLMModel(entry)) return null;
 					const model = mapWithBundledReference(entry, defaults, resolveReference(defaults.id));
 					const api = resolveLiteLLMApi(entry, model.id);
 					return { ...model, api, ...liteLLMRunnerKind(api), name: stripLiteLLMResellerUsageSuffix(model.name) };
@@ -4410,7 +4411,12 @@ export function litellmModelManagerOptions(config?: ProviderConfig): ModelManage
 			return scopedModels
 				.filter(model => !rich?.excludedModelIds.has(model.id))
 				.map(model => {
-					const resolved = richById.get(model.id) ?? model;
+					const richModel = richById.get(model.id);
+					const kind = runnerApiKind(model.api);
+					const resolved =
+						richModel && kind !== undefined && runnerApiKind(richModel.api) === undefined
+							? { ...richModel, api: model.api, kind }
+							: (richModel ?? model);
 					const name = toLiteLLMDisplayName(
 						resolved.name,
 						resolveReference(bareModelId(resolved.id))?.name,

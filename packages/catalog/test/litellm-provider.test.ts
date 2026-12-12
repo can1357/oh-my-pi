@@ -9,7 +9,7 @@ import {
 	litellmModelManagerOptions,
 	resolveLiteLLMApi,
 } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
-import type { Api, FetchImpl, ModelSpec } from "@oh-my-pi/pi-catalog/types";
+import type { Api, FetchImpl, ModelKind, ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import { resolveOpenAICompatPolicy } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { fixtureModel } from "./helpers/ucatalog1";
@@ -596,9 +596,9 @@ describe("LiteLLM provider discovery", () => {
 		});
 
 		const listed = models?.map(model => model.id);
-		expect(listed).toHaveLength(66);
+		expect(listed).toHaveLength(67);
 		expect(listed).toContain("chat-66");
-		expect(listed).not.toContain("embedding-only");
+		expect(byId("embedding-only")).toMatchObject({ api: "openai-embeddings", kind: "embedding" });
 		expect(listed).not.toContain("unlisted");
 		expect(byId("chat-1")).toMatchObject({ contextWindow: 200_000, input: ["text", "image"] });
 	});
@@ -633,21 +633,16 @@ describe("LiteLLM provider discovery", () => {
 		expect(calls).toContain(`${V2}?page=2`);
 	});
 
-	const droppedModes = [
-		"audio_speech",
-		"audio_transcription",
-		"batch",
-		"embedding",
-		"guardrail",
-		"image_edit",
-		"image_generation",
-		"moderation",
-		"ocr",
-		"rerank",
-		"search",
-		"vector_store",
-		"video_generation",
-	];
+	const droppedModes = ["batch", "guardrail", "image_edit", "moderation", "ocr", "search", "vector_store"];
+	const runnerModes = [
+		{ mode: "audio_speech", api: "openai-speech", kind: "tts" },
+		{ mode: "audio_transcription", api: "openai-transcriptions", kind: "stt" },
+		{ mode: "decisions", api: "openai-decisions", kind: "judge" },
+		{ mode: "embedding", api: "openai-embeddings", kind: "embedding" },
+		{ mode: "image_generation", api: "openai-images", kind: "image" },
+		{ mode: "rerank", api: "openrouter-rerank", kind: "rerank" },
+		{ mode: "video_generation", api: "openrouter-video", kind: "video" },
+	] satisfies { mode: string; api: Api; kind: ModelKind }[];
 	const keptModes: Record<string, unknown> = {
 		chat: "chat",
 		completion: "completion",
@@ -661,36 +656,36 @@ describe("LiteLLM provider discovery", () => {
 	const modeRows = [
 		...droppedModes.map(mode => ({ name: `drop-${mode}`, mode })),
 		...Object.entries(keptModes).map(([label, mode]) => ({ name: `keep-${label}`, mode })),
+		...runnerModes.map(({ mode }) => ({ name: `runner-${mode}`, mode })),
 	];
-	const keptIds = Object.keys(keptModes)
-		.map(label => `keep-${label}`)
-		.sort();
+	const expectedModes = [
+		...Object.keys(keptModes).map(label => ({ id: `keep-${label}`, api: "openai-completions", kind: undefined })),
+		...runnerModes.map(({ mode, api, kind }) => ({ id: `runner-${mode}`, api, kind })),
+	].sort((a, b) => a.id.localeCompare(b.id));
 
-	test("filters known non-conversational modes from rich discovery even when the scoped roster lists them", async () => {
+	test("classifies runner modes and excludes unsupported modes from rich discovery", async () => {
 		const { models } = await discover({
-			[MODELS]: ids(...modeRows.map(({ name }) => name), "drop-nested"),
-			[GROUP]: rows(...modeRows.map(({ name, mode }) => ({ model_group: name, mode, supports_vision: false })), {
-				model_group: "drop-nested",
-				model_info: { mode: "embedding", supports_vision: false },
-			}),
+			[MODELS]: ids(...modeRows.map(({ name }) => name)),
+			[GROUP]: rows(
+				...modeRows.map(({ name, mode }) => ({ model_group: name, model_info: { mode, supports_vision: false } })),
+			),
 		});
-		expect(models?.map(model => model.id)).toEqual(keptIds);
+		expect(routesOf(models)).toEqual(expectedModes);
 	});
 
-	test("filters non-conversational modes from the /v1/models fallback and routes decisions rows as judges (#16939)", async () => {
+	test("classifies runner modes and excludes unsupported modes in the /v1/models fallback", async () => {
 		const { models } = await discover({
-			[MODELS]: {
-				data: [
-					...modeRows.map(({ name, mode }) => ({ id: name, mode })),
-					{ id: "typesafe/jev-1.14", mode: "decisions" },
-				],
-			},
+			[MODELS]: rows(...modeRows.map(({ name, mode }) => ({ id: name, mode }))),
 		});
-		expect(models?.map(model => model.id)).toEqual([...keptIds, "typesafe/jev-1.14"]);
-		expect(routesOf(models?.filter(model => model.id === "keep-chat" || model.id.startsWith("typesafe/")))).toEqual([
-			{ id: "keep-chat", api: "openai-completions", kind: undefined },
-			{ id: "typesafe/jev-1.14", api: "openai-decisions", kind: "judge" },
-		]);
+		expect(routesOf(models)).toEqual(expectedModes);
+	});
+
+	test("keeps the scoped roster's runner route when rich metadata omits the mode", async () => {
+		const { byId } = await discover({
+			[MODELS]: rows({ id: "speech", model_info: { mode: "audio_speech" } }),
+			[GROUP]: rows({ model_group: "speech", supports_vision: false, max_input_tokens: 4_096 }),
+		});
+		expect(byId("speech")).toMatchObject({ api: "openai-speech", kind: "tts", contextWindow: 4_096 });
 	});
 
 	test("routes decisions-mode groups to the Decisions runner as judge rows (#16939)", async () => {
@@ -720,9 +715,9 @@ describe("LiteLLM provider discovery", () => {
 		expect(routesOf(models)).toEqual([{ id: "typesafe/jev-1.14", api: "openai-decisions", kind: "judge" }]);
 	});
 
-	test("does not reintroduce a non-conversational model from later rich metadata", async () => {
+	test("does not reintroduce an excluded task model from later rich metadata", async () => {
 		const { models, calls } = await rich({
-			[GROUP]: rows({ model_group: "shared-model", mode: "embedding" }),
+			[GROUP]: rows({ model_group: "shared-model", mode: "moderation" }),
 			[V2]: rows(
 				{ model_name: "shared-model", model_info: { supports_vision: false } },
 				{ model_name: "keep-chat", model_info: { mode: "chat", supports_vision: false } },
@@ -876,7 +871,7 @@ describe("LiteLLM provider discovery", () => {
 
 	test("ignores excluded modes on sentinel placeholders before /v1/models fallback", async () => {
 		const { models, calls } = await discover({
-			[GROUP]: rows(placeholder("all-team-models", { mode: "embedding" })),
+			[GROUP]: rows(placeholder("all-team-models", { mode: "moderation" })),
 			[MODELS]: { data: [{ id: "fallback-chat", mode: "chat" }] },
 		});
 		expect(calls).toContain(MODELS);

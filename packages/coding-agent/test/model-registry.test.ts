@@ -2018,6 +2018,7 @@ describe("ModelRegistry", () => {
 		test.each([
 			// rich-v6 rows may hold only the first /v2/model/info page.
 			["litellm rich-v6", "litellm-proxy", "litellm", "litellm-rich-v6", "minimax/minimax-m3"],
+			["litellm rich-v11", "litellm-proxy", "litellm", "litellm-rich-v11", "stale-runner-roster"],
 			// PR #15652 reads `top_provider.max_completion_tokens`; v3 rows kept a larger output limit.
 			[
 				"openai-models-list context-v3",
@@ -2041,10 +2042,10 @@ describe("ModelRegistry", () => {
 			expect(providerModels(registry, provider)).toHaveLength(0);
 		});
 
-		test("restores LiteLLM backend session policy from rich-v11 alias rows without changing their API", () => {
+		test("restores LiteLLM backend session policy from cached alias rows without changing their API", () => {
 			const baseUrl = "http://litellm-proxy.example:4000/v1";
 			const cached = row("litellm-proxy", "minimax/minimax-m3", "openai-responses", baseUrl, { name: "MiniMax-M3" });
-			writeModelCache("litellm-proxy:litellm-rich-v11", Date.now(), [cached], true, "", cacheDb);
+			writeModelCache("litellm-proxy:litellm-rich-v12", Date.now(), [cached], true, "", cacheDb);
 			const registry = create({ "litellm-proxy": discoveryProvider("litellm", baseUrl) });
 			const model = registry.find("litellm-proxy", cached.id);
 			expect(model).toMatchObject({ name: "MiniMax-M3", api: "openai-responses", providerType: "litellm" });
