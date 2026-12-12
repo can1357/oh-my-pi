@@ -327,6 +327,71 @@ describe("ACP lazy startup", () => {
 		}
 	});
 
+	it("publishes a disk-edited model scope to existing and new ACP sessions", async () => {
+		const replacement = "openrouter/deepseek/deepseek-chat";
+		await using acp = await acpLaunch(undefined, { openrouter: "test-key" });
+		const cwd = await acp.workspace();
+		const config = path.join(acp.settings.getAgentDir(), "config.yml");
+		await Bun.write(config, `enabledModels:\n  - ${OPENROUTER}\n`);
+		await acp.settings.reloadFromDisk();
+
+		await expect(
+			acp.run(["--no-tools"], {
+				runAcpMode: async createSession => {
+					const clientToAgent = new TransformStream();
+					const agentToClient = new TransformStream();
+					const updated = Promise.withResolvers<SessionNotification>();
+					const client = new TestClient();
+					client.sessionUpdate = async notification => {
+						if (notification.update.sessionUpdate === "config_option_update") updated.resolve(notification);
+					};
+					const connection = new ClientSideConnection(
+						() => client,
+						ndJsonStream(clientToAgent.writable, agentToClient.readable),
+					);
+					const server = createAcpConnection(
+						ndJsonStream(agentToClient.writable, clientToAgent.readable),
+						createSession,
+					);
+					try {
+						await connection.initialize({ protocolVersion: 1, clientCapabilities: {} });
+						const params = { cwd, mcpServers: [] };
+						const opened = await connection.newSession(params);
+						const modelOption = (response: Pick<typeof opened, "configOptions">) =>
+							response.configOptions?.find(option => option.id === "model");
+						expect(modelOption(opened)).toMatchObject({
+							currentValue: OPENROUTER,
+							options: [expect.objectContaining({ value: OPENROUTER })],
+						});
+
+						await Bun.write(config, `enabledModels:\n  - ${replacement}\n`);
+						const notification = await updated.promise;
+						expect(notification.sessionId).toBe(opened.sessionId);
+						if (notification.update.sessionUpdate !== "config_option_update")
+							throw new Error("Missing config update");
+						const replacementOptions = [expect.objectContaining({ value: replacement })];
+						expect(modelOption(notification.update)).toMatchObject({
+							currentValue: OPENROUTER,
+							options: replacementOptions,
+						});
+						const switched = await connection.setSessionConfigOption({
+							sessionId: opened.sessionId,
+							configId: "model",
+							value: replacement,
+						});
+						expect(modelOption(switched)?.currentValue).toBe(replacement);
+						expect(modelOption(await connection.newSession(params))?.options).toEqual(replacementOptions);
+					} finally {
+						await closeTransport(clientToAgent.writable);
+						await closeTransport(agentToClient.writable);
+						await Promise.allSettled([connection.closed, server.closed]);
+					}
+					throw new Error(STOP);
+				},
+			}),
+		).rejects.toThrow(STOP);
+	}, 15_000);
+
 	it.each([false, true])("uses the workspace scope unless --models is explicit (%s)", async explicit => {
 		const workspaceSelector = "openrouter/deepseek/deepseek-chat";
 		await using acp = await acpLaunch(OPENROUTER, {
