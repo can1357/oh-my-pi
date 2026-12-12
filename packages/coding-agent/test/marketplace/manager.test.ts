@@ -473,6 +473,430 @@ describe("MarketplaceManager", () => {
 		expect(fs.realpathSync(link)).toBe(fs.realpathSync(pkg));
 	});
 
+	it("sweeps abandoned versions on upgrade but preserves other projects and in-progress copies", async () => {
+		const [active] = await installHelloIn("user");
+		const cache = path.dirname(active.installPath);
+		const orphan = getCachedPluginPath(cache, "test-marketplace", "hello-plugin", "0.8.0");
+		const shared = getCachedPluginPath(cache, "test-marketplace", "hello-plugin", "0.9.0");
+		const staging = path.join(cache, `.staging-${crypto.randomUUID()}`);
+		const other = getCachedPluginPath(cache, "another", "widget", "1.0.0");
+		for (const dir of [orphan, shared, staging, other]) put(path.join(dir, "marker"), "keep");
+		const sibling = path.join(root, "sibling", "installed_plugins.json");
+		await editJson(path.join(root, "project_registries.json"), index => {
+			index.registries = [sibling];
+		});
+		put(sibling, { version: 2, plugins: { [HELLO]: [{ ...active, scope: "project", installPath: shared }] } });
+		await manager.upgradePlugin(HELLO);
+		expect(fs.existsSync(orphan)).toBe(false);
+		expect(fs.existsSync(other)).toBe(true);
+		expect(await manager.cleanPluginCache()).toEqual({ removed: 1 });
+		expect(fs.existsSync(other)).toBe(false);
+		for (const dir of [shared, staging, active.installPath]) expect(fs.existsSync(dir)).toBe(true);
+	});
+
+	it.each(["missing", "legacy"] as const)(
+		"preserves untracked project versions with a %s index, but still reclaims newly installed versions",
+		async indexState => {
+			const [legacy] = await installHelloIn("project");
+			const indexPath = path.join(root, "project_registries.json");
+			const sibling = path.join(root, "sibling", "installed_plugins.json");
+			if (indexState === "missing") {
+				fs.unlinkSync(indexPath);
+			} else {
+				put(sibling, { version: 2, plugins: {} });
+				put(indexPath, { version: 1, registries: [sibling] });
+			}
+
+			const outside = createManager(root);
+			expect(await outside.cleanPluginCache()).toEqual({ removed: 0, retainedLegacy: 1 });
+			expect(fs.existsSync(legacy.installPath)).toBe(true);
+
+			await setPluginJsonVersion("2.0.0");
+			const newInstall = await outside.installPlugin("hello-plugin", "test-marketplace");
+			await setPluginJsonVersion("3.0.0");
+			const upgraded = await outside.upgradePlugin(HELLO);
+			expect(fs.existsSync(newInstall.installPath)).toBe(false);
+			expect(fs.existsSync(upgraded.installPath)).toBe(true);
+			await outside.uninstallPlugin(HELLO);
+			expect(fs.existsSync(upgraded.installPath)).toBe(false);
+			expect(fs.existsSync(legacy.installPath)).toBe(true);
+
+			if (indexState === "legacy") {
+				fs.unlinkSync(sibling);
+				await expect(outside.cleanPluginCache()).rejects.toThrow(/ENOENT/);
+			}
+		},
+	);
+
+	it.each(["lost", "restored legacy"] as const)(
+		"collects released tracked versions without reclassifying them as legacy when the list is %s",
+		async state => {
+			const [original] = await installHelloIn("project");
+			const list = path.join(root, "project_registries.json");
+			if (state === "restored legacy") {
+				put(list, { version: 1, registries: [path.join(root, "project", "installed_plugins.json")] });
+				fs.unlinkSync(path.join(root, "plugin_cache_owners.json"));
+			}
+			fs.renameSync(list, `${list}.bak`);
+			await setPluginJsonVersion("2.0.0");
+			const other = createManager(root, path.join(root, "second", "installed_plugins.json"));
+			const fresh = await other.installPlugin("hello-plugin", "test-marketplace", { scope: "project" });
+			const orphan = getCachedPluginPath(
+				path.dirname(fresh.installPath),
+				"test-marketplace",
+				"hello-plugin",
+				"0.9.0",
+			);
+			put(path.join(orphan, "marker"), "unreferenced");
+			if (state === "restored legacy") fs.renameSync(`${list}.bak`, list);
+			const outside = createManager(root);
+			await outside.cleanPluginCache();
+			expect(fs.existsSync(orphan)).toBe(false);
+			expect(fs.existsSync(original.installPath)).toBe(true);
+			expect(fs.existsSync(fresh.installPath)).toBe(true);
+			await other.uninstallPlugin(HELLO, "project");
+			await manager.uninstallPlugin(HELLO, "project");
+			await outside.cleanPluginCache();
+			expect(fs.existsSync(fresh.installPath)).toBe(false);
+			expect(fs.existsSync(original.installPath)).toBe(state === "restored legacy");
+		},
+	);
+
+	it("keeps an offline project's last installed versions while other installs and doctor still collect orphans", async () => {
+		const [first] = await installHelloIn("project");
+		await setPluginJsonVersion("2.0.0");
+		const held = await manager.upgradePlugin(HELLO, "project");
+		await manager.setPluginEnabled(HELLO, false, "project");
+		const project = path.join(root, "project");
+		const offline = path.join(root, "offline");
+		const outside = createManager(root);
+		const unrelated = getCachedPluginPath(path.dirname(held.installPath), "another", "widget", "0.5.0");
+		put(path.join(unrelated, "marker"), "unreferenced");
+		fs.renameSync(project, offline);
+
+		await setPluginJsonVersion("3.0.0");
+		const user = await outside.installPlugin("hello-plugin", "test-marketplace");
+		// The prior project version is no longer reserved, even if a copy reappears.
+		put(path.join(first.installPath, "marker"), "unreferenced");
+		await outside.uninstallPlugin(HELLO);
+		expect(fs.existsSync(user.installPath)).toBe(false);
+		expect(fs.existsSync(first.installPath)).toBe(false);
+		expect(fs.existsSync(unrelated)).toBe(true);
+		expect(await outside.cleanPluginCache()).toEqual({
+			removed: 1,
+			unavailableProjects: [path.join(project, "installed_plugins.json")],
+		});
+		expect(fs.existsSync(unrelated)).toBe(false);
+		expect(fs.existsSync(held.installPath)).toBe(true);
+
+		fs.renameSync(offline, project);
+		await manager.uninstallPlugin(HELLO, "project");
+		expect(fs.existsSync(held.installPath)).toBe(false);
+	});
+
+	it("does not mistake another project at a moved project's old path for the original owner", async () => {
+		const [alpha] = await installHelloIn("project");
+		const first = path.join(root, "project");
+		const second = path.join(root, "second");
+		const away = path.join(root, "away");
+		const sibling = createManager(root, path.join(second, "installed_plugins.json"));
+		await sibling.addMarketplace(namedMarketplace(path.join(root, "beta-market"), "beta-market", "beta"));
+		const beta = await sibling.installPlugin("beta", "beta-market", { scope: "project" });
+		fs.renameSync(first, away);
+		fs.renameSync(second, first);
+
+		const outside = createManager(root);
+		await outside.cleanPluginCache();
+		expect(fs.realpathSync(path.join(away, "node_modules", "hello-plugin"))).toBe(fs.realpathSync(alpha.installPath));
+		expect(fs.realpathSync(path.join(first, "node_modules", "beta"))).toBe(fs.realpathSync(beta.installPath));
+		await createManager(root, path.join(away, "installed_plugins.json")).uninstallPlugin(HELLO, "project");
+		expect(fs.existsSync(alpha.installPath)).toBe(false);
+		expect(fs.existsSync(beta.installPath)).toBe(true);
+		fs.renameSync(first, second);
+		await sibling.uninstallPlugin("beta@beta-market", "project");
+		expect(fs.existsSync(beta.installPath)).toBe(false);
+	});
+
+	it("keeps plugin operations available during index damage and protects new project installs after repair", async () => {
+		await installHelloIn("project");
+		const file = path.join(root, "project_registries.json");
+		const original = fs.readFileSync(file, "utf8");
+		put(file, "{");
+		await manager.setPluginEnabled(HELLO, false, "project");
+		expect((await registered("project"))?.[0].enabled).toBe(false);
+		await manager.setPluginEnabled(HELLO, true, "project");
+		const outside = createManager(root);
+		await setPluginJsonVersion("2.0.0");
+		const project = await manager.upgradePlugin(HELLO, "project");
+		const sibling = createManager(root, path.join(root, "sibling", "installed_plugins.json"));
+		await sibling.addMarketplace(namedMarketplace(path.join(root, "other-market"), "other-market", "widget"));
+		const added = await sibling.installPlugin("widget", "other-market", { scope: "project" });
+		fs.renameSync(path.join(root, "sibling"), path.join(root, "offline"));
+		await setPluginJsonVersion("3.0.0");
+		const user = await outside.installPlugin("hello-plugin", "test-marketplace");
+		await setPluginJsonVersion("4.0.0");
+		const updated = await outside.upgradePlugin(HELLO);
+		await outside.uninstallPlugin(HELLO);
+		expect(fs.readFileSync(file, "utf8")).toBe("{");
+		expect(fs.existsSync(user.installPath)).toBe(true);
+		expect(fs.existsSync(updated.installPath)).toBe(true);
+		await expect(outside.cleanPluginCache()).rejects.toThrow(/Invalid project registries index/);
+
+		put(file, original);
+		await outside.cleanPluginCache();
+		expect(fs.existsSync(project.installPath)).toBe(true);
+		expect(fs.existsSync(added.installPath)).toBe(true);
+		expect(fs.existsSync(user.installPath)).toBe(false);
+		expect(fs.existsSync(updated.installPath)).toBe(false);
+	});
+
+	it.each([
+		"doctor",
+		"user install --force",
+		"user upgrade",
+		"user uninstall",
+		"doctor with newer project offline",
+		"doctor with original project offline",
+	] as const)(
+		"%s preserves project ownership after a stale index restore without preventing cache collection",
+		async consumer => {
+			const [, original] = await installHelloIn("user", "project");
+			const outside = createManager(root);
+			const indexPath = path.join(root, "project_registries.json");
+			const backup = path.join(root, "project-registry-backup.json");
+			fs.renameSync(indexPath, backup);
+
+			const secondProject = path.join(root, "second");
+			const offlineProject = path.join(root, "offline");
+			const second = createManager(root, path.join(secondProject, "installed_plugins.json"));
+			await setPluginJsonVersion("2.0.0");
+			const fresh = await second.installPlugin("hello-plugin", "test-marketplace", { scope: "project" });
+			const orphan = getCachedPluginPath(
+				path.dirname(fresh.installPath),
+				"test-marketplace",
+				"hello-plugin",
+				"0.5.0",
+			);
+			put(path.join(orphan, "marker"), "unreferenced");
+			const offline =
+				consumer === "doctor with newer project offline"
+					? secondProject
+					: consumer === "doctor with original project offline"
+						? path.join(root, "project")
+						: undefined;
+			if (offline) fs.renameSync(offline, offlineProject);
+			fs.renameSync(backup, indexPath);
+
+			switch (consumer) {
+				case "doctor":
+				case "doctor with newer project offline":
+				case "doctor with original project offline":
+					await outside.cleanPluginCache();
+					break;
+				case "user install --force":
+					await setPluginJsonVersion("3.0.0");
+					expect((await outside.installPlugin("hello-plugin", "test-marketplace", { force: true })).version).toBe(
+						"3.0.0",
+					);
+					break;
+				case "user upgrade":
+					await setPluginJsonVersion("3.0.0");
+					expect((await outside.upgradePlugin(HELLO, "user")).version).toBe("3.0.0");
+					break;
+				case "user uninstall":
+					await outside.uninstallPlugin(HELLO, "user");
+					break;
+			}
+
+			expect(fs.existsSync(orphan)).toBe(false);
+			if (offline) fs.renameSync(offlineProject, offline);
+			for (const [dir, entry, version] of [
+				[path.join(root, "project"), original, "1.0.0"],
+				[secondProject, fresh, "2.0.0"],
+			] as const) {
+				const link = path.join(dir, "node_modules", "hello-plugin");
+				expect(fs.realpathSync(link)).toBe(fs.realpathSync(entry.installPath));
+				expect((await Bun.file(path.join(link, ".claude-plugin", "plugin.json")).json()).version).toBe(version);
+			}
+
+			await second.uninstallPlugin(HELLO, "project");
+			await outside.cleanPluginCache();
+			expect(fs.existsSync(fresh.installPath)).toBe(false);
+			expect(fs.existsSync(original.installPath)).toBe(true);
+			if (consumer === "user uninstall") {
+				await manager.uninstallPlugin(HELLO, "project");
+				await outside.cleanPluginCache();
+				expect(fs.existsSync(original.installPath)).toBe(false);
+			}
+		},
+	);
+
+	it("retains the cache target when the project's own path alias goes offline with it", async () => {
+		const [held] = await installHelloIn("project");
+		const project = path.join(root, "project");
+		const alias = path.join(project, "link");
+		await fsp.symlink(held.installPath, alias, "junction");
+		put(path.join(project, "installed_plugins.json"), {
+			version: 2,
+			plugins: { [HELLO]: [{ ...held, installPath: alias }] },
+		});
+		const outside = createManager(root);
+		await outside.cleanPluginCache();
+		fs.renameSync(project, path.join(root, "offline"));
+		const orphan = getCachedPluginPath(path.dirname(held.installPath), "test-marketplace", "hello-plugin", "0.9.0");
+		put(path.join(orphan, "marker"), "unreferenced");
+		await outside.cleanPluginCache();
+		expect(fs.existsSync(held.installPath)).toBe(true);
+		expect(fs.existsSync(orphan)).toBe(false);
+	});
+
+	it("defers cleanup until a missing or damaged sibling registry can be read", async () => {
+		const [active] = await installHelloIn("user");
+		const sibling = path.join(root, "sibling", "installed_plugins.json");
+		await editJson(path.join(root, "project_registries.json"), index => {
+			index.registries = [sibling];
+		});
+		await manager.uninstallPlugin(HELLO);
+		await expect(manager.cleanPluginCache()).rejects.toThrow(/ENOENT/);
+		expect(fs.existsSync(active.installPath)).toBe(true);
+
+		for (const content of ["{", { version: 2, plugins: { [HELLO]: [{ installPath: "relative" }] } }]) {
+			put(sibling, content);
+			await expect(manager.cleanPluginCache()).rejects.toThrow(/Invalid .* registry|Invalid plugin install paths/);
+			expect(fs.existsSync(active.installPath)).toBe(true);
+		}
+
+		put(sibling, { version: 2, plugins: {} });
+		if (process.platform !== "win32" && process.getuid?.() !== 0) {
+			fs.chmodSync(sibling, 0);
+			try {
+				await expect(manager.cleanPluginCache()).rejects.toThrow(/EACCES/);
+				expect(fs.existsSync(active.installPath)).toBe(true);
+			} finally {
+				fs.chmodSync(sibling, 0o600);
+			}
+		}
+
+		expect(await manager.cleanPluginCache()).toEqual({ removed: 1 });
+		expect(fs.existsSync(active.installPath)).toBe(false);
+	});
+
+	it("does not sweep on a corrupt or inaccessible index or a missing user registry", async () => {
+		const [active] = await installHelloIn("user");
+		const indexPath = path.join(root, "project_registries.json");
+		const validIndex = fs.readFileSync(indexPath, "utf8");
+		const orphan = getCachedPluginPath(path.dirname(active.installPath), "test-marketplace", "hello-plugin", "0.9.0");
+		put(path.join(orphan, "marker"), "keep");
+		for (const invalid of [
+			"{",
+			{ version: 2, registries: [] },
+			{ version: 2, registries: [0], pinned: [], references: {} },
+			{ version: 2, registries: [indexPath], pinned: [], references: { [indexPath]: ["relative"] } },
+		]) {
+			put(indexPath, invalid);
+			await expect(manager.cleanPluginCache()).rejects.toThrow(/Invalid project registries index/);
+			expect(fs.existsSync(orphan)).toBe(true);
+		}
+
+		if (process.platform !== "win32" && process.getuid?.() !== 0) {
+			put(indexPath, validIndex);
+			fs.chmodSync(indexPath, 0);
+			try {
+				await expect(manager.cleanPluginCache()).rejects.toThrow(/EACCES/);
+				expect(fs.existsSync(orphan)).toBe(true);
+			} finally {
+				fs.chmodSync(indexPath, 0o600);
+			}
+		}
+
+		put(indexPath, validIndex);
+		fs.unlinkSync(path.join(root, "installed_plugins.json"));
+		await expect(manager.cleanPluginCache()).rejects.toThrow(/ENOENT/);
+		expect(fs.existsSync(orphan)).toBe(true);
+		expect(fs.existsSync(active.installPath)).toBe(true);
+	});
+
+	it("skips cleanup when a restored project list is missing an owner and its reservation cannot be read", async () => {
+		await installHelloIn("user");
+		const list = path.join(root, "project_registries.json");
+		const prior = fs.readFileSync(list, "utf8");
+		await setPluginJsonVersion("2.0.0");
+		const project = await installHello({ scope: "project" });
+		const outside = createManager(root);
+		const owners = path.join(root, "plugin_cache_owners.json");
+		const saved = fs.readFileSync(owners, "utf8");
+		const orphan = getCachedPluginPath(
+			path.dirname(project.installPath),
+			"test-marketplace",
+			"hello-plugin",
+			"0.9.0",
+		);
+		put(path.join(orphan, "marker"), "unreferenced");
+		put(list, prior);
+		put(owners, {
+			version: 1,
+			pinned: [],
+			references: { [path.join(root, "project", "installed_plugins.json")]: { "1:2:3": ["relative"] } },
+		});
+		await outside.uninstallPlugin(HELLO);
+		await expect(outside.cleanPluginCache()).rejects.toThrow(/Invalid plugin cache ownership/);
+		expect(fs.existsSync(orphan)).toBe(true);
+		expect(fs.existsSync(project.installPath)).toBe(true);
+
+		put(owners, saved);
+		await outside.cleanPluginCache();
+		expect(fs.existsSync(orphan)).toBe(false);
+		expect(fs.realpathSync(path.join(root, "project", "node_modules", "hello-plugin"))).toBe(
+			fs.realpathSync(project.installPath),
+		);
+	});
+
+	it("retains a project cache referenced by either of two concurrent installs", async () => {
+		await addHello();
+		const sibling = createManager(root, path.join(root, "sibling", "installed_plugins.json"));
+		const outside = createManager(root);
+		const [entry] = await Promise.all([
+			installHello({ scope: "project" }),
+			sibling.installPlugin("hello-plugin", "test-marketplace", { scope: "project" }),
+			outside.cleanPluginCache(),
+		]);
+
+		await manager.uninstallPlugin(HELLO, "project");
+		await outside.cleanPluginCache();
+		expect(fs.existsSync(entry.installPath)).toBe(true);
+		await sibling.uninstallPlugin(HELLO, "project");
+		expect(fs.existsSync(entry.installPath)).toBe(false);
+	});
+
+	it("does not lose an enable change or new install when they write the same user registry", async () => {
+		await installHelloIn("user");
+		await manager.addMarketplace(namedMarketplace(path.join(root, "second"), "second-market", "widget"));
+		const outside = createManager(root);
+		const [, entry] = await Promise.all([
+			manager.setPluginEnabled(HELLO, false),
+			outside.installPlugin("widget", "second-market"),
+		]);
+		const installed = await outside.listInstalledPlugins();
+		expect(installed.find(plugin => plugin.id === HELLO)?.entries[0].enabled).toBe(false);
+		expect(installed.find(plugin => plugin.id === "widget@second-market")?.entries[0].installPath).toBe(
+			entry.installPath,
+		);
+		expect((await lock()).plugins["hello-plugin"].enabled).toBe(false);
+		expect((await lock()).plugins.widget.enabled).toBe(true);
+	});
+
+	it("tracks an existing project registry when it is first modified by enable", async () => {
+		await installHelloIn("project");
+		const indexPath = path.join(root, "project_registries.json");
+		fs.unlinkSync(indexPath);
+		await manager.setPluginEnabled(HELLO, false, "project");
+		expect((await registered("project"))?.[0].enabled).toBe(false);
+
+		// Deleting that now-tracked file must stop cleanup even from a different project.
+		fs.unlinkSync(path.join(root, "project", "installed_plugins.json"));
+		await expect(createManager(root).cleanPluginCache()).rejects.toThrow(/ENOENT/);
+	});
+
 	it("a case-only runtime rename on forced reinstall migrates links, lock keys, features, and settings in both scopes", async () => {
 		const source = namedMarketplace(path.join(root, "rename"), "rename-market", "widget", "Widget");
 		const project = path.join(root, "project");
@@ -654,6 +1078,80 @@ describe("MarketplaceManager", () => {
 		expect(fs.existsSync(second.installPath)).toBe(true);
 		expect((await lock()).plugins["hello-plugin"].enabled).toBe(false);
 		expect(await installedIds()).toEqual([HELLO]);
+	});
+
+	it.each(["damaged other scope", "missing tracked user registry"] as const)(
+		"rejects a user install in preview and on disk with a %s",
+		async failure => {
+			await installHelloIn("project");
+			const user = path.join(root, "installed_plugins.json");
+			if (failure === "damaged other scope") put(path.join(root, "project", "installed_plugins.json"), "{");
+			else fs.unlinkSync(user);
+			const error = failure === "damaged other scope" ? /Invalid installed plugins registry/ : /ENOENT/;
+			await expect(manager.validateInstallPlugin("hello-plugin", "test-marketplace")).rejects.toThrow(error);
+			await expect(installHello()).rejects.toThrow(error);
+			expect(fs.existsSync(user)).toBe(failure === "damaged other scope");
+			expect(fs.existsSync(path.join(root, "node_modules", "hello-plugin"))).toBe(false);
+		},
+	);
+
+	it("rejects Git install and upgrade previews while the tracked user registry is missing", async () => {
+		await installHelloIn("project");
+		await setCatalogEntry("version", "2.0.0");
+		// This directory isn't a Git checkout. Previews must work without cloning it.
+		await setCatalogEntry("source", {
+			source: "git-subdir",
+			url: Bun.pathToFileURL(mkt).href,
+			path: "plugins/hello-plugin",
+		});
+		const freshRegistry = path.join(root, "fresh", "installed_plugins.json");
+		const fresh = createManager(root, freshRegistry);
+		const previewInstall = () =>
+			fresh.validateInstallPlugin("hello-plugin", "test-marketplace", { scope: "project" });
+		const user = path.join(root, "installed_plugins.json");
+		fs.renameSync(user, `${user}.bak`);
+
+		await expect(previewInstall()).rejects.toThrow(/ENOENT.*installed_plugins\.json/);
+		await expect(manager.previewUpgradePlugin(HELLO, "project")).rejects.toThrow(/ENOENT.*installed_plugins\.json/);
+		expect(await manager.previewUpgradeAllPlugins()).toEqual([]);
+		expect(fs.existsSync(user)).toBe(false);
+
+		fs.renameSync(`${user}.bak`, user);
+		await previewInstall();
+		expect(fs.existsSync(freshRegistry)).toBe(false);
+		expect(await manager.previewUpgradePlugin(HELLO, "project")).toMatchObject([
+			{ scope: "project", from: "1.0.0", to: "2.0.0" },
+		]);
+		expect(await manager.previewUpgradeAllPlugins()).toEqual([
+			{ pluginId: HELLO, scope: "project", from: "1.0.0", to: "2.0.0" },
+		]);
+	});
+
+	it("uses surviving ownership records for project install previews while the project list is missing", async () => {
+		const [installed] = await installHelloIn("project");
+		const list = path.join(root, "project_registries.json");
+		const project = path.join(root, "project", "installed_plugins.json");
+		const owners = path.join(root, "plugin_cache_owners.json");
+		const saved = fs.readFileSync(owners, "utf8");
+		fs.renameSync(list, `${list}.bak`);
+		put(owners, "{");
+		const options = { scope: "project", force: true } as const;
+		await expect(manager.validateInstallPlugin("hello-plugin", "test-marketplace", options)).rejects.toThrow(
+			/Invalid plugin cache ownership/,
+		);
+		expect(fs.existsSync(list)).toBe(false);
+		await expect(installHello(options)).rejects.toThrow(/Invalid plugin cache ownership/);
+
+		put(owners, saved);
+		fs.renameSync(project, `${project}.bak`);
+		await manager.addMarketplace(namedMarketplace(path.join(root, "second"), "second-market", "widget"));
+		await expect(manager.validateInstallPlugin("widget", "second-market", { scope: "project" })).rejects.toThrow(
+			/ENOENT/,
+		);
+		expect(fs.existsSync(list)).toBe(false);
+		await expect(manager.installPlugin("widget", "second-market", { scope: "project" })).rejects.toThrow(/ENOENT/);
+		expect(fs.existsSync(installed.installPath)).toBe(true);
+		expect(fs.existsSync(project)).toBe(false);
 	});
 
 	it("validateInstallPlugin checks preconditions without mutating registries", async () => {

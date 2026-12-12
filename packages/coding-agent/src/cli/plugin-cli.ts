@@ -760,6 +760,37 @@ async function handleDoctor(
 ): Promise<void> {
 	if (flags.fix) refuseDryRun(flags, "doctor --fix");
 	const checks = await manager.doctor({ fix: flags.fix });
+	if (flags.fix) {
+		try {
+			const { removed, retainedLegacy, unavailableProjects } = await (
+				await makeMarketplaceManager()
+			).cleanPluginCache();
+			if (removed) {
+				checks.push({
+					name: "Marketplace cache",
+					status: "ok",
+					message: `Unused plugin versions removed: ${removed}`,
+					fixed: true,
+				});
+			}
+			if (retainedLegacy) {
+				checks.push({
+					name: "Marketplace cache",
+					status: "warning",
+					message: `Kept ${retainedLegacy} legacy plugin version(s) that may still be in use by other projects`,
+				});
+			}
+			for (const file of unavailableProjects ?? []) {
+				checks.push({
+					name: "Marketplace cache",
+					status: "warning",
+					message: `Kept last known versions for unavailable project registry: ${file}. Restore the project there and rerun doctor --fix to refresh its references.`,
+				});
+			}
+		} catch (error) {
+			checks.push({ name: "Marketplace cache", status: "warning", message: `Cleanup skipped: ${error}` });
+		}
+	}
 
 	if (flags.json) {
 		console.log(JSON.stringify(checks, null, 2));

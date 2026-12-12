@@ -1,17 +1,17 @@
 /**
  * Registry read/write operations for the marketplace plugin system.
  *
- * Three registries:
+ * Registries:
  *   - marketplaces.json at getMarketplacesRegistryPath() — which catalogs the user has added
  *   - installed_plugins.json under getPluginsDir() — which plugins are installed
  *   - project_registries.json next to it — which project installed_plugins.json files
  *     link into the shared user plugin cache
+ *   - plugin_cache_owners.json — cache reservations independent of the restorable project list
  *
  * Read/write functions accept explicit file paths so callers control the
  * location. Path helpers compute the default paths from the dir singleton.
  *
- * Both use atomic write (tmp + rename). On Windows, rename over existing file
- * can fail with EPERM — fallback: unlink target then rename.
+ * Writers replace registries atomically (tmp + rename).
  */
 
 import * as fs from "node:fs/promises";
@@ -45,30 +45,13 @@ export function getPluginsCacheDir(): string {
 
 async function atomicWriteJson(filePath: string, data: unknown): Promise<void> {
 	const content = `${JSON.stringify(data, null, 2)}\n`;
-	const tmpPath = `${filePath}.tmp`;
-
-	await Bun.write(tmpPath, content);
-
+	const tmpPath = `${filePath}.${crypto.randomUUID()}.tmp`;
 	try {
+		await Bun.write(tmpPath, content);
 		await fs.rename(tmpPath, filePath);
 	} catch (err) {
-		// Windows EPERM fallback: unlink target, then rename
-		if ((err as NodeJS.ErrnoException).code === "EPERM") {
-			try {
-				await fs.unlink(filePath);
-			} catch {
-				// Target may not exist — that's fine
-			}
-			await fs.rename(tmpPath, filePath);
-		} else {
-			// Clean up tmp on unexpected errors
-			try {
-				await fs.unlink(tmpPath);
-			} catch {
-				// Best effort
-			}
-			throw err;
-		}
+		await fs.unlink(tmpPath).catch(() => {});
+		throw err;
 	}
 }
 
@@ -103,7 +86,15 @@ function emptyInstalledPluginsRegistry(): InstalledPluginsRegistry {
 	return { version: 2, plugins: {} };
 }
 
-export async function readInstalledPluginsRegistry(filePath: string): Promise<InstalledPluginsRegistry> {
+/**
+ * Reads an installed-plugins registry. Lenient by default: malformed content reads as empty.
+ * `strict` throws on malformed content or install paths instead, for callers that write the
+ * registry back or decide what is still referenced; `"required"` also throws when the file is missing.
+ */
+export async function readInstalledPluginsRegistry(
+	filePath: string,
+	strict: boolean | "required" = false,
+): Promise<InstalledPluginsRegistry> {
 	try {
 		const content = await Bun.file(filePath).text();
 		const data = tryParseJson<InstalledPluginsRegistry>(content);
@@ -111,17 +102,28 @@ export async function readInstalledPluginsRegistry(filePath: string): Promise<In
 			!data ||
 			typeof data !== "object" ||
 			typeof data.version !== "number" ||
+			(strict && data.version !== 2) ||
 			!data.plugins ||
 			typeof data.plugins !== "object" ||
 			Array.isArray(data.plugins)
 		) {
+			if (strict) throw new Error(`Invalid installed plugins registry: ${filePath}`);
 			logger.warn("Invalid installed plugins registry, returning empty", { path: filePath });
 			return emptyInstalledPluginsRegistry();
 		}
-		// Accept any numeric version — forward compatible reads
+		if (
+			strict &&
+			Object.values(data.plugins).some(
+				entries =>
+					!Array.isArray(entries) ||
+					entries.some(entry => typeof entry?.installPath !== "string" || !path.isAbsolute(entry.installPath)),
+			)
+		)
+			throw new Error(`Invalid plugin install paths: ${filePath}`);
+		// Lenient discovery reads preserve compatibility with older registry formats.
 		return { ...data, version: 2 };
 	} catch (err) {
-		if (isEnoent(err)) return emptyInstalledPluginsRegistry();
+		if (strict !== "required" && isEnoent(err)) return emptyInstalledPluginsRegistry();
 		throw err;
 	}
 }
@@ -141,24 +143,137 @@ export function getProjectRegistriesIndexPath(userRegistryPath: string): string 
 	return path.join(path.dirname(userRegistryPath), "project_registries.json");
 }
 
-/** Reads the indexed project registry paths; a missing or malformed index reads as empty. */
-export async function readProjectRegistriesIndex(filePath: string): Promise<string[]> {
-	try {
-		const data = tryParseJson<{ registries?: unknown }>(await Bun.file(filePath).text());
-		const registries = data?.registries;
-		if (!Array.isArray(registries)) {
-			logger.warn("Invalid project registries index, returning empty", { path: filePath });
-			return [];
-		}
-		return registries.filter((r): r is string => typeof r === "string");
-	} catch (err) {
-		if (isEnoent(err)) return [];
-		throw err;
-	}
+export interface PluginCacheOwners {
+	/**
+	 * Cache entry names present when tracking began or was repaired. A project install the index
+	 * never recorded may link any of them, so cleanup never removes them. Absent in an index written
+	 * before tracking covered every install: cleanup must pin the cache before it removes anything.
+	 */
+	pinned: string[];
+	/** Reservations by registry path and directory identity. A new project can reuse an offline one's path. */
+	references: Record<string, Record<string, string[]>>;
 }
 
-export async function writeProjectRegistriesIndex(filePath: string, registries: readonly string[]): Promise<void> {
-	await atomicWriteJson(filePath, { version: 1, registries });
+export interface ProjectRegistriesIndex extends PluginCacheOwners {
+	/** Absolute paths of project registries that may reference the shared plugin cache. */
+	registries: string[];
+	/** Held only by a replacement list, not permanently pinned when the original is restored. */
+	recoveryPins?: string[];
+}
+
+type ProjectTracking = ProjectRegistriesIndex | { registries: string[] };
+
+function absolutePaths(value: unknown): value is string[] {
+	return Array.isArray(value) && value.every(p => typeof p === "string" && path.isAbsolute(p));
+}
+
+function cacheNames(value: unknown): value is string[] {
+	return Array.isArray(value) && value.every(n => typeof n === "string" && n && path.basename(n) === n);
+}
+
+function cacheOwnersPath(indexPath: string): string {
+	return path.join(path.dirname(indexPath), "plugin_cache_owners.json");
+}
+
+/** The project list may be rolled back independently of installs made against the shared cache. */
+export async function readPluginCacheOwners(indexPath: string): Promise<PluginCacheOwners | undefined> {
+	const file = cacheOwnersPath(indexPath);
+	let content: string;
+	try {
+		content = await Bun.file(file).text();
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	}
+	const data = tryParseJson<{ version?: unknown; pinned?: unknown; references?: unknown }>(content);
+	const pinned = data?.pinned;
+	const references = data?.references;
+	if (
+		data?.version !== 1 ||
+		!cacheNames(pinned) ||
+		!references ||
+		typeof references !== "object" ||
+		Array.isArray(references) ||
+		!Object.entries(references).every(
+			([file, projects]) =>
+				path.isAbsolute(file) &&
+				projects &&
+				typeof projects === "object" &&
+				!Array.isArray(projects) &&
+				Object.entries(projects).every(
+					([id, paths]) => /^-?[0-9]+:[0-9]+:-?[0-9]+$/.test(id) && absolutePaths(paths),
+				),
+		)
+	) {
+		throw new Error(`Invalid plugin cache ownership records: ${file}`);
+	}
+	return { pinned, references: references as PluginCacheOwners["references"] };
+}
+
+export async function writePluginCacheOwners(
+	indexPath: string,
+	{ pinned, references }: PluginCacheOwners,
+): Promise<void> {
+	await atomicWriteJson(cacheOwnersPath(indexPath), { version: 1, pinned, references });
+}
+
+/** Read indexed paths, or `[]` for a missing/malformed index. Not suitable for cache cleanup. */
+export function readProjectRegistriesIndex(filePath: string): Promise<string[]>;
+/** Read tracking metadata; `undefined` only when missing, and throws on invalid/unreadable content. */
+export function readProjectRegistriesIndex(filePath: string, mode: "tracking"): Promise<ProjectTracking | undefined>;
+export async function readProjectRegistriesIndex(
+	filePath: string,
+	mode?: "tracking",
+): Promise<string[] | ProjectTracking | undefined> {
+	let content: string;
+	try {
+		content = await Bun.file(filePath).text();
+	} catch (err) {
+		if (isEnoent(err)) return mode === "tracking" ? undefined : [];
+		throw err;
+	}
+	const data = tryParseJson<{
+		version?: unknown;
+		registries?: unknown;
+		cacheTracking?: unknown;
+		recoveryPins?: unknown;
+	}>(content);
+	const registries = data?.registries;
+	if (mode !== "tracking") {
+		if (Array.isArray(registries)) {
+			return registries.filter((registry): registry is string => typeof registry === "string");
+		}
+		logger.warn("Invalid project registries index, returning empty", { path: filePath });
+		return [];
+	}
+	if (
+		data?.version !== 1 ||
+		!absolutePaths(registries) ||
+		(data.cacheTracking !== undefined && data.cacheTracking !== true) ||
+		(data.recoveryPins !== undefined && !cacheNames(data.recoveryPins))
+	) {
+		throw new Error(`Invalid project registries index: ${filePath}`);
+	}
+	// A legacy writer replaces the list without the tracking marker. Its installs predate our
+	// reservations, so the manager must establish a conservative baseline before sweeping.
+	if (!data.cacheTracking) return { registries };
+	const owners = await readPluginCacheOwners(filePath);
+	return owners ? { registries, ...owners, recoveryPins: data.recoveryPins } : { registries };
+}
+
+export async function writeProjectRegistriesIndex(
+	filePath: string,
+	index: readonly string[] | ProjectRegistriesIndex,
+): Promise<void> {
+	if (!("registries" in index)) return atomicWriteJson(filePath, { version: 1, registries: index });
+	// Publish reservations first: an interrupted update must never leave the list ahead of the cache.
+	await writePluginCacheOwners(filePath, index);
+	await atomicWriteJson(filePath, {
+		version: 1,
+		registries: index.registries,
+		cacheTracking: true,
+		recoveryPins: index.recoveryPins,
+	});
 }
 
 // ── Marketplace CRUD ─────────────────────────────────────────────────
@@ -223,11 +338,11 @@ export function getInstalledPlugin(reg: InstalledPluginsRegistry, id: string): I
  * referenced by another scope's registry.
  */
 export function collectReferencedPaths(...registries: InstalledPluginsRegistry[]): Set<string> {
-	return new Set(
-		registries.flatMap(r =>
-			Object.values(r.plugins)
-				.flat()
-				.map(e => e.installPath),
-		),
-	);
+	const paths = new Set<string>();
+	for (const registry of registries) {
+		for (const entries of Object.values(registry.plugins)) {
+			for (const entry of entries) paths.add(entry.installPath);
+		}
+	}
+	return paths;
 }

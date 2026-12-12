@@ -104,4 +104,68 @@ describe("plugin cache", () => {
 		expect(await cleanOrphanedCache(cacheDir, new Set())).toEqual({ removed: 1 });
 		expect(fs.readdirSync(cacheDir)).toHaveLength(0);
 	});
+
+	it("keeps aliased references and sweeps only real version directories", async () => {
+		const { cached: active } = await cacheSource("plugin-a");
+		const { cached: unused } = await cacheSource("plugin-b");
+		const alias = path.join(tmpDir, "alias");
+		await fsp.symlink(cacheDir, alias, "junction");
+		const versionLink = getCachedPluginPath(cacheDir, "HexRaysSA", "plugin-c", "1.0.0");
+		await fsp.symlink(active, versionLink, "junction");
+		const versionFile = getCachedPluginPath(cacheDir, "HexRaysSA", "plugin-d", "1.0.0");
+		await Bun.write(versionFile, "keep");
+		const unrelated = path.join(cacheDir, "user-notes");
+		await fsp.mkdir(unrelated);
+
+		const reference = path.join(alias, path.basename(active));
+		expect(await cleanOrphanedCache(cacheDir, new Set([reference]))).toEqual({ removed: 1 });
+		expect(fs.existsSync(unused)).toBe(false);
+		for (const file of [active, versionLink, versionFile, unrelated]) {
+			expect(fs.existsSync(file)).toBe(true);
+		}
+	});
+
+	it("retains referenced cache versions and collects orphans with swap-like suffixes", async () => {
+		const { cached: active } = await cacheSource("p", "1.0.0.previous-123");
+		const { cached: unused } = await cacheSource("p", "1.0.0.staging-456");
+		expect(active).toBe(path.join(cacheDir, "HexRaysSA___p___1.0.0.previous-123"));
+		expect(unused).toBe(path.join(cacheDir, "HexRaysSA___p___1.0.0.staging-456"));
+
+		expect(await cleanOrphanedCache(cacheDir, new Set([active]), "p@HexRaysSA")).toEqual({ removed: 1 });
+		expect(fs.existsSync(path.join(active, "plugin.json"))).toBe(true);
+		expect(fs.existsSync(unused)).toBe(false);
+
+		expect(await cleanOrphanedCache(cacheDir, new Set())).toEqual({ removed: 1 });
+		expect(fs.existsSync(active)).toBe(false);
+	});
+
+	it("keeps live swap copies during cleanup and restores the old cache if promotion fails", async () => {
+		const { source, cached } = await cacheSource("p");
+		const { cached: orphan } = await cacheSource("p", "1.0.0.staging-456");
+		await fsp.writeFile(path.join(source, "plugin.json"), "rebuilt");
+
+		const promotionError = new Error("Cannot promote staged cache");
+		const rename = fsp.rename;
+		const renameSpy = spyOn(fsp, "rename").mockImplementation(async (from, to) => {
+			if (to === cached && path.basename(String(from)).startsWith(".staging-")) throw promotionError;
+			await rename(from, to);
+			if (from !== cached) return;
+
+			// The previous copy has just moved aside, and the staged copy has not been promoted yet.
+			expect(await cleanOrphanedCache(cacheDir, new Set())).toEqual({ removed: 1 });
+			expect(fs.existsSync(orphan)).toBe(false);
+			expect(fs.readdirSync(cacheDir).sort()).toEqual([
+				expect.stringMatching(/^\.previous-/),
+				expect.stringMatching(/^\.staging-/),
+			]);
+		});
+		try {
+			await expect(cachePlugin(source, cacheDir, "HexRaysSA", "p", "1.0.0")).rejects.toBe(promotionError);
+		} finally {
+			renameSpy.mockRestore();
+		}
+
+		expect(fs.readdirSync(cacheDir)).toEqual([path.basename(cached)]);
+		expect(await Bun.file(path.join(cached, "plugin.json")).json()).toEqual({ name: "p" });
+	});
 });

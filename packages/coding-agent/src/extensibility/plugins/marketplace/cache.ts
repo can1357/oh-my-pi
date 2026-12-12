@@ -104,11 +104,11 @@ export async function cachePlugin(
 	// Ensure cache directory exists before writing into it
 	await fs.mkdir(cacheDir, { recursive: true });
 
-	// Copy to a staging directory first, then rename into place.
-	// This prevents destroying an active install if fs.cp fails mid-copy.
-	const suffix = Date.now();
-	const stagingPath = `${targetPath}.staging-${suffix}`;
-	const previousPath = `${targetPath}.previous-${suffix}`;
+	// Keep both swap paths beside the target for renames, but outside the cache key namespace
+	// so orphan cleanup never sees an in-progress swap as a cached version.
+	const swapId = crypto.randomUUID();
+	const stagingPath = path.join(cacheDir, `.staging-${swapId}`);
+	const previousPath = path.join(cacheDir, `.previous-${swapId}`);
 	let movedAside = false;
 	try {
 		await fs.cp(sourcePath, stagingPath, { recursive: true });
@@ -156,29 +156,83 @@ export async function removeCachedPlugin(
 	await fs.rm(targetPath, { recursive: true, force: true });
 }
 
-/**
- * Remove all cache entries whose full path is not in `installedPaths`.
- *
- * Returns the count of removed directories. If `cacheDir` does not exist,
- * returns `{ removed: 0 }` rather than throwing.
- */
-export async function cleanOrphanedCache(cacheDir: string, installedPaths: Set<string>): Promise<{ removed: number }> {
-	let entries: string[];
+/** List cache version directory names, ignoring in-progress swap copies, links, and unrelated entries. */
+export async function listCacheVersions(cacheDir: string, pluginId?: string): Promise<string[]> {
+	let entries: nodeFs.Dirent[];
 	try {
-		entries = await fs.readdir(cacheDir);
+		entries = await fs.readdir(cacheDir, { withFileTypes: true });
 	} catch (err) {
-		if (isEnoent(err)) return { removed: 0 };
+		if (isEnoent(err)) return [];
 		throw err;
 	}
 
-	let removed = 0;
+	const versions: string[] = [];
 	for (const entry of entries) {
-		const fullPath = path.join(cacheDir, entry);
-		if (!installedPaths.has(fullPath)) {
-			await fs.rm(fullPath, { recursive: true, force: true });
-			removed++;
+		if (!entry.isDirectory()) continue;
+		const match = /^([^_]+)___([^_]+)___(.+)$/.exec(entry.name);
+		if (!match) continue;
+		const [, market, name, version] = match;
+		if (!isValidNameSegment(market) || !isValidNameSegment(name) || !isValidVersionForCache(version)) continue;
+		if (!pluginId || `${name}@${market}` === pluginId) versions.push(entry.name);
+	}
+	return versions;
+}
+
+export interface PluginCacheCleanup {
+	removed: number;
+	/** Unreferenced-on-record versions retained because we don't know every project that may use them. */
+	retainedLegacy?: number;
+	/** Registry files whose project directories were unavailable, so their saved references were retained. */
+	unavailableProjects?: string[];
+}
+
+/** Match registry paths and their real targets to the same case-folded keys used during cleanup. */
+export async function referencedCacheVersions(
+	cacheDir: string,
+	installedPaths: Iterable<string>,
+): Promise<Set<string>> {
+	const root = path.resolve(cacheDir).toLowerCase();
+	const referenced = new Set<string>();
+	let realRoot: string | undefined;
+	const retain = (root: string, installPath: string) => {
+		const [entry] = path.relative(root, installPath.toLowerCase()).split(path.sep, 1);
+		if (entry && entry !== "..") referenced.add(entry);
+	};
+	for (const installPath of installedPaths) {
+		retain(root, path.resolve(installPath));
+		try {
+			realRoot ??= (await fs.realpath(cacheDir)).toLowerCase();
+			retain(realRoot, await fs.realpath(installPath));
+		} catch (err) {
+			if (!isEnoent(err)) throw err;
 		}
 	}
 
-	return { removed };
+	return referenced;
+}
+
+/** Remove unreferenced version directories, retaining any that predate trustworthy project tracking. */
+export async function cleanOrphanedCache(
+	cacheDir: string,
+	installedPaths: ReadonlySet<string>,
+	pluginId?: string,
+	pinned: readonly string[] = [],
+): Promise<PluginCacheCleanup> {
+	const versions = await listCacheVersions(cacheDir, pluginId);
+	if (versions.length === 0) return { removed: 0 };
+	const referenced = await referencedCacheVersions(cacheDir, installedPaths);
+	const legacy = new Set(pinned.map(name => name.toLowerCase()));
+	let removed = 0;
+	let retainedLegacy = 0;
+	for (const entry of versions) {
+		const key = entry.toLowerCase();
+		if (referenced.has(key)) continue;
+		if (legacy.has(key)) {
+			retainedLegacy++;
+			continue;
+		}
+		await fs.rm(path.join(cacheDir, entry), { recursive: true, force: true });
+		removed++;
+	}
+	return retainedLegacy > 0 ? { removed, retainedLegacy } : { removed };
 }
