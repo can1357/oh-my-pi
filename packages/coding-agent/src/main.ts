@@ -1067,6 +1067,25 @@ export async function normalizeSessionIdArg(parsed: Args, cwd: string): Promise<
 }
 
 /**
+ * Refuses to resume a session recorded in an existing directory other than an explicit `--cwd`:
+ * startup would move into the recorded directory and leave `--cwd` unused. A recorded directory
+ * that is gone keeps its own handling (move prompt, stranded worktree).
+ */
+async function assertResumeMatchesExplicitCwd(
+	sessionArg: string,
+	recordedCwd: string | undefined,
+	explicitCwd: string | undefined,
+): Promise<void> {
+	if (!explicitCwd || !recordedCwd) return;
+	if (normalizePathForComparison(recordedCwd) === normalizePathForComparison(explicitCwd)) return;
+	if (await directoryIsMissing(recordedCwd)) return;
+	throw new SessionResolutionError(
+		`Session "${sessionArg}" was recorded in ${recordedCwd}, not in --cwd ${explicitCwd}.`,
+		`Drop --cwd to resume it in ${recordedCwd}, or use --fork ${sessionArg} to continue it as a new session in ${explicitCwd}.`,
+	);
+}
+
+/**
  * Opens a resume target, first moving it into `cwd` when its recorded directory is gone.
  * Returns `undefined` when the user declines the move.
  */
@@ -1375,6 +1394,11 @@ export async function createSessionManager(
 		if (isSessionPathArg(sessionArg)) {
 			// The conversation may have gone on in a sibling file while another process held this one.
 			const continuation = await findSessionContinuation(sessionArg);
+			// Only an explicit --cwd pays for reading the header before the open.
+			if (parsed.cwd) {
+				const recorded = continuation?.session ?? (await readSessionInfo(sessionArg));
+				await assertResumeMatchesExplicitCwd(sessionArg, recorded?.cwd, parsed.cwd);
+			}
 			if (continuation) options.onSessionContinuation?.(continuation);
 			let manager: SessionManager;
 			try {
@@ -1390,6 +1414,7 @@ export async function createSessionManager(
 		}
 		const target = await resolveResumeTarget(sessionArg, cwd, sessionDir);
 		if (!target) throw sessionNotFound(sessionArg);
+		await assertResumeMatchesExplicitCwd(sessionArg, target.session.cwd, parsed.cwd);
 		if (target.continuation) options.onSessionContinuation?.(target.continuation);
 		const manager = await openResumeTarget(sessionArg, target.session, cwd, sessionDir, askToMoveSession);
 		return manager && (await forkIfMovedAway(manager, sessionDir));
@@ -2114,7 +2139,8 @@ export async function runRootCommand(
 				else writeStartupNotice(parsedArgs, `${chalk.yellow(notice)}\n`);
 			}
 			if (cwd !== previousCwd) {
-				// Keep session construction on the destination even past an explicit --cwd.
+				// Keep session construction on the destination even past an explicit --cwd: the picker
+				// and imports may choose another project's session (`--resume <id>` refuses a mismatch).
 				parsedArgs.cwd = cwd;
 				scopedModels = await resolveStartupScopedModels();
 			}
