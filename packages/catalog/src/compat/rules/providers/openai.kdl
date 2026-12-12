@@ -118,10 +118,44 @@ provider "openai" {
 			limits context=1050000
 			supports-tools #false
 		}
+		// Select these models directly for both generation and edits, without
+		// requiring a Responses carrier. Text input and image output rates:
+		// https://developers.openai.com/api/docs/pricing
+		model "gpt-image-2.5-sunburst" name="GPT Image 2.5 Sunburst" api="openai-images" {
+			reasoning #false
+			input "text" "image"
+			cost input=5 output=30 cache-read=1.25 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "gpt-image-2.5-flare" name="GPT Image 2.5 Flare" api="openai-images" {
+			reasoning #false
+			input "text" "image"
+			cost input=5 output=30 cache-read=1.25 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "gpt-image-2.6-sunburst" name="GPT Image 2.6 Sunburst" api="openai-images" {
+			reasoning #false
+			input "text" "image"
+			cost input=5 output=30 cache-read=1.25 cache-write=0
+			limits
+			supports-tools #false
+		}
+		model "gpt-image-2.6-flare" name="GPT Image 2.6 Flare" api="openai-images" {
+			reasoning #false
+			input "text" "image"
+			cost input=5 output=30 cache-read=1.25 cache-write=0
+			limits
+			supports-tools #false
+		}
 	}
 
 	models "gpt-6-luna-decisions" {
 		kind "judge"
+	}
+	models "gpt-image-2.5-sunburst" "gpt-image-2.5-flare" "gpt-image-2.6-sunburst" "gpt-image-2.6-flare" {
+		kind "image"
 	}
 	models "gpt-transcribe" "whisper-1" "gpt-4o-transcribe" "gpt-4o-mini-transcribe" {
 		kind "stt"
