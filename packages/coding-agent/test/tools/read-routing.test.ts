@@ -54,7 +54,7 @@ function session(overrides: Partial<ToolSession> = {}): ToolSession {
 		hasUI: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
-		settings: Settings.isolated({ "images.autoResize": false }),
+		settings: Settings.isolated({ "images.noAutoResize": true }),
 		enableLsp: false,
 		...overrides,
 	};
@@ -405,7 +405,8 @@ it("read :-N tail returns the current last lines of a file edited between the co
 		await Bun.write(filePath, `${lines.join("\n")}\n`);
 	});
 
-	const [header, ...rows] = (await readText(`${filePath}:-2`)).split("\n");
+	const tool = new ReadTool(session({ settings: Settings.isolated({ "edit.mode": "hashline" }) }));
+	const [header, ...rows] = textOf(await tool.execute("tail", { path: `${filePath}:-2` })).split("\n");
 	expect(edited).toBe(true);
 	// The snapshot tag, then the selected tail plus one leading context line, each whole.
 	expect(header).toMatch(/^\[.*big\.log#[0-9A-F]{4}\]$/);

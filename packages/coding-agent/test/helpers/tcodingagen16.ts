@@ -6,11 +6,15 @@
  */
 import { vi } from "bun:test";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { legacyTextToRichText } from "@oh-my-pi/pi-coding-agent/atoms";
 import type { KeybindingsConfig } from "@oh-my-pi/pi-coding-agent/config/keybindings/config-file";
 import { KeybindingsManager } from "@oh-my-pi/pi-coding-agent/config/keybindings/keybindings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
+import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
 import type { KeyEvent, UiNode } from "@oh-my-pi/pi-tui";
+import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
+import type { RichTextPart } from "@oh-my-pi/pi-wire";
 import { Composer } from "../../src/ui/composer/composer";
 import { createInputHarness } from "./input-harness";
 
@@ -55,13 +59,29 @@ export function nextCall<Args extends unknown[], R>(mock: {
 
 export const pngImage = (data = "aGk="): ImageContent => ({ type: "image", data, mimeType: "image/png" });
 
+/** Build structured parts for fixtures using readable image-marker strings. */
+export function draftParts(editor: Composer, text: string): readonly RichTextPart[] {
+	return legacyTextToRichText(text, { imageCount: editor.pendingImages.length, imageLinks: editor.pendingImageLinks });
+}
+
+/** Invoke the callback in tests which explicitly model the post-reset editor state. */
+export function submitDraft(editor: Composer, text: string) {
+	return editor.onSubmit?.(text, draftParts(editor, text));
+}
+
 /** The options a stub `session.prompt` records. */
 export interface PromptOptionsLike {
+	richText?: readonly RichTextPart[];
 	streamingBehavior?: "steer" | "followUp";
 	images?: ImageContent[];
 }
 
-type SubmissionInput = { text: string; images?: ImageContent[]; imageLinks?: (string | undefined)[] };
+type SubmissionInput = {
+	text: string;
+	richText?: readonly RichTextPart[];
+	images?: ImageContent[];
+	imageLinks?: (string | undefined)[];
+};
 
 function stubSession() {
 	const listeners: Array<(event: { type: string }) => void> = [];
@@ -74,16 +94,20 @@ function stubSession() {
 		isBashRunning: false,
 		isEvalRunning: false,
 		isRetrying: false,
+		isRetryRequestInFlight: false,
 		queuedMessageCount: 0,
 		messages: [] as unknown[],
 		extensionRunner: undefined as unknown,
 		customCommands: [] as unknown[],
 		promptTemplates: [] as unknown[],
 		prompt: vi.fn(async (_text: string, _options?: PromptOptionsLike): Promise<unknown> => undefined),
-		followUp: vi.fn(async (_text: string, _images?: ImageContent[]) => {}),
+		followUp: vi.fn(
+			async (_text: string, _images?: ImageContent[], _options?: Pick<PromptOptionsLike, "richText">) => {},
+		),
 		steer: vi.fn(async (_text: string, _images?: ImageContent[]) => {}),
 		abort: vi.fn(async (_options?: unknown) => {}),
 		retry: vi.fn(async () => true),
+		requests: new RequestMonitor(),
 		abortBash: vi.fn(),
 		abortEval: vi.fn(),
 		abortCompaction: vi.fn(),
@@ -126,6 +150,7 @@ export function createInputContext<C extends object = object, S extends object =
 		...input.context,
 		shell: {
 			focused: () => focused,
+			input: (event: InputEvent) => input.dispatch(ctx, event),
 			overlays: { open: () => overlayVisible },
 			paste: vi.fn((_text: string) => true),
 			host: { replayHistory: vi.fn(), driver: { writeRaw: vi.fn((_data: string) => {}) } },
@@ -173,6 +198,7 @@ export function createInputContext<C extends object = object, S extends object =
 			fn.working = "turn";
 		}),
 		cancelPendingSubmission: vi.fn(() => false),
+		restoreUnstartedTurn: vi.fn(() => false),
 		finishPendingSubmission: vi.fn(),
 		markPendingSubmissionStarted: vi.fn(() => true),
 		flushPendingExecRuns: vi.fn(),
@@ -194,6 +220,7 @@ export function createInputContext<C extends object = object, S extends object =
 		clearEditor: vi.fn(),
 		shutdown: vi.fn(async () => {}),
 		showStatus: vi.fn((_message: string) => {}),
+		showCommandReport: vi.fn((_options: { title: string; body: () => unknown }) => {}),
 		showError: vi.fn((_message: string) => {}),
 		showWarning: vi.fn((_message: string) => {}),
 		showModelSelector: vi.fn(),
@@ -215,6 +242,7 @@ export function createInputContext<C extends object = object, S extends object =
 		dictationSpaceHold: vi.fn(),
 		hasActiveBtw: vi.fn(() => false),
 		handleBtwEscape: vi.fn(() => true),
+		handleTangentEscape: vi.fn(() => false),
 		handleBtwCommand: vi.fn(async (_text: string, _images?: ImageContent[], _display?: string) => true),
 		handlesBtwBranchKey: vi.fn(() => false),
 		handleBtwBranchKey: vi.fn(async () => true),
@@ -231,6 +259,7 @@ export function createInputContext<C extends object = object, S extends object =
 		dismissDeferredCommandOutput: vi.fn(() => false),
 		isGuidedGoalInterviewActive: vi.fn(() => false),
 		focusAsk: () => false,
+		cancelAsk: () => false,
 	};
 	const merged = Object.assign(fn, options.ctx) as Merge<typeof fn, C>;
 	const ctx = fn as unknown as InteractiveModeContext;

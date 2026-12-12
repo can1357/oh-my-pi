@@ -64,6 +64,8 @@ describe("runSubprocess per-agent prewalk", () => {
 		return settings;
 	};
 
+	const withTools = (tools: string[]): Partial<AgentDefinition> => ({ prewalk: T, tools });
+
 	it.each([
 		{
 			name: "resolves a frontmatter pattern",
@@ -107,6 +109,18 @@ describe("runSubprocess per-agent prewalk", () => {
 			armed: false,
 		},
 		{
+			name: "skips an agent whose tools cannot reach the hand-off",
+			agent: withTools(["read", "grep", "web_search"]),
+			settings: () => Settings.isolated(),
+			armed: false,
+		},
+		{
+			name: "arms an agent whose tools can reach the hand-off through bash",
+			agent: withTools(["read", "bash"]),
+			settings: () => Settings.isolated(),
+			armed: true,
+		},
+		{
 			name: "skips a target equal to the starting model",
 			agent: { prewalk: P },
 			settings: () => Settings.isolated(),
@@ -121,12 +135,12 @@ describe("runSubprocess per-agent prewalk", () => {
 	});
 
 	it("waits for background discovery before resolving a configured prewalk target", async () => {
-		const models = [primary];
-		const modelRegistry = fakeModelRegistry(models);
+		const modelRegistry = fakeModelRegistry(primary);
 		const refreshGate = Promise.withResolvers<void>();
 		vi.spyOn(modelRegistry, "awaitBackgroundRefresh").mockImplementation(async () => {
 			await refreshGate.promise;
-			models.push(target);
+			// Discovery publishes a new catalog snapshot, as the registry does; it never grows an array it already returned.
+			vi.spyOn(modelRegistry, "getAvailable").mockReturnValue([primary, target]);
 		});
 		const spy = mockCreateAgentSession(yieldingSession().session);
 		const run = runSubprocess(executorOptions({ modelRegistry, agent: { ...taskAgent, model: [P], prewalk: T } }));
@@ -249,7 +263,7 @@ describe("runSubprocess task.agentPrewalkAuto", () => {
 	let authStorage: AuthStorage | undefined;
 
 	beforeAll(() => {
-		tempDir = TempDir.createSync("@pi-subagent-prewalk-auto-");
+		tempDir = TempDir.createSync("pi-subagent-prewalk-auto-");
 	});
 	afterEach(() => {
 		authStorage?.close();

@@ -450,6 +450,31 @@ describe("openai-codex streaming", () => {
 		if (reasoning) expect(body.reasoning).toEqual(reasoning);
 	});
 
+	it.each([
+		[false, "disabled"],
+		[true, "low"],
+	] as const)("streamSimple distinguishes persistent from disableReasoning=%s", async (disableReasoning, expected) => {
+		const model = createCodexTestModel(undefined, {
+			id: "gpt-6.3-astra",
+			preferWebsockets: false,
+			compat: { reasoningDisableMode: "lowest-effort" },
+			thinking: {
+				mode: "effort",
+				efforts: [Effort.Persistent, Effort.Low, Effort.High],
+				effortMap: { persistent: "disabled" },
+			},
+		});
+		const fetch = captureFetch();
+		const result = await streamSimple(model, createCodexTestContext(), {
+			apiKey: createCodexTestToken(),
+			fetch,
+			reasoning: Effort.Persistent,
+			disableReasoning,
+		}).result();
+		expect(result.stopReason).toBe("stop");
+		expect(fetch.requests[0]!.body.reasoning).toMatchObject({ effort: expected });
+	});
+
 	describe.each(["websocket", "sse"] as const)("%s streamed retry advice", transport => {
 		it.each([
 			["top-level headers", "top", { "Retry-After": "425" }, 425_000, undefined],
@@ -1103,6 +1128,50 @@ describe("openai-codex streaming", () => {
 		expect(fetchMock.requests[0]?.headers.get("x-codex-routing-hint")).toBe("model=gpt-5.1-codex;tier=default");
 	});
 
+	it.each([
+		{
+			name: "nested input_tokens_details.cache_write_tokens_details",
+			usage: {
+				input_tokens: 200,
+				output_tokens: 50,
+				total_tokens: 300,
+				input_tokens_details: {
+					cached_tokens: 100,
+					cache_write_tokens_details: { ttl_30m_tokens: 60, ttl_12h_tokens: 40 },
+				},
+			},
+		},
+		{
+			name: "top-level cache_write_tokens_details when the scalar is absent",
+			usage: {
+				input_tokens: 200,
+				output_tokens: 50,
+				total_tokens: 300,
+				input_tokens_details: { cached_tokens: 100 },
+				cache_write_tokens_details: { ttl_30m_tokens: 60, ttl_12h_tokens: 40 },
+			},
+		},
+	])(
+		"attributes Codex cache-write TTL buckets from a terminal response.completed event ($name)",
+		async ({ usage }) => {
+			const { result } = await runCodexSseEvents([
+				{
+					type: "response.output_item.added",
+					item: {
+						type: "message",
+						id: "msg_1",
+						role: "assistant",
+						status: "completed",
+						content: [{ type: "output_text", text: "Hello" }],
+					},
+				},
+				{ type: "response.completed", response: { status: "completed", usage } },
+			]);
+			expect(result.stopReason).toBe("stop");
+			expect(result.usage).toMatchObject({ cacheWrite: 100, cacheRead: 100, input: 0, output: 50 });
+		},
+	);
+
 	// 5 input tokens at $1/MTok and 3 output at $2/MTok, times the tier multiplier.
 	it.each([
 		[
@@ -1343,13 +1412,31 @@ describe("openai-codex streaming", () => {
 	/** Fetch whose first `stalls` responses are empty 200 SSE bodies that never send an event. */
 	function stallingFetch(stalls: number) {
 		return captureFetch((request, index) => {
-			if (request.signal?.aborted) throw request.signal.reason;
-			if (index < stalls) return createStalledErrorResponse(200, request.signal);
-			return sseResponse(createStatefulCodexSse("Recovered after empty SSE stall", "resp_retry"));
+			if (index >= stalls)
+				return sseResponse(createStatefulCodexSse("Recovered after empty SSE stall", "resp_retry"));
+			if (!request.signal) throw new Error("expected Codex request signal");
+			const signal = request.signal;
+			return new Response(
+				new ReadableStream<Uint8Array>(
+					{
+						start(controller) {
+							signal.addEventListener("abort", () => controller.error(signal.reason), { once: true });
+						},
+						pull() {
+							// Let the pending read return to the iterator so it can arm the
+							// SSE first-event watchdog before advancing the clock.
+							queueMicrotask(() => vi.advanceTimersByTime(10));
+						},
+					},
+					{ highWaterMark: 0 },
+				),
+				{ headers: { "content-type": "text/event-stream" } },
+			);
 		});
 	}
 
 	it("recovers an empty SSE watchdog timeout without inheriting the aborted transport", async () => {
+		vi.useFakeTimers();
 		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
 		const fetchMock = stallingFetch(1);
 		const result = await runCodex(createSseTestModel(), createCodexTestContext(), {
@@ -1363,6 +1450,7 @@ describe("openai-codex streaming", () => {
 	});
 
 	it("exhausts the provider retry budget on repeated empty SSE stalls", async () => {
+		vi.useFakeTimers();
 		vi.spyOn(scheduler, "wait").mockResolvedValue(undefined);
 		const fetchMock = stallingFetch(Number.POSITIVE_INFINITY);
 		const result = await runCodex(createSseTestModel(), createCodexTestContext(), {
@@ -1378,6 +1466,7 @@ describe("openai-codex streaming", () => {
 	});
 
 	it("honors caller cancellation during backoff after an empty SSE stall", async () => {
+		vi.useFakeTimers();
 		const callerAbort = new AbortController();
 		const wait = scheduler.wait.bind(scheduler);
 		vi.spyOn(scheduler, "wait").mockImplementation((delay, options) => {

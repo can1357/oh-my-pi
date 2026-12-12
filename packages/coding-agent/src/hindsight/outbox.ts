@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent, logger, sanitizeText, tryAcquireFileLock, withFileLock } from "@oh-my-pi/pi-utils";
@@ -15,8 +16,17 @@ const QUARANTINE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 const MAX_EVENTS = 1000;
 const BATCH_SIZE = 16;
 const EVENT_FILE = /^omp-retain-[a-f0-9]{32}\.json$/;
+/** The destination's next publication sequence, written under the queue lock before the events it numbers. */
+const SEQUENCE_FILE = "sequence";
 /** Statuses that refuse the request body itself; every other failure is retried. */
 const REJECTED_PAYLOAD_STATUSES = new Set([400, 413, 422]);
+
+/**
+ * Per destination directory, this process's delivery in flight (a drain's, or a direct send's that
+ * supersedes a snapshot); it settles without throwing. Shared by every outbox, since subagents'
+ * queues drain the destination their parent sends to.
+ */
+const deliveries = new Map<string, Promise<void>>();
 
 export interface RetainInput {
 	content: string;
@@ -24,14 +34,25 @@ export interface RetainInput {
 	scope?: MemoryWriteScope;
 }
 
-/** A published event file, never rewritten: its mtime is its enqueue time, which its TTL counts from. */
+/**
+ * A published event file. Its mtime is its enqueue time, which its TTL counts from. A tool event is
+ * never rewritten; a transcript snapshot is replaced in place by a newer one for the same document,
+ * which restarts its TTL.
+ */
 export interface OutboxEvent {
 	version: 1;
-	/** Also the server `document_id`, so a resend replaces instead of duplicating. */
+	/** Also the server `document_id` unless `documentId` overrides it, so a resend replaces instead of duplicating. */
 	id: string;
 	/**
-	 * Its place in the destination's publication order: one past the highest pending event's when it
-	 * was published, under the queue lock. Delivery within a tag set follows it, never a file time:
+	 * The server `document_id` this event replaces; set only on transcript snapshots, which the outbox
+	 * may rewrite. A remaining-turn transcript records the id its direct send used, so a replay after an
+	 * aborted send overwrites that document instead of adding a second copy of the same turns. Absent
+	 * for tool writes and older events, which use `id`.
+	 */
+	documentId?: string;
+	/**
+	 * Its place in the destination's publication order, taken from the destination's sequence record
+	 * under the queue lock. Delivery within a tag set follows it, never a file time:
 	 * events written in one tick of a filesystem's clock share an mtime, and a directory lists them in
 	 * an order of its own. An event an older release published has none.
 	 */
@@ -42,6 +63,28 @@ export interface OutboxEvent {
 	content: string;
 	context: string;
 	sessionId: string;
+}
+
+/**
+ * A remaining-turn transcript persisted before its direct delivery. The event is keyed by
+ * `(sessionId, documentId)`, independently of its content: one pending snapshot per document,
+ * which a newer snapshot for the same document replaces.
+ */
+export interface TranscriptRetain {
+	sessionId: string;
+	/** Server document the direct attempt writes; a replay must replace this same document. */
+	documentId: string;
+	content: string;
+	context: string;
+	tags: string[];
+	timestamp: Date | string;
+}
+
+/** A persisted transcript snapshot, as its direct send must acknowledge it. */
+export interface TranscriptReceipt {
+	readonly id: string;
+	/** The exact file written; a discard removes the file only while it still holds this snapshot. */
+	readonly body: string;
 }
 
 export interface RetainCall {
@@ -75,6 +118,8 @@ export interface HindsightOutboxOptions {
 
 interface Pending {
 	file: string;
+	/** The file's text as read, so a delivered transcript snapshot is deleted only while unreplaced. */
+	body: string;
 	event: OutboxEvent;
 	/** Publication time (mtime): the TTL counts from it, and it orders an older release's unsequenced events. */
 	published: number;
@@ -83,9 +128,9 @@ interface Pending {
 type SendOutcome = "accepted" | "rejected" | { error: string };
 
 /**
- * Durable queue of tool-initiated retains: one immutable file per memory under
- * `<agentDir>/hindsight-outbox/<destination>/`. A 2xx response deletes the event; it
- * means server acceptance, not completed extraction.
+ * Durable queue of tool-initiated retains and session-end transcript snapshots: one file per
+ * memory or snapshot under `<agentDir>/hindsight-outbox/<destination>/`. A 2xx response deletes
+ * the event; it means server acceptance, not completed extraction.
  * Each tag set's events go out in the order they were published, which each one's `sequence`
  * records; tag sets go in the order of their first event.
  *
@@ -93,8 +138,10 @@ type SendOutcome = "accepted" | "rejected" | { error: string };
  * publication, and the drainer takes it for the instant it lists and reads
  * events, so a snapshot never lands inside a batch that may still roll back; a
  * per-destination drain lease, released by the OS when its process exits, lets
- * exactly one holder send and delete events. Event files are never rewritten,
- * so writers and the drainer never contend for one file.
+ * exactly one holder send and delete events. Tool events are never rewritten. A
+ * transcript snapshot is replaced atomically (temp file, then rename) under the
+ * queue lock by a newer one for the same document, so acknowledging one compares
+ * the file with what was delivered under that lock and keeps a newer replacement.
  */
 export class HindsightOutbox {
 	readonly #root: string;
@@ -119,38 +166,113 @@ export class HindsightOutbox {
 	async enqueue(call: RetainCall, items: RetainInput[]): Promise<number> {
 		if (!call.sessionId || !call.toolCallId) throw new Error("Hindsight retain requires a session and tool call id.");
 		const events = items.map((item, index) => this.#event(call, item, index));
+		return (await this.#publish(events)).length;
+	}
+
+	/**
+	 * Persists one remaining-turn transcript before its direct send. Its id derives from
+	 * `(sessionId, documentId)`, so a pending snapshot for the same document is replaced:
+	 * the newest snapshot supersedes a stale one, and a replay addresses the document the
+	 * direct attempt wrote.
+	 */
+	async enqueueTranscript(retain: TranscriptRetain): Promise<TranscriptReceipt> {
+		if (!retain.sessionId || !retain.documentId) {
+			throw new Error("Hindsight transcript retain requires a session and document id.");
+		}
+		const event = this.#transcriptEvent(retain);
+		const [body] = await this.#publish([event], true);
+		return { id: event.id, body };
+	}
+
+	/**
+	 * Removes a transcript snapshot its direct send delivered. One a drain already took is
+	 * fine; one a newer snapshot has replaced since stays for delivery.
+	 */
+	async discard(receipt: TranscriptReceipt): Promise<void> {
+		const file = path.join(this.#dir, eventFile(receipt.id));
+		await withFileLock(path.join(this.#dir, "queue"), () => removeIfUnchanged(file, receipt.body));
+	}
+
+	/**
+	 * Removes the pending transcript snapshot of `(sessionId, documentId)` whatever it holds. A direct
+	 * `full-session` send of the live transcript supersedes any snapshot of that document: a later
+	 * replay would overwrite the newer document with older turns.
+	 */
+	async discardDocument(sessionId: string, documentId: string): Promise<void> {
+		const file = path.join(this.#dir, eventFile(transcriptEventId(sessionId, documentId)));
+		// Every full-session retain calls this and almost none finds a snapshot: one stat, no lock or directory.
+		if (!existsSync(file)) return;
+		await withFileLock(path.join(this.#dir, "queue"), () => fs.rm(file, { force: true }));
+	}
+
+	/**
+	 * Publishes `events` under the queue lock, all or none, and returns the bodies written. A pending
+	 * event with the same id is skipped, or with `replace` (one transcript snapshot at a time)
+	 * overwritten by the rename, which leaves either the old or the new file whole.
+	 */
+	async #publish(events: OutboxEvent[], replace = false): Promise<string[]> {
 		await fs.mkdir(this.#dir, { recursive: true, mode: 0o700 });
 		return withFileLock(path.join(this.#dir, "queue"), async () => {
 			const names = await eventFiles(this.#dir);
 			const existing = new Set(names);
-			const fresh = events.filter(event => !existing.has(eventFile(event.id)));
-			if (existing.size + fresh.length > MAX_EVENTS) {
+			const fresh = replace ? events : events.filter(event => !existing.has(eventFile(event.id)));
+			const added = replace ? fresh.filter(event => !existing.has(eventFile(event.id))).length : fresh.length;
+			if (existing.size + added > MAX_EVENTS) {
 				throw new Error(`Hindsight outbox full (${existing.size} undelivered memories); memory NOT queued.`);
 			}
 			const written: string[] = [];
+			const bodies: string[] = [];
 			try {
 				// The queue lock serializes publication, so this call's events follow every pending one, in item order.
-				let sequence = fresh.length > 0 ? await nextSequence(this.#dir, names) : 0;
-				// Only a damaged event holds a sequence this high; once a drain sends it, the sequence starts over.
-				// The bound is checked without adding to `sequence`, which past 2^53 would round back into range.
-				if (
-					fresh.length > 0 &&
-					(!isSequence(sequence) || sequence > Number.MAX_SAFE_INTEGER - (fresh.length - 1))
-				) {
-					throw new Error("no safe integer sequence is left for this call's events");
-				}
+				let sequence =
+					fresh.length > 0
+						? await this.#reserveSequences(
+								names,
+								fresh.map(event => eventFile(event.id)),
+							)
+						: 0;
 				for (const event of fresh) {
-					const file = path.join(this.#dir, eventFile(event.id));
-					await writeFileAtomically(file, JSON.stringify({ ...event, sequence: sequence++ }));
-					written.push(file);
+					const name = eventFile(event.id);
+					const file = path.join(this.#dir, name);
+					const body = JSON.stringify({ ...event, sequence: sequence++ });
+					await writeFileAtomically(file, body);
+					// A replaced snapshot is not rolled back: the newer one superseded it.
+					if (!existing.has(name)) written.push(file);
+					bodies.push(body);
 				}
 				await syncDirectory(this.#dir);
 			} catch (error) {
 				await Promise.all(written.map(file => fs.rm(file, { force: true })));
 				throw new Error("Hindsight outbox write failed; memory NOT queued.", { cause: error });
 			}
-			return fresh.length;
+			return bodies;
 		});
+	}
+
+	/**
+	 * Reserves sequences for the events named `added`, under the queue lock, by advancing the destination's
+	 * record before any of them is written: a write that fails afterwards leaves a gap, never a reused number.
+	 * The record also lists the events it numbered. A release before it numbers by scanning the pending
+	 * events and may share the outbox, so the pending events the record does not list are read; a missing
+	 * or damaged record, or one with no room left, is rebuilt from every pending event.
+	 */
+	async #reserveSequences(names: string[], added: string[]): Promise<number> {
+		const file = path.join(this.#dir, SEQUENCE_FILE);
+		const count = added.length;
+		const fits = (next: number) => isSequence(next) && next <= Number.MAX_SAFE_INTEGER - (count - 1);
+		const record = await readSequenceRecord(file);
+		let next: number;
+		// Only a damaged event holds a sequence this high; once a drain sends it, the rebuilt sequence starts over.
+		// The bound is checked without adding to `next`, which past 2^53 would round back into range.
+		if (record === undefined || !fits(record.next)) next = await scanSequence(this.#dir, names);
+		else {
+			const unlisted = names.filter(name => !record.events.has(name));
+			next = Math.max(record.next, await scanSequence(this.#dir, unlisted));
+		}
+		if (!fits(next)) throw new Error("no safe integer sequence is left for this call's events");
+		const events = [...new Set([...names, ...added])];
+		await writeFileAtomically(file, JSON.stringify({ next: next + count, events } satisfies SequenceRecord));
+		return next;
 	}
 
 	/**
@@ -170,13 +292,14 @@ export class HindsightOutbox {
 			throw error;
 		}
 		for (const dir of destinations) {
-			const lease = tryAcquireFileLock(path.join(dir, "drain"));
+			const own = dir === this.#dir;
+			const lease = own && deliveries.has(dir) ? null : tryAcquireFileLock(path.join(dir, "drain"));
 			if (!lease) {
-				if (dir === this.#dir) result.busy = true;
+				if (own) result.busy = true;
 				continue;
 			}
 			try {
-				if (dir === this.#dir) await this.#deliver(result);
+				if (own) await this.deliverExclusively(() => this.#deliver(result));
 				else await this.#expire(dir, result);
 			} finally {
 				lease.release();
@@ -190,6 +313,27 @@ export class HindsightOutbox {
 			});
 		}
 		return result;
+	}
+
+	/**
+	 * Runs `deliver` once this process's delivery to the destination settles; drains starting meanwhile
+	 * defer as if contended. A direct send of a document a pending snapshot may also hold goes through
+	 * here: a drain in flight could otherwise overwrite it with that older snapshot. Another process's
+	 * drain stays best-effort (see {@link #current}).
+	 */
+	async deliverExclusively<T>(deliver: () => Promise<T>): Promise<T> {
+		for (let prior = deliveries.get(this.#dir); prior; prior = deliveries.get(this.#dir)) await prior;
+		const run = deliver();
+		const settled = run.then(
+			() => {},
+			() => {},
+		);
+		deliveries.set(this.#dir, settled);
+		try {
+			return await run;
+		} finally {
+			if (deliveries.get(this.#dir) === settled) deliveries.delete(this.#dir);
+		}
 	}
 
 	#event(call: RetainCall, item: RetainInput, index: number): OutboxEvent {
@@ -208,6 +352,28 @@ export class HindsightOutbox {
 			content,
 			context,
 			sessionId: this.#clean(call.sessionId),
+		};
+	}
+
+	/**
+	 * A remaining-turn transcript is keyed by its session and server document, not its content,
+	 * so a later snapshot for the same document replaces a pending stale one. `documentId` is what
+	 * the direct send used, so replaying after a partial send replaces that document rather than
+	 * adding a second copy of the same turns.
+	 */
+	#transcriptEvent(retain: TranscriptRetain): OutboxEvent {
+		return {
+			version: 1,
+			id: transcriptEventId(retain.sessionId, retain.documentId),
+			// Never sanitized: it must stay byte-identical to the direct send's document_id, or a
+			// replay would add a second document instead of replacing that one.
+			documentId: retain.documentId,
+			scope: "project",
+			tags: retain.tags.map(tag => this.#clean(tag)),
+			timestamp: typeof retain.timestamp === "string" ? retain.timestamp : retain.timestamp.toISOString(),
+			content: this.#clean(retain.content),
+			context: this.#clean(retain.context),
+			sessionId: this.#clean(retain.sessionId),
 		};
 	}
 
@@ -263,11 +429,30 @@ export class HindsightOutbox {
 		}
 	}
 
-	/** Returns false when a retryable failure should stop this drain. */
-	async #deliverBatch(batch: Pending[], result: DrainResult): Promise<boolean> {
+	/**
+	 * Drops the transcript snapshots in `batch` that changed since this drain read them: a direct send
+	 * discarded one it delivered or superseded, or a newer snapshot replaced it. Sending it now would
+	 * overwrite that newer document with older turns; a replacement goes out with the next drain.
+	 * The lock is released before the request, so a direct send in another process can still land
+	 * first and be overwritten; in this process, {@link deliverExclusively} keeps them apart.
+	 */
+	async #current(batch: Pending[]): Promise<Pending[]> {
+		if (batch.every(({ event }) => event.documentId === undefined)) return batch;
+		const unchanged = await withFileLock(path.join(this.#dir, "queue"), () =>
+			Promise.all(
+				batch.map(async ({ file, body, event }) => event.documentId === undefined || (await holds(file, body))),
+			),
+		);
+		return batch.filter((_, index) => unchanged[index]);
+	}
+
+	/** Sends the still-current events of `batch`; returns false when a retryable failure should stop this drain. */
+	async #deliverBatch(read: Pending[], result: DrainResult): Promise<boolean> {
+		const batch = await this.#current(read);
+		if (batch.length === 0) return true;
 		const outcome = await this.#send(batch);
 		if (outcome === "accepted") {
-			await Promise.all(batch.map(({ file }) => fs.rm(file, { force: true })));
+			await this.#acknowledge(batch);
 			result.delivered += batch.length;
 			return true;
 		}
@@ -286,6 +471,21 @@ export class HindsightOutbox {
 		return true;
 	}
 
+	/**
+	 * Deletes delivered events. A transcript snapshot (the only events carrying `documentId`) may
+	 * have been replaced by a newer one while its send was in flight; that replacement stays.
+	 */
+	async #acknowledge(batch: Pending[]): Promise<void> {
+		const snapshots = batch.filter(({ event }) => event.documentId !== undefined);
+		await Promise.all(
+			batch.filter(({ event }) => event.documentId === undefined).map(({ file }) => fs.rm(file, { force: true })),
+		);
+		if (snapshots.length === 0) return;
+		await withFileLock(path.join(this.#dir, "queue"), async () => {
+			await Promise.all(snapshots.map(({ file, body }) => removeIfUnchanged(file, body)));
+		});
+	}
+
 	async #send(batch: Pending[]): Promise<SendOutcome> {
 		try {
 			await this.#options.client.retainBatch(
@@ -296,7 +496,7 @@ export class HindsightOutbox {
 					timestamp: new Date(event.timestamp),
 					metadata: { session_id: event.sessionId },
 					tags: event.tags.length > 0 ? event.tags : undefined,
-					documentId: event.id,
+					documentId: event.documentId ?? event.id,
 					updateMode: "replace",
 				})),
 				{ async: true },
@@ -364,8 +564,56 @@ function eventFile(id: string): string {
 	return `${id}.json`;
 }
 
+function transcriptEventId(sessionId: string, documentId: string): string {
+	const identity = JSON.stringify([sessionId, "transcript", documentId]);
+	return `omp-retain-${new Bun.CryptoHasher("sha256").update(identity).digest("hex").slice(0, 32)}`;
+}
+
 async function eventFiles(dir: string): Promise<string[]> {
 	return (await fs.readdir(dir)).filter(name => EVENT_FILE.test(name));
+}
+
+/** Whether `file` still holds `body`; a file already gone does not. */
+async function holds(file: string, body: string): Promise<boolean> {
+	try {
+		return (await fs.readFile(file, "utf8")) === body;
+	} catch (error) {
+		if (isEnoent(error)) return false;
+		throw error;
+	}
+}
+
+/** Deletes `file` while it still holds `body`; a file a newer write replaced, or one already gone, stays as is. */
+async function removeIfUnchanged(file: string, body: string): Promise<void> {
+	if (await holds(file, body)) await fs.rm(file, { force: true });
+}
+
+/** The destination's next sequence and the pending events numbered from the record. */
+interface SequenceRecord {
+	next: number;
+	events: string[];
+}
+
+/** The sequence record, or undefined when it is missing or damaged. */
+async function readSequenceRecord(file: string): Promise<{ next: number; events: Set<string> } | undefined> {
+	let text: string;
+	try {
+		text = await fs.readFile(file, "utf8");
+	} catch (error) {
+		if (isEnoent(error)) return undefined;
+		throw error;
+	}
+	let record: Partial<SequenceRecord> | null;
+	try {
+		record = JSON.parse(text);
+	} catch {
+		return undefined;
+	}
+	const events = record?.events;
+	if (!isSequence(record?.next) || !Array.isArray(events) || !events.every(name => typeof name === "string")) {
+		return undefined;
+	}
+	return { next: record.next, events: new Set(events) };
 }
 
 /**
@@ -374,7 +622,7 @@ async function eventFiles(dir: string): Promise<string[]> {
  * a drain quarantines the first and sends the second before every sequenced event. Any other read failure
  * is thrown, since skipping a pending event could place this call before it.
  */
-async function nextSequence(dir: string, names: string[]): Promise<number> {
+async function scanSequence(dir: string, names: string[]): Promise<number> {
 	const sequences = await Promise.all(
 		names.map(async name => {
 			let text: string;
@@ -424,7 +672,8 @@ async function readEvent(file: string, now: number): Promise<Pending | undefined
 	const published = (await fs.stat(file)).mtimeMs;
 	if (published < now - EVENT_TTL_MS) return undefined;
 	try {
-		const event = (await Bun.file(file).json()) as OutboxEvent;
+		const body = await Bun.file(file).text();
+		const event = JSON.parse(body) as OutboxEvent;
 		const valid =
 			event.version === 1 &&
 			eventFile(event.id) === path.basename(file) &&
@@ -435,8 +684,9 @@ async function readEvent(file: string, now: number): Promise<Pending | undefined
 			typeof event.content === "string" &&
 			typeof event.context === "string" &&
 			typeof event.sessionId === "string" &&
+			(event.documentId === undefined || typeof event.documentId === "string") &&
 			(event.sequence === undefined || isSequence(event.sequence));
-		return valid ? { file, event, published } : undefined;
+		return valid ? { file, body, event, published } : undefined;
 	} catch {
 		return undefined;
 	}

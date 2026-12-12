@@ -1,6 +1,6 @@
 {
 	"name": "@oh-my-pi/omp-stats",
-	"version": "19.4.0",
+	"version": "19.5.1",
 	"description": "Local observability dashboard for omp AI usage statistics",
 	"keywords": [
 		"ai",

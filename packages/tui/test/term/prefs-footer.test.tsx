@@ -48,7 +48,9 @@ const sectionFocusFooter = (overrides: Record<string, string>): string => {
 			title="Settings"
 			page="a"
 			pages={[{ id: "a", label: "A" }]}
-			sections={[{ id: "s1", title: "S1", rows: [{ id: "x", label: "x", control: { k: "switch" as const, on: true } }] }]}
+			sections={[
+				{ id: "s1", title: "S1", rows: [{ id: "x", label: "x", control: { k: "switch" as const, on: true } }] },
+			]}
 			term={{ sectionFocus: true }}
 		/>
 	) as UiNode;

@@ -31,6 +31,7 @@ import type { AgentViewSession, AgentViewSessionManager } from "../../session/ag
 import type { DroppedPrompt } from "../../session/agent-session-types";
 import { cfgBtwInject } from "../settings";
 import type { InteractiveModeContext } from "../types";
+import { feedback } from "../view-model/chrome/status-notice";
 
 interface BtwRequest extends BtwTurnStart {
 	/** The inline panel's state (also drives copy/branch eligibility). */
@@ -239,7 +240,7 @@ export class BtwController {
 		const inlineRequest = historyRecordId === undefined ? this.#activeRequest : undefined;
 		try {
 			await copyToClipboard(replaceTabs(answer).trim());
-			this.ctx.showStatus("Copied /btw answer to clipboard");
+			this.ctx.showStatus("Copied /btw answer to clipboard", feedback.receipt);
 			if (historyRecordId !== undefined) this.#historyPanel?.markCopied(historyRecordId, answer);
 			else if (inlineRequest && this.#visible && this.#activeRequest === inlineRequest)
 				inlineRequest.panel.markCopied();
@@ -722,7 +723,9 @@ export class BtwController {
 					},
 					children: BtwHistoryPanel({ model: panel }),
 				}),
-			{ onClose: () => this.#historyClosed(handle) },
+			// The terminal sheet covers the whole screen: a prompt that asks for the keys meanwhile
+			// (an ask, an approval) gets them when the sheet closes, not while it hides that prompt.
+			{ onClose: () => this.#historyClosed(handle), blockUnderlyingFocus: !this.ctx.shell.native() },
 		);
 		this.#historyOverlay = handle;
 		// Image pastes (Ctrl+V, dropped paths) attach to the follow-up being written.
@@ -730,9 +733,10 @@ export class BtwController {
 			node: handle.node,
 			attachImage: image => {
 				const marker = panel.attachImage(image);
-				if (marker) panel.paste(marker);
+				if (marker) panel.insertText(marker);
 			},
 			setText: text => panel.setDraft({ text, cursor: text.length }),
+			insertText: text => panel.insertText(text),
 		};
 		return panel;
 	}
@@ -851,8 +855,8 @@ export class BtwController {
 				// Tern: an answer folded away or left only in history says it is ready.
 				if (this.ctx.shell.native() && !this.#historyOverlay) {
 					const note = this.#notes.get(request.record.id);
-					if (!note) this.ctx.showStatus("/btw answer ready · /btw to read it");
-					else if (note.folded.peek()) this.ctx.showStatus("/btw answer ready");
+					if (!note) this.ctx.showStatus("/btw answer ready · /btw to read it", feedback.hint);
+					else if (note.folded.peek()) this.ctx.showStatus("/btw answer ready", feedback.hint);
 				}
 				if (isCopyable(request.panel)) {
 					request.completed = {
@@ -880,8 +884,10 @@ export class BtwController {
 	}
 
 	#hideInline(): void {
+		const wasVisible = this.#visible;
 		this.#visible = false;
-		this.ctx.shell.dock.slot("btw").clear();
+		if (wasVisible) this.ctx.shell.dismissDock("btw");
+		else this.ctx.shell.dock.slot("btw").clear();
 	}
 
 	#createNote(record: BtwHistoryRecord, folded: boolean): BtwNoteView {

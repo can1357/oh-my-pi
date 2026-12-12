@@ -35,7 +35,7 @@ describe("session selector mouse", () => {
 		}
 	});
 
-	it("ignores project headings and resumes the session owning a clicked excerpt", async () => {
+	it("resumes the session owning a clicked folder and excerpt line", async () => {
 		const first = sessionEntry("first", "Shared notes", "2024-01-03", { cwd: "/work/first-project" });
 		const other = sessionEntry("other", "Incident", "2024-01-02", {
 			cwd: "/work/other-project",
@@ -53,8 +53,8 @@ describe("session selector mouse", () => {
 			const click = (needle: string) => {
 				picker.term.mouse({ row: rowOf(picker.term, needle), col: 8, button: "left", action: "press", mods: [] });
 			};
-			click("other-project");
-			click("other-project");
+			const line = picker.term.screen()[rowOf(picker.term, "shared symptom")]!;
+			expect(line).toContain("other-project");
 			click("shared symptom");
 			expect(picker.picked).toEqual([]);
 			click("shared symptom");

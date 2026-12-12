@@ -81,24 +81,30 @@ export function truncateResponseItemId(id: string, prefix: string): string {
 interface OpenAIResponsesReplaySanitizeOptions {
 	supportsImageDetailOriginal?: boolean;
 	supportsComputerUse?: boolean;
+	/** Keep the `status` of replayed messages and tool calls; see {@link stripOpenAIResponsesOutputOnlyStatusesForReplay}. */
+	keepItemStatus?: boolean;
 }
 /**
  * Removes response-only lifecycle status from item types that reject it when replayed as input.
+ *
+ * `keepItemStatus` keeps it on messages and function/custom tool calls, for the Codex backend: codex-rs
+ * replays it there, and GPT-6.2 treats a call replayed without it as an edited prefix, removing every
+ * later reasoning item (`input_transformations` reason `prefix_mismatch`).
  *
  * Returns the original array when no item needs sanitization.
  */
 export function stripOpenAIResponsesOutputOnlyStatusesForReplay<TItem extends { type?: unknown; status?: unknown }>(
 	items: TItem[],
+	options: { keepItemStatus?: boolean } = {},
 ): TItem[] {
 	let sanitized: TItem[] | undefined;
 	for (let index = 0; index < items.length; index++) {
 		const item = items[index]!;
 		const rejectsOutputStatus =
-			item.type === "message" ||
-			item.type === "function_call" ||
-			item.type === "custom_tool_call" ||
 			item.type === "compaction" ||
-			item.type === "compaction_summary";
+			item.type === "compaction_summary" ||
+			(!options.keepItemStatus &&
+				(item.type === "message" || item.type === "function_call" || item.type === "custom_tool_call"));
 		if (!rejectsOutputStatus || !Object.hasOwn(item, "status")) {
 			sanitized?.push(item);
 			continue;
@@ -214,6 +220,8 @@ function isOpenAIResponsesClientInputBoundary(item: Record<string, unknown>): bo
 		case "function_call_output":
 		case "custom_tool_call_output":
 		case "computer_call_output":
+		case "video_metadata_call_output":
+		case "video_read_call_output":
 		case "local_shell_call_output":
 		case "shell_call_output":
 		case "apply_patch_call_output":
@@ -297,7 +305,7 @@ export function sanitizeOpenAIResponsesHistoryItemsForReplay(
 		}
 		return sanitizedItem ? [sanitizedItem] : [];
 	});
-	return stripOpenAIResponsesOutputOnlyStatusesForReplay(sanitized);
+	return stripOpenAIResponsesOutputOnlyStatusesForReplay(sanitized, options);
 }
 
 function collectOpenAIResponsesReasoningItemsWithSurvivingOutputIds(
@@ -525,6 +533,8 @@ function isResponsesToolResultItem(type: unknown): boolean {
 		type === "function_call_output" ||
 		type === "custom_tool_call_output" ||
 		type === "computer_call_output" ||
+		type === "video_metadata_call_output" ||
+		type === "video_read_call_output" ||
 		type === "local_shell_call_output" ||
 		type === "shell_call_output" ||
 		type === "apply_patch_call_output"
@@ -660,11 +670,19 @@ function sanitizeOpenAIResponsesHistoryItemForReplay(
 	if (item.type === "reasoning") {
 		return sanitizeOpenAIResponsesReasoningItemForReplay(item, preserveReasoningItemIds);
 	}
-	const sanitizedItem = stripOpenAIResponsesInternalMetadataForReplay(
-		item,
-		item.type === "computer_call" && typeof item.id === "string" ? "copy" : "drop-id",
-	);
+	const preserveItemId =
+		(item.type === "computer_call" || item.type === "video_metadata_call" || item.type === "video_read_call") &&
+		typeof item.id === "string";
+	const sanitizedItem = stripOpenAIResponsesInternalMetadataForReplay(item, preserveItemId ? "copy" : "drop-id");
 	if (item.type === "function_call") sanitizedItem.arguments = replayFunctionCallArguments(item);
+	// Responses may omit `execution` on a client `video_read_call`, while replay requires it.
+	if (
+		(item.type === "video_read_call" || item.type === "video_metadata_call") &&
+		sanitizedItem.execution !== "client" &&
+		sanitizedItem.execution !== "server"
+	) {
+		sanitizedItem.execution = typeof sanitizedItem.file_id === "string" ? "server" : "client";
+	}
 
 	return clampReplayItemImageDetail(
 		sanitizedItem,

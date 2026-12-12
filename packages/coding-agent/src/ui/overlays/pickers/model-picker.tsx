@@ -13,6 +13,8 @@
  * in the background when stale; a refresh error shows in the head.
  */
 import type { Model } from "@oh-my-pi/pi-ai";
+import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
 import { batch, computed, effect, type JSXNode, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspPickerLevel, TspPickerScope } from "@oh-my-pi/pi-wire";
@@ -24,14 +26,12 @@ import {
 	type ModelBrowserItem,
 	type ModelBrowserRegistry,
 	type ModelBrowserSource,
-	measuredPerf,
 	providerMark,
 	type SessionModelScope,
 	sessionModelScopeWork,
 	thinkingDotToken,
-	tieredPerf,
 } from "../../../modes/view-model/overlays/model-browser";
-import { frontierModels, frontierPointIds, frontierPoints } from "../../../modes/view-model/overlays/model-frontier";
+import { frontierChart as buildFrontierChart } from "../../../modes/view-model/overlays/model-frontier";
 import {
 	type ModelPickerCallbacks,
 	type ModelPickerOptions,
@@ -93,6 +93,7 @@ const STEP_LABELS: Readonly<Record<string, string>> = {
 	high: "High",
 	xhigh: "XHigh",
 	max: "Max",
+	persistent: "Persistent",
 };
 
 /** The thinking color of a slider level (`max` falls back to `xhigh` in themes without one). */
@@ -110,8 +111,8 @@ function pickerBrowser(
 	emptyText?: () => string | undefined,
 ): ModelBrowserState {
 	const browser = new ModelBrowserState(source, { currentContextTokens, markOverContext: true, emptyText });
-	// The rail's logos name each row's provider: picker rows show the model id alone.
-	browser.setPickerProvider(false);
+	// The rail's logos name each row's provider and the thinking chip the highlighted one's ID: rows show names.
+	browser.setPickerNames(true);
 	return browser;
 }
 
@@ -210,18 +211,24 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 
 	const mode = (): Mode => (taskMode() ? "task" : roleMode() ? "role" : "session");
 
+	/** A pending opt-in only applies on rows that offer it; it never becomes a request to switch thinking off. */
+	const pendingLevel = (model: Model): ConfiguredThinkingLevel | undefined => {
+		const level = thinking();
+		return level === Effort.Persistent && !getSupportedEfforts(model).includes(level) ? undefined : level;
+	};
+
 	/** The highlighted model's slider; session mode only. */
 	const slider = (): ThinkingSlider | undefined => {
 		const levelFor = options.thinkingLevelFor;
 		if (!levelFor || mode() !== "session") return undefined;
 		const model = browser.selected()?.model;
 		if (!model) return undefined;
-		return thinkingSlider(model, thinking() ?? levelFor(model));
+		return thinkingSlider(model, pendingLevel(model) ?? levelFor(model));
 	};
 
 	/** The pending level as picking `model` applies it; undefined when untouched or the model has no effort. */
 	const pendingThinking = (model: Model): ConfiguredThinkingLevel | undefined => {
-		const pending = thinking();
+		const pending = pendingLevel(model);
 		if (pending === undefined || mode() !== "session") return undefined;
 		const shown = thinkingSlider(model, pending);
 		return shown.disabled ? undefined : shown.value;
@@ -344,13 +351,8 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 			callbacks.onPickTask?.(item.model, item.selector);
 			return;
 		}
-		const overContext = browser.isOverContext(item);
 		const thinkingLevel = pendingThinking(item.model);
-		callbacks.onPick(
-			item.model,
-			item.selector,
-			thinkingLevel === undefined ? { overContext } : { overContext, thinkingLevel },
-		);
+		callbacks.onPick(item.model, item.selector, thinkingLevel === undefined ? {} : { thinkingLevel });
 	};
 	browser.onCancel = () => {
 		const selected = browser.selected();
@@ -409,13 +411,13 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 	const level = (): TspPickerLevel | null => {
 		const shown = slider();
 		if (!shown) return null;
-		// The rows leave their provider out: the chip names the highlighted one's.
-		const provider = browser.selected()?.model.provider ?? "";
+		// The rows show names: the chip names the highlighted one's `provider/id`.
+		const selector = browser.selected()?.selector;
 		return {
 			label: "Thinking",
 			steps: shown.steps.map(id => ({ id, label: STEP_LABELS[id] ?? id })),
 			value: shown.value,
-			...(provider ? { detail: provider } : {}),
+			...(selector ? { detail: selector } : {}),
 			icon: "brain",
 			keys: ["left", "right"],
 			...(shown.disabled ? { disabled: shown.disabled } : {}),
@@ -423,24 +425,12 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 	};
 
 	// The frontier card follows the rail's scope and the catalog, never the query or the highlight.
-	const frontier = computed(() => {
+	const frontierChart = computed(() => {
 		const all = modelItems();
 		const active = scope();
 		const provider = active.slice(PROVIDER_SCOPE.length);
 		const scoped = active === ALL_SCOPE ? all : all.filter(item => item.provider === provider);
-		const perf = source.modelPerf;
-		const tiers = tieredPerf(perf);
-		return frontierModels(scoped.length > 0 ? scoped : all, {
-			providerOrder: source.modelProviderOrder,
-			speedOf: item =>
-				measuredPerf(perf, item, source.serviceTierFor?.(item.model), tiers)?.perf.tps ??
-				item.model.tps ??
-				undefined,
-		});
-	});
-	const frontierChart = computed(() => {
-		const models = frontier();
-		return { points: frontierPoints(models), pointIds: frontierPointIds(models) };
+		return buildFrontierChart(scoped.length > 0 ? scoped : all, source, browser.roles);
 	});
 
 	const current = (): string | undefined =>
@@ -590,7 +580,12 @@ export function ModelPicker(props: ModelPickerProps): JSXNode {
 									const row = rows().selected;
 									return row ? frontierChart().pointIds.get(row) : undefined;
 								}}
-								onSelect={id => void browser.routePickerItem(id, false)}
+								// The first of the point's model's routes the list shows (the query may hide some).
+								onSelect={id =>
+									void frontierChart()
+										.routes.get(id)
+										?.some(route => browser.routePickerItem(route, false))
+								}
 							/>,
 						]
 			}

@@ -7,14 +7,13 @@ import type {
 	Api,
 	AssistantMessage,
 	Context,
-	ImageContent,
 	Message,
 	Model,
 	StreamFunction,
 	StreamOptions,
-	TextContent,
 	Tool,
 	ToolChoice,
+	UserContentBlock,
 } from "../types";
 import { normalizeSystemPrompts } from "../utils";
 import { clearStreamingPartialJson, kStreamingPartialJson } from "../utils/block-symbols";
@@ -27,6 +26,7 @@ import {
 	getOpenAIStreamIdleTimeoutMs,
 } from "../utils/idle-iterator";
 import { sanitizeSchemaForOllama, toolWireSchema } from "../utils/schema";
+import { notifyProviderRetry } from "../utils/retry-wait";
 import {
 	getStreamMarkupHealingPattern,
 	type HealedToolCall,
@@ -178,7 +178,7 @@ function selectToolsForToolChoice(tools: Tool[] | undefined, toolChoice: ToolCho
 }
 
 function toPlainContent(
-	content: string | ReadonlyArray<TextContent | ImageContent>,
+	content: string | ReadonlyArray<UserContentBlock>,
 	supportsImages: boolean,
 ): {
 	content: string;
@@ -323,7 +323,7 @@ function createChatBody(model: Model<"ollama-chat">, context: Context, options: 
 	const toolChoice = mapToolChoice(options?.toolChoice);
 	const selectedTools = selectToolsForToolChoice(context.tools, options?.toolChoice);
 	const tools = convertTools(selectedTools);
-	const runtimeOptions: { num_predict?: number; temperature?: number; top_p?: number } = {};
+	const runtimeOptions: { num_predict?: number; temperature?: number; top_p?: number; top_k?: number } = {};
 	let hasRuntimeOptions = false;
 	if (options?.maxTokens !== undefined && !model.omitMaxOutputTokens) {
 		// Ollama Cloud rejects `num_predict` above 65536 with HTTP 400 uniformly
@@ -335,13 +335,19 @@ function createChatBody(model: Model<"ollama-chat">, context: Context, options: 
 			model.provider === "ollama-cloud" ? Math.min(options.maxTokens, 65_536) : options.maxTokens;
 		hasRuntimeOptions = true;
 	}
-	if (options?.temperature !== undefined) {
-		runtimeOptions.temperature = options.temperature;
-		hasRuntimeOptions = true;
-	}
-	if (options?.topP !== undefined) {
-		runtimeOptions.top_p = options.topP;
-		hasRuntimeOptions = true;
+	if (model.compat.supportsSamplingParams !== false) {
+		if (options?.temperature !== undefined) {
+			runtimeOptions.temperature = options.temperature;
+			hasRuntimeOptions = true;
+		}
+		if (options?.topP !== undefined) {
+			runtimeOptions.top_p = options.topP;
+			hasRuntimeOptions = true;
+		}
+		if (options?.topK !== undefined) {
+			runtimeOptions.top_k = options.topK;
+			hasRuntimeOptions = true;
+		}
 	}
 	return {
 		model: model.id,
@@ -475,7 +481,7 @@ const streamOllamaOnce = (
 		const activeToolIndices = new Set<number>();
 		const streamMarkupHealingPattern = getStreamMarkupHealingPattern(model);
 		const streamMarkupHealing = streamMarkupHealingPattern
-			? new StreamMarkupHealing({ pattern: streamMarkupHealingPattern })
+			? new StreamMarkupHealing({ pattern: streamMarkupHealingPattern, tools: context.tools })
 			: undefined;
 		let healedToolCallEmitted = false;
 		// Once the provider streams native reasoning (`message.thinking`), drop any
@@ -602,6 +608,7 @@ const streamOllamaOnce = (
 			try {
 				response = await fetchWithRetry(`${baseUrl}/api/chat`, {
 					method: "POST",
+					onRetry: retry => notifyProviderRetry(options, model, retry),
 					headers: {
 						...model.headers,
 						...options.headers,

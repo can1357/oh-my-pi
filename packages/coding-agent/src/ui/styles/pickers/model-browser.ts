@@ -41,8 +41,6 @@ export * from "../segment-palette";
 
 /** Rows above the list window: the search row and a blank. */
 export const MODEL_LIST_TOP = 2;
-/** Rows under the list window: a blank and two detail rows. */
-export const MODEL_DETAIL_ROWS = 3;
 /** Row width from which the perf column shows speed. */
 const PERF_TPS_MIN_WIDTH = 76;
 /** Row width from which it also shows time-to-first-token. */
@@ -186,7 +184,7 @@ function detailRows(theme: Theme, detail: DetailView | undefined, width: number)
 	const facts = truncate(theme.style("muted", `  ${detail.facts.join(" · ")}`), width, symbols.ellipsis);
 	if (detail.overContext) {
 		const [session, window] = detail.overContext;
-		const warning = `  ${symbols.symbol("status.disabled")} context ${session} exceeds ${window} limit · compacts with current model, then switches`;
+		const warning = `  ${symbols.symbol("status.disabled")} context ${session} exceeds ${window} limit · compacts before the next turn`;
 		return [facts, truncate(theme.style("warning", warning), width, symbols.ellipsis)];
 	}
 	const chips: string[] = [];

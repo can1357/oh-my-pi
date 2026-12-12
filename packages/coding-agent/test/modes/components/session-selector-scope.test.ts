@@ -22,11 +22,11 @@ async function settle(): Promise<void> {
 }
 
 describe("session selector scope toggle", () => {
-	it("groups Tab results by project and navigates the grouped order", async () => {
+	it("lists Tab results newest first across projects, each naming its folder", async () => {
 		const local = createSession("local", "First local", "/work/amber");
 		const remote = createSession("remote", "Second project", "/work/cobalt");
 		const older = createSession("older", "Older local", "/work/amber");
-		// Interleave projects by recency: walking the flat order would select Remote second.
+		// Interleave projects by recency: another project's session sits between this folder's two.
 		local.modified = new Date("2024-01-04T00:00:00Z");
 		remote.modified = new Date("2024-01-03T00:00:00Z");
 		const folder = [local, older];
@@ -48,16 +48,17 @@ describe("session selector scope toggle", () => {
 			const rendered = picker.screen();
 			expect(rendered).toContain("(all projects)");
 			expect(rendered.match(/amber|First local|Older local|cobalt|Second project/g)).toEqual([
-				"amber",
 				"First local",
-				"Older local",
-				"cobalt",
+				"amber",
 				"Second project",
+				"cobalt",
+				"Older local",
+				"amber",
 			]);
 			picker.press("down");
-			expect(picker.enter()?.id).toBe(older.id);
-			picker.press("down");
 			expect(picker.enter()?.id).toBe(remote.id);
+			picker.press("down");
+			expect(picker.enter()?.id).toBe(older.id);
 			expect(loads).toBe(1);
 
 			// Toggling back returns to folder scope without reloading.
@@ -88,6 +89,43 @@ describe("session selector scope toggle", () => {
 			picker.press("tab");
 			await settle();
 			expect(picker.screen()).not.toContain("repo-wt");
+		} finally {
+			picker.term.dispose();
+		}
+	});
+
+	it("applies the completed all-projects listing, including a query typed before it settles", async () => {
+		const preliminary = [createSession("local", "Local", "/work/current")];
+		const completed = [
+			createSession("local", "Local", "/work/current"),
+			sessionEntry("remote", "Remote", "2024-01-02T00:00:00Z", { model: "openai/gpt-5.2" }),
+		];
+		const { promise: complete, resolve: resolveListing } = Promise.withResolvers<SessionSelectorEntry[]>();
+		const picker = mountSessionSelector({
+			sessions: preliminary,
+			loadAllSessions: async () => ({ sessions: preliminary, complete }),
+		});
+		try {
+			picker.press("tab");
+			await settle();
+			// The preliminary rows show at once, but carry no model facts.
+			expect(picker.screen()).toContain("Local");
+			expect(picker.screen()).not.toContain("openai/gpt-5.2");
+
+			picker.press("g");
+			picker.press("p");
+			picker.press("t");
+			await settle();
+			// A query entered before the full scan resolves matches nothing yet.
+			expect(picker.screen()).not.toContain("openai/gpt-5.2");
+
+			resolveListing(completed);
+			await settle();
+			const rendered = picker.screen();
+			// The completed rows replace the indexed ones and the query already
+			// in place now finds the session by its model.
+			expect(rendered).toContain("openai/gpt-5.2");
+			expect(rendered).not.toContain("first message local");
 		} finally {
 			picker.term.dispose();
 		}

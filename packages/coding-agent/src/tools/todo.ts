@@ -11,6 +11,7 @@ import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 
 import { isRecord, prompt } from "@oh-my-pi/pi-utils";
+import { earlierCalls, everyCall, type FileTouchingTool } from "./earlier-calls";
 
 import todoDescription from "../prompts/tools/todo.md" with { type: "text" };
 import type { ToolSession } from "../sdk";
@@ -60,7 +61,9 @@ const InitListEntry = type({
 const todoSchema = type({
 	op: TodoOp,
 	"list?": InitListEntry.array().describe("phases for init"),
-	"task?": type("string | string[]").describe("verbatim task content; array targets several (not start)"),
+	"task?": type("string | string[]").describe(
+		"exact task text, never an index or ID; array targets several (not start)",
+	),
 	"phase?": type("string"),
 	// No `atLeastLength(1)` here: `items` is only meaningful for `init`/`append`,
 	// and both enforce non-empty with op-specific errors. A stray `items: []` on
@@ -261,28 +264,43 @@ export function getLatestTodoPhasesFromEntries(entries: SessionEntry[]): TodoPha
 	return [];
 }
 
+/** Max open-task labels quoted in a not-found hint; keeps repeated misses cheap. */
+const NOT_FOUND_LABEL_LIMIT = 5;
+
+/**
+ * One hint per failed lookup batch: says `task` takes exact task text (never an
+ * index or ID) and quotes the first few open labels so the model can retry
+ * without a `view` round trip.
+ */
+function taskNotFoundHint(phases: TodoPhase[], missing: readonly string[]): string {
+	let total = 0;
+	const open: string[] = [];
+	for (const phase of phases) {
+		for (const task of phase.tasks) {
+			total++;
+			if (task.status === "pending" || task.status === "in_progress") open.push(task.content);
+		}
+	}
+	if (total === 0) return "The todo list is empty — was it replaced or not yet created?";
+	const byIndexOrId = missing.some(content => /^(?:task-)?\d+$/.test(content));
+	const lead = byIndexOrId
+		? "Tasks are referenced by their exact text, not by index or ID (task-1)."
+		: "`task` must be a task's exact text.";
+	if (open.length === 0) return `${lead} No open tasks remain; use view to list all tasks.`;
+	const shown = open
+		.slice(0, NOT_FOUND_LABEL_LIMIT)
+		.map(content => JSON.stringify(content))
+		.join(", ");
+	const more = open.length > NOT_FOUND_LABEL_LIMIT ? ` (+${open.length - NOT_FOUND_LABEL_LIMIT} more; use view)` : "";
+	return `${lead} Open tasks: ${shown}${more}`;
+}
+
 function resolveTaskOrError(
 	phases: TodoPhase[],
 	content: string | undefined,
 	errors: string[],
 ): { task: TodoItem; phase: TodoPhase } | undefined {
-	if (!content) {
-		errors.push("Missing task content");
-		return undefined;
-	}
-	const hit = findTaskByContent(phases, content);
-	if (!hit) {
-		if (/^task-\d+$/.test(content)) {
-			errors.push(
-				`Task "${content}" not found. Tasks are referenced by content, not by IDs — pass the task's full text from the previous result.`,
-			);
-		} else {
-			const totalTasks = phases.reduce((sum, phase) => sum + phase.tasks.length, 0);
-			const hint = totalTasks === 0 ? " (todo list is empty — was it replaced or not yet created?)" : "";
-			errors.push(`Task "${content}" not found${hint}`);
-		}
-	}
-	return hit;
+	return resolveTasksOrError(phases, content ? [content] : [], errors)[0];
 }
 
 /** Resolve every targeted task, recording one error per missing content. */
@@ -291,11 +309,22 @@ function resolveTasksOrError(
 	contents: string[],
 	errors: string[],
 ): { task: TodoItem; phase: TodoPhase }[] {
-	const hits: { task: TodoItem; phase: TodoPhase }[] = [];
-	for (const content of contents) {
-		const hit = resolveTaskOrError(phases, content, errors);
-		if (hit) hits.push(hit);
+	if (contents.length === 0) {
+		errors.push("Missing task content");
+		return [];
 	}
+	const hits: { task: TodoItem; phase: TodoPhase }[] = [];
+	const missing: string[] = [];
+	for (const content of contents) {
+		const hit = findTaskByContent(phases, content);
+		if (hit) {
+			hits.push(hit);
+		} else {
+			missing.push(content);
+			errors.push(`Task "${content}" not found`);
+		}
+	}
+	if (missing.length > 0) errors.push(taskNotFoundHint(phases, missing));
 	return hits;
 }
 
@@ -362,8 +391,8 @@ const INIT_SHAPE_HINT =
 
 const TODO_FIELDS = new Set(["op", "list", "task", "phase", "items"]);
 
-/** Default phase name for flat `init` and `append` to an empty list. */
-const DEFAULT_INIT_PHASE = "Tasks";
+/** Default phase name for flat `init` and `append` to an empty list; imported foreign plans land in it too. */
+export const DEFAULT_INIT_PHASE = "Tasks";
 
 function initPhases(entry: TodoOpEntryValue, errors: string[]): TodoPhase[] {
 	// Models routinely flatten the single-phase init into `{op:"init", items:[...]}`
@@ -685,7 +714,8 @@ export function markdownToPhases(md: string): { phases: TodoPhase[]; errors: str
 	return { phases, errors };
 }
 
-function formatSummary(phases: TodoPhase[], errors: string[], readOnly = false): string {
+/** The model-facing summary of a todo list (remaining items, then progress); imported foreign plans reuse it. */
+export function formatTodoSummary(phases: TodoPhase[], errors: string[], readOnly = false): string {
 	const tasks = phases.flatMap(phase => phase.tasks);
 	if (tasks.length === 0) {
 		if (errors.length > 0) return `Errors: ${errors.join("; ")}`;
@@ -753,14 +783,17 @@ function formatSummary(phases: TodoPhase[], errors: string[], readOnly = false):
 // Tool Class
 // =============================================================================
 
-export class TodoTool implements AgentTool<typeof todoSchema, TodoToolDetails> {
+export class TodoTool implements AgentTool<typeof todoSchema, TodoToolDetails>, FileTouchingTool {
 	readonly name = "todo";
 	readonly approval = "read" as const;
+	/** Touches no file: later edits and reads need not wait for it. */
+	touchedFiles(): readonly string[] {
+		return [];
+	}
 	readonly label = "Todo";
 	readonly summary = "Write a structured todo list to track progress within a session";
 	readonly description: string;
 	readonly parameters = todoSchema;
-	readonly concurrency = "exclusive";
 	readonly strict = true;
 	// Raw args reach execute() on schema failure; resolveTodoParams re-validates
 	// and repairs the one recoverable shape (missing `op`, unambiguous payload).
@@ -776,8 +809,14 @@ export class TodoTool implements AgentTool<typeof todoSchema, TodoToolDetails> {
 		params: TodoParams,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<TodoToolDetails>,
-		_context?: AgentToolContext,
+		context?: AgentToolContext,
 	): Promise<AgentToolResult<TodoToolDetails>> {
+		// After every earlier call of the batch: each todo call rewrites the list the one before it left, and a
+		// backend's `apply` sees the work the calls before it did (a `done` after the command that finished it).
+		// It touches no file, so only later calls that follow every earlier call wait for it: this holds no other
+		// call up.
+		const earlier = earlierCalls(context, signal, everyCall);
+		if (earlier) await earlier;
 		const previousPhases = clonePhases(this.session.getTodoPhases?.() ?? []);
 		const storage = this.session.getSessionFile() ? "session" : "memory";
 		const resolved = resolveTodoParams(params, previousPhases.length > 0);
@@ -822,7 +861,7 @@ export class TodoTool implements AgentTool<typeof todoSchema, TodoToolDetails> {
 		if (completedTasks.length > 0) details.completedTasks = completedTasks;
 
 		return {
-			content: [{ type: "text", text: formatSummary(effective, errors, readOnly) }],
+			content: [{ type: "text", text: formatTodoSummary(effective, errors, readOnly) }],
 			details,
 			isError: errors.length > 0 ? true : undefined,
 		};

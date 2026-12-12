@@ -18,7 +18,8 @@ import "../../styles/panels/agent-transcript-viewer";
 import { AssistantMessageBlock } from "../../transcript/messages/assistant-message";
 import { ParentIrcMessage } from "../../transcript/messages/async-cards";
 import { TranscriptBlocks } from "../../transcript/messages/panel";
-import { BranchSummaryBlock, CompactionSummaryBlock } from "../../transcript/messages/summaries";
+import { IdleCompactionMarker } from "../../transcript/messages/markers";
+import { BranchSummaryBlock, CompactionSummaryBlock, HandoffSummaryBlock } from "../../transcript/messages/summaries";
 import { SyntheticMessage, UserMessage } from "../../transcript/messages/user-message";
 import { ToolBlock } from "../../transcript/tool-block";
 import type { AgentTranscriptViewerModel, ViewerAgentStatus, ViewerBlock } from "./agent-transcript-viewer-model";
@@ -43,11 +44,11 @@ function Block(props: { readonly model: AgentTranscriptViewerModel; readonly blo
 	switch (block.kind) {
 		case "user":
 			return block.synthetic ? (
-				<SyntheticMessage text={block.text} expanded={model.expanded} />
+				<SyntheticMessage richText={block.richText} expanded={model.expanded} />
 			) : (
 				<UserMessage
 					model={{
-						text: block.text,
+						richText: block.richText,
 						images: block.images,
 						liveSteered: block.liveSteered,
 						timestamp: block.timestamp,
@@ -64,6 +65,7 @@ function Block(props: { readonly model: AgentTranscriptViewerModel; readonly blo
 				<AssistantMessageBlock
 					model={{
 						message: block.message,
+						obfuscator: model.deps.obfuscator,
 						finalized: true,
 						expandThinking: model.expanded,
 						turnUsage: block.usage,
@@ -75,12 +77,11 @@ function Block(props: { readonly model: AgentTranscriptViewerModel; readonly blo
 		case "tool":
 			return <ToolBlock call={block.call} />;
 		case "compaction":
-			return (
-				<CompactionSummaryBlock
-					message={{ summary: block.summary, tokensBefore: block.tokensBefore }}
-					expanded={model.expanded}
-				/>
-			);
+			return <CompactionSummaryBlock message={block} frameCount={block.frameCount} expanded={model.expanded} />;
+		case "handoff":
+			return <HandoffSummaryBlock content={block.content} expanded={model.expanded} />;
+		case "compactionMarker":
+			return <IdleCompactionMarker info={block.info} />;
 		case "branch":
 			return <BranchSummaryBlock summary={block.summary} expanded={model.expanded} />;
 	}

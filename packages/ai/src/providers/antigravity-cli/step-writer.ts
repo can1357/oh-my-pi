@@ -2,19 +2,23 @@
  * Emits one omp assistant message (a "step") from agy's ACP events: thinking
  * and text deltas, at most one tool call, then a terminal `done` or `error`.
  */
+import { calculateCost } from "@oh-my-pi/pi-catalog/models";
 import type { PromptResponse } from "@oh-my-pi/pi-utils/acp";
 import type { FinalizeResult } from "../../error/finalize";
+import { applyFinalizeResult } from "../assistant-stream";
 import type { Api, AntigravityCliPayload, AssistantMessage, Model, ToolCall } from "../../types";
 import type { AssistantMessageEventStream } from "../../utils/event-stream";
 
 export class StepWriter {
 	readonly output: AssistantMessage;
+	#model: Model<Api>;
 	#stream: AssistantMessageEventStream;
 	#textIndex: number | undefined;
 	#thinkingIndex: number | undefined;
 
 	/** Start one assistant stream; subsequent methods are inert after its terminal event. */
 	constructor(model: Model<Api>, stream: AssistantMessageEventStream) {
+		this.#model = model;
 		this.#stream = stream;
 		this.output = {
 			role: "assistant",
@@ -105,6 +109,7 @@ export class StepWriter {
 			if (turn.thoughtTokens != null) usage.reasoningTokens = turn.thoughtTokens;
 		}
 		usage.totalTokens = usage.input + usage.output + usage.cacheRead + usage.cacheWrite;
+		calculateCost(this.#model, usage, this.output.timestamp);
 	}
 
 	/** Finish once, retaining the conversation fingerprint needed by the next request. */
@@ -122,10 +127,7 @@ export class StepWriter {
 		if (this.done) return;
 		this.#endText();
 		this.#endThinking();
-		this.output.stopReason = result.stopReason;
-		this.output.errorMessage = result.message;
-		this.output.errorStatus = result.status;
-		this.output.errorId = result.id;
+		applyFinalizeResult(this.output, result);
 		this.#stream.push({ type: "error", reason: result.stopReason, error: this.output });
 	}
 

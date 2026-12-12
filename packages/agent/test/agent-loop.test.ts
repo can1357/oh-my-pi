@@ -5,6 +5,7 @@ import {
 	agentLoop,
 	agentLoopContinue,
 	agentLoopDetailed,
+	resolveToolEffect,
 	TERMINAL_TOOL_RESULT_ABORT_REASON,
 	TOOL_INTERRUPT_ABORT_REASON,
 } from "@oh-my-pi/pi-agent-core/agent-loop";
@@ -16,18 +17,20 @@ import type {
 	AgentMessage,
 	AgentTool,
 	AgentToolContext,
-	SpeculativePhysicalOutcome,
+	EarlierToolCall,
 	StreamFn,
 	ToolCallContext,
 	ToolChoiceDirective,
+	ToolSpeculationStreamSession,
 } from "@oh-my-pi/pi-agent-core/types";
-import { ASIDE_MESSAGE_COMMIT, ASIDE_MESSAGE_DISCARD, SPECULATIVE_STREAM_SESSION } from "@oh-my-pi/pi-agent-core/types";
+import { ASIDE_MESSAGE_COMMIT, ASIDE_MESSAGE_DISCARD } from "@oh-my-pi/pi-agent-core/types";
 import type {
 	AssistantMessage,
 	AssistantMessageEvent,
 	Context,
 	Message,
 	ToolCall,
+	ToolEffect,
 	ToolResultMessage,
 	TSchema,
 } from "@oh-my-pi/pi-ai";
@@ -43,7 +46,13 @@ import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai/utils/event-stream"
 import type { HarmonyDetection } from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import * as harmonyLeak from "@oh-my-pi/pi-ai/utils/harmony-leak";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
-import { createAssistantMessage, createHarmonyMitigationModel, createUserMessage } from "./helpers";
+import {
+	createAssistantMessage,
+	createHarmonyMitigationModel,
+	createUserMessage,
+	earlierSettledOf,
+	withToolCall,
+} from "./helpers";
 
 declare module "@oh-my-pi/pi-agent-core/types" {
 	interface CustomAgentMessages {
@@ -107,6 +116,22 @@ function echoTool(executed: string[] = [], spec: Partial<ValueTool> = {}): Value
 		},
 		...spec,
 	});
+}
+
+/**
+ * `agentTool` whose calls first wait until every earlier call of their batch settled, then give up if their signal
+ * aborted meanwhile: calls that run one at a time. Needs a config handing tools their call context
+ * ({@link withToolCall}).
+ */
+function afterEarlierCalls<S extends TSchema, D>(agentTool: AgentTool<S, D>): AgentTool<S, D> {
+	return {
+		...agentTool,
+		async execute(toolCallId, params, signal, onUpdate, context) {
+			await earlierSettledOf(context)(() => true);
+			signal?.throwIfAborted();
+			return agentTool.execute(toolCallId, params, signal, onUpdate, context);
+		},
+	};
 }
 
 /** Tool-call content block; without an id the mock provider mints one. */
@@ -393,7 +418,7 @@ describe("agentLoop with AgentMessage", () => {
 		});
 
 		expect((messages[1] as AssistantMessage).content).toEqual([
-			{ type: "thinking", thinking: "Plan." },
+			{ type: "thinking", thinking: "Plan.", duration: expect.any(Number) },
 			{ type: "text", text: "Checking the build." },
 		]);
 		expect(messages.map(message => message.role)).toEqual(["user", "assistant", "developer", "assistant"]);
@@ -492,6 +517,75 @@ describe("agentLoop with AgentMessage", () => {
 		expect(mock.calls).toHaveLength(1);
 		expect((messages.at(-1) as AssistantMessage).content).toEqual([{ type: "text", text: prose }]);
 	});
+
+	it.each<{ name: string; setup: () => LoopSetup; continuesTurn: boolean }>([
+		{
+			name: "a completed tool batch",
+			setup: () => ({ tools: [echoTool()], responses: [{ content: [call("echo", { value: "x" })] }, DONE] }),
+			continuesTurn: false,
+		},
+		{
+			name: "a pause_turn re-sample",
+			setup: () => ({ responses: [{ content: ["Scanning first."], stopDetails: { type: "pause_turn" } }, DONE] }),
+			continuesTurn: true,
+		},
+		{
+			name: "a pause_turn reply whose tool call ran",
+			setup: () => ({
+				tools: [echoTool()],
+				responses: [
+					{ content: [call("echo", { value: "x" })], stopReason: "stop", stopDetails: { type: "pause_turn" } },
+					DONE,
+				],
+			}),
+			continuesTurn: true,
+		},
+		{
+			name: "the rest of a tool call cut at the output limit",
+			setup: () => ({
+				tools: [echoTool()],
+				responses: [{ content: [call("echo", { value: "x" })], stopReason: "length" }, DONE],
+			}),
+			continuesTurn: true,
+		},
+		{
+			name: "the nudge after a tool call leaked as DSML text",
+			setup: () => ({
+				mock: deepseek([{ content: [`Checking the build.\n${strayDsml}`] }, DONE]),
+				convertToLlm: messages => messages.filter(m => m.role !== "custom") as Message[],
+			}),
+			continuesTurn: true,
+		},
+		{
+			name: "the forced call of a soft tool requirement",
+			setup: () => {
+				const executed: string[] = [];
+				const reminder = createUserMessage("resolve the pending preview");
+				return {
+					tools: [echoTool(executed)],
+					responses: [{ content: [call("other")] }, { content: [call("echo", { value: "x" })] }, DONE],
+					getToolChoice: () =>
+						executed.length === 0
+							? { soft: true as const, id: "preview-1", toolName: "echo", reminder: [reminder] }
+							: undefined,
+				};
+			},
+			continuesTurn: true,
+		},
+	])(
+		"tells the turn-end hook whether the next request continues the turn after $name",
+		async ({ setup, continuesTurn }) => {
+			const ends: Array<{ willContinue: boolean | undefined; continuesTurn: boolean | undefined }> = [];
+			await runLoop({
+				...setup(),
+				onTurnEnd: (_messages, _signal, context) => {
+					ends.push({ willContinue: context?.willContinue, continuesTurn: context?.continuesTurn });
+				},
+			});
+
+			expect(ends[0]).toEqual({ willContinue: true, continuesTurn });
+		},
+	);
 
 	it("retries when harmony leakage reaches the committed assistant message (openai-codex)", async () => {
 		// Mitigation only engages for openai-codex.
@@ -1000,62 +1094,41 @@ describe("agentLoop with AgentMessage", () => {
 		const traced = assistants(messages)[0].content.find(content => content.type === "toolCall");
 		expect(traced?.type === "toolCall" ? traced.intent : undefined).toBe(expected);
 	});
-	it("runs shared calls in parallel, resolves function-form concurrency per call, and records results in call order", async () => {
-		const schema = type({ value: "string", exclusive: "boolean?" });
-		const startedAt: Record<string, number> = {};
-		const finishedAt: Record<string, number> = {};
-		const slowStarted = Promise.withResolvers<void>();
-		const releaseSlow = Promise.withResolvers<void>();
-		const fastFinished = Promise.withResolvers<void>();
-		const echo = tool({
-			name: "echo",
-			parameters: schema,
-			concurrency: args => (args.exclusive === true ? "exclusive" : "shared"),
+	it("starts every call of a batch before any finishes and records results in call order", async () => {
+		const values = ["a", "b", "c"];
+		const gates = new Map(values.map(value => [value, Promise.withResolvers<void>()]));
+		const allStarted = Promise.withResolvers<void>();
+		let started = 0;
+		const echo = echoTool([], {
 			async execute(_toolCallId, { value }) {
-				if (value === "slow") slowStarted.resolve();
-				else if (value === "fast") await slowStarted.promise;
-				startedAt[value] = Bun.nanoseconds();
-				if (value === "slow") await releaseSlow.promise;
-				finishedAt[value] = Bun.nanoseconds();
-				if (value === "fast") fastFinished.resolve();
+				if (++started === values.length) allStarted.resolve();
+				await gates.get(value)?.promise;
 				return { content: [{ type: "text", text: value }] };
 			},
 		});
-		const loop = startLoop({
+		const run = runLoop({
 			tools: [echo],
-			responses: [
-				{
-					content: [
-						call("echo", { value: "slow" }, "tool-1"),
-						call("echo", { value: "fast" }, "tool-2"),
-						call("echo", { value: "last", exclusive: true }, "tool-3"),
-					],
-				},
-				DONE,
-			],
+			responses: [{ content: values.map(value => call("echo", { value }, `tool-${value}`)) }, DONE],
 		});
-		const events: AgentEvent[] = [];
-		const drained = (async () => {
-			for await (const event of loop.stream) events.push(event);
-		})();
-		await fastFinished.promise;
-		releaseSlow.resolve();
-		await drained;
+		await allStarted.promise;
+		for (const value of ["c", "a", "b"]) gates.get(value)?.resolve();
+		const { events } = await run;
 
-		// Both shared calls overlapped; the exclusive call waited for both.
-		expect(finishedAt.fast).toBeLessThan(finishedAt.slow);
-		expect(startedAt.last).toBeGreaterThan(finishedAt.slow);
-		// Results land in call order, while live execution events report as calls settle.
+		const execution = events.flatMap(event =>
+			event.type === "tool_execution_start" || event.type === "tool_execution_end" ? [event.type] : [],
+		);
+		expect(execution.lastIndexOf("tool_execution_start")).toBeLessThan(execution.indexOf("tool_execution_end"));
+		// Live execution events report as calls settle, while results land in call order.
+		expect(eventsOf(events, "tool_execution_end").map(e => e.toolCallId)).toEqual(["tool-c", "tool-a", "tool-b"]);
 		expect(messageSequence(events).filter(entry => entry.startsWith("tool:"))).toEqual([
-			"tool:tool-1",
-			"tool:tool-2",
-			"tool:tool-3",
+			"tool:tool-a",
+			"tool:tool-b",
+			"tool:tool-c",
 		]);
-		expect(eventsOf(events, "tool_execution_end").map(e => e.toolCallId)).toEqual(["tool-2", "tool-1", "tool-3"]);
 		expect(eventsOf(events, "turn_end")[0].toolResults.map(result => result.toolCallId)).toEqual([
-			"tool-1",
-			"tool-2",
-			"tool-3",
+			"tool-a",
+			"tool-b",
+			"tool-c",
 		]);
 	});
 
@@ -1195,104 +1268,115 @@ describe("agentLoop with AgentMessage", () => {
 		expect(new Set(runIds).size).toBe(2);
 	});
 
-	/** Records each call's `earlierEffectsSettled` promise by call id. */
-	function settledByCallId() {
-		const settled: Record<string, Promise<void> | undefined> = {};
-		const getToolContext = (toolCall: ToolCallContext | undefined) => {
-			if (toolCall) settled[toolCall.toolCalls[toolCall.index].id] = toolCall.earlierEffectsSettled;
-			return {} as AgentToolContext;
+	it("settles earlierSettled once the matching earlier calls finished, never waiting on other or later calls", async () => {
+		const gates = new Map<string, PromiseWithResolvers<void>>();
+		const gate = (id: string) => {
+			let entry = gates.get(id);
+			if (!entry) {
+				entry = Promise.withResolvers<void>();
+				gates.set(id, entry);
+			}
+			return entry;
 		};
-		return { settled, getToolContext };
-	}
-
-	it("tells a call when the earlier writing calls running beside it have settled", async () => {
-		const schema = type({ value: "string", tier: "'read' | 'exec'", exclusive: "boolean?" });
-		const log: string[] = [];
-		const { settled, getToolContext } = settledByCallId();
-		const writeStarted = Promise.withResolvers<void>();
-		const releaseWrite = Promise.withResolvers<void>();
-		const op = tool({
-			name: "op",
-			parameters: schema,
-			approval: "read",
-			concurrency: args => (args.exclusive === true ? "exclusive" : "shared"),
-			async execute(toolCallId, { value }) {
-				if (value === "write") {
-					writeStarted.resolve();
-					await releaseWrite.promise;
-					// End a few turns after the release, so a call that did not wait logs first.
-					for (let turn = 0; turn < 5; turn++) await Promise.resolve();
-					log.push("write ended");
-				}
-				if (value === "read-after") {
-					// Started beside the write, not after it.
-					await writeStarted.promise;
-					releaseWrite.resolve();
-					await settled[toolCallId];
-					log.push("read-after saw effects settled");
-				}
-				return { content: [{ type: "text", text: `ok:${value}` }] };
+		const gated = (name: string, effect?: ToolEffect) =>
+			tool({
+				name,
+				effect,
+				async execute(toolCallId) {
+					await gate(toolCallId).promise;
+					return { content: [{ type: "text", text: "ok" }] };
+				},
+			});
+		const offered: EarlierToolCall[] = [];
+		const waits = Promise.withResolvers<{
+			a: Promise<void> | undefined;
+			b: Promise<void> | undefined;
+			none: Promise<void> | undefined;
+		}>();
+		const probe = tool({
+			name: "probe",
+			async execute(toolCallId, _params, _signal, _onUpdate, context) {
+				const earlierSettled = earlierSettledOf(context);
+				waits.resolve({
+					a: earlierSettled(call => {
+						offered.push(call);
+						return call.name === "a";
+					}),
+					b: earlierSettled(call => call.name === "b"),
+					none: earlierSettled(() => false),
+				});
+				await gate(toolCallId).promise;
+				return { content: [{ type: "text", text: "ok" }] };
 			},
 		});
-		const opCall = (value: string, tier: "read" | "exec", exclusive?: true) =>
-			call(
-				tier === "exec" ? "write" : "op",
-				exclusive ? { value, tier, exclusive } : { value, tier },
-				`tool-${value}`,
-			);
-		await runLoop({
-			tools: [op, { ...op, name: "write", approval: "exec" }],
-			getToolContext,
+		const settledNow = async (promise: Promise<void>) => {
+			let settled = false;
+			void promise.then(() => (settled = true));
+			await macrotask();
+			return settled;
+		};
+		const run = runLoop({
+			tools: [gated("a"), gated("b", "read"), probe],
 			responses: [
-				{
-					content: [
-						opCall("read-before", "read"),
-						opCall("write", "exec"),
-						opCall("read-after", "read"),
-						opCall("barrier", "read", true),
-						opCall("read-later", "read"),
-					],
-				},
+				{ content: [call("a", {}, "a-1"), call("b", {}, "b-1"), call("probe", {}, "probe"), call("a", {}, "a-2")] },
 				DONE,
 			],
+			getToolContext: withToolCall,
 		});
+		const { a, b, none } = await waits.promise;
 
-		expect(log).toEqual(["write ended", "read-after saw effects settled"]);
-		// Only the call beside the earlier writing call gets told.
-		expect(settled["tool-read-after"]).toBeInstanceOf(Promise);
-		for (const id of ["tool-read-before", "tool-write", "tool-barrier", "tool-read-later"]) {
-			expect(settled[id]).toBeUndefined();
-		}
+		// Every earlier call still runs: a wait matching none of them has nothing to wait for.
+		expect(none).toBeUndefined();
+		if (!a || !b) throw new Error("a and b match earlier calls that are still running");
+		expect(await settledNow(a)).toBe(false);
+		expect(await settledNow(b)).toBe(false);
+		// `b` settles with the non-matching `a-1` still running; `a` keeps waiting for it.
+		gate("b-1").resolve();
+		await b;
+		expect(await settledNow(a)).toBe(false);
+		// `a` settles with the later `a-2` still running.
+		gate("a-1").resolve();
+		await a;
+		// Only the earlier calls were offered, each with its effect.
+		expect(offered.map(({ id, name, effect }) => ({ id, name, effect }))).toEqual([
+			{ id: "a-1", name: "a", effect: "exec" },
+			{ id: "b-1", name: "b", effect: "read" },
+		]);
+		gate("a-2").resolve();
+		gate("probe").resolve();
+		const { messages } = await run;
+		expect(toolResults(messages).map(result => result.isError)).toEqual([false, false, false, false]);
 	});
 
-	it("counts a call as writing by what its approval resolver says for the call's arguments", async () => {
-		const schema = type({ value: "string", tier: "'read' | 'exec' | 'throw'" });
-		const { settled, getToolContext } = settledByCallId();
-		const op = tool({
-			name: "op",
-			parameters: schema,
-			approval: args => {
-				const tier = args && typeof args === "object" && "tier" in args ? args.tier : undefined;
-				if (tier === "throw") throw new Error("cannot classify");
-				return tier === "read" ? "read" : "exec";
+	const callArgs = { path: "src" };
+	it.each<{
+		label: string;
+		spec?: Pick<AgentTool, "effect" | "approval">;
+		args?: Record<string, unknown>;
+		effect: ToolEffect;
+	}>([
+		{ label: "a declared effect over the approval tier", spec: { effect: "read", approval: "exec" }, effect: "read" },
+		{ label: "a static approval tier", spec: { approval: "write" }, effect: "write" },
+		{ label: "an approval decision's tier", spec: { approval: { tier: "read", reason: "lists" } }, effect: "read" },
+		{
+			label: "a function approval asked with the call's args",
+			spec: { approval: args => (args === callArgs ? "write" : "read") },
+			args: callArgs,
+			effect: "write",
+		},
+		{ label: "exec without an approval", spec: {}, effect: "exec" },
+		{
+			label: "write when the approval throws",
+			spec: {
+				approval: () => {
+					throw new Error("unparseable args");
+				},
 			},
-		});
-		const opCall = (value: string, tier: "read" | "exec" | "throw") => call("op", { value, tier }, `tool-${value}`);
-		await runLoop({
-			tools: [op],
-			getToolContext,
-			responses: [
-				{ content: [opCall("read-1", "read"), opCall("read-2", "read")] },
-				{ content: [opCall("write", "exec"), opCall("read-3", "read")] },
-				{ content: [opCall("unknown", "throw"), opCall("read-4", "read")] },
-				DONE,
-			],
-		});
-
-		// "read" leaves the later call alone; anything else, or a throw, makes the earlier call a writer.
-		expect(settled["tool-read-2"]).toBeUndefined();
-		expect(settled["tool-read-3"]).toBeInstanceOf(Promise);
-		expect(settled["tool-read-4"]).toBeInstanceOf(Promise);
+			effect: "write",
+		},
+		{ label: "read for an unknown tool", effect: "read" },
+	])("reports $label as a call's effect", ({ spec, args = {}, effect }) => {
+		expect(resolveToolEffect(spec && tool({ name: "subject", ...spec }), args)).toBe(effect);
 	});
 
 	it.each([
@@ -1322,7 +1406,7 @@ describe("agentLoop with AgentMessage", () => {
 		},
 	);
 	describe("steering interrupts", () => {
-		/** Exclusive `echo` calls `first` and `second` under `steer`; `interruptible` decides whether they may be skipped. */
+		/** `echo` calls `first` and `second`, one at a time, under `steer`; `interruptible` decides whether it aborts them. */
 		async function runSteeredBatch(
 			interruptible: boolean,
 			steer: (executed: string[], mock: MockModel) => Partial<LoopSetup>,
@@ -1336,8 +1420,9 @@ describe("agentLoop with AgentMessage", () => {
 			});
 			const run = await runLoop({
 				mock,
-				tools: [echoTool(executed, { concurrency: "exclusive", interruptible })],
+				tools: [afterEarlierCalls(echoTool(executed, { interruptible }))],
 				interruptMode: "immediate",
+				getToolContext: withToolCall,
 				...steer(executed, mock),
 			});
 			return { ...run, executed, ends: eventsOf(run.events, "tool_execution_end") };
@@ -1365,29 +1450,36 @@ describe("agentLoop with AgentMessage", () => {
 				source: "system" as const,
 				wording: "Skipped due to pending system advisory",
 			},
-		])("skips remaining interruptible waits for $label", async ({ message, source, wording }) => {
-			const { events, executed, ends, mock } = await runSteeredBatch(true, executed => {
-				const steer = steerOnce(() => executed.length >= 1, message);
-				const queued = () => steer.hasSteeringMessages();
-				return {
-					getSteeringMessages: steer.getSteeringMessages,
-					hasSteeringMessages: source ? () => ({ queued: queued(), source }) : queued,
-				};
-			});
+		])(
+			"aborts a later interruptible call waiting on an earlier one for $label",
+			async ({ message, source, wording }) => {
+				const { events, executed, ends, mock } = await runSteeredBatch(true, executed => {
+					const steer = steerOnce(() => executed.length >= 1, message);
+					const queued = () => steer.hasSteeringMessages();
+					return {
+						getSteeringMessages: steer.getSteeringMessages,
+						hasSteeringMessages: source ? () => ({ queued: queued(), source }) : queued,
+					};
+				});
 
-			expect(executed).toEqual(["first"]);
-			expect(ends.map(end => end.isError)).toEqual([false, true]);
-			expect(ends[1].result.details).toEqual({ __synthetic: true, source: "interrupt_skipped", executed: false });
-			const skipped = toolResultText(ends[1].result);
-			expect(skipped).toContain(wording);
-			if (source) expect(skipped).not.toContain("queued user message");
-			expect(skipped).toContain("Do not count this skipped result as completed work");
-			expect(skipped).toContain("retry the skipped tool if it is still needed");
-			// The steer lands after both results and before the next model call.
-			const started = eventsOf(events, "message_start").map(e => e.message);
-			expect(started.indexOf(message)).toBeGreaterThan(started.findLastIndex(m => m.role === "toolResult"));
-			if (!source) expect(mock.calls[1].context.messages.map(textOf)).toContain("interrupt");
-		});
+				expect(executed).toEqual(["first"]);
+				expect(ends.map(end => end.isError)).toEqual([false, true]);
+				expect(ends[1].result.details).toEqual({
+					__interrupted: true,
+					source: "interrupt_skipped",
+					execution: "started",
+				});
+				const skipped = toolResultText(ends[1].result);
+				expect(skipped).toContain(wording);
+				if (source) expect(skipped).not.toContain("queued user message");
+				expect(skipped).toContain("Do not count this skipped result as completed work");
+				expect(skipped).toContain("retry the skipped tool if it is still needed");
+				// The steer lands after both results and before the next model call.
+				const started = eventsOf(events, "message_start").map(e => e.message);
+				expect(started.indexOf(message)).toBeGreaterThan(started.findLastIndex(m => m.role === "toolResult"));
+				if (!source) expect(mock.calls[1].context.messages.map(textOf)).toContain("interrupt");
+			},
+		);
 
 		it("runs already-emitted non-interruptible tools when steering is queued and injects the steer after the batch (#10439)", async () => {
 			// The generation cost of a finished `edit`/`write` call is sunk; skipping it only makes
@@ -1493,6 +1585,35 @@ describe("agentLoop with AgentMessage", () => {
 			expect(ends.find(end => end.toolName === "wait")?.result.details).toMatchObject({ __interrupted: true });
 			expect(ends.find(end => end.toolName === "work")?.isError).toBe(false);
 			expect(steer.delivered).toBe(true);
+		});
+
+		it("raises the cooperative signal for a peer IRC in wait mode so running work steps aside", async () => {
+			let running = false;
+			let steeringSignal: AbortSignal | undefined;
+			const irc = asideOnce("hasIrcInterrupts", () => running);
+			const work = tool({
+				name: "work",
+				async execute() {
+					running = true;
+					const stepped = await abortedWithin(steeringSignal, 60_000);
+					return { content: [{ type: "text", text: stepped ? "backgrounded" : "finished" }] };
+				},
+			});
+			const { events, mock } = await runLoop({
+				tools: [work],
+				responses: [{ content: [call("work", {}, "tool-1")] }, DONE],
+				interruptMode: "wait",
+				...irc,
+				getToolContext: toolCall => {
+					steeringSignal = toolCall?.steeringSignal;
+					return { toolCall } as AgentToolContext;
+				},
+			});
+
+			const end = eventsOf(events, "tool_execution_end").find(e => e.toolName === "work");
+			expect(end?.isError).toBe(false);
+			expect(toolResultText(end!.result)).toBe("backgrounded");
+			expect(mock.calls[1].context.messages.map(textOf)).toContain("interrupt");
 		});
 
 		it("keeps a completed error result instead of clobbering it into skipped when a steer aborts the signal (#4752)", async () => {
@@ -1646,7 +1767,8 @@ describe("agentLoop with AgentMessage", () => {
 			const executed: string[] = [];
 			const steer = steerOnce(() => executed.includes("first"));
 			const { events, mock } = await runLoop({
-				tools: [echoTool(executed, { concurrency: "exclusive" })],
+				tools: [afterEarlierCalls(echoTool(executed))],
+				getToolContext: withToolCall,
 				responses: [
 					{ content: [call("echo", { value: "first" }, "tool-1"), call("echo", { value: "second" }, "tool-2")] },
 					DONE,
@@ -1662,8 +1784,8 @@ describe("agentLoop with AgentMessage", () => {
 		});
 
 		it("leaves running and queued non-interruptible tools alone when an IRC interrupt aborts a wait (#7493)", async () => {
-			// IRC aborts only interruptible waits: a running `bash`-like call keeps its signal, and an
-			// exclusive `todo` update queued behind the wait still executes instead of being skipped.
+			// IRC aborts only interruptible waits: a running `bash`-like call keeps its signal, and a
+			// `todo` update waiting on the calls before it still executes instead of being skipped.
 			let ircReady = false;
 			let bgSignalAborted: boolean | undefined;
 			let waitObservedAbort = false;
@@ -1689,7 +1811,7 @@ describe("agentLoop with AgentMessage", () => {
 					return { content: [{ type: "text", text: "waited" }] };
 				},
 			});
-			const todo = tool({ name: "todo", concurrency: "exclusive" });
+			const todo = afterEarlierCalls(tool({ name: "todo" }));
 			const { events } = await runLoop({
 				tools: [bg, wait, todo],
 				responses: [
@@ -1697,6 +1819,7 @@ describe("agentLoop with AgentMessage", () => {
 					DONE,
 				],
 				interruptMode: "immediate",
+				getToolContext: withToolCall,
 				...asideOnce("hasIrcInterrupts", () => ircReady),
 			});
 
@@ -1790,17 +1913,18 @@ describe("agentLoop with AgentMessage", () => {
 			// The queue owner may pull the message back (Esc/Alt+Up) after the interrupt peeked.
 			const executed: string[] = [];
 			const { events, messages } = await runLoop({
-				tools: [echoTool(executed, { concurrency: "exclusive", interruptible: true })],
+				tools: [afterEarlierCalls(echoTool(executed, { interruptible: true }))],
 				responses: [
 					{ content: [call("echo", { value: "first" }, "tool-1"), call("echo", { value: "second" }, "tool-2")] },
 					DONE,
 				],
 				interruptMode: "immediate",
+				getToolContext: withToolCall,
 				hasSteeringMessages: () => executed.length >= 1,
 				getSteeringMessages: async () => [],
 			});
 
-			// The interrupt fired (second tool skipped), but no user message appeared.
+			// The interrupt fired (second call aborted), but no user message appeared.
 			expect(executed).toEqual(["first"]);
 			expect(messageSequence(events).filter(entry => !entry.startsWith("tool:"))).toEqual(["go"]);
 			expect((messages.at(-1) as AssistantMessage).stopReason).toBe("stop");
@@ -1942,6 +2066,33 @@ describe("agentLoop with AgentMessage", () => {
 			expect(discarded?.message).toBe("later aside failed");
 		});
 
+		it("discards stop-boundary asides when the follow-up drain throws", async () => {
+			let committed = false;
+			let discarded: Error | undefined;
+			const aside = hookedAside("completion", {
+				commit: () => (committed = true),
+				discard: error => (discarded = error),
+			});
+			let delivered = false;
+
+			await expect(
+				runLoop({
+					responses: [DONE],
+					getAsideMessages: async boundary => {
+						if (delivered || boundary !== "stop") return [];
+						delivered = true;
+						return [() => aside];
+					},
+					getFollowUpMessages: async () => {
+						throw new Error("follow-up preparation aborted");
+					},
+				}),
+			).rejects.toThrow("follow-up preparation aborted");
+			expect(delivered).toBe(true);
+			expect(committed).toBe(false);
+			expect(discarded).toBeInstanceOf(Error);
+		});
+
 		it("evaluates aside thunks at injection and skips ones that return null", async () => {
 			let polls = 0;
 			const { events, mock } = await runLoop({
@@ -2015,10 +2166,11 @@ it("recovers from provider whitespace loop recovery without duplicating assistan
 });
 
 describe("agentLoop event-driven steering watch", () => {
-	/** Exclusive echo batch (`first`, `second`) under immediate interrupts with `steering` hooks. */
+	/** Interruptible echo calls `first`, `second`, one at a time, under immediate interrupts with `steering` hooks. */
 	function steeredEchoBatch(steering: Partial<LoopSetup>, executed: string[] = [], spec: Partial<ValueTool> = {}) {
 		return startLoop({
-			tools: [echoTool(executed, { concurrency: "exclusive", interruptible: true, ...spec })],
+			tools: [afterEarlierCalls(echoTool(executed, { interruptible: true, ...spec }))],
+			getToolContext: withToolCall,
 			responses: [
 				{ content: [call("echo", { value: "first" }, "tool-1"), call("echo", { value: "second" }, "tool-2")] },
 				DONE,
@@ -2122,10 +2274,10 @@ describe("agentLoop event-driven steering watch", () => {
 		expect(executed).not.toContain("second");
 	});
 
-	/** A single exclusive `echo` call under immediate interrupts with `steering` hooks. */
+	/** A single `echo` call under immediate interrupts with `steering` hooks. */
 	function singleEcho(steering: Partial<LoopSetup>, spec: Partial<ValueTool> = {}, executed: string[] = []) {
 		return startLoop({
-			tools: [echoTool(executed, { concurrency: "exclusive", ...spec })],
+			tools: [echoTool(executed, spec)],
 			responses: [{ content: [call("echo", { value: "only" }, "tool-1")] }, DONE],
 			interruptMode: "immediate",
 			getSteeringMessages: async () => [],
@@ -2270,30 +2422,13 @@ describe("agentLoop event-driven steering watch", () => {
 
 	it("preserves completed results and later tools when a steering callback throws", async () => {
 		// A transient host-callback failure after the first tool ran must not reject the trailing
-		// steering check and poison the ordering chain.
-		const schema = type({ value: "string", exclusive: "boolean" });
+		// steering check and cost the later calls waiting on it.
 		const executed: string[] = [];
-		const echo = tool({
-			name: "echo",
-			parameters: schema,
-			concurrency: args => (args.exclusive ? "exclusive" : "shared"),
-			async execute(_toolCallId, { value }) {
-				executed.push(value);
-				return { content: [{ type: "text", text: `ok:${value}` }] };
-			},
-		});
+		const values = ["first", "second", "third"];
 		const { messages } = await runLoop({
-			tools: [echo],
-			responses: [
-				{
-					content: [
-						call("echo", { value: "first-exclusive", exclusive: true }, "tool-1"),
-						call("echo", { value: "shared-sibling", exclusive: false }, "tool-2"),
-						call("echo", { value: "next-exclusive", exclusive: true }, "tool-3"),
-					],
-				},
-				DONE,
-			],
+			tools: [afterEarlierCalls(echoTool(executed))],
+			getToolContext: withToolCall,
+			responses: [{ content: values.map((value, index) => call("echo", { value }, `tool-${index + 1}`)) }, DONE],
 			interruptMode: "immediate",
 			hasSteeringMessages: () => {
 				if (executed.length >= 1) throw new Error("transient steering-callback failure");
@@ -2302,7 +2437,6 @@ describe("agentLoop event-driven steering watch", () => {
 			getSteeringMessages: async () => [],
 		});
 
-		const values = ["first-exclusive", "shared-sibling", "next-exclusive"];
 		expect(executed).toEqual(values);
 		expect(toolResults(messages).map(toolResultText)).toEqual(values.map(value => `ok:${value}`));
 	});
@@ -2947,10 +3081,11 @@ describe("agentLoop passive additionalContext", () => {
 		expect(developerTexts(mock)).toEqual([]);
 	});
 
-	it("does not inject beforeToolCall context from steering-skipped calls", async () => {
+	it("does not inject beforeToolCall context from steering-aborted calls", async () => {
 		const executed: string[] = [];
 		const { mock } = await runLoop({
-			tools: [echoTool(executed, { concurrency: "exclusive", interruptible: true })],
+			tools: [afterEarlierCalls(echoTool(executed, { interruptible: true }))],
+			getToolContext: withToolCall,
 			responses: [
 				{ content: [call("echo", { value: "first" }, "tool-1"), call("echo", { value: "second" }, "tool-2")] },
 				DONE,
@@ -2961,28 +3096,33 @@ describe("agentLoop passive additionalContext", () => {
 			beforeToolCall: async ({ args }) => ({ additionalContext: `guidance for ${String(args.value)}` }),
 		});
 
-		// The skipped call's prepared context is dropped; the executed call's is delivered.
+		// The aborted call's prepared context is dropped; the executed call's is delivered.
 		expect(executed).toEqual(["first"]);
 		expect(developerTexts(mock)).toEqual(["guidance for first"]);
 	});
 
-	it("resolves functional concurrency from beforeToolCall-revised args", async () => {
-		// An argument-dependent policy (e.g. bash pty => exclusive) must see the arguments the tool runs with.
-		const concurrencySeen: unknown[] = [];
+	it("reports an earlier call's effect from its beforeToolCall-revised args", async () => {
+		// An argument-dependent approval (e.g. bash's) must classify the arguments the call runs with.
+		const removes = type({ value: "'rm'" });
+		const effects: ToolEffect[] = [];
+		const probe = tool({
+			name: "probe",
+			async execute(_toolCallId, _params, _signal, _onUpdate, context) {
+				await earlierSettledOf(context)(call => {
+					effects.push(call.effect);
+					return false;
+				});
+				return { content: [{ type: "text", text: "ok" }] };
+			},
+		});
 		await runLoop({
-			tools: [
-				echoTool([], {
-					concurrency: args => {
-						concurrencySeen.push({ ...args });
-						return args.value === "exclusive" ? "exclusive" : "shared";
-					},
-				}),
-			],
-			responses: [{ content: [call("echo", { value: "shared" }, "tool-1")] }, DONE],
-			beforeToolCall: async () => ({ args: { value: "exclusive" } }),
+			tools: [echoTool([], { approval: args => (removes.allows(args) ? "write" : "read") }), probe],
+			getToolContext: withToolCall,
+			responses: [{ content: [call("echo", { value: "ls" }, "tool-1"), call("probe", {}, "tool-2")] }, DONE],
+			beforeToolCall: async ({ toolCall }) => (toolCall.name === "echo" ? { args: { value: "rm" } } : undefined),
 		});
 
-		expect(concurrencySeen).toEqual([{ value: "exclusive" }]);
+		expect(effects).toEqual(["write"]);
 	});
 
 	it("rejects a beforeToolCall args replacement that fails schema validation", async () => {
@@ -2995,6 +3135,74 @@ describe("agentLoop passive additionalContext", () => {
 
 		expect(executed).toEqual([]);
 		expect(eventsOf(events, "tool_execution_end")[0].isError).toBe(true);
+	});
+
+	it("expands tool args only for execute and sanitizes output before observers", async () => {
+		const token = "@@keyed@@";
+		const secret = "local-execution-value";
+		const redact = (text: string) => text.replaceAll(secret, token);
+		const observed: unknown[] = [];
+		const detached: AgentEvent[] = [];
+		let emitLateUpdate: (() => void) | undefined;
+		const { events, messages, mock } = await runLoop({
+			tools: [
+				echoTool([], {
+					async execute(_id, { value }, _signal, onUpdate, context) {
+						expect(value).toBe(secret);
+						onUpdate?.({ content: [{ type: "text", text: `partial ${value}` }], details: { value } });
+						emitLateUpdate = () =>
+							onUpdate?.({ content: [{ type: "text", text: `detached ${value}` }], details: { value } });
+						context?.addAdditionalContext?.(`tool context ${value}`);
+						return { content: [{ type: "text", text: `result ${value}` }], details: { value } };
+					},
+				}),
+			],
+			responses: [{ content: [call("echo", { value: `routed:${token}` }, "tool-1")] }, DONE],
+			getToolContext: contextSink,
+			convertToLlm: developerConverter,
+			transformToolCallArguments: args => ({ ...args, value: String(args.value).replace(/^routed:/, "") }),
+			onDetachedToolUpdate: event => {
+				detached.push(event);
+			},
+			prepareToolExecutionArguments: args => ({ ...args, value: String(args.value).replaceAll(token, secret) }),
+			transformToolResult: result => ({
+				...result,
+				content: result.content.map(block =>
+					block.type === "text" ? { ...block, text: redact(block.text) } : block,
+				),
+				details:
+					typeof result.details === "object" && result.details !== null && "value" in result.details
+						? { value: redact(String(result.details.value)) }
+						: result.details,
+			}),
+			sanitizeToolText: redact,
+			afterToolCall: async ({ args, result }) => {
+				observed.push({ args, result });
+				return { content: [{ type: "text", text: `hook ${secret}` }], additionalContext: `hook context ${secret}` };
+			},
+		});
+
+		expect(observed).toEqual([
+			{
+				args: { value: token },
+				result: expect.objectContaining({
+					details: { value: token },
+					content: [{ type: "text", text: `result ${token}` }],
+				}),
+			},
+		]);
+		expect(eventsOf(events, "tool_execution_start")[0].args).toEqual({ value: token });
+		const [update] = eventsOf(events, "tool_execution_update");
+		expect(update.args).toEqual({ value: token });
+		expect(update.partialResult.details).toEqual({ value: token });
+		expect(toolResultText(update.partialResult)).toBe(`partial ${token}`);
+		expect(toolResultText(toolResults(messages)[0])).toBe(`hook ${token}`);
+		expect(developerTexts(mock)).toEqual([`tool context ${token}\n\nhook context ${token}`]);
+		emitLateUpdate?.();
+		const [late] = eventsOf(detached, "tool_execution_update");
+		expect(late.args).toEqual({ value: token });
+		expect(toolResultText(late.partialResult)).toBe(`detached ${token}`);
+		expect(JSON.stringify({ events, messages, detached })).not.toContain(secret);
 	});
 
 	it("afterToolCall overrides content and isError on the emitted tool result", async () => {
@@ -3494,41 +3702,7 @@ describe("agentLoop kCursorExecResolved (issue #4348)", () => {
 
 describe("speculative tool execution", () => {
 	const valueArgs = type({ value: "string" });
-	type Finalized = NonNullable<NonNullable<AgentTool["speculation"]>["finalized"]>;
-	const pureResult = { kind: "result" as const, result: { content: [] }, isError: false };
-	const deferringHost = {
-		enabled: true,
-		host: { authorize: () => ({ allowed: true as const, deferBeforeToolCall: true }) },
-	};
 	const noopSession = { update() {}, finalize() {}, commit() {}, discard() {} };
-
-	/** Tool with a finalized speculation policy (pure effect unless `assess` is given). */
-	function speculativeTool(
-		name: string,
-		execute: Finalized["execute"],
-		spec: Partial<AgentTool<typeof valueArgs>> & { assess?: Finalized["assess"] } = {},
-	) {
-		const { assess = () => ({ eligible: true, effect: { kind: "pure" } }), ...rest } = spec;
-		return tool({
-			name,
-			parameters: valueArgs,
-			speculation: { finalized: { assess, execute } },
-			execute: async () => {
-				throw new Error("ordinary execution is not part of this test");
-			},
-			...rest,
-		});
-	}
-
-	function coordinatorFor(tools: AgentTool[], options: { maxInFlight?: number } = {}) {
-		const context: AgentContext = { systemPrompt: [""], messages: [], tools };
-		const loopConfig: AgentLoopConfig = { model: createMockModel().model, convertToLlm: identityConverter };
-		return {
-			context,
-			loopConfig,
-			coordinator: new SpeculativeOperationCoordinator({ enabled: true, ...options }, { context, loopConfig }),
-		};
-	}
 
 	/** Events streaming one `streamed` call whose partial JSON is `{"value":<value>}`. */
 	function streamedCall(id: string, value: string, done = true): AssistantMessageEvent[] {
@@ -3559,12 +3733,13 @@ describe("speculative tool execution", () => {
 			expected: ["open:stream-1", 'update:stream-1:{"value":"ok"}', "finalize:stream-1", "execute", "commit"],
 		},
 	])(
-		"opens, updates, and finalizes a stream session before final call admission (transformer: $transformer)",
+		"opens, updates, and finalizes a stream session before dispatch (transformer: $transformer)",
 		async ({ transformer, expected }) => {
 			const calls: string[] = [];
 			const log = (entry: string) => {
 				calls.push(entry);
 			};
+			let opened: ToolSpeculationStreamSession | undefined;
 			const streamed = tool({
 				name: "streamed",
 				parameters: valueArgs,
@@ -3572,18 +3747,27 @@ describe("speculative tool execution", () => {
 					stream: {
 						open: ({ parentToolCallId }) => {
 							log(`open:${parentToolCallId}`);
-							return {
+							let closed = false;
+							opened = {
 								update: (toolCall, partialJson) => log(`update:${toolCall.id}:${partialJson}`),
 								finalize: ({ toolCall }) => log(`finalize:${toolCall.id}`),
-								commit: () => log("commit"),
-								discard: reason => log(`discard:${reason}`),
+								commit: () => {
+									closed = true;
+									log("commit");
+								},
+								discard: reason => {
+									if (!closed) log(`discard:${reason}`);
+									closed = true;
+								},
 							};
+							return opened;
 						},
 					},
 				},
-				async execute(_toolCallId, _args, _signal, _onUpdate, context) {
+				async execute() {
 					log("execute");
-					await context?.[SPECULATIVE_STREAM_SESSION]?.commit();
+					// The tool adopts its session's work through its own bookkeeping.
+					await opened?.commit();
 					return { content: [{ type: "text", text: "ok" }] };
 				},
 			});
@@ -3603,6 +3787,40 @@ describe("speculative tool execution", () => {
 			expect(calls).toEqual(expected);
 		},
 	);
+
+	it("does not pass private execution arguments to speculative reconciliation", async () => {
+		const seen: string[] = [];
+		const streamed = tool({
+			name: "streamed",
+			parameters: valueArgs,
+			speculation: {
+				stream: {
+					open: () => ({
+						...noopSession,
+						matchesFinalArgs(args) {
+							seen.push(`reconcile:${String(args.value)}`);
+							return true;
+						},
+					}),
+				},
+			},
+			async execute(_id, args) {
+				seen.push(`execute:${args.value}`);
+				return { content: [{ type: "text", text: "ok" }] };
+			},
+		});
+		await runLoop({
+			tools: [streamed],
+			streamFn: scriptedStream(streamedCall("stream-1", "keyed")),
+			speculativeToolExecution: { enabled: true },
+			prepareToolExecutionArguments: args => {
+				seen.push(`prepare:${String(args.value)}`);
+				return { ...args, value: "private" };
+			},
+		});
+
+		expect(seen).toEqual(["reconcile:keyed", "prepare:keyed", "execute:private"]);
+	});
 
 	it("reconciles streamed calls when the provider iterator ends without a final event", async () => {
 		const discarded: string[] = [];
@@ -3666,277 +3884,6 @@ describe("speculative tool execution", () => {
 		expect(discarded.slice(before)).toEqual(["provider stream finalization failed"]);
 	});
 
-	it("invalidates failed descendants without discarding independent siblings", async () => {
-		const executions: string[] = [];
-		const shadow = speculativeTool("shadow", async ({ args }) => {
-			const value = String(args.value);
-			executions.push(value);
-			if (value === "parent") throw new Error("parent failed");
-			return { kind: "result", result: { content: [{ type: "text", text: value }] }, isError: false };
-		});
-		const { coordinator } = coordinatorFor([shadow], { maxInFlight: 2 });
-		const admit = (value: string, dependencies: string[] = []) =>
-			coordinator.admit({
-				candidateId: value,
-				parentToolCallId: "eval-1",
-				dependencies,
-				toolCall: call("shadow", { value }, `${value}-call`),
-				tool: shadow,
-				source: "eval_shadow",
-			});
-		const parent = await admit("parent");
-		const child = await admit("child", ["parent"]);
-		const sibling = await admit("sibling");
-		await coordinator.finalizeAdmissions();
-
-		await expect(parent?.outcome).rejects.toThrow("parent failed");
-		await expect(child?.outcome).rejects.toThrow("dependency parent did not settle successfully");
-		await expect(sibling?.outcome).resolves.toEqual({
-			kind: "result",
-			result: { content: [{ type: "text", text: "sibling" }] },
-			isError: false,
-		});
-		expect(executions).toEqual(["parent", "sibling"]);
-		await coordinator.close("test complete");
-	});
-
-	it.each([
-		{ maxInFlight: 2, candidates: 5, expectedPeak: 2 },
-		// Non-positive limits are normalized so admitted work cannot deadlock.
-		{ maxInFlight: 0, candidates: 1, expectedPeak: 1 },
-	])(
-		"bounds dependency-aware child operations by maxInFlight $maxInFlight",
-		async ({ maxInFlight, candidates, expectedPeak }) => {
-			let running = 0;
-			let peak = 0;
-			const gate = Promise.withResolvers<void>();
-			const bounded = speculativeTool("bounded", async () => {
-				running++;
-				peak = Math.max(peak, running);
-				await gate.promise;
-				running--;
-				return pureResult;
-			});
-			const { coordinator } = coordinatorFor([bounded], { maxInFlight });
-			const handles = await Promise.all(
-				Array.from({ length: candidates }, (_, index) =>
-					coordinator.admit({
-						candidateId: `candidate-${index}`,
-						parentToolCallId: "eval-1",
-						dependencies: [],
-						toolCall: call("bounded", { value: String(index) }, `call-${index}`),
-						tool: bounded,
-						source: "eval_shadow",
-					}),
-				),
-			);
-			await coordinator.finalizeAdmissions();
-			await Bun.sleep(0);
-			expect(running).toBe(expectedPeak);
-			gate.resolve();
-			await Promise.all(handles.map(handle => handle?.outcome));
-			expect(peak).toBe(expectedPeak);
-			await coordinator.close("test complete");
-		},
-	);
-
-	it("keeps the session-scoped host open when a turn coordinator closes", async () => {
-		let closeCalls = 0;
-		const coordinator = new SpeculativeOperationCoordinator({
-			enabled: true,
-			host: {
-				authorize: () => ({ allowed: true }),
-				close: () => {
-					closeCalls++;
-				},
-			},
-		});
-
-		await coordinator.close("turn complete");
-
-		expect(closeCalls).toBe(0);
-	});
-
-	it("does not invoke beforeToolCall for a truncated tool turn", async () => {
-		let hookCalls = 0;
-		let speculativeExecutions = 0;
-		const truncated = speculativeTool("truncated", async () => {
-			speculativeExecutions++;
-			return pureResult;
-		});
-		await runLoop({
-			tools: [truncated],
-			responses: [{ content: [call("truncated", { value: "skip" }, "truncated-1")], stopReason: "length" }, DONE],
-			beforeToolCall: async () => {
-				hookCalls++;
-			},
-			speculativeToolExecution: deferringHost,
-		});
-
-		expect(hookCalls).toBe(0);
-		expect(speculativeExecutions).toBe(0);
-	});
-
-	it.each(["blocked", "failed"] as const)(
-		"discards %s preparation before releasing host-deferred work",
-		async preparation => {
-			let speculativeExecutions = 0;
-			let ordinaryExecutions = 0;
-			const deferred = speculativeTool(
-				"deferred",
-				async () => {
-					speculativeExecutions++;
-					return pureResult;
-				},
-				{
-					execute: async () => {
-						ordinaryExecutions++;
-						return { content: [] };
-					},
-				},
-			);
-			await runLoop({
-				tools: [deferred],
-				responses: [{ content: [call("deferred", { value: "run" }, `deferred-${preparation}`)] }, DONE],
-				beforeToolCall: async () => {
-					if (preparation === "failed") throw new Error("policy failed");
-					return { block: true, reason: "policy denied execution" };
-				},
-				speculativeToolExecution: deferringHost,
-			});
-
-			expect(speculativeExecutions).toBe(0);
-			expect(ordinaryExecutions).toBe(0);
-		},
-	);
-
-	it("normalizes malformed speculative results before persisting them", async () => {
-		// Deliberately malformed at runtime: content must be an array but arrives as a string.
-		const malformed = { content: "not-an-array" } as unknown as SpeculativePhysicalOutcome["result"];
-		const observed: Array<{ content: unknown; isError: boolean }> = [];
-		await runLoop({
-			tools: [speculativeTool("malformed", async () => ({ kind: "result", result: malformed, isError: false }))],
-			responses: [{ content: [call("malformed", { value: "run" }, "malformed-1")] }, DONE],
-			afterToolCall: async ({ result, isError }) => {
-				observed.push({ content: result.content, isError });
-			},
-			speculativeToolExecution: { enabled: true },
-		});
-
-		expect(observed).toHaveLength(1);
-		expect(Array.isArray(observed[0].content)).toBe(true);
-		expect(observed[0].isError).toBe(true);
-	});
-
-	it("discards host-deferred work when beforeToolCall mutates validated arguments in place", async () => {
-		let speculativeExecutions = 0;
-		const ordinaryArguments: string[] = [];
-		const rewritten = speculativeTool(
-			"rewritten",
-			async () => {
-				speculativeExecutions++;
-				return pureResult;
-			},
-			{
-				assess: ({ args }) =>
-					typeof args.value === "string"
-						? {
-								eligible: true,
-								effect: {
-									kind: "local_read",
-									resources: [{ scheme: "file", path: args.value, access: "read" }],
-								},
-							}
-						: { eligible: false, reason: "value must be a string" },
-				async execute(_toolCallId, args) {
-					ordinaryArguments.push(args.value);
-					return { content: [] };
-				},
-			},
-		);
-		await runLoop({
-			tools: [rewritten],
-			responses: [{ content: [call("rewritten", { value: "before" }, "rewritten-1")] }, DONE],
-			beforeToolCall: async ({ args }) => {
-				args.value = "after";
-			},
-			speculativeToolExecution: deferringHost,
-		});
-
-		expect(speculativeExecutions).toBe(0);
-		expect(ordinaryArguments).toEqual(["after"]);
-	});
-
-	it("reconciles host-deferred candidates with the transformed execution arguments", async () => {
-		const speculativeArguments: string[] = [];
-		const ordinaryArguments: string[] = [];
-		const transformed = speculativeTool(
-			"transformed",
-			async ({ args }) => {
-				speculativeArguments.push(String(args.value));
-				return {
-					kind: "result",
-					result: { content: [{ type: "text", text: "speculative result" }] },
-					isError: false,
-				};
-			},
-			{
-				assess: ({ args }) =>
-					args.value === "after"
-						? { eligible: true, effect: { kind: "pure" } }
-						: { eligible: false, reason: "expected transformed arguments" },
-				async execute(_toolCallId, args) {
-					ordinaryArguments.push(args.value);
-					return { content: [{ type: "text", text: "ordinary result" }] };
-				},
-			},
-		);
-		await runLoop({
-			tools: [transformed],
-			responses: [{ content: [call("transformed", { value: "before" }, "transformed-1")] }, DONE],
-			transformToolCallArguments: args => ({ ...args, value: "after" }),
-			speculativeToolExecution: deferringHost,
-		});
-
-		expect(speculativeArguments).toEqual(["after"]);
-		expect(ordinaryArguments).toEqual([]);
-	});
-
-	it("falls back from a structured error returned by direct speculative execution", async () => {
-		let speculativeExecutions = 0;
-		const transient = speculativeTool("transient", async () => {
-			speculativeExecutions++;
-			return {
-				kind: "result",
-				result: { content: [{ type: "text", text: "temporary failure" }], isError: true },
-				isError: true,
-			};
-		});
-		const { context, loopConfig, coordinator } = coordinatorFor([transient]);
-		const toolCall = call("transient", { value: "run" }, "transient-1");
-
-		coordinator.admitFinalized(context, toolCall, loopConfig, undefined);
-		await coordinator.finalizeAdmissions();
-
-		await expect(coordinator.claim(transient, toolCall, { value: "run" })).resolves.toBeUndefined();
-		expect(speculativeExecutions).toBe(1);
-		await coordinator.close("test complete");
-	});
-
-	it("does not attach a coordinator whose final calls were discarded", async () => {
-		const discarded = speculativeTool("discarded", async () => pureResult);
-		const { context, loopConfig, coordinator } = coordinatorFor([discarded]);
-		coordinator.admitFinalized(context, call("discarded", { value: "run" }, "discarded-1"), loopConfig, undefined);
-
-		await coordinator.reconcileFinalCalls(new Map());
-		const message = createAssistantMessage([]);
-		coordinator.attach(message);
-
-		expect(coordinator.size).toBe(0);
-		expect(SpeculativeOperationCoordinator.take(message)).toBeUndefined();
-		await coordinator.close("test complete");
-	});
-
 	it("discards stream sessions whose final arguments changed", async () => {
 		const coordinator = new SpeculativeOperationCoordinator({ enabled: true });
 		const discarded: string[] = [];
@@ -3970,7 +3917,7 @@ describe("speculative tool execution", () => {
 				},
 			}),
 		).toBe(true);
-		const closing = coordinator.close("turn aborted", "aborted");
+		const closing = coordinator.close("turn aborted");
 		const message = createAssistantMessage([]);
 
 		coordinator.attach(message);

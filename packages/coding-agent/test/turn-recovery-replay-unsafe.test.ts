@@ -197,7 +197,7 @@ function continuationHost(message: AssistantMessage, options: HostOptions = {}, 
 
 describe("TurnRecovery replay-unsafe output classification", () => {
 	beforeAll(async () => {
-		tempDir = TempDir.createSync("@pi-turn-recovery-replay-");
+		tempDir = TempDir.createSync("pi-turn-recovery-replay-");
 		authStorage = await AuthStorage.create(tempDir.join("testauth.db"));
 		// Live-role resolution filters by provider auth; pin a runtime key so host env credentials don't matter.
 		authStorage.keys.setRuntime("anthropic", "test-key");
@@ -447,12 +447,15 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 
 		it("still attributes a same-provider quota error to the current provider", async () => {
 			const mark = spyOn(authStorage.limits, "markReached").mockResolvedValue({ switched: true });
-			const failed = msg([], { errorMessage: "429 usage_limit_reached: Weekly limit reached, retry-after-ms=1000" });
+			const failed = msg([], {
+				errorMessage: "429 usage_limit_reached: Weekly limit reached, retry-after-ms=1000",
+				errorModelScoped: true,
+			});
 			expect(await rec().recordUsageLimitOutcome(failed)).toBe(true);
 			expect(mark).toHaveBeenCalledWith("anthropic", "test-session", {
 				retryAfterMs: expect.any(Number),
 				providerTimed: true,
-				errorMessage: "429 usage_limit_reached: Weekly limit reached, retry-after-ms=1000",
+				modelScoped: true,
 				baseUrl: model.baseUrl,
 				modelId: model.id,
 				signal: expect.any(AbortSignal),

@@ -1,4 +1,5 @@
 import type { GrepToolDetails } from "./details/grep";
+import { earlierCalls, OBSERVED_BY } from "./earlier-calls";
 import { mkdtemp, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import * as path from "node:path";
@@ -60,6 +61,7 @@ import {
 	APPROVAL_ROOT_DELIMITERS,
 	approvalRootCandidates,
 	searchApprovalCacheTargets,
+	searchApprovalDetails,
 } from "./search-approval-targets";
 import { type LineRange, parseLineRanges, selectorLineRanges } from "./line-ranges";
 import { isReadableUrlPath, splitPathAndSel } from "./details/read";
@@ -599,6 +601,13 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 			skipCandidate,
 		);
 	};
+	readonly formatApprovalDetails = (args: unknown): string[] => {
+		const a = args as { pattern?: unknown; path?: string | string[]; paths?: string | string[] } | null | undefined;
+		return searchApprovalDetails(this.session.cwd, toPathList(a?.path ?? a?.paths), {
+			label: "Pattern",
+			value: a?.pattern,
+		});
+	};
 	readonly label = "Grep";
 	readonly loadMode = "discoverable";
 	readonly summary = "Search file contents by regex";
@@ -647,8 +656,10 @@ export class GrepTool implements AgentTool<typeof searchSchema, GrepToolDetails>
 		params: SearchParams,
 		signal?: AbortSignal,
 		_onUpdate?: AgentToolUpdateCallback<GrepToolDetails>,
-		_toolContext?: AgentToolContext,
+		toolContext?: AgentToolContext,
 	): Promise<AgentToolResult<GrepToolDetails>> {
+		const earlier = earlierCalls(toolContext, signal, OBSERVED_BY.read);
+		if (earlier) await earlier;
 		const { pattern, path: rawPath, case: caseSensitive, gitignore, skip } = params;
 
 		return untilAborted(signal, async () => {

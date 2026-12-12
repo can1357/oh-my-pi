@@ -12,6 +12,7 @@ import type { Settings } from "../config/settings";
 import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { MnemopiSessionStateApi } from "../mnemopi/state";
 import type { AgentSession } from "../session/agent-session";
+import type { SessionManager } from "../session/session-manager";
 
 export type MemoryBackendId = "off" | "local" | "hindsight" | "mnemopi" | "sharpshooter";
 
@@ -124,6 +125,8 @@ export interface MemoryBackend {
 	 * `taskDepth` is the session's task recursion depth (0 or absent for a top-level
 	 * session). The first rebuild runs before `start`, so a backend whose instructions
 	 * differ for a subagent reads it here, not from its own session state.
+	 * `sessionManager` is passed by the first rebuild, which runs before `session` exists, so a
+	 * backend that records per-session state can resume it from the session file.
 	 */
 	buildDeveloperInstructions(
 		agentDir: string,
@@ -131,6 +134,7 @@ export interface MemoryBackend {
 		settings: Settings,
 		session?: AgentSession,
 		taskDepth?: number,
+		sessionManager?: SessionManager,
 	): Promise<string | undefined>;
 
 	/** Wipe all persisted state for this backend (slash `/memory clear`). */
@@ -166,7 +170,8 @@ export interface MemoryBackend {
 	 * This is the only place a backend can affect the very first answer of a
 	 * fresh session. Context is appended to the winning base prompt at delivery;
 	 * commit publishes the cached snippet and first-turn consumption together.
-	 * Return undefined for an ineligible or failed recall, not an empty success.
+	 * Return undefined when the turn should not count as the first one (ineligible or
+	 * cancelled); a context-less preparation consumes the turn without changing the prompt.
 	 */
 	beforeAgentStartPrompt?(
 		session: AgentSession,

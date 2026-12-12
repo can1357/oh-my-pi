@@ -223,10 +223,15 @@ The integration test spawns a real `omp --mode rpc` against an
 - **No PR without a recorded repro.** Persona prompt requires
   `repro_record`; `mark_unable_to_reproduce` asks for missing details,
   marks the row `needs_info`, and resumes the same session on the next reply.
-- **Crash recovery.** On startup, `db.reset_stuck_running()` flips
-  `running` rows back to `queued`. Existing `<session_dir>/*.jsonl`
-  triggers `--continue`. Drain bounded by
-  `ROBOMP_SHUTDOWN_DRAIN_TIMEOUT_SECONDS` (25s) +
+- **Crash recovery.** On startup, deliveries interrupted by graceful shutdown
+  are immediately eligible to resume. If the orchestrator exits abruptly, each
+  affected delivery backs off using `ROBOMP_EVENT_RETRY_DELAYS_SECONDS` and has
+  its own crash retry budget of `ROBOMP_EVENT_MAX_RETRIES`. Once exhausted, the
+  delivery is marked failed with the reason shown on the dashboard (#17357).
+  Deliveries still marked running when upgrading from an older version get one
+  immediate resume, since the old version did not record how they stopped.
+  Existing `<session_dir>/*.jsonl` triggers `--continue` on resume. Drain is
+  bounded by `ROBOMP_SHUTDOWN_DRAIN_TIMEOUT_SECONDS` (25s) +
   `ROBOMP_SHUTDOWN_KILL_TIMEOUT_SECONDS` (5s); compose
   `stop_grace_period: 30s` covers both.
 - **PR checkout fallback.** If the pull ref is missing, same-repository PRs

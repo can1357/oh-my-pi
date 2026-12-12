@@ -83,6 +83,7 @@
 //! provider serves.
 
 use std::{
+	borrow::Cow,
 	future::Future,
 	hash::{DefaultHasher, Hash, Hasher},
 	io,
@@ -174,13 +175,22 @@ impl VfsFs {
 	/// Whether `path` is a plain host object of the current filesystem
 	/// ([`omp_vfs::Fs::is_native_local`]): never a URL or a descriptor overlay.
 	pub fn is_native_local(&self, path: &BStr) -> bool {
-		host_path(path).is_ok_and(|host| self.fs.read().is_native_local(host))
+		host_path(path).is_ok_and(|host| self.fs.read().is_native_local(&host))
 	}
 
 	/// [`omp_vfs::Fs::changing`] for a native-local `path` the engine is about
 	/// to change through [`StdFs`], which the filesystem never sees.
 	fn changing(&self, path: &BStr) -> Option<omp_vfs::ChangeGuard> {
-		self.fs.read().changing(host_path(path).ok()?)
+		self.fs.read().changing(&host_path(path).ok()?)
+	}
+
+	/// [`omp_vfs::Fs::note_access`] for a native-local `path` the engine is
+	/// about to read or change through [`StdFs`], which the filesystem never
+	/// sees.
+	fn note(&self, access: omp_vfs::FileAccess, path: &BStr) {
+		if let Ok(host) = host_path(path) {
+			self.fs.read().note_access(access, Some(&host));
+		}
 	}
 
 	/// `native()` for a native-local `path`; otherwise `provider` run on the
@@ -200,13 +210,13 @@ impl VfsFs {
 			Err(err) => return FsPoll::Ready(Err(err)),
 		};
 		let current = self.fs.read();
-		if current.is_native_local(host) {
+		if current.is_native_local(&host) {
 			drop(current);
 			return native();
 		}
 		let fs = omp_vfs::Fs::clone(&current);
 		drop(current);
-		FsPoll::Pending(Box::new(Spawned(self.rt.spawn(provider(fs, host.to_path_buf())))))
+		FsPoll::Pending(Box::new(Spawned(self.rt.spawn(provider(fs, host.into_owned())))))
 	}
 }
 
@@ -280,9 +290,11 @@ impl Fs for VfsFs {
 		self.route(
 			path,
 			|| {
-				let change = (flags.contains(OpenFlags::WRITE) || flags.is_mutating())
-					.then(|| self.changing(path))
-					.flatten();
+				let writes = flags.contains(OpenFlags::WRITE) || flags.is_mutating();
+				if !writes {
+					self.note(omp_vfs::FileAccess::Read, path);
+				}
+				let change = writes.then(|| self.changing(path)).flatten();
 				match (StdFs::default().open(path, flags, mode), change) {
 					(FsPoll::Ready(Ok(file)), Some(change)) => {
 						FsPoll::Ready(Ok(Box::new(Tracked { file, change }) as Box<dyn File>))
@@ -336,7 +348,10 @@ impl Fs for VfsFs {
 	fn read_dir(&mut self, path: &BStr) -> FsPoll<Box<dyn DirIter>> {
 		self.route(
 			path,
-			|| StdFs::default().read_dir(path),
+			|| {
+				self.note(omp_vfs::FileAccess::Read, path);
+				StdFs::default().read_dir(path)
+			},
 			|fs, path| async move {
 				// A provider listing is in memory once `read_dir` answers; only
 				// the types it listed are used, since asking for the others
@@ -435,7 +450,10 @@ impl Fs for VfsFs {
 		};
 		self.route(
 			path,
-			|| StdFs::default().symlink(target, path),
+			|| {
+				self.note(omp_vfs::FileAccess::Write, path);
+				StdFs::default().symlink(target, path)
+			},
 			|fs, path| async move { fs.symlink(&target_host, &path).await },
 		)
 	}
@@ -467,7 +485,10 @@ impl Fs for VfsFs {
 	fn mkdir(&mut self, path: &BStr, mode: u32) -> FsPoll<()> {
 		self.route(
 			path,
-			|| StdFs::default().mkdir(path, mode),
+			|| {
+				self.note(omp_vfs::FileAccess::Write, path);
+				StdFs::default().mkdir(path, mode)
+			},
 			move |fs, path| async move {
 				fs.create_dir_with(&path, &omp_vfs::DirOptions::new().mode(mode))
 					.await
@@ -478,7 +499,10 @@ impl Fs for VfsFs {
 	fn rmdir(&mut self, path: &BStr) -> FsPoll<()> {
 		self.route(
 			path,
-			|| StdFs::default().rmdir(path),
+			|| {
+				self.note(omp_vfs::FileAccess::Write, path);
+				StdFs::default().rmdir(path)
+			},
 			|fs, path| async move { fs.remove_dir(&path).await },
 		)
 	}
@@ -486,7 +510,10 @@ impl Fs for VfsFs {
 	fn chmod(&mut self, path: &BStr, mode: u32) -> FsPoll<()> {
 		self.route(
 			path,
-			|| StdFs::default().chmod(path, mode),
+			|| {
+				self.note(omp_vfs::FileAccess::Write, path);
+				StdFs::default().chmod(path, mode)
+			},
 			move |fs, path| async move {
 				fs.set_permissions(&path, omp_vfs::Permissions::from_mode(mode & 0o7777))
 					.await
@@ -503,7 +530,10 @@ impl Fs for VfsFs {
 	) -> FsPoll<()> {
 		self.route(
 			path,
-			|| StdFs::default().chown(path, uid, gid, follow),
+			|| {
+				self.note(omp_vfs::FileAccess::Write, path);
+				StdFs::default().chown(path, uid, gid, follow)
+			},
 			move |fs, path| async move { fs.chown(&path, uid, gid, follow).await },
 		)
 	}
@@ -538,7 +568,10 @@ impl Fs for VfsFs {
 		let owned = value.to_vec();
 		self.route(
 			path,
-			|| StdFs::default().setxattr(path, name, value, follow),
+			|| {
+				self.note(omp_vfs::FileAccess::Write, path);
+				StdFs::default().setxattr(path, name, value, follow)
+			},
 			move |fs, path| async move { fs.set_xattr(&path, &name_os, &owned, follow).await },
 		)
 	}
@@ -550,7 +583,10 @@ impl Fs for VfsFs {
 		};
 		self.route(
 			path,
-			|| StdFs::default().removexattr(path, name, follow),
+			|| {
+				self.note(omp_vfs::FileAccess::Write, path);
+				StdFs::default().removexattr(path, name, follow)
+			},
 			move |fs, path| async move { fs.remove_xattr(&path, &name_os, follow).await },
 		)
 	}
@@ -623,21 +659,18 @@ struct DescriptorLimit {
 	limit: u64,
 }
 
-/// Engine path → host path, byte for byte on Unix.
-#[cfg(unix)]
-#[allow(clippy::unnecessary_wraps, reason = "only Windows rejects a path")]
-fn host_path(path: &BStr) -> io::Result<&Path> {
-	use std::os::unix::ffi::OsStrExt;
-	Ok(Path::new(std::ffi::OsStr::from_bytes(path)))
-}
-
-/// Engine path → host path (UTF-8 required).
-#[cfg(not(unix))]
-fn host_path(path: &BStr) -> io::Result<&Path> {
-	use bstr::ByteSlice;
-	path
-		.to_path()
-		.map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+/// Engine path → host path: a URL path as spelled (providers route it), any
+/// other path as the native filesystem names it
+/// ([`crate::sys::fs::host_path`]).
+fn host_path(path: &BStr) -> io::Result<Cow<'_, Path>> {
+	if crate::bash::fs::url_root_len(path).is_some() {
+		use bstr::ByteSlice;
+		return path
+			.to_path()
+			.map(Cow::Borrowed)
+			.map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e));
+	}
+	crate::sys::host_path(path)
 }
 
 /// Host path or name → engine bytes.

@@ -19,20 +19,23 @@ import { paintPicture } from "@oh-my-pi/pi-tui/term/painters/image";
 import { mermaidRows } from "@oh-my-pi/pi-tui/text/markdown/mermaid";
 import { fitColumns, longestWord } from "@oh-my-pi/pi-tui/text/markdown/table";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
+import { fgSgr } from "@oh-my-pi/pi-tui/theme/color";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { padTo, sliceCells, spaces, truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import { segmentGraphemes } from "@oh-my-pi/pi-utils/graphemes";
+import { chipColor } from "../../../atoms/format";
+import type { AtomDocument } from "../../composer/atom-doc";
 import type { ChoiceField, FormBlock, FormField, FormSpan } from "../../../tools/html-form/parse";
 import { spansText } from "../../../tools/html-form/parse";
 import { type FormPart, isFoldCaption } from "../../forms/html-form/layout";
 import { type MediaState, pictureRowLimit } from "../../forms/html-form/media";
 import { rasterLabel } from "../../transcript/figures/svg";
-import { type Active, type HtmlFormModel, isDropdown, OTHER_ROW } from "../../forms/html-form/model";
+import { type Active, CANCEL_ENTRY, type HtmlFormModel, isDropdown, OTHER_ROW } from "../../forms/html-form/model";
 import type { LineState } from "../../overlays/settings/line-edit";
 import { defineAskCardLook, pillChipsLine } from "../panels/ask-dialog";
 import { bindingGlyph, boxRows } from "../panels/common";
 import { getKeybindings } from "../../../config/keybindings/keybindings";
-import { actionKey, formatKeyHint } from "../../keys/hints";
+import { actionKey, formatKeyHint, formatKeyHints } from "../../keys/hints";
 
 /** Terminal facts of the dialog card. */
 export type HtmlFormLook = {
@@ -82,8 +85,10 @@ export function htmlFormKeyHints(model: HtmlFormModel): string {
 	if (model.dropdown() !== undefined) return `${upDown} highlight · ${enter} choose${note} · ${cancel} close`;
 	const next = model.sole ? "submit" : "next";
 	let action: string;
-	if (!field) action = `${enter} submit`;
-	else if (field.kind === "text") action = `${enter} ${next}`;
+	if (!field) {
+		const press = `${enter} ${model.pressed()?.label.toLowerCase() ?? "submit"}`;
+		action = model.actions.length > 0 ? `${formatKeyHints(["left", "right"])} choose · ${press}` : press;
+	} else if (field.kind === "text") action = `${enter} ${next}`;
 	else if (dropdown)
 		action = `${formatKeyHint("space")} open · ${formatKeyHint("left")}/${formatKeyHint("right")} change · ${enter} ${next}`;
 	else if (!option) action = `type your own · ${enter} ${next}`;
@@ -107,10 +112,16 @@ const DROPDOWN_RIGHT_MARGIN = 2;
 /** Fewer cells than this after `Other: ` puts the answer on rows of its own under it. */
 const OTHER_INLINE_MIN = 8;
 /** A text block of at most this many rows right before a field is its caption: no blank row parts them. */
-const CAPTION_MAX_ROWS = 4;
+export const CAPTION_MAX_ROWS = 4;
 
 const NOTE_LAYOUT_LIMIT = 2048;
-type NoteDisplayLine = LineState & { readonly omittedBefore: boolean; readonly omittedAfter: boolean };
+type NoteDisplayLine = LineState & {
+	readonly omittedBefore: boolean;
+	readonly omittedAfter: boolean;
+	readonly document?: AtomDocument;
+	/** Offset of this excerpt's first character in the draft document. */
+	readonly offset?: number;
+};
 
 /** What the column shows: which field is open and where its highlight is. */
 interface View {
@@ -160,6 +171,32 @@ export function styled(theme: Theme, spans: readonly FormSpan[], base: string): 
 		.join("");
 }
 
+/** Colour only the owned parts of this display slice. Layout and cursor offsets stay in unstyled text. */
+function chipText(theme: Theme, text: string, document?: AtomDocument, from = 0, to = text.length, offset = 0): string {
+	const atoms = document?.atoms;
+	if (!atoms?.length || from >= to) return text.slice(from, to);
+	// A wrapped row or a paged note may start far into the document.
+	let lo = 0;
+	let hi = atoms.length;
+	while (lo < hi) {
+		const mid = (lo + hi) >>> 1;
+		if (atoms[mid]!.to <= from + offset) lo = mid + 1;
+		else hi = mid;
+	}
+	let out = "";
+	for (let i = lo; i < atoms.length; i++) {
+		const atom = atoms[i]!;
+		if (atom.from >= to + offset) break;
+		if (atom.data.type !== "image") continue;
+		const start = Math.max(from, atom.from - offset);
+		const end = Math.min(to, atom.to - offset);
+		const color = chipColor("image", atom.data.ref ?? atom.data.n);
+		out += `${text.slice(from, start)}${fgSgr(color, theme.depth)}${theme.style("strong", text.slice(start, end))}\x1b[39m`;
+		from = end;
+	}
+	return out + text.slice(from, to);
+}
+
 /**
  * A one-line answer wrapped to `width` cells, one kept for the caret at a row's end: the text with its caret (an
  * inverted cell, when `draw`), or a Vim Visual `selection` inverted instead. A line break Vim put in the box (`o`, a
@@ -174,6 +211,7 @@ function caretRows(
 	draw: boolean,
 	placeholder?: string,
 	selection?: { readonly from: number; readonly to: number } | null,
+	document?: AtomDocument,
 ): { rows: string[]; caret: { row: number; col: number } } {
 	const flat = text.replace(/[\n\r\t]/g, " ");
 	if (!flat) {
@@ -189,14 +227,16 @@ function caretRows(
 	const start = grapheme?.index ?? at;
 	const marked = selection && selection.to > selection.from ? selection : undefined;
 	const rows = layout.map((row, r) => {
-		const part = (from: number, to: number) => flat.slice(Math.max(from, row.start), Math.min(to, row.textEnd));
+		const part = (from: number, to: number) =>
+			chipText(theme, flat, document, Math.max(from, row.start), Math.min(to, row.textEnd));
 		if (marked) {
 			const inside = part(marked.from, marked.to);
 			return `${part(row.start, marked.from)}${inside && theme.style("inverse", inside)}${part(marked.to, row.textEnd)}`;
 		}
 		if (r !== caretRow || !draw) return part(row.start, row.textEnd);
-		const ch = grapheme?.segment ?? " ";
-		return `${part(row.start, start)}${theme.style("inverse", ch)}${grapheme ? part(start + ch.length, row.textEnd) : ""}`;
+		const end = start + (grapheme?.segment.length ?? 0);
+		const ch = grapheme ? part(start, end) : " ";
+		return `${part(row.start, start)}${theme.style("inverse", ch)}${part(end, row.textEnd)}`;
 	});
 	return { rows, caret: { row: caretRow, col: caretColumn(flat, layout[caretRow]!, at) } };
 }
@@ -212,14 +252,24 @@ function caretColumn(text: string, row: EditorRow, caret: number): number {
 }
 
 /** Paint the caret after wrapping so moving it cannot change word breaks. */
-function paintEditorRow(theme: Theme, text: string, row: EditorRow, caret: number | undefined): string {
-	const part = text.slice(row.start, row.textEnd);
-	if (caret === undefined) return theme.fgResolved("text", part);
-	if (caret >= row.textEnd) return theme.fgResolved("text", `${part}▏`);
-	const { index, segment } = segmentGraphemes(part).containing(caret - row.start)!;
+function paintEditorRow(
+	theme: Theme,
+	text: string,
+	row: EditorRow,
+	caret: number | undefined,
+	document?: AtomDocument,
+	offset?: number,
+): string {
+	const part = (from: number, to: number) => chipText(theme, text, document, from, to, offset);
+	if (caret === undefined || caret >= row.textEnd) {
+		return theme.fgResolved("text", part(row.start, row.textEnd) + (caret === undefined ? "" : "▏"));
+	}
+	const { index, segment } = segmentGraphemes(text.slice(row.start, row.textEnd)).containing(caret - row.start)!;
+	const start = row.start + index;
+	const end = start + segment.length;
 	return theme.fgResolved(
 		"text",
-		`${part.slice(0, index)}${theme.style("inverse", segment)}${part.slice(index + segment.length)}`,
+		`${part(row.start, start)}${theme.style("inverse", part(start, end))}${part(end, row.textEnd)}`,
 	);
 }
 
@@ -230,7 +280,7 @@ function paintEditorRow(theme: Theme, text: string, row: EditorRow, caret: numbe
 function appendWrappedEditorRows(
 	lines: string[],
 	theme: Theme,
-	line: LineState,
+	line: NoteDisplayLine,
 	width: number,
 	layouts: TextareaLayouts,
 	draw: boolean,
@@ -242,7 +292,8 @@ function appendWrappedEditorRows(
 	const caretRow = rowOf(rows, cursor);
 	const caret = { line: lines.length + caretRow, col: indent + caretColumn(text, rows[caretRow]!, cursor) };
 	for (let i = 0; i < rows.length; i++) {
-		lines.push(gutter + paintEditorRow(theme, text, rows[i]!, i === caretRow && draw ? cursor : undefined));
+		const at = i === caretRow && draw ? cursor : undefined;
+		lines.push(gutter + paintEditorRow(theme, text, rows[i]!, at, line.document, line.offset));
 	}
 	return { end: caret.line + 1, caret };
 }
@@ -375,12 +426,24 @@ function foldLines(theme: Theme, model: HtmlFormModel, index: number, width: num
 	);
 	const answer = model.answer(index);
 	if (field.kind === "text") {
-		const text = field.type === "password" ? "•".repeat([...answer.text.text].length) : flattenLine(answer.text.text);
+		const text =
+			field.type === "password"
+				? "•".repeat([...answer.text.text].length)
+				: flattenLine(chipText(theme, answer.text.text, answer.document));
 		const shown = text ? theme.fg("muted", text) : theme.fg("dim", field.placeholder || "type your answer");
 		lines.push(`  ${truncate(shown, inner, "…")}`);
 	} else {
-		const { pills, note } = model.foldChoice(index);
-		lines.push(`  ${truncate(pillChipsLine(theme, pills, note), inner, "…")}`);
+		const { pills, note, noteDocument } = model.foldChoice(index);
+		const shown =
+			answer.otherChosen && answer.document?.atoms.length
+				? pills.map(pill =>
+						pill.act === `open:${index}`
+							? { ...pill, label: `Other: ${flattenLine(chipText(theme, answer.other.text, answer.document))}` }
+							: pill,
+					)
+				: pills;
+		const suffix = noteDocument?.atoms.length ? flattenLine(chipText(theme, noteDocument.text, noteDocument)) : note;
+		lines.push(`  ${truncate(pillChipsLine(theme, shown, suffix), inner, "…")}`);
 	}
 	if (error) for (const row of wrap(theme.fg("error", error), inner)) lines.push(`  ${row}`);
 	return lines;
@@ -388,7 +451,8 @@ function foldLines(theme: Theme, model: HtmlFormModel, index: number, width: num
 
 // ─── The open field ─────────────────────────────────────────────────────────
 
-function labelLine(theme: Theme, model: HtmlFormModel, field: FormField, view: View, width: number): string {
+/** The open field's label, wrapped under the focus pointer so a long question stays readable in full. */
+function labelLines(theme: Theme, field: FormField, view: View, width: number): string[] {
 	const pointer = view.focused ? theme.fg("accent", "❯ ") : "  ";
 	let label = styled(theme, field.label, view.focused ? "accent" : "text");
 	if (field.required) label += theme.fg("error", " *");
@@ -401,7 +465,9 @@ function labelLine(theme: Theme, model: HtmlFormModel, field: FormField, view: V
 					: `≤ ${field.max}`;
 		label += theme.fg("dim", `  ${range}`);
 	}
-	return truncate(`${pointer}${label}`, width, "…");
+	const rows = wrap(label, Math.max(1, width - 2));
+	if (rows.length === 0) return [clip(pointer, width)];
+	return rows.map((row, i) => clip(`${i === 0 ? pointer : "  "}${row}`, width));
 }
 
 function optionRows(
@@ -445,13 +511,17 @@ function optionRows(
 					view.drawCaret,
 					"type your own",
 					model.vim({ kind: "other", field: index })?.selection(),
+					answer.document,
 				);
 				column.caret = { line: lines.length + other.caret.row, col: indent + other.caret.col };
 				caretEnd = lines.length + other.caret.row + 1;
 				other.rows.forEach((text, i) => lines.push(`${i === 0 && !below ? head : spaces(indent)}${text}`));
 			} else {
 				const text = answer.other.text
-					? theme.fg(on ? "muted" : "text", answer.other.text.replaceAll("\n", " "))
+					? theme.fg(
+							on ? "muted" : "text",
+							chipText(theme, answer.other.text.replaceAll("\n", " "), answer.document),
+						)
 					: theme.fg("dim", "type your own");
 				lines.push(truncate(head + text, width, "…"));
 			}
@@ -559,10 +629,10 @@ function openFieldLines(
 	const error = model.error(index);
 	column.focusStart = lines.length;
 	if (field.kind === "choice" && !isDropdown(field)) {
-		if (field.label.length > 0) lines.push(labelLine(theme, model, field, view, width));
+		if (field.label.length > 0) lines.push(...labelLines(theme, field, view, width));
 		optionRows(theme, model, index, field, view, width, column, layouts);
 	} else if (field.kind === "choice") {
-		lines.push(labelLine(theme, model, field, view, width));
+		lines.push(...labelLines(theme, field, view, width));
 		const chosen = [...model.answer(index).checked][0] ?? 0;
 		const bar = view.focused ? theme.fg("accent", "│") : theme.fg("dim", "│");
 		const counter = `  ${chosen + 1}/${field.options.length}`;
@@ -580,7 +650,7 @@ function openFieldLines(
 			column.overlay = { at: lines.length, rows };
 		} else if (view.dropdown !== undefined) column.overlay = { at: lines.length, rows: [] };
 	} else {
-		lines.push(labelLine(theme, model, field, view, width));
+		lines.push(...labelLines(theme, field, view, width));
 		const answer = model.answer(index);
 		const bar = view.focused ? theme.fg("accent", "│") : theme.fg("dim", "│");
 		if (field.multiline) {
@@ -594,7 +664,13 @@ function openFieldLines(
 				const row = rows[r];
 				const onCaret = r === caretRow;
 				let content = row
-					? paintEditorRow(theme, text, row, onCaret && view.focused && view.drawCaret ? cursor : undefined)
+					? paintEditorRow(
+							theme,
+							text,
+							row,
+							onCaret && view.focused && view.drawCaret ? cursor : undefined,
+							answer.document,
+						)
 					: theme.fgResolved("text", "");
 				if (onCaret) column.caret = { line: lines.length, col: 4 + (row ? caretColumn(text, row, cursor) : 0) };
 				if (r === 0 && text === "") {
@@ -625,7 +701,17 @@ function openFieldLines(
 					text = "•".repeat(Array.from(text).length);
 				}
 				const placeholder = field.placeholder || undefined;
-				const box = caretRows(theme, layouts, text, cursor, room, view.drawCaret, placeholder, selection);
+				const box = caretRows(
+					theme,
+					layouts,
+					text,
+					cursor,
+					room,
+					view.drawCaret,
+					placeholder,
+					selection,
+					field.type === "password" ? undefined : answer.document,
+				);
 				column.caret = { line: lines.length + box.caret.row, col: indent + box.caret.col };
 				for (const row of box.rows) lines.push(head + row);
 			}
@@ -712,15 +798,18 @@ function buildColumn(
 	const submitFocused = view.active === "submit" && view.focused;
 	if (view.active === "submit") column.groupStart = column.focusStart = lines.length;
 	const fix = errors > 0 ? theme.fg("error", `  ${errors} flagged`) : "";
-	lines.push(
-		truncate(
-			submitFocused
-				? `${theme.style("strong", theme.fg("accent", "❯ Submit"))}${fix}`
-				: `${theme.fg("muted", "  Submit")}${fix}`,
-			width,
-			"…",
-		),
-	);
+	// Submit, then a form's actions and Cancel in ←/→ order; the one Enter presses is highlighted while focused.
+	const pressed = model.pressed();
+	const entries = model.actions.length > 0 ? [undefined, ...model.actions, CANCEL_ENTRY] : [undefined];
+	const buttons = entries
+		.map(entry => {
+			const label = entry?.label ?? "Submit";
+			return submitFocused && entry === pressed
+				? theme.style("strong", theme.fg("accent", `❯ ${label}`))
+				: theme.fg("muted", `  ${label}`);
+		})
+		.join("  ");
+	lines.push(truncate(`${buttons}${fix}`, width, "…"));
 	if (view.active === "submit") column.groupEnd = column.focusEnd = lines.length;
 	// Apply the note at its overlay position before counting rows. The picker itself needs the viewport height.
 	if (column.overlay) {
@@ -737,9 +826,9 @@ function buildColumn(
 const NOTE_CONTROL = /[\r\t]/g;
 
 /** Prepare a caret-relative excerpt once per paint, without changing the draft or its offsets. */
-function noteDisplayLine({ text, cursor }: LineState): NoteDisplayLine {
+function noteDisplayLine({ text, cursor }: LineState, document?: AtomDocument): NoteDisplayLine {
 	if (text.length <= NOTE_LAYOUT_LIMIT)
-		return { text: text.replace(NOTE_CONTROL, " "), cursor, omittedBefore: false, omittedAfter: false };
+		return { text: text.replace(NOTE_CONTROL, " "), cursor, omittedBefore: false, omittedAfter: false, document };
 
 	// Keep the excerpt fixed as the caret moves within a page.
 	const stride = NOTE_LAYOUT_LIMIT / 2;
@@ -756,7 +845,14 @@ function noteDisplayLine({ text, cursor }: LineState): NoteDisplayLine {
 	if (from >= to || at < from || (omittedAfter && at >= to))
 		return { text: "…", cursor: 0, omittedBefore, omittedAfter };
 
-	return { text: sample.slice(from, to).replace(NOTE_CONTROL, " "), cursor: at - from, omittedBefore, omittedAfter };
+	return {
+		text: sample.slice(from, to).replace(NOTE_CONTROL, " "),
+		cursor: at - from,
+		omittedBefore,
+		omittedAfter,
+		document,
+		offset: start + from,
+	};
 }
 
 function currentView(model: HtmlFormModel, drawCaret: boolean): View {
@@ -765,7 +861,7 @@ function currentView(model: HtmlFormModel, drawCaret: boolean): View {
 		active: model.active(),
 		row: model.row(),
 		dropdown: model.dropdown(),
-		note: note ? { field: note.field, option: note.option, ...noteDisplayLine(note.line) } : undefined,
+		note: note ? { field: note.field, option: note.option, ...noteDisplayLine(note.line, note.document) } : undefined,
 		focused: model.focused(),
 		drawCaret,
 	};

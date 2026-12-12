@@ -148,4 +148,39 @@ describe("claudeUsageProvider subscription plan", () => {
 		if (expected) expect(report?.metadata?.subscriptionPlan).toBe(expected);
 		else expect(report?.metadata).not.toHaveProperty("subscriptionPlan");
 	});
+
+	// Both payloads declare the 5h/7d windows inactive; only the profile's tier
+	// tells a usage-billed seat from a dormant subscription.
+	it.each([
+		[
+			"a zero-tier seat",
+			() => jsonResponse(200, profile("claude_enterprise", "default_claude_zero")),
+			undefined,
+			true,
+		],
+		[
+			"a dormant Max subscription",
+			() => jsonResponse(200, profile("claude_max", "default_claude_max_20x")),
+			undefined,
+			false,
+		],
+		["a failed probe after a zero-tier report", () => jsonResponse(500, {}), true, true],
+		["a failed probe without a previous report", () => jsonResponse(500, {}), undefined, false],
+	])("gates on Extra Usage for %s", async (_name, profileResponse, previousSpendOnly, gates) => {
+		const spent = {
+			five_hour: null,
+			seven_day: null,
+			limits: [],
+			extra_usage: { is_enabled: true, monthly_limit: 15_000, used_credits: 15_009 },
+		};
+		const { fetch } = recordingFetch(url => (url === PROFILE_URL ? profileResponse() : jsonResponse(200, spent)));
+		const previousReport =
+			previousSpendOnly === undefined ? undefined : previousClaudeReport({ spendOnly: previousSpendOnly });
+		const report = await claudeUsage(fetch, { previousReport });
+		if (!report) throw new Error("expected a usage report");
+		const ids = (limits: { id: string }[] | undefined) => limits?.map(limit => limit.id) ?? [];
+		const expected = gates ? ["anthropic:extra"] : [];
+		expect(ids(claudeRankingStrategy.scopeLimitsForReserve?.(report, {}))).toEqual(expected);
+		expect(ids(claudeRankingStrategy.scopeLimits?.(report, {}))).toEqual(expected);
+	});
 });

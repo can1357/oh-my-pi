@@ -15,7 +15,6 @@ import {
 import {
 	AGGRESSIVE_SHAKE_CONFIG,
 	AUTO_HANDOFF_THRESHOLD_FOCUS,
-	applyShakeRegions,
 	CompactionCancelledError,
 	type CompactionDetails,
 	type CompactionPreparation,
@@ -24,7 +23,7 @@ import {
 	calculateContextTokens,
 	canReplayRemoteCompaction,
 	canReplayRemoteCompactionFrom,
-	collectShakeRegions,
+	collectAllShakeRegions,
 	COMPACTION_RECOVERY_BAND,
 	compact,
 	compactionContextTokens,
@@ -33,9 +32,10 @@ import {
 	DEFAULT_SHAKE_CONFIG,
 	type CompactionSettings as EngineCompactionSettings,
 	effectiveReserveTokens,
-	invalidateMessageCache,
 	isTranscriptUsageAnchor,
+	ManualCompactionNoOpError,
 	NativeCompactionError,
+	planProgressiveShake,
 	prepareCompaction,
 	promptBudgetTokens,
 	RESCUE_SHAKE_CONFIG,
@@ -48,6 +48,7 @@ import {
 	type SummaryOptions,
 	shouldCompact,
 	shouldUseProviderNativeCompaction,
+	stripThinking,
 } from "@oh-my-pi/pi-agent-core/compaction";
 import {
 	DEFAULT_PRUNE_CONFIG,
@@ -67,17 +68,25 @@ import type {
 } from "@oh-my-pi/pi-ai";
 import { completeSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
+import { antigravityCliReplayedDigests } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
+import { transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
+import { cascadeRulesRevision } from "@oh-my-pi/pi-catalog/compat/cascade";
 import { resolvePromptCacheLookback } from "@oh-my-pi/pi-catalog/compat/prompt-cache-lookback";
-import { modelsAreEqual } from "@oh-my-pi/pi-catalog/models";
+import { modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { CatalogPolicyInputs } from "@oh-my-pi/pi-catalog/types";
-import { isRecord, logger, prompt, Snowflake, spillUrl, toError, withLoopPhase } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, prompt, toError, withLoopPhase } from "@oh-my-pi/pi-utils";
+import { createSpotlightClient } from "../spotlight/access";
+import type { SpotlightClient } from "../spotlight/client";
+import { cfgSpotlightThinking } from "../spotlight/settings";
+import { StencilCredential } from "../stencil/credential";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import * as fs from "node:fs/promises";
 import { writeArtifact } from "./artifacts";
 import { cfgOffline } from "../config/auxiliary-model-policy";
+import type { PromptCacheStatus } from "../modes/view-model/status-line/host";
 import type { ModelRegistry } from "../config/model-registry";
 import { CHAT_MODEL_ROLE_IDS } from "../config/model-roles";
 import type { Settings } from "../config/settings";
@@ -90,19 +99,37 @@ import { customMessageEntryMessage } from "./transcript/transcript-entry";
 import { computeNonMessageTokens, type NonMessageTokenSource } from "./context-usage";
 import { createPlanReadMatcher } from "../plan-mode/plan-protection";
 import { isCompleteReadResult } from "../tools/read-supersede";
+import { concreteThinkingLevel, toReasoningEffort } from "../thinking/levels";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { AgentSessionEvent } from "./agent-session-events";
 import type { ContextUsageBreakdown } from "./agent-session-types";
 import type { CacheBridgeEstimate, CacheBridgeOutcome } from "./cache-warmer";
-import { findCompactMode } from "./compact-modes";
 import {
-	type CompactionMethod,
 	canUseRemoteCompaction,
+	type CompactionAvailabilityContext,
+	type CompactionMethod,
+	countShakenItems,
 	DEFAULT_COMPACTION_METHOD_ORDER,
+	DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS,
+	evaluateIdleCompactionGate,
+	findCompactMode,
+	formatShakeSummary,
+	type HandoffGenerationOptions,
+	isCompactionMethodUsable,
+	type PendingColdCompaction,
+	rankShakeRegionsWithSpotlight,
 	resolveCompactionMethodOrder,
 	resolveMethodSettings,
 	resolveSpeculationMethod,
-} from "./compaction-methods";
+	runSmolscanCompaction,
+	type ShakeMode,
+	type ShakeResult,
+	type SpotlightCompactionRankResult,
+	type SpotlightRanker,
+} from "./compaction";
+import type { IdleCompactionMarkerInfo, IdleCompactionTrigger } from "./compaction/labels";
+import { setCompactionPresentation } from "./compaction/presentation";
+import { createCompactionMarker } from "./transcript/idle-compaction-marker";
 import {
 	assistantTurnDelivered,
 	convertToLlm,
@@ -110,7 +137,7 @@ import {
 	INTERRUPTED_THINKING_MESSAGE_TYPE,
 	isUserAuthoredMessage,
 	replaceLiveMessages,
-	stripImagesFromMessage,
+	type CustomMessage,
 } from "./messages";
 import { type CompletionJournal, journalCompletion } from "./model-usage-journal";
 import { isTerminalTextAssistantAnswer } from "./queued-messages";
@@ -126,12 +153,14 @@ import {
 	getOpenAiRemoteCompactionPayload,
 	getReadableCompactionEntry,
 	isTranscriptEntry,
+	pendingRetainedPromptsBlock,
+	RETAINED_PROMPT_BUDGET_KEY,
 } from "./session-context";
 import type { CompactionEntry, SessionEntry } from "./session-entries";
-import type { HandoffGenerationOptions } from "./session-handoff";
 import type { SessionManager } from "./session-manager";
+import { applyShakeImages, SHAKE_DELTA_TYPE, type ShakeDelta, shakePlanDelta } from "./shake-delta";
+import { isPersistenceTruncatedString } from "./session-persistence";
 import type { SessionProviderBoundary } from "./session-provider-boundary";
-import type { ShakeMode, ShakeResult } from "./shake-types";
 import { resolveSpeculationLeadTokens, SPECULATION_LEAD_MIN_TOKENS } from "./speculation-lead";
 import experimentalContextNotesReminderPrompt from "../prompts/system/experimental-context-notes-reminder.md" with { type: "text" };
 import experimentalContextRolloverPrompt from "../prompts/system/experimental-context-rollover.md" with { type: "text" };
@@ -142,11 +171,12 @@ import {
 	cfgCompactionAutoContinue,
 	cfgCompactionEnabled,
 	cfgCompactionMethodOrder,
+	cfgCompactionV2RetainedMessageBudget,
 	cfgContextPromotionEnabled,
 	cfgSnapcompactShape,
 } from "./context-settings";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
-import { cfgProvidersOpenaiCodexDaybreak, cfgRetry } from "./settings";
+import { cfgProvidersOpenaiCodexDaybreak, cfgRetry, cfgTextVerbosity } from "./settings";
 
 export type CompactionCheckResult = Readonly<{
 	continuationScheduled: boolean;
@@ -235,22 +265,6 @@ function throwIfNativeCompactionFailureBlocks(
  * for being too large in bytes should not be retried with an even larger,
  * media-heavy one (#11482).
  */
-function isCompactionMethodUsable(
-	candidate: CompactionMethod,
-	reason: "overflow" | "threshold" | "idle" | "incomplete",
-	model: Model | undefined,
-	settings: CompactionSettings,
-	excludeMedia = false,
-): boolean {
-	return candidate === "remote"
-		? canUseRemoteCompaction(model, resolveMethodSettings(settings, candidate))
-		: candidate === "snapcompact"
-			? !excludeMedia && model !== undefined && sendsImageInputOnWire(model)
-			: candidate === "handoff"
-				? reason !== "overflow"
-				: true;
-}
-
 /**
  * Whether the configured method order contains at least one method that
  * `runAutoCompaction` would actually select for `reason` on `model` — a non-empty
@@ -264,9 +278,10 @@ function hasUsableCompactionMethod(
 	model: Model | undefined,
 	settings: CompactionSettings,
 	excludeMedia = false,
+	availability?: CompactionAvailabilityContext,
 ): boolean {
 	return resolveCompactionMethodOrder(settings.methodOrder).some(candidate =>
-		isCompactionMethodUsable(candidate, reason, model, settings, excludeMedia),
+		isCompactionMethodUsable(candidate, reason, model, settings, excludeMedia, availability),
 	);
 }
 
@@ -313,6 +328,15 @@ function findUsageAnchorIndex(branchEntries: readonly SessionEntry[], compaction
 		return index;
 	}
 	return -1;
+}
+
+/** Provider replay state a thinking drop is measured against; read once per shake pass. */
+interface ThinkingWire {
+	model: Model | undefined;
+	/** Whether the active Responses session replays native history items. */
+	nativeHistoryReplay: boolean;
+	/** Digests of the messages the active Antigravity CLI conversation already holds. */
+	agyDigests: ReadonlySet<string> | undefined;
 }
 
 /**
@@ -420,6 +444,8 @@ type CompactionProjectionArgs = {
 	details?: unknown;
 	method?: CompactionMethod;
 	providerReplayThroughEntryId?: string;
+	/** The message the commit appends right after the compaction entry (the eval runtime snapshot), counted as part of the rebuilt context. */
+	followingMessage?: CustomMessage;
 };
 
 /** One background speculative-compaction run and (once resolved) its armed result. */
@@ -470,10 +496,33 @@ function findCompactionSnapshot(branch: readonly SessionEntry[], leafId: string)
 	const index = branch.findIndex(entry => entry.id === leafId);
 	if (index < 0) return -1;
 	for (let i = index + 1; i < branch.length; i++) {
-		const type = branch[i].type;
-		if (type === "compaction" || type === "reset_boundary") return -1;
+		const entry = branch[i];
+		if (
+			entry.type === "compaction" ||
+			entry.type === "reset_boundary" ||
+			(entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE)
+		)
+			return -1;
 	}
 	return index;
+}
+
+/**
+ * `preserveData` without the snapcompact archive and the retained-prompt budget
+ * sized for it, or `undefined` when nothing else remains.
+ */
+function stripSnapcompactState(preserveData: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+	return withoutRetainedPromptBudget(snapcompact.stripPreservedArchive(preserveData));
+}
+
+/** `preserveData` without a saved retained-prompt budget, or `undefined` when nothing else remains. */
+function withoutRetainedPromptBudget(
+	preserveData: Record<string, unknown> | undefined,
+): Record<string, unknown> | undefined {
+	if (!preserveData || !(RETAINED_PROMPT_BUDGET_KEY in preserveData)) return preserveData;
+	const { [RETAINED_PROMPT_BUDGET_KEY]: _budget, ...rest } = preserveData;
+	for (const _key in rest) return rest;
+	return undefined;
 }
 
 function mergeLlmCompactionPreserveData(
@@ -481,7 +530,7 @@ function mergeLlmCompactionPreserveData(
 	resultPreserveData: Record<string, unknown> | undefined,
 ): Record<string, unknown> | undefined {
 	const preserveData = { ...hookPreserveData, ...resultPreserveData };
-	return snapcompact.stripPreservedArchive(Object.keys(preserveData).length > 0 ? preserveData : undefined);
+	return stripSnapcompactState(Object.keys(preserveData).length > 0 ? preserveData : undefined);
 }
 
 /** Wrap a handoff document as a compaction summary: append the cumulative file-operations tag and derive entry details. */
@@ -494,20 +543,6 @@ function handoffSummaryFromDocument(
 		summary: snapcompact.upsertFileOperations(document, readFiles, modifiedFiles, preparation.fileOps.read),
 		details: { readFiles, modifiedFiles },
 	};
-}
-
-/**
- * Manual compaction rejected as a no-op: the session is too small, or its
- * branch already ends in a compaction entry. Thrown before this pass runs a
- * method or appends anything, so — unlike a hook cancel or a summarizer
- * failure — a turn the pass aborted (or a resume it inherited from an earlier
- * pass) is resumed exactly as after a committed summary.
- */
-class ManualCompactionNoOpError extends Error {
-	constructor(message: string) {
-		super(message);
-		this.name = "ManualCompactionNoOpError";
-	}
 }
 
 /** Capabilities borrowed from the owning AgentSession. */
@@ -559,6 +594,7 @@ export interface SessionMaintenanceHost {
 		) => void;
 		onError?: () => void;
 	}): void;
+	onSpeculationChange?: () => void;
 	scheduleCompactionContinuation(options: {
 		generation: number;
 		autoContinue: boolean;
@@ -574,8 +610,8 @@ export interface SessionMaintenanceHost {
 	buildDisplaySessionContext(model?: Model): SessionContext;
 	/** Adopt a {@link buildDisplaySessionContext} result as the live history, persisting any snapshot it appended. */
 	replaceMessagesFromSessionContext(messages: AgentMessage[]): void;
-	/** Preserve the eval runtime snapshot at the history rewrite boundary for replay. */
-	persistEvalStateContext(): void;
+	/** The eval runtime snapshot to append at a history rewrite boundary for replay; `undefined` when there is none. */
+	evalStateContextMessage(): CustomMessage | undefined;
 	/** With `withImageDescriptions`, images are replaced by the descriptions {@link prepareImageDescriptions} made. */
 	convertToLlmForSideRequest: SessionProviderBoundary["convertToLlmForSideRequest"];
 	/** The model to describe images for when `reader` gets history as text; undefined when none is needed. */
@@ -602,13 +638,20 @@ export interface SessionMaintenanceHost {
 	/** Re-aligns advisors after an in-place prune their own contexts already cover (no re-prime). */
 	rebaseAdvisorPrefix(reason: string): void;
 	rebaseAfterCompaction(): void;
-	recordAnchoredHistoryRewrite(tokensRemoved: number): void;
+	shakeAnchorSnapshot(
+		assistant: AssistantMessage,
+		tokensRemoved: number,
+	): NonNullable<AssistantMessage["contextSnapshot"]>;
 	getContextBreakdown(options?: {
 		contextWindow?: number;
 		pendingMessages?: AgentMessage[];
 	}): ContextUsageBreakdown | undefined;
 	getContextUsage(options?: { contextWindow?: number }): ContextUsage | undefined;
-	shake(mode: ShakeMode, options?: { config?: ShakeConfig; signal?: AbortSignal }): Promise<ShakeResult>;
+	/** Prompt-cache status for the active model (used by the shared cold-resumption idle gate). */
+	getPromptCacheStatus(nowMs?: number): PromptCacheStatus | undefined;
+	/** Whether Spotlight compaction has policy permission, Stencil auth, and no active denial. */
+	isSpotlightCompactionAvailable(): boolean;
+	shake(mode: ShakeMode, options?: SessionShakeOptions): Promise<ShakeResult>;
 	dropImages(): Promise<{ removed: number; tokensFreed: number }>;
 	generateHandoffDocument(
 		customInstructions: string | undefined,
@@ -639,20 +682,82 @@ export interface SessionMaintenanceHost {
 	}): Promise<void>;
 }
 
+/** Options accepted by {@link SessionMaintenance.shake} and {@link AgentSession.shake}. */
+export interface SessionShakeOptions {
+	config?: ShakeConfig;
+	/** Trigger and fallback metadata for an automatic idle shake's transcript marker. */
+	idleMarker?: Omit<IdleCompactionMarkerInfo, "tokensFreed" | "tokensAfter">;
+	signal?: AbortSignal;
+	requireArtifact?: boolean;
+	isCurrent?: () => boolean;
+	toolResultsOnly?: boolean;
+	/** Followup query or focus text used when ranking regions with Spotlight. */
+	query?: string;
+	/** Rank eligible regions with Spotlight before progressive trimming. */
+	useSpotlight?: boolean;
+	/**
+	 * When true alongside `useSpotlight`, abort without mutating history if
+	 * Spotlight cannot rank (missing Stencil auth, 403 waitlisted/forbidden,
+	 * policy block, or error) so callers can skip to the next compaction method.
+	 */
+	requireSpotlight?: boolean;
+	/** Optional Spotlight ranker override (used by tests and callers reusing an existing client). */
+	spotlightClient?: SpotlightRanker;
+}
+
 /** How a model reads a snapcompact archive: whether it may read reasoning and whether it takes images. */
 interface ArchiveReader {
 	/** Its classifier refuses quoted reasoning ({@link snapcompact.readerIncludesThinking}). */
 	excludeThinking: boolean;
-	/** It takes no image input, so frames would reach it as placeholders. */
+	/**
+	 * It reads the archive's kept text in place of the frames (except as {@link keepsFrames} says): it takes no image
+	 * input, so frames would reach it as placeholders, or its catalog rule says it reads that text better
+	 * ({@link snapcompact.readerTakesArchiveText}).
+	 */
 	withoutFrames: boolean;
-	/** Both flags as one value, for caches and scan bookkeeping. */
-	key: `${boolean}:${boolean}`;
+	/** It takes image input, so frames reach it as images. */
+	readsImages: boolean;
+	/** All three flags as one value, for caches and scan bookkeeping. */
+	key: `${boolean}:${boolean}:${boolean}`;
 }
 
 function archiveReader(model: Model): ArchiveReader {
 	const excludeThinking = !snapcompact.readerIncludesThinking(model);
-	const withoutFrames = !sendsImageInputOnWire(model);
-	return { excludeThinking, withoutFrames, key: `${excludeThinking}:${withoutFrames}` };
+	const readsImages = sendsImageInputOnWire(model);
+	const withoutFrames = !readsImages || snapcompact.readerTakesArchiveText(model);
+	return {
+		excludeThinking,
+		withoutFrames,
+		readsImages,
+		key: `${excludeThinking}:${withoutFrames}:${readsImages}`,
+	};
+}
+
+/**
+ * Whether `reader`, a reader of text in place of frames, keeps `archive`'s frames instead. An archive with frames but
+ * without kept source text (written before `Archive.text`, or by an extension) reads as its text edges alone, its
+ * imaged middle dropped, so a reader that takes images keeps its frames.
+ */
+function keepsFrames(reader: ArchiveReader, archive: snapcompact.Archive): boolean {
+	return reader.withoutFrames && reader.readsImages && archive.text === undefined && archive.frames.length > 0;
+}
+
+/**
+ * Tokens `chars` of archive text cost: ~4 chars per token, with 15% for denser content
+ * (dense JSON, tool-result blobs).
+ */
+function archiveTextTokens(chars: number): number {
+	return Math.ceil((chars * 1.15) / 4);
+}
+
+/**
+ * Tokens one archive frame of `shape` costs `model`: its image price, or for a reader of text in
+ * place of frames, the text a full frame holds, which is what that reader gets instead.
+ */
+function snapcompactFrameCost(model: Model | undefined, shape: snapcompact.Shape): number {
+	return model && archiveReader(model).withoutFrames
+		? archiveTextTokens(snapcompact.geometry(shape).capacity)
+		: snapcompact.plannedFrameTokens(shape);
 }
 
 /**
@@ -662,6 +767,22 @@ function archiveReader(model: Model): ArchiveReader {
 function mayHoldArchive(message: CompactionSummaryMessage): boolean {
 	return message.method === undefined || message.method === "snapcompact";
 }
+
+/**
+ * Tokens an imaged snapcompact archive in `shape` bills outside its frames: its
+ * two text edges (one frame's capacity each, ~4 chars per token with 15% for
+ * denser content) and about 2k for the summary template.
+ */
+function snapcompactTextReserveTokens(shape: snapcompact.Shape): number {
+	return archiveTextTokens(2 * snapcompact.geometry(shape).capacity) + 2000;
+}
+
+/**
+ * An archive's re-render in a reader's frame shape ({@link SessionMaintenance}'s `#renderInShape`): the view,
+ * `undrawable` when compaction would draw no frames of its source (no installed font covers it, or the planned
+ * frames fail their font fit), or `failed` when the render threw.
+ */
+type ShapedRender = snapcompact.ArchiveView | "undrawable" | "failed";
 
 /** Owns compaction, pruning, shake, promotion, and automatic context maintenance. */
 export class SessionMaintenance {
@@ -713,18 +834,32 @@ export class SessionMaintenance {
 	#incompleteRecoveryAttempts = 0;
 	/** Latest rollover boundary that already received its pre-threshold notebook reminder. */
 	#experimentalNotesReminderBoundaryId: string | undefined;
+	/** The {@link probeSpotlightAccess} request in flight. */
+	#spotlightProbe: Promise<void> | undefined;
 	/** Each archive's no-reasoning view, rendered (or failed closed) once per compaction entry. */
 	readonly #withoutThinkingViews = new WeakMap<CompactionEntry, Promise<snapcompact.ArchiveView>>();
-	/** Each archive's text view for readers without image input, keyed by reader, model and text budget
+	/** Each archive's text view for readers of text in place of frames, keyed by reader, model and text budget
 	 *  (`null`: the original already reads as text). */
 	readonly #withoutFramesViews = new WeakMap<CompactionEntry, Map<string, snapcompact.ArchiveView | null>>();
+	/** Each archive's re-renders in image readers' frame shapes, keyed by shape, frame cap and reasoning policy. */
+	readonly #shapedRenders = new WeakMap<CompactionEntry, Map<string, Promise<ShapedRender>>>();
+	/** The view each image reader ({@link #shapedViewKey}) reads of each archive ({@link #viewInShape}); `null`: the
+	 *  frames it already gets. */
+	readonly #shapedViews = new WeakMap<CompactionEntry, Map<string, Promise<snapcompact.ArchiveView | null>>>();
+	/** Settled re-shaped views by reader ({@link #shapedViewKey}), then by the compaction entry each re-shapes, with
+	 *  the summary message local counts read for it ({@link #messagesAsRead}). */
+	readonly #settledShapedViews = new Map<
+		string,
+		WeakMap<CompactionEntry, { view: snapcompact.ArchiveView; message?: CompactionSummaryMessage }>
+	>();
 	/** The compaction entry behind each archive summary message, once found. */
 	readonly #summaryEntries = new WeakMap<CompactionSummaryMessage, CompactionEntry>();
-	/** Whether each legendless archive summary message may replay reasoning ({@link #mayReplayThinking}), or the
-	 *  branch view on which no archive backed it. */
-	readonly #replaysThinking = new WeakMap<CompactionSummaryMessage, boolean | readonly SessionEntry[]>();
-	/** Reader copies that read an archive as text in place of its frames. */
-	readonly #textCopies = new WeakSet<AgentMessage>();
+	/** The entry list on which no archive backed each summary message, so lookups on it are not repeated. */
+	readonly #archivelessSummaries = new WeakMap<CompactionSummaryMessage, readonly SessionEntry[]>();
+	/** Whether each legendless archive summary message may replay reasoning ({@link #mayReplayThinking}). */
+	readonly #replaysThinking = new WeakMap<CompactionSummaryMessage, boolean>();
+	/** Reader copies whose frames are not the original's: a text view, or frames re-shaped for one reader. */
+	readonly #redrawnCopies = new WeakSet<AgentMessage>();
 	/** Reader copies of archive summary messages keyed by the original message, then by {@link ArchiveReader.key},
 	 *  so repeated swaps keep one identity. */
 	readonly #readerSummaries = new WeakMap<
@@ -766,12 +901,23 @@ export class SessionMaintenance {
 		return this.#host.agent.tokenizer;
 	}
 
+	/**
+	 * First entry the active model reads past the compaction it reads (see `buildSessionContext`), or
+	 * undefined when it reads the whole branch. Pruning, shake and smolscan skip entries before it: they
+	 * are summarized away, so rewriting them only churns persisted history. A model that cannot replay a
+	 * newer native compaction reads the raw history behind it, so that history stays in reach.
+	 */
+	#readBoundaryId(entries: readonly SessionEntry[]): string | undefined {
+		return getReadableCompactionEntry(entries, this.#model)?.firstKeptEntryId;
+	}
+
 	/** Frame budget, blob resolution and reading model that rebuild a branch's context as the live session sends it. */
 	get #contextBuildOptions(): BuildSessionContextOptions {
 		return {
 			maxFrameDataBytes: snapcompact.frameDataBytesBudget(this.#model),
 			resolveFrameData: data => this.#host.sessionManager.resolveFrameData(data),
 			model: this.#model,
+			retainedMessageTokenBudget: cfgCompactionV2RetainedMessageBudget.get(this.#host.settings),
 		};
 	}
 
@@ -847,6 +993,7 @@ export class SessionMaintenance {
 		if (!run) return;
 		this.#speculation = undefined;
 		run.controller.abort();
+		this.#host.onSpeculationChange?.();
 	}
 
 	/** Assistant timestamp whose post-turn maintenance must be skipped once. */
@@ -865,6 +1012,17 @@ export class SessionMaintenance {
 	 */
 	#emitLifecycleEvent(event: AgentSessionEvent, detach: boolean): Promise<void> {
 		return this.#host.emitSessionEvent(event, detach ? { detachExtensions: true } : undefined);
+	}
+	/** Bind local presentation to this attempt, including its late cancellation after another pass starts. */
+	#autoCompactionEmitter(method: CompactionMethod | undefined, trigger?: IdleCompactionTrigger) {
+		const facts = { method, trigger };
+		return (
+			event: Extract<AgentSessionEvent, { type: "auto_compaction_start" | "auto_compaction_end" }>,
+			detach: boolean,
+		) => {
+			setCompactionPresentation(event, facts);
+			return this.#emitLifecycleEvent(event, detach);
+		};
 	}
 	/**
 	 * Append plan-read protection to a prune/shake config so the active plan
@@ -899,7 +1057,7 @@ export class SessionMaintenance {
 
 	async #pruneToolOutputs(): Promise<{ prunedCount: number; tokensSaved: number } | undefined> {
 		const branchEntries = this.#host.sessionManager.getBranchView();
-		const keepBoundaryId = getLatestCompactionEntry(branchEntries)?.firstKeptEntryId;
+		const keepBoundaryId = this.#readBoundaryId(branchEntries);
 		const model = this.#host.model();
 		const result = pruneToolOutputs(
 			branchEntries,
@@ -941,7 +1099,7 @@ export class SessionMaintenance {
 		const { supersedeReads, dropUseless } = this.#compactionSettings;
 		if (!supersedeReads && !dropUseless) return undefined;
 		const branchEntries = this.#host.sessionManager.getBranchView();
-		const keepBoundaryId = getLatestCompactionEntry(branchEntries)?.firstKeptEntryId;
+		const keepBoundaryId = this.#readBoundaryId(branchEntries);
 		const model = this.#host.model();
 		const result = pruneSupersededToolResults(
 			branchEntries,
@@ -969,143 +1127,145 @@ export class SessionMaintenance {
 		return result;
 	}
 
-	/**
-	 * Strip image content blocks from every message on the current branch and
-	 * persist the rewrite. Walks `SessionManager.getBranch()` in place — both
-	 * `SessionMessageEntry.message` and `CustomMessageEntry.content` arrays
-	 * are mutated, then `rewriteEntries` durably commits the new shape. The
-	 * agent's runtime view is rebuilt from the freshly-mutated entries so any
-	 * provider sessions caching message identity (Codex Responses) are torn
-	 * down to force a clean replay on the next turn.
-	 *
-	 * Every stripped block is measured with the active tokenizer so callers can
-	 * report real savings, and the share of those savings that predates the
-	 * transcript usage anchor is recorded against it. Without that correction
-	 * the anchor keeps charging the provider-reported prompt for images that are
-	 * gone and the context meter reads stale-high until the next response.
-	 *
-	 * No-op when the branch carries no images; returns `{ removed: 0, tokensFreed: 0 }`
-	 * and skips the disk rewrite.
-	 */
+	/** Drop images from the active model's history without deleting them from the transcript. */
 	async dropImages(): Promise<{ removed: number; tokensFreed: number }> {
-		const branchEntries = this.#host.sessionManager.getBranch();
-		const countOptions = { excludeEncryptedReasoning: true } as const;
-		const { isAnchored } = branchUsageAnchor(branchEntries);
-		let removed = 0;
-		let tokensFreed = 0;
-		let anchoredTokensRemoved = 0;
-		for (const [index, entry] of branchEntries.entries()) {
-			// Only entries the anchor's provider-reported prompt already carried may
-			// be subtracted from it, and a remote compaction's replacement history
-			// hides everything before its cutoff from the wire.
-			const anchored = isAnchored(index);
-			if (entry.type === "message") {
-				const before = this.#tokenizer.countMessage(entry.message, countOptions);
-				const dropped = stripImagesFromMessage(entry.message);
-				if (dropped === 0) continue;
-				const saved = Math.max(0, before - this.#tokenizer.countMessage(entry.message, countOptions));
-				removed += dropped;
-				tokensFreed += saved;
-				if (anchored) anchoredTokensRemoved += saved;
-				continue;
-			}
-			if (entry.type !== "custom_message" || typeof entry.content === "string") continue;
-			// Count the message the prompt actually builds rather than a
-			// hand-made probe, so the estimate cannot drift from the projection.
-			const projected = customMessageEntryMessage(entry);
-			if (!projected) continue;
-			const before = this.#tokenizer.countMessage(projected, countOptions);
-			const kept: typeof entry.content = [];
-			let dropped = 0;
-			for (const part of entry.content) {
-				if (part.type === "image") {
-					dropped++;
-				} else {
-					kept.push(part);
-				}
-			}
-			if (dropped === 0) continue;
-			if (kept.length === 0) {
-				kept.push({ type: "text", text: "[image removed]" });
-			}
-			entry.content = kept;
-			// A spread keeps the second count off the projected message's memoized identity.
-			const saved = Math.max(
-				0,
-				before - this.#tokenizer.countMessage({ ...projected, content: kept }, countOptions),
-			);
-			removed += dropped;
-			tokensFreed += saved;
-			if (anchored) anchoredTokensRemoved += saved;
-		}
-		if (removed === 0) {
-			return { removed: 0, tokensFreed: 0 };
-		}
-		this.#host.recordAnchoredHistoryRewrite(anchoredTokensRemoved);
-		await this.#host.sessionManager.rewriteEntries();
-		const sessionContext = this.#host.buildDisplaySessionContext();
-		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
-		this.#host.resetAdvisorRuntimes("drop-images");
-		this.#host.closeCodexProviderSessionsForHistoryRewrite();
-		return { removed, tokensFreed };
+		const result = await this.shake("images");
+		return { removed: result.imagesDropped ?? 0, tokensFreed: result.tokensFreed };
 	}
 
-	/**
-	 * Whether the next request replays this turn's native Responses payload, so
-	 * its reasoning travels on the wire regardless of what `content` holds. The
-	 * same decision the tokenizer counts with, resolved from the live provider
-	 * session state exactly as the request resolves it.
-	 */
-	#replaysNativeHistory(message: AssistantMessage, nativeHistoryReplay: boolean): boolean {
-		return replaysNativeResponsesHistory(message, this.#model, { nativeHistoryReplay });
+	/** Publish the model-only edits before rebasing the live provider and advisor runtimes. */
+	async #commitShake(
+		delta: ShakeDelta,
+		savings: readonly (readonly [entryIndex: number, tokens: number])[],
+		result: ShakeResult,
+		opts: SessionShakeOptions,
+		assertCurrent: () => void,
+	): Promise<ShakeResult> {
+		const idle = opts.idleMarker;
+		delta.marker = {
+			...(idle ?? {
+				method: result.usedSpotlight ? "spotlight" : "shake",
+				trigger: "shake",
+				tokensBefore: Math.round(this.#host.getContextUsage()?.tokens ?? 0),
+			}),
+			tokensFreed: result.tokensFreed,
+			...(idle && idle.tokensBefore > 0 ? { tokensAfter: Math.max(0, idle.tokensBefore - result.tokensFreed) } : {}),
+		};
+		const manager = this.#host.sessionManager;
+		const sessionId = this.#host.sessionId();
+		const navigation = manager.branchNavigationRevision;
+		const id = await manager.appendShakeDelta(delta, () => {
+			assertCurrent();
+			// A running turn may have appended its provider usage while the artifact was being saved.
+			// Credit the prefix of the anchor that's current at publication, not the one at plan time.
+			const branch = manager.getModelBranchView();
+			const { anchorIndex, isAnchored } = branchUsageAnchor(branch);
+			const anchor = branch[anchorIndex];
+			if (anchor?.type !== "message" || anchor.message.role !== "assistant") return;
+			let removed = 0;
+			for (const [index, tokens] of savings) if (isAnchored(index)) removed += tokens;
+			if (removed > 0)
+				delta.anchor = {
+					entryId: anchor.id,
+					tokensRemoved: Math.floor(removed),
+					contextSnapshot: this.#host.shakeAnchorSnapshot(anchor.message, removed),
+				};
+		});
+		// Once durable, the edit belongs to its branch even if its caller was cancelled.
+		// Never deliver it to a session or fork selected during publication.
+		if (
+			this.#host.sessionId() !== sessionId ||
+			manager.branchNavigationRevision !== navigation ||
+			(manager.getLeafId() !== id && !manager.getBranchView().some(entry => entry.id === id))
+		) {
+			return result;
+		}
+		// History was just reduced explicitly or automatically; clear any queued switch/suppression state.
+		this.#modelBeforeSwitch = undefined;
+		this.#coldCompactionSuppressed = undefined;
+		const sessionContext = this.#host.buildDisplaySessionContext();
+		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
+		this.#host.resetAdvisorRuntimes(result.mode === "images" ? "drop-images" : "shake");
+		this.#host.closeCodexProviderSessionsForHistoryRewrite();
+		const message = createCompactionMarker(delta.marker, manager.getEntry(id)!.timestamp);
+		await this.#host.emitSessionEvent({ type: "message_start", message }, { detachExtensions: true });
+		return result;
 	}
 
 	/**
 	 * Surgically reduce context by dropping heavy content ("shake").
 	 *
-	 * - `images` delegates to {@link dropImages}.
+	 * - `images` removes image blocks from the projected history.
 	 * - `thinking` removes assistant reasoning blocks and their interrupted-thinking
-	 *   continuity quotes without replacement text. A turn whose native payload the request
-	 *   replays is left untouched instead: those blocks are not on the wire, so
-	 *   removing them would change nothing the model receives and would credit
-	 *   tokens that stay billed. Kept blocks are reported through
-	 *   {@link ShakeResult.thinkingBlocksKept}.
+	 *   continuity quotes without replacement text. Content the next request still
+	 *   replays natively is left untouched: removing it would save nothing at
+	 *   the provider. Kept blocks are reported through {@link ShakeResult.thinkingBlocksKept}.
 	 * - `elide` replaces whole tool-call results and large fenced/XML blocks
-	 *   with short placeholders that embed a `local://N.log` recovery link.
+	 *   with short placeholders that embed a `local://N.log` recovery link, and
+	 *   drops older turns' thinking (saved to the same artifact) under the same
+	 *   replay rule as `thinking`.
 	 *
-	 * Mutates the branch in place, persists via `rewriteEntries`, replays the
-	 * rebuilt context through the agent, and tears down provider sessions that
-	 * cache message identity — same rewrite contract as {@link dropImages}.
+	 * Appends branch-local edits, rebases the model view, and tears down provider
+	 * sessions that cache message identity. Original transcript entries are unchanged.
 	 *
 	 * No-op (zero counts) when nothing is eligible, and a `thinking` run whose
 	 * every turn is replayed and which has no quotes to clear rewrites nothing.
 	 */
-	async shake(
-		mode: ShakeMode,
-		opts: {
-			config?: ShakeConfig;
-			signal?: AbortSignal;
-			requireArtifact?: boolean;
-			isCurrent?: () => boolean;
-			toolResultsOnly?: boolean;
-		} = {},
-	): Promise<ShakeResult> {
+	async shake(mode: ShakeMode, opts: SessionShakeOptions = {}): Promise<ShakeResult> {
+		const manager = this.#host.sessionManager;
+		const leaf = manager.getLeafId();
+		const revision = manager.bodyRevision;
+		const navigation = manager.branchNavigationRevision;
+		const model = this.#model;
+		const sessionId = this.#host.sessionId();
+		const assertCurrent = () => {
+			if (
+				opts.signal?.aborted ||
+				opts.isCurrent?.() === false ||
+				this.#model !== model ||
+				this.#host.sessionId() !== sessionId ||
+				(manager.getLeafId() !== leaf && (!leaf || findCompactionSnapshot(manager.getBranchView(), leaf) < 0)) ||
+				manager.bodyRevision !== revision ||
+				manager.branchNavigationRevision !== navigation
+			) {
+				throw new CompactionCancelledError();
+			}
+		};
+		assertCurrent();
+		const branchEntries = manager.getModelBranch();
+		const savings: [entryIndex: number, tokens: number][] = [];
 		if (mode === "images") {
-			const { removed, tokensFreed } = await this.#host.dropImages();
-			return { mode, toolResultsDropped: 0, blocksDropped: 0, imagesDropped: removed, tokensFreed };
+			const delta: ShakeDelta = { ops: [], at: Date.now() };
+			const countOptions = { excludeEncryptedReasoning: true } as const;
+			let removed = 0;
+			let tokensFreed = 0;
+			for (const [index, original] of branchEntries.entries()) {
+				const { entry, removed: dropped } = applyShakeImages(original);
+				if (!dropped) continue;
+				if (!isTranscriptEntry(original) || !isTranscriptEntry(entry)) continue;
+				const message = original.type === "message" ? original.message : customMessageEntryMessage(original);
+				const reduced = entry.type === "message" ? entry.message : customMessageEntryMessage(entry);
+				if (!message || !reduced) continue;
+				const before = this.#tokenizer.countMessage(message, countOptions);
+				const saved = Math.max(0, before - this.#tokenizer.countMessage(reduced, countOptions));
+				delta.ops.push({ kind: "images", entryId: original.id });
+				removed += dropped;
+				tokensFreed += saved;
+				savings.push([index, saved]);
+			}
+			const result = { mode, toolResultsDropped: 0, blocksDropped: 0, imagesDropped: removed, tokensFreed };
+			if (removed === 0) return result;
+			return this.#commitShake(delta, savings, result, opts, assertCurrent);
 		}
 
 		if (mode === "thinking") {
-			const branchEntries = this.#host.sessionManager.getBranch();
-			const { isAnchored } = branchUsageAnchor(branchEntries);
+			const delta: ShakeDelta = { ops: [], at: Date.now() };
 			let removed = 0;
 			let replayedBlocks = 0;
 			let notesDropped = 0;
 			let tokensFreed = 0;
-			let anchoredTokensRemoved = 0;
 			const countOptions = { excludeEncryptedReasoning: true } as const;
-			const model = this.#host.model();
-			const nativeHistoryReplay = openAIResponsesReplaysNativeHistory(model, this.#host.providerSessionState);
+			const wire = this.#thinkingWire();
 			for (const [index, entry] of branchEntries.entries()) {
 				let saved: number;
 				if (entry.type === "message" && entry.message.role === "assistant") {
@@ -1115,23 +1275,13 @@ export class SessionMaintenance {
 						if (block.type === "thinking" || block.type === "redactedThinking") dropped++;
 					}
 					if (dropped === 0) continue;
-					// The native payload still supplies this turn; removing its typed
-					// blocks would not change what the provider receives.
-					if (this.#replaysNativeHistory(message, nativeHistoryReplay)) {
+					const savings = this.#thinkingSavings(message, wire);
+					if (savings === undefined) {
 						replayedBlocks += dropped;
 						continue;
 					}
-					// Conversion already strips the unsigned run from an interrupted
-					// assistant. Only the continuity note can reclaim those tokens.
-					const before =
-						message.stopReason === "aborted"
-							? this.#tokenizer.countMessages(convertToLlm([message], model), countOptions)
-							: this.#tokenizer.countMessage(message, countOptions);
-					message.content = message.content.filter(
-						block => block.type !== "thinking" && block.type !== "redactedThinking",
-					);
-					invalidateMessageCache(message);
-					saved = Math.max(0, before - this.#tokenizer.countMessage(message, countOptions));
+					delta.ops.push({ kind: "thinking", entryId: entry.id });
+					saved = savings;
 					removed += dropped;
 				} else {
 					const note =
@@ -1143,18 +1293,17 @@ export class SessionMaintenance {
 					if (note?.customType !== INTERRUPTED_THINKING_MESSAGE_TYPE) continue;
 					if (note.content === "" && note.excludeFromContext) continue;
 					const projected = "role" in note ? note : customMessageEntryMessage(note);
-					saved = projected ? this.#tokenizer.countMessages(convertToLlm([projected], model), countOptions) : 0;
+					const messages = projected ? convertToLlm([projected], wire.model) : [];
+					const { agyDigests } = wire;
+					if (agyDigests && messages.some(message => agyDigests.has(transcriptDigest([message])))) continue;
+					saved = this.#tokenizer.countMessages(messages, countOptions);
 					// Keep the ID for forks and compaction cutoffs, and the marker
 					// for its aborted assistant; never emit the emptied note itself.
-					note.content = "";
-					note.excludeFromContext = true;
-					if ("role" in note) invalidateMessageCache(note);
+					delta.ops.push({ kind: "suppressNote", entryId: entry.id });
 					notesDropped++;
 				}
 				tokensFreed += saved;
-				if (isAnchored(index)) {
-					anchoredTokensRemoved += saved;
-				}
+				savings.push([index, saved]);
 			}
 			const result: ShakeResult = {
 				mode,
@@ -1166,33 +1315,60 @@ export class SessionMaintenance {
 				tokensFreed,
 			};
 			if (removed === 0 && notesDropped === 0) return result;
-			this.#host.recordAnchoredHistoryRewrite(anchoredTokensRemoved);
-			await this.#host.sessionManager.rewriteEntries();
-			const sessionContext = this.#host.buildDisplaySessionContext();
-			this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
-			this.#host.resetAdvisorRuntimes("shake");
-			this.#host.closeCodexProviderSessionsForHistoryRewrite();
-			return result;
+			return this.#commitShake(delta, savings, result, opts, assertCurrent);
 		}
 
-		const assertCurrent = () => {
-			if (opts.signal?.aborted || opts.isCurrent?.() === false) throw new CompactionCancelledError();
-		};
-		assertCurrent();
-		const branchEntries = this.#host.sessionManager.getBranch();
-		const latestCompaction = getLatestCompactionEntry(branchEntries);
-		const config = this.#withPlanProtection({
+		const wire = this.#thinkingWire();
+		const config = this.#withPlanProtection<ShakeConfig>({
 			...(opts.config ?? AGGRESSIVE_SHAKE_CONFIG),
-			// Skip entries summarized away by the latest compaction — shaking them
-			// only churns persisted history with no prompt/cache effect. The cut is
-			// unconditional on the wire (see `buildSessionContext`), so a compaction
-			// the active model cannot replay still hides its prefix from the prompt.
-			keepBoundaryId: latestCompaction?.firstKeptEntryId,
+			keepBoundaryId: this.#readBoundaryId(branchEntries),
+			// A natively replayed turn measures 0 and keeps its thinking, as `/shake thinking` keeps it.
+			thinkingSavings: message => this.#thinkingSavings(message, wire) ?? 0,
 		});
-		let regions = collectShakeRegions(branchEntries, this.#tokenizer, config);
-		if (opts.toolResultsOnly) regions = regions.filter(region => region.kind === "toolResult");
-		if (regions.length === 0) {
+
+		// Pre-check candidate eligibility before paying for Spotlight ranking or artifact allocation.
+		const probePlan = planProgressiveShake(branchEntries, this.#tokenizer, config, {
+			toolResultsOnly: opts.toolResultsOnly,
+		});
+		if (probePlan.items.length === 0) {
 			return { mode, toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 };
+		}
+
+		let ranking: SpotlightCompactionRankResult | undefined;
+		if (opts.useSpotlight) {
+			const boundaryIndex =
+				config.keepBoundaryId === undefined
+					? 0
+					: Math.max(
+							0,
+							branchEntries.findIndex(entry => entry.id === config.keepBoundaryId),
+						);
+			let candidates = collectAllShakeRegions(branchEntries, this.#tokenizer, config);
+			if (opts.toolResultsOnly) candidates = candidates.filter(region => region.kind === "toolResult");
+			let ownedClient: SpotlightClient | undefined;
+			const client = opts.spotlightClient ?? (ownedClient = this.#spotlightClient());
+			try {
+				ranking = await rankShakeRegionsWithSpotlight(branchEntries, candidates, {
+					client,
+					query: opts.query,
+					boundaryIndex,
+					thinking: cfgSpotlightThinking.get(this.#host.settings),
+					signal: opts.signal,
+				});
+			} finally {
+				await ownedClient?.close();
+			}
+			assertCurrent();
+			if (opts.requireSpotlight && !ranking.usedSpotlight) {
+				return {
+					mode,
+					toolResultsDropped: 0,
+					blocksDropped: 0,
+					tokensFreed: 0,
+					usedSpotlight: false,
+					spotlightFallbackCause: ranking.fallbackCause,
+				};
+			}
 		}
 
 		let reservedArtifact: { id?: string; path?: string } = {};
@@ -1202,45 +1378,38 @@ export class SessionMaintenance {
 			if (opts.requireArtifact) throw new Error("shake could not save a recovery artifact");
 		}
 		let artifactId = reservedArtifact.id;
-		const calculateReplacementState = (id: string | undefined) => {
-			const replacements = regions.map((region, index) => this.#shakeElidePlaceholder(region, index, id));
-			const replacementTokenCounts = replacements.map(replacement =>
-				replacement.length > 0 ? this.#tokenizer.countTokens(replacement) : 0,
-			);
-			const savings = regions.reduce(
-				(total, region, index) => total + region.tokens - (replacementTokenCounts[index] ?? 0),
-				0,
-			);
-			return { replacements, replacementTokenCounts, savings };
-		};
-		let replacements: string[];
-		let replacementTokenCounts: number[];
+		const buildPlan = (id: string | undefined) =>
+			planProgressiveShake(branchEntries, this.#tokenizer, config, {
+				scores: ranking?.scores,
+				artifactId: id,
+				toolResultsOnly: opts.toolResultsOnly,
+			});
+
+		let plan = buildPlan(artifactId);
 		// The reservation is an empty `<id>.log` until written; any exit that leaves it empty removes it.
 		let reservationFilled = false;
 		try {
 			assertCurrent();
-			let savings: number;
-			({ replacements, replacementTokenCounts, savings } = calculateReplacementState(artifactId));
-			if (opts.toolResultsOnly && savings < config.minSavings) {
+			if (plan.items.length === 0) {
 				return { mode, toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 };
 			}
 			if (reservedArtifact.path && reservedArtifact.id) {
 				try {
-					await writeArtifact(reservedArtifact.path, this.#shakeArtifactText(regions));
+					await writeArtifact(reservedArtifact.path, this.#shakeArtifactText(plan.artifactRegions));
 					reservationFilled = true;
 				} catch {
 					if (opts.requireArtifact) throw new Error("shake could not save a recovery artifact");
 					artifactId = undefined;
-					({ replacements, replacementTokenCounts } = calculateReplacementState(artifactId));
+					plan = buildPlan(artifactId);
 				}
 			} else {
-				artifactId = await this.#saveShakeArtifact(regions);
+				artifactId = await this.#saveShakeArtifact(plan.artifactRegions);
 				assertCurrent();
 				if (opts.requireArtifact && !artifactId) {
 					throw new Error("shake could not save a recovery artifact");
 				}
-				({ replacements, replacementTokenCounts, savings } = calculateReplacementState(artifactId));
-				if (opts.toolResultsOnly && savings < config.minSavings) {
+				plan = buildPlan(artifactId);
+				if (plan.items.length === 0) {
 					return { mode, toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 };
 				}
 			}
@@ -1257,57 +1426,144 @@ export class SessionMaintenance {
 		}
 
 		assertCurrent();
-		const { anchorIndex, isAnchored } = branchUsageAnchor(branchEntries, latestCompaction);
-		const entryIndexes = new Map(branchEntries.map((entry, index) => [entry, index]));
-
-		let toolResultsDropped = 0;
-		let blocksDropped = 0;
-		let originalTokens = 0;
-		let replacementTokens = 0;
-		let anchoredTokensRemoved = 0;
-		const items = regions.map((region, index) => {
-			if (region.kind === "toolResult") toolResultsDropped++;
-			else blocksDropped++;
-			originalTokens += region.tokens;
-			const replacement = replacements[index];
-			const replacementTokenCount = replacementTokenCounts[index] ?? 0;
-			replacementTokens += replacementTokenCount;
-			const entryIndex = entryIndexes.get(region.entry) ?? -1;
-			if (entryIndex >= 0 && isAnchored(entryIndex)) {
-				anchoredTokensRemoved += Math.max(0, region.tokens - replacementTokenCount);
-			}
-			return { region, replacement, replacementTokens: replacementTokenCount };
-		});
-
-		const entrySnapshots = new Map<SessionEntry, SessionEntry>();
-		for (const { region } of items) {
-			if (!entrySnapshots.has(region.entry)) entrySnapshots.set(region.entry, structuredClone(region.entry));
+		for (const { region, replacementTokens } of plan.items) {
+			savings.push([region.entryIndex, Math.max(0, region.tokens - replacementTokens)]);
 		}
-		const anchorEntry = anchorIndex >= 0 ? branchEntries[anchorIndex] : undefined;
-		if (anchorEntry && !entrySnapshots.has(anchorEntry))
-			entrySnapshots.set(anchorEntry, structuredClone(anchorEntry));
-		applyShakeRegions(items);
-		try {
-			this.#host.recordAnchoredHistoryRewrite(anchoredTokensRemoved);
-			await this.#host.sessionManager.rewriteEntries();
-		} catch (error) {
-			for (const [entry, snapshot] of entrySnapshots) Object.assign(entry, snapshot);
-			// The rewrite just failed, so restore the live history without writing to the session.
-			this.#host.agent.replaceMessages(this.#host.buildDisplaySessionContext().messages);
-			throw error;
-		}
-		const sessionContext = this.#host.buildDisplaySessionContext();
-		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
-		this.#host.resetAdvisorRuntimes("shake");
-		this.#host.closeCodexProviderSessionsForHistoryRewrite();
 
-		return {
+		const result: ShakeResult = {
 			mode,
-			toolResultsDropped,
-			blocksDropped,
-			tokensFreed: Math.max(0, originalTokens - replacementTokens),
+			toolResultsDropped: plan.toolResultsDropped,
+			toolResultsCompacted: plan.toolResultsCompacted,
+			blocksDropped: plan.blocksDropped,
+			blocksCompacted: plan.blocksCompacted,
+			proseDropped: plan.proseDropped,
+			proseCompacted: plan.proseCompacted,
+			thinkingBlocksDropped: plan.thinkingBlocksDropped,
+			tokensFreed: plan.tokensFreed,
 			artifactId,
+			...(ranking
+				? {
+						usedSpotlight: ranking.usedSpotlight,
+						spotlightMs: ranking.ms,
+						spotlightCostUsd: ranking.costUsd,
+						spotlightFallbackCause: ranking.fallbackCause,
+					}
+				: {}),
 		};
+		return this.#commitShake(shakePlanDelta(plan.items), savings, result, opts, assertCurrent);
+	}
+
+	/**
+	 * A Spotlight client on the session's Stencil credential and model provider; the caller closes it. Ranks contextual
+	 * compaction and backs {@link probeSpotlightAccess}.
+	 */
+	#spotlightClient(): SpotlightClient {
+		return createSpotlightClient(this.#host.settings, {
+			sessionProvider: () => this.#model?.provider,
+			credential: new StencilCredential(this.#host.modelRegistry.authStorage),
+			timeoutMs: 30_000,
+		});
+	}
+
+	/**
+	 * Settles, in the background and at most once at a time, whether Spotlight serves the session's Stencil account
+	 * ({@link SpotlightClient.probeAccess}). Called by `/compact` while that is unknown.
+	 */
+	probeSpotlightAccess(): void {
+		if (this.#spotlightProbe) return;
+		const client = this.#spotlightClient();
+		this.#spotlightProbe = client.probeAccess().finally(() => {
+			client.close();
+			this.#spotlightProbe = undefined;
+		});
+	}
+
+	/** Provider replay state for {@link #thinkingSavings}, read once per shake pass. */
+	#thinkingWire(): ThinkingWire {
+		const model = this.#host.model();
+		const sessions = this.#host.providerSessionState;
+		return {
+			model,
+			nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, sessions),
+			agyDigests: antigravityCliReplayedDigests(model, sessions, this.#host.sessionId()),
+		};
+	}
+
+	/**
+	 * Context tokens the next request stops carrying once `message` drops its
+	 * thinking blocks, or `undefined` when the provider replays the turn natively
+	 * (Antigravity CLI history, a native Responses payload), so dropping them would
+	 * change nothing it receives. Shared by `/shake thinking` and elide.
+	 */
+	#thinkingSavings(message: AssistantMessage, wire: ThinkingWire): number | undefined {
+		const payload = message.providerPayload;
+		if (
+			wire.agyDigests?.has(payload?.type === "antigravityCli" ? payload.digest : transcriptDigest([message])) ||
+			replaysNativeResponsesHistory(message, wire.model, { nativeHistoryReplay: wire.nativeHistoryReplay })
+		) {
+			return undefined;
+		}
+		const countOptions = { excludeEncryptedReasoning: true } as const;
+		// Conversion already strips the unsigned run from an interrupted
+		// assistant. Only the continuity note can reclaim those tokens.
+		const before =
+			message.stopReason === "aborted"
+				? this.#tokenizer.countMessages(convertToLlm([message], wire.model), countOptions)
+				: this.#tokenizer.countMessage(message, countOptions);
+		const after = this.#tokenizer.countMessage({ ...message, content: stripThinking(message.content) }, countOptions);
+		return Math.max(0, before - after);
+	}
+
+	/** Whether Spotlight compaction has policy permission, Stencil auth, and no active denial. */
+	#isSpotlightAvailable(): boolean {
+		return this.#host.isSpotlightCompactionAvailable();
+	}
+
+	#availability(): CompactionAvailabilityContext {
+		return { spotlightAvailable: this.#isSpotlightAvailable() };
+	}
+
+	/** Persist and surface a display-only transcript marker for a completed idle compaction. */
+	async #appendIdleCompactionMarker(info: IdleCompactionMarkerInfo): Promise<void> {
+		const timestamp = Date.now();
+		const message = createCompactionMarker(info, new Date(timestamp).toISOString());
+		this.#host.sessionManager.appendCustomMessageEntry(
+			message.customType,
+			message.content,
+			true,
+			info,
+			"agent",
+			timestamp,
+			true,
+		);
+		this.#host.agent.appendMessage(message);
+		await this.#host.emitSessionEvent({ type: "message_start", message }, { detachExtensions: true });
+	}
+
+	/**
+	 * Contextually compact the active session branch against `query` using
+	 * Spotlight-ranked progressive trimming until estimated context fits under
+	 * `targetTokens` (defaulting to `compaction.spotlightTargetTokens`).
+	 */
+	async compactSpotlight(
+		query?: string,
+		opts: {
+			targetTokens?: number;
+			signal?: AbortSignal;
+			spotlightClient?: SpotlightRanker;
+			requireSpotlight?: boolean;
+		} = {},
+	): Promise<ShakeResult> {
+		const targetTokens =
+			opts.targetTokens ?? this.#compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS;
+		return await this.shake("elide", {
+			config: { ...AGGRESSIVE_SHAKE_CONFIG, targetTokens },
+			query,
+			useSpotlight: true,
+			requireSpotlight: opts.requireSpotlight,
+			signal: opts.signal,
+			spotlightClient: opts.spotlightClient,
+		});
 	}
 
 	/** One-shot, artifact-backed mechanical reduction for a pre-output Responses body-read timeout. */
@@ -1323,7 +1579,9 @@ export class SessionMaintenance {
 				isCurrent,
 				toolResultsOnly: true,
 			});
-			return isCurrent() && result.toolResultsDropped + result.blocksDropped > 0;
+			return (
+				isCurrent() && result.toolResultsDropped + (result.toolResultsCompacted ?? 0) + result.blocksDropped > 0
+			);
 		} catch (error) {
 			if (!(error instanceof CompactionCancelledError)) {
 				this.#host.emitNotice("warning", "Could not safely reduce this request before retrying it.", "compaction");
@@ -1332,12 +1590,6 @@ export class SessionMaintenance {
 		}
 	}
 
-	#shakeElidePlaceholder(region: ShakeRegion, index: number, artifactId: string | undefined): string {
-		if (artifactId) {
-			return `[shaken ~${region.tokens} tokens — recover: ${spillUrl(artifactId)} (region ${index + 1})]`;
-		}
-		return `[shaken ~${region.tokens} tokens]`;
-	}
 	/** Concatenate original regions into the persisted shake artifact body. */
 	#shakeArtifactText(regions: ShakeRegion[]): string {
 		const parts: string[] = [];
@@ -1400,7 +1652,7 @@ export class SessionMaintenance {
 		const manager = this.#host.sessionManager;
 		const snapshot = background
 			? {
-					entries: manager.getBranch(),
+					entries: manager.getModelBranch(),
 					sessionId: manager.getSessionId(),
 					generation: this.#host.promptGeneration(),
 					messages: this.#host.messages().slice(),
@@ -1498,6 +1750,7 @@ export class SessionMaintenance {
 				!options?.internalGuidance
 			) {
 				const result = await this.#compactExperimentalContext(activeModel, compactionSignal, markCommitted);
+				setCompactionPresentation(result, { method: undefined });
 				options?.onComplete?.(result);
 				return finish(result);
 			}
@@ -1517,6 +1770,8 @@ export class SessionMaintenance {
 			const handoffForReader = !compactMode && !!readerModel && this.overrunsNativeCompaction(readerModel);
 			if (handoffForReader) methods = ["handoff", ...methods.filter(method => method !== "handoff")];
 			const explicitSnapcompact = compactMode?.name === "snapcompact";
+			const explicitSpotlight = compactMode?.name === "spotlight";
+			const spotlightAvailable = this.#isSpotlightAvailable();
 			const runsManually = (method: CompactionMethod): boolean => {
 				switch (method) {
 					case "remote":
@@ -1531,7 +1786,21 @@ export class SessionMaintenance {
 					case "handoff":
 						return compactMode?.name === "handoff" || handoffForReader;
 					case "shake":
-						return false;
+						return compactMode?.name === "shake";
+					case "spotlight":
+						return explicitSpotlight || spotlightAvailable;
+					case "smolscan":
+						// The `smol` role has no default: without one, `/compact` falls through to a soft
+						// summary, while `/compact smolscan` still reports the missing role.
+						return (
+							compactMode?.name === "smolscan" ||
+							resolveRoleModelFull(
+								this.#host.settings,
+								"smol",
+								this.#host.modelRegistry.getAvailable(),
+								activeModel,
+							).model !== undefined
+						);
 				}
 			};
 			// Every chain starts runnable (soft, or a mode's pinned method) and nested passes start at a
@@ -1552,6 +1821,95 @@ export class SessionMaintenance {
 					) ?? "soft";
 				return new Error(`${reason}. Run /compact ${fallback} instead.`);
 			};
+
+			if (selectedMethod === "spotlight" || selectedMethod === "shake") {
+				const pathEntries = snapshot?.entries ?? manager.getModelBranch();
+				const beforeTokens = this.#projectCurrentBranchContextTokens();
+				const targetTokens = compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS;
+				const result =
+					selectedMethod === "spotlight"
+						? await this.compactSpotlight(customInstructions, {
+								targetTokens,
+								signal: compactionSignal,
+								requireSpotlight: true,
+							})
+						: await this.shake("elide", {
+								config: { ...AGGRESSIVE_SHAKE_CONFIG, targetTokens },
+								signal: compactionSignal,
+							});
+				if (selectedMethod === "spotlight" && result.usedSpotlight === false) {
+					if (!explicitSpotlight && fallbackMethodIndex !== -1) {
+						return finish(
+							await this.compact(
+								customInstructions,
+								options,
+								fallbackMethodIndex,
+								compactionAbortController,
+								markCommitted,
+							),
+						);
+					}
+					const cause = result.spotlightFallbackCause ?? "unavailable";
+					throw new Error(
+						`spotlight compaction requires Stencil auth and Spotlight access (${cause}). Run /compact shake instead.`,
+					);
+				}
+				if (countShakenItems(result) === 0 || result.tokensFreed === 0) {
+					throw new ManualCompactionNoOpError(
+						selectedMethod === "spotlight" ? "Nothing to compact with Spotlight" : "Nothing to shake",
+					);
+				}
+				const compactionResult: CompactionResult = {
+					summary: formatShakeSummary(result),
+					firstKeptEntryId: this.#readBoundaryId(pathEntries) ?? pathEntries[0]?.id ?? "",
+					tokensBefore: beforeTokens,
+					details: {
+						method: selectedMethod,
+						usedSpotlight: result.usedSpotlight,
+						tokensFreed: result.tokensFreed,
+						artifactId: result.artifactId,
+						toolResultsDropped: result.toolResultsDropped,
+						toolResultsCompacted: result.toolResultsCompacted ?? 0,
+						blocksDropped: result.blocksDropped,
+						blocksCompacted: result.blocksCompacted ?? 0,
+						proseDropped: result.proseDropped ?? 0,
+						proseCompacted: result.proseCompacted ?? 0,
+						thinkingBlocksDropped: result.thinkingBlocksDropped ?? 0,
+					},
+				};
+				markCommitted();
+				options?.onComplete?.(compactionResult);
+				return finish(compactionResult);
+			}
+
+			if (selectedMethod === "smolscan") {
+				const pathEntries = snapshot?.entries ?? manager.getModelBranch();
+				const smolResult = await this.#executeSmolscan(
+					pathEntries,
+					activeModel,
+					customInstructions,
+					compactionSignal,
+				);
+				if (!smolResult) {
+					throw new ManualCompactionNoOpError("Nothing to compact with smolscan (fewer than 2 turns)");
+				}
+				markCommitted();
+				await this.#commitCompactionEntry({
+					summary: smolResult.summary,
+					shortSummary: smolResult.shortSummary,
+					firstKeptEntryId: smolResult.firstKeptEntryId,
+					tokensBefore: smolResult.tokensBefore,
+					details: smolResult.details,
+					fromExtension: false,
+					preserveData: undefined,
+					method: "smolscan",
+					codexCompaction: undefined,
+					advisorResetReason: "manual_compaction",
+				});
+				setCompactionPresentation(smolResult, { method: "smolscan" });
+				options?.onComplete?.(smolResult);
+				return finish(smolResult);
+			}
 
 			const effectiveSettings = resolveMethodSettings(compactionSettings, selectedMethod);
 			const requireProviderRemote = selectedMethod === "remote" && !effectiveSettings.remoteEndpoint;
@@ -1590,7 +1948,7 @@ export class SessionMaintenance {
 					),
 				);
 			}
-			const pathEntries = snapshot?.entries ?? manager.getBranch();
+			const pathEntries = snapshot?.entries ?? manager.getModelBranch();
 			const preparation = prepareCompaction(pathEntries, effectiveSettings, activeModel, this.#tokenizer);
 			if (!preparation) {
 				// Check why we can't compact
@@ -1641,7 +1999,10 @@ export class SessionMaintenance {
 					: `${this.#model.id} is text-only`;
 				throw snapcompactFailure(`snapcompact needs a vision-capable model (${reason})`);
 			} else if (snapcompactReady) {
-				const renderScan = this.#snapcompactPreflight(
+				// The scanned shape belongs to the model it was resolved for; the preflight's font scan
+				// and the yield below both let a model switch land.
+				const scannedModel = this.#model;
+				const renderScan = await this.#snapcompactPreflight(
 					preparation,
 					snapcompactIncludeThinking,
 					snapcompactShapeSetting,
@@ -1653,8 +2014,6 @@ export class SessionMaintenance {
 					);
 				}
 				// The preflight and the render each block the loop for a long history; let it breathe between them.
-				// The yield lets a model switch land, and the scanned shape belongs to the model it was resolved for.
-				const scannedModel = this.#model;
 				await Bun.sleep(0);
 				if (this.#model !== scannedModel) {
 					throw snapcompactFailure("snapcompact stopped: the active model changed while it was preparing");
@@ -1861,9 +2220,10 @@ export class SessionMaintenance {
 				firstKeptEntryId,
 				tokensBefore,
 				details,
-				preserveData: snapcompact.stripPreservedArchive(preserveData),
+				preserveData: stripSnapcompactState(preserveData),
 				...(providerReplayThroughEntryId ? { providerReplayThroughEntryId } : {}),
 			};
+			setCompactionPresentation(compactionResult, { method: fromExtension ? undefined : selectedMethod });
 			options?.onComplete?.(compactionResult);
 			return finish(compactionResult);
 		} catch (error) {
@@ -1987,6 +2347,7 @@ export class SessionMaintenance {
 			.some(
 				entry =>
 					isTranscriptEntry(entry) ||
+					(entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE) ||
 					entry.type === "branch_summary" ||
 					entry.type === "compaction" ||
 					entry.type === "reset_boundary",
@@ -2003,7 +2364,7 @@ export class SessionMaintenance {
 		signal: AbortSignal,
 		onCommitted: () => void,
 	): Promise<CompactionResult> {
-		const entries = this.#host.sessionManager.getBranch();
+		const entries = this.#host.sessionManager.getModelBranch();
 		const settings = this.#compactionSettings;
 		const preparation = prepareCompaction(entries, settings, model, this.#tokenizer);
 		if (!preparation)
@@ -2082,7 +2443,7 @@ export class SessionMaintenance {
 		this.#experimentalNotesReminderBoundaryId = undefined;
 		return {
 			...result,
-			preserveData: snapcompact.stripPreservedArchive(result.preserveData),
+			preserveData: stripSnapcompactState(result.preserveData),
 		};
 	}
 	/**
@@ -2100,12 +2461,13 @@ export class SessionMaintenance {
 			triggerContextTokens?: number;
 			explicitNewContextRequest?: boolean;
 			detachPostCommit?: boolean;
+			idleTrigger?: IdleCompactionTrigger;
 		},
 	): Promise<CompactionCheckResult> {
 		const model = this.#model;
 		if (!model || this.isCompacting) return COMPACTION_CHECK_NONE;
 		const settings = this.#compactionSettings;
-		const branch = this.#host.sessionManager.getBranch();
+		const branch = this.#host.sessionManager.getModelBranch();
 		const preparation = prepareCompaction(branch, settings, model, this.#tokenizer);
 		if (!preparation) return COMPACTION_CHECK_BLOCK_AUTOMATIC_CONTINUATION;
 		const sourceLeafId = branch.at(-1)?.id;
@@ -2123,10 +2485,11 @@ export class SessionMaintenance {
 		const terminalTextAnswer =
 			options.terminalTextAnswer ?? isTerminalTextAssistantAnswer(this.#host.findLastAssistantMessage());
 		const detachPostCommit = options.detachPostCommit === true;
+		const emitAuto = this.#autoCompactionEmitter(undefined, options.idleTrigger);
 		try {
-			await this.#emitLifecycleEvent({ type: "auto_compaction_start", reason, action: "context-full" }, false);
+			await emitAuto({ type: "auto_compaction_start", reason, action: "context-full" }, false);
 			if (controller.signal.aborted) {
-				await this.#emitLifecycleEvent(
+				await emitAuto(
 					{
 						type: "auto_compaction_end",
 						action: "context-full",
@@ -2145,12 +2508,12 @@ export class SessionMaintenance {
 				const hookResult = (await this.#host.extensionRunner.emit({
 					type: "session_before_compact",
 					preparation,
-					branchEntries: this.#host.sessionManager.getBranch(),
+					branchEntries: this.#host.sessionManager.getModelBranch(),
 					customInstructions: undefined,
 					signal: controller.signal,
 				})) as SessionBeforeCompactResult | undefined;
 				if (hookResult?.cancel) {
-					await this.#emitLifecycleEvent(
+					await emitAuto(
 						{
 							type: "auto_compaction_end",
 							action: "context-full",
@@ -2168,7 +2531,7 @@ export class SessionMaintenance {
 				}
 			}
 			if (controller.signal.aborted || !this.#usesExperimentalContextManagement()) {
-				await this.#emitLifecycleEvent(
+				await emitAuto(
 					{
 						type: "auto_compaction_end",
 						action: "context-full",
@@ -2191,7 +2554,7 @@ export class SessionMaintenance {
 				branchRewritten ||
 				(this.#model && `${this.#model.provider}/${this.#model.id}` !== sourceModel)
 			) {
-				await this.#emitLifecycleEvent(
+				await emitAuto(
 					{
 						type: "auto_compaction_end",
 						action: "context-full",
@@ -2255,12 +2618,12 @@ export class SessionMaintenance {
 
 			const compactionResult: CompactionResult = {
 				...result,
-				preserveData: snapcompact.stripPreservedArchive(result.preserveData),
+				preserveData: stripSnapcompactState(result.preserveData),
 			};
 			const safeToContinue = willRetry
 				? this.#compactionCreatedRetryFit()
 				: reason === "idle" || this.#compactionCreatedHeadroom();
-			await this.#emitLifecycleEvent(
+			await emitAuto(
 				{
 					type: "auto_compaction_end",
 					action: "context-full",
@@ -2298,7 +2661,7 @@ export class SessionMaintenance {
 				historyRewritten: true,
 			};
 		} catch (error) {
-			await this.#emitLifecycleEvent(
+			await emitAuto(
 				{
 					type: "auto_compaction_end",
 					action: "context-full",
@@ -2455,14 +2818,23 @@ export class SessionMaintenance {
 	}
 
 	/** Trigger idle compaction through the auto-compaction flow (with UI events). */
-	async runIdleCompaction(): Promise<void> {
+	async runIdleCompaction(options?: {
+		methods?: CompactionMethod[];
+		followupQuery?: string;
+		trigger?: IdleCompactionTrigger;
+	}): Promise<void> {
 		if (this.#host.isStreaming() || this.isCompacting || this.isBackgroundCompacting || this.#idleCompactionCleanup) {
 			return;
 		}
 		const cleanup = Promise.withResolvers<void>();
 		this.#idleCompactionCleanup = cleanup.promise;
 		try {
-			await this.runAutoCompaction("idle", false);
+			await this.runAutoCompaction("idle", false, {
+				autoContinue: false,
+				methodsOverride: options?.methods,
+				followupQuery: options?.followupQuery,
+				idleTrigger: options?.trigger ?? "idle-timer",
+			});
 		} finally {
 			this.#idleCompactionCleanup = undefined;
 			cleanup.resolve();
@@ -2567,6 +2939,7 @@ export class SessionMaintenance {
 		if (!model) return;
 		const method = resolveSpeculationMethod(model, settings, {
 			skipRemote: this.#remoteSpeculationFailed(model),
+			spotlightAvailable: this.#isSpotlightAvailable(),
 		});
 		if (!method) return;
 		this.#startSpeculationRun(contextTokens, method);
@@ -2587,14 +2960,17 @@ export class SessionMaintenance {
 		// Keyed now: the session can switch before the run settles.
 		const remoteKey = model && this.#remoteSpeculationKey(model);
 		this.#speculation = run;
+		this.#host.onSpeculationChange?.();
 		run.promise = this.#runSpeculation(run, method, contextTokens).catch(error => {
 			logger.debug("Speculative compaction failed", {
 				method,
 				error: error instanceof Error ? error.message : String(error),
 			});
-			if (this.#speculation === run) this.#speculation = undefined;
-			// Keyed by the live model even when a compaction-model candidate made the
-			// failing request: every consumer checks the live model, and a false hit
+			if (this.#speculation === run) {
+				this.#speculation = undefined;
+				this.#host.onSpeculationChange?.();
+			}
+			// Speculative compaction failures are non-fatal: every consumer checks the live model, and a false hit
 			// only moves this cycle to the next configured method. Errors with no
 			// HTTP status classify by message text, so an unrecognised transient
 			// failure costs the same single early fallback.
@@ -2633,7 +3009,10 @@ export class SessionMaintenance {
 		const method = resolveSpeculationMethod(
 			model,
 			{ ...settings, methodOrder },
-			{ skipRemote: this.#remoteSpeculationFailed(model) },
+			{
+				skipRemote: this.#remoteSpeculationFailed(model),
+				spotlightAvailable: this.#isSpotlightAvailable(),
+			},
 		);
 		return method === "soft" ? undefined : method;
 	}
@@ -2716,6 +3095,7 @@ export class SessionMaintenance {
 		if (!model) return false;
 		const method = resolveSpeculationMethod(model, settings, {
 			skipRemote: this.#remoteSpeculationFailed(model),
+			spotlightAvailable: this.#isSpotlightAvailable(),
 		});
 		if (!method) return false;
 		const thresholdTokens = resolveThresholdTokens(contextWindow, settings);
@@ -2746,13 +3126,16 @@ export class SessionMaintenance {
 		contextTokens: number,
 	): Promise<void> {
 		const clear = () => {
-			if (this.#speculation === run) this.#speculation = undefined;
+			if (this.#speculation === run) {
+				this.#speculation = undefined;
+				this.#host.onSpeculationChange?.();
+			}
 		};
 		const model = this.#model;
 		if (!model) return clear();
 		const settings = this.#compactionSettings;
 		const effectiveSettings = resolveMethodSettings(settings, method);
-		const fullBranch = this.#host.sessionManager.getBranch();
+		const fullBranch = this.#host.sessionManager.getModelBranch();
 		// A bridge runs while a tool call is pending: summarize what preceded the call, which is exactly the
 		// prefix its warm cache entry holds; the call and its coming result stay in the kept tail.
 		const pendingEntry = run.bridge
@@ -2821,11 +3204,6 @@ export class SessionMaintenance {
 					loadExtraContext: compactionPrep.loadMemoryContext,
 					remoteSystemPrompt: this.#host.agent.state.systemPrompt,
 					codexCompaction,
-					// Isolate from the live turn: remote compaction transports key
-					// sticky provider sessions by sessionId, and a speculation
-					// overlapping the live stream must never interleave with it.
-					sessionId: `${this.#host.sessionId()}:spec:${Snowflake.next()}`,
-					preferWebsockets: false,
 				},
 				candidates,
 				onAttempt,
@@ -2844,6 +3222,7 @@ export class SessionMaintenance {
 		}
 		if (signal.aborted || this.#speculation !== run) return;
 		run.armed = armed;
+		this.#host.onSpeculationChange?.();
 		logger.debug("Speculative compaction armed", {
 			method,
 			snapshotLeafId,
@@ -2953,6 +3332,7 @@ export class SessionMaintenance {
 		const run = this.#speculation;
 		if (!run) return undefined;
 		this.#speculation = undefined;
+		this.#host.onSpeculationChange?.();
 		if (!run.armed) {
 			run.controller.abort();
 			return undefined;
@@ -2990,6 +3370,10 @@ export class SessionMaintenance {
 		advisorResetReason: string;
 		detachExtensionEmit?: boolean;
 	}): Promise<CompactionEntry | undefined> {
+		// Built before the append so `tokensAfter` counts the snapshot appended after the entry: a later
+		// correction of the entry would rewrite the whole session file.
+		const evalStateContext = this.#host.evalStateContextMessage();
+		const projectionArgs = { ...args, followingMessage: evalStateContext };
 		const entryId = this.#host.sessionManager.appendCompaction(
 			args.summary,
 			args.shortSummary,
@@ -3003,13 +3387,15 @@ export class SessionMaintenance {
 				providerReplayThroughEntryId: args.providerReplayThroughEntryId,
 				tokensAfter:
 					isRecord(args.details) && args.details.kind === "experimental-context-rollover"
-						? this.#projectExperimentalContextRolloverTokens(args)
-						: this.#projectCompactedContextTokens(args),
+						? this.#projectExperimentalContextRolloverTokens(projectionArgs)
+						: this.#projectCompactedContextTokens(projectionArgs),
 			},
 		);
-		this.#host.persistEvalStateContext();
+		if (evalStateContext) this.#host.sessionManager.appendMessage(evalStateContext);
 		// A committed compaction starts a new cycle; remote compaction gets a fresh try.
 		this.#failedRemoteSpeculation = undefined;
+		this.#modelBeforeSwitch = undefined;
+		this.#coldCompactionSuppressed = undefined;
 		const newEntries = this.#host.sessionManager.getEntries();
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
@@ -3081,11 +3467,44 @@ export class SessionMaintenance {
 
 	#estimatePrePromptContextTokens(messages: AgentMessage[], contextWindow: number): number {
 		const breakdown = this.#host.getContextBreakdown({ contextWindow, pendingMessages: messages });
-		const localEstimate = this.#estimateStoredContextTokens(messages);
+		const unswappedArchiveTokens = this.#unswappedArchiveTokens();
+		const localEstimate = this.#estimateStoredContextTokens(messages) + (unswappedArchiveTokens ?? 0);
 		// Floor by the local estimate: a payload-shrinking before_provider_request
 		// hook deflates the provider-anchored breakdown, which must not suppress
-		// pre-prompt compaction (see #estimateStoredContextTokens).
-		return compactionContextTokens(breakdown?.usedTokens ?? 0, localEstimate);
+		// pre-prompt compaction (see #estimateStoredContextTokens). A breakdown no
+		// provider usage anchors counts the live archive's frames, which this
+		// reader is not sent.
+		const breakdownTokens =
+			unswappedArchiveTokens !== undefined && !breakdown?.anchored ? 0 : (breakdown?.usedTokens ?? 0);
+		return compactionContextTokens(breakdownTokens, localEstimate);
+	}
+
+	/**
+	 * Tokens the live messages gain counted as the active model reads them: a
+	 * reader of text in place of frames gets each snapcompact archive as text,
+	 * which {@link renderArchiveForModel} swaps in only at the next model call
+	 * (a resumed session's live summary still carries frames). Checks only
+	 * messages past the prefix that call already swapped; `undefined` when none
+	 * differs.
+	 */
+	#unswappedArchiveTokens(): number | undefined {
+		const model = this.#model;
+		if (!model) return undefined;
+		const reader = archiveReader(model);
+		if (!reader.withoutFrames) return undefined;
+		const live = this.#host.messages();
+		const unscanned = live.slice(this.#summaryScanStart(live, this.#summaryScanKey(model, reader)));
+		const read = this.#messagesAsRead(unscanned, this.#host.sessionManager.getBranchView(), model);
+		if (read === unscanned) return undefined;
+		const opts = { excludeEncryptedReasoning: true } as const;
+		let tokens = 0;
+		read.forEach((message, index) => {
+			const stored = unscanned[index]!;
+			if (message !== stored) {
+				tokens += this.#tokenizer.countMessage(message, opts) - this.#tokenizer.countMessage(stored, opts);
+			}
+		});
+		return tokens;
 	}
 
 	/**
@@ -3125,7 +3544,16 @@ export class SessionMaintenance {
 		const standingSummary = this.#replacesStandingSummary(preparation)
 			? this.#host.messages().find(message => message.role === "compactionSummary")
 			: undefined;
-		if (standingSummary) tokens += this.#tokenizer.countMessage(standingSummary);
+		if (standingSummary) {
+			// A reader of text in place of frames is charged the text it reads, as the result is, even
+			// before a model call has swapped that text in (a resumed session's first pass).
+			const model = this.#model;
+			tokens += this.#tokenizer.countMessages(
+				model && archiveReader(model).withoutFrames
+					? this.#messagesAsRead([standingSummary], this.#host.sessionManager.getBranchView(), model)
+					: [standingSummary],
+			);
+		}
 		tokens += this.#tokenizer.countMessages(preparation.messagesToSummarize, opts);
 		tokens += this.#tokenizer.countMessages(preparation.turnPrefixMessages, opts);
 		tokens += this.#tokenizer.countMessages(preparation.recentMessages, opts);
@@ -3144,12 +3572,159 @@ export class SessionMaintenance {
 		return !previousArchive || previousArchive.frames.length === 0 || previousArchive.text !== undefined;
 	}
 
-	async runPrePromptCompactionIfNeeded(messages: AgentMessage[]): Promise<void> {
+	/** Original model of an outstanding switch. A → B → A before submission owes no pass. */
+	#modelBeforeSwitch?: { sessionId: string; model: Model };
+	/** User explicitly cancelled the pending cold-resume/model-switch compaction for this branch state. */
+	#coldCompactionSuppressed?: { sessionId: string; leafId: string | null };
+
+	noteModelSwitch(previous: Model): void {
+		const sessionId = this.#host.sessionManager.getSessionId();
+		if (this.#modelBeforeSwitch?.sessionId !== sessionId) {
+			this.#modelBeforeSwitch = { sessionId, model: previous };
+		}
+		this.#coldCompactionSuppressed = undefined;
+	}
+
+	/** Reset transient model-switch and cancellation state after a session or branch switch. */
+	resetColdCompactionState(): void {
+		this.#modelBeforeSwitch = undefined;
+		this.#coldCompactionSuppressed = undefined;
+	}
+
+	/** Cancel any pending cold-resume or model-switch compaction for the next user turn. */
+	cancelPendingColdCompaction(): boolean {
+		const pending = this.getPendingColdCompaction();
+		const hadSwitch = this.#modelBeforeSwitch !== undefined;
+		this.#modelBeforeSwitch = undefined;
+		if (!pending) return hadSwitch;
+		this.#coldCompactionSuppressed = {
+			sessionId: this.#host.sessionManager.getSessionId(),
+			leafId: this.#host.sessionManager.getLeafId(),
+		};
+		return true;
+	}
+
+	/** Whether an unsubmitted model switch currently owes a prefix-free compaction pass. */
+	#hasOutstandingModelSwitch(model: Model | undefined): boolean {
+		const pending = this.#modelBeforeSwitch;
+		return (
+			pending !== undefined &&
+			pending.sessionId === this.#host.sessionManager.getSessionId() &&
+			!routedModelsAreEqual(pending.model, model)
+		);
+	}
+
+	#isColdCompactionSuppressed(): boolean {
+		const suppressed = this.#coldCompactionSuppressed;
+		if (!suppressed) return false;
+		if (
+			suppressed.sessionId !== this.#host.sessionManager.getSessionId() ||
+			suppressed.leafId !== this.#host.sessionManager.getLeafId()
+		) {
+			this.#coldCompactionSuppressed = undefined;
+			return false;
+		}
+		return true;
+	}
+
+	/** Preview the deferred cold-resume or model-switch compaction queued for the next user turn, if any. */
+	getPendingColdCompaction(): PendingColdCompaction | undefined {
 		const model = this.#model;
+		if (!model) return undefined;
+		const contextWindow = model.contextWindow ?? 0;
+		if (contextWindow <= 0) return undefined;
+		const compactionSettings = this.#compactionSettings;
+		if (!compactionSettings.idleEnabled) return undefined;
+		if (this.#isColdCompactionSuppressed()) return undefined;
+		const modelSwitched = this.#hasOutstandingModelSwitch(model);
+		const storedTokens = this.#estimateStoredContextTokens();
+		const currentTokens = Math.max(storedTokens, this.#host.getContextUsage({ contextWindow })?.tokens ?? 0);
+		const decision = evaluateIdleCompactionGate({
+			mode: "cold-resume",
+			model,
+			settings: compactionSettings,
+			contextTokens: currentTokens,
+			spotlightAvailable: this.#isSpotlightAvailable(),
+			isUserTurn: true,
+			modelSwitched,
+			promptCacheStatus: this.#host.getPromptCacheStatus(),
+			lastAssistantTimestamp: this.#host.findLastAssistantMessage()?.timestamp,
+		});
+		if (!decision.shouldRun || decision.mode !== "cold-resume") {
+			return undefined;
+		}
+		const method = decision.methods[0];
+		if (!method) return undefined;
+		const targetTokens =
+			method === "spotlight" || method === "shake" || method === "smolscan"
+				? (compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS)
+				: undefined;
+		return {
+			method,
+			methods: decision.methods,
+			reason: decision.coldReason,
+			...(targetTokens !== undefined ? { targetTokens } : {}),
+			contextTokens: decision.contextTokens,
+			thresholdTokens: decision.thresholdTokens,
+		};
+	}
+
+	async runPrePromptCompactionIfNeeded(
+		messages: AgentMessage[],
+		options?: { followupQuery?: string; isUserTurn?: boolean },
+	): Promise<void> {
+		const model = this.#model;
+		let modelSwitched = false;
+		let suppressed = false;
+		if (options?.isUserTurn) {
+			if (this.#modelBeforeSwitch) {
+				modelSwitched = this.#hasOutstandingModelSwitch(model);
+				this.#modelBeforeSwitch = undefined;
+			}
+			suppressed = this.#isColdCompactionSuppressed();
+			this.#coldCompactionSuppressed = undefined;
+		}
 		if (!model) return;
 		const contextWindow = model.contextWindow ?? 0;
 		if (contextWindow <= 0) return;
 		const compactionSettings = this.#compactionSettings;
+
+		// Deferred prefix-free idle compaction (`spotlight`, `shake`, `smolscan`,
+		// `snapcompact`) shares the exact same trigger-point & threshold gate as
+		// the immediate idle timer, running here on cold resumption or a model
+		// switch with the user's actual followup query before the request goes out.
+		if (compactionSettings.idleEnabled && options?.isUserTurn && !suppressed) {
+			const storedTokens = this.#estimateStoredContextTokens();
+			const currentTokens = Math.max(storedTokens, this.#host.getContextUsage({ contextWindow })?.tokens ?? 0);
+			const idleDecision = evaluateIdleCompactionGate({
+				mode: "cold-resume",
+				model,
+				settings: compactionSettings,
+				contextTokens: currentTokens,
+				spotlightAvailable: this.#isSpotlightAvailable(),
+				isUserTurn: true,
+				modelSwitched,
+				promptCacheStatus: this.#host.getPromptCacheStatus(),
+				lastAssistantTimestamp: this.#host.findLastAssistantMessage()?.timestamp,
+			});
+			if (idleDecision.shouldRun && idleDecision.mode === "cold-resume") {
+				logger.debug("Cold-resumption idle compaction triggered before prompt", {
+					currentTokens: idleDecision.contextTokens,
+					threshold: idleDecision.thresholdTokens,
+					coldReason: idleDecision.coldReason,
+					methods: idleDecision.methods,
+				});
+				await this.runAutoCompaction("idle", false, {
+					autoContinue: false,
+					phase: "pre_turn",
+					methodsOverride: idleDecision.methods,
+					followupQuery: options?.followupQuery,
+					triggerContextTokens: idleDecision.contextTokens,
+					idleTrigger: idleDecision.coldReason === "model-switch" ? "model-switch" : "cold-resume",
+				});
+			}
+		}
+
 		const contextTokens = this.#estimatePrePromptContextTokens(messages, contextWindow);
 		const pendingMidTurnDeadEnd = this.#midTurnDeadEndPendingPrePrompt;
 		this.#midTurnDeadEndPendingPrePrompt = undefined;
@@ -3159,7 +3734,7 @@ export class SessionMaintenance {
 		}
 		if (pendingMidTurnDeadEnd !== undefined) {
 			const prep = prepareCompaction(
-				this.#host.sessionManager.getBranch(),
+				this.#host.sessionManager.getModelBranch(),
 				compactionSettings,
 				model,
 				this.#tokenizer,
@@ -3338,7 +3913,7 @@ export class SessionMaintenance {
 			// and MUST re-arm rather than stay suppressed until provider overflow.
 			const deadEndFirstKeptId = this.#midTurnCompactionDeadEnds.get(activeMessages);
 			const prep = model
-				? prepareCompaction(this.#host.sessionManager.getBranch(), compactionSettings, model, this.#tokenizer)
+				? prepareCompaction(this.#host.sessionManager.getModelBranch(), compactionSettings, model, this.#tokenizer)
 				: undefined;
 			if (prep === undefined || (deadEndFirstKeptId !== null && prep.firstKeptEntryId === deadEndFirstKeptId)) {
 				return;
@@ -3388,7 +3963,7 @@ export class SessionMaintenance {
 		});
 		if (result.automaticContinuationBlocked) {
 			const deadEndFirstKeptId = model
-				? (prepareCompaction(this.#host.sessionManager.getBranch(), compactionSettings, model, this.#tokenizer)
+				? (prepareCompaction(this.#host.sessionManager.getModelBranch(), compactionSettings, model, this.#tokenizer)
 						?.firstKeptEntryId ?? null)
 				: null;
 			this.#midTurnCompactionDeadEnds.set(activeMessages, deadEndFirstKeptId);
@@ -3522,11 +4097,12 @@ export class SessionMaintenance {
 					payloadModel,
 					payloadCompactionSettings,
 					excludeMediaForPayloadRejection,
+					this.#availability(),
 				));
 		// A cut point inside the failing turn is not older reclaimable history.
 		// Require a delivered assistant turn in the part being summarized;
 		// shake selects its own victims and has a no-progress guard.
-		const payloadBranch = trustedPayloadRejection ? this.#host.sessionManager.getBranch() : undefined;
+		const payloadBranch = trustedPayloadRejection ? this.#host.sessionManager.getModelBranch() : undefined;
 		const reclaimablePayloadHistory =
 			trustedPayloadRejection &&
 			compactionAvailable &&
@@ -3538,9 +4114,18 @@ export class SessionMaintenance {
 			) === true &&
 			(this.#usesExperimentalContextManagement() ||
 				resolveCompactionMethodOrder(payloadCompactionSettings.methodOrder).some(candidate => {
-					if (!isCompactionMethodUsable(candidate, "overflow", payloadModel, payloadCompactionSettings, true))
+					if (
+						!isCompactionMethodUsable(
+							candidate,
+							"overflow",
+							payloadModel,
+							payloadCompactionSettings,
+							true,
+							this.#availability(),
+						)
+					)
 						return false;
-					if (candidate === "shake") return true;
+					if (candidate === "shake" || candidate === "spotlight" || candidate === "smolscan") return true;
 					const preparation = prepareCompaction(
 						payloadBranch,
 						resolveMethodSettings(payloadCompactionSettings, candidate),
@@ -4270,6 +4855,7 @@ export class SessionMaintenance {
 			remotePromptCacheKey: this.#host.getPromptCacheKeyForModel(remoteCompactionPolicyModel(candidate)),
 			providerSessionState: this.#host.providerSessionState,
 			preferWebsockets: this.#host.preferWebsockets(candidate),
+			textVerbosity: cfgTextVerbosity.get(this.#host.settings),
 			codexAccessPrograms: cfgProvidersOpenaiCodexDaybreak.get(this.#host.settings),
 		};
 	}
@@ -4342,12 +4928,13 @@ export class SessionMaintenance {
 		};
 	}
 
-	/** Window-independent frame cap: the bundled default, the per-request payload budget and the provider image budget. */
-	#snapcompactFrameHardCap(shape: snapcompact.Shape): number {
+	/** Window-independent frame cap for `model`: the bundled default, the per-request payload budget and the provider
+	 *  image budget. */
+	#snapcompactFrameHardCap(shape: snapcompact.Shape, model: Model | undefined = this.#model): number {
 		return Math.min(
 			snapcompact.MAX_FRAMES_DEFAULT,
-			snapcompact.maxFramesForDataBudget(shape, snapcompact.frameDataBytesBudget(this.#model)),
-			snapcompact.providerFrameBudget(this.#model),
+			snapcompact.maxFramesForDataBudget(shape, snapcompact.frameDataBytesBudget(model)),
+			snapcompact.providerFrameBudget(model),
 		);
 	}
 
@@ -4360,7 +4947,9 @@ export class SessionMaintenance {
 	 * window. Charges each frame {@link snapcompact.plannedFrameTokens}, never
 	 * less than the per-frame price the tokenizer will bill, so picking
 	 * `maxFrames` from this helper makes
-	 * {@link #projectSnapcompactContextTokens} succeed by construction.
+	 * {@link #projectSnapcompactContextTokens} succeed by construction. A reader
+	 * of text in place of frames is charged the text each frame holds instead
+	 * ({@link snapcompactFrameCost}), which bounds the archive's kept source.
 	 *
 	 * Skip vs. cap use different reserves on purpose. The **skip** decision
 	 * (return `0`) trips only when kept-recent plus non-message tokens already
@@ -4425,13 +5014,10 @@ export class SessionMaintenance {
 		//   1932px ~21k, Gemini 8on22-bw 2048px ~23.8k, OpenAI 1568px ~13.9k.
 		// - tiktoken cl100k ≈ 4 chars/token on ASCII (verified empirically
 		//   for prose, code, and JSON); a 1.15 multiplier absorbs tokenizer
-		//   drift on denser content (e.g. dense JSON / tool-result blobs).
+		//   drift on denser content ({@link archiveTextTokens}).
 		// - Summary template (intro + FILES section + grid notes) bills
 		//   ~2k tokens for typical sessions.
-		const edgeCap = snapcompact.geometry(shape).capacity;
-		const textEdgeTokens = Math.ceil((2 * edgeCap * 1.15) / 4);
-		const SUMMARY_TEMPLATE_TOKENS = 2000;
-		const capReserve = textEdgeTokens + SUMMARY_TEMPLATE_TOKENS;
+		const capReserve = snapcompactTextReserveTokens(shape);
 		const thresholdTokens = resolveThresholdTokens(ctxWindow, settings);
 		// The trigger counts kept turns without opaque reasoning replay bytes and
 		// sees the pending prompt too; the window fit keeps the full count.
@@ -4445,7 +5031,7 @@ export class SessionMaintenance {
 			SNAPCOMPACT_POST_COMPACTION_TARGET * thresholdTokens - fixedTokens,
 		);
 		const frameBudget = Math.min(totalBudget - baseTokens - capReserve, roomBudget);
-		const frameCost = snapcompact.plannedFrameTokens(shape);
+		const frameCost = snapcompactFrameCost(this.#model, shape);
 		if (roomBudget < frameCost) {
 			logger.warn("Snapcompact archive has no room under the compaction trigger", {
 				model: this.#model?.id,
@@ -4461,26 +5047,27 @@ export class SessionMaintenance {
 	 * Pick the snapcompact shape for `preparation`'s history and check the font can render it.
 	 * The resolved shape is what {@link snapcompact.compact} would pick from the same probe text,
 	 * so callers pass it through instead of letting compact resolve it again.
-	 * Runs as the `compaction.snapcompact` loop phase: serializing and scanning a long history blocks the loop.
+	 * Serializing a long history runs as the `compaction.snapcompact` loop phase; the font scan
+	 * runs on a native worker, since its first call in a process reads every installed font.
 	 */
-	#snapcompactPreflight(
+	async #snapcompactPreflight(
 		preparation: CompactionPreparation,
 		includeThinking: boolean,
 		shapeSetting: snapcompact.ShapeVariantName | "auto",
-	): snapcompact.ShapeScan {
-		return withLoopPhase("compaction.snapcompact", () => {
+	): Promise<snapcompact.ShapeScan> {
+		const probeText = withLoopPhase("compaction.snapcompact", () => {
 			const text = snapcompact.serializeConversation(
 				convertToLlm(preparation.messagesToSummarize.concat(preparation.turnPrefixMessages)),
 				{ includeThinking },
 			);
-			const probeText = snapcompact.renderabilityProbeText(
+			return snapcompact.renderabilityProbeText(
 				text,
 				preparation.previousPreserveData,
 				preparation.previousSummary,
 				includeThinking,
 			);
-			return snapcompact.resolveShapeAndScan(probeText, this.#model, shapeSetting);
 		});
+		return snapcompact.resolveShapeAndScan(probeText, this.#model, shapeSetting);
 	}
 
 	#snapcompactFramePayloadBytes(result: snapcompact.CompactionResult): number {
@@ -4515,7 +5102,9 @@ export class SessionMaintenance {
 	 * - {@link SNAPCOMPACT_POST_COMPACTION_TARGET} of the threshold, counting
 	 *   `pendingTokens` (a pre-prompt pass's prompt, not yet in the session):
 	 *   the cap reserves text from an estimate that can run short, so the fit
-	 *   drops the measured excess at the archive's mean frame price.
+	 *   drops the measured excess at the archive's mean frame price (for a
+	 *   reader of text in place of frames, the measured text a frame holds:
+	 *   {@link #textFramesThatFit}).
 	 * A single frame cannot shrink further, so 60% is a sizing target, not a
 	 * guarantee. A payload still over budget is logged and rejected (`undefined`), and
 	 * passes that need the recovery band reject a context above it
@@ -4535,6 +5124,7 @@ export class SessionMaintenance {
 			ctxWindow > 0
 				? Math.floor(SNAPCOMPACT_POST_COMPACTION_TARGET * resolveThresholdTokens(ctxWindow, settings))
 				: Number.POSITIVE_INFINITY;
+		const readsFrames = !this.#model || !archiveReader(this.#model).withoutFrames;
 		for (let rerender = 0; rerender < 2; rerender++) {
 			const archive = snapcompact.getPreservedArchive(result.preserveData);
 			if (!archive) break;
@@ -4547,8 +5137,11 @@ export class SessionMaintenance {
 				this.#projectSnapcompactContextTokens(preparation, result, { excludeEncryptedReasoning: true }) +
 				pendingTokens;
 			if (projected > targetTokens && frames > 1) {
-				const perFrame = this.#snapcompactArchiveFrameTokens(archive) / frames;
-				maxFrames = Math.min(maxFrames, Math.max(1, frames - Math.ceil((projected - targetTokens) / perFrame)));
+				const fit = readsFrames
+					? frames -
+						Math.ceil((projected - targetTokens) / (this.#snapcompactArchiveFrameTokens(archive) / frames))
+					: this.#textFramesThatFit(archive, projected, targetTokens);
+				maxFrames = Math.min(maxFrames, Math.max(1, fit));
 			}
 			if (maxFrames < 1 || maxFrames >= frames) break;
 			logger.debug("Snapcompact re-rendering the archive at fewer frames", {
@@ -4562,6 +5155,22 @@ export class SessionMaintenance {
 			result = await snapcompact.compact(preparation, { ...options, maxFrames });
 			framePayloadBytes = this.#snapcompactFramePayloadBytes(result);
 		}
+		// The rebuild puts the summarized span's user prompts beside the archive; they
+		// get the room the frames leave under the target. An unknown window leaves the
+		// configured budget.
+		if (Number.isFinite(targetTokens)) {
+			const projected =
+				this.#projectSnapcompactContextTokens(preparation, result, { excludeEncryptedReasoning: true }) +
+				pendingTokens;
+			result = this.#withRetainedPromptBudget(
+				result,
+				this.#host.sessionManager.getModelBranch(),
+				targetTokens - projected,
+			);
+		} else {
+			// A budget carried from the previous archive was sized for another trigger.
+			result = { ...result, preserveData: withoutRetainedPromptBudget(result.preserveData) };
+		}
 		const finalFrameByteBudget = snapcompact.frameDataBytesBudget(this.#model);
 		if (framePayloadBytes > finalFrameByteBudget) {
 			logger.warn("Snapcompact exceeded the per-request frame payload budget", {
@@ -4572,6 +5181,30 @@ export class SessionMaintenance {
 			return undefined;
 		}
 		return result;
+	}
+
+	/**
+	 * Frames of `archive` a reader of its text keeps within `targetTokens` of a
+	 * context measured at `projectedTokens`, at the text each imaged frame holds
+	 * as the tokenizer counts it (dense text such as CJK costs several times the
+	 * chars-per-token estimate). `readBudget` is the reader's text budget when
+	 * the measure read the archive through it (it may cut the archive short of
+	 * its source, so the room is estimated from that budget); the caller's next
+	 * render measures it again.
+	 */
+	#textFramesThatFit(
+		archive: snapcompact.Archive,
+		projectedTokens: number,
+		targetTokens: number,
+		readBudget?: number,
+	): number {
+		const text = archive.text ?? "";
+		const imaged = text.slice(archive.textHead?.length ?? 0, text.length - (archive.textTail?.length ?? 0));
+		const sourceTokens = this.#tokenizer.countTokens(text);
+		const imagedTokens = this.#tokenizer.countTokens(imaged);
+		const readTokens = Math.min(sourceTokens, readBudget ?? sourceTokens);
+		const room = targetTokens - (projectedTokens - readTokens) - (sourceTokens - imagedTokens);
+		return Math.floor((room * archive.frames.length) / imagedTokens);
 	}
 
 	/**
@@ -4599,23 +5232,32 @@ export class SessionMaintenance {
 
 	/**
 	 * Project the post-compaction context size of a snapcompact result: kept
-	 * recent messages + the summary message with its re-attached frames + the
-	 * fixed non-message overhead (system prompt + tools). Mirrors how the
-	 * compacted context is rebuilt, so the estimate matches the wire shape, and
-	 * lets the caller decide whether snapcompact brought the context under the
-	 * window or should fall back to an LLM summary.
+	 * recent messages + the summary message as the active model reads it (with
+	 * its re-attached frames, or the archive's whole text in their place for a
+	 * reader of text, which {@link #archiveTextBudget} leaves whole once it fits
+	 * the target) + the fixed non-message overhead (system prompt + tools).
+	 * Mirrors how the compacted context is rebuilt, so the estimate matches the
+	 * wire shape, and lets the caller decide whether snapcompact brought the
+	 * context under the window or should fall back to an LLM summary.
 	 */
 	#projectSnapcompactContextTokens(
 		preparation: CompactionPreparation,
 		result: snapcompact.CompactionResult,
 		options?: MessageCountOptions,
 	): number {
-		const archive = snapcompact.getPreservedArchive(result.preserveData);
+		const original = snapcompact.getPreservedArchive(result.preserveData);
+		const model = this.#model;
+		const reader = model && archiveReader(model);
+		const view =
+			original && reader?.withoutFrames && !keepsFrames(reader, original)
+				? snapcompact.viewWithoutFrames(result.summary, original, { includeThinking: !reader.excludeThinking })
+				: undefined;
+		const archive = view?.archive ?? original;
 		const blocks = archive
-			? snapcompact.historyBlocks(archive, { maxFrameDataBytes: snapcompact.frameDataBytesBudget(this.#model) })
+			? snapcompact.historyBlocks(archive, { maxFrameDataBytes: snapcompact.frameDataBytesBudget(model) })
 			: undefined;
 		const summaryMessage = createCompactionSummaryMessage(
-			result.summary,
+			view?.summary ?? result.summary,
 			result.tokensBefore,
 			new Date().toISOString(),
 			{
@@ -4665,7 +5307,8 @@ export class SessionMaintenance {
 					blocks,
 				},
 			);
-			return nonMessageTokens + this.#countProjectedMessages([summaryMessage]);
+			const following = args.followingMessage ? [args.followingMessage] : [];
+			return nonMessageTokens + this.#countProjectedMessages([summaryMessage, ...following]);
 		}
 		const pending: CompactionEntry = {
 			type: "compaction",
@@ -4681,7 +5324,16 @@ export class SessionMaintenance {
 			preserveData: args.preserveData,
 			providerReplayThroughEntryId: args.providerReplayThroughEntryId,
 		};
-		const projected = [...branch, pending];
+		const projected: SessionEntry[] = [...branch, pending];
+		if (args.followingMessage) {
+			projected.push({
+				type: "message",
+				id: `${pending.id}:following`,
+				parentId: pending.id,
+				timestamp: pending.timestamp,
+				message: args.followingMessage,
+			});
+		}
 		const rebuilt = buildSessionContext(projected, undefined, undefined, this.#contextBuildOptions);
 		return nonMessageTokens + this.#countProjectedMessages(rebuilt.messages, projected);
 	}
@@ -4708,7 +5360,8 @@ export class SessionMaintenance {
 				continue;
 			}
 			const hasFrames =
-				message.role === "compactionSummary" && (message.blocks !== undefined || message.images !== undefined);
+				message.role === "compactionSummary" &&
+				(message.blocks !== undefined || message.retainedPrompts !== undefined || message.images !== undefined);
 			(hasFrames ? archives : rest).push(message);
 		}
 		return (
@@ -4849,15 +5502,24 @@ export class SessionMaintenance {
 	 *
 	 * When the model/window is unknown we cannot evaluate the band, so we
 	 * optimistically allow the continuation (preserving prior behavior).
+	 * `pendingTokens` (see {@link #archiveTextPendingTokens}) shares the band.
 	 */
-	#compactionCreatedHeadroom(): boolean {
+	#compactionCreatedHeadroom(pendingTokens = 0): boolean {
 		const contextWindow = this.#model?.contextWindow ?? 0;
 		if (contextWindow <= 0) return true;
 		const compactionSettings = this.#compactionSettings;
-		const residualTokens = compactionContextTokens(
+		const usedTokens = compactionContextTokens(
 			this.#host.getContextUsage({ contextWindow })?.tokens ?? 0,
 			this.#estimateStoredContextTokens(),
 		);
+		// Both counts price the just-committed summary's frames: the local one
+		// counts the live messages, and usage has no provider anchor past the new
+		// compaction, so it counts them too (an in-flight request rebased onto
+		// them). A reader of the archive's text is sent the text in their place
+		// once the next model call swaps it in.
+		const residualTokens = this.#readsArchiveText()
+			? Math.max(0, usedTokens + (this.#unswappedArchiveTokens() ?? 0))
+			: usedTokens;
 		const thresholdTokens = resolveThresholdTokens(contextWindow, compactionSettings);
 		const recoveryBand = Math.floor(thresholdTokens * COMPACTION_RECOVERY_BAND);
 		// Residual at/below the band is authoritative headroom: the band sits
@@ -4868,7 +5530,34 @@ export class SessionMaintenance {
 		// pass, the trigger is itself sub-band, and requiring a strict reduction
 		// would suppress a valid continuation and emit a false no-progress warning
 		// even though compaction left the session safe.
-		return residualTokens <= recoveryBand;
+		return residualTokens + pendingTokens <= recoveryBand;
+	}
+
+	/**
+	 * Whether the active model takes images but reads `archive` (by default the
+	 * branch's latest) as text (catalog `snapcompact-text-archive`): its
+	 * post-commit and dead-end checks count a pre-prompt pass's pending prompt
+	 * ({@link #archiveTextPendingTokens}) and price the archive as text. Every
+	 * other reader, and this one on an archive whose frames it keeps
+	 * ({@link keepsFrames}), measures persisted history and frames as on main.
+	 */
+	#readsArchiveText(
+		archive = snapcompact.getPreservedArchive(
+			getLatestCompactionEntry(this.#host.sessionManager.getBranchView())?.preserveData,
+		),
+	): boolean {
+		const reader = this.#model && archiveReader(this.#model);
+		return (
+			reader !== undefined &&
+			reader.withoutFrames &&
+			reader.readsImages &&
+			!(archive !== undefined && keepsFrames(reader, archive))
+		);
+	}
+
+	/** The share of a pre-prompt pass's pending prompt (not yet in the session) its headroom check and dead-end rescue count. */
+	#archiveTextPendingTokens(pendingTokens: number | undefined): number {
+		return this.#readsArchiveText() ? (pendingTokens ?? 0) : 0;
 	}
 
 	/** Whether `reader` cannot replay the native compaction that the active model reads, nor hold the history behind it. */
@@ -4914,7 +5603,7 @@ export class SessionMaintenance {
 		// turn comes off it at the active model's count. The local floor counts
 		// what `model` itself would be sent: another reader drops the active
 		// model's natively replayed reasoning, a cold session drops its own, and
-		// a reader without image input gets each archive as text.
+		// a reader of text in place of frames gets each archive as text.
 		const providerExcludedTokens = activeExcludedMessage ? this.#tokenizer.countMessage(activeExcludedMessage) : 0;
 		const tokenizerOptions = {
 			nativeHistoryReplay: openAIResponsesReplaysNativeHistory(model, this.#host.providerSessionState),
@@ -4951,7 +5640,9 @@ export class SessionMaintenance {
 				excludedIndex === -1 ? readerMessages : readerMessages.filter((_, index) => index !== excludedIndex);
 			const readerTokens =
 				computeNonMessageTokens(this.#host.nonMessageTokenSource(), tokenizer, this.#host.settings.revision) +
-				tokenizer.countMessages(sentMessages, { excludeEncryptedReasoning: true });
+				tokenizer.countMessages(this.#messagesAsRead(sentMessages, branch, model), {
+					excludeEncryptedReasoning: true,
+				});
 			return readerTokens <= fitBudget;
 		}
 		// Provider usage carries the reasoning the active model's request replayed,
@@ -5020,7 +5711,7 @@ export class SessionMaintenance {
 	 */
 	async #rescueCompactionDeadEnd(
 		signal: AbortSignal,
-		options: { skipElide: boolean; hasProgress: () => boolean },
+		options: { skipElide: boolean; hasProgress: () => boolean; pendingTokens?: number },
 	): Promise<boolean> {
 		if (signal.aborted) return false;
 		// Tier 0 — a snapcompact pass whose just-written frame archive is itself
@@ -5029,9 +5720,10 @@ export class SessionMaintenance {
 		// elide/image tiers below can never shrink it): rebuild the archive at
 		// a threshold-derived frame budget.
 		const frameRescue = await this.#rescueSnapcompactFrameOverflow(
-			this.#host.sessionManager.getBranch(),
+			this.#host.sessionManager.getModelBranch(),
 			resolveMethodSettings(this.#compactionSettings, "snapcompact"),
 			signal,
+			options.pendingTokens,
 		);
 		if (frameRescue !== undefined && options.hasProgress()) return true;
 		let elided = 0;
@@ -5040,7 +5732,7 @@ export class SessionMaintenance {
 		if (!options.skipElide) {
 			try {
 				const result = await this.#host.shake("elide", { config: RESCUE_SHAKE_CONFIG, signal });
-				elided = result.toolResultsDropped + result.blocksDropped;
+				elided = countShakenItems(result);
 				elidedTokens = result.tokensFreed;
 				if (result.artifactId) elideSink = "an artifact";
 				if (elided > 0) {
@@ -5085,6 +5777,40 @@ export class SessionMaintenance {
 		return false;
 	}
 
+	/**
+	 * Save on `result` the retained-prompt budget its rebuild may spend: the largest
+	 * budget, at most `compaction.v2RetainedMessageBudget`, whose block (as
+	 * {@link buildSessionContext} renders it beside the archive) fits `roomTokens`.
+	 * The frames are sized first; the prompts get what they leave under the target.
+	 */
+	#withRetainedPromptBudget(
+		result: snapcompact.CompactionResult,
+		path: readonly SessionEntry[],
+		roomTokens: number,
+	): snapcompact.CompactionResult {
+		const room = Math.floor(roomTokens);
+		const configured = cfgCompactionV2RetainedMessageBudget.get(this.#host.settings);
+		const fits = (budget: number): boolean => {
+			const block = pendingRetainedPromptsBlock(path, result.firstKeptEntryId, budget);
+			return !block || this.#tokenizer.countTokens(block.text) <= room;
+		};
+		// The configured budget fits: nothing to save, and no budget carried from the previous archive either.
+		if (room >= 0 && fits(configured)) {
+			return { ...result, preserveData: withoutRetainedPromptBudget(result.preserveData) };
+		}
+		let budget = Math.max(0, Math.min(configured, room));
+		// The block's real token count drifts from its ~4 chars/token budget and adds
+		// the retained-prompts template; shrink by the overshoot until it fits.
+		for (let attempt = 0; budget > 0; attempt++) {
+			const block = pendingRetainedPromptsBlock(path, result.firstKeptEntryId, budget);
+			if (!block) break;
+			const overshoot = this.#tokenizer.countTokens(block.text) - room;
+			if (overshoot <= 0) break;
+			budget = attempt < 3 ? Math.max(0, budget - overshoot) : 0;
+		}
+		return { ...result, preserveData: { ...result.preserveData, [RETAINED_PROMPT_BUDGET_KEY]: budget } };
+	}
+
 	/** Notice fragment for a dead-end elide tier: what was freed and where it went. */
 	#describeElideRescue(elided: number, tokensFreed: number, sink: string): string {
 		return `elided ${elided} heavy block${elided === 1 ? "" : "s"} (~${tokensFreed.toLocaleString()} tokens) to ${sink}`;
@@ -5103,7 +5829,11 @@ export class SessionMaintenance {
 	 * Returns 0 when not even one frame fits that budget — the rebuild could
 	 * never create headroom, so the caller must not append it.
 	 */
-	#computeSnapcompactRescueMaxFrames(settings: EngineCompactionSettings, keptTailTokens: number): number {
+	#computeSnapcompactRescueMaxFrames(
+		settings: EngineCompactionSettings,
+		keptTailTokens: number,
+		readsText: boolean,
+	): number {
 		const ctxWindow = this.#model?.contextWindow ?? 0;
 		const shape = snapcompact.resolveShape(this.#model, cfgSnapcompactShape.get(this.#host.settings));
 		if (ctxWindow <= 0) return this.#snapcompactFrameHardCap(shape);
@@ -5114,11 +5844,10 @@ export class SessionMaintenance {
 			this.#tokenizer,
 			this.#host.settings.revision,
 		);
-		const edgeCap = snapcompact.geometry(shape).capacity;
-		const textEdgeTokens = Math.ceil((2 * edgeCap * 1.15) / 4);
-		const SUMMARY_TEMPLATE_TOKENS = 2000;
-		const frameBudget = recoveryBandTokens - baseTokens - keptTailTokens - textEdgeTokens - SUMMARY_TEMPLATE_TOKENS;
-		const frameCost = snapcompact.plannedFrameTokens(shape);
+		const frameBudget = recoveryBandTokens - baseTokens - keptTailTokens - snapcompactTextReserveTokens(shape);
+		const frameCost = readsText
+			? archiveTextTokens(snapcompact.geometry(shape).capacity)
+			: snapcompact.plannedFrameTokens(shape);
 		if (frameBudget < frameCost) return 0;
 		// Same hard caps as #computeSnapcompactMaxFrames: a threshold-derived
 		// count above the per-request payload or provider image budget would
@@ -5146,11 +5875,14 @@ export class SessionMaintenance {
 	 * `firstKeptEntryId`, so the kept tail is untouched, and persisting
 	 * through `appendCompaction()` lets the write-time superseded-compaction
 	 * elision drop the stale frame payload from the JSONL automatically.
+	 * `pendingTokens` ({@link #archiveTextPendingTokens}) shares the recovery
+	 * band with the rebuilt context.
 	 */
 	async #rescueSnapcompactFrameOverflow(
 		branchEntries: SessionEntry[],
 		settings: EngineCompactionSettings,
 		signal: AbortSignal,
+		pendingTokens = 0,
 	): Promise<snapcompact.CompactionResult | undefined> {
 		if (signal.aborted) return undefined;
 		// Re-rendering frames needs a vision-capable model, same gate as the
@@ -5187,35 +5919,71 @@ export class SessionMaintenance {
 		const archive = snapcompact.getPreservedArchive(staleEntry.preserveData);
 		if (!archive || archive.frames.length <= 1) return undefined;
 		if (!snapcompact.archiveSourceText(archive)) return undefined;
-		const maxFrames = this.#computeSnapcompactRescueMaxFrames(settings, keptTailTokens);
+		// A reader of the archive's text is sent this archive's frames when it keeps them, and is priced as a
+		// reader of frames then.
+		const readsText = this.#readsArchiveText(archive);
+		let maxFrames = this.#computeSnapcompactRescueMaxFrames(settings, keptTailTokens + pendingTokens, readsText);
 		if (maxFrames < 1 || maxFrames >= archive.frames.length) return undefined;
-
-		let result: snapcompact.CompactionResult;
-		try {
-			result = await this.#rerenderSnapcompactArchive(staleEntry, model, maxFrames);
-		} catch (error) {
-			logger.warn("Dead-end snapcompact frame rescue failed", {
-				error: error instanceof Error ? error.message : String(error),
-			});
-			return undefined;
-		}
-		if (signal.aborted) return undefined;
-		const rebuilt = snapcompact.getPreservedArchive(result.preserveData);
-		if (!rebuilt || rebuilt.frames.length >= archive.frames.length) return undefined;
-		const tokensAfter = this.#projectCompactedContextTokens({
-			summary: result.summary,
-			shortSummary: result.shortSummary,
-			tokensBefore: result.tokensBefore,
-			firstKeptEntryId: result.firstKeptEntryId,
-			preserveData: result.preserveData,
-		});
-		// A text-only rebuild is safe only if the full source fits the recovery target; an unknown window cannot show that.
+		const includeThinking = snapcompact.readerIncludesThinking(model);
 		const ctxWindow = model.contextWindow;
-		if (
-			rebuilt.frames.length === 0 &&
-			(!ctxWindow || tokensAfter > COMPACTION_RECOVERY_BAND * resolveThresholdTokens(ctxWindow, settings))
-		)
-			return undefined;
+		const band = ctxWindow
+			? COMPACTION_RECOVERY_BAND * resolveThresholdTokens(ctxWindow, settings) - pendingTokens
+			: undefined;
+
+		let result: snapcompact.CompactionResult | undefined;
+		let rebuilt: snapcompact.Archive | undefined;
+		let tokensAfter = 0;
+		let evalStateContext: CustomMessage | undefined;
+		for (let render = 0; render < 3; render++) {
+			try {
+				result = await this.#rerenderSnapcompactArchive(staleEntry, model, maxFrames, includeThinking);
+			} catch (error) {
+				logger.warn("Dead-end snapcompact frame rescue failed", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+				return undefined;
+			}
+			if (signal.aborted) return undefined;
+			// The note appended right after the rebuilt entry, counted below; built after each render, since a
+			// kernel can exit while one runs.
+			evalStateContext = this.#host.evalStateContextMessage();
+			rebuilt = snapcompact.getPreservedArchive(result.preserveData);
+			if (!rebuilt || rebuilt.frames.length >= archive.frames.length) return undefined;
+			if (band !== undefined) {
+				// The retained prompts get what the rebuilt archive leaves under the recovery band.
+				const withoutPrompts = this.#projectCompactedContextTokens({
+					summary: result.summary,
+					shortSummary: result.shortSummary,
+					tokensBefore: result.tokensBefore,
+					firstKeptEntryId: result.firstKeptEntryId,
+					preserveData: { ...result.preserveData, [RETAINED_PROMPT_BUDGET_KEY]: 0 },
+					followingMessage: evalStateContext,
+				});
+				result = this.#withRetainedPromptBudget(result, branchEntries, Math.floor(band) - withoutPrompts);
+			}
+			tokensAfter = this.#projectCompactedContextTokens({
+				summary: result.summary,
+				shortSummary: result.shortSummary,
+				tokensBefore: result.tokensBefore,
+				firstKeptEntryId: result.firstKeptEntryId,
+				preserveData: result.preserveData,
+				followingMessage: evalStateContext,
+			});
+			// A reader of the archive's text reads more per frame than the frame's planned price when the middle
+			// foveates into the denser companion shape or the text tokenizes densely (CJK): render again (at most
+			// twice) with the frames the room under the band holds at the measured text per frame.
+			const frames = rebuilt.frames.length;
+			if (render === 2 || !readsText || band === undefined || tokensAfter <= band || frames <= 1) break;
+			maxFrames = Math.min(
+				frames - 1,
+				this.#textFramesThatFit(rebuilt, tokensAfter, band, this.#archiveTextBudget(model)),
+			);
+			if (maxFrames < 1) break;
+		}
+		if (!result || !rebuilt) return undefined;
+		// A text-only rebuild is safe only if the full source fits the recovery target, as is one a reader of the
+		// archive's text reads; an unknown window cannot show that.
+		if ((rebuilt.frames.length === 0 || readsText) && (band === undefined || tokensAfter > band)) return undefined;
 
 		const rebuiltEntryId = this.#host.sessionManager.appendCompaction(
 			result.summary,
@@ -5229,7 +5997,7 @@ export class SessionMaintenance {
 				tokensAfter,
 			},
 		);
-		this.#host.persistEvalStateContext();
+		if (evalStateContext) this.#host.sessionManager.appendMessage(evalStateContext);
 		this.#failedRemoteSpeculation = undefined;
 		const sessionContext = this.#host.buildDisplaySessionContext();
 		this.#host.replaceMessagesFromSessionContext(sessionContext.messages);
@@ -5264,13 +6032,14 @@ export class SessionMaintenance {
 
 	/**
 	 * Re-render `entry`'s snapcompact archive from its kept source text for
-	 * `model`, at most `maxFrames` frames: the reader's frame shape and its
-	 * reasoning policy ({@link snapcompact.readerIncludesThinking}). Local: no model call.
+	 * `model`, at most `maxFrames` frames, in the reader's frame shape, with
+	 * `¶think:` sections kept when `includeThinking`. Local: no model call.
 	 */
 	async #rerenderSnapcompactArchive(
 		entry: CompactionEntry,
 		model: Model,
 		maxFrames: number,
+		includeThinking: boolean,
 	): Promise<snapcompact.CompactionResult> {
 		const details = entry.details as snapcompact.CompactionDetails | undefined;
 		const fileOps = snapcompact.createFileOps();
@@ -5292,7 +6061,7 @@ export class SessionMaintenance {
 				model,
 				...(shapeSetting === "auto" ? {} : { shape: snapcompact.resolveShape(model, shapeSetting) }),
 				maxFrames,
-				includeThinking: snapcompact.readerIncludesThinking(model),
+				includeThinking,
 			},
 		);
 	}
@@ -5309,7 +6078,12 @@ export class SessionMaintenance {
 	 *   archive's no-reasoning view instead.
 	 * - A model that takes no image input would read every frame as an
 	 *   image-omitted placeholder; it gets the archive's kept source as text in
-	 *   place of the frames ({@link snapcompact.viewWithoutFrames}).
+	 *   place of the frames ({@link snapcompact.viewWithoutFrames}), as does a
+	 *   model whose catalog rule says it reads that text better than frames
+	 *   ({@link snapcompact.readerTakesArchiveText}).
+	 * - Frames are drawn in the shape the compacting model reads best; a model
+	 *   that reads another shape best gets them re-rendered in its own shape
+	 *   from the archive's kept source ({@link #viewInShape}).
 	 * Any other model gets the original.
 	 *
 	 * Runs on every model change and before every model call; side requests
@@ -5319,8 +6093,7 @@ export class SessionMaintenance {
 		const model = this.#model;
 		if (!model) return;
 		const reader = archiveReader(model);
-		// The views a scan swapped in were fitted to this model's window (#viewWithoutFrames).
-		const scanKey = `${reader.key}|${model.provider}/${model.id}|${this.#archiveTextBudget(model)}`;
+		const scanKey = this.#summaryScanKey(model, reader);
 		const lists = activeMessages
 			? [this.#host.agent.state.messages, activeMessages]
 			: [this.#host.agent.state.messages];
@@ -5358,6 +6131,12 @@ export class SessionMaintenance {
 		return scan?.key === scanKey && scan.first === list[0] && scan.length <= list.length ? scan.length : 0;
 	}
 
+	/** Key of a summary scan for `reader`: the views it swaps in are fitted to `model`'s window ({@link #viewWithoutFrames})
+	 *  and frame shape ({@link #viewInShape}). */
+	#summaryScanKey(model: Model, reader: ArchiveReader): string {
+		return `${reader.key}|${this.#shapedViewKey(model)}`;
+	}
+
 	/**
 	 * `messages` as `model` reads them: a copy with each snapcompact summary
 	 * swapped for the archive view `model` may read (see
@@ -5379,8 +6158,7 @@ export class SessionMaintenance {
 				if (message.role !== "compactionSummary" || replacements.has(message)) continue;
 				const original = this.#originalSummaries.get(message) ?? message;
 				const wanted =
-					(reader.withoutFrames && mayHoldArchive(original)) ||
-					(reader.excludeThinking && this.#mayReplayThinking(original))
+					mayHoldArchive(original) || (reader.excludeThinking && this.#mayReplayThinking(original))
 						? await this.#readerSummary(original, model, reader)
 						: original;
 				if (wanted !== message) replacements.set(message, wanted);
@@ -5398,27 +6176,26 @@ export class SessionMaintenance {
 		if (snapcompact.summaryIncludesThinking(message.summary)) return true;
 		if (!mayHoldArchive(message)) return false;
 		const known = this.#replaysThinking.get(message);
-		if (typeof known === "boolean") return known;
-		const branch = this.#host.sessionManager.getBranchView();
-		if (known === branch) return false;
-		const entry = this.#archiveEntry(message, branch);
-		const archive = entry && snapcompact.getPreservedArchive(entry.preserveData);
-		if (!archive) {
-			this.#replaysThinking.set(message, branch);
-			return false;
-		}
-		const replays = snapcompact.archiveIncludesThinking(message.summary, archive);
+		if (known !== undefined) return known;
+		const entry = this.#archiveEntry(message, this.#host.sessionManager.getBranchView());
+		if (!entry) return false;
+		const replays = snapcompact.archiveIncludesThinking(
+			message.summary,
+			snapcompact.getPreservedArchive(entry.preserveData)!,
+		);
 		this.#replaysThinking.set(message, replays);
 		return replays;
 	}
 
 	/**
 	 * `messages`, rebuilt from `entries`, with each snapcompact summary in the form
-	 * `model` (the active model by default) reads when it takes no image input,
-	 * the way {@link renderArchiveForModel} will send it, so a local count
-	 * measures that request; for a reader with image input, a text copy goes back
-	 * to its original frames. Synchronous: the no-reasoning frames of an image
-	 * reader are left to {@link messagesForModel}.
+	 * `model` (the active model by default) reads when it reads text in place of
+	 * frames, the way {@link renderArchiveForModel} will send it, so a local count
+	 * measures that request; for a reader of frames, a text copy goes back
+	 * to its original frames, or to its re-shaped view once one is rendered for
+	 * `model` ({@link #viewInShape}). Synchronous: the no-reasoning frames of an
+	 * image reader, and re-shaped ones not rendered yet, are left to
+	 * {@link messagesForModel}.
 	 */
 	#messagesAsRead(
 		messages: AgentMessage[],
@@ -5427,6 +6204,7 @@ export class SessionMaintenance {
 	): AgentMessage[] {
 		if (!model) return messages;
 		const reader = archiveReader(model);
+		const settled = reader.withoutFrames ? undefined : this.#settledShapedViews.get(this.#shapedViewKey(model));
 		let read: AgentMessage[] | undefined;
 		messages.forEach((message, index) => {
 			if (message.role !== "compactionSummary") return;
@@ -5436,8 +6214,12 @@ export class SessionMaintenance {
 				const entry = this.#archiveEntry(original, entries);
 				const view = entry && this.#viewWithoutFrames(entry, reader, model);
 				wanted = view ? this.#readerMessage(original, view, reader) : original;
-			} else if (!reader.withoutFrames && this.#textCopies.has(message)) {
-				wanted = original;
+			} else if (!reader.withoutFrames) {
+				// A copy redrawn for another reader goes back to the original unless this reader has its own.
+				const entry = settled && mayHoldArchive(original) ? this.#archiveEntry(original, entries) : undefined;
+				const slot = entry && settled?.get(entry);
+				if (slot) wanted = slot.message ??= this.#readerMessage(original, slot.view, reader, true);
+				else if (this.#redrawnCopies.has(message)) wanted = original;
 			}
 			if (wanted === message) return;
 			read ??= messages.slice();
@@ -5446,10 +6228,12 @@ export class SessionMaintenance {
 		return read ?? messages;
 	}
 
-	/** The compaction entry among `entries` whose snapcompact archive `message` was built from. */
+	/** The compaction entry among `entries` whose snapcompact archive `message` was built from; an entry list
+	 *  without one is scanned once. */
 	#archiveEntry(message: CompactionSummaryMessage, entries: readonly SessionEntry[]): CompactionEntry | undefined {
 		const cached = this.#summaryEntries.get(message);
 		if (cached) return cached;
+		if (this.#archivelessSummaries.get(message) === entries) return undefined;
 		const entry = entries.findLast(
 			(entry): entry is CompactionEntry =>
 				entry.type === "compaction" &&
@@ -5458,6 +6242,7 @@ export class SessionMaintenance {
 				snapcompact.getPreservedArchive(entry.preserveData) !== undefined,
 		);
 		if (entry) this.#summaryEntries.set(message, entry);
+		else this.#archivelessSummaries.set(message, entries);
 		return entry;
 	}
 
@@ -5470,9 +6255,15 @@ export class SessionMaintenance {
 		const entry = this.#archiveEntry(message, this.#host.sessionManager.getBranchView());
 		let view: snapcompact.ArchiveView | undefined;
 		if (entry) {
-			view = reader.withoutFrames
-				? this.#viewWithoutFrames(entry, reader, model)
-				: await this.#viewWithoutThinking(entry, model);
+			if (reader.withoutFrames) {
+				view = this.#viewWithoutFrames(entry, reader, model);
+			} else {
+				if (reader.excludeThinking && this.#mayReplayThinking(message)) {
+					view = await this.#viewWithoutThinking(entry, model);
+				}
+				const shaped = await this.#viewInShape(entry, model, view?.archive);
+				if (shaped) return this.#readerMessage(message, shaped, reader, true);
+			}
 		} else if (reader.excludeThinking && snapcompact.summaryIncludesThinking(message.summary)) {
 			// No archive behind it (e.g. archive text a summarizer folded into a plain
 			// summary): scrub the summary text itself and keep no blocks.
@@ -5489,6 +6280,7 @@ export class SessionMaintenance {
 		message: CompactionSummaryMessage,
 		view: snapcompact.ArchiveView,
 		reader: ArchiveReader,
+		redrawn = reader.withoutFrames,
 	): CompactionSummaryMessage {
 		let cache = this.#readerSummaries.get(message);
 		if (!cache) {
@@ -5497,6 +6289,7 @@ export class SessionMaintenance {
 		}
 		const cached = cache.get(reader.key);
 		if (cached?.view === view) return cached.message;
+		// The view replaces only the archive; the retained prompts travel in `retainedPrompts`, untouched.
 		const blocks = this.#host.sessionManager.snapcompactHistoryBlocks(view.archive);
 		const images = blocks.filter(block => block.type === "image");
 		const readerMessage: CompactionSummaryMessage = {
@@ -5507,12 +6300,12 @@ export class SessionMaintenance {
 		};
 		cache.set(reader.key, { view, message: readerMessage });
 		this.#originalSummaries.set(readerMessage, message);
-		if (reader.withoutFrames) this.#textCopies.add(readerMessage);
+		if (redrawn) this.#redrawnCopies.add(readerMessage);
 		return readerMessage;
 	}
 
 	/**
-	 * Tokens of archive text a reader without image input gets in `model`'s
+	 * Tokens of archive text a reader of text in place of frames gets in `model`'s
 	 * window: the share snapcompact sizes an imaged archive to
 	 * ({@link SNAPCOMPACT_POST_COMPACTION_TARGET} of its compaction threshold),
 	 * so an archive built for a larger window still leaves the reader room to
@@ -5526,10 +6319,11 @@ export class SessionMaintenance {
 	}
 
 	/**
-	 * `entry`'s archive as `model`, a reader without image input, reads it
+	 * `entry`'s archive as `model`, a reader of text in place of frames, reads it
 	 * ({@link snapcompact.viewWithoutFrames}), derived from its kept source once
-	 * per entry, reader and budget; `undefined` when that is the original. Text
-	 * past {@link #archiveTextBudget} loses its middle.
+	 * per entry, reader and budget; `undefined` when that is the original, or when
+	 * the reader keeps the frames ({@link keepsFrames}). Text past
+	 * {@link #archiveTextBudget} loses its middle.
 	 */
 	#viewWithoutFrames(
 		entry: CompactionEntry,
@@ -5546,6 +6340,10 @@ export class SessionMaintenance {
 		let view = views.get(key);
 		if (view === undefined) {
 			const archive = snapcompact.getPreservedArchive(entry.preserveData)!;
+			if (keepsFrames(reader, archive)) {
+				views.set(key, null);
+				return undefined;
+			}
 			const options = { includeThinking: !reader.excludeThinking };
 			let unfolded = snapcompact.viewWithoutFrames(entry.summary, archive, options);
 			// The original too: a frameless archive was sized for the window that compacted.
@@ -5604,11 +6402,7 @@ export class SessionMaintenance {
 		}
 		let view: snapcompact.ArchiveView;
 		try {
-			const result = await this.#rerenderSnapcompactArchive(entry, model, archive.frames.length);
-			const rendered = snapcompact.getPreservedArchive(result.preserveData);
-			if (!rendered) throw new Error("The re-render produced no archive");
-			// A summary an extension wrote keeps its own words, without reasoning.
-			view = { summary: snapcompact.viewSummary(entry.summary, result.summary, true), archive: rendered };
+			view = await this.#rerenderedView(entry, model, archive.frames.length, false);
 		} catch (error) {
 			logger.warn("Snapcompact archive render without reasoning failed; reading its text without frames", {
 				error: error instanceof Error ? error.message : String(error),
@@ -5630,6 +6424,146 @@ export class SessionMaintenance {
 			});
 		}
 		return view;
+	}
+
+	/**
+	 * `entry`'s archive re-rendered for `model` ({@link #rerenderSnapcompactArchive})
+	 * as the view it reads; throws when the render fails. A summary an extension
+	 * wrote keeps its own words, without reasoning unless `includeThinking`.
+	 */
+	async #rerenderedView(
+		entry: CompactionEntry,
+		model: Model,
+		maxFrames: number,
+		includeThinking: boolean,
+	): Promise<snapcompact.ArchiveView> {
+		const result = await this.#rerenderSnapcompactArchive(entry, model, maxFrames, includeThinking);
+		const rendered = snapcompact.getPreservedArchive(result.preserveData);
+		if (!rendered) throw new Error("The re-render produced no archive");
+		return { summary: snapcompact.viewSummary(entry.summary, result.summary, !includeThinking), archive: rendered };
+	}
+
+	/** What decides `model`'s re-shaped views: its wire, identity, reasoning policy, configured shape, the shape
+	 *  setting, the catalog rules in force (a provider registered later can change its shape or dense cutoff) and
+	 *  its budgets. */
+	#shapedViewKey(model: Model): string {
+		const shapeSetting = cfgSnapcompactShape.get(this.#host.settings);
+		return `reader|${model.api}|${model.provider}/${model.id}|${snapcompact.readerIncludesThinking(model)}|${JSON.stringify(model.snapcompactShape ?? null)}|${shapeSetting}|${cascadeRulesRevision()}|${this.#archiveTextBudget(model)}|${snapcompact.frameDataBytesBudget(model)}|${snapcompact.providerFrameBudget(model)}`;
+	}
+
+	/**
+	 * `entry`'s archive as `model` reads it after re-rendering it from its kept
+	 * source in the frame shape it reads best ({@link snapcompact.resolveShapeForText}),
+	 * at most the frames its budgets and its archive share of the window hold,
+	 * when the frames it would otherwise read (`shown`, else the original) are
+	 * drawn in another shape ({@link #renderInShape}), or as text within its
+	 * budget when no frames of the source can be drawn. `undefined` when they
+	 * are not, when the archive keeps no whole source (none, or one older
+	 * persistence cut short: re-rendering it would drop history the frames
+	 * hold), when not one frame fits the window share (the frames stay, as for
+	 * a reader of their shape), or when the render fails. Rendered once per
+	 * shape, frame cap and reasoning policy; decided once per
+	 * {@link #shapedViewKey}.
+	 */
+	async #viewInShape(
+		entry: CompactionEntry,
+		model: Model,
+		shown: snapcompact.Archive | undefined,
+	): Promise<snapcompact.ArchiveView | undefined> {
+		let views = this.#shapedViews.get(entry);
+		if (!views) {
+			views = new Map();
+			this.#shapedViews.set(entry, views);
+		}
+		const readerKey = this.#shapedViewKey(model);
+		let view = views.get(readerKey);
+		if (!view) {
+			const archive = snapcompact.getPreservedArchive(entry.preserveData)!;
+			// The legend declares reasoning scopes only when the reader keeps them and the archive has them.
+			const includeThinking =
+				snapcompact.readerIncludesThinking(model) && snapcompact.archiveIncludesThinking(entry.summary, archive);
+			// What the re-render draws, as compaction builds it for this reader. A source older persistence cut
+			// short lost its newest end, which the frames still hold.
+			const source =
+				archive.text && !isPersistenceTruncatedString(archive.text)
+					? snapcompact.renderabilityProbeText("", entry.preserveData, entry.summary, includeThinking)
+					: undefined;
+			const shape = source
+				? snapcompact.resolveShapeForText(source, model, cfgSnapcompactShape.get(this.#host.settings))
+				: undefined;
+			const textBudget = this.#archiveTextBudget(model);
+			const maxFrames =
+				shape &&
+				!snapcompact.archiveInShape(shown ?? archive, shape, model, data =>
+					this.#host.sessionManager.resolveFrameData(data),
+				)
+					? Math.min(
+							this.#snapcompactFrameHardCap(shape, model),
+							textBudget === undefined
+								? Number.POSITIVE_INFINITY
+								: Math.floor(
+										(textBudget - snapcompactTextReserveTokens(shape)) /
+											snapcompact.plannedFrameTokens(shape),
+									),
+						)
+					: 0;
+			if (!source || !shape || maxFrames < 1) {
+				view = Promise.resolve(null);
+			} else {
+				let renders = this.#shapedRenders.get(entry);
+				if (!renders) {
+					renders = new Map();
+					this.#shapedRenders.set(entry, renders);
+				}
+				const dense = snapcompact.denseCompanion(shape, model);
+				// The render resolves its shapes again after an await: a render begun under other rules is never reused.
+				const renderKey = `${includeThinking}|${maxFrames}|${JSON.stringify(shape)}|${JSON.stringify(dense)}|${cascadeRulesRevision()}`;
+				let render = renders.get(renderKey);
+				if (!render) {
+					render = this.#renderInShape(entry, source, model, maxFrames, includeThinking);
+					renders.set(renderKey, render);
+				}
+				// A source no frames can draw reads as text within this reader's own budget, as compaction falls back
+				// to text; a failed render leaves the frames it has.
+				view = render.then(outcome =>
+					outcome === "failed"
+						? null
+						: outcome === "undrawable"
+							? (this.#viewWithoutFrames(entry, archiveReader(model), model) ?? null)
+							: outcome,
+				);
+			}
+			views.set(readerKey, view);
+		}
+		const settled = await view;
+		if (!settled) return undefined;
+		let settledViews = this.#settledShapedViews.get(readerKey);
+		if (!settledViews) {
+			settledViews = new WeakMap();
+			this.#settledShapedViews.set(readerKey, settledViews);
+		}
+		if (settledViews.get(entry)?.view !== settled) settledViews.set(entry, { view: settled });
+		return settled;
+	}
+
+	/** {@link #rerenderedView} for {@link #viewInShape}, as a {@link ShapedRender}. */
+	async #renderInShape(
+		entry: CompactionEntry,
+		source: string,
+		model: Model,
+		maxFrames: number,
+		includeThinking: boolean,
+	): Promise<ShapedRender> {
+		try {
+			if (!(await snapcompact.scanRenderability(source)).isSafe) return "undrawable";
+			const view = await this.#rerenderedView(entry, model, maxFrames, includeThinking);
+			return view.archive.frames.length > 0 ? view : "undrawable";
+		} catch (error) {
+			logger.warn("Snapcompact archive render in the reader's frame shape failed; sending the frames it has", {
+				error: error instanceof Error ? error.message : String(error),
+			});
+			return "failed";
+		}
 	}
 
 	/**
@@ -5678,6 +6612,14 @@ export class SessionMaintenance {
 			 * configured order, with no fallback to another method if the commit fails.
 			 */
 			bridgeSpeculation?: ArmedSpeculation;
+			/** Explicit ordered methods overriding `methodOrder` / `idleMethodOrder` for this pass. */
+			methodsOverride?: CompactionMethod[];
+			/** Followup query forwarded to query-aware methods (`spotlight`, `smolscan`). */
+			followupQuery?: string;
+			/** Whether an idle pass came from the immediate timer or deferred cold resumption. */
+			idleTrigger?: IdleCompactionTrigger;
+			/** Earlier method in this pass that fell back to the current method (for the idle marker). */
+			fallbackFromMethod?: CompactionMethod;
 		} = {},
 	): Promise<CompactionCheckResult> {
 		const compactionSettings = this.#compactionSettings;
@@ -5701,8 +6643,29 @@ export class SessionMaintenance {
 		// were being persisted), drop the stale request rather than fall through
 		// to ordinary summary compaction: no summary-provider request was agreed.
 		if (explicitNewContextRequest) return COMPACTION_CHECK_NONE;
-		const methods = resolveCompactionMethodOrder(compactionSettings.methodOrder);
+		const methods =
+			options.methodsOverride ??
+			resolveCompactionMethodOrder(
+				reason === "idle" ? compactionSettings.idleMethodOrder : compactionSettings.methodOrder,
+			);
 		if (methods.length === 0) return COMPACTION_CHECK_NONE;
+		// Whether a method after `index` can still run for this reason on the live model; `skip` excludes one kind.
+		const availability = this.#availability();
+		const laterMethodUsable = (index: number, skip?: CompactionMethod) =>
+			methods
+				.slice(index + 1)
+				.some(
+					next =>
+						next !== skip &&
+						isCompactionMethodUsable(
+							next,
+							reason,
+							this.#model,
+							compactionSettings,
+							options.excludeMediaMethods === true,
+							availability,
+						),
+				);
 		const generation = this.#host.promptGeneration();
 		const terminalTextAnswer =
 			options.terminalTextAnswer ?? isTerminalTextAssistantAnswer(this.#host.findLastAssistantMessage());
@@ -5723,6 +6686,7 @@ export class SessionMaintenance {
 					this.#model,
 					compactionSettings,
 					options.excludeMediaMethods === true,
+					availability,
 				)
 			)
 				continue;
@@ -5733,17 +6697,7 @@ export class SessionMaintenance {
 				candidate === "remote" &&
 				liveModel &&
 				this.#remoteSpeculationFailed(liveModel) &&
-				methods
-					.slice(index + 1)
-					.some(next =>
-						isCompactionMethodUsable(
-							next,
-							reason,
-							liveModel,
-							compactionSettings,
-							options.excludeMediaMethods === true,
-						),
-					)
+				laterMethodUsable(index)
 			) {
 				logger.debug("Skipping remote compaction after a failed speculative attempt", {
 					model: `${liveModel.provider}/${liveModel.id}`,
@@ -5769,15 +6723,16 @@ export class SessionMaintenance {
 		// only when settings/model changed since arming) never overrides it.
 		const claimedSpec =
 			bridgeSpec ?? this.#claimArmedSpeculation(options.triggerContextTokens, options.pendingContextTokens);
-		const armedSpec = method === "snapcompact" ? undefined : claimedSpec;
+		const armedSpec = method === "snapcompact" || method === "smolscan" ? undefined : claimedSpec;
 
 		const effectiveSettings = resolveMethodSettings(compactionSettings, method);
 		const fallbackFromShake = options.fallbackFromShake === true;
-		// Shake runs inline (cheap, no remote LLM). If it cannot recover enough
-		// context, resume from the next configured method instead of hardcoding a
-		// context-full summary.
-		if (method === "shake" && !armedSpec) {
+		// Shake and Spotlight trim inline (no remote summary LLM). If they cannot
+		// recover enough context, resume from the next configured method instead of
+		// hardcoding a context-full summary.
+		if ((method === "shake" || method === "spotlight") && !armedSpec) {
 			const outcome = await this.#runAutoShake(
+				method,
 				reason,
 				willRetry,
 				generation,
@@ -5786,15 +6741,43 @@ export class SessionMaintenance {
 				options.triggerContextTokens,
 				suppressContinuation,
 				options.detachPostCommit === true,
+				options.followupQuery,
+				options.idleTrigger,
+				options.fallbackFromMethod,
 			);
 			if (outcome !== "fallback") return outcome;
 			return await this.runAutoCompaction(reason, willRetry, {
 				...options,
 				methodIndex: methodIndex + 1,
 				fallbackFromShake: true,
+				fallbackFromMethod: options.fallbackFromMethod ?? method,
 			});
 		}
 
+		// Smolscan uses the @smol model to extract and mark key turns verbatim.
+		if (method === "smolscan" && !armedSpec) {
+			const outcome = await this.#runAutoSmolscan(
+				reason,
+				willRetry,
+				generation,
+				shouldAutoContinue,
+				terminalTextAnswer,
+				suppressContinuation,
+				options.detachPostCommit === true,
+				options.followupQuery,
+				options.pendingContextTokens,
+				options.idleTrigger,
+				options.fallbackFromMethod,
+			);
+			if (outcome !== "fallback") return outcome;
+			return await this.runAutoCompaction(reason, willRetry, {
+				...options,
+				methodIndex: methodIndex + 1,
+				fallbackFromMethod: options.fallbackFromMethod ?? method,
+			});
+		}
+
+		const emitAuto = this.#autoCompactionEmitter(armedSpec?.method ?? method, options.idleTrigger);
 		const action: "context-full" | "handoff" | "snapcompact" | "remote" =
 			armedSpec?.action ??
 			(method === "remote"
@@ -5814,8 +6797,7 @@ export class SessionMaintenance {
 		try {
 			// Install the controller before announcing the pass so new input
 			// waits for the context rewrite instead of entering the live loop.
-			const startEvent = { type: "auto_compaction_start" as const, reason, action };
-			await this.#emitLifecycleEvent(startEvent, false);
+			await emitAuto({ type: "auto_compaction_start", reason, action }, false);
 			if (armedSpec) {
 				// A background speculation already produced this compaction's
 				// summary; splice it in instead of paying for a blocking
@@ -5857,7 +6839,10 @@ export class SessionMaintenance {
 					terminalTextAnswer,
 					suppressContinuation,
 					fallbackFromShake,
+					idleTrigger: options.idleTrigger,
+					fallbackFromMethod: options.fallbackFromMethod,
 					detachPostCommit: options.detachPostCommit === true,
+					pendingContextTokens: options.pendingContextTokens,
 					autoCompactionSignal,
 					onCommitted: () => {
 						compactionCommitted = true;
@@ -5866,7 +6851,7 @@ export class SessionMaintenance {
 			}
 
 			if (!this.#model) {
-				await this.#emitLifecycleEvent(
+				await emitAuto(
 					{
 						type: "auto_compaction_end",
 						action,
@@ -5882,7 +6867,7 @@ export class SessionMaintenance {
 
 			const availableModels = this.#host.modelRegistry.getAvailable();
 			if (availableModels.length === 0) {
-				await this.#emitLifecycleEvent(
+				await emitAuto(
 					{
 						type: "auto_compaction_end",
 						action,
@@ -5896,7 +6881,7 @@ export class SessionMaintenance {
 				return COMPACTION_CHECK_NONE;
 			}
 
-			const pathEntries = this.#host.sessionManager.getBranch();
+			const pathEntries = this.#host.sessionManager.getModelBranch();
 
 			let pathEntriesForCompaction = pathEntries;
 			let preparation = prepareCompaction(pathEntriesForCompaction, effectiveSettings, this.#model, this.#tokenizer);
@@ -5931,24 +6916,28 @@ export class SessionMaintenance {
 				let frameRescueResult: snapcompact.CompactionResult | undefined;
 				let frameRescueCreatedHeadroom = false;
 				if (reason !== "idle") {
+					const pendingTokens = this.#archiveTextPendingTokens(options.pendingContextTokens);
 					frameRescueResult = await this.#rescueSnapcompactFrameOverflow(
 						pathEntriesForCompaction,
 						effectiveSettings,
 						autoCompactionSignal,
+						pendingTokens,
 					);
 					if (frameRescueResult) {
 						rescueRewroteHistory = true;
-						pathEntriesForCompaction = this.#host.sessionManager.getBranch();
+						pathEntriesForCompaction = this.#host.sessionManager.getModelBranch();
+						// A rescue for a reader of the archive's text already fits the pending prompt in the band.
 						frameRescueCreatedHeadroom = this.#compactionCreatedHeadroom();
 					}
 					if (!frameRescueCreatedHeadroom) {
 						await this.#rescueCompactionDeadEnd(autoCompactionSignal, {
 							skipElide: fallbackFromShake,
+							pendingTokens,
 							hasProgress: () => {
 								// Only reached when a tier actually freed something, so the
 								// branch has been rewritten either way.
 								rescueRewroteHistory = true;
-								pathEntriesForCompaction = this.#host.sessionManager.getBranch();
+								pathEntriesForCompaction = this.#host.sessionManager.getModelBranch();
 								preparation = prepareCompaction(
 									pathEntriesForCompaction,
 									effectiveSettings,
@@ -5990,13 +6979,16 @@ export class SessionMaintenance {
 					// compaction entry — surface it as a real (non-skipped) result so
 					// the TUI rebuilds the transcript instead of treating the pass as
 					// a benign no-op.
-					await this.#emitLifecycleEvent(
+					const emitRescue = frameRescueResult
+						? this.#autoCompactionEmitter("snapcompact", options.idleTrigger)
+						: emitAuto;
+					await emitRescue(
 						{
 							type: "auto_compaction_end",
 							action,
 							result: frameRescueResult && {
 								...frameRescueResult,
-								preserveData: snapcompact.stripPreservedArchive(frameRescueResult.preserveData),
+								preserveData: stripSnapcompactState(frameRescueResult.preserveData),
 							},
 							aborted: false,
 							willRetry: false,
@@ -6058,7 +7050,7 @@ export class SessionMaintenance {
 						phase: options.phase,
 						triggerContextTokens: options.triggerContextTokens,
 					});
-					await this.#emitLifecycleEvent(
+					await emitAuto(
 						{
 							type: "auto_compaction_end",
 							action,
@@ -6097,7 +7089,7 @@ export class SessionMaintenance {
 					signal: autoCompactionSignal,
 				});
 				if (autoCompactionSignal.aborted) {
-					await this.#emitLifecycleEvent(
+					await emitAuto(
 						{
 							type: "auto_compaction_end",
 							action,
@@ -6113,7 +7105,7 @@ export class SessionMaintenance {
 					logger.warn("Auto-handoff returned no document; trying next preferred compaction method", {
 						reason,
 					});
-					await this.#emitLifecycleEvent(
+					await emitAuto(
 						{
 							type: "auto_compaction_end",
 							action,
@@ -6152,7 +7144,10 @@ export class SessionMaintenance {
 			let snapcompactBlocker: string | undefined;
 			if (action === "snapcompact" && compactionPrep.kind !== "fromHook") {
 				const snapcompactIncludeThinking = snapcompact.readerIncludesThinking(this.#model);
-				const renderScan = this.#snapcompactPreflight(
+				// The scanned shape and frame cap belong to the model they were sized for; the preflight's
+				// font scan and the yield below both let a model switch land.
+				const scannedModel = this.#model;
+				const renderScan = await this.#snapcompactPreflight(
 					preparation,
 					snapcompactIncludeThinking,
 					cfgSnapcompactShape.get(this.#host.settings),
@@ -6175,8 +7170,6 @@ export class SessionMaintenance {
 							"snapcompact: kept history alone exceeds the context budget; trying the next preferred compaction method.";
 					} else {
 						// The preflight and the render each block the loop for a long history; let it breathe between them.
-						// The yield lets a model switch land, and the scanned shape and frame cap belong to the model they were sized for.
-						const scannedModel = this.#model;
 						await Bun.sleep(0);
 						if (this.#model !== scannedModel) {
 							logger.warn("Snapcompact skipped: the active model changed during preflight", {
@@ -6283,20 +7276,8 @@ export class SessionMaintenance {
 								// With no later summarizing method to try, a reducing archive that
 								// fits the window still beats sending the whole history. Shake does
 								// not count: it only elides what it finds and may drop nothing.
-								const laterMethodUsable = methods
-									.slice(methodIndex + 1)
-									.some(
-										next =>
-											next !== "shake" &&
-											isCompactionMethodUsable(
-												next,
-												reason,
-												this.#model,
-												compactionSettings,
-												options.excludeMediaMethods === true,
-											),
-									);
-								if (laterMethodUsable || projected + pendingTokens > budget) {
+								const laterSummaryUsable = laterMethodUsable(methodIndex, "shake");
+								if (laterSummaryUsable || projected + pendingTokens > budget) {
 									snapcompactBlocker =
 										"snapcompact could not leave room under the compaction trigger; trying the next preferred compaction method.";
 									snapcompactResult = undefined;
@@ -6313,7 +7294,7 @@ export class SessionMaintenance {
 				}
 				if (snapcompactBlocker) {
 					this.#host.emitNotice("warning", snapcompactBlocker, "compaction");
-					await this.#emitLifecycleEvent(
+					await emitAuto(
 						{
 							type: "auto_compaction_end",
 							action,
@@ -6377,12 +7358,30 @@ export class SessionMaintenance {
 				for (let candidateIndex = 0; candidateIndex < candidates.length; candidateIndex++) {
 					const candidate = candidates[candidateIndex];
 					const hasMoreCandidates = candidateIndex < candidates.length - 1;
+					const hasMoreMethods = methodIndex + 1 < methods.length;
 					const apiKey = await this.#host.modelRegistry.getApiKey(candidate, this.#host.sessionId());
 					if (!apiKey) continue;
 					throwIfNativeCompactionFailureBlocks(nativeCompactionFailure, candidate, preparation.settings);
 
 					let attempt = 0;
 					while (true) {
+						let summaryProviderRetried = false;
+						// Only the last candidate of the last method owns summary retries. Other
+						// candidates keep the outer loop's existing fallback behavior. The policy
+						// uses the existing retry knobs exactly, replacing rather than multiplying
+						// the outer provider-retry budget once an inner retry actually runs.
+						const summaryRetry: SummaryOptions["oneshotRetry"] =
+							method === "soft" && retrySettings.enabled && !hasMoreCandidates && !hasMoreMethods
+								? {
+										maxAttempts: retrySettings.maxRetries + 1,
+										baseDelayMs: retrySettings.baseDelayMs,
+										maxDelayMs:
+											retrySettings.maxDelayMs === 0 ? Number.MAX_SAFE_INTEGER : retrySettings.maxDelayMs,
+										onRetry: () => {
+											summaryProviderRetried = true;
+										},
+									}
+								: false;
 						try {
 							const convertToLlm = await this.#summaryConvertToLlm(preparation, candidate, autoCompactionSignal);
 							compactResult = await compact(
@@ -6399,11 +7398,10 @@ export class SessionMaintenance {
 									...this.#sessionSummaryOptions(candidate, convertToLlm, telemetry),
 									initiatorOverride: "agent",
 									codexCompaction,
-									// This loop already retries the whole compaction attempt on
-									// transient errors, so the summarization oneshots must not
-									// retry too — the budgets would multiply and each outer
-									// wait would stack on top of an inner backoff.
-									oneshotRetry: false,
+									// On the final soft fallback, split summaries recover independently: a failed
+									// prefix does not repeat a successful history request. Other fallbacks and
+									// errors deferred by the inner policy remain owned by this outer loop.
+									oneshotRetry: summaryRetry,
 									// The default transport, wrapped so every provider attempt is journaled.
 									completeImpl: async (requestModel, requestContext, requestOptions) => {
 										const message = await completeSimple(requestModel, requestContext, requestOptions);
@@ -6450,6 +7448,24 @@ export class SessionMaintenance {
 								break;
 							}
 
+							// A native transport that retries transient failures itself already
+							// spent that budget; replaying the request multiplies it while the
+							// next usable method waits (#21885). A single-shot transport, or
+							// remote with no usable method after it, keeps the retry below.
+							if (
+								error instanceof NativeCompactionError &&
+								error.transportRetried &&
+								laterMethodUsable(methodIndex)
+							) {
+								logger.warn("Provider-native auto-compaction failed, advancing to the next method", {
+									error: message,
+									model: `${candidate.provider}/${candidate.id}`,
+								});
+								nativeCompactionFailure ??= { error, provider: candidate.provider };
+								lastError = nativeCompactionFailure.error;
+								break;
+							}
+
 							const retryAfterMs = this.#host.parseRetryAfterMsFromError(message);
 							// An input the summarizer cannot fit is deterministic: the same
 							// prompt fails identically every attempt, so the retry budget is
@@ -6458,6 +7474,7 @@ export class SessionMaintenance {
 							// transient/usage-limit arms, which a provider blob can trip on
 							// coincidence alone.
 							const shouldRetry =
+								!summaryProviderRetried &&
 								retrySettings.enabled &&
 								attempt < retrySettings.maxRetries &&
 								!AIError.is(id, AIError.Flag.ContextOverflow) &&
@@ -6582,34 +7599,24 @@ export class SessionMaintenance {
 					branchTokensBefore,
 					effectiveTokensBefore,
 				});
-				const laterMethodUsable = methods
-					.slice(methodIndex + 1)
-					.some(next =>
-						isCompactionMethodUsable(
-							next,
-							reason,
-							this.#model,
-							compactionSettings,
-							options.excludeMediaMethods === true,
-						),
-					);
-				const noReductionMessage = laterMethodUsable
+				const laterUsable = laterMethodUsable(methodIndex);
+				const noReductionMessage = laterUsable
 					? `${action} compaction would not reduce context; trying the next preferred compaction method.`
 					: `${action} compaction would not reduce context.`;
 				this.#host.emitNotice("warning", noReductionMessage, "compaction");
-				await this.#emitLifecycleEvent(
+				await emitAuto(
 					{
 						type: "auto_compaction_end",
 						action,
 						result: undefined,
 						aborted: false,
 						willRetry: false,
-						skipped: !laterMethodUsable,
+						skipped: !laterUsable,
 						errorMessage: noReductionMessage,
 					},
 					options.detachPostCommit === true,
 				);
-				if (laterMethodUsable) {
+				if (laterUsable) {
 					return await this.runAutoCompaction(reason, willRetry, {
 						...options,
 						methodIndex: methodIndex + 1,
@@ -6642,7 +7649,10 @@ export class SessionMaintenance {
 				terminalTextAnswer,
 				suppressContinuation,
 				fallbackFromShake,
+				idleTrigger: options.idleTrigger,
+				fallbackFromMethod: options.fallbackFromMethod,
 				detachPostCommit: options.detachPostCommit === true,
+				pendingContextTokens: options.pendingContextTokens,
 				autoCompactionSignal,
 				onCommitted: () => {
 					compactionCommitted = true;
@@ -6650,7 +7660,7 @@ export class SessionMaintenance {
 			});
 		} catch (error) {
 			if (autoCompactionSignal.aborted) {
-				await this.#emitLifecycleEvent(
+				await emitAuto(
 					{
 						type: "auto_compaction_end",
 						action,
@@ -6674,7 +7684,7 @@ export class SessionMaintenance {
 					method,
 					error: errorMessage,
 				});
-				await this.#emitLifecycleEvent(
+				await emitAuto(
 					{
 						type: "auto_compaction_end",
 						action,
@@ -6690,7 +7700,7 @@ export class SessionMaintenance {
 					methodIndex: methodIndex + 1,
 				});
 			}
-			await this.#emitLifecycleEvent(
+			await emitAuto(
 				{
 					type: "auto_compaction_end",
 					action,
@@ -6727,7 +7737,7 @@ export class SessionMaintenance {
 		codexCompaction: CodexCompactionContext | undefined;
 		method: CompactionMethod | undefined;
 		providerReplayThroughEntryId?: string;
-		action: "context-full" | "handoff" | "snapcompact" | "remote";
+		action: "context-full" | "handoff" | "snapcompact" | "remote" | "smolscan";
 		reason: "overflow" | "threshold" | "idle" | "incomplete";
 		willRetry: boolean;
 		generation: number;
@@ -6735,13 +7745,18 @@ export class SessionMaintenance {
 		terminalTextAnswer: boolean;
 		suppressContinuation: boolean;
 		fallbackFromShake: boolean;
+		idleTrigger?: IdleCompactionTrigger;
+		fallbackFromMethod?: CompactionMethod;
 		detachPostCommit: boolean;
 		autoCompactionSignal: AbortSignal;
 		onCommitted: () => void;
+		/** A pre-prompt pass's prompt, not yet in the session. */
+		pendingContextTokens?: number;
 	}): Promise<CompactionCheckResult> {
 		const { action, reason, willRetry, detachPostCommit, autoCompactionSignal } = args;
+		const emitAuto = this.#autoCompactionEmitter(args.method, args.idleTrigger);
 		if (autoCompactionSignal.aborted) {
-			await this.#emitLifecycleEvent(
+			await emitAuto(
 				{
 					type: "auto_compaction_end",
 					action,
@@ -6770,13 +7785,28 @@ export class SessionMaintenance {
 			detachExtensionEmit: detachPostCommit,
 		});
 
+		if (reason === "idle" && savedCompactionEntry) {
+			const tokensBefore = Math.max(0, Math.round(args.tokensBefore));
+			const tokensAfter =
+				savedCompactionEntry.tokensAfter !== undefined
+					? Math.max(0, Math.round(savedCompactionEntry.tokensAfter))
+					: undefined;
+			await this.#appendIdleCompactionMarker({
+				method: args.method ?? "soft",
+				trigger: args.idleTrigger ?? "idle-timer",
+				tokensBefore,
+				...(tokensAfter !== undefined ? { tokensAfter, tokensFreed: Math.max(0, tokensBefore - tokensAfter) } : {}),
+				...(args.fallbackFromMethod ? { fallbackFrom: args.fallbackFromMethod } : {}),
+			});
+		}
+
 		const result: CompactionResult = {
 			summary: args.summary,
 			shortSummary: args.shortSummary,
 			firstKeptEntryId: args.firstKeptEntryId,
 			tokensBefore: args.tokensBefore,
 			details: args.details,
-			preserveData: snapcompact.stripPreservedArchive(args.preserveData),
+			preserveData: stripSnapcompactState(args.preserveData),
 			...(args.providerReplayThroughEntryId
 				? { providerReplayThroughEntryId: args.providerReplayThroughEntryId }
 				: {}),
@@ -6803,6 +7833,8 @@ export class SessionMaintenance {
 		let noProgressDeadEnd = false;
 		let retryFits = false;
 		let hasHeadroom = false;
+		// The committed entry already counts the context it commits; only a rescue tier changes that context.
+		let rescueRan = false;
 
 		if (willRetry) {
 			if (this.#dropUnactionableTrailingTurn(reason)) this.#host.rebaseAfterCompaction();
@@ -6814,6 +7846,7 @@ export class SessionMaintenance {
 			// so use the looser fit budget.
 			retryFits = this.#compactionCreatedRetryFit();
 			if (!retryFits) {
+				rescueRan = true;
 				retryFits = await this.#rescueCompactionDeadEnd(autoCompactionSignal, {
 					skipElide: args.fallbackFromShake,
 					hasProgress: () => this.#compactionCreatedRetryFit(),
@@ -6830,11 +7863,14 @@ export class SessionMaintenance {
 			// when auto-continue is disabled, a no-headroom threshold pass must still
 			// block later automatic continuations (todo reminders/session_stop hooks)
 			// from re-entering the same oversized context.
-			hasHeadroom = this.#compactionCreatedHeadroom();
+			const pendingTokens = this.#archiveTextPendingTokens(args.pendingContextTokens);
+			hasHeadroom = this.#compactionCreatedHeadroom(pendingTokens);
 			if (!hasHeadroom) {
+				rescueRan = true;
 				hasHeadroom = await this.#rescueCompactionDeadEnd(autoCompactionSignal, {
 					skipElide: args.fallbackFromShake,
-					hasProgress: () => this.#compactionCreatedHeadroom(),
+					pendingTokens,
+					hasProgress: () => this.#compactionCreatedHeadroom(pendingTokens),
 				});
 			}
 			if (!hasHeadroom) {
@@ -6843,13 +7879,13 @@ export class SessionMaintenance {
 		}
 
 		if (
+			rescueRan &&
 			savedCompactionEntry &&
 			getLatestCompactionEntry(this.#host.sessionManager.getBranch())?.id === savedCompactionEntry.id
 		) {
-			const postRescueTokensAfter =
-				isRecord(args.details) && args.details.kind === "experimental-context-rollover"
-					? this.#projectExperimentalContextRolloverTokens(args)
-					: this.#projectCompactedContextTokens(args);
+			// Count the committed branch itself: projecting a second compaction on top of it would cut off the
+			// eval state note appended after the entry when the compaction keeps no tail.
+			const postRescueTokensAfter = this.#projectCurrentBranchContextTokens();
 			if (savedCompactionEntry.tokensAfter !== postRescueTokensAfter) {
 				savedCompactionEntry.tokensAfter = postRescueTokensAfter;
 				await this.#host.sessionManager.rewriteEntries();
@@ -6870,10 +7906,7 @@ export class SessionMaintenance {
 			}
 		}
 
-		await this.#emitLifecycleEvent(
-			{ type: "auto_compaction_end", action, result, aborted: false, willRetry },
-			detachPostCommit,
-		);
+		await emitAuto({ type: "auto_compaction_end", action, result, aborted: false, willRetry }, detachPostCommit);
 
 		if (retryFits) {
 			this.#host.scheduleAgentContinue({
@@ -6927,7 +7960,144 @@ export class SessionMaintenance {
 	 * Returns `"fallback"` when the caller should advance to the next configured
 	 * method; returns a check result when shake handled the maintenance itself.
 	 */
+	/** Run `@smol` extract-and-mark compaction using the configured `smol` role model. */
+	async #executeSmolscan(
+		branchEntries: SessionEntry[],
+		activeModel: Model | undefined,
+		query: string | undefined,
+		signal: AbortSignal,
+	): Promise<CompactionResult | undefined> {
+		const available = this.#host.modelRegistry.getAvailable();
+		const resolved = resolveRoleModelFull(this.#host.settings, "smol", available, activeModel);
+		const smolModel = resolved.model;
+		if (!smolModel) {
+			throw new Error("smolscan requires a configured @smol model");
+		}
+		const sessionId = this.#host.sessionId();
+		const apiKey = await this.#host.modelRegistry.getApiKey(smolModel, sessionId);
+		if (!apiKey) {
+			throw new Error(`smolscan: no API key available for ${smolModel.provider}/${smolModel.id}`);
+		}
+		const journal = journalCompletion(this.#host.sessionManager, {
+			purpose: "compaction:smolscan",
+			usageOnly: true,
+		});
+		const targetTokens = this.#compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS;
+		return await runSmolscanCompaction({
+			entries: branchEntries,
+			tokenizer: this.#tokenizer,
+			smolModel,
+			apiKey,
+			reasoning: toReasoningEffort(concreteThinkingLevel(resolved.thinkingLevel)),
+			keepBoundaryId: this.#readBoundaryId(branchEntries),
+			query,
+			targetTokens,
+			saveArtifact: text => this.#host.sessionManager.saveArtifact(text),
+			signal,
+			onAttempt: message => journal?.(message),
+		});
+	}
+
+	async #runAutoSmolscan(
+		reason: "overflow" | "threshold" | "idle" | "incomplete",
+		willRetry: boolean,
+		generation: number,
+		autoContinue: boolean,
+		terminalTextAnswer: boolean,
+		suppressContinuation = false,
+		detachPostCommit = false,
+		followupQuery?: string,
+		pendingContextTokens?: number,
+		idleTrigger?: IdleCompactionTrigger,
+		fallbackFromMethod?: CompactionMethod,
+	): Promise<CompactionCheckResult | "fallback"> {
+		const action = "smolscan";
+		const emitAuto = this.#autoCompactionEmitter(action, idleTrigger);
+		this.#autoCompactionAbortController?.abort();
+		const controller = new AbortController();
+		this.#autoCompactionAbortController = controller;
+		const signal = controller.signal;
+		try {
+			await emitAuto({ type: "auto_compaction_start", reason, action }, false);
+			const branchEntries = this.#host.sessionManager.getModelBranch();
+			const result = await this.#executeSmolscan(branchEntries, this.#model, followupQuery, signal);
+			if (signal.aborted) {
+				await emitAuto(
+					{ type: "auto_compaction_end", action, result: undefined, aborted: true, willRetry: false },
+					detachPostCommit,
+				);
+				return COMPACTION_CHECK_NONE;
+			}
+			if (!result) {
+				await emitAuto(
+					{
+						type: "auto_compaction_end",
+						action,
+						result: undefined,
+						aborted: false,
+						willRetry: false,
+						skipped: true,
+						errorMessage: "Auto-smolscan found fewer than 2 turns to compact; trying the next method.",
+					},
+					detachPostCommit,
+				);
+				return "fallback";
+			}
+			return await this.#commitAutoCompactionResult({
+				summary: result.summary,
+				shortSummary: result.shortSummary,
+				firstKeptEntryId: result.firstKeptEntryId,
+				tokensBefore: result.tokensBefore,
+				details: result.details,
+				preserveData: undefined,
+				fromExtension: false,
+				codexCompaction: undefined,
+				method: "smolscan",
+				action: "smolscan",
+				reason,
+				willRetry,
+				generation,
+				shouldAutoContinue: autoContinue,
+				terminalTextAnswer,
+				suppressContinuation,
+				fallbackFromShake: false,
+				idleTrigger,
+				fallbackFromMethod,
+				detachPostCommit,
+				autoCompactionSignal: signal,
+				onCommitted: () => {},
+				pendingContextTokens,
+			});
+		} catch (error) {
+			if (signal.aborted || error instanceof CompactionCancelledError) {
+				await emitAuto(
+					{ type: "auto_compaction_end", action, result: undefined, aborted: true, willRetry: false },
+					detachPostCommit,
+				);
+				return COMPACTION_CHECK_NONE;
+			}
+			await emitAuto(
+				{
+					type: "auto_compaction_end",
+					action,
+					result: undefined,
+					aborted: false,
+					willRetry: false,
+					skipped: true,
+					errorMessage: `Auto-smolscan failed (${toError(error).message}); trying the next method.`,
+				},
+				detachPostCommit,
+			);
+			return "fallback";
+		} finally {
+			if (this.#autoCompactionAbortController === controller) {
+				this.#autoCompactionAbortController = undefined;
+			}
+		}
+	}
+
 	async #runAutoShake(
+		action: "shake" | "spotlight",
 		reason: "overflow" | "threshold" | "idle" | "incomplete",
 		willRetry: boolean,
 		generation: number,
@@ -6936,17 +8106,46 @@ export class SessionMaintenance {
 		triggerContextTokens?: number,
 		suppressContinuation = false,
 		detachPostCommit = false,
+		followupQuery?: string,
+		idleTrigger?: IdleCompactionTrigger,
+		fallbackFromMethod?: CompactionMethod,
 	): Promise<CompactionCheckResult | "fallback"> {
-		const action = "shake";
 		this.#autoCompactionAbortController?.abort();
 		const controller = new AbortController();
 		this.#autoCompactionAbortController = controller;
 		const signal = controller.signal;
+		const emitAuto = this.#autoCompactionEmitter(action, idleTrigger);
 		try {
-			await this.#emitLifecycleEvent({ type: "auto_compaction_start", reason, action }, false);
-			const result = await this.#host.shake("elide", { config: DEFAULT_SHAKE_CONFIG, signal });
+			await emitAuto({ type: "auto_compaction_start", reason, action }, false);
+			const targetTokens = this.#compactionSettings.spotlightTargetTokens ?? DEFAULT_SPOTLIGHT_COMPACT_TARGET_TOKENS;
+			const shakeConfig =
+				action === "spotlight"
+					? { ...AGGRESSIVE_SHAKE_CONFIG, targetTokens }
+					: reason === "idle"
+						? { ...AGGRESSIVE_SHAKE_CONFIG, targetTokens }
+						: DEFAULT_SHAKE_CONFIG;
+			const tokensBefore =
+				typeof triggerContextTokens === "number" && Number.isFinite(triggerContextTokens)
+					? Math.max(0, Math.round(triggerContextTokens))
+					: Math.max(0, Math.round(this.#projectCurrentBranchContextTokens()));
+			const result = await this.#host.shake("elide", {
+				config: shakeConfig,
+				signal,
+				...(reason === "idle" && {
+					idleMarker: {
+						method: action,
+						trigger: idleTrigger ?? "cold-resume",
+						tokensBefore,
+						...(fallbackFromMethod && fallbackFromMethod !== action ? { fallbackFrom: fallbackFromMethod } : {}),
+					},
+				}),
+				useSpotlight: action === "spotlight",
+				requireSpotlight: action === "spotlight",
+				query: action === "spotlight" ? followupQuery : undefined,
+			});
+			const reclaimed = countShakenItems(result) > 0;
 			if (signal.aborted) {
-				await this.#emitLifecycleEvent(
+				await emitAuto(
 					{
 						type: "auto_compaction_end",
 						action,
@@ -6958,7 +8157,6 @@ export class SessionMaintenance {
 				);
 				return COMPACTION_CHECK_NONE;
 			}
-			const reclaimed = result.toolResultsDropped + result.blocksDropped > 0;
 			// Detect the dead-loop reported in issues #2119/#2275: the threshold check
 			// fires, shake runs, but residual context is still above the configured
 			// threshold. The next agent_end would re-trigger shake, which has nothing
@@ -6993,12 +8191,24 @@ export class SessionMaintenance {
 					stillOverThreshold = shouldCompact(postShakeTokens, contextWindow, compactionSettings);
 				}
 			}
-			const shouldFallBack = reason !== "idle" && ((reason === "overflow" && !reclaimed) || stillOverThreshold);
+			const spotlightFailed = action === "spotlight" && result.usedSpotlight === false;
+			const spotlightUnavailable = spotlightFailed && !this.#isSpotlightAvailable();
+			const shouldFallBack =
+				spotlightFailed ||
+				(reason === "idle" && !reclaimed) ||
+				(reason !== "idle" && ((reason === "overflow" && !reclaimed) || stillOverThreshold));
 			if (shouldFallBack) {
-				const errorMessage = reclaimed
-					? `Auto-shake reclaimed ~${result.tokensFreed} tokens but context is still above the threshold; trying the next preferred compaction method.`
-					: "Auto-shake found nothing eligible to drop; trying the next preferred compaction method.";
-				await this.#emitLifecycleEvent(
+				const label = action === "spotlight" ? "Auto-spotlight" : "Auto-shake";
+				// Auth/privilege skips (missing Stencil login, 403 waitlisted/forbidden, offline policy)
+				// advance quietly to the next method without warning spam, matching how `find` skips Spotlight.
+				const errorMessage = spotlightUnavailable
+					? undefined
+					: spotlightFailed
+						? `${label} unavailable (${result.spotlightFallbackCause ?? "error"}); trying the next preferred compaction method.`
+						: reclaimed
+							? `${label} reclaimed ~${result.tokensFreed} tokens but context is still above the threshold; trying the next preferred compaction method.`
+							: `${label} found nothing eligible to drop; trying the next preferred compaction method.`;
+				await emitAuto(
 					{
 						type: "auto_compaction_end",
 						action,
@@ -7006,13 +8216,13 @@ export class SessionMaintenance {
 						aborted: false,
 						willRetry: false,
 						skipped: !reclaimed,
-						errorMessage,
+						...(errorMessage ? { errorMessage } : {}),
 					},
 					detachPostCommit,
 				);
 				return "fallback";
 			}
-			await this.#emitLifecycleEvent(
+			await emitAuto(
 				{
 					type: "auto_compaction_end",
 					action,
@@ -7057,7 +8267,7 @@ export class SessionMaintenance {
 			};
 		} catch (error) {
 			if (signal.aborted) {
-				await this.#emitLifecycleEvent(
+				await emitAuto(
 					{
 						type: "auto_compaction_end",
 						action,
@@ -7070,7 +8280,7 @@ export class SessionMaintenance {
 				return COMPACTION_CHECK_NONE;
 			}
 			const message = error instanceof Error ? error.message : "shake failed";
-			await this.#emitLifecycleEvent(
+			await emitAuto(
 				{
 					type: "auto_compaction_end",
 					action,

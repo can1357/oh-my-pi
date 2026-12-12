@@ -1,9 +1,8 @@
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { getTinyModelsCacheDir } from "@oh-my-pi/pi-utils";
 import { sttClient } from "./asr-client";
 import type { SttProgressStatus } from "./asr-protocol";
-import { resolveSttModelSpec } from "./models";
+import { resolveSttModelSpec, sttModelCacheDir } from "./models";
 
 export interface DownloadProgress {
 	stage: string;
@@ -48,7 +47,7 @@ export interface SttDownloadProgress {
  */
 export async function isSttModelCached(key: string): Promise<boolean> {
 	const spec = resolveSttModelSpec(key);
-	const repoDir = path.join(getTinyModelsCacheDir(), spec.repo);
+	const repoDir = sttModelCacheDir(spec);
 	if (spec.engine === "sherpa") {
 		try {
 			const root = new Set(await fs.readdir(repoDir));

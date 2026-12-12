@@ -126,6 +126,8 @@ function blocks(message: AssistantMessage): [string, string?][] {
 }
 const thinks = (message: AssistantMessage) =>
 	message.content.filter((block): block is ThinkingContent => block.type === "thinking");
+/** `block` as a stream that ended it leaves it: a thinking block carries the time it took. */
+const timed = (block: Block): Block => (block.type === "thinking" ? { ...block, duration: expect.any(Number) } : block);
 const textSignatures = (message: AssistantMessage) =>
 	message.content.map(block => (block.type === "text" ? block.textSignature : block.type));
 
@@ -403,6 +405,7 @@ describe("wrapLeakedThinkingStream", () => {
 			type: "thinking",
 			thinking: "first",
 			thinkingSignature: "sig-first",
+			duration: expect.any(Number),
 		});
 		expect(events.indexOf(firstEnd)).toBeGreaterThan(events.findIndex(event => event.type === "toolcall_start"));
 		expect(thinks(result).map(block => [block.thinking, block.thinkingSignature])).toEqual([
@@ -492,7 +495,7 @@ describe("wrapLeakedThinkingStream", () => {
 			s.inner.push({ type: "toolcall_end", contentIndex: 4, toolCall: call, partial: terminal });
 			s.done(terminal);
 		});
-		expect(result.content).toEqual(content);
+		expect(result.content).toEqual(content.map(timed));
 	});
 
 	const signedReasoning = JSON.stringify({ id: "rs_1", type: "reasoning", encrypted_content: "abc" });
@@ -530,7 +533,7 @@ describe("wrapLeakedThinkingStream", () => {
 		],
 	])("terminal-only message: %s", async (_name, content, expected) => {
 		const { result } = await run(s => s.done(msg({ content })));
-		expect(result.content).toEqual(expected);
+		expect(result.content).toEqual(expected.map(timed));
 	});
 
 	it("heals a fence that only appears in the terminal message and keeps the source text signature", async () => {
@@ -665,16 +668,18 @@ describe("wrapLeakedThinkingStream", () => {
 		]);
 	});
 
-	it("keeps a text signature that arrives after the block's last delta", async () => {
-		// Gemini signs a reply with an empty part after its last chunk, so the signature appears at text_end.
-		const { result } = await run(s =>
+	it("keeps a text signature and suffix that arrive after the block's last delta", async () => {
+		// Gemini can sign a reply on text_end; Responses can finalize text not sent as deltas.
+		const { events, result } = await run(s =>
 			s
 				.emit("text_start", 0)
 				.emit("text_delta", 0, "7919 is")
-				.emit("text_delta", 0, " prime.")
-				.emit("text_end", 0, "", { textSignature: "reply-sig" })
+				.emit("text_end", 0, " prime.", { textSignature: "reply-sig" })
 				.done(),
 		);
+		expect(events.filter(event => event.type === "text_end")).toMatchObject([
+			{ contentIndex: 0, content: "7919 is prime." },
+		]);
 		expect(result.content).toEqual([{ type: "text", text: "7919 is prime.", textSignature: "reply-sig" }]);
 	});
 
@@ -841,7 +846,12 @@ describe("leaked thinking healing through stream()", () => {
 		const { fetch } = sseFetch(anthropicSse([thinkingBlock(" summary tail", "sig_thinking", "Summary prefix")]));
 		const result = await stream(anthropicModel(zai), context, { apiKey: "test", fetch }).result();
 		expect(thinks(result)).toEqual([
-			{ type: "thinking", thinking: "Summary prefix summary tail", thinkingSignature: "sig_thinking" },
+			{
+				type: "thinking",
+				thinking: "Summary prefix summary tail",
+				thinkingSignature: "sig_thinking",
+				duration: expect.any(Number),
+			},
 		]);
 	});
 

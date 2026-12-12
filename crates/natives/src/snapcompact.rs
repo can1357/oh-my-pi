@@ -8,19 +8,22 @@
 use std::{
 	borrow::Cow,
 	collections::{HashMap, hash_map::Entry},
+	fs::File,
+	io::{Read, Seek, SeekFrom},
 	iter::Peekable,
+	path::Path,
 	str::Chars,
 	sync::{LazyLock, OnceLock},
 };
 
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use fontdue::{Font, FontSettings, Metrics};
-use napi::{JsString, bindgen_prelude::*};
+use napi::bindgen_prelude::*;
 use napi_derive::napi;
-use resvg::usvg::fontdb::{FaceInfo, ID, Stretch, Style, Weight};
-use ttf_parser::{Face, Tag, cmap};
+use resvg::usvg::fontdb::{FaceInfo, ID, Source, Stretch, Style, Weight};
+use ttf_parser::{Face, PlatformId, Tag, cmap};
 
-use crate::{js, svg::system_font_db, task};
+use crate::{svg::system_font_db, task};
 
 /// Upper bound on the frame edge: a hard stop against absurd allocations
 /// (`size * size` pixel buffer), far above the 2576px production frame.
@@ -54,55 +57,133 @@ const DIM_OFF: u32 = 0x0f;
 /// newline runs to it.
 const FULL_BLOCK: u32 = 0x2588;
 
+struct LoadedFace {
+	font: Font,
+	/// `cmap` bytes copied from the same font snapshot as `font`, so lookup IDs
+	/// stay aligned with `font`'s glyph table even if the file changes on disk.
+	cmap: Box<[u8]>,
+}
+
 struct SystemFace {
 	id:       ID,
 	/// Reject non-covering faces without loading all of their glyph outlines.
 	cmap:     OnceLock<Option<Box<[u8]>>>,
-	outlines: OnceLock<Option<Font>>,
+	outlines: OnceLock<Option<LoadedFace>>,
 }
 
 impl SystemFace {
 	fn covers(&self, chars: &[char]) -> bool {
-		let Some(table) = self
+		let Some(subtable) = self
 			.cmap
-			.get_or_init(|| {
-				system_font_db().with_face_data(self.id, |data, index| {
-					let face = Face::parse(data, index).ok()?;
-					face
-						.raw_face()
-						.table(Tag::from_bytes(b"cmap"))
-						.map(Box::from)
-				})?
-			})
+			.get_or_init(|| read_cmap(self.id))
 			.as_deref()
 			.and_then(cmap::Table::parse)
+			.and_then(select_unicode_subtable)
 		else {
 			return false;
 		};
-		if !chars.iter().all(|&ch| {
-			table
-				.subtables
-				.into_iter()
-				.any(|subtable| subtable.is_unicode() && subtable.glyph_index(ch as u32).is_some())
-		}) {
+		if !chars
+			.iter()
+			.all(|&ch| unicode_glyph_index(subtable, ch).is_some())
+		{
 			return false;
 		}
 
-		self
+		let Some(loaded) = self
 			.outlines
 			.get_or_init(|| {
 				system_font_db().with_face_data(self.id, |data, collection_index| {
-					Font::from_bytes(data, FontSettings {
+					let cmap = Face::parse(data, collection_index)
+						.ok()?
+						.raw_face()
+						.table(Tag::from_bytes(b"cmap"))
+						.map(Box::from)?;
+					let font = Font::from_bytes(data, FontSettings {
 						collection_index,
 						load_substitutions: false,
 						..FontSettings::default()
 					})
-					.ok()
+					.ok()?;
+					Some(LoadedFace { font, cmap })
 				})?
 			})
 			.as_ref()
-			.is_some_and(|font| chars.iter().all(|&ch| glyph_metrics(font, ch).is_some()))
+		else {
+			return false;
+		};
+		let Some(subtable) = cmap::Table::parse(&loaded.cmap).and_then(select_unicode_subtable)
+		else {
+			return false;
+		};
+		chars
+			.iter()
+			.all(|&ch| glyph_metrics(&loaded.font, subtable, ch).is_some())
 	}
+}
+
+/// Copy one face's `cmap` table out of its font source. File-backed faces
+/// read only the sfnt directory and the table itself: a collection holds many
+/// faces, and reading the whole file once per face multiplies startup I/O by
+/// the face count.
+fn read_cmap(id: ID) -> Option<Box<[u8]>> {
+	let db = system_font_db();
+	let (source, index) = db.face_source(id)?;
+	if let Source::File(path) = &source {
+		return read_file_cmap(path, index);
+	}
+	db.with_face_data(id, |data, index| {
+		let face = Face::parse(data, index).ok()?;
+		face
+			.raw_face()
+			.table(Tag::from_bytes(b"cmap"))
+			.map(Box::from)
+	})?
+}
+
+/// Read the `cmap` table of face `index` in an sfnt file or collection.
+fn read_file_cmap(path: &Path, index: u32) -> Option<Box<[u8]>> {
+	let mut file = File::open(path).ok()?;
+	let file_len = file.metadata().ok()?.len();
+	let mut read_at = |offset: u64, buf: &mut [u8]| -> Option<()> {
+		file.seek(SeekFrom::Start(offset)).ok()?;
+		file.read_exact(buf).ok()
+	};
+	let be32 = |bytes: &[u8; 4]| u64::from(u32::from_be_bytes(*bytes));
+
+	// Offset table: sfnt version, numTables, then search hints (12 bytes).
+	// A collection header (`ttcf`, version, numFonts) precedes per-face offsets.
+	let mut header = [0; 12];
+	read_at(0, &mut header)?;
+	let face_offset = if header.starts_with(b"ttcf") {
+		let (_, count) = header.split_last_chunk::<4>()?;
+		if u64::from(index) >= be32(count) {
+			return None;
+		}
+		let mut offset = [0; 4];
+		read_at(12 + 4 * u64::from(index), &mut offset)?;
+		let offset = be32(&offset);
+		read_at(offset, &mut header)?;
+		offset
+	} else if index == 0 {
+		0
+	} else {
+		return None;
+	};
+	let [_, _, _, _, hi, lo, ..] = header;
+	let mut records = vec![0; usize::from(u16::from_be_bytes([hi, lo])) * 16];
+	read_at(face_offset + 12, &mut records)?;
+	let (records, _) = records.as_chunks::<16>();
+	let record = records.iter().find(|record| record.starts_with(b"cmap"))?;
+	let [_, _, offset, length] = record.as_chunks::<4>().0 else {
+		return None;
+	};
+	let (offset, length) = (be32(offset), be32(length));
+	if offset.checked_add(length)? > file_len {
+		return None;
+	}
+	let mut table = vec![0; usize::try_from(length).ok()?].into_boxed_slice();
+	read_at(offset, &mut table)?;
+	Some(table)
 }
 
 struct SystemFonts {
@@ -203,9 +284,49 @@ const fn needs_glyph(ch: char) -> bool {
 	ch as u32 != FULL_BLOCK && !ch.is_whitespace() && !ch.is_control()
 }
 
-fn glyph_metrics(font: &Font, ch: char) -> Option<(u16, Metrics)> {
-	let index = font.lookup_glyph_index(ch);
-	if index == 0 {
+/// Select the single preferred base Unicode `cmap` subtable per OpenType
+/// guidance: full-repertoire Unicode `(0,4)` / Windows `(3,10)` before BMP
+/// `(0,3)` / `(3,1)`, before other Unicode subtables, ignoring Format 14
+/// variation-sequence tables and non-Unicode (e.g. Mac Roman) tables.
+fn select_unicode_subtable(table: cmap::Table<'_>) -> Option<cmap::Subtable<'_>> {
+	table
+		.subtables
+		.into_iter()
+		.filter(|s| {
+			s.is_unicode()
+				&& !matches!(
+					s.format,
+					cmap::Format::UnicodeVariationSequences(_) | cmap::Format::MixedCoverage
+				)
+		})
+		.min_by_key(|s| {
+			let tier = match (s.platform_id, s.encoding_id) {
+				(PlatformId::Unicode, 4) | (PlatformId::Windows, 10) => 0u8,
+				(PlatformId::Unicode, 3) | (PlatformId::Windows, 1) => 1u8,
+				_ => 2u8,
+			};
+			let format_rank = match s.format {
+				cmap::Format::SegmentedCoverage(_) => 0u8,
+				cmap::Format::SegmentMappingToDeltaValues(_) => 1u8,
+				_ => 2u8,
+			};
+			(tier, format_rank)
+		})
+}
+
+fn unicode_glyph_index(subtable: cmap::Subtable<'_>, ch: char) -> Option<u16> {
+	// Look up glyph IDs from the selected Unicode subtable rather than
+	// `fontdue::Font::lookup_glyph_index`, which merges every cmap subtable in
+	// order and lets trailing Mac Roman tables overwrite U+0080..=U+00FF.
+	subtable
+		.glyph_index(ch as u32)
+		.map(|gid| gid.0)
+		.filter(|&index| index != 0)
+}
+
+fn glyph_metrics(font: &Font, subtable: cmap::Subtable<'_>, ch: char) -> Option<(u16, Metrics)> {
+	let index = unicode_glyph_index(subtable, ch)?;
+	if index >= font.glyph_count() {
 		return None;
 	}
 	let metrics = font.metrics_indexed(index, 1.0);
@@ -552,6 +673,7 @@ fn render_indexed(
 	height: usize,
 	content_height: usize,
 	font: &Font,
+	subtable: cmap::Subtable<'_>,
 	mut glyphs: HashMap<char, Glyph>,
 ) -> Vec<u8> {
 	let grid = layout.grid;
@@ -563,7 +685,15 @@ fn render_indexed(
 	let (ascent, line_height) = font
 		.horizontal_line_metrics(1.0)
 		.map_or((0.8, 1.0), |line| (line.ascent, (line.ascent - line.descent).max(1.0)));
-	let narrow_width = font.metrics('M', 1.0).advance_width.max(0.6);
+	let m_index = unicode_glyph_index(subtable, 'M')
+		.filter(|&index| index < font.glyph_count())
+		.unwrap_or(0);
+	let narrow_width = if font.glyph_count() > 0 {
+		font.metrics_indexed(m_index, 1.0).advance_width
+	} else {
+		0.0
+	}
+	.max(0.6);
 	for cell in layout {
 		if cell.ch as u32 == FULL_BLOCK {
 			fill_block(&mut pixels, width, grid, cell.x, cell.row);
@@ -706,11 +836,14 @@ pub struct SnapcompactRenderOptions {
 	pub columns:     Option<u32>,
 }
 
-/// Select one installed face covering every supplied printable character. The
-/// caller supplies distinct scalars, without synthetic markers or controls.
-#[napi(ts_return_type = "number | null")]
-pub fn resolve_snapcompact_font(chars: JsString) -> Result<Option<u32>> {
-	Ok(resolve_font(&js::utf8(chars)?))
+/// Select one installed face covering every supplied printable character.
+///
+/// Runs on a worker: the first call reads every installed face's `cmap` and
+/// parses covering faces' outlines. The caller supplies distinct scalars,
+/// without synthetic markers or controls.
+#[napi(ts_return_type = "Promise<number | null>")]
+pub fn resolve_snapcompact_font(chars: String) -> task::Promise<Option<u32>> {
+	task::blocking("resolve_snapcompact_font", (), move |_| Ok(resolve_font(&chars)))
 }
 
 /// Render pre-normalized text on a worker and return its indexed PNG as base64.
@@ -765,29 +898,56 @@ fn render_snapcompact_png_sync(
 			"Frame size {size} cannot fit a {target_w}x{target_h} cell grid (repeat {repeat})"
 		)));
 	}
-	let font = SYSTEM_FONTS
+	let (font, subtable) = SYSTEM_FONTS
 		.faces
 		.get(options.font_id as usize)
-		.and_then(|face| face.outlines.get()?.as_ref())
+		.and_then(|face| {
+			let loaded = face.outlines.get()?.as_ref()?;
+			let subtable = cmap::Table::parse(&loaded.cmap).and_then(select_unicode_subtable)?;
+			Some((&loaded.font, subtable))
+		})
 		.ok_or_else(|| {
 			Error::from_reason(format!("Unknown snapcompact font ID {}", options.font_id))
 		})?;
+	let params = RenderParams {
+		size,
+		grid: &grid,
+		doc,
+		black_ink,
+		wide_cells: options.wide_cells.unwrap_or(true),
+	};
+	render_png_with_face(&text, &params, font, subtable)
+}
+
+struct RenderParams<'a> {
+	size:       usize,
+	grid:       &'a Grid,
+	doc:        bool,
+	black_ink:  bool,
+	wide_cells: bool,
+}
+
+fn render_png_with_face(
+	text: &str,
+	params: &RenderParams<'_>,
+	font: &Font,
+	subtable: cmap::Subtable<'_>,
+) -> Result<Latin1String> {
 	let mut glyphs = HashMap::new();
 	for ch in text.chars().filter(|&ch| needs_glyph(ch)) {
 		if let Entry::Vacant(entry) = glyphs.entry(ch) {
-			let (index, unit) = glyph_metrics(font, ch).ok_or_else(|| missing_glyph(ch))?;
+			let (index, unit) = glyph_metrics(font, subtable, ch).ok_or_else(|| missing_glyph(ch))?;
 			entry.insert(Glyph { index, unit, rasterized: None });
 		}
 	}
 
 	// Preserve the short-frame floor for vision processors that reject them.
-	let wide_cells = options.wide_cells.unwrap_or(true);
-	let layout = Layout::new(&text, &grid, doc, wide_cells, black_ink);
-	let content_height = layout.clone().used_rows() * grid.repeat * grid.cell_h;
+	let layout = Layout::new(text, params.grid, params.doc, params.wide_cells, params.black_ink);
+	let content_height = layout.clone().used_rows() * params.grid.repeat * params.grid.cell_h;
 	let height = content_height.max(64);
-	let pixels = render_indexed(layout, size, height, content_height, font, glyphs);
+	let pixels = render_indexed(layout, params.size, height, content_height, font, subtable, glyphs);
 	Ok(STANDARD
-		.encode(encode_indexed_png(pixels, size, height)?)
+		.encode(encode_indexed_png(pixels, params.size, height)?)
 		.into())
 }
 
@@ -867,6 +1027,32 @@ mod tests {
 	}
 
 	#[test]
+	fn file_cmap_read_matches_the_parsed_face_table() {
+		// Collections place each face's directory at its own offset; a misread
+		// one would silently drop or misjudge every face after the first.
+		let db = system_font_db();
+		for face in db.faces() {
+			let Some((Source::File(path), index)) = db.face_source(face.id) else {
+				continue;
+			};
+			let data = std::fs::read(&path).expect("read font file");
+			// The file read validates only the directory and `cmap`; a face that
+			// does not parse is rejected later by its outlines, so it has no
+			// parsed table to compare against.
+			let Ok(parsed) = Face::parse(&data, index) else {
+				continue;
+			};
+			let expected = parsed.raw_face().table(Tag::from_bytes(b"cmap"));
+			assert_eq!(
+				read_file_cmap(&path, index).as_deref(),
+				expected,
+				"{} #{index}",
+				path.display()
+			);
+		}
+	}
+
+	#[test]
 	fn system_face_renders_ink_and_rejects_unsupported_input() {
 		// Minimal installations may have no fonts at all.
 		let Some(id) = resolve_font("Ab") else { return };
@@ -899,5 +1085,267 @@ mod tests {
 		})
 		.unwrap_err();
 		assert!(err.reason.contains("columns"));
+	}
+
+	fn build_cmap(records: &[(u16, u16, Vec<u8>)]) -> Vec<u8> {
+		let mut buf = Vec::new();
+		buf.extend_from_slice(&0u16.to_be_bytes());
+		buf.extend_from_slice(&(records.len() as u16).to_be_bytes());
+		let mut offset = 4u32 + (records.len() as u32) * 8;
+		for (platform, encoding, data) in records {
+			buf.extend_from_slice(&platform.to_be_bytes());
+			buf.extend_from_slice(&encoding.to_be_bytes());
+			buf.extend_from_slice(&offset.to_be_bytes());
+			offset += data.len() as u32;
+		}
+		for (_, _, data) in records {
+			buf.extend_from_slice(data);
+		}
+		buf
+	}
+
+	fn fmt6_subtable(first_code: u16, glyphs: &[u16]) -> Vec<u8> {
+		let mut out = Vec::new();
+		let len = 10u16 + (glyphs.len() as u16) * 2;
+		out.extend_from_slice(&6u16.to_be_bytes());
+		out.extend_from_slice(&len.to_be_bytes());
+		out.extend_from_slice(&0u16.to_be_bytes());
+		out.extend_from_slice(&first_code.to_be_bytes());
+		out.extend_from_slice(&(glyphs.len() as u16).to_be_bytes());
+		for &gid in glyphs {
+			out.extend_from_slice(&gid.to_be_bytes());
+		}
+		out
+	}
+
+	fn fmt12_subtable(groups: &[(u32, u32, u32)]) -> Vec<u8> {
+		let mut out = Vec::new();
+		let len = 16u32 + (groups.len() as u32) * 12;
+		out.extend_from_slice(&12u16.to_be_bytes());
+		out.extend_from_slice(&0u16.to_be_bytes());
+		out.extend_from_slice(&len.to_be_bytes());
+		out.extend_from_slice(&0u32.to_be_bytes());
+		out.extend_from_slice(&(groups.len() as u32).to_be_bytes());
+		for &(start, end, start_gid) in groups {
+			out.extend_from_slice(&start.to_be_bytes());
+			out.extend_from_slice(&end.to_be_bytes());
+			out.extend_from_slice(&start_gid.to_be_bytes());
+		}
+		out
+	}
+
+	#[test]
+	fn unicode_subtable_prefers_full_repertoire_and_ignores_mac_roman() {
+		// Sorted cmap: Unicode BMP (0,3), Unicode Full (0,4), Mac Roman (1,0).
+		let buf = build_cmap(&[
+			(0, 3, fmt6_subtable(0x00b7, &[43, 0, 0, 0, 42])),
+			(0, 4, fmt12_subtable(&[(0x00b7, 0x00b7, 53), (0x00bb, 0x00bb, 52)])),
+			(1, 0, fmt6_subtable(0x00b7, &[98, 0, 0, 0, 99])),
+		]);
+		let table = cmap::Table::parse(&buf).expect("valid synthetic cmap");
+		let subtable = select_unicode_subtable(table).expect("unicode subtable");
+		assert_eq!(unicode_glyph_index(subtable, '·'), Some(53));
+		assert_eq!(unicode_glyph_index(subtable, '»'), Some(52));
+		assert_eq!(unicode_glyph_index(subtable, '\u{00B8}'), None);
+
+		// BMP-only Unicode followed by Mac Roman still resolves Unicode, never
+		// Mac Roman.
+		let bmp_only = build_cmap(&[
+			(0, 3, fmt6_subtable(0x00b7, &[43, 0, 0, 0, 42])),
+			(1, 0, fmt6_subtable(0x00b7, &[98, 0, 0, 0, 99])),
+		]);
+		let bmp_subtable =
+			select_unicode_subtable(cmap::Table::parse(&bmp_only).expect("valid cmap"))
+				.expect("unicode subtable");
+		assert_eq!(unicode_glyph_index(bmp_subtable, '·'), Some(43));
+		assert_eq!(unicode_glyph_index(bmp_subtable, '»'), Some(42));
+
+		// Unsupported Format 8 on (0,4) must not shadow a usable BMP table.
+		let fmt8 = 8u16.to_be_bytes().to_vec();
+		let with_fmt8 =
+			build_cmap(&[(0, 3, fmt6_subtable(0x00b7, &[43, 0, 0, 0, 42])), (0, 4, fmt8)]);
+		let fmt8_subtable =
+			select_unicode_subtable(cmap::Table::parse(&with_fmt8).expect("valid cmap"))
+				.expect("BMP fallback over unsupported format 8");
+		assert_eq!(unicode_glyph_index(fmt8_subtable, '·'), Some(43));
+		assert_eq!(unicode_glyph_index(fmt8_subtable, '»'), Some(42));
+
+		// OpenType prefers Format 12 over Format 10 within the full-repertoire
+		// tier even when (0,4) Format 10 appears before (3,10) Format 12.
+		let mut fmt10 = Vec::new();
+		fmt10.extend_from_slice(&10u16.to_be_bytes());
+		fmt10.extend_from_slice(&0u16.to_be_bytes());
+		fmt10.extend_from_slice(&24u32.to_be_bytes()); // length
+		fmt10.extend_from_slice(&0u32.to_be_bytes()); // language
+		fmt10.extend_from_slice(&0x00b7u32.to_be_bytes()); // startCharCode
+		fmt10.extend_from_slice(&2u32.to_be_bytes()); // numChars
+		fmt10.extend_from_slice(&70u16.to_be_bytes());
+		fmt10.extend_from_slice(&71u16.to_be_bytes());
+		let fmt10_vs_12 = build_cmap(&[
+			(0, 4, fmt10),
+			(3, 10, fmt12_subtable(&[(0x00b7, 0x00b7, 83), (0x00bb, 0x00bb, 82)])),
+		]);
+		let chosen = select_unicode_subtable(cmap::Table::parse(&fmt10_vs_12).expect("valid cmap"))
+			.expect("format 12 wins over format 10");
+		assert_eq!(unicode_glyph_index(chosen, '·'), Some(83));
+		assert_eq!(unicode_glyph_index(chosen, '»'), Some(82));
+	}
+
+	/// Build a minimal valid 3-glyph TrueType font (`.notdef`, small dot glyph
+	/// 1, large box glyph 2) with the caller's `cmap` table, independent of host
+	/// fonts.
+	fn build_test_ttf(cmap_table: Vec<u8>) -> Vec<u8> {
+		fn simple_rect_glyph(x0: i16, y0: i16, x1: i16, y1: i16) -> Vec<u8> {
+			let mut g = Vec::new();
+			g.extend_from_slice(&1i16.to_be_bytes()); // numberOfContours
+			g.extend_from_slice(&x0.to_be_bytes());
+			g.extend_from_slice(&y0.to_be_bytes());
+			g.extend_from_slice(&x1.to_be_bytes());
+			g.extend_from_slice(&y1.to_be_bytes());
+			g.extend_from_slice(&3u16.to_be_bytes()); // endPtsOfContours[0]
+			g.extend_from_slice(&0u16.to_be_bytes()); // instructionLength
+			g.extend_from_slice(&[0x01, 0x01, 0x01, 0x01]); // 4 on-curve 16-bit deltas
+			// Clockwise rectangle: (x0,y0) -> (x0,y1) -> (x1,y1) -> (x1,y0)
+			for dx in [x0, 0, x1 - x0, 0] {
+				g.extend_from_slice(&dx.to_be_bytes());
+			}
+			for dy in [y0, y1 - y0, 0, y0 - y1] {
+				g.extend_from_slice(&dy.to_be_bytes());
+			}
+			while g.len() % 4 != 0 {
+				g.push(0);
+			}
+			g
+		}
+
+		let g0 = simple_rect_glyph(100, 0, 500, 700);
+		let g1 = simple_rect_glyph(250, 300, 350, 400); // small middle dot
+		let g2 = simple_rect_glyph(20, 0, 580, 780); // large box (summation stand-in)
+		let mut glyf = Vec::new();
+		let mut loca = Vec::new();
+		for glyph in [&g0, &g1, &g2] {
+			loca.extend_from_slice(&((glyf.len() / 2) as u16).to_be_bytes());
+			glyf.extend_from_slice(glyph);
+		}
+		loca.extend_from_slice(&((glyf.len() / 2) as u16).to_be_bytes());
+
+		let mut head = vec![0u8; 54];
+		head[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+		head[12..16].copy_from_slice(&0x5f0f_3cf5u32.to_be_bytes()); // magic
+		head[18..20].copy_from_slice(&1000u16.to_be_bytes()); // unitsPerEm
+		head[36..38].copy_from_slice(&20i16.to_be_bytes());
+		head[38..40].copy_from_slice(&0i16.to_be_bytes());
+		head[40..42].copy_from_slice(&580i16.to_be_bytes());
+		head[42..44].copy_from_slice(&780i16.to_be_bytes());
+		// indexToLocFormat at bytes 50..52 = 0 (short loca)
+
+		let mut hhea = vec![0u8; 36];
+		hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+		hhea[4..6].copy_from_slice(&800i16.to_be_bytes()); // ascender
+		hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes()); // descender
+		hhea[34..36].copy_from_slice(&3u16.to_be_bytes()); // numberOfHMetrics
+
+		let mut maxp = vec![0u8; 32];
+		maxp[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+		maxp[4..6].copy_from_slice(&3u16.to_be_bytes()); // numGlyphs
+		maxp[6..8].copy_from_slice(&4u16.to_be_bytes()); // maxPoints
+		maxp[8..10].copy_from_slice(&1u16.to_be_bytes()); // maxContours
+
+		let mut hmtx = Vec::new();
+		for _ in 0..3 {
+			hmtx.extend_from_slice(&600u16.to_be_bytes());
+			hmtx.extend_from_slice(&0i16.to_be_bytes());
+		}
+
+		// Table tags sorted ASCII order as required by OpenType.
+		let tables: [(&[u8; 4], Vec<u8>); 7] = [
+			(b"cmap", cmap_table),
+			(b"glyf", glyf),
+			(b"head", head),
+			(b"hhea", hhea),
+			(b"hmtx", hmtx),
+			(b"loca", loca),
+			(b"maxp", maxp),
+		];
+		let num_tables = tables.len() as u16;
+		let mut ttf = Vec::new();
+		ttf.extend_from_slice(&0x0001_0000u32.to_be_bytes());
+		ttf.extend_from_slice(&num_tables.to_be_bytes());
+		ttf.extend_from_slice(&64u16.to_be_bytes()); // searchRange
+		ttf.extend_from_slice(&2u16.to_be_bytes()); // entrySelector
+		ttf.extend_from_slice(&48u16.to_be_bytes()); // rangeShift
+		let mut offset = 12u32 + u32::from(num_tables) * 16;
+		for (tag, data) in &tables {
+			ttf.extend_from_slice(*tag);
+			ttf.extend_from_slice(&0u32.to_be_bytes()); // checksum
+			ttf.extend_from_slice(&offset.to_be_bytes());
+			ttf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+			offset += ((data.len() as u32) + 3) & !3;
+		}
+		for (_, data) in tables {
+			ttf.extend_from_slice(&data);
+			while ttf.len() % 4 != 0 {
+				ttf.push(0);
+			}
+		}
+		ttf
+	}
+
+	#[test]
+	fn glyph_metrics_rejects_out_of_range_cmap_ids_without_panicking() {
+		let valid_cmap = build_cmap(&[(0, 3, fmt6_subtable('A' as u16, &[1]))]);
+		let font = Font::from_bytes(build_test_ttf(valid_cmap), FontSettings::default())
+			.expect("valid synthetic TTF");
+		let oob_gid = font.glyph_count();
+		let oob_cmap = build_cmap(&[(0, 3, fmt6_subtable('A' as u16, &[oob_gid]))]);
+		let subtable = select_unicode_subtable(cmap::Table::parse(&oob_cmap).expect("valid cmap"))
+			.expect("unicode subtable");
+		assert!(glyph_metrics(&font, subtable, 'A').is_none());
+	}
+
+	#[test]
+	fn middle_dot_renders_unicode_outline_despite_mac_roman_collision() {
+		// Unicode maps 'M' -> 2, '·' (U+00B7) -> 1 (small dot), '∑' (U+2211) -> 2
+		// (large box). Trailing Mac Roman aliases 0xB7 to glyph 2 (the Menlo
+		// collision).
+		let unicode_only = build_cmap(&[(
+			0,
+			4,
+			fmt12_subtable(&[(0x004d, 0x004d, 2), (0x00b7, 0x00b7, 1), (0x2211, 0x2211, 2)]),
+		)]);
+		let with_mac_roman = build_cmap(&[
+			(0, 4, fmt12_subtable(&[(0x004d, 0x004d, 2), (0x00b7, 0x00b7, 1), (0x2211, 0x2211, 2)])),
+			(1, 0, fmt6_subtable(0x00b7, &[2])),
+		]);
+		let font_clean =
+			Font::from_bytes(build_test_ttf(unicode_only.clone()), FontSettings::default())
+				.expect("valid Unicode-only TTF");
+		let font_menlo =
+			Font::from_bytes(build_test_ttf(with_mac_roman.clone()), FontSettings::default())
+				.expect("valid Mac Roman colliding TTF");
+		// Confirm fontdue's merged cmap actually exhibits the Mac Roman overwrite
+		// on this fixture.
+		assert_eq!(font_menlo.lookup_glyph_index('·'), 2);
+
+		let grid = Grid { cols: 8, rows: 4, repeat: 1, cell_w: 8, cell_h: 16 };
+		let params = RenderParams {
+			size:       64,
+			grid:       &grid,
+			doc:        false,
+			black_ink:  true,
+			wide_cells: true,
+		};
+		let sub_clean =
+			select_unicode_subtable(cmap::Table::parse(&unicode_only).expect("cmap")).expect("sub");
+		let sub_menlo =
+			select_unicode_subtable(cmap::Table::parse(&with_mac_roman).expect("cmap")).expect("sub");
+		let dot_clean =
+			render_png_with_face("·", &params, &font_clean, sub_clean).expect("render clean dot");
+		let dot_menlo =
+			render_png_with_face("·", &params, &font_menlo, sub_menlo).expect("render menlo dot");
+		let sum_menlo =
+			render_png_with_face("∑", &params, &font_menlo, sub_menlo).expect("render menlo sum");
+		assert_eq!(&*dot_menlo, &*dot_clean);
+		assert_ne!(&*dot_menlo, &*sum_menlo);
 	}
 }

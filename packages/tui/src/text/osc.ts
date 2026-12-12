@@ -22,22 +22,6 @@ export function hyperlink(text: string, uri: string, id?: string): string {
 	return `${OSC8}${params};${uri}${ST}${text}${OSC8};${ST}`;
 }
 
-/** Whether `text` opens an OSC 8 link. */
-export function hasHyperlink(text: string): boolean {
-	return text.includes(OSC8);
-}
-
-/** The target of the first OSC 8 link in `text`. */
-export function hyperlinkTarget(text: string): string | undefined {
-	for (const token of tokens(text)) {
-		if (!token.escape || !token.text.startsWith(OSC8)) continue;
-		const body = token.text.slice(OSC8.length, token.text.endsWith("\x07") ? -1 : -2);
-		const uri = body.slice(body.indexOf(";") + 1);
-		if (uri !== "") return uri;
-	}
-	return undefined;
-}
-
 /** `text` without its OSC 8 link markers (the linked text stays). */
 export function stripHyperlinks(text: string): string {
 	if (!text.includes(OSC8)) return text;

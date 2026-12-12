@@ -7,7 +7,7 @@ describe("/memory slash command", () => {
 		async input => {
 			const h = tuiSlash({ handleMemoryCommand: vi.fn(async () => {}) });
 			expect(await h.run(input)).toBe(true);
-			expect(h.composer.setText).toHaveBeenCalledWith("");
+			expect(h.composer.clearDraft).toHaveBeenCalledWith({ recall: false });
 			expect(h.handleMemoryCommand).toHaveBeenCalledWith(input);
 		},
 	);

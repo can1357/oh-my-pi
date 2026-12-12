@@ -123,7 +123,7 @@ describe("python prelude", () => {
 			...Array.from({ length: 3000 }, (_, i) => `row ${i}`),
 			"",
 		].join("\n");
-		using tmp = TempDir.createSync("@omp-py-prelude-spill-");
+		using tmp = TempDir.createSync("omp-py-prelude-spill-");
 		await Bun.write(tmp.join("local", "7.log"), largeArtifact);
 		const out = tmp.join("out.txt");
 		const { output, requests } = await withBridge(
@@ -176,6 +176,36 @@ describe("python prelude", () => {
 		} finally {
 			proxy.stop(true);
 		}
+	});
+
+	it("reads a bridged tool result's fields as attributes and names the fields a missing one could be", async () => {
+		const { output } = await withBridge(
+			[
+				"r = await tool.grep({'pattern': 'x'})",
+				"print(r.text, r['text'], r.details['matchCount'], json.dumps(r, sort_keys=True))",
+				"try:",
+				"    r.hasErrors",
+				"except AttributeError as e:",
+				"    print(e)",
+			].join("\n"),
+			() => ({ text: "a.ts:1:x", details: { matchCount: 1 } }),
+		);
+		expect(output).toBe(
+			[
+				'a.ts:1:x a.ts:1:x 1 {"details": {"matchCount": 1}, "text": "a.ts:1:x"}',
+				"tool result has no 'hasErrors'; it has: text, details",
+				"",
+			].join("\n"),
+		);
+	});
+
+	it("runs functions.<name> as the same host tool call as tool.<name>", async () => {
+		const { output, requests } = await withBridge(
+			"print(await functions.read({'path': 'a.ts'}))",
+			request => `read ${request.args.path}`,
+		);
+		expect(output).toBe("read a.ts\n");
+		expect(requests).toEqual([{ session: "test-session", run: "run", name: "read", args: { path: "a.ts" } }]);
 	});
 
 	it("forwards an exact workpool model selector and preserves omission through the real Python bridge", async () => {

@@ -48,13 +48,46 @@ import {
 	layoutText,
 	rowOf,
 } from "@oh-my-pi/pi-tui/term/painters/editor";
-import { lineStart, nextBoundary, previousBoundary } from "@oh-my-pi/pi-tui/term/widgets/editor";
+import {
+	lineEnd,
+	lineStart,
+	nextBoundary,
+	previousBoundary,
+	wordEndAfter,
+	wordStartBefore,
+} from "@oh-my-pi/pi-tui/term/widgets/editor";
 import { flattenLine, stripControl } from "@oh-my-pi/pi-tui/text/sanitize";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { formatNumber } from "@oh-my-pi/pi-utils";
 import { isSingleGrapheme } from "@oh-my-pi/pi-utils/graphemes";
-import type { TspEditorDecoration, TspEffect, TspPickerLevel, TspSpan, TspText } from "@oh-my-pi/pi-wire";
+import {
+	flattenRichText,
+	isRichTextAtom,
+	type RichText,
+	type RichTextAtom,
+	type RichTextPart,
+	type TspEditorDecoration,
+	type TspEffect,
+	type TspPickerLevel,
+	type TspSpan,
+	type TspText,
+} from "@oh-my-pi/pi-wire";
+import type { AudioContent } from "@oh-my-pi/pi-ai";
+import {
+	type AtomSymbols,
+	compactAudioAtoms,
+	compactImageAtoms,
+	formatAtomChip,
+	legacyTextToRichText,
+	richTextToLlmText,
+	richTextToPlainCopy,
+	typedRichTextRanges,
+	type ParseTypedRichTextOptions,
+} from "../../atoms";
 import { terminalIdentity } from "@oh-my-pi/pi-tui/driver/session";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import "../styles/composer";
+import { CHIP_BAND_ROWS } from "../styles/composer/chips";
 import type { UnifiedMentionSnapshot } from "../../autocomplete/mentions/engine";
 import { mentionTypedPart } from "../../autocomplete/mentions/parse";
 import { mentionScopeToken } from "../../autocomplete/mentions/scopes";
@@ -67,7 +100,7 @@ import {
 	SKILL_NAMESPACE,
 	subsequenceMatch,
 } from "../../autocomplete/tokens";
-import { getKeybindings } from "../../config/keybindings/keybindings";
+import { getKeybindings, type KeybindingsManager } from "../../config/keybindings/keybindings";
 import { thinkingDotToken } from "../../modes/view-model/overlays/model-browser";
 import { AUTO_THINKING } from "../../thinking/levels";
 import { fileUriForTerminal } from "../../utils/file-links";
@@ -75,32 +108,39 @@ import type { ComposerTerm } from "../styles/composer/frame";
 import type { MentionPopupTerm, PopupItemTerm, PopupTerm } from "../styles/composer/popup";
 import { type ComposerStatus, caretOverflow, composerShape } from "../styles/composer/shapes";
 import {
-	type Atom,
-	atomRanges,
-	type ChipKind,
-	chipColor,
-	chipLabel,
+	type AttachmentLoad,
+	type AudioAttachmentLoad,
 	collapsesPaste,
 	type DraftImage,
-	draftImageBlob,
-	expandAtoms,
 	type PixelSize,
-	withMarkerPixelSize,
 } from "./attachments";
+import { nativeAtomDecoration } from "./atom-decor";
+import {
+	AtomDocument,
+	type ComposerClipboard,
+	isAudioAtom,
+	isVisionAtom,
+	joinClipboard,
+	type PositionedAtom,
+	type PositionedAttachment,
+} from "./atom-doc";
 import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import * as logger from "@oh-my-pi/pi-utils/logger";
 import {
 	type AutocompleteProvider,
+	type AutocompleteResult,
 	type AutocompleteSuggestions,
 	type Completion,
 	inCompletionContext,
 	inSubmittedSlashContext,
 } from "./autocomplete";
 import type { VimMode } from "./vim";
-import { type Addressee, addressTo, type DraftAddress, draftAddress } from "./address";
-import { UndoHistory, type UndoStacks, VimEditor } from "./vim-editor";
+import { type Addressee, type DraftAddress, draftAddress } from "./address";
+import { UndoHistory, type UndoStacks, VimEditor, type VimSnapshot } from "./vim-editor";
 import { holdText, SpaceHoldGesture, type SpaceHoldHandler } from "../../config/keybindings/space-hold";
 import { MAIN_AGENT_ID } from "../../registry/agent-hub-types";
+import { compactionLabel } from "../../session/compaction/labels";
+import type { CompactionMethod, PendingIdleCompactionReason } from "../../session/compaction/types";
 import { actionKbd, actionKey, formatTooltipKey } from "../keys/hints";
 
 /**
@@ -110,18 +150,31 @@ import { actionKbd, actionKey, formatTooltipKey } from "../keys/hints";
  */
 export const FOCUS_ACTION = "focus:";
 
+/** Action fired when the user dismisses the pending compaction atom (Backspace at offset 0 or click). */
+export const CANCEL_COMPACTION_ACTION = "compaction.cancel";
+
+/** Pending cold-resume or model-switch compaction shown as a deletable leading atom. */
+export interface ComposerPendingCompaction {
+	readonly method: CompactionMethod;
+	readonly reason?: PendingIdleCompactionReason;
+	readonly targetTokens?: number;
+}
+
 /** Live state the composer shows (set by the app). */
 export interface ComposerState {
 	/** A turn runs: Stop replaces Send, the composer reads as pending. */
 	readonly running?: boolean;
 	/**
 	 * The draft's mode: code for a shell (`!` bash, `$` python) or a `/btw` side question (`?`).
-	 * Natively a chip stands in for the sigil and the composer's role names the mode
+	 * Natively a chip stands in for the sigil (hidden: the caret stays after it, ⌫ there deletes it
+	 * whole) and the composer's role names the mode
 	 * (`omp.editor.<kind>`; btw's is `omp.editor.btw-ask`).
 	 */
 	readonly shell?: { readonly kind: "bash" | "python" | "btw"; readonly excluded?: boolean };
 	/** Drafts go to the `/btw` note the user clicked, as its follow-ups: role `omp.editor.btw`, a `btw` chip that leads back to the chat. */
 	readonly btw?: boolean;
+	/** Drafts go to this `/tan` tangent, whose card the user clicked: a `tan <id>` chip that leads back to Main. */
+	readonly tangent?: string;
 	/**
 	 * The viewed subagent's lineage, outermost first and the viewed agent last; undefined on the main
 	 * session. Natively the viewing header (`omp.composer.focus`) names it over the draft.
@@ -132,12 +185,32 @@ export interface ComposerState {
 	 * the input and Send reads Skip & send (`omp.composer.skip`).
 	 */
 	readonly skipsAsk?: boolean;
+	/**
+	 * Compaction queued for the next user turn: a leading method and optional target budget
+	 * that Backspace at offset 0 (or clicking the chip) cancels.
+	 */
+	readonly pendingCompaction?: ComposerPendingCompaction;
+}
+
+/** Compact target budget shared by the leading chip and its tooltip. */
+function pendingCompactionBudget(pending: ComposerPendingCompaction): string | undefined {
+	return pending.targetTokens !== undefined ? `<${formatNumber(pending.targetTokens).toLowerCase()}` : undefined;
 }
 
 /** Whether two composer states draw the same composer (see {@link ComposerState}). */
 function sameComposerState(a: ComposerState, b: ComposerState): boolean {
-	if (a.running !== b.running || a.btw !== b.btw || a.skipsAsk !== b.skipsAsk) return false;
+	if (a.running !== b.running || a.btw !== b.btw || a.tangent !== b.tangent || a.skipsAsk !== b.skipsAsk) return false;
 	if (a.viewing?.length !== b.viewing?.length || a.viewing?.some((id, i) => id !== b.viewing?.[i])) return false;
+	if (a.pendingCompaction !== b.pendingCompaction) {
+		if (
+			a.pendingCompaction === undefined ||
+			b.pendingCompaction === undefined ||
+			a.pendingCompaction.method !== b.pendingCompaction.method ||
+			a.pendingCompaction.reason !== b.pendingCompaction.reason ||
+			a.pendingCompaction.targetTokens !== b.pendingCompaction.targetTokens
+		)
+			return false;
+	}
 	if (a.shell === b.shell) return true;
 	return (
 		a.shell !== undefined &&
@@ -245,8 +318,12 @@ export interface ComposerWordCompletion {
 	): void;
 }
 
-/** `[Image #N…]` / `[Video #N…]` reference markers in submitted text (with a legacy ` attachment://N` after them). */
-const VISION_MARKER = /\[(Image|Video) #([1-9]\d*)((?:,[^\]\n]*)?)\](?: attachment:\/\/\2(?!\d))?/g;
+/**
+ * Typed graphemes that take the place of the provisional space a Tab word accept adds, so they
+ * attach to the accepted word: closing punctuation, `-` for compounds (`cross-platform`), and a
+ * newline (no trailing blank). Quotes are excluded: they may open a quote.
+ */
+const SPACE_ABSORBERS = /^[-.,;:!?)\]}\n]$/;
 
 function isMentionItem(item: unknown): item is MentionItem {
 	return (
@@ -260,41 +337,6 @@ function isMentionItem(item: unknown): item is MentionItem {
  */
 function isScopeEntry(palette: MentionPaletteView): boolean {
 	return palette.trigger === "@" && palette.typed === "" && palette.scopes.length > 0;
-}
-
-/** A token of the draft that shows as a chip (`/skill:name` as `🧩 name`) and is sent as `expansion`. */
-export interface DraftToken {
-	/** UTF-16 range of the token in the text it was found in. */
-	readonly from: number;
-	readonly to: number;
-	/** Where the token's match ends when it reaches past `to` (prose punctuation after it stays text). */
-	readonly matchEnd?: number;
-	readonly label: string;
-	readonly expansion: string;
-	/** The chip's span style (a theme style token; `accent strong` when absent). */
-	readonly s?: string;
-	/** The file the chip opens (and the line), linked where the terminal draws links. */
-	readonly link?: { readonly path: string; readonly line?: number };
-}
-
-/**
- * Finds the tokens of `text` that collapse into chips: in restored drafts, and while typing once
- * a token is complete (something follows it). `taken(label, expansion)` tells whether the draft
- * already holds a chip with that label standing for something else (that token must stay text).
- */
-export type TokenAtomizer = (
-	text: string,
-	taken: (label: string, expansion: string) => boolean,
-) => readonly DraftToken[];
-
-/** One atomizer over several: their tokens in text order, the first of overlapping ones kept. */
-export function combineAtomizers(...atomizers: readonly TokenAtomizer[]): TokenAtomizer {
-	return (text, taken) => {
-		const tokens = atomizers.flatMap(atomizer => atomizer(text, taken)).sort((a, b) => a.from - b.from);
-		const out: DraftToken[] = [];
-		for (const token of tokens) if (out.length === 0 || token.from >= out.at(-1)!.to) out.push(token);
-		return out;
-	};
 }
 
 export interface ComposerOptions {
@@ -321,16 +363,61 @@ export interface ComposerOptions {
 	readonly imeSafeCursor?: boolean;
 	/** Symbol lookup for chip glyphs (the theme's `symbols.symbol`). */
 	readonly symbol?: (key: string) => string;
-	readonly onSubmit?: (text: string) => void;
+	readonly onSubmit?: (text: string, richText: readonly RichTextPart[]) => void;
 }
 
 const NATIVE_PLACEHOLDER = "What are we cooking?";
 const HISTORY_LIMIT = 100;
+type EditKind = "type" | "edit" | "history" | "vim" | "relabel";
+type SecretAtom = Extract<RichTextAtom, { type: "secret" }>;
+
+interface ProjectionEdit {
+	readonly from: number;
+	readonly to: number;
+	readonly insert: string;
+}
+
+function projectionEdit(previous: string, text: string, before: number, after: number, start?: number): ProjectionEdit {
+	// Built-in completions replace the token immediately before the caret. Anchor there
+	// before considering common text: repeated text to the right is not part of the edit.
+	if (
+		start !== undefined &&
+		start <= Math.min(before, after) &&
+		text.slice(0, start) === previous.slice(0, start) &&
+		text.slice(after) === previous.slice(before)
+	) {
+		return { from: start, to: before, insert: text.slice(start, after) };
+	}
+	let from = 0;
+	const max = Math.min(previous.length, text.length);
+	while (from < max && previous[from] === text[from]) from++;
+	let oldEnd = previous.length;
+	let newEnd = text.length;
+	while (oldEnd > from && newEnd > from && previous[oldEnd - 1] === text[newEnd - 1]) {
+		oldEnd--;
+		newEnd--;
+	}
+	return { from, to: oldEnd, insert: text.slice(from, newEnd) };
+}
+function isVisionAtomPart(
+	part: Exclude<RichTextPart, string>,
+): part is Extract<RichTextAtom, { type: "image" | "video" }> {
+	return part.type !== "md" && isVisionAtom(part);
+}
+
+const KILL_RING_LIMIT = 60;
 const SHELL_SIGIL = /^\s*(?:!!?|\$\$?|\?)[ \t]?/;
+/** Where `text`'s leading shell or `/btw` sigil ends, with the blanks around it (0 without one). */
+const sigilEnd = (text: string): number => SHELL_SIGIL.exec(text)?.[0].length ?? 0;
 const SHELL_TITLES: Record<"bash" | "python" | "btw", string> = {
 	bash: "Runs in your shell",
 	python: "Runs in Python",
 	btw: "Asks a /btw side question",
+};
+const SHELL_ICONS: Record<"bash" | "python" | "btw", string> = {
+	bash: "bash",
+	python: "python",
+	btw: "question",
 };
 
 /** `text` as one plain line: control sequences dropped, whitespace runs collapsed. */
@@ -338,25 +425,36 @@ function plainLine(text: string): string {
 	return flattenLine(stripControl(text));
 }
 
-/** What a draft holds besides its text: atoms and attached images (with their links). */
+/** A draft's structure and the image slots it refers to. */
 interface DraftState {
-	readonly atoms: readonly Atom[];
+	readonly document: AtomDocument;
 	readonly images: readonly DraftImage[];
 	readonly links: readonly (string | undefined)[];
 }
 
-/** A recallable prompt: its text and, for a draft or a submission made here, what its chips stood for. */
 interface HistoryEntry {
 	readonly text: string;
 	readonly state?: DraftState;
 }
 
-/** The draft a recall stepped away from: its text, caret, attachments and undo history. */
 interface StashedDraft {
-	readonly text: string;
 	readonly cursor: number;
 	readonly state: DraftState;
 	readonly undo: UndoStacks;
+}
+
+export type { ComposerClipboard } from "./atom-doc";
+
+interface ImageAttachmentOptions {
+	readonly type?: "image" | "video";
+	readonly size?: PixelSize;
+	readonly link?: string;
+	readonly annotation?: string;
+}
+
+const kAttachmentResult = Symbol("composer.attachmentResult");
+interface LoadingDraftImage extends DraftImage {
+	[kAttachmentResult]?: { dims: PixelSize | undefined; link: string | undefined } | false;
 }
 
 /** Resolves links (file paths, URLs) for attached images that have none; `undefined` where there is none. */
@@ -370,23 +468,29 @@ export class Composer {
 	field!: UiNode;
 
 	readonly #options: ComposerOptions;
-	readonly #text: Signal<string>;
+	readonly #document: Signal<AtomDocument>;
+	readonly #text: Accessor<string>;
+	#symbols: AtomSymbols | undefined;
 	readonly #cursor: Signal<number>;
 	#revision = 0;
 
 	readonly #history = new UndoHistory();
 	#typingAt = -1;
 	#typedBlank = false;
+	/** The space a Tab word accept just added, ending at `at` in draft `revision`; the next typed grapheme settles it ({@link #settleSpace}). */
+	#provisionalSpace: { revision: number; at: number } | undefined;
 	#jump: "forward" | "backward" | undefined;
+	readonly #killRing: ComposerClipboard[] = [];
+	#killAction: { revision: number; cursor: number; yank?: { from: number; to: number; index: number } } | undefined;
 
 	/** Newest first. */
 	readonly #entries: HistoryEntry[] = [];
 	#historyIndex = -1;
 	#historyDraft: StashedDraft | null = null;
 	/** Vim's `k`/`j` are stepping through history, at this entry (kept across edits to it, unlike {@link #historyIndex}). */
-	#vimBrowse: { at: number } | null = null;
+	#vimBrowse: { at: number; document: AtomDocument } | null = null;
 	/** Edits made to entries `k` recalled, by index, kept (as zsh keeps them) until the prompt is sent. */
-	readonly #vimEdits = new Map<number, string>();
+	readonly #vimEdits = new Map<number, DraftState>();
 	#persistHistory: ((text: string) => void) | undefined;
 	/** The last submission handed to the app's {@link onSubmit}: its recall entry waits for {@link addToHistory}. */
 	#submitted: { readonly entry: HistoryEntry; readonly sent: string } | undefined;
@@ -402,29 +506,44 @@ export class Composer {
 	/** What Tern shows in an empty draft (the session's title, who the draft goes to); undefined: the default. */
 	readonly #nativePlaceholder = signal<TspText | undefined>(undefined);
 
-	readonly #atoms: Signal<readonly Atom[]> = signal<readonly Atom[]>([]);
-	readonly #counts: Record<ChipKind, number> = { paste: 0, image: 0, video: 0 };
-	/** Images the draft's chips stand for. */
+	/** Image slots named by draft atoms. Unreferenced slots remain available to undo until submit. */
 	readonly pendingImages: DraftImage[] = [];
 	/** Each pending image's source link (a file path or URL), parallel to {@link pendingImages}. */
 	readonly pendingImageLinks: (string | undefined)[] = [];
+	/** Audio slots named by draft audio atoms. Unreferenced slots remain available to undo until submit. */
+	readonly pendingAudios: AudioContent[] = [];
+	/** Each pending audio's source link (file path), parallel to {@link pendingAudios}. */
+	readonly pendingAudioLinks: (string | undefined)[] = [];
+	/**
+	 * Placeholders of attachments still loading ({@link beginAttachment} / {@link beginAudioAttachment}),
+	 * each holding its chip's place among {@link pendingImages} or {@link pendingAudios}, with how far along
+	 * it is (0–1, undefined while unknown).
+	 */
+	readonly #loads = new Map<DraftImage | AudioContent, Signal<number | undefined>>();
+	/** Bumped when an attachment starts or stops loading. */
+	readonly #loadsRevision = signal(0);
+	/** Work held until the draft's attachments are in ({@link afterAttachments}), in order. */
+	readonly #afterLoads: (() => void)[] = [];
+	/** Settles once nothing waits for the draft's attachments ({@link whenAttached}). */
+	#attached: PromiseWithResolvers<void> | undefined;
 	/**
 	 * Receives each submission (after atoms are expanded and the submit transform ran); replaces
 	 * the `onSubmit` option. The app's input loop sets it.
 	 */
-	onSubmit: ((text: string) => void) | undefined;
+	onSubmit: ((text: string, richText: readonly RichTextPart[]) => void) | undefined;
 	/**
 	 * Receives every Vim yank, and anything stored into `"+`/`"*` (`register`), for the system
 	 * clipboard; linewise text ends in a newline.
 	 */
-	onYank: ((text: string, register: string | undefined) => void) | undefined;
+	onYank: ((text: string, register: string | undefined, payload?: ComposerClipboard) => void) | undefined;
 	/** Reads the system clipboard for Vim's `"+p`/`"*p`; without it they put the last `"+y`. */
 	readClipboard: (() => Promise<string>) | undefined;
+	readRichClipboard: (() => Promise<ComposerClipboard | undefined>) | undefined;
 	/** Vim's `/` and `?`: open the prompt-history search. */
 	onHistorySearch: (() => void) | undefined;
 	/** Vim's `k` off the draft's top, not browsing history: true when the app took the keys (an ask waiting above). */
 	onUpFromTop: (() => boolean) | undefined;
-	#atomizer: TokenAtomizer | undefined;
+	#typedRichText: ParseTypedRichTextOptions | undefined;
 	#autocomplete: AutocompleteProvider | undefined;
 	readonly #actionHandlers: ComposerActionHandler[] = [];
 	#spaceHold: SpaceHoldGesture | undefined;
@@ -471,7 +590,9 @@ export class Composer {
 	constructor(options: ComposerOptions = {}) {
 		this.#options = options;
 		const text = options.text ?? "";
-		this.#text = signal(text);
+		this.#document = signal(new AtomDocument(text));
+		this.#text = computed(() => this.#document().text);
+		this.#symbols = options.symbol;
 		this.#cursor = signal(text.length);
 		this.#shape = signal(options.shape ?? "box");
 		this.#paddingX = signal(options.paddingX);
@@ -486,19 +607,27 @@ export class Composer {
 		this.#vimLayer = new VimEditor({
 			text: () => this.#text(),
 			cursor: () => this.#cursor(),
-			set: (text, cursor) => this.#change(0, this.#text().length, text, cursor, "vim"),
+			set: (text, cursor) => this.#replaceProjection(text, cursor, "vim"),
+			document: () => this.#document.peek(),
+			setDocument: (document, cursor) => this.#commitEdit(document, cursor, "vim"),
+			restoreDocument: snapshot => this.#restoreSnapshot(snapshot),
+			snapshotMedia: document => this.#snapshotNestedMedia(document),
+			clipboardDocument: payload => this.#buildClipboardDocument(payload),
+			clipboardSlice: (document, from, to) => this.#clipboardRange(document, from, to),
 			history: this.#history,
 			recordsUndo: true,
 			startMode: () => this.#vimStartMode,
 			layout: () => lastLayout(this.field),
-			atoms: text => atomRanges(text, this.#atoms.peek()),
 			historyStep: (older, count) => this.#vimHistoryStep(older, count),
 			historySearch: () => this.onHistorySearch?.(),
 			// `:` starts a slash command only where there is a completion source to list the commands.
 			get commandLine() {
 				return composer.#autocomplete ? () => composer.#typeCommandSlash() : undefined;
 			},
-			onYank: (text, register) => this.onYank?.(text, register),
+			onYank: (text, register, payload) => this.onYank?.(text, register, payload),
+			get readRichClipboard() {
+				return composer.readRichClipboard;
+			},
 			get readClipboard() {
 				const read = composer.readClipboard;
 				return read ? () => read() : undefined;
@@ -531,74 +660,203 @@ export class Composer {
 		return this.#completion() !== null;
 	}
 
-	/** Replace the draft (caret at its end; a new undo step). */
+	/** Replace the draft with literal text (caret at its end; a new undo step). */
 	setText(text: string): void {
+		this.setRichText(text);
+	}
+
+	/** Replace the draft. Supplying image slots starts a new draft rather than editing this one. */
+	setRichText(
+		rich: RichText,
+		images?: readonly (DraftImage | undefined)[],
+		links?: readonly (string | undefined)[],
+	): void {
 		this.#recalledState = false;
 		this.#vimBrowse = null;
 		this.#vimEdits.clear();
-		this.#change(0, this.#text().length, text, text.length, "edit");
+		batch(() => {
+			if (images) this.#resetDraft();
+			const content = images ? this.#appendImageSlots(rich, images, links) : rich;
+			const document = AtomDocument.fromRichText(content, this.#symbols, this.pendingImages);
+			this.#commitEdit(document, document.text.length, images ? "history" : "edit");
+			if (images) this.relinkImages();
+		});
+	}
+
+	/** The draft's exact structure, including attachments and inline chips. */
+	richText(): readonly RichTextPart[] {
+		return this.#document().toRichText();
+	}
+
+	sliceRichText(from = 0, to = this.#text().length): readonly RichTextPart[] {
+		return this.#document().sliceRichText(from, to);
+	}
+
+	/** Copy the selected range (whole atoms), with the image slots that its references name. */
+	copySelection(): ComposerClipboard | undefined {
+		const cursor = this.#cursor();
+		const range = this.field.fieldSelection!.range(cursor) ?? this.#vim?.selection();
+		return range && range.from < range.to
+			? this.#clipboardRange(this.#document.peek(), range.from, range.to)
+			: undefined;
+	}
+
+	cutSelection(): ComposerClipboard | undefined {
+		const cursor = this.#cursor();
+		const selection = this.field.fieldSelection!;
+		const range = selection.range(cursor) ?? this.#vim?.selection();
+		if (!range || range.from >= range.to) return undefined;
+		const copied = this.#clipboardRange(this.#document.peek(), range.from, range.to);
+		selection.anchor = null;
+		this.#change(range.from, range.to, "", range.from, "edit");
+		return copied;
+	}
+
+	#clipboardRange(document: AtomDocument, from: number, to: number): ComposerClipboard {
+		const richText = document.sliceRichText(from, to);
+		const compacted = compactImageAtoms(richText, this.pendingImages);
+		return compacted
+			? { richText: compacted.richText, images: compacted.keep.map(i => this.pendingImages[i]) }
+			: { richText, images: this.pendingImages.slice() };
+	}
+
+	/** Redraw atom labels with the new symbol preset, without changing any of their payloads. */
+	relabel(symbols = this.#symbols): void {
+		this.#symbols = symbols;
+		const { document, offset } = this.#document.peek().relabel(symbols);
+		const selection = this.field.fieldSelection!;
+		batch(() => {
+			if (selection.anchor !== null) selection.anchor = offset(selection.anchor);
+			this.#commitEdit(document, offset(this.#cursor()), "relabel");
+		});
 	}
 
 	/** Undo the last change. */
 	undo(): void {
-		const last = this.#history.undo({ text: this.#text(), cursor: this.#cursor() });
-		if (!last) return;
-		this.#typingAt = -1;
-		this.#closeCompletion();
-		this.#revision++;
-		batch(() => {
-			this.#text.set(last.text);
-			this.#cursor.set(last.cursor);
-		});
+		this.#stepHistory("undo");
 	}
 
-	/**
-	 * Replace `[from, to)` with `insert`, caret to `cursor`. Deleting into an
-	 * atom widens the deletion to the whole atom. `type` changes (typed
-	 * graphemes) merge into one undo step until a blank or a jump; `history`
-	 * (a recall) and `vim` (Vim's own edits, undo and redo) push none.
-	 */
-	#change(from: number, to: number, insert: string, cursor: number, kind: "type" | "edit" | "history" | "vim"): void {
-		const text = this.#text();
-		if (insert === "" && from < to) {
-			for (const range of atomRanges(text, this.#atoms())) {
-				if (range.from < to && range.to > from) {
-					from = Math.min(from, range.from);
-					to = Math.max(to, range.to);
-					cursor = from;
-				}
-			}
+	#snapshot(): VimSnapshot {
+		const document = this.#document.peek();
+		return { text: document.text, cursor: this.#cursor(), document, media: this.#snapshotNestedMedia(document) };
+	}
+
+	#snapshotNestedMedia(document: AtomDocument): VimSnapshot["media"] {
+		// Vision chips own their bytes. Media nested inside a paste owns only a slot reference.
+		if (!this.pendingImages.length || !document.atoms.some(atom => atom.data.type === "paste")) return undefined;
+		return { images: this.pendingImages.slice(), links: this.pendingImageLinks.slice() };
+	}
+
+	#stepHistory(direction: "undo" | "redo"): void {
+		// A speech preview must never become an undo or redo snapshot.
+		if (this.#volatile.peek()) return;
+		const snapshot = this.#history[direction](this.#snapshot());
+		if (!snapshot) return;
+		this.field.fieldSelection!.anchor = null;
+		this.#typingAt = -1;
+		this.#closeCompletion();
+		const restored = this.#restoreSnapshot(snapshot);
+		this.#commitEdit(restored.document, restored.cursor, "history");
+	}
+
+	#restoreSnapshot(snapshot: VimSnapshot): { document: AtomDocument; cursor: number } {
+		let document = snapshot.document ?? new AtomDocument(snapshot.text);
+		let cursor = snapshot.cursor;
+		if (snapshot.media) {
+			this.pendingImages.splice(0, this.pendingImages.length, ...snapshot.media.images);
+			this.pendingImageLinks.splice(0, this.pendingImageLinks.length, ...snapshot.media.links);
 		}
-		const next = text.slice(0, from) + insert + text.slice(to);
-		const before = { text, cursor: this.#cursor() };
+		if (!document.atoms.length) return { document, cursor };
+		for (let i = document.atoms.length - 1; i >= 0; i--) {
+			const atom = document.atoms[i]!;
+			const image = atom.image as LoadingDraftImage | undefined;
+			if (image?.[kAttachmentResult] !== false) continue;
+			const to = atom.to + (document.text[atom.to] === " " ? 1 : 0);
+			if (cursor > atom.from) cursor -= Math.min(cursor, to) - atom.from;
+			document = document.applyEdit(atom.from, to, "", atom.from).document;
+		}
+		const sized = document.updateAtom(
+			({ data, image }) => {
+				const result = (image as LoadingDraftImage | undefined)?.[kAttachmentResult];
+				return Boolean(result && isVisionAtom(data) && (data.dims !== result.dims || data.link !== result.link));
+			},
+			atom => ({
+				data: { ...atom.data, ...(atom.image as LoadingDraftImage)[kAttachmentResult] },
+				image: atom.image,
+			}),
+			this.#symbols,
+		);
+		for (const { data, image } of sized.document.atoms) {
+			if (!image || !isVisionAtom(data)) continue;
+			const at = data.n - 1;
+			if (this.pendingImages[at] !== image) {
+				this.pendingImages[at] = image;
+				this.pendingImageLinks[at] = data.link;
+			} else if (data.link) this.pendingImageLinks[at] ??= data.link;
+		}
+		const relabeled = sized.document.relabel(this.#symbols);
+		return { document: relabeled.document, cursor: relabeled.offset(sized.offset(cursor)) };
+	}
+
+	#change(from: number, to: number, insert: string, cursor: number, kind: EditKind): void {
+		const before = this.#snapshot();
+		const result = this.#document.peek().applyEdit(from, to, insert, cursor);
+		this.#commitEdit(result.document, result.cursor, kind, before, insert, from);
+	}
+
+	/** Replace only the text the string-based caller changed, leaving unrelated atoms alone. */
+	#replaceProjection(text: string, cursor: number, kind: EditKind): void {
+		const previous = this.#text();
+		if (text === previous) {
+			this.#commitEdit(this.#document.peek(), cursor, kind);
+			return;
+		}
+		const { from, to, insert } = projectionEdit(previous, text, this.#cursor(), cursor);
+		this.#change(from, to, insert, cursor, kind);
+	}
+
+	#commitEdit(
+		document: AtomDocument,
+		cursor: number,
+		kind: EditKind,
+		before = this.#snapshot(),
+		insert = "",
+		from = before.cursor,
+	): void {
+		const changed = document !== before.document;
+		cursor = document.clampCursor(cursor, before.cursor);
 		if (kind === "type" || kind === "edit") {
 			// Typing is one step per word with the blanks after it.
 			const blank = /^\s+$/.test(insert);
 			const merges = kind === "type" && from === this.#typingAt && (blank || !this.#typedBlank);
-			if (!merges && next !== text) this.#history.push(before);
+			if (!merges && changed) this.#history.push(before);
 			this.#typedBlank = blank;
-			this.#typingAt = kind === "type" ? from + insert.length : -1;
+			this.#typingAt = kind === "type" ? cursor : -1;
 		} else if (kind === "vim") this.#typingAt = -1;
-		if (next !== text || cursor !== before.cursor) this.#closeCompletion();
-		if (next !== text) {
+		if (changed || cursor !== before.cursor) this.#closeCompletion();
+		if (changed) {
 			this.#revision++;
-			if (kind !== "history") this.#historyIndex = -1;
+			if (kind !== "history" && kind !== "relabel") this.#historyIndex = -1;
 		}
 		batch(() => {
-			this.#text.set(next);
-			this.#cursor.set(Math.max(0, Math.min(next.length, cursor)));
+			this.#document.set(document);
+			this.#cursor.set(cursor);
 		});
 		// Vim follows the field's own edits into its Insert session (`.` replays what it typed).
-		if (kind !== "vim") this.#vim?.edited(before);
+		if (kind !== "vim" && kind !== "relabel") this.#vim?.edited(before);
 	}
 
-	#insert(text: string, kind: "edit" | "type" = "edit"): { from: number; to: number } {
+	#selectionRange(): { from: number; to: number } {
 		const cursor = this.#cursor();
 		const selection = this.field.fieldSelection!;
 		const range = selection.range(cursor) ?? { from: cursor, to: cursor };
 		selection.anchor = null;
-		this.#change(range.from, range.to, text, range.from + text.length, range.from === range.to ? kind : "edit");
 		return range;
+	}
+
+	#insert(text: string): void {
+		const { from, to } = this.#selectionRange();
+		this.#change(from, to, text, from + text.length, "edit");
 	}
 
 	/** Lines of the draft and the caret's line and column. */
@@ -612,139 +870,458 @@ export class Composer {
 
 	// ─── Attachments ────────────────────────────────────────────────────────
 
-	/**
-	 * The token of chip `n` of `kind` in this composer's glyphs (the symbol preset's `chip.*`, see
-	 * {@link ComposerOptions.symbol}): what an attachment the app inserts ({@link insertAtom}) is labelled.
-	 */
-	chipLabel(kind: ChipKind, n: number): string {
-		return chipLabel(kind, n, this.#options.symbol);
+	#compactDocumentMedia(document: AtomDocument, cursor: number): { document: AtomDocument; cursor: number } {
+		const compacted = compactImageAtoms(document.toRichText(), this.pendingImages);
+		if (!compacted) return { document, cursor };
+		this.pendingImageLinks.splice(
+			0,
+			this.pendingImageLinks.length,
+			...compacted.keep.map(i => this.pendingImageLinks[i]),
+		);
+		this.pendingImages.splice(0, this.pendingImages.length, ...compacted.keep.map(i => this.pendingImages[i]!));
+		const atoms = compacted.richText.filter(isRichTextAtom);
+		let next = 0;
+		const updated = document.updateAtom(
+			() => true,
+			atom => ({ data: atoms[next++]!, image: atom.image }),
+			this.#symbols,
+		);
+		return { document: updated.document, cursor: updated.offset(cursor) };
 	}
 
-	/** Attach `content` as a text chip at the caret; the submission carries `expansion` (default: the content). */
-	insertTextAttachment(content: string, expansion: string = content): void {
-		const n = ++this.#counts.paste;
-		const label = this.chipLabel("paste", n);
-		this.#atoms.set([
-			...this.#atoms(),
-			{ label, kind: "paste", n, expansion, ...(expansion !== content ? { content } : {}) },
-		]);
-		this.#insert(`${label} `);
-	}
-
-	/**
-	 * Insert an atom labelled `label` (a chip of `kind`, a text chip by default) expanding to
-	 * `expansion` on submit. An image joins {@link pendingImages} with its source `link`.
-	 */
-	insertAtom(
-		label: string,
-		expansion: string,
-		options?: { kind?: ChipKind; image?: DraftImage; link?: string },
+	/** Insert structured text at the caret, replacing the selection. */
+	insertRichText(
+		rich: RichText,
+		images?: readonly (DraftImage | undefined)[],
+		links?: readonly (string | undefined)[],
+		audios?: readonly (AudioContent | undefined)[],
+		audioLinks?: readonly (string | undefined)[],
 	): void {
-		if (options?.image) {
-			this.pendingImages.push(options.image);
-			this.pendingImageLinks.push(options.link);
+		const { from, to } = this.#selectionRange();
+		const before = this.#snapshot();
+		const pasteRemapped = this.#remapPasteNumbers(rich, from, to);
+		const withImages = images ? this.#appendImageSlots(pasteRemapped, images, links) : pasteRemapped;
+		const content = audios ? this.#appendAudioSlots(withImages, audios, audioLinks) : withImages;
+		let result = this.#document
+			.peek()
+			.insertRichText(from, to, content, this.#symbols, this.pendingImages, this.pendingAudios);
+		if (images?.length) {
+			result = this.#compactDocumentMedia(result.document, result.cursor);
 		}
-		this.#registerAtom(label, expansion, options);
-		this.#insert(`${label} `);
+		if (audios?.length) {
+			result = this.#compactDocumentAudios(result.document, result.cursor);
+		}
+		this.#commitEdit(result.document, result.cursor, "edit", before);
+		if (images) this.relinkImages();
 	}
 
-	/** Remember `label` as an atom of the draft without inserting it (the text already holds it). */
-	#registerAtom(label: string, expansion: string, options?: { kind?: ChipKind; image?: DraftImage }): void {
-		const n = Number(/#(\d+)/.exec(label)?.[1] ?? 0);
-		this.#atoms.set([
-			...this.#atoms.peek(),
-			{ label, kind: options?.kind ?? "paste", n, expansion, image: options?.image },
-		]);
+	#compactDocumentAudios(document: AtomDocument, cursor: number): { document: AtomDocument; cursor: number } {
+		const compacted = compactAudioAtoms(document.toRichText(), this.pendingAudios);
+		if (!compacted) return { document, cursor };
+		this.pendingAudioLinks.splice(
+			0,
+			this.pendingAudioLinks.length,
+			...compacted.keep.map(i => this.pendingAudioLinks[i]),
+		);
+		this.pendingAudios.splice(0, this.pendingAudios.length, ...compacted.keep.map(i => this.pendingAudios[i]!));
+		const atoms = compacted.richText.filter(isRichTextAtom);
+		let next = 0;
+		const updated = document.updateAtom(
+			() => true,
+			atom => ({ data: atoms[next++]!, image: atom.image, audio: atom.audio }),
+			this.#symbols,
+		);
+		return { document: updated.document, cursor: updated.offset(cursor) };
 	}
 
-	/** The draft with every atom (chip, token) replaced by what it stands for. */
-	expandedText(): string {
-		return expandAtoms(this.#text(), this.#atoms());
+	#appendAudioSlots(
+		rich: RichText,
+		audios: readonly (AudioContent | undefined)[],
+		links?: readonly (string | undefined)[],
+	): RichText {
+		if (audios.length === 0 && typeof rich === "string") return rich;
+		const slots = audios.map((audio, i) => {
+			if (!audio) return 0;
+			this.pendingAudioLinks.push(links?.[i]);
+			return this.pendingAudios.push(audio);
+		});
+		const remap = (input: RichText): RichText =>
+			flattenRichText(input).flatMap((part): RichTextPart[] => {
+				if (typeof part === "string") return [part];
+				if (part.type === "paste") {
+					const content = typeof part.content === "string" ? part.content : remap(part.content);
+					return [content === part.content ? part : { ...part, content }];
+				}
+				if (part.type !== "audio") return [part];
+				const n = slots[part.n - 1];
+				if (!n) return [];
+				const link = links?.[part.n - 1] ?? part.link;
+				if (link) this.pendingAudioLinks[n - 1] = link;
+				return n === part.n && link === part.link ? [part] : [{ ...part, n, ...(link ? { link } : {}) }];
+			});
+		return remap(rich);
 	}
 
-	/**
-	 * Replace the draft with restored `text` (a dequeued or detached draft), turning image markers
-	 * and tokens ({@link setAtomizer}) back into chips. Pending images stay as they are.
-	 */
-	setCollapsedText(text: string): void {
-		this.setText(this.#collapse(text));
+	#buildClipboardDocument(payload: ComposerClipboard): AtomDocument {
+		const content = this.#appendImageSlots(payload.richText, payload.images);
+		if (payload.images.length) this.relinkImages();
+		return AtomDocument.fromRichText(content, this.#symbols, this.pendingImages);
+	}
+
+	/** Append nonempty clipboard slots; rewrite only structured references in the incoming content. */
+	#appendImageSlots(
+		rich: RichText,
+		images: readonly (DraftImage | undefined)[],
+		links?: readonly (string | undefined)[],
+	): RichText {
+		if (images.length === 0 && typeof rich === "string") return rich;
+		const slots = images.map((image, i) => {
+			if (!image) return 0;
+			this.pendingImageLinks.push(links?.[i]);
+			return this.pendingImages.push(image);
+		});
+		const remap = (input: RichText): RichText =>
+			flattenRichText(input).flatMap((part): RichTextPart[] => {
+				if (typeof part === "string") return [part];
+				if (part.type === "paste") {
+					const content = typeof part.content === "string" ? part.content : remap(part.content);
+					return [content === part.content ? part : { ...part, content }];
+				}
+				if (!isVisionAtomPart(part)) return [part];
+				const n = slots[part.n - 1];
+				if (!n) return [];
+				const link = links?.[part.n - 1] ?? part.link;
+				if (link) this.pendingImageLinks[n - 1] = link;
+				return n === part.n && link === part.link ? [part] : [{ ...part, n, ...(link ? { link } : {}) }];
+			});
+		return remap(rich);
+	}
+
+	/** Assign fresh paste chip numbers when inserting copied/pasted paste atoms beside existing ones. */
+	#remapPasteNumbers(rich: RichText, replaceFrom: number, replaceTo: number): RichText {
+		if (typeof rich === "string") return rich;
+		const doc = this.#document.peek();
+		const snapped = doc.snapRange(replaceFrom, replaceTo);
+		let maxN = 0;
+		for (const atom of doc.atoms) {
+			if (atom.from >= snapped.from && atom.to <= snapped.to) continue;
+			if (atom.data.type === "paste" && atom.data.n > maxN) maxN = atom.data.n;
+		}
+		if (maxN === 0) return rich;
+		let changed = false;
+		const nextFor = new Map<number, number>();
+		const remap = (input: RichText): RichText =>
+			flattenRichText(input).map(part => {
+				if (typeof part === "string" || part.type !== "paste") return part;
+				let assigned = nextFor.get(part.n);
+				if (assigned === undefined) {
+					assigned = ++maxN;
+					nextFor.set(part.n, assigned);
+				}
+				const content = typeof part.content === "string" ? part.content : remap(part.content);
+				if (assigned === part.n && content === part.content) return part;
+				changed = true;
+				return { ...part, n: assigned, content };
+			});
+		const out = remap(rich);
+		return changed ? out : rich;
+	}
+
+	/** Attach `content` as a paste chip at the caret. */
+	insertTextAttachment(content: RichText, options?: { wrapped?: boolean }): void {
+		let n = 1;
+		for (const { data } of this.#document.peek().atoms) if (data.type === "paste") n = Math.max(n, data.n + 1);
+		this.insertRichText([{ type: "paste", n, content, ...(options?.wrapped ? { wrapped: true } : {}) }, " "]);
+	}
+
+	/** Attach an audio recording chip at the caret. */
+	attachAudio(
+		audio: AudioContent,
+		options: { duration?: number; link?: string; waveform?: readonly number[] } = {},
+	): void {
+		const atom: RichTextAtom = {
+			type: "audio",
+			n: 1,
+			...(options.duration !== undefined ? { duration: options.duration } : {}),
+			...(options.waveform && options.waveform.length > 0 ? { waveform: options.waveform } : {}),
+			...(options.link ? { link: options.link } : {}),
+		};
+		this.insertRichText([atom, " "], undefined, undefined, [audio], [options.link]);
+	}
+
+	/** Insert the chip for an audio attachment still preparing; tracks progress until it lands or fails. */
+	beginAudioAttachment(): AudioAttachmentLoad {
+		const placeholder: AudioContent = { type: "audio", data: "", mimeType: "" };
+		const progress = signal<number | undefined>(undefined);
+		this.#loads.set(placeholder, progress);
+		this.#loadsRevision.set(this.#loadsRevision.peek() + 1);
+		this.attachAudio(placeholder);
+		return {
+			progress: fraction => {
+				if (this.#loads.get(placeholder) === progress) progress.set(fraction);
+			},
+			land: (audio, duration, link, waveform) => {
+				if (!this.#loads.delete(placeholder)) return;
+				Object.assign(placeholder, audio);
+				const at = this.pendingAudios.indexOf(placeholder);
+				if (at !== -1) this.pendingAudioLinks[at] = link;
+				const { document, offset } = this.#document.peek().updateAtom(
+					atom => atom.audio === placeholder,
+					atom => ({
+						data: {
+							...(atom.data as Extract<RichTextAtom, { type: "audio" }>),
+							...(duration !== undefined ? { duration } : {}),
+							...(waveform && waveform.length > 0 ? { waveform } : {}),
+							...(link ? { link } : {}),
+						},
+						audio: placeholder,
+					}),
+					this.#symbols,
+				);
+				this.#commitEdit(document, offset(this.#cursor()), "history");
+				this.#linksRevision.set(this.#linksRevision.peek() + 1);
+				this.#settled();
+			},
+			fail: () => {
+				if (!this.#loads.delete(placeholder)) return;
+				const before = this.#document.peek();
+				for (let i = before.atoms.length - 1; i >= 0; i--) {
+					const atom = before.atoms[i]!;
+					if (atom.audio !== placeholder) continue;
+					const to = atom.to + (this.#text()[atom.to] === " " ? 1 : 0);
+					const cursor = this.#cursor();
+					this.#change(atom.from, to, "", cursor - Math.max(0, Math.min(cursor, to) - atom.from), "history");
+				}
+				if (this.pendingAudios.at(-1) === placeholder) {
+					this.pendingAudios.pop();
+					this.pendingAudioLinks.pop();
+					this.#linksRevision.set(this.#linksRevision.peek() + 1);
+				}
+				this.#settled();
+			},
+		};
+	}
+
+	/** Attach an image or a video's preview at the caret. */
+	attachImage(image: DraftImage, options: ImageAttachmentOptions = {}): void {
+		const atom: RichTextAtom = {
+			type: options.type ?? "image",
+			n: 1,
+			...(options.size ? { dims: options.size } : {}),
+			...(options.link ? { link: options.link } : {}),
+		};
+		this.insertRichText(
+			options.annotation ? [atom, " ", options.annotation, " "] : [atom, " "],
+			[image],
+			[options.link],
+		);
+	}
+
+	/** Insert the chip for an attachment still loading; its card tracks the returned load until it settles. */
+	beginAttachment(kind: "image" | "video"): AttachmentLoad {
+		const placeholder: LoadingDraftImage = { type: "image", data: "", mimeType: "" };
+		const progress = signal<number | undefined>(undefined);
+		this.#loads.set(placeholder, progress);
+		this.#loadsRevision.set(this.#loadsRevision.peek() + 1);
+		this.attachImage(placeholder, { type: kind });
+		return {
+			progress: fraction => {
+				if (this.#loads.get(placeholder) === progress) progress.set(fraction);
+			},
+			land: (image, size, link) => {
+				if (!this.#loads.delete(placeholder)) return;
+				this.#fill(placeholder, image, size, link);
+				this.#settled();
+			},
+			fail: () => {
+				if (!this.#loads.delete(placeholder)) return;
+				placeholder[kAttachmentResult] = false;
+				this.#drop(placeholder);
+				this.#settled();
+			},
+		};
+	}
+
+	#fill(
+		placeholder: LoadingDraftImage,
+		image: DraftImage,
+		size: PixelSize | undefined,
+		link: string | undefined,
+	): void {
+		// Undo and recalled drafts may hold the same placeholder; fill its bytes in place.
+		Object.assign(placeholder, image);
+		placeholder[kAttachmentResult] = { dims: size, link };
+		const at = this.pendingImages.indexOf(placeholder);
+		if (at !== -1) this.pendingImageLinks[at] = link;
+		this.#updateImages(atom => atom.image === placeholder, placeholder, size, link);
+	}
+
+	#updateImages(
+		matches: (atom: PositionedAtom) => boolean,
+		image: DraftImage,
+		dims: PixelSize | undefined,
+		link: string | undefined,
+	): void {
+		const { document, offset } = this.#document.peek().updateAtom(
+			matches,
+			atom => ({
+				data: { ...(atom.data as Extract<RichTextAtom, { type: "image" | "video" }>), dims, link },
+				image,
+			}),
+			this.#symbols,
+		);
+		this.#commitEdit(document, offset(this.#cursor()), "history");
 		this.relinkImages();
 	}
 
-	/**
-	 * Replace the draft with `text` and `images` without keeping the old draft in history (a
-	 * rewind, a tree jump, a dialog handing its text back); references collapse as in
-	 * {@link setCollapsedText}.
-	 */
-	setDraft(text: string, images: readonly DraftImage[] = []): void {
-		this.#resetDraft();
-		this.pendingImages.push(...images);
-		this.pendingImageLinks.push(...images.map(() => undefined));
-		this.setCollapsedText(text);
-	}
-
-	/** `[Image #N…]`/`[Video #N…]` markers of pending images back into chips, then the app's collapser. */
-	#collapse(text: string): string {
-		const count = this.pendingImages.length;
-		const chips =
-			count === 0
-				? text
-				: text.replace(VISION_MARKER, (match, kind: string, idx: string) => {
-						const n = Number(idx);
-						if (n > count) return match;
-						const chipKind: ChipKind = kind === "Video" ? "video" : "image";
-						const label = this.chipLabel(chipKind, n);
-						this.#counts[chipKind] = Math.max(this.#counts[chipKind], n);
-						// The chip stands for the marker alone: a legacy `attachment://N` after it goes.
-						const marker = match.replace(/ attachment:\/\/\d+$/, "");
-						this.#registerAtom(label, marker, { kind: chipKind, image: this.pendingImages[n - 1] });
-						return label;
-					});
-		return this.#atomizeText(chips, Number.POSITIVE_INFINITY).text;
-	}
-
-	/**
-	 * `text` with the tokens the atomizer finds collapsed into chips (registered as atoms), and
-	 * where `caret` lands; a token ending the text is left until something follows it when
-	 * `complete` is false.
-	 */
-	#atomizeText(text: string, caret: number, complete = true): { text: string; caret: number } {
-		const atoms = this.#atoms.peek();
-		const taken = (label: string, expansion: string): boolean =>
-			atoms.some(atom => atom.label === label && atom.expansion !== expansion && text.includes(label));
-		const tokens = this.#atomizer?.(text, taken) ?? [];
-		let out = "";
-		let at = 0;
-		let moved = caret;
-		for (const token of tokens) {
-			if (token.from < at || token.to > text.length) continue;
-			if (!complete && (token.matchEnd ?? token.to) === text.length) continue;
-			out += text.slice(at, token.from) + token.label;
-			at = token.to;
-			const shrink = token.to - token.from - token.label.length;
-			if (caret >= token.to) moved -= shrink;
-			else if (caret > token.from) moved = out.length;
-			this.#atoms.set([
-				...this.#atoms.peek(),
-				{
-					label: token.label,
-					kind: "token",
-					n: 0,
-					expansion: token.expansion,
-					...(token.s ? { s: token.s } : {}),
-					...(token.link ? { link: token.link } : {}),
-				},
-			]);
+	#drop(placeholder: DraftImage): void {
+		const before = this.#document.peek();
+		for (let i = before.atoms.length - 1; i >= 0; i--) {
+			const atom = before.atoms[i]!;
+			if (atom.image !== placeholder) continue;
+			const to = atom.to + (this.#text()[atom.to] === " " ? 1 : 0);
+			const cursor = this.#cursor();
+			this.#change(atom.from, to, "", cursor - Math.max(0, Math.min(cursor, to) - atom.from), "history");
 		}
-		return at === 0 ? { text, caret } : { text: out + text.slice(at), caret: moved };
+		// Keep indices of any later images stable; unreferenced slots are compacted on submission.
+		if (this.pendingImages.at(-1) === placeholder) {
+			this.pendingImages.pop();
+			this.pendingImageLinks.pop();
+			this.#linksRevision.set(this.#linksRevision.peek() + 1);
+		}
 	}
 
-	/** After an edit from the field: collapse the tokens it completed. */
-	#atomizeTyped(): void {
-		if (!this.#atomizer) return;
-		const text = this.#text();
-		const next = this.#atomizeText(text, this.#cursor(), false);
-		if (next.text !== text) this.#change(0, text.length, next.text, next.caret, "history");
+	/** An attachment stopped loading: once none of the draft's loads, the work held for them runs. */
+	#settled(): void {
+		this.#loadsRevision.set(this.#loadsRevision.peek() + 1);
+		const hasPendingLoad = this.#document
+			.peek()
+			.atoms.some(
+				atom => (atom.image && this.#loads.has(atom.image)) || (atom.audio && this.#loads.has(atom.audio)),
+			);
+		if (!hasPendingLoad) this.#releaseHeld(true);
+	}
+
+	/** End the wait for the draft's attachments: the held work runs (`run`) or is dropped (a new draft). */
+	#releaseHeld(run: boolean): void {
+		const held = this.#afterLoads.splice(0);
+		if (run) for (const work of held) work();
+		this.#attached?.resolve();
+		this.#attached = undefined;
+	}
+
+	/**
+	 * Hold `run` (a submission) until the draft's attachments still loading are in or gone. False
+	 * when none loads: the caller goes ahead now. A new draft drops what is held.
+	 */
+	afterAttachments(run: () => void): boolean {
+		const hasPendingLoad = this.#document
+			.peek()
+			.atoms.some(
+				atom => (atom.image && this.#loads.has(atom.image)) || (atom.audio && this.#loads.has(atom.audio)),
+			);
+		if (!hasPendingLoad) return false;
+		this.#afterLoads.push(run);
+		return true;
+	}
+
+	/** Whether work waits for the draft's attachments ({@link afterAttachments}): input typed meanwhile comes after it. */
+	waitingForAttachments(): boolean {
+		return this.#afterLoads.length > 0;
+	}
+
+	/** Settles once no work waits for the draft's attachments: at once when none does. */
+	whenAttached(): Promise<void> {
+		if (this.#afterLoads.length === 0) return Promise.resolve();
+		this.#attached ??= Promise.withResolvers<void>();
+		return this.#attached.promise;
+	}
+
+	/**
+	 * How far along chip `atom`'s attachment is while it loads ({@link beginAttachment}): 0–1, `null`
+	 * while unknown (reactive). Undefined once it is in.
+	 */
+	attachmentProgress(atom: PositionedAtom): number | null | undefined {
+		this.#loadsRevision();
+		const key = atom.image ?? atom.audio;
+		const progress = key && this.#loads.get(key);
+		return progress ? (progress() ?? null) : undefined;
+	}
+
+	/** Transient routing/provider projection; never use for UI display or prompt history. */
+	expandedText(): string {
+		return richTextToLlmText(this.richText());
+	}
+
+	/** Read a legacy text-only draft from a dialog or older session. */
+	setDraft(text: string, images: readonly DraftImage[] = []): void {
+		this.setRichText(
+			legacyTextToRichText(text, {
+				imageCount: images.length,
+				mentionHost: this.#typedRichText?.mentionHost,
+				skillPath: this.#typedRichText?.resolveSkill,
+			}),
+			images,
+		);
+		this.#atomizeTyped(true);
+	}
+
+	/** Collapse complete typed references without reinterpreting the displayed labels of existing atoms. */
+	#atomizeTyped(complete = false): void {
+		const options = this.#typedRichText;
+		if (!options) return;
+		const before = this.#document.peek();
+		const { document, cursor } = this.#collapseTyped(
+			before,
+			this.#cursor(),
+			options,
+			0,
+			before.text.length,
+			complete,
+		);
+		if (document !== before) {
+			if (this.#typingAt === this.#cursor()) this.#typingAt = cursor;
+			this.#commitEdit(document, cursor, "history");
+		}
+	}
+
+	#collapseTyped(
+		before: AtomDocument,
+		cursor: number,
+		options: ParseTypedRichTextOptions,
+		start: number,
+		end: number,
+		complete: boolean,
+	): { document: AtomDocument; cursor: number } {
+		if (start === end) return { document: before, cursor };
+		const text = before.text;
+		let syntax = text;
+		if (before.atoms.length) {
+			// Keep UTF-16 offsets while keeping labels out of the token grammar.
+			syntax = "";
+			let at = 0;
+			for (const { from, to } of before.atoms) {
+				syntax += text.slice(at, from) + "\ufffc".repeat(to - from);
+				at = to;
+			}
+			syntax += text.slice(at);
+		}
+		let document = before;
+		let move = 0;
+		let existing = 0;
+		for (const { from, to, matchEnd, atom } of typedRichTextRanges(syntax, options)) {
+			if (from < start || to > end || (!complete && matchEnd === before.text.length)) continue;
+			while (before.atoms[existing] && before.atoms[existing]!.to <= from) existing++;
+			const position = before.atoms[existing];
+			if (position && position.from < to) continue;
+			const insert = document.insertRichText(from + move, to + move, atom, this.#symbols);
+			const delta = insert.document.text.length - document.text.length;
+			if (cursor >= to + move) cursor += delta;
+			else if (cursor > from + move) cursor = insert.cursor;
+			document = insert.document;
+			move += delta;
+		}
+		return { document, cursor };
 	}
 
 	/** Insert `text` literally at the caret (no paste collapse). */
@@ -757,7 +1334,20 @@ export class Composer {
 	setCursor(offset: number): void {
 		this.#closeCompletion();
 		this.#typingAt = -1;
-		this.#cursor.set(Math.max(0, Math.min(this.#text().length, offset)));
+		this.#cursor.set(this.#clampCaret(offset, this.#cursor()));
+	}
+
+	/** Caret `next` (moving from `prev`) out of chips and the hidden sigil. */
+	#clampCaret(next: number, prev: number): number {
+		return Math.max(this.#hiddenSigil(), this.#document.peek().clampCursor(next, prev));
+	}
+
+	/**
+	 * Natively, where the shell or `/btw` sigil the mode chip stands in for ends (0 without one):
+	 * the field hides it, so the caret stays after it and deleting into it deletes all of it.
+	 */
+	#hiddenSigil(): number {
+		return nativeRendering() && this.#state.peek().shell ? sigilEnd(this.#document.peek().text) : 0;
 	}
 
 	/** The completion source (extensions stack theirs through the app); `undefined` turns completion off. */
@@ -793,16 +1383,34 @@ export class Composer {
 	 * composer shows of it (`omp.composer.to`); undefined when it addresses nobody.
 	 */
 	readonly address: Accessor<(DraftAddress & Addressee) | undefined> = computed(() => {
-		// The mention is a chip in the field: read the draft as it is sent.
-		const address = draftAddress(this.expandedText());
+		const address = this.#displayAddress(this.#document());
 		const who = address && this.#addressee()?.(address.id);
 		return address && who ? { ...address, ...who } : undefined;
 	});
 
-	/** Address the draft to agent `id` (a Steer), keeping its message; its mention becomes a chip. */
+	#displayAddress(document: AtomDocument): DraftAddress | undefined {
+		const first = document.atoms[0];
+		if (first?.data.type === "mention" && document.text.slice(0, first.from).trim() === "") {
+			const tail = document.text.slice(first.to);
+			const address = draftAddress(first.data.url + tail);
+			return address && { id: address.id, bodyFrom: first.to + address.bodyFrom - first.data.url.length };
+		}
+		return draftAddress(document.text);
+	}
+
+	/** Address the draft to agent `id` (a Steer), keeping its structured message. */
 	addressTo(id: string): void {
-		const draft = untrack(() => this.expandedText());
-		this.setCollapsedText(addressTo(draft, id));
+		const document = this.#document.peek();
+		const body = this.#displayAddress(document)?.bodyFrom ?? document.text.length - document.text.trimStart().length;
+		const atom: RichTextAtom = {
+			type: "mention",
+			category: "chat",
+			url: `agent://${id}`,
+			agent: id,
+			label: this.#typedRichText?.mentionHost?.localAgentLabel?.(id) ?? id,
+		};
+		const next = document.insertRichText(0, body, [atom, " "], this.#symbols);
+		this.#commitEdit(next.document, next.document.text.length, "edit");
 	}
 
 	/** How the app resolves a draft's addressee (reactive: the address part follows its state). */
@@ -814,7 +1422,8 @@ export class Composer {
 	clearAddress(): boolean {
 		const address = untrack(this.address);
 		if (!address) return false;
-		this.setCollapsedText(untrack(() => this.expandedText()).slice(address.bodyFrom));
+		const cursor = this.#cursor();
+		this.#change(0, address.bodyFrom, "", Math.max(0, cursor - address.bodyFrom), "edit");
 		return true;
 	}
 
@@ -836,7 +1445,7 @@ export class Composer {
 		if (this.#vimStartMode === mode) return;
 		this.#vimStartMode = mode;
 		// A prompt not yet begun (startup, a fresh draft) starts over in the new mode.
-		if (this.#text.peek() === "") this.#vim?.begin();
+		if (this.#document.peek().text === "") this.#vim?.begin();
 	}
 
 	/** The half-typed Vim command (`2d`, `"a`), empty when none or without Vim (reactive). */
@@ -866,8 +1475,7 @@ export class Composer {
 		const browse = this.#vimBrowse;
 		if (browse === null && older && this.#historyIndex === -1 && this.onUpFromTop?.()) return;
 		if (browse !== null) {
-			const text = this.#text();
-			if (text !== (this.#entries[browse.at]?.text ?? "")) this.#vimEdits.set(browse.at, text);
+			if (browse.document !== this.#document.peek()) this.#vimEdits.set(browse.at, this.#draftState());
 			this.#historyIndex = browse.at;
 		} else if (this.#historyIndex === -1 && !older) return;
 		const from = this.#historyIndex;
@@ -876,15 +1484,15 @@ export class Composer {
 		this.#recall(to, older ? "up" : "down");
 		if (to === -1) this.#vimBrowse = null;
 		else {
-			this.#vimBrowse = { at: to };
 			const edited = this.#vimEdits.get(to);
-			if (edited !== undefined) this.#change(0, this.#text().length, edited, edited.length, "history");
+			if (edited) this.#restoreState(edited, edited.document.text.length);
+			this.#vimBrowse = { at: to, document: this.#document.peek() };
 		}
 		const text = this.#text();
 		const lineAt = older ? text.lastIndexOf("\n") + 1 : 0;
 		const lineEnd = older ? text.length : text.indexOf("\n") === -1 ? text.length : text.indexOf("\n");
 		const indent = /^[ \t]*/.exec(text.slice(lineAt, lineEnd))?.[0].length ?? 0;
-		this.#cursor.set(lineAt + indent);
+		this.setCursor(lineAt + indent);
 	}
 
 	/** Items the completion popup lists before it scrolls. */
@@ -992,7 +1600,21 @@ export class Composer {
 		if (!word || !at) return false;
 		this.#words.peek()?.wordCompletionFeedback(at.lines, at.line, at.col, word, true);
 		this.#insert(space ? `${word} ` : word);
+		if (space) this.#provisionalSpace = { revision: this.#revision, at: this.#cursor() };
 		return true;
+	}
+
+	/**
+	 * Settle the provisional space of a Tab word accept against `typed`, typed at `from`: the start
+	 * of the range it replaces (`from - 1` takes the space's place, see {@link SPACE_ABSORBERS}), or
+	 * `undefined` to drop a typed space (the provisional one stands for it). Anything else keeps it.
+	 */
+	#settleSpace(typed: string, from: number): number | undefined {
+		const space = this.#provisionalSpace;
+		this.#provisionalSpace = undefined;
+		if (space?.revision !== this.#revision || space.at !== from) return from;
+		if (typed === " ") return undefined;
+		return SPACE_ABSORBERS.test(typed) ? from - 1 : from;
 	}
 
 	/**
@@ -1084,16 +1706,30 @@ export class Composer {
 		this.#caretGlyph.set(glyph);
 	}
 
-	/** The app's token chips (`/skill:name`): collapsed while typing and in restored drafts. */
-	setAtomizer(atomizer: TokenAtomizer | undefined): void {
-		this.#atomizer = atomizer;
+	/** The host resolvers used to recognize complete references typed into the field. */
+	setRichTextParser(options: ParseTypedRichTextOptions | undefined): void {
+		this.#typedRichText = options && { ...options, resolveSecret: options.resolveSecret ?? (() => undefined) };
 	}
 
 	/** The attachments the draft's chips stand for, in insertion order (token chips are not attachments). */
-	chips(): readonly Atom[] {
-		const text = this.#text();
-		return this.#atoms().filter(atom => atom.kind !== "token" && text.includes(atom.label));
+	chips(): readonly PositionedAttachment[] {
+		return this.#document().atoms.filter(
+			(atom): atom is PositionedAttachment =>
+				atom.data.type === "paste" || isVisionAtom(atom.data) || isAudioAtom(atom.data),
+		);
 	}
+
+	/** Ranges of the draft that chips cover (attachments and token chips), in text order. */
+	chipRanges(): readonly PositionedAtom[] {
+		return this.#document().atoms;
+	}
+
+	/**
+	 * Rows the terminal's attachment band takes above the editor: one 12×4 chip card plus its
+	 * borders while the draft has chips, 0 without (`paintChips` paints a fixed-height band).
+	 * Memoized, so readers rerun only when a chip appears or the last one leaves, not per keystroke.
+	 */
+	readonly chipsBandRows = computed(() => (this.chips().length > 0 ? CHIP_BAND_ROWS : 0));
 
 	/**
 	 * A paste into the field: the app's handlers first ({@link addPasteHandler}), then a large
@@ -1126,16 +1762,25 @@ export class Composer {
 	 * Remember a prompt for Up/Down recall (and in the history store). The text of the last
 	 * submission the app received recalls as that draft, chips and attachments included.
 	 */
-	addToHistory(text: string): void {
+	addToHistory(text: string, richText?: RichText): void {
 		const trimmed = text.trim();
-		if (trimmed === "") return;
-		this.#persistHistory?.(trimmed);
 		const submitted = this.#submitted;
 		if (submitted && submitted.sent.trim() === trimmed) {
 			this.#submitted = undefined;
+			const safe = richTextToPlainCopy(submitted.entry.state!.document.toRichText()).trim();
+			if (safe) this.#persistHistory?.(safe);
 			this.#remember(submitted.entry);
 			return;
 		}
+		if (richText !== undefined) {
+			const safe = richTextToPlainCopy(richText).trim();
+			if (safe) this.#persistHistory?.(safe);
+			const document = AtomDocument.fromRichText(richText, this.#symbols);
+			if (document.text.trim()) this.#remember({ text: document.text, state: { document, images: [], links: [] } });
+			return;
+		}
+		if (!trimmed) return;
+		this.#persistHistory?.(trimmed);
 		if (this.#entries[0]?.text === text && !this.#entries[0].state) return;
 		this.#remember({ text });
 	}
@@ -1145,12 +1790,11 @@ export class Composer {
 		if (this.#entries.length > HISTORY_LIMIT) this.#entries.pop();
 	}
 
-	/** The draft's atoms (those still in `text`), images and links. */
-	#draftState(text: string): DraftState {
+	#draftState(): DraftState {
 		return {
-			atoms: this.#atoms.peek().filter(atom => text.includes(atom.label)),
-			images: [...this.pendingImages],
-			links: [...this.pendingImageLinks],
+			document: this.#document.peek(),
+			images: this.pendingImages.slice(),
+			links: this.pendingImageLinks.slice(),
 		};
 	}
 
@@ -1160,7 +1804,7 @@ export class Composer {
 	 */
 	clearDraft(options?: { readonly recall?: boolean }): void {
 		const text = this.#text();
-		if (options?.recall !== false && text.trim() !== "") this.#remember({ text, state: this.#draftState(text) });
+		if (options?.recall !== false && text.trim() !== "") this.#remember({ text, state: this.#draftState() });
 		this.#resetDraft();
 	}
 
@@ -1177,7 +1821,10 @@ export class Composer {
 	relinkImages(): void {
 		this.#linksRevision.set(this.#linksRevision.peek() + 1);
 		const resolver = this.#linkResolver;
-		const missing = this.pendingImages.filter((_, i) => this.pendingImageLinks[i] === undefined);
+		// A loading attachment's placeholder gets its link as it lands.
+		const missing = this.pendingImages.filter(
+			(image, i) => this.pendingImageLinks[i] === undefined && !this.#loads.has(image),
+		);
 		if (!resolver || missing.length === 0) return;
 		void resolver(missing).then(
 			links => {
@@ -1196,11 +1843,17 @@ export class Composer {
 	}
 
 	/** The link of an image chip's attachment (reactive), if it has one. */
-	imageLink(atom: Atom): string | undefined {
+	imageLink(atom: PositionedAtom): string | undefined {
 		this.#linksRevision();
-		if (!atom.image) return undefined;
-		const at = this.pendingImages.indexOf(atom.image);
-		return at === -1 ? undefined : this.pendingImageLinks[at];
+		if (!isVisionAtom(atom.data)) return undefined;
+		return this.pendingImageLinks[atom.data.n - 1] ?? atom.data.link;
+	}
+
+	/** The link of an audio chip's attachment (reactive), if it has one. */
+	audioLink(atom: PositionedAtom): string | undefined {
+		this.#linksRevision();
+		if (!isAudioAtom(atom.data)) return undefined;
+		return this.pendingAudioLinks[atom.data.n - 1] ?? atom.data.link;
 	}
 
 	/**
@@ -1210,26 +1863,25 @@ export class Composer {
 	 * while its marker states the new size. An atom no longer in the draft, or whose image is no
 	 * longer pending, is ignored.
 	 */
-	replaceImage(atom: Atom, image: DraftImage, size: PixelSize): void {
-		const atoms = this.#atoms.peek();
-		const index = atoms.indexOf(atom);
-		const at = atom.image ? this.pendingImages.indexOf(atom.image) : -1;
-		if (index === -1 || at === -1) return;
+	replaceImage(atom: PositionedAtom, image: DraftImage, size: PixelSize): void {
+		if (!isVisionAtom(atom.data) || !atom.image || !this.#document.peek().atoms.some(a => a.id === atom.id)) return;
+		const at = atom.data.n - 1;
+		if (this.pendingImages[at] !== atom.image) return;
 		this.pendingImages[at] = image;
 		this.pendingImageLinks[at] = undefined;
-		const expansion = atom.expansion === undefined ? undefined : withMarkerPixelSize(atom.expansion, size);
-		this.#atoms.set(atoms.with(index, { ...atom, image, expansion }));
-		this.relinkImages();
+		this.#updateImages(
+			candidate => isVisionAtom(candidate.data) && candidate.data.n === at + 1,
+			image,
+			size,
+			undefined,
+		);
 	}
 
-	/** Make `state` the draft's atoms and attachments (chip numbering continues after them). */
-	#restoreState(state: DraftState | undefined): void {
-		const atoms = state?.atoms ?? [];
-		this.#atoms.set(atoms);
-		for (const kind of ["paste", "image", "video"] as const)
-			this.#counts[kind] = Math.max(0, ...atoms.filter(atom => atom.kind === kind).map(atom => atom.n));
-		this.pendingImages.splice(0, this.pendingImages.length, ...(state?.images ?? []));
-		this.pendingImageLinks.splice(0, this.pendingImageLinks.length, ...(state?.links ?? []));
+	#restoreState(state: DraftState, cursor: number): void {
+		this.pendingImages.splice(0, this.pendingImages.length, ...state.images);
+		this.pendingImageLinks.splice(0, this.pendingImageLinks.length, ...state.links);
+		const current = this.#restoreSnapshot({ document: state.document, cursor, text: state.document.text });
+		this.#commitEdit(current.document, current.cursor, "history");
 		this.relinkImages();
 	}
 
@@ -1243,15 +1895,17 @@ export class Composer {
 		this.#vimEdits.clear();
 		this.#closeCompletion();
 		this.#revision++;
-		this.#atoms.set([]);
 		this.#recalledState = false;
-		for (const kind of ["paste", "image", "video"] as const) this.#counts[kind] = 0;
 		this.pendingImages.length = 0;
 		this.pendingImageLinks.length = 0;
+		this.pendingAudios.length = 0;
+		this.pendingAudioLinks.length = 0;
+		this.#releaseHeld(false);
 		this.#linksRevision.set(this.#linksRevision.peek() + 1);
 		batch(() => {
-			this.#text.set("");
+			this.#document.set(new AtomDocument());
 			this.#cursor.set(0);
+			this.field.fieldSelection!.anchor = null;
 		});
 		// Every prompt starts in Vim's start mode.
 		this.#vim?.begin();
@@ -1260,28 +1914,34 @@ export class Composer {
 	/** Load history entry `index` (−1: the draft browsing started from). Up opens a tall entry at its top. */
 	#recall(index: number, from: "up" | "down"): void {
 		if (this.#historyIndex === -1) {
-			const text = this.#text();
 			this.#historyDraft = {
-				text,
 				cursor: this.#cursor(),
-				state: this.#draftState(text),
+				state: this.#draftState(),
 				undo: this.#history.save(),
 			};
 		}
 		this.#historyIndex = index;
 		const draft = index === -1 ? this.#historyDraft : null;
-		const entry = draft ?? this.#entries[index] ?? { text: "" };
-		const text = entry.text;
+		const entry = this.#entries[index];
+		const state = draft?.state ?? entry?.state;
+		const text = state?.document.text ?? entry?.text ?? "";
 		const tall =
 			text.includes("\n") || layoutText(text, lastWrapWidth(this.field) ?? Number.MAX_SAFE_INTEGER).length > 1;
 		const cursor = draft ? draft.cursor : from === "up" && tall ? 0 : text.length;
 		this.#history.clear();
 		this.#typingAt = -1;
 		batch(() => {
-			// A plain entry (a prompt from the store) keeps what is attached, unless a recalled entry put it there.
-			if (draft || entry.state || this.#recalledState) this.#restoreState(entry.state);
-			this.#recalledState = !draft && entry.state !== undefined;
-			this.#change(0, this.#text().length, text, cursor, "history");
+			if (state) this.#restoreState(state, cursor);
+			else {
+				if (this.#recalledState) {
+					this.pendingImages.length = 0;
+					this.pendingImageLinks.length = 0;
+					this.relinkImages();
+				}
+				this.#commitEdit(new AtomDocument(text), cursor, "history");
+				this.#atomizeTyped(true);
+			}
+			this.#recalledState = !draft && state !== undefined;
 		});
 		// Back on the draft: its undo history too.
 		if (draft) this.#history.restore(draft.undo);
@@ -1422,8 +2082,10 @@ export class Composer {
 				(!explicitTab ||
 					((commandName || extractAtFilePrefix(before) === null) && inCompletionContext(before, lines, line)));
 			this.#forceFiles = !regular;
-			if (regular && commandName && provider.trySyncSlashCompletion) {
-				const result = provider.trySyncSlashCompletion(before);
+			if (regular && before.includes("/")) {
+				const result = commandName
+					? provider.trySyncSlashCompletion?.(before)
+					: provider.trySyncMidPromptSlashCompletion?.(lines, line, col);
 				if (result) {
 					show(result);
 					return;
@@ -1509,7 +2171,36 @@ export class Composer {
 		}
 	}
 
-	/** Accept the displayed item. Only Enter can submit; Tab and pointer picks complete in place. */
+	#applyCompletionResult(result: AutocompleteResult, start: number, pickedSecret?: SecretAtom): boolean {
+		const before = this.#document.peek();
+		const text = result.lines.join("\n");
+		let cursor = result.cursorCol;
+		for (let i = 0; i < result.cursorLine; i++) cursor += (result.lines[i]?.length ?? 0) + 1;
+		const previousCursor = this.#cursor();
+		const { from, to, insert } = projectionEdit(before.text, text, previousCursor, cursor, start);
+		// Completing a textual token must not replace any existing atom, even if an old
+		// provider's full-text result or a chip-looking prefix reaches into its range.
+		if (before.overlapsAtom(from, to)) return false;
+		const edited = text === before.text ? { document: before, cursor } : before.applyEdit(from, to, insert, cursor);
+		const parse = this.#typedRichText;
+		const options: ParseTypedRichTextOptions = {
+			...parse,
+			resolveSecret: id => (pickedSecret?.id === id ? pickedSecret : parse?.resolveSecret?.(id)),
+		};
+		const collapsed = this.#collapseTyped(
+			edited.document,
+			edited.cursor,
+			options,
+			Math.min(start, from),
+			Math.max(cursor, from + insert.length),
+			true,
+		);
+		this.#commitEdit(collapsed.document, collapsed.cursor, "edit");
+		result.onApplied?.();
+		return true;
+	}
+
+	/** Only Enter submits the draft; accepting an inline subcommand runs just the chosen row. */
 	#accept(open: Completion, via: "enter" | "complete", index = open.selected): void {
 		const item = open.items[index];
 		if (this.#completion() !== open || !item) return;
@@ -1549,7 +2240,16 @@ export class Composer {
 		// A pending refresh can leave old rows on screen. Never apply one to different text.
 		if (open.revision !== this.#revision || (enter && ((!open.chosen && item.descriptionMatch) || typedArg))) {
 			this.#closeCompletion();
-			if (enter) this.submit();
+			if (enter && !item.inlineAction) this.submit();
+			return;
+		}
+		if (item.inlineAction && (enter || item.inlineAction.accept === "pick")) {
+			const to = this.#cursor();
+			const from = to - open.prefix.length;
+			this.#closeCompletion();
+			if (!before.endsWith(open.prefix) || this.#document.peek().overlapsAtom(from, to)) return;
+			this.#change(from, to, "", from, "edit");
+			item.inlineAction.run();
 			return;
 		}
 		const run = enter && name && value !== SKILL_NAMESPACE && this.#cursor() === this.#text().length;
@@ -1559,16 +2259,12 @@ export class Composer {
 				? provider.applyMentionCompletion(lines, line, col, mentionItem, open.prefix, open.effortOverride)
 				: provider.applyCompletion(lines, line, col, item, open.prefix);
 		this.#closeCompletion();
-		const text = result.lines.join("\n");
-		let cursor = result.cursorCol;
-		for (let i = 0; i < result.cursorLine; i++) cursor += (result.lines[i]?.length ?? 0) + 1;
-		this.#change(0, this.#text().length, text, cursor, "edit");
-		this.#atomizeTyped();
-		result.onApplied?.();
+		const start = Math.max(this.#cursor() - col, open.mentionStart ?? this.#cursor() - open.prefix.length);
+		if (!this.#applyCompletionResult(result, start, mentionItem?.secretAtom)) return;
 		const isDir = Boolean(mentionItem?.isDirectory) || isDirectoryCompletionValue(value);
 		const isNamespace = Boolean(mentionItem?.isNamespaceShortcut);
 		if (run) this.submit();
-		else if (name || isNamespace) void this.#complete();
+		else if (name || item.inlineAction || isNamespace) void this.#complete();
 		else if (isDir) {
 			if (open.prefix.startsWith("@")) void this.#complete();
 			else if (!enter) void this.#complete(true);
@@ -1699,18 +2395,20 @@ export class Composer {
 
 	// ─── Input ──────────────────────────────────────────────────────────────
 
-	#onEdit(event: TextEdit): void {
+	/** Apply an edit from the field; false when the draft did not take it. */
+	#onEdit(event: TextEdit): boolean {
 		this.#jump = undefined;
 		const text = this.#text();
-		if (event.len !== text.length) return;
+		if (event.len !== text.length) return false;
 		if (event.from === event.to && event.text === "") {
 			const before = { text, cursor: this.#cursor() };
 			if (event.cursor !== before.cursor) this.#closeCompletion();
 			this.#typingAt = -1;
-			this.#cursor.set(Math.max(0, Math.min(text.length, event.cursor)));
+			this.#provisionalSpace = undefined;
+			this.#cursor.set(this.#clampCaret(event.cursor, before.cursor));
 			// A caret move inside a Vim Insert session splits it, as an arrow key does in Vim.
 			this.#vim?.edited(before);
-			return;
+			return true;
 		}
 		// Backspace right after a scope with nothing typed drops the scope, not a character.
 		const open = this.#completion.peek();
@@ -1722,21 +2420,28 @@ export class Composer {
 			event.from === previousBoundary(text, event.to) &&
 			this.#setMentionScope(open, undefined)
 		)
-			return;
+			return true;
 		const typed =
 			!event.paste &&
 			event.from === event.to &&
 			event.cursor === event.from + event.text.length &&
 			isSingleGrapheme(event.text);
+		// ⌫ at the start of a shell or `/btw` draft deletes its hidden sigil whole: the mode chip goes.
+		const sigil = event.text === "" ? this.#hiddenSigil() : 0;
+		const intoSigil = event.from < sigil;
+		const from = intoSigil ? 0 : typed ? this.#settleSpace(event.text, event.from) : event.from;
+		if (from === undefined) return false;
+		const to = intoSigil ? Math.max(event.to, sigil) : event.to;
 		const force = this.#forceFiles;
 		const previous = event.from === this.#cursor() ? this.#completion.peek() : null;
-		this.#change(event.from, event.to, event.text, event.cursor, typed ? "type" : "edit");
+		this.#change(from, to, event.text, event.cursor - event.from + from, typed ? "type" : "edit");
 		this.#atomizeTyped();
 		// Pasted text is content, not a request to complete: a trailing `@name` must not turn the
 		// next Enter into a file pick (#20681). Tab still completes it explicitly.
 		if (event.paste) this.#closeCompletion();
 		else this.#afterEdit(event.text, event.from < event.to, force, previous);
-		this.#notifyEdit({ from: event.from, to: event.to, insert: event.text, typed });
+		this.#notifyEdit({ from, to, insert: event.text, typed });
+		return true;
 	}
 
 	#notifyEdit(edit: ComposerEdit): void {
@@ -1762,7 +2467,7 @@ export class Composer {
 		this.#closeCompletion();
 		this.#typingAt = -1;
 		this.field.fieldSelection!.anchor = null;
-		if (target >= 0) this.#cursor.set(target);
+		if (target >= 0) this.setCursor(target);
 		return true;
 	}
 
@@ -1792,13 +2497,13 @@ export class Composer {
 			const step = hold.process(key.id, typed?.length ?? 0);
 			if (step === "swallow") return true;
 			if (step === "type" && typed !== undefined) {
-				const force = this.#forceFiles;
-				const previous = this.#completion.peek();
-				const { from, to } = this.#insert(typed, "type");
-				hold.recordTyped(typed.length);
-				this.#atomizeTyped();
-				this.#afterEdit(typed, from < to, force, previous);
-				this.#notifyEdit({ from, to, insert: typed, typed: from === to });
+				const cursor = this.#cursor();
+				const selection = this.field.fieldSelection!;
+				const { from, to } = selection.range(cursor) ?? { from: cursor, to: cursor };
+				selection.anchor = null;
+				const len = this.#text().length;
+				const took = this.#onEdit({ from, to, text: typed, cursor: from + typed.length, len });
+				hold.recordTyped(took ? typed.length : 0);
 				return true;
 			}
 		}
@@ -1819,7 +2524,10 @@ export class Composer {
 				this.#closeCompletion();
 				return true;
 			}
-			if (vim.mode() !== "insert") this.#typingAt = -1;
+			if (vim.mode() !== "insert") {
+				this.#typingAt = -1;
+				this.#provisionalSpace = undefined;
+			}
 			if (vim.handle(key)) {
 				if (vim.mode() !== "insert") this.#closeCompletion();
 				return true;
@@ -1827,6 +2535,12 @@ export class Composer {
 		}
 		if (this.#backslashSubmit(key)) return true;
 		const bindings = getKeybindings();
+		if (this.#dismissPendingCompactionOnKey(key, bindings)) return true;
+		if (this.#handleKill(key, bindings)) return true;
+		if (!vim && bindings.matches(key, "tui.editor.redo")) {
+			this.#stepHistory("redo");
+			return true;
+		}
 		const submit = bindings.matches(key, "tui.input.submit");
 		const tab = bindings.matches(key, "tui.input.tab");
 		const right = bindings.matches(key, "tui.editor.cursorRight");
@@ -1876,6 +2590,7 @@ export class Composer {
 				}
 				const atEnd =
 					right &&
+					open.items[open.selected]?.inlineAction?.accept !== "pick" &&
 					!this.field.fieldSelection?.range(this.#cursor()) &&
 					(this.#cursor() === this.#text().length || this.#text()[this.#cursor()] === "\n");
 				if (tab || atEnd) {
@@ -1906,6 +2621,92 @@ export class Composer {
 		return true;
 	}
 
+	#handleKill(key: KeyEvent, bindings: KeybindingsManager): boolean {
+		const action = this.#killAction;
+		const cursor = this.#cursor();
+		const last = action?.revision === this.#revision && action.cursor === cursor ? action : undefined;
+		const vim = this.#vim;
+		if (bindings.matches(key, "tui.editor.yank") || bindings.matches(key, "tui.editor.yankPop")) {
+			const pop = bindings.matches(key, "tui.editor.yankPop");
+			const entries = this.#killRing;
+			if (entries.length === 0 || (pop && !last?.yank)) return true;
+			const yank = pop ? last!.yank : undefined;
+			const index = yank ? (yank.index + entries.length - 1) % entries.length : entries.length - 1;
+			const doc = this.#document.peek();
+			const selected = yank ?? this.#selectionRange();
+			const range = doc.snapRange(selected.from, selected.to);
+			const insert = this.#buildClipboardDocument(entries[index]!);
+			const result = doc.insertDocument(range.from, range.to, insert);
+			this.#commitEdit(result.document, result.cursor, "edit");
+			this.#killAction = {
+				revision: this.#revision,
+				cursor: result.cursor,
+				yank: { from: range.from, to: result.cursor, index },
+			};
+			this.#notifyEdit({ from: range.from, to: range.to, insert: insert.text, typed: false });
+			return true;
+		}
+		const text = this.#text();
+		let from = cursor;
+		let to = cursor;
+		let prepend = false;
+		if (bindings.matches(key, "tui.editor.deleteWordBackward")) {
+			from = wordStartBefore(text, cursor);
+			prepend = true;
+		} else if (bindings.matches(key, "tui.editor.deleteWordForward")) {
+			to = wordEndAfter(text, cursor);
+		} else if (bindings.matches(key, "tui.editor.deleteToLineStart")) {
+			const start = lineStart(text, cursor);
+			from = start === cursor ? Math.max(0, cursor - 1) : start;
+			prepend = true;
+		} else if (bindings.matches(key, "tui.editor.deleteToLineEnd")) {
+			const end = lineEnd(text, cursor);
+			to = end === cursor ? Math.min(text.length, cursor + 1) : end;
+		} else {
+			this.#killAction = undefined;
+			return false;
+		}
+		const selection = this.field.fieldSelection!;
+		const selected = selection.range(cursor) ?? vim?.selection();
+		if (selected) ({ from, to } = selected);
+		const doc = this.#document.peek();
+		({ from, to } = doc.snapRange(from, to));
+		if (from === to) return true;
+		const entry = this.#clipboardRange(doc, from, to);
+		const prior = last && !last.yank ? this.#killRing.at(-1) : undefined;
+		if (prior)
+			this.#killRing[this.#killRing.length - 1] = prepend
+				? joinClipboard(entry, prior)
+				: joinClipboard(prior, entry);
+		else {
+			this.#killRing.push(entry);
+			if (this.#killRing.length > KILL_RING_LIMIT) this.#killRing.shift();
+		}
+		selection.anchor = null;
+		this.#onEdit({ from, to, text: "", cursor: from, len: text.length });
+		this.#killAction = { revision: this.#revision, cursor: this.#cursor() };
+		return true;
+	}
+
+	/**
+	 * Backspace (or backward word/line kill) at offset 0 with no selection dismisses the leading
+	 * pending model-switch compaction atom before it can fire on submit.
+	 */
+	#dismissPendingCompactionOnKey(key: KeyEvent, bindings: KeybindingsManager): boolean {
+		const state = this.#state.peek();
+		if (!state.pendingCompaction || state.shell || state.btw || state.tangent !== undefined || state.skipsAsk)
+			return false;
+		if (this.#cursor() !== 0) return false;
+		if (this.field.fieldSelection?.range(0) || this.#vim?.selection()) return false;
+		const isBackwardDelete =
+			bindings.matches(key, "tui.editor.deleteCharBackward") ||
+			key.id === "shift+backspace" ||
+			bindings.matches(key, "tui.editor.deleteWordBackward") ||
+			bindings.matches(key, "tui.editor.deleteToLineStart");
+		if (!isBackwardDelete) return false;
+		return this.#actionHandlers.some(handler => handler(CANCEL_COMPACTION_ACTION, undefined));
+	}
+
 	/** The app.exit chord also forward-deletes in a non-empty draft, before any lower-priority binding. */
 	deleteCharForward(): void {
 		const cursor = this.#cursor();
@@ -1922,28 +2723,44 @@ export class Composer {
 	/** Send the draft: atoms expanded, the submit transform applied, then the draft cleared into history. */
 	submit(): void {
 		if (this.#disableSubmit()) return;
+		// Sent with its attachments: one still loading holds the submission until it is in.
+		if (this.afterAttachments(() => this.submit())) return;
 		const raw = this.#text();
 		if (raw.trim() === "" && !this.onSubmit) return;
-		let text = expandAtoms(raw, this.#atoms());
+		this.#atomizeTyped(true);
+		const originalRichText = this.richText();
+		const compacted = compactImageAtoms(originalRichText, this.pendingImages);
+		const compactedAudios = compactAudioAtoms(compacted?.richText ?? originalRichText, this.pendingAudios);
+		const richText = compactedAudios?.richText ?? compacted?.richText ?? originalRichText;
+		let text = richTextToLlmText(richText);
 		if (this.#submitTransform) {
 			const next = this.#submitTransform(text);
 			if (next === undefined) return;
 			text = next;
 		}
-		const entry: HistoryEntry = { text: raw, state: this.#draftState(raw) };
+		const entry: HistoryEntry = { text: this.#text(), state: this.#draftState() };
 		// The app's handler records what it accepted (`addToHistory`); without one the draft is recorded here.
 		if (this.onSubmit) this.#submitted = { entry, sent: text };
 		else {
-			this.#persistHistory?.(text.trim());
+			const plain = richTextToPlainCopy(richText).trim();
+			if (plain) this.#persistHistory?.(plain);
 			this.#remember(entry);
 		}
-		// The handler takes the draft's images (and compacts them against the text's markers).
-		const images = this.pendingImages.splice(0);
-		const links = this.pendingImageLinks.splice(0);
+		// The synchronous submission handler reads these slots; unreferenced attachments stay in recall only.
+		const images = compacted ? compacted.keep.map(i => this.pendingImages[i]!) : this.pendingImages.splice(0);
+		const links = compacted ? compacted.keep.map(i => this.pendingImageLinks[i]) : this.pendingImageLinks.splice(0);
+		const audios = compactedAudios
+			? compactedAudios.keep.map(i => this.pendingAudios[i]!)
+			: this.pendingAudios.splice(0);
+		const audioLinks = compactedAudios
+			? compactedAudios.keep.map(i => this.pendingAudioLinks[i])
+			: this.pendingAudioLinks.splice(0);
 		this.#resetDraft();
 		this.pendingImages.push(...images);
 		this.pendingImageLinks.push(...links);
-		(this.onSubmit ?? this.#options.onSubmit)?.(text);
+		this.pendingAudios.push(...audios);
+		this.pendingAudioLinks.push(...audioLinks);
+		(this.onSubmit ?? this.#options.onSubmit)?.(text, richText);
 	}
 
 	#nativeSendable(): boolean {
@@ -1958,8 +2775,10 @@ export class Composer {
 	/** A Tern `send`: `text` goes through the submission path; the draft stays for local recall. */
 	#send(text: string): void {
 		if (!this.#nativeSendable() || text.trim() === "") return;
-		this.clearDraft();
-		this.setCollapsedText(text);
+		if (text !== this.#text()) {
+			this.clearDraft();
+			this.setText(text);
+		}
 		this.submit();
 	}
 
@@ -2106,39 +2925,39 @@ export class Composer {
 		const decorations = computed(() => {
 			const text = this.#text();
 			const extra = this.#decorators().flatMap(decorate => decorate(text));
-			return { ranges: atomRanges(text, this.#atoms()), extra };
+			return { atoms: this.#document().atoms, extra };
 		});
 		const nativeDecor = computed((): TspEditorDecoration[] | undefined => {
-			const text = this.#text();
-			if (shell()) {
-				const sigil = SHELL_SIGIL.exec(text)?.[0].length ?? 0;
-				return sigil > 0 ? [{ from: 0, to: sigil, s: "hide" }] : undefined;
-			}
-			const { ranges, extra } = decorations();
-			const out: TspEditorDecoration[] = ranges.map(({ from, to, atom }) =>
-				atom.kind === "image" && atom.image
-					? { from, to, s: "accent strong", blob: draftImageBlob(atom.image) }
-					: { from, to, s: (atom.kind === "token" && atom.s) || "accent strong" },
+			const shellDraft = shell();
+			const { atoms, extra } = decorations();
+			const out = atoms.map(atom =>
+				nativeAtomDecoration(atom, this.#symbols, atom.image && this.#loads.has(atom.image)),
 			);
-			for (const d of extra)
-				out.push(d.fx ? { from: d.from, to: d.to, s: d.s, fx: d.fx } : { from: d.from, to: d.to, s: d.s });
+			if (shellDraft) {
+				const sigil = sigilEnd(this.#text());
+				if (sigil > 0) out.push({ from: 0, to: sigil, s: "hide" });
+			} else {
+				for (const d of extra)
+					out.push(d.fx ? { from: d.from, to: d.to, s: d.s, fx: d.fx } : { from: d.from, to: d.to, s: d.s });
+			}
 			return out.length > 0 ? out.sort((a, b) => a.from - b.from) : undefined;
 		});
 		const termDecor = computed((): EditorTermRange[] => {
 			// A shell draft is code; a btw draft is prose like any other.
 			const kind = shell()?.kind;
-			if (kind === "bash" || kind === "python") return [];
 			const text = this.#text();
-			const { ranges, extra } = decorations();
-			const out: EditorTermRange[] = ranges.map(({ from, to, atom }) => {
-				if (atom.kind === "token") {
-					const href = atom.link && chipHref(atom.link.path, atom.link.line);
-					return { from, to, s: atom.s ?? "accent strong", whole: true, ...(href ? { href } : {}) };
-				}
-				// An image chip links to its file where the terminal draws links.
-				const href = chipHref(this.imageLink(atom));
-				return { from, to, s: "strong", fg: chipColor(atom.kind, atom.n), whole: true, ...(href ? { href } : {}) };
+			const { atoms, extra } = decorations();
+			const out: EditorTermRange[] = atoms.map(atom => {
+				const { from, to, data } = atom;
+				const chip = formatAtomChip(data, this.#symbols);
+				const href = isVisionAtom(data)
+					? chipHref(this.imageLink(atom))
+					: typeof chip.link === "string"
+						? chip.link
+						: chipHref(chip.link?.path, chip.link?.line);
+				return { from, to, s: chip.style, fg: chip.fg, whole: true, ...(href ? { href } : {}) };
 			});
+			if (kind === "bash" || kind === "python") return out;
 			for (const d of extra) {
 				if (d.gradient && d.gradient.stops.length > 0) out.push(...gradientRanges(text, d, d.gradient));
 				else
@@ -2158,20 +2977,26 @@ export class Composer {
 		});
 		const fieldTerm = computed((): EditorTerm => {
 			const m = mode();
-			const terminal = this.#caret() === "terminal";
+			// The mic glyph (push-to-talk) takes the caret's place: the hardware cursor and Vim's block step aside.
+			const glyph = this.#caretGlyph();
+			const terminal = this.#caret() === "terminal" && glyph === undefined;
 			const sel = visual();
 			const paddingX = this.#paddingX() ?? shape().paddingX;
 			return {
 				decor: termDecor(),
 				caret: terminal ? "none" : m === "insert" || m === "replace" ? "underline" : "block",
-				caretEnd: terminal ? "none" : m === null || m === "insert" || m === "replace" ? "bar" : "block",
+				caretEnd: terminal
+					? "none"
+					: glyph !== undefined || m === null || m === "insert" || m === "replace"
+						? "bar"
+						: "block",
 				// Its keys away under the terminal's own cursor, the field draws no hint; a notice still shows.
 				placeholder:
 					this.#notice() ??
 					(this.#shownPrediction() || (terminal && this.#faint()) ? null : (this.#placeholder() ?? null)),
 				...(sel ? { selection: { from: sel.from, to: sel.to } } : {}),
 				caretOverflow: caretOverflow(shape(), paddingX),
-				...(this.#caretGlyph() ? { caretGlyph: this.#caretGlyph() } : {}),
+				...(glyph !== undefined ? { caretGlyph: glyph } : {}),
 			};
 		});
 		const composerTerm = computed((): ComposerTerm => ({
@@ -2184,6 +3009,13 @@ export class Composer {
 			...(this.#faint() ? { faint: true } : {}),
 		}));
 
+		const chipSymbols = { symbol: (key: string) => this.#symbols?.(key) ?? currentTheme().symbols.symbol(key) };
+		const pendingChipLabel = (pending: ComposerPendingCompaction, budget: string | undefined): string => {
+			const cold = pending.reason !== undefined && pending.reason !== "model-switch";
+			const label = compactionLabel(pending.method, "pending", chipSymbols, cold ? "cold-resume" : undefined);
+			return budget ? `${label} ${budget}` : label;
+		};
+
 		const modeChip = (): JSXNode => {
 			const s = shell();
 			if (!s && this.#state().btw) {
@@ -2192,12 +3024,31 @@ export class Composer {
 					<row
 						key="mode"
 						role="omp.composer.mode"
+						tone="accent"
 						align="center"
 						gap="xs"
 						title={`Asking the side question · back to the chat  ${key}`}
 						actions={{ click: "interrupt" }}
 					>
-						<text key="label" spans={[{ s: "accent", t: "btw" }]} wrap="none" />
+						<icon key="icon" name="question" />
+					</row>
+				);
+			}
+			const tangent = this.#state().tangent;
+			if (!s && tangent !== undefined) {
+				const key = formatTooltipKey(getKeybindings().keysFor("app.interrupt")[0] ?? "escape");
+				return (
+					<row
+						key="mode"
+						role="omp.composer.mode"
+						tone="accent"
+						align="center"
+						gap="xs"
+						title={`Messaging tangent ${tangent} · back to Main  ${key}`}
+						actions={{ click: "interrupt" }}
+					>
+						<icon key="icon" name="branch" />
+						<text key="label" spans={[{ s: "accent strong", t: tangent }]} wrap="none" />
 					</row>
 				);
 			}
@@ -2215,12 +3066,41 @@ export class Composer {
 					</row>
 				);
 			}
+			const pendingCompaction = this.#state().pendingCompaction;
+			if (!s && pendingCompaction) {
+				const budget = pendingCompactionBudget(pendingCompaction);
+				const target = budget ? ` to ${budget} tokens` : "";
+				const trigger =
+					pendingCompaction.reason === "model-switch"
+						? " (model switch)"
+						: pendingCompaction.reason
+							? " (cold resume)"
+							: "";
+				const method = compactionLabel(pendingCompaction.method, "pending");
+				return (
+					<row
+						key="mode"
+						role="omp.composer.mode"
+						tone="accent"
+						align="center"
+						gap="xs"
+						title={`${method}${target} on send${trigger} · ⌫ at start or click to cancel`}
+						actions={{ click: CANCEL_COMPACTION_ACTION }}
+					>
+						<text
+							key="label"
+							spans={[{ s: "accent strong", t: pendingChipLabel(pendingCompaction, budget) }]}
+							wrap="none"
+						/>
+					</row>
+				);
+			}
 			if (!s) return null;
 			const title = s.excluded ? `${SHELL_TITLES[s.kind]} · not sent to the model` : SHELL_TITLES[s.kind];
 			return (
 				<row key="mode" role="omp.composer.mode" align="center" gap="xs" title={title}>
 					{s.excluded && <icon key="excluded" name="eye-off" title="Not sent to the model" />}
-					<text key="label" spans={[{ s: `${s.kind}Mode`, t: s.kind }]} wrap="none" />
+					<icon key="icon" name={SHELL_ICONS[s.kind]} />
 				</row>
 			);
 		};
@@ -2456,7 +3336,10 @@ export class Composer {
 				);
 			}
 
-			const mark = this.#completionMark(open.prefix);
+			const mark =
+				open.items[0]?.inlineAction?.accept === "pick"
+					? open.prefix.slice(open.prefix.lastIndexOf(" ") + 1).toLowerCase()
+					: this.#completionMark(open.prefix);
 			const pick = (value: string) => {
 				const index = open.items.findIndex(item => item.value === value);
 				if (index !== -1) this.#accept(open, "complete", index);
@@ -2510,6 +3393,17 @@ export class Composer {
 			);
 		};
 
+		// Terminal-only leading atom for pending cold-resume/model-switch compaction; Tern draws `modeChip` instead.
+		const terminalCompactionPrompt = (): TspText | undefined => {
+			if (nativeRendering()) return undefined;
+			const state = this.#state();
+			if (state.shell || state.btw || state.tangent !== undefined || state.skipsAsk || !state.pendingCompaction) {
+				return undefined;
+			}
+			const label = pendingChipLabel(state.pendingCompaction, pendingCompactionBudget(state.pendingCompaction));
+			return [{ s: "accent strong", t: label }, { t: " " }];
+		};
+
 		const field = (
 			<editor
 				key="input"
@@ -2526,6 +3420,7 @@ export class Composer {
 					return anchor;
 				}}
 				decor={nativeDecor}
+				prompt={terminalCompactionPrompt}
 				placeholder={() =>
 					this.#text() === "" && !this.#shownPrediction()
 						? (this.#nativePlaceholder() ?? NATIVE_PLACEHOLDER)

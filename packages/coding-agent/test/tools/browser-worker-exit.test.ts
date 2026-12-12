@@ -1,5 +1,4 @@
 import { afterAll, describe, expect, it, spyOn } from "bun:test";
-import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { disposeAllVmContexts } from "@oh-my-pi/pi-coding-agent/eval/js/context-manager";
 import * as toolBridge from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
@@ -149,8 +148,8 @@ function reattachAwaited(tab: { workerRecovery?: Promise<boolean> }): Promise<vo
 	});
 }
 
-function textOf(parts: ReadonlyArray<TextContent | ImageContent>): string {
-	return parts.flatMap(part => (part.type === "text" ? [part.text] : [])).join("\n");
+function textOf(parts: ReadonlyArray<{ type: string; text?: string }>): string {
+	return parts.flatMap(part => (part.type === "text" && typeof part.text === "string" ? [part.text] : [])).join("\n");
 }
 
 /** End `name`'s worker while no run is in flight, as a late Puppeteer event rejection would, and wait out the reattach. */
@@ -181,6 +180,15 @@ describe.skipIf(!CHROMIUM_AVAILABLE)("browser tab worker exit", () => {
 
 		expect(listTabs().some(tab => tab.name === name)).toBe(true);
 		expect(await run(name, "return await tab.evaluate(() => document.body.dataset.mark);")).toBe("kept");
+	}, 30_000);
+
+	it("fails a run that throws a non-Error value with its message", async () => {
+		const name = "worker-exit-non-error";
+		await open(name, "alive");
+		// Before: a thrown CDP-style error read as "[object Object]".
+		expect(await messageOf(run(name, `throw { code: -32000, message: "Could not find node with given id" };`))).toBe(
+			"Could not find node with given id (code -32000)",
+		);
 	}, 30_000);
 
 	it("does not name an earlier message error as the cause of a later exit", async () => {

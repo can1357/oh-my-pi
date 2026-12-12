@@ -1329,6 +1329,53 @@ async fn release_held(owner: JoinHandle<String>, gate: &Path) {
 		.expect("held command task");
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn busy_fork_keeps_its_own_units_after_adoption() {
+	let _guard = shell_test_lock().lock().await;
+	let dir = tempfile::tempdir().unwrap();
+	let gate = dir.path().join("release-root");
+	let shell = Arc::new(Shell::new(None));
+	let launch = || ShellRunOptions {
+		command: "/bin/sleep 15 & pid=$!".into(),
+		observe_jobs: true,
+		..Default::default()
+	};
+	let [source]: [crate::units::UnitInfo; 1] = shell
+		.run(launch(), None, CancelToken::default())
+		.await
+		.unwrap()
+		.jobs
+		.try_into()
+		.unwrap();
+	let held = run_held(&shell, ":", &gate).await;
+	let fork = shell.fork();
+	let [branch]: [crate::units::UnitInfo; 1] = fork
+		.run(launch(), None, CancelToken::default())
+		.await
+		.unwrap()
+		.jobs
+		.try_into()
+		.unwrap();
+	assert_eq!(source.token, branch.token, "separate shells allocate independently");
+	assert_ne!(source.pid, branch.pid);
+	assert!(shell.adopt(&fork));
+	assert!(fork.cancel_job(branch.token));
+	let waited = fork
+		.run(
+			ShellRunOptions { command: "wait \"$pid\"".into(), ..Default::default() },
+			None,
+			CancelToken::default(),
+		)
+		.await
+		.unwrap();
+	assert!(waited.exit_code.is_some_and(|s| s > 128));
+	assert!(fork.job_exit(branch.token).is_some());
+	assert!(shell.job_exit(source.token).is_none());
+	assert!(shell.cancel_job(source.token), "the busy source can control its own unit");
+	release_held(held, &gate).await;
+}
+
 /// A fork taken while a command runs starts from the state that command
 /// started from (variables, functions, cwd), without waiting for it; what the
 /// fork sets stays in the fork; sibling forks draw different `$RANDOM`s.
@@ -2768,6 +2815,81 @@ async fn nohup_background_captures_operand_pid() {
 	assert!(pid.parse::<i32>().is_ok_and(|pid| pid > 0), "invalid PID output: {out:?}");
 }
 
+/// `env` runs its operand through `exec` in a subshell it hands a background
+/// job to, so `env VAR=… cmd &` is known by the program's OS pid, like
+/// `nohup cmd &` — a virtual pid (from 2^30, [`crate::bash::ids::Vpid`])
+/// means the handoff did not happen and `o2ctl services add "$!"` fails.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn env_wrapped_background_program_is_known_by_its_os_pid() {
+	let (tx, rx) = flume::unbounded::<String>();
+	let options = ShellExecuteOptions {
+		command: "env /bin/sh -c 'exit 0' >/dev/null 2>&1 & p=$!; echo p=$p; [ \"$p\" -lt \
+		          1073741824 ]"
+			.to_string(),
+		..Default::default()
+	};
+	let result = execute_shell(options, Some(tx), CancelToken::default())
+		.await
+		.expect("execute should succeed");
+	let mut out = String::new();
+	while let Ok(chunk) = rx.recv_async().await {
+		out.push_str(&chunk);
+	}
+	assert_eq!(
+		result.exit_code,
+		Some(0),
+		"$! of `env sh -c … &` must be the program's OS pid: {out:?}"
+	);
+}
+
+/// Only `env` hands its job over: `xargs` runs many commands, so its job
+/// keeps the virtual pid that `kill` and `wait` can still reach once its
+/// first child exits.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn xargs_background_job_keeps_its_virtual_pid() {
+	let (tx, rx) = flume::unbounded::<String>();
+	let options = ShellExecuteOptions {
+		command: "xargs -n1 /bin/sh -c 'exit 0' <<< 'a b' >/dev/null 2>&1 & p=$!; echo p=$p; [ \
+		          \"$p\" -ge 1073741824 ]"
+			.to_string(),
+		..Default::default()
+	};
+	let result = execute_shell(options, Some(tx), CancelToken::default())
+		.await
+		.expect("execute should succeed");
+	let mut out = String::new();
+	while let Ok(chunk) = rx.recv_async().await {
+		out.push_str(&chunk);
+	}
+	assert_eq!(result.exit_code, Some(0), "$! of `xargs … &` must stay virtual: {out:?}");
+}
+
+/// `env`'s variable changes reach the program it runs, whether they are
+/// applied to the subshell's state (`VAR=… external`) or by leading commands
+/// (a builtin or a command line).
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn env_changes_reach_the_program_it_runs() {
+	for (command, expected) in [
+		("env PI_TEST_MARKER=passed /bin/sh -c 'printf %s \"$PI_TEST_MARKER\"'", "passed"),
+		("env FOO=old FOO=new /bin/sh -c 'printf %s \"$FOO\"'", "new"),
+	] {
+		let (tx, rx) = flume::unbounded::<String>();
+		let options = ShellExecuteOptions { command: command.to_string(), ..Default::default() };
+		let result = execute_shell(options, Some(tx), CancelToken::default())
+			.await
+			.expect("execute should succeed");
+		let mut out = String::new();
+		while let Ok(chunk) = rx.recv_async().await {
+			out.push_str(&chunk);
+		}
+		assert_eq!(result.exit_code, Some(0), "command failed: {command}: {out:?}");
+		assert_eq!(out.trim(), expected, "env did not apply: {command}: {out:?}");
+	}
+}
+
 /// `nohup` with no operand mirrors coreutils: a `missing operand` diagnostic
 /// and exit code 125 (a nohup-level error, distinct from any command code).
 #[tokio::test(flavor = "multi_thread")]
@@ -2979,7 +3101,7 @@ async fn pipe_tap_lists_the_file_a_command_redirects_into() {
 	assert!(rx.try_recv().is_err(), "redirected output reached the run's own");
 	// `/dev/null` is no file to read back.
 	let [stream] = taps.list().try_into().expect("one stream");
-	assert!(stream.file);
+	assert_eq!(stream.kind, crate::taps::StreamKind::File);
 	assert_eq!(std::path::Path::new(&stream.consumer), root.path().join("run.log"));
 	assert!(stream.producer.contains("printf"), "command text: {}", stream.producer);
 	assert_eq!(stream.node, None, "a run without a trace names no node");
@@ -3074,7 +3196,13 @@ async fn pipe_tap_names_a_loop_body_s_files_by_one_trace_node() {
 	);
 	let node = streams[0].node.expect("the first file names its command");
 	assert_eq!(streams[1].node, Some(node), "both iterations ran one command");
-	assert_eq!(traced_text(&trace.snapshot(), node), "echo $i > \"$dir/f$i\"");
+	let snapshot = trace.snapshot();
+	assert_eq!(traced_text(&snapshot, node), "echo $i > \"$dir/f$i\"");
+	assert_eq!(
+		snapshot.units[node.unit as usize].nodes[node.node.0 as usize].k,
+		crate::bash::event::NodeKind::Simple,
+		"the command a step selects, not the pipeline or list of the same span"
+	);
 	assert!(
 		streams
 			.iter()

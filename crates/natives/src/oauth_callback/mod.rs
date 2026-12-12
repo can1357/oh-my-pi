@@ -366,7 +366,7 @@ fn start_blocking(core: &Core, cancel: CancelToken) -> AnyResult<StartOutcome> {
 		cancel
 			.heartbeat()
 			.map_err(|error| anyhow!(error.to_string()))?;
-		let id = transaction_id()?;
+		let id = crate::nonce::random_id()?;
 		let directory = root.join(&id);
 		ensure_private_dir(&directory)?;
 		let context =
@@ -717,54 +717,6 @@ pub(super) fn validate_transaction_id(id: &str) -> AnyResult<()> {
 		bail!("invalid native OAuth transaction id");
 	}
 	Ok(())
-}
-
-fn transaction_id() -> AnyResult<String> {
-	const HEX: &[u8; 16] = b"0123456789abcdef";
-
-	let mut bytes = [0_u8; 16];
-	fill_random(&mut bytes)?;
-	let mut id = String::with_capacity(32);
-	for byte in bytes {
-		id.push(char::from(HEX[usize::from(byte >> 4)]));
-		id.push(char::from(HEX[usize::from(byte & 0x0f)]));
-	}
-	Ok(id)
-}
-
-#[cfg(unix)]
-fn fill_random(bytes: &mut [u8; 16]) -> AnyResult<()> {
-	use std::io::Read as _;
-
-	File::open("/dev/urandom")
-		.context("failed to open the operating-system random source")?
-		.read_exact(bytes)
-		.context("failed to generate OAuth ownership nonce")
-}
-
-#[cfg(target_os = "windows")]
-fn fill_random(bytes: &mut [u8; 16]) -> AnyResult<()> {
-	let mut guid = windows_sys::core::GUID::default();
-	// SAFETY: `guid` is a live writable GUID for the duration of the call.
-	let result = unsafe { windows_sys::Win32::System::Com::CoCreateGuid(&raw mut guid) };
-	if result < 0 {
-		bail!("failed to generate OAuth ownership nonce (HRESULT {result:#010x})");
-	}
-	// SAFETY: a GUID and the destination are both exactly 16 bytes and do not
-	// overlap.
-	unsafe {
-		std::ptr::copy_nonoverlapping(
-			std::ptr::from_ref(&guid).cast::<u8>(),
-			bytes.as_mut_ptr(),
-			bytes.len(),
-		);
-	}
-	Ok(())
-}
-
-#[cfg(not(any(unix, target_os = "windows")))]
-fn fill_random(_bytes: &mut [u8; 16]) -> AnyResult<()> {
-	bail!("native OAuth callbacks are unsupported on this platform")
 }
 
 fn environment_home(env: &BTreeMap<String, String>) -> Option<PathBuf> {

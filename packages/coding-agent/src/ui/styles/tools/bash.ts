@@ -99,7 +99,7 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 	let header: string | undefined;
 	if (term.header) {
 		const glyph = !term.result
-			? statusIcon(cx, cx.spinnerInterval === 0 ? "pending" : "running")
+			? statusIcon(cx, props.status === "cancelled" || cx.spinnerInterval === 0 ? "pending" : "running")
 			: outcome === "success"
 				? theme.fg("accent", theme.symbols.symbol("tool.bash"))
 				: statusIcon(cx, outcome === "running" ? "pending" : outcome === "warning" ? "warning" : "error");
@@ -133,6 +133,7 @@ function paintBash(node: UiNode, cx: PaintContext): Block {
 	}
 
 	const run = node.children()[0];
+	// Tool commands the run invoked lead the output.
 	const cards: string[] = [];
 	for (const child of run?.children() ?? []) {
 		if ((child.props() as { role?: string }).role !== "omp.tool.bash.command-tool") continue;

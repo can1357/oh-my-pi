@@ -363,11 +363,11 @@ describe("startup prepaint frame", () => {
 		term.paste("one\ntwo");
 		term.type(" omega");
 		term.press("left");
-		await term.waitFor(() => lease.frame.composer.text().endsWith(" omega"));
 		await term.settle();
+		expect(lease.frame.composer.text()).toBe("alpha ");
 
-		const expectedDraft = lease.frame.composer.expandedText();
-		const expectedCursor = lease.frame.composer.cursor();
+		const expectedDraft = "alpha one\ntwo omega";
+		const expectedCursor = expectedDraft.length - 1;
 		initTheme({ symbolPreset: "ascii" });
 		cfgComposerShape.set(settings, "box");
 		vi.spyOn(KeybindingsManager, "create").mockReturnValue(KeybindingsManager.inMemory({ "app.clear": "ctrl+x" }));
@@ -577,6 +577,27 @@ describe("startup prepaint frame", () => {
 		const { mode } = await adopt(lease);
 		await mode.init({ suppressWelcomeIntro: true });
 		if (!tern) await term.waitFor(rows => !rows.some(row => row.includes("Prophet 9")));
+	});
+
+	it("keeps the predicted context on the meter until the session reads its own", async () => {
+		const context = { tokens: 8_000, window: 200_000, percent: 4 };
+		const lease = await prepaint({
+			status: {
+				settings: { preset: "default" },
+				facts: {
+					model: { id: "prophet-9", name: "Prophet 9", thinking: true, contextWindow: 200_000 },
+					usingSubscription: false,
+					autoCompact: true,
+					context,
+				},
+			},
+		});
+		const { mode, session } = await adopt(lease);
+		expect(mode.statusLine.facts().context).toEqual(context);
+
+		mode.statusLine.finishStartup();
+		expect(mode.statusLine.facts().context.tokens).toBe(session.getContextUsage()?.tokens ?? 0);
+		expect(mode.statusLine.facts().context.tokens).not.toBe(context.tokens);
 	});
 
 	it("preferences feed applies quiet mode", async () => {

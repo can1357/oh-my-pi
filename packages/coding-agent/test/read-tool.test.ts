@@ -4,12 +4,11 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { TempDir } from "@oh-my-pi/pi-utils";
-
 const TINY_PNG_BASE64 =
 	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
 
 it("resolves registered image attachments and lists their URIs for unknown ids", async () => {
-	using dir = TempDir.createSync("@read-attachment-");
+	using dir = TempDir.createSync("read-attachment-");
 	const sourcePath = dir.join("original.png");
 	await Bun.write(sourcePath, Buffer.from(TINY_PNG_BASE64, "base64"));
 	const image: ImageContent = { type: "image", data: TINY_PNG_BASE64, mimeType: "image/png" };
@@ -18,7 +17,7 @@ it("resolves registered image attachments and lists their URIs for unknown ids",
 		hasUI: false,
 		getSessionFile: () => null,
 		getSessionSpawns: () => "*",
-		settings: Settings.isolated({ "images.autoResize": false }),
+		settings: Settings.isolated({ "images.noAutoResize": true }),
 		getImageAttachments: () => [{ label: "Image #1", uri: "attachment://1", image, sourcePath }],
 	};
 	const tool = new ReadTool(session);

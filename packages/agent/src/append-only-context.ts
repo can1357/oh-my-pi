@@ -89,6 +89,8 @@ export interface BuildOptions {
 	pruneToolDescriptions?: boolean;
 	/** A fork's owner-worded descriptions (must match normalizeTools). */
 	inheritedToolDescriptions?: InheritedToolDescriptions;
+	/** Keep native `video_read` tools only when the active model supports them (must match normalizeTools). */
+	supportsVideoRead?: boolean;
 }
 
 /**
@@ -497,6 +499,7 @@ function normalizeWireTools(tools: AgentContext["tools"], options: BuildOptions)
 			intentDescription: options.intentDescription,
 			pruneDescriptions: options.pruneToolDescriptions,
 			inheritedDescriptions: options.inheritedToolDescriptions,
+			supportsVideoRead: options.supportsVideoRead,
 		}) ?? []
 	);
 }

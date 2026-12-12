@@ -4,6 +4,7 @@
  * status glyphs and tones, the model a row's work came from, activity glyphs,
  * clocks and the usage formats.
  */
+import { thinkingColor } from "@oh-my-pi/pi-tui/theme/schema";
 import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import { type TspSpan, type TspTone, toolIntentLabel } from "@oh-my-pi/pi-wire";
 import { sanitizeDisplaySingleLine } from "../../../extensibility/inventory/display-text";
@@ -49,9 +50,9 @@ export function taskSummary(task: string): string {
 	return sanitizeDisplaySingleLine(task.replace(ASSIGNMENT_PREFIX, ""));
 }
 
-/** What a row's agent is working on: the observer's description, its progress task, else its own activity line. */
+/** What a row's agent is working on: the observer's description, its assignment or task, else its own activity line. */
 export function agentTask(ref: AgentRecordLike, observed: ObservableSession | undefined): string | undefined {
-	return observed?.description ?? observed?.progress?.task ?? ref.activity;
+	return observed?.description ?? observed?.progress?.assignment ?? observed?.progress?.task ?? ref.activity;
 }
 
 /** What the agent does right now: its current tool (and args), its last intent, else its activity line. */
@@ -89,15 +90,6 @@ export interface HubModel {
 	readonly fallback: boolean;
 }
 
-const THINKING_COLOR: Readonly<Record<string, string>> = {
-	minimal: "thinkingMinimal",
-	low: "thinkingLow",
-	medium: "thinkingMedium",
-	high: "thinkingHigh",
-	xhigh: "thinkingXhigh",
-	max: "thinkingXhigh",
-};
-
 function shownLevel(level: string | undefined): string | undefined {
 	return level !== undefined && level !== "off" && level !== "inherit" ? level : undefined;
 }
@@ -112,7 +104,7 @@ function selectorModel(selector: string, fallback: boolean, liveLevel: string | 
 	return {
 		// A fallback keeps its provider: which provider took over is the point.
 		text: fallback ? model : model.slice(model.indexOf("/") + 1),
-		...(level ? { level, levelColor: THINKING_COLOR[level] ?? "thinkingOff" } : {}),
+		...(level ? { level, levelColor: thinkingColor(level) } : {}),
 		fallback,
 	};
 }
@@ -137,7 +129,7 @@ export function hubModel(ref: AgentRecordLike, observed: ObservableSession | und
 	const level = model.thinking ? shownLevel(ref.session?.thinkingLevel) : undefined;
 	return {
 		text: sanitizeDisplaySingleLine(model.id),
-		...(level ? { level, levelColor: THINKING_COLOR[level] ?? "thinkingOff" } : {}),
+		...(level ? { level, levelColor: thinkingColor(level) } : {}),
 		fallback: false,
 	};
 }

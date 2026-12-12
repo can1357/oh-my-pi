@@ -10,6 +10,7 @@ import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
 	AUTO_THINKING,
 	clampAutoThinkingEffort,
+	clampThinkingLevelToCeiling,
 	parseConfiguredThinkingLevel,
 	parseEffort,
 	parseThinkingLevel,
@@ -99,9 +100,8 @@ function onlineFixture(targetModel: Model, answer: string, maxEffort: "xhigh" | 
 		"providers.autoThinkingMaxEffort": maxEffort,
 	});
 	const registry = createRegistry([sonnet], { [sonnet.provider]: "test-key" });
-	const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, _context, options) => {
+	const completeSimpleMock = vi.spyOn(ai, "completeSimple").mockImplementation(async (_model, _context) => {
 		const response = judgeResponse({ stopReason: "stop", content: [{ type: "text", text: answer }] });
-		options?.onAttempt?.(response);
 		return response;
 	});
 	return { deps: { settings, registry, model: targetModel }, completeSimpleMock };
@@ -209,14 +209,13 @@ describe("auto thinking classifier helpers", () => {
 
 	it("reports usage for each response when a transient classifier failure is retried", async () => {
 		const fixture = onlineFixture(ladder(MAX_LADDER), "high");
-		fixture.completeSimpleMock.mockImplementationOnce(async (_model, _context, options) => {
+		fixture.completeSimpleMock.mockImplementationOnce(async (_model, _context) => {
 			const response = judgeResponse({
 				stopReason: "error",
 				errorStatus: 500,
 				errorMessage: "Internal Server Error",
 				content: [],
 			});
-			options?.onAttempt?.(response);
 			return response;
 		});
 		const onUsage = vi.fn();
@@ -289,6 +288,14 @@ describe("auto thinking classifier helpers", () => {
 			expect(clampAutoThinkingEffort(devinModel, effort)).toBeUndefined();
 		}
 		expect(resolveProvisionalAutoLevel(devinModel)).toBeUndefined();
+	});
+
+	it("keeps persistent out of automatic and capped task efforts, even above max on the selector", () => {
+		const astra = getBundledModel("openai-codex", "gpt-6.3-astra")!;
+		expect(resolveTaskEffortLevel(astra, "hi")).toBe(Effort.Max);
+		expect(clampAutoThinkingEffort(astra, Effort.Max)).toBe(Effort.Max);
+		expect(clampThinkingLevelToCeiling(astra, Effort.Persistent, Effort.Max)).toBe(Effort.Max);
+		expect(clampThinkingLevelToCeiling(astra, Effort.Persistent, Effort.High)).toBe(Effort.High);
 	});
 
 	it("maps task effort selectors onto each model's supported thinking range", () => {

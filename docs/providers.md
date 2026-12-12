@@ -52,7 +52,7 @@ Logins are **provider-scoped**: authenticating `anthropic` does not authenticate
 
 Use the interactive slash commands inside a session:
 
-- `/login` — opens the OAuth/key selector. `/login <provider>` jumps straight to one provider (e.g. `/login anthropic`); for an OAuth flow that needs a pasted callback, run `/login <redirect-url>` to complete it.
+- `/login` — opens the OAuth/key selector. A vendor's sign-in methods, regions and plans share one entry (for example **Kimi** holds Kimi Code Global, Kimi Code China and the Moonshot API); choose it to pick one. `/login <provider>` jumps straight to one provider (e.g. `/login anthropic`); for an OAuth flow that needs a pasted callback, run `/login <redirect-url>` to complete it.
 - `/logout` — opens the provider selector to remove stored credentials.
 
 Outside a session, `omp login [<provider>]` runs the same login from the terminal, including extension-registered providers: it prints the auth URL (and opens it in your browser), reads any prompts from stdin, and saves to the same store sessions use — local `agent.db`, or the configured auth broker. Without a provider it shows a numbered picker. Successful login refreshes that provider's model catalog online so newly unlocked models are visible.
@@ -60,6 +60,8 @@ Outside a session, `omp login [<provider>]` runs the same login from the termina
 For headless or remote setups backed by a shared auth broker, the CLI exposes `omp auth-broker login <provider>` / `omp auth-broker logout` (and `status`, `list`, `import`, `migrate`). See [Secrets and credentials](./secrets.md) for the broker model.
 
 When a model has no credentials, `omp` tells you to run `/login` or set the provider's environment variable.
+
+For Google, open `/login` and choose **Google (Google AI Ultra plan or Gemini API key)**. Choose **Sign in with Google (AI Ultra)** to use your plan, or **Gemini API key** to use a separate key from [Google AI Studio](https://aistudio.google.com/apikey). After you link the plan, the menu calls it **Google AI Ultra plan**. The plan includes Gemini 4 Hydrogen, Gemini 4 Neon, Gemini 4 Carbon, and Gemini 3.5 Flash-Lite. These models share one monthly allowance for third-party apps such as omp. It is separate from your Google AI Ultra limits in AI Studio and Antigravity. Cached input uses the allowance at a lower rate, and larger reasoning models use it up faster than smaller ones. When the allowance runs out, omp pauses every plan model on that account until it resets; until then, use a Gemini API key or continue in [Antigravity](https://antigravity.google/). If Google refuses an account without an eligible plan, omp links to [ai.dev/ultra](https://ai.dev/ultra) to upgrade. Plan requests follow the [Gemini API Unpaid Services Terms](https://ai.google.dev/gemini-api/terms#unpaid-services). Learn more at [ai.dev/connect](https://ai.dev/connect).
 
 For ClinePass, set `CLINE_API_KEY` or run `/login cline-pass` to open the Cline dashboard and validate a newly created API key against `/users/me`, without a completion probe or subscription-quota charge. OMP refreshes membership from Cline's public recommended-models endpoint and bundles reviewed Cline metadata for offline startup. New live IDs are enriched from upstream references or use conservative metadata without invented reasoning controls. `omp usage` reports five-hour, weekly, and monthly quota windows. Free-tier models are marked `(free)` and use the same key; subscription models show API-equivalent reference pricing, while streamed gateway cost is authoritative for the actual charge. Requests mirror Cline CLI client headers and a stable per-session task ID; reasoning controls remain model-specific.
 
@@ -122,6 +124,7 @@ The variables below supply credentials after runtime/config overrides and stored
 | `chutes`                         | `CHUTES_API_KEY`                                                                    |
 | `commandcode`                    | `COMMAND_CODE_API_KEY`, then `COMMANDCODE_API_KEY`                                  |
 | `coralbricks`                    | `CORAL_API_KEY`, then `CORALBRICKS_API_KEY`                                         |
+| `coralbricks-subscription`       | `CORAL_SUBSCRIPTION_KEY`, then `CORALBRICKS_SUBSCRIPTION_KEY`                       |
 | `deepinfra`                      | `DEEPINFRA_API_KEY`                                                                 |
 | `deepseek`                       | `DEEPSEEK_API_KEY`                                                                  |
 | `siliconflow`                    | `SILICONFLOW_API_KEY`                                                               |
@@ -165,6 +168,7 @@ The variables below supply credentials after runtime/config overrides and stored
 | `minimax-code`                   | `MINIMAX_CODE_API_KEY`                                                              |
 | `minimax-code-cn`                | `MINIMAX_CODE_CN_API_KEY`                                                           |
 | `minimax`                        | `MINIMAX_API_KEY`                                                                   |
+| `minimax-cn`                     | `MINIMAX_CN_API_KEY`                                                                |
 | `alibaba-coding-plan`            | `ALIBABA_CODING_PLAN_API_KEY`                                                       |
 | `sakana`                         | `SAKANA_API_KEY`, then `FUGU_API_KEY`                                               |
 | `sambanova`                      | `SAMBANOVA_API_KEY`                                                                 |

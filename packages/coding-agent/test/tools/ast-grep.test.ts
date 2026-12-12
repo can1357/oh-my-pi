@@ -36,7 +36,7 @@ async function files(names: string[], content: string) {
 async function createGrep(overrides?: Partial<ToolSession>) {
 	const session = toolSession(tempDir, {
 		hasUI: true,
-		settings: Settings.isolated({ "astGrep.enabled": true, "tools.commands": false }),
+		settings: Settings.isolated({ "edit.mode": "hashline", "astGrep.enabled": true, "tools.commands": false }),
 		...overrides,
 	});
 	const tool = (await createTools(session, ["ast_grep"])).find(entry => entry.name === "ast_grep");

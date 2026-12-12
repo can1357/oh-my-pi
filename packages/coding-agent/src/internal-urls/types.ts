@@ -13,15 +13,18 @@ import type {
 	ToolApprovalDecision,
 	ToolTier,
 } from "@oh-my-pi/pi-agent-core";
-import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import type { UserContentBlock } from "@oh-my-pi/pi-ai";
 import type { ShellFsDirEntry } from "@oh-my-pi/pi-natives";
 import type { Settings } from "../config/settings";
 import type { Rule } from "../capability/rule";
 import type { Skill } from "../extensibility/skills";
 import type { AgentRegistryApi } from "../registry/agent-registry";
 import type { LocalProtocolOptions } from "./local-protocol";
+import type { MCPElicitHandler } from "../mcp/types";
 import type { SessionEntry } from "../session/session-entries";
+import type { SessionStorage } from "../session/session-storage";
 import type { ToolSession } from "../tools";
+import type { ParsedSelector } from "../tools/read-selector";
 import type { CoordinationDetails } from "../tools/details/wait";
 import type { ProcReadDetails, ProcWriteDetails } from "../tools/details/proc-render";
 import type { CfgReadDetails, CfgWriteDetails } from "../tools/details/cfg-render";
@@ -47,7 +50,7 @@ export interface InternalWriteDetails {
  * default "Successfully wrote N bytes" result verbatim.
  */
 export interface InternalWriteResult {
-	content: Array<TextContent | ImageContent>;
+	content: UserContentBlock[];
 	details?: InternalWriteDetails;
 	isError?: boolean;
 	useless?: boolean;
@@ -107,6 +110,13 @@ export interface SchemeWritePolicy {
 	 * still follows {@link SchemeWritePolicy.tier}.
 	 */
 	cancels?(url: InternalUrl): boolean;
+	/**
+	 * The local file a handler write of this URL rewrites (`conflict://3` splices the file block 3 lives in), so
+	 * `read` and `write` order batch calls on this URL with other calls on that file instead of running them side
+	 * by side and losing rewrites or reading stale blocks. `undefined` when the file is not known: the call then
+	 * waits for every earlier conflicting call of the batch.
+	 */
+	rewrites?(url: InternalUrl, session: ToolSession | undefined): string | undefined;
 }
 
 /**
@@ -173,6 +183,10 @@ export interface SchemeHost {
 	crossInstanceAgents?: boolean;
 	/** The session is a subagent: `agent://all` broadcasts are refused, so they go unadvertised. */
 	subagent: boolean;
+	/** `agent://` writes (messages) reach other agents; false hides the messaging guidance. Default: true. */
+	agentMessaging?: boolean;
+	/** The session may read MCP resources; false (an agent with `mcp: none`) hides `mcp://`. Default: true. */
+	mcpUriAccess?: boolean;
 }
 
 /**
@@ -204,6 +218,8 @@ export interface InternalResource<Content extends string | Buffer = string> {
 	sourcePath?: string;
 	/** First source-file line of an excerpt; selectors remain relative to `content`. */
 	sourceStartLine?: number;
+	/** A handler applied the requested selector to a live, absolute line address space. */
+	linePage?: { totalLines: number };
 	/** Additional notes about resolution */
 	notes?: string[];
 	/** Structured snapshots used only for transcript rendering. */
@@ -286,8 +302,12 @@ export interface InternalUrl extends URL {
  * happens to be registered first in the global `AgentRegistry`.
  */
 export interface ResolveContext {
+	/** A line-indexed device can page at the source instead of materializing its entire contents. */
+	linePage?: { selector: ParsedSelector; maxLines: number; numbered: boolean };
 	/** Working directory of the calling session. */
 	cwd?: string;
+	/** Session-selected child checkout for implicit repository URLs; absence means use `cwd`. */
+	activeRepoRoot?: string;
 	/**
 	 * Calling session's session file. Handlers that resolve agent ids which may
 	 * be parked (`history://<id>`, `agent://<id>`) refresh the caller's
@@ -297,6 +317,8 @@ export interface ResolveContext {
 	 * file: those handlers keep their existing in-memory behavior.
 	 */
 	sessionFile?: string;
+	/** Backend of the caller's session transcript and its task transcripts. */
+	sessionStorage?: SessionStorage;
 	/**
 	 * Calling session's stable session-manager id. Sessions that have no
 	 * session file yet (SDK, embedded, `-p`) are only addressable by this id,
@@ -310,6 +332,12 @@ export interface ResolveContext {
 	settings?: Settings;
 	/** Caller's abort signal. */
 	signal?: AbortSignal;
+	/**
+	 * Puts an MCP server's elicitation to the user while `mcp://` reads the
+	 * resource. Only a caller that can show the user a form sets it; without it
+	 * the read declares no elicitation.
+	 */
+	elicit?: MCPElicitHandler;
 	/**
 	 * Whether experimental context-management resources are enabled for this
 	 * caller. This is passed explicitly so resource resolution cannot infer a

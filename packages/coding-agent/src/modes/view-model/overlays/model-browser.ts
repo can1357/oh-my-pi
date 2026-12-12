@@ -6,6 +6,7 @@
 import { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { Model } from "@oh-my-pi/pi-ai";
 import { providerConnectedName } from "@oh-my-pi/pi-catalog/compat/auth";
+import { resolveCatalogAxis } from "@oh-my-pi/pi-catalog/compat/resolve";
 import {
 	getEffectiveTokenCost,
 	getFactoryDroidCreditRate,
@@ -15,8 +16,8 @@ import {
 import { type ModelKind, type ModelPricingStatus, modelKind } from "@oh-my-pi/pi-catalog/types";
 import { errorMessage } from "@oh-my-pi/pi-utils";
 import type { TspPickerColumn, TspPickerMark } from "@oh-my-pi/pi-wire";
-import { configuredProviderIcon } from "../../../config/provider-icons";
-import { AUTO_THINKING, parseConfiguredThinkingLevel } from "../../../thinking/levels";
+import { configuredProviderIcon, logoIcon } from "../../../config/provider-icons";
+import { AUTO_THINKING, automaticThinkingLevel, parseConfiguredThinkingLevel } from "../../../thinking/levels";
 import { type FuzzyFilterResult, type FuzzyMatch, FuzzyQuery, FuzzyText, fuzzyRank } from "../../../utils/fuzzy";
 import { type ConfiguredThinkingLevel } from "../../../utils/render-utils";
 import { drainWork } from "../../../utils/sliced-work";
@@ -293,11 +294,13 @@ function* roleAssignmentsWork(
 ): Generator<void, RoleAssignments, undefined> {
 	const levelOf = (
 		role: string,
-		resolved: { explicitThinkingLevel: boolean; thinkingLevel?: ConfiguredThinkingLevel },
+		resolved: { model?: Model; explicitThinkingLevel: boolean; thinkingLevel?: ConfiguredThinkingLevel },
 	): ConfiguredThinkingLevel => {
 		if (resolved.explicitThinkingLevel && resolved.thinkingLevel !== undefined) return resolved.thinkingLevel;
-		if (role === "default")
-			return parseConfiguredThinkingLevel(settings.defaultThinkingLevel) ?? ThinkingLevel.Inherit;
+		if (role === "default") {
+			const level = parseConfiguredThinkingLevel(settings.defaultThinkingLevel);
+			return automaticThinkingLevel(resolved.model, level) ?? ThinkingLevel.Inherit;
+		}
 		return ThinkingLevel.Inherit;
 	};
 
@@ -969,17 +972,22 @@ export function rankModelItems(
 
 // ─── Facts ──────────────────────────────────────────────────────────────────
 
-/** The non-rate pricing state a catalog rule declared for a zero-rate row; undefined when it publishes rates or declares nothing. */
+/** Non-rate pricing state; apply catalog policy to snapshots without a baked declaration. */
 function declaredPricingStatus(model: Model): Exclude<ModelPricingStatus, "fixed"> | undefined {
-	if (model.pricingStatus === undefined) return undefined;
-	const status = getModelPricingStatus(model);
-	return status === "fixed" ? undefined : status;
+	const declared = model.pricingStatus ?? resolveCatalogAxis(model, "pricingStatus");
+	if (declared !== "free" && declared !== "included" && declared !== "variable" && declared !== "unknown") {
+		return undefined;
+	}
+	return model.cost && getModelPricingStatus(model) === "fixed" ? undefined : declared;
 }
 
 /** No token price and no subscription-credit charge (unless a pricing state is declared). */
 export function isFreeModel(model: Model): boolean {
 	const declared = declaredPricingStatus(model);
-	if (declared !== undefined) return declared === "free";
+	return declared === undefined ? hasFreeRates(model) : declared === "free";
+}
+
+function hasFreeRates(model: Model): boolean {
 	const cost = model.cost ? getEffectiveTokenCost(model.cost) : undefined;
 	const credits = getFactoryDroidCreditRate(model)?.rate;
 	return (!cost || (cost.input === 0 && cost.output === 0)) && (credits === undefined || credits === 0);
@@ -1019,7 +1027,7 @@ const PRICING_LABELS: Record<Exclude<ModelPricingStatus, "fixed">, { short: stri
 function priceWith(model: Model, sep: string): string {
 	const declared = declaredPricingStatus(model);
 	if (declared !== undefined) return PRICING_LABELS[declared].short;
-	if (isFreeModel(model)) return "free";
+	if (hasFreeRates(model)) return "free";
 	const cost = getEffectiveTokenCost(model.cost);
 	return withCreditBadge(model, `$${formatCostLeg(cost.input)}${sep}${formatCostLeg(cost.output)}`);
 }
@@ -1057,16 +1065,17 @@ export function pickerPrice(model: Model): string {
 	return priceWith(model, "·");
 }
 
-/** `$2 in · $10 out · $0.2 cache` for a model preview. */
+/** Per-million token rates, or a non-rate pricing label without units. */
 export function previewPrice(model: Model): string {
 	const declared = declaredPricingStatus(model);
 	if (declared !== undefined) return PRICING_LABELS[declared].detail;
+	if (hasFreeRates(model)) return "free";
 	const cost = getEffectiveTokenCost(model.cost);
 	const parts = [`$${formatCostLeg(cost.input)} in`, `$${formatCostLeg(cost.output)} out`];
 	if (cost.cacheRead > 0) parts.push(`$${formatCostLeg(cost.cacheRead)} cache`);
 	const priced = withCreditBadge(model, parts.join(" · "));
 	const note = nextCreditRateNote(model);
-	return note ? `${priced} (${note})` : priced;
+	return note ? `${priced} (${note}) per M` : `${priced} per M`;
 }
 
 /** Fact columns of a model picker; the lowest priority hides first. */
@@ -1102,7 +1111,7 @@ export function defaultProviderMark(providerId: string): TspPickerMark {
 				: `${word.charAt(0).toUpperCase()}${word.charAt(1)}`;
 		markTexts.set(providerId, text);
 	}
-	return { text, seed: providerId, icon: `provider:${providerId}` };
+	return { text, seed: providerId, icon: logoIcon(providerId) };
 }
 
 /** The theme token of a thinking level's dot (`thinkingHigh`); none for inherit and auto. */

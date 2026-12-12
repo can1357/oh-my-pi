@@ -120,19 +120,40 @@ export type ContinuingSubagents = Readonly<Record<string, readonly string[]>>;
  * its last user prompt: the batch a restored turn would otherwise replay.
  */
 export function continuingFromLastBatch(entries: readonly SessionEntry[], continuing: ContinuingSubagents): string[] {
+	return lastToolBatch(entries)?.callIds.flatMap(id => continuing[id] ?? []) ?? [];
+}
+
+/**
+ * Whether a call of the branch's last tool batch since its last user prompt started
+ * running (a `tool_execution_start` marker follows the batch). Its effects may have
+ * landed even when its result did not, so a restored turn must not replay the batch.
+ */
+export function lastBatchStarted(entries: readonly SessionEntry[]): boolean {
+	const batch = lastToolBatch(entries);
+	if (!batch) return false;
+	const callIds = new Set(batch.callIds);
+	for (let index = batch.index + 1; index < entries.length; index++) {
+		const marker = readToolExecutionStart(entries[index]!);
+		if (marker && callIds.has(marker.toolCallId)) return true;
+	}
+	return false;
+}
+
+/** The branch's last tool batch since its last user prompt: its assistant entry's index and call ids. */
+function lastToolBatch(entries: readonly SessionEntry[]): { index: number; callIds: string[] } | undefined {
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index]!;
 		if (entry.type !== "message") continue;
 		const message = entry.message;
-		if (message.role === "user") return [];
+		if (message.role === "user") return undefined;
 		if (message.role !== "assistant" || !message.content.some(isToolCallContent)) continue;
-		const ids: string[] = [];
+		const callIds: string[] = [];
 		for (const part of message.content) {
-			if (part.type === "toolCall") ids.push(...(continuing[part.id] ?? []));
+			if (part.type === "toolCall") callIds.push(part.id);
 		}
-		return ids;
+		return { index, callIds };
 	}
-	return [];
+	return undefined;
 }
 
 /** Why an interrupted-turn abort record ends a turn its process never finished. */
@@ -418,6 +439,21 @@ export function summarizeToolArguments(args: unknown): ToolArgumentSummary | und
 		summary.path = truncateSummaryField(args.path);
 	}
 	return summary.command !== undefined || summary.path !== undefined ? summary : undefined;
+}
+
+/**
+ * When each tool call among `entries` began running (wall-clock ms), by call id, from its
+ * `tool_execution_start` marker: a transcript rebuild times the replayed call's run from it.
+ */
+export function toolExecutionStartTimes(entries: readonly SessionEntry[]): Map<string, number> {
+	const starts = new Map<string, number>();
+	for (const entry of entries) {
+		const start = readToolExecutionStart(entry);
+		if (!start) continue;
+		const at = Date.parse(start.startedAt);
+		if (Number.isFinite(at)) starts.set(start.toolCallId, at);
+	}
+	return starts;
 }
 
 function readToolExecutionStart(entry: SessionEntry): ToolExecutionStartData | undefined {

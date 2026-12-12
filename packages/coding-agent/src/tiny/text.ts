@@ -134,8 +134,8 @@ export function isLowSignalTitleInput(message: string): boolean {
 	return tokens.every(token => FILLER_TITLE_TOKENS.has(token) || /^\d+$/.test(token));
 }
 
-/** `[Image #1, 640x480]` / `[Video #2, …]` placeholders the composer inserts for attachments. */
-const ATTACHMENT_PLACEHOLDER = /\[(?:Image|Video) #\d+[^\]]*\]/g;
+/** Attachment definitions and references (`<IMG id="1" .../>`, `$$IMG1$$`, legacy `[Image #1]`). */
+const ATTACHMENT_PLACEHOLDER = /<(?:IMG|VID)\s+id="\d+"[^>]*\/>|\$\$(?:IMG|VID)\d+\$\$|\[(?:Image|Video) #\d+[^\]]*\]/g;
 /** Words that only point at, or ask about, something the title model cannot see. */
 const ATTACHMENT_POINTER_TOKENS = new Set<string>([
 	"fix",
@@ -233,6 +233,11 @@ export function normalizeGeneratedTitle(value: string | null | undefined, source
 		.replace(/[.!?]$/, "")
 		.trim();
 	if (!title || isNoTitleSentinel(title)) return null;
+	// A chat-template control token (`<|open|>response`, `<|channel|>final`) the
+	// user never wrote means the title model leaked its own message framing
+	// instead of answering; defer.
+	const controlToken = /<\|[^|<>]*\|>/.exec(title)?.[0];
+	if (controlToken && !sourceText?.includes(controlToken)) return null;
 	// Zero word characters means pure punctuation/symbol junk (e.g. ".."), which
 	// a sampling model occasionally emits instead of a title; reject so the
 	// caller defers titling rather than naming the session "..".

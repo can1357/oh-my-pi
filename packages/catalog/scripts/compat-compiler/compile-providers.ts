@@ -18,8 +18,10 @@ import { API_COMPAT_RECORDS, type RuleAxes } from "../../src/compat/axes";
 import type {
 	CompiledProvider,
 	CompiledProviderDiscovery,
+	EndpointKind,
 	CompiledSeed,
 	CompiledSeedModel,
+	EndpointDetectRule,
 	SeedBundlePolicy,
 } from "../../src/compat/types";
 import {
@@ -76,7 +78,29 @@ const COST_PROPS = ["input", "output", "cache-read", "cache-write"] as const;
 const LIMIT_PROPS = ["context", "max-tokens"] as const;
 const DISCOVERY_PROPS = ["label", "oauth-provider", "allow-unauthenticated"] as const;
 
-/** Provider-root node names owned by this compiler; the cascade compiler skips them. */
+/** Provider-root node marking the provider id as a models.yml endpoint type; see {@link compileEndpointTypes}. */
+export const ENDPOINT_TYPE_NODE = "endpoint-type";
+/** Child of `endpoint-type` naming other engines that serve the same wire (models.yml `type` maps them here). */
+export const ENDPOINT_ALIAS_NODE = "alias";
+
+/** Child of `endpoint-type` declaring one sufficient fingerprint of the type; see {@link parseDetect}. */
+export const ENDPOINT_DETECT_NODE = "detect";
+
+const ENDPOINT_KINDS: readonly EndpointKind[] = ["engine", "gateway"];
+
+const DETECT_PROPS = [
+	"owned-by",
+	"entry-keys",
+	"entry-has",
+	"server",
+	"header-prefix",
+	"get",
+	"json-key",
+	"json-equals",
+	"text-prefix",
+] as const;
+
+/** Provider-root catalog-entry node names owned by this compiler; the cascade compiler skips them. */
 export const PROVIDER_CATALOG_NODES: ReadonlySet<string> = new Set([
 	"default-model",
 	"env",
@@ -165,10 +189,10 @@ function parseCost(node: KdlNodeView): TokenCost {
 	return { input, output, cacheRead, cacheWrite };
 }
 
-function parseInput(node: KdlNodeView): ("text" | "image")[] {
-	const input: ("text" | "image")[] = [];
+function parseInput(node: KdlNodeView): ("text" | "image" | "audio")[] {
+	const input: ("text" | "image" | "audio")[] = [];
 	for (const value of stringList(node)) {
-		if ((value !== "text" && value !== "image") || input.includes(value)) malformed(node);
+		if ((value !== "text" && value !== "image" && value !== "audio") || input.includes(value)) malformed(node);
 		input.push(value);
 	}
 	return input;
@@ -187,7 +211,7 @@ function parseModel(node: KdlNodeView, provider: string, defaults: SeedDefaults)
 	const records = API_COMPAT_RECORDS[api] ?? [];
 
 	let reasoning: boolean | undefined;
-	let input: ("text" | "image")[] | undefined;
+	let input: ("text" | "image" | "audio")[] | undefined;
 	let cost: TokenCost | undefined;
 	let limits: { contextWindow: number | null; maxTokens: number | null } | undefined;
 	let supportsTools: boolean | undefined;
@@ -446,6 +470,166 @@ function parseProvider(node: KdlNodeView): ParsedProvider | undefined {
 	provider.defaultModel = defaultModel;
 	if (seed !== undefined) provider.seed = seed.seed;
 	return { provider, seed, node };
+}
+
+/**
+ * Compiles provider-root `endpoint-type "engine"|"gateway"` markers into the
+ * endpoint-type vocabulary, keyed by provider id (sorted). Independent of the
+ * catalog entry: rules-only engine files declare one without `default-model`.
+ */
+export function compileEndpointTypes(sources: readonly { file: string; text: string }[]): {
+	endpointTypes: Record<string, EndpointKind>;
+	endpointTypeAliases: Record<string, string>;
+	endpointTypeDetection: Record<string, EndpointDetectRule[]>;
+} {
+	const declared = new Map<string, EndpointKind>();
+	const aliases = new Map<string, { id: string; file: string; line: number }>();
+	const detection = new Map<string, EndpointDetectRule[]>();
+	// Canonical rule JSON → declaring type; an identical rule on two types could only ever tie.
+	const ruleOwners = new Map<string, string>();
+	for (const { file, text } of sources) {
+		for (const node of parseKdl(file, text)) {
+			if (node.name !== "provider") continue;
+			for (const child of node.children ?? []) {
+				if (child.name === ENDPOINT_DETECT_NODE) {
+					throw new CompatCompileError(file, child.line, `detect must sit under ${ENDPOINT_TYPE_NODE}`);
+				}
+				if (child.name !== ENDPOINT_TYPE_NODE) continue;
+				// The marker's own value; `alias` children are read below.
+				const kind = singleString({ ...child, children: null });
+				if (!ENDPOINT_KINDS.some(value => value === kind)) {
+					throw new CompatCompileError(
+						file,
+						child.line,
+						`endpoint-type \`${kind}\` must be one of ${ENDPOINT_KINDS.join(", ")}`,
+					);
+				}
+				const id = requiredName(node);
+				if (declared.has(id)) {
+					throw new CompatCompileError(file, child.line, `duplicate endpoint-type for provider \`${id}\``);
+				}
+				declared.set(id, kind as EndpointKind);
+				for (const aliasNode of child.children ?? []) {
+					if (aliasNode.name === ENDPOINT_DETECT_NODE) {
+						const rule = parseDetect(aliasNode);
+						const canonical = JSON.stringify(rule);
+						const owner = ruleOwners.get(canonical);
+						if (owner !== undefined) {
+							throw new CompatCompileError(file, aliasNode.line, `detect rule already detects \`${owner}\``);
+						}
+						ruleOwners.set(canonical, id);
+						const rules = detection.get(id);
+						if (rules) rules.push(rule);
+						else detection.set(id, [rule]);
+						continue;
+					}
+					if (aliasNode.name !== ENDPOINT_ALIAS_NODE) {
+						throw new CompatCompileError(
+							file,
+							aliasNode.line,
+							`unexpected \`${aliasNode.name}\` under endpoint-type`,
+						);
+					}
+					for (const alias of stringList(aliasNode)) {
+						const owner = aliases.get(alias);
+						if (owner !== undefined) {
+							throw new CompatCompileError(
+								file,
+								aliasNode.line,
+								`endpoint-type alias \`${alias}\` already names \`${owner.id}\``,
+							);
+						}
+						aliases.set(alias, { id, file, line: aliasNode.line });
+					}
+				}
+			}
+		}
+	}
+	const aliasTargets = new Map<string, string>();
+	for (const [alias, site] of aliases) {
+		if (declared.has(alias)) {
+			throw new CompatCompileError(
+				site.file,
+				site.line,
+				`endpoint-type alias \`${alias}\` of \`${site.id}\` is itself an endpoint type`,
+			);
+		}
+		aliasTargets.set(alias, site.id);
+	}
+	return {
+		endpointTypes: sortedRecord(declared),
+		endpointTypeAliases: sortedRecord(aliasTargets),
+		endpointTypeDetection: sortedRecord(detection),
+	};
+}
+
+/**
+ * One `detect` node: string properties only, each non-empty, combined into one
+ * {@link EndpointDetectRule}. Body checks need `get`; `json-equals` needs
+ * `json-key`; a body is checked as text or JSON, not both.
+ */
+function parseDetect(node: KdlNodeView): EndpointDetectRule {
+	if (node.args.length > 0 || node.children !== null) malformed(node);
+	validateProps(node, DETECT_PROPS);
+	if (node.props.length === 0) {
+		throw new CompatCompileError(node.file, node.line, "detect needs at least one signal property");
+	}
+	const values = new Map<string, string>();
+	for (const { name } of node.props) {
+		const value = propString(node, name);
+		if (value === undefined || value.trim() === "") {
+			throw new CompatCompileError(node.file, node.line, `detect \`${name}\` must be a non-empty string`);
+		}
+		values.set(name, value);
+	}
+	const fail = (message: string): never => {
+		throw new CompatCompileError(node.file, node.line, `detect ${message}`);
+	};
+	const keyList = (name: string): string[] | undefined => {
+		const value = values.get(name);
+		if (value === undefined) return undefined;
+		const keys = value.trim().split(/\s+/);
+		if (new Set(keys).size !== keys.length) fail(`\`${name}\` repeats a key`);
+		return keys.sort();
+	};
+	const rule: EndpointDetectRule = {};
+	const ownedBy = values.get("owned-by");
+	if (ownedBy !== undefined) rule.ownedBy = ownedBy;
+	const entryKeys = keyList("entry-keys");
+	const entryHas = keyList("entry-has");
+	if (entryKeys && entryHas) fail("takes `entry-keys` or `entry-has`, not both");
+	if (entryKeys) rule.entryKeys = entryKeys;
+	if (entryHas) rule.entryHas = entryHas;
+	const server = values.get("server");
+	if (server !== undefined) rule.server = server;
+	const headerPrefix = values.get("header-prefix");
+	if (headerPrefix !== undefined) {
+		if (headerPrefix !== headerPrefix.toLowerCase()) fail("`header-prefix` must be lowercase");
+		rule.headerPrefix = headerPrefix;
+	}
+	const get = values.get("get");
+	const jsonKey = values.get("json-key");
+	const jsonEquals = values.get("json-equals");
+	const textPrefix = values.get("text-prefix");
+	if (get !== undefined) {
+		if (!get.startsWith("/")) fail("`get` must be a root-relative path starting with `/`");
+		rule.get = get;
+	} else if (jsonKey !== undefined || jsonEquals !== undefined || textPrefix !== undefined) {
+		fail("body checks need `get`");
+	}
+	if (jsonEquals !== undefined && jsonKey === undefined) fail("`json-equals` needs `json-key`");
+	if (jsonKey !== undefined && textPrefix !== undefined) fail("takes `json-key` or `text-prefix`, not both");
+	if (jsonKey !== undefined) {
+		if (jsonKey.split(".").some(segment => segment === "")) fail("`json-key` has an empty path segment");
+		rule.jsonKey = jsonKey;
+	}
+	if (jsonEquals !== undefined) rule.jsonEquals = jsonEquals;
+	if (textPrefix !== undefined) rule.textPrefix = textPrefix;
+	return rule;
+}
+
+function sortedRecord<V>(entries: ReadonlyMap<string, V>): Record<string, V> {
+	return Object.fromEntries([...entries].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
 }
 
 /** Compiles the catalog entries declared by `providers/*.kdl` (`file` is rules-relative). */

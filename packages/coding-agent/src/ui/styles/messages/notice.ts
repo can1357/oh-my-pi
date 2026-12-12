@@ -23,7 +23,13 @@ import { terminalPaddingX } from "../terminal-padding";
 import type { NoticeBox, StatusRow } from "../../transcript/messages/notices";
 import { fillRow, paddedText, propsOf, termOf } from "./fill";
 
+interface StatusTerm {
+	message: string;
+	color?: string;
+}
+
 interface LineTerm {
+	status?: StatusTerm;
 	line?: { label?: string; message: string };
 	alt?: UiNode | readonly UiNode[];
 }
@@ -34,6 +40,7 @@ function altNodes(alt: UiNode | readonly UiNode[]): readonly UiNode[] {
 
 function paintNoticeRow(node: UiNode, cx: PaintContext): Block {
 	const term = termOf<LineTerm>(node);
+	if (term.status) return paintStatus(term.status, cx);
 	if (term.alt)
 		return stack(
 			altNodes(term.alt).map(child => cx.paint(child, cx.width)),
@@ -62,7 +69,10 @@ function paintStatusBlock(node: UiNode, cx: PaintContext): Block {
 }
 
 function paintStatusToast(node: UiNode, cx: PaintContext): Block {
-	const term = termOf<{ message: string; color: string }>(node);
+	return paintStatus(termOf<StatusTerm>(node), cx);
+}
+
+function paintStatus(term: Partial<StatusTerm>, cx: PaintContext): Block {
 	const message = term.message ?? "";
 	return {
 		rows: ["", ...paddedText(term.color ? cx.theme.fg(term.color, message) : message, cx.width)],

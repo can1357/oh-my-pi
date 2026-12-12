@@ -168,6 +168,9 @@ describe("StreamMarkupHealing pattern selection", () => {
 		expect(pattern("ollama-cloud", "deepseek-v4-pro")).toBe("dsml");
 		expect(pattern("nanogpt", "deepseek/deepseek-v4-pro")).toBe("dsml");
 		expect(pattern("openai", "deepseek-v4-pro")).toBe("dsml");
+		// The Qwen class's chat template leaks `<tool_call><function=…>` on Ollama;
+		// the qwen scanner heals it. Other classes stay on thinking-only healing.
+		expect(pattern("ollama", "qwen3-coder:30b")).toBe("qwen");
 		expect(pattern("opencode-zen", "minimax-m3")).toBe("thinking");
 		expect(pattern("openrouter", "google/gemini-3.5-flash")).toBe("thinking");
 		expect(pattern("ollama-cloud", "gpt-oss:120b")).toBe("thinking");
@@ -444,10 +447,111 @@ describe("StreamMarkupHealing Qwen XML pattern", () => {
 		}
 	});
 
-	it("preserves text around a complete tool-call section and drops an incomplete one", () => {
+	it("preserves text around a complete tool-call section and shows an unterminated one as text", () => {
 		const events = new StreamMarkupHealing({ pattern: "qwen" }).feedEvents(`Before\n${leaked}\nAfter`);
 		expect(events.map(event => event.type)).toEqual(["text", "toolCall", "text"]);
-		expect(heal("qwen", '<tool_calls><read path="/etc/host')).toEqual({ visible: "", calls: [] });
+		const unterminated = '<tool_calls><read path="/etc/host';
+		expect(heal("qwen", unterminated)).toEqual({ visible: unterminated, calls: [] });
+	});
+});
+
+describe("StreamMarkupHealing Qwen-Coder function-call leak pattern", () => {
+	// The exact shape reported in can1357/oh-my-pi#22285: a Qwen model leaks its
+	// chat-template markup (`<tool_call><function=…><parameter=…>`) into visible
+	// text; the harness must heal it back into a real tool call.
+	const leaked =
+		"<tool_call>\n<function=bash>\n<parameter=command>\necho PROBE-COMMENT-TRICK\n</parameter>\n<parameter=timeout>15</parameter>\n</function>\n</tool_call>";
+
+	it("parses a function block with parameter children, whole or split across chunks", () => {
+		for (const { visible, calls } of healBoth("qwen", leaked)) {
+			expect(visible).toBe("");
+			expect(callArgs(calls)).toEqual([["bash", { command: "echo PROBE-COMMENT-TRICK", timeout: 15 }]]);
+		}
+	});
+
+	it("parses parallel calls back-to-back and tolerates doubled function close tags", () => {
+		const doubled =
+			"<tool_call>\n<function=bash>\n<parameter=command>\necho one\n</parameter>\n</function=bash>\n</function=bash>\n</tool_call><tool_call>\n<function=bash>\n<parameter=command>\necho two\n</parameter>\n</function>\n</tool_call>";
+		for (const { visible, calls } of healBoth("qwen", doubled)) {
+			expect(visible).toBe("");
+			expect(callArgs(calls)).toEqual([
+				["bash", { command: "echo one" }],
+				["bash", { command: "echo two" }],
+			]);
+		}
+	});
+
+	it("keeps non-JSON string values verbatim and preserves surrounding text", () => {
+		const events = new StreamMarkupHealing({ pattern: "qwen" }).feedEvents(`Before\n${leaked}\nAfter`);
+		expect(events.map(event => event.type)).toEqual(["text", "toolCall", "text"]);
+		expect(callArgs(events.flatMap(event => (event.type === "toolCall" ? [event.call] : [])))).toEqual([
+			["bash", { command: "echo PROBE-COMMENT-TRICK", timeout: 15 }],
+		]);
+		const unterminated = "<tool_call>\n<function=bash>\n<parameter=command>\necho par";
+		for (const { visible, calls } of healBoth("qwen", unterminated)) {
+			expect(visible).toBe(unterminated);
+			expect(calls).toEqual([]);
+		}
+	});
+
+	it("shows a literal singular section that parses as no call as text", () => {
+		const literal = "Wrap calls like <tool_call>name and args</tool_call> in replies.";
+		for (const { visible, calls } of healBoth("qwen", literal)) {
+			expect(visible).toBe(literal);
+			expect(calls).toEqual([]);
+		}
+	});
+
+	it("keeps a string-typed parameter verbatim even when it parses as JSON", () => {
+		const tools = [
+			{
+				name: "write",
+				description: "",
+				parameters: {
+					type: "object",
+					properties: { path: { type: "string" }, content: { type: "string" }, mode: { type: "number" } },
+				},
+			},
+		] as unknown as Tool[];
+		const call =
+			'<tool_call>\n<function=write>\n<parameter=path>\n123\n</parameter>\n<parameter=content>\n{"a": 1}\n</parameter>\n<parameter=mode>420</parameter>\n</function>\n</tool_call>';
+		const events = new StreamMarkupHealing({ pattern: "qwen", tools }).feedEvents(call);
+		expect(callArgs(events.flatMap(event => (event.type === "toolCall" ? [event.call] : [])))).toEqual([
+			["write", { path: "123", content: '{"a": 1}', mode: 420 }],
+		]);
+	});
+
+	// A parameter value may carry self-closing HTML. Scanning the singular
+	// section for `<tag/>` elements would mint phantom calls from `<br/>`/`<img …/>`.
+	it("keeps self-closing HTML inside a parameter value from becoming a phantom call", () => {
+		const html =
+			'<tool_call>\n<function=write>\n<parameter=content>\nline one<br/>line two<img src="x.png" />\n</parameter>\n</function>\n</tool_call>';
+		for (const { visible, calls } of healBoth("qwen", html)) {
+			expect(visible).toBe("");
+			expect(callArgs(calls)).toEqual([["write", { content: 'line one<br/>line two<img src="x.png" />' }]]);
+		}
+	});
+
+	// The `qwen` class's native tool-call shape is a hermes-JSON object inside a
+	// singular `<tool_call>`; a singular section with no `<function=` block must
+	// not be swallowed as empty text.
+	it("parses a hermes-JSON call inside a singular section", () => {
+		const json = '<tool_call>\n{"name":"bash","arguments":{"command":"echo hi"}}\n</tool_call>';
+		for (const { visible, calls } of healBoth("qwen", json)) {
+			expect(visible).toBe("");
+			expect(callArgs(calls)).toEqual([["bash", { command: "echo hi" }]]);
+		}
+	});
+
+	// An unterminated prose block the healing pattern routes here must not lose
+	// the visible text around a complete hermes-JSON call.
+	it("keeps prose around a hermes-JSON call and drops only the call", () => {
+		const input = 'Before\n<tool_call>{"name":"read","arguments":{"path":"a"}}</tool_call>\nAfter';
+		const events = new StreamMarkupHealing({ pattern: "qwen" }).feedEvents(input);
+		expect(events.map(event => event.type)).toEqual(["text", "toolCall", "text"]);
+		expect(callArgs(events.flatMap(event => (event.type === "toolCall" ? [event.call] : [])))).toEqual([
+			["read", { path: "a" }],
+		]);
 	});
 });
 
@@ -706,6 +810,7 @@ describe("OpenAI completions MiniMax thinking healing", () => {
 		thinking,
 		thinkingSignature,
 		summary: false,
+		duration: expect.any(Number),
 	});
 
 	it.each<[string, Model<"openai-completions">, string[], AssistantMessage["content"]]>([

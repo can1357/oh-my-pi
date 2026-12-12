@@ -17,6 +17,7 @@ const DARK_TRUECOLOR = {
 	dark: true,
 	emoji: CONSERVATIVE_EMOJI,
 	styledUnderlines: false,
+	italics: true,
 } as const;
 // Auto theme resolves dark before the terminal's appearance reply arrives.
 const initDarkGuess = () => themeService.initTheme({ dark: "dark", light: "light", capabilities: DARK_TRUECOLOR });
@@ -52,8 +53,7 @@ describe("InteractiveMode startup header after the terminal reports a light back
 					selectedEntries: 1,
 					totalUnseenEntries: 1,
 					latestVersion: "9.9.9",
-					changeCount: 1,
-					categoryCounts: { Fixed: 1 },
+					groups: [{ name: "Fixed", items: ["- Something"] }],
 				}),
 		},
 		{

@@ -161,7 +161,7 @@ describe("MCP bridge structuredContent", () => {
 	});
 
 	it("keeps oversized structured data available to eval without duplicating it in the session JSONL", async () => {
-		await using session = await spillSession("@mcp-structured-spill-", {
+		await using session = await spillSession("mcp-structured-spill-", {
 			"tools.artifactSpillThreshold": 512,
 			"tools.artifactTailBytes": 1,
 			"tools.artifactTailLines": 10,
@@ -219,7 +219,7 @@ describe("MCP bridge structuredContent", () => {
 	});
 
 	it("persists unspilled MCP data and spilled non-MCP detail collisions", async () => {
-		await using session = await spillSession("@mcp-structured-boundaries-", {
+		await using session = await spillSession("mcp-structured-boundaries-", {
 			"tools.artifactSpillThreshold": 1,
 			"tools.artifactHeadBytes": 0,
 			"tools.artifactTailBytes": 1,
@@ -288,13 +288,36 @@ describe("MCP result rendering with structuredContent", () => {
 	});
 });
 
+describe("MCP bridge resource links", () => {
+	it("gives the model a link's type, title and description, not only its URI", async () => {
+		const text = await modelText({
+			content: [
+				{
+					type: "resource_link",
+					uri: "file:///project/docs/setup.md",
+					name: "setup.md",
+					title: "Setup guide",
+					description: "How to install and configure the project",
+					mimeType: "text/markdown",
+				},
+				{ type: "resource_link", uri: "file:///project/docs/api.md", name: "api.md" },
+			],
+		});
+
+		expect(text).toContain(
+			"[Resource: file:///project/docs/setup.md (text/markdown)]\nSetup guide\nHow to install and configure the project",
+		);
+		expect(text).toContain("[Resource: file:///project/docs/api.md]\napi.md");
+	});
+});
+
 // #14598: an embedded resource blob reached the model as `[Resource: uri]` only, and audio was dropped.
 describe("MCP bridge binary media", () => {
 	const ogg = Buffer.from("OggS fake opus payload").toString("base64");
 	const png = Buffer.from("fake png").toString("base64");
 
 	it("keeps an embedded image inline and saves other blobs and audio as files the agent can open", async () => {
-		using dir = TempDir.createSync("@mcp-media-");
+		using dir = TempDir.createSync("mcp-media-");
 		const ctx = { sessionManager: { getArtifactsDir: () => dir.path() } } as unknown as CustomToolContext;
 		const result = await toolFor({
 			content: [

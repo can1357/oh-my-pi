@@ -1,0 +1,213 @@
+---
+group: Customize
+slug: plugins
+title: Plugins & marketplaces
+lede: Install packaged skills, commands, agents, tools, and MCP servers, and keep them up to date.
+---
+
+A plugin is a package that adds several things to omp at once: skills, slash commands, subagents, rules, hooks, tools, and MCP or language server configuration. Install one when you want a set of related behavior that someone else maintains.
+
+A marketplace is a catalog of plugins, usually a Git repository. You add a marketplace once, then install its plugins by short name. omp reads the same catalog format as Claude Code, so Claude Code marketplaces work as they are.
+
+> **Warning:** Plugins are trusted code. A plugin can run commands, read files, and use the network with your permissions. omp does not review or sandbox them. Install only from publishers you trust.
+
+## Install your first plugin
+
+Inside a session, add a marketplace, browse it, and install a plugin:
+
+```text
+/marketplace add anthropics/claude-plugins-official
+/marketplace
+```
+
+`/marketplace` opens a browser of every plugin in the catalogs you added. Select one to install it.
+
+To install by name instead:
+
+```text
+/marketplace install code-review@claude-plugins-official
+/reload-plugins
+```
+
+Plugins are always named `name@marketplace`. After `/reload-plugins`, the plugin's skills and commands are available in the current session.
+
+The same steps work from your shell:
+
+```sh
+omp plugin marketplace add anthropics/claude-plugins-official
+omp plugin discover claude-plugins-official
+omp plugin install code-review@claude-plugins-official
+```
+
+## Choose where a plugin applies
+
+| Scope | Flag | Applies to |
+|---|---|---|
+| User | `--scope user` | Every project. This is the default. |
+| Project | `--scope project` | Only the current project. |
+
+```text
+/marketplace install --scope project code-review@claude-plugins-official
+```
+
+If a plugin is installed in both scopes, the project copy is the one omp loads. A disabled project copy does not hide the user copy. When both exist, pass `--scope` to say which copy you want to enable, disable, upgrade, or uninstall.
+
+Project scope controls where a plugin loads. It does not limit what the plugin can do.
+
+## Add a marketplace
+
+`/marketplace add` accepts these sources:
+
+| Source | Example |
+|---|---|
+| GitHub repository | `anthropics/claude-plugins-official` |
+| Git URL | `https://github.com/org/repo` or `git@github.com:org/repo.git` |
+| Catalog URL ending in `.json` | `https://plugins.example.com/marketplace.json` |
+| Local directory | `./my-marketplace`, `~/my-marketplace`, or an absolute path |
+
+Adding a marketplace only fetches its catalog. Nothing is installed until you install a plugin.
+
+| Command | What it does |
+|---|---|
+| `/marketplace list` | List the marketplaces you added. |
+| `/marketplace discover [marketplace]` | List available plugins, optionally from one marketplace. |
+| `/marketplace update [name]` | Fetch the latest catalog for one marketplace, or all of them. |
+| `/marketplace remove <name>` | Remove a marketplace. Plugins you installed from it stay installed. |
+
+omp has no central store. `/marketplace discover` searches only the catalogs you added. Get a marketplace source from the publisher's own site or repository.
+
+## Install from npm, Git, or a local folder
+
+A plugin does not have to come from a marketplace. From your shell:
+
+```sh
+omp plugin install @scope/plugin@1.2.3
+omp plugin install 'github:org/repo#v1.4.0'
+omp plugin install 'https://github.com/org/repo.git#v1.4.0'
+omp plugin install ./path/to/plugin
+```
+
+`gitlab:`, `bitbucket:`, `codeberg:`, and `sourcehut:` prefixes work like `github:`. A local path is linked, not copied, so your edits to the folder take effect on the next reload. `omp plugin link <path>` does the same thing.
+
+These plugins are always installed for every project. `--scope` applies only to marketplace plugins.
+
+Add `--dry-run` to see what an install would do without changing anything. `omp install <source>` is a shorter form of `omp plugin install`.
+
+## See what is installed
+
+```text
+/plugins
+```
+
+`/plugins` lists every installed plugin with its version, scope, and whether it is disabled. `/extensions` opens a dashboard of what omp discovered, such as skills, hooks, MCP servers, and context files, with the source of each one and a switch to turn it off.
+
+From your shell, `omp plugin list` prints the same list. Add `--json` for scripts.
+
+## Turn a plugin off and on
+
+Disable a plugin to stop loading it without removing its files or settings:
+
+```text
+/plugins disable code-review@claude-plugins-official
+/plugins enable code-review@claude-plugins-official
+```
+
+Both commands refresh the current session. From your shell, use `omp plugin disable <plugin>` and `omp plugin enable <plugin>`.
+
+Some npm plugins have optional features you can switch separately:
+
+```sh
+omp plugin features @scope/plugin
+omp plugin features @scope/plugin --enable search,web
+omp plugin features @scope/plugin --disable web
+```
+
+To pick features at install time, put them in brackets and quote the argument: `omp plugin install '@scope/plugin[search,web]'`. Use `[*]` for all features and `[]` for none.
+
+Plugins that declare settings store them with `omp plugin config`:
+
+```sh
+omp plugin config list @scope/plugin
+omp plugin config set @scope/plugin apiKey sk-example
+```
+
+## Update plugins
+
+Updating a marketplace and upgrading a plugin are separate steps. The first fetches the catalog. The second replaces the installed code.
+
+```text
+/marketplace update
+/marketplace upgrade
+/reload-plugins
+```
+
+`/marketplace upgrade` upgrades every marketplace plugin with a newer version in its catalog. Pass `name@marketplace` to upgrade one. From your shell, `omp update --plugins` does the same, and `omp update --plugins --check` lists what would change.
+
+For npm and Git plugins, upgrade by package name, or install a specific version:
+
+```sh
+omp plugin upgrade @scope/plugin
+omp plugin install @scope/plugin@1.3.0
+```
+
+`upgrade` moves an npm plugin to its latest published version and re-fetches a Git plugin at the ref you installed.
+
+omp also checks for plugin updates when it starts:
+
+| Setting | Default | What it does |
+|---|---|---|
+| `marketplace.autoUpdate` | `notify` | `off` does not check. `notify` refreshes catalogs at startup and installs nothing; run `/marketplace upgrade` to apply updates. `auto` checks and installs updates. |
+
+Use `off` when you want to read every change before it runs. `auto` lets a publisher ship new code to you without a prompt.
+
+## Remove a plugin
+
+```text
+/marketplace uninstall code-review@claude-plugins-official
+```
+
+`/marketplace uninstall` with no name opens a picker. From your shell:
+
+```sh
+omp plugin uninstall code-review@claude-plugins-official
+omp plugin uninstall @scope/plugin
+```
+
+Removing a marketplace does not uninstall its plugins. Uninstall them first if you no longer trust the source.
+
+## Reload or restart
+
+Changes to plugins do not always reach a session that is already running.
+
+| You changed | Do this |
+|---|---|
+| Skills, slash commands, subagents, or MCP servers | Run `/reload-plugins`. |
+| Hooks, custom tools, or extension code | Restart omp. |
+| Anything, from your shell | Run `/reload-plugins` in open sessions, or restart them. |
+
+`/reload-plugins` reports **Reloaded skills, slash commands, task agents, and MCP servers. Extension hooks and tools are unchanged; restart omp to apply their changes.** When in doubt, restart.
+
+## Check a plugin before you install it
+
+- Confirm the repository or domain belongs to the publisher you expect.
+- Read the marketplace's catalog file and follow each plugin's source. A catalog you trust can point at someone else's repository.
+- Look at the plugin's hooks, server commands, and extension code.
+- Try it at project scope first.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| A marketplace adds, but no plugins appear | Run `/marketplace update <name>`, then `/marketplace discover <name>`. Use the name the catalog declares, which can differ from the repository name. |
+| The catalog cannot be found | The repository needs `.omp-plugin/marketplace.json` or `.claude-plugin/marketplace.json` at its root. Start a relative local path with `./`. |
+| An installed plugin does nothing | Run `/marketplace installed` to confirm the name and scope, then `/reload-plugins`. Restart omp if the plugin adds hooks or tools. |
+| `/marketplace update` did not change the plugin | It only fetches the catalog. Run `/marketplace upgrade name@marketplace`. |
+| `omp plugin install name@marketplace` looks for an npm package | Add the marketplace first with `omp plugin marketplace add`. Check the name with `omp plugin marketplace list`. |
+| An npm plugin fails to load | Run `omp plugin doctor` to check the plugin directory and installed packages. Add `--fix` to let it repair what it can. |
+
+## Related
+
+- [Ways to extend omp](/docs/extend): decide between a plugin, a skill, an MCP server, and an extension.
+- [Skills](/docs/skills): the playbooks most plugins ship.
+- [MCP servers](/docs/mcp): servers a plugin can add.
+- [Authoring extensions](/docs/extension-authoring): build and publish your own plugin or marketplace.

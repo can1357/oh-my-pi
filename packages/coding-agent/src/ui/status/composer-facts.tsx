@@ -15,13 +15,14 @@
  */
 import { type Accessor, computed, For, type JSXNode, Show } from "@oh-my-pi/pi-tui";
 import { formatNumber } from "@oh-my-pi/pi-utils";
-import type { TspMeterMark, TspPropNode, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
+import type { TspMeterMark, TspPropNode, TspSpan, TspText, TspTone } from "@oh-my-pi/pi-wire";
 import type { StatusLineSegmentId } from "../../config/status-line-schema";
 import { sanitizeStatusText } from "../../modes/view-model/chrome/shared";
 import type { PromptCacheStatus } from "../../modes/view-model/status-line/host";
 import { promptCacheBrief } from "../../modes/view-model/status-line/prompt-cache";
 import type { StatusLineSettings } from "../../modes/view-model/status-line/types";
 import type { StatusFacts } from "./facts";
+import { compactionMark } from "./format";
 import { keyedItems } from "./keyed-items";
 import {
 	effectiveStatusSettings,
@@ -57,14 +58,34 @@ const PINNED: Partial<Record<StatusLineSegmentId, true>> = {
 };
 const PINNED_PRIORITY = 1000;
 
-/** Controls on the native composer bar. The effort menu also supplies a level with `thinking.set`. */
-export type ComposerBarAction =
-	| `status.${"model" | "context" | "git" | "cost" | "usage" | "cache" | "path" | "tree"}`
-	| "thinking.cycle"
-	| "thinking.set"
-	| "dictation.toggle";
+/**
+ * Controls on the native composer bar. The effort menu also supplies a level with `thinking.set`,
+ * and Tern's folder chip the directory it picked with `session.move`.
+ */
+const COMPOSER_BAR_ACTIONS = [
+	"status.model",
+	"status.context",
+	"status.git",
+	"status.cost",
+	"status.usage",
+	"status.cache",
+	"status.path",
+	"status.tree",
+	"thinking.cycle",
+	"thinking.set",
+	"session.move",
+	"dictation.toggle",
+] as const;
 
-/** The live session must supply a destination for every bar control before the frame advertises clicks. */
+/** A control on the native composer bar. */
+export type ComposerBarAction = (typeof COMPOSER_BAR_ACTIONS)[number];
+
+/** Whether the composer action `act` comes from a bar control (the frame routes those, see {@link ComposerBarRoutes}). */
+export function isComposerBarAction(act: string): act is ComposerBarAction {
+	return COMPOSER_BAR_ACTIONS.some(action => action === act);
+}
+
+/** Where the live session sends each bar control's clicks. */
 export type ComposerBarRoutes = Readonly<Record<ComposerBarAction, (value?: string) => void>>;
 
 const FACT_ACTIONS: Partial<Record<StatusLineSegmentId, ComposerBarAction>> = {
@@ -125,7 +146,6 @@ function levelShare(window: number, percent: number, tokens: number): number {
 export function composerFacts(props: {
 	readonly settings: Accessor<StatusLineSettings>;
 	readonly facts: Accessor<StatusFacts>;
-	readonly click: (action: ComposerBarAction) => { click: ComposerBarAction } | undefined;
 }): {
 	readonly context: JSXNode;
 	readonly extras: JSXNode;
@@ -160,7 +180,7 @@ export function composerFacts(props: {
 					spans: dim(view.spans),
 					...(view.icon !== undefined ? { icon: view.icon } : {}),
 					...(view.tone !== undefined ? { tone: view.tone } : {}),
-					...(action ? { actions: props.click(action) } : {}),
+					...(action ? { actions: { click: action } } : {}),
 					...(view.motion ? { motion: view.motion } : {}),
 				});
 			});
@@ -181,12 +201,16 @@ export function composerFacts(props: {
 
 	const meter = computed(() => {
 		const state = props.facts();
-		const { percent, window, tokens } = state.context;
+		const { percent, window, tokens, compactions } = state.context;
 		const boundaries = state.autoCompact ? state.compaction : undefined;
 		const lines = [
 			percent === null ? "Context usage unknown" : `Context ${Math.round(percent)}% used`,
 			window > 0 ? `${formatNumber(tokens)} of ${formatNumber(window)} tokens` : "No context window",
 		];
+		if (compactions) lines.push(`Compacted ${compactions === 1 ? "once" : `${compactions} times`}`);
+		// The compaction mark is a dim span: hosts set it smaller than the window it follows.
+		const mark = compactionMark(state.context);
+		const total: TspText = mark ? [{ t: formatNumber(window) }, { t: mark, s: "dim" }] : formatNumber(window);
 		if (boundaries) lines.push(`Auto-compact at ${Math.round(boundaries.thresholdPercent)}%`);
 		if (state.speculation === "running") lines.push("Compaction summary in progress");
 		else if (state.speculation === "armed") lines.push("Compaction summary ready");
@@ -218,7 +242,7 @@ export function composerFacts(props: {
 					: undefined,
 			marks: marks.length > 0 ? marks : undefined,
 			label: percent === null ? undefined : `${Math.round(percent)}%`,
-			total: window > 0 ? formatNumber(window) : undefined,
+			total: window > 0 ? total : undefined,
 			title: lines.join("\n"),
 		};
 	});
@@ -255,7 +279,7 @@ export function composerFacts(props: {
 				label={() => meter().label}
 				total={() => meter().total}
 				title={() => meter().title}
-				actions={props.click("status.context")}
+				actions={{ click: "status.context" }}
 			/>
 		),
 		extras: (
@@ -292,7 +316,7 @@ export function composerFacts(props: {
 				spend={() => (cost() ? spendTotals(props.facts()) : undefined)}
 				wrap="none"
 				title={() => (cost() ? `Session cost ${cost()}` : undefined)}
-				actions={props.click("status.cost")}
+				actions={{ click: "status.cost" }}
 			/>
 		),
 		model: computed(() => dim(modelView()?.spans ?? [])),

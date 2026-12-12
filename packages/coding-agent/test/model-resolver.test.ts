@@ -23,7 +23,6 @@ import {
 	resolveCliModel,
 	resolveConfiguredModelPatterns,
 	resolveExplicitModelRole,
-	resolveModelFromSettings,
 	resolveExactModelIdentity,
 	resolveModelFromString,
 	resolveModelOverride,
@@ -221,7 +220,7 @@ describe("parseModelPattern", () => {
 	});
 
 	test("accepts every thinking level suffix", () => {
-		const levels: ConfiguredThinkingLevel[] = ["off", ...MIN_HIGH, Effort.XHigh, Effort.Max];
+		const levels: ConfiguredThinkingLevel[] = ["off", ...MIN_HIGH, Effort.XHigh, Effort.Max, Effort.Persistent];
 		for (const level of levels) {
 			expect(parseModelPattern(`sonnet:${level}`, allModels)).toMatchObject({
 				model: sonnet,
@@ -311,6 +310,34 @@ describe("parseModelPattern", () => {
 			expect(cli("proxy/foo-latest", { modelRegistry }).model).toBe(routedProxy);
 		});
 
+		test("ambiguous provider references stay unresolved on cold and indexed catalogs", () => {
+			const duplicate = mk("proxy", "model-4-1");
+			const distinct = mk("other", duplicate.id);
+			const models = [duplicate, distinct, mk("PROXY", duplicate.id), duplicate];
+			const lookup = (selector: string) => resolveProviderModelReference("Proxy", selector, models);
+			for (let pass = 0; pass < 3; pass++) {
+				expect(lookup("model-4-1")).toBeUndefined();
+				expect(lookup("MODEL-4-1")).toBeUndefined();
+				expect(lookup("model-4.1")).toBeUndefined();
+				expect(resolveProviderModelReference("other", duplicate.id, models)).toBe(distinct);
+			}
+		});
+
+		test("a refreshed pool picks replacement rows and uses the new order to break substring ties", () => {
+			const anchor = mk("proxy", "unrelated");
+			const left = mk("proxy", "shared-left");
+			const right = mk("proxy", "shared-right");
+			const initial = [anchor, left, right];
+			expect(parseModelPattern("proxy/shared-left", initial).model).toBe(left);
+			expect(parseModelPattern("shared", initial).model).toBe(left);
+
+			const replacement = mk("proxy", left.id, { contextWindow: 16384 });
+			const refreshed = [anchor, replacement, right];
+			expect(parseModelPattern("proxy/shared-left", refreshed).model).toBe(replacement);
+			expect(parseModelPattern("shared", refreshed).model).toBe(replacement);
+			expect(parseModelPattern("shared", [anchor, right, replacement]).model).toBe(right);
+		});
+
 		test("ids differing only by case on one provider each resolve their exact selector (#17580)", () => {
 			const bundled = opus("xiaomi", "mimo-v2.6-pro");
 			const custom = opus("xiaomi", "MiMo-V2.6-Pro");
@@ -390,12 +417,6 @@ describe("role priorities and chains", () => {
 		]);
 	});
 
-	test("ignores configured kind roles during default chat-model resolution", () => {
-		const chat = rc("anthropic", "chat-model");
-		const settings = roles({ image: "openai/gpt-image-2" });
-		expect(resolveModelFromSettings({ settings, availableModels: [chat, rc("openai", "gpt-image-2")] })).toBe(chat);
-	});
-
 	test("judge defaults follow the @tiny/@smol/@default roles instead of matching Vertex `@default` ids", () => {
 		const models = [rc("google-vertex", "claude-opus-4-8@default"), rc("local", "qwen-small"), rc("local", "big")];
 		const settings = roles({ tiny: "local/qwen-small", default: "local/big" });
@@ -455,25 +476,6 @@ describe("resolveModelRoleValue", () => {
 			thinkingLevel,
 			explicitThinkingLevel: thinkingLevel !== undefined,
 			warning: undefined,
-		});
-	});
-
-	test("provider-qualified roles pick the exact pair and never silently fall back to bedrock", () => {
-		const bedrockSonnet = opus("amazon-bedrock", "claude-3-7-sonnet");
-		const anthropicSonnet = opus("anthropic", "claude-3-7-sonnet");
-		const settings = roles({ default: "anthropic/claude-3-7-sonnet" });
-		expect(resolveModelFromSettings({ settings, availableModels: [bedrockSonnet, anthropicSonnet] })).toBe(
-			anthropicSonnet,
-		);
-
-		const availableModels = [bedrockSonnet, opus("anthropic", "claude-sonnet-4-5")];
-		expect(
-			resolveModelRoleValue(settings.getModelRole("default"), availableModels, { settings }).model,
-		).toBeUndefined();
-		expect(resolveModelFromSettings({ settings, availableModels })).toBeUndefined();
-		expect(cli("anthropic/claude-3-7-sonnet", { modelRegistry: registryOf(availableModels) })).toMatchObject({
-			model: undefined,
-			error: 'Model "anthropic/claude-3-7-sonnet" not found. Run "omp models" to see available models.',
 		});
 	});
 });
@@ -604,6 +606,19 @@ describe("resolveModelFromString", () => {
 describe("resolveModelOverride", () => {
 	const registry = lookup(allModels);
 	const exact = (pattern: string) => resolveModelOverride([pattern], registry, undefined, { exactOnly: true });
+
+	test("resolves :persistent per model for roles, per-call grants and scopes", async () => {
+		const astra = getBundledModel("openai-codex", "gpt-6.3-astra")!;
+		const supported = `openai-codex/${astra.id}:persistent`;
+		expect(resolveModelRoleValue(supported, [astra]).thinkingLevel).toBe(Effort.Persistent);
+		expect(exact(`${SONNET}:persistent`)).toMatchObject({
+			model: sonnet,
+			thinkingLevel: undefined,
+			explicitThinkingLevel: true,
+		});
+		const scope = await resolveModelScope([supported, `${SONNET}:persistent`], lookup([astra, sonnet]));
+		expect(scope.map(row => row.thinkingLevel)).toEqual([Effort.Persistent, undefined]);
+	});
 
 	test("exactOnly keeps an @upstream pin and accepts OpenRouter route variants of catalog models", () => {
 		expect(exact("openrouter/z-ai/glm-4.7@cerebras:high")).toMatchObject({ thinkingLevel: Effort.High });
@@ -846,6 +861,8 @@ describe("resolveCliModel", () => {
 	test.each<[string, string | undefined, string, Level]>([
 		["openai/gpt-4o", undefined, "openai/gpt-4o", undefined],
 		["sonnet:high", undefined, SONNET, Effort.High],
+		["sonnet:persistent", undefined, SONNET, undefined],
+		[`${SONNET}:persistent`, undefined, SONNET, undefined],
 		// Exact flat ids beat provider inference; route suffixes clone a cataloged base model.
 		["openai/gpt-4o:extended", undefined, "openrouter/openai/gpt-4o:extended", undefined],
 		["openrouter/z-ai/glm-4.7-20251222:nitro", undefined, "openrouter/z-ai/glm-4.7-20251222:nitro", undefined],

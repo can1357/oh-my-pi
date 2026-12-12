@@ -11,7 +11,7 @@ function getTextOutput(result: { content: Array<{ type: string; text?: string }>
 	return result.content.flatMap(c => (c.type === "text" && c.text !== undefined ? [c.text] : [])).join("\n");
 }
 
-function makeSession(cwd: string, settings = Settings.isolated()): ToolSession {
+function makeSession(cwd: string, settings = Settings.isolated({ "edit.mode": "hashline" })): ToolSession {
 	return {
 		cwd,
 		hasUI: false,
@@ -45,6 +45,84 @@ describe("read tool large spill handling", () => {
 
 	afterEach(async () => {
 		await fs.rm(testDir, { recursive: true, force: true });
+	});
+
+	it("preserves a single-line JSON spill within the byte budget in default and raw reads while capping non-spill local files", async () => {
+		const json = JSON.stringify({ payload: "x".repeat(15_000), tail: "complete-json" });
+		await Bun.write(path.join(artifactDir, "0.log"), json);
+		await Bun.write(path.join(artifactDir, "notes.txt"), json);
+
+		const defaultRead = await read("local://0.log");
+		expect(defaultRead.output).toContain(json);
+		expect(defaultRead.meta?.truncation).toBeUndefined();
+
+		const rawRead = await read("local://0.log:raw");
+		expect(rawRead.output).toBe(json);
+		expect(rawRead.meta?.truncation).toBeUndefined();
+
+		const scratchRead = await read("local://notes.txt");
+		expect(scratchRead.output).not.toContain("complete-json");
+		expect(scratchRead.meta?.limits?.columnTruncated?.maxColumn).toBeGreaterThan(0);
+	});
+
+	it("preserves distinct long JSON lines in a multi-range spill read", async () => {
+		const first = JSON.stringify({ payload: "a".repeat(15_000), tail: "first-json-tail" });
+		const last = JSON.stringify({ payload: "z".repeat(15_000), tail: "last-json-tail" });
+		await Bun.write(path.join(artifactDir, "0.log"), `${first}\nmiddle\n${last}`);
+
+		const { output, meta } = await read("local://0.log:1-1,3-3");
+		expect(output).toContain(first);
+		expect(output).toContain(last);
+		expect(meta?.truncation).toBeUndefined();
+	});
+
+	it("bounds oversized selected lines in buffered multi-range spills and reports omission", async () => {
+		await Bun.write(path.join(artifactDir, "0.log"), `${"a".repeat(1_900_000)}\nmiddle\n${"z".repeat(1_900_000)}`);
+
+		const { output, meta } = await read("local://0.log:1-1,3-3");
+		expect(Buffer.byteLength(output)).toBeLessThan(50 * 1024);
+		expect(output).toContain("local://0.log:raw:1-1");
+		expect(output).toContain("local://0.log:raw:3-3");
+		expect(output).not.toContain("to continue");
+		expect(meta?.truncation).toBeUndefined();
+	});
+
+	it("shares one byte budget across the ranges of a spill read and continues with the rest", async () => {
+		const lines = Array.from(
+			{ length: 120 },
+			(_, i) => `line-${String(i + 1).padStart(3, "0")} ${"x".repeat(1_000)}`,
+		);
+		await Bun.write(path.join(artifactDir, "0.log"), lines.join("\n"));
+		const selector = Array.from({ length: 60 }, (_, i) => `${2 * i + 1}-${2 * i + 1}`).join(",");
+
+		const { output } = await read(`local://0.log:${selector}`);
+		expect(Buffer.byteLength(output)).toBeLessThan(55_000);
+		expect(output).toContain("line-001 ");
+		expect(output).not.toContain("line-119 ");
+		const next = output.match(/Use local:\/\/0\.log:(\d+)-\d+,[\d,-]*119-119 to continue/)?.[1];
+		expect(next).toBeDefined();
+		expect(output).toContain(`line-${String(Number(next) - 2).padStart(3, "0")} `);
+		expect(output).not.toContain(`line-${String(next).padStart(3, "0")} `);
+	});
+
+	it("clips oversized enclosing context without clipping selected spill lines", async () => {
+		const selected = JSON.stringify({ item: "x".repeat(15_000), tail: "selected-tail" });
+		await Bun.write(
+			path.join(artifactDir, "0.log"),
+			[
+				`{"payload":"${"p".repeat(1_000_000)}","items":[`,
+				...Array.from({ length: 520 }, (_, index) => (index === 519 ? `${selected},` : `{"item":${index}},`)),
+				"{}]}",
+			].join("\n"),
+		);
+
+		for (const selector of ["520-522", "2-2,521-522"]) {
+			const { output, meta } = await read(`local://0.log:${selector}`);
+			expect(Buffer.byteLength(output)).toBeLessThan(50_000);
+			expect(output).toContain(selected);
+			expect(output).toContain('{"payload":"');
+			expect(meta?.limits?.columnTruncated?.maxColumn).toBeGreaterThan(0);
+		}
 	});
 
 	it("blocks unbounded raw reads and streams bounded pages, naming the backing file for search workflows", async () => {
@@ -85,7 +163,9 @@ describe("read tool large spill handling", () => {
 	it("reports an oversized selected line instead of a looping continuation, unless a wider range or raw read fits it", async () => {
 		await Bun.write(path.join(artifactDir, "0.log"), OVERSIZED);
 		// Uncapped, so the line is charged its full size rather than its column-cut display.
-		const uncapped = new ReadTool(makeSession(testDir, Settings.isolated({ "tools.outputMaxColumns": 0 })));
+		const uncapped = new ReadTool(
+			makeSession(testDir, Settings.isolated({ "edit.mode": "hashline", "tools.outputMaxColumns": 0 })),
+		);
 		const single = await read("local://0.log:2-2", uncapped);
 		expect(single.output).toContain("leading-context");
 		expect(single.output).toContain("Line 2 is 68.4KB");
