@@ -315,7 +315,6 @@ describe("AuthStorage account rotation", () => {
 			"rt-a2": { access: accessA3, refresh: "rt-a3" },
 			"rt-b1": { access: jwtFor("acct-b", "org-b", "b2"), refresh: "rt-b2" },
 		};
-		const orgByRefreshToken: Record<string, string> = { "rt-a1": "org-a", "rt-a2": "org-a", "rt-b1": "org-b" };
 		globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
 			const url = String(input);
 			if (!url.endsWith("/token")) return new Response("not found", { status: 404 });
@@ -365,7 +364,8 @@ describe("AuthStorage account rotation", () => {
 			expect(recovered?.credentialId).toBe(entryA.id);
 			expect(recovered?.apiKey).toBe(accessA3);
 			expect(postedRefreshTokens).toEqual(["rt-a1", "rt-a2"]);
-			expect(orgByRefreshToken["rt-b1"]).toBe("org-b");
+			const storedB = authStorage.credentials.list("kilo").find(entry => entry.id === entryB.id);
+			expect(storedB?.credential).toMatchObject({ orgId: "org-b", refresh: "rt-b1" });
 		} finally {
 			globalThis.fetch = originalFetch;
 		}
