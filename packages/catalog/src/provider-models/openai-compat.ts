@@ -4522,13 +4522,16 @@ function copilotTierContextMax(tier: unknown): number | undefined {
 }
 
 /**
- * Only models the account can select: `policy.state: "disabled"` blocks (#16199), while
- * `model_picker_enabled: false` does not (opencode#57955); only `type: "chat"` rows are usable.
+ * What a Copilot `/models` row serves the account, or `undefined` when it is unusable:
+ * `policy.state: "disabled"` blocks (#16199), while `model_picker_enabled: false` does not
+ * (opencode#57955). `type: "chat"` (or untyped) rows are chat models and `type: "decisions"`
+ * rows judges; other types (embeddings) are skipped.
  */
-function isCopilotSelectableModel(entry: OpenAICompatibleModelRecord): boolean {
-	if (isRecord(entry.policy) && entry.policy.state === "disabled") return false;
+function copilotModelKind(entry: OpenAICompatibleModelRecord): "chat" | "judge" | undefined {
+	if (isRecord(entry.policy) && entry.policy.state === "disabled") return undefined;
 	const type = isRecord(entry.capabilities) ? entry.capabilities.type : undefined;
-	return typeof type !== "string" || type === "chat";
+	if (typeof type !== "string" || type === "chat") return "chat";
+	return type === "decisions" ? "judge" : undefined;
 }
 
 /** Round per-1M token USD costs to 9 decimal places to avoid binary-float drift and `-0`. */
@@ -4607,6 +4610,47 @@ function copilotEndpointApi(entry: OpenAICompatibleModelRecord): Api | undefined
 	if (supported.has("/responses")) return "openai-responses";
 	if (supported.has("/chat/completions")) return "openai-completions";
 	return undefined;
+}
+
+/** Judgment API a Copilot decision row's `supported_endpoints` array names, if any. */
+function copilotJudgmentApi(entry: OpenAICompatibleModelRecord): Api | undefined {
+	const endpoints = Array.isArray(entry.supported_endpoints) ? entry.supported_endpoints : undefined;
+	if (endpoints?.includes("/v1/decisions")) return "openai-decisions";
+	if (endpoints?.includes("/v1/systemone")) return "typesafe";
+	return undefined;
+}
+
+/**
+ * One Copilot decision row (`capabilities.type: "decisions"`) as a judge on the judgment API its
+ * `supported_endpoints` names, or `null` on a route no judgment wire speaks. The row keeps the
+ * path-less Copilot host discovery used, like chat rows, so provider overrides and per-credential plan hosts apply
+ * unchanged; the `judgment-base-path` rule supplies any route prefix below it.
+ */
+function mapCopilotDecisionModel(
+	entry: OpenAICompatibleModelRecord,
+	defaults: ModelSpec<Api>,
+	requestBaseUrl: string,
+): ModelSpec<Api> | null {
+	const api = copilotJudgmentApi(entry);
+	if (!api) return null;
+	const limits = nestedRecord(entry, "capabilities", "limits");
+	const supports = nestedRecord(entry, "capabilities", "supports");
+	const tokenPrices = nestedRecord(entry, "billing", "token_prices");
+	const listCost = copilotTierCost(tokenPrices.default, defaults.cost, false, toNumber(tokenPrices.batch_size));
+	const promo = isRecord(entry.billing) ? entry.billing.promo : undefined;
+	return {
+		...defaults,
+		name: typeof entry.name === "string" && entry.name.trim().length > 0 ? entry.name : defaults.name,
+		api,
+		baseUrl: requestBaseUrl,
+		headers: mergeCopilotApiHeaders(),
+		input: toBoolean(supports.vision) === true ? ["text", "image"] : ["text"],
+		contextWindow: toPositiveNumber(limits.max_context_window_tokens, defaults.contextWindow),
+		cost: listCost && promo ? applyCopilotPromo(listCost, promo) : (listCost ?? defaults.cost),
+		kind: "judge",
+		reasoning: false,
+		supportsTools: false,
+	};
 }
 
 function copilotLongContextLabel(tokens: number): string {
@@ -4845,17 +4889,23 @@ export function githubCopilotModelManagerOptions(config?: ProviderConfig): Model
 					baseUrl: requestBaseUrl,
 					apiKey,
 					headers: COPILOT_DISCOVERY_HEADERS,
-					mapModel: (entry, defaults) =>
-						isCopilotSelectableModel(entry)
-							? mapCopilotModel(
+					mapModel: (entry, defaults) => {
+						switch (copilotModelKind(entry)) {
+							case "chat":
+								return mapCopilotModel(
 									entry,
 									defaults,
 									resolveReference(defaults.id),
 									getProviderReferences().get(defaults.id),
 									requestBaseUrl,
 									longContextVariants,
-								)
-							: null,
+								);
+							case "judge":
+								return mapCopilotDecisionModel(entry, defaults, requestBaseUrl);
+							default:
+								return null;
+						}
+					},
 					fetch: fetchImpl,
 				});
 				if (models === null) return null;
