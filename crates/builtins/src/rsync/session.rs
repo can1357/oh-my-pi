@@ -503,6 +503,12 @@ fn report(logger: &Logger, err: &RsyncError) {
 	}
 }
 
+fn cancelled_exit(logger: &Logger, stats: &Stats) -> i32 {
+	let err = RsyncError::cancelled();
+	logger.finish(err.code, err.site, stats, false);
+	err.code
+}
+
 // ---------------------------------------------------------------------------
 // Entry point
 
@@ -515,7 +521,13 @@ pub(crate) fn run(host: &mut Host, argv: Vec<OsString>) -> i32 {
 	let args = argv.get(1..).unwrap_or(&[]);
 	let getenv = |k: &str| io.getenv(k);
 	let server_like = args.iter().any(|a| a == "--server");
-	let code = match options::parse(args, &getenv) {
+	let parsed = options::parse(args, &getenv);
+	if io.host_cancel.load(Ordering::Relaxed) {
+		return cancelled_exit(&startup_logger(&io, server_like), &Stats::default());
+	}
+	// Each path commits its exit status when it reports its terminal outcome.
+	// Cancellation after that point must not rewrite the reported result.
+	match parsed {
 		Ok(Parsed::Help) => {
 			io.print(&usage::help_text());
 			0
@@ -553,8 +565,7 @@ pub(crate) fn run(host: &mut Host, argv: Vec<OsString>) -> i32 {
 				client_main(&io, *opts, &argv)
 			}
 		}
-	};
-	if io.cancel.load(Ordering::Relaxed) { RERR_SIGNAL } else { code }
+	}
 }
 
 /// A logger for diagnostics before the run's own logger exists.
@@ -1137,22 +1148,25 @@ fn client_main(io: &HostIo, mut opts: Options, argv: &[OsString]) -> i32 {
 	// client knows it sends; a --files-from open failure is part of parsing.
 	let logger = Logger::local(Box::new(io.out.clone()), Box::new(io.err.clone()), log_config(io, &opts, false, false))
 		.with_role(Role::PreReceiver);
-	let fail = |err: RsyncError, role: Role| {
+	let fail = |logger: &Logger, err: RsyncError, role: Role| {
 		let logger = logger.with_role(role);
+		if io.host_cancel.load(Ordering::Relaxed) {
+			return cancelled_exit(&logger, &Stats::default());
+		}
 		report(&logger, &err);
 		logger.finish(err.code, err.site, &Stats::default(), false);
 		err.code
 	};
 	let files_from = match open_files_from(io, &opts) {
 		Ok(f) => f,
-		Err(err) => return fail(err, Role::Client),
+		Err(err) => return fail(&logger, err, Role::Client),
 	};
 	if opts.am_daemon {
 		return daemon_refusal(&logger, 1954);
 	}
 	let inputs = match client_inputs(io, &mut opts, files_from) {
 		Ok(inputs) => inputs,
-		Err(err) => return fail(err, Role::PreReceiver),
+		Err(err) => return fail(&logger, err, Role::PreReceiver),
 	};
 	// The transfer logger knows whether both halves run here (itemize rules).
 	let local = inputs.ops.remote.is_none();
@@ -1169,17 +1183,7 @@ fn client_main(io: &HostIo, mut opts: Options, argv: &[OsString]) -> i32 {
 	}
 	match client_start(io, opts, argv, &logger, inputs) {
 		Ok(code) => code,
-		// A connection cut short by cancellation ends like upstream's signal exit.
-		Err(_) if io.host_cancel.load(Ordering::Relaxed) => {
-			let err = RsyncError::cancelled();
-			logger.finish(err.code, err.site, &Stats::default(), false);
-			err.code
-		}
-		Err(err) => {
-			report(&logger, &err);
-			logger.finish(err.code, err.site, &Stats::default(), false);
-			err.code
-		}
+		Err(err) => fail(&logger, err, role),
 	}
 }
 
@@ -1588,10 +1592,9 @@ struct ClientRun<'a> {
 fn setup_failed(logger: &Logger, err: &RsyncError, streams: Streams, mut peer: PeerKind, cancelled: bool) -> i32 {
 	drop(streams);
 	if cancelled {
+		let code = cancelled_exit(logger, &Stats::default());
 		peer.stop();
-		let err = RsyncError::cancelled();
-		logger.finish(err.code, err.site, &Stats::default(), false);
-		return err.code;
+		return code;
 	}
 	report(logger, err);
 	let code = err.code.max(peer.status(true));
@@ -1769,9 +1772,11 @@ impl ClientRun<'_> {
 		}
 		let failure = lock(&shared.first).take();
 		let cancelled = self.io.host_cancel.load(Ordering::Relaxed);
-		let failed = failure.is_some() || cancelled;
 		// The peer's status (wait_process_with_flush / cleanup_child_pid).
-		let status = peer.status(failed);
+		let status = peer.status(failure.is_some() || cancelled);
+		// Waiting for a remote shell can itself be interrupted by host cancellation.
+		let cancelled = cancelled || (status == RERR_SIGNAL && self.io.host_cancel.load(Ordering::Relaxed));
+		let failed = failure.is_some() || cancelled;
 		let mut stats = lock(&outcome.ctx.stats).clone();
 		if let Some(totals) = outcome.totals {
 			stats.total_read = totals.0;
@@ -1785,10 +1790,8 @@ impl ClientRun<'_> {
 		// include the goodbye exchanged after handle_stats took its snapshot.
 		let stats = live_totals(stats, &outcome.ctx.counters);
 		let (code, role) = if cancelled {
-			let err = RsyncError::cancelled();
 			let role = failure.as_ref().map_or(outcome.role, |f| f.role);
-			logger.with_role(role).finish(err.code, err.site, &stats, false);
-			(err.code, role)
+			(cancelled_exit(&logger.with_role(role), &stats), role)
 		} else {
 			let base = failure.as_ref().map_or(0, |f| f.err.code).max(status);
 			let io_error = outcome.ctx.io_error.load(Ordering::Relaxed);
@@ -1936,7 +1939,12 @@ fn server_main(io: &HostIo, opts: Options, local: Option<LocalServer>) -> i32 {
 	if opts.secluded_pending() {
 		let argv = match handshake::read_secluded_args(&mut streams.reader, &io.fs, &io.cwd, opts.max_alloc) {
 			Ok(argv) => argv,
-			Err(err) => return server_setup_failed(io, local_server, &startup, None, &err),
+			Err(err) => {
+				if io.host_cancel.load(Ordering::Relaxed) {
+					return cancelled_exit(&startup, &Stats::default());
+				}
+				return server_setup_failed(io, local_server, &startup, None, &err);
+			}
 		};
 		let getenv = |k: &str| io.getenv(k);
 		match options::parse_secluded(opts, argv.get(1..).unwrap_or(&[]), &getenv) {
@@ -2012,7 +2020,13 @@ fn server_main(io: &HostIo, opts: Options, local: Option<LocalServer>) -> i32 {
 			}
 			return killed_exit(&logger, logger.role(), &Stats::default());
 		}
-		Err(err) => return server_setup_failed(io, local_server, &logger, Some(&*sink_writer), &err),
+		Err(err) => {
+			if io.host_cancel.load(Ordering::Relaxed) {
+				*lock(&sink_writer) = None;
+				return cancelled_exit(&logger, &Stats::default());
+			}
+			return server_setup_failed(io, local_server, &logger, Some(&*sink_writer), &err);
+		}
 	};
 	logger.set_protocol(neg.proto.version);
 	logger.set_checksums(neg.xfer_sum, neg.file_sum);
@@ -2075,6 +2089,9 @@ fn server_main(io: &HostIo, opts: Options, local: Option<LocalServer>) -> i32 {
 		match io.fs.metadata(&path) {
 			Ok(m) if m.is_dir() => parts.cwd = path,
 			res => {
+				if io.host_cancel.load(Ordering::Relaxed) {
+					return cancelled_exit(&ctx_logger, &Stats::default());
+				}
 				let err = res.err().unwrap_or_else(|| io::Error::from_raw_os_error(20));
 				let what = if am_sender { "change_dir#3" } else { "change_dir#4" };
 				let name = String::from_utf8_lossy_owned(paths::full_fname(&io.cwd, &os_bytes_lossy(dir)));
@@ -2173,9 +2190,7 @@ fn server_main(io: &HostIo, opts: Options, local: Option<LocalServer>) -> i32 {
 		// before the split); the receiver child exits quietly.
 		killed_exit(&logger, outcome.as_ref().map_or(role, |o| o.role), &stats)
 	} else if io.host_cancel.load(Ordering::Relaxed) {
-		let err = RsyncError::cancelled();
-		logger.with_role(end_role).finish(err.code, err.site, &stats, false);
-		err.code
+		cancelled_exit(&logger.with_role(end_role), &stats)
 	} else {
 		let (code, from_peer) = match &failure {
 			Some(f) => {
