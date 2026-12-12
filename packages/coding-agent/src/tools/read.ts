@@ -10,7 +10,7 @@ import type {
 	AgentToolUpdateCallback,
 	ToolTier,
 } from "@oh-my-pi/pi-agent-core";
-import { completeSimple, type ImageContent, type TextContent } from "@oh-my-pi/pi-ai";
+import { completeSimple, type ImageContent, type TextContent, type UserContentBlock } from "@oh-my-pi/pi-ai";
 import {
 	BINARY_SNIFF_BYTES,
 	type ImageMetadata,
@@ -155,6 +155,8 @@ import {
 	type VideoMetadata,
 	type VideoPng,
 } from "../utils/video";
+import { AudioError, type AudioMetadata, formatAudioDetails, prepareAudioContent, probeAudio } from "../utils/audio";
+import { audioMimeForPath, isAudioPath } from "../utils/audio-preview";
 import { isVideoPath } from "../utils/video-preview";
 import {
 	isMultiRange,
@@ -420,7 +422,7 @@ function blockContextLineText(
 
 /** Prefix the suffix-match notice to the first text block of `content` when the path was suffix-resolved. */
 function noteSuffixResolution(
-	content: ReadonlyArray<TextContent | ImageContent>,
+	content: ReadonlyArray<UserContentBlock>,
 	suffixResolution: ReadToolDetails["suffixResolution"],
 ): void {
 	if (!suffixResolution) return;
@@ -1366,8 +1368,8 @@ function joinReadList(
 	list: ReadList,
 	resultOf: (part: ShapePart<ReadToolDetails>) => AgentToolResult<ReadToolDetails>,
 	hints?: ReadonlyMap<ShapePart<ReadToolDetails>, string>,
-): { content: Array<TextContent | ImageContent>; layout: (string | number)[]; parts: ShapePart<ReadToolDetails>[] } {
-	const content: Array<TextContent | ImageContent> = [];
+): { content: Array<UserContentBlock>; layout: (string | number)[]; parts: ShapePart<ReadToolDetails>[] } {
+	const content: Array<UserContentBlock> = [];
 	const layout: (string | number)[] = [];
 	const parts: ShapePart<ReadToolDetails>[] = [];
 	let block: (string | number)[] = [];
@@ -1752,6 +1754,61 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 	 * frame (`:412` frame index, `:1h5m42s`/`:90s` timestamp). Both ride the
 	 * image pipeline so model context sees real pixels plus a metadata block.
 	 */
+	async #readAudioFile(
+		absolutePath: string,
+		fileSize: number,
+		suffixResolution: { from: string; to: string } | undefined,
+		signal?: AbortSignal,
+	): Promise<AgentToolResult<ReadToolDetails>> {
+		const resolvedDisplayPath = formatPathRelativeToCwd(absolutePath, this.session.cwd);
+		const mimeType = audioMimeForPath(absolutePath);
+		const applySuffix = (text: string): string =>
+			suffixResolution ? prependSuffixResolutionNotice(text, suffixResolution) : text;
+		let meta: AudioMetadata;
+		try {
+			meta = await probeAudio(absolutePath, signal);
+		} catch (error) {
+			if (error instanceof AudioError) throw new ToolError(error.message);
+			throw error;
+		}
+		const detailsLine = formatAudioDetails(resolvedDisplayPath, meta, fileSize, mimeType);
+		const activeModel = this.session.getActiveModel?.();
+		const supportsAudio = activeModel?.input.includes("audio") === true;
+		if (!supportsAudio) {
+			return toolResult<ReadToolDetails>({
+				resolvedPath: absolutePath,
+				contentType: mimeType,
+				fileSize,
+				suffixResolution,
+			})
+				.text(applySuffix(`${detailsLine}\n(active model does not support native audio input)`))
+				.sourcePath(absolutePath)
+				.done();
+		}
+		const kept = await this.session.keepMediaFile?.(absolutePath, "audio");
+		try {
+			const prepared = await prepareAudioContent(absolutePath, {
+				signal,
+				sourcePath: kept?.url ?? absolutePath,
+				meta,
+				mimeType,
+			});
+			const note = prepared.transcoded ? "\n(transcoded to audio/mp4 for inline Responses input)" : "";
+			return toolResult<ReadToolDetails>({
+				resolvedPath: absolutePath,
+				contentType: prepared.audio.mimeType,
+				fileSize,
+				suffixResolution,
+			})
+				.content([{ type: "text", text: applySuffix(`${detailsLine}${note}`) }, prepared.audio])
+				.sourcePath(absolutePath)
+				.done();
+		} catch (error) {
+			if (error instanceof AudioError) throw new ToolError(error.message);
+			throw error;
+		}
+	}
+
 	async #readVideoFile(
 		absolutePath: string,
 		sel: string | undefined,
@@ -1778,7 +1835,56 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 			if (error instanceof VideoError) throw new ToolError(error.message);
 			throw error;
 		}
-		if (!(this.session.getActiveModel?.()?.input.includes("image") ?? true)) {
+		// Audio-only WebM containers share the `.webm` extension with video.
+		if (!meta.videoCodec && meta.audioCodec && selector === null) {
+			return this.#readAudioFile(absolutePath, fileSize, suffixResolution, signal);
+		}
+		const activeModel = this.session.getActiveModel?.();
+		const supportsVideoRead =
+			activeModel?.compat !== undefined &&
+			"supportsVideoRead" in activeModel.compat &&
+			activeModel.compat.supportsVideoRead === true;
+		if (supportsVideoRead && selector === null) {
+			const kept = await this.session.keepMediaFile?.(absolutePath, "video");
+			const sourcePath = kept?.url ?? absolutePath;
+			const videoId = `vid_r_${Bun.hash(sourcePath).toString(36).slice(0, 12)}`;
+			let preview: ImageContent | undefined;
+			try {
+				const sheet = await buildVideoContactSheetPng(absolutePath, meta, signal);
+				preview = { type: "image", data: sheet.png.data, mimeType: sheet.png.mimeType };
+			} catch {
+				// Contact sheet is only needed as a fallback when switching to a non-video_read model.
+			}
+			const text = applySuffix(
+				`Video: ${formatVideoDetails(resolvedDisplayPath, meta, fileSize, mimeType)}\nAttached for native video_read inspection (video_id: ${videoId}).`,
+			);
+			return toolResult<ReadToolDetails>({
+				resolvedPath: absolutePath,
+				contentType: mimeType,
+				fileSize,
+				suffixResolution,
+			})
+				.content([
+					{ type: "text", text },
+					{
+						type: "video",
+						videoId,
+						sourcePath,
+						mimeType: mimeType ?? "video/mp4",
+						...(preview ? { preview } : {}),
+						metadata: {
+							...(meta.durationSec !== undefined ? { durationSeconds: meta.durationSec } : {}),
+							...(meta.width !== undefined ? { width: meta.width } : {}),
+							...(meta.height !== undefined ? { height: meta.height } : {}),
+							...(meta.fps !== undefined ? { sourceFps: meta.fps } : {}),
+							hasAudio: meta.audioCodec !== undefined,
+						},
+					},
+				])
+				.sourcePath(absolutePath)
+				.done();
+		}
+		if (!(activeModel?.input.includes("image") ?? true)) {
 			const hint =
 				"\n\nIf you want to see the video, read a frame with " +
 				`${resolvedDisplayPath}:<timestamp> (e.g. :0:05) or ${resolvedDisplayPath}:<frame> (e.g. :412).`;
@@ -2002,6 +2108,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		/** Spill reads keep full lines and share one byte budget across ranges. */
 		spillTarget: string | undefined,
 		allowBridge = true,
+		immutable = false,
 	): Promise<{
 		outputText: string;
 		columnCut: ColumnCut | undefined;
@@ -2189,7 +2296,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				recordFullySeenRows(getEditStore(this.session), absolutePath, tag, outputText, cuts.lines);
 				outputText = `${formatReadHashlineHeader(formatPathRelativeToCwd(absolutePath, this.session.cwd), tag)}\n${outputText}`;
 			}
-		} else if (rawSelector && visibleSpans.length > 0) {
+		} else if (rawSelector && !immutable && visibleSpans.length > 0) {
 			const rawSeenLines = lineNumbersFromSpans(visibleSpans);
 			if (rawSeenLines.length > 0) {
 				if (buffered) {
@@ -2857,6 +2964,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		if (isVideoPath(absolutePath)) {
 			return this.#readVideoFile(absolutePath, localTarget.sel, fileSize, suffixResolution, question, signal);
 		}
+		if (isAudioPath(absolutePath)) {
+			return this.#readAudioFile(absolutePath, fileSize, suffixResolution, signal);
+		}
 		if (parsed.kind === "image") {
 			({ content, details, sourcePath } = await this.#loadImageContent({
 				readPath: localReadPath,
@@ -2919,6 +3029,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 				details: { resolvedPath: absolutePath },
 				sourcePath: absolutePath,
 				entityLabel: "notebook",
+				immutable,
 			});
 		} else if (shouldConvertWithMarkit) {
 			// Convert document via markit.
@@ -2938,6 +3049,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					sourcePath: absolutePath,
 					entityLabel: "document",
 					programmatic,
+					immutable,
 				});
 			} else if (result.error) {
 				content = [{ type: "text", text: `[Cannot read ${ext} file: ${result.error || "conversion failed"}]` }];
@@ -3058,6 +3170,7 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 						contextMaxColumns,
 						spillTarget,
 						!located, // located URLs read their backing file directly, as their handlers do
+						immutable,
 					);
 					if (multiResult.bridgeResult) return multiResult.bridgeResult;
 					content = [{ type: "text", text: multiResult.outputText }];

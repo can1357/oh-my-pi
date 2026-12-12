@@ -6,6 +6,7 @@ import {
 	type BlobStore,
 	externalizeImageDataSync,
 	externalizeImageDataUrlSync,
+	isAudioDataUrl,
 	isBlobRef,
 	isImageDataUrl,
 } from "./blob-store";
@@ -54,8 +55,23 @@ export function isImageBlock(value: unknown): value is { type: "image"; data: st
 	);
 }
 
+function isAudioBlock(value: unknown): value is { type: "audio"; data: string; mimeType?: string } {
+	return (
+		typeof value === "object" &&
+		value !== null &&
+		"type" in value &&
+		(value as { type?: string }).type === "audio" &&
+		"data" in value &&
+		typeof (value as { data?: string }).data === "string"
+	);
+}
+
 function isImageMimeType(value: unknown): value is string {
 	return typeof value === "string" && value.toLowerCase().startsWith("image/");
+}
+
+function isAudioMimeType(value: unknown): value is string {
+	return typeof value === "string" && value.toLowerCase().startsWith("audio/");
 }
 
 export function isImageDataPayload(value: unknown): value is { data: string; mimeType?: string } {
@@ -64,23 +80,34 @@ export function isImageDataPayload(value: unknown): value is { data: string; mim
 		value !== null &&
 		"data" in value &&
 		typeof (value as { data?: string }).data === "string" &&
-		(isImageBlock(value) || ("mimeType" in value && isImageMimeType((value as { mimeType?: unknown }).mimeType)))
+		(isImageBlock(value) ||
+			isAudioBlock(value) ||
+			("mimeType" in value &&
+				(isImageMimeType((value as { mimeType?: unknown }).mimeType) ||
+					isAudioMimeType((value as { mimeType?: unknown }).mimeType))))
 	);
 }
 
 /**
- * True when an image payload sits in a persistence position whose base64 is
+ * True when an image or audio payload sits in a persistence position whose base64 is
  * externalized to the blob store instead of truncated as a generic string: a
- * `content` image block, an `images[]` entry, or a snapcompact frame under
- * `frames[]`. The eager load path uses the same position check but deliberately
- * leaves snapcompact frames as references for lazy context rebuilding.
+ * `content` image/audio block, a `VideoContent.preview` block, an `images[]`/`audios[]`
+ * entry, or a snapcompact frame under `frames[]`. The eager load path uses the same
+ * position check but deliberately leaves snapcompact frames as references for lazy
+ * context rebuilding.
  */
 export function isExternalizableImagePosition(
 	value: unknown,
 	key: string | undefined,
 ): value is { data: string; mimeType?: string } {
 	if (!isImageDataPayload(value)) return false;
-	return (key === TEXT_CONTENT_KEY && isImageBlock(value)) || key === "images" || key === SNAPCOMPACT_FRAMES_KEY;
+	return (
+		(key === TEXT_CONTENT_KEY && (isImageBlock(value) || isAudioBlock(value))) ||
+		(key === "preview" && isImageBlock(value)) ||
+		key === "images" ||
+		key === "audios" ||
+		key === SNAPCOMPACT_FRAMES_KEY
+	);
 }
 
 function shouldExternalizeImagePayload(
@@ -356,7 +383,7 @@ function truncateForPersistence(obj: unknown, blobStore: BlobStore, key?: string
 	}
 
 	if (typeof obj === "string") {
-		if (key === "image_url" && isImageDataUrl(obj)) {
+		if ((key === "image_url" && isImageDataUrl(obj)) || (key === "audio_url" && isAudioDataUrl(obj))) {
 			return externalizeImageDataUrlSync(blobStore, obj);
 		}
 		if (obj.length > MAX_PERSIST_CHARS) {
@@ -448,7 +475,7 @@ function persistenceNodeNeedsRewrite(obj: unknown, key?: string): boolean {
 			key !== "textSignature"
 		)
 			return true;
-		if (key === "image_url" && isImageDataUrl(obj)) return true;
+		if ((key === "image_url" && isImageDataUrl(obj)) || (key === "audio_url" && isAudioDataUrl(obj))) return true;
 		return false;
 	}
 	if (Array.isArray(obj)) {
@@ -671,10 +698,29 @@ function stripSpilledMcpStructuredContent(entry: FileEntry): FileEntry {
 	return { ...entry, message: { ...entry.message, details: persistedDetails } };
 }
 
+/** Bash widgets can include text from tapped pipes and redirected files, not just tool output. */
+function stripWaitBashWidgets(entry: FileEntry): FileEntry {
+	if (entry.type !== "message" || entry.message.role !== "toolResult" || entry.message.toolName !== "wait") {
+		return entry;
+	}
+	const details = entry.message.details;
+	if (!isRecord(details) || !Array.isArray(details.jobs)) return entry;
+	const jobs: readonly unknown[] = details.jobs;
+	let persistedJobs: unknown[] | undefined;
+	for (let i = 0; i < jobs.length; i++) {
+		const job = jobs[i];
+		if (!isRecord(job) || job.type !== "bash" || !Object.hasOwn(job, "widget")) continue;
+		const { widget: _widget, ...persistedJob } = job;
+		(persistedJobs ??= jobs.slice())[i] = persistedJob;
+	}
+	if (!persistedJobs) return entry;
+	return { ...entry, message: { ...entry.message, details: { ...details, jobs: persistedJobs } } };
+}
+
 export function prepareEntryForPersistence(entry: FileEntry, blobStore: BlobStore): FileEntry {
 	if (entry.type === "custom" && entry.customType === SHAKE_DELTA_TYPE) return entry;
 	const projected = externalizeCursorHistoryRecords(
-		stripSpilledMcpStructuredContent(stripReplayedReasoningSignatures(entry)),
+		stripWaitBashWidgets(stripSpilledMcpStructuredContent(stripReplayedReasoningSignatures(entry))),
 		blobStore,
 	);
 	try {

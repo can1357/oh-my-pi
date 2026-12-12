@@ -319,6 +319,13 @@ describe("update-cli package manager commands", () => {
 		expect(miseEnv).toEqual({ PATH: "/bin", MISE_MINIMUM_RELEASE_AGE: "0s" });
 	});
 
+	it("suppresses automatic cleanup during macOS Homebrew self-updates without changing the caller's environment", async () => {
+		const base = { PATH: "/bin", HOMEBREW_NO_CLEANUP_FORMULAE: "node" };
+		const env = await withPlatform("darwin", () => updateCli.buildHomebrewUpdateEnv(base));
+		expect(env).toEqual({ ...base, HOMEBREW_NO_INSTALL_CLEANUP: "1" });
+		expect(base).not.toHaveProperty("HOMEBREW_NO_INSTALL_CLEANUP");
+	});
+
 	const registry = "--registry=https://registry.npmjs.org/";
 	it("builds pinned bun and npm install argv", () => {
 		const renamed = { pkg: "@new/omp", natives: "@new/natives" };
@@ -453,6 +460,158 @@ describe("update-cli package manager commands", () => {
 			expect(allowed.out).toMatch(/add(ed)?\s+\S*omp-age-gate-probe\b[^\n]*2\.0\.0/);
 		},
 	);
+});
+
+describe("update-cli Homebrew keg reclamation", () => {
+	const versions = ["19.4.9", "19.4.10", "19.4.11"];
+	const linked = "19.4.11";
+	const allKegs = [...versions].sort();
+	// The fixture brew is a POSIX shell script; cleanup itself only runs on macOS, so spoof it elsewhere.
+	const cleanup = (brew: string) => withPlatform("darwin", () => updateCli.cleanupUnusedHomebrewKegs(brew));
+	// Cleanup asks `/usr/sbin/lsof` whether each old keg is idle; without it every keg is retained, so tests
+	// that reach that probe would pass or fail for the wrong reason.
+	const noLsof = process.platform === "win32" || !nodeFs.existsSync("/usr/sbin/lsof");
+
+	function inventory(linkedKeg = linked): string {
+		return JSON.stringify({
+			formulae: [
+				{
+					full_name: "can1357/tap/omp",
+					linked_keg: linkedKeg,
+					installed: versions.map(version => ({ version })),
+				},
+			],
+		});
+	}
+
+	/** A disposable formula rack and a brew command that removes its non-linked kegs on cleanup. */
+	async function fixture() {
+		const root = await makeTempDir();
+		const rack = path.join(root, "Cellar", "omp");
+		const brew = path.join(root, "brew");
+		for (const version of versions) {
+			const image = path.join(rack, version, "bin", "omp");
+			await fs.mkdir(path.dirname(image), { recursive: true });
+			await Bun.write(image, "fixture");
+		}
+		await Bun.write(path.join(root, "info.json"), inventory());
+		await Bun.write(path.join(root, "config"), `HOMEBREW_VERSION: 7.0.0\nHOMEBREW_PREFIX: ${root}\n`);
+		await Bun.write(
+			brew,
+			`#!/bin/sh
+set -eu
+root=${JSON.stringify(root)}
+case "$1" in
+  info)
+    if [ -f "$root/info-seen" ] && [ -f "$root/info-after.json" ]; then
+      /bin/cat "$root/info-after.json"
+    else
+      /usr/bin/touch "$root/info-seen"
+      /bin/cat "$root/info.json"
+    fi ;;
+  config) /bin/cat "$root/config" ;;
+  --cellar) printf '%s\\n' "$root/Cellar/omp" ;;
+  cleanup)
+    [ "$2" = "can1357/tap/omp" ] || exit 2
+    [ ! -e "$root/cleanup-fails" ] || exit 1
+    for keg in "$root/Cellar/omp/"*; do
+      [ "$keg" = "$root/Cellar/omp/${linked}" ] || /bin/rm -rf "$keg"
+    done ;;
+  *) exit 2 ;;
+esac
+`,
+		);
+		await fs.chmod(brew, 0o755);
+		return { root, rack, brew };
+	}
+
+	it.skipIf(noLsof)("reclaims all idle older kegs without removing the linked version", async () => {
+		const { rack, brew } = await fixture();
+		await cleanup(brew);
+		expect((await fs.readdir(rack)).sort()).toEqual([linked]);
+	});
+
+	it.skipIf(noLsof)(
+		"retains every old keg while one old executable is live, then reclaims them after it exits",
+		async () => {
+			const { rack, brew } = await fixture();
+			const image = path.join(rack, versions[0], "bin", "omp");
+			await fs.copyFile(process.execPath, image);
+			await fs.chmod(image, 0o755);
+			const live = Bun.spawn([image, "-e", "console.log('ready'); await Bun.stdin.text()"], {
+				stdin: "pipe",
+				stdout: "pipe",
+				stderr: "ignore",
+			});
+			try {
+				const reader = live.stdout.getReader();
+				try {
+					const ready = await reader.read();
+					expect(new TextDecoder().decode(ready.value)).toContain("ready");
+				} finally {
+					reader.releaseLock();
+				}
+				await cleanup(brew);
+				expect((await fs.readdir(rack)).sort()).toEqual(allKegs);
+			} finally {
+				live.kill();
+				await live.exited;
+			}
+			await cleanup(brew);
+			expect((await fs.readdir(rack)).sort()).toEqual([linked]);
+		},
+	);
+
+	it.skipIf(process.platform === "win32").each([
+		[
+			"configured cleanup opt-out",
+			"HOMEBREW_VERSION: 7.0.0\nHOMEBREW_PREFIX: /brew\nHOMEBREW_NO_INSTALL_CLEANUP: set\n",
+		],
+		["unrecognized config output", "unsupported config format\n"],
+	])("retains older kegs with %s", async (_name, config) => {
+		const { root, rack, brew } = await fixture();
+		await Bun.write(path.join(root, "config"), config);
+		await cleanup(brew);
+		expect((await fs.readdir(rack)).sort()).toEqual(allKegs);
+	});
+
+	it.skipIf(process.platform === "win32").each([
+		["missing linked version", inventory("19.4.8")],
+		["malformed inventory", "not JSON"],
+	])("retains older kegs with %s", async (_name, info) => {
+		const { root, rack, brew } = await fixture();
+		await Bun.write(path.join(root, "info.json"), info);
+		await cleanup(brew);
+		expect((await fs.readdir(rack)).sort()).toEqual(allKegs);
+	});
+
+	it.skipIf(noLsof)("retains all older kegs when the inventory changes during the probes", async () => {
+		const { root, rack, brew } = await fixture();
+		await Bun.write(path.join(root, "info-after.json"), inventory("19.4.10"));
+		await cleanup(brew);
+		expect((await fs.readdir(rack)).sort()).toEqual(allKegs);
+	});
+
+	it.skipIf(process.platform === "win32")(
+		"retains older kegs when an executable is missing or the rack has unlisted versions",
+		async () => {
+			const { rack, brew } = await fixture();
+			await fs.unlink(path.join(rack, versions[0], "bin", "omp"));
+			await cleanup(brew);
+			expect((await fs.readdir(rack)).sort()).toEqual(allKegs);
+			await Bun.write(path.join(rack, versions[0], "bin", "omp"), "fixture");
+			await fs.mkdir(path.join(rack, "unlisted"));
+			await cleanup(brew);
+			expect((await fs.readdir(rack)).sort()).toEqual([...allKegs, "unlisted"]);
+		},
+	);
+
+	it.skipIf(noLsof)("leaves older kegs alone when Homebrew refuses cleanup", async () => {
+		const { root, rack, brew } = await fixture();
+		await Bun.write(path.join(root, "cleanup-fails"), "");
+		await cleanup(brew);
+		expect((await fs.readdir(rack)).sort()).toEqual(allKegs);
+	});
 });
 
 describe("update-cli npm rename contract", () => {

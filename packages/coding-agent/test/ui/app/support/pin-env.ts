@@ -36,7 +36,6 @@ const SCRUB = [
 	"NO_COLOR",
 	"FORCE_COLOR",
 	"PI_FORCE_HYPERLINKS",
-	"PI_NO_DECCARA",
 	"PI_NOTIFICATIONS",
 ];
 for (const key of SCRUB) delete process.env[key];

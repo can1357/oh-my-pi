@@ -295,10 +295,11 @@ function buildTuiSlashCommandRuntime(
 	};
 	return {
 		...facts,
-		output: (text: string) => {
+		output: (text, ...status) => {
 			if (multilineReport && text.includes("\n")) showReport(command.description, text);
-			else ctx.showStatus(text);
+			else ctx.showStatus(text, ...status);
 		},
+		warn: text => ctx.showWarning(text),
 		report: (title: string, text: string) => showReport(title, text),
 		refreshCommands: () => ctx.refreshSlashCommandState(),
 		reloadPlugins: () => reloadTuiPluginState(ctx),

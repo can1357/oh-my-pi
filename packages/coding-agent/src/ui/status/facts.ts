@@ -45,12 +45,21 @@ export function statusModel(model: Model): StatusModel {
 	};
 }
 
+/** Prompt-cache token counters for a session's own assistant turns in the active window. */
+export interface StatusCacheUsage {
+	readonly input: number;
+	readonly cacheRead: number;
+	readonly cacheWrite: number;
+}
+
 /** Cumulative session usage. */
 export interface StatusUsage {
 	readonly input: number;
 	readonly output: number;
 	readonly cacheRead: number;
 	readonly cacheWrite: number;
+	/** Own assistant prompt-cache counters since the latest compaction or reset boundary (used by `cache_hit`). */
+	readonly agentCache?: StatusCacheUsage;
 	readonly orchestrationInput?: number;
 	readonly orchestrationOutput?: number;
 	readonly premiumRequests: number;

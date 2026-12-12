@@ -9,7 +9,7 @@ import { type JSXNode, type Reactive, read } from "@oh-my-pi/pi-tui";
 import { truncate } from "@oh-my-pi/pi-tui/text/width";
 import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import type { TspSpan } from "@oh-my-pi/pi-wire";
-import { STEP_CAPTION_MAX_WIDTH } from "../../../utils/caption";
+import { STEP_CAPTION_MAX_WIDTH, STEP_SUMMARY_MARKER } from "../../../utils/caption";
 import { sanitizeStatusText } from "../../../modes/view-model/chrome/shared";
 import "../../styles/panels/usage-row";
 
@@ -86,9 +86,6 @@ export function usageMetrics(props: UsageRowProps): UsageMetric[] {
 	if (rate !== undefined) metrics.push({ icon: "icon.throughput", value: `${rate.toFixed(1)}/s` });
 	return metrics;
 }
-
-/** Leads a step caption in the accent color so the italic caption reads apart from transcript prose. */
-export const STEP_SUMMARY_MARKER = "›";
 
 /**
  * A caption made display-safe: control sequences and line breaks stripped, cut to

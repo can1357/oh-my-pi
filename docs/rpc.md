@@ -186,7 +186,7 @@ Important edge behavior from runtime:
 - `{ id?, type: "cycle_thinking_level" }`
 - `{ id?, type: "get_available_thinking_levels" }`
 
-`ThinkingLevel` is `"inherit" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"`. Discovery returns `"off"` followed by the live model's supported efforts, omitting `"inherit"` and the session-only `"auto"` selector. `set_thinking_level` itself takes `ConfiguredThinkingLevel` (that plus `"auto"`), so a client can opt into per-turn auto effort.
+`ThinkingLevel` is `"inherit" | "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "persistent"`. Discovery returns `"off"` followed by the live model's supported efforts, omitting `"inherit"` and the session-only `"auto"` selector. `set_thinking_level` itself takes `ConfiguredThinkingLevel` (that plus `"auto"`), so a client can opt into per-turn auto effort.
 
 ### Queue modes
 
@@ -530,8 +530,8 @@ field is absent outside both stages. No event carries it, so re-read
 ```json
 {
 	"model": { "provider": "...", "id": "..." },
-	"thinkingLevel": "off|minimal|low|medium|high|xhigh|max",
-	"configuredThinkingLevel": "auto|off|minimal|low|medium|high|xhigh|max",
+	"thinkingLevel": "off|minimal|low|medium|high|xhigh|max|persistent",
+	"configuredThinkingLevel": "auto|off|minimal|low|medium|high|xhigh|max|persistent",
 	"thinkingLevels": ["off", "auto", "low", "medium", "high"],
 	"isStreaming": false,
 	"isCompacting": false,
@@ -1384,6 +1384,9 @@ Use `--mode rpc --no-ui` for a host without a tool UI surface; use `--mode rpc-u
      list) and `markableCount?: number` (leading options that get a marker;
      trailing ones are actions; absent means every option when
      `selectionMarker` is set). `checkedIndices` is the authoritative checked state.
+     `approval?: boolean` is `true` on tool-approval selects (and when an
+     extension passes `approval: true`), so hosts can render the prompt as a
+     permission request; it is omitted otherwise and never sent as `false`.
    - `input` carries `title: string` and optional `placeholder?: string`,
      `timeout?: number`, and `secret?: boolean`. `secret` is an unnegotiated
      host hint from `ExtensionUIDialogOptions.secret`; hosts that support

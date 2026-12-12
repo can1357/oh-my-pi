@@ -8,7 +8,8 @@ import { createRoot, isUiNode, type JSXNode, signal, type UiNode } from "@oh-my-
 import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
-import { STEP_SUMMARY_MARKER, UsageRow } from "../../../../src/ui/overlays/panels/usage-row";
+import { UsageRow } from "../../../../src/ui/overlays/panels/usage-row";
+import { STEP_SUMMARY_MARKER } from "../../../../src/utils/caption";
 import { nodeText } from "../../../helpers/transcript-text";
 
 const env = staticEnvironment(loadThemeSync("dark"), { now: 0 });

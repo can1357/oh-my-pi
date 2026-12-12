@@ -220,6 +220,8 @@ function isOpenAIResponsesClientInputBoundary(item: Record<string, unknown>): bo
 		case "function_call_output":
 		case "custom_tool_call_output":
 		case "computer_call_output":
+		case "video_metadata_call_output":
+		case "video_read_call_output":
 		case "local_shell_call_output":
 		case "shell_call_output":
 		case "apply_patch_call_output":
@@ -531,6 +533,8 @@ function isResponsesToolResultItem(type: unknown): boolean {
 		type === "function_call_output" ||
 		type === "custom_tool_call_output" ||
 		type === "computer_call_output" ||
+		type === "video_metadata_call_output" ||
+		type === "video_read_call_output" ||
 		type === "local_shell_call_output" ||
 		type === "shell_call_output" ||
 		type === "apply_patch_call_output"
@@ -666,11 +670,19 @@ function sanitizeOpenAIResponsesHistoryItemForReplay(
 	if (item.type === "reasoning") {
 		return sanitizeOpenAIResponsesReasoningItemForReplay(item, preserveReasoningItemIds);
 	}
-	const sanitizedItem = stripOpenAIResponsesInternalMetadataForReplay(
-		item,
-		item.type === "computer_call" && typeof item.id === "string" ? "copy" : "drop-id",
-	);
+	const preserveItemId =
+		(item.type === "computer_call" || item.type === "video_metadata_call" || item.type === "video_read_call") &&
+		typeof item.id === "string";
+	const sanitizedItem = stripOpenAIResponsesInternalMetadataForReplay(item, preserveItemId ? "copy" : "drop-id");
 	if (item.type === "function_call") sanitizedItem.arguments = replayFunctionCallArguments(item);
+	// Responses may omit `execution` on a client `video_read_call`, while replay requires it.
+	if (
+		(item.type === "video_read_call" || item.type === "video_metadata_call") &&
+		sanitizedItem.execution !== "client" &&
+		sanitizedItem.execution !== "server"
+	) {
+		sanitizedItem.execution = typeof sanitizedItem.file_id === "string" ? "server" : "client";
+	}
 
 	return clampReplayItemImageDetail(
 		sanitizedItem,

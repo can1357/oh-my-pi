@@ -8,8 +8,8 @@ import { journalCompletion } from "@oh-my-pi/pi-coding-agent/session/model-usage
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { STEP_SUMMARY_PURPOSE } from "@oh-my-pi/pi-coding-agent/step-summary/step-summarizer";
+import { STEP_SUMMARY_MARKER } from "@oh-my-pi/pi-coding-agent/utils/caption";
 import { createTestTerminal } from "@oh-my-pi/pi-tui/testing/terminal";
-import { STEP_SUMMARY_MARKER } from "../src/ui/overlays/panels/usage-row";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { createInteractiveModeContext } from "./helpers/interactive-mode-context";
 

@@ -754,6 +754,13 @@ function handleSessionMessage(session: JsSession, msg: WorkerOutbound): void {
 		case "tool-call":
 			void handleToolCall(session, msg);
 			return;
+		case "tool-cancel":
+			// Abort just that call; the run, and its other calls, carry on.
+			session.pending
+				.get(msg.runId)
+				?.toolCalls.get(msg.id)
+				?.controller.abort(new Error("Tool call cancelled by the cell"));
+			return;
 		case "result":
 			settlePending(session, msg);
 			return;

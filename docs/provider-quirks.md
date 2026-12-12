@@ -2488,6 +2488,14 @@ Provider-specific overrides in `packages/catalog/src/compat/rules/providers/zhip
 - **Authored seeds**: `glm-5.3-fast`, `deepseek-v4.1-flash-fast`; bundle policy `always`. Limits, capabilities, and prices are authored alongside these rows. GLM 5.3 Flash retired on 2026-10-07.
 - Runtime manager: `coralbricksModelManagerOptions` in `packages/catalog/src/provider-models/openai-compat.ts`.
 
+### Subscription (`coralbricks-subscription`)
+
+- CoralBricks' subscription is the same OpenAI-compatible gateway and `cb_...` key format as the metered API, but one flat fee covers unlimited tokens with one request in flight at a time ([subscriptions](https://www.coralbricks.ai/subscriptions), verified 2026-11-30). The plan serves DeepSeek V4.1 Flash Value, DeepSeek V4.1 Flash Abliterated, and Amazon Ergo 1.0 Value.
+- It is a separate provider id so its roster and its slot limit never apply to metered `coralbricks` traffic. Auth is `api-key` with `login-subscription #true` in `packages/catalog/src/compat/rules/auth/coralbricks-subscription.kdl`; environment keys are `CORAL_SUBSCRIPTION_KEY`, then `CORALBRICKS_SUBSCRIPTION_KEY`. Login validation uses the key-protected `/v1/models` and requires the subscription-only Value row, so a metered key is rejected.
+- The auth rule declares `max-in-flight 1`. pi-ai treats the plan cap as a ceiling, so a `providers.maxInFlightRequests` entry can lower it but never raise it. The cap is the default limit in a credential-scoped lane through the daemon slot broker, so omp processes sharing the subscription key in one config root usually meet in one lane; different credentials use independent lanes. Sharing is best-effort: with no broker or a lost daemon tunnel the request still dispatches under this process's lane. If the gateway rejects a second concurrent request, wording that names the concurrent limit (for example a `concurrency_limit` code) classifies as a transient concurrency cap and retries with backoff instead of rotating credentials; the client does not claim to guarantee the cap.
+- The provider entry is in `packages/catalog/src/compat/rules/providers/coralbricks-subscription.kdl`; the seed is the three subscription rows at 1M context (Value 0.005 input / 0.57 output / 0.003 cache read; Abliterated 0.29 / 0.99 / 0.029; Ergo 1.0 Value 0.6 / 1.8 / 0.018, text only). Those rates are API-equivalent reference metadata for offline estimates. Successful `/v1/models` discovery is authoritative and replaces the seed. The runtime manager reuses `coralbricksModelManagerOptions(config, "coralbricks-subscription")`.
+- Provider priority places `coralbricks-subscription` ahead of metered providers when both can serve the same bare model id. When the subscription key is absent, availability filtering removes it and metered `coralbricks` can serve instead. Explicit `coralbricks/...` selectors stay metered.
+
 ## DeepInfra (`deepinfra`)
 
 ### Special casings

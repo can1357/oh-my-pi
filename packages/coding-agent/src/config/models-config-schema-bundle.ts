@@ -1,5 +1,6 @@
 import { type NarrowContext, type } from "@oh-my-pi/omptype";
 import { AXES } from "@oh-my-pi/pi-catalog/compat/axes";
+import { STANDARD_EFFORTS, THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import {
 	MODEL_KINDS,
 	MODEL_TOKENIZERS,
@@ -178,13 +179,13 @@ export const getModelsConfigSchemaBundle = once(() => {
 	const SpeechFormatsSchema = type.enumerated(...SPEECH_FORMATS).array();
 	const ModelInputSchema = type.enumerated(...supportedInputModalities()).array();
 
-	const EffortSchema = type('"minimal" | "low" | "medium" | "high" | "xhigh" | "max"');
+	// A model may explicitly advertise persistent, but a range or default cannot opt the user in.
+	const StandardEffortSchema = type.enumerated(...STANDARD_EFFORTS);
+	const EffortSchema = type.enumerated(...THINKING_EFFORTS);
 
 	const ThinkingControlModeSchema = type(
 		'"effort" | "budget" | "google-level" | "anthropic-adaptive" | "anthropic-budget-effort"',
 	);
-
-	const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
 
 	/**
 	 * Accepts the canonical `efforts` vocabulary plus the legacy
@@ -195,13 +196,13 @@ export const getModelsConfigSchemaBundle = once(() => {
 	const ModelThinkingSchema = type({
 		mode: ThinkingControlModeSchema,
 		"efforts?": EffortSchema.array(),
-		"defaultLevel?": EffortSchema,
+		"defaultLevel?": StandardEffortSchema,
 		"effortMap?": ReasoningEffortMapSchema,
 		"supportsDisplay?": "boolean",
 		"requiresEffort?": "boolean",
 		// Legacy range vocabulary (pre-efforts configs).
-		"minLevel?": EffortSchema,
-		"maxLevel?": EffortSchema,
+		"minLevel?": StandardEffortSchema,
+		"maxLevel?": StandardEffortSchema,
 		"levels?": EffortSchema.array(),
 	})
 		.narrow(
@@ -214,9 +215,9 @@ export const getModelsConfigSchemaBundle = once(() => {
 		.pipe((value: any) => {
 			let resolved = value.efforts ?? value.levels;
 			if (!resolved) {
-				const minIndex = EFFORT_ORDER.indexOf(value.minLevel!);
-				const maxIndex = EFFORT_ORDER.indexOf(value.maxLevel!);
-				resolved = EFFORT_ORDER.slice(minIndex, Math.max(minIndex, maxIndex) + 1);
+				const minIndex = STANDARD_EFFORTS.indexOf(value.minLevel!);
+				const maxIndex = STANDARD_EFFORTS.indexOf(value.maxLevel!);
+				resolved = STANDARD_EFFORTS.slice(minIndex, Math.max(minIndex, maxIndex) + 1);
 			}
 			return {
 				mode: value.mode,

@@ -1,4 +1,4 @@
-import { THINKING_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
+import { STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import { isTransientErrnoCode, isUnexpectedSocketCloseMessage } from "@oh-my-pi/pi-utils/fetch-retry";
 import type { Api, AssistantMessage, Usage } from "../types";
 import { AwsCredentialsError } from "./aws";
@@ -1066,7 +1066,7 @@ function isAntigravityCliUnknownModelError(error: unknown, provider: string, mod
 	const denied = antigravityCliUnknownModelId(error);
 	if (denied === undefined || !denied.startsWith(modelId)) return false;
 	const suffix = denied.slice(modelId.length);
-	return suffix === "" || THINKING_EFFORTS.some(effort => suffix === `-${effort}`);
+	return suffix === "" || STANDARD_EFFORTS.some(effort => suffix === `-${effort}`);
 }
 
 // Gemini's per-user quota endpoint refuses a model the signed-in plan does not

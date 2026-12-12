@@ -6,6 +6,7 @@
 import { pathToFileURL } from "node:url";
 import type { SymbolSet } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { thinkingColor } from "@oh-my-pi/pi-tui/theme/schema";
 import { formatDuration, formatNumber } from "@oh-my-pi/pi-utils";
 import type { TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import type { StatusLineSegmentId } from "../../config/status-line-schema";
@@ -198,7 +199,10 @@ function modelSeg(input: SegInput): SegView {
 	const pieces: LookPiece[] = [];
 	if (thinking.length > 0 && compact) {
 		const resolved = facts.autoThinking ? facts.autoResolvedLevel : undefined;
-		pieces.push({ ...thinking[0], lead: true, space: resolved ? "none" : "after" });
+		// `thinkingPieces` marks a pinned level `space: "none"` for the separate
+		// suffix; here the icon leads the model name, so it — and the auto marker
+		// beside it — keep the usual separator instead of touching.
+		pieces.push({ ...thinking[0], lead: true, space: "after" });
 		if (resolved) {
 			pieces.push({
 				icon: resolved === "off" ? "status.disabled" : `thinking.${resolved}`,
@@ -234,8 +238,8 @@ function modelSeg(input: SegInput): SegView {
 
 /** Theme token of a thinking level's color. */
 function thinkingToken(level: string): string {
-	const known = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
-	return known.includes(level) ? `thinking${level[0]!.toUpperCase()}${level.slice(1)}` : "muted";
+	const color = thinkingColor(level);
+	return color === "thinkingOff" && level !== "off" ? "muted" : color;
 }
 
 function loopLimit(limit: NonNullable<StatusFacts["loop"]>["limit"], now: number): string | undefined {
@@ -564,7 +568,13 @@ function usageSeg(input: SegInput): SegView | null {
 	if (quota.fiveHour) window("5h", quota.fiveHour.percent, quota.fiveHour.resetMinutes, "m", false);
 	if (quota.daily) window("1d", quota.daily.percent, quota.daily.resetMinutes, "m", false);
 	if (quota.sevenDay) window("7d", quota.sevenDay.percent, quota.sevenDay.resetHours, "h", false);
-	if (quota.monthly) window("mo", quota.monthly.percent, quota.monthly.resetHours, "h", true);
+	if (quota.monthly && input.facts.model?.provider === "google-ai-ultra") {
+		const percent = Math.round(quota.monthly.percent * 10) / 10;
+		const color = percent >= 95 ? "error" : percent >= 80 ? "warning" : "muted";
+		groups.push([span(`${percent}% used`, color)]);
+	} else if (quota.monthly) {
+		window("mo", quota.monthly.percent, quota.monthly.resetHours, "h", true);
+	}
 	if (limited) {
 		const spans = [
 			span("limited "),
@@ -784,8 +794,11 @@ export function segmentView(
 		case "cache_write":
 			return statSeg(input, usage.cacheWrite, "cache", "statusLineOutput");
 		case "cache_hit": {
-			if (!usage.cacheRead) return null;
-			const rate = `${((usage.cacheRead / (usage.cacheRead + usage.cacheWrite + usage.input)) * 100).toFixed(2)}%`;
+			const cache = usage.agentCache ?? usage;
+			if (!cache.cacheRead) return null;
+			const denominator = cache.cacheRead + cache.cacheWrite + cache.input;
+			if (!denominator) return null;
+			const rate = `${((cache.cacheRead / denominator) * 100).toFixed(2)}%`;
 			return view(
 				input,
 				[span(rate, "statusLineSpend")],

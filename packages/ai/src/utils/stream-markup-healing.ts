@@ -7,11 +7,12 @@
  * provider-facing compatibility wrapper and model/provider gating.
  */
 
+import { buildStringArgsResolver } from "../dialect/coercion";
 import { createInbandScanner } from "../dialect/factory";
 import { QwenXmlInbandScanner } from "../dialect/qwen-xml";
 import { ThinkingInbandScanner } from "../dialect/thinking";
 import type { InbandScanEvent, InbandScanner } from "../dialect/types";
-import type { Model } from "../types";
+import type { Model, Tool } from "../types";
 
 const KIMI_SECTION_END = "<|tool_calls_section_end|>";
 const DSML_TOOL_CALLS_CLOSE_FULLWIDTH = "</｜DSML｜tool_calls>";
@@ -30,14 +31,17 @@ export type StreamMarkupHealingPattern = "kimi" | "dsml" | "qwen" | "thinking";
  * DSML envelope, Qwen XML); `undefined` for `thinking`, which heals reasoning
  * only. Shared by {@link StreamMarkupHealing} and `wrapLeakedThinkingStream`.
  */
-export function createToolCallHealingScanner(pattern: StreamMarkupHealingPattern): InbandScanner | undefined {
+export function createToolCallHealingScanner(
+	pattern: StreamMarkupHealingPattern,
+	tools?: readonly Tool[],
+): InbandScanner | undefined {
 	switch (pattern) {
 		case "kimi":
 			return createInbandScanner("kimi");
 		case "dsml":
 			return createInbandScanner("xml", { xmlTagset: "dsml" });
 		case "qwen":
-			return new QwenXmlInbandScanner();
+			return new QwenXmlInbandScanner(buildStringArgsResolver(tools));
 		case "thinking":
 			return undefined;
 	}
@@ -45,6 +49,8 @@ export function createToolCallHealingScanner(pattern: StreamMarkupHealingPattern
 
 export interface StreamMarkupHealingOptions {
 	readonly pattern: StreamMarkupHealingPattern;
+	/** The request's tools: their string-typed parameters heal verbatim. */
+	readonly tools?: readonly Tool[];
 }
 
 export type StreamMarkupHealingEvent =
@@ -77,7 +83,7 @@ export class StreamMarkupHealing {
 
 	constructor(options: StreamMarkupHealingOptions) {
 		this.#pattern = options.pattern;
-		this.#toolScanner = createToolCallHealingScanner(options.pattern);
+		this.#toolScanner = createToolCallHealingScanner(options.pattern, options.tools);
 	}
 
 	get pattern(): StreamMarkupHealingPattern {
@@ -236,5 +242,10 @@ export function generateHealedToolCallId(): string {
 export function getStreamMarkupHealingPattern(model: Model<"ollama-chat">): StreamMarkupHealingPattern {
 	if (model.identity.class === "kimi") return "kimi";
 	if (model.identity.class === "deepseek") return "dsml";
+	// Qwen models (Qwen3-Coder lineage, Qwen4) intermittently leak their
+	// chat-template tool-call markup (`<tool_call><function=…>…`) into visible
+	// text instead of returning structured tool_calls; the qwen scanner heals
+	// it back into tool calls (and its thinking scanner still runs on the text).
+	if (model.identity.class === "qwen") return "qwen";
 	return "thinking";
 }
