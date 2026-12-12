@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -115,6 +115,33 @@ describe("registry file I/O", () => {
 		await Bun.write(installedPath, "}{broken");
 		expect(await readMarketplacesRegistry(marketplacesPath)).toEqual({ version: 1, marketplaces: [] });
 		expect(await readInstalledPluginsRegistry(installedPath)).toEqual({ version: 2, plugins: {} });
+	});
+
+	it.each([1, 2])("preserves a readable registry after %i Windows replacement denials", async denials => {
+		const original = { version: 2 as const, plugins: { "plug@mkt": [PLUGIN] } };
+		await writeInstalledPluginsRegistry(installedPath, original);
+		const updated = removeInstalledPlugin(original, "plug@mkt");
+		const rename = fs.promises.rename;
+		let remaining: number = denials;
+		const fault = spyOn(fs.promises, "rename").mockImplementation(async (source, target) => {
+			if (target === installedPath && String(source).endsWith(".tmp") && remaining > 0) {
+				remaining--;
+				throw Object.assign(new Error("destination in use"), { code: "EPERM" });
+			}
+			await rename(source, target);
+		});
+		try {
+			const write = writeInstalledPluginsRegistry(installedPath, updated);
+			if (denials === 1) await write;
+			else await expect(write).rejects.toThrow("destination in use");
+			expect(remaining).toBe(0);
+			expect(await readInstalledPluginsRegistry(installedPath, "required")).toEqual(
+				denials === 1 ? updated : original,
+			);
+			expect(fs.readdirSync(tmpDir)).toEqual(["installed_plugins.json"]);
+		} finally {
+			fault.mockRestore();
+		}
 	});
 
 	it("round-trips both registries with unknown fields and leaves no .tmp file behind", async () => {

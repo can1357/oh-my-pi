@@ -523,8 +523,54 @@ describe("MarketplaceManager", () => {
 
 			if (indexState === "legacy") {
 				fs.unlinkSync(sibling);
-				await expect(outside.cleanPluginCache()).rejects.toThrow(/ENOENT/);
+				expect((await outside.cleanPluginCache()).removed).toBe(0);
+				expect(fs.existsSync(legacy.installPath)).toBe(true);
 			}
+		},
+	);
+
+	it.each(["new", "previously tracked"] as const)(
+		"waits for a %s offline project after a legacy CLI rewrites the list but not its reservations",
+		async state => {
+			const [active] = await installHelloIn(state === "new" ? "user" : "project");
+			const project = path.join(root, "project");
+			const file = path.join(project, "installed_plugins.json");
+			const list = path.join(root, "project_registries.json");
+			const cache = path.dirname(active.installPath);
+			const legacy = getCachedPluginPath(cache, "test-marketplace", "hello-plugin", "2.0.0");
+			const orphan = getCachedPluginPath(cache, "test-marketplace", "hello-plugin", "0.5.0");
+			put(path.join(legacy, "marker"), "installed by older CLI");
+			put(path.join(orphan, "marker"), "unused");
+			put(file, {
+				version: 2,
+				plugins: { [HELLO]: [{ ...active, scope: "project", version: "2.0.0", installPath: legacy }] },
+			});
+			// A legacy install only updates the list when its canonical path isn't present. It
+			// still needs to read existing paths when deciding whether it can remove a version.
+			const { registries }: { registries: string[] } = await Bun.file(list).json();
+			if (state === "previously tracked") {
+				expect(await fsp.realpath(registries[0])).toBe(await fsp.realpath(file));
+			}
+			if (!registries.includes(file)) put(list, { version: 1, registries: [...registries, file] });
+			const link = path.join(project, "node_modules", "hello-plugin");
+			fs.mkdirSync(path.dirname(link), { recursive: true });
+			if (state === "previously tracked") fs.unlinkSync(link);
+			await fsp.symlink(legacy, link, "junction");
+			const offline = path.join(root, "offline");
+			fs.renameSync(project, offline);
+
+			const outside = createManager(root);
+			await expect(outside.cleanPluginCache()).rejects.toThrow(/legacy plugin installs/);
+			// The failed migration must not publish the tracking marker and allow the next sweep.
+			await expect(outside.cleanPluginCache()).rejects.toThrow(/legacy plugin installs/);
+			expect(fs.existsSync(orphan)).toBe(true);
+			fs.renameSync(offline, project);
+			expect(await Bun.file(path.join(link, "marker")).text()).toBe("installed by older CLI");
+			await outside.cleanPluginCache();
+			expect(fs.existsSync(orphan)).toBe(false);
+			expect(fs.realpathSync(link)).toBe(fs.realpathSync(legacy));
+			await manager.uninstallPlugin(HELLO, "project");
+			expect(fs.existsSync(legacy)).toBe(false);
 		},
 	);
 
@@ -592,6 +638,40 @@ describe("MarketplaceManager", () => {
 		fs.renameSync(offline, project);
 		await manager.uninstallPlugin(HELLO, "project");
 		expect(fs.existsSync(held.installPath)).toBe(false);
+	});
+
+	it("only forgets an explicitly named deleted project, keeping other owners of shared versions", async () => {
+		const [shared] = await installHelloIn("project");
+		const deleted = path.join(root, "project", "installed_plugins.json");
+		const sibling = path.join(root, "sibling", "installed_plugins.json");
+		const other = createManager(root, sibling);
+		await other.installPlugin("hello-plugin", "test-marketplace", { scope: "project" });
+		await other.addMarketplace(namedMarketplace(path.join(root, "extra"), "extras", "widget"));
+		const unique = await manager.installPlugin("widget", "extras", { scope: "project" });
+		const outside = createManager(root);
+		await expect(outside.cleanPluginCache({ forgetMissing: deleted })).rejects.toThrow(/still exists/);
+		await expect(outside.cleanPluginCache({ forgetMissing: path.join(root, "unknown") })).rejects.toThrow(
+			/not a tracked/i,
+		);
+		fs.renameSync(path.dirname(sibling), path.join(root, "offline"));
+		removeSyncWithRetries(path.dirname(deleted));
+		expect((await outside.cleanPluginCache()).unavailableProjects).toContain(deleted);
+		expect(fs.existsSync(unique.installPath)).toBe(true);
+
+		const user = path.join(root, "installed_plugins.json");
+		fs.renameSync(user, `${user}.bak`);
+		await expect(outside.cleanPluginCache({ forgetMissing: deleted })).rejects.toThrow(/Restore/);
+		fs.renameSync(`${user}.bak`, user);
+		expect(await outside.cleanPluginCache({ forgetMissing: deleted })).toEqual({
+			removed: 1,
+			unavailableProjects: [sibling],
+		});
+		expect(fs.existsSync(unique.installPath)).toBe(false);
+		expect(fs.existsSync(shared.installPath)).toBe(true);
+		await expect(outside.cleanPluginCache({ forgetMissing: deleted })).rejects.toThrow(/not a tracked/i);
+		fs.renameSync(path.join(root, "offline"), path.dirname(sibling));
+		await other.uninstallPlugin(HELLO, "project");
+		expect(fs.existsSync(shared.installPath)).toBe(false);
 	});
 
 	it("does not mistake another project at a moved project's old path for the original owner", async () => {
@@ -811,7 +891,7 @@ describe("MarketplaceManager", () => {
 
 		put(indexPath, validIndex);
 		fs.unlinkSync(path.join(root, "installed_plugins.json"));
-		await expect(manager.cleanPluginCache()).rejects.toThrow(/ENOENT/);
+		await expect(manager.cleanPluginCache()).rejects.toThrow(/installed_plugins\.json.*Restore.*"plugins":\{\}/);
 		expect(fs.existsSync(orphan)).toBe(true);
 		expect(fs.existsSync(active.installPath)).toBe(true);
 	});
@@ -885,16 +965,26 @@ describe("MarketplaceManager", () => {
 		expect((await lock()).plugins.widget.enabled).toBe(true);
 	});
 
-	it("tracks an existing project registry when it is first modified by enable", async () => {
-		await installHelloIn("project");
+	it("retains a missing registry's disabled install without blocking unrelated cleanup", async () => {
+		const [held] = await installHelloIn("project");
 		const indexPath = path.join(root, "project_registries.json");
 		fs.unlinkSync(indexPath);
 		await manager.setPluginEnabled(HELLO, false, "project");
 		expect((await registered("project"))?.[0].enabled).toBe(false);
 
-		// Deleting that now-tracked file must stop cleanup even from a different project.
-		fs.unlinkSync(path.join(root, "project", "installed_plugins.json"));
-		await expect(createManager(root).cleanPluginCache()).rejects.toThrow(/ENOENT/);
+		const registry = path.join(root, "project", "installed_plugins.json");
+		fs.renameSync(registry, `${registry}.bak`);
+		const outside = createManager(root);
+		const orphan = getCachedPluginPath(path.dirname(held.installPath), "test-marketplace", "hello-plugin", "0.8.0");
+		put(path.join(orphan, "marker"), "unreferenced");
+		await expect(outside.cleanPluginCache({ forgetMissing: registry })).rejects.toThrow(/still exists/);
+		expect(await outside.cleanPluginCache()).toEqual({ removed: 1, unavailableProjects: [registry] });
+		expect(fs.existsSync(orphan)).toBe(false);
+		expect(fs.existsSync(held.installPath)).toBe(true);
+		fs.renameSync(`${registry}.bak`, registry);
+		expect(await outside.cleanPluginCache()).toEqual({ removed: 0 });
+		await manager.uninstallPlugin(HELLO, "project");
+		expect(fs.existsSync(held.installPath)).toBe(false);
 	});
 
 	it("a case-only runtime rename on forced reinstall migrates links, lock keys, features, and settings in both scopes", async () => {
@@ -1111,8 +1201,8 @@ describe("MarketplaceManager", () => {
 		const user = path.join(root, "installed_plugins.json");
 		fs.renameSync(user, `${user}.bak`);
 
-		await expect(previewInstall()).rejects.toThrow(/ENOENT.*installed_plugins\.json/);
-		await expect(manager.previewUpgradePlugin(HELLO, "project")).rejects.toThrow(/ENOENT.*installed_plugins\.json/);
+		await expect(previewInstall()).rejects.toThrow(/installed_plugins\.json.*Restore.*"plugins":\{\}/);
+		await expect(manager.previewUpgradePlugin(HELLO, "project")).rejects.toThrow(/installed_plugins\.json.*Restore/);
 		expect(await manager.previewUpgradeAllPlugins()).toEqual([]);
 		expect(fs.existsSync(user)).toBe(false);
 

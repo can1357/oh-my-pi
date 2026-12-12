@@ -41,6 +41,9 @@ export default class Plugin extends Command {
 	static flags = {
 		json: Flags.boolean({ description: "Output JSON" }),
 		fix: Flags.boolean({ description: "Attempt to fix issues (doctor)" }),
+		"forget-missing": Flags.string({
+			description: "Release a deleted project's cache reservations by absolute registry path (doctor --fix)",
+		}),
 		force: Flags.boolean({ description: "Force install" }),
 		"dry-run": Flags.boolean({
 			description:
@@ -67,6 +70,7 @@ export default class Plugin extends Command {
 			flags: {
 				json: flags.json,
 				fix: flags.fix,
+				forgetMissing: flags["forget-missing"],
 				force: flags.force,
 				dryRun: flags["dry-run"],
 				local: flags.local,

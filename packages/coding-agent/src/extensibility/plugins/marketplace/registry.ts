@@ -18,6 +18,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 
 import { getPluginsDir, isEnoent, logger, tryParseJson } from "@oh-my-pi/pi-utils";
+import { replaceFileAtomically } from "../../../utils/atomic-file";
 
 export { getMarketplacesRegistryPath } from "@oh-my-pi/pi-utils";
 
@@ -48,7 +49,7 @@ async function atomicWriteJson(filePath: string, data: unknown): Promise<void> {
 	const tmpPath = `${filePath}.${crypto.randomUUID()}.tmp`;
 	try {
 		await Bun.write(tmpPath, content);
-		await fs.rename(tmpPath, filePath);
+		await replaceFileAtomically(tmpPath, filePath);
 	} catch (err) {
 		await fs.unlink(tmpPath).catch(() => {});
 		throw err;
@@ -123,7 +124,13 @@ export async function readInstalledPluginsRegistry(
 		// Lenient discovery reads preserve compatibility with older registry formats.
 		return { ...data, version: 2 };
 	} catch (err) {
-		if (strict !== "required" && isEnoent(err)) return emptyInstalledPluginsRegistry();
+		if (isEnoent(err)) {
+			if (strict !== "required") return emptyInstalledPluginsRegistry();
+			// Keep the filesystem error code for callers that can safely recover a missing file.
+			if (err instanceof Error) {
+				err.message = `Missing plugin registry (ENOENT): ${filePath}. Restore it from backup. Only if the installs were intentionally removed, recreate it with {"version":2,"plugins":{}}.`;
+			}
+		}
 		throw err;
 	}
 }
@@ -217,6 +224,16 @@ export async function writePluginCacheOwners(
 	await atomicWriteJson(cacheOwnersPath(indexPath), { version: 1, pinned, references });
 }
 
+// Older CLIs test `registries.includes(path.resolve(file))` before writing the list. If the
+// spelling matches, a legacy upgrade can change an offline project's versions without ever
+// invalidating cacheTracking. Keep paths readable by those CLIs, but make their next install
+// append the canonical path and rewrite the list without the marker. Decode both spellings
+// to one registry before comparing reservations or reporting a path to the user.
+function trackedRegistryPath(file: string): string {
+	const name = path.basename(file);
+	return `${file.slice(0, -name.length)}.${path.sep}${name}`;
+}
+
 /** Read indexed paths, or `[]` for a missing/malformed index. Not suitable for cache cleanup. */
 export function readProjectRegistriesIndex(filePath: string): Promise<string[]>;
 /** Read tracking metadata; `undefined` only when missing, and throws on invalid/unreadable content. */
@@ -241,7 +258,7 @@ export async function readProjectRegistriesIndex(
 	const registries = data?.registries;
 	if (mode !== "tracking") {
 		if (Array.isArray(registries)) {
-			return registries.filter((registry): registry is string => typeof registry === "string");
+			return [...new Set(registries.filter((file): file is string => typeof file === "string").map(path.normalize))];
 		}
 		logger.warn("Invalid project registries index, returning empty", { path: filePath });
 		return [];
@@ -256,9 +273,12 @@ export async function readProjectRegistriesIndex(
 	}
 	// A legacy writer replaces the list without the tracking marker. Its installs predate our
 	// reservations, so the manager must establish a conservative baseline before sweeping.
-	if (!data.cacheTracking) return { registries };
+	const paths = registries.map(path.normalize);
+	if (!data.cacheTracking || registries.some((file, i) => file !== trackedRegistryPath(paths[i]))) {
+		return { registries: [...new Set(paths)] };
+	}
 	const owners = await readPluginCacheOwners(filePath);
-	return owners ? { registries, ...owners, recoveryPins: data.recoveryPins } : { registries };
+	return owners ? { registries: paths, ...owners, recoveryPins: data.recoveryPins } : { registries: paths };
 }
 
 export async function writeProjectRegistriesIndex(
@@ -270,7 +290,7 @@ export async function writeProjectRegistriesIndex(
 	await writePluginCacheOwners(filePath, index);
 	await atomicWriteJson(filePath, {
 		version: 1,
-		registries: index.registries,
+		registries: index.registries.map(trackedRegistryPath),
 		cacheTracking: true,
 		recoveryPins: index.recoveryPins,
 	});

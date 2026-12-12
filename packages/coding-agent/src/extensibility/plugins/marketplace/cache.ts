@@ -83,14 +83,63 @@ async function installDeclaredDependencies(dir: string, pluginName: string): Pro
 }
 
 /**
- * Copy `sourcePath` into the cache, returning the absolute cache path.
+ * Copy `sourcePath` into a new staging directory in `cacheDir` and install its declared
+ * dependencies there, returning the staging path for {@link publishStagedPlugin}.
+ *
+ * The copy sits beside the cache versions, so publishing is a rename, but outside the cache key
+ * namespace, so orphan cleanup never sees it as a cached version. Each call stages under a unique
+ * name and changes no cached version, so slow copies and installs need no cache lock. On failure
+ * the staging directory is removed; otherwise the caller publishes or removes it.
+ */
+export async function stagePlugin(sourcePath: string, cacheDir: string, pluginName: string): Promise<string> {
+	await fs.mkdir(cacheDir, { recursive: true });
+	const stagingPath = path.join(cacheDir, `.staging-${crypto.randomUUID()}`);
+	try {
+		await fs.cp(sourcePath, stagingPath, { recursive: true });
+		await installDeclaredDependencies(stagingPath, pluginName);
+	} catch (err) {
+		await fs.rm(stagingPath, { recursive: true, force: true }).catch(() => {});
+		throw err;
+	}
+	return stagingPath;
+}
+
+/**
+ * Move a {@link stagePlugin} copy to a target resolved by {@link getCachedPluginPath}.
  *
  * Idempotent: if the target already exists it is replaced, so a partial previous cache is never
- * silently reused. The copy is made beside the target and swapped in by two renames; the previous
- * copy is deleted only after the new one is in place, so a running session that reads the plugin
- * during a same-version reinstall finds it missing only between the two renames, not for the
- * whole recursive delete. Declared dependencies are installed in the copy before it replaces the
- * cached one, so a failed install leaves the previous copy in place.
+ * silently reused. The staged copy is swapped in by two renames; the previous copy is deleted only
+ * after the new one is in place, so a running session that reads the plugin during a same-version
+ * reinstall finds it missing only between the two renames, not for the whole recursive delete.
+ * On failure the previous copy is put back; the caller owns the staging directory.
+ */
+export async function publishStagedPlugin(stagingPath: string, targetPath: string): Promise<void> {
+	// Beside the target for the rename, outside the cache key namespace like the staging copy.
+	const previousPath = path.join(path.dirname(targetPath), `.previous-${crypto.randomUUID()}`);
+	let movedAside = false;
+	try {
+		try {
+			await fs.rename(targetPath, previousPath);
+			movedAside = true;
+		} catch (err) {
+			if (!isEnoent(err)) throw err;
+		}
+		await fs.rename(stagingPath, targetPath);
+	} catch (err) {
+		if (movedAside) await fs.rename(previousPath, targetPath).catch(() => {});
+		throw err;
+	}
+	if (movedAside) {
+		// The new copy is in place, so the install succeeded: a leftover old copy only takes disk space.
+		await fs.rm(previousPath, { recursive: true, force: true }).catch(error => {
+			logger.warn("Could not remove the previous plugin cache copy", { path: previousPath, error });
+		});
+	}
+}
+
+/**
+ * Copy `sourcePath` into the cache, returning the absolute cache path: {@link stagePlugin} then
+ * {@link publishStagedPlugin}, so a failed dependency install leaves the previous copy in place.
  */
 export async function cachePlugin(
 	sourcePath: string,
@@ -100,39 +149,13 @@ export async function cachePlugin(
 	version: string,
 ): Promise<string> {
 	const targetPath = getCachedPluginPath(cacheDir, marketplace, pluginName, version);
-
-	// Ensure cache directory exists before writing into it
-	await fs.mkdir(cacheDir, { recursive: true });
-
-	// Keep both swap paths beside the target for renames, but outside the cache key namespace
-	// so orphan cleanup never sees an in-progress swap as a cached version.
-	const swapId = crypto.randomUUID();
-	const stagingPath = path.join(cacheDir, `.staging-${swapId}`);
-	const previousPath = path.join(cacheDir, `.previous-${swapId}`);
-	let movedAside = false;
+	const stagingPath = await stagePlugin(sourcePath, cacheDir, pluginName);
 	try {
-		await fs.cp(sourcePath, stagingPath, { recursive: true });
-		await installDeclaredDependencies(stagingPath, pluginName);
-		try {
-			await fs.rename(targetPath, previousPath);
-			movedAside = true;
-		} catch (err) {
-			if (!isEnoent(err)) throw err;
-		}
-		await fs.rename(stagingPath, targetPath);
+		await publishStagedPlugin(stagingPath, targetPath);
 	} catch (err) {
-		// Clean up staging dir on any failure; put an existing targetPath back
-		if (movedAside) await fs.rename(previousPath, targetPath).catch(() => {});
 		await fs.rm(stagingPath, { recursive: true, force: true }).catch(() => {});
 		throw err;
 	}
-	if (movedAside) {
-		// The new copy is in place, so the install succeeded: a leftover old copy only takes disk space.
-		await fs.rm(previousPath, { recursive: true, force: true }).catch(error => {
-			logger.warn("Could not remove the previous plugin cache copy", { path: previousPath, error });
-		});
-	}
-
 	return targetPath;
 }
 

@@ -258,6 +258,18 @@ describe("plugin --dry-run beyond install, uninstall and link", () => {
 		});
 	}
 
+	test("forgetting an offline project requires doctor --fix and never runs in preview", async () => {
+		const before = await snapshotTree(root);
+		const forgetMissing = path.join(root, "deleted", "installed_plugins.json");
+		await refused(() => command("doctor", [], { forgetMissing }), "--forget-missing requires");
+		await refused(() => command("uninstall", [PLUGIN_ID], { fix: true, forgetMissing }), "--forget-missing requires");
+		await refused(
+			() => command("doctor", [], { fix: true, dryRun: true, forgetMissing }),
+			"--dry-run is not supported",
+		);
+		expect(await snapshotTree(root)).toEqual(before);
+	});
+
 	test("upgrade <unknown name> --dry-run reports that it is not installed", async () => {
 		await refused(() => upgrade(["nosuchplugin"]), "nosuchplugin is not installed");
 	});

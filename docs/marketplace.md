@@ -68,7 +68,7 @@ omp plugin marketplace remove <name>
 omp plugin marketplace update [name]
 omp plugin marketplace list
 omp plugin discover [marketplace]
-omp plugin doctor [--fix]
+omp plugin doctor [--fix [--forget-missing <absolute-registry-path>]]
 omp plugin install [--dry-run] [--force] [--scope user|project] name@marketplace
 omp plugin uninstall [--dry-run] [--scope user|project] name@marketplace
 omp plugin upgrade [--dry-run] [--scope user|project] [name@marketplace]
@@ -229,7 +229,8 @@ Invalid catalog JSON or invalid required top-level fields reject the catalog. An
 - `omp plugin upgrade name@marketplace` reinstalls every installed scope when `--scope` is omitted. `/marketplace upgrade name@marketplace`, uninstall, and enable/disable require `--scope user|project` when the plugin exists in both scopes.
 - Upgrading all plugins compares only catalog entries that declare `version`. Semver versions must be newer; non-semver versions are treated as changed when unequal. Each installed scope is checked independently. Per-plugin failures are skipped, so an all-plugin upgrade can partially succeed. CLI `--scope` is ignored when upgrading all plugins.
 - Reinstall/upgrade preserves disabled state, feature selection, and settings. User and project installs share version-keyed cache directories, so forcing a reinstall of the same version replaces content used by both scopes. Runtime package-name and cache-path collisions with other plugins are rejected.
-- Installing, upgrading, or uninstalling a plugin removes unused cached versions of that plugin. `omp plugin doctor --fix` checks the whole marketplace cache. Both keep versions used by any registered project or user, including disabled installs. If a project directory moves or goes offline, its last known versions stay protected until the project returns. Cleanup skips versions that predate reliable project tracking and stops if a registry is damaged or ownership cannot be checked.
+- Installing, upgrading, or uninstalling a plugin removes unused cached versions of that plugin. `omp plugin doctor --fix` checks the whole marketplace cache. Both keep versions used by any registered project or user, including disabled installs. Cleanup skips versions that predate reliable project tracking and stops if a registry is damaged or ownership cannot be checked.
+- When a tracked project goes offline or its registry goes missing, cleanup keeps its last known versions but can still remove unrelated versions. Restore the registry and run `omp plugin doctor --fix` to refresh it. For a permanently deleted project only, pass the exact registry path printed by doctor to `omp plugin doctor --fix --forget-missing <absolute-registry-path>`. This releases that project's reservations and can delete versions it alone used. It refuses to forget an existing registry directory. Do not use it for an offline or moved project.
 - `marketplace.autoUpdate` controls startup checks: `off`, `notify` (default), or `auto`. Catalogs older than 24 hours are refreshed best-effort before version checks. Despite its name, current `notify` mode writes update availability only to the debug log; it does not show a user-facing notification.
 - Removing a marketplace removes its registry entry and catalog cache; it does not uninstall plugins already cached and registered.
 
