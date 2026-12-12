@@ -5,6 +5,7 @@ import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
 import type { UsageHistoryEntry, UsageReport } from "@oh-my-pi/pi-ai/usage";
 import * as claudeUsage from "@oh-my-pi/pi-ai/usage/claude";
 import { opencodeGoUsageProvider } from "@oh-my-pi/pi-ai/usage/opencode-go";
+import { getDbBusyTimeoutMs, TempDir } from "@oh-my-pi/pi-utils";
 
 const HOUR = 3_600_000;
 // Hour-aligned base so bucket boundaries in the tests are explicit.
@@ -27,15 +28,53 @@ function entry(overrides: Partial<UsageHistoryEntry>): UsageHistoryEntry {
 	};
 }
 
+it("skips contended history without shortening the wait for credential writes", async () => {
+	await using dir = await TempDir.create();
+	const path = dir.join("agent.db");
+	using db = new Database(path);
+	const store = new SqliteAuthCredentialStore(db, { borrowConnection: true });
+	try {
+		using peer = new Database(path);
+		const timeout = db.query("SELECT timeout FROM pragma_busy_timeout");
+		peer.run("BEGIN IMMEDIATE");
+		const start = performance.now();
+		store.recordUsageSnapshots([entry({}), entry({ limitId: "anthropic:7d" })]);
+		expect(performance.now() - start).toBeLessThan(250);
+		expect(timeout.get()).toEqual({ timeout: getDbBusyTimeoutMs() });
+		expect(store.listUsageHistory()).toEqual([]);
+		peer.run("ROLLBACK");
+
+		store.recordUsageSnapshots([entry({ usedFraction: 0.6 })]);
+		expect(timeout.get()).toEqual({ timeout: getDbBusyTimeoutMs() });
+		expect(peer.query("SELECT used_fraction FROM usage_history").all()).toEqual([{ used_fraction: 0.6 }]);
+		await store.saveApiKey("anthropic", "test-key");
+		expect(store.getApiKey("anthropic")).toBe("test-key");
+	} finally {
+		store.close();
+	}
+});
+
 describe("SqliteAuthCredentialStore usage history", () => {
+	let db: Database;
 	let store: SqliteAuthCredentialStore;
 
 	beforeEach(() => {
-		store = new SqliteAuthCredentialStore(new Database(":memory:"));
+		db = new Database(":memory:");
+		store = new SqliteAuthCredentialStore(db);
 	});
 
 	afterEach(() => {
 		store.close();
+	});
+
+	it("rolls back earlier limits and restores the connection timeout if a later limit fails", () => {
+		store.recordUsageSnapshots([entry({ usedFraction: 0.1 })]);
+		db.run("PRAGMA busy_timeout = 321");
+		db.run(`CREATE TEMP TRIGGER reject_insert BEFORE INSERT ON usage_history
+			BEGIN SELECT RAISE(ABORT, 'insert rejected'); END`);
+		store.recordUsageSnapshots([entry({ usedFraction: 0.8 }), entry({ limitId: "anthropic:7d" })]);
+		expect(store.listUsageHistory().map(row => row.usedFraction)).toEqual([0.1]);
+		expect(db.query("PRAGMA busy_timeout").get()).toEqual({ timeout: 321 });
 	});
 
 	it("downsamples to one row per hour per series: same-bucket snapshots overwrite in place", () => {
