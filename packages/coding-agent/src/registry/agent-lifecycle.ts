@@ -830,8 +830,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		// `omp --restore` goes on with it.
 		const cutOff: AgentReleaseOptions = { dispose: { reason: postmortem.Reason.EXIT } };
 		// Several disposes (two hosts closing at once): the holds go at the latest deadline any of
-		// them asked for, when that dispose's own deadline fires. Registered before the waits below,
-		// so the holds are dropped before any of them gives up.
+		// them asked for, when that dispose's own deadline fires. The waits below end on the same
+		// signal, so the holds drop in the dispatch that ends them.
 		this.#teardownAt = Math.max(this.#teardownAt, deadlineAt);
 		const deadline = AbortSignal.timeout(Math.max(0, deadlineAt - Date.now()));
 		deadline.addEventListener(
