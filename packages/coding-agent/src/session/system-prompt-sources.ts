@@ -17,9 +17,9 @@ export const SDK_SYSTEM_PROMPT_AUTHOR: SystemPromptAuthor = { kind: "sdk", label
  * Sources for `next`, a prompt derived from the one `previous` describes.
  *
  * - A block found unchanged in `previous` (at the same index, else the first unused equal block) keeps its sources.
- * - A block holding several unused previous blocks verbatim, in order (an extension that joined them), or one
- *   that shares no prefix or suffix with its predecessor (an extension that wrapped it), keeps their sources at
- *   their new offsets, and `author` labels the whole block under them.
+ * - A block holding several unused previous blocks verbatim, in order, each on whole lines (an extension that
+ *   joined them), or one that shares no prefix or suffix with its predecessor (an extension that wrapped it), keeps
+ *   their sources at their new offsets, and `author` labels the whole block under them.
  * - A block changed in place keeps the sources of its unchanged prefix and suffix (clipped to them when the change
  *   cuts across one of their edges) and the sources that enclose the change, and `author` labels the changed text.
  * - A block replaced whole, or new, is `author`'s alone.
@@ -123,7 +123,7 @@ function unchangedEdges(before: string, text: string): { prefix: number; suffix:
 	return prefix === 0 && suffix === 0 ? undefined : { prefix, suffix };
 }
 
-/** The non-empty previous blocks not yet claimed that `text` holds verbatim, in order, without overlap. */
+/** The non-empty previous blocks not yet claimed that `text` holds verbatim on whole lines, in order, without overlap. */
 function joinedBlocks(
 	previousBlocks: readonly string[],
 	used: ReadonlySet<number>,
@@ -133,10 +133,30 @@ function joinedBlocks(
 	let cursor = 0;
 	for (const [block, candidate] of previousBlocks.entries()) {
 		if (used.has(block) || !candidate) continue;
-		const offset = text.indexOf(candidate, cursor);
+		const offset = indexOfWholeLines(text, candidate, cursor);
 		if (offset < 0) continue;
 		joined.push({ block, offset });
 		cursor = offset + candidate.length;
 	}
 	return joined;
+}
+
+/**
+ * First index at or after `from` where `text` holds `part` starting and ending on line boundaries, else -1.
+ * Joining blocks puts a newline between them (prompt blocks are joined with "\n\n"), so a previous block found
+ * mid-line, such as a one-word block inside a sentence, is a coincidence, not a joined block.
+ */
+function indexOfWholeLines(text: string, part: string, from: number): number {
+	const startsLine = part.charCodeAt(0) === 10;
+	const endsLine = part.charCodeAt(part.length - 1) === 10;
+	for (let at = text.indexOf(part, from); at >= 0; at = text.indexOf(part, at + 1)) {
+		const end = at + part.length;
+		if (
+			(startsLine || at === 0 || text.charCodeAt(at - 1) === 10) &&
+			(endsLine || end === text.length || text.charCodeAt(end) === 10)
+		) {
+			return at;
+		}
+	}
+	return -1;
 }

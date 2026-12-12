@@ -115,6 +115,25 @@ describe("rebaseSystemPromptSources", () => {
 			{ kind: "extension", label: "ext.ts" },
 		]);
 	});
+
+	it("leaves a short previous block that a joined block holds mid-line by chance out of the join", () => {
+		const split: SystemPromptSources = {
+			blocks: ["one", "BASE skill", "PROJECT ctx"],
+			sources: [
+				{ id: "short", kind: "rules", label: "short", block: 0, start: 0, end: 3 },
+				{ id: "base", kind: "base", label: "omp", block: 1, start: 0, end: 10 },
+				{ id: "project", kind: "project-context", label: "p", block: 2, start: 0, end: 11 },
+			],
+		};
+		const joined = `${split.blocks[1]}\n\n${split.blocks[2]}\n\nsomeone said hello`;
+		const next = rebaseSystemPromptSources(split, [joined], EXTENSION);
+		expect(next.sources.some(source => source.kind === "rules")).toBe(false);
+		expect(labelsOf(next, 0, ["BASE", "PROJECT", "one said"])).toEqual([
+			{ kind: "base", label: "omp" },
+			{ kind: "project-context", label: "p" },
+			{ kind: "extension", label: "ext.ts" },
+		]);
+	});
 });
 
 describe("effectiveSystemPromptSources", () => {
