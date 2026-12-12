@@ -1768,7 +1768,7 @@ export function buildParams(
 		if (policy.messages.systemRole === "developer" || model.compat.uncachedInstructions) {
 			// Reasoning models on known OpenAI-compatible endpoints require the
 			// `developer` role, and models that never prompt-cache top-level
-			// `instructions` (GPT-6.2) need it on every host, proxies included.
+			// `instructions` (GPT-6.2+) need it on every host, proxies included.
 			// Send all system prompts inline in `input`.
 			messages.unshift(
 				...systemPrompts.map(systemPrompt => ({ role: "developer" as const, content: systemPrompt })),

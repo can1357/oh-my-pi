@@ -46,6 +46,13 @@ it.each([
 		undefined,
 		DEVELOPER,
 	],
+	[
+		"GPT-6.3 Astra on a proxy uses cacheable developer messages",
+		onProxy(bundled("gpt-6.3-astra")),
+		["First.", "Second."],
+		undefined,
+		DEVELOPER,
+	],
 ] as const)("%s", async (_label, model, systemPrompt, instructions, roleMessages) => {
 	const body = await captureRequest(model, {
 		systemPrompt: systemPrompt && [...systemPrompt],
@@ -53,6 +60,7 @@ it.each([
 	});
 	expect(body.instructions).toBe(instructions);
 	const input = body.input as Array<{ role?: string }>;
+	if (roleMessages.length) expect<unknown[]>(input.slice(0, roleMessages.length)).toEqual([...roleMessages]);
 	expect<unknown[]>(input.filter(item => item.role === "developer" || item.role === "system")).toEqual([
 		...roleMessages,
 	]);
