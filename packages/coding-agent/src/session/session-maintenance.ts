@@ -69,7 +69,7 @@ import type {
 import { completeSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { antigravityCliReplayedDigests } from "@oh-my-pi/pi-ai/providers/antigravity-cli";
-import { transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
+import { exceedsReplayTextLimit, transcriptDigest } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { replaysNativeResponsesHistory } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { openAIResponsesReplaysNativeHistory } from "@oh-my-pi/pi-ai/providers/openai-responses-state";
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
@@ -4063,16 +4063,11 @@ export class SessionMaintenance {
 		// the terminal dead-end check further down agree with each other.
 		const explicitMediaRejection =
 			payloadRejection && hasExplicitMediaRejectionEvidence(assistantMessage.errorMessage);
-		// `payloadRejection` alone is not sufficient reason to exclude media
-		// compaction methods (snapcompact): a *usage-backed* overflow proves the
-		// rejection is a genuine token-context problem, not a byte/media budget
-		// one, so a user configured with e.g. `methodOrder: ["snapcompact"]` must
-		// still be able to use it instead of being told no recovery exists.
-		// Explicit media-limit evidence overrides that exception, though: usage
-		// proving a token overflow doesn't negate a provider *simultaneously*
-		// reporting an image-count limit, and snapcompact adds image frames before
-		// retrying — guaranteeing the retry stays over that limit (#11482).
-		const excludeMediaForPayloadRejection = payloadRejection && (!usageBackedOverflow || explicitMediaRejection);
+		// Frames grow an HTTP request body (#11482), but agy's replay cap counts text only.
+		// An explicit media limit still rules out frames even with a proven token overflow.
+		const excludeMediaForPayloadRejection =
+			payloadRejection &&
+			(explicitMediaRejection || (!usageBackedOverflow && assistantMessage.api !== "antigravity-acp"));
 		// Whether a compaction method actually exists to attempt shrinking the
 		// history. Computed up front so the unknown-context-window branch below
 		// can fall through to a real attempt instead of always assuming defeat.
@@ -4081,10 +4076,6 @@ export class SessionMaintenance {
 		// configuration — e.g. `methodOrder: ["handoff"]`, or `snapcompact`-only
 		// on a text-only model — isn't reported as available and then silently
 		// no-ops instead of surfacing the payload-rejection notice (#11482).
-		// For a payload rejection specifically, `snapcompact` is excluded from
-		// this availability check too: it archives history onto base64 image
-		// frames, which only grows the byte size a payload/byte-limit 413 is
-		// already complaining about (#11482).
 		// (Named distinctly from the `compactionSettings` used further down in
 		// this function's later, unrelated threshold check.)
 		const payloadCompactionSettings = this.#compactionSettings;
@@ -4120,7 +4111,7 @@ export class SessionMaintenance {
 							"overflow",
 							payloadModel,
 							payloadCompactionSettings,
-							true,
+							excludeMediaForPayloadRejection,
 							this.#availability(),
 						)
 					)
@@ -5688,6 +5679,13 @@ export class SessionMaintenance {
 		return this.#model ? this.contextFitsModel(this.#model) : true;
 	}
 
+	#replayStillTooLarge(): boolean {
+		const model = this.#model;
+		if (model?.api !== "antigravity-acp") return false;
+		const messages = this.#messagesAsRead(this.#host.messages(), this.#host.sessionManager.getBranchView(), model);
+		return exceedsReplayTextLimit(convertToLlm(messages, model));
+	}
+
 	/**
 	 * Last-resort tiered reducer when {@link runAutoCompaction} would otherwise
 	 * dead-end. The summarizer cut at the only available turn boundary, but the
@@ -6607,6 +6605,7 @@ export class SessionMaintenance {
 			 * request (#11482).
 			 */
 			excludeMediaMethods?: boolean;
+			retryAfterPayloadRejection?: boolean;
 			/**
 			 * A bridge result the caller already claimed: commit it under its own method whatever the
 			 * configured order, with no fallback to another method if the commit fails.
@@ -6727,6 +6726,7 @@ export class SessionMaintenance {
 
 		const effectiveSettings = resolveMethodSettings(compactionSettings, method);
 		const fallbackFromShake = options.fallbackFromShake === true;
+		const checkReplay = options.retryAfterPayloadRejection === true && !options.excludeMediaMethods;
 		// Shake and Spotlight trim inline (no remote summary LLM). If they cannot
 		// recover enough context, resume from the next configured method instead of
 		// hardcoding a context-full summary.
@@ -6735,6 +6735,7 @@ export class SessionMaintenance {
 				method,
 				reason,
 				willRetry,
+				checkReplay,
 				generation,
 				shouldAutoContinue,
 				terminalTextAnswer,
@@ -6759,6 +6760,7 @@ export class SessionMaintenance {
 			const outcome = await this.#runAutoSmolscan(
 				reason,
 				willRetry,
+				checkReplay,
 				generation,
 				shouldAutoContinue,
 				terminalTextAnswer,
@@ -6824,6 +6826,7 @@ export class SessionMaintenance {
 					fromExtension: false,
 					codexCompaction: armedSpec.codexCompaction,
 					method: armedSpec.method,
+					checkReplay,
 					providerReplayThroughEntryId:
 						armedSpec.result.providerReplayThroughEntryId ??
 						(armedSpec.result.preserveData?.openaiRemoteCompaction ||
@@ -7644,6 +7647,7 @@ export class SessionMaintenance {
 				action,
 				reason,
 				willRetry,
+				checkReplay,
 				generation,
 				shouldAutoContinue,
 				terminalTextAnswer,
@@ -7740,6 +7744,7 @@ export class SessionMaintenance {
 		action: "context-full" | "handoff" | "snapcompact" | "remote" | "smolscan";
 		reason: "overflow" | "threshold" | "idle" | "incomplete";
 		willRetry: boolean;
+		checkReplay: boolean;
 		generation: number;
 		shouldAutoContinue: boolean;
 		terminalTextAnswer: boolean;
@@ -7831,6 +7836,7 @@ export class SessionMaintenance {
 		// too little for that path to proceed is a dead-end: warn once so the user
 		// understands why maintenance paused instead of silently looping.
 		let noProgressDeadEnd = false;
+		let replayTooLarge = false;
 		let retryFits = false;
 		let hasHeadroom = false;
 		// The committed entry already counts the context it commits; only a rescue tier changes that context.
@@ -7852,9 +7858,10 @@ export class SessionMaintenance {
 					hasProgress: () => this.#compactionCreatedRetryFit(),
 				});
 			}
-			if (!retryFits) {
-				noProgressDeadEnd = true;
-			}
+			// Dropping archive frames cannot shrink agy's text. Check the kept tail after token rescue.
+			replayTooLarge = retryFits && args.checkReplay && this.#replayStillTooLarge();
+			if (replayTooLarge) retryFits = false;
+			if (!retryFits) noProgressDeadEnd = true;
 		} else if (reason !== "idle") {
 			// Mirror the shake recovery-band check: only auto-continue when compaction
 			// landed residual context under `COMPACTION_RECOVERY_BAND × threshold`.
@@ -7891,7 +7898,11 @@ export class SessionMaintenance {
 				await this.#host.sessionManager.rewriteEntries();
 			}
 		}
-		const deadEndWarning = noProgressDeadEnd ? this.#compactionDeadEndWarning("clear large tool output") : undefined;
+		const deadEndWarning = replayTooLarge
+			? "The compacted history still exceeds the Antigravity CLI replay limit. Keep less recent history or start a new session."
+			: noProgressDeadEnd
+				? this.#compactionDeadEndWarning("clear large tool output")
+				: undefined;
 		if (deadEndWarning) {
 			// Stamp the divider: the compaction bar badges the dead-end and
 			// carries the full warning in its ctrl+o detail, so the pause
@@ -7906,7 +7917,10 @@ export class SessionMaintenance {
 			}
 		}
 
-		await emitAuto({ type: "auto_compaction_end", action, result, aborted: false, willRetry }, detachPostCommit);
+		await emitAuto(
+			{ type: "auto_compaction_end", action, result, aborted: false, willRetry: willRetry && !replayTooLarge },
+			detachPostCommit,
+		);
 
 		if (retryFits) {
 			this.#host.scheduleAgentContinue({
@@ -8001,6 +8015,7 @@ export class SessionMaintenance {
 	async #runAutoSmolscan(
 		reason: "overflow" | "threshold" | "idle" | "incomplete",
 		willRetry: boolean,
+		checkReplay: boolean,
 		generation: number,
 		autoContinue: boolean,
 		terminalTextAnswer: boolean,
@@ -8056,6 +8071,7 @@ export class SessionMaintenance {
 				action: "smolscan",
 				reason,
 				willRetry,
+				checkReplay,
 				generation,
 				shouldAutoContinue: autoContinue,
 				terminalTextAnswer,
@@ -8100,6 +8116,7 @@ export class SessionMaintenance {
 		action: "shake" | "spotlight",
 		reason: "overflow" | "threshold" | "idle" | "incomplete",
 		willRetry: boolean,
+		checkReplay: boolean,
 		generation: number,
 		autoContinue: boolean,
 		terminalTextAnswer: boolean,
@@ -8197,7 +8214,8 @@ export class SessionMaintenance {
 				spotlightFailed ||
 				(reason === "idle" && !reclaimed) ||
 				(reason !== "idle" && ((reason === "overflow" && !reclaimed) || stillOverThreshold));
-			if (shouldFallBack) {
+			const replayTooLarge = !shouldFallBack && checkReplay && this.#replayStillTooLarge();
+			if (shouldFallBack || replayTooLarge) {
 				const label = action === "spotlight" ? "Auto-spotlight" : "Auto-shake";
 				// Auth/privilege skips (missing Stencil login, 403 waitlisted/forbidden, offline policy)
 				// advance quietly to the next method without warning spam, matching how `find` skips Spotlight.
@@ -8205,9 +8223,11 @@ export class SessionMaintenance {
 					? undefined
 					: spotlightFailed
 						? `${label} unavailable (${result.spotlightFallbackCause ?? "error"}); trying the next preferred compaction method.`
-						: reclaimed
-							? `${label} reclaimed ~${result.tokensFreed} tokens but context is still above the threshold; trying the next preferred compaction method.`
-							: `${label} found nothing eligible to drop; trying the next preferred compaction method.`;
+						: replayTooLarge
+							? `${label} left the replay above the Antigravity CLI text limit; trying the next preferred compaction method.`
+							: reclaimed
+								? `${label} reclaimed ~${result.tokensFreed} tokens but context is still above the threshold; trying the next preferred compaction method.`
+								: `${label} found nothing eligible to drop; trying the next preferred compaction method.`;
 				await emitAuto(
 					{
 						type: "auto_compaction_end",

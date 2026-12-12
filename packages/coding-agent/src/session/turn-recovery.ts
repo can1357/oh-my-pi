@@ -384,6 +384,7 @@ export interface TurnRecoveryHost {
 			/** Skip `snapcompact` — a byte/payload-limit 413 recovery must not
 			 *  retry with an even larger, media-heavy request (#11482). */
 			excludeMediaMethods?: boolean;
+			retryAfterPayloadRejection?: boolean;
 		},
 	): Promise<RecoveryCompactionResult>;
 	shakeForRequestBodyReadTimeout(generation: number): Promise<boolean>;
@@ -1552,6 +1553,7 @@ export class TurnRecovery {
 			triggerContextTokens: options.triggerContextTokens,
 			phase: "mid_turn",
 			excludeMediaMethods: options.excludeMediaMethods,
+			retryAfterPayloadRejection: AIError.isPayloadRejection(assistantMessage),
 		});
 		const compactionEntryAfter = getLatestCompactionEntry(this.#host.sessionManager.getBranch());
 		if (result.historyRewritten !== true && compactionEntryAfter === compactionEntryBefore) {

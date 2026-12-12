@@ -76,6 +76,10 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 			return { kind: "resume", toolResult, input };
 		}
 	}
+	return restorePlan(messages) ?? { kind: "fresh", replay: [...messages] };
+}
+
+function restorePlan(messages: readonly Message[]): Extract<TurnPlan, { kind: "restore" }> | undefined {
 	for (let index = messages.length - 1; index >= 0; index--) {
 		const message = messages[index];
 		if (message?.role !== "assistant") continue;
@@ -90,7 +94,6 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 			replay: messages.slice(index + 1),
 		};
 	}
-	return { kind: "fresh", replay: [...messages] };
 }
 
 /** Fingerprint model-visible ordered content, excluding timestamps, usage and presentation metadata. */
@@ -153,14 +156,32 @@ function holds(entry: LedgerEntry, message: Message): boolean {
  * Reject oversized replay instead of letting agy silently truncate its tail.
  */
 export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
+	const blocks: ContentBlock[] = [];
+	const { bytes, inputBytes } = measureReplay(replay, blocks);
+	if (bytes > REPLAY_TEXT_LIMIT) {
+		const error = new Error(
+			`Antigravity CLI conversation replay is ${bytes} bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
+		);
+		// Compacting history cannot help if the new input alone exceeds agy's byte budget.
+		if (inputBytes > REPLAY_TEXT_LIMIT) throw error;
+		throw AIError.attach(error, AIError.create(AIError.Flag.PayloadRejected));
+	}
+	return blocks;
+}
+
+/** Check a rewritten transcript before retrying, allowing for a still-valid checkpoint prefix. */
+export function exceedsReplayTextLimit(messages: readonly Message[]): boolean {
+	return measureReplay(restorePlan(messages)?.replay ?? messages).bytes > REPLAY_TEXT_LIMIT;
+}
+
+function measureReplay(replay: readonly Message[], blocks?: ContentBlock[]): { bytes: number; inputBytes: number } {
 	let split = replay.length;
 	while (split > 0 && isInputMessage(replay[split - 1]!)) split--;
 	const hasToolTail = replay[split - 1]?.role === "toolResult";
-	const blocks: ContentBlock[] = [];
 	let bytes = 0;
 	let inputBytes = 0;
 	function append(block: ContentBlock): void {
-		blocks.push(block);
+		blocks?.push(block);
 		if (block.type !== "text") return;
 		const size = Buffer.byteLength(block.text, "utf8") + 2;
 		bytes += size;
@@ -218,15 +239,7 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 			for (const block of inputBlocks(message)) append(block);
 		}
 	}
-	if (bytes > REPLAY_TEXT_LIMIT) {
-		const error = new Error(
-			`Antigravity CLI conversation replay is ${bytes} bytes, above the ${REPLAY_TEXT_LIMIT}-byte limit. Compact the conversation or start a new session; the prompt was not sent.`,
-		);
-		// Compacting history cannot help if the new input alone exceeds agy's byte budget.
-		if (inputBytes > REPLAY_TEXT_LIMIT) throw error;
-		throw AIError.attach(error, AIError.create(AIError.Flag.PayloadRejected));
-	}
-	return blocks;
+	return { bytes, inputBytes };
 }
 
 /** Supply the actual delayed result only after agy's old prompt has confirmed cancellation. */
