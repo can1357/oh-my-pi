@@ -403,6 +403,7 @@ class RemoteUsage
 			clientSummary: "callSync",
 			providerFor: "callSync",
 			authRejection: "callSync",
+			unavailableDetail: "callSync",
 			reportingModelIds: "callSync",
 			setRefreshInterval: "notify",
 			removeProvider: "notify",

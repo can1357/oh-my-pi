@@ -152,3 +152,61 @@ it.each([undefined, "Team Org"])("shows the active org suffix only when present 
 	const marker = text.split("\n").find(line => line.includes("in use by this session"));
 	expect(marker?.trim()).toBe(`in use by this session: ${email}${orgName ? ` (${orgName})` : ""}`);
 });
+
+describe("renderUsageReports per-account remaining % and Ultra unavailable detail (#5770, #22437)", () => {
+	it("renders per-account remaining % inline on the existing bar row without adding extra lines", () => {
+		const reports: UsageReport[] = [
+			report("anthropic", "alice@example.test", [limit("5 Hour", "5h", 5 * HOUR, 0.18)]),
+			report("anthropic", "bob@example.test", [limit("5 Hour", "5h", 5 * HOUR, 0.92)]),
+		];
+		const text = render(reports, 120);
+		const lines = text.split("\n");
+		const header = lines.findIndex(line => line.includes("5 Hour"));
+		expect(header).toBeGreaterThanOrEqual(0);
+		const [titleRow, accountRow, barRow] = lines.slice(header, header + 3);
+		expect(titleRow).toContain("5 Hour");
+		expect(accountRow).toContain("alice@example.test");
+		expect(accountRow).toContain("bob@example.test");
+		expect(barRow).toContain("82% left");
+		expect(barRow).toContain("8% left");
+		expect(barRow).toContain("45% free");
+	});
+
+	it("distinguishes Google AI Ultra empty 200 {} from HTTP 503 and fallback unavailable accounts", () => {
+		const rendered = stripVTControlCharacters(
+			renderUsageReports(
+				[],
+				currentTheme(),
+				NOW,
+				120,
+				undefined,
+				[],
+				[
+					{
+						provider: "google-ai-ultra",
+						label: "empty@example.test",
+						detail: {
+							code: "empty-payload",
+							httpStatus: 200,
+							reason: "Empty quota payload (HTTP 200 {}): account has no active AI Ultra quota data",
+						},
+					},
+					{
+						provider: "google-ai-ultra",
+						label: "error@example.test",
+						detail: { code: "http-error", httpStatus: 503, reason: "HTTP 503" },
+					},
+					{
+						provider: "google-ai-ultra",
+						label: "unknown@example.test",
+					},
+				],
+			),
+		);
+		expect(rendered).toContain(
+			"empty@example.test — Empty quota payload (HTTP 200 {}): account has no active AI Ultra quota data",
+		);
+		expect(rendered).toContain("error@example.test — HTTP 503 (usage endpoint error)");
+		expect(rendered).toContain("unknown@example.test — Usage temporarily unavailable");
+	});
+});

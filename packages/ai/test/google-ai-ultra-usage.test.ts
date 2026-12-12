@@ -1,6 +1,6 @@
 import { describe, expect, it } from "bun:test";
 import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
-import type { UsageFetchParams, UsageStatus } from "@oh-my-pi/pi-ai/usage";
+import type { UsageFetchParams, UsageStatus, UsageUnavailableDetail } from "@oh-my-pi/pi-ai/usage";
 import { googleAiUltraRankingStrategy, googleAiUltraUsageProvider } from "@oh-my-pi/pi-ai/usage/google-ai-ultra";
 import { USER_AGENT } from "@oh-my-pi/pi-utils";
 
@@ -117,4 +117,38 @@ describe("Google AI Ultra plan usage", () => {
 	])("reports unavailable instead of blocking the account on %s", async (_name, fetch) => {
 		expect(await googleAiUltraUsageProvider.fetchUsage(params, { fetch })).toBeNull();
 	});
+
+	it.each<[string, FetchImpl, Partial<UsageUnavailableDetail>]>([
+		[
+			"200 {} empty payload",
+			async () => Response.json({}),
+			{
+				code: "empty-payload",
+				httpStatus: 200,
+				reason: "Empty quota payload (HTTP 200 {}): account has no active AI Ultra quota data",
+			},
+		],
+		["HTTP 503", async () => Response.json({}, { status: 503 }), { code: "http-error", httpStatus: 503 }],
+		["HTTP 401", async () => Response.json({}, { status: 401 }), { code: "auth-rejected", httpStatus: 401 }],
+		["malformed JSON", async () => new Response("broken", { status: 200 }), { code: "parse-error", httpStatus: 200 }],
+		[
+			"network error",
+			async () => {
+				throw new TypeError("offline");
+			},
+			{ code: "network-error", reason: "offline" },
+		],
+	])(
+		"emits structured unavailable detail via ctx.onUnavailable on %s while returning null",
+		async (_name, fetch, expected) => {
+			const details: UsageUnavailableDetail[] = [];
+			const report = await googleAiUltraUsageProvider.fetchUsage(params, {
+				fetch,
+				onUnavailable: detail => details.push(detail),
+			});
+			expect(report).toBeNull();
+			expect(details).toHaveLength(1);
+			expect(details[0]).toMatchObject(expected);
+		},
+	);
 });

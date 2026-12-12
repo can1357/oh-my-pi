@@ -35,7 +35,13 @@ function modelShares(items: unknown): UsageModelShare[] | undefined {
 
 async function fetchGoogleAiUltraUsage(params: UsageFetchParams, ctx: UsageFetchContext): Promise<UsageReport | null> {
 	const { accessToken, accountId, email } = params.credential;
-	if (params.provider !== PROVIDER || params.credential.type !== "oauth" || !accessToken) return null;
+	if (params.provider !== PROVIDER || params.credential.type !== "oauth" || !accessToken) {
+		ctx.onUnavailable?.({
+			code: "unsupported",
+			reason: "Google AI Ultra usage requires an OAuth access token",
+		});
+		return null;
+	}
 	try {
 		const origin = params.baseUrl ? new URL(params.baseUrl).origin : DEFAULT_ORIGIN;
 		const response = await ctx.fetch(`${origin}/v1alpha:getUsagePerUserQuota`, {
@@ -44,13 +50,42 @@ async function fetchGoogleAiUltraUsage(params: UsageFetchParams, ctx: UsageFetch
 		});
 		if (!response.ok) {
 			ctx.logger?.warn("Google AI Ultra usage fetch failed", { status: response.status });
+			ctx.onUnavailable?.({
+				code: response.status === 401 || response.status === 403 ? "auth-rejected" : "http-error",
+				httpStatus: response.status,
+				reason: `HTTP ${response.status}`,
+			});
 			return null;
 		}
-		const body: unknown = await response.json();
-		if (!isRecord(body)) return null;
+		let body: unknown;
+		try {
+			body = await response.json();
+		} catch (error) {
+			ctx.onUnavailable?.({
+				code: "parse-error",
+				httpStatus: response.status,
+				reason: error instanceof Error ? error.message : String(error),
+			});
+			return null;
+		}
+		if (!isRecord(body)) {
+			ctx.onUnavailable?.({
+				code: "empty-payload",
+				httpStatus: response.status,
+				reason: "Empty quota payload (HTTP 200 {}): account has no active AI Ultra quota data",
+			});
+			return null;
+		}
 		// Missing is unavailable, not an exhausted account. Only an explicit zero gates every model.
 		const remaining = percentTenths(body.remainingPercentage);
-		if (remaining === undefined) return null;
+		if (remaining === undefined) {
+			ctx.onUnavailable?.({
+				code: "empty-payload",
+				httpStatus: response.status,
+				reason: "Empty quota payload (HTTP 200 {}): account has no active AI Ultra quota data",
+			});
+			return null;
+		}
 		const amount = percentUsageAmount((1000 - remaining) / 10);
 		const resetsAt = parseIsoTimestamp(body.resetTime);
 		const modelUsages = remaining < 1000 ? modelShares(body.modelUsages) : undefined;
@@ -73,6 +108,10 @@ async function fetchGoogleAiUltraUsage(params: UsageFetchParams, ctx: UsageFetch
 	} catch (error) {
 		ctx.logger?.warn("Google AI Ultra usage request failed", {
 			error: error instanceof Error ? error.name : "unknown",
+		});
+		ctx.onUnavailable?.({
+			code: "network-error",
+			reason: error instanceof Error ? error.message : String(error),
 		});
 		return null;
 	}

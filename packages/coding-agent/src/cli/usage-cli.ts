@@ -77,9 +77,10 @@ import {
 import {
 	accountIdentityLabel,
 	collectStoredAccounts,
-	usageAuthRejectedHint,
 	collectUnreportedAccounts,
+	formatUsageUnavailableReason,
 	selectReportableAccounts,
+	usageAuthRejectedHint,
 	type UsageAccountIdentity,
 } from "../slash-commands/helpers/usage-accounts";
 
@@ -995,10 +996,13 @@ export function formatUsageBreakdown(
 		for (const account of providerUnreported) {
 			const label = accountIdentityLabel(account, redaction);
 			const rejected = usageAuthRejectedHint(account);
+			const detailText = rejected ? undefined : formatUsageUnavailableReason(account.usageUnavailable);
 			lines.push(
 				rejected
 					? `  ${chalk.red(`${currentTheme().symbols.symbol("status.warning")} ${label} — ${rejected}`)}`
-					: `  ${chalk.dim("○")} ${chalk.dim(`${label} — ${usageUnavailable(provider)}`)}`,
+					: detailText
+						? `  ${chalk.yellow(`${currentTheme().symbols.symbol("status.warning")} ${label} — ${detailText}`)}`
+						: `  ${chalk.dim("○")} ${chalk.dim(`${label} — ${usageUnavailable(provider)}`)}`,
 			);
 			if (policyOptions && account.type === "oauth" && policyProviders.has(provider)) {
 				lines.push(
