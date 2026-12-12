@@ -221,7 +221,7 @@ describe("runRootCommand — cross-project --resume", () => {
 
 	it.each([
 		["the open", 1],
-		["the switch", 2],
+		["the switch", 3],
 	] as const)(
 		"stays in an explicit --cwd when access to the recorded directory returns before %s",
 		async (_name, denials) => {

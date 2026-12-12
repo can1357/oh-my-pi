@@ -6,7 +6,7 @@ import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { AudioContent, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { getModelPricingStatus, modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
-import { ensureSqliteLockShim, errorMessage, isEisdir, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
+import { ensureSqliteLockShim, errorMessage, isEisdir, isEnoent, isEnotdir, isFsError } from "@oh-my-pi/pi-utils";
 import { bindAgentMesh } from "./irc/mesh";
 import {
 	APP_NAME,
@@ -1091,7 +1091,7 @@ async function assertResumeMatchesExplicitCwd(
 
 /**
  * Whether two paths name one directory: the same spelling, or the same device and inode (a symlink,
- * letter case on a case-insensitive volume). A path that is gone names no directory.
+ * letter case on a case-insensitive volume). A path that cannot be read (gone, permission revoked) is not proven the same.
  */
 async function isSameDirectory(a: string, b: string): Promise<boolean> {
 	if (path.resolve(a) === path.resolve(b)) return true;
@@ -1099,7 +1099,7 @@ async function isSameDirectory(a: string, b: string): Promise<boolean> {
 	try {
 		stats = await Promise.all([fsSync.promises.stat(a, { bigint: true }), fsSync.promises.stat(b, { bigint: true })]);
 	} catch (err) {
-		if (isEnoent(err) || isEnotdir(err)) return false;
+		if (isFsError(err)) return false;
 		throw err;
 	}
 	const [statA, statB] = stats;
@@ -2156,8 +2156,7 @@ export async function runRootCommand(
 		);
 		const autoResumed = !explicitSessionSelection && parsedArgs.continue === true;
 
-		const noticeStayed = (target: string) => {
-			const notice = `Could not switch to resumed project ${target}; staying in ${cwd}.`;
+		const warnBeforeSession = (notice: string) => {
 			if (isInteractive) notifs.push({ kind: "warn", message: notice });
 			else writeStartupNotice(parsedArgs, `${chalk.yellow(notice)}\n`);
 		};
@@ -2171,7 +2170,9 @@ export async function runRootCommand(
 				manager,
 			);
 			cwd = resumedProject.cwd;
-			if (resumedProject.chdirFailed) noticeStayed(resumedProject.chdirFailed);
+			if (resumedProject.chdirFailed) {
+				warnBeforeSession(`Could not switch to resumed project ${resumedProject.chdirFailed}; staying in ${cwd}.`);
+			}
 			if (cwd !== previousCwd) {
 				// Keep session construction on the destination even past an explicit --cwd: the picker
 				// and imports may choose another project's session (`--resume <id>` refuses a mismatch).
@@ -2187,7 +2188,7 @@ export async function runRootCommand(
 				await adoptResumedProject(sessionManager, openedCwd);
 			} else {
 				sessionManager.setCwdWithoutRelocation(cwd);
-				noticeStayed(openedCwd);
+				warnBeforeSession(`Resumed session opened in ${openedCwd}; staying in --cwd ${cwd}.`);
 			}
 		} else if ((typeof parsedArgs.resume === "string" || foreignSource) && sessionManager && !parsedArgs.noSession) {
 			await adoptResumedProject(sessionManager, sessionManager.getRecordedCwd() ?? sessionManager.getCwd());
