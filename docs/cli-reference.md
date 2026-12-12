@@ -70,7 +70,7 @@ Argument handling:
 
 | Flag                  | Description                                                                                  |
 | --------------------- | -------------------------------------------------------------------------------------------- |
-| `--cwd <dir>`         | Directory to start in (overrides the launch cwd). With `--resume <id\|path>`, it must be the session's recorded directory, unless that directory is gone. |
+| `--cwd <dir>`         | Directory to start in (overrides the launch cwd). With `--resume <id\|path>`, it must be the session's recorded directory, unless that directory is gone or cannot be entered. |
 | `--add-dir <dir>`     | Add a workspace directory beyond the working directory (repeatable).                         |
 | `--allow-home`        | Allow starting in `~` without auto-switching to a temp dir.                                  |
 | `--profile <name>`    | Use an isolated profile for auth, sessions, settings, and caches.                            |

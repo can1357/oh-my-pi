@@ -12,7 +12,7 @@
 - In Tern, `/tan` shows its card as soon as you send it, with animated dots until the tangent is named, instead of "Naming background tan…" and "Dispatched background tan …" lines in chat.
 - `omp usage` and `/usage` now show one Google AI Ultra monthly allowance and list each model's share below it. The status line shows the account total.
 - `/fast` and `/ultrafast` autocomplete now indicate when the current model has no matching speed tier
-- `omp --resume <id> --cwd <dir>` now fails when the session was recorded in another directory that still exists, instead of quietly working in that directory. The error suggests `--fork <id> --cwd <dir>` to continue the conversation there. `--fork` is now listed in `omp --help`.
+- `omp --resume <id> --cwd <dir>` now fails when the session was recorded in another directory that still exists, instead of quietly working in that directory. The error suggests `--fork <id>` with the same `--cwd` to continue the conversation there. `--fork` is now listed in `omp --help`.
 - Switching models with `/switch` or Alt+P now applies immediately, even when the context exceeds the new model's window. Compaction runs before your next message, starting with spotlight → shake (even below the idle compaction threshold when the new model would compact anyway), and you can dismiss it from the composer. Cancelling compaction no longer cancels the switch.
 
 ### Fixed

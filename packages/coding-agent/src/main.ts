@@ -5,10 +5,11 @@ import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
 import type { AudioContent, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { getModelPricingStatus, modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
-import { ensureSqliteLockShim, errorMessage, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
+import { ensureSqliteLockShim, errorMessage, isEisdir, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
 import { bindAgentMesh } from "./irc/mesh";
 import {
 	APP_NAME,
+	directoryIsEnterable,
 	directoryIsMissing,
 	getAgentDir,
 	getLogPath,
@@ -136,7 +137,8 @@ import {
 	type SessionInfo,
 } from "./session/session-listing";
 import { ForkSourceNotFoundError, SessionManager, SessionMoveRefusedError } from "./session/session-manager";
-import { sessionDirForCwd } from "./session/session-paths";
+import { readSessionHeaderPrefix } from "./session/session-header-id";
+import { readCwdIdentity, sessionDirForCwd } from "./session/session-paths";
 import { forkIfMovedAway } from "./session/session-transfer";
 import { shouldShowStartupSplash } from "./startup-splash";
 import { startParentWatchdog } from "./subprocess/parent-watchdog";
@@ -1067,9 +1069,9 @@ export async function normalizeSessionIdArg(parsed: Args, cwd: string): Promise<
 }
 
 /**
- * Refuses to resume a session recorded in an existing directory other than an explicit `--cwd`:
+ * Refuses to resume a session recorded in an enterable directory other than an explicit `--cwd`:
  * startup would move into the recorded directory and leave `--cwd` unused. A recorded directory
- * that is gone keeps its own handling (move prompt, stranded worktree).
+ * that is gone or cannot be entered keeps its own handling (move prompt, launch-cwd fallback).
  */
 async function assertResumeMatchesExplicitCwd(
 	sessionArg: string,
@@ -1077,12 +1079,25 @@ async function assertResumeMatchesExplicitCwd(
 	explicitCwd: string | undefined,
 ): Promise<void> {
 	if (!explicitCwd || !recordedCwd) return;
-	if (normalizePathForComparison(recordedCwd) === normalizePathForComparison(explicitCwd)) return;
-	if (await directoryIsMissing(recordedCwd)) return;
+	if (!(await directoryIsEnterable(recordedCwd))) return;
+	// One directory under two spellings (a symlink, letter case on a case-insensitive volume) is a match.
+	const recorded = readCwdIdentity(recordedCwd);
+	const explicit = readCwdIdentity(explicitCwd);
+	if (recorded && explicit && recorded.dev === explicit.dev && recorded.ino === explicit.ino) return;
 	throw new SessionResolutionError(
 		`Session "${sessionArg}" was recorded in ${recordedCwd}, not in --cwd ${explicitCwd}.`,
-		`Drop --cwd to resume it in ${recordedCwd}, or use --fork ${sessionArg} to continue it as a new session in ${explicitCwd}.`,
+		`Drop --cwd to resume it in ${recordedCwd}, or use --fork ${sessionArg} with --cwd ${explicitCwd} to continue it as a new session there.`,
 	);
+}
+
+/** The cwd in a session file's header; `undefined` for a missing file, which the open reports as not found. */
+async function readRecordedCwd(sessionPath: string): Promise<string | undefined> {
+	try {
+		return (await readSessionHeaderPrefix(sessionPath))?.header.cwd;
+	} catch (err) {
+		if (isEnoent(err) || isEnotdir(err) || isEisdir(err)) return undefined;
+		throw err;
+	}
 }
 
 /**
@@ -1396,8 +1411,8 @@ export async function createSessionManager(
 			const continuation = await findSessionContinuation(sessionArg);
 			// Only an explicit --cwd pays for reading the header before the open.
 			if (parsed.cwd) {
-				const recorded = continuation?.session ?? (await readSessionInfo(sessionArg));
-				await assertResumeMatchesExplicitCwd(sessionArg, recorded?.cwd, parsed.cwd);
+				const recordedCwd = continuation ? continuation.session.cwd : await readRecordedCwd(sessionArg);
+				await assertResumeMatchesExplicitCwd(sessionArg, recordedCwd, parsed.cwd);
 			}
 			if (continuation) options.onSessionContinuation?.(continuation);
 			let manager: SessionManager;
