@@ -424,6 +424,12 @@ export class ExtensionUiController {
 			getSystemPrompt: () => session.systemPrompt,
 			getSkills: () => session.skills,
 			setSkillHidden: (name, hidden) => session.setSkillHidden(name, hidden),
+			getTodoPhases: () => session.getTodoPhases(),
+			commitTodoPhases: phases => {
+				session.commitTodoPhases(phases);
+				// The HUD shows the viewed agent's list; a subagent view keeps its own.
+				if (this.ctx.viewSession === session) this.ctx.setTodos(session.getTodoPhases());
+			},
 			getContextBreakdown: () => computeSessionContextBreakdownWithSavings(session),
 			runEphemeralTurn: args => session.runEphemeralTurn(args),
 			startLive: options => this.ctx.startRemoteLive(options),
