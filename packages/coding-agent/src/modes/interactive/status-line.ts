@@ -1032,12 +1032,15 @@ export class SessionStatusLine implements StatusLineModel {
 		const sequence = ++this.#usageSequence;
 		const controller = new AbortController();
 		// At the deadline the next refresh may run; a late answer still applies unless a newer one did.
-		// A fetch for a superseded key frees the slot but leaves the new key's TTL unstarted.
+		// A fetch for a superseded key frees the slot but leaves the new key's TTL unstarted, and re-reads
+		// usage for the new key: the switch's own read found this fetch in flight. A turn that ended during
+		// the fetch re-reads too.
 		const release = (): void => {
 			if (this.#usageSequence !== sequence || !this.#usageInFlight) return;
 			this.#usageInFlight = false;
-			if (this.#usageKey === key) this.#usageFetchedAt = Date.now();
-			if (this.#usageAfterTurn) this.#usagePoll.set(this.#usagePoll.peek() + 1);
+			const current = this.#usageKey === key;
+			if (current) this.#usageFetchedAt = Date.now();
+			if ((!current || this.#usageAfterTurn) && !this.#disposed) this.#usagePoll.set(this.#usagePoll.peek() + 1);
 		};
 		const deadline = setTimeout(() => {
 			controller.abort();
