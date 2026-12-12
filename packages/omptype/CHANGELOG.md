@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed inconsistent `multipleOf` results and repeated getter reads after schema warm-up ([#21631](https://github.com/can1357/oh-my-pi/pull/21631) by [@dogac-fal](https://github.com/dogac-fal)).
+
 ## [19.4.2] - 2026-12-03
 
 ### Changed

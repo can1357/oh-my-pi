@@ -80,6 +80,38 @@ it("keeps object validation and morphs consistent across the lazy JIT swap", () 
 	parity(nested, { items: [], env: { X: "1" } }, { items: [{ id: 1 }], env: {} }, { items: [], env: { X: 2 } });
 });
 
+it.each([
+	["required property", () => type({ value: "number" })],
+	["optional property in a union", () => type({ "value?": "number" }).or("null")],
+] as const)("validates a getter's first value for a %s before and after warm-up", (_description, build) => {
+	const schema = build();
+	for (let i = 0; i < JIT; i++) {
+		let reads = 0;
+		const input = {
+			get value() {
+				return ++reads === 1 ? 1 : "not a number";
+			},
+		};
+		expect(schema(input)).not.toBeInstanceOf(OmpErrors);
+		expect(reads).toBe(1);
+	}
+});
+
+it("uses the same property snapshot for a check and its delete-undeclared output", () => {
+	const schema = type({ "+": "delete", value: "number" });
+	for (let i = 0; i < JIT; i++) {
+		let reads = 0;
+		const input = {
+			get value() {
+				return ++reads === 1 ? 1 : "not a number";
+			},
+			extra: true,
+		};
+		expect(schema(input)).toEqual({ value: 1 });
+		expect(reads).toBe(1);
+	}
+});
+
 it("keeps optional and defaulted tuples consistent across the lazy JIT swap", () => {
 	parity(["string", ["number", "?"]], ["x"], ["x", 1], ["x", 1, 2], [1]);
 	parity([["string", "=", "x"], "number = 1"], [], ["y"], ["y", 2], [1]);

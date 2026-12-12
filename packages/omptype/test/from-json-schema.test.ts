@@ -75,6 +75,24 @@ describe("fromJsonSchema", () => {
 		expectAllows(fromJsonSchema(false), [], ["anything"]);
 	});
 
+	it.each(["http://json-schema.org/draft-07/schema#", "https://json-schema.org/draft/2020-12/schema"])(
+		"applies the same integer and fractional multipleOf rules before and after warm-up (%s)",
+		$schema => {
+			const whole = fromJsonSchema({ $schema, multipleOf: 1 });
+			const decimal = fromJsonSchema({ $schema, multipleOf: 0.0001 });
+			const assertDivisibility = () => {
+				expectAllows(whole, [0, -2, 1], [1 + Number.EPSILON, 0.5]);
+				expectAllows(decimal, [0.0075], [0.00755]);
+			};
+			assertDivisibility();
+			for (let i = 0; i < 70; i++) {
+				whole.allows(1);
+				decimal.allows(0.0075);
+			}
+			assertDivisibility();
+		},
+	);
+
 	it("asserts formats only when given a check, and always validates patterns", () => {
 		const schema = { type: "string", format: "email" };
 		expectAllows(fromJsonSchema(schema), ["nope"]);
