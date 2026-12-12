@@ -27,6 +27,7 @@ import {
 	toolWireSchema,
 	withRequestServiceTier,
 	type UserMessage,
+	type VideoDataContent,
 	type VideoReferenceContent,
 	type VideoMetadataWireOutput,
 	type VideoReadFrameOptions,
@@ -678,7 +679,9 @@ const EMPTY_ERROR_TOOL_RESULT_TEXT = "Tool failed with no output.";
 
 function hasSubstantiveToolResultContent(content: AgentToolResult["content"]): boolean {
 	for (const block of content) {
-		if (block.type === "image" || block.type === "audio" || block.type === "video") return true;
+		if (block.type === "image" || block.type === "audio" || block.type === "video" || block.type === "video_data") {
+			return true;
+		}
 		if (block.type === "text" && block.text.trim().length > 0) return true;
 	}
 	return false;
@@ -741,6 +744,12 @@ function coerceToolResult(raw: unknown): { result: AgentToolResult<unknown>; mal
 			typeof (block as { mimeType?: unknown }).mimeType === "string"
 		) {
 			content.push(block as VideoReferenceContent);
+		} else if (
+			block.type === "video_data" &&
+			typeof (block as { data?: unknown }).data === "string" &&
+			typeof (block as { mimeType?: unknown }).mimeType === "string"
+		) {
+			content.push(block as VideoDataContent);
 		} else {
 			invalidBlocks++;
 		}
@@ -2291,11 +2300,8 @@ function openLiveSteering(
 			const userMessages: UserMessage[] = [];
 			for (const message of converted) {
 				if (message.role !== "user") return undefined;
-				// Media waits for the next request: its budgets (images, decoded audio) apply to the whole context there.
-				if (
-					typeof message.content !== "string" &&
-					message.content.some(part => part.type === "image" || part.type === "audio")
-				) {
+				// Media waits for the next request: its budgets (images, audio, video) apply to the whole context there.
+				if (typeof message.content !== "string" && message.content.some(part => part.type !== "text")) {
 					return undefined;
 				}
 				userMessages.push(message);

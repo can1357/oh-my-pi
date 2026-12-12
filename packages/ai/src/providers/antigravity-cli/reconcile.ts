@@ -200,7 +200,10 @@ export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
 							blocks.push({ type: "text", text: part.text });
 							break;
 						case "image":
-							blocks.push({ type: "image", data: part.data, mimeType: part.mimeType });
+						case "audio":
+						case "video":
+						case "video_data":
+							blocks.push(...contentBlocks([part]));
 							break;
 						case "thinking":
 							blocks.push({ type: "text", text: `<thinking>${part.thinking}</thinking>` });
@@ -325,8 +328,12 @@ function messageContent(message: Message): unknown {
 					switch (part.type) {
 						case "text":
 							return [{ type: part.type, text: part.text }];
+						// agy sees audio and video only as a note or preview, so the digest covers that, not the media bytes.
 						case "image":
-							return [{ type: part.type, data: part.data, mimeType: part.mimeType }];
+						case "audio":
+						case "video":
+						case "video_data":
+							return contentBlocks([part]);
 						case "thinking":
 							return [{ type: part.type, thinking: part.thinking }];
 						case "toolCall":
@@ -359,10 +366,16 @@ function ledgerParts(message: Message): LedgerPart[] {
 				parts.push({ type: "thinking", value: part.thinking });
 				break;
 			case "image":
-				parts.push({
-					type: "image",
-					value: new Bun.SHA256().update(part.mimeType).update("\n").update(part.data).digest("hex"),
-				});
+			case "audio":
+			case "video":
+			case "video_data":
+				for (const sent of flattenFallbackMediaBlocks([part])) {
+					if (sent.type === "text") parts.push({ type: "text", text: sent.text });
+					else {
+						const value = new Bun.SHA256().update(sent.mimeType).update("\n").update(sent.data).digest("hex");
+						parts.push({ type: "image", value });
+					}
+				}
 				break;
 			case "toolCall":
 				parts.push({

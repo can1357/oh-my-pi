@@ -55,7 +55,7 @@ import { recentActivityLine } from "../overlays/pickers/agent-hub-model";
 import type { HubRecentLine } from "../styles/pickers/agent-hub";
 import type { ToolTerm } from "../styles/tools/look";
 import type { ToolActivity, ToolPresenter, ToolResult, ToolView, ToolViewState } from "../tools/contract";
-import { defaultPresenter } from "../tools/default";
+import { defaultPresenter, formatMediaPlaceholder } from "../tools/default";
 import { mcpPresenter } from "../tools/mcp";
 import { toolPresenter } from "../tools/registry";
 import { attachedShellVisualization } from "../../tools/shell-viz";
@@ -94,13 +94,21 @@ export interface CompactRow {
  */
 export type ToolPresentation = "full" | "compact" | "concise" | "hidden" | { readonly compact: CompactRow };
 
-/** A tool result as the transcript receives it (images included). */
+/** A tool result as the transcript receives it (images, audio, and video included). */
 export interface ToolCallResult extends ToolResult {
 	readonly content: readonly {
 		readonly type: string;
 		readonly text?: string;
 		readonly data?: string;
 		readonly mimeType?: string;
+		readonly durationSeconds?: number;
+		readonly width?: number;
+		readonly height?: number;
+		readonly metadata?: {
+			readonly durationSeconds?: number;
+			readonly width?: number;
+			readonly height?: number;
+		};
 	}[];
 }
 
@@ -160,7 +168,11 @@ function resultOutput(result: ToolCallResult): string {
 	for (const block of result.content) {
 		if (block.type === "text" && block.text !== undefined) parts.push(block.text);
 	}
-	for (const block of result.content) if (block.type === "image") parts.push(imagePlaceholder(block));
+	for (const block of result.content) {
+		if (block.type === "image" || block.type === "audio" || block.type === "video" || block.type === "video_data") {
+			parts.push(mediaPlaceholder(block));
+		}
+	}
 	return parts.join("\n").trimEnd();
 }
 
@@ -804,6 +816,23 @@ function withImagesAsText(result: ToolCallResult): ToolCallResult {
 		block.type === "image" ? { type: "text", text: imagePlaceholder(block) } : block,
 	);
 	return { ...result, content };
+}
+
+/** Placeholder text for image, audio, or video tool result blocks. */
+export function mediaPlaceholder(block: {
+	readonly type: string;
+	readonly data?: string;
+	readonly mimeType?: string;
+	readonly durationSeconds?: number;
+	readonly width?: number;
+	readonly height?: number;
+	readonly metadata?: {
+		readonly durationSeconds?: number;
+		readonly width?: number;
+		readonly height?: number;
+	};
+}): string {
+	return formatMediaPlaceholder(block) ?? imagePlaceholder(block);
 }
 
 /** `[Image: [image/png] 1x1]`. */

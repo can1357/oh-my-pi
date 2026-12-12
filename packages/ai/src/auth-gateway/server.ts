@@ -41,6 +41,7 @@ import * as anthropicMessages from "../providers/anthropic-messages-server";
 import * as openaiChat from "../providers/openai-chat-server";
 import * as openaiResponses from "../providers/openai-responses-server";
 import * as piNative from "../providers/pi-native-server";
+import { sendsAudioInputOnWire, sendsVideoInputOnWire } from "../providers/vision-guard";
 import { completeSimple, streamSimple } from "../stream";
 import type { ResolvedApiKey } from "../auth-retry";
 import type { Api, AssistantMessage, AssistantMessageEventStream, Context, Model, SimpleStreamOptions } from "../types";
@@ -849,9 +850,21 @@ function* uniqueListedModels(opts: AuthGatewayRouteOptions): Generator<Model<Api
 		yield model;
 	}
 }
+/**
+ * The model's inputs minus audio/video its upstream transport would flatten to placeholders:
+ * a listed modality must reach the provider, not only parse at the gateway.
+ */
+function wireInputs(model: Model<Api>): Model<Api>["input"] {
+	return model.input.filter(
+		modality =>
+			(modality !== "audio" || sendsAudioInputOnWire(model)) &&
+			(modality !== "video" || sendsVideoInputOnWire(model)),
+	);
+}
+
 /** Gateway chat parsers only accept text, image, and audio until video transport lands. */
-function gatewayAdvertisedInputs(input: Model<Api>["input"]): ("text" | "image" | "audio")[] {
-	return input.filter(
+function gatewayAdvertisedInputs(model: Model<Api>): ("text" | "image" | "audio")[] {
+	return wireInputs(model).filter(
 		(modality): modality is "text" | "image" | "audio" =>
 			modality === "text" || modality === "image" || modality === "audio",
 	);
@@ -866,7 +879,7 @@ function handleModelsList(opts: AuthGatewayRouteOptions): Response {
 			owned_by: model.provider,
 			api: model.api,
 			display_name: model.name,
-			input_modalities: gatewayAdvertisedInputs(model.input),
+			input_modalities: gatewayAdvertisedInputs(model),
 		};
 		if (modelKind(model) !== "chat") row.kind = modelKind(model);
 		if (model.contextWindow != null) row.context_length = model.contextWindow;
@@ -879,11 +892,9 @@ function handleModelsList(opts: AuthGatewayRouteOptions): Response {
 
 /** `GET /v1/pi/models`: the `/v1/models` catalog as specs, from which pi-native clients build their rosters. */
 function handlePiNativeModelsList(opts: AuthGatewayRouteOptions): Response {
-	const models = [...uniqueListedModels(opts)].map(model => {
-		const spec = toPiNativeModelSpec(model);
-		return { ...spec, input: gatewayAdvertisedInputs(spec.input) };
-	});
-	const body: PiNativeModelsResponse = { models };
+	const body: PiNativeModelsResponse = {
+		models: [...uniqueListedModels(opts)].map(model => toPiNativeModelSpec({ ...model, input: wireInputs(model) })),
+	};
 	return json(200, body);
 }
 

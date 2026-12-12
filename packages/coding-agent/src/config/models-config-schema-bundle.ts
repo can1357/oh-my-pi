@@ -136,8 +136,6 @@ export const getModelsConfigSchemaBundle = once(() => {
 		"supportsSteering?": "boolean",
 		"uncachedInstructions?": "boolean",
 		"stripImageInput?": "boolean",
-		"stripAudioInput?": "boolean",
-		"stripVideoInput?": "boolean",
 		"openaiAudioInputFormat?": '"input-audio" | "audio-url"',
 		"openaiAudioFormats?": "string[]",
 		"openaiVideoInputFormat?": '"video-url" | "input-video-raw"',
