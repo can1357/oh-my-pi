@@ -150,13 +150,17 @@ fn state_enabled(states: StateSet) -> bool {
 const DISABLED: &str = "the element reports itself disabled, so nothing was sent: wait for it to \
                         become enabled, or do what enables it first";
 
+/// How long a press or value write waits for the element's states before it
+/// goes ahead without them, under the request's own deadline.
+const STATE_READ: Duration = Duration::from_millis(500);
+
 /// The states of an element still in its application: `None` when they
-/// cannot be read or include `Defunct` (Chrome reports only that for a node
-/// that left the page).
+/// cannot be read within [`STATE_READ`] or include `Defunct` (Chrome reports
+/// only that for a node that left the page).
 async fn live_states(accessible: &AccessibleProxy<'_>) -> Option<StateSet> {
-	accessible
-		.get_state()
+	tokio::time::timeout(STATE_READ, accessible.get_state())
 		.await
+		.ok()?
 		.ok()
 		.filter(|states| !states.contains(State::Defunct))
 }
@@ -5185,63 +5189,100 @@ mod tests {
 			assert!(performed(&log).is_empty());
 		}
 
-		/// A button reporting `states`.
-		struct Button(u64);
+		/// A slider that takes any write, reporting `states`; `None` never
+		/// answers the read.
+		struct Slider(Option<u64>);
 
 		#[interface(name = "org.a11y.atspi.Accessible")]
-		impl Button {
-			#[allow(clippy::unused_self, reason = "every fake button is a button")]
+		impl Slider {
+			#[allow(clippy::unused_self, reason = "every fake slider is a slider")]
 			fn get_role(&self) -> u32 {
-				Role::Button as u32
+				Role::Slider as u32
 			}
 
-			fn get_state(&self) -> Vec<u32> {
-				vec![self.0 as u32, (self.0 >> 32) as u32]
+			#[allow(clippy::unused_self, reason = "every fake slider has the same interfaces")]
+			fn get_interfaces(&self) -> Vec<&'static str> {
+				vec!["org.a11y.atspi.Accessible", "org.a11y.atspi.Action", "org.a11y.atspi.Value"]
+			}
+
+			async fn get_state(&self) -> Vec<u32> {
+				let Some(states) = self.0 else {
+					return std::future::pending().await;
+				};
+				vec![states as u32, (states >> 32) as u32]
+			}
+		}
+
+		struct SliderValue(Arc<Mutex<f64>>);
+
+		#[interface(name = "org.a11y.atspi.Value")]
+		impl SliderValue {
+			#[zbus(property)]
+			fn current_value(&self) -> f64 {
+				*self.0.lock().unwrap()
+			}
+
+			#[zbus(property)]
+			fn set_current_value(&self, value: f64) {
+				*self.0.lock().unwrap() = value;
 			}
 		}
 
 		#[test]
-		fn a_press_reaches_only_an_enabled_button_a_person_could_see() {
+		fn only_an_enabled_control_a_person_could_see_is_pressed_or_written() {
 			const ENABLED: u64 = State::Enabled as u64 | State::Sensitive as u64;
 			const VISIBLE: u64 = State::Visible as u64;
-			let button = AxHandle::AtSpi(ObjectRefOwned::from_static_str_unchecked(PEER, "/button"));
-			// Disabled; in a hidden part of a Qt window; scrolled out of view.
+			let slider = AxHandle::AtSpi(ObjectRefOwned::from_static_str_unchecked(PEER, "/slider"));
+			// Disabled; in a hidden part of a Qt window; scrolled out of view;
+			// states that never arrive.
 			for (states, refusal) in [
-				(VISIBLE | State::Showing as u64, Some("disabled")),
-				(ENABLED, Some("not shown")),
-				(ENABLED | VISIBLE, None),
+				(Some(VISIBLE | State::Showing as u64), Some("disabled")),
+				(Some(ENABLED), Some("not shown")),
+				(Some(ENABLED | VISIBLE), None),
+				(None, None),
 			] {
 				let log = ComboLog::default();
 				let served = log.clone();
-				let (mut ax, _server) = backend(HUNG_CALL_TIMEOUT, move |server| {
+				let value = Arc::new(Mutex::new(20.0));
+				let stored = value.clone();
+				let (mut ax, _server) = backend(Duration::from_secs(60), move |server| {
 					server
-						.serve_at("/button", Button(states))
+						.serve_at("/slider", Slider(states))
 						.unwrap()
-						.serve_at("/button", ComboAction {
+						.serve_at("/slider", SliderValue(stored))
+						.unwrap()
+						.serve_at("/slider", ComboAction {
 							names:   &["click"],
-							title:   "Save",
+							title:   "Slide",
 							applies: false,
 							log:     served,
 						})
 						.unwrap()
 				});
-				let pressed = ax.perform(&button, "press");
+				let pressed = ax.perform(&slider, "press");
 				let performed = log.performed.lock().unwrap().clone();
+				let wrote = ax.set_value(&slider, "50");
 				let Some(reason) = refusal else {
 					pressed.unwrap();
-					assert_eq!(performed, ["Save"]);
+					assert_eq!(performed, ["Slide"]);
+					wrote.unwrap();
+					assert_eq!(value.lock().unwrap().to_string(), "50");
 					continue;
 				};
 				let error = pressed.unwrap_err();
 				assert_eq!(error.code, ErrorCode::AxFailed, "{}", error.message);
 				assert!(error.message.contains(reason), "{}", error.message);
 				assert!(performed.is_empty());
-				// A value write is refused too; a named action still goes.
+				// A hidden control's value is written, a disabled one's is not;
+				// a named action goes to both.
 				if reason == "disabled" {
-					assert_eq!(error.message, ax.set_value(&button, "x").unwrap_err().message);
-					ax.perform(&button, "click").unwrap();
-					assert_eq!(*log.performed.lock().unwrap(), ["Save"]);
+					assert_eq!(wrote.unwrap_err().message, error.message);
+					assert_eq!(value.lock().unwrap().to_string(), "20");
+				} else {
+					wrote.unwrap();
 				}
+				ax.perform(&slider, "click").unwrap();
+				assert_eq!(*log.performed.lock().unwrap(), ["Slide"]);
 			}
 		}
 	}
