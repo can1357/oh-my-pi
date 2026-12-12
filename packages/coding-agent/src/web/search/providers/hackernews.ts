@@ -11,7 +11,7 @@ import { formatQuery, parseSearchQuery, type QuerySyntax, type StructuredQuery }
 import { SearchProviderError, type SearchResponse, type SearchSource } from "../types";
 import { clampNumResults, dateToAgeSeconds, recencyAfterDate } from "../utils";
 import type { SearchParams } from "./base";
-import { SearchProvider } from "./base";
+import { KeylessSearchProvider } from "./base";
 import { classifyProviderHttpError, normalizeSearchText, readLimitedText, withHardTimeout } from "./utils";
 
 /** Relevance-ranked endpoint; ties break on points, then comment count. */
@@ -193,17 +193,9 @@ export async function searchHackerNews(params: SearchParams): Promise<SearchResp
 }
 
 /** Search provider for Hacker News stories and comments (HN Search API, no API key). */
-export class HackerNewsProvider extends SearchProvider {
+export class HackerNewsProvider extends KeylessSearchProvider {
 	readonly id = "hackernews";
 	readonly label = "Hacker News";
-
-	isAvailable(): boolean {
-		return true;
-	}
-
-	override isKeyless(): boolean {
-		return true;
-	}
 
 	search(params: SearchParams): Promise<SearchResponse> {
 		return searchHackerNews(params);

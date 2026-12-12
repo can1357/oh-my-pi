@@ -1,11 +1,10 @@
-import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import type { SearchResponse, SearchSource } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
 import type { QuerySyntax } from "../query";
 import { formatScraperQuery, parseSearchQuery } from "../query";
 import { clampNumResults, dateToAgeSeconds } from "../utils";
 import type { SearchParams } from "./base";
-import { SearchProvider } from "./base";
+import { KeylessSearchProvider } from "./base";
 import { browserFetch } from "./browser-page";
 import { classifyProviderHttpError, withHardTimeout } from "./utils";
 
@@ -365,21 +364,9 @@ export async function searchDuckDuckGo(params: SearchParams): Promise<SearchResp
 }
 
 /** Search provider for DuckDuckGo (no API key required). */
-export class DuckDuckGoProvider extends SearchProvider {
+export class DuckDuckGoProvider extends KeylessSearchProvider {
 	readonly id = "duckduckgo";
 	readonly label = "DuckDuckGo";
-
-	isAvailable(_authStorage: AuthStorage): boolean {
-		return true;
-	}
-
-	override isExplicitlyAvailable(_authStorage: AuthStorage): boolean {
-		return true;
-	}
-
-	override isKeyless(): boolean {
-		return true;
-	}
 
 	search(params: SearchParams): Promise<SearchResponse> {
 		return searchDuckDuckGo(params);

@@ -1,11 +1,10 @@
-import type { AuthStorage } from "@oh-my-pi/pi-ai";
 import { type Element, parseHTML } from "@oh-my-pi/pi-utils/dom";
 import type { SearchResponse } from "../types";
 import { SearchProviderError } from "../../../web/search/types";
 import { formatScraperQuery } from "../query";
 import { clampNumResults } from "../utils";
 import type { SearchParams } from "./base";
-import { SearchProvider } from "./base";
+import { KeylessSearchProvider } from "./base";
 import type { LoadedHtmlPage } from "./browser-page";
 import { browserFetch } from "./browser-page";
 import { normalizeSearchText, scraperFetchError, uniqueResultSources, withHardTimeout } from "./utils";
@@ -167,17 +166,9 @@ export async function searchGoogle(params: SearchParams): Promise<SearchResponse
 }
 
 /** Fetch-first Google Search provider with a headless-browser fallback; no API key is required. */
-export class GoogleProvider extends SearchProvider {
+export class GoogleProvider extends KeylessSearchProvider {
 	readonly id = "google";
 	readonly label = "Google";
-
-	isAvailable(_authStorage: AuthStorage): boolean {
-		return true;
-	}
-
-	override isKeyless(): boolean {
-		return true;
-	}
 
 	search(params: SearchParams): Promise<SearchResponse> {
 		return searchGoogle(params);

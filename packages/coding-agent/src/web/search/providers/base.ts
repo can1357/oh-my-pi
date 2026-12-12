@@ -128,3 +128,14 @@ export abstract class SearchProvider {
 	 */
 	abstract search(params: SearchParams): Promise<SearchResponse>;
 }
+
+/** Base class for search providers that require no API key or user credential. */
+export abstract class KeylessSearchProvider extends SearchProvider {
+	isAvailable(_authStorage?: AuthStorage): boolean {
+		return true;
+	}
+
+	override isKeyless(): boolean {
+		return true;
+	}
+}
