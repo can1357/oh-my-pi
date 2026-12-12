@@ -45,6 +45,8 @@ export const OTHER_ROW = -1;
 /** Action id prefix of an {@link HtmlFormAction} button: `action:<id>`. */
 export const ACTION_ACT = "action:";
 
+const WHEEL_ROWS = 3;
+
 /** Where the dialog's keys go: a field (by index) or the Submit row. */
 export type Active = number | "submit";
 
@@ -195,7 +197,16 @@ export class HtmlFormModel {
 	 * Undefined before the first paint and in Tern, where arrow keys never scroll.
 	 */
 	painted:
-		| { active: Active; row: number; above: number; below: number; upReveal: number; downReveal: number }
+		| {
+				active: Active;
+				row: number;
+				above: number;
+				below: number;
+				questionAbove: number;
+				questionBelow: number;
+				upReveal: number;
+				downReveal: number;
+		  }
 		| undefined;
 	/** Set by a key that scrolled the card or stopped at the top of the form: the scroll stays. */
 	#keepScroll = false;
@@ -612,6 +623,17 @@ export class HtmlFormModel {
 		if (field !== undefined) this.#enter(field);
 	}
 
+	wheel(delta: 1 | -1): boolean {
+		const here = this.#paintedHere();
+		if (!here) return false;
+		const scroll = untrack(this.scroll);
+		const shown = Math.max(-here.questionBelow, Math.min(scroll, here.questionAbove));
+		const next = Math.max(-here.questionBelow, Math.min(here.questionAbove, shown - delta * WHEEL_ROWS));
+		if (next === shown) return false;
+		this.scroll.set(next);
+		return true;
+	}
+
 	/** Move through the field's rows, scroll through the gap, then enter the neighbouring field's nearest row. */
 	#move(delta: 1 | -1): void {
 		const active = untrack(this.active);
@@ -849,7 +871,7 @@ export class HtmlFormModel {
 		const here = this.#paintedHere();
 		const scroll = untrack(this.scroll);
 		// The scroll actually on screen: a resize may have shrunk what fits.
-		const shown = here ? Math.max(-here.below, Math.min(scroll, here.above)) : scroll;
+		const shown = here ? Math.max(-here.questionBelow, Math.min(scroll, here.questionAbove)) : scroll;
 		const box = this.#activeBox();
 		const vim = box && this.vim(box);
 		const vimNormal = vim && untrack(vim.mode) === "normal" && vim.pendingText() === "";

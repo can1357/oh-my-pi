@@ -41,6 +41,8 @@ const choice = (type: string, name: string, value: string, label: string, checke
 /** `count` paragraphs, the i-th reading `text(i)`. */
 const paragraphs = (count: number, text: (i: number) => string) =>
 	Array.from({ length: count }, (_, i) => `<p>${text(i)}</p>`).join("");
+const marked = (from: number, count: number, text = "") =>
+	`<ul>${Array.from({ length: count }, (_, i) => `<li>R${from + i}${text}</li>`).join("")}</ul>`;
 /** A two-option radio question `Question n`, with `after` below its options. */
 const question = (n: number, after = "") =>
 	`<fieldset><legend>Question ${n}</legend>${choice("radio", `q${n}`, "a", `Q${n} first`, true)}${choice("radio", `q${n}`, "b", `Q${n} second`)}${after}</fieldset>`;
@@ -109,6 +111,19 @@ function formTerm(html: string, options: FormTermOptions = {}) {
 				.screen()
 				.slice(-rows)
 				.some(row => row.includes(text)),
+		marks: () =>
+			term
+				.screen()
+				.slice(-rows)
+				.flatMap(row => {
+					const mark = /\bR(\d+)\b/.exec(row);
+					return mark ? [Number(mark[1])] : [];
+				}),
+		wheel(button: "wheel-up" | "wheel-down") {
+			const top = term.screen().findIndex(row => row.startsWith("╭"));
+			term.mouse({ row: top + 2, col: 4, button, action: "press", mods: [] });
+			term.render();
+		},
 		/** The hardware cursor's row as plain text, split at the cursor: the cells before it and `cells` under it. */
 		caret(cells = 1): { before: string; at: string } | undefined {
 			const cursor = term.cursor();
@@ -758,6 +773,70 @@ test("Down reads text below a question's last option before leaving, and Up scro
 	term.press("up");
 	expect([model.active(), model.row()]).toEqual([1, last]);
 	expect(shows("Other:")).toBe(true);
+});
+
+test("the mouse wheel over the card scrolls a question taller than the card three rows a tick without moving the highlight", () => {
+	using f = formTerm(
+		`<form><fieldset><legend>First question</legend><p>FIRST-START</p>${marked(1, 20)}${choice("radio", "a", "alpha", "Alpha", true)}${choice("radio", "a", "beta", "Beta")}</fieldset></form>`,
+		{ columns: 60 },
+	);
+	const { model, shows, marks, wheel } = f;
+	expect(shows("Alpha")).toBe(true);
+	repeatUntil(
+		() => wheel("wheel-up"),
+		() => marks().length > 0,
+		3,
+	);
+	const top = marks()[0]!;
+	wheel("wheel-up");
+	expect(marks()[0]).toBe(top - 3);
+	repeatUntil(
+		() => wheel("wheel-up"),
+		() => shows("FIRST-START"),
+		12,
+	);
+	expect(shows("FIRST-START")).toBe(true);
+	expect(shows("Alpha")).toBe(false);
+	expect([model.active(), model.row()]).toEqual([0, 0]);
+	repeatUntil(
+		() => wheel("wheel-down"),
+		() => shows("Alpha"),
+		12,
+	);
+	expect(shows("Alpha")).toBe(true);
+	expect([model.active(), model.row()]).toEqual([0, 0]);
+});
+
+test("the mouse wheel scrolls through every field of the open question", () => {
+	using f = formTerm(
+		`<form><fieldset><legend>First question</legend><p>FIRST-START</p>${marked(1, 12)}${choice("radio", "a", "alpha", "Alpha", true)}${choice("radio", "a", "beta", "Beta")}<label>Reason <input type="text" name="why"></label>${marked(13, 20)}<p>FIRST-END</p></fieldset></form>`,
+		{ columns: 60 },
+	);
+	const { term, model, shows, wheel } = f;
+	expect(model.active()).toBe(0);
+	expect(shows("Reason")).toBe(true);
+	repeatUntil(
+		() => wheel("wheel-down"),
+		() => shows("FIRST-END"),
+		12,
+	);
+	expect(shows("FIRST-END")).toBe(true);
+	expect([model.active(), model.row()]).toEqual([0, 0]);
+
+	repeatUntil(
+		() => term.press("down"),
+		() => model.active() === 1,
+		6,
+	);
+	expect(model.active()).toBe(1);
+	expect(shows("FIRST-START")).toBe(false);
+	repeatUntil(
+		() => wheel("wheel-up"),
+		() => shows("FIRST-START"),
+		12,
+	);
+	expect(shows("FIRST-START")).toBe(true);
+	expect(model.active()).toBe(1);
 });
 
 test("arrow keys read a tall gap between fields in the same question before moving focus", () => {
