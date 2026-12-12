@@ -1009,10 +1009,8 @@ export class SelectorController {
 			pickInFlightKey = key;
 			const pickId = ++latestPickId;
 			const prev = pickQueue;
-			let release!: () => void;
-			pickQueue = new Promise<void>(resolve => {
-				release = resolve;
-			});
+			const { promise: picked, resolve: release } = Promise.withResolvers<void>();
+			pickQueue = picked;
 			try {
 				await prev;
 				// A closed picker never applies, and a newer pick supersedes this one.

@@ -231,7 +231,7 @@ export function createTerminalDriver(
 	};
 	// A reader that stopped consuming for good never throws: only the backlog tells.
 	const watchdog = new StallWatchdog();
-	let stallPoll: ReturnType<typeof setInterval> | undefined;
+	let stallPoll: Timer | undefined;
 	const stopStallPoll = (): void => {
 		clearInterval(stallPoll);
 		stallPoll = undefined;

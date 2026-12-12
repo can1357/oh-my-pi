@@ -25,6 +25,7 @@ import * as path from "node:path";
 import type { UsageReport } from "@oh-my-pi/pi-ai";
 import { getNextTimeBasedPricingTransition, getTimeBasedPricingPeriod } from "@oh-my-pi/pi-catalog/models";
 import type { ModelCost } from "@oh-my-pi/pi-catalog/types";
+import type { VcsHeadState } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { type Accessor, computed, type Signal, signal } from "@oh-my-pi/pi-tui";
 import { getActiveProfile, getProjectDir } from "@oh-my-pi/pi-utils";
@@ -911,7 +912,7 @@ export class SessionStatusLine implements StatusLineModel {
 				next = { cwd, branch: null, status: null, pr: null };
 			} else {
 				const git = repository.asGit();
-				const headBranch = (head: ReturnType<NonNullable<typeof git>["headSync"]> | undefined) =>
+				const headBranch = (head: VcsHeadState | undefined) =>
 					head?.kind === "ref" ? (head.branch ?? head.refName ?? "HEAD") : head ? "detached" : null;
 				const branch = git ? headBranch(git.headSync()) : ((await repository.label()) ?? null);
 				// A colocated jj repository shows its own label; pull requests follow the git branch beneath it.
