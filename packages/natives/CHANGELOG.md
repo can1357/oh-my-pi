@@ -98,6 +98,12 @@
 - Fixed shell `read -t` timing out partway through a regular file, where bash ignores the timeout and reads the whole line ([#21864](https://github.com/can1357/oh-my-pi/pull/21864) by [@itskaism](https://github.com/itskaism))
 - Fixed the macOS shell `open -R` exiting 0 without revealing the file in Finder ([#21871](https://github.com/can1357/oh-my-pi/issues/21871))
 
+### Fixed
+
+- Mermaid flowchart and state diagram edges at a horizontal or vertical padding of 1 no longer vanish when routed beside the boxes or draw the start arrowhead of a two-way edge with no room for a stem inside the box, and at a padding of 0 both heads of a two-way edge show ([#21421](https://github.com/can1357/oh-my-pi/pull/21421) by [@loishi](https://github.com/loishi)).
+- Mermaid flowchart and state diagram subgraph frames no longer run over a box outside them or over the frame beside them at small paddings, a frame below another keeps its title rows, and a subgraph title no longer covers an arrowhead: it moves to an empty part of its row outside any box, cut short when no part fits it ([#21421](https://github.com/can1357/oh-my-pi/pull/21421) by [@loishi](https://github.com/loishi)).
+- Mermaid flowchart and state diagram edge labels no longer hide arrowheads or route crossings, cover a subgraph wall only where growing the chart within a few redraws does not make room, and charts with labels are often narrower: a label is sized by its widest line and kept off other routes where it can be ([#21421](https://github.com/can1357/oh-my-pi/pull/21421) by [@loishi](https://github.com/loishi)).
+
 ## [19.4.5] - 2026-12-05
 
 ### Breaking Changes

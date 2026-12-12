@@ -44,7 +44,8 @@ pub fn convert(parsed: &MermaidGraph, config: AsciiConfig) -> AsciiGraph {
 				to,
 				text: edge.label.clone().unwrap_or_default(),
 				path: Vec::new(),
-				label_line: Vec::new(),
+				label_segment: None,
+				label_fallback: None,
 				start_dir: Dir::default(),
 				end_dir: Dir::default(),
 				style: edge.style,
@@ -75,6 +76,7 @@ pub fn convert(parsed: &MermaidGraph, config: AsciiConfig) -> AsciiGraph {
 		offset_x: 0,
 		offset_y: 0,
 		bundles: Vec::new(),
+		frame_growth: HashMap::new(),
 	}
 }
 
