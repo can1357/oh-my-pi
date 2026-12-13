@@ -26,9 +26,8 @@ import {
 	applyModelPreset,
 	editSessionModelRole,
 	formatModelPresetSwitch,
-	modelPresetSaveOutcome,
 	roleModelCandidates,
-	saveModelPreset,
+	saveSessionModelPreset,
 	sessionModelPresetInEffect,
 	unsavedModelPresetWarning,
 } from "../../config/model-presets";
@@ -1393,9 +1392,7 @@ export class SelectorController {
 				),
 			onSavePreset: name => {
 				try {
-					saveModelPreset(this.ctx.settings, name);
-					this.ctx.session.setModelPreset({ preset: name });
-					const { message, shadowed } = modelPresetSaveOutcome(this.ctx.settings, name);
+					const { message, shadowed } = saveSessionModelPreset(this.ctx.settings, this.ctx.session, name);
 					if (shadowed) this.ctx.showWarning(message);
 					else this.ctx.showStatus(message, feedback.state);
 				} catch (error) {

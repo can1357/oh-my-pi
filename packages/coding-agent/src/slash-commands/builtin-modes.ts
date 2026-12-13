@@ -27,8 +27,7 @@ import {
 	getModelPresetNames,
 	isValidModelPresetName,
 	type ModelPresetSession,
-	modelPresetSaveOutcome,
-	saveModelPreset,
+	saveSessionModelPreset,
 } from "../config/model-presets";
 import { describeLoopCondition } from "../modes/loop-condition";
 import { describeLoopLimitRuntime } from "../modes/loop-limit";
@@ -882,9 +881,7 @@ async function runPresetsCommand(
 		if (!isValidModelPresetName(name)) {
 			return { message: `Invalid preset name "${name}": use a letter, then letters, digits, - or _`, usage: true };
 		}
-		saveModelPreset(settings, name);
-		session.setModelPreset({ preset: name });
-		return { ...modelPresetSaveOutcome(settings, name), changedConfig: true };
+		return { ...saveSessionModelPreset(settings, session, name), changedConfig: true };
 	}
 	if (sub === "switch") {
 		const result = await applyModelPreset(settings, session, name);

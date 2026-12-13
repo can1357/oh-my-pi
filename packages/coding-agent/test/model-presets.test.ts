@@ -17,6 +17,7 @@ import {
 	modelPresetSaveOutcome,
 	modelPresetShadowOwner,
 	saveModelPreset,
+	saveSessionModelPreset,
 } from "@oh-my-pi/pi-coding-agent/config/model-presets";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import {
@@ -173,8 +174,7 @@ describe("model presets", () => {
 		expect({ ...settings.getModelRoles() }).toEqual({ default: SONNET_46, smol: SONNET_46 });
 		expect(findActiveModelPreset(settings)).toBeUndefined();
 
-		saveModelPreset(settings, "p");
-		session.setModelPreset({ preset: "p" });
+		expect(saveSessionModelPreset(settings, session, "p").shadowed).toBe(false);
 		expect(getModelPreset(settings, "p")).toMatchObject({
 			kind: "found",
 			preset: { modelRoles: { default: SONNET_46, smol: SONNET_46, task: null } },
@@ -186,12 +186,13 @@ describe("model presets", () => {
 
 	it("a session preset sits over project and global config and under the --config overlay and launch flags", async () => {
 		const settings = await projectSettings({
-			project: `modelRoles:\n  slow: ${SONNET_46}\n  smol: ${SONNET_46}\ndefaultThinkingLevel: high\nmodelPresets:\n  team:\n    modelRoles:\n      default: ${OPUS}\n      smol: null\n      review: ${SONNET_46}\n    defaultThinkingLevel: low\n`,
+			project: `modelRoles:\n  slow: ${SONNET_46}\n  smol: ${SONNET_46}\ndefaultThinkingLevel: high\nmodelPresets:\n  team:\n    modelRoles:\n      default: ${OPUS}\n      smol: null\n      review: ${SONNET_46}\n    defaultThinkingLevel: med\n`,
 			overlay: `modelRoles:\n  default: ${SONNET}\n`,
 		});
 		settings.setSessionModelPreset({ preset: "team" });
 		expect({ ...settings.getModelRoles() }).toEqual({ default: SONNET, review: SONNET_46, slow: SONNET_46 });
-		expect(cfgDefaultThinkingLevel.get(settings)).toBe(Effort.Low);
+		// The preset's `med` alias applies as the level it names.
+		expect(cfgDefaultThinkingLevel.get(settings)).toBe(Effort.Medium);
 		settings.overrideModelRoles({ review: SONNET });
 		expect(settings.getModelRole("review")).toBe(SONNET);
 	});
@@ -204,6 +205,12 @@ describe("model presets", () => {
 		settings.setSessionModelPreset({ preset: "team" });
 		expect(settings.getModelRole("review")).toBe(SONNET_46);
 		expect(settings.grantAuthority().getModelRole("review")).toBeUndefined();
+
+		// An overlay of these settings (an SDK host session's) finds the preset through its parent, still without granting.
+		const overlay = settings.overlay();
+		overlay.setSessionModelPreset({ preset: "team" });
+		expect(overlay.getModelRole("review")).toBe(SONNET_46);
+		expect(overlay.grantAuthority().getModelRole("review")).toBeUndefined();
 
 		expect(editSessionModelRole(settings, session, "smol", SONNET)).toBe(true);
 		expect(settings.getModelRole("review")).toBe(SONNET_46);
@@ -339,6 +346,10 @@ describe("model presets", () => {
 		expect(await start()).toEqual({ role: SONNET_46, recorded: "other", thinking: Effort.Low });
 		expect(await start("opus")).toEqual({ role: OPUS, recorded: "opus", thinking: Effort.Medium });
 		expect(await start("opus", "other")).toMatchObject({ role: SONNET_46, recorded: "other" });
+
+		// A runtime override above the preset still decides the effort.
+		cfgDefaultThinkingLevel.override(settings, Effort.High);
+		expect(await start()).toMatchObject({ role: SONNET_46, thinking: Effort.High });
 	});
 
 	it("an explicit selector level on the preset's default beats its defaultThinkingLevel; :inherit leaves the level alone", async () => {
@@ -495,6 +506,17 @@ describe("model presets", () => {
 		});
 		expect(deleteModelPreset(settings, "team")).toBe("project");
 		expect(getModelPresetNames(settings)).toEqual(["team"]);
+	});
+
+	it("saving over a preset a project config shadows keeps the session's role edits", async () => {
+		const settings = await projectSettings({ project: teamPreset(SONNET) });
+		const session = createSession(settings);
+		settings.setSessionModelPreset({ preset: "team" });
+		expect(editSessionModelRole(settings, session, "default", OPUS)).toBe(true);
+
+		expect(saveSessionModelPreset(settings, session, "team").shadowed).toBe(true);
+		expect(settings.getModelRole("default")).toBe(OPUS);
+		expect(session.sessionManager.getModelPreset()).toEqual({ preset: "team", roles: { default: OPUS } });
 	});
 
 	it("resolves a same-name preset whole from the project layer, never merged", async () => {

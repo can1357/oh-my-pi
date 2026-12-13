@@ -107,12 +107,16 @@ export function sessionModelPresetInEffect(settings: Settings): SessionModelPres
 	return current.roles !== undefined || settings.getOwnedModelPreset(current.preset) ? current : undefined;
 }
 
-/** The `defaultThinkingLevel` of the saved preset the session is on, if it sets one. */
-export function sessionModelPresetThinkingLevel(settings: Settings): ModelPreset["defaultThinkingLevel"] {
+/**
+ * The effective `defaultThinkingLevel` when the saved preset the session is on sets one: the
+ * preset's, unless a `--config` overlay or runtime override above it sets another.
+ */
+export function sessionModelPresetThinkingLevel(settings: Settings): ConfiguredThinkingLevel | undefined {
 	const current = settings.sessionModelPreset;
 	if (!current) return undefined;
 	const lookup = getModelPreset(settings, current.preset);
-	return lookup.kind === "found" ? lookup.preset.defaultThinkingLevel : undefined;
+	if (lookup.kind !== "found" || lookup.preset.defaultThinkingLevel === undefined) return undefined;
+	return parseConfiguredThinkingLevel(cfgDefaultThinkingLevel.get(settings));
 }
 
 /** Whether two session model presets put a session on the same roles. */
@@ -175,6 +179,24 @@ export function saveModelPreset(settings: Settings, name: string): ModelPreset {
 	const preset = sessionModelPresetToSave(settings);
 	cfgModelPresets.setEntry(settings, name, preset);
 	return preset;
+}
+
+/**
+ * `/modelpreset save`: {@link saveModelPreset}, then put the session on the saved preset. While a
+ * layer above global config still defines `name`, the session keeps its roles, edits included,
+ * rather than going onto that other preset.
+ *
+ * @throws Error when `name` is not a valid preset name.
+ */
+export function saveSessionModelPreset(
+	settings: Settings,
+	session: Pick<AgentSession, "setModelPreset">,
+	name: string,
+): { message: string; shadowed: boolean } {
+	saveModelPreset(settings, name);
+	const outcome = modelPresetSaveOutcome(settings, name);
+	if (!outcome.shadowed) session.setModelPreset({ preset: name });
+	return outcome;
 }
 
 function sessionModelPresetToSave(settings: Settings): ModelPreset {

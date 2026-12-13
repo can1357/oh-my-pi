@@ -60,6 +60,7 @@ import {
 import "./all-settings";
 import { cfgDisabledProviders, cfgModelRoles, cfgModelRoleStorage, type SessionModelPreset } from "./model-settings";
 import { cfgDefaultThinkingLevel } from "../session/settings";
+import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { cfgShellPath } from "../exec/settings";
 import { isLightTheme } from "../ui/theme/service";
 
@@ -1060,7 +1061,7 @@ export class Settings {
 	 * role edits on it grant: its preset roles route but never grant.
 	 */
 	#operatorLayers(): RawSettings {
-		const own = this.#mergeOwnLayers({ ...this.#ownLayers(), project: {} });
+		const own = this.#mergeOwnLayers({ ...this.#ownLayers(), project: {} }, { operator: true });
 		return this.#parent ? this.#deepMerge(this.#parent.#operatorLayers(), own) : own;
 	}
 
@@ -2342,7 +2343,7 @@ export class Settings {
 	getModelRoleProvenance(role: ModelRole | string): SettingProvenance {
 		if (this.#modelRoleLayerOwns(this.#overrides, role)) return "runtime";
 		if (this.#modelRoleLayerOwns(this.#configOverlay, role)) return "overlay";
-		const preset = this.#sessionPresetValues(this.#ownLayers(), this.#sessionModelPreset);
+		const preset = this.#sessionPresetValues(this.#ownLayers(), this.#sessionModelPreset, false);
 		if (preset && Object.hasOwn(preset.modelRoles, role)) return "runtime";
 		if (this.#modelRoleLayerOwns(projectLayerForMerge(this.#project), role)) return "project";
 		if (this.#modelRoleLayerOwns(this.#global, role)) return "global";
@@ -2369,18 +2370,22 @@ export class Settings {
 	getOwnedModelPreset(
 		name: string,
 	): { entry: unknown; source: "runtime" | "overlay" | "project" | "global" } | undefined {
-		return this.#ownedModelPresetIn(this.#ownLayers(), name);
+		return this.#ownedModelPresetIn(this.#ownLayers(), name, false);
 	}
 
-	/** {@link getOwnedModelPreset} over `layers` in place of this instance's own. */
+	/**
+	 * {@link getOwnedModelPreset} over `layers` in place of this instance's own. With `operator`, no
+	 * project layer counts, the parent chain's included: the grant view never sees a project preset.
+	 */
 	#ownedModelPresetIn(
 		layers: OwnLayers,
 		name: string,
+		operator: boolean,
 	): { entry: unknown; source: "runtime" | "overlay" | "project" | "global" } | undefined {
 		const ordered = [
 			{ layer: layers.overrides, source: "runtime", tombstone: true },
 			{ layer: layers.configOverlay, source: "overlay", tombstone: true },
-			{ layer: projectLayerForMerge(layers.project), source: "project", tombstone: false },
+			{ layer: operator ? {} : projectLayerForMerge(layers.project), source: "project", tombstone: false },
 			{ layer: layers.global, source: "global", tombstone: false },
 		] as const;
 		for (const { layer, source, tombstone } of ordered) {
@@ -2393,7 +2398,8 @@ export class Settings {
 			}
 			return { entry, source };
 		}
-		return this.#parent?.getOwnedModelPreset(name);
+		const parent = this.#parent;
+		return parent ? parent.#ownedModelPresetIn(parent.#ownLayers(), name, operator) : undefined;
 	}
 
 	/**
@@ -2457,7 +2463,7 @@ export class Settings {
 		delete overrides.modelRoles;
 		const view = new Settings({ inMemory: true, cwd: this.#cwd, agentDir: this.#agentDir }, { projection: true });
 		view.#storage = this.#storage;
-		view.#global = this.#mergeOverParent(this.#mergeOwnLayers({ ...this.#ownLayers(), overrides }, preset));
+		view.#global = this.#mergeOverParent(this.#mergeOwnLayers({ ...this.#ownLayers(), overrides }, { preset }));
 		view.#rebuildMerged();
 		return view;
 	}
@@ -2471,20 +2477,27 @@ export class Settings {
 	/**
 	 * Roles and default thinking level session preset `preset` supplies over `layers`: the preset's,
 	 * from the highest layer owning its name, under the session's own role edits. None when unbound,
-	 * or when `layers` lack the preset and the session holds no edits of its own.
+	 * or when `layers` lack the preset and the session holds no edits of its own. For the
+	 * `operator` (grant) view, a preset only a project config defines is lacking.
 	 */
 	#sessionPresetValues(
 		layers: OwnLayers,
 		preset: SessionModelPreset | undefined,
+		operator: boolean,
 	): { modelRoles: Record<string, string | null>; defaultThinkingLevel: unknown } | undefined {
 		if (!preset) return undefined;
-		const entry = this.#ownedModelPresetIn(layers, preset.preset)?.entry;
+		const entry = this.#ownedModelPresetIn(layers, preset.preset, operator)?.entry;
 		const base = isRecord(entry) && isRecord(entry.modelRoles) ? entry : undefined;
 		if (!base && !preset.roles) return undefined;
 		const modelRoles: Record<string, string | null> = {};
 		copyPresetModelRoles(base?.modelRoles, modelRoles);
 		copyPresetModelRoles(preset.roles, modelRoles);
-		return { modelRoles, defaultThinkingLevel: base?.defaultThinkingLevel };
+		// The preset parser accepts aliases (`med`); merge the level it resolves them to.
+		const level = base?.defaultThinkingLevel;
+		return {
+			modelRoles,
+			defaultThinkingLevel: typeof level === "string" ? parseConfiguredThinkingLevel(level) : level,
+		};
 	}
 
 	// ─────────────────────────────────────────────────────────────────────────
@@ -4606,12 +4619,16 @@ export class Settings {
 		};
 	}
 
-	/** `layers` (global, project, session model `preset`, `--config` overlay, runtime) merged in precedence order. */
-	#mergeOwnLayers(layers: OwnLayers, preset: SessionModelPreset | undefined = this.#sessionModelPreset): RawSettings {
+	/**
+	 * `layers` (global, project, session model preset, `--config` overlay, runtime) merged in precedence
+	 * order. The preset is `options.preset`, else the bound one; `operator` builds the grant view.
+	 */
+	#mergeOwnLayers(layers: OwnLayers, options: { preset?: SessionModelPreset; operator?: boolean } = {}): RawSettings {
 		let merged = this.#deepMerge(this.#deepMerge({}, layers.global), projectLayerForMerge(layers.project), {
 			arrays: "layer",
 		});
-		const presetValues = this.#sessionPresetValues(layers, preset);
+		const preset = options.preset ?? this.#sessionModelPreset;
+		const presetValues = this.#sessionPresetValues(layers, preset, options.operator === true);
 		if (presetValues) {
 			// `merged` is a fresh object and the role record is rebuilt, never edited: the layers stay untouched.
 			const configRoles = merged.modelRoles;
