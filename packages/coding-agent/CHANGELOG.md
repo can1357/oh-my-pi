@@ -2,12 +2,15 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added native PowerShell on Windows for opt-in model and `!` commands, hooks, skills, and managed services. Standalone `omp shell` prefers PowerShell in auto mode when no shell override is configured.
+
 ## [19.6.0] - 2026-12-12
 
 ### Added
 
 - Toggle `/precise` mode (exclusive with `/plan`, `/vibe`, and `/goal`) to automatically continue turns when Jev detects cut corners, up to 3 corrections before marking the session done.
-- Added native PowerShell on Windows for opt-in model and `!` commands, hooks, skills, and managed services. Standalone `omp shell` prefers PowerShell in auto mode when no shell override is configured.
 - Choose `/effort persistent` or `--thinking persistent` on supported Codex models such as GPT-6.3 Astra for long-running work with a renewable task deadline.
 - Read a file or directory at a Git revision with `git://show/<rev>:<path>`, without checking it out.
 - Set `compat.uncachedInstructions: false` in `models.yml` for an OpenAI Responses proxy that rejects `developer` messages; GPT-6.2 and later then send system prompts in `instructions` ([#22716](https://github.com/can1357/oh-my-pi/pull/22716) by [@TatsukiMeng](https://github.com/TatsukiMeng))
