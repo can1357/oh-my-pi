@@ -24,7 +24,7 @@ import { isRecord, prompt } from "@oh-my-pi/pi-utils";
 import { fuzzyFilter } from "../utils/fuzzy";
 import { type CfgWriteDetails, type CfgWriteOutcome } from "../tools/details/cfg-render";
 import { CFG_SAVE_SEGMENT, CFG_URL_PREFIX, parseCfgUrl } from "./cfg-url";
-import { type AnySetting, all } from "../config/registry";
+import { type AnySetting, all, type Setting } from "../config/registry";
 import { PROVENANCE_LABELS, type SettingProvenance, type Settings } from "../config/settings";
 import cfgPromptDoc from "../prompts/internal-urls/cfg.md" with { type: "text" };
 import cfgEnvShadowedTemplate from "../prompts/tools/cfg-env-shadowed.md" with { type: "text" };
@@ -525,8 +525,14 @@ export class CfgProtocolHandler implements ProtocolHandler {
 			return finish("applied", layer ? { layer, scope: settings } : undefined);
 		}
 		const persistent = host.persistentSettings;
-		// A patch keeps the global record's other entries.
-		leaf.set(persistent, patch ? applyPatch(globalValue(leaf, persistent), patch) : value);
+		if (patch) {
+			// A patch keeps the global record's other entries. Entry by entry, so a model role the session's
+			// preset decides becomes that session's edit instead of a write the preset hides.
+			const record = leaf as Setting<Record<string, unknown>>;
+			for (const key in patch) record.setEntry(persistent, key, patch[key] ?? undefined);
+		} else {
+			leaf.set(persistent, value);
+		}
 		await persistent.flush();
 		// A session sharing the persistent instance drops its override so the saved value takes effect,
 		// unless a patch keeps that override's other entries; a separate instance never reloads from disk,

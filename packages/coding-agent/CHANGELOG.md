@@ -4,18 +4,42 @@
 
 ### Added
 
+- Leave a model preset with `/modelpreset clear` (or the "no preset" entry of the `/modelpreset` picker): the session goes back to the configured role models and new sessions start on none ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - `/precise` now auto-continues to measure or diagnose an anomaly the assistant reported but only guessed at
 
 ### Changed
 
 - Hashline edits accept `PUT N:` and `CUT N` for single lines even with constrained decoding. Successful replies skip already-seen, unshifted context. Oversized retry excerpts now point to the needed range instead of repeating it. ([#22768](https://github.com/can1357/oh-my-pi/pull/22768) by [@LangYa466](https://github.com/LangYa466))
+- Each session now remembers its model preset by name: edits to that preset reach it, and `/modelpreset switch` changes the preset new sessions start on (`modelPreset`) instead of rewriting `modelRoles`. A preset's roles override `modelRoles` rather than replacing them: roles it leaves out come from config, a `null` role unsets one, and a `--config` file still wins. Assigning a role in `/models`, or changing a role or `defaultThinkingLevel` the preset sets through `/settings` or `cfg://`, while on a preset changes only that session until `/modelpreset save` writes it back, and resuming, forking or rewinding such a session warns that its edits are unsaved ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 
 ### Fixed
 
 - A Hashline preview no longer marks lines as read before the model sees them. ([#22768](https://github.com/can1357/oh-my-pi/pull/22768) by [@LangYa466](https://github.com/LangYa466))
+- Switching model presets in one omp instance no longer changes the role models (and subagent models) of sessions running elsewhere, and resuming a session restores the preset it was on ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - A bash command that prints binary data such as a PNG to stdout no longer attaches tiny bogus `omp-image-*.png` images to its result ([#22744](https://github.com/can1357/oh-my-pi/issues/22744))
 - `/precise` now checks for changes to running sessions, services, user data or version history before acting on a predicted follow-up.
 - Viewing a `/tan` tangent no longer shows its own card at the end of its transcript
+- Extensions can open a selector that fetches options as the user types, with paging, via `ctx.ui.searchSelect` (through the `searchSelect` helper, which falls back to dialogs on RPC and ACP).
+
+### Changed
+
+- Forking long sessions is faster: `/fork`, `--fork` and forks Tern opens in a new pane copy the saved history as it is instead of writing it out again, and forking from the turn menu trims the shown transcript instead of redrawing all of it.
+- Resuming long sessions is faster in the terminal UI, especially on Windows.
+- The `/review` and `/annotate code-review` PR/MR picker now searches all open PRs/MRs as you type, loads more with **Load more…**, and opens `#123` or a pasted PR/MR link directly ([#22760](https://github.com/can1357/oh-my-pi/issues/22760)).
+
+### Removed
+
+- Removed the `out://` mid-turn reply channel and its `out.enabled` setting; the agent replies in its final message
+### Fixed
+
+- Composer predictions, `/btw`, recaps, handoff and auto-learn now reuse the conversation's prompt cache in Persistent mode, without inheriting its deadline ([#22767](https://github.com/can1357/oh-my-pi/issues/22767)), including when an extension rewrites the context.
+- With External Thinking on, composer predictions, `/btw`, recaps, handoff, auto-learn and native compaction keep native reasoning off like the main conversation, so they reuse its prompt cache.
+- Side requests now use your thinking budgets, Kimi API format and sampling settings (temperature, top-p, …) like the main conversation, so budget-thinking models no longer miss its prompt cache on them.
+- Handoff now runs over the system prompt the conversation is using and routes to its prompt cache, instead of starting from a cold prefix. It keeps the conversation's reasoning effort instead of defaulting to high.
+- Auto-learn captures now run extension `context` handlers like the main conversation, so an extension that rewrites the context no longer makes them miss its prompt cache.
+- Native compaction now keeps native reasoning off under External Thinking (the earlier fix never reached the request), sends the conversation's own reasoning effort instead of defaulting to high, and automatic native compaction uses your thinking budgets, so it reuses the conversation's prompt cache.
+- Auto-learn captures replay the conversation's mid-session effort changes on GPT-6 Codex models, keeping its cached prefix.
+- In Persistent mode, `/fork`, cut forks and `/tan` clones keep resending the controls the conversation was sent with, so their first request reuses its prompt cache.
 
 ## [19.6.0] - 2026-12-12
 

@@ -674,6 +674,11 @@ function resolveCompactionEffort(model: Model, level: ThinkingLevel | undefined)
 	return clampThinkingLevelForModel(model, requested);
 }
 
+/** Effort for a native compaction request, which re-issues the live turn: the live turns' own where known. */
+function nativeCompactionEffort(model: Model, options: SummaryOptions): Effort | undefined {
+	return options.liveEffort ? options.liveEffort.effort : resolveCompactionEffort(model, options.thinkingLevel);
+}
+
 /**
  * Build the error thrown when an LLM summarization call ends with
  * `stopReason === "error"`. Carries the provider's HTTP `errorStatus`
@@ -749,6 +754,21 @@ export interface SummaryOptions {
 	 * `resolveCompactionEffort` for the conversion contract.
 	 */
 	thinkingLevel?: ThinkingLevel;
+	/**
+	 * The live turns run with native reasoning forced off (a scratchpad tool replaces it). Native
+	 * compaction re-issues the live turn, so it sends the same reasoning parameters and keeps the
+	 * cached prefix.
+	 */
+	forceReasoningOff?: boolean;
+	/** The live turns leave other models' reasoning out; native compaction replaying them does too. */
+	omitDemotedReasoning?: boolean;
+	/**
+	 * The effort the live turns send on the summarizing model (`effort` undefined: none), set when
+	 * native compaction runs on the session's own model. It re-issues the live turn, so it sends this
+	 * instead of the compaction effort: a different effort misses the cached prefix on models without
+	 * in-conversation effort updates.
+	 */
+	liveEffort?: { effort: Effort | undefined };
 	/** Session routing key for remote compaction transports with sticky provider sessions. */
 	sessionId?: string;
 	/** Prompt-cache key for conventional summary requests, gated against the summarizing model. */
@@ -1187,8 +1207,8 @@ export interface HandoffFromContextOptions {
 	 * session's payload/response hooks. Sending the same routing + payload shape
 	 * the main loop uses is what lets the handoff oneshot READ the provider
 	 * prompt cache the live turn populated instead of cold-missing the whole
-	 * prefix. `maxTokens`, `reasoning` and `toolChoice` are set internally and
-	 * override anything provided here.
+	 * prefix. `maxTokens` and `toolChoice` are set internally; `reasoning` too,
+	 * unless {@link conversationShaped}.
 	 */
 	streamOptions: SimpleStreamOptions;
 	/** Optional completion transport override for host-level request wrappers. */
@@ -1199,8 +1219,14 @@ export interface HandoffFromContextOptions {
 	) => Promise<AssistantMessage>;
 	/** See {@link HandoffOptions.telemetry}. */
 	telemetry?: AgentTelemetry;
-	/** See {@link HandoffOptions.thinkingLevel}. */
+	/** See {@link HandoffOptions.thinkingLevel}. Unused when {@link conversationShaped}. */
 	thinkingLevel?: ThinkingLevel;
+	/**
+	 * `streamOptions` carry the live conversation's reasoning for this model (the host shaped the
+	 * request as one more turn over it): keep them, so the request matches the cached prefix,
+	 * instead of resolving the effort from {@link thinkingLevel}.
+	 */
+	conversationShaped?: boolean;
 }
 
 /**
@@ -1228,15 +1254,15 @@ export async function generateHandoffFromContext(
 				`leave no room for output in its ${model.contextWindow}-token window`,
 		);
 	}
-	const requestOptions = {
+	const requestOptions: SimpleStreamOptions = {
 		...options.streamOptions,
 		// Bound the document like a summary: without an explicit cap a local
 		// server falls back to its own (possibly unlimited) output limit, so a
 		// runaway stream never ends and maintenance never reaches its next method.
 		// Hitting the cap ends with `stopReason: "length"`, rejected below.
 		maxTokens: MAX_SUMMARY_TOKENS,
-		reasoning: resolveCompactionEffort(model, options.thinkingLevel),
-		toolChoice: "none" as const,
+		...(!options.conversationShaped && { reasoning: resolveCompactionEffort(model, options.thinkingLevel) }),
+		toolChoice: "none",
 	};
 	let response = await instrumentedCompleteSimple(model, context, requestOptions, {
 		telemetry: options.telemetry,
@@ -1747,7 +1773,7 @@ function openAiCompatSupportsImageDetailOriginal(model: Model): boolean {
 async function buildCompactionV2TurnBody(
 	model: Model<"openai-responses" | "azure-openai-responses" | "openai-codex-responses">,
 	context: Context,
-	options: Pick<OpenAIResponsesOptions, "sessionId" | "promptCacheKey" | "textVerbosity"> & {
+	options: Pick<OpenAIResponsesOptions, "sessionId" | "promptCacheKey" | "textVerbosity" | "forceReasoningOff"> & {
 		reasoning?: StandardEffort;
 	},
 	/** The live session's provider state, so the body replays its `configuration_update` effort items. */
@@ -1891,6 +1917,9 @@ export async function compact(
 		// silently falls back to Effort.High — the same defect e07b47ee4 fixed
 		// at the call sites, leaked back in here. See resolveCompactionEffort.
 		thinkingLevel: options?.thinkingLevel,
+		forceReasoningOff: options?.forceReasoningOff,
+		omitDemotedReasoning: options?.omitDemotedReasoning,
+		liveEffort: options?.liveEffort,
 		sessionId: options?.sessionId,
 		promptCacheKey: options?.promptCacheKey,
 		remotePromptCacheKey:
@@ -2126,8 +2155,9 @@ export async function compact(
 					model,
 					{ systemPrompt, messages, tools: requestTools },
 					{
-						reasoning: resolveCompactionEffort(model, summaryOptions.thinkingLevel),
-						forceReasoningOff: summaryOptions.thinkingLevel === ThinkingLevel.Off,
+						reasoning: nativeCompactionEffort(model, summaryOptions),
+						forceReasoningOff:
+							summaryOptions.thinkingLevel === ThinkingLevel.Off || summaryOptions.forceReasoningOff,
 						responsesLite: compactionUsesResponsesLite(model),
 						sessionId: summaryOptions.sessionId,
 						promptCacheKey: summaryOptions.remotePromptCacheKey,
@@ -2154,7 +2184,8 @@ export async function compact(
 				return { turnBody: codexBody, codexShaped: true, hasHistory, retainedUserItems };
 			}
 			const turnOptions = {
-				reasoning: standardEffort(resolveCompactionEffort(model, summaryOptions.thinkingLevel)),
+				reasoning: standardEffort(nativeCompactionEffort(model, summaryOptions)),
+				forceReasoningOff: summaryOptions.forceReasoningOff,
 				sessionId: summaryOptions.sessionId,
 				promptCacheKey: summaryOptions.remotePromptCacheKey,
 				textVerbosity: summaryOptions.textVerbosity,
@@ -2451,7 +2482,7 @@ export async function compact(
 						formatAdditionalContext(summaryOptions.extraContext).trim() || undefined,
 					),
 					maxTokens: Math.min(Math.floor(0.8 * reserveTokens), MAX_SUMMARY_TOKENS),
-					reasoning: resolveCompactionEffort(model, summaryOptions.thinkingLevel),
+					reasoning: nativeCompactionEffort(model, summaryOptions),
 				},
 				signal,
 				{
@@ -2461,6 +2492,8 @@ export async function compact(
 					sessionId: summaryOptions.sessionId,
 					promptCacheKey: summaryOptions.promptCacheKey,
 					providerSessionState: summaryOptions.providerSessionState,
+					forceReasoningOff: summaryOptions.forceReasoningOff,
+					omitDemotedReasoning: summaryOptions.omitDemotedReasoning,
 					completeImpl: summaryOptions.completeImpl,
 					telemetry: summaryOptions.telemetry,
 					retry: summaryOneshotRetry(summaryOptions),
