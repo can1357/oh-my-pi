@@ -12,7 +12,14 @@ import {
 	sanitizeSchemaForStrictMode,
 	tryEnforceStrictSchema,
 } from "@oh-my-pi/pi-ai/utils/schema";
-import { errorMessage as getErrorMessage, isRecord, jsonContainerEnd, prompt, tryParseJson } from "@oh-my-pi/pi-utils";
+import {
+	errorMessage as getErrorMessage,
+	isRecord,
+	jsonContainerEnd,
+	prompt,
+	tryParseJson,
+	untilAborted,
+} from "@oh-my-pi/pi-utils";
 import yieldDescription from "../prompts/tools/yield.md" with { type: "text" };
 import yieldDataErrorConflictMessage from "../prompts/tools/yield-data-error-conflict.md" with { type: "text" };
 import yieldMalformedJsonHint from "../prompts/tools/yield-malformed-json-hint.md" with { type: "text" };
@@ -366,6 +373,13 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	 * starts (see {@link retireReservationOwners}). Cleared when the batch is replaced.
 	 */
 	readonly #workPoolReservations = new Map<string, string | symbol>();
+	/**
+	 * Calls holding a reservation whose final result has not landed, by call id: an extension's `tool_result`
+	 * hook runs after this tool returns and can still turn the result into an error. Each settles once
+	 * {@link settle} sees its final result, when its reservation is released, at the run boundary, or when
+	 * the batch is replaced.
+	 */
+	readonly #unsettledCalls = new Map<string, PromiseWithResolvers<void>>();
 
 	get strict(): boolean {
 		return this.#workPoolItems().length === 0 && this.#schemaStrict;
@@ -493,6 +507,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		if (key !== this.#workPoolBatchKey) {
 			this.#workPoolBatchKey = key;
 			this.#workPoolReservations.clear();
+			this.#settleAll();
 		}
 		return items;
 	}
@@ -515,18 +530,22 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		if (endsRunOnYield(result.details, forcedFinal)) {
 			// Returning this result can synchronously abort the batch in afterToolCall.
 			const earlier = earlierCalls(context, signal, everyCall);
-			if (earlier) {
+			// A completing call counted its siblings' reservations, but a sibling's `tool_result` hook may still
+			// reject it after this call returns; the run would then end with that key missing.
+			const siblings = result.details.complete === true ? this.#unsettledSiblings(toolCallId, context) : undefined;
+			if (earlier || siblings) {
 				const batch = this.#workPoolBatchKey;
 				try {
 					await earlier;
+					if (siblings) await (signal ? untilAborted(signal, siblings) : siblings);
 					signal?.throwIfAborted();
 				} catch (error) {
 					// The reserved item was never delivered; a kept-alive worker can retry it.
 					this.releaseRejected(toolCallId);
 					throw error;
 				}
-				// An earlier call of the message may have been rejected after this one counted it (its
-				// reservation is released then): the pool is not complete after all.
+				// A sibling of the message may have been rejected after this one counted it (its reservation is
+				// released then): the pool is not complete after all.
 				if (result.details.complete === true) {
 					const items = this.#workPoolItems();
 					// A replaced batch would read as "every key remaining"; its reservations are gone with it.
@@ -567,6 +586,40 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		for (const [itemId, owner] of this.#workPoolReservations) {
 			if (owner === toolCallId) this.#workPoolReservations.delete(itemId);
 		}
+		this.#settleCall(toolCallId);
+	}
+
+	/**
+	 * Record a yield call's final result, after every `tool_result` hook: an error releases its reservation
+	 * (see {@link releaseRejected}), and either way a completing sibling waiting on the call goes on.
+	 */
+	settle(toolCallId: string, isError: boolean): void {
+		if (isError) this.releaseRejected(toolCallId);
+		else this.#settleCall(toolCallId);
+	}
+
+	#settleCall(toolCallId: string): void {
+		this.#unsettledCalls.get(toolCallId)?.resolve();
+		this.#unsettledCalls.delete(toolCallId);
+	}
+
+	#settleAll(): void {
+		for (const pending of this.#unsettledCalls.values()) pending.resolve();
+		this.#unsettledCalls.clear();
+	}
+
+	/**
+	 * Settles once every other call of this call's message that holds a reservation has its final result.
+	 * Only a local `AgentSession` reports final results ({@link settleYield}); elsewhere nothing would, so
+	 * there is no wait.
+	 */
+	#unsettledSiblings(toolCallId: string, context: AgentToolContext | undefined): Promise<unknown> | undefined {
+		const owner = this.#session.getAgentSession?.();
+		if (owner === undefined || !isLocalAgentSession(owner)) return undefined;
+		const pending = (context?.toolCall?.toolCalls ?? []).flatMap(call =>
+			call.id === toolCallId ? [] : (this.#unsettledCalls.get(call.id)?.promise ?? []),
+		);
+		return pending.length > 0 ? Promise.all(pending) : undefined;
 	}
 
 	/**
@@ -578,6 +631,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		for (const [itemId, owner] of this.#workPoolReservations) {
 			if (typeof owner === "string") this.#workPoolReservations.set(itemId, Symbol(owner));
 		}
+		this.#settleAll();
 	}
 
 	/** True while the last reminder has pinned `toolChoice` to `yield`: a keyed workpool yield ends the run only when it completes the pool. */
@@ -777,6 +831,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		if (workPoolItemId !== undefined) {
 			submittedWorkPoolItem = workPoolItems.find(item => item.id === workPoolItemId);
 			this.#workPoolReservations.set(workPoolItemId, toolCallId);
+			if (!this.#unsettledCalls.has(toolCallId)) this.#unsettledCalls.set(toolCallId, Promise.withResolvers<void>());
 			remainingWorkPoolItems = workPoolItems.filter(item => !this.#workPoolReservations.has(item.id));
 			workPoolComplete = remainingWorkPoolItems.length === 0;
 		}
@@ -845,12 +900,12 @@ function remainingItemsText(index: number | undefined, remaining: readonly WorkP
 }
 
 /**
- * Release the reservation a yield call holds when its final result is an error, through either a native
- * tool or an `ExtensionToolWrapper` proxy.
+ * Report a yield call's final result (after every `tool_result` hook) through either a native tool or an
+ * `ExtensionToolWrapper` proxy: an error releases the call's reservation, and a completing sibling waiting
+ * on the call goes on.
  */
-export function releaseRejectedYield(tool: AgentTool | undefined, toolCallId: string): void {
-	if (tool && "releaseRejected" in tool && typeof tool.releaseRejected === "function")
-		tool.releaseRejected(toolCallId);
+export function settleYield(tool: AgentTool | undefined, toolCallId: string, isError: boolean): void {
+	if (tool && "settle" in tool && typeof tool.settle === "function") tool.settle(toolCallId, isError);
 }
 
 /** Retire the reservation owners of finished runs, through either a native tool or an `ExtensionToolWrapper` proxy. */

@@ -306,7 +306,7 @@ import type { ImageAttachmentEntry, ToolSession } from "../tools";
 import { resolveApproval } from "../tools/approval";
 import { type AskToolDetails } from "../tools/details/ask";
 import { recoverAskHtml } from "../tools/ask";
-import { releaseRejectedYield, retireYieldReservationOwners } from "../tools/yield";
+import { retireYieldReservationOwners, settleYield } from "../tools/yield";
 import {
 	armIdleCloseForOwner,
 	cancelIdleCloseForOwner,
@@ -5303,10 +5303,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			resumeComputerUseForOwner(this.#eval.getKernelOwnerId());
 		}
-		// Bridged calls (Cursor) never reach `afterToolCall`; their end event carries the final `isError`.
-		// The release is idempotent per call, so running it here and in `afterToolCall` is harmless.
-		if (event.type === "tool_execution_end" && event.toolName === "yield" && event.isError) {
-			releaseRejectedYield(this.getToolByName("yield"), event.toolCallId);
+		// Bridged calls (Cursor) never reach `afterToolCall`, and an aborted call may skip it; the end event
+		// fires once per call and carries the final `isError`. Settling is idempotent per call, so running it
+		// here and in `afterToolCall` is harmless.
+		if (event.type === "tool_execution_end" && event.toolName === "yield") {
+			settleYield(this.getToolByName("yield"), event.toolCallId, event.isError === true);
 		}
 		if (event.type === "tool_execution_end" && this.#isTerminalYieldToolResult(event)) {
 			const alreadyTerminated = this.#synchronouslyTerminatedYieldToolCallIds.delete(event.toolCallId);
@@ -6993,8 +6994,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	#afterToolCall(ctx: AfterToolCallContext): AfterToolCallResult | undefined {
 		// ctx.isError is final here (after `tool_result` hooks): a flipped yield was not delivered.
-		if (ctx.toolCall.name === "yield" && ctx.isError) {
-			releaseRejectedYield(this.getToolByName("yield"), ctx.toolCall.id);
+		if (ctx.toolCall.name === "yield") {
+			settleYield(this.getToolByName("yield"), ctx.toolCall.id, ctx.isError);
 		}
 		if (
 			this.#isTerminalYieldToolResult({
