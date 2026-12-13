@@ -14,7 +14,7 @@ import {
 } from "./helpers/tcodingagen35-usage";
 
 let requestedHosts: string[] = [];
-/** Claude usage answers bearer `claude-ok`; every other usage request is refused with a 401. */
+/** Claude usage answers bearer `claude-ok`; every other usage request is refused with a 401 that echoes its bearer. */
 const usageFetch = fakeFetch(async (input, init) => {
 	const url = new URL(String(input));
 	requestedHosts.push(url.host);
@@ -26,7 +26,8 @@ const usageFetch = fakeFetch(async (input, init) => {
 			five_hour: { utilization: 12, resets_at: new Date(Date.now() + 3_600_000).toISOString() },
 		});
 	}
-	return Response.json({ error: { message: "invalid key" } }, { status: 401 });
+	const authorization = new Headers(init?.headers).get("authorization");
+	return Response.json({ error: { message: `invalid key: ${authorization}` } }, { status: 401 });
 });
 
 async function seedPool(storage: ai.AuthStorage): Promise<void> {
@@ -85,7 +86,7 @@ describe("omp usage check", () => {
 		expect(rows).toEqual([
 			"  ok       id=  1 oauth   ok@example.test",
 			"  unknown  id=  4 api_key (api key) — no usage probe configured for provider openai",
-			"  FAIL     id=  2 api_key (api key) — OpenCode Go usage endpoint returned 401: invalid key",
+			"  FAIL     id=  2 api_key (api key) — OpenCode Go usage endpoint returned 401: invalid key: Bearer [credential redacted]",
 			"  unknown  id=  3 api_key (api key) — api key reference could not be resolved",
 		]);
 		expect(text).toContain("1 ok, 1 failed, 2 unverifiable, 4 total");

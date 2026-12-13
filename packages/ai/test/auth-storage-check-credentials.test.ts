@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "bun:test";
+import { SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import {
 	type AuthCredential,
 	type AuthCredentialStore,
@@ -12,6 +13,7 @@ import {
 import type { UsageReport } from "@oh-my-pi/pi-ai/usage";
 import { claudeUsageProvider } from "@oh-my-pi/pi-ai/usage/claude";
 import { ollamaCloudUsageProvider } from "@oh-my-pi/pi-ai/usage/ollama";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import { oauthCredential, seededAuthStore } from "./helpers/uai1";
 
 function row(id: number, provider: string, credential: AuthCredential): StoredAuthCredential {
@@ -102,6 +104,59 @@ describe("AuthStorage.health.check", () => {
 		expect(usage).not.toHaveBeenCalled();
 		expect(completionProbe).not.toHaveBeenCalled();
 		expect(refresh).toHaveBeenCalledTimes(1);
+	});
+
+	it("reports a definitively rejected refresh as failed and leaves the stored row active", async () => {
+		await using temp = await TempDir.create("auth-health-refresh-");
+		const store = await SqliteAuthCredentialStore.open(temp.join("agent.db"));
+		await store.saveOAuth("anthropic", {
+			access: "oat-expired",
+			refresh: "refresh-revoked",
+			expires: Date.now() - 60_000,
+			accountId: "account-expired",
+		});
+		const credentialId = store.listAuthCredentials("anthropic")[0]!.id;
+		const local = new AuthStorage(store, {
+			refreshOAuthCredential: async () => {
+				throw new Error(
+					'anthropic token refresh failed: 400 {"error":"invalid_grant","error_description":"Refresh token not found or invalid"}',
+				);
+			},
+		});
+		try {
+			await local.credentials.reload();
+			const [result] = await local.health.check();
+			expect(result).toMatchObject({ id: credentialId, ok: false });
+			expect(result.reason).toMatch(/oauth refresh failed.*invalid_grant/);
+			expect(store.listAuthCredentials("anthropic").map(entry => entry.id)).toEqual([credentialId]);
+		} finally {
+			local.close();
+			store.close();
+		}
+	});
+
+	it("never reports the probed credential bytes in a reason", async () => {
+		const provider = "opencode-go";
+		const auth = await open([row(22, provider, { type: "api_key", key: "ref:echo" })], {
+			usageProviderResolver: () => ({
+				id: provider,
+				validatesCredentials: true,
+				async fetchUsage({ credential }) {
+					throw new Error(`401: key ${credential.apiKey} is invalid`);
+				},
+			}),
+			configValueResolver: async config => (config === "ref:echo" ? "sk-echoed-secret-1234" : config),
+		});
+		const completionProbe = vi
+			.fn<CompletionProbe>()
+			.mockImplementation(async ({ credential }) => ({
+				ok: false,
+				reason: `rejected Bearer ${credential.type === "api_key" ? credential.apiKey : credential.accessToken}`,
+			}));
+		const [result] = await auth.health.check({ completionProbe });
+		expect(result.reason).toBe("401: key [credential redacted] is invalid");
+		expect(result.completion?.reason).toBe("rejected Bearer [credential redacted]");
+		expect(JSON.stringify(result)).not.toContain("sk-echoed-secret-1234");
 	});
 
 	it.each([

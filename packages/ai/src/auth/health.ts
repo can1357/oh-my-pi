@@ -35,6 +35,22 @@ import { oauthUsageRequest, usageCacheIdentity, usageRequest } from "./usage-cac
 import type { UsageRequestDescriptor } from "./usage-cache";
 import { isUsageLimitExhausted, reserveUsageLimits, usageReportMetadataValue } from "./usage-report";
 
+/** Shorter values (and the broker's refresh sentinel) are not credential bytes worth masking. */
+const MIN_REDACTED_SECRET_LENGTH = 8;
+
+/** Replace every probed credential byte string in `result`'s diagnostics. */
+function redactProbeSecrets(result: CredentialHealthResult, secrets: readonly (string | undefined)[]): void {
+	const redact = (text: string): string => {
+		for (const secret of secrets) {
+			if (!secret || secret.length < MIN_REDACTED_SECRET_LENGTH || secret === REMOTE_REFRESH_SENTINEL) continue;
+			text = text.replaceAll(secret, "[credential redacted]");
+		}
+		return text;
+	};
+	if (result.reason) result.reason = redact(result.reason);
+	if (result.completion?.reason) result.completion.reason = redact(result.completion.reason);
+}
+
 /** Dependencies for model pool health and stored credential probes. */
 export interface CredentialHealthDeps {
 	store: AuthCredentialStore;
@@ -346,11 +362,13 @@ export class CredentialHealth implements HealthApi {
 				const refreshable = buildRefreshableOauthCredential(initialRequest.credential);
 				if (refreshable) {
 					try {
+						// Advisory, as a usage poll: a dead grant is reported, never disabled here.
 						const refreshed = await this.#deps.refresher.refresh(
 							row.provider as Provider,
 							refreshable,
 							row.id,
 							probeSignal,
+							"usage-probe",
 						);
 						const refreshedCredential = mergeRefreshedUsageCredential(initialRequest.credential, refreshed);
 						oauthCredential = mergeRefreshedCredential(cred, refreshed);
@@ -371,11 +389,16 @@ export class CredentialHealth implements HealthApi {
 				}
 			}
 
+			// Provider error text may echo the bytes it rejected; a reason never carries them.
+			const secrets = [params.credential.apiKey, params.credential.accessToken, params.credential.refreshToken];
+			if (cred.type === "oauth") secrets.push(cred.access, cred.refresh);
+
 			if (refreshError) {
 				base.ok = false;
 				base.reason = refreshError;
 				// Refresh failed → the access token is unusable. Skip both probes;
 				// they would only re-surface the same upstream failure.
+				redactProbeSecrets(base, secrets);
 				results.push(base);
 				continue;
 			}
@@ -418,6 +441,7 @@ export class CredentialHealth implements HealthApi {
 						params.credential,
 						oauthCredential && getProviderDefinition(row.provider)?.getApiKey?.(oauthCredential),
 					);
+					secrets.push(probeCred?.apiKey);
 					base.completion = probeCred
 						? await completionProbe({
 								provider: row.provider as Provider,
@@ -434,6 +458,7 @@ export class CredentialHealth implements HealthApi {
 				}
 			}
 
+			redactProbeSecrets(base, secrets);
 			results.push(base);
 		}
 
