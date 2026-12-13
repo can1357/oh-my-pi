@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed the browser relay cursor trailing clicks and drags, including after the page had already received the drop.
+
 ## [19.6.0] - 2026-12-12
 
 ### Added

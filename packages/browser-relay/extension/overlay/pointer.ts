@@ -50,8 +50,6 @@ export class Pointer {
 	/** The trip being played, with the animation playing it. */
 	#trip: { plan: Trip; run: Animation } | null = null;
 	#leaning: Animation | null = null;
-	/** A press that arrived while the arrow was still travelling to it. */
-	#queuedRing: Point | null = null;
 	#chipWidths = new Map<Verb, number>();
 	#chipTimer: number | undefined;
 	#restTimer: number | undefined;
@@ -84,7 +82,12 @@ export class Pointer {
 		if (target) {
 			this.#lastAim = target;
 			this.#cursor.classList.remove("rest");
-			this.#travel(target);
+			// Contact (a press, its release, a move with a button down) interrupts even a trip already headed there. A
+			// move's `buttons` mask outranks the gesture, whose release goes undrawn when omp cancels a press off-page.
+			const held =
+				input.kind === "move" && (input.buttons === undefined ? gesture.pressedAt !== null : input.buttons !== 0);
+			if (held || input.kind === "press" || input.kind === "release") this.#place(target);
+			else this.#travel(target);
 		}
 		if (input.kind === "press") {
 			const last = this.#lastPress;
@@ -94,10 +97,7 @@ export class Pointer {
 				this.#lastInputAt - last.at < MULTI_CLICK_MS &&
 				Math.hypot(input.x - last.x, input.y - last.y) < 2;
 			this.#lastPress = { x: input.x, y: input.y, at: this.#lastInputAt };
-			if (!repeat) {
-				if (this.#trip) this.#queuedRing = { x: input.x, y: input.y };
-				else this.#ring(input);
-			}
+			if (!repeat) this.#ring(input);
 		}
 		this.#label(verb);
 		this.#onAim(target);
@@ -121,7 +121,6 @@ export class Pointer {
 		this.#gesture = NO_GESTURE;
 		this.#lastAim = null;
 		this.#lastPress = null;
-		this.#queuedRing = null;
 		this.#chip.classList.remove("on");
 		this.#cursor.classList.remove("on");
 		this.#onAim(null);
@@ -137,9 +136,7 @@ export class Pointer {
 	relayout(): void {
 		this.#chipWidths.clear();
 		if (!this.#shown || !this.#cursor.classList.contains("rest")) return;
-		this.#land();
-		this.#at = this.#restPoint();
-		this.#cursor.style.setProperty("transform", translate(this.#at));
+		this.#place(this.#restPoint());
 	}
 
 	#restPoint(): Point {
@@ -151,8 +148,7 @@ export class Pointer {
 		if (!this.#shown) {
 			// A fresh arrow starts from the rest corner, so its first trip reads as arriving.
 			this.#shown = true;
-			this.#at = this.#restPoint();
-			this.#cursor.style.setProperty("transform", translate(this.#at));
+			this.#place(this.#restPoint());
 		}
 		this.#cursor.classList.add("on");
 	}
@@ -177,13 +173,17 @@ export class Pointer {
 		return tripPointAt(this.#trip.plan, typeof elapsed === "number" ? elapsed : 0);
 	}
 
+	#place(to: Point): void {
+		this.#land();
+		this.#at = to;
+		this.#cursor.style.setProperty("transform", translate(to));
+	}
+
 	/** Move the tip to `to` along a planned trip, from wherever it is drawn now. */
 	#travel(to: Point): void {
 		if (Math.hypot(to.x - this.#at.x, to.y - this.#at.y) < TRIP.snapPx) return;
 		const from = this.#tip();
-		this.#land();
-		this.#at = to;
-		this.#cursor.style.setProperty("transform", translate(to));
+		this.#place(to);
 		const plan = planTrip(from, to);
 		if (plan.durationMs === 0 || skipMotion()) return;
 		const timing = { duration: plan.durationMs, easing: "linear" };
@@ -201,15 +201,12 @@ export class Pointer {
 		};
 	}
 
-	/** End the running trip, if any, and draw the ring of a press that was waiting for it. */
+	/** End the running trip, if any. */
 	#land(): void {
 		this.#trip?.run.cancel();
 		this.#leaning?.cancel();
 		this.#trip = null;
 		this.#leaning = null;
-		const queued = this.#queuedRing;
-		this.#queuedRing = null;
-		if (queued) this.#ring(queued);
 	}
 
 	#ring(point: Point): void {
