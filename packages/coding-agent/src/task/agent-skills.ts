@@ -1,5 +1,5 @@
 import type { Settings } from "../config/settings";
-import { parseArrayOrCSV, parseBoolean } from "../discovery/helpers";
+import { parseAgentAllowlist } from "../discovery/helpers";
 import { filterSkillsByAllowlist, isProjectSkill, type Skill } from "../extensibility/skills";
 import { cfgTaskAgentSkills } from "./settings";
 import type { AgentDefinition } from "./types";
@@ -11,14 +11,8 @@ interface TaskAgentSkillsSelection {
 }
 
 function parseTaskAgentSkills(raw: unknown): TaskAgentSkillsSelection | undefined {
-	const flag = parseBoolean(raw);
-	const keyword = typeof raw === "string" ? raw.trim() : undefined;
-	if (raw === undefined || flag === true || keyword === "*") return undefined;
-	if (flag === false || keyword === "none") return { includeProject: false, patterns: [] };
-	const entries =
-		parseArrayOrCSV(raw)
-			?.map(entry => entry.trim())
-			.filter(Boolean) ?? [];
+	const entries = parseAgentAllowlist(raw);
+	if (entries === undefined) return undefined;
 	return {
 		includeProject: entries.includes("project"),
 		patterns: entries.filter(entry => entry !== "project"),

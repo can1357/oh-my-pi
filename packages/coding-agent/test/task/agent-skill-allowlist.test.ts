@@ -23,7 +23,7 @@ const workspace = useMockWorkspace("omp-agent-skill-allowlist-", "test/agent-ski
 /** The parent session's skills, in its listing order. */
 const SKILL_NAMES = ["alpha", "beta", "review-code", "review-docs"];
 /** The fixture skills project-scope filtering keeps, in listing order. */
-const PROJECT_SKILL_NAMES = ["alpha", "beta", "review-code"];
+const PROJECT_SKILL_NAMES = ["alpha", "review-code"];
 
 function skillProvenance(name: string, filePath: string): Pick<Skill, "source" | "_source"> {
 	if (name === "alpha") {
@@ -33,7 +33,12 @@ function skillProvenance(name: string, filePath: string): Pick<Skill, "source" |
 		};
 	}
 	if (name === "beta") return { source: "project" };
-	if (name === "review-code") return { source: "plugin:project" };
+	if (name === "review-code") {
+		return {
+			source: "plugin:project",
+			_source: { provider: "plugin", providerName: "Plugin", path: filePath, level: "project" },
+		};
+	}
 	return {
 		source: "agents:user",
 		_source: { provider: "agents", providerName: "Agents", path: filePath, level: "user" },

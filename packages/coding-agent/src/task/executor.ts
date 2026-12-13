@@ -69,7 +69,7 @@ import { buildSkillPromptMessage, type Skill } from "../extensibility/skills";
 import type { HindsightSessionStateApi } from "../hindsight/state";
 import type { LocalProtocolOptions } from "../internal-urls";
 import { IrcBus } from "../irc/bus";
-import { parseAgentMcp } from "../discovery/helpers";
+import { parseAgentAllowlist } from "../discovery/helpers";
 import type { MCPManagerApi, MCPToolGrant, MCPToolScope } from "../mcp/manager";
 import { intersectMCPServers, scopeMCPManager, unscopeMCPManager } from "../mcp/server-scope";
 import type { MnemopiSessionStateApi } from "../mnemopi/state";
@@ -5971,7 +5971,7 @@ async function runSubprocessOnThisThread(options: ExecutorOptions): Promise<Sing
 			// `task.agentMcp` replaces the frontmatter declaration; agents without an entry keep theirs.
 			const mcpOverrides = cfgTaskAgentMcp.get(settings);
 			const declaredMcp = Object.hasOwn(mcpOverrides, agent.name)
-				? parseAgentMcp(mcpOverrides[agent.name])
+				? parseAgentAllowlist(mcpOverrides[agent.name])
 				: agent.mcp;
 			const mcpServers = intersectMCPServers(options.mcpServers, declaredMcp);
 			const parentMcp = options.mcpManager;

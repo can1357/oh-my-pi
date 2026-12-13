@@ -92,9 +92,9 @@ export function filterSkillsByAllowlist<T extends readonly Skill[]>(
 	return skills.filter(skill => patterns.some(pattern => pattern.match(skill.name)));
 }
 
-/** Whether `skill` is project-scoped, by discovery metadata or its source tag. */
+/** Whether `skill` is project-scoped by its discovery metadata. */
 export function isProjectSkill(skill: Skill): boolean {
-	return skill._source?.level === "project" || skill.source === "project" || skill.source.endsWith(":project");
+	return skill._source?.level === "project";
 }
 
 /**
