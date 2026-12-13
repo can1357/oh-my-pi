@@ -17,13 +17,14 @@ import { cfgMemoryBackend } from "../memory-backend/settings";
 /** Id prefixes of the memory backends' own settings; their live edits reconfigure the active backend. */
 const MEMORY_BACKEND_SETTING_PREFIXES: readonly string[] = ["hindsight.", "mnemopi.", "sharpshooter.", "cognee."];
 
-let memorySettings: Derived<Record<string, unknown>> | undefined;
+let memorySettings: Derived<MemorySettingsSnapshot> | undefined;
 
 /**
  * `memory.backend` plus every backend's own settings, each as the session's effective value and as the
  * operator configured it (`grantAuthority`, never a project layer). Both are compared because a project
- * layer that pins a value can hide an operator's change to it: the effective value is unchanged while
- * the running backend, which enforces against the operator's, must be rebuilt.
+ * layer that pins a value can hide an operator's change to it: no effective value moves, so no
+ * effective-change listener fires, while the running backend — which enforces against the operator's
+ * value — must still be rebuilt.
  */
 function memorySettingsValue(): Derived<MemorySettingsSnapshot> {
 	memorySettings ??= combine(
@@ -103,9 +104,10 @@ export class SessionMemory {
 		if (this.#memoryAgentDir) this.#runtimeCwd = host.cwd();
 		// Subagents alias the parent's backend state and never replace it live.
 		if (options.memoryEnabled !== false && this.#memoryAgentDir && this.#memoryTaskDepth === 0) {
-			const value = memorySettingsValue();
-			this.#observedSettings = value.get(host.settings);
-			value.listen(host, () => this.#observeSettings());
+			this.#observedSettings = memorySettingsValue().get(host.settings);
+			// Re-check after every rebuild of the settings layers, not only when an effective value
+			// changes: an operator edit masked by a project pin moves no effective value.
+			this.#host.addDisposer(host.settings.onLayersChange(() => this.#observeSettings()));
 		}
 	}
 

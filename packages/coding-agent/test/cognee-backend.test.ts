@@ -882,11 +882,12 @@ describe("cogneeBackend", () => {
 			const stateBefore = getCogneeSessionState(backendSession as never);
 
 			// The operator turns autoCapture off. The effective value stays true (the project pins it), so
-			// only the operator-layer observation can trigger the rebuild that stops uploads.
+			// no effective-value listener fires; the layer-change subscription must still rebuild the
+			// backend. The rebuild is awaited through the transition queue without calling settle().
 			cfgCogneeAutoCapture.set(settings, false);
 			expect(cfgCogneeAutoCapture.get(settings)).toBe(true);
 			expect(cfgCogneeAutoCapture.get(settings.grantAuthority())).toBe(false);
-			await memory.settle();
+			await memory.transition;
 
 			const stateAfter = getCogneeSessionState(backendSession as never);
 			expect(stateAfter).toBeDefined();
