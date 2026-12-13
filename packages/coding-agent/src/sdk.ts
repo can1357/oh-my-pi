@@ -4000,11 +4000,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					? parseModelPattern(options.modelPatternParentFallback, availableModels, matchPreferences)
 					: undefined;
 				if (parentFallback?.model) {
-					model = parentFallback.model;
-					if (parentFallback.explicitThinkingLevel) restoredSessionThinkingLevel = parentFallback.thinkingLevel;
-					adoptThinkingForModel(parentFallback.model);
-					void prewarmModelConnection(parentFallback.model);
-					modelFallbackMessage += `. Using parent model ${parentFallback.model.provider}/${parentFallback.model.id}`;
+					const parentKey = formatModelString(parentFallback.model);
+					if (resolveDisabledModelKeys([parentFallback.model], disabledModelPatterns(settings)).has(parentKey)) {
+						modelFallbackMessage = `Parent model ${parentKey} is disabled by disabledModels`;
+					} else {
+						model = parentFallback.model;
+						if (parentFallback.explicitThinkingLevel) restoredSessionThinkingLevel = parentFallback.thinkingLevel;
+						adoptThinkingForModel(parentFallback.model);
+						void prewarmModelConnection(parentFallback.model);
+						modelFallbackMessage += `. Using parent model ${parentFallback.model.provider}/${parentFallback.model.id}`;
+					}
 				}
 			}
 		}

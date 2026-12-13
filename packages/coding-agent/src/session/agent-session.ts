@@ -16705,6 +16705,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (explicitModel && !this.#modelRegistry.hasConfiguredAuth(explicitModel)) {
 			throw new Error(`No API key for ${explicitModel.provider}/${explicitModel.id}`);
 		}
+		if (explicitModel && modelIsDisabled(explicitModel, this.settings)) {
+			throw new Error(`Model "${formatModelString(explicitModel)}" is disabled by disabledModels`);
+		}
 		using _transition = this.#beginSessionTransition();
 		const previousSessionFile = this.sessionManager.getSessionFile();
 		const switchingToDifferentSession = previousSessionFile
