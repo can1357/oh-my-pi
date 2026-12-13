@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Fixed forking or rebuilding a long session in Tern resending the whole transcript; blocks that did not change are no longer sent again.
+- Fixed resuming a session in Tern uploading images Tern already holds.
+
 ## [19.6.0] - 2026-12-12
 
 ### Changed
