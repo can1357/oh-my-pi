@@ -58,7 +58,10 @@ export function formatPersistenceNotice(notice: SessionPersistenceNotice): strin
 	let message: string;
 	switch (notice.reason) {
 		case "open-elsewhere":
-			message = `This process cannot confirm exclusive access to session ${from}. It left that file untouched and now saves to ${to}.`;
+			message = `Session ${from} is open for writing in another omp process, so this session now saves to ${to} instead of mixing its entries into that file.`;
+			break;
+		case "lease-lost":
+			message = `Lost contact with the session daemon. Session ${from} was left untouched and now saves to ${to}.`;
 			break;
 		case "replaced":
 			message = `Session ${from} changed on disk and no longer reads as this session; it is left untouched and this session now saves to ${to}.`;

@@ -264,6 +264,7 @@ export interface SessionStorage {
 		sessionPath: string,
 		options?: { draftCwd?: string; draftDirectories?: readonly string[]; managed?: boolean },
 	): (() => void) | null;
+	/** False when this writer lost its lease and must continue in a new journal. Omit to trust the original claim. */
 	hasSessionClaim?(sessionId: string): boolean;
 	/** Refresh a held writer's location (including a draft without a journal) in the move broker. */
 	updateSessionOwner?(

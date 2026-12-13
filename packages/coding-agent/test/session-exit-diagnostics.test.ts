@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { IsolatedDaemon } from "./fixtures/daemon-harness";
+import { IsolatedDaemon, waitFor } from "./fixtures/daemon-harness";
+import { daemonClient } from "../src/daemon/client";
+import { FileSessionStorage } from "../src/session/session-storage";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
@@ -192,6 +194,28 @@ describe("session exit diagnostics", () => {
 				.getEntries()
 				.some(entry => entry.type === "custom" && entry.customType === SESSION_EXIT_CUSTOM_TYPE),
 		).toBe(false);
+	});
+
+	it("saves the exit marker and pending tools when exit is the first write after daemon loss", async () => {
+		await using _daemon = await IsolatedDaemon.running();
+		const { dir, modelRegistry } = await setup("pi-session-lost-exit-");
+		const storage = new FileSessionStorage();
+		const manager = SessionManager.create(dir.path(), dir.path(), storage);
+		await startPendingTool(createSession(manager, modelRegistry));
+		await manager.flush();
+		const file = manager.getSessionFile()!;
+		const original = await Bun.file(file).text();
+		const reasons: string[] = [];
+		manager.onPersistenceNotice(notice => reasons.push(notice.reason));
+		expect(storage.hasSessionClaim(manager.getSessionId())).toBe(true);
+		await (await daemonClient()).request({ op: "shutdown" });
+		await waitFor(() => !storage.hasSessionClaim(manager.getSessionId()), "session lease loss");
+		await session!.dispose();
+		session = undefined;
+		expect(manager.getSessionFile()).not.toBe(file);
+		expect(await Bun.file(file).text()).toBe(original);
+		expect(await readPersistedExit(manager, dir)).toMatchObject({ reason: "dispose", pendingToolCalls: [PENDING] });
+		expect(reasons).toEqual(["lease-lost"]);
 	});
 
 	it("does not fork a session another live process owns when this process only loaded it", async () => {

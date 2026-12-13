@@ -1239,13 +1239,14 @@ export class SessionPersistenceIndeterminateError extends AggregateError {
  */
 export interface SessionPersistenceNotice {
 	/**
-	 * `"open-elsewhere"`: this process could not obtain or retain exclusive
-	 * ownership of `from`, so it continues in a sibling instead. `"replaced"`: `from` changed on disk and no longer
+	 * `"open-elsewhere"`: another writer holds the session.
+	 * `"lease-lost"`: this writer lost contact with the daemon.
+	 * `"replaced"`: the journal changed on disk and no longer
 	 * reads as this session's journal, so it is left untouched. `"contested"`:
 	 * a writer without the ownership lease kept changing `from` through every
 	 * read-back-and-retry pass, so this session stops racing it.
 	 */
-	reason: "open-elsewhere" | "replaced" | "contested";
+	reason: "open-elsewhere" | "lease-lost" | "replaced" | "contested";
 	/** The session file this session was saving to. */
 	from: string;
 	/** The fresh sibling it saves to from now on: same directory, a new session id whose `parentSession` is the old one. */
@@ -1677,19 +1678,14 @@ export class SessionManager {
 		};
 	}
 
-	/**
-	 * Whether another live omp process owns this session, claiming it first
-	 * when it is free. A non-owner never writes the session's file: its next
-	 * write moves this session to a sibling with a new id instead, so two
-	 * processes never mix their entries in one journal and the owner's full
-	 * rewrites never race the other process's appends.
-	 */
-	#sessionOwnedElsewhere(): boolean {
-		if (this.#released || this.#sessionFileRelocating) return false;
+	/** A rejected claim belongs to another writer. A lost claim still has this writer's entries to save. */
+	#continuationReason(): "open-elsewhere" | "lease-lost" | undefined {
+		if (this.#released || this.#sessionFileRelocating) return;
 		this.#claimSession();
 		const claim = this.#sessionClaim;
-		if (!claim || claim.sessionId !== this.#sessionId) return false;
-		return !claim.release || this.#storage.hasSessionClaim?.(claim.sessionId) === false;
+		if (!claim || claim.sessionId !== this.#sessionId) return;
+		if (!claim.release) return "open-elsewhere";
+		if (this.#storage.hasSessionClaim?.(claim.sessionId) === false) return "lease-lost";
 	}
 
 	/**
@@ -2046,10 +2042,8 @@ export class SessionManager {
 		commitGuard?: () => boolean,
 		recoveries = 0,
 	): Promise<void> {
-		const target =
-			sessionFile === this.#sessionFile && this.#sessionOwnedElsewhere()
-				? this.#moveOffSessionFile("open-elsewhere")
-				: sessionFile;
+		const reason = sessionFile === this.#sessionFile ? this.#continuationReason() : undefined;
+		const target = reason ? this.#moveOffSessionFile(reason) : sessionFile;
 		const body = this.#serializeBody();
 		const options = { expectedSize: this.#expectedDiskSize, commitGuard };
 		try {
@@ -2233,7 +2227,8 @@ export class SessionManager {
 		if (!targetPath) return;
 
 		try {
-			if (this.#sessionOwnedElsewhere()) targetPath = this.#moveOffSessionFile("open-elsewhere");
+			const reason = this.#continuationReason();
+			if (reason) targetPath = this.#moveOffSessionFile(reason);
 			let body = this.#serializeBody();
 			this.#diskEpoch++;
 			this.#diskTail = Promise.resolve();
@@ -2365,7 +2360,8 @@ export class SessionManager {
 			do {
 				this.#atomicRewriteDirty = false;
 				await this.#closeWriterHandle();
-				if (this.#sessionOwnedElsewhere()) this.#moveOffSessionFile("open-elsewhere");
+				const reason = this.#continuationReason();
+				if (reason) this.#moveOffSessionFile(reason);
 				const sessionFile = this.#sessionFile;
 				if (!sessionFile) return false;
 				if (this.#diskEpoch !== epoch) return false;
@@ -2552,7 +2548,7 @@ export class SessionManager {
 		// Cold/divergent: not on disk yet, in-memory entries diverged from the
 		// file, or another live process owns it → rewrite the whole file
 		// synchronously (to a sibling in the last case) and keep going.
-		if (!this.#fileIsCurrent || this.#rewriteRequired || this.#sessionOwnedElsewhere()) {
+		if (!this.#fileIsCurrent || this.#rewriteRequired || this.#continuationReason()) {
 			this.#rewriteSynchronously();
 			return;
 		}
@@ -2660,7 +2656,7 @@ export class SessionManager {
 			this.#rewriteRequired ||
 			!this.#hasTitleSlot ||
 			!this.#storage.existsSync(this.#sessionFile) ||
-			this.#sessionOwnedElsewhere()
+			this.#continuationReason()
 		) {
 			await this.#rewriteAtomically();
 			return;
@@ -4377,7 +4373,7 @@ export class SessionManager {
 	 * only loaded a session it does not own has nothing of its own to save.
 	 */
 	isOwnedElsewhere(): boolean {
-		return this.#sessionOwnedElsewhere();
+		return this.#continuationReason() === "open-elsewhere";
 	}
 
 	getArtifactsDir(): string | null {
