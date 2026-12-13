@@ -3100,7 +3100,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// stay usable and only redacted text reaches the buffer or the hook.
 		this.#onSseEvent = (event, model) => {
 			const obfuscator = this.#obfuscator;
-			const shown = obfuscator?.obfuscates() ? obfuscateRawSseEvent(obfuscator, event) : event;
+			// The buffer keeps only `event` and `raw`; the payload is masked for the hook alone.
+			const shown = obfuscator?.obfuscates()
+				? obfuscateRawSseEvent(obfuscator, event, { payload: configuredOnSseEvent !== undefined })
+				: event;
 			this.rawSseDebugBuffer.recordEvent(shown, model);
 			configuredOnSseEvent?.(shown, model);
 		};
