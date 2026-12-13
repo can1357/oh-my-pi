@@ -215,30 +215,22 @@ function dial(): Promise<IpcConnection> {
  * reason it starts without the launch project's dotenv values, which every unit
  * it spawns would otherwise inherit for the daemon's whole life (issue #22264).
  *
- * On Windows a detached `Bun.spawn` still leaves the child in every job object
- * this process is in, and a terminal host that terminates its job on close
- * would take down the daemon and every other session's units with it, so the
- * daemon breaks away from those jobs where they permit it (issue #20722). It
- * has no console either way, so its units spawn hidden.
+ * It also leaves this process's tree, so a host that kills this session's
+ * descendants does not take down the daemon every other session shares:
+ * on POSIX a double fork reparents it away from this process, which
+ * PPID-walking tree killers would otherwise follow (issue #22618); on Windows
+ * it breaks away from this process's job objects where they permit it (issue
+ * #20722), and it has no console, so its units spawn hidden.
  */
 function spawnDaemon(): void {
 	const spawn = resolveWorkerSpawnCmd(DAEMON_WORKER_ARG);
-	const cwd = spawn.cwd ?? daemonDir();
-	const env = filterChildShellEnv(Bun.env, getDotenvProjectDir());
-	if (process.platform === "win32") {
-		const [application, ...args] = spawn.cmd;
-		spawnBreakaway({ application, args, env, cwd });
-		return;
-	}
-	const child = Bun.spawn(spawn.cmd, {
-		cwd,
-		env,
-		stdin: "ignore",
-		stdout: "ignore",
-		stderr: "ignore",
-		detached: true,
+	const [application, ...args] = spawn.cmd;
+	spawnBreakaway({
+		application,
+		args,
+		env: filterChildShellEnv(Bun.env, getDotenvProjectDir()),
+		cwd: spawn.cwd ?? daemonDir(),
 	});
-	child.unref();
 }
 
 function abortError(op: DaemonOp["op"]): Error {

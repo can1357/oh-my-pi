@@ -46,6 +46,12 @@ export type HookLookTerm = PickerTerm & {
 	readonly searchable: boolean;
 	readonly query: { readonly text: string; readonly cursor: number };
 	readonly help?: string;
+	/** The search hint while nothing is typed (default "Type to search"); its row then always shows. */
+	readonly placeholder?: string;
+	/** Shown in place of an empty list (default "No matching options"). */
+	readonly empty?: string;
+	/** A line under the list: a fetch in flight (`dim`) or one that failed (`error`). */
+	readonly status?: { readonly text: string; readonly tone: "dim" | "error" };
 };
 
 /** Segment colors by position (the status line's chip palette). */
@@ -179,9 +185,11 @@ function listRows(theme: Theme, term: HookLookTerm, width: number): { text: stri
 		for (const text of optionLines(theme, option, selected, mode, width))
 			rows.push({ text, highlight: selected && !option.disabled });
 	}
-	if (options.length === 0) rows.push({ text: theme.style("dim", "  No matching options"), highlight: false });
+	if (options.length === 0 && !term.status)
+		rows.push({ text: theme.style("dim", `  ${term.empty ?? "No matching options"}`), highlight: false });
+	if (term.status) rows.push({ text: theme.style(term.status.tone, `  ${term.status.text}`), highlight: false });
 	const searching = term.query.text.length > 0;
-	if (start > 0 || end < options.length || compact || searching) {
+	if (start > 0 || end < options.length || compact || searching || term.placeholder !== undefined) {
 		const shown = options.length === 0 ? 0 : term.cursor + 1;
 		const total =
 			term.query.text.trim() && options.length !== term.total
@@ -190,7 +198,7 @@ function listRows(theme: Theme, term: HookLookTerm, width: number): { text: stri
 		rows.push({
 			text: term.query.text.trim()
 				? `${theme.style("dim", `  (${total})  Search: `)}${caretField(theme, "", term.query.text, term.query.cursor, visibleWidth(term.query.text) + 1)}`
-				: theme.style("dim", `  (${total})  Type to search`),
+				: theme.style("dim", `  (${total})  ${term.placeholder ?? "Type to search"}`),
 			highlight: false,
 		});
 	}

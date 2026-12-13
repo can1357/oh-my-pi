@@ -3,17 +3,17 @@
  * `data` column in plaintext, plaintext rows stay readable, and the refresh
  * pipeline's compare-and-set still matches rows whose bytes change on every seal.
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { Database } from "bun:sqlite";
 import * as path from "node:path";
-import { CredentialCipher } from "@oh-my-pi/pi-ai/auth/credential-cipher";
+import * as vault from "@oh-my-pi/pi-ai/auth/credential-cipher";
 import {
 	SqliteAuthCredentialStore,
 	type SqliteAuthCredentialStoreOptions,
 	serializeCredential,
 } from "@oh-my-pi/pi-ai/auth/sqlite-credential-store";
 import type { AuthCredential } from "@oh-my-pi/pi-ai/auth/types";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { logger, TempDir } from "@oh-my-pi/pi-utils";
 
 const PROVIDER = "anthropic";
 const login: AuthCredential = {
@@ -29,7 +29,8 @@ const rotated: AuthCredential = { ...login, access: "ya29.rotated", refresh: "1/
 describe("sealed credential rows", () => {
 	let dir: TempDir;
 	let dbPath: string;
-	const cipher = new CredentialCipher(new Uint8Array(32).fill(7));
+	const cipher = new vault.CredentialCipher(new Uint8Array(32).fill(7));
+	const foreignCipher = new vault.CredentialCipher(new Uint8Array(32).fill(9));
 
 	const open = (options: SqliteAuthCredentialStoreOptions = {}) =>
 		new SqliteAuthCredentialStore(new Database(dbPath), options);
@@ -48,7 +49,93 @@ describe("sealed credential rows", () => {
 	});
 
 	afterEach(() => {
+		vi.restoreAllMocks();
 		dir.removeSync();
+	});
+
+	function storedIdentityKey(): string | null {
+		using db = new Database(dbPath, { readonly: true });
+		const row = db.query<{ identity_key: string | null }, []>("SELECT identity_key FROM auth_credentials").get();
+		if (!row) throw new Error("expected one auth_credentials row, found none");
+		return row.identity_key;
+	}
+
+	/** Seals `login` with no identity key recorded, like a row written before identity keys existed. */
+	async function sealLoginWithoutIdentityKey(): Promise<string> {
+		const sealing = open({ cipher, encrypt: true });
+		await sealing.upsertAuthCredential(PROVIDER, login);
+		sealing.close();
+		const identityKey = storedIdentityKey();
+		if (identityKey === null) throw new Error("upserting a login with an account id stored no identity key");
+		using db = new Database(dbPath);
+		db.run("UPDATE auth_credentials SET identity_key = NULL");
+		return identityKey;
+	}
+
+	const UNOPENABLE_WARNING = "sealed under a master key";
+
+	it("opens a sealed store without the unopenable-key warning and backfills its identity keys", async () => {
+		const identityKey = await sealLoginWithoutIdentityKey();
+		const warn = vi.spyOn(logger, "warn");
+		vi.spyOn(vault, "loadCredentialCipher").mockResolvedValue(cipher);
+
+		const store = await SqliteAuthCredentialStore.open(dbPath, { encrypt: true });
+		expect(store.listAuthCredentials(PROVIDER).map(row => row.credential)).toEqual([login]);
+		store.close();
+
+		expect(warn.mock.calls.filter(([message]) => String(message).includes(UNOPENABLE_WARNING))).toEqual([]);
+		expect(storedIdentityKey()).toBe(identityKey);
+	});
+
+	it("keeps a peer's rewrite of a sealed row the backfill read before it", async () => {
+		const staleIdentityKey = await sealLoginWithoutIdentityKey();
+		let peerIdentityKey: string | null = null;
+		// The backfill opens each row between reading it and writing its identity key: a peer commits there.
+		const racingCipher = new (class extends vault.CredentialCipher {
+			override open(sealed: vault.SealedCredential): string {
+				const plaintext = super.open(sealed);
+				if (peerIdentityKey === null) {
+					const peer = open({ cipher, encrypt: true });
+					const [stored] = peer.listAuthCredentials(PROVIDER);
+					peer.updateAuthCredential(stored.id, {
+						...login,
+						accountId: "peer-account",
+						email: "peer@example.com",
+						access: "ya29.peer",
+					});
+					peer.close();
+					peerIdentityKey = storedIdentityKey();
+				}
+				return plaintext;
+			}
+		})(new Uint8Array(32).fill(7));
+		vi.spyOn(vault, "loadCredentialCipher").mockResolvedValue(racingCipher);
+
+		const store = await SqliteAuthCredentialStore.open(dbPath, { encrypt: true });
+		store.close();
+
+		expect(peerIdentityKey).toEqual(expect.any(String));
+		expect(peerIdentityKey).not.toBe(staleIdentityKey);
+		expect(storedIdentityKey()).toBe(peerIdentityKey);
+	});
+
+	it("opens while a peer holds the write lock and backfills on the next open", async () => {
+		const identityKey = await sealLoginWithoutIdentityKey();
+		vi.spyOn(vault, "loadCredentialCipher").mockResolvedValue(cipher);
+		const writer = new Database(dbPath);
+		writer.run("BEGIN IMMEDIATE");
+		try {
+			const store = await SqliteAuthCredentialStore.open(dbPath, { encrypt: true });
+			expect(store.listAuthCredentials(PROVIDER).map(row => row.credential)).toEqual([login]);
+			store.close();
+		} finally {
+			writer.run("ROLLBACK");
+			writer.close();
+		}
+		expect(storedIdentityKey()).toBeNull();
+
+		(await SqliteAuthCredentialStore.open(dbPath, { encrypt: true })).close();
+		expect(storedIdentityKey()).toBe(identityKey);
 	});
 
 	it("seals new rows, reads them back, and leaves earlier plaintext rows readable", async () => {
@@ -73,7 +160,7 @@ describe("sealed credential rows", () => {
 		expect(locked.listAuthCredentials().map(row => row.provider)).toEqual(["perplexity"]);
 		locked.close();
 
-		const otherKey = open({ cipher: new CredentialCipher(new Uint8Array(32).fill(9)) });
+		const otherKey = open({ cipher: foreignCipher });
 		expect(otherKey.listAuthCredentials(PROVIDER)).toEqual([]);
 		otherKey.close();
 	});
@@ -133,7 +220,7 @@ describe("sealed credential rows", () => {
 		const sealing = open({ cipher, encrypt: true });
 		await sealing.upsertAuthCredential(PROVIDER, login);
 		sealing.close();
-		const foreign = open({ cipher: new CredentialCipher(new Uint8Array(32).fill(9)), encrypt: true });
+		const foreign = open({ cipher: foreignCipher, encrypt: true });
 		await foreign.upsertAuthCredential("perplexity", { type: "api_key", key: "pplx-foreign" });
 		foreign.close();
 

@@ -136,6 +136,7 @@ import type {
 	UserPythonEvent,
 	UserPythonEventResult,
 } from "./types";
+import type { ExtensionUISearchSource } from "./search-select";
 
 import {
 	cfgExtensionAssistantTextRenderers,
@@ -275,6 +276,13 @@ function createHandlerUIContext(
 	const dialogMethods = {
 		select: (title, options, dialogOptions) =>
 			runDialog(() => ui.select(title, options, attachHandlerSignal(dialogOptions, handlerSignal))),
+		// A method call keeps `searchSelect` generic (`.call` would erase its type parameter).
+		searchSelect: ui.searchSelect
+			? <T>(title: string, source: ExtensionUISearchSource<T>, dialogOptions?: ExtensionUIDialogOptions) =>
+					runDialog(async () =>
+						ui.searchSelect?.(title, source, attachHandlerSignal(dialogOptions, handlerSignal)),
+					)
+			: undefined,
 		confirm: (title, message, dialogOptions) =>
 			runDialog(() => ui.confirm(title, message, attachHandlerSignal(dialogOptions, handlerSignal))),
 		input: (title, placeholder, dialogOptions) =>
@@ -323,6 +331,7 @@ function createHandlerUIContext(
 	} satisfies Pick<
 		ExtensionUIContext,
 		| "select"
+		| "searchSelect"
 		| "confirm"
 		| "input"
 		| "askDialog"

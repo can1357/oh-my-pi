@@ -269,18 +269,26 @@ function defaultChromiumProfile(exe: string): string {
 	return path.join(getBrowserProfilesDir(), `${slug}-${hash}`);
 }
 
+/** The profile omp owns for a spawned Chromium given no `--user-data-dir` of the caller's; null otherwise. */
+export function ownedChromiumProfile(exe: string, appArgs: string[]): string | null {
+	return isChromiumBrowserExecutable(exe) && findUserDataDirInArgs(appArgs) === null
+		? defaultChromiumProfile(exe)
+		: null;
+}
+
 /** Switches for a new process only. A running app need not have these defaults to be driven over CDP. */
 export function buildSpawnArgs(exe: string, appArgs: string[]): string[] {
 	const launchArgs = [...appArgs];
 	if (!appArgs.includes("--allow-file-access-from-files")) launchArgs.push("--allow-file-access-from-files");
-	if (!isChromiumBrowserExecutable(exe) || findUserDataDirInArgs(appArgs) !== null) return launchArgs;
+	const owned = ownedChromiumProfile(exe, appArgs);
+	if (owned === null) return launchArgs;
 	// Skip first-run tabs and keychain prompts on omp's profile. A caller-supplied profile keeps the
 	// real keystore: its existing cookies are encrypted with that key.
 	for (const flag of ["--no-first-run", "--no-default-browser-check", "--use-mock-keychain"]) {
 		if (!appArgs.includes(flag)) launchArgs.push(flag);
 	}
 	if (!appArgs.some(arg => arg.startsWith("--password-store"))) launchArgs.push("--password-store=basic");
-	launchArgs.push(`--user-data-dir=${defaultChromiumProfile(exe)}`);
+	launchArgs.push(`--user-data-dir=${owned}`);
 	return launchArgs;
 }
 
