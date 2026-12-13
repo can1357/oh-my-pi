@@ -1636,7 +1636,13 @@ export async function buildSessionOptions(
 		const { base: selector, speed } = splitCliModelSpeed(parsed.model, modelRegistry.getAll());
 		if (speed) options.modelSpeed = speed;
 		const exact = provider
-			? tryResolveExplicitProviderCliModel(parsed.provider, selector, modelRegistry, disabledProviders)
+			? tryResolveExplicitProviderCliModel(
+					parsed.provider,
+					selector,
+					modelRegistry,
+					disabledProviders,
+					activeSettings,
+				)
 			: undefined;
 		// The explicit fast path bypasses resolveCliModel's denylist check; refuse a disabled pin here too.
 		if (
