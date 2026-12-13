@@ -1,24 +1,34 @@
 import { expect, it } from "bun:test";
-import type { AssistantMessage, AssistantMessageEvent, AssistantMessageEventStream } from "@oh-my-pi/pi-ai";
+import {
+	type AssistantMessage,
+	type AssistantMessageEvent,
+	type AssistantMessageEventStream,
+	Effort,
+} from "@oh-my-pi/pi-ai";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { runBenchCommand } from "@oh-my-pi/pi-coding-agent/cli/bench-cli";
 import type { BenchModelRegistry } from "@oh-my-pi/pi-coding-agent/cli/bench-runtime";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 
-const acmeModel = (id: string, maxTokens: number, contextWindow: number) =>
+const acmeModel = (id: string, maxTokens: number, contextWindow: number, reasoning = false) =>
 	buildModel({
 		provider: "acme",
 		id,
 		name: id,
 		api: "openai-completions",
 		baseUrl: "https://example.test/v1",
-		reasoning: false,
+		reasoning,
 		input: ["text"],
 		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 		maxTokens,
 		contextWindow,
 	});
 // tiny-model: ~4K-token window, like Apple's on-device model.
-const models = [acmeModel("bench-model", 4096, 128_000), acmeModel("tiny-model", 1024, 4096)];
+const models = [
+	acmeModel("bench-model", 4096, 128_000),
+	acmeModel("tiny-model", 1024, 4096),
+	acmeModel("reason-model", 4096, 128_000, true),
+];
 const registry: BenchModelRegistry = {
 	getAll: () => models,
 	getAvailable: () => models,
@@ -37,29 +47,50 @@ function message(usage: { duration?: number; input?: number; cacheWrite?: number
 	} as unknown as AssistantMessage;
 }
 
+interface BenchRequest {
+	model: string;
+	reasoning: string | undefined;
+	text: string;
+	maxTokens: number | undefined;
+	messages: number;
+}
+
 // Runs the bench on a fake stream. `clocked`: each request takes 100ms on a shared fake clock, so a
 // concurrent wave (all streams open before any finishes) completes in 100ms.
 async function bench(
 	flags: Record<string, unknown>,
-	opts: { model?: string; messages?: AssistantMessage[]; clocked?: boolean } = {},
+	opts: {
+		model?: string;
+		models?: string[];
+		settings?: Settings;
+		messages?: AssistantMessage[];
+		clocked?: boolean;
+		requests?: BenchRequest[];
+	} = {},
 ) {
-	const requests: Array<{ text: string; maxTokens: number | undefined; messages: number }> = [];
+	const requests = opts.requests ?? [];
 	const peaks: number[] = [];
 	let clock = 0;
 	let inFlight = 0;
 	let session = 0;
 	const summary = await runBenchCommand(
-		{ models: [`acme/${opts.model ?? "bench-model"}`], flags: { json: true, ...flags } },
+		{ models: opts.models ?? [`acme/${opts.model ?? "bench-model"}`], flags: { json: true, ...flags } },
 		{
-			createRuntime: async () => ({ modelRegistry: registry, close: () => {} }),
+			createRuntime: async () => ({ modelRegistry: registry, settings: opts.settings, close: () => {} }),
 			randomSessionId: () => `sess-${session++}`,
 			writeStdout: () => {},
 			writeStderr: () => {},
 			setExitCode: () => {},
-			streamSimple: (_model, context, options) => {
+			streamSimple: (model, context, options) => {
 				const msg = opts.messages?.[Math.min(requests.length, opts.messages.length - 1)] ?? message();
 				const text = String(context.messages[0].content);
-				requests.push({ text, maxTokens: options?.maxTokens, messages: context.messages.length });
+				requests.push({
+					model: `${model.provider}/${model.id}`,
+					reasoning: options?.reasoning,
+					text,
+					maxTokens: options?.maxTokens,
+					messages: context.messages.length,
+				});
 				peaks.push(++inFlight);
 				const done = clock + 100;
 				const iterator = (async function* () {
@@ -157,4 +188,40 @@ it("--detailed runs single, parallel, then prefill phases at their own concurren
 	expect(parallel).toMatchObject({ concurrency: 2, wallMs: 100 });
 	expect(parallel?.aggregateTps).toBeCloseTo(400, 5);
 	expect(prefill?.stats?.prefillTps.p50).toBeGreaterThan(0);
+});
+
+it("--enabled benchmarks the enabledModels scope, carrying each entry's thinking level like a typed selector", async () => {
+	const scope = ["acme/reason-model:high", "acme/bench-model"];
+	const settings = Settings.isolated({ enabledModels: scope });
+	const enabled = await bench({ profile: "chat", runs: 1, par: 1, enabled: true }, { models: [], settings });
+	const typed = await bench({ profile: "chat", runs: 1, par: 1 }, { models: scope });
+	const targets = (run: typeof enabled) =>
+		run.summary.models.map(({ model, thinking }) => ({ model, thinking: thinking ?? null }));
+	expect(targets(enabled)).toEqual([
+		{ model: "acme/reason-model", thinking: Effort.High },
+		{ model: "acme/bench-model", thinking: null },
+	]);
+	expect(targets(enabled)).toEqual(targets(typed));
+	expect(enabled.requests.map(({ model, reasoning }) => ({ model, reasoning }))).toEqual(
+		typed.requests.map(({ model, reasoning }) => ({ model, reasoning })),
+	);
+	expect(enabled.requests[0]?.reasoning).toBe("high");
+});
+
+it.each([
+	["no enabledModels configured", undefined, [], "none is configured"],
+	[
+		"an enabledModels scope that matches nothing",
+		["acme/missing-model"],
+		[],
+		"No available model matches enabledModels",
+	],
+	["model selectors passed too", ["acme/bench-model"], ["acme/bench-model"], "not both"],
+])("--enabled fails without sending a request: %s", async (_label, scope, selectors, message) => {
+	const requests: BenchRequest[] = [];
+	const settings = scope === undefined ? undefined : Settings.isolated({ enabledModels: scope });
+	await expect(bench({ runs: 1, par: 1, enabled: true }, { models: selectors, settings, requests })).rejects.toThrow(
+		message,
+	);
+	expect(requests).toEqual([]);
 });

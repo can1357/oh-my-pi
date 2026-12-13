@@ -4,6 +4,7 @@
 
 ### Added
 
+- `omp bench --enabled` benchmarks every model in your `enabledModels` scope, keeping each entry's `:level` thinking suffix
 - Leave a model preset with `/modelpreset clear` (or the "no preset" entry of the `/modelpreset` picker): the session goes back to the configured role models and new sessions start on none ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - `/precise` now auto-continues to measure or diagnose an anomaly the assistant reported but only guessed at
 
