@@ -3,6 +3,7 @@ import type { Settings } from "../config/settings";
 import { MOTION_MODES, MOTION_PRESETS } from "../config/motion-presets";
 import { MAGIC_KEYWORDS, type MagicKeywordId } from "./magic-keywords";
 import { TREE_FILTER_MODES } from "./view-model/overlays/tree-selector";
+import { DEFAULT_USAGE_ITEMS, USAGE_ITEMS, type UsageItem } from "./view-model/overlays/usage-row";
 import {
 	CONTEXT_LINE_MODE_VALUES,
 	CUSTOM_STATUS_LINE_DEFAULTS,
@@ -969,29 +970,51 @@ export const cfgDisplayToolActivity = register({
 /** {@link cfgDisplayToolActivity}'s value. */
 export type ToolActivityMode = (typeof TOOL_ACTIVITY_MODES)[number];
 
-export const cfgDisplayShowTokenUsage = register({
-	id: "display.showTokenUsage",
+export const cfgDisplayUsageEnabled = register({
+	id: "display.usage.enabled",
 	type: "boolean",
-	default: false,
+	default: true,
 	ui: {
 		tab: "appearance",
 		group: "Display",
-		label: "Show Token Usage",
-		description: "Show per-turn token usage on assistant messages",
+		label: "Usage Lines",
+		description: "Show usage under assistant replies; Usage Items picks what they hold",
 	},
 });
 
-export const cfgDisplayShowTurnTime = register({
-	id: "display.showTurnTime",
-	type: "boolean",
-	default: false,
+export const cfgDisplayUsageItems = register({
+	id: "display.usage.items",
+	type: "array",
+	default: DEFAULT_USAGE_ITEMS,
+	items: { values: USAGE_ITEMS, label: "usage item" },
 	ui: {
 		tab: "appearance",
 		group: "Display",
-		label: "Show Turn Time",
-		description: "Show the total prompt-to-yield time (including tool calls) on assistant message usage rows",
+		label: "Usage Items",
+		description:
+			"Turn items draw one line under the answer that ends a turn; request items draw a row under each request",
+		condition: "usageLinesShown",
+		options: [
+			{ value: "turn.time", label: "Turn time", description: "Prompt to yield, tool calls included" },
+			{ value: "turn.tokens", label: "Turn tokens", description: "Prompt and output tokens of every request" },
+			{ value: "turn.cost", label: "Turn cost" },
+			{ value: "request.stamp", label: "Request time", description: "When the request finished" },
+			{ value: "request.delta", label: "Request delta", description: "Prompt to this request (Δ)" },
+			{ value: "request.duration", label: "Request duration", description: "How long this API call took" },
+			{ value: "request.input", label: "Request input", description: "Prompt tokens, cache writes included" },
+			{ value: "request.output", label: "Request output" },
+			{ value: "request.cache", label: "Request cache", description: "Cache-read tokens" },
+			{ value: "request.ttft", label: "Request TTFT", description: "Time to first token" },
+			{ value: "request.rate", label: "Request speed", description: "Output tokens per second" },
+			{ value: "request.cost", label: "Request cost", description: "What this API call cost" },
+		],
 	},
 });
+
+/** The usage facts replies show: {@link cfgDisplayUsageItems}, none while usage lines are off. */
+export function usageItems(settings: Settings): ReadonlySet<UsageItem> {
+	return new Set(cfgDisplayUsageEnabled.get(settings) ? cfgDisplayUsageItems.get(settings) : []);
+}
 
 export const cfgDisplayStepSummaries = register({
 	id: "display.stepSummaries",
@@ -1003,7 +1026,7 @@ export const cfgDisplayStepSummaries = register({
 		label: "Step Summaries",
 		description:
 			"Caption each tool-calling step in plain English above its usage row; a step of reads folded into a read group has no row of its own and stays uncaptioned. Each caption sends a small request to the tiny role's model, which may be another provider unless models.offline is on. The request carries the step's text and its tool calls and results, but not your request or the model's thinking.",
-		condition: "tokenUsageShown",
+		condition: "requestUsageShown",
 	},
 });
 
