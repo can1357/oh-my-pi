@@ -425,10 +425,10 @@ it("repairs a stale chronological index on resubmission without replacing the hi
 	const { page_size } = db.query<{ page_size: number }, []>("PRAGMA page_size").get()!;
 	db.run("PRAGMA wal_checkpoint(TRUNCATE)");
 	db.close();
-	const bytes = fs.readFileSync(dbPath);
+	const bytes = await Bun.file(dbPath).bytes();
 	const lastTimestampByte = rootpage * page_size - 1;
 	bytes[lastTimestampByte] = bytes[lastTimestampByte]! ^ 1;
-	fs.writeFileSync(dbPath, bytes);
+	await Bun.write(dbPath, bytes);
 	const damaged = new Database(dbPath, { readonly: true });
 	try {
 		expect(damaged.query("PRAGMA quick_check").get()).toEqual({ quick_check: "ok" });
