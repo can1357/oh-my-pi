@@ -121,11 +121,18 @@ async function readJson(response: Response): Promise<unknown> {
 	try {
 		return await response.json();
 	} catch (cause) {
-		throw oauthProblem("Kilo token endpoint returned malformed JSON", {
-			kind: "validation",
-			definitive: true,
-			cause,
-		});
+		// A SyntaxError means the endpoint sent malformed JSON; any other
+		// rejection is a body-read transport failure (reset, abort) and must
+		// stay non-definitive so a saved login is not disabled by it.
+		const malformed = cause instanceof SyntaxError;
+		throw oauthProblem(
+			malformed ? "Kilo token endpoint returned malformed JSON" : "Kilo token endpoint response could not be read",
+			{
+				kind: "validation",
+				definitive: malformed,
+				cause,
+			},
+		);
 	}
 }
 
@@ -149,10 +156,13 @@ async function enrichFromProfile(
 ): Promise<{ email?: string; orgName?: string }> {
 	if (!profileToken) return { email: base.email };
 	try {
+		// Optional enrichment gets its own short deadline; only caller
+		// cancellation (checked in the catch) is terminal.
+		const profileSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(5_000)]) : AbortSignal.timeout(5_000);
 		const response = await fetchImpl(`${KILO_GATEWAY_BASE_URL}/profile`, {
 			headers: { Authorization: `Bearer ${profileToken.access_token}`, Accept: "application/json" },
 			redirect: "manual",
-			signal,
+			signal: profileSignal,
 		});
 		if (!response.ok) return { email: base.email };
 		const raw = await response.json().catch(() => undefined);
@@ -283,7 +293,7 @@ async function postForm(
 		headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
 		body: params.toString(),
 		redirect: "manual",
-		signal,
+		signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000),
 	});
 }
 

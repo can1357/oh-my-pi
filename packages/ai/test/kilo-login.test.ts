@@ -308,6 +308,27 @@ it("refresh treats HTTP 503 as a transient OAuthError", async () => {
 	}
 });
 
+it("refresh treats a transport failure reading the token response body as transient", async () => {
+	const originalFetch = globalThis.fetch;
+	globalThis.fetch = (async () =>
+		({
+			ok: true,
+			status: 200,
+			headers: new Headers(),
+			json: async () => {
+				throw new TypeError("fetch failed: connection reset");
+			},
+		}) as unknown as Response) as unknown as typeof fetch;
+	try {
+		const stored: OAuthCredentials = { refresh: "rt-1", access: "old", expires: 0, accountId: SUB, orgId: "org-9" };
+		const error = await refreshKiloToken(stored).catch((caught: unknown) => caught);
+		expect(error).toBeInstanceOf(OAuthError);
+		expect(isDefinitiveOAuthFailure(error)).toBe(false);
+	} finally {
+		globalThis.fetch = originalFetch;
+	}
+});
+
 it("refresh refuses a rotated token bound to a different org", async () => {
 	const originalFetch = globalThis.fetch;
 	globalThis.fetch = (async () =>
