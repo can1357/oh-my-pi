@@ -1,5 +1,6 @@
-import { describe, expect, test, vi } from "bun:test";
+import { beforeEach, describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
+import type { SourceMeta } from "@oh-my-pi/pi-coding-agent/capability/types";
 import type { MCPServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { cfgDisabledProviders } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
@@ -15,22 +16,6 @@ import { MCPCommandController } from "@oh-my-pi/pi-coding-agent/modes/controller
 import { getMCPConfigPath } from "@oh-my-pi/pi-utils";
 import { readMcpConfig, useMcpTestEnv, userConfigPath, writeMcpConfig } from "./helpers/halve-mcp-command";
 import { createInteractiveModeContext, createMcpManagerStub } from "./helpers/interactive-mode-context";
-
-const originalProjectDir = getProjectDir();
-const originalAgentDir = process.env.PI_CODING_AGENT_DIR;
-const fallbackAgentDir = path.join(getConfigRootDir(), "agent");
-
-function restoreAgentDir(): void {
-	if (originalAgentDir) {
-		setAgentDir(originalAgentDir);
-		process.env.PI_CODING_AGENT_DIR = originalAgentDir;
-		Bun.env.PI_CODING_AGENT_DIR = originalAgentDir;
-		return;
-	}
-	setAgentDir(fallbackAgentDir);
-	delete process.env.PI_CODING_AGENT_DIR;
-	delete Bun.env.PI_CODING_AGENT_DIR;
-}
 
 function createController(
 	builtinDrops = new Map<string, MCPDroppedServer>(),
@@ -80,17 +65,6 @@ async function writeProjectConfig(projectDir: string, servers: Record<string, MC
 			2,
 		)}\n`,
 	);
-function createController(builtinDrops = new Map<string, MCPDroppedServer>()) {
-	const refreshMCPTools = vi.fn(async () => {});
-	const connectServers = vi.fn(async (_configs: Record<string, MCPServerConfig>) => ({
-		errors: new Map<string, string>(),
-		connectedServers: [],
-		tools: [],
-		exaApiKeys: [],
-	}));
-	const mcpManager = createMcpManagerStub({ connectServers, getBuiltinDrops: () => builtinDrops });
-	const ctx = createInteractiveModeContext({ session: { refreshMCPTools }, mcpManager });
-	return { controller: new MCPCommandController(ctx), mcpManager, refreshMCPTools, connectServers };
 }
 
 function discoveredLookup(name: string, config: MCPServerConfig, sourcePath: string) {
@@ -119,6 +93,10 @@ function foreignConfig(enabled?: boolean): MCPServerConfig {
 
 describe("/mcp enable and disable", () => {
 	const env = useMcpTestEnv();
+	let projectDir = "";
+	beforeEach(() => {
+		projectDir = env.projectDir;
+	});
 	const writeProject = (mcpServers: Record<string, MCPServerConfig>) =>
 		writeMcpConfig(getMCPConfigPath("project", env.projectDir), { mcpServers });
 
@@ -856,6 +834,8 @@ describe("/mcp enable and disable", () => {
 			url: "https://example.com/mcp",
 			enabled: true,
 		});
+	});
+
 	test("enabling a server skipped on this platform records the enable without rewriting its entry", async () => {
 		// `enabled: true` on the entry would not outrank its `platforms`, so the
 		// user allowlist carries the enable.
