@@ -2560,6 +2560,7 @@ mod tests {
 		]);
 		git(&sep_wt, &["config", "user.name", "Test"]);
 		git(&sep_wt, &["config", "user.email", "test@example.com"]);
+		git(&sep_wt, &["config", "commit.gpgSign", "false"]);
 		std::fs::write(sep_wt.join("tracked.txt"), "tracked\n").expect("write");
 		git(&sep_wt, &["add", "tracked.txt"]);
 		git(&sep_wt, &["commit", "-qm", "init"]);
@@ -2583,6 +2584,9 @@ mod tests {
 		std::fs::write(bare_linked.join("tracked.txt"), "mine\n").expect("edit");
 		let (code, output) = guarded(&bare_linked, "git checkout tracked.txt").await;
 		assert_eq!(code, Some(i32::from(REFUSED_EXIT)), "{output}");
+		assert!(output.contains("git clone <repository> <clone-path>"), "{output}");
+		assert!(!output.contains("git worktree add <path> [<branch>]"), "{output}");
+		assert_eq!(read(&bare_linked), "mine\n");
 	}
 
 	#[cfg(unix)]
