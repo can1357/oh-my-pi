@@ -209,8 +209,7 @@ function headTailTrim(lines: string[], budget: number, elidedTotal: number): str
 }
 
 // Trim pipeline for one SSE event:
-//   1. fits → return `raw` **by reference** (ownership contract at
-//      `RawSseDebugBuffer.recordEvent` below).
+//   1. fits → copy each line into independent string storage.
 //   2. over budget → compact tool schemas inside `data:` JSON payloads;
 //      if that alone fits, the payload stays parseable JSON.
 //   3. still over → head+tail trim (middle elided).
@@ -219,7 +218,8 @@ function headTailTrim(lines: string[], budget: number, elidedTotal: number): str
 function trimRawLines(raw: string[]): TrimResult {
 	const originalChars = countChars(raw);
 	if (originalChars <= MAX_RAW_SSE_EVENT_CHARS) {
-		return { raw, truncated: false, originalChars, chars: originalChars + 1 };
+		// The SSE parser slices lines from a decoded chunk. Even a short line can pin the entire chunk.
+		return { raw: raw.map(materializeString), truncated: false, originalChars, chars: originalChars + 1 };
 	}
 
 	const budget = MAX_RAW_SSE_EVENT_CHARS - TRIM_MARKER_RESERVE;
@@ -322,14 +322,6 @@ export class RawSseDebugBuffer implements RawSseSource {
 		this.#append(record, formatRawSseResponseComment(record).length + 1);
 	}
 
-	// Ownership contract for `event.raw`:
-	//   The caller (`notifyRawSseEvent` in `packages/ai/src/utils/sse-debug.ts`)
-	//   hands us a freshly-allocated `string[]` per event and never retains,
-	//   mutates, or re-dispatches it.
-	//   That lets `trimRawLines` keep the array by reference instead of
-	//   cloning on every chunk — a measurable savings on the streaming hot
-	//   path. If a future observer-chain mutates the array, restore the
-	//   `raw.slice()` defensive copy inside `trimRawLines`.
 	recordEvent(event: RawSseEvent, model?: Model): void {
 		const trimmed = trimRawLines(event.raw);
 		this.#totalEvents += 1;
@@ -342,7 +334,7 @@ export class RawSseDebugBuffer implements RawSseSource {
 				model: model?.id,
 				api: model?.api,
 				requestId: event.requestId,
-				event: event.event,
+				event: event.event === null ? null : materializeString(event.event),
 				raw: trimmed.raw,
 				truncated: trimmed.truncated,
 				originalChars: trimmed.originalChars,
