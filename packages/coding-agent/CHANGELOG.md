@@ -26,6 +26,7 @@
 - Automatic compaction no longer tries the provider's server-side compaction when the history is already larger than the model's context window, which always failed with "prompt is too long"
 - A request with images that is over the model's context window is no longer sent a second time with the images inlined before compaction can recover
 - `/mcp add <name>` no longer freezes at the Command or URL step: the wizard keeps the keyboard after the transport picker is replaced ([#22758](https://github.com/can1357/oh-my-pi/issues/22758))
+- `/mcp add <name>` no longer freezes at the Command or URL step: the wizard keeps the keyboard after the transport picker is replaced ([#22783](https://github.com/can1357/oh-my-pi/pull/22783) by [@koeria](https://github.com/koeria), reported in [#22758](https://github.com/can1357/oh-my-pi/issues/22758))
 - Switching model presets in one omp instance no longer changes the role models (and subagent models) of sessions running elsewhere, and resuming a session restores the preset it was on ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - Approving a session-only `cfg://modelRoles` change no longer also approves the models of untouched roles that a project config or project-defined model preset assigns.
 - Saving a `defaultThinkingLevel` or role through `cfg://…/save` that the session's model preset decides now reports it as an unsaved preset edit (keep it with `/modelpreset save`) instead of claiming it was saved to the global config.
