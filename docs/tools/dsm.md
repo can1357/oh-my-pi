@@ -59,9 +59,11 @@ Every call returns a promise. JavaScript and Python expose the same methods; Pyt
 
 Handles expose `id`, `backend`, `ref`, `path`, and `info`. Targets accept a symbol name, `0x` string, or integer address. Reserved view names win over same-named symbols; use an address for those.
 
-Binary Ninja requires an explicit address for ambiguous names. Rename and retype functions at their entries only. `functions(pattern)` searches raw and demangled names; `imports(pattern)` matches the bare name if the module is absent. `data_<hex>` requires a real data variable start.
+Binary Ninja requires an explicit address for ambiguous names. Rename and retype functions at their entries only. `functions(pattern)` searches raw and demangled names; `imports(pattern)` accepts both `^puts$` and `^!puts$` for a module-less `puts` import. `data_<hex>` requires a real data variable start.
 
 Binary Ninja `db.makeFunction(target)` returns an existing entry unchanged and rejects addresses inside a function, data, and non-executable regions. Only use `db.makeFunction(target, { force: true })` (Python `await db.make_function(target, force=True)` or `make_function(target, force=True)` inside `exec`) for an intentional split or data conversion. Removing the new function may not restore the old boundaries.
+
+Use `db.makeFunction` (Python `db.make_function`) for the client-side placement guard. It refuses older workers. The `make_function` helper inside `exec` runs on the attached worker and can still split a function without `force` unless `db.info.guardedFunctionCreation` is true. Restarting the daemon alone can reattach that worker. Save and close all handles to the database, or stop its unit with `omp ps stop <id>`, then reopen it under the updated daemon.
 
 ## Read integration
 

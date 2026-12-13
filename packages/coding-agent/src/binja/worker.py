@@ -408,21 +408,55 @@ def wait_analysis():
     _wait_analysis(_bv())
 
 
+def _symbol_module(symbol):
+    namespace = str(symbol.namespace or "")
+    return "" if namespace in _BUILTIN_NAMESPACES else namespace
+
+
+def _symbol_candidates(bv, symbols):
+    # A demangled lookup can match different raw names. Only a matching
+    # export owns its import plumbing; a static definition never does.
+    candidates = set()
+    exports = set()
+    aliases = collections.defaultdict(list)
+    for symbol in symbols:
+        if symbol.type not in _IMPORT_TYPES:
+            candidates.add(symbol.address)
+            if symbol.type in (SymbolType.FunctionSymbol, SymbolType.DataSymbol) and symbol.binding in _EXPORTED:
+                exports.add((symbol.name, _symbol_module(symbol)))
+        else:
+            aliases[symbol.name, _symbol_module(symbol)].append(symbol)
+
+    for key, group in aliases.items():
+        if key in exports:
+            continue
+        name, module = key
+        # The extern section may repeat an import under no module.
+        if not module and all(s.type == SymbolType.ExternalSymbol for s in group) and any(
+            raw == name and source for raw, source in aliases
+        ):
+            continue
+        # Prefer real PLT entries over slots. A tail wrapper can carry the
+        # import's name as a secondary symbol without being its entry.
+        entries = {
+            s.address for s in group
+            if s.type == SymbolType.ImportedFunctionSymbol
+            and (f := bv.get_function_at(s.address)) is not None and f.name == name
+        }
+        if entries:
+            candidates.update(entries)
+        else:
+            kind = min(group, key=lambda s: _IMPORT_TYPES.index(s.type)).type
+            candidates.update(s.address for s in group if s.type == kind)
+    return candidates
+
+
 def _symbol_address(bv, name):
-    # A definition, its import slot and its PLT entry are one logical target.
-    # Distinct definitions (including C++ overloads) are not.
     symbols = bv.get_symbols_by_name(name)
+    if len(symbols) == 1:
+        return symbols[0].address
     if symbols:
-        candidates = {s.address for s in symbols if s.type not in _IMPORT_TYPES}
-        if not candidates:
-            # A tail wrapper can carry an imported function's name as a secondary symbol.
-            candidates = {
-                s.address for s in symbols
-                if s.type == SymbolType.ImportedFunctionSymbol
-                and (f := bv.get_function_at(s.address)) is not None and f.name == s.name
-            }
-        if not candidates:
-            candidates = {s.address for s in symbols if s.type == symbols[0].type}
+        candidates = _symbol_candidates(bv, symbols)
         if len(candidates) > 1:
             choices = ", ".join(map(_hex, sorted(candidates)))
             raise LookupError(f"ambiguous symbol {name!r}; use an address: {choices}")
@@ -735,7 +769,7 @@ _BUILTIN_NAMESPACES = ("BNINTERNALNAMESPACE", "BNEXTERNALNAMESPACE")
 
 
 def imports(pattern=None):
-    """[(ea, module, name)] of imports, filtered on "module!name" or just "name" when module is empty."""
+    """[(ea, module, name)] of imports, filtered on "module!name" and also "name" when module is empty."""
     bv = _bv()
     rx = _regex(pattern)
     # An ELF import with a symbol version has a second extern symbol, `name@VERSION`. Elsewhere `@` is
@@ -755,9 +789,7 @@ def imports(pattern=None):
             name = bare(symbol.name)
             if name not in external:
                 continue
-            module = str(symbol.namespace or "")
-            if module in _BUILTIN_NAMESPACES:
-                module = ""
+            module = _symbol_module(symbol)
             # The extern-section copy of an import that is already listed under its module.
             if not module and kind == SymbolType.ExternalSymbol and name in named:
                 continue
@@ -765,7 +797,7 @@ def imports(pattern=None):
         named.update(name for _, name in found)
     out = [
         (ea, module, name) for (module, name), ea in found.items()
-        if rx is None or rx.search(f"{module}!{name}" if module else name)
+        if rx is None or rx.search(f"{module}!{name}") or (not module and rx.search(name))
     ]
     return sorted(out)
 
