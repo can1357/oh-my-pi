@@ -91,7 +91,8 @@ export interface TerminalInput extends Pick<
 	/**
 	 * A Tern pane (`TERM_PROGRAM=tern`) got the TSP `hello` with the startup
 	 * probes: a host may render natively before the reply arrives. False
-	 * before `start()` and where the `hello` was not sent.
+	 * before `start()`, where the `hello` was not sent, and once its batch
+	 * settled without a reply (`TERM_PROGRAM` was inherited from a Tern shell).
 	 */
 	readonly tspExpected: boolean;
 	/**

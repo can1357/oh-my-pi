@@ -11,7 +11,7 @@ import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 // An id the startup catalog lacks may still come from an extension or account discovery, so
 // `--provider p --model id` defers like `--model p/id` instead of exiting before either has run.
 describe("--provider with a model the startup catalog lacks", () => {
-	const tempDir = TempDir.createSync("@pi-cli-provider-deferral-");
+	const tempDir = TempDir.createSync("pi-cli-provider-deferral-");
 	const authStorage = createInMemoryAuthStorage();
 	authStorage.keys.setRuntime("anthropic", "test-key");
 	const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
@@ -51,7 +51,7 @@ describe("--provider with a model the startup catalog lacks", () => {
 // A colon inside an id (`auto:eea`, a gateway's region rule) is not a thinking suffix, so an
 // extension-registered id that has one defers too. A real thinking suffix still fails here.
 describe("--model with a colon in a model id the startup catalog lacks", () => {
-	const tempDir = TempDir.createSync("@pi-cli-colon-deferral-");
+	const tempDir = TempDir.createSync("pi-cli-colon-deferral-");
 	const authStorage = createInMemoryAuthStorage();
 	const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
 	afterAll(() => {
@@ -86,7 +86,7 @@ describe("--model with a colon in a model id the startup catalog lacks", () => {
 });
 
 test("print-mode suggestions for a provider-qualified miss never list other providers' models", async () => {
-	using home = TempDir.createSync("@pi-cli-qualified-hint-");
+	using home = TempDir.createSync("pi-cli-qualified-hint-");
 	const proc = spawnPrintCli(home.path(), ["--provider", "anthropic", "--model", "gpt-4o", "hi"], {
 		ANTHROPIC_API_KEY: "test-key",
 		OPENAI_API_KEY: "test-key",
@@ -98,7 +98,7 @@ test("print-mode suggestions for a provider-qualified miss never list other prov
 }, 60_000);
 
 test("print mode warns on stderr naming a stale configured default and its replacement", async () => {
-	using home = TempDir.createSync("@pi-cli-stale-default-");
+	using home = TempDir.createSync("pi-cli-stale-default-");
 	await Bun.write(
 		home.join(".omp", "agent", "config.yml"),
 		"modelRoles:\n  default: anthropic/claude-sonnet-9-9\nretry:\n  enabled: false\n",

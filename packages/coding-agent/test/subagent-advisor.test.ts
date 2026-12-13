@@ -15,7 +15,7 @@ import {
 
 describe("per-agent settings migrations", () => {
 	async function load(config: string): Promise<Settings> {
-		await using dir = await TempDir.create("@omp-advisor-migration-");
+		await using dir = await TempDir.create("omp-advisor-migration-");
 		await Bun.write(dir.join("config.yml"), config);
 		const settings = await Settings.loadReadOnly({ agentDir: dir.path(), cwd: dir.path() });
 		return settings;
@@ -79,7 +79,7 @@ function sessionFixtureJsonl(id: string): string {
 }
 
 it("registers nested advisor transcripts under the parent that owns them", async () => {
-	await using dir = await TempDir.create("@omp-subagent-advisor-");
+	await using dir = await TempDir.create("omp-subagent-advisor-");
 	for (const [file, id] of [
 		["main.jsonl", "main"],
 		["main/__advisor.jsonl", "main-advisor"],

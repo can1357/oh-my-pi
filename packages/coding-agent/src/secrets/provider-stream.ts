@@ -54,11 +54,18 @@ interface LiveBlock {
  * so a secret split across frames or JSON-escaped in one can survive.
  */
 export function obfuscateRawSseEvent(obfuscator: SecretObfuscator, event: RawSseEvent): RawSseEvent {
-	return obfuscator.withOutputRedaction(() => ({
-		event: event.event === null ? null : obfuscator.obfuscate(event.event),
-		data: obfuscator.obfuscate(event.data),
-		raw: event.raw.map(line => obfuscator.obfuscate(line)),
-	}));
+	return obfuscator.withOutputRedaction(() =>
+		obfuscator.batch(() => {
+			const masked: RawSseEvent = {
+				event: event.event === null ? null : obfuscator.obfuscate(event.event),
+				data: obfuscator.obfuscate(event.data),
+				raw: event.raw.map(line => obfuscator.obfuscate(line)),
+			};
+			if (event.requestId !== undefined) masked.requestId = event.requestId;
+			if (event.comment !== undefined) masked.comment = obfuscator.obfuscate(event.comment);
+			return masked;
+		}),
+	);
 }
 
 /** Mask a transport rejection without forwarding its potentially raw stack, body or cause. */
@@ -502,7 +509,7 @@ export function maskAssistantMessage(
 				}
 				case "toolCall": {
 					let { providerMetadata } = block;
-					if (providerMetadata !== undefined) {
+					if (providerMetadata?.type === "computer") {
 						const actions = mapChanged(providerMetadata.actions, action =>
 							action.type === "type" ? maskTextFields(action, ["text"], redact) : action,
 						);

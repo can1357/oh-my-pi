@@ -14,7 +14,7 @@ describe("structured mention tokens", () => {
 	it("atomizes every mention scheme, keeping trailing punctuation outside the chip", () => {
 		const host: MentionChipHost = {
 			localAgentLabel: id => (id === "Scout" ? "Scout" : undefined),
-			peerLabel: (pid, id) => (pid === 4812 ? (id ? `auth-refactor/${id}` : "auth-refactor") : undefined),
+			peerTitle: pid => (pid === 4812 ? "auth-refactor" : undefined),
 			sessionTitle: id => (id === "sess-1234abcd" ? "Refactor mention selector" : undefined),
 		};
 		const expected = [
@@ -28,7 +28,8 @@ describe("structured mention tokens", () => {
 			["git://diff", `${g("diff")} uncommitted`],
 			["git://diff/staged", `${g("diff")} staged`],
 			["git://diff/main", `${g("diff")} vs main`],
-			["mcp://test://notes/today", `${g("mcp")} today`],
+			["mcp://test://notes/today", `${g("integration")} today`],
+			["help://eval/computer", `${g("integration")} computer`],
 			["ssh://prod-db/", `${g("ssh")} prod-db`],
 			["ssh://prod-db/var/log", `${g("ssh")} prod-db:var/log`],
 			["issue://99", `${g("issue")} #99`],
@@ -41,7 +42,7 @@ describe("structured mention tokens", () => {
 	});
 
 	it("retains distinct peer addresses even when their display names coincide", () => {
-		const host = { peerLabel: () => "same-title/Worker" };
+		const host = { peerTitle: () => "same-title" };
 		expect(chips("Compare agent://1001/Worker and agent://2002/Worker ", host)).toEqual([
 			["agent://1001/Worker", `${g("peer")} same-title/Worker`],
 			["agent://2002/Worker", `${g("peer")} same-title/Worker`],
@@ -50,5 +51,9 @@ describe("structured mention tokens", () => {
 
 	it.each(["!echo pr://3164 ", "$ print('git://branch/main') "])("skips local-execution draft %p", text => {
 		expect(chips(text)).toEqual([]);
+	});
+
+	it("leaves help docs that switch nothing on as text", () => {
+		expect(chips("read help://eval/judge and help://eval/computer/extra")).toEqual([]);
 	});
 });

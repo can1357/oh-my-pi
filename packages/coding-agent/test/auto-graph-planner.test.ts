@@ -334,6 +334,12 @@ describe("candidateCharts", () => {
 		if (metricRows) expect(has(charts, "Factors of change")).toBe(true);
 	});
 
+	it("gives no row a panel across columns the judge reads as different quantities", () => {
+		expect(has(drawn(BUILDS, { metrics: yes(0.95), k1: yes(0.1) }), "Small multiples: one panel per row")).toBe(
+			false,
+		);
+	});
+
 	it("pairs two same-unit columns only as one quantity under two conditions", () => {
 		const shells = request([
 			["workload", "omp", "ksh93"],

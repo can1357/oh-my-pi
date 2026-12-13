@@ -24,8 +24,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/session/messages";
 import {
 	hasStrippableActiveContextImages,
-	STRIPPED_IMAGE_PLACEHOLDER,
-	stripActiveContextImagesInEntries,
+	planRejectedImageRepair,
 } from "@oh-my-pi/pi-coding-agent/session/rejected-image-recovery";
 import type { TranscriptEntry } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import type {
@@ -35,6 +34,11 @@ import type {
 	SessionMessageEntry,
 } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import {
+	projectShakeBranch,
+	SHAKE_DELTA_TYPE,
+	STRIPPED_IMAGE_PLACEHOLDER,
+} from "@oh-my-pi/pi-coding-agent/session/shake-delta";
 import {
 	type RecoveryCompactionResult,
 	TurnRecovery,
@@ -166,6 +170,7 @@ function contentOf(entry: SessionEntry): unknown {
 interface ScheduledContinue {
 	source: string;
 	shouldContinue?: () => boolean;
+	onSkip?: () => void;
 	onError?: (error: unknown) => void;
 }
 
@@ -252,6 +257,7 @@ function createHost(options: {
 			scheduledContinues.push({
 				source: continueOptions.source,
 				shouldContinue: continueOptions.shouldContinue,
+				onSkip: continueOptions.onSkip,
 				onError: continueOptions.onError,
 			});
 		},
@@ -303,30 +309,50 @@ afterAll(() => {
 	tempDir.removeSync();
 });
 
-describe("stripActiveContextImagesInEntries", () => {
+function projectRepairedHistory(entries: SessionEntry[], model: Model) {
+	const repair = planRejectedImageRepair(entries, model);
+	if (!repair) return { entries, removed: 0 };
+	return {
+		entries: projectShakeBranch([
+			...entries,
+			{ ...nextEntryBase(), type: "custom", customType: SHAKE_DELTA_TYPE, data: repair.delta },
+		]),
+		removed: repair.removed,
+	};
+}
+
+function rewriteTimeOf(entry: SessionEntry | undefined): number | undefined {
+	if (entry?.type !== "message" || entry.message.role !== "user") throw new Error("Expected a user message");
+	return entry.message.historyRewriteAt;
+}
+
+describe("rejected-image history projection", () => {
 	it("strips only the window the provider receives after a reset or readable compaction", () => {
 		const preReset = messageEntry(userMessage([IMAGE]));
 		const postReset = messageEntry(userMessage([IMAGE]));
-		expect(stripActiveContextImagesInEntries([preReset, resetBoundaryEntry(), postReset], model).removed).toBe(1);
-		expect(contentOf(preReset)).toEqual([IMAGE]);
-		expect(contentOf(postReset)).toEqual([PLACEHOLDER_BLOCK]);
+		const reset = projectRepairedHistory([preReset, resetBoundaryEntry(), postReset], model);
+		expect(reset.removed).toBe(1);
+		expect(contentOf(reset.entries[0]!)).toEqual([IMAGE]);
+		expect(contentOf(reset.entries[2]!)).toEqual([PLACEHOLDER_BLOCK]);
 
 		const summarized = messageEntry(userMessage([IMAGE]));
 		const retained = messageEntry(userMessage([{ type: "text", text: "kept" }, IMAGE]));
 		const afterCompaction = messageEntry(toolResultMessage([IMAGE]));
 		const compacted: SessionEntry[] = [summarized, retained, compactionEntry(retained.id), afterCompaction];
-		expect(stripActiveContextImagesInEntries(compacted, model).removed).toBe(2);
-		expect(contentOf(summarized)).toEqual([IMAGE]);
-		expect(contentOf(retained)).toEqual([{ type: "text", text: "kept" }, PLACEHOLDER_BLOCK]);
-		expect(contentOf(afterCompaction)).toEqual([PLACEHOLDER_BLOCK]);
+		const keptTail = projectRepairedHistory(compacted, model);
+		expect(keptTail.removed).toBe(2);
+		expect(contentOf(keptTail.entries[0]!)).toEqual([IMAGE]);
+		expect(contentOf(keptTail.entries[1]!)).toEqual([{ type: "text", text: "kept" }, PLACEHOLDER_BLOCK]);
+		expect(contentOf(keptTail.entries[3]!)).toEqual([PLACEHOLDER_BLOCK]);
 
 		// A reset after the compaction hides the compaction and its retained tail too.
 		const oldTail = messageEntry(userMessage([IMAGE]));
 		const fresh = messageEntry(userMessage([IMAGE]));
 		const resetAfterCompaction: SessionEntry[] = [oldTail, compactionEntry(oldTail.id), resetBoundaryEntry(), fresh];
-		expect(stripActiveContextImagesInEntries(resetAfterCompaction, model).removed).toBe(1);
-		expect(contentOf(oldTail)).toEqual([IMAGE]);
-		expect(contentOf(fresh)).toEqual([PLACEHOLDER_BLOCK]);
+		const resetTail = projectRepairedHistory(resetAfterCompaction, model);
+		expect(resetTail.removed).toBe(1);
+		expect(contentOf(resetTail.entries[0]!)).toEqual([IMAGE]);
+		expect(contentOf(resetTail.entries[3]!)).toEqual([PLACEHOLDER_BLOCK]);
 	});
 
 	it("strips only the newest accepted image carrier when none are unaccepted", () => {
@@ -335,9 +361,10 @@ describe("stripActiveContextImagesInEntries", () => {
 		const accepted = () => messageEntry(assistantTurn([{ type: "text", text: "seen" }], 1_000));
 		const entries = [older, accepted(), newer, accepted(), messageEntry(imageRejection())];
 
-		expect(stripActiveContextImagesInEntries(entries, model).removed).toBe(2);
-		expect(contentOf(older)).toEqual([IMAGE]);
-		expect(contentOf(newer)).toEqual([PLACEHOLDER_BLOCK, PLACEHOLDER_BLOCK]);
+		const repaired = projectRepairedHistory(entries, model);
+		expect(repaired.removed).toBe(2);
+		expect(contentOf(repaired.entries[0]!)).toEqual([IMAGE]);
+		expect(contentOf(repaired.entries[2]!)).toEqual([PLACEHOLDER_BLOCK, PLACEHOLDER_BLOCK]);
 	});
 
 	it("replaces images in every sent entry kind and leaves rows kept out of context alone", () => {
@@ -371,18 +398,20 @@ describe("stripActiveContextImagesInEntries", () => {
 			excludedCustom,
 		];
 
-		expect(stripActiveContextImagesInEntries(entries, model).removed).toBe(5);
-		expect(contentOf(user)).toEqual([{ type: "text", text: "look" }, PLACEHOLDER_BLOCK]);
-		expect(contentOf(toolResult)).toEqual([{ type: "text", text: "read" }, PLACEHOLDER_BLOCK]);
-		expect(contentOf(custom)).toEqual([{ type: "text", text: "note" }, PLACEHOLDER_BLOCK]);
-		expect(bash.images).toBeUndefined();
-		expect(bash.output).toBe("shown");
-		expect(mention.files[0]).toEqual({ path: "shot.png", content: STRIPPED_IMAGE_PLACEHOLDER, image: undefined });
-		expect(excludedBash.images).toEqual([IMAGE]);
-		expect(contentOf(excludedCustom)).toEqual([IMAGE]);
+		const repaired = projectRepairedHistory(entries, model);
+		expect(repaired.removed).toBe(5);
+		expect(contentOf(repaired.entries[0]!)).toEqual([{ type: "text", text: "look" }, PLACEHOLDER_BLOCK]);
+		expect(contentOf(repaired.entries[1]!)).toEqual([{ type: "text", text: "read" }, PLACEHOLDER_BLOCK]);
+		expect(repaired.entries[2]).toMatchObject({ message: { images: undefined, output: "shown" } });
+		expect(repaired.entries[3]).toMatchObject({ message: { images: [IMAGE] } });
+		expect(repaired.entries[4]).toMatchObject({
+			message: { files: [{ path: "shot.png", content: STRIPPED_IMAGE_PLACEHOLDER, image: undefined }] },
+		});
+		expect(contentOf(repaired.entries[5]!)).toEqual([{ type: "text", text: "note" }, PLACEHOLDER_BLOCK]);
+		expect(contentOf(repaired.entries[6]!)).toEqual([IMAGE]);
 
 		// Nothing the provider receives carries an image any more, so a second pass is a no-op.
-		expect(stripActiveContextImagesInEntries(entries, model).removed).toBe(0);
+		expect(planRejectedImageRepair(repaired.entries, model)).toBeUndefined();
 	});
 
 	it("keeps native Responses computer screenshots and strips them where the content image is sent", () => {
@@ -390,12 +419,13 @@ describe("stripActiveContextImagesInEntries", () => {
 		const responsesModel: Model = { ...mini, api: "openai-responses" };
 
 		const onResponses = computerResult();
-		expect(stripActiveContextImagesInEntries([onResponses], responsesModel).removed).toBe(0);
-		expect(contentOf(onResponses)).toEqual([{ type: "text", text: "clicked" }, IMAGE]);
+		const native = projectRepairedHistory([onResponses], responsesModel);
+		expect(native.removed).toBe(0);
+		expect(contentOf(native.entries[0]!)).toEqual([{ type: "text", text: "clicked" }, IMAGE]);
 
-		const onAnthropic = computerResult();
-		expect(stripActiveContextImagesInEntries([onAnthropic], model).removed).toBe(1);
-		expect(contentOf(onAnthropic)).toEqual([{ type: "text", text: "clicked" }, PLACEHOLDER_BLOCK]);
+		const contentWire = projectRepairedHistory([computerResult()], model);
+		expect(contentWire.removed).toBe(1);
+		expect(contentOf(contentWire.entries[0]!)).toEqual([{ type: "text", text: "clicked" }, PLACEHOLDER_BLOCK]);
 	});
 
 	it("marks a history rewrite on the nearest user turn before downstream signed thinking", () => {
@@ -419,31 +449,34 @@ describe("stripActiveContextImagesInEntries", () => {
 		const entries = [prompt, signedCall, screenshot, signedAnswer].map(messageEntry);
 
 		const before = Date.now();
-		expect(stripActiveContextImagesInEntries(entries, model).removed).toBe(1);
-		expect(prompt.historyRewriteAt).toBeGreaterThanOrEqual(before);
-		expect([signedCall, signedAnswer]).toEqual(assistantSnapshot);
-		expect("historyRewriteAt" in screenshot).toBe(false);
+		const repaired = projectRepairedHistory(entries, model);
+		expect(repaired.removed).toBe(1);
+		const [markedPrompt, call, editedScreenshot, answer] = repaired.entries as SessionMessageEntry[];
+		expect(rewriteTimeOf(markedPrompt)).toBeGreaterThanOrEqual(before);
+		expect([call!.message, answer!.message]).toEqual(assistantSnapshot);
+		expect("historyRewriteAt" in editedScreenshot!.message).toBe(false);
 
 		// The edited user turn carries the marker itself when it is the nearest one.
 		const imagePrompt = userMessage([{ type: "text", text: "look" }, IMAGE]);
 		const redacted = assistantTurn([{ type: "redactedThinking", data: "opaque" }], 3_000);
-		stripActiveContextImagesInEntries([imagePrompt, redacted].map(messageEntry), model);
-		expect(imagePrompt.historyRewriteAt).toBeGreaterThanOrEqual(3_000);
+		const redactedRepair = projectRepairedHistory([imagePrompt, redacted].map(messageEntry), model);
+		expect(rewriteTimeOf(redactedRepair.entries[0])).toBeGreaterThanOrEqual(3_000);
 	});
 
 	it("leaves history rewrite markers off when no signed thinking follows the edit", () => {
 		const unsignedPrompt = userMessage([{ type: "text", text: "look" }, IMAGE]);
 		const unsigned = assistantTurn([{ type: "thinking", thinking: "plain" }], 1_000);
-		stripActiveContextImagesInEntries([unsignedPrompt, unsigned].map(messageEntry), model);
-		expect(unsignedPrompt.historyRewriteAt).toBeUndefined();
+		const unsignedRepair = projectRepairedHistory([unsignedPrompt, unsigned].map(messageEntry), model);
+		expect(rewriteTimeOf(unsignedRepair.entries[0])).toBeUndefined();
 
 		// Signed thinking before the edit is bound to an unchanged prefix.
 		const earlierPrompt = userMessage([{ type: "text", text: "first" }]);
 		const signed = assistantTurn([{ type: "thinking", thinking: "plan", thinkingSignature: "sig" }], 1_000);
 		const laterPrompt = userMessage([{ type: "text", text: "now this" }, IMAGE]);
-		stripActiveContextImagesInEntries([earlierPrompt, signed, laterPrompt].map(messageEntry), model);
-		expect(earlierPrompt.historyRewriteAt).toBeUndefined();
-		expect(laterPrompt.historyRewriteAt).toBeUndefined();
+		const signedRepair = projectRepairedHistory([earlierPrompt, signed, laterPrompt].map(messageEntry), model);
+		for (const index of [0, 2]) {
+			expect(rewriteTimeOf(signedRepair.entries[index])).toBeUndefined();
+		}
 	});
 
 	it("reports freed tokens per edited branch index through measure", () => {
@@ -456,12 +489,13 @@ describe("stripActiveContextImagesInEntries", () => {
 			messageEntry(userMessage([IMAGE, IMAGE])),
 			customEntry([IMAGE]),
 		];
-		const { removed, tokensFreedByIndex } = stripActiveContextImagesInEntries(entries, model, { measure });
-		expect(removed).toBe(3);
-		expect([...tokensFreedByIndex]).toEqual([
-			[1, 200],
-			[2, 100],
-		]);
+		expect(planRejectedImageRepair(entries, model, measure)).toMatchObject({
+			removed: 3,
+			savings: [
+				[1, 200],
+				[2, 100],
+			],
+		});
 	});
 });
 
@@ -494,7 +528,7 @@ describe("TurnRecovery rejected-context repair", () => {
 				return false;
 			},
 			stripActiveContextImages: async messages => ({
-				removed: stripActiveContextImagesInEntries(messages.map(messageEntry), responsesModel).removed,
+				removed: projectRepairedHistory(messages.map(messageEntry), responsesModel).removed,
 			}),
 		});
 		const recovery = new TurnRecovery(fixture.host, { deferFallbackChainValidation: true });
@@ -676,6 +710,27 @@ describe("TurnRecovery rejected-context repair", () => {
 		expect(fixture.scheduledContinues[1]?.shouldContinue?.()).toBe(true);
 	});
 
+	it("does not strip images when an in-flight ordinary retry was cancelled", async () => {
+		const fixture = createHost({
+			initialMessages: [userMessage([IMAGE])],
+			stripActiveContextImages: async () => ({ removed: 1 }),
+		});
+		const transient = providerError("503 service unavailable", 503);
+		fixture.messages.push(transient);
+		const recovery = new TurnRecovery(fixture.host, { deferFallbackChainValidation: true });
+		expect(await recovery.handleRetryableError(transient)).toBe(true);
+		expect(fixture.scheduledContinues[0]?.shouldContinue?.()).toBe(true);
+		recovery.abortRetry();
+
+		const rejected = imageRejection();
+		fixture.messages.push(rejected);
+		expect(await recovery.handleRetryableError(rejected)).toBe(false);
+		expect(fixture.stripCalls).toBe(0);
+		expect(fixture.events.filter(event => event.type === "auto_retry_end")).toEqual([
+			expect.objectContaining({ success: false, attempt: 1, finalError: rejected.errorMessage }),
+		]);
+	});
+
 	it("clears switch-only flags when context repair succeeds so the repaired turn runs on the current model", async () => {
 		for (const options of [{ hardErrorFallback: true }, { fireworksFastFallback: true }]) {
 			const fixture = createHost({
@@ -744,6 +799,11 @@ describe("TurnRecovery rejected-context repair", () => {
 		abortRecovery.abortRetry();
 		expect(abortRecovery.isRetrying).toBe(false);
 		expect(abortFixture.scheduledContinues[0]?.shouldContinue?.()).toBe(false);
+		abortFixture.scheduledContinues[0]?.onSkip?.();
+		await abortRecovery.finishAbortedRetry();
+		expect(abortFixture.events.filter(event => event.type === "auto_retry_end")).toEqual([
+			expect.objectContaining({ attempt: 1, success: false, finalError: "Retry cancelled" }),
+		]);
 	});
 
 	it("emits auto_retry_end when resolveRetry runs before onErrorSettledWithoutRetry after a context-repair retry", async () => {
@@ -827,12 +887,12 @@ describe("TurnRecovery rejected-context repair", () => {
 });
 
 describe("AgentSession rejected-image recovery", () => {
-	const cleanups: Array<() => void> = [];
-	afterEach(() => {
-		while (cleanups.length > 0) cleanups.pop()?.();
+	const cleanups: Array<() => void | Promise<void>> = [];
+	afterEach(async () => {
+		while (cleanups.length > 0) await cleanups.pop()?.();
 	});
 
-	async function createSession(responses: MockResponseSource) {
+	async function createSession(responses: MockResponseSource, persist = false) {
 		const sessionDir = TempDir.createSync("@pi-rejected-image-session-");
 		const sessionAuth = await AuthStorage.create(":memory:");
 		sessionAuth.keys.setRuntime("mock", "test-key");
@@ -859,14 +919,14 @@ describe("AgentSession rejected-image recovery", () => {
 				convertToLlm,
 				streamFn: mock.stream,
 			}),
-			sessionManager: SessionManager.inMemory(sessionDir.path()),
+			sessionManager: persist
+				? SessionManager.create(sessionDir.path(), sessionDir.path())
+				: SessionManager.inMemory(sessionDir.path()),
 			settings,
 			modelRegistry: new ModelRegistry(sessionAuth, sessionDir.join("models.yml")),
 			toolRegistry: new Map(),
 		});
-		cleanups.push(() => {
-			void session.dispose();
-		});
+		cleanups.push(() => session.dispose());
 		return { session, mock };
 	}
 
@@ -887,15 +947,18 @@ describe("AgentSession rejected-image recovery", () => {
 	}
 
 	it("strips only the rejected turn's image, preserving an image accepted on the previous turn", async () => {
-		const { session, mock } = await createSession([
-			{ content: ["FIRST_IMAGE_ACCEPTED"], stopReason: "stop" },
-			{
-				content: [],
-				stopReason: "error",
-				errorMessage: "HTTP 400 invalid_request_error: could not process image: corrupt PNG data",
-			},
-			{ content: ["CONTINUED_WITHOUT_REJECTED_IMAGE"], stopReason: "stop" },
-		]);
+		const { session, mock } = await createSession(
+			[
+				{ content: ["FIRST_IMAGE_ACCEPTED"], stopReason: "stop" },
+				{
+					content: [],
+					stopReason: "error",
+					errorMessage: "HTTP 400 invalid_request_error: could not process image: corrupt PNG data",
+				},
+				{ content: ["CONTINUED_WITHOUT_REJECTED_IMAGE"], stopReason: "stop" },
+			],
+			true,
+		);
 		const image: ImageContent = { type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" };
 
 		await session.prompt("first image", { images: [image] });
@@ -914,13 +977,43 @@ describe("AgentSession rejected-image recovery", () => {
 		const lastAssistant = session.messages.findLast(message => message.role === "assistant");
 		expect(lastAssistant ? messageText(lastAssistant) : "").toContain("CONTINUED_WITHOUT_REJECTED_IMAGE");
 
-		const persistedPrompts = session.sessionManager
-			.getBranch()
-			.filter(entry => entry.type === "message" && entry.message.role === "user");
-		expect(persistedPrompts.map(contentOf)).toEqual([
-			expect.arrayContaining([image]),
-			expect.arrayContaining([PLACEHOLDER_BLOCK]),
+		const manager = session.sessionManager;
+		await manager.flush();
+		const path = manager.getSessionFile();
+		if (!path) throw new Error("Expected a persisted image-recovery session");
+		const reopened = await SessionManager.open(path, manager.getCwd());
+		try {
+			const userContent = (entries: SessionEntry[]) =>
+				entries.filter(entry => entry.type === "message" && entry.message.role === "user").map(contentOf);
+			expect(userContent(reopened.getBranch())).toEqual([
+				expect.arrayContaining([image]),
+				expect.arrayContaining([image]),
+			]);
+			expect(userContent(reopened.getModelBranch())).toEqual([
+				expect.arrayContaining([image]),
+				expect.arrayContaining([PLACEHOLDER_BLOCK]),
+			]);
+		} finally {
+			await reopened.close();
+		}
+	});
+
+	it("does not retry a hard image rejection using images already dropped from the model view", async () => {
+		const { session, mock } = await createSession([
+			{ content: ["accepted"], stopReason: "stop" },
+			{ content: [], stopReason: "error", errorMessage: "HTTP 422 unprocessable entity: invalid image data" },
 		]);
+		const image: ImageContent = { type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" };
+
+		await session.prompt("first image", { images: [image] });
+		await session.waitForIdle();
+		await session.dropImages();
+		await session.prompt("no new images");
+		await session.waitForIdle();
+
+		expect(mock.calls.map(call => requestCarriesImage(call.context.messages))).toEqual([true, false]);
+		const lastAssistant = session.getLastAssistantMessage();
+		expect(lastAssistant?.errorMessage).toContain("invalid image data");
 	});
 
 	it("keeps images when the provider's 400 fetch error advises retrying", async () => {

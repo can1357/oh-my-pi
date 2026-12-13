@@ -604,7 +604,7 @@ export class VimEditor {
 				: diffInsertSession(session.text, session.cursor, text);
 		if (!session.replace && session.tracked && record.text) {
 			const doc = this.#host.document?.();
-			if (doc?.atoms.some(atom => atom.from < session.rightStart && atom.to > session.leftEnd)) {
+			if (doc?.overlapsAtom(session.leftEnd, session.rightStart)) {
 				record.clipboard = this.#host.clipboardSlice?.(doc, session.leftEnd, session.rightStart);
 			}
 		}

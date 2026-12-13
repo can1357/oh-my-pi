@@ -1,5 +1,4 @@
-import { invalidateMessageCache } from "@oh-my-pi/pi-agent-core/compaction";
-import type { ImageContent, Model, TextContent } from "@oh-my-pi/pi-ai";
+import type { Model } from "@oh-my-pi/pi-ai";
 import {
 	isEmptyErrorTurn,
 	PLAN_MODE_CONTEXT_MESSAGE_TYPE,
@@ -9,23 +8,12 @@ import {
 import { sendsComputerScreenshotMetadata } from "./provider-image-budget";
 import { getReadableCompactionEntry, resolveCompactionRetainedStart, type TranscriptEntry } from "./session-context";
 import type { SessionEntry } from "./session-entries";
+import { applyRejectedImages, countRejectedImages, type ShakeDelta } from "./shake-delta";
 
-/** Text block that takes a stripped image's place, so the turn keeps its shape. */
-export const STRIPPED_IMAGE_PLACEHOLDER = "[pruned: image removed]";
-
-export interface StripActiveContextImagesOptions {
-	/**
-	 * Token estimate for the message an entry sends. Called on each edited entry
-	 * right before and right after its edit, so callers can account freed tokens.
-	 */
-	measure?: (entry: TranscriptEntry) => number;
-}
-
-export interface StripActiveContextImagesResult {
-	/** Image blocks replaced or dropped. */
+interface RejectedImageRepair {
 	removed: number;
-	/** Tokens freed per edited branch index; empty without {@link StripActiveContextImagesOptions.measure}. */
-	tokensFreedByIndex: Map<number, number>;
+	savings: [entryIndex: number, tokens: number][];
+	delta: ShakeDelta;
 }
 
 /**
@@ -59,67 +47,10 @@ function isSentEntry(entry: SessionEntry): entry is TranscriptEntry {
 	return message.role !== "assistant" || (!message.retryRecovery && !isEmptyErrorTurn(message));
 }
 
-/** Count the image blocks of `content`, replacing them with the placeholder when `apply` is set. */
-function stripContentImages(content: (TextContent | ImageContent)[], apply: boolean): number {
-	let count = 0;
-	for (let index = 0; index < content.length; index++) {
-		if (content[index]!.type !== "image") continue;
-		if (apply) content[index] = { type: "text", text: STRIPPED_IMAGE_PLACEHOLDER };
-		count++;
-	}
-	return count;
-}
-
-/**
- * Count the images `entry` sends, stripping them in place when `apply` is set.
- * Native Responses `computer` results send `providerMetadata.screenshot`
- * instead of their content images, and `computer_call_output` requires that
- * screenshot, so they stay untouched on those wires rather than turning into
- * a fabricated tool failure.
- */
-function stripEntryImages(entry: TranscriptEntry, metadataWire: boolean, apply: boolean): number {
-	if (entry.type === "custom_message") {
-		return typeof entry.content === "string" ? 0 : stripContentImages(entry.content, apply);
-	}
-	const message = entry.message;
-	switch (message.role) {
-		case "user":
-		case "developer":
-		case "custom":
-		case "hookMessage":
-			return typeof message.content === "string" ? 0 : stripContentImages(message.content, apply);
-		case "toolResult":
-			if (metadataWire && message.providerMetadata?.type === "computer") return 0;
-			return stripContentImages(message.content, apply);
-		case "bashExecution": {
-			const count = message.images?.length ?? 0;
-			if (apply && count > 0) message.images = undefined;
-			return count;
-		}
-		case "fileMention": {
-			let count = 0;
-			for (const file of message.files) {
-				if (!file.image) continue;
-				if (apply) {
-					file.image = undefined;
-					file.content ||= STRIPPED_IMAGE_PLACEHOLDER;
-				}
-				count++;
-			}
-			return count;
-		}
-		default:
-			return 0;
-	}
-}
-
-function isStrippableEntry(entry: SessionEntry, metadataWire: boolean): entry is TranscriptEntry {
-	return isSentEntry(entry) && stripEntryImages(entry, metadataWire, false) > 0;
-}
-
 function findLastStrippableEntry(entries: readonly SessionEntry[], start: number, metadataWire: boolean): number {
 	for (let index = entries.length - 1; index >= start; index--) {
-		if (isStrippableEntry(entries[index]!, metadataWire)) return index;
+		const entry = entries[index]!;
+		if (isSentEntry(entry) && countRejectedImages(entry, metadataWire) > 0) return index;
 	}
 	return -1;
 }
@@ -145,29 +76,23 @@ function hasSignedThinking(entry: SessionEntry): boolean {
 }
 
 /**
- * Replace images after the last accepted assistant turn with {@link STRIPPED_IMAGE_PLACEHOLDER},
- * or strip only the newest remaining image carrier when all were previously accepted.
- * Only the active context is edited; history before the newest reset or readable
- * compaction keeps its images.
+ * Plan a durable, model-only strip of images after the last accepted assistant
+ * turn, or just the newest remaining carrier when all images were accepted.
+ * History outside the active context is never edited.
  *
- * Signed thinking after an edit is bound to the pre-edit bytes. When a sent
- * assistant turn carries it, the nearest `user` message before that turn gets
- * `historyRewriteAt`, so prefix-bound providers drop the stale signatures
- * instead of rejecting them; persisted assistant turns stay untouched.
- *
- * Callers persist the edit (`rewriteEntries`) and rebuild the live history.
+ * Signed thinking after an edit is bound to the pre-edit bytes. Mark the
+ * nearest user turn before the first affected signed turn so prefix-bound
+ * providers omit stale signatures without editing stored assistant turns.
  */
-export function stripActiveContextImagesInEntries(
+export function planRejectedImageRepair(
 	entries: readonly SessionEntry[],
 	model: Model | undefined,
-	options: StripActiveContextImagesOptions = {},
-): StripActiveContextImagesResult {
-	const { measure } = options;
+	measure?: (entry: TranscriptEntry) => number,
+): RejectedImageRepair | undefined {
 	const start = activeContextStart(entries, model);
 	const metadataWire = usesComputerScreenshotMetadata(model);
-	const tokensFreedByIndex = new Map<number, number>();
 	const newestStrippable = findLastStrippableEntry(entries, start, metadataWire);
-	if (newestStrippable < 0) return { removed: 0, tokensFreedByIndex };
+	if (newestStrippable < 0) return undefined;
 
 	let unacceptedStart = entries.length;
 	for (; unacceptedStart > start; unacceptedStart--) {
@@ -184,14 +109,16 @@ export function stripActiveContextImagesInEntries(
 	}
 	let removed = 0;
 	let firstEditedIndex = -1;
+	const savings: RejectedImageRepair["savings"] = [];
+	const delta: ShakeDelta = { at: Date.now(), ops: [] };
 	for (let index = Math.min(unacceptedStart, newestStrippable); index <= newestStrippable; index++) {
 		const entry = entries[index]!;
-		if (!isStrippableEntry(entry, metadataWire)) continue;
-		const before = measure?.(entry);
-		removed += stripEntryImages(entry, metadataWire, true);
-		// Message entries keep their identity across rebuilds; custom entries are re-materialized.
-		if (entry.type === "message") invalidateMessageCache(entry.message);
-		if (measure && before !== undefined) tokensFreedByIndex.set(index, Math.max(0, before - measure(entry)));
+		if (!isSentEntry(entry)) continue;
+		const count = countRejectedImages(entry, metadataWire);
+		if (!count) continue;
+		removed += count;
+		delta.ops.push({ kind: "rejectedImages", entryId: entry.id });
+		if (measure) savings.push([index, Math.max(0, measure(entry) - measure(applyRejectedImages(entry)))]);
 		if (firstEditedIndex < 0) firstEditedIndex = index;
 	}
 
@@ -203,14 +130,12 @@ export function stripActiveContextImagesInEntries(
 		if (firstSignedIndex < 0) firstSignedIndex = index;
 		latestSignedAt = Math.max(latestSignedAt, entry.message.timestamp);
 	}
-	if (firstSignedIndex < 0) return { removed, tokensFreedByIndex };
 	for (let index = firstSignedIndex - 1; index >= start; index--) {
 		const entry = entries[index]!;
 		if (entry.type !== "message" || entry.message.role !== "user") continue;
-		const rewriteAt = Math.max(Date.now(), latestSignedAt);
-		entry.message.historyRewriteAt = Math.max(entry.message.historyRewriteAt ?? rewriteAt, rewriteAt);
-		invalidateMessageCache(entry.message);
+		delta.at = Math.max(delta.at, latestSignedAt);
+		delta.ops.push({ kind: "historyRewrite", entryId: entry.id });
 		break;
 	}
-	return { removed, tokensFreedByIndex };
+	return { removed, savings, delta };
 }

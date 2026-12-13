@@ -17,7 +17,7 @@ import { TempDir } from "@oh-my-pi/pi-utils";
 let root: Promise<TempDir> | undefined;
 
 async function createRoot(): Promise<TempDir> {
-	const dir = await TempDir.create("@metaharness-edit-");
+	const dir = await TempDir.create("metaharness-edit-");
 	// Write + search without read: entries open by name but cannot be listed.
 	await fs.chmod(dir.path(), 0o300);
 	return dir;

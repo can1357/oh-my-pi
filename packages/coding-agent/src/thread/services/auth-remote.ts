@@ -223,6 +223,13 @@ class RemoteCredentials
 	onDisabled(listener: (event: CredentialDisabledEvent) => void | Promise<void>): () => void {
 		return remoteUnsubscribe(this.#remote.callSync("credentials.onDisabled", listener));
 	}
+	/** A source polls on its own timers; only main's `AuthStorage`, which workers resolve keys through, holds one. */
+	setSource(provider: string): void {
+		throw new Error(`Credential source for ${provider} must be registered on the main thread, not a subagent worker`);
+	}
+	removeSource(provider: string): void {
+		throw new Error(`Credential source for ${provider} lives on the main thread, not a subagent worker`);
+	}
 }
 
 /** Keys namespace of a worker `AuthStorage`; `source` and `keyless` read {@link RemoteAuthAvailability}. */
@@ -413,13 +420,10 @@ class RemoteUsage
 		this.#availability = availability;
 	}
 
-	reports(options?: {
-		provider?: Provider;
-		baseUrlResolver?: (provider: Provider) => string | undefined;
-		signal?: AbortSignal;
-	}): Promise<UsageReport[] | null> {
+	reports(options?: Parameters<UsageApi["reports"]>[0]): Promise<UsageReport[] | null> {
 		return this.#remote.call("usage.reports", {
 			provider: options?.provider,
+			background: options?.background,
 			signal: options?.signal,
 			baseUrls: baseUrlTable(this.#availability, options?.baseUrlResolver, options?.provider),
 		});

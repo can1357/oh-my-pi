@@ -102,7 +102,7 @@ let authStorage: AuthStorage;
 let modelRegistry: ModelRegistry;
 
 beforeAll(async () => {
-	root = TempDir.createSync("@pi-tool-command-approval-");
+	root = TempDir.createSync("pi-tool-command-approval-");
 	authStorage = await AuthStorage.create(path.join(root.path(), "testauth.db"));
 	modelRegistry = new ModelRegistry(authStorage);
 });
@@ -187,4 +187,39 @@ it.each([
 	expect(dispatch).toMatchObject({ tool: COMMENT_TOOL, exitCode: denied ? 1 : 0, tier });
 	if (!denied) expect(dispatch).toMatchObject({ mode: "execute" });
 	expect(executed).toEqual(denied ? [] : [args]);
+});
+
+describe("tool-command approval inside a bash run", () => {
+	it("pauses the run's deadline while the approval dialog is open (#22214)", async () => {
+		const sessionManager = SessionManager.inMemory(root.path());
+		// The user answers after the run's 1 s timeout would have passed. Real time: the native shell's
+		// deadline runs on the platform clock, which fake timers do not drive.
+		const select = vi.fn(async (_title: string, options: string[]) => {
+			await Bun.sleep(1_500);
+			return options[0];
+		});
+		const executed: unknown[] = [];
+		const state = commandState(runnerWith(sessionManager, select), mountedTool(COMMENT_TOOL, executed, "exec"));
+		const settings = { "tools.approvalMode": "write", "tools.approval": { [COMMENT_TOOL]: "prompt" } };
+		const bash = new BashTool(
+			toolSession(root.path(), {
+				settings: Settings.isolated(),
+				toolCommands: state,
+				isToolActive: name => name === "bash",
+			}),
+		);
+
+		const result = await bash.execute(
+			"call",
+			{ command: `${COMMENT_TOOL} --body hi && echo done`, timeout: 1 },
+			undefined,
+			undefined,
+			context(sessionManager, settings),
+		);
+
+		expect(select).toHaveBeenCalledTimes(1);
+		expect(executed).toEqual([{ body: "hi" }]);
+		expect(resultText(result)).toContain("done");
+		expect(result.details?.timedOut).toBeUndefined();
+	});
 });

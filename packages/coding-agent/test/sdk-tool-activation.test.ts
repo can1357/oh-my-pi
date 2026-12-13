@@ -360,6 +360,25 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		}
 	});
 
+	// Codex and Claude rejected or never saw the tool; listing it anyway sent the model hunting for it.
+	it("activates video_read only while the model can call it natively", async () => {
+		grantAuth("anthropic", "openai", "openai-codex");
+		const session = await open({ model: getBundledModel("anthropic", "claude-opus-5-5") });
+		const listed = () => promptText(session).includes("video_read");
+		expect(session.getActiveToolNames()).not.toContain("video_read");
+		expect(listed()).toBe(false);
+		for (const [model, active] of [
+			[getBundledModel("openai", "gpt-6.3-astra"), true],
+			[getBundledModel("openai-codex", "gpt-6.3-astra"), false],
+			[getBundledModel("openai", "gpt-6.3-astra"), true],
+			[getBundledModel("anthropic", "claude-opus-5-5"), false],
+		] as const) {
+			await session.setModel(model);
+			expect(session.getActiveToolNames().includes("video_read")).toBe(active);
+			expect(listed()).toBe(active);
+		}
+	});
+
 	it("forces think and sends reasoning effort off for a Responses turn", async () => {
 		const requestTexts: string[] = [];
 		const sse = (...events: unknown[]): Response =>
@@ -971,7 +990,7 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		const keptWithinRun = await yieldTool.execute("run1-finalize", { type: "result" });
 		expect(keptWithinRun.content).toEqual([{ type: "text", text: "Result submitted." }]);
 		resetYieldTurnState(yieldTool);
-		await expect(yieldTool.execute("run2-empty", { type: "result" })).rejects.toThrow(/none were submitted/);
+		await expect(yieldTool.execute("run2-empty", { type: "result" })).rejects.toThrow(/and there are none/);
 	});
 
 	it("normalizes legacy builtin toolNames before selecting the active SDK tools", async () => {
@@ -1060,6 +1079,30 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		const enabled = await open({ settings: Settings.isolated({ "speechgen.enabled": true }) });
 		expect(mountedNames(enabled)).toContain("tts");
 		expect(enabled.getActiveToolNames()).not.toContain("tts");
+	});
+
+	it("adds todo for a prewalk's plan nudge while todo.enabled is off, and /new drops it", async () => {
+		grantAuth("openai");
+		const session = await open({ settings: Settings.isolated({ "todo.enabled": false }) });
+		expect(session.getAllToolNames()).not.toContain("todo");
+		const mock = createMockModel({
+			responses: [{ content: ["looked around"] }, { content: ["planned"] }, { content: ["continuing"] }],
+		});
+		const requestTools: string[][] = [];
+		session.agent.streamFn = (model, context, options) => {
+			requestTools.push((context.tools ?? []).map(tool => tool.name));
+			return mock.stream(model, context, options);
+		};
+		expect(session.armPrewalk(getBundledModel("openai", "gpt-5"))).toBe(true);
+
+		await session.prompt("trace the sync engine, then fix the stale cursor");
+
+		// The task's own request goes out as configured; the plan nudge's request offers the todo list it asks for.
+		expect(requestTools).toHaveLength(3);
+		expect(requestTools[0]).not.toContain("todo");
+		expect(requestTools[1]).toContain("todo");
+		expect(await session.newSession()).toBe(true);
+		expect(session.getAllToolNames()).not.toContain("todo");
 	});
 
 	it("keeps restricted host tool lists isolated from configured custom capabilities", async () => {

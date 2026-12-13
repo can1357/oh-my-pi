@@ -97,7 +97,7 @@ interface SessionOptions {
 }
 
 function makeSession(opts: SessionOptions = {}): ToolSession {
-	const settings = Settings.isolated({ "async.enabled": false, "task.isolation.enabled": false });
+	const settings = Settings.isolated({ "task.isolation.enabled": false });
 	const roles = opts.roles ?? { smol: "p/smol", slow: "p/slow" };
 	for (const role in roles) {
 		const value = roles[role as keyof typeof roles];
@@ -187,7 +187,7 @@ import { executePython } from ${JSON.stringify(executorPath)};
 import { Settings } from ${JSON.stringify(settingsPath)};
 
 const SMOL = ${JSON.stringify(SMOL)};
-const settings = Settings.isolated({ "async.enabled": false, "task.isolation.enabled": false });
+const settings = Settings.isolated({ "task.isolation.enabled": false });
 settings.setModelRole("smol", "p/smol");
 settings.setModelRole("slow", "p/slow");
 const session = {
@@ -277,6 +277,12 @@ describe("runEvalCompletion", () => {
 		slow("explicit :off", [makeReasoningModel("x")], "p/x:off", undefined, { disabled: true }),
 		slow(":auto", [makeReasoningModel("x")], "p/x:auto", Effort.High),
 		slow("bare selector", [makeReasoningModel("x")], "p/x", Effort.High),
+		slow(
+			"slow fallback uses the highest ordinary depth, never Persistent",
+			[makeReasoningModel("x", [Effort.Low, Effort.Persistent])],
+			"p/x",
+			Effort.Low,
+		),
 		slow("literal :max model id", [makeReasoningModel("slow:max")], "p/slow:max", Effort.High),
 		...["p/slow:max", "P/Slow:max", "P/slow:max"].map(selector =>
 			slow(`case-insensitive literal ${selector}`, [makeReasoningModel("Slow:max")], selector, Effort.High),
@@ -662,7 +668,7 @@ describe("runEvalCompletion", () => {
 	});
 
 	it("dumps captured provider frames to a .log when a completion fails", async () => {
-		using tempDir = TempDir.createSync("@omp-eval-completion-dump-");
+		using tempDir = TempDir.createSync("omp-eval-completion-dump-");
 		const session = makeSession();
 		// ToolSession narrows `sessionManager`; the dump only needs `getArtifactsDir`.
 		const scoped = session as { sessionManager?: { getArtifactsDir: () => string | null } };
@@ -943,7 +949,7 @@ describe("completion() through eval runtimes", () => {
 	});
 
 	function jsOptions() {
-		const tempDir = TempDir.createSync("@omp-eval-completion-js-");
+		const tempDir = TempDir.createSync("omp-eval-completion-js-");
 		tempDirs.push(tempDir);
 		return {
 			cwd: tempDir.path(),
@@ -1019,7 +1025,7 @@ describe("completion() through eval runtimes", () => {
 	});
 
 	it("exposes plain and structured completion() in the Python runtime", async () => {
-		using tempDir = TempDir.createSync("@omp-eval-completion-py-");
+		using tempDir = TempDir.createSync("omp-eval-completion-py-");
 		const result = await runPythonCompletionsInSubprocess(tempDir);
 		expect(result.exitCode).toBe(0);
 		expect(JSON.parse(result.output.trim())).toEqual({

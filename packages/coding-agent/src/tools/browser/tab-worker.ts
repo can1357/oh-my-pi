@@ -87,13 +87,21 @@ import { extractReadableFromHtml, type ReadableFormat } from "./readable";
 import {
 	type ExtractOptions,
 	extractArgs,
+	filterObservation,
+	type ObserveOptions,
 	pressArgs,
 	optionalSelectorArgs,
 	type PendingElement,
 	pendingElement,
 	scrollDeltas,
 } from "./tab-arguments";
-import { selectorWaitOptions, type SelectorWaitOptions, waitForDetached, waitForSelectorHandle } from "./selector-wait";
+import {
+	formatSelectorMatchHint,
+	selectorWaitOptions,
+	type SelectorWaitOptions,
+	waitForDetached,
+	waitForSelectorHandle,
+} from "./selector-wait";
 import {
 	type BrowserCookie,
 	type ClearCookiesOptions,
@@ -237,10 +245,9 @@ import {
 	formatScreenshotLegend,
 	installScreenshotAnnotations,
 	type PdfOptions,
-	pngPixelChangeRatio,
 	type ScreenshotAnnotationTarget,
 	type ScreenshotChangeResult,
-	type ScreenshotHistory,
+	ScreenshotHistory,
 	type ScreenshotOptions,
 	type ScreenshotRun,
 	screenshotArea,
@@ -442,12 +449,7 @@ interface TabApi {
 		url: string,
 		opts?: { waitUntil?: "load" | "domcontentloaded" | "networkidle0" | "networkidle2" },
 	): Promise<void>;
-	observe(opts?: {
-		includeAll?: boolean;
-		viewportOnly?: boolean;
-		selector?: string;
-		compact?: boolean;
-	}): Promise<Observation>;
+	observe(opts?: ObserveOptions): Promise<Observation>;
 	ariaSnapshot(
 		selector?: string | AriaSnapshotOptions,
 		opts?: AriaSnapshotOptions,
@@ -1934,17 +1936,6 @@ async function collectObservationEntries(
 	}
 }
 
-/**
- * Hint appended to a selector op's fail-fast timeout, given the selector's current
- * match count: a missing element (consent wall, wrong page) reads differently from
- * a present-but-unactionable one.
- */
-export function formatSelectorMatchHint(count: number): string {
-	return count === 0
-		? "; selector currently matches no elements — run tab.observe() or tab.ariaSnapshot() to inspect the page"
-		: `; selector currently matches ${count} element(s) but the action never became possible — the element may be hidden or covered (try tab.scrollIntoView() or a more specific selector)`;
-}
-
 /** Chromium's `querySelectorAll` SyntaxError for selector text it cannot parse. */
 const INVALID_SELECTOR_RE = /^[\s\S]*?(?:is not a valid selector|The provided selector is empty)\.?/;
 /** A query-handler prefix after a comma: `input[name=q], label/Query` reads as one (invalid) CSS list. */
@@ -2026,7 +2017,7 @@ export class WorkerCore {
 	#tracing?: BrowserTracingController;
 	#ariaSnapshotBaselines = new Map<string, AriaSnapshotBaseline>();
 	#emulation?: BrowserEmulationController;
-	#screenshotHistory = new Map<string, ScreenshotHistory>();
+	#screenshotHistory = new ScreenshotHistory();
 	readonly #pointerSpace = new PointerSpace();
 	#webmcp?: WebMcpController;
 	/** Session holding `insecure`; Chromium drops the override once it detaches. */
@@ -4077,13 +4068,7 @@ export class WorkerCore {
 		}
 	}
 
-	async #collectObservation(options: {
-		includeAll?: boolean;
-		viewportOnly?: boolean;
-		selector?: string;
-		compact?: boolean;
-		signal?: AbortSignal;
-	}): Promise<Observation> {
+	async #collectObservation(options: ObserveOptions & { signal?: AbortSignal }): Promise<Observation> {
 		const page = this.#requirePage();
 		this.#clearElementCache();
 		const includeAll = options.includeAll ?? false;
@@ -4154,13 +4139,16 @@ export class WorkerCore {
 				};
 			}),
 		)) as Observation["scroll"];
-		return {
-			url: page.url(),
-			title: (await untilAborted(options.signal, () => page.title())) as string,
-			viewport: await this.#viewport(options.signal),
-			scroll,
-			elements: entries,
-		};
+		return filterObservation(
+			{
+				url: page.url(),
+				title: (await untilAborted(options.signal, () => page.title())) as string,
+				viewport: await this.#viewport(options.signal),
+				scroll,
+				elements: entries,
+			},
+			options.filter,
+		);
 	}
 
 	/**
@@ -4251,14 +4239,8 @@ export class WorkerCore {
 		const { comparison: comparisonBuffer, image: buffer } = captured;
 		let changeResult: ScreenshotChangeResult | undefined;
 		if (changeDetection) {
-			const scope = screenshotScope(opts);
-			const previous = this.#screenshotHistory.get(scope);
-			const pixelChangeRatio = previous ? pngPixelChangeRatio(previous.png, comparisonBuffer) : 1;
-			const changed = !previous || pixelChangeRatio > threshold;
-			const revision = previous ? previous.revision + (changed ? 1 : 0) : 1;
-			this.#screenshotHistory.set(scope, { png: comparisonBuffer, revision });
-			changeResult = { changed, revision, pixelChangeRatio };
-			if (!changed) return changeResult;
+			changeResult = await this.#screenshotHistory.record(screenshotScope(opts), comparisonBuffer, threshold);
+			if (!changeResult.changed) return changeResult;
 		}
 		const dest = await emitScreenshot(
 			{

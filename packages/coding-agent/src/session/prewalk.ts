@@ -37,6 +37,7 @@ import type { SessionManager } from "./session-manager";
 import { cfgPrewalkAuto, cfgPrewalkAutoTarget, cfgPrewalkEscalateTimeoutMs, PREWALK_INITIAL_TARGET } from "./settings";
 const PREWALK_CONTINUE_MESSAGE_TYPE = "prewalk-continue";
 const PREWALK_CHECKLIST_MESSAGE_TYPE = "prewalk-checklist";
+const MAX_PREWALK_CONTINUE_NUDGES = 2;
 
 /** Hidden plan steering is consumed within the live run and must not reappear after a context rebuild. */
 export function isPrewalkPlanNudge(message: AgentMessage): boolean {
@@ -119,6 +120,8 @@ export interface PrewalkCoordinatorHost {
 	/** An automatic effort change: recorded and published, without taking ownership like a user selection. */
 	setThinkingLevel(level: ConfiguredThinkingLevel | undefined): void;
 	setActiveToolsByName(names: string[]): Promise<void>;
+	/** Re-resolves settings-gated built-ins, so `todo` follows {@link PrewalkCoordinator.ownsTodo}. */
+	reconcileBuiltinTools(): Promise<void>;
 	restoreNonMCPToolPresentation(
 		nonMCPToolNames: string[],
 		nonMCPMountedToolNames: string[],
@@ -165,7 +168,9 @@ export class PrewalkCoordinator {
 	#prewalk: Prewalk | undefined;
 	#planInjected = false;
 	#continuePending = false;
+	#continueNudgesSent = 0;
 	#todoSeen = false;
+	#ownsTodo: boolean;
 	#planYolo: PlanYolo | undefined;
 	#planYoloPreviousNonMCPPresentation: { enabled: string[]; mounted: string[]; registered: string[] } | undefined;
 	#planYoloArmed = false;
@@ -198,6 +203,8 @@ export class PrewalkCoordinator {
 					modelsAreEqual(current, target) &&
 					getUpstreamPin(current) === undefined));
 		this.#prewalk = spent ? undefined : prewalk;
+		// A spent startup arm still owns the list its target works through.
+		this.#ownsTodo = prewalk !== undefined;
 		this.#planYolo = options.planYolo;
 		this.#autoSuppressed = options.suppressAutoPrewalk === true;
 	}
@@ -205,6 +212,15 @@ export class PrewalkCoordinator {
 	/** Current prewalk target, if the one-way switch remains armed. */
 	get state(): Prewalk | undefined {
 		return this.#prewalk;
+	}
+
+	/**
+	 * Whether prewalk claims the `todo` tool for this session, whatever `todo.enabled` says: its plan nudge asks for
+	 * the list, its gate waits on it, and the target works through it after the handoff. Claimed by a startup arm or
+	 * the first plan nudge, released by `/new`; the tool registry reads it through `ToolSession.prewalkOwnsTodo`.
+	 */
+	get ownsTodo(): boolean {
+		return this.#ownsTodo;
 	}
 
 	/** Whether the armed prewalk would perform a model or thinking-level handoff. */
@@ -227,6 +243,7 @@ export class PrewalkCoordinator {
 		this.#autoArm = undefined;
 		this.#planInjected = false;
 		this.#continuePending = false;
+		this.#continueNudgesSent = 0;
 		this.#todoSeen = false;
 	}
 
@@ -255,15 +272,14 @@ export class PrewalkCoordinator {
 		// Best-effort: /new has already committed the transcript switch, so an
 		// unusable planning model must not abort the rest of session setup.
 		if (restoreSource) await this.#restoreSource(handoff);
-		if (!enabled) return;
-		const prewalk = this.#host.resolveDefaultPrewalk();
-		if (!prewalk) return;
-		if (this.#isNoop(prewalk)) {
-			this.#disarmNoop(prewalk);
-			return;
+		const prewalk = enabled ? this.#host.resolveDefaultPrewalk() : undefined;
+		if (prewalk && this.#isNoop(prewalk)) this.#disarmNoop(prewalk);
+		else this.#prewalk = prewalk;
+		// A re-armed session keeps the claim; otherwise `todo` follows `todo.enabled` again.
+		if (this.#ownsTodo && !this.#prewalk) {
+			this.#ownsTodo = false;
+			await this.#host.reconcileBuiltinTools();
 		}
-		// Like startup, inject guidance at the first completed turn, not into an empty transcript.
-		this.#prewalk = prewalk;
 	}
 
 	/** Whether the session still sits on the model and effort `handoff` switched to. */
@@ -318,6 +334,8 @@ export class PrewalkCoordinator {
 	async beginAutoTask(task: AgentMessage): Promise<void> {
 		const handoff = this.#handoff;
 		if (handoff?.escalation?.task === task) return;
+		this.#continuePending = false;
+		this.#continueNudgesSent = 0;
 		if (this.#autoArm && this.#autoArm === this.#prewalk) {
 			this.#scrubPlanNudge(undefined, true);
 			this.#clearPrewalkState();
@@ -423,12 +441,11 @@ export class PrewalkCoordinator {
 	/**
 	 * Applies a decision right before its task is dispatched; synchronous, so nothing can interleave before the
 	 * request carries it. `suggest` reports the decision. Under `on` and `escalate`, a confident prewalk arms a handoff
-	 * from the active model (the planner, once `escalate` moved there) to the auto target and returns the plan nudge
-	 * for the caller to deliver with the task.
+	 * from the active model (the planner, once `escalate` moved there) to the auto target; returns whether it armed.
 	 */
-	applyAuto(decision: AutoPrewalkDecision | undefined): AgentMessage | undefined {
+	applyAuto(decision: AutoPrewalkDecision | undefined): boolean {
 		const mode = this.#autoMode();
-		if (!decision || mode === "off" || this.#prewalk !== undefined) return undefined;
+		if (!decision || mode === "off" || this.#prewalk !== undefined) return false;
 		if (mode === "suggest" || !decision.arm) {
 			const chance = decision.probabilities.prewalk.toFixed(2);
 			const summary =
@@ -441,14 +458,14 @@ export class PrewalkCoordinator {
 				const preview = decision.arm ? this.#escalatePreview() : "";
 				this.#host.emitNotice("info", `Auto-prewalk: ${summary}${preview}`, "prewalk");
 			} else logger.debug("auto-prewalk: not armed", { decision: summary });
-			return undefined;
+			return false;
 		}
 		const target = this.#autoTarget(mode);
 		// Already on the target: nothing to hand off, and nothing worth reporting on every task.
-		if (!target || this.#isNoop(target)) return undefined;
-		const planMessage = this.#armPending(target.target, target.thinkingLevel);
-		if (planMessage) this.#autoArm = this.#prewalk;
-		return planMessage;
+		if (!target || this.#isNoop(target)) return false;
+		const armed = this.#armPending(target.target, target.thinkingLevel);
+		if (armed) this.#autoArm = this.#prewalk;
+		return armed;
 	}
 
 	/** Under `suggest`, the planner `escalate` would move this task to; empty when it would plan on the active model. */
@@ -512,13 +529,22 @@ export class PrewalkCoordinator {
 			this.#disarmNoop(prewalk);
 			return;
 		}
-		if (context.toolResults.some(result => result.toolName === "todo" && !result.isError)) this.#todoSeen = true;
+		const todoSucceeded = context.toolResults.some(result => result.toolName === "todo" && !result.isError);
+		if (todoSucceeded) this.#todoSeen = true;
 
 		const hasToolResults = context.toolResults.length > 0;
 		if (this.#planInjected && hasToolResults) {
-			this.#continuePending = true;
+			// Only the first nudge is free; later ones need a todo turn (the plan → todo →
+			// prose → write flow), so read-only turns cannot re-arm continuation forever.
+			if (
+				this.#continueNudgesSent === 0 ||
+				(todoSucceeded && this.#continueNudgesSent < MAX_PREWALK_CONTINUE_NUDGES)
+			) {
+				this.#continuePending = true;
+			}
 		} else if (this.#continuePending) {
 			this.#continuePending = false;
+			this.#continueNudgesSent++;
 			this.#host.agent.steer({
 				role: "custom",
 				customType: PREWALK_CONTINUE_MESSAGE_TYPE,
@@ -529,6 +555,15 @@ export class PrewalkCoordinator {
 			});
 		}
 
+		if (!this.#planInjected) {
+			// The plan nudge below asks for a todo list, so its turn brings `todo` in; a tool set that still lacks it
+			// (an exact host-provided list) leaves the gate open.
+			this.#ownsTodo = true;
+			if (!this.#host.getActiveToolNames().includes("todo")) {
+				await this.#host.reconcileBuiltinTools();
+				if (this.#prewalk !== prewalk) return;
+			}
+		}
 		const todoGateOpen = this.#todoSeen || !this.#host.getActiveToolNames().includes("todo");
 		let actionTool: string | undefined;
 		if (todoGateOpen) {
@@ -685,36 +720,26 @@ export class PrewalkCoordinator {
 			if (matches) this.#autoArm = undefined;
 			return matches;
 		}
-		const planMessage = this.#armPending(target, thinkingLevel);
-		if (!planMessage) return false;
-		this.#host.agent.steer(planMessage);
-		return true;
+		return this.#armPending(target, thinkingLevel);
 	}
 
-	/** Arms an inactive prewalk; returns the plan nudge for the caller to deliver, or undefined for a no-op target. */
-	#armPending(target: Model, thinkingLevel: ConfiguredThinkingLevel | undefined): AgentMessage | undefined {
+	/**
+	 * Arms an inactive prewalk; false for a no-op target. Its plan nudge follows the first completed turn, as at
+	 * startup, so the planner investigates before it is told to stop and plan.
+	 */
+	#armPending(target: Model, thinkingLevel: ConfiguredThinkingLevel | undefined): boolean {
 		const candidate = { target, thinkingLevel };
 		if (this.#isNoop(candidate)) {
 			this.#disarmNoop(candidate);
-			return undefined;
+			return false;
 		}
 		this.#prewalk = candidate;
-		this.#planInjected = true;
-		this.#continuePending = true;
-		this.#todoSeen = false;
 		this.#host.emitNotice(
 			"info",
 			`Prewalk: armed for ${target.provider}/${target.id} — will switch at the first edit/write once the todo list exists.`,
 			"prewalk",
 		);
-		return {
-			role: "custom",
-			customType: PREWALK_PLAN_MESSAGE_TYPE,
-			content: prewalkPlanPrompt,
-			display: false,
-			attribution: "agent",
-			timestamp: Date.now(),
-		};
+		return true;
 	}
 
 	/**

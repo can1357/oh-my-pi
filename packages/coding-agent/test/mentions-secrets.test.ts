@@ -10,7 +10,7 @@ const scope = "@s:";
 const noAction = () => {};
 
 test("lists only saved IDs and refreshes the secret scope after a rename", async () => {
-	using directory = TempDir.createSync("@omp-mentions-secrets-");
+	using directory = TempDir.createSync("omp-mentions-secrets-");
 	const cipher = new CredentialCipher(Buffer.alloc(32, 1));
 	const opened = spyOn(cipher, "open");
 	const store = await UserSecretStore.open(directory.path(), { cipher });
