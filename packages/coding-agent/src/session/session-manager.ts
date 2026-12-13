@@ -1,4 +1,6 @@
+import type { SessionModelPreset } from "../config/model-settings";
 import type { Settings } from "../config/settings";
+import { cfgDefaultThinkingLevel } from "./settings";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type {
@@ -21,6 +23,7 @@ import {
 	isEnotdir,
 	isEnotempty,
 	isFsError,
+	isRecord,
 	logger,
 	pathIsWithin,
 	spillIdOfFileName,
@@ -607,6 +610,7 @@ function isDraftOnlyMetadataEntry(entry: SessionEntry): boolean {
 		case "model_change":
 		case "thinking_level_change":
 		case "service_tier_change":
+		case "model_preset":
 		case "mode_change":
 		case "credential_pin":
 			return true;
@@ -4674,6 +4678,40 @@ export class SessionManager {
 		return entry.id;
 	}
 
+	/**
+	 * Append the session's model preset (`null`: it left its preset) as a child of the current leaf,
+	 * then advance the leaf.
+	 */
+	appendModelPreset(preset: SessionModelPreset | null): void {
+		this.#recordEntry({ type: "model_preset", ...this.#freshEntryFields(), ...(preset ?? { preset: null }) });
+	}
+
+	/**
+	 * The model preset the active branch last recorded: `null` when it left its preset, undefined
+	 * when it never recorded one. A session file can hold anything: malformed entries are skipped,
+	 * malformed role selectors and thinking levels dropped.
+	 */
+	getModelPreset(): SessionModelPreset | null | undefined {
+		const entry = this.getBranch().findLast(
+			candidate =>
+				candidate.type === "model_preset" && (candidate.preset === null || typeof candidate.preset === "string"),
+		);
+		if (entry?.type !== "model_preset") return undefined;
+		if (entry.preset === null) return null;
+		const preset: SessionModelPreset = { preset: entry.preset };
+		if (isRecord(entry.roles)) {
+			const roles: Record<string, string | null> = {};
+			for (const [role, value] of Object.entries(entry.roles)) {
+				if (value === null || (typeof value === "string" && value.trim() !== "")) roles[role] = value;
+			}
+			preset.roles = roles;
+		}
+		if (cfgDefaultThinkingLevel.accepts(entry.defaultThinkingLevel)) {
+			preset.defaultThinkingLevel = entry.defaultThinkingLevel;
+		}
+		return preset;
+	}
+
 	/** Read the latest sampling snapshot, even after moving to another conversation branch. */
 	getSamplingOverrides(): SamplingOverrides | undefined {
 		return this.#latestSamplingChange()?.sampling;
@@ -5175,7 +5213,8 @@ export class SessionManager {
 		if (!entry) return;
 		const children = this.#index.childrenOf(entryId);
 		const canReparentChildren = children.every(
-			child => child.type === "service_tier_change" || child.type === "sampling_change",
+			child =>
+				child.type === "service_tier_change" || child.type === "model_preset" || child.type === "sampling_change",
 		);
 		let leafId = entry.parentId;
 		if (canReparentChildren) {
