@@ -13,6 +13,13 @@ provider "minimax-code" priority=1 {
 			cost input=0 output=0 cache-read=0 cache-write=0
 			limits context=1000000 max-tokens=262144
 		}
+		# Token Plan / M Plan only; thinking can be turned off.
+		model "DeepSeek-Flash" name="DeepSeek-Flash" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1000000 max-tokens=393216
+		}
 	}
 
 	// Replaces the provider-id regex in both OpenAI baselines.

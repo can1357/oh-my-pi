@@ -7,12 +7,19 @@ provider "minimax-code-cn" priority=1 {
 
 	// MiniMax-M4 (2026-12-03): included on Token Plan and M Plan; seeded at
 	// $0 so `pricing-peer` mirrors `minimax-cn`'s PAYG list price at build time.
-	seed api="anthropic-messages" base-url="https://api.minimaxi.com/anthropic" bundle="always" {
+	seed api="anthropic-messages" base-url="https://api.minimax.cn/anthropic" bundle="always" {
 		model "MiniMax-M4" name="MiniMax-M4" {
 			reasoning #true
 			input "text" "image"
 			cost input=0 output=0 cache-read=0 cache-write=0
 			limits context=1000000 max-tokens=262144
+		}
+		# Token Plan / M Plan only; thinking can be turned off.
+		model "DeepSeek-Flash" name="DeepSeek-Flash" {
+			reasoning #true
+			input "text" "image"
+			cost input=0 output=0 cache-read=0 cache-write=0
+			limits context=1000000 max-tokens=393216
 		}
 	}
 
