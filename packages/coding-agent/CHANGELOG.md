@@ -28,7 +28,7 @@
 - `glob` supports `!` exclusion patterns like `grep` and skips excluded directories.
 - Extensions can assign icons to select options and use `ctx.ui.searchSelect` for searchable, paginated choices, with a dialog fallback over RPC and ACP.
 - In Tern, clicking a pasted-text chip or its inline label in the composer opens its text to edit in place on the chip
-- Disable and re-enable one stored OAuth account without logging in again using `omp auth disable|enable <provider> [account]` or `/auth disable|enable <provider> [account]`. Usage views show manually disabled accounts ([#22659](https://github.com/can1357/oh-my-pi/issues/22659))
+- Disable and re-enable one stored OAuth account without logging in again using `omp auth disable|enable <provider> [account]` or `/auth disable|enable <provider> [account]`. Usage views show manually disabled accounts ([#22659](https://github.com/can1357/oh-my-pi/issues/22659), [#22776](https://github.com/can1357/oh-my-pi/pull/22776) by [@ykakade](https://github.com/ykakade))
 - Commit hashes written as code spans in replies (`` `f474651040` ``) draw as commit chips: a commit icon before the hash, in link color
 - `providers.geminiStreamToolArguments` streams Gemini 3+ tool-call arguments as they are generated on Vertex AI and Google AI Ultra; off by default because Gemini then fails calls with long arguments as malformed far more often
 - `/refresh` applies context changes to the model now (held tools, MCP servers, skills and settings, and edits to files such as `AGENTS.md`), at the cost of one prompt-cache break; it does nothing when the context is already current
