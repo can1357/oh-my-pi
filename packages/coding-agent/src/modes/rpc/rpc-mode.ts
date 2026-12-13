@@ -2225,7 +2225,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	};
 	const collabController = new CollabController(collabCtx, () => cfgCollabRpcAutoStart.get(session.settings));
 	collabController.autoStart();
-	collabController.startupComplete();
 
 	// Discriminates a store failure from any other dispose rejection below.
 	let persistenceFailure: Error | undefined;
@@ -3449,6 +3448,8 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	const held = heldFrames;
 	heldFrames = undefined;
 	for (const parsed of held) inputDispatcher.dispatch(parsed);
+	// Guest Stop must be able to invalidate prompts received during startup.
+	collabController.startupComplete();
 	await inputRead;
 
 	// stdin closed — RPC client is gone. Fail pending side-channel requests

@@ -11,7 +11,11 @@ import {
 	watchAndReportPromptResult,
 } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-prompt-results";
 import { RpcSessionSettleWatcher } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-session-settle";
-import type { RpcCommand, RpcPromptStatus } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
+import type {
+	RpcCommand,
+	RpcExtensionUIResponse,
+	RpcPromptStatus,
+} from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { isRecord, readJsonl, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
 import { startLocalRelay } from "../../collab-web/scripts/local-relay";
@@ -102,7 +106,7 @@ const image: ImageContent = { type: "image", mimeType: "image/png", data: "AAAA"
 type WireFrame = Record<string, unknown>;
 
 type RawRpc = {
-	send: (command: RpcCommand) => Promise<void>;
+	send: (command: RpcCommand | RpcExtensionUIResponse) => Promise<void>;
 	until: (description: string, done: () => boolean) => Promise<void>;
 	response: (id: string) => Promise<void>;
 	held: (message: string) => Promise<void>;
@@ -113,7 +117,11 @@ type RawRpc = {
 
 async function withRawRpc(
 	run: (rpc: RawRpc) => Promise<void>,
-	{ holdFirstSetup = false, collabRelayUrl }: { holdFirstSetup?: boolean; collabRelayUrl?: string } = {},
+	{
+		holdFirstSetup = false,
+		collabRelayUrl,
+		holdCommandDiscovery = false,
+	}: { holdFirstSetup?: boolean; collabRelayUrl?: string; holdCommandDiscovery?: boolean } = {},
 ): Promise<void> {
 	await using dir = await TempDir.create("omp-rpc-prompt-drop-");
 	const child = Bun.spawn(
@@ -121,6 +129,7 @@ async function withRawRpc(
 			process.execPath,
 			path.join(import.meta.dir, "fixtures", "prompt-drop-rpc-agent.ts"),
 			...(holdFirstSetup ? ["hold-first-setup"] : []),
+			...(holdCommandDiscovery ? ["hold-command-discovery"] : []),
 		],
 		{
 			cwd: dir.path(),
@@ -146,7 +155,7 @@ async function withRawRpc(
 		if (isRecord(next.value)) seen.push(next.value);
 		return true;
 	};
-	const send = async (command: RpcCommand) => {
+	const send = async (command: RpcCommand | RpcExtensionUIResponse) => {
 		child.stdin.write(`${JSON.stringify(command)}\n`);
 		await withTimeout(Promise.resolve(child.stdin.flush()), WAIT_MS, `writing ${command.type} ${command.id}`);
 	};
@@ -317,6 +326,42 @@ describe("RPC prompt_result for a dropped prompt", () => {
 		},
 		45_000,
 	);
+
+	test("rejects Collab Stop until buffered RPC prompts reach the dispatcher", async () => {
+		const relay = startLocalRelay();
+		try {
+			await withRawRpc(
+				async rpc => {
+					const guest = rpc.guest;
+					if (!guest) throw new Error("Missing Collab guest");
+					const discovery = () =>
+						rpc.seen.find(frame => frame.type === "extension_ui_request" && frame.method === "confirm");
+					await rpc.until("command discovery to pause", () => discovery() !== undefined);
+					const id = discovery()?.id;
+					if (typeof id !== "string") throw new Error("Missing command discovery dialog id");
+
+					await rpc.send({ type: "prompt", id: "P", message: "start a long turn" });
+					// The immediate response proves the earlier frame has already reached the startup buffer.
+					await rpc.send({ type: "set_ask_dialog", id: "barrier", enabled: true });
+					await rpc.response("barrier");
+					guest.send({ t: "abort" });
+					guest.barrier();
+					const rejection = await withTimeout(guest.expect("error"), WAIT_MS, "No reply to guest Stop");
+					expect(rejection.message).toMatch(/interrupting.*starting up/);
+
+					await rpc.send({ type: "extension_ui_response", id, confirmed: true });
+					await rpc.response("P");
+					await rpc.until("buffered turn to start", () => rpc.seen.some(frame => frame.type === "turn_start"));
+					guest.send({ t: "abort" });
+					await rpc.finish("P");
+					expectWireResult(rpc.seen, "P", "aborted");
+				},
+				{ collabRelayUrl: relay.url, holdCommandDiscovery: true },
+			);
+		} finally {
+			relay.stop();
+		}
+	}, 45_000);
 
 	test("reports the cost cap error when turn setup refuses the prompt after a side run", async () => {
 		await withRawRpc(async rpc => {

@@ -2,6 +2,8 @@ import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { createMockModel, type MockResponse } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { registerProvider } from "@oh-my-pi/pi-coding-agent/capability";
+import { type SlashCommand, slashCommandCapability } from "@oh-my-pi/pi-coding-agent/capability/slash-command";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { ExtensionRuntime, loadExtensionFromFactory } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/loader";
@@ -69,6 +71,24 @@ modelRegistry.getApiKey = async (...args) => {
 };
 const extension = await loadExtensionFromFactory(
 	pi => {
+		if (Bun.argv.includes("hold-command-discovery")) {
+			pi.on("session_start", (_event, ctx) => {
+				let first = true;
+				registerProvider<SlashCommand>(slashCommandCapability.id, {
+					id: "startup-test",
+					displayName: "Startup test",
+					description: "Hold the first slash-command discovery",
+					priority: 1,
+					async load() {
+						if (first) {
+							first = false;
+							await ctx.ui.confirm("Release command discovery", "Continue RPC startup");
+						}
+						return { items: [] };
+					},
+				});
+			});
+		}
 		pi.on("input", async (event, ctx) => {
 			if (event.text.startsWith("hold-input:")) {
 				const release = nextStart.promise;

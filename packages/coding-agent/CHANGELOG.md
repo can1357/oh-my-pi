@@ -10,7 +10,7 @@
 
 - Collab hosting internals now depend on `CollabModeContext` instead of `InteractiveModeContext`; interactive behavior is unchanged.
 - Plain `ws://` LAN relays show only terminal join links, even with an HTTPS `collab.webUrl` ([#22726](https://github.com/can1357/oh-my-pi/pull/22726) by [@Nie1iX](https://github.com/Nie1iX)).
-- Stopping an RPC session from a Collab guest cancels input still waiting on extension hooks ([#22726](https://github.com/can1357/oh-my-pi/pull/22726) by [@Nie1iX](https://github.com/Nie1iX)).
+- Collab guests can control RPC sessions once startup finishes. Stopping the session cancels input still waiting on extension hooks ([#22726](https://github.com/can1357/oh-my-pi/pull/22726) by [@Nie1iX](https://github.com/Nie1iX)).
 
 ### Added
 
