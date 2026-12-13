@@ -9,10 +9,12 @@
 
 ### Changed
 
+- `omp --resume <id> --cwd <dir>` now fails when the session was recorded in another directory omp can enter, instead of quietly working in that directory. The error suggests `--fork <id>` with the same `--cwd` to continue the conversation there; `--restore` resumes in `--cwd` instead. `--fork` is now listed in `omp --help` ([#22669](https://github.com/can1357/oh-my-pi/pull/22669) by [@Dangerboi](https://github.com/Dangerboi)).
 - Each session now remembers its model preset by name: edits to that preset reach it, and `/modelpreset switch` changes the preset new sessions start on (`modelPreset`) instead of rewriting `modelRoles`. A preset's roles override `modelRoles` rather than replacing them: roles it leaves out come from config, a `null` role unsets one, and a `--config` file still wins. Assigning a role in `/models`, or changing a role or `defaultThinkingLevel` the preset sets through `/settings` or `cfg://`, while on a preset changes only that session until `/modelpreset save` writes it back, and resuming, forking or rewinding such a session warns that its edits are unsaved ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 
 ### Fixed
 
+- Startup notices in `--mode rpc`, `rpc-ui` and `acp`, such as "Could not switch to resumed project", now go to stderr instead of putting plain text on the protocol's stdout ([#22669](https://github.com/can1357/oh-my-pi/pull/22669) by [@Dangerboi](https://github.com/Dangerboi)).
 - Switching model presets in one omp instance no longer changes the role models (and subagent models) of sessions running elsewhere, and resuming a session restores the preset it was on ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - A bash command that prints binary data such as a PNG to stdout no longer attaches tiny bogus `omp-image-*.png` images to its result ([#22744](https://github.com/can1357/oh-my-pi/issues/22744))
 - `/precise` now checks for changes to running sessions, services, user data or version history before acting on a predicted follow-up.
@@ -46,14 +48,12 @@
 - In Tern, `/tan` shows its card as soon as you send it, with animated dots until the tangent is named, instead of "Naming background tan…" and "Dispatched background tan …" lines in chat.
 - `omp usage` and `/usage` now show one Google AI Ultra monthly allowance and list each model's share below it. The status line shows the account total.
 - `/fast` and `/ultrafast` autocomplete now indicate when the current model has no matching speed tier
-- `omp --resume <id> --cwd <dir>` now fails when the session was recorded in another directory omp can enter, instead of quietly working in that directory. The error suggests `--fork <id>` with the same `--cwd` to continue the conversation there; `--restore` resumes in `--cwd` instead. `--fork` is now listed in `omp --help` ([#22669](https://github.com/can1357/oh-my-pi/pull/22669) by [@Dangerboi](https://github.com/Dangerboi)).
 - Switching models with `/switch` or Alt+P now applies immediately, even when the context exceeds the new model's window. Compaction runs before your next message, starting with spotlight → shake (even below the idle compaction threshold when the new model would compact anyway), and you can dismiss it from the composer. Cancelling compaction no longer cancels the switch.
 - In a terminal ask form, PgUp/PgDn now page through a question taller than the card before moving to the previous or next question ([#22645](https://github.com/can1357/oh-my-pi/pull/22645) by [@RiriAgent](https://github.com/RiriAgent)).
 - The mouse wheel over a terminal ask form now scrolls a question taller than the card, then the transcript once the question's edge is reached ([#22646](https://github.com/can1357/oh-my-pi/pull/22646) by [@RiriAgent](https://github.com/RiriAgent)).
 
 ### Fixed
 
-- Startup notices in `--mode rpc`, `rpc-ui` and `acp`, such as "Could not switch to resumed project", now go to stderr instead of putting plain text on the protocol's stdout ([#22669](https://github.com/can1357/oh-my-pi/pull/22669) by [@Dangerboi](https://github.com/Dangerboi)).
 - With `memory.backend: mnemopi`, `omp -p` and RPC prompts sent right after startup now carry auto-recalled memories, and `recall` in that first turn no longer reports an uninitialised backend ([#22729](https://github.com/can1357/oh-my-pi/issues/22729))
 - The Agent Hub transcript viewer shows a duration for turns started by a `/skill:` or collab prompt.
 - Codex request usage rows now count orchestration tokens, so their input, output and cache add up to the turn's totals and match its cost.
