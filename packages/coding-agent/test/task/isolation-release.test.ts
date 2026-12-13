@@ -382,6 +382,20 @@ describe("isolated agent release", () => {
 		expect(handed).toEqual([deferred]);
 	});
 
+	// From a worker the deferred cleanup is an RPC import that rejects when the link closes.
+	it("captures a failed run whose deferred cleanup rejects", async () => {
+		const t = await setupKeptAlive("FailedDeferredRejected", {
+			body: async (options, result) => {
+				options.onCleanupDeferred?.(Promise.reject(new Error("link closed")));
+				return { ...result, exitCode: 1 };
+			},
+		});
+		const result = await t.run();
+		expect(result.exitCode).toBe(1);
+		expect(result.branchName).toBe("omp/task/FailedDeferredRejected");
+		expect(events).toEqual(["commit", "cleanup"]);
+	});
+
 	it("does not hold the caller's artifact removal for a one-shot run's deferred cleanup", async () => {
 		const deferred = Promise.withResolvers<void>();
 		const handed: Promise<void>[] = [];

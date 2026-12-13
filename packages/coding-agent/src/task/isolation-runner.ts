@@ -658,7 +658,14 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 			preloadedPreparedExtensions: undefined,
 			preloadedCustomToolPaths: undefined,
 			onCleanupDeferred: completion => {
-				deferredCleanup = completion;
+				// From a worker the completion crosses the RPC link and rejects when the link closes; a run's
+				// capture and cleanup still follow it.
+				deferredCleanup = completion.catch(err => {
+					logger.warn("Isolated run deferred cleanup failed", {
+						agentId: opts.agentId,
+						error: err instanceof Error ? err.message : String(err),
+					});
+				});
 				opts.baseOptions.onCleanupDeferred?.(completion);
 			},
 			// One-shot runs get `releaseBase` (never touches the worktree): their
@@ -674,8 +681,8 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		refused = result.refused === true;
 		opts.onSubprocessResult?.(result);
 		// A successful result cannot be captured while deferred owner jobs or
-		// shutdown hooks may still write the worktree. A failed run that captures
-		// waits for them in `captureFailedRun`; any other failed run's cleanup stays asynchronous.
+		// shutdown hooks may still write the worktree. A failed run that starts its own
+		// capture waits for them in `captureFailedRun`; any other failed run's cleanup stays asynchronous.
 		if (deferredCleanup && result.exitCode === 0) {
 			await deferredCleanup;
 		}
