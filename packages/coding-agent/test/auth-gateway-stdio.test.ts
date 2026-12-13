@@ -99,7 +99,7 @@ describe("auth-gateway stdio model resolver", () => {
 describe.skipIf(process.platform === "win32")("auth-gateway stdio process", () => {
 	// Responses used to be cut off at 128 KiB when stdin ended before the reader caught up.
 	it("delivers a response larger than the pipe buffer whole after its input ends", async () => {
-		using agentDir = TempDir.createSync("@omp-gw-stdio-");
+		using agentDir = TempDir.createSync("omp-gw-stdio-");
 		const id = "x".repeat(300_000);
 		const requestPath = agentDir.join("request.jsonl");
 		await Bun.write(requestPath, `${JSON.stringify({ id, path: "/v1/unknown" })}\n`);

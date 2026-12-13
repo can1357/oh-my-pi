@@ -117,7 +117,7 @@ describe("Enter while a file attachment is loading", () => {
 	it.each(["bracketed paths", "Finder file URLs"])(
 		"submits the full batch from %s before replaying later input",
 		async mode => {
-			using dir = TempDir.createSync("@omp-paste-batch-");
+			using dir = TempDir.createSync("omp-paste-batch-");
 			const paths = ["first shot.png", "second shot.png"].map(name => join(dir.path(), name));
 			await Promise.all(paths.map(path => Bun.write(path, PNG_1X1)));
 			const urls = paths.map(path => pathToFileURL(path).href);
@@ -153,7 +153,7 @@ describe("Enter while a file attachment is loading", () => {
 	);
 
 	it("lets Esc cancel a multi-path paste stuck on a video, keeping its paths as text", async () => {
-		using dir = TempDir.createSync("@omp-paste-cancel-");
+		using dir = TempDir.createSync("omp-paste-cancel-");
 		const [clip, shot] = ["clip.mp4", "shot.png"].map(name => join(dir.path(), name).replaceAll("\\", "/"));
 		await Promise.all([Bun.write(clip!, ""), Bun.write(shot!, PNG_1X1)]);
 		const { ctx, term } = setup();
@@ -188,7 +188,7 @@ describe("Enter while a file attachment is loading", () => {
 	});
 
 	it("includes a failed video's path in the waiting submission, not the next draft", async () => {
-		using dir = TempDir.createSync("@omp-paste-video-");
+		using dir = TempDir.createSync("omp-paste-video-");
 		const path = join(dir.path(), "broken.mp4");
 		await Bun.write(path, "");
 		const { ctx, term, submitted, enter } = setup();

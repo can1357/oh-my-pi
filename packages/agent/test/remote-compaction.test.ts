@@ -30,7 +30,12 @@ import * as ai from "@oh-my-pi/pi-ai";
 import { NO_AUTH_SENTINEL } from "@oh-my-pi/pi-ai/auth-retry";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { clearAwsCredentialCache } from "@oh-my-pi/pi-ai/providers/aws-credentials";
-import { buildTransformedCodexRequestBody } from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
+import {
+	buildTransformedCodexRequestBody,
+	type OpenAICodexCompactionBody,
+} from "@oh-my-pi/pi-ai/providers/openai-codex-responses";
+import { buildParams, getOpenAIResponsesProviderSessionState } from "@oh-my-pi/pi-ai/providers/openai-responses";
+import { getOpenAIPromptCacheKey } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { getOpenAICodexTransportDetails } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
 import type {
 	AssistantMessage,
@@ -123,8 +128,26 @@ function userInput(text = "real user"): Record<string, unknown> {
 
 const INPUT = [userInput("hi")];
 
+/** A normal-turn body with top-level instructions, as the Responses serializer emits for proxies. */
+function turnBody(
+	model: Model,
+	input: unknown[],
+	instructions: string,
+	context?: { sessionId?: string; promptCacheKey?: string },
+): OpenAICodexCompactionBody {
+	const promptCacheKey = getOpenAIPromptCacheKey(context);
+	return {
+		model: model.id,
+		input,
+		instructions,
+		stream: true,
+		store: false,
+		...(promptCacheKey ? { prompt_cache_key: promptCacheKey } : {}),
+	};
+}
+
 function v2Request(model: Model, context?: { sessionId?: string; promptCacheKey?: string }) {
-	return buildCompactionV2Request(model, [userInput()], "instructions", context);
+	return buildCompactionV2Request(model, turnBody(model, [userInput()], "instructions", context), context);
 }
 
 function sseResponse(events: Array<Record<string, unknown>>): Response {
@@ -243,7 +266,7 @@ async function compactBothProtocols(model: Model, apiKey: string, fetch: FetchIm
 	await requestCompactionV2Streaming(
 		model,
 		apiKey,
-		buildCompactionV2Request(model, INPUT, "instructions"),
+		buildCompactionV2Request(model, turnBody(model, INPUT, "instructions")),
 		undefined,
 		{ fetch },
 	);
@@ -1090,6 +1113,97 @@ describe("remote compaction input forwarding", () => {
 });
 
 describe("requestCompactionV2Streaming", () => {
+	test.each([
+		{ id: "gpt-6.2-sol", baseUrl: "https://responses.example/v1", inline: true },
+		{ id: "gpt-6-luna", baseUrl: "https://responses.example/v1", inline: false },
+		{ id: "gpt-6-luna", baseUrl: "https://api.openai.com/v1", inline: true },
+	])("preserves the instruction cache prefix for $id at $baseUrl", async ({ id, baseUrl, inline }) => {
+		const model = v2Model({ id, baseUrl, preferWebsockets: false });
+		const systemPrompt = ["base instructions", " ", "workspace instructions"];
+		const messages: UserMessage[] = [{ role: "user", content: "Start the turn", timestamp: 1 }];
+		const { fetch, requests } = recordFetch((_url, attempt) =>
+			attempt === 1 ? sseResponse(assistantTextEvents("ack", "main")) : compactionSse(),
+		);
+
+		const response = await ai.streamSimple(model, { systemPrompt, messages }, { apiKey: "test-key", fetch }).result();
+		expect(response.stopReason).toBe("stop");
+		await compact(v2Preparation({ messagesToSummarize: messages }), model, "test-key", undefined, undefined, {
+			fetch,
+			remoteSystemPrompt: systemPrompt,
+		});
+
+		expect(requests).toHaveLength(2);
+		const [{ body: main }, { body: v2 }] = requests;
+		expect(v2.input?.at(-1)).toEqual({ type: "compaction_trigger" });
+		expect(v2.instructions).toBeUndefined();
+		if (inline) {
+			expect(main.instructions).toBeUndefined();
+			expect(main.input?.slice(0, 2)).toEqual([
+				{ role: "developer", content: systemPrompt[0] },
+				{ role: "developer", content: systemPrompt[2] },
+			]);
+			expect(JSON.stringify(v2.input?.slice(0, 2))).toBe(JSON.stringify(main.input?.slice(0, 2)));
+		} else {
+			expect(main.instructions).toBe("base instructions\n\nworkspace instructions");
+			expect(v2.input?.[0]).toEqual({
+				type: "message",
+				role: "developer",
+				content: [{ type: "input_text", text: main.instructions }],
+				internal_chat_message_metadata_passthrough: { content_item_kinds: ["model.base_instructions"] },
+			});
+		}
+	});
+
+	test("sends the Azure normal-turn prefix in V2 compaction", async () => {
+		const model = makeModel("azure-openai-responses", {
+			provider: "azure-openai",
+			baseUrl: "https://example-resource.openai.azure.com/openai/v1",
+			remoteCompaction: V2_ON,
+		});
+		const systemPrompt = ["base instructions", "workspace instructions"];
+		const callId = "call_read_1|fc_read_1";
+		const messages = [
+			{ role: "user" as const, content: "Start the turn", timestamp: 1 },
+			assistantMsg(
+				[
+					{ type: "text", text: "Reading it." },
+					{ type: "toolCall", id: callId, name: "read", arguments: { path: "/tmp/x" } },
+				],
+				{ api: model.api, provider: model.provider, model: model.id, timestamp: 2 },
+			),
+			toolResultMsg(callId, [{ type: "text", text: "file body" }], { timestamp: 3 }),
+			{ role: "user" as const, content: "Continue", timestamp: 4 },
+		];
+		const { fetch, requests } = recordFetch((_url, attempt) =>
+			attempt === 1 ? sseResponse(assistantTextEvents("ack", "main")) : compactionSse(),
+		);
+
+		const response = await ai
+			.streamSimple(model, { systemPrompt, messages }, { apiKey: "azure-key", fetch })
+			.result();
+		expect(response.stopReason).toBe("stop");
+		await compact(v2Preparation({ messagesToSummarize: messages }), model, "azure-key", undefined, undefined, {
+			fetch,
+			remoteSystemPrompt: systemPrompt,
+		});
+
+		expect(requests).toHaveLength(2);
+		const [{ body: main }, { body: v2 }] = requests;
+		expect(main.input).toContainEqual(expect.objectContaining({ role: "assistant", status: "completed" }));
+		expect(v2.input?.at(-1)).toEqual({ type: "compaction_trigger" });
+		expect(JSON.stringify(v2.input?.slice(0, main.input?.length))).toBe(JSON.stringify(main.input));
+	});
+
+	test("omits reasoning from Responses V2 compaction when thinking is Off", async () => {
+		const { fetch, requests } = recordFetch();
+
+		await runCompact(v2Preparation(), v2Model(), { fetch, thinkingLevel: ThinkingLevel.Off });
+
+		expect(requests).toHaveLength(1);
+		expect(requests[0]!.body.reasoning).toBeUndefined();
+		expect(requests[0]!.body.include).toBeUndefined();
+	});
+
 	test("posts a compaction_trigger Responses stream and installs Codex-style replacement history", async () => {
 		const userItem = userInput();
 		const compactionItem = { type: "compaction", encrypted_content: "enc_123" };
@@ -1097,16 +1211,21 @@ describe("requestCompactionV2Streaming", () => {
 		const model = v2Model({
 			remoteCompaction: { ...V2_ON, v2Endpoint: "https://compact.example/v1/responses", model: "gpt-5-compact" },
 		});
+		const cache = { sessionId: "session-1", promptCacheKey: "cache-1" };
 		const request = buildCompactionV2Request(
 			model,
-			[
-				{ type: "message", role: "developer", content: [{ type: "input_text", text: "dev" }] },
-				userInput("<environment_context>\nrepo"),
-				userItem,
-				assistantItem,
-			],
-			"instructions",
-			{ sessionId: "session-1", promptCacheKey: "cache-1" },
+			turnBody(
+				model,
+				[
+					{ type: "message", role: "developer", content: [{ type: "input_text", text: "dev" }] },
+					userInput("<environment_context>\nrepo"),
+					userItem,
+					assistantItem,
+				],
+				"instructions",
+				cache,
+			),
+			cache,
 		);
 		const usage = {
 			input_tokens: 123,
@@ -1257,6 +1376,8 @@ describe("requestCompactionV2Streaming", () => {
 
 	test("negotiates Codex V2 compaction for an explicit Responses endpoint", async () => {
 		const model = makeModel<Api>("openai-responses", {
+			id: "gpt-6.2-sol",
+			baseUrl: "https://responses.example/v1",
 			remoteCompaction: {
 				...V2_ON,
 				api: "openai-codex-responses",
@@ -1265,12 +1386,21 @@ describe("requestCompactionV2Streaming", () => {
 		});
 		const { fetch, requests } = recordFetch();
 
-		await requestCompactionV2Streaming(model, CODEX_RESIDENCY_TOKEN, v2Request(model), undefined, { fetch });
+		const promptCacheKey = "codex-override-thread";
+		const request = v2Request(model, { promptCacheKey });
+		await requestCompactionV2Streaming(model, CODEX_RESIDENCY_TOKEN, request, undefined, { fetch });
 
 		const [{ headers, body }] = requests;
 		expect(headers.get("x-codex-beta-features")).toBe("remote_compaction_v2");
 		expect(headers.get("x-openai-internal-codex-residency")).toBe("us");
 		expect(body.client_metadata?.["x-codex-installation-id"]).toBe(TEST_INSTALLATION_ID);
+		expect(body.input?.[0]).toEqual({
+			id: `msg_${Bun.randomUUIDv5("instructions", Bun.randomUUIDv5(promptCacheKey, "oid"))}`,
+			type: "message",
+			role: "developer",
+			content: [{ type: "input_text", text: "instructions" }],
+			internal_chat_message_metadata_passthrough: { content_item_kinds: ["model.base_instructions"] },
+		});
 	});
 
 	test.each([
@@ -1323,6 +1453,16 @@ describe("requestCompactionV2Streaming", () => {
 describe("Responses Lite remote compaction", () => {
 	const MID_TURN = { ...TEST_CODEX_COMPACTION, phase: "mid_turn" as const };
 	const LOCAL_ONLY = { remoteEnabled: false, remoteStreamingV2Enabled: false };
+	// Lite is a session transport choice: normal turns and compaction both read it here.
+	let previousLite: string | undefined;
+	beforeEach(() => {
+		previousLite = Bun.env.PI_CODEX_RESPONSES_LITE;
+		Bun.env.PI_CODEX_RESPONSES_LITE = "1";
+	});
+	afterEach(() => {
+		if (previousLite === undefined) delete Bun.env.PI_CODEX_RESPONSES_LITE;
+		else Bun.env.PI_CODEX_RESPONSES_LITE = previousLite;
+	});
 
 	function makeCodexLiteModel(
 		overrides: Partial<ModelSpec<"openai-codex-responses">> = {},
@@ -1341,7 +1481,9 @@ describe("Responses Lite remote compaction", () => {
 	}
 
 	function liteRequest(model: Model, sessionId?: string) {
-		return buildCompactionV2Request(model, INPUT, "compact instructions", { sessionId });
+		return buildCompactionV2Request(model, turnBody(model, INPUT, "compact instructions", { sessionId }), {
+			sessionId,
+		});
 	}
 
 	function expectCompactionTurn(value: unknown, implementation: string): Record<string, unknown> {
@@ -1424,9 +1566,10 @@ describe("Responses Lite remote compaction", () => {
 	});
 
 	test.each([false, true])(
-		"V2 compaction preserves Codex input and disabled reasoning (Lite: %s)",
+		"V2 compaction matches the normal turn's shape on a Lite-flagged model (Lite session: %s)",
 		async responsesLite => {
-			const model = makeCodexLiteModel({ useResponsesLite: responsesLite });
+			Bun.env.PI_CODEX_RESPONSES_LITE = responsesLite ? "1" : "0";
+			const model = makeCodexLiteModel();
 			const systemPrompt = ["base instructions", "workspace instructions"];
 			const sessionId = "codex-cache-session";
 			const messages: UserMessage[] = [
@@ -1436,7 +1579,7 @@ describe("Responses Lite remote compaction", () => {
 			const normalBody = await buildTransformedCodexRequestBody(
 				model,
 				{ systemPrompt, messages },
-				{ sessionId, responsesLite, forceReasoningOff: true },
+				{ sessionId, forceReasoningOff: true },
 			);
 			const { fetch, requests } = recordFetch();
 
@@ -1449,8 +1592,10 @@ describe("Responses Lite remote compaction", () => {
 				{ fetch, remoteSystemPrompt: systemPrompt, sessionId, thinkingLevel: ThinkingLevel.Off },
 			);
 
-			const { body } = requests[0]!;
+			const { body, headers } = requests[0]!;
+			expect(headers.get("x-openai-internal-codex-responses-lite")).toBe(responsesLite ? "true" : null);
 			expect(JSON.stringify(body.input?.slice(0, -1))).toBe(JSON.stringify(normalBody.input));
+			expect(body.tools).toEqual(normalBody.tools);
 			expect(body.instructions).toEqual(normalBody.instructions);
 			expect(body.reasoning).toEqual(normalBody.reasoning);
 			expect(body.reasoning?.effort).toBe("none");
@@ -1458,7 +1603,8 @@ describe("Responses Lite remote compaction", () => {
 	);
 
 	test("V2 compaction replays native Codex calls with a normal turn's statuses", async () => {
-		const model = makeCodexLiteModel({ useResponsesLite: false });
+		Bun.env.PI_CODEX_RESPONSES_LITE = "0";
+		const model = makeCodexLiteModel();
 		const systemPrompt = ["base instructions"];
 		const sessionId = "codex-status-session";
 		const callId = "call_status|fc_status";
@@ -1506,7 +1652,112 @@ describe("Responses Lite remote compaction", () => {
 		expect(JSON.stringify(body.input?.slice(0, -1))).toBe(JSON.stringify(normalBody.input));
 	});
 
-	test("V2 compaction isolates its Lite WebSocket from the full Responses session", async () => {
+	test("V2 compaction sends the normal turn's text verbosity so the cached prefix matches", async () => {
+		Bun.env.PI_CODEX_RESPONSES_LITE = "0";
+		const model = makeCodexLiteModel();
+		const systemPrompt = ["base instructions"];
+		const sessionId = "codex-verbosity-session";
+		const messages: UserMessage[] = [{ role: "user", content: "first user request", timestamp: 1 }];
+		const normalBody = await buildTransformedCodexRequestBody(
+			model,
+			{ systemPrompt, messages },
+			{ sessionId, forceReasoningOff: true, textVerbosity: "low" },
+		);
+		const { fetch, requests } = recordFetch();
+
+		await compact(
+			v2Preparation({ messagesToSummarize: messages }),
+			model,
+			CODEX_RESIDENCY_TOKEN,
+			undefined,
+			undefined,
+			{
+				fetch,
+				remoteSystemPrompt: systemPrompt,
+				sessionId,
+				thinkingLevel: ThinkingLevel.Off,
+				textVerbosity: "low",
+			},
+		);
+
+		expect(normalBody.text).toMatchObject({ verbosity: "low" });
+		expect(requests[0]!.body.text).toEqual(normalBody.text);
+	});
+
+	test("V2 compaction replays a mid-session effort change and leaves the session's controls alone", async () => {
+		Bun.env.PI_CODEX_RESPONSES_LITE = "0";
+		const model = makeCodexLiteModel({ id: "gpt-6-astra" });
+		const systemPrompt = ["base instructions"];
+		const live = { sessionId: "codex-effort-session", providerSessionState: new Map<string, ProviderSessionState>() };
+		const turn = (messages: UserMessage[], reasoning: "low" | "high") =>
+			buildTransformedCodexRequestBody(model, { systemPrompt, messages }, { ...live, reasoning });
+		const users = ["one", "two", "three"].map((content, i): UserMessage => ({
+			role: "user",
+			content,
+			timestamp: i + 1,
+		}));
+		const effortItems = (input: unknown[] | undefined) =>
+			(input ?? []).filter(item => isRecord(item) && item.type === "configuration_update");
+
+		await turn(users.slice(0, 1), "low");
+		const switched = await turn(users.slice(0, 2), "high");
+		const { fetch, requests } = recordFetch();
+		await compact(
+			v2Preparation({ messagesToSummarize: users.slice(0, 2) }),
+			model,
+			CODEX_RESIDENCY_TOKEN,
+			undefined,
+			undefined,
+			{
+				fetch,
+				remoteSystemPrompt: systemPrompt,
+				...live,
+				codexCompaction: TEST_CODEX_COMPACTION,
+				// Compaction's own effort differs from the session's: it must not become a recorded change.
+				thinkingLevel: ThinkingLevel.Medium,
+			},
+		);
+		const next = await turn(users, "high");
+
+		const { body } = requests[0]!;
+		expect(effortItems(switched.input)).toEqual([{ type: "configuration_update", reasoning: { effort: "high" } }]);
+		expect(body.reasoning?.effort).toBe(switched.reasoning?.effort);
+		expect(JSON.stringify(body.input?.slice(0, switched.input?.length))).toBe(JSON.stringify(switched.input));
+		expect(effortItems(next.input)).toEqual(effortItems(switched.input));
+	});
+
+	test("Responses V2 compaction replays a mid-session effort change", async () => {
+		const model = v2Model({ id: "gpt-6-astra" });
+		const systemPrompt = ["base instructions"];
+		const providerSessionState = new Map<string, ProviderSessionState>();
+		const options = { sessionId: "responses-effort-session", promptCacheKey: "responses-effort-session" };
+		const state = getOpenAIResponsesProviderSessionState(model, providerSessionState);
+		const users = ["one", "two"].map((content, i): UserMessage => ({ role: "user", content, timestamp: i + 1 }));
+		buildParams(model, { systemPrompt, messages: users.slice(0, 1) }, { ...options, reasoning: "low" }, state);
+		const { params: switched } = buildParams(
+			model,
+			{ systemPrompt, messages: users },
+			{ ...options, reasoning: "high" },
+			state,
+		);
+		const { fetch, requests } = recordFetch();
+
+		await runCompact(v2Preparation({ messagesToSummarize: users }), model, {
+			fetch,
+			remoteSystemPrompt: systemPrompt,
+			sessionId: options.sessionId,
+			promptCacheKey: options.promptCacheKey,
+			providerSessionState,
+			thinkingLevel: ThinkingLevel.High,
+		});
+
+		const { body } = requests[0]!;
+		expect(switched.input).toContainEqual({ type: "configuration_update", reasoning: { effort: "high" } });
+		expect(body.reasoning?.effort).toBe(switched.reasoning?.effort);
+		expect(body.input).toContainEqual({ type: "configuration_update", reasoning: { effort: "high" } });
+	});
+
+	test("V2 compaction rides the live Lite WebSocket in the turn's shape and resets its append baseline", async () => {
 		const respond: CodexSocketResponder = (emit, request) => {
 			const events = JSON.stringify(request.input).includes('"compaction_trigger"')
 				? compactionEvents("enc-websocket", undefined, "response.done")
@@ -1532,16 +1783,21 @@ describe("Responses Lite remote compaction", () => {
 			);
 
 			expect(requests).toHaveLength(0);
-			expect(connections.map(sent => sent.length)).toEqual([1, 1]);
-			const [live, compaction] = connections.map(sent => sent[0]!);
-			expect(live.instructions).toBeUndefined();
-			expect(live.parallel_tool_calls).toBeUndefined();
-			expect(Array.isArray(live.input) ? live.input[0] : live.input).toMatchObject({
-				role: "developer",
-				content: [{ type: "input_text", text: "You are a helpful assistant." }],
-			});
-			expect(compaction).toMatchObject({ type: "response.create", parallel_tool_calls: false });
-			expect(compaction.instructions).toBeUndefined();
+			expect(connections.map(sent => sent.length)).toEqual([2]);
+			const [live, compaction] = connections[0]!;
+			for (const sent of [live!, compaction!]) {
+				expect(sent).toMatchObject({
+					type: "response.create",
+					parallel_tool_calls: false,
+					reasoning: { context: "all_turns" },
+				});
+				expect(sent.instructions).toBeUndefined();
+				expect(Array.isArray(sent.input) ? sent.input[0] : sent.input).toEqual({
+					type: "additional_tools",
+					role: "developer",
+					tools: [],
+				});
+			}
 			expect(JSON.stringify(compaction.input)).toEndWith('{"type":"compaction_trigger"}]');
 			expect(result.compactionItem).toEqual({ type: "compaction", encrypted_content: "enc-websocket" });
 			expect(getOpenAICodexTransportDetails(model, { sessionId, providerSessionState })).toMatchObject({
@@ -2216,6 +2472,24 @@ describe("compact() remote compaction", () => {
 		expect(retained).toContain("older plain request");
 		expect(retained).toContain("run the release skill");
 		expect(retained).not.toContain("attached file note");
+	});
+
+	test("ignores whitespace-only prompt blocks when sizing inline V2 compaction instructions", async () => {
+		const preparation = v2Preparation({ recentMessages: [] });
+		const model = v2Model({ id: "gpt-6.2-sol", baseUrl: "https://responses.example/v1", contextWindow: 1_024 });
+		const { fetch, requests } = recordFetch();
+
+		await runCompact(preparation, model, {
+			fetch,
+			remoteSystemPrompt: ["base instructions", "\t \n".repeat(2_048), "workspace instructions"],
+		});
+
+		expect(requests).toHaveLength(1);
+		expect(requests[0]?.body.input?.slice(0, 2)).toEqual([
+			{ role: "developer", content: "base instructions" },
+			{ role: "developer", content: "workspace instructions" },
+		]);
+		expect(requests[0]?.body.input?.at(-1)).toEqual({ type: "compaction_trigger" });
 	});
 
 	test("rewrites an oversized trailing tool output before V2 streaming compaction", async () => {

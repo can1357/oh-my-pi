@@ -443,7 +443,7 @@ let cwd: string;
 
 describe("lsp regressions", () => {
 	beforeEach(() => {
-		tempDir = TempDir.createSync("@omp-lsp-");
+		tempDir = TempDir.createSync("omp-lsp-");
 		cwd = tempDir.path();
 	});
 
@@ -3292,7 +3292,7 @@ describe("lsp regressions", () => {
 	describe("reload and truthful teardown", () => {
 		for (const scope of ["single-file", "workspace"] as const) {
 			it(`restarts typescript-language-server on ${scope} reload without a configuration change (#19238)`, async () => {
-				const tempDir = TempDir.createSync("@omp-lsp-typescript-restart-");
+				const tempDir = TempDir.createSync("omp-lsp-typescript-restart-");
 				const cwd = tempDir.path();
 				try {
 					const sourcePath = path.join(cwd, "index.ts");
@@ -3505,7 +3505,7 @@ describe("lsp regressions", () => {
 				},
 				{ stderr: "[10:00:00 INF] started\nsimulated LSP crash" },
 			);
-			const tempDir = TempDir.createSync("@omp-lsp-stale-client-");
+			const tempDir = TempDir.createSync("omp-lsp-stale-client-");
 			try {
 				const config: ServerConfig = { command: "fake-lsp", fileTypes: [".ts"], rootMarkers: [] };
 				const client = await lspClient.getOrCreateClient(config, tempDir.path(), 1_000);
@@ -3542,7 +3542,7 @@ describe("lsp regressions", () => {
 					srv.send({ jsonrpc: "2.0", id: message.id, result: [] });
 				}
 			});
-			const tempDir = TempDir.createSync("@omp-lsp-tsserver-exit-");
+			const tempDir = TempDir.createSync("omp-lsp-tsserver-exit-");
 			try {
 				const config: ServerConfig = { command: "typescript-language-server", fileTypes: [".ts"], rootMarkers: [] };
 				const client = await lspClient.getOrCreateClient(config, tempDir.path(), 1_000);

@@ -29,7 +29,7 @@ describe("system prompt file @-imports", () => {
 	let previousAgentDirEnv: string | undefined;
 
 	beforeEach(async () => {
-		tempDir = TempDir.createSync("@omp-system-prompt-at-imports-");
+		tempDir = TempDir.createSync("omp-system-prompt-at-imports-");
 		home = tempDir.join("home");
 		cwd = tempDir.join("project");
 		previousHome = process.env.HOME;
@@ -89,7 +89,6 @@ describe("system prompt file @-imports", () => {
 		authStorage.keys.setRuntime("openai", "test-key");
 		const modelRegistry = new ModelRegistry(authStorage, tempDir.join("models.yml"));
 		const settings = Settings.isolated({
-			"async.enabled": false,
 			"task.isolation.enabled": false,
 			"task.enableLsp": false,
 			"advisor.enabled": false,

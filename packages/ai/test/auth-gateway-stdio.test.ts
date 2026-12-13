@@ -43,6 +43,26 @@ afterEach(() => {
 });
 
 describe("auth-gateway stdio transport", () => {
+	it.each(["zstd", "gzip"])(
+		"takes %s Spotlight bytes in a base64 frame and rejects malformed base64",
+		async encoding => {
+			const json = Buffer.from(JSON.stringify({ items: ["🔭星".repeat(190_000)] }));
+			const bytes = encoding === "zstd" ? await Bun.zstdCompress(json) : Bun.gzipSync(json);
+			const frame = { id: 1, path: "/v1/spotlight", encoding: `${encoding}+base64` };
+			const output = await serve(
+				[JSON.stringify({ ...frame, body: bytes.toBase64() }), JSON.stringify({ ...frame, id: 2, body: "%%%" })],
+				async req => {
+					expect(req.headers.get("content-encoding")).toBe(encoding);
+					expect(req.headers.get("content-type")).toBe("application/json");
+					expect(Buffer.compare(await req.bytes(), bytes)).toBe(0);
+					return Response.json({ ranked: true });
+				},
+			);
+			expect(output).toContainEqual({ id: 1, status: 200, body: { ranked: true } });
+			expect(output).toContainEqual({ id: 2, status: 400, body: { error: expect.any(Object) } });
+		},
+	);
+
 	it("answers a chat request line through the gateway routes", async () => {
 		const mock = createMockModel({
 			provider: "openrouter",

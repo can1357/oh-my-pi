@@ -50,7 +50,6 @@ describe("a session's task tool after another session in its directory discovere
 			modelRegistry,
 			sessionManager: SessionManager.inMemory(cwd),
 			settings: Settings.isolated({
-				"async.enabled": false,
 				"advisor.enabled": false,
 				"compaction.enabled": false,
 				"retry.enabled": false,
@@ -98,7 +97,7 @@ describe("a session's task tool after another session in its directory discovere
 	}
 
 	beforeEach(async () => {
-		tempDir = await TempDir.create("@task-tool-extension-roots-");
+		tempDir = await TempDir.create("task-tool-extension-roots-");
 		cwd = tempDir.join("project");
 		// User-level discovery reads the process-global agent dir and home: point both at this test's fixture,
 		// and restore them when the test ends.

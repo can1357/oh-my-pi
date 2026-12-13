@@ -12,6 +12,8 @@ import type {
 	ExtensionComposerVimState,
 	ExtensionOverlayHandle,
 	ExtensionUIContext,
+	ExtensionUISearchPage,
+	ExtensionUISearchSource,
 } from "../../../src/extensibility/extensions";
 import type { ExtensionRows } from "../../../src/extensibility/extensions/render-types";
 import { ExtensionUiController } from "../../../src/modes/controllers/extension-ui-controller";
@@ -259,32 +261,31 @@ describe("ExtensionUiController image paste into prompts", () => {
 			readMacFileUrls: async () => [],
 			isTerminalLocal: () => true,
 		});
+		const read = vi.fn(() => input.handleImagePaste());
 		Object.assign(h.ctx, {
-			handleImagePaste: () => input.handleImagePaste(),
+			handleImagePaste: read,
 			handleImagePathPaste: (path: string) => input.handleImagePathPaste(path),
 		});
-		return h;
+		return {
+			...h,
+			async pasteImage() {
+				h.term.paste("");
+				expect(await read.mock.results.at(-1)?.value).toBe(true);
+			},
+		};
 	}
 
-	/** Opens the dialog's note prompt and pastes the clipboard image into it. */
-	async function pasteImage(h: {
-		ctx: InteractiveModeContext;
-		press(key: string): void;
-		term: { paste(text: string): void };
-		screen(): string;
-	}) {
+	/** Open an option note, then wait for the real clipboard operation to finish. */
+	async function pasteIntoNote(h: { press(key: string): void; pasteImage(): Promise<void> }) {
 		h.press("n");
 		await flushMicrotasks();
-		expect(h.ctx.promptPasteTarget).toBeDefined();
-		h.term.paste("");
-		for (let i = 0; i < 200 && !h.screen().includes("[Image #1"); i++) await Bun.sleep(5);
-		expect(h.screen()).toContain("[Image #1");
+		await h.pasteImage();
 	}
 
 	it("attaches a pasted image to an ask note", async () => {
 		const h = imageHarness();
 		const pending = h.controller.showAskDialog(confirmQuestion, { acceptImages: true });
-		await pasteImage(h);
+		await pasteIntoNote(h);
 		h.term.type(" see");
 		h.press("enter");
 		await flushMicrotasks();
@@ -299,13 +300,28 @@ describe("ExtensionUiController image paste into prompts", () => {
 	it("attaches a pasted image to a form option's note", async () => {
 		const h = imageHarness();
 		const pending = h.controller.showFormDialog(formHtml, { acceptImages: true });
-		await pasteImage(h);
+		await pasteIntoNote(h);
 		h.press("enter");
 		expect(h.ctx.promptPasteTarget).toBeUndefined();
 		h.press("tab", "enter");
 		const result = await pending;
 		expect(result?.notes?.[0]?.text).toMatch(/^\[Image #1[^\]]*\]$/);
 		expect(result?.notes?.[0]?.images).toHaveLength(1);
+	});
+
+	it("attaches a pasted image to a form free-text answer", async () => {
+		const h = imageHarness();
+		const pending = h.controller.showFormDialog(`<form><label>Notes <input name="notes"></label></form>`, {
+			acceptImages: true,
+		});
+		await flushMicrotasks();
+		expect(h.ctx.promptPasteTarget).toBeDefined();
+		await h.pasteImage();
+		h.term.type(" backup");
+		h.press("enter");
+		const result = await pending;
+		expect(result?.data.notes).toMatch(/^\[Image #1[^\]]*\] backup$/);
+		expect(result?.images?.get("notes")).toHaveLength(1);
 	});
 });
 
@@ -891,6 +907,21 @@ describe("ExtensionUiController OSC 7501 run status", () => {
 		expect(writes.slice(1)).toEqual([report("state=working:app=omp")]);
 	});
 
+	it("reports nothing for a dialog the user opened, and resumes the record after one that blocks", async () => {
+		const h = makeHarness();
+		const ui = await h.init();
+		const confirm = ui.confirm("Approve deployment?", "terraform apply");
+		const menu = h.controller.showHookSelector("Pasted 239 lines", ["Paste inline"], undefined, { kind: "user" });
+		expect(writes).toEqual([blocked("permission", "Approve deployment? terraform apply")]);
+		h.press("enter");
+		expect(await confirm).toBe(true);
+		// The queued paste menu shows next, and the run is back to working, not waiting on the user.
+		expect(writes.slice(1)).toEqual([report("state=working:app=omp")]);
+		h.press("escape");
+		expect(await menu).toBeUndefined();
+		expect(writes).toHaveLength(2);
+	});
+
 	it("reports a selector that asks for a permission (a cfg:// change) as blocked on permission", async () => {
 		const h = makeHarness();
 		await h.init();
@@ -903,5 +934,83 @@ describe("ExtensionUiController OSC 7501 run status", () => {
 		expect(writes).toEqual([blocked("permission", "Your agent wants to change tui.theme")]);
 		h.press("escape");
 		expect(await answer).toBeUndefined();
+	});
+});
+
+describe("ExtensionUiController search selector", () => {
+	it("lists the source's results for the typed query as returned, drops a superseded one, and pages on demand", async () => {
+		const h = makeHarness();
+		const calls: {
+			query: string;
+			cursor: string | undefined;
+			signal: AbortSignal;
+			resolve(page: ExtensionUISearchPage<number>): void;
+		}[] = [];
+		const source: ExtensionUISearchSource<number> = {
+			noun: "changes",
+			minQueryLength: 2,
+			debounceMs: 0,
+			search: (query, cursor, signal) => {
+				const { promise, resolve } = Promise.withResolvers<ExtensionUISearchPage<number>>();
+				calls.push({ query, cursor, signal, resolve });
+				return promise;
+			},
+		};
+		const picked = h.controller.showSearchSelector("Open changes", source);
+		calls[0]!.resolve({ items: [{ label: "Alpha", value: 1 }] });
+		await flushMicrotasks();
+		expect(h.screen()).toContain("Alpha");
+
+		// One character is below the minimum and sends nothing; each longer edit supersedes the last.
+		h.term.type("abc");
+		expect(calls.map(call => call.query)).toEqual(["", "ab", "abc"]);
+		expect(calls[1]!.signal.aborted).toBe(true);
+		expect(h.screen()).toContain("Searching changes…");
+		calls[1]!.resolve({ items: [{ label: "Stale", value: 9 }] });
+		// The source decides what matches: its results show even though they do not contain the text.
+		calls[2]!.resolve({ items: [{ label: "Zeta", value: 2 }], next: "2" });
+		await flushMicrotasks();
+		const results = h.screen();
+		expect(results).toContain("Zeta");
+		expect(results).toContain("Load more…");
+		expect(results).not.toContain("Stale");
+		expect(results).not.toContain("Alpha");
+
+		h.press("down", "enter");
+		expect(calls[3]).toMatchObject({ query: "abc", cursor: "2" });
+		calls[3]!.resolve({ items: [{ label: "Omega", value: 3 }] });
+		await flushMicrotasks();
+		const paged = h.screen();
+		expect(paged).toContain("Zeta");
+		expect(paged).toContain("Omega");
+		expect(paged).not.toContain("Load more…");
+
+		h.press("enter");
+		expect(await picked).toBe(3);
+		expect(h.composerFocused()).toBe(true);
+	});
+
+	it("shows a failed search in the list and retries it on the next edit", async () => {
+		const h = makeHarness();
+		let fail = true;
+		const source: ExtensionUISearchSource<string> = {
+			debounceMs: 0,
+			search: async query => {
+				if (query && fail) throw new Error("gh: rate\nlimited");
+				return { items: [{ label: query ? `hit ${query}` : "first", value: query }] };
+			},
+		};
+		const picked = h.controller.showSearchSelector("Search", source);
+		await flushMicrotasks();
+		h.term.type("x");
+		await flushMicrotasks();
+		expect(h.screen()).toContain("gh: rate limited");
+		fail = false;
+		h.press("backspace");
+		h.term.type("x");
+		await flushMicrotasks();
+		expect(h.screen()).toContain("hit x");
+		h.press("enter");
+		expect(await picked).toBe("x");
 	});
 });
