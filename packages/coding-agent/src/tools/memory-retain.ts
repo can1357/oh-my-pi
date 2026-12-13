@@ -6,7 +6,13 @@ import retainDescription from "../prompts/tools/retain.md" with { type: "text" }
 import type { ToolSession } from ".";
 import { isGlobalMemoryScopeAvailable } from "../memory-backend/global-scope";
 import { cfgMemoryBackend } from "../memory-backend/settings";
-import { hasRecallBackend, rememberToolFact, requireHindsight, requireMnemopi } from "./memory-tool-support";
+import {
+	hasRecallBackend,
+	rememberToolFact,
+	requireCognee,
+	requireHindsight,
+	requireMnemopi,
+} from "./memory-tool-support";
 
 const retainItem = {
 	content: type("string").describe("information to remember"),
@@ -59,7 +65,8 @@ export class MemoryRetainTool implements AgentTool<MemoryRetainSchema, MemoryRet
 		const { items } = params;
 		const count = items.length;
 		const anyGlobal = items.some(item => item.scope === "global");
-		if (cfgMemoryBackend.get(this.session.settings) === "mnemopi") {
+		const backend = cfgMemoryBackend.get(this.session.settings);
+		if (backend === "mnemopi") {
 			const state = requireMnemopi(this.session);
 			// Resolve the global bank first, so an unsupported scoping mode rejects the batch before any item is stored.
 			const globalTarget = anyGlobal ? state.getGlobalRetainTarget() : undefined;
@@ -84,6 +91,15 @@ export class MemoryRetainTool implements AgentTool<MemoryRetainSchema, MemoryRet
 				}
 			}
 			return { content: [{ type: "text", text: `${formatCount("memory", count)} stored.` }], details: { count } };
+		}
+
+		if (backend === "cognee") {
+			const state = requireCognee(this.session);
+			const result = await state.retain(items, "retain");
+			return {
+				content: [{ type: "text", text: `${formatCount("memory", result.count)} queued.` }],
+				details: { count: result.count },
+			};
 		}
 
 		const state = requireHindsight(this.session);

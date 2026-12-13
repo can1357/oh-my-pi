@@ -9,6 +9,7 @@ import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { cfgAutolearnEnabled } from "@oh-my-pi/pi-coding-agent/autolearn/settings";
+import { cfgCogneeApiUrl } from "@oh-my-pi/pi-coding-agent/cognee/settings";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import {
@@ -629,15 +630,22 @@ describe("AgentSession memory backend lifecycle", () => {
 		["sharpshooter", true, "sharpshooter", undefined],
 		["Hindsight with no server URL", false, "hindsight", ""],
 		["Hindsight with a server URL", true, "hindsight", HINDSIGHT.apiUrl],
+		["Cognee with no server URL", false, "cognee", ""],
+		["Cognee with a server URL", true, "cognee", "http://127.0.0.1:9"],
 	] as const)("a cwd move counts %s as memory that ran: %p", async (_label, ran, backend, apiUrl) => {
 		cfgMemoryBackend.override(settings, backend);
 		if (apiUrl !== undefined) {
-			cfgHindsightApiUrl.override(settings, apiUrl);
-			cfgHindsightMentalModelsEnabled.override(settings, false);
+			if (backend === "cognee") {
+				cfgCogneeApiUrl.override(settings, apiUrl);
+			} else {
+				cfgHindsightApiUrl.override(settings, apiUrl);
+				cfgHindsightMentalModelsEnabled.override(settings, false);
+			}
 		}
 		const current = createSession();
 		await current.applyMemoryBackend();
 		if (backend === "hindsight") expect(current.getHindsightSessionState() !== undefined).toBe(ran);
+		if (backend === "cognee") expect(current.getCogneeSessionState() !== undefined).toBe(ran);
 		expect(await memoryBeforeCwdMove(current)).toEqual({ memoryRan: ran });
 	});
 

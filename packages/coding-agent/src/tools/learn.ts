@@ -9,7 +9,13 @@ import { localBackend } from "../memory-backend/local-backend";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import learnDescription from "../prompts/tools/learn.md" with { type: "text" };
 import type { ToolSession } from ".";
-import { hasRecallBackend, rememberToolFact, requireHindsight, requireMnemopi } from "./memory-tool-support";
+import {
+	hasRecallBackend,
+	rememberToolFact,
+	requireCognee,
+	requireHindsight,
+	requireMnemopi,
+} from "./memory-tool-support";
 
 const lessonFields = {
 	memory: type("string").describe("the durable, self-contained lesson to remember (what, when, why)"),
@@ -56,7 +62,7 @@ function isClaimedSkillName(name: string): boolean {
 
 /**
  * Persists a lesson to long-term memory and, given a `skill` payload, mints/enhances a managed skill.
- * Gated behind `autolearn.enabled` plus a `hindsight`, `mnemopi`, or `local` memory backend.
+ * Gated behind `autolearn.enabled` plus a `hindsight`, `cognee`, `mnemopi`, or `local` memory backend.
  */
 export class LearnTool implements AgentTool<LearnSchema> {
 	readonly name = "learn";
@@ -124,7 +130,7 @@ export class LearnTool implements AgentTool<LearnSchema> {
 	/** Stores (or queues) the lesson and returns how; throws when nothing was stored, so no skill is written. */
 	async #storeLesson(toolCallId: string, params: LearnParams): Promise<string> {
 		const backend = cfgMemoryBackend.get(this.session.settings);
-		if (params.scope === "global" && backend !== "mnemopi" && backend !== "hindsight") {
+		if (params.scope === "global" && backend !== "mnemopi" && backend !== "hindsight" && backend !== "cognee") {
 			throw new Error(`Global memory scope is not available with the ${backend} memory backend.`);
 		}
 		if (backend === "mnemopi") {
@@ -150,6 +156,16 @@ export class LearnTool implements AgentTool<LearnSchema> {
 			);
 			if (!result || result.stored === 0) throw new Error("Lesson was empty after sanitization; nothing stored.");
 			return "Lesson stored";
+		}
+		if (backend === "cognee") {
+			const state = requireCognee(this.session);
+			if (params.scope === "global") state.assertGlobalRetainAvailable();
+			try {
+				await state.retain([{ content: params.memory, context: params.context, scope: params.scope }], "learn");
+			} catch (error) {
+				throw new Error(`Cognee did not store the lesson: ${errorMessage(error)}`, { cause: error });
+			}
+			return "Lesson queued for retention";
 		}
 		const state = requireHindsight(this.session);
 		// Throws before queueing when global scope has no destination or the outbox cannot persist the lesson.

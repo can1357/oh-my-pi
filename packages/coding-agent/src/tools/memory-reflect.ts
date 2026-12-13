@@ -5,7 +5,7 @@ import { ensureBankExists } from "../hindsight/bank";
 import reflectDescription from "../prompts/tools/reflect.md" with { type: "text" };
 import type { ToolSession } from ".";
 import { cfgMemoryBackend } from "../memory-backend/settings";
-import { hasRecallBackend, logFailure, requireHindsight, requireMnemopi } from "./memory-tool-support";
+import { hasRecallBackend, logFailure, requireCognee, requireHindsight, requireMnemopi } from "./memory-tool-support";
 
 const memoryReflectSchema = type({
 	query: type("string").describe("question to answer"),
@@ -42,7 +42,8 @@ export class MemoryReflectTool implements AgentTool<typeof memoryReflectSchema> 
 	}
 
 	#reflect({ query, context }: MemoryReflectParams): Promise<string> {
-		if (cfgMemoryBackend.get(this.session.settings) === "mnemopi") {
+		const backend = cfgMemoryBackend.get(this.session.settings);
+		if (backend === "mnemopi") {
 			const state = requireMnemopi(this.session);
 			return logFailure("reflect", { backend: "mnemopi", bank: state.config.bank }, async () => {
 				const extra = context?.trim();
@@ -51,6 +52,14 @@ export class MemoryReflectTool implements AgentTool<typeof memoryReflectSchema> 
 				);
 				if (results.length === 0) return NOTHING_FOUND;
 				return `Based on recalled memories:\n\n${await state.formatContextScoped(results)}`;
+			});
+		}
+		if (backend === "cognee") {
+			const state = requireCognee(this.session);
+			return logFailure("reflect", { backend: "cognee", dataset: state.scope.datasetName }, async () => {
+				const extra = context?.trim();
+				const answer = await state.reflect(extra ? `${query.trim()}\n\nAdditional context:\n${extra}` : query);
+				return answer || NOTHING_FOUND;
 			});
 		}
 		const state = requireHindsight(this.session);

@@ -1,4 +1,5 @@
 import type { ScopeLike } from "../config/registry";
+import type { CogneeSessionState } from "../cognee/state";
 import type { HindsightSessionState } from "../hindsight/state";
 import { cfgMnemopiScoping } from "../mnemopi/settings";
 import { cfgMemoryBackend } from "./settings";
@@ -10,6 +11,7 @@ export type MemoryWriteScope = "project" | "global";
 export interface GlobalMemoryScopeSession {
 	settings: ScopeLike;
 	getHindsightSessionState?: () => HindsightSessionState | undefined;
+	getCogneeSessionState?: () => CogneeSessionState | undefined;
 }
 
 /**
@@ -26,6 +28,8 @@ export function isGlobalMemoryScopeAvailable(session: GlobalMemoryScopeSession):
 			return cfgMnemopiScoping.get(session.settings) !== "per-project";
 		case "hindsight":
 			return session.getHindsightSessionState?.()?.isGlobalRetainAvailable() ?? false;
+		case "cognee":
+			return session.getCogneeSessionState?.()?.isGlobalRetainAvailable() ?? false;
 		default:
 			return false;
 	}

@@ -13,17 +13,22 @@ export const cfgMemoryBackend = register({
 	id: "memory.backend",
 	protocolDefault: ["rpc", "acp"],
 	type: "enum",
-	values: ["off", "local", "hindsight", "mnemopi", "sharpshooter"] as const,
+	values: ["off", "local", "hindsight", "cognee", "mnemopi", "sharpshooter"] as const,
 	default: "off",
 	ui: {
 		tab: "memory",
 		group: "General",
 		label: "Memory Backend",
-		description: "Off, local summary pipeline, Mnemopi SQLite, Hindsight remote memory, or Sharpshooter",
+		description: "Off, local summary pipeline, Mnemopi SQLite, Hindsight or Cognee remote memory, or Sharpshooter",
 		options: [
 			{ value: "off", label: "Off", description: "No memory subsystem runs" },
 			{ value: "local", label: "Local", description: "Local rollout summarisation pipeline (memory_summary.md)" },
 			{ value: "hindsight", label: "Hindsight", description: "Vectorize Hindsight remote memory service" },
+			{
+				value: "cognee",
+				label: "Cognee",
+				description: "Cognee knowledge-graph memory server (self-hosted or Cognee Cloud)",
+			},
 			{
 				value: "mnemopi",
 				label: "Mnemopi",

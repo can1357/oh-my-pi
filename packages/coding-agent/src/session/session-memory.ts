@@ -9,12 +9,13 @@ import type { HindsightSessionState } from "../hindsight/state";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
 import type { MemoryBackendStartOptions } from "../memory-backend/types";
 import type { MnemopiSessionState } from "../mnemopi/state";
+import { getCogneeSessionState, setCogneeSessionState } from "../cognee/state";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
 
 import { cfgMemoryBackend } from "../memory-backend/settings";
 
 /** Id prefixes of the memory backends' own settings; their live edits reconfigure the active backend. */
-const MEMORY_BACKEND_SETTING_PREFIXES: readonly string[] = ["hindsight.", "mnemopi.", "sharpshooter."];
+const MEMORY_BACKEND_SETTING_PREFIXES: readonly string[] = ["hindsight.", "mnemopi.", "sharpshooter.", "cognee."];
 
 let memorySettings: Derived<Record<string, unknown>> | undefined;
 
@@ -190,6 +191,7 @@ export class SessionMemory {
 	rekeyForCurrentSessionId(): void {
 		this.#rekeyHindsightMemoryForCurrentSessionId();
 		this.#rekeyMnemopiMemoryForCurrentSessionId();
+		this.#rekeyCogneeMemoryForCurrentSessionId();
 	}
 
 	#rekeyHindsightMemoryForCurrentSessionId(): void {
@@ -204,6 +206,13 @@ export class SessionMemory {
 		const sid = this.#host.agent.sessionId;
 		if (!sid) return;
 		this.#host.getMnemopiSessionState()?.setSessionId(sid);
+	}
+
+	#rekeyCogneeMemoryForCurrentSessionId(): void {
+		if (cfgMemoryBackend.get(this.#host.settings) !== "cognee") return;
+		const sid = this.#host.agent.sessionId;
+		if (!sid) return;
+		getCogneeSessionState(this.#host.memoryBackendSession())?.setSessionId(sid);
 	}
 
 	/** New transcript: reset Hindsight counters and reload its frozen mental-model snapshot. */
@@ -227,16 +236,25 @@ export class SessionMemory {
 		return true;
 	}
 
+	#resetCogneeConversationTrackingIfCognee(): boolean {
+		if (cfgMemoryBackend.get(this.#host.settings) !== "cognee") return false;
+		const state = getCogneeSessionState(this.#host.memoryBackendSession());
+		if (!state || state.isAlias) return false;
+		state.resetConversationTracking();
+		return true;
+	}
+
 	/** Resets transcript-scoped memory counters and removes a promoted prompt. */
 	async resetContextForNewTranscript(): Promise<void> {
 		const hadPromotedMemoryPrompt = this.#baseSystemPromptBeforeMemoryPromotion !== undefined;
 		const resetHindsight = this.#resetHindsightConversationTrackingIfHindsight();
 		const resetMnemopi = this.#resetMnemopiConversationTrackingIfMnemopi();
+		const resetCognee = this.#resetCogneeConversationTrackingIfCognee();
 		if (hadPromotedMemoryPrompt) {
 			this.#host.restoreBaseSystemPromptBeforeMemoryPromotion(this.#baseSystemPromptBeforeMemoryPromotion!);
 			this.#baseSystemPromptBeforeMemoryPromotion = undefined;
 		}
-		if (resetHindsight || resetMnemopi || hadPromotedMemoryPrompt) {
+		if (resetHindsight || resetMnemopi || resetCognee || hadPromotedMemoryPrompt) {
 			await this.#host.refreshBaseSystemPrompt();
 		}
 	}
@@ -284,6 +302,19 @@ export class SessionMemory {
 				await mnemopi.dispose({ consolidate: consolidateMnemopi, retain: retainMnemopi });
 			} catch (error) {
 				logger.warn("Memory lifecycle: Mnemopi dispose failed", { error: String(error) });
+			}
+		}
+
+		const cognee = setCogneeSessionState(this.#host.memoryBackendSession(), undefined);
+		if (cognee) {
+			try {
+				await cognee.close({
+					capture: retainMnemopi,
+					improve: consolidateMnemopi,
+					signal: AbortSignal.timeout(cognee.config.requestTimeoutMs),
+				});
+			} catch (error) {
+				logger.warn("Memory lifecycle: Cognee close failed", { error: String(error) });
 			}
 		}
 	}

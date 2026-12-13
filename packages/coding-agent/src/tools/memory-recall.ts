@@ -1,11 +1,12 @@
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { pluralize, prompt, untilAborted } from "@oh-my-pi/pi-utils";
+import { formatCogneeContext } from "../cognee/state";
 import { formatCurrentTime, formatMemories } from "../hindsight/content";
 import recallDescription from "../prompts/tools/recall.md" with { type: "text" };
 import type { ToolSession } from ".";
 import { cfgMemoryBackend } from "../memory-backend/settings";
-import { hasRecallBackend, logFailure, requireHindsight, requireMnemopi } from "./memory-tool-support";
+import { hasRecallBackend, logFailure, requireCognee, requireHindsight, requireMnemopi } from "./memory-tool-support";
 
 const memoryRecallSchema = type({
 	query: type("string").describe("natural language search query"),
@@ -43,12 +44,21 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 
 	/** The backend's matches, formatted; `undefined` when nothing matched. */
 	#recall(query: string): Promise<{ count: number; formatted: string } | undefined> {
-		if (cfgMemoryBackend.get(this.session.settings) === "mnemopi") {
+		const backend = cfgMemoryBackend.get(this.session.settings);
+		if (backend === "mnemopi") {
 			const state = requireMnemopi(this.session);
 			return logFailure("recall", { backend: "mnemopi", bank: state.config.bank }, async () => {
 				const results = await state.recallResultsScoped(query);
 				if (results.length === 0) return undefined;
 				return { count: results.length, formatted: state.formatScopedRecallWithIds(results) };
+			});
+		}
+		if (backend === "cognee") {
+			const state = requireCognee(this.session);
+			return logFailure("recall", { backend: "cognee", dataset: state.scope.datasetName }, async () => {
+				const blocks = await state.recallContext(query);
+				if (blocks.length === 0) return undefined;
+				return { count: blocks.length, formatted: formatCogneeContext(blocks) };
 			});
 		}
 		const state = requireHindsight(this.session);
