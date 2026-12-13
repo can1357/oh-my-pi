@@ -37,13 +37,12 @@ import type { KeyEvent, UiEvent } from "../events";
 import type { UiNode } from "../node";
 import { batch } from "../reactive";
 import type { Surface } from "../surface";
-import { stringifyTspJson } from "./apc";
 import { nativeStylesheets } from "./stylesheets";
 import { type WidgetContext, widgetContext, widgetFor } from "../term/widgets";
 // The widgets register with their painters.
 import "../term/painters";
 import type { NativeClock, TspConnection } from "./connection";
-import { Reconciler } from "./reconcile";
+import { Reconciler, stringifyTspOp } from "./reconcile";
 
 /** How long the oldest unacknowledged frame may wait before the credits reset. */
 export const STALLED_ACK_MS = 5000;
@@ -69,6 +68,8 @@ export interface NativeBackendOptions {
 	/** Surface id. Default `s:<n>`, unique in the process. */
 	readonly id?: string;
 	readonly mode?: TspOpen["mode"];
+	/** A `screen` surface the terminal draws in place of the live inline one ({@link TspOpen.inline}). */
+	readonly inline?: boolean;
 	readonly title?: string;
 	readonly role?: string;
 	/** Keys nothing on the focus path consumed (global shortcuts). Return true when handled. */
@@ -328,6 +329,7 @@ export class NativeBackend {
 			...(this.#options.title === undefined ? {} : { title: this.#options.title }),
 			...(this.#options.role === undefined ? {} : { role: this.#options.role }),
 			...(adopt ? { adopt: true } : {}),
+			...(this.#options.inline ? { inline: true } : {}),
 		};
 		this.#openedAfter = this.#seq;
 		this.#opened = true;
@@ -428,7 +430,7 @@ export class NativeBackend {
 		let bytes = Buffer.byteLength(body) + 2; // Closing `]}`.
 		let end = start;
 		for (; end < ops.length; end++) {
-			const json = pending.overflow?.json ?? stringifyTspJson(ops[end]!);
+			const json = pending.overflow?.json ?? stringifyTspOp(ops[end]!);
 			const size = pending.overflow?.bytes ?? Buffer.byteLength(json);
 			const separator = end === start ? "" : ",";
 			// A wire op is indivisible; send an oversized op by itself.

@@ -7,7 +7,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { Type } from "@oh-my-pi/omptype/typebox";
 import type { AgentMessage, AgentTool, AgentToolContext } from "@oh-my-pi/pi-agent-core";
-import type { AssistantMessage, ImageContent, TextContent, TSchema } from "@oh-my-pi/pi-ai";
+import type { AssistantMessage, ImageContent, TSchema } from "@oh-my-pi/pi-ai";
 import { streamAnthropic } from "@oh-my-pi/pi-ai/providers/anthropic";
 import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import {
@@ -187,7 +187,7 @@ const wrap = (tool: AgentTool, runner: ExtensionRunner) => new ExtensionToolWrap
 const exec = (tool: AgentTool, runner: ExtensionRunner, params: object = {}, context?: AgentToolContext) =>
 	wrap(tool, runner).execute("call", params, undefined, undefined, context);
 
-const firstText = (result: { content: readonly (TextContent | ImageContent)[] }): string | undefined => {
+const firstText = (result: { content: ReadonlyArray<{ type: string; text?: string }> }): string | undefined => {
 	const block = result.content[0];
 	return block?.type === "text" ? block.text : undefined;
 };
@@ -1638,7 +1638,7 @@ describe("ExtensionRunner", () => {
 			expect(select).toHaveBeenCalledWith(
 				expect.stringContaining("Allow tool: dangerous_tool"),
 				["Approve", "Approve dangerous_tool for this session", "Deny"],
-				{ signal: expect.any(AbortSignal) },
+				{ signal: expect.any(AbortSignal), approval: true },
 			);
 		});
 
@@ -1698,6 +1698,7 @@ describe("ExtensionRunner", () => {
 			await run({ ...approvalTool, approval: () => ({ tier: "exec", override: true }) }, "call-critical");
 			expect(select).toHaveBeenLastCalledWith(expect.any(String), ["Approve", "Deny"], {
 				signal: expect.any(AbortSignal),
+				approval: true,
 			});
 			// A new session starts without the grant.
 			await sessionManager.newSession();

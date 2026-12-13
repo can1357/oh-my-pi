@@ -8,6 +8,8 @@
  * Shift+L labels it (the label editor takes the preview pane).
  */
 import { batch, computed, type JSXNode, type KeyEvent, signal } from "@oh-my-pi/pi-tui";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { compactionEntryLabel, shakeDeltaMarker } from "../../../session/compaction/transcript-label";
 import { ConversationGraph, conversationGraphShown } from "./conversation-graph";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { sanitizeText } from "@oh-my-pi/pi-utils";
@@ -109,6 +111,7 @@ const SETTINGS_ENTRIES: Readonly<Record<string, true>> = {
 	model_usage: true,
 	thinking_level_change: true,
 	service_tier_change: true,
+	model_preset: true,
 	sampling_change: true,
 	title_change: true,
 	credential_pin: true,
@@ -185,6 +188,8 @@ function entryParts(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, Tree
 	const record = entry as Record<string, unknown> & { type: string };
 	switch (record.type) {
 		case "custom_message": {
+			const action = compactionEntryLabel(record, currentTheme().symbols);
+			if (action && record.customType !== "handoff") return [{ t: action, s: "borderAccent" }];
 			if (record.customType === "advisor") {
 				const { qualifier, text } = advisorTreeDisplay(record.details);
 				return [
@@ -193,12 +198,17 @@ function entryParts(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, Tree
 				];
 			}
 			return [
-				{ t: `[${String(record.customType)}]: `, s: "customMessageLabel" },
+				{ t: `[${action ?? String(record.customType)}]: `, s: "customMessageLabel" },
 				{ t: normalize(stripSystemWrapperTags(joinTextContent(record.content))), s: "muted" },
 			];
 		}
 		case "compaction":
-			return [{ t: `[compaction: ${Math.round(Number(record.tokensBefore) / 1000)}k tokens]`, s: "borderAccent" }];
+			return [
+				{
+					t: `[${compactionEntryLabel(record, currentTheme().symbols)}: ${Math.round(Number(record.tokensBefore) / 1000)}k tokens]`,
+					s: "borderAccent",
+				},
+			];
 		case "branch_summary":
 			return [{ t: "[branch summary]: ", s: "warning" }, { t: normalize(String(record.summary)) }];
 		case "model_change":
@@ -207,8 +217,18 @@ function entryParts(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, Tree
 			return [{ t: modelUsageLabel(record), s: "dim" }];
 		case "thinking_level_change":
 			return [{ t: `[thinking: ${String(record.thinkingLevel ?? "off")}]`, s: "dim" }];
-		case "custom":
-			return [{ t: `[custom: ${String(record.customType)}]`, s: "dim" }];
+		case "model_preset": {
+			if (record.preset === null) return [{ t: "[model preset: none]", s: "dim" }];
+			const name = sanitizeTreeField(String(record.preset));
+			const modified = record.roles !== undefined || record.defaultThinkingLevel !== undefined;
+			return [{ t: `[model preset: ${name}${modified ? " (modified)" : ""}]`, s: "dim" }];
+		}
+		case "custom": {
+			const action = compactionEntryLabel(record, currentTheme().symbols);
+			return action
+				? [{ t: action, s: "borderAccent" }]
+				: [{ t: `[custom: ${String(record.customType)}]`, s: "dim" }];
+		}
 		case "label":
 			return [{ t: `[label: ${String(record.label ?? "(cleared)")}]`, s: "dim" }];
 		case "title_change":
@@ -422,7 +442,7 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 			const stopped = message.stopReason && message.stopReason !== "stop" && message.stopReason !== "toolUse";
 			if (!joinTextContent(message.content).trim() && !stopped) return false;
 		}
-		const settings = SETTINGS_ENTRIES[entry.type] === true;
+		const settings = SETTINGS_ENTRIES[entry.type] === true && !shakeDeltaMarker(entry);
 		switch (filter()) {
 			case "user-only":
 				if (!isUserRequestEntry(entry)) return false;
@@ -936,8 +956,10 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 			.map(part => rowText(part.t))
 			.join("");
 		const out: JSXNode[] = [];
-		if (entry.type === "message" || entry.type === "custom_message") {
-			// What `/copy` would take of the entry, shown as the transcript shows it.
+		const action = entry.type === "custom_message" ? compactionEntryLabel(entry, currentTheme().symbols) : undefined;
+		const isHandoff = "customType" in entry && entry.customType === "handoff";
+		if (entry.type === "message" || (entry.type === "custom_message" && (!action || isHandoff))) {
+			// Preview the unchanged clipboard content; marker-only entries below use their structured display label.
 			const target: Target = {
 				turnId: entry.id,
 				isUserTurn: isUserRequestEntry(entry),
@@ -945,7 +967,10 @@ export function TreeSelector(props: TreeSelectorProps): JSXNode {
 			};
 			const copy = targetCopy(target, collectBlocks(target));
 			out.push(
-				<text text={rowText(`${copy.label[0]!.toUpperCase()}${copy.label.slice(1)}`)} role="omp.picker.title" />,
+				<text
+					text={rowText(action ?? `${copy.label[0]!.toUpperCase()}${copy.label.slice(1)}`)}
+					role="omp.picker.title"
+				/>,
 			);
 			if (label) out.push(<text spans={[{ t: rowText(label), s: "warning" }]} />);
 			out.push(turnPreview(target, copy.content || parts));

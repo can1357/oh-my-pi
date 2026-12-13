@@ -3,7 +3,7 @@
  * spawn list of its args, the display order of agents, each result's
  * outcome, the run tally, a reviewer's verdict. Plain data, no styling.
  */
-import { sanitizeText } from "@oh-my-pi/pi-utils";
+import { isRecord, sanitizeText } from "@oh-my-pi/pi-utils";
 import { replaceTabs } from "@oh-my-pi/pi-tui/text/width";
 import { repairDoubleEncodedJsonString } from "../../../task/repair-args";
 import {
@@ -16,7 +16,12 @@ import {
 	type TaskParams,
 	type YieldItem,
 } from "../../../task/task-details";
-import { assembleYieldResult, type YieldSectionShapes } from "../../../task/yield-sections";
+import {
+	assembleYieldResult,
+	lastCompleteResultIndex,
+	replacesCompleteResult,
+	type YieldSectionShapes,
+} from "../../../task/yield-sections";
 
 /** Agent rows a collapsed list shows; the rest fold into one `… N more agents` row. */
 export const COLLAPSED_AGENT_LIMIT = 4;
@@ -277,7 +282,10 @@ export interface ReviewVerdict {
 	readonly findings: readonly FindingDetails[];
 }
 
-/** The review a reviewer's yields assemble into, else the last legacy verdict object, else undefined. */
+/**
+ * The review a reviewer's yields assemble into, else the last legacy verdict object among the standing
+ * yields (a result later sections replaced does not resurface), else undefined.
+ */
 export function reviewVerdict(records: readonly YieldRecord[]): ReviewVerdict | undefined {
 	const items: YieldItem[] = records.map(item => ({
 		data: item.data,
@@ -306,12 +314,19 @@ export function reviewVerdict(records: readonly YieldRecord[]): ReviewVerdict | 
 			};
 		}
 	}
-	const legacy = records
-		.map(item => item.data)
-		.filter(
-			(entry): entry is SubmitReviewDetails =>
-				entry !== null && typeof entry === "object" && "overall_correctness" in entry,
-		);
-	const last = legacy.at(-1);
-	return last ? { summary: last, findings: [] } : undefined;
+	const legacy = standingYields(records).findLast(item => isRecord(item.data) && "overall_correctness" in item.data)
+		?.data as SubmitReviewDetails | undefined;
+	return legacy ? { summary: legacy, findings: [] } : undefined;
+}
+
+/**
+ * The yields that make up the standing result, by the rule `assembleYieldResult` applies: the sections sent
+ * after the last complete result when any counts (a non-aborted section with a label), else that result alone.
+ * Yields before it were replaced; a data-less finalize or an aborted section after it changes nothing.
+ */
+export function standingYields(records: readonly YieldRecord[]): readonly YieldRecord[] {
+	const complete = lastCompleteResultIndex(records);
+	if (complete < 0) return records;
+	const replaced = records.some((item, index) => index > complete && replacesCompleteResult(item));
+	return replaced ? records.slice(complete + 1) : [records[complete]];
 }

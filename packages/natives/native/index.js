@@ -389,4 +389,10 @@ export const TranscriptStatsKey = {
 	Day: "day",
 	PerTranscript: "none",
 };
+export const VcsTreeNodeKind = {
+	Blob: "blob",
+	Tree: "tree",
+	Symlink: "symlink",
+	Submodule: "submodule",
+};
 // --- end generated native exports ---
