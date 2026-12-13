@@ -175,9 +175,16 @@ function normalizeCollabWebBaseUrl(relayUrl: string, webUrl?: string): string {
 	if (!explicitWebUrl) {
 		const normalized = normalizeRelayOrigin(relayUrl);
 		if ("error" in normalized) throw new Error(normalized.error);
-		return normalized.origin.startsWith("wss://")
-			? `https://${normalized.origin.slice("wss://".length)}`
-			: `http://${normalized.origin.slice("ws://".length)}`;
+		if (normalized.origin.startsWith("wss://")) return `https://${normalized.origin.slice("wss://".length)}`;
+		// Plain ws:// is allowed for loopback and private-network relays (the
+		// payload is E2E-encrypted), but the browser page is NOT: a non-loopback
+		// http:// origin is not a secure context (crypto.subtle is unavailable)
+		// and would serve the key-carrying fragment over plaintext. Hosts on such
+		// relays still share the ws:// collab link for terminal joins.
+		if (!isLocalRelayHostname(new URL(normalized.origin).hostname)) {
+			throw new Error("no secure browser origin for a non-local ws:// relay - set collab.webUrl to an https:// page");
+		}
+		return `http://${normalized.origin.slice("ws://".length)}`;
 	}
 
 	let url: URL;

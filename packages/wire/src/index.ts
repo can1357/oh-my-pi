@@ -587,6 +587,39 @@ export function isLocalRelayHostname(hostname: string): boolean {
 	return LOCAL_HOSTNAMES[hostname] === true;
 }
 
+/**
+ * Private-network literals a self-hosted relay may listen on. Collab payloads
+ * are end-to-end encrypted and the relay is blind to content, so plain ws://
+ * inside a private segment does not expose session data; requiring wss://
+ * there would force self-signed certificate plumbing onto every LAN install.
+ * Deliberately NOT used for browser-page URLs: the page that receives the room
+ * key in its fragment needs a secure context, which non-loopback http:// is not.
+ */
+export function isPrivateRelayHostname(hostname: string): boolean {
+	const v4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(hostname);
+	if (v4) {
+		const [a, b] = [Number(v4[1]), Number(v4[2])];
+		// Loopback 127/8, RFC1918 10/8 + 172.16/12 + 192.168/16, link-local 169.254/16.
+		if (
+			a === 127 ||
+			a === 10 ||
+			(a === 172 && b >= 16 && b <= 31) ||
+			(a === 192 && b === 168) ||
+			(a === 169 && b === 254)
+		)
+			return true;
+		return false;
+	}
+	// IPv6 loopback, ULA fc00::/7, link-local fe80::/10 (bracketed or bare).
+	const v6 = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+	if (v6 === "::1") return true;
+	if (/^f[cd][0-9a-f]{2}:/.test(v6)) return true;
+	if (/^fe[89ab][0-9a-f]:/.test(v6)) return true;
+	return false;
+}
+
+
+
 /** Unpadded base64url through btoa, so browsers and Bun share one codec. */
 export function encodeBase64Url(bytes: Uint8Array): string {
 	let binary = "";
@@ -638,8 +671,8 @@ export function normalizeRelayOrigin(relayUrl: string): { origin: string } | { e
 		default:
 			return { error: `Unsupported relay URL scheme: ${url.protocol}` };
 	}
-	if (scheme === "ws:" && !isLocalRelayHostname(url.hostname)) {
-		return { error: "relay link must be wss:// (plain ws:// is only allowed for localhost)" };
+	if (scheme === "ws:" && !isLocalRelayHostname(url.hostname) && !isPrivateRelayHostname(url.hostname)) {
+		return { error: "relay link must be wss:// (plain ws:// is only allowed for localhost/private networks)" };
 	}
 	const port = url.port ? `:${url.port}` : "";
 	return { origin: `${scheme}//${url.hostname}${port}` };

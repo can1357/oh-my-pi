@@ -23,7 +23,7 @@ import type {
 	SessionEntry as WireSessionEntry,
 } from "@oh-my-pi/pi-wire";
 import { cfgContinueShortcuts } from "../modes/settings";
-import type { InteractiveModeContext } from "../modes/types";
+import type { CollabModeContext } from "./mode-context";
 import { AgentLifecycleManager } from "../registry/agent-lifecycle";
 import { sendOperatorMessage } from "../registry/agent-chat";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
@@ -250,6 +250,25 @@ export interface CollabHostOptions {
  * is still connecting (session switch, access upgrade, `/collab stop`,
  * shutdown), as opposed to a relay failure.
  */
+/**
+ * Browser deep link, or `undefined` when no secure web origin exists (a
+ * private-network ws:// relay without an explicit https collab.webUrl):
+ * the ws:// collab link still works for terminal joins.
+ */
+function safeWebLink(
+	relayUrl: string,
+	roomId: string,
+	key: Uint8Array,
+	writeToken: Uint8Array | undefined,
+	webUrl: string,
+): string | undefined {
+	try {
+		return formatCollabWebLink(relayUrl, roomId, key, writeToken, webUrl);
+	} catch {
+		return undefined;
+	}
+}
+
 export class CollabHostStoppedError extends Error {
 	constructor(message: string) {
 		super(message);
@@ -270,7 +289,7 @@ export class CollabRelayUnavailableError extends Error {
 }
 
 export class CollabHost {
-	#ctx: InteractiveModeContext;
+	#ctx: CollabModeContext;
 	#socket: CollabSocket | null = null;
 	#link = "";
 	#webLink = "";
@@ -329,7 +348,7 @@ export class CollabHost {
 	/** Bumped on every `message_start`; keys a streaming message's superseding updates. */
 	#messageSeq = 0;
 
-	constructor(ctx: InteractiveModeContext, options: CollabHostOptions = {}) {
+	constructor(ctx: CollabModeContext, options: CollabHostOptions = {}) {
 		this.#ctx = ctx;
 		this.#instanceId = options.instanceId ?? randomBytes(8).toString("hex");
 		this.#generation = options.generation ?? 1;
@@ -549,9 +568,9 @@ export class CollabHost {
 		const roomId = generateRoomId();
 		this.#writeToken = writeToken;
 		this.#link = formatCollabLink(relayUrl, roomId, rawKey, writeToken);
-		this.#webLink = formatCollabWebLink(relayUrl, roomId, rawKey, writeToken, webUrl);
+		this.#webLink = safeWebLink(relayUrl, roomId, rawKey, writeToken, webUrl) ?? "";
 		this.#viewLink = formatCollabLink(relayUrl, roomId, rawKey);
-		this.#webViewLink = formatCollabWebLink(relayUrl, roomId, rawKey, undefined, webUrl);
+		this.#webViewLink = safeWebLink(relayUrl, roomId, rawKey, undefined, webUrl) ?? "";
 		const parsed = parseCollabLink(this.#link);
 		if ("error" in parsed) throw new Error(parsed.error);
 		const firstOpen = Promise.withResolvers<void>();
@@ -813,7 +832,14 @@ export class CollabHost {
 	#registrySource(): CollabHostRegistrySource {
 		return {
 			snapshot: () => this.#registrySnapshot(),
-			link: access => (access === "view" ? this.#webViewLink : this.#webLink),
+			link: access => {
+				// A relay that cannot serve a browser-safe page (plain ws:// on a
+				// private network) leaves the browser link empty: fall back to the
+				// terminal ws:// collab link rather than reporting access_unavailable,
+				// or the room would be discoverable but unresolvable.
+				const web = access === "view" ? this.#webViewLink : this.#webLink;
+				return web || (access === "view" ? this.#viewLink : this.#link);
+			},
 		};
 	}
 

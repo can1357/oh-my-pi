@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- `isPrivateRelayHostname` recognises private-network literals (127/8, 10/8, 172.16/12, 192.168/16, 169.254/16, IPv6 ULA and link-local) so `ws://` collab relays on LANs and container bridges are accepted; browser-page URLs keep the stricter loopback-only rule.
+
 ## [19.4.10] - 2026-12-09
 
 ### Added
