@@ -8,7 +8,7 @@
 
 ### Changed
 
-- A `wait` for a reply or a parent's message now starts with the long window. It keeps the 5-second first window when another agent already needs the caller to act ([#22761](https://github.com/can1357/oh-my-pi/issues/22761))
+- A `wait` for a reply or a parent's message now starts with the long window. It keeps the 5-second first window when another agent already needs the caller to act ([#22786](https://github.com/can1357/oh-my-pi/pull/22786) by [@ykakade](https://github.com/ykakade))
 
 ### Fixed
 
