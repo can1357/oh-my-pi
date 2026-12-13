@@ -253,3 +253,19 @@ test("the chart painter places line points at their numeric x", () => {
 		dispose();
 	});
 });
+
+test("the chart painter aligns its value axis by cells and prints values far below one", () => {
+	createRoot(dispose => {
+		const env = corpusEnvironment("dark");
+		for (const node of [
+			<chart kind="line" unit="字/秒" series={[{ label: "x", values: [1200, 90000, 4500] }]} />,
+			<chart kind="line" series={[{ label: "p", values: [1e-120, 2e-120, 3e-120, 4e-120] }]} />,
+		] as UiNode[]) {
+			if (!isUiNode(node)) throw new Error("expected a node");
+			const rows = paintNode(env, node, 40).rows.map(row => Bun.stripANSI(row));
+			const rails = rows.filter(row => /[┤│]/.test(row)).map(row => visibleWidth(row.slice(0, row.search(/[┤│]/))));
+			expect(new Set(rails).size).toBe(1);
+		}
+		dispose();
+	});
+});

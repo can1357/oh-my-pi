@@ -338,3 +338,18 @@ test("prose after a table whose chart has no text form stays a paragraph apart",
 		transcript.clear();
 	}
 });
+
+test("a text chart leaves out a stack whose stated total its parts do not fill", () => {
+	const table = analyzeTable(
+		["Model", "Cached", "Output", "Total"],
+		[
+			["a", "20", "10", "100"],
+			["b", "30", "20", "50"],
+			["c", "40", "30", "70"],
+			["d", "50", "40", "90"],
+		],
+	);
+	const spec = buildChart(table, { ...planChart(table)!, kind: "stacked" })!;
+	expect(spec.whole).toBeDefined();
+	expect(textChartProps(spec, loadThemeSync("dark"))).toBeUndefined();
+});

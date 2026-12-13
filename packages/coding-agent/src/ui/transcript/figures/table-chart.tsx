@@ -66,7 +66,13 @@ const TEXT_FORM: Partial<Record<ChartSpec["kind"], true>> = {
 export function textChartProps(spec: ChartSpec, theme: Theme): TspChartProps | undefined {
 	const { kind, series, categories, x } = spec;
 	if (!TEXT_FORM[kind] || series.length > TEXT_SERIES) return undefined;
-	if (spec.normalized || (kind === "heatmap" && spec.shading !== undefined && spec.shading !== "shared"))
+	// Shares of each bar's own total, a stated whole the parts do not fill, and columns or rows shaded on scales of
+	// their own would turn into raw lengths on one scale.
+	if (
+		spec.normalized ||
+		(kind === "stacked" && spec.whole) ||
+		(kind === "heatmap" && spec.shading !== undefined && spec.shading !== "shared")
+	)
 		return undefined;
 	if (series.some(entry => entry.points.some(point => point?.upper !== undefined))) return undefined;
 	if (new Set(series.map(entry => `${entry.dim}:${entry.unit}`)).size > 1) return undefined;

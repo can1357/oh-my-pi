@@ -280,8 +280,13 @@ function seriesPaint(theme: Theme, series: readonly { fg?: string; token?: strin
  */
 function valueText(value: number, unit: string | undefined): string {
 	const size = Math.abs(value);
+	// Below a thousandth, `formatNumber`'s decimals would run past what `toFixed` takes (`1e-120`): print it as written.
 	const figure =
-		size === 0 || size >= 1000 ? formatNumber(size) : formatNumber(size, 2 - Math.floor(Math.log10(size)));
+		size === 0 || size >= 1000
+			? formatNumber(size)
+			: size < 0.001
+				? `${Number(size.toPrecision(3))}`
+				: formatNumber(size, 2 - Math.floor(Math.log10(size)));
 	const digits = value < 0 ? `−${figure}` : figure;
 	if (!unit) return digits;
 	const shown = plain(unit);
@@ -388,7 +393,8 @@ function plotRows(
 	for (let row = 0; row < canvas.rows; row++) {
 		const tick = row === 0 ? ticks[0] : row === canvas.rows - 1 ? ticks[2] : row === middle ? ticks[1] : "";
 		const rail = tick ? "┤" : "│";
-		rows.push(`${theme.fg("muted", `${tick.padStart(axisWidth)} ${rail}`)}${canvas.row(row, paint)}`);
+		const pad = " ".repeat(Math.max(0, axisWidth - visibleWidth(tick)));
+		rows.push(`${theme.fg("muted", `${pad}${tick} ${rail}`)}${canvas.row(row, paint)}`);
 	}
 	rows.push(theme.fg("muted", `${" ".repeat(axisWidth + 1)}└${"─".repeat(canvas.cols)}`));
 	return rows;
