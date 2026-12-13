@@ -73,6 +73,14 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 	let mut held: Option<Arc<Unit>> = None;
 	// Time passed since the last turn (`Kernel::clock`).
 	k.clock_stale();
+	// An ended vproc gets turns only to settle its queued output: no new
+	// trap or job suspension may run after its last frame is gone.
+	if !vp.has_code() {
+		if !k.root.has_fault() {
+			settle_out(k, cx, vp);
+		}
+		return;
+	}
 	// A process of the shell's foreground job stopped while it waited for
 	// something else: the job is suspended before anything else runs.
 	if k.jobctl.has_fg_stop() {
@@ -82,12 +90,8 @@ pub fn run_slice(k: &mut Kernel, vp: &mut Vproc, cx: &mut Cx<'_>, slice: u32, op
 		if k.root.has_fault() {
 			return;
 		}
-		if !vp.out.is_empty() {
-			let at = k.ctl.wakes();
-			match flush_out(k, vp) {
-				Some(fd) => return park(k, cx, vp, WaitKey::Write { fd }, at),
-				None => unblock(k, cx, vp),
-			}
+		if !vp.out.is_empty() && settle_out(k, cx, vp) {
+			return;
 		}
 		if vp.pending_traps != crate::bash::signal::SigSet::EMPTY && !vp.waiting_foreground() {
 			let pending = vp.pending_traps.iter().find(|sig| {
@@ -849,6 +853,18 @@ fn unblock(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
 fn unpark(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) {
 	if let Some(b) = vp.blocked.take() {
 		k.emit(cx, (vp.vpid, vp.mode), vp.runs.front(), EventData::Unblocked { key: &b.key });
+	}
+}
+
+/// Flush queued output; return whether `vp` parked on a blocked write.
+fn settle_out(k: &mut Kernel, cx: &mut Cx<'_>, vp: &mut Vproc) -> bool {
+	let at = k.ctl.wakes();
+	if let Some(fd) = flush_out(k, vp) {
+		park(k, cx, vp, WaitKey::Write { fd }, at);
+		true
+	} else {
+		unblock(k, cx, vp);
+		false
 	}
 }
 
