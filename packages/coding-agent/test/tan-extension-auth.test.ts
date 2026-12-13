@@ -78,7 +78,7 @@ describe("/tan extension auth over a shared registry", () => {
 	])(
 		"%s",
 		async (_label, withInline, childOptions) => {
-			using tempDir = TempDir.createSync("@omp-tan-ext-auth-");
+			using tempDir = TempDir.createSync("omp-tan-ext-auth-");
 			const cwd = path.resolve(tempDir.path());
 			const extPath = path.join(cwd, "provider-ext.ts");
 			await Bun.write(extPath, EXTENSION_SOURCE);

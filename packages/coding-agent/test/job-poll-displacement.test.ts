@@ -2,7 +2,8 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { resetSettingsForTest, Settings, settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { EventController } from "@oh-my-pi/pi-coding-agent/modes/controllers/event-controller";
-import { cfgDisplayShowTokenUsage } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { cfgDisplayUsageItems } from "@oh-my-pi/pi-coding-agent/modes/settings";
+import { USAGE_ITEMS } from "@oh-my-pi/pi-coding-agent/modes/view-model/overlays/usage-row";
 import type { InteractiveModeContext, PendingTool } from "@oh-my-pi/pi-coding-agent/modes/types";
 import { displaceableBy } from "@oh-my-pi/pi-coding-agent/modes/utils/displaceable";
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
@@ -243,7 +244,7 @@ describe("wait and todo displacement", () => {
 	});
 
 	it("keeps a waiting poll beside the usage row that landed below it when the next wait starts", async () => {
-		cfgDisplayShowTokenUsage.set(settings, true);
+		cfgDisplayUsageItems.set(settings, [...USAGE_ITEMS]);
 		const first = await run(fixture, "t1", "wait", {}, pollResult(["running", "running"]));
 		const message = assistantCalls([], 4242);
 		await fixture.controller.handleEvent({ type: "message_start", message });
@@ -480,18 +481,20 @@ describe("#12248 completed wait turn replay", () => {
 			toolResult("w2", "wait", pollResult(["running"])),
 		];
 		const { ctx, helpers } = replayContext({
-			settings: Settings.isolated({ "display.showTokenUsage": true }),
+			settings: Settings.isolated({ "display.usage.items": [...USAGE_ITEMS] }),
 		});
 		helpers.renderSessionContext({ messages } as SessionContext);
 
 		const rows = renderTranscript(ctx);
 		const polls = rows.flatMap((row, index) => (row.includes("waiting on") ? [index] : []));
 		expect(polls).toHaveLength(2);
+		// The turn footer also counts tokens; only the request rows carry the metrics.
+		const requestRows = rows.map(row => (row.includes("this turn") ? "" : row));
 		for (const [i, label] of ["4.2K", "2.1K"].entries()) {
-			const metrics = rows.findIndex(row => row.includes(label));
+			const metrics = requestRows.findIndex(row => row.includes(label));
 			expect(metrics).toBeGreaterThan(polls[i]!);
 			if (i === 0) expect(metrics).toBeLessThan(polls[1]!);
-			expect(rows.filter(row => row.includes(label))).toHaveLength(1);
+			expect(requestRows.filter(row => row.includes(label))).toHaveLength(1);
 		}
 	});
 });

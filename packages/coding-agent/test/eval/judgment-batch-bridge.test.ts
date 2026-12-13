@@ -46,7 +46,6 @@ const managers = new Set<AsyncJobManager>();
 
 function makeSession(opts: { agentId?: string; jobs?: boolean; vision?: boolean; cwd?: string } = {}) {
 	const settings = Settings.isolated({
-		"async.enabled": false,
 		"task.isolation.enabled": false,
 		modelRoles: { judge: "p/smol" },
 	});
@@ -189,7 +188,7 @@ describe("judge_batch bridge", () => {
 	});
 
 	it("routes per-item images and keeps malformed images as per-item failures", async () => {
-		using tempDir = TempDir.createSync("@omp-eval-judge-batch-bad-image-");
+		using tempDir = TempDir.createSync("omp-eval-judge-batch-bad-image-");
 		const brokenPath = tempDir.join("broken.png");
 		await Bun.write(brokenPath, "not an image");
 		const { prompts, spy } = captureCompletions("tests: yes");
@@ -345,7 +344,7 @@ describe("judge_batch bridge", () => {
 
 describe("judgeBatch() JS runtime", () => {
 	it("routes mapped images and settles malformed attachments per item through the actual bridge", async () => {
-		const tempDir = TempDir.createSync("@omp-eval-judge-batch-js-");
+		const tempDir = TempDir.createSync("omp-eval-judge-batch-js-");
 		try {
 			const { prompts, spy } = captureCompletions("tests: yes");
 			const { session } = makeSession({ vision: true, jobs: false, cwd: tempDir.path() });
@@ -430,7 +429,7 @@ import { ModelRegistry } from ${resolve("../../src/config/model-registry.ts")};
 import { createInMemoryAuthStorage } from ${resolve("../helpers/agent-session-setup.ts")};
 
 const VISION = { ...${JSON.stringify(SMOL)}, input: ["text", "image"] };
-const settings = Settings.isolated({ "async.enabled": false, "task.isolation.enabled": false, modelRoles: { judge: "p/smol" } });
+const settings = Settings.isolated({ "task.isolation.enabled": false, modelRoles: { judge: "p/smol" } });
 const authStorage = createInMemoryAuthStorage();
 authStorage.keys.setRuntime("p", "test-key");
 const modelRegistry = new ModelRegistry(authStorage, "/nonexistent/judgment-batch-py-models.yml");
@@ -487,7 +486,7 @@ process.exit(0);
 
 describe("judge_batch() Python prelude", () => {
 	it("drains across cells and re-attaches by id", async () => {
-		using tempDir = TempDir.createSync("@omp-eval-judge-batch-py-");
+		using tempDir = TempDir.createSync("omp-eval-judge-batch-py-");
 		const result = await runPythonJudgeBatchInSubprocess(tempDir);
 		expect(result.exitCode).toBe(0);
 		const lines = result.output.trim().split("\n");

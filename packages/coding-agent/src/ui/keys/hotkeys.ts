@@ -116,7 +116,7 @@ export function hotkeyGroups(keybindings: KeybindingsManager): HotkeyGroup[] {
 				{ keys: [act("app.thinking.toggle")], action: "Toggle thinking block visibility" },
 				{ keys: [act("app.editor.external")], action: "Edit message in external editor" },
 				{ keys: [act("app.local.open")], action: "Open a local:// file in external editor" },
-				{ keys: [act("app.retry")], action: "Retry last failed assistant turn" },
+				{ keys: [act("app.retry")], action: "Retry last failed turn, or abort and retry the request in flight" },
 				{ keys: [act("app.clipboard.pasteImage")], action: "Paste image or text from clipboard" },
 				{
 					keys: pushToTalk ? [{ text: "Hold " }, act("app.stt.pushToTalk")] : [act("app.stt.pushToTalk")],

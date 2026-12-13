@@ -20,7 +20,7 @@ describe("config-writer mutations", () => {
 	let dir: TempDir;
 	let filePath: string;
 	beforeEach(() => {
-		dir = TempDir.createSync("@omp-mcp-config-");
+		dir = TempDir.createSync("omp-mcp-config-");
 		filePath = path.join(dir.path(), "mcp.json");
 	});
 	afterEach(() => dir.remove());

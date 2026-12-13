@@ -103,7 +103,7 @@ describe("AgentSession memory backend lifecycle", () => {
 	let tempDir: TempDir;
 
 	beforeEach(() => {
-		tempDir = TempDir.createSync("@memory-backend-lifecycle-");
+		tempDir = TempDir.createSync("memory-backend-lifecycle-");
 		authStorage = createInMemoryAuthStorage();
 		settings = Settings.isolated({
 			"compaction.enabled": false,

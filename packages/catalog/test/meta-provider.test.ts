@@ -117,3 +117,28 @@ test.each(["muse-code", "meta"] as const)(
 		expect(rebuilt.applyPatchToolType).toBeUndefined();
 	},
 );
+
+test.each(["meta", "muse-code"] as const)(
+	"resolves Muse Ember 1.1 on %s with its published limits and flat pricing",
+	async provider => {
+		const expected = {
+			name: "Muse Ember 1.1",
+			reasoning: true,
+			input: ["text", "image"],
+			contextWindow: 1_048_576,
+			maxTokens: 524_288,
+			thinking: { mode: "effort", efforts: max },
+			cost: { input: 0.07, output: 0.35, cacheRead: 0.002, cacheWrite: 0 },
+		};
+		const bundled = getBundledModel(provider, "muse-ember-1.1");
+		expect(bundled).toMatchObject(expected);
+		expect(bundled.cost.longContext).toBeUndefined();
+
+		const { options } = roster(["muse-ember-1.1"], provider === "muse-code");
+		const discovered = (await options.fetchDynamicModels?.())?.find(model => model.id === "muse-ember-1.1");
+		if (!discovered) throw new Error(`${provider} did not discover Muse Ember 1.1`);
+		const model = buildModel(discovered);
+		expect(model).toMatchObject(expected);
+		expect(model.cost.longContext).toBeUndefined();
+	},
+);

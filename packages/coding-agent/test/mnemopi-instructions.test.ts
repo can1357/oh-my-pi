@@ -49,7 +49,7 @@ async function withHarness(
 		started: (n: number) => Promise<void>;
 	}) => Promise<void>,
 ): Promise<void> {
-	using dir = TempDir.createSync("@mnemopi-instructions-");
+	using dir = TempDir.createSync("mnemopi-instructions-");
 	const auth = createInMemoryAuthStorage();
 	auth.keys.setRuntime("muse-code", "test-key");
 	const systemPrompts: string[][] = [];
@@ -74,7 +74,6 @@ async function withHarness(
 		pending.shift()?.resolve();
 	});
 	const settings = Settings.isolated({
-		"async.enabled": true,
 		"marketplace.autoUpdate": "off",
 		"compaction.enabled": false,
 		"task.enableLsp": false,

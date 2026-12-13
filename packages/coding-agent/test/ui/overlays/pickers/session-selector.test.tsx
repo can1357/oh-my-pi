@@ -146,7 +146,7 @@ test("native Show forks draws a folded family as a tree with nesting, and Fold f
 	expect(shown().items!.map(item => [item.label, item.depth, item.open])).toEqual([
 		["Root", 0, true],
 		["Retried", 1, undefined],
-		["Rewound", 1, undefined],
+		["Rewound", 0, undefined],
 	]);
 
 	action("Fold forks");
@@ -196,14 +196,15 @@ test("in a Tern with program stylesheets, the list stays folded and Show graph p
 	expect(popover()).toBeDefined();
 	expect(shown().items!.map(item => item.label)).toEqual(["Rewound"]);
 	expect(ui.stylesheets().get("omp-session-graph")).toContain(".sg-fork");
-	// One row per session, root first; the root's first fork continues its lane, the second opens the next one.
+	// One row per session, root first; the root's older fork opens the next lane and closes it on the next row,
+	// then the newer one (the line went on along it) goes on down the root's lane.
 	const rows = ui
 		.children(ui.node("el", "graph-rows"))
 		.map(row => ui.children(ui.children(row)[0]!).map(part => String(part.p.class)));
 	expect(rows).toEqual([
 		["sg-fork l0 w1 c1", "sg-bot l0 c0", "sg-node l0 c0"],
-		["sg-bar l1 c1", "sg-top l0 c0", "sg-node l0 c0"],
-		["sg-top l1 c1", "sg-node l1 c1"],
+		["sg-bar l0 c0", "sg-top l1 c1", "sg-node l1 c1"],
+		["sg-top l0 c0", "sg-node l0 c0"],
 	]);
 
 	// A clicked graph row is what Resume takes; the picker keeps the keys, and ↑ moves the pick up the graph.
@@ -220,6 +221,44 @@ test("in a Tern with program stylesheets, the list stays folded and Show graph p
 	ui.click("button", "back");
 	expect(popover()).toBeUndefined();
 	expect(shown().items!.map(item => item.label)).toEqual(["Rewound"]);
+});
+
+test("a fork graph wider than its lanes shows the ones around the picked session", async () => {
+	await using ui = await nativeShell(new Shell(), { features: ["styles"] });
+	const root = mk(30, "Root", "root prompt");
+	// Twenty retries of the root, oldest first: the newest goes on down the root's lane, each other one takes a lane.
+	const forks = Array.from({ length: 20 }, (_, at) =>
+		mk(at + 1, `Fork ${at}`, `fork ${at} prompt`, "/w/a", {
+			created: new Date(NOW - (40 - at) * 3_600_000),
+			parentSessionPath: root.path,
+			forkTrigger: "retry",
+		}),
+	);
+	ui.shell.overlays.show(
+		() =>
+			fullscreenMenuView(
+				"sessions",
+				<SessionSelector
+					sessions={[...forks, root]}
+					onSelect={noop}
+					onCancel={noop}
+					showOverlay={(view, options) => ui.shell.overlays.show(view, options)}
+				/>,
+			),
+		{ focus: sessionSelectorFocus },
+	);
+	const picker = ui.node("picker");
+	const show = (picker.p as TspPickerProps).actions!.find(candidate => candidate.label === "Show graph")!;
+	ui.send({ ev: "action", sf: ui.sf, id: picker.id, act: show.id });
+	// `Fork 18` sits in the 20th lane, past the 16 the stylesheet positions.
+	ui.click("el", `session-${forks[18]!.id}`);
+	const parts = ui
+		.children(ui.children(ui.node("el", `session-${forks[18]!.id}`))[0]!)
+		.map(part => String(part.p.class));
+	// A regression leaves the picked session's node undrawn.
+	const node = parts.find(part => part.startsWith("sg-node"));
+	expect(node).toBeDefined();
+	expect(Number(/ l(\d+) /.exec(node!)![1])).toBeLessThan(16);
 });
 
 test("the fork graph holds a family's pinned members too", async () => {
