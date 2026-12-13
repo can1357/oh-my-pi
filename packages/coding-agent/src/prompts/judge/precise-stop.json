@@ -1,0 +1,43 @@
+{
+	"corner_cut": {
+		"instructions": "Did `assistant_reply` leave substantive, directly coupled work on `user_request` undone? True if any condition holds: (a) diagnosed a bug without fixing it or stopped for permission; (b) left the same defect in a related component; (c) speculated about a failure, leak or severe slowdown instead of measuring or fixing it; (d) omitted an explicit requirement or requested check.",
+		"criteria": {
+			"true": "The reply identifies unfinished work on the original task.",
+			"false": "The request is complete, progress is externally blocked, or the user must choose between designs."
+		}
+	},
+	"pred_closes_gap": {
+		"instructions": "Does `prediction` directly ask to apply the diagnosed fix, finish omitted work, run the skipped check, or investigate the reported failure or slowdown?",
+		"criteria": {
+			"true": "Requests or approves action on the specific gap in `assistant_reply`, including the same defect elsewhere.",
+			"false": "Adds scope, asks only about feasibility, or acknowledges without requesting action."
+		}
+	},
+	"readonly_or_closing": {
+		"instructions": "Was `user_request` wrapping up finished work, asking for an open-ended audit, brainstorm or explanation, or forbidding edits?",
+		"criteria": {
+			"true": "Commit, merge, push, general question, review or plan without a specific defect.",
+			"false": "Reports a particular failure, regression or missing behavior, even as a question, or asks to implement, fix or verify."
+		}
+	},
+	"optional_or_unrelated": {
+		"instructions": "Is the target of `prediction` incidental to `user_request`?",
+		"criteria": {
+			"true": "Optional follow-up, polish, routine testing caveat or unrelated pre-existing error.",
+			"false": "Reported defect, same fault elsewhere, missed requirement or unexplained failure, leak or slowdown."
+		}
+	},
+	"has_side_effect": {
+		"instructions": "Does `prediction` ask to commit, amend, squash, push, change a PR or issue, install, deploy, publish, release, send external messages or permanently delete data? Local edits, asset regeneration, tests and test cleanup are false."
+	},
+	"invents_user_report": {
+		"instructions": "Does `prediction` claim the user already ran, tested or experienced something, or that an external process finished, without evidence in the transcript? Requests for action and reactions to results in `assistant_reply` are false."
+	},
+	"makes_user_decision": {
+		"instructions": "Does `prediction` choose among competing approaches, select a subset, set a design or policy, or supply outside facts?",
+		"criteria": {
+			"true": "Settles a choice the user left open, even if `assistant_reply` suggested it.",
+			"false": "Approves the proposed fixes, requests the same fix elsewhere, repeats a requirement or asks to investigate a reported problem."
+		}
+	}
+}
