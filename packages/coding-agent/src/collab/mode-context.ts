@@ -38,4 +38,6 @@ export interface CollabModeContext {
 		setCollabStatus(status: CollabStatus | null): void;
 	};
 	updatePendingMessagesDisplay(): void;
+	/** Interrupt through the host mode's input machinery when it has its own admission queue. */
+	abortFromGuest?(): Promise<void>;
 }

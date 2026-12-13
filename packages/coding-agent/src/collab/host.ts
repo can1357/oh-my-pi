@@ -1333,8 +1333,8 @@ export class CollabHost {
 			return;
 		}
 		const name = peer.name;
-		void this.#ctx.session
-			.abort({ reason: USER_INTERRUPT_LABEL })
+		const abort = this.#ctx.abortFromGuest?.() ?? this.#ctx.session.abort({ reason: USER_INTERRUPT_LABEL });
+		void abort
 			.then(() => {
 				if (!this.#guestTrafficAllowed()) return;
 				this.#ctx.session.emitNotice("info", `${name} interrupted`, "collab");

@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as path from "node:path";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
+import { listCollabHosts, resolveCollabHostLink } from "@oh-my-pi/pi-coding-agent/collab/registry";
 import {
 	RpcExtensionUserMessageTracker,
 	RpcPromptResults,
@@ -13,6 +14,7 @@ import { RpcSessionSettleWatcher } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc
 import type { RpcCommand, RpcPromptStatus } from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-types";
 import * as imageLoading from "@oh-my-pi/pi-coding-agent/utils/image-loading";
 import { isRecord, readJsonl, TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { startLocalRelay } from "../../collab-web/scripts/local-relay";
 import type { ExtensionActions } from "../src/extensibility/extensions/types";
 import { type InitializeExtensionsOptions, initializeExtensions } from "../src/modes/runtime-init";
 import { type AgentSession, type AgentSessionEvent, PromptDroppedError } from "../src/session/agent-session";
@@ -20,7 +22,9 @@ import type { CostCapRefusal } from "../src/session/cost-gate";
 import { USER_INTERRUPT_LABEL } from "../src/session/messages";
 import { createAssistantMessage } from "./helpers/agent-session-setup";
 import { fakeSettleSession } from "./helpers/settle-session";
+import { waitFor } from "./helpers/t-coding-agen-34";
 import { createTestSession, disposeTestSessions, onDispose } from "./helpers/t-agent-session-7";
+import { joinWelcomed, type RawGuest, runDeferred } from "./helpers/tcodingagen21";
 
 afterEach(async () => {
 	vi.restoreAllMocks();
@@ -104,9 +108,13 @@ type RawRpc = {
 	held: (message: string) => Promise<void>;
 	finish: (...ids: string[]) => Promise<void>;
 	seen: WireFrame[];
+	guest?: RawGuest;
 };
 
-async function withRawRpc(run: (rpc: RawRpc) => Promise<void>, { holdFirstSetup = false } = {}): Promise<void> {
+async function withRawRpc(
+	run: (rpc: RawRpc) => Promise<void>,
+	{ holdFirstSetup = false, collabRelayUrl }: { holdFirstSetup?: boolean; collabRelayUrl?: string } = {},
+): Promise<void> {
 	await using dir = await TempDir.create("omp-rpc-prompt-drop-");
 	const child = Bun.spawn(
 		[
@@ -116,7 +124,15 @@ async function withRawRpc(run: (rpc: RawRpc) => Promise<void>, { holdFirstSetup 
 		],
 		{
 			cwd: dir.path(),
-			env: { ...Bun.env, PI_CODING_AGENT_DIR: dir.path(), PI_NO_TITLE: "1" },
+			env: {
+				...Bun.env,
+				PI_CODING_AGENT_DIR: dir.path(),
+				PI_NO_TITLE: "1",
+				OMP_TEST_COLLAB_RELAY: collabRelayUrl,
+				...(collabRelayUrl
+					? { HOME: dir.path(), USERPROFILE: dir.path(), PI_CONFIG_DIR: ".omp", PI_PROFILE: "", OMP_PROFILE: "" }
+					: {}),
+			},
 			stdin: "pipe",
 			stdout: "pipe",
 			stderr: "inherit",
@@ -173,7 +189,14 @@ async function withRawRpc(run: (rpc: RawRpc) => Promise<void>, { holdFirstSetup 
 	try {
 		// Cold Bun child startup loads RPC and extension dependencies before emitting `ready`.
 		await until("ready", () => seen.some(frame => frame.type === "ready"), 20_000);
-		await run({ send, until, response, held, finish, seen });
+		let guest: RawGuest | undefined;
+		if (collabRelayUrl) {
+			const registry = { dir: path.join(dir.path(), ".omp", "run", "collab-hosts") };
+			await waitFor(async () => (await listCollabHosts(registry)).length > 0, WAIT_MS);
+			const { url } = await resolveCollabHostLink(String(child.pid), "control", registry);
+			guest = await withTimeout(joinWelcomed(url), WAIT_MS, "Collab guest did not receive welcome");
+		}
+		await run({ send, until, response, held, finish, seen, guest });
 	} catch (cause) {
 		const trace = seen.map(({ type, id, command, success, status, agentInvoked, message }) => ({
 			type,
@@ -189,6 +212,7 @@ async function withRawRpc(run: (rpc: RawRpc) => Promise<void>, { holdFirstSetup 
 	} finally {
 		child.kill("SIGKILL");
 		await withTimeout(child.exited, WAIT_MS, "RPC fixture did not stop");
+		if (collabRelayUrl) await runDeferred();
 	}
 }
 
@@ -246,37 +270,53 @@ describe("RPC prompt_result for a dropped prompt", () => {
 		45_000,
 	);
 
-	test("reports aborted when an abort's queued steer releases a stale input hook", async () => {
-		await withRawRpc(async rpc => {
-			await rpc.send({ type: "prompt", id: "A", message: "start a long turn" });
-			await rpc.until("first agent_start", () => rpc.seen.some(frame => frame.type === "agent_start"));
-			// After the initial queue poll, the steer must remain queued behind the held model call.
-			await rpc.until("first turn_start", () => rpc.seen.some(frame => frame.type === "turn_start"));
-			await rpc.send({ type: "steer", id: "S", message: "queued steer" });
-			await rpc.response("S");
-			await rpc.send({ type: "prompt", id: "P", message: "hold-input: dropped" });
-			await rpc.held("input held");
-			expect(rpc.seen.some(frame => frame.type === "response" && frame.id === "P")).toBe(false);
-			await rpc.send({ type: "abort", id: "abort" });
-			await rpc.response("abort");
-			await rpc.until(
-				"queued steer's agent_end",
-				() => rpc.seen.filter(frame => frame.type === "agent_end").length >= 2,
-			);
-			await rpc.response("P");
-			await rpc.finish("A", "P");
+	test.each(["RPC abort", "Collab guest Stop"])(
+		"reports aborted when %s releases a stale input hook",
+		async source => {
+			const relay = source === "Collab guest Stop" ? startLocalRelay() : undefined;
+			try {
+				await withRawRpc(
+					async rpc => {
+						await rpc.send({ type: "prompt", id: "A", message: "start a long turn" });
+						await rpc.until("first agent_start", () => rpc.seen.some(frame => frame.type === "agent_start"));
+						// After the initial queue poll, the steer must remain queued behind the held model call.
+						await rpc.until("first turn_start", () => rpc.seen.some(frame => frame.type === "turn_start"));
+						await rpc.send({ type: "steer", id: "S", message: "queued steer" });
+						await rpc.response("S");
+						await rpc.send({ type: "prompt", id: "P", message: "hold-input: dropped" });
+						await rpc.held("input held");
+						expect(rpc.seen.some(frame => frame.type === "response" && frame.id === "P")).toBe(false);
+						if (rpc.guest) {
+							rpc.guest.send({ t: "abort" });
+						} else {
+							await rpc.send({ type: "abort", id: "abort" });
+							await rpc.response("abort");
+						}
+						await rpc.until(
+							"queued steer's agent_end",
+							() => rpc.seen.filter(frame => frame.type === "agent_end").length >= 2,
+						);
+						await rpc.response("P");
+						await rpc.finish("A", "P");
 
-			expect(rpc.seen.filter(frame => frame.type === "agent_start")).toHaveLength(2);
-			expect(rpc.seen.filter(frame => frame.type === "agent_end")[1]).toMatchObject({
-				messages: expect.arrayContaining([
-					expect.objectContaining({ role: "user", content: [{ type: "text", text: "queued steer" }] }),
-					expect.objectContaining({ role: "assistant", stopReason: "stop" }),
-				]),
-			});
-			expectWireResult(rpc.seen, "A", "aborted");
-			expectWireResult(rpc.seen, "P", "aborted");
-		});
-	}, 45_000);
+						expectWireResult(rpc.seen, "A", "aborted");
+						expectWireResult(rpc.seen, "P", "aborted");
+						expect(rpc.seen.filter(frame => frame.type === "agent_start")).toHaveLength(2);
+						expect(rpc.seen.filter(frame => frame.type === "agent_end")[1]).toMatchObject({
+							messages: expect.arrayContaining([
+								expect.objectContaining({ role: "user", content: [{ type: "text", text: "queued steer" }] }),
+								expect.objectContaining({ role: "assistant", stopReason: "stop" }),
+							]),
+						});
+					},
+					{ collabRelayUrl: relay?.url },
+				);
+			} finally {
+				relay?.stop();
+			}
+		},
+		45_000,
+	);
 
 	test("reports the cost cap error when turn setup refuses the prompt after a side run", async () => {
 		await withRawRpc(async rpc => {

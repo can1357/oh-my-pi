@@ -588,9 +588,13 @@ export class RpcUserInputGate {
 		) {
 			return;
 		}
-		const sequence = ++this.#sequence;
-		this.#acceptedAt.set(command, sequence);
-		if (isAbort) this.#validFrom = sequence;
+		if (isAbort) this.invalidatePendingInput();
+		this.#acceptedAt.set(command, ++this.#sequence);
+	}
+
+	/** Drop input already accepted, including input still waiting on an extension hook. */
+	invalidatePendingInput(): void {
+		this.#validFrom = this.#sequence + 1;
 	}
 
 	/** A session change succeeded: invalidate input accepted before its frame. */
@@ -2170,6 +2174,23 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	await goalController.reconcile();
 	await goalController.settled();
 
+	// Abort controllers for builtin commands whose work outlives the prompt
+	// response (e.g. the `/mcp reauth` browser wait, dispatched through
+	// `runCommandInBackground`). Host abort and disconnect must tear those
+	// down, or a tracked task parks the shutdown drain for up to five minutes
+	// and can persist credentials after the client asked to abort.
+	const builtinCommandAborts = new Set<AbortController>();
+	const abortBuiltinCommands = (reason: string): void => {
+		for (const controller of builtinCommandAborts) controller.abort(reason);
+		builtinCommandAborts.clear();
+	};
+	const inputGate = new RpcUserInputGate();
+	const abortRpcRun = async (): Promise<void> => {
+		goalController.stopForHostAbort();
+		abortBuiltinCommands("RPC command aborted by host");
+		await session.abort({ reason: USER_INTERRUPT_LABEL });
+	};
+
 	// Collab hosting is available in rpc mode too, gated on its own explicit
 	// opt-in (collab.rpcAutoStart): the user-global collab.autoStart must not
 	// silently open control rooms in every RPC embedder. The controller needs
@@ -2197,6 +2218,10 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			setCollabStatus: () => {},
 		},
 		updatePendingMessagesDisplay: () => {},
+		abortFromGuest: () => {
+			inputGate.invalidatePendingInput();
+			return abortRpcRun();
+		},
 	};
 	const collabController = new CollabController(collabCtx, () => cfgCollabRpcAutoStart.get(session.settings));
 	collabController.autoStart();
@@ -2271,7 +2296,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 	});
 	await emitAvailableCommandsUpdate();
 
-	const inputGate = new RpcUserInputGate();
 	// A pre-clear hook or queued admission can finish *during* reset (e.g. while session_clear
 	// extensions run). Wait for its outcome before admitting that frame or discarding it.
 	let clearingContext: Promise<void> | undefined;
@@ -2412,16 +2436,6 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			});
 			return "admitted";
 		});
-	// Abort controllers for builtin commands whose work outlives the prompt
-	// response (e.g. the `/mcp reauth` browser wait, dispatched through
-	// `runCommandInBackground`). Host abort and disconnect must tear those
-	// down, or a tracked task parks the shutdown drain for up to five minutes
-	// and can persist credentials after the client asked to abort.
-	const builtinCommandAborts = new Set<AbortController>();
-	const abortBuiltinCommands = (reason: string): void => {
-		for (const controller of builtinCommandAborts) controller.abort(reason);
-		builtinCommandAborts.clear();
-	};
 
 	// Handle a single command
 	const handleCommandImpl = async (command: RpcCommand): Promise<RpcResponse> => {
@@ -2487,9 +2501,7 @@ export async function runRpcMode(session: AgentSession, options: RpcModeOptions 
 			}
 
 			case "abort": {
-				goalController.stopForHostAbort();
-				abortBuiltinCommands("RPC command aborted by host");
-				await session.abort({ reason: USER_INTERRUPT_LABEL });
+				await abortRpcRun();
 				return success(id, "abort");
 			}
 

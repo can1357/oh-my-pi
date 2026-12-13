@@ -27,6 +27,7 @@ import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
 // - With "hold-first-setup", the first getApiKey waits until "cap-next:" is refused.
 const cwd = process.cwd();
 const holdFirstSetup = Bun.argv[2] === "hold-first-setup";
+const collabRelayUrl = Bun.env.OMP_TEST_COLLAB_RELAY;
 const skillPath = path.join(cwd, "SKILL.md");
 await Bun.write(skillPath, "---\nname: reviewer\ndescription: Review code\n---\n\nReview the supplied code.\n");
 const authStorage = await AuthStorage.create(path.join(cwd, "auth.db"));
@@ -110,7 +111,11 @@ const agent = new Agent({
 const session = new AgentSession({
 	agent,
 	sessionManager,
-	settings: Settings.isolated({ "compaction.enabled": false, "retry.enabled": false }),
+	settings: Settings.isolated({
+		"compaction.enabled": false,
+		"retry.enabled": false,
+		...(collabRelayUrl ? { "collab.relayUrl": collabRelayUrl, "collab.rpcAutoStart": "control" } : {}),
+	}),
 	modelRegistry,
 	extensionRunner,
 	costGate,
