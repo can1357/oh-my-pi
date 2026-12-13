@@ -276,9 +276,10 @@ function seriesPaint(theme: Theme, series: readonly { fg?: string; token?: strin
 
 /**
  * `value` compact ({@link formatNumber}: three significant digits below a thousand, `K`, `M`, `B` above), in `unit`
- * (`$` leads, `%` `×` `°` attach, words follow a space).
+ * (`$` leads, `%` `×` `°` attach, words follow a space). A tick `step` from its neighbours carries the decimals that
+ * tell them apart (`88.01%`, `88.02%`).
  */
-function valueText(value: number, unit: string | undefined): string {
+function valueText(value: number, unit: string | undefined, step?: number): string {
 	const size = Math.abs(value);
 	// A `B` unit is a byte count: sizes read in binary units (`4.0MB`), as the table wrote them, and a tick between
 	// them (`10 ** 2.5` on a log axis) in whole bytes.
@@ -286,18 +287,31 @@ function valueText(value: number, unit: string | undefined): string {
 		const bytes = formatBytes(Math.round(size));
 		return value < 0 ? `−${bytes}` : bytes;
 	}
-	// Below a thousandth, `formatNumber`'s decimals would run past what `toFixed` takes (`1e-120`): print it as written.
-	const figure =
-		size === 0 || size >= 1000
-			? formatNumber(size)
-			: size < 0.001
-				? `${Number(size.toPrecision(3))}`
-				: formatNumber(size, 2 - Math.floor(Math.log10(size)));
-	const digits = value < 0 ? `−${figure}` : figure;
+	const figure = figureText(size, step);
+	const digits = value < 0 && figure !== "0" ? `−${figure}` : figure;
 	if (!unit) return digits;
 	const shown = plain(unit);
 	if (/^[$€£¥]/.test(shown)) return digits.startsWith("−") ? `−${shown}${digits.slice(1)}` : `${shown}${digits}`;
 	return /^[%×°]/.test(shown) ? `${digits}${shown}` : `${digits} ${shown}`;
+}
+
+/** `size` (zero or above) as {@link valueText} writes it, ticks `step` apart told apart. */
+function figureText(size: number, step: number | undefined): string {
+	if (size === 0) return "0";
+	const magnitude = Math.floor(Math.log10(size));
+	// Rounded to `10 ** ⌊log₁₀ step⌋`, no two ticks `step` apart meet; past fifteen significant digits a double holds
+	// no more (a constant `1e16` widens by a few units), so those ticks stay compact.
+	const places = step !== undefined && step > 0 ? -Math.floor(Math.log10(step)) : undefined;
+	const exact = places !== undefined && places + magnitude <= 14 ? places : undefined;
+	// The compact form keeps two significant digits (`12K`); ticks closer than that print whole.
+	if (size >= 1000)
+		return exact !== undefined && exact > 1 - magnitude
+			? `${Number(size.toFixed(Math.max(0, exact)))}`
+			: formatNumber(size);
+	// Three significant digits, more where the step needs them, at most two past it (a tick at `1e-18` reads `0`).
+	const decimals = exact === undefined ? 2 - magnitude : Math.max(0, exact, Math.min(2 - magnitude, exact + 2));
+	// Below a thousandth, decimals can run past what `toFixed` takes (`1e-120`): print it as written.
+	return decimals > 100 ? `${Number(size.toPrecision(3))}` : formatNumber(size, decimals);
 }
 
 /** Table text (a name, label, unit or written value) as plain text on one row: controls and escapes dropped. */
@@ -469,10 +483,12 @@ function paintLine(props: TspChartProps, theme: Theme, width: number): string[] 
 	if (series.length === 0 || count === 0 || !domain) return [];
 	const [low, high] = domain;
 	const unscale = (at: number): number => (log ? 10 ** at : at);
+	// Linear ticks print to the decimals their spacing needs; log ones are whole decades and the one between.
+	const step = log ? undefined : (high - low) / 2;
 	const ticks: [string, string, string] = [
-		valueText(unscale(high), props.unit),
-		valueText(unscale((low + high) / 2), props.unit),
-		valueText(unscale(low), props.unit),
+		valueText(unscale(high), props.unit, step),
+		valueText(unscale((low + high) / 2), props.unit, step),
+		valueText(unscale(low), props.unit, step),
 	];
 	const axisWidth = Math.max(...ticks.map(tick => visibleWidth(tick)));
 	const cols = width - axisWidth - 2;
@@ -498,6 +514,14 @@ function paintLine(props: TspChartProps, theme: Theme, width: number): string[] 
 	// A point draws where its value is present (above zero on a log axis) and its x is known.
 	const drawn = (value: number | null | undefined, at: number): value is number =>
 		present(value) && !(log && value <= 0) && Number.isFinite(xAt[at]);
+	// A lone series' area fills every dot column under it toward zero (a log axis's floor), from above or below it,
+	// on every second dot row.
+	const area = props.kind === "area" && series.length === 1;
+	const base = log ? canvas.height - 1 : Math.min(canvas.height - 1, Math.max(0, yOf(0)));
+	const fill = (x: number, top: number, index: number): void => {
+		const toward = base >= top ? 2 : -2;
+		for (let y = top + toward; toward > 0 ? y <= base : y >= base; y += toward) canvas.dot(x, y, index);
+	};
 	for (const [index, entry] of series.entries()) {
 		let previous: [number, number] | undefined;
 		for (let at = 0; at < count; at++) {
@@ -509,12 +533,13 @@ function paintLine(props: TspChartProps, theme: Theme, width: number): string[] 
 			const point: [number, number] = [xAt[at]!, Math.min(canvas.height - 1, Math.max(0, yOf(value)))];
 			if (previous) canvas.line(previous[0], previous[1], point[0], point[1], index);
 			else canvas.dot(point[0], point[1], index);
-			if (props.kind === "area" && series.length === 1) {
-				// The area fills toward zero (a log axis's floor), from above or below it.
-				const base = log ? canvas.height - 1 : Math.min(canvas.height - 1, Math.max(0, yOf(0)));
-				const step = base >= point[1] ? 2 : -2;
-				for (let y = point[1] + step; step > 0 ? y <= base : y >= base; y += step) canvas.dot(point[0], y, index);
-			}
+			if (area && previous && previous[0] !== point[0]) {
+				// Across the segment, each column fills from where the line crosses it.
+				const [x0, y0] = previous;
+				const dir = point[0] > x0 ? 1 : -1;
+				for (let x = x0 + dir; x !== point[0] + dir; x += dir)
+					fill(x, Math.round(y0 + ((point[1] - y0) * (x - x0)) / (point[0] - x0)), index);
+			} else if (area) fill(point[0], point[1], index);
 			previous = point;
 		}
 	}
@@ -583,9 +608,9 @@ function paintScatter(props: TspChartProps, theme: Theme, width: number): string
 	};
 	const [yLow, yHigh] = yDomain;
 	const ticks: [string, string, string] = [
-		valueText(yHigh, props.yUnit),
-		valueText((yLow + yHigh) / 2, props.yUnit),
-		valueText(yLow, props.yUnit),
+		valueText(yHigh, props.yUnit, (yHigh - yLow) / 2),
+		valueText((yLow + yHigh) / 2, props.yUnit, (yHigh - yLow) / 2),
+		valueText(yLow, props.yUnit, (yHigh - yLow) / 2),
 	];
 	const axisWidth = Math.max(...ticks.map(tick => visibleWidth(tick)));
 	const cols = width - axisWidth - 2;
@@ -607,7 +632,13 @@ function paintScatter(props: TspChartProps, theme: Theme, width: number): string
 	if (legend) rows.push(legend);
 	rows.push(...plotRows(canvas, paint, theme, ticks, axisWidth));
 	const unscale = (at: number): number => (log ? 10 ** at : at);
-	const axis = spreadLabels(cols + 1, valueText(unscale(xLow), props.xUnit), valueText(unscale(xHigh), props.xUnit));
+	// A linear x axis prints its ends to the decimals their span needs; a log one's are whole decades.
+	const xStep = log ? undefined : xHigh - xLow;
+	const axis = spreadLabels(
+		cols + 1,
+		valueText(unscale(xLow), props.xUnit, xStep),
+		valueText(unscale(xHigh), props.xUnit, xStep),
+	);
 	rows.push(theme.fg("muted", `${" ".repeat(axisWidth + 1)}${axis}`));
 	return rows.map(row => truncate(row, width));
 }

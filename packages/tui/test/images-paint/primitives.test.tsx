@@ -408,3 +408,37 @@ test("the chart painter fills an area toward zero", () => {
 		dispose();
 	});
 });
+
+test("the chart painter prints scatter ticks to the decimals their span needs", () => {
+	createRoot(dispose => {
+		const env = corpusEnvironment("dark");
+		const points = [
+			{ x: 12001, y: 88.01 },
+			{ x: 12002, y: 88.02 },
+			{ x: 12003, y: 88.03 },
+			{ x: 12004, y: 88.04 },
+		];
+		const node = (<chart kind="scatter" points={points} yUnit="%" />) as UiNode;
+		if (!isUiNode(node)) throw new Error("expected a node");
+		const rows = paintNode(env, node, 40).rows.map(row => Bun.stripANSI(row));
+		const ticks = rows.filter(row => row.includes("┤")).map(row => row.slice(0, row.indexOf("┤")).trim());
+		expect([ticks[0], ticks[2]]).toEqual(["88.04%", "88.01%"]);
+		expect(new Set(ticks).size).toBe(3);
+		expect(rows.at(-1)!.trim().split(/\s+/)).toEqual(["12001", "12004"]);
+		dispose();
+	});
+});
+
+test("the chart painter shades an area under every column of its line", () => {
+	createRoot(dispose => {
+		const env = corpusEnvironment("dark");
+		const node = (<chart kind="area" series={[{ label: "load", values: [4, 4, null, 4, 4] }]} />) as UiNode;
+		if (!isUiNode(node)) throw new Error("expected a node");
+		const rows = paintNode(env, node, 40).rows.map(row => Bun.stripANSI(row));
+		const plot = rows.filter(row => /[┤│]/.test(row)).map(row => row.slice(row.search(/[┤│]/) + 1));
+		// Under the flat line each segment shades solid, and the gap between the two segments stays blank.
+		const shaded = plot.at(-1)!.replace(/\s+$/, "");
+		expect(shaded).toMatch(/^[\u2801-\u28ff]+ +[\u2801-\u28ff]+$/u);
+		dispose();
+	});
+});
