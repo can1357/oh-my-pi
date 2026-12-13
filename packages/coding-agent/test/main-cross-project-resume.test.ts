@@ -150,22 +150,29 @@ const PIN_CASES = [
 	["leaves the recorded project's directory for --cwd's session directory", "opened"],
 	// A session another machine took over opens as a copy filed in the recorded project's own session directory.
 	["leaves the recorded project's session directory for --cwd's", "copied"],
-	// An SDK host with its own agent dir files sessions in `<its root>/<bucket>`, which is no caller-chosen directory.
+	// An SDK host with its own agent dir files sessions in `<its root>/<bucket>`: the pinned project's bucket goes beside it.
 	["leaves a created session's bucket under another sessions root for --cwd's", "created-custom-root"],
+	// A plain `--session-dir` launch (or SDK `create(cwd, customDir)`) designates its folder without opening a file in it.
+	["stays in the --session-dir it was created with", "created-explicit"],
 ] as const;
 
 async function openForPinTest(
 	source: (typeof PIN_CASES)[number][1],
 	root: string,
 	recordedProject: string,
-): Promise<{ manager: SessionManager; expectedDir: string | undefined }> {
+): Promise<{ manager: SessionManager; expectedDir: string | undefined; expectedRoot?: string }> {
 	if (source === "created-custom-root") {
 		const customRoot = path.join(root, "agent-sessions");
 		const bucket = path.join(customRoot, path.basename(SessionManager.getDefaultSessionDir(recordedProject)));
 		return {
 			manager: SessionManager.create(recordedProject, bucket),
 			expectedDir: undefined,
+			expectedRoot: customRoot,
 		};
+	}
+	if (source === "created-explicit") {
+		const sessionDir = path.join(root, "sessions");
+		return { manager: SessionManager.create(recordedProject, sessionDir), expectedDir: sessionDir };
 	}
 	const session = await mockGlobalMatch(recordedProject);
 	if (source === "copied") {
@@ -198,32 +205,35 @@ describe.each(PIN_CASES)("after the --cwd pin a session that %s", (_name, source
 		const recordedProject = path.join(root, "recorded");
 		const pinnedProject = path.join(root, "pinned");
 		await Promise.all([fsp.mkdir(recordedProject), fsp.mkdir(pinnedProject)]);
-		const { manager, expectedDir } = await openForPinTest(source, root, recordedProject);
+		const opened = await openForPinTest(source, root, recordedProject);
 		// The pin `runRootCommand` applies when the open landed outside an explicit --cwd.
-		manager.setCwdWithoutRelocation(pinnedProject);
-		return { manager, pinnedProject, expectedDir };
+		opened.manager.setCwdWithoutRelocation(pinnedProject);
+		const expectedDir =
+			opened.expectedDir ??
+			(opened.expectedRoot
+				? path.join(opened.expectedRoot, path.basename(SessionManager.getDefaultSessionDir(pinnedProject)))
+				: SessionManager.getDefaultSessionDir(pinnedProject));
+		return { manager: opened.manager, expectedDir };
 	}
 
 	it("files a fork where the pin's rules put it", async () => {
-		const { manager, pinnedProject, expectedDir } = await pinned();
+		const { manager, expectedDir } = await pinned();
 		try {
 			const forked = await manager.fork();
 			if (!forked) throw new Error("expected a forked session file");
-			expect(path.dirname(forked.newSessionFile)).toBe(
-				expectedDir ?? SessionManager.getDefaultSessionDir(pinnedProject),
-			);
+			expect(path.dirname(forked.newSessionFile)).toBe(expectedDir);
 		} finally {
 			await manager.close();
 		}
 	});
 
 	it("files /new where the pin's rules put it", async () => {
-		const { manager, pinnedProject, expectedDir } = await pinned();
+		const { manager, expectedDir } = await pinned();
 		try {
 			await manager.newSession();
 			const file = manager.getSessionFile();
 			if (!file) throw new Error("expected a session file path");
-			expect(path.dirname(file)).toBe(expectedDir ?? SessionManager.getDefaultSessionDir(pinnedProject));
+			expect(path.dirname(file)).toBe(expectedDir);
 		} finally {
 			await manager.close();
 		}
@@ -282,7 +292,7 @@ describe("runRootCommand — cross-project --resume", () => {
 			authStorage.close();
 			await manager?.close();
 		}
-		return { parsed, managerCwd: manager?.getCwd() };
+		return { parsed, managerCwd: manager?.getCwd(), managerSessionDir: manager?.getSessionDir() };
 	}
 	const isolatedSettings = (extra = {}) => Settings.isolated({ "marketplace.autoUpdate": "off", ...extra });
 
@@ -363,6 +373,19 @@ describe("runRootCommand — cross-project --resume", () => {
 		15_000,
 	);
 
+	it("opens the session picked at startup in the explicit --session-dir", async () => {
+		const sessionDir = path.join(root, "sessions");
+		vi.spyOn(SessionManager, "listForPicker").mockResolvedValue({
+			sessions: [resumedSession],
+			complete: Promise.resolve([resumedSession]),
+		});
+		const { managerSessionDir } = await resume(isolatedSettings(), ["--session-dir", sessionDir], undefined, {
+			args: ["--resume"],
+			selectSession: async () => resumedSession,
+		});
+		expect(managerSessionDir).toBe(sessionDir);
+	});
+
 	it("still switches to the project of a session picked past an explicit --cwd", async () => {
 		vi.spyOn(SessionManager, "listForPicker").mockResolvedValue({
 			sessions: [resumedSession],
@@ -411,6 +434,32 @@ describe("runRootCommand — cross-project --resume", () => {
 		expect(resolveModelScope).toHaveBeenCalledTimes(1);
 		expect(resolveModelScope.mock.calls[0]?.[0]).toEqual(["model-resumed"]);
 	}, 15_000);
+});
+
+describe("a --session-dir session switched to a session whose directory cannot be entered", () => {
+	it.each(["fork", "new"] as const)("files %s in the --session-dir", async action => {
+		const root = await tempRoot("omp-xproj-switch-");
+		const launchProject = path.join(root, "launch");
+		const deniedProject = path.join(root, "denied");
+		const sessionDir = path.join(root, "sessions");
+		await Promise.all([fsp.mkdir(launchProject), fsp.mkdir(deniedProject)]);
+		const session = await mockGlobalMatch(deniedProject);
+		const manager = SessionManager.create(launchProject, sessionDir);
+		try {
+			denyProbe("access", target => samePath(target, deniedProject));
+			await manager.setSessionFile(session.path);
+			if (action === "fork") {
+				const forked = await manager.fork();
+				if (!forked) throw new Error("expected a forked session file");
+				expect(path.dirname(forked.newSessionFile)).toBe(sessionDir);
+			} else {
+				await manager.newSession();
+				expect(path.dirname(manager.getSessionFile() ?? "")).toBe(sessionDir);
+			}
+		} finally {
+			await manager.close();
+		}
+	});
 });
 
 describe("createSessionManager — --resume beside an explicit --cwd", () => {

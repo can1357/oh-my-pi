@@ -2268,7 +2268,7 @@ export async function runRootCommand(
 				forkIfMovedAway(
 					(await SessionManager.isStrandedIn(chosen, cwd, parsedArgs.sessionDir))
 						? await openRelocatedSession(chosen, cwd, parsedArgs.sessionDir)
-						: await SessionManager.open(chosen.path),
+						: await SessionManager.open(chosen.path, parsedArgs.sessionDir),
 					parsedArgs.sessionDir,
 				),
 			);
