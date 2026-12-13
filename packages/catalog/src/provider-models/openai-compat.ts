@@ -70,7 +70,12 @@ import {
 	normalizeSingularityApiBaseUrl,
 } from "../wire/singularityapi";
 import { isXiaomiTokenPlanKey } from "../wire/xiaomi-token-plan";
-import { type AdvertisedReasoning, stripBorrowedEffortCompat, withAdvertisedEfforts } from "./advertised-reasoning";
+import {
+	type AdvertisedReasoning,
+	extractAdvertisedReasoning,
+	stripBorrowedEffortCompat,
+	withAdvertisedEfforts,
+} from "./advertised-reasoning";
 import { createBundledReferenceMap, createReferenceResolver, toModelSpec } from "./bundled-references";
 import { getDefaultModelDiscoveryBaseUrl, resolveModelCacheProviderId } from "./cache-provider-id";
 import { getClinePassModelMetadata } from "./cline-pass";
@@ -5535,6 +5540,8 @@ export function commandCodeModelManagerOptions(config?: ProviderConfig): ModelMa
 		}),
 		dynamicModelsAuthoritative: true,
 		fetchDynamicModels: async () => {
+			// Keep seeds even when omitted from the authoritative roster. Only advertised capabilities override them.
+			const seeds = new Map(seedModels("commandcode").map(seed => [seed.id, { ...seed, baseUrl: basePath }]));
 			const discovered = await fetchOpenAICompatibleModels<Api>({
 				api: "openai-completions",
 				provider: "commandcode",
@@ -5545,9 +5552,8 @@ export function commandCodeModelManagerOptions(config?: ProviderConfig): ModelMa
 					const api =
 						routedApi("commandcode", defaults.id, ["anthropic-messages", "openai-responses"]) ??
 						"openai-completions";
-					// Rows carry no reasoning, modality, or reliable limit metadata; KDL opts verified
-					// models back in rather than inheriting another host's capabilities.
-					return {
+					const seed = seeds.get(defaults.id);
+					const spec: ModelSpec<Api> = seed ?? {
 						...defaults,
 						name: toModelName(entry.name, defaults.name),
 						api,
@@ -5556,14 +5562,26 @@ export function commandCodeModelManagerOptions(config?: ProviderConfig): ModelMa
 						contextWindow: toPositiveNumber(entry.context_length, null),
 						maxTokens: null,
 					};
+					const advertised = extractAdvertisedReasoning(entry);
+					const model = withAdvertisedEfforts(spec, advertised, spec.api === "anthropic-messages");
+					if (advertised) model.reasoningAuthoritative = true;
+					const input = isRecord(entry.modalities) ? entry.modalities.input : undefined;
+					if (Array.isArray(input) || typeof entry.attachment === "boolean") {
+						model.inputAuthoritative = true;
+						model.input = Array.isArray(input)
+							? toInputCapabilities(input)
+							: entry.attachment
+								? ["text", "image"]
+								: ["text"];
+						if (Array.isArray(input) && input.includes("audio")) model.input.push("audio");
+					}
+					if (!seed) return model;
+					seeds.set(model.id, model);
+					return null;
 				},
 				fetch: config?.fetch,
 			});
-			if (!discovered) return null;
-			// The authoritative snapshot would prune the KDL seed rows, so re-append them.
-			const seeds = seedModels("commandcode").map(seed => ({ ...seed, baseUrl: basePath }));
-			const seedIds = new Set(seeds.map(seed => seed.id));
-			return [...discovered.filter(model => !seedIds.has(model.id)), ...seeds];
+			return discovered && [...discovered, ...seeds.values()];
 		},
 	};
 }

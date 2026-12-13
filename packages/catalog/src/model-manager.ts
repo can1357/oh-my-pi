@@ -767,7 +767,7 @@ function mergeDynamicModel<TApi extends Api>(
 	// bundled reference's image support and the agent would go on sending
 	// images to a now text-only route.
 	const endpointChanged = existingModel.baseUrl !== dynamicModel.baseUrl;
-	const dynamicInputAuthoritative = endpointChanged || authority.input;
+	const dynamicInputAuthoritative = endpointChanged || authority.input || dynamicModel.inputAuthoritative;
 	const supportsImage = dynamicInputAuthoritative
 		? dynamicModel.input.includes("image")
 		: existingModel.input.includes("image") || dynamicModel.input.includes("image");
@@ -784,11 +784,12 @@ function mergeDynamicModel<TApi extends Api>(
 	// not capability, so it neither overrides nor joins the other side.
 	const liveReasoning = dynamicModel.thinking?.unverified ? undefined : dynamicModel.reasoning;
 	const fallbackReasoning = existingModel.thinking?.unverified ? undefined : existingModel.reasoning;
-	const reasoning = authority.reasoning
-		? (liveReasoning ?? fallbackReasoning)
-		: liveReasoning === true || fallbackReasoning === true
-			? true
-			: (liveReasoning ?? fallbackReasoning);
+	const reasoning =
+		authority.reasoning || dynamicModel.reasoningAuthoritative
+			? (liveReasoning ?? fallbackReasoning)
+			: liveReasoning === true || fallbackReasoning === true
+				? true
+				: (liveReasoning ?? fallbackReasoning);
 	const longContextCost = dynamicModel.cost.longContext ?? existingModel.cost.longContext;
 	const timeBasedCost = dynamicModel.cost.timeBased ?? existingModel.cost.timeBased;
 	const existingHeaders = existingModel.resolveHeaders ?? existingModel.headers;

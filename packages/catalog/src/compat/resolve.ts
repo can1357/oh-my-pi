@@ -1206,7 +1206,7 @@ function readRuleThinking(axes: ResolvedAxes): RuleThinking {
  */
 function compatReasoning<TApi extends Api>(spec: ModelSpec<TApi>, axes: ResolvedAxes): boolean {
 	if (spec.reasoning === true) return true;
-	return axes.reasoning && readRuleThinking(axes).upgradeNeutral === true;
+	return !spec.reasoningAuthoritative && axes.reasoning && readRuleThinking(axes).upgradeNeutral === true;
 }
 
 /** Identity-derived `requiresEffort` default (mandatory-reasoning lineages). */

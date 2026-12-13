@@ -1820,6 +1820,9 @@ export interface Model<TApi extends Api = Api> {
 	providerType?: string;
 	baseUrl: string;
 	reasoning: boolean;
+	/** Explicit discovery declarations take precedence over catalog corrections and bundled fallbacks. */
+	reasoningAuthoritative?: boolean;
+	inputAuthoritative?: boolean;
 	/**
 	 * Local text counter resolved from the model identity or supplied
 	 * explicitly by a catalog/discovery source. Absent leaves local counting to

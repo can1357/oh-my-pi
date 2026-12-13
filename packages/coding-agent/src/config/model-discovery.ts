@@ -29,7 +29,7 @@ import {
 	resolveLiteLLMApi,
 } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import {
-	type AdvertisedReasoning,
+	extractAdvertisedReasoning,
 	withAdvertisedEfforts,
 } from "@oh-my-pi/pi-catalog/provider-models/advertised-reasoning";
 import {
@@ -39,7 +39,6 @@ import {
 	type OpenAICompat,
 	runnerApiKind,
 } from "@oh-my-pi/pi-catalog/types";
-import { Effort, STANDARD_EFFORTS, type StandardEffort } from "@oh-my-pi/pi-catalog/effort";
 import { parseServiceTierIds } from "@oh-my-pi/pi-catalog/utils";
 import { isRecord, logger } from "@oh-my-pi/pi-utils";
 import type { ProviderDiscovery } from "./models-config-schema";
@@ -1088,41 +1087,6 @@ function extractOpenAIModelsListOutputTask(item: {
 			return undefined;
 	}
 }
-/**
- * Reasoning tiers omp can send as `reasoning_effort` on OpenAI-compatible
- * chat routes. `none` is the wire off-switch rather than an effort tier,
- * `minimal` is rejected upstream by the GPT-6 generation, and `ultra` has no
- * omp effort equivalent (it fans out to subagents). Persistent is a Codex
- * mode, not a compatible chat effort. Drop all four from these ladders.
- */
-const ADVERTISED_REASONING_EFFORTS: readonly Effort[] = [
-	Effort.Low,
-	Effort.Medium,
-	Effort.High,
-	Effort.XHigh,
-	Effort.Max,
-];
-
-function advertisedReasoningEffort(value: unknown): Effort | undefined {
-	if (typeof value !== "string") return undefined;
-	const normalized = value.toLowerCase();
-	return (ADVERTISED_REASONING_EFFORTS as readonly string[]).includes(normalized) ? (normalized as Effort) : undefined;
-}
-
-function extractReasoningLevels(value: unknown): Effort[] | undefined {
-	if (!Array.isArray(value)) return undefined;
-	const efforts: Effort[] = [];
-	for (const entry of value) {
-		const effort = isRecord(entry) ? advertisedReasoningEffort(entry.effort) : advertisedReasoningEffort(entry);
-		if (effort !== undefined && !efforts.includes(effort)) efforts.push(effort);
-	}
-	if (efforts.length === 0) return undefined;
-	// Report the canonical least-to-most order regardless of wire order.
-	efforts.sort(
-		(left, right) => ADVERTISED_REASONING_EFFORTS.indexOf(left) - ADVERTISED_REASONING_EFFORTS.indexOf(right),
-	);
-	return efforts;
-}
 
 /**
  * Discovery reads a `/v1/models` row's own reasoning ladder unless the provider
@@ -1132,99 +1096,6 @@ function extractReasoningLevels(value: unknown): Effort[] | undefined {
  */
 function advertisedReasoningEnabled(providerConfig: DiscoveryProviderConfig): boolean {
 	return providerConfig.discovery.advertisedReasoning !== false;
-}
-
-/**
- * Read server-advertised reasoning support from an OpenAI-compatible
- * `/v1/models` row. codex-lb nests the Codex registry fields under `metadata`
- * (`supported_reasoning_levels: [{ effort }]`, `default_reasoning_level`);
- * other gateways may advertise the same fields top-level, along with
- * `reasoning_effort_map` (where an unserved request lands) and
- * `reasoning_required`. OpenRouter-style rows carry the ladder as an object,
- * `reasoning: { supported_efforts, default_effort, mandatory }`. A row sending
- * both shapes keeps the flat ladder and ignores the object, and each default
- * applies only to the ladder of its own shape. Returns undefined when the row
- * says nothing usable about reasoning.
- *
- * An explicit non-reasoning declaration is reported as `{ kind: "none" }`
- * rather than `undefined`: the caller must be able to tell "this endpoint says
- * the model does not reason" (which outranks a reasoning-enabled bundled
- * reference) from "the endpoint is silent" (which leaves the reference in
- * charge). A stray ladder beside `reasoning: false` is ignored.
- */
-function extractAdvertisedReasoning(item: {
-	metadata?: unknown;
-	pricing?: unknown;
-	supported_reasoning_levels?: unknown;
-	default_reasoning_level?: unknown;
-	reasoning?: unknown;
-	reasoning_effort_map?: unknown;
-	reasoning_required?: unknown;
-}): AdvertisedReasoning | undefined {
-	const metadata = isRecord(item.metadata) ? item.metadata : undefined;
-	// codex-lb nests every reasoning field under `metadata`; read the denial from
-	// the same place the ladder below comes from, or a nested `reasoning: false`
-	// would keep the reference dial alive.
-	const reasoning = metadata?.reasoning ?? item.reasoning;
-	if (reasoning === false) return { kind: "none" };
-	const flatLevels = metadata?.supported_reasoning_levels ?? item.supported_reasoning_levels;
-	const reasoningObject = flatLevels == null && isRecord(reasoning) ? reasoning : undefined;
-	const raw = reasoningObject ? reasoningObject.supported_efforts : flatLevels;
-	// Like the OpenRouter catalog mapper, read only `mandatory: true`: a defaulted
-	// `false` must not veto an identity lock.
-	const requiresEffort =
-		metadata?.reasoning_required ??
-		item.reasoning_required ??
-		(reasoningObject?.mandatory === true ? true : undefined);
-	const efforts = extractReasoningLevels(raw);
-	if (efforts === undefined) {
-		if (reasoning === true) return { kind: "native" };
-		return reasoningObject?.mandatory === true && typeof requiresEffort === "boolean"
-			? { kind: "native", requiresEffort }
-			: undefined;
-	}
-	const rawDefault = reasoningObject
-		? reasoningObject.default_effort
-		: (metadata?.default_reasoning_level ?? item.default_reasoning_level);
-	const defaultLevel = advertisedReasoningEffort(rawDefault);
-	const effortMap = extractReasoningEffortMap(metadata?.reasoning_effort_map ?? item.reasoning_effort_map);
-	return {
-		kind: "ladder",
-		efforts,
-		// `none` is the wire off-switch rather than a tier, so it never enters
-		// `efforts`; remembering that the endpoint listed it is what lets a
-		// thinking-off request send `reasoning_effort: "none"` instead of being
-		// clamped to the lowest tier.
-		acceptsNone: advisoryEffortEntries(raw).includes("none"),
-		...(defaultLevel !== undefined && efforts.includes(defaultLevel) ? { defaultLevel } : {}),
-		...(effortMap !== undefined ? { effortMap } : {}),
-		// An explicit `false` is kept so it outranks an identity default that locks reasoning on.
-		...(typeof requiresEffort === "boolean" ? { requiresEffort } : {}),
-	};
-}
-
-/** Raw effort strings a row lists, before the `Effort` vocabulary filters them. */
-function advisoryEffortEntries(value: unknown): string[] {
-	if (!Array.isArray(value)) return [];
-	return value.flatMap(entry => {
-		const raw = isRecord(entry) ? entry.effort : entry;
-		return typeof raw === "string" ? [raw.toLowerCase()] : [];
-	});
-}
-
-/**
- * A row's requested → served aliases (`{"medium": "high"}` for a low/high/max
- * route). Any ordinary depth may be requested; served values must be ladder tiers.
- */
-function extractReasoningEffortMap(value: unknown): Partial<Record<Effort, Effort>> | undefined {
-	if (!isRecord(value)) return undefined;
-	let effortMap: Partial<Record<Effort, Effort>> | undefined;
-	for (const [rawRequested, rawServed] of Object.entries(value)) {
-		const requested = rawRequested.toLowerCase() as StandardEffort;
-		const served = advertisedReasoningEffort(rawServed);
-		if (served !== undefined && STANDARD_EFFORTS.includes(requested)) (effortMap ??= {})[requested] = served;
-	}
-	return effortMap;
 }
 
 export async function discoverOpenAIModelsList(

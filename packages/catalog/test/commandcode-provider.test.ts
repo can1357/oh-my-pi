@@ -5,10 +5,12 @@ import { getOAuthProviders } from "@oh-my-pi/pi-ai/registry/oauth";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { calculateCost, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import { DEFAULT_MODEL_PER_PROVIDER, PROVIDER_DESCRIPTORS } from "@oh-my-pi/pi-catalog/provider-models/descriptors";
 import { commandCodeModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/openai-compat";
 import type { FetchImpl, Model, Usage } from "@oh-my-pi/pi-catalog/types";
+import { withTempDir } from "./helpers/ucatalog2";
 
 const originalPrimaryKey = Bun.env.COMMAND_CODE_API_KEY;
 const originalLegacyKey = Bun.env.COMMANDCODE_API_KEY;
@@ -134,7 +136,7 @@ const textOnlyIds = new Set([
 	"zai-org/GLM-5.3",
 ]);
 
-type ServedRow = { id: string; name?: string; context_length?: number };
+type ServedRow = { id: string; [key: string]: unknown };
 
 /** Runs Command Code discovery over the given `/models` rows; returns every built model (judge included) and the requests made. */
 async function discoverAll(
@@ -209,6 +211,75 @@ describe("Command Code provider support", () => {
 		const anonymous = await discoverAll(["gpt-5.6-sol"], {});
 		expect(anonymous.models.filter(model => model.kind !== "judge")).toHaveLength(1);
 		expect(anonymous.requests[0].headers.has("authorization")).toBe(false);
+	});
+
+	test("uses advertised effort tiers, defaults and off switches on new Command Code routes", async () => {
+		const models = await discoverModels([
+			{
+				id: "vendor/flat",
+				metadata: {
+					supported_reasoning_levels: [{ effort: "high" }, "none", "low"],
+					default_reasoning_level: "high",
+				},
+				modalities: { input: ["text", "image"] },
+			},
+			{
+				id: "vendor/object",
+				reasoning: { supported_efforts: ["medium", "max"], default_effort: "max", mandatory: true },
+				attachment: true,
+			},
+		]);
+		expect(byId(models, "vendor/flat")).toMatchObject({
+			provider: "commandcode",
+			reasoning: true,
+			thinking: { mode: "effort", efforts: ["low", "high"], defaultLevel: "high" },
+			compat: { supportsReasoningEffort: true, reasoningDisableMode: "none-effort" },
+			input: ["text", "image"],
+		});
+		expect(byId(models, "vendor/object")).toMatchObject({
+			thinking: { mode: "effort", efforts: ["medium", "max"], defaultLevel: "max", requiresEffort: true },
+			input: ["text", "image"],
+		});
+	});
+
+	test("distinguishes boolean reasoning from silence and keeps unrelated seed metadata", async () => {
+		const { models } = await discoverAll([
+			{ id: "vendor/yes", reasoning: true },
+			"vendor/silent",
+			{ id: "typesafe/jev", attachment: true, context_length: 32_000 },
+		]);
+		expect(byId(models, "vendor/yes")?.reasoning).toBe(true);
+		expect(byId(models, "vendor/silent")).toMatchObject({ reasoning: false, input: ["text"] });
+		expect(byId(models, "typesafe/jev")).toMatchObject({
+			api: "typesafe",
+			kind: "judge",
+			cost: { input: 0.042 },
+			input: ["text", "image"],
+			reasoning: false,
+		});
+	});
+
+	test.each([
+		[{}, true, true],
+		[{ metadata: { reasoning: false } }, false, true],
+		[{ attachment: false }, true, false],
+		[{ metadata: { reasoning: false }, attachment: false }, false, false],
+	])("overrides only advertised capabilities after the bundled merge: %j", async (fields, reasoning, image) => {
+		const id = "gpt-5.6-sol";
+		const options = commandCodeModelManagerOptions({
+			fetch: async () => Response.json({ data: [{ id, ...fields }] }),
+		});
+		await withTempDir(async dir => {
+			const { models } = await resolveProviderModels({ ...options, cacheDbPath: `${dir}/models.db` }, "online");
+			const model = byId(models, id);
+			expect(model).toMatchObject({ reasoning, maxTokens: 65_536 });
+			expect(model?.input).toEqual(image ? ["text", "image"] : ["text"]);
+			if (reasoning) {
+				expect(model?.thinking).toMatchObject({ efforts: ["low", "medium", "high", "xhigh", "max"] });
+			} else {
+				expect(model?.thinking).toBeUndefined();
+			}
+		});
 	});
 
 	test("seeds exactly one typesafe/jev judge row beside the served roster", async () => {
