@@ -114,6 +114,7 @@ import type { AgentHubRegistry } from "../registry/agent-hub-types";
 import { AgentRegistry, MAIN_AGENT_ID } from "../registry/agent-registry";
 import { isSessionTreeRef } from "../registry/persisted-agents";
 import type { AgentTreeSpend } from "./view-model/overlays/agent-hub-projection";
+import { DEFAULT_USAGE_ITEMS, type UsageItem } from "./view-model/overlays/usage-row";
 import {
 	type AgentSession,
 	type AgentSessionEvent,
@@ -141,6 +142,7 @@ import type { ForeignSessionSource } from "../session/foreign-session-store";
 import { HistoryStorage } from "../session/history-storage";
 import { syncTextPrediction, textPredictionBackend } from "../predict/client";
 import { USER_INTERRUPT_LABEL } from "../session/messages";
+import { PRECISE_MAX_CORRECTIONS } from "../session/precise-stop-classifier";
 import { resolveMarkdownLinkHrefs } from "../internal-urls/hyperlink-targets";
 import type { ResolveContext } from "../internal-urls/index";
 import { formatQueuedRichText, stripDraftPrefix } from "./view-model/prompt/queue-input";
@@ -333,9 +335,9 @@ import {
 	cfgDisplayCollapseCompacted,
 	cfgDisplayPinnedAgents,
 	cfgDisplayShellVisualization,
-	cfgDisplayShowTokenUsage,
-	cfgDisplayShowTurnTime,
 	cfgDisplayStepSummaries,
+	cfgDisplayUsageEnabled,
+	cfgDisplayUsageItems,
 	cfgDisplaySubagentLivePreview,
 	cfgDisplayToolActivity,
 	cfgGitChildRepoDiscovery,
@@ -395,6 +397,7 @@ import {
 	cfgTuiVimYankToClipboard,
 	cfgCompletionNotify,
 	type ToolActivityMode,
+	usageItems,
 } from "./settings";
 import { pickTableChart } from "../auto-graph/planner";
 import { hasNativeJudge } from "../judgment";
@@ -572,9 +575,9 @@ const cfgLiveUiSettings = combine({
 	"display.advisorCollapsedLines": cfgDisplayAdvisorCollapsedLines,
 	"display.cacheMissMarker": cfgDisplayCacheMissMarker,
 	"display.collapseCompacted": cfgDisplayCollapseCompacted,
-	"display.showTokenUsage": cfgDisplayShowTokenUsage,
-	"display.showTurnTime": cfgDisplayShowTurnTime,
 	"display.stepSummaries": cfgDisplayStepSummaries,
+	"display.usage.enabled": cfgDisplayUsageEnabled,
+	"display.usage.items": cfgDisplayUsageItems,
 	"tui.colorfulMarkdown": cfgTuiColorfulMarkdown,
 	"tui.showLinkUrl": cfgTuiShowLinkUrl,
 	"tui.renderMermaid": cfgTuiRenderMermaid,
@@ -849,6 +852,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		shellVisualization: signal(true),
 		mcpMarkdown: signal(false),
 		readPreview: signal(true),
+		usageItems: signal<ReadonlySet<UsageItem>>(new Set(DEFAULT_USAGE_ITEMS)),
 	};
 
 	isInitialized = false;
@@ -871,6 +875,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	goalModeEnabled = false;
 	goalModePaused = false;
 	vibeModeEnabled = false;
+	preciseModeEnabled = false;
 	planModePlanFilePath: string | undefined = undefined;
 	loopModeEnabled = false;
 	loopModePaused = false;
@@ -881,6 +886,7 @@ export class InteractiveMode implements InteractiveModeContext {
 	#reportedModeState: SessionModeState = {
 		plan: { status: "inactive" },
 		vibe: { status: "inactive" },
+		precise: { status: "inactive" },
 		goal: { status: "inactive" },
 		loop: { status: "inactive" },
 	};
@@ -1548,7 +1554,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		return this.#focusController.target ?? this.session;
 	}
 	get assistantImagesVisible(): boolean {
-		return cfgTerminalShowImages.get(this.settings);
+		return this.#display.showImages();
 	}
 	get tableChartsVisible(): boolean {
 		return this.#focusController.target === undefined;
@@ -3304,6 +3310,7 @@ export class InteractiveMode implements InteractiveModeContext {
 				? { status: "active", planFilePath: this.session.getPlanModeState()?.planFilePath }
 				: { status: "inactive" },
 			vibe: { status: this.vibeModeEnabled ? "active" : "inactive" },
+			precise: { status: this.preciseModeEnabled ? "active" : "inactive" },
 			goal:
 				goalActive || this.goalModePaused
 					? {
@@ -3405,14 +3412,24 @@ export class InteractiveMode implements InteractiveModeContext {
 				}
 				if (goalBlocks) return conflict("goal");
 				if (this.vibeModeEnabled) return conflict("vibe");
+				if (this.preciseModeEnabled) return conflict("precise");
 				return () => this.#enterPlanMode();
 			case "vibe":
 				if (request.action === "exit") return this.vibeModeEnabled ? () => this.#exitVibeMode() : undefined;
 				if (request.action !== "enter") break;
 				if (this.vibeModeEnabled) return undefined;
 				if (this.planModeEnabled) return conflict("plan");
+				if (this.preciseModeEnabled) return conflict("precise");
 				if (goalBlocks) return conflict("goal");
 				return () => this.#enterVibeMode();
+			case "precise":
+				if (request.action === "exit") return this.preciseModeEnabled ? () => this.#exitPreciseMode() : undefined;
+				if (request.action !== "enter") break;
+				if (this.preciseModeEnabled) return undefined;
+				if (this.planModeEnabled) return conflict("plan");
+				if (this.vibeModeEnabled) return conflict("vibe");
+				if (goalBlocks) return conflict("goal");
+				return () => this.#enterPreciseMode();
 			case "goal":
 				switch (request.action) {
 					case "enter": {
@@ -3431,6 +3448,7 @@ export class InteractiveMode implements InteractiveModeContext {
 						if (!cfgGoalEnabled.get(this.session.settings)) return goalDisabled;
 						if (this.planModeEnabled) return conflict("plan");
 						if (this.vibeModeEnabled) return conflict("vibe");
+						if (this.preciseModeEnabled) return conflict("precise");
 						return () => this.#enterGoalMode({ objective, tokenBudget: budget });
 					}
 					case "pause":
@@ -3440,6 +3458,9 @@ export class InteractiveMode implements InteractiveModeContext {
 						if (this.goalModeEnabled) return undefined;
 						if (!this.#getPausedGoalState()) return invalid("There is no paused goal to resume.");
 						if (!cfgGoalEnabled.get(this.session.settings)) return goalDisabled;
+						if (this.planModeEnabled) return conflict("plan");
+						if (this.vibeModeEnabled) return conflict("vibe");
+						if (this.preciseModeEnabled) return conflict("precise");
 						return () => this.#enterGoalMode({ resume: true });
 					case "drop":
 						if (!goalBlocks) return undefined;
@@ -3790,6 +3811,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		display.shellVisualization.set(cfgDisplayShellVisualization.get(this.settings));
 		display.mcpMarkdown.set(cfgMcpRenderMarkdownResults.get(this.settings));
 		display.readPreview.set(cfgReadToolResultPreview.get(this.settings));
+		display.usageItems.set(usageItems(this.settings));
 		setMarkdownLook({
 			colorful: cfgTuiColorfulMarkdown.get(this.settings),
 			mermaid: cfgTuiRenderMermaid.get(this.settings),
@@ -3859,7 +3881,9 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.toolOutputExpanded = false;
 			resetDisplay = true;
 		}
-		if (any("terminal.showImages", "display.shellVisualization")) this.#syncTranscriptDisplaySettings();
+		if (any("terminal.showImages", "display.shellVisualization", "display.usage.enabled", "display.usage.items")) {
+			this.#syncTranscriptDisplaySettings();
+		}
 		if (any("tui.autoGraph")) {
 			this.#applyAutoGraphSetting();
 			rebuildChat = true;
@@ -3885,9 +3909,9 @@ export class InteractiveMode implements InteractiveModeContext {
 				"display.shellVisualization",
 				"display.cacheMissMarker",
 				"display.collapseCompacted",
-				"display.showTokenUsage",
-				"display.showTurnTime",
 				"display.stepSummaries",
+				"display.usage.enabled",
+				"display.usage.items",
 			)
 		) {
 			rebuildChat = true;
@@ -4262,7 +4286,6 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.viewSession?.isStreaming) {
 			if (this.streaming) live.add(this.streaming.block);
 			for (const segment of this.#eventController.liveAssistantSegments()) live.add(segment.block);
-			for (const reply of this.#eventController.liveToolReplies()) live.add(reply.block);
 			for (const [id, tool] of this.pendingTools) {
 				livePendingTools.set(id, tool);
 				live.add(tool.block);
@@ -4483,6 +4506,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#notifyModeChanged();
 	}
 
+	#updatePreciseModeStatus(): void {
+		this.statusLine.setModes({ precise: this.preciseModeEnabled });
+		this.#notifyModeChanged();
+	}
+
 	/** Anchored HUD of in-flight subagents, driven by observer-registry change events. */
 	#renderSubagentList(): void {
 		const hud = this.hud.subagents;
@@ -4685,6 +4713,12 @@ export class InteractiveMode implements InteractiveModeContext {
 			}
 			this.#updateVibeModeStatus();
 		}
+
+		if (this.preciseModeEnabled) {
+			this.session.setPreciseModeState(undefined);
+			this.preciseModeEnabled = false;
+			this.#updatePreciseModeStatus();
+		}
 	}
 
 	/** Reconcile mode state from session entries on resume/switch. */
@@ -4755,6 +4789,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			}
 			return;
 		}
+		if (sessionContext.mode === "precise") {
+			await this.#enterPreciseMode({ persistModeChange: false });
+			return;
+		}
 		if (!cfgPlanEnabled.get(this.session.settings)) {
 			// Clear stale plan mode so re-enabling the setting later does not restore an old plan session.
 			if (sessionContext.mode === "plan") {
@@ -4798,6 +4836,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.planModeEnabled) return;
 		if (this.goalModeEnabled || this.goalModePaused) return this.showWarning("Exit goal mode first.");
 		if (this.vibeModeEnabled) return this.showWarning("Exit vibe mode first.");
+		if (this.preciseModeEnabled) return this.showWarning("Exit precise mode first.");
 		// Plan mode ends by `propose`, which a --no-tools session does not register.
 		if (this.session.restrictToolNames) {
 			return this.showWarning("Plan mode is unavailable in a --no-tools session.");
@@ -4964,6 +5003,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		if (this.goalModeEnabled) return;
 		if (this.planModeEnabled) return this.showWarning("Exit plan mode first.");
 		if (this.vibeModeEnabled) return this.showWarning("Exit vibe mode first.");
+		if (this.preciseModeEnabled) return this.showWarning("Exit precise mode first.");
 		// Goal mode runs through the `goal` tool, which a --no-tools session does not register.
 		if (this.session.restrictToolNames) {
 			return this.showWarning("Goal mode is unavailable in a --no-tools session.");
@@ -5626,6 +5666,10 @@ export class InteractiveMode implements InteractiveModeContext {
 			this.showWarning("Exit vibe mode first.");
 			return false;
 		}
+		if (this.preciseModeEnabled) {
+			this.showWarning("Exit precise mode first.");
+			return false;
+		}
 		if (this.planModeEnabled) {
 			const planFilePath = this.planModePlanFilePath ?? (await this.#getPlanFilePath());
 			if (await this.#hasPlanModeDraftContent(planFilePath)) {
@@ -5694,6 +5738,10 @@ export class InteractiveMode implements InteractiveModeContext {
 		}
 		if (this.planModeEnabled) {
 			this.showWarning("Exit plan mode first.");
+			return false;
+		}
+		if (this.preciseModeEnabled) {
+			this.showWarning("Exit precise mode first.");
 			return false;
 		}
 		if (this.goalModeEnabled || this.goalModePaused) {
@@ -5765,6 +5813,7 @@ export class InteractiveMode implements InteractiveModeContext {
 		const inFlight = this.#vibeModeEntry;
 		if (inFlight) return inFlight;
 		if (this.planModeEnabled) return this.showWarning("Exit plan mode first.");
+		if (this.preciseModeEnabled) return this.showWarning("Exit precise mode first.");
 		if (this.goalModeEnabled || this.goalModePaused) return this.showWarning("Exit goal mode first.");
 
 		const vibeRegistry = VibeSessionRegistry.global();
@@ -5821,6 +5870,66 @@ export class InteractiveMode implements InteractiveModeContext {
 		);
 	}
 
+	/**
+	 * `/precise` toggle. Auto-continues turns when Jev detects an obvious
+	 * corner-cut from the predicted user follow-up, up to {@link PRECISE_MAX_CORRECTIONS}
+	 * corrections before marking the session done.
+	 */
+	async handlePreciseModeCommand(initialPrompt?: string, input?: ModePromptInput): Promise<boolean> {
+		if (this.preciseModeEnabled) {
+			await this.#exitPreciseMode();
+			return false;
+		}
+		if (this.planModeEnabled) {
+			this.showWarning("Exit plan mode first.");
+			return false;
+		}
+		if (this.vibeModeEnabled) {
+			this.showWarning("Exit vibe mode first.");
+			return false;
+		}
+		if (this.goalModeEnabled || this.goalModePaused) {
+			this.showWarning("Exit goal mode first.");
+			return false;
+		}
+		await this.#enterPreciseMode();
+		if (!initialPrompt && !input?.richText?.length) return false;
+		const text = initialPrompt ?? "";
+		if (isKnownSkillCommand(this, text)) {
+			await invokeSkillCommandFromText(this, text, "steer", {
+				images: input?.images,
+				richText: input?.richText,
+				propagateErrors: true,
+			});
+			return true;
+		}
+		return this.#dispatchModePrompt(text, input);
+	}
+
+	async #enterPreciseMode(options?: { persistModeChange?: boolean }): Promise<void> {
+		if (this.preciseModeEnabled) return;
+		if (this.planModeEnabled) return this.showWarning("Exit plan mode first.");
+		if (this.vibeModeEnabled) return this.showWarning("Exit vibe mode first.");
+		if (this.goalModeEnabled || this.goalModePaused) return this.showWarning("Exit goal mode first.");
+		this.preciseModeEnabled = true;
+		this.session.setPreciseModeState({ enabled: true });
+		this.#updatePreciseModeStatus();
+		if (options?.persistModeChange !== false) this.sessionManager.appendModeChange("precise");
+		this.showStatus(
+			`Precise mode enabled. Stops with detected cut corners auto-continue (up to ${PRECISE_MAX_CORRECTIONS} corrections per turn).`,
+			feedback.state,
+		);
+	}
+
+	async #exitPreciseMode(options?: { persistModeChange?: boolean }): Promise<void> {
+		if (!this.preciseModeEnabled) return;
+		this.session.setPreciseModeState(undefined);
+		this.preciseModeEnabled = false;
+		this.#updatePreciseModeStatus();
+		if (options?.persistModeChange !== false) this.sessionManager.appendModeChange("none");
+		this.showStatus("Precise mode disabled.", feedback.state);
+	}
+
 	async #handleGoalBudgetCommand(rawBudget: string): Promise<void> {
 		const state = this.session.getGoalModeState();
 		if (!this.goalModeEnabled || !state?.enabled) {
@@ -5847,10 +5956,11 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.showStatus(nextBudget === undefined ? "Goal budget cleared." : `Goal budget set to ${nextBudget}.`);
 	}
 
-	/** Plan or vibe mode, or the setting, refuses `/goal` commands (warned). */
+	/** Plan, vibe, or precise mode, or the setting, refuses `/goal` commands (warned). */
 	#goalCommandBlocked(): boolean {
 		if (this.planModeEnabled) this.showWarning("Exit plan mode first.");
 		else if (this.vibeModeEnabled) this.showWarning("Exit vibe mode first.");
+		else if (this.preciseModeEnabled) this.showWarning("Exit precise mode first.");
 		else if (!cfgGoalEnabled.get(this.session.settings)) {
 			this.showWarning("Goal mode is disabled. Enable it in settings (goal.enabled).");
 		} else return false;
@@ -7469,9 +7579,14 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#applyExtensionLinks();
 		this.#applyTranscriptPresenters();
 		await this.#uiHelpers.renderInitialMessages(options);
+		this.#reconcileWithTranscript();
+	}
+
+	/** Bring transcript-anchored state in line with a transcript just replayed or cut in place. */
+	#reconcileWithTranscript(): void {
 		void this.#btwController.placeNotes();
 		this.syncRetryHintRow();
-		// A switch or tree move that replays the transcript strands a `/compact` queued for the old position.
+		// A switch or tree move that changes the transcript strands a `/compact` queued for the old position.
 		this.#inputController.releaseStaleYieldCompaction();
 	}
 	/** Reconcile the idle "F5 to Retry" row with the transcript tail (turn end and every replay). */
@@ -7480,7 +7595,19 @@ export class InteractiveMode implements InteractiveModeContext {
 	}
 
 	truncateTranscriptFromMessage(message: AgentMessage): boolean {
-		return this.#uiHelpers.truncateTranscriptFromMessage(message);
+		if (!this.#uiHelpers.truncateTranscriptFromMessage(message)) return false;
+		this.#reconcileWithTranscript();
+		return true;
+	}
+
+	transcriptMessages(): readonly AgentMessage[] {
+		return this.#uiHelpers.transcriptMessages();
+	}
+
+	keepTranscriptPrefix(shown: readonly AgentMessage[]): boolean {
+		if (!this.#uiHelpers.keepTranscriptPrefix(shown)) return false;
+		this.#reconcileWithTranscript();
+		return true;
 	}
 
 	findLastAssistantMessage(): AssistantMessage | undefined {

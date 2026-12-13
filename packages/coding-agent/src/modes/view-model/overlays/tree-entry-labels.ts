@@ -274,6 +274,9 @@ export function entrySearchText(entry: { readonly type: string }, label: string 
 		case "thinking_level_change":
 			parts.push("thinking", String(record.thinkingLevel ?? "off"));
 			break;
+		case "model_preset":
+			parts.push("model preset", sanitizeTreeField(String(record.preset ?? "none")));
+			break;
 		case "custom":
 			parts.push("custom", String(record.customType));
 			break;
