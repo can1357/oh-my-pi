@@ -60,9 +60,9 @@ const TEXT_FORM: Partial<Record<ChartSpec["kind"], true>> = {
  * horizontal bars, each series in its figure color (`theme`'s
  * {@link figurePalette}); undefined where text would change what the table
  * measures: kinds outside {@link TEXT_FORM}, shares of each bar's own total,
- * heatmap columns or rows shaded on scales of their own, `a–b` intervals,
- * series of unlike units (one bar scale would flatten the small ones),
- * negative bars, more than {@link TEXT_SERIES} series.
+ * stacks with a stated whole, heatmap columns or rows shaded on scales of
+ * their own, `a–b` intervals, series of unlike units (one bar scale would
+ * flatten the small ones), negative bars, more than {@link TEXT_SERIES} series.
  */
 export function textChartProps(spec: ChartSpec, theme: Theme): TspChartProps | undefined {
 	const { kind, series, categories, x } = spec;

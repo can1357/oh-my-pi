@@ -292,3 +292,26 @@ test("the chart painter labels a numeric x axis by plotted position and prints b
 		dispose();
 	});
 });
+
+test("the chart painter leaves out a stacked row that holds none of its parts", () => {
+	createRoot(dispose => {
+		const env = corpusEnvironment("dark");
+		const node = (
+			<chart
+				kind="bars"
+				stacked
+				labels={["api", "auth"]}
+				series={[
+					{ label: "Passed", values: [40, null] },
+					{ label: "Failed", values: [2, null] },
+					{ label: "Skipped", values: [0, null] },
+				]}
+			/>
+		) as UiNode;
+		if (!isUiNode(node)) throw new Error("expected a node");
+		const rows = paintNode(env, node, 40).rows.map(row => Bun.stripANSI(row));
+		expect(rows.some(row => row.startsWith("api"))).toBe(true);
+		expect(rows.some(row => row.includes("auth"))).toBe(false);
+		dispose();
+	});
+});

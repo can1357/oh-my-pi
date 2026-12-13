@@ -657,6 +657,8 @@ function paintBarRows(props: TspChartProps, theme: Theme, width: number): string
 	for (let at = 0; at < count; at++) {
 		const label = theme.fg("muted", padTo(truncate(labels[at]!, labelWidth), labelWidth));
 		if (stacked) {
+			// A row holding none of the parts (status words such as `TIMEOUT`) has no total to state.
+			if (!series.some(entry => present(entry.values[at]))) continue;
 			let bar = "";
 			let drawn = 0;
 			let end = 0;
