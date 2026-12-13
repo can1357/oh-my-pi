@@ -15,6 +15,7 @@ const JSON_IMPORT =
 
 // These imports reach a renderer through a deliberate local selection/wrapper rather than as a direct argument.
 const INDIRECT_TEMPLATE_IMPORTS: Readonly<Record<string, readonly string[]>> = {
+	"packages/coding-agent/src/prompts/system/builtin-templates.ts": ["systemPromptMinimalTemplate"],
 	"packages/coding-agent/src/system-prompt.ts": ["customSystemPromptTemplate", "systemPromptTemplate"],
 	"packages/snapcompact/src/snapcompact.ts": ["fileOperationsTemplate", "snapcompactSummaryPrompt"],
 };

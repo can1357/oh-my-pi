@@ -9,6 +9,7 @@ Primary implementation:
 - `packages/coding-agent/src/system-prompt.ts` (`discoverSystemPromptOverride`, `buildSystemPrompt`, `BuildSystemPromptOptions`)
 - `packages/coding-agent/src/prompts/system/system-prompt.md` (default instruction template)
 - `packages/coding-agent/src/prompts/system/custom-system-prompt.md` (plain `SYSTEM.md` template)
+- `packages/coding-agent/src/prompts/system/system-prompt-minimal.md` (`builtin:minimal` / `builtin:freehand` instruction template)
 - `packages/coding-agent/src/prompts/system/project-prompt.md` (generated `<project-context>` footer)
 
 ## Block layout and prompt caching
@@ -21,7 +22,7 @@ On Anthropic, the system cache breakpoint lands on the last block before the fir
 
 | Input                                   | Source                 | Effect                                                                                                                             |
 | --------------------------------------- | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------- |
-| `--system-prompt-template <path>`       | CLI                    | Strictly reads `<path>` as template source and replaces the bundled default instruction block. Highest custom-prompt precedence. |
+| `--system-prompt-template <path\|builtin:name>` | CLI                    | Strictly reads `<path>` (or resolves a bundled template such as `builtin:minimal` / `builtin:freehand`) and replaces the bundled default instruction block. Highest custom-prompt precedence. |
 | `--system-prompt <text-or-file>`        | CLI                    | Existing plain-text custom route. Highest custom-prompt precedence. Mutually exclusive with the template flag.                     |
 | `SYSTEM_TEMPLATE.md`                    | Discovered config file | Raw template source. Used only when no explicit override and no discovered `SYSTEM.md` is supplied.                              |
 | `SYSTEM.md`                             | Discovered config file | Existing plain-text custom route. Used only when no explicit override is supplied.                                                 |
@@ -221,6 +222,30 @@ systemPromptTemplates:
   "qwen": ~/.omp/agent/prompts/qwen.md
 ```
 
+Bundled presets can also be selected with `builtin:<name>`, here or through `--system-prompt-template` (no file on disk required). The `builtin:` prefix is recognized case-insensitively after trimming surrounding whitespace; an unknown name fails during settings validation or CLI startup instead of being treated as a file path. A template file's contents are always template text, even when they start with `builtin:`.
+
+`builtin:minimal` (alias `builtin:freehand`) replaces only block 0 with a lean instruction block for frontier models. It preserves the live, session-dependent parts of the prompt:
+
+- dynamic tool inventory/tool-list data, dynamically mounted tool commands, and their command docs;
+- skills and always-apply/domain rules;
+- the internal-URL catalog and reference fallback;
+- tool I/O guidance for intent tracking, secret placeholders, and the `think` scratchpad;
+- context self-management guidance when `prune_context`, `checkpoint`, or `rewind` is active.
+
+It intentionally omits the rest of the default instruction template:
+
+- procedural workflow instructions, including the default tool policy, delegation, and workflow rules;
+- the `personality` block, so the `personality` setting and `PERSONALITY.md` have no effect while this preset is selected;
+- TUI visual, LaTeX/color, and reaction guidance gated by `renderMermaid`, `renderSvg`, `renderEmbeds`, `autoGraph`, `interactiveChrome`, and `reactions`. Those settings still apply to the default template; the minimal template simply does not render those blocks.
+
+Everything outside block 0 stays active: the normal `<project-context>` footer still carries workstation data, context files, the final completion and verification requirements, and the append text, and eval-prelude guidance and optional safety blocks still apply.
+
+```yaml
+systemPromptTemplates:
+  "claude-opus": builtin:minimal
+  "gpt-6": builtin:minimal
+```
+
 #### Start from the bundled template
 
 Base every per-model template on the bundled default instruction template. Reference copy: [`system-prompt.md` on GitHub](https://github.com/can1357/oh-my-pi/blob/main/packages/coding-agent/src/prompts/system/system-prompt.md) (in a checkout: [`packages/coding-agent/src/prompts/system/system-prompt.md`](../packages/coding-agent/src/prompts/system/system-prompt.md)); use the file from the tag matching your installed version. Copy that file, then adapt its prose for the target model. It carries the tool policy, delegation, and workflow guidance a template written from scratch would lose, plus the sections only the template inserts (`{{toolInventory}}`, `{{skills}}`, `{{rules}}`, `{{alwaysApplyRules}}`, `{{internalUrls}}`, `{{toolCommandDocs}}`, `{{#if subagent}}`); a template that omits one renders without that section. Follow [Migrate the bundled prompt](#migrate-the-bundled-prompt), and diff your copy against the shipped file after each OMP update.
@@ -230,7 +255,7 @@ Base every per-model template on the bundled default instruction template. Refer
 - Keys match the active `provider/model-id` as case-insensitive substrings.
 - When several keys match, the longest wins regardless of config order (the same rule as `edit.modelVariants`): above, `openrouter/qwen/qwen3-coder` uses `qwen-openrouter.md` and every other qwen model uses `qwen.md`.
 - Blank keys are rejected. Use `SYSTEM.md`, `SYSTEM_TEMPLATE.md`, or `APPEND_SYSTEM.md` for a prompt that applies to every model.
-- Paths must be absolute or start with `~/`. Relative paths are rejected because they would resolve to a different file in each project and subagent worktree.
+- Values must be `builtin:<name>` (`builtin:minimal`, `builtin:freehand`) or a path that is absolute or starts with `~/`. Relative paths are rejected because they would resolve to a different file in each project and subagent worktree.
 
 #### Runtime behavior
 
