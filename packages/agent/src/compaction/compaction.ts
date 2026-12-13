@@ -674,6 +674,11 @@ function resolveCompactionEffort(model: Model, level: ThinkingLevel | undefined)
 	return clampThinkingLevelForModel(model, requested);
 }
 
+/** Effort for a native compaction request, which re-issues the live turn: the live turns' own where known. */
+function nativeCompactionEffort(model: Model, options: SummaryOptions): Effort | undefined {
+	return options.liveEffort ? options.liveEffort.effort : resolveCompactionEffort(model, options.thinkingLevel);
+}
+
 /**
  * Build the error thrown when an LLM summarization call ends with
  * `stopReason === "error"`. Carries the provider's HTTP `errorStatus`
@@ -757,6 +762,13 @@ export interface SummaryOptions {
 	forceReasoningOff?: boolean;
 	/** The live turns leave other models' reasoning out; native compaction replaying them does too. */
 	omitDemotedReasoning?: boolean;
+	/**
+	 * The effort the live turns send on the summarizing model (`effort` undefined: none), set when
+	 * native compaction runs on the session's own model. It re-issues the live turn, so it sends this
+	 * instead of the compaction effort: a different effort misses the cached prefix on models without
+	 * in-conversation effort updates.
+	 */
+	liveEffort?: { effort: Effort | undefined };
 	/** Session routing key for remote compaction transports with sticky provider sessions. */
 	sessionId?: string;
 	/** Prompt-cache key for conventional summary requests, gated against the summarizing model. */
@@ -1905,6 +1917,9 @@ export async function compact(
 		// silently falls back to Effort.High — the same defect e07b47ee4 fixed
 		// at the call sites, leaked back in here. See resolveCompactionEffort.
 		thinkingLevel: options?.thinkingLevel,
+		forceReasoningOff: options?.forceReasoningOff,
+		omitDemotedReasoning: options?.omitDemotedReasoning,
+		liveEffort: options?.liveEffort,
 		sessionId: options?.sessionId,
 		promptCacheKey: options?.promptCacheKey,
 		remotePromptCacheKey:
@@ -2140,7 +2155,7 @@ export async function compact(
 					model,
 					{ systemPrompt, messages, tools: requestTools },
 					{
-						reasoning: resolveCompactionEffort(model, summaryOptions.thinkingLevel),
+						reasoning: nativeCompactionEffort(model, summaryOptions),
 						forceReasoningOff:
 							summaryOptions.thinkingLevel === ThinkingLevel.Off || summaryOptions.forceReasoningOff,
 						responsesLite: compactionUsesResponsesLite(model),
@@ -2169,7 +2184,7 @@ export async function compact(
 				return { turnBody: codexBody, codexShaped: true, hasHistory, retainedUserItems };
 			}
 			const turnOptions = {
-				reasoning: standardEffort(resolveCompactionEffort(model, summaryOptions.thinkingLevel)),
+				reasoning: standardEffort(nativeCompactionEffort(model, summaryOptions)),
 				forceReasoningOff: summaryOptions.forceReasoningOff,
 				sessionId: summaryOptions.sessionId,
 				promptCacheKey: summaryOptions.remotePromptCacheKey,
@@ -2467,7 +2482,7 @@ export async function compact(
 						formatAdditionalContext(summaryOptions.extraContext).trim() || undefined,
 					),
 					maxTokens: Math.min(Math.floor(0.8 * reserveTokens), MAX_SUMMARY_TOKENS),
-					reasoning: resolveCompactionEffort(model, summaryOptions.thinkingLevel),
+					reasoning: nativeCompactionEffort(model, summaryOptions),
 				},
 				signal,
 				{
