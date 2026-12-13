@@ -146,4 +146,53 @@ describe("isolated agent release", () => {
 			},
 		});
 	});
+
+	it("captures a failed kept-alive run's edits before cleaning up when no release hook has started", async () => {
+		const id = "FailedBeforeHook";
+		const artifactsDir = await fs.mkdtemp(path.join(os.tmpdir(), "omp-isolation-release-"));
+		tempRoots.push(artifactsDir);
+		const result = taskResult(id, "task", { output: "", durationMs: 1, requests: 0 });
+		const baseline = {
+			root: { repoRoot: "/repo", headCommit: "base", staged: "", unstaged: "", untracked: [], untrackedPatch: "" },
+			nested: [],
+		};
+		vi.spyOn(worktreeModule, "ensureIsolation").mockResolvedValue({
+			mergedDir: "/repo/isolated",
+			backend: natives.IsoBackendKind.Rcopy,
+			fellBack: false,
+			fallbackReason: null,
+		});
+		vi.spyOn(worktreeModule, "captureIsolationBaseline").mockResolvedValue(baseline);
+		const cleanupSpy = vi.spyOn(worktreeModule, "cleanupIsolation").mockImplementation(async () => {
+			events.push("cleanup");
+		});
+		vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({
+			rootPatch: "diff --git a/task.txt b/task.txt\n+work\n",
+			nestedPatches: [],
+		});
+		const commitSpy = vi.spyOn(worktreeModule, "commitToBranch").mockImplementation(async () => {
+			events.push("commit");
+			return { branchName: `omp/task/${id}`, baseSha: "base", rootPatch: "", nestedPatches: [] };
+		});
+		let hook: (() => Promise<void>) | undefined;
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async options => {
+			hook = options.onRelease;
+			return { ...result, exitCode: 1, error: "boom" };
+		});
+
+		await runIsolatedSubprocess({
+			baseOptions: executorOptions(id, { cwd: "/repo" }),
+			context: { repoRoot: "/repo" },
+			openWorkspace: nativeWorkspace(undefined),
+			agentId: id,
+			mergeMode: "branch",
+			artifactsDir,
+			buildFailureResult: error => ({ ...result, exitCode: 1, error: String(error) }),
+		});
+
+		expect(events).toEqual(["commit", "cleanup"]);
+		await hook?.();
+		expect(commitSpy).toHaveBeenCalledTimes(1);
+		expect(cleanupSpy).toHaveBeenCalledTimes(1);
+	});
 });

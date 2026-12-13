@@ -22,7 +22,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type * as natives from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { postmortem, prompt } from "@oh-my-pi/pi-utils";
+import { logger, postmortem, prompt } from "@oh-my-pi/pi-utils";
 import isolationErrorTemplate from "../prompts/tools/isolation-error.md" with { type: "text" };
 import isolationSummaryTemplate from "../prompts/tools/isolation-summary.md" with { type: "text" };
 import {
@@ -741,17 +741,31 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		/** The workspace cleanup this `finally` hands on past the run's deferred executor cleanup. */
 		let lateCleanup: Promise<void> | undefined;
 		try {
+			// A live adoption leaves cleanup to the lifecycle hook. Without one the hook
+			// may not have started yet (an adopt during a dispose releases at once) or
+			// the global manager may have changed, so a kept-alive run captures here
+			// first; a later hook joins the same memoised capture and loses nothing.
+			const keptAlive = opts.baseOptions.keepAlive !== false;
 			if (
 				workspace &&
 				!retainWorkspace &&
 				!releasePromise &&
-				!(opts.baseOptions.keepAlive !== false && AgentLifecycleManager.global().has(opts.agentId))
+				!(keptAlive && AgentLifecycleManager.global().has(opts.agentId))
 			) {
+				const finish = keptAlive ? releaseIsolation : cleanupHandle;
 				if (deferredCleanup) {
-					lateCleanup = deferredCleanup.then(cleanupHandle);
+					lateCleanup = deferredCleanup.then(finish);
 					trackLateCleanup(lateCleanup, {
 						agentId: opts.agentId,
 						resource: "isolation",
+					});
+				} else if (keptAlive) {
+					// A failed capture retains the workspace and rejects the memoised release; the run's result stands.
+					await releaseIsolation().catch(err => {
+						logger.warn("Isolated run capture failed", {
+							agentId: opts.agentId,
+							error: err instanceof Error ? err.message : String(err),
+						});
 					});
 				} else {
 					await cleanupHandle();

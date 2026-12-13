@@ -125,15 +125,6 @@ interface AdoptedAgent {
 	onRelease?: (wait?: AbortSignal) => Promise<void>;
 	onReviverDropped?: () => void;
 	timer?: NodeJS.Timeout;
-	/**
-	 * The teardown hold: set while a release a dispose started (its sweep, or an adopt landing after it) runs the
-	 * hook. The adoption stays in the map until the hook settles so {@link AgentLifecycleApi.has} keeps answering
-	 * true: a disposing manager stays the global one until its latest dispose ends, so an isolation run still
-	 * finishing asks it, and must not delete the workspace before the hook captures it. Safe to hold because a
-	 * disposed manager refuses revivals and no longer hears registry events. Every other release drops the
-	 * adoption at its start. A second release, a park and a later sweep leave a held adoption to its release.
-	 */
-	releasing?: true;
 }
 
 /** Fire (at most once) the adoption's reviver-dropped hook. */
@@ -376,7 +367,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 */
 	forgetReviver(id: string, revive: AgentReviver): boolean {
 		const adopted = this.#adopted.get(id);
-		if (!adopted || adopted.revive !== revive) return false;
+		if (adopted?.revive !== revive) return false;
 		clearTimeout(adopted.timer);
 		adopted.timer = undefined;
 		adopted.revive = undefined;
@@ -463,7 +454,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		if (existing) return existing.promise;
 
 		const adopted = this.#adopted.get(id);
-		if (!adopted || adopted.releasing) return;
+		if (!adopted) return;
 		const ref = this.#registry.get(id);
 		if (!ref || adopted.ref !== ref) return;
 		const session = ref.session;
@@ -732,8 +723,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			// A failed cold revive (stale ctx, missing cwd, bad MCP) must not leave a
 			// poisoned reviver stuck in #adopted — drop it so a later ensureLive
 			// rebuilds via the factory (which may have fresher context by then).
-			// A release that started meanwhile owns the entry and its hook.
-			if (coldAdopted && this.#adopted.get(id) === adoption && !adoption.releasing) {
+			if (coldAdopted && this.#adopted.get(id) === adoption) {
 				if (prior) this.#adopted.set(id, prior);
 				else this.#adopted.delete(id);
 			}
@@ -757,24 +747,12 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 * reopens the transcript.
 	 */
 	async release(id: string, expected?: AgentRefExpectation, options?: AgentReleaseOptions): Promise<boolean> {
-		return this.#release(id, expected, options, false);
-	}
-
-	async #release(
-		id: string,
-		expected: AgentRefExpectation | undefined,
-		options: AgentReleaseOptions | undefined,
-		teardown: boolean,
-	): Promise<boolean> {
 		const adopted = this.#adopted.get(id);
 		const current = this.#registry.get(id);
 		const currentMatches =
 			current && (expected === undefined || current === expected || current.session === expected);
-		// An adoption another release is ending is that release's: a second one would only find its ref gone.
 		const adoptedMatches =
-			adopted &&
-			!adopted.releasing &&
-			(expected === undefined || adopted.ref === expected || adopted.ref.session === expected);
+			adopted && (expected === undefined || adopted.ref === expected || adopted.ref.session === expected);
 		const ref = currentMatches ? current : adoptedMatches ? adopted.ref : undefined;
 		if (!ref) return false;
 
@@ -788,7 +766,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		}
 		fence[kind]++;
 		try {
-			await this.#releaseRef(id, ref, adopted, options, teardown);
+			await this.#releaseRef(id, ref, adopted, options);
 			return true;
 		} finally {
 			fence[kind]--;
@@ -801,17 +779,12 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		ref: AgentRef,
 		adopted: AdoptedAgent | undefined,
 		options: AgentReleaseOptions | undefined,
-		teardown: boolean,
 	): Promise<void> {
-		// A second release of an adoption another release is already ending leaves its hook to that one.
-		const owned = adopted?.ref === ref && !adopted.releasing ? adopted : undefined;
-		const onRelease = owned?.onRelease;
-		if (owned) {
-			clearTimeout(owned.timer);
-			owned.timer = undefined;
-			dropReviver(owned);
-			if (teardown && onRelease) owned.releasing = true;
-			else this.#adopted.delete(id);
+		const onRelease = adopted && adopted.ref === ref ? adopted.onRelease : undefined;
+		if (adopted?.ref === ref) {
+			clearTimeout(adopted.timer);
+			this.#adopted.delete(id);
+			dropReviver(adopted);
 		}
 
 		const park = this.#parks.get(id);
@@ -859,13 +832,12 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					error: String(error),
 				});
 			}
-			if (owned?.releasing && this.#adopted.get(id) === owned) this.#adopted.delete(id);
 		}
 		if (!options?.tombstone) this.#registry.unregister(id, ref);
 	}
 
 	#releaseForTeardown(id: string, options: AgentReleaseOptions | undefined): Promise<void> {
-		const release: Promise<void> = this.#release(id, undefined, options, true)
+		const release: Promise<void> = this.release(id, undefined, options)
 			.then(() => {})
 			.finally(() => this.#teardownReleases.delete(release));
 		this.#teardownReleases.set(release, id);
@@ -880,9 +852,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		this.#unsubscribe?.();
 		this.#disposed = true;
 		this.#unsubscribe = undefined;
-		// A held adoption has its teardown release in flight; a second one would dispose its session again.
-		const adoptedIds = [...this.#adopted].filter(([, adopted]) => !adopted.releasing).map(([id]) => id);
-		const ids = [...new Set([...adoptedIds, ...this.#parks.keys()])];
+		const ids = [...new Set([...this.#adopted.keys(), ...this.#parks.keys()])];
 		// A turn still running (a revived or woken agent) is cut off by this
 		// teardown, not stopped: its session records a process exit, so
 		// `omp --restore` goes on with it.
@@ -916,10 +886,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		this.#revivals.clear();
 		this.#parks.clear();
 		this.#persistedReviverFactory = undefined;
-		// Only the dispose with the latest deadline retires the global: until then, held adoptions are still asked here.
-		if (AgentLifecycleManager.#global === this && deadlineAt === this.#teardownAt) {
-			AgentLifecycleManager.#global = undefined;
-		}
+		if (AgentLifecycleManager.#global === this) AgentLifecycleManager.#global = undefined;
 	}
 
 	async #revive(id: string, revive: AgentReviver, ref: AgentRef, adopted: AdoptedAgent): Promise<AgentSessionHandle> {
