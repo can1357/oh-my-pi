@@ -93,7 +93,11 @@ import { noteClaudeCacheActivity } from "@oh-my-pi/pi-ai/providers/anthropic-cac
 import { prewarmModelConnection } from "@oh-my-pi/pi-ai/providers/connection-prewarm";
 import { resetOpenAICodexHistoryAfterCompaction } from "@oh-my-pi/pi-ai/providers/openai-codex-state";
 import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-messages";
-import { markPerCallContextMessage } from "@oh-my-pi/pi-ai/utils/block-symbols";
+import {
+	isSideRequestStart,
+	markPerCallContextMessage,
+	markSideRequestStart,
+} from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { presentNarrationAsAnswer } from "@oh-my-pi/pi-ai/utils/narration";
 import { toolWireSchema } from "@oh-my-pi/pi-ai/utils/schema";
 import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy";
@@ -294,12 +298,7 @@ import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings"
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
 import { flushSharpshooterExtraction } from "../sharpshooter/extract";
 import { toolReadsSkillUris } from "../system-prompt";
-import {
-	AUTO_THINKING,
-	parseConfiguredThinkingLevel,
-	shouldDisableReasoning,
-	toReasoningEffort,
-} from "../thinking/levels";
+import { AUTO_THINKING, parseConfiguredThinkingLevel, shouldDisableReasoning } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
 import type { ImageAttachmentEntry, ToolSession } from "../tools";
@@ -590,6 +589,7 @@ import {
 	promptTokensOf,
 	resolvePromptCacheTier,
 } from "./cache-warmer";
+import type { PersistentThinking } from "./persistent-thinking";
 import { type ObservedPromptCacheEntry, promptCacheStatus } from "./prompt-cache-status";
 import { PromptFollowUps } from "./prompt-follow-ups";
 import type { PromptCacheStatus } from "../modes/view-model/status-line/host";
@@ -728,7 +728,8 @@ import {
 import { cfgInterruptMode } from "../modes/settings";
 import { cfgFollowUpMode } from "../modes/settings";
 import { cfgSteeringMode } from "../modes/settings";
-import { cfgDisabledProviders, cfgModelRoles } from "../config/model-settings";
+import { cfgDisabledProviders, cfgModelRoles, type SessionModelPreset } from "../config/model-settings";
+import { sameSessionModelPreset } from "../config/model-presets";
 import { cfgEvalJs, cfgEvalPy, cfgEvalToolsEnabled, cfgEvalWorkpoolFreshAgents } from "../eval/settings";
 import { cfgExtensions, type SkillsSettings } from "../extensibility/settings";
 import {
@@ -1659,6 +1660,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#lazyContextRefreshed = new Set<string>();
 	#onSseEvent: SimpleStreamOptions["onSseEvent"] | undefined;
+	readonly #persistentThinking?: PersistentThinking;
 	#sideStreamFn: StreamFn;
 	#disconnectOwnedMcpManager: (() => Promise<void>) | undefined;
 	#reloadOwnedMcpServers: (() => Promise<MCPLoadResult | undefined>) | undefined;
@@ -3084,16 +3086,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#autoTitle = config.autoTitle === true;
 		this.#showsTitle = this.#autoTitle || config.showsTitle === true;
 		this.#transformContext = config.transformContext ?? (messages => messages);
-		const sideStreamFn = config.sideStreamFn ?? streamSimple;
-		// Side requests over this history (native compaction, handoff) send it as
-		// the live turns do: once this session leaves other models' reasoning out,
-		// so do they.
-		this.#sideStreamFn = (model, context, options) =>
-			sideStreamFn(
-				model,
-				context,
-				this.#recovery.omitsDemotedReasoning(model) ? { ...options, omitDemotedReasoning: true } : options,
-			);
+		this.#persistentThinking = config.persistentThinking;
+		this.#sideStreamFn = config.sideStreamFn ?? streamSimple;
 		this.#onPayload = config.onPayload;
 		this.rawSseDebugBuffer = config.rawSseDebugBuffer ?? new RawSseDebugBuffer();
 		// Avoid wrapping in an `async` closure when no user callback is configured: the
@@ -3748,12 +3742,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (!isDateCwdReminderControl(live.messages[cut]!)) counted++;
 				}
 				const messages =
-					config.persistentThinking?.replayPrefix(live.messages, cut, model) ?? live.messages.slice(0, cut);
+					this.#persistentThinking?.replayPrefix(live.messages, cut, model) ?? live.messages.slice(0, cut);
 				return { ...live, messages };
 			},
 			obfuscateTextForProvider: text => this.#obfuscateTextForProvider(text),
 			obfuscatePreparationForProvider: preparation => this.#obfuscatePreparationForProvider(preparation),
 			getPromptCacheKeyForModel: model => this.getPromptCacheKeyForModel(model),
+			conversationReasoningPolicy: model => this.conversationReasoningPolicy(model),
 			closeCodexProviderSessionsForHistoryRewrite: () => this.#closeCodexProviderSessionsForHistoryRewrite(),
 			resetCodexProviderAfterCompaction: compaction => this.#resetCodexProviderAfterCompaction(compaction),
 			resetPlanReference: () => {
@@ -3826,12 +3821,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			obfuscator: () => this.#obfuscator,
 			thinkingLevel: () => this.thinkingLevel,
 			sessionId: () => this.sessionId,
-			getPromptCacheKeyForModel: model => this.getPromptCacheKeyForModel(model),
-			baseSystemPrompt: () => this.#tools.baseSystemPrompt,
 			obfuscateTextForProvider: text => this.#obfuscateTextForProvider(text),
 			convertMessagesToLlm: (messages, signal, model) => this.convertMessagesToLlm(messages, signal, model),
-			prepareSimpleStreamOptions: (options, provider) => this.prepareSimpleStreamOptions(options, provider),
-			effectiveServiceTier: model => this.#models.effectiveServiceTier(model),
+			sideRequestOptions: (model, sessionId, request) => this.sideRequestOptions(model, sessionId, request),
+			prepareConversationRequest: (model, context, options) =>
+				this.prepareConversationRequest(model, context, options),
+			releaseSideSession: sessionId => this.releaseSideSession(sessionId),
 		};
 		this.#handoff = new SessionHandoff(handoffHost);
 
@@ -3845,6 +3840,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Re-evaluate append-only context mode when the setting changes at runtime.
 		cfgProviderAppendOnlyContext.listen(this, () => this.#syncAppendOnlyContext(this.model));
 		cfgModelRoles.listen(this, () => this.#advisors.reconcileModelRoles());
+		// A role or thinking edit `/settings` or `cfg://` made to this session's preset: record it for a resume.
+		this.addDisposer(this.settings.onSessionModelPresetEdit(() => this.#recordModelPreset()));
 		// Re-derive the active model's effective context window when the
 		// extended-context setting flips at runtime, or a per-model compaction
 		// point moves past (or back inside) a standard window or is switched on/off: the registry
@@ -7999,6 +7996,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (notifyChange) this.#notifySessionChangeCallbacks();
 		}
 		const sid = this.#activeProviderSessionId(sessionId);
+		// A fork continues the transcript under the new id; Persistent controls a rewritten
+		// history no longer anchors are dropped on the next request.
+		this.#persistentThinking?.rekey(this.agent.sessionId, sid);
 		this.agent.sessionId = sid;
 		this.agent.setMetadataResolver((provider: string) =>
 			buildSessionMetadata(sid, provider, this.#modelRegistry.authStorage),
@@ -14767,6 +14767,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Record the live model preset when the session file's active branch holds another one. Being on
+	 * none is recorded once the branch has recorded a preset, or with `left` (the session left its
+	 * preset), so a resume does not put it on the configured default.
+	 */
+	#recordModelPreset(left = false): void {
+		if (this.#agentKind !== "main") return;
+		const preset = this.settings.sessionModelPreset;
+		const recorded = this.sessionManager.getModelPreset();
+		// Never recording a preset and recording none differ: only the latter keeps a resume off the default.
+		const recordNone = left && recorded === undefined;
+		if (sameSessionModelPreset(preset, recorded) && !recordNone) return;
+		this.sessionManager.appendModelPreset(preset ?? null);
+	}
+
+	/**
 	 * Start a new session, optionally with initial messages and parent tracking.
 	 * Clears all messages and starts a new session.
 	 * Listeners are preserved and will continue receiving events.
@@ -14886,6 +14901,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			this.sessionManager.appendThinkingLevelChange(this.thinkingLevel, this.configuredThinkingLevel());
 			this.sessionManager.appendServiceTierChange(this.#models.serviceTierEntry());
+			this.#recordModelPreset();
 
 			this.#todo.resetCycle();
 			this.#scheduledPrompts.reload();
@@ -15339,6 +15355,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Lists available models after applying the configured enabled-model filter; see {@link ModelControls.getAvailableModels}. */
 	getAvailableModels(roleLookup?: ModelRoleLookup): Model[] {
 		return this.#models.getAvailableModels(roleLookup);
+	}
+
+	/**
+	 * Put this session on a model preset, with role edits of its own or none, and record it in the
+	 * session file, so a resume restores it.
+	 */
+	setModelPreset(preset: SessionModelPreset | undefined): void {
+		this.settings.setSessionModelPreset(preset);
+		this.#recordModelPreset(preset === undefined);
 	}
 
 	/** Selects the session thinking level and optionally persists it as the default. */
@@ -15796,6 +15821,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.sessionManager.branchWithSummary(null, report, { startedAt: checkpointState.startedAt });
 			}
 		});
+		// The cut branch may hold the live preset's entry: record it where the session now continues.
+		this.#recordModelPreset();
 
 		const rewoundAt = new Date().toISOString();
 		const details = { report, startedAt: checkpointState.startedAt, rewoundAt };
@@ -16521,6 +16548,112 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Shape a request that sends this conversation's prefix: every main-loop turn, and every side
+	 * request replaying it (ephemeral turns, handoff, auto-learn capture). Conversation-level request
+	 * policy lives only here, so all of them send the same reasoning parameters, cache key, and
+	 * turn-local controls, which providers key prompt caches on.
+	 *
+	 * A request whose `parentSessionId` names another session is a side request: it replays the
+	 * Persistent controls already sent, up to its first own message ({@link markSideRequestStart}),
+	 * and leaves the main clock alone. Main turns advance them.
+	 */
+	prepareConversationRequest(
+		model: Model,
+		context: Context,
+		options: SimpleStreamOptions,
+	): { context: Context; options: SimpleStreamOptions } {
+		const policy = this.conversationReasoningPolicy(model);
+		const prepared: SimpleStreamOptions = {
+			...options,
+			promptCacheKey: options.promptCacheKey ?? this.getPromptCacheKeyForModel(model),
+			forceReasoningOff: policy.forceReasoningOff || options.forceReasoningOff,
+			omitDemotedReasoning: policy.omitDemotedReasoning || options.omitDemotedReasoning,
+		};
+		const persistent = this.#persistentThinking;
+		if (!persistent) return { context, options: prepared };
+		const parent = prepared.parentSessionId;
+		return {
+			context:
+				parent === undefined || parent === prepared.sessionId
+					? persistent.transform(context, model, prepared, this.#runStartedAt)
+					: persistent.replaySideTurn(context, context.messages.findIndex(isSideRequestStart), model, parent),
+			options: prepared,
+		};
+	}
+
+	/** Persistent-mode controls the main turns send; a clone of this conversation starts from them. */
+	get persistentThinking(): PersistentThinking | undefined {
+		return this.#persistentThinking;
+	}
+
+	/**
+	 * Base options for a side request replaying this conversation under its own `sessionId`: the main
+	 * loop's conversation options (reasoning, sampling, provider state), routed to the main
+	 * conversation's prompt cache, plus the caller's request-specific `request` fields (its signal reaches
+	 * the session's payload and response hooks). Pass the result through
+	 * {@link prepareConversationRequest}; release the side session with {@link releaseSideSession}.
+	 */
+	sideRequestOptions(model: Model, sessionId: string, request?: SimpleStreamOptions): SimpleStreamOptions {
+		const parentSessionId = this.sessionId;
+		return this.prepareSimpleStreamOptions(
+			{
+				...this.agent.conversationStreamOptions(),
+				apiKey: this.#modelRegistry.resolver(model, parentSessionId),
+				// Side requests must not share OpenAI/Codex append-only conversation state with the
+				// main turn (IRC and /btw can run while it is mid-tool-call): routing stays their own.
+				sessionId,
+				// Cache affinity and request controls (OpenAI effort updates) follow the main
+				// conversation, so the side request keeps its cached prefix.
+				parentSessionId,
+				promptCacheKey: this.sidePromptCacheKey(model),
+				preferWebsockets: resolveWebsocketPreference(this.settings, model),
+				serviceTier: this.#models.effectiveServiceTier(model),
+				...request,
+			},
+			model.provider,
+		);
+	}
+
+	/**
+	 * The main conversation's prompt cache key, named explicitly: the main loop's key falls back to its
+	 * own session id on the wire, which a request under another session id does not carry.
+	 */
+	sidePromptCacheKey(model: Model): string | undefined {
+		return this.getPromptCacheKeyForModel(model) ?? this.agent.sessionId;
+	}
+
+	/** Drop the provider state a side request kept under its own session id. */
+	releaseSideSession(sessionId: string): void {
+		for (const [providerKey, state] of this.#providerSessionState) {
+			try {
+				state.releaseSession?.(sessionId);
+			} catch (error) {
+				logger.warn("Failed to release side request provider state", { providerKey, error: String(error) });
+			}
+		}
+	}
+
+	/**
+	 * Reasoning switches every request replaying this conversation on `model` sends. Requests built
+	 * outside {@link prepareConversationRequest} (native compaction re-issuing the turn) read them here.
+	 */
+	conversationReasoningPolicy(model: Model): { forceReasoningOff: boolean; omitDemotedReasoning: boolean } {
+		return {
+			forceReasoningOff: this.#forcesReasoningOff(model),
+			omitDemotedReasoning: this.omitsDemotedReasoning(model),
+		};
+	}
+
+	/** Whether native reasoning is forced off on `model` because the `think` scratchpad replaces it. */
+	#forcesReasoningOff(model: Model): boolean {
+		return (
+			cfgExternalThinking.get(this.settings) &&
+			this.agent.state.tools.some(tool => tool.name === "think") &&
+			supportsExternalThinking(model)
+		);
+	}
+
+	/**
 	 * Whether {@link runEphemeralTurn} would honor a `maxTokens` cap on the current model without
 	 * otherwise changing the request. On budget-thinking models a cap forces thinking off; when the
 	 * session thinks, that changes the thinking parameters, which providers key their prompt caches
@@ -16530,7 +16663,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const model = this.model;
 		if (!model || ephemeralMaxTokensRejection(model)) return false;
 		const budgetThinking = model.thinking?.mode === "budget" || model.thinking?.mode === "anthropic-budget-effort";
-		return !budgetThinking || shouldDisableReasoning(this.thinkingLevel);
+		return !budgetThinking || shouldDisableReasoning(this.thinkingLevel) || this.#forcesReasoningOff(model);
 	}
 
 	/**
@@ -16602,7 +16735,30 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const snapshot = this.#buildEphemeralSnapshot(args.promptText, history, promptImages, args.conversationKey);
 		const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal, model);
 		assertEphemeralTurnReady();
-		const sideContext = await this.agent.buildSideRequestContext(llmMessages, undefined, args.signal);
+		const builtContext = await this.agent.buildSideRequestContext(llmMessages, undefined, args.signal);
+		// `AssistantMessageEventStream` has no iterator-return cancellation hook, so
+		// throwing out of the consumer loop below (a rejected `onTextDelta` delivery,
+		// an `error` event) would leave the transport streaming: still burning
+		// inference and queueing output nobody reads. Abort the request ourselves when
+		// we stop consuming it, without touching the caller's signal.
+		const streamAbort = new AbortController();
+		const sideSessionId = args.conversationKey
+			? `${cacheSessionId}:side:conversation:${args.conversationKey}`
+			: `${cacheSessionId}:side:${Snowflake.next()}`;
+		// Serialized BTW follow-ups reuse a topic-specific lineage; standalone side
+		// requests retain their unique request lineage.
+		const { context: sideContext, options } = this.prepareConversationRequest(
+			model,
+			builtContext,
+			this.sideRequestOptions(model, sideSessionId, {
+				minimizeEffort: args.minimizeEffort,
+				// Budget-thinking transports can raise explicit caps to make room for their
+				// default thinking budget. A side turn's cap is a hard resource boundary.
+				disableReasoning: this.agent.state.disableReasoning || cappedBudgetThinking,
+				maxTokens: args.maxTokens,
+				signal: args.signal ? AbortSignal.any([args.signal, streamAbort.signal]) : streamAbort.signal,
+			}),
+		);
 		const toolHistory = sideContext.messages.some(
 			message =>
 				message.role === "toolResult" ||
@@ -16626,43 +16782,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		) {
 			throw new Error(`Ephemeral turn context exceeds the configured ${args.maxContextBytes}-byte limit.`);
 		}
-		// `AssistantMessageEventStream` has no iterator-return cancellation hook, so
-		// throwing out of the consumer loop below (a rejected `onTextDelta` delivery,
-		// an `error` event) would leave the transport streaming: still burning
-		// inference and queueing output nobody reads. Abort the request ourselves when
-		// we stop consuming it, without touching the caller's signal.
-		const streamAbort = new AbortController();
-		const sideSessionId = args.conversationKey
-			? `${cacheSessionId}:side:conversation:${args.conversationKey}`
-			: `${cacheSessionId}:side:${Snowflake.next()}`;
-		const options = this.prepareSimpleStreamOptions(
-			{
-				apiKey: this.#modelRegistry.resolver(model, cacheSessionId),
-				// Side-channel turns must not share OpenAI/Codex append-only
-				// conversation state with the main agent turn: IRC and /btw can run
-				// while the main turn is mid-tool-call. Keep the prompt-cache key
-				// stable, but isolate provider routing from the main conversation.
-				// Serialized BTW follow-ups reuse a topic-specific lineage; standalone
-				// side requests retain their unique request lineage.
-				sessionId: sideSessionId,
-				// Request controls (OpenAI effort updates) still replay the main
-				// conversation's, so the side request keeps its cached prefix.
-				parentSessionId: cacheSessionId,
-				promptCacheKey: this.getPromptCacheKeyForModel(model) ?? this.agent.sessionId,
-				preferWebsockets: resolveWebsocketPreference(this.settings, model),
-				providerSessionState: this.#providerSessionState,
-				reasoning: toReasoningEffort(this.thinkingLevel),
-				minimizeEffort: args.minimizeEffort,
-				// Budget-thinking transports can raise explicit caps to make room for their
-				// default thinking budget. A side turn's cap is a hard resource boundary.
-				disableReasoning: shouldDisableReasoning(this.thinkingLevel) || cappedBudgetThinking,
-				hideThinkingSummary: this.agent.hideThinkingSummary,
-				serviceTier: this.#models.effectiveServiceTier(model),
-				maxTokens: args.maxTokens,
-				signal: args.signal ? AbortSignal.any([args.signal, streamAbort.signal]) : streamAbort.signal,
-			},
-			model.provider,
-		);
 
 		if (args.tools === false) options.toolChoice = "none";
 
@@ -16720,15 +16839,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			streamAbort.abort();
 			throw obfuscateProviderError(this.#obfuscator, error);
 		} finally {
-			if (!args.conversationKey) {
-				for (const [providerKey, state] of this.#providerSessionState) {
-					try {
-						state.releaseSession?.(sideSessionId);
-					} catch (error) {
-						logger.warn("Failed to release side request provider state", { providerKey, error: String(error) });
-					}
-				}
-			}
+			if (!args.conversationKey) this.releaseSideSession(sideSessionId);
 		}
 
 		if (!assistantMessage) {
@@ -16808,6 +16919,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			timestamp: Date.now(),
 		};
 		markPerCallContextMessage(reminder);
+		// Explicit boundary: keyed side history after it is not all marked per-call.
+		markSideRequestStart(reminder);
 		messages.push(reminder);
 		if (history?.length) {
 			// Detach before the conversion pipeline can await or mutate caller-owned messages.
@@ -16940,6 +17053,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousAutoThinking = this.isAutoThinking;
 		const previousAutoResolvedLevel = this.autoResolvedThinkingLevel();
 		const previousServiceTierByFamily = this.serviceTierByFamily;
+		const previousModelPreset = this.settings.sessionModelPreset;
 		const previousTools = [...this.agent.state.tools];
 		const previousBaseSystemPrompt = this.#tools.baseSystemPrompt;
 		const previousSystemPromptSources = this.#tools.systemPromptSources;
@@ -17024,6 +17138,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#syncAgentSessionId(undefined, false);
 			this.#memory.rekeyForCurrentSessionId();
 
+			// The target's own model preset decides its roles; one recorded before presets keeps the live one.
+			if (this.#agentKind === "main") {
+				const recorded = this.sessionManager.getModelPreset();
+				this.settings.setSessionModelPreset(recorded === undefined ? previousModelPreset : (recorded ?? undefined));
+			}
 			let sessionContext = this.buildDisplaySessionContext();
 			// Resolve the target's model before announcing the switch, so an
 			// unrestorable one rolls back before any hook sees the target session.
@@ -17218,6 +17337,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#recordActivation();
 				this.#releasePersistedBrowserTabs();
 			}
+			this.#recordModelPreset();
 			// Last, after every step that can throw (`onModelFallback` included): a throw before this
 			// point rolls back in the catch below, which restores the outgoing claim.
 			if (claimTaken) this.sessionManager.commitSessionClaim(previousSessionClaim);
@@ -17283,6 +17403,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			this.#models.restoreThinkingSnapshot(previousThinkingLevel, previousAutoThinking, previousAutoResolvedLevel);
 			this.#models.restoreServiceTiers(previousServiceTierByFamily);
+			if (this.settings.sessionModelPreset !== previousModelPreset) {
+				this.settings.setSessionModelPreset(previousModelPreset);
+			}
 			if (modelRolledBack) {
 				this.#emit({ type: "model_changed" });
 			}
@@ -17487,6 +17610,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
 				this.#recordActivation();
+				this.#recordModelPreset();
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();
 				sessionTransitioned = true;
@@ -18005,6 +18129,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} finally {
 			this.#bash.finishSessionTransition(bashTransition, branchTransitioned);
 		}
+		// The live preset stays across the move: record it where the branch now continues, so a resume restores it.
+		this.#recordModelPreset();
 
 		// Update agent state — build display context to populate agent messages.
 		const stateContext = this.sessionManager.buildSessionContext({

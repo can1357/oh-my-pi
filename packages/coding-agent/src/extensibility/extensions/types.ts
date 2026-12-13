@@ -186,6 +186,8 @@ export interface ExtensionUISelectOption {
 
 export type ExtensionUISelectItem = string | ExtensionUISelectOption;
 
+import type { ExtensionUISearchSource } from "./search-select";
+
 import type {
 	ExtensionAskDialogQuestion,
 	ExtensionAskDialogResult,
@@ -430,6 +432,18 @@ export interface ExtensionUIContext {
 		options: ExtensionUISelectItem[],
 		dialogOptions?: ExtensionUIDialogOptions,
 	): Promise<string | undefined>;
+
+	/**
+	 * Show a selector over options `source` fetches as the user types, with paging, and resolve the picked
+	 * item's value. Absent on hosts that cannot redraw an open list; call {@link searchSelect} from
+	 * `./search-select`, which falls back to `select` and `input` there. A countdown (`timeout`) is not honored:
+	 * the selector waits for the user.
+	 */
+	searchSelect?<T>(
+		title: string,
+		source: ExtensionUISearchSource<T>,
+		dialogOptions?: ExtensionUIDialogOptions,
+	): Promise<T | undefined>;
 
 	/** Show a confirmation dialog. */
 	confirm(title: string, message: string, dialogOptions?: ExtensionUIDialogOptions): Promise<boolean>;

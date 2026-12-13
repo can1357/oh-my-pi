@@ -25,11 +25,9 @@ import {
 	findActiveModelPreset,
 	formatModelPresetSwitch,
 	getModelPresetNames,
-	isCleanModelPresetSwitch,
 	isValidModelPresetName,
 	type ModelPresetSession,
-	modelPresetSaveOutcome,
-	saveModelPreset,
+	saveSessionModelPreset,
 } from "../config/model-presets";
 import { describeLoopCondition } from "../modes/loop-condition";
 import { describeLoopLimitRuntime } from "../modes/loop-limit";
@@ -718,12 +716,13 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 		icon: "model",
 		description: "Save and switch model presets (role models + thinking level)",
 		acpDescription: "Manage model presets",
-		acpInputHint: "[list|save|switch|delete] [name]",
-		inlineHint: "[save|switch|delete|list] [name]",
+		acpInputHint: "[list|save|switch|clear|delete] [name]",
+		inlineHint: "[save|switch|clear|delete|list] [name]",
 		subcommands: subcommands({
 			list: "List saved presets",
 			save: ["Save the current role models and thinking level", "<name>"],
 			switch: ["Apply a saved preset", "<name>"],
+			clear: "Leave the current preset for the configured role models",
 			delete: ["Delete a saved preset", "<name>"],
 		}),
 		allowArgs: true,
@@ -749,10 +748,12 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 					return;
 				}
 				const active = findActiveModelPreset(ctx.settings);
+				// Preset names never hold spaces or parentheses, so this entry cannot collide with one.
+				const options = ctx.settings.sessionModelPreset ? [...names, NO_PRESET_OPTION] : names;
 				// Opens on the preset in use; typing filters, as in the other pickers.
 				const picked = await ctx.showHookSelector(
 					"Switch to model preset",
-					names,
+					options,
 					{
 						initialIndex: active === undefined ? undefined : Math.max(0, names.indexOf(active)),
 						searchable: true,
@@ -760,7 +761,7 @@ export const BUILTIN_MODE_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 					{ kind: "user" },
 				);
 				if (picked === undefined) return;
-				args = `switch ${picked}`;
+				args = picked === NO_PRESET_OPTION ? "clear" : `switch ${picked}`;
 			}
 			const outcome = await runPresetsCommand(args, ctx.settings, ctx.session);
 			if (outcome.switched) {
@@ -873,6 +874,7 @@ function formatSamplingParameter(name: string, value: number | undefined): strin
 }
 
 const NO_PRESETS_MESSAGE = "No model presets saved. Use /modelpreset save <name> to create one.";
+const NO_PRESET_OPTION = "(no preset: configured role models)";
 
 interface PresetsCommandOutcome {
 	message: string;
@@ -895,22 +897,34 @@ async function runPresetsCommand(
 		const names = getModelPresetNames(settings);
 		return { message: names.length > 0 ? `Model presets: ${names.join(", ")}` : NO_PRESETS_MESSAGE };
 	}
+	if (sub === "clear") {
+		if (name) return { message: "Usage: /modelpreset clear", usage: true };
+		const result = await applyModelPreset(settings, session, undefined);
+		return {
+			message: formatModelPresetSwitch(undefined, result),
+			failed: result.kind !== "switched",
+			switched: result.kind === "switched",
+			changedConfig: result.kind === "switched" || result.kind === "failed",
+		};
+	}
 	if (sub !== "save" && sub !== "switch" && sub !== "delete") {
-		return { message: "Usage: /modelpreset [list | save <name> | switch <name> | delete <name>]", usage: true };
+		return {
+			message: "Usage: /modelpreset [list | save <name> | switch <name> | clear | delete <name>]",
+			usage: true,
+		};
 	}
 	if (!name) return { message: `Usage: /modelpreset ${sub} <name>`, usage: true };
 	if (sub === "save") {
 		if (!isValidModelPresetName(name)) {
 			return { message: `Invalid preset name "${name}": use a letter, then letters, digits, - or _`, usage: true };
 		}
-		saveModelPreset(settings, name);
-		return { ...modelPresetSaveOutcome(settings, name), changedConfig: true };
+		return { ...saveSessionModelPreset(settings, session, name), changedConfig: true };
 	}
 	if (sub === "switch") {
 		const result = await applyModelPreset(settings, session, name);
 		return {
 			message: formatModelPresetSwitch(name, result),
-			failed: !isCleanModelPresetSwitch(result),
+			failed: result.kind !== "switched",
 			switched: result.kind === "switched",
 			changedConfig: result.kind === "switched" || result.kind === "failed",
 		};
