@@ -5,6 +5,7 @@
 ### Fixed
 
 - Dialogs that give their keys to a list or field inside them no longer stop responding when that part is redrawn, e.g. `/mcp add <name>` after picking a transport, or the Agent Hub transcript viewer after its agent goes away ([#22844](https://github.com/can1357/oh-my-pi/pull/22844) by [@JustasMasiulis](https://github.com/JustasMasiulis))
+- Repeating a prompt now repairs a damaged history index that could prevent the prompt from being saved ([#22818](https://github.com/can1357/oh-my-pi/pull/22818) by [@metaphoric-dev](https://github.com/metaphoric-dev)).
 
 ## [19.6.1] - 2026-12-14
 
@@ -53,7 +54,6 @@
 - Retrying a failed tool batch or cutting a failed turn after switching model presets no longer makes a later resume restore the old preset.
 - An SDK settings overlay bound to its own model preset no longer inherits roles from the parent session's preset that its preset leaves out.
 - SDK sessions created without `settings` each get their own settings, so switching the model preset in one no longer switches it in the others.
-- Repeating a prompt now repairs a damaged history index that could prevent the prompt from being saved.
 - A bash command that prints binary data such as a PNG to stdout no longer attaches tiny bogus `omp-image-*.png` images to its result ([#22744](https://github.com/can1357/oh-my-pi/issues/22744))
 - `/precise` now checks for changes to running sessions, services, user data or version history before acting on a predicted follow-up.
 - Viewing a `/tan` tangent no longer shows its own card at the end of its transcript
