@@ -4,10 +4,7 @@
 
 ### Fixed
 
-- A provider request whose transport error points back at itself now ends with that error instead of hanging ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
-- A provider request whose error hides its response headers behind a failing lookup now ends with that error instead of hanging ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 - Built-in provider streams now report the cancellation reason a caller supplied (such as "Interrupted by user") instead of a generic abort message; a bare cancellation still reports `Request was aborted` ([#20644](https://github.com/can1357/oh-my-pi/pull/20644) by [@eggpeat](https://github.com/eggpeat))
-- A cancelled request now keeps a provider HTTP status carried on the abort error, instead of dropping it and looking like a plain cancellation ([#N](https://github.com/can1357/oh-my-pi/pull/N) by [@eggpeat](https://github.com/eggpeat))
 - A transient error carrying `x-should-retry: false` now goes straight to the fallback chain (or ends the turn) instead of being retried on the same model ([#22735](https://github.com/can1357/oh-my-pi/issues/22735))
 
 ## [19.6.0] - 2026-12-12

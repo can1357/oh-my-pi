@@ -512,6 +512,68 @@ describe("register-builtins lazy streams", () => {
 		expect(AIError.is(pendingResult.errorId, AIError.Flag.Abort)).toBe(true);
 	});
 
+	it("keeps a provider retry veto when a bare caller cancel wins the error race", async () => {
+		const controller = new AbortController();
+		const partialMessage = message("stop");
+		const rejected = Promise.reject(
+			new AIError.ProviderHttpError("Service Unavailable", 503, {
+				headers: new Headers({ "x-should-retry": "false" }),
+			}),
+		);
+		rejected.catch(() => {});
+		const source = {
+			async *[Symbol.asyncIterator]() {
+				yield { type: "start", partial: partialMessage } as const;
+				await Promise.withResolvers<never>().promise;
+			},
+			result: () => rejected,
+		} as unknown as AssistantMessageEventStream;
+		setBedrockProviderModule({ streamBedrock: () => source });
+
+		const stream = streamBedrock(createModel(), baseContext, {
+			signal: controller.signal,
+			streamIdleTimeoutMs: 500,
+		});
+		expect((await stream[Symbol.asyncIterator]().next()).value?.type).toBe("start");
+		controller.abort();
+		const result = await stream.result();
+
+		expect(result.stopReason).toBe("aborted");
+		expect(result.errorMessage).toBe("Request was aborted");
+		expect(result.errorStatus).toBe(503);
+		expect(AIError.is(result.errorId, AIError.Flag.RetriesExhausted)).toBe(true);
+		expect(AIError.is(result.errorId, AIError.Flag.Abort)).toBe(false);
+	});
+
+	it("does not read an HTTP status out of a cancellation cause that is the caller's reason", async () => {
+		const controller = new AbortController();
+		const callerError = new Error("Stopped after HTTP 404");
+		const partialMessage = message("stop");
+		// Node's `scheduler.wait(…, { signal })` shape: a generic AbortError whose cause is the caller's reason.
+		const rejected = Promise.reject(new AIError.AbortError("The operation was aborted", { cause: callerError }));
+		rejected.catch(() => {});
+		const source = {
+			async *[Symbol.asyncIterator]() {
+				yield { type: "start", partial: partialMessage } as const;
+				await Promise.withResolvers<never>().promise;
+			},
+			result: () => rejected,
+		} as unknown as AssistantMessageEventStream;
+		setBedrockProviderModule({ streamBedrock: () => source });
+
+		const stream = streamBedrock(createModel(), baseContext, {
+			signal: controller.signal,
+			streamIdleTimeoutMs: 500,
+		});
+		expect((await stream[Symbol.asyncIterator]().next()).value?.type).toBe("start");
+		controller.abort(callerError);
+		const result = await stream.result();
+
+		expect(result.stopReason).toBe("aborted");
+		expect(result.errorMessage).toBe("Stopped after HTTP 404");
+		expect(result.errorStatus).toBeUndefined();
+	});
+
 	it("reads a tool-scoped caller reason and settles even if its cause getter throws", async () => {
 		const toolScopedResult = await resultAfterCallerAbort({
 			kind: "tool-scoped-abort",

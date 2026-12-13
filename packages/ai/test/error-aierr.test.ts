@@ -144,6 +144,68 @@ describe("AIError.finalize", () => {
 		expect(fromCallerError.id).toBe(0);
 	});
 
+	it("does not read a status out of a cause that is the caller's own abort reason", async () => {
+		// Node's `scheduler.wait(…, { signal })` rejects with a generic AbortError whose cause is the
+		// reason, and a plain transport error can wrap it the same way: the label must not reach the
+		// status scan through the cause chain either.
+		const controller = new AbortController();
+		const callerError = new Error("Stopped after HTTP 404");
+		controller.abort(callerError);
+
+		const fromAbortWrapper = await AIError.finalize(
+			new AIError.AbortError("The operation was aborted", { cause: callerError }),
+			{ signal: controller.signal },
+		);
+		expect(fromAbortWrapper.stopReason).toBe("aborted");
+		expect(fromAbortWrapper.message).toBe("Stopped after HTTP 404");
+		expect(fromAbortWrapper.status).toBeUndefined();
+		expect(fromAbortWrapper.id).toBe(0);
+
+		const fromPlainWrapper = await AIError.finalize(new Error("fetch failed", { cause: callerError }), {
+			signal: controller.signal,
+		});
+		expect(fromPlainWrapper.stopReason).toBe("aborted");
+		expect(fromPlainWrapper.message).toBe("Stopped after HTTP 404");
+		expect(fromPlainWrapper.status).toBeUndefined();
+		expect(fromPlainWrapper.id).toBe(0);
+	});
+
+	it("keeps a provider retry veto on a cancellation that wins the error race", async () => {
+		const controller = new AbortController();
+		controller.abort();
+
+		const vetoed = await AIError.finalize(
+			new AIError.ProviderHttpError("Service Unavailable", 503, {
+				headers: new Headers({ "x-should-retry": "false" }),
+			}),
+			{ signal: controller.signal },
+		);
+		expect(vetoed.stopReason).toBe("aborted");
+		expect(vetoed.message).toBe("Request was aborted");
+		expect(vetoed.status).toBe(503);
+		expect(AIError.is(vetoed.id, AIError.Flag.RetriesExhausted)).toBe(true);
+		// A vetoed cancellation is not a bare abort: nothing may replay it as a reasonless one.
+		expect(AIError.is(vetoed.id, AIError.Flag.Abort)).toBe(false);
+		expect(AIError.retriable(vetoed.id)).toBe(false);
+
+		// The provider's own spent budget is the same veto.
+		const spent = AIError.attach(
+			new Error("upstream gave up after two backoffs"),
+			AIError.create(AIError.Flag.Transient, AIError.Flag.RetriesExhausted),
+		);
+		const spentResult = await AIError.finalize(spent, { signal: controller.signal });
+		expect(spentResult.stopReason).toBe("aborted");
+		expect(AIError.is(spentResult.id, AIError.Flag.RetriesExhausted)).toBe(true);
+		expect(AIError.is(spentResult.id, AIError.Flag.Abort)).toBe(false);
+
+		// A transient failure the provider did not veto stays a plain cancellation.
+		const plain = await AIError.finalize(new AIError.ProviderHttpError("Service Unavailable", 503), {
+			signal: controller.signal,
+		});
+		expect(AIError.is(plain.id, AIError.Flag.Abort)).toBe(true);
+		expect(AIError.is(plain.id, AIError.Flag.RetriesExhausted)).toBe(false);
+	});
+
 	it("keeps structural flags on a caller abort error even when its message is empty", async () => {
 		const controller = new AbortController();
 		const reason = new AIError.StreamTimeoutError("");

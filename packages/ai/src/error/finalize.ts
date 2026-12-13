@@ -64,6 +64,32 @@ function safeErrorText(error: unknown): string {
 	}
 }
 
+/**
+ * Whether `error`'s cause chain carries the caller's own cancellation reason. A transport
+ * can wrap the reason instead of copying its text (Node's `scheduler.wait(…, { signal })`
+ * rejects with an `AbortError` whose `cause` is the reason), and `status()` reads the message
+ * text of the error and its first two causes: a label such as "Stopped after HTTP 404" found
+ * there would become a status the provider never sent.
+ */
+function hasCallerCancellationCause(error: unknown, callerError: unknown, callerReason: string | undefined): boolean {
+	if (callerError === undefined && callerReason === undefined) return false;
+	const seen = new Set<object>();
+	let link: unknown = error;
+	for (let depth = 0; depth < 2 && typeof link === "object" && link !== null; depth++) {
+		if (seen.has(link)) return false;
+		seen.add(link);
+		let cause: unknown;
+		try {
+			cause = Reflect.get(link, "cause");
+		} catch {
+			return false;
+		}
+		if (cause !== undefined && cause !== null && (cause === callerError || cause === callerReason)) return true;
+		link = cause;
+	}
+	return false;
+}
+
 function isCallerCancellationError(
 	error: unknown,
 	callerError: unknown,
@@ -72,6 +98,7 @@ function isCallerCancellationError(
 ): boolean {
 	if (error === undefined || error === null) return true;
 	if (error === callerError) return true;
+	if (hasCallerCancellationCause(error, callerError, callerReason)) return true;
 	if (!isAbortError(error)) return false;
 	if (bareAbort) return true;
 	try {
@@ -80,6 +107,39 @@ function isCallerCancellationError(
 	} catch {
 		return false;
 	}
+}
+
+/** The server's explicit `x-should-retry: false` on `error` or the captured response; never throws. */
+function headersDenyRetry(error: unknown, opts: FinalizeOptions): boolean {
+	try {
+		return getShouldRetryFromHeaders(getHeadersFromError(error) ?? opts.capturedErrorResponse?.headers) === false;
+	} catch {
+		return false;
+	}
+}
+
+/**
+ * Whether the provider already ruled out replaying this failure on the same model: its own
+ * spent retry budget ({@link Flag.RetriesExhausted}), or `x-should-retry: false` on a transient
+ * status. Usage limits stay with credential rotation, which sends a different request.
+ */
+function providerDeniesRetry(
+	error: unknown,
+	opts: FinalizeOptions,
+	errorStatus: number | undefined,
+	currentStatus: number | undefined,
+): boolean {
+	let providerId: number;
+	try {
+		providerId = classify(
+			errorStatus === undefined && currentStatus !== undefined ? { status: currentStatus, cause: error } : error,
+			opts.api,
+		);
+	} catch {
+		return false;
+	}
+	if (is(providerId, Flag.RetriesExhausted)) return true;
+	return is(providerId, Flag.Transient) && !is(providerId, Flag.UsageLimit) && headersDenyRetry(error, opts);
 }
 
 /**
@@ -92,9 +152,12 @@ function isCallerCancellationError(
  * to `abort()` (e.g. "Interrupted by user"), generic text for a bare caller
  * abort, or the formatted error. Caller-supplied reasons are classified from
  * their original value so attached flags survive even with empty display text.
- * A caller cancellation does not take a status from its label, but a structured
- * status on the error or its cause is kept. Classification, formatting, and
- * header-inspection errors fall back so the stream always settles.
+ * A caller cancellation does not take a status from its label — or from a cause
+ * that is the caller's own reason — but a structured status on the error or its
+ * cause is kept. A provider retry veto (its own spent budget, or
+ * `x-should-retry: false`) outranks the cancellation and stays on the result, so
+ * nothing replays a model the provider already ruled out. Classification,
+ * formatting, and header-inspection errors fall back so the stream always settles.
  */
 export async function finalize(error: unknown, opts: FinalizeOptions = {}): Promise<FinalizeResult> {
 	const aborted = opts.abortTracker ? opts.abortTracker.wasCallerAbort() : opts.signal?.aborted === true;
@@ -178,16 +241,15 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 	// recovery walks the fallback chain instead (#22735). Usage limits stay with
 	// credential rotation, which sends a different request. A throwing headers
 	// accessor must not reject finalization: the stream still has to settle.
-	let headerDeniesRetry = false;
-	if (is(finalId, Flag.Transient) && !is(finalId, Flag.UsageLimit)) {
-		try {
-			headerDeniesRetry =
-				getShouldRetryFromHeaders(getHeadersFromError(error) ?? opts.capturedErrorResponse?.headers) === false;
-		} catch {
-			headerDeniesRetry = false;
-		}
+	if (is(finalId, Flag.Transient) && !is(finalId, Flag.UsageLimit) && headersDenyRetry(error, opts)) {
+		finalId = addFlag(finalId, Flag.RetriesExhausted);
 	}
-	if (headerDeniesRetry) finalId = addFlag(finalId, Flag.RetriesExhausted);
+	// A caller cancel can win the race against a failure the provider already ruled out
+	// replaying on this model. That veto outranks the cancellation: the result is no longer a
+	// bare abort, so turn recovery cannot replay the same model as a reasonless cancellation.
+	if (aborted && !is(finalId, Flag.RetriesExhausted) && providerDeniesRetry(error, opts, errorStatus, currentStatus)) {
+		finalId = addFlag(finalId, Flag.RetriesExhausted) & ~Flag.Abort;
+	}
 
 	return {
 		id: finalId,

@@ -899,6 +899,35 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 		expect(AIError.is(emptyTimeout.errorId, AIError.Flag.Abort)).toBe(false);
 	});
 
+	it("does not retry a cancellation whose provider already ruled out replaying this model", () => {
+		// finalize keeps the provider's retry veto (spent budget or `x-should-retry: false`) on the
+		// cancellation result, so it is no longer a bare abort: nothing may replay the same model.
+		const vetoed = msg([], { stopReason: "aborted", errorMessage: "Request was aborted" });
+		vetoed.errorId = AIError.create(AIError.Flag.RetriesExhausted);
+		vetoed.errorStatus = 503;
+		expect(rec().isRetryableReasonlessAbort(vetoed)).toBe(false);
+
+		const toolCall: AssistantMessage["content"][number] = {
+			type: "toolCall",
+			id: "call-vetoed",
+			name: "bash",
+			arguments: { command: "pwd" },
+		};
+		const toolVetoed = msg([toolCall], { stopReason: "aborted", errorMessage: "Request was aborted" });
+		toolVetoed.errorId = AIError.create(AIError.Flag.RetriesExhausted);
+		toolVetoed.errorStatus = 503;
+		const toolResult: ToolResultMessage = {
+			role: "toolResult",
+			toolCallId: "call-vetoed",
+			toolName: "bash",
+			content: [{ type: "text", text: "/workspace" }],
+			isError: false,
+			timestamp: Date.now(),
+		};
+		const toolRecovery = new TurnRecovery(createHost(model, { messages: [toolVetoed, toolResult] }));
+		expect(toolRecovery.classifyResolvedInterruptedToolTurn(toolVetoed)).toBeUndefined();
+	});
+
 	it("does not retry a raw 401 status id cancellation when tool-turn classification runs first", () => {
 		// Mirror agent-session.ts call order: classifyResolvedInterruptedToolTurn before isRetryableReasonlessAbort.
 		const emptyRawAuth = msg([], { stopReason: "aborted", errorMessage: "Request was aborted" });
