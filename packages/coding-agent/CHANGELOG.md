@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- `ask` in Tern now refuses a form whose `<img>` is over 4096 px on a side, or whose images together weigh over 6 MB, telling the model which image to split, instead of opening the form with a blank where Tern silently dropped the image.
 - Switching model presets in one omp instance no longer changes the role models (and subagent models) of sessions running elsewhere, and resuming a session restores the preset it was on ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - A bash command that prints binary data such as a PNG to stdout no longer attaches tiny bogus `omp-image-*.png` images to its result ([#22744](https://github.com/can1357/oh-my-pi/issues/22744))
 - `/precise` now checks for changes to running sessions, services, user data or version history before acting on a predicted follow-up.

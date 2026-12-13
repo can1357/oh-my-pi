@@ -12,7 +12,9 @@
 import { type as arkType } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
+import { isTernPane } from "@oh-my-pi/pi-tui/driver/caps/identity";
 import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
+import { ternImageProblems, ternImageRefusal } from "../ui/forms/html-form/image-limits";
 import { actionKey, formatKeyHint } from "../ui/keys/hints";
 import {
 	cardContext,
@@ -618,6 +620,18 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, Fil
 		}
 
 		const extensionUi = context.ui;
+
+		// Tern silently drops pictures past its size limits, which would show the user a blank: refuse them instead.
+		if (extensionUi.formDialog && isTernPane(Bun.env)) {
+			const imageProblems = await ternImageProblems(form, this.session.cwd, signal);
+			if (imageProblems.length > 0) {
+				return {
+					content: [{ type: "text", text: ternImageRefusal(imageProblems) }],
+					details: { answers: [] },
+					isError: true,
+				};
+			}
+		}
 
 		// Determine timeout based on settings and plan mode
 		const planModeEnabled = this.session.getPlanModeState?.()?.enabled ?? false;

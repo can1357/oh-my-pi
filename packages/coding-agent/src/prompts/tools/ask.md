@@ -25,6 +25,7 @@ Several viable choices: pick conservative/standard, proceed, state choice.
 - Pictures: `<img src="…" alt="…">`, inline <svg> and `<pre class="mermaid">` diagrams (one statement per line), as their own blocks.
   - `src`: an http(s) URL, a data: URI, or a file path relative to the working directory.
   - Inside a <label> an image shows only its alt.
+  - Tern shows no image with a side over 4096 px, nor a form whose images together weigh over 6 MB: `ask` refuses such a form. Split a large image into parts at native resolution, each its own `<img>`.
 - Rapid-fire yes/no (triage findings, pick designs): `<booldeck>` of `<card name="…">`s; the user swipes each card right (yes) or left (no), or skips it, and MAY add a note to any card.
   - Card = its question as text (first <p> or heading) + OPTIONAL picture and context.
   - Answers: `true`/`false` per card name; skipped cards omitted; notes listed apart, each under its card's verdict.

@@ -68,9 +68,14 @@ const MIME_BY_EXT: Readonly<Record<string, string>> = {
 	".svg": "image/svg+xml",
 };
 
-async function loadImage(src: string, cwd: string): Promise<{ bytes: Uint8Array; mime: string }> {
+/** The bytes and MIME type of an `<img>`'s `src` (see the module header for the forms it takes). */
+export async function loadImage(
+	src: string,
+	cwd: string,
+	signal?: AbortSignal,
+): Promise<{ bytes: Uint8Array; mime: string }> {
 	if (/^https?:/i.test(src) || src.startsWith("data:")) {
-		const response = await fetch(src);
+		const response = await fetch(src, { signal });
 		if (!response.ok) throw new Error(`HTTP ${response.status}`);
 		return {
 			bytes: new Uint8Array(await response.arrayBuffer()),
