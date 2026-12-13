@@ -169,6 +169,7 @@ export const cfgTaskIsolationApply = register({
 		tab: "tasks",
 		group: "Isolation",
 		label: "Apply Isolated Changes",
+		condition: "taskIsolationEnabled",
 		description:
 			"Automatically apply successful isolated task changes to the parent checkout; disable to retain patch or branch artifacts",
 	},
@@ -211,6 +212,7 @@ export const cfgTaskIsolationMerge = register({
 		tab: "tasks",
 		group: "Isolation",
 		label: "Isolation Merge Strategy",
+		condition: "taskIsolationEnabled",
 		description: "How isolated task changes are integrated (patch apply or branch merge)",
 		options: [
 			{ value: "patch", label: "Patch", description: "Combine diffs and git apply" },
@@ -229,6 +231,7 @@ export const cfgTaskIsolationCommits = register({
 		tab: "tasks",
 		group: "Isolation",
 		label: "Isolation Commit Style",
+		condition: "taskIsolationEnabled",
 		description: "Commit message style for nested repo changes (generic or AI-generated)",
 		options: [
 			{ value: "generic", label: "Generic", description: "Static commit message" },
