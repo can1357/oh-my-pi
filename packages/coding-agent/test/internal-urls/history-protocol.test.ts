@@ -337,6 +337,32 @@ describe("history:// protocol", () => {
 		expect((await router.resolve("history://HubAgent?turns=2")).content).toContain("Image #1: second.png");
 	});
 
+	it("does not pull a post-batch catch-up session-agent-notice and trailing row into the next turn", async () => {
+		registerLive("HubAgent", [
+			userMessage("first ask", 1),
+			{
+				role: "custom",
+				customType: "session-agent-notice",
+				content: "catch-up alias",
+				details: { added: ["m1"], removed: [] },
+				display: false,
+				attribution: "agent",
+				timestamp: 2,
+			},
+			{
+				role: "custom",
+				customType: "plan-mode-reference",
+				content: "turn-one-plan",
+				display: false,
+				attribution: "agent",
+				timestamp: 2,
+			},
+			userMessage("second ask", 3),
+		]);
+		const router = InternalUrlRouter.instance();
+		expect((await router.resolve("history://HubAgent?turns=1")).content).toContain("turn-one-plan");
+	});
+
 	it("preserves the existing bare history://current named-agent route", async () => {
 		registerLive("current", [userMessage("named current transcript")]);
 

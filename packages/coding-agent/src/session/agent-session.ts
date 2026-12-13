@@ -11569,6 +11569,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (vibeModeMessage) {
 				messages.push(vibeModeMessage);
 			}
+			// Pending tool-roster and tool command deltas accompany the next user-authored
+			// prompt (or the run's next step boundary, see `takeStepNotices`), never an
+			// agent-initiated continuation. Reserve their position ahead of prompt-owned
+			// preludes so rewinding this prompt strips only its own preludes and keeps
+			// one-shot session notices (plan reference, mount/roster deltas) on the branch.
+			const toolCommandMountNoticeIndex = messages.length;
 			if (options?.prependMessages) {
 				messages.push(...options.prependMessages);
 			}
@@ -11579,14 +11585,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return false;
 			}
 
-			// Pending tool-roster and tool command deltas accompany the next user-authored
-			// prompt (or the run's next step boundary, see `takeStepNotices`), never an
-			// agent-initiated continuation. Reserve their pre-user
-			// position now. Non-consuming previews count toward pre-prompt context
-			// maintenance, while the live deltas are consumed only after maintenance:
-			// promotion/summary can rebuild the base prompt and clear a roster delta
-			// it subsumes, avoiding a contradictory materialized notice.
-			const toolCommandMountNoticeIndex = messages.length;
 			messages.push(message);
 			// Inject any pending "nextTurn" messages as context alongside the user message
 			for (const msg of this.#pendingNextTurnMessages) {
@@ -11724,8 +11722,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					...(toolRosterNotice ? [toolRosterNotice] : []),
 					...(evalPreludeNotice ? [evalPreludeNotice] : []),
 					...(mcpInstructionsNotice ? [mcpInstructionsNotice] : []),
-					...(sessionAgentNotice ? [sessionAgentNotice] : []),
 					...(skillNotice ? [skillNotice] : []),
+					...(sessionAgentNotice ? [sessionAgentNotice] : []),
 				);
 			}
 
@@ -11754,9 +11752,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (planReferenceMessage) {
 				this.#planReferenceSent = true;
 			}
-			if (isUserTurn || isUserQueuedMessage(message)) {
-				for (const prelude of messages) {
-					if (prelude === message) break;
+			if (options?.prependMessages && (isUserTurn || isUserQueuedMessage(message))) {
+				for (const prelude of options.prependMessages) {
 					this.#promptPreludes.set(prelude, true);
 				}
 			}
@@ -18017,7 +18014,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 		await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
 		const displayContext = this.#withEvalStateContext(stateContext);
-		this.#clearSessionScopedToolState({ sameSession: true });
+		this.#tools.resetAnnouncedMounts();
+		this.#tools.clearEvalPreludeCalls();
 		this.replaceMessagesFromSessionContext(displayContext.messages);
 		this.#rehydrateCheckpointRewindState();
 		this.#advisors.resetSessionState({ preserveCost: true });

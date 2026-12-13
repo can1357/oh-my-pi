@@ -6,7 +6,15 @@ import type { ImageContent, UserMessage } from "@oh-my-pi/pi-ai";
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { imageAttachmentSource, tagImageAttachmentSource } from "@oh-my-pi/pi-coding-agent/utils/image-source";
-import { assistantMessage, inlineExtensionRunner, useSessionHarness, userMessage } from "./helpers/agent-session-8";
+import {
+	assistantMessage,
+	inlineExtensionRunner,
+	stubTool,
+	useSessionHarness,
+	userMessage,
+	writeLocalUrl,
+} from "./helpers/agent-session-8";
+import { createPrefixBindingModel } from "./helpers/Ucodingagen19";
 
 const harness = useSessionHarness();
 
@@ -119,6 +127,60 @@ describe("AgentSession branching", () => {
 		expect(sessionManager.getLeafId()).toBe(kept);
 		expect(editorImages).toEqual([IMAGE]);
 		expect(imageAttachmentSource(editorImages![0]!)).toBeUndefined();
+	});
+
+	it("keeps approved-plan reference and live tool-roster notices on the branch when rewinding a prompt with preludes", async () => {
+		const readTool = stubTool("read");
+		const bashTool = stubTool("bash");
+		const { session, sessionManager, mock } = harness.create({
+			model: { ...createPrefixBindingModel(), input: ["text", "image"] },
+			tools: [readTool],
+			agent: { convertToLlm },
+			mock: { handler: { content: ["ok"] } },
+			config: {
+				toolRegistry: new Map([
+					["read", readTool],
+					["bash", bashTool],
+				]),
+				builtInToolNames: ["read", "bash"],
+				rebuildSystemPrompt: async names => ({ systemPrompt: [`tools:${names.join(",")}`] }),
+			},
+		});
+		const attach = (name: string) => tagImageAttachmentSource(IMAGE, path.join(harness.cwd, name), "image");
+
+		// 1. Approved plan reference precedes the first execution prompt's own attachment notice.
+		const planUrl = "local://PLAN.md";
+		const planBody = "Step 1: preserve plan-mode-reference across rewind";
+		writeLocalUrl(sessionManager, planUrl, planBody);
+		session.setPlanReferencePath(planUrl);
+		await session.setActiveToolPresentation(["read"], []);
+
+		await session.prompt("execute plan", { images: [attach("wrong-plan.png")] });
+		const firstPromptId = session.getUserMessagesForBranching().at(-1)!.entryId;
+		await session.navigateTree(firstPromptId);
+		await session.prompt("execute plan", { images: [attach("right-plan.png")] });
+
+		const afterPlanRewind = JSON.stringify(mock.calls.at(-1)!.context.messages);
+		expect(afterPlanRewind).toContain(planBody);
+		expect(afterPlanRewind).toContain("right-plan.png");
+		expect(afterPlanRewind).not.toContain("wrong-plan.png");
+
+		// 2. A live mid-session tool-roster notice precedes the prompt's own attachment notice and survives rewind.
+		await session.setActiveToolPresentation(["read", "bash"], []);
+		await session.prompt("use bash", { images: [attach("wrong-roster.png")] });
+		const secondPromptId = session.getUserMessagesForBranching().at(-1)!.entryId;
+		await session.navigateTree(secondPromptId);
+		await session.prompt("use bash", { images: [attach("right-roster.png")] });
+
+		const afterRosterRewind = JSON.stringify(mock.calls.at(-1)!.context.messages);
+		expect(afterRosterRewind).toContain("bash");
+		expect(afterRosterRewind).toContain("right-roster.png");
+		expect(afterRosterRewind).not.toContain("wrong-roster.png");
+		expect(
+			sessionManager
+				.getBranch()
+				.some(entry => entry.type === "custom_message" && entry.customType === "tool-roster-notice"),
+		).toBe(true);
 	});
 
 	it("summarizes the abandoned prompt and its prelude, even when nothing precedes them", async () => {

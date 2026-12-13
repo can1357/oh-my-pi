@@ -22,7 +22,7 @@ import { formatCount, formatNumber, isRecord } from "@oh-my-pi/pi-utils";
 import { cleanTinyMessage, truncateTinyMessage } from "../tiny/message-preproc";
 import { flattenLine } from "@oh-my-pi/pi-tui/text/sanitize";
 import { previewLine } from "../utils/render-utils";
-import { isHiddenUserCompanion } from "./queued-messages";
+import { isUserCompanionNotice } from "./queued-messages";
 import { contentToText, formatHistoryEventLine, formatToolCallPrimaryArg } from "./session-history-format";
 import { localMinute, overlapsWindow, type TimeWindow } from "./time-window";
 import { diagnosticTranscriptMessage } from "./diagnostic-transcript";
@@ -238,7 +238,7 @@ export function renderTranscriptMessages(
 		options.detail === "omit" || (typeof options.detail === "object" && options.detail.thinking === "omit");
 	for (let i = 0; i < messages.length; i++) {
 		const message = messages[i]!;
-		if (isHiddenUserCompanion(message)) {
+		if (message.role === "custom" && message.attribution === "user" && isUserCompanionNotice(message)) {
 			// A turns= cutoff must not show the next prompt's attachment in the
 			// preceding turn. Hidden provider notices can separate the pair.
 			let end = i + 1;
