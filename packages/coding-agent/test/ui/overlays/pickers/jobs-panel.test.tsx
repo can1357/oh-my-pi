@@ -5,6 +5,7 @@ import { bubbleEvent, bubbleKey, pathTo } from "@oh-my-pi/pi-tui/dispatch";
 import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
 import {
 	type JobsPanelDetail,
 	JobsPanel,
@@ -178,12 +179,32 @@ test("describes subagents without task jobs as plain headings in tree order", ()
 	});
 });
 
+test("frames the terminal sheet in a box titled with the running count", () => {
+	withGroupedJobs(root => {
+		const theme = currentTheme();
+		const box = theme.symbols.box;
+		const rows = paintNode(staticEnvironment(theme), root, 80).rows.map(stripEscapes);
+		expect(rows[0]!.startsWith(`${box.topLeft}${box.horizontal} Background jobs · 4 running `)).toBe(true);
+		expect(rows[0]!.endsWith(box.topRight)).toBe(true);
+		for (const row of rows.slice(1, -1)) {
+			expect(row.startsWith(`${box.vertical} `)).toBe(true);
+			expect(row.endsWith(` ${box.vertical}`)).toBe(true);
+		}
+		expect(rows.at(-1)).toBe(`${box.bottomLeft}${box.horizontal.repeat(78)}${box.bottomRight}`);
+		expect(rows.every(row => Bun.stringWidth(row) === 80)).toBe(true);
+	});
+});
+
 test("moves selection across a painted heading and keeps row actions keyed by job", () => {
 	withGroupedJobs((root, list, cancelled) => {
 		const theme = currentTheme();
 		const env = staticEnvironment(theme);
 		const last = theme.symbols.symbol("tree.last");
-		const groupRows = () => paintNode(env, root, 80).rows.slice(3, 7);
+		// The rows inside the box, without its side borders and padding.
+		const groupRows = () =>
+			paintNode(env, root, 80)
+				.rows.slice(3, 7)
+				.map(row => stripEscapes(row).slice(2, -2).trimEnd());
 		expect(groupRows()).toEqual([
 			`> ${last} running  bash 1.0s  sort ledger`,
 			"  Verify",

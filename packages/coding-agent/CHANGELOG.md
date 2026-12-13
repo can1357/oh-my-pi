@@ -9,6 +9,7 @@
 ### Fixed
 
 - A bash command that prints binary data such as a PNG to stdout no longer attaches tiny bogus `omp-image-*.png` images to its result ([#22744](https://github.com/can1357/oh-my-pi/issues/22744))
+- The background jobs sheet in a text terminal now draws in a titled box at the bottom of the screen instead of as bare rows centered over the whole screen ([#22777](https://github.com/can1357/oh-my-pi/issues/22777))
 - `/precise` now checks for changes to running sessions, services, user data or version history before acting on a predicted follow-up.
 - Viewing a `/tan` tangent no longer shows its own card at the end of its transcript
 

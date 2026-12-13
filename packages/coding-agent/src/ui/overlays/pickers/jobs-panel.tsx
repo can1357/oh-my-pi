@@ -17,8 +17,8 @@
  * `refresh` changes (the host ticks it while the sheet is open). A selected
  * job the session evicts stays listed until the selection moves.
  *
- * The terminal draws the list and the selected job's facts as plain rows
- * (look `omp.jobs.sheet`, `src/ui/styles/pickers/jobs.ts`).
+ * The terminal draws the list and the selected job's facts in a titled box at
+ * the bottom of the screen (look `omp.jobs.sheet`, `src/ui/styles/pickers/jobs.ts`).
  */
 import { type Accessor, computed, type JSXNode, type KeyEvent, signal, untrack } from "@oh-my-pi/pi-tui";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
@@ -386,6 +386,7 @@ export function JobsPanel(props: JobsPanelProps): JSXNode {
 		});
 		return {
 			role: "omp.jobs.sheet",
+			anchor: "bottom",
 			running,
 			rows: termRows,
 			selected: selected ? jobs.indexOf(selected) : -1,
