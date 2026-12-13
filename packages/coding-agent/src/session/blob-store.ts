@@ -280,7 +280,10 @@ function appendPackFrame(pack: WritablePack, frame: Uint8Array): boolean {
 /** Bounded wait for a pack's lock: an append or a restore holds it for milliseconds. */
 const PACK_LOCK_OPTIONS = { retries: 20, retryDelayMs: 50 };
 
-/** Sidecar of a pack recreated by restores: one `<offset> <length>` line per restored record. */
+/**
+ * Sidecar of a pack recreated by restores: a `# <generation>` line written with the pack, then one
+ * `<offset> <length>` line per restored record.
+ */
 function restoredExtentsPath(pack: string): string {
 	return `${pack}.restored`;
 }
@@ -291,8 +294,12 @@ interface RestoredExtents {
 	keys: Set<string>;
 }
 
-/** Parsed sidecars by path, with the size and mtime they were parsed at; a sidecar only grows by appends. */
-const restoredExtentsCache = new Map<string, RestoredExtents & { size: number; mtimeMs: number }>();
+/**
+ * Parsed sidecars by path, with the generation, size and mtime they were parsed at. A sidecar starts
+ * with a `# <generation>` line written when its pack is created, and only grows by appends after
+ * that, until gc removes it with its pack.
+ */
+const restoredExtentsCache = new Map<string, RestoredExtents & { generation: string; size: number; mtimeMs: number }>();
 
 function addRestoredExtents(into: RestoredExtents, text: string): void {
 	for (const line of text.split("\n")) {
@@ -303,39 +310,57 @@ function addRestoredExtents(into: RestoredExtents, text: string): void {
 	}
 }
 
+/** First line of `text`: the sidecar's generation, or the whole text when it has no newline yet. */
+function sidecarGeneration(text: string): string {
+	const end = text.indexOf("\n");
+	return end === -1 ? text : text.slice(0, end);
+}
+
 /**
  * The restored records of a pack that restores created; undefined for a pack a writer filled. A
- * sidecar that grew since it was parsed has only its appended rows read; one that shrank (recreated
- * with its pack) is parsed again.
+ * sidecar of the same generation that grew since it was parsed has only its appended rows read; a
+ * sidecar recreated with its pack (a new generation) or one that shrank is parsed again.
  */
 function readRestoredExtents(pack: string): RestoredExtents | undefined {
 	const sidecar = restoredExtentsPath(pack);
-	const stat = fs.statSync(sidecar, { throwIfNoEntry: false });
-	if (!stat) {
+	let fd: number;
+	try {
+		fd = fs.openSync(sidecar, "r");
+	} catch (err) {
+		if (!isEnoent(err)) throw err;
 		restoredExtentsCache.delete(sidecar);
 		return undefined;
 	}
-	const cached = restoredExtentsCache.get(sidecar);
-	if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) return cached;
-	if (cached && stat.size > cached.size) {
-		const appended = Buffer.alloc(stat.size - cached.size);
-		const fd = fs.openSync(sidecar, "r");
-		try {
-			addRestoredExtents(
-				cached,
-				appended.toString("utf8", 0, fs.readSync(fd, appended, 0, appended.length, cached.size)),
-			);
-		} finally {
-			fs.closeSync(fd);
+	try {
+		const stat = fs.fstatSync(fd);
+		const cached = restoredExtentsCache.get(sidecar);
+		if (cached && stat.size >= cached.size) {
+			const head = Buffer.alloc(cached.generation.length + 1);
+			const headText = head.toString("utf8", 0, fs.readSync(fd, head, 0, head.length, 0));
+			if (sidecarGeneration(headText) === cached.generation) {
+				if (stat.size === cached.size && stat.mtimeMs === cached.mtimeMs) return cached;
+				const appended = Buffer.alloc(stat.size - cached.size);
+				const read = fs.readSync(fd, appended, 0, appended.length, cached.size);
+				addRestoredExtents(cached, appended.toString("utf8", 0, read));
+				cached.size = stat.size;
+				cached.mtimeMs = stat.mtimeMs;
+				return cached;
+			}
 		}
-		cached.size = stat.size;
-		cached.mtimeMs = stat.mtimeMs;
-		return cached;
+		const text = fs.readFileSync(sidecar, "utf8");
+		const parsed = {
+			extents: [],
+			keys: new Set<string>(),
+			generation: sidecarGeneration(text),
+			size: stat.size,
+			mtimeMs: stat.mtimeMs,
+		};
+		addRestoredExtents(parsed, text);
+		restoredExtentsCache.set(sidecar, parsed);
+		return parsed;
+	} finally {
+		fs.closeSync(fd);
 	}
-	const parsed = { extents: [], keys: new Set<string>(), size: stat.size, mtimeMs: stat.mtimeMs };
-	addRestoredExtents(parsed, fs.readFileSync(sidecar, "utf8"));
-	restoredExtentsCache.set(sidecar, parsed);
-	return parsed;
 }
 
 export class BlobStore {
@@ -468,31 +493,30 @@ export class BlobStore {
 		for (let attempt = 0; attempt < 2; attempt++) {
 			const pack = this.#writablePack();
 			const known = pack.refs.get(hash);
-			if (known) {
-				// A ref reused for a line written now must keep its pack past `omp gc`'s write grace,
-				// as {@link putSync} refreshes a reused blob; a pack gone or cut short starts over.
-				const stored = fs.statSync(pack.path, { throwIfNoEntry: false });
-				// A pack a restore recreated after this one was removed has a sidecar; it is not this writer's.
-				const ours = stored && stored.size >= pack.size && !fs.existsSync(restoredExtentsPath(pack.path));
-				if (ours && touchReusedBlobSync(pack.path, stored.mtimeMs)) return known;
-				this.#pack = undefined;
-				continue;
+			if (!known) {
+				frame ??= Bun.zstdCompressSync(data, { level: BLOB_PACK_ZSTD_LEVEL });
+				if (frame.length > BLOB_PACK_MAX_FRAME_BYTES) return undefined;
 			}
-			frame ??= Bun.zstdCompressSync(data, { level: BLOB_PACK_ZSTD_LEVEL });
-			if (frame.length > BLOB_PACK_MAX_FRAME_BYTES) return undefined;
-			let landed: boolean;
-			// The pack's lock keeps a restore from checking or writing its tail while this frame lands; a
-			// pack a restore holds is left for a new one rather than waited on.
+			// Reusing or appending runs under the pack's lock, which restores and `omp gc` take too. A
+			// pack whose lock a restore holds, or that a restore recreated after this one was removed (its
+			// sidecar shows it), is left for a new one.
 			const lock = tryAcquireFileLock(pack.path);
-			// A restore holds the lock, or recreated this pack after it was removed (its sidecar shows it):
-			// either way the frame goes to a new pack.
 			if (!lock || fs.existsSync(restoredExtentsPath(pack.path))) {
 				lock?.release();
 				this.#pack = undefined;
 				continue;
 			}
+			let landed: boolean;
 			try {
-				landed = appendPackFrame(pack, frame);
+				if (known) {
+					// A ref reused for a line written now must keep its pack past `omp gc`'s write grace,
+					// as {@link putSync} refreshes a reused blob; a pack gone or cut short starts over.
+					const stored = fs.statSync(pack.path, { throwIfNoEntry: false });
+					if (stored && stored.size >= pack.size && touchReusedBlobSync(pack.path, stored.mtimeMs)) return known;
+					this.#pack = undefined;
+					continue;
+				}
+				landed = appendPackFrame(pack, frame!);
 			} catch (err) {
 				// A partial append leaves the size unknown: later records go to a new pack.
 				this.#pack = undefined;
@@ -504,8 +528,8 @@ export class BlobStore {
 				this.#pack = undefined;
 				continue;
 			}
-			const ref = `${BLOB_PACK_PREFIX}${pack.name}:${pack.size}:${frame.length}:${hash}`;
-			pack.size += frame.length;
+			const ref = `${BLOB_PACK_PREFIX}${pack.name}:${pack.size}:${frame!.length}:${hash}`;
+			pack.size += frame!.length;
 			pack.refs.set(hash, ref);
 			return ref;
 		}
@@ -611,7 +635,7 @@ export class BlobStore {
 					// A pack a stopped restore created but never headed holds no records yet: set it up as new.
 					if (created || fs.fstatSync(fd).size < BLOB_PACK_MAGIC.length) {
 						created = true;
-						fs.writeFileSync(restoredExtentsPath(file), "");
+						fs.writeFileSync(restoredExtentsPath(file), `# ${Snowflake.next()}\n`);
 						fs.writeSync(fd, BLOB_PACK_MAGIC, 0, BLOB_PACK_MAGIC.length, 0);
 					}
 					for (let written = 0; written < frame.length;) {

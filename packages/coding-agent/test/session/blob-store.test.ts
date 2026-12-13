@@ -329,4 +329,46 @@ describe("blob packs", () => {
 			fs.rmSync(dir, { recursive: true, force: true });
 		}
 	});
+
+	it("does not reuse a ref into its pack while a restore holds that pack's lock", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-blob-pack-"));
+		try {
+			const store = new BlobStore(dir);
+			const first = store.putPackedSync(Buffer.from("same record"))!;
+			const lock = acquireFileLockSync(blobPackPath(dir, parseBlobPackRef(first)!.pack));
+			let again: string;
+			try {
+				again = store.putPackedSync(Buffer.from("same record"))!;
+			} finally {
+				lock.release();
+			}
+			expect(parseBlobPackRef(again)!.pack).not.toBe(parseBlobPackRef(first)!.pack);
+			expect(store.getPackedSync(again)?.toString()).toBe("same record");
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("reads a recreated pack's sidecar afresh instead of as an append to the removed one", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-blob-pack-"));
+		try {
+			const source = new BlobStore(path.join(dir, "source"));
+			const refs = Array.from({ length: 60 }, (_, i) => source.putPackedSync(Buffer.from(`record ${i}`))!);
+			const target = new BlobStore(path.join(dir, "target"));
+			const first = refs[0]!;
+			const last = refs.at(-1)!;
+			const pack = blobPackPath(target.dir, parseBlobPackRef(first)!.pack);
+			target.restorePackFrameSync(first, source.getPackFrameSync(first)!);
+			// Parses the sidecar while it lists only the first record.
+			expect(target.canRestorePackFrameSync(first, Buffer.alloc(parseBlobPackRef(first)!.length, 7))).toBe(false);
+			// gc removes the pack; a later import recreates it holding only the last record.
+			fs.rmSync(pack);
+			fs.rmSync(`${pack}.restored`);
+			target.restorePackFrameSync(last, source.getPackFrameSync(last)!);
+			expect(target.canRestorePackFrameSync(last, Buffer.alloc(parseBlobPackRef(last)!.length, 7))).toBe(false);
+			expect(target.getPackedSync(last)?.toString()).toBe("record 59");
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });
