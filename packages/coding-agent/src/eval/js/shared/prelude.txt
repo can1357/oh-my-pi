@@ -134,7 +134,7 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 			if (prop === "defined") return () => [...__tools.keys()];
 			if (prop === "undefine") return name => __tools.delete(name);
 			if (typeof prop !== "string") return undefined;
-			return async args => globalThis.__omp_call_tool__(prop, args ?? {});
+			return async (args, options) => globalThis.__omp_call_tool__(prop, args ?? {}, options);
 		},
 	});
 

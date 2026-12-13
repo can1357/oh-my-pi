@@ -132,18 +132,12 @@ const LIVE_UPDATE_INTERVAL_MS = 50;
 export function getEvalToolDescription(options: EvalToolDescriptionOptions = {}): string {
 	const preludes: { name: string; summary: string }[] = [];
 	const firstCallPreludes: { name: string; summary: string }[] = [];
-	const inlinePreludes: { name: string; documentation: string }[] = [];
 	// An inline listing needs both each summary and its full topic. Read live documentation
 	// (e.g. computer's act helpers) once, not separately for the two render paths.
 	const definitions: EvalToolDescriptionOptions["preludes"] = options.inlineTopics
 		? options.preludes?.map(({ name, documentation, summary }) => ({ name, documentation, summary }))
 		: options.preludes;
 	for (const prelude of definitions ?? []) {
-		if (prelude.inlineDocumentation && !options.inlineTopics) {
-			const documentation = prelude.documentation.trim();
-			if (documentation) inlinePreludes.push({ name: prelude.name, documentation });
-			continue;
-		}
 		const summary = evalPreludeSummary(prelude);
 		if (summary === undefined) continue;
 		// Without `read` every topic is inlined in full, so a first-call guide changes nothing there.
@@ -156,7 +150,6 @@ export function getEvalToolDescription(options: EvalToolDescriptionOptions = {})
 		preludes,
 		firstCallPreludes: firstCallPreludes.length > 0 ? firstCallPreludes : undefined,
 		toolNames: options.toolNames,
-		inlinePreludes,
 		inlineTopics: inlineTopics !== undefined,
 	});
 	for (const name in inlineTopics) description.block("inlineTopics").append(inlineTopics[name]);

@@ -1148,6 +1148,8 @@ export declare class VcsGitRepo {
   logSubjects(count: number, signal?: unknown | undefined | null): Promise<Array<string>>
   /** Recent one-line commits. */
   logOnelines(count: number, signal?: unknown | undefined | null): Promise<Array<string>>
+  /** Structured commit log with optional range, path, and grep filters. */
+  logCommits(options: VcsLogOptions, signal?: unknown | undefined | null): Promise<Array<VcsLogEntry>>
   /** Commits in a range. */
   revListRange(base: string, head: string, signal?: unknown | undefined | null): Promise<Array<string>>
   /** Best common ancestor of two revisions. */
@@ -1164,6 +1166,18 @@ export declare class VcsGitRepo {
   submodulePaths(signal?: unknown | undefined | null): Promise<Array<string>>
   /** Read blob bytes. */
   showBlob(spec: string, maxBytes?: number | undefined | null, signal?: unknown | undefined | null): Promise<VcsShowResult>
+  /** Inspect a single entry in the tree at `rev` without reading blob bytes. */
+  treeEntryInfo(rev: string, path: string, signal?: unknown | undefined | null): Promise<VcsTreeEntryInfo | undefined | null>
+  /**
+   * List immediate children of a directory inside the tree at `rev`, sorted
+   * by name.
+   */
+  readTreeDir(rev: string, dirPath: string, signal?: unknown | undefined | null): Promise<Array<VcsTreeDirEntry>>
+  /**
+   * Read a blob or symlink target inside the tree at `rev`, optionally capped
+   * at `maxBytes`.
+   */
+  readTreeBlob(rev: string, path: string, maxBytes?: number | undefined | null, signal?: unknown | undefined | null): Promise<VcsShowResult>
   /** Write bytes as a blob and return its full object id. */
   writeBlob(data: Uint8Array, signal?: unknown | undefined | null): Promise<string>
   /**
@@ -2097,9 +2111,10 @@ export declare function desktopEscapeStops(key: string): number
 /**
  * Where focus ended after a takeover input call.
  *
- * Input calls resolve to it on macOS and Windows when they took over, as
- * the window server reports it; other backends and background delivery
- * resolve to `null`.
+ * Input calls resolve to it on macOS, Windows and X11 when they took over, as
+ * the window server (on X11, the window manager's active window) reports it;
+ * an X11 window manager that names no active window, other backends and
+ * background delivery resolve to `null`.
  */
 export interface DesktopFocusReturn {
   /** Whether the takeover handed the front back to the app front before it. */
@@ -5270,20 +5285,26 @@ export interface SnapcompactRenderOptions {
 }
 
 /**
- * Start a detached Windows process outside this process's job objects.
+ * Start a detached process that does not belong to this process's tree.
  *
- * Like Bun's `detached` spawn, the child gets no console (`DETACHED_PROCESS`),
- * its own process group, and null stdio. Unlike it, the child also leaves
- * every job this process belongs to (`CREATE_BREAKAWAY_FROM_JOB`), so a
- * terminal host that terminates its job on close does not take the child
- * down. A job that forbids breakaway makes `CreateProcessW` fail with
- * `ERROR_ACCESS_DENIED`; the child is then started inside the job.
+ * Like Bun's `detached` spawn, the child gets its own session or process
+ * group and null stdio. Unlike it, the child also leaves this process's
+ * tree, so a host that tears down everything it spawned does not take the
+ * child down with this process:
+ * - Unix: a double fork. The intermediate child `setsid()`s, forks the real
+ *   child and exits, so the child is reparented to init (or the nearest
+ *   subreaper) instead of keeping this process as its PPID, which PPID-walking
+ *   tree killers follow regardless of sessions.
+ * - Windows: no console (`DETACHED_PROCESS`), and the child leaves every job
+ *   this process belongs to (`CREATE_BREAKAWAY_FROM_JOB`), so a terminal host
+ *   that terminates its job on close does not take it down. A job that forbids
+ *   breakaway makes `CreateProcessW` fail with `ERROR_ACCESS_DENIED`; the
+ *   child is then started inside the job.
  *
  * Returns the child's pid.
  *
  * # Errors
- * The spawn error, as a JS error whose `code` is errno-style; `ENOSYS` off
- * Windows.
+ * The spawn error, as a JS error whose `code` is errno-style.
  */
 export declare function spawnBreakaway(options: SpawnRawOptions): number
 
@@ -5834,6 +5855,20 @@ export interface VcsDiffOptions {
    * (a `u32` field would wrap it); values beyond `usize` saturate.
    */
   maxBytes?: number
+  /**
+   * Pre-render input blob memory guard in bytes on the in-process `gix`
+   * renderer (`rendered_so_far + old_blob + new_blob` when `skipLargeFiles`
+   * is false; per-file `old_blob + new_blob` when `skipLargeFiles` is true).
+   * Ignored on reftable repos, where `git diff` runs in a subprocess and
+   * `maxBytes` caps captured stdout.
+   */
+  maxInputBytes?: number
+  /**
+   * When `true`, individual files whose input blobs exceed `maxInputBytes`
+   * emit a skip notice instead of failing the diff (in-process `gix`
+   * renderer only).
+   */
+  skipLargeFiles?: boolean
 }
 
 /** Discover the repository owning a directory. */
@@ -5913,11 +5948,36 @@ export interface VcsLinkedWorktree {
   primaryRoot: string
 }
 
+/** Commit log entry. */
+export interface VcsLogEntry {
+  sha: string
+  shortSha: string
+  authorName: string
+  date: string
+  subject: string
+}
+
+/** Commit log query options. */
+export interface VcsLogOptions {
+  rev?: string
+  base?: string
+  path?: string
+  grep?: string
+  limit?: number
+}
+
 /** Per-file line counts. */
 export interface VcsNumstatEntry {
   path: string
+  /** `undefined` for binary or skipped files. */
   added?: number
+  /** `undefined` for binary or skipped files. */
   removed?: number
+  /**
+   * Not counted because its input exceeded `maxInputBytes` with
+   * `skipLargeFiles`.
+   */
+  skipped: boolean
 }
 
 /** Push options. */
@@ -5963,6 +6023,12 @@ export interface VcsStatusSummary {
   untracked: number
 }
 
+/** Immediate child entry of a git tree directory. */
+export interface VcsTreeDirEntry {
+  name: string
+  kind: VcsTreeNodeKind
+}
+
 /** One blob or symlink of a tree listing. */
 export interface VcsTreeEntry {
   path: string
@@ -5971,6 +6037,20 @@ export interface VcsTreeEntry {
    * `120000`.
    */
   mode: string
+}
+
+/** Metadata for a single entry inside a git tree. */
+export interface VcsTreeEntryInfo {
+  kind: VcsTreeNodeKind
+  size: number
+}
+
+/** Entry kind inside a git tree. */
+export declare enum VcsTreeNodeKind {
+  Blob = 'blob',
+  Tree = 'tree',
+  Symlink = 'symlink',
+  Submodule = 'submodule',
 }
 
 /** Validate hunk selections. */

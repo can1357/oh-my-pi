@@ -6,6 +6,9 @@ import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/typ
 import { UiHelpers } from "@oh-my-pi/pi-coding-agent/modes/utils/ui-helpers";
 import { buildSessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import { jsx } from "@oh-my-pi/pi-tui";
+import { staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TranscriptBlock } from "../src/ui/shell";
 import { initTheme } from "../src/ui/theme/service";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./collab/helpers/in-memory-relay";
@@ -73,6 +76,52 @@ describe("InteractiveMode.showStatus", () => {
 		expect(blockText(blocks(ctx)[0])).toContain("STATUS_TWO");
 	});
 
+	test("a native state change cannot displace Undo or hide a command result", () => {
+		const { ctx } = createHarness();
+		using _native = spyOn(ctx.shell, "native").mockReturnValue(true);
+		const env = staticEnvironment(currentTheme());
+		const tree = () => blocks(ctx).flatMap(block => block.native().map(node => describeTree(node, env)));
+		ctx.showStatus("Rewound", { action: { act: "undo", label: "Undo", run: () => {} } });
+		ctx.showStatus("Fast mode enabled", { kind: "state" });
+		expect(tree()).toMatchObject([{ k: "toast", p: { action: "undo" } }]);
+
+		ctx.showStatus("File: note.md\nLines: 5", { kind: "receipt" });
+		ctx.showStatus("Copied", { kind: "receipt" });
+		expect(tree()).toMatchObject([
+			{ k: "toast", p: { action: "undo" } },
+			{ k: "row", p: { tone: "info" } },
+			{ k: "toast", p: { tone: "success" } },
+		]);
+		expect(transcript(ctx)).toContain("File: note.md");
+		ctx.showStatus("Press again", { kind: "hint" });
+		expect(tree().at(-1)).toMatchObject({ k: "toast", p: { tone: "info" } });
+	});
+
+	test("settled progress removes only its own line, including on failure", async () => {
+		const { ctx } = createHarness();
+		using _native = spyOn(ctx.shell, "native").mockReturnValue(true);
+		const first = Promise.withResolvers<void>();
+		const second = Promise.withResolvers<void>();
+		ctx.showStatus("Loading accounts", { until: first.promise });
+		ctx.showStatus("Checking resets", { until: second.promise });
+		ctx.showStatus("Unrelated result");
+		expect(transcript(ctx)).toContain("Loading accounts");
+		first.resolve();
+		await first.promise;
+		expect(transcript(ctx)).not.toContain("Loading accounts");
+		expect(transcript(ctx)).toContain("Checking resets");
+		second.reject(new Error("offline"));
+		await expect(second.promise).rejects.toThrow("offline");
+		expect(transcript(ctx)).not.toContain("Checking resets");
+		expect(transcript(ctx)).toContain("Unrelated result");
+	});
+
+	test("text terminals still display state changes", () => {
+		const { ctx } = createHarness();
+		ctx.showStatus("Fast mode enabled", { kind: "state" });
+		expect(lastText(ctx)).toContain("Fast mode enabled");
+	});
+
 	test("a keyed status updates its line across notices but appends once other content follows", () => {
 		const { ctx, helpers } = createHarness();
 
@@ -135,6 +184,7 @@ describe("InteractiveMode.showStatus", () => {
 			eventController: {
 				resetTranscriptAnchors: () => {},
 				takeDisplaceableComponents: () => [],
+				inheritTurnUsage: () => {},
 				dispatchMainEvent: async () => {},
 				reconcileMainRun: () => {},
 				reconcileHostViewActivity: async () => {},

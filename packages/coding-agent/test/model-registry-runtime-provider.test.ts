@@ -427,6 +427,35 @@ describe("ModelRegistry runtime provider registration", () => {
 		}
 	});
 
+	test("a mirror resolves the same catalog metrics when one id names two models", async () => {
+		// Live discovery classifies DeepSeek's own `deepseek-v4-flash` as V4.1 and Aimlapi's as V4; both carry V4's baked speed.
+		for (const provider of ["deepseek", "aimlapi"])
+			authStorage.credentials.set(provider, { type: "api_key", key: "k" });
+		const owner = new ModelRegistry(authStorage, modelsJsonPath, {
+			fetch: async input => {
+				const url = String(input);
+				if (url === "https://api.deepseek.com/models" || url === "https://api.aimlapi.com/v1/models") {
+					return Response.json({ data: [{ id: "deepseek-v4-flash", tool_call: true }] });
+				}
+				throw new Error("network disabled in model-registry runtime test");
+			},
+		});
+		await owner.refresh("online");
+		const mirror = new ModelRegistry(authStorage, modelsJsonPath, { owner });
+		const { snapshot, unsubscribe } = owner.subscribeMirror(batch => mirror.applyMirrorBatch(batch));
+		mirror.applyMirrorBatch(snapshot);
+		unsubscribe();
+		const metrics = (target: ModelRegistry) => {
+			const model = target.find("deepseek", "deepseek-v4-flash");
+			return [model?.identity.revision, model?.int, model?.tps];
+		};
+		const [revision, int, tps] = metrics(owner);
+		expect(revision).toBe("4.1.0");
+		expect(int).toBeDefined();
+		expect(tps).toBeDefined();
+		expect(metrics(mirror)).toEqual([revision, int, tps]);
+	});
+
 	test("static fallback models combine with dynamic discovery, which retryUnavailableDiscovery recovers", async () => {
 		const provider = "flaky-runtime-provider";
 		let failing = true;

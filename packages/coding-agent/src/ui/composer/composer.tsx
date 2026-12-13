@@ -72,8 +72,10 @@ import {
 	type TspSpan,
 	type TspText,
 } from "@oh-my-pi/pi-wire";
+import type { AudioContent } from "@oh-my-pi/pi-ai";
 import {
 	type AtomSymbols,
+	compactAudioAtoms,
 	compactImageAtoms,
 	formatAtomChip,
 	legacyTextToRichText,
@@ -105,11 +107,18 @@ import { fileUriForTerminal } from "../../utils/file-links";
 import type { ComposerTerm } from "../styles/composer/frame";
 import type { MentionPopupTerm, PopupItemTerm, PopupTerm } from "../styles/composer/popup";
 import { type ComposerStatus, caretOverflow, composerShape } from "../styles/composer/shapes";
-import { type AttachmentLoad, collapsesPaste, type DraftImage, type PixelSize } from "./attachments";
+import {
+	type AttachmentLoad,
+	type AudioAttachmentLoad,
+	collapsesPaste,
+	type DraftImage,
+	type PixelSize,
+} from "./attachments";
 import { nativeAtomDecoration } from "./atom-decor";
 import {
 	AtomDocument,
 	type ComposerClipboard,
+	isAudioAtom,
 	isVisionAtom,
 	joinClipboard,
 	type PositionedAtom,
@@ -130,6 +139,7 @@ import { type Addressee, type DraftAddress, draftAddress } from "./address";
 import { UndoHistory, type UndoStacks, VimEditor, type VimSnapshot } from "./vim-editor";
 import { holdText, SpaceHoldGesture, type SpaceHoldHandler } from "../../config/keybindings/space-hold";
 import { MAIN_AGENT_ID } from "../../registry/agent-hub-types";
+import { compactionLabel } from "../../session/compaction/labels";
 import type { CompactionMethod, PendingIdleCompactionReason } from "../../session/compaction/types";
 import { actionKbd, actionKey, formatTooltipKey } from "../keys/hints";
 
@@ -140,7 +150,7 @@ import { actionKbd, actionKey, formatTooltipKey } from "../keys/hints";
  */
 export const FOCUS_ACTION = "focus:";
 
-/** Action fired when the user dismisses the leading model-switch compaction atom (Backspace at offset 0 or click). */
+/** Action fired when the user dismisses the pending compaction atom (Backspace at offset 0 or click). */
 export const CANCEL_COMPACTION_ACTION = "compaction.cancel";
 
 /** Pending cold-resume or model-switch compaction shown as a deletable leading atom. */
@@ -176,14 +186,14 @@ export interface ComposerState {
 	 */
 	readonly skipsAsk?: boolean;
 	/**
-	 * Deferred model-switch compaction queued for the next user turn: shown as a leading atom
-	 * (`<spotlight> <64K` / `<shake> <64K`) that Backspace at offset 0 (or clicking it) cancels.
+	 * Compaction queued for the next user turn: a leading method and optional target budget
+	 * that Backspace at offset 0 (or clicking the chip) cancels.
 	 */
 	readonly pendingCompaction?: ComposerPendingCompaction;
 }
 
-/** Format the pending compaction chip's optional budget label (`<64k`), omitting the method name (shown in tooltip). */
-export function formatPendingCompactionLabel(pending: ComposerPendingCompaction): string | undefined {
+/** Compact target budget shared by the leading chip and its tooltip. */
+function pendingCompactionBudget(pending: ComposerPendingCompaction): string | undefined {
 	return pending.targetTokens !== undefined ? `<${formatNumber(pending.targetTokens).toLowerCase()}` : undefined;
 }
 
@@ -500,11 +510,16 @@ export class Composer {
 	readonly pendingImages: DraftImage[] = [];
 	/** Each pending image's source link (a file path or URL), parallel to {@link pendingImages}. */
 	readonly pendingImageLinks: (string | undefined)[] = [];
+	/** Audio slots named by draft audio atoms. Unreferenced slots remain available to undo until submit. */
+	readonly pendingAudios: AudioContent[] = [];
+	/** Each pending audio's source link (file path), parallel to {@link pendingAudios}. */
+	readonly pendingAudioLinks: (string | undefined)[] = [];
 	/**
-	 * Placeholders of attachments still loading ({@link beginAttachment}), each holding its chip's
-	 * place among {@link pendingImages}, with how far along it is (0–1, undefined while unknown).
+	 * Placeholders of attachments still loading ({@link beginAttachment} / {@link beginAudioAttachment}),
+	 * each holding its chip's place among {@link pendingImages} or {@link pendingAudios}, with how far along
+	 * it is (0–1, undefined while unknown).
 	 */
-	readonly #loads = new Map<DraftImage, Signal<number | undefined>>();
+	readonly #loads = new Map<DraftImage | AudioContent, Signal<number | undefined>>();
 	/** Bumped when an attachment starts or stops loading. */
 	readonly #loadsRevision = signal(0);
 	/** Work held until the draft's attachments are in ({@link afterAttachments}), in order. */
@@ -879,17 +894,72 @@ export class Composer {
 		rich: RichText,
 		images?: readonly (DraftImage | undefined)[],
 		links?: readonly (string | undefined)[],
+		audios?: readonly (AudioContent | undefined)[],
+		audioLinks?: readonly (string | undefined)[],
 	): void {
 		const { from, to } = this.#selectionRange();
 		const before = this.#snapshot();
 		const pasteRemapped = this.#remapPasteNumbers(rich, from, to);
-		const content = images ? this.#appendImageSlots(pasteRemapped, images, links) : pasteRemapped;
-		let result = this.#document.peek().insertRichText(from, to, content, this.#symbols, this.pendingImages);
+		const withImages = images ? this.#appendImageSlots(pasteRemapped, images, links) : pasteRemapped;
+		const content = audios ? this.#appendAudioSlots(withImages, audios, audioLinks) : withImages;
+		let result = this.#document
+			.peek()
+			.insertRichText(from, to, content, this.#symbols, this.pendingImages, this.pendingAudios);
 		if (images?.length) {
 			result = this.#compactDocumentMedia(result.document, result.cursor);
 		}
+		if (audios?.length) {
+			result = this.#compactDocumentAudios(result.document, result.cursor);
+		}
 		this.#commitEdit(result.document, result.cursor, "edit", before);
 		if (images) this.relinkImages();
+	}
+
+	#compactDocumentAudios(document: AtomDocument, cursor: number): { document: AtomDocument; cursor: number } {
+		const compacted = compactAudioAtoms(document.toRichText(), this.pendingAudios);
+		if (!compacted) return { document, cursor };
+		this.pendingAudioLinks.splice(
+			0,
+			this.pendingAudioLinks.length,
+			...compacted.keep.map(i => this.pendingAudioLinks[i]),
+		);
+		this.pendingAudios.splice(0, this.pendingAudios.length, ...compacted.keep.map(i => this.pendingAudios[i]!));
+		const atoms = compacted.richText.filter(isRichTextAtom);
+		let next = 0;
+		const updated = document.updateAtom(
+			() => true,
+			atom => ({ data: atoms[next++]!, image: atom.image, audio: atom.audio }),
+			this.#symbols,
+		);
+		return { document: updated.document, cursor: updated.offset(cursor) };
+	}
+
+	#appendAudioSlots(
+		rich: RichText,
+		audios: readonly (AudioContent | undefined)[],
+		links?: readonly (string | undefined)[],
+	): RichText {
+		if (audios.length === 0 && typeof rich === "string") return rich;
+		const slots = audios.map((audio, i) => {
+			if (!audio) return 0;
+			this.pendingAudioLinks.push(links?.[i]);
+			return this.pendingAudios.push(audio);
+		});
+		const remap = (input: RichText): RichText =>
+			flattenRichText(input).flatMap((part): RichTextPart[] => {
+				if (typeof part === "string") return [part];
+				if (part.type === "paste") {
+					const content = typeof part.content === "string" ? part.content : remap(part.content);
+					return [content === part.content ? part : { ...part, content }];
+				}
+				if (part.type !== "audio") return [part];
+				const n = slots[part.n - 1];
+				if (!n) return [];
+				const link = links?.[part.n - 1] ?? part.link;
+				if (link) this.pendingAudioLinks[n - 1] = link;
+				return n === part.n && link === part.link ? [part] : [{ ...part, n, ...(link ? { link } : {}) }];
+			});
+		return remap(rich);
 	}
 
 	#buildClipboardDocument(payload: ComposerClipboard): AtomDocument {
@@ -962,6 +1032,74 @@ export class Composer {
 		let n = 1;
 		for (const { data } of this.#document.peek().atoms) if (data.type === "paste") n = Math.max(n, data.n + 1);
 		this.insertRichText([{ type: "paste", n, content, ...(options?.wrapped ? { wrapped: true } : {}) }, " "]);
+	}
+
+	/** Attach an audio recording chip at the caret. */
+	attachAudio(
+		audio: AudioContent,
+		options: { duration?: number; link?: string; waveform?: readonly number[] } = {},
+	): void {
+		const atom: RichTextAtom = {
+			type: "audio",
+			n: 1,
+			...(options.duration !== undefined ? { duration: options.duration } : {}),
+			...(options.waveform && options.waveform.length > 0 ? { waveform: options.waveform } : {}),
+			...(options.link ? { link: options.link } : {}),
+		};
+		this.insertRichText([atom, " "], undefined, undefined, [audio], [options.link]);
+	}
+
+	/** Insert the chip for an audio attachment still preparing; tracks progress until it lands or fails. */
+	beginAudioAttachment(): AudioAttachmentLoad {
+		const placeholder: AudioContent = { type: "audio", data: "", mimeType: "" };
+		const progress = signal<number | undefined>(undefined);
+		this.#loads.set(placeholder, progress);
+		this.#loadsRevision.set(this.#loadsRevision.peek() + 1);
+		this.attachAudio(placeholder);
+		return {
+			progress: fraction => {
+				if (this.#loads.get(placeholder) === progress) progress.set(fraction);
+			},
+			land: (audio, duration, link, waveform) => {
+				if (!this.#loads.delete(placeholder)) return;
+				Object.assign(placeholder, audio);
+				const at = this.pendingAudios.indexOf(placeholder);
+				if (at !== -1) this.pendingAudioLinks[at] = link;
+				const { document, offset } = this.#document.peek().updateAtom(
+					atom => atom.audio === placeholder,
+					atom => ({
+						data: {
+							...(atom.data as Extract<RichTextAtom, { type: "audio" }>),
+							...(duration !== undefined ? { duration } : {}),
+							...(waveform && waveform.length > 0 ? { waveform } : {}),
+							...(link ? { link } : {}),
+						},
+						audio: placeholder,
+					}),
+					this.#symbols,
+				);
+				this.#commitEdit(document, offset(this.#cursor()), "history");
+				this.#linksRevision.set(this.#linksRevision.peek() + 1);
+				this.#settled();
+			},
+			fail: () => {
+				if (!this.#loads.delete(placeholder)) return;
+				const before = this.#document.peek();
+				for (let i = before.atoms.length - 1; i >= 0; i--) {
+					const atom = before.atoms[i]!;
+					if (atom.audio !== placeholder) continue;
+					const to = atom.to + (this.#text()[atom.to] === " " ? 1 : 0);
+					const cursor = this.#cursor();
+					this.#change(atom.from, to, "", cursor - Math.max(0, Math.min(cursor, to) - atom.from), "history");
+				}
+				if (this.pendingAudios.at(-1) === placeholder) {
+					this.pendingAudios.pop();
+					this.pendingAudioLinks.pop();
+					this.#linksRevision.set(this.#linksRevision.peek() + 1);
+				}
+				this.#settled();
+			},
+		};
 	}
 
 	/** Attach an image or a video's preview at the caret. */
@@ -1056,7 +1194,12 @@ export class Composer {
 	/** An attachment stopped loading: once none of the draft's loads, the work held for them runs. */
 	#settled(): void {
 		this.#loadsRevision.set(this.#loadsRevision.peek() + 1);
-		if (!this.#document.peek().atoms.some(atom => atom.image && this.#loads.has(atom.image))) this.#releaseHeld(true);
+		const hasPendingLoad = this.#document
+			.peek()
+			.atoms.some(
+				atom => (atom.image && this.#loads.has(atom.image)) || (atom.audio && this.#loads.has(atom.audio)),
+			);
+		if (!hasPendingLoad) this.#releaseHeld(true);
 	}
 
 	/** End the wait for the draft's attachments: the held work runs (`run`) or is dropped (a new draft). */
@@ -1072,7 +1215,12 @@ export class Composer {
 	 * when none loads: the caller goes ahead now. A new draft drops what is held.
 	 */
 	afterAttachments(run: () => void): boolean {
-		if (!this.#document.peek().atoms.some(atom => atom.image && this.#loads.has(atom.image))) return false;
+		const hasPendingLoad = this.#document
+			.peek()
+			.atoms.some(
+				atom => (atom.image && this.#loads.has(atom.image)) || (atom.audio && this.#loads.has(atom.audio)),
+			);
+		if (!hasPendingLoad) return false;
 		this.#afterLoads.push(run);
 		return true;
 	}
@@ -1095,7 +1243,8 @@ export class Composer {
 	 */
 	attachmentProgress(atom: PositionedAtom): number | null | undefined {
 		this.#loadsRevision();
-		const progress = atom.image && this.#loads.get(atom.image);
+		const key = atom.image ?? atom.audio;
+		const progress = key && this.#loads.get(key);
 		return progress ? (progress() ?? null) : undefined;
 	}
 
@@ -1565,7 +1714,8 @@ export class Composer {
 	/** The attachments the draft's chips stand for, in insertion order (token chips are not attachments). */
 	chips(): readonly PositionedAttachment[] {
 		return this.#document().atoms.filter(
-			(atom): atom is PositionedAttachment => atom.data.type === "paste" || isVisionAtom(atom.data),
+			(atom): atom is PositionedAttachment =>
+				atom.data.type === "paste" || isVisionAtom(atom.data) || isAudioAtom(atom.data),
 		);
 	}
 
@@ -1699,6 +1849,13 @@ export class Composer {
 		return this.pendingImageLinks[atom.data.n - 1] ?? atom.data.link;
 	}
 
+	/** The link of an audio chip's attachment (reactive), if it has one. */
+	audioLink(atom: PositionedAtom): string | undefined {
+		this.#linksRevision();
+		if (!isAudioAtom(atom.data)) return undefined;
+		return this.pendingAudioLinks[atom.data.n - 1] ?? atom.data.link;
+	}
+
 	/**
 	 * Make `image`, `size` pixels, what image chip `atom` stands for (Tern's annotator handed back
 	 * the annotated picture, maybe cropped or grown): it takes the old image's place among
@@ -1741,6 +1898,8 @@ export class Composer {
 		this.#recalledState = false;
 		this.pendingImages.length = 0;
 		this.pendingImageLinks.length = 0;
+		this.pendingAudios.length = 0;
+		this.pendingAudioLinks.length = 0;
 		this.#releaseHeld(false);
 		this.#linksRevision.set(this.#linksRevision.peek() + 1);
 		batch(() => {
@@ -2571,7 +2730,8 @@ export class Composer {
 		this.#atomizeTyped(true);
 		const originalRichText = this.richText();
 		const compacted = compactImageAtoms(originalRichText, this.pendingImages);
-		const richText = compacted?.richText ?? originalRichText;
+		const compactedAudios = compactAudioAtoms(compacted?.richText ?? originalRichText, this.pendingAudios);
+		const richText = compactedAudios?.richText ?? compacted?.richText ?? originalRichText;
 		let text = richTextToLlmText(richText);
 		if (this.#submitTransform) {
 			const next = this.#submitTransform(text);
@@ -2589,9 +2749,17 @@ export class Composer {
 		// The synchronous submission handler reads these slots; unreferenced attachments stay in recall only.
 		const images = compacted ? compacted.keep.map(i => this.pendingImages[i]!) : this.pendingImages.splice(0);
 		const links = compacted ? compacted.keep.map(i => this.pendingImageLinks[i]) : this.pendingImageLinks.splice(0);
+		const audios = compactedAudios
+			? compactedAudios.keep.map(i => this.pendingAudios[i]!)
+			: this.pendingAudios.splice(0);
+		const audioLinks = compactedAudios
+			? compactedAudios.keep.map(i => this.pendingAudioLinks[i])
+			: this.pendingAudioLinks.splice(0);
 		this.#resetDraft();
 		this.pendingImages.push(...images);
 		this.pendingImageLinks.push(...links);
+		this.pendingAudios.push(...audios);
+		this.pendingAudioLinks.push(...audioLinks);
 		(this.onSubmit ?? this.#options.onSubmit)?.(text, richText);
 	}
 
@@ -2841,6 +3009,13 @@ export class Composer {
 			...(this.#faint() ? { faint: true } : {}),
 		}));
 
+		const chipSymbols = { symbol: (key: string) => this.#symbols?.(key) ?? currentTheme().symbols.symbol(key) };
+		const pendingChipLabel = (pending: ComposerPendingCompaction, budget: string | undefined): string => {
+			const cold = pending.reason !== undefined && pending.reason !== "model-switch";
+			const label = compactionLabel(pending.method, "pending", chipSymbols, cold ? "cold-resume" : undefined);
+			return budget ? `${label} ${budget}` : label;
+		};
+
 		const modeChip = (): JSXNode => {
 			const s = shell();
 			if (!s && this.#state().btw) {
@@ -2893,10 +3068,15 @@ export class Composer {
 			}
 			const pendingCompaction = this.#state().pendingCompaction;
 			if (!s && pendingCompaction) {
-				const label = formatPendingCompactionLabel(pendingCompaction);
-				const target = label ? ` to ${label} tokens` : "";
-				const trigger = pendingCompaction.reason === "model-switch" ? "model switch" : "cold resume";
-				const method = `${pendingCompaction.method[0]?.toUpperCase() ?? ""}${pendingCompaction.method.slice(1)}`;
+				const budget = pendingCompactionBudget(pendingCompaction);
+				const target = budget ? ` to ${budget} tokens` : "";
+				const trigger =
+					pendingCompaction.reason === "model-switch"
+						? " (model switch)"
+						: pendingCompaction.reason
+							? " (cold resume)"
+							: "";
+				const method = compactionLabel(pendingCompaction.method, "pending");
 				return (
 					<row
 						key="mode"
@@ -2904,11 +3084,14 @@ export class Composer {
 						tone="accent"
 						align="center"
 						gap="xs"
-						title={`${method} compaction${target} on send (${trigger}) · ⌫ at start or click to cancel`}
+						title={`${method}${target} on send${trigger} · ⌫ at start or click to cancel`}
 						actions={{ click: CANCEL_COMPACTION_ACTION }}
 					>
-						<icon key="icon" name="vibrate" />
-						{label && <text key="label" spans={[{ s: "accent strong", t: label }]} wrap="none" />}
+						<text
+							key="label"
+							spans={[{ s: "accent strong", t: pendingChipLabel(pendingCompaction, budget) }]}
+							wrap="none"
+						/>
 					</row>
 				);
 			}
@@ -3217,10 +3400,8 @@ export class Composer {
 			if (state.shell || state.btw || state.tangent !== undefined || state.skipsAsk || !state.pendingCompaction) {
 				return undefined;
 			}
-			const glyph = (this.#symbols ?? (key => currentTheme().symbols.symbol(key)))("cmd.vibrate");
-			const label = formatPendingCompactionLabel(state.pendingCompaction);
-			const text = label ? `${glyph} ${label}` : glyph;
-			return [{ s: "accent strong", t: text }, { t: " " }];
+			const label = pendingChipLabel(state.pendingCompaction, pendingCompactionBudget(state.pendingCompaction));
+			return [{ s: "accent strong", t: label }, { t: " " }];
 		};
 
 		const field = (
