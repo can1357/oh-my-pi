@@ -57,12 +57,9 @@ export class PersistentThinking {
 		while (after && isPerCallContextMessage(messages[after - 1])) after--;
 		const anchor = messages[after - 1];
 		if (!anchor) return context;
-		for (const control of controls) {
-			if (control.after > after || !matchesAnchor(control, messages)) {
-				controls.length = 0;
-				break;
-			}
-		}
+		// Controls before a rewrite (a branch switch, a cut fork) still describe the bytes those turns sent.
+		const stale = controls.findIndex(control => control.after > after || !matchesAnchor(control, messages));
+		if (stale !== -1) controls.length = stale;
 		const last = controls.at(-1);
 		if (!active && !last) return context;
 
@@ -104,6 +101,20 @@ export class PersistentThinking {
 		}
 
 		return { ...context, messages: this.#project(messages, messages.length, controls.length) };
+	}
+
+	/**
+	 * Carry the controls over when the conversation continues under a new provider session id (a fork):
+	 * its requests keep sending the controls the transcript was sent with.
+	 */
+	rekey(from: string | undefined, to: string | undefined): void {
+		if (from !== undefined && this.#sessionId === from) this.#sessionId = to;
+	}
+
+	/** Start from `source`'s controls for a clone of its conversation running under `sessionId`. */
+	inherit(source: PersistentThinking, sessionId: string): void {
+		this.#controls.push(...source.#controls);
+		this.#sessionId = sessionId;
 	}
 
 	/** Native compaction replays only controls inside the cut, without advancing the main loop's clock. */

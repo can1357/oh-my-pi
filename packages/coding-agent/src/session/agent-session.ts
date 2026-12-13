@@ -298,12 +298,7 @@ import { cfgSecretsEnabled, isSecretsScannerEnabled } from "../secrets/settings"
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
 import { flushSharpshooterExtraction } from "../sharpshooter/extract";
 import { toolReadsSkillUris } from "../system-prompt";
-import {
-	AUTO_THINKING,
-	parseConfiguredThinkingLevel,
-	shouldDisableReasoning,
-	toReasoningEffort,
-} from "../thinking/levels";
+import { AUTO_THINKING, parseConfiguredThinkingLevel, shouldDisableReasoning } from "../thinking/levels";
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
 import type { ImageAttachmentEntry, ToolSession } from "../tools";
@@ -7890,6 +7885,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (notifyChange) this.#notifySessionChangeCallbacks();
 		}
 		const sid = this.#activeProviderSessionId(sessionId);
+		// A fork continues the transcript under the new id; Persistent controls a rewritten
+		// history no longer anchors are dropped on the next request.
+		this.#persistentThinking?.rekey(this.agent.sessionId, sid);
 		this.agent.sessionId = sid;
 		this.agent.setMetadataResolver((provider: string) =>
 			buildSessionMetadata(sid, provider, this.#modelRegistry.authStorage),
@@ -16382,6 +16380,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					: persistent.replaySideTurn(context, context.messages.findIndex(isSideRequestStart), model, parent),
 			options: prepared,
 		};
+	}
+
+	/** Persistent-mode controls the main turns send; a clone of this conversation starts from them. */
+	get persistentThinking(): PersistentThinking | undefined {
+		return this.#persistentThinking;
 	}
 
 	/**
