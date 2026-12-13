@@ -12,8 +12,9 @@
  * Terminal look: `omp.custom*` / `omp.hook` (`src/ui/styles/messages/frame.ts`).
  */
 import { computed, type JSXNode, type Reactive, read, untrack } from "@oh-my-pi/pi-tui";
+import { displayLines } from "@oh-my-pi/pi-tui/text/sanitize";
 import type { TspTone } from "@oh-my-pi/pi-wire";
-import { LIVE_DELEGATION_MESSAGE_TYPE } from "../../../session/transcript/messages";
+import { LIVE_DELEGATION_MESSAGE_TYPE, LIVE_REFERENCE_MESSAGE_TYPE } from "../../../session/transcript/messages";
 import { cardExpansion } from "../expansion";
 
 /** The message a frame shows. */
@@ -31,6 +32,8 @@ export type FrameRenderer = (expanded: boolean) => JSXNode | undefined;
 export interface MessageFrameProps {
 	readonly message: FramedMessage;
 	readonly role: string;
+	/** Header text in place of the message's type. */
+	readonly label?: string;
 	/** Symbol key of the glyph before the type in the terminal header (`icon.package`). */
 	readonly icon?: string;
 	/** A literal glyph before the type (instead of `icon`). */
@@ -83,7 +86,7 @@ export function MessageFrame(props: MessageFrameProps): JSXNode {
 	});
 	const text = messageText(props.message.content);
 	const collapse = props.collapseAfterLines;
-	const tag = props.message.customType;
+	const tag = props.label ?? props.message.customType;
 	return () => {
 		const custom = rendered();
 		if (custom !== undefined) {
@@ -116,13 +119,35 @@ export function MessageFrame(props: MessageFrameProps): JSXNode {
 	};
 }
 
-/** An extension's custom message (`custom` role; legacy hook messages and live delegations included). */
+/** Lines of a pasted reference shown while collapsed. */
+const REFERENCE_COLLAPSED_LINES = 8;
+
+/** An extension's custom message (`custom` role; legacy hook messages and live-call messages included). */
 export function CustomMessageBlock(props: {
 	message: FramedMessage & { readonly role?: string };
 	expanded: Reactive<boolean>;
 	renderer?: FrameRenderer;
 	onToggle?: (expanded: boolean) => void;
 }): JSXNode {
+	if (props.message.customType === LIVE_REFERENCE_MESSAGE_TYPE) {
+		// Indented code keeps it verbatim: Markdown would eat a pasted URL's underscores or a snippet's `#` lines.
+		const code = displayLines(messageText(props.message.content))
+			.map(line => `    ${line}`)
+			.join("\n");
+		return (
+			<MessageFrame
+				message={{ customType: props.message.customType, content: code }}
+				role="omp.custom.reference"
+				label="Reference"
+				icon="icon.pin"
+				borderColor="borderAccent"
+				collapseAfterLines={REFERENCE_COLLAPSED_LINES}
+				renderer={props.renderer}
+				expanded={props.expanded}
+				onToggle={props.onToggle}
+			/>
+		);
+	}
 	const delegation = props.message.customType === LIVE_DELEGATION_MESSAGE_TYPE;
 	const hook = props.message.role === "hookMessage";
 	return (

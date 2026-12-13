@@ -2,16 +2,22 @@ import * as os from "node:os";
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { AudioCapture } from "@oh-my-pi/pi-natives";
-import { prompt, toError } from "@oh-my-pi/pi-utils";
+import { logger, prompt, toError } from "@oh-my-pi/pi-utils";
 import { cfgOffline } from "../config/auxiliary-model-policy";
+import { detectPastedSecrets } from "../secrets/detect";
+import { allocateEphemeralSecretId } from "../secrets/id";
+import { cfgSecretsEnabled, isSecretsPasteEnabled } from "../secrets/settings";
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionEvent } from "../session/agent-session-events";
-import { LIVE_DELEGATION_MESSAGE_TYPE } from "../session/messages";
+import { LIVE_DELEGATION_MESSAGE_TYPE, LIVE_REFERENCE_MESSAGE_TYPE } from "../session/messages";
 import agentFinalMessageTemplate from "./prompts/agent-final-message.md" with { type: "text" };
 import liveInstructionsTemplate from "./prompts/live-instructions.md" with { type: "text" };
+import liveReferenceTemplate from "./prompts/live-reference.md" with { type: "text" };
 import {
 	buildDelegationContextAppend,
 	buildSessionClose,
+	buildSessionContextAppend,
+	chunkLabeledLiveContext,
 	chunkLiveContext,
 	type LiveClientMessage,
 	type LiveServerEvent,
@@ -44,6 +50,8 @@ export interface LiveSessionCallbacks {
 	onTranscript(transcript: LiveTranscript | undefined): void;
 	/** Reports one terminal stop, optionally carrying its cause. */
 	onTerminal(error?: Error): void;
+	/** A pasted text could not be added; the call continues. */
+	onReferenceError?(error: Error): void;
 }
 
 /** Dependencies and presentation callbacks for a live session. */
@@ -89,6 +97,14 @@ function currentUser(): { username: string; firstName: string } {
 	return { username, firstName: firstPart ?? "there" };
 }
 
+/** Text the user pasted into the call. */
+interface LiveReference {
+	/** The paste, trimmed; once protected, with its secrets as placeholders. */
+	text: string;
+	/** Session the paste belongs to; it is dropped rather than recorded into another one. */
+	sessionId: string;
+}
+
 /** Coordinates the realtime conversational surface with normal AgentSession turns. */
 export class LiveSessionController {
 	readonly #session: AgentSession;
@@ -108,6 +124,8 @@ export class LiveSessionController {
 	#sendChain: Promise<void> = Promise.resolve();
 	#stopPromise: Promise<void> | undefined;
 	#started = false;
+	/** The transport finished connecting, so context appends can go out. */
+	#connected = false;
 	#stopped = false;
 	#terminalEmitted = false;
 	#failure: Error | undefined;
@@ -126,6 +144,10 @@ export class LiveSessionController {
 	#userTranscriptTurn = 0;
 	#assistantTranscriptTurn = 0;
 	#lastTranscript: LiveTranscript | undefined;
+	/** Pastes being protected and sent, in paste order. */
+	#referenceChain: Promise<void> = Promise.resolve();
+	/** Protected references the agent session has not received yet, oldest first; see {@link #recordReferences}. */
+	readonly #heldReferences: LiveReference[] = [];
 	readonly #outputActivity = new OutputActivity(() =>
 		this.#guardEvent(() => {
 			if (!this.#activeDelegationId) this.#refreshAudioPhase();
@@ -204,6 +226,7 @@ export class LiveSessionController {
 				throw this.#failure ?? new Error("The live session stopped while connecting.");
 			}
 			this.#assertProviderAllowed();
+			this.#connected = true;
 			if (this.#muted) await transport.setMuted(true);
 			if (this.#stopped) {
 				throw this.#failure ?? new Error("The live session stopped before recording began.");
@@ -253,6 +276,70 @@ export class LiveSessionController {
 		}
 	}
 
+	/**
+	 * Sends user-pasted text to the voice model as context and records it in the agent session.
+	 * Returns false when the text is blank or the call cannot send (not yet connected, or stopped).
+	 * Both models and the session get it shortly after, its secrets masked.
+	 */
+	addReference(text: string): boolean {
+		const pasted = text.trim();
+		if (!pasted || !this.#connected || this.#stopped) return false;
+		const reference: LiveReference = { text: pasted, sessionId: this.#session.sessionId };
+		// Chained: protecting secrets waits on the session, and references reach both models in paste order.
+		// A failed paste is reported and the chain goes on, so later pastes still deliver.
+		this.#referenceChain = this.#referenceChain
+			.then(() => this.#deliverReference(reference))
+			.catch(cause => this.#reportReferenceError(cause));
+		return true;
+	}
+
+	/** Masks a paste's secrets, then sends it to the voice model and hands it to the agent session. */
+	async #deliverReference(pasted: LiveReference): Promise<void> {
+		const text = await this.#protectSecrets(pasted.text);
+		const sessionId = pasted.sessionId;
+		if (this.#session.sessionId !== sessionId) {
+			logger.debug("Dropped a live reference pasted before a session change");
+			return;
+		}
+		// Every part opens with the label, so pasted text never starts an append (say, a forged final answer).
+		// No channel, like the backend's final answer: the voice may discuss it; commentary is silent progress.
+		const label = (part: number, parts: number) => prompt.render(liveReferenceTemplate, { part, parts });
+		for (const chunk of chunkLabeledLiveContext(text, label)) this.#queueSend(buildSessionContextAppend(chunk));
+		this.#heldReferences.push({ text, sessionId });
+		if (this.#stopped) this.#recordReferences(this.#session.isStreaming ? "nextTurn" : undefined);
+		else if (!this.#session.isStreaming) this.#recordReferences();
+	}
+
+	/**
+	 * `text` with its secrets as placeholders, the form prompts are stored in. With secret protection on,
+	 * detected secrets the session does not mask yet are registered first, like a composer paste left
+	 * unnamed: a value saved under a name keeps it, any other is session-only. No naming prompt, since it
+	 * would replace the live panel.
+	 */
+	async #protectSecrets(text: string): Promise<string> {
+		const session = this.#session;
+		if (isSecretsPasteEnabled(cfgSecretsEnabled.get(session.settings))) {
+			const known = session.obfuscator;
+			const unmasked = new Set<string>();
+			for (const span of detectPastedSecrets(text)) {
+				if (!known || known.obfuscate(span.value) === span.value) unmasked.add(span.value);
+			}
+			if (unmasked.size > 0) {
+				const store = await session.userSecretStore.catch(() => undefined);
+				const activeIds = new Set(session.obfuscator?.getNamedSecrets().map(entry => entry.id));
+				for (const value of unmasked) {
+					const savedId = store?.findIdByValue(value);
+					if (savedId) await session.registerNamedSecret(savedId, value);
+					else
+						await session.registerNamedSecret(allocateEphemeralSecretId(activeIds, store), value, {
+							ephemeral: true,
+						});
+				}
+			}
+		}
+		return session.obfuscator?.obfuscate(text) ?? text;
+	}
+
 	/** Stops recording, closes the live session, and emits one terminal callback. */
 	stop(): Promise<void> {
 		if (!this.#stopPromise) this.#stopPromise = this.#stop();
@@ -262,6 +349,8 @@ export class LiveSessionController {
 	async #stop(): Promise<void> {
 		this.#stopped = true;
 		if (this.#session.activeVoiceCall === this.#callId) this.#session.activeVoiceCall = undefined;
+		// No spoken request will carry held references now: idle records them at once, mid-run the next prompt does.
+		if (this.#heldReferences.length > 0) this.#recordReferences(this.#session.isStreaming ? "nextTurn" : undefined);
 		if (
 			this.#phase === "connecting" ||
 			(cfgOffline.get(this.#session.settings) && this.#session.model?.provider !== "openai-codex")
@@ -357,6 +446,8 @@ export class LiveSessionController {
 		this.#session.activeVoiceCall = this.#callId;
 		this.#activeDelegationId = event.item.id;
 		this.#refreshAudioPhase();
+		// Issued first, references pasted mid-run reach the session ahead of the request that may cite them.
+		this.#recordReferences();
 		// No end-of-call message follows: the model sees the call's end before the next typed prompt,
 		// derived from the transcript at LLM conversion (`convertToLlm`), so it survives a crash or switch.
 		void this.#session
@@ -370,6 +461,41 @@ export class LiveSessionController {
 				{ triggerTurn: true },
 			)
 			.catch(cause => this.#reportFailure(toError(cause)));
+	}
+
+	/**
+	 * Records held references in the agent session, oldest first; a paste alone never starts or extends a turn.
+	 * Idle, the default delivery appends, paints, and saves them. Mid-run they stay held: a steer would skip the
+	 * run's pending tool calls and force another model call, an aside can extend or wake a turn, and a `nextTurn`
+	 * message reaches only the next typed prompt, never a spoken request's turn. Held ones go out just ahead of
+	 * the next spoken request (as steers ahead of its own when a run streams; one-at-a-time steering gives each
+	 * its own step there), with the next paste once idle, or at the call's end (`deliverAs`). One held for a
+	 * session that is no longer active is dropped.
+	 */
+	#recordReferences(deliverAs?: "nextTurn"): void {
+		for (const { text, sessionId } of this.#heldReferences.splice(0)) {
+			if (sessionId !== this.#session.sessionId) {
+				logger.debug("Dropped a live reference held for a previous session");
+				continue;
+			}
+			void this.#session
+				.sendCustomMessage(
+					{ customType: LIVE_REFERENCE_MESSAGE_TYPE, content: text, display: true, attribution: "agent" },
+					deliverAs ? { deliverAs } : undefined,
+				)
+				.catch(cause => this.#reportReferenceError(cause));
+		}
+	}
+
+	/** A failed paste costs only itself: the call stays up. A broken transport still ends it in {@link #queueSend}. */
+	#reportReferenceError(cause: unknown): void {
+		const error = toError(cause);
+		logger.warn("Live reference was not added", { error: error.message });
+		try {
+			this.#callbacks.onReferenceError?.(error);
+		} catch (callbackError) {
+			logger.debug("Live reference error callback threw", { error: toError(callbackError).message });
+		}
 	}
 
 	/** Offline mode reaches only the session's provider, unless `live.endpoint` names the voice server. */

@@ -1,11 +1,19 @@
-/** `omp.app.live`: the call panel, a box around a two-row energy spectrum and the transcript, status and hints on its bottom edge. */
+/**
+ * `omp.app.live`: the call panel, a box around a two-row energy spectrum, the
+ * transcript, the dim context field and, while one shows, its notice; the
+ * status and key hints sit on its bottom edge.
+ */
 import type { UiNode } from "@oh-my-pi/pi-tui";
-import { type Block, defineRolePainter } from "@oh-my-pi/pi-tui/term/paint";
+import { inputLine } from "@oh-my-pi/pi-tui/term/painters/prefs";
+import { type Block, defineRolePainter, roleOf } from "@oh-my-pi/pi-tui/term/paint";
+import { renderSpans } from "@oh-my-pi/pi-tui/text/highlight";
 import { padTo, truncate, truncateStart, visibleWidth } from "@oh-my-pi/pi-tui/text/width";
-import type { TspTextProps } from "@oh-my-pi/pi-wire";
+import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
+import type { TspInputProps, TspSpan, TspTextProps } from "@oh-my-pi/pi-wire";
 import type { LiveCardTerm } from "../../../apps/live-visualizer/live-visualizer";
 import { type LivePhase, PHASE_COLORS, PHASE_ICONS } from "../../../apps/live-visualizer/model";
-import { keyLabel } from "../../../keys/hints";
+import { actionKeyId, keyLabel } from "../../../keys/hints";
+import { findNode } from "../../../node-tree";
 
 const BLOCKS = [" ", "▁", "▂", "▃", "▄", "▅", "▆", "▇", "█"] as const;
 const SPECTRUM_ROWS = 2;
@@ -26,9 +34,21 @@ function spectrum(frame: number, energy: number, width: number): string[] {
 	return rows;
 }
 
-function transcriptOf(card: UiNode): string {
-	const text = card.children().find(child => child.kind === "text");
-	return ((text?.props() as TspTextProps | undefined)?.spans ?? []).map(span => span.t).join("");
+/** Spans of the card's text child with `role`. */
+function spansWithRole(card: UiNode, role: string): readonly TspSpan[] {
+	return (findNode(card, child => roleOf(child) === role)?.props() as TspTextProps | undefined)?.spans ?? [];
+}
+
+/** The context field after its prompt: the text around the caret, or the dim placeholder (no caret: the field is quiet until used). */
+function fieldRow(theme: Theme, props: TspInputProps, width: number): string {
+	const text = props.text ?? "";
+	const promptSpans = props.prompt ?? "";
+	const styledPrompt = typeof promptSpans === "string" ? promptSpans : renderSpans(promptSpans, theme);
+	const prompt = truncate(styledPrompt, width, theme.symbols.ellipsis);
+	const room = width - visibleWidth(prompt);
+	if (text !== "") return `${prompt}${inputLine(text, props.cursor ?? text.length, room, "")}`;
+	const placeholder = typeof props.placeholder === "string" ? props.placeholder : "";
+	return `${prompt}${theme.fg("dim", truncate(placeholder, Math.max(0, room), theme.symbols.ellipsis))}`;
 }
 
 defineRolePainter("card", "omp.app.live", (node, cx): Block => {
@@ -41,10 +61,21 @@ defineRolePainter("card", "omp.app.live", (node, cx): Block => {
 	const inner = round ? width - 4 : width - 2;
 	const border = (text: string) => theme.fg("border", text);
 	const color = phase === "muted" ? "dim" : phase === "error" ? "error" : "success";
-	const transcript = truncateStart(transcriptOf(node), inner);
+	const transcript = truncateStart(
+		spansWithRole(node, "omp.app.live.transcript")
+			.map(span => span.t)
+			.join(""),
+		inner,
+	);
+	const notice = spansWithRole(node, "omp.app.live.notice");
+	const field = (findNode(node, child => child.kind === "input")?.props() ?? {}) as TspInputProps;
 	const body = [
 		...spectrum(frame, facts?.energy ?? 0, inner).map(row => theme.fg(color, row)),
 		`${theme.fg("accent", transcript)}${" ".repeat(Math.max(0, inner - visibleWidth(transcript)))}`,
+		fieldRow(theme, field, inner),
+		...(notice.some(span => span.t !== "")
+			? [truncate(renderSpans(notice, theme), inner, theme.symbols.ellipsis)]
+			: []),
 	];
 	const box = round
 		? theme.symbols.box
@@ -55,14 +86,17 @@ defineRolePainter("card", "omp.app.live", (node, cx): Block => {
 		rows.push(
 			round
 				? `${border(box.vertical)} ${padTo(row, inner)} ${border(box.vertical)}`
-				: `${border(box.vertical)}${row}${right ? border(box.vertical) : ""}`,
+				: `${border(box.vertical)}${padTo(row, inner)}${right ? border(box.vertical) : ""}`,
 		);
 	}
 	const frames = theme.symbols.spinnerFrames;
 	const icon = phase === "working" && frames.length > 0 ? frames[frame % frames.length] : PHASE_ICONS[phase];
 	const status = `${icon} ${phase}`;
 	const edge = width - 2;
-	const full = ` ${status} · ${keyLabel(theme, "space")} mute · ${keyLabel(theme, "escape")} end `;
+	const keys = field.text
+		? `${keyLabel(theme, actionKeyId("tui.input.submit", "enter"))} add · ${keyLabel(theme, "escape")} clear`
+		: `${keyLabel(theme, "space")} mute · ${keyLabel(theme, "escape")} end`;
+	const full = ` ${status} · ${keys} `;
 	const short = ` ${status} `;
 	const label = edge >= visibleWidth(full) + 1 ? full : edge >= visibleWidth(short) + 1 ? short : "";
 	const corner = right ? box.bottomRight : "";

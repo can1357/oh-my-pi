@@ -11,7 +11,10 @@ import { LiveCommandController } from "@oh-my-pi/pi-coding-agent/modes/controlle
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 import type { AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/session/agent-session-events";
 import { type OverlayHandle, Shell } from "@oh-my-pi/pi-coding-agent/ui/shell/index";
-import { type JSXNode, signal } from "@oh-my-pi/pi-tui";
+import { type JSXNode, signal, type UiNode } from "@oh-my-pi/pi-tui";
+import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
+import { stripEscapes } from "@oh-my-pi/pi-tui/text/ansi";
+import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 import { keyEvent } from "../../helpers/input-harness";
 
 /** Fake InteractiveModeContext on a real shell, recording every dialog mounted in the composer's place. */
@@ -44,6 +47,7 @@ interface StubBehavior {
 /** A controller whose sessions are real `LiveSessionController`s with stubbed start/stop. */
 function stubbed(ctx: InteractiveModeContext, behave: (index: number) => StubBehavior = () => ({})) {
 	const created: LiveSessionControllerOptions[] = [];
+	const sessions: LiveSessionController[] = [];
 	const controller = new LiveCommandController(ctx, options => {
 		const behavior = behave(created.length);
 		created.push(options);
@@ -51,9 +55,15 @@ function stubbed(ctx: InteractiveModeContext, behave: (index: number) => StubBeh
 		vi.spyOn(session, "start").mockImplementation(async () => behavior.start?.(options));
 		vi.spyOn(session, "stop").mockImplementation(async () => behavior.stop?.(options));
 		if (behavior.sdpAnswer) Object.defineProperty(session, "sdpAnswer", { value: behavior.sdpAnswer });
+		sessions.push(session);
 		return session;
 	});
-	return { controller, created };
+	return { controller, created, sessions };
+}
+
+/** The visible rows of the call panel mounted in the composer's place. */
+function panelRows(panel: UiNode): string[] {
+	return paintNode(staticEnvironment(loadThemeSync("dark")), panel, 100).rows.map(stripEscapes);
 }
 
 /** Drains microtasks until `done` holds (bounded), instead of sleeping. */
@@ -223,6 +233,66 @@ describe("LiveCommandController", () => {
 		expect(dialogs.every(dialog => dialog.closed)).toBe(true);
 		expect(shell.overlays.open()).toBe(false);
 		expect(controller.active).toBe(false);
+	});
+
+	it("adds text submitted in the call panel to the active call and confirms it", async () => {
+		const { ctx, dialogs } = createContext();
+		const { controller, sessions } = stubbed(ctx);
+		try {
+			await controller.handleCommand();
+			const addReference = vi.spyOn(sessions[0]!, "addReference").mockReturnValue(true);
+			const panel = dialogs[0]!.node;
+			const pasted = "https://example.com/build/42\nexit code 1";
+			expect(panel.handlers.onPaste?.({ text: pasted })).toBe(true);
+			expect(panel.handlers.onKey?.(keyEvent("enter"))).toBe(true);
+
+			expect(addReference).toHaveBeenCalledWith(pasted);
+			const rows = panelRows(panel);
+			expect(rows.some(row => row.includes("Added to the call"))).toBe(true);
+			// The field is empty again: its placeholder shows.
+			expect(rows.some(row => row.includes("› Paste links, code or extra context"))).toBe(true);
+		} finally {
+			await controller.stop();
+		}
+	});
+
+	it("keeps text the call could not take and says why", async () => {
+		const { ctx, dialogs } = createContext();
+		const { controller, sessions } = stubbed(ctx);
+		try {
+			await controller.handleCommand();
+			vi.spyOn(sessions[0]!, "addReference").mockReturnValue(false);
+			const panel = dialogs[0]!.node;
+			panel.handlers.onPaste?.({ text: "https://example.com/doc" });
+			panel.handlers.onKey?.(keyEvent("enter"));
+
+			const rows = panelRows(panel);
+			expect(rows.some(row => row.includes("Not connected yet"))).toBe(true);
+			expect(rows.some(row => row.includes("› https://example.com/doc"))).toBe(true);
+			expect(rows.some(row => row.includes("Added to the call"))).toBe(false);
+			// The call still runs.
+			expect(controller.active).toBe(true);
+		} finally {
+			await controller.stop();
+		}
+	});
+
+	it("shows a failed add in the call panel and keeps the call", async () => {
+		const { ctx, dialogs } = createContext();
+		const { controller, created } = stubbed(ctx);
+		try {
+			await controller.handleCommand();
+			created[0]!.callbacks.onReferenceError?.(new Error("session write failed\nEACCES"));
+
+			const rows = panelRows(dialogs[0]!.node);
+			expect(rows.some(row => row.includes("Could not add the pasted text: session write failed EACCES"))).toBe(
+				true,
+			);
+			expect(controller.active).toBe(true);
+			expect(dialogs[0]!.closed).toBe(false);
+		} finally {
+			await controller.stop();
+		}
 	});
 });
 
