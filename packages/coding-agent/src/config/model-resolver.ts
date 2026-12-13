@@ -565,6 +565,7 @@ export function resolveProviderModelReference(
 	provider: string,
 	modelId: string,
 	availableModels: readonly Model<Api>[],
+	settings?: Settings,
 ): Model<Api> | undefined {
 	const normalizedProvider = provider.trim().toLowerCase();
 	const trimmedModelId = modelId.trim();
@@ -643,7 +644,11 @@ export function resolveProviderModelReference(
 			return undefined;
 		}
 		if (fallback !== undefined) {
-			return cloneModelWithRequestedId(fallback, modelId);
+			const resolved = cloneModelWithRequestedId(fallback, modelId);
+			// The synthesized route variant is judged on the same rules as catalog rows so a
+			// denied selector cannot slip through by never having a catalog row of its own.
+			if (settings && modelIsDisabled(resolved, settings)) return undefined;
+			return resolved;
 		}
 	}
 
@@ -1794,24 +1799,28 @@ export function extractExplicitThinkingSelector(
 }
 
 /**
- * Resolve a model identifier or pattern to a Model instance.
+ * Resolve a model identifier or pattern to a Model instance, refusing the
+ * resolved model when `disabledModels` denies it (last match wins, `!`
+ * re-enables). Callers without settings keep the raw resolution.
  */
 export function resolveModelFromString(
 	value: string,
 	available: Model<Api>[],
 	matchPreferences?: ModelMatchPreferences,
+	settings?: Settings,
 ): Model<Api> | undefined {
 	const exact = available.find(model => `${model.provider}/${model.id}` === value);
-	if (exact) return exact;
+	if (exact && settings && modelIsDisabled(exact, settings)) return undefined;
 	const parsed = parseModelString(value, {
 		...MAX_THINKING_SUFFIX_OPTIONS,
 		isLiteralModelId: (provider, id) => available.some(model => model.provider === provider && model.id === id),
 	});
 	if (parsed) {
 		const parsedExact = available.find(model => model.provider === parsed.provider && model.id === parsed.id);
-		if (parsedExact) return parsedExact;
+		if (parsedExact && settings && modelIsDisabled(parsedExact, settings)) return undefined;
 	}
-	return parseModelPattern(value, available, matchPreferences).model;
+	const resolved = parseModelPattern(value, available, matchPreferences).model;
+	return resolved && settings && modelIsDisabled(resolved, settings) ? undefined : resolved;
 }
 
 /** A resolved role-chain attempt and whether configuration explicitly admitted it. */
@@ -2167,13 +2176,26 @@ export function resolveRoleSelection(
 export function resolveAdvisorRoleSelection(
 	settings: Settings,
 	availableModels: Model<Api>[],
+	allModels?: Model<Api>[],
 ): { model: Model<Api>; thinkingLevel?: ConfiguredThinkingLevel } | undefined {
 	const pool = filterAvailableModelsByDisabledPatterns(availableModels, disabledModelPatterns(settings));
 	const resolved = resolveModelRoleValue(formatModelRoleAlias("advisor"), pool, {
 		settings,
 		matchPreferences: getModelMatchPreferences(settings),
 	});
-	return resolved.model ? { model: resolved.model, thinkingLevel: resolved.thinkingLevel } : undefined;
+	if (resolved.model) return { model: resolved.model, thinkingLevel: resolved.thinkingLevel };
+	// A `!`-re-enabled synthesized variant survives the unfiltered resolution but
+	// not the filtered pool that dropped its base row; accept it only when allowed.
+	if (allModels && !resolved.model) {
+		const unfiltered = resolveModelRoleValue(formatModelRoleAlias("advisor"), allModels, {
+			settings,
+			matchPreferences: getModelMatchPreferences(settings),
+		});
+		if (unfiltered.model && !modelIsDisabled(unfiltered.model, settings)) {
+			return { model: unfiltered.model, thinkingLevel: unfiltered.thinkingLevel };
+		}
+	}
+	return undefined;
 }
 
 /**
@@ -2634,14 +2656,24 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 		const role = !cliProvider && alias !== DEFAULT_MODEL_ROLE_ALIAS && getModelRoleAlias(alias, settings);
 		const pattern = role && settings?.getModelRole(role)?.trim();
 		if (pattern && !/[,*?[\]]/.test(pattern) && modelRoleAliasPrefixLength(pattern) === undefined) {
-			const target = tryResolveExplicitProviderCliModel(undefined, pattern, modelRegistry, disabled)?.model;
+			const target = tryResolveExplicitProviderCliModel(
+				undefined,
+				pattern,
+				modelRegistry,
+				disabled,
+				settings,
+			)?.model;
 			if (target) {
 				// An authenticated flat id named "@role" or "pi/role" beats the
 				// role. Resolve in the preferred pool first, preserving that rule,
 				// role metadata, routing and model-specific thinking normalization.
 				available ??= modelRegistry.getAvailable();
 				const enabled = disabled.size ? available.filter(model => !disabled.has(model.provider)) : available;
-				const result = resolveCliModelInScope({ ...options, cliModel }, { all: enabled, available: enabled });
+				const result = resolveCliModelInScope(
+					{ ...options, cliModel },
+					{ all: enabled, available: enabled },
+					settings,
+				);
 				if (result.model) return result;
 			}
 		}
@@ -2660,7 +2692,7 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 		isDisabledModel(model) ||
 		(disabledPatterns.length > 0 &&
 			resolveDisabledModelKeys([model], disabledPatterns).has(formatModelString(model)));
-	if (disabled.size === 0 && disabledPatterns.length === 0) return resolveCliModelInScope(scoped, scope);
+	if (disabled.size === 0 && disabledPatterns.length === 0) return resolveCliModelInScope(scoped, scope, settings);
 	const refusal = (
 		error: string,
 		denied: { disabledProvider?: string; disabledModel?: string },
@@ -2673,10 +2705,14 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 		...denied,
 	});
 
-	const enabled = resolveCliModelInScope(scoped, {
-		all: scope.all.filter(model => !disabled.has(model.provider) && !isDisabledModel(model)),
-		available: scope.available.filter(model => !disabled.has(model.provider) && !isDisabledModel(model)),
-	});
+	const enabled = resolveCliModelInScope(
+		scoped,
+		{
+			all: scope.all.filter(model => !disabled.has(model.provider) && !isDisabledModel(model)),
+			available: scope.available.filter(model => !disabled.has(model.provider) && !isDisabledModel(model)),
+		},
+		settings,
+	);
 	if (enabled.model) {
 		if (isDenied(enabled.model)) {
 			const selector = formatModelString(enabled.model);
@@ -2691,7 +2727,7 @@ export function resolveCliModel(options: CliModelOptions): ResolveCliModelResult
 	// Nothing enabled matched. An explicit `--provider` names its target
 	// directly; otherwise re-resolve unfiltered to see what the selector was
 	// aiming at, so the refusal names the provider instead of reading as a typo.
-	const unfilteredResult = resolveCliModelInScope(scoped, scope);
+	const unfilteredResult = resolveCliModelInScope(scoped, scope, settings);
 	const unfiltered = unfilteredResult.model;
 	const blocked = cliProvider
 		? scope.all.find(model => model.provider.toLowerCase() === cliProvider.toLowerCase())?.provider
@@ -2844,6 +2880,7 @@ export function tryResolveExplicitProviderCliModel(
 	cliModel: string,
 	modelRegistry: CliModelRegistry,
 	disabled: ReadonlySet<string>,
+	settings?: Settings,
 ): ResolveCliModelResult | undefined {
 	const getProviderModels = modelRegistry.getProviderModels;
 	if (!getProviderModels) return undefined;
@@ -2871,7 +2908,7 @@ export function tryResolveExplicitProviderCliModel(
 		if (cliModel.toLowerCase().startsWith(prefix.toLowerCase())) {
 			pattern = cliModel.substring(prefix.length);
 		}
-		const exact = resolveProviderModelReference(canonicalProvider, pattern, providerModels);
+		const exact = resolveProviderModelReference(canonicalProvider, pattern, providerModels, settings);
 		if (!exact) return undefined;
 		return {
 			model: exact,
@@ -2891,7 +2928,7 @@ export function tryResolveExplicitProviderCliModel(
 	const providerModels = getProviderModels.call(modelRegistry, maybeProvider).filter(m => modelKind(m) === "chat");
 	if (providerModels.length === 0) return undefined;
 
-	const exact = resolveProviderModelReference(maybeProvider, maybeModelId, providerModels);
+	const exact = resolveProviderModelReference(maybeProvider, maybeModelId, providerModels, settings);
 	if (exact) {
 		if (disabled.has(exact.provider)) {
 			// Fall back to full resolution: an unqualified/cross-provider flat id might
@@ -2918,7 +2955,7 @@ export function tryResolveExplicitProviderCliModel(
 			const baseProvider = exactBase.substring(0, baseSlash).trim();
 			const baseModelId = exactBase.substring(baseSlash + 1).trim();
 			if (baseProvider.toLowerCase() === maybeProvider.toLowerCase() && baseModelId) {
-				const suffixed = resolveProviderModelReference(baseProvider, baseModelId, providerModels);
+				const suffixed = resolveProviderModelReference(baseProvider, baseModelId, providerModels, settings);
 				if (suffixed && !disabled.has(suffixed.provider)) {
 					return {
 						model: suffixed,
@@ -2938,8 +2975,9 @@ export function tryResolveExplicitProviderCliModel(
 function resolveCliModelInScope(
 	options: CliModelOptions & { cliModel: string },
 	scope: CliModelScope,
+	settings?: Settings,
 ): ResolveCliModelResult {
-	const { cliProvider, cliModel, settings, modelRegistry } = options;
+	const { cliProvider, cliModel, modelRegistry } = options;
 	const preferences: ModelMatchPreferences = {
 		...mergeModelMatchPreferences(settings, options.preferences),
 		isKnownProvider: id => modelRegistry.hasProvider?.(id) ?? false,
@@ -3080,7 +3118,7 @@ function resolveCliModelInScope(
 	}
 
 	if (provider) {
-		const exactProviderMatch = resolveProviderModelReference(provider, pattern, allModels);
+		const exactProviderMatch = resolveProviderModelReference(provider, pattern, allModels, settings);
 		if (exactProviderMatch) {
 			return {
 				model: exactProviderMatch,
@@ -3105,6 +3143,18 @@ function resolveCliModelInScope(
 		});
 	}
 	const { model, thinkingLevel, warning, upstream } = parsed;
+	if (model && settings && modelIsDisabled(model, settings)) {
+		const disabled = formatModelString(model);
+		return {
+			model: undefined,
+			configuredPatterns,
+			selector: undefined,
+			thinkingLevel: undefined,
+			warning,
+			error: `Model "${disabled}" is disabled by disabledModels`,
+			disabledModel: disabled,
+		};
+	}
 
 	if (!model) {
 		const display = provider ? `${provider}/${pattern}` : cliModel;
