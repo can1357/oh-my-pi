@@ -48,8 +48,8 @@ def _make_dsm():
         async def set_type(self, target, decl):
             return await self._run("set_type", {"target": target, "decl": decl})
 
-        async def make_function(self, target):
-            return await self._run("make_function", {"target": target})
+        async def make_function(self, target, *, force=None):
+            return await self._run("make_function", {"target": target, "force": force})
 
         async def save(self):
             return await self._run("save")

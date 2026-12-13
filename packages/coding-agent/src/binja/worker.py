@@ -409,19 +409,33 @@ def wait_analysis():
 
 
 def _symbol_address(bv, name):
-    # Binary Ninja orders these by kind: a function before its PLT entry, the import slot last.
+    # A definition, its import slot and its PLT entry are one logical target.
+    # Distinct definitions (including C++ overloads) are not.
     symbols = bv.get_symbols_by_name(name)
-    owners = [(symbol, f) for symbol in symbols if (f := bv.get_function_at(symbol.address)) is not None]
-    if owners:
-        # Several functions of one kind can share a name, one of them only as a second symbol (an
-        # export that is also a `j_` thunk): prefer one that is listed under this name.
-        best = [f for symbol, f in owners if symbol.type == owners[0][0].type]
-        return next((f for f in best if f.name == name), best[0]).start
     if symbols:
-        return symbols[0].address
-    # Functions Binary Ninja named itself (`sub_401020`) have no symbol.
-    for f in bv.get_functions_by_name(name):
-        return f.start
+        candidates = {s.address for s in symbols if s.type not in _IMPORT_TYPES}
+        if not candidates:
+            # A tail wrapper can carry an imported function's name as a secondary symbol.
+            candidates = {
+                s.address for s in symbols
+                if s.type == SymbolType.ImportedFunctionSymbol
+                and (f := bv.get_function_at(s.address)) is not None and f.name == s.name
+            }
+        if not candidates:
+            candidates = {s.address for s in symbols if s.type == symbols[0].type}
+        if len(candidates) > 1:
+            choices = ", ".join(map(_hex, sorted(candidates)))
+            raise LookupError(f"ambiguous symbol {name!r}; use an address: {choices}")
+        return next(iter(candidates))
+    # The renderer synthesizes names for anonymous functions and data variables.
+    if name.startswith("sub_"):
+        for f in bv.get_functions_by_name(name):
+            return f.start
+    if re.fullmatch(r"data_[0-9a-fA-F]{1,16}", name):
+        ea = int(name[5:], 16)
+        var = bv.get_data_var_at(ea)
+        if var is not None and var.address == ea:
+            return ea
     return None
 
 
@@ -480,7 +494,9 @@ def _name_at(ea):
 
 
 def name_of(ea):
-    """Name at int address, or its hex address when unnamed."""
+    """Name at a target, or its hex address when unnamed."""
+    if not isinstance(ea, int) or isinstance(ea, bool):
+        ea = resolve(ea)
     return _name_at(ea) or _hex(ea)
 
 
@@ -676,9 +692,17 @@ def _funcs():
 
 
 def functions(pattern=None):
-    """[(ea, name)] of all functions, optionally filtered by case-insensitive regex."""
+    """[(ea, name)] of functions, matching raw or demangled names by case-insensitive regex."""
     rx = _regex(pattern)
-    return [(f.start, f.name) for f in _funcs() if rx is None or rx.search(f.name)]
+    if rx is None:
+        return [(f.start, f.name) for f in _funcs()]
+    out = []
+    for f in _funcs():
+        symbol = f.symbol
+        name = symbol.name
+        if rx.search(name) or rx.search(symbol.short_name) or rx.search(symbol.full_name):
+            out.append((f.start, name))
+    return out
 
 
 def _strings():
@@ -711,7 +735,7 @@ _BUILTIN_NAMESPACES = ("BNINTERNALNAMESPACE", "BNEXTERNALNAMESPACE")
 
 
 def imports(pattern=None):
-    """[(ea, module, name)] of all imports, regex-filtered on "module!name"; module is "" when the format records none."""
+    """[(ea, module, name)] of imports, filtered on "module!name" or just "name" when module is empty."""
     bv = _bv()
     rx = _regex(pattern)
     # An ELF import with a symbol version has a second extern symbol, `name@VERSION`. Elsewhere `@` is
@@ -739,7 +763,10 @@ def imports(pattern=None):
                 continue
             found.setdefault((module, name), symbol.address)
         named.update(name for _, name in found)
-    out = [(ea, module, name) for (module, name), ea in found.items() if rx is None or rx.search(f"{module}!{name}")]
+    out = [
+        (ea, module, name) for (module, name), ea in found.items()
+        if rx is None or rx.search(f"{module}!{name}" if module else name)
+    ]
     return sorted(out)
 
 
@@ -776,12 +803,26 @@ def hexdump(t, size=64):
     return _text(lines)
 
 
+def _edit_function(bv, ea):
+    """Unlike viewing code, editing a symbol or type needs an exact target."""
+    f = _function_containing(ea)
+    if f is not None and ea != f.start:
+        raise ValueError(f"{_hex(ea)} is inside {f.name}; use its function start {_hex(f.start)}")
+    return f
+
+
 def rename(t, name):
     """Rename the target; returns {"ea", "old", "new"}."""
     bv = _bv()
     ea = resolve(t)
+    f = _edit_function(bv, ea)
+    name = name.strip()
+    if not name or name.lower().startswith("0x"):
+        raise ValueError("expected a nonempty symbol name, not an address")
+    other = _symbol_address(bv, name)
+    if other is not None and other != ea:
+        raise ValueError(f"symbol {name!r} already exists at {_hex(other)}")
     old = _name_at(ea) or ""
-    f = bv.get_function_at(ea)
     if f is not None:
         f.name = name
     else:
@@ -803,15 +844,19 @@ def comment(t, text, repeatable=False):
     return {"ea": _hex(ea)}
 
 
-def set_type(t, decl):
-    """Apply a C function prototype at a function start, or a data type elsewhere; returns {"ea", "type"} with the applied prototype (name included) or type."""
-    bv = _bv()
-    ea = resolve(t)
+def _parse_type(bv, decl):
     try:
-        ty, _ = bv.parse_type_string(decl.strip().rstrip(";"))
+        return bv.parse_type_string(decl.strip().rstrip(";"))[0]
     except SyntaxError as e:
         raise ValueError(f"cannot parse declaration: {decl}: {e}") from None
-    f = bv.get_function_at(ea)
+
+
+def set_type(t, decl):
+    """Apply a C prototype at a function start or a data type outside code."""
+    bv = _bv()
+    ea = resolve(t)
+    f = _edit_function(bv, ea)
+    ty = _parse_type(bv, decl)
     if f is not None:
         # Binary Ninja silently ignores a non-function type assigned to a function.
         if ty.type_class != TypeClass.FunctionTypeClass:
@@ -820,16 +865,35 @@ def set_type(t, decl):
         # The prototype takes effect when analysis picks it up.
         _wait_analysis(bv)
         return {"ea": _hex(ea), "type": _prototype(f)}
+    if ty.type_class == TypeClass.FunctionTypeClass:
+        raise ValueError(f"{_hex(ea)} is not a function start; use a data type or function pointer")
     if bv.define_user_data_var(ea, ty) is None:
         raise ValueError(f"cannot apply type at 0x{ea:x}")
     _wait_analysis(bv)
     return {"ea": _hex(ea), "type": str(ty)}
 
 
-def make_function(t):
-    """Create a function at the target; returns {"ea", "name"}."""
+def make_function(t, force=False):
+    """Create a function on unclaimed code. force=True permits splitting a function or treating data as code."""
+    if not isinstance(force, bool):
+        raise TypeError("force must be a boolean")
     bv = _bv()
     ea = resolve(t)
+    owner = _function_containing(ea)
+    if owner is not None and owner.start == ea:
+        return {"ea": _hex(ea), "name": owner.name}
+    # Removing a newly created function does not restore a split owner's bounds.
+    if not force:
+        if owner is not None:
+            raise ValueError(
+                f"{_hex(ea)} is inside {owner.name} (start {_hex(owner.start)}); "
+                "use force only to intentionally split the function"
+            )
+        if (not bv.is_offset_executable(ea) or not bv.is_offset_code_semantics(ea)
+                or bv.get_data_var_at(ea) is not None or bv.get_string_at(ea) is not None):
+            raise ValueError(
+                f"{_hex(ea)} is data or non-executable; use force only to intentionally treat it as code"
+            )
     if bv.create_user_function(ea) is None:
         raise ValueError(f"cannot create function at 0x{ea:x}")
     _wait_analysis(bv)
@@ -1113,6 +1177,7 @@ def _open_info():
         "format": bv.view_type,
         "arch": _arch(),
         "bitness": bv.address_size * 8,
+        "guardedFunctionCreation": True,
     }
 
 
@@ -1261,7 +1326,7 @@ _METHODS = {
     "rename": _mutation(lambda params: rename(params["target"], params["name"])),
     "comment": _mutation(lambda params: comment(params["target"], params["text"], params.get("repeatable", False))),
     "set_type": _mutation(lambda params: set_type(params["target"], params["decl"])),
-    "make_function": _mutation(lambda params: make_function(params["target"])),
+    "make_function": _mutation(lambda params: make_function(params["target"], params.get("force", False))),
     "save": _rpc_save,
 }
 

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Binary Ninja now reports ambiguous symbols and conflicting renames, rejects misplaced function edits, and requires `force` to split a function or turn data into code.
+
 ## [19.6.0] - 2026-12-12
 
 ### Added

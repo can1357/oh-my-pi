@@ -31,7 +31,7 @@ const paramsSchema = type({ action: "'open'", path: "string > 0", "+": "reject" 
 	.or({ ...handleFields, action: "'rename'", target, name: "string > 0", "+": "reject" })
 	.or({ ...handleFields, action: "'comment'", target, text: "string", "repeatable?": "boolean", "+": "reject" })
 	.or({ ...handleFields, action: "'set_type'", target, decl: "string > 0", "+": "reject" })
-	.or({ ...handleFields, action: "'make_function'", target, "+": "reject" })
+	.or({ ...handleFields, action: "'make_function'", target, "force?": "boolean", "+": "reject" })
 	.or({ ...handleFields, action: "'save'", "+": "reject" })
 	.or({ ...handleFields, action: "'close'", "save?": "boolean", "+": "reject" });
 
@@ -120,8 +120,9 @@ function describeCall(parameters: unknown): string | undefined {
 			return `dsm.rename(${JSON.stringify(params.target)}, ${JSON.stringify(params.name)})`;
 		case "comment":
 		case "set_type":
-		case "make_function":
 			return `dsm.${params.action}(${JSON.stringify(params.target)})`;
+		case "make_function":
+			return `dsm.make_function(${JSON.stringify(params.target)}${params.force ? ", force=True" : ""})`;
 		default:
 			return `dsm.${params.action}()`;
 	}
@@ -268,7 +269,13 @@ export function createDsmPrelude(session: ToolSession): HostEvalPreludeDefinitio
 			case "set_type":
 				return db.request<unknown>("set_type", { target: params.target, decl: params.decl }, options);
 			case "make_function":
-				return db.request<unknown>("make_function", { target: params.target }, options);
+				if (params.force !== undefined && backend !== "binja")
+					throw new ToolError("Forced function creation is only supported by Binary Ninja.");
+				if (backend === "binja" && !db.info.guardedFunctionCreation)
+					throw new ToolError(
+						"This Binary Ninja worker cannot check function placement. Save your work, restart the updated daemon and reopen the database.",
+					);
+				return db.request<unknown>("make_function", { target: params.target, force: params.force }, options);
 			case "save":
 				return { path: (await db.request<{ idb: string }>("save", {}, options)).idb };
 			case "close":
