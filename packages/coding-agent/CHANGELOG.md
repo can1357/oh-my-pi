@@ -14,7 +14,7 @@
 
 ### Fixed
 
-- `/fork` and `/new` now save to `--session-dir` in a session picked from `omp --resume` and in one resumed outside its recorded directory, unless `--session-dir` is a project's own session folder ([#22669](https://github.com/can1357/oh-my-pi/pull/22669) by [@Dangerboi](https://github.com/Dangerboi)).
+- `/fork` and `/new` now save to `--session-dir` in a session picked from `omp --resume`, and in one resumed outside its recorded directory unless `--session-dir` is named like the recorded project's session folder ([#22669](https://github.com/can1357/oh-my-pi/pull/22669) by [@Dangerboi](https://github.com/Dangerboi)).
 - Startup notices in `--mode rpc`, `rpc-ui` and `acp`, such as "Could not switch to resumed project", now go to stderr instead of putting plain text on the protocol's stdout ([#22669](https://github.com/can1357/oh-my-pi/pull/22669) by [@Dangerboi](https://github.com/Dangerboi)).
 - Switching model presets in one omp instance no longer changes the role models (and subagent models) of sessions running elsewhere, and resuming a session restores the preset it was on ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - A bash command that prints binary data such as a PNG to stdout no longer attaches tiny bogus `omp-image-*.png` images to its result ([#22744](https://github.com/can1357/oh-my-pi/issues/22744))
