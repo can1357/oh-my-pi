@@ -1193,6 +1193,11 @@ function isEvalActivity(message: AgentMessage): boolean {
 	);
 }
 
+/** True for context-reset entries that end a tool-call batch's cut resolution. */
+function isBatchBoundary(entry: SessionEntry): boolean {
+	return entry.type === "reset_boundary" || entry.type === "compaction" || entry.type === "branch_summary";
+}
+
 /**
  * Whether a dispose for `reason` ends the process under a running turn (an exit, the
  * host's SIGTERM or SIGHUP, a crash) rather than the user stopping it (a quit, Ctrl+C,
@@ -14984,14 +14989,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * only when a later matching result follows them.
 	 */
 	#resolveCutLeaf(entryId: string): string {
-		function isBatchBoundary(entry: SessionEntry): boolean {
-			return (
-				entry.type === "reset_boundary" ||
-				entry.type === "compaction" ||
-				entry.type === "branch_summary" ||
-				(entry.type === "custom_message" && !entry.excludeFromContext)
-			);
-		}
 		const answered = new Set<string>();
 		let batch: AssistantMessage | undefined;
 		const path = this.sessionManager.getBranch(entryId);

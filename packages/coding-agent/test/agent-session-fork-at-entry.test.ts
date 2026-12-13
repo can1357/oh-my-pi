@@ -224,7 +224,8 @@ describe("AgentSession.fork(entryId)", () => {
 			expect(await session.fork(batch)).toBe(true);
 
 			expect(manager.getEntry(abandoned)).toBeUndefined();
-			expect(manager.getEntry(original) !== undefined).toBe(state !== "unanswered");
+			if (state === "unanswered") expect(manager.getEntry(original)).toBeUndefined();
+			else expect(manager.getEntry(original)).toBeDefined();
 		},
 	);
 
@@ -269,7 +270,7 @@ describe("AgentSession.fork(entryId)", () => {
 		expect(emit).toHaveBeenCalledWith({ type: "session_before_branch", reason: "fork", entryId: lastResult });
 	});
 
-	it.each(["before", "after"])("does not join results across a context notice when cut %s it", async side => {
+	it.each(["before", "after"])("keeps batch results across an in-context custom notice when cut %s it", async side => {
 		const { session } = await createSeededSession();
 		const manager = session.sessionManager;
 		const batch = manager.appendMessage({
@@ -281,6 +282,38 @@ describe("AgentSession.fork(entryId)", () => {
 			stopReason: "toolUse",
 		});
 		manager.appendCustomMessageEntry("context", "New instructions", false);
+		const result = (toolCallId: string) =>
+			manager.appendMessage({
+				role: "toolResult",
+				toolCallId,
+				toolName: "read",
+				content: [{ type: "text", text: toolCallId }],
+				isError: false,
+				timestamp: Date.now(),
+			});
+		const first = result("a");
+		const second = result("b");
+		const cut = side === "before" ? batch : first;
+
+		expect(await session.fork(cut)).toBe(true);
+		const lastTranscriptRow = manager
+			.getBranch()
+			.findLast(row => row.type === "message" || row.type === "custom_message");
+		expect(lastTranscriptRow?.id).toBe(second);
+	});
+
+	it.each(["before", "after"])("does not join results across a reset boundary when cut %s it", async side => {
+		const { session } = await createSeededSession();
+		const manager = session.sessionManager;
+		const batch = manager.appendMessage({
+			...assistantMsg("reading"),
+			content: [
+				{ type: "toolCall", id: "a", name: "read", arguments: {} },
+				{ type: "toolCall", id: "b", name: "read", arguments: {} },
+			],
+			stopReason: "toolUse",
+		});
+		manager.appendResetBoundary();
 		const result = (toolCallId: string) =>
 			manager.appendMessage({
 				role: "toolResult",
