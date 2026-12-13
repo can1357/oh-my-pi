@@ -25,7 +25,7 @@ afterEach(() => {
 });
 
 describe("runSubprocessPlaced deferred cleanup from a worker", () => {
-	it("hands main a deferred cleanup that resolves when the worker's link closes", async () => {
+	it("holds the worker while main waits on its deferred cleanup, which resolves when the link closes", async () => {
 		const workerPool = new SubagentWorkerPool({
 			maxWorkers: () => 1,
 			idleMs: 600_000,
@@ -54,6 +54,8 @@ describe("runSubprocessPlaced deferred cleanup from a worker", () => {
 		const { completion } = await received.promise;
 		const [worker] = workerPool.workers();
 		if (!worker) throw new Error("no pooled worker");
+		// The run in flight plus the hold for the pending cleanup: idle shutdown must not close the link under it.
+		expect(worker.load).toBe(2);
 		worker.terminate("worker crashed: boom");
 		await running;
 		await expect(completion).resolves.toBeUndefined();

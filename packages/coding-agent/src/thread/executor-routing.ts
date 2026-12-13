@@ -135,23 +135,30 @@ export async function runSubprocessPlaced(
 	if (customSessionStorage(options.sessionStorage)) return runHere(options);
 	const placed = pool.place();
 	let request: SubagentRunRequest | undefined;
+	/** The worker the run settled on; only it calls the bridged callbacks. */
+	let home: SubagentWorker | undefined;
 	try {
 		if (placed.worker) {
 			const bridged = bridgeIntegrationOptions(options);
 			bridged.sessionStorage = undefined;
 			// A worker's deferred cleanup arrives as an RPC import, which rejects when the link closes. Readers on this
-			// thread chain capture and artifact removal on it, so it is handed on as one that only settles.
+			// thread chain capture and artifact removal on it, so it is handed on as one that only settles. The worker
+			// is held until it settles: its idle shutdown would otherwise close the link mid-cleanup.
 			const onCleanupDeferred = options.onCleanupDeferred;
 			if (onCleanupDeferred) {
-				bridged.onCleanupDeferred = completion =>
+				bridged.onCleanupDeferred = completion => {
+					const release = home?.retain();
 					onCleanupDeferred(
-						completion.catch(error => {
-							logger.warn("Subagent worker deferred cleanup failed", {
-								id: options.id,
-								error: error instanceof Error ? error.message : String(error),
-							});
-						}),
+						completion
+							.catch(error => {
+								logger.warn("Subagent worker deferred cleanup failed", {
+									id: options.id,
+									error: error instanceof Error ? error.message : String(error),
+								});
+							})
+							.finally(() => release?.()),
 					);
+				};
 			}
 			request = subagentRunRequest(bridged);
 		}
@@ -164,6 +171,7 @@ export async function runSubprocessPlaced(
 	try {
 		const worker = placement.worker;
 		if (!worker || !request) return await runHere(options);
+		home = worker;
 		return await callOnWorker(
 			worker,
 			() => worker.link.call("runSubprocess", request),
