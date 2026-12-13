@@ -24,11 +24,12 @@ import { formatLoginIdentity, loginFollowUps } from "../../cli/oauth-terminal";
 import {
 	acquireModelRoleMutation,
 	applyModelPreset,
+	editSessionModelRole,
 	formatModelPresetSwitch,
-	isCleanModelPresetSwitch,
-	modelPresetSaveOutcome,
 	roleModelCandidates,
-	saveModelPreset,
+	saveSessionModelPreset,
+	sessionModelPresetInEffect,
+	unsavedModelPresetWarning,
 } from "../../config/model-presets";
 import { resolveAdvisorRoleSelection, resolveModelOverride, resolveModelRoleValue } from "../../config/model-resolver";
 import { routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
@@ -376,10 +377,13 @@ export class SelectorController {
 	 * loading) and the request is handled. A menu another overlay covers is
 	 * raised over it with its state intact.
 	 */
-	/** Apply a model pick's thinking selection (`auto`, or a concrete level other than inherit) and refresh the chrome. */
-	#applyPickedThinking(isAuto: boolean, concreteThinking: ThinkingLevel | undefined): void {
+	/**
+	 * Apply a model pick's thinking selection (`auto`, or a concrete level other than inherit) and refresh the
+	 * chrome. With `persistAuto`, an `auto` pick also becomes the configured `defaultThinkingLevel`.
+	 */
+	#applyPickedThinking(isAuto: boolean, concreteThinking: ThinkingLevel | undefined, persistAuto = true): void {
 		if (isAuto) {
-			this.ctx.session.setThinkingLevel(AUTO_THINKING, true);
+			this.ctx.session.setThinkingLevel(AUTO_THINKING, persistAuto);
 		} else if (concreteThinking && concreteThinking !== ThinkingLevel.Inherit) {
 			this.ctx.session.setThinkingLevel(concreteThinking);
 		}
@@ -1133,12 +1137,38 @@ export class SelectorController {
 				const scopeLabel =
 					configuredStorage === "project" ? `${targetScope === "project" ? "Project" : "Global"} ` : "";
 				const defaultStatusLabel = configuredStorage === "project" ? `${scopeLabel}default` : "Default";
+				const isAuto = thinkingLevel === AUTO_THINKING;
+				const concreteThinking = isAuto || thinkingLevel === undefined ? undefined : thinkingLevel;
 				try {
+					if (sessionModelPresetInEffect(this.ctx.settings)) {
+						// A session on a model preset keeps the edit to itself until `/modelpreset save`
+						// writes it back. An `auto` pick stays on the role's selector, so it never
+						// reaches the shared `defaultThinkingLevel`.
+						if (role === "default") {
+							const { switched } = await this.ctx.session.setModel(model, role, {
+								selector,
+								thinkingLevel: isAuto ? ThinkingLevel.Inherit : concreteThinking,
+								persist: false,
+							});
+							if (!switched) return false;
+							this.#applyPickedThinking(isAuto, concreteThinking, false);
+						}
+						editSessionModelRole(
+							this.ctx.settings,
+							this.ctx.session,
+							role,
+							formatModelSelectorValue(selectorValue, thinkingLevel),
+						);
+						const roleInfo = getRoleInfo(role, settings);
+						this.ctx.showStatus(
+							`${roleInfo?.tag ?? roleInfo?.name ?? role} model: ${selector ?? model.id} (this session)`,
+							feedback.state,
+						);
+						return true;
+					}
 					if (role === "default") {
 						// `auto` on the default role configures the active session. Other roles
 						// persist an explicit `:auto` suffix and must not mutate the current model.
-						const isAuto = thinkingLevel === AUTO_THINKING;
-						const concreteThinking = isAuto || thinkingLevel === undefined ? undefined : thinkingLevel;
 						const effectiveProvenance = this.ctx.settings.getModelRoleProvenance("default");
 						const shadowedGlobal =
 							configuredStorage === "project" &&
@@ -1211,6 +1241,14 @@ export class SelectorController {
 				const scopeLabel =
 					configuredStorage === "project" ? `${targetScope === "project" ? "Project" : "Global"} ` : "";
 				try {
+					if (editSessionModelRole(this.ctx.settings, this.ctx.session, role, undefined)) {
+						const roleInfo = getRoleInfo(role, settings);
+						this.ctx.showStatus(
+							`${roleInfo?.tag ?? roleInfo?.name ?? role} role cleared (this session)`,
+							feedback.state,
+						);
+						return;
+					}
 					const previousEffectiveRoleValue =
 						role === "default" ? this.ctx.settings.getModelRole("default") : undefined;
 					if (targetScope === "project") {
@@ -1352,8 +1390,7 @@ export class SelectorController {
 				),
 			onSavePreset: name => {
 				try {
-					saveModelPreset(this.ctx.settings, name);
-					const { message, shadowed } = modelPresetSaveOutcome(this.ctx.settings, name);
+					const { message, shadowed } = saveSessionModelPreset(this.ctx.settings, this.ctx.session, name);
 					if (shadowed) this.ctx.showWarning(message);
 					else this.ctx.showStatus(message, feedback.state);
 				} catch (error) {
@@ -1367,9 +1404,10 @@ export class SelectorController {
 					if (result.kind === "switched") {
 						this.ctx.statusLine.refresh();
 						this.ctx.updateEditorBorderColor();
+						this.ctx.showStatus(message, feedback.state);
+					} else {
+						this.ctx.showWarning(message);
 					}
-					if (isCleanModelPresetSwitch(result)) this.ctx.showStatus(message, feedback.state);
-					else this.ctx.showWarning(message);
 				} catch (error) {
 					this.ctx.showError(error instanceof Error ? error.message : String(error));
 				} finally {
@@ -1864,6 +1902,7 @@ export class SelectorController {
 							}
 						: undefined,
 				);
+				this.#warnUnsavedModelPreset();
 			}
 		} catch (error) {
 			done();
@@ -1951,6 +1990,8 @@ export class SelectorController {
 		// An entry fork requires an idle session; stop the running turn first.
 		if (this.ctx.session.isStreaming) await this.ctx.session.abort();
 		const previous = this.ctx.sessionManager.isSessionOnDisk() ? this.ctx.sessionManager.getSessionId() : undefined;
+		// The fork keeps a prefix of the history on screen: drop only what it leaves out, as a rewind does.
+		const shown = this.ctx.transcriptMessages();
 		try {
 			if (!(await this.ctx.session.fork(entryId))) {
 				this.ctx.showError("Fork failed (session not persisted or cancelled)");
@@ -1960,12 +2001,19 @@ export class SelectorController {
 			this.ctx.showError(error instanceof Error ? error.message : String(error));
 			return;
 		}
-		await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
+		if (!this.ctx.keepTranscriptPrefix(shown)) await this.ctx.renderInitialMessages({ clearTerminalHistory: true });
 		await this.ctx.reloadTodos();
 		this.ctx.statusLine.refresh();
 		this.ctx.showStatus(
 			previous ? `Forked into a new session · /resume ${previous} returns` : "Forked into a new session",
 		);
+		this.#warnUnsavedModelPreset();
+	}
+
+	/** After a resume, fork or rewind: warn when the session is on unsaved role edits to its preset. */
+	#warnUnsavedModelPreset(): void {
+		const warning = unsavedModelPresetWarning(this.ctx.settings);
+		if (warning) this.ctx.showWarning(warning);
 	}
 
 	async showCopySelector(): Promise<void> {
@@ -2421,6 +2469,7 @@ export class SelectorController {
 		if (continuation) this.ctx.showWarning(formatSessionContinuationNotice(continuation));
 		if (modelFallbackWarning) this.ctx.showWarning(modelFallbackWarning);
 		if (memoryWarning) this.ctx.showWarning(memoryWarning);
+		this.#warnUnsavedModelPreset();
 		return true;
 	}
 
