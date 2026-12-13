@@ -13,14 +13,14 @@
  * Chrome caps host→extension messages at 1 MiB, so long lines go out as `chunk` frames.
  */
 import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import type { FromNativeHost, ToNativeHost } from "../../../../../browser-relay/extension/messages";
+import { errorMessage, isRecord, readLines } from "@oh-my-pi/pi-utils";
 import { RpcFrameDecoder } from "../../../modes/rpc/rpc-frame";
 import { resolveCliEntryCmd } from "../../../subprocess/worker-client";
 import type { RelaySocket } from "./bridge";
 import { type RelayServer, startRelayServer } from "./server";
 import { serveRelayLink } from "./native-relay";
+import { resolveSessionCwd } from "./panel-sessions";
+import type { FromNativeHost, ToNativeHost } from "./protocol";
 
 /** Largest encoded frame the host writes; under Chrome's 1 MiB host→extension cap with headroom. */
 export const NATIVE_FRAME_LIMIT = 900 * 1024;
@@ -30,8 +30,15 @@ const CHUNK_CHARS = 256 * 1024;
 const STDERR_TAIL_BYTES = 8 * 1024;
 /** Grace between SIGTERM and SIGKILL when the extension disconnects. */
 const KILL_GRACE_MS = 3_000;
+/** How long the extension may stay silent before the host assumes it died and stops the rpc child. The extension pings
+ * every minute; Chrome drops the port when a service worker dies, but a survived port (worker
+ * killed without a clean disconnect) would otherwise leave an orphaned `omp --mode rpc` running forever. */
+const HEARTBEAT_TIMEOUT_MS = 5 * 60_000;
+/** How often the watchdog rechecks the extension's last heartbeat. */
+const WATCHDOG_TICK_MS = 30_000;
 /** Request id of the host's own protocol negotiation; its response is not forwarded. */
 const NEGOTIATE_ID = "omp-native-host:negotiate";
+const frameDecoder = new TextDecoder();
 
 /** A spawned `omp --mode rpc` as the host drives it. */
 export interface RpcChild {
@@ -51,16 +58,18 @@ export interface NativeHostIo {
 	input: ReadableStream<Uint8Array>;
 	/** Writes one complete length-prefixed frame to Chrome. */
 	write(bytes: Uint8Array): void;
-	/** Starts the rpc child in `cwd`. */
-	spawn(cwd: string, relayUrl: string): RpcChild;
+	/** Starts the rpc child in `cwd`, continuing the session file `resume` when given. */
+	spawn(cwd: string, relayUrl: string, resume: string | undefined): RpcChild;
 	/** Port a link port serves (or joins) the relay on. */
 	relayPort: number;
+	/** Watchdog timeout override for tests; defaults to {@link HEARTBEAT_TIMEOUT_MS}. Set 0 to disable the watchdog. */
+	heartbeatTimeoutMs?: number;
 	/** Diagnostics; never stdout. */
 	log(message: string): void;
 }
 
 /** Entry for `omp browser-relay native-host`: serves Chrome on this process's stdio. */
-export async function runNativeHost(): Promise<void> {
+export async function runNativeHost(relayPort = 0): Promise<void> {
 	const command = [...resolveCliEntryCmd(), "--mode", "rpc"];
 	let flushed = Promise.resolve();
 	await serveNativeHost({
@@ -70,8 +79,9 @@ export async function runNativeHost(): Promise<void> {
 			process.stdout.write(bytes, () => resolve());
 			flushed = promise;
 		},
-		spawn: (cwd, relayUrl) => spawnRpcChild(command, cwd, relayUrl),
-		relayPort: 0,
+		spawn: (cwd, relayUrl, resume) =>
+			spawnRpcChild(resume === undefined ? command : [...command, "--resume", resume], cwd, relayUrl),
+		relayPort,
 		log: message => {
 			process.stderr.write(`omp native host: ${message}\n`);
 		},
@@ -119,23 +129,20 @@ export function encodeNativeFrame(message: FromNativeHost | ToNativeHost): Uint8
 
 /** Incremental decoder for length-prefixed native messaging frames. */
 export class NativeFrameReader {
-	#buffer = new Uint8Array(0);
+	#buffer = Buffer.alloc(0);
 
 	/** Appends bytes and returns every message they complete. */
 	push(bytes: Uint8Array): unknown[] {
-		const joined = new Uint8Array(this.#buffer.byteLength + bytes.byteLength);
-		joined.set(this.#buffer, 0);
-		joined.set(bytes, this.#buffer.byteLength);
+		const joined = Buffer.concat([this.#buffer, bytes]);
 		const messages: unknown[] = [];
 		let offset = 0;
 		while (joined.byteLength - offset >= 4) {
-			const length = new DataView(joined.buffer, offset, 4).getUint32(0, true);
+			const length = joined.readUInt32LE(offset);
 			if (joined.byteLength - offset - 4 < length) break;
-			const body = joined.subarray(offset + 4, offset + 4 + length);
-			messages.push(JSON.parse(new TextDecoder().decode(body)));
+			messages.push(JSON.parse(frameDecoder.decode(joined.subarray(offset + 4, offset + 4 + length))));
 			offset += 4 + length;
 		}
-		this.#buffer = joined.slice(offset);
+		this.#buffer = offset === 0 ? joined : Buffer.from(joined.subarray(offset));
 		return messages;
 	}
 }
@@ -144,7 +151,7 @@ export class NativeFrameReader {
  * Splits one rpc or relay line into the native frames that carry it: a single `t` frame when it fits under
  * {@link NATIVE_FRAME_LIMIT}, else `chunk` frames the extension concatenates in `index` order.
  */
-export function lineFrames(t: "rpc" | "relay", line: string, chunkId: number): FromNativeHost[] {
+function lineFrames(t: "rpc" | "relay", line: string, chunkId: number): FromNativeHost[] {
 	const whole: FromNativeHost = { t, line };
 	if (Buffer.byteLength(JSON.stringify(whole), "utf8") <= NATIVE_FRAME_LIMIT) return [whole];
 	const frames: FromNativeHost[] = [];
@@ -174,28 +181,27 @@ export function lineFrames(t: "rpc" | "relay", line: string, chunkId: number): F
 	return frames;
 }
 
-/** Expands `~` and `~/…`; an empty path means the home directory. */
-export function resolveSessionCwd(cwd: string): string {
-	const home = os.homedir();
-	if (cwd === "" || cwd === "~") return home;
-	if (cwd.startsWith("~/") || cwd.startsWith("~\\")) return path.join(home, cwd.slice(2));
-	return path.resolve(cwd);
-}
-
 type NativeRequest = ToNativeHost | { t: "open"; cwd: string; extensionId?: undefined };
 
 function isToNativeHost(value: unknown): value is NativeRequest {
-	if (typeof value !== "object" || value === null) return false;
-	const t: unknown = Reflect.get(value, "t");
-	if (t === "open") {
-		const extensionId = Reflect.get(value, "extensionId");
-		return (
-			typeof Reflect.get(value, "cwd") === "string" && (extensionId === undefined || typeof extensionId === "string")
-		);
+	if (!isRecord(value)) return false;
+	switch (value.t) {
+		case "open":
+			return (
+				typeof value.cwd === "string" &&
+				(value.extensionId === undefined || typeof value.extensionId === "string") &&
+				(value.resume === undefined || typeof value.resume === "string")
+			);
+		case "link":
+			return typeof value.extensionId === "string";
+		case "rpc":
+		case "relay":
+			return typeof value.line === "string";
+		case "ping":
+			return true;
+		default:
+			return false;
 	}
-	if (t === "link") return typeof Reflect.get(value, "extensionId") === "string";
-	if (t === "rpc" || t === "relay") return typeof Reflect.get(value, "line") === "string";
-	return false;
 }
 
 /**
@@ -206,6 +212,11 @@ export async function serveNativeHost(io: NativeHostIo): Promise<void> {
 	let disconnected = false;
 	const send = (message: FromNativeHost) => {
 		if (!disconnected) io.write(encodeNativeFrame(message));
+	};
+	const fail = (stderr: string) => send({ t: "exit", code: null, stderr });
+	let chunkSeq = 0;
+	const sendLine = (t: "rpc" | "relay", line: string) => {
+		for (const frame of lineFrames(t, line, ++chunkSeq)) send(frame);
 	};
 	const reader = io.input.getReader();
 	const frames = new NativeFrameReader();
@@ -231,7 +242,6 @@ export async function serveNativeHost(io: NativeHostIo): Promise<void> {
 	const open = await next();
 	if (open === null) return;
 	if (open.t === "link") {
-		let chunkSeq = 0;
 		return serveRelayLink({
 			port: io.relayPort,
 			extensionId: open.extensionId,
@@ -242,53 +252,33 @@ export async function serveNativeHost(io: NativeHostIo): Promise<void> {
 				}
 			},
 			send,
-			relayLine: line => {
-				for (const frame of lineFrames("relay", line, ++chunkSeq)) send(frame);
-			},
+			relayLine: line => sendLine("relay", line),
 			log: io.log,
 		});
 	}
-	if (open.t !== "open") {
-		send({ t: "exit", code: null, stderr: "the first message must be open{cwd} or link{extensionId}" });
-		return;
-	}
+	if (open.t !== "open") return fail("the first message must be open{cwd} or link{extensionId}");
 	if (open.extensionId === undefined) {
-		send({
-			t: "exit",
-			code: null,
-			stderr:
-				"Chrome is running an older omp extension worker. Reload omp at chrome://extensions, then reopen the side panel.",
-		});
-		return;
+		return fail(
+			"Chrome is running an older omp extension worker. Reload omp at chrome://extensions, then reopen the side panel.",
+		);
 	}
 	const cwd = resolveSessionCwd(open.cwd);
 	const stat = await fs.stat(cwd).catch(() => null);
-	if (!stat?.isDirectory()) {
-		send({ t: "exit", code: null, stderr: `directory not found: ${cwd}` });
-		return;
-	}
+	if (!stat?.isDirectory()) return fail(`directory not found: ${cwd}`);
 
 	let child: RpcChild;
 	let relay: RelayServer | undefined;
-	let chunkSeq = 0;
 	const socket: RelaySocket = {
-		send: line => {
-			for (const frame of lineFrames("relay", line, ++chunkSeq)) send(frame);
-		},
+		send: line => sendLine("relay", line),
 		close: () => queueMicrotask(() => relay?.bridge.extClosed(socket)),
 	};
 	try {
 		relay = startRelayServer({ port: 0, chatOnly: true, group: false });
 		relay.bridge.extConnected(socket, open.extensionId);
-		child = io.spawn(cwd, `http://127.0.0.1:${relay.port}`);
+		child = io.spawn(cwd, `http://127.0.0.1:${relay.port}`, open.resume);
 	} catch (error) {
 		relay?.stop();
-		send({
-			t: "exit",
-			code: null,
-			stderr: `failed to start omp: ${error instanceof Error ? error.message : String(error)}`,
-		});
-		return;
+		return fail(`failed to start omp: ${errorMessage(error)}`);
 	}
 	send({ t: "linked" });
 	send({ t: "ready", pid: child.pid });
@@ -308,41 +298,26 @@ export async function serveNativeHost(io: NativeHostIo): Promise<void> {
 		const decoder = new TextDecoder();
 		let rpcFrames = new RpcFrameDecoder();
 		let negotiating = true;
-		let pending = "";
-		const forward = (line: string) => {
-			if (line.length === 0) return;
-			let logical = line;
+		for await (const bytes of readLines(child.stdout)) {
+			const line = decoder.decode(bytes);
+			if (line.length === 0) continue;
 			if (line.startsWith('{"type":"rpc_chunk"')) {
 				let frame: object | undefined;
 				try {
 					frame = rpcFrames.push(JSON.parse(line));
 				} catch (error) {
-					io.log(
-						`dropping a broken rpc chunk sequence: ${error instanceof Error ? error.message : String(error)}`,
-					);
+					io.log(`dropping a broken rpc chunk sequence: ${errorMessage(error)}`);
 					rpcFrames = new RpcFrameDecoder();
-					return;
+					continue;
 				}
-				if (!frame) return;
-				logical = JSON.stringify(frame);
+				if (frame) sendLine("rpc", JSON.stringify(frame));
 			} else if (negotiating && line.includes(`"id":"${NEGOTIATE_ID}"`)) {
 				negotiating = false;
-				return;
+			} else {
+				sendLine("rpc", line);
 			}
-			const id = ++chunkSeq;
-			for (const frame of lineFrames("rpc", logical, id)) send(frame);
-		};
-		for await (const bytes of child.stdout) {
-			pending += decoder.decode(bytes, { stream: true });
-			let start = 0;
-			for (let newline = pending.indexOf("\n"); newline >= 0; newline = pending.indexOf("\n", start)) {
-				forward(pending.slice(start, newline));
-				start = newline + 1;
-			}
-			pending = pending.slice(start);
 		}
-		forward(pending + decoder.decode());
-	})().catch(error => io.log(`rpc output failed: ${error instanceof Error ? error.message : String(error)}`));
+	})().catch(error => io.log(`rpc output failed: ${errorMessage(error)}`));
 
 	let exited = false;
 	const exit = child.exited.then(async code => {
@@ -351,23 +326,40 @@ export async function serveNativeHost(io: NativeHostIo): Promise<void> {
 		send({ t: "exit", code, stderr: stderrTail });
 	});
 
+	// Heartbeat watchdog: the extension pings this port; a service worker killed without a clean disconnect leaves the
+	// port (and thus stdin) open, and without this the child would outlive its session forever. The first ping arms
+	// it, so a worker from before pings existed keeps its session. Silence counts ticks, not wall time: after a
+	// suspend the tick and the worker's overdue ping fire in either order, and one tick of slack lets the ping win.
+	const heartbeatTimeoutMs = io.heartbeatTimeoutMs ?? HEARTBEAT_TIMEOUT_MS;
+	const watchdogTickMs = Math.min(WATCHDOG_TICK_MS, heartbeatTimeoutMs);
+	const silentTickLimit = Math.ceil(heartbeatTimeoutMs / watchdogTickMs);
+	let pinging = false;
+	let silentTicks = 0;
+	const watchdog =
+		heartbeatTimeoutMs > 0
+			? setInterval(() => {
+					if (exited || !pinging || ++silentTicks <= silentTickLimit) return;
+					io.log(`extension silent for ${Math.round(heartbeatTimeoutMs / 1000)}s; stopping the rpc child`);
+					child.kill("SIGTERM");
+					setTimeout(() => {
+						if (!exited) child.kill("SIGKILL");
+					}, KILL_GRACE_MS);
+				}, watchdogTickMs)
+			: undefined;
+
 	const inbound = (async () => {
-		for (;;) {
-			const message = await next();
-			if (message === null) return;
-			if (exited) continue;
-			if (message.t === "relay") {
-				relay.bridge.extMessage(socket, message.line);
-				continue;
-			}
-			if (message.t !== "rpc") {
-				io.log("ignoring a second open");
-				continue;
-			}
-			try {
-				child.write(`${message.line}\n`);
-			} catch (error) {
-				io.log(`rpc input failed: ${error instanceof Error ? error.message : String(error)}`);
+		for (let message = await next(); message !== null; message = await next()) {
+			silentTicks = 0;
+			if (message.t === "ping") pinging = true;
+			if (exited || message.t === "ping") continue;
+			if (message.t === "relay") relay.bridge.extMessage(socket, message.line);
+			else if (message.t !== "rpc") io.log("ignoring a second open");
+			else {
+				try {
+					child.write(`${message.line}\n`);
+				} catch (error) {
+					io.log(`rpc input failed: ${errorMessage(error)}`);
+				}
 			}
 		}
 	})();
@@ -375,6 +367,7 @@ export async function serveNativeHost(io: NativeHostIo): Promise<void> {
 	await Promise.race([exit, inbound]);
 	relay.bridge.extClosed(socket);
 	relay.stop();
+	if (watchdog) clearInterval(watchdog);
 	if (exited) {
 		await exit;
 		await reader.cancel().catch(() => {});

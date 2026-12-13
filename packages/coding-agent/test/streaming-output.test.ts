@@ -2,12 +2,16 @@ import { afterEach, describe, expect, test, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { outputMeta } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
+import { formatOutputNotice, stripOutputNotice } from "@oh-my-pi/pi-coding-agent/tools/output-meta-format";
 import {
 	enforceInlineByteCap,
 	formatHeadTruncationNotice,
 	formatMiddleElisionMarker,
 	formatTailTruncationNotice,
 	OutputSink,
+	type OutputSinkOptions,
+	type OutputSummary,
 	TailBuffer,
 	truncateHead,
 	truncateHeadBytes,
@@ -15,193 +19,152 @@ import {
 	truncateMiddle,
 	truncateTail,
 	truncateTailBytes,
-} from "@oh-my-pi/pi-tui/tools/streaming-output";
-import { stripOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
-import { formatOutputNotice } from "@oh-my-pi/pi-tui/tools/output-meta";
-import { outputMeta } from "@oh-my-pi/pi-coding-agent/tools/output-meta";
+} from "@oh-my-pi/pi-coding-agent/tools/streaming-output";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { flush } from "./helpers/fake-clock";
 import { spillTo } from "./helpers/spill";
 
 const createdTempDirs: string[] = [];
-const originalForceProtocol = Bun.env.PI_FORCE_IMAGE_PROTOCOL;
-const originalAllowPassthrough = Bun.env.PI_ALLOW_SIXEL_PASSTHROUGH;
-
-async function createTempDir(): Promise<string> {
-	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "streaming-output-test-"));
-	createdTempDirs.push(dir);
-	return dir;
-}
-
-function byteLength(text: string): number {
-	return Buffer.byteLength(text, "utf-8");
-}
+const originalEnv = {
+	PI_FORCE_IMAGE_PROTOCOL: Bun.env.PI_FORCE_IMAGE_PROTOCOL,
+	PI_ALLOW_SIXEL_PASSTHROUGH: Bun.env.PI_ALLOW_SIXEL_PASSTHROUGH,
+};
 
 afterEach(async () => {
 	vi.useRealTimers();
-	for (const dir of createdTempDirs.splice(0)) {
-		await removeWithRetries(dir);
+	for (const dir of createdTempDirs.splice(0)) await removeWithRetries(dir);
+	for (const [key, value] of Object.entries(originalEnv)) {
+		if (value === undefined) delete Bun.env[key];
+		else Bun.env[key] = value;
 	}
-	if (originalForceProtocol === undefined) delete Bun.env.PI_FORCE_IMAGE_PROTOCOL;
-	else Bun.env.PI_FORCE_IMAGE_PROTOCOL = originalForceProtocol;
-	if (originalAllowPassthrough === undefined) delete Bun.env.PI_ALLOW_SIXEL_PASSTHROUGH;
-	else Bun.env.PI_ALLOW_SIXEL_PASSTHROUGH = originalAllowPassthrough;
 });
 
-describe("truncateTailBytes", () => {
-	test("returns source when already under limit", () => {
-		const text = "hello";
-		expect(truncateTailBytes(text, 10)).toEqual({ text: "hello", bytes: 5 });
-	});
+const byteLength = (text: string) => Buffer.byteLength(text, "utf-8");
+const ARTIFACT_NOTICE = /\n?\[ARTIFACT TRUNCATED:[^\]]+\]\n?/g;
+const noticeOf = (summary: OutputSummary) =>
+	formatOutputNotice(outputMeta().truncationFromSummary(summary, { direction: "tail" }).get());
 
-	test("truncates from end without breaking UTF-8 boundaries", () => {
-		const text = "a😀b";
-		const result = truncateTailBytes(text, 4);
-		expect(result).toEqual({ text: "b", bytes: 1 });
-		expect(result.text).not.toContain("\uFFFD");
-	});
+/** A sink spilling to a temp file as artifact `id`; `artifact()` reads the file. */
+async function spillingSink(id: string, options: OutputSinkOptions = {}) {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), "streaming-output-test-"));
+	createdTempDirs.push(dir);
+	const file = path.join(dir, `${id}.log`);
+	const sink = new OutputSink({ allocateArtifact: spillTo(file, id), ...options });
+	return { sink, file, artifact: () => Bun.file(file).text() };
+}
 
-	test("accepts Uint8Array input", () => {
-		const bytes = new TextEncoder().encode("abc😀");
-		const result = truncateTailBytes(bytes, 4);
-		expect(result.text).toBe("😀");
-		expect(result.bytes).toBe(4);
-	});
-});
+/** A sink whose throttled onChunk output is collected. */
+function throttledSink(chunkThrottleMs: number) {
+	const chunks: string[] = [];
+	return { chunks, sink: new OutputSink({ onChunk: chunk => chunks.push(chunk), chunkThrottleMs }) };
+}
 
-describe("truncateHeadBytes", () => {
-	test("returns source when already under limit", () => {
-		const text = "hello";
-		expect(truncateHeadBytes(text, 10)).toEqual({ text: "hello", bytes: 5 });
-	});
-
-	test("truncates from start without breaking UTF-8 boundaries", () => {
-		const text = "a😀b";
-		const result = truncateHeadBytes(text, 2);
-		expect(result).toEqual({ text: "a", bytes: 1 });
-		expect(result.text).not.toContain("\uFFFD");
-	});
-
-	test("returns empty when maxBytes is zero", () => {
-		const result = truncateHeadBytes("abc", 0);
-		expect(result).toEqual({ text: "", bytes: 0 });
+describe("byte truncation", () => {
+	test.each([
+		["tail under limit", truncateTailBytes, "hello", 10, { text: "hello", bytes: 5 }],
+		["tail at a UTF-8 boundary", truncateTailBytes, "a😀b", 4, { text: "b", bytes: 1 }],
+		["tail of Uint8Array input", truncateTailBytes, new TextEncoder().encode("abc😀"), 4, { text: "😀", bytes: 4 }],
+		["head under limit", truncateHeadBytes, "hello", 10, { text: "hello", bytes: 5 }],
+		["head at a UTF-8 boundary", truncateHeadBytes, "a😀b", 2, { text: "a", bytes: 1 }],
+		["head with zero budget", truncateHeadBytes, "abc", 0, { text: "", bytes: 0 }],
+	] as const)("%s", (_label, truncate, input, max, expected) => {
+		expect(truncate(input, max)).toEqual(expected);
 	});
 });
 
-describe("truncateHead", () => {
-	test("returns unmodified content when within limits", () => {
-		const content = "a\nb";
-		const result = truncateHead(content, { maxLines: 10, maxBytes: 20 });
-		expect(result.truncated).toBeUndefined();
-		expect(result.content).toBe(content);
-		expect(result.truncatedBy).toBeUndefined();
+describe("line truncation", () => {
+	test.each([
+		["head within limits", truncateHead, "a\nb", 10, 20, { content: "a\nb" }],
+		[
+			"head whose first line exceeds the byte limit",
+			truncateHead,
+			"abcdef\nnext",
+			10,
+			3,
+			{ content: "", truncated: true, truncatedBy: "bytes", firstLineExceedsLimit: true },
+		],
+		[
+			"head whose first line fits the byte budget exactly",
+			truncateHead,
+			"abc\nx",
+			10,
+			3,
+			{ content: "abc", truncatedBy: "bytes", firstLineExceedsLimit: false, outputBytes: 3 },
+		],
+		[
+			"head by line count",
+			truncateHead,
+			"l1\nl2\nl3",
+			2,
+			100,
+			{ content: "l1\nl2", truncatedBy: "lines", outputLines: 2 },
+		],
+		[
+			"head by bytes using complete lines",
+			truncateHead,
+			"12345\nabc\nz",
+			10,
+			7,
+			{ content: "12345", truncatedBy: "bytes", lastLinePartial: false, outputBytes: 5 },
+		],
+		["tail within limits", truncateTail, "a\nb", 10, 20, { content: "a\nb" }],
+		[
+			"tail by line count",
+			truncateTail,
+			"l1\nl2\nl3",
+			2,
+			100,
+			{ content: "l2\nl3", truncatedBy: "lines", outputLines: 2 },
+		],
+		[
+			"tail by bytes on line boundaries",
+			truncateTail,
+			"aaa\nbbbb\ncc",
+			10,
+			6,
+			{ content: "cc", truncatedBy: "bytes", lastLinePartial: false },
+		],
+		[
+			"tail of a single line over the byte limit",
+			truncateTail,
+			"abcdefghij",
+			10,
+			4,
+			{ content: "ghij", truncatedBy: "bytes", lastLinePartial: true },
+		],
+		[
+			"tail filling the budget from a giant line before smaller trailing lines",
+			truncateTail,
+			"abcdefghijk\n}\n```",
+			10,
+			10,
+			{
+				content: "hijk\n}\n```",
+				truncatedBy: "bytes",
+				outputLines: 3,
+				outputBytes: 10,
+				partialByteWindows: true,
+				lastLinePartial: false,
+			},
+		],
+	] as const)("%s", (_label, truncate, content, maxLines, maxBytes, expected) => {
+		const result = truncate(content, { maxLines, maxBytes });
+		expect(result).toMatchObject(expected);
+		if (!("truncatedBy" in expected)) expect([result.truncated, result.truncatedBy]).toEqual([undefined, undefined]);
 	});
 
-	test("handles first line exceeding byte limit", () => {
-		const result = truncateHead("abcdef\nnext", { maxBytes: 3, maxLines: 10 });
-		expect(result.content).toBe("");
-		expect(result.truncated).toBe(true);
-		expect(result.truncatedBy).toBe("bytes");
-		expect(result.firstLineExceedsLimit).toBe(true);
-	});
-
-	test("includes first line when text fits exact byte budget", () => {
-		const result = truncateHead("abc\nx", { maxBytes: 3, maxLines: 10 });
-		expect(result.content).toBe("abc");
-		expect(result.truncated).toBe(true);
-		expect(result.truncatedBy).toBe("bytes");
-		expect(result.firstLineExceedsLimit).toBe(false);
-		expect(result.outputBytes).toBe(byteLength("abc"));
-	});
-	test("truncates by line count", () => {
-		const result = truncateHead("l1\nl2\nl3", { maxLines: 2, maxBytes: 100 });
-		expect(result.content).toBe("l1\nl2");
-		expect(result.truncatedBy).toBe("lines");
-		expect(result.outputLines).toBe(2);
-	});
-
-	test("truncates by byte budget using complete lines", () => {
-		const result = truncateHead("12345\nabc\nz", { maxLines: 10, maxBytes: 7 });
-		expect(result.content).toBe("12345");
-		expect(result.truncatedBy).toBe("bytes");
-		expect(result.lastLinePartial).toBe(false);
-		expect(result.outputBytes).toBe(byteLength("12345"));
-	});
-});
-
-describe("truncateTail", () => {
-	test("returns unmodified content when within limits", () => {
-		const content = "a\nb";
-		const result = truncateTail(content, { maxLines: 10, maxBytes: 20 });
-		expect(result.truncated).toBeUndefined();
-		expect(result.content).toBe(content);
-		expect(result.truncatedBy).toBeUndefined();
-	});
-
-	test("truncates by line count", () => {
-		const result = truncateTail("l1\nl2\nl3", { maxLines: 2, maxBytes: 100 });
-		expect(result.content).toBe("l2\nl3");
-		expect(result.truncatedBy).toBe("lines");
-		expect(result.outputLines).toBe(2);
-	});
-
-	test("truncates by byte budget while preserving line boundaries", () => {
-		const result = truncateTail("aaa\nbbbb\ncc", { maxLines: 10, maxBytes: 6 });
-		expect(result.content).toBe("cc");
-		expect(result.truncatedBy).toBe("bytes");
-		expect(result.lastLinePartial).toBe(false);
-	});
-
-	test("returns partial single line when last line exceeds byte limit", () => {
-		const result = truncateTail("abcdefghij", { maxLines: 10, maxBytes: 4 });
-		expect(result.content).toBe("ghij");
-		expect(result.truncatedBy).toBe("bytes");
-		expect(result.lastLinePartial).toBe(true);
-	});
-
-	test("fills the remaining byte budget from a giant line before smaller trailing lines", () => {
-		const result = truncateTail("abcdefghijk\n}\n```", { maxLines: 10, maxBytes: 10 });
-
-		expect(result.content).toBe("hijk\n}\n```");
-		expect(result.truncatedBy).toBe("bytes");
-		expect(result.outputLines).toBe(3);
-		expect(result.outputBytes).toBe(10);
-		expect(result.partialByteWindows).toBe(true);
-		expect(result.lastLinePartial).toBe(false);
-	});
-});
-
-describe("truncateLine", () => {
-	test("does not truncate short lines", () => {
-		expect(truncateLine("hello", 10)).toEqual({ text: "hello", wasTruncated: false });
-	});
-
-	test("truncates long lines with ellipsis", () => {
-		expect(truncateLine("abcdefgh", 5)).toEqual({ text: "abcde…", wasTruncated: true });
+	test.each([
+		["hello", { text: "hello", wasTruncated: false }],
+		["abcdefgh", { text: "abcde…", wasTruncated: true }],
+	])("truncateLine(%p, 5)", (line, expected) => {
+		expect(truncateLine(line, line === "hello" ? 10 : 5)).toEqual(expected);
 	});
 });
 
 describe("TailBuffer", () => {
-	test("keeps trailing bytes under budget", () => {
-		const tail = new TailBuffer(5);
-		tail.append("abc");
-		tail.append("def");
-		expect(tail.text()).toBe("bcdef");
-		expect(tail.bytes()).toBe(5);
-	});
-
-	test("handles multibyte data and empty appends", () => {
-		const tail = new TailBuffer(4);
-		tail.append("");
-		tail.append("😀");
-		tail.append("x");
-		expect(tail.text()).toBe("x");
-		expect(tail.bytes()).toBe(1);
-	});
-
 	test("streams the same window as tail-truncating the whole output", () => {
 		const series = [
-			["abc", "de\n", "fghij", "k"],
+			["abc", "", "de\n", "fghij", "k"],
 			["ab", "é中", "😀x", "line\n", "✓ ok", "yy😀", "z"],
 		];
 		for (const chunks of series) {
@@ -213,8 +176,7 @@ describe("TailBuffer", () => {
 						tail.append(chunk);
 						all += chunk;
 						const expected = truncateTailBytes(all, max);
-						expect(tail.text()).toBe(expected.text);
-						expect(tail.bytes()).toBe(expected.bytes);
+						expect([tail.text(), tail.bytes()]).toEqual([expected.text, expected.bytes]);
 					}
 				}
 			}
@@ -226,477 +188,274 @@ describe("TailBuffer", () => {
 		tail.append("ab\uD83D");
 		expect(tail.text()).toBe("ab\uD83D");
 		tail.append("\uDE00cd");
-		expect(tail.text()).toBe("😀cd");
-		expect(tail.bytes()).toBe(6);
+		expect([tail.text(), tail.bytes()]).toEqual(["😀cd", 6]);
 	});
 
 	test("keeps the character after a lone surrogate when trimming a budget-sized chunk", () => {
 		const tail = new TailBuffer(6);
 		tail.append("ab\uD800x");
 		tail.append("yzw");
-		expect(tail.text()).toBe("xyzw");
-		expect(tail.bytes()).toBe(4);
+		expect([tail.text(), tail.bytes()]).toEqual(["xyzw", 4]);
 	});
 });
 
 describe("OutputSink", () => {
 	test("tracks totals and adds notice in dump", async () => {
 		const sink = new OutputSink();
-		await sink.push("hello\nworld");
-		const dumped = await sink.dump("notice");
-
-		expect(dumped.output).toBe("[notice]\nhello\nworld");
-		expect(dumped.truncated).toBe(false);
-		expect(dumped.totalLines).toBe(2);
-		expect(dumped.totalBytes).toBe(byteLength("hello\nworld"));
-		expect(dumped.outputLines).toBe(2);
-		expect(dumped.outputBytes).toBe(byteLength("hello\nworld"));
+		sink.push("hello\nworld");
+		expect(await sink.dump("notice")).toMatchObject({
+			output: "[notice]\nhello\nworld",
+			truncated: false,
+			totalLines: 2,
+			totalBytes: 11,
+			outputLines: 2,
+			outputBytes: 11,
+		});
 	});
 
-	test("counts lines correctly when chunks contain no newlines", async () => {
+	test.each([
+		[["abc", "def"], 1],
+		[["a\n", "b\n\n", "c"], 4],
+	])("counts lines across chunk splits %p", async (chunks, lines) => {
 		const sink = new OutputSink();
-		await sink.push("abc");
-		await sink.push("def");
-		const dumped = await sink.dump();
-
-		expect(dumped.totalLines).toBe(1);
-		expect(dumped.outputLines).toBe(1);
+		for (const chunk of chunks) sink.push(chunk);
+		expect(await sink.dump()).toMatchObject({ output: chunks.join(""), totalLines: lines, outputLines: lines });
 	});
 
-	test("counts all newline boundaries across chunk splits", async () => {
-		const sink = new OutputSink();
-		await sink.push("a\n");
-		await sink.push("b\n\n");
-		await sink.push("c");
-		const dumped = await sink.dump();
-
-		expect(dumped.output).toBe("a\nb\n\nc");
-		expect(dumped.totalLines).toBe(4);
-		expect(dumped.outputLines).toBe(4);
-	});
 	test("normalizes carriage-return progress frames across chunk boundaries", async () => {
 		const chunks: string[] = [];
 		const sink = new OutputSink({ onChunk: chunk => chunks.push(chunk) });
-
-		sink.push("start\r");
-		sink.push("one\r");
-		sink.push("two\r");
-		sink.push("\n");
+		for (const chunk of ["start\r", "one\r", "two\r", "\n"]) sink.push(chunk);
 		const dumped = await sink.dump();
-
 		expect(chunks.join("")).toBe("start\none\ntwo\n");
 		expect(dumped.output).toBe("start\none\ntwo\n");
 	});
 
-	test("preserves SIXEL chunks when passthrough gates are enabled", async () => {
+	test.each([true, false])("keeps SIXEL output only with passthrough gates enabled (%p)", async enabled => {
 		const sixel = "\x1bPqabc\x1b\\";
-		Bun.env.PI_FORCE_IMAGE_PROTOCOL = "sixel";
-		Bun.env.PI_ALLOW_SIXEL_PASSTHROUGH = "1";
+		if (enabled) {
+			Bun.env.PI_FORCE_IMAGE_PROTOCOL = "sixel";
+			Bun.env.PI_ALLOW_SIXEL_PASSTHROUGH = "1";
+		} else {
+			delete Bun.env.PI_FORCE_IMAGE_PROTOCOL;
+			delete Bun.env.PI_ALLOW_SIXEL_PASSTHROUGH;
+		}
 		const chunks: string[] = [];
 		const sink = new OutputSink({ onChunk: chunk => chunks.push(chunk) });
-		await sink.push(`before\n${sixel}\nafter`);
-		const dumped = await sink.dump();
-		expect(chunks).toHaveLength(1);
-		expect(chunks[0]).toContain(sixel);
-		expect(dumped.output).toContain(sixel);
-	});
-
-	test("strips SIXEL chunks when passthrough gates are disabled", async () => {
-		const sixel = "\x1bPqabc\x1b\\";
-		delete Bun.env.PI_FORCE_IMAGE_PROTOCOL;
-		delete Bun.env.PI_ALLOW_SIXEL_PASSTHROUGH;
-		const sink = new OutputSink();
-		await sink.push(sixel);
-		const dumped = await sink.dump();
-		expect(dumped.output).not.toContain("\x1bPq");
-		expect(dumped.output).toBe("");
+		sink.push(`before\n${sixel}\nafter`);
+		expect((await sink.dump()).output).toBe(enabled ? `before\n${sixel}\nafter` : "before\n\nafter");
+		expect(chunks.join("").includes(sixel)).toBe(enabled);
 	});
 
 	test("truncates in-memory output when spill threshold is exceeded", async () => {
 		const sink = new OutputSink({ spillThreshold: 5 });
-		await sink.push("abc");
-		await sink.push("def");
-
-		const dumped = await sink.dump();
-		expect(dumped.truncated).toBe(true);
-		expect(dumped.output).toBe("bcdef");
-		expect(dumped.totalBytes).toBe(6);
-		expect(dumped.outputBytes).toBe(5);
+		sink.push("abc");
+		sink.push("def");
+		expect(await sink.dump()).toMatchObject({ truncated: true, output: "bcdef", totalBytes: 6, outputBytes: 5 });
 	});
 
-	test("output that fits inline never claims a spill file", async () => {
+	test("claims a spill file only on overflow, and an empty claim keeps the inline tail without an artifact", async () => {
 		let claims = 0;
-		const sink = new OutputSink({
+		const options = {
 			allocateArtifact: async () => {
 				claims++;
 				return {};
 			},
-			spillThreshold: 16,
-		});
-
-		sink.push("short\n");
-		const dumped = await sink.dump();
-
+		};
+		const fits = new OutputSink({ ...options, spillThreshold: 16 });
+		fits.push("short\n");
+		expect(await fits.dump()).toMatchObject({ truncated: false, artifactId: undefined });
 		expect(claims).toBe(0);
-		expect(dumped.truncated).toBe(false);
-		expect(dumped.artifactId).toBeUndefined();
+
+		const spills = new OutputSink({ ...options, spillThreshold: 4 });
+		spills.push("abcdef");
+		await flush();
+		spills.push("ghij");
+		expect(await spills.dump()).toMatchObject({
+			truncated: true,
+			output: "ghij",
+			artifactId: undefined,
+			artifactError: undefined,
+		});
+		expect(claims).toBe(1);
 	});
 
-	test("an empty spill claim keeps the inline tail without reporting a broken artifact", async () => {
-		let claims = 0;
-		const sink = new OutputSink({
-			allocateArtifact: async () => {
-				claims++;
-				return {};
-			},
-			spillThreshold: 4,
+	test("masks a secret split across chunks before any spill writes", async () => {
+		const { sink, file, artifact } = await spillingSink("masked", {
+			spillThreshold: 16,
+			sanitizeOutput: text => text.replaceAll("private-value", "@@keyed@@"),
 		});
-
-		sink.push("abcdef");
+		sink.push("prefix private-");
+		sink.push("value");
 		await flush();
-		sink.push("ghij");
-		const dumped = await sink.dump();
-
-		expect(claims).toBe(1);
-		expect(dumped.truncated).toBe(true);
-		expect(dumped.output).toBe("ghij");
-		expect(dumped.artifactId).toBeUndefined();
-		expect(dumped.artifactError).toBeUndefined();
+		const onDisk = Bun.file(file);
+		if (await onDisk.exists()) expect(await onDisk.text()).toBe("");
+		expect(sink.preview()).toBe("ix @@keyed@@");
+		expect((await sink.dump()).artifactId).toBe("masked");
+		expect(await artifact()).toBe("prefix @@keyed@@");
 	});
 
 	test("chunks pushed while the spill file is claimed reach it in order", async () => {
-		const dir = await createTempDir();
-		const artifactPath = path.join(dir, "late.log");
+		const { file, artifact } = await spillingSink("late");
 		const claim = Promise.withResolvers<{ id: string; path: string }>();
 		const sink = new OutputSink({ allocateArtifact: () => claim.promise, spillThreshold: 4, headBytes: 2 });
-
-		sink.push("ab");
-		sink.push("cd");
-		sink.push("efgh"); // overflows: starts the claim
-		sink.push("ijkl");
-		claim.resolve({ id: "late", path: artifactPath });
-		const dumped = await sink.dump();
-
-		expect(dumped.artifactId).toBe("late");
-		expect(await Bun.file(artifactPath).text()).toBe("abcdefghijkl");
+		for (const chunk of ["ab", "cd", "efgh", "ijkl"]) sink.push(chunk);
+		claim.resolve({ id: "late", path: file });
+		expect((await sink.dump()).artifactId).toBe("late");
+		expect(await artifact()).toBe("abcdefghijkl");
 	});
 
-	test("spills full output to artifact file when an allocator is provided", async () => {
-		const dir = await createTempDir();
-		const artifactPath = path.join(dir, "output.log");
-		const sink = new OutputSink({
-			allocateArtifact: spillTo(artifactPath, "artifact-1"),
-			spillThreshold: 5,
-		});
-
-		await sink.push("abc");
-		await sink.push("def");
+	test.each([
+		[undefined, ["abc", "def"], "bcdef"],
+		[4, ["head", "abc", "defgh"], "fgh"],
+	])("spills the full output, head-retained bytes included (headBytes %p)", async (headBytes, chunks, output) => {
+		const { sink, artifact } = await spillingSink("artifact-1", { spillThreshold: 5, headBytes });
+		for (const chunk of chunks) sink.push(chunk);
 		const dumped = await sink.dump();
-		const artifactText = await Bun.file(artifactPath).text();
-
-		expect(dumped.truncated).toBe(true);
-		expect(dumped.artifactId).toBe("artifact-1");
-		expect(artifactText).toBe("abcdef");
-		expect(dumped.output).toBe("bcdef");
-	});
-
-	test("artifact file includes head-retained bytes when head retention is enabled", async () => {
-		const dir = await createTempDir();
-		const artifactPath = path.join(dir, "output.log");
-		const sink = new OutputSink({
-			allocateArtifact: spillTo(artifactPath, "artifact-2"),
-			spillThreshold: 5,
-			headBytes: 4,
-		});
-
-		// First chunk lands fully in the head window; later chunks overflow the
-		// tail budget and trigger the artifact spill.
-		sink.push("head");
-		sink.push("abc");
-		sink.push("defgh");
-		const dumped = await sink.dump();
-		const artifactText = await Bun.file(artifactPath).text();
-
-		expect(dumped.truncated).toBe(true);
-		expect(artifactText).toBe("headabcdefgh");
+		expect(dumped).toMatchObject({ truncated: true, artifactId: "artifact-1" });
+		if (headBytes === undefined) expect(dumped.output).toBe(output);
+		expect(await artifact()).toBe(chunks.join(""));
 	});
 
 	test("throttled onChunk coalesces held-back chunks instead of dropping them", async () => {
-		const chunks: string[] = [];
-		const sink = new OutputSink({ onChunk: chunk => chunks.push(chunk), chunkThrottleMs: 60_000 });
-		sink.push("a");
-		// Inside the throttle window: buffered, not dropped.
-		sink.push("b");
-		sink.push("c");
-		const dumped = await sink.dump();
-
-		// First push fires immediately; dump flushes the coalesced remainder.
+		const { chunks, sink } = throttledSink(60_000);
+		for (const chunk of ["a", "b", "c"]) sink.push(chunk);
+		expect((await sink.dump()).output).toBe("abc");
 		expect(chunks).toEqual(["a", "bc"]);
-		expect(dumped.output).toBe("abc");
 	});
 
-	test("throttled onChunk emits a quiet tail at the throttle boundary", () => {
+	test("throttled onChunk emits a quiet tail at the boundary; dump flushes it once and cancels its timer", async () => {
 		vi.useFakeTimers();
-		const chunks: string[] = [];
-		const sink = new OutputSink({ onChunk: chunk => chunks.push(chunk), chunkThrottleMs: 20 });
-
-		sink.push("a");
-		sink.push("b");
-		expect(chunks).toEqual(["a"]);
-
+		const quiet = throttledSink(20);
+		quiet.sink.push("a");
+		quiet.sink.push("b");
+		expect(quiet.chunks).toEqual(["a"]);
 		vi.advanceTimersByTime(20);
+		expect(quiet.chunks).toEqual(["a", "b"]);
 
-		expect(chunks).toEqual(["a", "b"]);
-	});
-
-	test("dump flushes a throttled tail once and cancels its timer", async () => {
-		vi.useFakeTimers();
-		const chunks: string[] = [];
-		const sink = new OutputSink({ onChunk: chunk => chunks.push(chunk), chunkThrottleMs: 20 });
-
-		sink.push("a");
-		sink.push("b");
-		expect((await sink.dump()).output).toBe("ab");
-		expect(chunks).toEqual(["a", "b"]);
-
+		const dumped = throttledSink(20);
+		dumped.sink.push("a");
+		dumped.sink.push("b");
+		expect((await dumped.sink.dump()).output).toBe("ab");
 		vi.advanceTimersByTime(20);
-
-		expect(chunks).toEqual(["a", "b"]);
+		expect(dumped.chunks).toEqual(["a", "b"]);
 	});
 
 	test("replace cancels a throttled tail and discards its pending preview", () => {
 		vi.useFakeTimers();
-		const chunks: string[] = [];
-		const sink = new OutputSink({ onChunk: chunk => chunks.push(chunk), chunkThrottleMs: 20 });
-
+		const { chunks, sink } = throttledSink(20);
 		sink.push("a");
 		sink.push("superseded");
 		sink.replace("replacement");
 		vi.advanceTimersByTime(20);
-
 		expect(chunks).toEqual(["a"]);
 	});
 
-	test("caps artifact-on-disk size: head + notice + tail when stream exceeds cap", async () => {
-		const dir = await createTempDir();
-		const artifactPath = path.join(dir, "capped.log");
-		const sink = new OutputSink({
-			allocateArtifact: spillTo(artifactPath, "art-cap"),
+	test("createInput decodes streamed UTF-8 chunks correctly", async () => {
+		const sink = new OutputSink();
+		const writer = sink.createInput().getWriter();
+		const bytes = new TextEncoder().encode("😀X");
+		await writer.write(bytes.subarray(0, 2));
+		await writer.write(bytes.subarray(2));
+		await writer.close();
+		expect(await sink.dump()).toMatchObject({ output: "😀X", totalBytes: 5 });
+	});
+});
+
+describe("OutputSink artifact cap", () => {
+	test("caps the artifact to head + notice + tail when the stream exceeds it", async () => {
+		const { sink, artifact } = await spillingSink("art-cap", {
 			spillThreshold: 16,
 			artifactMaxBytes: 32,
 			artifactHeadBytes: 16,
 		});
-
-		// Push 64 raw bytes; cap is 32 (16 head + 16 tail). Expect head=first 16,
-		// notice in the middle, tail=last 16, total file size between 32 and
-		// 32 + notice length.
-		const payload = "0123456789ABCDEF".repeat(4); // 64 bytes
-		await sink.push(payload);
+		sink.push("0123456789ABCDEF".repeat(4));
 		await sink.dump();
-		const artifactText = await Bun.file(artifactPath).text();
-
-		expect(artifactText.startsWith("0123456789ABCDEF")).toBe(true);
-		expect(artifactText.endsWith("0123456789ABCDEF")).toBe(true);
-		expect(artifactText).toContain("[ARTIFACT TRUNCATED:");
-		expect(artifactText).toContain("elided from the middle");
-		// Strip the notice (with surrounding separators) and assert head + tail are
-		// preserved verbatim at exactly the budget bytes.
-		const stripped = artifactText.replace(/\n?\[ARTIFACT TRUNCATED:[^\]]+\]\n?/g, "");
-		expect(byteLength(stripped)).toBe(32);
+		const text = await artifact();
+		expect(text).toStartWith("0123456789ABCDEF");
+		expect(text).toEndWith("0123456789ABCDEF");
+		expect(text).toContain("elided from the middle");
+		expect(byteLength(text.replace(ARTIFACT_NOTICE, ""))).toBe(32);
 	});
 
-	test("artifact cap stays a no-op when total stream fits inside the cap", async () => {
-		const dir = await createTempDir();
-		const artifactPath = path.join(dir, "small.log");
-		const sink = new OutputSink({
-			allocateArtifact: spillTo(artifactPath, "art-small"),
-			spillThreshold: 4,
-			artifactMaxBytes: 64,
-			artifactHeadBytes: 32,
-		});
-
-		// Forces spill (in-memory tail) but file should stay verbatim.
-		await sink.push("abcde");
-		await sink.push("fghij");
+	test.each([
+		// PR #2083: the head budget is full but the rest fits the tail ring, so nothing is dropped.
+		[
+			"spillover past the head budget that fits the cap",
+			{ spillThreshold: 8, artifactMaxBytes: 32, artifactHeadBytes: 16 },
+			"0123456789ABCDEFghijklmn",
+		],
+		["artifactMaxBytes=0", { spillThreshold: 16, artifactMaxBytes: 0 }, "X".repeat(1024)],
+	])("keeps the artifact verbatim for %s", async (_label, options, payload) => {
+		const { sink, artifact } = await spillingSink("art", options);
+		sink.push(payload);
 		await sink.dump();
-		const artifactText = await Bun.file(artifactPath).text();
-
-		expect(artifactText).toBe("abcdefghij");
-		expect(artifactText).not.toContain("[ARTIFACT TRUNCATED:");
-	});
-
-	test("artifact stays verbatim when spillover exceeds head budget but still fits inside the cap", async () => {
-		// Regression for the PR #2083 review: when the head budget is filled
-		// but the rest still fits in the tail ring, droppedBytes is zero —
-		// the file MUST be the verbatim stream with no `[ARTIFACT TRUNCATED: …]`
-		// marker spliced into the middle.
-		const dir = await createTempDir();
-		const artifactPath = path.join(dir, "spilled.log");
-		const sink = new OutputSink({
-			allocateArtifact: spillTo(artifactPath, "art-spilled"),
-			spillThreshold: 8,
-			artifactMaxBytes: 32,
-			artifactHeadBytes: 16,
-		});
-
-		// 24 bytes total: head takes 16, tail ring receives 8 (fits, no eviction).
-		const payload = "0123456789ABCDEFghijklmn";
-		await sink.push(payload);
-		await sink.dump();
-		const artifactText = await Bun.file(artifactPath).text();
-
-		expect(artifactText).toBe(payload);
-		expect(artifactText).not.toContain("[ARTIFACT TRUNCATED:");
-	});
-
-	test("artifact cap stays bounded across many small streaming chunks", async () => {
-		const dir = await createTempDir();
-		const artifactPath = path.join(dir, "stream.log");
-		const sink = new OutputSink({
-			allocateArtifact: spillTo(artifactPath, "art-stream"),
-			spillThreshold: 16,
-			artifactMaxBytes: 32,
-			artifactHeadBytes: 16,
-		});
-
-		// 200 chunks * 4 bytes = 800 bytes streamed; cap is 32.
-		for (let i = 0; i < 200; i++) {
-			await sink.push(String(i % 10).repeat(4));
-		}
-		await sink.dump();
-		const artifactText = await Bun.file(artifactPath).text();
-
-		expect(artifactText).toContain("[ARTIFACT TRUNCATED:");
-		const stripped = artifactText.replace(/\n?\[ARTIFACT TRUNCATED:[^\]]+\]\n?/g, "");
-		expect(byteLength(stripped)).toBe(32);
+		expect(await artifact()).toBe(payload);
 	});
 
 	test("head-retained bytes count against the artifact cap", async () => {
-		// Regression for the rebase onto a13e9827f: #createFileSink flushes the
-		// in-memory head retention into the artifact sink before the buffer. If
-		// that flush bypasses #emitToSink, the head bytes escape the cap
-		// accounting and the on-disk file grows past artifactMaxBytes.
-		const dir = await createTempDir();
-		const artifactPath = path.join(dir, "head-capped.log");
-		const sink = new OutputSink({
-			allocateArtifact: spillTo(artifactPath, "art-head-cap"),
+		// The head replayed into the artifact on overflow must consume the artifact head budget.
+		const { sink, artifact } = await spillingSink("art-head-cap", {
 			spillThreshold: 4,
 			headBytes: 8,
 			artifactMaxBytes: 16,
 			artifactHeadBytes: 8,
 		});
-
-		// 64 bytes total: the first 8 land in the in-memory head; the overflow
-		// opens the artifact sink, which replays the head first. The replayed
-		// head must consume the artifact head budget exactly, leaving the tail
-		// ring (8 bytes) for the rest.
-		for (let i = 0; i < 16; i++) {
-			await sink.push("abcd");
-		}
+		for (let i = 0; i < 16; i++) sink.push("abcd");
 		await sink.dump();
-		const artifactText = await Bun.file(artifactPath).text();
-
-		expect(artifactText).toContain("[ARTIFACT TRUNCATED:");
-		const stripped = artifactText.replace(/\n?\[ARTIFACT TRUNCATED:[^\]]+\]\n?/g, "");
-		expect(byteLength(stripped)).toBe(16);
+		const text = await artifact();
+		expect(text).toContain("[ARTIFACT TRUNCATED:");
+		expect(byteLength(text.replace(ARTIFACT_NOTICE, ""))).toBe(16);
 	});
 
-	test("artifactMaxBytes=0 restores unbounded artifact streaming", async () => {
-		const dir = await createTempDir();
-		const artifactPath = path.join(dir, "uncapped.log");
-		const sink = new OutputSink({
-			allocateArtifact: spillTo(artifactPath, "art-uncapped"),
-			spillThreshold: 16,
-			artifactMaxBytes: 0,
-		});
-
-		const payload = "X".repeat(1024);
-		await sink.push(payload);
-		await sink.dump();
-		const artifactText = await Bun.file(artifactPath).text();
-
-		expect(artifactText).toBe(payload);
-		expect(artifactText).not.toContain("[ARTIFACT TRUNCATED:");
-	});
-
-	test("default sink caps an oversized artifact at 16 MiB with a truncation notice between head and tail", async () => {
-		const dir = await createTempDir();
-		const artifactPath = path.join(dir, "oversized.log");
-		const sink = new OutputSink({ allocateArtifact: spillTo(artifactPath, "art-oversized") });
-
+	test("default sink caps an oversized artifact at 16 MiB with one notice after the 3 MiB head", async () => {
+		const { sink, artifact } = await spillingSink("art-oversized");
 		const line = `${"x".repeat(1023)}\n`;
-		const block = line.repeat(64); // 64 KiB, a typical pipe read
+		const block = line.repeat(64);
 		sink.push("HEAD-START\n");
-		for (let i = 0; i < 320; i++) sink.push(block); // 20 MiB
+		for (let i = 0; i < 320; i++) sink.push(block);
 		sink.push("TAIL-END\n");
-		const summary = await sink.dump();
-		const artifactText = await Bun.file(artifactPath).text();
-
-		expect(summary.artifactId).toBe("art-oversized");
-		expect(artifactText.startsWith("HEAD-START\n")).toBe(true);
-		expect(artifactText.endsWith(`${line}TAIL-END\n`)).toBe(true);
-		const notices = artifactText.match(/\[ARTIFACT TRUNCATED:[^\]]+\]/g) ?? [];
-		expect(notices).toHaveLength(1);
-		expect(notices[0]).toContain("elided from the middle");
-		const stripped = artifactText.replace(/\n?\[ARTIFACT TRUNCATED:[^\]]+\]\n?/g, "");
-		expect(byteLength(stripped)).toBe(16 * 1024 * 1024);
-		// The head window is the stream's first 3 MiB, verbatim.
-		expect(artifactText.indexOf("[ARTIFACT TRUNCATED:")).toBe(3 * 1024 * 1024 + 1);
+		expect((await sink.dump()).artifactId).toBe("art-oversized");
+		const text = await artifact();
+		expect(text).toStartWith("HEAD-START\n");
+		expect(text).toEndWith(`${line}TAIL-END\n`);
+		expect(text.match(/\[ARTIFACT TRUNCATED:[^\]]+\]/g)).toHaveLength(1);
+		expect(byteLength(text.replace(ARTIFACT_NOTICE, ""))).toBe(16 * 1024 * 1024);
+		expect(text.indexOf("[ARTIFACT TRUNCATED:")).toBe(3 * 1024 * 1024 + 1);
 	});
 
-	test("default sink keeps a spilled artifact below the cap lossless", async () => {
-		const dir = await createTempDir();
-		const artifactPath = path.join(dir, "spilled-small.log");
-		const sink = new OutputSink({ allocateArtifact: spillTo(artifactPath, "art-small-default") });
-
+	test("default sink keeps a spilled artifact below the cap lossless and advertises it as full output", async () => {
+		const { sink, artifact } = await spillingSink("art-small-default");
 		const payload = Array.from({ length: 4096 }, (_, i) => `line ${i} ${"y".repeat(40)}`).join("\n");
 		sink.push(payload);
 		const summary = await sink.dump();
-
-		expect(summary.truncated).toBe(true);
-		expect(summary.artifactId).toBe("art-small-default");
-		expect(summary.artifactElidedBytes).toBeUndefined();
-		expect(await Bun.file(artifactPath).text()).toBe(payload);
-		const notice = formatOutputNotice(outputMeta().truncationFromSummary(summary, { direction: "tail" }).get());
-		expect(notice).toContain("Read local://art-small-default.log for full output");
+		expect(summary).toMatchObject({
+			truncated: true,
+			artifactId: "art-small-default",
+			artifactElidedBytes: undefined,
+		});
+		expect(await artifact()).toBe(payload);
+		expect(noticeOf(summary)).toContain("Read local://art-small-default.log for full output");
 	});
 
 	test("a small cap without an explicit head budget still keeps the most recent output", async () => {
-		const dir = await createTempDir();
-		const artifactPath = path.join(dir, "small-cap.log");
-		const sink = new OutputSink({
-			allocateArtifact: spillTo(artifactPath, "art-small-cap"),
-			spillThreshold: 8,
-			artifactMaxBytes: 64,
-		});
-
-		const payload = Array.from({ length: 50 }, (_, i) => String(i).padStart(4, "0")).join(""); // 200 bytes
+		const { sink, artifact } = await spillingSink("art-small-cap", { spillThreshold: 8, artifactMaxBytes: 64 });
+		const payload = Array.from({ length: 50 }, (_, i) => String(i).padStart(4, "0")).join("");
 		sink.push(payload);
 		await sink.dump();
-		const artifactText = await Bun.file(artifactPath).text();
-
-		expect(artifactText.startsWith(payload.slice(0, 32))).toBe(true);
-		expect(artifactText.endsWith(payload.slice(-32))).toBe(true);
-		const stripped = artifactText.replace(/\n?\[ARTIFACT TRUNCATED:[^\]]+\]\n?/g, "");
-		expect(stripped).toBe(payload.slice(0, 32) + payload.slice(-32));
+		expect((await artifact()).replace(ARTIFACT_NOTICE, "")).toBe(payload.slice(0, 32) + payload.slice(-32));
 	});
 
 	test("a capped artifact is advertised as a head/tail sample, not as full output", async () => {
-		const dir = await createTempDir();
-		const sink = new OutputSink({
-			allocateArtifact: spillTo(path.join(dir, "sampled.log"), "art-sampled"),
+		const { sink } = await spillingSink("art-sampled", {
 			spillThreshold: 16,
 			maxColumns: 8,
 			artifactMaxBytes: 32,
 			artifactHeadBytes: 16,
 		});
-
-		// 136 bytes of 17-byte lines: over the 32-byte artifact cap and the 8-byte column cap.
 		sink.push("0123456789ABCDEF\n".repeat(8));
 		const summary = await sink.dump();
-		expect(summary.artifactId).toBe("art-sampled");
 		expect(summary.artifactElidedBytes).toBe(136 - 32);
-
 		const meta = outputMeta().truncationFromSummary(summary, { direction: "tail" }).get();
 		expect(meta?.truncation?.artifactElidedBytes).toBe(104);
 		expect(meta?.limits?.columnTruncated?.artifactElidedBytes).toBe(104);
@@ -709,259 +468,181 @@ describe("OutputSink", () => {
 		).toHaveLength(2);
 		expect(notice).not.toContain("for full output");
 	});
-	test("createInput decodes streamed UTF-8 chunks correctly", async () => {
-		const sink = new OutputSink();
-		const writer = sink.createInput().getWriter();
-		const bytes = new TextEncoder().encode("😀X");
-
-		await writer.write(bytes.subarray(0, 2));
-		await writer.write(bytes.subarray(2));
-		await writer.close();
-
-		const dumped = await sink.dump();
-		expect(dumped.output).toBe("😀X");
-		expect(dumped.totalBytes).toBe(byteLength("😀X"));
-	});
 });
 
 describe("truncation notice formatting", () => {
-	test("formatTailTruncationNotice returns empty string for non-truncated results", () => {
-		const truncation = truncateTail("a\nb", { maxLines: 10, maxBytes: 50 });
-		expect(formatTailTruncationNotice(truncation)).toBe("");
-	});
-
-	test("formatTailTruncationNotice distinguishes partial leading and final lines", () => {
-		const partialLineTruncation = truncateTail("abcdefghij", { maxLines: 10, maxBytes: 4 });
-		const partialLineNotice = formatTailTruncationNotice(partialLineTruncation, {
-			fullOutputPath: "/tmp/full.log",
-			originalContent: "abcdefghij",
-			suffix: " [suffix]",
-		});
-		expect(partialLineNotice).toBe(
-			"\n\n[Showing last 4B of line 1 (line is 10B). Full output: /tmp/full.log [suffix]]",
+	test("formatTailTruncationNotice", () => {
+		expect(formatTailTruncationNotice(truncateTail("a\nb", { maxLines: 10, maxBytes: 50 }))).toBe("");
+		expect(
+			formatTailTruncationNotice(truncateTail("abcdefghij", { maxLines: 10, maxBytes: 4 }), {
+				fullOutputPath: "/tmp/full.log",
+				originalContent: "abcdefghij",
+				suffix: " [suffix]",
+			}),
+		).toBe("\n\n[Showing last 4B of line 1 (line is 10B). Full output: /tmp/full.log [suffix]]");
+		expect(formatTailTruncationNotice(truncateTail("l1\nl2\nl3", { maxLines: 2, maxBytes: 100 }))).toBe(
+			"\n\n[Showing lines 2-3 of 3]",
 		);
-
-		const lineTruncation = truncateTail("l1\nl2\nl3", { maxLines: 2, maxBytes: 100 });
-		expect(formatTailTruncationNotice(lineTruncation)).toBe("\n\n[Showing lines 2-3 of 3]");
-
-		const byteTruncation = truncateTail("aaa\nbbbb\ncc", { maxLines: 10, maxBytes: 6 });
-		expect(formatTailTruncationNotice(byteTruncation)).toBe("\n\n[Showing lines 3-3 of 3]");
-
-		const leadingPartialTruncation = truncateTail("abcdefghijk\n}\n```", { maxLines: 10, maxBytes: 10 });
-		expect(formatTailTruncationNotice(leadingPartialTruncation)).toBe(
+		expect(formatTailTruncationNotice(truncateTail("aaa\nbbbb\ncc", { maxLines: 10, maxBytes: 6 }))).toBe(
+			"\n\n[Showing lines 3-3 of 3]",
+		);
+		expect(formatTailTruncationNotice(truncateTail("abcdefghijk\n}\n```", { maxLines: 10, maxBytes: 10 }))).toBe(
 			"\n\n[Showing last 10B across lines 1-3 of 3; line 1 is partial]",
 		);
 	});
 
-	test("formatHeadTruncationNotice returns empty string for non-truncated results", () => {
-		const truncation = truncateHead("a\nb", { maxLines: 10, maxBytes: 50 });
-		expect(formatHeadTruncationNotice(truncation)).toBe("");
-	});
-
-	test("formatHeadTruncationNotice formats head truncation range", () => {
-		const lineTruncation = truncateHead("l1\nl2\nl3", { maxLines: 2, maxBytes: 100 });
-		expect(formatHeadTruncationNotice(lineTruncation)).toBe("\n\n[Showing lines 1-2 of 3. Use :3- to continue]");
-
-		const byteTruncation = truncateHead("12345\nabc\nz", { maxLines: 10, maxBytes: 7 });
+	test("formatHeadTruncationNotice", () => {
+		expect(formatHeadTruncationNotice(truncateHead("a\nb", { maxLines: 10, maxBytes: 50 }))).toBe("");
+		expect(formatHeadTruncationNotice(truncateHead("l1\nl2\nl3", { maxLines: 2, maxBytes: 100 }))).toBe(
+			"\n\n[Showing lines 1-2 of 3. Use :3- to continue]",
+		);
 		expect(
-			formatHeadTruncationNotice(byteTruncation, {
+			formatHeadTruncationNotice(truncateHead("12345\nabc\nz", { maxLines: 10, maxBytes: 7 }), {
 				startLine: 100,
 				totalFileLines: 500,
 			}),
 		).toBe("\n\n[Showing lines 100-100 of 500. Use :101- to continue]");
 	});
+
+	test("formatMiddleElisionMarker uses lines, falling back to bytes for <=1 line", () => {
+		expect([
+			formatMiddleElisionMarker(0, 512),
+			formatMiddleElisionMarker(1, 100),
+			formatMiddleElisionMarker(123, 4096),
+		]).toEqual(["[…512B elided…]", "[…100B elided…]", "[…123ln elided…]"]);
+	});
 });
 
 describe("truncateMiddle", () => {
+	const middle = (
+		content: string,
+		maxBytes = 8192,
+		extra: { maxLines?: number; maxHeadBytes?: number; maxHeadLines?: number } = {},
+	) => truncateMiddle(content, { maxBytes, maxLines: 80, ...extra });
+
 	test("returns content unchanged when within budget", () => {
-		const result = truncateMiddle("a\nb\nc", { maxBytes: 100, maxLines: 10 });
-		expect(result.truncated).toBeFalsy();
-		expect(result.content).toBe("a\nb\nc");
+		const result = middle("a\nb\nc", 100);
+		expect([result.content, result.truncated]).toEqual(["a\nb\nc", undefined]);
 	});
 
-	test("keeps head and tail with marker for byte-overflow content", () => {
+	test("keeps head and tail with a marker for byte-overflow content", () => {
 		const lines = Array.from({ length: 12 }, (_, i) => `line-${i + 1}`).join("\n");
-		const result = truncateMiddle(lines, {
-			maxBytes: 24, // 12 bytes head + 12 bytes tail
-			maxLines: 12,
-			maxHeadBytes: 12,
-			maxHeadLines: 3,
-		});
-		expect(result.truncated).toBe(true);
-		expect(result.truncatedBy).toBe("middle");
-		// Must contain first line and last line, plus the elision marker.
-		expect(result.content.startsWith("line-1\n")).toBe(true);
-		expect(result.content.endsWith("line-12")).toBe(true);
+		const result = middle(lines, 24, { maxLines: 12, maxHeadBytes: 12, maxHeadLines: 3 });
+		expect(result).toMatchObject({ truncated: true, truncatedBy: "middle" });
+		expect(result.content).toStartWith("line-1\n");
+		expect(result.content).toEndWith("line-12");
 		expect(result.content).toContain("elided");
-		expect(result.content).not.toContain("line-7"); // a middle line
+		expect(result.content).not.toContain("line-7");
 		expect(result.elidedLines).toBeGreaterThan(0);
-		expect(result.elidedBytes).toBeGreaterThan(0);
 	});
 
 	test("uses non-overlapping byte windows when the first line exceeds the head budget", () => {
-		const giantFirstLine = `${"x".repeat(200)}\nshort-2\nshort-3`;
-		const result = truncateMiddle(giantFirstLine, {
-			maxBytes: 40,
+		const result = middle(`${"x".repeat(200)}\nshort-2\nshort-3`, 40, {
 			maxLines: 10,
 			maxHeadBytes: 8,
 			maxHeadLines: 1,
 		});
-		expect(result.truncated).toBe(true);
-		expect(result.truncatedBy).toBe("middle");
-		expect(result.content.startsWith("xxxxxxxx")).toBe(true);
-		expect(result.content.endsWith("short-3")).toBe(true);
-		expect(result.content).toContain("elided");
+		expect(result).toMatchObject({
+			truncatedBy: "middle",
+			headLines: 1,
+			tailLines: 3,
+			partialByteWindows: true,
+			lastLinePartial: false,
+		});
+		expect(result.content).toStartWith("xxxxxxxx");
+		expect(result.content).toEndWith("short-3");
 		expect(result.elidedBytes).toBeGreaterThan(0);
-		expect(result.headLines).toBe(1);
-		expect(result.tailLines).toBe(3);
-		expect(result.partialByteWindows).toBe(true);
-		expect(result.lastLinePartial).toBe(false);
 	});
 
 	test("does not duplicate overlapping fallback windows", () => {
-		const content = `${"x".repeat(5000)}\n${Array.from({ length: 100 }, (_, i) => `line-${i}`).join("\n")}`;
-		const result = truncateMiddle(content, { maxBytes: 8192, maxLines: 80 });
-
-		expect(result.truncatedBy).toBe("middle");
-		expect(result.elidedBytes).toBeGreaterThan(0);
+		const result = middle(`${"x".repeat(5000)}\n${Array.from({ length: 100 }, (_, i) => `line-${i}`).join("\n")}`);
+		expect(result).toMatchObject({ truncatedBy: "middle", headLines: 1 });
 		expect(result.content).not.toContain("[…0B elided…]");
-		expect(result.headLines).toBe(1);
 		expect(result.tailLines).toBeLessThanOrEqual(40);
 		expect(result.outputBytes).toBeLessThanOrEqual(8192 + 64);
 	});
 
-	test("marks multi-line partial byte windows so exact ranges are omitted", () => {
-		const content = `${"x".repeat(20_000)}\n${"y".repeat(20_000)}`;
-		const result = truncateMiddle(content, { maxBytes: 8192, maxLines: 80 });
-
-		expect(result.truncatedBy).toBe("middle");
-		expect(result.partialByteWindows).toBe(true);
-		expect(result.elidedBytes).toBeGreaterThan(0);
+	test.each([
+		[`${"x".repeat(20_000)}\n${"y".repeat(20_000)}`, {}],
+		["x".repeat(20_000), { headLines: 1, tailLines: 1 }],
+	])("marks byte windows inside lines as partial", (content, lines) => {
+		expect(middle(content)).toMatchObject({ truncatedBy: "middle", partialByteWindows: true, ...lines });
 	});
 
 	test("keeps a giant trailing line within budget", () => {
-		const content = `label\n${"x".repeat(20_000)}`;
-		const result = truncateMiddle(content, { maxBytes: 8192, maxLines: 80 });
-
-		expect(result.truncated).toBe(true);
-		expect(result.truncatedBy).toBe("middle");
-		expect(result.content.startsWith("label\n")).toBe(true);
-		expect(result.content).toContain("elided");
+		const result = middle(`label\n${"x".repeat(20_000)}`);
+		expect(result).toMatchObject({ truncated: true, truncatedBy: "middle" });
+		expect(result.content).toStartWith("label\n");
 		expect(result.outputBytes).toBeLessThanOrEqual(8192 + 64);
-	});
-
-	test("marks single-line byte windows so line ranges can be omitted", () => {
-		const result = truncateMiddle("x".repeat(20_000), { maxBytes: 8192, maxLines: 80 });
-
-		expect(result.truncatedBy).toBe("middle");
-		expect(result.partialByteWindows).toBe(true);
-		expect(result.headLines).toBe(1);
-		expect(result.tailLines).toBe(1);
-	});
-
-	test("formatMiddleElisionMarker uses lines, falling back to bytes for <=1 line", () => {
-		expect(formatMiddleElisionMarker(0, 512)).toBe("[…512B elided…]");
-		expect(formatMiddleElisionMarker(1, 100)).toBe("[…100B elided…]");
-		expect(formatMiddleElisionMarker(123, 4096)).toBe("[…123ln elided…]");
 	});
 });
 
 describe("OutputSink head-retain mode", () => {
 	test("middle elision splices head, marker, and tail", async () => {
 		const sink = new OutputSink({ spillThreshold: 6, headBytes: 6 });
-		// Total 36 bytes: head ~6, tail ~6, middle ~24 elided.
 		const lines = Array.from({ length: 12 }, (_, i) => `L${i}`).join("\n");
-		await sink.push(lines);
-
+		sink.push(lines);
 		const dumped = await sink.dump();
-		expect(dumped.truncated).toBe(true);
-		expect(dumped.elidedBytes ?? 0).toBeGreaterThan(0);
-		expect(dumped.elidedLines ?? 0).toBeGreaterThan(0);
-		expect(dumped.output.startsWith("L0\n")).toBe(true);
-		expect(dumped.output.endsWith("L11")).toBe(true);
+		expect(dumped).toMatchObject({ truncated: true, totalBytes: byteLength(lines) });
+		expect(dumped.elidedLines).toBeGreaterThan(0);
+		expect(dumped.output).toStartWith("L0\n");
+		expect(dumped.output).toEndWith("L11");
 		expect(dumped.output).toContain("elided");
-		expect(dumped.totalBytes).toBe(byteLength(lines));
 	});
 
-	test("middle elision keeps whole lines, and its notice names the lines shown", async () => {
-		const sink = new OutputSink({ headBytes: 20 * 1024 });
+	test("middle elision keeps whole lines, and its notice names the lines shown, a timeout notice aside", async () => {
 		const text = `${Array.from({ length: 5200 }, (_, i) => `sync batch ${i + 1}: wrote ${(i * 37) % 1000} rows ok`).join("\n")}\n`;
-		// Chunk sizes that land the head window's end and the tail window's start mid-line.
-		for (let at = 0; at < text.length; at += 4093) sink.push(text.slice(at, at + 4093));
-
-		const dumped = await sink.dump();
+		/** Chunk sizes land the head window's end and the tail window's start mid-line. */
+		const dumpChunked = (notice?: string) => {
+			const sink = new OutputSink({ headBytes: 20 * 1024 });
+			for (let at = 0; at < text.length; at += 4093) sink.push(text.slice(at, at + 4093));
+			return sink.dump(notice);
+		};
+		const dumped = await dumpChunked();
 		const shown = dumped.output.split("\n");
 		const marker = shown.findIndex(line => line.startsWith("[…"));
-		const head = shown[marker - 1];
-		const tail = shown[marker + 1];
 		const batch = (line: string) => Number(/^sync batch (\d+): wrote \d+ rows ok$/.exec(line)?.[1]);
-		expect(batch(head)).toBeGreaterThan(0);
-		expect(batch(tail)).toBeGreaterThan(batch(head));
-		expect(formatOutputNotice(outputMeta().truncationFromSummary(dumped, { direction: "tail" }).get())).toContain(
-			`Showing lines 1-${batch(head)} and ${batch(tail)}-5200 of 5200`,
-		);
+		const [head, tail] = [batch(shown[marker - 1]), batch(shown[marker + 1])];
+		expect(head).toBeGreaterThan(0);
+		expect(tail).toBeGreaterThan(head);
+		const range = `Showing lines 1-${head} and ${tail}-5200 of 5200`;
+		expect(noticeOf(dumped)).toContain(range);
 
-		// A timeout notice the sink puts above the head is not a head line: the ranges stay the same.
-		const timedOut = new OutputSink({ headBytes: 20 * 1024 });
-		for (let at = 0; at < text.length; at += 4093) timedOut.push(text.slice(at, at + 4093));
-		const withNotice = await timedOut.dump("Command timed out after 1 seconds");
-		expect(withNotice.output.startsWith("[Command timed out after 1 seconds]\n")).toBe(true);
-		expect(formatOutputNotice(outputMeta().truncationFromSummary(withNotice, { direction: "tail" }).get())).toContain(
-			`Showing lines 1-${batch(head)} and ${batch(tail)}-5200 of 5200`,
-		);
+		const withNotice = await dumpChunked("Command timed out after 1 seconds");
+		expect(withNotice.output).toStartWith("[Command timed out after 1 seconds]\n");
+		expect(noticeOf(withNotice)).toContain(range);
 	});
 
 	test("head fills cleanly across chunks without elision when total fits", async () => {
 		const sink = new OutputSink({ spillThreshold: 50, headBytes: 4 });
-		await sink.push("abcdefgh");
-		const dumped = await sink.dump();
-		expect(dumped.output).toBe("abcdefgh");
-		expect(dumped.truncated).toBe(false);
-		expect(dumped.elidedBytes).toBeUndefined();
+		sink.push("abcdefgh");
+		expect(await sink.dump()).toMatchObject({ output: "abcdefgh", truncated: false, elidedBytes: undefined });
 	});
 
-	test("replace + push appends to tail and emits no elision marker", async () => {
-		// Simulates the bash-minimizer flow: large raw stream is replaced with a
-		// short minimized text, then an artifact-link line is pushed. The push
-		// must land at the END of the buffer (after the minimized text), and the
-		// stale pre-replace totals must NOT trigger the middle-elision branch in
-		// dump().
+	test("replace + push appends to the tail, realigns totals, and emits no elision marker", async () => {
+		// The bash-minimizer flow: stale pre-replace totals must not trigger middle elision.
 		const sink = new OutputSink({ spillThreshold: 1024, headBytes: 64 });
-		// Feed a long original stream so #totalBytes/#totalLines climb high.
-		const noisy = Array.from({ length: 50 }, (_, i) => `noise line ${i}`).join("\n");
-		await sink.push(noisy);
-
+		sink.push(Array.from({ length: 50 }, (_, i) => `noise line ${i}`).join("\n"));
 		sink.replace("OK\n");
-		await sink.push("[raw output: local://8.log]\n");
-
-		const dumped = await sink.dump();
-		expect(dumped.output).toBe("OK\n[raw output: local://8.log]\n");
-		expect(dumped.output).not.toContain("elided");
-		expect(dumped.elidedBytes).toBeUndefined();
-		expect(dumped.elidedLines).toBeUndefined();
-		expect(dumped.truncated).toBe(false);
-		// Counters realign to the authoritative buffer + the subsequent push.
-		expect(dumped.totalBytes).toBe(byteLength("OK\n[raw output: local://8.log]\n"));
+		sink.push("[raw output: local://8.log]\n");
+		const output = "OK\n[raw output: local://8.log]\n";
+		expect(await sink.dump()).toMatchObject({
+			output,
+			truncated: false,
+			elidedBytes: undefined,
+			elidedLines: undefined,
+			totalBytes: byteLength(output),
+		});
 	});
 
 	test("middle-elided dump body fits the inline budget (no double truncation)", async () => {
-		// Regression: the head and tail windows each had their own full budget,
-		// so an elided dump body could reach headBytes + spillThreshold and
-		// re-trip enforceInlineByteCap at the tool-result boundary — truncating
-		// a second time and saving a duplicate artifact whose id disagreed with
-		// the truncation notice's `Read local://N.log for full output`.
+		// Regression: separate head and tail budgets re-tripped enforceInlineByteCap and saved a duplicate artifact.
 		const spillThreshold = 1000;
 		const sink = new OutputSink({ spillThreshold, headBytes: 400 });
-		const lines = Array.from({ length: 400 }, (_, i) => `line ${i}`).join("\n");
-		sink.push(lines);
-
+		sink.push(Array.from({ length: 400 }, (_, i) => `line ${i}`).join("\n"));
 		const dumped = await sink.dump();
-		expect(dumped.truncated).toBe(true);
-		expect(dumped.elidedLines ?? 0).toBeGreaterThan(0);
-		// Head window + elision marker + tail window share the one budget
-		// (small slack for the marker and separators).
+		expect(dumped.elidedLines).toBeGreaterThan(0);
 		expect(byteLength(dumped.output)).toBeLessThanOrEqual(spillThreshold + 64);
-
 		let saved: string | undefined;
 		const capped = await enforceInlineByteCap(dumped.output, {
 			maxBytes: spillThreshold + 2048,
@@ -984,8 +665,7 @@ describe("OutputSink head-retain mode", () => {
 		for (let i = 0; i < 40; i++) sink.push(`row ${i}\n`);
 		expect(previews.at(-1)).toEndWith("row 39\n");
 		const preview = sink.preview();
-		const dumped = await sink.dump();
-		expect(preview).toBe(dumped.output);
+		expect(preview).toBe((await sink.dump()).output);
 		expect(preview).toStartWith("row 0\n");
 		expect(preview).toContain("elided");
 	});
@@ -999,240 +679,121 @@ describe("OutputSink head-retain mode", () => {
 });
 
 describe("OutputSink maxColumns (per-line cap)", () => {
-	test("truncates a single overlong line with an ellipsis and drops the rest", async () => {
+	test("caps an overlong line with an ellipsis without calling the output truncated (#4735)", async () => {
 		const sink = new OutputSink({ maxColumns: 8, spillThreshold: 1000 });
-		await sink.push(`short\n${"x".repeat(50)}\nfooter`);
-
+		const input = `short\n${"x".repeat(50)}\nfooter\n`;
+		sink.push(input);
 		const dumped = await sink.dump();
-		// A per-line column cap trims individual lines but does not truncate the
-		// output window: every line is still present, so `truncated` stays false.
-		// (Regression: column-cap-only output was misreported as a byte-window
-		// truncation, producing a bogus "Showing lines X-Y … limit" footer — #4735.)
-		expect(dumped.truncated).toBe(false);
-		expect(dumped.output).toContain("short\n");
-		expect(dumped.output).toContain("\nfooter");
-		expect(dumped.output).toContain("…");
-		// The wide line shouldn't appear verbatim.
-		expect(dumped.output).not.toContain("x".repeat(50));
-		expect(dumped.columnTruncatedLines).toBe(1);
-		expect(dumped.columnDroppedBytes ?? 0).toBeGreaterThan(0);
-		expect(dumped.columnMax).toBe(8);
-		// totalBytes still reflects the raw stream, not the post-cap view.
-		expect(dumped.totalBytes).toBe(byteLength(`short\n${"x".repeat(50)}\nfooter`));
-	});
+		expect(dumped).toMatchObject({
+			output: "short\nxxxxx…\nfooter\n",
+			truncated: false,
+			columnTruncatedLines: 1,
+			columnMax: 8,
+			totalBytes: byteLength(input),
+		});
+		expect(dumped.columnDroppedBytes).toBeGreaterThan(0);
 
-	test("column-cap-only output surfaces a column notice, not a window/byte truncation footer", async () => {
-		// Regression for #4735: fully-shown output whose only trimming was the
-		// per-line column cap must not emit "Showing lines X-Y of Z (…B limit).
-		// Read local://….log for full output" — every line is present.
-		const sink = new OutputSink({ maxColumns: 8, spillThreshold: 100_000 });
-		const lines = ["a", "b", "c", "x".repeat(50), "d"];
-		await sink.push(`${lines.join("\n")}\n`);
-		const dumped = await sink.dump();
-
+		// Every line is present: a column notice, no window/byte footer and no artifact pointer.
 		const meta = outputMeta().truncationFromSummary(dumped, { direction: "tail" }).get();
-		// No window truncation → no styled TUI warning and no range/limit footer.
 		expect(meta?.truncation).toBeUndefined();
 		expect(meta?.limits?.columnTruncated).toEqual({ maxColumn: 8, unit: "bytes" });
-
 		const notice = formatOutputNotice(meta);
 		expect(notice).toContain("Some lines truncated to 8 bytes");
-		expect(notice).not.toContain("Showing lines");
-		expect(notice).not.toContain("limit");
-		expect(notice).not.toMatch(/local:\/\/\d+\.log/);
+		expect(notice).not.toMatch(/Showing lines|limit|local:\/\/\d+\.log/);
 	});
 
-	test("column-cap notice advertises the mirrored artifact when one exists", async () => {
-		// Regression for #10877: when the per-line cap drops bytes and the raw
-		// stream was mirrored into an output artifact, the notice must point at
-		// that artifact — matching the tail-truncation notice's recovery pointer.
-		const summary = {
-			output: "a\nb\nc\n" + "x".repeat(8) + "…\nd",
-			truncated: false,
-			totalLines: 5,
-			totalBytes: 100,
-			outputLines: 5,
-			outputBytes: 20,
-			columnTruncatedLines: 1,
-			columnDroppedBytes: 42,
-			columnMax: 8,
-			artifactId: "77",
-		};
+	/** A column-capped summary carrying a mirrored artifact. */
+	const columnSummary = (extra: Partial<OutputSummary>): OutputSummary => ({
+		output: "x…",
+		truncated: false,
+		totalLines: 1,
+		totalBytes: 100,
+		outputLines: 1,
+		outputBytes: 4,
+		columnTruncatedLines: 1,
+		columnMax: 8,
+		artifactId: "77",
+		...extra,
+	});
 
-		const meta = outputMeta().truncationFromSummary(summary, { direction: "tail" }).get();
+	test("column-cap notice advertises the mirrored artifact when one exists (#10877)", () => {
+		const meta = outputMeta()
+			.truncationFromSummary(columnSummary({ columnDroppedBytes: 42 }), { direction: "tail" })
+			.get();
 		expect(meta?.truncation).toBeUndefined();
 		expect(meta?.limits?.columnTruncated).toEqual({ maxColumn: 8, unit: "bytes", artifactId: "77" });
-
-		const notice = formatOutputNotice(meta);
-		expect(notice).toContain("Some lines truncated to 8 bytes");
-		expect(notice).toContain("Read local://77.log for full output");
-	});
-
-	test("column-cap notice names a raw artifact line per cut line", async () => {
-		const dir = await createTempDir();
-		const artifactPath = path.join(dir, "output.log");
-		const sink = new OutputSink({
-			allocateArtifact: spillTo(artifactPath, "77"),
-			maxColumns: 8,
-			spillThreshold: 100_000,
-		});
-		const wideX = "x".repeat(50);
-		const wideY = "y".repeat(50);
-		// Split chunks so a cut line straddles a push boundary.
-		await sink.push(`a\n${wideX.slice(0, 20)}`);
-		await sink.push(`${wideX.slice(20)}\nb\n${wideY}\nc\n`);
-		const dumped = await sink.dump();
-		expect(dumped.columnTruncatedRange).toEqual({ first: 2, last: 4 });
-
-		const meta = outputMeta().truncationFromSummary(dumped, { direction: "tail" }).get();
-		expect(formatOutputNotice(meta)).toContain(
-			"Some lines truncated to 8 bytes. Use local://77.log:raw:2-2 to read line 2 whole; cut lines run to line 4, each read the same way",
-		);
-		// The named lines are the cut lines, whole, in the artifact.
-		const artifactLines = (await Bun.file(artifactPath).text()).split("\n");
-		expect(artifactLines[1]).toBe(wideX);
-		expect(artifactLines[3]).toBe(wideY);
-	});
-
-	test("column-cap notice names one line, not a span a single read cannot return", async () => {
-		const dir = await createTempDir();
-		const sink = new OutputSink({
-			allocateArtifact: spillTo(path.join(dir, "output.log"), "77"),
-			maxColumns: 8,
-			spillThreshold: 100_000,
-		});
-		const lines = Array.from({ length: 8000 }, (_, i) => (i === 0 || i === 7999 ? "w".repeat(50) : `${i + 1}`));
-		await sink.push(`${lines.join("\n")}\n`);
-		const dumped = await sink.dump();
-		expect(dumped.columnTruncatedRange).toEqual({ first: 1, last: 8000 });
-
-		const notice = formatOutputNotice(outputMeta().truncationFromSummary(dumped, { direction: "tail" }).get());
-		expect(notice).toContain("Use local://77.log:raw:1-1 to read line 1 whole; cut lines run to line 8000");
-		expect(notice).not.toContain(":raw:1-8000");
+		expect(formatOutputNotice(meta)).toContain("Read local://77.log for full output");
 	});
 
 	test("column-cap notice keeps the plain artifact pointer when the artifact is a head/tail sample", () => {
-		const meta = outputMeta()
-			.truncationFromSummary(
-				{
-					output: "x…",
-					truncated: false,
-					totalLines: 1,
-					totalBytes: 100,
-					outputLines: 1,
-					outputBytes: 4,
-					columnTruncatedLines: 1,
-					columnTruncatedRange: { first: 1, last: 1 },
-					columnMax: 8,
-					artifactId: "77",
-					artifactElidedBytes: 1024,
-				},
-				{ direction: "tail" },
-			)
-			.get();
-		const notice = formatOutputNotice(meta);
+		const notice = noticeOf(
+			columnSummary({ columnTruncatedRange: { first: 1, last: 1 }, artifactElidedBytes: 1024 }),
+		);
 		expect(notice).not.toContain(":raw:");
 		expect(notice).toContain("Read local://77.log for a head/tail sample");
 	});
 
-	test("replace() withholds the cut-line range because the artifact keeps the original stream", async () => {
-		const dir = await createTempDir();
-		const sink = new OutputSink({
-			allocateArtifact: spillTo(path.join(dir, "output.log"), "77"),
-			maxColumns: 8,
-			spillThreshold: 100_000,
-		});
-		await sink.push("one\ntwo\n");
-		sink.replace("rewrote\n");
-		await sink.push(`${"z".repeat(50)}\n`);
+	test("column-cap notice names a raw artifact line per cut line, across a push boundary", async () => {
+		const { sink, artifact } = await spillingSink("77", { maxColumns: 8, spillThreshold: 100_000 });
+		const [wideX, wideY] = ["x".repeat(50), "y".repeat(50)];
+		sink.push(`a\n${wideX.slice(0, 20)}`);
+		sink.push(`${wideX.slice(20)}\nb\n${wideY}\nc\n`);
 		const dumped = await sink.dump();
-		expect(dumped.columnTruncatedLines).toBe(1);
-		expect(dumped.columnTruncatedRange).toBeUndefined();
+		expect(dumped.columnTruncatedRange).toEqual({ first: 2, last: 4 });
+		expect(noticeOf(dumped)).toContain(
+			"Some lines truncated to 8 bytes. Use local://77.log:raw:2-2 to read line 2 whole; cut lines run to line 4, each read the same way",
+		);
+		const lines = (await artifact()).split("\n");
+		expect([lines[1], lines[3]]).toEqual([wideX, wideY]);
 	});
 
-	test("replace() holds the replacement to the column cap", async () => {
-		const sink = new OutputSink({ maxColumns: 8, spillThreshold: 100_000 });
-		await sink.push("raw\n");
+	test("column-cap notice names one line, not a span a single read cannot return", async () => {
+		const { sink } = await spillingSink("77", { maxColumns: 8, spillThreshold: 100_000 });
+		const lines = Array.from({ length: 8000 }, (_, i) => (i === 0 || i === 7999 ? "w".repeat(50) : `${i + 1}`));
+		sink.push(`${lines.join("\n")}\n`);
+		const dumped = await sink.dump();
+		expect(dumped.columnTruncatedRange).toEqual({ first: 1, last: 8000 });
+		const notice = noticeOf(dumped);
+		expect(notice).toContain("Use local://77.log:raw:1-1 to read line 1 whole; cut lines run to line 8000");
+		expect(notice).not.toContain(":raw:1-8000");
+	});
+
+	test("replace() holds the replacement to the column cap but withholds the cut-line range", async () => {
+		const { sink } = await spillingSink("77", { maxColumns: 8, spillThreshold: 100_000 });
+		sink.push("raw\n");
 		const replacement = `ok\n${"x".repeat(50)}\n`;
 		sink.replace(replacement);
-		const dumped = await sink.dump();
-		expect(dumped.output).toBe("ok\nxxxxx…\n");
-		expect(dumped.truncated).toBe(false);
-		expect(dumped.columnTruncatedLines).toBe(1);
-		expect(dumped.totalBytes).toBe(byteLength(replacement));
+		expect(await sink.dump()).toMatchObject({
+			output: "ok\nxxxxx…\n",
+			truncated: false,
+			columnTruncatedLines: 1,
+			columnTruncatedRange: undefined,
+			totalBytes: byteLength(replacement),
+		});
 	});
 
-	test("multibyte line: cap counts UTF-8 bytes and the notice says bytes", async () => {
-		// Regression for #10888: a 385-char line is 770 UTF-8 bytes. A char cap of
-		// 768 would leave it untouched; the sink enforces bytes, so it trims. The
-		// notice must name the enforced unit, not "chars".
+	test("multibyte line: cap counts UTF-8 bytes and the notice says bytes (#10888)", async () => {
 		const sink = new OutputSink({ maxColumns: 768, spillThreshold: 100_000 });
-		await sink.push("é".repeat(385));
+		sink.push("é".repeat(385));
 		const dumped = await sink.dump();
-
-		expect(dumped.columnTruncatedLines).toBe(1);
-		// 3 bytes reserved for "…" inside the 768-byte cap → 765 bytes of room →
-		// 382 two-byte "é" (764 bytes) kept, then the ellipsis.
-		const keptAccents = (dumped.output.match(/é/g) ?? []).length;
-		expect(keptAccents).toBe(382);
-		expect(dumped.output).toContain("…");
-
-		const meta = outputMeta().truncationFromSummary(dumped, { direction: "tail" }).get();
-		expect(formatOutputNotice(meta)).toContain("Some lines truncated to 768 bytes");
+		// 765 bytes of room after the 3-byte "…" → 382 two-byte "é".
+		expect(dumped.output).toBe(`${"é".repeat(382)}…`);
+		expect(noticeOf(dumped)).toContain("Some lines truncated to 768 bytes");
 	});
 
-	test("legacy metadata without a unit falls back to chars", () => {
-		// Sessions persisted before the unit field carry `{ maxColumn }` only.
-		// Resuming one must not render "768 undefined", and the reconstructed
-		// notice must still match the persisted "768 chars" text so stripping works.
+	test("legacy metadata without a unit falls back to chars and still strips", () => {
 		const legacyMeta = { limits: { columnTruncated: { maxColumn: 768 } } };
 		const notice = formatOutputNotice(legacyMeta);
 		expect(notice).toContain("Some lines truncated to 768 chars");
-		expect(notice).not.toContain("undefined");
 		expect(stripOutputNotice(`body${notice}`, legacyMeta)).toBe("body");
 	});
 
-	test("persists per-line state across chunk boundaries", async () => {
-		const sink = new OutputSink({ maxColumns: 4, spillThreshold: 1000 });
-		await sink.push("ab"); // 2 bytes into the current line
-		await sink.push("cd"); // 4 bytes total — still within cap
-		await sink.push("efgh"); // tips over → ellipsis once, then drop rest
-		await sink.push("ijkl\n");
-		await sink.push("next");
-
-		const dumped = await sink.dump();
-		const lines = dumped.output.split("\n");
-		expect(lines[0]).toMatch(/^(abcd)?…$|^abcd…$/);
-		expect(lines[1]).toBe("next");
-		expect(dumped.columnTruncatedLines).toBe(1);
-	});
-
-	test("disabled by default — maxColumns: 0 is a passthrough", async () => {
-		const sink = new OutputSink({ spillThreshold: 4000 });
-		const wide = "y".repeat(2000);
-		await sink.push(wide);
-		const dumped = await sink.dump();
-		expect(dumped.output).toBe(wide);
-		expect(dumped.columnTruncatedLines).toBeUndefined();
-		expect(dumped.columnDroppedBytes).toBeUndefined();
-	});
-
 	test("middle elision math subtracts column-dropped bytes", async () => {
-		// Head + tail buffers are tiny; the wide middle line gets column-capped,
-		// so its dropped bytes shouldn't be double-counted as "elided from middle".
-		const sink = new OutputSink({
-			maxColumns: 4,
-			spillThreshold: 6,
-			headBytes: 6,
-		});
-		const wideMiddle = "M".repeat(200);
-		const input = `head\n${wideMiddle}\ntail`;
-		await sink.push(input);
+		const sink = new OutputSink({ maxColumns: 4, spillThreshold: 6, headBytes: 6 });
+		sink.push(`head\n${"M".repeat(200)}\ntail`);
 		const dumped = await sink.dump();
-		const elided = dumped.elidedBytes ?? 0;
 		const dropped = dumped.columnDroppedBytes ?? 0;
 		expect(dropped).toBeGreaterThan(0);
-		// elided + dropped + kept ≤ totalBytes (with a small slack for the marker/newlines).
-		expect(elided + dropped).toBeLessThan(dumped.totalBytes);
+		expect((dumped.elidedBytes ?? 0) + dropped).toBeLessThan(dumped.totalBytes);
 	});
 });

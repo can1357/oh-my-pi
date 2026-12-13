@@ -7,13 +7,15 @@ class "gpt-oss" {
 	on "baseten" {
 		thinking-efforts "high" "max"
 	}
-	on "amazon-bedrock" "google-antigravity" "ollama-cloud" {
+	on "amazon-bedrock" "ollama-cloud" {
 		thinking-efforts "minimal" "low" "medium" "high"
 	}
 	on "venice" "vercel-ai-gateway" {
 		thinking-efforts "minimal" "low" "medium" "high" "xhigh"
 	}
-	on "google-antigravity" {
-		supports-function-part-id #true
-	}
+}
+
+// Snapcompact frames: GPT's `8on22-bw` at 1568px.
+class "gpt-oss" {
+	snapcompact-variant "8on22-bw"
 }

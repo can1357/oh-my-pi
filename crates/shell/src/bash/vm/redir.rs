@@ -27,8 +27,7 @@ use super::{
 	expand::arith_value,
 	probe::{absolute, dev_fd},
 	proc::{
-		AssignValue, BangStage, DeferPhase, Deferral, FrameKind, Probe, ProbeResult, Saved, Slot,
-		Stage, Vproc,
+		AssignValue, DeferPhase, Deferral, FrameKind, Probe, ProbeResult, Saved, Slot, Stage, Vproc,
 	},
 	state::{self, Level},
 };
@@ -209,7 +208,7 @@ fn tap_file(vp: &Vproc, cx: &mut Cx<'_>, unit: &Unit, r: &RedirIr, target: &BStr
 	if vp.fds.get(fd).and_then(FdRef::kind) != Some(FileKind::Regular) {
 		return;
 	}
-	let Some(tap) = cx.host.pipe_tap() else {
+	let Some(tap) = cx.host.pipe_tap(vp.lineage.unit) else {
 		return;
 	};
 	let path = absolute(&vp.cwd, target);
@@ -223,11 +222,13 @@ fn tap_file(vp: &Vproc, cx: &mut Cx<'_>, unit: &Unit, r: &RedirIr, target: &BStr
 		node: node.map(|node| NodeRef { unit: unit.id, node: AstNodeId(node) }),
 		text: BStr::new(text),
 	};
-	tap.file(site, BStr::new(&path));
+	tap.file(site, BStr::new(&path), matches!(r.op, RedirKind::Append | RedirKind::AppendErr));
 }
 
 /// Node of the command redirection target word `w` belongs to: the smallest
-/// statement around the word.
+/// statement around the word. A simple command shares its span with the
+/// pipeline and list around it; ids number parents first, so the last of
+/// equal spans is the command itself, the execution node a step selects.
 fn command_node(unit: &Unit, w: usize) -> Option<u32> {
 	let word = unit
 		.words
@@ -237,6 +238,7 @@ fn command_node(unit: &Unit, w: usize) -> Option<u32> {
 		.nodes
 		.iter()
 		.enumerate()
+		.rev()
 		.filter(|(_, n)| {
 			!matches!(n.kind, NodeKind::Word | NodeKind::Assign) && n.lo <= word.lo && word.hi <= n.hi
 		})
@@ -718,7 +720,7 @@ fn deferrable(k: &Kernel, vp: &Vproc, cx: &mut Cx<'_>, rest: &[RedirIr], path: &
 		.and_then(|f| f.scratch.as_ref())
 		.and_then(|s| s.exec.as_ref())
 		.is_some_and(|e| e.stage == Stage::Redirect && !e.argv.is_empty());
-	bang.stage == BangStage::Lone
+	bang.stage.is_lone()
 		&& command
 		&& !k.deferrals.iter().any(|d| d.vproc == vp.vpid)
 		&& rest.iter().all(childable)

@@ -6,9 +6,10 @@ import { AgentProtocolHandler } from "@oh-my-pi/pi-coding-agent/internal-urls/ag
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry, type AgentRegistryApi } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import { toolSession } from "../helpers/ucodingagen7";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { WriteTool } from "@oh-my-pi/pi-coding-agent/tools/write";
-import type { IrcMessage } from "@oh-my-pi/pi-tui/tools/irc";
+import type { IrcMessage } from "@oh-my-pi/pi-coding-agent/irc/irc-types";
 
 const received = new Map<string, IrcMessage[]>();
 let registry: AgentRegistryApi;
@@ -32,16 +33,12 @@ function registerPeer(id: string, status: "running" | "idle" = "running"): void 
 }
 
 function makeSession(options: { senderId?: string; planMode?: boolean } = {}): ToolSession {
-	return {
-		cwd: "/tmp",
-		hasUI: false,
-		settings: Settings.isolated(),
-		getSessionFile: () => null,
+	return toolSession("/tmp", {
 		getSessionSpawns: () => "*",
 		getAgentId: () => options.senderId ?? "Main",
 		agentRegistry: registry,
-		getPlanModeState: () => (options.planMode ? { enabled: true } : undefined),
-	} as unknown as ToolSession;
+		getPlanModeState: () => (options.planMode ? { enabled: true, planFilePath: "/tmp/plan.md" } : undefined),
+	});
 }
 
 beforeEach(() => {
@@ -157,21 +154,18 @@ describe("write agent:// messaging", () => {
 		}
 	});
 
-	it("reports unknown and stopped recipients without delivering", async () => {
-		const tool = new WriteTool(makeSession());
-		const unknown = await tool.execute("unknown", { path: "agent://Missing", content: "hello" });
-		expect(unknown.content[0]).toMatchObject({
-			type: "text",
-			text: expect.stringContaining("Failed: Missing is not running."),
+	it.each(["Missing", "Stopped"])("reports unavailable recipient %s without delivering", async id => {
+		if (id === "Stopped") registry.register({ id, displayName: id, kind: "sub", session: null, status: "aborted" });
+		const result = await new WriteTool(makeSession()).execute("unavailable", {
+			path: `agent://${id}`,
+			content: "hello",
 		});
-		expect(unknown.isError).toBeTrue();
-		expect(unknown.details?.message?.receipts).toMatchObject([{ to: "Missing", outcome: "failed" }]);
-		registry.register({ id: "Stopped", displayName: "Stopped", kind: "sub", session: null, status: "aborted" });
-		const stopped = await tool.execute("stopped", { path: "agent://Stopped", content: "hello" });
-		expect(stopped.content[0]).toMatchObject({
+		expect(result.content[0]).toMatchObject({
 			type: "text",
-			text: expect.stringContaining("Failed: Stopped is not running."),
+			text: expect.stringContaining(`Failed: ${id} is not running.`),
 		});
+		expect(result.isError).toBeTrue();
+		expect(result.details?.message?.receipts).toMatchObject([{ to: id, outcome: "failed" }]);
 	});
 
 	it("rejects messaging when the session has no peer capability", async () => {
@@ -182,6 +176,20 @@ describe("write agent:// messaging", () => {
 			new WriteTool(disabled).execute("disabled", { path: "agent://Scout", content: "hello" }),
 		).rejects.toThrow("Peer messaging is unavailable in this session.");
 		expect(received.get("Scout")).toEqual([]);
+	});
+
+	it("rejects subagent sends when task.peerMessaging is off, but not the main agent's", async () => {
+		registerPeer("Worker");
+		registerPeer("Scout");
+		const settings = Settings.isolated({ "task.peerMessaging": false });
+		const subagent = { ...makeSession({ senderId: "Worker" }), settings, taskDepth: 1 };
+		await expect(
+			new WriteTool(subagent).execute("peer", { path: "agent://Scout", content: "hello" }),
+		).rejects.toThrow("Peer messaging is unavailable in this session.");
+		const main = { ...makeSession(), settings };
+		const result = await new WriteTool(main).execute("steer", { path: "agent://Scout", content: "steer" });
+		expect(result.isError).toBeFalsy();
+		expect(received.get("Scout")?.map(message => message.body)).toEqual(["steer"]);
 	});
 
 	it("permits plan-mode messaging, but rejects path suffixes and empty content", async () => {

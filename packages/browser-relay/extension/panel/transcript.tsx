@@ -3,10 +3,13 @@
  * the working row, compaction progress and jump-to-latest. Laid out for a narrow column at every width.
  */
 import { Markdown, StreamingMarkdown } from "@oh-my-pi/collab-web/src/components/transcript/Markdown";
+import { ThinkingBlock } from "@oh-my-pi/collab-web/src/components/transcript/ThinkingBlock";
 import type { Notice } from "@oh-my-pi/collab-web/src/lib/client";
 import { messageText } from "@oh-my-pi/collab-web/src/lib/format";
 import { ToolView } from "@oh-my-pi/collab-web/src/tool-render";
 import type { ImageContent, SessionEntry } from "@oh-my-pi/pi-wire";
+import { compactionLabel } from "../../../coding-agent/src/session/compaction/labels";
+import { portableCompactionSymbols } from "../../../coding-agent/src/session/compaction/portable-symbols";
 import {
 	ArrowDown,
 	ArrowUpDown,
@@ -52,12 +55,12 @@ import {
 	buildTimeline,
 	imageSrc,
 	isStep,
-	liveVerb,
 	resultError,
 	resultImages,
 	type Step,
 	type Thought,
 	type TimelineItem,
+	workingLabel,
 } from "./timeline";
 import { Favicon } from "./ui";
 
@@ -312,19 +315,6 @@ const Reply = memo(function Reply(props: {
 	);
 });
 
-function ThinkingBlock({ text, redacted }: { text: string; redacted: boolean }): ReactNode {
-	const [open, setOpen] = useState(false);
-	return (
-		<div className="tr-think pn-think">
-			<button type="button" className="tr-think-head" aria-expanded={open} onClick={() => setOpen(v => !v)}>
-				<ChevronRight size={11} className={`tr-chev${open ? " tr-chev--open" : ""}`} />
-				thinking{redacted ? " · redacted" : ""}
-			</button>
-			{open && <div className="tr-think-body">{redacted ? "(redacted by provider)" : text}</div>}
-		</div>
-	);
-}
-
 function stepImage(step: Step): LightboxImage | null {
 	const images = resultImages(step.result);
 	const last = images[images.length - 1];
@@ -460,64 +450,71 @@ function SwapLabel({ text }: { text: string }): ReactNode {
 	);
 }
 
-function WorkingRow({ verb }: { verb: string }): ReactNode {
+/** The live mark under the transcript; `verb` is null while a running step row already says what is happening. */
+function WorkingRow({ verb }: { verb: string | null }): ReactNode {
 	return (
 		<div className="pn-working" role="status" aria-live="polite">
 			<span className="pn-sweep-mark" aria-hidden="true" />
-			<SwapLabel text={verb} />
+			{verb !== null && <SwapLabel text={verb} />}
 		</div>
 	);
 }
 
-const COMPACT_START = /^compacting context/i;
-const COMPACT_END = /^(?:context compacted|compaction (?:aborted|failed))/i;
+const MANUAL_COMPACTION_LABEL = compactionLabel(undefined, "running", portableCompactionSymbols);
 
 /**
  * Compaction progress, or null when none is running. Hosts report only start and end, so the number follows the
- * curve `100·(1 − e^(−t/25s))` capped at 95, never going back; it snaps to 100 on finish and stays one second.
+ * curve `100·(1 − e^(−t/25s))` capped at 95. Show the reported outcome for one second instead of claiming
+ * 100%: an ended run can be cancelled or skipped.
  */
-function useCompactionPercent(
-	notices: readonly Notice[],
-	entries: readonly SessionEntry[],
-	manual: boolean,
-): number | null {
-	const [run, setRun] = useState<{ startedAt: number; finishedAt: number | null } | null>(null);
+function useCompactionProgress(notices: readonly Notice[], entries: readonly SessionEntry[], manual: boolean) {
+	const [run, setRun] = useState<{ label: string; startedAt: number; finishedAt: number | null } | null>(null);
 	const [percent, setPercent] = useState(0);
 	const seenNotice = useRef<number | null>(null);
-	const compactions = useMemo(() => entries.filter(entry => entry.type === "compaction").length, [entries]);
-	const seenCompactions = useRef(compactions);
+	const latestEntry = useMemo(() => entries.findLast(entry => entry.type === "compaction"), [entries]);
+	const seenEntry = useRef(latestEntry?.id);
 
 	useEffect(() => {
 		const last = notices[notices.length - 1];
-		// Notices that predate this view describe compactions that are long over.
+		// On attach, resume a still-running compaction but don't replay finished runs.
 		if (seenNotice.current === null) {
 			seenNotice.current = last?.id ?? 0;
+			const latest = notices.findLast(notice => notice.compaction !== undefined);
+			if (latest?.compaction === "running") setRun({ label: latest.message, startedAt: latest.at, finishedAt: null });
 			return;
 		}
 		for (const notice of notices) {
 			if (notice.id <= seenNotice.current) continue;
-			if (COMPACT_START.test(notice.message)) setRun({ startedAt: Date.now(), finishedAt: null });
-			else if (COMPACT_END.test(notice.message))
-				setRun(current => (current === null ? null : { ...current, finishedAt: Date.now() }));
+			if (notice.compaction === "running") setRun({ label: notice.message, startedAt: notice.at, finishedAt: null });
+			else if (notice.compaction === "ended") {
+				if (notice.level !== "info") setRun(null); // The toast reports the failure or warning, not 100% success.
+				else setRun(current => ({ label: notice.message, startedAt: current?.startedAt ?? notice.at, finishedAt: notice.at }));
+			}
 		}
 		if (last !== undefined) seenNotice.current = last.id;
 	}, [notices]);
 
 	useEffect(() => {
-		if (manual) setRun({ startedAt: Date.now(), finishedAt: null });
-		else setRun(current => (current === null ? null : { ...current, finishedAt: current.finishedAt ?? Date.now() }));
+		if (!manual) return;
+		setRun(current =>
+			current?.finishedAt === null ? current : { label: MANUAL_COMPACTION_LABEL, startedAt: Date.now(), finishedAt: null },
+		);
+		return () => setRun(current => (current?.finishedAt === null ? null : current));
 	}, [manual]);
 
 	useEffect(() => {
-		if (compactions > seenCompactions.current)
-			setRun(current => (current === null ? null : { ...current, finishedAt: current.finishedAt ?? Date.now() }));
-		seenCompactions.current = compactions;
-	}, [compactions]);
+		if (latestEntry && latestEntry.id !== seenEntry.current)
+			setRun(current =>
+				current?.finishedAt === null
+					? { ...current, label: compactionLabel(latestEntry.method, "done", portableCompactionSymbols), finishedAt: Date.now() }
+					: current,
+			);
+		seenEntry.current = latestEntry?.id;
+	}, [latestEntry]);
 
 	useEffect(() => {
 		if (run === null) return;
 		if (run.finishedAt !== null) {
-			setPercent(100);
 			const timer = window.setTimeout(() => setRun(null), 1000);
 			return () => window.clearTimeout(timer);
 		}
@@ -529,7 +526,7 @@ function useCompactionPercent(
 		return () => window.clearInterval(timer);
 	}, [run]);
 
-	return run === null ? null : percent;
+	return run === null ? null : { label: run.label, percent: run.finishedAt === null ? percent : null };
 }
 
 /** What the transcript needs from the app. */
@@ -553,7 +550,7 @@ export function Transcript(props: TranscriptProps): ReactNode {
 		() => buildTimeline(base, { stream, streamDone, activeTools }),
 		[base, stream, streamDone, activeTools],
 	);
-	const compaction = useCompactionPercent(snapshot.notices, entries, props.compacting);
+	const compaction = useCompactionProgress(snapshot.notices, entries, props.compacting);
 
 	const [extra, setExtra] = useState(0);
 	const start = Math.max(0, items.length - WINDOW - extra);
@@ -579,7 +576,7 @@ export function Transcript(props: TranscriptProps): ReactNode {
 
 	useLayoutEffect(() => {
 		if (following.current) toBottom();
-	}, [items, working, compaction, toBottom]);
+	}, [items, working, compaction?.label, compaction?.percent, toBottom]);
 
 	// Images and expanding cards grow the content, and a growing composer shrinks the viewport, without a render
 	// of this component.
@@ -676,7 +673,9 @@ export function Transcript(props: TranscriptProps): ReactNode {
 									/>
 								);
 							case "thinking":
-								return <ThinkingBlock key={item.key} text={item.text} redacted={item.redacted} />;
+								return (
+									<ThinkingBlock key={item.key} text={item.text} redacted={item.redacted} className="pn-think" />
+								);
 							case "steps":
 								return (
 									<StepGroup
@@ -722,11 +721,11 @@ export function Transcript(props: TranscriptProps): ReactNode {
 					})}
 					{compaction !== null && (
 						<div className="pn-compaction" role="status">
-							<span className="pn-shimmer-text">Compacting the conversation…</span>
-							<span className="pn-compaction-pct">{compaction}%</span>
+							<span className={compaction.percent === null ? undefined : "pn-shimmer-text"}>{compaction.label}</span>
+							{compaction.percent !== null && <span className="pn-compaction-pct">{compaction.percent}%</span>}
 						</div>
 					)}
-					{working && compaction === null && <WorkingRow verb={liveVerb(snapshot)} />}
+					{working && compaction === null && <WorkingRow verb={workingLabel(items, snapshot)} />}
 					<div ref={sentinelRef} className="pn-sentinel" />
 				</div>
 			</div>

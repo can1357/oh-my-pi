@@ -1,28 +1,41 @@
-import { activityOneLine, compareActivityRows } from "@oh-my-pi/pi-tui/overlays/agent-activity";
+import { activityOneLine, compareActivityRows, toolCallSummary } from "../modes/view-model/overlays/agent-activity";
 import type { Stats } from "node:fs";
 import * as fs from "node:fs/promises";
-import type { AgentActivityRow, AgentActivityQuery } from "@oh-my-pi/pi-tui/overlays/agent-activity";
+import type { TranscriptFileIdentity } from "@oh-my-pi/pi-wire";
+import type { AgentActivityRow, AgentActivityQuery } from "../modes/view-model/overlays/agent-activity";
 export type {
 	AgentActivityRow,
 	AgentActivityQuery,
 	AgentActivityKind,
 	AgentActivityStatus,
-} from "@oh-my-pi/pi-tui/overlays/agent-activity";
-export { activityRowsFromProgress } from "@oh-my-pi/pi-tui/overlays/agent-activity";
+} from "../modes/view-model/overlays/agent-activity";
+export { activityRowsFromProgress } from "../modes/view-model/overlays/agent-activity";
 
 export interface AgentActivityTranscript {
 	text: string;
 	newSize: number;
 	error?: string;
+	/** The host file read; sent back with each read that continues from this one. */
+	file?: TranscriptFileIdentity;
 }
 
 export interface AgentActivityRemote {
-	readTranscript(agentId: string, fromByte: number): Promise<AgentActivityTranscript | null>;
+	readTranscript(
+		agentId: string,
+		fromByte: number,
+		options?: { atRecordStart?: boolean; file?: TranscriptFileIdentity },
+	): Promise<AgentActivityTranscript | null>;
 }
 
 interface TranscriptState {
 	path?: string;
 	offset: number;
+	/** `offset` may fall inside a line: the next read drops the text before its first newline. */
+	midLine?: boolean;
+	/** `offset` is a tail picked from an end and not read yet, in this sync or an earlier one. */
+	unreadTail?: boolean;
+	/** The host file `offset` came from: the last remote read consumed, or the probe or reply that picked the tail. */
+	file?: TranscriptFileIdentity;
 	mtimeMs: number;
 	pending: string;
 	rows: AgentActivityRow[];
@@ -41,6 +54,8 @@ interface ActivityMessage {
 }
 
 const INITIAL_TAIL_BYTES = 256 * 1024;
+/** A sync starts a rewritten remote transcript over at most this often; the next sync goes on from there. */
+const MAX_START_OVERS = 3;
 const MAX_ROWS_PER_AGENT = 256;
 const DEFAULT_QUERY_LIMIT = 200;
 const MAX_QUERY_LIMIT = 2_000;
@@ -117,47 +132,6 @@ function searchTextOf(row: AgentActivityRow): string {
 	return text;
 }
 
-function firstString(value: Record<string, unknown>, ...keys: string[]): string | undefined {
-	for (const key of keys) {
-		const candidate = value[key];
-		if (typeof candidate === "string" && candidate.trim()) return activityOneLine(candidate);
-	}
-	return undefined;
-}
-
-function argumentsSummary(toolName: string, args: Record<string, unknown>): string {
-	const intent = firstString(args, "intent");
-	if (intent) return intent;
-	switch (toolName) {
-		case "read":
-			return firstString(args, "path") ?? "Read resource";
-		case "grep": {
-			const pattern = firstString(args, "pattern");
-			const path = firstString(args, "path");
-			return [pattern, path].filter(Boolean).join(" · ") || "Search text";
-		}
-		case "glob":
-			return firstString(args, "path") ?? "Map files";
-		case "bash":
-			return firstString(args, "command") ?? "Run command";
-		case "write":
-		case "edit":
-			return firstString(args, "path") ?? `${toolName === "write" ? "Write" : "Edit"} files`;
-		case "wait":
-			return "Waiting for background work or a peer";
-		default: {
-			const common = firstString(args, "path", "query", "name", "task", "title");
-			if (common) return common;
-			try {
-				const encoded = activityOneLine(JSON.stringify(args));
-				return encoded === "{}" ? toolName : encoded;
-			} catch {
-				return toolName;
-			}
-		}
-	}
-}
-
 function toolBlocks(content: unknown): Array<{ id: string; name: string; args: unknown }> {
 	if (!Array.isArray(content)) return [];
 	const calls: Array<{ id: string; name: string; args: unknown }> = [];
@@ -199,10 +173,25 @@ function rowIndex(rows: readonly AgentActivityRow[]): Map<string, number> {
 	return index;
 }
 
+/** Point `state` at the unread bounded tail of the transcript that `end` (a probe or a reply) found the end of. */
+function seekTail(state: TranscriptState, end: AgentActivityTranscript): void {
+	state.offset = Math.max(0, end.newSize - INITIAL_TAIL_BYTES);
+	state.midLine = state.offset > 0;
+	state.unreadTail = true;
+	state.pending = "";
+	state.file = end.file;
+}
+
 interface QueryCacheEntry {
 	revision: number;
 	query: AgentActivityQuery;
 	rows: AgentActivityRow[];
+}
+
+/** One agent's sync in flight, and the one queued behind it that every later request joins. */
+interface AgentSync {
+	done: Promise<void>;
+	next?: { sessionFile: string | null | undefined; done: Promise<void> };
 }
 
 export class AgentActivityIndex {
@@ -215,6 +204,7 @@ export class AgentActivityIndex {
 	#mergedRevision = -1;
 	#merged = new Map<string, AgentActivityRow[]>();
 	#queryCache: QueryCacheEntry | undefined;
+	#syncs = new Map<string, AgentSync>();
 
 	constructor(options?: { remote?: AgentActivityRemote }) {
 		this.#remote = options?.remote;
@@ -233,7 +223,38 @@ export class AgentActivityIndex {
 		this.#notify();
 	}
 
-	async sync(agentId: string, sessionFile?: string | null): Promise<void> {
+	/**
+	 * Read `agentId`'s new transcript records. One sync per agent runs at a time: a request made while one is in
+	 * flight runs after it, later requests join that queued run (with the latest session file), and each promise
+	 * settles once the run it waits for has finished.
+	 */
+	sync(agentId: string, sessionFile?: string | null): Promise<void> {
+		const running = this.#syncs.get(agentId);
+		if (!running) return this.#startSync(agentId, sessionFile);
+		if (running.next) {
+			running.next.sessionFile = sessionFile;
+			return running.next.done;
+		}
+		const next: NonNullable<AgentSync["next"]> = { sessionFile, done: Promise.resolve() };
+		next.done = running.done.catch(() => {}).then(() => this.#startSync(agentId, next.sessionFile));
+		running.next = next;
+		return next.done;
+	}
+
+	#startSync(agentId: string, sessionFile: string | null | undefined): Promise<void> {
+		const run: AgentSync = { done: Promise.resolve() };
+		// The slot is published before the first read, so a sync the reader asks for queues behind this one.
+		run.done = Promise.resolve()
+			.then(() => this.#syncOnce(agentId, sessionFile))
+			.finally(() => {
+				// A queued run takes the slot when it starts.
+				if (!run.next && this.#syncs.get(agentId) === run) this.#syncs.delete(agentId);
+			});
+		this.#syncs.set(agentId, run);
+		return run.done;
+	}
+
+	async #syncOnce(agentId: string, sessionFile: string | null | undefined): Promise<void> {
 		if (this.#remote) {
 			await this.#syncRemote(agentId);
 			return;
@@ -342,9 +363,11 @@ export class AgentActivityIndex {
 			(stat.size === state.offset && stat.mtimeMs !== state.mtimeMs)
 		) {
 			const hadRows = (state?.rows.length ?? 0) > 0;
+			const offset = Math.max(0, stat.size - INITIAL_TAIL_BYTES);
 			state = {
 				path: sessionFile,
-				offset: Math.max(0, stat.size - INITIAL_TAIL_BYTES),
+				offset,
+				midLine: offset > 0,
 				mtimeMs: 0,
 				pending: "",
 				rows: [],
@@ -364,7 +387,7 @@ export class AgentActivityIndex {
 		}
 		state.offset = stat.size;
 		state.mtimeMs = stat.mtimeMs;
-		this.#consume(agentId, state, text, start > 0 && state.rows.length === 0);
+		this.#consume(agentId, state, text);
 	}
 
 	async #syncRemote(agentId: string): Promise<void> {
@@ -372,49 +395,73 @@ export class AgentActivityIndex {
 		if (!state) {
 			state = { offset: 0, mtimeMs: 0, pending: "", rows: [], toolRows: new Map() };
 			this.#states.set(agentId, state);
-			// The host returns the actual EOF when asked beyond it. Probe once so
-			// historical sessions start at the same bounded tail as local files.
-			let probe: AgentActivityTranscript | null | undefined;
-			try {
-				probe = await this.#remote?.readTranscript(agentId, Number.MAX_SAFE_INTEGER);
-			} catch {
-				return;
-			}
-			if (!probe || probe.error) return;
-			state.offset = Math.max(0, probe.newSize - INITIAL_TAIL_BYTES);
+			// Probe once so historical sessions start at the same bounded tail as local files.
+			const end = await this.#remoteEnd(agentId);
+			if (!end) return;
+			seekTail(state, end);
 		}
-		let result: AgentActivityTranscript | null | undefined;
-		try {
-			result = await this.#remote?.readTranscript(agentId, state.offset);
-		} catch {
-			return;
-		}
-		if (!result || result.error) return;
-		if (result.newSize < state.offset) {
-			state.offset = Math.max(0, result.newSize - INITIAL_TAIL_BYTES);
-			state.pending = "";
-			const hadRows = state.rows.length > 0;
-			state.rows = [];
-			state.toolRows.clear();
-			// The truncated transcript's rows are gone even if the new tail yields none.
-			if (hadRows) this.#notify();
+		for (let startOvers = 0; ; startOvers++) {
+			// Each read names the file its offset came from, also at byte 0, so the host starts it over when the
+			// transcript is now another file. Only an offset that ends a whole record read also asks the host to check
+			// a record still ends there; a tail read starts inside a record on purpose. Each reply is compared with
+			// `from`, the offset its own request sent.
+			const from = state.offset;
+			const file = state.file;
+			const atRecordStart = from > 0 && !state.midLine && state.pending === "";
+			let result: AgentActivityTranscript | null | undefined;
 			try {
-				result = await this.#remote?.readTranscript(agentId, state.offset);
+				result = await this.#remote?.readTranscript(agentId, from, { atRecordStart, file });
 			} catch {
 				return;
 			}
 			if (!result || result.error) return;
+			// The host's start-over answer names no file; its answer for an empty transcript, at byte 0 too, names one.
+			const startedOver = (file !== undefined || atRecordStart) && result.newSize === 0 && !result.file;
+			// An unread tail is read once the transcript ends past it (from byte 0, any end will do): a transcript that
+			// ends at or before it had none of it read. Any other offset is read up to an end that is not below it.
+			const taken =
+				!startedOver && (state.unreadTail ? from === 0 || result.newSize > from : result.newSize >= from);
+			if (taken) {
+				if (result.newSize === from && !result.text) return;
+				this.#consume(agentId, state, result.text);
+				state.offset = result.newSize;
+				state.unreadTail = false;
+				state.file = result.file;
+				return;
+			}
+			if (startOvers === MAX_START_OVERS) return;
+			// A start-over found the transcript rewritten, not emptied: probe its end, so the rewritten transcript is
+			// read from the same bounded tail as a first read, not from its first byte. Any other reply found the end
+			// itself, lower each time.
+			const end = startedOver ? await this.#remoteEnd(agentId) : result;
+			if (!end) return;
+			const hadRows = state.rows.length > 0;
+			state.rows = [];
+			state.toolRows.clear();
+			seekTail(state, end);
+			// The replaced transcript's rows are gone even if the new tail yields none.
+			if (hadRows) this.#notify();
 		}
-		if (result.newSize === state.offset && !result.text) return;
-		this.#consume(agentId, state, result.text, state.offset > 0 && state.rows.length === 0);
-		state.offset = result.newSize;
 	}
 
-	#consume(agentId: string, state: TranscriptState, chunk: string, dropLeadingPartial: boolean): void {
+	/** The end and file of `agentId`'s host transcript: the host answers a read past the end with the end. */
+	async #remoteEnd(agentId: string): Promise<AgentActivityTranscript | undefined> {
+		let probe: AgentActivityTranscript | null | undefined;
+		try {
+			probe = await this.#remote?.readTranscript(agentId, Number.MAX_SAFE_INTEGER);
+		} catch {
+			return undefined;
+		}
+		return probe && !probe.error ? probe : undefined;
+	}
+
+	#consume(agentId: string, state: TranscriptState, chunk: string): void {
 		let text = state.pending + chunk;
-		if (dropLeadingPartial) {
+		if (state.midLine) {
+			// Until the line the read started inside of ends, nothing read is a whole line.
 			const newline = text.indexOf("\n");
-			text = newline >= 0 ? text.slice(newline + 1) : "";
+			state.midLine = newline < 0;
+			text = newline < 0 ? "" : text.slice(newline + 1);
 		}
 		const complete = text.endsWith("\n");
 		const lines = text.split("\n");
@@ -450,16 +497,13 @@ export class AgentActivityIndex {
 					changed = true;
 				}
 				for (const call of toolBlocks(message.content)) {
-					const args = recordOf(call.args) ?? {};
-					const intent = firstString(args, "i");
 					const row: AgentActivityRow = {
 						id: `${agentId}:tool:${call.id}`,
 						agentId,
 						timestamp,
 						kind: "tool",
 						title: call.name,
-						summary: intent ?? argumentsSummary(call.name, args),
-						summaryIsToolIntent: intent !== undefined,
+						...toolCallSummary(call.name, call.args),
 						status: "pending",
 						entryId: entry.id,
 						toolCallId: call.id,

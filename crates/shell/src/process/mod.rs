@@ -15,6 +15,7 @@
 //! with a runtime that owns signal handlers and descriptors: see
 //! [`ProcessOptions::embedded`] for what changes.
 
+mod callouts;
 mod host;
 mod pending_fs;
 pub mod pretty;
@@ -32,12 +33,15 @@ use std::{
 
 use bstr::BString;
 
-pub use self::host::{NativeHost, ignored_on_entry, inherited_fds};
 use self::signals::RuntimeSignals;
+pub use self::{
+	callouts::Callouts,
+	host::{ExtrasOrder, NativeHost, ignored_on_entry, inherited_fds},
+};
 use crate::{
 	bash::{
-		Budget, CallOutcome, Cx, Dialect, Engine, EngineConfig, EventMask, MemStore, ModeId, Origin,
-		Profile, RunId, Script, Shell, ShellInit, Step, Vpid,
+		Budget, Cx, Dialect, Engine, EngineConfig, EventMask, MemStore, ModeId, Origin, Profile,
+		RunId, Script, Shell, ShellInit, Step, Vpid,
 		diag::strerror,
 		invocation::{self, ShellArgs},
 		store::OptId,
@@ -71,6 +75,9 @@ pub struct ProcessOptions {
 	/// Nothing outlives the call: a second [`main`] in the same process
 	/// starts from the same state.
 	pub embedded: bool,
+	/// Where the shell offers pi's extras ([`NativeHost::offer_extras`]);
+	/// `None`: every command the shell does not build in comes from `PATH`.
+	pub extras:   Option<ExtrasOrder>,
 }
 
 /// What to run, and as whom.
@@ -182,14 +189,17 @@ pub fn read_script(
 		return Err(ScriptError::new(dollar0, &path, "Is a directory", 126));
 	}
 	let mut text = Vec::new();
-	file
+	(&mut file)
+		.take(80)
 		.read_to_end(&mut text)
 		.map_err(|err| ScriptError::new(dollar0, &path, &strerror(&err), 126))?;
-	let head = &text[..text.len().min(80)];
-	let first_line = head.split(|&c| c == b'\n').next().unwrap_or(head);
+	let first_line = text.split(|&c| c == b'\n').next().unwrap_or(&text);
 	if first_line.contains(&0) {
 		return Err(ScriptError::new(dollar0, &path, "cannot execute binary file", 126));
 	}
+	file
+		.read_to_end(&mut text)
+		.map_err(|err| ScriptError::new(dollar0, &path, &strerror(&err), 126))?;
 	Ok((path, text))
 }
 
@@ -398,22 +408,11 @@ pub fn start(argv: &[BString], whole_stdin: bool) -> Start {
 			return Start::Exit(err.status());
 		},
 	};
-	let zsh = args.mode.dialect() == Dialect::Zsh;
 	if args.help {
-		let text = if zsh {
-			zsh_help_text(argv.first().map_or(&b"zsh"[..], |a| a.as_slice()), &args)
-		} else {
-			invocation::help_text(&args.shell_name)
-		};
-		return Start::Exit(i32::from(print_out(&text)));
+		return Start::Exit(i32::from(print_out(&args.help_text())));
 	}
 	if args.version {
-		let text = if zsh {
-			zsh_version_text()
-		} else {
-			invocation::version_text()
-		};
-		return Start::Exit(i32::from(print_out(&text)));
+		return Start::Exit(i32::from(print_out(&args.version_text())));
 	}
 	// bash lists the options and goes on: a failed write does not stop it.
 	if let Some(text) = args.listing_text() {
@@ -427,50 +426,6 @@ pub fn start(argv: &[BString], whole_stdin: bool) -> Start {
 			Start::Exit(i32::from(err.status))
 		},
 	}
-}
-
-/// zsh 5.9 `printhelp`: the usage with `argv[0]` as given, then the option
-/// list. Its shape depends only on whether the options before `--help` set
-/// `SHOPTIONLETTERS` (the emulation's defaults apply after the parse): set,
-/// the `-b` line goes and the sh option letters are listed. The list is
-/// zsh's own output, kept verbatim (including its off-by-one `Option
-/// aliases` equivalents).
-fn zsh_help_text(argzero: &[u8], args: &ShellArgs) -> Vec<u8> {
-	let sh_letters = args
-		.zsh_options
-		.iter()
-		.rev()
-		.find(|(opt, _)| *opt == ZshOpt::Shoptionletters)
-		.is_some_and(|&(_, on)| on);
-	let body: &[u8] = if sh_letters {
-		include_bytes!("zsh_help_sh.txt")
-	} else {
-		include_bytes!("zsh_help.txt")
-	};
-	let mut out = b"Usage: ".to_vec();
-	out.extend_from_slice(argzero);
-	out.extend_from_slice(b" [<options>] [<argument> ...]\n");
-	out.extend_from_slice(body);
-	out
-}
-
-/// zsh 5.9 `--version`: `zsh 5.9 (MACHTYPE-VENDOR-OSTYPE)` as configure
-/// names the build host (`arm64-apple-darwinN.0`, `x86_64-pc-linux-gnu`,
-/// MSYS2's `x86_64-pc-msys` on Windows).
-fn zsh_version_text() -> Vec<u8> {
-	let arch = std::env::consts::ARCH;
-	let vendor = if arch == "x86_64" { "pc" } else { "unknown" };
-	let host = if cfg!(target_os = "macos") {
-		let release = crate::sys::uname::uname().map_or_default(|(_, release, _)| release);
-		let major = release.split(|&c| c == b'.').next().unwrap_or_default();
-		let cpu = if arch == "aarch64" { "arm64" } else { arch };
-		format!("{cpu}-apple-darwin{}.0", String::from_utf8_lossy(major))
-	} else if cfg!(windows) {
-		format!("{arch}-{vendor}-msys")
-	} else {
-		format!("{arch}-{vendor}-linux-gnu")
-	};
-	format!("zsh 5.9 ({host})\n").into_bytes()
 }
 
 /// The process shell: the command line `argv` (`argv[0]` names the shell)
@@ -530,10 +485,8 @@ fn run(args: &ShellArgs, env: Vec<(BString, BString)>, input: Input, opts: Proce
 	// Before the process opens any fd of its own.
 	let inherited = inherited_fds(opts.embedded);
 	let mut host = NativeHost::new(None, false, inherited, ignored_on_entry(), 0, opts.embedded);
-	// `omp zsh` on Windows: pi's utilities stand in for the Unix tools it
-	// lacks. Elsewhere, and in obash, a missing command stays not found.
-	if opts.embedded && cfg!(windows) {
-		host.offer_extras(&env);
+	if let Some(order) = opts.extras {
+		host.offer_extras(&env, order);
 	}
 	let cfg = EngineConfig::default();
 	let engine = Engine::new(cfg);
@@ -873,38 +826,33 @@ pub fn drive(
 	root: Vpid,
 ) -> i32 {
 	let mut parker = Parker::new();
+	let mut callouts = Callouts::new(&parker);
 	loop {
 		NativeHost::dispatch_signals(&shell.control(), root);
+		callouts.poll(shell, host, store);
 		match shell.step(&mut Cx { host: &mut *host, store: &mut *store }, Budget::default()) {
 			Step::Done { run: done, status } if done == run => return status,
-			Step::Call { id, .. } => no_callouts(shell, id),
-			Step::Blocked | Step::Paused => wait_runnable(&mut parker, shell, root),
+			Step::Done { run, status } => callouts.on_done(shell, run, status),
+			Step::Call { id, call } => callouts.on_call(shell, host, store, id, call),
+			Step::Blocked | Step::Paused => wait_runnable(&mut parker, shell, root, &callouts),
 			// A busy shell never parks: notice background exits here.
 			Step::Yield => parker.poll_exits(),
-			Step::Done { .. } | Step::SuspendReady => {},
+			Step::SuspendReady => {},
 			Step::Idle => return 0,
 		}
 	}
 }
 
-/// A process shell has no host callouts: answer each with an error.
-pub fn no_callouts(shell: &mut Shell, id: crate::bash::CallId) {
-	shell.complete(
-		id,
-		CallOutcome::Error("host callouts are not available in a process shell".into()),
-	);
-}
-
-/// Park until the shell may make progress, forwarding OS signals (a signal
-/// caught on this thread ends the park at once on Linux; otherwise within
-/// 50 ms).
-pub fn wait_runnable(parker: &mut Parker, shell: &Shell, root: Vpid) {
+/// Park until the shell may make progress or a worker of `callouts` rings,
+/// forwarding OS signals (a signal caught on this thread ends the park at
+/// once on Linux; otherwise within 50 ms).
+pub fn wait_runnable(parker: &mut Parker, shell: &Shell, root: Vpid, callouts: &Callouts) {
 	let ctl = shell.control();
 	let waker = parker.waker().clone();
 	let mut cx = Context::from_waker(&waker);
 	loop {
 		NativeHost::dispatch_signals(&ctl, root);
-		if ctl.poll_runnable(&mut cx).is_ready() {
+		if ctl.poll_runnable(&mut cx).is_ready() || callouts.rung() {
 			break;
 		}
 		parker.park(Duration::from_millis(50));

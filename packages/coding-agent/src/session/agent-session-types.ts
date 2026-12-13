@@ -9,8 +9,8 @@ import type {
 } from "@oh-my-pi/pi-agent-core";
 import type {
 	AssistantMessage,
+	AudioContent,
 	Context,
-	Effort,
 	ImageContent,
 	Message,
 	MessageAttribution,
@@ -21,7 +21,7 @@ import type {
 	ToolChoice,
 } from "@oh-my-pi/pi-ai";
 import type { postmortem } from "@oh-my-pi/pi-utils";
-import type { AdvisorConfig } from "@oh-my-pi/pi-tui/overlays/advisor-config";
+import type { AdvisorConfig } from "../advisor/advisor-config-types";
 import type { AsyncJob, AsyncJobDeliveryState, AsyncJobManager, AsyncJobManagerApi } from "../async";
 import type { EffectiveExtensionRoots } from "../capability/types";
 import type { AgentRegistryApi } from "../registry/agent-registry";
@@ -29,9 +29,10 @@ import type { SessionAccountPoolScope } from "../config/account-pools";
 import type { ModelRegistry } from "../config/model-registry";
 import type { PromptTemplate } from "../config/prompt-templates";
 import type { Settings } from "../config/settings";
+import type { ThinkingLevelCeiling } from "../thinking/levels";
 import type { SkillsSettings } from "../extensibility/settings";
 import type { CursorMcpResourceAdapter } from "../cursor";
-import type { RawSseDebugBuffer } from "@oh-my-pi/pi-tui/apps/debug/raw-sse-buffer";
+import type { RawSseDebugBuffer } from "../debug/raw-sse-buffer";
 import type { EvalPreludeDefinition } from "../eval/preludes";
 import type { TtsrManager } from "../export/ttsr";
 import type { LoadedCustomCommand } from "../extensibility/custom-commands";
@@ -40,30 +41,34 @@ import type { ExtensionRunner, PreparedExtension } from "../extensibility/extens
 import type { MCPLoadResult } from "../mcp";
 import type { CacheWarmer } from "./cache-warmer";
 import type { ContextUsage } from "../extensibility/extensions/types";
-import type { SkillDescriptionCatalog } from "../extensibility/skill-descriptions";
 import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
 import type { Skill, SkillWarning } from "../extensibility/skills";
 import type { FileSlashCommand } from "../extensibility/slash-commands";
 import type { SecretObfuscator } from "../secrets/obfuscator";
 import type { AgentDefinition, PersonaStamp } from "../task/types";
-import type { ConfiguredThinkingLevel } from "@oh-my-pi/pi-tui/thinking";
-import type { ShellStream } from "@oh-my-pi/pi-tui/tools/shell-steps";
-import type { JobWidgetView } from "@oh-my-pi/pi-tui/tools/job-widget";
-import type { ShellTrace } from "@oh-my-pi/pi-wire";
-import type { SystemPromptSources } from "@oh-my-pi/pi-tui/status-line/context-usage";
+import type { SessionSecrets } from "../secrets/session-secrets";
+import type { ImageDescriptions } from "../utils/image-vision-fallback";
+import type { ConfiguredThinkingLevel } from "../utils/render-utils";
+import type { ShellStream } from "../tools/shell-steps";
+import type { JobWidgetView } from "../tools/details/job-widget";
+import type { RichText, RichTextPart, ShellTrace } from "@oh-my-pi/pi-wire";
+import type { SystemPromptSources } from "./context-usage";
 import type { ToolSession } from "../tools";
+import type { RenderedToolCatalog } from "../system-prompt";
 import type { ToolCommandState } from "../tools/tool-commands";
 import type { CodexAutoRedeemCoordinator } from "./codex-auto-reset";
-import type { SettingsGatedToolDelta, SystemPromptRebuilder } from "./session-tools";
+import type { PersistentThinking } from "./persistent-thinking";
+import type { SettingsGatedToolDelta, SkillVisibilitySnapshot, SystemPromptRebuilder } from "./session-tools";
 import type { AdvisorToolFactory } from "./session-advisors";
 import type { CostGateApi } from "./cost-gate";
 import type { SessionManager } from "./session-manager";
 
-/** Maximum time the interactive shutdown path waits for Mnemopi consolidation. */
+/** Maximum time the interactive shutdown path waits for memory-backend writes (Mnemopi consolidation, Hindsight's last retain). */
 export const SHUTDOWN_CONSOLIDATE_BUDGET_MS = 1_500;
 
 /** Options controlling session disposal. */
 export interface AgentSessionDisposeOptions {
+	/** Bounds the shutdown memory writes: Mnemopi consolidation, Sharpshooter extraction and Hindsight's last retain. */
 	mnemopiConsolidateTimeoutMs?: number;
 	/**
 	 * Deadline for the settle/drain wait before the terminal memory release
@@ -95,7 +100,21 @@ export type AsyncJobSnapshotItem = Pick<
 	command?: string;
 	/** One line on what the command does and when it ends, while widgets are on (`JobWidgetRegistry.caption`). */
 	caption?: string;
+	/**
+	 * A running task job's latest completion self-estimate (0–100) from the subagent
+	 * completion probe (`task.completionProbe`); absent until the first estimate and once settled.
+	 */
+	completionPercent?: number;
 };
+
+/** A background job a finishing subagent handed to its parent (see `AgentSession.handOffBashJobs`). */
+export interface HandedOffJob {
+	deadlineAt?: number;
+	observeOnly?: boolean;
+	id: string;
+	/** The job's command, cut like {@link AsyncJobSnapshotItem.label}. */
+	label: string;
+}
 
 /** One async job as a job inspector (the jobs sheet) shows it beyond its snapshot row. */
 export interface AsyncJobInspection {
@@ -138,7 +157,7 @@ export interface AsyncJobTree {
 	agents: { id: string; parentId?: string }[];
 }
 
-export type { ShakeMode, ShakeResult } from "./shake-types";
+export type { ShakeMode, ShakeResult } from "./compaction";
 
 /**
  * Prewalk switches an active session one-way from its starting model to a
@@ -224,10 +243,14 @@ export interface AgentSessionConfig {
 	inheritedSessionAgents?: readonly AgentDefinition[];
 	/** Models to cycle through with Ctrl+P (from --models flag). */
 	scopedModels?: Array<{ model: Model; thinkingLevel?: ThinkingLevel }>;
+	/** Whether the cycle scope is derived from enabledModels rather than supplied explicitly. */
+	scopedModelsFromSettings?: boolean;
 	/** Initial session thinking selector. */
 	thinkingLevel?: ConfiguredThinkingLevel;
 	/** Hard ceiling on the session's thinking effort (e.g. a task spawn's `task.maxEffort`-capped hint); every later change, including retry-fallback recovery, is re-clamped to it. */
-	thinkingLevelCeiling?: Effort;
+	thinkingLevelCeiling?: ThinkingLevelCeiling;
+	/** Validate a candidate for a model change against the session's dispatch restrictions. */
+	assertDispatchModel?: (model: Model) => void;
 	/**
 	 * Disable retry fallback, context promotion and usage-aware fallback: the turn retries on, or fails
 	 * with, its own model instead. Startup model selection, and the return to the primary after a
@@ -275,9 +298,14 @@ export interface AgentSessionConfig {
 	evalToolSession?: ToolSession;
 	/** Loaded skills already discovered by the SDK. */
 	skills?: Skill[];
-	/** Frozen routing hints shared with the system prompt and later skillful notices. */
-	skillDescriptions?: SkillDescriptionCatalog;
-	/** MCP eval namespace hints; {@link AgentSession.startHintCompression} starts them with the skill hints. */
+	/**
+	 * On warm revival, restore live hides and hold the committed prompt's hides until the first primary call.
+	 * Undefined means both sets start empty with no held visibility; a warm revival passes an empty snapshot instead.
+	 */
+	initialSkillVisibility?: SkillVisibilitySnapshot;
+	/** Skills named by explicit `skillPaths`; a reload keeps them alongside what it rediscovers. */
+	explicitSkills?: Skill[];
+	/** MCP eval namespace hints; {@link AgentSession.startHintCompression} starts them. */
 	mcpNamespaces?: MCPEvalNamespaceCatalog;
 	/** Skill loading warnings already captured by the SDK. */
 	skillWarnings?: SkillWarning[];
@@ -286,6 +314,10 @@ export interface AgentSessionConfig {
 	/** Custom TypeScript slash commands. */
 	customCommands?: LoadedCustomCommand[];
 	skillsSettings?: SkillsSettings;
+	/** Tools are exactly the explicit list (`restrictToolNames` session option); goal and plan mode are unavailable. */
+	restrictToolNames?: boolean;
+	/** A restricted session admits its bound extensions' tools (`allowRestrictedExtensionTools` session option). */
+	allowRestrictedExtensionTools?: boolean;
 	/** Whether this session may start memory backends. Defaults to true. */
 	memoryEnabled?: boolean;
 	/** Agent directory used when changing memory backends in a live session. */
@@ -296,6 +328,8 @@ export interface AgentSessionConfig {
 	createMemoryTools?: () => Promise<AgentTool[]>;
 	/** Creates the private `think` scratchpad tool for runtime setting changes. */
 	createThinkTool?: () => Promise<AgentTool | null>;
+	/** Creates the native `video_read` tool when a model switch lands on a model that supports it. */
+	createVideoReadTool?: () => Promise<AgentTool | null>;
 	/** Model registry for API key resolution and model discovery. */
 	modelRegistry: ModelRegistry;
 	/**
@@ -321,6 +355,11 @@ export interface AgentSessionConfig {
 	createVibeTools?: () => AgentTool[];
 	/** Names whose current registry entry is the built-in implementation. */
 	builtInToolNames?: Iterable<string>;
+	/**
+	 * Whether a native built-in of this name survives behind a same-name
+	 * extension override; the tool-command transport needs one to run commands.
+	 */
+	hasNativeTool?: (name: string) => boolean;
 	/** MCP names whose initial registry entries came from the manager snapshot. */
 	mcpManagerToolNames?: Iterable<string>;
 	/** Reconcile browser MCP connections after browser prelude availability changes. */
@@ -333,14 +372,26 @@ export interface AgentSessionConfig {
 	reconcileSettingsGatedTools?: (isBuiltIn: (name: string) => boolean) => Promise<SettingsGatedToolDelta>;
 	/** Current session pre-LLM message transform pipeline. */
 	transformContext?: (messages: AgentMessage[], signal?: AbortSignal) => AgentMessage[] | Promise<AgentMessage[]>;
+	/** Main-loop controls to replay when native compaction rebuilds a previously sent prefix. */
+	persistentThinking?: PersistentThinking;
 	/** Provider request transform applied after message conversion. */
-	transformProviderContext?: (context: Context, model: Model) => Context | Promise<Context>;
+	transformProviderContext?: (context: Context, model: Model, signal?: AbortSignal) => Context | Promise<Context>;
 	/**
 	 * Builds one advisor's provider request transform. Each advisor is its own
 	 * conversation, so it gets its own transform state (the date/cwd reminder).
 	 * Without it, advisors share {@link transformProviderContext}.
 	 */
-	createAdvisorTransformProviderContext?: () => (context: Context, model: Model) => Context | Promise<Context>;
+	createAdvisorTransformProviderContext?: () => (
+		context: Context,
+		model: Model,
+		signal?: AbortSignal,
+	) => Context | Promise<Context>;
+	/**
+	 * Descriptions of input images for text-only models, shared with {@link transformProviderContext}. Summaries
+	 * and advisor transcripts, which carry history as text, use them for a summary or advisor model that cannot
+	 * see images.
+	 */
+	imageDescriptions?: ImageDescriptions;
 	/** Stream wrapper for side-channel requests. */
 	sideStreamFn?: StreamFn;
 	/** Stream wrapper for advisor requests. */
@@ -355,12 +406,14 @@ export interface AgentSessionConfig {
 	onSseEvent?: SimpleStreamOptions["onSseEvent"];
 	/** Per-session raw SSE diagnostic buffer. */
 	rawSseDebugBuffer?: RawSseDebugBuffer;
-	/** Current session message-to-LLM conversion pipeline. */
-	convertToLlm?: (messages: AgentMessage[]) => Message[] | Promise<Message[]>;
+	/** Current session message-to-LLM conversion pipeline, for the destination receiving the request. */
+	convertToLlm?: (messages: AgentMessage[], model: Model | undefined) => Message[] | Promise<Message[]>;
 	/** System prompt builder that can consider tool availability. */
 	rebuildSystemPrompt?: SystemPromptRebuilder;
 	/** Sources of the initial base prompt, as returned by `buildSystemPrompt`. */
 	systemPromptSources?: SystemPromptSources;
+	/** Tool catalog the initial base prompt renders, as returned by `buildSystemPrompt`. */
+	systemPromptToolCatalog?: RenderedToolCatalog;
 	/** Tools mounted as bash commands, for `/tools` display. */
 	getToolCommandEntries?: () => Array<{ name: string; summary: string }>;
 	/** Tool command presentation state backed by the canonical tool map. */
@@ -379,6 +432,8 @@ export interface AgentSessionConfig {
 	ttsrManager?: TtsrManager;
 	/** Secret obfuscator for provider and edit content. */
 	obfuscator?: SecretObfuscator;
+	/** Registry and vault lifecycle shared with the SDK's provider and tool boundaries. */
+	secrets?: SessionSecrets;
 	/** Logical owner for retained eval kernels created by this session. */
 	evalKernelOwnerId?: string;
 	/** Async job manager owned and disposed by this session. */
@@ -438,6 +493,8 @@ export interface AgentSessionConfig {
 	resolvePersona?: (name: PersonaStamp, cwd: string) => Promise<AgentDefinition | null>;
 	/** Config problems collected during WATCHDOG.yml discovery. */
 	advisorConfigWarnings?: string[];
+	/** User configuration directory used to rediscover the advisor roster. */
+	advisorConfigDir?: string;
 	/** Disconnect the MCP manager owned by this session during disposal. */
 	disconnectOwnedMcpManager?: () => Promise<void>;
 	/**
@@ -454,10 +511,19 @@ export interface AgentSessionConfig {
 	 * RPC, ACP, SDK and subagent sessions stay unnamed. Default: false.
 	 */
 	autoTitle?: boolean;
+	/**
+	 * The host shows the main session's title (the TUI, RPC and ACP clients), so a
+	 * todo replan may name an untitled session. `autoTitle` implies it. Default: false.
+	 */
+	showsTitle?: boolean;
 }
 
 /** Options for AgentSession.prompt(). */
 export interface PromptOptions {
+	/** The submitted document. The string input is only its routing projection. */
+	richText?: readonly RichTextPart[];
+	/** Original submission time when the host has already displayed the prompt. */
+	submittedAt?: number;
 	/** Whether to expand file-based prompt templates (default: true). */
 	expandPromptTemplates?: boolean;
 	/**
@@ -467,12 +533,14 @@ export interface PromptOptions {
 	 */
 	runCommands?: boolean;
 	/**
-	 * Reject with `PromptDroppedError` when the prompt is dropped before
-	 * reaching the agent, instead of resolving `true` (default: false).
+	 * Reject with `PromptDroppedError` when `prompt()` or `promptCustomMessage()`
+	 * drops the prompt before reaching the agent (default: false).
 	 */
 	throwOnDrop?: boolean;
 	/** Image attachments. */
 	images?: ImageContent[];
+	/** Audio recording attachments. */
+	audios?: AudioContent[];
 	/** Queue behavior while streaming. `"aside"` is non-interrupting — it does not steer/follow-up
 	 *  an in-flight tool batch, injecting at the next step boundary instead (see
 	 *  AgentSession.sendUserMessage's `deliverAs: "aside"`). */
@@ -517,7 +585,7 @@ export interface PromptOptions {
 	 * {@link DroppedPrompt.followUps}. An extension command among them rejects the whole
 	 * prompt before anything is sent.
 	 */
-	followUps?: readonly string[];
+	followUps?: readonly PromptFollowUp[];
 }
 
 /** Payload for {@link AgentSession.setPromptDropped}: a user prompt cancelled
@@ -526,18 +594,31 @@ export interface PromptOptions {
  *  {@link PromptOptions.followUps} is also reported when its setup throws or the
  *  extension command it ran fails, so the follow-ups are never lost with it. */
 export interface DroppedPrompt {
+	/** Original structured draft, when supplied. */
+	richText?: readonly RichTextPart[];
 	/** The prompt exactly as typed, before template/command expansion. */
 	text: string;
 	/** Image attachments submitted with the prompt. */
 	images?: ImageContent[];
+	/** Audio attachments submitted with the prompt. */
+	audios?: AudioContent[];
 	/** Why the session refused it (e.g. the cost cap), for hosts to show beside the restored text; absent for an abort. */
 	reason?: string;
 	/** {@link PromptOptions.followUps} that were never sent, in order. */
-	followUps?: string[];
+	followUps?: PromptFollowUp[];
 }
+
+/** One queued list item: plain SDK input or a complete structured composer draft. */
+export type PromptFollowUp =
+	| string
+	| { text: string; richText: readonly RichTextPart[]; images?: ImageContent[]; audios?: AudioContent[] };
 
 /** Options for AgentSession.followUp(). */
 export interface FollowUpOptions {
+	/** Structured prompt brought back to the editor on dequeue. */
+	richText?: readonly RichTextPart[];
+	/** Audio recording attachments. */
+	audios?: AudioContent[];
 	/** Enqueue as a hidden developer message instead of a user follow-up. */
 	synthetic?: boolean;
 	/** Whether to expand file-based prompt templates (default: true). */
@@ -550,6 +631,10 @@ export interface FollowUpOptions {
 
 /** Options for AgentSession.steer(). */
 export interface SteerOptions {
+	/** Structured prompt brought back to the editor on dequeue. */
+	richText?: readonly RichTextPart[];
+	/** Audio recording attachments. */
+	audios?: AudioContent[];
 	/** Explicit billing/initiator attribution. */
 	attribution?: MessageAttribution;
 	/** Called synchronously with the messages pushed onto the steering queue. See {@link PromptOptions.onPromptQueued}. */
@@ -579,8 +664,9 @@ export interface RoleModelCycleResult {
 	role: string;
 }
 
-import type { ResolvedRoleModel } from "@oh-my-pi/pi-tui/overlays/model-picker";
-export type { ResolvedRoleModel } from "@oh-my-pi/pi-tui/overlays/model-picker";
+import type { ResolvedRoleModel } from "../modes/view-model/overlays/model-picker";
+export type { ResolvedRoleModel } from "../modes/view-model/overlays/model-picker";
+import type { AiuTotals } from "./aiu-billing";
 
 /** Resolvable role models and the currently active index. */
 export interface RoleModelCycle {
@@ -625,6 +711,10 @@ export interface SessionStats {
 		committedCost: number;
 		acuCost: number;
 	};
+	/** Calls whose provider reported no token counts (`Usage.tokensMissing`): `tokens` and `cost` undercount them. */
+	tokensMissingCalls?: number;
+	/** Server-reported AI credits of the session and its subagent tree; absent until a call reported or missed one. */
+	aiu?: AiuTotals;
 	/** Concrete provider-routed model ids with finalized turn counts. */
 	routedModels?: Record<string, number>;
 	/** Failed edits by the engine's `errorKind`. */
@@ -652,7 +742,20 @@ export interface ResetSessionContextResult {
 }
 
 /** Queued user content restored to the editor. */
-export type RestoredQueuedMessage = { text: string; images?: ImageContent[] };
+export type RestoredQueuedMessage = {
+	text: string;
+	richText?: RichText;
+	images?: ImageContent[];
+	audios?: AudioContent[];
+};
+
+/** Queue labels for legacy RPC consumers and exact documents for the editor and dock. */
+export interface QueueSnapshot {
+	steering: readonly string[];
+	followUp: readonly string[];
+	liveSteered: number;
+	richText?: { steering: readonly RichText[]; followUp: readonly RichText[] };
+}
 
 /** A queued message the dequeue key took back, tagged with the queue it left so the editor can restore its delivery. */
 export type DequeuedMessage = RestoredQueuedMessage & { queue: "steering" | "followUp" };

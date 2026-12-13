@@ -11,7 +11,7 @@
  */
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import { SelectorController } from "@oh-my-pi/pi-coding-agent/modes/controllers/selector-controller";
-import { initTheme } from "@oh-my-pi/pi-tui/theme";
+import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
 
 beforeAll(() => {
@@ -37,6 +37,9 @@ function createHandle(opts?: { newCwd?: string }) {
 		clearTransientSessionUi: vi.fn(),
 		prepareSessionSwitch: vi.fn(async () => {}),
 		resetObserverRegistry: vi.fn(),
+		unfocusSession: vi.fn(async () => {}),
+		eventController: { resetTranscriptAnchors: vi.fn() },
+		showWarning: vi.fn(),
 		settings: { flush: vi.fn(async () => {}) },
 		session: {
 			switchSession,
@@ -92,7 +95,7 @@ describe("SelectorController.handleResumeSession — UI contract", () => {
 
 		await controller.handleResumeSession("/tmp/original-project/sessions/session.jsonl");
 
-		expect(showStatus).toHaveBeenCalledWith("Resumed session");
+		expect(showStatus).toHaveBeenCalledWith("Resumed session", expect.anything());
 	});
 
 	it("calls applyCwdChange and shows path in status when cwd changes", async () => {

@@ -26,7 +26,7 @@ import {
 	type PerCallModelGrants,
 } from "@oh-my-pi/pi-coding-agent/task/model-approval";
 import { cfgTaskPerCallModelAllow, perCallModelEnabled } from "@oh-my-pi/pi-coding-agent/task/settings";
-import type { AgentSource } from "@oh-my-pi/pi-tui/tools/task";
+import type { AgentSource } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { YAML } from "bun";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "../helpers/settings-test-state";
 
@@ -80,7 +80,6 @@ function approved(
 }
 
 interface Row {
-	name: string;
 	settings?: Record<string, unknown>;
 	agentSource?: AgentSource;
 	agentModel?: string[];
@@ -90,173 +89,79 @@ interface Row {
 	unavailable?: Model;
 	/** Settings injected by a subagent overlay on top of `settings`. */
 	overlay?: Record<string, unknown>;
-	approved: boolean;
 }
 
-const rows: Row[] = [
-	{ name: "nothing configured", approved: false },
-	{ name: "configured chat role value", settings: { modelRoles: { review: "mock/target" } }, approved: true },
-	{ name: "role value with a level", settings: { modelRoles: { review: "mock/target:high" } }, approved: true },
-	{
-		name: "one candidate of a role list",
-		settings: { modelRoles: { review: "mock/other,mock/target" } },
-		approved: true,
-	},
+/** Row whose operator settings set the `review` role to `review`, plus `extra` settings. */
+const review = (value: string, extra: Record<string, unknown> = {}, row: Row = {}): Row => ({
+	...row,
+	settings: { modelRoles: { review: value }, ...extra },
+});
+const allow = (...entries: string[]) => ({ "task.perCallModelAllow": entries });
+const userAgent = (row: Row = {}): Row => ({ agentSource: "user", agentModel: ["mock/target"], ...row });
+const PINNED = "openrouter/anthropic/claude-sonnet-4.5@anthropic";
+const LOW = "nanogpt/nanogpt/coding-router:low";
+
+const SONNET = "openrouter/anthropic/claude-sonnet-4.5";
+const rows: Array<[string, boolean, Row?]> = [
+	["nothing configured", false],
+	["configured chat role value", true, review("mock/target")],
+	["role value with a level", true, review("mock/target:high")],
+	["one candidate of a role list", true, review("mock/other,mock/target")],
 	// Globs route a role but never grant: the operator must name each per-call model.
-	{ name: "a provider glob role value", settings: { modelRoles: { review: "mock/*" } }, approved: false },
-	{ name: "a bare-id glob role value", settings: { modelRoles: { review: "tar?et" } }, approved: false },
-	{ name: "a glob agent frontmatter model", agentSource: "bundled", agentModel: ["mock/*"], approved: false },
-	{ name: "non-chat role value", settings: { modelRoles: { image: "mock/target" } }, approved: false },
-	{ name: "role alias is not expanded into defaults", settings: { modelRoles: { review: "@smol" } }, approved: false },
-	{ name: "bare * is @default, not a glob", settings: { modelRoles: { review: "*" } }, approved: false },
-	{ name: "parent's live model", parentModelPattern: "mock/target", approved: true },
-	{ name: "bundled agent frontmatter", agentSource: "bundled", agentModel: ["mock/target"], approved: true },
-	{ name: "user agent frontmatter", agentSource: "user", agentModel: ["mock/target"], approved: true },
-	{ name: "project agent frontmatter", agentSource: "project", agentModel: ["mock/target"], approved: false },
-	{
-		name: "removed agent's frontmatter",
-		agentSource: "user",
-		agentModel: ["mock/target"],
-		agentRemoved: true,
-		approved: false,
-	},
-	{
-		name: "disabled agent's frontmatter",
-		settings: { "task.disabledAgents": ["worker"] },
-		agentSource: "user",
-		agentModel: ["mock/target"],
-		approved: false,
-	},
-	{
-		name: "agent override entry is not a grant",
-		settings: { "task.agentModelOverrides": { worker: "mock/target" } },
-		approved: false,
-	},
-	{
-		name: "retry fallback chain entry is not a grant",
-		settings: { modelRoles: { review: "mock/other" }, "retry.fallbackChains": { review: ["mock/target"] } },
-		approved: false,
-	},
-	{
-		name: "allowlist narrows a granted model",
-		settings: { modelRoles: { review: "mock/target" }, "task.perCallModelAllow": ["mock/other"] },
-		approved: false,
-	},
-	{
-		name: "the allowlist never expands a glob",
-		settings: { modelRoles: { review: "mock/target" }, "task.perCallModelAllow": ["mock/*"] },
-		approved: false,
-	},
-	{
-		name: "the allowlist trims literal entries",
-		settings: { modelRoles: { review: "mock/target" }, "task.perCallModelAllow": [" mock/target "] },
-		approved: true,
-	},
-	{ name: "allowlist alone grants nothing", settings: { "task.perCallModelAllow": ["mock/target"] }, approved: false },
-	{
-		name: "brackets in a literal id are not a glob",
-		settings: { modelRoles: { review: "mock/glm[1m]" } },
-		model: bracketed,
-		approved: true,
-	},
-	{
-		name: "an unavailable bracketed literal never becomes a glob",
-		settings: { modelRoles: { review: "mock/glm[1m]" } },
-		unavailable: bracketed,
-		model: bracketImposter,
-		approved: false,
-	},
-	{
-		name: "a non-chat model never qualifies",
-		settings: { modelRoles: { review: "mock/painter" } },
-		model: image,
-		approved: false,
-	},
-	{
-		name: "an upstream-pinned role does not grant the unpinned model",
-		settings: { modelRoles: { review: "openrouter/anthropic/claude-sonnet-4.5@anthropic" } },
-		model: sonnet,
-		approved: false,
-	},
-	{
-		name: "an upstream-pinned role grants its pinned route",
-		settings: { modelRoles: { review: "openrouter/anthropic/claude-sonnet-4.5@anthropic" } },
-		model: pinnedSonnet,
-		approved: true,
-	},
-	{
-		name: "an unpinned role does not grant a pinned route",
-		settings: { modelRoles: { review: "openrouter/anthropic/claude-sonnet-4.5" } },
-		model: pinnedSonnet,
-		approved: false,
-	},
-	{
-		name: "the allowlist keeps an upstream pin",
-		settings: {
-			modelRoles: { review: "openrouter/anthropic/claude-sonnet-4.5" },
-			"task.perCallModelAllow": ["openrouter/anthropic/claude-sonnet-4.5@anthropic"],
-		},
-		model: sonnet,
-		approved: false,
-	},
-	{
-		name: "a role naming a catalog id with a level-shaped suffix grants that id",
-		settings: { modelRoles: { review: "nanogpt/nanogpt/coding-router:low" } },
-		model: codingRouterLow,
-		approved: true,
-	},
-	{
-		name: "an unavailable literal with a level-shaped suffix never grants the base id",
-		settings: { modelRoles: { review: "nanogpt/nanogpt/coding-router:low" } },
-		unavailable: codingRouterLow,
-		model: codingRouter,
-		approved: false,
-	},
-	{
-		name: "an unavailable bare literal with a level-shaped suffix never grants the base id",
-		settings: { modelRoles: { review: "nanogpt/coding-router:low" } },
-		unavailable: codingRouterLow,
-		model: codingRouter,
-		approved: false,
-	},
-	{
-		name: "an allowlisted catalog id with a level-shaped suffix admits that id",
-		settings: {
-			modelRoles: { review: "nanogpt/nanogpt/coding-router:low" },
-			"task.perCallModelAllow": ["nanogpt/nanogpt/coding-router:low"],
-		},
-		model: codingRouterLow,
-		approved: true,
-	},
-	{
-		name: "a configured Factory chat role grants its model like any other provider",
-		settings: { modelRoles: { review: "factory-droid/claude-fable-5" } },
-		model: droidFable,
-		approved: true,
-	},
-	{
-		name: "a subagent overlay's injected role never grants",
-		overlay: { modelRoles: { advisor: "mock/target" } },
-		approved: false,
-	},
-	{
-		name: "a role the operator set still grants through a child overlay",
-		settings: { modelRoles: { review: "mock/target" } },
-		overlay: { modelRoles: { advisor: "mock/other" } },
-		approved: true,
-	},
-	{
-		name: "a subagent overlay's allowlist narrows the operator's grants",
-		settings: { modelRoles: { review: "mock/target" } },
-		overlay: { "task.perCallModelAllow": ["mock/other"] },
-		approved: false,
-	},
-	{
-		name: "a subagent overlay's allowlist cannot replace the operator's",
-		settings: { modelRoles: { review: "mock/target" }, "task.perCallModelAllow": ["mock/other"] },
-		overlay: { "task.perCallModelAllow": ["mock/target"] },
-		approved: false,
-	},
+	["a provider glob role value", false, review("mock/*")],
+	["a bare-id glob role value", false, review("tar?et")],
+	["a glob agent frontmatter model", false, { agentSource: "bundled", agentModel: ["mock/*"] }],
+	["non-chat role value", false, { settings: { modelRoles: { image: "mock/target" } } }],
+	["role alias is not expanded into defaults", false, review("@smol")],
+	["bare * is @default, not a glob", false, review("*")],
+	["parent's live model", true, { parentModelPattern: "mock/target" }],
+	["bundled agent frontmatter", true, userAgent({ agentSource: "bundled" })],
+	["user agent frontmatter", true, userAgent()],
+	["project agent frontmatter", false, userAgent({ agentSource: "project" })],
+	["removed agent's frontmatter", false, userAgent({ agentRemoved: true })],
+	["disabled agent's frontmatter", false, userAgent({ settings: { "task.disabledAgents": ["worker"] } })],
+	["agent override entry", false, { settings: { "task.agentModelOverrides": { worker: "mock/target" } } }],
+	["retry fallback chain entry", false, review("mock/other", { "retry.fallbackChains": { review: ["mock/target"] } })],
+	["allowlist narrows a granted model", false, review("mock/target", allow("mock/other"))],
+	["the allowlist never expands a glob", false, review("mock/target", allow("mock/*"))],
+	["the allowlist trims literal entries", true, review("mock/target", allow(" mock/target "))],
+	["allowlist alone grants nothing", false, { settings: allow("mock/target") }],
+	["brackets in a literal id are not a glob", true, review("mock/glm[1m]", {}, { model: bracketed })],
+	[
+		"unavailable bracketed literal",
+		false,
+		review("mock/glm[1m]", {}, { unavailable: bracketed, model: bracketImposter }),
+	],
+	["a non-chat model never qualifies", false, review("mock/painter", {}, { model: image })],
+	["upstream-pinned role vs the unpinned model", false, review(PINNED, {}, { model: sonnet })],
+	["upstream-pinned role vs its pinned route", true, review(PINNED, {}, { model: pinnedSonnet })],
+	["unpinned role vs a pinned route", false, review(SONNET, {}, { model: pinnedSonnet })],
+	["the allowlist keeps an upstream pin", false, review(SONNET, allow(PINNED), { model: sonnet })],
+	["catalog id with a level-shaped suffix", true, review(LOW, {}, { model: codingRouterLow })],
+	[
+		"unavailable level-suffixed literal",
+		false,
+		review(LOW, {}, { unavailable: codingRouterLow, model: codingRouter }),
+	],
+	[
+		"unavailable bare level-suffixed literal",
+		false,
+		review("nanogpt/coding-router:low", {}, { unavailable: codingRouterLow, model: codingRouter }),
+	],
+	["allowlisted level-suffixed catalog id", true, review(LOW, allow(LOW), { model: codingRouterLow })],
+	["a Factory chat role", true, review("factory-droid/claude-fable-5", {}, { model: droidFable })],
+	["a subagent overlay's injected role", false, { overlay: { modelRoles: { advisor: "mock/target" } } }],
+	[
+		"operator role through a child overlay",
+		true,
+		review("mock/target", {}, { overlay: { modelRoles: { advisor: "x/y" } } }),
+	],
+	["a subagent overlay's allowlist narrows", false, review("mock/target", {}, { overlay: allow("mock/other") })],
+	[
+		"overlay allowlist cannot replace the operator's",
+		false,
+		review("mock/target", allow("mock/other"), { overlay: allow("mock/target") }),
+	],
 ];
 
 describe("per-call model advertisement", () => {
@@ -321,22 +226,16 @@ describe("per-call model advertisement", () => {
 		expect(getPerCallModelAdvertisement(settings, undefined, modelRegistry).roles).toEqual([]);
 	});
 
-	it("withholds the own-model clause when the parent's routing cannot be written as one selector", () => {
-		const settings = Settings.isolated({ modelRoles: { smol: "mock/target" } });
-		const multiRoute = {
-			...sonnet,
-			compat: { ...sonnet.compat, openRouterRouting: { only: ["anthropic", "google-vertex"] } },
-		} as Model;
-		expect(getPerCallModelAdvertisement(settings, multiRoute).parentModelWithheld).toBe(true);
-		expect(getPerCallModelAdvertisement(settings, sonnet).parentModelWithheld).toBe(false);
-		expect(getPerCallModelAdvertisement(settings).parentModelWithheld).toBe(false);
-	});
-
-	it("withholds the own-model clause when a non-empty allowlist does not list the parent's model", () => {
-		const listed = Settings.isolated({ "task.perCallModelAllow": ["openrouter/anthropic/claude-sonnet-4.5"] });
-		const unlisted = Settings.isolated({ "task.perCallModelAllow": ["mock/target"] });
-		expect(getPerCallModelAdvertisement(listed, sonnet).parentModelWithheld).toBe(false);
-		expect(getPerCallModelAdvertisement(unlisted, sonnet).parentModelWithheld).toBe(true);
+	it("withholds the own-model clause for unrepresentable routing or a parent the allowlist omits", () => {
+		const withheld = (settings: Record<string, unknown>, model?: Model) =>
+			getPerCallModelAdvertisement(Settings.isolated(settings), model).parentModelWithheld;
+		const routing = { only: ["anthropic", "google-vertex"] };
+		const multiRoute = { ...sonnet, compat: { ...sonnet.compat, openRouterRouting: routing } } as Model;
+		expect(withheld({ modelRoles: { smol: "mock/target" } }, multiRoute)).toBe(true);
+		expect(withheld({ modelRoles: { smol: "mock/target" } }, sonnet)).toBe(false);
+		expect(withheld({ modelRoles: { smol: "mock/target" } })).toBe(false);
+		expect(withheld(allow("openrouter/anthropic/claude-sonnet-4.5"), sonnet)).toBe(false);
+		expect(withheld(allow("mock/target"), sonnet)).toBe(true);
 	});
 
 	it("reads live grant authority: derived settings never grant, host overlays do", () => {
@@ -412,6 +311,7 @@ describe("per-call model advertisement", () => {
 			clearMemoryPromotionSnapshot: () => {},
 			captureMemoryPromotionSnapshot: () => {},
 			emitNotice: () => {},
+			mcpStartupMount: () => false,
 			notifyCommandMetadataChanged: () => {},
 			localProtocolOptions: () => ({}),
 			evalPreludes: () => [],
@@ -481,20 +381,19 @@ describe("per-call model advertisement", () => {
 });
 
 describe("per-call model grants", () => {
-	it.each(rows)("$name", row => {
+	it.each(rows)("%s → %p", (_name, expected, row = {}) => {
+		const settings = Settings.isolated(row.settings ?? {});
+		const { agentSource, agentModel, agentRemoved, parentModelPattern } = row;
 		const grants: PerCallModelGrants = {
-			settings: row.overlay
-				? Settings.isolated(row.settings ?? {}).overlay(row.overlay, { derived: true })
-				: Settings.isolated(row.settings ?? {}),
+			settings: row.overlay ? settings.overlay(row.overlay, { derived: true }) : settings,
 			agentName: "worker",
-			agentSource: row.agentSource,
-			agentModel: row.agentModel,
-			agentRemoved: row.agentRemoved,
-			parentModelPattern: row.parentModelPattern,
+			agentSource,
+			agentModel,
+			agentRemoved,
+			parentModelPattern,
 		};
 		const available = chat.filter(model => model !== row.unavailable);
-		const modelRegistry = { ...registry, getAvailable: () => available };
-		expect(approved(row.model ?? target, grants, modelRegistry)).toBe(row.approved);
+		expect(approved(row.model ?? target, grants, { ...registry, getAvailable: () => available })).toBe(expected);
 	});
 
 	it("a role removed from the operator's settings stops granting even when a child snapshotted it", () => {
@@ -584,7 +483,7 @@ describe("per-call model grants", () => {
 	});
 
 	it("rejects a non-string task.perCallModelAllow entry from a config file and a runtime write", async () => {
-		const tempDir = TempDir.createSync("@pi-per-call-allow-");
+		const tempDir = TempDir.createSync("pi-per-call-allow-");
 		try {
 			const overlay = tempDir.join("overlay.yml");
 			await Bun.write(overlay, "task:\n  perCallModelAllow:\n    - mock/target\n    - 42\n");
@@ -609,7 +508,7 @@ describe("project settings and per-call grants", () => {
 
 	beforeEach(() => {
 		state = beginSettingsTest();
-		tempDir = TempDir.createSync("@pi-per-call-project-");
+		tempDir = TempDir.createSync("pi-per-call-project-");
 		agentDir = tempDir.join("agent");
 		project = tempDir.join("repo");
 		for (const dir of [agentDir, project]) fs.mkdirSync(dir, { recursive: true });

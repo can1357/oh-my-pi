@@ -1,22 +1,6 @@
-/**
- * Regression test: a server that declares the `resources` capability but does
- * NOT implement the optional `resources/templates/list` method answers with
- * JSON-RPC -32601 ("Method not found"). Before the fix, `listResourceTemplates`
- * rethrew that error, which made `MCPManager`'s
- * `Promise.all([listResources, listResourceTemplates])` reject and discard the
- * server's concrete resources too (the jcodemunch/jdocmunch bug).
- *
- * Contract this test defends: a missing templates method is treated as "no
- * templates" (returns []), so resources still load; any OTHER error from
- * `resources/templates/list` still propagates. A handshake-era server gets
- * that treatment inside the MCP host; a 2026-07-28 server's -32601 reaches the
- * session, which is what the scripted host plays here.
- */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import * as fs from "node:fs";
-import * as os from "node:os";
+import { afterEach, describe, expect, it } from "bun:test";
 import * as path from "node:path";
-import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 import {
 	connectToServer,
 	disconnectServer,
@@ -31,7 +15,6 @@ import { rejectionOf } from "./helpers/rejection";
 import { FakeHost } from "./mcp-host/link-fake-host";
 
 const FIXTURE_PATH = path.join(import.meta.dir, "fixtures", "resources-no-templates-mcp.ts");
-const BUN_EXEC = process.execPath;
 
 const TEMPLATES = "resources/templates/list";
 
@@ -92,66 +75,27 @@ describe("listResourceTemplates -32601 handling", () => {
 	});
 });
 
-describe("MCPManager loads resources for a templates-less server", () => {
-	let workDir: string;
-
-	beforeEach(() => {
-		workDir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-mcp-templates-"));
-	});
-
-	afterEach(async () => {
-		await disposeLocalMcpHost();
-		removeSyncWithRetries(workDir);
-	});
-
-	it("keeps concrete resources when resources/templates/list is unimplemented", async () => {
-		const manager = new MCPManager(workDir);
-		const config: MCPStdioServerConfig = {
+it.each([undefined, "-32603"])(
+	"keeps concrete resources on templates list error %s",
+	async errorCode => {
+		await using dir = await TempDir.create("omp-mcp-templates-");
+		const manager = new MCPManager(dir.path());
+		const docs: MCPStdioServerConfig = {
 			type: "stdio",
-			command: BUN_EXEC,
+			command: process.execPath,
 			args: [FIXTURE_PATH],
+			env: errorCode ? { FIXTURE_TEMPLATES_ERROR_CODE: errorCode } : undefined,
 		};
-
 		try {
-			// A zero startup window waits for the fresh fixture to connect.
-			await manager.connectServers({ docs: config }, {}, undefined, 0);
+			await manager.connectServers({ docs }, {}, undefined, 0);
 			await manager.ensureServerResources("docs");
 			const resources = manager.getServerResources("docs");
-
-			expect(resources).toBeDefined();
-			// The -32601 from templates/list must NOT discard the concrete resources.
-			expect(resources?.resources.map(r => r.uri).sort()).toEqual([...RESOURCE_URIS].sort());
-			// Templates are treated as empty, not an error.
+			expect(resources?.resources.map(resource => resource.uri).sort()).toEqual([...RESOURCE_URIS].sort());
 			expect(resources?.templates).toEqual([]);
 		} finally {
 			await manager.disconnectAll();
+			await disposeLocalMcpHost();
 		}
-	}, 20_000);
-
-	it("keeps concrete resources when resources/templates/list fails outright", async () => {
-		const manager = new MCPManager(workDir);
-		const config: MCPStdioServerConfig = {
-			type: "stdio",
-			command: BUN_EXEC,
-			args: [FIXTURE_PATH],
-			// Fixture answers resources/templates/list with -32603 instead of
-			// -32601 — a hard failure, not "method not found".
-			env: { FIXTURE_TEMPLATES_ERROR_CODE: "-32603" },
-		};
-
-		try {
-			// A zero startup window waits for the fresh fixture to connect.
-			await manager.connectServers({ docs: config }, {}, undefined, 0);
-			await manager.ensureServerResources("docs");
-			const resources = manager.getServerResources("docs");
-
-			expect(resources).toBeDefined();
-			// The still-in-flight resources/list result must not be discarded.
-			expect(resources?.resources.map(r => r.uri).sort()).toEqual([...RESOURCE_URIS].sort());
-			// Templates listing failed; treated as none until a later refresh.
-			expect(resources?.templates).toEqual([]);
-		} finally {
-			await manager.disconnectAll();
-		}
-	}, 20_000);
-});
+	},
+	20_000,
+);

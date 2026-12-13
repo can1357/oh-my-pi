@@ -1,15 +1,6 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
-import * as fs from "node:fs/promises";
-import * as os from "node:os";
-import * as path from "node:path";
-import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { EditTool } from "@oh-my-pi/pi-coding-agent/edit";
-import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
-import type { ReadToolDetails } from "@oh-my-pi/pi-tui/tools/read";
-import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
-import { parseCpuProfile, renderCpuProfile } from "@oh-my-pi/pi-coding-agent/utils/cpuprofile";
-import { removeWithRetries } from "@oh-my-pi/pi-utils";
+import { describe, expect, it } from "bun:test";
+import { cpuProfileToFolded, parseCpuProfile, renderCpuProfile } from "@oh-my-pi/pi-coding-agent/utils/cpuprofile";
+import { testProfileReads } from "./helpers/Ucodingagen27";
 
 function frame(functionName: string, url?: string, lineNumber?: number) {
 	return { functionName, url, lineNumber };
@@ -105,81 +96,53 @@ describe("renderCpuProfile", () => {
 	});
 });
 
-describe("read tool .cpuprofile dispatch", () => {
-	let tmpDir: string;
-
-	beforeEach(async () => {
-		tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "cpuprofile-test-"));
+// Regression: JSC names RegExp frames by their source, and the secrets redaction pattern embeds secret values.
+describe("RegExp frames", () => {
+	const secret = "sk_live_0123456789abcdef";
+	const profile = JSON.stringify({
+		nodes: [
+			{ id: 1, callFrame: frame("(root)"), children: [2] },
+			{ id: 2, callFrame: frame("redact", "file:///work/app/src/secrets.ts", 4), children: [3] },
+			{ id: 3, callFrame: frame(`/${secret}|ghp_[A-Za-z0-9]+/g`, ""), children: [] },
+		],
+		startTime: 0,
+		endTime: 10_000,
+		samples: Array<number>(10).fill(3),
+		timeDeltas: Array<number>(10).fill(1_000),
 	});
 
-	afterEach(async () => {
-		await removeWithRetries(tmpDir);
+	it("render as (regexp) under their caller, never by source", () => {
+		const rendered = renderCpuProfile(profile)!;
+		expect(rendered).toContain("(regexp)");
+		expect(rendered).not.toContain(secret);
+		expect(cpuProfileToFolded(profile)).toBe("redact (…/app/src/secrets.ts:5);(regexp) 10000\n");
 	});
+});
 
-	function createSession(cwd: string): ToolSession {
-		return {
-			cwd,
-			hasUI: false,
-			getSessionFile: () => path.join(cwd, "session.jsonl"),
-			getSessionSpawns: () => "*",
-			getArtifactsDir: () => path.join(cwd, "artifacts"),
-			allocateOutputArtifact: async () => ({ id: "artifact-1", path: path.join(cwd, "artifact-1.log") }),
-			settings: Settings.isolated({ "edit.mode": "hashline" }),
-		};
-	}
-
-	function textOutput(result: AgentToolResult<ReadToolDetails>): string {
-		return result.content
-			.filter(c => c.type === "text")
-			.map(c => c.text)
-			.join("\n");
-	}
-
-	it("summarizes CPU profiles, with :raw as the verbatim escape hatch", async () => {
-		const filePath = path.join(tmpDir, "app.cpuprofile");
-		await fs.writeFile(filePath, FIXTURE);
-
-		const tool = new ReadTool(createSession(tmpDir));
-		const summary = textOutput(await tool.execute("read-cpuprofile", { path: filePath }));
-		expect(summary).toContain("V8 CPU profile");
-		expect(summary).toContain("layout (…/app/src/render.ts:6) [recursive ×2]");
-		expect(summary).not.toContain('"timeDeltas"');
-		// The summary is not the file's text, so it must not carry the file's snapshot header.
-		expect(summary).not.toMatch(/#[0-9A-F]{4}\]/);
-
-		const raw = textOutput(await tool.execute("read-cpuprofile-raw", { path: `${filePath}:raw` }));
-		expect(raw).toContain('"timeDeltas"');
-	});
-
-	it("reads line ranges and tails from the profile JSON itself, with a snapshot tag edits accept", async () => {
-		const filePath = path.join(tmpDir, "app.cpuprofile");
-		await fs.writeFile(filePath, JSON.stringify(FIXTURE_PROFILE, null, "\t"));
-		const session = createSession(tmpDir);
-
-		const range = textOutput(
-			await new ReadTool(session).execute("read-cpuprofile-range", { path: "app.cpuprofile:2-2" }),
+describe("cpuProfileToFolded", () => {
+	it("emits one root-to-leaf stack per sampled node, in self µs, without (root) or idle", () => {
+		const main = "main (…/app/src/index.ts:10)";
+		const render = "render (…/app/src/render.ts:2)";
+		const layout = "layout (…/app/src/render.ts:6)";
+		expect(cpuProfileToFolded(FIXTURE)?.trimEnd().split("\n").sort()).toEqual(
+			[
+				`${main} 2000`,
+				`${main};${render} 5000`,
+				`${main};${render};${layout} 30000`,
+				`${main};${render};${layout};${layout} 20000`,
+				`${main};parse (…/app/src/parse.ts:4) 25000`,
+				"(garbage collector) 3000",
+			].sort(),
 		);
-		expect(range).toContain('2:\t"nodes": [');
-		expect(range).not.toContain("V8 CPU profile");
-		const tail = textOutput(
-			await new ReadTool(session).execute("read-cpuprofile-tail", { path: "app.cpuprofile:-1" }),
-		);
-		expect(tail).toMatch(/^\d+:\}$/m);
-
-		const tag = /^\[app\.cpuprofile#([0-9A-F]{4})\]/.exec(range)?.[1];
-		expect(tag).toBeDefined();
-		await new EditTool(session).execute("edit-cpuprofile-range", {
-			input: `[app.cpuprofile#${tag}]\nPUT 2.=2:\n+\t"nodes" : [\n`,
-		});
-		expect((await fs.readFile(filePath, "utf8")).split("\n")[1]).toBe('\t"nodes" : [');
+		expect(cpuProfileToFolded("not json")).toBeNull();
 	});
+});
 
-	it("falls back to plain text when a .cpuprofile file is not a V8 profile", async () => {
-		const filePath = path.join(tmpDir, "notes.cpuprofile");
-		await fs.writeFile(filePath, "these are just notes\nsecond line\n");
-
-		const tool = new ReadTool(createSession(tmpDir));
-		const output = textOutput(await tool.execute("read-notes", { path: filePath }));
-		expect(output).toContain("these are just notes");
-	});
+testProfileReads({
+	name: "app.cpuprofile",
+	input: JSON.stringify(FIXTURE_PROFILE, null, "\t"),
+	summary: "V8 CPU profile",
+	symbol: "layout (…/app/src/render.ts:6) [recursive ×2]",
+	rawMarker: '"timeDeltas"',
+	edit: { row: 2, before: '\t"nodes": [', replacement: '\t"nodes" : [', tail: /^\d+:\}$/m },
 });

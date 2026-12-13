@@ -1,6 +1,4 @@
-import { afterEach, describe, expect, it } from "bun:test";
-import * as os from "node:os";
-import * as path from "node:path";
+import { describe, expect, it } from "bun:test";
 import * as vm from "node:vm";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool } from "@oh-my-pi/pi-agent-core";
@@ -14,7 +12,7 @@ import {
 	mcpNamespaceValue,
 } from "@oh-my-pi/pi-coding-agent/mcp/eval-namespaces";
 import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
-import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
+import { TempDir } from "@oh-my-pi/pi-utils";
 
 function mcpTool(server: string, tool: string, description = `${tool} on ${server}`): AgentTool {
 	// A registry entry carries its MCP route beside the AgentTool fields.
@@ -65,15 +63,9 @@ describe("groupMCPNamespaces", () => {
 });
 
 describe("MCPEvalNamespaceCatalog", () => {
-	const dirs: string[] = [];
-	afterEach(() => {
-		for (const dir of dirs.splice(0)) removeSyncWithRetries(dir);
-	});
-
 	it("lists a namespace without a hint until generated, then reuses the cached hint", async () => {
-		const dir = path.join(os.tmpdir(), `mcp-eval-ns-${Snowflake.next()}`);
-		dirs.push(dir);
-		const store = SkillDescriptionStore.open(path.join(dir, "hints.db"));
+		using temp = TempDir.createSync("mcp-eval-ns-");
+		const store = SkillDescriptionStore.open(temp.join("hints.db"));
 		try {
 			const requests: string[] = [];
 			const compress = {
@@ -102,9 +94,8 @@ describe("MCPEvalNamespaceCatalog", () => {
 	});
 
 	it("names the MCP server, not its namespace, in the activity shown while a hint is generated", async () => {
-		const dir = path.join(os.tmpdir(), `mcp-eval-ns-${Snowflake.next()}`);
-		dirs.push(dir);
-		const store = SkillDescriptionStore.open(path.join(dir, "hints.db"));
+		using temp = TempDir.createSync("mcp-eval-ns-");
+		const store = SkillDescriptionStore.open(temp.join("hints.db"));
 		const seen: DownloadActivity[] = [];
 		const stop = onDownloadActivity(activity => seen.push(activity));
 		try {
@@ -146,56 +137,32 @@ describe("MCPEvalNamespaceCatalog", () => {
 });
 
 describe("mcpNamespaceValue", () => {
-	const dirs: string[] = [];
-	afterEach(() => {
-		for (const dir of dirs.splice(0)) removeSyncWithRetries(dir);
-	});
-	const localOptions = () => {
-		const dir = path.join(os.tmpdir(), `mcp-eval-ns-local-${Snowflake.next()}`);
-		dirs.push(dir);
-		return { getArtifactsDir: () => dir, getSessionId: () => "session" };
-	};
+	const localOptions = (dir: string) => ({ getArtifactsDir: () => dir, getSessionId: () => "session" });
+	const value = (result: Parameters<typeof mcpNamespaceValue>[1], local = localOptions("/tmp")) =>
+		mcpNamespaceValue("github.shot", result, local);
 
-	it("keeps text-only and structured-only results bare", async () => {
-		const local = localOptions();
-		expect(await mcpNamespaceValue("github.search", { content: [{ type: "text", text: "plain" }] }, local)).toBe(
-			"plain",
-		);
+	it("preserves raw text alongside structured data, leaving single-kind results bare", async () => {
+		const text = (text: string) => ({ type: "text" as const, text });
+		const structured = { hits: 2 };
+		expect(await value({ content: [text("plain")] })).toBe("plain");
 		expect(
-			await mcpNamespaceValue(
-				"github.search",
-				{
-					content: [{ type: "text", text: '{"hits":2}' }],
-					details: { rawContent: [], structuredContent: { hits: 2 } },
-				},
-				local,
-			),
-		).toEqual({ hits: 2 });
-	});
-
-	it("preserves every server text block alongside a structured summary", async () => {
-		const value = await mcpNamespaceValue(
-			"roblox_studio.script_grep",
-			{
-				content: [{ type: "text", text: "model-facing summary" }],
-				details: {
-					rawContent: [
-						{ type: "text", text: "Player:4: local speed = 16" },
-						{ type: "text", text: "Camera:9: local speed = 8" },
-					],
-					structuredContent: { count: 2 },
-				},
-			},
-			localOptions(),
-		);
-		expect(value).toEqual({
-			text: "Player:4: local speed = 16\n\nCamera:9: local speed = 8",
-			structured: { count: 2 },
+			await value({ content: [text('{"hits":2}')], details: { rawContent: [], structuredContent: structured } }),
+		).toEqual(structured);
+		const rawContent = [text("Player:4: local speed = 16"), text("Camera:9: local speed = 8")];
+		expect(
+			await value({
+				content: [text("model-facing summary")],
+				details: { rawContent, structuredContent: structured },
+			}),
+		).toEqual({
+			text: rawContent.map(block => block.text).join("\n\n"),
+			structured,
 		});
 	});
 
 	it("saves images and binary resources under local:// and maps resource links", async () => {
-		const local = localOptions();
+		using temp = TempDir.createSync("mcp-eval-ns-local-");
+		const local = localOptions(temp.path());
 		const png = Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString("base64");
 		const value = await mcpNamespaceValue(
 			"github.shot",
@@ -233,7 +200,7 @@ describe("mcpNamespaceValue", () => {
 			mcpNamespaceValue(
 				"github.search",
 				{ content: [{ type: "text", text: "Error: rate limited" }], details: { isError: true }, isError: true },
-				localOptions(),
+				localOptions("/tmp"),
 			),
 		).rejects.toThrow("Error: rate limited");
 	});

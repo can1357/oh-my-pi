@@ -4,9 +4,10 @@ import * as db from "@oh-my-pi/omp-stats/db";
 import { refreshRollups } from "@oh-my-pi/omp-stats/rollup";
 import type { MessageStats } from "@oh-my-pi/omp-stats/types";
 import { getStatsDbPath } from "@oh-my-pi/pi-utils";
+import { whileLocked, withBusyTimeout } from "./helpers/open-lock";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-open-lock-");
+installStatsTestIsolation("pi-stats-open-lock-");
 
 function request(entryId: string, timestamp: number): MessageStats {
 	return {
@@ -31,19 +32,6 @@ function request(entryId: string, timestamp: number): MessageStats {
 		},
 		agentType: "main",
 	};
-}
-
-/** Hold the write lock from another connection while `fn` runs. */
-async function whileLocked<T>(fn: () => Promise<T> | T): Promise<T> {
-	const writer = new Database(getStatsDbPath());
-	writer.run("BEGIN IMMEDIATE");
-	writer.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('open-lock-test', 'held')");
-	try {
-		return await fn();
-	} finally {
-		writer.run("ROLLBACK");
-		writer.close();
-	}
 }
 
 /** Run `fn` in a whole-hour timezone, where daily activity reads the hourly rollup. */
@@ -88,40 +76,70 @@ describe("opening the stats database", () => {
 		expect(points?.reduce((sum, point) => sum + point.requests, 0)).toBe(2);
 	}, 20_000);
 
-	it("reads the raw rows when the stored rollup was built under another version", async () => {
-		await inUtc(async () => {
-			await db.initDb();
-			const timestamp = Date.now() - 60 * 60_000;
-			db.insertMessageStats([request("a", timestamp), request("b", timestamp + 1)]);
-			await refreshRollups();
-			db.closeDb();
-			// Another build's rollup: same columns, other fact definitions. Only a
-			// writable open rebuilds it, which the read-only paint never does.
-			const other = new Database(getStatsDbPath());
-			other.run("UPDATE message_rollup SET requests = requests * 10");
-			other.run("UPDATE meta SET value = 'other' WHERE key = 'rollup_version'");
-			other.close();
-			const points = db.readDailyActivity();
-			expect(points?.reduce((sum, point) => sum + point.requests, 0)).toBe(2);
-		});
-	}, 20_000);
-
-	it("reads the raw rows of a database written before the hourly rollup", async () => {
-		await inUtc(async () => {
-			await db.initDb();
-			db.insertMessageStats([request("a", Date.now() - 60 * 60_000)]);
-			db.closeDb();
-			const legacy = new Database(getStatsDbPath());
-			legacy.run("DROP TABLE message_rollup");
-			legacy.run("DROP TABLE rollup_dirty");
-			legacy.run("DELETE FROM meta WHERE key = 'rollup_version'");
-			legacy.close();
-			const points = db.readDailyActivity();
-			expect(points?.reduce((sum, point) => sum + point.requests, 0)).toBe(1);
-		});
-	}, 20_000);
+	it.each([
+		// Another build's rollup: same columns, other fact definitions. Only a writable open rebuilds it, which the
+		// read-only paint never does.
+		[
+			"the stored rollup was built under another version",
+			"UPDATE message_rollup SET requests = requests * 10; UPDATE meta SET value = 'other' WHERE key = 'rollup_version'",
+		],
+		[
+			"the database was written before the hourly rollup",
+			"DROP TABLE message_rollup; DROP TABLE rollup_dirty; DELETE FROM meta WHERE key = 'rollup_version'",
+		],
+	])(
+		"reads the raw rows when %s",
+		async (_, plant) => {
+			await inUtc(async () => {
+				await db.initDb();
+				const timestamp = Date.now() - 60 * 60_000;
+				db.insertMessageStats([request("a", timestamp), request("b", timestamp + 1)]);
+				await refreshRollups();
+				db.closeDb();
+				const raw = new Database(getStatsDbPath());
+				raw.exec(plant);
+				raw.close();
+				expect(db.readDailyActivity()?.reduce((sum, point) => sum + point.requests, 0)).toBe(2);
+			});
+		},
+		20_000,
+	);
 
 	it("reads no activity before any database exists", () => {
 		expect(db.readDailyActivity()).toBeNull();
 	});
+
+	it("does not publish an unmigrated db singleton when initDb fails on a transient write lock and completes migrations on retry", async () => {
+		await db.initDb();
+		const ts = Date.now() - 60_000;
+		db.insertMessageStats([request("lock-retry", ts)]);
+		db.closeDb();
+
+		// Put the database in a pending-migration state so initDb must write during initialization.
+		const raw = new Database(getStatsDbPath());
+		raw.run("UPDATE messages SET cost_no_cache_input = NULL WHERE entry_id = 'lock-retry'");
+		raw.run("DELETE FROM meta WHERE key = 'cost_no_cache_input_v1'");
+		raw.close();
+
+		await withBusyTimeout(25, async () => {
+			await expect(whileLocked(() => db.initDb())).rejects.toThrow(/locked|busy/i);
+			// Failed init must close its handle and leave the singleton unset so retry re-runs migrations.
+			expect(db.currentDb()).toBeNull();
+
+			// Retry after the transient lock clears: migrations and backfills must run to completion.
+			await db.initDb();
+			const opened = db.currentDb();
+			expect(opened).not.toBeNull();
+			const row = opened!
+				.query<{ cost_no_cache_input: number | null }, []>(
+					"SELECT cost_no_cache_input FROM messages WHERE entry_id = 'lock-retry'",
+				)
+				.get();
+			expect(row?.cost_no_cache_input).not.toBeNull();
+			const backfillSentinel = opened!
+				.query<{ value: string }, []>("SELECT value FROM meta WHERE key = 'cost_no_cache_input_v1'")
+				.get();
+			expect(backfillSentinel?.value).toBe("complete");
+		});
+	}, 20_000);
 });

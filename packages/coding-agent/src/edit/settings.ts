@@ -2,7 +2,7 @@
  * Settings declared by this domain (see `config/registry.ts`). Declaration order is the
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
-import type { EditMode } from "@oh-my-pi/pi-tui/tools/edit";
+import type { EditMode } from "../tools/details/edit";
 import { register } from "../config/registry";
 import { compileModelPatterns } from "../utils/model-patterns";
 
@@ -45,7 +45,7 @@ export const cfgEditMode = register({
 	id: "edit.mode",
 	type: "enum",
 	values: [...EDIT_MODES, "magic", "none"] as const satisfies readonly EditModeSetting[],
-	default: "hashline",
+	default: "sloppy",
 	// Pins the variant: it also skips the per-model hashline fallback (see `utils/edit-mode.ts`).
 	env: "PI_EDIT_VARIANT",
 	ui: {
@@ -53,7 +53,7 @@ export const cfgEditMode = register({
 		group: "Editing",
 		label: "Edit Mode",
 		description:
-			"Select the edit tool variant (replace, patch, hashline, or apply_patch); magic takes described changes that a fast model writes; none removes the edit tool and keeps bash enabled",
+			"Select the edit tool variant (sloppy, replace, patch, hashline, or apply_patch); magic takes described changes that a fast model writes; none removes the edit tool and keeps bash enabled",
 	},
 });
 

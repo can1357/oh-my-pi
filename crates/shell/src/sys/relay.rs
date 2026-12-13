@@ -42,7 +42,7 @@ use std::{
 };
 
 use crate::{
-	bash::{ExitStatus, ExtProc, OsHandle, ProcEvent, Signal},
+	bash::{ExitStatus, ExtProc, OsHandle, ProcEvent, ProcUsage, Signal},
 	sys::pump::{
 		BUF, BURST, End, PollIo, orphan,
 		os::{self, OsPipe, Timer},
@@ -320,6 +320,10 @@ struct Relayed {
 }
 
 impl ExtProc for Relayed {
+	fn take_custody(&mut self) {
+		self.child.take_custody();
+	}
+
 	fn pid(&self) -> u32 {
 		self.child.pid()
 	}
@@ -374,6 +378,10 @@ impl ExtProc for Relayed {
 
 	fn cont(&mut self) -> io::Result<()> {
 		self.child.cont()
+	}
+
+	fn usage(&mut self) -> Option<ProcUsage> {
+		self.child.usage()
 	}
 }
 
@@ -505,6 +513,7 @@ mod tests {
 			fs: Box::new(StdFs::default()),
 			vfs: None,
 			runtime: tokio::runtime::Handle::current(),
+			extras: None,
 			output_decoding,
 		})
 		.unwrap()

@@ -19,7 +19,7 @@ use super::{
 		control,
 		error::{CoreResult, DesktopError},
 		macos::{
-			application_windows, ax_window_ids, has_onscreen_window, has_open_window,
+			application_windows, ax_window_ids, front_pid, has_onscreen_window, has_open_window,
 			is_standard_window, window_on_another_space, window_titles,
 		},
 		types::DesktopWindow,
@@ -319,6 +319,36 @@ pub(super) fn open(app: Application, activate: bool) -> CoreResult<OpenedApplica
 		None => None,
 	};
 	Ok(OpenedApplication::new(application, window))
+}
+
+/// The application `WindowServer` has in front; `None` without the
+/// front-process SPI or when the front process is no application.
+pub(super) fn front_application() -> Option<Application> {
+	let pid = front_pid()?;
+	autoreleasepool(|_| {
+		let running = NSRunningApplication::runningApplicationWithProcessIdentifier(pid)?;
+		running_application(&running)
+	})
+}
+
+/// Runs `open`. One that opens in the `background` notes in `in_front_of` the
+/// application `front` named when it started, when `front` names the opened
+/// application once `open` returns: an app can activate itself as it shows a
+/// window, which Launch Services' background open does not prevent.
+pub(super) fn noting_front(
+	background: bool,
+	front: impl Fn() -> Option<Application>,
+	open: impl FnOnce() -> CoreResult<OpenedApplication>,
+) -> CoreResult<OpenedApplication> {
+	let before = if background { front() } else { None };
+	let mut opened = open()?;
+	if let (Some(before), Some(pid)) = (before, opened.pid)
+		&& before.pid != Some(pid)
+		&& front().and_then(|app| app.pid) == Some(pid)
+	{
+		opened.in_front_of = Some(before);
+	}
+	Ok(opened)
 }
 
 /// `pid`'s on-screen windows, front to back, that can be key: Quartz lists
@@ -1400,5 +1430,37 @@ mod tests {
 		assert_eq!(url_path(&dangling), dangling.to_str().unwrap());
 		assert!(document_path(dangling.to_str().unwrap(), false).is_none());
 		std::fs::remove_dir_all(&root).unwrap();
+	}
+
+	#[test]
+	fn a_background_open_notes_the_app_it_came_in_front_of() {
+		let app = |name: &str, pid| Application {
+			id:      format!("com.example.{name}"),
+			name:    name.into(),
+			path:    format!("/Applications/{name}.app"),
+			running: true,
+			pid:     Some(pid),
+		};
+		let opened = || Ok(OpenedApplication::new(app("Vault", 700), None));
+		let in_front_of = |background, front: &dyn Fn() -> Option<Application>| {
+			noting_front(background, front, opened)
+				.expect("opened")
+				.in_front_of
+				.map(|app| app.name)
+		};
+		// Terminal was in front when the open started, Vault once it returned.
+		let reads = Cell::new(0);
+		let came_forward = || {
+			Some(if reads.replace(reads.get() + 1) == 0 {
+				app("Terminal", 500)
+			} else {
+				app("Vault", 700)
+			})
+		};
+		assert_eq!(in_front_of(true, &came_forward).as_deref(), Some("Terminal"));
+		assert_eq!(in_front_of(true, &|| Some(app("Terminal", 500))), None, "it stayed behind");
+		assert_eq!(in_front_of(true, &|| Some(app("Vault", 700))), None, "it was in front already");
+		let unread = || -> Option<Application> { panic!("an open asking for the front reads none") };
+		assert_eq!(in_front_of(false, &unread), None);
 	}
 }

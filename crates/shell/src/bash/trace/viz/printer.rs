@@ -260,8 +260,11 @@ pub fn render(source: &impl VizSource, runtime: &Runtime<'_>, options: &Options)
 			children: HashSet::new(),
 		};
 		p.root_units();
-		// Dynamic units with no proven outer origin remain explicitly
-		// unlocated; a callout's script is drawn by its calling command.
+		// What no drawn command stands for stays explicitly unlocated: a
+		// script whose command was not drawn, or one no command ran (a trap
+		// action). A callout's script or an executed script file is drawn by
+		// its calling command.
+		let mut framed = HashSet::new();
 		for index in 0..source.unit_count() {
 			let Some(unit) = source.unit(index) else {
 				continue;
@@ -269,23 +272,18 @@ pub fn render(source: &impl VizSource, runtime: &Runtime<'_>, options: &Options)
 			if unit.at.is_some()
 				|| unit.callout
 				|| p.children.contains(&unit.index)
-				|| unit.syntax.and_then(|s| s.parent.as_ref()).is_some()
+				|| unit.syntax.is_none_or(|s| s.parent.is_some())
 			{
 				continue;
 			}
-			if let Some(syntax) = unit.syntax {
-				let context = Context {
-					unit:     unit.index,
-					source:   0,
-					bytes:    unit.source.as_ref(),
-					map:      source_map(source, &unit),
-					untraced: None,
-					runner:   None,
-					origin:   None,
-					analysis: &analysis,
-				};
-				p.frame(unit.index, 0, "built at runtime · not in the command text", None, None);
-				p.tree(&syntax.tree, &context, 1);
+			if let Some(runner) = unit.runner
+				&& let Some(units) = analysis.scripts.get(&runner)
+			{
+				if framed.insert(runner) {
+					p.script(units, 0, None);
+				}
+			} else {
+				p.script(&[unit.index], 0, None);
 			}
 		}
 		p.rows
@@ -378,6 +376,29 @@ fn physical_rows(rows: Vec<Row>) -> Vec<Row> {
 	result
 }
 
+/// Each run of one setter binds anew (a command prefix per run, a function
+/// body per subshell): only the latest binding of each variable a setter
+/// assigns annotates it, in the place of its first. Watches are in setter
+/// order; an unlocated one names no setter and stays.
+fn latest_bindings(watches: &[Watch]) -> Vec<&Watch> {
+	let mut latest: Vec<&Watch> = Vec::with_capacity(watches.len());
+	let mut setters: HashMap<(NodeKey, &str, Option<&str>), usize> = HashMap::new();
+	for watch in watches {
+		let Some(node) = watch.node else {
+			latest.push(watch);
+			continue;
+		};
+		match setters.entry((node, watch.name.as_str(), watch.scope.as_deref())) {
+			Entry::Occupied(slot) => latest[*slot.get()] = watch,
+			Entry::Vacant(slot) => {
+				slot.insert(latest.len());
+				latest.push(watch);
+			},
+		}
+	}
+	latest
+}
+
 fn attach_annotations(
 	rows: &mut Vec<Row>,
 	watches: &[Watch],
@@ -385,7 +406,10 @@ fn attach_annotations(
 	analysis: &Analysis,
 ) {
 	let mut unlocated = Vec::new();
-	for watch in watches {
+	// Rows already noting a local without binding identity, by id: one note per
+	// row, however many of its locals lack one.
+	let mut noted: HashSet<String> = HashSet::new();
+	for watch in latest_bindings(watches) {
 		let Some(key) = watch.node else {
 			unlocated.push(watch.clone());
 			continue;
@@ -411,7 +435,9 @@ fn attach_annotations(
 					.scope_id
 					.as_deref()
 					.is_none_or(|s| s.contains("unknown"))
+				&& !noted.contains(&row.id)
 			{
+				noted.insert(row.id.clone());
 				row.detail
 					.get_or_insert_with(String::new)
 					.push_str("\nLocal binding identity unavailable; no function frame inferred.");
@@ -1089,7 +1115,7 @@ impl<S: VizSource> Printer<'_, S> {
 			})
 		});
 		if all_simple {
-			// One row per pipeline: `and`/`or` lead each continuation row, so a
+			// One row per pipeline: `&&`/`||` lead each continuation row, so a
 			// chain reads down the page and every command keeps its own status.
 			let mut lead = Vec::new();
 			if let Some(op) = after {
@@ -1149,7 +1175,7 @@ impl<S: VizSource> Printer<'_, S> {
 					prev_stderr = stage.pipe_stderr();
 					let mut prefix = link.to_owned();
 					if si == 0 && p.bang() {
-						prefix.push_str("not ");
+						prefix.push('!');
 					}
 					if si == 0 && p.time().is_some() {
 						prefix.push_str("timed ");
@@ -1168,7 +1194,7 @@ impl<S: VizSource> Printer<'_, S> {
 	fn pipeline(&self, p: Pipeline<'_>, c: &Context<'_>) -> Vec<Segment> {
 		let mut out = Vec::new();
 		if p.bang() {
-			out.push(self.segment(c, p.id(), p.span(), "not ", "kw", false));
+			out.push(self.segment(c, p.id(), p.span(), "!", "op", false));
 		}
 		if p.time().is_some() {
 			out.push(self.segment(c, p.id(), p.span(), "timed ", "badge", false));
@@ -1282,12 +1308,6 @@ impl<S: VizSource> Printer<'_, S> {
 				"chip env",
 				true,
 			));
-		}
-		if idioms && self.builtin(c.key(id)) && name == "cd" && words.len() == 2 {
-			let mut seg = self.segment(c, id, span, format!("cwd {}", values[1]), "badge", true);
-			seg.expanded = Some(c.text(span));
-			out.push(seg);
-			return out;
 		}
 		if idioms && self.builtin(c.key(id)) && name == "set" && words.len() == 2 {
 			let meaning = match values[1].as_str() {
@@ -1426,7 +1446,7 @@ impl<S: VizSource> Printer<'_, S> {
 					out.push(seg);
 				} else if self.options.layers.unwrap {
 					if let (Some(language), Some(value)) = (language, literal(w)) {
-						if value.contains('\n') || value.len() > 64 {
+						if moves_below(&value) {
 							let mut seg = self.segment(
 								c,
 								w.id(),
@@ -1666,9 +1686,8 @@ impl<S: VizSource> Printer<'_, S> {
 			},
 			CommandKind::While(v) => {
 				let cond = v.cond();
-				let mut seg =
-					head(self, (if v.until() { "while not " } else { "while " }).into(), "kw");
-				let read = single_list(cond).and_then(|cmd| {
+				let mut seg = head(self, (if v.until() { "until " } else { "while " }).into(), "kw");
+				let read = single_list(cond).filter(|_| !v.until()).and_then(|cmd| {
 					if let CommandKind::Simple(s) = cmd.kind() {
 						(command_name(s).as_deref() == Some("read")).then_some((cmd, s))
 					} else {
@@ -2098,7 +2117,7 @@ impl<S: VizSource> Printer<'_, S> {
 					c,
 					and_or.id(),
 					and_or.span(),
-					if op == AndOrOp::And { " and " } else { " or " },
+					if op == AndOrOp::And { " && " } else { " || " },
 					"op",
 					false,
 				));
@@ -2198,6 +2217,37 @@ impl<S: VizSource> Printer<'_, S> {
 			..Row::default()
 		});
 		self.serial += 1;
+	}
+
+	/// The units of a script not in the command text in one frame: what a
+	/// command ran ([`Analysis::scripts`]), drawn under it when `range` is
+	/// its span.
+	fn script(&mut self, units: &[u32], depth: u32, range: Option<[u32; 2]>) {
+		let Some(&first) = units.first() else {
+			return;
+		};
+		self.frame(first, depth, "read at runtime · not in the command text", range, None);
+		for &index in units {
+			self.children.insert(index);
+			let Some(unit) = self.source.unit(index as usize) else {
+				continue;
+			};
+			let Some(syntax) = unit.syntax else {
+				continue;
+			};
+			let context = Context {
+				unit:     unit.index,
+				source:   0,
+				bytes:    unit.source.as_ref(),
+				map:      source_map(self.source, &unit),
+				untraced: None,
+				runner:   None,
+				origin:   None,
+				analysis: self.analysis,
+			};
+			self.tree(&syntax.tree, &context, depth);
+		}
+		self.close_frame(first, depth, range, None);
 	}
 
 	fn nested(
@@ -2314,16 +2364,19 @@ impl<S: VizSource> Printer<'_, S> {
 				if self.options.layers.unwrap
 					&& let (Some(language), Some(value)) =
 						(embedded::argument_language(&words, i), literal(w))
-					&& (value.contains('\n') || value.len() > 64)
+					&& moves_below(&value)
 				{
+					// The line's chip names the language; the program's rows follow
+					// it directly, without the newlines that usually open and close
+					// it.
 					self.document(
-						&value,
+						value.trim_matches('\n'),
 						language,
 						c,
 						w.id(),
 						Some(w.span()),
 						depth + 1,
-						Some("inline argument"),
+						None,
 					);
 				}
 			}
@@ -2364,6 +2417,11 @@ impl<S: VizSource> Printer<'_, S> {
 					self.document(&original, "text", c, cmd.id(), span, depth + 1, None);
 				}
 			}
+		}
+		if c.source == 0
+			&& let Some(units) = self.analysis.scripts.get(&c.key(cmd.id()))
+		{
+			self.script(units, depth + 1, c.map.range(cmd.span()));
 		}
 	}
 
@@ -2575,11 +2633,11 @@ fn style_for(style: &str, color: bool) -> Option<String> {
 	};
 	(!text.is_empty()).then_some(text)
 }
-/// Pseudo word drawn for a chain operator.
+/// Operator leading a chain continuation row.
 const fn connector(op: AndOrOp) -> &'static str {
 	match op {
-		AndOrOp::And => "and ",
-		AndOrOp::Or => "or ",
+		AndOrOp::And => "&& ",
+		AndOrOp::Or => "|| ",
 	}
 }
 /// The operator opening `bytes` after blanks — `&&`/`||` (`Some`), which
@@ -3380,6 +3438,12 @@ fn is_simple(c: Command<'_>, name: &str, arg: Option<&str>) -> bool {
 			None => words.len() > 1,
 		}
 }
+/// Whether an embedded-language argument is drawn below its command as a
+/// document, leaving a `⟦lang ↓⟧` chip in the line. Only multi-line programs
+/// move: a one-liner, however long, stays highlighted where it is read.
+fn moves_below(value: &str) -> bool {
+	value.contains('\n')
+}
 fn timeout_duration(value: &str) -> bool {
 	let digits = value.bytes().take_while(u8::is_ascii_digit).count();
 	digits > 0
@@ -3528,7 +3592,7 @@ fn test_words(words: Seq<'_, Word<'_>>, p: &WordPrinter<'_>) -> String {
 			return format!("{} {} \"\"", values[1], if op == "-n" { "!=" } else { "==" });
 		}
 		if op == "!" {
-			return format!("not {}", values[1]);
+			return format!("!{}", values[1]);
 		}
 	}
 	if words.len() == 3 {

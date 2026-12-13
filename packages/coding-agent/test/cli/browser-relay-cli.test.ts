@@ -1,10 +1,13 @@
 import { afterEach, beforeEach, describe, expect, it, mock, spyOn } from "bun:test";
-import { TempDir } from "@oh-my-pi/pi-utils";
-import { VERSION } from "@oh-my-pi/pi-utils/dirs";
-import { relayExtensionFiles } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/extension-files";
+import * as fs from "node:fs/promises";
+import * as path from "node:path";
+import { findFreeCdpPort } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
+import { extensionIdForPath, relayExtensionFiles } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/extension-files";
 import { installRelayExtension } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/installs";
 import { serveRelayLink } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/native-relay";
-import { findFreeCdpPort } from "@oh-my-pi/pi-coding-agent/tools/browser/attach";
+import { TempDir } from "@oh-my-pi/pi-utils";
+import { VERSION } from "@oh-my-pi/pi-utils/dirs";
+import { $ } from "bun";
 import { relayExtensionNotice } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/probe";
 import { type RelayServer, startRelayServer } from "@oh-my-pi/pi-coding-agent/tools/browser/relay/server";
 import type { FromNativeHost, ToNativeHost } from "../../../browser-relay/extension/messages";
@@ -80,6 +83,7 @@ class NativeHostPort {
 function runExtensionWorker(script: string, port: number, manifest: object): () => void {
 	const hosts: NativeHostPort[] = [];
 	const event = { addListener() {}, removeListener() {} };
+	// Only storage defaults and the runtime's identity/native link need real behavior; `inert` covers the rest.
 	const known = {
 		storage: {
 			local: {
@@ -87,23 +91,6 @@ function runExtensionWorker(script: string, port: number, manifest: object): () 
 				set: () => Promise.resolve(),
 			},
 			session: { get: () => Promise.resolve({}), set: () => Promise.resolve() },
-			onChanged: event,
-		},
-		tabs: {
-			query: () => Promise.resolve([]),
-			onCreated: event,
-			onUpdated: event,
-			onActivated: event,
-			onRemoved: event,
-		},
-		tabGroups: { query: () => Promise.resolve([]) },
-		debugger: { getTargets: () => Promise.resolve([]), onEvent: event, onDetach: event },
-		downloads: { search: () => Promise.resolve([]), onCreated: event, onChanged: event },
-		alarms: { create() {}, onAlarm: event },
-		action: {
-			setBadgeText: () => Promise.resolve(),
-			setBadgeBackgroundColor: () => Promise.resolve(),
-			onClicked: event,
 		},
 		runtime: {
 			id: "abcdefghijklmnopabcdefghijklmnop",
@@ -113,9 +100,6 @@ function runExtensionWorker(script: string, port: number, manifest: object): () 
 				hosts.push(host);
 				return host;
 			},
-			openOptionsPage: () => Promise.resolve(),
-			onInstalled: event,
-			onStartup: event,
 		},
 	};
 	// Every API the worker touches beyond the relay path (side panel, ports, overlay messaging, notifications…) is
@@ -144,7 +128,7 @@ describe("omp browser-relay install", () => {
 	let stopWorker: (() => void) | undefined;
 
 	beforeEach(async () => {
-		dir = await TempDir.create("@omp-relay-install-");
+		dir = await TempDir.create("omp-relay-install-");
 		spyOn(console, "log").mockImplementation(() => {});
 	});
 
@@ -167,21 +151,69 @@ describe("omp browser-relay install", () => {
 		expect(manifest.manifest_version).toBe(3);
 	});
 
+	it.skipIf(process.platform !== "linux")("installs into --profile despite another load", async () => {
+		const home = await fs.realpath(dir.path());
+		const config = path.join(home, "config");
+		const chrome = path.join(config, "google-chrome");
+		const bin = path.join(home, "bin");
+		const executable = path.join(bin, "google-chrome");
+		const extension = path.join(home, "extension");
+		const id = extensionIdForPath(extension);
+		const work = Bun.file(path.join(chrome, "Default", "Preferences"));
+		const personal = Bun.file(path.join(chrome, "Profile 1", "Preferences"));
+		const disabled = { extensions: { settings: { [id]: { location: 4, disable_reasons: [1] } } } };
+		await Bun.write(executable, "#!/bin/sh\nexit 1\n");
+		await fs.chmod(executable, 0o755);
+		await Bun.write(
+			path.join(chrome, "Local State"),
+			JSON.stringify({
+				profile: {
+					last_used: "Profile 1",
+					info_cache: { Default: { name: "Work" }, "Profile 1": { name: "Chris" } },
+				},
+			}),
+		);
+		await Bun.write(work, "{}");
+		await Bun.write(personal, JSON.stringify(disabled));
+
+		const cli = path.resolve(import.meta.dir, "../../src/cli.ts");
+		const result = await $`${process.execPath} ${cli} browser-relay install --profile Default --dir ${extension}`
+			.env({
+				...process.env,
+				HOME: home,
+				PATH: `${bin}${path.delimiter}${process.env.PATH ?? ""}`,
+				PI_CODING_AGENT_DIR: path.join(home, "agent"),
+				PI_CONFIG_DIR: ".omp",
+				XDG_CONFIG_HOME: config,
+				XDG_DATA_HOME: path.join(home, "data"),
+				XDG_STATE_HOME: path.join(home, "state"),
+				XDG_CACHE_HOME: path.join(home, "cache"),
+			})
+			.quiet();
+		expect((await work.json()).extensions.settings[id]).toMatchObject({ location: 4, path: extension });
+		expect(await personal.json()).toEqual(disabled);
+		expect(result.text()).toContain("Google Chrome (Work; Default) has it loaded");
+		expect(result.text()).not.toContain("Google Chrome (Chris)");
+	});
+
 	it("reports the omp that installed the running script when Chrome restarts onto a newer manifest", async () => {
 		// After reinstalling, a Chrome restart re-reads manifest.json but keeps running the old service worker.
 		const port = await findFreeCdpPort();
-		const hello = Promise.withResolvers<void>();
+		const settled = Promise.withResolvers<void>();
 		relay = startRelayServer({
 			port,
 			group: false,
+			installRegistryFile: dir.join("installs.json"),
 			log: message => {
-				if (message === "extension connected") hello.resolve();
+				// The relay hides an outdated extension's version while it checks whether it may rewrite its files;
+				// this worker is no registered install, so the check ends with the update stopped.
+				if (message === "extension update stopped") settled.resolve();
 			},
 		});
 		const runningScript = (await relayExtensionFiles("18.6.1"))["background.js"]!;
 		const manifestOnDisk = JSON.parse((await relayExtensionFiles(VERSION))["manifest.json"]!);
 		stopWorker = runExtensionWorker(runningScript, port, manifestOnDisk);
-		await hello.promise;
+		await settled.promise;
 		expect(await relayExtensionNotice(`http://127.0.0.1:${port}`)).toContain(
 			`installed by omp 18.6.1; this is omp ${VERSION}`,
 		);

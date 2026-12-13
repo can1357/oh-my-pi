@@ -1,13 +1,3 @@
-/**
- * `omp --resume <id>` of a session whose recorded directory no longer exists.
- *
- * The protocol modes (`--mode rpc`, `--mode rpc-ui`, `--mode acp`) own standard
- * input and standard output, so no question can be asked there: they open the
- * session where it is stored, with the launch directory as its working
- * directory, as `--resume <path>` does. Interactive mode still asks whether to
- * move the session, and a session from a removed worktree is still moved with
- * no question.
- */
 import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -19,11 +9,10 @@ import { clearOmpExtensionCliRoots } from "@oh-my-pi/pi-coding-agent/discovery/o
 import { runRootCommand } from "@oh-my-pi/pi-coding-agent/main";
 import * as rpcInputModule from "@oh-my-pi/pi-coding-agent/modes/rpc/rpc-input";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
-import type { SessionHeader } from "@oh-my-pi/pi-coding-agent/session/session-entries";
 import { loadEntriesFromFile } from "@oh-my-pi/pi-coding-agent/session/session-loader";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { createSessionWorktree } from "@oh-my-pi/pi-coding-agent/session/session-worktree";
-import * as themeModule from "@oh-my-pi/pi-tui/theme";
+import * as themeService from "../src/ui/theme/service";
 import {
 	__resetDirsFromEnvForTests,
 	getProjectDir,
@@ -93,7 +82,7 @@ beforeEach(() => {
 	originalProject = getProjectDir();
 	originalInteractiveHost = isInteractiveHost();
 	originalIsTTY = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
-	tempDir = TempDir.createSync("@omp-resume-missing-cwd-");
+	tempDir = TempDir.createSync("omp-resume-missing-cwd-");
 	root = fs.realpathSync(tempDir.path());
 	setAgentDir(path.join(root, "agent"));
 	answer = "n";
@@ -105,14 +94,15 @@ beforeEach(() => {
 		exitCodes.push(code ?? 0);
 		throw new ProcessExitSignal(code ?? 0);
 	}) as typeof process.exit);
-	vi.spyOn(process.stdout, "write").mockImplementation((chunk: string | Uint8Array) => {
-		stdoutWrites.push(typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk));
-		return true;
-	});
-	vi.spyOn(process.stderr, "write").mockImplementation((chunk: string | Uint8Array) => {
-		stderrWrites.push(typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk));
-		return true;
-	});
+	for (const [stream, output] of [
+		[process.stdout, stdoutWrites],
+		[process.stderr, stderrWrites],
+	] as const) {
+		vi.spyOn(stream, "write").mockImplementation((chunk: string | Uint8Array) => {
+			output.push(typeof chunk === "string" ? chunk : new TextDecoder().decode(chunk));
+			return true;
+		});
+	}
 	// Without a terminal, print and interactive startup read a piped prompt; the runner's stdin may never end.
 	vi.spyOn(Bun.stdin, "text").mockResolvedValue("");
 	// RPC startup claims stdin's single reader, which a test process can do only once.
@@ -135,7 +125,7 @@ afterEach(async () => {
 	if (originalIsTTY) Object.defineProperty(process.stdin, "isTTY", originalIsTTY);
 	else Reflect.deleteProperty(process.stdin, "isTTY");
 	setInteractiveHost(originalInteractiveHost);
-	themeModule.stopThemeWatcher();
+	themeService.stopThemeWatcher();
 	// `runRootCommand` registers the CLI's extension roots (`--no-extensions` → explicit-only) process-wide.
 	clearOmpExtensionCliRoots();
 	setProjectDir(originalProject);
@@ -150,11 +140,10 @@ function normalized(file: string | undefined): string | undefined {
 	return file === undefined ? undefined : normalizePathForComparison(file);
 }
 
-/** The working directory a session file's header records. */
 async function headerCwd(file: string | undefined): Promise<string | undefined> {
 	if (!file) return undefined;
 	const entries = await loadEntriesFromFile(file);
-	return entries.find((entry): entry is SessionHeader => entry.type === "session")?.cwd;
+	return entries.find(entry => entry.type === "session")?.cwd;
 }
 
 /** Names of the session files directly in `dir`. */
@@ -168,21 +157,12 @@ async function sessionFiles(dir: string): Promise<string[]> {
 }
 
 /** A session with one answered turn, written to `cwd`'s session directory (or `sessionDir`) and left open. */
-async function answeredManager(cwd: string, sessionDir?: string): Promise<SessionManager> {
-	const manager = SessionManager.create(cwd, sessionDir);
+async function answeredManager(cwd: string): Promise<SessionManager> {
+	const manager = SessionManager.create(cwd);
 	manager.appendMessage({ role: "user", content: `work in ${cwd}`, timestamp: 1 });
 	manager.appendMessage(makeAssistantMessage());
 	await manager.flush();
 	return manager;
-}
-
-/** A session with one answered turn, written to `cwd`'s session directory (or `sessionDir`) and closed. */
-async function answeredSession(cwd: string, sessionDir?: string): Promise<{ file: string; id: string }> {
-	const manager = await answeredManager(cwd, sessionDir);
-	const file = manager.getSessionFile();
-	await manager.close();
-	if (!file) throw new Error("Expected a persisted session file");
-	return { file, id: manager.getSessionId() };
 }
 
 /** The manager `SessionManager.open` returned for `file`. */
@@ -192,10 +172,13 @@ async function openedManager(file: string): Promise<SessionManager | undefined> 
 	return result?.type === "return" ? await result.value : undefined;
 }
 
-/** The manager `SessionManager.openRelocated` returned. */
-async function relocatedManager(): Promise<SessionManager | undefined> {
+async function expectRelocation(run: CliRun, cwd: string, questions: number): Promise<void> {
+	expect(createInterface).toHaveBeenCalledTimes(questions);
+	expect(openRelocatedSpy).toHaveBeenCalledTimes(1);
 	const result = openRelocatedSpy.mock.results[0];
-	return result?.type === "return" ? await result.value : undefined;
+	const moved = result?.type === "return" ? await result.value : undefined;
+	expect(normalized(await headerCwd(moved?.getSessionFile()))).toBe(normalized(cwd));
+	expect(run.error).toBeInstanceOf(StopSignal);
 }
 
 interface CliRun {
@@ -244,23 +227,23 @@ describe("resume of a session whose directory is gone", () => {
 		await fs.promises.mkdir(launchDir);
 		await fs.promises.mkdir(goneDir);
 		// Filed in the gone directory's own session directory: neither a removed worktree nor the launch directory's.
-		({ file: storedPath, id: storedId } = await answeredSession(goneDir));
+		const stored = await answeredManager(goneDir);
+		storedPath = stored.getSessionFile()!;
+		storedId = stored.getSessionId();
+		await stored.close();
 		await fs.promises.rm(goneDir, { recursive: true, force: true });
 		setProjectDir(launchDir);
 	});
 
-	// The decision is per mode; a terminal on stdin is where asking used to crash (rpc) or corrupt stdout (acp).
-	for (const mode of ["rpc", "acp"] as const) {
-		it(`${mode} with a terminal opens the stored session in place and asks nothing`, async () => {
+	// Asking with a terminal on stdin used to crash RPC or corrupt ACP stdout.
+	it.each(["rpc", "acp"] as const)(
+		"%s opens the stored session in place without asking",
+		async mode => {
 			const run = await runCli(["--mode", mode, "--resume", storedId.slice(0, 8)], true);
 
 			expect(createInterface).not.toHaveBeenCalled();
-			const stderr = stderrWrites.join("");
-			// No exit and no missing-directory error; a failure shows both.
-			expect({ exitCodes, stderr: stderr.includes("no longer exists") ? stderr : "" }).toEqual({
-				exitCodes: [],
-				stderr: "",
-			});
+			expect(exitCodes).toEqual([]);
+			expect(stderrWrites.join("")).not.toContain("no longer exists");
 			expect(run.error).toBeInstanceOf(StopSignal);
 			// ACP builds its sessions per client request, so startup's manager is the one it opened.
 			const manager = mode === "acp" ? await openedManager(storedPath) : run.manager;
@@ -270,18 +253,15 @@ describe("resume of a session whose directory is gone", () => {
 			expect(normalized(await headerCwd(storedPath))).toBe(normalized(goneDir));
 			expect(await sessionFiles(SessionManager.getDefaultSessionDir(launchDir))).toEqual([]);
 			expect(stdoutWrites).toEqual([]);
-		}, 15_000);
-	}
+		},
+		15_000,
+	);
 
 	it("interactive asks, and yes moves", async () => {
 		answer = "y";
 		const run = await runCli(["--resume", storedId.slice(0, 8)], true);
 
-		expect(createInterface).toHaveBeenCalledTimes(1);
-		expect(openRelocatedSpy).toHaveBeenCalledTimes(1);
-		const moved = await relocatedManager();
-		expect(normalized(await headerCwd(moved?.getSessionFile()))).toBe(normalized(launchDir));
-		expect(run.error).toBeInstanceOf(StopSignal);
+		await expectRelocation(run, launchDir, 1);
 	}, 15_000);
 });
 
@@ -305,7 +285,12 @@ describe.skipIf(process.platform === "win32")("a removed worktree is still moved
 		await $`git init -q && git commit -q --allow-empty -m init`.cwd(repo).quiet();
 		// `/wt` moves a session into a new worktree's session directory; `omp worktree clear` removes and prunes it.
 		const manager = await answeredManager(repo);
-		const { path: worktree } = await createSessionWorktree(repo, Settings.isolated(), "wt/gone");
+		// Pin the git backend: an installed ovnfs would otherwise create a checkout `git worktree remove` cannot see.
+		const { path: worktree } = await createSessionWorktree(
+			repo,
+			Settings.isolated({ "ovnfs.path": "/nonexistent/ovnfs" }),
+			"wt/gone",
+		);
 		await manager.moveTo(worktree);
 		await manager.close();
 		sessionId = manager.getSessionId();
@@ -316,10 +301,6 @@ describe.skipIf(process.platform === "win32")("a removed worktree is still moved
 	it("resumes the session by id from the checkout with a terminal on stdin, moving it there unasked", async () => {
 		const run = await runCli(["--mode", "rpc", "--resume", sessionId.slice(0, 8)], true);
 
-		expect(createInterface).not.toHaveBeenCalled();
-		expect(openRelocatedSpy).toHaveBeenCalledTimes(1);
-		const moved = await relocatedManager();
-		expect(normalized(await headerCwd(moved?.getSessionFile()))).toBe(normalized(repo));
-		expect(run.error).toBeInstanceOf(StopSignal);
+		await expectRelocation(run, repo, 0);
 	}, 15_000);
 });

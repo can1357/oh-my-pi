@@ -26,7 +26,6 @@ import {
 } from "../../async/job-manager";
 import { TextTap } from "../../job-widgets/text-tap";
 import type { JobTextSource, JobWidgetBrief, JobWidgetInputs } from "../../job-widgets/types";
-import type { ThreadId } from "../identity";
 import { registerRpcError, type RpcServe } from "../rpc";
 import type { ThreadService, WorkerPeer } from "../services";
 import {
@@ -55,6 +54,7 @@ class MirroredProcess implements AsyncJobProcess {
 		readonly command: string,
 		readonly cwd: string,
 		readonly mirror: JobFeedMirror,
+		readonly adoptablePid?: number,
 	) {}
 
 	pids(): readonly number[] {
@@ -80,7 +80,9 @@ class JobFeedMirror implements JobWidgetInputs {
 	constructor(feed: WireJobFeed) {
 		this.#pull = feed.pull;
 		this.#brief = feed.brief;
-		this.process = feed.process ? new MirroredProcess(feed.process.command, feed.process.cwd, this) : undefined;
+		this.process = feed.process
+			? new MirroredProcess(feed.process.command, feed.process.cwd, this, feed.process.adoptablePid)
+			: undefined;
 		this.widgetInputs = feed.brief ? this : undefined;
 	}
 
@@ -136,6 +138,14 @@ class JobFeedMirror implements JobWidgetInputs {
 export function toJobWire(job: AsyncJob): AsyncJobWire {
 	const process = job.process;
 	return {
+		generation: job.generation,
+		origin: job.origin,
+		holdsRun: job.holdsRun,
+		deadlineAt: job.deadlineAt,
+		quietEligible: job.quietEligible,
+		quiet: job.quiet,
+		resultTail: job.resultTail,
+		hasOutputs: job.outputs !== undefined,
 		id: job.id,
 		type: job.type,
 		status: job.status,
@@ -153,10 +163,12 @@ export function toJobWire(job: AsyncJob): AsyncJobWire {
 		agentOutputPublished: job.agentOutputPublished,
 		queued: job.queued,
 		foreground: job.foreground,
+		foregroundWindowSpent: job.foregroundWindowSpent,
 		process: process
 			? {
 					command: process.command,
 					cwd: process.cwd,
+					adoptablePid: process.adoptablePid,
 					// A mirror's cached pids: projecting must not pull from the worker that runs the job.
 					pids:
 						job.status !== "running"
@@ -177,7 +189,17 @@ function toJobWires(jobs: readonly AsyncJob[]): AsyncJobWire[] {
 /** Main-side registration options for a worker job. */
 function mainRegisterOptions(options: WireRegisterOptions | undefined, feed: JobFeedMirror | undefined) {
 	const result: AsyncJobRegisterOptions = {
+		parentJob: options?.parentJob,
+		origin: options?.origin,
+		holdsRun: options?.holdsRun,
+		deadlineAt: options?.deadlineAt,
+		quietEligible: options?.quietEligible,
+		startTime: options?.startTime,
+		admitted: options?.admitted,
+		outputs: options?.outputs,
+		onRetire: options?.onRetire,
 		id: options?.id,
+		slug: options?.slug,
 		ownerId: options?.ownerId,
 		agentId: options?.agentId,
 		onProgress: options?.onProgress,
@@ -191,42 +213,95 @@ function mainRegisterOptions(options: WireRegisterOptions | undefined, feed: Job
 }
 
 /** Everything workers registered on main managers (sinks, listeners, subscriptions). */
-const cleanups = new PeerCleanups(ASYNC_JOB_MANAGER_KIND);
+let cleanups: PeerCleanups | undefined;
 
-function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobManagerProtocol> {
+function serveManager(
+	peer: WorkerPeer,
+	subscriptions: PeerCleanups,
+): RpcServe<AsyncJobManager, AsyncJobManagerProtocol> {
+	const { threadId } = peer;
 	return {
 		hasWidgets: manager => manager.widgets !== undefined,
 		atCapacity: manager => manager.atCapacity,
+		freezeProjectJobs: (manager, ownerId) => manager.freezeProjectJobs(ownerId),
+		thawProjectJobs: (manager, ownerId) => manager.thawProjectJobs(ownerId),
+		availableSlots: manager => manager.availableSlots,
+		latestGeneration: manager => manager.latestGeneration,
+		retireShellJob: (manager, id, generation) => manager.retireShellJob(id, generation),
+		closeOwnerJobs: (manager, ownerId, lifecycle, reason) =>
+			manager.closeOwnerJobs(ownerId, lifecycle, fromWireReason(reason)),
+		notifyJob: (manager, batch) => manager.notifyJob(batch),
+		listOutputs: (manager, id, generation) => {
+			const job = manager.getJob(id);
+			if (job?.generation === generation) return job.outputs?.list();
+		},
+		readOutputLines: (manager, id, stream, request, generation) => {
+			const job = manager.getJob(id);
+			if (job?.generation === generation) return job.outputs?.readLines(stream, request);
+		},
+		setEndTime: (manager, id, generation, time) => {
+			const job = manager.getJob(id);
+			if (job?.generation === generation) job.endTime = time;
+		},
+		setResultTail: (manager, id, generation, tail) => {
+			const job = manager.getJob(id);
+			if (job?.generation === generation) job.resultTail = tail;
+		},
 		onJobSettled: (manager, listener) =>
-			cleanups.track(
+			subscriptions.track(
 				threadId,
 				manager.onJobSettled(() => ignoreSettle(listener())),
 			),
-		onJobsChanged: (manager, listener) =>
-			cleanups.track(
+		onDeliverySettled: (manager, listener) =>
+			subscriptions.track(
 				threadId,
-				manager.onJobsChanged(() => ignoreSettle(listener())),
+				manager.onDeliverySettled(() => ignoreSettle(listener())),
+			),
+		onJobsChanged: (manager, listener, ids) =>
+			subscriptions.track(
+				threadId,
+				manager.onJobsChanged(() => ignoreSettle(listener()), ids),
 			),
 		register: (manager, type, label, run, options) => {
 			const feed = options?.feed ? new JobFeedMirror(options.feed) : undefined;
-			return manager.register(
-				type,
-				label,
-				ctx => {
-					const wire: WireRunContext = {
-						jobId: ctx.jobId,
-						signal: toWireSignal(ctx.signal),
-						reportProgress: ctx.reportProgress,
-						markRunning: ctx.markRunning,
-						pushFeed: feed ? delta => feed.apply(delta, true) : undefined,
-					};
-					return run(wire);
-				},
-				mainRegisterOptions(options, feed),
-			);
+			const opts = mainRegisterOptions(options, feed);
+			const release = options?.outputs && peer.retain?.();
+			const stop = release && subscriptions.track(threadId, release);
+			if (stop) {
+				opts.onRetire = async () => {
+					try {
+						await options?.onRetire?.();
+					} finally {
+						stop();
+					}
+				};
+			}
+			try {
+				const id = manager.register(
+					type,
+					label,
+					ctx => {
+						const wire: WireRunContext = {
+							jobId: ctx.jobId,
+							signal: toWireSignal(ctx.signal),
+							reportProgress: ctx.reportProgress,
+							markRunning: ctx.markRunning,
+							pushFeed: feed ? delta => feed.apply(delta, true) : undefined,
+						};
+						return run(wire);
+					},
+					opts,
+				);
+				return { id, generation: manager.getJob(id)!.generation };
+			} catch (error) {
+				stop?.();
+				throw error;
+			}
 		},
 		publishCompleted: (manager, type, label, result, options) =>
 			manager.publishCompleted(type, label, result, options),
+		publishFailed: (manager, type, label, errorText, options) =>
+			manager.publishFailed(type, label, errorText, options),
 		cancel: (manager, id, filter) => manager.cancel(id, filter),
 		getJob: (manager, id) => {
 			const job = manager.getJob(id);
@@ -235,9 +310,13 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 		getRunningJobs: (manager, filter) => toJobWires(manager.getRunningJobs(filter)),
 		getRecentJobs: (manager, limit, filter) => toJobWires(manager.getRecentJobs(limit, filter)),
 		getAllJobs: (manager, filter) => toJobWires(manager.getAllJobs(filter)),
-		backgroundJob: (manager, jobId) => manager.backgroundJob(jobId),
+		backgroundJob: (manager, jobId, options) => manager.backgroundJob(jobId, options),
 		releaseForegroundJob: (manager, jobId) => manager.releaseForegroundJob(jobId),
-		getDeliveryState: (manager, filter) => manager.getDeliveryState(filter),
+		setForegroundWindowSpent: (manager, jobId, generation, spent) => {
+			const job = manager.getJob(jobId);
+			if (job?.generation === generation) job.foregroundWindowSpent = spent;
+		},
+		getDeliveryState: (manager, filter, holdingOnly) => manager.getDeliveryState(filter, holdingOnly),
 		hasPendingDeliveries: (manager, filter) => manager.hasPendingDeliveries(filter),
 		watchJobs: (manager, jobIds) => manager.watchJobs(jobIds),
 		unwatchJobs: (manager, jobIds) => manager.unwatchJobs(jobIds),
@@ -245,15 +324,18 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 		consumeJobResults: (manager, jobIds) => manager.consumeJobResults(jobIds),
 		isJobResultConsumed: (manager, jobId) => manager.isJobResultConsumed(jobId),
 		cancelAll: (manager, filter, reason) => manager.cancelAll(filter, fromWireReason(reason)),
+		transferJobs: (manager, fromOwnerId, ownerId) => manager.transferJobs(fromOwnerId, ownerId),
 		evictCompletedJobs: (manager, filter) => manager.evictCompletedJobs(filter),
 		getEvictedJob: (manager, id, filter) => manager.getEvictedJob(id, filter),
 		getEvictedJobs: (manager, filter) => manager.getEvictedJobs(filter),
 		waitForAll: manager => manager.waitForAll(),
-		registerDeliverySink: (manager, ownerId, sink) =>
-			cleanups.track(
+		registerDeliverySink: (manager, ownerId, sink, notify) =>
+			subscriptions.track(
 				threadId,
-				manager.registerDeliverySink(ownerId, (jobId, text, job) =>
-					sink(jobId, text, job ? toJobWire(job) : undefined),
+				manager.registerDeliverySink(
+					ownerId,
+					(jobId, text, job) => sink(jobId, text, job ? toJobWire(job) : undefined),
+					notify ? batch => ignoreSettle(notify(batch)) : undefined,
 				),
 			),
 		waitForOwnerJobs: (manager, ownerId, options) => manager.waitForOwnerJobs(ownerId, options),
@@ -262,12 +344,13 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 		isDeliverySuppressed: (manager, jobId) => manager.isDeliverySuppressed(jobId),
 		isDeliveryPending: (manager, jobId) => manager.isDeliveryPending(jobId),
 		isDeliverySuperseded: (manager, jobId) => manager.isDeliverySuperseded(jobId),
-		whenSettled: async (manager, jobId) => {
-			await manager.getJob(jobId)?.promise;
-		},
-		signal: (manager, jobId) => {
+		whenSettled: async (manager, jobId, generation) => {
 			const job = manager.getJob(jobId);
-			return job ? toWireSignal(job.abortController.signal) : undefined;
+			if (job?.generation === generation) await job.promise;
+		},
+		signal: (manager, jobId, generation) => {
+			const job = manager.getJob(jobId);
+			return job?.generation === generation ? toWireSignal(job.abortController.signal) : undefined;
 		},
 		setRetainedArtifactsCleanup: (manager, jobId, cleanup) => {
 			const job = manager.getJob(jobId);
@@ -288,7 +371,7 @@ function serveManager(threadId: ThreadId): RpcServe<AsyncJobManager, AsyncJobMan
 		widgetSubscribe: (manager, listener) => {
 			const widgets = manager.widgets;
 			if (!widgets) return () => {};
-			return cleanups.track(
+			return subscriptions.track(
 				threadId,
 				widgets.subscribe(() => ignoreSettle(listener())),
 			);
@@ -301,7 +384,7 @@ function installMain(peer: WorkerPeer): void {
 	peer.link.exportClass<AsyncJobManager, AsyncJobManagerProtocol>(
 		ASYNC_JOB_MANAGER_KIND,
 		(value): value is AsyncJobManager => value instanceof AsyncJobManager,
-		serveManager(peer.threadId),
+		serveManager(peer, (cleanups ??= new PeerCleanups(ASYNC_JOB_MANAGER_KIND))),
 	);
 }
 
@@ -312,7 +395,7 @@ function installMain(peer: WorkerPeer): void {
 export const asyncJobsThreadService: ThreadService = {
 	name: ASYNC_JOB_MANAGER_KIND,
 	installMain,
-	onWorkerExit: peer => cleanups.release(peer.threadId),
+	onWorkerExit: peer => cleanups?.release(peer.threadId),
 	installWorker(link) {
 		link.importClass<RemoteAsyncJobManager, AsyncJobManagerProtocol>(
 			ASYNC_JOB_MANAGER_KIND,

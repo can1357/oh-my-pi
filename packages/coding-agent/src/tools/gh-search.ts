@@ -1,7 +1,7 @@
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { github } from "../utils/github";
 import type { ToolSession } from ".";
-import type { GhToolDetails } from "@oh-my-pi/pi-tui/tools/github";
+import type { GhToolDetails } from "./details/github";
 import {
 	buildTextResult,
 	formatAuthor,
@@ -12,8 +12,8 @@ import {
 	requireNonEmpty,
 	tryResolveCurrentRepo,
 } from "./gh-common";
-import { pushLine } from "@oh-my-pi/pi-tui/tools/gh-format";
-import { formatShortSha } from "@oh-my-pi/pi-tui/tools/gh-format";
+import { pushLine } from "./gh-format";
+import { formatShortSha } from "./gh-format";
 import type {
 	GhApiLabel,
 	GhApiSearchCodeItem,
@@ -24,13 +24,14 @@ import type {
 	GhApiUser,
 	GhLabel,
 	GhSearchCodeResult,
+	GhSearchCodeTextMatch,
 	GhSearchCommitResult,
 	GhSearchRepoResult,
 	GhSearchResult,
 	GhUser,
 	GithubInput,
 } from "./gh-types";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "./tool-errors";
 
 export const SEARCH_LIMIT_DEFAULT = 10;
 export const SEARCH_LIMIT_MAX = 50;
@@ -48,14 +49,35 @@ export function resolveSearchLimit(value: number | undefined): number {
 	return Math.min(Math.floor(value), SEARCH_LIMIT_MAX);
 }
 
-export const RELATIVE_DURATION_PATTERN = /^(\d+)\s*(m|h|d|w|mo|y)$/i;
+const RELATIVE_DURATION_PATTERN = /^(\d+)\s*(m|h|d|w|mo|y)$/i;
 export const ISO_DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
-export const FIXED_UNIT_MS: Record<string, number> = {
+const FIXED_UNIT_MS: Record<string, number> = {
 	m: 60_000,
 	h: 3_600_000,
 	d: 86_400_000,
 	w: 7 * 86_400_000,
 };
+
+/**
+ * The instant a relative duration (`7d`, `3mo`, `1y`) reaches back to from `now`, or `undefined` when `trimmed` is
+ * not one; months and years step the calendar, shorter units subtract fixed milliseconds. GitHub and GitLab search
+ * format the result their own way.
+ */
+export function relativeDurationBound(trimmed: string, now: Date): Date | undefined {
+	const relMatch = RELATIVE_DURATION_PATTERN.exec(trimmed);
+	if (!relMatch) return undefined;
+	const count = Number(relMatch[1]);
+	const unit = relMatch[2]!.toLowerCase();
+	const fixedMs = FIXED_UNIT_MS[unit];
+	if (fixedMs !== undefined) return new Date(now.getTime() - count * fixedMs);
+	const bound = new Date(now);
+	if (unit === "mo") {
+		bound.setUTCMonth(bound.getUTCMonth() - count);
+	} else {
+		bound.setUTCFullYear(bound.getUTCFullYear() - count);
+	}
+	return bound;
+}
 
 /**
  * Resolve a search date bound to a GitHub-search-compatible literal. Returns
@@ -69,23 +91,9 @@ export function parseSearchDateBound(raw: string, now: Date = new Date()): strin
 		throw new ToolError("date bound must not be empty");
 	}
 
-	const relMatch = trimmed.match(RELATIVE_DURATION_PATTERN);
-	if (relMatch) {
-		const count = Number(relMatch[1]);
-		const unit = relMatch[2].toLowerCase();
-		const fixedMs = FIXED_UNIT_MS[unit];
-		let bound: Date;
-		if (fixedMs !== undefined) {
-			bound = new Date(now.getTime() - count * fixedMs);
-		} else {
-			bound = new Date(now);
-			if (unit === "mo") {
-				bound.setUTCMonth(bound.getUTCMonth() - count);
-			} else {
-				bound.setUTCFullYear(bound.getUTCFullYear() - count);
-			}
-		}
-		return bound.toISOString().slice(0, 10);
+	const relativeBound = relativeDurationBound(trimmed, now);
+	if (relativeBound) {
+		return relativeBound.toISOString().slice(0, 10);
 	}
 
 	if (ISO_DATE_PATTERN.test(trimmed)) {
@@ -208,7 +216,7 @@ export function apiCodeToSearchResult(item: GhApiSearchCodeItem): GhSearchCodeRe
 		path: item.path,
 		repository: { nameWithOwner: item.repository?.full_name },
 		sha: item.sha,
-		textMatches: item.text_matches?.map(match => ({ fragment: match.fragment, property: match.property })),
+		textMatches: item.text_matches?.map(({ fragment, property, matches }) => ({ fragment, property, matches })),
 		url: item.html_url,
 	};
 }
@@ -279,14 +287,25 @@ export async function resolveSearchRepoScope(
 	return tryResolveCurrentRepo(cwd, signal);
 }
 
+/** Whether `query` already carries an unquoted, non-negated `repo:<slug>` token (slugs compare case-insensitively). */
+function hasUnquotedPositiveRepoQualifier(query: string, slug: string): boolean {
+	const target = `repo:${slug.toLowerCase()}`;
+	return query
+		.replaceAll(/"(?:\\.|[^"\\])*"/g, " ")
+		.split(/\s+/)
+		.some(token => token.toLowerCase() === target);
+}
+
 /**
  * Split a resolved scope into the `repo:` qualifier and the host to search.
  * GitHub's search qualifiers take a bare `owner/repo`, so an enterprise host
- * has to travel as a separate `--hostname` instead of inside the query.
+ * has to travel as a separate `--hostname` instead of inside the query. A query
+ * that already names the same repo keeps only the host so the qualifier is not doubled.
  */
-function searchScope(repo: string | undefined): { qualifier?: string; host?: string } {
+function searchScope(repo: string | undefined, query: string): { qualifier?: string; host?: string } {
 	if (!repo) return {};
 	const ref = parseRepoRef(repo);
+	if (hasUnquotedPositiveRepoQualifier(query, ref.slug)) return { host: ref.host };
 	return { qualifier: `repo:${ref.slug}`, host: ref.host };
 }
 
@@ -321,6 +340,25 @@ export function formatSearchResults(
 	return lines.join("\n").trim();
 }
 
+/** The fragment line holding the first reported match, falling back to the first non-blank fragment line. */
+function extractCodeMatchLine(match: GhSearchCodeTextMatch | undefined): string | undefined {
+	const fragment = match?.fragment;
+	if (!fragment) return undefined;
+	const start = match.matches?.[0]?.indices?.[0];
+	if (typeof start === "number" && start >= 0 && start <= fragment.length) {
+		const lineStart = start === 0 ? 0 : fragment.lastIndexOf("\n", start - 1) + 1;
+		const rawEnd = fragment.indexOf("\n", start);
+		const matchedLine = normalizeText(fragment.slice(lineStart, rawEnd === -1 ? fragment.length : rawEnd));
+		if (matchedLine) return matchedLine;
+	}
+	return normalizeText(fragment)
+		.split("\n")
+		.find(line => line.trim().length > 0);
+}
+
+const SEARCH_CODE_OR_PATTERN = /(?:^|\s)OR(?:\s|$)/;
+const SEARCH_CODE_SINGLE_QUOTE_PATTERN = /(?:^|\s)'[^']+'(?:\s|$)/;
+
 export function formatSearchCodeResults(query: string, repo: string | undefined, items: GhSearchCodeResult[]): string {
 	const lines: string[] = [`# GitHub code search`, "", `Query: ${query}`];
 	pushLine(lines, "Repository", repo);
@@ -329,6 +367,11 @@ export function formatSearchCodeResults(query: string, repo: string | undefined,
 	if (items.length === 0) {
 		lines.push("");
 		lines.push("No code matches found.");
+		if (SEARCH_CODE_OR_PATTERN.test(query) || SEARCH_CODE_SINGLE_QUOTE_PATTERN.test(query)) {
+			lines.push(
+				"Note: GitHub REST /search/code treats OR as a literal word (run separate queries) and requires double quotes for phrases.",
+			);
+		}
 		return lines.join("\n").trim();
 	}
 
@@ -338,10 +381,7 @@ export function formatSearchCodeResults(query: string, repo: string | undefined,
 		pushLine(lines, "  Repo", item.repository?.nameWithOwner);
 		pushLine(lines, "  Commit", formatShortSha(item.sha));
 		pushLine(lines, "  URL", item.url);
-		const fragment = item.textMatches?.find(match => match.fragment)?.fragment;
-		if (fragment) {
-			pushLine(lines, "  Match", normalizeText(fragment).split("\n", 1)[0]);
-		}
+		pushLine(lines, "  Match", extractCodeMatchLine(item.textMatches?.find(match => match.fragment)));
 	}
 
 	return lines.join("\n").trim();
@@ -413,25 +453,51 @@ export function formatSearchReposResults(query: string, items: GhSearchRepoResul
 	return lines.join("\n").trim();
 }
 
+/** The limit, display query (with its date qualifier), repo and repo scope a dated issue/PR/commit search runs with. */
+async function resolveDatedSearch(
+	session: ToolSession,
+	params: GithubInput,
+	command: "issues" | "prs" | "commits",
+	signal: AbortSignal | undefined,
+): Promise<{
+	limit: number;
+	displayQuery: string;
+	repo: string | undefined;
+	scope: { qualifier?: string; host?: string };
+}> {
+	const limit = resolveSearchLimit(params.limit);
+	const dateField = resolveSearchDateField(command, params.dateField);
+	const dateQualifier = buildSearchDateQualifier(dateField, params.since, params.until);
+	const displayQuery = composeSearchQuery([params.query, dateQualifier]);
+	const repo = await resolveSearchRepoScope(session.cwd, normalizeOptionalString(params.repo), displayQuery, signal);
+	return { limit, displayQuery, repo, scope: searchScope(repo, displayQuery) };
+}
+
+/** Issue and pull request search share GitHub's `search/issues` endpoint, split by the `is:` qualifier. */
+async function searchIssuesOrPrs(
+	session: ToolSession,
+	params: GithubInput,
+	signal: AbortSignal | undefined,
+	command: "issues" | "prs",
+): Promise<AgentToolResult<GhToolDetails>> {
+	const { limit, displayQuery, repo, scope } = await resolveDatedSearch(session, params, command, signal);
+	const apiQuery = composeSearchQuery([displayQuery, scope.qualifier, command === "issues" ? "is:issue" : "is:pr"]);
+	const args = buildGhApiSearchArgs("issues", apiQuery, limit, { host: scope.host });
+
+	const response = await github.json<GhApiSearchResponse<GhApiSearchIssueItem>>(session.cwd, args, signal);
+	const items = (response.items ?? []).map(apiIssueToSearchResult);
+	const kind = command === "issues" ? "issues" : "pull requests";
+	return buildTextResult(formatSearchResults(kind, displayQuery, repo, items), undefined, undefined, {
+		useless: items.length === 0,
+	});
+}
+
 export async function executeSearchIssues(
 	session: ToolSession,
 	params: GithubInput,
 	signal: AbortSignal | undefined,
 ): Promise<AgentToolResult<GhToolDetails>> {
-	const limit = resolveSearchLimit(params.limit);
-	const dateField = resolveSearchDateField("issues", params.dateField);
-	const dateQualifier = buildSearchDateQualifier(dateField, params.since, params.until);
-	const displayQuery = composeSearchQuery([params.query, dateQualifier]);
-	const repo = await resolveSearchRepoScope(session.cwd, normalizeOptionalString(params.repo), displayQuery, signal);
-	const scope = searchScope(repo);
-	const apiQuery = composeSearchQuery([displayQuery, scope.qualifier, "is:issue"]);
-	const args = buildGhApiSearchArgs("issues", apiQuery, limit, { host: scope.host });
-
-	const response = await github.json<GhApiSearchResponse<GhApiSearchIssueItem>>(session.cwd, args, signal);
-	const items = (response.items ?? []).map(apiIssueToSearchResult);
-	return buildTextResult(formatSearchResults("issues", displayQuery, repo, items), undefined, undefined, {
-		useless: items.length === 0,
-	});
+	return searchIssuesOrPrs(session, params, signal, "issues");
 }
 
 export async function executeSearchPrs(
@@ -439,20 +505,7 @@ export async function executeSearchPrs(
 	params: GithubInput,
 	signal: AbortSignal | undefined,
 ): Promise<AgentToolResult<GhToolDetails>> {
-	const limit = resolveSearchLimit(params.limit);
-	const dateField = resolveSearchDateField("prs", params.dateField);
-	const dateQualifier = buildSearchDateQualifier(dateField, params.since, params.until);
-	const displayQuery = composeSearchQuery([params.query, dateQualifier]);
-	const repo = await resolveSearchRepoScope(session.cwd, normalizeOptionalString(params.repo), displayQuery, signal);
-	const scope = searchScope(repo);
-	const apiQuery = composeSearchQuery([displayQuery, scope.qualifier, "is:pr"]);
-	const args = buildGhApiSearchArgs("issues", apiQuery, limit, { host: scope.host });
-
-	const response = await github.json<GhApiSearchResponse<GhApiSearchIssueItem>>(session.cwd, args, signal);
-	const items = (response.items ?? []).map(apiIssueToSearchResult);
-	return buildTextResult(formatSearchResults("pull requests", displayQuery, repo, items), undefined, undefined, {
-		useless: items.length === 0,
-	});
+	return searchIssuesOrPrs(session, params, signal, "prs");
 }
 
 export async function executeSearchCode(
@@ -468,7 +521,7 @@ export async function executeSearchCode(
 	}
 	const limit = resolveSearchLimit(params.limit);
 	const repo = await resolveSearchRepoScope(session.cwd, normalizeOptionalString(params.repo), query, signal);
-	const scope = searchScope(repo);
+	const scope = searchScope(repo, query);
 	const apiQuery = composeSearchQuery([query, scope.qualifier]);
 	const args = buildGhApiSearchArgs("code", apiQuery, limit, {
 		host: scope.host,
@@ -487,12 +540,7 @@ export async function executeSearchCommits(
 	params: GithubInput,
 	signal: AbortSignal | undefined,
 ): Promise<AgentToolResult<GhToolDetails>> {
-	const limit = resolveSearchLimit(params.limit);
-	const dateField = resolveSearchDateField("commits", params.dateField);
-	const dateQualifier = buildSearchDateQualifier(dateField, params.since, params.until);
-	const displayQuery = composeSearchQuery([params.query, dateQualifier]);
-	const repo = await resolveSearchRepoScope(session.cwd, normalizeOptionalString(params.repo), displayQuery, signal);
-	const scope = searchScope(repo);
+	const { limit, displayQuery, repo, scope } = await resolveDatedSearch(session, params, "commits", signal);
 	const apiQuery = composeSearchQuery([displayQuery, scope.qualifier]);
 	const args = buildGhApiSearchArgs("commits", apiQuery, limit, { host: scope.host });
 

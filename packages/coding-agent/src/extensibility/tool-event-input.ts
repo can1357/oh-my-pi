@@ -1,4 +1,6 @@
-import { HL_FILE_PREFIX, HL_FILE_SUFFIX } from "@oh-my-pi/pi-tui/tools/hashline-format";
+import { isNonBlankContext } from "@oh-my-pi/pi-agent-core/tool-context";
+import { HL_FILE_PREFIX, HL_FILE_SUFFIX } from "../tools/hashline-format";
+import type { ToolCallEventResult } from "./shared-events";
 
 const LEGACY_HASHLINE_FILE_PREFIX = "¶";
 const HASHLINE_FILE_TAG_RE = /#[0-9a-fA-F]{4}$/u;
@@ -102,4 +104,23 @@ export function normalizeToolEventInput(toolName: string, input: Record<string, 
 	if (directPath) return { ...input, path: directPath };
 
 	return input;
+}
+
+/**
+ * Apply an aggregated `tool_call` result inside a tool wrapper: throws when blocked, otherwise
+ * returns the passive context to forward and the replacement input (never for `computer` calls,
+ * whose event input is a synthetic view rather than the real execution params).
+ */
+export function applyToolCallResult(
+	callResult: ToolCallEventResult | undefined,
+	defaultBlockReason: string,
+	isComputerCall: boolean,
+): { additionalContext: string | undefined; input: Record<string, unknown> | undefined } {
+	if (callResult?.block) {
+		throw new Error(callResult.reason || defaultBlockReason);
+	}
+	return {
+		additionalContext: isNonBlankContext(callResult?.additionalContext) ? callResult.additionalContext : undefined,
+		input: isComputerCall ? undefined : callResult?.input,
+	};
 }

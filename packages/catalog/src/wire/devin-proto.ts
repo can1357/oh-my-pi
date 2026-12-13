@@ -5,7 +5,7 @@
  * that already load the generated schemas.
  */
 
-import { gunzipSync } from "node:zlib";
+import { asUnsharedBytes } from "@oh-my-pi/pi-utils/bytes";
 import { fromBinary, type MessageCodec, type ProtoMessage } from "../discovery/protobuf";
 
 /**
@@ -22,7 +22,7 @@ export function decodeDevinUnaryMessage<TMessage extends ProtoMessage>(
 		return fromBinary(schema, payload);
 	} catch {
 		try {
-			return fromBinary(schema, gunzipSync(payload));
+			return fromBinary(schema, Bun.gunzipSync(asUnsharedBytes(payload)));
 		} catch {
 			return null;
 		}

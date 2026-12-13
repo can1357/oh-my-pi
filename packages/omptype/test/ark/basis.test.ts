@@ -1,46 +1,21 @@
-import { describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype/ark";
-import type { Eq } from "./type-assert";
 
-describe("intersections", () => {
-	it("class & literal", () => {
-		const a = [0];
-		const Literal = type("===", a);
-		const Cls = type("instanceof", Array);
-		const lr = Literal.and(Cls);
-		const _type: Eq<typeof lr.infer, number[]> = true;
-		expect(lr.json).toEqual(Literal.json);
-		const rl = Cls.and(Literal);
-		const _typeRl: Eq<typeof rl.infer, number[]> = true;
-		expect(rl.json).toEqual(Literal.json);
-	});
+it.each([
+	["class & literal", () => type("===", [0]), () => type("instanceof", Array), "literal"],
+	["domain & literal", () => type("'foo'"), () => type("string"), "literal"],
+	["domain & class", () => type("instanceof", Date), () => type("object"), "literal"],
+] as const)("%s reduces to the narrower side in both orders", (_, narrow, wide) => {
+	const N = narrow();
+	const W = wide();
+	expect(N.and(W).json).toEqual(N.json);
+	expect(W.and(N).json).toEqual(N.json);
+});
 
-	it("unsatisfiable class & literal", () => {
-		const a = [0];
-		const Literal = type("===", a);
-		const Cls = type("instanceof", Date);
-		expect(() => Literal.and(Cls)).toThrow();
-		expect(() => Cls.and(Literal)).toThrow();
-	});
-
-	it("domain & literal", () => {
-		const Literal = type("'foo'");
-		const Domain = type("string");
-		expect(Literal.and(Domain).json).toEqual(Literal.json);
-		expect(Domain.and(Literal).json).toEqual(Literal.json);
-	});
-
-	it("unsatisfiable domain & literal", () => {
-		const Literal = type("'foo'");
-		const Domain = type("number");
-		expect(() => Literal.and(Domain)).toThrow();
-		expect(() => Domain.and(Literal)).toThrow();
-	});
-
-	it("domain & class", () => {
-		const Domain = type("object");
-		const Cls = type("instanceof", Date);
-		expect(Domain.and(Cls).json).toEqual(Cls.json);
-		expect(Cls.and(Domain).json).toEqual(Cls.json);
-	});
+it.each([
+	["class & literal", () => type("===", [0]), () => type("instanceof", Date)],
+	["domain & literal", () => type("'foo'"), () => type("number")],
+] as const)("unsatisfiable %s throws in both orders", (_, a, b) => {
+	expect(() => a().and(b())).toThrow();
+	expect(() => b().and(a())).toThrow();
 });

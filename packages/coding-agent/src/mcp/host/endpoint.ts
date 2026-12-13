@@ -66,6 +66,16 @@ const INVALID_REQUEST = -32600;
 /** Params key of a request without parameters: the first page of a list. */
 const FIRST_PAGE = cacheParamsKey(undefined);
 
+/**
+ * Whether a request declares elicitation, so the server may ask its user before answering. Such a
+ * request never joins another's fetch: the answer it waits on is its own user's.
+ */
+function mayAskUser(params: Record<string, unknown>): boolean {
+	const meta = isRecord(params._meta) ? params._meta : undefined;
+	const capabilities = meta?.[MCPMeta.clientCapabilities];
+	return isRecord(capabilities) && capabilities.elicitation !== undefined;
+}
+
 /** Failed starts and unexpected exits within {@link CRASH_WINDOW_MS} that open the crash guard. */
 const CRASH_LIMIT = 5;
 const CRASH_WINDOW_MS = 30_000;
@@ -153,6 +163,8 @@ interface PeerRecord {
 
 /** One upstream fetch shared by every link that asked for the same cacheable result. */
 interface Flight {
+	/** Its entry in the in-flight lookup. */
+	id: string;
 	method: string;
 	/** Params key of the request, see `cacheParamsKey`. */
 	key: string;
@@ -467,6 +479,8 @@ export class McpEndpoint implements ModuleUnit {
 
 	readonly #links = new Set<Link>();
 	readonly #flights = new Map<string, Flight>();
+	/** Counter that gives each unshared flight its own lookup id. */
+	#ownFlights = 0;
 	/** Upstream work the host does for itself (revalidation, reconcile, its own subscription), each with a deadline. */
 	readonly #hostWork = new Set<AbortController>();
 	/** Upstreams being shut down; `stop` waits for them so no process outlives the unit. */
@@ -762,7 +776,7 @@ export class McpEndpoint implements ModuleUnit {
 			return { ...entry.result, _meta: { ...stored, [OmpMeta.stale]: true } };
 		}
 		this.#served = link;
-		return await this.#join(this.#flight(method, params, key), signal, onProgress);
+		return await this.#join(this.#flight(method, params, key, !mayAskUser(params)), signal, onProgress);
 	}
 
 	/** A `tools/call` rejected as invalid while a tools list is stored suggests the list is out of date. */
@@ -806,6 +820,13 @@ export class McpEndpoint implements ModuleUnit {
 		stage: "connect" | "receive",
 	): Promise<MCPTransportError> {
 		const failure: UpstreamFailure = normalizeMCPTransportError(error, { transport: this.#transport, stage });
+		if (this.era === "modern" && failure.rpc?.code === MCPErrorCode.UnsupportedProtocolVersion) {
+			try {
+				this.#store.clearEra(this.#publicIdentity, "modern");
+			} catch (error) {
+				logger.debug("MCP era invalidation failed", { server: this.#name, error: String(error) });
+			}
+		}
 		if (failure.rpc || !record) return failure;
 		if (!record.exit && Object.hasOwn(LOST_UPSTREAM, failure.failure) && record.peer.pid !== undefined) {
 			// The pipe closes before the exit is reaped; `#closed` records it first when it arrives in time.
@@ -882,9 +903,12 @@ export class McpEndpoint implements ModuleUnit {
 
 	// ── shared fetches and the store ─────────────────────────────────────────
 
-	/** The in-flight fetch of a cacheable result, started when there is none. Its result is stored on completion. */
-	#flight(method: string, params: Record<string, unknown>, key: string): Flight {
-		const id = `${method}\n${key}`;
+	/**
+	 * The in-flight fetch of a cacheable result, joined when `shared` and one
+	 * is already running, started otherwise. Its result is stored on completion.
+	 */
+	#flight(method: string, params: Record<string, unknown>, key: string, shared = true): Flight {
+		const id = shared ? `${method}\n${key}` : `${method}\n${key}\n${++this.#ownFlights}`;
 		const existing = this.#flights.get(id);
 		if (existing) return existing;
 		const controller = new AbortController();
@@ -904,7 +928,7 @@ export class McpEndpoint implements ModuleUnit {
 			});
 		// Waiters observe the outcome through `#join`; a flight abandoned by all of them rejects unobserved.
 		promise.catch(() => {});
-		const flight: Flight = { method, key, superseded: false, promise, controller, waiters: 0, progress };
+		const flight: Flight = { id, method, key, superseded: false, promise, controller, waiters: 0, progress };
 		this.#flights.set(id, flight);
 		return flight;
 	}
@@ -926,8 +950,7 @@ export class McpEndpoint implements ModuleUnit {
 		} finally {
 			if (onProgress) flight.progress.delete(onProgress);
 			if (--flight.waiters === 0) {
-				const id = `${flight.method}\n${flight.key}`;
-				if (this.#flights.get(id) === flight) this.#flights.delete(id);
+				if (this.#flights.get(flight.id) === flight) this.#flights.delete(flight.id);
 				flight.controller.abort(new Error("MCP request abandoned"));
 			}
 		}
@@ -950,11 +973,13 @@ export class McpEndpoint implements ModuleUnit {
 	 * Forget what the store holds for `methods` under both identities. Fetches
 	 * of them still in flight are superseded: they leave the lookup at once, so
 	 * the next request fetches anew, and their results are not stored. `key`
-	 * (a `cacheParamsKey`) limits both to the request with those parameters.
+	 * (a `cacheParamsKey` of params alone) limits both to requests with those
+	 * parameters, whatever capabilities they declared.
 	 */
 	#invalidate(methods: readonly string[], key?: string): void {
 		for (const [id, flight] of this.#flights) {
-			if (!methods.includes(flight.method) || (key !== undefined && flight.key !== key)) continue;
+			if (!methods.includes(flight.method)) continue;
+			if (key !== undefined && flight.key !== key && !flight.key.startsWith(`${key}\n`)) continue;
 			flight.superseded = true;
 			this.#flights.delete(id);
 		}
@@ -1301,7 +1326,8 @@ export class McpEndpoint implements ModuleUnit {
 
 	/** Forget stored reads now that `uri` changed, and keep a read of it still in flight out of the store. */
 	#resourceUpdated(uri: unknown): void {
-		if (typeof uri === "string") this.#invalidate([RESOURCE_READ_METHOD], cacheParamsKey({ uri }));
+		if (typeof uri !== "string") return;
+		this.#invalidate([RESOURCE_READ_METHOD], cacheParamsKey({ uri }));
 	}
 
 	/**

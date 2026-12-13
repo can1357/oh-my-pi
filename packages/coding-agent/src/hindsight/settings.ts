@@ -5,6 +5,7 @@
 import { register } from "../config/registry";
 
 const HINDSIGHT_RECALL_TYPES_DEFAULT: string[] = ["world", "experience"];
+const HINDSIGHT_CONVERSATION_TAGS_DEFAULT: string[] = [];
 
 /** Integer `HINDSIGHT_*` variables: base-10 `parseInt` prefix (`5000ms` → 5000, `2.5` → 2); other text is unset. */
 function parseEnvInteger(raw: string): number | undefined {
@@ -185,6 +186,12 @@ export const cfgHindsightRetainOverlapTurns = register({
 
 export const cfgHindsightRetainContext = register({ id: "hindsight.retainContext", type: "string", default: "omp" });
 
+export const cfgHindsightConversationTags = register({
+	id: "hindsight.conversationTags",
+	type: "array",
+	default: HINDSIGHT_CONVERSATION_TAGS_DEFAULT,
+});
+
 export const cfgHindsightRecallBudget = register({
 	id: "hindsight.recallBudget",
 	env: "HINDSIGHT_RECALL_BUDGET",
@@ -280,6 +287,42 @@ export const cfgHindsightMentalModelAutoSeed = register({
 		description:
 			"At session start, create any built-in mental models (project-conventions, project-decisions, user-preferences) that do not yet exist on the bank.",
 		condition: "hindsightActive",
+	},
+});
+
+/** Hindsight's accepted `max_tokens` range for mental-model create/update. */
+const MENTAL_MODEL_MAX_TOKENS_MIN = 256;
+const MENTAL_MODEL_MAX_TOKENS_MAX = 8192;
+
+function isMentalModelMaxTokens(value: unknown): value is number {
+	return (
+		typeof value === "number" &&
+		Number.isInteger(value) &&
+		value >= MENTAL_MODEL_MAX_TOKENS_MIN &&
+		value <= MENTAL_MODEL_MAX_TOKENS_MAX
+	);
+}
+
+/**
+ * Server-side completion budget for reflect/refresh of auto-seeded mental models; overrides each
+ * built-in seed's `max_tokens` when set. Applied only when a model is created (seeding is create-only).
+ */
+export const cfgHindsightMentalModelMaxTokens = register({
+	id: "hindsight.mentalModelMaxTokens",
+	env: {
+		name: "HINDSIGHT_MENTAL_MODEL_MAX_TOKENS",
+		parse: raw => {
+			const value = parseEnvInteger(raw);
+			return isMentalModelMaxTokens(value) ? value : undefined;
+		},
+	},
+	type: "number",
+	default: undefined,
+	validate: raw => {
+		if (raw === undefined || raw === null || isMentalModelMaxTokens(raw)) return;
+		throw new Error(
+			`Invalid hindsight.mentalModelMaxTokens: expected an integer from ${MENTAL_MODEL_MAX_TOKENS_MIN} to ${MENTAL_MODEL_MAX_TOKENS_MAX}, got ${Bun.inspect(raw)}.`,
+		);
 	},
 });
 

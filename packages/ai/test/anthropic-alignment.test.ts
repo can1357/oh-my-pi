@@ -6,7 +6,11 @@ import * as tls from "node:tls";
 import { type as arkType } from "@oh-my-pi/omptype";
 import { Effort } from "@oh-my-pi/pi-ai";
 import { NO_AUTH_SENTINEL } from "@oh-my-pi/pi-ai/auth-retry";
+import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
+import { streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
 import {
+	type AnthropicClientOptionsArgs,
+	type AnthropicOptions,
 	applyClaudeToolPrefix,
 	buildAnthropicClientOptions,
 	claudeCodeSystemInstruction,
@@ -17,27 +21,57 @@ import {
 	streamAnthropic,
 	stripClaudeToolPrefix,
 } from "@oh-my-pi/pi-ai/providers/anthropic";
-import { streamBedrock } from "@oh-my-pi/pi-ai/providers/amazon-bedrock";
-import { bedrockAnthropicChunkEvent } from "./helpers/bedrock-stream";
-import { buildAnthropicHeaders, mapStainlessArch, mapStainlessOs } from "@oh-my-pi/pi-ai/providers/anthropic-headers";
+import {
+	type AnthropicHeaderOptions,
+	buildAnthropicHeaders,
+	mapStainlessArch,
+	mapStainlessOs,
+} from "@oh-my-pi/pi-ai/providers/anthropic-headers";
 import type { MessageCreateParams } from "@oh-my-pi/pi-ai/providers/anthropic-wire";
 import { getClaudeCodeVersion } from "@oh-my-pi/pi-ai/providers/claude-code-fingerprint";
-import { getEnvApiKey } from "@oh-my-pi/pi-ai/env-api-key";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import type {
 	AssistantMessage,
-	CacheRetention,
 	Context,
 	Model,
 	ModelSpec,
+	ThinkingConfig,
 	TJsonSchema,
-	TokenTaskBudget,
 	Tool,
 } from "@oh-my-pi/pi-ai/types";
+import { resolveClaudeCodeTurn } from "@oh-my-pi/pi-ai/providers/claude-code-turn";
+import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { removeSyncWithRetries } from "@oh-my-pi/pi-utils";
 import { withEnv, withOfficialAnthropicEndpoint } from "./helpers";
-import { requestBodyText } from "@oh-my-pi/pi-ai/utils/request-body";
+import { bedrockAnthropicChunkEvent } from "./helpers/bedrock-stream";
+
+type AnthropicModel = Model<"anthropic-messages">;
+type WireBlock = { type?: string; text?: string; cache_control?: unknown };
+type WireSchema = { [key: string]: unknown; properties?: Record<string, WireSchema>; items?: WireSchema };
+type Payload = {
+	system?: WireBlock[];
+	messages?: Array<{ role: string; content: string | WireBlock[] }>;
+	tools?: Array<{
+		name?: string;
+		strict?: boolean;
+		eager_input_streaming?: boolean;
+		cache_control?: unknown;
+		input_schema?: WireSchema;
+	}>;
+	tool_choice?: unknown;
+	metadata?: { user_id?: string };
+	max_tokens?: number;
+	temperature?: number;
+	top_p?: number;
+	top_k?: number;
+	thinking?: { type?: string; display?: string; budget_tokens?: number };
+	context_management?: unknown;
+	output_config?: unknown;
+	fallbacks?: unknown;
+	anthropic_beta?: string[];
+	diagnostics?: unknown;
+};
 
 const ANTHROPIC_MODEL_SPEC: ModelSpec<"anthropic-messages"> = {
 	id: "claude-sonnet-4-5",
@@ -51,91 +85,128 @@ const ANTHROPIC_MODEL_SPEC: ModelSpec<"anthropic-messages"> = {
 	contextWindow: 200_000,
 	maxTokens: 8_192,
 };
-
-const ANTHROPIC_MODEL: Model<"anthropic-messages"> = buildModel(ANTHROPIC_MODEL_SPEC);
-
-const CLOUDFLARE_ANTHROPIC_MODEL: Model<"anthropic-messages"> = buildModel({
-	...ANTHROPIC_MODEL_SPEC,
+const model = (overrides: Partial<ModelSpec<"anthropic-messages">> = {}): AnthropicModel =>
+	buildModel({ ...ANTHROPIC_MODEL_SPEC, ...overrides });
+const ANTHROPIC_MODEL = model();
+const UMANS_ANTHROPIC_MODEL = model({ id: "umans-kimi-k2.7", provider: "umans", baseUrl: "https://api.code.umans.ai" });
+const CLOUDFLARE_ANTHROPIC_MODEL = model({
 	id: "anthropic/claude-sonnet-4-5",
-	name: "Claude Sonnet 4.5 via Cloudflare",
 	provider: "cloudflare-ai-gateway",
 	baseUrl: "https://gateway.ai.cloudflare.com/v1/account/gateway/anthropic",
 });
-
-const UMANS_ANTHROPIC_MODEL: Model<"anthropic-messages"> = buildModel({
-	...ANTHROPIC_MODEL_SPEC,
-	id: "umans-kimi-k2.7",
-	name: "Umans Kimi K2.7 Code",
-	provider: "umans",
-	baseUrl: "https://api.code.umans.ai",
-	maxTokens: 32_768,
-});
-
-function createAbortedSignal(): AbortSignal {
-	const controller = new AbortController();
-	controller.abort();
-	return controller.signal;
-}
-
-type CaptureAnthropicOptions = {
-	isOAuth?: boolean;
-	cacheRetention?: CacheRetention;
-	metadata?: { user_id?: string; account_uuid?: string; accountId?: string; account_id?: string };
-	thinkingEnabled?: boolean;
-	reasoning?: Effort;
-	temperature?: number;
-	topP?: number;
-	topK?: number;
-	taskBudget?: TokenTaskBudget;
-	toolChoice?: "auto" | "any" | "none" | { type: "tool"; name: string };
-	thinkingDisplay?: "summarized" | "omitted";
-	sessionId?: string;
-	headers?: Record<string, string>;
+const ADAPTIVE: ThinkingConfig = {
+	mode: "anthropic-adaptive",
+	efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
 };
+const OPUS_47 = model({ id: "claude-opus-4-7", thinking: ADAPTIVE });
+const VERTEX_URL =
+	"https://us-east5-aiplatform.googleapis.com/v1/projects/p/locations/us-east5/publishers/anthropic/models";
+const OPUS_55 = model({ id: "claude-opus-5-5", thinking: ADAPTIVE });
+/**
+ * Claude Code 2.1.336's captured main-request betas for Opus 5.5 with a 1h cache, plus omp's
+ * fallback credit. Deferred tools add `advanced-tool-use-2025-11-20` per request.
+ */
+const CC_OAUTH_BETAS =
+	"claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,prompt-caching-scope-2026-01-05,per-turn-control-2026-07-01,mid-conversation-tool-changes-2026-07-01,tool-provenance-2026-10-26,thinking-token-count-2026-05-13,mid-conversation-system-clear-at-2026-08-21,effort-2025-11-24,thinking-binding-controls-2026-08-01,extended-cache-ttl-2025-04-11,cache-diagnosis-2026-04-07,fallback-credit-2026-06-01";
+// Read lazily: a version-too-old retry adopts a newer version for the rest of the process.
+const ccUserAgent = () => `claude-cli/${getClaudeCodeVersion()} (external, cli)`;
+const SESSION_ID = "167ec5b4-e711-4169-879f-84fa52679d9c";
+const ACCOUNT_ID = "12345678-1234-1234-1234-1234567890ab";
+const OTHER_ID = "abcdefab-cdef-abcd-efab-cdefabcdef12";
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const H1 = { type: "ephemeral", ttl: "1h" };
+const EPHEMERAL = { type: "ephemeral" };
 
-function captureAnthropicPayload(
-	model: Model<"anthropic-messages">,
-	context: Context,
-	options?: CaptureAnthropicOptions,
-): Promise<unknown> {
-	const { promise, resolve } = Promise.withResolvers<unknown>();
-	streamAnthropic(model, context, {
+const user = (content: string) => ({ role: "user" as const, content, timestamp: 0 });
+const ctx = (extra: Partial<Context> = {}, text = "Hi"): Context => ({
+	systemPrompt: ["Stay concise."],
+	messages: [user(text)],
+	...extra,
+});
+const assistant = (content: AssistantMessage["content"], stopReason: AssistantMessage["stopReason"] = "stop") =>
+	({
+		role: "assistant",
+		content,
+		api: "anthropic-messages",
+		provider: "anthropic",
+		model: ANTHROPIC_MODEL.id,
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason,
+		timestamp: 0,
+	}) satisfies AssistantMessage;
+const schema = (properties: Record<string, unknown>, required = Object.keys(properties)) =>
+	({ type: "object", properties, required }) as TJsonSchema;
+const tool = (name: string, extra: Partial<Tool> = {}): Tool => ({
+	name,
+	description: `${name} tool`,
+	parameters: schema({ value: { type: "string" } }),
+	...extra,
+});
+const LOOKUP: Tool = { name: "lookup", description: "Lookup", parameters: schema({}) };
+const cacheAt = (content: string | WireBlock[] | undefined, index = 0) =>
+	Array.isArray(content) ? content.at(index)?.cache_control : undefined;
+
+/** Resolves the request body built for an already-aborted stream (OAuth by default). */
+function capture(m: AnthropicModel = ANTHROPIC_MODEL, context = ctx(), options: AnthropicOptions = {}) {
+	const { promise, resolve } = Promise.withResolvers<Payload>();
+	streamAnthropic(m, context, {
 		apiKey: "sk-ant-oat-test",
-		isOAuth: options?.isOAuth ?? true,
-		cacheRetention: options?.cacheRetention,
-		metadata: options?.metadata,
-		signal: createAbortedSignal(),
-		thinkingEnabled: options?.thinkingEnabled,
-		reasoning: options?.reasoning,
-		temperature: options?.temperature,
-		topP: options?.topP,
-		topK: options?.topK,
-		taskBudget: options?.taskBudget,
-		toolChoice: options?.toolChoice,
-		thinkingDisplay: options?.thinkingDisplay,
-		sessionId: options?.sessionId,
-		headers: options?.headers,
-		onPayload: payload => resolve(payload),
+		isOAuth: true,
+		signal: AbortSignal.abort(),
+		...options,
+		onPayload: payload => resolve(payload as Payload),
 	});
 	return promise;
 }
 
-function captureSimpleAnthropicPayload(
-	model: Model<"anthropic-messages">,
-	context: Context,
-	reasoning: Effort,
-): Promise<unknown> {
-	const { promise, resolve } = Promise.withResolvers<unknown>();
-	streamSimple(model, context, {
-		apiKey: "sk-ant-oat-test",
-		signal: createAbortedSignal(),
-		reasoning,
-		onPayload: payload => resolve(payload),
+const jsonResponse = (body: string, status = 400) =>
+	new Response(body, { status, headers: { "Content-Type": "application/json" } });
+const CAPTURED_ERROR = JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "captured" } });
+const sseStop = () =>
+	new Response('event: message_stop\ndata: {"type":"message_stop"}\n\n', {
+		status: 200,
+		headers: { "content-type": "text/event-stream" },
 	});
-	return promise;
+
+/** Sends one request through a fetch that records headers and body, then fails with a 400. */
+async function send(m: AnthropicModel, context: Context, options: AnthropicOptions) {
+	const sent = { headers: new Headers(), beta: "", body: {} as Payload };
+	const fetchMock = (async (_input: string | URL | Request, init?: RequestInit) => {
+		sent.headers = new Headers(init?.headers);
+		sent.beta = sent.headers.get("anthropic-beta") ?? "";
+		sent.body = JSON.parse(requestBodyText(init) ?? "{}");
+		return jsonResponse(CAPTURED_ERROR);
+	}) as typeof fetch;
+	await streamAnthropic(m, context, { ...options, fetch: fetchMock }).result();
+	return sent;
 }
 
-function countSerializedSchemaParameters(schema: unknown): { optionalCount: number; unionCount: number } {
+const clientOptions = (args: Partial<AnthropicClientOptionsArgs> = {}) =>
+	buildAnthropicClientOptions({ model: ANTHROPIC_MODEL, apiKey: "sk-ant-api-test", ...args });
+const betaOf = (args: Partial<AnthropicClientOptionsArgs>) => clientOptions(args).defaultHeaders["anthropic-beta"];
+
+async function userIdOf(options: AnthropicOptions) {
+	return (await capture(ANTHROPIC_MODEL, ctx(), options)).metadata?.user_id;
+}
+function parseUserId(userId: string | undefined) {
+	return JSON.parse(userId ?? "{}") as { device_id?: string; account_uuid?: string; session_id?: string };
+}
+function expectClaudeMetadataUserId(userId: string | undefined, expectedSessionId?: string): void {
+	const parsed = parseUserId(userId);
+	expect(parsed.device_id).toMatch(/^[0-9a-f]{64}$/);
+	if (parsed.account_uuid !== undefined) expect(parsed.account_uuid).toMatch(UUID);
+	if (expectedSessionId) expect(parsed.session_id).toBe(expectedSessionId);
+	else expect(parsed.session_id).toMatch(UUID);
+}
+
+function countSerializedSchemaParameters(value: unknown): { optionalCount: number; unionCount: number } {
 	const counts = { optionalCount: 0, unionCount: 0 };
 	const visit = (node: unknown): void => {
 		if (node === null || typeof node !== "object") return;
@@ -145,76 +216,64 @@ function countSerializedSchemaParameters(schema: unknown): { optionalCount: numb
 			counts.optionalCount += Object.keys(record.properties).filter(name => !required.has(name)).length;
 		}
 		if (Array.isArray(record.type) || Array.isArray(record.anyOf)) counts.unionCount++;
-		for (const value of Object.values(node)) visit(value);
+		for (const key in record) visit(record[key]);
 	};
 	// Match the wire representation, without deduplicating shared schema objects.
-	visit(JSON.parse(JSON.stringify(schema)));
+	visit(JSON.parse(JSON.stringify(value)));
 	return counts;
-}
-
-function expectClaudeMetadataUserId(userId: string | undefined, expectedSessionId?: string): void {
-	expect(typeof userId).toBe("string");
-	const parsed = JSON.parse(userId ?? "{}") as {
-		device_id?: unknown;
-		account_uuid?: unknown;
-		session_id?: unknown;
-	};
-	expect(typeof parsed.device_id).toBe("string");
-	if (typeof parsed.device_id === "string") {
-		expect(parsed.device_id).toMatch(/^[0-9a-f]{64}$/);
-	}
-	if (parsed.account_uuid !== undefined) {
-		expect(parsed.account_uuid).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
-	}
-	if (expectedSessionId) {
-		expect(parsed.session_id).toBe(expectedSessionId);
-	} else {
-		expect(typeof parsed.session_id).toBe("string");
-		if (typeof parsed.session_id === "string") {
-			expect(parsed.session_id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/);
-		}
-	}
 }
 
 withOfficialAnthropicEndpoint();
 
 describe("Anthropic request fingerprint alignment", () => {
 	it("maps Stainless OS and arch values from explicit inputs", () => {
-		expect(mapStainlessOs("darwin")).toBe("MacOS");
-		expect(mapStainlessOs("windows")).toBe("Windows");
-		expect(mapStainlessOs("linux")).toBe("Linux");
-		expect(mapStainlessOs("freebsd")).toBe("FreeBSD");
-		expect(mapStainlessOs("solaris")).toBe("Other::solaris");
-
-		expect(mapStainlessArch("x64")).toBe("x64");
-		expect(mapStainlessArch("amd64")).toBe("x64");
-		expect(mapStainlessArch("arm64")).toBe("arm64");
-		expect(mapStainlessArch("386")).toBe("x86");
-		expect(mapStainlessArch("x86")).toBe("x86");
-		expect(mapStainlessArch("sparc64")).toBe("other::sparc64");
+		const os: Array<[string, string]> = [
+			["darwin", "MacOS"],
+			["windows", "Windows"],
+			["linux", "Linux"],
+			["freebsd", "FreeBSD"],
+			["solaris", "Other::solaris"],
+		];
+		for (const [input, expected] of os) expect<string>(mapStainlessOs(input)).toBe(expected);
+		const arch: Array<[string, string]> = [
+			["x64", "x64"],
+			["amd64", "x64"],
+			["arm64", "arm64"],
+			["386", "x86"],
+			["x86", "x86"],
+			["sparc64", "other::sparc64"],
+		];
+		for (const [input, expected] of arch) expect<string>(mapStainlessArch(input)).toBe(expected);
 	});
 
-	it("matches Claude Code OAuth header defaults", () => {
-		const sessionId = "167ec5b4-e711-4169-879f-84fa52679d9c";
-		const { defaultHeaders: headers } = buildAnthropicClientOptions({
-			model: ANTHROPIC_MODEL,
+	it("matches Claude Code's OAuth main-request headers", () => {
+		const { defaultHeaders: headers } = clientOptions({
+			model: OPUS_55,
 			apiKey: "sk-ant-oat-test",
 			isOAuth: true,
-			stream: true,
 			hasTools: true,
+			extendedCacheTtl: true,
 			thinkingEnabled: true,
-			sessionId,
+			sessionId: SESSION_ID,
+			claudeCodeTurn: resolveClaudeCodeTurn([user("Hi")], { agentRequest: true, sessionId: SESSION_ID }),
 		});
 
-		expect(headers.Accept).toBe("application/json");
-		expect(headers["User-Agent"]).toBe(`claude-cli/${getClaudeCodeVersion()} (external, cli)`);
-		expect(headers["X-Stainless-Arch"]).toBe(mapStainlessArch(process.arch));
-		expect(headers["X-Stainless-OS"]).toBe(mapStainlessOs(process.platform));
-		expect(headers["X-Stainless-Package-Version"]).toBe("0.128.0");
-		expect(headers["X-Stainless-Runtime-Version"]).toBe("v26.12.1");
-		expect(headers["X-Stainless-Timeout"]).toBe("600");
-		expect(headers["anthropic-client-platform"]).toBeUndefined();
-		expect(headers["anthropic-client-version"]).toBeUndefined();
+		expect(headers).toMatchObject({
+			Accept: "application/json",
+			"User-Agent": ccUserAgent(),
+			"X-Stainless-Arch": mapStainlessArch(process.arch),
+			"X-Stainless-OS": mapStainlessOs(process.platform),
+			"X-Stainless-Package-Version": "0.128.0",
+			"X-Stainless-Runtime-Version": "v26.12.1",
+			"X-Stainless-Timeout": "600",
+			"X-Claude-Code-Session-Id": SESSION_ID,
+			"anthropic-beta": CC_OAUTH_BETAS,
+			"x-claude-1p-request-class": "main",
+			"x-claude-code-request-class": "main",
+			"x-claude-code-sandy-plover": "[]",
+		});
+		expect(headers["x-claude-code-prompt-id"]).toMatch(UUID);
+		expect(headers["x-client-request-id"]).toMatch(UUID);
 		expect(Object.keys(headers)).toEqual([
 			"Accept",
 			"Content-Type",
@@ -233,419 +292,270 @@ describe("Anthropic request fingerprint alignment", () => {
 			"anthropic-version",
 			"Authorization",
 			"x-app",
+			"x-claude-1p-request-class",
+			"x-claude-code-prompt-id",
+			"x-claude-code-request-class",
+			"x-claude-code-sandy-plover",
+			"x-client-request-id",
 			"Connection",
 			"Accept-Encoding",
 		]);
-		expect(headers["X-Claude-Code-Session-Id"]).toBe(sessionId);
-		expect(headers["anthropic-beta"]).toBe(
-			"claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,effort-2025-11-24,fallback-credit-2026-06-01",
+	});
+
+	it("attributes an agent-loop request to its prompt, previous response, and used tools", async () => {
+		const answered = {
+			...assistant([{ type: "text", text: "Hello" }]),
+			requestId: "req_011A",
+			responseId: "msg_011A",
+		};
+		const toolTurn = {
+			...assistant([{ type: "toolCall", id: "tool-1", name: "lookup", arguments: {} }], "toolUse"),
+			requestId: "req_011B",
+			responseId: "msg_011B",
+		};
+		const failed = { ...assistant([], "error"), requestId: "req_011C", responseId: "msg_011C" };
+		const prompt = [{ ...user("Hi"), timestamp: 1 }, answered, { ...user("Use the tool"), timestamp: 2 }];
+		const loop = [
+			...prompt,
+			toolTurn,
+			{
+				role: "toolResult" as const,
+				toolCallId: "tool-1",
+				toolName: "lookup",
+				content: [{ type: "text" as const, text: "found" }],
+				details: {},
+				isError: false,
+				timestamp: 3,
+			},
+			failed,
+		];
+		const options = { apiKey: "sk-ant-oat-test", isOAuth: true, sessionId: SESSION_ID };
+
+		// Opus 5.5 declares inactive tools as deferred.
+		const first = await send(
+			OPUS_55,
+			ctx({ tools: [LOOKUP], inactiveTools: [tool("later")], messages: prompt }),
+			options,
 		);
-		expect(headers["x-client-request-id"]).toBeUndefined();
+		expect(first.body.tools?.map(wire => wire.name)).toContain(applyClaudeToolPrefix("later"));
+		expect(first.beta).toContain("advanced-tool-use-2025-11-20");
+		const { headers, body } = await send(ANTHROPIC_MODEL, ctx({ tools: [LOOKUP], messages: loop }), options);
+
+		const promptId = headers.get("x-claude-code-prompt-id");
+		expect(promptId).toMatch(UUID);
+		// One prompt id spans the whole tool loop; an errored response is not a previous one.
+		expect(first.headers.get("x-claude-code-prompt-id")).toBe(promptId);
+		expect(body.system?.[0]?.text).toMatch(
+			new RegExp(
+				`; cch=[0-9a-f]{5}; cc_prev_req=req_011B; cc_prompt_id=${promptId}; cc_turn_origin=human; cc_prompt_index=2; cc_turn_index=2;$`,
+			),
+		);
+		expect(first.body.diagnostics).toEqual({ previous_message_id: "msg_011A" });
+		expect(body.diagnostics).toEqual({ previous_message_id: "msg_011B" });
+		expect(first.headers.get("x-claude-code-sandy-plover")).toBe("[]");
+		expect(headers.get("x-claude-code-sandy-plover")).toBe(`[{"name":"${applyClaudeToolPrefix("lookup")}"}]`);
+	});
+
+	it("sends diagnostics only to the first-party API (#21756)", async () => {
+		const answered = { ...assistant([{ type: "text", text: "Hello" }]), responseId: "msg_011A" };
+		const context = ctx({ tools: [LOOKUP], messages: [user("Hi"), answered, user("Again")] });
+		const options = { apiKey: "sk-ant-oat-test", isOAuth: true, sessionId: SESSION_ID };
+		const gateway = model({ provider: "my-gateway", baseUrl: "http://localhost:4000/v1" });
+
+		expect((await send(ANTHROPIC_MODEL, context, options)).body.diagnostics).toEqual({
+			previous_message_id: "msg_011A",
+		});
+		const { headers, body } = await send(gateway, context, options);
+		expect(headers.get("x-claude-code-request-class")).toBe("main");
+		expect(body.diagnostics).toBeUndefined();
+	});
+
+	it("keeps side queries out of the prompt attribution", async () => {
+		const { headers, body } = await send(ANTHROPIC_MODEL, ctx(), { apiKey: "sk-ant-oat-test", isOAuth: true });
+
+		expect(headers.get("x-claude-code-request-class")).toBe("auxiliary");
+		expect(headers.get("x-claude-1p-request-class")).toBe("summary-extraction");
+		expect(headers.get("x-claude-code-prompt-id")).toBeNull();
+		expect(headers.get("anthropic-beta")).toContain("claude-code-side-query-2026-09-29");
+		expect(body.system?.[0]?.text).toMatch(/; cch=[0-9a-f]{5};$/);
+		expect(body.diagnostics).toBeUndefined();
+	});
+
+	it.each([
+		["Opus 5.5", OPUS_55, "updates", true],
+		["Opus 4.7, which writes no progress updates", OPUS_47, "summarized", false],
+	] as const)("asks %s for progress updates only where it writes them", async (_, m, display, beta) => {
+		const { body, beta: betas } = await send(m, ctx(), {
+			apiKey: "sk-ant-api-test",
+			thinkingEnabled: true,
+			thinkingDisplay: "updates",
+		});
+
+		expect(body.thinking?.display).toBe(display);
+		expect(betas.includes("thinking-display-updates-2026-08-18")).toBe(beta);
 	});
 
 	it("omits the legacy redact-thinking beta from Claude Code requests", () => {
-		const baseArgs = {
-			model: ANTHROPIC_MODEL,
-			apiKey: "sk-ant-oat-test",
-			stream: true,
-			interleavedThinking: true,
-			hasTools: true,
-			thinkingEnabled: true,
-		} as const;
-
-		const visible = buildAnthropicClientOptions(baseArgs);
-		expect(visible.defaultHeaders["anthropic-beta"]).not.toContain("redact-thinking-2026-02-12");
-
-		const hidden = buildAnthropicClientOptions({ ...baseArgs, thinkingDisplay: "omitted" });
-		expect(hidden.defaultHeaders["anthropic-beta"]).not.toContain("redact-thinking-2026-02-12");
-
-		const hiddenUtility = buildAnthropicClientOptions({
-			...baseArgs,
-			hasTools: false,
-			thinkingEnabled: false,
-			thinkingDisplay: "omitted",
-		});
-		expect(hiddenUtility.defaultHeaders["anthropic-beta"]).not.toContain("redact-thinking-2026-02-12");
-		// Drift guard: the no-tools/no-thinking utility branch is a distinct code path
-		// (buildClaudeCodeBetas utility defaults) from the agent branch asserted above. Its
-		// OAuth beta must be present verbatim — dropping `oauth-2025-04-20` there silently
-		// reintroduces the upstream 403 with no other test failing.
-		expect(hiddenUtility.defaultHeaders["anthropic-beta"]).toContain("oauth-2025-04-20");
+		const base = { apiKey: "sk-ant-oat-test", interleavedThinking: true, hasTools: true, thinkingEnabled: true };
+		const utility = { ...base, hasTools: false, thinkingEnabled: false, thinkingDisplay: "omitted" } as const;
+		for (const args of [base, { ...base, thinkingDisplay: "omitted" } as const, utility]) {
+			expect(betaOf(args)).not.toContain("redact-thinking-2026-02-12");
+		}
+		// The no-tools/no-thinking utility branch builds its betas separately; dropping the OAuth beta there 403s.
+		expect(betaOf(utility)).toContain("oauth-2025-04-20");
 	});
 
 	it("never advertises context-1m on OAuth requests for million-token models (#7238)", () => {
-		// OAuth subscription credentials have no long-context credit balance, so
-		// advertising `context-1m-2025-08-07` hard-429s beta-gated 1M models
-		// ("Usage credits are required for long context requests") regardless of
-		// prompt size, breaking every subagent on Claude Pro/Max.
-		const longContextModel = buildModel({
-			...ANTHROPIC_MODEL_SPEC,
-			id: "claude-opus-5",
-			name: "Claude Opus 5",
-			contextWindow: 1_000_000,
-		});
-		const options = buildAnthropicClientOptions({
-			model: longContextModel,
+		// OAuth subscriptions have no long-context credit, so the beta hard-429s every 1M-model request.
+		const beta = betaOf({
+			model: model({ id: "claude-opus-5", contextWindow: 1_000_000 }),
 			apiKey: "sk-ant-oat-test",
-			stream: true,
 			hasTools: true,
 			thinkingEnabled: true,
 		});
-
-		expect(options.defaultHeaders["anthropic-beta"]).toBe(
-			"claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,thinking-token-count-2026-05-13,context-management-2025-06-27,prompt-caching-scope-2026-01-05,effort-2025-11-24,fallback-credit-2026-06-01",
-		);
-		expect(options.defaultHeaders["anthropic-beta"]).not.toContain("context-1m-2025-08-07");
+		expect(beta).toContain("oauth-2025-04-20");
+		expect(beta).not.toContain("context-1m-2025-08-07");
 	});
 
-	it("places a 1h breakpoint on the trailing message in a one-message OAuth request by default", async () => {
-		const payload = (await captureAnthropicPayload(ANTHROPIC_MODEL, {
-			systemPrompt: ["Stay concise."],
-			messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-		})) as {
-			system?: Array<{ text?: string; cache_control?: unknown }>;
-			messages?: Array<{ content?: Array<{ cache_control?: unknown }> | string }>;
-		};
+	it.each([
+		["default 1h", undefined, H1],
+		["explicit short", "short" as const, EPHEMERAL],
+	])(
+		"places the %s OAuth breakpoint on the trailing message of a one-message request",
+		async (_, retention, cache) => {
+			const payload = await capture(ANTHROPIC_MODEL, ctx(), { cacheRetention: retention });
 
-		expect(payload.system?.[0]?.text).toStartWith("x-anthropic-billing-header:");
-		expect(payload.system?.[0]?.cache_control).toBeUndefined();
-		expect(claudeCodeSystemInstruction).toBe("You are Claude Code, Anthropic's official CLI for Claude.");
-		expect(payload.system?.[1]?.text).toBe(claudeCodeSystemInstruction);
-		expect(payload.system?.[1]?.cache_control).toBeUndefined();
-		expect(payload.system?.[2]?.cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
-		const content = payload.messages?.[0]?.content;
-		expect(Array.isArray(content)).toBe(true);
-		expect(Array.isArray(content) ? content[0]?.cache_control : undefined).toEqual({
-			type: "ephemeral",
-			ttl: "1h",
-		});
-	});
-
-	it("honors explicit short retention on OAuth requests", async () => {
-		const payload = (await captureAnthropicPayload(
-			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			},
-			{ cacheRetention: "short" },
-		)) as {
-			system?: Array<{ text?: string; cache_control?: unknown }>;
-			messages?: Array<{ content?: Array<{ cache_control?: unknown }> | string }>;
-		};
-
-		expect(payload.system?.[2]?.cache_control).toEqual({ type: "ephemeral" });
-		const content = payload.messages?.[0]?.content;
-		expect(Array.isArray(content) ? content[0]?.cache_control : undefined).toEqual({
-			type: "ephemeral",
-		});
-	});
+			expect(payload.system?.[0]?.text).toStartWith("x-anthropic-billing-header:");
+			expect(payload.system?.[0]?.cache_control).toBeUndefined();
+			expect(claudeCodeSystemInstruction).toBe("You are Claude Code, Anthropic's official CLI for Claude.");
+			expect(payload.system?.[1]).toEqual({ type: "text", text: claudeCodeSystemInstruction });
+			expect(payload.system?.[2]?.cache_control).toEqual(cache);
+			expect(cacheAt(payload.messages?.[0]?.content)).toEqual(cache);
+		},
+	);
 
 	it("caches the Claude Code identity when no caller system prompt exists", async () => {
-		const payload = (await captureAnthropicPayload(ANTHROPIC_MODEL, {
-			messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-		})) as {
-			system?: Array<{ text?: string; cache_control?: unknown }>;
-			messages?: Array<{ content?: Array<{ cache_control?: unknown }> | string }>;
-		};
+		const payload = await capture(ANTHROPIC_MODEL, { messages: [user("Hi")] });
 
 		expect(payload.system).toHaveLength(2);
 		expect(payload.system?.[0]?.text).toStartWith("x-anthropic-billing-header:");
 		expect(payload.system?.[0]?.cache_control).toBeUndefined();
-		expect(payload.system?.[1]?.text).toBe(claudeCodeSystemInstruction);
-		expect(payload.system?.[1]?.cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
-		const content = payload.messages?.[0]?.content;
-		expect(Array.isArray(content) ? content[0]?.cache_control : undefined).toEqual({
-			type: "ephemeral",
-			ttl: "1h",
-		});
+		expect(payload.system?.[1]).toEqual({ type: "text", text: claudeCodeSystemInstruction, cache_control: H1 });
+		expect(cacheAt(payload.messages?.[0]?.content)).toEqual(H1);
 	});
 
 	it("caches tool-result-only user messages in OAuth request payloads", async () => {
-		const payload = (await captureAnthropicPayload(ANTHROPIC_MODEL, {
-			systemPrompt: ["Stay concise."],
-			messages: [
-				{ role: "user", content: "Use the tool", timestamp: Date.now() },
-				{
-					role: "assistant",
-					content: [{ type: "toolCall", id: "tool-1", name: "lookup", arguments: {} }],
-					api: "anthropic-messages",
-					provider: "anthropic",
-					model: ANTHROPIC_MODEL.id,
-					usage: {
-						input: 0,
-						output: 0,
-						cacheRead: 0,
-						cacheWrite: 0,
-						totalTokens: 0,
-						cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		const payload = await capture(
+			ANTHROPIC_MODEL,
+			ctx({
+				messages: [
+					user("Use the tool"),
+					assistant([{ type: "toolCall", id: "tool-1", name: "lookup", arguments: {} }], "toolUse"),
+					{
+						role: "toolResult",
+						toolCallId: "tool-1",
+						toolName: "lookup",
+						content: [{ type: "text", text: "large tool output" }],
+						details: {},
+						isError: false,
+						timestamp: 0,
 					},
-					stopReason: "toolUse",
-					timestamp: Date.now(),
-				},
-				{
-					role: "toolResult",
-					toolCallId: "tool-1",
-					toolName: "lookup",
-					content: [{ type: "text", text: "large tool output" }],
-					details: {},
-					isError: false,
-					timestamp: Date.now(),
-				},
-			],
-		})) as {
-			system?: Array<{ cache_control?: unknown }>;
-			messages?: Array<{ content?: Array<{ type?: string; cache_control?: unknown }> | string }>;
-		};
+				],
+			}),
+		);
 
 		expect(payload.system?.filter(block => block.cache_control != null)).toHaveLength(1);
 		const messages = payload.messages ?? [];
 		expect(messages[0]?.content).toBe("Use the tool");
-		const assistantContent = messages.at(-2)?.content;
-		expect(Array.isArray(assistantContent) ? assistantContent.at(-1)?.type : undefined).toBe("tool_use");
-		expect(Array.isArray(assistantContent) ? assistantContent.at(-1)?.cache_control : undefined).toEqual({
-			type: "ephemeral",
-			ttl: "1h",
-		});
-		const lastContent = messages.at(-1)?.content;
-		expect(Array.isArray(lastContent) ? lastContent.at(-1)?.type : undefined).toBe("tool_result");
-		expect(Array.isArray(lastContent) ? lastContent.at(-1)?.cache_control : undefined).toEqual({
-			type: "ephemeral",
-			ttl: "1h",
-		});
+		for (const [message, type] of [
+			[messages.at(-2), "tool_use"],
+			[messages.at(-1), "tool_result"],
+		] as const) {
+			const content = Array.isArray(message?.content) ? message.content : [];
+			expect(content.at(-1)).toMatchObject({ type, cache_control: H1 });
+		}
 	});
 
-	it("requests the full model output ceiling for OAuth requests", async () => {
-		const payload = (await captureAnthropicPayload(
-			buildModel({ ...ANTHROPIC_MODEL_SPEC, id: "claude-opus-4-8", name: "Claude Opus 4.8", maxTokens: 128_000 }),
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			},
-		)) as { max_tokens?: number };
-		expect(payload.max_tokens).toBe(128_000);
-	});
-
-	it("keeps the full model output ceiling for API-key requests", async () => {
-		const payload = (await captureAnthropicPayload(
-			buildModel({ ...ANTHROPIC_MODEL_SPEC, id: "claude-opus-4-8", name: "Claude Opus 4.8", maxTokens: 128_000 }),
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			},
-			{ isOAuth: false },
-		)) as { max_tokens?: number };
-		expect(payload.max_tokens).toBe(128_000);
+	it.each([true, false])("requests the full model output ceiling (OAuth: %p)", async isOAuth => {
+		const opus = model({ id: "claude-opus-4-8", maxTokens: 128_000 });
+		expect((await capture(opus, ctx(), { isOAuth })).max_tokens).toBe(128_000);
 	});
 
 	it("does not place cache_control on thinking blocks in the trailing cache window", async () => {
-		const thinkingOnlyAssistant: AssistantMessage = {
-			role: "assistant",
-			content: [{ type: "thinking", thinking: "long deliberation", thinkingSignature: "sig-1" }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: ANTHROPIC_MODEL.id,
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-			timestamp: Date.now(),
-		};
-		const payload = (await captureAnthropicPayload(
-			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Think about it", timestamp: Date.now() }, thinkingOnlyAssistant],
-			},
-			{ isOAuth: false },
-		)) as { messages?: Array<{ role: string; content: string | Array<{ type: string; cache_control?: unknown }> }> };
+		const thinkingOnly = assistant([{ type: "thinking", thinking: "long deliberation", thinkingSignature: "sig-1" }]);
+		const payload = await capture(ANTHROPIC_MODEL, ctx({ messages: [user("Think about it"), thinkingOnly] }), {
+			isOAuth: false,
+		});
 
-		// The thinking-only assistant cannot accept cache_control, so the
-		// preceding real user turn gets the fallback breakpoint. The synthetic
-		// trailing Continue. pad must never consume it.
-		const assistant = payload.messages?.find(message => message.role === "assistant");
-		const assistantContent = assistant?.content;
+		// The thinking-only assistant cannot take cache_control, so the preceding real user turn gets
+		// the fallback breakpoint; the synthetic trailing Continue. pad must never consume it.
+		const assistantContent = payload.messages?.find(message => message.role === "assistant")?.content;
 		expect(Array.isArray(assistantContent)).toBe(true);
-		for (const block of (assistantContent ?? []) as Array<{ type: string; cache_control?: unknown }>) {
+		for (const block of Array.isArray(assistantContent) ? assistantContent : []) {
 			expect(block.cache_control).toBeUndefined();
 		}
-		const user = payload.messages?.[0];
-		const userContent = user?.content;
-		expect(Array.isArray(userContent)).toBe(true);
-		expect(Array.isArray(userContent) ? userContent[0]?.cache_control : undefined).toBeDefined();
-		const last = payload.messages?.at(-1);
-		expect(last?.content).toBe("Continue.");
+		expect(cacheAt(payload.messages?.[0]?.content)).toEqual(EPHEMERAL);
+		expect(payload.messages?.at(-1)?.content).toBe("Continue.");
 	});
 
-	it("caches the last two real messages and ignores a synthetic Continue pad", async () => {
-		const assistant: AssistantMessage = {
-			role: "assistant",
-			content: [{ type: "text", text: "real assistant answer" }],
-			api: "anthropic-messages",
-			provider: "anthropic",
-			model: ANTHROPIC_MODEL.id,
-			usage: {
-				input: 0,
-				output: 0,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 0,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "stop",
-			timestamp: Date.now(),
-		};
-		const payload = (await captureAnthropicPayload(
+	it("caches the last two real messages and the last system block, ignoring a synthetic Continue pad", async () => {
+		const payload = await capture(
 			ANTHROPIC_MODEL,
 			{
 				systemPrompt: ["stable system", "volatile project footer", "active repo context"],
-				messages: [{ role: "user", content: "question", timestamp: Date.now() }, assistant],
+				messages: [user("question"), assistant([{ type: "text", text: "real assistant answer" }])],
 			},
 			{ isOAuth: false },
-		)) as {
-			system?: Array<{ cache_control?: unknown }>;
-			messages?: Array<{ role: string; content: string | Array<{ cache_control?: unknown }> }>;
-		};
+		);
 
-		// Only the last system block is anchored (stable head); earlier blocks stay uncached.
+		expect(payload.system?.[0]).toEqual({ type: "text", text: "stable system" });
 		expect(payload.system?.slice(0, -1).some(block => block.cache_control != null)).toBe(false);
-		expect(payload.system?.at(-1)?.cache_control).toEqual({ type: "ephemeral" });
-		const userContent = payload.messages?.[0]?.content;
-		expect(Array.isArray(userContent) ? userContent[0]?.cache_control : undefined).toEqual({
-			type: "ephemeral",
-		});
+		expect(payload.system?.at(-1)?.cache_control).toEqual(EPHEMERAL);
+		expect(cacheAt(payload.messages?.[0]?.content)).toEqual(EPHEMERAL);
 		const assistantContent = payload.messages?.find(message => message.role === "assistant")?.content;
-		expect(Array.isArray(assistantContent) ? assistantContent[0]?.cache_control : undefined).toEqual({
-			type: "ephemeral",
-		});
-		const pad = payload.messages?.at(-1);
-		expect(pad?.content).toBe("Continue.");
+		expect(cacheAt(assistantContent)).toEqual(EPHEMERAL);
+		expect(payload.messages?.at(-1)?.content).toBe("Continue.");
 	});
 
+	const ADAPTIVE_OPUS_48 = model({ id: "claude-opus-4-8-20260528", thinking: ADAPTIVE });
+	const TOOL_CONTEXT = ctx({ tools: [LOOKUP] }, "Use the tool");
+
 	it("adds only the betas API-key requests still require", async () => {
-		let capturedBeta: string | undefined;
-		const fetchMock = (async (_input: string | URL | Request, init?: RequestInit) => {
-			capturedBeta = (init?.headers as Record<string, string> | undefined)?.["anthropic-beta"];
-			return new Response(
-				JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "captured" } }),
-				{ status: 400, headers: { "Content-Type": "application/json" } },
-			);
-		}) as typeof fetch;
-		const adaptiveModel: Model<"anthropic-messages"> = buildModel({
-			...ANTHROPIC_MODEL_SPEC,
-			id: "claude-opus-4-8-20260528",
-			name: "Claude Opus 4.8",
-			thinking: {
-				mode: "anthropic-adaptive",
-				efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh],
-			},
-		});
-
-		await streamAnthropic(
-			adaptiveModel,
-			{ systemPrompt: ["Stay concise."], messages: [{ role: "user", content: "Hi", timestamp: Date.now() }] },
-			{ apiKey: "sk-ant-api-test", thinkingEnabled: false, fetch: fetchMock },
-		).result();
-
-		// Thinking-off on an adaptive-only model still pins output_config.effort.
-		// Mid-conversation system messages are stable and require no beta header.
-		expect(capturedBeta).toContain("effort-2025-11-24");
-		expect(capturedBeta).not.toContain("mid-conversation-system-2026-04-07");
+		const { beta } = await send(ADAPTIVE_OPUS_48, ctx(), { apiKey: "sk-ant-api-test", thinkingEnabled: false });
+		// Thinking-off on an adaptive-only model still pins output_config.effort; mid-conversation
+		// system messages need no beta.
+		expect(beta).toContain("effort-2025-11-24");
+		expect(beta).not.toContain("mid-conversation-system-2026-04-07");
 	});
 
 	it("adds the effort beta when a direct forced tool choice creates an adaptive effort pin", async () => {
-		let capturedBeta: string | undefined;
-		let capturedBody: { output_config?: { effort?: string }; tool_choice?: { type?: string } } | undefined;
-		const fetchMock = (async (_input: string | URL | Request, init?: RequestInit) => {
-			capturedBeta = (init?.headers as Record<string, string> | undefined)?.["anthropic-beta"];
-			capturedBody = JSON.parse(String(init?.body ?? "{}")) as {
-				output_config?: { effort?: string };
-				tool_choice?: { type?: string };
-			};
-			return new Response(
-				JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "captured" } }),
-				{ status: 400, headers: { "Content-Type": "application/json" } },
-			);
-		}) as typeof fetch;
-		const adaptiveModel: Model<"anthropic-messages"> = buildModel({
-			...ANTHROPIC_MODEL_SPEC,
-			id: "claude-opus-4-8-20260528",
-			name: "Claude Opus 4.8",
-			thinking: {
-				mode: "anthropic-adaptive",
-				efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh],
-			},
+		const { beta, body } = await send(ADAPTIVE_OPUS_48, TOOL_CONTEXT, {
+			apiKey: "sk-ant-api-test",
+			toolChoice: "any",
 		});
-
-		await streamAnthropic(
-			adaptiveModel,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Use the tool", timestamp: Date.now() }],
-				tools: [
-					{
-						name: "lookup",
-						description: "Lookup a value",
-						parameters: { type: "object", properties: {}, additionalProperties: false },
-					},
-				],
-			},
-			{ apiKey: "sk-ant-api-test", toolChoice: "any", fetch: fetchMock },
-		).result();
-
-		expect(capturedBody?.tool_choice).toEqual({ type: "any" });
-		expect(capturedBody?.output_config).toEqual({ effort: "low" });
-		expect(capturedBeta).toContain("effort-2025-11-24");
+		expect(body.tool_choice).toEqual({ type: "any" });
+		expect(body.output_config).toEqual({ effort: "low" });
+		expect(beta).toContain("effort-2025-11-24");
 	});
 
 	it("attaches the effort beta per-request for injected clients on forced tool choice", async () => {
-		// Injected SDK clients bypass client-level `anthropic-beta` construction, so
-		// the forced-tool effort pin's required beta must ride the per-request headers
-		// instead of being dropped (#6590 review) — otherwise Anthropic 400s the
-		// otherwise valid forced-tool request.
-		const adaptiveModel: Model<"anthropic-messages"> = buildModel({
-			...ANTHROPIC_MODEL_SPEC,
-			id: "claude-opus-4-8-20260528",
-			name: "Claude Opus 4.8",
-			thinking: {
-				mode: "anthropic-adaptive",
-				efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh],
-			},
-		});
+		// Injected clients bypass client-level `anthropic-beta`, so the pin's beta must ride the
+		// per-request headers (#6590 review) or Anthropic 400s the forced-tool request.
 		let capturedParams: MessageCreateParams | undefined;
 		let capturedOptions: { headers?: Record<string, string> } | undefined;
-		await streamAnthropic(
-			adaptiveModel,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Use the tool", timestamp: Date.now() }],
-				tools: [
-					{
-						name: "lookup",
-						description: "Lookup a value",
-						parameters: { type: "object", properties: {}, additionalProperties: false },
-					},
-				],
-			},
-			{
-				apiKey: "sk-ant-api-test",
-				toolChoice: "any",
-				client: {
-					messages: {
-						create: (params, requestOptions) => {
-							capturedParams = params;
-							capturedOptions = requestOptions as { headers?: Record<string, string> } | undefined;
-							throw new Error("stop-after-capture");
-						},
+		await streamAnthropic(ADAPTIVE_OPUS_48, TOOL_CONTEXT, {
+			apiKey: "sk-ant-api-test",
+			toolChoice: "any",
+			client: {
+				messages: {
+					create: (params, requestOptions) => {
+						capturedParams = params;
+						capturedOptions = requestOptions as { headers?: Record<string, string> } | undefined;
+						throw new Error("stop-after-capture");
 					},
 				},
 			},
-		)
+		})
 			.result()
 			.catch(() => undefined);
 
@@ -655,115 +565,57 @@ describe("Anthropic request fingerprint alignment", () => {
 		expect(capturedOptions?.headers?.["anthropic-beta"] ?? "").toContain("effort-2025-11-24");
 	});
 
-	it("adds the extended-cache-ttl beta only when 1h caching is requested", async () => {
-		const captureBeta = () => {
-			let captured: string | undefined;
-			const fetchMock = (async (_input: string | URL | Request, init?: RequestInit) => {
-				captured = (init?.headers as Record<string, string> | undefined)?.["anthropic-beta"];
-				return new Response(
-					JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "captured" } }),
-					{ status: 400, headers: { "Content-Type": "application/json" } },
-				);
-			}) as typeof fetch;
-			return { fetchMock, beta: () => captured ?? "" };
-		};
-		const cacheContext: Context = {
-			systemPrompt: ["Stay concise."],
-			messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-		};
-
-		const short = captureBeta();
-		await streamAnthropic(ANTHROPIC_MODEL, cacheContext, {
-			apiKey: "sk-ant-api-test",
-			fetch: short.fetchMock,
-		}).result();
-		expect(short.beta()).not.toContain("extended-cache-ttl-2025-04-11");
-
-		const long = captureBeta();
-		await streamAnthropic(ANTHROPIC_MODEL, cacheContext, {
-			apiKey: "sk-ant-api-test",
-			cacheRetention: "long",
-			fetch: long.fetchMock,
-		}).result();
-		expect(long.beta()).toContain("extended-cache-ttl-2025-04-11");
-
-		// OAuth defaults to 1h retention, but the beta stays off that path: Anthropic honors
-		// `ttl: "1h"` for OAuth without it, and the header must match CC's fingerprint.
-		const oauthDefault = captureBeta();
-		await streamAnthropic(ANTHROPIC_MODEL, cacheContext, {
-			apiKey: "sk-ant-oat-test",
-			fetch: oauthDefault.fetchMock,
-		}).result();
-		expect(oauthDefault.beta()).not.toContain("extended-cache-ttl-2025-04-11");
-
-		const proxy = captureBeta();
-		await streamAnthropic(UMANS_ANTHROPIC_MODEL, cacheContext, {
-			apiKey: "sk-umans-test",
-			cacheRetention: "long",
-			fetch: proxy.fetchMock,
-		}).result();
-		expect(proxy.beta()).not.toContain("extended-cache-ttl-2025-04-11");
+	it.each([
+		// OAuth defaults to 1h retention and, like Claude Code 2.1.336, advertises the beta for it.
+		["API-key default", ANTHROPIC_MODEL, "sk-ant-api-test", undefined, false],
+		["API-key long", ANTHROPIC_MODEL, "sk-ant-api-test", "long" as const, true],
+		["OAuth default", ANTHROPIC_MODEL, "sk-ant-oat-test", undefined, true],
+		["OAuth short", ANTHROPIC_MODEL, "sk-ant-oat-test", "short" as const, false],
+		["proxy long", UMANS_ANTHROPIC_MODEL, "sk-umans-test", "long" as const, false],
+	])("sends the extended-cache-ttl beta only with 1h caching (%s)", async (_, m, apiKey, cacheRetention, on) => {
+		const { beta } = await send(m, ctx(), { apiKey, cacheRetention });
+		expect(beta.includes("extended-cache-ttl-2025-04-11")).toBe(on);
 	});
+
 	it("uses 1h cache TTL on Vertex without sending the extended-cache beta", async () => {
-		let capturedHeader = "";
-		let capturedBody: {
-			system?: Array<{ cache_control?: { type?: string; ttl?: string } }>;
-			messages?: Array<{ content?: Array<{ cache_control?: { type?: string; ttl?: string } }> | string }>;
-			anthropic_beta?: string[];
-		} = {};
-		const fetchMock = (async (_input: string | URL | Request, init?: RequestInit) => {
-			capturedHeader = new Headers(init?.headers).get("anthropic-beta") ?? "";
-			capturedBody = JSON.parse(String(init?.body ?? "{}"));
-			return new Response(
-				JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "captured" } }),
-				{ status: 400, headers: { "Content-Type": "application/json" } },
-			);
-		}) as typeof fetch;
-		const vertexModel: Model<"anthropic-messages"> = buildModel({
-			...ANTHROPIC_MODEL_SPEC,
+		const vertex = model({
 			id: "claude-opus-5-5@default",
-			name: "Claude Opus 5.5 via Vertex",
 			provider: "google-vertex",
-			baseUrl:
-				"https://us-east5-aiplatform.googleapis.com/v1/projects/p/locations/us-east5/publishers/anthropic/models/claude-opus-5-5@default:streamRawPredict",
+			baseUrl: `${VERTEX_URL}/claude-opus-5-5@default:streamRawPredict`,
 		});
+		const { beta, body } = await send(vertex, ctx(), { apiKey: "vertex-adc", cacheRetention: "long" });
 
-		await streamAnthropic(
-			vertexModel,
-			{ systemPrompt: ["Stay concise."], messages: [{ role: "user", content: "Hi", timestamp: Date.now() }] },
-			{ apiKey: "vertex-adc", cacheRetention: "long", fetch: fetchMock },
-		).result();
-
-		const breakpoint = capturedBody.messages
+		const breakpoint = body.messages
 			?.flatMap(message => (Array.isArray(message.content) ? message.content : []))
 			.find(block => block.cache_control)?.cache_control;
-		expect(breakpoint).toEqual({ type: "ephemeral", ttl: "1h" });
-		expect(capturedHeader).not.toContain("extended-cache-ttl-2025-04-11");
-		expect(capturedBody.anthropic_beta ?? []).not.toContain("extended-cache-ttl-2025-04-11");
+		expect(breakpoint).toEqual(H1);
+		expect(beta).not.toContain("extended-cache-ttl-2025-04-11");
+		expect(body.anthropic_beta ?? []).not.toContain("extended-cache-ttl-2025-04-11");
 	});
 
-	it("retries once with the version a claude_code_version_too_old rejection requires", async () => {
-		const tooOld = JSON.stringify({
+	const tooOldError = (pinned: string, required: string) =>
+		JSON.stringify({
 			type: "error",
 			error: {
 				type: "invalid_request_error",
-				message: "Claude Code 2.1.257 does not support this model; version 99.0.0 or newer is required.",
+				message: `Claude Code ${pinned} does not support this model; version ${required} or newer is required.`,
 				details: { error_code: "claude_code_version_too_old" },
 			},
 		});
-		const captured = JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "captured" } });
+
+	it("retries once with the version a claude_code_version_too_old rejection requires", async () => {
+		const tooOld = tooOldError("2.1.257", "99.0.0");
 		const requests: { userAgent: string; body: string }[] = [];
-		const fetchMock = (async (_input: string | URL | Request, init?: RequestInit) => {
+		const record = async (init?: RequestInit) =>
 			requests.push({
 				userAgent: new Headers(init?.headers).get("User-Agent") ?? "",
 				body: await new Response(init?.body).text(),
 			});
-			return new Response(requests.length === 1 ? tooOld : captured, {
-				status: 400,
-				headers: { "Content-Type": "application/json" },
-			});
+		const fetchMock = (async (_input: string | URL | Request, init?: RequestInit) => {
+			await record(init);
+			return jsonResponse(requests.length === 1 ? tooOld : CAPTURED_ERROR);
 		}) as typeof fetch;
-		const context: Context = { messages: [{ role: "user", content: "Hello there", timestamp: Date.now() }] };
+		const context: Context = { messages: [user("Hello there")] };
 
 		await streamAnthropic(ANTHROPIC_MODEL, context, { apiKey: "sk-ant-oat-test", fetch: fetchMock }).result();
 
@@ -775,8 +627,8 @@ describe("Anthropic request fingerprint alignment", () => {
 		// Same rejection at the already-adopted version is terminal, not a retry loop.
 		requests.length = 0;
 		const alwaysTooOld = (async (_input: string | URL | Request, init?: RequestInit) => {
-			requests.push({ userAgent: new Headers(init?.headers).get("User-Agent") ?? "", body: "" });
-			return new Response(tooOld, { status: 400, headers: { "Content-Type": "application/json" } });
+			await record(init);
+			return jsonResponse(tooOld);
 		}) as typeof fetch;
 		const result = await streamAnthropic(ANTHROPIC_MODEL, context, {
 			apiKey: "sk-ant-oat-test",
@@ -788,36 +640,22 @@ describe("Anthropic request fingerprint alignment", () => {
 
 	it("retries every concurrent first request rejected as too old, not just the first", async () => {
 		const pinned = getClaudeCodeVersion();
-		const required = "100.0.0";
-		const pinnedUserAgent = `claude-cli/${pinned} (external, cli)`;
-		const requiredUserAgent = `claude-cli/${required} (external, cli)`;
-		const tooOld = JSON.stringify({
-			type: "error",
-			error: {
-				type: "invalid_request_error",
-				message: `Claude Code ${pinned} does not support this model; version ${required} or newer is required.`,
-				details: { error_code: "claude_code_version_too_old" },
-			},
-		});
-		const captured = JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "captured" } });
+		const pinnedUserAgent = ccUserAgent();
+		const requiredUserAgent = "claude-cli/100.0.0 (external, cli)";
+		const tooOld = tooOldError(pinned, "100.0.0");
 		const concurrency = 3;
 		const requests: string[] = [];
-		let firstAttempts = 0;
-		const { promise: allFirstAttemptsSent, resolve: allFirstAttemptsSentResolve } = Promise.withResolvers<void>();
+		const allFirstAttemptsSent = Promise.withResolvers<void>();
 		const fetchMock = (async (_input: string | URL | Request, init?: RequestInit) => {
 			const userAgent = new Headers(init?.headers).get("User-Agent") ?? "";
 			requests.push(userAgent);
-			if (userAgent === pinnedUserAgent) {
-				firstAttempts++;
-				if (firstAttempts === concurrency) allFirstAttemptsSentResolve();
-				// Hold every first rejection until all concurrent requests have sent
-				// theirs, so they race on the adoption instead of serializing.
-				await allFirstAttemptsSent;
-				return new Response(tooOld, { status: 400, headers: { "Content-Type": "application/json" } });
-			}
-			return new Response(captured, { status: 400, headers: { "Content-Type": "application/json" } });
+			if (userAgent !== pinnedUserAgent) return jsonResponse(CAPTURED_ERROR);
+			if (requests.length === concurrency) allFirstAttemptsSent.resolve();
+			// Hold every first rejection until all requests sent theirs, so they race on the adoption.
+			await allFirstAttemptsSent.promise;
+			return jsonResponse(tooOld);
 		}) as typeof fetch;
-		const context: Context = { messages: [{ role: "user", content: "Hello there", timestamp: Date.now() }] };
+		const context: Context = { messages: [user("Hello there")] };
 
 		const results = await Promise.all(
 			Array.from({ length: concurrency }, () =>
@@ -825,106 +663,42 @@ describe("Anthropic request fingerprint alignment", () => {
 			),
 		);
 
-		expect(requests).toHaveLength(concurrency * 2);
-		for (const userAgent of requests.slice(0, concurrency)) expect(userAgent).toBe(pinnedUserAgent);
-		for (const userAgent of requests.slice(concurrency)) expect(userAgent).toBe(requiredUserAgent);
+		expect(requests).toEqual([
+			...Array<string>(concurrency).fill(pinnedUserAgent),
+			...Array<string>(concurrency).fill(requiredUserAgent),
+		]);
 		for (const result of results) expect(result.stopReason).toBe("error");
 	});
 
 	it("gates the effort beta and field off google-vertex requests (#5614)", async () => {
-		let capturedBeta: string | undefined;
-		let capturedBody:
-			| {
-					output_config?: { effort?: unknown };
-					fallbacks?: Array<{
-						model: string;
-						max_tokens?: number;
-						output_config?: { effort?: unknown };
-					}>;
-			  }
-			| undefined;
-		const fetchMock = (async (_input: string | URL | Request, init?: RequestInit) => {
-			capturedBeta = (init?.headers as Record<string, string> | undefined)?.["anthropic-beta"];
-			capturedBody = JSON.parse(String(init?.body ?? "{}"));
-			return new Response(
-				JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "captured" } }),
-				{ status: 400, headers: { "Content-Type": "application/json" } },
-			);
-		}) as typeof fetch;
-		// Claude on Vertex uses api "anthropic-messages" and the rawPredict adapter,
-		// which rejects any `anthropic-beta` HTTP header value it doesn't understand.
-		// The effort beta must ride the body (`anthropic_beta`) instead — since this
-		// path can't deliver it there, primary and fallback effort fields are dropped.
-		const vertexModel: Model<"anthropic-messages"> = buildModel({
-			...ANTHROPIC_MODEL_SPEC,
+		// Vertex rawPredict rejects unknown `anthropic-beta` header values and this path cannot put the
+		// effort beta in the body, so primary and fallback effort fields are dropped.
+		const vertex = model({
 			id: "claude-haiku-4-5@20260101",
-			name: "Claude Haiku via Vertex",
 			provider: "google-vertex",
-			baseUrl:
-				"https://us-east5-aiplatform.googleapis.com/v1/projects/p/locations/us-east5/publishers/anthropic/models/claude-haiku-4-5:rawPredict",
-			thinking: {
-				mode: "anthropic-adaptive",
-				efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh],
-			},
+			baseUrl: `${VERTEX_URL}/claude-haiku-4-5:rawPredict`,
+			thinking: ADAPTIVE,
+		});
+		const { beta, body } = await send(vertex, ctx(), {
+			apiKey: "vertex-adc",
+			thinkingEnabled: true,
+			effort: "high",
+			fallbacks: [{ model: "claude-sonnet-4-6@20260101", max_tokens: 4_096, output_config: { effort: "high" } }],
 		});
 
-		await streamAnthropic(
-			vertexModel,
-			{ systemPrompt: ["Stay concise."], messages: [{ role: "user", content: "Hi", timestamp: Date.now() }] },
-			{
-				apiKey: "vertex-adc",
-				thinkingEnabled: true,
-				effort: "high",
-				fetch: fetchMock,
-				fallbacks: [
-					{
-						model: "claude-sonnet-4-6@20260101",
-						max_tokens: 4_096,
-						output_config: { effort: "high" },
-					},
-				],
-			},
-		).result();
-
-		expect(capturedBeta ?? "").not.toContain("effort-2025-11-24");
-		expect(capturedBody?.output_config?.effort).toBeUndefined();
-		expect(capturedBody?.fallbacks).toEqual([{ model: "claude-sonnet-4-6@20260101", max_tokens: 4_096 }]);
+		expect(beta).not.toContain("effort-2025-11-24");
+		expect(body.output_config).toBeUndefined();
+		expect(body.fallbacks).toEqual([{ model: "claude-sonnet-4-6@20260101", max_tokens: 4_096 }]);
 	});
 
-	it("adds the context-management beta to API-key thinking requests", async () => {
-		let capturedBeta: string | undefined;
-		const fetchMock = (async (_input: string | URL | Request, init?: RequestInit) => {
-			capturedBeta = (init?.headers as Record<string, string> | undefined)?.["anthropic-beta"];
-			return new Response(
-				JSON.stringify({ type: "error", error: { type: "invalid_request_error", message: "captured" } }),
-				{ status: 400, headers: { "Content-Type": "application/json" } },
-			);
-		}) as typeof fetch;
-
-		// `context_management.clear_thinking_20251015` is rejected without
-		// the `context-management-2025-06-27` beta. OAuth requests carry it
-		// via `claudeCodeAgentBetaDefaults`; API-key requests must add it
-		// explicitly whenever thinking is enabled so the field is honored
-		// instead of dropped on the floor (#3288).
-		await streamAnthropic(
-			ANTHROPIC_MODEL,
-			{ systemPrompt: ["Stay concise."], messages: [{ role: "user", content: "Hi", timestamp: Date.now() }] },
-			{ apiKey: "sk-ant-api-test", thinkingEnabled: true, fetch: fetchMock },
-		).result();
-
-		expect(capturedBeta).toContain("context-management-2025-06-27");
-
-		capturedBeta = undefined;
-		await streamAnthropic(
-			ANTHROPIC_MODEL,
-			{ systemPrompt: ["Stay concise."], messages: [{ role: "user", content: "Hi", timestamp: Date.now() }] },
-			{ apiKey: "sk-ant-api-test", thinkingEnabled: false, fetch: fetchMock },
-		).result();
-
-		// No context_management field is sent when thinking is disabled, so the
-		// beta MUST NOT be advertised either.
-		expect(capturedBeta ?? "").not.toContain("context-management-2025-06-27");
-	});
+	it.each([true, false])(
+		"advertises the context-management beta on API-key requests only with thinking (%p) (#3288)",
+		async thinkingEnabled => {
+			// `context_management.clear_thinking_20251015` is rejected without the beta.
+			const { beta } = await send(ANTHROPIC_MODEL, ctx(), { apiKey: "sk-ant-api-test", thinkingEnabled });
+			expect(beta.includes("context-management-2025-06-27")).toBe(thinkingEnabled);
+		},
+	);
 
 	it("keeps the OAuth billing header cached across developer-first main and side turns", async () => {
 		const first: Context["messages"][number] = {
@@ -932,1476 +706,501 @@ describe("Anthropic request fingerprint alignment", () => {
 			content: [{ type: "text", text: "Approve and execute the current plan" }],
 			timestamp: 1,
 		};
-		const base: Context = { systemPrompt: ["Be helpful."], messages: [first] };
-		const billing = async (context: Context): Promise<string> => {
-			const payload = await captureAnthropicPayload(ANTHROPIC_MODEL, context);
-			if (!payload || typeof payload !== "object" || !("system" in payload) || !Array.isArray(payload.system)) {
-				throw new Error("missing Anthropic system blocks");
-			}
-			const block = payload.system[0];
-			if (!block || typeof block !== "object" || !("text" in block) || typeof block.text !== "string") {
-				throw new Error("missing billing header");
-			}
-			return block.text;
-		};
+		const billing = async (...rest: Context["messages"]) =>
+			(await capture(ANTHROPIC_MODEL, { systemPrompt: ["Be helpful."], messages: [first, ...rest] })).system?.[0]
+				?.text;
 
-		const main = await billing(base);
-		const side = await billing({
-			...base,
-			messages: [
-				first,
+		const main = await billing();
+		expect(main).toStartWith("x-anthropic-billing-header:");
+		expect(
+			await billing(
 				{ role: "developer", content: "No tools in this side turn", timestamp: 2 },
 				{ role: "user", content: "Summarize the progress so far", timestamp: 3 },
-			],
-		});
-		const later = await billing({
-			...base,
-			messages: [first, { role: "user", content: "Continue with the implementation", timestamp: 4 }],
-		});
-		expect(main).toStartWith("x-anthropic-billing-header:");
-		expect(side).toBe(main);
-		expect(later).toBe(main);
+			),
+		).toBe(main);
+		expect(await billing({ role: "user", content: "Continue with the implementation", timestamp: 4 })).toBe(main);
 	});
 
-	it("anchors the last system block on API-key requests", async () => {
-		const payload = (await captureAnthropicPayload(
-			ANTHROPIC_MODEL,
+	it.each<[string, AnthropicHeaderOptions, { auth?: string; apiKey?: string }]>([
+		[
+			"Bearer for non-Anthropic bases",
+			{ apiKey: "sk-ant-api-test", baseUrl: "https://proxy.example.com" },
+			{ auth: "Bearer sk-ant-api-test" },
+		],
+		// Keyless (`auth: none`) providers resolve to the sentinel; `Bearer N/A` breaks local proxies.
+		["nothing for the keyless sentinel", { apiKey: NO_AUTH_SENTINEL, baseUrl: "https://proxy.example.com" }, {}],
+		[
+			"caller Authorization on non-official endpoints (#3391)",
+			{ apiKey: "sk-ant-api-test", baseUrl: "https://proxy.example.com/a", modelHeaders: { Authorization: "k" } },
+			{ auth: "k" },
+		],
+		[
+			"lowercase caller authorization without duplicating the key",
+			{ apiKey: "sk-ant-api-test", baseUrl: "https://proxy.example.com/a", modelHeaders: { authorization: "k" } },
+			{ auth: "k" },
+		],
+		[
+			"caller X-Api-Key on official endpoints",
+			{ apiKey: "sk-ant-api-test", baseUrl: "https://api.anthropic.com", modelHeaders: { "X-Api-Key": "custom" } },
+			{ apiKey: "custom" },
+		],
+		// The official endpoint keeps X-Api-Key and forwards Authorization for a fronting gateway.
+		[
+			"caller Authorization alongside X-Api-Key on official endpoints",
 			{
-				systemPrompt: ["stable system", "stable durable context"],
-				messages: [{ role: "user", content: "variable context", timestamp: Date.now() }],
+				apiKey: "sk-ant-api-test",
+				baseUrl: "https://api.anthropic.com",
+				modelHeaders: { Authorization: "Token t" },
 			},
-			{ isOAuth: false },
-		)) as { system?: Array<{ type: string; text?: string; cache_control?: unknown }> };
-
-		// The general API-key path now anchors the stable head: the last system
-		// block carries the breakpoint, earlier blocks stay uncached.
-		expect(payload.system?.[0]).toEqual({ type: "text", text: "stable system" });
-		expect(payload.system?.[1]).toEqual({
-			type: "text",
-			text: "stable durable context",
-			cache_control: { type: "ephemeral" },
-		});
-	});
-
-	it("uses Bearer auth for non-Anthropic API bases with api-key credentials", () => {
-		const headers = buildAnthropicHeaders({
-			apiKey: "sk-ant-api-test",
-			baseUrl: "https://proxy.example.com",
-			stream: true,
-		});
-
-		expect(headers.Authorization).toBe("Bearer sk-ant-api-test");
-		expect(headers["X-Api-Key"]).toBeUndefined();
-	});
-
-	it("sends no Authorization for keyless sentinel credentials on non-official endpoints", () => {
-		// Providers with `auth: none` resolve to the N/A sentinel rather than a
-		// real key; emitting `Authorization: Bearer N/A` makes keyless local
-		// proxies reject the request. Same sentinel guard as the openai transports.
-		const headers = buildAnthropicHeaders({
-			apiKey: NO_AUTH_SENTINEL,
-			baseUrl: "https://proxy.example.com",
-			stream: true,
-		});
-
-		expect(headers.Authorization).toBeUndefined();
-		expect(headers["X-Api-Key"]).toBeUndefined();
-	});
-
-	it("honors caller-supplied Authorization on non-official Anthropic endpoints (#3391)", () => {
-		const headers = buildAnthropicHeaders({
-			apiKey: "sk-ant-api-test",
-			baseUrl: "https://proxy.example.com/anthropic",
-			stream: true,
-			modelHeaders: { Authorization: "secret-proxy-key" },
-		});
-
-		expect(headers.Authorization).toBe("secret-proxy-key");
-		expect(headers["X-Api-Key"]).toBeUndefined();
-	});
-
-	it("honors lowercase `authorization` from caller without duplicating the header key", () => {
-		const headers = buildAnthropicHeaders({
-			apiKey: "sk-ant-api-test",
-			baseUrl: "https://proxy.example.com/anthropic",
-			stream: true,
-			modelHeaders: { authorization: "secret-proxy-key" },
-		});
-
+			{ auth: "Token t", apiKey: "sk-ant-api-test" },
+		],
+		[
+			"forced OAuth bearer, ignoring caller Authorization",
+			{ apiKey: "sk-ant-oat-test", isOAuth: true, modelHeaders: { Authorization: "should-not-leak" } },
+			{ auth: "Bearer sk-ant-oat-test" },
+		],
+	])("sends %s", (_, options, expected) => {
+		const headers = buildAnthropicHeaders({ stream: true, ...options });
 		const authKeys = Object.keys(headers).filter(key => key.toLowerCase() === "authorization");
-		expect(authKeys).toHaveLength(1);
-		expect(headers[authKeys[0]]).toBe("secret-proxy-key");
+		expect(authKeys.length).toBeLessThanOrEqual(1);
+		expect<string | undefined>(authKeys.length ? headers[authKeys[0]] : undefined).toBe(expected.auth);
+		expect<string | undefined>(headers["X-Api-Key"]).toBe(expected.apiKey);
 	});
 
-	it("honors caller-supplied X-Api-Key on official Anthropic endpoints", () => {
-		const headers = buildAnthropicHeaders({
-			apiKey: "sk-ant-api-test",
-			baseUrl: "https://api.anthropic.com",
-			stream: true,
-			modelHeaders: { "X-Api-Key": "custom-api-key" },
-		});
-
-		expect(headers["X-Api-Key"]).toBe("custom-api-key");
-		expect(headers.Authorization).toBeUndefined();
-	});
-
-	it("honors caller-supplied Authorization alongside X-Api-Key on official endpoints", () => {
-		const headers = buildAnthropicHeaders({
-			apiKey: "sk-ant-api-test",
-			baseUrl: "https://api.anthropic.com",
-			stream: true,
-			modelHeaders: { Authorization: "Token tok-abc" },
-		});
-
-		// Official endpoint keeps X-Api-Key as the primary credential but also
-		// forwards the caller's custom Authorization so a fronting proxy/gateway
-		// can read it.
-		expect(headers.Authorization).toBe("Token tok-abc");
-		expect(headers["X-Api-Key"]).toBe("sk-ant-api-test");
-	});
-
-	it("forces OAuth bearer auth and ignores caller-supplied Authorization under OAuth", () => {
-		const headers = buildAnthropicHeaders({
-			apiKey: "sk-ant-oat-test",
-			isOAuth: true,
-			stream: true,
-			modelHeaders: { Authorization: "should-not-leak" },
-		});
-
-		expect(headers.Authorization).toBe("Bearer sk-ant-oat-test");
-	});
-
-	it("honors opted-in OAuth fingerprint headers on non-official endpoints (#5888)", () => {
-		const options = buildAnthropicClientOptions({
-			model: buildModel({
-				...ANTHROPIC_MODEL_SPEC,
+	it("honors opted-in OAuth fingerprint headers on non-official endpoints only (#5888)", () => {
+		const overrides = {
+			"anthropic-beta": "custom-beta-token",
+			"x-app": "custom-app-token",
+			"X-Stainless-Runtime-Version": "custom-runtime-token",
+		};
+		const { defaultHeaders } = clientOptions({
+			model: model({
 				provider: "custom-anthropic",
 				baseUrl: "https://proxy.example.com/anthropic",
-				headers: {
-					"anthropic-beta": "custom-beta-token",
-					"x-app": "custom-app-token",
-					"X-Stainless-Runtime-Version": "custom-runtime-token",
-					Authorization: "should-not-leak",
-				},
+				headers: { ...overrides, Authorization: "should-not-leak" },
 				compat: { allowAnthropicHeaderOverrides: true },
 			}),
 			apiKey: "sk-ant-oat-test",
-			stream: true,
 		});
+		expect(defaultHeaders).toMatchObject({ ...overrides, Authorization: "Bearer sk-ant-oat-test" });
 
-		expect(options.defaultHeaders["anthropic-beta"]).toBe("custom-beta-token");
-		expect(options.defaultHeaders["x-app"]).toBe("custom-app-token");
-		expect(options.defaultHeaders["X-Stainless-Runtime-Version"]).toBe("custom-runtime-token");
-		expect(options.defaultHeaders.Authorization).toBe("Bearer sk-ant-oat-test");
-	});
-
-	it("suppresses the client X-Api-Key for keyless sentinel credentials", () => {
-		// With the sentinel, no Authorization was built; without this guard the
-		// Anthropic client would inject its own `X-Api-Key: N/A` instead.
-		const options = buildAnthropicClientOptions({
-			model: buildModel({
-				...ANTHROPIC_MODEL_SPEC,
-				provider: "custom-anthropic",
-				baseUrl: "https://proxy.example.com/anthropic",
-			}),
-			apiKey: NO_AUTH_SENTINEL,
-			stream: true,
-		});
-
-		expect(options.defaultHeaders.Authorization).toBeUndefined();
-		expect(options.apiKey).toBeNull();
-	});
-
-	it("keeps OAuth fingerprint defaults on official endpoints despite the compat opt-in", () => {
-		const headers = buildAnthropicHeaders({
+		const official = buildAnthropicHeaders({
 			apiKey: "sk-ant-oat-test",
 			baseUrl: "https://api.anthropic.com",
 			isOAuth: true,
 			allowAnthropicHeaderOverrides: true,
-			modelHeaders: {
-				"anthropic-beta": "custom-beta-token",
-				"x-app": "custom-app-token",
-				"X-Stainless-Runtime-Version": "custom-runtime-token",
-			},
+			modelHeaders: overrides,
 		});
-
-		expect(headers["anthropic-beta"]).not.toBe("custom-beta-token");
-		expect(headers["x-app"]).toBe("cli");
-		expect(headers["X-Stainless-Runtime-Version"]).toBe("v26.12.1");
+		expect(official["anthropic-beta"]).not.toBe("custom-beta-token");
+		expect(official["x-app"]).toBe("cli");
+		expect(official["X-Stainless-Runtime-Version"]).toBe("v26.12.1");
 	});
 
-	it("suppresses the client-level X-Api-Key when model.headers carries a custom Authorization (#3391)", () => {
-		const options = buildAnthropicClientOptions({
-			model: buildModel({
-				...ANTHROPIC_MODEL_SPEC,
-				id: "proxy-claude",
-				name: "Proxy Claude",
-				baseUrl: "https://proxy.example.com/anthropic",
-				headers: { Authorization: "secret-proxy-key" },
-			}),
-			apiKey: "sk-ant-api-test",
-			stream: true,
+	it.each([
+		// Without the guard the client would inject its own `X-Api-Key: N/A`.
+		["the keyless sentinel", NO_AUTH_SENTINEL, undefined, undefined],
+		["a custom model Authorization (#3391)", "sk-ant-api-test", { Authorization: "secret" }, "secret"],
+	])("suppresses the client-level X-Api-Key for %s", (_, apiKey, headers, auth) => {
+		const options = clientOptions({
+			model: model({ baseUrl: "https://proxy.example.com/anthropic", headers }),
+			apiKey,
 		});
-
-		// `apiKey: null` keeps the lower-level client from adding an `X-Api-Key`
-		// header alongside the caller-supplied custom Authorization.
 		expect(options.apiKey).toBeNull();
-		expect(options.defaultHeaders.Authorization).toBe("secret-proxy-key");
+		expect<string | undefined>(options.defaultHeaders.Authorization).toBe(auth);
 		expect(options.defaultHeaders["X-Api-Key"]).toBeUndefined();
 	});
 
-	it("keeps Umans Anthropic-compatible requests on X-Api-Key auth", () => {
-		const options = buildAnthropicClientOptions({
-			model: buildModel({
-				...ANTHROPIC_MODEL_SPEC,
-				id: "umans-coder",
-				name: "Umans Coder",
-				provider: "umans",
-				baseUrl: "https://api.code.umans.ai",
-			}),
-			apiKey: "sk-umans-test",
-			stream: true,
-		});
-
-		expect(options.apiKey).toBe("sk-umans-test");
-		expect(options.defaultHeaders.Authorization).toBeUndefined();
-	});
-
-	it("adds Umans gateway web search header from env", async () => {
+	it("keeps Umans on X-Api-Key auth and adds its gateway web search header from env", async () => {
 		await withEnv({ UMANS_WEBSEARCH_PROVIDER: "exa" }, () => {
-			const options = buildAnthropicClientOptions({
-				model: UMANS_ANTHROPIC_MODEL,
-				apiKey: "sk-umans-test",
-				stream: true,
-				hasTools: true,
-			});
-
+			const options = clientOptions({ model: UMANS_ANTHROPIC_MODEL, apiKey: "sk-umans-test", hasTools: true });
+			expect(options.apiKey).toBe("sk-umans-test");
+			expect(options.defaultHeaders.Authorization).toBeUndefined();
 			expect(options.defaultHeaders["X-Umans-Websearch-Provider"]).toBe("exa");
 		});
 	});
 
-	it("forwards only prefix-matching Claude Code User-Agent values", () => {
-		const forwardedHeaders = buildAnthropicHeaders({
-			apiKey: "sk-ant-oat-test",
-			isOAuth: true,
-			stream: true,
-			modelHeaders: { "User-Agent": "claude-cli/2.1.63 (external, cli)" },
-		});
-		expect(forwardedHeaders["User-Agent"]).toBe("claude-cli/2.1.63 (external, cli)");
-
-		// Test variant without slash
-		const forwardedNoSlashHeaders = buildAnthropicHeaders({
-			apiKey: "sk-ant-oat-test",
-			isOAuth: true,
-			stream: true,
-			modelHeaders: { "User-Agent": "claude-cli-dev" },
-		});
-		expect(forwardedNoSlashHeaders["User-Agent"]).toBe("claude-cli-dev");
-
-		const normalizedHeaders = buildAnthropicHeaders({
-			apiKey: "sk-ant-oat-test",
-			isOAuth: true,
-			stream: true,
-			modelHeaders: { "User-Agent": "curl/8.7.1" },
-		});
-		expect(normalizedHeaders["User-Agent"]).toBe(`claude-cli/${getClaudeCodeVersion()} (external, cli)`);
-
-		const embeddedClaudeCliHeaders = buildAnthropicHeaders({
-			apiKey: "sk-ant-oat-test",
-			isOAuth: true,
-			stream: true,
-			modelHeaders: { "User-Agent": "my-client claude-cli/2.1.63" },
-		});
-		expect(embeddedClaudeCliHeaders["User-Agent"]).toBe(`claude-cli/${getClaudeCodeVersion()} (external, cli)`);
+	it.each([
+		[true, "claude-cli/2.1.63 (external, cli)", "claude-cli/2.1.63 (external, cli)"],
+		[true, "claude-cli-dev", "claude-cli-dev"],
+		// `undefined`: normalized to Claude Code's own User-Agent.
+		[true, "curl/8.7.1", undefined],
+		[true, "my-client claude-cli/2.1.63", undefined],
+		[false, "corp-gateway-client/2.0", "corp-gateway-client/2.0"],
+	])("forwards User-Agent only when allowed (OAuth: %p, %s)", (isOAuth, userAgent, expected) => {
+		const apiKey = isOAuth ? "sk-ant-oat-test" : "sk-ant-api-test";
+		for (const baseUrl of isOAuth ? [undefined] : [undefined, "https://gateway.example.com/anthropic"]) {
+			const headers = buildAnthropicHeaders({
+				apiKey,
+				isOAuth,
+				stream: true,
+				baseUrl,
+				modelHeaders: { "User-Agent": userAgent },
+			});
+			expect(headers["User-Agent"]).toBe(expected ?? ccUserAgent());
+		}
 	});
 
-	it("forwards model-supplied User-Agent on API-key requests", () => {
-		// Direct Anthropic API (X-Api-Key branch).
-		const directHeaders = buildAnthropicHeaders({
-			apiKey: "sk-ant-api-test",
-			isOAuth: false,
-			stream: true,
-			modelHeaders: { "User-Agent": "corp-gateway-client/2.0" },
-		});
-		expect(directHeaders["User-Agent"]).toBe("corp-gateway-client/2.0");
-
-		// Non-Anthropic gateway (Bearer branch).
-		const gatewayHeaders = buildAnthropicHeaders({
-			apiKey: "gateway-token",
-			isOAuth: false,
-			stream: true,
-			baseUrl: "https://gateway.example.com/anthropic",
-			modelHeaders: { "User-Agent": "corp-gateway-client/2.0" },
-		});
-		expect(gatewayHeaders["User-Agent"]).toBe("corp-gateway-client/2.0");
-	});
-
-	it("omits Claude Code betas on API-key requests by default", () => {
-		const headers = buildAnthropicHeaders({
-			apiKey: "sk-ant-api-test",
-			isOAuth: false,
-			stream: true,
-			extraBetas: ["web-search-2025-03-05"],
-		});
-		expect(headers["anthropic-beta"]).toBe("web-search-2025-03-05");
-
-		// And no empty anthropic-beta header when there are no betas at all.
-		const bare = buildAnthropicHeaders({
-			apiKey: "sk-ant-api-test",
-			isOAuth: false,
-			stream: true,
-		});
-		expect(bare["anthropic-beta"]).toBeUndefined();
+	it("omits Claude Code betas, and an empty beta header, on API-key requests by default", () => {
+		const base = { apiKey: "sk-ant-api-test", isOAuth: false, stream: true };
+		expect(buildAnthropicHeaders({ ...base, extraBetas: ["web-search-2025-03-05"] })["anthropic-beta"]).toBe(
+			"web-search-2025-03-05",
+		);
+		expect(buildAnthropicHeaders(base)["anthropic-beta"]).toBeUndefined();
 	});
 
 	it("skips Claude Code instruction injection for claude-3-5-haiku models", async () => {
-		const payload = (await captureAnthropicPayload(
-			buildModel({ ...ANTHROPIC_MODEL_SPEC, id: "claude-3-5-haiku", name: "Claude 3.5 Haiku" }),
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			},
-		)) as { system?: Array<{ type: string; text?: string }> };
-
-		expect(Array.isArray(payload.system)).toBe(true);
-		const systemBlocks = payload.system ?? [];
-		expect(systemBlocks.some(block => block.text?.startsWith("x-anthropic-billing-header:"))).toBe(false);
-		expect(systemBlocks[0]?.text).toBe("Stay concise.");
+		const payload = await capture(model({ id: "claude-3-5-haiku" }));
+		expect(payload.system?.some(block => block.text?.startsWith("x-anthropic-billing-header:"))).toBe(false);
+		expect(payload.system?.[0]?.text).toBe("Stay concise.");
 	});
 
-	it("accepts uppercase hex in the user hash segment", () => {
-		const userId =
-			"user_ABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCDEFABCD_account_12345678-1234-1234-1234-1234567890ab_session_abcdefab-cdef-abcd-efab-cdefabcdef12";
-		expect(isClaudeCloakingUserId(userId)).toBe(true);
-	});
-
-	it("generates cloaking-compatible user IDs", () => {
-		const userId = generateClaudeCloakingUserId();
-		expect(isClaudeCloakingUserId(userId)).toBe(true);
+	it("generates and accepts cloaking-compatible user IDs, including uppercase user hashes", () => {
+		expect(isClaudeCloakingUserId(generateClaudeCloakingUserId())).toBe(true);
+		expect(isClaudeCloakingUserId(`user_${"ABCDEF".repeat(10)}ABCD_account_${ACCOUNT_ID}_session_${OTHER_ID}`)).toBe(
+			true,
+		);
 	});
 
 	it("scopes derived Claude device IDs to the account when known", () => {
-		const installId = "test-install-id";
-		const accountId = "12345678-1234-1234-1234-1234567890ab";
-		const otherAccountId = "abcdefab-cdef-abcd-efab-cdefabcdef12";
-		const deviceId = deriveClaudeDeviceId(installId, accountId);
-
+		const deviceId = deriveClaudeDeviceId("test-install-id", ACCOUNT_ID);
 		expect(deviceId).toMatch(/^[0-9a-f]{64}$/);
-		expect(deviceId).toBe(deriveClaudeDeviceId(installId, accountId));
-		expect(deviceId).not.toBe(deriveClaudeDeviceId(installId, otherAccountId));
-		expect(deviceId).not.toBe(deriveClaudeDeviceId(installId));
+		expect(deviceId).toBe(deriveClaudeDeviceId("test-install-id", ACCOUNT_ID));
+		expect(deviceId).not.toBe(deriveClaudeDeviceId("test-install-id", OTHER_ID));
+		expect(deviceId).not.toBe(deriveClaudeDeviceId("test-install-id"));
 	});
 
-	it("injects Claude Code JSON metadata.user_id for OAuth requests when missing", async () => {
-		const payload = (await captureAnthropicPayload(ANTHROPIC_MODEL, {
-			systemPrompt: ["Stay concise."],
-			messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-		})) as { metadata?: { user_id?: string } };
-		expectClaudeMetadataUserId(payload.metadata?.user_id);
+	it("injects Claude Code JSON metadata.user_id for OAuth requests, using an explicit session id", async () => {
+		expectClaudeMetadataUserId(await userIdOf({}));
+		expectClaudeMetadataUserId(await userIdOf({ sessionId: SESSION_ID }), SESSION_ID);
+		expect((await capture(ANTHROPIC_MODEL, ctx(), { isOAuth: false })).metadata).toBeUndefined();
 	});
 
-	it("derives generated OAuth device_id deterministically across sessions", async () => {
-		const first = (await captureAnthropicPayload(
-			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			},
-			{ sessionId: "167ec5b4-e711-4169-879f-84fa52679d9c" },
-		)) as { metadata?: { user_id?: string } };
-		const second = (await captureAnthropicPayload(
-			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi again", timestamp: Date.now() }],
-			},
-			{ sessionId: "abcdefab-cdef-abcd-efab-cdefabcdef12" },
-		)) as { metadata?: { user_id?: string } };
-		const firstUserId = JSON.parse(first.metadata?.user_id ?? "{}") as { device_id?: string };
-		const secondUserId = JSON.parse(second.metadata?.user_id ?? "{}") as { device_id?: string };
+	it("derives the OAuth device_id per account, not per session", async () => {
+		const first = parseUserId(await userIdOf({ sessionId: SESSION_ID }));
+		expect(parseUserId(await userIdOf({ sessionId: OTHER_ID })).device_id).toBe(first.device_id);
 
-		expect(firstUserId.device_id).toBe(secondUserId.device_id);
+		const account = parseUserId(await userIdOf({ metadata: { account_uuid: ACCOUNT_ID }, sessionId: SESSION_ID }));
+		const other = parseUserId(await userIdOf({ metadata: { account_uuid: OTHER_ID }, sessionId: SESSION_ID }));
+		expect(account.account_uuid).toBe(ACCOUNT_ID);
+		expect(other.account_uuid).toBe(OTHER_ID);
+		expect(account.device_id).toMatch(/^[0-9a-f]{64}$/);
+		expect(account.device_id).not.toBe(other.device_id);
 	});
 
-	it("uses metadata account_uuid when generating OAuth device_id", async () => {
-		const sessionId = "167ec5b4-e711-4169-879f-84fa52679d9c";
-		const accountId = "12345678-1234-1234-1234-1234567890ab";
-		const otherAccountId = "abcdefab-cdef-abcd-efab-cdefabcdef12";
-		const first = (await captureAnthropicPayload(
-			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			},
-			{ metadata: { account_uuid: accountId }, sessionId },
-		)) as { metadata?: { user_id?: string } };
-		const second = (await captureAnthropicPayload(
-			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi again", timestamp: Date.now() }],
-			},
-			{ metadata: { account_uuid: otherAccountId }, sessionId },
-		)) as { metadata?: { user_id?: string } };
-		const firstUserId = JSON.parse(first.metadata?.user_id ?? "{}") as { account_uuid?: string; device_id?: string };
-		const secondUserId = JSON.parse(second.metadata?.user_id ?? "{}") as {
-			account_uuid?: string;
-			device_id?: string;
-		};
-
-		expect(firstUserId.account_uuid).toBe(accountId);
-		expect(secondUserId.account_uuid).toBe(otherAccountId);
-		expect(firstUserId.device_id).toMatch(/^[0-9a-f]{64}$/);
-		expect(firstUserId.device_id).not.toBe(secondUserId.device_id);
+	it.each([
+		["a cloaking id", generateClaudeCloakingUserId()],
+		// Shape of Claude Code's getAPIMetadata: { device_id, account_uuid, session_id }.
+		[
+			"real Claude Code JSON",
+			JSON.stringify({ device_id: "a".repeat(64), account_uuid: ACCOUNT_ID, session_id: OTHER_ID }),
+		],
+		["minimal { session_id } JSON", JSON.stringify({ session_id: "0190fb1e-0000-7000-8000-000000000001" })],
+	])("preserves valid caller metadata.user_id (%s) for OAuth requests", async (_, userId) => {
+		expect(await userIdOf({ metadata: { user_id: userId } })).toBe(userId);
 	});
 
-	it("uses the explicit session id for generated OAuth metadata", async () => {
-		const sessionId = "167ec5b4-e711-4169-879f-84fa52679d9c";
-		const payload = (await captureAnthropicPayload(
-			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			},
-			{ sessionId },
-		)) as { metadata?: { user_id?: string } };
-
-		expectClaudeMetadataUserId(payload.metadata?.user_id, sessionId);
-	});
-
-	it("does not inject metadata.user_id for non-OAuth requests without caller metadata", async () => {
-		const payload = (await captureAnthropicPayload(
-			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			},
-			{ isOAuth: false },
-		)) as { metadata?: { user_id?: string } };
-		expect(payload.metadata).toBeUndefined();
-	});
-
-	it("preserves valid caller metadata.user_id for OAuth requests", async () => {
-		const userId = generateClaudeCloakingUserId();
-		const payload = (await captureAnthropicPayload(
-			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			},
-			{ metadata: { user_id: userId } },
-		)) as { metadata?: { user_id?: string } };
-
-		expect(payload.metadata?.user_id).toBe(userId);
+	it.each([
+		["JSON without session_id", JSON.stringify({ device_id: "x".repeat(64) })],
+		["invalid", "invalid-user-id"],
+	])("replaces %s caller metadata.user_id for OAuth requests", async (_, userId) => {
+		const replaced = await userIdOf({ metadata: { user_id: userId } });
+		expect(replaced).not.toBe(userId);
+		expectClaudeMetadataUserId(replaced);
 	});
 
 	it("mirrors JSON metadata session_id into the Claude Code session header", async () => {
-		const sessionId = "167ec5b4-e711-4169-879f-84fa52679d9c";
-		const userId = JSON.stringify({
-			device_id: "a".repeat(64),
-			account_uuid: "12345678-1234-1234-1234-1234567890ab",
-			session_id: sessionId,
-		});
-		const { promise, resolve } = Promise.withResolvers<{
-			sessionHeader: string | null;
-			url: string;
-			accept: string | null;
-		}>();
+		const userId = JSON.stringify({ device_id: "a".repeat(64), account_uuid: ACCOUNT_ID, session_id: SESSION_ID });
+		const seen = Promise.withResolvers<{ sessionHeader: string | null; url: string; accept: string | null }>();
 		const controller = new AbortController();
 		const fakeFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
 			const headers = new Headers(init?.headers);
-			resolve({
+			seen.resolve({
 				sessionHeader: headers.get("X-Claude-Code-Session-Id"),
 				url: input instanceof Request ? input.url : String(input),
 				accept: headers.get("Accept"),
 			});
 			controller.abort();
-			return new Response('event: message_stop\ndata: {"type":"message_stop"}\n\n', {
-				status: 200,
-				headers: { "content-type": "text/event-stream" },
-			});
+			return sseStop();
 		};
 
-		streamAnthropic(
-			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			},
-			{
-				apiKey: "sk-ant-oat-test",
-				isOAuth: true,
-				metadata: { user_id: userId },
-				signal: controller.signal,
-				fetch: fakeFetch,
-			},
-		);
+		streamAnthropic(ANTHROPIC_MODEL, ctx(), {
+			apiKey: "sk-ant-oat-test",
+			isOAuth: true,
+			metadata: { user_id: userId },
+			signal: controller.signal,
+			fetch: fakeFetch,
+		});
 
-		expect(await promise).toEqual({
-			sessionHeader: sessionId,
+		expect(await seen.promise).toEqual({
+			sessionHeader: SESSION_ID,
 			url: "https://api.anthropic.com/v1/messages?beta=true",
 			accept: "application/json",
 		});
 	});
 
-	it("preserves real Claude Code JSON-format metadata.user_id for OAuth requests", async () => {
-		// Matches the shape produced by services/api/claude.ts → getAPIMetadata in
-		// the Claude Code source: { device_id, account_uuid, session_id, ...extra }.
-		const userId = JSON.stringify({
-			device_id: "a".repeat(64),
-			account_uuid: "12345678-1234-1234-1234-1234567890ab",
-			session_id: "abcdefab-cdef-abcd-efab-cdefabcdef12",
-		});
-		const payload = (await captureAnthropicPayload(
-			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			},
-			{ metadata: { user_id: userId } },
-		)) as { metadata?: { user_id?: string } };
-
-		expect(payload.metadata?.user_id).toBe(userId);
-	});
-
-	it("preserves a minimal { session_id } JSON metadata.user_id for OAuth requests", async () => {
-		const userId = JSON.stringify({ session_id: "0190fb1e-0000-7000-8000-000000000001" });
-		const payload = (await captureAnthropicPayload(
-			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			},
-			{ metadata: { user_id: userId } },
-		)) as { metadata?: { user_id?: string } };
-
-		expect(payload.metadata?.user_id).toBe(userId);
-	});
-
-	it("replaces JSON metadata.user_id missing session_id for OAuth requests", async () => {
-		const userId = JSON.stringify({ device_id: "x".repeat(64) });
-		const payload = (await captureAnthropicPayload(
-			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			},
-			{ metadata: { user_id: userId } },
-		)) as { metadata?: { user_id?: string } };
-
-		expect(payload.metadata?.user_id).not.toBe(userId);
-		expectClaudeMetadataUserId(payload.metadata?.user_id);
-	});
-
-	it("replaces invalid caller metadata.user_id for OAuth requests", async () => {
-		const payload = (await captureAnthropicPayload(
-			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			},
-			{ metadata: { user_id: "invalid-user-id" } },
-		)) as { metadata?: { user_id?: string } };
-
-		expect(payload.metadata?.user_id).not.toBe("invalid-user-id");
-		expectClaudeMetadataUserId(payload.metadata?.user_id);
-	});
-	it("escapes Umans client tool names for unambiguous round-trips", async () => {
-		const tools: Tool[] = [
-			{
-				name: "web_search",
-				description: "search the web",
-				parameters: {
-					type: "object",
-					properties: { query: { type: "string" } },
-					required: ["query"],
-				},
-			},
-			{
-				name: "read",
-				description: "read a file",
-				parameters: {
-					type: "object",
-					properties: { path: { type: "string" } },
-					required: ["path"],
-				},
-			},
-			{
-				name: "_web_search",
-				description: "literal prefixed search",
-				parameters: {
-					type: "object",
-					properties: { query: { type: "string" } },
-					required: ["query"],
-				},
-			},
-		];
-
-		const payload = (await captureAnthropicPayload(
+	it.each([
+		[
+			"escapes client tool names for unambiguous round-trips",
+			{},
+			["_web_search", "_read", "__web_search"],
+			"_web_search",
+		],
+		[
+			"leaves web_search unescaped when gateway web search is selected",
+			{ "X-Umans-Websearch-Provider": "native" },
+			["web_search", "_read", "__web_search"],
+			"web_search",
+		],
+	])("Umans %s", async (_, headers, names, choice) => {
+		const payload = await capture(
 			UMANS_ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-				tools,
-			},
-			{ isOAuth: false, toolChoice: { type: "tool", name: "web_search" } },
-		)) as {
-			tools?: Array<{ name?: string }>;
-			tool_choice?: { type?: string; name?: string };
-		};
-
-		expect(payload.tools?.map(tool => tool.name)).toEqual(["_web_search", "_read", "__web_search"]);
-		expect(payload.tool_choice).toEqual({ type: "tool", name: "_web_search" });
+			ctx({ tools: [tool("web_search"), tool("read"), tool("_web_search")] }),
+			{ isOAuth: false, headers, toolChoice: { type: "tool", name: "web_search" } },
+		);
+		expect(payload.tools?.map(t => t.name)).toEqual(names);
+		expect(payload.tool_choice).toEqual({ type: "tool", name: choice });
 	});
 
-	it("leaves Umans web_search unescaped when gateway web search is selected", async () => {
-		const tools: Tool[] = [
-			{
-				name: "web_search",
-				description: "search the web",
-				parameters: {
-					type: "object",
-					properties: { query: { type: "string" } },
-					required: ["query"],
-				},
-			},
-			{
-				name: "read",
-				description: "read a file",
-				parameters: {
-					type: "object",
-					properties: { path: { type: "string" } },
-					required: ["path"],
-				},
-			},
-		];
-
-		const payload = (await captureAnthropicPayload(
-			UMANS_ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-				tools,
-			},
-			{
-				isOAuth: false,
-				headers: { "X-Umans-Websearch-Provider": "native" },
-				toolChoice: { type: "tool", name: "web_search" },
-			},
-		)) as {
-			tools?: Array<{ name?: string }>;
-			tool_choice?: { type?: string; name?: string };
-		};
-
-		expect(payload.tools?.map(tool => tool.name)).toEqual(["web_search", "_read"]);
-		expect(payload.tool_choice).toEqual({ type: "tool", name: "web_search" });
-	});
-
-	it("adds additionalProperties false to Anthropic tool object schemas", async () => {
-		const originalNestedSchema = {
-			type: "object",
-			properties: {
-				path: { type: "string" },
-			},
-			patternProperties: {
-				"^x-": { type: "string" },
-			},
-			required: ["path"],
-		};
-		const tools: Tool[] = [
-			{
-				name: "edit_file",
-				description: "edit files",
-				parameters: {
-					type: "object",
-					properties: {
-						target: originalNestedSchema,
-						operations: {
-							type: "array",
-							items: {
-								type: "object",
-								properties: { content: { type: "string" } },
-								required: ["content"],
-							},
-						},
-						env: {
-							type: "object",
-							patternProperties: {
-								"^[A-Za-z_][A-Za-z0-9_]*$": { type: "string" },
-							},
-							propertyNames: {
-								type: "string",
-								pattern: "^[A-Za-z_][A-Za-z0-9_]*$",
-							},
-						},
+	it("normalizes tool schemas to the subset Anthropic accepts", async () => {
+		const target = { type: "object", properties: { path: { type: "string" } }, patternProperties: { "^x-": {} } };
+		const tools = [
+			tool("edit_file", {
+				parameters: schema(
+					{
+						target,
+						operations: { type: "array", items: schema({ content: { type: "string" } }) },
+						env: { type: "object", patternProperties: { "^A": {} }, propertyNames: { pattern: "^A" } },
+						// Open record shapes (Zod `z.record` emits `{}`, typed maps a schema) must stay open.
+						extra: { type: "object", propertyNames: { type: "string" }, additionalProperties: {} },
+						extraTyped: { type: "object", additionalProperties: { type: "string" } },
+						extraLoose: { type: "object", additionalProperties: true },
+						sub: { type: "array", items: { type: "string" }, minItems: 2, maxItems: 2 },
+						nonEmpty: { type: "array", items: { type: "string" }, minItems: 1 },
+						block: { ...schema({ a: { type: "string" } }), minItems: 1 },
 					},
-					required: ["target"],
-				} as TJsonSchema,
-			},
+					["target"],
+				),
+			}),
 		];
 
-		const payload = (await captureAnthropicPayload(ANTHROPIC_MODEL, {
-			systemPrompt: ["Stay concise."],
-			messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			tools,
-		})) as {
-			tools?: Array<{
-				input_schema?: {
-					additionalProperties?: boolean;
-					properties?: Record<string, unknown>;
-					required?: string[];
-				};
-			}>;
-		};
-
-		const inputSchema = payload.tools?.[0]?.input_schema;
-		const properties = inputSchema?.properties as Record<string, Record<string, unknown>>;
-		const target = properties.target as { additionalProperties?: boolean; patternProperties?: unknown };
-		const operations = properties.operations as {
-			type?: string;
-			items?: { additionalProperties?: boolean; required?: string[] };
-		};
-		const env = properties.env as {
-			additionalProperties?: boolean;
-			patternProperties?: unknown;
-			propertyNames?: unknown;
-		};
+		const inputSchema = (await capture(ANTHROPIC_MODEL, ctx({ tools }))).tools?.[0]?.input_schema;
+		const p = inputSchema?.properties ?? {};
 
 		expect(inputSchema?.additionalProperties).toBe(false);
 		expect(inputSchema?.required).toEqual(["target"]);
-		expect(target.additionalProperties).toBe(false);
-		expect(operations.type).toBe("array");
-		expect(operations.items?.additionalProperties).toBe(false);
-		expect(operations.items?.required).toEqual(["content"]);
-		expect(target).not.toHaveProperty("patternProperties");
-		expect(env.additionalProperties).toBe(false);
-		expect(env).not.toHaveProperty("patternProperties");
-		expect(env).not.toHaveProperty("propertyNames");
-		expect(inputSchema?.properties).toHaveProperty("target");
-		expect(originalNestedSchema).not.toHaveProperty("additionalProperties");
-		expect(originalNestedSchema).toHaveProperty("patternProperties");
-	});
-
-	it("preserves explicit additionalProperties schemas and true for open record fields", async () => {
-		// Mirrors open record-style shapes: Zod's `z.record(z.string(), z.unknown())`
-		// emits `additionalProperties: {}`, typed maps use a schema, and the yield
-		// fallback uses `additionalProperties: true`. Each must remain open after
-		// unsupported key-schema keywords are stripped.
-		const tools: Tool[] = [
-			{
-				name: "resolve",
-				description: "resolve a pending action",
-				parameters: {
-					type: "object",
-					properties: {
-						action: { type: "string" },
-						extra: {
-							type: "object",
-							propertyNames: { type: "string" },
-							additionalProperties: {},
-						},
-						extraTyped: {
-							type: "object",
-							additionalProperties: { type: "string" },
-						},
-						extraLoose: {
-							type: "object",
-							additionalProperties: true,
-						},
-					},
-					required: ["action"],
-				} as TJsonSchema,
-			},
-		];
-
-		const payload = (await captureAnthropicPayload(ANTHROPIC_MODEL, {
-			systemPrompt: ["Stay concise."],
-			messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			tools,
-		})) as {
-			tools?: Array<{
-				input_schema?: {
-					additionalProperties?: boolean;
-					properties?: Record<string, unknown>;
-				};
-			}>;
-		};
-
-		const inputSchema = payload.tools?.[0]?.input_schema;
-		const properties = inputSchema?.properties as Record<string, Record<string, unknown>>;
-		const extra = properties.extra as { additionalProperties?: unknown; propertyNames?: unknown };
-		const extraTyped = properties.extraTyped as { additionalProperties?: unknown };
-		const extraLoose = properties.extraLoose as { additionalProperties?: unknown };
-
-		expect(inputSchema?.additionalProperties).toBe(false);
-		// The unsupported `propertyNames` keyword is still stripped …
-		expect(extra).not.toHaveProperty("propertyNames");
-		// … but the explicit open-map schema survives (normalized to `true` per
-		// JSON Schema 2020-12 §4.3.1 — `{}` and `true` are equivalent).
-		expect(extra.additionalProperties).toBe(true);
-		// A typed value schema is preserved verbatim (and would be recursed into
-		// if it were an object — covered separately).
-		expect(extraTyped.additionalProperties).toEqual({ type: "string" });
-		expect(extraLoose.additionalProperties).toBe(true);
-	});
-
-	it("removes Anthropic-unsupported array item count constraints", async () => {
-		const tools: Tool[] = [
-			{
-				name: "edit_file",
-				description: "edit files",
-				parameters: {
-					type: "object",
-					properties: {
-						sub: {
-							type: "array",
-							items: { type: "string" },
-							minItems: 2,
-							maxItems: 2,
-						},
-						nonEmpty: {
-							type: "array",
-							items: { type: "string" },
-							minItems: 1,
-						},
-					},
-					required: ["sub"],
-				} as TJsonSchema,
-			},
-		];
-
-		const payload = (await captureAnthropicPayload(ANTHROPIC_MODEL, {
-			systemPrompt: ["Stay concise."],
-			messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			tools,
-		})) as {
-			tools?: Array<{
-				input_schema?: {
-					properties?: Record<string, unknown>;
-				};
-			}>;
-		};
-
-		const properties = payload.tools?.[0]?.input_schema?.properties as Record<string, Record<string, unknown>>;
-
-		expect(properties.sub).not.toHaveProperty("minItems");
-		expect(properties.sub).not.toHaveProperty("maxItems");
-		expect(properties.nonEmpty.minItems).toBe(1);
-	});
-
-	it("strips minItems from object-typed property schemas (Anthropic rejects them)", async () => {
-		const tools: Tool[] = [
-			{
-				name: "weird",
-				description: "nested object with stray minItems",
-				parameters: {
-					type: "object",
-					properties: {
-						block: {
-							type: "object",
-							properties: { a: { type: "string" } },
-							required: ["a"],
-							minItems: 1,
-						},
-					},
-					required: ["block"],
-				} as TJsonSchema,
-			},
-		];
-
-		const payload = (await captureAnthropicPayload(ANTHROPIC_MODEL, {
-			systemPrompt: ["Stay concise."],
-			messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			tools,
-		})) as {
-			tools?: Array<{
-				input_schema?: { properties?: Record<string, unknown> };
-			}>;
-		};
-
-		const block = payload.tools?.[0]?.input_schema?.properties?.block as Record<string, unknown> | undefined;
-		expect(block?.type).toBe("object");
-		expect(block).not.toHaveProperty("minItems");
+		expect(p.target?.additionalProperties).toBe(false);
+		expect(p.target).not.toHaveProperty("patternProperties");
+		expect(p.operations?.items).toMatchObject({ additionalProperties: false, required: ["content"] });
+		expect(p.env?.additionalProperties).toBe(false);
+		expect(p.env).not.toHaveProperty("patternProperties");
+		expect(p.env).not.toHaveProperty("propertyNames");
+		expect(p.extra).not.toHaveProperty("propertyNames");
+		// `{}` and `true` are equivalent (JSON Schema 2020-12 §4.3.1).
+		expect(p.extra?.additionalProperties).toBe(true);
+		expect(p.extraTyped?.additionalProperties).toEqual({ type: "string" });
+		expect(p.extraLoose?.additionalProperties).toBe(true);
+		expect(p.sub).not.toHaveProperty("minItems");
+		expect(p.sub).not.toHaveProperty("maxItems");
+		expect(p.nonEmpty?.minItems).toBe(1);
+		expect(p.block?.type).toBe("object");
+		expect(p.block).not.toHaveProperty("minItems");
+		// The caller's schema is not mutated.
+		expect(target).not.toHaveProperty("additionalProperties");
+		expect(target).toHaveProperty("patternProperties");
 	});
 
 	it("keeps OAuth tool names behind the proxy prefix with eager streaming and strict flags", async () => {
-		const tools: Tool[] = [
-			{
-				name: "edit",
-				description: "edit files",
-				strict: true,
-				parameters: {
-					type: "object",
-					properties: { command: { type: "string" } },
-					required: ["command"],
-				} as TJsonSchema,
-			},
-		];
-
-		const payload = (await captureAnthropicPayload(ANTHROPIC_MODEL, {
-			systemPrompt: ["Stay concise."],
-			messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			tools,
-		})) as {
-			tools?: Array<{ name?: string; strict?: boolean; eager_input_streaming?: boolean; cache_control?: unknown }>;
-		};
-
-		expect(payload.tools?.[0]?.name).toBe(`${claudeToolPrefix}edit`);
-		expect(payload.tools?.[0]?.strict).toBe(true);
-		expect(payload.tools?.[0]?.eager_input_streaming).toBe(true);
+		const payload = await capture(ANTHROPIC_MODEL, ctx({ tools: [tool("edit", { strict: true })] }));
 		// Sole tool is also the last tool, so it carries the head breakpoint.
-		expect(payload.tools?.[0]?.cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
+		expect(payload.tools?.[0]).toMatchObject({
+			name: `${claudeToolPrefix}edit`,
+			strict: true,
+			eager_input_streaming: true,
+			cache_control: H1,
+		});
 	});
 
 	it("breakpoints the last tool definition so the stable head gets its own cache entry", async () => {
-		const tools: Tool[] = ["search", "fetch", "run"].map(name => ({
-			name,
-			description: `${name} tool`,
-			parameters: {
-				type: "object",
-				properties: { value: { type: "string" } },
-				required: ["value"],
-			} as TJsonSchema,
-		}));
-
-		const payload = (await captureAnthropicPayload(ANTHROPIC_MODEL, {
-			systemPrompt: ["Stay concise."],
-			messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			tools,
-		})) as {
-			tools?: Array<{ cache_control?: unknown }>;
-			system?: Array<{ cache_control?: unknown }>;
-			messages?: Array<{ content?: Array<{ cache_control?: unknown }> | string }>;
-		};
-
-		// Only the last tool is marked: it caches every definition before it as a
-		// single prefix, so earlier markers would spend breakpoints for nothing.
-		expect(payload.tools?.[0]?.cache_control).toBeUndefined();
-		expect(payload.tools?.[1]?.cache_control).toBeUndefined();
-		expect(payload.tools?.at(-1)?.cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
-
-		// The trailing message window is untouched; the system breakpoint sits on the
-		// last caller system block, not on the OAuth identity block before it.
-		const content = payload.messages?.at(-1)?.content;
-		expect(Array.isArray(content) ? content.at(-1)?.cache_control : undefined).toEqual({
-			type: "ephemeral",
-			ttl: "1h",
-		});
-		expect(payload.system?.[1]?.cache_control).toBeUndefined();
-		expect(payload.system?.[2]?.cache_control).toEqual({ type: "ephemeral", ttl: "1h" });
-		// Anthropic rejects a fifth breakpoint, so the total must stay in budget.
-		const marked = (blocks: Array<{ cache_control?: unknown }> | undefined) =>
-			(blocks ?? []).filter(block => block.cache_control != null).length;
-		const messageBreakpoints = (payload.messages ?? []).reduce(
-			(total, message) => total + (Array.isArray(message.content) ? marked(message.content) : 0),
-			0,
+		const payload = await capture(
+			ANTHROPIC_MODEL,
+			ctx({ tools: ["search", "fetch", "run"].map(name => tool(name)) }),
 		);
+
+		// Only the last tool is marked: it caches every definition before it as one prefix.
+		expect(payload.tools?.map(t => t.cache_control)).toEqual([undefined, undefined, H1]);
+		expect(cacheAt(payload.messages?.at(-1)?.content, -1)).toEqual(H1);
+		// The system breakpoint sits on the last caller block, not the OAuth identity block.
+		expect(payload.system?.[1]?.cache_control).toBeUndefined();
+		expect(payload.system?.[2]?.cache_control).toEqual(H1);
+		// Anthropic rejects a fifth breakpoint.
+		const marked = (blocks: WireBlock[] | string | undefined) =>
+			Array.isArray(blocks) ? blocks.filter(block => block.cache_control != null).length : 0;
+		const messageBreakpoints = (payload.messages ?? []).reduce((total, m) => total + marked(m.content), 0);
 		expect(marked(payload.tools) + marked(payload.system) + messageBreakpoints).toBeLessThanOrEqual(4);
 	});
 
-	it("marks only the Anthropic strict allowlist strict", async () => {
-		const tools: Tool[] = [
-			...(["python", "edit", "find", "yield"] as const).map(name => ({
-				name,
-				description: `${name} tool`,
-				strict: true,
-				parameters: {
-					type: "object",
-					properties: { requiredValue: { type: "string" } },
-					required: ["requiredValue"],
-				} as TJsonSchema,
-			})),
-			// `bash` is off the allowlist: strict decoding fixes property order, which made
-			// its `timeout` unreachable once a call had written `async`.
-			...(["bash", "write", "grep", "read", "task", "todo", "web_search", "ast_grep"] as const).map(name => ({
-				name,
-				description: `${name} tool`,
-				strict: true,
-				parameters: {
-					type: "object",
-					properties: { requiredValue: { type: "string" } },
-					required: ["requiredValue"],
-				} as TJsonSchema,
-			})),
+	it("marks only allowlisted tools strict, honors strict=false, and buffers yield input streaming", async () => {
+		// `bash` is off the allowlist: strict decoding fixes property order, which made its `timeout`
+		// unreachable once a call had written `async`.
+		const offList = ["bash", "write", "grep", "read", "task", "todo", "web_search", "ast_grep"];
+		const tools = [
+			tool("python", { strict: true }),
+			tool("edit", { strict: false }),
+			tool("find"),
+			tool("yield", { strict: true }),
+			...offList.map(name => tool(name, { strict: true })),
 		];
+		const payload = await capture(ANTHROPIC_MODEL, ctx({ tools }), { isOAuth: false });
+		const byName = (name: string) => payload.tools?.find(t => t.name === name);
 
-		const payload = (await captureAnthropicPayload(
-			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-				tools,
-			},
-			{ isOAuth: false },
-		)) as {
-			tools?: Array<{ name?: string; strict?: boolean; input_schema?: { required?: string[] } }>;
-		};
-
-		const strictNames = (payload.tools ?? []).filter(tool => tool.strict === true).map(tool => tool.name);
-
-		expect(strictNames).toEqual(["python", "edit", "find", "yield"]);
-		expect(payload.tools?.find(tool => tool.name === "edit")?.input_schema?.required).toEqual(["requiredValue"]);
+		expect(payload.tools?.filter(t => t.strict === true).map(t => t.name)).toEqual(["python", "find", "yield"]);
+		expect(byName("python")?.input_schema?.required).toEqual(["value"]);
+		// Eager streaming skips the API's input validation, so eagerly streamed yields arrived as invalid JSON.
+		expect(byName("yield")?.eager_input_streaming).toBe(false);
+		expect(byName("read")?.eager_input_streaming).toBe(true);
 	});
 
-	for (const copies of [11, 12]) {
-		it(`charges optional parameters for all ${copies} occurrences of a shared schema`, async () => {
-			const shared = {
-				type: "object",
-				properties: { first: { type: "string" }, second: { type: "string" } },
-			};
-			const payloads: Array<{ tools: Array<{ strict?: boolean; input_schema: unknown }> }> = [];
-			for (const reuse of [true, false]) {
-				const properties = Object.fromEntries(
-					Array.from({ length: copies }, (_, index) => [`item${index}`, reuse ? shared : structuredClone(shared)]),
-				);
-				const parameters = { type: "object", properties, required: Object.keys(properties) } as TJsonSchema;
-				payloads.push(
-					(await captureAnthropicPayload(
-						ANTHROPIC_MODEL,
-						{
-							messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-							tools: [
-								{
-									name: "find",
-									description: "Find a value",
-									parameters: { type: "object", properties: { query: { type: "string" } } } as TJsonSchema,
-								},
-								{ name: "edit", description: "Edit values", parameters },
-							],
-						},
-						{ isOAuth: false },
-					)) as { tools: Array<{ strict?: boolean; input_schema: unknown }> },
-				);
-			}
-
-			for (const payload of payloads) {
-				const counts = countSerializedSchemaParameters(
-					payload.tools.filter(tool => tool.strict).map(tool => tool.input_schema),
-				);
-				expect(counts.unionCount).toBeLessThanOrEqual(16);
-				expect(payload.tools[0].strict).toBe(true);
-				expect(payload.tools[1].strict).toBe(true);
-				expect(counts.optionalCount).toBe(copies === 11 ? 23 : 24);
-			}
-			expect(JSON.stringify(payloads[0].tools)).toBe(JSON.stringify(payloads[1].tools));
-		});
-	}
-
-	for (const copies of [16, 17]) {
-		it(`charges union parameters for all ${copies} occurrences of a shared schema`, async () => {
-			const shared = { anyOf: [{ type: "string" }, { type: "number" }] };
-			const properties = Object.fromEntries(Array.from({ length: copies }, (_, index) => [`item${index}`, shared]));
-			const parameters = { type: "object", properties, required: Object.keys(properties) } as TJsonSchema;
-			const payload = (await captureAnthropicPayload(
-				ANTHROPIC_MODEL,
-				{
-					messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-					tools: [{ name: "edit", description: "Edit values", parameters }],
-				},
-				{ isOAuth: false },
-			)) as { tools: Array<{ strict?: boolean; input_schema: unknown }> };
-
-			const tool = payload.tools[0];
-			expect(tool.strict).toBe(copies === 16 ? true : undefined);
-			if (tool.strict) expect(countSerializedSchemaParameters(tool.input_schema).unionCount).toBeLessThanOrEqual(16);
-		});
-	}
-
-	it("sends yield with buffered input streaming while other tools stream eagerly", async () => {
-		const tools: Tool[] = (["yield", "read"] as const).map(name => ({
-			name,
-			description: `${name} tool`,
+	it("marks regular two-field object tools strict", async () => {
+		const edit: Tool = {
+			name: "edit",
+			description: "edit",
 			strict: true,
-			parameters: {
-				type: "object",
-				properties: { requiredValue: { type: "string" } },
-				required: ["requiredValue"],
-			} as TJsonSchema,
-		}));
-
-		const payload = (await captureAnthropicPayload(
-			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-				tools,
-			},
-			{ isOAuth: false },
-		)) as { tools?: Array<{ name?: string; strict?: boolean; eager_input_streaming?: boolean }> };
-
-		// Eager streaming skips the API's input validation, which `strict` alone did not
-		// make up for: eagerly streamed yields still arrived as invalid JSON.
-		const yieldTool = payload.tools?.find(tool => tool.name === "yield");
-		expect(yieldTool?.strict).toBe(true);
-		expect(yieldTool?.eager_input_streaming).toBe(false);
-		expect(payload.tools?.find(tool => tool.name === "read")?.eager_input_streaming).toBe(true);
-	});
-
-	it("marks regular two-field Zod object tools strict", async () => {
-		const tools: Tool[] = [
-			{
-				name: "edit",
-				description: "edit tool",
-				strict: true,
-				parameters: arkType({
-					command: "string",
-					cwd: "string",
-				}),
-			},
-		];
-
-		const payload = (await captureAnthropicPayload(
-			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-				tools,
-			},
-			{ isOAuth: false },
-		)) as {
-			tools?: Array<{
-				name?: string;
-				strict?: boolean;
-				input_schema?: { properties?: Record<string, unknown>; required?: string[] };
-			}>;
+			parameters: arkType({ command: "string", cwd: "string" }),
 		};
+		const payload = await capture(ANTHROPIC_MODEL, ctx({ tools: [edit] }), { isOAuth: false });
+		const wire = payload.tools?.[0];
 
-		const editTool = payload.tools?.find(tool => tool.name === "edit");
-
-		expect(editTool?.strict).toBe(true);
-		expect(Object.keys(editTool?.input_schema?.properties ?? {})).toEqual(["command", "cwd"]);
-		expect(editTool?.input_schema?.required).toEqual(["command", "cwd"]);
+		expect(wire?.strict).toBe(true);
+		expect(Object.keys(wire?.input_schema?.properties ?? {})).toEqual(["command", "cwd"]);
+		expect(wire?.input_schema?.required).toEqual(["command", "cwd"]);
 	});
 
-	it("does not mark allowlisted Anthropic tools strict when schemas contain open object maps", async () => {
-		const tools: Tool[] = [
-			{
-				name: "edit",
-				description: "edit tool",
-				strict: true,
-				parameters: {
-					type: "object",
-					properties: {
-						command: { type: "string" },
-						env: {
-							type: "object",
-							additionalProperties: { type: "string" },
-						},
-					},
-					required: ["command"],
-				} as TJsonSchema,
-			},
-			{
-				name: "python",
-				description: "python tool",
-				strict: true,
-				parameters: {
-					type: "object",
-					properties: { requiredValue: { type: "string" } },
-					required: ["requiredValue"],
-				} as TJsonSchema,
-			},
+	it("demotes allowlisted tools with strict-incompatible schemas to non-strict", async () => {
+		// Open maps, oneOf/allOf/$ref, and patternProperties (which contradicts the injected
+		// additionalProperties:false) compile unpredictably under the strict grammar.
+		const openMap = { type: "object", additionalProperties: { type: "string" } };
+		const tools = [
+			tool("edit", { strict: true, parameters: schema({ command: { type: "string" }, env: openMap }, ["command"]) }),
+			tool("python", { parameters: schema({ q: { oneOf: [{ type: "string" }, { type: "integer" }] } }) }),
+			tool("find", { parameters: schema({ tagged: { type: "object", patternProperties: { "^x-": {} } } }) }),
+			tool("yield", { strict: true }),
 		];
+		const payload = await capture(ANTHROPIC_MODEL, ctx({ tools }), { isOAuth: false });
 
-		const payload = (await captureAnthropicPayload(
-			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-				tools,
-			},
-			{ isOAuth: false },
-		)) as {
-			tools?: Array<{
-				name?: string;
-				strict?: boolean;
-				input_schema?: { properties?: Record<string, unknown>; required?: string[] };
-			}>;
-		};
-
-		const editTool = payload.tools?.find(tool => tool.name === "edit");
-		const pythonTool = payload.tools?.find(tool => tool.name === "python");
-		const env = editTool?.input_schema?.properties?.env as { additionalProperties?: unknown } | undefined;
-
-		expect(editTool?.strict).toBeUndefined();
-		expect(env?.additionalProperties).toEqual({ type: "string" });
-		expect(pythonTool?.strict).toBe(true);
-		expect(pythonTool?.input_schema?.required).toEqual(["requiredValue"]);
+		expect(payload.tools?.filter(t => t.strict === true).map(t => t.name)).toEqual(["yield"]);
+		expect(payload.tools?.[0]?.input_schema?.properties?.env?.additionalProperties).toEqual({ type: "string" });
 	});
 
-	it("honors strict=false and skips non-allowlisted Anthropic tools", async () => {
-		const tools: Tool[] = [
-			{
-				name: "edit",
-				description: "edit tool",
-				strict: false,
-				parameters: {
-					type: "object",
-					properties: { requiredValue: { type: "string" } },
-					required: ["requiredValue"],
-				} as TJsonSchema,
-			},
-			{
-				name: "python",
-				description: "python tool",
-				strict: true,
-				parameters: {
-					type: "object",
-					properties: { requiredValue: { type: "string" } },
-					required: ["requiredValue"],
-				} as TJsonSchema,
-			},
-			{
-				name: "write",
-				description: "write tool",
-				parameters: {
-					type: "object",
-					properties: { requiredValue: { type: "string" } },
-					required: ["requiredValue"],
-				} as TJsonSchema,
-			},
-			{
-				name: "grep",
-				description: "grep tool",
-				strict: true,
-				parameters: {
-					type: "object",
-					properties: { requiredValue: { type: "string" } },
-					required: ["requiredValue"],
-				} as TJsonSchema,
-			},
-		];
+	it.each([11, 12])("charges optional parameters for all %p occurrences of a shared schema", async copies => {
+		const shared = { type: "object", properties: { first: { type: "string" }, second: { type: "string" } } };
+		const payloads: Payload[] = [];
+		for (const reuse of [true, false]) {
+			const properties = Object.fromEntries(
+				Array.from({ length: copies }, (_, index) => [`item${index}`, reuse ? shared : structuredClone(shared)]),
+			);
+			const find = tool("find", {
+				parameters: { type: "object", properties: { query: { type: "string" } } } as TJsonSchema,
+			});
+			const edit = tool("edit", { parameters: schema(properties) });
+			payloads.push(
+				await capture(ANTHROPIC_MODEL, { messages: [user("Hi")], tools: [find, edit] }, { isOAuth: false }),
+			);
+		}
 
-		const payload = (await captureAnthropicPayload(
-			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-				tools,
-			},
-			{ isOAuth: false },
-		)) as { tools?: Array<{ name?: string; strict?: boolean }> };
-
-		const strictNames = (payload.tools ?? []).filter(tool => tool.strict === true).map(tool => tool.name);
-		expect(strictNames).toEqual(["python"]);
+		for (const { tools = [] } of payloads) {
+			const counts = countSerializedSchemaParameters(tools.filter(t => t.strict).map(t => t.input_schema));
+			expect(counts.unionCount).toBeLessThanOrEqual(16);
+			expect(tools.map(t => t.strict)).toEqual([true, true]);
+			expect(counts.optionalCount).toBe(copies === 11 ? 23 : 24);
+		}
+		expect(JSON.stringify(payloads[0].tools)).toBe(JSON.stringify(payloads[1].tools));
 	});
 
-	it("demotes allowlisted tools with strict-incompatible schema keywords to non-strict", async () => {
-		const tools: Tool[] = [
-			{
-				name: "edit",
-				description: "Edit a value",
-				parameters: {
-					type: "object",
-					properties: { q: { oneOf: [{ type: "string" }, { type: "integer" }] } },
-					required: ["q"],
-				} as TJsonSchema,
-			},
-			{
-				name: "python",
-				description: "python tool",
-				parameters: {
-					type: "object",
-					properties: { tagged: { type: "object", patternProperties: { "^x-": { type: "string" } } } },
-					required: ["tagged"],
-				} as TJsonSchema,
-			},
-			{
-				name: "find",
-				description: "find tool",
-				parameters: {
-					type: "object",
-					properties: { pattern: { type: "string" } },
-					required: ["pattern"],
-				} as TJsonSchema,
-			},
-		];
-		const payload = (await captureAnthropicPayload(
+	it.each([16, 17])("charges union parameters for all %p occurrences of a shared schema", async copies => {
+		const shared = { anyOf: [{ type: "string" }, { type: "number" }] };
+		const properties = Object.fromEntries(Array.from({ length: copies }, (_, index) => [`item${index}`, shared]));
+		const payload = await capture(
 			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-				tools,
-			},
+			{ messages: [user("Hi")], tools: [tool("edit", { parameters: schema(properties) })] },
 			{ isOAuth: false },
-		)) as { tools?: Array<{ name?: string; strict?: boolean }> };
+		);
 
-		// oneOf/allOf/$ref compile unpredictably under the strict grammar and
-		// patternProperties contradicts the injected additionalProperties:false;
-		// such tools must stay non-strict while clean allowlisted tools keep it.
-		const strictNames = (payload.tools ?? []).filter(tool => tool.strict === true).map(tool => tool.name);
-		expect(strictNames).toEqual(["find"]);
+		const wire = payload.tools?.[0];
+		expect(wire?.strict).toBe(copies === 16 ? true : undefined);
+		if (wire?.strict) expect(countSerializedSchemaParameters(wire.input_schema).unionCount).toBeLessThanOrEqual(16);
 	});
 
 	it("keeps the interleaved-thinking beta for dated Opus 4.0 ids", () => {
-		const legacy = buildAnthropicClientOptions({
-			model: buildModel({ ...ANTHROPIC_MODEL_SPEC, id: "claude-opus-4-20250514", name: "Claude Opus 4" }),
-			apiKey: "sk-ant-api-test",
-			extraBetas: [],
-			stream: true,
-			interleavedThinking: true,
-			hasTools: false,
-		});
+		const beta = (id: string) => betaOf({ model: model({ id }), interleavedThinking: true }) ?? "";
 		// The date suffix must not parse as minor=20250514 (>= 4.7 display support).
-		expect(legacy.defaultHeaders["anthropic-beta"]).toContain("interleaved-thinking-2025-05-14");
-
-		const modern = buildAnthropicClientOptions({
-			model: buildModel({ ...ANTHROPIC_MODEL_SPEC, id: "claude-opus-4-7", name: "Claude Opus 4.7" }),
-			apiKey: "sk-ant-api-test",
-			extraBetas: [],
-			stream: true,
-			interleavedThinking: true,
-			hasTools: false,
-		});
-		expect(modern.defaultHeaders["anthropic-beta"] ?? "").not.toContain("interleaved-thinking-2025-05-14");
+		expect(beta("claude-opus-4-20250514")).toContain("interleaved-thinking-2025-05-14");
+		expect(beta("claude-opus-4-7")).not.toContain("interleaved-thinking-2025-05-14");
 	});
 
 	it("uses the effective route for adaptive interleaved-thinking beta headers", () => {
-		const adaptiveProxySpec: ModelSpec<"anthropic-messages"> = {
-			...ANTHROPIC_MODEL_SPEC,
+		const proxySpec: Partial<ModelSpec<"anthropic-messages">> = {
 			id: "claude-opus-4-8",
-			name: "Claude Opus 4.8",
 			provider: "custom-anthropic",
 			baseUrl: "https://proxy.example.com/anthropic",
-			thinking: {
-				mode: "anthropic-adaptive",
-				efforts: [Effort.Minimal, Effort.Low, Effort.Medium, Effort.High, Effort.XHigh],
-				supportsDisplay: true,
-			},
+			thinking: { ...ADAPTIVE, supportsDisplay: true },
 		};
 		const signingProxyUrl = "https://gateway.ai.cloudflare.com/v1/account/gateway/anthropic";
-		const signingProxy = buildAnthropicClientOptions({
-			model: buildModel({ ...adaptiveProxySpec, baseUrl: signingProxyUrl }),
-			apiKey: "sk-proxy-test",
-			interleavedThinking: true,
-		});
-		const canonicalModel = buildModel({
-			...adaptiveProxySpec,
-			provider: "anthropic",
-			baseUrl: "https://api.anthropic.com",
-		});
-		const reroutedSigningProxy = buildAnthropicClientOptions({
-			// Runtime provider overrides replace baseUrl without rebuilding the
-			// canonical model's official-endpoint compat.
-			model: { ...canonicalModel, baseUrl: signingProxyUrl },
-			apiKey: "sk-proxy-test",
-			interleavedThinking: true,
-		});
-		const nonSigningProxy = buildAnthropicClientOptions({
-			model: buildModel(adaptiveProxySpec),
-			apiKey: "sk-proxy-test",
-			interleavedThinking: true,
-		});
-		// Vertex rawPredict is signing regardless of provider id, but only
-		// accepts betas in the JSON body (`anthropic_beta`) (#5614).
-		const vertexRawPredict = buildAnthropicClientOptions({
-			model: buildModel({
-				...adaptiveProxySpec,
-				provider: "custom-vertex",
-				baseUrl:
-					"https://us-east5-aiplatform.googleapis.com/v1/projects/p/locations/us-east5/publishers/anthropic/models/claude-opus-4-8:rawPredict",
-			}),
-			apiKey: "vertex-adc",
-			interleavedThinking: true,
-		});
-		// A custom provider on a Copilot host is signing, but the proxy rejects
-		// Anthropic betas outright and this path bypasses the provider branch.
-		const copilotUrlProxy = buildAnthropicClientOptions({
-			model: buildModel({
-				...adaptiveProxySpec,
-				provider: "custom-copilot",
-				baseUrl: "https://api.githubcopilot.com",
-			}),
-			apiKey: "ghu_test",
-			interleavedThinking: true,
-		});
-		// Issue #6717's reported configuration: an opaque proxy the URL list
-		// can't recognize, explicitly marked signing via spec compat override.
-		const flaggedOpaqueProxy = buildAnthropicClientOptions({
-			model: buildModel({ ...adaptiveProxySpec, compat: { signingEndpoint: true } }),
-			apiKey: "sk-proxy-test",
-			interleavedThinking: true,
-		});
-		// ZenMux's provider id classifies signing even on a customized mirror
-		// URL (see packages/catalog/test/anthropic-zenmux-signing-compat.test.ts).
-		const zenmuxMirror = buildAnthropicClientOptions({
-			model: buildModel({
-				...adaptiveProxySpec,
-				provider: "zenmux",
-				baseUrl: "https://mirror.example.net/api/anthropic",
-			}),
-			apiKey: "sk-proxy-test",
-			interleavedThinking: true,
-		});
-
-		expect(signingProxy.defaultHeaders["anthropic-beta"]).toContain("interleaved-thinking-2025-05-14");
-		expect(reroutedSigningProxy.defaultHeaders["anthropic-beta"]).toContain("interleaved-thinking-2025-05-14");
-		expect(nonSigningProxy.defaultHeaders["anthropic-beta"] ?? "").not.toContain("interleaved-thinking-2025-05-14");
-		expect(vertexRawPredict.defaultHeaders["anthropic-beta"] ?? "").not.toContain("interleaved-thinking-2025-05-14");
-		expect(copilotUrlProxy.defaultHeaders["anthropic-beta"] ?? "").not.toContain("interleaved-thinking-2025-05-14");
-		expect(flaggedOpaqueProxy.defaultHeaders["anthropic-beta"]).toContain("interleaved-thinking-2025-05-14");
-		expect(zenmuxMirror.defaultHeaders["anthropic-beta"]).toContain("interleaved-thinking-2025-05-14");
+		const canonical = model({ ...proxySpec, provider: "anthropic", baseUrl: "https://api.anthropic.com" });
+		const routes: Array<[string, AnthropicModel, boolean]> = [
+			["signing proxy URL", model({ ...proxySpec, baseUrl: signingProxyUrl }), true],
+			// Runtime provider overrides replace baseUrl without rebuilding official-endpoint compat.
+			["rerouted canonical model", { ...canonical, baseUrl: signingProxyUrl }, true],
+			["non-signing proxy", model(proxySpec), false],
+			// Vertex rawPredict signs but only accepts betas in the JSON body (#5614).
+			[
+				"Vertex rawPredict",
+				model({ ...proxySpec, provider: "custom-vertex", baseUrl: `${VERTEX_URL}/claude-opus-4-8:rawPredict` }),
+				false,
+			],
+			// The Copilot proxy rejects Anthropic betas outright.
+			[
+				"Copilot host",
+				model({ ...proxySpec, provider: "custom-copilot", baseUrl: "https://api.githubcopilot.com" }),
+				false,
+			],
+			// #6717: an opaque proxy explicitly marked signing via spec compat.
+			["flagged opaque proxy", model({ ...proxySpec, compat: { signingEndpoint: true } }), true],
+			// ZenMux's provider id classifies signing even on a mirror URL.
+			[
+				"ZenMux mirror",
+				model({ ...proxySpec, provider: "zenmux", baseUrl: "https://mirror.example.net/api/anthropic" }),
+				true,
+			],
+		];
+		for (const [route, m, expected] of routes) {
+			const beta = betaOf({ model: m, apiKey: "sk-proxy-test", interleavedThinking: true }) ?? "";
+			expect({ route, interleaved: beta.includes("interleaved-thinking-2025-05-14") }).toEqual({
+				route,
+				interleaved: expected,
+			});
+		}
 	});
 
 	it("adds legacy fine-grained tool-streaming beta only for tool requests on incompatible models", () => {
-		const incompatibleModel: Model<"anthropic-messages"> = buildModel({
-			...ANTHROPIC_MODEL_SPEC,
-			compat: { supportsEagerToolInputStreaming: false },
-		});
+		const incompatible = model({ compat: { supportsEagerToolInputStreaming: false } });
+		const beta = (m: AnthropicModel, hasTools: boolean, hasBufferedInputTools = false) =>
+			betaOf({ model: m, interleavedThinking: false, hasTools, hasBufferedInputTools });
 
-		const withoutTools = buildAnthropicClientOptions({
-			model: incompatibleModel,
-			apiKey: "sk-ant-api-test",
-			extraBetas: [],
-			stream: true,
-			interleavedThinking: false,
-			hasTools: false,
-		});
-		const withCompatibleTools = buildAnthropicClientOptions({
-			model: ANTHROPIC_MODEL,
-			apiKey: "sk-ant-api-test",
-			extraBetas: [],
-			stream: true,
-			interleavedThinking: false,
-			hasTools: true,
-		});
-		const withIncompatibleTools = buildAnthropicClientOptions({
-			model: incompatibleModel,
-			apiKey: "sk-ant-api-test",
-			extraBetas: [],
-			stream: true,
-			interleavedThinking: false,
-			hasTools: true,
-		});
-		const withIncompatibleBufferedTools = buildAnthropicClientOptions({
-			model: incompatibleModel,
-			apiKey: "sk-ant-api-test",
-			extraBetas: [],
-			stream: true,
-			interleavedThinking: false,
-			hasTools: true,
-			hasBufferedInputTools: true,
-		});
-
-		// No betas at all → the header is omitted entirely on API-key requests.
-		expect(withoutTools.defaultHeaders["anthropic-beta"]).toBeUndefined();
-		expect(withCompatibleTools.defaultHeaders["anthropic-beta"]).toBeUndefined();
-		expect(withIncompatibleTools.defaultHeaders["anthropic-beta"]).toContain(
-			"fine-grained-tool-streaming-2025-05-14",
-		);
+		expect(beta(incompatible, false)).toBeUndefined();
+		expect(beta(ANTHROPIC_MODEL, true)).toBeUndefined();
+		expect(beta(incompatible, true)).toContain("fine-grained-tool-streaming-2025-05-14");
 		// The beta would stream `yield` eagerly, past the API's input validation.
-		expect(withIncompatibleBufferedTools.defaultHeaders["anthropic-beta"]).toBeUndefined();
+		expect(beta(incompatible, true, true)).toBeUndefined();
 	});
 
-	it("uses Cloudflare AI Gateway authorization without Anthropic credential headers", () => {
-		const options = buildAnthropicClientOptions({
-			model: CLOUDFLARE_ANTHROPIC_MODEL,
-			apiKey: "cf-gateway-token",
-			extraBetas: [],
-			stream: true,
-			interleavedThinking: false,
-			dynamicHeaders: {},
-		});
+	it.each([
+		["no caller auth headers", undefined],
+		[
+			"stale caller auth headers",
+			{ Authorization: "Bearer oauth", "X-Api-Key": "sk-ant-api-leak", "cf-aig-authorization": "Bearer stale" },
+		],
+	])("keeps Cloudflare AI Gateway authorization authoritative with %s", (_, headers) => {
+		const options = clientOptions({ model: { ...CLOUDFLARE_ANTHROPIC_MODEL, headers }, apiKey: "cf-gateway-token" });
 
 		expect(options.baseURL).toBe("https://gateway.ai.cloudflare.com/v1/account/gateway/anthropic");
 		expect(options.apiKey).toBeNull();
@@ -2411,55 +1210,15 @@ describe("Anthropic request fingerprint alignment", () => {
 		expect(options.defaultHeaders["X-Api-Key"]).toBeUndefined();
 	});
 
-	it("keeps Cloudflare gateway auth authoritative over caller-supplied auth headers", () => {
-		const options = buildAnthropicClientOptions({
-			model: {
-				...CLOUDFLARE_ANTHROPIC_MODEL,
-				headers: {
-					Authorization: "Bearer anthropic-oauth",
-					"X-Api-Key": "sk-ant-api-leak",
-					"cf-aig-authorization": "Bearer stale-token",
-				},
-			},
-			apiKey: "cf-gateway-token",
-			extraBetas: [],
-			stream: true,
-			interleavedThinking: false,
-			dynamicHeaders: {},
-		});
-
-		expect(options.defaultHeaders["cf-aig-authorization"]).toBe("Bearer cf-gateway-token");
-		expect(options.defaultHeaders.Authorization).toBeUndefined();
-		expect(options.defaultHeaders["X-Api-Key"]).toBeUndefined();
-	});
-
 	it("applies Claude Code's TLS profile for direct Anthropic transport", () => {
-		const options = buildAnthropicClientOptions({
-			model: ANTHROPIC_MODEL,
-			apiKey: "sk-ant-oat-test",
-			extraBetas: [],
-			stream: true,
-			interleavedThinking: false,
-			dynamicHeaders: {},
+		expect(clientOptions({ apiKey: "sk-ant-oat-test" }).fetchOptions?.tls).toMatchObject({
+			rejectUnauthorized: true,
+			serverName: "api.anthropic.com",
+			ciphers: tls.DEFAULT_CIPHERS,
 		});
-
-		const tlsOptions = (
-			options.fetchOptions as
-				| {
-						tls?: {
-							rejectUnauthorized?: boolean;
-							serverName?: string;
-							ciphers?: string;
-						};
-				  }
-				| undefined
-		)?.tls;
-		expect(tlsOptions?.rejectUnauthorized).toBe(true);
-		expect(tlsOptions?.serverName).toBe("api.anthropic.com");
-		expect(tlsOptions?.ciphers).toBe(tls.DEFAULT_CIPHERS);
 	});
 
-	it("uses Foundry base URL, Bearer auth, and custom headers when enabled", async () => {
+	it("uses Foundry base URL, Bearer auth, custom headers, and no eager tool streaming when enabled", async () => {
 		await withEnv(
 			{
 				CLAUDE_CODE_USE_FOUNDRY: "true",
@@ -2467,193 +1226,96 @@ describe("Anthropic request fingerprint alignment", () => {
 				ANTHROPIC_CUSTOM_HEADERS: "user-id: alice, x-route: engineering",
 			},
 			async () => {
-				const options = buildAnthropicClientOptions({
-					model: ANTHROPIC_MODEL,
-					apiKey: "foundry-token",
-					extraBetas: [],
-					stream: true,
-					interleavedThinking: false,
-					hasTools: true,
-					dynamicHeaders: {},
-				});
-
+				const options = clientOptions({ apiKey: "foundry-token", interleavedThinking: false, hasTools: true });
 				expect(options.baseURL).toBe("https://foundry.example.com/anthropic");
-				expect(options.defaultHeaders.Authorization).toBe("Bearer foundry-token");
+				expect(options.defaultHeaders).toMatchObject({
+					Authorization: "Bearer foundry-token",
+					"user-id": "alice",
+					"x-route": "engineering",
+				});
 				expect(options.defaultHeaders["X-Api-Key"]).toBeUndefined();
-				expect(options.defaultHeaders["user-id"]).toBe("alice");
-				expect(options.defaultHeaders["x-route"]).toBe("engineering");
 				expect(options.defaultHeaders["anthropic-beta"] ?? "").not.toContain(
 					"fine-grained-tool-streaming-2025-05-14",
 				);
 
-				const payload = await captureAnthropicPayload(ANTHROPIC_MODEL, {
-					systemPrompt: ["Stay concise."],
-					messages: [{ role: "user", content: "Hi", timestamp: 0 }],
-					tools: [
-						{
-							name: "ping",
-							description: "ping",
-							parameters: { type: "object", properties: {}, additionalProperties: false },
-						},
-					],
-				});
-				expect(payload).toMatchObject({
-					tools: [expect.not.objectContaining({ eager_input_streaming: expect.anything() })],
-				});
+				const payload = await capture(ANTHROPIC_MODEL, ctx({ tools: [LOOKUP] }));
+				expect(payload.tools?.[0]).not.toHaveProperty("eager_input_streaming");
 			},
 		);
 	});
 
-	it("forwards ANTHROPIC_CUSTOM_HEADERS to an enterprise gateway base URL without Foundry mode", async () => {
-		const gatewayModel: Model<"anthropic-messages"> = buildModel({
-			...ANTHROPIC_MODEL_SPEC,
-			baseUrl: "https://gateway.example.com",
-		});
+	it.each([
+		// A non-official gateway forwards ANTHROPIC_CUSTOM_HEADERS without Foundry mode.
+		[
+			"a gateway model URL",
+			"https://gateway.example.com",
+			undefined,
+			"X-Gateway-Key: s",
+			undefined,
+			"X-Gateway-Key",
+			"s",
+		],
+		["the official endpoint", undefined, undefined, "X-Gateway-Key: s", undefined, "X-Gateway-Key", undefined],
+		// #7874: chat no longer leaks a gateway-scoped key to api.anthropic.com.
+		[
+			"ANTHROPIC_BASE_URL",
+			undefined,
+			"https://my-gateway.example.com",
+			"x-api-key: gateway-key",
+			"https://my-gateway.example.com",
+			"X-Api-Key",
+			"gateway-key",
+		],
+		// #7874: an explicit non-official model URL outranks ANTHROPIC_BASE_URL.
+		[
+			"a configured model URL over ANTHROPIC_BASE_URL",
+			"https://configured.example.com",
+			"https://my-gateway.example.com",
+			undefined,
+			"https://configured.example.com",
+			"X-Gateway-Key",
+			undefined,
+		],
+	])("routes and forwards custom headers for %s", async (_, baseUrl, envBase, custom, expectedBase, header, value) => {
 		await withEnv(
 			{
 				CLAUDE_CODE_USE_FOUNDRY: undefined,
 				FOUNDRY_BASE_URL: undefined,
-				ANTHROPIC_BASE_URL: undefined,
-				ANTHROPIC_CUSTOM_HEADERS: "X-Gateway-Key: secret",
+				ANTHROPIC_BASE_URL: envBase,
+				ANTHROPIC_CUSTOM_HEADERS: custom,
 			},
 			() => {
-				const options = buildAnthropicClientOptions({
-					model: gatewayModel,
-					apiKey: "sk-ant-api-test",
-					extraBetas: [],
-					stream: true,
-					interleavedThinking: false,
-					dynamicHeaders: {},
-				});
-
-				expect(options.defaultHeaders["X-Gateway-Key"]).toBe("secret");
-			},
-		);
-	});
-
-	it("omits ANTHROPIC_CUSTOM_HEADERS when neither Foundry mode nor a custom base URL is configured", async () => {
-		await withEnv(
-			{
-				CLAUDE_CODE_USE_FOUNDRY: undefined,
-				FOUNDRY_BASE_URL: undefined,
-				ANTHROPIC_BASE_URL: undefined,
-				ANTHROPIC_CUSTOM_HEADERS: "X-Gateway-Key: secret",
-			},
-			() => {
-				const options = buildAnthropicClientOptions({
-					model: ANTHROPIC_MODEL,
-					apiKey: "sk-ant-api-test",
-					extraBetas: [],
-					stream: true,
-					interleavedThinking: false,
-					dynamicHeaders: {},
-				});
-
-				expect(options.defaultHeaders["X-Gateway-Key"]).toBeUndefined();
-			},
-		);
-	});
-
-	it("routes chat through ANTHROPIC_BASE_URL for the stock Anthropic provider (#7874)", async () => {
-		await withEnv(
-			{
-				CLAUDE_CODE_USE_FOUNDRY: undefined,
-				FOUNDRY_BASE_URL: undefined,
-				ANTHROPIC_BASE_URL: "https://my-gateway.example.com",
-				ANTHROPIC_CUSTOM_HEADERS: "x-api-key: gateway-key",
-			},
-			() => {
-				const options = buildAnthropicClientOptions({
-					model: ANTHROPIC_MODEL,
-					apiKey: "sk-ant-api-gateway-key",
-					extraBetas: [],
-					stream: true,
-					interleavedThinking: false,
-					dynamicHeaders: {},
-				});
-
-				// Chat no longer leaks a gateway-scoped key to api.anthropic.com.
-				expect(options.baseURL).toBe("https://my-gateway.example.com");
-				// A non-official gateway forwards ANTHROPIC_CUSTOM_HEADERS, so gateways
-				// that require x-api-key work without enabling Foundry mode.
-				expect(options.defaultHeaders["X-Api-Key"]).toBe("gateway-key");
-			},
-		);
-	});
-
-	it("keeps an explicit non-official model.baseUrl ahead of ANTHROPIC_BASE_URL (#7874)", async () => {
-		const configuredModel: Model<"anthropic-messages"> = buildModel({
-			...ANTHROPIC_MODEL_SPEC,
-			baseUrl: "https://configured.example.com",
-		});
-		await withEnv(
-			{
-				CLAUDE_CODE_USE_FOUNDRY: undefined,
-				FOUNDRY_BASE_URL: undefined,
-				ANTHROPIC_BASE_URL: "https://my-gateway.example.com",
-			},
-			() => {
-				const options = buildAnthropicClientOptions({
-					model: configuredModel,
-					apiKey: "sk-ant-api-test",
-					extraBetas: [],
-					stream: true,
-					interleavedThinking: false,
-					dynamicHeaders: {},
-				});
-
-				expect(options.baseURL).toBe("https://configured.example.com");
+				const options = clientOptions({ model: baseUrl ? model({ baseUrl }) : ANTHROPIC_MODEL });
+				if (expectedBase) expect(options.baseURL).toBe(expectedBase);
+				expect<string | undefined>(options.defaultHeaders[header]).toBe(value);
 			},
 		);
 	});
 
 	it("loads Foundry mTLS and CA material from file paths", async () => {
-		const tmpDir = path.join(os.tmpdir(), `pi-ai-foundry-${Date.now()}-${Math.random().toString(16).slice(2)}`);
-		fs.mkdirSync(tmpDir, { recursive: true });
-		const caPath = path.join(tmpDir, "ca.pem");
-		const certPath = path.join(tmpDir, "client-cert.pem");
-		const keyPath = path.join(tmpDir, "client-key.pem");
-		fs.writeFileSync(caPath, "-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n", "utf8");
-		fs.writeFileSync(certPath, "-----BEGIN CERTIFICATE-----\nCERT\n-----END CERTIFICATE-----\n", "utf8");
-		fs.writeFileSync(keyPath, "-----BEGIN PRIVATE KEY-----\nKEY\n-----END PRIVATE KEY-----\n", "utf8");
-
+		const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-ai-foundry-"));
+		const write = (name: string, label: string) => {
+			const file = path.join(tmpDir, name);
+			fs.writeFileSync(file, `-----BEGIN ${label}-----\nX\n-----END ${label}-----\n`);
+			return file;
+		};
 		try {
 			await withEnv(
 				{
 					CLAUDE_CODE_USE_FOUNDRY: "1",
 					FOUNDRY_BASE_URL: "https://foundry.example.com",
-					NODE_EXTRA_CA_CERTS: caPath,
-					CLAUDE_CODE_CLIENT_CERT: certPath,
-					CLAUDE_CODE_CLIENT_KEY: keyPath,
+					NODE_EXTRA_CA_CERTS: write("ca.pem", "CERTIFICATE"),
+					CLAUDE_CODE_CLIENT_CERT: write("cert.pem", "CERTIFICATE"),
+					CLAUDE_CODE_CLIENT_KEY: write("key.pem", "PRIVATE KEY"),
 				},
 				() => {
-					const options = buildAnthropicClientOptions({
-						model: ANTHROPIC_MODEL,
-						apiKey: "foundry-token",
-						extraBetas: [],
-						stream: true,
-						interleavedThinking: false,
-						dynamicHeaders: {},
-					});
-
-					const tlsOptions = (
-						options.fetchOptions as
-							| {
-									tls?: {
-										serverName?: string;
-										ca?: string | string[];
-										cert?: string;
-										key?: string;
-									};
-							  }
-							| undefined
-					)?.tls;
+					const tlsOptions = clientOptions({ apiKey: "foundry-token" }).fetchOptions?.tls;
+					const defaults = tls.getCACertificates("default");
+					const ca = Array.isArray(tlsOptions?.ca) ? tlsOptions.ca : [];
 					expect(tlsOptions?.serverName).toBe("foundry.example.com");
-					expect(Array.isArray(tlsOptions?.ca)).toBe(true);
-					const caValues = (tlsOptions?.ca ?? []) as string[];
-					expect(caValues.length).toBeGreaterThanOrEqual(tls.rootCertificates.length + 1);
-					expect(caValues.slice(0, tls.rootCertificates.length)).toEqual([...tls.rootCertificates]);
-					expect(caValues.at(-1)).toContain("BEGIN CERTIFICATE");
+					expect(ca.slice(0, defaults.length)).toEqual([...defaults]);
+					expect(ca).toHaveLength(defaults.length + 1);
+					expect(ca.at(-1)).toContain("BEGIN CERTIFICATE");
 					expect(tlsOptions?.cert).toContain("BEGIN CERTIFICATE");
 					expect(tlsOptions?.key).toContain("BEGIN PRIVATE KEY");
 				},
@@ -2672,16 +1334,9 @@ describe("Anthropic request fingerprint alignment", () => {
 				CLAUDE_CODE_CLIENT_KEY: undefined,
 			},
 			() => {
-				expect(() =>
-					buildAnthropicClientOptions({
-						model: ANTHROPIC_MODEL,
-						apiKey: "foundry-token",
-						extraBetas: [],
-						stream: true,
-						interleavedThinking: false,
-						dynamicHeaders: {},
-					}),
-				).toThrow("Both CLAUDE_CODE_CLIENT_CERT and CLAUDE_CODE_CLIENT_KEY must be set for mTLS.");
+				expect(() => clientOptions({ apiKey: "foundry-token" })).toThrow(
+					"Both CLAUDE_CODE_CLIENT_CERT and CLAUDE_CODE_CLIENT_KEY must be set for mTLS.",
+				);
 			},
 		);
 	});
@@ -2694,877 +1349,344 @@ describe("Anthropic request fingerprint alignment", () => {
 				ANTHROPIC_OAUTH_TOKEN: "sk-ant-oat-should-not-win",
 				ANTHROPIC_API_KEY: "sk-ant-api-should-not-win",
 			},
-			() => {
-				expect(getEnvApiKey("anthropic")).toBe("foundry-env-token");
-			},
+			() => expect(getEnvApiKey("anthropic")).toBe("foundry-env-token"),
 		);
 	});
 
-	it("sends temperature for Anthropic requests without enabled thinking", async () => {
-		const payload = (await captureAnthropicPayload(
-			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			},
-			{ temperature: 0.2 },
-		)) as { temperature?: number; thinking?: { type?: string } };
-
-		expect(payload.temperature).toBe(0.2);
-		expect(payload.thinking).toBeUndefined();
+	const SAMPLING = { temperature: 0.2, topP: 0.3, topK: 4 };
+	const sampling = ({ temperature, top_p, top_k, thinking }: Payload): Payload => ({
+		temperature,
+		top_p,
+		top_k,
+		thinking,
 	});
 
-	it("sends disabled thinking for reasoning models when thinking is explicitly disabled", async () => {
-		const payload = (await captureAnthropicPayload(
-			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			},
-			{ thinkingEnabled: false },
-		)) as { thinking?: { type?: string } };
-
-		expect(payload.thinking).toEqual({ type: "disabled" });
-	});
-
-	it("keeps sampling params when reasoning is explicitly disabled", async () => {
-		const payload = (await captureAnthropicPayload(
-			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			},
-			{ thinkingEnabled: false, temperature: 0.2, topP: 0.3, topK: 4 },
-		)) as { thinking?: { type?: string }; temperature?: number; top_p?: number; top_k?: number };
-
-		expect(payload.thinking).toEqual({ type: "disabled" });
-		expect(payload.temperature).toBe(0.2);
-		expect(payload.top_p).toBe(0.3);
-		expect(payload.top_k).toBe(4);
-	});
-
-	it("drops temperature and sampling params for Opus 4.7 without enabled thinking", async () => {
-		const payload = (await captureAnthropicPayload(
-			buildModel({ ...ANTHROPIC_MODEL_SPEC, id: "claude-opus-4-7", name: "Claude Opus 4.7" }),
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			},
-			{
-				temperature: 0.2,
-				topP: 0.3,
-				topK: 4,
-			},
-		)) as {
-			temperature?: number;
-			top_p?: number;
-			top_k?: number;
-			thinking?: { type?: string };
-		};
-
-		expect(payload.temperature).toBeUndefined();
-		expect(payload.top_p).toBeUndefined();
-		expect(payload.top_k).toBeUndefined();
-		expect(payload.thinking).toBeUndefined();
-	});
-
-	it("drops sampling params for Claude Fable/Mythos 5 without enabled thinking", async () => {
-		for (const id of ["claude-fable-5", "claude-mythos-5"] as const) {
-			const payload = (await captureAnthropicPayload(
-				buildModel({
-					...ANTHROPIC_MODEL_SPEC,
-					id,
-					name: id === "claude-fable-5" ? "Claude Fable 5" : "Claude Mythos 5",
-				}),
-				{
-					systemPrompt: ["Stay concise."],
-					messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-				},
-				{
-					temperature: 0.2,
-					topP: 0.3,
-					topK: 4,
-				},
-			)) as {
-				temperature?: number;
-				top_p?: number;
-				top_k?: number;
-				thinking?: { type?: string };
-			};
-
-			expect(payload.temperature).toBeUndefined();
-			expect(payload.top_p).toBeUndefined();
-			expect(payload.top_k).toBeUndefined();
-			expect(payload.thinking).toBeUndefined();
-		}
-	});
-
-	it("drops sampling params and keeps summarized adaptive thinking for OAuth Opus 4.7+", async () => {
-		const opus47 = buildModel({
-			...ANTHROPIC_MODEL_SPEC,
-			id: "claude-opus-4-7",
-			name: "Claude Opus 4.7",
-			thinking: {
-				mode: "anthropic-adaptive",
-				efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
-			},
+	it("keeps sampling params without enabled thinking and sends disabled thinking when explicitly off", async () => {
+		expect(sampling(await capture(ANTHROPIC_MODEL, ctx(), { temperature: 0.2 }))).toEqual({ temperature: 0.2 });
+		expect(sampling(await capture(ANTHROPIC_MODEL, ctx(), { thinkingEnabled: false, ...SAMPLING }))).toEqual({
+			temperature: 0.2,
+			top_p: 0.3,
+			top_k: 4,
+			thinking: { type: "disabled" },
 		});
-		const payload = (await captureAnthropicPayload(
-			opus47,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			},
-			{
-				thinkingEnabled: true,
-				reasoning: Effort.High,
-				temperature: 0.2,
-				topP: 0.3,
-				topK: 4,
-			},
-		)) as {
-			temperature?: number;
-			top_p?: number;
-			top_k?: number;
-			thinking?: { type?: string; display?: string };
-			context_management?: { edits?: Array<{ type?: string; keep?: string | number }> };
-			output_config?: { effort?: string };
-		};
-
-		expect(payload.temperature).toBeUndefined();
-		expect(payload.top_p).toBeUndefined();
-		expect(payload.top_k).toBeUndefined();
-		expect(payload.thinking).toEqual({ type: "adaptive", display: "summarized" });
-		expect(payload.context_management).toEqual({
-			edits: [{ type: "clear_thinking_20251015", keep: "all" }],
-		});
-		expect(payload.output_config).toEqual({ effort: "high" });
-
-		const xhighPayload = (await captureAnthropicPayload(
-			opus47,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			},
-			{
-				thinkingEnabled: true,
-				reasoning: Effort.XHigh,
-			},
-		)) as {
-			thinking?: { type?: string; display?: string };
-			output_config?: { effort?: string };
-		};
-		expect(xhighPayload.thinking).toEqual({ type: "adaptive", display: "summarized" });
-		expect(xhighPayload.output_config).toEqual({ effort: "xhigh" });
-
-		const maxPayload = (await captureAnthropicPayload(
-			opus47,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			},
-			{
-				thinkingEnabled: true,
-				reasoning: Effort.Max,
-			},
-		)) as {
-			thinking?: { type?: string; display?: string };
-			output_config?: { effort?: string };
-		};
-		expect(maxPayload.thinking).toEqual({ type: "adaptive", display: "summarized" });
-		expect(maxPayload.output_config).toEqual({ effort: "max" });
 	});
+
+	it.each(["claude-opus-4-7", "claude-fable-5", "claude-mythos-5"])(
+		"drops sampling params for %s without enabled thinking",
+		async id => {
+			expect(sampling(await capture(model({ id }), ctx(), SAMPLING))).toEqual({});
+		},
+	);
+
+	it.each([
+		[true, Effort.High, "high"],
+		[true, Effort.XHigh, "xhigh"],
+		[true, Effort.Max, "max"],
+		[false, Effort.High, "high"],
+	])(
+		"keeps summarized adaptive thinking and context management for Opus 4.7+ (OAuth: %p, %s)",
+		async (isOAuth, reasoning, effort) => {
+			const payload = await capture(OPUS_47, ctx(), { isOAuth, thinkingEnabled: true, reasoning, ...SAMPLING });
+
+			expect(sampling(payload)).toEqual({ thinking: { type: "adaptive", display: "summarized" } });
+			expect(payload.context_management).toEqual({ edits: [{ type: "clear_thinking_20251015", keep: "all" }] });
+			expect(payload.output_config).toEqual({ effort });
+		},
+	);
 
 	it("maps simple-stream budget-effort reasoning to Anthropic output_config effort", async () => {
-		const payload = (await captureSimpleAnthropicPayload(
-			buildModel({
-				...ANTHROPIC_MODEL_SPEC,
-				id: "umans-glm-5.2",
-				name: "Umans GLM 5.2",
-				provider: "umans",
-				baseUrl: "https://api.code.umans.ai",
-				thinking: {
-					mode: "anthropic-budget-effort",
-					efforts: [Effort.High, Effort.Max],
-				},
-			}),
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			},
-			Effort.Max,
-		)) as {
-			thinking?: { type?: string; budget_tokens?: number };
-			output_config?: { effort?: string };
-		};
+		const umans = model({
+			id: "umans-glm-5.2",
+			provider: "umans",
+			baseUrl: "https://api.code.umans.ai",
+			thinking: { mode: "anthropic-budget-effort", efforts: [Effort.High, Effort.Max] },
+		});
+		const { promise, resolve } = Promise.withResolvers<Payload>();
+		streamSimple(umans, ctx(), {
+			apiKey: "sk-ant-oat-test",
+			signal: AbortSignal.abort(),
+			reasoning: Effort.Max,
+			onPayload: payload => resolve(payload as Payload),
+		});
+		const payload = await promise;
 
 		expect(payload.thinking?.type).toBe("enabled");
 		expect(payload.thinking?.budget_tokens).toBeGreaterThan(0);
 		expect(payload.output_config).toEqual({ effort: "max" });
 	});
 
-	it("omits output_config.effort on direct Anthropic Sonnet/Haiku 4.5 budget thinking (#3497)", async () => {
-		// Anthropic's first-party Messages API rejects `output_config.effort` on
-		// Claude Sonnet 4.5 and Haiku 4.5 with HTTP 400 "This model does not
-		// support the effort parameter." These SKUs must serialize as plain
-		// budget-token thinking while still honoring the requested effort tier
-		// via `thinking.budget_tokens`. Opus 4.5 supports the field and keeps
-		// emitting it — covered in the next test.
-		const payload = (await captureAnthropicPayload(
-			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			},
-			{
-				isOAuth: false,
-				thinkingEnabled: true,
-				reasoning: Effort.Medium,
-			},
-		)) as {
-			thinking?: { type?: string; budget_tokens?: number; display?: string };
-			output_config?: { effort?: string };
-		};
-
-		expect(payload.thinking?.type).toBe("enabled");
-		expect(payload.thinking?.budget_tokens).toBeGreaterThan(0);
-		expect(payload.output_config).toBeUndefined();
-	});
-
-	it("emits output_config.effort on direct Anthropic Opus 4.5 budget thinking (#3497)", async () => {
-		// Opus 4.5 supports `output_config.effort` alongside `thinking.budget_tokens`.
-		// The catalog flips Opus 4.5 specifically back to `anthropic-budget-effort`
-		// while Sonnet 4.5 / Haiku 4.5 stay on plain `budget`.
-		const payload = (await captureAnthropicPayload(
-			buildModel({
-				...ANTHROPIC_MODEL_SPEC,
-				id: "claude-opus-4-5",
-				name: "Claude Opus 4.5",
-			}),
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			},
-			{
-				isOAuth: false,
-				thinkingEnabled: true,
-				reasoning: Effort.Medium,
-			},
-		)) as {
-			thinking?: { type?: string; budget_tokens?: number; display?: string };
-			output_config?: { effort?: string };
-		};
-
-		expect(payload.thinking?.type).toBe("enabled");
-		expect(payload.thinking?.budget_tokens).toBeGreaterThan(0);
-		expect(payload.output_config).toEqual({ effort: "medium" });
-	});
-
-	it("keeps summarized adaptive thinking and context management for API-key Opus 4.7+ requests", async () => {
-		const payload = (await captureAnthropicPayload(
-			buildModel({
-				...ANTHROPIC_MODEL_SPEC,
-				id: "claude-opus-4-7",
-				name: "Claude Opus 4.7",
-				thinking: {
-					mode: "anthropic-adaptive",
-					efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
-				},
-			}),
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-			},
-			{
-				isOAuth: false,
-				thinkingEnabled: true,
-				reasoning: Effort.High,
-			},
-		)) as {
-			thinking?: { type?: string; display?: string };
-			context_management?: { edits?: Array<{ type?: string; keep?: string | number }> };
-			output_config?: { effort?: string };
-		};
-
-		expect(payload.thinking).toEqual({ type: "adaptive", display: "summarized" });
-		expect(payload.context_management).toEqual({
-			edits: [{ type: "clear_thinking_20251015", keep: "all" }],
+	it.each([
+		// The first-party API 400s `output_config.effort` on Sonnet/Haiku 4.5; the tier rides budget_tokens.
+		["claude-sonnet-4-5", undefined],
+		["claude-opus-4-5", { effort: "medium" }],
+	])("emits output_config.effort on direct %s budget thinking only where supported (#3497)", async (id, config) => {
+		const payload = await capture(model({ id }), ctx(), {
+			isOAuth: false,
+			thinkingEnabled: true,
+			reasoning: Effort.Medium,
 		});
-		expect(payload.output_config).toEqual({ effort: "high" });
+		expect(payload.thinking?.type).toBe("enabled");
+		expect(payload.thinking?.budget_tokens).toBeGreaterThan(0);
+		expect(payload.output_config).toEqual(config);
 	});
 
 	it("sends task budgets through Anthropic output_config without dropping adaptive effort", async () => {
-		const payload = (await captureAnthropicPayload(
-			buildModel({
-				...ANTHROPIC_MODEL_SPEC,
-				id: "claude-opus-4-7",
-				name: "Claude Opus 4.7",
-				thinking: {
-					mode: "anthropic-adaptive",
-					efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
-				},
-			}),
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Review this repo", timestamp: Date.now() }],
-			},
-			{
-				thinkingEnabled: true,
-				reasoning: Effort.High,
-				taskBudget: { type: "tokens", total: 64_000, remaining: 48_000 },
-			},
-		)) as {
-			output_config?: {
-				effort?: string;
-				task_budget?: TokenTaskBudget;
-			};
-		};
-
-		expect(payload.output_config).toEqual({
-			effort: "high",
-			task_budget: { type: "tokens", total: 64_000, remaining: 48_000 },
-		});
+		const taskBudget = { type: "tokens", total: 64_000, remaining: 48_000 } as const;
+		const payload = await capture(OPUS_47, ctx(), { thinkingEnabled: true, reasoning: Effort.High, taskBudget });
+		expect(payload.output_config).toEqual({ effort: "high", task_budget: taskBudget });
 	});
 
 	it("pins low effort (not a bare omission) when forced tool choice disables adaptive-only thinking", async () => {
-		const payload = (await captureAnthropicPayload(
-			buildModel({
-				...ANTHROPIC_MODEL_SPEC,
-				id: "claude-opus-4-7",
-				name: "Claude Opus 4.7",
-				thinking: {
-					mode: "anthropic-adaptive",
-					efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
-				},
-			}),
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Use the tool", timestamp: Date.now() }],
-				tools: [
-					{
-						name: "lookup",
-						description: "Lookup a value",
-						parameters: { type: "object", properties: {}, additionalProperties: false },
-					},
-				],
-			},
-			{
-				thinkingEnabled: true,
-				reasoning: Effort.High,
-				taskBudget: { type: "tokens", total: 64_000 },
-				toolChoice: "any",
-			},
-		)) as {
-			thinking?: unknown;
-			output_config?: {
-				effort?: string;
-				task_budget?: TokenTaskBudget;
-			};
-		};
-
-		// Adaptive-only Opus 4.7 rejects `thinking.type: "disabled"`, and a bare
-		// omission defaults to adaptive thinking ON — so the forced-tool turn must
-		// pin the lowest effort to actually suppress reasoning (#6589), while the
-		// caller's task budget still rides along on output_config.
-		expect(payload.thinking).toBeUndefined();
-		expect(payload.output_config).toEqual({
-			effort: "low",
-			task_budget: { type: "tokens", total: 64_000 },
+		// Adaptive-only Opus 4.7 rejects `thinking.type: "disabled"` and a bare omission defaults to
+		// adaptive thinking ON, so the forced-tool turn pins the lowest effort (#6589).
+		const payload = await capture(OPUS_47, TOOL_CONTEXT, {
+			thinkingEnabled: true,
+			reasoning: Effort.High,
+			taskBudget: { type: "tokens", total: 64_000 },
+			toolChoice: "any",
 		});
+		expect(payload.thinking).toBeUndefined();
+		expect(payload.output_config).toEqual({ effort: "low", task_budget: { type: "tokens", total: 64_000 } });
 	});
 
-	for (const flag of ["disableReasoning", "forceReasoningOff"] as const) {
-		it(`disables Fable adaptive thinking when the public stream sets ${flag}`, async () => {
-			const { promise, resolve } = Promise.withResolvers<unknown>();
-			streamSimple(
-				buildModel({
-					...ANTHROPIC_MODEL_SPEC,
-					id: "claude-fable-5",
-					name: "Claude Fable 5",
-					thinking: {
-						mode: "anthropic-adaptive",
-						efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
-					},
-				}),
-				{
-					systemPrompt: ["Stay concise."],
-					messages: [{ role: "user", content: "Hi", timestamp: Date.now() }],
-					tools: [
-						{
-							name: "think",
-							description: "Private scratchpad; not shown to user.",
-							strict: true,
-							parameters: {
-								type: "object",
-								properties: { thoughts: { type: "string" } },
-								required: ["thoughts"],
-								additionalProperties: false,
-							} as TJsonSchema,
-						},
-					],
-				},
-				{
-					apiKey: "sk-ant-oat-test",
-					signal: createAbortedSignal(),
-					reasoning: Effort.High,
-					[flag]: true,
-					onPayload: payload => resolve(payload),
-				},
-			);
-			const payload = (await promise) as {
-				thinking?: unknown;
-				output_config?: { effort?: string };
-				tools?: Array<{
-					eager_input_streaming?: boolean;
-					input_schema?: { properties?: Record<string, unknown>; required?: string[] };
-				}>;
-			};
+	it.each(["disableReasoning", "forceReasoningOff"] as const)(
+		"disables Fable adaptive thinking when the public stream sets %s",
+		async flag => {
+			const think = tool("think", { strict: true, parameters: schema({ thoughts: { type: "string" } }) });
+			const { promise, resolve } = Promise.withResolvers<Payload>();
+			streamSimple(model({ id: "claude-fable-5", thinking: ADAPTIVE }), ctx({ tools: [think] }), {
+				apiKey: "sk-ant-oat-test",
+				signal: AbortSignal.abort(),
+				reasoning: Effort.High,
+				[flag]: true,
+				onPayload: payload => resolve(payload as Payload),
+			});
+			const payload = await promise;
 
 			expect(payload.thinking).toBeUndefined();
 			expect(payload.output_config).toEqual({ effort: "low" });
 			expect(payload.tools?.[0]?.eager_input_streaming).toBe(true);
 			expect(payload.tools?.[0]?.input_schema?.properties).toHaveProperty("thoughts");
 			expect(payload.tools?.[0]?.input_schema?.required).toEqual(["thoughts"]);
-		});
-	}
+		},
+	);
 
 	it("deletes thinking without an effort pin for non-adaptive reasoning models on forced tool choice", async () => {
-		// Budget-thinking models (Sonnet 4.5) turn thinking off by simple omission,
-		// so the forced-tool guard must NOT leak an adaptive effort:"low" pin onto
-		// them (that pin is exclusive to adaptive-only families — #6589).
-		const payload = (await captureAnthropicPayload(
-			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Stay concise."],
-				messages: [{ role: "user", content: "Use the tool", timestamp: Date.now() }],
-				tools: [
-					{
-						name: "lookup",
-						description: "Lookup a value",
-						parameters: { type: "object", properties: {}, additionalProperties: false },
-					},
-				],
-			},
-			{
-				thinkingEnabled: true,
-				reasoning: Effort.High,
-				toolChoice: { type: "tool", name: "lookup" },
-			},
-		)) as { thinking?: unknown; output_config?: unknown };
-
+		// Budget-thinking models turn thinking off by omission; the adaptive low pin must not leak (#6589).
+		const payload = await capture(ANTHROPIC_MODEL, TOOL_CONTEXT, {
+			thinkingEnabled: true,
+			reasoning: Effort.High,
+			toolChoice: { type: "tool", name: "lookup" },
+		});
 		expect(payload.thinking).toBeUndefined();
 		expect(payload.output_config).toBeUndefined();
 	});
 
-	it("downgrades forced tool choice for Claude Fable/Mythos without deleting adaptive thinking", async () => {
-		for (const id of ["claude-fable-5", "claude-mythos-5"] as const) {
-			const payload = (await captureAnthropicPayload(
-				buildModel({
-					...ANTHROPIC_MODEL_SPEC,
-					id,
-					name: id === "claude-fable-5" ? "Claude Fable 5" : "Claude Mythos 5",
-					contextWindow: 1_000_000,
-					maxTokens: 128_000,
-					thinking: {
-						mode: "anthropic-adaptive",
-						efforts: [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max],
-					},
-				}),
-				{
-					systemPrompt: ["Stay concise."],
-					messages: [{ role: "user", content: "Use the tool", timestamp: Date.now() }],
-					tools: [
-						{
-							name: "lookup",
-							description: "Lookup a value",
-							parameters: { type: "object", properties: {}, additionalProperties: false },
-						},
-					],
-				},
-				{
-					thinkingEnabled: true,
-					reasoning: Effort.High,
-					toolChoice: "any",
-				},
-			)) as {
-				thinking?: { type?: string; display?: string };
-				tool_choice?: { type?: string };
-				output_config?: { effort?: string };
-			};
+	it.each(["claude-fable-5", "claude-mythos-5"])(
+		"downgrades forced tool choice for %s without deleting adaptive thinking",
+		async id => {
+			const fable = model({ id, contextWindow: 1_000_000, maxTokens: 128_000, thinking: ADAPTIVE });
+			const payload = await capture(fable, TOOL_CONTEXT, {
+				thinkingEnabled: true,
+				reasoning: Effort.High,
+				toolChoice: "any",
+			});
 
 			expect(payload.tool_choice).toEqual({ type: "auto" });
 			expect(payload.thinking).toEqual({ type: "adaptive", display: "summarized" });
 			expect(payload.output_config).toEqual({ effort: "high" });
+		},
+	);
+
+	it("prefixes only custom tool names, injectively and reversibly", () => {
+		for (const builtin of ["web_search", "CODE_EXECUTION", "Text_Editor", "computer"]) {
+			expect(applyClaudeToolPrefix(builtin)).toBe(builtin);
 		}
-	});
-
-	it("does not prefix built-in Anthropic tool names", () => {
-		expect(applyClaudeToolPrefix("web_search")).toBe("web_search");
-		expect(applyClaudeToolPrefix("CODE_EXECUTION")).toBe("CODE_EXECUTION");
-		expect(applyClaudeToolPrefix("Text_Editor")).toBe("Text_Editor");
-		expect(applyClaudeToolPrefix("computer")).toBe("computer");
-	});
-
-	it("prefixes custom tool names and roundtrips cleanly", () => {
-		const name = "Read";
-		const prefixed = applyClaudeToolPrefix(name);
-		expect(prefixed).toBe(`${claudeToolPrefix}${name}`);
-		expect(stripClaudeToolPrefix(prefixed)).toBe(name); // roundtrip
-
-		// The prefix codec is injective, NOT idempotent: an internal tool name that
-		// already starts with the prefix gets a second one so it survives the return
-		// trip. Skipping it would strip a real leading underscore and lose the tool.
+		expect(applyClaudeToolPrefix("Read")).toBe(`${claudeToolPrefix}Read`);
+		expect(stripClaudeToolPrefix(applyClaudeToolPrefix("Read"))).toBe("Read");
+		// Not idempotent: an already-prefixed internal name gets a second prefix so its real leading
+		// underscore survives the return trip.
 		const underscored = `${claudeToolPrefix}foo`;
-		const underscoredWire = applyClaudeToolPrefix(underscored);
-		expect(underscoredWire).toBe(`${claudeToolPrefix}${underscored}`);
-		expect(stripClaudeToolPrefix(underscoredWire)).toBe(underscored);
+		expect(applyClaudeToolPrefix(underscored)).toBe(`${claudeToolPrefix}${underscored}`);
+		expect(stripClaudeToolPrefix(applyClaudeToolPrefix(underscored))).toBe(underscored);
 	});
 });
 
 describe("cch attestation", () => {
 	it("wrapFetchForCch: patches cch over the uncompressed body before the transport gzips it", async () => {
-		const { promise: bodyPromise, resolve: bodyResolve } = Promise.withResolvers<string>();
+		const sent = Promise.withResolvers<{ body: string; gzipped: boolean }>();
 		const controller = new AbortController();
-
-		let gzipped = false;
 		const fakeFetch = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-			gzipped = new Headers(init?.headers).get("content-encoding") === "gzip";
-			bodyResolve(requestBodyText(init) ?? "");
-			controller.abort();
-			return new Response('event: message_stop\ndata: {"type":"message_stop"}\n\n', {
-				status: 200,
-				headers: { "content-type": "text/event-stream" },
+			sent.resolve({
+				body: requestBodyText(init) ?? "",
+				gzipped: new Headers(init?.headers).get("content-encoding") === "gzip",
 			});
+			controller.abort();
+			return sseStop();
 		};
 
-		streamAnthropic(
-			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Be helpful."],
-				// Above the gzip floor, so the official-API request is compressed.
-				messages: [{ role: "user", content: "hello ".repeat(500), timestamp: Date.now() }],
-			},
-			{ apiKey: "sk-ant-oat-test", isOAuth: true, signal: controller.signal, fetch: fakeFetch },
-		);
+		// Above the gzip floor, so the official-API request is compressed.
+		streamAnthropic(ANTHROPIC_MODEL, ctx({ systemPrompt: ["Be helpful."] }, "hello ".repeat(500)), {
+			apiKey: "sk-ant-oat-test",
+			isOAuth: true,
+			signal: controller.signal,
+			fetch: fakeFetch,
+		});
 
-		const capturedBody = await bodyPromise;
+		const { body, gzipped } = await sent.promise;
 		expect(gzipped).toBe(true);
-
-		// The placeholder must have been replaced before the request was sent.
-		expect(capturedBody).toContain("cch=");
-		expect(capturedBody).not.toContain("cch=00000");
-		const m = capturedBody.match(/cch=([0-9a-f]{5})/);
-		expect(m).not.toBeNull();
-
-		// Self-consistency: hashing the body with the placeholder restored must reproduce the embedded cch.
-		const CCH_SEED = 0x4d659218e32a3268n;
-		const withPlaceholder = capturedBody.replace(/cch=[0-9a-f]{5}/, "cch=00000");
-		const h = Bun.hash.xxHash64(new TextEncoder().encode(withPlaceholder), CCH_SEED);
-		expect(m![1]).toBe((h & 0xfffffn).toString(16).padStart(5, "0"));
+		const cch = body.match(/cch=([0-9a-f]{5})/)?.[1];
+		expect(cch).toBeDefined();
+		expect(cch).not.toBe("00000");
+		// Hashing the body with the placeholder restored must reproduce the embedded cch.
+		const withPlaceholder = body.replace(/cch=[0-9a-f]{5}/, "cch=00000");
+		const hash = Bun.hash.xxHash64(new TextEncoder().encode(withPlaceholder), 0x4d659218e32a3268n);
+		expect(cch).toBe((hash & 0xfffffn).toString(16).padStart(5, "0"));
 	});
 });
 
 describe("Anthropic empty-messages guard", () => {
-	// `streamAnthropic` runs in an async IIFE, so a `prepareParams` throw is
-	// pushed as an "error" event instead of being thrown synchronously. Drain
-	// the stream and report both the error and whether a request ever reached
-	// the transport — a pre-aborted signal would make a missing guard look
-	// identical to a present one, since both stop before the provider.
-	const captureError = async (context: Context): Promise<{ error?: string; fetched: boolean }> => {
-		let fetched = false;
+	// `prepareParams` throws surface as "error" events. The fetch probe records whether a request ever
+	// reached the transport: a pre-aborted signal would make a missing guard look like a present one.
+	async function run(messages: Context["messages"], onPayload?: (params: MessageCreateParams) => MessageCreateParams) {
+		const seen: { errors: string[]; sentBody?: string } = { errors: [] };
 		const controller = new AbortController();
-		const stream = streamAnthropic(ANTHROPIC_MODEL, context, {
-			apiKey: "sk-ant-oat-test",
-			signal: controller.signal,
-			fetch: (async () => {
-				fetched = true;
-				// Abort only after the transport was reached: a request that escapes
-				// the guard must be observed as sent, not stall in a retry loop.
-				controller.abort();
-				return new Response('event: message_stop\ndata: {"type":"message_stop"}\n\n', {
-					status: 200,
-					headers: { "content-type": "text/event-stream" },
-				});
-			}) as unknown as typeof fetch,
-		});
-		let error: string | undefined;
-		for await (const evt of stream) {
-			if (evt.type === "error") error = evt.error.errorMessage;
-		}
-		return { error, fetched };
-	};
+		const stream = streamAnthropic(
+			ANTHROPIC_MODEL,
+			{ systemPrompt: ["Be helpful."], messages, tools: [] },
+			{
+				apiKey: "sk-ant-oat-test",
+				signal: controller.signal,
+				fetch: (async (_input: string | URL | Request, init?: RequestInit) => {
+					seen.sentBody = requestBodyText(init) ?? "";
+					// Abort only after the transport was reached, so an escaped request cannot retry-loop.
+					controller.abort();
+					return sseStop();
+				}) as typeof fetch,
+				onPayload: onPayload && (params => onPayload(params as MessageCreateParams)),
+			},
+		);
+		for await (const evt of stream) if (evt.type === "error") seen.errors.push(evt.error.errorMessage ?? "");
+		return { ...seen, refusal: seen.errors.find(error => error.includes("refusing")) };
+	}
 
 	it("refuses to send a request when context.messages is empty (regression: 400 'messages is required')", async () => {
-		const { error, fetched } = await captureError({
-			systemPrompt: ["Be helpful."],
-			messages: [], // <-- the bug: a context handler/abort/compaction emptied the context
-			tools: [],
-		});
-		expect(error).toContain("refusing to send a request with no messages");
-		expect(error).toContain("claude-sonnet-4-5");
-		expect(error).toContain("anthropic");
-		expect(error).toContain("none survived encoding.");
-		// The point of the guard: the provider was never asked.
-		expect(fetched).toBe(false);
+		const { refusal, sentBody } = await run([]);
+		for (const part of [
+			"refusing to send a request with no messages",
+			"claude-sonnet-4-5",
+			"anthropic",
+			"none survived encoding.",
+		]) {
+			expect(refusal).toContain(part);
+		}
+		expect(sentBody).toBeUndefined();
 	});
 
-	it("fails when the encoded context is empty and no hook repairs it", async () => {
-		// A user message whose content a context handler filtered down to
-		// nothing: `context.messages` has one entry, the encoder emits zero wire
-		// messages. Pairs with "does not fail when the hook repairs that same
-		// empty encoding": same context, opposite expectation, so the pair
-		// brackets the guard around the hook.
-		const { error, fetched } = await captureError({
-			systemPrompt: ["Be helpful."],
-			messages: [{ role: "user", content: [], timestamp: 1 }],
-			tools: [],
-		});
-		expect(error).toContain("refusing to send a request with no messages");
-		expect(error).toContain("Context had 1 input messages");
-		expect(error).toContain("none survived encoding.");
-		expect(fetched).toBe(false);
+	it("checks the encoded context after the onPayload hook, which may repair it", async () => {
+		// A user message filtered down to nothing: one input message, zero wire messages.
+		const empty = [{ role: "user" as const, content: [], timestamp: 1 }];
+		const unrepaired = await run(empty);
+		expect(unrepaired.refusal).toContain("Context had 1 input messages");
+		expect(unrepaired.refusal).toContain("none survived encoding.");
+		expect(unrepaired.sentBody).toBeUndefined();
+
+		// Any refusal wording counts: a guard moved back before the hook must fail this.
+		const repaired = await run(empty, params => ({
+			...params,
+			messages: [{ role: "user", content: "repaired by hook" }],
+		}));
+		expect(repaired.refusal).toBeUndefined();
+		expect(repaired.sentBody).toContain("repaired by hook");
 	});
 
 	it("reports the cause when an onPayload hook empties the request", async () => {
-		// The guard runs on the final request shape, so a hook that drops every
-		// message is diagnosed too instead of reaching the provider — and the
-		// message names the hook, not the encoder, as the culprit. The fetch
-		// probe keeps that claim honest: if the guard ever stopped covering the
-		// hook, this request would be observed as sent.
-		const seen = { fetched: false };
-		const controller = new AbortController();
-		const stream = streamAnthropic(
-			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Be helpful."],
-				messages: [{ role: "user", content: "hello", timestamp: 1 }],
-				tools: [],
-			},
-			{
-				apiKey: "sk-ant-oat-test",
-				signal: controller.signal,
-				fetch: (async () => {
-					seen.fetched = true;
-					// Abort only after the transport was reached, so a request that
-					// escapes the guard is observed as sent instead of retrying.
-					controller.abort();
-					return new Response("", { status: 200 });
-				}) as unknown as typeof fetch,
-				onPayload: params => ({ ...(params as MessageCreateParams), messages: [] }),
-			},
-		);
-		let captured: string | undefined;
-		for await (const evt of stream) {
-			if (evt.type === "error") captured = evt.error.errorMessage;
-		}
-		expect(captured).toContain("refusing to send a request with no messages");
-		expect(captured).toContain("Context had 1 input messages");
-		expect(captured).toContain("encoding produced 1, then the onPayload hook returned an empty list");
-		expect(seen.fetched).toBe(false);
-	});
-
-	it("does not fail when the hook repairs that same empty encoding", async () => {
-		// Pairs with "fails when the encoded context is empty and no hook
-		// repairs it": the identical context encodes away, and here the hook
-		// fills it back in. The guard runs after the hook, so the request must
-		// reach the transport — the captured body is what proves it, since a
-		// guard placed before the hook would throw with different wording.
-		let sentBody: string | undefined;
-		const controller = new AbortController();
-		const fakeFetch = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-			sentBody = requestBodyText(init) ?? "";
-			controller.abort();
-			return new Response('event: message_stop\ndata: {"type":"message_stop"}\n\n', {
-				status: 200,
-				headers: { "content-type": "text/event-stream" },
-			});
-		};
-		const stream = streamAnthropic(
-			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Be helpful."],
-				// Same context as the sibling case: one user message whose content
-				// encodes away. Without the hook this throws; with it, it must not.
-				messages: [{ role: "user", content: [], timestamp: 1 }],
-				tools: [],
-			},
-			{
-				apiKey: "sk-ant-oat-test",
-				signal: controller.signal,
-				fetch: fakeFetch,
-				onPayload: params => ({
-					...(params as MessageCreateParams),
-					messages: [{ role: "user", content: "repaired by hook" }],
-				}),
-			},
-		);
-		let refusal: string | undefined;
-		for await (const evt of stream) {
-			// Any wording counts: a guard moved back before the hook refuses with
-			// different text, and the pair must catch that too.
-			if (evt.type === "error" && evt.error.errorMessage?.includes("refusing")) {
-				refusal = evt.error.errorMessage;
-			}
-		}
-		expect(refusal).toBeUndefined();
-		expect(sentBody).toContain("repaired by hook");
+		const { refusal, sentBody } = await run([user("hello")], params => ({ ...params, messages: [] }));
+		expect(refusal).toContain("Context had 1 input messages");
+		expect(refusal).toContain("encoding produced 1, then the onPayload hook returned an empty list");
+		expect(sentBody).toBeUndefined();
 	});
 
 	it("sends a request when context has at least one message", async () => {
-		// The guard must not fire on a request that carries messages, and the
-		// captured body proves the request left the provider instead of the
-		// absence of one error message proving it.
-		let sentBody: string | undefined;
-		const controller = new AbortController();
-		const fakeFetch = async (_input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-			sentBody = requestBodyText(init) ?? "";
-			controller.abort();
-			return new Response('event: message_stop\ndata: {"type":"message_stop"}\n\n', {
-				status: 200,
-				headers: { "content-type": "text/event-stream" },
-			});
-		};
-		const stream = streamAnthropic(
-			ANTHROPIC_MODEL,
-			{
-				systemPrompt: ["Be helpful."],
-				messages: [{ role: "user", content: "hello", timestamp: 1 }],
-				tools: [],
-			},
-			{ apiKey: "sk-ant-oat-test", signal: controller.signal, fetch: fakeFetch },
-		);
-		let refusal: string | undefined;
-		for await (const evt of stream) {
-			if (evt.type === "error" && evt.error.errorMessage?.includes("refusing")) {
-				refusal = evt.error.errorMessage;
-			}
-		}
+		const { refusal, sentBody } = await run([user("hello")]);
 		expect(refusal).toBeUndefined();
 		expect(sentBody).toContain("hello");
 	});
 });
 
 describe("Anthropic empty-messages guard on the Bedrock compaction transport", () => {
-	// The transport skips the caller's hook in `streamAnthropicOnce` and runs it
-	// inside `prepareBedrockAnthropicCompactionRequest` instead, so a hook that
-	// repairs an empty encoding there only works if the guard reads the body the
-	// transport produced. Same context as the paired cases above.
-	const bedrockCompactionModel = (): Model<"bedrock-converse-stream"> =>
-		buildModel({
-			id: "anthropic.claude-3-5-sonnet-20241022-v2:0",
-			name: "Claude 3.5 Sonnet",
-			api: "bedrock-converse-stream",
-			provider: "amazon-bedrock",
-			baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com",
-			reasoning: false,
-			input: ["text"],
-			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-			contextWindow: 200_000,
-			maxTokens: 8_192,
-			compat: { supportsServerCompaction: true },
-		});
+	// The transport runs the caller's hook inside `prepareBedrockAnthropicCompactionRequest`, so a hook
+	// repairing an empty encoding there only works if the guard reads the body the transport produced.
+	const bedrockModel = buildModel({
+		id: "anthropic.claude-3-5-sonnet-20241022-v2:0",
+		name: "Claude 3.5 Sonnet",
+		api: "bedrock-converse-stream",
+		provider: "amazon-bedrock",
+		baseUrl: "https://bedrock-runtime.us-east-1.amazonaws.com",
+		reasoning: false,
+		input: ["text"],
+		cost: ANTHROPIC_MODEL_SPEC.cost,
+		contextWindow: 200_000,
+		maxTokens: 8_192,
+		compat: { supportsServerCompaction: true },
+	});
+	const usage = { input_tokens: 1, output_tokens: 0 };
+	// A complete stream: a body ending before `message_stop` would surface as an envelope error.
+	const compactionEvents = [
+		{
+			type: "message_start",
+			message: { id: "m", type: "message", role: "assistant", model: bedrockModel.id, content: [], usage },
+		},
+		{
+			type: "content_block_start",
+			index: 0,
+			content_block: { type: "compaction", content: "Signed compacted context", signature: "sig" },
+		},
+		{ type: "content_block_stop", index: 0 },
+		{ type: "message_delta", delta: { stop_reason: "compaction", stop_sequence: null }, usage },
+		{ type: "message_stop" },
+	];
 
-	// A complete stream: the decoder rejects a body that ends before
-	// `message_stop`, which would surface here as an envelope error instead of
-	// a clean success and make the "no refusal" assertion meaningless.
-	const compactionResponse = (): Response =>
-		new Response(
-			new ReadableStream<Uint8Array>({
+	async function run(onPayload?: (payload: unknown) => unknown) {
+		const seen: { errors: string[]; sentBody?: string; done: boolean } = { errors: [], done: false };
+		const fetchMock = (async (_input: string | URL | Request, init?: RequestInit) => {
+			seen.sentBody = requestBodyText(init) ?? String(init?.body ?? "");
+			const body = new ReadableStream<Uint8Array>({
 				start(controller) {
-					for (const event of [
-						{
-							type: "message_start",
-							message: {
-								id: "msg_compaction",
-								type: "message",
-								role: "assistant",
-								model: "anthropic.claude-3-5-sonnet-20241022-v2:0",
-								content: [],
-								stop_reason: null,
-								stop_sequence: null,
-								usage: { input_tokens: 1, output_tokens: 0 },
-							},
-						},
-						{
-							type: "content_block_start",
-							index: 0,
-							content_block: {
-								type: "compaction",
-								content: "Signed compacted context",
-								signature: "opaque-bedrock-signature",
-							},
-						},
-						{ type: "content_block_stop", index: 0 },
-						{
-							type: "message_delta",
-							delta: { stop_reason: "compaction", stop_sequence: null },
-							usage: { input_tokens: 1, output_tokens: 0 },
-						},
-						{ type: "message_stop" },
-					]) {
-						controller.enqueue(bedrockAnthropicChunkEvent(event));
-					}
+					for (const event of compactionEvents) controller.enqueue(bedrockAnthropicChunkEvent(event));
 					controller.close();
 				},
-			}),
-			{ status: 200, headers: { "content-type": "application/vnd.amazon.eventstream" } },
+			});
+			return new Response(body, { status: 200, headers: { "content-type": "application/vnd.amazon.eventstream" } });
+		}) as typeof fetch;
+		const stream = streamBedrock(
+			bedrockModel,
+			{ messages: [], tools: [] },
+			{ apiKey: "bedrock-test-token", anthropicCompaction: {}, fetch: fetchMock, onPayload },
 		);
-
-	const bedrockFetch =
-		(init: { sentBody?: string; onFetch?: () => void } = {}) =>
-		async (_input: string | URL | Request, requestInit?: RequestInit): Promise<Response> => {
-			init.onFetch?.();
-			const raw = requestInit?.body;
-			init.sentBody = raw instanceof Uint8Array ? new TextDecoder().decode(raw) : String(raw ?? "");
-			return compactionResponse();
-		};
+		for await (const evt of stream) {
+			if (evt.type === "error") seen.errors.push(evt.error.errorMessage ?? "(no message)");
+			if (evt.type === "done") seen.done = true;
+		}
+		return seen;
+	}
 
 	it("lets the transport's hook repair an empty encoded context", async () => {
-		const seen: { sentBody?: string } = {};
-		const stream = streamBedrock(
-			bedrockCompactionModel(),
-			{ messages: [], tools: [] }, // the encoder produces nothing
-			{
-				apiKey: "bedrock-test-token",
-				anthropicCompaction: {},
-				fetch: bedrockFetch(seen) as unknown as typeof fetch,
-				onPayload: payload => ({
-					...(payload as Record<string, unknown>),
-					messages: [{ role: "user", content: "repaired by transport hook" }],
-				}),
-			},
-		);
-		const errors: string[] = [];
-		let completed = false;
-		for await (const evt of stream) {
-			if (evt.type === "error") errors.push(evt.error.errorMessage ?? "(no message)");
-			if (evt.type === "done") completed = true;
-		}
-		// A complete fixture: the request must finish cleanly, so "no refusal"
-		// cannot be satisfied by an unrelated envelope failure.
-		expect(errors).toEqual([]);
-		expect(completed).toBe(true);
+		const seen = await run(payload => ({
+			...(payload as Record<string, unknown>),
+			messages: [{ role: "user", content: "repaired by transport hook" }],
+		}));
+		// The request must finish cleanly, so "no refusal" cannot pass on an unrelated envelope failure.
+		expect(seen.errors).toEqual([]);
+		expect(seen.done).toBe(true);
 		expect(seen.sentBody).toContain("repaired by transport hook");
 	});
 
 	it("fails before the request when the transport leaves the body empty", async () => {
-		let fetched = false;
-		const stream = streamBedrock(
-			bedrockCompactionModel(),
-			{ messages: [], tools: [] },
-			{
-				apiKey: "bedrock-test-token",
-				anthropicCompaction: {},
-				fetch: bedrockFetch({ onFetch: () => (fetched = true) }) as unknown as typeof fetch,
-			},
+		const seen = await run();
+		expect(seen.errors.find(error => error.includes("refusing to send a request with no messages"))).toContain(
+			"none survived encoding.",
 		);
-		let refusal: string | undefined;
-		for await (const evt of stream) {
-			if (evt.type === "error" && evt.error.errorMessage?.includes("refusing to send a request with no messages")) {
-				refusal = evt.error.errorMessage;
-			}
-		}
-		expect(refusal).toContain("none survived encoding.");
-		expect(fetched).toBe(false);
+		expect(seen.sentBody).toBeUndefined();
 	});
 });

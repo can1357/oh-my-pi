@@ -1,31 +1,15 @@
-import { describe, expect, it } from "bun:test";
+import { expect, it } from "bun:test";
 import { resolveDaemonSpawnOptions } from "../../src/launch/spawn-options";
 
-describe("resolveDaemonSpawnOptions", () => {
-	it("hides Windows daemons when the host has no console", () => {
-		expect(
-			resolveDaemonSpawnOptions({
-				platform: "win32",
-				hostHasInheritableConsole: false,
-			}),
-		).toEqual({ detached: false, windowsHide: true });
-	});
-
-	it("inherits the Windows host console instead of detaching", () => {
-		expect(
-			resolveDaemonSpawnOptions({
-				platform: "win32",
-				hostHasInheritableConsole: true,
-			}),
-		).toEqual({ detached: false, windowsHide: false });
-	});
-
-	it("keeps POSIX daemons in their own session", () => {
-		expect(
-			resolveDaemonSpawnOptions({
-				platform: "linux",
-				hostHasInheritableConsole: false,
-			}),
-		).toEqual({ detached: true });
-	});
-});
+it.each([
+	["win32", false, false, { detached: false, windowsHide: true }],
+	["win32", true, false, { detached: false, windowsHide: false }],
+	// A consoleless daemon must not hide a windowed app (headed Chromium) along with its console (#22459).
+	["win32", false, true, { detached: false, windowsHide: false }],
+	["linux", false, false, { detached: true }],
+] as const)(
+	"spawns a %s daemon child with inheritable console %s, window %s",
+	(platform, hostHasInheritableConsole, window, options) => {
+		expect(resolveDaemonSpawnOptions({ platform, hostHasInheritableConsole, window })).toEqual(options);
+	},
+);

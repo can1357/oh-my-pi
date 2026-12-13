@@ -1,5 +1,5 @@
 import { renderCallChain } from "../run-code";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolError } from "../tool-errors";
 
 /** One allowlisted method invocation in a computer call chain. */
 export interface ComputerCallStep {
@@ -11,6 +11,17 @@ export interface ComputerCallStep {
 export type ComputerCallPolicy = "read" | "exec";
 
 type MethodPolicies = Readonly<Record<string, ComputerCallPolicy>>;
+
+/** Pointer and keyboard input every screen target (desktop, display, window) takes. */
+const INPUT_METHODS: MethodPolicies = {
+	click: "exec",
+	doubleClick: "exec",
+	move: "exec",
+	drag: "exec",
+	scroll: "exec",
+	type: "exec",
+	press: "exec",
+};
 
 /** Helpers callable on the `desktop` root; `window` and `ref` also anchor one-hop handle chains. */
 export const DESKTOP_METHODS: MethodPolicies = {
@@ -29,13 +40,7 @@ export const DESKTOP_METHODS: MethodPolicies = {
 	focusedWindow: "read",
 	screenshot: "read",
 	zoom: "read",
-	click: "exec",
-	doubleClick: "exec",
-	move: "exec",
-	drag: "exec",
-	scroll: "exec",
-	type: "exec",
-	press: "exec",
+	...INPUT_METHODS,
 	elementAt: "read",
 	focusedElement: "read",
 	ref: "read",
@@ -47,13 +52,7 @@ export const DESKTOP_METHODS: MethodPolicies = {
 export const DISPLAY_METHODS: MethodPolicies = {
 	screenshot: "read",
 	zoom: "read",
-	click: "exec",
-	doubleClick: "exec",
-	move: "exec",
-	drag: "exec",
-	scroll: "exec",
-	type: "exec",
-	press: "exec",
+	...INPUT_METHODS,
 	holdKeys: "exec",
 	holdMouse: "exec",
 };
@@ -69,13 +68,7 @@ export const WINDOW_METHODS: MethodPolicies = {
 	holdMouse: "exec",
 	screenshot: "read",
 	zoom: "read",
-	click: "exec",
-	doubleClick: "exec",
-	move: "exec",
-	drag: "exec",
-	scroll: "exec",
-	type: "exec",
-	press: "exec",
+	...INPUT_METHODS,
 	raise: "exec",
 	ax: "read",
 	find: "read",

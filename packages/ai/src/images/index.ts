@@ -3,16 +3,16 @@ import * as AIError from "../error";
 import { getProviderHooks } from "../provider-hooks";
 import { assertProviderEnabled } from "../registry/oauth";
 import { isFactoryDroidModel } from "../providers/factory-droid";
+import { generateAntigravityCliImage } from "./antigravity-cli";
 import { generateFactoryDroidImage } from "./factory-droid";
-import { generateAntigravityImage } from "./google-antigravity";
 import { generateGoogleImage } from "./google-generative-ai";
 import { generateOpenAIImage } from "./openai-images";
 import { generateHostedImage } from "./openai-hosted";
 import { generateOpenRouterImage } from "./openrouter-images";
 import type { ImageGenerationOptions, ImageGenerationRequest, ImageGenerationResult } from "./types";
 
+export * from "./antigravity-cli";
 export * from "./factory-droid";
-export * from "./google-antigravity";
 export * from "./google-generative-ai";
 export * from "./openai-hosted";
 export * from "./openai-images";
@@ -44,11 +44,11 @@ export async function generateImage(
 			return generateOpenRouterImage(model, request, options);
 		case "google-generative-ai":
 			return generateGoogleImage(model, request, options);
-		case "google-gemini-cli":
-			return generateAntigravityImage(model, request, options);
 		case "openai-responses":
 		case "openai-codex-responses":
 			return generateHostedImage(model, request, options);
+		case "antigravity-acp":
+			return generateAntigravityCliImage(model, request, options);
 		default:
 			throw new AIError.ValidationError(`Image generation does not support model API ${model.api}`);
 	}

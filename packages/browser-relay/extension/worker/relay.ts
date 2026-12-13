@@ -24,6 +24,7 @@ import {
 	type TabSnapshot,
 } from "../../../coding-agent/src/tools/browser/relay/protocol";
 import { ownedDebuggerTabs } from "../debugger-ownership";
+import { adoptOrphans, releaseLink } from "./attachments";
 import {
 	type FromNativeHost,
 	NATIVE_HOST,
@@ -75,10 +76,11 @@ class Link implements RelayLink {
 		return this.#open;
 	}
 
-	/** End the epoch; its pending calls fail with `reason`. */
+	/** End the epoch; its pending calls fail with `reason`, and it leaves the tabs it attached. */
 	close(reason: string): void {
 		this.#open = false;
 		this.calls.failAll(reason);
+		releaseLink(this);
 	}
 }
 
@@ -87,6 +89,8 @@ let handlers: RelayHandlers | null = null;
 let hostPort: chrome.runtime.Port | null = null;
 /** The current link epoch, while a relay listens for this browser. */
 let link: Link | null = null;
+/** The browser's reason the last native host port closed; cleared by a link. See {@link RelayStatus.hostError}. */
+let hostError: string | undefined;
 let reconnectDelay = RECONNECT_MIN_MS;
 let reconnectTimer: NodeJS.Timeout | null = null;
 let deadlineTimer: NodeJS.Timeout | null = null;
@@ -130,6 +134,7 @@ export function relayStatus(): RelayStatus {
 		connected: link !== null,
 		extensionVersion:
 			typeof OMP_INSTALL_VERSION === "string" ? OMP_INSTALL_VERSION : undefined,
+		hostError,
 	};
 }
 
@@ -145,7 +150,8 @@ async function setBadge(connected: boolean): Promise<void> {
 	}
 }
 
-async function buildHello(): Promise<ExtToRelayMessage> {
+/** The hello `origin` opens with; it adopts the attachments it reports (`adoptOrphans`). */
+async function buildHello(origin: Link): Promise<ExtToRelayMessage> {
 	const [tabs, targets] = await Promise.all([
 		chrome.tabs.query({}),
 		chrome.debugger.getTargets(),
@@ -156,7 +162,7 @@ async function buildHello(): Promise<ExtToRelayMessage> {
 		if (snap) snapshots.push(snap);
 	}
 	// `attached` is true for DevTools or another extension too; only our own attachment answers a command.
-	const attachedTabIds = await ownedDebuggerTabs(targets, (tabId) =>
+	const owned = await ownedDebuggerTabs(targets, (tabId) =>
 		chrome.debugger.sendCommand({ tabId }, "Target.getTargetInfo"),
 	);
 	const versionMatch = /Chrome\/[\d.]+/.exec(navigator.userAgent);
@@ -179,7 +185,8 @@ async function buildHello(): Promise<ExtToRelayMessage> {
 		overlayProtocol: OVERLAY_PROTOCOL_VERSION,
 		panelProtocol: PANEL_PROTOCOL_VERSION,
 		tabs: snapshots,
-		attachedTabIds,
+		// Last, right before the hello goes out: another link may have taken a tab meanwhile.
+		attachedTabIds: adoptOrphans(owned, origin),
 	};
 }
 
@@ -249,7 +256,7 @@ export function connectChatRelay(port: chrome.runtime.Port): { receive(line: str
 		origin.close("chat relay disconnected");
 		chatLinks.delete(send);
 	};
-	void buildHello().then(hello => {
+	void buildHello(origin).then(hello => {
 		if (!origin.open) return;
 		chatLinks.add(send);
 		send(hello);
@@ -262,10 +269,11 @@ function linked(): void {
 	if (link) unlinked("omp relay changed");
 	clearLinkDeadline();
 	reconnectDelay = RECONNECT_MIN_MS;
+	hostError = undefined;
 	const epoch = new Link();
 	link = epoch;
 	void setBadge(true);
-	void buildHello().then((hello) => {
+	void buildHello(epoch).then((hello) => {
 		if (link !== epoch || !post(hello)) return;
 		// A new link starts idle; tell the relay right away when it isn't.
 		if (busyReasons.size > 0) post({ t: "busy", busy: true });
@@ -350,11 +358,18 @@ export function connectRelay(): void {
 		if (hostPort !== port) return;
 		hostPort = null;
 		clearLinkDeadline();
+		const hadLink = link !== null;
 		unlinked(
 			detail
 				? `omp native host disconnected: ${detail}`
 				: "omp native host disconnected",
 		);
+		// A port that never linked was refused by the browser (host missing, blocked by policy): `unlinked` reported
+		// nothing, so publish the browser's reason. A linked host's exit ("Native host has exited.") is no such refusal.
+		if (!hadLink && detail !== hostError) {
+			hostError = detail;
+			handlers?.status(relayStatus());
+		}
 		scheduleReconnect();
 	});
 	const request: ToNativeHost = { t: "link", extensionId: chrome.runtime.id };

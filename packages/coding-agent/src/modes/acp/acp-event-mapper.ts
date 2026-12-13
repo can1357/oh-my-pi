@@ -13,15 +13,15 @@ import { extractUriScheme } from "../../internal-urls/parse";
 import type { SchemeSpec } from "../../internal-urls/types";
 import type { AgentSessionEvent } from "../../session/agent-session";
 import { resolveToCwd, splitPathAndSelPreferringLiteralSync } from "../../tools/path-utils";
-import type { TodoStatus } from "@oh-my-pi/pi-tui/tools/todo";
-import { canonicalizeMessage } from "@oh-my-pi/pi-tui/chat/thinking-display";
+import type { TodoStatus } from "../../tools/details/todo";
+import { canonicalizeMessage } from "../../session/transcript/thinking-display";
 
 interface MessageProgress {
 	textEmitted: boolean;
 	thoughtEmitted: boolean;
 }
 
-interface AcpEventMapperOptions {
+export interface AcpEventMapperOptions {
 	getMessageId?: (message: unknown) => string | undefined;
 	getMessageProgress?: (message: unknown) => MessageProgress | undefined;
 	getToolArgs?: (toolCallId: string) => unknown;
@@ -466,15 +466,20 @@ export function buildToolCallStartUpdate(input: {
 	cwd?: string;
 	status?: "pending" | "completed";
 }): SessionUpdate {
+	const intentLabel = resolveToolIntentLabel(input.args, input.intent);
 	const update: ToolCall & { sessionUpdate: "tool_call" } = {
 		sessionUpdate: "tool_call",
 		toolCallId: input.toolCallId,
 		name: input.toolName,
-		title: buildToolTitle(input.toolName, input.args, input.intent),
+		title: buildToolTitle(input.toolName, input.args, intentLabel),
 		kind: mapToolKind(input.toolName, input.args),
 		status: input.status ?? "pending",
 		rawInput: input.args,
 	};
+	// Titles prefer command/cell text, so the intent rides `_meta` for clients to show beside it.
+	if (intentLabel) {
+		update._meta = { ...update._meta, intent: intentLabel };
+	}
 	const content = buildToolStartContent(input.toolName, input.args);
 	if (content.length > 0) {
 		update.content = content;
@@ -575,7 +580,14 @@ function isCommandToolName(toolName: string): boolean {
 	return toolName === "bash" || toolName === "shell" || toolName === "exec";
 }
 
-function buildToolTitle(toolName: string, args: unknown, intent: string | undefined): string {
+/** The brief intent label omp's TUI shows for a call: the harness intent, else an `i` still in the args. */
+function resolveToolIntentLabel(args: unknown, intent: string | undefined): string | undefined {
+	const trimmedIntent =
+		intent?.trim() || extractStringProperty<Record<typeof INTENT_FIELD, string>>(args, INTENT_FIELD)?.trim();
+	return trimmedIntent ? toolIntentLabel(trimmedIntent).trim() || undefined : undefined;
+}
+
+function buildToolTitle(toolName: string, args: unknown, intentLabel: string | undefined): string {
 	if (isCommandToolName(toolName)) {
 		const commandText = buildToolStartText(toolName, args);
 		if (commandText) return commandText;
@@ -584,11 +596,7 @@ function buildToolTitle(toolName: string, args: unknown, intent: string | undefi
 		const evalText = buildEvalStartText(args);
 		if (evalText) return evalText;
 	}
-	const trimmedIntent =
-		intent?.trim() || extractStringProperty<Record<typeof INTENT_FIELD, string>>(args, INTENT_FIELD)?.trim();
-	if (trimmedIntent) {
-		return toolIntentLabel(trimmedIntent);
-	}
+	if (intentLabel) return intentLabel;
 
 	const subject =
 		extractStringProperty<PathContainer>(args, "path") ??
@@ -681,6 +689,10 @@ function extractToolLocationsFromResult(result: unknown, cwd?: string): ToolCall
 	const details = (result as { details?: unknown }).details;
 	if (typeof details !== "object" || details === null) return [];
 	const direct = extractToolLocations(details, cwd);
+	const detailsLine = "firstChangedLine" in details ? details.firstChangedLine : undefined;
+	if (typeof detailsLine === "number" && detailsLine > 0) {
+		for (const location of direct) location.line = detailsLine;
+	}
 	const resolvedFile = existingFileLocationPath(
 		extractStringProperty<ResolvedPathContainer>(details, "resolvedPath"),
 		cwd,
@@ -700,6 +712,13 @@ function extractToolLocationsFromResult(result: unknown, cwd?: string): ToolCall
 		const path = toAcpLocationPath(raw, cwd);
 		if (seen.has(path)) continue;
 		seen.add(path);
+		if (typeof entry === "object" && entry !== null && "firstChangedLine" in entry) {
+			const entryLine = entry.firstChangedLine;
+			if (typeof entryLine === "number" && entryLine > 0) {
+				locations.push({ path, line: entryLine });
+				continue;
+			}
+		}
 		locations.push({ path });
 	}
 	return locations;

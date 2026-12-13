@@ -1,14 +1,14 @@
 /** WAL-safe agy conversation checkpoints and copy-on-rewind forks. */
 import { Database } from "bun:sqlite";
-import { createHash } from "node:crypto";
 import { appendFileSync, readFileSync, rmSync } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import { isRecord } from "@oh-my-pi/pi-utils";
+import { isRecord, openSqliteReader } from "@oh-my-pi/pi-utils";
 import type { AntigravityCliCheckpoint } from "../../types";
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const DIGEST = /^[0-9a-f]{64}$/;
+const FINGERPRINT_PREFIX = "v2:";
 
 /** Store path of a validated ACP conversation UUID; never accepts path components. */
 export function conversationStorePath(geminiDir: string, id: string): string {
@@ -20,7 +20,7 @@ export function conversationStorePath(geminiDir: string, id: string): string {
 export function readConversationCheckpoint(geminiDir: string, id: string, digest: string): AntigravityCliCheckpoint {
 	if (!DIGEST.test(digest)) throw new Error("Invalid Antigravity CLI transcript digest");
 	const store = conversationStorePath(geminiDir, id);
-	const db = new Database(store, { readonly: true, create: false });
+	const db = openSqliteReader(store);
 	let checkpoint: AntigravityCliCheckpoint;
 	let fingerprint: string;
 	try {
@@ -57,7 +57,8 @@ export function forkConversation(
 	const forkId = crypto.randomUUID();
 	const target = conversationStorePath(geminiDir, forkId);
 	try {
-		const source = new Database(store, { readonly: true, create: false });
+		// Not query-only: SQLite refuses `VACUUM INTO` on a query-only connection.
+		const source = openSqliteReader(store, { queryOnly: false });
 		try {
 			assertIdentity(source, sourceId);
 			source.run("VACUUM INTO ?", [target]);
@@ -136,7 +137,8 @@ function recordedFingerprint(store: string, checkpoint: AntigravityCliCheckpoint
 				!isRecord(record) ||
 				record.digest !== digest ||
 				!isRecord(record.checkpoint) ||
-				typeof record.fingerprint !== "string"
+				typeof record.fingerprint !== "string" ||
+				!record.fingerprint.startsWith(FINGERPRINT_PREFIX)
 			)
 				continue;
 			if (
@@ -153,7 +155,7 @@ function recordedFingerprint(store: string, checkpoint: AntigravityCliCheckpoint
 }
 
 function prefixFingerprint(db: Database, checkpoint: AntigravityCliCheckpoint): string {
-	const hash = createHash("sha256");
+	const hash = new Bun.SHA256();
 	const tables = [
 		["steps", checkpoint.steps],
 		["parent_references", checkpoint.steps],
@@ -162,8 +164,10 @@ function prefixFingerprint(db: Database, checkpoint: AntigravityCliCheckpoint): 
 	] as const;
 	for (const [table, end] of tables) {
 		hash.update(table);
+		// agy compacts generation blobs in place after recording later generations.
+		const columns = table === "gen_metadata" ? "idx" : "*";
 		for (const row of db
-			.query<Record<string, unknown>, [number]>(`SELECT * FROM ${table} WHERE idx < ? ORDER BY idx`)
+			.query<Record<string, unknown>, [number]>(`SELECT ${columns} FROM ${table} WHERE idx < ? ORDER BY idx`)
 			.iterate(end)) {
 			for (const key of Object.keys(row).sort()) {
 				hash.update(JSON.stringify(key));
@@ -180,7 +184,7 @@ function prefixFingerprint(db: Database, checkpoint: AntigravityCliCheckpoint): 
 			hash.update("\n");
 		}
 	}
-	return hash.digest("hex");
+	return FINGERPRINT_PREFIX + hash.digest("hex");
 }
 
 function highWaterMarks(db: Database): AntigravityCliCheckpoint {

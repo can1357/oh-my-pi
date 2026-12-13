@@ -12,33 +12,36 @@
 import { type as arkType } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolContext, AgentToolResult, AgentToolUpdateCallback } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent, TextContent } from "@oh-my-pi/pi-ai";
-import { TERMINAL } from "@oh-my-pi/pi-tui";
-import { formatKeyHint } from "@oh-my-pi/pi-tui/app-keybindings";
-import { editorKey, editorKeys } from "@oh-my-pi/pi-tui/chrome/keybinding-hints";
+import { notifyTerminal } from "@oh-my-pi/pi-tui/driver/session";
+import { actionKey, formatKeyHint } from "../ui/keys/hints";
 import {
+	cardContext,
+	cardQuestion,
 	choiceValue,
 	defaultFormData,
 	fieldContexts,
 	fieldQuestions,
 	fieldError,
 	formAnswers,
+	formContext,
 	type HtmlFormData,
 	type OptionNote,
 	OTHER_LABEL,
 	textValue,
-} from "@oh-my-pi/pi-tui/html-form/data";
+} from "./html-form/data";
 import {
 	type ChoiceField,
 	type HtmlForm,
 	parseHtmlForm,
 	spansText,
+	type SwipeCard,
 	type TextField,
-} from "@oh-my-pi/pi-tui/html-form/parse";
-import { shiftImageMarkers } from "@oh-my-pi/pi-tui/prompt/composer-attachments";
-import { disambiguateDisplayLabels } from "@oh-my-pi/pi-tui/render/render-utils";
-import { theme } from "@oh-my-pi/pi-tui/theme";
-import type { AskToolDetails } from "@oh-my-pi/pi-tui/tools/ask";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+} from "./html-form/parse";
+import { shiftImageMarkers } from "../modes/view-model/prompt/composer-attachments";
+import { disambiguateDisplayLabels } from "../utils/render-utils";
+import { earlierCalls, everyCall, type FileTouchingTool } from "./earlier-calls";
+import type { AskToolDetails } from "./details/ask";
+import { ToolError } from "./tool-errors";
 import { isRecord, logger, prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import type {
 	ExtensionFormDialogResult,
@@ -51,12 +54,15 @@ import { askTimeoutMs, cfgAskNotify } from "../modes/settings";
 import askDescription from "../prompts/tools/ask.md" with { type: "text" };
 import askHeadlessForkMessage from "../prompts/tools/ask-headless-fork.md" with { type: "text" };
 import askResultTemplate from "../prompts/tools/ask-result.md" with { type: "text" };
+import askSplitRadioGroupsTemplate from "../prompts/tools/ask-split-radio-groups.md" with { type: "text" };
+import askBooldeckInvalidTemplate from "../prompts/tools/ask-booldeck-invalid.md" with { type: "text" };
 import { renderAttachmentSourceNotice } from "../session/attachment-source-notice";
 import { cfgSpeechEnabled } from "../tts/settings";
 import { vocalizer } from "../tts/vocalizer";
 import { describeAttachedImagesForTextModel, shouldDescribeImagesForTextModel } from "../utils/image-vision-fallback";
 import type { ToolSession } from ".";
 import { ToolAbortError } from "./tool-errors";
+import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 
 /** Returned to a headless fork's model instead of aborting its run. */
 const HEADLESS_FORK_ASK_ERROR = prompt.render(askHeadlessForkMessage);
@@ -118,6 +124,47 @@ function legacyQuestionsHtml(questions: unknown[]): string | undefined {
 	return `<form>${fieldsets.join("")}</form>`;
 }
 
+/**
+ * Fieldsets whose radios each sit in a group of their own — one `name` per
+ * input. HTML submits every checked radio under its own name, so a preselected
+ * option returns next to the user's pick as a second answer to one question.
+ * Separate questions belong in separate fieldsets, so this is an authoring slip.
+ */
+function splitRadioFieldsets(form: HtmlForm): { legend: string; names: string[] }[] {
+	const split: { legend: string; names: string[] }[] = [];
+	for (const section of form.sections) {
+		if (!section.fieldset) continue;
+		const names: string[] = [];
+		for (const block of section.blocks) {
+			if (block.kind !== "field") continue;
+			const field = block.field;
+			if (field.kind !== "choice" || field.multi || field.select) continue;
+			if (field.name && field.options.length === 1) names.push(field.name);
+		}
+		if (names.length > 1) split.push({ legend: spansText(section.title), names });
+	}
+	return split;
+}
+
+/**
+ * What keeps a `<booldeck>` form from being asked: named controls beside its cards (the deck is a mode of its
+ * own), cards without a name (their answer has nowhere to go) and names two cards share (one answer would
+ * overwrite the other). Undefined for a form without cards or a sound deck.
+ */
+function deckProblems(form: HtmlForm): { fields: string[]; unnamed: string[]; duplicates: string[] } | undefined {
+	if (form.cards.length === 0) return undefined;
+	const fields = [...new Set(form.fields.flatMap(field => (field.name ? [field.name] : [])))];
+	const unnamed = form.cards.flatMap((card, index) => (card.name ? [] : [cardQuestion(card) || `card ${index + 1}`]));
+	const seen = new Set<string>();
+	const duplicates = new Set<string>();
+	for (const { name } of form.cards) {
+		if (name && seen.has(name)) duplicates.add(name);
+		seen.add(name);
+	}
+	if (fields.length === 0 && unnamed.length === 0 && duplicates.size === 0) return undefined;
+	return { fields, unnamed, duplicates: [...duplicates] };
+}
+
 // =============================================================================
 // Field-by-field fallback
 // =============================================================================
@@ -150,6 +197,14 @@ function promptTitle(text: FieldText, line: string): string {
 
 /** Row a radio or checkbox group's free-text "Other" answer takes in the fallback select. */
 const OTHER_ROW = `${OTHER_LABEL} (type your own)`;
+
+/** Row of the fallback select that leaves a card unanswered. */
+const SKIP_ROW = "Skip";
+
+/** Key hints of a fallback select. */
+function selectHelpText(): string {
+	return `${actionKey("tui.select.up")}/${actionKey("tui.select.down")} navigate  ${formatKeyHint("enter")} select  ${actionKey("tui.select.cancel")} cancel`;
+}
 
 /**
  * Show one deadline-bound prompt. Surfaces that run the countdown report it via
@@ -231,7 +286,7 @@ async function askChoice(
 		[],
 	);
 	const preselected = new Set(field.options.flatMap((option, index) => (option.checked ? [index] : [])));
-	const helpText = `${editorKeys("tui.select.up", "tui.select.down")} navigate  ${formatKeyHint("enter")} select  ${editorKey("tui.select.cancel")} cancel`;
+	const helpText = selectHelpText();
 	const otherRow = field.other ? disambiguateDisplayLabels([OTHER_ROW], labels)[0] : undefined;
 	const choiceRows = otherRow === undefined ? labels : [...labels, otherRow];
 
@@ -265,7 +320,10 @@ async function askChoice(
 		}
 	}
 
-	const doneLabel = disambiguateDisplayLabels([`${theme.status.success} Done selecting`], choiceRows)[0]!;
+	const doneLabel = disambiguateDisplayLabels(
+		[`${currentTheme().symbols.symbol("status.success")} Done selecting`],
+		choiceRows,
+	)[0]!;
 	const checked = new Set(preselected);
 	let other: string | undefined;
 	let cursor = Math.max(
@@ -355,9 +413,31 @@ async function askText(
 	}
 }
 
+/** A card's verdict through one select of its two sides and Skip: `true`/`false`, or `null` when skipped. */
+async function askCard(
+	ui: FallbackUI,
+	card: SwipeCard,
+	text: FieldText,
+	timeout: number | undefined,
+	signal: AbortSignal,
+): Promise<PromptOutcome<boolean | null>> {
+	const rows = disambiguateDisplayLabels([card.yes, card.no, SKIP_ROW], []);
+	const outcome = await promptWithTimeout(ui, timeout, signal, dialogOptions =>
+		ui.select(promptTitle(text, text.question), rows, {
+			...dialogOptions,
+			outline: true,
+			helpText: selectHelpText(),
+		}),
+	);
+	const picked = outcome.value === undefined ? -1 : rows.indexOf(outcome.value);
+	const value = picked === 0 ? true : picked === 1 ? false : picked === 2 ? null : undefined;
+	return { value, timedOut: outcome.timedOut };
+}
+
 /**
- * Walk the form's named fields in order. Undefined when the user cancels; a
- * deadline stops the walk and leaves the remaining fields at their defaults.
+ * Walk the form's named fields in order, then its named cards (the first one titled with the form's text).
+ * Undefined when the user cancels; a deadline stops the walk and leaves the remaining fields at their
+ * defaults and the remaining cards unanswered.
  */
 async function askFieldByField(
 	ui: FallbackUI,
@@ -387,6 +467,16 @@ async function askFieldByField(
 		if (outcome.value === undefined) return undefined;
 		data[field.name] = textValue(field, outcome.value);
 	}
+	let intro = formContext(form).join("\n\n");
+	for (const card of form.cards) {
+		if (!card.name) continue;
+		const context = [intro, cardContext(card)].filter(Boolean).join("\n\n");
+		intro = "";
+		const outcome = await askCard(ui, card, { question: cardQuestion(card), context }, timeout, signal);
+		if (typeof outcome.value === "boolean") data[card.name] = outcome.value;
+		if (outcome.timedOut) return { data, timedOut: true };
+		if (outcome.value === undefined) return undefined;
+	}
 	return { data, timedOut: false };
 }
 
@@ -395,9 +485,13 @@ async function askFieldByField(
 // =============================================================================
 
 /** Asks the user to fill in one HTML form and returns the submitted form data. */
-export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
+export class AskTool implements AgentTool<typeof askSchema, AskToolDetails>, FileTouchingTool {
 	readonly name = "ask";
 	readonly approval = "read" as const;
+	/** Touches no file: later edits run while the user answers. */
+	touchedFiles(): readonly string[] {
+		return [];
+	}
 	readonly label = "Ask";
 	readonly summary = "Ask the user to fill in a form";
 	readonly parameters = askSchema;
@@ -409,8 +503,9 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 	// surface (`ExtensionUiController` has no queue and overwrites the active
 	// dialog on each call), so two concurrent `ask` calls would clobber each
 	// other: the second steals focus and orphans the first, whose promise then
-	// hangs until the user aborts the whole turn.
-	readonly concurrency = "exclusive";
+	// hangs until the user aborts the whole turn. `execute` therefore waits for
+	// every earlier call of its batch, an earlier `ask` included, so the user
+	// also sees those results before answering.
 	readonly loadMode = "discoverable";
 
 	constructor(private readonly session: ToolSession) {}
@@ -426,7 +521,7 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 		if (!this.session.hasUI) return;
 		const method = cfgAskNotify.get(this.session.settings);
 		if (method === "off") return;
-		TERMINAL.sendNotification({
+		notifyTerminal({
 			title: "omp",
 			body: "Waiting for input",
 			type: "ask",
@@ -484,6 +579,8 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 		_onUpdate?: AgentToolUpdateCallback<AskToolDetails>,
 		context?: AgentToolContext,
 	): Promise<AgentToolResult<AskToolDetails>> {
+		const earlier = earlierCalls(context, signal, everyCall);
+		if (earlier) await earlier;
 		// Headless fallback
 		if (!context?.hasUI || !context.ui) {
 			// A headless fork (`/tan`) keeps `ask` advertised only to share the parent's
@@ -501,8 +598,23 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 		const form = parseHtmlForm(html);
 		const questions = fieldQuestions(form);
 		const named = form.fields.filter(field => field.name);
-		if (named.length === 0) {
+		const deckError = deckProblems(form);
+		if (deckError) {
+			return {
+				content: [{ type: "text", text: prompt.render(askBooldeckInvalidTemplate, deckError) }],
+				details: { answers: [] },
+			};
+		}
+		const cards = form.cards.filter(card => card.name);
+		if (named.length === 0 && cards.length === 0) {
 			return { content: [{ type: "text", text: NO_NAMED_CONTROLS_ERROR }], details: { answers: [] } };
+		}
+		const splitRadios = splitRadioFieldsets(form);
+		if (splitRadios.length > 0) {
+			return {
+				content: [{ type: "text", text: prompt.render(askSplitRadioGroupsTemplate, { fieldsets: splitRadios }) }],
+				details: { answers: [] },
+			};
 		}
 
 		const extensionUi = context.ui;
@@ -551,10 +663,12 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 		// mode — it's the assistant addressing the user — gated only by speech.enabled
 		// (the vocalizer re-checks the setting and no-ops when disabled).
 		if (cfgSpeechEnabled.get(this.session.settings)) {
-			vocalizer.speak(named.map(field => questions.get(field) ?? field.name).join("\n"));
+			vocalizer.speak(
+				[...named.map(field => questions.get(field) ?? field.name), ...cards.map(cardQuestion)].join("\n"),
+			);
 		}
 
-		let answered: { data: HtmlFormData; notes?: OptionNote[]; timedOut?: boolean } | undefined;
+		let answered: ExtensionFormDialogResult | undefined;
 		try {
 			if (extensionUi.formDialog) {
 				const formDialog = extensionUi.formDialog.bind(extensionUi);
@@ -585,21 +699,35 @@ export class AskTool implements AgentTool<typeof askSchema, AskToolDetails> {
 		}
 
 		const notes = answered.notes?.length ? answered.notes : undefined;
-		// Each note numbers its markers from 1; shift them so `[Image #N]` indexes all result images.
+		// Each note and each free-text answer numbers its markers from 1; shift them so `[Image #N]`
+		// indexes every result image, in the order the images ride along in `content`.
 		const answerImages: ImageContent[] = [];
 		const resultNotes: OptionNote[] = [];
 		for (const { images, ...note } of notes ?? []) {
 			resultNotes.push({ ...note, text: shiftImageMarkers(note.text, answerImages.length, images?.length ?? 0) });
 			if (images) answerImages.push(...images);
 		}
+		const data: HtmlFormData = { ...answered.data };
+		for (const [name, images] of answered.images ?? []) {
+			const offset = answerImages.length;
+			answerImages.push(...images);
+			const value = data[name];
+			if (value === undefined) continue;
+			// A checkbox group's Other answer is one entry of the array; shift every string the markers could sit in.
+			data[name] = Array.isArray(value)
+				? value.map(entry => (typeof entry === "string" ? shiftImageMarkers(entry, offset, images.length) : entry))
+				: typeof value === "string"
+					? shiftImageMarkers(value, offset, images.length)
+					: value;
+		}
 		const details: AskToolDetails = {
-			answers: formAnswers(form, answered.data),
+			answers: formAnswers(form, data),
 			...(notes ? { notes: resultNotes } : {}),
 			...(answered.timedOut ? { timedOut: true } : {}),
 		};
 		const text = prompt.render(askResultTemplate, {
 			timedOut: answered.timedOut,
-			json: JSON.stringify(answered.data, null, 2),
+			json: JSON.stringify(data, null, 2),
 			notes: notes && resultNotes.map(note => ({ ...note, text: note.text.replace(/\s+/g, " ").trim() })),
 		});
 		const imageBlocks = await this.#answerImageBlocks(answerImages, signal);

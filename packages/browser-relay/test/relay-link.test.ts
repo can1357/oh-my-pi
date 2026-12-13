@@ -1,9 +1,10 @@
 import { expect, test, vi } from "bun:test";
 import { connectRelay } from "../extension/worker/relay";
+import { preserveChrome } from "./helpers/Ubrowserrel1";
 import { type FakePort, installChromeStub } from "./relay-link-fixture";
 
 test("a silent native host is disconnected and a new host receives the link request", () => {
-	const chromeBefore = Object.getOwnPropertyDescriptor(globalThis, "chrome");
+	const restoreChrome = preserveChrome();
 	const ports: FakePort[] = [];
 	vi.useFakeTimers();
 	try {
@@ -15,7 +16,6 @@ test("a silent native host is disconnected and a new host receives the link requ
 	} finally {
 		vi.clearAllTimers();
 		vi.useRealTimers();
-		if (chromeBefore) Object.defineProperty(globalThis, "chrome", chromeBefore);
-		else Reflect.deleteProperty(globalThis, "chrome");
+		restoreChrome();
 	}
 });

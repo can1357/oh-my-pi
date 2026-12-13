@@ -15,12 +15,4 @@ provider "xiaomi" {
 			thinking-mode "effort"
 		}
 	}
-	// residue: taxonomy ranks and exact globs do not isolate these models.
-	models "mimo-v2.5" {
-		allows-synthetic-reasoning-content-for-tool-calls #false
-		reasoning-content-field "reasoning_content"
-		requires-reasoning-content-for-tool-calls #true
-		supports-store #false
-		thinking-format "zai"
-	}
 }

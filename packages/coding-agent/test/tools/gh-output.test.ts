@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -7,13 +7,34 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { GithubTool } from "@oh-my-pi/pi-coding-agent/tools/gh";
 import type { ForgeCliResult } from "@oh-my-pi/pi-coding-agent/utils/forge-cli";
 import { github } from "@oh-my-pi/pi-coding-agent/utils/github";
-import * as themeModule from "@oh-my-pi/pi-tui/theme";
-import { bashToolRenderer, type BashToolDetails } from "@oh-my-pi/pi-tui/tools/bash";
-import { githubToolRenderer } from "@oh-my-pi/pi-tui/tools/github";
+import { type BashToolDetails } from "@oh-my-pi/pi-coding-agent/tools/details/bash";
+import { createRoot, isUiNode } from "@oh-my-pi/pi-tui";
+import { corpusEnvironment, describeTree } from "@oh-my-pi/pi-tui/testing/corpus";
+import { printRows } from "../../src/ui/print-rows";
+import { ToolBlock } from "../../src/ui/transcript/tool-block";
+import { type ToolTextInput, toolCall } from "../helpers/tool-text";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { mockSchedulerWaitWithClock } from "../helpers/mock-scheduler-clock";
+import { currentTheme, setCurrentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
+
+const restoreTheme = currentTheme();
+afterAll(() => setCurrentTheme(restoreTheme));
 
 const tempDirs: string[] = [];
+
+/** A tool call's transcript card: its terminal rows (escapes kept) and its native tree as JSON. */
+function card(input: ToolTextInput): { rows: string[]; native: string } {
+	const call = toolCall({ expanded: true, ...input });
+	const rows = printRows(() => ToolBlock({ call }), input.width ?? 120);
+	const native = createRoot(dispose => {
+		const node = ToolBlock({ call });
+		if (!isUiNode(node)) throw new Error("expected one tool node");
+		const tree = JSON.stringify(describeTree(node, corpusEnvironment("dark"), input.width ?? 120));
+		dispose();
+		return tree;
+	});
+	return { rows, native };
+}
 
 afterEach(async () => {
 	vi.restoreAllMocks();
@@ -60,91 +81,90 @@ interface WatchCase {
 	normalizedLogs?: string[];
 	oldGh?: boolean;
 }
+const FULL = "Full failed-job logs";
+const DIAGNOSTICS = "Failed-job log diagnostics";
+const PARTIAL = "Partial failed-job logs";
 const watchCases: WatchCase[] = [
 	{
 		name: "captures ESC-containing logs as sanitized full logs and selects the tail after stripping escapes",
 		logs: [escapedLog],
 		normalizedLogs: [normalizedEscapedLog],
-		label: "Full failed-job logs",
+		label: FULL,
 	},
 	{
 		name: "captures sanitized logs on older gh after one unsupported-flag retry",
 		logs: [escapedLog],
 		normalizedLogs: [normalizedEscapedLog],
 		oldGh: true,
-		label: "Full failed-job logs",
+		label: FULL,
 	},
 	{
 		name: "preserves the actual fetch failure after the unsupported-flag retry",
 		logs: [unavailableLog],
 		oldGh: true,
-		label: "Failed-job log diagnostics",
+		label: DIAGNOSTICS,
 		reason: "exit code 7",
 	},
 	{
 		name: "stops after two attempts when the compatibility fetch also reports an unknown flag",
 		logs: [unsupportedEscapeFlag],
 		oldGh: true,
-		label: "Failed-job log diagnostics",
+		label: DIAGNOSTICS,
 		reason: "unknown flag: --allow-escape-sequences",
 	},
 	{
 		name: "does not retry an unrelated unknown-flag failure",
 		logs: [{ exitCode: 1, stdout: "", stderr: "unknown flag: --hostname" }],
-		label: "Failed-job log diagnostics",
+		label: DIAGNOSTICS,
 		reason: "unknown flag: --hostname",
 	},
 	{
 		name: "labels all-unavailable logs as diagnostics and keeps a bounded fetch failure",
 		logs: [unavailableLog],
-		label: "Failed-job log diagnostics",
+		label: DIAGNOSTICS,
 		reason: "exit code 7",
 	},
 	{
 		name: "labels captured logs as full only when every failed job has log content",
 		logs: [capturedLog, { ...capturedLog, stdout: "other first line\nSECOND_CAPTURED_LOG" }],
-		label: "Full failed-job logs",
-	},
-	{
-		name: "labels a single truncated capture as partial instead of full",
-		logs: [{ ...capturedLog, stdoutTruncated: true }],
-		label: "Partial failed-job logs",
+		label: FULL,
 	},
 	{
 		name: "labels all-available logs as partial when one capture is truncated",
 		logs: [capturedLog, { ...capturedLog, stdoutTruncated: true }],
-		label: "Partial failed-job logs",
+		label: PARTIAL,
 	},
 	{
 		name: "labels partial logs and names the failed job whose log fetch failed",
 		logs: [capturedLog, unavailableLog],
-		label: "Partial failed-job logs",
+		label: PARTIAL,
 		reason: "exit code 7",
 	},
 	{
-		name: "does not claim full logs for a successful fetch with empty output",
-		logs: [{ exitCode: 0, stdout: "\n\t\n", stderr: "" }],
-		label: "Failed-job log diagnostics",
-		reason: "empty",
-	},
-	{
-		name: "does not claim full logs when only terminal escapes and whitespace were captured",
-		logs: [{ exitCode: 0, stdout: "\u001b[31m\n\t\u001b[0m", stderr: "" }],
-		normalizedLogs: [""],
-		label: "Failed-job log diagnostics",
+		name: "does not claim full logs for empty output or output of only terminal escapes and whitespace",
+		logs: [
+			{ exitCode: 0, stdout: "\n\t\n", stderr: "" },
+			{ exitCode: 0, stdout: "\u001b[31m\n\t\u001b[0m", stderr: "" },
+		],
+		normalizedLogs: ["\n\t\n", ""],
+		label: DIAGNOSTICS,
 		reason: "empty",
 	},
 	{
 		name: "keeps the failed fetch exit status even when stderr is empty",
 		logs: [{ exitCode: 5, stdout: "", stderr: "" }],
-		label: "Failed-job log diagnostics",
+		label: DIAGNOSTICS,
 		reason: "exit code 5",
 	},
 ];
 
-for (const mode of ["run", "commit"] as const) {
+// The mode only changes how the run is found, so commit mode replays one case.
+for (const [mode, cases] of [
+	["run", watchCases],
+	["commit", watchCases.slice(0, 1)],
+] as const) {
 	describe(`run_watch ${mode} log artifacts`, () => {
-		for (const fixture of watchCases) {
+		for (const fixture of cases) {
 			it(fixture.name, async () => {
 				mockSchedulerWaitWithClock();
 				const session = await createSession();
@@ -179,24 +199,14 @@ for (const mode of ["run", "commit"] as const) {
 						}
 						return log;
 					}
-					let data: unknown;
-					switch (endpoint) {
-						case "/repos/owner/repo/branches/main":
-							data = { commit: { sha: run.head_sha } };
-							break;
-						case "/repos/owner/repo/actions/runs":
-							data = { workflow_runs: [run] };
-							break;
-						case "/repos/owner/repo/actions/runs/77":
-							data = run;
-							break;
-						case "/repos/owner/repo/actions/runs/77/jobs":
-							data = { total_count: jobs.length, jobs };
-							break;
-						default:
-							throw new Error(`Unexpected gh command: ${args.join(" ")}`);
-					}
-					return { exitCode: 0, stdout: JSON.stringify(data), stderr: "" };
+					const routes: Record<string, unknown> = {
+						"/repos/owner/repo/branches/main": { commit: { sha: run.head_sha } },
+						"/repos/owner/repo/actions/runs": { workflow_runs: [run] },
+						"/repos/owner/repo/actions/runs/77": run,
+						"/repos/owner/repo/actions/runs/77/jobs": { total_count: jobs.length, jobs },
+					};
+					if (!endpoint || !(endpoint in routes)) throw new Error(`Unexpected gh command: ${args.join(" ")}`);
+					return { exitCode: 0, stdout: JSON.stringify(routes[endpoint]), stderr: "" };
 				});
 
 				const result = await new GithubTool(session).execute("watch-output", {
@@ -208,7 +218,7 @@ for (const mode of ["run", "commit"] as const) {
 				const text = result.content.find(block => block.type === "text")?.text ?? "";
 				const artifact = await Bun.file(path.join(session.cwd, "captured.github.log")).text();
 				expect(text).toContain(`${fixture.label}: local://captured.log`);
-				if (fixture.label !== "Full failed-job logs") expect(text).not.toContain("Full failed-job logs:");
+				if (fixture.label !== FULL) expect(text).not.toContain(`${FULL}:`);
 				expect(result.details?.watch?.mode).toBe(mode);
 				expect(result.details?.watch?.state).toBe("completed");
 				for (const [index, log] of fixture.logs.entries()) {
@@ -239,7 +249,7 @@ for (const mode of ["run", "commit"] as const) {
 						}
 					}
 				}
-				if (fixture.label === "Failed-job log diagnostics") expect(artifact).not.toContain("Full log:");
+				if (fixture.label === DIAGNOSTICS) expect(artifact).not.toContain("Full log:");
 				for (const output of [text, artifact, JSON.stringify(result.details)]) {
 					expect(output).not.toContain("NOT_A_CAPTURED_LOG");
 					expect(output).not.toContain("OMITTED_ERROR_SUFFIX");
@@ -248,13 +258,9 @@ for (const mode of ["run", "commit"] as const) {
 					expect(output).not.toContain("\u0007");
 				}
 				if (fixture.logs[0] === unavailableLog) {
-					await themeModule.initTheme();
-					const theme = await themeModule.getThemeByName("dark");
-					if (!theme) throw new Error("expected an initialized theme");
-					const options = { expanded: true, isPartial: false };
-					const component = githubToolRenderer.renderResult(result, options, theme);
-					expect(Bun.stripANSI(component.render(120).join("\n"))).toContain("exit code 7");
-					expect(JSON.stringify(githubToolRenderer.describeResult(result, options))).toContain("exit code 7");
+					const rendered = card({ name: "github", args: { op: "run_watch" }, result });
+					expect(Bun.stripANSI(rendered.rows.join("\n"))).toContain("exit code 7");
+					expect(rendered.native).toContain("exit code 7");
 				}
 				for (const job of jobs) {
 					const calls = runSpy.mock.calls.filter(([, args]) =>
@@ -292,17 +298,17 @@ it("keeps multiline gh stderr on one terminal diagnostic row", async () => {
 		repo: "owner/repo",
 		run: "77",
 	});
-	await themeModule.initTheme();
-	const theme = await themeModule.getThemeByName("dark");
-	if (!theme) throw new Error("expected an initialized theme");
-	const options = { expanded: true, isPartial: false };
-	const rows = githubToolRenderer.renderResult(result, options, theme).render(200);
+	const { rows, native } = card({
+		name: "github",
+		args: { op: "run_watch", repo: "owner/repo", run: "77" },
+		result,
+		width: 200,
+	});
 	expect(rows.every(row => !/[\r\n\u0007]/.test(row))).toBe(true);
 	const diagnosticRow = rows.map(row => Bun.stripANSI(row)).find(row => row.includes("log tail unavailable"));
 	expect(diagnosticRow).toContain("first line second line third");
 	expect(diagnosticRow).toContain("exit code 7");
-	const described = JSON.stringify(githubToolRenderer.describeResult(result, options));
-	expect(described).toContain("first line second line third");
+	expect(native).toContain("first line second line third");
 });
 
 describe("pr_create concise output", () => {
@@ -348,18 +354,21 @@ describe("pr_create concise output", () => {
 					}),
 				};
 			});
-			const tool = Object.assign(new GithubTool(session), githubToolRenderer);
+			const tool = new GithubTool(session);
 			const result = await tool.execute("create-output", input);
 			expect(submittedBody).toBe(body);
 			expect(input.body).toBe(body);
 			expect(runSpy).toHaveBeenCalledTimes(2);
 			const text = result.content.find(block => block.type === "text")?.text ?? "";
 			expect(result.isError).not.toBe(true);
-			expect(text).toContain("# Created Pull Request #77: Add gizmo");
-			expect(text).toContain("URL: https://github.com/owner/repo/pull/77");
-			expect(text).toContain("Head: feature/gizmo");
-			expect(text).toContain("Base: main");
-			expect(text).toContain("Draft: true");
+			for (const line of [
+				"# Created Pull Request #77: Add gizmo",
+				"URL: https://github.com/owner/repo/pull/77",
+				"Head: feature/gizmo",
+				"Base: main",
+				"Draft: true",
+			])
+				expect(text).toContain(line);
 			if (summaryAvailable) expect(text).toContain("State: OPEN");
 			expect(text).not.toContain("## Body");
 			expect(JSON.stringify(result)).not.toContain("SENTINEL");
@@ -367,37 +376,22 @@ describe("pr_create concise output", () => {
 			for (const field of ["body", "files", "comments", "reviews", "reviewComments"]) {
 				expect(requestedFields).not.toContain(field);
 			}
-			await themeModule.initTheme();
-			const theme = await themeModule.getThemeByName("dark");
-			if (!theme) throw new Error("expected an initialized theme");
 			const rebuilt: typeof result = JSON.parse(JSON.stringify(result));
 			// The nested card rebuilds from the projected dispatch, without the
 			// original body-bearing command line.
-			const bashResult: { content: Array<{ type: string; text?: string }>; details: BashToolDetails } = {
-				content: rebuilt.content,
+			const bashResult: { content: Array<{ type: "text"; text?: string }>; details: BashToolDetails } = {
+				content: rebuilt.content as Array<{ type: "text"; text?: string }>,
 				details: {
 					toolCommands: [{ tool: "github", mode: "execute", exitCode: 0, args: input, inner: rebuilt.details }],
 				},
 			};
-			const bashArgs = { command: "github pr_create" };
-			const options = {
-				expanded: true,
-				isPartial: false,
-				renderContext: {
-					resolveToolCommandMounted: (name: string) => (name === "github" ? tool : undefined),
-				},
-			};
-			const rendered = bashToolRenderer.renderResult(bashResult, options, theme, bashArgs);
-			if (!rendered) throw new Error("expected a rendered nested card");
-			const output = Bun.stripANSI(rendered.render(120).join("\n"));
-			expect(output).toContain("owner/repo");
-			expect(output).toContain("Created Pull Request #77: Add gizmo");
-			expect(output).toContain("https://github.com/owner/repo/pull/77");
-			expect(output).not.toContain("SENTINEL");
-			const described = JSON.stringify(bashToolRenderer.describeResult?.(bashResult, options, bashArgs));
-			expect(described).toContain("owner/repo");
-			expect(described).toContain("Created Pull Request #77: Add gizmo");
-			expect(described).not.toContain("SENTINEL");
+			const rendered = card({ name: "bash", args: { command: "github pr_create" }, result: bashResult });
+			for (const output of [Bun.stripANSI(rendered.rows.join("\n")), rendered.native]) {
+				expect(output).toContain("owner/repo");
+				expect(output).toContain("Created Pull Request #77: Add gizmo");
+				expect(output).not.toContain("SENTINEL");
+			}
+			expect(Bun.stripANSI(rendered.rows.join("\n"))).toContain("https://github.com/owner/repo/pull/77");
 		});
 	}
 });

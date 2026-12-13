@@ -44,7 +44,10 @@ export default {
 	highlightLang: "python",
 
 	checkAvailability(session: ToolSession, opts?: BackendProbeOptions): Promise<BackendAvailability> {
-		return checkPythonKernelAvailability(session.cwd, readInterpreterSetting(session), opts);
+		return checkPythonKernelAvailability(session.cwd, readInterpreterSetting(session), {
+			...opts,
+			settings: session.settings,
+		});
 	},
 
 	async execute(code: string, opts: ExecutorBackendExecOptions): Promise<ExecutorBackendResult> {
@@ -58,6 +61,7 @@ export default {
 			sessionId: identity.sessionId,
 			kernelMode,
 			interpreter: identity.interpreter,
+			settings: opts.session.settings,
 			sessionFile: opts.sessionFile,
 			artifactsDir: opts.session.getArtifactsDir?.() ?? undefined,
 			localRoots: resolveEvalUrlRoots(opts.session),
@@ -66,6 +70,7 @@ export default {
 			onChunk: opts.onChunk,
 			onStatus: opts.onStatus,
 			onReply: opts.onReply,
+			onFileChange: opts.onFileChange,
 			parentToolCallId: opts.parentToolCallId,
 			toolSession: opts.session,
 		};

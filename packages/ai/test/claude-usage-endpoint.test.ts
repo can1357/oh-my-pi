@@ -1,193 +1,109 @@
 import { describe, expect, it } from "bun:test";
-import type { FetchImpl } from "@oh-my-pi/pi-ai/types";
-import type { UsageFetchContext } from "@oh-my-pi/pi-ai/usage";
-import { claudeProfilePlan, claudeUsageProvider } from "@oh-my-pi/pi-ai/usage/claude";
+import { claudeProfilePlan, claudeRankingStrategy } from "@oh-my-pi/pi-ai/usage/claude";
+import {
+	CANONICAL_USAGE_URL,
+	claudeUsage,
+	jsonResponse,
+	plainUsageUrls,
+	previousClaudeReport,
+	recordingFetch,
+} from "./helpers/tai12";
 
-const CANONICAL_USAGE_URL = "https://api.anthropic.com/api/oauth/usage";
-
+const inDays = (days: number) => new Date(Date.now() + days * 86_400_000).toISOString();
 const USAGE_PAYLOAD = {
-	five_hour: { utilization: 17, resets_at: new Date(Date.now() + 60 * 60_000).toISOString() },
-	seven_day: { utilization: 75, resets_at: new Date(Date.now() + 3 * 24 * 60 * 60_000).toISOString() },
-	limits: [
-		{
-			kind: "weekly_scoped",
-			percent: 100,
-			resets_at: new Date(Date.now() + 3 * 24 * 60 * 60_000).toISOString(),
-			scope: { model: { display_name: "Fable" } },
-		},
-	],
+	five_hour: { utilization: 17, resets_at: inDays(1 / 24) },
+	seven_day: { utilization: 75, resets_at: inDays(3) },
+	limits: [{ kind: "weekly_scoped", percent: 100, resets_at: inDays(3), scope: { model: { display_name: "Fable" } } }],
 };
 
-function jsonResponse(status: number, body: unknown): Response {
-	return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
-}
-
-function recordingFetch(handler: (url: string) => Response): { fetch: FetchImpl; urls: string[] } {
-	const urls: string[] = [];
-	const fetch = (async (input: string | URL | Request) => {
-		const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-		urls.push(url);
-		return handler(url);
-	}) as FetchImpl;
-	return { fetch, urls };
-}
-
-function plainUsageUrls(urls: readonly string[]): string[] {
-	return urls.filter(url => {
-		const parsed = new URL(url);
-		return parsed.pathname.endsWith("/usage") && parsed.search === "";
-	});
-}
-
-function params(baseUrl?: string) {
-	return {
-		provider: "anthropic" as const,
-		credential: {
-			type: "oauth" as const,
-			accessToken: "oat-test",
-			accountId: "account_test",
-			email: "user@example.com",
-			expiresAt: Date.now() + 60_000,
-		},
-		...(baseUrl === undefined ? {} : { baseUrl }),
-	};
-}
-
-function context(fetch: FetchImpl): UsageFetchContext {
-	return { fetch, retryWait: async () => {} };
-}
-
 describe("claudeUsageProvider usage endpoint resolution", () => {
-	it("falls back to the canonical endpoint when a custom baseUrl does not serve usage", async () => {
+	const GATEWAY = "https://gateway.example.com/api/oauth/usage";
+	const MIRROR = "https://mirror.example.com/api/oauth/usage";
+	const html = () =>
+		new Response("<!doctype html><title>gateway</title>", { headers: { "Content-Type": "text/html" } });
+	const truncated = () => new Response('{"five_hour":{"utiliz', { headers: { "Content-Type": "application/json" } });
+
+	// Permanent absence (404/501/non-usage bodies) falls back to the canonical host; account
+	// answers (401), transient errors (503) and damaged JSON stay on the configured host.
+	it.each([
+		[
+			"404",
+			"https://gateway.example.com/claude/v1",
+			() => jsonResponse(404, {}),
+			["https://gateway.example.com/claude/api/oauth/usage"],
+			true,
+		],
+		["501 without retries", "https://gateway.example.com/v1", () => jsonResponse(501, {}), [GATEWAY], true],
+		["SPA HTML 200 after one probe", "https://gateway.example.com/v1", html, [GATEWAY], true],
+		["empty 200", "https://gateway.example.com/v1", () => new Response(""), [GATEWAY], true],
+		[
+			"unrelated JSON 200",
+			"https://gateway.example.com/v1",
+			() => jsonResponse(200, { hello: "world" }),
+			[GATEWAY, GATEWAY, GATEWAY],
+			true,
+		],
+		["401", "https://gateway.example.com/v1", () => jsonResponse(401, {}), [GATEWAY], false],
+		["503", "https://gateway.example.com/v1", () => jsonResponse(503, {}), [GATEWAY, GATEWAY, GATEWAY], false],
+		["truncated JSON", "https://mirror.example.com/v1", truncated, [MIRROR, MIRROR, MIRROR], false],
+	])("custom baseUrl answering %s", async (_name, baseUrl, offHost, probed, fallsBack) => {
 		const { fetch, urls } = recordingFetch(url =>
-			url === CANONICAL_USAGE_URL ? jsonResponse(200, USAGE_PAYLOAD) : jsonResponse(404, { error: "not_found" }),
+			url === CANONICAL_USAGE_URL ? jsonResponse(200, USAGE_PAYLOAD) : offHost(),
 		);
 
-		const report = await claudeUsageProvider.fetchUsage(
-			params("https://gateway.example.com/claude/v1"),
-			context(fetch),
-		);
+		const report = await claudeUsage(fetch, { baseUrl });
 
-		expect(plainUsageUrls(urls)).toEqual(["https://gateway.example.com/claude/api/oauth/usage", CANONICAL_USAGE_URL]);
+		expect(plainUsageUrls(urls)).toEqual(fallsBack ? [...probed, CANONICAL_USAGE_URL] : probed);
+		if (!fallsBack) {
+			expect(report).toBeNull();
+			return;
+		}
 		expect(report?.metadata?.endpoint).toBe(CANONICAL_USAGE_URL);
-		// The model-scoped weekly row is what rate-limit headers cannot refresh
-		// unless the request itself hit that family — it must survive the fallback.
 		expect(report?.limits.find(limit => limit.scope.tier === "fable")?.amount.usedFraction).toBe(1);
 		expect(report?.limits.find(limit => limit.id === "anthropic:7d")?.amount.usedFraction).toBe(0.75);
 	});
 
-	it("keeps a custom baseUrl that does serve usage and never probes the canonical endpoint", async () => {
+	it("keeps a custom baseUrl that serves usage and never probes the canonical endpoint", async () => {
 		const { fetch, urls } = recordingFetch(() => jsonResponse(200, USAGE_PAYLOAD));
-
-		const report = await claudeUsageProvider.fetchUsage(params("https://mirror.example.com/v1"), context(fetch));
-
-		expect(plainUsageUrls(urls)).toEqual(["https://mirror.example.com/api/oauth/usage"]);
-		expect(report?.metadata?.endpoint).toBe("https://mirror.example.com/api/oauth/usage");
+		const report = await claudeUsage(fetch, { baseUrl: "https://mirror.example.com/v1" });
+		expect(plainUsageUrls(urls)).toEqual([MIRROR]);
+		expect(report?.metadata?.endpoint).toBe(MIRROR);
 	});
 
 	it("does not double-request when the configured baseUrl already resolves to the canonical endpoint", async () => {
-		const { fetch, urls } = recordingFetch(() => jsonResponse(404, { error: "not_found" }));
-
-		const report = await claudeUsageProvider.fetchUsage(params("https://api.anthropic.com/v1"), context(fetch));
-
-		expect(report).toBeNull();
+		const { fetch, urls } = recordingFetch(() => jsonResponse(404, {}));
+		expect(await claudeUsage(fetch, { baseUrl: "https://api.anthropic.com/v1" })).toBeNull();
 		expect(plainUsageUrls(urls)).toEqual([CANONICAL_USAGE_URL]);
 	});
+});
 
-	it("keeps the request on a custom baseUrl that refuses the credential", async () => {
-		const { fetch, urls } = recordingFetch(() => jsonResponse(401, { error: "unauthorized" }));
+describe("claudeUsageProvider fast mode availability", () => {
+	const FAST_MODE_URL = "https://api.anthropic.com/api/claude_code_penguin_mode";
+	const offersFastMode = claudeRankingStrategy.tierGate?.({ serviceTier: "priority" });
+	const answering = (status: number, body: unknown, usage: unknown = USAGE_PAYLOAD) =>
+		recordingFetch(url => (url === FAST_MODE_URL ? jsonResponse(status, body) : jsonResponse(200, usage))).fetch;
 
-		const report = await claudeUsageProvider.fetchUsage(params("https://gateway.example.com/v1"), context(fetch));
-
-		// A 401 is the configured host's answer about this account, not a missing
-		// endpoint: moving the token to another destination is not ours to decide.
-		expect(report).toBeNull();
-		expect(plainUsageUrls(urls)).toEqual(["https://gateway.example.com/api/oauth/usage"]);
+	it("reads the account's entitlement from Claude's own availability check", async () => {
+		const enabled = await claudeUsage(answering(200, { enabled: true, disabled_reason: null }));
+		const disabled = await claudeUsage(answering(200, { enabled: false, disabled_reason: "extra_usage_disabled" }));
+		expect(offersFastMode?.(enabled)).toBe(true);
+		expect(offersFastMode?.(disabled)).toBe(false);
 	});
 
-	it("keeps the request on a custom baseUrl that fails transiently", async () => {
-		const { fetch, urls } = recordingFetch(() => jsonResponse(503, { error: "unavailable" }));
-
-		const report = await claudeUsageProvider.fetchUsage(params("https://gateway.example.com/v1"), context(fetch));
-
-		expect(report).toBeNull();
-		// Retried on the configured host only; the next poll tries it again.
-		expect(plainUsageUrls(urls)).toEqual(
-			Array.from({ length: 3 }, () => "https://gateway.example.com/api/oauth/usage"),
-		);
+	it("keeps the previous answer when the check fails, and has none without one", async () => {
+		const fetch = answering(503, {});
+		const carried = await claudeUsage(fetch, { previousReport: previousClaudeReport({ fastMode: false }) });
+		expect(offersFastMode?.(carried)).toBe(false);
+		expect(offersFastMode?.(await claudeUsage(fetch))).toBeUndefined();
 	});
 
-	it("falls back when a custom baseUrl answers 200 with an unrelated body", async () => {
-		const { fetch, urls } = recordingFetch(url =>
-			url === CANONICAL_USAGE_URL ? jsonResponse(200, USAGE_PAYLOAD) : jsonResponse(200, { hello: "world" }),
-		);
-
-		const report = await claudeUsageProvider.fetchUsage(params("https://gateway.example.com/v1"), context(fetch));
-
-		expect(plainUsageUrls(urls)).toEqual([
-			...Array.from({ length: 3 }, () => "https://gateway.example.com/api/oauth/usage"),
-			CANONICAL_USAGE_URL,
-		]);
-		expect(report?.metadata?.endpoint).toBe(CANONICAL_USAGE_URL);
+	it("withdraws fast mode while the usage-credit cap is spent", async () => {
+		const capped = { ...USAGE_PAYLOAD, extra_usage: { is_enabled: true, monthly_limit: 5_000, used_credits: 5_000 } };
+		expect(offersFastMode?.(await claudeUsage(answering(200, { enabled: true }, capped)))).toBe(false);
 	});
 
-	it("falls back when a custom baseUrl answers 200 with an SPA index page", async () => {
-		const { fetch, urls } = recordingFetch(url =>
-			url === CANONICAL_USAGE_URL
-				? jsonResponse(200, USAGE_PAYLOAD)
-				: new Response("<!doctype html><title>gateway</title>", {
-						status: 200,
-						headers: { "Content-Type": "text/html" },
-					}),
-		);
-
-		const report = await claudeUsageProvider.fetchUsage(params("https://gateway.example.com/v1"), context(fetch));
-
-		// A single probe is enough: an HTML 200 is not a usage endpoint having a
-		// bad moment, so retrying it only delays the canonical fallback.
-		expect(plainUsageUrls(urls)).toEqual(["https://gateway.example.com/api/oauth/usage", CANONICAL_USAGE_URL]);
-		expect(report?.metadata?.endpoint).toBe(CANONICAL_USAGE_URL);
-	});
-
-	it("falls back when a custom baseUrl answers 200 with an empty body", async () => {
-		const { fetch, urls } = recordingFetch(url =>
-			url === CANONICAL_USAGE_URL ? jsonResponse(200, USAGE_PAYLOAD) : new Response("", { status: 200 }),
-		);
-
-		const report = await claudeUsageProvider.fetchUsage(params("https://gateway.example.com/v1"), context(fetch));
-
-		expect(plainUsageUrls(urls)).toEqual(["https://gateway.example.com/api/oauth/usage", CANONICAL_USAGE_URL]);
-		expect(report?.metadata?.endpoint).toBe(CANONICAL_USAGE_URL);
-	});
-
-	it("keeps retrying a truncated JSON body on the configured host", async () => {
-		const { fetch, urls } = recordingFetch(
-			() => new Response('{"five_hour":{"utiliz', { status: 200, headers: { "Content-Type": "application/json" } }),
-		);
-
-		const report = await claudeUsageProvider.fetchUsage(params("https://mirror.example.com/v1"), context(fetch));
-
-		// A JSON content type that fails to parse is a damaged response from a host
-		// that does serve usage — the request must not move.
-		expect(report).toBeNull();
-		expect(plainUsageUrls(urls)).toEqual(
-			Array.from({ length: 3 }, () => "https://mirror.example.com/api/oauth/usage"),
-		);
-	});
-
-	it("falls back on 501 without spending retries on it", async () => {
-		const { fetch, urls } = recordingFetch(url =>
-			url === CANONICAL_USAGE_URL
-				? jsonResponse(200, USAGE_PAYLOAD)
-				: jsonResponse(501, { error: "not_implemented" }),
-		);
-
-		const report = await claudeUsageProvider.fetchUsage(params("https://gateway.example.com/v1"), context(fetch));
-
-		// 501 is a 5xx, but "not implemented" is permanent: absence must outrank
-		// the generic transient classification.
-		expect(plainUsageUrls(urls)).toEqual(["https://gateway.example.com/api/oauth/usage", CANONICAL_USAGE_URL]);
-		expect(report?.metadata?.endpoint).toBe(CANONICAL_USAGE_URL);
+	it("leaves requests for other tiers unsteered", () => {
+		expect(claudeRankingStrategy.tierGate?.({ serviceTier: "flex" })).toBeUndefined();
 	});
 });
 
@@ -197,60 +113,74 @@ describe("claudeUsageProvider subscription plan", () => {
 		organization: { organization_type: type, rate_limit_tier: tier },
 	});
 
-	it("labels Max plans by rate-limit tier and other plans by organization type", () => {
+	it("labels plans by organization type with the rate-limit tier's multiplier", () => {
 		expect(claudeProfilePlan(profile("claude_max", "default_claude_max_20x"))).toBe("Max 20x");
 		expect(claudeProfilePlan(profile("claude_max", "default_claude_max_5x"))).toBe("Max 5x");
+		expect(claudeProfilePlan(profile("claude_team", "default_claude_max_5x"))).toBe("Team 5x");
+		expect(claudeProfilePlan(profile("constructor", "default_claude_max_5x"))).toBe("Max 5x");
 		expect(claudeProfilePlan(profile("claude_max", "unrecognised"))).toBe("Max");
 		expect(claudeProfilePlan(profile("claude_enterprise", "default_claude_zero"))).toBe("Enterprise");
-		expect(claudeProfilePlan(profile("something_new", "default"))).toBeUndefined();
+		expect(claudeProfilePlan(profile("constructor", "default"))).toBeUndefined();
 		expect(claudeProfilePlan({ uuid: "no-organization" })).toBeUndefined();
 	});
 
-	it("stamps the profile's plan on the report", async () => {
+	it.each([
+		[
+			"stamps the profile's plan",
+			() => jsonResponse(200, profile("claude_max", "default_claude_max_5x")),
+			undefined,
+			"Max 5x",
+		],
+		["keeps the previous plan when the probe fails", () => jsonResponse(500, {}), "Max 20x", "Max 20x"],
+		["reports no plan when the probe fails without one", () => jsonResponse(500, {}), undefined, undefined],
+		[
+			"lets a changed plan replace the previous one",
+			() => jsonResponse(200, profile("claude_max", "default_claude_max_20x")),
+			"Max 5x",
+			"Max 20x",
+		],
+	])("%s", async (_name, profileResponse, previousPlan, expected) => {
 		const { fetch } = recordingFetch(url =>
-			url === PROFILE_URL
-				? jsonResponse(200, profile("claude_max", "default_claude_max_5x"))
-				: jsonResponse(200, USAGE_PAYLOAD),
+			url === PROFILE_URL ? profileResponse() : jsonResponse(200, USAGE_PAYLOAD),
 		);
-
-		const report = await claudeUsageProvider.fetchUsage(params(), context(fetch));
-
-		expect(report?.metadata?.subscriptionPlan).toBe("Max 5x");
+		const previousReport = previousPlan ? previousClaudeReport({ subscriptionPlan: previousPlan }) : undefined;
+		const report = await claudeUsage(fetch, { previousReport });
+		if (expected) expect(report?.metadata?.subscriptionPlan).toBe(expected);
+		else expect(report?.metadata).not.toHaveProperty("subscriptionPlan");
 	});
 
-	it("keeps the previous report's plan when the profile probe fails, and reports none without one", async () => {
-		const { fetch } = recordingFetch(url =>
-			url === PROFILE_URL ? jsonResponse(500, { error: "boom" }) : jsonResponse(200, USAGE_PAYLOAD),
-		);
-		const previousReport = {
-			provider: "anthropic" as const,
-			fetchedAt: Date.now() - 60_000,
+	// Both payloads declare the 5h/7d windows inactive; only the profile's tier
+	// tells a usage-billed seat from a dormant subscription.
+	it.each([
+		[
+			"a zero-tier seat",
+			() => jsonResponse(200, profile("claude_enterprise", "default_claude_zero")),
+			undefined,
+			true,
+		],
+		[
+			"a dormant Max subscription",
+			() => jsonResponse(200, profile("claude_max", "default_claude_max_20x")),
+			undefined,
+			false,
+		],
+		["a failed probe after a zero-tier report", () => jsonResponse(500, {}), true, true],
+		["a failed probe without a previous report", () => jsonResponse(500, {}), undefined, false],
+	])("gates on Extra Usage for %s", async (_name, profileResponse, previousSpendOnly, gates) => {
+		const spent = {
+			five_hour: null,
+			seven_day: null,
 			limits: [],
-			metadata: { subscriptionPlan: "Max 20x" },
+			extra_usage: { is_enabled: true, monthly_limit: 15_000, used_credits: 15_009 },
 		};
-
-		const carried = await claudeUsageProvider.fetchUsage(params(), { ...context(fetch), previousReport });
-		const fresh = await claudeUsageProvider.fetchUsage(params(), context(fetch));
-
-		expect(carried?.metadata?.subscriptionPlan).toBe("Max 20x");
-		expect(fresh?.metadata).not.toHaveProperty("subscriptionPlan");
-	});
-
-	it("lets a changed plan replace the previous report's", async () => {
-		const { fetch } = recordingFetch(url =>
-			url === PROFILE_URL
-				? jsonResponse(200, profile("claude_max", "default_claude_max_20x"))
-				: jsonResponse(200, USAGE_PAYLOAD),
-		);
-		const previousReport = {
-			provider: "anthropic" as const,
-			fetchedAt: Date.now() - 60_000,
-			limits: [],
-			metadata: { subscriptionPlan: "Max 5x" },
-		};
-
-		const report = await claudeUsageProvider.fetchUsage(params(), { ...context(fetch), previousReport });
-
-		expect(report?.metadata?.subscriptionPlan).toBe("Max 20x");
+		const { fetch } = recordingFetch(url => (url === PROFILE_URL ? profileResponse() : jsonResponse(200, spent)));
+		const previousReport =
+			previousSpendOnly === undefined ? undefined : previousClaudeReport({ spendOnly: previousSpendOnly });
+		const report = await claudeUsage(fetch, { previousReport });
+		if (!report) throw new Error("expected a usage report");
+		const ids = (limits: { id: string }[] | undefined) => limits?.map(limit => limit.id) ?? [];
+		const expected = gates ? ["anthropic:extra"] : [];
+		expect(ids(claudeRankingStrategy.scopeLimitsForReserve?.(report, {}))).toEqual(expected);
+		expect(ids(claudeRankingStrategy.scopeLimits?.(report, {}))).toEqual(expected);
 	});
 });

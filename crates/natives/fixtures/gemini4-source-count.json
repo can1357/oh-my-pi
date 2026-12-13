@@ -1,0 +1,9 @@
+{
+  "model": "google/gemini-4-argon",
+  "endpoint": "google-vertex/global",
+  "promptTokens": 1163,
+  "cost": 0.002336,
+  "file": "crates/natives/tools/pack-jev.ts",
+  "sha256": "7f3cde626db3694ad36f2d5003f113b91d281b92854c152113010f529bfc27f3",
+  "bytes": 3070
+}

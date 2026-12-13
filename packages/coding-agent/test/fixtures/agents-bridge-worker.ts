@@ -6,13 +6,17 @@
  */
 import { MessagePort, parentPort } from "node:worker_threads";
 import { Agent } from "@oh-my-pi/pi-agent-core";
+import type { Effort } from "@oh-my-pi/pi-ai";
 import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
+import type { EffectiveExtensionRoots } from "../../src/capability/types";
+import { IrcBus } from "../../src/irc/bus";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { type AgentRef, AgentRegistry } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
+import type { AiuTotals } from "../../src/session/aiu-billing";
 import { AuthStorage } from "../../src/session/auth-storage";
 import { convertToLlm } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
@@ -36,13 +40,28 @@ export interface PeerReport {
 	casBySession: boolean;
 }
 
+/** Identity and run options of a test worker session. */
+export interface AgentsProbeOpenOptions {
+	/** Persist the session under this directory (its transcript becomes the registered session file). */
+	sessionDir?: string;
+	/** Extension-root policy the session inherits (a main function, as a worker spawn's). */
+	extensionRoots?: () => EffectiveExtensionRoots;
+	sessionFile?: string;
+	gated?: boolean;
+	monitored?: boolean;
+	parentId?: string;
+	parentSessionKey?: string;
+}
+
 /** Operations the test drives on the worker. */
 export interface AgentsProbe {
 	threadId(): Promise<string>;
 	/** Build a real session (mock model) and register it as `id` in the (remote) registry. */
-	open(id: string, options: { sessionFile?: string; gated?: boolean; monitored?: boolean }): Promise<string>;
-	/** Run a prompt on the local session to completion. */
-	prompt(id: string, text: string): Promise<void>;
+	open(id: string, options: AgentsProbeOpenOptions): Promise<string>;
+	/** What the worker-homed session of `id` itself reports: tree-inclusive credits and extension roots. */
+	localSpend(id: string): Promise<{ aiu: AiuTotals | undefined; extensionRoots: EffectiveExtensionRoots }>;
+	/** Run a prompt and report the actual model and effort passed to its provider. */
+	prompt(id: string, text: string): Promise<ProviderSelection | undefined>;
 	/** Emit a tool call on a specific session, even after another session takes its id. */
 	toolCall(key: string, toolName: string): Promise<void>;
 	/** Let gated model calls answer. */
@@ -63,12 +82,27 @@ export interface AgentsProbe {
 	peerPrompt(id: string, text: string): Promise<{ accepted: boolean }>;
 	/** Event types and run states the peer subscriptions received. */
 	peerSeen(): Promise<{ events: string[]; runStates: string[] }>;
-	/** Adopt `id` into the main lifecycle with a reviver that builds a fresh session here. */
-	adopt(id: string): Promise<void>;
+	/**
+	 * Adopt `id` into the main lifecycle with a reviver that builds a fresh session here; with
+	 * `holdRelease` its release hook, with `holdRevive` its reviver, waits for {@link releaseTeardown}.
+	 */
+	adopt(id: string, options?: { holdRelease?: boolean; holdRevive?: boolean }): Promise<void>;
+	/** Held disposes, release hooks and revives waiting for {@link releaseTeardown}. */
+	held(): Promise<number>;
+	/** How many held release hooks and revives saw the `wait` main passed them abort. */
+	abortsSeen(): Promise<number>;
 	/** Whether the local session of `key` was disposed. */
 	disposed(key: string): Promise<boolean>;
+	/** Hold the dispose of the local session of `id` before it closes its session file, after `closed` went out. */
+	holdDispose(id: string): Promise<void>;
+	/** Let held disposes and release hooks finish. */
+	releaseTeardown(): Promise<void>;
 	/** Whether the worker's lifecycle proxy manages the worker's registry proxy. */
 	manages(): Promise<boolean>;
+	/** Attach a bus receiver for `id` here that records message bodies, refusing `"refuse"`. */
+	receive(id: string): Promise<void>;
+	/** Bodies the receiver of `id` took. */
+	received(id: string): Promise<string[]>;
 }
 
 /** Test-only boot globals of the probe service. */
@@ -79,6 +113,12 @@ export interface AgentsProbeGlobals {
 const port = parentPort;
 if (!port) throw new Error("fixture must run in a worker");
 
+interface ProviderSelection {
+	model: string;
+	effort: Effort | undefined;
+}
+
+const selections = new Map<string, ProviderSelection>();
 const sessions = new Map<string, AgentSession>();
 const byKey = new Map<string, AgentSession>();
 const grabbed = new Map<string, AgentRef>();
@@ -86,8 +126,22 @@ const peerSeen: { events: string[]; runStates: string[] } = { events: [], runSta
 let threadName = "";
 let gate = Promise.withResolvers<void>();
 let gateOpen = false;
+const teardownGate = Promise.withResolvers<void>();
+let heldTeardowns = 0;
+let abortsSeen = 0;
 
-async function makeSession(id: string, gated: boolean): Promise<AgentSession> {
+async function heldUntilReleased(wait?: AbortSignal): Promise<void> {
+	if (wait?.aborted) abortsSeen++;
+	else wait?.addEventListener("abort", () => abortsSeen++, { once: true });
+	heldTeardowns++;
+	try {
+		await teardownGate.promise;
+	} finally {
+		heldTeardowns--;
+	}
+}
+
+async function makeSession(id: string, gated: boolean, options: AgentsProbeOpenOptions = {}): Promise<AgentSession> {
 	const model = getBundledModel("anthropic", "claude-sonnet-4-5");
 	if (!model) throw new Error("bundled model missing");
 	const mock = createMockModel({
@@ -100,13 +154,19 @@ async function makeSession(id: string, gated: boolean): Promise<AgentSession> {
 		getApiKey: () => "test-key",
 		initialState: { model, systemPrompt: ["Test"], tools: [] },
 		convertToLlm,
-		streamFn: mock.stream,
+		streamFn: (model, context, options) => {
+			selections.set(id, { model: model.id, effort: options?.reasoning });
+			return mock.stream(model, context, options);
+		},
 	});
 	const authStorage = await AuthStorage.create(":memory:");
 	authStorage.keys.setRuntime("anthropic", "test-key");
 	const session = new AgentSession({
 		agent,
-		sessionManager: SessionManager.inMemory(),
+		sessionManager: options.sessionDir
+			? SessionManager.create(options.sessionDir, options.sessionDir)
+			: SessionManager.inMemory(),
+		extensionRoots: options.extensionRoots,
 		settings: Settings.isolated(),
 		modelRegistry: new ModelRegistry(authStorage),
 		agentId: id,
@@ -122,17 +182,30 @@ function local(id: string): AgentSession {
 	return session;
 }
 
+const receivedBodies = new Map<string, string[]>();
+
 const probe: AgentsProbe = {
 	threadId: async () => threadName,
+	receive: async id => {
+		const bodies: string[] = [];
+		receivedBodies.set(id, bodies);
+		IrcBus.global().attachReceiver(id, message => {
+			if (message.body === "refuse") throw new Error("refused in worker");
+			bodies.push(message.body);
+		});
+	},
+	received: async id => receivedBodies.get(id) ?? [],
 	open: async (id, options) => {
-		const session = await makeSession(id, options.gated === true);
+		const session = await makeSession(id, options.gated === true, options);
 		const registry = AgentRegistry.global();
 		registry.register({
 			id,
 			displayName: id,
 			kind: "sub",
+			parentId: options.parentId,
+			parentSessionKey: options.parentSessionKey,
 			session,
-			sessionFile: options.sessionFile ?? null,
+			sessionFile: options.sessionFile ?? session.sessionFile ?? null,
 			status: "idle",
 		});
 		registry.syncSessionStatus(id, session);
@@ -144,8 +217,14 @@ const probe: AgentsProbe = {
 		}
 		return session.instanceKey;
 	},
+	localSpend: async id => ({
+		aiu: local(id).getSessionStats().aiu,
+		extensionRoots: local(id).effectiveExtensionRoots,
+	}),
 	prompt: async (id, text) => {
+		selections.delete(id);
 		await local(id).prompt(text);
+		return selections.get(id);
 	},
 	toolCall: async (key, toolName) => {
 		const session = byKey.get(key);
@@ -210,7 +289,7 @@ const probe: AgentsProbe = {
 		return { accepted: await session.prompt(text) };
 	},
 	peerSeen: async () => ({ events: [...peerSeen.events], runStates: [...peerSeen.runStates] }),
-	adopt: async id => {
+	adopt: async (id, options) => {
 		const registry = AgentRegistry.global();
 		const ref = registry.get(id);
 		if (!ref) throw new Error(`no ref ${id}`);
@@ -218,11 +297,26 @@ const probe: AgentsProbe = {
 			id,
 			{
 				idleTtlMs: 0,
-				revive: async () => makeSession(id, false),
+				revive: async (_expected, wait) => {
+					if (options?.holdRevive) await heldUntilReleased(wait);
+					return makeSession(id, false);
+				},
+				onRelease: options?.holdRelease ? heldUntilReleased : undefined,
 			},
 			ref,
 		);
 	},
+	held: async () => heldTeardowns,
+	abortsSeen: async () => abortsSeen,
+	holdDispose: async id => {
+		const manager = local(id).sessionManager;
+		const close = manager.close.bind(manager);
+		manager.close = async () => {
+			await heldUntilReleased();
+			await close();
+		};
+	},
+	releaseTeardown: async () => teardownGate.resolve(),
 	disposed: async key => {
 		const session = byKey.get(key);
 		if (!session) throw new Error(`no session ${key}`);

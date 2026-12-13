@@ -1,15 +1,11 @@
-import { type ElidedRange, formatSingleLine } from "@oh-my-pi/pi-tui/tools/read";
+import { type ElidedRange, formatSingleLine } from "./details/read";
 import * as path from "node:path";
 import type { AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { countNewlines } from "@oh-my-pi/pi-utils";
 import { getEditStore } from "../edit/store";
-import {
-	formatHashlineHeader,
-	formatNumberedLines,
-	splitAddressableFileLines,
-} from "@oh-my-pi/pi-tui/tools/hashline-format";
+import { formatHashlineHeader, formatNumberedLines, splitAddressableFileLines } from "./hashline-format";
 import { normalizeToLF } from "../edit/normalize";
-import { isMarkdownPath } from "@oh-my-pi/pi-tui/theme";
+import { isMarkdownPath } from "../utils/lang-from-path";
 import type { ToolSession } from "../sdk";
 import {
 	DEFAULT_MAX_BYTES,
@@ -18,7 +14,7 @@ import {
 	type TruncationResult,
 	truncateHead,
 	truncateHeadBytes,
-} from "@oh-my-pi/pi-tui/tools/streaming-output";
+} from "./streaming-output";
 import {
 	buildLineEntriesWithBlockContext,
 	type LineEntry,
@@ -26,13 +22,14 @@ import {
 	spansCoverEveryLine,
 	warmBlockContext,
 } from "../utils/block-context";
-import { resolveFileDisplayMode } from "../utils/file-display-mode";
+import { type FileDisplayMode, resolveFileDisplayMode } from "../utils/file-display-mode";
 import { formatPathRelativeToCwd } from "./path-utils";
-import { type LineRange } from "@oh-my-pi/pi-tui/tools/line-ranges";
-import type { ReadToolDetails, ReadTruncationStats } from "@oh-my-pi/pi-tui/tools/read";
+import { type LineRange } from "./line-ranges";
+import type { ReadToolDetails, ReadTruncationStats } from "./details/read";
 import { isRawSelector, type ParsedSelector, resolveTailSelector, selToOffsetLimit } from "./read-selector";
-import { formatBytes, shortenPath } from "@oh-my-pi/pi-tui/render/render-utils";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { formatBytes } from "@oh-my-pi/pi-utils";
+import { shortenPath } from "../utils/render-utils";
+import { ToolError } from "./tool-errors";
 import { resolveArtifactSpillThreshold, resolveInlineByteCapBudget, type TruncationMetaInput } from "./output-meta";
 import { toolResult } from "./tool-result";
 
@@ -50,6 +47,17 @@ export function appendReadNotice(text: string, notice: string, details: ReadTool
 		return text;
 	}
 	return text ? `${text}${separator}${notice}` : notice;
+}
+
+/** Like {@link appendReadNotice}, except a model-facing read whose ranges all miss a non-empty source gets the notice as its body, raw or not. */
+export function appendReadBoundsNotice(
+	text: string,
+	notice: string,
+	details: ReadToolDetails,
+	allPastNonEmptySource: boolean,
+	programmatic = false,
+): string {
+	return allPastNonEmptySource && !programmatic ? notice : appendReadNotice(text, notice, details);
 }
 
 /** Carry raw mode through readers that pass suffix-resolution metadata to the shared prefix emitter. */
@@ -237,6 +245,39 @@ function recordInMemorySeenLines(
 	}
 }
 
+/** `entries` renumbered by `offset` lines, mapping an excerpt's lines onto its backing file. */
+function offsetLineEntries(entries: readonly LineEntry[], offset: number): readonly LineEntry[] {
+	if (offset === 0) return entries;
+	return entries.map(entry => (entry.kind === "line" ? { ...entry, lineNumber: entry.lineNumber + offset } : entry));
+}
+
+/**
+ * How an in-memory read prefixes its rows (hashlines win over line numbers), stamped on `details`, and the hashline
+ * context it records for `options.sourcePath`.
+ */
+function inMemoryRowFormat(
+	session: ToolSession,
+	text: string,
+	options: Pick<InMemoryTextOptions, "sourcePath" | "hashlinePath" | "sourceStartLine">,
+	displayMode: FileDisplayMode,
+	details: ReadToolDetails,
+): { hashLines: boolean; lineNumbers: boolean; hashContext: HashlineHeaderContext | undefined } {
+	const hashLines = displayMode.hashLines;
+	const lineNumbers = hashLines ? false : displayMode.lineNumbers;
+	details.rowPrefixes = hashLines || lineNumbers;
+	const hashContext =
+		hashLines && options.sourcePath
+			? recordFullHashlineContext(
+					session,
+					options.sourcePath,
+					options.hashlinePath ?? formatPathRelativeToCwd(options.sourcePath, session.cwd),
+					text,
+					options.sourceStartLine,
+				)
+			: undefined;
+	return { hashLines, lineNumbers, hashContext };
+}
+
 function lineNumbersFromEntries(entries: readonly LineEntry[]): number[] {
 	const lines: number[] = [];
 	for (const entry of entries) {
@@ -319,6 +360,7 @@ export interface InMemoryTextOptions {
 	sourceInternal?: string;
 	entityLabel: string;
 	ignoreResultLimits?: boolean;
+	programmatic?: boolean;
 	raw?: boolean;
 	immutable?: boolean;
 }
@@ -406,7 +448,9 @@ export async function buildInMemoryTextResult(
 				? `The ${options.entityLabel} is empty.`
 				: `Use :1- to read from the start, or :${totalLines} to read the last line.`;
 		const notice = `Line ${requestedStart + 1} is beyond end of ${options.entityLabel} (${totalLines} lines total). ${suggestion}`;
-		return resultBuilder.text(appendReadNotice("", notice, details)).done();
+		return resultBuilder
+			.text(appendReadBoundsNotice("", notice, details, text.length > 0, options.programmatic))
+			.done();
 	}
 
 	// Measure the range as a substring of `text` (equal to joining it) so a large range isn't
@@ -433,9 +477,10 @@ export async function buildInMemoryTextResult(
 	const joinSelectedLines = (): string =>
 		(allLines ? allLines.slice(startLine, endLine) : selectedRange.split("\n")).join("\n");
 	const userLimitedLines = limit !== undefined ? endLine - startLine : undefined;
-	// Any display short of the whole text shows block context around it.
+	// Any numbered display short of the whole text shows block context around it; plain rows could not tell
+	// an off-window block boundary from the selection.
 	if (
-		!rawDisplay &&
+		displayMode.lineNumbers &&
 		options.sourcePath &&
 		options.sourceStartLine === undefined &&
 		!truncation.firstLineExceedsLimit &&
@@ -444,25 +489,18 @@ export async function buildInMemoryTextResult(
 		await warmBlockContext({ path: options.sourcePath, text });
 	}
 
-	const shouldAddHashLines = displayMode.hashLines;
-	const shouldAddLineNumbers = shouldAddHashLines ? false : displayMode.lineNumbers;
-	details.rowPrefixes = shouldAddHashLines || shouldAddLineNumbers;
-	const hashContext =
-		shouldAddHashLines && options.sourcePath
-			? recordFullHashlineContext(
-					session,
-					options.sourcePath,
-					options.hashlinePath ?? formatPathRelativeToCwd(options.sourcePath, session.cwd),
-					text,
-					options.sourceStartLine,
-				)
-			: undefined;
+	const {
+		hashLines: shouldAddHashLines,
+		lineNumbers: shouldAddLineNumbers,
+		hashContext,
+	} = inMemoryRowFormat(session, text, options, displayMode, details);
 	let emittedHashlineHeader = false;
 	let seenLines: number[] | undefined;
 	let rawSeenLines: number[] | undefined;
-	const formatText = (content: string, startNum: number): string => {
+	// Callers pass the displayed line count: raw content keeps its last line's terminator,
+	// so the count cannot be derived from the text.
+	const formatText = (content: string, startNum: number, lineCount: number): string => {
 		startNum += (options.sourceStartLine ?? 1) - 1;
-		const lineCount = countTextLines(content);
 		details.displayContent = {
 			text: content,
 			startLine: startNum,
@@ -476,11 +514,7 @@ export async function buildInMemoryTextResult(
 	};
 	const formatLineEntries = (entries: readonly LineEntry[], startNum: number): string => {
 		const sourceOffset = (options.sourceStartLine ?? 1) - 1;
-		if (sourceOffset !== 0) {
-			entries = entries.map(entry =>
-				entry.kind === "line" ? { ...entry, lineNumber: entry.lineNumber + sourceOffset } : entry,
-			);
-		}
+		entries = offsetLineEntries(entries, sourceOffset);
 		startNum += sourceOffset;
 		const firstLine = entries.find(entry => entry.kind === "line");
 		details.displayContent = {
@@ -495,10 +529,12 @@ export async function buildInMemoryTextResult(
 		return prependHashlineHeader(formatted, hashContext);
 	};
 	const buildLineEntries = (lines: readonly string[], endLineDisplay: number): LineEntry[] =>
-		buildLineEntriesWithBlockContext(lines, [{ startLine: startLineDisplay, endLine: endLineDisplay }], {
-			path: options.sourceStartLine === undefined ? options.sourcePath : undefined,
-			text,
-		});
+		buildLineEntriesWithBlockContext(
+			lines,
+			[{ startLine: startLineDisplay, endLine: endLineDisplay }],
+			{ path: options.sourceStartLine === undefined ? options.sourcePath : undefined, text },
+			{ blockContext: displayMode.lineNumbers },
+		);
 
 	let outputText: string;
 	let truncationInfo: { result: TruncationResult; options: TruncationMetaInput } | undefined;
@@ -513,7 +549,7 @@ export async function buildInMemoryTextResult(
 				firstLineBytes,
 			)}, exceeds ${formatBytes(maxBytes)} limit. Hashline output requires full lines; cannot emit an editable numbered preview for a truncated line.]`;
 		} else {
-			outputText = formatText(snippet.text, startLineDisplay);
+			outputText = formatText(snippet.text, startLineDisplay, countTextLines(snippet.text));
 		}
 
 		if (snippet.text.length === 0) {
@@ -532,7 +568,7 @@ export async function buildInMemoryTextResult(
 		const endLineDisplay = startLineDisplay + Math.max(0, outputLines - 1);
 		if (!allLines) {
 			rawSeenLines = contiguousLineNumbers(startLineDisplay, outputLines);
-			outputText = formatText(truncation.content, startLineDisplay);
+			outputText = formatText(truncation.content, startLineDisplay, outputLines);
 		} else {
 			outputText = formatLineEntries(buildLineEntries(allLines, endLineDisplay), startLineDisplay);
 		}
@@ -553,7 +589,7 @@ export async function buildInMemoryTextResult(
 
 		if (!allLines) {
 			rawSeenLines = contiguousLineNumbers(startLineDisplay, userLimitedLines);
-			outputText = formatText(joinSelectedLines(), startLineDisplay);
+			outputText = formatText(joinSelectedLines(), startLineDisplay, userLimitedLines);
 		} else {
 			outputText = formatLineEntries(buildLineEntries(allLines, endLine), startLineDisplay);
 		}
@@ -561,7 +597,7 @@ export async function buildInMemoryTextResult(
 	} else {
 		if (!allLines) {
 			rawSeenLines = contiguousLineNumbers(startLineDisplay, endLine - startLine);
-			outputText = formatText(joinSelectedLines(), startLineDisplay);
+			outputText = formatText(joinSelectedLines(), startLineDisplay, endLine - startLine);
 		} else {
 			outputText = formatLineEntries(buildLineEntries(allLines, endLine), startLineDisplay);
 		}
@@ -609,19 +645,11 @@ export async function buildInMemoryMultiRangeResult(
 	const allLines = options.raw === true ? undefined : splitAddressableFileLines(text);
 	const totalLines = allLines ? allLines.length : countRawLines(text);
 	details.totalLines = totalLines;
-	const shouldAddHashLines = displayMode.hashLines;
-	const shouldAddLineNumbers = shouldAddHashLines ? false : displayMode.lineNumbers;
-	details.rowPrefixes = shouldAddHashLines || shouldAddLineNumbers;
-	const hashContext =
-		shouldAddHashLines && options.sourcePath
-			? recordFullHashlineContext(
-					session,
-					options.sourcePath,
-					options.hashlinePath ?? formatPathRelativeToCwd(options.sourcePath, session.cwd),
-					text,
-					options.sourceStartLine,
-				)
-			: undefined;
+	const {
+		hashLines: shouldAddHashLines,
+		lineNumbers: shouldAddLineNumbers,
+		hashContext,
+	} = inMemoryRowFormat(session, text, options, displayMode, details);
 	let emittedHashlineHeader = false;
 
 	let seenLines: number[] | undefined;
@@ -656,22 +684,22 @@ export async function buildInMemoryMultiRangeResult(
 		outputText = rawParts.join("");
 	} else if (visibleSpans.length > 0) {
 		if (
+			displayMode.lineNumbers &&
 			options.sourcePath &&
 			options.sourceStartLine === undefined &&
 			!spansCoverEveryLine(visibleSpans, totalLines)
 		) {
 			await warmBlockContext({ path: options.sourcePath, text });
 		}
-		let entries = buildLineEntriesWithBlockContext(allLines, visibleSpans, {
-			path: options.sourceStartLine === undefined ? options.sourcePath : undefined,
-			text,
-		});
-		const sourceOffset = (options.sourceStartLine ?? 1) - 1;
-		if (sourceOffset !== 0) {
-			entries = entries.map(entry =>
-				entry.kind === "line" ? { ...entry, lineNumber: entry.lineNumber + sourceOffset } : entry,
-			);
-		}
+		const entries = offsetLineEntries(
+			buildLineEntriesWithBlockContext(
+				allLines,
+				visibleSpans,
+				{ path: options.sourceStartLine === undefined ? options.sourcePath : undefined, text },
+				{ blockContext: displayMode.lineNumbers },
+			),
+			(options.sourceStartLine ?? 1) - 1,
+		);
 		if (shouldAddHashLines) seenLines = lineNumbersFromEntries(entries);
 		const firstLine = entries.find(entry => entry.kind === "line");
 		if (firstLine?.kind === "line") {
@@ -690,7 +718,17 @@ export async function buildInMemoryMultiRangeResult(
 		const bound = range.endLine !== undefined ? `${range.startLine}-${range.endLine}` : `${range.startLine}-`;
 		notices.push(`[Range ${bound} is beyond end of ${options.entityLabel} (${totalLines} lines total); skipped]`);
 	}
-	const finalText = notices.length > 0 ? appendReadNotice(outputText, notices.join("\n"), details) : outputText;
+	if (notices.length > 0) {
+		const notice = notices.join("\n");
+		const allRangesSkipped = outOfBounds.length === ranges.length;
+		outputText = appendReadBoundsNotice(
+			outputText,
+			notice,
+			details,
+			allRangesSkipped && text.length > 0,
+			options.programmatic,
+		);
+	}
 	if (hashContext?.tag && options.sourcePath && seenLines) {
 		getEditStore(session).recordSeenLines(options.sourcePath, hashContext.tag, seenLines);
 	}
@@ -703,7 +741,7 @@ export async function buildInMemoryMultiRangeResult(
 			options.sourceStartLine,
 		);
 	}
-	resultBuilder.text(finalText);
+	resultBuilder.text(outputText);
 	return resultBuilder.done();
 }
 export function decodeUtf8Text(bytes: Uint8Array): string | null {

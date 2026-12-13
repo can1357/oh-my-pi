@@ -5,6 +5,7 @@
  */
 import { describe, expect, it } from "bun:test";
 import * as os from "node:os";
+import * as path from "node:path";
 import { type } from "@oh-my-pi/omptype";
 import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import type { ImageContent } from "@oh-my-pi/pi-ai";
@@ -18,7 +19,7 @@ import {
 } from "@oh-my-pi/pi-coding-agent/tools/tool-commands";
 import { TerminalGraphicsDecoder } from "@oh-my-pi/pi-coding-agent/utils/terminal-graphics";
 import type { ShellCommandRequest } from "@oh-my-pi/pi-natives";
-import { convertImageToPng } from "@oh-my-pi/pi-tui/png-conversion";
+import { convertImageToPng } from "@oh-my-pi/pi-coding-agent/utils/png-conversion";
 
 const PNG_1X1 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
 
@@ -258,5 +259,85 @@ describe("createToolCommandHandler", () => {
 		expect(reply.exitCode).toBe(1);
 		expect(reply.stderr).not.toBe("");
 		expect(dispatches).toEqual([expect.objectContaining({ tool: "propose", exitCode: 1 })]);
+	});
+});
+
+describe("createToolCommandHandler after the shell changed directory (#20271)", () => {
+	const pathSchema = type({ "path?": "string", "note?": "string" });
+	const pathTool = (executed: unknown[]): AgentTool<typeof pathSchema> => ({
+		name: "look",
+		label: "Look",
+		description: "Fixture tool taking a path.",
+		parameters: pathSchema,
+		async execute(_id, args) {
+			executed.push(args);
+			return { content: [{ type: "text", text: `look:${args.path}` }] };
+		},
+	});
+	const elsewhere = os.homedir();
+
+	it.each([
+		["refuses a relative path argument", ["--path", "src/a.ts"], elsewhere, 2],
+		["runs an absolute path argument", ["--path", path.join(elsewhere, "a.ts")], elsewhere, 0],
+		[
+			"ignores path-shaped values of non-path arguments",
+			["--path", path.join(elsewhere, "a.ts"), "--note", "./x"],
+			elsewhere,
+			0,
+		],
+		["runs a relative path from the session directory", ["--path", "src/a.ts"], os.tmpdir(), 0],
+		["refuses an omitted path argument, which defaults to the session directory", ["--note", "x"], elsewhere, 2],
+		["runs a host:port value, which is no filesystem path", ["--path", "localhost:8080/"], elsewhere, 0],
+	])("%s", async (_name, argv, cwd, exitCode) => {
+		const executed: unknown[] = [];
+		const handler = createToolCommandHandler({ session: commandSession([pathTool(executed)]), toolCallId: "call" });
+		const reply = await handler({ name: "look", argv, cwd, stdin: "" });
+		expect(reply.exitCode).toBe(exitCode);
+		expect(executed).toHaveLength(exitCode === 0 ? 1 : 0);
+		if (exitCode !== 0) expect(reply.stderr).toContain("--path");
+	});
+
+	it.each([
+		["forwards the shell directory into a cwd marked x-omp-path: cwd", { "x-omp-path": "cwd" }, 0],
+		["keeps refusing a relative path when cwd is unmarked", {}, 2],
+	] as const)("%s", async (_name, marker, exitCode) => {
+		const received: unknown[] = [];
+		const tool: Tool = {
+			name: "runner",
+			label: "Runner",
+			description: "Runs files relative to its cwd.",
+			parameters: {
+				type: "object",
+				properties: { cwd: { type: "string", ...marker }, paths: { type: "string" } },
+			},
+			async execute(_id, args) {
+				received.push(args);
+				return { content: [{ type: "text", text: "ran" }] };
+			},
+		};
+		const handler = createToolCommandHandler({ session: commandSession([tool]), toolCallId: "call" });
+		const reply = await handler({ ...request("runner", ["--paths", "a.test.ts"]), cwd: elsewhere });
+		expect(reply.exitCode).toBe(exitCode);
+		expect(received).toEqual(exitCode === 0 ? [{ cwd: elsewhere, paths: "a.test.ts" }] : []);
+	});
+
+	it.each<[string[], string]>([
+		[[], "repository root"],
+		[["--path", "src/index.ts"], "src/index.ts"],
+	])("runs a remote repository tool after cd with argv %j", async (argv, remotePath) => {
+		const remote: Tool = {
+			name: "remote",
+			label: "Remote",
+			description: "Looks up a path in a remote repository.",
+			parameters: { type: "object", properties: { path: { type: "string", "x-omp-path": false } } },
+			async execute(_id, args) {
+				const selected = typeof args === "object" && args !== null && "path" in args ? args.path : undefined;
+				return { content: [{ type: "text", text: `remote:${selected ?? "repository root"}` }] };
+			},
+		};
+		const handler = createToolCommandHandler({ session: commandSession([remote]), toolCallId: "call" });
+		const reply = await handler({ ...request("remote", argv), cwd: elsewhere });
+		expect(reply.exitCode).toBe(0);
+		expect(reply.stdout).toBe(`remote:${remotePath}\n`);
 	});
 });

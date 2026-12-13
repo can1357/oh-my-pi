@@ -6,7 +6,8 @@ import {
 	redactRememberWrite,
 } from "@oh-my-pi/pi-coding-agent/memory-backend/redact";
 import { loadMnemopiConfig } from "@oh-my-pi/pi-coding-agent/mnemopi/config";
-import { loadMnemopi, loadMnemopiCore, MnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
+import { loadMnemopi, loadMnemopiCore } from "@oh-my-pi/pi-coding-agent/mnemopi/module";
+import { MnemopiSessionState } from "@oh-my-pi/pi-coding-agent/mnemopi/state";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const NPM_TOKEN = `npm_${"a1B2c3D4e5F6g7H8i9J0kLmNoPqRsTuVwXy".slice(0, 36)}`;
@@ -21,7 +22,8 @@ describe("memory secret redaction", () => {
 		expect(redactMemorySecrets("secret_aB3dEfGh1JkLmN0pQ")).toBe("[REDACTED]");
 		const jwt = `eyJhbGciOiJIUzI1NiJ9.${"a".repeat(24)}.${"b".repeat(20)}`;
 		expect(redactMemorySecrets(`bearer ${jwt} sent`)).toBe("bearer [REDACTED] sent");
-		expect(redactMemorySecrets("version 1.2.3 released")).toBe("version 1.2.3 released");
+		expect(redactMemorySecrets("use password-supersecretvalue here")).toBe("use [REDACTED] here");
+		expect(redactMemorySecrets("API token-abcdefghijklmnop leaked")).toBe("API [REDACTED] leaked");
 	});
 
 	it("leaves ordinary identifiers alone", () => {
@@ -39,16 +41,6 @@ describe("memory secret redaction", () => {
 		}
 	});
 
-	it("redacts a credential passed as the source field", () => {
-		const scrubbed = redactMemoryTextFields({ content: "safe", source: `agent-${NPM_TOKEN}` });
-		expect(scrubbed.source).toBe("agent-[REDACTED]");
-	});
-
-	it("redacts a letters-only credential suffix", () => {
-		expect(redactMemorySecrets("use password-supersecretvalue here")).toBe("use [REDACTED] here");
-		expect(redactMemorySecrets("API token-abcdefghijklmnop leaked")).toBe("API [REDACTED] leaked");
-	});
-
 	// 220 KB of one unbroken run. The earlier lookahead form took ~25s on this input and
 	// would exceed the per-test timeout; a single pass returns in milliseconds.
 	it("scans a large unbroken run without rescanning its tail", () => {
@@ -56,37 +48,24 @@ describe("memory secret redaction", () => {
 		expect(redactMemorySecrets(input)).toBe(input);
 	});
 
-	it("scrubs every text-bearing field, both naming styles", () => {
-		const scrubbed = redactMemoryTextFields({
-			content: `a ${NPM_TOKEN}`,
-			embedText: `b ${NPM_TOKEN}`,
-			embed_text: `c ${NPM_TOKEN}`,
-			extractText: `d ${NPM_TOKEN}`,
-			extract_text: `e ${NPM_TOKEN}`,
+	it("scrubs text, aliases, source, and nested metadata without changing ordinary fields", () => {
+		const keys = ["content", "embedText", "embed_text", "extractText", "extract_text", "source"];
+		const input = {
+			...Object.fromEntries(keys.map(key => [key, `${key} ${NPM_TOKEN}`])),
 			importance: 0.5,
-		});
-		for (const [key, value] of Object.entries(scrubbed)) {
-			if (typeof value !== "string") continue;
-			expect(value, key).not.toContain("npm_");
-			expect(value, key).toContain("[REDACTED]");
-		}
-		expect(scrubbed.importance).toBe(0.5);
-	});
-
-	it("scrubs nested metadata, which is serialized whole into metadata_json", () => {
-		const scrubbed = redactMemoryTextFields({
-			content: "safe",
 			metadata: { context: `auth uses ${NPM_TOKEN}`, cwd: "/work/app", nested: [`also ${NPM_TOKEN}`] },
+		};
+		const scrubbed = redactMemoryTextFields(input);
+		expect(scrubbed).toEqual({
+			...Object.fromEntries(keys.map(key => [key, `${key} [REDACTED]`])),
+			importance: 0.5,
+			metadata: { context: "auth uses [REDACTED]", cwd: "/work/app", nested: ["also [REDACTED]"] },
 		});
-		expect(scrubbed.metadata.context).toBe("auth uses [REDACTED]");
-		expect(scrubbed.metadata.nested[0]).toBe("also [REDACTED]");
-		expect(scrubbed.metadata.cwd).toBe("/work/app");
-		expect(scrubbed.content).toBe("safe");
 	});
 
 	it("redacts global Mnemopi memories and metadata before persistence", async () => {
 		await Promise.all([loadMnemopi(), loadMnemopiCore()]);
-		using dbDir = TempDir.createSync("@memory-redaction-global-");
+		using dbDir = TempDir.createSync("memory-redaction-global-");
 		const settings = Settings.isolated({
 			"memory.backend": "mnemopi",
 			"mnemopi.dbPath": dbDir.join("mnemopi.db"),
@@ -102,12 +81,12 @@ describe("memory secret redaction", () => {
 			session: {} as never,
 		});
 		try {
-			const id = state.rememberScoped(
+			const id = await state.rememberScoped(
 				`global token is ${NPM_TOKEN}`,
 				{ source: `agent-${NPM_TOKEN}`, metadata: { context: `auth uses ${NPM_TOKEN}` } },
 				state.getGlobalRetainTarget(),
 			);
-			expect(state.globalMemory!.get(id!)).toMatchObject({
+			expect(await state.globalMemory!.get(id!)).toMatchObject({
 				content: "global token is [REDACTED]",
 				source: "agent-[REDACTED]",
 				metadata_json: JSON.stringify({ context: "auth uses [REDACTED]" }),

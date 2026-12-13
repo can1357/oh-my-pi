@@ -5,11 +5,24 @@
  * resource read and change subscription runs on main.
  */
 import type { TSchema } from "@oh-my-pi/pi-ai";
-import type { MCPToolDetails } from "@oh-my-pi/pi-tui/tools/mcp";
+import type { MCPToolDetails } from "../../tools/details/mcp";
 import type { CustomTool } from "../../extensibility/custom-tools/types";
-import type { MCPManagerApi, MCPToolScope } from "../../mcp/manager";
-import type { MCPRequestOptions, MCPResource, MCPResourceReadResult, MCPResourceTemplate } from "../../mcp/types";
-import type { RemoteObject, RpcMethod } from "../rpc";
+import type {
+	MCPManagerApi,
+	MCPMountOptions,
+	MCPServerDetail,
+	MCPServerSummary,
+	MCPToolGrant,
+	MCPToolScope,
+} from "../../mcp/manager";
+import type {
+	MCPInputRequestOptions,
+	MCPResource,
+	MCPResourceReadResult,
+	MCPResourceTemplate,
+	MCPServerConfig,
+} from "../../mcp/types";
+import { type RemoteObject, remoteClass, type RpcMethod } from "../rpc";
 
 /** Remote-object kind of a main-thread `MCPManager`. */
 export const MCP_MANAGER_KIND = "mcp-manager";
@@ -29,7 +42,9 @@ export interface McpToolsReply {
 export type McpManagerProtocol = {
 	/** One scope's tools as plain cross-thread views (data + `execute` running on main), unless `knownVersion` is current. */
 	tools: RpcMethod<[knownVersion: number, scope: MCPToolScope | undefined], McpToolsReply>;
-	openToolScope: RpcMethod<[scope: MCPToolScope, seed: MCPToolScope | undefined], void>;
+	openToolScope: RpcMethod<[scope: MCPToolScope, seed: MCPToolScope | null | undefined], boolean>;
+	closeToolScope: RpcMethod<[scope: MCPToolScope], MCPToolGrant[]>;
+	grantToolScope: RpcMethod<[scope: MCPToolScope, tools: readonly MCPToolGrant[]], void>;
 	/** Attribute a tool call; the returned release is synchronous for the worker. */
 	trackToolCall: RpcMethod<[scope: MCPToolScope, toolCallId: string], () => void>;
 	/** Subscribe; the returned unsubscribe is synchronous for the worker. */
@@ -43,15 +58,44 @@ export type McpManagerProtocol = {
 	ensureServerResources: RpcMethod<[name: string], void>;
 	waitForPendingConnections: RpcMethod<[], void>;
 	readServerResource: RpcMethod<
-		[name: string, uri: string, options: MCPRequestOptions | undefined],
+		[name: string, uri: string, options: MCPInputRequestOptions | undefined],
 		MCPResourceReadResult | undefined
 	>;
 	serverInstructions: RpcMethod<[], Map<string, string>>;
 	reconcileBrowserFilter: RpcMethod<[enabled: boolean], void>;
+	mountServer: RpcMethod<
+		[name: string, config: MCPServerConfig | undefined, options: MCPMountOptions | undefined],
+		MCPServerSummary
+	>;
+	unmountServer: RpcMethod<[name: string], void>;
+	restartServer: RpcMethod<[name: string], MCPServerSummary>;
+	listServers: RpcMethod<[], MCPServerSummary[]>;
+	describeServer: RpcMethod<[name: string], MCPServerDetail | undefined>;
 };
 
 /** Worker-side proxy of one main-thread `MCPManager`. */
-export class RemoteMCPManager implements MCPManagerApi {
+export class RemoteMCPManager
+	extends remoteClass<McpManagerProtocol>()({
+		openToolScope: "callSync",
+		grantToolScope: "callSync",
+		trackToolCall: "callSync",
+		addToolsChangedListener: ["callSync", "onToolsChanged"],
+		addNotificationListener: ["callSync", "onNotification"],
+		getConnectedServers: ["callSync", "connectedServers"],
+		getServerResources: ["callSync", "serverResources"],
+		ensureServerResources: "call",
+		waitForPendingConnections: "call",
+		readServerResource: "call",
+		getServerInstructions: ["callSync", "serverInstructions"],
+		reconcileBrowserFilter: "call",
+		mountServer: "call",
+		unmountServer: "call",
+		restartServer: "call",
+		listServers: "callSync",
+		describeServer: "callSync",
+	})
+	implements MCPManagerApi
+{
 	readonly #remote: RemoteObject<McpManagerProtocol>;
 	/** Each scope's tool views at the version main last sent them; absent before the first fetch. */
 	#toolsByScope = new Map<
@@ -60,6 +104,7 @@ export class RemoteMCPManager implements MCPManagerApi {
 	>();
 
 	constructor(remote: RemoteObject<McpManagerProtocol>) {
+		super(remote);
 		this.#remote = remote;
 	}
 
@@ -72,51 +117,10 @@ export class RemoteMCPManager implements MCPManagerApi {
 		return reply.tools;
 	}
 
-	openToolScope(scope: MCPToolScope, seed?: MCPToolScope): void {
-		this.#remote.callSync("openToolScope", scope, seed);
-	}
-
-	trackToolCall(scope: MCPToolScope, toolCallId: string): () => void {
-		return this.#remote.callSync("trackToolCall", scope, toolCallId);
-	}
-
-	addToolsChangedListener(listener: () => void): () => void {
-		return this.#remote.callSync("onToolsChanged", listener);
-	}
-
-	addNotificationListener(listener: McpNotificationListener): () => void {
-		return this.#remote.callSync("onNotification", listener);
-	}
-
-	getConnectedServers(): string[] {
-		return this.#remote.callSync("connectedServers");
-	}
-
-	getServerResources(name: string): { resources: MCPResource[]; templates: MCPResourceTemplate[] } | undefined {
-		return this.#remote.callSync("serverResources", name);
-	}
-
-	ensureServerResources(name: string): Promise<void> {
-		return this.#remote.call("ensureServerResources", name);
-	}
-
-	waitForPendingConnections(): Promise<void> {
-		return this.#remote.call("waitForPendingConnections");
-	}
-
-	readServerResource(
-		name: string,
-		uri: string,
-		options?: MCPRequestOptions,
-	): Promise<MCPResourceReadResult | undefined> {
-		return this.#remote.call("readServerResource", name, uri, options);
-	}
-
-	getServerInstructions(): Map<string, string> {
-		return this.#remote.callSync("serverInstructions");
-	}
-
-	reconcileBrowserFilter(enabled: boolean): Promise<void> {
-		return this.#remote.call("reconcileBrowserFilter", enabled);
+	/** Closes the view on main and drops this worker's cached copy of it. */
+	closeToolScope(scope: MCPToolScope): MCPToolGrant[] {
+		const grants = this.#remote.callSync("closeToolScope", scope);
+		this.#toolsByScope.delete(scope);
+		return grants;
 	}
 }

@@ -12,12 +12,22 @@
 //!   - `DeepSeekV3` — `DeepSeek` V3 through V4 (identical base BPE).
 //!   - `KimiK2` — Kimi K2 through K3.
 //!   - `Glm5` — GLM-5.x exact; GLM-4.x near-exact (ID-preserving subset).
+//!   - `Qwen2` — Qwen 2 / 2.5 / 3.0 and Xiaomi `MiMo` (151k vocabulary).
+//!   - `MiniMax` — `MiniMax` Text-01 through M3.x (one tokenizer).
+//!   - `Llama4` — Llama 4 and Meta's Muse Spark, Wonder, Ember and Glimmer.
+//!   - `Gemma3` / `Gemma4` — Google's local text tokenizers for supported
+//!     Gemini models.
+//!   - `Gemini4` — Gemini 4 text, reconstructed from billed prompt counts
+//!     (approximate); no chat frame.
 //!   - `Jev` — `TypeSafe` Jev 1.13 `state` input tokens (measured
 //!     reconstruction, request frame excluded).
 //!
 //! `o200k_base` is the default. All vocabularies are zstd-embedded in the
 //! binary and decoded once on first use. Counting consumes the JS string's
-//! UTF-16 code units directly (no UTF-8 transcode on the napi crossing).
+//! UTF-16 code units directly at the napi crossing.
+//!
+//! `MessageCounter` ([`messages`]) prices whole agent messages, reading each
+//! string straight off the message object.
 
 use napi::{
 	JsString,
@@ -28,6 +38,10 @@ use omp_shell::rayon_global_pool_available;
 use rayon::prelude::*;
 
 use crate::{js, utok};
+
+mod json;
+mod messages;
+mod walk;
 
 /// Tokenizer encoding to use.
 #[napi(string_enum)]
@@ -52,6 +66,19 @@ pub enum Encoding {
 	KimiK2,
 	/// GLM-5.x exact; GLM-4.x near-exact.
 	Glm5,
+	/// Qwen 2 / 2.5 / 3.0 and Xiaomi `MiMo` (151k vocabulary).
+	Qwen2,
+	/// `MiniMax` Text-01 … M3.x.
+	MiniMax,
+	/// Llama 4 and Meta's Muse Spark, Wonder, Ember and Glimmer.
+	Llama4,
+	/// Gemma 3 `SentencePiece` (supported Gemini 2.x and 3.0 models).
+	Gemma3,
+	/// Gemma 4 E4B (supported Gemini 3.1 and 3.5 models, not Gemini 4).
+	Gemma4,
+	/// Gemini 4 Argon / Hydrogen / Carbon / Neon, approximate: reconstructed
+	/// from billed counts, not Google's tokenizer.
+	Gemini4,
 	/// `TypeSafe` Jev 1.13 judgment `state` (request frame excluded).
 	Jev,
 }
@@ -69,6 +96,12 @@ impl Encoding {
 			Self::DeepSeekV3 => utok::Encoding::DeepSeekV3,
 			Self::KimiK2 => utok::Encoding::KimiK2,
 			Self::Glm5 => utok::Encoding::Glm5,
+			Self::Qwen2 => utok::Encoding::Qwen2,
+			Self::MiniMax => utok::Encoding::MiniMax,
+			Self::Llama4 => utok::Encoding::Llama4,
+			Self::Gemma3 => utok::Encoding::Gemma3,
+			Self::Gemma4 => utok::Encoding::Gemma4,
+			Self::Gemini4 => utok::Encoding::Gemini4,
 			Self::Jev => utok::Encoding::Jev,
 		}
 	}
@@ -81,11 +114,9 @@ impl Encoding {
 /// is available). Always returns a single token total — use this for any
 /// aggregate budget question without paying a per-element napi crossing.
 ///
-/// Measures user/model content, not wire-protocol tokens: BPE encodings
-/// use ordinary encoding (no special-token handling) and the Claude
-/// encodings count message content without the fixed per-message frame.
-/// Defaults to `o200k_base`; pass a `Claude*` encoding for exact Claude
-/// counts, or the matching family encoding for Qwen/DeepSeek/Kimi/GLM/Jev.
+/// Measures text content without adding a chat template or BOS/EOS.
+/// Defaults to `o200k_base`; pass the model's encoding for a family-specific
+/// count.
 #[napi]
 pub fn count_tokens(
 	#[napi(ts_arg_type = "string | string[]")] input: Either<JsString, Array>,
@@ -123,4 +154,20 @@ pub fn count_tokens(
 			})
 		},
 	}
+}
+
+/// UTF-16 code-unit length of the longest prefix of `input` within
+/// `max_tokens` `Jev` tokens (as `countTokens(_, Encoding.Jev)` counts),
+/// never ending on half a surrogate pair. `Jev` only.
+///
+/// Merging stops at the piece that crosses the budget; the rest of the input
+/// is still read for the NFC quick-check.
+///
+/// Slice the original JS string with `input.slice(0, len)` (or keep `input`
+/// unchanged when `len === input.length`).
+#[napi]
+pub fn truncate_to_tokens(input: JsString, max_tokens: u32) -> napi::Result<u32> {
+	let units = js::utf16(input)?;
+	let len = utok::jev::truncate_u16(&units, max_tokens);
+	u32::try_from(len).map_err(|_| napi::Error::from_reason("truncated string length exceeds u32"))
 }

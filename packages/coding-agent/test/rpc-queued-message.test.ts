@@ -17,8 +17,9 @@ describe("RPC queued-message editing", () => {
 	let client: RpcClient;
 	let directory: string;
 
-	/** `script` selects a scripted first model call; see the fixture's QUEUED_RPC_SCRIPT. */
-	function createClient(script?: "hold" | "until-steer" | "internal-steer" | "live-steer"): RpcClient {
+	/** Selects the fixture's first model call (QUEUED_RPC_SCRIPT). */
+	type FirstCallScript = "hold" | "until-steer" | "internal-steer" | "live-steer" | "paused-job";
+	function createClient(script?: FirstCallScript): RpcClient {
 		return new RpcClient({
 			command: [process.execPath, path.join(import.meta.dir, "fixtures", "queued-message-rpc-agent.ts")],
 			cwd: directory,
@@ -36,17 +37,18 @@ describe("RPC queued-message editing", () => {
 		await removeWithRetries(directory);
 	});
 
-	/** Starts the fixture under `script` with a first turn that streams until aborted. */
-	async function startStreamingTurn(script: "hold" | "internal-steer" | "live-steer" = "hold"): Promise<void> {
+	/** Wait past the loop's initial steering poll so edits target an in-flight turn. */
+	async function startStreamingTurn(script: FirstCallScript = "hold"): Promise<string> {
 		client = createClient(script);
 		await client.start();
-		const agentStarted = Promise.withResolvers<void>();
+		const turnStarted = Promise.withResolvers<void>();
 		const unsubscribe = client.onEvent(event => {
-			if (event.type === "agent_start") agentStarted.resolve();
+			if (event.type === "turn_start") turnStarted.resolve();
 		});
 		try {
-			await client.prompt("start a long turn");
-			await withTimeout(agentStarted.promise, 10_000, "First turn never started streaming");
+			const id = await client.prompt("start a long turn");
+			await withTimeout(turnStarted.promise, 10_000, "First turn never started streaming");
+			return id;
 		} finally {
 			unsubscribe();
 		}
@@ -55,20 +57,25 @@ describe("RPC queued-message editing", () => {
 	function userTexts(messages: AgentMessage[]): unknown[] {
 		return messages.filter(message => message.role === "user").map(message => message.content);
 	}
+	/** Expected `userTexts`: one text-only user turn per string. */
+	const turns = (...texts: string[]) => texts.map(text => [{ type: "text", text }]);
+	const abortedReply = (messages: AgentMessage[]) =>
+		messages.find(message => message.role === "assistant" && message.stopReason === "aborted");
+	const EMPTY_QUEUE = { steering: [], followUp: [], liveSteered: 0 };
 
 	test("validates removal and delivers only the surviving queued request", async () => {
-		await client.start();
+		await startStreamingTurn("until-steer");
 		await client.followUp("cancel this");
 		await client.followUp("keep this");
-		expect(await rejectionOf(client.removeQueuedMessage(null as unknown as string, "followUp"))).toMatchObject({
-			command: "remove_queued_message",
-		});
-		expect(
-			await rejectionOf(client.removeQueuedMessage("cancel this", "steer" as unknown as "steering")),
-		).toMatchObject({ command: "remove_queued_message" });
-		expect(
-			await rejectionOf(client.removeQueuedMessage("cancel this", undefined as unknown as "steering")),
-		).toMatchObject({ command: "remove_queued_message" });
+		for (const [text, queue] of [
+			[null, "followUp"],
+			["cancel this", "steer"],
+			["cancel this", undefined],
+		]) {
+			expect(
+				await rejectionOf(client.removeQueuedMessage(text as unknown as string, queue as unknown as "steering")),
+			).toMatchObject({ command: "remove_queued_message" });
+		}
 		expect(await client.removeQueuedMessage("cancel this", "steering")).toEqual({ removed: false });
 		expect(await client.removeQueuedMessage("absent", "followUp")).toEqual({ removed: false });
 		expect((await client.getState()).queuedMessageCount).toBe(2);
@@ -77,28 +84,40 @@ describe("RPC queued-message editing", () => {
 		expect(await client.removeQueuedMessage("cancel this", "followUp")).toEqual({ removed: false });
 		expect((await client.getState()).queuedMessageCount).toBe(1);
 
-		const idle = Promise.withResolvers<void>();
-		const unsubscribe = client.onEvent(event => {
-			if (event.type === "agent_end") idle.resolve();
-		});
-		try {
-			await client.prompt("resume");
-			await withTimeout(idle.promise, 10_000, "Surviving RPC message did not finish");
-		} finally {
-			unsubscribe();
-		}
+		// Release the model call; the loop delivers steering first, then the surviving follow-up.
+		await client.steer("resume");
+		await client.waitForSettled(10_000);
 
 		expect(await client.removeQueuedMessage("keep this", "followUp")).toEqual({ removed: false });
 		expect((await client.getState()).queuedMessageCount).toBe(0);
-		const messages = await client.getMessages();
-		expect(messages.filter(message => message.role === "user").map(message => message.content)).toEqual([
-			[{ type: "text", text: "resume" }],
-			[{ type: "text", text: "keep this" }],
-		]);
+		expect(userTexts(await client.getMessages())).toEqual(turns("start a long turn", "resume", "keep this"));
+	}, 30_000);
+
+	test("a busy clear leaves earlier queued input intact", async () => {
+		await startStreamingTurn();
+		const [, error] = await Promise.all([client.followUp("keep this"), rejectionOf(client.clearContext())]);
+		expect(error).toMatchObject({ command: "clear_context", code: "session_busy" });
+		expect((await client.getState()).queuedMessages.followUp).toEqual(["keep this"]);
+	}, 30_000);
+
+	test("clear publishes settlement when a background job was holding a paused run open", async () => {
+		client = createClient("paused-job");
+		await client.start();
+		await client.promptAndWait("finish this turn");
+		expect((await client.getState()).isSettled).toBe(false);
+		const settled = Promise.withResolvers<void>();
+		const unsubscribe = client.onSessionSettled(settled.resolve);
+		try {
+			await client.clearContext();
+			await withTimeout(settled.promise, 10_000, "clear did not settle the paused run");
+			expect((await client.getState()).isSettled).toBe(true);
+		} finally {
+			unsubscribe();
+		}
 	}, 30_000);
 
 	test("returns the removed message's images so the client can restore its draft", async () => {
-		await client.start();
+		await startStreamingTurn();
 		const image = { type: "image" as const, mimeType: "image/png", data: "AAAA" };
 		await client.followUp("with image", [image]);
 		expect(await client.removeQueuedMessage("with image", "followUp")).toEqual({ removed: true, images: [image] });
@@ -121,7 +140,7 @@ describe("RPC queued-message editing", () => {
 	});
 
 	test("queue_update mirrors get_state.queuedMessages, matches the removal invariant, and never repeats", async () => {
-		await client.start();
+		await startStreamingTurn("until-steer");
 
 		const updates: Array<{ steering: string[]; followUp: string[]; liveSteered: number }> = [];
 		const unsubscribe = client.onSessionEvent(event => {
@@ -139,38 +158,28 @@ describe("RPC queued-message editing", () => {
 			expect(updates.at(-1)?.followUp).toEqual(["second"]);
 			expect((await client.getState()).queuedMessages).toEqual(updates.at(-1)!);
 
-			// Snapshot-string-removal invariant: every chip string in a snapshot,
-			// passed back verbatim to remove_queued_message with its queue, removes
-			// that message.
+			// Snapshot-string-removal invariant: every chip string in a snapshot, passed back
+			// verbatim to remove_queued_message with its queue, removes that message.
 			const snapshot = (await client.getState()).queuedMessages;
-			for (const text of snapshot.steering) {
-				expect(await client.removeQueuedMessage(text, "steering")).toEqual({ removed: true });
+			for (const queue of ["steering", "followUp"] as const) {
+				for (const text of snapshot[queue]) {
+					expect(await client.removeQueuedMessage(text, queue)).toEqual({ removed: true });
+				}
 			}
-			for (const text of snapshot.followUp) {
-				expect(await client.removeQueuedMessage(text, "followUp")).toEqual({ removed: true });
-			}
-			expect(updates.at(-1)).toEqual({ steering: [], followUp: [], liveSteered: 0 });
-			expect((await client.getState()).queuedMessages).toEqual({ steering: [], followUp: [], liveSteered: 0 });
+			expect(updates.at(-1)).toEqual(EMPTY_QUEUE);
+			expect((await client.getState()).queuedMessages).toEqual(EMPTY_QUEUE);
 
 			// Requeue and let delivery (the next turn dequeuing it) drain the queue.
 			await client.followUp("delivered");
 			expect(updates.at(-1)?.followUp).toEqual(["delivered"]);
 
-			const idle = Promise.withResolvers<void>();
-			const unsubscribeIdle = client.onEvent(event => {
-				if (event.type === "agent_end") idle.resolve();
-			});
-			try {
-				await client.prompt("go");
-				await withTimeout(idle.promise, 10_000, "Turn did not finish");
-			} finally {
-				unsubscribeIdle();
-			}
-			expect(updates.at(-1)).toEqual({ steering: [], followUp: [], liveSteered: 0 });
-			expect((await client.getState()).queuedMessages).toEqual({ steering: [], followUp: [], liveSteered: 0 });
+			await client.steer("go");
+			await client.waitForSettled(10_000);
+			expect(userTexts(await client.getMessages()).at(-1)).toEqual([{ type: "text", text: "delivered" }]);
+			expect(updates.at(-1)).toEqual(EMPTY_QUEUE);
+			expect((await client.getState()).queuedMessages).toEqual(EMPTY_QUEUE);
 
-			// No duplicate identical consecutive events: every emitted snapshot
-			// differs from the one immediately before it.
+			// No duplicate identical consecutive events.
 			for (let i = 1; i < updates.length; i++) {
 				expect(updates[i]).not.toEqual(updates[i - 1]);
 			}
@@ -180,7 +189,7 @@ describe("RPC queued-message editing", () => {
 	}, 30_000);
 
 	test("rejects malformed promotion, preserves missing targets, and promotes without duplicate delivery", async () => {
-		await client.start();
+		await startStreamingTurn("until-steer");
 		await client.followUp("queued request");
 		expect(await rejectionOf(client.promoteQueuedMessage(null as unknown as string))).toMatchObject({
 			command: "promote_queued_message",
@@ -188,29 +197,17 @@ describe("RPC queued-message editing", () => {
 		expect(await client.promoteQueuedMessage("missing")).toEqual({ promoted: false });
 		expect((await client.getState()).queuedMessageCount).toBe(1);
 
-		const idle = Promise.withResolvers<void>();
-		const unsubscribe = client.onEvent(event => {
-			if (event.type === "agent_end") idle.resolve();
-		});
-		try {
-			expect(await client.promoteQueuedMessage("queued request")).toEqual({ promoted: true });
-			await withTimeout(idle.promise, 10_000, "Promoted RPC message did not finish");
-		} finally {
-			unsubscribe();
-		}
+		expect(await client.promoteQueuedMessage("queued request")).toEqual({ promoted: true });
+		await client.waitForSettled(10_000);
 
 		expect(await client.promoteQueuedMessage("queued request")).toEqual({ promoted: false });
 		expect((await client.getState()).queuedMessageCount).toBe(0);
-		const messages = await client.getMessages();
-		expect(messages.filter(message => message.role === "user").map(message => message.content)).toEqual([
-			[{ type: "text", text: "queued request" }],
-		]);
+		expect(userTexts(await client.getMessages())).toEqual(turns("start a long turn", "queued request"));
 	}, 30_000);
 
 	test("acknowledges a queued streaming prompt only once it is admitted, so an immediate promote succeeds", async () => {
-		// 1x1 PNG. Below resizeImage's 200px minimum, so normalizeImagesForModel
-		// does real native resize/encode work — the async gap between the old
-		// (pre-fix) immediate ack and actual queue admission.
+		// 1x1 PNG below resizeImage's 200px minimum: normalizeImagesForModel does real native
+		// resize/encode work, the async gap between the old immediate ack and queue admission.
 		const image = {
 			type: "image" as const,
 			mimeType: "image/png",
@@ -218,13 +215,7 @@ describe("RPC queued-message editing", () => {
 		};
 
 		// The first turn streams until the promoted steer is queued.
-		client = createClient("until-steer");
-		await client.start();
-
-		const agentStarted = Promise.withResolvers<void>();
-		const unsubscribe = client.onEvent(event => {
-			if (event.type === "agent_start") agentStarted.resolve();
-		});
+		const firstId = await startStreamingTurn("until-steer");
 		const results: RpcPromptResultFrame[] = [];
 		const bothReported = Promise.withResolvers<void>();
 		const unsubscribeResults = client.onPromptResult(result => {
@@ -232,9 +223,6 @@ describe("RPC queued-message editing", () => {
 			if (results.length === 2) bothReported.resolve();
 		});
 		try {
-			const firstId = await client.prompt("start a long turn");
-			await withTimeout(agentStarted.promise, 10_000, "First turn never started streaming");
-
 			const queuedId = await client.prompt("queued with image", [image], "followUp");
 			expect(await client.promoteQueuedMessage("queued with image")).toEqual({ promoted: true });
 
@@ -248,7 +236,6 @@ describe("RPC queued-message editing", () => {
 			}
 		} finally {
 			unsubscribeResults();
-			unsubscribe();
 		}
 	}, 30_000);
 
@@ -285,10 +272,7 @@ describe("RPC queued-message editing", () => {
 			return client.getMessages();
 		}
 
-		const expectedUserTurns = [
-			[{ type: "text", text: "start a long turn" }],
-			[{ type: "text", text: "after abort" }],
-		];
+		const expectedUserTurns = turns("start a long turn", "after abort");
 
 		test("returns queued steering and follow-ups, interrupts as the user, and runs none of them after", async () => {
 			await startStreamingTurn();
@@ -296,16 +280,14 @@ describe("RPC queued-message editing", () => {
 			await client.followUp("queued follow-up");
 
 			expect(await client.abortAndRestoreQueue()).toEqual({
-				steering: [{ text: "queued steer" }],
-				followUp: [{ text: "queued follow-up" }],
+				steering: [{ text: "queued steer", richText: ["queued steer"] }],
+				followUp: [{ text: "queued follow-up", richText: ["queued follow-up"] }],
 			});
 			expect((await client.getState()).queuedMessageCount).toBe(0);
 			const messages = await transcriptAfterNextPrompt();
 			expect(userTexts(messages)).toEqual(expectedUserTurns);
 			// The transcript marks the stop as a deliberate user interrupt, as TUI Esc does.
-			expect(
-				messages.find(message => message.role === "assistant" && message.stopReason === "aborted"),
-			).toMatchObject({ errorMessage: USER_INTERRUPT_LABEL });
+			expect(abortedReply(messages)).toMatchObject({ errorMessage: USER_INTERRUPT_LABEL });
 		}, 30_000);
 
 		test("records a queued non-user steer without returning or running it", async () => {
@@ -313,7 +295,10 @@ describe("RPC queued-message editing", () => {
 			await untilState(state => state.queuedMessageCount === 1, "Internal steer was never queued");
 			await client.steer("queued steer");
 
-			expect(await client.abortAndRestoreQueue()).toEqual({ steering: [{ text: "queued steer" }], followUp: [] });
+			expect(await client.abortAndRestoreQueue()).toEqual({
+				steering: [{ text: "queued steer", richText: ["queued steer"] }],
+				followUp: [],
+			});
 			expect((await client.getState()).queuedMessageCount).toBe(0);
 			const messages = await transcriptAfterNextPrompt();
 			// Not handed back for the editor and not lost: recorded once after the aborted reply,
@@ -321,9 +306,7 @@ describe("RPC queued-message editing", () => {
 			const custom = messages.filter(message => message.role === "custom");
 			expect(custom).toMatchObject([{ customType: "test-internal-steer", content: "internal steer" }]);
 			const steerIndex = messages.indexOf(custom[0]!);
-			expect(steerIndex).toBeGreaterThan(
-				messages.findIndex(message => message.role === "assistant" && message.stopReason === "aborted"),
-			);
+			expect(steerIndex).toBeGreaterThan(messages.indexOf(abortedReply(messages)!));
 			expect(steerIndex).toBeLessThan(
 				messages.findIndex(
 					message => message.role === "user" && JSON.stringify(message.content).includes("after abort"),
@@ -342,7 +325,10 @@ describe("RPC queued-message editing", () => {
 				"Provider never claimed the steer",
 			);
 
-			expect(await client.abortAndRestoreQueue()).toEqual({ steering: [{ text: "live steer" }], followUp: [] });
+			expect(await client.abortAndRestoreQueue()).toEqual({
+				steering: [{ text: "live steer", richText: ["live steer"] }],
+				followUp: [],
+			});
 			expect(userTexts(await transcriptAfterNextPrompt())).toEqual(expectedUserTurns);
 		}, 30_000);
 
@@ -453,13 +439,8 @@ describe("RPC queued-message editing", () => {
 			await client.steer("queued steer");
 			expect(await client.abortAndDeliverQueue()).toBe(true);
 			const messages = await untilContinued();
-			expect(userTexts(messages)).toEqual([
-				[{ type: "text", text: "start a long turn" }],
-				[{ type: "text", text: "queued steer" }],
-			]);
-			expect(
-				messages.find(message => message.role === "assistant" && message.stopReason === "aborted"),
-			).toMatchObject({ errorMessage: USER_INTERRUPT_LABEL });
+			expect(userTexts(messages)).toEqual(turns("start a long turn", "queued steer"));
+			expect(abortedReply(messages)).toMatchObject({ errorMessage: USER_INTERRUPT_LABEL });
 		}, 30_000);
 
 		test("resume delivers a prompt sent just before it instead of the continue directive", async () => {
@@ -467,10 +448,7 @@ describe("RPC queued-message editing", () => {
 			const steered = client.prompt("late steer", undefined, "steer");
 			await client.resume();
 			await steered;
-			expect(userTexts(await untilContinued())).toEqual([
-				[{ type: "text", text: "start a long turn" }],
-				[{ type: "text", text: "late steer" }],
-			]);
+			expect(userTexts(await untilContinued())).toEqual(turns("start a long turn", "late steer"));
 		}, 30_000);
 
 		test("resume interrupts a run with nothing queued and continues it, and refuses an empty session", async () => {
@@ -481,7 +459,135 @@ describe("RPC queued-message editing", () => {
 			await startStreamingTurn();
 			await client.resume();
 			// Interrupted before any output, the prompt runs again as is: no second user turn.
-			expect(userTexts(await untilContinued())).toEqual([[{ type: "text", text: "start a long turn" }]]);
+			expect(userTexts(await untilContinued())).toEqual(turns("start a long turn"));
+		}, 30_000);
+	});
+
+	describe("prompt_result with input left queued", () => {
+		type Frame = RpcPromptResultFrame | { type: "session_settled" };
+		const FOLLOW_UP = "keep me queued";
+		const QUEUED = "queued own";
+		const SKILL = "/skill:reviewer go";
+
+		/** Records `prompt_result` and `session_settled` frames in arrival order, for the rest of the test. */
+		function recordFrames() {
+			const frames: Frame[] = [];
+			let arrival = Promise.withResolvers<void>();
+			const record = (frame: Frame) => {
+				frames.push(frame);
+				arrival.resolve();
+				arrival = Promise.withResolvers<void>();
+			};
+			client.onPromptResult(record);
+			client.onSessionSettled(() => record({ type: "session_settled" }));
+			const isResultOf = (id: string) => (frame: Frame) => frame.type === "prompt_result" && frame.id === id;
+			return {
+				resultsOf: (id: string) => frames.filter(isResultOf(id)),
+				/** Waits up to `ms` for the first `prompt_result` of `id`. */
+				untilResult: (id: string, ms: number) =>
+					withTimeout(
+						(async () => {
+							while (!frames.some(isResultOf(id))) await arrival.promise;
+						})(),
+						ms,
+						`No prompt_result for ${id} within ${ms} ms`,
+					),
+				/** Whether a `session_settled` arrived before the first `prompt_result` of `id`. */
+				settledBefore: (id: string) =>
+					frames.slice(0, frames.findIndex(isResultOf(id))).some(frame => frame.type === "session_settled"),
+			};
+		}
+
+		/** Shared steps: P's run streams, `queue` puts one message behind it, and `abort` ends that run
+		 *  while holding the message on the queue. */
+		async function abortHolding<T>(queue: () => Promise<T>) {
+			const promptId = await startStreamingTurn("hold");
+			const frames = recordFrames();
+			const queued = await queue();
+			await client.abort();
+			expect((await client.getState()).queuedMessageCount).toBe(1);
+			return { promptId, queued, frames };
+		}
+
+		// A regression leaves the aborted prompt's result owed, so a host awaiting it hangs.
+		test.each<[string, () => Promise<unknown>, unknown]>([
+			["remove_queued_message", () => client.removeQueuedMessage(FOLLOW_UP, "followUp"), { removed: true }],
+			[
+				"abort_and_restore_queue",
+				() => client.abortAndRestoreQueue(),
+				{ steering: [], followUp: [{ text: FOLLOW_UP, richText: [FOLLOW_UP] }] },
+			],
+		])(
+			"reports an aborted prompt at its own run's end, before %s takes back the follow-up the abort held",
+			async (_command, takeBack, takenBack) => {
+				const { promptId, frames } = await abortHolding(() => client.followUp(FOLLOW_UP));
+				await frames.untilResult(promptId, 2_000);
+				expect(frames.resultsOf(promptId)).toMatchObject([
+					{ status: "aborted", agentInvoked: true, sessionSettled: false },
+				]);
+
+				expect(await takeBack()).toEqual(takenBack);
+				await client.getState();
+				expect(frames.resultsOf(promptId)).toHaveLength(1);
+				expect(frames.settledBefore(promptId)).toBe(false);
+			},
+			30_000,
+		);
+
+		test("gives an aborted prompt its own run's outcome, not that of the run resume starts for the held follow-up", async () => {
+			const { promptId, frames } = await abortHolding(() => client.followUp(FOLLOW_UP));
+			await client.resume();
+			await client.waitForSettled(10_000);
+			expect(frames.resultsOf(promptId)).toMatchObject([{ status: "aborted", agentInvoked: true }]);
+			expect(userTexts(await client.getMessages()).at(-1)).toEqual([{ type: "text", text: FOLLOW_UP }]);
+		}, 30_000);
+
+		// A regression leaves the queued prompt's result owed, so a host awaiting it hangs.
+		test.each<[string, () => Promise<unknown>, unknown]>([
+			["remove_queued_message", () => client.removeQueuedMessage(QUEUED, "followUp"), { removed: true }],
+			[
+				"abort_and_restore_queue",
+				() => client.abortAndRestoreQueue(),
+				{ steering: [], followUp: [{ text: QUEUED, richText: [QUEUED] }] },
+			],
+		])(
+			"reports a queued prompt aborted once %s takes back its message, which the abort held",
+			async (_command, takeBack, takenBack) => {
+				const { queued: qId, frames } = await abortHolding(() => client.prompt(QUEUED, undefined, "followUp"));
+				expect(frames.resultsOf(qId)).toEqual([]);
+
+				expect(await takeBack()).toEqual(takenBack);
+				await frames.untilResult(qId, 2_000);
+				await client.getState();
+				expect(frames.resultsOf(qId)).toMatchObject([{ status: "aborted", agentInvoked: true }]);
+				expect(frames.settledBefore(qId)).toBe(false);
+			},
+			30_000,
+		);
+
+		// A regression leaves the queued skill prompt's result owed, so a host awaiting it hangs.
+		test("reports a queued /skill: prompt aborted once remove_queued_message takes back its message, which the abort held", async () => {
+			const { queued: skillId, frames } = await abortHolding(() => client.prompt(SKILL, undefined, "followUp"));
+			expect(frames.resultsOf(skillId)).toEqual([]);
+
+			expect(await client.removeQueuedMessage(SKILL, "followUp")).toEqual({ removed: true });
+			await frames.untilResult(skillId, 2_000);
+			await client.getState();
+			expect(frames.resultsOf(skillId)).toMatchObject([{ status: "aborted", agentInvoked: true }]);
+			expect(frames.settledBefore(skillId)).toBe(false);
+		}, 30_000);
+
+		test("reports a queued prompt aborted when the host removes its message during the live run, not that run's outcome", async () => {
+			const promptId = await startStreamingTurn("until-steer");
+			const frames = recordFrames();
+			const qId = await client.prompt(QUEUED, undefined, "followUp");
+			expect(await client.removeQueuedMessage(QUEUED, "followUp")).toEqual({ removed: true });
+			// The steer releases the held model call; the run then takes it and ends.
+			await client.steer("go");
+			await client.waitForSettled(10_000);
+			await frames.untilResult(promptId, 10_000);
+			expect(frames.resultsOf(qId)).toMatchObject([{ status: "aborted", agentInvoked: true }]);
+			expect(frames.resultsOf(promptId)).toMatchObject([{ status: "completed" }]);
 		}, 30_000);
 	});
 });

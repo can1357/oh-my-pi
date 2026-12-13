@@ -25,7 +25,7 @@ use crate::bash::{
 	event::{Event, NodeRef},
 	fd::FdRef,
 	fs::{File, Fs, OpenFlags},
-	ids::{CmdTag, IntrinsicId, JobId, ModeId, NativeRef, ToolRef, Vpid},
+	ids::{CmdTag, IntrinsicId, JobId, JobToken, ModeId, NativeRef, RunId, ToolRef, Vpid},
 	signal::{SigSet, Signal},
 };
 
@@ -75,6 +75,13 @@ pub trait Host {
 	/// bash). When `PATH` has no such program, the host's command runs after
 	/// all. `false` (the default): the host's command always wins.
 	fn defers_to_path(&mut self, _name: &BStr, _argv: &[BString]) -> bool {
+		false
+	}
+	/// Whether an in-process command should give an executable of the same
+	/// name on `PATH` precedence when it is the sole command of a background
+	/// job. This lets `$!` name a process OS tools can inspect or signal.
+	/// Without an executable, the original command still runs.
+	fn prefers_background_program(&mut self, _name: &BStr, _resolved: &Resolved) -> bool {
 		false
 	}
 	/// Whether the host's command `name` (a bare name, no slash) comes before
@@ -259,9 +266,25 @@ pub trait Host {
 	/// Only the engine's own pipes are offered: an external's output still
 	/// reaches a tapped pipe through the host's pump, but a pipe the host
 	/// itself connects is not seen.
-	fn pipe_tap(&mut self) -> Option<Arc<dyn PipeTap>> {
+	fn pipe_tap(&mut self, _unit: Option<JobToken>) -> Option<Arc<dyn PipeTap>> {
 		None
 	}
+	/// Admit one background command before its vproc first runs.
+	fn unit_started(&mut self, _unit: &UnitStart<'_>) -> UnitAdmission {
+		UnitAdmission::Untracked
+	}
+	/// Metadata resolved after admission: job-table number, external `$!`, or
+	/// detach.
+	fn unit_identified(
+		&mut self,
+		_token: JobToken,
+		_number: Option<u32>,
+		_pid: Option<u32>,
+		_detached: bool,
+	) {
+	}
+	/// The command vproc ended (including compound commands and disowned jobs).
+	fn unit_ended(&mut self, _token: JobToken, _status: i32) {}
 	/// Observe an event, synchronously at a safepoint.
 	///
 	/// Must not re-enter the [`Shell`](crate::bash::Shell). The event borrows
@@ -343,6 +366,10 @@ pub struct Invocation<'a> {
 	pub vpid:      Vpid,
 	/// File-creation mask: the shell's `umask`.
 	pub umask:     u32,
+	/// Arguments that are job specs (`%1`, `%%`, `%name`) naming a job of the
+	/// invoking shell that runs a program, each with that program's OS pid:
+	/// what `jobs -x` would put in their place. Empty when none is.
+	pub jobs:      &'a [(BString, u32)],
 }
 
 /// A native command running on host threads or inline.
@@ -496,6 +523,36 @@ pub struct Lineage {
 	/// (shell teardown); it still delivers [`ExtProc::signal`], which the
 	/// engine sends only for signals aimed at the tree (`kill`).
 	pub detached: bool,
+	/// Nearest observed background command. Never part of a restored shell
+	/// image.
+	#[serde(skip)]
+	pub unit:     Option<JobToken>,
+}
+
+/// A background command about to start.
+pub struct UnitStart<'a> {
+	pub parent:   Option<JobToken>,
+	pub run:      RunId,
+	pub vpid:     Vpid,
+	pub job:      JobId,
+	pub text:     &'a BStr,
+	pub detached: bool,
+	pub std_out:  bool,
+	pub std_err:  bool,
+}
+
+/// Replacements for inherited output descriptors.
+pub struct UnitIo {
+	pub stdout: Option<Box<dyn File>>,
+	pub stderr: Option<Box<dyn File>>,
+}
+
+/// Admission happens before job-table insertion, `$!` changes or external
+/// spawn.
+pub enum UnitAdmission {
+	Untracked,
+	Tracked { token: JobToken, io: UnitIo },
+	Refused { message: BString },
 }
 
 /// CPU times of [`Host::cpu_times`], in nanoseconds.
@@ -509,6 +566,73 @@ pub struct CpuTimes {
 	pub child_user_ns: u64,
 	/// System time of waited-for children.
 	pub child_sys_ns:  u64,
+}
+
+/// Resource usage of exited externals ([`ExtProc::usage`]); a vproc sums
+/// those it waited for and those of its ended descendants (what `time -l`
+/// reports). Counts a host cannot measure stay 0.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProcUsage {
+	/// User CPU time, in nanoseconds.
+	pub user_ns:              u64,
+	/// System CPU time, in nanoseconds.
+	pub sys_ns:               u64,
+	/// Largest resident set size of any one process, in bytes.
+	pub max_rss:              u64,
+	/// Page faults served without I/O (page reclaims).
+	pub minor_faults:         u64,
+	/// Page faults that needed I/O.
+	pub major_faults:         u64,
+	/// Times a process was swapped out.
+	pub swaps:                u64,
+	/// Block input operations.
+	pub block_in:             u64,
+	/// Block output operations.
+	pub block_out:            u64,
+	/// IPC messages sent.
+	pub msgs_sent:            u64,
+	/// IPC messages received.
+	pub msgs_received:        u64,
+	/// Signals received.
+	pub signals:              u64,
+	/// Voluntary context switches.
+	pub voluntary_switches:   u64,
+	/// Involuntary context switches.
+	pub involuntary_switches: u64,
+	/// Instructions retired (macOS).
+	pub instructions:         u64,
+	/// CPU cycles elapsed (macOS).
+	pub cycles:               u64,
+	/// Largest lifetime peak memory footprint of any one process, in bytes
+	/// (macOS).
+	pub peak_footprint:       u64,
+}
+
+impl ProcUsage {
+	/// Count `other` in too: counts add up, the two peaks keep the larger,
+	/// as a kernel folds a reaped child's usage into its parent's.
+	pub const fn add(&mut self, other: &Self) {
+		self.user_ns += other.user_ns;
+		self.sys_ns += other.sys_ns;
+		if other.max_rss > self.max_rss {
+			self.max_rss = other.max_rss;
+		}
+		self.minor_faults += other.minor_faults;
+		self.major_faults += other.major_faults;
+		self.swaps += other.swaps;
+		self.block_in += other.block_in;
+		self.block_out += other.block_out;
+		self.msgs_sent += other.msgs_sent;
+		self.msgs_received += other.msgs_received;
+		self.signals += other.signals;
+		self.voluntary_switches += other.voluntary_switches;
+		self.involuntary_switches += other.involuntary_switches;
+		self.instructions += other.instructions;
+		self.cycles += other.cycles;
+		if other.peak_footprint > self.peak_footprint {
+			self.peak_footprint = other.peak_footprint;
+		}
+	}
 }
 
 /// One login session of the system's utmpx database ([`Host::logins`]).
@@ -640,12 +764,22 @@ pub trait ExtProc: Send {
 	fn pgid(&self) -> Option<u32> {
 		None
 	}
+	/// Explicit cancellation takes custody even of a detached program: if
+	/// the VM unwinds its frame before it exits, finish TERM/KILL on drop.
+	fn take_custody(&mut self) {}
 	/// Signal the process group (Unix) or Job Object (Windows).
 	fn signal(&mut self, sig: Signal) -> io::Result<()>;
 	/// Stop the process group (job pause).
 	fn stop(&mut self) -> io::Result<()>;
 	/// Continue after [`ExtProc::stop`].
 	fn cont(&mut self) -> io::Result<()>;
+	/// Resource usage of the exited process, reaping it now: the engine asks
+	/// once, after [`ExtProc::poll_wait`] or [`ExtProc::poll_event`] reported
+	/// the exit and right before it drops the process. `None` while it runs
+	/// or when the host measures nothing (the default).
+	fn usage(&mut self) -> Option<ProcUsage> {
+		None
+	}
 }
 
 /// Where the writer of a tapped stream is in the script: the pipeline stage
@@ -678,7 +812,7 @@ pub trait PipeTap: Send + Sync {
 	/// mirror: a tap that wants it reads the file. Not told of a `{var}` fd's
 	/// file, nor of one a spawned process opens itself
 	/// ([`SpawnSpec::redirs`]).
-	fn file(&self, _command: TapSite<'_>, _path: &BStr) {}
+	fn file(&self, _command: TapSite<'_>, _path: &BStr, _append: bool) {}
 }
 
 /// Receives the bytes crossing one tapped pipe.

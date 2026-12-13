@@ -9,6 +9,7 @@
  */
 import * as path from "node:path";
 import * as url from "node:url";
+import { type } from "@oh-my-pi/omptype";
 import { getProjectDir, isRecord, logger, untilAborted, withTimeout } from "@oh-my-pi/pi-utils";
 import { workerEnvFromParent } from "../subprocess/worker-client";
 import { MCPTransportError } from "./errors";
@@ -24,6 +25,9 @@ import { HostLink, type HostLinkReattach } from "./link";
 import {
 	MCP_SUBSCRIPTION_ACKNOWLEDGED,
 	type MCPDiscoverResult,
+	MCP_ASK_CAPABILITIES,
+	type MCPAskMethod,
+	MCPElicitRequest,
 	MCPErrorCode,
 	type MCPInputRequiredResult,
 	MCPMeta,
@@ -35,9 +39,10 @@ import { describeMCPTimeout, isMCPTimeoutEnabled, resolveMCPTimeoutMs } from "./
 import type {
 	MCPGetPromptResult,
 	MCPImplementation,
+	MCPInputRequestOptions,
 	MCPPrompt,
 	MCPPromptsListResult,
-	MCPRequestOptions,
+	MCPClientCapabilities,
 	MCPResource,
 	MCPResourceReadResult,
 	MCPResourcesListResult,
@@ -538,22 +543,45 @@ async function listAll<R extends { nextCursor?: string }, T>(
 	return all;
 }
 
+/** Answers one `input_required` ask from its params. */
+type AskResolver = (params: unknown) => unknown;
+
+/** The asks a request can answer, by method: roots always, form elicitations only when `options.elicit` can ask the user. */
+function askResolvers(
+	connection: MCPServerConnection,
+	method: string,
+	options: MCPInputRequestOptions | undefined,
+): Partial<Record<MCPAskMethod, AskResolver>> {
+	const roots: AskResolver = () => ({ roots: connection.roots?.() ?? projectRoots(getProjectDir()) });
+	const elicit = options?.elicit;
+	if (!elicit) return { "roots/list": roots };
+	return {
+		"roots/list": roots,
+		"elicitation/create": params =>
+			elicit(connection.name, elicitRequestOf(connection, method, params), options?.signal),
+	};
+}
+
 /**
- * Send a request a server may answer with `input_required`, supplying the
- * input and retrying until the result is complete. Roots are the only input
- * omp declares, so they are the only one it supplies.
+ * Send a request a server may answer with `input_required`, answering its
+ * asks and retrying until the result is complete. The request declares the
+ * capabilities of exactly the asks it can answer (see {@link askResolvers}).
  *
- * @throws when the server asks for anything else, sends an empty ask, or keeps asking past {@link MCP_MAX_ROUND_TRIPS} round trips.
+ * @throws when the server asks for anything else, sends an empty or malformed ask, or keeps asking past {@link MCP_MAX_ROUND_TRIPS} round trips; the abort reason when `options.signal` aborts while the user is asked.
  */
 async function requestWithInput<T>(
 	connection: MCPServerConnection,
 	method: string,
 	params: Record<string, unknown>,
-	options: MCPRequestOptions | undefined,
+	options: MCPInputRequestOptions | undefined,
 ): Promise<T> {
+	const resolvers = askResolvers(connection, method, options);
+	const capabilities: MCPClientCapabilities = {};
+	for (const ask of Object.keys(resolvers) as MCPAskMethod[]) Object.assign(capabilities, MCP_ASK_CAPABILITIES[ask]);
+	const requestOptions = { ...options, capabilities };
 	let attempt = params;
 	for (let round = 0; round < MCP_MAX_ROUND_TRIPS; round++) {
-		const result = await connection.transport.request<T | MCPInputRequiredResult>(method, attempt, options);
+		const result = await connection.transport.request<T | MCPInputRequiredResult>(method, attempt, requestOptions);
 		if (resultTypeOf(result) === "complete") return result as T;
 		const { inputRequests, requestState } = result as MCPInputRequiredResult;
 		if (inputRequests === undefined && requestState === undefined) {
@@ -565,21 +593,49 @@ async function requestWithInput<T>(
 		if (inputRequests === undefined) continue;
 		// No prototype: a server may name an ask `__proto__`, and its answer must be a field like any other.
 		const inputResponses: Record<string, unknown> = Object.create(null);
+		// Asks are answered one after another: a user sees one question at a time.
 		for (const key in inputRequests) {
 			const ask: unknown = inputRequests[key];
 			const asked = isRecord(ask) ? ask.method : undefined;
-			if (asked !== "roots/list") {
+			const resolve =
+				typeof asked === "string" && Object.hasOwn(resolvers, asked) ? resolvers[asked as MCPAskMethod] : undefined;
+			if (!resolve) {
 				throw new Error(
 					`MCP server "${connection.name}" asked for unsupported input "${String(asked)}" on ${method}`,
 				);
 			}
-			inputResponses[key] = { roots: connection.roots?.() ?? projectRoots(getProjectDir()) };
+			inputResponses[key] = await resolve(isRecord(ask) ? ask.params : undefined);
 		}
 		attempt.inputResponses = inputResponses;
 	}
 	throw new Error(
 		`MCP server "${connection.name}" still asked for input on ${method} after ${MCP_MAX_ROUND_TRIPS} round trips`,
 	);
+}
+
+/**
+ * Decode the params of an `elicitation/create` ask into a form-mode request.
+ *
+ * @throws when the ask is URL mode (never declared), lacks a message, has a field form mode does not allow, or requires a field it does not define.
+ */
+function elicitRequestOf(connection: MCPServerConnection, method: string, params: unknown): MCPElicitRequest {
+	const fail = (why: string): never => {
+		throw new Error(`MCP server "${connection.name}" sent a malformed elicitation on ${method}: ${why}`);
+	};
+	const request = MCPElicitRequest(params);
+	if (request instanceof type.errors) return fail(request.summary);
+	const { properties, required } = request.requestedSchema;
+	// A required field the form never shows could never be answered.
+	const missing = required?.find(name => !Object.hasOwn(properties, name));
+	if (missing !== undefined) return fail(`it requires "${missing}", a field it does not define`);
+	// `oneOf` matches exactly one entry: a repeated choice could never be picked.
+	for (const name of Object.keys(properties)) {
+		const field = properties[name];
+		if (field.type === "string" && field.oneOf && new Set(field.oneOf.map(c => c.const)).size < field.oneOf.length) {
+			return fail(`its field "${name}" repeats a choice`);
+		}
+	}
+	return request;
 }
 
 /**
@@ -606,7 +662,7 @@ export async function callTool(
 	connection: MCPServerConnection,
 	toolName: string,
 	args: Record<string, unknown> = {},
-	options?: MCPRequestOptions,
+	options?: MCPInputRequestOptions,
 ): Promise<MCPToolCallResult> {
 	return requestWithInput<MCPToolCallResult>(connection, "tools/call", { name: toolName, arguments: args }, options);
 }
@@ -669,7 +725,7 @@ export async function listResourceTemplates(
 export async function readResource(
 	connection: MCPServerConnection,
 	uri: string,
-	options?: MCPRequestOptions,
+	options?: MCPInputRequestOptions,
 ): Promise<MCPResourceReadResult> {
 	return requestWithInput<MCPResourceReadResult>(connection, "resources/read", { uri }, options);
 }
@@ -742,7 +798,7 @@ export async function getPrompt(
 	connection: MCPServerConnection,
 	name: string,
 	args?: Record<string, string>,
-	options?: MCPRequestOptions,
+	options?: MCPInputRequestOptions,
 ): Promise<MCPGetPromptResult> {
 	const params: Record<string, unknown> = { name };
 	if (args && Object.keys(args).length > 0) params.arguments = args;

@@ -19,13 +19,10 @@
 import * as fsp from "node:fs/promises";
 import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test";
 import { generateRoomKey, importRoomKey } from "@oh-my-pi/pi-coding-agent/collab/crypto";
-import { cfgCollabDisplayName } from "@oh-my-pi/pi-coding-agent/collab/settings";
 import { CollabGuestLink } from "@oh-my-pi/pi-coding-agent/collab/guest";
 import { COLLAB_PROTO, type CollabFrame, formatCollabLink } from "@oh-my-pi/pi-coding-agent/collab/protocol";
 import { CollabSocket } from "@oh-my-pi/pi-coding-agent/collab/relay-client";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import type { InteractiveModeContext } from "@oh-my-pi/pi-coding-agent/modes/types";
-import { EventBus } from "@oh-my-pi/pi-coding-agent/utils/event-bus";
+import { guestContext } from "../helpers/tcodingagen21";
 import { installInMemoryRelay, uninstallInMemoryRelay } from "./helpers/in-memory-relay";
 
 function makeState(): Extract<CollabFrame, { t: "welcome" }>["state"] {
@@ -39,70 +36,7 @@ function makeState(): Extract<CollabFrame, { t: "welcome" }>["state"] {
 }
 
 function makeContext(setReplicaPersonaName: (name: string | null | undefined) => void) {
-	const ctx = {
-		collabGuest: undefined,
-		settings: (() => {
-			const s = Settings.isolated();
-			cfgCollabDisplayName.set(s, "");
-			return s;
-		})(),
-		sessionManager: {
-			getSessionFile: () => null,
-			getSessionName: () => "local session",
-			getCwd: () => "/local",
-		},
-		session: {
-			messages: [],
-			switchSession: () => Promise.resolve(),
-			newSession: () => Promise.resolve(),
-			setReplicaPersonaName,
-			agent: {
-				state: { model: undefined },
-				setModel: () => {},
-				setThinkingLevel: () => {},
-				setDisableReasoning: () => {},
-			},
-		},
-		statusContainer: { clear: () => {} },
-		pendingMessagesContainer: { clear: () => {} },
-		pendingShellContainer: { clear: () => {} },
-		compactionQueuedMessages: [],
-		streamingComponent: undefined,
-		streamingMessage: undefined,
-		transcriptMessageComponents: new WeakMap(),
-		pendingTools: new Map(),
-		loadingAnimation: undefined,
-		ensureLoadingAnimation: () => {},
-		autoCompactionLoader: undefined,
-		retryLoader: undefined,
-		statusLine: {
-			setCollabStatus: () => {},
-			invalidate: () => {},
-			resetActiveTime: () => {},
-			markActivityStart: () => {},
-			markActivityEnd: () => {},
-		},
-		ui: { requestRender: () => {} },
-		chatContainer: { clear: () => {}, disposeChildren: () => {} },
-		resetObserverRegistry: () => {},
-		renderInitialMessages: () => {},
-		reloadTodos: () => Promise.resolve(),
-		showStatus: () => {},
-		showError: () => {},
-		updateEditorTopBorder: () => {},
-		updateEditorBorderColor: () => {},
-		eventController: {
-			dispatchSessionEvent: () => Promise.resolve(),
-			takeDisplaceableComponents: () => [],
-			resetTranscriptAnchors: () => {},
-		},
-		syncRunningSubagentBadge: () => {},
-		setCollabGuest: (guest: InteractiveModeContext["collabGuest"]) => {
-			Object.assign(ctx, { collabGuest: guest });
-		},
-		eventBus: new EventBus(),
-	} as unknown as InteractiveModeContext;
-	return ctx;
+	return guestContext({ session: { setReplicaPersonaName } });
 }
 
 beforeEach(() => {

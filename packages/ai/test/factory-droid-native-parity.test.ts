@@ -2,9 +2,9 @@ import { describe, expect, it } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import type { Effort } from "@oh-my-pi/pi-catalog/effort";
 import { streamFactoryDroid } from "../src/providers/factory-droid";
-import type { Context, Message } from "../src/types";
+import type { AssistantMessage, Context, Message } from "../src/types";
 import corpus from "./fixtures/factory-droid-native-requests.json" with { type: "json" };
-import { factoryModel, workosJwt } from "./helpers/factory-droid";
+import { assistantTurn, factoryModel, workosJwt } from "./helpers/factory-droid";
 import {
 	mergeNativeCaptures,
 	NATIVE_CASES,
@@ -27,28 +27,13 @@ const opening: Message[] = [{ role: "user", content: "Read probe.txt.", timestam
 
 /** The follow-up history: a (thinking-led, when reasoning is on) tool call and its result. */
 function followUp(capture: NativeCapture, thinking: boolean): Message[] {
+	const content: AssistantMessage["content"] = [
+		...(thinking ? [{ type: "thinking" as const, thinking: "Read it.", thinkingSignature: "sig" }] : []),
+		{ type: "toolCall", id: "call_1", name: "Read", arguments: { path: "probe.txt" } },
+	];
 	return [
 		...opening,
-		{
-			role: "assistant",
-			content: [
-				...(thinking ? [{ type: "thinking" as const, thinking: "Read it.", thinkingSignature: "sig" }] : []),
-				{ type: "toolCall", id: "call_1", name: "Read", arguments: { path: "probe.txt" } },
-			],
-			api: "factory-droid-agent",
-			provider: "factory-droid",
-			model: capture.model,
-			usage: {
-				input: 1,
-				output: 1,
-				cacheRead: 0,
-				cacheWrite: 0,
-				totalTokens: 2,
-				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-			},
-			stopReason: "toolUse",
-			timestamp: 2,
-		},
+		{ ...assistantTurn(content, capture.model), api: "factory-droid-agent" },
 		{
 			role: "toolResult",
 			toolCallId: "call_1",

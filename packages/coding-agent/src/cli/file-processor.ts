@@ -3,11 +3,11 @@
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
-import type { ImageContent } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent } from "@oh-my-pi/pi-ai";
 import { getProjectDir, isEnoent, readImageMetadata } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { resolveReadPath } from "../tools/path-utils";
-import { formatBytes } from "@oh-my-pi/pi-tui/render/render-utils";
+import { formatBytes } from "@oh-my-pi/pi-utils";
 import { formatDimensionNote, resizeImage } from "../utils/image-resize";
 import { CONVERTIBLE_EXTENSIONS, convertFileWithMarkit } from "../utils/markit";
 import {
@@ -17,7 +17,9 @@ import {
 	probeVideo,
 	videoMimeForPath,
 } from "../utils/video";
-import { createVideoPreviewImage, isVideoPath } from "@oh-my-pi/pi-tui/prompt/video";
+import { AudioError, formatAudioDetails, prepareAudioContent } from "../utils/audio";
+import { audioMimeForPath, isAudioPath } from "../utils/audio-preview";
+import { createVideoPreviewImage, isVideoPath } from "../utils/video-preview";
 
 // Keep CLI startup responsive and avoid OOM when users pass huge files.
 // If a file exceeds these limits, we include it as a path-only <file/> block.
@@ -27,6 +29,7 @@ const MAX_CLI_IMAGE_BYTES = 25 * 1024 * 1024; // 25MB
 export interface ProcessedFiles {
 	text: string;
 	images: ImageContent[];
+	audios: AudioContent[];
 }
 
 export interface ProcessFileOptions {
@@ -39,10 +42,11 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 	const autoResizeImages = options?.autoResizeImages ?? true;
 	let text = "";
 	const images: ImageContent[] = [];
+	const audios: AudioContent[] = [];
 
 	for (const fileArg of fileArgs) {
 		// Expand and resolve path (handles ~ expansion and macOS screenshot Unicode spaces)
-		const absolutePath = path.resolve(resolveReadPath(fileArg, getProjectDir()));
+		const absolutePath = path.resolve(await resolveReadPath(fileArg, getProjectDir()));
 
 		const stat = fs.statSync(absolutePath, { throwIfNoEntry: false });
 		if (!stat) {
@@ -53,9 +57,36 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 		const imageMetadata = await readImageMetadata(absolutePath);
 		const mimeType = imageMetadata?.mimeType;
 		const ext = path.extname(absolutePath).toLowerCase();
+		if (isAudioPath(absolutePath)) {
+			try {
+				const prepared = await prepareAudioContent(absolutePath, { sourcePath: absolutePath });
+				audios.push(prepared.audio);
+				const details = formatAudioDetails(absolutePath, prepared.meta, stat.size, audioMimeForPath(absolutePath));
+				text += `<file name="${absolutePath}">\n${details}\n</file>\n`;
+			} catch (error) {
+				const reason = error instanceof AudioError ? error.message : "audio attachment failed";
+				text += `<file name="${absolutePath}">(skipped: ${reason})</file>\n`;
+			}
+			continue;
+		}
 		if (isVideoPath(absolutePath)) {
 			try {
 				const meta = await probeVideo(absolutePath);
+				if (!meta.videoCodec && meta.audioCodec) {
+					const prepared = await prepareAudioContent(absolutePath, {
+						sourcePath: absolutePath,
+						mimeType: audioMimeForPath(absolutePath),
+					});
+					audios.push(prepared.audio);
+					const details = formatAudioDetails(
+						absolutePath,
+						prepared.meta,
+						stat.size,
+						audioMimeForPath(absolutePath),
+					);
+					text += `<file name="${absolutePath}">\n${details}\n</file>\n`;
+					continue;
+				}
 				const sheet = await buildVideoContactSheetPng(absolutePath, meta);
 				let attachment: ImageContent = { type: "image", data: sheet.png.data, mimeType: sheet.png.mimeType };
 				if (autoResizeImages) {
@@ -158,5 +189,5 @@ export async function processFileArguments(fileArgs: string[], options?: Process
 		}
 	}
 
-	return { text, images };
+	return { text, images, audios };
 }

@@ -37,7 +37,9 @@ import { truncate } from "@oh-my-pi/pi-utils/format";
 import * as postmortem from "@oh-my-pi/pi-utils/postmortem";
 import { Snowflake } from "@oh-my-pi/pi-utils/snowflake";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
+import { sanitizeText } from "@oh-my-pi/pi-utils/sanitize-text";
 import backgroundMoveNote from "../../prompts/tools/computer-background-move.md" with { type: "text" };
+import openInFrontNote from "../../prompts/tools/computer-open-in-front.md" with { type: "text" };
 import { JsRuntime, type RuntimeHooks } from "../../eval/js/shared/runtime";
 import { cloneSafe, RunOutput } from "../browser/run-output";
 import {
@@ -47,11 +49,11 @@ import {
 	type WaitPredicateOptions,
 	waitForRun,
 } from "../run-scope";
-import { ToolAbortError, throwIfAborted } from "../tool-errors";
-import { ToolError } from "@oh-my-pi/pi-tui/tools/tool-errors";
+import { ToolAbortError, ToolError, throwIfAborted } from "../tool-errors";
 import { unknownOptionsMessage } from "./option-errors";
 import {
 	type ComputerEscapeScope,
+	type ComputerRunOk,
 	type ComputerScreenshot,
 	type ComputerSessionSnapshot,
 	type ComputerWorkerInbound,
@@ -61,6 +63,7 @@ import {
 	COVERED_TREE_NOTICE,
 	ESCAPE_AFTER_CALL_MESSAGE,
 	ESCAPE_STOPPED_MESSAGE,
+	modelChoosesTakeover,
 	type RunErrorPayload,
 	screenLockedCaptureNotice,
 	screenStateNotice,
@@ -148,8 +151,7 @@ const WINDOW_WAIT_INTERVAL_MS = 100;
 const MAX_LISTED_WINDOWS = 48;
 /**
  * Run time a `control.acquire` confirmation leaves unspent, so an unanswered prompt closes while the script can
- * still act on `{ active: false, reason: "unanswered" }` instead of the run timing out around it. A run shorter
- * than four times this keeps a quarter of its timeout instead.
+ * still act on `{ active: false, reason: "unanswered" }`. A run shorter than four times this keeps a quarter.
  */
 const CONTROL_ANSWER_RESERVE_MS = 5_000;
 type InputOptions = { takeover?: boolean };
@@ -166,47 +168,30 @@ type AxOptions = Pick<AxSnapshotOptions, "all" | "maxDepth">;
 type HoldOptions = Pick<NativeHoldOptions, "duration" | "takeover">;
 type HoldMouseOptions = Pick<NativeHoldOptions, "duration" | "button" | "keys" | "takeover">;
 type ControlAcquireOptions = { reason: string };
-const inputOptionsKeys: Record<keyof InputOptions, true> = { takeover: true };
-const screenshotOptionsKeys: Record<keyof ScreenshotOptions, true> = { silent: true };
-const menuOptionsKeys: Record<keyof MenuOptions, true> = { menu: true };
-const clickOptionsKeys: Record<keyof ClickOptions, true> = {
-	takeover: true,
-	menu: true,
-	button: true,
-	count: true,
-	modifiers: true,
-};
-const dragOptionsKeys: Record<keyof DragOptions, true> = { takeover: true, button: true, modifiers: true, keys: true };
-const scrollOptionsKeys: Record<keyof ScrollOptions, true> = { takeover: true, dx: true, dy: true };
-const axOptionsKeys: Record<keyof AxOptions, true> = { all: true, maxDepth: true };
-const holdOptionsKeys: Record<keyof HoldOptions, true> = { duration: true, takeover: true };
-const holdMouseOptionsKeys: Record<keyof HoldMouseOptions, true> = {
-	duration: true,
-	button: true,
-	keys: true,
-	takeover: true,
-};
-const windowFilterKeys: Record<keyof WindowFilter, true> = { id: true, app: true, title: true, wait: true };
-const windowListFilterKeys: Record<keyof Omit<WindowFilter, "wait">, true> = { id: true, app: true, title: true };
-const applicationQueryKeys: Record<keyof ApplicationQuery, true> = { query: true, runningOnly: true };
-const applicationOpenOptionsKeys: Record<keyof ApplicationOpenOptions, true> = {
-	activate: true,
-	reveal: true,
-	app: true,
-};
-const axQueryKeys: Record<keyof AxQuery, true> = { role: true, title: true, value: true, limit: true };
-const axSelectTextOptionsKeys: Record<keyof AxSelectTextOptions, true> = { prefix: true, suffix: true, select: true };
-const doubleClickKeys: Record<keyof Omit<ClickOptions, "count">, true> = {
-	takeover: true,
-	menu: true,
-	button: true,
-	modifiers: true,
-};
-const observeKeys: Record<keyof (ScreenshotOptions & AxOptions), true> = { silent: true, all: true, maxDepth: true };
-const waitPredicateOptionsKeys: Record<keyof WaitPredicateOptions, true> = { timeout: true, interval: true };
-const controlAcquireOptionsKeys: Record<keyof ControlAcquireOptions, true> = { reason: true };
-
 type ObservationResult = ScreenshotResult & { ax: string; nodeCount: number; truncated: boolean };
+type Bounds = { x: number; y: number; width: number; height: number };
+type WindowListing = { windows: DesktopWindow[]; matches: DesktopWindow[]; appPids?: ReadonlySet<number> };
+
+// Option names each helper accepts, in the order its unknown-option error lists them.
+const inputKeys = ["takeover"] satisfies Array<keyof InputOptions>;
+const screenshotKeys = ["silent"] satisfies Array<keyof ScreenshotOptions>;
+const menuKeys = ["menu"] satisfies Array<keyof MenuOptions>;
+const clickKeys = ["takeover", "menu", "button", "count", "modifiers"] satisfies Array<keyof ClickOptions>;
+const doubleClickKeys = ["takeover", "menu", "button", "modifiers"] satisfies Array<keyof ClickOptions>;
+const dragKeys = ["takeover", "button", "modifiers", "keys"] satisfies Array<keyof DragOptions>;
+const scrollKeys = ["takeover", "dx", "dy"] satisfies Array<keyof ScrollOptions>;
+const axKeys = ["all", "maxDepth"] satisfies Array<keyof AxOptions>;
+const observeKeys = ["silent", ...axKeys];
+const holdKeysKeys = ["duration", "takeover"] satisfies Array<keyof HoldOptions>;
+const holdMouseKeys = ["duration", "button", "keys", "takeover"] satisfies Array<keyof HoldMouseOptions>;
+const windowListFilterKeys = ["id", "app", "title"] satisfies Array<keyof WindowFilter>;
+const windowFilterKeys = [...windowListFilterKeys, "wait"];
+const applicationQueryKeys = ["query", "runningOnly"] satisfies Array<keyof ApplicationQuery>;
+const applicationOpenKeys = ["activate", "reveal", "app"] satisfies Array<keyof ApplicationOpenOptions>;
+const axQueryKeys = ["role", "title", "value", "limit"] satisfies Array<keyof AxQuery>;
+const axSelectTextKeys = ["prefix", "suffix", "select"] satisfies Array<keyof AxSelectTextOptions>;
+const waitPredicateKeys = ["timeout", "interval"] satisfies Array<keyof WaitPredicateOptions>;
+const controlAcquireKeys = ["reason"] satisfies Array<keyof ControlAcquireOptions>;
 
 type PendingTool = { resolve(value: unknown): void; reject(reason?: unknown): void };
 interface ActiveRun {
@@ -236,16 +221,10 @@ interface ComputerRunContext {
 type RunContextAccessor = () => ComputerRunContext;
 
 function errorPayload(error: unknown): RunErrorPayload {
-	if (error instanceof ToolAbortError) {
-		return { name: error.name, message: error.message, stack: error.stack, isToolError: false, isAbort: true };
-	}
-	if (error instanceof ToolError) {
-		return { name: error.name, message: error.message, stack: error.stack, isToolError: true, isAbort: false };
-	}
-	if (error instanceof Error) {
-		return { name: error.name, message: error.message, stack: error.stack, isToolError: false, isAbort: false };
-	}
-	return { name: "Error", message: String(error), isToolError: false, isAbort: false };
+	if (!(error instanceof Error)) return { name: "Error", message: String(error), isToolError: false, isAbort: false };
+	const isAbort = error instanceof ToolAbortError;
+	const isToolError = !isAbort && error instanceof ToolError;
+	return { name: error.name, message: error.message, stack: error.stack, isToolError, isAbort };
 }
 
 function replyError(payload: RunErrorPayload): Error {
@@ -254,8 +233,7 @@ function replyError(payload: RunErrorPayload): Error {
 		if (payload.stack) error.stack = payload.stack;
 		return error;
 	}
-	const ErrorType = payload.isToolError ? ToolError : Error;
-	const error = new ErrorType(payload.message);
+	const error = new (payload.isToolError ? ToolError : Error)(payload.message);
 	if (payload.name) error.name = payload.name;
 	if (payload.stack) error.stack = payload.stack;
 	return error;
@@ -278,10 +256,12 @@ async function nativeCall<T>(signal: AbortSignal, call: () => T | Promise<T>): P
 	}
 }
 
-/**
- * Native pointer options, each read once from the model's object, so the
- * `refuse` check and the native call see the same `takeover`.
- */
+/** `nativeCall` under the current run's signal. */
+function nativeRead<T>(getContext: RunContextAccessor, call: () => T | Promise<T>): Promise<T> {
+	return nativeCall(getContext().signal, call);
+}
+
+/** Native pointer options, each read once from the model's object, so the `refuse` check and the native call agree. */
 function pointerOptions(options?: ClickOptions | DragOptions | InputOptions): PointerOptions {
 	const { button, count, modifiers, keys, menu, takeover }: Partial<ClickOptions & DragOptions> = options ?? {};
 	const mapped: PointerOptions = {};
@@ -393,14 +373,8 @@ function menuPath(method: string, args: unknown[], options?: { allowEmpty?: bool
 	);
 }
 
-function validateHold(options: HoldOptions): void {
-	if (
-		!options ||
-		typeof options.duration !== "number" ||
-		!Number.isFinite(options.duration) ||
-		options.duration < 0 ||
-		options.duration > 100
-	) {
+function validateHold(duration: unknown): void {
+	if (typeof duration !== "number" || !Number.isFinite(duration) || duration < 0 || duration > 100) {
 		throw new ToolError("duration must be seconds in the range 0..100");
 	}
 }
@@ -413,8 +387,8 @@ function strictObject(value: unknown, allowed: string[], label: string): asserts
 	if (message) throw new ToolError(message);
 }
 
-function strictOptions(value: unknown, keys: object, label: string): void {
-	if (value != null) strictObject(value, Object.keys(keys), label);
+function strictOptions(value: unknown, keys: string[], label: string): void {
+	if (value != null) strictObject(value, keys, label);
 }
 
 function windowWait(wait: unknown): number {
@@ -431,9 +405,17 @@ function guardRun(context: ComputerRunContext, method: string): void {
 	throwIfAborted(context.signal);
 }
 
-/** Native options for the tool's own takeover rerun of a refused background call. */
+/**
+ * Native options for a takeover the tool decides: its rerun of a refused background call, or, under
+ * `computer.takeover` `foreground` or `always`, the call itself.
+ */
 type Fallback = { takeover: true; returnFocus: true };
 const FALLBACK: Fallback = { takeover: true, returnFocus: true };
+/**
+ * What an input call goes to, for the `foreground` and `always` takeover decision: a window (`id`, its owner's
+ * `pid`), an AX element, or the user's own screen (a desktop or display target, whose input is real anyway).
+ */
+type InputTarget = { window: string; pid?: number } | "element" | "screen";
 const BACKGROUND_UNAVAILABLE = "BackgroundUnavailable: ";
 /** A refusal's closing "nothing was sent", true of the refused background attempt only. */
 const UNSENT_CLAUSE = /(?:;|,? so) (?:nothing|no input) was sent$/;
@@ -444,12 +426,9 @@ const OPEN_ROUTE = "Use press() on a button that does the same, or tell the user
 const DRAG_SELECTION_PREVIEW_CHARS = 24;
 
 /**
- * The native action `perform(action)` runs, as the key the refusals check and the name macOS native
- * is sent, so the two cannot disagree: native `native_action_name` trims Unicode White_Space (unlike
- * JS `trim`, it drops U+0085 and keeps U+FEFF), maps `press`, `raise` and `showmenu`/`show_menu`
- * to `AXPress`, `AXRaise` and `AXShowMenu`, prefixes `AX` to any other name without one, and runs
- * whichever of the element's actions matches with only ASCII letters folded; on this key the
- * steps before the match only uppercase the `AX` prefix.
+ * The key the refusals check and the name macOS native is sent, so the two cannot disagree: like native
+ * `native_action_name` it trims Unicode White_Space (keeping U+FEFF), folds ASCII case, maps `show_menu`, and
+ * prefixes `ax` to a name without one.
  */
 function nativeActionKey(action: string): string {
 	const name = action
@@ -460,10 +439,9 @@ function nativeActionKey(action: string): string {
 }
 
 /**
- * Under `computer.backgroundFallback: "refuse"` the user's setting beats the
- * model: a call that would bring an application forward or drive the user's
- * own pointer or keyboard is refused before anything is sent. `effect` says
- * what the call would do; `route` names the background way to the same end.
+ * Under `computer.takeover: "refuse"` the user's setting beats the model: a call that would bring an application
+ * forward or drive the user's own pointer or keyboard is refused before anything is sent. `effect` says what the
+ * call would do; `route` names the background way to the same end.
  */
 function refuseForeground(
 	context: ComputerRunContext,
@@ -472,10 +450,10 @@ function refuseForeground(
 	route: string,
 	target?: string,
 ): void {
-	if (context.snapshot.backgroundFallback !== "refuse") return;
+	if (context.snapshot.takeover !== "refuse") return;
 	const to = target === undefined ? "" : ` to ${target}`;
 	throw new ToolError(
-		`${BACKGROUND_UNAVAILABLE}${call} would ${effect}, and the user's computer.backgroundFallback setting is "refuse", which keeps the agent in the background; nothing was sent${to}. ${route}`,
+		`${BACKGROUND_UNAVAILABLE}${call} would ${effect}, and the user's computer.takeover setting is "refuse", which keeps the agent in the background; nothing was sent${to}. ${route}`,
 	);
 }
 
@@ -483,14 +461,9 @@ function refuseForeground(
 const URL_SCHEME = /^[A-Za-z][A-Za-z0-9+.-]+:/;
 
 /**
- * `apps.open`'s target or `app` selector, against the session's folder
- * `cwd` when it names a path there: one written as a relative path (`./a`,
- * `a/b`), even if missing, or a bare name of an existing entry. `~` and a
- * leading `~/` are the user's home ([`expandTilde`]); `~name` stays a name or
- * ID, since application IDs and names can start with `~`. An exact
- * application ID or native path (`listed`) keeps precedence over a same-named
- * entry; absolute paths, URLs and other names pass through to native
- * resolution.
+ * `apps.open`'s target or `app` selector, resolved against the session's `cwd` when written as a relative path or
+ * naming an existing entry there; `~`/`~/` expand to home; an exact listed application ID or path wins over a
+ * same-named entry; absolute paths, URLs and other names pass through to native resolution.
  */
 async function sessionPath(value: string, cwd: string, listed: (value: string) => Promise<boolean>): Promise<string> {
 	if (value === "~" || value.startsWith("~/") || value.startsWith(`~${path.sep}`))
@@ -523,23 +496,14 @@ const MENU_CONTROL_ROUTE =
 	"Its options are chosen only through that menu: use the window's menu bar with win.menu.select(...) if it has the same command, or tell the user the step needs their screen.";
 
 /**
- * The note after a macOS background `move`, printed for the first one in a
- * desktop session: eval sends each window call as its own run, so a per-run
- * note would repeat once per move. A failed run delivers only its error, so
- * the session counts as told only once a successful run carries the note.
- * Measured in a macOS 26 guest on an `AppKit` tracking area and a Chrome
- * `:hover` element: a background move gave neither any hover; a takeover
- * move's hover ended when native warped the pointer back, before the call
- * returned; a takeover click on the hidden control reached it every time.
- * Under `refuse` both takeover routes are refused, so that ending names
- * neither.
+ * Sessions already told about macOS background `move` (no hover reaches the target; measured in a macOS 26 guest).
+ * Eval sends each window call as its own run, so the note is spent only once a successful run carries it.
  */
 const backgroundMoveNoted = new WeakSet<NativeDesktopSession>();
 
 /**
- * Under `refuse`, a macOS call that opens a menu is refused before anything is
- * sent: `WindowServer` sends the user's keys to an open menu, so even one
- * closed at once costs the user about a keystroke.
+ * Under `refuse`, a macOS call that opens a menu is refused before anything is sent: `WindowServer` sends the
+ * user's keys to an open menu, so even one closed at once costs the user about a keystroke.
  */
 function refuseMenu(
 	session: NativeDesktopSession,
@@ -549,7 +513,7 @@ function refuseMenu(
 	route: string,
 	target: string,
 ): void {
-	if (context.snapshot.backgroundFallback !== "refuse" || session.capabilities.backend !== "quartz") return;
+	if (context.snapshot.takeover !== "refuse" || session.capabilities.backend !== "quartz") return;
 	refuseForeground(context, call, `open ${menu}, which takes the user's keyboard while it is open`, route, target);
 }
 
@@ -566,20 +530,21 @@ function refuseControlMenu(
 }
 
 /**
- * `refuseMenu` for pointer input: a secondary press (the right button, or the
- * left with Control held, as native's `may_open_context_menu` reads it) opens
- * a context menu in most views, a primary click on a popup button or menu
- * button (`role`, for an element click) opens its menu, and a `menu` option
- * names an item of the menu the press opens.
+ * `refuseMenu` for pointer input: a secondary press (the right button, or the left with Control held, as native's
+ * `may_open_context_menu` reads it) opens a context menu in most views, a primary click on a popup button or menu
+ * button (`role`, for an element click) opens its menu, and a `menu` option names an item of the menu the press
+ * opens. Under `refuse` on macOS it also asks native to refuse a background press that lands (or a hold or drag
+ * that starts) on a menu control; only native can tell what a pixel lands on.
  */
-function refusePointerMenu(
+function refusePointer(
 	session: NativeDesktopSession,
 	context: ComputerRunContext,
 	method: string,
-	{ button, modifiers, keys, menu }: PointerOptions,
+	native: Pick<PointerOptions, "button" | "modifiers" | "keys" | "menu" | "refuseMenu">,
 	target: string,
 	role?: string,
 ): void {
+	const { button, modifiers, keys, menu } = native;
 	const pressed = typeof button === "string" ? button.trim().toLowerCase() : "left";
 	const control = [modifiers, keys].some(
 		list =>
@@ -598,22 +563,7 @@ function refusePointerMenu(
 		refuseControlMenu(session, context, method, role, target);
 	}
 	if (menu !== undefined) refuseMenu(session, context, `${method} with menu`, "a menu", MENU_ROUTE, target);
-}
-
-/**
- * Under `refuse` on macOS, asks native to refuse a background click that lands
- * on a popup button or menu button, or a hold or drag that starts on one, whose
- * menu would take the user's keyboard; only native can tell what a pixel lands
- * on.
- */
-function refuseMenuPress(
-	session: NativeDesktopSession,
-	context: ComputerRunContext,
-	native: { refuseMenu?: boolean },
-): void {
-	if (context.snapshot.backgroundFallback === "refuse" && session.capabilities.backend === "quartz") {
-		native.refuseMenu = true;
-	}
+	if (context.snapshot.takeover === "refuse" && session.capabilities.backend === "quartz") native.refuseMenu = true;
 }
 
 /** Native's `refuseMenu` refusal; its first group is the press, as `refuseMenu`'s `call`. */
@@ -631,10 +581,7 @@ async function appNames(session: NativeDesktopSession, signal: AbortSignal): Pro
 	}
 }
 
-/**
- * Says where focus ended after a fallback takeover, from native's window
- * server reading taken when the takeover finished (macOS and Windows).
- */
+/** Says where focus ended after a fallback takeover, from native's window server reading taken when it finished. */
 async function focusReport(
 	session: NativeDesktopSession,
 	signal: AbortSignal,
@@ -643,10 +590,8 @@ async function focusReport(
 ): Promise<string> {
 	if (!report || report.frontPid == null) return "focus was not confirmed afterwards";
 	const { frontPid, previousPid, handedBack } = report;
-	// macOS says what it did with the user's keyboard: nothing outside an app
-	// can see which of its windows is key, so it names what was sent, never a
-	// verified key window. Keep natives type-only so the worker's readiness
-	// handshake does not load the addon.
+	// macOS says what it did with the user's keyboard: nothing outside an app can see which of its windows is key,
+	// so it names what was sent. Keep natives type-only so the readiness handshake does not load the addon.
 	const keyboard: `${DesktopKeyboardReturn}` | undefined = report.keyboard;
 	const names = await appNames(session, signal);
 	const name = (pid: number) => names.get(pid) ?? `pid ${pid}`;
@@ -675,21 +620,21 @@ async function focusReport(
 	return `focus is on ${front}; it did not return to ${user}`;
 }
 
-async function sendType(
+async function sendType<O extends InputOptions>(
 	session: NativeDesktopSession,
 	context: ComputerRunContext,
-	takeover: boolean | undefined,
-	send: (fallback?: Fallback) => TypeCall,
-	target?: number,
+	native: O,
+	call: (options: O) => TypeCall,
+	target: InputTarget,
 ): Promise<void> {
 	let unconfirmed: string | undefined;
 	await sendInput(
 		session,
 		context,
 		"type",
-		takeover,
-		async fallback => {
-			const result = await send(fallback);
+		native,
+		async options => {
+			const result = await call(options);
 			unconfirmed = result?.unconfirmed;
 			return result?.focusReturn;
 		},
@@ -704,25 +649,52 @@ async function sendType(
 }
 
 /**
- * Sends one window input call. A model-supplied `takeover: true` is refused
- * under `computer.backgroundFallback: "refuse"`. When the background route
- * throws `BackgroundUnavailable`, which native raises only before any of the
- * call's input was sent (a user who came to the target gets `UserIntervened`,
- * which is never rerun), and the call did not set `takeover`, the setting
- * decides: `takeover` reruns that call in takeover, handing focus back
- * to the user's app, and reports it in the run output; `refuse` fails without
- * taking over. `confirmed` says whether the target was seen taking the
- * input; one that was not is reported as sent rather than delivered.
+ * Whether the opt-in `computer.takeover` mode takes a call over from the start: `always` every window and element
+ * call, `foreground` a window that holds input focus. Desktop and display input is real input whatever the mode.
  */
-async function sendInput(
+async function takesOver(
+	session: NativeDesktopSession,
+	context: ComputerRunContext,
+	target: InputTarget,
+): Promise<boolean> {
+	const mode = context.snapshot.takeover;
+	if (target === "screen" || modelChoosesTakeover(mode) || !session.capabilities.takeover) return false;
+	if (mode === "always") return true;
+	if (target === "element") return false;
+	const windows = await nativeCall(context.signal, () => session.listWindows());
+	return windows.some(entry => entry.id === target.window && entry.focused);
+}
+
+/**
+ * Sends one input call with `native` options. Under `computer.takeover` `foreground` and `always` omp decides
+ * takeover, so a model-supplied `takeover` is refused and the mode may take the call over from the start; under
+ * `fallback` and `refuse` the model may pass it, though `refuse` refuses `takeover: true`. When the background
+ * route throws `BackgroundUnavailable` (raised only before any input was sent; a user who came to the target gets
+ * `UserIntervened`, never rerun) and the call did not set `takeover`, `refuse` fails and the other modes rerun it
+ * in takeover, handing focus back and reporting it. `confirmed` says whether the target was seen taking the input;
+ * one that was not is reported as sent rather than delivered.
+ */
+async function sendInput<O extends InputOptions>(
 	session: NativeDesktopSession,
 	context: ComputerRunContext,
 	method: string,
-	takeover: boolean | undefined,
-	send: (fallback?: Fallback) => InputCall,
-	target?: number,
+	native: O,
+	call: (options: O) => InputCall,
+	target: InputTarget,
 	confirmed: () => boolean = () => true,
 ): Promise<void> {
+	const { takeover } = native;
+	const send = (fallback?: Fallback) => call({ ...native, ...fallback });
+	const mode = context.snapshot.takeover;
+	if (takeover !== undefined && !modelChoosesTakeover(mode)) {
+		throw new ToolError(
+			`${method} with takeover: ${takeover}: the user's computer.takeover setting is "${mode}", under which omp decides when input takes over; nothing was sent. Call it without takeover.`,
+		);
+	}
+	if (takeover === undefined && (await takesOver(session, context, target))) {
+		await nativeCall(context.signal, () => send(FALLBACK));
+		return;
+	}
 	if (takeover === true) {
 		refuseForeground(
 			context,
@@ -736,9 +708,8 @@ async function sendInput(
 		return;
 	} catch (error) {
 		if (!(error instanceof ToolError) || !error.message.startsWith(BACKGROUND_UNAVAILABLE)) throw error;
-		const refuse = context.snapshot.backgroundFallback === "refuse";
-		// Native refuses a menu control's press only for the setting, so it says so
-		// even when the call set `takeover: false`.
+		const refuse = mode === "refuse";
+		// Native refuses a menu control's press only for the setting, so it says so even under `takeover: false`.
 		const control = refuse ? MENU_CONTROL_REFUSAL.exec(error.message) : null;
 		if (control)
 			refuseForeground(
@@ -748,11 +719,10 @@ async function sendInput(
 				MENU_CONTROL_ROUTE,
 			);
 		if (takeover !== undefined) throw error;
-		const reason = error.message.slice(BACKGROUND_UNAVAILABLE.length);
-		const why = reason.replace(UNSENT_CLAUSE, "");
+		const why = error.message.slice(BACKGROUND_UNAVAILABLE.length).replace(UNSENT_CLAUSE, "");
 		if (refuse) {
 			throw new ToolError(
-				`${error.message}; the user's computer.backgroundFallback setting is "refuse", which keeps the agent in the background, so no takeover happened`,
+				`${error.message}; the user's computer.takeover setting is "refuse", which keeps the agent in the background, so no takeover happened`,
 			);
 		}
 		if (!session.capabilities.takeover) {
@@ -771,7 +741,8 @@ async function sendInput(
 				`${code === undefined ? "" : `${code}: `}${method} fell back to takeover because ${why}, and the takeover failed: ${failed}`,
 			);
 		}
-		const focus = await focusReport(session, context.signal, report, target);
+		const pid = typeof target === "object" ? target.pid : undefined;
+		const focus = await focusReport(session, context.signal, report, pid);
 		context.output.push({
 			type: "text",
 			text: `${method} ran in takeover because ${why}; the input was ${confirmed() ? "delivered" : "sent"}, and ${focus}`,
@@ -786,12 +757,9 @@ async function captureScreenshot(
 	options?: ScreenshotOptions,
 	region?: CaptureRegion,
 ): Promise<ScreenshotResult> {
-	strictOptions(options, screenshotOptionsKeys, "screenshot");
+	strictOptions(options, screenshotKeys, "screenshot");
 	const context = getContext();
-	const caps = {
-		maxWidth: context.snapshot.captureMaxWidth,
-		maxHeight: context.snapshot.captureMaxHeight,
-	};
+	const caps = { maxWidth: context.snapshot.captureMaxWidth, maxHeight: context.snapshot.captureMaxHeight };
 	const frame = await nativeCall(context.signal, () =>
 		region === undefined ? session.capture(target, caps) : session.captureRegion(target, region, caps),
 	);
@@ -822,7 +790,6 @@ async function emitScreenshot(
 	};
 	if (frame.screenLocked) result.screenLocked = true;
 	if (frame.covered) result.covered = true;
-	const scaled = frame.width !== frame.sourceWidth || frame.height !== frame.sourceHeight;
 	context.screenshots.push({
 		...result,
 		sourceWidth: frame.sourceWidth,
@@ -830,6 +797,7 @@ async function emitScreenshot(
 		target: frame.target,
 	});
 	if (!options?.silent) {
+		const scaled = frame.width !== frame.sourceWidth || frame.height !== frame.sourceHeight;
 		const dimensions = `${frame.width}×${frame.height}${scaled ? ` (scaled from ${frame.sourceWidth}×${frame.sourceHeight})` : ""}`;
 		const coordinates = `coordinateWidth=${frame.coordinateWidth} coordinateHeight=${frame.coordinateHeight}`;
 		const captured = frame.region
@@ -849,6 +817,41 @@ async function emitScreenshot(
 	}
 	return result;
 }
+
+type ElementCheck = (getContext: RunContextAccessor, args: unknown[]) => void;
+
+/** Argument checks an element call runs before anything is sent; an `ElRef` runs them before its lookup too. */
+const ELEMENT_CHECKS = {
+	setValue: (getContext, [value]) => {
+		guardRun(getContext(), "setValue");
+		valueText(value);
+	},
+	selectText: (getContext, [text, options]) => {
+		strictOptions(options, axSelectTextKeys, "selectText");
+		guardRun(getContext(), "selectText");
+		validateString(text, "selectText(text)");
+	},
+	perform: (getContext, [action, options]) => {
+		strictOptions(options, menuKeys, "perform");
+		guardRun(getContext(), "perform");
+		validateString(action, "perform(action)", { nonEmpty: true });
+	},
+	press: (getContext, [chord, options]) => {
+		// Validate the overload being executed, not the union of its option types.
+		const menuForm = chord === undefined || isMenuOptions(chord);
+		strictOptions(options, menuForm ? [] : inputKeys, "press");
+		if (isMenuOptions(chord)) strictOptions(chord, menuKeys, "press");
+		guardRun(getContext(), "press");
+		return menuForm ? undefined : chordKeys(chord);
+	},
+	type: (getContext, [text, options]) => {
+		strictOptions(options, inputKeys, "type");
+		guardRun(getContext(), "type");
+		validateString(text, "type(text)");
+	},
+	click: (_, [options]) => strictOptions(options, clickKeys, "click"),
+	doubleClick: (_, [options]) => strictOptions(options, doubleClickKeys, "doubleClick"),
+} satisfies Record<string, ElementCheck>;
 
 class El {
 	readonly ref: string;
@@ -875,99 +878,89 @@ class El {
 		this.childCount = node.childCount;
 	}
 
+	#node(): Promise<AxNode> {
+		return nativeRead(this.#getContext, () => this.#session.axNode(this.ref));
+	}
+
+	#wrap = (node: AxNode): El => new El(this.#session, this.#getContext, node);
+
+	/** Sends one element input call, refusing first a press whose menu would take the user's keyboard. */
+	async #input(
+		method: string,
+		options: ClickOptions | InputOptions | undefined,
+		call: (options: PointerOptions) => InputCall,
+		count?: number,
+	): Promise<void> {
+		const context = this.#getContext();
+		guardRun(context, method);
+		const native = pointerOptions(options);
+		if (count !== undefined) native.count = count;
+		if (method !== "press")
+			refusePointer(this.#session, context, method, native, `element ${this.ref}`, this.nativeRole);
+		await sendInput(this.#session, context, method, native, call, "element");
+	}
+
 	async value(): Promise<string | undefined> {
-		const { signal } = this.#getContext();
-		return (await nativeCall(signal, () => this.#session.axNode(this.ref))).value;
+		return (await this.#node()).value;
 	}
 
 	async setValue(value: string | number): Promise<void> {
+		ELEMENT_CHECKS.setValue(this.#getContext, [value]);
 		const context = this.#getContext();
-		guardRun(context, "setValue");
-		const text = valueText(value);
 		// Native chooses a popup's option by opening its menu and pressing the item.
 		if (this.nativeRole === "AXPopUpButton")
 			refuseControlMenu(this.#session, context, "setValue()", this.nativeRole, `element ${this.ref}`);
-		await nativeCall(context.signal, () => this.#session.axSetValue(this.ref, text));
+		await nativeCall(context.signal, () => this.#session.axSetValue(this.ref, valueText(value)));
 	}
 
 	async selectText(text: string, options?: AxSelectTextOptions): Promise<AxTextSelection> {
-		strictOptions(options, axSelectTextOptionsKeys, "selectText");
-		const context = this.#getContext();
-		guardRun(context, "selectText");
-		validateString(text, "selectText(text)");
-		return await nativeCall(context.signal, () => this.#session.axSelectText(this.ref, text, options));
+		ELEMENT_CHECKS.selectText(this.#getContext, [text, options]);
+		return await nativeRead(this.#getContext, () => this.#session.axSelectText(this.ref, text, options));
 	}
 
-	async bounds(): Promise<{ x: number; y: number; width: number; height: number } | null> {
-		const { signal } = this.#getContext();
-		const node = await nativeCall(signal, () => this.#session.axNode(this.ref));
-		if (node.x === undefined || node.y === undefined || node.width === undefined || node.height === undefined)
-			return null;
-		return { x: node.x, y: node.y, width: node.width, height: node.height };
+	async bounds(): Promise<Bounds | null> {
+		const { x, y, width, height } = await this.#node();
+		if (x === undefined || y === undefined || width === undefined || height === undefined) return null;
+		return { x, y, width, height };
 	}
 
 	async attributes(): Promise<Record<string, string>> {
-		const { signal } = this.#getContext();
-		return Object.fromEntries(await nativeCall(signal, () => this.#session.axAttributes(this.ref)));
+		return Object.fromEntries(await nativeRead(this.#getContext, () => this.#session.axAttributes(this.ref)));
 	}
 
 	async actions(): Promise<string[]> {
-		const { signal } = this.#getContext();
-		return (await nativeCall(signal, () => this.#session.axNode(this.ref))).actions ?? [];
+		return (await this.#node()).actions ?? [];
 	}
 
 	async perform(action: string, options?: MenuOptions): Promise<void> {
-		strictOptions(options, menuOptionsKeys, "perform");
+		ELEMENT_CHECKS.perform(this.#getContext, [action, options]);
 		const context = this.#getContext();
-		guardRun(context, "perform");
-		validateString(action, "perform(action)", { nonEmpty: true });
+		const session = this.#session;
+		const call = `perform(${JSON.stringify(action)})`;
+		const target = `element ${this.ref}`;
 		const native = nativeActionKey(action);
 		if (native === "axraise") {
-			refuseForeground(
-				context,
-				`perform(${JSON.stringify(action)})`,
-				"bring the window's application to the front",
-				RAISE_ROUTE,
-				`element ${this.ref}`,
-			);
+			refuseForeground(context, call, "bring the window's application to the front", RAISE_ROUTE, target);
 		}
 		// On an item in Chrome's Open panel `AXOpen` brings the panel's application to the front, even
 		// when the action fails, and it stays there.
-		if (this.#session.capabilities.backend === "quartz" && native === "axopen") {
+		if (session.capabilities.backend === "quartz" && native === "axopen") {
 			refuseForeground(
 				context,
-				`perform(${JSON.stringify(action)})`,
+				call,
 				"bring the window's application to the front, as it can on an item in an Open panel even when the action fails",
 				OPEN_ROUTE,
-				`element ${this.ref}`,
+				target,
 			);
 		}
 		const menu = menuOption(options);
 		// `AXShowMenu` opens the element's context menu.
-		if (native === "axshowmenu") {
-			refuseMenu(
-				this.#session,
-				context,
-				`perform(${JSON.stringify(action)})`,
-				"a context menu",
-				MENU_ROUTE,
-				`element ${this.ref}`,
-			);
-		}
-		if (menu !== undefined)
-			refuseMenu(this.#session, context, "perform with menu", "a menu", MENU_ROUTE, `element ${this.ref}`);
-		if (native === "axpress") {
-			refuseControlMenu(
-				this.#session,
-				context,
-				`perform(${JSON.stringify(action)})`,
-				this.nativeRole,
-				`element ${this.ref}`,
-			);
-		}
+		if (native === "axshowmenu") refuseMenu(session, context, call, "a context menu", MENU_ROUTE, target);
+		if (menu !== undefined) refuseMenu(session, context, "perform with menu", "a menu", MENU_ROUTE, target);
+		if (native === "axpress") refuseControlMenu(session, context, call, this.nativeRole, target);
 		// macOS runs the key the refusals checked; UIA and AT-SPI match their own action names as given.
-		const sent = this.#session.capabilities.backend === "quartz" ? native : action;
-		await nativeCall(context.signal, () => this.#session.axPerform(this.ref, sent, menu));
+		const sent = session.capabilities.backend === "quartz" ? native : action;
+		await nativeCall(context.signal, () => session.axPerform(this.ref, sent, menu));
 	}
 
 	/**
@@ -975,59 +968,34 @@ class El {
 	 * with one, that chord typed into the element.
 	 */
 	async press(chord?: string | string[] | MenuOptions, options?: InputOptions): Promise<void> {
-		// Validate the overload being executed, not the union of its option types.
-		strictOptions(options, chord === undefined || isMenuOptions(chord) ? {} : inputOptionsKeys, "press");
-		if (isMenuOptions(chord)) strictOptions(chord, menuOptionsKeys, "press");
-		const context = this.#getContext();
-		guardRun(context, "press");
-		if (chord === undefined || isMenuOptions(chord)) {
-			const menu = menuOption(chord);
-			if (menu !== undefined)
-				refuseMenu(this.#session, context, "press with menu", "a menu", MENU_ROUTE, `element ${this.ref}`);
-			refuseControlMenu(this.#session, context, "press()", this.nativeRole, `element ${this.ref}`);
-			await nativeCall(context.signal, () => this.#session.axPerform(this.ref, "press", menu));
+		const keys = ELEMENT_CHECKS.press(this.#getContext, [chord, options]);
+		if (keys) {
+			await this.#input("press", options, opts => this.#session.axKeyChord(this.ref, keys, opts));
 			return;
 		}
-		const keys = chordKeys(chord);
-		const native = pointerOptions(options);
-		await sendInput(this.#session, context, "press", native.takeover, fallback =>
-			this.#session.axKeyChord(this.ref, keys, { ...native, ...fallback }),
-		);
+		const context = this.#getContext();
+		const menu = isMenuOptions(chord) ? menuOption(chord) : undefined;
+		if (menu !== undefined)
+			refuseMenu(this.#session, context, "press with menu", "a menu", MENU_ROUTE, `element ${this.ref}`);
+		refuseControlMenu(this.#session, context, "press()", this.nativeRole, `element ${this.ref}`);
+		await nativeCall(context.signal, () => this.#session.axPerform(this.ref, "press", menu));
 	}
 
 	async type(text: string, options?: InputOptions): Promise<void> {
-		strictOptions(options, inputOptionsKeys, "type");
+		ELEMENT_CHECKS.type(this.#getContext, [text, options]);
 		const context = this.#getContext();
-		guardRun(context, "type");
-		validateString(text, "type(text)");
-		const native = pointerOptions(options);
-		await sendType(this.#session, context, native.takeover, fallback =>
-			this.#session.axType(this.ref, text, { ...native, ...fallback }),
-		);
+		const call = (opts: PointerOptions) => this.#session.axType(this.ref, text, opts);
+		await sendType(this.#session, context, pointerOptions(options), call, "element");
 	}
 
 	async click(options?: ClickOptions): Promise<void> {
-		strictOptions(options, clickOptionsKeys, "click");
-		const context = this.#getContext();
-		guardRun(context, "click");
-		const native = pointerOptions(options);
-		refusePointerMenu(this.#session, context, "click", native, `element ${this.ref}`, this.nativeRole);
-		refuseMenuPress(this.#session, context, native);
-		await sendInput(this.#session, context, "click", native.takeover, fallback =>
-			this.#session.axClick(this.ref, { ...native, ...fallback }),
-		);
+		ELEMENT_CHECKS.click(this.#getContext, [options]);
+		await this.#input("click", options, opts => this.#session.axClick(this.ref, opts));
 	}
 
 	async doubleClick(options?: Omit<ClickOptions, "count">): Promise<void> {
-		strictOptions(options, doubleClickKeys, "doubleClick");
-		const context = this.#getContext();
-		guardRun(context, "doubleClick");
-		const native = { ...pointerOptions(options), count: 2 };
-		refusePointerMenu(this.#session, context, "doubleClick", native, `element ${this.ref}`, this.nativeRole);
-		refuseMenuPress(this.#session, context, native);
-		await sendInput(this.#session, context, "doubleClick", native.takeover, fallback =>
-			this.#session.axClick(this.ref, { ...native, ...fallback }),
-		);
+		ELEMENT_CHECKS.doubleClick(this.#getContext, [options]);
+		await this.#input("doubleClick", options, opts => this.#session.axClick(this.ref, opts), 2);
 	}
 
 	async focus(): Promise<void> {
@@ -1048,20 +1016,17 @@ class El {
 	}
 
 	async parent(): Promise<El | null> {
-		const { signal } = this.#getContext();
-		const node = await nativeCall(signal, () => this.#session.axParent(this.ref));
-		return node ? new El(this.#session, this.#getContext, node) : null;
+		const node = await nativeRead(this.#getContext, () => this.#session.axParent(this.ref));
+		return node ? this.#wrap(node) : null;
 	}
 
 	async children(): Promise<El[]> {
-		const { signal } = this.#getContext();
-		return (await nativeCall(signal, () => this.#session.axChildren(this.ref))).map(
-			node => new El(this.#session, this.#getContext, node),
-		);
+		return (await nativeRead(this.#getContext, () => this.#session.axChildren(this.ref))).map(this.#wrap);
 	}
 }
 
 const ELEMENT_FIELDS = ["ref", "role", "nativeRole", "title", "description", "enabled", "focused", "childCount"];
+const ELEMENT_METHODS = Object.getOwnPropertyNames(El.prototype).filter(method => method !== "constructor");
 
 /** `find()`'s array answers element field reads and calls with how to pick one, instead of `undefined` or "is not a function". */
 function foundElements(elements: El[]): El[] {
@@ -1069,8 +1034,7 @@ function foundElements(elements: El[]): El[] {
 		new TypeError(
 			`find() returns an array (length ${elements.length}), not one element, so it has no ${member}; pick one first: const [el] = await win.find(query)`,
 		);
-	for (const method of Object.getOwnPropertyNames(El.prototype)) {
-		if (method === "constructor") continue;
+	for (const method of ELEMENT_METHODS) {
 		Object.defineProperty(elements, method, {
 			value: () => {
 				throw pickOne(`${method}()`);
@@ -1087,7 +1051,10 @@ function foundElements(elements: El[]): El[] {
 	return elements;
 }
 
-/** `await ref("e5")` resolves the element; its methods chain on the handle and await the lookup first. */
+/**
+ * `await ref("e5")` resolves the element; every element method chains on the handle, rejecting a read-only run
+ * or a bad argument before the lookup reaches the native addon.
+ */
 class ElRef implements PromiseLike<El> {
 	readonly ref: string;
 	readonly #getContext: RunContextAccessor;
@@ -1121,78 +1088,19 @@ class ElRef implements PromiseLike<El> {
 		return this.#resolve().finally(onFinally);
 	}
 
-	async value(): Promise<string | undefined> {
-		return (await this.#resolve()).value();
-	}
-
-	async setValue(value: string | number): Promise<void> {
-		// Reject a read-only run or a bad argument before the ref lookup reaches the native addon.
-		guardRun(this.#getContext(), "setValue");
-		const text = valueText(value);
-		await (await this.#resolve()).setValue(text);
-	}
-
-	async selectText(text: string, options?: AxSelectTextOptions): Promise<AxTextSelection> {
-		strictOptions(options, axSelectTextOptionsKeys, "selectText");
-		guardRun(this.#getContext(), "selectText");
-		validateString(text, "selectText(text)");
-		return (await this.#resolve()).selectText(text, options);
-	}
-
-	async bounds(): Promise<{ x: number; y: number; width: number; height: number } | null> {
-		return (await this.#resolve()).bounds();
-	}
-
-	async attributes(): Promise<Record<string, string>> {
-		return (await this.#resolve()).attributes();
-	}
-
-	async actions(): Promise<string[]> {
-		return (await this.#resolve()).actions();
-	}
-
-	async perform(action: string, options?: MenuOptions): Promise<void> {
-		strictOptions(options, menuOptionsKeys, "perform");
-		guardRun(this.#getContext(), "perform");
-		validateString(action, "perform(action)", { nonEmpty: true });
-		await (await this.#resolve()).perform(action, options);
-	}
-
-	async press(chord?: string | string[] | MenuOptions, options?: InputOptions): Promise<void> {
-		strictOptions(options, chord === undefined || isMenuOptions(chord) ? {} : inputOptionsKeys, "press");
-		if (isMenuOptions(chord)) strictOptions(chord, menuOptionsKeys, "press");
-		guardRun(this.#getContext(), "press");
-		if (chord !== undefined && !isMenuOptions(chord)) chordKeys(chord);
-		await (await this.#resolve()).press(chord, options);
-	}
-
-	async type(text: string, options?: InputOptions): Promise<void> {
-		strictOptions(options, inputOptionsKeys, "type");
-		guardRun(this.#getContext(), "type");
-		validateString(text, "type(text)");
-		await (await this.#resolve()).type(text, options);
-	}
-
-	async click(options?: ClickOptions): Promise<void> {
-		strictOptions(options, clickOptionsKeys, "click");
-		await (await this.#resolve()).click(options);
-	}
-
-	async doubleClick(options?: Omit<ClickOptions, "count">): Promise<void> {
-		strictOptions(options, doubleClickKeys, "doubleClick");
-		await (await this.#resolve()).doubleClick(options);
-	}
-
-	async focus(): Promise<void> {
-		await (await this.#resolve()).focus();
-	}
-
-	async parent(): Promise<El | null> {
-		return (await this.#resolve()).parent();
-	}
-
-	async children(): Promise<El[]> {
-		return (await this.#resolve()).children();
+	static {
+		const checks: Partial<Record<string, ElementCheck>> = ELEMENT_CHECKS;
+		for (const method of ELEMENT_METHODS) {
+			Object.defineProperty(ElRef.prototype, method, {
+				configurable: true,
+				writable: true,
+				async value(this: ElRef, ...args: unknown[]): Promise<unknown> {
+					checks[method]?.(this.#getContext, args);
+					const element = await this.#resolve();
+					return await Reflect.apply(Reflect.get(element, method), element, args);
+				},
+			});
+		}
 	}
 }
 
@@ -1259,27 +1167,37 @@ class WindowAccess {
 	}
 
 	async ax(options?: AxOptions): Promise<string> {
-		strictOptions(options, axOptionsKeys, "ax");
-		const { signal } = this.#getContext();
-		return treeText(await nativeCall(signal, () => this.#session.axSnapshot(this.id, options)));
+		strictOptions(options, axKeys, "ax");
+		return treeText(await nativeRead(this.#getContext, () => this.#session.axSnapshot(this.id, options)));
 	}
 
 	async find(query: AxQuery): Promise<El[]> {
 		strictOptions(query, axQueryKeys, "find");
-		const { signal } = this.#getContext();
-		return foundElements(
-			(await nativeCall(signal, () => this.#session.axQuery(this.id, query))).map(
-				node => new El(this.#session, this.#getContext, node),
-			),
-		);
+		const nodes = await nativeRead(this.#getContext, () => this.#session.axQuery(this.id, query));
+		return foundElements(nodes.map(node => new El(this.#session, this.#getContext, node)));
 	}
 }
+
+/** The input and capture helpers a desktop or display target shares with a window handle. */
+const SCREEN_METHODS = [
+	"screenshot",
+	"zoom",
+	"click",
+	"doubleClick",
+	"move",
+	"drag",
+	"scroll",
+	"type",
+	"press",
+	"holdKeys",
+	"holdMouse",
+] as const;
 
 class Win extends WindowAccess {
 	readonly app: string;
 	readonly title: string;
 	readonly pid?: number;
-	readonly bounds: { x: number; y: number; width: number; height: number };
+	readonly bounds: Bounds;
 	readonly focused: boolean;
 	readonly #session: NativeDesktopSession;
 	readonly #getContext: RunContextAccessor;
@@ -1295,26 +1213,36 @@ class Win extends WindowAccess {
 		this.focused = window.focused;
 	}
 
+	/** This handle's screen helpers, bound for a desktop or display facade. */
+	screenHelpers(): Record<(typeof SCREEN_METHODS)[number], unknown> {
+		return Object.fromEntries(SCREEN_METHODS.map(method => [method, this[method].bind(this)])) as Record<
+			(typeof SCREEN_METHODS)[number],
+			unknown
+		>;
+	}
+
 	screenshot(options?: ScreenshotOptions): Promise<ScreenshotResult> {
 		return captureScreenshot(this.#session, this.#getContext, this.id, options);
 	}
 
 	zoom(region: CaptureRegion, options?: ScreenshotOptions): Promise<ScreenshotResult> {
-		strictOptions(options, screenshotOptionsKeys, "zoom");
+		strictOptions(options, screenshotKeys, "zoom");
 		if (!region || typeof region !== "object" || Array.isArray(region)) {
 			throw new ToolError("zoom requires a region { x, y, width, height } in the last full screenshot's pixels");
 		}
 		return captureScreenshot(this.#session, this.#getContext, this.id, options, region);
 	}
 
-	/**
-	 * `guardRun` for an input call. Under `refuse`, input to the desktop or a
-	 * display target is refused: it drives the user's own pointer and keyboard.
-	 */
+	/** Whether this handle is the desktop or a display: input there drives the user's own pointer and keyboard. */
+	get #screen(): boolean {
+		return this.id === "desktop" || this.id.startsWith("display:");
+	}
+
+	/** `guardRun` for an input call; under `refuse`, input to the desktop or a display target is refused. */
 	#guardInput(method: string): ComputerRunContext {
 		const context = this.#getContext();
 		guardRun(context, method);
-		if (this.id === "desktop" || this.id.startsWith("display:")) {
+		if (this.#screen) {
 			refuseForeground(
 				context,
 				`${method} on the ${this.id} target`,
@@ -1325,55 +1253,50 @@ class Win extends WindowAccess {
 		return context;
 	}
 
+	#send<O extends InputOptions>(
+		context: ComputerRunContext,
+		method: string,
+		native: O,
+		call: (options: O) => InputCall,
+	): Promise<void> {
+		const target: InputTarget = this.#screen ? "screen" : { window: this.id, pid: this.pid };
+		return sendInput(this.#session, context, method, native, call, target);
+	}
+
+	/** `#send` for a press, refusing first one whose menu would take the user's keyboard. */
+	#press<O extends PointerOptions | NativeHoldOptions>(
+		context: ComputerRunContext,
+		method: string,
+		native: O,
+		call: (options: O) => InputCall,
+	): Promise<void> {
+		refusePointer(this.#session, context, method, native, `window ${this.id}`);
+		return this.#send(context, method, native, call);
+	}
+
 	async click(x: number, y: number, options?: ClickOptions): Promise<void> {
-		strictOptions(options, clickOptionsKeys, "click");
+		strictOptions(options, clickKeys, "click");
 		const context = this.#guardInput("click");
-		const native = pointerOptions(options);
-		refusePointerMenu(this.#session, context, "click", native, `window ${this.id}`);
-		refuseMenuPress(this.#session, context, native);
-		await sendInput(
-			this.#session,
-			context,
-			"click",
-			native.takeover,
-			fallback => this.#session.click(this.id, x, y, { ...native, ...fallback }),
-			this.pid,
-		);
+		await this.#press(context, "click", pointerOptions(options), opts => this.#session.click(this.id, x, y, opts));
 	}
 
 	async doubleClick(x: number, y: number, options?: Omit<ClickOptions, "count">): Promise<void> {
 		strictOptions(options, doubleClickKeys, "doubleClick");
 		const context = this.#guardInput("doubleClick");
 		const native = { ...pointerOptions(options), count: 2 };
-		refusePointerMenu(this.#session, context, "doubleClick", native, `window ${this.id}`);
-		refuseMenuPress(this.#session, context, native);
-		await sendInput(
-			this.#session,
-			context,
-			"doubleClick",
-			native.takeover,
-			fallback => this.#session.click(this.id, x, y, { ...native, ...fallback }),
-			this.pid,
-		);
+		await this.#press(context, "doubleClick", native, opts => this.#session.click(this.id, x, y, opts));
 	}
 
 	async move(x: number, y: number, options?: InputOptions): Promise<void> {
-		strictOptions(options, inputOptionsKeys, "move");
+		strictOptions(options, inputKeys, "move");
 		const context = this.#guardInput("move");
 		const native = pointerOptions(options);
 		// A desktop or display move drives the user's own pointer whatever the options, so it is never background.
-		let background = native.takeover !== true && this.id !== "desktop" && !this.id.startsWith("display:");
-		await sendInput(
-			this.#session,
-			context,
-			"move",
-			native.takeover,
-			fallback => {
-				if (fallback) background = false;
-				return this.#session.moveMouse(this.id, x, y, { ...native, ...fallback });
-			},
-			this.pid,
-		);
+		let background = native.takeover !== true && !this.#screen;
+		await this.#send(context, "move", native, opts => {
+			if (opts.takeover) background = false;
+			return this.#session.moveMouse(this.id, x, y, opts);
+		});
 		if (
 			background &&
 			this.#session.capabilities.backend === "quartz" &&
@@ -1381,36 +1304,33 @@ class Win extends WindowAccess {
 			!backgroundMoveNoted.has(this.#session)
 		) {
 			context.backgroundMoveNote = true;
-			const refuse = context.snapshot.backgroundFallback === "refuse";
-			context.output.push({ type: "text", text: prompt.render(backgroundMoveNote, { refuse }).trim() });
+			const mode = context.snapshot.takeover;
+			const note = prompt.render(backgroundMoveNote, {
+				refuse: mode === "refuse",
+				foreground: mode === "foreground",
+			});
+			context.output.push({ type: "text", text: note.trim() });
 		}
 	}
 
 	async drag(points: Array<[number, number]>, options?: DragOptions): Promise<AxTextSelection | undefined> {
-		strictOptions(options, dragOptionsKeys, "drag");
+		strictOptions(options, dragKeys, "drag");
 		const context = this.#guardInput("drag");
-		const native = pointerOptions(options);
-		refusePointerMenu(this.#session, context, "drag", native, `window ${this.id}`);
-		refuseMenuPress(this.#session, context, native);
 		let selection: AxTextSelection | undefined;
-		await sendInput(
-			this.#session,
-			context,
-			"drag",
-			native.takeover,
-			async fallback => {
-				const result = await this.#session.drag(
-					this.id,
-					points.map(([x, y]) => ({ x, y })),
-					{ ...native, ...fallback },
-				);
-				selection = result?.selection;
-				return result?.focusReturn;
-			},
-			this.pid,
-		);
+		let note: string | undefined;
+		await this.#press(context, "drag", pointerOptions(options), async opts => {
+			const result = await this.#session.drag(
+				this.id,
+				points.map(([x, y]) => ({ x, y })),
+				opts,
+			);
+			selection = result?.selection;
+			note = result?.note ?? undefined;
+			return result?.focusReturn;
+		});
+		// What the drag found about its outcome, such as the value a slider was left at.
+		if (note) context.output.push({ type: "text", text: note });
 		if (!selection) return undefined;
-		// The returned selection keeps the whole text; the output line quotes its start.
 		const quoted = truncate(JSON.stringify(selection.text).slice(1, -1), DRAG_SELECTION_PREVIEW_CHARS);
 		context.output.push({
 			type: "text",
@@ -1420,108 +1340,68 @@ class Win extends WindowAccess {
 	}
 
 	async scroll(x: number, y: number, options: ScrollOptions = {}): Promise<void> {
-		strictOptions(options, scrollOptionsKeys, "scroll");
+		strictOptions(options, scrollKeys, "scroll");
 		const context = this.#guardInput("scroll");
 		const dx = options.dx ?? 0;
 		const dy = options.dy ?? 0;
-		const native = pointerOptions(options);
-		await sendInput(
-			this.#session,
-			context,
-			"scroll",
-			native.takeover,
-			fallback => this.#session.scroll(this.id, x, y, dx, dy, { ...native, ...fallback }),
-			this.pid,
-		);
+		const call = (opts: PointerOptions) => this.#session.scroll(this.id, x, y, dx, dy, opts);
+		await this.#send(context, "scroll", pointerOptions(options), call);
 	}
 
 	async type(text: string, options?: InputOptions): Promise<void> {
-		strictOptions(options, inputOptionsKeys, "type");
+		strictOptions(options, inputKeys, "type");
 		const context = this.#guardInput("type");
 		validateString(text, "type(text)");
-		const native = pointerOptions(options);
-		await sendType(
-			this.#session,
-			context,
-			native.takeover,
-			fallback => this.#session.typeText(this.id, text, { ...native, ...fallback }),
-			this.pid,
-		);
+		const target: InputTarget = this.#screen ? "screen" : { window: this.id, pid: this.pid };
+		const call = (opts: PointerOptions) => this.#session.typeText(this.id, text, opts);
+		await sendType(this.#session, context, pointerOptions(options), call, target);
 	}
 
 	async press(chord: string | string[], options?: InputOptions): Promise<void> {
-		strictOptions(options, inputOptionsKeys, "press");
+		strictOptions(options, inputKeys, "press");
 		const context = this.#guardInput("press");
 		const keys = chordKeys(chord);
-		const native = pointerOptions(options);
-		await sendInput(
-			this.#session,
-			context,
-			"press",
-			native.takeover,
-			fallback => this.#session.keyChord(this.id, keys, { ...native, ...fallback }),
-			this.pid,
-		);
+		await this.#send(context, "press", pointerOptions(options), opts => this.#session.keyChord(this.id, keys, opts));
 	}
 
 	async holdKeys(keys: string[], options: HoldOptions): Promise<void> {
-		strictOptions(options, holdOptionsKeys, "holdKeys");
+		strictOptions(options, holdKeysKeys, "holdKeys");
 		const context = this.#guardInput("holdKeys");
 		// One read of each option, so the `refuse` check and the native call agree.
 		const { duration, takeover } = { ...options };
-		validateHold({ duration, takeover });
+		validateHold(duration);
 		validateKeys(keys, "keys");
-		await sendInput(
-			this.#session,
-			context,
-			"holdKeys",
-			takeover,
-			fallback => this.#session.holdKeys(this.id, keys, { duration, takeover, ...fallback }),
-			this.pid,
+		await this.#send(context, "holdKeys", { duration, takeover }, opts =>
+			this.#session.holdKeys(this.id, keys, opts),
 		);
 	}
 
 	async holdMouse(x: number, y: number, options: HoldMouseOptions): Promise<void> {
-		strictOptions(options, holdMouseOptionsKeys, "holdMouse");
+		strictOptions(options, holdMouseKeys, "holdMouse");
 		const context = this.#guardInput("holdMouse");
 		const { duration, button, keys, takeover } = { ...options };
-		validateHold({ duration, takeover });
+		validateHold(duration);
 		if (keys !== undefined) validateKeys(keys, "keys");
-		refusePointerMenu(this.#session, context, "holdMouse", { button, keys }, `window ${this.id}`);
 		const native: NativeHoldOptions = { duration, button, keys, takeover };
-		refuseMenuPress(this.#session, context, native);
-		await sendInput(
-			this.#session,
-			context,
-			"holdMouse",
-			takeover,
-			fallback => this.#session.holdMouse(this.id, x, y, { ...native, ...fallback }),
-			this.pid,
-		);
+		await this.#press(context, "holdMouse", native, opts => this.#session.holdMouse(this.id, x, y, opts));
 	}
 
 	async observe(options?: ScreenshotOptions & AxOptions): Promise<ObservationResult> {
 		strictOptions(options, observeKeys, "observe");
 		const context = this.#getContext();
+		const { captureMaxWidth: maxWidth, captureMaxHeight: maxHeight } = context.snapshot;
 		const result = await nativeCall(context.signal, () =>
 			this.#session.observe(
 				this.id,
-				{
-					maxWidth: context.snapshot.captureMaxWidth,
-					maxHeight: context.snapshot.captureMaxHeight,
-				},
+				{ maxWidth, maxHeight },
 				options && { all: options.all, maxDepth: options.maxDepth },
 			),
 		);
 		const screenshot = await emitScreenshot(context, result.capture, options);
 		const ax = treeText(result.accessibility);
 		if (!options?.silent) context.output.push({ type: "text", text: ax });
-		return {
-			...screenshot,
-			ax,
-			nodeCount: result.accessibility.nodeCount,
-			truncated: result.accessibility.truncated,
-		};
+		const { nodeCount, truncated } = result.accessibility;
+		return { ...screenshot, ax, nodeCount, truncated };
 	}
 
 	async bringToCurrentSpace(): Promise<void> {
@@ -1544,12 +1424,17 @@ class Win extends WindowAccess {
 	}
 
 	ref(ref: string): ElRef {
-		validateString(ref, "ref(ref)", { nonEmpty: true });
-		return new ElRef(ref, this.#getContext, async () => {
-			const { signal } = this.#getContext();
-			return new El(this.#session, this.#getContext, await nativeCall(signal, () => this.#session.axNode(ref)));
-		});
+		return elementRef(this.#session, this.#getContext, ref);
 	}
+}
+
+function elementRef(session: NativeDesktopSession, getContext: RunContextAccessor, ref: string): ElRef {
+	validateString(ref, "ref(ref)", { nonEmpty: true });
+	return new ElRef(
+		ref,
+		getContext,
+		async () => new El(session, getContext, await nativeRead(getContext, () => session.axNode(ref))),
+	);
 }
 
 /** Hosts the persistent JavaScript runtime and native desktop session. */
@@ -1567,9 +1452,8 @@ export class ComputerWorkerCore {
 	/** Settles when this worker's latest `clipboard.write` finished. */
 	#clipboardWrite: Promise<void> = Promise.resolve();
 	/**
-	 * Per-run context, carried through AsyncLocalStorage so async work leaked
-	 * from an ended run (timers, dangling promises) keeps that run's aborted
-	 * context instead of borrowing the next run's signal and read-only policy.
+	 * Per-run context, carried through AsyncLocalStorage so async work leaked from an ended run (timers, dangling
+	 * promises) keeps that run's aborted context instead of borrowing the next run's signal and read-only policy.
 	 */
 	readonly #runContexts = new AsyncLocalStorage<ComputerRunContext>();
 	#closed = false;
@@ -1620,6 +1504,12 @@ export class ComputerWorkerCore {
 		}
 	}
 
+	#sendError(type: "result" | "capabilities", id: string, error: RunErrorPayload, output?: ComputerRunOk): void {
+		this.#transport.send(
+			type === "result" && output ? { type, id, ok: false, error, output } : { type, id, ok: false, error },
+		);
+	}
+
 	/** Returns the raw session; the desktop scope gets `#guarded`, which checks for the user's Escape on every access. */
 	async #ensureSession(snapshot: ComputerSessionSnapshot, escape: ComputerEscapeScope): Promise<NativeDesktopSession> {
 		if (this.#session) return this.#session;
@@ -1636,9 +1526,8 @@ export class ComputerWorkerCore {
 					escapeStopKey: escape.key,
 					agentId: snapshot.agentId,
 				});
-				const guarded = this.#guard(session);
+				this.#guarded = this.#guard(session);
 				this.#session = session;
-				this.#guarded = guarded;
 				return session;
 			} catch (error) {
 				throw nativeError(error);
@@ -1653,33 +1542,14 @@ export class ComputerWorkerCore {
 		}
 	}
 
-	#ensureRuntime(snapshot: ComputerSessionSnapshot): JsRuntime {
-		if (this.#runtime) return this.#runtime;
-		this.#runtime = new JsRuntime({ initialCwd: snapshot.cwd, sessionId: snapshot.sessionId });
-		return this.#runtime;
-	}
-
 	async #run(message: Extract<ComputerWorkerInbound, { type: "run" }>): Promise<void> {
-		if (this.#closed) {
-			this.#transport.send({
-				type: "result",
-				id: message.id,
-				ok: false,
-				error: errorPayload(new ToolError("Computer worker is closed")),
-			});
-			return;
-		}
-		if (this.#active) {
-			this.#transport.send({
-				type: "result",
-				id: message.id,
-				ok: false,
-				error: errorPayload(
-					new ToolError(
+		if (this.#closed || this.#active) {
+			const error = this.#closed
+				? new ToolError("Computer worker is closed")
+				: new ToolError(
 						"Computer worker is busy: another computer call from this session is still running. Await each call before starting the next instead of running them together (Promise.all, asyncio.gather), or group the steps in one computer.run(...)",
-					),
-				),
-			});
+					);
+			this.#sendError("result", message.id, errorPayload(error));
 			return;
 		}
 		const timeoutSignal = AbortSignal.timeout(message.timeoutMs);
@@ -1733,24 +1603,24 @@ export class ComputerWorkerCore {
 			if (displayTurn !== undefined && displayTurn > this.#releasedTurn) session.holdDisplayUntilReleased();
 			// Under `refuse` no foreground control stands, including a grant the
 			// model acquired before the user chose `refuse`.
-			if (message.session.backgroundFallback === "refuse" && session.controlState().active) session.releaseControl();
-			const runtime = this.#ensureRuntime(message.session);
+			if (message.session.takeover === "refuse" && session.controlState().active) session.releaseControl();
+			this.#runtime ??= new JsRuntime({ initialCwd: message.session.cwd, sessionId: message.session.sessionId });
+			const runtime = this.#runtime;
 			runtime.setCwd(message.session.cwd);
-			const desktop = this.#createDesktopScope(session);
 			runtime.setRunScope({
-				desktop: bindRunFacade(desktop, signal),
+				desktop: bindRunFacade(this.#createDesktopScope(session), signal),
 				assert: (condition: unknown, text?: string): void => {
 					if (!condition) throw new ToolError(text ?? "Assertion failed");
 				},
 				wait: (msOrPredicate: number | (() => unknown), options?: WaitPredicateOptions): Promise<unknown> => {
-					strictOptions(options, typeof msOrPredicate === "number" ? {} : waitPredicateOptionsKeys, "wait");
-					const resolved =
-						typeof msOrPredicate === "number"
-							? undefined
-							: {
-									timeout: resolvePredicateTimeout(message.timeoutMs, options?.timeout),
-									interval: options?.interval,
-								};
+					const predicate = typeof msOrPredicate !== "number";
+					strictOptions(options, predicate ? waitPredicateKeys : [], "wait");
+					const resolved = predicate
+						? {
+								timeout: resolvePredicateTimeout(message.timeoutMs, options?.timeout),
+								interval: options?.interval,
+							}
+						: undefined;
 					return markHandled(waitForRun(msOrPredicate, signal, resolved));
 				},
 			});
@@ -1800,44 +1670,31 @@ export class ComputerWorkerCore {
 			runAc.abort(postmortem.markExpectedCleanupError(new ToolAbortError("Computer run ended")));
 			if (this.#active?.id === message.id) this.#active = null;
 		}
+		const partial = (): ComputerRunOk => ({ displays: output.finish(), screenshots, returnValue: undefined });
 		if (failure !== undefined) {
-			this.#transport.send({
-				type: "result",
-				id: message.id,
-				ok: false,
-				error: this.#withScreenState(errorPayload(failure.error)),
-				output: { displays: output.finish(), screenshots, returnValue: undefined },
-			});
+			this.#sendError("result", message.id, this.#withScreenState(errorPayload(failure.error)), partial());
 			return;
 		}
-		if (completed) {
-			let capabilities: DesktopCapabilities;
-			try {
-				capabilities = (await this.#ensureSession(message.session, message.escape)).capabilities;
-			} catch (error) {
-				this.#transport.send({
-					type: "result",
-					id: message.id,
-					ok: false,
-					error: errorPayload(nativeError(error)),
-					output: { displays: output.finish(), screenshots, returnValue: undefined },
-				});
-				return;
-			}
-			if (runContext.backgroundMoveNote && this.#guarded) backgroundMoveNoted.add(this.#guarded);
-			this.#transport.send({
-				type: "result",
-				id: message.id,
-				ok: true,
-				payload: { displays: output.finish(), returnValue: cloneSafe(returnValue), screenshots, capabilities },
-			});
+		if (!completed) return;
+		let capabilities: DesktopCapabilities;
+		try {
+			capabilities = (await this.#ensureSession(message.session, message.escape)).capabilities;
+		} catch (error) {
+			this.#sendError("result", message.id, errorPayload(nativeError(error)), partial());
+			return;
 		}
+		if (runContext.backgroundMoveNote && this.#guarded) backgroundMoveNoted.add(this.#guarded);
+		this.#transport.send({
+			type: "result",
+			id: message.id,
+			ok: true,
+			payload: { displays: output.finish(), returnValue: cloneSafe(returnValue), screenshots, capabilities },
+		});
 	}
 
 	/**
-	 * The user's physical Escape ends the active run for good: the run is
-	 * aborted and this access refused, so a script that catches the cancelled
-	 * operation sends nothing more.
+	 * The user's physical Escape ends the active run for good: the run is aborted and this access refused, so a
+	 * script that catches the cancelled operation sends nothing more.
 	 */
 	#checkEscape(cause?: unknown, notice = ESCAPE_STOPPED_MESSAGE): void {
 		const active = this.#active;
@@ -1878,9 +1735,8 @@ export class ComputerWorkerCore {
 	}
 
 	/**
-	 * A run that fails while the macOS screen is locked or the display asleep
-	 * says so after its own message, which stays first and intact. Aborts and
-	 * sessions that never started are returned unchanged. The state is read
+	 * A run that fails while the macOS screen is locked or the display asleep says so after its own message, which
+	 * stays first and intact. Aborts and sessions that never started are returned unchanged. The state is read
 	 * without queuing, since the failure may be a native request that hangs.
 	 */
 	#withScreenState(payload: RunErrorPayload): RunErrorPayload {
@@ -1894,30 +1750,20 @@ export class ComputerWorkerCore {
 	}
 
 	/**
-	 * Answers a direct capabilities request without executing a script. Unlike a
-	 * run, this never touches `#active`, so it resolves even while a run is in
-	 * flight and always reports the session's current permission/backend state.
+	 * Answers a direct capabilities request without executing a script. Unlike a run, this never touches `#active`,
+	 * so it resolves even while a run is in flight and always reports the session's current permission/backend state.
 	 */
 	async #capabilities(message: Extract<ComputerWorkerInbound, { type: "capabilities" }>): Promise<void> {
 		if (this.#closed) {
-			this.#transport.send({
-				type: "capabilities",
-				id: message.id,
-				ok: false,
-				error: errorPayload(new ToolError("Computer worker is closed")),
-			});
+			this.#sendError("capabilities", message.id, errorPayload(new ToolError("Computer worker is closed")));
 			return;
 		}
 		try {
 			const session = await this.#ensureSession(message.session, message.escape);
 			this.#transport.send({ type: "capabilities", id: message.id, ok: true, capabilities: session.capabilities });
 		} catch (error) {
-			this.#transport.send({
-				type: "capabilities",
-				id: message.id,
-				ok: false,
-				error: errorPayload(error instanceof ToolAbortError ? error : nativeError(error)),
-			});
+			const payload = errorPayload(error instanceof ToolAbortError ? error : nativeError(error));
+			this.#sendError("capabilities", message.id, payload);
 		}
 	}
 
@@ -1935,27 +1781,40 @@ export class ComputerWorkerCore {
 				// A bridged tool acts outside the desktop session, so the user's Escape is checked here too.
 				this.#checkEscape();
 				throwIfAborted(active.signal);
-				return this.#callTool(active, name, args);
+				return this.#request(active, "computer-tc", id => ({
+					type: "tool-call",
+					id,
+					runId: active.id,
+					name,
+					args,
+				}));
 			},
 		};
 	}
 
-	async #callTool(active: ActiveRun, name: string, args: unknown): Promise<unknown> {
-		const id = `computer-tc-${active.id}-${crypto.randomUUID()}`;
-		const { promise, resolve, reject } = Promise.withResolvers<unknown>();
-		active.pendingTools.set(id, { resolve, reject });
-		this.#transport.send({ type: "tool-call", id, runId: active.id, name, args });
-		return await promise;
+	/** Sends a request the host answers with a `tool-reply`; a cancelled run rejects it. */
+	#request(
+		active: ActiveRun,
+		prefix: string,
+		message: (id: string) => Extract<Parameters<ComputerWorkerTransport["send"]>[0], { runId: string }>,
+	): Promise<unknown> {
+		const id = `${prefix}-${active.id}-${crypto.randomUUID()}`;
+		const pending = Promise.withResolvers<unknown>();
+		active.pendingTools.set(id, pending);
+		this.#transport.send(message(id));
+		return pending.promise;
 	}
 
 	async #confirmControl(active: ActiveRun, reason: string, answerDeadline: number): Promise<ControlVerdict> {
 		throwIfAborted(active.signal);
-		const id = `computer-control-${active.id}-${crypto.randomUUID()}`;
-		const pending = Promise.withResolvers<unknown>();
-		active.pendingTools.set(id, pending);
 		const timeoutMs = Math.max(0, Math.floor(answerDeadline - performance.now()));
-		this.#transport.send({ type: "control-request", id, runId: active.id, reason, timeoutMs });
-		const verdict = await pending.promise;
+		const verdict = await this.#request(active, "computer-control", id => ({
+			type: "control-request",
+			id,
+			runId: active.id,
+			reason,
+			timeoutMs,
+		}));
 		return verdict === "approved" || verdict === "no-ui" || verdict === "unanswered" ? verdict : "denied";
 	}
 
@@ -1978,8 +1837,10 @@ export class ComputerWorkerCore {
 	#createDesktopScope(session: NativeDesktopSession): object {
 		const getContext = this.#currentRunContext;
 		const makeWin = (window: DesktopWindow): Win => new Win(session, getContext, window);
-		const el = (node: AxNode): El => new El(session, getContext, node);
-		const listWindows = async (filter: WindowFilter | undefined, signal: AbortSignal) => {
+		const el = (node: AxNode | null | undefined): El | null => (node ? new El(session, getContext, node) : null);
+		const screen = (id: string, label: string): Win =>
+			makeWin({ id, app: label, title: label, x: 0, y: 0, width: 0, height: 0, focused: false });
+		const listWindows = async (filter: WindowFilter | undefined, signal: AbortSignal): Promise<WindowListing> => {
 			const windows = await nativeCall(signal, () => session.listWindows());
 			let appPids: Set<number> | undefined;
 			const app = filter?.app?.toLocaleLowerCase();
@@ -2003,30 +1864,16 @@ export class ComputerWorkerCore {
 				}
 			}
 			const title = filter?.title?.toLocaleLowerCase();
-			return {
-				windows,
-				appPids,
-				matches: windows.filter(window => {
-					if (!filter) return true;
-					return (
-						(filter.id === undefined || window.id === String(filter.id)) &&
+			const matches = windows.filter(
+				window =>
+					!filter ||
+					((filter.id === undefined || window.id === String(filter.id)) &&
 						(!app ||
 							(exactApp ? window.app.toLocaleLowerCase() === app : matchesWindowApp(window, app, appPids))) &&
-						(!title || window.title.toLocaleLowerCase().includes(title))
-					);
-				}),
-			};
+						(!title || window.title.toLocaleLowerCase().includes(title))),
+			);
+			return { windows, appPids, matches };
 		};
-		const desktopTarget = new Win(session, getContext, {
-			id: "desktop",
-			app: "desktop",
-			title: "desktop",
-			x: 0,
-			y: 0,
-			width: 0,
-			height: 0,
-			focused: false,
-		});
 		return {
 			// Direct helpers from both preludes already carry the id from a resolved handle.
 			windowAccess: (id: string): WindowAccess => {
@@ -2036,18 +1883,14 @@ export class ComputerWorkerCore {
 				return new WindowAccess(session, getContext, id);
 			},
 			capabilities: (): DesktopCapabilities => {
-				const { signal } = getContext();
-				throwIfAborted(signal);
+				throwIfAborted(getContext().signal);
 				try {
 					return session.capabilities;
 				} catch (error) {
 					throw nativeError(error);
 				}
 			},
-			displays: async (): Promise<DesktopDisplay[]> => {
-				const { signal } = getContext();
-				return await nativeCall(signal, () => session.listDisplays());
-			},
+			displays: (): Promise<DesktopDisplay[]> => nativeRead(getContext, () => session.listDisplays()),
 			display: async (selector: string): Promise<object> => {
 				const { signal } = getContext();
 				if (typeof selector !== "string" || !selector)
@@ -2057,42 +1900,18 @@ export class ComputerWorkerCore {
 					if (!displays.some(display => display.id === selector))
 						throw new ToolError(`Unknown display: ${selector}`);
 				}
-				const target = new Win(session, getContext, {
-					id: `display:${selector}`,
-					app: "",
-					title: "",
-					x: 0,
-					y: 0,
-					width: 0,
-					height: 0,
-					focused: false,
-				});
-				return {
-					id: selector,
-					screenshot: target.screenshot.bind(target),
-					zoom: target.zoom.bind(target),
-					click: target.click.bind(target),
-					doubleClick: target.doubleClick.bind(target),
-					move: target.move.bind(target),
-					drag: target.drag.bind(target),
-					scroll: target.scroll.bind(target),
-					type: target.type.bind(target),
-					press: target.press.bind(target),
-					holdKeys: target.holdKeys.bind(target),
-					holdMouse: target.holdMouse.bind(target),
-				};
+				return { id: selector, ...screen(`display:${selector}`, "").screenHelpers() };
 			},
 			apps: {
 				list: async (options?: ApplicationQuery): Promise<Application[]> => {
 					strictOptions(options, applicationQueryKeys, "apps.list");
-					const { signal } = getContext();
-					return await nativeCall(signal, () => session.listApplications(options));
+					return nativeRead(getContext, () => session.listApplications(options));
 				},
 				open: async (
 					id: string,
 					options?: ApplicationOpenOptions,
-				): Promise<Application & { window: Win | null }> => {
-					strictOptions(options, applicationOpenOptionsKeys, "apps.open");
+				): Promise<Omit<OpenedApplication, "window"> & { window: Win | null }> => {
+					strictOptions(options, applicationOpenKeys, "apps.open");
 					const context = getContext();
 					guardRun(context, "apps.open");
 					validateString(id, "apps.open(id)", { nonEmpty: true });
@@ -2125,6 +1944,12 @@ export class ComputerWorkerCore {
 					const { window: shown, ...application } = await nativeCall(context.signal, () =>
 						session.openApplication(target, open),
 					);
+					if (application.inFrontOf) {
+						const [app, user] = [application.name, application.inFrontOf.name].map(name =>
+							sanitizeText(name).replace(/[\t\n`]/g, " "),
+						);
+						context.output.push({ type: "text", text: prompt.render(openInFrontNote, { app, user }).trim() });
+					}
 					return { ...application, window: shown ? makeWin(shown) : null };
 				},
 			},
@@ -2140,7 +1965,7 @@ export class ComputerWorkerCore {
 						"hand the agent foreground control of the desktop",
 						"Window input needs no control; it runs in the background.",
 					);
-					strictObject(options, Object.keys(controlAcquireOptionsKeys), "control.acquire");
+					strictObject(options, controlAcquireKeys, "control.acquire");
 					if (typeof options.reason !== "string" || !options.reason.trim())
 						throw new ToolError("control.acquire requires a non-empty reason");
 					if (session.controlState().active) return { active: true };
@@ -2161,8 +1986,7 @@ export class ComputerWorkerCore {
 			},
 			windows: async (filter?: Omit<WindowFilter, "wait">): Promise<DesktopWindow[]> => {
 				strictOptions(filter, windowListFilterKeys, "windows");
-				const { signal } = getContext();
-				const { matches } = await listWindows(filter, signal);
+				const { matches } = await listWindows(filter, getContext().signal);
 				return matches.slice(0, MAX_LISTED_WINDOWS);
 			},
 			window: async (selector: string | number | WindowFilter): Promise<Win> => {
@@ -2172,18 +1996,16 @@ export class ComputerWorkerCore {
 				const wait = typeof selector === "object" && selector !== null ? windowWait(selector.wait) : 0;
 				// Monotonic, like the run deadline: a wall-clock step must not end or stretch the wait.
 				const deadline = performance.now() + wait;
-				let windows: DesktopWindow[];
-				let matches: DesktopWindow[];
-				let appPids: ReadonlySet<number> | undefined;
+				let listed: WindowListing;
 				for (;;) {
-					const listed = await listWindows(id === undefined ? (selector as WindowFilter) : { id }, signal);
-					({ windows, matches, appPids } = listed);
+					listed = await listWindows(id === undefined ? (selector as WindowFilter) : { id }, signal);
 					// The last interval sleeps only what is left, so the final listing lands at the deadline.
 					const remaining = deadline - performance.now();
-					if (matches.length > 0 || remaining <= 0) break;
+					if (listed.matches.length > 0 || remaining <= 0) break;
 					await waitForRun(Math.min(WINDOW_WAIT_INTERVAL_MS, remaining), signal);
 				}
-				// Untyped scripts may pass nothing or `null`, which `matchesFilter` accepts as no filter: a desktop with one
+				const { windows, matches, appPids } = listed;
+				// Untyped scripts may pass nothing or `null`, which the filter accepts as no filter: a desktop with one
 				// window returns it, and otherwise the error names the missing selector.
 				const unfiltered =
 					selector == null
@@ -2212,38 +2034,14 @@ export class ComputerWorkerCore {
 				return makeWin(matches[0]!);
 			},
 			focusedWindow: async (): Promise<Win | null> => {
-				const { signal } = getContext();
-				const window = (await nativeCall(signal, () => session.listWindows())).find(candidate => candidate.focused);
+				const window = (await nativeRead(getContext, () => session.listWindows())).find(entry => entry.focused);
 				return window ? makeWin(window) : null;
 			},
-			screenshot: (options?: ScreenshotOptions) => captureScreenshot(session, getContext, "desktop", options),
-			zoom: desktopTarget.zoom.bind(desktopTarget),
-			click: desktopTarget.click.bind(desktopTarget),
-			doubleClick: desktopTarget.doubleClick.bind(desktopTarget),
-			move: desktopTarget.move.bind(desktopTarget),
-			drag: desktopTarget.drag.bind(desktopTarget),
-			scroll: desktopTarget.scroll.bind(desktopTarget),
-			type: desktopTarget.type.bind(desktopTarget),
-			press: desktopTarget.press.bind(desktopTarget),
-			holdKeys: desktopTarget.holdKeys.bind(desktopTarget),
-			holdMouse: desktopTarget.holdMouse.bind(desktopTarget),
-			elementAt: async (x: number, y: number): Promise<El | null> => {
-				const { signal } = getContext();
-				const node = await nativeCall(signal, () => session.axElementAt("desktop", x, y));
-				return node ? el(node) : null;
-			},
-			focusedElement: async (): Promise<El | null> => {
-				const { signal } = getContext();
-				const node = await nativeCall(signal, () => session.axFocused());
-				return node ? el(node) : null;
-			},
-			ref: (ref: string): ElRef => {
-				validateString(ref, "ref(ref)", { nonEmpty: true });
-				return new ElRef(ref, getContext, async () => {
-					const { signal } = getContext();
-					return el(await nativeCall(signal, () => session.axNode(ref)));
-				});
-			},
+			...screen("desktop", "desktop").screenHelpers(),
+			elementAt: async (x: number, y: number): Promise<El | null> =>
+				el(await nativeRead(getContext, () => session.axElementAt("desktop", x, y))),
+			focusedElement: async (): Promise<El | null> => el(await nativeRead(getContext, () => session.axFocused())),
+			ref: (ref: string): ElRef => elementRef(session, getContext, ref),
 			clipboard: {
 				read: async (): Promise<string> => {
 					const { signal } = getContext();
@@ -2259,8 +2057,7 @@ export class ComputerWorkerCore {
 					const context = getContext();
 					guardRun(context, "clipboard.write");
 					validateString(text, "clipboard.write(text)");
-					// Clipboard access is part of the native desktop surface and remains
-					// outside the worker's readiness-only import graph.
+					// Kept off the worker's readiness-only import graph, like `read`.
 					const { copyToClipboard } = await import("../../utils/clipboard");
 					// `copyToClipboard` queues behind the previous write; wait out this worker's own writes
 					// first, so the Escape check below is the last step before this one starts.

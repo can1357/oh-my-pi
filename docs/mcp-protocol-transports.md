@@ -55,11 +55,29 @@ The link and each upstream allocate their own ids. Upstream ids default to incre
 
 ## Era detection
 
-`mcpUpstreams.probe` decides a server's era once, on a throwaway upstream, and the store remembers it (a handshake-era verdict is rechecked after 7 days, so an upgraded server starts being shared):
+`mcpUpstreams.probe` detects a server's era on a throwaway upstream, and the store remembers it.
+A handshake-era verdict is rechecked after 7 days, so an upgraded server starts being shared.
+The v1-to-v2 cache upgrade clears old era verdicts once, but keeps cached results.
 
-- **stdio**: the probe writes `server/discover` and then `initialize`. A discover result or a modern-only error (`-32020`, `-32021`, `-32022`) means modern; otherwise the `initialize` result means handshake-era. The probe process is always killed.
-- **http**: a modern `server/discover` POST. A discover result or a modern-only error body means modern. Anything else that is not an auth failure is confirmed with a legacy `initialize`. `401`/`403` surface unchanged so OAuth discovery can read the challenge.
+- **stdio**: the probe writes `initialize` and then `server/discover`; strict handshake-era servers such as rmcp exit unless `initialize` comes first.
+  A discover result that lists `2026-07-28` means modern. If `initialize` succeeds and `server/discover` is refused as an unknown method, a second process is asked `server/discover` first: servers of both eras (TypeScript SDK v2 `serveStdio`) pin the era to the first request. A discover result there means modern; anything else keeps the handshake-era verdict.
+  If `initialize` fails, a discover result or a modern error still means modern.
+  Probe processes are always killed.
+- **http**: the probe sends a modern `server/discover` POST.
+  A discover result that lists `2026-07-28`, or a recognized modern error, means modern. An unrecognized JSON-RPC reply or an eligible HTTP status (`400`, `404`, `405`, `415`, `422`) can fall back to a legacy `initialize`.
+  An unsupported-version error that lists a handshake-era revision falls back under any status.
+  `401`/`403` surface unchanged so OAuth discovery can read the challenge.
 - **sse**: always handshake-era.
+
+Error codes `-32020` and `-32021` indicate a modern server.
+An unsupported-version error (`-32022`) does too, unless its `data.supported` explicitly lists a compatible handshake-era revision (`2025-11-25`, `2025-06-18`, `2025-03-26`, or `2024-11-05`).
+Missing, malformed, or future-only version lists do not trigger a legacy handshake.
+
+If a modern unit's upstream returns `-32022`, the host expires its modern verdict without touching results or a newer handshake-era verdict.
+The link then re-probes once for every request rejected on that attachment, and reconnects to a separate handshake-era unit only if the probe confirms that era.
+Each rejected request waits for the re-probe within its own signal and remaining deadline, so its caller's next request finds the link moved.
+It then fails with the original error, or with the abort reason if its caller cancelled meanwhile; it is never replayed automatically.
+The re-probe belongs to the link: a caller that stops waiting neither ends it nor detaches the link.
 
 ## Upstream transports
 
@@ -83,7 +101,7 @@ Modern mode:
 - Responses are JSON or an SSE stream ending with the response. `subscriptions/listen` is a POST whose stream stays open. Closing the stream is the cancellation.
 - No session id, GET stream, DELETE or `Last-Event-ID`.
 
-Legacy mode (handshake-era servers) is the 2025-11-25 binding: `Mcp-Session-Id`, the optional GET listener started after `notifications/initialized`, `Last-Event-ID` resumption that never replays a POST, and DELETE on close.
+Legacy mode (handshake-era servers) is the 2025-11-25 binding: `Mcp-Session-Id`, the optional GET listener started after `notifications/initialized`, `Last-Event-ID` resumption that never replays a POST, and DELETE on close. A GET answered with 405, another error status or a body that is not `text/event-stream` runs without a listener; a listener stream that ends without a resumable event id is dropped while the session stays open. Session loss is a 404 on a POST that carried the session id.
 
 Both modes: generated headers win over configured ones case-insensitively; origin-locked headers are dropped on cross-origin redirects. A non-OK response becomes `HTTP <status>: <text>` with `WWW-Authenticate` and `Mcp-Auth-Server` hints appended. The transport does not refresh credentials: on `401`/`403` the session's refresh hook resolves new headers, the link retargets to that identity, and the request is retried once.
 

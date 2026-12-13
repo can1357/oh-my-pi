@@ -1,14 +1,15 @@
 /**
  * The single per-user omp daemon process (`__omp_worker_daemon`): one
- * listener, hello/token auth, control-op dispatch into the {@link UnitTable},
- * raw tunnels after `attach`, board/completion fan-out, idle exit, and in-place
- * re-exec into a newer client's build on `upgrade`.
+ * control listener with hello/token auth, dispatch into the {@link UnitTable},
+ * raw tunnels after `attach`, board/completion fan-out, a local touch broker,
+ * idle exit, and in-place re-exec into a newer client's build on `upgrade`.
  */
 import * as fs from "node:fs/promises";
-import { execReplace, FileLock, type IpcConnection, IpcServer } from "@oh-my-pi/pi-natives";
-import { isEnoent, isRecord, logger, postmortem, setProcessName } from "@oh-my-pi/pi-utils";
+import { execReplace, FileLock, type IpcConnection, IpcServer, TouchBroker } from "@oh-my-pi/pi-natives";
+import { errorMessage, isEnoent, isRecord, logger, postmortem, setProcessName } from "@oh-my-pi/pi-utils";
 import { daemonBuildId } from "./build";
-import { isSameProcess, processStartTime } from "./children";
+import { processStartTime } from "./children";
+import { liveHandover } from "./launch";
 import type { ModuleClient, ModuleTunnel } from "./module";
 import { DAEMON_MODULES } from "./modules";
 import {
@@ -17,13 +18,19 @@ import {
 	daemonEndpoint,
 	daemonHandoverPath,
 	daemonLockPath,
+	daemonStartFailurePath,
 	daemonTcpAddress,
 	daemonTokenPath,
+	daemonTouchEndpoint,
 } from "./paths";
 import {
 	compareDaemonBuilds,
+	DAEMON_IDLE_EXIT_GRACE_ENV,
+	DAEMON_IDLE_EXIT_GRACE_MS,
 	DAEMON_PROTOCOL_VERSION,
 	DAEMON_RESUME_ENV,
+	DAEMON_RESUME_LEASE_GRACE_ENV,
+	DAEMON_RESUME_LEASE_GRACE_MS,
 	DAEMON_WORKER_ARG,
 	type DaemonEvent,
 	type DaemonHello,
@@ -32,18 +39,15 @@ import {
 	type DaemonResults,
 	type DaemonWelcome,
 } from "./protocol";
+import { DaemonStartError, recordStartFailure } from "./start-failure";
 import { DaemonStore } from "./store";
 import { type UnitConnection, UnitTable } from "./units";
 
-/** Grace after the last connection closes (and no unit holds the daemon) before it exits. */
-const IDLE_EXIT_GRACE_MS = 3_000;
 /** Control lines carry whole launch environments; tunnels are unframed. */
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 const LISTEN_OPTIONS = { framing: "lines", maxFrameBytes: MAX_FRAME_BYTES } as const;
 /** How long a re-exec'd image (or one whose exec failed) retries for the lock a stepping-aside daemon briefly holds. */
 const LOCK_HANDOVER_TIMEOUT_MS = 10_000;
-/** A handover record older than this is stale even when its pid is alive. */
-const HANDOVER_MAX_AGE_MS = 60_000;
 
 /** Daemon side of one tunnelled connection. */
 class ConnectionTunnel implements ModuleTunnel {
@@ -119,10 +123,6 @@ class DaemonConnection implements UnitConnection {
 	}
 }
 
-function errorMessage(error: unknown): string {
-	return error instanceof Error ? error.message : String(error);
-}
-
 function parseHello(line: string): DaemonHello {
 	const value: unknown = JSON.parse(line);
 	if (!isRecord(value) || typeof value.v !== "number" || typeof value.token !== "string" || !isRecord(value.client)) {
@@ -172,36 +172,54 @@ class Daemon {
 	#lock: FileLock;
 	readonly #store: DaemonStore;
 	readonly #units: UnitTable;
+	readonly #idleExitGraceMs: number;
 	readonly #startedAt = Date.now();
 	readonly #connections = new Set<DaemonConnection>();
 	readonly #finished = Promise.withResolvers<void>();
 	#server: IpcServer | undefined;
+	#touch: TouchBroker | undefined;
 	#idleTimer: NodeJS.Timeout | undefined;
 	/** `upgrade` or `shutdown` began: new requests are rejected. */
 	#closing = false;
 	#shutdown: Promise<void> | undefined;
 
-	constructor(token: string, lock: FileLock, store: DaemonStore, resumed: boolean) {
+	constructor(
+		token: string,
+		lock: FileLock,
+		store: DaemonStore,
+		resumed: boolean,
+		leaseGraceMs: number,
+		idleExitGraceMs: number,
+	) {
 		this.#token = token;
 		this.#lock = lock;
 		this.#store = store;
+		this.#idleExitGraceMs = idleExitGraceMs;
 		this.#units = new UnitTable({
 			store,
 			modules: DAEMON_MODULES,
 			resumed,
+			leaseGraceMs,
 			onLivenessChange: () => this.#scheduleIdleExit(),
 		});
 	}
 
-	async run(): Promise<void> {
+	/** Start the units and listen; rejects when the daemon cannot serve. */
+	async start(): Promise<void> {
 		await this.#units.start();
 		await this.#listen();
 		this.#scheduleIdleExit();
-		await this.#finished.promise;
+	}
+
+	/** Settles once the daemon has shut down or replaced itself. */
+	get finished(): Promise<void> {
+		return this.#finished.promise;
 	}
 
 	async #listen(): Promise<void> {
 		const tcp = daemonTcpAddress();
+		// A successful control handshake also signals that the local touch endpoint is ready.
+		this.#touch = await TouchBroker.listen(daemonTouchEndpoint(), this.#token, () => this.#scheduleIdleExit());
 		const accept = (connection: IpcConnection): void => this.#accept(connection);
 		this.#server = tcp
 			? await IpcServer.listenTcp(tcp.host, tcp.port, LISTEN_OPTIONS, accept)
@@ -213,6 +231,7 @@ class Daemon {
 	shutdown(): Promise<void> {
 		this.#shutdown ??= (async () => {
 			this.#closing = true;
+			this.#touch?.stopAccepting();
 			clearTimeout(this.#idleTimer);
 			this.#idleTimer = undefined;
 			try {
@@ -231,6 +250,8 @@ class Daemon {
 	async #closeTransport(): Promise<void> {
 		await this.#server?.close();
 		this.#server = undefined;
+		await this.#touch?.close();
+		this.#touch = undefined;
 		for (const connection of this.#connections) connection.connection.destroy();
 		this.#connections.clear();
 	}
@@ -354,6 +375,8 @@ class Daemon {
 				return units.release(state, request.lease);
 			case "stop":
 				return units.stop(request);
+			case "detach":
+				return units.detach(request);
 			case "restart":
 				return units.restart(request);
 			case "mode":
@@ -385,6 +408,7 @@ class Daemon {
 				return this.#upgrade(state);
 			case "shutdown":
 				this.#closing = true;
+				this.#touch?.stopAccepting();
 				return {} satisfies DaemonResults["shutdown"];
 			default: {
 				const unknown: { op: string } = request;
@@ -395,8 +419,18 @@ class Daemon {
 
 	#upgrade(state: DaemonConnection): DaemonResults["upgrade"] {
 		const hello = state.hello;
-		if (!hello || hello.client.exe.length === 0) return { reexec: false };
-		if (compareDaemonBuilds(hello.client.build, daemonBuildId()) <= 0) return { reexec: false };
+		if (!hello || hello.client.exe.length === 0) return { reexec: false, reason: "no-exe" };
+		if (compareDaemonBuilds(hello.client.build, daemonBuildId()) <= 0) return { reexec: false, reason: "not-newer" };
+		if (this.#units.blocksUpgrade()) return { reexec: false, reason: "busy" };
+		if (this.#touch && !this.#touch.stopIfIdle()) {
+			// Open routes belong to running tool steps; the client asks again once they may have closed.
+			logger.warn("Daemon upgrade deferred: touch routes are open", {
+				build: daemonBuildId(),
+				client: hello.client.build,
+				clientPid: hello.client.pid,
+			});
+			return { reexec: false, reason: "busy" };
+		}
 		this.#closing = true;
 		return { reexec: true };
 	}
@@ -411,6 +445,13 @@ class Daemon {
 		}
 		clearTimeout(this.#idleTimer);
 		this.#idleTimer = undefined;
+		// The lock cannot cross the exec; a daemon that wins it in the gap sees this record and steps aside.
+		// Written before any connection closes: clients that see this record wait for this pid instead of
+		// launching replacements.
+		await Bun.write(
+			daemonHandoverPath(),
+			JSON.stringify({ pid: process.pid, startedAt: processStartTime(process.pid), at: Date.now() }),
+		);
 		await this.#units.prepareReexec();
 		await this.#closeTransport();
 		const [command, ...rest] = hello.client.exe;
@@ -421,11 +462,6 @@ class Daemon {
 			if (value !== undefined) env[name] = value;
 		}
 		env[DAEMON_RESUME_ENV] = "1";
-		// The lock cannot cross the exec; a daemon that wins it in the gap sees this record and steps aside.
-		await Bun.write(
-			daemonHandoverPath(),
-			JSON.stringify({ pid: process.pid, startedAt: processStartTime(process.pid), at: Date.now() }),
-		);
 		// Output read from here on would have no log to land in: leave it in the pipes for the successor.
 		await this.#units.pauseOutput();
 		// Last await.
@@ -458,9 +494,13 @@ class Daemon {
 		this.#scheduleIdleExit();
 	}
 
-	/** Exit once nothing is connected and no unit but `hold: "detached"` ones is live. */
+	#keepsDaemonAlive(): boolean {
+		return this.#connections.size > 0 || this.#touch?.active === true || this.#units.keepsDaemonAlive();
+	}
+
+	/** Exit once no control connection, touch route, or managed unit needs the daemon. */
 	#scheduleIdleExit(): void {
-		if (this.#closing || this.#connections.size > 0 || this.#units.keepsDaemonAlive()) {
+		if (this.#closing || this.#keepsDaemonAlive()) {
 			clearTimeout(this.#idleTimer);
 			this.#idleTimer = undefined;
 			return;
@@ -468,30 +508,9 @@ class Daemon {
 		if (this.#idleTimer) return;
 		this.#idleTimer = setTimeout(() => {
 			this.#idleTimer = undefined;
-			if (this.#closing || this.#connections.size > 0 || this.#units.keepsDaemonAlive()) return;
+			if (this.#closing || this.#keepsDaemonAlive() || (this.#touch && !this.#touch.stopIfIdle())) return;
 			void this.shutdown();
-		}, IDLE_EXIT_GRACE_MS);
-	}
-}
-
-interface Handover {
-	pid: number;
-	startedAt?: number;
-	at: number;
-}
-
-async function readHandover(): Promise<Handover | undefined> {
-	try {
-		const value: unknown = await Bun.file(daemonHandoverPath()).json();
-		if (!isRecord(value) || typeof value.pid !== "number" || typeof value.at !== "number") return undefined;
-		return {
-			pid: value.pid,
-			startedAt: typeof value.startedAt === "number" ? value.startedAt : undefined,
-			at: value.at,
-		};
-	} catch (error) {
-		if (!isEnoent(error)) logger.debug("Unreadable daemon handover record", { error: errorMessage(error) });
-		return undefined;
+		}, this.#idleExitGraceMs);
 	}
 }
 
@@ -505,13 +524,8 @@ async function acquireDaemonLock(retryMs: number): Promise<FileLock | undefined>
 	for (;;) {
 		const lock = FileLock.tryAcquire(daemonLockPath());
 		if (lock.acquired) {
-			const handover = await readHandover();
-			const yieldTo =
-				handover !== undefined &&
-				handover.pid !== process.pid &&
-				Date.now() - handover.at < HANDOVER_MAX_AGE_MS &&
-				isSameProcess(handover.pid, handover.startedAt);
-			if (!yieldTo) {
+			const handover = await liveHandover();
+			if (handover === undefined || handover.pid === process.pid) {
 				await fs.rm(daemonHandoverPath(), { force: true });
 				return lock;
 			}
@@ -522,6 +536,12 @@ async function acquireDaemonLock(retryMs: number): Promise<FileLock | undefined>
 		if (Date.now() >= deadline) return undefined;
 		await Bun.sleep(25);
 	}
+}
+
+/** Milliseconds from env var `name` when positive, else `fallback`. */
+function graceMsFromEnv(name: string, fallback: number): number {
+	const graceMs = Number(process.env[name]);
+	return graceMs > 0 ? graceMs : fallback;
 }
 
 /** Run the daemon until it goes idle, is shut down, or replaces itself. Returns at once when another daemon holds the lock. */
@@ -538,22 +558,44 @@ export async function startDaemonFromEnvironment(): Promise<void> {
 	setProcessName("omp daemon");
 	let store: DaemonStore | undefined;
 	let daemon: Daemon | undefined;
+	let started = false;
 	try {
 		const token = await readOrCreateToken();
 		store = DaemonStore.open(daemonDbPath());
-		daemon = new Daemon(token, lock, store, resumed);
+		daemon = new Daemon(
+			token,
+			lock,
+			store,
+			resumed,
+			graceMsFromEnv(DAEMON_RESUME_LEASE_GRACE_ENV, DAEMON_RESUME_LEASE_GRACE_MS),
+			graceMsFromEnv(DAEMON_IDLE_EXIT_GRACE_ENV, DAEMON_IDLE_EXIT_GRACE_MS),
+		);
 		const cancelCleanup = postmortem.register("omp-daemon", () => daemon?.shutdown());
 		try {
-			await daemon.run();
+			await daemon.start();
+			started = true;
+			// Best-effort: a stale backoff record that cannot be removed must not tear down a daemon that is serving.
+			await fs.rm(daemonStartFailurePath(), { force: true }).catch(error => {
+				logger.warn("Could not remove the daemon start-failure record", { error: errorMessage(error) });
+			});
+			await daemon.finished;
 		} finally {
 			cancelCleanup();
 		}
 	} catch (error) {
+		// Record a failed start (still under the lock) so clients back off instead of respawning per dial.
+		const failure = started ? undefined : await recordStartFailure(error).catch(() => undefined);
 		if (daemon) await daemon.shutdown();
 		else {
 			store?.close();
 			lock.release();
 		}
-		throw error;
+		if (!failure) throw error;
+		// The first failure of a kind reaches the fatal log; repeats only count up in the record.
+		if (failure.attempts > 1) {
+			process.exitCode = 1;
+			return;
+		}
+		throw new DaemonStartError(failure, error);
 	}
 }

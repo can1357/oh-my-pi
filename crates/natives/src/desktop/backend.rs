@@ -293,13 +293,14 @@ pub trait Backend: Send {
 		false
 	}
 	/// Waits, before a window or element takeover takes the input lease,
-	/// until the backend lets it start: X11 and macOS wait for the user to
-	/// pause. Backends that see no user input admit it at once.
+	/// until the backend lets it start: X11, macOS and Windows wait for the
+	/// user to pause. Backends that see no user input admit it at once.
 	fn admit_takeover(&mut self) -> CoreResult<()> {
 		Ok(())
 	}
 	/// With the lease held: whether the last [`Self::admit_takeover`] still
-	/// holds (on X11 and macOS, the user has pressed nothing since).
+	/// holds (on X11 and macOS, the user has pressed nothing since; on Windows,
+	/// the session has had no input but OMP's).
 	fn takeover_admitted(&mut self) -> CoreResult<bool> {
 		Ok(true)
 	}
@@ -307,6 +308,11 @@ pub trait Backend: Send {
 	/// returned guard drops. Backends without one return `None`.
 	fn hold_display_awake(&mut self) -> Option<DisplayAwakeHold> {
 		None
+	}
+	/// Undo what the session changed on the desktop when the session closes,
+	/// reporting what could not be undone; dropping the backend only tries.
+	fn close(&mut self) -> CoreResult<()> {
+		Ok(())
 	}
 	/// Why `target` is missing from the last [`Self::windows`] when that is
 	/// not because the window closed, such as an application that did not

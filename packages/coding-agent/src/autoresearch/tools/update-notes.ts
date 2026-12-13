@@ -1,12 +1,10 @@
-import { type UpdateNotesDetails } from "@oh-my-pi/pi-tui/tools/autoresearch";
-import { updateNotesToolRenderer } from "@oh-my-pi/pi-tui/tools/autoresearch";
+import { type UpdateNotesDetails } from "../tool-details";
 import { type } from "@oh-my-pi/omptype";
-import * as vcs from "@oh-my-pi/pi-natives/vcs";
 
 import type { ToolDefinition } from "../../extensibility/extensions";
 
 import { buildExperimentState } from "../state";
-import { openAutoresearchStorageIfExists } from "../storage";
+import { NO_ACTIVE_SESSION_ERROR, openActiveSession } from "../storage";
 import type { AutoresearchToolFactoryOptions } from "../types";
 
 const updateNotesSchema = type({
@@ -18,7 +16,6 @@ export function createUpdateNotesTool(
 	options: AutoresearchToolFactoryOptions,
 ): ToolDefinition<typeof updateNotesSchema, UpdateNotesDetails> {
 	return {
-		...updateNotesToolRenderer,
 		name: "update_notes",
 		label: "Update Notes",
 		description:
@@ -26,19 +23,9 @@ export function createUpdateNotesTool(
 		parameters: updateNotesSchema,
 		defaultInactive: true,
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
-			const storage = await openAutoresearchStorageIfExists(ctx.cwd);
-			const currentBranch = (await vcs.git(ctx.cwd)?.currentBranch()) ?? null;
-			const session = storage?.getActiveSessionForBranch(currentBranch) ?? null;
-			if (!storage || !session) {
-				return {
-					content: [
-						{
-							type: "text",
-							text: "Error: no active autoresearch session for the current branch. Call init_experiment first.",
-						},
-					],
-				};
-			}
+			const active = await openActiveSession(ctx.cwd);
+			if (!active) return { content: [{ type: "text", text: NO_ACTIVE_SESSION_ERROR }] };
+			const { storage, session } = active;
 
 			const trimmedIdea = params.append_idea?.trim() ?? "";
 			const nextNotes = trimmedIdea.length > 0 ? appendIdea(session.notes, trimmedIdea) : params.body;

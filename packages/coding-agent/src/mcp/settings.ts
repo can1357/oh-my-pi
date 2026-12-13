@@ -2,8 +2,7 @@
  * Settings declared by this domain (see `config/registry.ts`). Declaration order is the
  * settings-panel order; `config/all-settings.ts` registers every domain.
  */
-import { setMcpRenderMarkdownResults } from "@oh-my-pi/pi-tui/tools/mcp";
-import { effect, register } from "../config/registry";
+import { register } from "../config/registry";
 
 // MCP
 export const cfgMcpEnableProjectConfig = register({
@@ -16,6 +15,29 @@ export const cfgMcpEnableProjectConfig = register({
 		label: "MCP Project Config",
 		description: "Load .mcp.json/mcp.json from project root",
 	},
+});
+
+const NO_ALLOWED_SERVERS: readonly string[] = [];
+
+/**
+ * Session scope for MCP discovery: when non-empty, only the configured servers with these
+ * names load; every other discovered server is skipped. `--only-mcp` sets it for one run.
+ */
+export const cfgMcpAllowedServers = register({
+	id: "mcp.allowedServers",
+	type: "array",
+	default: NO_ALLOWED_SERVERS,
+});
+
+/**
+ * ACP sessions skip on-disk MCP discovery: the host owns MCP through `session/new.mcpServers`.
+ * Servers named here are still loaded from the on-disk configs into every ACP session, merged
+ * with the host's list (a host server of the same name wins). Empty: ACP loads only host servers.
+ */
+export const cfgMcpAcpServers = register({
+	id: "mcp.acpServers",
+	type: "array",
+	default: NO_ALLOWED_SERVERS,
 });
 
 export const cfgMcpStartupTimeoutMs = register({
@@ -92,7 +114,6 @@ export const cfgMcpRenderMarkdownResults = register({
 		description: "Render non-JSON MCP text results as Markdown in the transcript",
 	},
 });
-effect(cfgMcpRenderMarkdownResults, setMcpRenderMarkdownResults);
 
 export const cfgMcpNotifications = register({
 	id: "mcp.notifications",

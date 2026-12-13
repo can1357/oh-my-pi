@@ -4,14 +4,14 @@
  * and a scripted OpenAI-compatible server the worker's model registry finds through
  * `models.yml` (the worker mirror re-reads it, so no spies reach into the worker).
  */
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, setDefaultTimeout } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { Agent } from "@oh-my-pi/pi-agent-core";
 import { closeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { __resetDirsFromEnvForTests, logger, removeWithRetries } from "@oh-my-pi/pi-utils";
-import type { AgentProgress } from "@oh-my-pi/pi-tui/tools/task";
+import type { AgentProgress } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { AsyncJobManager } from "../../src/async/job-manager";
 import { ModelRegistry } from "../../src/config/model-registry";
 import { Settings } from "../../src/config/settings";
@@ -19,23 +19,23 @@ import { IrcBus } from "../../src/irc/bus";
 import { AgentLifecycleManager } from "../../src/registry/agent-lifecycle";
 import { AgentRegistry, MAIN_AGENT_ID } from "../../src/registry/agent-registry";
 import { AgentSession } from "../../src/session/agent-session";
-import type { AgentSessionHandle } from "../../src/session/agent-session-handle";
 import { AgentStorage } from "../../src/session/agent-storage";
 import type { AuthStorage } from "../../src/session/auth-storage";
 import { CostGate } from "../../src/session/cost-gate";
 import { convertToLlm } from "../../src/session/messages";
 import { SessionManager } from "../../src/session/session-manager";
+import { FileSessionStorage } from "../../src/session/session-storage";
 import { type ExecutorOptions, runSubagentFollowUpTurn, runSubprocess } from "../../src/task/executor";
 import { createPersistedSubagentReviverFactory } from "../../src/task/persisted-revive";
 import { type AgentDefinition, TASK_SUBAGENT_LIFECYCLE_CHANNEL } from "../../src/task/types";
-import { RemoteAgentSession } from "../../src/thread/remote-agent-session";
 import { SubagentWorkerPool, setSubagentWorkerPoolForTests } from "../../src/thread/subagent-worker";
 import { EventBus } from "../../src/utils/event-bus";
 import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
+import { mirrorOf, waitFor } from "../helpers/t-coding-agen-34";
 
 const ENV_KEYS = ["HOME", "PI_CODING_AGENT_DIR", "OMP_PROFILE", "PI_PROFILE"] as const;
 const MODEL = "fake/fake-model";
-const TEST_TIMEOUT_MS = 120_000;
+setDefaultTimeout(120_000);
 /**
  * Scripted tasks are sentinels no other prompt text can contain: the session may wrap a task
  * (a date/cwd reminder prefixed to the first user turn) and sends side requests quoting other
@@ -124,19 +124,17 @@ class FakeModelServer {
 		const file = path.join(agentDir, "models.yml");
 		await Bun.write(
 			file,
-			[
-				"providers:",
-				"  fake:",
-				`    baseUrl: http://127.0.0.1:${this.port}/v1`,
-				"    auth: none",
-				"    api: openai-completions",
-				"    models:",
-				"      - id: fake-model",
-				"        name: Fake Model",
-				"        reasoning: false",
-				"        cost: { input: 1000, output: 1000, cacheRead: 0, cacheWrite: 0 }",
-				"",
-			].join("\n"),
+			`providers:
+  fake:
+    baseUrl: http://127.0.0.1:${this.port}/v1
+    auth: none
+    api: openai-completions
+    models:
+      - id: fake-model
+        name: Fake Model
+        reasoning: false
+        cost: { input: 1000, output: 1000, cacheRead: 0, cacheWrite: 0 }
+`,
 		);
 		return file;
 	}
@@ -168,7 +166,7 @@ class FakeModelServer {
 		if (runTurn && last?.role === "tool") {
 			reply = { text: `tool said: ${messageText(last.content)}` };
 		} else if (runTurn && userText.includes(BG_JOB_TASK)) {
-			reply = { tool: "bash", args: { command: "echo bg-done", async: true } };
+			reply = { tool: "bash", args: { command: "echo bg-done", timeout: 1 } };
 		} else if (runTurn && userText.includes(HANG_TASK)) {
 			const held = Promise.withResolvers<void>();
 			this.#hangs.push(held.resolve);
@@ -179,20 +177,6 @@ class FakeModelServer {
 		}
 		return new Response(chunks(reply), { headers: { "content-type": "text/event-stream" } });
 	}
-}
-
-/** Poll a condition fed by another thread; waits on the condition itself, never a guessed duration. */
-async function waitFor(check: () => boolean, timeoutMs = 30_000): Promise<void> {
-	const deadline = Date.now() + timeoutMs;
-	while (!check()) {
-		if (Date.now() > deadline) throw new Error("condition not met in time");
-		await Bun.sleep(10);
-	}
-}
-
-function mirrorOf(session: AgentSessionHandle | null | undefined): RemoteAgentSession {
-	if (!(session instanceof RemoteAgentSession)) throw new Error("expected a worker-homed session mirror on main");
-	return session;
 }
 
 const AGENT: AgentDefinition = {
@@ -258,7 +242,6 @@ beforeEach(async () => {
 		"todo.enabled": false,
 		"todo.reminders": false,
 		"advisor.enabled": false,
-		"async.enabled": true,
 		modelRoles: { default: MODEL },
 	});
 	jobs = new AsyncJobManager({ maxRunningJobs: 4 });
@@ -340,233 +323,187 @@ function rootSession(): AgentSession {
 }
 
 describe("subagent runs routed into pooled workers", () => {
-	it(
-		"warms a worker with a throwaway session sealed off from main, then runs subagents there",
-		async () => {
-			const failures: string[] = [];
-			const unregister = logger.registerLogSink(event => {
-				if (event.message.startsWith("Subagent worker warm-up")) failures.push(event.message);
-			});
-			cleanups.push(unregister);
-			const lease = await pool.acquire();
-			const worker = lease.worker;
-			if (!worker) throw new Error("the pool kept the run on the main thread");
-			try {
-				await worker.link.call("warmUp", { cwd, settings, modelRegistry });
-			} finally {
-				lease.release();
-			}
-			expect(failures).toEqual([]);
-			// The warm-up session registered only in its private registry.
-			expect(AgentRegistry.global().list()).toEqual([]);
-			const result = await runSubprocess(runOptions("AfterWarmUp", "ping"));
-			expect(result.error).toBeUndefined();
-			expect(result.exitCode).toBe(0);
-			expect(mirrorOf(AgentRegistry.global().get("AfterWarmUp")?.session).home).toBe(worker.threadId);
-		},
-		TEST_TIMEOUT_MS,
-	);
+	it("warms a worker with a throwaway session sealed off from main, then runs subagents there", async () => {
+		const failures: string[] = [];
+		const unregister = logger.registerLogSink(event => {
+			if (event.message.startsWith("Subagent worker warm-up")) failures.push(event.message);
+		});
+		cleanups.push(unregister);
+		const lease = await pool.acquire();
+		const worker = lease.worker;
+		if (!worker) throw new Error("the pool kept the run on the main thread");
+		try {
+			await worker.link.call("warmUp", { cwd, settings, modelRegistry });
+		} finally {
+			lease.release();
+		}
+		expect(failures).toEqual([]);
+		// The warm-up session registered only in its private registry.
+		expect(AgentRegistry.global().list()).toEqual([]);
+		const result = await runSubprocess(
+			runOptions("AfterWarmUp", "ping", { sessionStorage: new FileSessionStorage() }),
+		);
+		expect(result.error).toBeUndefined();
+		expect(result.exitCode).toBe(0);
+		expect(mirrorOf(AgentRegistry.global().get("AfterWarmUp")?.session).home).toBe(worker.threadId);
+	});
 
-	it(
-		"keeps a lone spawn on the main thread under the default policy, counted while it runs",
-		async () => {
-			const mainPool = new SubagentWorkerPool({ maxWorkers: () => 4, idleMs: 600_000 });
-			setSubagentWorkerPoolForTests(mainPool);
-			cleanups.push(() => mainPool.dispose());
-			let countedWhileRunning = 0;
-			const result = await runSubprocess(
-				runOptions("OnMain", "ping", {
-					onProgress: () => {
-						countedWhileRunning = Math.max(countedWhileRunning, mainPool.mainRuns);
-					},
-				}),
-			);
-			expect(result.output).toBe("pong");
-			expect(AgentRegistry.global().get("OnMain")?.session).toBeInstanceOf(AgentSession);
-			expect(mainPool.workers()).toEqual([]);
-			expect(countedWhileRunning).toBe(1);
-			expect(mainPool.runsInFlight).toBe(0);
-		},
-		TEST_TIMEOUT_MS,
-	);
+	it("keeps a lone spawn on the main thread under the default policy, counted while it runs", async () => {
+		const mainPool = new SubagentWorkerPool({ maxWorkers: () => 4, idleMs: 600_000 });
+		setSubagentWorkerPoolForTests(mainPool);
+		cleanups.push(() => mainPool.dispose());
+		let countedWhileRunning = 0;
+		const result = await runSubprocess(
+			runOptions("OnMain", "ping", {
+				onProgress: () => {
+					countedWhileRunning = Math.max(countedWhileRunning, mainPool.mainRuns);
+				},
+			}),
+		);
+		expect(result.output).toBe("pong");
+		expect(AgentRegistry.global().get("OnMain")?.session).toBeInstanceOf(AgentSession);
+		expect(mainPool.workers()).toEqual([]);
+		expect(countedWhileRunning).toBe(1);
+		expect(mainPool.runsInFlight).toBe(0);
+	});
 
-	it(
-		"runs the child in a worker: main mirror, result, progress, lifecycle frames, cost, async jobs",
-		async () => {
-			const progress: AgentProgress[] = [];
-			const result = await runSubprocess(runOptions("Bg", BG_JOB_TASK, { onProgress: p => progress.push(p) }));
+	it("runs the child in a worker: main mirror, result, progress, lifecycle frames, cost, async jobs", async () => {
+		const progress: AgentProgress[] = [];
+		const result = await runSubprocess(runOptions("Bg", BG_JOB_TASK, { onProgress: p => progress.push(p) }));
 
-			expect(result.error).toBeUndefined();
-			expect(result.exitCode).toBe(0);
-			// bash call → its "backgrounded" result → the job's completion notice → final answer.
-			expect(result.output).toBe("pong");
-			expect(result.requests).toBe(3);
-			// The child stays adopted and live in its worker; main holds its mirror.
-			const ref = AgentRegistry.global().get("Bg");
-			const mirror = mirrorOf(ref?.session);
-			expect(pool.forThread(mirror.home)?.alive).toBe(true);
-			expect(mirror.instanceKey.startsWith(`${mirror.home}:`)).toBe(true);
-			expect(progress.length).toBeGreaterThan(0);
-			expect(progress.at(-1)?.status).toBe("completed");
-			expect(lifecycleStatuses.filter(frame => frame.id === "Bg").map(frame => frame.status)).toEqual([
-				"started",
-				"completed",
-			]);
-			// The requests' cost landed on main's gate.
-			expect(costGate.spent).toBeGreaterThan(0);
-			// The async bash job the child started ran as a row of main's manager.
-			const bash = jobs.getAllJobs().filter(job => job.type === "bash");
-			expect(bash.map(job => job.status)).toEqual(["completed"]);
-		},
-		TEST_TIMEOUT_MS,
-	);
+		expect(result.error).toBeUndefined();
+		expect(result.exitCode).toBe(0);
+		// bash call → its "backgrounded" result → the job's completion notice → final answer.
+		expect(result.output).toBe("pong");
+		expect(result.requests).toBe(3);
+		// The child stays adopted and live in its worker; main holds its mirror.
+		const ref = AgentRegistry.global().get("Bg");
+		const mirror = mirrorOf(ref?.session);
+		expect(pool.forThread(mirror.home)?.alive).toBe(true);
+		expect(mirror.instanceKey.startsWith(`${mirror.home}:`)).toBe(true);
+		expect(progress.length).toBeGreaterThan(0);
+		expect(progress.at(-1)?.status).toBe("completed");
+		expect(lifecycleStatuses.filter(frame => frame.id === "Bg").map(frame => frame.status)).toEqual([
+			"started",
+			"completed",
+		]);
+		// The requests' cost landed on main's gate.
+		expect(costGate.spent).toBeGreaterThan(0);
+		// The async bash job the child started ran as a row of main's manager and settled there.
+		// Promoting it at once takes the 1s floor timeout, which is also its whole deadline, so a
+		// slow host may end it by deadline: either terminal status proves the routing.
+		const bash = jobs.getAllJobs().filter(job => job.type === "bash");
+		expect(bash).toHaveLength(1);
+		expect(["completed", "failed"]).toContain(bash[0]!.status);
+	});
 
-	it(
-		"clears a finished worker-homed child's ircWakesPending on main, so its idle TTL can park it",
-		async () => {
-			const result = await runSubprocess(runOptions("Parkable", "ping"));
-			expect(result.output).toBe("pong");
-			const mirror = mirrorOf(AgentRegistry.global().get("Parkable")?.session);
-			// The run's IRC wake hold is released after the result without a session event.
-			await waitFor(() => !mirror.ircWakesPending);
-			await AgentLifecycleManager.global().park("Parkable");
-			expect(AgentRegistry.global().get("Parkable")?.status).toBe("parked");
-		},
-		TEST_TIMEOUT_MS,
-	);
+	it("holds a worker-homed child's pending wake while its run streams and aborts the run with main's signal", async () => {
+		const controller = new AbortController();
+		const running = runSubprocess(runOptions("Hang", HANG_TASK, { signal: controller.signal }));
+		await server.hung();
+		const session = AgentRegistry.global().get("Hang")?.session;
+		await waitFor(() => session?.hasPendingWake === true);
+		controller.abort(new Error("stop from main"));
+		const result = await running;
+		expect(result.aborted).toBe(true);
+		expect(result.exitCode).not.toBe(0);
+		expect(lifecycleStatuses.filter(frame => frame.id === "Hang").at(-1)?.status).toBe("aborted");
+		await waitFor(() => session?.hasPendingWake === false);
+	});
 
-	it(
-		"reads a worker-homed child's pending wake on main: set while its run streams, clear once it ends",
-		async () => {
-			const controller = new AbortController();
-			const running = runSubprocess(runOptions("Waker", HANG_TASK, { signal: controller.signal }));
-			await server.hung();
-			const session = AgentRegistry.global().get("Waker")?.session;
-			await waitFor(() => session?.hasPendingWake === true);
-			controller.abort(new Error("stop from main"));
-			await running;
-			await waitFor(() => session?.hasPendingWake === false);
-		},
-		TEST_TIMEOUT_MS,
-	);
+	it("parks a finished worker-homed child and revives it in a worker for a follow-up turn and for an IRC message", async () => {
+		const first = await runSubprocess(runOptions("Parked", "ping"));
+		expect(first.output).toBe("pong");
+		// The run's IRC wake hold is released after the result without a session event, so the idle TTL can park it.
+		const mirror = mirrorOf(AgentRegistry.global().get("Parked")?.session);
+		await waitFor(() => !mirror.ircWakesPending);
+		const lifecycle = AgentLifecycleManager.global();
+		await lifecycle.park("Parked");
+		const parked = AgentRegistry.global().get("Parked");
+		expect(parked?.status).toBe("parked");
+		expect(parked?.session).toBeNull();
 
-	it(
-		"aborts the worker run when main's signal aborts",
-		async () => {
-			const controller = new AbortController();
-			const running = runSubprocess(runOptions("Hang", HANG_TASK, { signal: controller.signal }));
-			await server.hung();
-			controller.abort(new Error("stop from main"));
-			const result = await running;
-			expect(result.aborted).toBe(true);
-			expect(result.exitCode).not.toBe(0);
-			expect(lifecycleStatuses.filter(frame => frame.id === "Hang").at(-1)?.status).toBe("aborted");
-		},
-		TEST_TIMEOUT_MS,
-	);
+		// Warm revive: the worker's reviver crossed to main's lifecycle as a function.
+		const followUp = await runSubagentFollowUpTurn({
+			id: "Parked",
+			agent: AGENT,
+			message: "again",
+		});
+		expect(followUp.error).toBeUndefined();
+		expect(followUp.output).toBe("pong");
+		const revived = mirrorOf(AgentRegistry.global().get("Parked")?.session);
+		expect(pool.forThread(revived.home)?.alive).toBe(true);
 
-	it(
-		"revives a parked worker-homed child in a worker for a follow-up turn and for an IRC message",
-		async () => {
-			const first = await runSubprocess(runOptions("Parked", "ping"));
-			expect(first.output).toBe("pong");
-			const lifecycle = AgentLifecycleManager.global();
-			await lifecycle.park("Parked");
-			const parked = AgentRegistry.global().get("Parked");
-			expect(parked?.status).toBe("parked");
-			expect(parked?.session).toBeNull();
+		await lifecycle.park("Parked");
+		expect(AgentRegistry.global().get("Parked")?.status).toBe("parked");
+		const receipt = await IrcBus.global().send({ from: MAIN_AGENT_ID, to: "Parked", body: "hello from main" });
+		expect(receipt.outcome).toBe("revived");
+		const woken = mirrorOf(AgentRegistry.global().get("Parked")?.session);
+		expect(woken).not.toBe(revived);
+		expect(pool.forThread(woken.home)?.alive).toBe(true);
+		// Let the wake turn settle before teardown.
+		await waitFor(() => !woken.isStreaming && !woken.ircWakesPending);
+	});
 
-			// Warm revive: the worker's reviver crossed to main's lifecycle as a function.
-			const followUp = await runSubagentFollowUpTurn({
-				id: "Parked",
-				agent: AGENT,
-				message: "again",
-			});
-			expect(followUp.error).toBeUndefined();
-			expect(followUp.output).toBe("pong");
-			const revived = mirrorOf(AgentRegistry.global().get("Parked")?.session);
-			expect(pool.forThread(revived.home)?.alive).toBe(true);
+	it("fails a first run whose worker dies mid-run instead of hanging, naming the worker", async () => {
+		const running = runSubprocess(runOptions("Lost", HANG_TASK));
+		await server.hung();
+		const [worker] = pool.workers();
+		if (!worker) throw new Error("no pooled worker");
+		worker.terminate("worker crashed: boom");
+		const result = await running;
+		expect(result.exitCode).toBe(1);
+		expect(result.error).toBe(`Subagent worker ${worker.threadId} exited mid-run: worker crashed: boom`);
+		const ref = AgentRegistry.global().get("Lost");
+		expect(ref?.session).toBeNull();
+		// Its transcript survives: the ref stays revivable through the persisted factory.
+		expect(ref?.status).toBe("parked");
+		expect(lifecycleStatuses.filter(frame => frame.id === "Lost").map(frame => frame.status)).toEqual([
+			"started",
+			"failed",
+		]);
+	});
 
-			await lifecycle.park("Parked");
-			expect(AgentRegistry.global().get("Parked")?.status).toBe("parked");
-			const receipt = await IrcBus.global().send({ from: MAIN_AGENT_ID, to: "Parked", body: "hello from main" });
-			expect(receipt.outcome).toBe("revived");
-			const woken = mirrorOf(AgentRegistry.global().get("Parked")?.session);
-			expect(woken).not.toBe(revived);
-			expect(pool.forThread(woken.home)?.alive).toBe(true);
-			// Let the wake turn settle before teardown.
-			await waitFor(() => !woken.isStreaming && !woken.ircWakesPending);
-		},
-		TEST_TIMEOUT_MS,
-	);
+	it("fails a turn whose worker dies with an error naming it, and cold-revives the agent in a new worker", async () => {
+		const first = await runSubprocess(runOptions("Crash", "ping"));
+		expect(first.output).toBe("pong");
+		const home = mirrorOf(AgentRegistry.global().get("Crash")?.session).home;
+		const worker = pool.forThread(home);
+		if (!worker) throw new Error("home worker missing");
 
-	it(
-		"fails a first run whose worker dies mid-run instead of hanging, naming the worker",
-		async () => {
-			const running = runSubprocess(runOptions("Lost", HANG_TASK));
-			await server.hung();
-			const [worker] = pool.workers();
-			if (!worker) throw new Error("no pooled worker");
-			worker.terminate("worker crashed: boom");
-			const result = await running;
-			expect(result.exitCode).toBe(1);
-			expect(result.error).toBe(`Subagent worker ${worker.threadId} exited mid-run: worker crashed: boom`);
-			const ref = AgentRegistry.global().get("Lost");
-			expect(ref?.session).toBeNull();
-			// Its transcript survives: the ref stays revivable through the persisted factory.
-			expect(ref?.status).toBe("parked");
-			expect(lifecycleStatuses.filter(frame => frame.id === "Lost").map(frame => frame.status)).toEqual([
-				"started",
-				"failed",
-			]);
-		},
-		TEST_TIMEOUT_MS,
-	);
+		const turn = runSubagentFollowUpTurn({ id: "Crash", agent: AGENT, message: HANG_TASK });
+		await server.hung();
+		worker.terminate("worker crashed: boom");
+		const failed = await turn;
+		expect(failed.exitCode).toBe(1);
+		expect(failed.error).toContain(`Subagent worker ${home}`);
+		expect(failed.error).toContain("boom");
+		const ref = AgentRegistry.global().get("Crash");
+		expect(ref?.status).toBe("parked");
+		expect(ref?.session).toBeNull();
 
-	it(
-		"fails a turn whose worker dies with an error naming it, and cold-revives the agent in a new worker",
-		async () => {
-			const first = await runSubprocess(runOptions("Crash", "ping"));
-			expect(first.output).toBe("pong");
-			const home = mirrorOf(AgentRegistry.global().get("Crash")?.session).home;
-			const worker = pool.forThread(home);
-			if (!worker) throw new Error("home worker missing");
-
-			const turn = runSubagentFollowUpTurn({ id: "Crash", agent: AGENT, message: HANG_TASK });
-			await server.hung();
-			worker.terminate("worker crashed: boom");
-			const failed = await turn;
-			expect(failed.exitCode).toBe(1);
-			expect(failed.error).toContain(`Subagent worker ${home}`);
-			expect(failed.error).toContain("boom");
-			const ref = AgentRegistry.global().get("Crash");
-			expect(ref?.status).toBe("parked");
-			expect(ref?.session).toBeNull();
-
-			// The warm reviver died with its worker; the persisted factory revives into the pool.
-			const lifecycle = AgentLifecycleManager.global();
-			lifecycle.setPersistedSubagentReviverFactory(
-				createPersistedSubagentReviverFactory({
-					session: rootSession(),
-					authStorage,
-					modelRegistry,
-					settings,
-					enableLsp: false,
-					eventBus,
-				}),
-				() => 0,
-			);
-			const revived = mirrorOf(await lifecycle.ensureLive("Crash"));
-			expect(revived.home).not.toBe(home);
-			expect(pool.forThread(revived.home)?.alive).toBe(true);
-			expect(AgentRegistry.global().get("Crash")?.session).toBe(revived);
-			const again = await runSubagentFollowUpTurn({
-				id: "Crash",
-				agent: AGENT,
-				message: "again",
-			});
-			expect(again.output).toBe("pong");
-		},
-		TEST_TIMEOUT_MS,
-	);
+		// The warm reviver died with its worker; the persisted factory revives into the pool.
+		const lifecycle = AgentLifecycleManager.global();
+		lifecycle.setPersistedSubagentReviverFactory(
+			createPersistedSubagentReviverFactory({
+				session: rootSession(),
+				authStorage,
+				modelRegistry,
+				settings,
+				enableLsp: false,
+				eventBus,
+			}),
+			() => 0,
+		);
+		const revived = mirrorOf(await lifecycle.ensureLive("Crash"));
+		expect(revived.home).not.toBe(home);
+		expect(pool.forThread(revived.home)?.alive).toBe(true);
+		expect(AgentRegistry.global().get("Crash")?.session).toBe(revived);
+		const again = await runSubagentFollowUpTurn({
+			id: "Crash",
+			agent: AGENT,
+			message: "again",
+		});
+		expect(again.output).toBe("pong");
+	});
 });

@@ -94,7 +94,7 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 		if (Array.isArray(command) && Array.isArray(command.raw)) {
 			args = { command: templateCommand(command, rest) };
 		} else if (typeof command === "string") {
-			args = { ...optionsArg("sh", rest[0], rest.slice(1), ["cwd", "timeout"], "{ cwd, timeout }"), command };
+			args = { ...optionsArg("sh", rest[0], rest.slice(1), ["timeout"], "{ timeout }"), command };
 		} else {
 			throw new TypeError('sh() expects a command string or a template literal: sh("ls -la") or sh`ls ${dir}`');
 		}
@@ -134,7 +134,7 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 			if (prop === "defined") return () => [...__tools.keys()];
 			if (prop === "undefine") return name => __tools.delete(name);
 			if (typeof prop !== "string") return undefined;
-			return async args => globalThis.__omp_call_tool__(prop, args ?? {});
+			return async (args, options) => globalThis.__omp_call_tool__(prop, args ?? {}, options);
 		},
 	});
 
@@ -410,8 +410,12 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 		const isHandleLike = value => value instanceof EvalHandle || value instanceof PendingHandle;
 		// `Array.from(1800)` is `[]`: a number would otherwise return at once, silently, where a sleep was meant.
 		if (typeof handles === "number") throw new TypeError(WAIT_NOT_A_SLEEP);
-		const raw = isHandleLike(handles) ? [handles] : Array.from(handles ?? []);
-		const items = await Promise.all(raw);
+		const raw = isHandleLike(handles) || typeof handles === "string" ? [handles] : Array.from(handles ?? []);
+		const items = (await Promise.all(raw)).map(value =>
+			typeof value === "string" && value.length > 0
+				? new AgentHandle(value.startsWith("agent://") ? value.slice(8) : value, "task")
+				: value,
+		);
 		for (const handle of items) {
 			if (!(handle instanceof EvalHandle)) throw new TypeError("wait() expects agent or completion handles");
 		}
@@ -682,8 +686,8 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 			"workpool",
 			opts,
 			rest,
-			["name", "context", "tools", "model"],
-			"{ name, context, tools, model }",
+			["name", "context", "tools", "model", "freshAgents"],
+			"{ name, context, tools, model, freshAgents }",
 		);
 		// `op` goes last so a caller-supplied `op` cannot turn create into close/push on an existing pool.
 		const result = await globalThis.__omp_call_tool__("__workpool__", {
@@ -788,6 +792,8 @@ if (!globalThis.__omp_js_prelude_loaded__) {
 	globalThis.console = consoleBridge;
 	globalThis.print = consoleBridge.log;
 	globalThis.tool = tool;
+	// OpenAI models are trained on `functions.<name>(...)` calls and write them unprompted.
+	globalThis.functions = tool;
 	globalThis.completion = completion;
 	globalThis.output = output;
 	globalThis.agent = agent;

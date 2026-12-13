@@ -1,7 +1,8 @@
-import { afterAll, afterEach, expect, it } from "bun:test";
+import { afterEach, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { TempDir } from "@oh-my-pi/pi-utils";
+import { Settings } from "../../src/config/settings";
 import { AgentProtocolHandler } from "../../src/internal-urls/agent-protocol";
 import { InternalUrlRouter } from "../../src/internal-urls/router";
 import { resetRegisteredArtifactDirsForTests } from "../../src/internal-urls/registry-helpers";
@@ -9,22 +10,24 @@ import { AgentRegistry } from "../../src/registry/agent-registry";
 import type { AgentSession } from "../../src/session/agent-session";
 import { ArtifactManager } from "../../src/session/artifacts";
 
-const tempDir = TempDir.createSync("@omp-nested-agent-repro-");
 afterEach(() => {
 	AgentRegistry.resetGlobalForTests();
 	resetRegisteredArtifactDirsForTests();
 });
-afterAll(() => {
-	tempDir.removeSync();
-});
+
+function registerRoot(dir: TempDir) {
+	const sessionFile = dir.join("session.jsonl");
+	const artifacts = sessionFile.slice(0, -6);
+	const manager = new ArtifactManager(path.join(artifacts, "local"), artifacts);
+	const fakeSession = { sessionManager: { getArtifactsDir: () => manager.sessionDir } } as unknown as AgentSession;
+	const registry = AgentRegistry.global();
+	registry.register({ id: "Main", displayName: "main", kind: "main", session: fakeSession, sessionFile });
+	return { rootArtifactsDir: artifacts, fakeSession, registry };
+}
 
 it("agent:// resolves a depth-2 subagent's .md output while its session is live and artifact-manager-adopted", async () => {
-	const root = tempDir.path();
-	const rootSessionFile = path.join(root, "session.jsonl");
-	const rootArtifactsDir = rootSessionFile.slice(0, -6);
-	await fs.mkdir(rootArtifactsDir, { recursive: true });
-	// Every subagent adopts the root ArtifactManager and reports its session dir.
-	const sharedArtifactManager = new ArtifactManager(path.join(rootArtifactsDir, "local"), rootArtifactsDir);
+	await using dir = TempDir.createSync("omp-nested-agent-repro-");
+	const { rootArtifactsDir, fakeSession, registry } = registerRoot(dir);
 
 	// A depth-1 subagent's OWN children are written under its own
 	// sessionFile.slice(0, -6) (task/index.ts), i.e. one level deeper.
@@ -34,19 +37,8 @@ it("agent:// resolves a depth-2 subagent's .md output while its session is live 
 
 	const grandchildId = "CodexDeepDive.GraphStore";
 	const grandchildSessionFile = path.join(midOwnArtifactsDir, `${grandchildId}.jsonl`);
-	await fs.writeFile(path.join(midOwnArtifactsDir, `${grandchildId}.md`), "full report content");
+	await Bun.write(path.join(midOwnArtifactsDir, `${grandchildId}.md`), "full report content");
 
-	const fakeSession = {
-		sessionManager: { getArtifactsDir: () => sharedArtifactManager.sessionDir },
-	} as unknown as AgentSession;
-	const registry = AgentRegistry.global();
-	registry.register({
-		id: "Main",
-		displayName: "main",
-		kind: "main",
-		session: fakeSession,
-		sessionFile: rootSessionFile,
-	});
 	registry.register({
 		id: "CodexDeepDive",
 		displayName: "sub",
@@ -69,32 +61,18 @@ it("agent:// resolves a depth-2 subagent's .md output while its session is live 
 });
 
 it("agent:// nested child is the dotted host; a slash on the parent is a JSON path, never a hierarchy hop", async () => {
-	const root = tempDir.path();
-	const rootSessionFile = path.join(root, "slash-session.jsonl");
-	const rootArtifactsDir = rootSessionFile.slice(0, -6);
-	await fs.mkdir(rootArtifactsDir, { recursive: true });
-	const sharedArtifactManager = new ArtifactManager(path.join(rootArtifactsDir, "local"), rootArtifactsDir);
+	await using dir = TempDir.createSync("omp-nested-agent-repro-");
+	const { rootArtifactsDir, fakeSession, registry } = registerRoot(dir);
 
 	// Parent subagent adopts the root ArtifactManager; its own children are
 	// written one level deeper under its sessionFile-derived dir, dot-qualified.
 	const parentSessionFile = path.join(rootArtifactsDir, "Parent.jsonl");
 	const parentOwnDir = parentSessionFile.slice(0, -6);
 	await fs.mkdir(parentOwnDir, { recursive: true });
-	await fs.writeFile(path.join(parentOwnDir, "Parent.Child.md"), "child capsule");
+	await Bun.write(path.join(parentOwnDir, "Parent.Child.md"), "child capsule");
 	// Parent output may be in the root dir; the nested child must still win.
-	await fs.writeFile(path.join(rootArtifactsDir, "Parent.md"), JSON.stringify({ Child: "parent json field" }));
+	await Bun.write(path.join(rootArtifactsDir, "Parent.md"), JSON.stringify({ Child: "parent json field" }));
 
-	const fakeSession = {
-		sessionManager: { getArtifactsDir: () => sharedArtifactManager.sessionDir },
-	} as unknown as AgentSession;
-	const registry = AgentRegistry.global();
-	registry.register({
-		id: "Main",
-		displayName: "main",
-		kind: "main",
-		session: fakeSession,
-		sessionFile: rootSessionFile,
-	});
 	registry.register({
 		id: "Parent",
 		displayName: "sub",
@@ -114,27 +92,12 @@ it("agent:// nested child is the dotted host; a slash on the parent is a JSON pa
 });
 
 it("agent:// path form extracts JSON by key and array index", async () => {
-	const root = tempDir.path();
-	const rootSessionFile = path.join(root, "json-session.jsonl");
-	const rootArtifactsDir = rootSessionFile.slice(0, -6);
-	await fs.mkdir(rootArtifactsDir, { recursive: true });
-	const sharedArtifactManager = new ArtifactManager(path.join(rootArtifactsDir, "local"), rootArtifactsDir);
-	await fs.writeFile(
+	await using dir = TempDir.createSync("omp-nested-agent-repro-");
+	const { rootArtifactsDir } = registerRoot(dir);
+	await Bun.write(
 		path.join(rootArtifactsDir, "Worker.md"),
 		JSON.stringify({ result: { ok: true }, reports: [{ data: "first report" }] }),
 	);
-
-	const fakeSession = {
-		sessionManager: { getArtifactsDir: () => sharedArtifactManager.sessionDir },
-	} as unknown as AgentSession;
-	const registry = AgentRegistry.global();
-	registry.register({
-		id: "Main",
-		displayName: "main",
-		kind: "main",
-		session: fakeSession,
-		sessionFile: rootSessionFile,
-	});
 
 	const handler = new AgentProtocolHandler();
 	const extracted = await handler.resolve(new URL("agent://Worker/result") as never);
@@ -150,26 +113,11 @@ it("agent:// path form extracts JSON by key and array index", async () => {
 });
 
 it("agent:// path extraction prefers the <id>.json sidecar over the markdown body", async () => {
-	const root = tempDir.path();
-	const rootSessionFile = path.join(root, "sidecar-session.jsonl");
-	const rootArtifactsDir = rootSessionFile.slice(0, -6);
-	await fs.mkdir(rootArtifactsDir, { recursive: true });
-	const sharedArtifactManager = new ArtifactManager(path.join(rootArtifactsDir, "local"), rootArtifactsDir);
+	await using dir = TempDir.createSync("omp-nested-agent-repro-");
+	const { rootArtifactsDir } = registerRoot(dir);
 	// Non-JSON body proves the fallback path could not have produced the answer.
-	await fs.writeFile(path.join(rootArtifactsDir, "Worker.md"), "schema_violation summary text");
-	await fs.writeFile(path.join(rootArtifactsDir, "Worker.json"), JSON.stringify({ summary: "ok", count: 7 }));
-
-	const fakeSession = {
-		sessionManager: { getArtifactsDir: () => sharedArtifactManager.sessionDir },
-	} as unknown as AgentSession;
-	const registry = AgentRegistry.global();
-	registry.register({
-		id: "Main",
-		displayName: "main",
-		kind: "main",
-		session: fakeSession,
-		sessionFile: rootSessionFile,
-	});
+	await Bun.write(path.join(rootArtifactsDir, "Worker.md"), "schema_violation summary text");
+	await Bun.write(path.join(rootArtifactsDir, "Worker.json"), JSON.stringify({ summary: "ok", count: 7 }));
 
 	const handler = new AgentProtocolHandler();
 	const resource = await handler.resolve(new URL("agent://Worker/count") as never);
@@ -183,35 +131,17 @@ it("agent:// path extraction prefers the <id>.json sidecar over the markdown bod
 	expect(bare.content).toBe("schema_violation summary text");
 
 	// A corrupt sidecar falls back to <id>.md instead of surfacing its own parse error.
-	await fs.writeFile(path.join(rootArtifactsDir, "Worker.json"), "{not json");
+	await Bun.write(path.join(rootArtifactsDir, "Worker.json"), "{not json");
 	await expect(handler.resolve(new URL("agent://Worker/count") as never)).rejects.toThrow(/Worker is not valid JSON/);
 });
 
 it("agent:// marks a published output as the previous run while the agent streams a newer turn", async () => {
-	const root = tempDir.path();
-	const rootSessionFile = path.join(root, "superseded-session.jsonl");
-	const rootArtifactsDir = rootSessionFile.slice(0, -6);
-	await fs.mkdir(rootArtifactsDir, { recursive: true });
-	const sharedArtifactManager = new ArtifactManager(path.join(rootArtifactsDir, "local"), rootArtifactsDir);
+	await using dir = TempDir.createSync("omp-nested-agent-repro-");
+	const { rootArtifactsDir, fakeSession, registry } = registerRoot(dir);
 	const published = JSON.stringify({ status: "partial", summary: "run budget ran out" });
-	await fs.writeFile(path.join(rootArtifactsDir, "Visuals.md"), published);
+	await Bun.write(path.join(rootArtifactsDir, "Visuals.md"), published);
 
-	const mainSession = {
-		sessionManager: { getArtifactsDir: () => sharedArtifactManager.sessionDir },
-	} as unknown as AgentSession;
-	const wokenSession = {
-		sessionManager: { getArtifactsDir: () => sharedArtifactManager.sessionDir },
-		isStreaming: true,
-		runStartedAt: Date.now(),
-	} as unknown as AgentSession;
-	const registry = AgentRegistry.global();
-	registry.register({
-		id: "Main",
-		displayName: "main",
-		kind: "main",
-		session: mainSession,
-		sessionFile: rootSessionFile,
-	});
+	const wokenSession = { ...fakeSession, isStreaming: true, runStartedAt: Date.now() } as AgentSession;
 	registry.register({ id: "Visuals", displayName: "sub", kind: "sub", parentId: "Main", session: wokenSession });
 
 	const handler = new AgentProtocolHandler();
@@ -232,4 +162,38 @@ it("agent:// marks a published output as the previous run while the agent stream
 	const settled = await handler.resolve(new URL("agent://Visuals") as never);
 	expect(settled.content).toBe(published);
 	expect((await router.target("agent://Visuals"))?.kind).toBe("file");
+});
+
+it("does not list peer instances to a subagent with peer messaging off (#20963)", async () => {
+	const handler = new AgentProtocolHandler();
+	const peers = (peerMessaging: boolean, identity: { taskDepth: number; advisor?: boolean } = { taskDepth: 1 }) => {
+		const settings = Settings.isolated({ "task.crossInstance": true, "task.peerMessaging": peerMessaging });
+		return handler.resolve(new URL("agent://peers") as never, { session: { settings, ...identity } } as never).then(
+			resource => resource.content,
+			(error: Error) => error.message,
+		);
+	};
+	expect(await peers(true)).toContain("No other omp instances");
+	expect(await peers(false)).not.toContain("No other omp instances");
+	// An advisor shares the primary's depth 0 but is a subagent all the same.
+	expect(await peers(false, { taskDepth: 0, advisor: true })).not.toContain("No other omp instances");
+	expect(await peers(false, { taskDepth: 0 })).toContain("No other omp instances");
+});
+
+it("leaves out the messaging guidance when the session cannot message other agents (#20963)", () => {
+	const handler = new AgentProtocolHandler();
+	const host = {
+		skillUriAccess: false,
+		ruleCount: 0,
+		securityEnabled: false,
+		settingsApproval: false,
+		outReplies: false,
+		subagent: true,
+	};
+	expect(handler.promptDoc(host)).toContain("write = message");
+	expect(handler.promptDoc({ ...host, crossInstanceAgents: true })).toContain("agent://peers");
+	const quiet = handler.promptDoc({ ...host, crossInstanceAgents: true, agentMessaging: false });
+	expect(quiet).not.toContain("write = message");
+	expect(quiet).not.toContain("agent://peers");
+	expect(quiet).toContain("latest completed output");
 });

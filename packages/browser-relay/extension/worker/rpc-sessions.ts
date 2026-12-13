@@ -2,6 +2,7 @@
  * Worker-owned `omp --mode rpc` sessions: one native messaging port to the omp native host ({@link NATIVE_HOST}) per
  * session. They outlive any panel (scheduled runs start them with no panel open); a panel drives them by key.
  */
+import { isRecord } from "@oh-my-pi/pi-utils/type-guards";
 import { type FromNativeHost, NATIVE_HOST, type RpcSessionInfo, type ToNativeHost } from "../messages";
 import { connectChatRelay } from "./relay";
 import { SessionValue } from "./session-store";
@@ -12,10 +13,18 @@ const READY_TIMEOUT_MS = 30_000;
 /** The rpc command line that stops a session's running turn (`modes/rpc/rpc-mode.ts`). */
 export const RPC_ABORT_LINE = JSON.stringify({ type: "abort" });
 
+/** How often the worker pings the native host, so its watchdog can tell a live session from a dead service worker. */
+const HEARTBEAT_INTERVAL_MS = 60_000;
+
+/** Request id of the worker's own `get_state`, which learns {@link RpcSessionInfo.sessionId}; no panel sees it. */
+const IDENTIFY_ID = "omp-worker:identify";
+
 interface Live {
 	port: chrome.runtime.Port;
 	/** Partial oversized lines by chunk id. */
 	chunks: Map<number, string[]>;
+	/** Periodic `ping` to the native host; cleared when the session ends. */
+	heartbeat?: NodeJS.Timeout;
 }
 
 /** Every rpc session this browser run started, with a native port for each one still running. */
@@ -70,8 +79,11 @@ export class RpcSessions {
 		);
 	}
 
-	/** Start `omp --mode rpc` in `cwd`; resolves once the host reports it running. */
-	async open(options: { cwd: string; title: string; tabIds: number[] }): Promise<RpcSessionInfo> {
+	/**
+	 * Start `omp --mode rpc` in `cwd`, continuing the session file `resume` when given; resolves once the host reports
+	 * it running. The new session takes `tabIds` from every other running session.
+	 */
+	async open(options: { cwd: string; title: string; tabIds: number[]; resume?: string }): Promise<RpcSessionInfo> {
 		const sessions = await this.list();
 		const info: RpcSessionInfo = {
 			sessionKey: crypto.randomUUID(),
@@ -85,14 +97,25 @@ export class RpcSessions {
 		this.#live.set(info.sessionKey, live);
 		const ready = Promise.withResolvers<void>();
 		let started = false;
+		let identifying = true;
+		const deliver = (line: string): void => {
+			if (identifying && line.includes(`"id":"${IDENTIFY_ID}"`)) {
+				identifying = false;
+				this.#identify(info, line, sessions);
+				return;
+			}
+			this.#deliver(info.sessionKey, line);
+		};
 		let relay: { receive(line: string): void; close(): void } | undefined;
 		const timer = setTimeout(() => {
 			ready.reject(new Error(`omp native host did not start omp within ${READY_TIMEOUT_MS / 1000}s`));
+			clearInterval(live.heartbeat);
 			port.disconnect();
 			this.#live.delete(info.sessionKey);
 		}, READY_TIMEOUT_MS);
 
 		const exit = (code: number | null, stderr: string): void => {
+			clearInterval(live.heartbeat);
 			if (!this.#live.has(info.sessionKey)) return;
 			this.#live.delete(info.sessionKey);
 			clearTimeout(timer);
@@ -120,7 +143,7 @@ export class RpcSessions {
 					ready.resolve();
 					return;
 				case "rpc":
-					this.#deliver(info.sessionKey, message.line);
+					deliver(message.line);
 					return;
 				case "chunk": {
 					const parts = live.chunks.get(message.id) ?? [];
@@ -132,7 +155,7 @@ export class RpcSessions {
 					live.chunks.delete(message.id);
 					const line = parts.join("");
 					if (message.relay) relay?.receive(line);
-					else this.#deliver(info.sessionKey, line);
+					else deliver(line);
 					return;
 				}
 				case "exit":
@@ -145,14 +168,51 @@ export class RpcSessions {
 			relay?.close();
 			exit(null, chrome.runtime.lastError?.message ?? "omp native host disconnected");
 		});
-		const open: ToNativeHost = { t: "open", cwd: options.cwd, extensionId: chrome.runtime.id };
+		const open: ToNativeHost = {
+			t: "open",
+			cwd: options.cwd,
+			extensionId: chrome.runtime.id,
+			...(options.resume === undefined ? {} : { resume: options.resume }),
+		};
 		port.postMessage(open);
 
 		await ready.promise;
+		const ping = () => {
+			try {
+				port.postMessage({ t: "ping" } satisfies ToNativeHost);
+			} catch {
+				// The port is closing; the disconnect listener ends the session.
+			}
+		};
+		// The first ping arms the host's watchdog, which leaves workers that never ping alone.
+		ping();
+		live.heartbeat = setInterval(ping, HEARTBEAT_INTERVAL_MS);
+		// Stop buttons and overlay clicks route a tab to its one session.
+		for (const other of sessions) {
+			if (!other.exited) other.tabIds = other.tabIds.filter(tabId => !info.tabIds.includes(tabId));
+		}
 		sessions.push(info);
 		void this.#list.save();
 		this.#changed(sessions);
+		const identify: ToNativeHost = { t: "rpc", line: JSON.stringify({ id: IDENTIFY_ID, type: "get_state" }) };
+		port.postMessage(identify);
 		return info;
+	}
+
+	/** Record the session id from the worker's `get_state` response, so panels can match the session to its file. */
+	#identify(info: RpcSessionInfo, line: string, sessions: RpcSessionInfo[]): void {
+		let response: unknown;
+		try {
+			response = JSON.parse(line);
+		} catch {
+			return;
+		}
+		const data = isRecord(response) ? response.data : undefined;
+		const sessionId = isRecord(data) ? data.sessionId : undefined;
+		if (typeof sessionId !== "string") return;
+		info.sessionId = sessionId;
+		void this.#list.save();
+		this.#changed(sessions);
 	}
 
 	/** Write one rpc command line to the session's stdin. */
@@ -168,6 +228,7 @@ export class RpcSessions {
 		const sessions = await this.list();
 		const live = this.#live.get(sessionKey);
 		if (live) {
+			clearInterval(live.heartbeat);
 			this.#live.delete(sessionKey);
 			live.port.disconnect();
 			this.#ended(sessionKey, null, "closed");
