@@ -4,7 +4,7 @@
 
 ### Fixed
 
-- Long Tern sessions now pace transcript redraws on slow terminals and wait for late replies before returning to the shell.
+- Long Tern sessions now pace transcript redraws on slow terminals and wait for late replies before returning to the shell ([#22763](https://github.com/can1357/oh-my-pi/pull/22763) by [@eggpeat](https://github.com/eggpeat)).
 
 ## [19.6.0] - 2026-12-12
 
