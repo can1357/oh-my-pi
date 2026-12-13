@@ -2,12 +2,15 @@
 
 ## [Unreleased]
 
-## [19.6.0] - 2026-12-12
-
 ### Added
 
 - Added optional run-owner tokens to `prompt()` and `continue()` and exposed the active run's token as `AgentState.runOwner`, so hosts can attribute continuations to their originating dispatch ([#19316](https://github.com/can1357/oh-my-pi/pull/19316) by [@eggpeat](https://github.com/eggpeat))
 - `Agent.continue()` accepts `firstRequestEffort` to use a different supported effort for one inference without changing the configured effort for subsequent tool rounds.
+
+## [19.6.0] - 2026-12-12
+
+### Added
+
 - `ThinkingLevel.Persistent` selects long-running reasoning on models that offer it.
 
 ### Fixed
