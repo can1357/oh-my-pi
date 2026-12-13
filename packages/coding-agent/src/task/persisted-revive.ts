@@ -470,6 +470,9 @@ export async function revivePersistedSubagent(spec: PersistedReviveSpec, expecte
 	let session: AgentSession;
 	try {
 		const cwd = spec.root.sessionManager.getCwd();
+		// Tools take the cwd from the manager, which reopened in the directory the transcript records. The child
+		// runs where the root runs now (a resume pinned to --cwd, a later move), as the cwd passed below says.
+		if (path.resolve(reopened.getCwd()) !== path.resolve(cwd)) reopened.setCwdWithoutRelocation(cwd);
 		// A list its spawn narrowed comes back as that fixed list; without one, the session rediscovers every skill.
 		const skills =
 			init.skills &&

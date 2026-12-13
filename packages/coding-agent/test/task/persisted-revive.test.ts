@@ -373,6 +373,20 @@ describe("persisted subagent revival", () => {
 		expect(extensionRunner.emit).toHaveBeenCalledWith({ type: "session_start" });
 	});
 
+	it("revives a child in the root's current directory, not the one its transcript records", async () => {
+		const recorded = makeTempDir();
+		const rootCwd = makeTempDir();
+		const sessionFile = await createPersistedSession(recorded);
+		const ref = createRef(sessionFile);
+		const created = stubCreate();
+		await (await reviverFor(rootCwd, ref))(ref);
+
+		const manager = created.options?.sessionManager;
+		expect(manager?.getCwd()).toBe(path.resolve(rootCwd));
+		expect(manager?.getRecordedCwd()).toBe(recorded);
+		expect(manager?.getSessionFile()).toBe(sessionFile);
+	});
+
 	it("loads only extensions allowed by the live owner's root policy", async () => {
 		const cwd = makeTempDir();
 		const ownerExtension = path.join(cwd, "owner-extension.ts");
