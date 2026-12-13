@@ -102,6 +102,27 @@ describe("AIError.finalize", () => {
 		expect(result.message).toBe("Request was aborted");
 	});
 
+	it("keeps a structured provider status wrapped in an abort error after a bare caller cancel", async () => {
+		const controller = new AbortController();
+		controller.abort();
+		const fromCause = await AIError.finalize(
+			new AIError.AbortError("Stopped after HTTP 500", {
+				cause: new AIError.ProviderHttpError("missing model", 404),
+			}),
+			{ signal: controller.signal },
+		);
+		expect(fromCause.stopReason).toBe("aborted");
+		expect(fromCause.message).toBe("Request was aborted");
+		expect(fromCause.status).toBe(404);
+
+		const parent = new AIError.AbortError("Stopped after HTTP 500");
+		Object.assign(parent, { status: 404 });
+		const fromParent = await AIError.finalize(parent, { signal: controller.signal });
+		expect(fromParent.stopReason).toBe("aborted");
+		expect(fromParent.message).toBe("Request was aborted");
+		expect(fromParent.status).toBe(404);
+	});
+
 	it("does not invent an HTTP status or raw status id from a status-looking caller abort label", async () => {
 		const stringController = new AbortController();
 		stringController.abort("Stopped after HTTP 404");

@@ -48,9 +48,9 @@ export interface FinalizeResult {
 	modelScoped: boolean;
 }
 
-function safeStatus(error: unknown): number | undefined {
+function safeStatus(error: unknown, structuralOnly = false): number | undefined {
 	try {
-		return status(error);
+		return status(error, structuralOnly ? { structural: true } : undefined);
 	} catch {
 		return undefined;
 	}
@@ -91,8 +91,10 @@ function isCallerCancellationError(
  * local abort reason (e.g. a first-event timeout), the reason the caller passed
  * to `abort()` (e.g. "Interrupted by user"), generic text for a bare caller
  * abort, or the formatted error. Caller-supplied reasons are classified from
- * their original value so attached flags survive even with empty display text,
- * and classification, formatting, and header-inspection errors fall back so the stream always settles.
+ * their original value so attached flags survive even with empty display text.
+ * A caller cancellation does not take a status from its label, but a structured
+ * status on the error or its cause is kept. Classification, formatting, and
+ * header-inspection errors fall back so the stream always settles.
  */
 export async function finalize(error: unknown, opts: FinalizeOptions = {}): Promise<FinalizeResult> {
 	const aborted = opts.abortTracker ? opts.abortTracker.wasCallerAbort() : opts.signal?.aborted === true;
@@ -114,8 +116,10 @@ export async function finalize(error: unknown, opts: FinalizeOptions = {}): Prom
 	} catch {
 		message = aborted ? (callerReason ?? "Request was aborted") : safeErrorText(error);
 	}
-	const errorStatus =
-		aborted && isCallerCancellationError(error, callerError, callerReason, bareAbort) ? undefined : safeStatus(error);
+	// A label such as "Stopped after HTTP 404" is not a provider status. A status field on
+	// the error or its cause still is, including when the provider wrapped it in an AbortError.
+	const callerCancellation = aborted && isCallerCancellationError(error, callerError, callerReason, bareAbort);
+	const errorStatus = safeStatus(error, callerCancellation);
 	const currentStatus = errorStatus ?? opts.capturedErrorResponse?.status;
 
 	// Judge only the cause: the retry hint and local request-dump lines after it name none, and stay.

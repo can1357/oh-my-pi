@@ -586,11 +586,12 @@ function statusFromId(id: number | undefined): number | undefined {
 	return id && !isClassified(id) ? id : undefined;
 }
 
-export function status(error: unknown): number | undefined {
-	return statusInternal(error, 0);
+/** HTTP status on an error. `structural` reads status fields and causes only, not status codes named in message text. */
+export function status(error: unknown, opts?: { structural?: boolean }): number | undefined {
+	return statusInternal(error, 0, opts?.structural === true);
 }
 
-function statusInternal(error: unknown, depth: number): number | undefined {
+function statusInternal(error: unknown, depth: number, structural: boolean): number | undefined {
 	if (depth > 2 || error === undefined || error === null) return undefined;
 	if (typeof error === "object") {
 		const errObj = error as Record<string, unknown>;
@@ -612,11 +613,12 @@ function statusInternal(error: unknown, depth: number): number | undefined {
 		}
 
 		if ("cause" in errObj) {
-			const nested = statusInternal(errObj.cause, depth + 1);
+			const nested = statusInternal(errObj.cause, depth + 1, structural);
 			if (nested !== undefined) return nested;
 		}
 	}
 
+	if (structural) return undefined;
 	if (error instanceof Error || (typeof error === "object" && error !== null && "message" in error)) {
 		const message = (error as { message: string }).message;
 		if (typeof message === "string") {
@@ -634,19 +636,23 @@ function statusInternal(error: unknown, depth: number): number | undefined {
 
 /**
  * HTTP status on an assistant error: explicit `errorStatus`, else a status named in `errorMessage`.
- * `rawId` also accepts a raw 100-599 `errorId`. `skipAbortedMessage` keeps a cancellation label such as
- * "Stopped after HTTP 404" from becoming a status.
+ * `rawId` also accepts a raw 100-599 `errorId`. `skipMessage` never reads `errorMessage`.
+ * `skipAbortedMessage` keeps a cancellation label such as "Stopped after HTTP 404" from becoming a status.
  */
 export function statusFromAssistantError(
 	message: Pick<AssistantMessage, "errorStatus" | "errorId" | "errorMessage" | "stopReason">,
-	opts?: { rawId?: boolean; skipAbortedMessage?: boolean },
+	opts?: { rawId?: boolean; skipMessage?: boolean; skipAbortedMessage?: boolean },
 ): number | undefined {
 	if (message.errorStatus !== undefined) return message.errorStatus;
 	if (opts?.rawId === true) {
 		const rawId = message.errorId;
 		if (typeof rawId === "number" && rawId >= 100 && rawId <= 599) return rawId;
 	}
-	if (!message.errorMessage || (opts?.skipAbortedMessage === true && message.stopReason === "aborted")) {
+	if (
+		opts?.skipMessage === true ||
+		!message.errorMessage ||
+		(opts?.skipAbortedMessage === true && message.stopReason === "aborted")
+	) {
 		return undefined;
 	}
 	return status({ message: message.errorMessage });

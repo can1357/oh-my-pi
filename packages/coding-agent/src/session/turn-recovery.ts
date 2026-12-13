@@ -167,10 +167,13 @@ const GENERIC_ABORT_MESSAGES: Record<string, true> = {
 };
 
 /** Terminal provider rejections stay terminal even if a bare cancellation wins the error race. */
-function hasTerminalProviderStatus(message: Pick<AssistantMessage, "errorId" | "errorStatus">): boolean {
-	const rawStatusId =
-		message.errorId !== undefined && message.errorId >= 400 && message.errorId <= 599 ? message.errorId : undefined;
-	return AIError.isTerminalClientErrorStatus(message.errorStatus ?? rawStatusId);
+function hasTerminalProviderStatus(
+	message: Pick<AssistantMessage, "errorStatus" | "errorId" | "errorMessage" | "stopReason">,
+): boolean {
+	// Same precedence as the stream wrapper. Do not read a status out of the cancel text.
+	return AIError.isTerminalClientErrorStatus(
+		AIError.statusFromAssistantError(message, { rawId: true, skipMessage: true }),
+	);
 }
 
 /** Structured classification other than bare `Flag.Abort` (e.g. timeout, auth, user interrupt). */
