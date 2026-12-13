@@ -369,11 +369,13 @@ it("rolls back multiple prune passes only on the rejecting branch", () => {
 	const removed = planImagePrune(projectShakeBranch(withElision), tokenizer);
 	const withImagesPruned = withPlan(withElision, removed);
 	const prunedView = projectShakeBranch(withImagesPruned);
-	const restored = projectShakeBranch(appendDelta(withImagesPruned, {
-		at: Date.now(),
-		ops: [],
-		reverts: [withElision.at(-1)!.id, withImagesPruned.at(-1)!.id],
-	}));
+	const restored = projectShakeBranch(
+		appendDelta(withImagesPruned, {
+			at: Date.now(),
+			ops: [],
+			reverts: [withElision.at(-1)!.id, withImagesPruned.at(-1)!.id],
+		}),
+	);
 
 	expect(toolResultOf(modelEntry(restored, result)).content).toEqual(toolResultOf(result).content);
 	expect(modelEntry(restored, note).content).toEqual(note.content);
@@ -617,7 +619,10 @@ describe("provider-aware image visitor & protectedTools (Fixes 4 & 5)", () => {
 		const model = projectShakeBranch(withPlan(entries, outcome));
 		expect(outcome.removed).toBe(1);
 		expect(toolResultOf(modelEntry(model, skillImg)).content).toEqual([text("diagram"), image("skill-png")]);
-		expect(toolResultOf(modelEntry(model, normalImg)).content).toEqual([text("shot"), text(PRUNED_IMAGE_PLACEHOLDER)]);
+		expect(toolResultOf(modelEntry(model, normalImg)).content).toEqual([
+			text("shot"),
+			text(PRUNED_IMAGE_PLACEHOLDER),
+		]);
 	});
 });
 
@@ -949,7 +954,9 @@ describe("SessionMaintenance surgical prune, rollback stack, artifact safety, an
 		// Pre-reset entry must never be shaken.
 		const emptyShake = await maintenance.shakeContext();
 		expect(emptyShake).toEqual({ toolResultsDropped: 0, blocksDropped: 0, tokensFreed: 0 });
-		const preResult = sessionManager.getModelBranch().find(e => e.type === "message" && e.message.role === "toolResult");
+		const preResult = sessionManager
+			.getModelBranch()
+			.find(e => e.type === "message" && e.message.role === "toolResult");
 		expect(preResult && toolResultOf(preResult).prunedAt).toBeUndefined();
 
 		// Post-reset heavy tool result with failing artifact allocation must fail closed.
@@ -961,9 +968,10 @@ describe("SessionMaintenance surgical prune, rollback stack, artifact safety, an
 		const shaken = await maintenance.shakeContext();
 		expect(shaken.toolResultsDropped).toBe(1);
 		expect(maintenance.hasPendingPruneRollback()).toBe(true);
-		const modelResult = () => sessionManager
-			.getModelBranch()
-			.find(e => e.type === "message" && e.message.role === "toolResult" && e.message.toolCallId === "c-post")!;
+		const modelResult = () =>
+			sessionManager
+				.getModelBranch()
+				.find(e => e.type === "message" && e.message.role === "toolResult" && e.message.toolCallId === "c-post")!;
 		expect(toolResultOf(modelResult()).prunedAt).toBeNumber();
 		expect(await maintenance.rollbackPendingPrune("provider-400")).toBe(true);
 		expect(toolResultOf(modelResult()).content).toEqual([text("post-reset ".repeat(2_000))]);

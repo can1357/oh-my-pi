@@ -459,9 +459,12 @@ export function planImagePrune(
 			entry.type !== "message" ||
 			entry.message.role !== "assistant" ||
 			!entry.message.content.some(
-				block => block.type === "redactedThinking" || (block.type === "thinking" && block.thinkingSignature !== undefined),
+				block =>
+					block.type === "redactedThinking" ||
+					(block.type === "thinking" && block.thinkingSignature !== undefined),
 			)
-		) continue;
+		)
+			continue;
 		rewriteAt = Math.max(rewriteAt ?? at, entry.message.timestamp);
 	}
 	if (rewriteAt !== undefined) ops.at(-1)!.historyRewriteAt = rewriteAt;

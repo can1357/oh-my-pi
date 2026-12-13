@@ -447,7 +447,7 @@ function createHost(options: {
 		maybeAutoRedeemReset: async () => ({ restored: false }),
 		runAutoCompaction: async () => ({ continuationScheduled: false }) as RecoveryCompactionResult,
 		shakeForRequestBodyReadTimeout: async () => false,
-		withBashBranchTransition: <T>(operation: () => T): T => operation(),
+		withBranchTransition: <T>(operation: () => T): T => operation(),
 		hasPendingPruneRollback: options.hasPendingPruneRollback,
 		rollbackPendingPrune: options.rollbackPendingPrune
 			? async (reason: string) => {

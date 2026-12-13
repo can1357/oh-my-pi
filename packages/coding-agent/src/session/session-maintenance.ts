@@ -1181,7 +1181,9 @@ export class SessionMaintenance {
 					tokensBefore: Math.round(this.#host.getContextUsage()?.tokens ?? 0),
 				}),
 				tokensFreed: result.tokensFreed,
-				...(idle && idle.tokensBefore > 0 ? { tokensAfter: Math.max(0, idle.tokensBefore - result.tokensFreed) } : {}),
+				...(idle && idle.tokensBefore > 0
+					? { tokensAfter: Math.max(0, idle.tokensBefore - result.tokensFreed) }
+					: {}),
 			};
 		}
 		await this.#publishShakeDelta(
@@ -1210,7 +1212,9 @@ export class SessionMaintenance {
 			// A running turn may have appended its provider usage while the artifact was being saved.
 			// Credit the prefix of the anchor that's current at publication, not the one at plan time.
 			const branch = manager.getModelBranchView();
-			const compaction = trackPrune ? resolveActiveContextWindow(branch, { model: this.#model }).compaction : undefined;
+			const compaction = trackPrune
+				? resolveActiveContextWindow(branch, { model: this.#model }).compaction
+				: undefined;
 			const { anchorIndex, isAnchored } = branchUsageAnchor(branch, compaction);
 			const anchor = branch[anchorIndex];
 			if (anchor?.type !== "message" || anchor.message.role !== "assistant") return;
@@ -1777,7 +1781,10 @@ export class SessionMaintenance {
 		if (!restored) return false;
 		this.acknowledgePruneAccepted(seq);
 		this.#pendingLiveContextSync = false;
-		logger.warn("Reverted pending surgical context prune after provider rejection", { reason, passes: reverts.length });
+		logger.warn("Reverted pending surgical context prune after provider rejection", {
+			reason,
+			passes: reverts.length,
+		});
 		return true;
 	}
 

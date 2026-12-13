@@ -216,14 +216,15 @@ function pruneContentImages<T extends UserContentBlock>(
 function applySurgicalImages(entry: Editable, op: Extract<ShakeEdit, { kind: "pruneImages" }>): Editable {
 	let { count } = op;
 	const carrier = entry.type === "custom_message" ? entry : entry.message;
-	const marker = op.historyRewriteAt === undefined
-		? undefined
-		: {
-				historyRewriteAt: Math.max(
-					"historyRewriteAt" in carrier ? (carrier.historyRewriteAt ?? 0) : 0,
-					op.historyRewriteAt,
-				),
-			};
+	const marker =
+		op.historyRewriteAt === undefined
+			? undefined
+			: {
+					historyRewriteAt: Math.max(
+						"historyRewriteAt" in carrier ? (carrier.historyRewriteAt ?? 0) : 0,
+						op.historyRewriteAt,
+					),
+				};
 	if (entry.type === "custom_message") {
 		const content = pruneContentImages(entry.content, count);
 		return content ? { ...entry, ...marker, content } : entry;
