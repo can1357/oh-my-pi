@@ -742,7 +742,7 @@ import {
 	cfgThemeLight,
 } from "../modes/settings";
 import type { PerCallModelAdvertisement } from "../task/model-approval";
-import { cfgTaskDisabledAgents, perCallModelEnabled } from "../task/settings";
+import { cfgTaskDisabledAgents, perCallModelEnabled, resolveSkillListing } from "../task/settings";
 import {
 	cfgBranchSummaryReserveTokens,
 	cfgCompactionModelThresholds,
@@ -15548,7 +15548,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				await this.sendCustomMessage(
 					{
 						customType: "skillful-notice",
-						content: prompt.render(skillfulNoticePrompt, { skills: renderedSkills }),
+						content: prompt.render(skillfulNoticePrompt, {
+							skills: renderedSkills,
+							skillListing: resolveSkillListing(this.#agentKind, this.settings),
+						}),
 						display: false,
 					},
 					{ deliverAs: "nextTurn" },

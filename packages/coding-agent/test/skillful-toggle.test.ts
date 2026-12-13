@@ -53,7 +53,11 @@ describe("skillful setting and /skillful session toggle", () => {
 		cleanupTempHome(() => ({ tempDir, tempHomeDir, originalHome }))();
 	});
 
-	async function createSession(overrides: Record<string, unknown> = {}, skills?: Skill[]): Promise<AgentSession> {
+	async function createSession(
+		overrides: Record<string, unknown> = {},
+		skills?: Skill[],
+		extra: { taskDepth?: number } = {},
+	): Promise<AgentSession> {
 		await session?.dispose();
 		({ session } = await createAgentSession({
 			cwd: tempDir,
@@ -68,6 +72,7 @@ describe("skillful setting and /skillful session toggle", () => {
 				...overrides,
 			}),
 			skills,
+			...extra,
 		}));
 		return session;
 	}
@@ -153,6 +158,26 @@ describe("skillful setting and /skillful session toggle", () => {
 		s.agent.appendMessage(userMessage("earlier work"));
 		expect(await s.toggleSkillful()).toBe(false);
 		expect(notices(s)).toEqual([]);
+	});
+
+	it("renders names-only listings and mid-session notices only for subagents when task.skillListing is names-only (#22487)", async () => {
+		const main = await createSession({ "task.skillListing": "names-only" });
+		expect(promptText(main)).toContain("- test-skill: A test skill for the skillful toggle.");
+
+		const sub = await createSession({ "task.skillListing": "names-only" }, undefined, { taskDepth: 1 });
+		expect(promptText(sub)).toContain("- test-skill\n");
+		expect(promptText(sub)).not.toContain("A test skill for the skillful toggle.");
+
+		const subLater = await createSession({ skillful: false, "task.skillListing": "names-only" }, undefined, {
+			taskDepth: 1,
+		});
+		subLater.agent.appendMessage(userMessage("earlier work"));
+		expect(await subLater.toggleSkillful()).toBe(true);
+		const [notice] = notices(subLater);
+		const content = notice?.role === "custom" ? notice.content : "";
+		expect(content).toContain("skill://<name>");
+		expect(content).toContain("- test-skill\n");
+		expect(content).not.toContain("A test skill for the skillful toggle.");
 	});
 
 	it("/skillful slash command toggles skillful and formats status", async () => {

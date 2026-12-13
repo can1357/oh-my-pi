@@ -281,6 +281,36 @@ export const cfgTaskEager = register({
 	},
 });
 
+const SKILL_LISTING_MODES = ["full", "names-only"] as const;
+export type SkillListingMode = (typeof SKILL_LISTING_MODES)[number];
+
+export const cfgTaskSkillListing = register({
+	id: "task.skillListing",
+	protocolDefault: ["rpc", "acp"],
+	type: "enum",
+	values: SKILL_LISTING_MODES,
+	default: "full",
+	ui: {
+		tab: "tasks",
+		group: "Subagents",
+		label: "Subagent Skill Listing",
+		description:
+			"How subagents list available skills in their system prompt; descriptions load when the subagent reads skill://<name>",
+		options: [
+			{ value: "full", label: "Full", description: "Include each skill's name and description" },
+			{
+				value: "names-only",
+				label: "Names Only",
+				description: "List skill names only; subagents read skill://<name> for details",
+			},
+		],
+	},
+});
+
+export function resolveSkillListing(agentKind: "main" | "sub", settings: Settings): SkillListingMode {
+	return agentKind === "sub" ? cfgTaskSkillListing.get(settings) : "full";
+}
+
 export const cfgTaskAutoParallel = register({
 	id: "task.autoParallel",
 	protocolDefault: ["rpc", "acp"],

@@ -7,6 +7,7 @@ import * as path from "node:path";
 import { createMockModel, type MockHandler } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { runEvalAgent } from "@oh-my-pi/pi-coding-agent/eval/agent-bridge";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -44,7 +45,10 @@ const AGENTS = [
 /** A child's first main-loop request: the skills its system prompt lists and the skills whose bodies it carries. */
 interface ChildRequest {
 	listed: string[];
+	listedNames: string[];
 	loaded: string[];
+	staticPromptBlock: string;
+	messagesText: string;
 }
 
 /** A parent session holding {@link SKILL_NAMES}, and the first main-loop request of each child it spawns. */
@@ -56,7 +60,10 @@ interface SkillParent {
 	close(): Promise<void>;
 }
 
-async function skillParent(): Promise<SkillParent> {
+async function skillParent(
+	settingsOverrides: Record<string, unknown> = {},
+	readSkillName?: string,
+): Promise<SkillParent> {
 	const skills: Skill[] = [];
 	for (const name of SKILL_NAMES) {
 		const baseDir = workspace.join("skills", name);
@@ -65,16 +72,28 @@ async function skillParent(): Promise<SkillParent> {
 		skills.push({ name, description: `${name}-description`, filePath, baseDir, source: "user" });
 	}
 	let requests: ChildRequest[] = [];
+	let readRequested = false;
 	// Answers `done`, through `yield` when the run offers it. Only a child's main loop offers `read`.
 	const handler: MockHandler = context => {
 		const tools = context.tools ?? [];
 		if (tools.some(tool => tool.name === "read")) {
+			const staticPromptBlock = context.systemPrompt?.[0] ?? "";
 			const systemPrompt = (context.systemPrompt ?? []).join("\n");
+			const skillsSection = systemPrompt.match(/<skills>[\s\S]*?<\/skills>/)?.[0] ?? "";
 			const messages = JSON.stringify(context.messages);
 			requests.push({
-				listed: SKILL_NAMES.filter(name => systemPrompt.includes(`${name}-description`)),
+				listed: SKILL_NAMES.filter(name => skillsSection.includes(`${name}-description`)),
+				listedNames: SKILL_NAMES.filter(name => skillsSection.includes(name)),
 				loaded: SKILL_NAMES.filter(name => messages.includes(`${name}-body`)),
+				staticPromptBlock,
+				messagesText: messages,
 			});
+			if (readSkillName && !readRequested) {
+				readRequested = true;
+				return {
+					content: [{ type: "toolCall", name: "read", arguments: { path: `skill://${readSkillName}` } }],
+				};
+			}
 		}
 		if (tools.some(tool => tool.name === "yield")) {
 			return { content: [{ type: "toolCall", name: "yield", arguments: { type: "result", data: "done" } }] };
@@ -101,6 +120,7 @@ async function skillParent(): Promise<SkillParent> {
 			"task.isolation.enabled": false,
 			"todo.enabled": false,
 			modelRoles: { default: selector, task: selector },
+			...settingsOverrides,
 		}),
 		authStorage,
 		modelRegistry,
@@ -224,6 +244,65 @@ it("records a narrowed skill list in the child's session_init for cold revival",
 			some: { skills: ["alpha", "review-code", "review-docs"], hiddenSkills: undefined },
 			autoloads: { skills: ["beta"], hiddenSkills: ["beta"] },
 		});
+	} finally {
+		await parent.close();
+	}
+}, 60_000);
+
+it.each([
+	[
+		"task",
+		(parent: SkillParent, agentName: string, suffix = "") =>
+			spawnTask(parent, agentName, `Compact-${agentName}${suffix}`),
+	],
+	["eval agent()", (parent: SkillParent, agentName: string) => spawnEval(parent, agentName)],
+])(
+	"lists only skill names without descriptions under task.skillListing=names-only through %s (#22487)",
+	async (_path, spawn) => {
+		expect(() => Settings.isolated().overlay({ "task.skillListing": "compact" })).toThrow();
+		const parent = await skillParent({ "task.skillListing": "names-only" });
+		try {
+			const inheritsA = await spawn(parent, "inherits", "-a");
+			const inheritsB = await spawn(parent, "inherits", "-b");
+			const some = await spawn(parent, "some-skills");
+			const none = await spawn(parent, "no-skills");
+			expect({
+				inheritsNames: inheritsA?.listedNames,
+				inheritsDescriptions: inheritsA?.listed,
+				someNames: some?.listedNames,
+				someDescriptions: some?.listed,
+				noneNames: none?.listedNames,
+			}).toEqual({
+				inheritsNames: SKILL_NAMES,
+				inheritsDescriptions: [],
+				someNames: ["alpha", "review-code", "review-docs"],
+				someDescriptions: [],
+				noneNames: [],
+			});
+			expect(inheritsA?.staticPromptBlock).toBe(inheritsB?.staticPromptBlock);
+		} finally {
+			await parent.close();
+		}
+	},
+	60_000,
+);
+
+it("reads skill://<name> on demand when task.skillListing is names-only (#22487)", async () => {
+	const parent = await skillParent({ "task.skillListing": "names-only" }, "alpha");
+	try {
+		const { result } = await runStructuredSubagent({
+			session: parent.session,
+			invocationKind: "task",
+			assignment: "read skill alpha",
+			agent: "inherits",
+			structured: false,
+			identity: { id: "Compact-ReadSkill" },
+		});
+		expect(result.exitCode, result.error).toBe(0);
+		const [first, second] = parent.takeRequests();
+		expect(first?.listedNames).toEqual(SKILL_NAMES);
+		expect(first?.listed).toEqual([]);
+		expect(second?.messagesText).toContain("alpha-body");
 	} finally {
 		await parent.close();
 	}

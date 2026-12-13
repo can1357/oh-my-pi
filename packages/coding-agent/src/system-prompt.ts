@@ -64,7 +64,14 @@ import {
 	cfgPersonality,
 	cfgSystemPromptTemplates,
 } from "./session/settings";
-import { cfgOvnfsPath, cfgTaskBatch, cfgTaskCrossInstance, cfgTaskEager } from "./task/settings";
+import {
+	cfgOvnfsPath,
+	cfgTaskBatch,
+	cfgTaskCrossInstance,
+	cfgTaskEager,
+	cfgTaskSkillListing,
+	type SkillListingMode,
+} from "./task/settings";
 import { cfgBrowserCdpUrl, cfgBrowserRelayUrl } from "./tools/browser/settings";
 import { cfgToolsCommandDocs, cfgToolsCommandInline, cfgToolsIntentTracing, cfgVaultEnabled } from "./tools/settings";
 
@@ -97,6 +104,7 @@ export const cfgSystemPromptInputs = combine({
 	browserRelayUrl: cfgBrowserRelayUrl,
 	taskEager: cfgTaskEager,
 	taskBatch: cfgTaskBatch,
+	taskSkillListing: cfgTaskSkillListing,
 	// Separate-checkout guidance names the ovnfs command.
 	ovnfsPath: cfgOvnfsPath,
 	// Rule bucketing (TTSR registrations, rulebook, always-apply) runs at rebuild time.
@@ -563,6 +571,8 @@ export interface BuildSystemPromptOptions {
 	skills?: readonly Skill[];
 	/** Skill names extensions hid from the `<skills>` listing (`ctx.hideSkill`); still loadable. */
 	hiddenSkills?: ReadonlySet<string>;
+	/** How the `<skills>` block renders each listed skill (`full` includes descriptions; `names-only` omits them). */
+	skillListing?: SkillListingMode;
 	/** Pre-loaded rulebook rules (descriptions, excluding TTSR and always-apply). */
 	rules?: Array<{ name: string; description?: string; path: string; globs?: string[] }>;
 	/** Intent field name injected into every tool schema. If set, explains the field in the prompt. */
@@ -747,6 +757,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		excludeAgentsMd = false,
 		skills: providedSkills,
 		hiddenSkills,
+		skillListing = "full",
 		rules,
 		alwaysApplyRules,
 		intentField,
@@ -1147,6 +1158,7 @@ export async function buildSystemPrompt(options: BuildSystemPromptOptions = {}):
 		internalUrls: InternalUrlRouter.instance().describe(schemeHost),
 		internalUrlReference: InternalUrlRouter.instance().reference(),
 		skills: filteredSkills,
+		skillListing,
 		rules: rules ?? [],
 		alwaysApplyRules: injectedAlwaysApplyRules,
 		cwd: promptCwd,

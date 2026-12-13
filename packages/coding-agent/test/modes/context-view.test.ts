@@ -149,6 +149,7 @@ describe("context snapshot prompt sources", () => {
 	const buildFixturePrompt = (
 		customPrompt?: string,
 		contextFiles = [{ path: instructionPath, content: "Unique instruction body" }],
+		skillListing?: "full" | "names-only",
 	) =>
 		buildSystemPrompt({
 			cwd: import.meta.dir,
@@ -157,6 +158,7 @@ describe("context snapshot prompt sources", () => {
 			customPrompt,
 			contextFiles,
 			skills,
+			skillListing,
 		});
 	const entryTexts = (data: ContextViewData, id: string) => category(data, id).entries.map(entry => entry.text);
 	const changedNotice = (left: string) =>
@@ -209,6 +211,32 @@ describe("context snapshot prompt sources", () => {
 		]);
 
 		// The status line counts the same sources, so its categories match the viewer's.
+		const totals = (id: string) => category(data, id).entries.reduce((sum, entry) => sum + entry.tokens, 0);
+		const status = computeNonMessageBreakdown(session, session.agent.tokenizer);
+		expect([status.skillsTokens, status.instructionFilesTokens]).toEqual([
+			totals("skills"),
+			totals("instruction-files"),
+		]);
+		expect(status.systemPromptTokens + status.systemContextTokens).toBe(totals("system-prompt"));
+	});
+
+	it.each([
+		{ name: "bundled prompt", customPrompt: undefined },
+		{ name: "literal custom prompt", customPrompt: "Literal custom policy." },
+	])("attributes names-only skill rows cleanly with the $name (#22487)", async ({ customPrompt }) => {
+		const built = await buildFixturePrompt(customPrompt, undefined, "names-only");
+		const session = sessionWith({
+			prompt: built.systemPrompt,
+			sources: built.sources,
+			skills,
+			tools: [tool("read")],
+		});
+		const data = buildSessionContextView(session);
+		expect(data.notices).toEqual([]);
+		expect(category(data, "skills").entries).toMatchObject([
+			{ label: "fixture", path: "/nonexistent/SKILL.md", text: "- fixture" },
+		]);
+		expect(built.systemPrompt[0]).not.toContain("Use <T> & {{literal}} without expansion");
 		const totals = (id: string) => category(data, id).entries.reduce((sum, entry) => sum + entry.tokens, 0);
 		const status = computeNonMessageBreakdown(session, session.agent.tokenizer);
 		expect([status.skillsTokens, status.instructionFilesTokens]).toEqual([

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, spyOn, vi } from "bun:test
 import * as fs from "node:fs";
 import * as os from "node:os";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { deleteManagedSkill, writeManagedSkill } from "@oh-my-pi/pi-coding-agent/autolearn/managed-skills";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
@@ -46,15 +47,20 @@ describe("auto-learn skill notice", () => {
 		setAgentDir(originalAgentDir);
 	});
 
-	const startSession = (sessionManager = SessionManager.inMemory(cwd), toolNames?: string[]) =>
+	const startSession = (
+		sessionManager = SessionManager.inMemory(cwd),
+		toolNames?: string[],
+		extra: { taskDepth?: number; settings?: Record<string, unknown> } = {},
+	) =>
 		kit.start({
 			cwd,
 			agentDir: getAgentDir(),
 			sessionManager,
-			settings: Settings.isolated({ "compaction.enabled": false, "autolearn.enabled": true }),
+			settings: Settings.isolated({ "compaction.enabled": false, "autolearn.enabled": true, ...extra.settings }),
 			model: getBundledModel("venice", "deepseek-v4-1-flash"),
 			skills: undefined,
 			...(toolNames ? { toolNames } : {}),
+			...(extra.taskDepth !== undefined ? { taskDepth: extra.taskDepth } : {}),
 		});
 
 	async function writeSkill(session: AgentSession, action = "create", description = "Poll Apple store pickup") {
@@ -145,5 +151,52 @@ describe("auto-learn skill notice", () => {
 		// A resume rebuilds the prompt from disk, so the skill is listed there now (one cache miss, by design).
 		expect(systemPrompt(third)).toContain(SKILL);
 		expect(noticeCount(third)).toBe(1);
+	});
+
+	it("omits descriptions and skips description-only updates for subagents under task.skillListing=names-only (#22487)", async () => {
+		const session = await startSession(undefined, undefined, {
+			taskDepth: 1,
+			settings: { "task.skillListing": "names-only" },
+		});
+		await session.sendUserMessage("first");
+		await writeManagedSkill({
+			action: "create",
+			name: SKILL,
+			description: "Poll Apple store pickup",
+			body: "# Pickup watch\n\nPoll.",
+			origin: { generator: "manage_skill", project: cwd },
+		});
+		await session.reloadSkills();
+		await session.sendUserMessage("second");
+		const second = turns()[1]!;
+		const addedNotice = JSON.stringify(wireMessages(second).at(-2)?.content);
+		expect(noticeCount(second)).toBe(1);
+		expect(addedNotice).toContain(`- ${SKILL}`);
+		expect(addedNotice).not.toContain("Poll Apple store pickup");
+
+		await writeManagedSkill({
+			action: "update",
+			name: SKILL,
+			description: "Watch Apple store stock and file a deploy ticket",
+			body: "# Pickup watch\n\nPoll.",
+			origin: { generator: "manage_skill", project: cwd },
+		});
+		await session.reloadSkills();
+		await session.sendUserMessage("third");
+		const third = turns()[2]!;
+		expect(noticeCount(third)).toBe(1);
+		expect(JSON.stringify(wireMessages(third))).not.toContain("file a deploy ticket");
+
+		await session.setSkillHidden(SKILL, true);
+		await session.sendUserMessage("fourth");
+		expect(noticeCount(turns()[3]!)).toBe(1);
+
+		await session.setSkillHidden(SKILL, false);
+		await deleteManagedSkill(SKILL);
+		await session.reloadSkills();
+		await session.sendUserMessage("fifth");
+		const fifth = turns()[4]!;
+		expect(noticeCount(fifth)).toBe(2);
+		expect(JSON.stringify(wireMessages(fifth).at(-2)?.content)).toContain("No longer available:");
 	});
 });

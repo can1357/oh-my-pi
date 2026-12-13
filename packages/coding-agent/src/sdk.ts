@@ -535,6 +535,7 @@ import {
 	cfgTaskEager,
 	cfgTaskPendingJobs,
 	ovnfsCommand,
+	resolveSkillListing,
 } from "./task/settings";
 
 const NON_DEOBFUSCATED_TOOLS = new Set(["task", "ask", "report_issue"]);
@@ -5027,6 +5028,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				modelSystemPromptTemplates: systemPromptTemplatePatterns.get(settings),
 				skills: cfgSkillful.get(settings) ? (session?.promptSkills ?? skills) : [],
 				hiddenSkills: hiddenSkillNames,
+				skillListing: resolveSkillListing(agentKind, settings),
 				contextFiles,
 				tools: promptTools,
 				toolNames,

@@ -41,6 +41,7 @@ import { MEMORY_BACKEND_TOOL_NAMES } from "../memory-backend/tool-names";
 import { invalidateToolSchemaMetadata, type SystemPromptSources } from "./context-usage";
 import type { MemoryBackendStartOptions, MemoryPromptPreparation } from "../memory-backend/types";
 import { getPerCallModelAdvertisement, type PerCallModelAdvertisement } from "../task/model-approval";
+import { resolveSkillListing } from "../task/settings";
 import type { AgentDefinition } from "../task/types";
 import evalPreludeNoticePrompt from "../prompts/system/eval-prelude-notice.md" with { type: "text" };
 import mcpInstructionsNoticePrompt from "../prompts/system/mcp-instructions-notice.md" with { type: "text" };
@@ -2542,10 +2543,14 @@ export class SessionTools {
 			}
 			for (const name of details.removed) if (typeof name === "string") known.delete(name);
 		}
+		const skillListing = resolveSkillListing(this.#host.agentKind(), this.#host.settings);
 		const live = this.#skills.filter(skill => isSkillListed(skill, this.#hiddenSkillNames));
 		const liveNames = new Set(live.map(skill => skill.name));
 		const added = live.filter(skill => !known.has(skill.name));
-		const updated = live.filter(skill => known.has(skill.name) && known.get(skill.name) !== skill.description);
+		const updated =
+			skillListing === "names-only"
+				? []
+				: live.filter(skill => known.has(skill.name) && known.get(skill.name) !== skill.description);
 		// A skill an extension hid is still loadable: hiding it never tells the model it is gone.
 		const stillLoadable = new Set(
 			this.#skills.filter(skill => this.#hiddenSkillNames.has(skill.name)).map(skill => skill.name),
@@ -2555,7 +2560,7 @@ export class SessionTools {
 		return {
 			role: "custom",
 			customType: SKILL_NOTICE_MESSAGE_TYPE,
-			content: prompt.render(skillNoticePrompt, { added, updated, removed }),
+			content: prompt.render(skillNoticePrompt, { added, updated, removed, skillListing }),
 			details: {
 				announced: [...added, ...updated].map(({ name, description }) => ({ name, description })),
 				removed,
