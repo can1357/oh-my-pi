@@ -1,5 +1,5 @@
 /** Maps omp's per-step transcript onto one stateful agy turn. */
-import { logger, prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
+import { isRecord, logger, prompt, stableStringifyJson } from "@oh-my-pi/pi-utils";
 import type { ContentBlock } from "@oh-my-pi/pi-utils/acp";
 import { matchesShakenText } from "@oh-my-pi/pi-utils/shake-text";
 import { PROVIDER_IMAGE_OMISSION_TEXT, parseProviderImageOmission } from "../../images/shared";
@@ -14,7 +14,7 @@ import type {
 	UserContentBlock,
 	UserMessage,
 } from "../../types";
-import { ToolCallIndex, toolResultInteraction } from "../transform-messages";
+import { ToolCallIndex } from "../transform-messages";
 import { flattenFallbackMediaBlocks } from "../vision-guard";
 import type { McpContent, McpToolOutput } from "./mcp-bridge";
 import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" };
@@ -188,13 +188,21 @@ function requiresDelivery(message: Message): boolean {
 
 function carriesAnswer(result: ToolResultMessage, call?: ToolCall): boolean {
 	if (result.attribution === "user") return true;
-	const interaction = toolResultInteraction(result.details);
-	if (interaction === "unexecuted") return false;
-	if (interaction === "settings-decision") return true;
-	// Interrupted forms can carry an answer without structured details.
-	if (result.toolName === "ask" || call?.name === "ask") return interaction !== "empty-form";
+	const details = result.details;
+	if (isRecord(details)) {
+		if (details.__synthetic === true && details.executed === false) return false;
+		if (isRecord(details.cfg) && (details.cfg.outcome === "declined" || details.cfg.outcome === "applied"))
+			return true;
+	}
 	// An approval denial is recorded as a tool error without separate decision metadata.
-	return result.isError;
+	if (result.toolName !== "ask" && call?.name !== "ask") return result.isError;
+	// Invalid forms have no answers. Interrupted submissions can carry text without structured details.
+	return (
+		!isRecord(details) ||
+		!Array.isArray(details.answers) ||
+		details.answers.length > 0 ||
+		(Array.isArray(details.notes) && details.notes.length > 0)
+	);
 }
 
 /** Pair in transcript order. A future provider switch must not change the owner of an earlier result. */

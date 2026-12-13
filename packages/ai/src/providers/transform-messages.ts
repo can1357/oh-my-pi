@@ -3,7 +3,6 @@ import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy
 import { carriesReasoning } from "@oh-my-pi/pi-catalog/compat/reasoning-carry";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
-import { isRecord } from "@oh-my-pi/pi-utils";
 import type { CatalogPolicyInputs, ResolvedOpenAICompat, ResolvedOpenAISharedCompat } from "@oh-my-pi/pi-catalog/types";
 import { renderDemotedThinking } from "../dialect/demotion";
 import { ThinkingInbandScanner } from "../dialect/thinking";
@@ -79,21 +78,6 @@ export function isResponsesFamilyApi(api: Api | undefined): boolean {
 export function responsesCallComponent(id: string): string {
 	const pipe = id.indexOf("|");
 	return pipe <= 0 ? id : id.slice(0, pipe);
-}
-
-/** Keep replay and the append-only cache in agreement without hashing tool artifacts. */
-export function toolResultInteraction(details: unknown): "unexecuted" | "settings-decision" | "empty-form" | undefined {
-	if (!isRecord(details)) return undefined;
-	if (details.__synthetic === true && details.executed === false) return "unexecuted";
-	if (isRecord(details.cfg) && (details.cfg.outcome === "declined" || details.cfg.outcome === "applied"))
-		return "settings-decision";
-	if (
-		Array.isArray(details.answers) &&
-		!details.answers.length &&
-		!(Array.isArray(details.notes) && details.notes.length)
-	)
-		return "empty-form";
-	return undefined;
 }
 
 interface IndexedToolCall<T> {

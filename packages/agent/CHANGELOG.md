@@ -4,7 +4,8 @@
 
 ### Fixed
 
-- Fixed cached tool output hiding a change to a user decision when the text stayed the same ([#22553](https://github.com/can1357/oh-my-pi/pull/22553) by [@Mo-Awadalla](https://github.com/Mo-Awadalla)).
+- Append-only context syncing now compares messages and prefix snapshots directly instead of relying on 32-bit digests, preventing hash collisions from reusing stale request content ([#22811](https://github.com/can1357/oh-my-pi/pull/22811) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+- Append-only context now resends tool specs when a tool's `deferLoading` or `native` setting changes ([#22811](https://github.com/can1357/oh-my-pi/pull/22811) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 
 ## [19.6.0] - 2026-12-12
 
