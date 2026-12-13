@@ -332,6 +332,67 @@ test("assistant Markdown masks placeholders in prose and inline code in both ren
 	expect(rows).not.toContain("never-shown-secret-value");
 });
 
+test("Tern appends consecutive reasoning summaries to one live timeline and settles their combined time", async () => {
+	await using ui = await nativeShell();
+	const first: Content = { type: "thinking", thinking: "**Designing the server**\n\n<!-- -->", itemId: "rs_1" };
+	const second: Content = { type: "thinking", thinking: "**Choosing storage**", itemId: "rs_2" };
+	const message = signal(assistant([first], 10));
+	const finalized = signal(false);
+	let now = 0;
+	ui.shell.transcript.append(() => (
+		<AssistantMessageBlock model={{ message, transient: true, finalized, now: () => now }} />
+	));
+	const section = ui.node("section");
+	const body = ui.node("md", "body");
+	const sections = () => ui.children(ui.get(section.parent!)).filter(child => child.k === "section");
+	now = 1200;
+	const prefix: Content[] = [
+		{ ...first, duration: 1200 },
+		{ type: "text", text: " " },
+		{ type: "thinking", thinking: "<!-- -->" },
+	];
+	message.set(assistant(prefix, 15));
+	expect(sections().map(node => node.p.role)).toEqual(["omp.thinking.live"]);
+	message.set(assistant([...prefix, second], 22));
+	expect(sections().map(node => node.id)).toEqual([section.id]);
+	expect(ui.get(section.id).p).toMatchObject({ role: "omp.thinking.live", collapsed: false });
+	expect(ui.get(body.id).p).toMatchObject({ text: "**Designing the server**\n\n**Choosing storage**", stream: true });
+
+	ui.send({ ev: "toggle", sf: ui.sf, id: section.id, collapsed: true });
+	message.set(assistant([...prefix, { ...second, duration: 850 }], 30));
+	expect(ui.get(section.id).p.collapsed).toBe(true);
+	finalized.set(true);
+	expect(sections().map(node => node.id)).toEqual([section.id]);
+	expect(ui.get(section.id).p).toMatchObject({ role: "omp.thinking", collapsed: true, took: 2050 });
+	expect(ui.get(body.id).p.stream).toBeFalsy();
+});
+
+test("replayed thinking joins across item boundaries but stops at answers, tools and images", async () => {
+	await using ui = await nativeShell();
+	const thought = (thinking: string): Content => ({ type: "thinking", thinking, duration: 500 });
+	const message = assistant(
+		[
+			thought("One"),
+			thought("Two"),
+			{ type: "text", text: "Progress" },
+			thought("Three"),
+			{ type: "toolCall", id: "call_1", name: "read", arguments: {} },
+			thought("Four"),
+			{ type: "image", data: PNG_1X1, mimeType: "image/png" },
+			thought("Five"),
+		],
+		50,
+	);
+	ui.shell.transcript.append(() => <AssistantMessageBlock model={{ message, finalized: true }} />);
+	const sections = ui.children(ui.get(ui.node("section").parent!)).filter(node => node.k === "section");
+	expect(sections.map(node => [ui.children(node).find(child => child.k === "md")?.p.text, node.p.took])).toEqual([
+		["One\n\nTwo", 1000],
+		["Three", 500],
+		["Four", 500],
+		["Five", 500],
+	]);
+});
+
 test("in Tern a finished reply keeps its SVG fence in its Markdown, for Tern to draw as it streamed", async () => {
 	const ui = await nativeShell();
 	await using _ = ui;

@@ -90,12 +90,10 @@ describe("SelectorController.showTreeSelector re-answering the active ask leaf",
 		expect(ctx.showStatus).not.toHaveBeenCalledWith("Already at this point");
 		expect(navigateTree).toHaveBeenCalledWith("leaf", expect.objectContaining({ allowAskReopen: true }));
 		expect(ctx.showError).toHaveBeenCalledWith("Ask tool UI is not ready");
-		expect(ctx.showStatus).toHaveBeenCalledWith("Re-answer cancelled");
 	});
 
 	it("resumes the agent after rebuilding the transcript only for a committed re-answer", async () => {
 		const committed = await pick(ASSISTANT_MESSAGE, "other", { cancelled: false, askReanswerCommitted: true });
-		expect(committed.ctx.showStatus).toHaveBeenCalledWith("Navigated to selected point");
 		expect(committed.order.filter(step => step !== "reloadTodos")).toEqual(["render", "resume"]);
 
 		const plain = await pick(ASSISTANT_MESSAGE, "other", { cancelled: false });

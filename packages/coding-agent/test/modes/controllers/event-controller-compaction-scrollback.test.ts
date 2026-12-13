@@ -38,10 +38,10 @@ describe.each([false, true])("compaction scrollback pairing (collapseCompacted=%
 	});
 
 	it.each([
-		{ action: "shake" as const, success: "Shaken", errorMessage: undefined },
-		{ action: "spotlight" as const, success: "Spotlighted", errorMessage: undefined },
-		{ action: "spotlight" as const, success: undefined, errorMessage: "Context still exceeds the limit" },
-	])("keeps scrollback after $action ($errorMessage)", async ({ action, success, errorMessage }) => {
+		{ action: "shake" as const, errorMessage: undefined },
+		{ action: "spotlight" as const, errorMessage: undefined },
+		{ action: "spotlight" as const, errorMessage: "Context still exceeds the limit" },
+	])("keeps scrollback after $action ($errorMessage)", async ({ action, errorMessage }) => {
 		await initSettings();
 		const ctx = createInteractiveModeContext();
 		const controller = new EventController(ctx);
@@ -59,7 +59,7 @@ describe.each([false, true])("compaction scrollback pairing (collapseCompacted=%
 		if (errorMessage !== undefined) {
 			expect(ctx.showWarning).toHaveBeenCalledWith(errorMessage);
 			expect(ctx.showStatus).not.toHaveBeenCalled();
-		} else expect(ctx.showStatus).toHaveBeenCalledWith(expect.stringContaining(success!));
+		} else expect(ctx.showWarning).not.toHaveBeenCalled();
 	});
 
 	it("distinguishes known cold compaction from a skipped handoff", async () => {

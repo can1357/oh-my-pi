@@ -6,6 +6,13 @@ provider "openai" {
 	image-count-budget 200
 	on-api "openai-responses" {
 		supports-websockets #true
+		// Client-side agentic video inspection (`video_read` + `input_video_reference`)
+		// is an API feature: the Codex backend rejects the tool with
+		// "Unsupported tool type: video_read", so other hosts keep contact sheets.
+		// https://developers.openai.com/api/docs/guides/tools-video-understanding
+		models "gpt-6.3-astra*" {
+			supports-video-read #true
+		}
 	}
 	kind-apis {
 		embedding "openai-embeddings"

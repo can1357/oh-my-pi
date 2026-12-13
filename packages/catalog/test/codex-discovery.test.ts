@@ -4,10 +4,11 @@ import * as path from "node:path";
 import { shouldSendServiceTier } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { fetchCodexModels } from "@oh-my-pi/pi-catalog/discovery/codex";
-import { Effort } from "@oh-my-pi/pi-catalog/effort";
+import { Effort, type StandardEffort } from "@oh-my-pi/pi-catalog/effort";
 import { readModelCache, writeModelCache, writeModelCacheAsync } from "@oh-my-pi/pi-catalog/model-cache";
 import { createModelManager, resolveProviderModels } from "@oh-my-pi/pi-catalog/model-manager";
-import { getSupportedEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { getSupportedEfforts, getSupportedStandardEfforts } from "@oh-my-pi/pi-catalog/model-thinking";
+import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { type OpenAICodexAccount, openaiCodexModelManagerOptions } from "@oh-my-pi/pi-catalog/provider-models/special";
 import { type Model, modelKind, type ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { getCodexClientVersion } from "@oh-my-pi/pi-catalog/wire/codex-version";
@@ -148,6 +149,64 @@ describe("Codex model discovery", () => {
 			"gpt-5.6-terra": 1_050_000,
 			"gpt-5.5": 272_000,
 		});
+	});
+
+	it("keeps persistent separate from automatic depths on Codex Astra and its worker route", async () => {
+		const id = "gpt-6.3-astra";
+		const depths: StandardEffort[] = [Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max];
+		const bundled = getBundledModel("openai-codex", id);
+		const worker = `${id}-wm`;
+		const rows = await discover([{ slug: worker }]);
+		for (const model of [bundled, buildModel(rows.get(worker)!), buildModel(rows.get(id)!)]) {
+			expect(getSupportedEfforts(model)).toEqual([...depths, Effort.Persistent]);
+			expect(getSupportedStandardEfforts(model)).toEqual(depths);
+			expect(model.thinking?.effortMap?.persistent).toBe("disabled");
+		}
+	});
+
+	it("respects live persistent availability without replacing the ordinary Codex ladder", async () => {
+		const { models } = await resolveCodex(
+			stubFetch(() =>
+				Response.json({
+					models: [
+						{ slug: "gpt-6.3-astra", default_reasoning_level: "high", supported_reasoning_levels: ["high"] },
+						{ slug: "gpt-6.2-sol", supported_reasoning_levels: ["low", "persistent"] },
+						{ slug: "gpt-6.2-astra", supported_reasoning_levels: [{ effort: "persistent" }] },
+					],
+				}),
+			),
+		);
+		const byId = new Map(models.map(model => [model.id, model]));
+		const limited = byId.get("gpt-6.3-astra")!;
+		expect(getSupportedEfforts(limited)).toEqual([Effort.Low, Effort.Medium, Effort.High, Effort.XHigh, Effort.Max]);
+		expect(limited.thinking?.effortMap?.persistent).toBeUndefined();
+		for (const id of ["gpt-6.2-sol", "gpt-6.2-astra"]) {
+			const model = byId.get(id)!;
+			expect(getSupportedEfforts(model)).toContain(Effort.Persistent);
+			expect(model.thinking?.effortMap?.persistent).toBe("disabled");
+		}
+	});
+
+	it("keeps only valid positive u32 timing fields from Codex persistent turn budgets", async () => {
+		const entry = (slug: string, budget: number, refresh: number) => ({
+			slug,
+			model_messages: {
+				persistent_turn_budget: { budget_seconds: budget, refresh_interval_seconds: refresh, template: "ignored" },
+			},
+		});
+		const rows = await discover([
+			entry("gpt-6.3-astra-wm", 7200, 900),
+			entry("no-refresh", 3600, 0),
+			entry("fraction", 1.5, 1),
+			entry("overflow", 0x1_0000_0000, 60),
+		]);
+		expect(rows.get("gpt-6.3-astra")?.persistentTurnBudget).toEqual({
+			budgetSeconds: 7200,
+			refreshIntervalSeconds: 900,
+		});
+		expect(rows.get("no-refresh")?.persistentTurnBudget).toEqual({ budgetSeconds: 3600 });
+		expect(rows.get("fraction")?.persistentTurnBudget).toBeUndefined();
+		expect(rows.get("overflow")?.persistentTurnBudget).toBeUndefined();
 	});
 
 	it("normalizes Codex Daybreak aliases to GPT-5.6 capabilities and pricing", async () => {

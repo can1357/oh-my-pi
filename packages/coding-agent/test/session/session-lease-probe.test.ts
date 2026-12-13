@@ -147,4 +147,25 @@ describe("session lease bridge", () => {
 		expect(next).not.toBeNull();
 		next!.release();
 	}, 30_000);
+
+	it("releases a claim whose daemon died without asking it, while writes through it stay fenced", async () => {
+		await using daemon = await IsolatedDaemon.running();
+		const id = Bun.randomUUIDv7();
+		const lease = tryAcquireSessionLease(id);
+		expect(lease).not.toBeNull();
+		process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
+		await waitFor(() => {
+			try {
+				lease!.assertHeld();
+				return false;
+			} catch (error) {
+				return error instanceof Error && error.message.includes("connection was lost");
+			}
+		}, "lease connection loss");
+		// The daemon dropped the claim with the connection; a session close must not fail on it (#22618).
+		lease!.release();
+		const next = tryAcquireSessionLease(id);
+		expect(next).not.toBeNull();
+		next!.release();
+	}, 30_000);
 });

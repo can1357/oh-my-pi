@@ -360,6 +360,25 @@ describe("createAgentSession defaultInactive tool activation", () => {
 		}
 	});
 
+	// Codex and Claude rejected or never saw the tool; listing it anyway sent the model hunting for it.
+	it("activates video_read only while the model can call it natively", async () => {
+		grantAuth("anthropic", "openai", "openai-codex");
+		const session = await open({ model: getBundledModel("anthropic", "claude-opus-5-5") });
+		const listed = () => promptText(session).includes("video_read");
+		expect(session.getActiveToolNames()).not.toContain("video_read");
+		expect(listed()).toBe(false);
+		for (const [model, active] of [
+			[getBundledModel("openai", "gpt-6.3-astra"), true],
+			[getBundledModel("openai-codex", "gpt-6.3-astra"), false],
+			[getBundledModel("openai", "gpt-6.3-astra"), true],
+			[getBundledModel("anthropic", "claude-opus-5-5"), false],
+		] as const) {
+			await session.setModel(model);
+			expect(session.getActiveToolNames().includes("video_read")).toBe(active);
+			expect(listed()).toBe(active);
+		}
+	});
+
 	it("forces think and sends reasoning effort off for a Responses turn", async () => {
 		const requestTexts: string[] = [];
 		const sse = (...events: unknown[]): Response =>

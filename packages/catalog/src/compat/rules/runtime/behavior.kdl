@@ -40,14 +40,16 @@ behavior {
 		"llama-4-maverick" "llama-4-maverick-17b-128e-instruct" "llama-4-maverick-17b-128e-instruct-maas" \
 		"llama-4-maverick-17b-128e-instruct-fp8"
 
-	// LiteLLM may discover ids absent from the bundled catalog. This conservative
-	// heuristic routes likely OpenAI text/reasoning ids to Responses while
-	// excluding other OpenAI product surfaces.
+	// OpenAI and LiteLLM may discover ids absent from the bundled catalog. This
+	// conservative heuristic routes likely OpenAI text/reasoning ids to Responses
+	// while excluding other OpenAI product surfaces. The search models
+	// (`gpt-5-search-api`, `gpt-4o-search-preview`) serve Chat Completions only:
+	// Responses answers 400 "not supported with the Responses API".
 	openai-responses-heuristic {
 		include-prefix "gpt-" "o1" "o3" "o4" "chatgpt"
 		exclude-prefix "text-embedding" "whisper-" "tts-" "omni-moderation" "omni-transcribe" \
 			"omni-speech" "gpt-image-" "gpt-realtime"
-		exclude-substring "embedding"
+		exclude-substring "embedding" "-search-api" "-search-preview"
 	}
 	// Retired providers: their entire roster is excluded from the generated
 	// bundle and must never be resurrected from the previous snapshot.
