@@ -22,7 +22,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type * as natives from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { postmortem, prompt } from "@oh-my-pi/pi-utils";
+import { logger, postmortem, prompt } from "@oh-my-pi/pi-utils";
 import isolationErrorTemplate from "../prompts/tools/isolation-error.md" with { type: "text" };
 import isolationSummaryTemplate from "../prompts/tools/isolation-summary.md" with { type: "text" };
 import {
@@ -515,10 +515,10 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	let releaseIrcWakes: (() => void) | undefined;
 	/** The launch reservation of the id this launch holds, from the registry on main. */
 	let reservation: string | undefined;
-	const refusal = (): SingleResult => ({
-		...opts.buildFailureResult(new AgentIdOwnedError(opts.agentId)),
-		isolated: true,
-	});
+	const refusal = (): SingleResult => {
+		refused = true;
+		return { ...opts.buildFailureResult(new AgentIdOwnedError(opts.agentId)), isolated: true, refused: true };
+	};
 	const releaseBase = (): Promise<void> => {
 		baseReleasePromise ??= opts.baseOptions.onRelease?.() ?? Promise.resolve();
 		return baseReleasePromise;
@@ -739,7 +739,6 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		}
 		return rememberAgentArtifacts(result);
 	} catch (err) {
-		if (err instanceof AgentIdOwnedError) refused = true;
 		return rememberAgentArtifacts(opts.buildFailureResult(err));
 	} finally {
 		/** The workspace cleanup this `finally` hands on past the run's deferred executor cleanup. */
@@ -749,28 +748,41 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 			// may not have started yet (an adopt during a dispose releases at once) or
 			// the global manager may have changed, so a kept-alive run captures here
 			// first; a later hook joins the same memoised capture and loses nothing.
-			// A refused launch held nothing, so it never writes under the id's artifacts.
+			// A refused launch held nothing: it never captures under the id's artifacts,
+			// and `has()` then answers for the holder's adoption, not this launch's, so
+			// its own workspace is cleaned whatever the lifecycle says.
 			const keptAlive = opts.baseOptions.keepAlive !== false;
 			if (
 				workspace &&
 				!retainWorkspace &&
 				!releasePromise &&
-				!(keptAlive && AgentLifecycleManager.global().has(opts.agentId))
+				(refused || !(keptAlive && AgentLifecycleManager.global().has(opts.agentId)))
 			) {
 				const finish = keptAlive && !refused ? releaseIsolation : cleanupHandle;
 				if (deferredCleanup) {
 					lateCleanup = deferredCleanup.then(finish);
+					// A capture can fail after the workspace is retained or after the patch is
+					// on disk; trackLateCleanup logs it rather than failing the run's result.
+					trackLateCleanup(lateCleanup, { agentId: opts.agentId, resource: "isolation" });
+					// The caller removes the run's artifacts once the cleanup it was handed settles;
+					// the capture writes into them, so it must be part of that.
+					opts.baseOptions.onCleanupDeferred?.(lateCleanup.catch(() => {}));
 				} else if (finish === releaseIsolation) {
-					// The capture runs behind the result; the id stays reserved until it settles.
-					lateCleanup = finish();
+					// The capture writes into the caller's artifacts, which it removes as soon as this
+					// returns, so it is awaited. A failed capture retains the workspace and rejects the
+					// memoised release; the run's result stands.
+					await finish().catch(err => {
+						logger.warn("Isolated run capture failed", {
+							agentId: opts.agentId,
+							error: err instanceof Error ? err.message : String(err),
+						});
+					});
 				} else {
 					await finish();
 				}
-				// A capture can fail after the workspace is retained or after the patch is
-				// on disk; trackLateCleanup logs it rather than failing the run's result.
-				if (lateCleanup) trackLateCleanup(lateCleanup, { agentId: opts.agentId, resource: "isolation" });
 			}
-			// The worktree is captured: a held peer message may now wake a turn in it.
+			// On the direct path the worktree is captured here; on the deferred path the capture
+			// follows the executor's deferred session shutdown, so no turn is left to wake in it.
 			if (releaseIrcWakes && opts.baseOptions.deferIrcWakeRelease)
 				opts.baseOptions.deferIrcWakeRelease(releaseIrcWakes);
 			else releaseIrcWakes?.();
