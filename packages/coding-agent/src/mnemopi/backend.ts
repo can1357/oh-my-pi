@@ -1,4 +1,4 @@
-import { rm } from "node:fs/promises";
+import * as fs from "node:fs/promises";
 import { type ApiKeyResolver, completeSimple, retryTransientCompletion } from "@oh-my-pi/pi-ai";
 import { hostMatchesUrl } from "@oh-my-pi/pi-catalog/hosts";
 import { clampThinkingLevelForModel } from "@oh-my-pi/pi-catalog/model-thinking";
@@ -762,7 +762,7 @@ const kRetryableRemoveErrorCodes = new Set(["EBUSY", "EPERM", "ENOTEMPTY"]);
 async function removeWithRetries(target: string): Promise<void> {
 	for (let attempt = 0; ; attempt++) {
 		try {
-			await rm(target, { force: true });
+			await fs.rm(target, { force: true });
 			return;
 		} catch (err) {
 			const retryable =

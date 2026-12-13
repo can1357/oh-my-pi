@@ -1022,12 +1022,16 @@ describe("Mnemopi backend lifecycle", () => {
 		const config = taggedConfig();
 		const state = registerMnemopiState(config, { cwd: ALPHA });
 		await state.rememberInScope("locked clear marker", NOTE);
-		// A read-only parent makes unlink fail like a DB held open by another omp process on Windows.
-		const dirs = [...new Set(getMnemopiScopedDbPaths(config).map(dbFile => path.dirname(dbFile)))];
-		await Promise.all(dirs.map(dir => fs.chmod(dir, 0o555)));
+		const blocked = new Set(getMnemopiScopedDbPaths(config));
+		const denied = Object.assign(new Error("Permission denied"), { code: "EACCES" });
+		const realRm = fs.rm;
+		const rm = vi.spyOn(fs, "rm").mockImplementation(async (target, options) => {
+			if (typeof target === "string" && blocked.has(target)) throw denied;
+			return realRm(target, options);
+		});
 		const failure = await mnemopiBackend
 			.clear(tmp.path(), ALPHA, state.session)
-			.finally(() => Promise.all(dirs.map(dir => fs.chmod(dir, 0o755))))
+			.finally(() => rm.mockRestore())
 			.then(
 				() => undefined,
 				(error: unknown) => error,
@@ -1035,7 +1039,7 @@ describe("Mnemopi backend lifecycle", () => {
 		registeredMnemopiState = getMnemopiSessionState(state.session);
 
 		expect(failure).toBeInstanceOf(Error);
-		for (const dbFile of getMnemopiScopedDbPaths(config)) expect(String(failure)).toContain(shortenPath(dbFile));
+		for (const dbFile of blocked) expect(String(failure)).toContain(`${shortenPath(dbFile)} (EACCES)`);
 		expect(registeredMnemopiState).toBeDefined();
 		expect(registeredMnemopiState).not.toBe(state);
 		const remaining = await registeredMnemopiState!.recallResultsScoped("locked clear marker");
