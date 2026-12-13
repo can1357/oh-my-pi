@@ -1615,6 +1615,33 @@ describe("disabledModels filtering", () => {
 		expect(result.disabledModel).toBeUndefined();
 		expect(route(result.model)).toBe("openrouter/vendor/model:nitro");
 	});
+
+	test("the CLI fast path judges an explicit denied pin before its provider-scoped catalog", () => {
+		const base = mk("openrouter", "vendor/model", { api: "openai-completions" });
+		const settings = Settings.isolated({ disabledModels: ["openrouter/vendor/model:nitro"] });
+		const result = resolveCliModel({
+			cliModel: "openrouter/vendor/model:nitro",
+			modelRegistry: registryOf([base]),
+			settings,
+		});
+		expect(result.model).toBeUndefined();
+		expect(result.disabledModel).toBe("openrouter/vendor/model:nitro");
+		expect(result.error).toContain("disabledModels");
+	});
+
+	test("resolveModelFromString refuses a denied string selector and keeps allowed ones", () => {
+		const settings = Settings.isolated({ disabledModels: [SONNET] });
+		expect(resolveModelFromString(SONNET, mockModels, undefined, settings)).toBeUndefined();
+		expect(route(resolveModelFromString("openai/gpt-4o", mockModels, undefined, settings))).toBe("openai/gpt-4o");
+		expect(resolveModelFromString(SONNET, mockModels)).toBe(sonnet);
+	});
+
+	test("resolveProviderModelReference refuses a denied synthesized route variant", () => {
+		const base = mk("openrouter", "vendor/model", { api: "openai-completions" });
+		const settings = Settings.isolated({ disabledModels: ["openrouter/*:nitro"] });
+		expect(resolveProviderModelReference("openrouter", "vendor/model:nitro", [base], settings)).toBeUndefined();
+		expect(resolveProviderModelReference("openrouter", "vendor/model", [base], settings)).toBe(base);
+	});
 });
 
 describe("effort-tier variant aliases", () => {
