@@ -641,8 +641,6 @@ function paintBarRows(props: TspChartProps, theme: Theme, width: number): string
 	const labelWidth = Math.min(Math.floor(width * 0.3), Math.max(0, ...labels.map(label => visibleWidth(label))));
 	const room = width - labelWidth - 1 - (figureWidth > 0 ? figureWidth + 1 : 0);
 	if (room < 4) return [];
-	// No bar runs past the room, whatever a fixed `max` or a sum near the largest double makes of the scale.
-	const scale = max > 0 && Number.isFinite(max) ? room / max : 0;
 	const rows: string[] = [];
 	const legend = legendRow(
 		series.map((entry, at) =>
@@ -663,7 +661,9 @@ function paintBarRows(props: TspChartProps, theme: Theme, width: number): string
 			let drawn = 0;
 			let end = 0;
 			for (const [index, entry] of series.entries()) {
-				end = Math.min(room, end + value(entry, at) * scale);
+				// A part's length is its share of `max` (no reciprocal of a tiny `max` overflows), and no bar runs
+				// past the room, whatever a fixed `max` or a sum near the largest double makes of the parts.
+				end = Math.min(room, end + fractionOf(value(entry, at), 0, max) * room);
 				const cells = Math.round(end) - drawn;
 				if (cells <= 0) continue;
 				bar += paint(index, (colored ? "█" : FILLS[index % FILLS.length]!).repeat(cells));
@@ -676,7 +676,7 @@ function paintBarRows(props: TspChartProps, theme: Theme, width: number): string
 			const raw = entry.values[at];
 			if (!present(raw)) continue;
 			const fill = colored || series.length === 1 ? undefined : FILLS[index % FILLS.length];
-			const bar = barCells(Math.min(room, value(entry, at) * scale), fill);
+			const bar = barCells(fractionOf(value(entry, at), 0, max) * room, fill);
 			const lead =
 				index === 0 || series.every((other, before) => before >= index || !present(other.values[at]))
 					? label

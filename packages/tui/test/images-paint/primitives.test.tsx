@@ -315,3 +315,23 @@ test("the chart painter leaves out a stacked row that holds none of its parts", 
 		dispose();
 	});
 });
+
+test("the chart painter draws bars of values far below one at their own lengths", () => {
+	createRoot(dispose => {
+		const env = corpusEnvironment("dark");
+		const node = (
+			<chart
+				kind="bars"
+				labels={["a", "b", "c", "d"]}
+				series={[{ label: "p", values: [1e-310, 2e-310, 4e-310, 8e-310] }]}
+			/>
+		) as UiNode;
+		if (!isUiNode(node)) throw new Error("expected a node");
+		const lengths = paintNode(env, node, 60)
+			.rows.map(row => [...Bun.stripANSI(row)].filter(glyph => glyph === "█").length)
+			.filter(Boolean);
+		expect(lengths).toHaveLength(4);
+		expect(lengths[0]).toBeLessThan(lengths[3]!);
+		dispose();
+	});
+});

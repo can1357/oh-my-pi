@@ -25,12 +25,13 @@ const TEXT_SERIES = 6;
 /** Spread (largest over smallest positive value) from which a text line chart reads on a log axis. */
 const TEXT_LOG_SPREAD = 1000;
 
-/** The unit a text chart prints `series`' values in: its currency or rate unit, `%`, or seconds. */
+/** The unit a text chart prints `series`' values in: its currency or rate unit, `%`, `B`, `×`, or seconds. */
 function textUnit(series: Pick<ChartSeries, "dim" | "unit"> | undefined): string | undefined {
 	if (!series) return undefined;
 	if (series.dim === "currency" || series.dim === "rate") return series.unit || undefined;
 	if (series.dim === "percent") return "%";
 	if (series.dim === "bytes") return "B";
+	if (series.dim === "ratio") return "×";
 	return series.dim === "duration" ? "s" : undefined;
 }
 

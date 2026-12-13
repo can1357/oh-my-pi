@@ -354,16 +354,15 @@ test("a text chart leaves out a stack whose stated total its parts do not fill",
 	expect(textChartProps(spec, loadThemeSync("dark"))).toBeUndefined();
 });
 
-test("a text chart keeps a byte measure's unit", () => {
-	const table = analyzeTable(
-		["Month", "Peak RSS"],
-		[
-			["Jan 2026", "1 MiB"],
-			["Feb 2026", "2 MiB"],
-			["Mar 2026", "4 MiB"],
-			["Apr 2026", "8 MiB"],
-		],
-	);
-	const spec = buildChart(table, planChart(table)!)!;
-	expect(textChartProps(spec, loadThemeSync("dark"))).toMatchObject({ kind: "line", unit: "B" });
+test("a text chart keeps a byte or factor measure's unit", () => {
+	const unit = (header: string, values: string[]) => {
+		const months = ["Jan 2026", "Feb 2026", "Mar 2026", "Apr 2026"];
+		const table = analyzeTable(
+			["Month", header],
+			months.map((month, at) => [month, values[at]!]),
+		);
+		return textChartProps(buildChart(table, planChart(table)!)!, loadThemeSync("dark"));
+	};
+	expect(unit("Peak RSS", ["1 MiB", "2 MiB", "4 MiB", "8 MiB"])).toMatchObject({ kind: "line", unit: "B" });
+	expect(unit("Speedup", ["1×", "2×", "4×", "8×"])).toMatchObject({ kind: "line", unit: "×" });
 });
