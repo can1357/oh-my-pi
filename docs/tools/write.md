@@ -169,10 +169,10 @@ A receipt describes delivery, not whether the recipient replied or acted on the 
 | --- | --- |
 | `injected` | The recipient accepted the message without an idle-session wake. |
 | `woken` | The recipient was idle and the message woke it for a turn. This is a successful delivery. |
-| `revived` | A parked recipient was brought back to accept the message. |
+| `revived` | Delivery succeeded after OMP reopened the recipient's session. |
 | `failed` | Delivery could not be confirmed. Check the error; a timeout does not prove that the recipient never got it. |
 
-For a direct send, `Delivered to …` covers both `injected` and `woken`. Wait for a separate incoming message if you need a reply.
+For a direct send, `Delivered to …` covers both `injected` and `woken`. `Queued for … (was parked; revived).` also confirms delivery. If the recipient has not started yet, the message is queued without `details.message.receipts`, and delivery is not confirmed. Wait for a separate incoming message if you need a reply.
 
 ### Merge-conflict resolution
 
