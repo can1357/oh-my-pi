@@ -12,7 +12,7 @@ export default class Usage extends Command {
 		action: Args.string({
 			description: "Optional subcommand to execute",
 			required: false,
-			options: ["invalidate", "clients", "accounts", "reset"],
+			options: ["invalidate", "clients", "accounts", "reset", "check"],
 		}),
 		target: Args.string({
 			description: "Saved reset to spend with `reset`: <provider>/<credential id> as `omp usage reset` lists it",
@@ -41,6 +41,11 @@ export default class Usage extends Command {
 		"no-extensions": Flags.boolean({
 			description: "Disable extension discovery (explicit -e paths still work)",
 		}),
+		strict: Flags.boolean({
+			description:
+				"For `check`: additionally probe each credential against its provider's chat-completion endpoint. Slower; consumes a tiny amount of quota per credential.",
+			default: false,
+		}),
 	};
 
 	static examples = [
@@ -53,6 +58,8 @@ export default class Usage extends Command {
 		"# OAuth identity keys for task.agentAccountPools (no tokens)\n  omp usage accounts",
 		"# Saved Codex and Claude rate-limit resets per account, with each account's credential id\n  omp usage reset",
 		"# Spend one saved reset on a listed account\n  omp usage reset codex/3",
+		"# Probe every stored OAuth account and API key; exits 1 when one fails\n  omp usage check",
+		"# Also probe each credential's chat-completion endpoint\n  omp usage check --strict",
 		"# Invalidate cached usage reports for all providers\n  omp usage invalidate",
 		"# Invalidate cached usage reports for a specific provider\n  omp usage invalidate --provider anthropic",
 	];
@@ -69,6 +76,7 @@ export default class Usage extends Command {
 			days: flags.days,
 			extensions: flags.extension,
 			noExtensions: flags["no-extensions"],
+			strict: flags.strict,
 		});
 	}
 }

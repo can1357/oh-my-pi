@@ -31,13 +31,27 @@ import type { ClientUsageClientSummary } from "@oh-my-pi/pi-ai/usage";
 import { formatProviderName } from "../modes/view-model/chrome/format";
 import { peakBuckets, sparkline } from "@oh-my-pi/pi-tui/term/painters/chart";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
-import { errorMessage, formatDuration, formatNumber, getProjectDir, sanitizeText } from "@oh-my-pi/pi-utils";
+import {
+	errorMessage,
+	formatDuration,
+	formatNumber,
+	getAgentDbPath,
+	getProjectDir,
+	sanitizeText,
+} from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { ModelRegistry } from "../config/model-registry";
+import { cfgDisabledProviders } from "../config/model-settings";
 import { isManagedMCPOAuthCredentialId } from "../mcp/oauth-flow";
 import { Settings } from "../config/settings";
 import { discoverAuthStorage, loadCliExtensionProviders } from "../sdk";
 import { resolveAuthBrokerConfig } from "../session/auth-broker-config";
+import {
+	createStrictCompletionProbe,
+	credentialHealthFailed,
+	STRICT_PROBE_OVERALL_TIMEOUT_MS,
+	writeCredentialHealthReport,
+} from "./auth-gateway-cli";
 import { resetAccountLockKey } from "../session/codex-auto-reset";
 import {
 	checkCodexBalance,
@@ -102,6 +116,8 @@ export interface UsageCommandArgs {
 	extensions?: string[];
 	/** Skip extension discovery; only load explicit `extensions`. */
 	noExtensions?: boolean;
+	/** With the `check` action: also probe each credential's chat-completion endpoint. */
+	strict?: boolean;
 }
 
 export interface UsagePolicyDiagnosticsOptions {
@@ -1399,6 +1415,52 @@ export function formatClientUsage(clients: ClientUsageClientSummary[], sinceMs: 
 	return lines.join("\n");
 }
 
+/**
+ * `omp usage check`: probe every active credential `omp usage` reads, as
+ * `omp auth-gateway check` does for a broker's, without requiring a broker.
+ * Disables, deletes and reorders nothing; providers in `disabledProviders` are not probed.
+ */
+async function runUsageCheckCommand(
+	cmd: UsageCommandArgs,
+	settings: Settings,
+	authStorage: AuthStorage,
+): Promise<void> {
+	if (cmd.redact) {
+		process.stderr.write(chalk.red("`omp usage check` does not support --redact.\n"));
+		process.exitCode = 1;
+		return;
+	}
+	const modelRegistry = await loadUsageSources(cmd, settings, authStorage);
+	const excludeProviders = new Set<string>(cfgDisabledProviders.get(settings));
+	const provider = cmd.provider?.toLowerCase();
+	if (provider) {
+		const stored = authStorage.credentials.list();
+		if (!stored.some(row => row.provider.toLowerCase() === provider)) {
+			process.stderr.write(chalk.yellow(formatNoProviderCredentials(provider, collectStoredAccounts(authStorage))));
+			process.exitCode = 1;
+			return;
+		}
+		for (const row of stored) {
+			if (row.provider.toLowerCase() !== provider) excludeProviders.add(row.provider);
+		}
+	}
+	const strict = cmd.strict === true;
+	const results = await authStorage.health.check({
+		excludeProviders,
+		baseUrlResolver: id => modelRegistry.getProviderBaseUrl(id),
+		...(strict
+			? { completionProbe: createStrictCompletionProbe(), completionTimeoutMs: STRICT_PROBE_OVERALL_TIMEOUT_MS }
+			: {}),
+	});
+	if (cmd.json) {
+		process.stdout.write(`${JSON.stringify({ strict, credentials: results }, null, 2)}\n`);
+		if (credentialHealthFailed(results, strict)) process.exitCode = 1;
+		return;
+	}
+	const broker = await resolveAuthBrokerConfig();
+	writeCredentialHealthReport(broker ? `broker: ${broker.url}` : `store: ${getAgentDbPath()}`, results, strict);
+}
+
 /** The configured auth broker's client, or undefined when this machine reads its own store. */
 async function resolveBrokerClient(): Promise<AuthBrokerClient | undefined> {
 	const config = await resolveAuthBrokerConfig();
@@ -1743,6 +1805,10 @@ export async function runUsageCommand(cmd: UsageCommandArgs): Promise<void> {
 		}
 		if (cmd.action === "reset") {
 			await runUsageResetCommand(cmd, settings, authStorage);
+			return;
+		}
+		if (cmd.action === "check") {
+			await runUsageCheckCommand(cmd, settings, authStorage);
 			return;
 		}
 		if (cmd.action === "clients") {

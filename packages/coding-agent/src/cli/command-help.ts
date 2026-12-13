@@ -232,7 +232,8 @@ export const ttsrHelp = {
 export const updateHelp = { description: "Check for and install updates" } satisfies CommandMetadata;
 
 export const usageHelp = {
-	description: "Show provider usage limits for every authenticated account",
+	description:
+		"Show provider usage limits for every authenticated account, or check which stored credentials still authenticate",
 } satisfies CommandMetadata;
 
 export const worktreeHelp = {
