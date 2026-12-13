@@ -48,6 +48,44 @@ describe.skipIf(process.platform === "win32")("SSH structured directory transpor
 		expect(entries).toHaveLength(6);
 	});
 
+	it("starts the directory transfer timeout after asynchronous command preparation", async () => {
+		await fs.mkdir(path.join(fixture, "sub directory"));
+		await Bun.write(path.join(fixture, "entry.txt"), "text\n");
+		const preparing = Promise.withResolvers<void>();
+		const prepared = Promise.withResolvers<void>();
+		const timeoutMs = 100;
+		const expired = new DOMException("directory transfer deadline elapsed", "TimeoutError");
+		const deadlines: AbortController[] = [];
+		const realTimeout = AbortSignal.timeout.bind(AbortSignal);
+		vi.spyOn(AbortSignal, "timeout").mockImplementation(ms => {
+			if (ms !== timeoutMs) return realTimeout(ms);
+			const deadline = new AbortController();
+			deadlines.push(deadline);
+			return deadline.signal;
+		});
+		vi.spyOn(connectionManager, "buildRemoteCommand").mockImplementation(async (_target, command) => {
+			preparing.resolve();
+			await prepared.promise;
+			return ["--fixture", command];
+		});
+
+		const listing = listRemoteDir(target, fixture, { timeoutMs });
+		void listing.catch(() => {});
+		await preparing.promise;
+		for (const deadline of deadlines) deadline.abort(expired);
+		prepared.resolve();
+		expect(await listing).toEqual([
+			{ name: "sub directory", fileType: ShellFsFileType.Dir },
+			{ name: "entry.txt", fileType: ShellFsFileType.File },
+		]);
+
+		onSpawn = () => {
+			for (const deadline of deadlines) deadline.abort(expired);
+		};
+		const error = await rejectionOf(listRemoteDir(target, fixture, { timeoutMs }));
+		expect(error).toMatchObject({ message: expect.stringContaining(expired.message) });
+	});
+
 	it.each([
 		["head -c 1048577 /dev/zero", /directory listing.*1 MiB/i],
 		["printf 'file\\000unterminated'", /(?:invalid|malformed) directory/i],
@@ -96,9 +134,10 @@ describe.skipIf(process.platform === "win32")("SSH structured directory transpor
 				2_000,
 				"The directory transfer ignored the abort for 2 s while stdout stayed open",
 			);
-			expect(error).toBeInstanceOf(Error);
-			expect((error as Error).name).toBe("AbortError");
-			expect((error as Error).message).toContain(cancelled.message);
+			expect(error).toMatchObject({
+				name: "AbortError",
+				message: expect.stringContaining(cancelled.message),
+			});
 		} finally {
 			if (descendant) {
 				descendant.killTree(9);

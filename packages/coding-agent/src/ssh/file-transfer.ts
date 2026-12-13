@@ -384,18 +384,13 @@ export async function listRemoteDir(
 	const script =
 		`cd ${quotePosixArgument(remotePath)} && ` +
 		`LC_ALL=C find . ! -name . -prune -exec ${shell} -c ${quotePosixArgument(classify)} ${shell} {} +\n`;
+	// The script goes over stdin: as a `-c` argument its nested quoting passes through the login shell first, which
+	// fish and csh parse differently from POSIX shells.
+	const args = await buildRemoteCommand(target, `${shell} -s`, { allowStdin: true });
 	// The listing reads stdout itself, outside the child's tracked readers, so the abort must end that read too: a
 	// remote descendant can hold stdout open after the root exits, where killing the tree no longer reaches it.
 	const signal = ptree.combineSignals(opts.signal, opts.timeoutMs ?? DEFAULT_TIMEOUT_MS);
-	// `timeoutMs: 0` adds no second timer: the deadline is already in `signal`.
-	// The script goes over stdin: as a `-c` argument its nested quoting passes through the login shell first, which
-	// fish and csh parse differently from POSIX shells.
-	using child = await spawnSshCommand(
-		target,
-		`${shell} -s`,
-		{ signal, timeoutMs: 0 },
-		new TextEncoder().encode(script),
-	);
+	using child = ptree.spawn(["ssh", ...args], { signal, stdin: new TextEncoder().encode(script) });
 	const buffer = new ConcatSink();
 	let size = 0;
 	for await (const chunk of abortableSource(child.proc.stdout, signal)) {
