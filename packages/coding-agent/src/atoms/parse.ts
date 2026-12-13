@@ -1,4 +1,5 @@
 import type { RichTextAtom, RichTextPart } from "@oh-my-pi/pi-wire";
+import { mentionedPrelude } from "../eval/mentionable-preludes";
 import { allowsSkillTokens, isLocalExecutionDraft, SKILL_TOKEN_RE } from "../extensibility/skill-tokens";
 import { MODEL_MENTION_RE, resolveModelMentionToken } from "../session/model-mention-syntax";
 import { splitCardTitle } from "../utils/title-card";
@@ -8,13 +9,17 @@ type ModelAtom = Extract<RichTextAtom, { type: "model" }>;
 type MentionAtom = Extract<RichTextAtom, { type: "mention" }>;
 
 export const SECRET_MENTION_RE = /(^|[\s"'`(<=])@s:([a-z0-9][a-z0-9._-]{0,63})(?![a-z0-9._-])/g;
-const MENTION_URL_RE = /(^|[\s"'`(<=])((?:agent|session|git|pr|issue|mcp|ssh):\/\/[^\s"'`()<>\p{Cc}]+)/gu;
+const MENTION_URL_RE = /(^|[\s"'`(<=])((?:agent|session|git|pr|issue|mcp|ssh|help):\/\/[^\s"'`()<>\p{Cc}]+)/gu;
 const SKILL_TOKEN_SCAN = new RegExp(SKILL_TOKEN_RE);
 const SECRET_MENTION_SCAN = new RegExp(SECRET_MENTION_RE);
 
+/** Live names behind mention URLs; a chip without one shows the bare id or pid. */
 export interface MentionChipHost {
+	/** Display name of local agent `id` (`agent://<id>`). */
 	readonly localAgentLabel?: (id: string) => string | undefined;
-	readonly peerLabel?: (pid: number, id?: string) => string | undefined;
+	/** Session title of the live omp instance `pid` (`agent://<pid>[/<id>]`). */
+	readonly peerTitle?: (pid: number) => string | undefined;
+	/** Title of past session `id` (`session://<id>`). */
 	readonly sessionTitle?: (id: string) => string | undefined;
 }
 
@@ -32,6 +37,14 @@ export interface RichTextAtomRange {
 	readonly to: number;
 	readonly matchEnd: number;
 	readonly atom: RichTextAtom;
+}
+
+/** A session title as a chip label: a card title keeps its icon, the text after it is cut to 32 characters. */
+function titleChipLabel(title: string): string {
+	const card = splitCardTitle(title);
+	const label = card ? `${card.code}: ${card.title}` : title;
+	const short = label.length > 32 ? `${label.slice(0, 31)}…` : label;
+	return card ? `${card.icon} ${short}` : short;
 }
 
 function mentionAtom(url: string, host: MentionChipHost): MentionAtom | undefined {
@@ -56,21 +69,18 @@ function mentionAtom(url: string, host: MentionChipHost): MentionAtom | undefine
 				return id === undefined ? make("chat", host.localAgentLabel?.(head) || head, undefined, head) : undefined;
 			const pid = Number(head);
 			if (!Number.isSafeInteger(pid)) return undefined;
-			const resolved = host.peerLabel?.(pid, id || undefined);
-			return make(
-				"chat",
-				resolved || `pid ${pid}${id ? `/${id}` : ""}`,
-				resolved ? `${resolved} #${pid}` : undefined,
-			);
+			const sub = id ? `/${id}` : "";
+			const title = host.peerTitle?.(pid)?.replace(/\s+/g, " ").trim();
+			if (!title) return make("chat", `pid ${pid}${sub}`);
+			const label = titleChipLabel(title) + sub;
+			return make("chat", label, `${label} #${pid}`);
 		}
 		case "session": {
 			if (rest.includes("/")) return undefined;
 			const title = host.sessionTitle?.(rest)?.replace(/\s+/g, " ").trim();
-			const card = title && splitCardTitle(title);
-			const label = card ? `${card.code}: ${card.title}` : title || rest.slice(0, 8);
-			const short = label.length > 32 ? `${label.slice(0, 31)}…` : label;
-			const display = card ? `${card.icon} ${short}` : short;
-			return make("chat", display, title ? `${display} (${rest.slice(0, 6)})` : undefined);
+			if (!title) return make("chat", rest.slice(0, 8));
+			const label = titleChipLabel(title);
+			return make("chat", label, `${label} (${rest.slice(0, 6)})`);
 		}
 		case "git": {
 			const slash = rest.indexOf("/");
@@ -87,7 +97,11 @@ function mentionAtom(url: string, host: MentionChipHost): MentionAtom | undefine
 			return /^[1-9]\d*$/.test(rest) ? make("vcs", `#${rest}`) : undefined;
 		case "mcp": {
 			const tail = rest.replace(/\/+$/, "").split("/").at(-1) || rest;
-			return make("mcp", tail, tail === rest ? undefined : rest);
+			return make("integrations", tail, tail === rest ? undefined : rest);
+		}
+		case "help": {
+			const prelude = mentionedPrelude(url);
+			return prelude && make("integrations", prelude.name);
 		}
 		case "ssh": {
 			const slash = rest.indexOf("/");

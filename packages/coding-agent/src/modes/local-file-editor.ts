@@ -87,6 +87,8 @@ async function pickLocalFile(
 	const choice = await ctx.showHookSelector(
 		PICKER_TITLE,
 		files.map((file, i) => ({ label: displayLabels[i]!, description: formatBytes(file.size) })),
+		undefined,
+		{ kind: "user" },
 	);
 	if (!choice) return undefined;
 	const chosenIndex = displayLabels.indexOf(choice);

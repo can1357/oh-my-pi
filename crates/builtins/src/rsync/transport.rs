@@ -569,6 +569,9 @@ struct PipeState {
 	armed:         bool,
 	/// While armed: the length of the first write since, all its read returns.
 	boundary:      Option<usize>,
+	/// Bytes written in this direction.
+	#[cfg(test)]
+	carried:       u64,
 }
 
 /// The reader end's [`ReadProbe`].
@@ -659,6 +662,10 @@ impl Write for PipeWriter {
 			if room > 0 {
 				let n = room.min(buf.len());
 				state.buf.extend(&buf[..n]);
+				#[cfg(test)]
+				{
+					state.carried += n as u64;
+				}
 				if state.armed && state.boundary.is_none() {
 					state.boundary = Some(n);
 				}
@@ -712,9 +719,67 @@ pub(crate) fn local_pair(cancel: Arc<AtomicBool>) -> (Connection, Connection) {
 		|| Arc::new(Pipe { state: Mutex::new(PipeState::default()), changed: Condvar::new() });
 	let to_server = new_pipe();
 	let to_client = new_pipe();
+	#[cfg(test)]
+	duplex_bytes::track(&to_server, &to_client);
 	let client = half(&cancel, &ConnCtl::default(), &to_client, &to_server);
 	let server = half(&cancel, &ConnCtl::default(), &to_server, &to_client);
 	(client, server)
+}
+
+/// Opt-in test accounting at the pipe writes, independent of session counters.
+#[cfg(test)]
+pub(crate) mod duplex_bytes {
+	use std::{cell::RefCell, marker::PhantomData, sync::Arc};
+
+	use super::{Pipe, lock};
+
+	type PipePair = (Arc<Pipe>, Arc<Pipe>);
+
+	thread_local! {
+		// Local copies create their pair on the thread running the client.
+		static PAIRS: RefCell<Option<Vec<PipePair>>> = const { RefCell::new(None) };
+	}
+
+	/// Keeps capture on its recording thread and clears it on drop, even on panic.
+	#[must_use = "keep the guard alive while recording duplex bytes"]
+	pub(crate) struct Capture(PhantomData<*mut ()>);
+
+	pub(crate) fn record() -> Capture {
+		PAIRS.with_borrow_mut(|pairs| {
+			assert!(pairs.is_none(), "duplex byte capture is already active");
+			*pairs = Some(Vec::new());
+		});
+		Capture(PhantomData)
+	}
+
+	pub(super) fn track(to_server: &Arc<Pipe>, to_client: &Arc<Pipe>) {
+		PAIRS.with_borrow_mut(|pairs| {
+			let Some(pairs) = pairs.as_mut() else { return };
+			pairs.push((Arc::clone(to_server), Arc::clone(to_client)));
+		});
+	}
+
+	impl Capture {
+		/// Takes byte totals for pairs created since recording or the previous take.
+		pub(crate) fn take(&mut self) -> Vec<(u64, u64)> {
+			PAIRS.with_borrow_mut(|pairs| {
+				pairs
+					.as_mut()
+					.expect("duplex byte capture is active")
+					.drain(..)
+					.map(|(to_server, to_client)| {
+						(lock(&to_server.state).carried, lock(&to_client.state).carried)
+					})
+					.collect()
+			})
+		}
+	}
+
+	impl Drop for Capture {
+		fn drop(&mut self) {
+			PAIRS.set(None);
+		}
+	}
 }
 
 /// Reader over a child's stdout pipe on Windows, where anonymous pipes cannot

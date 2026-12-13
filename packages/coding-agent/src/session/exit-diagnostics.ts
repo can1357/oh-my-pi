@@ -2,7 +2,7 @@ import { createSyntheticToolResultMessage, type AgentMessage } from "@oh-my-pi/p
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { type AsyncJobManagerApi, formatAsyncJobLabel } from "../async/job-manager";
 import { EVAL_STATE_CONTEXT_TYPE, isEvalStateContext } from "../eval/state";
-import type { SessionEntry } from "./session-entries";
+import type { SessionEntry, SessionMessageEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 
 export const TOOL_EXECUTION_START_CUSTOM_TYPE = "tool_execution_start";
@@ -531,7 +531,16 @@ function applyMessageEntry(pending: Map<string, PendingToolCallRecord>, message:
 /** Finds tool calls left pending at the end of a session branch. */
 export function collectPendingToolCalls(entries: readonly SessionEntry[]): PendingToolCallDiagnostic[] {
 	const pending = new Map<string, PendingToolCallRecord>();
-	for (const entry of entries) {
+	// Every assistant message replaces the pending set, so the scan starts at the last one: reading an
+	// earlier message's content would load stowed history back from the cold store.
+	let start = entries.length - 1;
+	while (
+		start > 0 &&
+		!(entries[start].type === "message" && (entries[start] as SessionMessageEntry).message.role === "assistant")
+	)
+		start--;
+	for (let index = Math.max(start, 0); index < entries.length; index++) {
+		const entry = entries[index];
 		if (entry.type === "message") {
 			applyMessageEntry(pending, entry.message);
 			continue;

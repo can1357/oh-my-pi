@@ -60,7 +60,7 @@ function registerLocal(cwd: string, id: string) {
 }
 
 async function withAgentDir(fn: (root: string, agentDir: string) => Promise<void>) {
-	await using tmp = TempDir.createSync("@memory-protocol-");
+	await using tmp = TempDir.createSync("memory-protocol-");
 	const previous = getAgentDir();
 	const agentDir = tmp.join("agent");
 	setAgentDir(agentDir);
@@ -421,7 +421,7 @@ let sharedMnemopiFixture: MnemopiFixture | undefined;
 
 function mnemopiFixture(): MnemopiFixture {
 	if (!sharedMnemopiFixture) {
-		const dbDir = TempDir.createSync("@memory-protocol-mnemopi-");
+		const dbDir = TempDir.createSync("memory-protocol-mnemopi-");
 		const config = {
 			dbPath: dbDir.join("mnemopi.db"),
 			bank: "test-bank",
@@ -548,7 +548,7 @@ describe("MemoryProtocolHandler — mnemopi bridge (issue #4443)", () => {
 
 	it("binds memory://<id> to the calling session's own bank", async () => {
 		const { state, dbDir } = mnemopiFixture();
-		const peerDbDir = TempDir.createSync("@memory-protocol-mnemopi-peer-");
+		const peerDbDir = TempDir.createSync("memory-protocol-mnemopi-peer-");
 		let peerState: MnemopiSessionState | undefined;
 		try {
 			peerState = peerMnemopi(state, "peer-mnemopi", peerDbDir.path(), peerDbDir);
@@ -575,7 +575,7 @@ describe("MemoryProtocolHandler — mnemopi bridge (issue #4443)", () => {
 
 	it("keeps peer banks unreachable when a cwd names two live sessions", async () => {
 		const { state, dbDir } = mnemopiFixture();
-		const twinDir = TempDir.createSync("@memory-protocol-mnemopi-twin-");
+		const twinDir = TempDir.createSync("memory-protocol-mnemopi-twin-");
 		const previousAgentDir = getAgentDir();
 		let twinState: MnemopiSessionState | undefined;
 		try {

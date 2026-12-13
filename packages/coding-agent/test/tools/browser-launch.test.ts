@@ -228,7 +228,7 @@ describe("browser executable selection", () => {
 	it.skipIf(process.platform !== "linux")(
 		"rejects executable wrappers that are not Chromium-family browsers",
 		async () => {
-			const tempDir = TempDir.createSync("@browser-probe-");
+			const tempDir = TempDir.createSync("browser-probe-");
 			try {
 				const wrapper = path.join(tempDir.path(), "google-chrome");
 				const chromium = path.join(tempDir.path(), "chromium");
@@ -251,7 +251,7 @@ describe("browser executable selection", () => {
 
 	it("does not launch the candidate to probe its version off Linux (#8445)", async () => {
 		for (const platform of ["win32", "darwin"] as const) {
-			const tempDir = TempDir.createSync(`@browser-probe-${platform}-`);
+			const tempDir = TempDir.createSync(`browser-probe-${platform}-`);
 			try {
 				const marker = path.join(tempDir.path(), "gui-launched");
 				const fakeChrome = path.join(tempDir.path(), "chrome.exe");
@@ -276,7 +276,7 @@ describe("browser executable selection", () => {
 	});
 
 	it("honors PUPPETEER_EXECUTABLE_PATH before a detected Windows system Chrome", async () => {
-		const tempDir = TempDir.createSync("@browser-executable-");
+		const tempDir = TempDir.createSync("browser-executable-");
 		try {
 			const override = path.join(tempDir.path(), "chrome-headless-shell.exe");
 			const systemChrome = path.join(tempDir.path(), "Google\\Chrome\\Application\\chrome.exe");
@@ -302,7 +302,7 @@ describe("browser executable selection", () => {
 	it.skipIf(process.platform === "win32")(
 		"prefers Chrome for Testing over system Chrome on macOS (#8673)",
 		async () => {
-			const dir = TempDir.createSync("@browser-macos-cft-");
+			const dir = TempDir.createSync("browser-macos-cft-");
 			try {
 				const platform = os.arch() === "arm64" ? BrowserPlatform.MAC_ARM : BrowserPlatform.MAC;
 				const { env, executable } = await seedChromeForTesting(dir, platform);
@@ -321,7 +321,7 @@ describe("browser executable selection", () => {
 	it.skipIf(process.platform === "win32")(
 		"uses Chrome for Testing, not Edge, for sign-in windows (#16141)",
 		async () => {
-			const dir = TempDir.createSync("@browser-signin-edge-");
+			const dir = TempDir.createSync("browser-signin-edge-");
 			try {
 				const platform = detectBrowserPlatform();
 				if (!platform) throw new Error("Expected a Chrome for Testing platform");

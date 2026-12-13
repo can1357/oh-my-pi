@@ -37,7 +37,7 @@ describe("SelectorController model selector writes", () => {
 
 	beforeEach(async () => {
 		state = beginSettingsTest();
-		tempDir = TempDir.createSync("@pi-selector-model-writes-");
+		tempDir = TempDir.createSync("pi-selector-model-writes-");
 		authStorage = await AuthStorage.create(path.join(tempDir.path(), "auth.db"));
 		authStorage.keys.setRuntime("anthropic", "test-key");
 	});
@@ -144,7 +144,7 @@ describe("SelectorController model selector writes", () => {
 
 		// Picking the current model again with the slider untouched keeps it.
 		const second = openModelPicker(controller);
-		await second.callbacks.onPick(sonnet, "anthropic/claude-sonnet-4-5", { overContext: false });
+		await second.callbacks.onPick(sonnet, "anthropic/claude-sonnet-4-5", {});
 		expect(session!.configuredThinkingLevel()).toBe(Effort.Medium);
 		expect(showError).not.toHaveBeenCalled();
 	});
@@ -165,7 +165,7 @@ describe("SelectorController model selector writes", () => {
 		const { callbacks, options } = openModelPicker(controller);
 		expect(options.thinkingLevelFor?.(sonnet)).toBe(Effort.High);
 
-		await callbacks.onPick(sonnet, "anthropic/claude-sonnet-4-5", { overContext: false });
+		await callbacks.onPick(sonnet, "anthropic/claude-sonnet-4-5", {});
 		expect(session!.configuredThinkingLevel()).toBe(AUTO_THINKING);
 		expect(showError).not.toHaveBeenCalled();
 	});
@@ -176,7 +176,7 @@ describe("SelectorController model selector writes", () => {
 		session!.setThinkingLevel(Effort.Max);
 
 		const { callbacks } = openModelPicker(controller);
-		await callbacks.onPick(model("claude-opus-4-5"), "anthropic/claude-opus-4-5", { overContext: false });
+		await callbacks.onPick(model("claude-opus-4-5"), "anthropic/claude-opus-4-5", {});
 
 		// Opus 4.5 tops out at xhigh: the nearest level to max, not the smol role's low.
 		expect(session!.model?.id).toBe("claude-opus-4-5");
@@ -198,7 +198,7 @@ describe("SelectorController model selector writes", () => {
 			const pick = () =>
 				kind === "quick-role"
 					? callbacks.onPickRole?.(smol)
-					: callbacks.onPick(model("claude-opus-4-5"), "anthropic/claude-opus-4-5", { overContext: false });
+					: callbacks.onPick(model("claude-opus-4-5"), "anthropic/claude-opus-4-5", {});
 
 			// Two Enters land while the first apply is still awaiting the model switch; the picker stays on screen.
 			await Promise.all([pick(), pick()]);
@@ -224,8 +224,8 @@ describe("SelectorController model selector writes", () => {
 			if (picked.id === "claude-opus-4-5") await new Promise(resolve => setTimeout(resolve, 50));
 			return realSetModelTemporary(picked, level);
 		});
-		const first = callbacks.onPick(opus, "anthropic/claude-opus-4-5", { overContext: false });
-		const second = callbacks.onPick(sonnet, "anthropic/claude-sonnet-4-5", { overContext: false });
+		const first = callbacks.onPick(opus, "anthropic/claude-opus-4-5", {});
+		const second = callbacks.onPick(sonnet, "anthropic/claude-sonnet-4-5", {});
 		await Promise.all([first, second]);
 
 		// The second pick applied despite the first being in flight and slower: the session

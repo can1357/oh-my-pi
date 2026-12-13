@@ -70,26 +70,6 @@ export const cfgEvalWorkpoolFreshAgents = register({
 	},
 });
 
-export const cfgEvalAutoBackgroundEnabled = register({
-	id: "eval.autoBackground.enabled",
-	protocolDefault: ["rpc"],
-	type: "boolean",
-	default: false,
-	ui: {
-		tab: "shell",
-		group: "Eval & Runtimes",
-		label: "Eval Auto-Background",
-		description: "Automatically background long-running eval cells and deliver the result later",
-	},
-});
-
-export const cfgEvalAutoBackgroundThresholdMs = register({
-	id: "eval.autoBackground.thresholdMs",
-	protocolDefault: ["rpc"],
-	type: "number",
-	default: 60_000,
-});
-
 const EMPTY_STRING_ARRAY: string[] = [];
 
 /** Extra variable names Python kernels (and Python-hosted tool runtimes) inherit; provider API keys stay blocked. */

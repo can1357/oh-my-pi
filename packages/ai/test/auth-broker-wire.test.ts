@@ -14,6 +14,7 @@ import {
 } from "@oh-my-pi/pi-ai/auth-broker";
 import { AuthBrokerError } from "@oh-my-pi/pi-ai/error";
 import * as oauthUtils from "@oh-my-pi/pi-ai/registry/oauth";
+import { googleAiUltraUsageProvider } from "@oh-my-pi/pi-ai/usage/google-ai-ultra";
 import * as utils from "@oh-my-pi/pi-utils";
 import { logger, VERSION } from "@oh-my-pi/pi-utils";
 import { removeWithRetries } from "../../utils/src/temp";
@@ -198,6 +199,25 @@ describe("auth-broker wire surface", () => {
 		await client.fetchUsage({ provider: "custom/provider + alias" });
 		await client.fetchUsage();
 		expect(reports.mock.calls.map(call => call[0]?.provider)).toEqual(["custom/provider + alias", undefined]);
+	});
+
+	test("GET /v1/usage neither probes nor shares the host's device-bound allowance", async () => {
+		const provider = googleAiUltraUsageProvider.id;
+		await fx.storage.credentials.upsert(provider, mintOAuthCredential("host", Date.now() + 3_600_000));
+		let probes = 0;
+		fx.storage.usage.setProvider(provider, {
+			...googleAiUltraUsageProvider,
+			async fetchUsage() {
+				probes++;
+				return { provider, fetchedAt: Date.now(), limits: [], metadata: { accountId: "account-host" } };
+			},
+		});
+		const client = fx.client();
+		expect((await client.fetchUsage({ provider })).reports).toEqual([]);
+		expect(probes).toBe(0);
+		expect(await fx.storage.usage.reports({ provider })).toHaveLength(1);
+		expect((await client.fetchUsage({ provider })).reports).toEqual([]);
+		expect(probes).toBe(1);
 	});
 
 	test("GET /v1/usage outlives the base timeout for a serialized account batch", async () => {

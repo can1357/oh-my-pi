@@ -10,7 +10,7 @@ describe("extension/hook loader process.exit guard (#3680)", () => {
 	let project: TempDir;
 
 	beforeEach(() => {
-		project = TempDir.createSync("@omp-exit-guard-");
+		project = TempDir.createSync("omp-exit-guard-");
 	});
 
 	afterEach(() => {
@@ -151,7 +151,7 @@ import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manage
 import { initTheme } from "@oh-my-pi/pi-coding-agent/ui/theme/service";
 import { postmortem, TempDir } from "@oh-my-pi/pi-utils";
 
-const dir = TempDir.createSync("@omp-deferred-quit-");
+const dir = TempDir.createSync("omp-deferred-quit-");
 await Settings.init({ inMemory: true, cwd: dir.path() });
 initTheme();
 const auth = await AuthStorage.create(path.join(dir.path(), "auth.db"));
