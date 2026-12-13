@@ -507,6 +507,21 @@ describe("agentLoop with AgentMessage", () => {
 			`The envelope looks like:\n\`\`\`text\n${strayDsml}\n\`\`\``,
 		],
 		[
+			"complete DSML envelope quoted in a backtick code fence",
+			"deepseek-v4-flash",
+			'The envelope looks like:\n```xml\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name="echo">\n<｜DSML｜parameter name="value" string="true">hi</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>\n```',
+		],
+		[
+			"complete DSML envelope quoted in a tilde code fence",
+			"deepseek-v4-flash",
+			'The envelope looks like:\n~~~xml\n<｜DSML｜tool_calls>\n<｜DSML｜invoke name="echo">\n<｜DSML｜parameter name="value" string="true">hi</｜DSML｜parameter>\n</｜DSML｜invoke>\n</｜DSML｜tool_calls>\n~~~',
+		],
+		[
+			"canonical template call quoted in a backtick code fence",
+			"deepseek-v4-flash",
+			'Example:\n```\n<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>echo<｜tool▁sep｜>{"value":"hi"}<｜tool▁call▁end｜><｜tool▁calls▁end｜>\n```',
+		],
+		[
 			"DSML in a non-DeepSeek model's prose",
 			"claude-sonnet-4-6",
 			'The literal token <｜DSML｜parameter name="x"> is part of the specification.',
@@ -516,6 +531,64 @@ describe("agentLoop with AgentMessage", () => {
 
 		expect(mock.calls).toHaveLength(1);
 		expect((messages.at(-1) as AssistantMessage).content).toEqual([{ type: "text", text: prose }]);
+	});
+
+	it("recovers a complete U+200B-padded DSML envelope into a dispatched tool call in order without nudging", async () => {
+		const executed: string[] = [];
+		const envelope =
+			"Before.\n" +
+			"<\u200b｜\u200bDSML｜tool_calls>\n" +
+			'<\u200b｜\u200bDSML｜invoke name="echo">\n' +
+			'<\u200b｜\u200bDSML｜parameter name="value" string="true">recovered</\u200b｜\u200bDSML｜parameter>\n' +
+			"</\u200b｜\u200bDSML｜invoke>\n" +
+			"</\u200b｜\u200bDSML｜tool_calls>\n" +
+			"After.";
+		const { messages, mock } = await runLoop({
+			tools: [echoTool(executed)],
+			mock: deepseek([{ content: [envelope] }, { content: ["Done."] }]),
+		});
+
+		expect(executed).toEqual(["recovered"]);
+		expect(mock.calls).toHaveLength(2);
+		expect(messages.some(message => message.role === "developer")).toBe(false);
+		const assistantTurn = messages[1] as AssistantMessage;
+		expect(assistantTurn.stopReason).toBe("toolUse");
+		expect(assistantTurn.content.map(block => (block.type === "text" ? block.text : block.type))).toEqual([
+			"Before.",
+			"toolCall",
+			"After.",
+		]);
+	});
+
+	it("does not dispatch an invoke whose outer DSML wrapper never closed", async () => {
+		const executed: string[] = [];
+		const unclosed =
+			"<\u200b｜\u200bDSML｜tool_calls>\n" +
+			'<\u200b｜\u200bDSML｜invoke name="echo">\n' +
+			'<\u200b｜\u200bDSML｜parameter name="value" string="true">should not run</\u200b｜\u200bDSML｜parameter>\n' +
+			"</\u200b｜\u200bDSML｜invoke>";
+		const { messages, mock } = await runLoop({
+			tools: [echoTool(executed)],
+			mock: deepseek([{ content: [unclosed] }, { content: ["Done."] }]),
+		});
+
+		expect(executed).toEqual([]);
+		expect(mock.calls).toHaveLength(2);
+		expect(messages.some(message => message.role === "developer")).toBe(true);
+	});
+
+	it("preserves neutralized U+200B-padded DSML literals inside structured tool arguments", async () => {
+		const executed: string[] = [];
+		const literal = "keep </\u200b｜\u200bDSML｜parameter> and trailing prose";
+		const { messages } = await runLoop({
+			tools: [echoTool(executed)],
+			mock: deepseek([{ content: [call("echo", { value: literal })] }, DONE]),
+		});
+
+		expect(executed).toEqual([literal]);
+		expect((messages[1] as AssistantMessage).content).toEqual([
+			expect.objectContaining({ type: "toolCall", arguments: { value: literal } }),
+		]);
 	});
 
 	it.each<{ name: string; setup: () => LoopSetup; continuesTurn: boolean }>([

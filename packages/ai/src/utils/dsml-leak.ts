@@ -21,24 +21,29 @@ import {
 	DEEPSEEK_TOOL_CALL_END,
 	DEEPSEEK_TOOL_CALL_TOKENS,
 	DEEPSEEK_TOOL_CALLS_END,
+	DeepSeekInbandScanner,
 	findDeepSeekTemplateToken,
 } from "../dialect/deepseek";
 import type { AssistantMessage, Model, OpenAIResponsesHistoryPayload, ProviderPayload } from "../types";
 import { copyCursorExecResolved } from "./block-symbols";
 import { dropReasoningDetailsEnvelopes, isReasoningField, parseReasoningDetailsSignature } from "./reasoning-source";
+import { generateHealedToolCallId } from "./stream-markup-healing";
 
 // Structural DSML tags in either pipe spelling (fullwidth `｜` U+FF5C or ASCII),
-// including doubled delimiters and the observed malformed ` calls` wrapper.
-const DSML_TAG_PATTERN = /<\s*\/?\s*[｜|]{1,2}\s*DSML\s*[｜|]{1,2}\s*(?:tool_calls|invoke|parameter|calls)\b[^<>]*>?/gu;
+// including zero-width spaces (`\u200b` from outbound neutralization or gateway
+// leaks), doubled delimiters, and the observed malformed ` calls` wrapper.
+const DSML_TAG_PATTERN =
+	/<[\s\u200b]*\/?[\s\u200b]*[｜|]{1,2}[\s\u200b]*DSML[\s\u200b]*[｜|]{1,2}[\s\u200b]*(?:tool_calls|invoke|parameter|calls)\b[^<>]*>?/gu;
 // Code the model deliberately quoted (fences, inline spans) is not a leak.
 const QUOTED_CODE_PATTERN = /(```|~~~)[\s\S]*?(?:\1|$)|`[^`\n]*`/g;
 // The identifier-only line a degraded model writes in place of
 // `<｜DSML｜invoke name="…">` (e.g. `bash\n<｜DSML｜parameter …>`): part of the
 // broken call, so it goes with the markup.
 const TRAILING_TOOL_NAME_LINE = /(^|\n)[ \t]*[A-Za-z_][\w.-]*[ \t]*\r?\n[ \t]*$/;
-const CLOSING_TAG_PATTERN = /^<\s*\//;
+const CLOSING_TAG_PATTERN = /^<[\s\u200b]*\//;
 const BLANK_LINE_PATTERN = /\r?\n[ \t]*\r?\n/;
-// Start of a DSML tag in any spelling, opening or closing; the name may be cut off.
+// Start of a DSML tag in structured tool-call arguments (no `\u200b`, so neutralized
+// DSML literals intentionally written into file/document arguments are preserved).
 const DSML_TAG_START = /<\s*\/?\s*[｜|]{1,2}\s*DSML\s*[｜|]/u;
 const QUOTE_PATTERN = /["'`]/;
 
@@ -321,4 +326,80 @@ export function removeDsmlToolMarkupLeak(message: AssistantMessage): boolean {
 	const payload = stripPayloadLeaks(message.providerPayload);
 	if (payload) message.providerPayload = payload;
 	return content !== undefined || payload !== undefined;
+}
+
+/**
+ * Recover complete, well-formed DSML (or DeepSeek template) tool-call envelopes
+ * that reached the agent loop as plain text (for example via a non-streaming or
+ * unhealed provider path). Mutates `message.content` and promotes `stopReason`
+ * from `"stop"` to `"toolUse"` when at least one closed envelope is recovered.
+ * Quoted markup inside Markdown fences (backticks or tildes) or inline spans
+ * stays untouched, and prose/tool calls preserve their stream order.
+ */
+export function recoverDsmlToolCalls(message: AssistantMessage): boolean {
+	if (message.stopReason !== "stop" || message.content.some(block => block.type === "toolCall")) {
+		return false;
+	}
+	let recovered = false;
+	const nextContent: AssistantMessage["content"] = [];
+	for (const block of message.content) {
+		if (block.type !== "text" || (!block.text.includes("DSML") && !block.text.includes("｜"))) {
+			nextContent.push(block);
+			continue;
+		}
+		const blockContent: AssistantMessage["content"] = [];
+		let blockRecovered = false;
+		let pendingText = "";
+		let cursor = 0;
+
+		const flushText = (): void => {
+			if (pendingText.trim().length > 0) {
+				blockContent.push({ ...block, text: pendingText.trim() });
+			}
+			pendingText = "";
+		};
+
+		const processUnquoted = (segment: string): void => {
+			if (segment.length === 0) return;
+			const scanner = new DeepSeekInbandScanner({ parseThinking: false });
+			const events = [...scanner.feed(segment), ...scanner.flush()];
+			if (scanner.hasUnclosedToolSection || !events.some(event => event.type === "toolEnd")) {
+				pendingText += segment;
+				return;
+			}
+			for (const event of events) {
+				if (event.type === "text") {
+					pendingText += event.text;
+				} else if (event.type === "toolEnd") {
+					flushText();
+					blockContent.push({
+						type: "toolCall",
+						id: generateHealedToolCallId(),
+						name: event.name,
+						arguments: event.arguments,
+					});
+					blockRecovered = true;
+				}
+			}
+		};
+
+		for (const quoted of block.text.matchAll(QUOTED_CODE_PATTERN)) {
+			processUnquoted(block.text.slice(cursor, quoted.index));
+			pendingText += quoted[0];
+			cursor = quoted.index + quoted[0].length;
+		}
+		processUnquoted(block.text.slice(cursor));
+		flushText();
+
+		if (!blockRecovered) {
+			nextContent.push(block);
+			continue;
+		}
+		recovered = true;
+		nextContent.push(...blockContent);
+	}
+	if (!recovered) return false;
+	message.content = nextContent;
+	message.stopReason = "toolUse";
+	return true;
 }

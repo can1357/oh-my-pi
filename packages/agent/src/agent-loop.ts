@@ -61,7 +61,11 @@ import {
 	recoverHarmonyToolCall,
 	signalListLabel,
 } from "@oh-my-pi/pi-ai/utils/harmony-leak";
-import { isDsmlLeakRecoveryTarget, removeDsmlToolMarkupLeak } from "@oh-my-pi/pi-ai/utils/dsml-leak";
+import {
+	isDsmlLeakRecoveryTarget,
+	recoverDsmlToolCalls,
+	removeDsmlToolMarkupLeak,
+} from "@oh-my-pi/pi-ai/utils/dsml-leak";
 import { cloneJsonTree, Laps, logger, sanitizeText, structuredCloneJSON, toError } from "@oh-my-pi/pi-utils";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 import { LiveSteeringChannel } from "./live-steering";
@@ -3234,6 +3238,7 @@ const dsmlLeakMessages = new WeakSet<AssistantMessage>();
  * turn was a failed text-only call that needs the recovery nudge.
  */
 function removeDsmlLeak(message: AssistantMessage): boolean {
+	recoverDsmlToolCalls(message);
 	const hasToolCall = message.content.some(block => block.type === "toolCall");
 	return removeDsmlToolMarkupLeak(message) && message.stopReason === "stop" && !hasToolCall;
 }

@@ -71,17 +71,122 @@ const DSML_ORPHAN_CLOSE_TOKENS = [
 	DSML_PARAMETER_CLOSE_ASCII,
 ] as const;
 
-const OUTSIDE_TOKENS = [
+const DSML_SEP = "[\\u200b \\t]*";
+const DSML_BARS = "[｜|]{1,2}";
+const DSML_TAG_PREFIX_SOURCE = `<${DSML_SEP}(\\/?)${DSML_SEP}${DSML_BARS}${DSML_SEP}DSML${DSML_SEP}${DSML_BARS}${DSML_SEP}`;
+const DSML_OUTSIDE_TAG_REGEX = new RegExp(`${DSML_TAG_PREFIX_SOURCE}(tool_calls|invoke|parameter)${DSML_SEP}>`, "gu");
+const DSML_OPEN_PREFIX_AT_START = new RegExp(
+	`^<${DSML_SEP}${DSML_BARS}${DSML_SEP}DSML${DSML_SEP}${DSML_BARS}${DSML_SEP}(invoke|parameter)\\b`,
+	"u",
+);
+const DSML_CLOSE_TAG_AT_START = new RegExp(
+	`^<${DSML_SEP}\\/${DSML_SEP}${DSML_BARS}${DSML_SEP}DSML${DSML_SEP}${DSML_BARS}${DSML_SEP}(tool_calls|invoke|parameter)${DSML_SEP}>`,
+	"u",
+);
+const DSML_PARAMETER_CLOSE_REGEX = new RegExp(
+	`<${DSML_SEP}\\/${DSML_SEP}${DSML_BARS}${DSML_SEP}DSML${DSML_SEP}${DSML_BARS}${DSML_SEP}parameter${DSML_SEP}>`,
+	"u",
+);
+// Partial DSML tag prefix matcher: `<` + sep + optional `/` + sep + bars + sep + DSML + sep + bars + sep + tag name + sep
+const DSML_OUTSIDE_CLOSE_TAGS = ["tool_calls", "invoke", "parameter"] as const;
+const DSML_OUTSIDE_OPEN_TAGS = ["tool_calls"] as const;
+
+function skipDsmlSep(text: string, index: number): number {
+	while (index < text.length) {
+		const ch = text[index]!;
+		if (ch === "\u200b" || ch === " " || ch === "\t") index++;
+		else break;
+	}
+	return index;
+}
+
+function skipDsmlBars(text: string, index: number): number {
+	let count = 0;
+	while (index < text.length && count < 2) {
+		const ch = text[index]!;
+		if (ch === "｜" || ch === "|") {
+			index++;
+			count++;
+		} else {
+			break;
+		}
+	}
+	return count > 0 ? index : -1;
+}
+
+/**
+ * Length of a trailing fragment of `text` starting at its last `<` that could
+ * still complete into one of the allowed DSML open/close tags.
+ */
+function dsmlPartialLength(text: string, allowOpen: readonly string[], allowClose: readonly string[]): number {
+	const start = text.lastIndexOf("<");
+	if (start === -1) return 0;
+	let i = skipDsmlSep(text, start + 1);
+	if (i === text.length) return text.length - start;
+	const isClose = text[i] === "/";
+	if (isClose) {
+		if (allowClose.length === 0) return 0;
+		i = skipDsmlSep(text, i + 1);
+		if (i === text.length) return text.length - start;
+	} else if (allowOpen.length === 0) {
+		return 0;
+	}
+	const afterFirstBars = skipDsmlBars(text, i);
+	if (afterFirstBars === -1) return 0;
+	i = skipDsmlSep(text, afterFirstBars);
+	if (i === text.length) return text.length - start;
+	const dsmlRem = text.slice(i);
+	if (dsmlRem.length < 4) {
+		return "DSML".startsWith(dsmlRem) ? text.length - start : 0;
+	}
+	if (!dsmlRem.startsWith("DSML")) return 0;
+	i = skipDsmlSep(text, i + 4);
+	if (i === text.length) return text.length - start;
+	const afterSecondBars = skipDsmlBars(text, i);
+	if (afterSecondBars === -1) return 0;
+	i = skipDsmlSep(text, afterSecondBars);
+	if (i === text.length) return text.length - start;
+	const allowed = isClose ? allowClose : allowOpen;
+	const tail = text.slice(i);
+	for (const name of allowed) {
+		if (tail.length <= name.length && name.startsWith(tail)) return text.length - start;
+		if (tail.startsWith(name)) {
+			const afterName = skipDsmlSep(text, i + name.length);
+			if (afterName === text.length) return text.length - start;
+			// An open tag (`invoke` / `parameter`) carries attributes before `>`.
+			if (!isClose && (name === "invoke" || name === "parameter") && !tail.slice(name.length).includes(">")) {
+				return text.length - start;
+			}
+		}
+	}
+	return 0;
+}
+
+function findDsmlOutsideToken(text: string, from = 0): DeepSeekTokenMatch | undefined {
+	DSML_OUTSIDE_TAG_REGEX.lastIndex = from;
+	for (let match = DSML_OUTSIDE_TAG_REGEX.exec(text); match; match = DSML_OUTSIDE_TAG_REGEX.exec(text)) {
+		const isClose = match[1] === "/";
+		const tag = match[2]!;
+		if (!isClose && tag !== "tool_calls") continue;
+		const token =
+			tag === "tool_calls"
+				? isClose
+					? DSML_TOOL_CALLS_CLOSE_FULLWIDTH
+					: DSML_TOOL_CALLS_OPEN_FULLWIDTH
+				: tag === "invoke"
+					? DSML_INVOKE_CLOSE_FULLWIDTH
+					: DSML_PARAMETER_CLOSE_FULLWIDTH;
+		return { token, raw: match[0], index: match.index };
+	}
+	return undefined;
+}
+
+const NON_DSML_OUTSIDE_TOKENS = [
 	DEEPSEEK_TOOL_CALLS_BEGIN,
 	DEEPSEEK_TOOL_CALLS_END,
 	DEEPSEEK_TOOL_CALL_BEGIN,
 	THINK_OPEN,
 	THINK_CLOSE,
-	DSML_TOOL_CALLS_OPEN_FULLWIDTH,
-	DSML_TOOL_CALLS_OPEN_ASCII,
-	DSML_TOOL_CALLS_CLOSE_FULLWIDTH,
-	DSML_TOOL_CALLS_CLOSE_ASCII,
-	...DSML_ORPHAN_CLOSE_TOKENS,
 	...CONTROL_TOKENS,
 ] as const;
 /** Outside-state tokens dropped from visible text (closers with nothing open, template control tokens). */
@@ -211,24 +316,13 @@ function templateTokenPartialLength(text: string): number {
 	return viable ? text.length - start : 0;
 }
 
-const DSML_SECTION_TOKENS = [
-	DSML_TOOL_CALLS_CLOSE_FULLWIDTH,
-	DSML_TOOL_CALLS_CLOSE_ASCII,
-	"<｜DSML｜invoke",
-	"<|DSML|invoke",
-] as const;
-const DSML_INVOKE_TOKENS = [
-	DSML_INVOKE_CLOSE_FULLWIDTH,
-	DSML_INVOKE_CLOSE_ASCII,
-	"<｜DSML｜parameter",
-	"<|DSML|parameter",
-] as const;
-const DSML_PARAMETER_CLOSE_TOKENS = [DSML_PARAMETER_CLOSE_FULLWIDTH, DSML_PARAMETER_CLOSE_ASCII] as const;
-
 // A DSML invoke/parameter opener in visible text: a call whose `tool_calls`
 // wrapper is missing, so the envelope scanner never consumed it.
-const BARE_DSML_OPEN = /<[｜|]DSML[｜|](?:invoke|parameter)\b/u;
-const VISIBLE_TAIL_LIMIT = 48;
+const BARE_DSML_OPEN = new RegExp(
+	`<${DSML_SEP}${DSML_BARS}${DSML_SEP}DSML${DSML_SEP}${DSML_BARS}${DSML_SEP}(?:invoke|parameter)\\b`,
+	"u",
+);
+const VISIBLE_TAIL_LIMIT = 64;
 
 /**
  * Markdown code the model has written in visible text, tracked so re-spelled
@@ -239,40 +333,63 @@ const VISIBLE_TAIL_LIMIT = 48;
  */
 interface CodeState {
 	readonly fence: number;
+	readonly fenceChar: number;
 	readonly run: number;
+	readonly runChar: number;
 	readonly newline: boolean;
 }
-const OUTSIDE_CODE: CodeState = { fence: 0, run: 0, newline: false };
+const OUTSIDE_CODE: CodeState = { fence: 0, fenceChar: 0, run: 0, runChar: 0, newline: false };
 const BACKTICK = 0x60;
+const TILDE = 0x7e;
 const LINE_FEED = 0x0a;
 
-/** A finished backtick run opens code, or closes it when it matches the opening run. */
-function settleBacktickRun(fence: number, run: number): number {
-	if (run === 0) return fence;
-	if (fence === 0) return run;
-	return run === fence ? 0 : fence;
+/** A finished backtick or tilde run opens code, or closes it when it matches the opening run. */
+function settleFenceRun(
+	fence: number,
+	fenceChar: number,
+	run: number,
+	runChar: number,
+): { fence: number; fenceChar: number } {
+	if (run === 0) return { fence, fenceChar };
+	if (fence === 0) {
+		// Tildes only open fenced code blocks (3+); single/double tildes are prose.
+		if (runChar === TILDE && run < 3) return { fence: 0, fenceChar: 0 };
+		return { fence: run, fenceChar: runChar };
+	}
+	if (runChar !== fenceChar) return { fence, fenceChar };
+	const closes = fence >= 3 ? run >= fence : run === fence;
+	return closes ? { fence: 0, fenceChar: 0 } : { fence, fenceChar };
 }
 
 function advanceCodeState(state: CodeState, text: string): CodeState {
-	let { fence, run, newline } = state;
+	let { fence, fenceChar, run, runChar, newline } = state;
 	for (let i = 0; i < text.length; i++) {
 		const c = text.charCodeAt(i);
-		if (c === BACKTICK) {
+		if (c === BACKTICK || c === TILDE) {
+			if (run > 0 && runChar !== c) {
+				({ fence, fenceChar } = settleFenceRun(fence, fenceChar, run, runChar));
+				run = 0;
+			}
+			runChar = c;
 			run++;
 			newline = false;
 			continue;
 		}
-		fence = settleBacktickRun(fence, run);
+		({ fence, fenceChar } = settleFenceRun(fence, fenceChar, run, runChar));
 		run = 0;
+		runChar = 0;
 		if (c === LINE_FEED) {
 			// A blank line ends the paragraph and any inline span left open in it.
-			if (newline && fence < 3) fence = 0;
+			if (newline && fence < 3) {
+				fence = 0;
+				fenceChar = 0;
+			}
 			newline = true;
 		} else if (!/\s/.test(text[i]!)) {
 			newline = false;
 		}
 	}
-	return { fence, run, newline };
+	return { fence, fenceChar, run, runChar, newline };
 }
 
 interface InlineSpanProbe {
@@ -355,6 +472,20 @@ export class DeepSeekInbandScanner implements InbandScanner {
 
 	constructor(options: InbandScannerOptions = {}) {
 		this.#parseThinking = options.parseThinking ?? true;
+	}
+
+	/** Whether the scanner stopped mid-section before a closing tool-calls delimiter. */
+	get hasUnclosedToolSection(): boolean {
+		return (
+			this.#state === "dsmlSection" ||
+			this.#state === "dsmlInvoke" ||
+			this.#state === "dsmlParam" ||
+			this.#state === "section" ||
+			this.#state === "header" ||
+			this.#state === "args" ||
+			this.#state === "legacyName" ||
+			this.#state === "legacyArgs"
+		);
 	}
 
 	feed(text: string): InbandScanEvent[] {
@@ -463,8 +594,9 @@ export class DeepSeekInbandScanner implements InbandScanner {
 				const hold = final
 					? 0
 					: Math.max(
-							partialSuffixOverlapAny(this.#buffer, OUTSIDE_TOKENS),
+							partialSuffixOverlapAny(this.#buffer, NON_DSML_OUTSIDE_TOKENS),
 							templateTokenPartialLength(this.#buffer),
+							dsmlPartialLength(this.#buffer, DSML_OUTSIDE_OPEN_TAGS, DSML_OUTSIDE_CLOSE_TAGS),
 						);
 				this.#emitText(this.#buffer.slice(0, this.#buffer.length - hold), events);
 				this.#buffer = this.#buffer.slice(this.#buffer.length - hold);
@@ -473,8 +605,13 @@ export class DeepSeekInbandScanner implements InbandScanner {
 			this.#emitText(this.#buffer.slice(0, match.index), events);
 			this.#buffer = this.#buffer.slice(match.index + match.raw.length);
 			// Markup inside an open inline span proves its backticks never closed.
-			if (match.raw !== match.token) {
-				const fence = settleBacktickRun(this.#code.fence, this.#code.run);
+			if (match.raw !== match.token || match.token.includes("DSML")) {
+				const { fence } = settleFenceRun(
+					this.#code.fence,
+					this.#code.fenceChar,
+					this.#code.run,
+					this.#code.runChar,
+				);
 				if (fence > 0 && fence < 3) this.#code = OUTSIDE_CODE;
 			}
 			if (match.token === DEEPSEEK_TOOL_CALLS_BEGIN) {
@@ -521,7 +658,9 @@ export class DeepSeekInbandScanner implements InbandScanner {
 		events.push({ type: "text", text });
 		this.#visibleTail = (this.#visibleTail + text).slice(-VISIBLE_TAIL_LIMIT);
 		this.#code = advanceCodeState(this.#code, text);
-		if (!this.#bareDsmlOpenVisible && BARE_DSML_OPEN.test(this.#visibleTail)) this.#bareDsmlOpenVisible = true;
+		if (!this.#bareDsmlOpenVisible && this.#code.fence === 0 && BARE_DSML_OPEN.test(this.#visibleTail)) {
+			this.#bareDsmlOpenVisible = true;
+		}
 	}
 
 	#consumeThinking(final: boolean, events: InbandScanEvent[]): void {
@@ -674,7 +813,7 @@ export class DeepSeekInbandScanner implements InbandScanner {
 		const initial = this.#buffer;
 		while (this.#buffer.length > 0) {
 			this.#skipWhitespace();
-			const close = this.#matchingDsmlClose(DSML_TOOL_CALLS_CLOSE_FULLWIDTH, DSML_TOOL_CALLS_CLOSE_ASCII);
+			const close = this.#matchingDsmlClose("tool_calls");
 			if (close) {
 				if (this.#pendingDsmlSection !== undefined) {
 					this.#emitText(
@@ -699,12 +838,8 @@ export class DeepSeekInbandScanner implements InbandScanner {
 				return true;
 			}
 			if (!final) {
-				if (
-					(this.#buffer.startsWith("<｜DSML｜invoke") || this.#buffer.startsWith("<|DSML|invoke")) &&
-					!this.#buffer.includes(">")
-				)
-					break;
-				if (partialSuffixOverlapAny(this.#buffer, DSML_SECTION_TOKENS) === this.#buffer.length) break;
+				if (DSML_OPEN_PREFIX_AT_START.exec(this.#buffer)?.[1] === "invoke" && !this.#buffer.includes(">")) break;
+				if (dsmlPartialLength(this.#buffer, ["invoke"], ["tool_calls"]) === this.#buffer.length) break;
 			}
 			if (this.#buffer.length === 0) break;
 			this.#buffer = this.#buffer.slice(1);
@@ -719,7 +854,7 @@ export class DeepSeekInbandScanner implements InbandScanner {
 		while (this.#buffer.length > 0) {
 			const skipped = this.#skipWhitespace();
 			if (skipped.length > 0) this.#rawBlock += skipped;
-			const close = this.#matchingDsmlClose("</｜DSML｜invoke>", "</|DSML|invoke>");
+			const close = this.#matchingDsmlClose("invoke");
 			if (close) {
 				this.#rawBlock += close;
 				this.#buffer = this.#buffer.slice(close.length);
@@ -743,12 +878,10 @@ export class DeepSeekInbandScanner implements InbandScanner {
 				return true;
 			}
 			if (!final) {
-				if (
-					(this.#buffer.startsWith("<｜DSML｜parameter") || this.#buffer.startsWith("<|DSML|parameter")) &&
-					!this.#buffer.includes(">")
-				)
+				if (DSML_OPEN_PREFIX_AT_START.exec(this.#buffer)?.[1] === "parameter" && !this.#buffer.includes(">")) {
 					return false;
-				if (partialSuffixOverlapAny(this.#buffer, DSML_INVOKE_TOKENS) === this.#buffer.length) return false;
+				}
+				if (dsmlPartialLength(this.#buffer, ["parameter"], ["invoke"]) === this.#buffer.length) return false;
 			}
 			const consumed = this.#buffer[0]!;
 			this.#rawBlock += consumed;
@@ -758,19 +891,19 @@ export class DeepSeekInbandScanner implements InbandScanner {
 	}
 
 	#consumeDsmlParam(final: boolean, events: InbandScanEvent[]): boolean {
-		const close = findEarliestToken(this.#buffer, DSML_PARAMETER_CLOSE_TOKENS);
-		if (!close) {
-			const hold = final ? 0 : partialSuffixOverlapAny(this.#buffer, DSML_PARAMETER_CLOSE_TOKENS);
+		const closeMatch = DSML_PARAMETER_CLOSE_REGEX.exec(this.#buffer);
+		if (!closeMatch) {
+			const hold = final ? 0 : dsmlPartialLength(this.#buffer, [], ["parameter"]);
 			const chunk = this.#buffer.slice(0, this.#buffer.length - hold);
 			this.#streamDsmlParam(chunk, events);
 			this.#buffer = this.#buffer.slice(this.#buffer.length - hold);
 			if (final) this.#resetDsmlTool();
 			return false;
 		}
-		this.#streamDsmlParam(this.#buffer.slice(0, close.index), events);
+		this.#streamDsmlParam(this.#buffer.slice(0, closeMatch.index), events);
 		this.#dsmlArgs[this.#dsmlParamName] = coerceDsmlValue(this.#dsmlParamRaw, this.#dsmlParamIsString);
-		this.#rawBlock += close.token;
-		this.#buffer = this.#buffer.slice(close.index + close.token.length);
+		this.#rawBlock += closeMatch[0];
+		this.#buffer = this.#buffer.slice(closeMatch.index + closeMatch[0].length);
 		this.#dsmlParamName = "";
 		this.#dsmlParamIsString = true;
 		this.#dsmlParamRaw = "";
@@ -835,55 +968,97 @@ export class DeepSeekInbandScanner implements InbandScanner {
 	}
 
 	/**
-	 * Earliest outside-state token: a literal (`<think>`, DSML tags, canonical
-	 * template tokens) or a re-spelled template token. Ties keep the literal.
-	 * A re-spelled token inside code the model quoted is prose about the token,
-	 * not markup; canonical spellings keep their long-standing handling. An
-	 * inline span is code only once its closing run arrives, so a token after an
-	 * unclosed run returns its index to hold from until the paragraph decides.
+	 * Skip any match inside a Markdown fenced code block or closed inline span.
+	 * Returns the first unquoted match, a hold descriptor while an open inline
+	 * span decides, or `undefined` when all matches are quoted.
 	 */
-	#findOutsideToken(final: boolean): DeepSeekTokenMatch | number | undefined {
-		const literal = findEarliestToken(this.#buffer, OUTSIDE_TOKENS);
-		let template = findDeepSeekTemplateToken(this.#buffer, OUTSIDE_TEMPLATE_TOKENS);
-		while (template && template.raw !== template.token && (!literal || template.index < literal.index)) {
-			const code = advanceCodeState(this.#code, this.#buffer.slice(0, template.index));
-			const fence = settleBacktickRun(code.fence, code.run);
+	#firstUnquotedMatch(
+		candidate: DeepSeekTokenMatch | undefined,
+		final: boolean,
+		nextAfter: (from: number) => DeepSeekTokenMatch | undefined,
+		skipQuoted: (match: DeepSeekTokenMatch) => boolean,
+	): DeepSeekTokenMatch | { readonly index: number; readonly probe: InlineSpanProbe } | undefined {
+		let cur = candidate;
+		while (cur && skipQuoted(cur)) {
+			const code = advanceCodeState(this.#code, this.#buffer.slice(0, cur.index));
+			const { fence, fenceChar } = settleFenceRun(code.fence, code.fenceChar, code.run, code.runChar);
 			if (fence === 0) break;
-			if (fence < 3) {
+			if (fence < 3 && fenceChar === BACKTICK) {
 				const probe: InlineSpanProbe = { fence, run: 0, newline: false };
-				const closes = inlineSpanCloses(probe, this.#buffer, template.index + template.raw.length, final);
+				const closes = inlineSpanCloses(probe, this.#buffer, cur.index + cur.raw.length, final);
 				if (closes === undefined) {
-					this.#inlineProbe = probe;
-					return template.index;
+					return { index: cur.index, probe };
 				}
 				if (!closes) break;
 			}
-			template = findDeepSeekTemplateToken(
-				this.#buffer,
-				OUTSIDE_TEMPLATE_TOKENS,
-				template.index + template.raw.length,
-			);
+			cur = nextAfter(cur.index + cur.raw.length);
 		}
-		if (template && (!literal || template.index < literal.index)) return template;
-		return literal && { token: literal.token, raw: literal.token, index: literal.index };
+		return cur;
 	}
 
-	#matchingDsmlClose(fullwidth: string, ascii: string): string | undefined {
-		if (this.#buffer.startsWith(fullwidth)) return fullwidth;
-		if (this.#buffer.startsWith(ascii)) return ascii;
-		return undefined;
+	/**
+	 * Earliest outside-state token: a literal (`<think>`, canonical template
+	 * tokens), a DSML tag, or a re-spelled template token. Ties keep the
+	 * literal. DSML tags and re-spelled template tokens inside code the model
+	 * quoted are prose about the syntax, not markup; canonical template tokens
+	 * keep their long-standing handling. An inline span is code only once its
+	 * closing run arrives, so a token after an unclosed run returns its index to
+	 * hold from until the paragraph decides.
+	 */
+	#findOutsideToken(final: boolean): DeepSeekTokenMatch | number | undefined {
+		const literalMatch = findEarliestToken(this.#buffer, NON_DSML_OUTSIDE_TOKENS);
+		const literal: DeepSeekTokenMatch | undefined = literalMatch && {
+			token: literalMatch.token,
+			raw: literalMatch.token,
+			index: literalMatch.index,
+		};
+		const dsml = this.#firstUnquotedMatch(
+			findDsmlOutsideToken(this.#buffer),
+			final,
+			from => findDsmlOutsideToken(this.#buffer, from),
+			() => true,
+		);
+		const template = this.#firstUnquotedMatch(
+			findDeepSeekTemplateToken(this.#buffer, OUTSIDE_TEMPLATE_TOKENS),
+			final,
+			from => findDeepSeekTemplateToken(this.#buffer, OUTSIDE_TEMPLATE_TOKENS, from),
+			match => match.raw !== match.token,
+		);
+
+		let earliestHold: { readonly index: number; readonly probe: InlineSpanProbe } | undefined;
+		let earliestMatch = literal;
+		for (const candidate of [dsml, template]) {
+			if (!candidate) continue;
+			if ("probe" in candidate) {
+				if (!earliestHold || candidate.index < earliestHold.index) earliestHold = candidate;
+			} else if (!earliestMatch || candidate.index < earliestMatch.index) {
+				earliestMatch = candidate;
+			}
+		}
+		if (earliestHold && (!earliestMatch || earliestHold.index <= earliestMatch.index)) {
+			this.#inlineProbe = earliestHold.probe;
+			return earliestHold.index;
+		}
+		return earliestMatch;
+	}
+
+	#matchingDsmlClose(kind: "tool_calls" | "invoke"): string | undefined {
+		const match = DSML_CLOSE_TAG_AT_START.exec(this.#buffer);
+		if (!match || match[1] !== kind) return undefined;
+		return match[0];
 	}
 
 	#matchDsmlOpen(
 		kind: "invoke" | "parameter",
 	): { name: string; stringAttr: string | undefined; raw: string } | undefined {
-		if (!this.#buffer.startsWith(`<｜DSML｜${kind}`) && !this.#buffer.startsWith(`<|DSML|${kind}`)) return undefined;
+		const prefixMatch = DSML_OPEN_PREFIX_AT_START.exec(this.#buffer);
+		if (!prefixMatch || prefixMatch[1] !== kind) return undefined;
 		const end = this.#buffer.indexOf(">");
 		if (end === -1) return undefined;
 		const tag = this.#buffer.slice(0, end + 1);
-		const name = /\sname="([^"]*)"/.exec(tag)?.[1];
+		const name = /[\s\u200b]name="([^"]*)"/.exec(tag)?.[1];
 		if (name === undefined) return undefined;
-		const stringAttr = /\sstring="(true|false)"/.exec(tag)?.[1];
+		const stringAttr = /[\s\u200b]string="(true|false)"/.exec(tag)?.[1];
 		this.#buffer = this.#buffer.slice(end + 1);
 		return { name, stringAttr, raw: tag };
 	}

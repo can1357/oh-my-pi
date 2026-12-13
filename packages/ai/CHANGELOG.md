@@ -7,6 +7,8 @@
 ### Fixed
 
 - Fixed transient errors marked with `x-should-retry: false` so they skip retries on the same model and proceed directly to the fallback chain, or end the turn if no fallback is available ([#22735](https://github.com/can1357/oh-my-pi/issues/22735)).
+- Fixed DeepSeek DSML markup healing and leak cleanup to parse zero-width-space (`U+200B`) and doubled-pipe tags and keep DSML quoted in Markdown code fences intact ([#22781](https://github.com/can1357/oh-my-pi/issues/22781), [#22796](https://github.com/can1357/oh-my-pi/pull/22796) by [@azharpratama](https://github.com/azharpratama)).
+- A transient error carrying `x-should-retry: false` now goes straight to the fallback chain (or ends the turn) instead of being retried on the same model ([#22735](https://github.com/can1357/oh-my-pi/issues/22735))
 
 ## [19.6.0] - 2026-12-12
 

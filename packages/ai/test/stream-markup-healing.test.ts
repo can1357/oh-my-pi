@@ -335,6 +335,85 @@ describe("StreamMarkupHealing DSML envelope pattern", () => {
 		expect(events.flatMap(e => (e.type === "text" ? [e.text] : [])).join("")).toBe("before  after");
 		expect(events.filter(e => e.type === "toolCall")).toHaveLength(1);
 	});
+
+	it.each([
+		[
+			"U+200B before and after fullwidth pipes",
+			"<\u200b｜\u200bDSML｜tool_calls>\n" +
+				'<\u200b｜\u200bDSML｜invoke name="bash">\n' +
+				'<\u200b｜\u200bDSML｜parameter name="command" string="true">echo hi</\u200b｜\u200bDSML｜parameter>\n' +
+				"</\u200b｜\u200bDSML｜invoke>\n" +
+				"</\u200b｜\u200bDSML｜tool_calls>",
+		],
+		[
+			"outbound-neutralized U+200B after fullwidth pipe",
+			"<｜\u200bDSML｜tool_calls>\n" +
+				'<｜\u200bDSML｜invoke name="bash">\n' +
+				'<｜\u200bDSML｜parameter name="command" string="true">echo hi</｜\u200bDSML｜parameter>\n' +
+				"</｜\u200bDSML｜invoke>\n" +
+				"</｜\u200bDSML｜tool_calls>",
+		],
+		[
+			"doubled pipes with U+200B",
+			"<\u200b｜｜\u200bDSML｜｜tool_calls>\n" +
+				'<｜｜DSML｜｜invoke name="bash">\n' +
+				'<｜｜DSML｜｜parameter name="command" string="true">echo hi</｜｜DSML｜｜parameter>\n' +
+				"</｜｜DSML｜｜invoke>\n" +
+				"</\u200b｜｜\u200bDSML｜｜tool_calls>",
+		],
+	])("heals DSML envelope with %s across chunk sizes", (_label, envelope) => {
+		for (const step of [envelope.length, 7, 1]) {
+			const { visible, calls } = heal("dsml", envelope, step);
+			expect(visible).toBe("");
+			expect(callArgs(calls)).toEqual([["bash", { command: "echo hi" }]]);
+		}
+	});
+
+	it("leaves complete DSML envelopes quoted inside fenced or inline code untouched", () => {
+		const fenced = `Protocol:\n\`\`\`xml\n${REPORTED_DSML_LEAK}\n\`\`\`\nDone.`;
+		for (const { visible, calls } of healBoth("dsml", fenced)) {
+			expect(visible).toBe(fenced);
+			expect(calls).toEqual([]);
+		}
+
+		const tildeFenced = `Protocol:\n~~~xml\n${REPORTED_DSML_LEAK}\n~~~\nDone.`;
+		for (const { visible, calls } of healBoth("dsml", tildeFenced)) {
+			expect(visible).toBe(tildeFenced);
+			expect(calls).toEqual([]);
+		}
+
+		const inline =
+			'Example `<｜DSML｜tool_calls><｜DSML｜invoke name="bash"><｜DSML｜parameter name="command" string="true">ls</｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>` inline.';
+		for (const { visible, calls } of healBoth("dsml", inline)) {
+			expect(visible).toBe(inline);
+			expect(calls).toEqual([]);
+		}
+	});
+
+	it("heals a DSML call after a fence closed with a longer backtick run", () => {
+		const input = `Example:\n\`\`\`xml\ncode\n\`\`\`\`\n${REPORTED_DSML_LEAK}`;
+		for (const { visible, calls } of healBoth("dsml", input)) {
+			expect(visible).toBe("Example:\n```xml\ncode\n````\n");
+			expect(calls).toHaveLength(1);
+			expect(calls[0]?.name).toBe("bash");
+		}
+	});
+
+	it("does not leave an inline probe armed when an earlier DSML call wins", () => {
+		const callWithBacktick =
+			'<｜DSML｜tool_calls><｜DSML｜invoke name="bash"><｜DSML｜parameter name="command" string="true">echo `hi <｜tool_calls_begin｜></｜DSML｜parameter></｜DSML｜invoke></｜DSML｜tool_calls>';
+		const healing = new StreamMarkupHealing({ pattern: "dsml" });
+		expect(healing.feed(callWithBacktick)).toBe("");
+		expect(healing.feed("Done.")).toBe("Done.");
+		expect(healing.flushPending()).toBe("");
+		expect(healing.drainCompleted()).toHaveLength(1);
+	});
+
+	it("strips malformed U+200B-padded DSML leaks in history cleanup", () => {
+		const malformed =
+			'Checking.\nbash\n<\u200b｜\u200bDSML｜parameter name="command" string="true">echo hi</\u200b｜\u200bDSML｜parameter>\n</\u200b｜\u200bDSML｜invoke>\n</\u200b｜\u200bDSML｜tool_calls>\nDone.';
+		expect(stripDsmlToolMarkup(malformed)).toBe("Checking.\n\nDone.");
+	});
 });
 
 // A degraded DeepSeek V4.1 Flash on Fireworks writes template tokens re-spelled with `_` for `▁`, with a
@@ -986,6 +1065,21 @@ describe("OpenAI completions provider DSML envelope healing", () => {
 		expect(text).not.toContain("｜");
 		expect(calls.map(call => [call.name, call.arguments])).toEqual([["bash", RESPELLED_ARGS]]);
 		expect(result.stopReason).toBe("toolUse");
+	});
+
+	it("heals a U+200B-padded DSML envelope over openai-completions SSE into a tool call", async () => {
+		const envelope =
+			"<\u200b｜\u200bDSML｜tool_calls>\n" +
+			'<\u200b｜\u200bDSML｜invoke name="bash">\n' +
+			'<\u200b｜\u200bDSML｜parameter name="command" string="true">echo hi</\u200b｜\u200bDSML｜parameter>\n' +
+			"</\u200b｜\u200bDSML｜invoke>\n" +
+			"</\u200b｜\u200bDSML｜tool_calls>";
+		const result = await complete(nanoDeepseek, contentDeltas(envelope), "stop", { tools: [bashTool] });
+		expect(result.stopReason).toBe("toolUse");
+		expect(summarize(result)).toMatchObject({
+			text: "",
+			calls: [expect.objectContaining({ name: "bash", arguments: { command: "echo hi" } })],
+		});
 	});
 
 	const read = (index: number, id?: string, args?: string, name?: string) => ({
