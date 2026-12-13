@@ -57,6 +57,20 @@ export const cfgGitEnabled = register({
 	},
 });
 
+/** Whether the status line hides a branch's merged or closed pull request instead of showing the latest one. */
+export const cfgGitOpenPrOnly = register({
+	id: "git.openPrOnly",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "interaction",
+		group: "Git",
+		label: "Open PRs Only",
+		description:
+			"Show the current branch's pull request in the status line and native terminal title only while it is open.",
+	},
+});
+
 /** Whether a cwd outside any repository adopts its single direct-child checkout as the active repo. */
 export const cfgGitChildRepoDiscovery = register({
 	id: "git.childRepoDiscovery",

@@ -61,6 +61,13 @@ const STREAM_REFRESH_MS = 100;
 /** A pull request lookup is repeated at most this often per branch. */
 const PR_TTL_MS = 60_000;
 
+/** A branch's pull request as `gh pr view` reports it. */
+interface BranchPullRequest {
+	number: number;
+	url: string;
+	open: boolean;
+}
+
 /** Project and worktree directory names of a linked git worktree (the project from its primary checkout). */
 function linkedWorktreeNames(
 	linked: { readonly root: string; readonly primaryRoot: string } | null | undefined,
@@ -123,7 +130,7 @@ interface VcsSnapshot {
 	readonly cwd: string;
 	readonly branch: string | null;
 	readonly status: { staged: number; unstaged: number; untracked: number } | null;
-	readonly pr: { number: number; url: string } | null;
+	readonly pr: BranchPullRequest | null;
 	readonly worktree?: { projectName: string; worktreeName: string };
 	readonly activeRepoRoot?: string;
 }
@@ -185,8 +192,10 @@ export class SessionStatusLine implements StatusLineModel {
 	/** The terminal reads and shows this session's checkout itself (Tern): no git/jj read and no `gh` here. */
 	#checkoutHomed = false;
 	readonly #defaultBranches = new Map<string, string>();
+	readonly #openPrOnly = signal(statusLineHost.openPullRequestsOnly());
+	readonly #stopWatchingOpenPrOnly: () => void;
 	/** Pull request lookups by `cwd\0branch`, each kept for {@link PR_TTL_MS}. */
-	readonly #prs = new Map<string, { at: number; pr: { number: number; url: string } | null }>();
+	readonly #prs = new Map<string, { at: number; pr: BranchPullRequest | null }>();
 	#usageKey = "";
 	#usageFetchedAt = 0;
 	/** A completed Ultra turn may probe its allowance; every other repaint is cache-only for Ultra. */
@@ -305,6 +314,10 @@ export class SessionStatusLine implements StatusLineModel {
 		this.#live = signal(!options?.deferStartupReads);
 		this.#startupContext = options?.startupContext;
 		this.#saved = signal(statusLineHost.getSettings());
+		this.#stopWatchingOpenPrOnly = statusLineHost.onOpenPullRequestsOnlyChange(enabled => {
+			this.#openPrOnly.set(enabled);
+			this.#publishTitlePr(this.#vcs.peek());
+		});
 		this.#attach(session);
 		this.#syncClock();
 	}
@@ -554,6 +567,7 @@ export class SessionStatusLine implements StatusLineModel {
 
 	dispose(): void {
 		this.#disposed = true;
+		this.#stopWatchingOpenPrOnly();
 		this.#unsubscribe?.();
 		this.#unsubscribe = undefined;
 		for (const unsubscribe of this.#openMeterWatchers.values()) {
@@ -867,8 +881,9 @@ export class SessionStatusLine implements StatusLineModel {
 			void this.#readVcs(cwd, wantsPr);
 		}
 		if (!snapshot || snapshot.cwd !== cwd) return {};
+		const pr = this.#visiblePr(snapshot.pr, this.#openPrOnly());
 		return {
-			...(wantsGit ? { git: { branch: snapshot.branch, status: snapshot.status, pr: snapshot.pr } } : {}),
+			...(wantsGit ? { git: { branch: snapshot.branch, status: snapshot.status, pr } } : {}),
 			...(snapshot.worktree ? { worktree: snapshot.worktree } : {}),
 			...(snapshot.activeRepoRoot ? { activeRepoRoot: snapshot.activeRepoRoot } : {}),
 		};
@@ -945,7 +960,15 @@ export class SessionStatusLine implements StatusLineModel {
 		if (this.#vcsStale) this.refresh();
 		if (generation !== this.#vcsGeneration) return;
 		if (!Bun.deepEquals(this.#vcs.peek(), next)) this.#vcs.set(next);
-		const pr = next.pr ?? undefined;
+		this.#publishTitlePr(next);
+	}
+
+	#visiblePr(pr: BranchPullRequest | null, openOnly: boolean): { number: number; url: string } | null {
+		return pr && (pr.open || !openOnly) ? { number: pr.number, url: pr.url } : null;
+	}
+
+	#publishTitlePr(snapshot: VcsSnapshot | undefined): void {
+		const pr = this.#visiblePr(snapshot?.pr ?? null, this.#openPrOnly.peek()) ?? undefined;
 		if (pr?.url !== this.#lastPr?.url) {
 			this.#lastPr = pr;
 			this.#onPullRequest?.(pr);
@@ -966,19 +989,20 @@ export class SessionStatusLine implements StatusLineModel {
 		return branch;
 	}
 
-	async #lookupPr(cwd: string, branch: string): Promise<{ number: number; url: string } | null> {
+	/** `gh pr view` for the branch, cached in any state so toggling `git.openPrOnly` needs no new lookup. */
+	async #lookupPr(cwd: string, branch: string): Promise<BranchPullRequest | null> {
 		const key = `${cwd}\0${branch}`;
 		const cached = this.#prs.get(key);
 		if (cached && Date.now() - cached.at < PR_TTL_MS) return cached.pr;
-		const entry: { at: number; pr: { number: number; url: string } | null } = { at: Date.now(), pr: null };
+		const entry: { at: number; pr: BranchPullRequest | null } = { at: Date.now(), pr: null };
 		this.#prs.set(key, entry);
 		try {
 			const result = await statusLineHost.lookupPullRequest(cwd);
 			if (result.exitCode !== 0) return null;
-			const parsed = JSON.parse(result.stdout) as { number?: unknown; url?: unknown };
+			const parsed = JSON.parse(result.stdout) as { number?: unknown; url?: unknown; state?: unknown };
 			entry.pr =
 				typeof parsed.number === "number" && typeof parsed.url === "string"
-					? { number: parsed.number, url: parsed.url }
+					? { number: parsed.number, url: parsed.url, open: parsed.state === "OPEN" }
 					: null;
 			return entry.pr;
 		} catch {
