@@ -90,6 +90,44 @@ describe("OAuthCallbackFlow callback security", () => {
 			await expect(login).rejects.toThrow("Authorization failed: User denied");
 		}));
 
+	it("returns 404 on /launch and advertises no launchUrl for strict-issuer flows", async () => {
+		const flow = await startCallbackFlow({
+			preferredPort: 0,
+			expectedIssuer: "https://uts.kiloapps.io",
+		});
+		try {
+			expect(flow.info.launchUrl).toBeUndefined();
+			const launch = await fetch(`${new URL(flow.redirectUri).origin}/launch`);
+			expect(launch.status).toBe(404);
+			expect(await launch.text()).not.toContain("state=");
+		} finally {
+			await flow.stop();
+		}
+	});
+
+	it("strict-issuer flows ignore wrong, missing, and duplicate callback fields until the correct callback", async () => {
+		const flow = await startCallbackFlow({ preferredPort: 0, expectedIssuer: "https://uts.kiloapps.io" });
+		try {
+			const { redirectUri, state, login } = flow;
+			for (const invalid of [
+				callbackUrl(redirectUri, { iss: "https://evil.example", state, code: "attacker-code" }),
+				callbackUrl(redirectUri, { state, code: "attacker-code" }),
+				callbackUrl(redirectUri, { iss: "https://uts.kiloapps.io", state: "wrong-state", code: "attacker-code" }),
+				`${redirectUri}?iss=https://uts.kiloapps.io&state=${state}&code=one&code=two`,
+				`${redirectUri}?iss=https://uts.kiloapps.io&state=${state}&code=one&error=access_denied`,
+			]) {
+				expect((await fetch(invalid)).status).toBe(400);
+			}
+			const legit = await fetch(
+				callbackUrl(redirectUri, { iss: "https://uts.kiloapps.io", state, code: "legitimate-code" }),
+			);
+			expect(legit.status).toBe(200);
+			expect((await login).access).toBe("access-legitimate-code");
+		} finally {
+			await flow.stop();
+		}
+	});
+
 	it("binds localhost callbacks to the loopback literals only, IPv4 first", async () => {
 		const hostnames = recordBoundHostnames();
 		await withFlow(async () => {

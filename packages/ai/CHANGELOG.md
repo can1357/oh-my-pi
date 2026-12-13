@@ -9,6 +9,7 @@
 
 ### Changed
 
+- Kilo Gateway sign-in now uses UTS OAuth, and tokens rotate on refresh ([#22695](https://github.com/can1357/oh-my-pi/pull/22695) by [@iscekic](https://github.com/iscekic)).
 - Google AI Ultra usage now reports one shared monthly allowance per account, with each model's share of usage.
 - `resolveModelServiceTier` degrades an `ultrafast` family selection to `priority` on a model that cannot send Ultrafast but realizes Fast
 - With `cacheRetention: "none"`, side requests now keep their own session route on every provider (Codex, OpenCode, `x-session-id` gateways) instead of routing to the parent conversation ([#22717](https://github.com/can1357/oh-my-pi/pull/22717) by [@TatsukiMeng](https://github.com/TatsukiMeng))

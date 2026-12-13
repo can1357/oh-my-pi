@@ -3,6 +3,7 @@ import type { AssistantMessage, Model } from "@oh-my-pi/pi-ai/types";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
 import { type FactoryDroidRegistryModel, factoryDroidRegistry } from "@oh-my-pi/pi-catalog/compat/factory-droid";
 import { buildFactoryDroidModel } from "@oh-my-pi/pi-catalog/discovery";
+import { encodeTestJwt } from "./jwt";
 
 /** One captured request: URL, lowercased headers, and the parsed JSON body. */
 export interface CapturedRequest {
@@ -49,9 +50,8 @@ export function captureFetch(captured: CapturedRequest[], chunks: string[], resp
 }
 
 /** Fake WorkOS-shaped JWT carrying the given claims (org id by default use case). */
-export function workosJwt(claims: Record<string, string> = {}): string {
-	const b64 = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
-	return `${b64({ alg: "none" })}.${b64(claims)}.sig`;
+export function workosJwt(claims: Record<string, unknown> = {}): string {
+	return encodeTestJwt(claims, { alg: "none" });
 }
 
 /** Credential for the `/login factory-droid` store path, with an org claim. */

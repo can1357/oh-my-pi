@@ -29,6 +29,8 @@ export interface OAuthDeviceCodeFlowOptions<T> {
 	expiresInSeconds?: number;
 	/** Cancels the flow with the legacy "Login cancelled" error. */
 	signal?: AbortSignal;
+	/** Wait one interval before the first poll (RFC 8628 providers that reject immediate polls). */
+	waitBeforeFirstPoll?: boolean;
 }
 
 async function abortableDeviceFlowSleep(ms: number, signal: AbortSignal | undefined): Promise<void> {
@@ -64,8 +66,22 @@ export async function pollOAuthDeviceCodeFlow<T>(options: OAuthDeviceCodeFlowOpt
 		Math.floor((options.intervalSeconds ?? DEFAULT_DEVICE_FLOW_INTERVAL_SECONDS) * 1000),
 	);
 	let slowDownResponses = 0;
+	let firstPoll = true;
 
 	while (Date.now() < deadline) {
+		if (firstPoll && options.waitBeforeFirstPoll) {
+			const remainingBeforeFirst = deadline - Date.now();
+			if (remainingBeforeFirst <= 0) break;
+			await abortableDeviceFlowSleep(Math.min(intervalMs, remainingBeforeFirst), options.signal);
+			if (options.signal?.aborted) {
+				throw new AIError.LoginCancelledError(DEVICE_FLOW_CANCEL_MESSAGE);
+			}
+			// The initial wait may have consumed the whole window: never call
+			// `poll` with an already-expired code (its abort signal does not
+			// synchronously prevent the POST).
+			if (deadline - Date.now() <= 0) break;
+		}
+		firstPoll = false;
 		if (options.signal?.aborted) {
 			throw new AIError.LoginCancelledError(DEVICE_FLOW_CANCEL_MESSAGE);
 		}
