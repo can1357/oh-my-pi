@@ -33,6 +33,7 @@ export const probe = {
 	/** `chrome.scripting.executeScript` calls that injected files. */
 	injected: [] as Array<{ tabId: number; files: string[] }>,
 	tabs: new Map<number, StubTab>(),
+	focusedWindowId: 1,
 	zoom: 1,
 	/** `chrome.runtime.lastError` while a native port's disconnect listeners run. */
 	lastError: undefined as { message: string } | undefined,
@@ -179,7 +180,11 @@ globals.chrome = {
 		query: async () => [],
 		get: async (id: number) => tabFor(id),
 		getZoom: async () => probe.zoom,
-		update: async (id: number) => tabFor(id),
+		update: async (id: number, update: { active?: boolean }) => {
+			const tab = tabFor(id);
+			if (update.active !== undefined) tab.active = update.active;
+			return tab;
+		},
 		sendMessage: async (tabId: number, message: unknown) => {
 			probe.tabMessages.push({ tabId, message });
 			if (!scripted.has(tabId)) throw new Error("Could not establish connection. Receiving end does not exist.");
@@ -187,7 +192,13 @@ globals.chrome = {
 		},
 	},
 	tabGroups: { query: async () => [], get: async () => ({}), update: async () => ({}) },
-	windows: { update: async () => ({}), getLastFocused: async () => ({ id: 1 }) },
+	windows: {
+		update: async (id: number, update: { focused?: boolean }) => {
+			if (update.focused) probe.focusedWindowId = id;
+			return { id };
+		},
+		getLastFocused: async () => ({ id: probe.focusedWindowId }),
+	},
 	scripting: {
 		executeScript: async (injection: { target: { tabId: number }; files?: string[] }) => {
 			if (injection.files) {

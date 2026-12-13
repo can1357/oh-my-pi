@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Selecting a tab through relay automation no longer raises its browser window over the app you’re using ([#22810](https://github.com/can1357/oh-my-pi/issues/22810)).
+
 ## [19.6.0] - 2026-12-12
 
 ### Added

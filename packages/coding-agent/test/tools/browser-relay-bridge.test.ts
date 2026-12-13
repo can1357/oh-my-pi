@@ -1400,6 +1400,19 @@ describe("closeRelayTarget", () => {
 });
 
 describe("RelayBridge page-session target lifecycle", () => {
+	it("reports a refused tab selection instead of forwarding Page.bringToFront to Chrome", async () => {
+		const { bridge, chrome, edge } = twoBrowsers();
+		const [cdp, connId] = client(bridge);
+		const sessionId = await attachPage(bridge, chrome, cdp, connId, 1, "chrome");
+		const id = await request(bridge, connId, { method: "Page.bringToFront", sessionId });
+
+		expect(chrome.rpcs("send").map(rpc => rpc.method)).not.toContain("Page.bringToFront");
+		expect(edge.rpcs("activateTab")).toHaveLength(0);
+		expect(chrome.rpcs("activateTab").map(rpc => rpc.tabId)).toEqual([1]);
+		await nack(bridge, chrome, "activateTab", "No tab with id: 1.");
+		expect(cdp.reply(id)).toMatchObject({ sessionId, error: { message: "No tab with id: 1." } });
+	});
+
 	it("opens, activates and closes targets a page session asks for in that page's browser", async () => {
 		// Edge helloes last, so browser-wide creates go there.
 		const { bridge, chrome, edge } = twoBrowsers();

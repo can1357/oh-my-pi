@@ -121,9 +121,14 @@ export async function navigateTab(
 	return snap;
 }
 
+/** Select a tab in its window without raising the window. */
+export async function selectTab(tabId: number): Promise<void> {
+	await chrome.tabs.update(tabId, { active: true });
+}
+
 /** Bring `tabId` to the front: focus its window and select it. */
 export async function focusTab(tabId: number): Promise<void> {
 	const tab = await chrome.tabs.get(tabId);
 	await chrome.windows.update(tab.windowId, { focused: true });
-	await chrome.tabs.update(tabId, { active: true });
+	await selectTab(tabId);
 }

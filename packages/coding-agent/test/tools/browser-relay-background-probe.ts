@@ -3,7 +3,7 @@
  * evaluation stays cached in a module registry, and the worker keeps module state). It loads the stubs, then the
  * worker, links the native port it opened, runs one scenario through the worker's own listeners, and prints what the
  * host, the relay, the panel and the tabs saw. Scenario from the environment: `PROBE_DOWNLOADS`, `PROBE_DOWNLOAD_EVENTS`,
- * `PROBE_SCENARIO` (`panel`, `overlay`, `epoch`, `chunk`, `reconnect`, `refused`).
+ * `PROBE_SCENARIO` (`panel`, `activation`, `overlay`, `epoch`, `chunk`, `reconnect`, `refused`).
  */
 import { FakePort, probe } from "./browser-relay-background-stubs";
 
@@ -131,6 +131,27 @@ switch (Bun.env.PROBE_SCENARIO) {
 		host().hostSays({ t: "unlinked", reason: "omp relay went away" });
 		await settle();
 		report.panelReceived = port.received;
+		break;
+	}
+	case "activation": {
+		const tab = {
+			id: 5,
+			windowId: 2,
+			url: "https://example.com/",
+			title: "Background tab",
+			active: false,
+			pinned: false,
+			groupId: -1,
+		};
+		probe.tabs.set(tab.id, tab);
+		relaySays({ t: "rpc", id: 1, op: "activateTab", tabId: tab.id });
+		await settle();
+		report.afterRelayActivation = { active: tab.active, focusedWindowId: probe.focusedWindowId };
+
+		const panel = await openPanel();
+		panel.deliver({ kind: "request", id: 1, request: { op: "focusTab", tabId: tab.id } });
+		await settleUntil(() => answered(panel, 1), "the panel's focusTab answer");
+		report.afterPanelFocus = { active: tab.active, focusedWindowId: probe.focusedWindowId };
 		break;
 	}
 	case "overlay": {

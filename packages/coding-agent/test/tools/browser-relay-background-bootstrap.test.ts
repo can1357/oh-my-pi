@@ -24,6 +24,8 @@ interface ProbeReport {
 	sent: Frame[];
 	searchCalls: unknown[];
 	panelReceived?: PanelFrame[];
+	afterRelayActivation?: { active: boolean; focusedWindowId: number };
+	afterPanelFocus?: { active: boolean; focusedWindowId: number };
 	reconnectDelays?: number[];
 	portsBeforeAlarm?: number;
 	tabMessages?: Array<{ tabId: number; message: Record<string, unknown> }>;
@@ -181,6 +183,12 @@ it("forwards panel calls to the relay, answers them by id with the tab's page ta
 	bridge.cdpMessage(connId, JSON.stringify({ id: 1, method: "Target.getTargets" }));
 	const listed = cdpMessages.find(message => message.id === 1)?.result?.targetInfos?.map(info => info.targetId);
 	expect(listed).toEqual([targetId]);
+});
+
+it("selects the relay tab without moving window focus, while the panel can still focus it", () => {
+	const { afterRelayActivation, afterPanelFocus } = runProbe({ scenario: "activation" });
+	expect(afterRelayActivation).toEqual({ active: true, focusedWindowId: 1 });
+	expect(afterPanelFocus).toEqual({ active: true, focusedWindowId: 2 });
 });
 
 it("drops an RPC's answer once the link epoch it came in on ended", () => {
