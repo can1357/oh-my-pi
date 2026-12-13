@@ -2,9 +2,6 @@
 
 ## [Unreleased]
 
-### Fixed
-
-- Binary Ninja `dsm` comments now update one scope at a time. Pseudocode shows function documentation separately from inline address notes ([#22748](https://github.com/can1357/oh-my-pi/pull/22748) by [@m4ul3r](https://github.com/m4ul3r)).
 ### Added
 
 - Leave a model preset with `/modelpreset clear` (or the "no preset" entry of the `/modelpreset` picker): the session goes back to the configured role models and new sessions start on none ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
@@ -21,6 +18,7 @@
 - `/precise` now checks for changes to running sessions, services, user data or version history before acting on a predicted follow-up.
 - Viewing a `/tan` tangent no longer shows its own card at the end of its transcript
 - Extensions can open a selector that fetches options as the user types, with paging, via `ctx.ui.searchSelect` (through the `searchSelect` helper, which falls back to dialogs on RPC and ACP).
+- Binary Ninja `dsm` comments now update one scope at a time. Pseudocode shows function documentation separately from inline address notes ([#22748](https://github.com/can1357/oh-my-pi/pull/22748) by [@m4ul3r](https://github.com/m4ul3r)).
 
 ### Changed
 
