@@ -15,6 +15,11 @@
 
 - Fixed ACP and RPC `/todo done` and `/todo drop` with no argument leaving every task unchanged while reporting success, quoted names such as `/todo rm "Ship it"` removing a different phase, and those `/todo` edits not telling the model the user changed the list ([#20680](https://github.com/can1357/oh-my-pi/pull/20680) by [@eggpeat](https://github.com/eggpeat))
 - Switching model presets in one omp instance no longer changes the role models (and subagent models) of sessions running elsewhere, and resuming a session restores the preset it was on ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
+- Approving a session-only `cfg://modelRoles` change no longer also approves the models of untouched roles that a project config or project-defined model preset assigns.
+- Saving a `defaultThinkingLevel` or role through `cfg://…/save` that the session's model preset decides now reports it as an unsaved preset edit (keep it with `/modelpreset save`) instead of claiming it was saved to the global config.
+- Retrying a failed tool batch or cutting a failed turn after switching model presets no longer makes a later resume restore the old preset.
+- An SDK settings overlay bound to its own model preset no longer inherits roles from the parent session's preset that its preset leaves out.
+- SDK sessions created without `settings` each get their own settings, so switching the model preset in one no longer switches it in the others.
 - A bash command that prints binary data such as a PNG to stdout no longer attaches tiny bogus `omp-image-*.png` images to its result ([#22744](https://github.com/can1357/oh-my-pi/issues/22744))
 - `/precise` now checks for changes to running sessions, services, user data or version history before acting on a predicted follow-up.
 - Viewing a `/tan` tangent no longer shows its own card at the end of its transcript
