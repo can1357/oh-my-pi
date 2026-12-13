@@ -106,7 +106,12 @@ export const SESSION_AGENT_NOTICE_TYPE = "session-agent-notice";
 
 /** Whether a hidden queued message is a companion of an adjacent user prompt. */
 export function isHiddenUserCompanion(message: AgentMessage): boolean {
-	if (message.role !== "custom" || message.display !== false) return false;
+	return message.role === "custom" && isUserCompanionNotice(message);
+}
+
+/** Shared by the pending queue and its on-disk representation. Visibility alone isn't ownership. */
+export function isUserCompanionNotice(message: Pick<CustomMessage, "customType" | "display" | "attribution">): boolean {
+	if (message.display !== false) return false;
 	if (message.customType === SESSION_AGENT_NOTICE_TYPE) return true;
 	return (
 		message.attribution === "user" &&
