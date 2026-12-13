@@ -149,7 +149,9 @@ export const cogneeBackend: MemoryBackend = {
 	async enqueue(_agentDir, _cwd, session): Promise<void> {
 		const state = getCogneeSessionState(session);
 		if (!state || state.isAlias) return;
-		state.captureNow();
+		// The explicit force-retain entry point: capture regardless of `cognee.autoCapture`, which gates
+		// only the automatic per-turn capture.
+		state.captureNow({ force: true });
 		await state.flushCaptured();
 		await state.improveSession({ force: true });
 	},

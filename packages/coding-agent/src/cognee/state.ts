@@ -219,8 +219,8 @@ export class CogneeSessionState {
 		this.#generation++;
 	}
 
-	captureNow(): void {
-		this.#collect();
+	captureNow(options?: { force?: boolean }): void {
+		this.#collect(options?.force === true);
 	}
 
 	async flushCaptured(signal?: AbortSignal): Promise<void> {
@@ -612,8 +612,8 @@ export class CogneeSessionState {
 		}
 	}
 
-	#collect(): void {
-		if (this.isAlias || !this.config.autoCapture) return;
+	#collect(force = false): void {
+		if (this.isAlias || (!force && !this.config.autoCapture)) return;
 		const turns = this.#currentBranchTurns();
 		const payloads: ConversationPayload[] = [];
 

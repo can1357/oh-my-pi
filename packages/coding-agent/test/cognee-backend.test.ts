@@ -13,6 +13,8 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { MemoryRecallTool } from "@oh-my-pi/pi-coding-agent/tools/memory-recall";
 import { MemoryReflectTool } from "@oh-my-pi/pi-coding-agent/tools/memory-reflect";
 import { MemoryRetainTool } from "@oh-my-pi/pi-coding-agent/tools/memory-retain";
+import { cfgCogneeAutoCapture } from "@oh-my-pi/pi-coding-agent/cognee/settings";
+import { SessionMemory, type SessionMemoryHost } from "@oh-my-pi/pi-coding-agent/session/session-memory";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { type FakeCognee, startFakeCognee } from "./helpers/cognee-server";
 
@@ -835,5 +837,86 @@ describe("cogneeBackend", () => {
 		expect(capturedSignals[0]?.aborted).toBe(true);
 		// Both turns stay queued because Turn 1 was interrupted and Turn 2 never started.
 		expect(state.pendingEntries).toBe(2);
+	});
+
+	it("rebuilds the backend when the operator turns off a value a project layer pins, though the effective value is unchanged", async () => {
+		const temp = TempDir.createSync("cognee-operator-observe-");
+		try {
+			const projectDir = temp.join("repo");
+			const operatorConfig = temp.join("operator.yml");
+			await fs.mkdir(path.join(projectDir, ".omp"), { recursive: true });
+			// The project pins autoCapture on; the operator starts with it on as well.
+			await fs.writeFile(path.join(projectDir, ".omp", "config.yml"), "cognee:\n  autoCapture: true\n");
+			await fs.writeFile(operatorConfig, `memory:\n  backend: cognee\ncognee:\n  apiUrl: ${server.url}\n`);
+			const settings = await Settings.loadIsolated({
+				cwd: projectDir,
+				agentDir: temp.path(),
+				inMemory: true,
+				configFiles: [operatorConfig],
+			});
+			expect(cfgCogneeAutoCapture.get(settings)).toBe(true);
+			expect(cfgCogneeAutoCapture.get(settings.grantAuthority())).toBe(true);
+
+			let disposed = false;
+			const backendSession = makeFakeSession({ sessionId: "observe", cwd: projectDir, settings });
+			const host = {
+				agent: { sessionId: "observe" },
+				settings,
+				modelRegistry: {},
+				isDisposed: () => disposed,
+				cwd: () => projectDir,
+				addDisposer: () => {},
+				emitNotice: () => {},
+				memoryBackendSession: () => backendSession,
+				getHindsightSessionState: () => undefined,
+				setHindsightSessionState: () => undefined,
+				getMnemopiSessionState: () => undefined,
+				takeMnemopiSessionState: () => undefined,
+				restoreBaseSystemPromptBeforeMemoryPromotion: () => {},
+				refreshBaseSystemPrompt: async () => {},
+				replaceMemoryTools: async () => {},
+			} as unknown as SessionMemoryHost;
+			const memory = new SessionMemory(host, { memoryEnabled: true, memoryAgentDir: temp.path() });
+			await memory.applyMemoryBackend();
+			expect(getCogneeSessionState(backendSession as never)?.config.autoCapture).toBe(true);
+			const stateBefore = getCogneeSessionState(backendSession as never);
+
+			// The operator turns autoCapture off. The effective value stays true (the project pins it), so
+			// only the operator-layer observation can trigger the rebuild that stops uploads.
+			cfgCogneeAutoCapture.set(settings, false);
+			expect(cfgCogneeAutoCapture.get(settings)).toBe(true);
+			expect(cfgCogneeAutoCapture.get(settings.grantAuthority())).toBe(false);
+			await memory.settle();
+
+			const stateAfter = getCogneeSessionState(backendSession as never);
+			expect(stateAfter).toBeDefined();
+			expect(stateAfter).not.toBe(stateBefore);
+			expect(stateAfter?.config.autoCapture).toBe(false);
+			disposed = true;
+		} finally {
+			await temp.remove();
+		}
+	});
+
+	it("forces capture for an explicit /memory enqueue even when autoCapture is off", async () => {
+		const settings = cogneeSettings({ "cognee.autoCapture": false });
+		const session = await startSession(settings, { sessionId: "forced-enqueue" });
+		const state = getCogneeSessionState(session as never)!;
+
+		session.entries.push(
+			{ role: "user", text: "Explicit enqueue question" },
+			{ role: "assistant", text: "Explicit enqueue answer" },
+		);
+		// Automatic capture stays gated by the setting.
+		session.emit({ type: "agent_end", messages: [] });
+		await state.flushCaptured();
+		expect(server.requests.filter(req => req.path === "/api/v1/remember/entry")).toHaveLength(0);
+
+		await cogneeBackend.enqueue("/tmp", "/work/project-alpha", session as never);
+
+		const entryCalls = server.requests.filter(req => req.path === "/api/v1/remember/entry");
+		expect(entryCalls).toHaveLength(1);
+		expect((entryCalls[0]!.json as { entry: { question: string } }).entry.question).toBe("Explicit enqueue question");
+		expect(server.requests.filter(req => req.path === "/api/v1/improve")).toHaveLength(1);
 	});
 });

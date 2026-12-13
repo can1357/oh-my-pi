@@ -3,7 +3,7 @@
 import type { Agent, AgentTool } from "@oh-my-pi/pi-agent-core";
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ModelRegistry } from "../config/model-registry";
-import { all as allSettings, combine, type Derived } from "../config/registry";
+import { all as allSettings, combine, type Derived, operatorValue } from "../config/registry";
 import type { Settings } from "../config/settings";
 import type { HindsightSessionState } from "../hindsight/state";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
@@ -19,8 +19,13 @@ const MEMORY_BACKEND_SETTING_PREFIXES: readonly string[] = ["hindsight.", "mnemo
 
 let memorySettings: Derived<Record<string, unknown>> | undefined;
 
-/** `memory.backend` plus every backend's own settings, keyed by setting id (built once registration is complete). */
-function memorySettingsValue(): Derived<Record<string, unknown>> {
+/**
+ * `memory.backend` plus every backend's own settings, each as the session's effective value and as the
+ * operator configured it (`grantAuthority`, never a project layer). Both are compared because a project
+ * layer that pins a value can hide an operator's change to it: the effective value is unchanged while
+ * the running backend, which enforces against the operator's, must be rebuilt.
+ */
+function memorySettingsValue(): Derived<MemorySettingsSnapshot> {
 	memorySettings ??= combine(
 		Object.fromEntries(
 			allSettings()
@@ -29,11 +34,17 @@ function memorySettingsValue(): Derived<Record<string, unknown>> {
 						handle.id === cfgMemoryBackend.id ||
 						MEMORY_BACKEND_SETTING_PREFIXES.some(prefix => handle.id.startsWith(prefix)),
 				)
-				.map(handle => [handle.id, handle]),
+				.flatMap(handle => [
+					[handle.id, handle],
+					[`operator:${handle.id}`, operatorValue(handle)],
+				]),
 		),
 	);
 	return memorySettings;
 }
+
+/** Memory settings as last observed: effective values keyed by setting id, operator values by `operator:<id>`. */
+type MemorySettingsSnapshot = Record<string, unknown>;
 
 /** Capabilities borrowed from the owning AgentSession. */
 export interface SessionMemoryHost {
@@ -71,7 +82,7 @@ export class SessionMemory {
 	/** Apply waiting behind the current transition; later requests join it. */
 	#queuedApply: { retainMnemopi: boolean; done: Promise<void> } | undefined;
 	/** Memory settings as last dispatched to `#applySettingsChange`; unset when live changes are disabled. */
-	#observedSettings: Record<string, unknown> | undefined;
+	#observedSettings: MemorySettingsSnapshot | undefined;
 	/** Dispatched setting changes still running, including backend hooks that run outside the transition queue. */
 	readonly #settingsChanges = new Set<Promise<void>>();
 
@@ -108,10 +119,15 @@ export class SessionMemory {
 		if (!previous || this.#host.isDisposed()) return;
 		const next = memorySettingsValue().get(this.#host.settings);
 		const changed: string[] = [];
-		for (const id in next) if (!Bun.deepEquals(next[id], previous[id])) changed.push(id);
+		for (const id in next) {
+			if (Bun.deepEquals(next[id], previous[id])) continue;
+			// An operator-layer change to a setting counts even when a project layer pins the effective
+			// value: the operator may have revoked what the project enabled.
+			changed.push(id.replace(/^operator:/, ""));
+		}
 		if (changed.length === 0) return;
 		this.#observedSettings = next;
-		const handling = this.#applySettingsChange(changed);
+		const handling = this.#applySettingsChange([...new Set(changed)]);
 		this.#settingsChanges.add(handling);
 		void handling.then(() => this.#settingsChanges.delete(handling));
 	}
