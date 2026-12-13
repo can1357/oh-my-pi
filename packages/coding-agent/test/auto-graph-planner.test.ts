@@ -123,6 +123,25 @@ describe("local guess", () => {
 		expect(lines(products)).toBe(true);
 	});
 
+	it("draws period lines only through cells of one unit and steps of one kind", () => {
+		const lines = (header: string[], rows: string[][]) => {
+			const plan = planChart(analyzeTable(header, rows));
+			return plan?.kind === "line" && plan.transpose;
+		};
+		const quarters = ["Product", "Q1", "Q2", "Q3", "Q4"];
+		const north = ["North", "120 MB/s", "140 MB/s", "160 MB/s", "180 MB/s"];
+		expect(lines(quarters, [north, ["South", "10 MB/s", "100 MB/s", "500 MB/s", "1000 MB/s"]])).toBe(true);
+		expect(lines(quarters, [north, ["South", "10 MB/s", "100 MB/s", "500 MB/s", "1 GB/s"]])).toBe(false);
+		const revenue = ["Q1 2026 Revenue", "Q2 2026 Revenue", "Q3 2026 Revenue", "Q4 2026 Revenue"];
+		const regions = [
+			["North", "$450", "$100", "$110", "$120", "$140"],
+			["South", "$380", "$90", "$95", "$100", "$105"],
+		];
+		const quarterly = regions.map(([name, , ...quarters]) => [name!, ...quarters]);
+		expect(lines(["Region", ...revenue], quarterly)).toBe(true);
+		expect(lines(["Region", "2025 Revenue", ...revenue], regions)).toBe(false);
+	});
+
 	it("states no factor for a period line that changes sign", () => {
 		const quarters = request([
 			["Product", "Q1", "Q2", "Q3", "Q4"],

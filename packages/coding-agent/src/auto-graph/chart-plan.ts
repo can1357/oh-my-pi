@@ -506,14 +506,18 @@ const MONTH = /^(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b/i;
 /** Headers naming a period: a year (`2024`, `FY2024`, `FY24`) or a half (`H1`, `H2 2025`). */
 const PERIOD_HEADER = /^(?:(?:fy\s?)?(?:19|20)\d\d|fy\s?\d\d|h[12])\b/i;
 
-/** Whether `header` names an ordered step (a date, month, year, half, quarter or run): columns of them are an axis. */
-function stepHeader(header: string): boolean {
-	return (
-		parseCell(header).kind === "date" ||
-		MONTH.test(header) ||
-		SEQUENCE_LABEL.test(header) ||
-		PERIOD_HEADER.test(header)
-	);
+/**
+ * The kind of step `header` names, when it names one: `month`, `quarter`, `date`, `half`, `year` or a run word
+ * (`run`, `day`, `#`). Columns of one kind are an axis; `2025` beside `Q1 2026` is a year beside its quarters.
+ */
+function stepKind(header: string): string | undefined {
+	if (MONTH.test(header)) return "month";
+	const sequence = SEQUENCE_LABEL.exec(header)?.[0];
+	if (sequence) return /^q/i.test(sequence) ? "quarter" : sequence.replace(/[\d.\s]+/g, "").toLowerCase();
+	if (parseCell(header).kind === "date") return "date";
+	const period = PERIOD_HEADER.exec(header)?.[0];
+	if (period) return /^h/i.test(period) ? "half" : "year";
+	return undefined;
 }
 
 /** A word that only places a header in a run of steps: a quarter, half, year, month, number or run word. */
@@ -530,31 +534,39 @@ function stepMeasure(header: string): string {
 }
 
 /**
- * The measures when they are all step columns ({@link stepHeader}) of one quantity: {@link MIN_LINE_ROWS} or more (a
+ * The measures when they are all step columns ({@link stepKind}) of one quantity: {@link MIN_LINE_ROWS} or more (a
  * line through the columns needs as many points as one down the rows) naming one measure (`Q1 Revenue | Q2
- * Revenue`, not `Q1 Revenue | Q1 Profit`) in one unit, with no `a → b` cells, beside 2 to {@link MAX_LINES} `rows`
- * that share one scale (typical sizes within {@link QUANTITY_SPREAD}× of each other: `Revenue 120` beside `Customers
- * 4500` are metrics of their own); undefined otherwise. A measure beside the steps (`Average latency`) keeps the
- * table's other charts: `measures` come with real aggregates of the steps already dropped.
+ * Revenue`, not `Q1 Revenue | Q1 Profit`) by steps of one kind (`Q1 2026 | Q2 2026`, not `2025 | Q1 2026`) in one
+ * unit throughout (`MB/s` in every cell: rates are not converted), with no `a → b` cells, beside 2 to
+ * {@link MAX_LINES} `rows` that share one scale (typical sizes within {@link QUANTITY_SPREAD}× of each other:
+ * `Revenue 120` beside `Customers 4500` are metrics of their own); undefined otherwise. A measure beside the steps
+ * (`Average latency`) keeps the table's other charts: `measures` come with real aggregates of the steps already
+ * dropped.
  */
 function stepRun(measures: readonly TableColumn[], rows: readonly number[]): readonly TableColumn[] | undefined {
 	const first = measures[0];
 	if (!first || measures.length < MIN_LINE_ROWS || rows.length < 2 || rows.length > MAX_LINES) return undefined;
 	const measure = stepMeasure(first.header);
-	const run = measures.every(
-		column =>
-			stepHeader(column.header) &&
-			stepMeasure(column.header) === measure &&
-			!column.mixed &&
-			column.arrowShare === 0 &&
-			column.dim === first.dim &&
-			column.unit === first.unit,
-	);
+	const kind = stepKind(first.header);
+	const run =
+		kind !== undefined &&
+		measures.every(
+			column =>
+				stepKind(column.header) === kind &&
+				stepMeasure(column.header) === measure &&
+				!column.mixed &&
+				column.arrowShare === 0 &&
+				column.dim === first.dim &&
+				column.unit === first.unit,
+		);
 	// Each row draws its whole line: a row with fewer than two numbers would drop out of the chart with its notes,
 	// and an `a–b` interval has no one point on it.
 	const whole = rows.every(row => {
 		const cells = measures.map(column => column.cells[row]);
-		return cells.filter(isNumber).length >= 2 && cells.every(cell => !isNumber(cell) || cell.upper === undefined);
+		return (
+			cells.filter(isNumber).length >= 2 &&
+			cells.every(cell => !isNumber(cell) || (cell.upper === undefined && sameChartUnit(cell, first)))
+		);
 	});
 	return run && whole && pairSpread(positiveColumns(measures, rows)) < QUANTITY_SPREAD ? measures : undefined;
 }
@@ -1822,7 +1834,7 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 	const longEnough = table.rows.length >= MIN_LINE_ROWS;
 	if (plan.kind === "line" && !plan.transpose && !(ordered && longEnough)) {
 		if (ordered) return undefined;
-		if (!plan.series.every(index => stepHeader(table.columns[index]?.header ?? "")))
+		if (!plan.series.every(index => stepKind(table.columns[index]?.header ?? "") !== undefined))
 			return buildChart(table, { ...plan, kind: "grouped" });
 		const steps = plan.series.map(index => table.columns[index]).filter(column => column !== undefined);
 		return buildChart(table, { ...plan, kind: stepRun(steps, table.rows) ? "line" : "multiples", transpose: true });
