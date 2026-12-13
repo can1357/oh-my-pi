@@ -47,8 +47,15 @@ export interface TerminalCapabilities {
 	/** Background color reported by OSC 11, if trusted. */
 	readonly background: { readonly r: number; readonly g: number; readonly b: number } | null;
 	readonly dark: boolean;
-	/** Cell size in pixels, when reported. */
+	/** Cell size in pixels, when reported (the image protocol's cell: SIXEL rasters and `CSI 16 t` answers use it). */
 	readonly cell: { readonly w: number; readonly h: number } | null;
+	/**
+	 * Width/height of a text cell as the terminal displays it, when that differs
+	 * from the shape of `cell`: Windows Terminal reports SIXEL's fixed 10x20
+	 * virtual cell and stretches it into the font's real cell (read from its
+	 * settings). Null: images display at `cell`'s own shape.
+	 */
+	readonly cellAspect: number | null;
 	/** The multiplexer the program runs in, if any. */
 	readonly multiplexer: "tmux" | "zellij" | "screen" | null;
 	/** A Tern terminal answered the TSP hello: native rendering is possible. */

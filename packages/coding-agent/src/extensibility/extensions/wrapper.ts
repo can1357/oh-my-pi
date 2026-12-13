@@ -8,7 +8,7 @@ import {
 	type AgentToolUpdateCallback,
 	type ToolLoadMode,
 } from "@oh-my-pi/pi-agent-core";
-import type { ComputerSafetyCheck, ImageContent, Static, TextContent, TSchema } from "@oh-my-pi/pi-ai";
+import type { ComputerSafetyCheck, Static, TSchema, UserContentBlock } from "@oh-my-pi/pi-ai";
 import { prompt, sanitizeText, untilAborted, toError } from "@oh-my-pi/pi-utils";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { extensionTheme } from "../../ui/extensions/render-output";
@@ -109,7 +109,12 @@ export class RegisteredToolAdapter implements AgentTool<any, any, any> {
 			this.renderResult = (result: any, options: any, theme: Theme, args?: any) =>
 				registeredTool.definition.renderResult!(
 					result,
-					{ expanded: options.expanded, isPartial: options.isPartial, spinnerFrame: options.spinnerFrame },
+					{
+						expanded: options.expanded,
+						isPartial: options.isPartial,
+						spinnerFrame: options.spinnerFrame,
+						cancelled: options.cancelled,
+					},
 					extensionTheme(theme),
 					args,
 				);
@@ -531,6 +536,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			// Named secrets never reach the prompt, an extension or the journal: the prompt renders the observable
 			// arguments and is redacted, `approvalCheck.reason` already is, and so is any resolution reason.
 			let outcome: ApprovalOutcome;
+			let releaseApprovalWait: (() => void) | undefined;
 			try {
 				outcome = await this.runner.approvalBroker.request(
 					hasUI ? this.runner.getUIContext() : undefined,
@@ -558,12 +564,17 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						answerable: extensionAnswerable(resolved, { hasUI, safetyChecks }),
 						...(signal ? { signal } : {}),
 						...(secrets && { sanitizeText: secrets.sanitizeText }),
-						onDialog: () => context?.onApprovalPrompt?.(),
+						onDialog: () => {
+							context?.onApprovalPrompt?.();
+							releaseApprovalWait = context?.awaitingApproval?.();
+						},
 					},
 				);
 			} catch (err) {
 				cancelPreflight();
 				throw err;
+			} finally {
+				releaseApprovalWait?.();
 			}
 
 			// Provider safety checks fail closed without an interactive prompt. Unlike
@@ -667,7 +678,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 
 			// `content` is present only when a handler modified the result.
 			if (resultResult?.content !== undefined) {
-				const modifiedContent: (TextContent | ImageContent)[] = resultResult.content;
+				const modifiedContent: UserContentBlock[] = resultResult.content;
 				const modifiedDetails = (resultResult.details ?? result.details) as TDetails;
 
 				// Effective error state: an explicit handler override wins; otherwise the

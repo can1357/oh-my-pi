@@ -15,11 +15,13 @@ provider "anthropic" {
 	}
 	// `max_tokens: 0` reads the prompt, writes or refreshes the cache at its
 	// breakpoints, and returns usage with empty content and no output billed;
-	// the cache warmer refreshes with it instead of a one-token replay.
-	// Rejected with streaming, budget thinking, forced tool_choice, structured
-	// outputs, and inside Message Batches. First-party endpoint only.
+	// the cache warmer refreshes with it. Rejected with streaming, budget
+	// thinking, forced tool_choice, structured outputs, and inside Message
+	// Batches. First-party endpoint only; an endpoint that refuses it is not
+	// refreshed at all (no replay fallback: Anthropic does not bound a
+	// replay's billed output).
 	// https://platform.claude.com/docs/en/build-with-claude/prompt-caching
-	prompt-cache-prewarm #true
+	prompt-cache-refresh "prewarm"
 
 	// Curated Anthropic models that are live or limited-availability on the
 	// first-party `/v1/models` endpoint but that stencil.so has not catalogued

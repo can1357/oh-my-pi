@@ -1,0 +1,23 @@
+load("@crates//:defs.bzl", "aliases", "all_crate_deps")
+load("@rules_rust//rust:defs.bzl", "rust_library")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(["Cargo.toml"])
+
+rust_library(
+    name = "candle-metal-kernels",
+    srcs = glob(["src/**/*.rs"]),
+    aliases = aliases(),
+    compile_data = glob(["src/metal_src/*.metal"]),
+    crate_name = "candle_metal_kernels",
+    edition = "2021",
+    proc_macro_deps = all_crate_deps(proc_macro = True),
+    tags = [
+        "noclippy",
+        "norustfmt",
+    ],
+    target_compatible_with = ["@platforms//os:macos"],
+    version = "0.9.2",
+    deps = all_crate_deps(normal = True),
+)

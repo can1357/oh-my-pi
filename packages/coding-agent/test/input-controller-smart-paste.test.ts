@@ -202,7 +202,7 @@ describe("InputController protected paste", () => {
 		using dir = TempDir.createSync("omp-input-secret-");
 		await using protectedSession = createProtectedSession(dir);
 		const { settings, session } = protectedSession;
-		const pasted = "API_KEY=pmovmskb128-public SECRET_KEY=pmovmskb128-public";
+		const pasted = "postgres://app:pmovmskb128-public@primary postgres://ro:pmovmskb128-public@replica";
 		const onInputCallback = vi.fn((_input: SubmittedUserInput) => {});
 		const showHookSelector = vi.fn(async (_title: string) => "Not a secret");
 		const t = createInputContext({ ctx: { settings, session, onInputCallback, showHookSelector } });

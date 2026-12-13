@@ -517,6 +517,26 @@ describe("mcp oauth flow", () => {
 		expect(await signIn(undefined)).toBe("api://hub/access_as_user api://hub/admin offline_access");
 	});
 
+	it("marks a lifetime the token response did not name as inferred", async () => {
+		const redirect = "http://127.0.0.1:14581/callback";
+		const signIn = async (expiresIn: number | undefined) => {
+			const flow = new MCPOAuthFlow(
+				{
+					...PROVIDER,
+					clientId: "client-id",
+					fetch: async () => Response.json({ access_token: "access", expires_in: expiresIn }),
+				},
+				{},
+			);
+			await flow.generateAuthUrl("state-x", redirect);
+			await flow.exchangeToken("test-code", "state-x", redirect);
+			return flow.expiresInferred;
+		};
+
+		expect(await signIn(undefined)).toBe(true);
+		expect(await signIn(60)).toBe(false);
+	});
+
 	describe("RFC 8707 resource indicator", () => {
 		// Provider-advertised resources are authoritative, origin-only included;
 		// only fallback resources (stripSameOriginResource) under the auth-server
