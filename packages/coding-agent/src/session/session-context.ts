@@ -451,7 +451,7 @@ export function resolveCompactionRetainedStart(
 		const snapshotIdx = path.findIndex(entry => entry.id === compaction.providerReplayThroughEntryId);
 		if (snapshotIdx >= 0 && snapshotIdx < compactionIdx) retainedStart = snapshotIdx + 1;
 	}
-	return { firstKeptIdx, retainedStart, remotePayload, anthropicPayload };
+	return { firstKeptIdx, retainedStart, remotePayload, anthropicPayload, replaced };
 }
 
 export function buildSessionContext(
@@ -783,7 +783,7 @@ export function buildBranchContext(
 		}
 	} else if (compaction) {
 		const compactionIdx = path.findIndex(e => e.type === "compaction" && e.id === compaction.id);
-		const { firstKeptIdx, retainedStart, remotePayload, anthropicPayload } = resolveCompactionRetainedStart(
+		const { firstKeptIdx, retainedStart, remotePayload, anthropicPayload, replaced } = resolveCompactionRetainedStart(
 			path,
 			compaction,
 			compactionIdx,

@@ -2982,7 +2982,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				hasStrippableImages: () => this.#maintenance.hasStrippableActiveContextImages(),
 				strip: () => this.#maintenance.stripActiveContextImages(),
 			},
-			withBashBranchTransition: operation => this.#bash.withBranchTransition(operation),
+			withBranchTransition: operation => {
+				const result = this.#bash.withBranchTransition(operation);
+				// The cut branch may hold the live preset's entry: record it where the session now continues.
+				this.#recordModelPreset();
+				return result;
+			},
 			preciseModeEnabled: () => this.#preciseModeState?.enabled === true,
 			agentKind: () => this.#agentKind,
 			hasQueuedMessages: () => this.agent.hasQueuedMessages() || this.#pendingNextTurnMessages.length > 0,
