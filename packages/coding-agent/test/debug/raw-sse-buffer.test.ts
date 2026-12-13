@@ -1,3 +1,4 @@
+import { heapStats } from "bun:jsc";
 import { expect, it } from "bun:test";
 import {
 	RawSseDebugBuffer,
@@ -30,12 +31,12 @@ it("frees an evicted raw SSE record at once", async () => {
 	const TRACKED = 5;
 	const APPENDS = 1_000 + TRACKED;
 	const buffer = new RawSseDebugBuffer();
-	// The buffer keeps an event's `raw` by reference, so each tracked array is reached only through its record.
 	const tracked: WeakRef<string[]>[] = [];
 	for (let i = 1; i <= TRACKED; i++) {
-		const raw = [`data: ${i}`];
-		buffer.recordEvent({ event: null, data: "{}", raw });
-		tracked.push(new WeakRef(raw));
+		buffer.recordEvent({ event: null, data: "{}", raw: [`data: ${i}`] });
+		const record = buffer.snapshot().records.at(-1);
+		if (record?.kind !== "event") throw new Error("Expected a retained event");
+		tracked.push(new WeakRef(record.raw));
 	}
 	// Five evictions are far fewer than the 1,000 that compact the arrays: only a slot cleared at eviction frees them.
 	for (let i = TRACKED + 1; i <= APPENDS; i++) buffer.recordEvent({ event: null, data: "{}", raw: [`data: ${i}`] });
@@ -60,6 +61,34 @@ it("frees an evicted raw SSE record at once", async () => {
 			.filter(line => line.startsWith("data: "))
 			.map(line => Number(line.slice(6))),
 	).toEqual(Array.from({ length: 1_000 }, (_, idx) => TRACKED + 1 + idx));
+});
+
+it("does not retain large backing strings through short raw SSE lines", async () => {
+	const count = 48;
+	const eventLength = 32;
+	const lineLength = 256;
+	const chunkLength = 2 * 1024 * 1024;
+	const buffer = new RawSseDebugBuffer();
+	Bun.gc(true);
+	const before = heapStats().heapSize;
+	for (let i = 0; i < count; i++) {
+		const chunk = Buffer.alloc(chunkLength, 65 + (i % 26)).toString("latin1");
+		const eventName = chunk.slice(0, eventLength);
+		const line = chunk.slice(eventLength, eventLength + lineLength);
+		buffer.recordEvent({ event: eventName, data: "{}", raw: [line] });
+	}
+	await Bun.sleep(0);
+	Bun.gc(true);
+	// Allow for allocator noise and conservative retention of the last chunk.
+	expect(heapStats().heapSize - before).toBeLessThan(16 * 1024 * 1024);
+	const snapshot = buffer.snapshot();
+	expect(snapshot.droppedRecords).toBe(0);
+	expect(snapshot.records.map(record => (record.kind === "event" ? record.event : null))).toEqual(
+		Array.from({ length: count }, (_, i) => String.fromCharCode(65 + (i % 26)).repeat(eventLength)),
+	);
+	expect(snapshot.records.flatMap(rawSseRecordLines)).toEqual(
+		Array.from({ length: count }, (_, i) => String.fromCharCode(65 + (i % 26)).repeat(lineLength)),
+	);
 });
 
 // A mirror of a remote capture must show what the home shows: the same records, dropped markers and counters.

@@ -325,11 +325,9 @@ export function calculatePromptTokens(usage: Usage): number {
 }
 
 export function hasContextTokenUsage(usage: Usage): boolean {
-	return (
-		(usage.contextTokens ?? 0) > 0 ||
-		usage.input + usage.cacheRead + usage.cacheWrite > 0 ||
-		calculateContextTokens(usage) > usage.output
-	);
+	// An explicit occupancy is all `calculateContextTokens` reads, so billed buckets beside a zero cannot anchor.
+	if (usage.contextTokens !== undefined) return usage.contextTokens > 0;
+	return usage.input + usage.cacheRead + usage.cacheWrite > 0 || calculateContextTokens(usage) > usage.output;
 }
 
 /**

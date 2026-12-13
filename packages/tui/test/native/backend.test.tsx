@@ -466,6 +466,24 @@ describe("native reconciler", () => {
 		expect(h.doc().settled.has("main/0")).toBe(true);
 	});
 
+	it("keeps a finished card eligible for eviction when its last update replaces a nested child", async () => {
+		const done = signal(false);
+		let card!: UiNode;
+		const h = await mount(() => ({
+			main: (
+				<card key="call" ref={node => (card = node)}>
+					<col>{() => (done() ? <text>Result</text> : <button text="Cancel" />)}</col>
+				</card>
+			),
+		}));
+		const ops = h.run(() => {
+			done.set(true);
+			settle(card);
+		});
+		expect(h.doc().shape("main/call/0")).toEqual([{ k: "text", p: { text: "Result" } }]);
+		expect(ops.at(-1)).toEqual(["settle", "main/call"]);
+	});
+
 	it("refreshes only the settled block that changed, then lets it settle again", async () => {
 		let root!: UiNode;
 		const folded = signal(true);
