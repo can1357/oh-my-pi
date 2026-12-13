@@ -4149,14 +4149,16 @@ export class SessionManager {
 	 * The fallback flag keeps the transcript at its recorded path (stale
 	 * bucket) while runtime cwd is the launch dir; only a true relocation
 	 * should recompute sessionDir. Workspace-dir mutations must not clear
-	 * it early. A designated storage directory (an explicit `--session-dir`)
-	 * is not a stale bucket: new files stay there.
+	 * it early. A storage directory designated outside the per-project buckets
+	 * (an explicit `--session-dir`) is not a stale bucket: new files stay
+	 * there. Another project's bucket is stale even when this manager wrote to it.
 	 */
 	#reconcileSessionDirForFallback(): void {
 		if (this.#fallbackRuntimeOnly) {
-			if (!this.#sessionStorageDirs.includes(this.#sessionDir)) {
-				this.#sessionDir = computeDefaultSessionDir(this.#cwd, this.#storage);
-			}
+			const keep =
+				this.#sessionStorageDirs.includes(this.#sessionDir) &&
+				path.dirname(this.#sessionDir) !== path.resolve(getSessionsDir());
+			if (!keep) this.#sessionDir = computeDefaultSessionDir(this.#cwd, this.#storage);
 			this.#fallbackRuntimeOnly = false;
 		}
 	}

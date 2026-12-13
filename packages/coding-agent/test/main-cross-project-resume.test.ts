@@ -145,25 +145,30 @@ it.each([
 });
 
 it.each([
-	["stays in an explicit --session-dir", true],
-	["leaves the recorded project's directory for --cwd's session directory", false],
-] as const)("a fork after the --cwd pin %s", async (_name, explicit) => {
+	["stays in an explicit --session-dir", "explicit"],
+	["leaves the recorded project's directory for --cwd's session directory", "opened"],
+	// A session another machine took over opens as a copy filed in the recorded project's own session directory.
+	["leaves the recorded project's session directory for --cwd's", "copied"],
+] as const)("a fork after the --cwd pin %s", async (_name, source) => {
 	const root = await tempRoot("omp-xproj-pin-fork-");
 	const recordedProject = path.join(root, "recorded");
 	const pinnedProject = path.join(root, "pinned");
 	const sessionDir = path.join(root, "sessions");
 	await Promise.all([fsp.mkdir(recordedProject), fsp.mkdir(pinnedProject), fsp.mkdir(sessionDir)]);
 	const session = await mockGlobalMatch(recordedProject);
-	const file = explicit ? path.join(sessionDir, path.basename(session.path)) : session.path;
-	if (explicit) await fsp.rename(session.path, file);
-	const manager = await SessionManager.open(file, explicit ? sessionDir : undefined);
+	const file = source === "explicit" ? path.join(sessionDir, path.basename(session.path)) : session.path;
+	if (source === "explicit") await fsp.rename(session.path, file);
+	const manager =
+		source === "copied"
+			? await SessionManager.forkFrom(file, recordedProject)
+			: await SessionManager.open(file, source === "explicit" ? sessionDir : undefined);
 	try {
 		// The pin `runRootCommand` applies when the open landed outside an explicit --cwd.
 		manager.setCwdWithoutRelocation(pinnedProject);
 		const forked = await manager.fork();
 		if (!forked) throw new Error("expected a forked session file");
 		expect(path.dirname(forked.newSessionFile)).toBe(
-			explicit ? sessionDir : SessionManager.getDefaultSessionDir(pinnedProject),
+			source === "explicit" ? sessionDir : SessionManager.getDefaultSessionDir(pinnedProject),
 		);
 	} finally {
 		await manager.close();
