@@ -4,8 +4,11 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { FetchImpl, Message, Model, ProviderInputTransformation, ProviderSessionState } from "@oh-my-pi/pi-ai";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { renderComposerPredictionPrompt } from "@oh-my-pi/pi-coding-agent/session/composer-prediction";
 import { logger } from "@oh-my-pi/pi-utils";
 import { userMessage, useSessionHarness } from "./helpers/agent-session-8";
+import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 /** A completed Responses stream that answers "Answer". */
 function response(id: string, inputTransformations?: ProviderInputTransformation[]): Response {
@@ -53,6 +56,52 @@ type ResponsesState = ProviderSessionState & { chains: Map<string, unknown> };
 
 /** Overrides the reply to the `n`th request (1-based); `undefined` answers with a completed stream. */
 type Respond = (n: number, init?: RequestInit) => Response | undefined | Promise<Response | undefined>;
+
+it.each([ThinkingLevel.Persistent, ThinkingLevel.Max])(
+	"keeps the Codex main input prefix on composer predictions at %s effort",
+	async thinkingLevel => {
+		const bodies: RequestBody[] = [];
+		using server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				if (new URL(request.url).pathname !== "/codex/responses") return new Response(null, { status: 404 });
+				bodies.push(requestBody.assert(await request.json()));
+				return response(`resp_${bodies.length}`);
+			},
+		});
+		await using kit = new LeanSessionKit("pi-codex-side-", { keys: ["openai-codex"] });
+		const session = await kit.start({
+			model: { ...getBundledModel("openai-codex", "gpt-6.3-astra"), baseUrl: server.url.href },
+			settings: Settings.isolated({ "providers.openaiWebsockets": "off" }),
+			thinkingLevel,
+			cacheWarming: "off",
+		});
+		await session.agent.prompt("What is the first step?");
+		await session.agent.prompt("What is next?");
+		const promptText = renderComposerPredictionPrompt();
+		await session.runEphemeralTurn({ promptText, minimizeEffort: true });
+		await session.agent.prompt("What is the last step?");
+
+		expect(bodies).toHaveLength(4);
+		const [, main, prediction, next] = bodies;
+		const prefix = main!.input!;
+		const text = (input: NonNullable<RequestBody["input"]>, role: string) =>
+			input
+				.filter(item => item.role === role)
+				.flatMap(item => userContent.assert(item.content).map(part => part.text));
+		const persistent = thinkingLevel === ThinkingLevel.Persistent;
+		expect(text(prefix, "developer").some(part => part.includes("Task deadline:"))).toBe(persistent);
+		const mismatch = prefix.findIndex((item, index) => !Bun.deepEquals(item, prediction!.input![index]));
+		expect(mismatch === -1 ? prefix.length : mismatch).toBe(prefix.length);
+		expect(next!.input!.slice(0, prefix.length)).toEqual(prefix);
+		const suffix = prediction!.input!.slice(prefix.length);
+		expect(text(suffix, "user")).toContain(promptText);
+		const disabled = /Persistent mode is disabled/;
+		expect(text(suffix, "developer").filter(part => disabled.test(part))).toHaveLength(persistent ? 1 : 0);
+		expect(text(next!.input!, "developer").some(part => disabled.test(part))).toBe(false);
+	},
+);
 
 describe("one-shot side request state", () => {
 	const harness = useSessionHarness();

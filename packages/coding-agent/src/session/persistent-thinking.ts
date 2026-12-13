@@ -22,7 +22,7 @@ function matchesAnchor(control: Control, messages: Message[]): boolean {
 	return source?.role === control.role && source.timestamp === control.timestamp;
 }
 
-/** Projects turn-local instructions onto main-loop requests, never onto the saved transcript or utility calls. */
+/** Tracks main-loop Persistent controls for wire replay without saving them to the transcript. */
 export class PersistentThinking {
 	readonly #controls: Control[] = [];
 	#sessionId?: string;
@@ -108,15 +108,38 @@ export class PersistentThinking {
 
 	/** Native compaction replays only controls inside the cut, without advancing the main loop's clock. */
 	replayPrefix(messages: Message[], cut: number, model: Model): Message[] {
-		let count = 0;
-		if (this.#controls.length && getSupportedEfforts(model).includes(Effort.Persistent)) {
-			for (const control of this.#controls) {
-				if (control.after >= cut) break;
-				if (!matchesAnchor(control, messages)) return messages.slice(0, cut);
-				count++;
-			}
-		}
+		const count = this.#replayCount(messages, cut - 1, model);
 		return count ? this.#project(messages, cut, count) : messages.slice(0, cut);
+	}
+
+	/** Replay prior controls, then disable their instructions for the side task without touching the main clock. */
+	replaySideTurn(context: Context, historyEnd: number, model: Model, sessionId: string): Context {
+		if (sessionId !== this.#sessionId) return context;
+		const { messages } = context;
+		const count = this.#replayCount(messages, historyEnd, model);
+		if (!count) return context;
+		const projected = this.#project(messages, historyEnd, count);
+		if (this.#controls[count - 1]!.active) {
+			projected.push({
+				role: "developer",
+				content: prompt.render(persistentTemplate, { active: false }).trim(),
+				synthetic: true,
+				timestamp: messages[historyEnd]!.timestamp,
+			});
+		}
+		for (let index = historyEnd; index < messages.length; index++) projected.push(messages[index]!);
+		return { ...context, messages: projected };
+	}
+
+	#replayCount(messages: Message[], lastAnchor: number, model: Model): number {
+		if (!this.#controls.length || !getSupportedEfforts(model).includes(Effort.Persistent)) return 0;
+		let count = 0;
+		for (const control of this.#controls) {
+			if (control.after > lastAnchor) break;
+			if (!matchesAnchor(control, messages)) return 0;
+			count++;
+		}
+		return count;
 	}
 
 	#project(messages: Message[], end: number, count: number): Message[] {

@@ -62,6 +62,7 @@ import type {
 	AudioContent,
 	CodexCompactionContext,
 	Context,
+	DeveloperMessage,
 	ImageContent,
 	Judge,
 	Message,
@@ -590,6 +591,7 @@ import {
 	promptTokensOf,
 	resolvePromptCacheTier,
 } from "./cache-warmer";
+import type { PersistentThinking } from "./persistent-thinking";
 import { type ObservedPromptCacheEntry, promptCacheStatus } from "./prompt-cache-status";
 import { PromptFollowUps } from "./prompt-follow-ups";
 import type { PromptCacheStatus } from "../modes/view-model/status-line/host";
@@ -1090,6 +1092,8 @@ interface TitleInput {
 
 const kPersistedSessionEntryId = Symbol("persistedSessionEntryId");
 type PersistedAssistantMessage = AssistantMessage & { [kPersistedSessionEntryId]?: string };
+
+const kEphemeralHistoryEnd = Symbol("ephemeralHistoryEnd");
 
 const INTERRUPTED_THINKING_MIN_CHARS = 60;
 const SESSION_CWD_CHANGE_REJECTED = Symbol("sessionCwdChangeRejected");
@@ -1633,6 +1637,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#lazyContextRefreshed = new Set<string>();
 	#onSseEvent: SimpleStreamOptions["onSseEvent"] | undefined;
+	readonly #persistentThinking?: PersistentThinking;
 	#sideStreamFn: StreamFn;
 	#disconnectOwnedMcpManager: (() => Promise<void>) | undefined;
 	#reloadOwnedMcpServers: (() => Promise<MCPLoadResult | undefined>) | undefined;
@@ -3058,6 +3063,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#autoTitle = config.autoTitle === true;
 		this.#showsTitle = this.#autoTitle || config.showsTitle === true;
 		this.#transformContext = config.transformContext ?? (messages => messages);
+		this.#persistentThinking = config.persistentThinking;
 		const sideStreamFn = config.sideStreamFn ?? streamSimple;
 		// Side requests over this history (native compaction, handoff) send it as
 		// the live turns do: once this session leaves other models' reasoning out,
@@ -3716,7 +3722,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					if (!isDateCwdReminderControl(live.messages[cut]!)) counted++;
 				}
 				const messages =
-					config.persistentThinking?.replayPrefix(live.messages, cut, model) ?? live.messages.slice(0, cut);
+					this.#persistentThinking?.replayPrefix(live.messages, cut, model) ?? live.messages.slice(0, cut);
 				return { ...live, messages };
 			},
 			obfuscateTextForProvider: text => this.#obfuscateTextForProvider(text),
@@ -16470,7 +16476,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const snapshot = this.#buildEphemeralSnapshot(args.promptText, history, promptImages, args.conversationKey);
 		const llmMessages = await this.convertMessagesToLlm(snapshot, args.signal, model);
 		assertEphemeralTurnReady();
-		const sideContext = await this.agent.buildSideRequestContext(llmMessages, undefined, args.signal);
+		const builtContext = await this.agent.buildSideRequestContext(llmMessages, undefined, args.signal);
+		const sideContext =
+			this.#persistentThinking?.replaySideTurn(
+				builtContext,
+				builtContext.messages.findLastIndex(message => kEphemeralHistoryEnd in message),
+				model,
+				cacheSessionId,
+			) ?? builtContext;
 		const toolHistory = sideContext.messages.some(
 			message =>
 				message.role === "toolResult" ||
@@ -16669,11 +16682,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 			}
 		}
-		const reminder: AgentMessage = {
+		// Mark the boundary explicitly: keyed side history is not all marked per-call.
+		const reminder: DeveloperMessage & { [kEphemeralHistoryEnd]: true } = {
 			role: "developer",
 			content: [{ type: "text", text: sideChannelNoToolsReminder }],
 			attribution: "agent",
 			timestamp: Date.now(),
+			[kEphemeralHistoryEnd]: true,
 		};
 		markPerCallContextMessage(reminder);
 		messages.push(reminder);
