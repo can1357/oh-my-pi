@@ -45,7 +45,9 @@ const waitSchema = type({});
  * work warms up; a back-to-back idle wait means it has nothing else to do, so
  * it takes the top window, and keeps taking it while the waits stay
  * back-to-back. The first wait also skips the floor for a job that already
- * spent its foreground window, or for a job in the top-level interactive session.
+ * spent its foreground window, for a job in the top-level interactive session,
+ * and for a reply or parent wait while no agent waits on the caller: a reply
+ * ends that wait the moment it arrives, so an early return only costs a request.
  * Every idle return re-reads the whole prompt, and each one is a
  * request. Without a known prompt-cache lifetime, the top window stays inside
  * the shortest (5-minute) prompt-cache lifetime; when the session tracks a
@@ -314,6 +316,20 @@ function skipLateRead(error: unknown, what: string): void {
 }
 
 /**
+ * Whether an agent is blocked until the caller acts (see
+ * `AgentAwaitsApi.waitersOn`). A read main does not answer in time counts as
+ * one, so the wait keeps its early return.
+ */
+function hasWaiters(messaging: WaitMessaging): boolean {
+	try {
+		return messaging.registry.awaits.waitersOn(messaging.senderId).length > 0;
+	} catch (error) {
+		skipLateRead(error, "Waiter check");
+		return true;
+	}
+}
+
+/**
  * Blocks on background jobs and services the calling agent started, or on
  * the reply to a message it sent this run, or (for a subagent) its live
  * parent's next message. Other agents' work never sustains a wait: a peer
@@ -325,8 +341,9 @@ function skipLateRead(error: unknown, what: string): void {
  * blocks on agents (subagents' jobs, the agents asked, the parent), a wait
  * holds on them in `AgentAwaits`, which their own waits and turn ends read.
  * With nothing new, a wait returns after a short first window and a long window
- * for back-to-back waits. The interactive session's job waits and jobs that have
- * already spent their foreground window start long. A job or service wait follows
+ * for back-to-back waits. The interactive session's job waits, jobs that have
+ * already spent their foreground window, and reply or parent waits while no
+ * agent waits on the caller start long. A job or service wait follows
  * `wait.idleTimeout` instead when set: one fixed window, or (`none`) no window,
  * blocking until a job or service finishes, a message arrives, or the call is
  * interrupted. A
@@ -564,7 +581,7 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			});
 		manager?.watchJobs(watchedIds);
 		const replyWait = messaging !== undefined && jobs.length === 0 && !serviceRunning;
-		const span = this.#idleSpan(replyWait, streak, jobs);
+		const span = this.#idleSpan(replyWait ? messaging : undefined, streak, jobs);
 		const serviceAbort = new AbortController();
 		const serviceLeg = serviceRunning ? waitForOwnedServiceCompletion(this.session, serviceAbort.signal) : undefined;
 		const initialReplies = replyWait ? pendingReplies(messaging) : undefined;
@@ -827,10 +844,16 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 	 * window its elapsed report promises the next wait; `undefined` when only
 	 * news ends it. A job or service wait follows `wait.idleTimeout`; a reply or
 	 * parent wait always takes the ladder, since it also ends once no agent asked
-	 * can still answer.
+	 * can still answer. A reply or parent wait starts at the top window unless an
+	 * agent waits on the caller: only then can an early return do anything but
+	 * cost a request, by handing the caller its turn to unblock that agent.
 	 */
-	#idleSpan(replyWait: boolean, streak: IdleStreak | undefined, jobs: readonly AsyncJob[]): IdleSpan | undefined {
-		const idleTimeout = replyWait ? "ladder" : waitIdleTimeout.get(this.session.settings);
+	#idleSpan(
+		replyMessaging: WaitMessaging | undefined,
+		streak: IdleStreak | undefined,
+		jobs: readonly AsyncJob[],
+	): IdleSpan | undefined {
+		const idleTimeout = replyMessaging ? "ladder" : waitIdleTimeout.get(this.session.settings);
 		if (idleTimeout === "none") return undefined;
 		if (idleTimeout !== "ladder") return { ms: idleTimeout, topMs: idleTimeout, kind: "fixed" };
 
@@ -841,7 +864,11 @@ export class WaitTool implements AgentTool<typeof waitSchema, CoordinationDetail
 			job.foregroundWindowSpent = false;
 			tookCredit = true;
 		}
-		const long = Boolean(streak) || (this.#endTurn && jobs.length > 0) || tookCredit;
+		const long =
+			Boolean(streak) ||
+			(this.#endTurn && jobs.length > 0) ||
+			tookCredit ||
+			(replyMessaging && !hasWaiters(replyMessaging));
 		const topMs = waitTopMs(this.session.getPromptCacheEntry?.());
 		return { ms: long ? topMs : WAIT_SHORT_MS, topMs, kind: long ? "long" : "short" };
 	}

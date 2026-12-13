@@ -6,6 +6,10 @@
 
 - `/precise` now auto-continues to measure or diagnose an anomaly the assistant reported but only guessed at
 
+### Changed
+
+- A `wait` for a reply or a parent's message now starts with the long window. It keeps the 5-second first window when another agent already needs the caller to act ([#22761](https://github.com/can1357/oh-my-pi/issues/22761))
+
 ### Fixed
 
 - A bash command that prints binary data such as a PNG to stdout no longer attaches tiny bogus `omp-image-*.png` images to its result ([#22744](https://github.com/can1357/oh-my-pi/issues/22744))
