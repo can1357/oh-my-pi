@@ -604,24 +604,40 @@ function stepOrder(a: number | string, b: number | string): number {
  * `2025 | Q1 2026` or `Q1 2025 | Q1 2026 | Q2 2025`) in one unit throughout (`MB/s` in every cell: rates are not
  * converted), with no `a → b` cells, beside 2 to {@link MAX_LINES} `rows` that share one scale (typical sizes
  * within {@link QUANTITY_SPREAD}× of each other: `Revenue 120` beside `Customers 4500` are metrics of their own);
- * undefined otherwise. A measure beside the steps (`Average latency`) keeps the table's other charts: `measures`
- * come with real aggregates of the steps already dropped.
+ * undefined otherwise. A step of the run among `columns` left out between the measures (`Mar` with every cell
+ * blank) is a gap the lines would bridge, so it keeps the table's other charts too. A measure beside the steps
+ * (`Average latency`) keeps the table's other charts: `measures` come with real aggregates of the steps already
+ * dropped.
  */
-function stepRun(measures: readonly TableColumn[], rows: readonly number[]): readonly TableColumn[] | undefined {
+function stepRun(
+	measures: readonly TableColumn[],
+	rows: readonly number[],
+	columns: readonly TableColumn[],
+): readonly TableColumn[] | undefined {
 	const first = measures[0];
 	if (!first || measures.length < MIN_LINE_ROWS || rows.length < 2 || rows.length > MAX_LINES) return undefined;
 	const kind = stepKind(first.header);
 	if (kind === undefined) return undefined;
 	const measure = stepMeasure(first.header, kind);
-	const run = measures.every(
-		column =>
-			stepKind(column.header) === kind &&
-			stepMeasure(column.header, kind) === measure &&
-			!column.mixed &&
-			column.arrowShare === 0 &&
-			column.dim === first.dim &&
-			column.unit === first.unit,
-	);
+	const ofRun = (column: TableColumn) =>
+		stepKind(column.header) === kind && stepMeasure(column.header, kind) === measure;
+	const last = measures.at(-1)!.index;
+	const run =
+		measures.every(
+			column =>
+				ofRun(column) &&
+				!column.mixed &&
+				column.arrowShare === 0 &&
+				column.dim === first.dim &&
+				column.unit === first.unit,
+		) &&
+		!columns.some(
+			column =>
+				column.index > first.index &&
+				column.index < last &&
+				ofRun(column) &&
+				!measures.some(step => step.index === column.index),
+		);
 	// Steps run forward in time: `Q1 2025 | Q1 2026 | Q2 2025` would join two years' quarters out of order, and a step
 	// with no position cannot show it is in order. Months, quarters or halves that write no year may wrap once into
 	// the next (`Nov | Dec | Jan | Feb`).
@@ -1195,10 +1211,11 @@ function guessShape(table: TableAnalysis): ChartPlan | undefined {
 	// Ordered steps across the columns (`Q1 | Q2 | Q3 | Q4`, `Jan | Feb | …`, `2023 | 2024 | …`) of one quantity
 	// beside a few named rows that are not an axis themselves: each row is a line through them in a color of its
 	// own, where a heatmap's one hue or bars grouped by step hid each row's trend. Rows a status column badges
-	// (`PASS`/`FAIL`) or a `Total` row sums keep a chart of the rows, where the badges and the total have a place.
-	const steps = label && !order && table.totals.length === 0 ? stepRun(measures, rows) : undefined;
+	// (`PASS`/`FAIL`), a focused row (`**North**`) or a `Total` row sums keep a chart of the rows, where the badges,
+	// the highlight and the total have a place.
+	const steps = label && !order && table.totals.length === 0 ? stepRun(measures, rows, table.columns) : undefined;
 	const line = steps && plan("line", steps, true);
-	if (line && guessStatus(table, line) === undefined) return line;
+	if (line && guessStatus(table, line) === undefined && guessFocus(table, label).length === 0) return line;
 	if (order === "temporal" && calendarRows(rows, label, measures)) return plan("calendar", measures);
 	if (order && rows.length >= MIN_LINE_ROWS) {
 		const lead = measures[0]!.dim;
@@ -1924,7 +1941,11 @@ function assembleChart(table: TableAnalysis, plan: ChartPlan): ChartSpec | undef
 		if (!plan.series.every(index => stepKind(table.columns[index]?.header ?? "") !== undefined))
 			return buildChart(table, { ...plan, kind: "grouped" });
 		const steps = plan.series.map(index => table.columns[index]).filter(column => column !== undefined);
-		return buildChart(table, { ...plan, kind: stepRun(steps, table.rows) ? "line" : "multiples", transpose: true });
+		return buildChart(table, {
+			...plan,
+			kind: stepRun(steps, table.rows, table.columns) ? "line" : "multiples",
+			transpose: true,
+		});
 	}
 	// A few named alternatives still show a tradeoff; an unnamed cloud needs enough points to show a pattern.
 	const minScatter = label?.role === "label" ? MIN_TRADEOFF_ROWS : MIN_SCATTER_ROWS;

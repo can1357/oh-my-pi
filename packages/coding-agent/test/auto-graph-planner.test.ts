@@ -185,9 +185,20 @@ describe("local guess", () => {
 		const yearFirst = ["Q1", "Q2", "Q3", "Q4"].map(quarter => `2026 ${quarter} Revenue`);
 		expect(lines(["Region", ...yearFirst], sales)).toBe(true);
 		expect(lines(["Region", yearFirst[0]!, yearFirst[2]!, yearFirst[1]!, yearFirst[3]!], sales)).toBe(false);
+		const months = ["Jan", "Feb", "Mar", "Apr", "May"];
+		const blankMarch = [
+			["North", "100", "120", "", "200", "220"],
+			["South", "90", "110", "", "180", "200"],
+		];
+		expect(lines(["Region", ...months], blankMarch)).toBe(false);
+		const filledMarch = [
+			["North", "100", "120", "160", "200", "220"],
+			["South", "90", "110", "140", "180", "200"],
+		];
+		expect(lines(["Region", ...months], filledMarch)).toBe(true);
 	});
 
-	it("keeps rows a status column badges in a chart of the rows", () => {
+	it("keeps rows a status column badges or a focus highlights in a chart of the rows", () => {
 		const products = [
 			["Widgets", "12", "14", "13", "16"],
 			["Gadgets", "8", "9", "11", "10"],
@@ -205,6 +216,13 @@ describe("local guess", () => {
 		expect([...new Set(spec.status)].sort()).toEqual(["bad", "good"]);
 		const plain = planChart(analyzeTable(["Product", ...quarters], products));
 		expect(plain?.kind === "line" && plain.transpose).toBe(true);
+		const focusedTable = analyzeTable(
+			["Product", ...quarters],
+			products.map(([name, ...values], at) => [at === 0 ? `**${name}**` : name!, ...values]),
+		);
+		const focused = buildChart(focusedTable, planChart(focusedTable)!)!;
+		expect(focused.kind === "line" && focused.transposed).toBe(false);
+		expect(focused.annotations?.some(mark => mark.kind === "highlight")).toBe(true);
 	});
 
 	it("states no factor for a period line that changes sign", () => {
