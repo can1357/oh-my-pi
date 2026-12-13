@@ -160,7 +160,7 @@ interface ActiveStep {
 	done: PromiseWithResolvers<void>;
 	interrupted: PromiseWithResolvers<never>;
 	controller: AbortController;
-	aborted: boolean;
+	aborting?: PromiseWithResolvers<void>;
 }
 
 interface PendingCall {
@@ -255,6 +255,12 @@ export class AgyHost implements ProviderSessionState {
 
 	/** Emit one assistant step, parking at a tool call or finishing at the ACP turn end. */
 	async step(model: Model, context: Context, options: AgyStepOptions, writer: StepWriter): Promise<void> {
+		options.signal?.throwIfAborted();
+		// The agent can continue after its own abort race, before ACP has acknowledged cancellation.
+		if (this.#step?.aborting) {
+			await this.#step.aborting.promise;
+			options.signal?.throwIfAborted();
+		}
 		if (this.#step) throw new Error("Antigravity CLI is already running a request for this session");
 		this.#cancelIdleStop();
 		const step: ActiveStep = {
@@ -263,19 +269,18 @@ export class AgyHost implements ProviderSessionState {
 			done: Promise.withResolvers<void>(),
 			interrupted: Promise.withResolvers<never>(),
 			controller: new AbortController(),
-			aborted: false,
 		};
 		step.done.promise.catch(() => undefined);
 		step.interrupted.promise.catch(() => undefined);
 		this.#step = step;
+		let phase: "preflight" | "setup" | "prompt" = "preflight";
 		const onAbort = () => {
-			step.aborted = true;
-			this.#fail(new Error("Request was aborted"));
+			if (step.writer.done) return;
+			step.aborting = Promise.withResolvers<void>();
+			interruptStep(step, new Error("Request was aborted"));
 		};
 		options.signal?.addEventListener("abort", onAbort, { once: true });
 		try {
-			if (options.signal?.aborted) onAbort();
-			step.controller.signal.throwIfAborted();
 			const cwd = options.cwd ?? process.cwd();
 			const tools = (context.tools ?? []).map(toMcpTool);
 			const toolsKey = stableStringifyJson(tools);
@@ -298,6 +303,23 @@ export class AgyHost implements ProviderSessionState {
 			) {
 				plan = planTurn(context.messages, undefined);
 			}
+			let replay = plan.kind === "resume" ? undefined : prepareReplay(plan.replay);
+			let loadId: string | undefined;
+			if (plan.kind === "restore") {
+				try {
+					loadId = forkConversation(this.#geminiDir, plan.conversationId, plan.checkpoint, plan.digest);
+				} catch {
+					logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript");
+				}
+				if (loadId) {
+					this.#ownedConversations.add(loadId);
+				} else {
+					plan = { kind: "fresh", replay: [...context.messages] };
+					replay = prepareReplay(plan.replay);
+				}
+			}
+
+			phase = "setup";
 			if (plan.kind !== "resume") await this.#setup(this.#abandonTurn());
 			if (!this.#process || processMoves || credentialChanged) {
 				// A credential-only restart can load the same native conversation once its prompt settles.
@@ -308,22 +330,10 @@ export class AgyHost implements ProviderSessionState {
 				}
 				await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
 			}
-			let loadId: string | undefined;
 			if (plan.kind === "resume") {
 				const conversation = this.#conversation;
 				if (!conversation) throw new Error("Antigravity CLI conversation was lost");
 				if (!conversation.loaded || conversation.systemKey !== systemKey) loadId = conversation.id;
-			} else if (plan.kind === "restore") {
-				let forkId: string | undefined;
-				try {
-					forkId = forkConversation(this.#geminiDir, plan.conversationId, plan.checkpoint, plan.digest);
-				} catch {
-					logger.debug("Antigravity CLI checkpoint unavailable; replaying the supplied transcript");
-				}
-				if (forkId) {
-					this.#ownedConversations.add(forkId);
-					loadId = forkId;
-				} else plan = { kind: "fresh", replay: [...context.messages] };
 			}
 			if (loadId) {
 				try {
@@ -332,11 +342,11 @@ export class AgyHost implements ProviderSessionState {
 					if (step.controller.signal.aborted) throw error;
 					// A store can outlive an incompatible native CLI version. Do not reuse a partial load.
 					this.#stopProcess();
-					await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
 					plan = { kind: "fresh", replay: [...context.messages] };
+					replay = prepareReplay(plan.replay);
+					await this.#startProcess(tools, toolsKey, cwd, step, options.credentialVersion);
 				}
 			}
-			const replay = plan.kind === "resume" ? undefined : replayPrompt(plan.replay);
 			if (plan.kind === "fresh") {
 				await this.#setup(this.#unloadConversation());
 				const created = await this.#setup(
@@ -391,17 +401,33 @@ export class AgyHost implements ProviderSessionState {
 					}
 				}
 			} else {
-				if (!replay?.length) throw new Error("Antigravity CLI has nothing new to send for this request");
+				if (!replay) throw new Error("Antigravity CLI replay was not prepared");
 				this.#prompt(model.id, replay);
 			}
+			phase = "prompt";
 			await step.done.promise;
 		} catch (error) {
-			this.#fail(error);
-			throw step.aborted ? new Error("Request was aborted") : mapAgyError(error);
+			if (step.aborting && phase === "prompt" && this.#turn) {
+				const process = this.#process;
+				try {
+					await this.#cancelTurn();
+					if (this.#process === process) {
+						this.#held = undefined;
+						// Only the delivered inputs are committed; the interrupted assistant output is not.
+						this.#ledger = { entries: ledgerEntries(step.messages), interrupted: true };
+					}
+				} catch (error) {
+					this.#fail(error);
+				}
+			} else if (phase !== "preflight") {
+				this.#fail(error);
+			}
+			throw step.aborting ? new Error("Request was aborted") : mapAgyError(error);
 		} finally {
 			options.signal?.removeEventListener("abort", onAbort);
 			if (this.#step === step) this.#step = undefined;
 			this.#armIdleStop();
+			step.aborting?.resolve();
 		}
 	}
 
@@ -429,12 +455,14 @@ export class AgyHost implements ProviderSessionState {
 	async #setup<T>(operation: Promise<T>): Promise<T> {
 		const step = this.#step;
 		if (!step) throw new Error("Antigravity CLI request ended during setup");
-		return withTimeout(
+		const result = await withTimeout(
 			Promise.race([operation, step.interrupted.promise]),
 			this.#options.startupTimeoutMs,
 			"Antigravity CLI setup timed out",
 			this.#options.schedule,
 		);
+		step.controller.signal.throwIfAborted();
+		return result;
 	}
 
 	#requireProcess(): AgyProcess {
@@ -715,6 +743,7 @@ export class AgyHost implements ProviderSessionState {
 		if (!turn) return Promise.resolve();
 		if (turn.cancellation) return turn.cancellation;
 		turn.cancelling = true;
+		for (const waiter of this.#announcementWaiters) waiter.finish(false);
 		turn.cancellation = (async () => {
 			const connection = this.#requireProcess().connection;
 			const [, response] = await withTimeout(
@@ -752,6 +781,8 @@ export class AgyHost implements ProviderSessionState {
 	async #onToolCall(token: object, name: string, args: unknown, callerId: string | undefined): Promise<McpToolOutput> {
 		const agy = this.#process;
 		if (!agy || agy.token !== token) return errorOutput("Tool call belongs to a stopped process.");
+		const turn = this.#turn;
+		if (turn?.cancelling || this.#step?.aborting) return cancelledToolCall();
 		const tool = agy.tools.get(name);
 		if (!tool) {
 			const shownName = name.slice(0, MAX_DIAGNOSTIC_TOOL_NAME);
@@ -760,7 +791,8 @@ export class AgyHost implements ProviderSessionState {
 		}
 		const announced = await this.#awaitAnnouncement(name);
 		const step = this.#step;
-		const live = step && !step.writer.done && !step.aborted ? step : undefined;
+		if (turn?.cancelling || step?.aborting) return cancelledToolCall();
+		const live = step && !step.writer.done ? step : undefined;
 		const conversationId = this.#conversation?.id;
 		if (
 			!announced ||
@@ -839,10 +871,16 @@ export class AgyHost implements ProviderSessionState {
 	}
 
 	#onUpdate(notification: SessionNotification): void {
-		if (this.#loading || !this.#turn || notification.sessionId !== this.#conversation?.id || this.#turn.cancelling)
+		if (
+			this.#loading ||
+			!this.#turn ||
+			notification.sessionId !== this.#conversation?.id ||
+			this.#turn.cancelling ||
+			this.#step?.aborting
+		)
 			return;
 		const update = notification.update;
-		const writer = this.#step?.aborted ? undefined : this.#step?.writer;
+		const writer = this.#step?.writer;
 		switch (update.sessionUpdate) {
 			case "agent_message_chunk":
 			case "agent_thought_chunk": {
@@ -906,7 +944,7 @@ export class AgyHost implements ProviderSessionState {
 	}
 
 	#turnEnded(turn: Turn, response: PromptResponse): void {
-		if (this.#turn !== turn || turn.cancelling) return;
+		if (this.#turn !== turn || turn.cancelling || this.#step?.aborting) return;
 		this.#turn = undefined;
 		const step = this.#step;
 		if (!step || step.writer.done || this.#pending) {
@@ -956,13 +994,25 @@ export class AgyHost implements ProviderSessionState {
 	#fail(error: unknown): void {
 		this.#ledger = undefined;
 		const step = this.#step;
-		if (step) {
-			step.controller.abort(error);
-			step.interrupted.reject(error);
-			step.done.reject(error);
-		}
+		if (step) interruptStep(step, error);
 		this.#stopProcess();
 	}
+}
+
+function interruptStep(step: ActiveStep, error: unknown): void {
+	step.controller.abort(error);
+	step.interrupted.reject(error);
+	step.done.reject(error);
+}
+
+function prepareReplay(messages: readonly Message[]): ContentBlock[] {
+	const replay = replayPrompt(messages);
+	if (replay.length === 0) throw new Error("Antigravity CLI has nothing new to send for this request");
+	return replay;
+}
+
+function cancelledToolCall(): McpToolOutput {
+	return errorOutput("Tool call cancelled; no execution occurred.");
 }
 
 interface UnreportedUsage {

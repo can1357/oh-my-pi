@@ -135,7 +135,27 @@ it("rejects an oversized UTF-8 replay before starting a new conversation", async
 		await expect(harness.step([user("earlier request"), history, user("latest request")], host)).rejects.toThrow(
 			/Antigravity CLI conversation replay.*byte limit.*prompt was not sent/,
 		);
-		expect(harness.sessions).toEqual([]);
+		expect(harness.transports).toEqual([]);
+	} finally {
+		host.close();
+		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+	}
+});
+
+it("keeps a live conversation usable after rejecting an oversized replay", async () => {
+	const harness = new Harness();
+	const host = new AgyHost(harness.geminiDir, {
+		schedule: harness.schedule,
+		startTransport: harness.startTransport,
+	});
+	try {
+		const first = user("original request");
+		const reply = await harness.step([first], host);
+		await expect(harness.step([user("x".repeat(150_000))], host)).rejects.toThrow(/prompt was not sent/);
+
+		await harness.step([first, reply.output, user("continue the original conversation")], host);
+		expect(harness.sessions).toHaveLength(1);
+		expect(harness.transports[0].closed).toBe(false);
 	} finally {
 		host.close();
 		fs.rmSync(harness.geminiDir, { recursive: true, force: true });
@@ -296,7 +316,7 @@ describe("AgyHost sibling tool calls", () => {
 	});
 });
 
-describe("AgyHost usage of prompts that end without a live step", () => {
+describe("AgyHost prompt lifecycle", () => {
 	// Totals agy 1.5.29 reported for a cancelled two-call prompt and for a later one-call prompt.
 	const EARLIER: AgyUsage = {
 		inputTokens: 4_349,
@@ -470,6 +490,123 @@ describe("AgyHost usage of prompts that end without a live step", () => {
 			expect(last.output.stopReason).toBe("stop");
 			expect(last.output.usage).toMatchObject({ input: 995, output: 823, cacheRead: 34_492, totalTokens: 36_310 });
 		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("resumes a checkpoint-free tool chain after aborting its streamed reply", async () => {
+		const harness = new Harness();
+		const streaming = Promise.withResolvers<void>();
+		const sent: string[][] = [];
+		const controller = new AbortController();
+		const host = new AgyHost(harness.geminiDir, {
+			schedule: harness.schedule,
+			startTransport: options => {
+				const connection = scriptedConnection(harness, [
+					async (sessionId, cancelled) => {
+						for (const file of ["a", "b"]) {
+							announce(options, sessionId, file);
+							await options.onCall("read", { path: file }, sessionId);
+						}
+						harness.emitText(options, sessionId, "interrupted reply");
+						streaming.resolve();
+						await cancelled;
+						const late = await options.onCall("read", { path: "not executed" }, sessionId);
+						expect(late.isError).toBe(true);
+						return { stopReason: "cancelled" };
+					},
+					async sessionId => {
+						harness.emitText(options, sessionId, "corrected reply");
+						return { stopReason: "end_turn" };
+					},
+				]);
+				const transport = new FakeTransport({
+					...connection,
+					prompt: params => {
+						sent.push(params.prompt.flatMap(block => (block.type === "text" ? [block.text] : [])));
+						return connection.prompt(params);
+					},
+				});
+				harness.transports.push(transport);
+				return Promise.resolve(transport);
+			},
+		});
+		try {
+			const messages: Message[] = [user("read a and b: " + "x".repeat(149_000))];
+			for (const text of ["A", "B"]) {
+				const parked = await step(host, messages, harness.model);
+				messages.push(parked.output, readResult(parked, text.repeat(700)));
+			}
+			const writer = harness.writer();
+			const running = host.step(
+				harness.model,
+				{ messages, tools: [READ_TOOL] },
+				{ signal: controller.signal },
+				writer,
+			);
+			void running.catch(() => undefined);
+			await streaming.promise;
+			controller.abort();
+			await expect(running).rejects.toThrow("Request was aborted");
+
+			messages.push({ ...writer.output, stopReason: "aborted" }, user("continue with the reminder"));
+			const corrected = await step(host, messages, harness.model);
+			expect(corrected.output.content).toEqual([{ type: "text", text: "corrected reply" }]);
+			expect(sent.slice(1)).toEqual([["continue with the reminder"]]);
+			expect(harness.sessions).toHaveLength(1);
+			expect(harness.transports[0].closed).toBe(false);
+		} finally {
+			host.close();
+			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
+		}
+	});
+
+	it("restarts on a concurrent retry when ACP does not acknowledge the abort", async () => {
+		const harness = new Harness();
+		const streaming = Promise.withResolvers<void>();
+		const cancelSent = Promise.withResolvers<void>();
+		const acknowledgement = Promise.withResolvers<PromptResponse>();
+		const controller = new AbortController();
+		const cancelTimeoutMs = 1_000;
+		const host = new AgyHost(harness.geminiDir, {
+			cancelTimeoutMs,
+			schedule: harness.schedule,
+			startTransport: options => {
+				if (harness.transports.length > 0) return harness.startTransport(options);
+				const connection = scriptedConnection(harness, [
+					async (sessionId, cancelled) => {
+						harness.emitText(options, sessionId, "interrupted reply");
+						streaming.resolve();
+						await cancelled;
+						cancelSent.resolve();
+						return acknowledgement.promise;
+					},
+				]);
+				const transport = new FakeTransport(connection);
+				harness.transports.push(transport);
+				return Promise.resolve(transport);
+			},
+		});
+		try {
+			const messages = [user("first request")];
+			const running = host.step(harness.model, { messages }, { signal: controller.signal }, harness.writer());
+			void running.catch(() => undefined);
+			await streaming.promise;
+			controller.abort();
+			const retry = harness.step([...messages, user("retry")], host);
+			void retry.catch(() => undefined);
+			await cancelSent.promise;
+			expect(harness.transports[0].closed).toBe(false);
+			const timeout = harness.timers.find(timer => timer.delayMs === cancelTimeoutMs && !timer.cancelled);
+			timeout!.callback();
+
+			await expect(running).rejects.toThrow("Request was aborted");
+			expect((await retry).output.content).toEqual([{ type: "text", text: "ok" }]);
+			expect(harness.transports[0].closed).toBe(true);
+			expect(harness.sessions).toHaveLength(2);
+		} finally {
+			acknowledgement.resolve({ stopReason: "cancelled" });
 			host.close();
 			fs.rmSync(harness.geminiDir, { recursive: true, force: true });
 		}

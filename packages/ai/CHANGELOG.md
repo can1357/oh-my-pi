@@ -5,6 +5,7 @@
 ### Fixed
 
 - A transient error carrying `x-should-retry: false` now goes straight to the fallback chain (or ends the turn) instead of being retried on the same model ([#22735](https://github.com/can1357/oh-my-pi/issues/22735))
+- Antigravity CLI keeps the live conversation after an acknowledged cancellation or an oversized replay rejection, so a TTSR retry can continue without replaying the full tool history ([#22791](https://github.com/can1357/oh-my-pi/issues/22791)).
 
 ## [19.6.0] - 2026-12-12
 

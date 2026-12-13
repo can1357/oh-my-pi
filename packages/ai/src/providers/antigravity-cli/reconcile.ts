@@ -39,6 +39,8 @@ export interface LedgerEntry {
 export interface Ledger {
 	entries: LedgerEntry[];
 	pendingToolCallId?: string;
+	/** A cancelled ACP prompt may leave a local-only aborted assistant immediately after this prefix. */
+	interrupted?: true;
 }
 
 /** New user-side input for agy. */
@@ -62,7 +64,18 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 		messages.length > ledger.entries.length &&
 		ledger.entries.every((entry, index) => holds(entry, messages[index]!))
 	) {
-		const tail = messages.slice(ledger.entries.length);
+		let start = ledger.entries.length;
+		const interrupted = messages[start];
+		if (
+			ledger.interrupted &&
+			interrupted?.role === "assistant" &&
+			interrupted.api === "antigravity-acp" &&
+			interrupted.stopReason === "aborted" &&
+			!interrupted.content.some(part => part.type === "toolCall")
+		) {
+			start++;
+		}
+		const tail = messages.slice(start);
 		const first = tail[0];
 		const toolResult =
 			ledger.pendingToolCallId !== undefined &&
@@ -71,7 +84,7 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 				? first
 				: undefined;
 		const input = toolResult ? tail.slice(1) : tail;
-		if ((ledger.pendingToolCallId === undefined || toolResult) && input.every(isInputMessage)) {
+		if (tail.length > 0 && (ledger.pendingToolCallId === undefined || toolResult) && input.every(isInputMessage)) {
 			return { kind: "resume", toolResult, input };
 		}
 	}
