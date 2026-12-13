@@ -445,8 +445,8 @@ describe("AgentLifecycleManager", () => {
 	});
 
 	// An isolation run that finishes while its agent is released asks `has()` whether the workspace cleanup is the
-	// release hook's; answering false before the hook starts let the run delete the workspace the hook captures.
-	it("keeps an agent adopted until its release hook starts, through its session's own unregister and a second release", async () => {
+	// release hook's; answering false before the hook ran let the run delete the workspace the hook captures.
+	it("keeps an agent adopted until its release hook settles, through its session's own unregister and a second release", async () => {
 		const stub = gatedSessionStub();
 		const ref = registerIdleSub("Hooked-Sub", stub.session);
 		let adoptedAtHook: boolean | undefined;
@@ -463,24 +463,73 @@ describe("AgentLifecycleManager", () => {
 		expect(lifecycle.has("Hooked-Sub")).toBe(true);
 
 		stub.finish.resolve();
-		await Promise.all([first, second]);
+		expect(await second).toBe(false);
+		await first;
 		expect(onRelease).toHaveBeenCalledTimes(1);
 		expect(stub.disposeCalls()).toBe(1);
-		expect(adoptedAtHook).toBe(false);
+		expect(adoptedAtHook).toBe(true);
 		expect(lifecycle.has("Hooked-Sub")).toBe(false);
 	});
 
-	it("keeps an agent adopted after dispose began until the release its adopt starts reaches the hook", async () => {
+	it("a cold revive that fails while its agent is killed does not put the adoption back", async () => {
+		const manager = new AgentLifecycleManager(registry);
+		const warm = makeSessionStub();
+		const hookGate = Promise.withResolvers<void>();
+		const onRelease = vi.fn(() => hookGate.promise);
+		const warmReviver = async () => warm.session;
+		const ref = registerIdleSub("Cold-Sub", warm.session);
+		manager.adopt("Cold-Sub", { idleTtlMs: 0, revive: warmReviver, onRelease }, ref);
+		registry.detachSession("Cold-Sub", ref);
+		registry.setStatus("Cold-Sub", "parked", ref);
+		manager.forgetReviver("Cold-Sub", warmReviver);
+		const reviving = Promise.withResolvers<void>();
+		const fail = Promise.withResolvers<void>();
+		manager.setPersistedSubagentReviverFactory(
+			async () => async () => {
+				reviving.resolve();
+				await fail.promise;
+				throw new Error("revive failed");
+			},
+			() => 0,
+		);
+
+		const live = manager.ensureLive("Cold-Sub").catch((error: unknown) => error);
+		await reviving.promise;
+		// A kill keeps the ref registered, so no `removed` event drops an adoption put back by mistake.
+		const released = manager.release("Cold-Sub", undefined, { tombstone: true });
+		fail.resolve();
+		expect(await live).toBeInstanceOf(Error);
+		hookGate.resolve();
+		await released;
+		expect(onRelease).toHaveBeenCalledTimes(1);
+		expect(manager.has("Cold-Sub")).toBe(false);
+	});
+
+	it("keeps an agent adopted after dispose began until the release its adopt starts has run the hook", async () => {
 		const stub = gatedSessionStub();
-		const hookRan = Promise.withResolvers<void>();
+		const hookStarted = Promise.withResolvers<void>();
+		const hookGate = Promise.withResolvers<void>();
 		await lifecycle.dispose(Date.now() + 30_000);
 		const ref = registerIdleSub("Late-Iso-Sub", stub.session);
-		lifecycle.adopt("Late-Iso-Sub", { idleTtlMs: 0, onRelease: async () => hookRan.resolve() }, ref);
+		lifecycle.adopt(
+			"Late-Iso-Sub",
+			{
+				idleTtlMs: 0,
+				onRelease: () => {
+					hookStarted.resolve();
+					return hookGate.promise;
+				},
+			},
+			ref,
+		);
 
 		await stub.disposing.promise;
 		expect(lifecycle.has("Late-Iso-Sub")).toBe(true);
 		stub.finish.resolve();
-		await hookRan.promise;
+		await hookStarted.promise;
+		expect(lifecycle.has("Late-Iso-Sub")).toBe(true);
+		hookGate.resolve();
+		await flushAsync();
 		expect(lifecycle.has("Late-Iso-Sub")).toBe(false);
 	});
 

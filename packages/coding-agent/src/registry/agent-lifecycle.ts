@@ -126,10 +126,13 @@ interface AdoptedAgent {
 	onReviverDropped?: () => void;
 	timer?: NodeJS.Timeout;
 	/**
-	 * Set while a release that will call {@link onRelease} has not called it yet. The adoption stays in the
-	 * map so {@link AgentLifecycleApi.has} keeps answering true: an isolation run still finishing decides from
-	 * it whether its workspace cleanup is the hook's, and must not delete the workspace before the hook
-	 * captures it. Everything else treats the agent as no longer adopted.
+	 * Set from the start of a release that calls {@link onRelease} until that hook settles. The adoption stays in
+	 * the map so {@link AgentLifecycleApi.has} keeps answering true: an isolation run still finishing decides from
+	 * it whether its workspace cleanup is the hook's, and must not delete the workspace before the hook captures
+	 * it. A worker asks across the thread link, where the answer can overtake the hook's call, so the answer
+	 * holds until the hook is done, not only until it starts. The manager's own paths treat the agent as no
+	 * longer adopted; readers of `has()` see it as adopted and being released (an IRC send gates through
+	 * {@link AgentLifecycleApi.ensureLive}, which refuses it).
 	 */
 	releasing?: true;
 }
@@ -730,7 +733,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 			// A failed cold revive (stale ctx, missing cwd, bad MCP) must not leave a
 			// poisoned reviver stuck in #adopted — drop it so a later ensureLive
 			// rebuilds via the factory (which may have fresher context by then).
-			if (coldAdopted && this.#adopted.get(id) === adoption) {
+			// A release that started meanwhile owns the entry and its hook.
+			if (coldAdopted && this.#adopted.get(id) === adoption && !adoption.releasing) {
 				if (prior) this.#adopted.set(id, prior);
 				else this.#adopted.delete(id);
 			}
@@ -758,8 +762,11 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		const current = this.#registry.get(id);
 		const currentMatches =
 			current && (expected === undefined || current === expected || current.session === expected);
+		// An adoption another release is ending is that release's: a second one would only find its ref gone.
 		const adoptedMatches =
-			adopted && (expected === undefined || adopted.ref === expected || adopted.ref.session === expected);
+			adopted &&
+			!adopted.releasing &&
+			(expected === undefined || adopted.ref === expected || adopted.ref.session === expected);
 		const ref = currentMatches ? current : adoptedMatches ? adopted.ref : undefined;
 		if (!ref) return false;
 
@@ -835,7 +842,6 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					logger.warn("AgentLifecycleManager.release: session dispose failed", { id, error: String(error) });
 				}
 			}
-			if (onRelease && this.#adopted.get(id) === owned) this.#adopted.delete(id);
 			try {
 				await onRelease?.(this.#teardown.signal);
 			} catch (error) {
@@ -844,6 +850,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					error: String(error),
 				});
 			}
+			if (onRelease && this.#adopted.get(id) === owned) this.#adopted.delete(id);
 		}
 		if (!options?.tombstone) this.#registry.unregister(id, ref);
 	}
