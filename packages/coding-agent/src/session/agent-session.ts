@@ -14985,7 +14985,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/**
 	 * Extend `entryId` through its batch's tool results on the selected branch, never
 	 * beyond the active leaf ({@link fork}, {@link navigateTree} onto a non-user entry).
-	 * Off that branch, follow only a unique continuation. Bookkeeping entries are kept
+	 * Off that branch no answer is authoritative: follow the newest recorded result rather
+	 * than replay answered calls as unanswered. Bookkeeping entries are kept
 	 * only when a later matching result follows them.
 	 */
 	#resolveCutLeaf(entryId: string): string {
@@ -15015,13 +15016,19 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let leafId = entryId;
 		let cursor = entryId;
 		while (pending.size > 0) {
-			// The active path, including its leaf, is authoritative. For an off-path
-			// target only a unique continuation is known: never pick a sibling answer.
+			// The active path, including its leaf, is authoritative: never pick a sibling
+			// answer there. Off it, the newest result beats replaying calls as unanswered.
 			let next: SessionEntry | undefined;
 			if (onActivePath) next = active[index++];
 			else {
 				const children = this.sessionManager.getChildren(cursor);
-				if (children.length === 1) next = children[0];
+				next =
+					children.findLast(
+						child =>
+							child.type === "message" &&
+							child.message.role === "toolResult" &&
+							pending.has(child.message.toolCallId),
+					) ?? (children.length === 1 ? children[0] : undefined);
 			}
 			if (!next) break;
 			if (next.type === "message") {

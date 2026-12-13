@@ -59,7 +59,7 @@ it("lands a picked tool-call message past the results its batch recorded", async
 	}
 });
 
-it("lands an off-branch tool-call pick on the batch itself when sibling results diverge", async () => {
+it("lands an off-branch tool-call pick on the newest answer when sibling results diverge", async () => {
 	const ctx = await createTestSession({ inMemory: true });
 	try {
 		const { session, sessionManager } = ctx;
@@ -80,14 +80,14 @@ it("lands an off-branch tool-call pick on the batch itself when sibling results 
 			});
 		answer("first sibling");
 		sessionManager.branch(batch);
-		answer("second sibling");
+		const newest = answer("second sibling");
 		// Move active leaf onto a separate branch so `batch` is off the active path.
 		sessionManager.branch(root);
 		sessionManager.appendMessage(assistantMsg("active branch reply"));
 
 		expect(await session.navigateTree(batch)).toMatchObject({ cancelled: false });
 
-		expect(sessionManager.getLeafId()).toBe(batch);
+		expect(sessionManager.getLeafId()).toBe(newest);
 	} finally {
 		await ctx.cleanup();
 	}
