@@ -9,7 +9,7 @@ fn main() {
 	napi_build::setup();
 	build_syntax_set();
 	build_oauth_callback_helper();
-	if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+	if matches!(env::var("CARGO_CFG_TARGET_OS").as_deref(), Ok("linux" | "android")) {
 		// Bind references to the addon's own exports (src/bundled_libc.rs, the
 		// wasm C API) within it. Bazel builds hide those exports instead
 		// (BUILD.bazel's :exports_map), which a cargo link cannot: GNU ld

@@ -24,6 +24,8 @@ pub enum AxHandle {
 	Uia(uiautomation::UIElement, Option<Box<[i32]>>),
 	#[cfg(target_os = "linux")]
 	AtSpi(atspi::ObjectRefOwned),
+	#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", test)))]
+	Unsupported,
 	#[cfg(test)]
 	Test(u64),
 	/// A test element without an identity, like a UIA element whose
@@ -44,6 +46,8 @@ impl AxHandle {
 			Self::Uia(_, runtime_id) => runtime_id.is_some(),
 			#[cfg(target_os = "linux")]
 			Self::AtSpi(_) => true,
+			#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", test)))]
+			Self::Unsupported => false,
 			#[cfg(test)]
 			Self::Test(_) => true,
 			#[cfg(test)]
@@ -64,6 +68,8 @@ impl PartialEq for AxHandle {
 			(Self::Uia(_, a), Self::Uia(_, b)) => a == b,
 			#[cfg(target_os = "linux")]
 			(Self::AtSpi(a), Self::AtSpi(b)) => a == b,
+			#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", test)))]
+			(Self::Unsupported, Self::Unsupported) => false,
 			#[cfg(test)]
 			(Self::Test(a), Self::Test(b)) => a == b,
 			#[cfg(test)]
@@ -85,6 +91,8 @@ impl Hash for AxHandle {
 			Self::Uia(_, runtime_id) => runtime_id.hash(state),
 			#[cfg(target_os = "linux")]
 			Self::AtSpi(object) => object.hash(state),
+			#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux", test)))]
+			Self::Unsupported => {},
 			#[cfg(test)]
 			Self::Test(id) => id.hash(state),
 			#[cfg(test)]

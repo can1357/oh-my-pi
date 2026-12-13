@@ -185,7 +185,7 @@ mod ln;
 mod ls;
 #[cfg(all(
 	feature = "util.lsof",
-	any(target_os = "linux", target_os = "macos", target_os = "windows")
+	any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows")
 ))]
 mod lsof;
 #[cfg(feature = "util.mkdir")]
@@ -307,6 +307,6 @@ pub use proc_snapshot::{ProcInfo, ProcessStatus};
 /// implementation.
 #[cfg(all(
 	feature = "util.procs",
-	any(target_os = "linux", target_os = "macos", target_os = "windows")
+	any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "windows")
 ))]
 pub use proc_snapshot::sys as proc_sys;

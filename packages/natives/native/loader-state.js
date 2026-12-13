@@ -33,6 +33,7 @@ import { bindingsHaveReleaseIdentity, bindingsReleaseVersion, containsVersionSta
 const SUPPORTED_PLATFORMS = [
 	"linux-x64",
 	"linux-arm64",
+	"android-arm64",
 	"darwin-x64",
 	"darwin-arm64",
 	"win32-x64",
@@ -251,7 +252,7 @@ export function nativeCacheHolders(dir) {
 			result.stderr.length === 0 && (result.exitCode === 0 || (result.exitCode === 1 && holders.length === 0));
 		return { holders, complete };
 	}
-	if (process.platform === "linux") {
+	if (process.platform === "linux" || process.platform === "android") {
 		// dlopen closes its descriptor, but the file remains in the process's
 		// memory map until it exits. /proc escapes newline in mapped paths.
 		const prefix = `${fs.realpathSync(dir)}/`.replaceAll("\n", "\\012");

@@ -15,7 +15,7 @@ pub use omp_builtins::ProcessStatus;
 
 use crate::cancel::CancelToken;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 mod platform {
 	use std::{
 		collections::HashSet,
@@ -1615,7 +1615,7 @@ mod tests {
 	/// second `sleep 30`, so that its exit status says whether a signal
 	/// reached the `sh` itself, not only its sleep. Returns the `sh` and the
 	/// first sleep's pid.
-	#[cfg(target_os = "linux")]
+	#[cfg(any(target_os = "linux", target_os = "android"))]
 	fn sh_with_a_sleep() -> (std::process::Child, i32) {
 		use std::io::BufRead as _;
 
@@ -1638,7 +1638,7 @@ mod tests {
 	/// of the process's children then, so a kill left them running. Here
 	/// the root's thread list gives that answer while the root runs: the
 	/// walk finds the root's child by its parent, so `kill_tree` kills both.
-	#[cfg(target_os = "linux")]
+	#[cfg(any(target_os = "linux", target_os = "android"))]
 	#[test]
 	fn a_thread_list_gone_from_proc_finds_the_children_by_their_parent() {
 		let (mut root, sleep_pid) = sh_with_a_sleep();
@@ -1661,7 +1661,7 @@ mod tests {
 	}
 
 	/// The variable that lets [`a_thread_that_forked_a_sleep`] run.
-	#[cfg(target_os = "linux")]
+	#[cfg(any(target_os = "linux", target_os = "android"))]
 	const FORKING_THREAD: &str = "PI_SHELL_TEST_FORKING_THREAD";
 
 	/// A child is listed in the `children` file of the thread that forked
@@ -1672,7 +1672,7 @@ mod tests {
 	/// thread forked a `sleep`, and the read of that thread's file fails as
 	/// when the thread has exited. The walk finds the sleep by its parent,
 	/// so `kill_tree` kills both.
-	#[cfg(target_os = "linux")]
+	#[cfg(any(target_os = "linux", target_os = "android"))]
 	#[test]
 	fn a_thread_that_left_before_its_children_were_read_loses_no_child() {
 		use std::io::BufRead as _;
@@ -1722,7 +1722,7 @@ mod tests {
 	/// a second thread forks a `sleep 30`, prints its own thread id and the
 	/// sleep's pid, and waits for the sleep; the first thread waits a
 	/// minute, unless the process is killed first.
-	#[cfg(target_os = "linux")]
+	#[cfg(any(target_os = "linux", target_os = "android"))]
 	#[test]
 	#[ignore = "spawned by a_thread_that_left_before_its_children_were_read_loses_no_child"]
 	fn a_thread_that_forked_a_sleep() {

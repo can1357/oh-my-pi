@@ -675,6 +675,8 @@ type EscapeMonitor = macos::EscapeMonitor;
 type EscapeMonitor = linux::EscapeMonitor;
 #[cfg(windows)]
 type EscapeMonitor = windows::EscapeMonitor;
+#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+type EscapeMonitor = ();
 
 /// The kernel owner lives on its own thread: Windows mutex release must happen
 /// on the same thread that acquired it, even when the session is disposed from
@@ -686,6 +688,8 @@ struct ControlLease {
 	_escape: Option<windows::EscapeMonitor>,
 	#[cfg(target_os = "linux")]
 	_escape: Option<linux::EscapeMonitor>,
+	#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+	_escape: Option<()>,
 	_kernel: KernelOwner,
 	running: AtomicBool,
 }
@@ -751,6 +755,8 @@ impl ControlLease {
 			_escape: Some(escape),
 			#[cfg(target_os = "linux")]
 			_escape: escape,
+			#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+			_escape: None,
 			_kernel: kernel,
 			running: AtomicBool::new(false),
 		})
@@ -775,6 +781,11 @@ impl ControlLease {
 	#[cfg(target_os = "linux")]
 	fn escape_monitor(source: &CancellationSource) -> CoreResult<Option<EscapeMonitor>> {
 		linux::EscapeMonitor::start(EmergencyStop(Arc::downgrade(&source.0)))
+	}
+
+	#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+	fn escape_monitor(_source: &CancellationSource) -> CoreResult<Option<EscapeMonitor>> {
+		Ok(None)
 	}
 }
 

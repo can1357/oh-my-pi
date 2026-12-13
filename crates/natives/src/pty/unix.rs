@@ -51,9 +51,9 @@ pub(super) fn spawn(slave: OwnedFd, spawn: &Spawn<'_>) -> io::Result<Child> {
 			if libc::setsid() == -1 {
 				return Err(io::Error::last_os_error());
 			}
-			#[cfg(target_os = "linux")]
+			#[cfg(any(target_os = "linux", target_os = "android"))]
 			let controlling = libc::ioctl(0, libc::TIOCSCTTY, 0);
-			#[cfg(not(target_os = "linux"))]
+			#[cfg(not(any(target_os = "linux", target_os = "android")))]
 			let controlling = libc::ioctl(0, libc::c_ulong::from(libc::TIOCSCTTY), 0);
 			if controlling == -1 {
 				return Err(io::Error::last_os_error());
