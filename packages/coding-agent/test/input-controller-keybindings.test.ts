@@ -243,6 +243,16 @@ describe("InputController keybinding setup", () => {
 		expect(t.editor.text()).toBe("");
 	});
 
+	it("never enables enhanced paste with paste.enhanced off, at wiring or on resume (#22449)", () => {
+		const t = wired({ ctx: { settings: Settings.isolated({ "paste.enhanced": false }) } });
+		expect(t.fn.shell.host.driver.writeRaw).not.toHaveBeenCalledWith("\x1b[?5522h");
+		expect(t.fn.shell.host.driver.writeRaw).toHaveBeenCalledWith("\x1b[?5522l");
+		// Back from a suspend or an external program, whose handoff turned the mode off:
+		// it stays off, so the terminal's normal paste path stays in charge.
+		t.controller.enableEnhancedPaste();
+		expect(t.fn.shell.host.driver.writeRaw).not.toHaveBeenCalledWith("\x1b[?5522h");
+	});
+
 	it("attaches an image path an enhanced text paste delivers to the composer", async () => {
 		const t = createContext();
 		deliverPastesToComposer(t);

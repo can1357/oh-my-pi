@@ -6,6 +6,7 @@
 
 - Leave a model preset with `/modelpreset clear` (or the "no preset" entry of the `/modelpreset` picker): the session goes back to the configured role models and new sessions start on none ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - `/precise` now auto-continues to measure or diagnose an anomaly the assistant reported but only guessed at
+- Turn off OSC 5522 enhanced paste with `paste.enhanced: false` when the terminal's paste action fails with it (for example `Enhanced paste failed: EPERM`): the terminal then uses its normal paste path, while bracketed paste and the clipboard shortcuts keep working ([#22449](https://github.com/can1357/oh-my-pi/issues/22449))
 
 ### Changed
 
