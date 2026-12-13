@@ -359,11 +359,18 @@ function newestSubtreeServiceTier(sessionManager: SessionManager, entryId: strin
 function rejournalledTierIsStale(sessionManager: SessionManager, preserved: ServiceTierChangeEntry): boolean {
 	if (typeof sessionManager.getEntries !== "function") return false;
 	const entries = sessionManager.getEntries();
-	let newerSurviving: ServiceTierChangeEntry | undefined;
-	for (const entry of entries) {
-		if (entry !== preserved && entry.type === "service_tier_change") newerSurviving = entry;
+	// Journal order is the only comparison surface. Only entries the surviving
+	// branch appended AFTER the preserved one count as a newer surviving choice:
+	// older entries predate the preserved selection, and entries inside the
+	// discarded subtree are still visible in the in-memory journal but will not
+	// survive the discard, so neither may suppress re-journaling.
+	const preservedIndex = entries.indexOf(preserved);
+	const startIndex = preservedIndex === -1 ? 0 : preservedIndex + 1;
+	for (let i = startIndex; i < entries.length; i++) {
+		const entry = entries[i];
+		if (entry !== preserved && entry.type === "service_tier_change") return true;
 	}
-	return newerSurviving !== undefined;
+	return false;
 }
 
 /** Result shape shared with automatic maintenance recovery. */
@@ -2824,7 +2831,13 @@ export class TurnRecovery {
 		this.#markFallbackRouted();
 		if (this.#activeRetryFallback) this.#activeRetryFallback.served = false;
 		await this.#host.setModelWithProviderSessionReset(candidate);
-		if (generation !== this.#fallbackGeneration) return false;
+		// An effort-only epoch bump landing during the swap await advances
+		// `#fallbackGeneration` without replacing the model: the candidate is
+		// installed and this apply still owns the transaction, so continue
+		// instead of abandoning it — but skip the effort write below, since the
+		// user's newer selection must survive. A genuine model replacement also
+		// advances the epoch; the `model() !== candidate` guard below rejects it.
+		if (generation !== this.#fallbackGeneration && options.signal?.aborted) return false;
 		if (options.signal?.aborted) {
 			this.#fallbackRoutedFor = routedBeforeSwap;
 			if (this.#activeRetryFallback) this.#activeRetryFallback.served = servedBeforeSwap;
@@ -2846,7 +2859,11 @@ export class TurnRecovery {
 			},
 		);
 		this.#host.settings.getStorage()?.recordModelUsage(candidateSelector);
-		this.#host.setThinkingLevel(nextThinkingLevel);
+		// Only the fallback selector's level is written when this apply still owns
+		// the effort: an effort-only epoch bump already put the user's newer
+		// selection in place, and writing `nextThinkingLevel` over it would
+		// journal an older value and mark it fallback-applied.
+		if (generation === this.#fallbackGeneration) this.#host.setThinkingLevel(nextThinkingLevel);
 		if (!this.#activeRetryFallback) {
 			this.#activeRetryFallback = {
 				role,
@@ -2871,17 +2888,18 @@ export class TurnRecovery {
 			// `model_change` journal, no `#activeRetryFallback` attribution), and
 			// abandoning it there would strand the session on a model whose
 			// cooldown-based restoration can never fire. The model transaction is
-			// still this continuation's to finish: fall through and complete the
-			// apply, with `lastAppliedFallbackThinkingLevel` already reflecting the
-			// user's newer effort selection captured below.
+			// still this continuation's to finish: complete the apply below
+			// without touching the effort the user's newer selection put in place.
 			const effortOnlyBump =
 				!options.signal?.aborted && generation !== this.#fallbackGeneration && this.#host.model() === candidate;
 			if (effortOnlyBump) {
-				// Re-read the configured level: the bump itself may have changed it.
-				const liveThinkingLevel = this.#host.configuredThinkingLevel() ?? currentThinkingLevel;
-				if (this.#activeRetryFallback) {
-					this.#activeRetryFallback.lastAppliedFallbackThinkingLevel = liveThinkingLevel;
-				}
+				// Journaling, usage recording and attribution above already recorded
+				// this apply with the fallback selector's level
+				// (`lastAppliedFallbackThinkingLevel === nextThinkingLevel`, never the
+				// user's newer selection — cooldown-expiry restore treats
+				// `current === lastApplied` as fallback-owned and would otherwise
+				// overwrite the user's effort with the original level). The user's
+				// newer effort is live; finish by emitting the applied event only.
 				await this.#host.emitSessionEvent({
 					type: "retry_fallback_applied",
 					from: currentSelector,

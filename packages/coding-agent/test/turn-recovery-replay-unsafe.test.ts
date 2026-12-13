@@ -995,6 +995,74 @@ describe("TurnRecovery replay-unsafe output classification", () => {
 			expect(thinkingChanges).toHaveLength(1);
 		});
 
+		it("completes the model transaction when an effort-only epoch bump lands during the swap await", async () => {
+			const fallback = getBundledModel("openai", "gpt-4o-mini");
+			if (!fallback) throw new Error("Expected bundled fallback model");
+			let activeModel = model;
+			const swapCompleted = Promise.withResolvers<void>();
+			const modelChanges: string[] = [];
+			const emittedEvents: string[] = [];
+			const thinkingChanges: unknown[] = [];
+			const host = createHost(model);
+			host.model = () => activeModel;
+			host.configuredThinkingLevel = () => Effort.High;
+			host.setThinkingLevel = level => thinkingChanges.push(level);
+			host.sessionManager = {
+				appendModelChange: (selector: string) => {
+					modelChanges.push(selector);
+					return `model-change-${modelChanges.length}`;
+				},
+				getLeafId: () => null,
+				discardEntryDurably: async () => {},
+				getSessionId: () => "replay-unsafe-session",
+			} as never;
+			host.setModelWithProviderSessionReset = async nextModel => {
+				activeModel = nextModel;
+				if (nextModel.provider === fallback.provider && nextModel.id === fallback.id) {
+					// The effort-only selection lands while the swap is still in
+					// flight, before the apply's post-swap epoch check runs.
+					recovery.noteExternalThinkingSelection();
+					swapCompleted.resolve();
+				}
+			};
+			host.syncAfterModelChange = async () => {};
+			host.emitSessionEvent = async (event: never) => {
+				emittedEvents.push((event as { type: string }).type);
+			};
+			const recovery = new TurnRecovery(host);
+			const applying = recovery.applyRetryFallbackCandidate(
+				"default",
+				{
+					raw: `${fallback.provider}/${fallback.id}`,
+					provider: fallback.provider,
+					id: fallback.id,
+					thinkingLevel: undefined,
+				},
+				`${model.provider}/${model.id}`,
+				{
+					pinFallback: true,
+					apiKey: "***",
+					signal: new AbortController().signal,
+					cause: { trigger: "request-error" },
+				},
+			);
+
+			// An effort-only selection lands while the model swap itself awaited:
+			// it advances the fallback epoch without swapping the model, so the
+			// post-swap epoch check must not abandon the now-installed candidate.
+			await swapCompleted.promise;
+			const committed = await applying;
+
+			expect(committed).toBe(true);
+			expect(activeModel).toBe(fallback);
+			// The apply journals its own model_change exactly once.
+			expect(modelChanges).toHaveLength(1);
+			expect(emittedEvents).toContain("retry_fallback_applied");
+			// The user's newer effort selection survives: the apply must not write
+			// the fallback selector's level over it.
+			expect(thinkingChanges).toHaveLength(0);
+		});
+
 		it("does not rejournal a preserved tier over a newer surviving tier selection", async () => {
 			const fallback = getBundledModel("openai", "gpt-4o-mini");
 			if (!fallback) throw new Error("Expected bundled fallback model");
