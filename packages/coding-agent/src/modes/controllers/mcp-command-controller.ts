@@ -61,7 +61,6 @@ import { copyToClipboard } from "../../utils/clipboard";
 import { openPath } from "../../utils/open";
 import { MCPAddWizard } from "../../ui/overlays/panels/mcp-add-wizard";
 import { MCPAddWizardModel } from "../../ui/overlays/panels/mcp-add-wizard-model";
-import { findNode } from "../../ui/node-tree";
 import { reportTextView } from "./command-views";
 import { parseNamedScopeArgs } from "../../slash-commands/helpers/parse";
 import { parseCommandArgs } from "../../utils/command-args";
@@ -354,9 +353,10 @@ export class MCPCommandController {
 		);
 		// The wizard takes the composer's place until it completes or is cancelled.
 		this.#ctx.closeLinkBrowser();
-		const wizard = this.#ctx.showEditorAreaDialog(() => MCPAddWizard({ model }), {
-			focus: root => findNode(root, node => node.kind === "picker" || node.kind === "list") ?? root,
-		});
+		// The wizard root already routes keys to whichever field the current step shows, including the fields that
+		// replace the transport picker. Focusing that picker would leave the dialog with no focus target once the
+		// next step renders without one, and the wizard would stop taking input.
+		const wizard = this.#ctx.showEditorAreaDialog(() => MCPAddWizard({ model }));
 	}
 
 	/** Probe a quick-added remote server and run OAuth when it demands auth; undefined when the add must stop. */
