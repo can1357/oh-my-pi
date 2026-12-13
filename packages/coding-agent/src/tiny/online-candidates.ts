@@ -96,8 +96,7 @@ function expandFallbackCandidates(
 			// turn-recovery does, instead of exact (provider, id) lookup only.
 			const resolved = resolveModelOverride([candidate.raw], registryShim, settings);
 			const fallback = resolved.model ?? context.modelLookup.find(candidate.provider, candidate.id);
-			if (!fallback) continue;
-			if (modelIsDisabled(fallback, settings)) continue;
+			if (!fallback || modelIsDisabled(fallback, settings)) continue;
 			if (!add(role, fallback)) continue;
 			// After landing on this fallback, consult its own chain key so configs
 			// like `tiny: [B]` + `B: [C]` reach C (session recovery does the same).

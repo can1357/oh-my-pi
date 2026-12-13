@@ -1924,7 +1924,10 @@ export class SessionMaintenance {
 				selectedMethod === "handoff"
 					? []
 					: this.#getCompactionModelCandidates(
-							this.#host.modelRegistry.getAvailable(),
+							filterAvailableModelsByDisabledPatterns(
+								this.#host.modelRegistry.getAvailable(),
+								disabledModelPatterns(this.#host.settings),
+							),
 							requireProviderRemote || remoteReader
 								? candidate =>
 										(!requireProviderRemote ||
@@ -3188,7 +3191,10 @@ export class SessionMaintenance {
 			// the guard just narrows the union.
 			if (compactionPrep.kind === "fromHook") return clear();
 			const candidates = this.#getCompactionModelCandidates(
-				this.#host.modelRegistry.getAvailable(),
+				filterAvailableModelsByDisabledPatterns(
+					this.#host.modelRegistry.getAvailable(),
+					disabledModelPatterns(this.#host.settings),
+				),
 				method === "remote" && !effectiveSettings.remoteEndpoint
 					? candidate => canUseLiveProviderNativeCompaction(candidate, model, effectiveSettings)
 					: undefined,
@@ -4320,7 +4326,13 @@ export class SessionMaintenance {
 			const failedModel = foundModel && this.#host.modelRegistry.fitContextWindow(foundModel, this.#host.settings);
 			const failedWindow = failedModel?.contextWindow ?? 0;
 			const promotionTarget = failedModel
-				? resolveContextPromotionConfiguredTarget(failedModel, this.#host.modelRegistry.getAvailable())
+				? resolveContextPromotionConfiguredTarget(
+						failedModel,
+						filterAvailableModelsByDisabledPatterns(
+							this.#host.modelRegistry.getAvailable(),
+							disabledModelPatterns(this.#host.settings),
+						),
+					)
 				: undefined;
 			if (
 				failedModel &&
@@ -4784,7 +4796,13 @@ export class SessionMaintenance {
 		onAttempt?: (message: AssistantMessage) => void,
 	): Promise<CompactionResult> {
 		const candidates =
-			precomputedCandidates ?? this.#getCompactionModelCandidates(this.#host.modelRegistry.getAvailable());
+			precomputedCandidates ??
+			this.#getCompactionModelCandidates(
+				filterAvailableModelsByDisabledPatterns(
+					this.#host.modelRegistry.getAvailable(),
+					disabledModelPatterns(this.#host.settings),
+				),
+			);
 		const telemetry = resolveTelemetry(this.#host.agent.telemetry, this.#host.sessionId());
 		let nativeCompactionFailure: { error: NativeCompactionError; provider: string } | undefined;
 		const compactionJournal = this.#journalCompaction(method);
@@ -7357,7 +7375,10 @@ export class SessionMaintenance {
 			} else {
 				const liveModel = this.#model;
 				const candidates = this.#getCompactionModelCandidates(
-					availableModels,
+					filterAvailableModelsByDisabledPatterns(
+						this.#host.modelRegistry.getAvailable(),
+						disabledModelPatterns(this.#host.settings),
+					),
 					method === "remote" && !effectiveSettings.remoteEndpoint && liveModel
 						? candidate => canUseLiveProviderNativeCompaction(candidate, liveModel, effectiveSettings)
 						: undefined,

@@ -213,11 +213,24 @@ interface FallbackExpansion {
 /**
  * Where completion models resolve: the registry, or with offline mode
  * (`models.offline`) only the active model provider's models, none without an active model.
+ * `disabledModels` is removed the same way so role resolvers cannot dispatch to
+ * a denied model.
  */
 function completionModelLookup(session: ToolSession, registry: ModelRegistry): ModelLookupRegistry {
-	if (!cfgOffline.get(session.settings)) return registry;
+	if (!cfgOffline.get(session.settings)) {
+		const available = filterAvailableModelsByDisabledPatterns(
+			registry.getAvailable(),
+			disabledModelPatterns(session.settings),
+		);
+		return { getAvailable: () => available };
+	}
 	const provider = session.getActiveModel?.()?.provider;
-	const models = provider ? registry.getAvailableForProviders(new Set([provider])) : [];
+	const models = provider
+		? filterAvailableModelsByDisabledPatterns(
+				registry.getAvailableForProviders(new Set([provider])),
+				disabledModelPatterns(session.settings),
+			)
+		: [];
 	return { getAvailable: () => models };
 }
 
@@ -288,7 +301,7 @@ function resolveTierCandidates(tier: CompletionTier, session: ToolSession): Comp
 	): { model: Model<Api>; selector: string; configuredEffort?: ConfiguredThinkingLevel } | undefined => {
 		if (!pattern) return undefined;
 		const selector = expandRoleAlias(pattern, session.settings);
-		const model = resolveModelFromString(selector, available, matchPreferences);
+		const model = resolveModelFromString(selector, available, matchPreferences, session.settings);
 		if (!model) return undefined;
 		const configuredEffort =
 			tier === "slow"

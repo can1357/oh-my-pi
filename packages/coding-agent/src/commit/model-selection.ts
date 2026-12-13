@@ -7,6 +7,7 @@ import {
 	disabledModelPatterns,
 	filterAvailableModelsByDisabledPatterns,
 	type ModelLookupRegistry,
+	modelIsDisabled,
 	parseModelPattern,
 	resolveModelRoleValue,
 	resolveRoleSelection,
@@ -86,7 +87,7 @@ export async function resolveSmolModel(
 	const matchPreferences = getModelMatchPreferences(settings);
 	for (const pattern of roleDefaultModels().smol) {
 		const candidate = parseModelPattern(pattern, available, matchPreferences).model;
-		if (!candidate) continue;
+		if (!candidate || modelIsDisabled(candidate, settings)) continue;
 		const apiKey = await modelRegistry.getApiKey(candidate);
 		if (apiKey) {
 			return {
