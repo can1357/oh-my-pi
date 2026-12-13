@@ -175,8 +175,8 @@ describe("workpool yields under the forced last reminder", () => {
 	}
 
 	/**
-	 * b reaches the tool first and holds `bKey`; `first` then reserves its key and completes the pool while b's
-	 * `tool_result` hook is still running. The hook rejects b once `holdBUntil` reserved its key.
+	 * b reaches the tool first; the call `holdBUntil` then reserves its key and completes the pool while b's
+	 * `tool_result` hook is still running. The hook rejects b once that call has reserved its key.
 	 */
 	function rejectSiblingAfterCompletion(holdBUntil: string, script: YieldScript = {}) {
 		const bExecuted = Promise.withResolvers<void>();
@@ -465,6 +465,39 @@ describe("workpool yields under the forced last reminder", () => {
 			});
 		expect((await send("a")).isError).toBe(true);
 		expect((await send("b")).isError).toBe(false);
+	});
+
+	it("completes the pool from a bridged yield while another bridged yield is still in its hook", async () => {
+		// Cursor runs read-only tools such as yield at the same time and gives them no call context.
+		const aHook = Promise.withResolvers<void>();
+		const owner: { session?: AgentSession } = {};
+		const yieldTool = new ScriptedYield(toolSession(owner, 2), {
+			hook: async (id, result) => {
+				if (id === "a") await aHook.promise;
+				return result;
+			},
+		});
+		const { session } = harness.create({ tools: [yieldTool], agent: { getToolContext: toolContext } });
+		owner.session = session;
+		const handlers = new CursorExecHandlers({
+			cwd: harness.cwd,
+			tools: new Map([["yield", yieldTool]]),
+			emitEvent: event => session.agent.emitExternalEvent(event),
+		});
+		const send = (toolCallId: string, key: number) =>
+			handlers.mcp({
+				name: "yield",
+				toolName: "yield",
+				providerIdentifier: "pi-agent",
+				toolCallId,
+				args: { key, data: `item ${key}` },
+				rawArgs: {},
+			});
+		const first = send("a", 1);
+		const second = await send("b", 2);
+		aHook.resolve();
+		await first;
+		expect(second.details).toMatchObject({ complete: true });
 	});
 
 	function toolContext(toolCall?: ToolCallContext): AgentToolContext {

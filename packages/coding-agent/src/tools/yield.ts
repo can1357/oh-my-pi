@@ -629,22 +629,21 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 
 	/**
 	 * Waits until every other call of this call's message that holds a reservation has its final result, except
-	 * the ones also waiting to complete the pool. Checks again after each wait: a key a rejected sibling
-	 * released may have been reserved by another sibling meanwhile.
+	 * the ones also waiting to complete the pool. A sibling that reserves a key during the wait took one a
+	 * rejection freed: when it took the last free key it is itself waiting to complete, and otherwise a key
+	 * is still free.
 	 */
 	async #siblingsSettled(
 		toolCallId: string,
 		context: AgentToolContext | undefined,
 		signal: AbortSignal | undefined,
 	): Promise<void> {
-		const ids = context?.toolCall?.toolCalls.map(call => call.id) ?? [];
-		for (;;) {
-			const pending = ids.flatMap(id =>
-				id === toolCallId || this.#waitingCompleters.has(id) ? [] : (this.#unsettledCalls.get(id)?.promise ?? []),
-			);
-			if (pending.length === 0) return;
-			await untilAborted(signal, Promise.all(pending));
-		}
+		const pending = (context?.toolCall?.toolCalls ?? []).flatMap(call =>
+			call.id === toolCallId || this.#waitingCompleters.has(call.id)
+				? []
+				: (this.#unsettledCalls.get(call.id)?.promise ?? []),
+		);
+		if (pending.length > 0) await untilAborted(signal, Promise.all(pending));
 	}
 
 	/**
@@ -655,8 +654,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	#countsTowardPool(itemId: string, toolCallId: string, settling: boolean): boolean {
 		const owner = this.#workPoolReservations.get(itemId);
 		if (owner === undefined) return false;
-		if (!settling || owner === toolCallId || typeof owner !== "string") return true;
-		return !this.#unsettledCalls.has(owner);
+		return !settling || owner === toolCallId || typeof owner !== "string" || !this.#waitingCompleters.has(owner);
 	}
 
 	/**
