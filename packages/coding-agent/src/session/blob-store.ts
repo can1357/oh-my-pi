@@ -459,8 +459,9 @@ export class BlobStore {
 
 	/**
 	 * Whether {@link restorePackFrameSync} may put `frame` back at its ref's offset: the local pack is
-	 * missing, or is a pack whose bytes in that range are only zeros (a hole, or past its end) or
-	 * `frame` itself. Anything else holds other records, which a write there would destroy.
+	 * missing, or is a pack that already holds `frame` there or ends before the part of the range it
+	 * lacks. Bytes inside the file are never rewritten, zero or not: a zero byte may belong to a stored
+	 * record, so only an exact match counts as the same record.
 	 */
 	canRestorePackFrameSync(ref: string, frame: Uint8Array): boolean {
 		const parsed = parseBlobPackRef(ref);
@@ -481,10 +482,7 @@ export class BlobStore {
 			}
 			const existing = Buffer.alloc(parsed.length);
 			const read = fs.readSync(fd, existing, 0, parsed.length, parsed.offset);
-			for (let i = 0; i < read; i++) {
-				if (existing[i] !== 0 && existing[i] !== frame[i]) return false;
-			}
-			return true;
+			return existing.subarray(0, read).equals(frame.subarray(0, read));
 		} finally {
 			fs.closeSync(fd);
 		}
@@ -493,8 +491,8 @@ export class BlobStore {
 	/**
 	 * Put a frame copied from another machine back at its ref's offset, so the ref resolves here.
 	 * The caller verified it with {@link decodeBlobPackFrame} and {@link canRestorePackFrameSync}.
-	 * A pack holding the same bytes there already is left alone; the rest of a recreated pack
-	 * stays a hole.
+	 * A pack holding the same bytes there already is left alone; the gap a frame past the end of a
+	 * recreated pack leaves stays a hole.
 	 */
 	restorePackFrameSync(ref: string, frame: Uint8Array): void {
 		const parsed = parseBlobPackRef(ref);

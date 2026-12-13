@@ -183,6 +183,22 @@ describe("blob packs", () => {
 		}
 	});
 
+	it("refuses a frame that differs from a stored record only where the record holds zero bytes", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-blob-pack-"));
+		try {
+			const store = new BlobStore(dir);
+			const file = blobPackPath(dir, "0123456789abcdef");
+			const stored = Buffer.from(Array.from({ length: 64 }, (_, i) => (i % 2 ? 0x11 : 0)));
+			fs.mkdirSync(path.dirname(file), { recursive: true });
+			fs.writeFileSync(file, Buffer.concat([Buffer.from("OMPPACK1"), stored]));
+			const ref = `blobpack:0123456789abcdef:8:64:${"0".repeat(64)}`;
+			expect(store.canRestorePackFrameSync(ref, Buffer.from(stored.map(byte => byte || 0x22)))).toBe(false);
+			expect(store.canRestorePackFrameSync(ref, stored)).toBe(true);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	it("rejects refs a writer never produces: past the rotation size or longer than the largest frame", () => {
 		const hash = "0".repeat(64);
 		expect(parseBlobPackRef(`blobpack:0123456789abcdef:8:64:${hash}`)).not.toBeNull();

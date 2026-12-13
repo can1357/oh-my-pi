@@ -663,9 +663,16 @@ export async function unpackSession(archivePath: string, options: UnpackSessionO
 
 	// A pack record goes back at the offset its ref names; one whose local pack holds other bytes
 	// there would destroy other sessions' records, so the archive is refused before anything is written.
+	// Records of one pack go back in offset order, each past the end the previous one left, and never
+	// overlap: a write never lands inside bytes already in the file.
 	const blobStore = new BlobStore(getBlobsDir());
-	for (const [ref, frame] of contents.packFrames) {
-		if (!blobStore.canRestorePackFrameSync(ref, frame)) {
+	const packFrames = contents.packFrames
+		.map(([ref, frame]) => ({ ref, frame, at: parseBlobPackRef(ref)! }))
+		.sort((a, b) => a.at.pack.localeCompare(b.at.pack) || a.at.offset - b.at.offset);
+	for (const [index, { ref, frame, at }] of packFrames.entries()) {
+		const previous = packFrames[index - 1]?.at;
+		const overlaps = previous?.pack === at.pack && previous.offset + previous.length > at.offset;
+		if (overlaps || !blobStore.canRestorePackFrameSync(ref, frame)) {
 			throw new SessionTransferError(
 				`Cannot unpack ${archive}: blob pack record ${ref} would overwrite different local data. Nothing was unpacked.`,
 			);
@@ -677,7 +684,7 @@ export async function unpackSession(archivePath: string, options: UnpackSessionO
 	for (const [hash, bytes] of contents.blobs) {
 		await blobStore.put(Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength), { hash });
 	}
-	for (const [ref, frame] of contents.packFrames) blobStore.restorePackFrameSync(ref, frame);
+	for (const { ref, frame } of packFrames) blobStore.restorePackFrameSync(ref, frame);
 
 	const staging = await TempDir.create("omp-session-unpack-");
 	try {

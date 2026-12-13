@@ -404,6 +404,28 @@ describe("runGcCommand blob sweep", () => {
 		await expectSweepScans(transcript);
 	});
 
+	test("--apply keeps a pack only a custom session's subagent transcript references", async () => {
+		const ref = new BlobStore(getBlobsDir(root)).putPackedSync(Buffer.from('{"script":"make"}'))!;
+		const packFile = blobPackPath(getBlobsDir(root), parseBlobPackRef(ref)!.pack);
+		await agePath(packFile);
+		// A --session-dir transcript outside the managed roots; its task subagent writes beside it.
+		const transcript = path.join(root, "external-sessions", "work.jsonl");
+		await Bun.write(path.join(getCustomSessionFilesDir(root), "session-1"), transcript);
+		await writeJsonl(transcript, [header("work")]);
+		await writeJsonl(path.join(root, "external-sessions", "work", "0-Explore.jsonl"), [
+			header("sub"),
+			{
+				type: "message",
+				id: "r1",
+				message: { role: "toolResult", toolName: "bash", content: [], details: { trace: ref } },
+			},
+		]);
+
+		await blobGc();
+
+		expect(await exists(packFile)).toBe(true);
+	});
+
 	test("--apply keeps a blob referenced only by a session under another agent dir's managed root", async () => {
 		const cwd = path.join(root, "project");
 		await fs.mkdir(cwd, { recursive: true });

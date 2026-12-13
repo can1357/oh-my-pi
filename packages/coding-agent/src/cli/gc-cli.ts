@@ -480,7 +480,11 @@ async function collectReferencedBlobHashes(
 ): Promise<{ hashes: Set<string>; packs: Set<string> }> {
 	const files = new Map<string, string>();
 	const decoder = new TextDecoder();
-	for (const root of sessionRoots) {
+	// A session outside the scanned roots keeps its subagent transcripts in its artifact directory.
+	const artifactRoots = exactSessionFiles
+		.filter(file => file.endsWith(".jsonl") || file.endsWith(".jsonl.gz"))
+		.map(sessionArtifactsPath);
+	for (const root of [...sessionRoots, ...artifactRoots]) {
 		for (const file of [
 			...(await collectGlobFiles(JSONL_GLOB, root)),
 			...(await collectGlobFiles(JSONL_GZ_GLOB, root)),
