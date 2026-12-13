@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Shake planning no longer counts the history before the latest compaction's kept point, which it never shakes; on long sessions that count was most of the planning time.
+- Fixed the README quick start and examples so they use the published agent and catalog packages ([#19192](https://github.com/can1357/oh-my-pi/pull/19192) by [@eggpeat](https://github.com/eggpeat))
+- Fixed context cost estimates for routes that omit reasoning history, ensuring thinking text is only included in billing estimates when it is actually sent or reconstructed for a tool call.
+
 ## [19.6.0] - 2026-12-12
 
 ### Added
@@ -10,9 +16,6 @@
 
 ### Fixed
 
-- Shake planning no longer counts the history before the latest compaction's kept point, which it never shakes; on long sessions that count was most of the planning time.
-- Fixed the README quick start and examples so they use the published agent and catalog packages ([#19192](https://github.com/can1357/oh-my-pi/pull/19192) by [@eggpeat](https://github.com/eggpeat))
-- Fixed context cost estimates for routes that omit reasoning history, ensuring thinking text is only included in billing estimates when it is actually sent or reconstructed for a tool call.
 - Shake no longer rewrites tool-call arguments with placeholders or compacted excerpts, which models copied into new calls; an oversized call input is reclaimed by collapsing its whole exchange into an emptied call plus a note in its result.
 - Fixed asides being lost and the original error being masked when a queued follow-up or aside failed with a value that cannot be converted to a string ([#22598](https://github.com/can1357/oh-my-pi/pull/22598) by [@jorgoose](https://github.com/jorgoose))
 - Fixed output-token fitting skipping the earlier conversation when the last response billed tokens but reported zero context occupancy ([#22573](https://github.com/can1357/oh-my-pi/pull/22573) by [@itskaism](https://github.com/itskaism)).
