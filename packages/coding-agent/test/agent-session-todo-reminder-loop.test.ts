@@ -138,6 +138,34 @@ describe("AgentSession todo reminder self-continuation suppression", () => {
 		expect(continueSpy).not.toHaveBeenCalled();
 	});
 
+	it("stays silent after the agent pauses its goal, until the next prompt starts a new cycle", async () => {
+		session.setGoalModeState({
+			enabled: true,
+			mode: "active",
+			goal: {
+				id: "goal-1",
+				objective: "explore the UI",
+				status: "active",
+				tokensUsed: 0,
+				timeUsedSeconds: 0,
+				createdAt: Date.now(),
+				updatedAt: Date.now(),
+			},
+		});
+		await session.goalRuntime.pauseGoal();
+		const continueSpy = vi.spyOn(session.agent, "continue").mockResolvedValue();
+		await stop();
+		expect(reminders).toEqual([]);
+		expect(continueSpy).not.toHaveBeenCalled();
+
+		// The goal stays parked, but a new prompt is ordinary work: reminders apply again.
+		vi.spyOn(session.agent, "prompt").mockResolvedValue();
+		await session.prompt("unrelated task");
+		await stop();
+		expect(reminders).toEqual([1]);
+		expect(continueSpy).toHaveBeenCalledTimes(1);
+	});
+
 	it.each(["roster", "todo.reminders", "todo.enabled"] as const)(
 		"waits for progress across disabling and re-enabling %s",
 		async control => {
