@@ -54,10 +54,11 @@ export const Flag = {
 	 */
 	CacheControlUnsupported: 0x0000_0800,
 	/**
-	 * The transport already spent its own retry budget on this transient status
-	 * (e.g. 503 backed off twice); every replay re-sends a request the provider
-	 * may already have charged for, so no later layer retries it. A low bit like
-	 * {@link Flag.CacheControlUnsupported}: 0x400 is 1024, above every HTTP status.
+	 * No layer may replay this transient failure on the same model: the transport
+	 * already spent its own retry budget on the status (e.g. 503 backed off twice),
+	 * or the server answered `x-should-retry: false`. Turn recovery still walks the
+	 * fallback chain. A low bit like {@link Flag.CacheControlUnsupported}: 0x400 is
+	 * 1024, above every HTTP status.
 	 */
 	RetriesExhausted: 0x0000_0400,
 	/** HTTP 413 byte/media rejection — token compaction cannot shrink bytes or media budgets (#9235). */
