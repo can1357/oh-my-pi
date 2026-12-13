@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it, vi } from "bun:test";
+import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -21,6 +21,10 @@ import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { executorOptions, taskResult } from "../helpers/Ucodingagen10";
 
 const tempRoots: string[] = [];
+
+beforeAll(async () => {
+	await Settings.init({ inMemory: true, cwd: os.tmpdir() });
+});
 /** Order of worktree captures and the run's IRC wake release. */
 let events: string[] = [];
 
@@ -267,20 +271,44 @@ describe("isolated agent release", () => {
 		expect(t.cleanupSpy).toHaveBeenCalledTimes(1);
 	});
 
-	it("retains the workspace and names it when a failed run's branch commit throws, keeping the patch", async () => {
+	it("returns a failed run's patch when its branch commit throws, and cleans the workspace", async () => {
 		const t = await setupKeptAlive("FailedCommitThrows", {
 			commitError: new Error("commit exploded"),
 			body: async (_o, result) => ({ ...result, exitCode: 1, error: "boom" }),
 		});
 		const result = await t.run();
-		expect(t.cleanupSpy).not.toHaveBeenCalled();
+		expect(t.cleanupSpy).toHaveBeenCalledTimes(1);
 		expect(result.error).toContain("boom");
 		expect(result.error).toContain("commit exploded");
-		expect(result.error).toContain(`${t.slot}.retained-`);
 		expect(result.branchName).toBeUndefined();
 		expect(await fs.readFile(result.patchPath ?? "", "utf8")).toBe(patch);
-		await expect(t.hook()?.()).rejects.toThrow("commit exploded");
-		expect(t.commitSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it("returns the capture of a failed run whose release hook ran before the result", async () => {
+		const t = await setupKeptAlive("FailedAfterKill", {
+			body: async (options, result) => {
+				await finishKeptAlive(options, lifecycleSession());
+				await AgentLifecycleManager.global().release(options.id);
+				return { ...result, exitCode: 1, error: "killed" };
+			},
+		});
+		const result = await t.run();
+		expect(events).toEqual(["commit", "cleanup"]);
+		expect(result.error).toBe("killed");
+		expect(result.branchName).toBe("omp/task/FailedAfterKill");
+		expect(await fs.readFile(result.patchPath ?? "", "utf8")).toBe(patch);
+	});
+
+	it("returns no patch for a failed run that changed nothing", async () => {
+		const t = await setupKeptAlive("FailedNoChanges", {
+			releasePatch: "",
+			body: async (_o, result) => ({ ...result, exitCode: 1, error: "boom" }),
+		});
+		const result = await t.run();
+		expect(result.error).toBe("boom");
+		expect(result.patchPath).toBeUndefined();
+		expect(result.branchName).toBeUndefined();
+		expect(t.cleanupSpy).toHaveBeenCalledTimes(1);
 	});
 
 	it("captures once when the agent's release has started but its hook is still pending", async () => {
@@ -305,34 +333,35 @@ describe("isolated agent release", () => {
 		expect(t.cleanupSpy).toHaveBeenCalledTimes(1);
 	});
 
-	it("hands the caller the deferred capture, so artifacts are removed only after the commit", async () => {
-		const deferred = Promise.withResolvers<void>();
-		const commitGate = Promise.withResolvers<void>();
+	it("returns a failed run's capture only after its deferred cleanup settled", async () => {
+		const deferredGate = Promise.withResolvers<void>();
+		const bodyReturned = Promise.withResolvers<void>();
 		const handed: Promise<void>[] = [];
+		const deferred = deferredGate.promise.then(() => void events.push("deferred settled"));
 		const t = await setupKeptAlive("FailedDeferred", {
-			commitGate: commitGate.promise,
 			base: { onCleanupDeferred: completion => void handed.push(completion) },
 			body: async (options, result) => {
-				options.onCleanupDeferred?.(deferred.promise);
+				options.onCleanupDeferred?.(deferred);
+				bodyReturned.resolve();
 				return { ...result, exitCode: 1 };
 			},
 		});
-		await t.run();
-		expect(events).toEqual([]);
-		const capture = handed.at(-1);
-		expect(capture).not.toBe(deferred.promise);
-		deferred.resolve();
-		await t.commitStarted;
-		expect(await Promise.race([capture?.then(() => "settled"), Promise.resolve("pending")])).toBe("pending");
-		commitGate.resolve();
-		await capture;
-		expect(events).toEqual(["commit", "cleanup"]);
+		const running = t.run();
+		await bodyReturned.promise;
+		deferredGate.resolve();
+		const result = await running;
+		expect(events).toEqual(["deferred settled", "commit", "cleanup"]);
+		expect(result.branchName).toBe("omp/task/FailedDeferred");
+		expect(await fs.readFile(result.patchPath ?? "", "utf8")).toBe(patch);
+		expect(handed).toEqual([deferred]);
 	});
 
 	it("does not hold the caller's artifact removal for a one-shot run's deferred cleanup", async () => {
 		const deferred = Promise.withResolvers<void>();
 		const handed: Promise<void>[] = [];
+		const cleaned = Promise.withResolvers<void>();
 		const t = await setupKeptAlive("OneShotDeferred", {
+			cleanup: async () => cleaned.resolve(),
 			base: { keepAlive: false, onCleanupDeferred: completion => void handed.push(completion) },
 			body: async (options, result) => {
 				options.onCleanupDeferred?.(deferred.promise);
@@ -342,7 +371,9 @@ describe("isolated agent release", () => {
 		await t.run();
 		expect(handed).toEqual([deferred.promise]);
 		deferred.resolve();
+		await cleaned.promise;
 		expect(t.commitSpy).not.toHaveBeenCalled();
+		expect(t.cleanupSpy).toHaveBeenCalledTimes(1);
 	});
 
 	it("leaves the artifacts of the agent holding the id alone when the launch is refused", async () => {

@@ -563,30 +563,16 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 				// Nothing changed since the run-end capture the caller already
 				// merged or applied: a branch now would only duplicate that work.
 				if (capture.fingerprint === handedOff) return;
-				let commitResult: CommitToBranchResult | null;
-				try {
-					commitResult = await commitToBranch(
-						workspace.dir,
-						await changes.baseline(),
-						opts.agentId,
-						opts.description,
-						undefined,
-						capture.delta,
-					);
-				} catch (commitErr) {
-					// The patch is on disk, but the caller may remove it with the run's artifacts; the
-					// workspace is the copy that stays until the user clears it.
-					retainWorkspace = true;
-					const retained = await workspace.retain();
-					throw new Error(
-						renderIsolationError({
-							kind: "merge-failed",
-							message: commitErr instanceof Error ? commitErr.message : String(commitErr),
-							retainedDir: retained.dir,
-							sidecarMissing: !retained.sidecarOk,
-						}),
-					);
-				}
+				// A failed commit leaves the patch on disk; a failed run's result carries its path, and a
+				// successful run's hook logs the failure and cleans up as before.
+				const commitResult = await commitToBranch(
+					workspace.dir,
+					await changes.baseline(),
+					opts.agentId,
+					opts.description,
+					undefined,
+					capture.delta,
+				);
 				releaseArtifacts = {
 					...patchResult,
 					branchName: commitResult?.branchName,
@@ -614,24 +600,30 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	};
 	const keptAlive = opts.baseOptions.keepAlive !== false;
 	/**
-	 * A failed kept-alive run no lifecycle hook has taken yet is captured before its result is returned, so
-	 * the patch and branch reach the caller, which removes a temporary artifact directory when it is done with
-	 * the result. A later hook joins the same memoised capture. A capture that fails keeps the workspace and
-	 * names it in the result's error. A deferred cleanup still owns the worktree, so the `finally` captures
-	 * after it.
+	 * A failed kept-alive run that will capture is captured before its result is returned, so the patch and
+	 * branch reach the caller, which removes a temporary artifact directory when it is done with the result.
+	 * The capture is awaited wherever it comes from: one a lifecycle hook already started (a kill, a shutdown),
+	 * one the executor's deferred cleanup starts, or one begun here; all join the same memoised release. A
+	 * capture that fails names its error in the result. Only a capture with changes is merged in.
 	 */
 	const captureFailedRun = async (failed: SingleResult): Promise<SingleResult> => {
-		if (
-			!keptAlive ||
-			failed.refused ||
-			!workspace ||
-			!changes ||
-			retainWorkspace ||
-			releasePromise ||
-			deferredCleanup ||
-			AgentLifecycleManager.global().has(opts.agentId)
-		) {
+		if (!keptAlive || failed.refused || !workspace || !changes || retainWorkspace) {
 			return rememberAgentArtifacts(failed);
+		}
+		if (!releasePromise) {
+			if (AgentLifecycleManager.global().has(opts.agentId)) return rememberAgentArtifacts(failed);
+			if (deferredCleanup) {
+				// The deferred cleanup still owns the worktree and may release it itself.
+				await deferredCleanup.catch(err => {
+					logger.warn("Isolated run deferred cleanup failed", {
+						agentId: opts.agentId,
+						error: err instanceof Error ? err.message : String(err),
+					});
+				});
+				if (!releasePromise && (retainWorkspace || AgentLifecycleManager.global().has(opts.agentId))) {
+					return rememberAgentArtifacts(failed);
+				}
+			}
 		}
 		let captureError: string | undefined;
 		try {
@@ -639,9 +631,11 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		} catch (err) {
 			captureError = err instanceof Error ? err.message : String(err);
 		}
+		const hasChanges =
+			releaseArtifacts.hasRootChanges === true || (releaseArtifacts.nestedPatchPaths?.length ?? 0) > 0;
 		return rememberAgentArtifacts({
 			...failed,
-			...releaseArtifacts,
+			...(hasChanges ? releaseArtifacts : {}),
 			...(captureError === undefined
 				? {}
 				: { error: failed.error ? `${failed.error}\n\n${captureError}` : captureError }),

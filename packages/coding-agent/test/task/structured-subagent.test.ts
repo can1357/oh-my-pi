@@ -768,10 +768,11 @@ describe("structured subagent artifacts and results", () => {
 
 		const settled = await runStructuredSubagent(request(isolated()));
 
+		leased.push(settled.artifactsDir);
+
 		expect(settled.result.error).toContain("commit exploded");
 		const patchPath = settled.result.patchPath ?? "";
 		expect(await fs.readFile(patchPath, "utf8")).toBe(patch);
-		leased.push(settled.artifactsDir);
 	});
 
 	it("names the preserved branch when nested persistence fails after a branch commit", async () => {
