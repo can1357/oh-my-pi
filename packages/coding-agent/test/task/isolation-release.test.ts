@@ -450,6 +450,101 @@ describe("isolated agent release", () => {
 		expect(t.cleanupSpy).toHaveBeenCalledTimes(1);
 	});
 
+	it("commits once for a successful run whose release starts during the run and reaches its hook after the run-end capture began", async () => {
+		const disposeGate = Promise.withResolvers<void>();
+		const holderGate = Promise.withResolvers<void>();
+		const commitGate = Promise.withResolvers<void>();
+		let disposing: Promise<void> | undefined;
+		const t = await setupKeptAlive("SucceededWhileDisposing", {
+			commitGate: commitGate.promise,
+			body: async (options, result) => {
+				// A manager that is already tearing down releases an adoption at once, and the release
+				// reaches the hook only after the session's dispose finished.
+				const holder = lifecycleSession();
+				vi.spyOn(holder, "dispose").mockImplementation(async () => {
+					await holderGate.promise;
+				});
+				await finishKeptAlive({ ...options, id: "DisposingHolder", onRelease: undefined }, holder);
+				disposing = AgentLifecycleManager.global().dispose();
+				const session = lifecycleSession();
+				vi.spyOn(session, "dispose").mockImplementation(async () => {
+					await disposeGate.promise;
+				});
+				await finishKeptAlive(options, session);
+				return result;
+			},
+		});
+		const running = t.run();
+		await t.commitStarted;
+		disposeGate.resolve();
+		// The release now runs its hook while the run-end commit is still held.
+		const turn = Promise.withResolvers<void>();
+		setImmediate(turn.resolve);
+		await turn.promise;
+		commitGate.resolve();
+		const result = await running;
+		holderGate.resolve();
+		await disposing;
+		expect(result.error).toBeUndefined();
+		expect(result.branchName).toBe("omp/task/SucceededWhileDisposing");
+		expect(t.commitSpy).toHaveBeenCalledTimes(1);
+		expect(t.cleanupSpy).toHaveBeenCalledTimes(1);
+		expect(events).toEqual(["commit", "cleanup"]);
+	});
+
+	it("captures instead of retaining when the deferred cleanup outlives its deadline for a run that stays adopted", async () => {
+		const t = await setupKeptAlive("PendingCleanupAdopted", {
+			cleanupDeadlineMs: 0,
+			body: async (options, result) => {
+				options.onCleanupDeferred?.(Promise.withResolvers<void>().promise);
+				await finishKeptAlive(options, lifecycleSession());
+				return result;
+			},
+		});
+		const result = await t.run();
+		expect(AgentLifecycleManager.global().has("PendingCleanupAdopted")).toBe(true);
+		expect(result.error).toBeUndefined();
+		expect(result.branchName).toBe("omp/task/PendingCleanupAdopted");
+		expect(await fs.readdir(t.slot)).toEqual(["merged"]);
+		await AgentLifecycleManager.global().release("PendingCleanupAdopted");
+		expect(t.commitSpy).toHaveBeenCalledTimes(1);
+		expect(t.cleanupSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it("returns an already-aborted run's result without waiting for the deferred cleanup", async () => {
+		const controller = new AbortController();
+		controller.abort();
+		const t = await setupKeptAlive("PendingCleanupPreAborted", {
+			base: { signal: controller.signal },
+			cleanupDeadlineMs: 600_000,
+			body: async (options, result) => {
+				options.onCleanupDeferred?.(Promise.withResolvers<void>().promise);
+				return result;
+			},
+		});
+		const result = await t.run();
+		expect(result.error).toContain("deferred cleanup did not finish");
+		expect(t.commitSpy).not.toHaveBeenCalled();
+	});
+
+	it("captures an already-aborted run that stays adopted, without waiting for the deferred cleanup", async () => {
+		const controller = new AbortController();
+		controller.abort();
+		const t = await setupKeptAlive("PendingCleanupPreAbortedAdopted", {
+			base: { signal: controller.signal },
+			cleanupDeadlineMs: 600_000,
+			body: async (options, result) => {
+				options.onCleanupDeferred?.(Promise.withResolvers<void>().promise);
+				await finishKeptAlive(options, lifecycleSession());
+				return result;
+			},
+		});
+		const result = await t.run();
+		expect(result.error).toBeUndefined();
+		expect(result.branchName).toBe("omp/task/PendingCleanupPreAbortedAdopted");
+		expect(await fs.readdir(t.slot)).toEqual(["merged"]);
+	});
+
 	it("does not hold the caller's artifact removal for a one-shot run's deferred cleanup", async () => {
 		const deferred = Promise.withResolvers<void>();
 		const handed: Promise<void>[] = [];
