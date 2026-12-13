@@ -28,6 +28,7 @@ wait(handles, timeout?=None, raise_errors?=True); JS: await wait(…) — agent/
 await tool.<name>(args) — session tool; `args` is its parameter object
 sh(command, timeout?); JS: await sh(…) or await sh`cmd ${arg}` — embedded bash engine, runs to completion (never backgrounded)
   returns stdout+stderr; non-zero exit raises ShellError (.exit_code/.exitCode, .output)
+  sh(["prog", arg, …]) runs an argv with no shell parsing — use it for untrusted or markdown text
   JS interpolations are shell-quoted; each call starts in the session cwd
 ```
 {% else %}
@@ -41,6 +42,7 @@ wait(handles, timeout?=None, raise_errors?=True) — agent/completion barrier, o
 await tool.<name>(args) — session tool; `args` is its parameter object
 sh(command, timeout?) — embedded bash engine, runs to completion (never backgrounded)
   returns stdout+stderr; non-zero exit raises ShellError (`.exit_code`, `.output`); each call starts in the session cwd
+  sh(["prog", arg, …]) runs an argv with no shell parsing — use it for untrusted or markdown text
 ```
 {% endif %}
 {% if js %}
@@ -52,7 +54,7 @@ await wait(handles, { timeout?, raiseErrors? }) — agent/completion barrier, or
 await tool.<name>(args) — session tool; `args` is its parameter object
 await sh(command, { timeout? })  await sh`cmd ${arg}` — embedded bash engine, runs to completion (never backgrounded)
   resolves to stdout+stderr; non-zero exit throws ShellError (`.exitCode`, `.output`)
-  interpolations are shell-quoted; each call starts in the session cwd
+  await sh(["prog", arg, …]) runs an argv with no shell parsing; template interpolations are shell-quoted; each call starts in the session cwd
 ```
 {% endif %}
 {% endif %}

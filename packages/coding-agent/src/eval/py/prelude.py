@@ -155,15 +155,27 @@ if "__omp_prelude_loaded__" not in globals():
             self.output = output
             self.exit_code = exit_code
 
-    def sh(command: str, timeout: float | None = None) -> str:
+    def sh(command: str | list[str] | tuple[str, ...], timeout: float | None = None) -> str:
         """Run ``command`` on the embedded bash engine and return its output.
+
+        A string runs as a shell command line. A list or tuple is an argv: its
+        first element is the program and the rest are literal arguments, with no
+        shell parsing (no expansion, substitution, globbing, or word splitting).
 
         The host side lives in ``eval/shell-bridge.ts``. Raises ShellError on a
         non-zero exit or timeout.
         """
-        if not isinstance(command, str):
-            raise TypeError(f"sh() expects a command string (got {type(command).__name__})")
-        args = {"command": command}
+        if isinstance(command, str):
+            args = {"command": command}
+            shown = command
+        elif isinstance(command, (list, tuple)):
+            for word in command:
+                if not isinstance(word, str):
+                    raise TypeError(f"sh() argv elements must be strings (got {type(word).__name__})")
+            args = {"argv": list(command)}
+            shown = " ".join("'" + word.replace("'", "'\\''") + "'" for word in command)
+        else:
+            raise TypeError(f"sh() expects a command string or an argv list (got {type(command).__name__})")
         if timeout is not None:
             args["timeout"] = timeout
         result = _bridge_call("__shell__", args)
@@ -173,7 +185,7 @@ if "__omp_prelude_loaded__" not in globals():
             return output
         status = f"timed out after {timeout}s" if result.get("timedOut") else f"exited with code {exit_code}"
         detail = f"\n{output.rstrip()}" if output else ""
-        raise ShellError(f"$ {command}: {status}{detail}", output, exit_code)
+        raise ShellError(f"$ {shown}: {status}{detail}", output, exit_code)
 
     def output(
         *ids: str,
