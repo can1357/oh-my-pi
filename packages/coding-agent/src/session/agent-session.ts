@@ -9995,7 +9995,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let completed: CompletedRewindState | undefined;
 		let pending: { entryId: string; startedAt: string; messageCount: number } | undefined;
 		let messageCount = 0;
-		for (const entry of this.sessionManager.getBranch()) {
+		const branch = this.sessionManager.getBranchView();
+		// /clear cancels checkpoints as well as clearing messages, including on resume.
+		const start = branch.findLastIndex(entry => entry.type === "reset_boundary") + 1;
+		for (let i = start; i < branch.length; i++) {
+			const entry = branch[i]!;
 			if (entry.type === "message") messageCount++;
 			if (isSuccessfulCheckpointEntry(entry)) {
 				completed = undefined;
