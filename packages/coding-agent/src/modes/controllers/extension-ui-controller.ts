@@ -1567,6 +1567,7 @@ export class ExtensionUiController {
 						onCancel: () => settle(undefined),
 						maxVisible,
 						helpText: dialogOptions?.helpText,
+						windowed: () => this.ctx.shell.native() && this.ctx.shell.host?.feature("window") === true,
 					}),
 				focusKind("picker", "list"),
 			);
