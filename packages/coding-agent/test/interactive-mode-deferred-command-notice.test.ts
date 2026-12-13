@@ -143,7 +143,7 @@ describe("InteractiveMode deferred command preview", () => {
 		const showDashboard = vi.spyOn(h.mode, "showUsageDashboard").mockImplementation(() => {});
 
 		await h.mode.handleUsageCommand(reports);
-		expect(showDashboard).toHaveBeenCalledWith(reports, undefined);
+		expect(showDashboard).toHaveBeenCalledWith(reports, undefined, []);
 		expect(h.mode.shell.transcript.blocks()).toEqual([streamedReply]);
 
 		await endTurn();

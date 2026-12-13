@@ -30,12 +30,13 @@ import {
 	storeCredentialMasterKey,
 } from "./credential-cipher";
 import type { AuthCredentialStore, CredentialRefreshLeaseFence, CredentialRefreshLeaseHolder } from "./store";
-import type {
-	AuthCredential,
-	DisabledCredentialSummary,
-	OAuthCredential,
-	StoredAuthCredential,
-	StoredCredentialBlock,
+import {
+	type AuthCredential,
+	type DisabledCredentialSummary,
+	MANUAL_DISABLED_CAUSE,
+	type OAuthCredential,
+	type StoredAuthCredential,
+	type StoredCredentialBlock,
 } from "./types";
 import type { OAuthCredentials } from "../registry/oauth/types";
 import type { Provider } from "../types";
@@ -528,6 +529,7 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 	#insertStmt: Statement;
 	#updateStmt: Statement;
 	#deleteStmt: Statement;
+	#enableStmt: Statement;
 	#deleteByProviderStmt: Statement;
 	#hardDeleteStmt: Statement;
 	#getCacheStmt: Statement;
@@ -599,6 +601,9 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			);
 			this.#deleteStmt = prepare(
 				`UPDATE auth_credentials SET disabled_cause = ?, updated_at = ${SQLITE_NOW_EPOCH} WHERE id = ? AND disabled_cause IS NULL`,
+			);
+			this.#enableStmt = prepare(
+				`UPDATE auth_credentials SET disabled_cause = NULL, updated_at = ${SQLITE_NOW_EPOCH} WHERE id = ? AND disabled_cause = ?`,
 			);
 			this.#deleteByProviderStmt = prepare(
 				`UPDATE auth_credentials SET disabled_cause = ?, updated_at = ${SQLITE_NOW_EPOCH} WHERE provider = ? AND disabled_cause IS NULL`,
@@ -2074,6 +2079,26 @@ export class SqliteAuthCredentialStore implements AuthCredentialStore {
 			// Ignore delete failures
 			return false;
 		}
+	}
+
+	/** Park an OAuth login only when no exchange could still rotate its refresh token. */
+	disableAuthCredentialManually(id: number): "disabled" | "refreshing" | "missing" {
+		return this.#db
+			.transaction((): "disabled" | "refreshing" | "missing" => {
+				if (this.getCredentialRefreshLeaseExpiresAt(id) !== undefined) return "refreshing";
+				const row = this.#credentialState(id);
+				if (row?.credential_type !== "oauth") return "missing";
+				return this.#deleteStmt.run(MANUAL_DISABLED_CAUSE, id).changes > 0 ? "disabled" : "missing";
+			})
+			.immediate();
+	}
+
+	/**
+	 * Restore a manually disabled row with its stored login.
+	 * Returns false when no manually disabled row has this id.
+	 */
+	enableAuthCredential(id: number): boolean {
+		return this.#enableStmt.run(id, MANUAL_DISABLED_CAUSE).changes > 0;
 	}
 
 	/**

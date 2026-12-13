@@ -1102,7 +1102,7 @@ export interface InteractiveModeContext {
 	// Selector handling
 	showSettingsSelector(): void;
 	/** Open the fullscreen `/usage` dashboard overlay for the given reports. */
-	showUsageDashboard(reports: UsageReport[], sessionAiu?: AiuTotals): void;
+	showUsageDashboard(reports: UsageReport[], sessionAiu?: AiuTotals, manualDisables?: readonly string[]): void;
 	showAdvisorConfigure(): void;
 	showHistorySearch(): void;
 	showExtensionsDashboard(): void;

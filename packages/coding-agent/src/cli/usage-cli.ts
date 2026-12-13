@@ -16,6 +16,7 @@ import {
 	type OAuthAccountSummary,
 	type ResetCreditRedeemOutcome,
 	isWithinUsageReserve,
+	MANUAL_DISABLED_CAUSE,
 	resolveCredentialIdentityKey,
 	resolveUsedFraction,
 	type UsageHistoryEntry,
@@ -638,6 +639,7 @@ export function actionableDisables(
 
 function isActionableDisable(summary: DisabledCredentialSummary, activeAccounts: UsageAccountIdentity[]): boolean {
 	if (summary.type !== "oauth") return false;
+	if (summary.cause === MANUAL_DISABLED_CAUSE) return true;
 	if (/^(replaced by|deleted by user)/i.test(summary.cause)) return false;
 
 	// Do not display tombstone if there is an active account for the same provider
@@ -1010,7 +1012,9 @@ export function formatUsageBreakdown(
 			const label = disabledIdentityLabel(summary, redaction);
 			const ago = summary.disabledAtMs !== undefined ? ` ${formatDuration(nowMs - summary.disabledAtMs)} ago` : "";
 			lines.push(
-				`  ${chalk.red(`✗ ${label} — disabled${ago}: ${sanitizeText(shortDisableCause(summary.cause))}`)} ${chalk.dim("(re-login to restore)")}`,
+				summary.cause === MANUAL_DISABLED_CAUSE
+					? `  ${chalk.yellow(`✗ ${label} — disabled (manual)${ago}`)} ${chalk.dim(`(omp auth enable ${provider} to restore)`)}`
+					: `  ${chalk.red(`✗ ${label} — disabled${ago}: ${sanitizeText(shortDisableCause(summary.cause))}`)} ${chalk.dim("(re-login to restore)")}`,
 			);
 		}
 

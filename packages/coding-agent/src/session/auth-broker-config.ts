@@ -71,6 +71,12 @@ interface DiscoveredAuthStorage extends AuthStorage {
 	[AUTH_OPEN_CONFIG]?: OpenedAuthConfig;
 }
 
+/** Directory of the session's local credential database, when opened by session discovery. */
+export function localAuthStoreDir(storage: AuthStorage): string | undefined {
+	const opened = (storage as DiscoveredAuthStorage)[AUTH_OPEN_CONFIG];
+	return opened?.brokerConfig === null ? opened.agentDir : undefined;
+}
+
 /** Never let an injected scope or a child overlay redirect a different agent directory's credentials. */
 function persistedRoot(settings: Settings, agentDir: string): Settings | undefined {
 	const parent = settings.overlayParent();

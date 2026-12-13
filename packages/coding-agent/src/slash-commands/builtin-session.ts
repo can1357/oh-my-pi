@@ -23,9 +23,13 @@ import {
 	resolveScheduleWhen,
 } from "../session/scheduled-prompts";
 import { getOAuthProviders } from "@oh-my-pi/pi-ai/oauth";
+import { openLocalAuthCredentialStore } from "@oh-my-pi/pi-ai/auth-broker";
 import { journalJudgmentUsage, resolveJudge, sharedJudgmentCache } from "../judgment";
 import type { AgentSession } from "../session/agent-session";
 import { isLocalAgentSession } from "../session/agent-session-handle";
+import { toggleAuthAccount } from "../session/auth-account-toggle";
+import { localAuthStoreDir } from "../session/auth-broker-config";
+import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
 import type { SessionOAuthAccountList } from "../session/agent-session-types";
 import type { ResetUsageAccount } from "../modes/view-model/overlays/reset-usage-selector";
 import {
@@ -65,6 +69,8 @@ import { StatsNotice } from "../ui/overlays/panels/stats-notice";
 
 const SESSION_INPUT_HINT = "[info|delete|pin [account]|unpin]";
 const SESSION_USAGE = `Usage: /session ${SESSION_INPUT_HINT}`;
+const AUTH_INPUT_HINT = "<disable|enable> <provider> [account]";
+const AUTH_USAGE = `Usage: /auth ${AUTH_INPUT_HINT}`;
 const SECRETS_USAGE =
 	"Usage: /secrets [list | add [name] | rm <name> | rm #<n>]. Enter values only in the hidden prompt.";
 const JOBS_USAGE = "Usage: /jobs [full|kill <id>|kill all]";
@@ -552,6 +558,38 @@ export const BUILTIN_SESSION_SLASH_COMMANDS: ReadonlyArray<SlashCommandSpec> = [
 			} else if (!verb || (verb === "info" && !rest)) await ctx.handleSessionCommand();
 			else ctx.showStatus(SESSION_USAGE);
 			clearSubmittedText(runtime);
+		},
+	},
+	{
+		name: "auth",
+		description: "Disable or re-enable a stored OAuth account",
+		acpInputHint: AUTH_INPUT_HINT,
+		subcommands: subcommands({
+			disable: ["Take one account out of the provider pool", "<provider> [account]"],
+			enable: ["Return one manually disabled account to the provider pool", "<provider> [account]"],
+		}),
+		allowArgs: true,
+		handle: async (command, runtime) => {
+			const { verb, rest } = parseSubcommand(command.args);
+			const [provider, selector] = rest.match(/^(\S+)(?:\s+([\s\S]+))?$/)?.slice(1) ?? [];
+			if ((verb !== "disable" && verb !== "enable") || !provider) return usage(AUTH_USAGE, runtime);
+			const credentials = runtime.session.modelRegistry.authStorage;
+			const dir = localAuthStoreDir(credentials);
+			if (!dir) return usage("Run omp auth on the host that stores the provider credentials.", runtime);
+			try {
+				const store = await openLocalAuthCredentialStore(dir);
+				try {
+					const result = await toggleAuthAccount(store, verb, provider, selector, "/auth");
+					if (result.changed) await credentials.credentials.poll();
+					if (runtime.report && result.message.includes("\n")) runtime.report("Provider accounts", result.message);
+					else await runtime.output(result.message);
+					if (selector && !result.changed) return commandConsumed({ failed: true });
+				} finally {
+					store.close();
+				}
+			} catch (error) {
+				return usage(`Could not update provider account: ${sanitizeDisplayLine(errorMessage(error))}`, runtime);
+			}
 		},
 	},
 	{

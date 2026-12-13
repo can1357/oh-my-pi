@@ -1,0 +1,136 @@
+import { type DisabledCredentialSummary, MANUAL_DISABLED_CAUSE, type SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
+import { sanitizeDisplayLine } from "../extensibility/inventory/display-text";
+
+export function isManuallyDisabledOAuthAccount(summary: DisabledCredentialSummary): boolean {
+	return summary.type === "oauth" && summary.cause === MANUAL_DISABLED_CAUSE;
+}
+
+export function formatManuallyDisabledOAuthAccount(summary: DisabledCredentialSummary): string {
+	return `${sanitizeDisplayLine(summary.provider)} · ${accountChoice(summary.id, summary).label} — disabled (manual)`;
+}
+
+/** One stored OAuth account that `omp auth disable|enable` can pick. */
+interface AuthAccountChoice {
+	/** Database row id of the credential. */
+	id: number;
+	label: string;
+	/** Strings a selector matches: email, account id, org id and name, and `#<row id>`. */
+	identities: string[];
+}
+
+/** Store operations `omp auth disable|enable` uses. */
+type AuthAccountToggleStore = Pick<
+	SqliteAuthCredentialStore,
+	"listAuthCredentials" | "listDisabledCredentials" | "disableAuthCredentialManually" | "enableAuthCredential"
+>;
+
+/** What {@link toggleAuthAccount} did, with the text to show the user. */
+export interface AuthAccountToggleResult {
+	/** True when one account was disabled or enabled. */
+	changed: boolean;
+	message: string;
+}
+
+function accountChoice(
+	id: number,
+	identity: { email?: string; accountId?: string; orgId?: string; orgName?: string },
+): AuthAccountChoice {
+	const base = sanitizeDisplayLine(identity.email ?? identity.accountId ?? "") || `OAuth login #${id}`;
+	const org = sanitizeDisplayLine(identity.orgName ?? identity.orgId ?? "");
+	const identities = [identity.email, identity.accountId, identity.orgId, identity.orgName, `#${id}`].filter(
+		(value): value is string => typeof value === "string" && value.length > 0,
+	);
+	return { id, label: org && org !== base ? `${base} · ${org}` : base, identities };
+}
+
+/**
+ * Accounts that `selector` names: a 1-based position in `choices`, an exact
+ * email, account id, org or `#<row id>` (case ignored), or else a prefix of one.
+ */
+function matchAuthAccounts(choices: readonly AuthAccountChoice[], selector: string): AuthAccountChoice[] {
+	const wanted = selector.trim().toLowerCase();
+	if (!wanted) return [];
+	if (/^\d+$/.test(wanted)) {
+		const positioned = choices[Number(wanted) - 1];
+		if (positioned) return [positioned];
+	}
+	const exact = choices.filter(choice => choice.identities.some(value => value.trim().toLowerCase() === wanted));
+	if (exact.length > 0) return exact;
+	return choices.filter(choice => choice.identities.some(value => value.trim().toLowerCase().startsWith(wanted)));
+}
+
+function listAccounts(choices: readonly AuthAccountChoice[]): string {
+	return choices.map((choice, index) => `  ${index + 1}. ${choice.label}`).join("\n");
+}
+
+/**
+ * `omp auth disable|enable <provider> [account]`. Disable marks one active
+ * OAuth account of `provider` with {@link MANUAL_DISABLED_CAUSE}, so omp stops
+ * picking it but keeps its login; enable clears that mark. Accounts disabled
+ * for another cause (a revoked or invalid token) cannot be enabled: they need a
+ * new login. Without a selector, or when it matches no single account, nothing
+ * changes and the message lists the accounts to pick from.
+ */
+export async function toggleAuthAccount(
+	store: AuthAccountToggleStore,
+	action: "disable" | "enable",
+	provider: string,
+	selector?: string,
+	command = "omp auth",
+): Promise<AuthAccountToggleResult> {
+	const providerLabel = sanitizeDisplayLine(provider);
+	const choices =
+		action === "disable"
+			? store
+					.listAuthCredentials(provider)
+					.flatMap(row => (row.credential.type === "oauth" ? [accountChoice(row.id, row.credential)] : []))
+			: (await store.listDisabledCredentials(provider))
+					.filter(isManuallyDisabledOAuthAccount)
+					.map(row => accountChoice(row.id, row));
+	if (choices.length === 0) {
+		return {
+			changed: false,
+			message:
+				action === "disable"
+					? `No active ${providerLabel} OAuth accounts to disable.`
+					: `No ${providerLabel} accounts were disabled with \`${command} disable\`.`,
+		};
+	}
+	const invocation = `${command} ${action} ${providerLabel}`;
+	const pick = `${invocation} <number|email|account id|prefix>`;
+	if (selector === undefined || selector.trim() === "") {
+		const heading =
+			action === "disable" ? `Active ${providerLabel} accounts:` : `Disabled ${providerLabel} accounts:`;
+		return { changed: false, message: `${heading}\n${listAccounts(choices)}\nPick one: ${pick}` };
+	}
+	const matches = matchAuthAccounts(choices, selector);
+	if (matches.length !== 1) {
+		const problem =
+			matches.length === 0
+				? `No ${providerLabel} account to ${action} matches "${sanitizeDisplayLine(selector)}".`
+				: `"${sanitizeDisplayLine(selector)}" matches ${matches.length} ${providerLabel} accounts.`;
+		return { changed: false, message: `${problem}\n${listAccounts(choices)}\nPick one: ${pick}` };
+	}
+	const account = matches[0]!;
+	if (action === "disable") {
+		const outcome = store.disableAuthCredentialManually(account.id);
+		if (outcome === "refreshing") {
+			return {
+				changed: false,
+				message: `${account.label} is refreshing its login. Try again when the refresh finishes.`,
+			};
+		}
+		if (outcome === "missing") {
+			return { changed: false, message: `${account.label} is no longer active.` };
+		}
+		const rowSelector = command === "omp auth" ? `'#${account.id}'` : `#${account.id}`;
+		return {
+			changed: true,
+			message: `Disabled ${account.label} for ${providerLabel}. Restore it with \`${command} enable ${providerLabel} ${rowSelector}\`.`,
+		};
+	}
+	if (!store.enableAuthCredential(account.id)) {
+		return { changed: false, message: `${account.label} is no longer disabled.` };
+	}
+	return { changed: true, message: `Enabled ${account.label} for ${providerLabel}.` };
+}

@@ -8,6 +8,8 @@
  * account, an imported API key replaces the provider's stored API key, and
  * everything else is kept. `omp auth key` prints the master key that encrypts
  * `agent.db`; `omp auth key <key|->` installs one and re-encrypts under it.
+ * `omp auth disable <provider> <account>` takes one OAuth account out of the
+ * provider's pool and keeps its login; `omp auth enable` puts it back.
  */
 import {
 	type AuthCredential,
@@ -26,6 +28,7 @@ import { getAgentDbPath, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import { Args, CliUsageError, Command } from "@oh-my-pi/pi-utils/cli";
 import { authHelp as commandHelp } from "../cli/command-help";
+import { toggleAuthAccount } from "../session/auth-account-toggle";
 import { resolveAuthBrokerConfig } from "../session/auth-broker-config";
 
 /** Format version of the `omp auth export` document. */
@@ -219,13 +222,18 @@ export default class Auth extends Command {
 
 	static args = {
 		action: Args.string({
-			description: "export, import, or key",
+			description: "export, import, key, disable, or enable",
 			required: true,
-			options: ["export", "import", "key"],
+			options: ["export", "import", "key", "disable", "enable"],
 		}),
 		file: Args.string({
 			description:
-				"File written by `omp auth export`, or - for stdin (import); a new master key, or - for stdin (key)",
+				"File written by `omp auth export`, or - for stdin (import); a new master key, or - for stdin (key); a provider id (disable, enable)",
+			required: false,
+		}),
+		account: Args.string({
+			description:
+				"Account to disable or enable: its number in the list, email, account id, or a unique prefix (disable, enable)",
 			required: false,
 		}),
 	};
@@ -236,6 +244,8 @@ export default class Auth extends Command {
 		"# Copy credentials to another machine over SSH\n  omp auth export | ssh host omp auth import -",
 		"# Print the master key that encrypts this machine's agent.db (keep it secret)\n  omp auth key",
 		"# Give another machine the same master key, re-encrypting its stored credentials\n  omp auth key | ssh host omp auth key -",
+		"# List the Anthropic accounts, then stop omp from using one of them (its login is kept)\n  omp auth disable anthropic\n  omp auth disable anthropic work@example.com",
+		"# Turn a disabled account back on without logging in again\n  omp auth enable anthropic work@example.com",
 	];
 
 	async run(): Promise<void> {
@@ -253,6 +263,13 @@ export default class Auth extends Command {
 		if (action === "key" && argv.length > 2) {
 			throw new CliUsageError(`Unexpected argument "${argv[2]}". Usage: omp auth key [<key>|-]`);
 		}
+		const toggle = action === "disable" || action === "enable" ? action : undefined;
+		if (toggle && !args.file) {
+			throw new CliUsageError(`Missing provider. Usage: omp auth ${toggle} <provider> [account]`);
+		}
+		if (toggle && argv.length > 3) {
+			throw new CliUsageError(`Unexpected argument "${argv[3]}". Usage: omp auth ${toggle} <provider> [account]`);
+		}
 		// The master key protects this machine's agent.db, broker or not.
 		if (action === "key") {
 			await runKey(args.file);
@@ -266,6 +283,18 @@ export default class Auth extends Command {
 					"Run this on the broker host, or disable the broker (`omp config reset auth.broker.url`) first.\n",
 			);
 			process.exitCode = 1;
+			return;
+		}
+
+		if (toggle) {
+			const store = await openLocalAuthCredentialStore();
+			try {
+				const result = await toggleAuthAccount(store, toggle, args.file ?? "", args.account);
+				process.stderr.write(`${result.message}\n`);
+				if (!result.changed && args.account?.trim()) process.exitCode = 1;
+			} finally {
+				store.close();
+			}
 			return;
 		}
 

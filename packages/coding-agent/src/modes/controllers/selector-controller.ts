@@ -88,7 +88,7 @@ import { providerDisplayName } from "@oh-my-pi/pi-catalog/compat/auth";
 import type { LogoutAccount, LogoutAccountAction } from "../view-model/overlays/logout-account-selector";
 import { describeRedeemOutcome, toResetUsageAccounts } from "../../slash-commands/helpers/reset-usage";
 import { toSessionPinAccounts } from "../../slash-commands/helpers/session-pin";
-import { requestUsageReports } from "../../slash-commands/helpers/usage-report";
+import { listManualUsageDisables, requestUsageReports } from "../../slash-commands/helpers/usage-report";
 import {
 	accountIdentityLabel,
 	collectStoredAccounts,
@@ -602,13 +602,13 @@ export class SelectorController {
 	 * idiom): compact subscriptions grid + daily activity heatmap, with the
 	 * classic full report one keypress away. Takes no transcript space.
 	 */
-	showUsageDashboard(reports: UsageReport[], sessionAiu?: AiuTotals): void {
+	showUsageDashboard(reports: UsageReport[], sessionAiu?: AiuTotals, manualDisables: readonly string[] = []): void {
 		// Checked here, not before the fetch: a repeat `/usage` whose fetch lands
 		// while the first dashboard is open focuses it instead of stacking a copy.
 		const kind = "usage-dashboard";
 		if (this.#focusOpenMenu(kind)) return;
 		const authStorage = this.ctx.session.modelRegistry.authStorage;
-		const dashboardData = (reports: UsageReport[]) => {
+		const dashboardData = (reports: UsageReport[], manualDisables: readonly string[]) => {
 			const accounts = selectReportableAccounts(
 				collectStoredAccounts(authStorage),
 				provider => authStorage.usage.providerFor(provider) !== undefined,
@@ -617,10 +617,11 @@ export class SelectorController {
 				provider: account.provider,
 				label: [accountIdentityLabel(account), usageAuthRejectedHint(account)].filter(Boolean).join(" — "),
 			}));
-			return { reports, unavailableAccounts };
+			return { reports, unavailableAccounts, manualDisables };
 		};
-		const data = dashboardData(reports);
-		if (reports.length === 0 && data.unavailableAccounts.length === 0 && sessionAiu === undefined) {
+		let latestReports = reports;
+		const data = dashboardData(latestReports, manualDisables);
+		if (reports.length === 0 && data.unavailableAccounts.length === 0 && manualDisables.length === 0 && !sessionAiu) {
 			this.ctx.showWarning("No usage data available.");
 			return;
 		}
@@ -656,8 +657,12 @@ export class SelectorController {
 				}
 			},
 			refresh: async () => {
-				const refreshed = await requestUsageReports(this.ctx.session);
-				return refreshed && dashboardData(refreshed);
+				const [refreshed, manualDisables] = await Promise.all([
+					requestUsageReports(this.ctx.session),
+					listManualUsageDisables(authStorage),
+				]);
+				latestReports = refreshed ?? latestReports;
+				return dashboardData(latestReports, manualDisables);
 			},
 			terminalRows: () => size().rows,
 			onClose: () => menu.handle?.close(),

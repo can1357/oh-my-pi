@@ -7999,8 +7999,8 @@ export class InteractiveMode implements InteractiveModeContext {
 		this.#selectorController.showSettingsSelector();
 	}
 
-	showUsageDashboard(reports: UsageReport[], sessionAiu?: AiuTotals): void {
-		this.#selectorController.showUsageDashboard(reports, sessionAiu);
+	showUsageDashboard(reports: UsageReport[], sessionAiu?: AiuTotals, manualDisables?: readonly string[]): void {
+		this.#selectorController.showUsageDashboard(reports, sessionAiu, manualDisables);
 	}
 
 	showAdvisorConfigure(): void {

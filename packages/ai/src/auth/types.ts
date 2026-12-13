@@ -113,6 +113,12 @@ export interface StoredCredentialBlock {
 }
 
 /**
+ * `disabled_cause` of a row the user turned off by hand (`omp auth disable`).
+ * Only rows with this cause can be turned back on without a new login.
+ */
+export const MANUAL_DISABLED_CAUSE = "manual";
+
+/**
  * Identity slice of a disabled (soft-deleted) credential tombstone — cause and
  * account identity only, never token material. Surfaced so auto-disabled
  * accounts (e.g. an expired Anthropic OAuth grant) stay visible in `omp usage`

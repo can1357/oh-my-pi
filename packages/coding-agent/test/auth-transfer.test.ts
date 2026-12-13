@@ -1,11 +1,12 @@
 import { expect, it } from "bun:test";
-import { type AuthCredential, type OAuthCredential, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
+import { type AuthCredential, AuthStorage, type OAuthCredential, SqliteAuthCredentialStore } from "@oh-my-pi/pi-ai";
 import {
 	AuthTransferError,
 	exportAuthCredentials,
 	importAuthCredentials,
 	parseAuthExport,
 } from "@oh-my-pi/pi-coding-agent/commands/auth";
+import { toggleAuthAccount } from "@oh-my-pi/pi-coding-agent/session/auth-account-toggle";
 import { TempDir } from "@oh-my-pi/pi-utils";
 
 const apiKey: AuthCredential = { type: "api_key", key: "test-laptop-key" };
@@ -57,4 +58,79 @@ it("rejects a credential with a broker-owned refresh token", () => {
 	});
 	expect(() => parseAuthExport(doc)).toThrow(AuthTransferError);
 	expect(() => parseAuthExport(doc)).toThrow(/credentials\[0\] \(anthropic\).*refresh token/);
+});
+
+it("disables one OAuth account by selector and enables it again with its stored login", async () => {
+	using dir = TempDir.createSync("omp-auth-toggle-");
+	const store = await SqliteAuthCredentialStore.open(dir.join("agent.db"));
+	const livePool = new AuthStorage(await SqliteAuthCredentialStore.open(dir.join("agent.db")));
+	try {
+		await store.upsertAuthCredential("anthropic", login);
+		await store.upsertAuthCredential("anthropic", other);
+		await livePool.credentials.reload();
+		const active = () => livePool.credentials.list("anthropic").map(row => row.credential);
+
+		// "dev" is a unique email prefix: only that account leaves the pool.
+		expect((await toggleAuthAccount(store, "disable", "anthropic", "dev")).changed).toBe(true);
+		await livePool.credentials.poll();
+		expect(active()).toEqual([other]);
+		expect((await store.listDisabledCredentials("anthropic")).map(row => [row.email, row.cause])).toEqual([
+			["dev@example.com", "manual"],
+		]);
+
+		// Position 1 now names the only manually disabled account; enabling restores the same tokens.
+		expect((await toggleAuthAccount(store, "enable", "anthropic", "1")).changed).toBe(true);
+		await livePool.credentials.poll();
+		expect(active()).toEqual(expect.arrayContaining([login, other]));
+		expect(await store.listDisabledCredentials("anthropic")).toEqual([]);
+	} finally {
+		livePool.close();
+		store.close();
+	}
+});
+
+it("keeps an account active while another process is exchanging its refresh token", async () => {
+	using dir = TempDir.createSync("omp-auth-toggle-lease-");
+	const store = await SqliteAuthCredentialStore.open(dir.join("agent.db"));
+	const peer = await SqliteAuthCredentialStore.open(dir.join("agent.db"));
+	try {
+		const [row] = await peer.upsertAuthCredential("anthropic", login);
+		const id = row!.id;
+		expect(peer.tryAcquireCredentialRefreshLease(id, "refresher", Date.now() + 60_000)).toBe(true);
+		const deferred = await toggleAuthAccount(store, "disable", "anthropic", login.email);
+		expect(deferred.changed).toBe(false);
+		expect(deferred.message).toContain("refreshing its login");
+		const rotated = { ...login, refresh: "rotated-refresh-token" };
+		peer.updateAuthCredential(id, rotated);
+		peer.releaseCredentialRefreshLease(id, "refresher");
+		expect((await toggleAuthAccount(store, "disable", "anthropic", login.email)).changed).toBe(true);
+		expect((await toggleAuthAccount(store, "enable", "anthropic", login.email)).changed).toBe(true);
+		expect(store.listAuthCredentials("anthropic").map(row => row.credential)).toEqual([rotated]);
+	} finally {
+		peer.close();
+		store.close();
+	}
+});
+
+it("leaves the pool unchanged for an ambiguous selector and never enables an automatically disabled account", async () => {
+	using dir = TempDir.createSync("omp-auth-toggle-");
+	const store = await SqliteAuthCredentialStore.open(dir.join("agent.db"));
+	try {
+		await store.upsertAuthCredential("anthropic", login);
+		const [first, second] = await store.upsertAuthCredential("anthropic", other);
+		// "acct-" prefixes both account ids, so it names no single account.
+		const ambiguous = await toggleAuthAccount(store, "disable", "anthropic", "acct-");
+		expect(ambiguous.changed).toBe(false);
+		expect(ambiguous.message).toContain("dev@example.com");
+		expect(ambiguous.message).toContain("other@example.com");
+		expect(store.listAuthCredentials("anthropic")).toHaveLength(2);
+
+		// A revoked token needs a new login: enable does not list or restore it.
+		await store.deleteAuthCredential(first!.id, "oauth refresh failed: invalid_grant");
+		expect(store.enableAuthCredential(first!.id)).toBe(false);
+		expect((await toggleAuthAccount(store, "enable", "anthropic", "dev")).changed).toBe(false);
+		expect(store.listAuthCredentials("anthropic").map(row => row.id)).toEqual([second!.id]);
+	} finally {
+		store.close();
+	}
 });

@@ -812,6 +812,9 @@ export function UsageDashboard(props: { readonly model: UsageDashboardModel }): 
 				>
 					<Head model={model} />
 					<col key={view} role="omp.usage.body" gap="lg">
+						{model.data.manualDisables?.map(label => (
+							<text spans={[{ s: "warning", t: label }]} wrap="word" />
+						))}
 						{view === "detail" ? <Details model={model} /> : <Overview model={model} />}
 					</col>
 					<row key="actions" role="omp.actions" align="center" gap="sm">

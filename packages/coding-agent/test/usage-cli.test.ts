@@ -711,6 +711,14 @@ describe("formatUsageBreakdown", () => {
 		expect(text).not.toContain("Fireworks");
 	});
 
+	it("labels a manually disabled account as manual, restorable without a new login", () => {
+		const now = Date.now();
+		const disabled = [tombstone(30, "manual", { email: "parked@example.test", disabledAtMs: now - 2 * HOUR })];
+		const text = breakdown(reports, accounts, { now, disabled: actionableDisables(disabled, accounts) });
+		expect(text).toContain("✗ parked@example.test — disabled (manual) 2h ago (omp auth enable anthropic to restore)");
+		expect(text).not.toContain("re-login to restore");
+	});
+
 	it("suppresses a tombstone once an active login has its identity, or for identity-less MCP OAuth, its server", () => {
 		const active: UsageAccountIdentity[] = [{ provider: "anthropic", type: "oauth", email: "active@example.test" }];
 		const [revived, dead] = ["active@example.test", "dead@example.test"].map((email, id) =>
