@@ -380,6 +380,11 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	 * the batch is replaced.
 	 */
 	readonly #unsettledCalls = new Map<string, PromiseWithResolvers<void>>();
+	/**
+	 * Calls that completed the pool and are waiting before they return. A later one waits for every earlier
+	 * call of its message, so an earlier completing call must not wait for it in turn.
+	 */
+	readonly #waitingCompleters = new Set<string>();
 
 	get strict(): boolean {
 		return this.#workPoolItems().length === 0 && this.#schemaStrict;
@@ -532,26 +537,30 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 			const earlier = earlierCalls(context, signal, everyCall);
 			// A completing call counted its siblings' reservations, but a sibling's `tool_result` hook may still
 			// reject it after this call returns; the run would then end with that key missing.
-			const siblings = result.details.complete === true ? this.#unsettledSiblings(toolCallId, context) : undefined;
-			if (earlier || siblings) {
+			const settling = result.details.complete === true && this.#reportsFinalResults();
+			if (earlier || settling) {
 				const batch = this.#workPoolBatchKey;
+				if (settling) this.#waitingCompleters.add(toolCallId);
 				try {
 					await earlier;
-					if (siblings) await (signal ? untilAborted(signal, siblings) : siblings);
+					if (settling) await this.#siblingsSettled(toolCallId, context, signal);
 					signal?.throwIfAborted();
 				} catch (error) {
 					// The reserved item was never delivered; a kept-alive worker can retry it.
 					this.releaseRejected(toolCallId);
 					throw error;
+				} finally {
+					this.#waitingCompleters.delete(toolCallId);
 				}
 				// A sibling of the message may have been rejected after this one counted it (its reservation is
-				// released then): the pool is not complete after all.
+				// released then), or its key may now be held by a sibling still waiting to complete it: the pool
+				// is not complete for this call.
 				if (result.details.complete === true) {
 					const items = this.#workPoolItems();
 					// A replaced batch would read as "every key remaining"; its reservations are gone with it.
 					const remaining =
 						this.#workPoolBatchKey === batch
-							? items.filter(item => !this.#workPoolReservations.has(item.id))
+							? items.filter(item => !this.#countsTowardPool(item.id, toolCallId, settling))
 							: [];
 					if (remaining.length > 0) {
 						result.details.complete = undefined;
@@ -576,8 +585,9 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	/**
 	 * Drop the reservation a yield call holds, for a call whose final result is an error after the tool
 	 * accepted it (an extension's `tool_result` hook can flip it) or that was aborted while waiting: the
-	 * item was not delivered, so its key must be resendable and must not count toward the pool. Only the
-	 * call that owns a reservation releases it: a call the tool rejected owns nothing, and a repeated
+	 * item was not delivered, so its key must be resendable and must not count toward the pool. The call is
+	 * settled too, so a completing sibling waiting on it goes on. Only the call that owns a reservation
+	 * releases it: a call the tool rejected owns nothing, and a repeated
 	 * release, or one after a resend re-reserved the key under another call, finds no reservation of its
 	 * own. A replaced batch has no reservations left. Reservations of an earlier run are retired at the run
 	 * boundary, so a call that reuses such a run's id, even one rejected before `execute`, frees nothing.
@@ -609,17 +619,44 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 	}
 
 	/**
-	 * Settles once every other call of this call's message that holds a reservation has its final result.
-	 * Only a local `AgentSession` reports final results ({@link settleYield}); elsewhere nothing would, so
-	 * there is no wait.
+	 * Only a local `AgentSession` reports final results ({@link settleYield}); elsewhere nothing would, so a
+	 * completing call neither waits for its siblings nor discounts their reservations.
 	 */
-	#unsettledSiblings(toolCallId: string, context: AgentToolContext | undefined): Promise<unknown> | undefined {
+	#reportsFinalResults(): boolean {
 		const owner = this.#session.getAgentSession?.();
-		if (owner === undefined || !isLocalAgentSession(owner)) return undefined;
-		const pending = (context?.toolCall?.toolCalls ?? []).flatMap(call =>
-			call.id === toolCallId ? [] : (this.#unsettledCalls.get(call.id)?.promise ?? []),
-		);
-		return pending.length > 0 ? Promise.all(pending) : undefined;
+		return owner !== undefined && isLocalAgentSession(owner);
+	}
+
+	/**
+	 * Waits until every other call of this call's message that holds a reservation has its final result, except
+	 * the ones also waiting to complete the pool. Checks again after each wait: a key a rejected sibling
+	 * released may have been reserved by another sibling meanwhile.
+	 */
+	async #siblingsSettled(
+		toolCallId: string,
+		context: AgentToolContext | undefined,
+		signal: AbortSignal | undefined,
+	): Promise<void> {
+		const ids = context?.toolCall?.toolCalls.map(call => call.id) ?? [];
+		for (;;) {
+			const pending = ids.flatMap(id =>
+				id === toolCallId || this.#waitingCompleters.has(id) ? [] : (this.#unsettledCalls.get(id)?.promise ?? []),
+			);
+			if (pending.length === 0) return;
+			await untilAborted(signal, Promise.all(pending));
+		}
+	}
+
+	/**
+	 * Whether `itemId` counts toward the pool for the completing call `toolCallId`. When siblings report their
+	 * final results (`settling`), a key held by another call still waiting to complete does not count: that
+	 * call ends the run itself, or gives the key back.
+	 */
+	#countsTowardPool(itemId: string, toolCallId: string, settling: boolean): boolean {
+		const owner = this.#workPoolReservations.get(itemId);
+		if (owner === undefined) return false;
+		if (!settling || owner === toolCallId || typeof owner !== "string") return true;
+		return !this.#unsettledCalls.has(owner);
 	}
 
 	/**
@@ -831,7 +868,7 @@ export class YieldTool implements AgentTool<TSchema, YieldDetails> {
 		if (workPoolItemId !== undefined) {
 			submittedWorkPoolItem = workPoolItems.find(item => item.id === workPoolItemId);
 			this.#workPoolReservations.set(workPoolItemId, toolCallId);
-			if (!this.#unsettledCalls.has(toolCallId)) this.#unsettledCalls.set(toolCallId, Promise.withResolvers<void>());
+			this.#unsettledCalls.set(toolCallId, Promise.withResolvers<void>());
 			remainingWorkPoolItems = workPoolItems.filter(item => !this.#workPoolReservations.has(item.id));
 			workPoolComplete = remainingWorkPoolItems.length === 0;
 		}

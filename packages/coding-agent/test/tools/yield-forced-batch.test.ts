@@ -1,5 +1,10 @@
 import { describe, expect, it } from "bun:test";
-import type { AgentToolContext, AgentToolUpdateCallback, ToolCallContext } from "@oh-my-pi/pi-agent-core";
+import type {
+	AgentToolContext,
+	AgentToolResult,
+	AgentToolUpdateCallback,
+	ToolCallContext,
+} from "@oh-my-pi/pi-agent-core";
 import type { ToolCall } from "@oh-my-pi/pi-ai";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { CursorExecHandlers } from "@oh-my-pi/pi-coding-agent/cursor";
@@ -132,48 +137,83 @@ describe("workpool yields under the forced last reminder", () => {
 		expect(requests).toBe(1);
 	});
 
+	/** Steps a test runs around each yield call, by call id. */
+	interface YieldScript {
+		/** Runs before the call reaches the tool. */
+		before?(id: string): Promise<void> | undefined;
+		/** Runs once the tool has reserved the call's key: it does so before its first await. */
+		reserved?(id: string): void;
+		/** The call's `tool_result` hook, run after the tool returns: may hold the result or replace it. */
+		hook?(id: string, result: AgentToolResult<YieldDetails>): Promise<AgentToolResult<YieldDetails>>;
+		/** Runs when the session releases the call's reservation. */
+		released?(id: string): void;
+	}
+
+	class ScriptedYield extends YieldTool {
+		readonly #script: YieldScript;
+		constructor(tools: ToolSession, script: YieldScript) {
+			super(tools);
+			this.#script = script;
+		}
+		override async execute(
+			toolCallId: string,
+			params: unknown,
+			signal?: AbortSignal,
+			onUpdate?: AgentToolUpdateCallback<YieldDetails>,
+			context?: AgentToolContext,
+		) {
+			await this.#script.before?.(toolCallId);
+			const pending = super.execute(toolCallId, params, signal, onUpdate, context);
+			this.#script.reserved?.(toolCallId);
+			const result = await pending;
+			return this.#script.hook ? this.#script.hook(toolCallId, result) : result;
+		}
+		override releaseRejected(toolCallId: string): void {
+			super.releaseRejected(toolCallId);
+			this.#script.released?.(toolCallId);
+		}
+	}
+
 	/**
-	 * Key 2 (call b) reaches the tool first; key 1 (call a) then counts b's reservation and completes the pool,
-	 * while b's `tool_result` hook is still running. The hook ends after a has counted b, and `rejectB` decides
-	 * whether it turns b into an error.
+	 * b reaches the tool first and holds `bKey`; `first` then reserves its key and completes the pool while b's
+	 * `tool_result` hook is still running. The hook rejects b once `holdBUntil` reserved its key.
 	 */
-	function lateHookOnSibling(rejectB: boolean) {
-		return class LateHookOnSibling extends YieldTool {
-			readonly #bExecuted = Promise.withResolvers<void>();
-			readonly #aCounted = Promise.withResolvers<void>();
-			override async execute(
-				toolCallId: string,
-				params: unknown,
-				signal?: AbortSignal,
-				onUpdate?: AgentToolUpdateCallback<YieldDetails>,
-				context?: AgentToolContext,
-			) {
-				if (toolCallId === "a") {
-					await this.#bExecuted.promise;
-					// The tool reserves synchronously when it starts, before its first await.
-					const result = super.execute(toolCallId, params, signal, onUpdate, context);
-					this.#aCounted.resolve();
-					return result;
-				}
-				const result = await super.execute(toolCallId, params, signal, onUpdate, context);
-				if (toolCallId !== "b") return result;
-				this.#bExecuted.resolve();
-				await this.#aCounted.promise;
-				return rejectB ? { ...result, isError: true } : result;
-			}
+	function rejectSiblingAfterCompletion(holdBUntil: string, script: YieldScript = {}) {
+		const bExecuted = Promise.withResolvers<void>();
+		const counted = Promise.withResolvers<void>();
+		const bReleased = Promise.withResolvers<void>();
+		return {
+			bReleased: bReleased.promise,
+			script: {
+				before: id => (id === holdBUntil ? bExecuted.promise : script.before?.(id)),
+				reserved: id => {
+					if (id === holdBUntil) counted.resolve();
+				},
+				hook: async (id, result) => {
+					if (id !== "b") return result;
+					bExecuted.resolve();
+					await counted.promise;
+					return { ...result, isError: true };
+				},
+				released: id => {
+					if (id === "b") bReleased.resolve();
+				},
+			} satisfies YieldScript,
 		};
 	}
-	const keysOneAndTwo = [yieldCall("a", { key: 1, data: "one" }), yieldCall("b", { key: 2, data: "two" })];
 
 	it.each([
 		["the forced last reminder", true],
 		["a free-running turn", false],
 	])("under %s, keeps the run open when a hook rejects a sibling the completing yield counted", async (_, forced) => {
-		const LateHook = lateHookOnSibling(true);
+		const { script } = rejectSiblingAfterCompletion("a");
 		const { ends, requests } = await runForced(
 			2,
-			[keysOneAndTwo, [yieldCall("c", { key: 2, data: "two" })]],
-			tools => new LateHook(tools),
+			[
+				[yieldCall("a", { key: 1, data: "one" }), yieldCall("b", { key: 2, data: "two" })],
+				[yieldCall("c", { key: 2, data: "two" })],
+			],
+			tools => new ScriptedYield(tools, script),
 			forced,
 		);
 		expect(ends).toEqual([
@@ -184,60 +224,86 @@ describe("workpool yields under the forced last reminder", () => {
 		expect(requests).toBe(2);
 	});
 
-	it("completes the pool once a sibling the completing yield counted keeps its result", async () => {
-		const LateHook = lateHookOnSibling(false);
-		const { ends, requests } = await runForced(2, [keysOneAndTwo], tools => new LateHook(tools));
-		expect(ends).toEqual([
-			["b", false],
-			["a", false],
-		]);
+	it("leaves a key to the later completing call when a sibling reserves it during the wait", async () => {
+		// b's rejection frees key 2 while a waits; c takes it and completes too, waiting for a as an earlier call.
+		const flow = rejectSiblingAfterCompletion("a", { before: id => (id === "c" ? flow.bReleased : undefined) });
+		const { ends, requests } = await runForced(
+			2,
+			[
+				[
+					yieldCall("a", { key: 1, data: "one" }),
+					yieldCall("b", { key: 2, data: "two" }),
+					yieldCall("c", { key: 2, data: "again" }),
+				],
+			],
+			tools => new ScriptedYield(tools, flow.script),
+		);
+		expect(Object.fromEntries(ends)).toEqual({ a: false, b: true, c: false });
+		expect(requests).toBe(1);
+	});
+
+	it("does not wait on a later sibling that waits for it to complete the same pool", async () => {
+		// x completes first and waits for every earlier call; y then takes the key b's rejection freed and completes
+		// too. Waiting on each other would hang the run.
+		const flow = rejectSiblingAfterCompletion("x", { before: id => (id === "y" ? flow.bReleased : undefined) });
+		const { ends, requests } = await runForced(
+			2,
+			[
+				[
+					yieldCall("y", { key: 1, data: "one" }),
+					yieldCall("b", { key: 1, data: "first" }),
+					yieldCall("x", { key: 2, data: "two" }),
+				],
+			],
+			tools => new ScriptedYield(tools, flow.script),
+		);
+		expect(Object.fromEntries(ends)).toEqual({ b: true, x: false, y: false });
 		expect(requests).toBe(1);
 	});
 
 	it("stops a completing yield's wait on its sibling when the run is aborted", async () => {
 		// b's hook outlasts the abort; a must not hold the run until it ends.
-		const bHook = Promise.withResolvers<void>();
-		const aCounted = Promise.withResolvers<void>();
-		class SlowSiblingHook extends YieldTool {
-			readonly #bExecuted = Promise.withResolvers<void>();
-			override async execute(
-				toolCallId: string,
-				params: unknown,
-				signal?: AbortSignal,
-				onUpdate?: AgentToolUpdateCallback<YieldDetails>,
-				context?: AgentToolContext,
-			) {
-				if (toolCallId === "a") {
-					await this.#bExecuted.promise;
-					const result = super.execute(toolCallId, params, signal, onUpdate, context);
-					aCounted.resolve();
-					return result;
-				}
-				const result = await super.execute(toolCallId, params, signal, onUpdate, context);
-				this.#bExecuted.resolve();
-				await bHook.promise;
-				return result;
-			}
-		}
+		const bExecuted = Promise.withResolvers<void>();
+		const aReserved = Promise.withResolvers<void>();
+		const aEnded = Promise.withResolvers<void>();
 		const owner: { session?: AgentSession } = {};
+		const script: YieldScript = {
+			before: id => (id === "a" ? bExecuted.promise : undefined),
+			reserved: id => {
+				if (id === "a") aReserved.resolve();
+			},
+			hook: async (id, result) => {
+				if (id !== "b") return result;
+				bExecuted.resolve();
+				await aEnded.promise;
+				return result;
+			},
+		};
 		const { session } = harness.create({
-			tools: [new SlowSiblingHook(toolSession(owner, 2))],
-			mock: { responses: [{ content: keysOneAndTwo }] },
+			tools: [new ScriptedYield(toolSession(owner, 2), script)],
+			mock: {
+				responses: [
+					{ content: [yieldCall("a", { key: 1, data: "one" }), yieldCall("b", { key: 2, data: "two" })] },
+				],
+			},
 			agent: { getToolContext: toolContext },
 		});
 		owner.session = session;
-		const ends: string[] = [];
+		const ends: Array<[string, boolean | undefined]> = [];
 		session.subscribe(event => {
 			if (event.type !== "tool_execution_end") return;
-			ends.push(`${event.toolCallId}:${event.isError}`);
-			if (event.toolCallId === "a") bHook.resolve();
+			ends.push([event.toolCallId, event.isError]);
+			if (event.toolCallId === "a") aEnded.resolve();
 		});
 		const run = session.prompt("go");
-		await aCounted.promise;
+		await aReserved.promise;
 		await session.abort();
 		await run;
 		// a ended on the abort while b was still in its hook; b's result landed only after.
-		expect(ends).toEqual(["a:true", "b:false"]);
+		expect(ends).toEqual([
+			["a", true],
+			["b", false],
+		]);
 	});
 
 	it("keeps the run open and accepts the resend when a hook turns a yield into an error", async () => {
