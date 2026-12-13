@@ -9,7 +9,14 @@
  * cached for the selector's life, so editing back to a query is instant.
  * Until a query's first page arrives, the unfiltered list is fuzzy-filtered
  * by the typed text in its place. Items the text resolves to on its own
- * (`direct`) lead the list; a trailing "Load more…" row fetches the next page.
+ * (`direct`) lead the list.
+ *
+ * Every item the source returns joins one catalogue under an id that stays
+ * its own across queries; a query only reorders it (`order`, `hits`), so the
+ * native picker's `items` change only when a fetch brings new ones. Paging:
+ * where the terminal windows lists, the list runs one placeholder past the
+ * last page and the next page loads once that scrolls into sight; elsewhere a
+ * trailing "Load more…" row fetches it.
  */
 import { batch, computed, type JSXNode, type KeyEvent, onCleanup, signal } from "@oh-my-pi/pi-tui";
 import type { TspPickerItem } from "@oh-my-pi/pi-wire";
@@ -19,7 +26,7 @@ import {
 	type ExtensionUISearchSource,
 	SEARCH_SELECT_DEFAULT_DEBOUNCE_MS,
 } from "../../../extensibility/extensions/search-select";
-import { fuzzyFilter } from "../../../utils/fuzzy";
+import { fuzzyFilter, fuzzyHits } from "../../../utils/fuzzy";
 import { confirmKbd } from "../../keys/hints";
 import { plainInlineMarkdown } from "../../styles/pickers/common";
 import "../../styles/pickers/hook";
@@ -37,11 +44,21 @@ export interface SearchSelectorProps<T> {
 	readonly maxVisible?: number;
 	/** Replaces the key hints. */
 	readonly helpText?: string;
+	/** The terminal windows picker lists (native host with the `window` feature): pages load on scroll. */
+	readonly windowed?: () => boolean;
+}
+
+/** An item as listed: its catalogue id and the value picking it resolves. */
+interface Entry<T> {
+	readonly id: string;
+	readonly item: ExtensionUISearchItem<T>;
+	/** The label as the native picker shows it (hit ranges index into it). */
+	readonly plain: string;
 }
 
 /** What one query has fetched so far. */
 interface QueryResults<T> {
-	readonly items: readonly ExtensionUISearchItem<T>[];
+	readonly items: readonly Entry<T>[];
 	readonly next?: string;
 	/** A page request is in flight. */
 	readonly loading: boolean;
@@ -53,8 +70,14 @@ interface Row<T> {
 	readonly label: string;
 	readonly description?: string;
 	/** Absent on the "Load more…" row. */
-	readonly item?: ExtensionUISearchItem<T>;
+	readonly entry?: Entry<T>;
 	readonly disabled?: boolean;
+}
+
+/** The rows shown, and the results a further page would extend (absent when there is none). */
+interface Listing<T> {
+	readonly rows: readonly Row<T>[];
+	readonly more?: QueryResults<T>;
 }
 
 const MORE_ID = "more";
@@ -65,8 +88,41 @@ export function SearchSelector<T>(props: SearchSelectorProps<T>): JSXNode {
 	const debounceMs = Math.max(0, source.debounceMs ?? SEARCH_SELECT_DEFAULT_DEBOUNCE_MS);
 	const maxVisible = Math.max(3, props.maxVisible ?? 12);
 	const noun = source.noun ?? "results";
+	const windowed = (): boolean => props.windowed?.() === true;
+
+	/** Every item seen, in first-seen order; ids by identity (label and description, repeats numbered). */
+	const catalogue: TspPickerItem[] = [];
+	const ids = new Map<string, { id: string; plain: string }>();
+	const catalogueRevision = signal(0);
+	/** `items` as listed, appended to `before` (whose repeats they continue numbering). */
+	const register = (items: readonly ExtensionUISearchItem<T>[], before: readonly Entry<T>[] = []): Entry<T>[] => {
+		const seen = new Map<string, number>();
+		const identity = (item: ExtensionUISearchItem<T>): string => {
+			const base = `${item.label}\u0000${item.description ?? ""}`;
+			const occurrence = seen.get(base) ?? 0;
+			seen.set(base, occurrence + 1);
+			return occurrence === 0 ? base : `${base}\u0000${occurrence}`;
+		};
+		for (const entry of before) identity(entry.item);
+		const start = catalogue.length;
+		const out = items.map(item => {
+			const key = identity(item);
+			let known = ids.get(key);
+			if (!known) {
+				known = { id: `i${ids.size}`, plain: plainInlineMarkdown(item.label) };
+				ids.set(key, known);
+				const detail = item.description ? plainInlineMarkdown(item.description) : undefined;
+				catalogue.push({ id: known.id, label: known.plain, ...(detail ? { detail } : {}) });
+			}
+			return { id: known.id, item, plain: known.plain };
+		});
+		if (catalogue.length > start) catalogueRevision.set(catalogueRevision.peek() + 1);
+		return out;
+	};
 
 	const search = signal<LineState>({ text: "", cursor: 0 });
+	/** What the typed text resolves to on its own. */
+	const direct = signal<readonly Entry<T>[]>([]);
 	/** Results by sent query (`""`: the unfiltered list). `revision` repaints on every write. */
 	const results = new Map<string, QueryResults<T>>();
 	const revision = signal(0);
@@ -107,8 +163,9 @@ export function SearchSelector<T>(props: SearchSelectorProps<T>): JSXNode {
 			page => {
 				if (inflight.get(query) !== request) return;
 				inflight.delete(query);
-				const items = cursor === undefined ? page.items : [...(results.get(query)?.items ?? []), ...page.items];
+				const kept = cursor === undefined ? [] : (results.get(query)?.items ?? []);
 				batch(() => {
+					const items = [...kept, ...register(page.items, kept)];
 					store(query, { items, next: page.next, loading: false });
 					// A first page replaces the stand-in list: the old index would highlight another row.
 					if (cursor === undefined && sentQuery(search.peek().text) === query) highlight.set(0);
@@ -148,28 +205,35 @@ export function SearchSelector<T>(props: SearchSelectorProps<T>): JSXNode {
 		const query = sentQuery(text);
 		return { text, query, own: results.get(query) };
 	});
-	const rows = computed<readonly Row<T>[]>(() => {
+	const listing = computed<Listing<T>>(() => {
 		const { text, query, own } = view();
 		const out: Row<T>[] = [];
-		if (text) {
-			for (const [index, item] of (source.direct?.(text) ?? []).entries())
-				out.push({ id: `d${index}`, label: item.label, description: item.description, item });
-		}
-		let items: readonly ExtensionUISearchItem<T>[];
+		const listed = new Set<string>();
+		const add = (entry: Entry<T>): void => {
+			// A direct item the results repeat lists once, where it leads.
+			if (listed.has(entry.id)) return;
+			listed.add(entry.id);
+			out.push({ id: entry.id, label: entry.item.label, description: entry.item.description, entry });
+		};
+		if (text) for (const entry of direct()) add(entry);
+		let entries: readonly Entry<T>[];
 		// Text too short to send counts as no query to the source.
 		const settled = own !== undefined && (own.items.length > 0 || !own.loading || own.error !== undefined);
-		if (settled && (query !== "" || !text)) items = own.items;
+		if (settled && (query !== "" || !text)) entries = own.items;
 		else {
 			// Nothing for this text from the source (yet): narrow the unfiltered list by it meanwhile.
 			const base = [...(results.get("")?.items ?? [])];
-			items = text ? fuzzyFilter(base, text, item => `${item.label} ${item.description ?? ""}`) : base;
+			entries = text
+				? fuzzyFilter(base, text, entry => `${entry.item.label} ${entry.item.description ?? ""}`)
+				: base;
 		}
-		for (const [index, item] of items.entries())
-			out.push({ id: `r${index}`, label: item.label, description: item.description, item });
-		if (own?.next !== undefined && own.items === items)
-			out.push({ id: MORE_ID, label: own.loading ? "Loading more…" : "Load more…", disabled: own.loading });
-		return out;
+		for (const entry of entries) add(entry);
+		const more = own?.next !== undefined && own.items === entries ? own : undefined;
+		if (more && !windowed())
+			out.push({ id: MORE_ID, label: more.loading ? "Loading more…" : "Load more…", disabled: more.loading });
+		return { rows: out, more };
 	});
+	const rows = (): readonly Row<T>[] => listing().rows;
 	const status = computed<HookLookTerm["status"]>(() => {
 		const { query, own } = view();
 		if (own?.error) return { text: own.error, tone: "error" };
@@ -185,15 +249,16 @@ export function SearchSelector<T>(props: SearchSelectorProps<T>): JSXNode {
 	const isDisabled = (position: number): boolean => rows()[position]?.disabled === true;
 	const position = (): number => menuCoerce(rows().length, highlight(), 1, isDisabled);
 
+	/** Fetch the page after the shown results, unless there is none or it is loading. */
+	const loadMore = (): void => {
+		const { more } = listing();
+		if (more?.next !== undefined && !more.loading) fetchPage(view().query, more.next);
+	};
 	const pick = (): void => {
 		const row = rows()[position()];
 		if (!row || row.disabled) return;
-		if (row.item) {
-			props.onSelect(row.item.value);
-			return;
-		}
-		const { query, own } = view();
-		if (own?.next !== undefined && !own.loading) fetchPage(query, own.next);
+		if (row.entry) props.onSelect(row.entry.item.value);
+		else loadMore();
 	};
 	const focus = (id: string, confirm: boolean): void => {
 		const index = rows().findIndex(row => row.id === id);
@@ -206,6 +271,8 @@ export function SearchSelector<T>(props: SearchSelectorProps<T>): JSXNode {
 			const changed = next.text !== search().text;
 			search.set(next);
 			if (!changed) return;
+			const text = next.text.trim();
+			direct.set(text ? register(source.direct?.(text) ?? []) : []);
 			highlight.set(0);
 			requestQuery(next.text);
 		});
@@ -220,9 +287,13 @@ export function SearchSelector<T>(props: SearchSelectorProps<T>): JSXNode {
 			case "up":
 				highlight.set(menuMove(rows().length, position(), -1, isDisabled));
 				return true;
-			case "down":
-				highlight.set(menuMove(rows().length, position(), 1, isDisabled));
+			case "down": {
+				const at = menuMove(rows().length, position(), 1, isDisabled);
+				highlight.set(at);
+				// Windowed, the last row has no "Load more…" below it: reaching it loads the next page.
+				if (windowed() && at === rows().length - 1) loadMore();
 				return true;
+			}
 			case "enter":
 				pick();
 				return true;
@@ -253,13 +324,29 @@ export function SearchSelector<T>(props: SearchSelectorProps<T>): JSXNode {
 		empty: emptyText(),
 		status: status(),
 	});
-	const items = (): TspPickerItem[] =>
-		rows().map(row => ({
-			id: row.id,
-			label: plainInlineMarkdown(row.label),
-			...(row.description ? { detail: plainInlineMarkdown(row.description) } : {}),
-			...(row.disabled ? { disabled: true as const } : {}),
-		}));
+	/** The "Load more…" row while it shows; equal while its look holds, so typing leaves `items` alone. */
+	const moreRow = computed(() => rows().find(row => row.id === MORE_ID), {
+		equals: (a, b) => a?.label === b?.label && a?.disabled === b?.disabled,
+	});
+	/** The catalogue, and the "Load more…" row while it shows. */
+	const items = computed((): TspPickerItem[] => {
+		catalogueRevision();
+		const row = moreRow();
+		return row
+			? [...catalogue, { id: MORE_ID, label: row.label, ...(row.disabled ? { disabled: true as const } : {}) }]
+			: catalogue.slice();
+	});
+	const order = computed((): string[] => rows().map(row => row.id));
+	const hits = computed((): Record<string, [number, number][]> | undefined => {
+		const { text } = view();
+		if (!text) return undefined;
+		let out: Record<string, [number, number][]> | undefined;
+		for (const row of rows()) {
+			const ranges = row.entry && fuzzyHits(row.entry.plain, text);
+			if (ranges) (out ??= {})[row.id] = ranges;
+		}
+		return out;
+	});
 	return (
 		<col onKey={onKey}>
 			<picker
@@ -273,8 +360,13 @@ export function SearchSelector<T>(props: SearchSelectorProps<T>): JSXNode {
 				cursor={() => search().cursor}
 				placeholder={source.placeholder}
 				items={items}
+				order={order}
+				hits={hits}
 				selected={() => rows()[position()]?.id ?? null}
-				total={() => rows().length}
+				total={() => rows().filter(row => row.entry).length}
+				window={() => (windowed() ? { at: 0, size: rows().length + (listing().more ? 1 : 0) } : undefined)}
+				// The windowed list asks for entries past the loaded ones: the placeholder scrolled into sight.
+				onRange={(_from, to) => to > rows().length && loadMore()}
 				state={() => (status()?.tone === "error" ? "error" : status() ? "loading" : "ready")}
 				message={() => status()?.text}
 				empty={emptyText}
