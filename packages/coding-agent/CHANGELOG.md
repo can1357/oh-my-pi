@@ -19,6 +19,7 @@
 ### Fixed
 
 - Subagents in a workpool no longer lose items after their last reminder: the run stays open until every item is submitted, so items sent in one message, or one per message on providers that cannot send several at once, are all kept, and a key whose result an extension turned into an error can be resent while the batch is still open. A workpool subagent's run is no longer reported as unfinished when one item's result lands after the item that completed the batch ([#22719](https://github.com/can1357/oh-my-pi/pull/22719) by [@Dangerboi](https://github.com/Dangerboi))
+- A workpool batch no longer fails when an extension turns one item's result into an error after another item of the same message completed the batch: the run stays open so the item can be resent ([#22740](https://github.com/can1357/oh-my-pi/pull/22740) by [@Dangerboi](https://github.com/Dangerboi))
 - Typing into a cold session no longer offers or starts Spotlight compaction for a Stencil account whose Spotlight access is unconfirmed: the pending-compaction chip shows the next method while omp checks access, then switches to Spotlight once access is confirmed
 - <kbd>Home</kbd>/<kbd>End</kbd> in the Agent Hub now select the first/last agent in the roster and the first/last row in Activity ([#22675](https://github.com/can1357/oh-my-pi/issues/22675))
 - Launches with `--append-system-prompt`, which Tern passes to every omp it starts, show the first frame right away instead of ~300 ms later
