@@ -461,6 +461,16 @@ describe("ModelHub", () => {
 			expect(assignment(onAssign)).toMatchObject({ model: GPT_55, role: "default", scope: "global" });
 		});
 
+		test("on a model preset, thinking-only edits keep the session's model and pick no scope", () => {
+			const settings = Settings.isolated({ modelRoleStorage: "project" });
+			settings.setModelRole("default", "openai/gpt-5.5");
+			cfgModelPresets.setEntry(settings, "p", { modelRoles: { default: "openai/gpt-5.6" } });
+			settings.setSessionModelPreset({ preset: "p" });
+			const { hub, onAssign } = createHub([GPT_55, GPT_56], { scoped: true, settings });
+			press(hub, UP, ENTER, "t", RIGHT, ENTER); // DEFAULT row: thinking inherit → off.
+			expect(assignment(onAssign)).toMatchObject({ model: GPT_56, role: "default", scope: undefined });
+		});
+
 		test("x clears a configured role back to auto-selection", () => {
 			const settings = Settings.isolated({ modelRoles: { smol: "test/model-a" } });
 			// Emulate the controller: clearing deletes the persisted role.

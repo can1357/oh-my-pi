@@ -58,7 +58,13 @@ import {
 } from "./registry";
 // Registers every setting before any instance is read (definitions live next to their domains).
 import "./all-settings";
-import { cfgDisabledProviders, cfgModelRoles, cfgModelRoleStorage, type SessionModelPreset } from "./model-settings";
+import {
+	cfgDisabledProviders,
+	cfgModelPresets,
+	cfgModelRoles,
+	cfgModelRoleStorage,
+	type SessionModelPreset,
+} from "./model-settings";
 import { cfgDefaultThinkingLevel } from "../session/settings";
 import { parseConfiguredThinkingLevel } from "../thinking/levels";
 import { cfgShellPath } from "../exec/settings";
@@ -1358,6 +1364,7 @@ export class Settings {
 		}
 		if (layer === "override") this.#softPins.delete(setting);
 		const prev = setting.get(this);
+		const presetPrev = this.#sessionPresetValuesBefore(setting);
 		// Re-setting the persisted global value is a no-op for config.yml: staging it would still
 		// queue a full re-read, rewrite, fsync, and rename of the file.
 		const persistGlobal = layer === "global" && !this.#globalWriteIsNoop(setting.segments, value);
@@ -1369,7 +1376,7 @@ export class Settings {
 		}
 		this.#rebuildMerged();
 		if (persistGlobal) this.#queueSave();
-		this.#fireIfChanged(setting, prev);
+		this.#fireIfChanged(setting, prev, presetPrev);
 	}
 
 	/**
@@ -1382,11 +1389,12 @@ export class Settings {
 		const current = getByPath(this.#global, setting.segments);
 		if (current === undefined && !this.#softPins.has(setting)) return;
 		const prev = setting.get(this);
+		const presetPrev = this.#sessionPresetValuesBefore(setting);
 		this.#releaseSoftPin(setting);
 		if (current !== undefined) this.#stageGlobal(setting.segments, undefined);
 		this.#rebuildMerged();
 		if (current !== undefined) this.#queueSave();
-		this.#fireIfChanged(setting, prev);
+		this.#fireIfChanged(setting, prev, presetPrev);
 	}
 
 	/**
@@ -1409,6 +1417,7 @@ export class Settings {
 				: isRecord(record) && Object.hasOwn(record, key);
 		if (!staged && !this.#softPins.has(setting)) return;
 		const prev = setting.get(this);
+		const presetPrev = this.#sessionPresetValuesBefore(setting);
 		this.#releaseSoftPin(setting);
 		if (staged) {
 			// Replace rather than mutate the record: the merged view and cached reads may share it.
@@ -1417,7 +1426,7 @@ export class Settings {
 		}
 		this.#rebuildMerged();
 		if (staged) this.#queueSave();
-		this.#fireIfChanged(setting, prev);
+		this.#fireIfChanged(setting, prev, presetPrev);
 	}
 
 	/**
@@ -1497,9 +1506,10 @@ export class Settings {
 		this.#softPins.delete(setting);
 		if (getByPath(this.#overrides, setting.segments) === undefined) return;
 		const prev = setting.get(this);
+		const presetPrev = this.#sessionPresetValuesBefore(setting);
 		deleteByPath(this.#overrides, setting.segments);
 		this.#rebuildMerged();
-		this.#fireIfChanged(setting, prev);
+		this.#fireIfChanged(setting, prev, presetPrev);
 	}
 
 	/** Effective value of every setting (in registration order), captured before a bulk layer refresh. */
@@ -1519,8 +1529,21 @@ export class Settings {
 		}
 	}
 
-	#fireIfChanged(setting: AnySetting, prev: unknown): void {
+	/**
+	 * With a session preset bound, a `modelPresets` write can move the roles and default thinking
+	 * level the preset supplies: their effective values before the write of `setting`, for
+	 * {@link #fireIfChanged}. Undefined for any other write.
+	 */
+	#sessionPresetValuesBefore(setting: AnySetting): [roles: unknown, thinking: unknown] | undefined {
+		if (setting !== cfgModelPresets || !this.#sessionModelPreset) return undefined;
+		return [cfgModelRoles.get(this), cfgDefaultThinkingLevel.get(this)];
+	}
+
+	#fireIfChanged(setting: AnySetting, prev: unknown, presetPrev?: [roles: unknown, thinking: unknown]): void {
 		if (!Object.is(setting.get(this), prev)) this.#notifyChange(setting);
+		if (!presetPrev) return;
+		if (!settingValuesEqual(cfgModelRoles.get(this), presetPrev[0])) this.#notifyChange(cfgModelRoles);
+		if (!Object.is(cfgDefaultThinkingLevel.get(this), presetPrev[1])) this.#notifyChange(cfgDefaultThinkingLevel);
 	}
 
 	/** Runs the listeners observing `setting`, then those observing every setting (overlay children included). */

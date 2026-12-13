@@ -1137,14 +1137,14 @@ export class SelectorController {
 				const scopeLabel =
 					configuredStorage === "project" ? `${targetScope === "project" ? "Project" : "Global"} ` : "";
 				const defaultStatusLabel = configuredStorage === "project" ? `${scopeLabel}default` : "Default";
+				const isAuto = thinkingLevel === AUTO_THINKING;
+				const concreteThinking = isAuto || thinkingLevel === undefined ? undefined : thinkingLevel;
 				try {
 					if (sessionModelPresetInEffect(this.ctx.settings)) {
 						// A session on a model preset keeps the edit to itself until `/modelpreset save`
 						// writes it back. An `auto` pick stays on the role's selector, so it never
 						// reaches the shared `defaultThinkingLevel`.
 						if (role === "default") {
-							const isAuto = thinkingLevel === AUTO_THINKING;
-							const concreteThinking = isAuto || thinkingLevel === undefined ? undefined : thinkingLevel;
 							const { switched } = await this.ctx.session.setModel(model, role, {
 								selector,
 								thinkingLevel: isAuto ? ThinkingLevel.Inherit : concreteThinking,
@@ -1169,8 +1169,6 @@ export class SelectorController {
 					if (role === "default") {
 						// `auto` on the default role configures the active session. Other roles
 						// persist an explicit `:auto` suffix and must not mutate the current model.
-						const isAuto = thinkingLevel === AUTO_THINKING;
-						const concreteThinking = isAuto || thinkingLevel === undefined ? undefined : thinkingLevel;
 						const effectiveProvenance = this.ctx.settings.getModelRoleProvenance("default");
 						const shadowedGlobal =
 							configuredStorage === "project" &&

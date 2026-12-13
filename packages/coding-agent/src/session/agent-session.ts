@@ -14598,7 +14598,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#agentKind === "main") recordSessionActivation(this.sessionManager);
 	}
 
-	/** Record the live model preset in a session file whose active branch holds another one. */
+	/** Record the live model preset when the session file's active branch holds another one. */
 	#recordModelPreset(): void {
 		const preset = this.settings.sessionModelPreset;
 		if (this.#agentKind !== "main" || !preset) return;
@@ -15183,12 +15183,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * Put this session on a model preset (attached by name, or detached with its own roles) and
-	 * record it in the session file, so a resume restores it.
+	 * Put this session on a model preset, with role edits of its own or none, and record it in the
+	 * session file, so a resume restores it.
 	 */
 	setModelPreset(preset: SessionModelPreset): void {
 		this.settings.setSessionModelPreset(preset);
-		this.sessionManager.appendModelPreset(preset);
+		this.#recordModelPreset();
 	}
 
 	/** Selects the session thinking level and optionally persists it as the default. */

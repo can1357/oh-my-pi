@@ -349,7 +349,7 @@ export interface ServiceTierChangeEntry extends SessionEntryBase {
 	serviceTier: ServiceTierByFamily | null;
 }
 
-/** The session's model preset from here on: attached by name, or detached with its own roles. */
+/** The session's model preset from here on, with its own role edits not yet saved back. */
 export interface ModelPresetEntry extends SessionEntryBase, SessionModelPreset {
 	type: "model_preset";
 }

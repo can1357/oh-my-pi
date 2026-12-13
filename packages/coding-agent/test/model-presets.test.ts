@@ -28,6 +28,7 @@ import {
 import {
 	cfgModelPreset,
 	cfgModelPresets,
+	cfgModelRoles,
 	type ModelPreset,
 	type SessionModelPreset,
 } from "@oh-my-pi/pi-coding-agent/config/model-settings";
@@ -220,6 +221,23 @@ describe("model presets", () => {
 		cfgModelPresets.setEntry(settings, "deep", { modelRoles: { default: OPUS, review: SONNET_46 } });
 		settings.setSessionModelPreset({ preset: "deep" });
 		expect(settings.grantAuthority().getModelRole("review")).toBe(SONNET_46);
+	});
+
+	it("editing or deleting the session's preset reaches role listeners", async () => {
+		const settings = isolated();
+		cfgModelPresets.setEntry(settings, "p", { modelRoles: { default: OPUS } });
+		settings.setSessionModelPreset({ preset: "p" });
+		const seen: (string | undefined)[] = [];
+		cfgModelRoles.listen(settings, roles => {
+			seen.push(roles.default);
+		});
+
+		// `listen` coalesces per microtask: one awaited tick delivers each change.
+		cfgModelPresets.setEntry(settings, "p", { modelRoles: { default: SONNET_46 } });
+		await Promise.resolve();
+		expect(deleteModelPreset(settings, "p")).toBe("deleted");
+		await Promise.resolve();
+		expect(seen).toEqual([SONNET_46, SONNET]);
 	});
 
 	it("a role edit on a preset session replaces that role's launch-flag override and keeps the others", async () => {
