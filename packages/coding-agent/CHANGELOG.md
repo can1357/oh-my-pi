@@ -12,7 +12,7 @@
 
 ### Changed
 
-- Each session now remembers its model preset by name: edits to that preset reach it, and `/modelpreset switch` changes the preset new sessions start on (`modelPreset`) instead of rewriting `modelRoles`. Assigning a role in `/models` while on a preset changes only that session until `/modelpreset save` writes it back.
+- Each session now remembers its model preset by name: edits to that preset reach it, and `/modelpreset switch` changes the preset new sessions start on (`modelPreset`) instead of rewriting `modelRoles`. Assigning a role in `/models` while on a preset changes only that session until `/modelpreset save` writes it back ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - `display.usage.items` replaces `display.showTokenUsage` and `display.showTurnTime`; your existing values carry over. Usage Items is hidden in settings while Usage Lines is off.
 - In Tern, `/tan` shows its card as soon as you send it, with animated dots until the tangent is named, instead of "Naming background tan…" and "Dispatched background tan …" lines in chat.
 - `omp usage` and `/usage` now show one Google AI Ultra monthly allowance and list each model's share below it. The status line shows the account total.
@@ -23,7 +23,7 @@
 
 ### Fixed
 
-- Switching model presets in one omp instance no longer changes the role models (and subagent models) of sessions running elsewhere, and resuming a session restores the preset it was on.
+- Switching model presets in one omp instance no longer changes the role models (and subagent models) of sessions running elsewhere, and resuming a session restores the preset it was on ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - The Agent Hub transcript viewer shows a duration for turns started by a `/skill:` or collab prompt.
 - Codex request usage rows now count orchestration tokens, so their input, output and cache add up to the turn's totals and match its cost.
 - Returning to an idle session or subagent view no longer times its next run without a prompt from the earlier prompt.
