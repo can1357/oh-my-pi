@@ -460,3 +460,25 @@ test("the chart painter prints byte scatter ticks to the decimals their span nee
 		dispose();
 	});
 });
+
+test("the chart painter totals a stack whose parts sum just under a thousand", () => {
+	createRoot(dispose => {
+		const env = corpusEnvironment("dark");
+		const node = (
+			<chart
+				kind="bars"
+				stacked
+				labels={["run"]}
+				series={[
+					{ label: "Setup", values: [0.3] },
+					{ label: "Build", values: [512.3] },
+					{ label: "Test", values: [487.4] },
+				]}
+			/>
+		) as UiNode;
+		if (!isUiNode(node)) throw new Error("expected a node");
+		const rows = paintNode(env, node, 40).rows.map(row => Bun.stripANSI(row));
+		expect(rows.find(row => row.startsWith("run"))).toContain("1000");
+		dispose();
+	});
+});

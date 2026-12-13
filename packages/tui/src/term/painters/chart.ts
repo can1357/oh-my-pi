@@ -285,7 +285,7 @@ function valueText(value: number, unit: string | undefined, step?: number): stri
 	// them (`10 ** 2.5` on a log axis) in whole bytes, and ticks closer than a tenth of their unit to the decimals
 	// that tell them apart (`4.01MB`, `4.02MB`).
 	if (unit === "B") {
-		const bytes = byteText(size, step);
+		const bytes = formatBytes(Math.round(size), step);
 		return value < 0 ? `−${bytes}` : bytes;
 	}
 	const figure = figureText(size, step);
@@ -294,21 +294,6 @@ function valueText(value: number, unit: string | undefined, step?: number): stri
 	const shown = plain(unit);
 	if (/^[$€£¥]/.test(shown)) return digits.startsWith("−") ? `−${shown}${digits.slice(1)}` : `${shown}${digits}`;
 	return /^[%×°]/.test(shown) ? `${digits}${shown}` : `${digits} ${shown}`;
-}
-
-/** `size` bytes (zero or above) as {@link valueText} writes them, ticks `step` apart told apart. */
-function byteText(size: number, step: number | undefined): string {
-	const whole = Math.round(size);
-	const text = formatBytes(whole);
-	if (step === undefined || whole < 1024) return text;
-	// Above a kibibyte `formatBytes` writes one decimal of `KB`, `MB` or `GB`; closer ticks take the decimals their step
-	// needs, unless they run past the fifteen significant digits a double holds (as in {@link figureText}).
-	const suffix = text.slice(-2);
-	const scale = 1024 ** ("KMG".indexOf(suffix[0]!) + 1);
-	const scaled = size / scale;
-	const places = -Math.floor(Math.log10(step / scale));
-	if (places <= 1 || places + Math.floor(Math.log10(scaled)) > 14) return text;
-	return `${scaled.toFixed(places)}${suffix}`;
 }
 
 /** `size` (zero or above) as {@link valueText} writes it, ticks `step` apart told apart. */
@@ -324,8 +309,10 @@ function figureText(size: number, step: number | undefined): string {
 		return exact !== undefined && exact > 1 - magnitude
 			? `${Number(size.toFixed(Math.max(0, exact)))}`
 			: formatNumber(size);
-	// Three significant digits, more where the step needs them, at most two past it (a tick at `1e-18` reads `0`).
-	const decimals = exact === undefined ? 2 - magnitude : Math.max(0, exact, Math.min(2 - magnitude, exact + 2));
+	// Three significant digits, more where the step needs them, at most two past it (a tick at `1e-18` reads `0`),
+	// and never fewer than none: a stack's sum just under a thousand (`999.9999999999999`) logs as 3.
+	const decimals =
+		exact === undefined ? Math.max(0, 2 - magnitude) : Math.max(0, exact, Math.min(2 - magnitude, exact + 2));
 	// Below a thousandth, decimals can run past what `toFixed` takes (`1e-120`): print it as written.
 	return decimals > 100 ? `${Number(size.toPrecision(3))}` : formatNumber(size, decimals);
 }
