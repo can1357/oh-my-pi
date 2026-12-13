@@ -163,6 +163,46 @@ export interface WriteTextAtomicOptions extends SessionStorageWriteOptions {
 	commitGuard?: () => boolean;
 }
 
+/** Metadata a synchronous caller needs to have loaded in an indexed store. Directories include descendants. */
+export type SessionStorageScope =
+	| { type: "all" }
+	| { type: "path"; path: string }
+	| { type: "directory"; path: string };
+
+/**
+ * Whether `scope` covers the raw storage `key`. A directory covers every key whose
+ * parent, resolved against `cwd`, is that directory or lies below it.
+ */
+export function sessionScopeContains(scope: SessionStorageScope, key: string, cwd = process.cwd()): boolean {
+	if (scope.type === "all") return true;
+	if (scope.type === "path") return scope.path === key;
+	if (!path.basename(key)) return false;
+	// Match the same parent-directory resolution as directChildKeyName. Resolving
+	// the full key instead would lose admitted names such as "./" and "child/..".
+	const directory = path.resolve(cwd, scope.path);
+	const parent = path.resolve(cwd, path.dirname(key));
+	// A filesystem root already ends with its separator.
+	const prefix = directory.endsWith(path.sep) ? directory : `${directory}${path.sep}`;
+	return parent === directory || parent.startsWith(prefix);
+}
+
+/**
+ * A synchronous read of opt-in scoped metadata that is not loaded. Missing
+ * metadata is unknown, not evidence that the stored file does not exist.
+ */
+export class SessionIndexScopeError extends Error {
+	readonly scope: SessionStorageScope;
+
+	constructor(scope: SessionStorageScope) {
+		super(
+			`Session metadata is not loaded for ${scope.type === "all" ? "all paths" : scope.path}. ` +
+				"Await storage.load(scope) before synchronous access.",
+		);
+		this.name = "SessionIndexScopeError";
+		this.scope = scope;
+	}
+}
+
 export interface SessionStorage {
 	/**
 	 * `true` when synchronous writes ({@link writeTextSync} and a writer's
@@ -181,6 +221,22 @@ export interface SessionStorage {
 	 * it.
 	 */
 	confirmWrites?(path: string): Promise<void>;
+	/**
+	 * Load the metadata of `scope` (default: every path) unless it is loaded
+	 * already. An eager indexed store loaded everything when it was created.
+	 */
+	load?(scope?: SessionStorageScope): Promise<void>;
+	/**
+	 * The load `scope` still needs before synchronous access, or undefined when
+	 * none is needed. Only opt-in scoped stores define it, so callers of eager,
+	 * file and memory stores never await.
+	 */
+	prepare?(scope: SessionStorageScope): Promise<void> | undefined;
+	/**
+	 * Read metadata from the backing store again. An eager indexed store
+	 * replaces its whole index; a scoped store reads `scope` (default: every path).
+	 */
+	refresh?(scope?: SessionStorageScope): Promise<void>;
 	ensureDirSync(dir: string): void;
 	existsSync(path: string): boolean;
 	/**

@@ -113,6 +113,9 @@ export async function listSubSessionFiles(sessionFile: string, scope: SubSession
 	const dir = transcriptName.slice(0, -6);
 	const storage = customSessionStorage(scope.storage);
 	if (storage) {
+		// Child transcripts nest below `dir`; one recursive scope covers every level.
+		const preparing = storage.prepare?.({ type: "directory", path: dir });
+		if (preparing) await preparing;
 		listStoredSubSessions(dir, null, found, scope, storage);
 	} else {
 		await listSubSessionDir(dir, null, found, scope);
