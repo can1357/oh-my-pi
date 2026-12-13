@@ -517,6 +517,8 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	let refused = false;
 	/** What the release capture has written so far, merged into the result of a failed run captured before it returns. */
 	let releaseArtifacts: Partial<SingleResult> = {};
+	/** The failed run's result, when `captureFailedRun` left its capture to the agent's adoption. */
+	let leftToAdoption: SingleResult | undefined;
 	let baseReleasePromise: Promise<void> | undefined;
 	let cleanupPromise: Promise<void> | undefined;
 	/** The capture-and-cleanup body, started once by whichever caller comes first. */
@@ -712,13 +714,14 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		// A release already started (a kill, a shutdown) is awaited and merged, whatever it did to the workspace.
 		if (!releaseCorePromise) {
 			// Otherwise the capture is this run's unless an adoption owns the agent; its hook captures then.
-			if (retainWorkspace || AgentLifecycleManager.global().has(opts.agentId)) return rememberAgentArtifacts(failed);
+			if (retainWorkspace) return rememberAgentArtifacts(failed);
+			if (AgentLifecycleManager.global().has(opts.agentId)) return (leftToAdoption = rememberAgentArtifacts(failed));
 			if (deferredCleanup) {
 				// The deferred cleanup still owns the worktree and may release the agent itself.
 				if (!(await deferredCleanupSettled()) && !releaseCorePromise)
 					return await retainForPendingCleanup(workspace, failed);
 				if (!releaseCorePromise && AgentLifecycleManager.global().has(opts.agentId)) {
-					return rememberAgentArtifacts(failed);
+					return (leftToAdoption = rememberAgentArtifacts(failed));
 				}
 			}
 		}
@@ -892,6 +895,12 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		return await captureFailedRun(opts.buildFailureResult(err));
 	} finally {
 		try {
+			// The adoption a failed run was left to was released before the result reached the caller. Its hook
+			// waits for this phase, so the capture is this run's, and its artifacts go into the very object being
+			// returned: the caller keeps a temporary artifact directory only for a result that names them.
+			if (leftToAdoption && !releaseCorePromise && !AgentLifecycleManager.global().has(opts.agentId)) {
+				Object.assign(leftToAdoption, await captureFailedRun(leftToAdoption));
+			}
 			// A live adoption leaves cleanup to the lifecycle hook. Without one the hook
 			// may not have started yet (an adopt during a dispose releases at once) or
 			// the global manager may have changed, so a kept-alive run captures here

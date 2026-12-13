@@ -354,6 +354,31 @@ describe("isolated agent release", () => {
 		expect(t.cleanupSpy).toHaveBeenCalledTimes(1);
 	});
 
+	it("returns the capture of a failed run whose adoption is released after the run left the capture to it", async () => {
+		let releasing: Promise<boolean> | undefined;
+		const t = await setupKeptAlive("FailedReleasedAtReturn", {
+			body: async (options, result) => {
+				await finishKeptAlive(options, lifecycleSession());
+				const lifecycle = AgentLifecycleManager.global();
+				const has = lifecycle.has.bind(lifecycle);
+				// The adoption is released right after the run end reads that it holds the agent.
+				vi.spyOn(lifecycle, "has").mockImplementation(id => {
+					const held = has(id);
+					if (held) releasing ??= lifecycle.release(id);
+					return held;
+				});
+				return { ...result, exitCode: 1, error: "boom" };
+			},
+		});
+		const result = await t.run();
+		await releasing;
+		expect(result.error).toBe("boom");
+		expect(result.branchName).toBe("omp/task/FailedReleasedAtReturn");
+		expect(await fs.readFile(result.patchPath ?? "", "utf8")).toBe(patch);
+		expect(t.commitSpy).toHaveBeenCalledTimes(1);
+		expect(t.cleanupSpy).toHaveBeenCalledTimes(1);
+	});
+
 	it("returns a failed run's capture only after its deferred cleanup settled", async () => {
 		const deferredGate = Promise.withResolvers<void>();
 		const bodyReturned = Promise.withResolvers<void>();
