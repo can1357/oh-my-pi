@@ -402,8 +402,8 @@ ON CONFLICT(prompt) DO UPDATE SET
 			({ backupPath } = HistoryStorage.#openRecovering(this.#dbPath, db => {
 				const check = db.query("PRAGMA quick_check(1)").get() as { quick_check: string };
 				if (check.quick_check !== "ok") throw corruptStoreError(check.quick_check);
-				// quick_check passes some full-text index damage (a lost averages record) that fails every
-				// insert; the index is derived from `history`, so rebuild it.
+				if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history'").get())
+					db.run("REINDEX main.history");
 				if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='history_fts'").get())
 					db.run("INSERT INTO history_fts(history_fts) VALUES('rebuild')");
 				this.#db = db;

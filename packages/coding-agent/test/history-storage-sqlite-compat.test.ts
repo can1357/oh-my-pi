@@ -413,6 +413,44 @@ it("repairs a full-text index damaged under an open store on the next write, kee
 	expect(backups).toHaveLength(1);
 });
 
+it("repairs a stale chronological index on resubmission without replacing the history store", async () => {
+	tempDir = TempDir.createSync("omp-history-index-");
+	const dbPath = tempDir.join("history.db");
+	const storage = HistoryStorage.open(dbPath);
+	await storage.add("original prompt", "/project", "session-a");
+	const db = new Database(dbPath);
+	const { rootpage } = db
+		.query<{ rootpage: number }, []>("SELECT rootpage FROM sqlite_master WHERE name = 'idx_history_created_at'")
+		.get()!;
+	const { page_size } = db.query<{ page_size: number }, []>("PRAGMA page_size").get()!;
+	db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+	db.close();
+	const bytes = fs.readFileSync(dbPath);
+	const lastTimestampByte = rootpage * page_size - 1;
+	bytes[lastTimestampByte] = bytes[lastTimestampByte]! ^ 1;
+	fs.writeFileSync(dbPath, bytes);
+	const damaged = new Database(dbPath, { readonly: true });
+	try {
+		expect(damaged.query("PRAGMA quick_check").get()).toEqual({ quick_check: "ok" });
+		expect(damaged.query("PRAGMA integrity_check(history)").get()).toEqual({
+			integrity_check: expect.stringContaining("idx_history_created_at"),
+		});
+	} finally {
+		damaged.close();
+	}
+	await storage.add("original prompt", "/other", "session-b");
+	await storage.add("another prompt", "/project", "session-c");
+	expect(storage.search("original", 10)).toMatchObject([{ sessionId: "session-b", cwd: "/other", useCount: 2 }]);
+	expect(storage.getRecent(10)).toHaveLength(2);
+	expect(fs.readdirSync(tempDir.path()).filter(isQuarantinedStore)).toEqual([]);
+	const repaired = new Database(dbPath, { readonly: true });
+	try {
+		expect(repaired.query("PRAGMA integrity_check").all()).toEqual([{ integrity_check: "ok" }]);
+	} finally {
+		repaired.close();
+	}
+});
+
 it("rebuilds a full-text index whose damage passes quick_check, so writes resume", async () => {
 	tempDir = TempDir.createSync("omp-history-fts-averages-");
 	const dbPath = tempDir.join("history.db");
