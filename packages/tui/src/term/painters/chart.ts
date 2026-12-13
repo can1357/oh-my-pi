@@ -29,7 +29,7 @@
  * never exceed the width. A `summary` follows as a muted line.
  */
 import type { TspChartBar, TspChartPoint, TspChartProps, TspChartSeries, TspTone } from "@oh-my-pi/pi-wire";
-import { formatNumber } from "@oh-my-pi/pi-utils";
+import { formatBytes, formatNumber } from "@oh-my-pi/pi-utils";
 import { singleLine, stripControl } from "../../text/sanitize";
 import { padTo, truncate, visibleWidth } from "../../text/width";
 import { fgSgr } from "../../theme/color";
@@ -280,6 +280,8 @@ function seriesPaint(theme: Theme, series: readonly { fg?: string; token?: strin
  */
 function valueText(value: number, unit: string | undefined): string {
 	const size = Math.abs(value);
+	// A `B` unit is a byte count: sizes read in binary units (`4.0MB`), as the table wrote them.
+	if (unit === "B") return value < 0 ? `−${formatBytes(size)}` : formatBytes(size);
 	// Below a thousandth, `formatNumber`'s decimals would run past what `toFixed` takes (`1e-120`): print it as written.
 	const figure =
 		size === 0 || size >= 1000
@@ -536,7 +538,14 @@ function paintLine(props: TspChartProps, theme: Theme, width: number): string[] 
 		const center = (labels.length - 1) >> 1;
 		// The middle label stands under its own point, one cell in from the axis corner.
 		const middle = labels.length >= 3 ? { text: labels[center]!, at: (xAt[center]! >> 1) + 1 } : undefined;
-		const axis = spreadLabels(cols + 1, labels[0] ?? "", labels.at(-1) ?? "", middle);
+		// The end labels are the points plotted leftmost and rightmost, which numeric x may put in any table order.
+		let left = 0;
+		let right = labels.length - 1;
+		for (const [at, x] of xAt.entries()) {
+			if (x < (xAt[left] ?? Number.POSITIVE_INFINITY)) left = at;
+			if (x > (xAt[right] ?? Number.NEGATIVE_INFINITY)) right = at;
+		}
+		const axis = spreadLabels(cols + 1, labels[left] ?? "", labels[right] ?? "", middle);
 		rows.push(theme.fg("muted", " ".repeat(axisWidth + 1) + axis));
 	}
 	return rows;

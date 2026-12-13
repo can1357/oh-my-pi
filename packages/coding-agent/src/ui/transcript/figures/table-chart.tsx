@@ -30,6 +30,7 @@ function textUnit(series: Pick<ChartSeries, "dim" | "unit"> | undefined): string
 	if (!series) return undefined;
 	if (series.dim === "currency" || series.dim === "rate") return series.unit || undefined;
 	if (series.dim === "percent") return "%";
+	if (series.dim === "bytes") return "B";
 	return series.dim === "duration" ? "s" : undefined;
 }
 

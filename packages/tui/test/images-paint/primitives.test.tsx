@@ -269,3 +269,26 @@ test("the chart painter aligns its value axis by cells and prints values far bel
 		dispose();
 	});
 });
+
+test("the chart painter labels a numeric x axis by plotted position and prints byte sizes", () => {
+	createRoot(dispose => {
+		const env = corpusEnvironment("dark");
+		const threads = (
+			<chart
+				kind="line"
+				labels={["50", "10", "2", "1"]}
+				xValues={[50, 10, 2, 1]}
+				series={[{ label: "ops", values: [2100, 800, 190, 100] }]}
+			/>
+		) as UiNode;
+		const memory = (
+			<chart kind="line" unit="B" series={[{ label: "rss", values: [1048576, 2097152, 4194304, 8388608] }]} />
+		) as UiNode;
+		if (!isUiNode(threads) || !isUiNode(memory)) throw new Error("expected a node");
+		const axis = Bun.stripANSI(paintNode(env, threads, 40).rows.at(-1)!).trim();
+		expect(axis.startsWith("1")).toBe(true);
+		expect(axis.endsWith("50")).toBe(true);
+		expect(Bun.stripANSI(paintNode(env, memory, 40).rows.join("\n"))).toContain("8.0MB");
+		dispose();
+	});
+});

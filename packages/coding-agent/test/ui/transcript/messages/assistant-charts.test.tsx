@@ -353,3 +353,17 @@ test("a text chart leaves out a stack whose stated total its parts do not fill",
 	expect(spec.whole).toBeDefined();
 	expect(textChartProps(spec, loadThemeSync("dark"))).toBeUndefined();
 });
+
+test("a text chart keeps a byte measure's unit", () => {
+	const table = analyzeTable(
+		["Month", "Peak RSS"],
+		[
+			["Jan 2026", "1 MiB"],
+			["Feb 2026", "2 MiB"],
+			["Mar 2026", "4 MiB"],
+			["Apr 2026", "8 MiB"],
+		],
+	);
+	const spec = buildChart(table, planChart(table)!)!;
+	expect(textChartProps(spec, loadThemeSync("dark"))).toMatchObject({ kind: "line", unit: "B" });
+});
