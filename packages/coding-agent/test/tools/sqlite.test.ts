@@ -128,8 +128,8 @@ describe("SQLite tool support", () => {
 		return dbPath;
 	}
 
-	/** A WAL database whose writer checkpointed and removed its sidecar files. */
-	async function stampCleanWalDb(name: string): Promise<string> {
+	/** Stamps a standalone WAL-mode snapshot, optionally with one row still in the WAL. */
+	async function stampWalDb(name: string, walValue?: string): Promise<string> {
 		const dbPath = path.join(tmpDir, name);
 		const db = new Database(`${dbPath}.source`);
 		try {
@@ -137,10 +137,12 @@ describe("SQLite tool support", () => {
 			db.run("CREATE TABLE entries (id INTEGER PRIMARY KEY, value TEXT NOT NULL)");
 			db.prepare("INSERT INTO entries (value) VALUES (?)").run("persisted");
 			db.run("PRAGMA wal_checkpoint(TRUNCATE)");
+			if (walValue !== undefined) db.run("INSERT INTO entries (value) VALUES (?)", [walValue]);
+			await fs.copyFile(`${dbPath}.source`, dbPath);
+			if (walValue !== undefined) await fs.copyFile(`${dbPath}.source-wal`, `${dbPath}-wal`);
 		} finally {
 			db.close();
 		}
-		await fs.copyFile(`${dbPath}.source`, dbPath);
 		return dbPath;
 	}
 
@@ -217,10 +219,31 @@ describe("SQLite tool support", () => {
 	});
 
 	it("reads a clean WAL database after its writer removes the sidecar files, query-only", async () => {
-		const walPath = await stampCleanWalDb("clean-wal.sqlite");
+		const walPath = await stampWalDb("clean-wal.sqlite");
 		expect(await read(walPath)).toContain("entries (1 rows)");
 		await expect(read(`${walPath}?q=INSERT+INTO+entries+(value)+VALUES+('mutated')`)).rejects.toThrow();
 		expect(await read(`${walPath}?q=SELECT+COUNT(*)+AS+count+FROM+entries`)).toContain("| 1");
+		expect(await Bun.file(`${walPath}-wal`).exists()).toBe(false);
+		expect(await Bun.file(`${walPath}-shm`).exists()).toBe(false);
+	});
+
+	it.each([
+		["valid", 2],
+		["altered", 1],
+	] as const)("reads a standalone snapshot without changing its database or %s WAL", async (kind, rows) => {
+		const dbPath = await stampWalDb(`${kind}-wal.sqlite`, "uncheckpointed");
+		const walPath = `${dbPath}-wal`;
+		const base = await fs.readFile(dbPath);
+		const wal = await fs.readFile(walPath);
+		if (kind === "altered") {
+			wal.fill(0, 0, 4); // Invalidate the WAL magic without removing its frames.
+			await Bun.write(walPath, wal);
+		}
+
+		expect(await read(dbPath)).toContain(`entries (${rows} rows)`);
+		expect(await fs.readFile(dbPath)).toEqual(base);
+		expect(await fs.readFile(walPath)).toEqual(wal);
+		expect(await Bun.file(`${dbPath}-shm`).exists()).toBe(false);
 	});
 
 	// Issue #15586: any in-process close of a live database or its `-shm` released the

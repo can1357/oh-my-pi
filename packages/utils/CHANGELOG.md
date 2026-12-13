@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- SQLite readers no longer checkpoint or discard the original WAL when the database is missing its shared-memory sidecar ([#22807](https://github.com/can1357/oh-my-pi/issues/22807)).
+
 ## [19.6.0] - 2026-12-12
 
 ### Fixed

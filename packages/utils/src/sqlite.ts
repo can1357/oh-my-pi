@@ -7,6 +7,7 @@ import { installSqliteLockShim } from "@oh-my-pi/pi-natives/sqlite-locks";
 import { getDbBusyTimeoutMs } from "./env";
 import { withFileLockSync } from "./file-lock";
 import { isEnoent } from "./fs-error";
+import { TempDir } from "./temp";
 import { toError } from "./type-guards";
 import * as logger from "./logger";
 
@@ -451,28 +452,27 @@ export interface SqliteReaderOptions {
 }
 
 /**
- * Open an existing database to read it, including another program's live store. Read-only while its
- * WAL sidecars exist. A WAL-mode file whose last writer closed it has no `-wal`/`-shm`, and Apple's
- * system SQLite (Bun's on macOS) cannot rebuild the WAL index on a read-only handle
- * (`SQLITE_CANTOPEN`), so such a file opens read-write, never created, letting SQLite recreate the
- * sidecars; on macOS they stay after close. Binding is strict (named parameters without their
- * prefix). Run statements via `db.query()`: an unfinalized `db.prepare()` statement keeps the file
- * open (Windows then refuses to delete it).
+ * Open an existing database for reads. If a WAL-mode database needs its sidecars initialized,
+ * open a private copy of the main file and any WAL so recovery can't change either original.
+ * The copy is not an atomic snapshot of a live writer. Close the connection to remove it.
+ * Binding is strict (named parameters without their prefix). Run statements via `db.query()`.
  */
 export function openSqliteReader(filePath: string, { queryOnly = true }: SqliteReaderOptions = {}): Database {
-	const openReadWrite = () =>
-		configureSqliteReader(new Database(filePath, { readwrite: true, create: false, strict: true }), queryOnly);
-	if (walSidecarsMissing(filePath)) return openReadWrite();
-	try {
-		return configureSqliteReader(new Database(filePath, { readonly: true, strict: true }), queryOnly);
-	} catch (error) {
-		if (!isSqliteCantOpenError(error)) throw error;
+	const walMode = isWalMode(filePath);
+	const sourcePath = walMode ? fs.realpathSync(filePath) : filePath;
+	if (walMode && (!fs.existsSync(`${sourcePath}-wal`) || !fs.existsSync(`${sourcePath}-shm`))) {
+		return openSqliteReaderCopy(sourcePath, queryOnly);
 	}
-	return openReadWrite();
+	try {
+		return configureSqliteReader(new Database(sourcePath, { readonly: true, strict: true }), queryOnly);
+	} catch (error) {
+		if (!walMode || !isSqliteCantOpenError(error)) throw error;
+	}
+	return openSqliteReaderCopy(sourcePath, queryOnly);
 }
 
-/** True for a WAL-mode database (file format bytes 18-19) missing either sidecar. */
-function walSidecarsMissing(filePath: string): boolean {
+/** Detects WAL mode from the database file-format versions at bytes 18–19. */
+function isWalMode(filePath: string): boolean {
 	const formatVersions = new Uint8Array(2);
 	const fd = fs.openSync(filePath, "r");
 	try {
@@ -480,8 +480,50 @@ function walSidecarsMissing(filePath: string): boolean {
 	} finally {
 		fs.closeSync(fd);
 	}
-	if (formatVersions[0] !== 2 && formatVersions[1] !== 2) return false;
-	return !fs.existsSync(`${filePath}-wal`) || !fs.existsSync(`${filePath}-shm`);
+	return formatVersions[0] === 2 || formatVersions[1] === 2;
+}
+
+class SqliteReaderCopy extends Database {
+	#dir: TempDir | undefined;
+
+	constructor(copyPath: string, dir: TempDir) {
+		super(copyPath, { readwrite: true, create: false, strict: true });
+		this.#dir = dir;
+	}
+
+	override close(): void {
+		// Finalize even uncached statements before removing the copy, especially on Windows.
+		super.close(true);
+		this.#dir?.removeSync();
+		this.#dir = undefined;
+	}
+
+	override [Symbol.dispose](): void {
+		this.close();
+	}
+}
+
+function openSqliteReaderCopy(sourcePath: string, queryOnly: boolean): Database {
+	const dir = TempDir.createSync("omp-sqlite-reader-");
+	try {
+		const copyPath = dir.join("store.db");
+		copySqliteSnapshot(sourcePath, copyPath);
+		return configureSqliteReader(new SqliteReaderCopy(copyPath, dir), queryOnly);
+	} catch (error) {
+		dir[Symbol.dispose]();
+		throw error;
+	}
+}
+
+function copySqliteSnapshot(sourcePath: string, copyPath: string): void {
+	fs.copyFileSync(sourcePath, copyPath);
+	fs.chmodSync(copyPath, 0o600);
+	try {
+		fs.copyFileSync(`${sourcePath}-wal`, `${copyPath}-wal`);
+		fs.chmodSync(`${copyPath}-wal`, 0o600);
+	} catch (error) {
+		if (!isEnoent(error)) throw error;
+	}
 }
 
 function configureSqliteReader(db: Database, queryOnly: boolean): Database {
@@ -589,14 +631,7 @@ export function openQuarantinedStoreForSalvage(backupPath: string): SalvageSourc
 	};
 	try {
 		const copyPath = path.join(dir, "store.db");
-		fs.copyFileSync(backupPath, copyPath);
-		fs.chmodSync(copyPath, 0o600);
-		try {
-			fs.copyFileSync(`${backupPath}-wal`, `${copyPath}-wal`);
-			fs.chmodSync(`${copyPath}-wal`, 0o600);
-		} catch (error) {
-			if (!isEnoent(error)) throw error;
-		}
+		copySqliteSnapshot(backupPath, copyPath);
 		const probe = (): Database => {
 			const opened = new Database(copyPath);
 			try {
