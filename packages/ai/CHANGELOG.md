@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Custom APIs can opt into mid-response steering with `registerCustomApi`'s `{ liveSteering: true }` option ([#22620](https://github.com/can1357/oh-my-pi/pull/22620) by [@b1scoito](https://github.com/b1scoito)).
+
 ### Fixed
 
 - A transient error carrying `x-should-retry: false` now goes straight to the fallback chain (or ends the turn) instead of being retried on the same model ([#22735](https://github.com/can1357/oh-my-pi/issues/22735))
@@ -12,7 +16,6 @@
 
 - Codex requests and the OpenAI-compatible gateway now accept `persistent` reasoning on supported models such as GPT-6.3 Astra.
 - Native judges answer through GitHub Copilot decision models with the stored Copilot login, on each credential's own plan or enterprise host, honoring `COPILOT_INTEGRATION_ID` ([#22722](https://github.com/can1357/oh-my-pi/pull/22722) by [@Xytronix](https://github.com/Xytronix))
-- Custom APIs can opt into mid-response steering with `registerCustomApi`'s `{ liveSteering: true }` option ([#22620](https://github.com/can1357/oh-my-pi/pull/22620) by [@b1scoito](https://github.com/b1scoito)).
 
 ### Changed
 
