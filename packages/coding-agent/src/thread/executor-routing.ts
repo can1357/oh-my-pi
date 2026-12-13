@@ -16,6 +16,7 @@
  * Kept apart from the thread service so importing it never evaluates the service list.
  */
 import { logger } from "@oh-my-pi/pi-utils";
+import { LAUNCH_CLEANUP_DEADLINE_MS } from "../registry/agent-lifecycle";
 import type { SingleResult } from "../task/task-details";
 import { type AgentRef, AgentRegistry } from "../registry/agent-registry";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
@@ -147,7 +148,14 @@ export async function runSubprocessPlaced(
 			const onCleanupDeferred = options.onCleanupDeferred;
 			if (onCleanupDeferred) {
 				bridged.onCleanupDeferred = completion => {
-					const release = home?.retain();
+					const hold = home?.retain();
+					// Main stops waiting on the cleanup at the launch deadline, so the worker is held no longer than that.
+					const timer = hold ? setTimeout(hold, LAUNCH_CLEANUP_DEADLINE_MS) : undefined;
+					timer?.unref?.();
+					const release = () => {
+						clearTimeout(timer);
+						hold?.();
+					};
 					onCleanupDeferred(
 						completion
 							.catch(error => {
@@ -156,7 +164,7 @@ export async function runSubprocessPlaced(
 									error: error instanceof Error ? error.message : String(error),
 								});
 							})
-							.finally(() => release?.()),
+							.finally(release),
 					);
 				};
 			}

@@ -85,6 +85,8 @@ interface KeptAliveSetup {
 	commitError?: Error;
 	/** Extra options for the isolated run. */
 	base?: Partial<ExecutorOptions>;
+	/** Passed as the run's `cleanupDeadlineMs`. */
+	cleanupDeadlineMs?: number;
 	/** The mocked `runSubprocess`; defaults to a finished, kept-alive agent. */
 	body?: (options: ExecutorOptions, result: SingleResult) => Promise<SingleResult>;
 }
@@ -151,6 +153,7 @@ async function setupKeptAlive(id: string, setup: KeptAliveSetup = {}) {
 			agentId: id,
 			mergeMode: "branch",
 			artifactsDir,
+			cleanupDeadlineMs: setup.cleanupDeadlineMs,
 			buildFailureResult: error => ({ ...result, exitCode: 1, error: String(error) }),
 		});
 	return {
@@ -380,6 +383,71 @@ describe("isolated agent release", () => {
 		expect(result.branchName).toBe("omp/task/FailedDeferred");
 		expect(await fs.readFile(result.patchPath ?? "", "utf8")).toBe(patch);
 		expect(handed).toEqual([deferred]);
+	});
+
+	it.each([
+		["PendingCleanupFailed", 1],
+		["PendingCleanupSucceeded", 0],
+	] as const)(
+		"retains the workspace instead of capturing when the deferred cleanup outlives its deadline (%s)",
+		async (id, exitCode) => {
+			const t = await setupKeptAlive(id, {
+				cleanupDeadlineMs: 0,
+				body: async (options, result) => {
+					// Never settles: the executor's cleanup is hung.
+					options.onCleanupDeferred?.(Promise.withResolvers<void>().promise);
+					return { ...result, exitCode, error: exitCode === 0 ? undefined : "boom" };
+				},
+			});
+			const result = await t.run();
+			expect(result.exitCode).toBe(exitCode);
+			expect(result.error).toContain("deferred cleanup did not finish");
+			expect(result.error).toContain(".retained-");
+			if (exitCode !== 0) expect(result.error).toStartWith("boom");
+			expect(result.branchName).toBeUndefined();
+			expect(t.commitSpy).not.toHaveBeenCalled();
+			expect(t.captureSpy).not.toHaveBeenCalled();
+			expect(t.cleanupSpy).not.toHaveBeenCalled();
+		},
+	);
+
+	it("stops waiting for the deferred cleanup when the run is aborted meanwhile", async () => {
+		const controller = new AbortController();
+		const bodyReturned = Promise.withResolvers<void>();
+		const t = await setupKeptAlive("PendingCleanupAborted", {
+			base: { signal: controller.signal },
+			body: async (options, result) => {
+				options.onCleanupDeferred?.(Promise.withResolvers<void>().promise);
+				bodyReturned.resolve();
+				return result;
+			},
+		});
+		const running = t.run();
+		await bodyReturned.promise;
+		// The run's result is now waiting on the cleanup; the abort arrives after that wait began.
+		const turn = Promise.withResolvers<void>();
+		setImmediate(turn.resolve);
+		await turn.promise;
+		controller.abort();
+		const result = await running;
+		expect(result.error).toContain("deferred cleanup did not finish");
+		expect(t.commitSpy).not.toHaveBeenCalled();
+	});
+
+	it("returns the release's branch for a successful run whose release started before its run-end capture", async () => {
+		const t = await setupKeptAlive("SucceededAfterKill", {
+			body: async (options, result) => {
+				await finishKeptAlive(options, lifecycleSession());
+				await AgentLifecycleManager.global().release(options.id);
+				return result;
+			},
+		});
+		const result = await t.run();
+		expect(result.error).toBeUndefined();
+		expect(result.branchName).toBe("omp/task/SucceededAfterKill");
+		expect(await fs.readFile(result.patchPath ?? "", "utf8")).toBe(patch);
+		expect(t.commitSpy).toHaveBeenCalledTimes(1);
+		expect(t.cleanupSpy).toHaveBeenCalledTimes(1);
 	});
 
 	it("does not hold the caller's artifact removal for a one-shot run's deferred cleanup", async () => {
