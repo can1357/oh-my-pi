@@ -202,6 +202,15 @@ describe("styles", () => {
 		expect(cells("```madeup\nconst a = 1;\n```")[1]![2]!.fg).toBe("");
 	});
 
+	it.each(["bsv", "bluespec"])("keeps %s rule names, types and assignments distinct in fences", lang => {
+		const line = 'rule tick; Bit#(8) count = 1; $display("ok"); endrule // step';
+		const row = cells(`\`\`\`${lang}\n${line}\n\`\`\``, 80)[1]!;
+		const text = row.map(cell => cell.ch).join("");
+		const colors = ["rule", "tick", "Bit", "count", "=", "1", "ok", "//"].map(token => row[text.indexOf(token)]!.fg);
+		expect(colors).not.toContain("");
+		expect(new Set(colors).size).toBe(colors.length);
+	});
+
 	it("strikes GFM `~~` spans, paints hex swatches, marks and the prose style", () => {
 		expect(cells("~~gone~~")[0]![0]!.strike).toBe(true);
 		const swatch = cells("#3366cc", 20)[0]!;

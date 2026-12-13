@@ -282,6 +282,11 @@ fn compute_scope_color(s: Scope) -> usize {
 		return 5;
 	}
 
+	// Operator (index 7): many grammars scope operators under `keyword`, too.
+	if m.keyword_operator.is_prefix_of(s) || m.punctuation_accessor.is_prefix_of(s) {
+		return 7;
+	}
+
 	// Keyword (index 1)
 	if m.keyword.is_prefix_of(s)
 		|| m.storage_type.is_prefix_of(s)
@@ -310,11 +315,6 @@ fn compute_scope_color(s: Scope) -> usize {
 		|| m.entity_name_trait.is_prefix_of(s)
 	{
 		return 6;
-	}
-
-	// Operator (index 7)
-	if m.keyword_operator.is_prefix_of(s) || m.punctuation_accessor.is_prefix_of(s) {
-		return 7;
 	}
 
 	// Punctuation (index 8)
@@ -916,28 +916,48 @@ mod tests {
 		assert!(supports_language_impl("bluespec"));
 
 		let code = r#"package BsvSmoke;
-interface BsvSmokeIfc;
-  method Action tick();
+`define WIDTH 8
+typedef enum { Idle, Running } State deriving (Bits, Eq);
+interface Counter;
+  method Maybe#(Bit#(`WIDTH)) value;
 endinterface
-module mkBsvSmoke(BsvSmokeIfc);
-  rule tick;
-    Bool active = True;
-    Maybe#(Bit#(8)) value = tagged Valid 8'd42;
-    $display("tick", value); // ready
+(* synthesize *)
+module mkBsvSmoke(Counter);
+  Reg#(Bit#(`WIDTH)) count <- mkReg(0);
+  rule tick (True);
+    let next = count + 8'd1;
+    count <= next;
+    $display("count", next); // ready
   endrule
+  method value = tagged Valid count;
 endmodule
 endpackage
 "#;
 		let out = highlight_code_impl(code, Some("bsv"), &test_colors());
-		assert!(out.contains("<k>package"), "package keyword lost highlighting: {out}");
-		assert!(out.contains("<k>rule"), "BSV rule keyword lost highlighting: {out}");
-		assert!(out.contains("<t>Maybe"), "BSV type lost highlighting: {out}");
-		assert!(out.contains("<n>True"), "BSV boolean literal lost highlighting: {out}");
-		assert!(out.contains("<n>Valid"), "tagged-union constructor lost highlighting: {out}");
-		assert!(out.contains("<f>tick"), "method name lost function highlighting: {out}");
-		assert!(out.contains("<n>8'd42"), "sized BSV literal lost highlighting: {out}");
-		assert!(out.contains("<s>tick"), "string lost highlighting: {out}");
-		assert!(out.contains("<c>// ready"), "line comment lost highlighting: {out}");
+		for token in [
+			"<k>package",
+			"<k>synthesize",
+			"<t>mkBsvSmoke",
+			"<t>Maybe",
+			"<n>`WIDTH",
+			"<n>Idle",
+			"<k>rule",
+			"<f>tick",
+			"<n>True",
+			"<k>let",
+			"<v>next",
+			"<o><-",
+			"<o><=",
+			"<n>8'd1",
+			"<f>$display",
+			"<s>\"count\"",
+			"<c>// ready",
+			"<k>endrule",
+			"<f>value",
+			"<n>Valid",
+		] {
+			assert!(out.contains(token), "missing BSV token {token}: {out}");
+		}
 
 		let markdown = r#"# BSV examples
 
@@ -957,7 +977,7 @@ endmethod
 		assert!(fenced.contains("<n>True"), "Markdown BSV fence lost literal highlighting: {fenced}");
 		assert!(
 			fenced.contains("<f>alternate"),
-			"Markdown Bluespec fence lost method highlighting: {fenced}"
+			"Markdown Bluespec fence lost method styling: {fenced}"
 		);
 	}
 
@@ -1023,7 +1043,7 @@ endmethod
 		);
 		assert!(out.contains("<k>graph"));
 		assert!(out.contains("<s>Start"));
-		assert!(out.contains("<k>-->"));
+		assert!(out.contains("<o>-->"));
 		assert!(out.contains("<c> note"));
 	}
 

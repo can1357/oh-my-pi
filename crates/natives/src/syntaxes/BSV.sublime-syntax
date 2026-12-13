@@ -1,125 +1,148 @@
 %YAML 1.2
 ---
 name: BSV
-file_extensions:
-  - bsv
+file_extensions: [bsv]
 scope: source.bsv
 
 variables:
-  ident: '[A-Za-z_][A-Za-z0-9_]*'
+  ident: '[A-Za-z_][A-Za-z0-9_$]*'
 
 contexts:
   main:
     - include: comments
-    - include: preprocessor
     - include: strings
-    - include: package-declarations
+    - include: preprocessor
     - include: declarations
     - include: keywords
-    - include: constants
+    - include: literals
     - include: types
-    - include: numbers
     - include: calls
+    - match: '\(\*'
+      scope: punctuation.definition.annotation.begin.bsv
+      push: attributes
+    - match: '\b[a-z_][A-Za-z0-9_$]*'
+      scope: variable.other.bsv
     - include: operators
     - include: punctuation
 
   comments:
-    - match: //.*$\n?
+    - match: '//.*$'
       scope: comment.line.double-slash.bsv
-    - match: /\*
-      scope: punctuation.definition.comment.begin.bsv
-      push: block-comment
-
-  block-comment:
-    - meta_scope: comment.block.bsv
-    - match: '\*/'
-      scope: punctuation.definition.comment.end.bsv
-      pop: true
-
-  preprocessor:
-    - match: '^\s*(`(?:define|ifdef|ifndef|elsif|else|endif|include|undef|line|timescale))\b'
-      captures:
-        1: keyword.control.preprocessor.bsv
+    - match: '/\*'
+      push:
+        - meta_scope: comment.block.bsv
+        - match: '\*/'
+          pop: true
 
   strings:
     - match: '"'
-      scope: punctuation.definition.string.begin.bsv
-      push: string
+      push:
+        - meta_scope: string.quoted.double.bsv
+        - match: '\\.'
+          scope: constant.character.escape.bsv
+        - match: '"'
+          pop: true
 
-  string:
-    - meta_scope: string.quoted.double.bsv
-    - match: '\\.'
-      scope: constant.character.escape.bsv
-    - match: '"'
-      scope: punctuation.definition.string.end.bsv
-      pop: true
-
-  package-declarations:
-    - match: '\b(package|import|export)\s+({{ident}})'
+  preprocessor:
+    - match: '(`(?:define|ifdef|ifndef|elsif|undef))\s+({{ident}})'
       captures:
-        1: keyword.control.import.bsv
-        2: entity.name.namespace.bsv
+        1: keyword.control.preprocessor.bsv
+        2: constant.language.macro.bsv
+    - match: '`(?:define|ifdef|ifndef|elsif|else|endif|include|undef|line|timescale|resetall)\b'
+      scope: keyword.control.preprocessor.bsv
+    - match: '`{{ident}}'
+      scope: constant.language.macro.bsv
 
   declarations:
-    - match: '\b(module|interface|rule|typeclass)\s+({{ident}})'
+    - match: '\b(package|import|export|module|interface|typeclass)\s+({{ident}})'
       captures:
         1: keyword.declaration.bsv
         2: entity.name.type.bsv
-    - match: '\b(function|method)\s+(?:{{ident}}(?:#\([^)]*\))?\s+)?({{ident}})'
+    - match: '\b(rule)\s+({{ident}})'
       captures:
         1: keyword.declaration.bsv
         2: entity.name.function.bsv
-    - match: '\b(typedef|type)\s+(struct|enum|union|tagged)\b'
+    - match: '\b(?:method|function)\b'
+      scope: keyword.declaration.bsv
+      push: signature
+    - match: '\b(enum)\s*(\{)'
       captures:
         1: keyword.declaration.bsv
-        2: keyword.declaration.bsv
+        2: punctuation.section.block.begin.bsv
+      push: enum-members
+    - match: '\b(tagged)\s+([A-Z][A-Za-z0-9_$]*)'
+      captures:
+        1: keyword.declaration.bsv
+        2: constant.language.constructor.bsv
 
-  types:
-    - match: '\b(?:Bit|bit|UInt|Int|Integer|Bool|Real|real|String|FIFO|FIFOF|Fmt|Void|void|Maybe|Ordering|Tuple[2-8]|Clock|Reset|Inout|Action|ActionValue|Rules|Reg|Wire|RWire|BypassWire|DWire|PulseWire|ReadOnly|WriteOnly|Vector|Array|List|Get|Put|Client|Server|Empty)\b'
-      scope: support.type.bsv
-    - match: '\b(?:Bits|Eq|Ord|Bounded|Arith|Literal|RealLiteral|SizedLiteral|Bitwise|BitReduction|BitExtend|FShow|IsModule|Add|Max|Log|Mul|Div|TAdd|TSub|TMul|TDiv|TLog|TExp|TMax|TMin)\b'
-      scope: entity.name.type.bsv
-    - match: '\b[A-Z][A-Za-z0-9_]*\b'
-      scope: entity.name.type.bsv
+  # Keep nested return types as code. A nullary method may have no parentheses:
+  # `method Maybe#(Bit#(8)) first;` or `method first = ...;`.
+  signature:
+    - match: '\b[a-z_][A-Za-z0-9_$]*(?=\s*(?:[;=(]|if\b|provisos\b))'
+      scope: entity.name.function.bsv
+      pop: true
+    - match: '(?=[;=]|\bend(?:method|function|module|interface)\b)'
+      pop: true
+    - include: comments
+    - include: preprocessor
+    - include: types
+    - include: literals
+    - include: punctuation
+
+  enum-members:
+    - match: '\}'
+      scope: punctuation.section.block.end.bsv
+      pop: true
+    - match: '(?=;)'
+      pop: true
+    - match: '\b[A-Z][A-Za-z0-9_$]*'
+      scope: constant.language.enum.bsv
+    - include: main
 
   keywords:
-    - match: '\b(?:action|endaction|actionvalue|endactionvalue|ancestor|deriving|endinstance|let|matches|match|method|endmethod|par|endpar|powered_by|provisos|rule|endrule|rules|endrules|seq|endseq|schedule|typeclass|endtypeclass|clock|reset|noreset|no_reset|valueof|valueOf|clocked_by|reset_by|default_clock|default_reset|output_clock|output_reset|input_clock|input_reset|dependencies|determines|same_family|numeric|import|export|package|endpackage|module|endmodule|interface|endinterface|function|endfunction|typedef|struct|union|enum|tagged|primitive|endprimitive|instance|return|type|end)\b'
+    - match: '\b(?:package|endpackage|import|export|module|endmodule|interface|endinterface|typeclass|endtypeclass|instance|endinstance|rule|endrule|rules|endrules|endmethod|endfunction|primitive|endprimitive|typedef|type|numeric|struct|enum|union|tagged|deriving|provisos|dependencies|determines|let|match|matches)\b'
+      scope: keyword.declaration.bsv
+    - match: '\b(?:action|endaction|actionvalue|endactionvalue|seq|endseq|par|endpar|if|else|case|casex|casez|endcase|for|while|repeat|forever|begin|end|break|continue|default|return)\b'
       scope: keyword.control.bsv
-    - match: '\b(?:if|else|case|casex|casez|endcase|for|while|repeat|forever|begin|end|break|continue|default)\b'
-      scope: keyword.control.flow.bsv
+    - match: '\b(?:ancestor|powered_by|schedule|clock|reset|noreset|no_reset|clocked_by|reset_by|default_clock|default_reset|output_clock|output_reset|input_clock|input_reset|same_family)\b'
+      scope: keyword.other.bsv
 
-  constants:
-    - match: '\b(?:True|False|true|false|Invalid|Valid)\b'
+  literals:
+    - match: '\b(?:True|False|Invalid|Valid)\b'
       scope: constant.language.bsv
+    - match: "(?:\\b[0-9][0-9_]*)?'(?:[sS]?[bBoOdDhH][0-9A-Fa-f_xXzZ?]+|[01xXzZ?])(?!\\w)"
+      scope: constant.numeric.bsv
+    - match: '\b[0-9][0-9_]*(?:\.[0-9_]+)?(?:[eE][+-]?[0-9_]+)?\b'
+      scope: constant.numeric.bsv
 
-  numbers:
-    - match: "\\b[0-9]+'[sS]?[bBoOdDhH][0-9A-Fa-f_xXzZ?]+\\b"
-      scope: constant.numeric.bsv
-    - match: "'[sS]?[bBoOdDhH][0-9A-Fa-f_xXzZ?]+\\b"
-      scope: constant.numeric.bsv
-    - match: "'[01xXzZ?]\\b"
-      scope: constant.numeric.bsv
-    - match: '\b(?:0[xX][0-9A-Fa-f_]+|[0-9][0-9_]*(?:\.[0-9_]*)?(?:[eE][+-]?[0-9_]+)?)\b'
-      scope: constant.numeric.bsv
+  types:
+    # BSV type constructors, including FIFO and FIFOF, start in upper case.
+    - match: '\b(?:[A-Z][A-Za-z0-9_$]*|bit|real|void)\b'
+      scope: entity.name.type.bsv
 
   calls:
-    - match: '\b{{ident}}(?=\s*\()'
-      scope: variable.function.bsv
+    - match: '\$[A-Za-z_][A-Za-z0-9_$]*|\bmk[A-Z][A-Za-z0-9_$]*|\b{{ident}}(?=\s*\()'
+      scope: entity.name.function.bsv
+
+  attributes:
+    - match: '\*\)'
+      scope: punctuation.definition.annotation.end.bsv
+      pop: true
+    - include: comments
+    - include: strings
+    - include: preprocessor
+    - include: literals
+    - match: '{{ident}}'
+      scope: keyword.other.attribute.bsv
+    - include: operators
+    - include: punctuation
 
   operators:
-    - match: '<-'
-      scope: keyword.operator.assignment.bsv
-    - match: '===|!==|==|!=|<=|>=|&&|\|\||<<|>>|\+\+|--|[-+*/%&|^~!<>=?]'
+    - match: '<-|<=|>=|==|!=|&&|\|\||<<|>>|[-+*/%&|^~!<>=?]'
       scope: keyword.operator.bsv
+    - match: '::|\.'
+      scope: punctuation.accessor.bsv
 
   punctuation:
-    - match: '\.'
-      scope: punctuation.accessor.bsv
-    - match: '[{}]'
-      scope: punctuation.section.block.bsv
-    - match: '[()]'
-      scope: punctuation.section.group.bsv
-    - match: '[\[\]]'
-      scope: punctuation.section.brackets.bsv
-    - match: '[,:;]'
+    - match: '[#{}()\[\],:;]'
       scope: punctuation.separator.bsv
