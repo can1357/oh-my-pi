@@ -26,7 +26,7 @@
 ### Changed
 
 - `display.usage.items` replaces `display.showTokenUsage` and `display.showTurnTime`; your existing values carry over. Usage Items is hidden in settings while Usage Lines is off.
-- Settings → Tasks hides the apply, merge, and commit options when isolated subagents are disabled ([#22635](https://github.com/can1357/oh-my-pi/issues/22635)).
+- Settings → Tasks hides the apply, merge, and commit options when isolated subagents are disabled ([#22635](https://github.com/can1357/oh-my-pi/issues/22635), [#22751](https://github.com/can1357/oh-my-pi/pull/22751) by [@holny](https://github.com/holny)).
 - In Tern, `/tan` shows its card as soon as you send it, with animated dots until the tangent is named, instead of "Naming background tan…" and "Dispatched background tan …" lines in chat.
 - `omp usage` and `/usage` now show one Google AI Ultra monthly allowance and list each model's share below it. The status line shows the account total.
 - `/fast` and `/ultrafast` autocomplete now indicate when the current model has no matching speed tier
