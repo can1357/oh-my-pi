@@ -3,6 +3,7 @@ import type { AgentTool, AgentToolResult } from "@oh-my-pi/pi-agent-core";
 import { prompt, untilAborted } from "@oh-my-pi/pi-utils";
 import { ensureBankExists } from "../hindsight/bank";
 import reflectDescription from "../prompts/tools/reflect.md" with { type: "text" };
+import reflectQuestion from "../prompts/system/memory-reflect-question.md" with { type: "text" };
 import type { ToolSession } from ".";
 import { cfgMemoryBackend } from "../memory-backend/settings";
 import { hasRecallBackend, logFailure, requireCognee, requireHindsight, requireMnemopi } from "./memory-tool-support";
@@ -46,10 +47,7 @@ export class MemoryReflectTool implements AgentTool<typeof memoryReflectSchema> 
 		if (backend === "mnemopi") {
 			const state = requireMnemopi(this.session);
 			return logFailure("reflect", { backend: "mnemopi", bank: state.config.bank }, async () => {
-				const extra = context?.trim();
-				const results = await state.recallResultsScoped(
-					extra ? `${query.trim()}\n\nAdditional context:\n${extra}` : query,
-				);
+				const results = await state.recallResultsScoped(reflectQuestionText(query, context));
 				if (results.length === 0) return NOTHING_FOUND;
 				return `Based on recalled memories:\n\n${await state.formatContextScoped(results)}`;
 			});
@@ -57,11 +55,7 @@ export class MemoryReflectTool implements AgentTool<typeof memoryReflectSchema> 
 		if (backend === "cognee") {
 			const state = requireCognee(this.session);
 			return logFailure("reflect", { backend: "cognee", dataset: state.scope.datasetName }, async () => {
-				const extra = context?.trim();
-				const answer = await state.reflect(
-					extra ? `${query.trim()}\n\nAdditional context:\n${extra}` : query,
-					signal,
-				);
+				const answer = await state.reflect(reflectQuestionText(query, context), signal);
 				return answer || NOTHING_FOUND;
 			});
 		}
@@ -77,4 +71,9 @@ export class MemoryReflectTool implements AgentTool<typeof memoryReflectSchema> 
 			return response.text?.trim() || NOTHING_FOUND;
 		});
 	}
+}
+
+/** The question `reflect` asks, with the caller's context appended when given. */
+function reflectQuestionText(query: string, context: string | undefined): string {
+	return prompt.render(reflectQuestion, { query: query.trim(), context: context?.trim() || undefined });
 }

@@ -13,7 +13,12 @@ import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools/index";
 import { MemoryRecallTool } from "@oh-my-pi/pi-coding-agent/tools/memory-recall";
 import { MemoryReflectTool } from "@oh-my-pi/pi-coding-agent/tools/memory-reflect";
 import { MemoryRetainTool } from "@oh-my-pi/pi-coding-agent/tools/memory-retain";
-import { cfgCogneeAutoCapture } from "@oh-my-pi/pi-coding-agent/cognee/settings";
+import {
+	cfgCogneeApiUrl,
+	cfgCogneeAutoCapture,
+	cfgCogneeAutoRecall,
+	cfgCogneeRequestTimeoutMs,
+} from "@oh-my-pi/pi-coding-agent/cognee/settings";
 import { SessionMemory, type SessionMemoryHost } from "@oh-my-pi/pi-coding-agent/session/session-memory";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { type FakeCognee, startFakeCognee } from "./helpers/cognee-server";
@@ -919,5 +924,140 @@ describe("cogneeBackend", () => {
 		expect(entryCalls).toHaveLength(1);
 		expect((entryCalls[0]!.json as { entry: { question: string } }).entry.question).toBe("Explicit enqueue question");
 		expect(server.requests.filter(req => req.path === "/api/v1/improve")).toHaveLength(1);
+	});
+
+	it("rebuilds memory when an overlay parent revokes the backend, which own-layer listeners never see", async () => {
+		const operator = Settings.isolated();
+		cfgMemoryBackend.set(operator, "cognee");
+		cfgCogneeApiUrl.set(operator, server.url);
+		cfgCogneeAutoRecall.set(operator, false);
+		// An SDK session built on a host overlay inherits the parent's edits; its own layers never rebuild.
+		const settings = operator.overlay({});
+		const projectDir = "/work/project-alpha";
+		const session = makeFakeSession({ sessionId: "overlay", cwd: projectDir, settings });
+		await cogneeBackend.start({
+			session: session as never,
+			settings,
+			modelRegistry: {} as never,
+			agentDir: "/tmp",
+			taskDepth: 0,
+		});
+		expect(getCogneeSessionState(session as never)).toBeDefined();
+
+		let disposed = false;
+		const host = {
+			agent: { sessionId: "overlay" },
+			settings,
+			modelRegistry: {},
+			isDisposed: () => disposed,
+			cwd: () => projectDir,
+			addDisposer: () => {},
+			emitNotice: () => {},
+			memoryBackendSession: () => session,
+			getHindsightSessionState: () => undefined,
+			setHindsightSessionState: () => undefined,
+			getMnemopiSessionState: () => undefined,
+			takeMnemopiSessionState: () => undefined,
+			restoreBaseSystemPromptBeforeMemoryPromotion: () => {},
+			refreshBaseSystemPrompt: async () => {},
+			replaceMemoryTools: async () => {},
+		} as unknown as SessionMemoryHost;
+		const memory = new SessionMemory(host, { memoryEnabled: true, memoryAgentDir: "/tmp" });
+
+		// The host switches its own backend off. The overlay's effective value changes and is forwarded,
+		// but the overlay's own layers do not rebuild, so only the effective-change path can see it.
+		cfgMemoryBackend.set(operator, "off");
+		expect(cfgMemoryBackend.get(settings)).toBe("off");
+		// `Derived.listen` notifies in a microtask; flush microtasks then await the queued transition.
+		await Promise.resolve();
+		await memory.transition;
+
+		expect(getCogneeSessionState(session as never)).toBeUndefined();
+		disposed = true;
+	});
+
+	it("sends one shared contextual reflect question from the Markdown template for both backends", async () => {
+		server.respond("POST /api/v1/recall", () => Response.json([{ source: "graph", text: "answer" }]));
+		const settings = cogneeSettings({ "cognee.autoRecall": false });
+		const session = await startSession(settings, { sessionId: "reflect-template" });
+
+		await MemoryReflectTool.createIf(asToolSession(session))!.execute("call", {
+			query: "  which database?  ",
+			context: "  deploy policy  ",
+		});
+		await MemoryReflectTool.createIf(asToolSession(session))!.execute("call", { query: "which database?" });
+
+		const questions = server.requests
+			.filter(req => req.path === "/api/v1/recall")
+			.map(req => (req.json as { query: string }).query);
+		expect(questions).toEqual(["which database?\n\nAdditional context:\ndeploy policy", "which database?"]);
+	});
+
+	it("keeps unsent turns across a same-scope rebuild so they are retried once the server recovers", async () => {
+		let failing = true;
+		const delivered: string[] = [];
+		server.respond("POST /api/v1/remember/entry", req => {
+			if (failing) return Response.json({ detail: "Temporary overload" }, { status: 503 });
+			delivered.push((req.json as { entry: { question: string } }).entry.question);
+			return Response.json({ status: "session_stored", entry_type: "qa", entry_id: `qa-${delivered.length}` });
+		});
+
+		const temp = TempDir.createSync("cognee-rebuild-handoff-");
+		try {
+			const projectDir = temp.join("repo");
+			const operatorConfig = temp.join("operator.yml");
+			await fs.mkdir(projectDir, { recursive: true });
+			await fs.writeFile(operatorConfig, `memory:\n  backend: cognee\ncognee:\n  apiUrl: ${server.url}\n`);
+			const settings = await Settings.loadIsolated({
+				cwd: projectDir,
+				agentDir: temp.path(),
+				inMemory: true,
+				configFiles: [operatorConfig],
+			});
+			const backendSession = makeFakeSession({ sessionId: "handoff", cwd: projectDir, settings });
+			let disposed = false;
+			const host = {
+				agent: { sessionId: "handoff" },
+				settings,
+				modelRegistry: {},
+				isDisposed: () => disposed,
+				cwd: () => projectDir,
+				addDisposer: () => {},
+				emitNotice: () => {},
+				memoryBackendSession: () => backendSession,
+				getHindsightSessionState: () => undefined,
+				setHindsightSessionState: () => undefined,
+				getMnemopiSessionState: () => undefined,
+				takeMnemopiSessionState: () => undefined,
+				restoreBaseSystemPromptBeforeMemoryPromotion: () => {},
+				refreshBaseSystemPrompt: async () => {},
+				replaceMemoryTools: async () => {},
+			} as unknown as SessionMemoryHost;
+			const memory = new SessionMemory(host, { memoryEnabled: true, memoryAgentDir: temp.path() });
+			await memory.applyMemoryBackend();
+			await memory.transition;
+
+			backendSession.entries.push(
+				{ role: "user", text: "Turn before the edit" },
+				{ role: "assistant", text: "Answer before the edit" },
+			);
+			backendSession.emit({ type: "agent_end", messages: [] });
+			await getCogneeSessionState(backendSession as never)!.flushCaptured();
+			expect(delivered).toEqual([]);
+			expect(getCogneeSessionState(backendSession as never)?.pendingEntries).toBe(1);
+
+			// The operator raises the request timeout to fix the failures: a `cognee.*` edit re-applies the
+			// backend over the same session and datasets while the turn is still unsent.
+			cfgCogneeRequestTimeoutMs.set(settings, 60_000);
+			await memory.transition;
+			failing = false;
+			await getCogneeSessionState(backendSession as never)!.flushCaptured();
+
+			expect(delivered).toEqual(["Turn before the edit"]);
+			expect(getCogneeSessionState(backendSession as never)?.pendingEntries).toBe(0);
+			disposed = true;
+		} finally {
+			await temp.remove();
+		}
 	});
 });

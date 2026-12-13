@@ -9,7 +9,7 @@ import type { HindsightSessionState } from "../hindsight/state";
 import { resolveMemoryBackend } from "../memory-backend/resolve";
 import type { MemoryBackendStartOptions } from "../memory-backend/types";
 import type { MnemopiSessionState } from "../mnemopi/state";
-import { getCogneeSessionState, setCogneeSessionState } from "../cognee/state";
+import { clearCogneeCaptureHandoff, getCogneeSessionState, setCogneeSessionState } from "../cognee/state";
 import { releaseSharpshooterSession } from "../sharpshooter/backend";
 
 import { cfgMemoryBackend } from "../memory-backend/settings";
@@ -105,9 +105,14 @@ export class SessionMemory {
 		// Subagents alias the parent's backend state and never replace it live.
 		if (options.memoryEnabled !== false && this.#memoryAgentDir && this.#memoryTaskDepth === 0) {
 			this.#observedSettings = memorySettingsValue().get(host.settings);
-			// Re-check after every rebuild of the settings layers, not only when an effective value
-			// changes: an operator edit masked by a project pin moves no effective value.
-			this.#host.addDisposer(host.settings.onLayersChange(() => this.#observeSettings()));
+			// Two subscriptions, because Settings notifies each for a disjoint set of edits:
+			// - effective changes: also forwarded from an overlay parent (`parentSettings.overlay()`), so a
+			//   host switching the parent's backend rebuilds this session's memory;
+			// - own-layer rebuilds: fire on every write, reload and re-scope even when no effective value
+			//   moves, so an operator edit masked by a project pin is still seen.
+			const observe = () => this.#observeSettings();
+			this.#host.addDisposer(memorySettingsValue().listen(host, observe));
+			this.#host.addDisposer(host.settings.onLayersChange(observe));
 		}
 	}
 
@@ -296,7 +301,11 @@ export class SessionMemory {
 		if (this.#localMemoryStartupAbort?.signal === signal) this.#localMemoryStartupAbort = undefined;
 	}
 
-	async #disposeMemoryBackendState(consolidateMnemopi = true, retainMnemopi = true): Promise<void> {
+	async #disposeMemoryBackendState(
+		consolidateMnemopi = true,
+		retainMnemopi = true,
+		handoffCognee = false,
+	): Promise<void> {
 		this.cancelLocalMemoryStartup();
 		try {
 			releaseSharpshooterSession(this.#host.memoryBackendSession());
@@ -323,17 +332,21 @@ export class SessionMemory {
 			}
 		}
 
-		const cognee = setCogneeSessionState(this.#host.memoryBackendSession(), undefined);
+		const session = this.#host.memoryBackendSession();
+		const cognee = setCogneeSessionState(session, undefined);
 		if (cognee) {
 			try {
 				await cognee.close({
 					capture: retainMnemopi,
 					improve: consolidateMnemopi,
 					signal: AbortSignal.timeout(cognee.config.requestTimeoutMs),
+					handoff: handoffCognee,
 				});
 			} catch (error) {
 				logger.warn("Memory lifecycle: Cognee close failed", { error: String(error) });
 			}
+		} else if (!handoffCognee) {
+			clearCogneeCaptureHandoff(session);
 		}
 	}
 
@@ -386,7 +399,8 @@ export class SessionMemory {
 		// drain the outgoing state without capturing the transcript under a stale scope.
 		const retain = retainMnemopi && (this.#runtimeCwd ?? cwd) === cwd;
 		try {
-			await this.#disposeMemoryBackendState(true, retain);
+			const handoffCognee = retain && cfgMemoryBackend.get(this.#host.settings) === "cognee";
+			await this.#disposeMemoryBackendState(true, retain, handoffCognee);
 			this.#runtimeCwd = cwd;
 			if (this.#memoryAgentDir && this.#memoryTaskDepth === 0 && !this.#host.isDisposed()) {
 				const backend = await resolveMemoryBackend(this.#host.settings);

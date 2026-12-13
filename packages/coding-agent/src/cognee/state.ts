@@ -84,6 +84,22 @@ interface QueuedEntry {
 	entry: CogneeQaEntry;
 }
 
+/** Unsent captures and bookkeeping stashed across a same-scope backend rebuild on one session. */
+interface CaptureHandoff {
+	key: string;
+	pending: QueuedEntry[];
+	capturedByUserEntryId: Map<string, Map<string, number>>;
+	sessionsWithEntries: Set<string>;
+	unimprovedSessions: Set<string>;
+}
+
+const stashedCaptureHandoffs = new WeakMap<AgentSession, CaptureHandoff>();
+
+/** Clears any stashed capture handoff for `session` (called on non-handoff teardown). */
+export function clearCogneeCaptureHandoff(session: AgentSession): void {
+	stashedCaptureHandoffs.delete(session);
+}
+
 export function getCogneeSessionState(session: AgentSessionHandle | undefined): CogneeSessionState | undefined {
 	if (!session) return undefined;
 	const state: CogneeSessionState | undefined = Reflect.get(session, kCogneeSessionState);
@@ -192,7 +208,38 @@ export class CogneeSessionState {
 		this.isAlias = options.alias !== undefined;
 		this.hasRecalledForFirstTurn = this.isAlias;
 		this.lastRecallSnippet = options.alias?.lastRecallSnippet;
-		this.#setCaptureBaseline();
+		const stashed = this.isAlias ? undefined : stashedCaptureHandoffs.get(options.session);
+		if (stashed) stashedCaptureHandoffs.delete(options.session);
+		if (stashed && stashed.key === this.#captureHandoffKey()) {
+			this.#adoptCaptureHandoff(stashed);
+		} else {
+			this.#setCaptureBaseline();
+		}
+	}
+
+	/** Identifies the capture stream: the same session writing to the same dataset. */
+	#captureHandoffKey(): string {
+		return JSON.stringify([this.sessionId, this.scope.datasetName]);
+	}
+
+	#stashCaptureHandoff(): void {
+		const pending = this.#inFlightEntry ? [this.#inFlightEntry, ...this.#pendingQueue] : [...this.#pendingQueue];
+		stashedCaptureHandoffs.set(this.session, {
+			key: this.#captureHandoffKey(),
+			pending,
+			capturedByUserEntryId: this.#capturedByUserEntryId,
+			sessionsWithEntries: this.#sessionsWithEntries,
+			unimprovedSessions: this.#unimprovedSessions,
+		});
+		this.#pendingQueue = [];
+		this.#inFlightEntry = undefined;
+	}
+
+	#adoptCaptureHandoff(handoff: CaptureHandoff): void {
+		this.#pendingQueue = handoff.pending;
+		this.#capturedByUserEntryId = handoff.capturedByUserEntryId;
+		this.#sessionsWithEntries = handoff.sessionsWithEntries;
+		this.#unimprovedSessions = handoff.unimprovedSessions;
 	}
 
 	get cogneeSessionId(): string {
@@ -538,7 +585,13 @@ export class CogneeSessionState {
 		return { count: storedCount, datasetNames };
 	}
 
-	async close(options: { capture: boolean; improve: boolean; signal?: AbortSignal }): Promise<void> {
+	async close(options: {
+		capture: boolean;
+		improve: boolean;
+		signal?: AbortSignal;
+		/** Preserve unsent turns and capture bookkeeping for a same-scope replacement state. */
+		handoff?: boolean;
+	}): Promise<void> {
 		this.dispose();
 		if (this.isAlias) return;
 		const onCloseAbort = () => this.#captureWorkAbort.abort(options.signal?.reason);
@@ -572,6 +625,7 @@ export class CogneeSessionState {
 			}
 		} finally {
 			options.signal?.removeEventListener("abort", onCloseAbort);
+			if (options.handoff) this.#stashCaptureHandoff();
 		}
 	}
 

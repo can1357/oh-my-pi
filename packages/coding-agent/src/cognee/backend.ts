@@ -19,6 +19,7 @@ import type { AgentSession } from "../session/agent-session";
 import { createCogneeClient } from "./client";
 import { computeCogneeDatasetScope, isCogneeConfigured, isCogneeOperatorEnabled, loadCogneeConfig } from "./config";
 import {
+	clearCogneeCaptureHandoff,
 	COGNEE_NOTICE_SOURCE,
 	cogneeRecallScopeKey,
 	CogneeSessionState,
@@ -78,6 +79,7 @@ export const cogneeBackend: MemoryBackend = {
 		}
 
 		if (!isCogneeOperatorEnabled(settings)) {
+			clearCogneeCaptureHandoff(session);
 			logger.warn(
 				"Cognee: memory.backend=cognee was requested only by project settings; backend inert without operator authorization.",
 			);
@@ -86,6 +88,7 @@ export const cogneeBackend: MemoryBackend = {
 
 		const config = loadCogneeConfig(settings);
 		if (!isCogneeConfigured(config)) {
+			clearCogneeCaptureHandoff(session);
 			logger.warn("Cognee: memory.backend=cognee but cognee.apiUrl is empty; backend inert.");
 			return;
 		}
@@ -100,6 +103,7 @@ export const cogneeBackend: MemoryBackend = {
 		const previous = setCogneeSessionState(session, state);
 		previous?.dispose();
 		state.attachSessionListeners();
+		if (state.pendingEntries > 0) void state.flushCaptured();
 	},
 
 	async buildDeveloperInstructions(_agentDir, _cwd, settings, session): Promise<string | undefined> {

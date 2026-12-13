@@ -491,6 +491,9 @@ describe("Mnemopi retain and learn", () => {
 		expect(text).toContain("Found 3 relevant memories");
 		expect(text).toMatch(/\(id: [^)]+\)/);
 		for (const fact of ["fact one", "fact two", "fact three"]) expect(text).toContain(fact);
+		const recallScopedSpy = vi.spyOn(registeredMnemopiState!, "recallResultsScoped");
+		await reflectText(session, "  which facts?  ", "  deploy notes  ");
+		expect(recallScopedSpy).toHaveBeenCalledWith("which facts?\n\nAdditional context:\ndeploy notes");
 		const state = registeredMnemopiState!.session;
 		expect(await mnemopiBackend.stats?.("/tmp/agent", "/tmp", state)).toMatch(
 			/# Mnemopi Memory Stats[\s\S]*test-bank/,
