@@ -125,6 +125,13 @@ interface AdoptedAgent {
 	onRelease?: (wait?: AbortSignal) => Promise<void>;
 	onReviverDropped?: () => void;
 	timer?: NodeJS.Timeout;
+	/**
+	 * Set while a release that will call {@link onRelease} has not called it yet. The adoption stays in the
+	 * map so {@link AgentLifecycleApi.has} keeps answering true: an isolation run still finishing decides from
+	 * it whether its workspace cleanup is the hook's, and must not delete the workspace before the hook
+	 * captures it. Everything else treats the agent as no longer adopted.
+	 */
+	releasing?: true;
 }
 
 /** Fire (at most once) the adoption's reviver-dropped hook. */
@@ -367,7 +374,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 	 */
 	forgetReviver(id: string, revive: AgentReviver): boolean {
 		const adopted = this.#adopted.get(id);
-		if (adopted?.revive !== revive) return false;
+		if (!adopted || adopted.releasing || adopted.revive !== revive) return false;
 		clearTimeout(adopted.timer);
 		adopted.timer = undefined;
 		adopted.revive = undefined;
@@ -454,7 +461,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		if (existing) return existing.promise;
 
 		const adopted = this.#adopted.get(id);
-		if (!adopted) return;
+		if (!adopted || adopted.releasing) return;
 		const ref = this.#registry.get(id);
 		if (!ref || adopted.ref !== ref) return;
 		const session = ref.session;
@@ -780,11 +787,15 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		adopted: AdoptedAgent | undefined,
 		options: AgentReleaseOptions | undefined,
 	): Promise<void> {
-		const onRelease = adopted && adopted.ref === ref ? adopted.onRelease : undefined;
-		if (adopted?.ref === ref) {
-			clearTimeout(adopted.timer);
-			this.#adopted.delete(id);
-			dropReviver(adopted);
+		// A second release of an adoption another release is already ending leaves its hook to that one.
+		const owned = adopted?.ref === ref && !adopted.releasing ? adopted : undefined;
+		const onRelease = owned?.onRelease;
+		if (owned) {
+			clearTimeout(owned.timer);
+			owned.timer = undefined;
+			dropReviver(owned);
+			if (onRelease) owned.releasing = true;
+			else this.#adopted.delete(id);
 		}
 
 		const park = this.#parks.get(id);
@@ -824,6 +835,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 					logger.warn("AgentLifecycleManager.release: session dispose failed", { id, error: String(error) });
 				}
 			}
+			if (onRelease && this.#adopted.get(id) === owned) this.#adopted.delete(id);
 			try {
 				await onRelease?.(this.#teardown.signal);
 			} catch (error) {
@@ -852,7 +864,9 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		this.#unsubscribe?.();
 		this.#disposed = true;
 		this.#unsubscribe = undefined;
-		const ids = [...new Set([...this.#adopted.keys(), ...this.#parks.keys()])];
+		// An adoption already releasing has its release in flight; a second one would dispose its session again.
+		const adoptedIds = [...this.#adopted].filter(([, adopted]) => !adopted.releasing).map(([id]) => id);
+		const ids = [...new Set([...adoptedIds, ...this.#parks.keys()])];
 		// A turn still running (a revived or woken agent) is cut off by this
 		// teardown, not stopped: its session records a process exit, so
 		// `omp --restore` goes on with it.
@@ -951,7 +965,8 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 
 	#onRegistryEvent(event: RegistryEvent): void {
 		const adopted = this.#adopted.get(event.ref.id);
-		if (!adopted || adopted.ref !== event.ref) return;
+		// A releasing adoption is the release's to end: the dying session's own unregister must not drop it early.
+		if (!adopted || adopted.ref !== event.ref || adopted.releasing) return;
 		if (event.type === "removed") {
 			clearTimeout(adopted.timer);
 			this.#adopted.delete(event.ref.id);
@@ -985,7 +1000,7 @@ export class AgentLifecycleManager implements AgentLifecycleApi {
 		for (const entry of this.#adopted) {
 			const [id, adopted] = entry;
 			const ref = adopted.ref;
-			if (ref.status !== "idle" || !ref.session || ref.session.ircWakesPending) continue;
+			if (adopted.releasing || ref.status !== "idle" || !ref.session || ref.session.ircWakesPending) continue;
 			if (this.#parks.has(id) || this.#registry.get(id) !== ref) continue;
 			idle.push(entry);
 		}

@@ -444,6 +444,46 @@ describe("AgentLifecycleManager", () => {
 		expect(onRelease).toHaveBeenCalledTimes(1);
 	});
 
+	// An isolation run that finishes while its agent is released asks `has()` whether the workspace cleanup is the
+	// release hook's; answering false before the hook starts let the run delete the workspace the hook captures.
+	it("keeps an agent adopted until its release hook starts, through its session's own unregister and a second release", async () => {
+		const stub = gatedSessionStub();
+		const ref = registerIdleSub("Hooked-Sub", stub.session);
+		let adoptedAtHook: boolean | undefined;
+		const onRelease = vi.fn(async () => {
+			adoptedAtHook = lifecycle.has("Hooked-Sub");
+		});
+		lifecycle.adopt("Hooked-Sub", { idleTtlMs: 0, onRelease }, ref);
+
+		const first = lifecycle.release("Hooked-Sub");
+		await stub.disposing.promise;
+		// The dying session unregisters itself while the release waits on its dispose.
+		registry.unregister("Hooked-Sub", ref);
+		const second = lifecycle.release("Hooked-Sub", ref);
+		expect(lifecycle.has("Hooked-Sub")).toBe(true);
+
+		stub.finish.resolve();
+		await Promise.all([first, second]);
+		expect(onRelease).toHaveBeenCalledTimes(1);
+		expect(stub.disposeCalls()).toBe(1);
+		expect(adoptedAtHook).toBe(false);
+		expect(lifecycle.has("Hooked-Sub")).toBe(false);
+	});
+
+	it("keeps an agent adopted after dispose began until the release its adopt starts reaches the hook", async () => {
+		const stub = gatedSessionStub();
+		const hookRan = Promise.withResolvers<void>();
+		await lifecycle.dispose(Date.now() + 30_000);
+		const ref = registerIdleSub("Late-Iso-Sub", stub.session);
+		lifecycle.adopt("Late-Iso-Sub", { idleTtlMs: 0, onRelease: async () => hookRan.resolve() }, ref);
+
+		await stub.disposing.promise;
+		expect(lifecycle.has("Late-Iso-Sub")).toBe(true);
+		stub.finish.resolve();
+		await hookRan.promise;
+		expect(lifecycle.has("Late-Iso-Sub")).toBe(false);
+	});
+
 	it("keeps the release hook when a dead thread's warm reviver is dropped, through cold revival", async () => {
 		const manager = new AgentLifecycleManager(registry);
 		const warm = makeSessionStub();
