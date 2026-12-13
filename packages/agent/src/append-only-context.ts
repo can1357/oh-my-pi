@@ -33,7 +33,9 @@ import type { AgentContext, AgentTool } from "./types";
  * `examples` contribute by reference: both are treated as immutable config
  * (a registry swap replaces the object), matching how the snapshot consumes
  * them. `intent` functions are compared by reference — same closure means
- * same mode resolution.
+ * same mode resolution. `deferLoading` and `native` change the request shape
+ * without touching name, description, or schema, so they key the fast path
+ * by value.
  */
 function toolKeyForPrefix(tool: AgentTool): string {
 	const params = toolWireSchema(tool);
@@ -45,6 +47,8 @@ function toolKeyForPrefix(tool: AgentTool): string {
 		tool.name ?? "",
 		tool.description ?? "",
 		String(tool.strict ?? ""),
+		String(tool.deferLoading ?? ""),
+		tool.native ? JSON.stringify(tool.native) : "",
 		tool.customWireName ?? "",
 		typeof tool.intent === "function" ? `fn:${objectId(tool.intent)}` : `mode:${tool.intent ?? "require"}`,
 		objectId(params),
@@ -397,8 +401,8 @@ export class AppendOnlyContextManager {
 		this.prefix.build(context, options);
 	}
 
-	/** Index of the first message whose serialized bytes differ from the
-	 * previously-synced log; equals `min(lastSyncCount, normalizedMessages.length)`
+	/** Index of the first message that is not deep-equal to its previously-synced
+	 * log entry; equals `min(lastSyncCount, normalizedMessages.length, log.length)`
 	 * when nothing diverged. */
 	#longestStablePrefix(normalizedMessages: readonly unknown[]): number {
 		const entries = this.log.entries();
@@ -447,6 +451,8 @@ function wireToolFields(t: Tool) {
 		d: t.description,
 		p: t.parameters,
 		s: t.strict,
+		dl: t.deferLoading,
+		nt: t.native,
 		cf: t.customFormat,
 		cw: t.customWireName,
 	};
@@ -456,7 +462,8 @@ function wireToolFields(t: Tool) {
  * Fingerprint of the tool specs a request built with `options` sends: the
  * tools half of the prefix fingerprint, for a caller that compares tool sets
  * across requests. A same-name tool whose description, schema, examples,
- * `strict`, `customFormat` or `customWireName` changed makes another one.
+ * `strict`, `deferLoading`, `native`, `customFormat` or `customWireName`
+ * changed makes another one.
  */
 export function wireToolsFingerprint(tools: AgentContext["tools"], options: BuildOptions): string {
 	return hashPayload(JSON.stringify(normalizeWireTools(tools, options).map(wireToolFields)));
