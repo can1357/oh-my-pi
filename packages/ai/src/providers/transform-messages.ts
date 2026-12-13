@@ -82,7 +82,6 @@ export function responsesCallComponent(id: string): string {
 
 interface IndexedToolCall<T> {
 	owner: T;
-	responses: boolean;
 	answered: boolean;
 }
 
@@ -93,9 +92,9 @@ export class ToolCallIndex<T> {
 
 	add(api: Api, id: string, owner: T): void {
 		if (typeof id !== "string" || !id) return;
-		const call: IndexedToolCall<T> = { owner, responses: isResponsesFamilyApi(api), answered: false };
+		const call: IndexedToolCall<T> = { owner, answered: false };
 		pushIndexed(this.#exact, id, call);
-		if (call.responses) pushIndexed(this.#components, responsesCallComponent(id), call);
+		if (isResponsesFamilyApi(api)) pushIndexed(this.#components, responsesCallComponent(id), call);
 	}
 
 	claim(id: string): T | undefined {
@@ -104,8 +103,8 @@ export class ToolCallIndex<T> {
 		const components = this.#components.get(responsesCallComponent(id));
 		const call =
 			exact?.findLast(call => !call.answered) ??
-			// A pipe in an opaque ID is literal. A completed bare ID, however, can be reused by a Responses retry.
-			(id.includes("|") ? exact?.findLast(call => !call.responses) : undefined) ??
+			// An exact item ID identifies even a delayed duplicate. A bare call ID can refer to a newer retry.
+			(id.includes("|") ? exact?.at(-1) : undefined) ??
 			components?.findLast(call => !call.answered) ??
 			exact?.at(-1) ??
 			components?.at(-1);

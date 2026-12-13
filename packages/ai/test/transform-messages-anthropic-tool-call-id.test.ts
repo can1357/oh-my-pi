@@ -87,6 +87,26 @@ it.each(["openai-completions", "openai-responses"] as const)(
 	},
 );
 
+it.each(["call_A|fc_new", "call_A", "call_A|fc_other"])(
+	"keeps the retry result %s when a duplicate of the completed item arrives first",
+	resultId => {
+		const old = "call_A|fc_old";
+		const read = (id: string) => assistantMessage([{ type: "toolCall", id, name: "read", arguments: {} }], codex);
+		expect(
+			emittedResults([
+				read(old),
+				toolResultMessage(old, "first"),
+				read("call_A|fc_new"),
+				toolResultMessage(old, "first"),
+				toolResultMessage(resultId, "fresh"),
+			]),
+		).toEqual([
+			{ call: "read", text: "first" },
+			{ call: "read", text: "fresh" },
+		]);
+	},
+);
+
 it("pairs an opaque Chat Completions id exactly even when a Responses call shares its prefix", () => {
 	expect(
 		emittedResults([
