@@ -22,6 +22,7 @@
 - Native compaction now keeps native reasoning off under External Thinking (the earlier fix never reached the request), sends the conversation's own reasoning effort instead of defaulting to high, and automatic native compaction uses your thinking budgets, so it reuses the conversation's prompt cache.
 - Auto-learn captures replay the conversation's mid-session effort changes on GPT-6 Codex models, keeping its cached prefix.
 - In Persistent mode, `/fork`, cut forks and `/tan` clones keep resending the controls the conversation was sent with, so their first request reuses its prompt cache.
+- Sessions no longer get renamed to "Rewrite scheduler webhook signatures" (or another example title from the title prompt) after a todo replan: a generated title that copies a prompt example is discarded and the current title kept.
 
 ## [19.6.0] - 2026-12-12
 
