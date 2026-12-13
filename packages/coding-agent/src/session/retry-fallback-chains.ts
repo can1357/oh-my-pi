@@ -15,7 +15,12 @@ import {
 } from "../config/model-resolver";
 import { getRoleInfo, isKindRole } from "../config/model-roles";
 
-import { cfgRetryFallbackChains, cfgRetryFallbackRevertPolicy, type RetrySettings } from "./settings";
+import {
+	cfgRetryFallbackChainLint,
+	cfgRetryFallbackChains,
+	cfgRetryFallbackRevertPolicy,
+	type RetrySettings,
+} from "./settings";
 
 /** Configured fallback chains keyed by role or model selector. */
 export type RetryFallbackChains = Record<string, string[]>;
@@ -357,6 +362,97 @@ export function validateRetryFallbackChains(
 			}
 		}
 	}
+	if (cfgRetryFallbackChainLint.get(settings)) {
+		lintRetryFallbackChains(settings, modelRegistry, configuredChains, report, isDiscoveryPending);
+	}
+}
+
+/**
+ * Reports chains the resolver walks differently than they read
+ * (`retry.fallbackChainLint`): a role chain whose primary a model or wildcard
+ * key owns, and entries the effective chain drops as repeats. Both checks call
+ * the resolver's own key match and entry identity. The shadow check resolves the
+ * role value as session startup does (`resolveModelRoleValue`: aliases, inferred
+ * wire-tier efforts) and asks which key owns the selector a session on that
+ * model reports; a role assigned an ordered list is skipped, since the entry a
+ * session starts on depends on the credentials it finds. A suffixless primary
+ * is matched at no explicit effort, so a key for one effort is not reported.
+ * Role-chain helpers (`resolveRoleChain`) read the role key directly and are not
+ * covered; kind roles resolve that way and are skipped. A key whose selectors
+ * await provider discovery is left to the post-discovery re-run.
+ */
+function lintRetryFallbackChains(
+	settings: Settings,
+	modelRegistry: Pick<ModelRegistry, "getAll" | "find" | "hasProvider" | "getProviderModels">,
+	configuredChains: RetryFallbackChains,
+	report: (message: string) => void,
+	isDiscoveryPending: (provider: string) => boolean,
+): void {
+	const context: RetryFallbackResolutionContext = {
+		chains: getRetryFallbackChains(settings),
+		getModelRole: role => settings.getModelRole(role),
+		modelLookup: modelRegistry,
+	};
+	let catalog: Model[] | undefined;
+	for (const key in configuredChains) {
+		const chain = configuredChains[key];
+		const isModelKey = isRetryFallbackModelKey(key);
+		if (!Array.isArray(chain) || (!isModelKey && isKindRole(key))) continue;
+		const primary = getRetryFallbackPrimarySelector(context, key);
+		const entries: RetryFallbackSelector[] = [];
+		for (const entry of chain) {
+			// A wildcard entry's model depends on the failing model, so it is never claimed a repeat.
+			const parsed = typeof entry === "string" ? parseRetryFallbackChainEntry(context, entry, undefined) : undefined;
+			if (parsed) entries.push(parsed);
+		}
+		const primaryPending = primary !== undefined && isDiscoveryPending(primary.provider);
+		const patterns = isModelKey ? [] : resolveConfiguredModelPatterns(settings.getModelRole(key), settings);
+		const role =
+			patterns.length === 1
+				? resolveModelRoleValue(
+						patterns[0],
+						providerScopedPool(modelRegistry, patterns) ?? (catalog ??= modelRegistry.getAll()),
+						{ settings },
+					)
+				: undefined;
+		const roleProvider =
+			role && (role.model?.provider ?? parseRetryFallbackSelector(patterns[0], modelRegistry)?.provider);
+		const rolePending = roleProvider !== undefined && isDiscoveryPending(roleProvider);
+		if (role?.model && !rolePending) {
+			// The selector a session on the role's model reports: logical id, effort a wire-tier id implies.
+			const live = formatModelSelectorValue(formatModelStringWithRouting(role.model), role.thinkingLevel);
+			const owner = resolveRetryFallbackChainKey(context, live, role.model, key);
+			const ownerDisables = owner !== undefined && context.chains[owner]?.length === 0;
+			// Two empty chains both disable fallback, so the shadowing changes nothing.
+			if (owner && isRetryFallbackModelKey(owner) && (chain.length > 0 || !ownerDisables)) {
+				const ownerKind = isRetryFallbackWildcardKey(owner) ? "wildcard" : "model";
+				const effect =
+					chain.length === 0
+						? ", so the role's empty chain does not disable fallback"
+						: ownerDisables
+							? ", and its empty chain disables fallback"
+							: "";
+				report(
+					`Fallback chain for role '${key}' is not walked when its primary ${live} fails in a session: ${ownerKind} key '${owner}' owns that model${effect}`,
+				);
+			}
+		}
+
+		if (primaryPending || entries.some(entry => isDiscoveryPending(entry.provider))) continue;
+		const seen = new Set<string>();
+		if (primary) seen.add(retryFallbackIdentity(primary));
+		const repeats: string[] = [];
+		for (const entry of entries) {
+			const identity = retryFallbackIdentity(entry);
+			if (seen.has(identity)) repeats.push(entry.raw);
+			else seen.add(identity);
+		}
+		if (repeats.length > 0) {
+			report(
+				`Fallback chain for ${isModelKey ? "model" : "role"} '${key}' repeats a model already in its walk, redundant if this chain is used: ${repeats.join(", ")}`,
+			);
+		}
+	}
 }
 
 /** Returns the configured fallback-primary restoration policy. */
@@ -583,6 +679,11 @@ function parseRetryFallbackChainEntry(
 	return { raw: `${provider}/${id}`, provider, id, thinkingLevel: undefined };
 }
 
+/** Catalog identity of a chain entry: a respelled entry for a model already in the chain shares it. */
+function retryFallbackIdentity(selector: RetryFallbackSelector): string {
+	return `${formatRetryFallbackBaseSelector(selector)}:${selector.thinkingLevel ?? ""}`;
+}
+
 /** Builds a fallback chain beginning with its effective primary selector. */
 function getRetryFallbackEffectiveChain(
 	context: RetryFallbackResolutionContext,
@@ -602,32 +703,30 @@ function getRetryFallbackEffectiveChain(
 			: undefined);
 	// Keyed by catalog identity, so a respelled entry for a model already in the chain is dropped.
 	const seen = new Set<string>();
-	const identity = (selector: RetryFallbackSelector) =>
-		`${formatRetryFallbackBaseSelector(selector)}:${selector.thinkingLevel ?? ""}`;
 	const chain: RetryFallbackSelector[] = [];
 	if (isRetryFallbackWildcardKey(chainKey)) {
 		// A wildcard key has no fixed primary: the active model is the
 		// primary, followed by the configured provider-level fallbacks.
 		if (parsedCurrent) {
 			chain.push(parsedCurrent);
-			seen.add(identity(parsedCurrent));
+			seen.add(retryFallbackIdentity(parsedCurrent));
 		}
 	} else {
 		const primarySelector = getRetryFallbackPrimarySelector(context, chainKey);
 		if (primarySelector) {
 			chain.push(primarySelector);
-			seen.add(identity(primarySelector));
+			seen.add(retryFallbackIdentity(primarySelector));
 		} else if ((chainKey === "default" || allowMissingPrimary) && parsedCurrent) {
 			chain.push(parsedCurrent);
-			seen.add(identity(parsedCurrent));
+			seen.add(retryFallbackIdentity(parsedCurrent));
 		} else if (!allowMissingPrimary) {
 			return [];
 		}
 	}
 	for (const selector of context.chains[chainKey] ?? []) {
 		const parsed = parseRetryFallbackChainEntry(context, selector, parsedCurrent);
-		if (!parsed || seen.has(identity(parsed))) continue;
-		seen.add(identity(parsed));
+		if (!parsed || seen.has(retryFallbackIdentity(parsed))) continue;
+		seen.add(retryFallbackIdentity(parsed));
 		chain.push(parsed);
 	}
 	return chain;

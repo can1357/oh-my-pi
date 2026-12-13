@@ -1027,6 +1027,19 @@ export const cfgRetryFallbackChains = register({
 	},
 });
 
+export const cfgRetryFallbackChainLint = register({
+	id: "retry.fallbackChainLint",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "model",
+		group: "Retry & Fallback",
+		label: "Fallback Chain Lint",
+		description:
+			"Also warn at startup when a session will not walk a role's retry.fallbackChains entry because a model or provider/* key owns the role's model, and when a chain repeats a model its walk already holds.",
+	},
+});
+
 export const cfgRetryFallbackRevertPolicy = register({
 	id: "retry.fallbackRevertPolicy",
 	type: "enum",

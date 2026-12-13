@@ -80,6 +80,7 @@ import type { ModelSpec } from "@oh-my-pi/pi-catalog/types";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { TempDir, withTimeout } from "@oh-my-pi/pi-utils";
+import { logger } from "@oh-my-pi/pi-utils";
 import { restoreEnvValue } from "./helpers/settings-test-state";
 
 const OVERLOADED_503 = "overloaded_error: provider returned error 503";
@@ -3895,6 +3896,37 @@ describe("AgentSession retry fallback", () => {
 		expect(session.configWarnings.filter(message => message === warning)).toHaveLength(1);
 		expect(session.configWarnings.filter(message => message.includes(MINI))).toEqual([]);
 		expect(events("config_warnings_changed")).toHaveLength(1);
+	});
+
+	it("surfaces a fallback chain lint warning once after discovery settles, with no repeat on settings reload", async () => {
+		using dir = TempDir.createSync("omp-chain-lint-");
+		const configPath = path.join(dir.path(), "agent", "config.yml");
+		const config = (extra: string) =>
+			Bun.write(
+				configPath,
+				`modelRoles:\n  default: ${MINI}\n  task: ${GPT4O}\nretry:\n  fallbackChainLint: true\n  fallbackChains:\n    ${GPT4O}: [${MINI}]\n    task: [${MINI}]\n${extra}`,
+			);
+		await config("");
+		const settings = await Settings.loadIsolated({ cwd: dir.path(), agentDir: path.dirname(configPath) });
+		const warning = `Fallback chain for role 'task' is not walked when its primary ${GPT4O} fails in a session: model key '${GPT4O}' owns that model`;
+		const { promise: discovered, resolve: settleDiscovery } = Promise.withResolvers<void>();
+		vi.spyOn(h.registry, "awaitInitialBackgroundRefresh").mockReturnValue(discovered);
+		const pending = vi.spyOn(h.registry, "isProviderDiscoveryPending").mockReturnValue(true);
+		const logged = vi.spyOn(logger, "warn");
+		const { session } = h.fallback({ model: MINI, session: { settings, deferRetryFallbackValidation: true } });
+
+		session.validateRetryFallbackChains();
+		expect(session.configWarnings).not.toContain(warning);
+		pending.mockReturnValue(false);
+		const changed = nextSessionEvent(session, "config_warnings_changed");
+		settleDiscovery();
+		await changed;
+
+		await config(`    default: [${GPT4O}]\n`);
+		await settings.reloadFromDisk();
+		session.validateRetryFallbackChains();
+		expect(session.configWarnings.filter(message => message === warning)).toHaveLength(1);
+		expect(logged.mock.calls.filter(([message]) => message === warning)).toHaveLength(1);
 	});
 
 	it("normalizes suppression by base selector and clears it on model refresh", async () => {
