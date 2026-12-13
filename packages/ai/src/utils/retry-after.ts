@@ -97,12 +97,18 @@ export function getZeroRateLimitHeader(headers: HeadersLike): string | undefined
 	return undefined;
 }
 
+/** Response headers on `error`, or on the nearest cause that has them. A repeated cause stops the walk. */
 export function getHeadersFromError(error: unknown): HeadersLike {
-	if (!error || typeof error !== "object") return undefined;
-	const record = error as { headers?: unknown; response?: { headers?: unknown }; cause?: unknown };
-	const direct = extractHeaders(record.headers) ?? extractHeaders(record.response?.headers);
-	if (direct) return direct;
-	if (record.cause) return getHeadersFromError(record.cause);
+	const seen = new Set<object>();
+	let current = error;
+	while (current && typeof current === "object") {
+		if (seen.has(current)) return undefined;
+		seen.add(current);
+		const record = current as { headers?: unknown; response?: { headers?: unknown }; cause?: unknown };
+		const direct = extractHeaders(record.headers) ?? extractHeaders(record.response?.headers);
+		if (direct) return direct;
+		current = record.cause;
+	}
 	return undefined;
 }
 

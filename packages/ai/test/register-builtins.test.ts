@@ -138,6 +138,107 @@ describe("register-builtins lazy streams", () => {
 		1_000,
 	);
 
+	it("finishes a built-in stream when the transport error points back at itself", async () => {
+		// The old cause walk never returned, and it never yielded to the event loop, so calling it in this
+		// process would wedge the runner. A child we can stop turns that hang into a failed assertion.
+		const script = `
+				import * as AIError from "@oh-my-pi/pi-ai/error";
+				import { setBedrockProviderModule, streamBedrock } from "@oh-my-pi/pi-ai/providers/register-builtins";
+				import { buildModel } from "@oh-my-pi/pi-catalog/build";
+
+				const model = buildModel({
+					id: "mock-bedrock",
+					name: "Mock Bedrock",
+					api: "bedrock-converse-stream",
+					provider: "amazon-bedrock",
+					baseUrl: "https://example.invalid",
+					reasoning: false,
+					input: ["text"],
+					cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+					contextWindow: 8192,
+					maxTokens: 2048,
+				});
+
+				async function settle(error) {
+					setBedrockProviderModule({
+						streamBedrock() {
+							return {
+								async *[Symbol.asyncIterator]() {
+									throw error;
+								},
+							};
+						},
+					});
+					const result = await streamBedrock(model, { messages: [] }, { streamIdleTimeoutMs: 60000 }).result();
+					return {
+						stopReason: result.stopReason,
+						errorMessage: result.errorMessage,
+						errorStatus: result.errorStatus ?? null,
+						transient: AIError.is(result.errorId, AIError.Flag.Transient),
+						retriesExhausted: AIError.is(result.errorId, AIError.Flag.RetriesExhausted),
+					};
+				}
+
+				const cyclic = new Error("fetch failed");
+				cyclic.cause = cyclic;
+				const inner = new Error("upstream");
+				Object.assign(inner, { headers: { "x-should-retry": "false" } });
+				const outer = new Error("fetch failed", { cause: inner });
+				inner.cause = outer;
+				console.log(JSON.stringify({ bare: await settle(cyclic), headed: await settle(outer) }));
+			`;
+		const child = Bun.spawn([process.execPath, "--eval", script], {
+			cwd: import.meta.dir,
+			stdin: "ignore",
+			stdout: "pipe",
+			stderr: "pipe",
+		});
+		const finished = await Promise.race([
+			child.exited.then(code => ({ kind: "exit" as const, code })),
+			Bun.sleep(8_000).then(() => ({ kind: "timeout" as const })),
+		]);
+		if (finished.kind === "timeout") {
+			child.kill("SIGKILL");
+			await child.exited;
+			throw new Error("built-in stream stayed pending on a cyclic transport error");
+		}
+		const [stdout, stderr] = await Promise.all([
+			new Response(child.stdout).text(),
+			new Response(child.stderr).text(),
+		]);
+		expect(finished.code, stderr || stdout).toBe(0);
+		const reported = JSON.parse(stdout) as {
+			bare: {
+				stopReason: string;
+				errorMessage: string;
+				errorStatus: number | null;
+				transient: boolean;
+				retriesExhausted: boolean;
+			};
+			headed: {
+				stopReason: string;
+				errorMessage: string;
+				errorStatus: number | null;
+				transient: boolean;
+				retriesExhausted: boolean;
+			};
+		};
+		expect(reported.bare).toEqual({
+			stopReason: "error",
+			errorMessage: "fetch failed",
+			errorStatus: null,
+			transient: true,
+			retriesExhausted: false,
+		});
+		expect(reported.headed).toEqual({
+			stopReason: "error",
+			errorMessage: "fetch failed",
+			errorStatus: null,
+			transient: true,
+			retriesExhausted: true,
+		});
+	}, 15_000);
+
 	it.each(["per-call option", "model compatibility"] as const)(
 		"classifies a retryable stall driven by %s",
 		async source => {

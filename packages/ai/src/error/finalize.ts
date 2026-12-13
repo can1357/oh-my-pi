@@ -7,7 +7,7 @@ import {
 	stripRawHttpRequestDiagnostics,
 } from "../utils/http-inspector";
 import { getHeadersFromError, getShouldRetryFromHeaders, stripRetryAfterHint } from "../utils/retry-after";
-import { AbortError, callerAbortReason, isBareAbortReason } from "./abort";
+import { callerAbortReason, isAbortError, isBareAbortReason } from "./abort";
 import { addFlag, classify, classifyMessage, create, Flag, is, status } from "./flags";
 import { formatMessage } from "./format";
 import { isModelScopedLimit, isUsageLimitOutcome } from "./rate-limit";
@@ -64,16 +64,6 @@ function safeErrorText(error: unknown): string {
 	}
 }
 
-function isAbortErrorLike(error: unknown): boolean {
-	try {
-		if (error instanceof AbortError) return true;
-		if (error instanceof Error) return error.name === "AbortError";
-		return error !== null && typeof error === "object" && Reflect.get(error, "name") === "AbortError";
-	} catch {
-		return false;
-	}
-}
-
 function isCallerCancellationError(
 	error: unknown,
 	callerError: unknown,
@@ -82,7 +72,7 @@ function isCallerCancellationError(
 ): boolean {
 	if (error === undefined || error === null) return true;
 	if (error === callerError) return true;
-	if (!isAbortErrorLike(error)) return false;
+	if (!isAbortError(error)) return false;
 	if (bareAbort) return true;
 	try {
 		const message = error instanceof Error ? error.message : Reflect.get(error as object, "message");
