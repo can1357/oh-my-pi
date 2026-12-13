@@ -166,6 +166,8 @@ describe("local guess", () => {
 			["South", "90", "110", "180", "200"],
 		];
 		expect(lines(["Region", "Q1 2025", "Q2 2025", "Q1 2026", "Q2 2026"], sales)).toBe(true);
+		expect(lines(["Region", "March", "April", "May", "June"], sales)).toBe(true);
+		expect(lines(["Region", "Market 1", "Market 2", "Market 3", "Market 4"], sales)).toBe(false);
 		const yearOnYear = sales.map(([name, a, b, c, d]) => [name!, a!, c!, b!, d!]);
 		expect(lines(["Region", "Q1 2025", "Q1 2026", "Q2 2025", "Q2 2026"], yearOnYear)).toBe(false);
 		expect(lines(["Region", "Q3", "Q4", "Q1", "Q2"], sales)).toBe(true);

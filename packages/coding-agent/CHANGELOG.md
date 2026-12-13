@@ -6,6 +6,10 @@
 
 - A table whose columns are ordered periods of one quantity (`Q1 | Q2 | Q3 | Q4`, `Jan | Feb | …`, `2023 | 2024 | …`) and whose up to six named rows share one scale now charts as one line per row, instead of a one-hue heatmap or bars grouped by period ([#22732](https://github.com/can1357/oh-my-pi/pull/22732) by [@Xytronix](https://github.com/Xytronix))
 
+### Fixed
+
+- Table cells such as `Market 1` are no longer read as dates in auto-graph charts; only month names and their abbreviations start a date ([#22732](https://github.com/can1357/oh-my-pi/pull/22732) by [@Xytronix](https://github.com/Xytronix))
+
 ## [19.6.0] - 2026-12-12
 
 ### Added

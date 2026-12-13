@@ -5,6 +5,7 @@ import {
 	type Dimension,
 	isMonotonic,
 	isNumber,
+	MONTH_NAME,
 	type NumberCell,
 	parseCell,
 	type Status,
@@ -502,14 +503,16 @@ const ARROW = /\s*(?:→|->|⇒)\s*/;
 const SEQUENCE_LABEL =
 	/^(?:(?:run|day|week|month|iter(?:ation)?|round|step|phase|epoch|v|version|n\s*=|wave|attempt|pass|batch)\s*\d+(?:\.\d+)*|q[1-4]|#\s*\d{1,2})\b/i;
 
-const MONTH = /^(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b/i;
+const MONTH = new RegExp(`^${MONTH_NAME}`, "i");
 
 /** Headers naming a period: a year (`2024`, `FY2024`, `FY24`) or a half (`H1`, `H2 2025`). */
 const PERIOD_HEADER = /^(?:(?:fy\s?)?(?:19|20)\d\d|fy\s?\d\d|h[12])\b/i;
 
 /** A year written before the quarter, half or month it places (`2026 Q1`, `FY26 H2`, `2026 Jan`). */
-const YEAR_FIRST =
-	/^(?:(?:fy\s?)?(?:19|20)\d\d|fy\s?\d\d)[\s/-]+(?=(?:q[1-4]|h[12])\b|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\b)/i;
+const YEAR_FIRST = new RegExp(
+	`^(?:(?:fy\\s?)?(?:19|20)\\d\\d|fy\\s?\\d\\d)[\\s/-]+(?=(?:q[1-4]|h[12])\\b|${MONTH_NAME})`,
+	"i",
+);
 
 /**
  * The kind of step `header` names, when it names one: `month`, `quarter`, `date`, `half`, `year` or a run word
