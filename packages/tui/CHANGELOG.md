@@ -7,6 +7,7 @@
 - Fixed forking or rebuilding a long session in Tern resending the whole transcript; blocks that did not change are no longer sent again.
 - Fixed resuming a session in Tern uploading images Tern already holds.
 - Fixed terminals started from a Tern shell, such as an editor's xterm.js terminal, printing Tern's protocol messages as text at startup and showing attached images as rows of boxes.
+- Inline diagrams no longer leave overlapping copies when nearby transcript rows move or disappear ([#22800](https://github.com/can1357/oh-my-pi/issues/22800)).
 
 ## [19.6.0] - 2026-12-12
 

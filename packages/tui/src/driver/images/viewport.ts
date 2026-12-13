@@ -115,11 +115,14 @@ export function alternatePlacement(row: string, y: number): { row: string; delet
 /** Dirty cells which row-string equality misses: an iTerm/SIXEL anchor draws into the rows above it. */
 export function rasterDamage(previous: readonly string[], next: readonly string[]): Uint8Array | undefined {
 	let damage: Uint8Array | undefined;
-	for (let y = 0; y < next.length; y++) {
+	for (let y = 0; y < previous.length; y++) {
 		const old = previous[y];
 		if (!old || old === next[y]) continue;
 		const match = ANCHOR.exec(old);
-		if (match) (damage ??= new Uint8Array(next.length)).fill(1, Math.max(0, y - Number(match[1])), y + 1);
+		if (!match) continue;
+		const top = Math.max(0, y - Number(match[1]));
+		// The anchor may be below the shortened viewport while its upper rows survive.
+		if (top < next.length) (damage ??= new Uint8Array(next.length)).fill(1, top, y + 1);
 	}
 	for (let y = 0; y < next.length; y++) {
 		if (previous[y] !== next[y]) continue; // Already repainting this anchor.

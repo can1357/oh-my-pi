@@ -1,10 +1,11 @@
 import { describe, expect, it } from "bun:test";
-import { anchoredRows } from "@oh-my-pi/pi-tui/driver/images/anchor";
+import { anchoredRows, RESERVED_ROW } from "@oh-my-pi/pi-tui/driver/images/anchor";
 import { drawRow } from "@oh-my-pi/pi-tui/driver/output/ansi";
 import { duplicated, lines, Vt } from "./vt";
 
 const CURSOR_HIDE = "\x1b[?25l";
 const SYNC_BEGIN = "\x1b[?2026h";
+const SIXEL = '\x1bP9;1;0q"1;1;20;18#0!20~-!20~-!20~\x1b\\';
 
 describe("history", () => {
 	it("writes each batch once, acknowledges its id, and anchors the viewport below it", () => {
@@ -128,14 +129,40 @@ describe("images", () => {
 		const vt = new Vt({ columns: 30, rows: 8 });
 		vt.present({ viewport: ["prose", "stale one", "stale two", "stale three", "more"], cursor: null });
 		const mark = vt.writes.length;
-		const sixel = '\x1bP9;1;0q"1;1;20;18#0~\x1b\\';
-		vt.present({ viewport: ["prose", ...anchoredRows(sixel, 3), "more"], cursor: null });
+		vt.present({ viewport: ["prose", ...anchoredRows(SIXEL, 3), "more"], cursor: null });
 		const bytes = vt.since(mark);
 		// The image's cells start at the restored cursor: an erase there clears the image's bottom row.
-		const restored = bytes.slice(bytes.indexOf(sixel) + sixel.length);
+		const restored = bytes.slice(bytes.indexOf(SIXEL) + SIXEL.length);
 		expect(restored.slice(0, restored.search(/\x1b\[\d*B|\n/))).not.toMatch(/\x1b\[\d*K/);
 		// The row still loses the older, wider row's text.
 		expect(vt.screen().slice(0, 5)).toEqual(["prose", "", "", "", "more"]);
+	});
+
+	it("clears every old raster row before repainting a moved inline SIXEL image", () => {
+		const vt = new Vt({ columns: 30, rows: 8 });
+		const image = anchoredRows(SIXEL, 3);
+		vt.present({ viewport: ["heading", "elided text", ...image, "more"], cursor: null });
+		const mark = vt.writes.length;
+		vt.present({ viewport: ["heading", ...image, "more"], cursor: null });
+		const bytes = vt.since(mark);
+		const paint = bytes.indexOf(SIXEL);
+		expect(paint).toBeGreaterThanOrEqual(0);
+		// EL clears raster cells. All three destination rows, including the shared
+		// reserved row, must be cleared before the transparent raster is drawn.
+		expect(bytes.slice(0, paint).match(/\x1b\[\d*K/g)).toHaveLength(3);
+		expect(vt.screen().slice(0, 5)).toEqual(["heading", "", "", "", "more"]);
+	});
+
+	it("clears surviving raster rows when a shorter inline frame drops the anchor", () => {
+		const vt = new Vt({ columns: 30, rows: 8 });
+		vt.present({ viewport: ["heading", ...anchoredRows(SIXEL, 3), "more"], cursor: null });
+		const mark = vt.writes.length;
+		vt.present({ viewport: ["heading", RESERVED_ROW], cursor: null });
+		const bytes = vt.since(mark);
+		// Erasing below the new viewport won't clear the image's first row, which survived the cut.
+		const eraseBelow = bytes.indexOf("\x1b[J");
+		expect(eraseBelow).toBeGreaterThanOrEqual(0);
+		expect(bytes.slice(0, eraseBelow)).toMatch(/\x1b\[\d*K/);
 	});
 });
 
