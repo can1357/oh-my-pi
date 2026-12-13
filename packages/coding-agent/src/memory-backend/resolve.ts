@@ -1,4 +1,5 @@
 import type { Settings } from "../config/settings";
+import { cogneeBackend } from "../cognee/backend";
 import { localBackend } from "./local-backend";
 import { offBackend } from "./off-backend";
 import type { MemoryBackend } from "./types";
@@ -23,7 +24,7 @@ import { cfgMemoryBackend } from "./settings";
 export async function resolveMemoryBackend(settings: Settings): Promise<MemoryBackend> {
 	const id = cfgMemoryBackend.get(settings);
 	if (id === "hindsight") return (await import("../hindsight/backend")).hindsightBackend;
-	if (id === "cognee") return (await import("../cognee/backend")).cogneeBackend;
+	if (id === "cognee") return cogneeBackend;
 	if (id === "mnemopi") return (await import("../mnemopi/backend")).mnemopiBackend;
 	if (id === "sharpshooter") return (await import("../sharpshooter/backend")).sharpshooterBackend;
 	if (id === "local") return localBackend;

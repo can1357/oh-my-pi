@@ -61,7 +61,11 @@ export class MemoryRetainTool implements AgentTool<MemoryRetainSchema, MemoryRet
 		return hasRecallBackend(session) ? new MemoryRetainTool(session) : null;
 	}
 
-	async execute(toolCallId: string, params: MemoryRetainParams): Promise<AgentToolResult<MemoryRetainDetails>> {
+	async execute(
+		toolCallId: string,
+		params: MemoryRetainParams,
+		signal?: AbortSignal,
+	): Promise<AgentToolResult<MemoryRetainDetails>> {
 		const { items } = params;
 		const count = items.length;
 		const anyGlobal = items.some(item => item.scope === "global");
@@ -95,7 +99,7 @@ export class MemoryRetainTool implements AgentTool<MemoryRetainSchema, MemoryRet
 
 		if (backend === "cognee") {
 			const state = requireCognee(this.session);
-			const result = await state.retain(items, "retain");
+			const result = await state.retain(items, "retain", signal);
 			return {
 				content: [{ type: "text", text: `${formatCount("memory", result.count)} queued.` }],
 				details: { count: result.count },

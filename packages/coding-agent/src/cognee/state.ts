@@ -1,16 +1,18 @@
-import { logger, sanitizeText, truncate } from "@oh-my-pi/pi-utils";
-import { type HindsightMessage, hasSubstantiveContent, stripMemoryTags } from "../hindsight/content";
-import { extractMessages, retentionStart } from "../hindsight/transcript";
+import type { AssistantMessage } from "@oh-my-pi/pi-ai";
+import { logger, prompt, sanitizeText, truncate } from "@oh-my-pi/pi-utils";
+import { hasSubstantiveContent, stripMemoryTags } from "../hindsight/content";
+import { retentionStart } from "../hindsight/transcript";
 import type { MemoryWriteScope } from "../memory-backend/global-scope";
 import { memoryNoticeErrorText } from "../memory-backend/messages";
-import { findPersistedRecall, persistRecall } from "../memory-backend/recall-entry";
+import { clearPersistedRecall, findPersistedRecall, persistRecall } from "../memory-backend/recall-entry";
 import { redactMemorySecrets } from "../memory-backend/redact";
 import type { MemoryPromptPreparation } from "../memory-backend/types";
-import recallPreamble from "../prompts/system/cognee-recall-preamble.md" with { type: "text" };
+import cogneeRecallBlock from "../prompts/system/cognee-recall-block.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
 import type { AgentSessionHandle } from "../session/agent-session-handle";
+import type { SessionEntry } from "../session/session-entries";
 import { type CogneeClientApi, CogneeError, type CogneeQaEntry, type CogneeRememberFile } from "./client";
-import type { CogneeConfig, CogneeDatasetScope } from "./config";
+import type { CogneeConfig, CogneeDatasetScope, CogneeSearchType } from "./config";
 import { extractRecallContext, fitRecallContext } from "./recall-text";
 
 export const COGNEE_NOTICE_SOURCE = "Cognee";
@@ -19,6 +21,11 @@ const MAX_QA_CHARS = 8000;
 const MAX_RECALL_QUERY_CHARS = 2000;
 const MAX_PENDING_ENTRIES = 200;
 const DROPPED_ENTRY_STATUSES = new Set([400, 409, 413, 422]);
+const COMPLETION_SEARCH_TYPES: Partial<Record<CogneeSearchType, true>> = {
+	HYBRID_COMPLETION: true,
+	GRAPH_COMPLETION: true,
+	RAG_COMPLETION: true,
+};
 
 const kCogneeSessionState = Symbol("cognee.sessionState");
 
@@ -52,13 +59,25 @@ export interface CogneeSessionStateOptions {
 	alias?: { lastRecallSnippet: string | undefined };
 }
 
-interface ConversationTurn {
+interface BranchAssistantPart {
+	entryId: string;
+	text: string;
+	timestamp?: string;
+}
+
+interface BranchTurn {
+	userEntryId: string;
+	question: string;
+	promptTime?: string;
+	assistantParts: BranchAssistantPart[];
+}
+
+interface ConversationPayload {
 	question: string;
 	answer: string;
 	promptTime?: string;
 	time?: string;
 }
-
 interface QueuedEntry {
 	datasetName: string;
 	sessionId: string;
@@ -88,20 +107,63 @@ export function formatCogneeContext(blocks: readonly CogneeContextBlock[]): stri
 	return blocks.map(block => `Dataset ${block.datasetName}:\n${block.text}`).join("\n\n");
 }
 
-function groupTurns(messages: HindsightMessage[]): ConversationTurn[] {
-	const turns: ConversationTurn[] = [];
-	for (const message of messages) {
-		if (message.role === "user") {
-			turns.push({ question: message.content, answer: "", promptTime: message.timestamp });
-		} else if (message.role === "assistant" && turns.length > 0) {
-			const current = turns[turns.length - 1]!;
-			current.answer = current.answer ? `${current.answer}\n\n${message.content}` : message.content;
-			if (message.timestamp !== undefined) current.time = message.timestamp;
+export function cogneeRecallScopeKey(config: CogneeConfig, scope: CogneeDatasetScope): string {
+	return JSON.stringify([
+		"cognee",
+		config.apiUrl,
+		Bun.hash(config.apiKey ?? "").toString(16),
+		scope.recallDatasetNames,
+	]);
+}
+
+function extractUserEntryText(msg: { content: unknown }): string {
+	const content = msg.content;
+	if (typeof content === "string") return content;
+	if (!Array.isArray(content)) return "";
+	const parts: string[] = [];
+	for (const block of content) {
+		if (block && typeof block === "object" && "type" in block && block.type === "text" && "text" in block) {
+			if (typeof block.text === "string" && block.text) parts.push(block.text);
+		}
+	}
+	return parts.join("\n");
+}
+
+function extractAssistantEntryText(msg: AssistantMessage): string {
+	const parts: string[] = [];
+	for (const block of msg.content) {
+		if (block.type === "text" && block.text) parts.push(block.text);
+	}
+	return parts.join("\n");
+}
+
+function extractBranchTurns(entries: readonly SessionEntry[], start: number): BranchTurn[] {
+	const turns: BranchTurn[] = [];
+	for (let i = start; i < entries.length; i++) {
+		const entry = entries[i]!;
+		if (entry.type !== "message") continue;
+		const msg = entry.message;
+		if (msg.role === "user") {
+			const text = extractUserEntryText(msg);
+			if (!hasSubstantiveContent(text)) continue;
+			turns.push({
+				userEntryId: entry.id,
+				question: text,
+				promptTime: entry.timestamp,
+				assistantParts: [],
+			});
+		} else if (msg.role === "assistant" && turns.length > 0) {
+			const text = extractAssistantEntryText(msg as AssistantMessage);
+			if (!hasSubstantiveContent(text)) continue;
+			turns[turns.length - 1]!.assistantParts.push({
+				entryId: entry.id,
+				text,
+				timestamp: entry.timestamp,
+			});
 		}
 	}
 	return turns;
 }
-
 function cleanQaText(value: string): string {
 	return truncate(redactMemorySecrets(sanitizeText(stripMemoryTags(value))).trim(), MAX_QA_CHARS);
 }
@@ -124,9 +186,9 @@ export class CogneeSessionState {
 	hasRecalledForFirstTurn: boolean;
 
 	#generation = 0;
-	#capturedTurns = 0;
-	#capturedTailChars = 0;
+	#capturedByUserEntryId = new Map<string, Map<string, number>>();
 	#pendingQueue: QueuedEntry[] = [];
+	#inFlightEntry: QueuedEntry | undefined;
 	#overflowWarned = false;
 	#captureFailureStreak = false;
 	#ensuredDatasets = new Set<string>();
@@ -152,7 +214,7 @@ export class CogneeSessionState {
 	}
 
 	get pendingEntries(): number {
-		return this.#pendingQueue.length;
+		return this.#pendingQueue.length + (this.#inFlightEntry ? 1 : 0);
 	}
 
 	attachSessionListeners(): void {
@@ -179,7 +241,8 @@ export class CogneeSessionState {
 		return this.#enqueueWork(async () => {
 			while (this.#pendingQueue.length > 0) {
 				if (signal?.aborted) return;
-				const item = this.#pendingQueue[0]!;
+				const item = this.#pendingQueue.shift()!;
+				this.#inFlightEntry = item;
 				try {
 					if (!this.#ensuredDatasets.has(item.datasetName)) {
 						await this.client.ensureDataset(item.datasetName, { signal });
@@ -189,17 +252,20 @@ export class CogneeSessionState {
 						{ datasetName: item.datasetName, sessionId: item.sessionId, entry: item.entry },
 						{ signal },
 					);
-					this.#pendingQueue.shift();
-					if (this.#pendingQueue.length < MAX_PENDING_ENTRIES) this.#overflowWarned = false;
+					this.#inFlightEntry = undefined;
+					if (this.pendingEntries < MAX_PENDING_ENTRIES) this.#overflowWarned = false;
 					this.#sessionsWithEntries.add(item.sessionId);
 					this.#unimprovedSessions.add(item.sessionId);
 					this.#captureFailureStreak = false;
 				} catch (err) {
-					if (signal?.aborted) return;
+					this.#inFlightEntry = undefined;
+					if (signal?.aborted) {
+						this.#requeueInFlight(item);
+						return;
+					}
 					if (err instanceof CogneeError && err.statusCode !== undefined) {
 						if (DROPPED_ENTRY_STATUSES.has(err.statusCode)) {
-							this.#pendingQueue.shift();
-							if (this.#pendingQueue.length < MAX_PENDING_ENTRIES) this.#overflowWarned = false;
+							if (this.pendingEntries < MAX_PENDING_ENTRIES) this.#overflowWarned = false;
 							logger.warn("Cognee: dropping permanently rejected capture entry", {
 								datasetName: item.datasetName,
 								sessionId: item.sessionId,
@@ -212,6 +278,7 @@ export class CogneeSessionState {
 							this.#ensuredDatasets.delete(item.datasetName);
 						}
 					}
+					this.#requeueInFlight(item);
 					const msg = err instanceof Error ? err.message : String(err);
 					logger.warn("Cognee: capture flush failed", {
 						datasetName: item.datasetName,
@@ -281,6 +348,7 @@ export class CogneeSessionState {
 		this.#generation++;
 		this.lastRecallSnippet = undefined;
 		this.hasRecalledForFirstTurn = true;
+		clearPersistedRecall(this.session.sessionManager, this.#recallScope());
 	}
 
 	async recallContext(
@@ -379,12 +447,16 @@ export class CogneeSessionState {
 	}
 
 	async reflect(question: string, signal?: AbortSignal): Promise<string> {
+		const searchType: CogneeSearchType = COMPLETION_SEARCH_TYPES[this.config.searchType]
+			? this.config.searchType
+			: "HYBRID_COMPLETION";
 		const responses = await Promise.all(
 			this.scope.recallDatasetNames.map(async dataset => {
 				const items = await this.client.recall(
 					{
 						query: question,
 						dataset,
+						searchType,
 						topK: this.config.topK,
 						onlyContext: false,
 					},
@@ -513,49 +585,65 @@ export class CogneeSessionState {
 		};
 	}
 
-	#currentTurns(): ConversationTurn[] {
+	#currentBranchTurns(): BranchTurn[] {
 		const manager = this.session.sessionManager;
-		const entries = manager.getEntries();
-		const messages = extractMessages(entries, retentionStart(entries, manager.getHeader?.()));
-		return groupTurns(messages);
+		const branch = manager.getBranch();
+		return extractBranchTurns(branch, retentionStart(branch, manager.getHeader?.()));
 	}
 
 	#setCaptureBaseline(): void {
-		const turns = this.#currentTurns();
-		this.#capturedTurns = turns.length;
-		this.#capturedTailChars = turns.length > 0 ? turns[turns.length - 1]!.answer.length : 0;
+		this.#capturedByUserEntryId.clear();
+		for (const turn of this.#currentBranchTurns()) {
+			if (turn.assistantParts.length === 0) continue;
+			const captured = new Map<string, number>();
+			for (const part of turn.assistantParts) {
+				captured.set(part.entryId, part.text.length);
+			}
+			this.#capturedByUserEntryId.set(turn.userEntryId, captured);
+		}
+	}
+
+	#requeueInFlight(item: QueuedEntry): void {
+		this.#pendingQueue.unshift(item);
+		while (this.#pendingQueue.length > MAX_PENDING_ENTRIES) {
+			this.#pendingQueue.pop();
+		}
 	}
 
 	#collect(): void {
 		if (this.isAlias || !this.config.autoCapture) return;
-		const turns = this.#currentTurns();
-		if (turns.length < this.#capturedTurns) {
-			this.#capturedTurns = turns.length;
-			this.#capturedTailChars = turns.length > 0 ? turns[turns.length - 1]!.answer.length : 0;
-			return;
-		}
+		const turns = this.#currentBranchTurns();
+		const payloads: ConversationPayload[] = [];
 
-		const payloads: ConversationTurn[] = [];
-		if (this.#capturedTurns > 0) {
-			const prevTail = turns[this.#capturedTurns - 1]!;
-			if (prevTail.answer.length > this.#capturedTailChars) {
+		for (const turn of turns) {
+			let captured = this.#capturedByUserEntryId.get(turn.userEntryId);
+			const newTexts: string[] = [];
+			let latestTime: string | undefined;
+			for (const part of turn.assistantParts) {
+				const prevLen = captured?.get(part.entryId) ?? 0;
+				if (part.text.length > prevLen) {
+					newTexts.push(part.text.slice(prevLen));
+					if (part.timestamp !== undefined) latestTime = part.timestamp;
+				}
+				if (!captured) {
+					captured = new Map();
+					this.#capturedByUserEntryId.set(turn.userEntryId, captured);
+				}
+				captured.set(part.entryId, part.text.length);
+			}
+			if (newTexts.length > 0) {
 				payloads.push({
-					question: prevTail.question,
-					answer: prevTail.answer.slice(this.#capturedTailChars),
-					promptTime: prevTail.promptTime,
-					time: prevTail.time,
+					question: turn.question,
+					answer: newTexts.join("\n\n"),
+					promptTime: turn.promptTime,
+					time: latestTime,
 				});
 			}
 		}
-		for (let i = this.#capturedTurns; i < turns.length; i++) {
-			payloads.push(turns[i]!);
-		}
-
-		this.#capturedTurns = turns.length;
-		this.#capturedTailChars = turns.length > 0 ? turns[turns.length - 1]!.answer.length : 0;
 
 		const datasetName = this.scope.datasetName;
 		const sessionId = this.cogneeSessionId;
+		const maxQueued = MAX_PENDING_ENTRIES - (this.#inFlightEntry ? 1 : 0);
 		for (const payload of payloads) {
 			const question = cleanQaText(payload.question);
 			const answer = cleanQaText(payload.answer);
@@ -572,7 +660,7 @@ export class CogneeSessionState {
 			const time = toIsoTimestamp(payload.time);
 			if (time !== undefined) entry.time = time;
 
-			if (this.#pendingQueue.length >= MAX_PENDING_ENTRIES) {
+			while (this.#pendingQueue.length >= maxQueued) {
 				this.#pendingQueue.shift();
 				if (!this.#overflowWarned) {
 					this.#overflowWarned = true;
@@ -596,18 +684,12 @@ export class CogneeSessionState {
 	}
 
 	#recallScope(): string {
-		return JSON.stringify([
-			"cognee",
-			this.config.apiUrl,
-			Bun.hash(this.config.apiKey ?? "").toString(16),
-			this.scope.recallDatasetNames,
-		]);
+		return cogneeRecallScopeKey(this.config, this.scope);
 	}
 
 	#formatMemoriesBlock(blocks: readonly CogneeContextBlock[]): string {
-		return `<memories>\n${recallPreamble.trim()}\n\n${formatCogneeContext(blocks)}\n</memories>`;
+		return prompt.render(cogneeRecallBlock, { context: formatCogneeContext(blocks) });
 	}
-
 	#commit(generation: number, text: string, persist: boolean): boolean {
 		if (this.#generation !== generation) return false;
 		this.hasRecalledForFirstTurn = true;

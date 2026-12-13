@@ -108,9 +108,11 @@ export interface CogneeClientApi {
 	): Promise<Record<string, Record<string, unknown>>>;
 }
 
+const MAX_REDIRECTS = 5;
+
 interface InternalRequestOptions extends CogneeRequestOptions {
 	jsonBody?: unknown;
-	formData?: FormData;
+	buildFormData?: () => FormData;
 	allow404?: boolean;
 }
 
@@ -258,16 +260,19 @@ export class CogneeApi implements CogneeClientApi {
 	}
 
 	async remember(request: CogneeRememberRequest, options?: CogneeRequestOptions): Promise<CogneeRememberResult> {
-		const form = new FormData();
-		for (const file of request.files) {
-			form.append("data", new Blob([file.text], { type: "text/plain" }), file.name);
-		}
-		form.append("datasetName", request.datasetName);
-		form.append("run_in_background", "true");
+		const buildFormData = () => {
+			const form = new FormData();
+			for (const file of request.files) {
+				form.append("data", new Blob([file.text], { type: "text/plain" }), file.name);
+			}
+			form.append("datasetName", request.datasetName);
+			form.append("run_in_background", "true");
+			return form;
+		};
 
 		const raw = await this.#request<WireRememberResult | null>("POST", "/api/v1/remember", "remember", {
 			...options,
-			formData: form,
+			buildFormData,
 		});
 		if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { status: "ok" };
 		const result: CogneeRememberResult = {
@@ -329,35 +334,98 @@ export class CogneeApi implements CogneeClientApi {
 	}
 
 	async #request<T>(method: string, path: string, operation: string, opts?: InternalRequestOptions): Promise<T> {
-		const url = `${this.#baseUrl}${path}`;
 		const timeoutMs = opts?.timeoutMs ?? this.#requestTimeoutMs;
-		const headers: Record<string, string> = {
-			"User-Agent": USER_AGENT,
-		};
-		if (this.#apiKey) {
-			headers["X-Api-Key"] = this.#apiKey;
-		}
-
-		const init: RequestInit = {
-			method,
-			headers,
-			signal: withTimeoutSignal(timeoutMs, opts?.signal),
-		};
-		if (opts?.jsonBody !== undefined) {
-			headers["Content-Type"] = "application/json";
-			init.body = JSON.stringify(opts.jsonBody);
-		} else if (opts?.formData !== undefined) {
-			init.body = opts.formData;
-		}
-
-		let response: Response;
+		const signal = withTimeoutSignal(timeoutMs, opts?.signal);
+		let currentUrl: URL;
+		let configuredOrigin: string;
 		try {
-			response = await fetch(url, init);
+			currentUrl = new URL(`${this.#baseUrl}${path}`);
+			configuredOrigin = new URL(this.#baseUrl).origin;
 		} catch (err) {
-			const message = isTimeoutError(err)
-				? `Cognee ${operation} request timed out after ${Math.round(timeoutMs / 1000)}s`
-				: `Cognee ${operation} request failed: ${err instanceof Error ? err.message : String(err)} (server ${this.#baseUrl})`;
-			throw new CogneeError(message, undefined, err);
+			throw new CogneeError(
+				`Cognee ${operation} request failed: invalid server URL (${this.#baseUrl})`,
+				undefined,
+				err,
+			);
+		}
+
+		let currentMethod = method;
+		let sendBody = opts?.jsonBody !== undefined || opts?.buildFormData !== undefined;
+		let response: Response;
+
+		for (let hops = 0; ; hops++) {
+			const headers: Record<string, string> = {
+				"User-Agent": USER_AGENT,
+			};
+			if (this.#apiKey) {
+				headers["X-Api-Key"] = this.#apiKey;
+			}
+
+			const init: RequestInit = {
+				method: currentMethod,
+				headers,
+				signal,
+				redirect: "manual",
+			};
+			if (sendBody) {
+				if (opts?.jsonBody !== undefined) {
+					headers["Content-Type"] = "application/json";
+					init.body = JSON.stringify(opts.jsonBody);
+				} else if (opts?.buildFormData !== undefined) {
+					init.body = opts.buildFormData();
+				}
+			}
+
+			try {
+				response = await fetch(currentUrl.toString(), init);
+			} catch (err) {
+				const message = isTimeoutError(err)
+					? `Cognee ${operation} request timed out after ${Math.round(timeoutMs / 1000)}s`
+					: `Cognee ${operation} request failed: ${err instanceof Error ? err.message : String(err)} (server ${this.#baseUrl})`;
+				throw new CogneeError(message, undefined, err);
+			}
+
+			if (response.status >= 300 && response.status < 400) {
+				await response.body?.cancel();
+				const location = response.headers.get("location");
+				if (!location) {
+					throw new CogneeError(
+						`Cognee ${operation} received redirect (${response.status}) without a Location header`,
+						response.status,
+					);
+				}
+				let nextUrl: URL;
+				try {
+					nextUrl = new URL(location, currentUrl);
+				} catch (err) {
+					throw new CogneeError(
+						`Cognee ${operation} received invalid redirect Location (${location})`,
+						response.status,
+						err,
+					);
+				}
+				if (nextUrl.origin !== configuredOrigin) {
+					throw new CogneeError(
+						`Cognee ${operation} refused cross-origin redirect from ${configuredOrigin} to ${nextUrl.origin}`,
+						response.status,
+					);
+				}
+				if (hops >= MAX_REDIRECTS) {
+					throw new CogneeError(`Cognee ${operation} exceeded redirect limit (${MAX_REDIRECTS})`, response.status);
+				}
+				if (
+					(response.status === 301 || response.status === 302 || response.status === 303) &&
+					currentMethod !== "GET" &&
+					currentMethod !== "HEAD"
+				) {
+					currentMethod = "GET";
+					sendBody = false;
+				}
+				currentUrl = nextUrl;
+				continue;
+			}
+
+			break;
 		}
 
 		if (opts?.allow404 && response.status === 404) {
@@ -372,7 +440,7 @@ export class CogneeApi implements CogneeClientApi {
 			let message = `Cognee ${operation} failed (${response.status}): ${detail}`;
 			if (response.status === 401 || response.status === 403) {
 				message +=
-					" Set cognee.apiKey (COGNEE_API_KEY) to a Cognee API key, or run the server with ENABLE_BACKEND_ACCESS_CONTROL=false.";
+					" Check cognee.apiKey (COGNEE_API_KEY) and verify that the key has permission to access the configured dataset and tenant.";
 			}
 			throw new CogneeError(message, response.status, parsed ?? text);
 		}

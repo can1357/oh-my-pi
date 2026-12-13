@@ -34,7 +34,7 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 
 	async execute(_id: string, params: MemoryRecallParams, signal?: AbortSignal): Promise<AgentToolResult> {
 		return untilAborted(signal, async () => {
-			const found = await this.#recall(params.query);
+			const found = await this.#recall(params.query, signal);
 			if (!found)
 				return { content: [{ type: "text", text: "No relevant memories found." }], details: {}, useless: true };
 			const text = `Found ${found.count} relevant ${pluralize("memory", found.count)} (as of ${formatCurrentTime()} UTC):\n\n${found.formatted}`;
@@ -43,7 +43,7 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 	}
 
 	/** The backend's matches, formatted; `undefined` when nothing matched. */
-	#recall(query: string): Promise<{ count: number; formatted: string } | undefined> {
+	#recall(query: string, signal?: AbortSignal): Promise<{ count: number; formatted: string } | undefined> {
 		const backend = cfgMemoryBackend.get(this.session.settings);
 		if (backend === "mnemopi") {
 			const state = requireMnemopi(this.session);
@@ -56,7 +56,7 @@ export class MemoryRecallTool implements AgentTool<typeof memoryRecallSchema> {
 		if (backend === "cognee") {
 			const state = requireCognee(this.session);
 			return logFailure("recall", { backend: "cognee", dataset: state.scope.datasetName }, async () => {
-				const blocks = await state.recallContext(query);
+				const blocks = await state.recallContext(query, { signal });
 				if (blocks.length === 0) return undefined;
 				return { count: blocks.length, formatted: formatCogneeContext(blocks) };
 			});

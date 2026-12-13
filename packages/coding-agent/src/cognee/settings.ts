@@ -27,8 +27,9 @@ export const cfgCogneeApiUrl = register({
 		tab: "memory",
 		group: "Cognee",
 		label: "Cognee API URL",
-		description: "Cognee server URL: self-hosted (http://localhost:8000) or a Cognee Cloud tenant",
-		condition: "cogneeActive",
+		description:
+			"Cognee server URL: self-hosted (http://localhost:8000) or a Cognee Cloud tenant. Project settings cannot set this",
+		condition: "cogneeApiUrlActive",
 	},
 });
 
@@ -42,8 +43,8 @@ export const cfgCogneeApiKey = register({
 		tab: "memory",
 		group: "Cognee",
 		label: "Cognee API Key",
-		description: "Sent as X-Api-Key; not needed when the server runs with ENABLE_BACKEND_ACCESS_CONTROL=false",
-		condition: "cogneeActive",
+		description: "Sent as X-Api-Key; optional for unauthenticated local servers. Project settings cannot set this",
+		condition: "cogneeApiKeyActive",
 	},
 });
 
@@ -56,8 +57,8 @@ export const cfgCogneeDataset = register({
 		group: "Cognee",
 		label: "Cognee Dataset",
 		description:
-			"Base dataset name: per-project scoping appends _<project>; global and per-project-tagged use it as the shared dataset",
-		condition: "cogneeActive",
+			"Base dataset name: per-project scoping appends _<project>; global and per-project-tagged use it as the shared dataset. Project settings cannot set this",
+		condition: "cogneeDatasetActive",
 	},
 });
 
@@ -71,7 +72,7 @@ export const cfgCogneeScoping = register({
 		group: "Cognee",
 		label: "Cognee Scoping",
 		description:
-			"global = one shared dataset; per-project = one dataset per project; per-project-tagged = project writes plus shared-dataset recall",
+			"global = one shared dataset; per-project = one dataset per project; per-project-tagged = project writes plus shared-dataset recall. Project settings cannot set this",
 		options: [
 			{
 				value: "global",
@@ -89,7 +90,7 @@ export const cfgCogneeScoping = register({
 				description: "Write to a project dataset and recall from both the project and shared datasets",
 			},
 		],
-		condition: "cogneeActive",
+		condition: "cogneeScopingActive",
 	},
 });
 

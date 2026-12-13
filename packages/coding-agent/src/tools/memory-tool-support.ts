@@ -1,6 +1,6 @@
 /** Backend plumbing shared by the long-term memory tools (retain, recall, reflect, memory_edit). */
 import { logger, toError } from "@oh-my-pi/pi-utils";
-import { isCogneeConfigured, loadCogneeConfig } from "../cognee/config";
+import { isCogneeConfigured, isCogneeOperatorEnabled, loadCogneeConfig } from "../cognee/config";
 import type { CogneeSessionState } from "../cognee/state";
 import { isHindsightConfigured, loadHindsightConfig } from "../hindsight/config";
 import type { HindsightSessionState } from "../hindsight/state";
@@ -12,7 +12,8 @@ import type { ToolSession } from "./registry";
 export function hasRecallBackend(session: ToolSession): boolean {
 	const backend = cfgMemoryBackend.get(session.settings);
 	if (backend === "mnemopi") return true;
-	if (backend === "cognee") return isCogneeConfigured(loadCogneeConfig(session.settings));
+	if (backend === "cognee")
+		return isCogneeOperatorEnabled(session.settings) && isCogneeConfigured(loadCogneeConfig(session.settings));
 	return backend === "hindsight" && isHindsightConfigured(loadHindsightConfig(session.settings));
 }
 

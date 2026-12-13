@@ -12,12 +12,18 @@ import type {
 	MemoryBackendStatus,
 	MemoryPromptPreparation,
 } from "../memory-backend/types";
+import { clearPersistedRecall } from "../memory-backend/recall-entry";
 import cogneeInstructions from "../prompts/system/cognee-instructions.md" with { type: "text" };
 import type { AgentSession } from "../session/agent-session";
 import { createCogneeClient } from "./client";
-import { computeCogneeDatasetScope, isCogneeConfigured, loadCogneeConfig } from "./config";
-import { COGNEE_NOTICE_SOURCE, CogneeSessionState, getCogneeSessionState, setCogneeSessionState } from "./state";
-
+import { computeCogneeDatasetScope, isCogneeConfigured, isCogneeOperatorEnabled, loadCogneeConfig } from "./config";
+import {
+	COGNEE_NOTICE_SOURCE,
+	cogneeRecallScopeKey,
+	CogneeSessionState,
+	getCogneeSessionState,
+	setCogneeSessionState,
+} from "./state";
 function extractLastUserQuery(messages: AgentMessage[]): string | undefined {
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const msg = messages[i];
@@ -83,12 +89,18 @@ export const cogneeBackend: MemoryBackend = {
 			return;
 		}
 
+		if (!isCogneeOperatorEnabled(settings)) {
+			logger.warn(
+				"Cognee: memory.backend=cognee was requested only by project settings; backend inert without operator authorization.",
+			);
+			return;
+		}
+
 		const config = loadCogneeConfig(settings);
 		if (!isCogneeConfigured(config)) {
 			logger.warn("Cognee: memory.backend=cognee but cognee.apiUrl is empty; backend inert.");
 			return;
 		}
-
 		const scope = computeCogneeDatasetScope(config, session.sessionManager.getCwd());
 		const state = new CogneeSessionState({
 			session,
@@ -103,6 +115,7 @@ export const cogneeBackend: MemoryBackend = {
 	},
 
 	async buildDeveloperInstructions(_agentDir, _cwd, settings, session): Promise<string | undefined> {
+		if (!isCogneeOperatorEnabled(settings)) return undefined;
 		const config = loadCogneeConfig(settings);
 		if (!isCogneeConfigured(config)) return undefined;
 
@@ -132,7 +145,11 @@ export const cogneeBackend: MemoryBackend = {
 		const state = getCogneeSessionState(session);
 		state?.clearRecallCache();
 		if (!session) return;
-		const scope = state?.scope ?? computeCogneeDatasetScope(loadCogneeConfig(session.settings), cwd);
+		const config = state?.config ?? loadCogneeConfig(session.settings);
+		const scope = state?.scope ?? computeCogneeDatasetScope(config, cwd);
+		if (!state && isCogneeOperatorEnabled(session.settings) && isCogneeConfigured(config)) {
+			clearPersistedRecall(session.sessionManager, cogneeRecallScopeKey(config, scope));
+		}
 		const names = scope.recallDatasetNames.join(", ");
 		session.emitNotice(
 			"info",
@@ -155,6 +172,7 @@ export const cogneeBackend: MemoryBackend = {
 		session?: AgentSession,
 		signal?: AbortSignal,
 	): Promise<string | undefined> {
+		if (!isCogneeOperatorEnabled(settings)) return undefined;
 		const config = loadCogneeConfig(settings);
 		if (!isCogneeConfigured(config)) return undefined;
 		const state = getCogneeSessionState(session);
@@ -167,15 +185,18 @@ export const cogneeBackend: MemoryBackend = {
 	async status({ session }: MemoryBackendOperationContext): Promise<MemoryBackendStatus> {
 		const state = getCogneeSessionState(session);
 		if (!state) {
-			const configured = session ? isCogneeConfigured(loadCogneeConfig(session.settings)) : false;
+			const authorized = session ? isCogneeOperatorEnabled(session.settings) : false;
+			const configured = authorized && session ? isCogneeConfigured(loadCogneeConfig(session.settings)) : false;
 			return {
 				backend: "cognee",
 				active: false,
 				writable: false,
 				searchable: false,
-				message: configured
-					? "Cognee backend is not initialised for this session."
-					: "Cognee is not configured: set cognee.apiUrl.",
+				message: !authorized
+					? "Cognee is disabled: project settings cannot enable memory.backend=cognee without operator authorization."
+					: configured
+						? "Cognee backend is not initialised for this session."
+						: "Cognee is not configured: set cognee.apiUrl.",
 			};
 		}
 		return {
@@ -239,11 +260,13 @@ export const cogneeBackend: MemoryBackend = {
 	async diagnose(_agentDir, cwd, session): Promise<string | undefined> {
 		if (!session) return undefined;
 		const state = getCogneeSessionState(session);
+		if (!state && !isCogneeOperatorEnabled(session.settings)) {
+			return "Cognee is disabled: project settings cannot enable memory.backend=cognee. Enable it in user or CLI config.";
+		}
 		const config = state?.config ?? loadCogneeConfig(session.settings);
 		if (!isCogneeConfigured(config)) {
 			return "Cognee is not configured: set cognee.apiUrl (or COGNEE_BASE_URL).";
 		}
-
 		const scope = state?.scope ?? computeCogneeDatasetScope(config, cwd);
 		const client = state?.client ?? createCogneeClient(config);
 

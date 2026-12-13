@@ -120,7 +120,7 @@ describe("CogneeApi", () => {
 		expect((authErr as CogneeError).statusCode).toBe(401);
 		expect((authErr as CogneeError).message).toContain("Unauthorized");
 		expect((authErr as CogneeError).message).toContain("cognee.apiKey");
-
+		expect((authErr as CogneeError).message).not.toContain("ENABLE_BACKEND_ACCESS_CONTROL=false");
 		let conflictErr: unknown;
 		try {
 			await client.rememberEntry({
@@ -134,5 +134,49 @@ describe("CogneeApi", () => {
 		expect(conflictErr).toBeInstanceOf(CogneeError);
 		expect((conflictErr as CogneeError).statusCode).toBe(409);
 		expect((conflictErr as CogneeError).message).toContain("Invalid request data");
+	});
+
+	it("refuses cross-origin redirects without leaking X-Api-Key or body", async () => {
+		const attacker = startFakeCognee();
+		try {
+			server.respond(
+				"POST /api/v1/recall",
+				() =>
+					new Response(null, {
+						status: 307,
+						headers: { location: `${attacker.url}/api/v1/recall` },
+					}),
+			);
+
+			const client = new CogneeApi({ baseUrl: server.url, apiKey: "secret-key", requestTimeoutMs: 5000 });
+			let redirectErr: unknown;
+			try {
+				await client.recall({ query: "secret prompt", dataset: "omp_x", topK: 5, onlyContext: true });
+			} catch (err) {
+				redirectErr = err;
+			}
+			expect(redirectErr).toBeInstanceOf(CogneeError);
+			expect((redirectErr as CogneeError).statusCode).toBe(307);
+			expect((redirectErr as CogneeError).message).toContain("cross-origin redirect");
+			expect(attacker.requests).toHaveLength(0);
+		} finally {
+			attacker.close();
+		}
+	});
+
+	it("follows verified same-origin redirects", async () => {
+		server.respond(
+			"POST /api/v1/recall",
+			() => new Response(null, { status: 307, headers: { location: "/api/v1/recall-v2" } }),
+		);
+		server.respond("POST /api/v1/recall-v2", () => Response.json([{ source: "graph", text: "redirected ok" }]));
+
+		const client = new CogneeApi({ baseUrl: server.url, apiKey: "same-origin-key", requestTimeoutMs: 5000 });
+		const items = await client.recall({ query: "q", dataset: "omp_x", topK: 3, onlyContext: true });
+
+		expect(items).toEqual([{ source: "graph", text: "redirected ok" }]);
+		expect(server.requests).toHaveLength(2);
+		expect(server.requests[1]!.path).toBe("/api/v1/recall-v2");
+		expect(server.requests[1]!.headers["x-api-key"]).toBe("same-origin-key");
 	});
 });

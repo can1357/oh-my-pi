@@ -1,5 +1,6 @@
 import * as path from "node:path";
 import type { Settings } from "../config/settings";
+import { cfgMemoryBackend } from "../memory-backend/settings";
 import { projectBankSegment } from "../mnemopi/config";
 import {
 	COGNEE_DEFAULT_RECALL_MAX_CHARS,
@@ -59,21 +60,26 @@ export function sanitizeCogneeDatasetName(value: string | undefined, fallback: s
 	return sanitized;
 }
 
+export function isCogneeOperatorEnabled(settings: Settings): boolean {
+	return cfgMemoryBackend.get(settings.grantAuthority()) === "cognee";
+}
+
 export function loadCogneeConfig(settings: Settings): CogneeConfig {
-	const rawUrl = cfgCogneeApiUrl.get(settings);
+	const authority = settings.grantAuthority();
+	const rawUrl = cfgCogneeApiUrl.get(authority);
 	const apiUrl = rawUrl ? rawUrl.trim().replace(/\/+$/, "") : "";
-	const rawKey = cfgCogneeApiKey.get(settings);
+	const rawKey = cfgCogneeApiKey.get(authority);
 	const trimmedKey = rawKey?.trim();
 	const apiKey = trimmedKey ? trimmedKey : undefined;
 
 	return {
 		apiUrl,
 		apiKey,
-		dataset: sanitizeCogneeDatasetName(cfgCogneeDataset.get(settings), COGNEE_DEFAULT_DATASET),
-		scoping: cfgCogneeScoping.get(settings),
-		autoRecall: cfgCogneeAutoRecall.get(settings),
-		autoCapture: cfgCogneeAutoCapture.get(settings),
-		improveOnSessionEnd: cfgCogneeImproveOnSessionEnd.get(settings),
+		dataset: sanitizeCogneeDatasetName(cfgCogneeDataset.get(authority), COGNEE_DEFAULT_DATASET),
+		scoping: cfgCogneeScoping.get(authority),
+		autoRecall: cfgCogneeAutoRecall.get(authority) && cfgCogneeAutoRecall.get(settings),
+		autoCapture: cfgCogneeAutoCapture.get(authority) && cfgCogneeAutoCapture.get(settings),
+		improveOnSessionEnd: cfgCogneeImproveOnSessionEnd.get(authority) && cfgCogneeImproveOnSessionEnd.get(settings),
 		searchType: cfgCogneeSearchType.get(settings),
 		topK: positiveInt(cfgCogneeTopK.get(settings), COGNEE_DEFAULT_TOP_K),
 		recallMaxChars: positiveInt(cfgCogneeRecallMaxChars.get(settings), COGNEE_DEFAULT_RECALL_MAX_CHARS),

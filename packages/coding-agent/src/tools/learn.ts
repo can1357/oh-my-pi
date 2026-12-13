@@ -92,8 +92,8 @@ export class LearnTool implements AgentTool<LearnSchema> {
 		return stores ? new LearnTool(session) : null;
 	}
 
-	async execute(toolCallId: string, params: LearnParams): Promise<AgentToolResult> {
-		const memoryMessage = await this.#storeLesson(toolCallId, params);
+	async execute(toolCallId: string, params: LearnParams, signal?: AbortSignal): Promise<AgentToolResult> {
+		const memoryMessage = await this.#storeLesson(toolCallId, params, signal);
 		const skill = params.skill;
 		if (!skill) return textResult(`${memoryMessage}.`, { skill: null });
 
@@ -128,7 +128,7 @@ export class LearnTool implements AgentTool<LearnSchema> {
 	}
 
 	/** Stores (or queues) the lesson and returns how; throws when nothing was stored, so no skill is written. */
-	async #storeLesson(toolCallId: string, params: LearnParams): Promise<string> {
+	async #storeLesson(toolCallId: string, params: LearnParams, signal?: AbortSignal): Promise<string> {
 		const backend = cfgMemoryBackend.get(this.session.settings);
 		if (params.scope === "global" && backend !== "mnemopi" && backend !== "hindsight" && backend !== "cognee") {
 			throw new Error(`Global memory scope is not available with the ${backend} memory backend.`);
@@ -161,7 +161,11 @@ export class LearnTool implements AgentTool<LearnSchema> {
 			const state = requireCognee(this.session);
 			if (params.scope === "global") state.assertGlobalRetainAvailable();
 			try {
-				await state.retain([{ content: params.memory, context: params.context, scope: params.scope }], "learn");
+				await state.retain(
+					[{ content: params.memory, context: params.context, scope: params.scope }],
+					"learn",
+					signal,
+				);
 			} catch (error) {
 				throw new Error(`Cognee did not store the lesson: ${errorMessage(error)}`, { cause: error });
 			}
