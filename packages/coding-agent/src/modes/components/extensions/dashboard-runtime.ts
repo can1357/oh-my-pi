@@ -75,8 +75,6 @@ export function createExtensionDashboardRuntime(options: {
 				projectPath: getMCPConfigPath("project", cwd),
 				enableProjectConfig: cfgMcpEnableProjectConfig.get(settings),
 				sourcePath: sourcePath ?? null,
-				projectPath: cfgMcpEnableProjectConfig.get(settings) ? getMCPConfigPath("project", cwd) : undefined,
-				sourcePath,
 				name,
 				enabled,
 			});

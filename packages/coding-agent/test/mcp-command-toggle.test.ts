@@ -1,11 +1,12 @@
 import { beforeEach, describe, expect, test, vi } from "bun:test";
+import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type { SourceMeta } from "@oh-my-pi/pi-coding-agent/capability/types";
 import type { MCPServerConfig } from "@oh-my-pi/pi-coding-agent/mcp/types";
 import { cfgDisabledProviders } from "@oh-my-pi/pi-coding-agent/config/model-settings";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { initializeWithSettings } from "@oh-my-pi/pi-coding-agent/discovery";
-import { cfgDisabledExtensions } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
+import { cfgDisabledExtensionList } from "@oh-my-pi/pi-coding-agent/extensibility/settings";
 import { loadAllMCPConfigs } from "@oh-my-pi/pi-coding-agent/mcp/config";
 import { cfgMcpEnableProjectConfig } from "@oh-my-pi/pi-coding-agent/mcp/settings";
 import { handleMcpAcp } from "@oh-my-pi/pi-coding-agent/slash-commands/helpers/mcp";
@@ -495,8 +496,8 @@ describe("/mcp enable and disable", () => {
 		expect(userAfterAcp.enabledServers).toContain("omp201-opencode");
 	});
 
-	test("disabling a server owned by Cursor over a root mcp.json denylists it instead of editing the shadowed root file", async () => {
-		const cursorPath = path.join(projectDir, ".cursor", "mcp.json");
+	test("disabling a server owned by Claude over a root mcp.json denylists it instead of editing the shadowed root file", async () => {
+		const cursorPath = path.join(projectDir, ".claude", "mcp.json");
 		const rootMcpPath = path.join(projectDir, "mcp.json");
 		const cursorText = `${JSON.stringify(
 			{ mcpServers: { "omp201-cursor-wins": { command: "cursor-cmd" } } },
@@ -676,7 +677,7 @@ describe("/mcp enable and disable", () => {
 		});
 		const beforeProject = await Bun.file(projectPath).text();
 		await Bun.write(
-			path.join(projectDir, ".cursor", "mcp.json"),
+			path.join(projectDir, ".claude", "mcp.json"),
 			`${JSON.stringify({ mcpServers: { "omp201-collide-off": { command: "cursor-cmd" } } }, null, 2)}\n`,
 		);
 		await Bun.write(
@@ -740,7 +741,7 @@ describe("/mcp enable and disable", () => {
 		);
 
 		const settings = Settings.isolated();
-		cfgDisabledExtensions.set(settings, ["mcp:omp201-ext-native", "mcp:omp201-ext-foreign"]);
+		cfgDisabledExtensionList.set(settings, ["mcp:omp201-ext-native", "mcp:omp201-ext-foreign"]);
 		const release = initializeWithSettings(settings);
 		try {
 			const { controller, connectServers, showError } = createController(new Map(), { settings });
@@ -767,7 +768,7 @@ describe("/mcp enable and disable", () => {
 	});
 
 	test("disabling a still-connected server whose saved config already says disabled disconnects it in place", async () => {
-		const cursorPath = path.join(projectDir, ".cursor", "mcp.json");
+		const cursorPath = path.join(projectDir, ".claude", "mcp.json");
 		await Bun.write(
 			cursorPath,
 			`${JSON.stringify(

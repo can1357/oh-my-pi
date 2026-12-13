@@ -5,8 +5,6 @@ import { isMcpServerEnabled, mcpServerOverrideLists } from "../../mcp/config";
 import {
 	addMCPServer,
 	canSkipMcpServerToggle,
-	readDisabledServers,
-	readEnabledServers,
 	readMCPConfigFile,
 	removeMCPServer,
 	setMcpServerEnabled,
@@ -293,6 +291,7 @@ async function handleEnableDisableCommand(
 				denied: resolved.denied,
 				forced: resolved.forced,
 				builtinDropped: resolved.builtinDropped,
+				platformDropped: resolved.platformDropped,
 			})
 		) {
 			await runtime.output(`Server "${name}" is already ${enabled ? "enabled" : "disabled"}.`);
@@ -310,29 +309,6 @@ async function handleEnableDisableCommand(
 		const scopeNote = resolved.writableSource ? ` (${resolved.writableSource.scope} config)` : "";
 		await runtime.output(`Server "${name}" ${enabled ? "enabled" : "disabled"}${scopeNote}.`);
 		return commandConsumed();
-		const entry = (await readMcpConfigEntries(runtime)).find(item => item.name === name);
-		const userPath = getMCPConfigPath("user", runtime.cwd);
-		if (!entry && enabled) {
-			const [disabledList, enabledList] = await Promise.all([
-				readDisabledServers(userPath),
-				readEnabledServers(userPath),
-			]);
-			if (!disabledList.includes(name) && !enabledList.includes(name)) {
-				return usage(`Server "${name}" not found in user or project config.`, runtime);
-			}
-		}
-		await setMcpServerEnabled({
-			userPath,
-			projectPath: cfgMcpEnableProjectConfig.get(runtime.settings)
-				? getMCPConfigPath("project", runtime.cwd)
-				: undefined,
-			sourcePath: entry ? getMCPConfigPath(entry.scope, runtime.cwd) : undefined,
-			name,
-			enabled,
-		});
-		await runtime.output(
-			`Server "${name}" ${enabled ? "enabled" : "disabled"}${entry ? ` (${entry.scope} config)` : ""}.`,
-		);
 	} catch (err) {
 		return usage(`Failed to ${verb} MCP server: ${errorMessage(err)}`, runtime);
 	}

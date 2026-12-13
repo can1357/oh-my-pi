@@ -301,6 +301,7 @@ export interface ResolvedMcpServerToggle {
 	denied: boolean;
 	forced: boolean;
 	builtinDropped: boolean;
+	platformDropped: boolean;
 	userPath: string;
 	projectPath: string;
 }
@@ -335,6 +336,7 @@ export async function resolveMcpServerForToggle(
 			denied: false,
 			forced: false,
 			builtinDropped: false,
+			platformDropped: false,
 			userPath,
 			projectPath,
 		};
@@ -365,7 +367,10 @@ export async function resolveMcpServerForToggle(
 		discoveredItem !== undefined && options.builtinTransforms !== undefined
 			? builtinDropFor(discoveredItem, options.builtinTransforms)
 			: undefined;
-	const builtinDropped = managerDropMatchesOwner || transformDrop !== undefined;
+	const platformDropped =
+		(managerDropMatchesOwner && managerDrop.kind === "platform") ||
+		(discoveredItem?.platforms !== undefined && !discoveredItem.platforms.includes(process.platform));
+	const builtinDropped = (managerDropMatchesOwner && managerDrop.kind !== "platform") || transformDrop !== undefined;
 
 	const writableSource =
 		discoveredItem !== undefined &&
@@ -383,7 +388,7 @@ export async function resolveMcpServerForToggle(
 	const enabledFlag = discoveredItem !== undefined ? discoveredItem.enabled : managerConfig?.enabled;
 	const denied = disabledServers.includes(name);
 	const forced = enabledServers.includes(name);
-	const known = hasConfig || builtinDropped || denied || forced;
+	const known = hasConfig || builtinDropped || platformDropped || denied || forced;
 
 	return {
 		acpOwned: false,
@@ -394,6 +399,7 @@ export async function resolveMcpServerForToggle(
 		denied,
 		forced,
 		builtinDropped,
+		platformDropped,
 		userPath,
 		projectPath,
 	};

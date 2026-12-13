@@ -36,8 +36,6 @@ import type { McpUpstreamStatus } from "../../mcp/host/contract";
 import {
 	addMCPServer,
 	canSkipMcpServerToggle,
-	readDisabledServers,
-	readEnabledServers,
 	readMCPConfigFile,
 	removeMCPServer,
 	setMcpServerEnabled,
@@ -907,31 +905,26 @@ export class MCPCommandController {
 		}
 	}
 
-	async #handleSetEnabled(name: string | undefined, enabled: boolean): Promise<void> {
-		if (!name) {
-			this.ctx.showError(`Server name required. Usage: /mcp ${enabled ? "enable" : "disable"} <name>`);
-			return;
-		}
-
+	async #handleSetEnabled(name: string, enabled: boolean): Promise<void> {
 		try {
-			const enableProjectConfig = cfgMcpEnableProjectConfig.get(this.ctx.settings);
+			const enableProjectConfig = cfgMcpEnableProjectConfig.get(this.#ctx.settings);
 			const resolved = await resolveMcpServerForToggle(name, {
 				cwd: getProjectDir(),
 				enableProjectConfig,
-				mcpManager: this.ctx.mcpManager,
-				extensionRoots: this.ctx.session.effectiveExtensionRoots,
-				builtinTransforms: resolveMCPTransformContext(this.ctx.settings, {
-					evalActive: this.ctx.session.getActiveToolNames().includes("eval"),
+				mcpManager: this.#ctx.mcpManager,
+				extensionRoots: this.#ctx.session.effectiveExtensionRoots,
+				builtinTransforms: resolveMCPTransformContext(this.#ctx.settings, {
+					evalActive: this.#ctx.session.getActiveToolNames().includes("eval"),
 				}),
 			});
 			if (resolved.acpOwned) {
-				this.ctx.showError(
+				this.#ctx.showError(
 					`Server "${name}" is supplied by the ACP client (editor) for this session; enable or disable it in your editor's MCP settings instead.`,
 				);
 				return;
 			}
 			if (!resolved.known) {
-				this.ctx.showError(`Server "${name}" not found.`);
+				this.#ctx.showError(`Server "${name}" not found.`);
 				return;
 			}
 
@@ -943,47 +936,12 @@ export class MCPCommandController {
 				denied: resolved.denied,
 				forced: resolved.forced,
 				builtinDropped: resolved.builtinDropped,
+				platformDropped: resolved.platformDropped,
 			});
 			if (skipPersist && (enabled || !this.#hasRuntimeServerState(name))) {
-				this.#showMessage(
-					["", theme.fg("muted", `Server "${name}" is already ${enabled ? "enabled" : "disabled"}.`), ""].join(
-						"\n",
-					),
-				);
-	async #handleSetEnabled(name: string, enabled: boolean): Promise<void> {
-		const showAlready = () => this.#note("muted", `Server "${name}" is already ${enabled ? "enabled" : "disabled"}.`);
-		// A server a built-in transform dropped counts as disabled: enabling it records an explicit enable,
-		// which outranks the transform.
-		const dropped = this.#ctx.mcpManager?.getBuiltinDrops().get(name);
-		const found = await this.#findServer(name);
-		let scopeSuffix = "";
-		// The entry's own `enabled: true` does not outrank its `platforms`; only the user allowlist does.
-		if (found && !(enabled && dropped?.kind === "platform")) {
-			// An earlier `/mcp enable` past `platforms` left an allowlist entry that outranks `enabled: false`;
-			// drop it first so the disable sticks, including for a config already stuck in that state.
-			let forced = false;
-			if (!enabled) {
-				const userConfigPath = getMCPConfigPath("user", getProjectDir());
-				forced = (await readEnabledServers(userConfigPath)).includes(name);
-				if (forced) await setServerForceEnabled(userConfigPath, name, false);
-			}
-			if ((found.config.enabled ?? true) === enabled && !(enabled && dropped) && !forced) return showAlready();
-			await updateMCPServer(found.filePath, name, { ...found.config, enabled });
-			scopeSuffix = ` (${found.scope} config)`;
-		} else {
-			// A discovered server from a third-party config toggles via the user config's disabled list.
-			const userConfigPath = getMCPConfigPath("user", getProjectDir());
-			const disabledServers = new Set(await readDisabledServers(userConfigPath));
-			const isDiscovered = this.#ctx.mcpManager?.getSource(name) ?? dropped?.source;
-			const isCurrentlyDisabled = disabledServers.has(name) || dropped !== undefined;
-			if (!isDiscovered && !isCurrentlyDisabled) {
-				this.#ctx.showError(`Server "${name}" not found.`);
+				this.#note("muted", `Server "${name}" is already ${enabled ? "enabled" : "disabled"}.`);
 				return;
 			}
-			if (isCurrentlyDisabled === !enabled) return showAlready();
-			await setServerDisabled(userConfigPath, name, !enabled);
-			if (dropped) await setServerForceEnabled(userConfigPath, name, true);
-		}
 
 			if (!skipPersist) {
 				await setMcpServerEnabled({
@@ -996,46 +954,36 @@ export class MCPCommandController {
 				});
 			}
 
+			const scopeSuffix = resolved.writableSource ? ` (${resolved.writableSource.scope} config)` : "";
 			if (enabled) {
 				await this.#connectEnabledMCPServer(name);
-			} else {
-				await this.ctx.mcpManager?.disconnectServer(name);
-				await this.ctx.session.refreshMCPTools(this.ctx.mcpManager?.getTools() ?? []);
-			}
-
-			let status = "";
-			if (enabled) {
 				const state = await this.#waitForServerConnectionWithAnimation(name);
-				status =
-					state === "connected"
-						? theme.fg("success", "Connected")
-						: state === "connecting"
-							? theme.fg("muted", "Connecting")
-							: theme.fg("warning", "Not connected yet");
+				const status = stateLabel(state, {
+					connected: "Connected",
+					connecting: "Connecting",
+					disconnected: "Not connected yet",
+				});
+				this.#showLines([
+					"",
+					fg("success", `${sym("status.enabled")} Enabled "${name}"${scopeSuffix}`),
+					"",
+					`  Status: ${status}`,
+					"",
+				]);
+			} else {
+				await this.#ctx.mcpManager?.disconnectServer(name);
+				await this.#ctx.session.refreshMCPTools(this.#ctx.mcpManager?.getTools() ?? []);
+				this.#note("muted", `${sym("status.disabled")} Disabled "${name}"${scopeSuffix}`);
 			}
-
-			const scopeSuffix = resolved.writableSource ? ` (${resolved.writableSource.scope} config)` : "";
-			const lines = [
-				"",
-				enabled
-					? theme.fg("success", `${theme.status.enabled} Enabled "${name}"${scopeSuffix}`)
-					: theme.fg("muted", `${theme.status.disabled} Disabled "${name}"${scopeSuffix}`),
-			];
-			if (status) {
-				lines.push("");
-				lines.push(`  Status: ${status}`);
-			}
-			lines.push("");
-			this.#showMessage(lines.join("\n"));
 		} catch (error) {
-			this.ctx.showError(
+			this.#ctx.showError(
 				`Failed to ${enabled ? "enable" : "disable"} server: ${error instanceof Error ? error.message : String(error)}`,
 			);
 		}
 	}
 
 	#hasRuntimeServerState(name: string): boolean {
-		const manager = this.ctx.mcpManager;
+		const manager = this.#ctx.mcpManager;
 		if (!manager) return false;
 		return (
 			manager.getConnection(name) !== undefined ||
@@ -1045,31 +993,6 @@ export class MCPCommandController {
 			manager.getAllServerNames().includes(name) ||
 			manager.getTools().some(tool => tool.mcpServerName === name)
 		);
-	}
-
-	async #handleUnauth(name: string | undefined): Promise<void> {
-		if (!name) {
-			this.ctx.showError("Server name required. Usage: /mcp unauth <name>");
-		if (enabled) {
-			await this.#connectEnabledMCPServer(name);
-			const state = await this.#waitForServerConnectionWithAnimation(name);
-			const status = stateLabel(state, {
-				connected: "Connected",
-				connecting: "Connecting",
-				disconnected: "Not connected yet",
-			});
-			this.#showLines([
-				"",
-				fg("success", `${sym("status.enabled")} Enabled "${name}"${scopeSuffix}`),
-				"",
-				`  Status: ${status}`,
-				"",
-			]);
-		} else {
-			await this.#ctx.mcpManager?.disconnectServer(name);
-			await this.#ctx.session.refreshMCPTools(this.#ctx.mcpManager?.getTools() ?? []);
-			this.#note("muted", `${sym("status.disabled")} Disabled "${name}"${scopeSuffix}`);
-		}
 	}
 
 	async #handleUnauth(name: string): Promise<void> {
@@ -1201,8 +1124,7 @@ export class MCPCommandController {
 		const manager = this.#ctx.mcpManager;
 		if (!manager) return;
 		const { configs, sources } = await loadAllMCPConfigs(getProjectDir(), {
-			enableProjectConfig: cfgMcpEnableProjectConfig.get(this.ctx.settings),
-			extensionRoots: this.ctx.session.effectiveExtensionRoots,
+			enableProjectConfig: cfgMcpEnableProjectConfig.get(this.#ctx.settings),
 			extensionRoots: this.#ctx.session.effectiveExtensionRoots,
 			allowedServers: cfgMcpAllowedServers.get(this.#ctx.settings),
 		});

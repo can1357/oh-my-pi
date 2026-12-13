@@ -270,7 +270,11 @@ export async function setServerForceEnabled(filePath: string, name: string, forc
 	});
 }
 
-async function setExistingServerEnabled(filePath: string, name: string, enabled: boolean): Promise<boolean> {
+async function setExistingServerEnabled(
+	filePath: string,
+	name: string,
+	enabled: boolean,
+): Promise<"updated" | "missing" | "platform-skipped"> {
 	if (!name) {
 		throw new Error("Server name cannot be empty");
 	}
@@ -278,10 +282,14 @@ async function setExistingServerEnabled(filePath: string, name: string, enabled:
 		const existing = await readMCPConfigFile(filePath);
 		const server = existing.mcpServers?.[name];
 		if (server === undefined) {
-			return false;
+			return "missing";
 		}
 		if (typeof server !== "object" || server === null || Array.isArray(server)) {
 			throw new Error(`Invalid server config: Server "${name}" entry must be an object`);
+		}
+		// The entry's `enabled: true` does not outrank its `platforms`; the user allowlist below does.
+		if (enabled && Array.isArray(server.platforms) && !server.platforms.includes(process.platform)) {
+			return "platform-skipped";
 		}
 		const inferredType =
 			server.type ?? (!("command" in server && server.command) && "url" in server && server.url ? "http" : "stdio");
@@ -297,7 +305,7 @@ async function setExistingServerEnabled(filePath: string, name: string, enabled:
 			},
 		};
 		await writeMCPConfigFile(filePath, updated);
-		return true;
+		return "updated";
 	});
 }
 
@@ -370,19 +378,14 @@ export async function setMcpServerEnabled(options: SetMcpServerEnabledOptions): 
 	let updatedInConfig = false;
 
 	for (const filePath of candidatePaths) {
-		if (await setExistingServerEnabled(filePath, name, enabled)) {
+		const result = await setExistingServerEnabled(filePath, name, enabled);
+		if (result === "updated") {
 			updatedInConfig = true;
 			break;
 		}
-		const config = await readMCPConfigFile(filePath);
-		const server = config.mcpServers?.[name];
-		if (server === undefined) continue;
-		// The entry's `enabled: true` does not outrank its `platforms`; the user allowlist below does.
-		if (enabled && Array.isArray(server.platforms) && !server.platforms.includes(process.platform)) break;
-
-		await updateMCPServer(filePath, name, { ...server, enabled });
-		updatedInConfig = true;
-		break;
+		if (result === "platform-skipped") {
+			break;
+		}
 	}
 
 	if (enabled) {
@@ -436,11 +439,13 @@ export function isMcpServerEffectivelyEnabled(options: {
 	denied: boolean;
 	forced: boolean;
 	builtinDropped?: boolean;
+	platformDropped?: boolean;
 }): boolean {
 	if (options.denied) return false;
 	if (options.forced) return true;
 	if (!options.hasConfig) return false;
 	if (options.enabledFlag === false) return false;
+	if (options.platformDropped === true) return false;
 	if (options.builtinDropped === true && options.enabledFlag !== true) return false;
 	return true;
 }
@@ -463,6 +468,7 @@ export function canSkipMcpServerToggle(options: {
 	denied: boolean;
 	forced: boolean;
 	builtinDropped?: boolean;
+	platformDropped?: boolean;
 }): boolean {
 	const effectivelyEnabled = isMcpServerEffectivelyEnabled({
 		hasConfig: options.hasConfig,
@@ -470,12 +476,14 @@ export function canSkipMcpServerToggle(options: {
 		denied: options.denied,
 		forced: options.forced,
 		builtinDropped: options.builtinDropped,
+		platformDropped: options.platformDropped,
 	});
 	if (effectivelyEnabled !== options.targetEnabled) return false;
 	if (options.targetEnabled) {
 		return !(
 			options.denied ||
 			(options.hasWritableSource &&
+				!options.platformDropped &&
 				(options.enabledFlag === false ||
 					options.forced ||
 					(options.builtinDropped === true && options.enabledFlag !== true)))
