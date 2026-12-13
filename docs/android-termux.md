@@ -2,7 +2,7 @@
 
 This fork builds and runs `oh-my-pi` (`omp`) natively on **ARM64 Android (Bionic / Termux)** with no `proot`, no `chroot`, and no `glibc` compatibility layer.
 
-The native Termux stack consists of three artifacts built on an x86_64 Linux host (tested on Ubuntu 24.04 / Google Colab High-RAM CPU with 50 GiB RAM) and installed into `$HOME/.local/bin` and `$HOME/.omp` on Termux:
+The native Termux stack consists of three artifacts built and installed into `$HOME/.local/bin` and `$HOME/.omp` on Termux:
 
 1. **`pi_natives.android-arm64.node`** — `omp-natives` Rust N-API cdylib cross-compiled for `aarch64-linux-android` (Android API 31, NDK `r27d`), stripped and version-stamped.
 2. **`omp-js-bundle-<version>.tar.xz`** — Split ESM JS/TS runtime bundle emitted by `Bun.build` with `PI_DOCS_EMBED`, relay extension files, and legacy Pi virtual modules.
@@ -11,8 +11,6 @@ The native Termux stack consists of three artifacts built on an x86_64 Linux hos
 ---
 
 ## Tested Environment & Pinned Dependencies
-
-### Build Host (Ubuntu 24.04 x86_64 / Google Colab High-RAM CPU)
 
 | Dependency | Verified Version / Pin | Purpose |
 | :--- | :--- | :--- |
@@ -29,7 +27,6 @@ The native Termux stack consists of three artifacts built on an x86_64 Linux hos
 
 | Dependency | Verified Version / Notes |
 | :--- | :--- |
-| **Device tested** | ARM64 Android 12 device (API 31) |
 | **Termux packages** | `pkg install xz-utils tar` (plus `termux-api` + the Termux:API Android app if using clipboard tools) |
 | **Disk footprint** | ~315 MiB unpacked on `/data` (`108 MiB` `bun` + `131 MiB` `.node` + `69 MiB` JS bundle); ~86 MiB compressed `.xz` transfer archives |
 
@@ -63,7 +60,7 @@ All 19 source patches are committed directly on `main` of this fork:
 
 ---
 
-## Step-by-Step Build Instructions (x86_64 Linux Host / Colab)
+## Step-by-Step Build Instructions
 
 ### 1. Prepare Host Prerequisites
 
