@@ -83,7 +83,6 @@ import type {
 	ToolChoice,
 	ToolResultMessage,
 	UsageReport,
-	UserMessage,
 } from "@oh-my-pi/pi-ai";
 import { type Effort, SERVICE_TIER_UNAVAILABLE_FEATURE, serviceTierFamily, streamSimple } from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
@@ -156,7 +155,6 @@ import {
 	type AsyncJob,
 	AsyncJobManager,
 	type AsyncJobManagerApi,
-	holdsOwnerRun,
 	type JobNotify,
 	type NotifyBatch,
 } from "../async";
@@ -570,6 +568,7 @@ import {
 	isUserQueuedMessage,
 	queueChipRichText,
 	queueChipText,
+	queuedSubmissionQuery,
 	readMessageRichText,
 	toRestoredQueuedMessage,
 } from "./queued-messages";
@@ -599,11 +598,13 @@ import {
 	promptTokensOf,
 	resolvePromptCacheTier,
 } from "./cache-warmer";
+import { computeOwnerWake, type OwnerWake, readsOwnerWakeOnMain } from "./owner-wake";
 import type { PersistentThinking } from "./persistent-thinking";
 import { type ObservedPromptCacheEntry, promptCacheStatus } from "./prompt-cache-status";
 import { PromptFollowUps } from "./prompt-follow-ups";
 import type { PromptCacheStatus } from "../modes/view-model/status-line/host";
-import { isUserRequestEntry, transcriptEntryMessage, userTurnDraft } from "./transcript/transcript-entry";
+import { isUserRequestEntry } from "./transcript/transcript-entry";
+import { carryDraftImageFiles, userTurnForRewind } from "./user-turn-rewind";
 import { titleTextFromSkillPrompt } from "./transcript/skill-title-input";
 import { anonymizeSessionTranscripts } from "./session-anonymizer";
 import {
@@ -1203,6 +1204,11 @@ function isEvalActivity(message: AgentMessage): boolean {
 	);
 }
 
+/** True for context-reset entries that end a tool-call batch's cut resolution. */
+function isBatchBoundary(entry: SessionEntry): boolean {
+	return entry.type === "reset_boundary" || entry.type === "compaction" || entry.type === "branch_summary";
+}
+
 /**
  * Whether a dispose for `reason` ends the process under a running turn (an exit, the
  * host's SIGTERM or SIGHUP, a crash) rather than the user stopping it (a quit, Ctrl+C,
@@ -1541,6 +1547,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#idleYieldFlush: (() => Promise<void>) | undefined;
 	/** {@link subscribeWakeState} listeners. */
 	readonly #wakeStateListeners = new Set<() => void>();
+	/** Last main read of {@link #ownerWake} for a worker's {@link hasPendingWake}; see {@link #invalidateOwnerWake}. */
+	#ownerWakeCache: OwnerWake | undefined;
 	/** {@link onBeforeSessionSwitchHooks} listeners. */
 	readonly #beforeSessionSwitchListeners = new Set<() => SessionUiTeardown>();
 	/** Notices of agents left blocked on this one as its run settles; see {@link #continueForStalledWaiters}. */
@@ -1596,6 +1604,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#messageEndPersistenceTail: Promise<void> = Promise.resolve();
 	#pendingMessageEndPersistence = new Map<string, Promise<void>>();
 	#persistedMessageKeys: { anchor: string; keys: Set<string> } | undefined;
+	readonly #promptPreludes = new WeakMap<AgentMessage, boolean>();
 
 	// Custom commands (TypeScript slash commands)
 	#customCommands: LoadedCustomCommand[] = [];
@@ -2996,7 +3005,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			runAutoCompaction: (reason, willRetry, options) =>
 				this.#maintenance.runAutoCompaction(reason, willRetry, options),
 			shakeForRequestBodyReadTimeout: generation => this.#maintenance.shakeForRequestBodyReadTimeout(generation),
-			withBashBranchTransition: operation => this.#bash.withBranchTransition(operation),
+			withBranchTransition: operation => {
+				const result = this.#bash.withBranchTransition(operation);
+				// The cut branch may hold the live preset's entry: record it where the session now continues.
+				this.#recordModelPreset();
+				return result;
+			},
 			preciseModeEnabled: () => this.#preciseModeState?.enabled === true,
 			agentKind: () => this.#agentKind,
 			hasQueuedMessages: () => this.agent.hasQueuedMessages() || this.#pendingNextTurnMessages.length > 0,
@@ -3107,7 +3121,10 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// stay usable and only redacted text reaches the buffer or the hook.
 		this.#onSseEvent = (event, model) => {
 			const obfuscator = this.#obfuscator;
-			const shown = obfuscator?.obfuscates() ? obfuscateRawSseEvent(obfuscator, event) : event;
+			// The buffer keeps only `event` and `raw`; the payload is masked for the hook alone.
+			const shown = obfuscator?.obfuscates()
+				? obfuscateRawSseEvent(obfuscator, event, { payload: configuredOnSseEvent !== undefined })
+				: event;
 			this.rawSseDebugBuffer.recordEvent(shown, model);
 			configuredOnSseEvent?.(shown, model);
 		};
@@ -4492,32 +4509,41 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#advisors.catchupAdvisors;
 	}
 
-	#wakeSources(): WakeSources | undefined {
-		if (this.#agentInitiatedTurnsSuppressed()) return undefined;
-		const jobs = new Set<string>();
-		// Clones running a `/tan`: neither the job nor its agent resumes this run.
-		let tangents: Set<string> | undefined;
+	/**
+	 * The job-manager and registry inputs of {@link wakeSources}. `cached` (the
+	 * {@link hasPendingWake} read a worker's publisher takes on every flush) reuses the
+	 * last read until {@link #invalidateOwnerWake}; everything else reads current state.
+	 */
+	#ownerWake(cached: boolean): OwnerWake {
 		const manager = this.#asyncJobManager;
-		if (manager) {
-			const ownerFilter = this.#agentId ? { ownerId: this.#agentId } : undefined;
-			for (const job of manager.getRunningJobs(ownerFilter)) {
-				if (job.request !== undefined && job.agentId !== undefined) (tangents ??= new Set()).add(job.agentId);
-				if (holdsOwnerRun(job) && !manager.isDeliverySuppressed(job.id)) jobs.add(job.id);
-			}
-			for (const jobId of manager.getDeliveryState(ownerFilter, true).pendingJobIds) jobs.add(jobId);
-		}
-		const agents: string[] = [];
 		const registry = this.#agentRegistry;
-		const agentId = this.#agentId;
+		if (!readsOwnerWakeOnMain(manager, registry)) return computeOwnerWake(manager, registry, this.#agentId);
+		if (cached && this.#ownerWakeCache) return this.#ownerWakeCache;
+		this.#ownerWakeCache = manager.ownerWake(registry, this.#agentId);
+		return this.#ownerWakeCache;
+	}
+
+	/**
+	 * Drop the cached main read of {@link #ownerWake}. Called on every wake-state notice
+	 * (main's job settle, delivery settle, child and awaits changes reach a worker
+	 * through it), session event and run-state change: what this session does itself
+	 * to the manager or registry (start a job or child, block, poll) happens inside a
+	 * turn whose events follow, so a cached read never outlives a change this session
+	 * caused or was told about.
+	 */
+	#invalidateOwnerWake(): void {
+		this.#ownerWakeCache = undefined;
+	}
+
+	#wakeSources(): WakeSources | undefined {
+		return this.#agentInitiatedTurnsSuppressed() ? undefined : this.#wakeSourcesOf(this.#ownerWake(false));
+	}
+
+	#wakeSourcesOf(wake: OwnerWake): WakeSources | undefined {
 		// A child wakes this run only with a message. Plan mode folds messages into context
 		// without a turn, and a driver holding wakes parks them for a later run of their own.
-		if (registry && agentId && !this.#planModeState?.enabled && this.#ircWakeHolds === 0) {
-			for (const ref of registry.list()) {
-				if (ref.parentId !== agentId || ref.kind !== "sub" || !registry.isRunning(ref)) continue;
-				if (tangents?.has(ref.id) || registry.awaits.blocksOn(ref.id, agentId, 0)) continue;
-				agents.push(ref.id);
-			}
-		}
+		const agents = !this.#planModeState?.enabled && this.#ircWakeHolds === 0 ? wake.agents : [];
+		const jobs = wake.jobs;
 		// Delivered but not injected yet: the sink queued the async-result follow-up and the
 		// manager no longer reports the job, or a peer message waits for its wake turn. Wakes
 		// parked under a wake hold or pooled contract belong to a later run, not this one:
@@ -4528,8 +4554,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.yieldQueue.hasDeliverable(LAUNCH_COMPLETION_MESSAGE_TYPE) ||
 			this.#irc.hasWakeable() ||
 			this.#ircWakesAwaitingCompaction > 0;
-		if (jobs.size === 0 && agents.length === 0 && !queued) return undefined;
-		return { jobs: [...jobs], agents, queued };
+		if (jobs.length === 0 && agents.length === 0 && !queued) return undefined;
+		return { jobs, agents, queued };
 	}
 
 	/**
@@ -4548,7 +4574,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * it through the registry to tell whether their answer can still come.
 	 */
 	get hasPendingWake(): boolean {
-		return this.isStreaming || this.#postPromptTasks.size > 0 || this.hasWakeAfterTurn();
+		return this.isStreaming || this.#postPromptTasks.size > 0 || this.#hasWakeAfterTurn(true);
 	}
 
 	/**
@@ -4558,18 +4584,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * before this agent acts. Without one, the agent stays idle once its turn ends until messaged.
 	 */
 	hasWakeAfterTurn(): boolean {
+		return this.#hasWakeAfterTurn(false);
+	}
+
+	#hasWakeAfterTurn(cached: boolean): boolean {
 		if (this.agent.hasQueuedMessages() || this.#irc.hasPending()) return true;
 		if (this.#evalToolSession && hasLiveOwnedService(this.#evalToolSession)) return true;
-		const sources = this.#wakeSources();
+		if (this.#agentInitiatedTurnsSuppressed()) return false;
+		const wake = this.#ownerWake(cached);
+		const sources = this.#wakeSourcesOf(wake);
 		if (!sources) return false;
-		if (sources.queued || sources.agents.length > 0) return true;
-		const manager = this.#asyncJobManager;
-		const registry = this.#agentRegistry;
-		const agentId = this.#agentId;
-		return sources.jobs.some(id => {
-			const jobAgent = manager?.getJob(id)?.agentId;
-			return !jobAgent || !registry || !agentId || !registry.awaits.blocksOn(jobAgent, agentId, 0);
-		});
+		return sources.queued || sources.agents.length > 0 || wake.jobsWake;
 	}
 
 	/**
@@ -4930,6 +4955,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Emit an event to all listeners */
 	#emit(event: AgentSessionEvent): void {
+		this.#invalidateOwnerWake();
 		// Listener array is copy-on-write (see `subscribe`), so iterating the
 		// current array is safe against (un)subscribes made by a listener.
 		for (const l of this.#eventListeners) {
@@ -4953,6 +4979,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#emitRunState(state: "running" | "idle"): void {
+		this.#invalidateOwnerWake();
 		if (state === "idle") this.#runStartedAt = undefined;
 		else this.#runStartedAt ??= Date.now();
 		for (const listener of this.#runStateListeners) {
@@ -5623,6 +5650,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					// provider preparation / hook time from the prompt→yield anchor.
 					message.timestamp,
 					message.role === "custom" ? message.excludeFromContext : undefined,
+					this.#promptPreludes.get(message),
 				);
 				this.#linkPendingWorkspaceSnapshot(message, entryId);
 			}
@@ -6724,10 +6752,20 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// the revert via runPrePromptCompactionIfNeeded; the auto-continue
 			// path must do the same so agent.continue() never sends a
 			// predictably oversized request to the reverted (smaller) model.
-			if (reverted) {
-				await this.#maintenance.runPrePromptCompactionIfNeeded([]);
+			// Queued input starts a turn as a typed prompt does, so it gets the same
+			// maintenance first: a user submission's pass previewed by the composer
+			// chip (model switch, cold resume), then the window check.
+			const queuedOnly = request.options.queuedOnly === true;
+			if (reverted || queuedOnly) {
+				const steering = this.agent.peekSteeringQueue();
+				const queued = !queuedOnly ? [] : steering.length > 0 ? steering : this.agent.peekFollowUpQueue();
+				const submission = queuedSubmissionQuery(queued);
+				await this.#maintenance.runPrePromptCompactionIfNeeded([...queued], {
+					followupQuery: submission,
+					isUserTurn: submission !== undefined,
+				});
 				if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
-					return { status: "skipped", reason: "post-restore-unavailable" };
+					return { status: "skipped", reason: reverted ? "post-restore-unavailable" : "session-unavailable" };
 				}
 			}
 			if (cfgRetryUsageAwareFallback.get(this.settings)) {
@@ -11332,7 +11370,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					[...this.agent.peekUndeliveredQueuedMessages(), ...messages, ...additional],
 					referenced,
 				);
-				return notice ? [...additional, notice] : additional;
+				if (!notice) return additional;
+				// Unlike a queued companion, a catch-up announcement follows the delivered batch.
+				// Rewinding the next user prompt must not take that announcement with it.
+				this.#promptPreludes.set(notice, false);
+				return [...additional, notice];
 			},
 		};
 	}
@@ -11637,6 +11679,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (vibeModeMessage) {
 				messages.push(vibeModeMessage);
 			}
+			// Pending tool-roster and tool command deltas accompany the next user-authored
+			// prompt (or the run's next step boundary, see `takeStepNotices`), never an
+			// agent-initiated continuation. Reserve their position ahead of prompt-owned
+			// preludes: a rewind cuts before the prompt's first prelude, so anything spliced
+			// after one would be cut with it, and one-shot session notices (plan reference,
+			// mount/roster deltas) are never re-queued. Non-consuming previews count toward
+			// pre-prompt context maintenance, while the live deltas are consumed only after
+			// maintenance: promotion/summary can rebuild the base prompt and clear a roster
+			// delta it subsumes, avoiding a contradictory materialized notice.
+			const toolCommandMountNoticeIndex = messages.length;
 			if (options?.prependMessages) {
 				messages.push(...options.prependMessages);
 			}
@@ -11647,14 +11699,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				return false;
 			}
 
-			// Pending tool-roster and tool command deltas accompany the next user-authored
-			// prompt (or the run's next step boundary, see `takeStepNotices`), never an
-			// agent-initiated continuation. Reserve their pre-user
-			// position now. Non-consuming previews count toward pre-prompt context
-			// maintenance, while the live deltas are consumed only after maintenance:
-			// promotion/summary can rebuild the base prompt and clear a roster delta
-			// it subsumes, avoiding a contradictory materialized notice.
-			const toolCommandMountNoticeIndex = messages.length;
 			messages.push(message);
 			// Inject any pending "nextTurn" messages as context alongside the user message
 			for (const msg of this.#pendingNextTurnMessages) {
@@ -11792,8 +11836,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 					...(toolRosterNotice ? [toolRosterNotice] : []),
 					...(evalPreludeNotice ? [evalPreludeNotice] : []),
 					...(mcpInstructionsNotice ? [mcpInstructionsNotice] : []),
-					...(sessionAgentNotice ? [sessionAgentNotice] : []),
 					...(skillNotice ? [skillNotice] : []),
+					// Last, adjacent to the prompt's preludes: a session-agent notice is a typed
+					// companion a rewind takes with the prompt, and the cut must not take the
+					// session notices above it along.
+					...(sessionAgentNotice ? [sessionAgentNotice] : []),
 				);
 			}
 
@@ -11821,6 +11868,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// (issue #1246) still clear it for re-injection on the next turn.
 			if (planReferenceMessage) {
 				this.#planReferenceSent = true;
+			}
+			if (options?.prependMessages && (isUserTurn || isUserQueuedMessage(message))) {
+				for (const prelude of options.prependMessages) {
+					this.#promptPreludes.set(prelude, true);
+				}
 			}
 			try {
 				const run = this.#recovery.promptAgentWithIdleRetry(messages, agentPromptOptions, () => {
@@ -15054,11 +15106,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
-	 * The last entry a cut at `entryId` keeps ({@link fork}, {@link navigateTree} onto a
-	 * non-user entry): `entryId`, extended through the recorded tool results that answer the
-	 * assistant tool-call batch it sits in, so a cut never ends on tool calls whose results
-	 * exist in the session. Non-message entries between results (labels, custom entries) are
-	 * kept only when a later result follows them.
+	 * Extend `entryId` through its batch's tool results on the selected branch, never
+	 * beyond the active leaf ({@link fork}, {@link navigateTree} onto a non-user entry).
+	 * Off that branch no answer is authoritative: follow the newest recorded result rather
+	 * than replay answered calls as unanswered. Bookkeeping entries are kept
+	 * only when a later matching result follows them.
 	 */
 	#resolveCutLeaf(entryId: string): string {
 		const answered = new Set<string>();
@@ -15066,6 +15118,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const path = this.sessionManager.getBranch(entryId);
 		for (let index = path.length - 1; index >= 0; index--) {
 			const entry = path[index];
+			if (isBatchBoundary(entry)) break;
 			if (entry.type !== "message") continue;
 			if (entry.message.role === "toolResult") {
 				answered.add(entry.message.toolCallId);
@@ -15079,22 +15132,33 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (block.type === "toolCall" && !answered.has(block.id)) pending.add(block.id);
 		}
 
+		if (pending.size === 0) return entryId;
+		const active = this.sessionManager.getBranchView();
+		const onActivePath = active[path.length - 1]?.id === entryId;
+		let index = path.length;
 		let leafId = entryId;
 		let cursor = entryId;
 		while (pending.size > 0) {
-			const children = this.sessionManager.getChildren(cursor);
-			const result = children.findLast(
-				child =>
-					child.type === "message" && child.message.role === "toolResult" && pending.has(child.message.toolCallId),
-			);
-			if (result?.type === "message" && result.message.role === "toolResult") {
-				pending.delete(result.message.toolCallId);
-				leafId = cursor = result.id;
-				continue;
+			// The active path, including its leaf, is authoritative: never pick a sibling
+			// answer there. Off it, the newest result beats replaying calls as unanswered.
+			let next: SessionEntry | undefined;
+			if (onActivePath) next = active[index++];
+			else {
+				const children = this.sessionManager.getChildren(cursor);
+				next =
+					children.findLast(
+						child =>
+							child.type === "message" &&
+							child.message.role === "toolResult" &&
+							pending.has(child.message.toolCallId),
+					) ?? (children.length === 1 ? children[0] : undefined);
 			}
-			// Step over a lone bookkeeping entry; any message or fork in the tree ends the batch.
-			if (children.length !== 1 || children[0].type === "message") break;
-			cursor = children[0].id;
+			if (!next) break;
+			if (next.type === "message") {
+				if (next.message.role !== "toolResult" || !pending.delete(next.message.toolCallId)) break;
+				leafId = next.id;
+			} else if (isBatchBoundary(next)) break;
+			cursor = next.id;
 		}
 		return leafId;
 	}
@@ -16489,6 +16553,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#notifyWakeState(): void {
+		this.#invalidateOwnerWake();
 		for (const listener of this.#wakeStateListeners) listener();
 		this.#scheduleRunCheck();
 	}
@@ -17505,17 +17570,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			throw new Error("Invalid entry ID for branching");
 		}
 
-		const selectedText = userTurnDraft(selectedEntry) ?? "";
-		const request = transcriptEntryMessage(selectedEntry);
-		const selectedImages =
-			request && (request.role === "user" || request.role === "custom")
-				? this.#extractUserMessageImages(request.content)
-				: [];
-		const completed = await this.#branchIntoNewSession("branch", entryId, selectedEntry.parentId, {
+		const draft = userTurnForRewind(this.sessionManager, selectedEntry);
+		const sourceId = this.sessionManager.getSessionId();
+		const sourceDir = this.sessionManager.getArtifactsDir();
+		const completed = await this.#branchIntoNewSession("branch", entryId, draft.parentId, {
 			copyArtifacts: true,
 			trigger: "rewind",
 		});
-		return { selectedText, selectedImages, cancelled: !completed };
+		if (completed && draft.images.length) {
+			await carryDraftImageFiles(
+				draft.images,
+				{ getSessionId: () => sourceId, getArtifactsDir: () => sourceDir },
+				this.sessionManager,
+			);
+		}
+		return { selectedText: draft.text, selectedImages: draft.images, cancelled: !completed };
 	}
 
 	/**
@@ -17925,14 +17994,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// data) — fall through to a plain leaf move so navigation still works.
 		}
 
-		// Collect entries to summarize (from old leaf to common ancestor). For an
-		// `ask` re-answer completion, the branch point is `targetEntry.parentId`
-		// (the new sibling toolResult lands there, not on `targetId`) — anchor
-		// the collection there too, or the old answer entry is neither on the
-		// new branch nor included in the summary (chatgpt-codex review on
-		// #5895).
-		const summaryAnchorId =
-			options.reanswerAskResult !== undefined && targetIsAskResult && targetEntry.parentId !== null
+		const draft = targetIsUserRequest ? userTurnForRewind(this.sessionManager, targetEntry) : undefined;
+		// Summarize from the actual branch point, including a request taken back into the editor,
+		// a cut assistant copy branching off its parent, or an ask result replaced by a sibling.
+		const summaryAnchorId = draft
+			? draft.parentId
+			: cutMessage || (options.reanswerAskResult !== undefined && targetIsAskResult)
 				? targetEntry.parentId
 				: landingId;
 		const { entries: entriesToSummarize, commonAncestorId } = collectEntriesForBranchSummary(
@@ -18061,18 +18128,13 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// model consumes it, mirroring a live `ask` completion (issue #6483).
 		let isAskReanswerCompletion = false;
 
-		if (targetIsUserRequest) {
+		if (draft) {
 			// User request (plain prompt, or a user-invoked skill/collab prompt): leaf = parent
-			// (null if root), the draft the user typed goes back to the editor with its images.
-			newLeafId = targetEntry.parentId;
-			editorText = userTurnDraft(targetEntry);
-			const request = transcriptEntryMessage(targetEntry);
-			editorRichText = request ? readMessageRichText(request) : undefined;
-			const targetImages =
-				request && (request.role === "user" || request.role === "custom")
-					? this.#extractUserMessageImages(request.content)
-					: [];
-			if (targetImages.length > 0) editorImages = targetImages;
+			// before its first prelude (null if root), draft goes back to the editor with its images.
+			newLeafId = draft.parentId;
+			editorText = draft.text;
+			editorRichText = draft.richText;
+			if (draft.images.length > 0) editorImages = draft.images;
 		} else if (
 			targetEntry.type === "message" &&
 			targetEntry.message.role === "toolResult" &&
@@ -18146,6 +18208,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		});
 		await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
 		const displayContext = this.#withEvalStateContext(stateContext);
+		// Re-seed the announced mounts from the retained branch, so the next mount delta is
+		// measured against what this branch's model was told. Eval prelude calls stay: their
+		// guide delivery is checked against context, and clearing would drop a guide owed
+		// for a call the retained branch still holds. Jumping to before the call costs at
+		// most one extra hidden guide.
+		this.#tools.resetAnnouncedMounts();
 		this.replaceMessagesFromSessionContext(displayContext.messages);
 		this.#rehydrateCheckpointRewindState();
 		this.#advisors.resetSessionState({ preserveCost: true });
@@ -18306,15 +18374,6 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				.join("");
 		}
 		return "";
-	}
-
-	/** Image parts of a stored user request, in submission order — index N-1 backs the
-	 *  `[Image #N]` marker in the message text, so restoring them alongside the text keeps
-	 *  positional markers resolvable on resubmit. */
-	#extractUserMessageImages(content: UserMessage["content"] | CustomMessage["content"]): ImageContent[] {
-		if (!Array.isArray(content)) return [];
-		const blocks: readonly UserContentBlock[] = content;
-		return blocks.filter((c): c is ImageContent => c.type === "image");
 	}
 
 	/**
