@@ -6,6 +6,7 @@ import { deleteManagedSkill, writeManagedSkill } from "@oh-my-pi/pi-coding-agent
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { cfgTaskSkillListing } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
 import { captureFetchBodies, LeanSessionKit } from "./helpers/sdk-lean-session";
 import { restoreEnvValue } from "./helpers/settings-test-state";
@@ -197,6 +198,45 @@ describe("auto-learn skill notice", () => {
 		await session.sendUserMessage("fifth");
 		const fifth = turns()[4]!;
 		expect(noticeCount(fifth)).toBe(2);
+		expect(JSON.stringify(wireMessages(fifth).at(-2)?.content)).toContain("No longer available:");
+	});
+
+	it("delivers the missing description once when switching back to full after a names-only addition (#22487)", async () => {
+		const session = await startSession(undefined, undefined, {
+			taskDepth: 1,
+			settings: { "task.skillListing": "names-only" },
+		});
+		await session.sendUserMessage("first");
+		await writeManagedSkill({
+			action: "create",
+			name: SKILL,
+			description: "Poll Apple store pickup",
+			body: "# Pickup watch\n\nPoll.",
+			origin: { generator: "manage_skill", project: cwd },
+		});
+		await session.reloadSkills();
+		await session.sendUserMessage("second");
+		const second = turns()[1]!;
+		expect(noticeCount(second)).toBe(1);
+		expect(JSON.stringify(wireMessages(second).at(-2)?.content)).not.toContain("Poll Apple store pickup");
+
+		// Switch back to full without editing the skill: the description was never delivered yet, so it is sent once.
+		cfgTaskSkillListing.override(session.settings, "full");
+		await Bun.sleep(20);
+		await session.sendUserMessage("third");
+		const third = turns()[2]!;
+		expect(noticeCount(third)).toBe(2);
+		expect(JSON.stringify(wireMessages(third).at(-2)?.content)).toContain("Poll Apple store pickup");
+
+		// Next turn must not repeat the description notice, and deletion still reports removal.
+		await session.sendUserMessage("fourth");
+		expect(noticeCount(turns()[3]!)).toBe(2);
+
+		await deleteManagedSkill(SKILL);
+		await session.reloadSkills();
+		await session.sendUserMessage("fifth");
+		const fifth = turns()[4]!;
+		expect(noticeCount(fifth)).toBe(3);
 		expect(JSON.stringify(wireMessages(fifth).at(-2)?.content)).toContain("No longer available:");
 	});
 });

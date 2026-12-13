@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -11,7 +11,8 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { BUILTIN_MODE_SLASH_COMMANDS } from "@oh-my-pi/pi-coding-agent/slash-commands/builtin-modes";
 import type { SlashCommandRuntime } from "@oh-my-pi/pi-coding-agent/slash-commands/types";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
-import { cfgSkillful } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { cfgPersonality, cfgSkillful } from "@oh-my-pi/pi-coding-agent/session/settings";
+import { cfgTaskSkillListing } from "@oh-my-pi/pi-coding-agent/task/settings";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInMemoryAuthStorage } from "./helpers/agent-session-setup";
 import { cleanupTempHome } from "./helpers/temp-home-cleanup";
@@ -178,6 +179,28 @@ describe("skillful setting and /skillful session toggle", () => {
 		expect(content).toContain("skill://<name>");
 		expect(content).toContain("- test-skill\n");
 		expect(content).not.toContain("A test skill for the skillful toggle.");
+	});
+
+	it("skips main-session prompt rebuilds when only task.skillListing changes while rebuilding subagents (#22487)", async () => {
+		const main = await createSession();
+		const mainRefresh = spyOn(main, "refreshBaseSystemPrompt");
+		cfgTaskSkillListing.override(main.settings, "names-only");
+		await Bun.sleep(20);
+		expect(mainRefresh).toHaveBeenCalledTimes(0);
+
+		// A bulk update that includes another prompt input still rebuilds the main session once.
+		cfgTaskSkillListing.override(main.settings, "full");
+		cfgPersonality.override(main.settings, "pragmatic");
+		await Bun.sleep(20);
+		expect(mainRefresh).toHaveBeenCalledTimes(1);
+
+		const sub = await createSession({}, undefined, { taskDepth: 1 });
+		const subRefresh = spyOn(sub, "refreshBaseSystemPrompt");
+		cfgTaskSkillListing.override(sub.settings, "names-only");
+		await Bun.sleep(20);
+		expect(subRefresh).toHaveBeenCalledTimes(1);
+		expect(promptText(sub)).toContain("- test-skill\n");
+		expect(promptText(sub)).not.toContain("A test skill for the skillful toggle.");
 	});
 
 	it("/skillful slash command toggles skillful and formats status", async () => {

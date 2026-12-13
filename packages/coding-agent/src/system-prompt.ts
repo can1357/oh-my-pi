@@ -75,12 +75,7 @@ import {
 import { cfgBrowserCdpUrl, cfgBrowserRelayUrl } from "./tools/browser/settings";
 import { cfgToolsCommandDocs, cfgToolsCommandInline, cfgToolsIntentTracing, cfgVaultEnabled } from "./tools/settings";
 
-/**
- * Settings the system prompt renders from. A session rebuilds its prompt once per coalesced change, so a bulk
- * settings change rebuilds once. Settings that change the tool set, skills, memory, or workspace
- * roots rebuild through their own reconcile instead.
- */
-export const cfgSystemPromptInputs = combine({
+const COMMON_SYSTEM_PROMPT_INPUTS = {
 	personality: cfgPersonality,
 	systemPromptTemplates: cfgSystemPromptTemplates,
 	includeModelInPrompt: cfgIncludeModelInPrompt,
@@ -104,7 +99,6 @@ export const cfgSystemPromptInputs = combine({
 	browserRelayUrl: cfgBrowserRelayUrl,
 	taskEager: cfgTaskEager,
 	taskBatch: cfgTaskBatch,
-	taskSkillListing: cfgTaskSkillListing,
 	// Separate-checkout guidance names the ovnfs command.
 	ovnfsPath: cfgOvnfsPath,
 	// Rule bucketing (TTSR registrations, rulebook, always-apply) runs at rebuild time.
@@ -112,6 +106,19 @@ export const cfgSystemPromptInputs = combine({
 	ttsrBuiltinRules: cfgTtsrBuiltinRules,
 	ttsrDisabledRules: cfgTtsrDisabledRules,
 	secretsEnabled: cfgSecretsEnabled,
+};
+
+/**
+ * Settings the system prompt renders from. A session rebuilds its prompt once per coalesced change, so a bulk
+ * settings change rebuilds once. Settings that change the tool set, skills, memory, or workspace
+ * roots rebuild through their own reconcile instead.
+ */
+export const cfgSystemPromptInputs = combine(COMMON_SYSTEM_PROMPT_INPUTS);
+
+/** System prompt inputs for subagent sessions, adding subagent-only `task.skillListing`. */
+export const cfgSubagentSystemPromptInputs = combine({
+	...COMMON_SYSTEM_PROMPT_INPUTS,
+	taskSkillListing: cfgTaskSkillListing,
 });
 
 /** Bundled personality specs, keyed by the `personality` setting value. */

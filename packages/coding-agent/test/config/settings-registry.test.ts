@@ -329,6 +329,9 @@ describe("settings registry", () => {
 			Settings.isolated().overlay({ "task.agentCompactionThresholdOverrides": { scout: "eighty" } }),
 		).toThrow("Invalid task.agentCompactionThresholdOverrides.scout");
 		expect(() => Settings.isolated({ temperature: "hot" })).toThrow("Invalid value for temperature");
+		expect(() => Settings.isolated().overlay({ "task.skillListing": "compact" })).toThrow(
+			"Invalid value for task.skillListing",
+		);
 		expect(cfgModelRoles.get(Settings.isolated({ modelRoles: { smol: "a/b" } }))).toEqual({ smol: "a/b" });
 	});
 

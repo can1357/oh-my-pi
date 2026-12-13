@@ -7,7 +7,6 @@ import * as path from "node:path";
 import { createMockModel, type MockHandler } from "@oh-my-pi/pi-ai/providers/mock";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
-import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { runEvalAgent } from "@oh-my-pi/pi-coding-agent/eval/agent-bridge";
 import type { Skill } from "@oh-my-pi/pi-coding-agent/extensibility/skills";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
@@ -259,7 +258,6 @@ it.each([
 ])(
 	"lists only skill names without descriptions under task.skillListing=names-only through %s (#22487)",
 	async (_path, spawn) => {
-		expect(() => Settings.isolated().overlay({ "task.skillListing": "compact" })).toThrow();
 		const parent = await skillParent({ "task.skillListing": "names-only" });
 		try {
 			const inheritsA = await spawn(parent, "inherits", "-a");
