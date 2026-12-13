@@ -15,6 +15,7 @@ import { recordSessionActivation } from "@oh-my-pi/pi-coding-agent/session/exit-
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as executorModule from "@oh-my-pi/pi-coding-agent/task/executor";
 import { restoreSession } from "@oh-my-pi/pi-coding-agent/task/restore";
+import { recordStepsSent } from "@oh-my-pi/pi-coding-agent/task/steps";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createAssistantMessage } from "../helpers/agent-session-setup";
 import { taskResult } from "../helpers/Ucodingagen10";
@@ -263,6 +264,48 @@ describe("restoreSession (omp --restore)", () => {
 		await Promise.all([manager.getJob("Cut")!.promise, manager.getJob("Kid")!.promise]);
 		const continuing = Object.fromEntries(followUp.mock.calls.map(([options]) => [options.id, options.continuing]));
 		expect(continuing).toEqual({ Cut: { call_kid: ["Kid"] }, Kid: {} });
+		await active.close();
+	});
+
+	it("keeps stepped progress when only a discarded sibling branch crossed /clear", async () => {
+		setSystemTime(new Date("2026-10-12T00:00:00Z"));
+		tempDir = TempDir.createSync("pi-restore-sibling-clear-");
+		const cwd = tempDir.path();
+		const main = SessionManager.create(cwd, path.join(cwd, "sessions"));
+		const mainFile = main.getSessionFile();
+		if (!mainFile) throw new Error("Expected a persisted session file");
+		recordSessionActivation(main);
+		setSystemTime(new Date("2026-10-12T00:01:00Z"));
+		const childFile = await writeSubagent(mainFile, cwd, "Cut", [finished[0]!, finished[1]!]);
+		const child = await SessionManager.open(childFile);
+		const prompts = ["step one", "step two"];
+		recordStepsSent(child, 1, prompts);
+		const keptLeaf = child.getLeafId()!;
+		// Clear a sibling branch, then return to the pre-clear branch and crash mid-turn.
+		child.appendResetBoundary();
+		child.branch(keptLeaf);
+		for (const message of cutOff) child.appendMessage(message);
+		await child.close();
+		recordSessionActivation(main);
+		await main.ensureOnDisk();
+		await main.close();
+		const active = await SessionManager.open(mainFile);
+		setSystemTime();
+
+		manager = new AsyncJobManager({});
+		const followUp = vi
+			.spyOn(executorModule, "runSubagentFollowUpTurn")
+			.mockImplementation(async ({ id }) => taskResult(id, id, { agentSource: "user", task: `${id} task` }));
+		const session = {
+			sessionManager: active,
+			asyncJobManager: manager,
+			settings: Settings.isolated(),
+			restoreInterruptedTurn: async () => false,
+		} as unknown as AgentSession;
+
+		expect((await restoreSession(session)).subagents).toEqual(["Cut"]);
+		await manager.getJob("Cut")!.promise;
+		expect(followUp.mock.calls[0]?.[0].steps).toEqual({ prompts, sent: 1 });
 		await active.close();
 	});
 

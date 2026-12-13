@@ -8,6 +8,7 @@ import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { EVAL_STATE_CONTEXT_TYPE } from "@oh-my-pi/pi-coding-agent/eval/state";
 import { createSessionTeardown } from "@oh-my-pi/pi-coding-agent/modes/session-teardown";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
@@ -290,6 +291,35 @@ describe("session exit diagnostics", () => {
 		}
 
 		sm.appendMessage({ role: "user", content: "new request", timestamp: Date.now() });
+		expect(hasRestorableTurn(sm.getBranch())).toBe(true);
+	});
+
+	it("ignores a message-form eval snapshot alone after /clear, while restoring a post-clear custom prompt", () => {
+		const sm = turn({
+			...pendingAssistant,
+			content: [{ type: "text", text: "done" }],
+			stopReason: "stop",
+		});
+		const evalSnapshot = () => ({
+			role: "custom" as const,
+			customType: EVAL_STATE_CONTEXT_TYPE,
+			content: "eval snapshot",
+			display: false,
+			timestamp: Date.now(),
+		});
+		const resetId = sm.appendResetBoundary();
+		sm.appendMessage(evalSnapshot());
+		appendExit(sm, "signal");
+
+		const cleared = sm.getBranch();
+		const { api, provider, model } = pendingAssistant;
+		expect(hasRestorableTurn(cleared)).toBe(false);
+		expect(createInterruptedTurnAbortMessage(cleared, { api, provider, model })).toBeUndefined();
+
+		sm.branch(resetId);
+		sm.appendCustomMessageEntry("extension-trigger", "resume after clear", false);
+		sm.appendMessage(evalSnapshot());
+		appendExit(sm, "signal");
 		expect(hasRestorableTurn(sm.getBranch())).toBe(true);
 	});
 

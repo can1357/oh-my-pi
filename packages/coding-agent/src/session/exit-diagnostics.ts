@@ -2,7 +2,7 @@ import { createSyntheticToolResultMessage, type AgentMessage } from "@oh-my-pi/p
 import type { AssistantMessage, ToolResultMessage } from "@oh-my-pi/pi-ai";
 import { type AsyncJobManagerApi, formatAsyncJobLabel } from "../async/job-manager";
 import { EVAL_STATE_CONTEXT_TYPE, isEvalStateContext } from "../eval/state";
-import type { SessionEntry, SessionMessageEntry } from "./session-entries";
+import type { SessionEntry } from "./session-entries";
 import type { SessionManager } from "./session-manager";
 
 export const TOOL_EXECUTION_START_CUSTOM_TYPE = "tool_execution_start";
@@ -192,7 +192,7 @@ function findTailIndex(entries: readonly SessionEntry[]): number {
 	let customPrompt = false;
 	for (let index = entries.length - 1; index >= 0; index--) {
 		const entry = entries[index]!;
-		if (entry.type === "reset_boundary") break;
+		if (entry.type === "reset_boundary") return customPrompt ? snapshotIndex : -1;
 		if (entry.type === "custom_message") {
 			if (entry.customType !== EVAL_STATE_CONTEXT_TYPE && !entry.excludeFromContext) customPrompt = true;
 			continue;
@@ -548,7 +548,7 @@ export function collectPendingToolCalls(entries: readonly SessionEntry[]): Pendi
 			start++;
 			break;
 		}
-		if (entry.type === "message" && (entry as SessionMessageEntry).message.role === "assistant") {
+		if (entry.type === "message" && entry.message.role === "assistant") {
 			break;
 		}
 		start--;

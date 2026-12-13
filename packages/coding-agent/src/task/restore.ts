@@ -34,9 +34,9 @@ import {
 	SESSION_ACTIVATION_CUSTOM_TYPE,
 } from "../session/exit-diagnostics";
 import type { PersistedSessionInit, SessionEntry } from "../session/session-entries";
-import { extractSessionInit } from "../session/session-manager";
+import { extractSessionInit, SessionEntryIndex } from "../session/session-manager";
 import { customSessionStorage } from "../session/session-storage";
-import { collectSubSessions } from "../session/sub-sessions";
+import { collectSubSessions, type SubSession } from "../session/sub-sessions";
 import type { EventBus } from "../utils/event-bus";
 import { runSubagentFollowUpTurn, softRequestBudgetFor } from "./executor";
 import { persistedAgentDefinition, persistedAgentName } from "./persisted-revive";
@@ -128,6 +128,18 @@ function continuingOf(ownerId: string, revivals: readonly Revival[]): Continuing
 	return calls;
 }
 
+/** Resolve the child's journal on its selected leaf, without opening a writer. */
+function activeChildBranch(sub: SubSession): readonly SessionEntry[] {
+	const { entries, leafId } = sub;
+	if (leafId === null) return [];
+	if (entries.at(-1)?.id === leafId && entries.every((entry, i) => entry.parentId === (entries[i - 1]?.id ?? null))) {
+		return entries;
+	}
+	const index = new SessionEntryIndex();
+	index.rebuild(entries);
+	return index.branchView();
+}
+
 /**
  * Every subagent of `session` that its last process left mid-turn and that can go on
  * (see the module docs), parents before their children. None for a session without a file.
@@ -152,14 +164,16 @@ async function findRevivals(session: AgentSession): Promise<Revival[]> {
 	const revivals: Revival[] = [];
 	for (const key of keys) {
 		const sub = subSessions[key]!;
-		if (sub.aborted || !hasRestorableTurn(sub.entries)) continue;
-		const lastMessage = lastMessageTime(sub.entries);
+		if (sub.aborted) continue;
+		const active = activeChildBranch(sub);
+		if (!hasRestorableTurn(active)) continue;
+		const lastMessage = lastMessageTime(active);
 		if (lastMessage === undefined || (lastMessage <= previous.start && !previous.reactivated.has(sub.agentId))) {
 			continue;
 		}
 		const id = sub.agentId;
 		const ref = registry.get(id);
-		const init = extractSessionInit(sub.entries);
+		const init = extractSessionInit(active);
 		const expectedFile = path.resolve(sessionFile.slice(0, -6), `${key}.jsonl`);
 		if (
 			!ref?.sessionFile ||
@@ -172,7 +186,7 @@ async function findRevivals(session: AgentSession): Promise<Revival[]> {
 			logger.debug("Interrupted subagent cannot be revived; not restored", { id });
 			continue;
 		}
-		revivals.push({ id, ref, sessionFile: ref.sessionFile, init, entries: sub.entries });
+		revivals.push({ id, ref, sessionFile: ref.sessionFile, init, entries: active });
 	}
 	return revivals;
 }
