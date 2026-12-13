@@ -129,8 +129,8 @@ it("reconstructs compaction dividers from stored facts and skips bookkeeping del
 	]);
 	expect(rows).toMatchObject([
 		{ kind: "divider", label: "🔦 Spotlighted ❄️ · 800 → 500 tokens" },
-		{ kind: "divider", label: "🫨 Shaken · 200 tokens freed" },
-		{ kind: "divider", label: "🤌 Smolscanned · 900 → 300 tokens · retry needed", detail: "Notes" },
+		{ kind: "divider", label: "📳 Shaken · 200 tokens freed" },
+		{ kind: "divider", label: "🔬 Smolscanned · 900 → 300 tokens · retry needed", detail: "Notes" },
 	]);
 });
 

@@ -54,7 +54,7 @@ describe("idle compaction marker", () => {
 	test("replays the same cold Smolscan with the reader's symbols, not the writer's", () => {
 		const marker = { ...info, method: "smolscan" } satisfies IdleCompactionMarkerInfo;
 		const unicode = new ThemeSymbols({ preset: "unicode", emoji: { vs16Wide: true, bareFits: true } });
-		expect(formatIdleCompactionLabel(marker, unicode)).toBe("🤌 Smolscanned ❄️ · 280K tokens");
+		expect(formatIdleCompactionLabel(marker, unicode)).toBe("🔬 Smolscanned ❄️ · 280K tokens");
 		expect(formatIdleCompactionLabel(marker, new ThemeSymbols({ preset: "nerd" }))).toBe(
 			"󰪽 Smolscanned 󰜗 · 280K tokens",
 		);

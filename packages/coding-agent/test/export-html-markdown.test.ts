@@ -131,7 +131,7 @@ describe("HTML export Markdown", () => {
 			expect(text).toContain("🤝 Handed off");
 			expect(text).toContain("Continue here");
 			expect(text).toContain("🔦 Spotlighted ❄️ · 900 → 500 tokens");
-			expect(text).toContain("🫨 Shaken · while idle · 900 → 500 tokens");
+			expect(text).toContain("📳 Shaken · while idle · 900 → 500 tokens");
 			expect(text).not.toContain("stale label");
 		}
 		expect(document.querySelector("#messages")?.textContent).toContain("Server summary");
