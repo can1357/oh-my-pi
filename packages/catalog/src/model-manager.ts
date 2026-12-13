@@ -73,6 +73,14 @@ export interface ModelManagerOptions<TApi extends Api = Api, TModelsDevPayload =
 	 */
 	dynamicCostAuthoritative?: boolean;
 	/**
+	 * When true, a retained roster's rows are the endpoint's own last answer and
+	 * stay whole across a static catalog upgrade (limits, input, reasoning,
+	 * effort ladder, compat), also for an id the provider migrates
+	 * (`dropCachedModelIdsOnStaticMismatch`). Set for an endpoint whose
+	 * description of each listed model wins over the catalog.
+	 */
+	retainedRowsAuthoritative?: boolean;
+	/**
 	 * When true, a static row's display name wins over the cached or live row
 	 * for the same id, so a model keeps one name before and after discovery.
 	 * Set from the provider's `keep-bundled-names` catalog entry.
@@ -135,6 +143,12 @@ export interface ModelResolutionResult<TApi extends Api = Api> {
 	updatedAt?: number;
 	/** Why the provider's endpoint fetcher threw this call; the models then come from cache, models.dev or bundled data. */
 	fetchError?: string;
+	/**
+	 * True when the endpoint did not answer this call and `models` keep only the
+	 * chat ids of the roster an authoritative fetch last stored in the cache
+	 * (`dynamicModelsAuthoritative`). The result stays `stale`.
+	 */
+	retainedRoster?: boolean;
 }
 
 /**
@@ -408,6 +422,10 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 		(!hasDynamicFetcher || dynamicFetchSucceeded);
 	const authoritativeDynamicFetchSucceeded = dynamicModelsAuthoritative && dynamicFetchSucceeded;
 	const remoteResolutionComplete = authoritativeDynamicFetchSucceeded || allConfiguredRemoteFetchesSucceeded;
+	// The roster an authoritative fetch last stored is the endpoint's last answer.
+	// Like a live answer it sits over the shared catalog, so it is laid on last,
+	// and its limits are the endpoint's even across a catalog upgrade.
+	const retainedRoster = !dynamicFetchSucceeded && isAuthoritativeDynamicCache && usableCachedModels.length > 0;
 	const preparedCacheModels = remoteResolutionComplete
 		? []
 		: prepareCacheModelsForStaticMismatch(
@@ -415,6 +433,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				staticModels,
 				cacheFingerprintMatches,
 				options.dropCachedModelIdsOnStaticMismatch,
+				retainedRoster && (options.retainedRowsAuthoritative ?? false),
 			);
 	const cacheModels = cacheAdditiveStaticModelIds
 		? preparedCacheModels.filter(model => !cacheAdditiveStaticModelIds.has(model.id))
@@ -430,7 +449,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 			dynamicModels.length > 0 &&
 			(dynamicModelsAuthoritative || !hasModelsDevFetcher || modelsDevFetchSucceeded)
 		: modelsDevFetchSucceeded;
-	const mergedWithCache = await mergeCachedModels(staticModels, cacheModels, {
+	const mergedWithCache = await mergeCachedModels(staticModels, retainedRoster ? [] : cacheModels, {
 		authority: mergeAuthority,
 		matchesStatic: cacheFingerprintMatches,
 	});
@@ -446,16 +465,21 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	)
 		? mergeCatalogMetrics(mergedWithModelsDev, catalogMetricsSource)
 		: mergedWithModelsDev;
-	const mergedModels = await mergeDynamicModels(
-		mergedWithCatalogMetrics,
-		dynamicModels,
-		mergeAuthority,
-		fetchedDynamicModels?.explicitKindModels,
-	);
+	const mergedModels = retainedRoster
+		? await mergeCachedModels(mergedWithCatalogMetrics, cacheModels, {
+				authority: mergeAuthority,
+				matchesStatic: cacheFingerprintMatches,
+			})
+		: await mergeDynamicModels(
+				mergedWithCatalogMetrics,
+				dynamicModels,
+				mergeAuthority,
+				fetchedDynamicModels?.explicitKindModels,
+			);
 	const models = collapseBuiltVariants(
 		authoritativeDynamicFetchSucceeded
 			? retainModelIds(mergedModels, dynamicModels)
-			: !dynamicFetchSucceeded && isAuthoritativeDynamicCache && usableCachedModels.length > 0
+			: retainedRoster
 				? retainModelIds(mergedModels, usableCachedModels)
 				: mergedModels,
 	);
@@ -463,18 +487,29 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 	const remoteUpdatedAt = anyRemoteFetchSucceeded ? now() : undefined;
 	if (shouldFetchFromNetwork) {
 		throwIfAborted(signal);
-		if (anyRemoteFetchSucceeded) {
-			await writeModelCacheAsync(
+		const persist = (updatedAt: number, snapshot: readonly Model<TApi>[], authoritative: boolean) =>
+			writeModelCacheAsync(
 				cacheProviderId,
-				remoteUpdatedAt!,
-				models,
-				cacheAuthoritative,
+				updatedAt,
+				snapshot,
+				authoritative,
 				staticFingerprint,
 				dbPath,
 				staticModels,
 				restorableHeaderFallback,
 				signal,
 			);
+		// A retained roster is still the endpoint's last authoritative answer, also
+		// where re-merging it with today's static catalog changed its payload: the
+		// payload keeps that authority (`CacheEntry.payloadAuthoritative`) and only
+		// the freshness side row records the failed refresh.
+		const persistRetained = async (snapshot: readonly Model<TApi>[], storedAt: number, failedAt: number) => {
+			await persist(storedAt, snapshot, true);
+			await persist(failedAt, snapshot, false);
+		};
+		if (anyRemoteFetchSucceeded) {
+			if (retainedRoster) await persistRetained(models, cache!.updatedAt, remoteUpdatedAt!);
+			else await persist(remoteUpdatedAt!, models, cacheAuthoritative);
 		} else {
 			// Remote fetch failed. Re-persist any prior catalog as a
 			// non-authoritative snapshot so stale state stays visible while the
@@ -503,11 +538,13 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 			const latestUsableCacheModels = latestRestoredCache.models.filter(
 				model => !latestRestoredCache.unresolvedModelIds.has(model.id),
 			);
+			const retainsLatestRoster = isAuthoritativeDynamicCache && latestUsableCacheModels.length > 0;
 			const preparedLatestCacheModels = prepareCacheModelsForStaticMismatch(
 				latestUsableCacheModels,
 				staticModels,
 				cacheFingerprintMatches,
 				options.dropCachedModelIdsOnStaticMismatch,
+				retainsLatestRoster && (options.retainedRowsAuthoritative ?? false),
 			);
 			const latestCacheModels = cacheAdditiveStaticModelIds
 				? preparedLatestCacheModels.filter(model => !cacheAdditiveStaticModelIds.has(model.id))
@@ -521,25 +558,17 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				mergeAuthority,
 			);
 			const fallbackSnapshotModels = collapseBuiltVariants(
-				isAuthoritativeDynamicCache && latestUsableCacheModels.length > 0
-					? retainModelIds(mergedFallbackModels, latestUsableCacheModels)
-					: mergedFallbackModels,
+				retainsLatestRoster ? retainModelIds(mergedFallbackModels, latestUsableCacheModels) : mergedFallbackModels,
 			);
 			if (
 				latestRestoredCache.unresolvedModelIds.size === 0 &&
 				(fallbackSnapshotModels.length > 0 || latestCache !== null || cache !== null)
 			) {
-				await writeModelCacheAsync(
-					cacheProviderId,
-					now(),
-					fallbackSnapshotModels,
-					false,
-					staticFingerprint,
-					dbPath,
-					staticModels,
-					restorableHeaderFallback,
-					signal,
-				);
+				if (retainsLatestRoster) {
+					await persistRetained(fallbackSnapshotModels, (latestCache ?? cache)!.updatedAt, now());
+				} else {
+					await persist(now(), fallbackSnapshotModels, false);
+				}
 			}
 		}
 		// A write the signal cancelled stored nothing; the caller has already given up.
@@ -563,6 +592,7 @@ export async function resolveProviderModels<TApi extends Api = Api, TModelsDevPa
 				? { updatedAt: cache.updatedAt }
 				: {}),
 		...(dynamicFetch?.error !== undefined ? { fetchError: dynamicFetch.error } : {}),
+		...(retainedRoster ? { retainedRoster } : {}),
 	};
 }
 
@@ -631,8 +661,13 @@ function prepareCacheModelsForStaticMismatch<TApi extends Api>(
 	staticModels: readonly Model<TApi>[],
 	cacheFingerprintMatches: boolean,
 	ids: readonly string[] | undefined,
+	endpointRoster = false,
 ): readonly Model<TApi>[] {
-	if (models.length === 0 || cacheFingerprintMatches) return models;
+	// A retained roster of an endpoint whose description wins is that endpoint's
+	// last answer: its rows stay whole across a catalog upgrade (limits, input,
+	// reasoning, effort ladder and wire overrides) and merge over the new catalog
+	// row, until the endpoint answers again.
+	if (models.length === 0 || cacheFingerprintMatches || endpointRoster) return models;
 
 	const droppedIds = ids && ids.length > 0 ? new Set(ids) : undefined;
 	const staticIds = staticModels.length > 0 ? new Set(staticModels.map(model => model.id)) : undefined;

@@ -3882,6 +3882,70 @@ describe("AgentSession retry fallback", () => {
 		expect(session.model && formatModelStringWithRouting(session.model)).toBe("openrouter/z-ai/glm-tiered@cerebras");
 	});
 
+	it("updates the active model when the running catalog's hourly refresh re-describes it", async () => {
+		const gateway = "https://gateway.example/v1";
+		const configPath = path.join(h.tempDir.path(), "gateway-models.json");
+		// Built from parts so the repository's secret scan does not read the fixture as a credential.
+		const providers = { anthropic: { baseUrl: gateway, ["api" + "Key"]: "gateway-key" } };
+		await Bun.write(configPath, JSON.stringify({ providers }));
+		let contextLength = 150_000;
+		const fetch: FetchImpl = async input =>
+			String(input).startsWith(gateway)
+				? Response.json({ data: [{ id: "claude-sonnet-4-5", max_input_tokens: contextLength }] })
+				: new Response("", { status: 404 });
+		vi.useFakeTimers();
+		try {
+			const registry = new ModelRegistry(h.authStorage, configPath, { fetch });
+			await registry.refreshProvider("anthropic", "online");
+			const { session } = h.fallback({
+				model: registry.find("anthropic", "claude-sonnet-4-5"),
+				session: { modelRegistry: registry, rebindModelAfterDiscovery: true },
+			});
+			expect(session.model?.contextWindow).toBe(150_000);
+
+			// Every refresh, not only the first one the session waits for at startup.
+			for (const next of [120_000, 100_000]) {
+				contextLength = next;
+				// The wait arms after the hour passes: fake time would fire its own deadline too.
+				vi.advanceTimersByTime(60 * 60 * 1000);
+				await nextSessionEvent(session, "model_changed");
+				expect(session.model?.contextWindow).toBe(next);
+			}
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
+	it("updates the active model when a refresh changes only its default effort or effort lock", async () => {
+		const gateway = "https://gateway.example/v1";
+		const configPath = path.join(h.tempDir.path(), "gateway-thinking-models.json");
+		// Built from parts so the repository's secret scan does not read the fixture as a credential.
+		const providers = { anthropic: { baseUrl: gateway, ["api" + "Key"]: "gateway-key" } };
+		await Bun.write(configPath, JSON.stringify({ providers }));
+		let reasoning: Record<string, unknown> = { supported_efforts: ["low", "high"], default_effort: "low" };
+		const fetch: FetchImpl = async input =>
+			String(input).startsWith(gateway)
+				? Response.json({ data: [{ id: "claude-sonnet-4-5", supported_parameters: ["reasoning"], reasoning }] })
+				: new Response("", { status: 404 });
+		vi.useFakeTimers();
+		try {
+			const registry = new ModelRegistry(h.authStorage, configPath, { fetch });
+			await registry.refreshProvider("anthropic", "online");
+			const { session } = h.fallback({
+				model: registry.find("anthropic", "claude-sonnet-4-5"),
+				session: { modelRegistry: registry, rebindModelAfterDiscovery: true },
+			});
+			expect(session.model?.thinking?.defaultLevel).toBe(Effort.Low);
+
+			reasoning = { supported_efforts: ["low", "high"], default_effort: "high", mandatory: true };
+			vi.advanceTimersByTime(60 * 60 * 1000);
+			await nextSessionEvent(session, "model_changed");
+			expect(session.model?.thinking).toMatchObject({ defaultLevel: Effort.High, requiresEffort: true });
+		} finally {
+			vi.useRealTimers();
+		}
+	});
+
 	it("surfaces deferred unknown chain-key warnings once, with a config_warnings_changed event", () => {
 		const warning = "retry.fallbackChains key references unknown model: nonexistent-provider/nonexistent-model";
 		const chains = { "nonexistent-provider/nonexistent-model": [MINI], [MINI]: [GPT4O] };

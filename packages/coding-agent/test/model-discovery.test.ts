@@ -10,10 +10,11 @@ import { streamOpenAICompletions } from "@oh-my-pi/pi-ai/providers/openai-comple
 import { resolveOpenAIRequestSetup } from "@oh-my-pi/pi-ai/providers/openai-shared";
 import { streamSimple } from "@oh-my-pi/pi-ai/stream";
 import { buildModel } from "@oh-my-pi/pi-catalog/build";
+import * as compatProviders from "@oh-my-pi/pi-catalog/compat/providers";
 import { Effort, STANDARD_EFFORTS } from "@oh-my-pi/pi-catalog/effort";
 import * as bundledReferences from "@oh-my-pi/pi-catalog/identity/bundled";
 import { buildModelReferenceIndex } from "@oh-my-pi/pi-catalog/identity/reference";
-import { writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
+import { readModelCache, writeModelCache } from "@oh-my-pi/pi-catalog/model-cache";
 import { fingerprintStaticModels } from "@oh-my-pi/pi-catalog/model-manager";
 import { getBundledModel, getBundledModels } from "@oh-my-pi/pi-catalog/models";
 import {
@@ -21,7 +22,7 @@ import {
 	resolveModelCacheProviderId,
 	resolveOllamaModelCacheProviderId,
 } from "@oh-my-pi/pi-catalog/provider-models";
-import type { ModelKind, ModelSpec, OpenAICompat } from "@oh-my-pi/pi-catalog/types";
+import { type ModelKind, modelKind, type ModelSpec, type OpenAICompat } from "@oh-my-pi/pi-catalog/types";
 import { CODEX_CLIENT_VERSION } from "@oh-my-pi/pi-catalog/wire/codex";
 import { encodeKiroCredential } from "@oh-my-pi/pi-catalog/wire/kiro";
 import {
@@ -305,6 +306,620 @@ describe("ModelRegistry runtime discovery", () => {
 		],
 	});
 	const requests = (fetch: RoutedFetch) => fetch.calls.map(call => [call.url, call.headers.get("authorization")]);
+
+	describe("a built-in provider at a redirected base URL", () => {
+		const GATEWAY = "https://gateway.example/v1";
+		const OTHER_GATEWAY = "https://other-gateway.example/v1";
+		// Built from parts so the repository's secret scan does not read the fixture as a credential.
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		/** Endpoints whose model list names the given ids and nothing else, keyed by URL prefix. */
+		const listing = (served: Record<string, string[]>) =>
+			routes({
+				"https://catalog.stencil.so/models.json.zstd": {},
+				...Object.fromEntries(
+					Object.entries(served).map(([prefix, ids]) => [`${prefix}*`, { data: ids.map(id => ({ id })) }]),
+				),
+			});
+		const offered = (registry: ModelRegistry, providerId: string) =>
+			registry
+				.getAvailable()
+				.filter(model => model.provider === providerId)
+				.map(model => model.id)
+				.sort();
+
+		test("offers the chat models its endpoint lists, while the vendor's own endpoint keeps the catalog", async () => {
+			// The vendor's endpoint, by default or named outright, keeps the catalog.
+			for (const vendor of [{}, { baseUrl: "https://api.anthropic.com/v1" }]) {
+				writeRawModelsJson({ anthropic: { ...vendor, ...credentials } });
+				const direct = newRegistry(listing({ [ANTHROPIC_API]: ["claude-sonnet-4-5"] }));
+				await direct.refreshProvider("anthropic", "online");
+				expect(offered(direct, "anthropic")).toContain("claude-opus-4-5");
+			}
+
+			rewriteModelsJson({ anthropic: { baseUrl: GATEWAY, ...credentials } });
+			const redirected = newRegistry(listing({ [GATEWAY]: ["claude-sonnet-4-5"] }));
+			await redirected.refreshProvider("anthropic", "online");
+			expect(offered(redirected, "anthropic")).toEqual(["claude-sonnet-4-5"]);
+			// A listed id the endpoint describes no further keeps the catalog's metadata.
+			const listed = redirected.find("anthropic", "claude-sonnet-4-5");
+			expect(listed?.contextWindow).toBe(getBundledModel("anthropic", "claude-sonnet-4-5")?.contextWindow);
+		});
+
+		test("a model declared under the provider stays offered though its endpoint did not list it", async () => {
+			writeRawModelsJson({
+				anthropic: {
+					baseUrl: GATEWAY,
+					api: "anthropic-messages",
+					...credentials,
+					models: [{ id: "claude-declared-4172" }],
+				},
+			});
+			const registry = newRegistry(listing({ [GATEWAY]: ["claude-sonnet-4-5"] }));
+			await registry.refreshProvider("anthropic", "online");
+			expect(offered(registry, "anthropic")).toEqual(["claude-declared-4172", "claude-sonnet-4-5"]);
+		});
+
+		test("a catalog model its endpoint did not list is not offered, but its exact selector still reaches that endpoint", async () => {
+			writeRawModelsJson({ anthropic: { baseUrl: GATEWAY, ...credentials } });
+			const registry = newRegistry(listing({ [GATEWAY]: ["claude-sonnet-4-5"] }));
+			await registry.refreshProvider("anthropic", "online");
+			expect(offered(registry, "anthropic")).not.toContain("claude-opus-4-5");
+			// A person may still name it and a saved session still resumes on it; the
+			// endpoint gives its own answer instead of a fallback to another provider.
+			expect(registry.find("anthropic", "claude-opus-4-5")?.baseUrl).toStartWith("https://gateway.example");
+		});
+
+		test("reading the whole catalog before discovery lands keeps an unlisted selector resolvable", async () => {
+			writeRawModelsJson({ anthropic: { baseUrl: GATEWAY, ...credentials } });
+			const registry = newRegistry(listing({ [GATEWAY]: ["claude-sonnet-4-5"] }));
+			// A full snapshot sends the landing through its whole-catalog branch.
+			expect(registry.getAll().some(model => model.id === "claude-opus-4-5")).toBe(true);
+			await registry.refreshProvider("anthropic", "online");
+			expect(offered(registry, "anthropic")).toEqual(["claude-sonnet-4-5"]);
+			expect(registry.find("anthropic", "claude-opus-4-5")).toBeDefined();
+		});
+
+		test("offers an id the catalog lacks, and keeps the rows of other kinds", async () => {
+			writeRawModelsJson({ openai: { baseUrl: GATEWAY, ...credentials } });
+			const registry = newRegistry(listing({ [GATEWAY]: ["gpt-not-in-any-catalog-4172"] }));
+			await registry.refreshProvider("openai", "online");
+			expect(offered(registry, "openai")).toEqual(["gpt-not-in-any-catalog-4172"]);
+			// A chat model list does not speak for embedding, image or speech rows.
+			const otherKinds = registry
+				.getAvailable("all")
+				.filter(model => model.provider === "openai" && modelKind(model) !== "chat")
+				.map(model => model.id);
+			expect(otherKinds).toContain("text-embedding-3-small");
+		});
+
+		test("does not offer an authored seed its endpoint did not list", async () => {
+			// A seed describes a model the vendor serves before the bundled catalog carries it.
+			const original = compatProviders.seedModels;
+			const seeded: readonly ModelSpec[] = [
+				{ ...original("openai")[0], id: "gpt-seeded-4172", name: "GPT Seeded 4172" },
+			];
+			vi.spyOn(compatProviders, "seedModels").mockImplementation(((providerId: string) =>
+				providerId === "openai" ? seeded : original(providerId)) as typeof original);
+			// At the vendor's endpoint the seed is offered, so the spy reaches discovery.
+			writeRawModelsJson({ openai: { ...credentials } });
+			const direct = newRegistry(listing({ "https://api.openai.com/": ["gpt-not-in-any-catalog-4172"] }));
+			await direct.refreshProvider("openai", "online");
+			expect(offered(direct, "openai")).toContain("gpt-seeded-4172");
+
+			rewriteModelsJson({ openai: { baseUrl: GATEWAY, ...credentials } });
+			const redirected = newRegistry(listing({ [GATEWAY]: ["gpt-not-in-any-catalog-4172"] }));
+			await redirected.refreshProvider("openai", "online");
+			expect(offered(redirected, "openai")).toEqual(["gpt-not-in-any-catalog-4172"]);
+		});
+
+		test("a restart reads the roster its own endpoint listed, never another endpoint's", async () => {
+			writeRawModelsJson({ anthropic: { baseUrl: GATEWAY, ...credentials } });
+			await newRegistry(listing({ [GATEWAY]: ["claude-sonnet-4-5"] })).refreshProvider("anthropic", "online");
+			// The next start reads the cache and sends no request; a saved session on
+			// an unlisted model still resolves.
+			const restarted = newRegistry(offline);
+			expect(offered(restarted, "anthropic")).toEqual(["claude-sonnet-4-5"]);
+			expect(restarted.find("anthropic", "claude-opus-4-5")).toBeDefined();
+
+			// Another endpoint inside the cache lifetime is asked for its own list.
+			rewriteModelsJson({ anthropic: { baseUrl: OTHER_GATEWAY, ...credentials } });
+			const moved = newRegistry(listing({ [OTHER_GATEWAY]: ["claude-opus-4-5"] }));
+			await moved.refreshProvider("anthropic", "online-if-uncached");
+			expect(offered(moved, "anthropic")).toEqual(["claude-opus-4-5"]);
+		});
+
+		test("an endpoint that has not answered leaves the catalog offered, as before", async () => {
+			writeRawModelsJson({ anthropic: { baseUrl: GATEWAY, ...credentials } });
+			const registry = newRegistry(routes({ "https://catalog.stencil.so/models.json.zstd": {} }));
+			await registry.refreshProvider("anthropic", "online");
+			expect(offered(registry, "anthropic")).toContain("claude-opus-4-5");
+		});
+
+		test("a failed refresh after a listed roster keeps offering that roster, also after a restart", async () => {
+			writeRawModelsJson({ anthropic: { baseUrl: GATEWAY, ...credentials } });
+			let listUp = true;
+			const gateway = routes({
+				"https://catalog.stencil.so/models.json.zstd": {},
+				[`${GATEWAY}*`]: () =>
+					listUp ? { data: [{ id: "claude-sonnet-4-5" }] } : new Response("unavailable", { status: 503 }),
+			});
+			const registry = newRegistry(gateway);
+			await registry.refreshProvider("anthropic", "online");
+			expect(offered(registry, "anthropic")).toEqual(["claude-sonnet-4-5"]);
+
+			// The list goes down: the running session keeps the roster its endpoint last gave.
+			listUp = false;
+			await registry.refreshProvider("anthropic", "online");
+			expect(gateway.to(GATEWAY).length).toBe(2);
+			expect(offered(registry, "anthropic")).toEqual(["claude-sonnet-4-5"]);
+
+			// A restart while the list is still down offers the same roster from the cache,
+			// before and after its own failed refresh.
+			const restarted = newRegistry(gateway);
+			expect(offered(restarted, "anthropic")).toEqual(["claude-sonnet-4-5"]);
+			await restarted.refreshProvider("anthropic", "online");
+			expect(gateway.to(GATEWAY).length).toBe(3);
+			expect(offered(restarted, "anthropic")).toEqual(["claude-sonnet-4-5"]);
+		});
+
+		test("a runtime change of endpoint or key drops the old endpoint's roster at once", async () => {
+			const rotated = { ["api" + "Key"]: "rotated-key" };
+			// Composed lazily, and composed whole by an earlier full read.
+			for (const fullSnapshot of [false, true]) {
+				writeRawModelsJson({ anthropic: { baseUrl: GATEWAY, ...credentials } });
+				const registry = newRegistry(
+					listing({ [GATEWAY]: ["claude-sonnet-4-5"], [OTHER_GATEWAY]: ["claude-gateway-only-4172"] }),
+				);
+				if (fullSnapshot) registry.getAll();
+				await registry.refreshProvider("anthropic", "online");
+				expect(offered(registry, "anthropic")).toEqual(["claude-sonnet-4-5"]);
+
+				// Until the new endpoint answers, the catalog is offered, never the old endpoint's list.
+				registry.registerProvider("anthropic", { baseUrl: OTHER_GATEWAY });
+				expect(offered(registry, "anthropic")).toContain("claude-opus-4-5");
+				await registry.refreshProvider("anthropic", "online");
+				expect(offered(registry, "anthropic")).toEqual(["claude-gateway-only-4172"]);
+
+				// Another key at the same endpoint may see another list.
+				registry.registerProvider("anthropic", { ...rotated });
+				expect(offered(registry, "anthropic")).toContain("claude-opus-4-5");
+				expect(offered(registry, "anthropic")).not.toContain("claude-gateway-only-4172");
+			}
+		});
+
+		test("a discovery still in flight when the endpoint changes does not land the old endpoint's list", async () => {
+			writeRawModelsJson({ anthropic: { baseUrl: GATEWAY, ...credentials } });
+			const started = Promise.withResolvers<void>();
+			const held = Promise.withResolvers<void>();
+			const fetch = routes({
+				"https://catalog.stencil.so/models.json.zstd": {},
+				[`${GATEWAY}*`]: async () => {
+					started.resolve();
+					await held.promise;
+					return { data: [{ id: "claude-old-endpoint-4172" }] };
+				},
+			});
+			const registry = newRegistry(fetch);
+			const inFlight = registry.refreshProvider("anthropic", "online");
+			await started.promise;
+			registry.registerProvider("anthropic", { baseUrl: OTHER_GATEWAY });
+			held.resolve();
+			await inFlight;
+			expect(offered(registry, "anthropic")).not.toContain("claude-old-endpoint-4172");
+			expect(offered(registry, "anthropic")).toContain("claude-opus-4-5");
+		});
+
+		test("an answer that waits for another provider's discovery lands nothing once its endpoint changed", async () => {
+			writeRawModelsJson({
+				anthropic: { baseUrl: GATEWAY, ...credentials },
+				openai: { baseUrl: OTHER_GATEWAY, ...credentials },
+			});
+			const held = Promise.withResolvers<void>();
+			const fetch = routes({
+				"https://catalog.stencil.so/models.json.zstd": {},
+				[`${GATEWAY}*`]: { data: [{ id: "claude-old-endpoint-4172" }] },
+				[`${OTHER_GATEWAY}*`]: async () => {
+					await held.promise;
+					return { data: [{ id: "gpt-5" }] };
+				},
+			});
+			const registry = newRegistry(fetch);
+			const pass = registry.refreshDiscoverableProviders(["anthropic", "openai"], "online");
+			// Anthropic's own discovery finishes while OpenAI's holds the pass open.
+			while (registry.getProviderDiscoveryState("anthropic")?.source !== "provider") {
+				const turn = Promise.withResolvers<void>();
+				setImmediate(turn.resolve);
+				await turn.promise;
+			}
+			registry.registerProvider("anthropic", { baseUrl: "https://moved.example/v1" });
+			held.resolve();
+			await pass;
+			expect(offered(registry, "anthropic")).not.toContain("claude-old-endpoint-4172");
+		});
+
+		test("a provider whose discovery declares its own authority keeps its own cache namespace", async () => {
+			// TypeSafe's keyed manager is authoritative already, under its own rules.
+			writeRawModelsJson({ typesafe: { baseUrl: GATEWAY, ...credentials } });
+			const card = { name: "jev-gateway-4172", description: "Gateway judge", release_date: "2026-12-01" };
+			const fetch = routes({
+				"https://catalog.stencil.so/models.json.zstd": {},
+				[`${GATEWAY}*`]: { models: [card] },
+			});
+			await newRegistry(fetch).refreshProvider("typesafe", "online");
+			expect(fetch.to(GATEWAY).length).toBe(1);
+			const stored = readModelCache("typesafe", 3_600_000, Date.now, cacheDbPath);
+			expect(stored?.models.map(model => model.id)).toContain("jev-gateway-4172");
+		});
+
+		test("a redirected Google provider lists its endpoint's native Gemini models", async () => {
+			const gemini = (...ids: string[]) => ({
+				models: ids.map(id => ({ name: `models/${id}`, supportedGenerationMethods: ["generateContent"] })),
+			});
+			writeRawModelsJson({ google: { baseUrl: GATEWAY, ...credentials } });
+			const fetch = routes({
+				"https://catalog.stencil.so/models.json.zstd": {},
+				"https://generativelanguage.googleapis.com/*": gemini("gemini-vendor-only-4172"),
+				[`${GATEWAY}/models*`]: gemini("gemini-2.5-pro", "gemini-gateway-only-4172"),
+			});
+			const registry = newRegistry(fetch);
+			await registry.refreshProvider("google", "online");
+			// The native Gemini list, asked of the configured endpoint, never of the vendor.
+			expect(fetch.to("https://generativelanguage.googleapis.com/")).toEqual([]);
+			expect(offered(registry, "google")).toEqual(["gemini-2.5-pro", "gemini-gateway-only-4172"]);
+			expect(registry.find("google", "gemini-gateway-only-4172")?.api).toBe("google-generative-ai");
+		});
+
+		describe("the endpoint's description of a listed model wins over the catalog, field by field", () => {
+			/** The fields R8 names, as the registry composed them. */
+			const described = (registry: ModelRegistry, providerId: string, id: string) => {
+				const model = registry.find(providerId, id);
+				return {
+					contextWindow: model?.contextWindow,
+					maxTokens: model?.maxTokens,
+					input: model?.input,
+					reasoning: model?.reasoning,
+					efforts: model?.thinking?.efforts,
+					mode: model?.thinking?.mode,
+				};
+			};
+			const catalog = (providerId: string, id: string) => {
+				const model = getBundledModel(providerId as Parameters<typeof getBundledModel>[0], id as never);
+				return {
+					contextWindow: model?.contextWindow,
+					maxTokens: model?.maxTokens,
+					input: model?.input,
+					reasoning: model?.reasoning,
+					efforts: model?.thinking?.efforts,
+					mode: model?.thinking?.mode,
+				};
+			};
+
+			test("Anthropic-shaped rows, while the vendor's own endpoint keeps the catalog", async () => {
+				const rows = {
+					data: [
+						// Smaller limits, text only, no reasoning.
+						{
+							id: "claude-sonnet-4-5",
+							max_input_tokens: 150_000,
+							max_tokens: 9_000,
+							architecture: { input_modalities: ["text"] },
+							supported_parameters: ["tools"],
+						},
+						// A narrower effort ladder.
+						{
+							id: "claude-opus-4-5",
+							supported_parameters: ["tools", "reasoning"],
+							reasoning: { supported_efforts: ["low", "high"] },
+						},
+						// Described no further.
+						{ id: "claude-haiku-4-5" },
+					],
+				};
+				const fetch = () =>
+					routes({
+						"https://catalog.stencil.so/models.json.zstd": {},
+						[`${ANTHROPIC_API}*`]: rows,
+						[`${GATEWAY}*`]: rows,
+					});
+				writeRawModelsJson({ anthropic: { ...credentials } });
+				const direct = newRegistry(fetch());
+				await direct.refreshProvider("anthropic", "online");
+				expect(described(direct, "anthropic", "claude-sonnet-4-5")).toEqual(
+					catalog("anthropic", "claude-sonnet-4-5"),
+				);
+
+				rewriteModelsJson({ anthropic: { baseUrl: GATEWAY, ...credentials } });
+				const registry = newRegistry(fetch());
+				await registry.refreshProvider("anthropic", "online");
+				expect(described(registry, "anthropic", "claude-sonnet-4-5")).toEqual({
+					contextWindow: 150_000,
+					maxTokens: 9_000,
+					input: ["text"],
+					reasoning: false,
+					efforts: undefined,
+					mode: undefined,
+				});
+				expect(described(registry, "anthropic", "claude-opus-4-5")).toEqual({
+					...catalog("anthropic", "claude-opus-4-5"),
+					efforts: [Effort.Low, Effort.High],
+				});
+				expect(described(registry, "anthropic", "claude-haiku-4-5")).toEqual(
+					catalog("anthropic", "claude-haiku-4-5"),
+				);
+			});
+
+			test("OpenAI-shaped rows", async () => {
+				writeRawModelsJson({ openai: { baseUrl: GATEWAY, ...credentials } });
+				const registry = newRegistry(
+					routes({
+						"https://catalog.stencil.so/models.json.zstd": {},
+						[`${GATEWAY}*`]: {
+							data: [
+								{
+									id: "gpt-5",
+									context_length: 100_000,
+									max_completion_tokens: 5_000,
+									architecture: { input_modalities: ["text"] },
+									supported_parameters: ["tools"],
+								},
+								{
+									id: "gpt-5-mini",
+									supported_parameters: ["reasoning"],
+									reasoning: { supported_efforts: ["low"] },
+								},
+								// OpenRouter's output cap and a top-level modality list are read too.
+								{ id: "gpt-4.1", top_provider: { max_completion_tokens: 4_000 }, input_modalities: ["text"] },
+								{ id: "gpt-5.1" },
+							],
+						},
+					}),
+				);
+				await registry.refreshProvider("openai", "online");
+				expect(described(registry, "openai", "gpt-5")).toEqual({
+					contextWindow: 100_000,
+					maxTokens: 5_000,
+					input: ["text"],
+					reasoning: false,
+					efforts: undefined,
+					mode: undefined,
+				});
+				expect(described(registry, "openai", "gpt-5-mini")).toEqual({
+					...catalog("openai", "gpt-5-mini"),
+					efforts: [Effort.Low],
+				});
+				expect(described(registry, "openai", "gpt-4.1")).toEqual({
+					...catalog("openai", "gpt-4.1"),
+					maxTokens: 4_000,
+					input: ["text"],
+				});
+				expect(described(registry, "openai", "gpt-5.1")).toEqual(catalog("openai", "gpt-5.1"));
+			});
+
+			test("a provider on the shared OpenAI-compatible mapper (xAI)", async () => {
+				writeRawModelsJson({ xai: { baseUrl: GATEWAY, ...credentials } });
+				const registry = newRegistry(
+					routes({
+						"https://catalog.stencil.so/models.json.zstd": {},
+						[`${GATEWAY}*`]: {
+							data: [
+								{
+									id: "grok-4-1-fast",
+									context_length: 90_000,
+									max_completion_tokens: 900,
+									architecture: { input_modalities: ["text"] },
+									supports_reasoning: false,
+								},
+							],
+						},
+					}),
+				);
+				await registry.refreshProvider("xai", "online");
+				expect(described(registry, "xai", "grok-4-1-fast")).toEqual({
+					contextWindow: 90_000,
+					maxTokens: 900,
+					input: ["text"],
+					reasoning: false,
+					efforts: undefined,
+					mode: undefined,
+				});
+			});
+
+			test("native Gemini rows", async () => {
+				const methods = ["generateContent"];
+				writeRawModelsJson({ google: { baseUrl: GATEWAY, ...credentials } });
+				const registry = newRegistry(
+					routes({
+						"https://catalog.stencil.so/models.json.zstd": {},
+						[`${GATEWAY}/models*`]: {
+							models: [
+								{
+									name: "models/gemini-2.5-pro",
+									supportedGenerationMethods: methods,
+									inputTokenLimit: 100_000,
+									outputTokenLimit: 7_000,
+									architecture: { input_modalities: ["text"] },
+									supported_parameters: ["reasoning"],
+									reasoning: { supported_efforts: ["low", "high"] },
+								},
+								{ name: "models/gemini-2.5-flash", supportedGenerationMethods: methods },
+							],
+						},
+					}),
+				);
+				await registry.refreshProvider("google", "online");
+				expect(described(registry, "google", "gemini-2.5-pro")).toEqual({
+					...catalog("google", "gemini-2.5-pro"),
+					contextWindow: 100_000,
+					maxTokens: 7_000,
+					input: ["text"],
+					efforts: [Effort.Low, Effort.High],
+				});
+				// What the row leaves out of its ladder stays the catalog's: the mandatory lock and the budgets.
+				const {
+					efforts: _efforts,
+					defaultLevel: _default,
+					...details
+				} = getBundledModel("google", "gemini-2.5-pro")?.thinking ?? {};
+				expect(registry.find("google", "gemini-2.5-pro")?.thinking).toMatchObject(details);
+				expect(described(registry, "google", "gemini-2.5-flash")).toEqual(catalog("google", "gemini-2.5-flash"));
+			});
+		});
+
+		test("a running registry follows its endpoint's list and descriptions one hour after a refresh", async () => {
+			const HOUR = 60 * 60 * 1000;
+			writeRawModelsJson({ anthropic: { baseUrl: GATEWAY, ...credentials } });
+			let rows: Json[] = [{ id: "claude-sonnet-4-5" }];
+			const fetch = routes({
+				"https://catalog.stencil.so/models.json.zstd": {},
+				[`${GATEWAY}*`]: () => ({ data: rows }),
+			});
+			vi.useFakeTimers();
+			try {
+				const registry = newRegistry(fetch);
+				await registry.refreshProvider("anthropic", "online");
+				expect(offered(registry, "anthropic")).toEqual(["claude-sonnet-4-5"]);
+
+				rows = [{ id: "claude-sonnet-4-5", max_input_tokens: 150_000 }, { id: "claude-opus-4-5" }];
+				vi.advanceTimersByTime(HOUR - 1);
+				await registry.awaitBackgroundRefresh();
+				expect(fetch.to(GATEWAY).length).toBe(1);
+
+				vi.advanceTimersByTime(1);
+				await registry.awaitBackgroundRefresh();
+				expect(fetch.to(GATEWAY).length).toBe(2);
+				expect(offered(registry, "anthropic")).toEqual(["claude-opus-4-5", "claude-sonnet-4-5"]);
+				expect(registry.find("anthropic", "claude-sonnet-4-5")?.contextWindow).toBe(150_000);
+			} finally {
+				vi.useRealTimers();
+			}
+		});
+	});
+
+	describe("a models.yml entry with a vendor protocol, a base URL and no list", () => {
+		const ROOT = "https://gateway.example/acct";
+		// Built from parts so the repository's secret scan does not read the fixture as a credential.
+		const credentials = { ["api" + "Key"]: "gateway-key" };
+		const listed = (registry: ModelRegistry, providerId: string) =>
+			registry
+				.getAvailable()
+				.filter(model => model.provider === providerId)
+				.map(model => model.id)
+				.sort();
+
+		test("an anthropic-messages entry lists its endpoint's Anthropic models, described by the endpoint over the catalog", async () => {
+			writeRawModelsJson({
+				"claude-team": { api: "anthropic-messages", baseUrl: `${ROOT}/claude`, ...credentials },
+			});
+			const fetch = routes({
+				[`${ROOT}/claude/v1/models`]: { data: [{ id: "claude-sonnet-4-5", max_input_tokens: 150_000 }] },
+			});
+			const registry = newRegistry(fetch);
+			await registry.refreshProvider("claude-team", "online");
+			// Anthropic's own list API, with Anthropic's own key header.
+			const [call] = fetch.to(`${ROOT}/claude/v1/models`);
+			expect(call?.headers.get("x-api-key")).toBe("gateway-key");
+			expect(call?.headers.get("anthropic-version")).toBeTruthy();
+			expect(listed(registry, "claude-team")).toEqual(["claude-sonnet-4-5"]);
+			const model = registry.find("claude-team", "claude-sonnet-4-5");
+			expect(model?.api).toBe("anthropic-messages");
+			expect(model?.contextWindow).toBe(150_000);
+			expect(model?.maxTokens).toBe(getBundledModel("anthropic", "claude-sonnet-4-5")?.maxTokens);
+		});
+
+		test("an OpenAI-protocol entry lists its endpoint's models, described by the endpoint over the catalog", async () => {
+			for (const api of ["openai-responses", "openai-completions"] as const) {
+				const name = `team-${api}`;
+				writeRawModelsJson({ [name]: { api, baseUrl: `${ROOT}/${name}/v1`, ...credentials } });
+				const fetch = routes({
+					[`${ROOT}/${name}/v1/models`]: { data: [{ id: "gpt-5", context_length: 300_000 }] },
+				});
+				const registry = newRegistry(fetch);
+				await registry.refreshProvider(name, "online");
+				expect(fetch.to(`${ROOT}/${name}/v1/models`)[0]?.headers.get("authorization")).toBe("Bearer gateway-key");
+				expect(listed(registry, name)).toEqual(["gpt-5"]);
+				const model = registry.find(name, "gpt-5");
+				expect(model?.api).toBe(api);
+				expect(model?.contextWindow).toBe(300_000);
+				expect(model?.maxTokens).toBe(getBundledModel("openai", "gpt-5")?.maxTokens);
+			}
+		});
+
+		test("a google-generative-ai entry lists its endpoint's native Gemini models", async () => {
+			writeRawModelsJson({ gem: { api: "google-generative-ai", baseUrl: `${ROOT}/gem/v1beta`, ...credentials } });
+			const fetch = routes({
+				[`${ROOT}/gem/v1beta/models*`]: {
+					models: [
+						{
+							name: "models/gemini-2.5-pro",
+							supportedGenerationMethods: ["generateContent"],
+							inputTokenLimit: 100_000,
+							architecture: { input_modalities: ["text"] },
+						},
+					],
+				},
+			});
+			const registry = newRegistry(fetch);
+			await registry.refreshProvider("gem", "online");
+			expect(listed(registry, "gem")).toEqual(["gemini-2.5-pro"]);
+			const model = registry.find("gem", "gemini-2.5-pro");
+			expect(model?.api).toBe("google-generative-ai");
+			expect(model?.contextWindow).toBe(100_000);
+			expect(model?.input).toEqual(["text"]);
+			expect(model?.maxTokens).toBe(getBundledModel("google", "gemini-2.5-pro")?.maxTokens);
+		});
+
+		test("an OpenAI-protocol entry asks {baseUrl}/models as written, without adding /v1", async () => {
+			writeRawModelsJson({ plain: { api: "openai-completions", baseUrl: `${ROOT}/plain`, ...credentials } });
+			const fetch = routes({ [`${ROOT}/plain/models`]: { data: [{ id: "gpt-5" }] } });
+			const registry = newRegistry(fetch);
+			await registry.refreshProvider("plain", "online");
+			expect(fetch.calls.map(call => call.url)).toEqual([`${ROOT}/plain/models`]);
+			expect(listed(registry, "plain")).toEqual(["gpt-5"]);
+		});
+
+		test("an endpoint's output cap never exceeds the context window it gives", async () => {
+			writeRawModelsJson({ capped: { api: "openai-responses", baseUrl: `${ROOT}/capped/v1`, ...credentials } });
+			const fetch = routes({
+				[`${ROOT}/capped/v1/models`]: {
+					data: [{ id: "gpt-5", context_length: 1_000, max_completion_tokens: 5_000 }],
+				},
+			});
+			const registry = newRegistry(fetch);
+			await registry.refreshProvider("capped", "online");
+			expect(registry.find("capped", "gpt-5")?.maxTokens).toBe(1_000);
+		});
+
+		test("entries that declare models or discovery do not change", async () => {
+			writeRawModelsJson({
+				declared: {
+					api: "anthropic-messages",
+					baseUrl: `${ROOT}/declared`,
+					...credentials,
+					models: [{ id: "declared-4172" }],
+				},
+				listing: {
+					api: "anthropic-messages",
+					baseUrl: `${ROOT}/listing`,
+					...credentials,
+					discovery: { type: "openai-models-list" },
+				},
+			});
+			const fetch = routes({
+				[`${ROOT}/declared/*`]: { data: [{ id: "claude-sonnet-4-5" }] },
+				[`${ROOT}/listing/v1/models`]: { data: [{ id: "claude-sonnet-4-5", max_input_tokens: 150_000 }] },
+			});
+			const registry = newRegistry(fetch);
+			await registry.refreshProvider("declared", "online");
+			await registry.refreshProvider("listing", "online");
+			expect(fetch.to(`${ROOT}/declared/`)).toEqual([]);
+			expect(listed(registry, "declared")).toEqual(["declared-4172"]);
+			// A `discovery:` entry keeps its bearer and its own reading of the row.
+			const [call] = fetch.to(`${ROOT}/listing/v1/models`);
+			expect(call?.headers.get("authorization")).toBe("Bearer gateway-key");
+			expect(call?.headers.get("x-api-key")).toBeNull();
+			expect(registry.find("listing", "claude-sonnet-4-5")?.contextWindow).not.toBe(150_000);
+		});
+	});
 
 	test("a Vertex row whose address no variable fills is not offered", () => {
 		// A partner-model row on Vertex carries its address as a template. The
