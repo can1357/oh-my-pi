@@ -30,6 +30,28 @@ const usageFetch = fakeFetch(async (input, init) => {
 	return Response.json({ error: { message: `invalid key: ${authorization}` } }, { status: 401 });
 });
 
+/** A chat completion that failed the way a provider reports a rejected key. */
+function failedCompletion(errorMessage: string): ai.AssistantMessage {
+	return {
+		role: "assistant",
+		content: [],
+		api: "openai-responses",
+		provider: "openai",
+		model: "gpt-probe",
+		usage: {
+			input: 0,
+			output: 0,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 0,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		},
+		stopReason: "error",
+		errorMessage,
+		timestamp: Date.now(),
+	};
+}
+
 async function seedPool(storage: ai.AuthStorage): Promise<void> {
 	await storage.credentials.set("anthropic", oauthCredential("claude-ok", { email: "ok@example.test" }));
 	await storage.credentials.set("opencode-go", [
@@ -123,11 +145,7 @@ describe("omp usage check", () => {
 	it("--strict fails a credential whose chat probe fails and skips one without a probe model", async () => {
 		const { text, rows, exitCode } = await check(
 			async storage => {
-				vi.spyOn(ai, "completeSimple").mockResolvedValue({
-					stopReason: "error",
-					errorMessage: "401 invalid key",
-					content: [],
-				} as never);
+				vi.spyOn(ai, "completeSimple").mockResolvedValue(failedCompletion("401 invalid key"));
 				await storage.credentials.set("openai", { type: "api_key", key: "sk-openai" });
 				await storage.credentials.set("stub-custom", { type: "api_key", key: "sk-custom" });
 			},
