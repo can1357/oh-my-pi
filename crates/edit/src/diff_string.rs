@@ -721,33 +721,32 @@ fn parse_compact_diff_line(line: &str) -> Option<ParsedCompactDiffLine<'_>> {
 	Some(ParsedCompactDiffLine { kind, line_number, content: &body[separator + 1..] })
 }
 
-fn append_added_run(output: &mut Vec<String>, run: &[String], edge_lines: usize) {
-	if run.is_empty() {
-		return;
-	}
-	let collapse_threshold = edge_lines * 2 + 1;
-	if run.len() <= collapse_threshold {
-		for line in run {
-			append_preview_line(output, line);
-		}
-		return;
-	}
-	for line in &run[..edge_lines] {
-		append_preview_line(output, line);
-	}
-	append_preview_line(output, PREVIEW_ELISION_MARKER);
-	for line in &run[run.len() - edge_lines..] {
-		append_preview_line(output, line);
+fn append_added_run(
+	output: &mut Vec<String>,
+	run: &[ParsedCompactDiffLine<'_>],
+	edge_lines: usize,
+) {
+	let render = |row: &ParsedCompactDiffLine<'_>| format!("{}:{}", row.line_number, row.content);
+	if run.len() <= edge_lines * 2 + 1 {
+		output.extend(run.iter().map(render));
+	} else {
+		output.extend(run[..edge_lines].iter().map(render));
+		append_preview_line(output, PREVIEW_ELISION_MARKER);
+		output.extend(run[run.len() - edge_lines..].iter().map(render));
 	}
 }
 
 /// Build a compact current-file preview from numbered diff rows.
 pub fn build_compact_diff_preview(diff: &str, options: &CompactDiffOptions) -> CompactDiffPreview {
-	let lines = if diff.is_empty() {
-		Vec::new()
-	} else {
-		diff.split('\n').collect::<Vec<_>>()
-	};
+	build_edit_preview(diff, options, None)
+}
+
+/// Only omit context the reader already has at its current line number.
+pub(crate) fn build_edit_preview(
+	diff: &str,
+	options: &CompactDiffOptions,
+	known: Option<&BTreeSet<u32>>,
+) -> CompactDiffPreview {
 	let added_run_context = options
 		.max_added_run_context
 		.or(options.max_unchanged_run)
@@ -758,7 +757,7 @@ pub fn build_compact_diff_preview(diff: &str, options: &CompactDiffOptions) -> C
 	let mut formatted = Vec::new();
 	let mut added_run = Vec::new();
 
-	for line in lines {
+	for line in diff.split('\n') {
 		let Some(parsed) = parse_compact_diff_line(line) else {
 			append_added_run(&mut formatted, &added_run, added_run_context);
 			added_run.clear();
@@ -768,7 +767,7 @@ pub fn build_compact_diff_preview(diff: &str, options: &CompactDiffOptions) -> C
 		match parsed.kind {
 			DiffPrefix::Added => {
 				added_lines += 1;
-				added_run.push(format!("{}:{}", parsed.line_number, parsed.content));
+				added_run.push(parsed);
 			},
 			DiffPrefix::Removed => {
 				append_added_run(&mut formatted, &added_run, added_run_context);
@@ -778,10 +777,18 @@ pub fn build_compact_diff_preview(diff: &str, options: &CompactDiffOptions) -> C
 			DiffPrefix::Context => {
 				append_added_run(&mut formatted, &added_run, added_run_context);
 				added_run.clear();
+				if added_lines == removed_lines
+					&& let Some(known) = known
+					&& let Ok(number) = u32::try_from(parsed.line_number)
+					&& known.contains(&number)
+				{
+					append_preview_line(&mut formatted, PREVIEW_ELISION_MARKER);
+					continue;
+				}
 				let new_line_number = parsed.line_number
 					+ i64::try_from(added_lines).unwrap_or(i64::MAX)
 					- i64::try_from(removed_lines).unwrap_or(i64::MAX);
-				append_preview_line(&mut formatted, &format!("{new_line_number}:{}", parsed.content));
+				formatted.push(format!("{new_line_number}:{}", parsed.content));
 			},
 		}
 	}

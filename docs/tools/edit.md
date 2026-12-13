@@ -56,7 +56,7 @@ Each section edits one existing file and MUST copy the four-uppercase-hex snapsh
 
 ```text
 [src/example.ts#1A2B]
-PUT 4.=4:
+PUT 4:
 +const value = 2;
 ```
 
@@ -66,7 +66,7 @@ When an edit lands in another Git worktree of the same repository, the result na
 
 ## Canonical patch language
 
-All line numbers refer to the original tagged snapshot, not to earlier hunks in the same call.
+All line numbers refer to the original tagged snapshot, not to earlier hunks in the same call. Use `PUT N:` or `CUT N` for one line. `N.=N` still works, including in named register operations.
 
 | Form                                             | Effect                                                                                                                                                    |
 | ------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -135,7 +135,7 @@ Rename after editing:
 ```text
 *** Begin Patch
 [greet.py#A1B2]
-PUT 5.=5:
+PUT 5:
 +greet("team")
 MV lib/welcome.py
 *** End Patch
@@ -195,7 +195,7 @@ the first filesystem write; a later invalid section leaves all files unchanged.
 
 Hashline applies in one tool call; it does not use the staged `resolve` / `reject` preview flow used by `ast_edit`.
 
-A successful hashline section returns a fresh `[path#TAG]` header, optional block-resolution and move lines, a compact post-edit preview when available, and a `Warnings:` block when recovery or normalization produced warnings. `EditToolDetails` can include the unified `diff`, `firstChangedLine`, diagnostics, operation (`update` or `delete` in hashline mode), path/move metadata, `oldText` / `newText`, `snapshotsPruned`, and per-file results. Multi-section input returns one aggregate result. Stored before/after snapshot text is capped at 32,768 characters per file and across a multi-file result; later entries may retain their diff but omit snapshot text.
+A successful hashline section returns a fresh `[path#TAG]` header, optional block-resolution and move lines, a compact post-edit preview when available, and a `Warnings:` block when recovery or normalization produced warnings. Reuse the returned header and numbers. The preview can skip context already shown at the same position; those lines remain editable. It keeps changes and shifted context, marking gaps with `…`. The full diff remains available in `EditToolDetails`, along with `firstChangedLine`, diagnostics, operation (`update` or `delete` in hashline mode), path/move metadata, `oldText` / `newText`, `snapshotsPruned`, and per-file results. Multi-section input returns one aggregate result. Stored before/after snapshot text is capped at 32,768 characters per file and across a multi-file result; later entries may retain their diff but omit snapshot text.
 
 Native parse/match/application and writer failures return `isError: true` with their diagnostic text and `details.errorKind`, the engine's class of the failure: `unseen_lines`, `stale_tag`, `unknown_tag`, `other_file_tag` (a tag this session issued for another file), `missing_tag`, `header_only`, `out_of_range`, `ambiguous_boundary`, `no_change`, `file_not_found`, `parse`, `no_match`, `invalid_utf8`, `plan_mode`, `unresolved_url`, `io`, `write_failed`, or `apply` for the rest; a file's failure in a multi-file call keeps its own class, and `/session` counts failed edits by it. Native bridge failures may throw. Updates run through the ACP bridge or LSP writethrough, so configured formatting can change the persisted text. A newly introduced syntax parse failure does not roll back the edit: it produces a warning, or an additional repair note when `edit.autoRepair.enabled` successfully repairs it.
 
@@ -211,6 +211,7 @@ For multi-section calls, every section is parsed and prepared before writes begi
 - Ranges are inclusive, must be ordered, and are bounded by a parser amplification limit of 100,000 expanded lines before the target file's actual bounds are checked.
 - Conflicting overlapping ranges are rejected. Exact repeated replacement ranges can coalesce to the later body with a warning; author one final-content hunk per range.
 - The rows a mismatch reply prints count as seen for a resend under the tag it hands back: content no retained snapshot holds starts from them, and a retained read's seen set gains them. A resend anchored elsewhere gets the seen-line rejection and reveal. Content recorded with no or an empty seen set (as `write` records) stays unrestricted.
+- Retry excerpts show complete rows only, up to 40 target lines and 8 KiB of numbered context per file. If the targets do not fit, follow the suggested range read instead of resending blindly. `:raw` omits the header; keep the supplied tag and check the text before retrying.
 - Same-path sections are merged so their original line anchors apply together. Clipboard operations are rejected if interleaved same-path sections would make authored register order ambiguous.
 - Stale tags attempt snapshot-based recovery. Recovery applies only when the recorded snapshot chain proves a unique safe result; otherwise a mismatch with current context is returned. A recovery that shifts line numbers is also refused when a replacement body closely matches the current lines at its authored numbers but not the lines the shift targets (a heuristic for numbers read from the current file instead of the tagged read), or when it breaks the syntax of a file that parsed.
 - A single-section byte-identical edit returns a no-change diagnostic without writing; the third consecutive identical no-op is an error. In multi-section calls, any no-op rejects the batch before writes.

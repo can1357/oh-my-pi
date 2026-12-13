@@ -13,13 +13,13 @@ use super::{
 	clipboard::validate_clipboard_sequence,
 	input::{Parsed, Patch, PatchSection},
 	messages::{
-		HEADTAIL_DRIFT_WARNING, anchored_context_lines, format_context_rows,
-		path_recovered_from_tag_message, stale_unseen_lines_message, unseen_lines_message,
+		HEADTAIL_DRIFT_WARNING, REVEAL_COLUMNS, format_context_rows, path_recovered_from_tag_message,
+		retry_context, stale_unseen_lines_message, unseen_lines_message,
 		unverified_wide_lines_message, wide_unseen_lines_message,
 	},
 	mismatch::{
-		MismatchDetails, format_header_only_message, mismatch_context_lines, mismatch_error,
-		tag_from_other_file_error, tag_path_missing_error,
+		MismatchDetails, format_header_only_message, mismatch_error, tag_from_other_file_error,
+		tag_path_missing_error,
 	},
 	parser::ParseFailure,
 	recovery::{RecoveryArgs, Relocation, current_line_map, relocate_lines, try_recover},
@@ -32,12 +32,6 @@ use crate::{
 	files::FileSource,
 	store::{Clipboard, EditStore, Snapshot, file_hash, payload_hash},
 };
-
-const SEEN_LINE_REVEAL_CAP: usize = 40;
-/// Most rows an unseen-lines reply prints with their context; past it the reply
-/// shows the unseen lines alone.
-const SEEN_LINE_REVEAL_ROW_CAP: usize = 2 * SEEN_LINE_REVEAL_CAP;
-const SEEN_LINE_REVEAL_MAX_COLUMNS: usize = 512;
 
 #[allow(
 	clippy::suspicious_operation_groupings,
@@ -100,15 +94,16 @@ fn has_anchor_scoped_edit(edits: &[Edit]) -> bool {
 	})
 }
 
-pub(crate) fn mismatch(
+pub(super) fn mismatch(
 	section: &PatchSection,
 	canonical: &Location,
 	normalized: &str,
 	expected: &str,
 	store: &EditStore,
+	pass: Pass,
 ) -> EditError {
 	let actual = file_hash(normalized);
-	let file_lines: Vec<String> = normalized.split('\n').map(str::to_owned).collect();
+	let file_lines = normalized.split('\n').collect::<Vec<_>>();
 	let authored_anchors = section.collect_anchor_lines().unwrap_or_default();
 	let previous = store.by_hash(canonical, expected);
 	// Anchors marked `*` in the reply: where the anchored lines sit now.
@@ -172,21 +167,7 @@ pub(crate) fn mismatch(
 	// the oldest tag the path remembers, which may be the one this edit names.
 	let hash_recognized =
 		previous.is_some() || (tag_origin_paths.is_empty() && store.issued_hash(canonical, expected));
-	// The reply hands back the current tag and prints the rows around each
-	// anchor in full, so those rows count as seen for a resend under it, minus
-	// the withheld authored numbers: a shift of one or two keeps them inside
-	// the printed window.
-	record_reply_provenance(store, canonical, normalized, || {
-		mismatch_context_lines(
-			&anchor_lines,
-			changed_anchors.iter().chain(&removed_anchors),
-			file_lines.len(),
-		)
-		.difference(&withheld)
-		.copied()
-		.collect()
-	});
-	mismatch_error(&MismatchDetails {
+	let (error, displayed) = mismatch_error(&MismatchDetails {
 		path: Some(section.path.clone()),
 		expected_file_hash: expected.to_owned(),
 		actual_file_hash: actual,
@@ -198,7 +179,14 @@ pub(crate) fn mismatch(
 		hash_recognized,
 		anchors_relocated: previous.is_some(),
 		tag_origin_paths,
-	})
+	});
+	// A small shift can leave an unsafe old number inside the displayed window.
+	if let Pass::Apply { .. } = pass {
+		record_reply_provenance(store, canonical, normalized, || {
+			displayed.difference(&withheld).copied().collect()
+		});
+	}
+	error
 }
 
 /// Paths other than `canonical` this session issued `tag` for, sorted and
@@ -585,14 +573,12 @@ fn assert_seen_lines(
 	// Some display cut a line the reply cannot reveal whole: a plain re-read
 	// cuts it again, so the reply asks for `:raw`.
 	let mut cut = false;
-	let mut truncated = unseen.len() > SEEN_LINE_REVEAL_CAP;
 	for &line in &unseen {
 		let Some(value) = line_text(line) else {
-			truncated = true;
 			continue;
 		};
 		cut |= max_columns != 0 && value.len() > max_columns;
-		if value.chars().count() > SEEN_LINE_REVEAL_MAX_COLUMNS {
+		if value.chars().nth(REVEAL_COLUMNS).is_some() {
 			if let Some(current) = current {
 				return Err(stale_unseen_rejection(
 					section, &unseen, &guarded, expected, canonical, store, text, current, true,
@@ -604,40 +590,26 @@ fn assert_seen_lines(
 			));
 		}
 	}
-	if truncated && let Some(current) = current {
+	// A terminal empty anchor is addressable, but never add it as a neighbour.
+	let physical_lines = source.len() - usize::from(snapshot.text.ends_with('\n'));
+	let displayed = retry_context(&unseen, &source, physical_lines);
+	if displayed.is_none()
+		&& let Some(current) = current
+	{
 		return Err(stale_unseen_rejection(
 			section, &unseen, &guarded, expected, canonical, store, text, current, cut,
 		));
 	}
-	let marked = &unseen[..unseen.len().min(SEEN_LINE_REVEAL_CAP)];
-	let displayed = if truncated {
-		marked
-			.iter()
-			.copied()
-			.filter(|&line| line_text(line).is_some())
-			.collect()
-	} else {
-		// Context only surrounds physical rows, but a valid range can end on
-		// the empty row after a trailing newline. Always keep its unseen anchors.
-		let line_count = source.len() - usize::from(snapshot.text.ends_with('\n'));
-		let mut displayed = anchored_context_lines(&unseen, line_count);
-		displayed.retain(|&line| {
-			line_text(line).is_some_and(|value| value.chars().count() <= SEEN_LINE_REVEAL_MAX_COLUMNS)
-		});
-		displayed.extend(&unseen);
-		if displayed.len() > SEEN_LINE_REVEAL_ROW_CAP {
-			displayed.retain(|line| unseen.binary_search(line).is_ok());
-		}
-		displayed
-	};
-	let rows = format_context_rows(&displayed, marked, &source);
-	let truncated_after = truncated.then_some(displayed.len());
-	if !truncated {
+	let rows = if let Some(displayed) = displayed {
+		let rows = format_context_rows(&displayed, &unseen, &source);
 		store.record_seen_lines_for_content(canonical, &snapshot.text, displayed);
-	}
+		rows
+	} else {
+		Vec::new()
+	};
 	Err(EditError::rejected(
 		Rejection::UnseenLines,
-		unseen_lines_message(section.path.as_str(), &unseen, expected, &rows, truncated_after, cut),
+		unseen_lines_message(section.path.as_str(), &unseen, expected, &rows, cut),
 	))
 }
 
@@ -669,7 +641,9 @@ fn stale_unseen_rejection(
 		.map(|line| map.get(line).copied())
 		.collect::<Option<Vec<u32>>>()
 	else {
-		return mismatch(section, canonical, current, expected, store);
+		return mismatch(section, canonical, current, expected, store, Pass::Apply {
+			seen_line_guard: None,
+		});
 	};
 	let unseen_set: BTreeSet<u32> = unseen.iter().copied().collect();
 	let live_tag = record_reply_provenance(store, canonical, current, || {
@@ -711,18 +685,29 @@ fn record_reply_provenance(
 	store.record(canonical, text, Some(&lines))
 }
 
-/// `seen_line_guard` enables the displayed-line guard with its column cap
-/// (see [`crate::session::SessionConfig::max_columns`]); `None` disables it.
-pub(crate) fn apply_with_recovery(
+/// Preview errors are UI-only. Only an apply reply can grant seen lines, even
+/// with the guard off.
+#[derive(Clone, Copy)]
+pub(super) enum Pass {
+	Preview,
+	Apply { seen_line_guard: Option<usize> },
+}
+
+pub(super) fn apply_with_recovery(
 	section: &PatchSection,
 	canonical: &Location,
 	normalized: &str,
 	edits: &[Edit],
 	clipboard: &mut Clipboard,
 	store: &EditStore,
-	seen_line_guard: Option<usize>,
+	pass: Pass,
 ) -> Result<ApplyResult, EditError> {
 	let expected = section.file_hash.as_deref().unwrap_or_default();
+	let reject = || mismatch(section, canonical, normalized, expected, store, pass);
+	let seen_line_guard = match pass {
+		Pass::Preview => None,
+		Pass::Apply { seen_line_guard } => seen_line_guard,
+	};
 	let live_matches = file_hash(normalized).eq_ignore_ascii_case(expected);
 	// Tags hash content only, so a file identical to one this session read (a
 	// sibling checkout, a copied fixture) matches a tag it never held. When the
@@ -748,7 +733,7 @@ pub(crate) fn apply_with_recovery(
 		} else if let Some(snapshot) = &stored {
 			&snapshot.text
 		} else {
-			return Err(mismatch(section, canonical, normalized, expected, store));
+			return Err(reject());
 		};
 		resolve_block_edits(
 			edits,
@@ -788,7 +773,7 @@ pub(crate) fn apply_with_recovery(
 	// A bare `MV`/`REM` has no content edit to stand on; the tag is its only
 	// evidence the caller saw this file.
 	if resolved.is_empty() {
-		return Err(mismatch(section, canonical, normalized, expected, store));
+		return Err(reject());
 	}
 	if !has_anchor_scoped_edit(&resolved) {
 		let mut result = apply_edits(normalized, &resolved, ApplyOptions {
@@ -832,7 +817,7 @@ pub(crate) fn apply_with_recovery(
 			block_resolutions:  Vec::new(),
 		});
 	}
-	Err(mismatch(section, canonical, normalized, expected, store))
+	Err(reject())
 }
 
 fn format_block_resolution(resolution: &BlockResolution) -> String {
@@ -1045,8 +1030,9 @@ fn stage_section(
 	};
 	// A section with no tag (missing, or a placeholder like `#AUTO`) never
 	// applies; like an unknown tag, it gets the current tag and context.
+	let pass = Pass::Apply { seen_line_guard };
 	let Some(tag) = tag else {
-		return Err(mismatch(section, &read.canonical, &read.text, "", store));
+		return Err(mismatch(section, &read.canonical, &read.text, "", store, pass));
 	};
 	if let Some(previous) = canonical_paths.insert(read.canonical.clone(), original.path.clone()) {
 		return Err(EditError::apply(format!(
@@ -1062,15 +1048,8 @@ fn stage_section(
 		}
 	}
 	let edits = parsed.edits.as_slice();
-	let mut apply = apply_with_recovery(
-		section,
-		&read.canonical,
-		&read.text,
-		edits,
-		clipboard,
-		store,
-		seen_line_guard,
-	)?;
+	let mut apply =
+		apply_with_recovery(section, &read.canonical, &read.text, edits, clipboard, store, pass)?;
 	// A REM section's cuts only fill registers; the file is deleted whole.
 	if matches!(parsed.file_op, Some(FileOp::Rem)) {
 		apply.text.clone_from(&read.text);

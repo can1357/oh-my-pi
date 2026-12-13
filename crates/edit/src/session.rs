@@ -4,13 +4,13 @@
 //! Threading and callbacks live in the napi layer; this type is single
 //! threaded and pure apart from file reads and the writer trait.
 
-use std::path::PathBuf;
+use std::{collections::BTreeSet, path::PathBuf};
 
 use async_trait::async_trait;
 
 use crate::{
 	diff_string::{
-		BlockContextSource, CompactDiffOptions, build_compact_diff_preview, generate_diff_string,
+		BlockContextSource, CompactDiffOptions, build_edit_preview, generate_diff_string,
 	},
 	engine::{
 		EditMode, FileOp, FileOpIntent, HeaderKind, Location, ModeEngine, PreviewFile, Resolved,
@@ -445,7 +445,19 @@ impl Session {
 			let header = response_tag
 				.as_ref()
 				.map_or_else(|| format!("[{header_path}]"), |tag| format!("[{header_path}#{tag}]"));
-			let text = format_file_text(&file, &header);
+			// A formatter, move or recovery needs the full context for inspection.
+			let known = provenance.as_ref().and_then(|key| {
+				if file.move_to.is_some() || !file.warnings.is_empty() {
+					return None;
+				}
+				let before = self.store.by_content(key, &file.before)?.seen_lines?;
+				if before.is_empty() {
+					return None;
+				}
+				self.store.by_content(key, &file.after)?.seen_lines
+			});
+			let text = format_file_text(&file, &header, known.as_deref());
+			drop(known);
 			if let Some(key) = provenance {
 				let seen_lines = seen_lines_from_body(&text);
 				if !seen_lines.is_empty() {
@@ -515,7 +527,7 @@ fn recorded_view(file: &StagedFile, written: &str) -> String {
 }
 
 /// Model-facing text for one file (`formatEditResultText`).
-fn format_file_text(file: &StagedFile, header: &str) -> String {
+fn format_file_text(file: &StagedFile, header: &str, known: Option<&BTreeSet<u32>>) -> String {
 	if let Some(text) = &file.text_override {
 		return text.clone();
 	}
@@ -523,10 +535,14 @@ fn format_file_text(file: &StagedFile, header: &str) -> String {
 		format!("Deleted {}", file.display)
 	} else {
 		let preview_source = file.preview_diff.as_deref().unwrap_or(&file.diff);
-		let preview = build_compact_diff_preview(preview_source, &CompactDiffOptions {
-			max_added_run_context: Some(RESPONSE_ADDED_RUN_CONTEXT_LINES),
-			..CompactDiffOptions::default()
-		})
+		let preview = build_edit_preview(
+			preview_source,
+			&CompactDiffOptions {
+				max_added_run_context: Some(RESPONSE_ADDED_RUN_CONTEXT_LINES),
+				..CompactDiffOptions::default()
+			},
+			known,
+		)
 		.preview;
 		let mut lines: Vec<&str> = vec![header];
 		lines.extend(file.before_preview.iter().map(String::as_str));

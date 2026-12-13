@@ -25,6 +25,8 @@ fn formats_hashline_v4_rows_and_headers() {
 	assert_eq!(format_hashline_header("src/a.ts", "1A2B"), "[src/a.ts#1A2B]");
 	assert_eq!(format_replace_header(5, 9), "PUT 5.=9:");
 	assert_eq!(format_cut_header(5, 9), "CUT 5.=9");
+	assert_eq!(format_replace_header(5, 5), "PUT 5:");
+	assert_eq!(format_cut_header(5, 5), "CUT 5");
 	assert_eq!(format_numbered_line(7, "hello"), "7:hello");
 	assert_eq!(format_numbered_lines("a\nb\n", 4), "4:a\n5:b\n6:");
 	assert_eq!(split_addressable_file_lines("a\nb\n"), vec!["a", "b"]);

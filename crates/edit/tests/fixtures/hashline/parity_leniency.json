@@ -52,7 +52,7 @@
 			"parse": [
 				{
 					"input": "2\n+B",
-					"error": "Error: line 1: hunk headers need a verb and both endpoints. Use `PUT 2.=2:` to replace, or `CUT 2.=2` to delete."
+					"error": "Error: line 1: hunk headers need a verb. Use `PUT 2:` to replace or `CUT 2` to delete."
 				}
 			]
 		},

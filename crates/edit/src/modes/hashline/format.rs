@@ -48,11 +48,19 @@ pub(super) fn is_snapshot_tag(tag: &str) -> bool {
 
 /// Format a concrete replacement hunk header.
 pub fn format_replace_header(start: u32, end: u32) -> String {
-	format!("PUT {start}.={end}:")
+	if start == end {
+		format!("PUT {start}:")
+	} else {
+		format!("PUT {start}.={end}:")
+	}
 }
 /// Format a concrete cut hunk header.
 pub fn format_cut_header(start: u32, end: u32) -> String {
-	format!("CUT {start}.={end}")
+	if start == end {
+		format!("CUT {start}")
+	} else {
+		format!("CUT {start}.={end}")
+	}
 }
 /// Format a gap locator.
 pub fn format_gap_locator(cursor: Cursor) -> String {

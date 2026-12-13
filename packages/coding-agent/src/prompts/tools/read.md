@@ -20,7 +20,7 @@ Path suffixes:
 Sources:
 - Bare code: declarations only; re-read ONLY footer-named omissions, NEVER guess `..`/`…`.
 {% if IS_HL_MODE %}
-- Selected file: `[foo.ts#1A2B]` snapshot+lines. Copy `[FILENAME#TAG]` for anchored edits; NEVER invent tag.
+- Edit distant regions? Read `foo.ts:5-12,90-98` together. Copy the returned `[foo.ts#1A2B]` header; NEVER invent a tag.
 {% endif %}
 - Directory: complete root; child listings cap at 12 (`… N more`), read child; page via :N-M/:-N.
 - URLs: reader text/markdown, :raw original HTML; bare host:port needs trailing slash.

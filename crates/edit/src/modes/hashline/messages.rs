@@ -45,6 +45,50 @@ pub fn json_quote(s: &str) -> String {
 /// Lines of context shown either side of a hash mismatch.
 pub const MISMATCH_CONTEXT: u32 = 2;
 
+const REVEAL_ANCHORS: usize = 40;
+const REVEAL_BYTES: usize = 8 * 1024;
+pub(super) const REVEAL_COLUMNS: usize = 512;
+
+/// Keep whole anchors or request a read. Neighbours are optional and never
+/// crowd out anchors.
+pub(super) fn retry_context<S: AsRef<str>>(
+	anchors: &[u32],
+	file: &[S],
+	physical_lines: usize,
+) -> Option<BTreeSet<u32>> {
+	if anchors.len() > REVEAL_ANCHORS {
+		return None;
+	}
+	// Budget for the marker, a u32 line number, colon, newline and a possible
+	// gap.
+	const ROW_OVERHEAD: usize = 17;
+	let mut remaining = REVEAL_BYTES;
+	for &line in anchors {
+		let text = file.get(line.checked_sub(1)? as usize)?.as_ref();
+		remaining = remaining.checked_sub(text.len() + ROW_OVERHEAD)?;
+	}
+	let mut displayed = anchored_context_lines(anchors, physical_lines);
+	displayed.extend(anchors);
+	displayed.retain(|&line| {
+		if anchors.binary_search(&line).is_ok() {
+			return true;
+		}
+		let text = file[(line - 1) as usize].as_ref();
+		let Some(rest) = remaining.checked_sub(text.len() + ROW_OVERHEAD) else {
+			return false;
+		};
+		if text.chars().count() > REVEAL_COLUMNS {
+			return false;
+		}
+		remaining = rest;
+		true
+	});
+	if displayed.len() > 2 * REVEAL_ANCHORS {
+		displayed.retain(|line| anchors.binary_search(line).is_ok());
+	}
+	Some(displayed)
+}
+
 /// Line numbers [`format_anchored_context`] displays: each in-range anchor
 /// ±[`MISMATCH_CONTEXT`], ascending.
 pub fn anchored_context_lines(anchor_lines: &[u32], line_count: usize) -> BTreeSet<u32> {
@@ -963,48 +1007,28 @@ pub fn unverified_wide_lines_message(section_path: &str, wide_lines: &[u32]) -> 
 
 /// Edit referenced lines never displayed by the cited tag's read.
 ///
-/// Editing lines not read (partial range or collapsed summary) mangles files.
-/// Non-empty `rows` are a numbered preview. If `truncated_after` is given, it
-/// counts the unseen lines in a capped preview that still needs a range read.
-/// Otherwise the caller has credited the displayed rows to the same snapshot
-/// and the message points the model at a straight retry. Read-first guidance
-/// uses `:raw` when `raw` says a display cap cut a line.
+/// Nonempty `rows` cover every unseen anchor and count as read under `tag`.
 pub fn unseen_lines_message(
 	section_path: &str,
 	unseen_lines: &[u32],
 	tag: &str,
 	rows: &[String],
-	truncated_after: Option<usize>,
 	raw: bool,
 ) -> String {
 	let ranges = format_line_ranges(unseen_lines);
-	let selector = ranges.replace(", ", ",");
-	let raw = if raw { ":raw" } else { "" };
 	let section_header =
 		format!("{HL_FILE_PREFIX}{section_path}{HL_FILE_HASH_SEP}{tag}{HL_FILE_SUFFIX}");
-	let header = format!(
-		"This edit anchors to lines {ranges} of {section_path} that {section_header} never \
-		 displayed (it showed a partial range, a search hit, or a folded summary)."
-	);
+	let header =
+		format!("Edit rejected: anchors to lines {ranges} never displayed by {section_header}.");
 	if rows.is_empty() {
-		return format!(
-			"{header} Read `{section_path}:{selector}{raw}` first, then re-issue the edit. A plain \
-			 re-read folds them again."
-		);
+		let selector = ranges.replace(", ", ",");
+		let raw = if raw { ":raw" } else { "" };
+		return format!("{header} Read `{section_path}:{selector}{raw}` before retrying.");
 	}
 	let preview = rows.join("\n");
-	if let Some(count) = truncated_after {
-		return format!(
-			"{header} Preview of the actual file content at the first {count} unseen \
-			 line(s):\n{preview}\nThe preview is capped: read `{section_path}:{selector}{raw}` \
-			 first, then re-issue the edit."
-		);
-	}
 	format!(
-		"{header} The file at those lines (`*`) and around them:\n{preview}\nEvery row shown now \
-		 counts as read. If the `*` rows are the ones you mean, resend the edit unchanged under \
-		 {section_header}; otherwise fix its line numbers against the rows shown and resend under \
-		 the same header."
+		"{header}\n{preview}\nRows shown now count as read. If `*` marks your targets, resend the \
+		 edit unchanged under {section_header}; otherwise correct the numbers."
 	)
 }
 
@@ -1172,40 +1196,17 @@ mod tests {
 
 	#[test]
 	fn test_unseen_lines_message() {
-		// Empty reveal
-		let msg_empty = unseen_lines_message("src/foo.ts", &[5, 6, 7, 10], "AB12", &[], None, false);
-		assert_eq!(
-			msg_empty,
-			"This edit anchors to lines 5-7, 10 of src/foo.ts that [src/foo.ts#AB12] never displayed \
-			 (it showed a partial range, a search hit, or a folded summary). Read \
-			 `src/foo.ts:5-7,10` first, then re-issue the edit. A plain re-read folds them again."
-		);
+		let msg_empty = unseen_lines_message("src/foo.ts", &[5, 6, 7, 10], "AB12", &[], false);
+		assert!(msg_empty.contains("Read `src/foo.ts:5-7,10`"));
+		assert!(!msg_empty.contains("resend"));
 
 		// Non-empty reveal, not truncated: context rows unmarked, runs split by
 		// `...`
 		let file = ["", "", "", "{", "let x = 1;", "}", "", "", "f();"];
 		let reveal = format_context_rows(&BTreeSet::from([4, 5, 6, 9]), &[5, 9], &file);
-		let msg_reveal = unseen_lines_message("src/foo.ts", &[5, 9], "AB12", &reveal, None, false);
-		assert_eq!(
-			msg_reveal,
-			"This edit anchors to lines 5, 9 of src/foo.ts that [src/foo.ts#AB12] never displayed \
-			 (it showed a partial range, a search hit, or a folded summary). The file at those lines \
-			 (`*`) and around them:\n 4:{\n*5:let x = 1;\n 6:}\n...\n*9:f();\nEvery row shown now \
-			 counts as read. If the `*` rows are the ones you mean, resend the edit unchanged under \
-			 [src/foo.ts#AB12]; otherwise fix its line numbers against the rows shown and resend \
-			 under the same header."
-		);
-
-		// Truncated reveal
-		let reveal = format_context_rows(&BTreeSet::from([5]), &[5, 6], &file);
-		let msg_trunc = unseen_lines_message("src/foo.ts", &[5, 6], "AB12", &reveal, Some(1), false);
-		assert_eq!(
-			msg_trunc,
-			"This edit anchors to lines 5-6 of src/foo.ts that [src/foo.ts#AB12] never displayed (it \
-			 showed a partial range, a search hit, or a folded summary). Preview of the actual file \
-			 content at the first 1 unseen line(s):\n*5:let x = 1;\nThe preview is capped: read \
-			 `src/foo.ts:5-6` first, then re-issue the edit."
-		);
+		let msg_reveal = unseen_lines_message("src/foo.ts", &[5, 9], "AB12", &reveal, false);
+		assert!(msg_reveal.contains("\n 4:{\n*5:let x = 1;\n 6:}\n...\n*9:f();\n"));
+		assert!(msg_reveal.contains("resend the edit unchanged under [src/foo.ts#AB12]"));
 	}
 
 	#[test]

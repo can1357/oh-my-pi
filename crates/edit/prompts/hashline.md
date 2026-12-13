@@ -1,31 +1,17 @@
-Hashline patches existing files; new files: `write`. Each file: `[PATH#TAG]`, `TAG` required 4-hex snapshot from latest `read`/`grep`. Numbers: original `LINE:TEXT`, never hunk-shifted.
+Edit existing files; create with `write`. Known line or block? `read` its range directly, not grep first. Combine distant ranges (`f.ts:5-9,90-95`). For unknown locations, one `grep` with alternatives if available; edit complete hits directly.
 
-<ops>
-`PUT N.=M:` replace inclusive N–M with `+` body (`N.=N` for one line); `PUT N*:` replace block N.
-`PUT <N:`/`PUT >N:` insert before/after N (`<1` head, `>$` tail). `PUT >N*:` insert after block N at sibling depth; inside, use `PUT >M:` at closer.
-`CUT N.=M`/`CUT N*` delete and capture, optionally as `@name`.
-`PUT <N @name`/`PUT >N @name` paste at gap (omit name for anonymous CUT); `PUT N.=M @name`/`PUT N* @name` paste over range/block (name REQUIRED). Register pastes have NO body; named registers persist across calls.
-`REM` delete file; `MV DEST` rename after prior edits (quote spaced paths).
-</ops>
-
-<rules>
-- `:` ops only: body rows `+TEXT` verbatim incl. indent; lone `+` blank. Literal `- item`/`+ item` → `+- item`/`++ item`. NEVER `-`/bare context. Body length independent of range; delete with CUT, not empty PUT.
-- Touch displayed changed lines only; `…`, `..`, collapsed `N-M:` and out-of-window lines UNSEEN. Re-read first. Tight ranges: split nonadjacent changes; NEVER include keepers or start/end mid-expression/block. Pure addition uses gap PUT.
-- `*` requires multi-line opener, NEVER closer/last/inner statement; use range/gap for one statement. Anchor first decorator/attribute/doc-comment to include it; standalone comments need explicit range.
-- Markdown heading blocks run through deeper headings until next same/higher; after section `PUT >N*:`, end body with blank line.
-- NEVER restyle unrelated code. After EVERY edit tag/numbers change: use edit response or fresh `read`; stale tag/surprise → STOP, re-read.
-</rules>
-
-<example>
+Copy `[PATH#TAG]` (4 hex) from latest read/grep/edit. Batch disjoint ops using original line numbers per file:
 ```
-[greet.py#A1B2]
-PUT 1*:
-+@cache
-+def greet(name):
-+    print(name)
-[PLAN.md#3C4D]
+[a.ts#1A2B]
+PUT 3:
++    return x;
+[plan.md#3C4D]
 PUT >2:
-+- task
++- item
 ```
-Cross-file move: `CUT 1* @fn` in source, then `PUT <1 @fn` in destination section.
-</example>
+`PUT N:` replace one line; `PUT N.=M:` inclusive range; `PUT N*:` block. `PUT <N:`/`PUT >N:` insert before/after; `PUT >$:` append. `PUT >N*:` after block, not inside; insert before closing brace for inside.
+`CUT N`/`CUT N.=M`/`CUT N*` delete and capture. Move: `CUT 3* @x` then `PUT <8 @x`. Paste uses ` @name` instead of colon/body. Names persist; anonymous only at gaps in this call. `REM` delete file; `MV DEST` rename last (quote spaces).
+
+After `:` one or more `+TEXT` rows, preserving indent. `+` blank; `+-`/`++` literal signs. No old/context rows, partial expressions or restyling.
+`*` needs multiline opener, not closer/inner statement. Start at first decorator/attribute/doc comment; standalone comments need ranges. Markdown headings include deeper sections; end inserted sections blank.
+Read unseen, clipped or folded lines first. Reuse returned tags/numbers. Check revealed rows before retrying.

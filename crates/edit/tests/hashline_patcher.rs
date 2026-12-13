@@ -162,6 +162,123 @@ async fn unseen_reply_too_long_to_reveal_asks_for_raw_when_a_display_cut_a_line(
 		.expect_err("lines 2-50 were never displayed")
 		.to_string();
 	assert!(error.contains("`a.txt:2-50:raw`"), "{error}");
+	assert!(!error.contains("*2:line 2"), "a required read would repeat the preview");
+}
+
+#[tokio::test]
+async fn oversized_replies_never_credit_unshown_anchors() {
+	let mut workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.config.enforce_seen_lines = true;
+	let writer = common::DiskWriter::default();
+	let text = numbered_lines(240);
+	workspace.write("a.txt", &text);
+	let (error, tag) = mismatch_reply(&workspace, "[a.txt#0000]\nCUT 10.=209\n").await;
+	assert!(error.contains("`a.txt:10-209:raw`"), "{error}");
+	assert!(!error.contains(":line ") && !error.contains("resend"));
+	let input = json!({ "input": format!("[a.txt#{tag}]\nCUT 10.=209") });
+	let refusal = workspace
+		.apply_json(&input, &writer)
+		.await
+		.expect_err("a read is still needed");
+	assert_eq!(refusal.kind(), "unseen_lines");
+	assert!(!refusal.to_string().contains(":line "));
+	assert!(writer.requests.lock().is_empty());
+	workspace.snapshot("a.txt", &text, Some(&(10..=209).collect::<Vec<_>>()));
+	workspace
+		.apply_json(&input, &writer)
+		.await
+		.expect("read the range");
+	assert_eq!(workspace.read("a.txt").unwrap().lines().nth(9), Some("line 210"));
+}
+
+#[tokio::test]
+async fn retry_budget_keeps_the_target_not_an_oversized_neighbour() {
+	let mut workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.config.enforce_seen_lines = true;
+	let wide = "界".repeat(3000);
+	let text = format!("alpha\n{wide}\ngamma\n");
+	workspace.write("a.txt", &text);
+	let (error, tag) = mismatch_reply(&workspace, "[a.txt#0000]\nPUT 1:\n+A\n").await;
+	assert!(error.contains("*1:alpha"));
+	assert!(!error.contains('界'));
+	let (error, _) = mismatch_reply(&workspace, "[a.txt#0000]\nPUT 2:\n+B\n").await;
+	assert!(error.contains("`a.txt:2:raw`"));
+	assert!(!error.contains('界') && !error.contains("resend"));
+	assert_eq!(refusal_kind(&workspace, &format!("[a.txt#{tag}]\nCUT 2")).await, "unseen_lines");
+	assert_eq!(workspace.read("a.txt").as_deref(), Some(text.as_str()));
+}
+
+#[tokio::test]
+async fn unseen_reveal_counts_utf8_bytes_across_short_rows() {
+	let mut workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.config.enforce_seen_lines = true;
+	let text = format!("first\n{}", format!("{}\n", "界".repeat(150)).repeat(30));
+	workspace.write("a.txt", &text);
+	let tag = workspace.snapshot("a.txt", &text, Some(&[1]));
+	let writer = common::DiskWriter::default();
+	let args = json!({ "input": format!("[a.txt#{tag}]\nCUT 2.=31") });
+	for _ in 0..2 {
+		let err = workspace
+			.apply_json(&args, &writer)
+			.await
+			.expect_err("no row was credited");
+		assert!(err.to_string().contains("`a.txt:2-31`"));
+		assert!(!err.to_string().contains('界'));
+	}
+	assert!(writer.requests.lock().is_empty());
+}
+
+#[tokio::test]
+async fn final_preview_cannot_grant_the_model_unseen_lines() {
+	for header in ["[a.txt]", "[a.txt#0000]"] {
+		let mut workspace = common::Workspace::new(EditMode::Hashline);
+		workspace.config.enforce_seen_lines = true;
+		let text = numbered_lines(20);
+		workspace.write("a.txt", &text);
+		let tag = workspace.snapshot("a.txt", &text, Some(&[1]));
+		let mut session = workspace.session();
+		session.set_args_json(&json!({"input": format!("{header}\nPUT 10:\n+X")}).to_string());
+		session.finish();
+		assert!(
+			session.preview().files[0]
+				.error
+				.as_ref()
+				.unwrap()
+				.contains("*10:line 10")
+		);
+		assert_eq!(refusal_kind(&workspace, &format!("[a.txt#{tag}]\nCUT 10")).await, "unseen_lines");
+		assert_eq!(workspace.read("a.txt").as_deref(), Some(text.as_str()));
+	}
+}
+
+#[tokio::test]
+async fn compact_reply_skips_only_known_context_and_preserves_full_diff() {
+	let mut workspace = common::Workspace::new(EditMode::Hashline);
+	workspace.config.enforce_seen_lines = true;
+	let text = numbered_lines(9);
+	workspace.write("a.txt", &text);
+	let tag = workspace.snapshot("a.txt", &text, Some(&[1, 2, 3, 4, 5, 6, 7, 8]));
+	let writer = common::DiskWriter::default();
+	let input =
+		format!("*** Begin Patch\n[a.txt#{tag}]\nPUT 2:\n+two\nPUT 7:\n+seven\n*** End Patch");
+	let result = workspace
+		.apply_raw(&input, &writer)
+		.await
+		.expect("apply disjoint replacements");
+	assert!(result.text.contains("\n2:two\n…\n7:seven\n…\n9:line 9"), "{}", result.text);
+	assert!(!result.text.contains("3:line 3"));
+	assert!(result.files[0].diff.contains(" 3|line 3"));
+	let tag = response_tag(&result.text);
+	let args = json!({"input": format!("[a.txt#{tag}]\nPUT >2:\n+extra\nCUT 9")});
+	let next = workspace
+		.apply_json(&args, &writer)
+		.await
+		.expect("newly shown line 9");
+	assert!(next.text.contains("3:extra\n4:line 3\n5:line 4"), "{}", next.text);
+	assert_eq!(
+		workspace.read("a.txt").unwrap(),
+		"line 1\ntwo\nextra\nline 3\nline 4\nline 5\nline 6\nseven\nline 8\n"
+	);
 }
 
 #[tokio::test]
