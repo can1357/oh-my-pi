@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- An isolated subagent kept alive after its run no longer loses a failed run's edits when it is released before its run finishes cleaning up: the run saves them to its `omp/task/<id>` branch first ([#22720](https://github.com/can1357/oh-my-pi/pull/22720) by [@Dangerboi](https://github.com/Dangerboi))
 - In SDK and ACP hosts, subagents on worker threads keep registering with the current session's agent lifecycle after an earlier session was disposed, so they are listed, parked and torn down with that session, and an agent adopted while a session's lifecycle is shutting down is still cleaned up ([#22720](https://github.com/can1357/oh-my-pi/pull/22720) by [@Dangerboi](https://github.com/Dangerboi))
 - Switching model presets in one omp instance no longer changes the role models (and subagent models) of sessions running elsewhere, and resuming a session restores the preset it was on ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - A bash command that prints binary data such as a PNG to stdout no longer attaches tiny bogus `omp-image-*.png` images to its result ([#22744](https://github.com/can1357/oh-my-pi/issues/22744))
