@@ -443,7 +443,8 @@ function scaleDomain(
 		if (min === undefined) low -= room;
 		if (max === undefined) high += room;
 	}
-	if (!(high > low)) high = low + 1;
+	// A constant domain widens by an amount its magnitude can hold (`1e16 + 1` is `1e16`).
+	if (!(high > low)) high = low + Math.max(1, Math.abs(low) * Number.EPSILON * 8);
 	// Values spanning past the largest double (`-1e308` to `1e308`) leave no domain to place them in.
 	return Number.isFinite(high - low) ? [low, high] : undefined;
 }
@@ -480,14 +481,12 @@ function paintLine(props: TspChartProps, theme: Theme, width: number): string[] 
 		return present(x) && !(xLog && x <= 0) ? (xLog ? Math.log10(x) : x) : Number.NaN;
 	});
 	const placed = positions.filter(Number.isFinite);
-	const xLow = Math.min(...placed);
-	const xHigh = Math.max(...placed);
+	// The x span goes through `scaleDomain`'s guard too: one no double can hold (`-1e308 … 1e308`) draws nothing.
+	const xDomain = scaleDomain(placed, false, false, Math.min(...placed), Math.max(...placed));
+	if (!xDomain) return [];
+	const [xLow, xHigh] = xDomain;
 	const xAt = positions.map(position =>
-		!Number.isFinite(position)
-			? Number.NaN
-			: xHigh > xLow
-				? Math.round(((position - xLow) / (xHigh - xLow)) * (canvas.width - 1))
-				: 0,
+		Number.isFinite(position) ? Math.round(((position - xLow) / (xHigh - xLow)) * (canvas.width - 1)) : Number.NaN,
 	);
 	const yOf = (value: number): number =>
 		Math.round(((high - (log ? Math.log10(value) : value)) / (high - low)) * (canvas.height - 1));

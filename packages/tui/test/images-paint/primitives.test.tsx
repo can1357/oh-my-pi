@@ -335,3 +335,31 @@ test("the chart painter draws bars of values far below one at their own lengths"
 		dispose();
 	});
 });
+
+test("the chart painter places constant huge coordinates and draws no x span past the largest double", () => {
+	createRoot(dispose => {
+		const env = corpusEnvironment("dark");
+		const constant = (
+			<chart
+				kind="scatter"
+				points={[
+					{ x: 1e16, y: 1 },
+					{ x: 1e16, y: 2 },
+				]}
+			/>
+		) as UiNode;
+		const overflowing = (
+			<chart
+				kind="line"
+				labels={["a", "b", "c", "d"]}
+				xValues={[-1e308, -1e307, 1e307, 1e308]}
+				series={[{ label: "t", values: [1, 2, 3, 4] }]}
+			/>
+		) as UiNode;
+		if (!isUiNode(constant) || !isUiNode(overflowing)) throw new Error("expected a node");
+		const dots = Bun.stripANSI(paintNode(env, constant, 40).rows.join("\n")).replace(/[\s─│┤└┼├┬┴]/g, "");
+		expect(/[\u2801-\u28ff●]/u.test(dots)).toBe(true);
+		expect(paintNode(env, overflowing, 40).rows).toEqual([]);
+		dispose();
+	});
+});
