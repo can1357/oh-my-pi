@@ -144,6 +144,32 @@ it.each([
 	}
 });
 
+it.each([
+	["stays in an explicit --session-dir", true],
+	["leaves the recorded project's directory for --cwd's session directory", false],
+] as const)("a fork after the --cwd pin %s", async (_name, explicit) => {
+	const root = await tempRoot("omp-xproj-pin-fork-");
+	const recordedProject = path.join(root, "recorded");
+	const pinnedProject = path.join(root, "pinned");
+	const sessionDir = path.join(root, "sessions");
+	await Promise.all([fsp.mkdir(recordedProject), fsp.mkdir(pinnedProject), fsp.mkdir(sessionDir)]);
+	const session = await mockGlobalMatch(recordedProject);
+	const file = explicit ? path.join(sessionDir, path.basename(session.path)) : session.path;
+	if (explicit) await fsp.rename(session.path, file);
+	const manager = await SessionManager.open(file, explicit ? sessionDir : undefined);
+	try {
+		// The pin `runRootCommand` applies when the open landed outside an explicit --cwd.
+		manager.setCwdWithoutRelocation(pinnedProject);
+		const forked = await manager.fork();
+		if (!forked) throw new Error("expected a forked session file");
+		expect(path.dirname(forked.newSessionFile)).toBe(
+			explicit ? sessionDir : SessionManager.getDefaultSessionDir(pinnedProject),
+		);
+	} finally {
+		await manager.close();
+	}
+});
+
 describe("runRootCommand — cross-project --resume", () => {
 	let root: string;
 	let launchProject: string;
