@@ -118,7 +118,7 @@ async function setupKeptAlive(id: string, setup: KeptAliveSetup = {}) {
 		await setup.cleanup?.();
 		events.push("cleanup");
 	});
-	vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({
+	const captureSpy = vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({
 		rootPatch: setup.releasePatch ?? patch,
 		nestedPatches: [],
 	});
@@ -158,6 +158,7 @@ async function setupKeptAlive(id: string, setup: KeptAliveSetup = {}) {
 		artifactsDir,
 		slot,
 		cleanupSpy,
+		captureSpy,
 		commitSpy,
 		runSubprocessSpy,
 		commitStarted: commitStarted.promise,
@@ -299,6 +300,23 @@ describe("isolated agent release", () => {
 		expect(await fs.readFile(result.patchPath ?? "", "utf8")).toBe(patch);
 	});
 
+	it("names a retained workspace in a failed run's result when its release started before the return and the patch write failed", async () => {
+		const t = await setupKeptAlive("FailedKillRetained", {
+			body: async (options, result) => {
+				await finishKeptAlive(options, lifecycleSession());
+				await AgentLifecycleManager.global().release(options.id);
+				return { ...result, exitCode: 1, error: "killed" };
+			},
+		});
+		t.captureSpy.mockRejectedValue(new Error("disk full"));
+		const result = await t.run();
+		expect(result.error).toStartWith("killed");
+		expect(result.error).toContain("disk full");
+		expect(result.error).toContain(".retained-");
+		expect(t.cleanupSpy).not.toHaveBeenCalled();
+		expect(t.commitSpy).not.toHaveBeenCalled();
+	});
+
 	it("returns no patch for a failed run that changed nothing", async () => {
 		const t = await setupKeptAlive("FailedNoChanges", {
 			releasePatch: "",
@@ -346,8 +364,16 @@ describe("isolated agent release", () => {
 				return { ...result, exitCode: 1 };
 			},
 		});
-		const running = t.run();
+		let settled = false;
+		const running = t.run().finally(() => {
+			settled = true;
+		});
 		await bodyReturned.promise;
+		const turn = Promise.withResolvers<void>();
+		setImmediate(turn.resolve);
+		await turn.promise;
+		expect(t.captureSpy).not.toHaveBeenCalled();
+		expect(settled).toBe(false);
 		deferredGate.resolve();
 		const result = await running;
 		expect(events).toEqual(["deferred settled", "commit", "cleanup"]);

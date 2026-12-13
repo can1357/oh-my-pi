@@ -607,20 +607,15 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	 * capture that fails names its error in the result. Only a capture with changes is merged in.
 	 */
 	const captureFailedRun = async (failed: SingleResult): Promise<SingleResult> => {
-		if (!keptAlive || failed.refused || !workspace || !changes || retainWorkspace) {
-			return rememberAgentArtifacts(failed);
-		}
+		if (!keptAlive || failed.refused || !workspace || !changes) return rememberAgentArtifacts(failed);
+		// A release already started (a kill, a shutdown) is awaited and merged, whatever it did to the workspace.
 		if (!releasePromise) {
-			if (AgentLifecycleManager.global().has(opts.agentId)) return rememberAgentArtifacts(failed);
+			// Otherwise the capture is this run's unless an adoption owns the agent; its hook captures then.
+			if (retainWorkspace || AgentLifecycleManager.global().has(opts.agentId)) return rememberAgentArtifacts(failed);
 			if (deferredCleanup) {
-				// The deferred cleanup still owns the worktree and may release it itself.
-				await deferredCleanup.catch(err => {
-					logger.warn("Isolated run deferred cleanup failed", {
-						agentId: opts.agentId,
-						error: err instanceof Error ? err.message : String(err),
-					});
-				});
-				if (!releasePromise && (retainWorkspace || AgentLifecycleManager.global().has(opts.agentId))) {
+				// The deferred cleanup still owns the worktree and may release the agent itself.
+				await deferredCleanup;
+				if (!releasePromise && AgentLifecycleManager.global().has(opts.agentId)) {
 					return rememberAgentArtifacts(failed);
 				}
 			}
@@ -679,8 +674,8 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		refused = result.refused === true;
 		opts.onSubprocessResult?.(result);
 		// A successful result cannot be captured while deferred owner jobs or
-		// shutdown hooks may still write the worktree. Failed runs skip capture,
-		// so their cleanup remains asynchronous.
+		// shutdown hooks may still write the worktree. A failed run that captures
+		// waits for them in `captureFailedRun`; any other failed run's cleanup stays asynchronous.
 		if (deferredCleanup && result.exitCode === 0) {
 			await deferredCleanup;
 		}
