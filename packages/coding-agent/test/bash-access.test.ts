@@ -135,6 +135,50 @@ describe.skipIf(process.platform === "win32")("bash access", () => {
 		expect(changesOmitted).toBe(7);
 	});
 
+	it("shows a moved file as one move, pairing identical files by name", async () => {
+		const root = await tempDir(trackedFilesPrefix("omp-bash-access-repo-"));
+		await initRepo(root);
+		await commitFiles(root, { "a.md": "same\n", "b.md": "same\n", "notes.md": "one\ntwo\n" });
+
+		const access = await runObserved("mkdir archive\nmv a.md b.md notes.md archive/", root);
+		const { changes } = await access.details();
+
+		expect(
+			changes
+				?.map(change => [change.tool, change.args?.path, change.args?.rename])
+				.sort(([, a], [, b]) => String(a).localeCompare(String(b))),
+		).toEqual(
+			["a.md", "b.md", "notes.md"].map(name => ["edit", path.join(root, name), path.join(root, "archive", name)]),
+		);
+		expect(changes?.find(change => change.args?.path === path.join(root, "notes.md"))?.inner).toEqual({
+			diff: "",
+			path: path.join(root, "archive", "notes.md"),
+			sourcePath: path.join(root, "notes.md"),
+			move: path.join(root, "archive", "notes.md"),
+		});
+	});
+
+	it("keeps a delete and a write apart unless the content matches, and empty files unless named alike", async () => {
+		const changes = new FileChanges();
+		changes.add({ path: "new/copy.txt", before: null, after: "kept\n" });
+		changes.add({ path: "old.txt", before: "gone\n", after: null });
+		changes.add({ path: "fresh.txt", before: null, after: "other\n" });
+		changes.add({ path: "kept.txt", before: "kept\n", after: null });
+		changes.add({ path: "empty.txt", before: "", after: null });
+		changes.add({ path: "blank.txt", before: null, after: "" });
+
+		const cards = (await changes.details()).changes ?? [];
+
+		expect(cards.map(card => [card.tool, card.args?.path, card.args?.rename])).toEqual([
+			// Copied, then the original removed: the move takes the copy's place.
+			["edit", "kept.txt", "new/copy.txt"],
+			["edit", "old.txt", undefined],
+			["write", "fresh.txt", undefined],
+			["edit", "empty.txt", undefined],
+			["write", "blank.txt", undefined],
+		]);
+	});
+
 	it("reports nothing for files changed and changed back", async () => {
 		const changes = new FileChanges();
 		changes.add({ path: "a.txt", before: "one\n", after: "two\n" });
