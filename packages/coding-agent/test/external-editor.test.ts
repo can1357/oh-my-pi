@@ -80,7 +80,7 @@ describe("openInEditor", () => {
 	});
 
 	it.skipIf(process.platform === "win32")("supports quoted editor paths containing spaces", async () => {
-		const tempDir = TempDir.createSync("@external-editor-");
+		const tempDir = TempDir.createSync("external-editor-");
 		try {
 			const editorPath = path.join(tempDir.path(), "My Editor", "edit");
 			fs.mkdirSync(path.dirname(editorPath), { recursive: true });

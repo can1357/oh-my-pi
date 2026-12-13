@@ -1,3 +1,4 @@
+import type { BunFile } from "bun";
 import { expect, it, spyOn } from "bun:test";
 import * as fs from "node:fs";
 import { parseArgs } from "@oh-my-pi/pi-coding-agent/cli/args";
@@ -16,10 +17,14 @@ function failWrites(): () => void {
 	const failure = (): never => {
 		throw Object.assign(new Error("ENOSPC: no space left on device"), { code: "ENOSPC" });
 	};
+	const file = Bun.file.bind(Bun) as (...args: unknown[]) => BunFile;
 	const spies = [
 		spyOn(fs, "writeSync").mockImplementation(failure),
 		spyOn(fs, "writeFileSync").mockImplementation(failure),
 		spyOn(fs.promises, "writeFile").mockImplementation(failure as never),
+		// Async rewrites (the first materialization included) stream through a Bun file sink.
+		spyOn(Bun, "file").mockImplementation(((...args: unknown[]) =>
+			Object.assign(file(...args), { writer: failure })) as typeof Bun.file),
 	];
 	return () => {
 		for (const spy of spies) spy.mockRestore();
@@ -28,7 +33,7 @@ function failWrites(): () => void {
 
 // #11493: the first failed write predates print mode's persistence subscription.
 it("reports a first-write persistence failure and exits nonzero without a raw fatal dump", async () => {
-	using dir = TempDir.createSync("@pi-headless-shutdown-");
+	using dir = TempDir.createSync("pi-headless-shutdown-");
 	const auth = await AuthStorage.create(":memory:");
 	const settings = Settings.isolated({ "marketplace.autoUpdate": "off" });
 	const manager = SessionManager.create(dir.path(), dir.join("sessions"));

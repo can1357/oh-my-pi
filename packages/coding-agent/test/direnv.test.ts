@@ -12,7 +12,7 @@ const savedEnv = new Map<string, string | undefined>();
 const tmpDirs: TempDir[] = [];
 
 function tmp(): string {
-	const dir = TempDir.createSync("@pi-direnv-");
+	const dir = TempDir.createSync("pi-direnv-");
 	tmpDirs.push(dir);
 	// direnv's working directory on macOS can resolve /var to /private/var.
 	return realpathSync(dir.path());

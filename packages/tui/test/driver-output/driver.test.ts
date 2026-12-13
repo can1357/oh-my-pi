@@ -8,6 +8,7 @@ import type { ScreenSwitch, TerminalIdentity, TerminalInput, TerminalPort } from
 import { ALT_LEAVE, AUTOWRAP_ON, CURSOR_SHOW, STREAM_RESET } from "@oh-my-pi/pi-tui/driver/output/ansi";
 import { streamSink, type StreamSink } from "@oh-my-pi/pi-tui/driver/output/sink";
 import { jamoWidth, setJamoWidth } from "@oh-my-pi/pi-tui/text/width";
+import { KittyTerminal } from "kitty-vt-wasm";
 
 import { terminalCapabilities } from "../helpers/Utui1";
 
@@ -262,6 +263,55 @@ describe("createTerminalDriver terminal quirks", () => {
 		}
 	});
 
+	it("does not deliver a superseded ConPTY frame after widening back to 144 columns", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tui-conpty-resize-"));
+		const output = path.join(dir, "frames.bin");
+		const fd = fs.openSync(output, "w");
+		vi.useFakeTimers();
+		try {
+			const sink = streamSink({ write: () => true, once: () => {}, isTTY: true, fd }, { conpty: () => true });
+			const term = KittyTerminal.createSync({ columns: 144, rows: 6, scrollback: 0 });
+			const { driver, input } = await setup({ conpty: true }, sink, { HC_TERMINAL_ID: "t7" }, (_, input) => {
+				input.resize(144, 6);
+			});
+			try {
+				const present = (row: string) => driver.present({ viewport: [row], cursor: null });
+				await sink.flush();
+				present("a".repeat(144));
+				await sink.flush();
+				const beforeResize = await Bun.file(output).text();
+				term.write(beforeResize);
+				term.resize(102, 6);
+				input.resize(102, 6);
+				vi.advanceTimersByTime(100);
+
+				// Neither fd callback can run before the geometry changes again.
+				present("b".repeat(102));
+				const superseded = "c".repeat(102);
+				present(superseded);
+				term.resize(144, 6);
+				input.resize(144, 6);
+				const restored = "d".repeat(144);
+				driver.onResize(() => present(restored));
+				vi.advanceTimersByTime(100);
+				await sink.flush();
+				await sink.flush(); // The first drain can submit the current-width repaint.
+
+				const delivered = (await Bun.file(output).text()).slice(beforeResize.length);
+				expect(delivered).not.toContain(superseded);
+				term.write(delivered);
+				expect(term.line(0)).toBe(restored);
+			} finally {
+				await driver.stop();
+				term.dispose();
+			}
+		} finally {
+			vi.useRealTimers();
+			fs.closeSync(fd);
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	// Herdr toggles its scrollbar gutter on an alternate-screen switch, resizing the pane again (#8433).
 	it("repaints a settled resize in place inside Herdr instead of replaying history", async () => {
 		const cases: Record<string, [Partial<TerminalIdentity>, Record<string, string>]> = {
@@ -449,34 +499,31 @@ describe("createTerminalDriver terminal quirks", () => {
 		}
 	});
 
-	it.skipIf(process.platform === "win32")(
-		"emits STREAM_RESET, CURSOR_SHOW, and <restore> when restoreNow interrupts stop() over a real streamSink with an in-flight >64 KiB frame",
-		async () => {
-			const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tui-driver-restore-"));
-			const outPath = path.join(dir, "restore.bin");
-			const appendFd = fs.openSync(outPath, "a");
-			try {
-				const sink = streamSink({ write: () => true, once: () => {}, isTTY: true, fd: appendFd });
-				const { driver } = await setup({}, sink);
+	it("emits STREAM_RESET, CURSOR_SHOW, and <restore> when restoreNow interrupts stop() over a real streamSink with an in-flight >64 KiB frame", async () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "tui-driver-restore-"));
+		const outPath = path.join(dir, "restore.bin");
+		const appendFd = fs.openSync(outPath, "a");
+		try {
+			const sink = streamSink({ write: () => true, once: () => {}, isTTY: true, fd: appendFd });
+			const { driver } = await setup({}, sink);
 
-				driver.writeRaw("F".repeat(100 * 1024));
-				expect(sink.pending()).toBeGreaterThan(0);
-				const stopping = driver.stop();
-				driver.restoreNow();
+			driver.writeRaw("F".repeat(100 * 1024));
+			expect(sink.pending()).toBeGreaterThan(0);
+			const stopping = driver.stop();
+			driver.restoreNow();
 
-				await sink.flush();
-				await stopping;
+			await sink.flush();
+			await stopping;
 
-				const text = await Bun.file(outPath).text();
-				expect(text).toContain(STREAM_RESET);
-				expect(text).toContain(CURSOR_SHOW);
-				expect(text).toContain("<restore>");
-			} finally {
-				fs.closeSync(appendFd);
-				fs.rmSync(dir, { recursive: true, force: true });
-			}
-		},
-	);
+			const text = await Bun.file(outPath).text();
+			expect(text).toContain(STREAM_RESET);
+			expect(text).toContain(CURSOR_SHOW);
+			expect(text).toContain("<restore>");
+		} finally {
+			fs.closeSync(appendFd);
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
 
 	it("does not re-emit <input-restore> in handBack when restoreNow() interrupts stop() during drainInput", async () => {
 		const drainGate = Promise.withResolvers<void>();

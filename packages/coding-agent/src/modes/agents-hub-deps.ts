@@ -132,7 +132,7 @@ export function createAgentsHubDeps(
 			cfgTaskAgentModelOverrides.clearOverride(settings);
 			const persisted = cfgTaskAgentModelOverrides.get(settings);
 			const sessionPicks = Object.entries(active).filter(
-				([agent, pick]) => agent !== name && JSON.stringify(pick) !== JSON.stringify(persisted[agent]),
+				([agent, pick]) => agent !== name && !Bun.deepEquals(pick, persisted[agent]),
 			);
 			if (sessionPicks.length > 0) {
 				cfgTaskAgentModelOverrides.override(settings, { ...persisted, ...Object.fromEntries(sessionPicks) });

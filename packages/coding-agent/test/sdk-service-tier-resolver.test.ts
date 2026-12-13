@@ -137,7 +137,7 @@ describe.serial("createAgentSession resolveServiceTierByFamily", () => {
 
 	beforeEach(() => {
 		Bun.env.PI_NO_TITLE = "1";
-		tempDir = TempDir.createSync("@omp-service-tier-");
+		tempDir = TempDir.createSync("omp-service-tier-");
 		vi.spyOn(globalThis, "fetch").mockImplementation(
 			Object.assign(
 				async () => {

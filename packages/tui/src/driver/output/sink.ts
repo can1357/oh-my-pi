@@ -63,18 +63,6 @@ export const CONPTY_CHUNK_BYTES = 16 * 1024;
 
 const OSC52 = /\x1b\]52;([^;\x07\x1b]*);([^\x07\x1b]*)(\x07|\x1b\\)/g;
 
-/** UTF-8 bytes of the UTF-16 unit at `i` (a surrogate pair counts 4 on its high half). */
-function unitBytes(data: string, i: number): { bytes: number; units: number } {
-	const cu = data.charCodeAt(i);
-	if (cu < 0x80) return { bytes: 1, units: 1 };
-	if (cu < 0x800) return { bytes: 2, units: 1 };
-	if (cu >= 0xd800 && cu < 0xdc00) {
-		const next = data.charCodeAt(i + 1);
-		if (next >= 0xdc00 && next < 0xe000) return { bytes: 4, units: 2 };
-	}
-	return { bytes: 3, units: 1 };
-}
-
 /** Whether the ESC at `at` is a real one, not the second of a pair a tmux passthrough doubles. */
 function realEsc(code: (i: number) => number, at: number): boolean {
 	let run = 0;
@@ -108,20 +96,34 @@ export function chunkForConPTY(data: string, max: number = CONPTY_CHUNK_BYTES): 
 	const chunks: string[] = [];
 	let pos = 0;
 	while (pos < data.length) {
+		// Furthest code point boundary `i` whose UTF-8 prefix from `pos` fits `max` (at least one code point).
 		let bytes = 0;
-		let cut = -1;
 		let i = pos;
-		for (; i < data.length;) {
-			const unit = unitBytes(data, i);
-			if (bytes + unit.bytes > max && i > pos) break;
-			bytes += unit.bytes;
-			i += unit.units;
-			if (mayEndBefore(code, i)) cut = i;
+		while (i < data.length) {
+			const cu = data.charCodeAt(i);
+			let unitBytes = 3;
+			let units = 1;
+			if (cu < 0x80) unitBytes = 1;
+			else if (cu < 0x800) unitBytes = 2;
+			else if (cu >= 0xd800 && cu < 0xdc00) {
+				const next = data.charCodeAt(i + 1);
+				if (next >= 0xdc00 && next < 0xe000) {
+					unitBytes = 4;
+					units = 2;
+				}
+			}
+			if (bytes + unitBytes > max && i > pos) break;
+			bytes += unitBytes;
+			i += units;
 		}
 		if (i >= data.length) {
 			chunks.push(data.slice(pos));
 			break;
 		}
+		// Latest point a write may end at, searched back from the window's end: it sits near the end
+		// for row-structured output. A split surrogate pair never qualifies, so every index is safe to probe.
+		let cut = i;
+		while (cut > pos && !mayEndBefore(code, cut)) cut--;
 		let end = cut > pos ? cut : i;
 		// A hard cut between `\r` and `\n` moves before the `\r`.
 		if (end === i && data.charCodeAt(i) === 0x0a && data.charCodeAt(i - 1) === 0x0d && i - 1 > pos) end = i - 1;
@@ -196,13 +198,13 @@ function appendWriteLog(logPath: string, data: string): void {
 }
 
 /**
- * An {@link OutputSink} over a tty stream; `flush` waits for a pending drain. On a POSIX TTY writes
- * queue and go out as asynchronous fd writes of up to 64 KiB, so a slow terminal never blocks the
- * event loop; elsewhere they go straight to the stream.
+ * An {@link OutputSink} over a tty stream; `flush` waits for a pending drain. On a TTY (a Windows
+ * console included) writes queue and go out as asynchronous fd writes of up to 64 KiB, so a slow or
+ * stalled terminal never blocks the event loop; elsewhere they go straight to the stream.
  */
 export function streamSink(stream: TtyStream = process.stdout, options: StreamSinkOptions = {}): StreamSink {
 	const { conpty, logPath, onError } = options;
-	let useAsyncFd = process.platform !== "win32" && stream.isTTY === true && typeof stream.fd === "number";
+	let useAsyncFd = stream.isTTY === true && typeof stream.fd === "number";
 	const fd = stream.fd ?? -1;
 
 	const drained = (callback: () => void): void => {

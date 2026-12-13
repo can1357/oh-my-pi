@@ -147,7 +147,7 @@ describe("Claude saved-reset trigger integration", () => {
 		vi.spyOn(envApiKey, "getEnvApiKey").mockReturnValue(undefined);
 		sessions = [];
 		managers = [];
-		tempDir = TempDir.createSync("@pi-claude-reset-");
+		tempDir = TempDir.createSync("pi-claude-reset-");
 	});
 
 	afterEach(async () => {

@@ -1,10 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import { RunOutput } from "@oh-my-pi/pi-coding-agent/tools/browser/run-output";
-import {
-	formatSelectorMatchHint,
-	type HandleOpGuard,
-	toActionableHandle,
-} from "@oh-my-pi/pi-coding-agent/tools/browser/tab-worker";
+import { formatSelectorMatchHint } from "@oh-my-pi/pi-coding-agent/tools/browser/selector-wait";
+import { type HandleOpGuard, toActionableHandle } from "@oh-my-pi/pi-coding-agent/tools/browser/tab-worker";
 import type { ElementHandle } from "puppeteer-core";
 
 // Regression coverage for the invisible-output failure mode: `console.log` and

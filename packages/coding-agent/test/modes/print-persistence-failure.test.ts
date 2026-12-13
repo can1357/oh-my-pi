@@ -23,7 +23,7 @@ afterEach(async () => {
 });
 
 function tempDir() {
-	const dir = TempDir.createSync("@pi-persistence-surface-");
+	const dir = TempDir.createSync("pi-persistence-surface-");
 	cleanup.push(() => dir.remove());
 	return dir.path();
 }

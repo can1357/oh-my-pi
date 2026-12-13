@@ -17,6 +17,7 @@ const PROMPT_CACHE_WARM: PromptCacheStatus = {
 	tier: "short",
 	touchedAt: PROMPT_CACHE_TOUCHED_AT,
 	ttlMs: 5 * 60_000,
+	expiresAt: PROMPT_CACHE_TOUCHED_AT + 5 * 60_000,
 	cachedTokens: 316_000,
 	nextTokens: 320_200,
 	warming: {
@@ -33,6 +34,7 @@ export const GALLERY_PROMPT_CACHE = {
 		...PROMPT_CACHE_WARM,
 		tier: "long",
 		ttlMs: 60 * 60_000,
+		expiresAt: PROMPT_CACHE_TOUCHED_AT + 60 * 60_000,
 		warming: { state: "refreshing", stopsAt: PROMPT_CACHE_TOUCHED_AT + 60 * 60_000 },
 	},
 	likelyWarm: { ...PROMPT_CACHE_WARM, inferred: true, warming: undefined },
@@ -41,6 +43,7 @@ export const GALLERY_PROMPT_CACHE = {
 		state: "cold",
 		reason: { kind: "expired", at: PROMPT_CACHE_TOUCHED_AT - 9 * 60_000 },
 		touchedAt: PROMPT_CACHE_TOUCHED_AT - 14 * 60_000,
+		expiresAt: PROMPT_CACHE_TOUCHED_AT - 9 * 60_000,
 		warming: { state: "inactive", reason: "30-minute idle safety limit reached" },
 	},
 	coldModel: {

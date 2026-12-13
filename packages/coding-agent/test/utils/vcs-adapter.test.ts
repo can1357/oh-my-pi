@@ -9,7 +9,7 @@ import { git } from "../helpers/ucodingagen14";
 
 const repos: TempDir[] = [];
 function tempRepo(init = true): string {
-	const repo = TempDir.createSync("@omp-git-vcs-adapter-");
+	const repo = TempDir.createSync("omp-git-vcs-adapter-");
 	repos.push(repo);
 	if (init) git(repo.path(), "init", "-q", "-b", "main");
 	return repo.path();

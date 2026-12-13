@@ -54,7 +54,7 @@ const agent = new Agent({
 	streamFn: (m, c, o) => mock.stream(m, c, o),
 });
 const settings = Settings.isolated({ "compaction.enabled": false, "power.sleepPrevention": "idle" });
-using tempDir = TempDir.createSync("@omp-power-pause-");
+using tempDir = TempDir.createSync("omp-power-pause-");
 const session = new AgentSession({
 	agent,
 	sessionManager: SessionManager.inMemory(),

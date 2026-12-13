@@ -14,7 +14,7 @@ export function emptyForeignUsage(): Usage {
 }
 
 /** External coding-agent session source supported by OMP imports. */
-export type ForeignSessionSource = "claude" | "codex";
+export type ForeignSessionSource = "claude" | "codex" | "agy";
 
 /** Lightweight source metadata used to choose a foreign session before loading its transcript. */
 export interface ForeignSessionInfo {
@@ -27,6 +27,8 @@ export interface ForeignSessionInfo {
 	readonly modified: Date;
 	readonly messageCount?: number;
 	readonly firstMessage?: string;
+	/** Source conversation this one was forked from, when the source records it. */
+	readonly forkedFrom?: string;
 }
 
 /** Lists and converts sessions owned by another coding agent. */

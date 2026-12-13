@@ -29,7 +29,7 @@ describe("advisor classifier-refusal fallback", () => {
 	let session: AgentSession | undefined;
 
 	beforeAll(() => {
-		tempDir = TempDir.createSync("@pi-advisor-refusal-pin-");
+		tempDir = TempDir.createSync("pi-advisor-refusal-pin-");
 		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("anthropic", "test-key");
 		authStorage.keys.setRuntime("google", "test-key");

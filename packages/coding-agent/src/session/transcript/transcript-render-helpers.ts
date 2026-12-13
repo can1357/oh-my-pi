@@ -149,6 +149,14 @@ export function resolveAssistantErrorPresentation(
 }
 
 /**
+ * Whether the reply's view shows its full error presentation ({@link resolveAssistantErrorPresentation}):
+ * a reply that made tool calls shows none.
+ */
+export function assistantShowsError(message: AssistantAgentMessage): boolean {
+	return !message.content.some(content => content.type === "toolCall");
+}
+
+/**
  * Whether an assistant turn's `usage` reflects work the operator was billed
  * for. Empty automated turns from providers that emit `usage: 0` collapse to
  * `false`, but any input, output, cache, or premium request keeps the row so

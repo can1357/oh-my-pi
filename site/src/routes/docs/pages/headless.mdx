@@ -1,0 +1,329 @@
+---
+group: Build & integrate
+slug: headless
+title: Headless & CI
+lede: Run omp from a script or pipeline, get its answer on stdout, and control what it may do when nobody is watching.
+---
+
+omp runs without its terminal UI when you pass `-p`. It takes a prompt, works until the task is done, prints the answer, and exits. Use this for shell scripts, cron jobs, git hooks, and CI.
+
+A headless run is one prompt in, one answer out. If your program needs to hold a session open and send several prompts, cancel work, or answer approval requests, use [RPC](/docs/rpc). If your program is a Bun application, the [SDK](/docs/sdk) runs omp in the same process.
+
+```sh
+omp -p "Summarize the last commit in two sentences"
+```
+
+The answer goes to stdout. Progress and diagnostics go to stderr, starting with `Working...`. Nothing else is written to stdout, so you can pipe or capture it directly:
+
+```sh
+summary=$(omp -p "Summarize the last commit in two sentences")
+```
+
+## Choose a way to run omp without the UI
+
+| You want to | Use |
+| --- | --- |
+| Get one answer as plain text | `omp -p "prompt"` |
+| Log progress, tool calls, and token usage | `omp --mode json "prompt"` |
+| Keep one session open and drive it from your program | `omp --mode rpc`; see [RPC](/docs/rpc) |
+| Call omp from a Bun application | The [SDK](/docs/sdk) |
+| Use omp inside an editor | `omp acp`; see [Editors (ACP)](/docs/acp) |
+
+omp is headless when any of these is true: you passed `-p` (`--print`), you passed `--mode`, or stdin is not a terminal. A bare `omp "prompt"` in a terminal still opens the interactive UI.
+
+## Give omp its input
+
+**A prompt argument.** Quote it so the shell passes it as one argument.
+
+```sh
+omp -p "List every TODO under src with its file and line"
+```
+
+**Piped text.** omp reads stdin to the end, then puts your prompt after it. Piping alone is enough to make the run headless, but pass `-p` anyway so the script reads clearly.
+
+```sh
+git diff main...HEAD | omp -p "Review this diff for bugs. Be specific."
+```
+
+**Files.** Prefix a path with `@` to attach it. Text files are added to the prompt and images are sent as images.
+
+```sh
+omp -p @error.log @screenshot.png "Why does the upload fail?"
+```
+
+**Several prompts.** Extra arguments run one after another in the same session, so later prompts see earlier answers. Only the last answer is printed in text mode.
+
+```sh
+omp -p "Find the slowest test in tests/api" "Now explain why it is slow"
+```
+
+A prompt argument that is `/compact`, `/handoff`, `/retry`, or `/mcp reauth <name>` runs as that command instead of going to the model, and `/skill:<name>` at the start of a prompt argument runs that skill. Text that arrives on stdin or through `@file` is never treated as a command, and the first prompt argument that follows it always goes to the model.
+
+## Choose an output mode
+
+| `--mode` | What stdout contains | Use it for |
+| --- | --- | --- |
+| `text` | The final answer as plain text. This is what `-p` gives you. | Scripts that want the answer |
+| `json` | One JSON object per line: the session header, then every event | Logs, dashboards, extracting tool calls or usage |
+| `rpc`, `rpc-ui` | A two-way protocol, not a one-shot run | See [RPC](/docs/rpc) |
+| `acp` | The Agent Client Protocol | See [Editors (ACP)](/docs/acp) |
+
+### Text
+
+Text mode prints only the text of the final assistant message. Tool calls, intermediate messages, and thinking are left out. Add `--print-thoughts` to include thinking blocks.
+
+stderr carries what a person watching the job would want to know:
+
+- `Working...` when the first turn starts.
+- `Retrying (1/3): <reason>` when a provider request fails and omp retries.
+- `Warning: ...` lines, for example when an MCP server did not connect.
+- The error message, when the run fails. In that case stdout stays empty.
+
+### JSON event stream
+
+JSON mode prints every event as it happens. Redirect it to a file and read it with `jq`:
+
+```sh
+omp --mode json "Find every TODO under src" > run.jsonl
+```
+
+The stream looks like this. Messages are trimmed to their main fields here, and the `messages` array of `agent_end` is left empty.
+
+```json
+{"type":"session","version":3,"id":"019c625b-b900-7000-8000-000000000001","timestamp":"2026-11-18T10:12:03.000Z","cwd":"/home/me/api"}
+{"type":"agent_start"}
+{"type":"turn_start"}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"toolCall","id":"toolu_01","name":"grep","arguments":{"pattern":"TODO","path":"src"}}],"stopReason":"toolUse"}}
+{"type":"tool_execution_start","toolCallId":"toolu_01","toolName":"grep","args":{"pattern":"TODO","path":"src"}}
+{"type":"tool_execution_end","toolCallId":"toolu_01","toolName":"grep","result":{"content":[{"type":"text","text":"src/app.ts:14: // TODO retry"}]}}
+{"type":"turn_start"}
+{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"There is one TODO"}}
+{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"There is one TODO: src/app.ts:14."}],"stopReason":"stop"}}
+{"type":"agent_end","messages":[],"isTerminal":true,"yielded":true}
+```
+
+| Line `type` | What it tells you |
+| --- | --- |
+| `session` | The first line. The session's `id`, `cwd`, and format `version`. Use the `id` with `--resume`. |
+| `agent_start`, `agent_end` | A run started or stopped. `agent_end` with `isTerminal: false` means the run continues, for example after a retry or when a background job reports back. The last `agent_end` has `isTerminal: true`. |
+| `turn_start`, `turn_end` | One model response and the tool results that followed it. |
+| `message_start`, `message_end` | A complete user, assistant, or tool-result message. `message_end` on an assistant message carries `usage` and `stopReason`. |
+| `message_update` | A streaming delta only: `text_delta`, `thinking_delta`, or a `toolcall_start` / `toolcall_delta` / `toolcall_end` step. The full message arrives in `message_end`. |
+| `tool_execution_start`, `tool_execution_update`, `tool_execution_end` | A tool call started, reported progress, or finished. The end event has the `result` and `isError`. |
+| `auto_retry_start`, `auto_retry_end` | omp is retrying a failed provider request. |
+| `auto_compaction_start`, `auto_compaction_end` | omp is shrinking the context to keep going. |
+| `notice` | An informational, warning, or error message with `level` and `message`. |
+
+New event types appear over time. Ignore the ones you do not handle.
+
+Two `jq` recipes cover most scripts:
+
+```sh
+# The final answer
+jq -rs '[.[] | select(.type == "message_end" and .message.role == "assistant")]
+        | last | .message.content[] | select(.type == "text") | .text' run.jsonl
+
+# Every tool call, in order
+jq -r 'select(.type == "tool_execution_start") | "\(.toolName) \(.args | tojson)"' run.jsonl
+```
+
+## Check the exit code
+
+The exit code is the same in text and JSON mode.
+
+| Code | Meaning |
+| --- | --- |
+| `0` | The run finished and the answer was printed. |
+| `1` | The run failed: the model request ended in an error, the run was aborted, `--max-time` ran out, no model or credential was available, or the session could not be saved. |
+| `2` | Usage error: an unknown flag, an invalid flag value, or no prompt and no terminal. |
+| `3` | The run stopped at the `--max-cost` limit. |
+| `129`, `130`, `143` | The process received SIGHUP, SIGINT, or SIGTERM. |
+
+## Decide what omp may do unattended
+
+In the terminal UI, omp can stop and ask before a tool runs. A headless run has nobody to ask, so a tool call that needs approval is refused. The model sees the refusal and carries on without that tool.
+
+The default approval mode is `yolo`, which approves everything. That means a plain `omp -p` can edit files and run shell commands. Narrow it for jobs that should not:
+
+| The job should | Run it with |
+| --- | --- |
+| Only read the repository | `--no-tools --tools read,grep,glob` |
+| Read and edit files, but not run commands | `--approval-mode write` |
+| Do anything, including shell commands | The default, or `--auto-approve` to override a stricter setting |
+
+`--no-tools` restricts the run to the built-in tools you name in `--tools`. It also skips MCP servers, extensions, language servers, and memory, so the job cannot reach anything you did not list.
+
+`--approval-mode` takes `always-ask`, `always-ask-cached`, `write`, or `yolo`. In a headless run, "ask" means "refuse". For rules about a single tool or a single shell command, put them in a config file and load it with `--config`:
+
+```yaml
+# ci.yml
+tools:
+  approvalMode: write
+  approval:
+    bash: deny
+```
+
+```sh
+omp -p --config ci.yml "Update the changelog for the commits since the last tag"
+```
+
+See [Tool approvals](/docs/approvals) for the modes and per-tool policies.
+
+> **Warning:** Approval modes decide which tool calls run. They are not a sandbox. A job that may run shell commands can do whatever the job's user account can do, so run untrusted prompts in a container or a throwaway runner.
+
+## Limit time and cost
+
+| Flag | What it does |
+| --- | --- |
+| `--max-time <duration>` | Stops the run after this long, for example `600`, `10m`, or `1h`. The run exits `1`. |
+| `--max-cost <usd>` | Stops sending model requests once the session has spent this many US dollars. The run exits `3`. |
+| `--warn-cost <usd>` | Prints one warning to stderr when spend reaches this amount. |
+
+If the run starts background jobs or subagents, omp waits for them before it exits and gives each result back to the model. Set `async.printWake` to `false` to exit after the last prompt instead; `--wait-async` forces the wait for one run. With `--max-time`, the wait ends at the deadline and running jobs are cancelled.
+
+## Continue or discard the session
+
+A headless run is saved as a normal session. You can pick it up later, in a script or in the terminal UI.
+
+```sh
+omp -p "Find the flaky test in tests/api and explain the cause"
+omp -p -c "Now fix it and run that test"
+```
+
+| Flag | What it does |
+| --- | --- |
+| `-c`, `--continue` | Continue the most recent session for this directory. |
+| `--resume <id>` | Resume a specific session by ID prefix or file path. |
+| `--no-session` | Do not save this run. |
+| `--session-dir <dir>` | Store and look up sessions in this directory instead of the default. |
+
+In CI, use `--no-session` unless a later step needs the conversation. See [Sessions](/docs/sessions) for everything else you can do with a saved session.
+
+## Pin the model and settings
+
+A script should not depend on whatever model you last picked in the UI. Name it:
+
+```sh
+omp -p --model anthropic/claude-sonnet-4-5 --thinking low "Write a commit message for the staged changes"
+```
+
+| Flag | What it does |
+| --- | --- |
+| `--model <name>` | The model to use. A bare name is matched loosely; `provider/id` is exact. |
+| `--thinking <level>` | The thinking level for this run. |
+| `--config <file>` | Load an extra settings file on top of your normal settings. Repeatable. |
+| `--append-system-prompt <text>` | Add standing instructions for this run. |
+| `--cwd <dir>` | Work in this directory instead of the current one. |
+| `--no-context-files`, `--no-skills`, `--no-rules`, `--no-extensions` | Skip that kind of project or user customization. |
+
+The [CLI reference](/docs/cli) lists every flag.
+
+## Provide credentials in CI
+
+omp never opens a login prompt in a headless run. Without a usable credential it prints `No models available.` and exits `1`.
+
+**API keys.** Set the provider's environment variable from a secret: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, and so on. [Providers](/docs/providers) lists the variable for each provider. Set it on the step that runs omp, not on the whole job, so other steps cannot read it.
+
+**Subscription sign-ins.** A sign-in you made with `/login` lives in omp's credential store on your machine. To use it on a runner, export it once and import it in the job:
+
+```sh
+# On your machine. The output contains live credentials.
+omp auth export > credentials.json
+
+# In the job, with the file's contents stored as a secret
+printf '%s' "$OMP_CREDENTIALS" | omp auth import -
+```
+
+> **Warning:** The export contains every credential omp has stored. Keep it in your secret manager, never in the repository, and give the job only the provider it needs when you can use an API key instead.
+
+See [Credentials & secrets](/docs/secrets) for how omp stores and resolves credentials.
+
+**MCP servers.** If a configured MCP server is not ready when the first prompt runs, omp prints a warning and continues without its tools. Set `OMP_MCP_REQUIRE_READY=1` to fail the run with exit code `1` instead.
+
+## Example: review pull requests in GitHub Actions
+
+This workflow reviews each pull request and posts the result as a comment. The omp step can only read the repository, has a time and cost limit, and is the only step that sees the API key.
+
+```yaml
+name: omp review
+
+on:
+  pull_request:
+    types: [opened, synchronize]
+
+permissions:
+  contents: read
+  pull-requests: write
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install omp
+        run: |
+          curl -fsSL https://omp.sh/install | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Review the diff
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git diff "origin/$BASE_REF...HEAD" | omp -p \
+            --model anthropic/claude-sonnet-4-5 \
+            --no-tools --tools read,grep,glob \
+            --no-session \
+            --max-time 10m \
+            --max-cost 2 \
+            "Review this pull request diff. Read surrounding code when you need context. Report only real bugs and risky changes, each with file and line. If you find none, say so in one line." \
+            > review.md
+
+      - name: Post the review
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: gh pr comment "$PR_NUMBER" --body-file review.md
+```
+
+A few choices in this workflow are worth copying:
+
+- The diff is piped in as data. Pull request content is untrusted, and piped text is never run as an omp command.
+- `--no-tools --tools read,grep,glob` means a prompt injected through the diff cannot make omp edit files or run commands.
+- The step fails when omp exits non-zero, so a provider outage or the cost limit shows up as a failed check instead of an empty comment.
+- Workflows triggered by `pull_request` from a fork do not receive secrets. Run reviews for forks only after a maintainer approves them.
+- For repeatable runs, pin the omp version: `curl -fsSL https://omp.sh/install | sh -s -- --binary --ref v<version>`.
+
+To let omp change code in CI, drop `--no-tools --tools ...`, give the job `contents: write`, and commit in a later step that you control. See [GitHub & GitLab](/docs/github) for working with pull requests from inside a session.
+
+## What headless runs do not do
+
+- They do not ask questions. Tool approvals, plan reviews, and login prompts have nowhere to appear.
+- They do not start in plan mode. `plan.defaultOnStartup` is ignored; use `--plan-yolo` to plan first and then implement in one run. See [Plan mode](/docs/plan).
+- They do not run goals. `--goal` needs the terminal UI.
+- They do not take new input after the run starts. To steer or cancel a run from your program, use [RPC](/docs/rpc).
+
+## Troubleshooting
+
+| Symptom | Fix |
+| --- | --- |
+| `Error: interactive mode requires a terminal, but stdin is not a TTY.` | omp was started without a terminal and without a prompt. Pass the prompt with `-p "..."` or pipe it on stdin. |
+| The run prints nothing and never starts | omp is still reading stdin. Make sure the command feeding the pipe exits, or redirect stdin from `/dev/null` when you pass the prompt as an argument. |
+| `No models available.` | No credential reached the process. Set the provider's API key variable on the step that runs omp, or import a credential export. |
+| `Tool "bash" requires approval but no interactive UI available.` | The approval mode or a per-tool policy asked for confirmation. Allow the tool for this job with `--approval-mode`, a `tools.approval.<tool>: allow` entry, or `--auto-approve`, or leave it refused. |
+| `Could not restore model <provider/id>` with `-c` or `--resume` | The saved session's model is not available on this machine. Pass `--model` to choose one. |
+| `Error: --max-time reached before the run ended; any running jobs were cancelled.` | The deadline passed while background jobs were still running. Raise `--max-time` or give the job less to do. |
+| `Note: plan.defaultOnStartup is ignored in print mode ...` | Informational. Use `--plan-yolo` if you want a planning step. |
+| `--goal requires an interactive terminal (not --print or --mode).` | Goals need the terminal UI. Put the objective in the prompt instead. |
+| stdout is empty and the exit code is `1` | The run failed. The reason is on stderr; capture it with `2> omp.log`. |
+
+## Related
+
+- [CLI reference](/docs/cli): every launch flag and subcommand
+- [Tool approvals](/docs/approvals): approval modes and per-tool policies
+- [RPC](/docs/rpc): a long-lived session you drive with JSON lines
+- [Session format](/docs/session-format): the fields in the session header and saved messages

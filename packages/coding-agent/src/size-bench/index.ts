@@ -22,7 +22,6 @@ import { SIZE_BENCH_CALIBRATION, SIZE_BENCH_PROBES } from "./score";
 
 const DEFAULT_PROBES_PER_FAMILY = SIZE_BENCH_PROBES.facts.length;
 const MIN_PROBES_PER_FAMILY = 6;
-const DEFAULT_MODEL_PAR = 2;
 const DEFAULT_PROBE_PAR = 12;
 
 /** Selectors and probe counts for a size-bench invocation. */
@@ -60,7 +59,8 @@ export async function runSizeBenchCommand(
 			`Expected ${MIN_PROBES_PER_FAMILY} <= --probes <= ${DEFAULT_PROBES_PER_FAMILY}, got ${probesPerFamily}`,
 		);
 	}
-	const par = normalizePositiveInteger("par", flags.par, DEFAULT_MODEL_PAR);
+	// Targets are separate endpoints and `--probe-par` already bounds each one, so all run at once unless capped.
+	const par = normalizePositiveInteger("par", flags.par, Number.POSITIVE_INFINITY);
 	const probePar = normalizePositiveInteger("probe-par", flags.probePar, DEFAULT_PROBE_PAR);
 	const json = flags.json === true;
 

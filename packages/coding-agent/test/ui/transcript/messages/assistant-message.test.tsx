@@ -332,6 +332,67 @@ test("assistant Markdown masks placeholders in prose and inline code in both ren
 	expect(rows).not.toContain("never-shown-secret-value");
 });
 
+test("Tern appends consecutive reasoning summaries to one live timeline and settles their combined time", async () => {
+	await using ui = await nativeShell();
+	const first: Content = { type: "thinking", thinking: "**Designing the server**\n\n<!-- -->", itemId: "rs_1" };
+	const second: Content = { type: "thinking", thinking: "**Choosing storage**", itemId: "rs_2" };
+	const message = signal(assistant([first], 10));
+	const finalized = signal(false);
+	let now = 0;
+	ui.shell.transcript.append(() => (
+		<AssistantMessageBlock model={{ message, transient: true, finalized, now: () => now }} />
+	));
+	const section = ui.node("section");
+	const body = ui.node("md", "body");
+	const sections = () => ui.children(ui.get(section.parent!)).filter(child => child.k === "section");
+	now = 1200;
+	const prefix: Content[] = [
+		{ ...first, duration: 1200 },
+		{ type: "text", text: " " },
+		{ type: "thinking", thinking: "<!-- -->" },
+	];
+	message.set(assistant(prefix, 15));
+	expect(sections().map(node => node.p.role)).toEqual(["omp.thinking.live"]);
+	message.set(assistant([...prefix, second], 22));
+	expect(sections().map(node => node.id)).toEqual([section.id]);
+	expect(ui.get(section.id).p).toMatchObject({ role: "omp.thinking.live", collapsed: false });
+	expect(ui.get(body.id).p).toMatchObject({ text: "**Designing the server**\n\n**Choosing storage**", stream: true });
+
+	ui.send({ ev: "toggle", sf: ui.sf, id: section.id, collapsed: true });
+	message.set(assistant([...prefix, { ...second, duration: 850 }], 30));
+	expect(ui.get(section.id).p.collapsed).toBe(true);
+	finalized.set(true);
+	expect(sections().map(node => node.id)).toEqual([section.id]);
+	expect(ui.get(section.id).p).toMatchObject({ role: "omp.thinking", collapsed: true, took: 2050 });
+	expect(ui.get(body.id).p.stream).toBeFalsy();
+});
+
+test("replayed thinking joins across item boundaries but stops at answers, tools and images", async () => {
+	await using ui = await nativeShell();
+	const thought = (thinking: string): Content => ({ type: "thinking", thinking, duration: 500 });
+	const message = assistant(
+		[
+			thought("One"),
+			thought("Two"),
+			{ type: "text", text: "Progress" },
+			thought("Three"),
+			{ type: "toolCall", id: "call_1", name: "read", arguments: {} },
+			thought("Four"),
+			{ type: "image", data: PNG_1X1, mimeType: "image/png" },
+			thought("Five"),
+		],
+		50,
+	);
+	ui.shell.transcript.append(() => <AssistantMessageBlock model={{ message, finalized: true }} />);
+	const sections = ui.children(ui.get(ui.node("section").parent!)).filter(node => node.k === "section");
+	expect(sections.map(node => [ui.children(node).find(child => child.k === "md")?.p.text, node.p.took])).toEqual([
+		["One\n\nTwo", 1000],
+		["Three", 500],
+		["Four", 500],
+		["Five", 500],
+	]);
+});
+
 test("in Tern a finished reply keeps its SVG fence in its Markdown, for Tern to draw as it streamed", async () => {
 	const ui = await nativeShell();
 	await using _ = ui;
@@ -341,6 +402,41 @@ test("in Tern a finished reply keeps its SVG fence in its Markdown, for Tern to 
 		<AssistantMessageBlock model={{ message, finalized: true, renderSvg: true, now: () => 0 }} />
 	));
 	expect(String(ui.node("md", "t0").p.text)).toBe(text);
+});
+
+test("in Tern a streaming reply lifts its pictures as their tags close, side by side, into the nodes they settle in", async () => {
+	const ui = await nativeShell();
+	await using _ = ui;
+	const finalized = signal(false);
+	const reply = (text: string) => assistant([{ type: "text", text }], 2);
+	const message = signal(reply(`Look:\n\n${img("a")}\n\n<img src="data:image/png`));
+	ui.shell.transcript.append(() => (
+		<AssistantMessageBlock model={{ message, transient: true, finalized, renderEmbeds: true, now: () => 0 }} />
+	));
+	const gallery = ui.node("col", "embeds:t0.1");
+	expect(gallery.p.role).toBe("omp.embeds");
+	expect(ui.children(gallery).map(n => n.p.alt)).toEqual(["a"]);
+	// The tag still arriving shows nothing yet, not its source.
+	const shown = ui.children(ui.get(gallery.parent!)).map(n => n.id.slice(n.id.lastIndexOf("/") + 1));
+	expect(shown).toEqual(["t0", "embeds:t0.1"]);
+
+	message.set(reply(`Look:\n\n${img("a")}\n\n${img("b")}\n\nAft`));
+	expect(ui.node("md", "t0.2").p).toMatchObject({ text: "Aft", stream: true });
+	message.set(reply(`Look:\n\n${img("a")}\n\n${img("b")}\n\nAfter`));
+	const grown = ui.node("col", "embeds:t0.1");
+	expect(grown.id).toBe(gallery.id);
+	expect(ui.children(grown).map(n => [n.k, n.p.role, n.p.alt])).toEqual([
+		["image", "omp.embed", "a"],
+		["image", "omp.embed", "b"],
+	]);
+	const streamed = [...grown.c];
+	finalized.set(true);
+	const settled = ui.node("col", "embeds:t0.1");
+	expect(settled.id).toBe(gallery.id);
+	expect(settled.c).toEqual(streamed);
+	expect(ui.node("md", "t0").p.text).toBe("Look:");
+	expect(ui.node("md", "t0.2").p).toMatchObject({ text: "After" });
+	expect(ui.node("md", "t0.2").p.stream).toBeFalsy();
 });
 
 test("assistant embeds draw their image and page still, but do not load when images are turned off", async () => {
