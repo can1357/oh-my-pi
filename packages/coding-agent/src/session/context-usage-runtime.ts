@@ -10,7 +10,7 @@ import {
 import { logger } from "@oh-my-pi/pi-utils";
 import type { ScopeLike } from "../config/registry";
 import type { AgentSession } from "./agent-session";
-import { resolveSpeculationMethod } from "./compaction-methods";
+import { resolveSpeculationMethod } from "./compaction";
 import { estimateInlineSavings } from "./snapcompact-inline";
 import { resolveModelCompactionSettings } from "./model-compaction-threshold";
 import { resolveSpeculationLeadTokens } from "./speculation-lead";

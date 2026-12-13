@@ -234,6 +234,7 @@ const unsubscribe = session.subscribe(event => {
 - `cache_warming_start` / `cache_warming_end`
 - `config_warnings_changed`
 - `advisor_cost_changed` / `advisor_yielded`
+- `advisor_catchup_start` / `advisor_catchup_end` (the run is parked at a turn boundary until the named `advisors` catch up on review)
 
 `agent_end` includes `messages` and optional telemetry fields. It fires exactly
 once per run, when the run is over: nothing is streaming, no continuation is

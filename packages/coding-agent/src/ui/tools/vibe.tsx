@@ -13,7 +13,7 @@ import type { TspCardStatus, TspSpan, TspTone } from "@oh-my-pi/pi-wire";
 import { toolIntentLabel } from "@oh-my-pi/pi-wire";
 import type { JSXNode } from "@oh-my-pi/pi-tui";
 import type { VibeCli, VibeOp, VibeScreenSnapshot, VibeSessionState, VibeToolDetails } from "../../tools/details/vibe";
-import type { ToolPresenter, ToolResult, ToolView } from "./contract";
+import type { ToolPresenter, ToolResult, ToolView, ToolViewState } from "./contract";
 import { cleanText, ErrorText, NoteText, oneLine } from "./agent-common";
 import { resultText } from "./default";
 import { registerToolPresenter } from "./registry";
@@ -203,7 +203,7 @@ function ScreenCard(props: {
 	);
 }
 
-function callView(op: VibeOp, args: VibeArgs): ToolView {
+function callView(op: VibeOp, args: VibeArgs, state: ToolViewState): ToolView {
 	const label = vibeHead(callLabel(op, args, false));
 	const line = `vibe ${callLabel(op, args, true)}`;
 	if (op !== "spawn" && op !== "send") return { label, term: { look: "vibe", frame: "line", line, call: true } };
@@ -211,7 +211,9 @@ function callView(op: VibeOp, args: VibeArgs): ToolView {
 		label,
 		body: [
 			<Composer message={composerMessage(op, args)} />,
-			<spinner label={[{ s: "dim", t: op === "spawn" ? "booting CLI…" : "delivering…" }]} />,
+			state.cancelled ? undefined : (
+				<spinner label={[{ s: "dim", t: op === "spawn" ? "booting CLI…" : "delivering…" }]} />
+			),
 		],
 		preview: { lines: 3 },
 		term: { look: "vibe", frame: "composer", line },
@@ -335,8 +337,8 @@ function vibePresenter(op: VibeOp): ToolPresenter<VibeArgs, VibeToolDetails> {
 	return {
 		inline: true,
 		merge: true,
-		call: args => callView(op, args),
-		result: (result, state, args) => resultView(op, result, args, !state.isPartial),
+		call: (args, state) => callView(op, args, state),
+		result: (result, state, args) => resultView(op, result, args, !state.isPartial || state.cancelled === true),
 	};
 }
 

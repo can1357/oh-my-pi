@@ -8,8 +8,7 @@
  * 2. Shape validation rejects stale `schema`, `tasks`/`context` while batch
  *    is disabled, top-level `task` in batch calls, empty/invalid items,
  *    duplicate names, and a missing shared `context`.
- * 3. With `async.enabled=true`, a batch call registers one background job per
- *    item; with `async.enabled=false`, it blocks and returns merged results.
+ * 3. A managed batch registers one job per nonblocking item.
  *    Both modes forward the shared `context`; the flat form stays accepted at
  *    runtime for internal callers.
  */
@@ -188,7 +187,7 @@ describe("task.batch schema gating", () => {
 		expect(wireProperties(flat).schemaMode).toBeUndefined();
 		expect(flat.description).not.toContain("outputSchema");
 
-		const batch = await taskTool({ "task.batch": true, "async.enabled": true });
+		const batch = await taskTool({ "task.batch": true });
 		expect(itemProperties(batch).outputSchema).toBeUndefined();
 		expect(itemProperties(batch).schemaMode).toBeUndefined();
 		expect(batch.description).not.toContain("outputSchema");
@@ -199,7 +198,7 @@ describe("task.batch schema gating", () => {
 			taskAgent,
 			{ ...taskAgent, name: "reporter", description: "Reports a verdict", structured: true },
 		]);
-		const session = createSession({ "task.batch": true, "async.enabled": true });
+		const session = createSession({ "task.batch": true });
 		const tool = await TaskTool.create(session);
 		const navigation = "nested /reports/0/data";
 
@@ -254,7 +253,7 @@ describe("task.batch validation", () => {
 
 	it("rejects a misplaced specialist before spawning any agent", async () => {
 		const run = vi.spyOn(executorModule, "runSubprocess");
-		const tool = await taskTool({ "task.batch": true, "async.enabled": false });
+		const tool = await taskTool({ "task.batch": true });
 		const result = await tool.execute("misplaced-specialist", {
 			context: "Inspect changes without edits",
 			agent: "custom-auditor",
@@ -266,7 +265,7 @@ describe("task.batch validation", () => {
 
 	it("accepts a JSON-string tasks payload and repairs double-encoded prose", async () => {
 		const spawns = captureSpawns();
-		const tool = await taskTool({ "async.enabled": false, "task.batch": true });
+		const tool = await taskTool({ "task.batch": true });
 		const tasks = JSON.stringify([
 			{ name: "Alpha", task: "line one\\nline two\\nline three", solutionSpace: "Open-ended" },
 		]);
@@ -297,7 +296,7 @@ describe("task.batch validation", () => {
 
 	it("advertises solutionSpace as required but still spawns a model call that omits it", async () => {
 		const spawns = captureSpawns();
-		const tool = await taskTool({ "async.enabled": false, "task.batch": true });
+		const tool = await taskTool({ "task.batch": true });
 		const items = wireProperties(tool).tasks;
 		expect(isRecord(items) && isRecord(items.items) ? items.items.required : undefined).toContain("solutionSpace");
 
@@ -317,7 +316,6 @@ describe("task.batch validation", () => {
 		mockDiscovery({ ...taskAgent, model: ["default/route"] });
 		const spawns = captureSpawns();
 		const tool = await taskTool({
-			"async.enabled": false,
 			"task.batch": options.batch,
 			"task.structured": options.structured,
 			"task.isolation.enabled": options.isolation,
@@ -356,7 +354,6 @@ describe("task.batch validation", () => {
 		async options => {
 			const spawns = captureSpawns();
 			const tool = await taskTool({
-				"async.enabled": false,
 				"task.batch": options.batch,
 				"task.structured": options.structured,
 				"task.isolation.enabled": options.isolation,
@@ -380,9 +377,10 @@ describe("task.batch spawning", () => {
 	const asyncTool = (settings: Record<string, unknown> = {}, agentId?: string) => {
 		const manager = new AsyncJobManager({ onJobComplete: () => {} });
 		managers.push(manager);
-		return TaskTool.create(
-			createSession({ "async.enabled": true, "task.batch": true, ...settings }, { manager, agentId }),
-		).then(tool => ({ tool, manager }));
+		return TaskTool.create(createSession({ "task.batch": true, ...settings }, { manager, agentId })).then(tool => ({
+			tool,
+			manager,
+		}));
 	};
 
 	beforeEach(() => {
@@ -560,32 +558,11 @@ describe("task.batch spawning", () => {
 		expect(spawns[0]?.outputSchemaSource).toBeUndefined();
 	});
 
-	it("blocks batch execution when async.enabled is false even with a job manager", async () => {
-		mockDiscovery();
-		const spawns = captureSpawns();
-		const { tool, manager } = await asyncTool({ "async.enabled": false });
-
-		const result = await tool.execute("tc-sync-batch", {
-			context: "# Goal\nShared synchronous context.",
-			tasks: [
-				{ name: "Alpha", task: "Do A." },
-				{ name: "Beta", task: "Do B." },
-			],
-		} as TaskParams);
-
-		expect(firstText(result)).toContain("All done.");
-		expect(result.details?.async).toBeUndefined();
-		expect(result.details?.results.map(item => item.id).sort()).toEqual(["Alpha", "Beta"]);
-		expect(manager.getJob("Alpha")).toBeUndefined();
-		expect(manager.getJob("Beta")).toBeUndefined();
-		expect(spawns.map(spawn => spawn.context)).toEqual(Array(2).fill("# Goal\nShared synchronous context."));
-	});
-
 	it("ignores a caller-supplied effort unless task.enableEffort is on", async () => {
 		mockDiscovery();
 		const spawns = captureSpawns();
 		const run = async (settings: Record<string, unknown>, params: TaskParams) =>
-			(await taskTool({ "async.enabled": false, ...settings })).execute("tc-effort", params);
+			(await taskTool({ ...settings })).execute("tc-effort", params);
 		const batch = { context: "Shared.", tasks: [{ name: "Solo", task: "Reply OK.", effort: "hi" }] } as TaskParams;
 
 		// Stale or model-invented calls carry the unadvertised field in both shapes.
@@ -602,7 +579,7 @@ describe("task.batch spawning", () => {
 		captureSpawns(options =>
 			makeResult(options.id ?? "?", { output, outputMeta: { lineCount: 1, charCount: output.length } }),
 		);
-		const tool = await taskTool({ "async.enabled": false, "task.batch": false });
+		const tool = await taskTool({ "task.batch": false });
 
 		const text = firstText(
 			await tool.execute("tc", { name: "MissingArtifact", task: "Return a long report." } as TaskParams),
@@ -672,7 +649,7 @@ describe("batch model placement", () => {
 		"ignores an empty batch-root model without mutating submitted items (%p)",
 		async ({ model }) => {
 			const spawns = captureSpawns();
-			const tool = await taskTool({ "async.enabled": false, "task.batch": true, "task.perCallModel": "off" });
+			const tool = await taskTool({ "task.batch": true, "task.perCallModel": "off" });
 			const item = { task: "work", solutionSpace: "bounded", model: [] as string[] };
 			const params = { context: "ctx", model, tasks: [item] };
 			const snapshot = structuredClone(params);
@@ -688,7 +665,7 @@ describe("batch model placement", () => {
 
 	it("rejects a top-level model before dispatch even when wire validation is bypassed", async () => {
 		const spawns = captureSpawns();
-		const tool = await taskTool({ "task.batch": true, "async.enabled": false });
+		const tool = await taskTool({ "task.batch": true });
 
 		const result = await tool.execute("batch-model", {
 			context: "Shared context",
@@ -709,7 +686,7 @@ describe("batch model placement", () => {
 		"rejects a task call's model before dispatch while task.perCallModel is %s (batch: %p)",
 		async (mode, batch) => {
 			const spawns = captureSpawns();
-			const tool = await taskTool({ "task.batch": batch, "async.enabled": false, "task.perCallModel": mode });
+			const tool = await taskTool({ "task.batch": batch, "task.perCallModel": mode });
 			// A role alias is not an exact selector, but the disabled gate is what the caller must hear first.
 			const work = { task: "Do work", solutionSpace: "c", model: "@smol" };
 			// Through shared argument validation, as a model's tool call arrives: `model` must reach preflight in both shapes.

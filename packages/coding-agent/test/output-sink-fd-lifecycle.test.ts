@@ -25,7 +25,7 @@ function artifactNotice(summary: OutputSummary) {
 
 /** Sink spilling to `<tmp>/<id>.txt` whose artifact writer is spied, retaining real file/descriptor behavior. */
 function instrumented(id: string, options: SinkOptions = {}) {
-	const temp = TempDir.createSync("@output-sink-fd-");
+	const temp = TempDir.createSync("output-sink-fd-");
 	const artifactPath = temp.join(`${id}.txt`);
 	const file = Bun.file(artifactPath);
 	const writer = file.writer();
@@ -61,7 +61,7 @@ function expectLost(summary: OutputSummary, error: OutputSummary["artifactError"
 
 describe("OutputSink fd lifecycle", () => {
 	test("dispose() releases the spill descriptor on error/abort paths that skip dump()", async () => {
-		using temp = TempDir.createSync("@output-sink-fd-");
+		using temp = TempDir.createSync("output-sink-fd-");
 		const skill = temp.join("SKILL.md");
 		await Bun.write(skill, "# skill\n");
 		// Cross the 64-descriptor limit used by the leak repro.
@@ -107,7 +107,7 @@ describe("OutputSink fd lifecycle", () => {
 	});
 
 	test("an artifact open failure is terminal even when its target becomes writable", async () => {
-		using temp = TempDir.createSync("@output-sink-fd-");
+		using temp = TempDir.createSync("output-sink-fd-");
 		const artifactPath = temp.join("blocked");
 		await fs.mkdir(artifactPath);
 		const sink = outputSink(artifactPath, "incomplete");

@@ -1,11 +1,11 @@
 /**
  * Terminal look of the swipe deck (`omp.ask.card`, look `omp.swipe-deck`): a box titled `Ask · N of M` (the
- * countdown in parentheses) holding the form's text, what the last card got, the deck, a pip per card, and the
- * keys. The deck is drawn as 3D cards rasterized into characters (`./card-raster`): the top card at rest, its
- * face showing the card's pictures as coloured characters over its question; the next ones askew under it. A
- * decided card flies off its side — rolling, turning away, stamped with its verdict — while the card under it
- * rises into place; an undone card flies back. While the deck waits its cards sway gently. Once every card is
- * decided the top card holds the tally.
+ * countdown in parentheses) holding the form's text, what the last card got, the deck, the top card's note (its
+ * editor while open), a pip per card, and the keys. The deck is drawn as 3D cards rasterized into characters
+ * (`./card-raster`): the top card at rest, its face showing the card's pictures as coloured characters over its
+ * question; the next ones askew under it. A decided card flies off its side — rolling, turning away, stamped
+ * with its verdict — while the card under it rises into place; an undone card flies back. While the deck waits
+ * its cards sway gently. Once every card is decided the top card holds the tally.
  *
  * The box takes at most 70% of the terminal: the form's text gives way to the deck, a card's text to its
  * pictures. Hidden (alt+h) it is one line.
@@ -17,10 +17,11 @@ import { truncate, visibleWidth, wrap } from "@oh-my-pi/pi-tui/text/width";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { hexToRgb } from "@oh-my-pi/pi-utils/color";
 import { type MediaState, pictureRowLimit } from "../../forms/html-form/media";
-import type { Decision, SwipeDeckModel, Verdict } from "../../forms/html-form/swipe-model";
+import type { Arrival, Decision, SwipeDeckModel, Verdict } from "../../forms/html-form/swipe-model";
 import { actionKey, formatKeyHint } from "../../keys/hints";
 import { defineAskCardLook } from "../panels/ask-dialog";
 import { boxRows, termOf } from "../panels/common";
+import { caretField } from "../pickers/common";
 import { CardCanvas, type Face, type Pose, type Surface } from "./card-raster";
 import { blockLines, hiddenAskRow, styled } from "./html-form";
 import {
@@ -72,23 +73,36 @@ const RISE_MS = 900;
 /** Theme colour of each verdict. */
 const COLOR: Record<Verdict, string> = { yes: "success", no: "error", skip: "muted" };
 /** Glyph of each verdict, as its button shows it. */
-const GLYPH: Record<Verdict, string> = { yes: "♥", no: "✕", skip: "↑" };
+const GLYPH: Record<Verdict, string> = { yes: "♥", no: "✕", skip: "»" };
+/** Glyph marking a note. */
+const NOTE = "✎";
 
-/** The keys deciding the top card (sending once every card is decided) and undoing the last verdict. */
+/**
+ * The keys deciding the top card (sending once every card is decided), noting it and stepping back a card;
+ * saving or keeping the note while one is open.
+ */
 function deckKeys(model: SwipeDeckModel): string[] {
+	if (model.note())
+		return [`${actionKey("tui.input.submit")} save`, "blank removes", `${actionKey("tui.select.cancel")} keep`];
 	const top = model.cards[model.current()];
 	const keys = top
-		? [`${formatKeyHint("left")} ${top.no}`, `${formatKeyHint("right")} ${top.yes}`, `${formatKeyHint("up")} skip`]
+		? [
+				`${formatKeyHint("left")} ${top.no}`,
+				`${formatKeyHint("right")} ${top.yes}`,
+				`${formatKeyHint("up")} note`,
+				`${formatKeyHint("s")} skip`,
+			]
 		: [`${formatKeyHint("enter")} send`];
-	if (model.current() > 0) keys.push(`${formatKeyHint("backspace")} undo`);
+	if (model.current() > 0) keys.push(`${formatKeyHint("down")} back`);
 	return keys;
 }
 
 /**
  * The deck's keys on one line, which the composer under it shows while the deck holds them: deciding the top
- * card (or sending), undo, the composer and hiding.
+ * card (or sending), noting it, stepping back, the composer and hiding; the open note's keys while one is open.
  */
 export function swipeDeckKeyHints(model: SwipeDeckModel): string {
+	if (model.note()) return deckKeys(model).join(" · ");
 	const hide = actionKey("app.ask.hide");
 	const composer = `${actionKey("tui.select.cancel")} composer${hide ? ` · ${hide} hide` : ""}`;
 	return [...deckKeys(model), composer].join(" · ");
@@ -115,26 +129,46 @@ function introLines(cx: PaintContext, look: Partial<SwipeDeckLook>, width: numbe
 	]);
 }
 
-/** What the last decided card got, over its question: `♥ Keep  Dark mode by default?`. */
+/**
+ * What the card before the top one got, `✎` when it has a note, over its question: `♥ Keep ✎  Dark mode by
+ * default?`; blank while that card is undecided.
+ */
 function lastVerdictRow(theme: Theme, model: SwipeDeckModel, width: number): string {
-	const verdicts = model.verdicts();
-	const last = verdicts.length - 1;
-	const verdict = verdicts[last];
+	const last = model.current() - 1;
+	const verdict = model.verdicts()[last];
 	if (verdict === undefined) return "";
-	const card = model.cards[last]!;
-	const label = verdict === "yes" ? card.yes : verdict === "no" ? card.no : "Skipped";
+	const label = verdict === "skip" ? "Skipped" : model.cardLabel(last, verdict);
+	const noted = model.notes().has(last) ? ` ${theme.fg("accent", NOTE)}` : "";
 	const question = theme.fg("dim", flattenLine(model.questions[last]!));
-	return truncate(`${theme.fg(COLOR[verdict], `${GLYPH[verdict]} ${label}`)}  ${question}`, width, "…");
+	return truncate(`${theme.fg(COLOR[verdict], `${GLYPH[verdict]} ${label}`)}${noted}  ${question}`, width, "…");
 }
 
-/** A pip per card in its verdict's colour, the top card `◉`, the rest `○`; `N of M` when they do not fit. */
+/**
+ * The top card's note under the deck, lined up with the card (`left` cells in, `width` wide): its editor while
+ * open, else the saved note; none without either.
+ */
+function noteRows(theme: Theme, model: SwipeDeckModel, left: number, width: number): string[] {
+	const indent = " ".repeat(left);
+	const prompt = `${theme.fg("accent", NOTE)} `;
+	const line = model.note();
+	if (line) return [indent + caretField(theme, prompt, line.text.replace(/[\n\r\t]/g, " "), line.cursor, width)];
+	const saved = model.notes().get(model.current());
+	if (saved === undefined) return [];
+	return [indent + prompt + theme.fg("muted", truncate(flattenLine(saved), Math.max(1, width - 2), "…"))];
+}
+
+/**
+ * A pip per card: the top card `◉`, decided ones `●` in their verdict's colour, undecided ones `○`; `N of M` when
+ * they do not fit.
+ */
 function pipRow(theme: Theme, model: SwipeDeckModel, width: number): string {
 	const verdicts = model.verdicts();
+	const current = model.current();
 	if (model.cards.length * 2 - 1 > width) return center(theme.fg("muted", model.progress()), width);
 	const pips = model.cards.map((_, index) => {
 		const verdict = verdicts[index];
-		if (verdict) return theme.fg(COLOR[verdict], "●");
-		return index === verdicts.length ? theme.fg("accent", "◉") : theme.fg("dim", "○");
+		if (index === current) return theme.fg("accent", "◉");
+		return verdict ? theme.fg(COLOR[verdict], "●") : theme.fg("dim", "○");
 	});
 	return center(pips.join(" "), width);
 }
@@ -145,8 +179,14 @@ function pipRow(theme: Theme, model: SwipeDeckModel, width: number): string {
 const kStarted = Symbol("swipe-deck.started");
 const kSettled = Symbol("swipe-deck.settled");
 
-/** A decision moving a card: flying it off, or back after an undo. */
+/** A decision flying its card off. */
 interface MovingDecision extends Decision {
+	[kStarted]?: number;
+	[kSettled]?: true;
+}
+
+/** An arrival flying its card back on top. */
+interface MovingArrival extends Arrival {
 	[kStarted]?: number;
 	[kSettled]?: true;
 }
@@ -161,7 +201,11 @@ interface DealingDeck extends SwipeDeckModel {
  * Milliseconds `motion` has run, up to `length`; `length` without one, under reduced motion and once it ran its
  * course. Only a running motion reads the smooth (20 Hz) clock; the idle wobble makes do with the spinner's.
  */
-function elapsed(cx: PaintContext, motion: MovingDecision | DealingDeck | undefined, length: number): number {
+function elapsed(
+	cx: PaintContext,
+	motion: MovingDecision | MovingArrival | DealingDeck | undefined,
+	length: number,
+): number {
 	if (!motion || motion[kSettled] || cx.reduceMotion) return length;
 	const now = cx.now(true);
 	motion[kStarted] ??= now;
@@ -261,7 +305,10 @@ function surfaces(theme: Theme, focused: boolean): { top: Surface; under: Surfac
 	return { top, under: { ...top, rim: rgb("border"), face: rgb("dim") } };
 }
 
-/** The deck at its current moment: the cards under the top one, the top card, and a card flying off or back. */
+/**
+ * The deck at its current moment: the cards under the top one, the top card, and a card flying off or back; a
+ * card that has a verdict wears its stamp.
+ */
 function deckRows(
 	cx: PaintContext,
 	model: SwipeDeckModel,
@@ -275,46 +322,51 @@ function deckRows(
 	const canvas = new CardCanvas(stage.width, canvasHeight);
 	const { width, height } = stage.card;
 	const index = model.current();
+	const verdicts = model.verdicts();
 	const leaving: MovingDecision | undefined = model.leaving();
-	const undone: MovingDecision | undefined = model.undone();
+	const arriving: MovingArrival | undefined = model.arriving();
 	const deck: DealingDeck = model;
-	// A decision flies its card off while the card under it rises; an undo flies it back; the first card rises
-	// as the deck shows. The card rising settles slowly, its letters lining up as it straightens.
+	// A decision flies its card off while the card under it rises; a step back or a pip flies a card back on; the
+	// first card rises as the deck shows. The card rising settles slowly, its letters lining up as it straightens.
 	const ran = elapsed(cx, leaving, RISE_MS);
 	const leave = leaving ? Math.min(1, ran / LEAVE_MS) : 1;
 	const rise = leaving ? ran / RISE_MS : elapsed(cx, deck, RISE_MS) / RISE_MS;
-	const back = elapsed(cx, undone, RETURN_MS) / RETURN_MS;
+	const back = elapsed(cx, arriving, RETURN_MS) / RETURN_MS;
 	// The cards on the deck sway while it waits (the clock at the spinner's pace: a slow motion needs no more).
 	const now = cx.reduceMotion ? undefined : cx.now();
 	const sway = (pose: Pose, phase: number): Pose => (now === undefined ? pose : wobble(pose, now, phase));
 	const rest = sway(stage.rest, 0);
 	const face = (at: number): Face => {
 		const card = model.cards[at];
-		if (card) return cardFace(card, at, width, height, layout);
-		const keys = [`${formatKeyHint("enter")} send`, `${formatKeyHint("backspace")} undo`];
-		return doneFace(model, { width, height }, keys, palette);
+		if (!card) {
+			const keys = [`${formatKeyHint("enter")} send`, `${formatKeyHint("down")} back`];
+			return doneFace(model, { width, height }, keys, palette);
+		}
+		const plain = cardFace(card, at, width, height, layout);
+		const verdict = verdicts[at];
+		if (!verdict) return plain;
+		return stampedFace(plain, verdict, model.cardLabel(at, verdict), palette.verdict[verdict], theme.symbols.box);
 	};
 	const blank: Face = { width, height, cells: [] };
-	// An undone card flies back onto the card that was on top; otherwise the top card is the current one.
-	const returning = undone !== undefined && back < 1;
-	const top = returning ? index + 1 : index;
-	// The cards under the top one, deepest first.
-	for (let depth = Math.min(STACK_DEPTH, model.cards.length - top - 1); depth >= 1; depth--)
+	// An arriving card flies back onto the card that was on top; otherwise the top card is the current one.
+	const returning = arriving !== undefined && back < 1;
+	const top = returning ? arriving.over : index;
+	// The cards still undecided under the top one, deepest first.
+	const left = verdicts.filter((verdict, at) => verdict === undefined && at !== top).length;
+	for (let depth = Math.min(STACK_DEPTH, left); depth >= 1; depth--)
 		canvas.draw(blank, sway(under(stage, depth), depth * 2.1), underSurface);
 	canvas.draw(face(top), returning ? rest : between(sway(under(stage, 1), 2.1), rest, settle(rise)), topSurface);
 	const flying =
 		leaving && leave < 1
-			? { decision: leaving, out: leave ** 2 }
+			? { card: leaving.card, out: leave ** 2 }
 			: returning
-				? { decision: undone, out: 1 - settle(back) }
+				? { card: arriving.card, out: 1 - settle(back) }
 				: undefined;
 	if (flying) {
-		const { card, verdict } = flying.decision;
-		const decided = model.cards[card]!;
-		const label = verdict === "yes" ? decided.yes : verdict === "no" ? decided.no : "Skip";
-		const tint = palette.verdict[verdict];
-		const stamped = stampedFace(face(card), verdict, label, tint, theme.symbols.box);
-		canvas.draw(stamped, away(stage, verdict, flying.out), { ...topSurface, rim: tint });
+		// An undecided card a pip brought back drops in from above, as a skipped one leaves.
+		const verdict = verdicts[flying.card];
+		const rim = verdict ? palette.verdict[verdict] : topSurface.rim;
+		canvas.draw(face(flying.card), away(stage, verdict ?? "skip", flying.out), { ...topSurface, rim });
 	}
 	return canvas.rows(theme.depth);
 }
@@ -328,9 +380,11 @@ function paintSwipeDeck(node: UiNode, cx: PaintContext): Block {
 	const index = model.current();
 	const head = title(model, look.remaining);
 	if (model.hidden()) {
-		const left = model.cards.length - index;
+		const left = model.verdicts().filter((verdict, at) => verdict === undefined && at !== index).length;
 		const summary =
-			left === 0 ? "every card decided" : `${model.questions[index]}${left > 1 ? ` (+${left - 1} more)` : ""}`;
+			index === model.cards.length
+				? "every card decided"
+				: `${model.questions[index]}${left > 0 ? ` (+${left} more)` : ""}`;
 		return { rows: [hiddenAskRow(cx, head, flattenLine(summary))] };
 	}
 	const inner = cx.width - 4;
@@ -338,7 +392,11 @@ function paintSwipeDeck(node: UiNode, cx: PaintContext): Block {
 	const limit = Math.max(1, Math.min(Math.floor(terminalRows * HEIGHT_RATIO), cx.height ?? Infinity) - CHROME_ROWS);
 	const pictureRows = pictureRowLimit(terminalRows);
 	const above = [lastVerdictRow(theme, model, inner)];
+	// A card as wide as the box allows; its note lines up under it.
+	const cardWidth = Math.min(inner, Math.max(16, Math.min(MAX_CARD_WIDTH, inner - 6)));
+	const cardLeft = Math.floor((inner - cardWidth) / 2);
 	const below = [
+		...noteRows(theme, model, cardLeft, cardWidth),
 		pipRow(theme, model, inner),
 		center(theme.fg("dim", truncate(deckKeys(model).join(" · "), inner, "…")), inner),
 		...(look.skipNotice
@@ -346,9 +404,8 @@ function paintSwipeDeck(node: UiNode, cx: PaintContext): Block {
 			: []),
 	];
 	const intro = introLines(cx, look, inner, pictureRows);
-	// A card as wide as the box allows, as tall as the tallest card's content needs (every card the same size, so
-	// the deck stays put), card-shaped at least while that leaves the form's text a few rows, and within the box.
-	const cardWidth = Math.min(inner, Math.max(16, Math.min(MAX_CARD_WIDTH, inner - 6)));
+	// A card as tall as the tallest card's content needs (every card the same size, so the deck stays put),
+	// card-shaped at least while that leaves the form's text a few rows, and within the box.
 	const tallest = Math.max(1, limit - above.length - below.length - ABOVE - BELOW);
 	const layout: CardLayout = {
 		media: look.media,
@@ -363,7 +420,7 @@ function paintSwipeDeck(node: UiNode, cx: PaintContext): Block {
 	const stage: Stage = {
 		width: inner,
 		card: { width: cardWidth, height: cardHeight },
-		rest: { x: Math.floor((inner - cardWidth) / 2) + cardWidth / 2, y: ABOVE + cardHeight / 2 },
+		rest: { x: cardLeft + cardWidth / 2, y: ABOVE + cardHeight / 2 },
 	};
 	const deck = deckRows(cx, model, stage, layout, ABOVE + cardHeight + BELOW);
 	// The form's text takes what the deck leaves, a blank row parting it from the deck.

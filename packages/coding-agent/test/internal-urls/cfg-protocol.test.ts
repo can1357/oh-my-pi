@@ -234,7 +234,7 @@ describe("CfgProtocolHandler", () => {
 	});
 
 	it("reports a saved bash.patterns list as applied under project rules that prepend to it", async () => {
-		await using dir = TempDir.createSync("@omp-cfg-merged-list-");
+		await using dir = TempDir.createSync("omp-cfg-merged-list-");
 		const agentDir = path.join(dir.path(), "agent");
 		const projectDir = path.join(dir.path(), "project");
 		const resetDir = path.join(dir.path(), "reset");

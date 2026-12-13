@@ -97,7 +97,7 @@ describe("runSharpshooterConsolidation", () => {
 	let temp: TempDir;
 	let harness: Harness;
 	beforeEach(() => {
-		temp = TempDir.createSync("@pi-sharpshooter-consolidate-");
+		temp = TempDir.createSync("pi-sharpshooter-consolidate-");
 		harness = createHarness(temp.path());
 	});
 	afterEach(async () => {

@@ -692,6 +692,8 @@ export class Draft {
 	readonly skipped: readonly string[];
 	/** Whether the session keeps a change journal; without one nothing is attributed. */
 	readonly journaled: boolean;
+	/** Characters of file text the draft holds (each changed file's HEAD and worktree content); the `commit` prelude budgets its kept drafts by it. */
+	readonly textChars: number;
 	#files: FileChange[];
 
 	constructor(init: DraftInit) {
@@ -705,6 +707,9 @@ export class Draft {
 		this.skipped = init.skipped;
 		this.journaled = init.journaled;
 		this.#files = init.files;
+		let chars = 0;
+		for (const file of init.files) chars += (file.head?.length ?? 0) + (file.work?.length ?? 0);
+		this.textChars = chars;
 	}
 
 	/** Changed paths in the draft. */
@@ -867,7 +872,7 @@ export class Draft {
 				known.add(id);
 				if (wanted && !wanted.includes(String(hunkIndex + 1)) && !wanted.includes(id)) return;
 				if (pattern && !unitOps.some(op => pattern.test(op.text))) return;
-				ops.push(...unitOps);
+				for (const op of unitOps) ops.push(op);
 			});
 		});
 		if (wanted) {

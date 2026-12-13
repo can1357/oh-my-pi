@@ -81,6 +81,8 @@
 		const element = Object.assign(Object.create(null), entry);
 		const role = element.role;
 		let line = `[${showField(element.id, inspect)}] ${typeof role === "string" && /^\S+$/.test(role) ? role : showField(role, inspect)}`;
+		// States before the free text, so the output's column cap cuts the text first.
+		if (Array.isArray(element.states) && element.states.length > 0) line += ` ${element.states.join(" ")}`;
 		for (const key of ["name", "value", "description", "keyshortcuts"]) {
 			if (element[key] !== undefined)
 				line += ` ${key === "name" ? "" : `${key}=`}${showField(element[key], inspect)}`;
@@ -88,7 +90,6 @@
 		for (const [key, value] of Object.entries(element)) {
 			if (!knownElementKeys.has(key) && value !== undefined) line += ` ${key}=${showField(value, inspect)}`;
 		}
-		if (Array.isArray(element.states) && element.states.length > 0) line += ` ${element.states.join(" ")}`;
 		return line;
 	};
 	const withPrintForm = observation => {
@@ -116,9 +117,13 @@
 		printAs(observation, "Observation {", "}", inspect => {
 			const lines = [];
 			for (const [key, value] of Object.entries(observation)) {
-				if (key !== "elements" && value !== undefined) lines.push(`${key}: ${showField(value, inspect)}`);
+				if (key !== "elements" && key !== "filter" && value !== undefined) {
+					lines.push(`${key}: ${showField(value, inspect)}`);
+				}
 			}
-			lines.push(`elements (${elements.length}; tab.id(n) acts on [n]):`);
+			const filter = observation.filter;
+			const summary = filter ? ` (filter ${filter.label}: ${elements.length} of ${filter.total} elements)` : "";
+			lines.push(`elements (${elements.length}; tab.id(n) acts on [n])${summary}:`);
 			for (const element of elements) lines.push(elementLine(element, inspect));
 			return lines;
 		});
