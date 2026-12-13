@@ -142,6 +142,42 @@ describe("local guess", () => {
 		expect(lines(["Region", "2025 Revenue", ...revenue], regions)).toBe(false);
 	});
 
+	it("draws period lines only through steps in time order", () => {
+		const lines = (header: string[], rows: string[][]) => {
+			const plan = planChart(analyzeTable(header, rows));
+			return plan?.kind === "line" && plan.transpose;
+		};
+		const sales = [
+			["North", "100", "120", "200", "220"],
+			["South", "90", "110", "180", "200"],
+		];
+		expect(lines(["Region", "Q1 2025", "Q2 2025", "Q1 2026", "Q2 2026"], sales)).toBe(true);
+		const yearOnYear = sales.map(([name, a, b, c, d]) => [name!, a!, c!, b!, d!]);
+		expect(lines(["Region", "Q1 2025", "Q1 2026", "Q2 2025", "Q2 2026"], yearOnYear)).toBe(false);
+		expect(lines(["Region", "Q3", "Q4", "Q1", "Q2"], sales)).toBe(true);
+		expect(lines(["Region", "Q1", "Q3", "Q2", "Q4"], sales)).toBe(false);
+	});
+
+	it("keeps rows a status column badges in a chart of the rows", () => {
+		const products = [
+			["Widgets", "12", "14", "13", "16"],
+			["Gadgets", "8", "9", "11", "10"],
+			["Gizmos", "4", "5", "7", "9"],
+			["Doohickeys", "6", "7", "6", "8"],
+		];
+		const quarters = ["Q1", "Q2", "Q3", "Q4"];
+		const statuses = ["PASS", "FAIL", "PASS", "FAIL"];
+		const badged = analyzeTable(
+			["Product", "Status", ...quarters],
+			products.map(([name, ...values], at) => [name!, statuses[at]!, ...values]),
+		);
+		const spec = buildChart(badged, planChart(badged)!)!;
+		expect(spec.kind === "line" && spec.transposed).toBe(false);
+		expect([...new Set(spec.status)].sort()).toEqual(["bad", "good"]);
+		const plain = planChart(analyzeTable(["Product", ...quarters], products));
+		expect(plain?.kind === "line" && plain.transpose).toBe(true);
+	});
+
 	it("states no factor for a period line that changes sign", () => {
 		const quarters = request([
 			["Product", "Q1", "Q2", "Q3", "Q4"],

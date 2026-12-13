@@ -533,32 +533,63 @@ function stepMeasure(header: string): string {
 		.join(" ");
 }
 
+/** A year a step header writes (`2026` in `Q1 2026`, `FY2026`, `FY26`), placing its month, quarter or half. */
+const STEP_YEAR = /\b(?:fy\s?)?((?:19|20)\d\d)\b|\bfy\s?(\d\d)\b/i;
+
+/**
+ * Where a header of step `kind` ({@link stepKind}) falls: its month, quarter or half as a month of the year it
+ * writes (`Q1 2026` after `Q4 2025`), its date, its year, or its run's number; undefined when it writes nothing
+ * to place it by.
+ */
+function stepPosition(header: string, kind: string): number | undefined {
+	if (kind === "date") {
+		const time = Date.parse(header);
+		return Number.isFinite(time) ? time : undefined;
+	}
+	const year = STEP_YEAR.exec(header);
+	const months = year ? 12 * Number(year[1] ?? `20${year[2]}`) : 0;
+	if (kind === "year") return year ? months : undefined;
+	if (kind === "month")
+		return months + "janfebmaraprmayjunjulaugsepoctnovdec".indexOf(header.slice(0, 3).toLowerCase()) / 3;
+	// Both read `Q3`/`H2` at the start of the header (`SEQUENCE_LABEL`, `PERIOD_HEADER`).
+	if (kind === "quarter" || kind === "half") return months + (kind === "quarter" ? 3 : 6) * (Number(header[1]) - 1);
+	const run = /\d+(?:\.\d+)?/.exec(header);
+	return run ? Number(run[0]) : undefined;
+}
+
 /**
  * The measures when they are all step columns ({@link stepKind}) of one quantity: {@link MIN_LINE_ROWS} or more (a
  * line through the columns needs as many points as one down the rows) naming one measure (`Q1 Revenue | Q2
- * Revenue`, not `Q1 Revenue | Q1 Profit`) by steps of one kind (`Q1 2026 | Q2 2026`, not `2025 | Q1 2026`) in one
- * unit throughout (`MB/s` in every cell: rates are not converted), with no `a → b` cells, beside 2 to
- * {@link MAX_LINES} `rows` that share one scale (typical sizes within {@link QUANTITY_SPREAD}× of each other:
- * `Revenue 120` beside `Customers 4500` are metrics of their own); undefined otherwise. A measure beside the steps
- * (`Average latency`) keeps the table's other charts: `measures` come with real aggregates of the steps already
- * dropped.
+ * Revenue`, not `Q1 Revenue | Q1 Profit`) by steps of one kind in time order (`Q1 2026 | Q2 2026`, not
+ * `2025 | Q1 2026` or `Q1 2025 | Q1 2026 | Q2 2025`) in one unit throughout (`MB/s` in every cell: rates are not
+ * converted), with no `a → b` cells, beside 2 to {@link MAX_LINES} `rows` that share one scale (typical sizes
+ * within {@link QUANTITY_SPREAD}× of each other: `Revenue 120` beside `Customers 4500` are metrics of their own);
+ * undefined otherwise. A measure beside the steps (`Average latency`) keeps the table's other charts: `measures`
+ * come with real aggregates of the steps already dropped.
  */
 function stepRun(measures: readonly TableColumn[], rows: readonly number[]): readonly TableColumn[] | undefined {
 	const first = measures[0];
 	if (!first || measures.length < MIN_LINE_ROWS || rows.length < 2 || rows.length > MAX_LINES) return undefined;
 	const measure = stepMeasure(first.header);
 	const kind = stepKind(first.header);
-	const run =
-		kind !== undefined &&
-		measures.every(
-			column =>
-				stepKind(column.header) === kind &&
-				stepMeasure(column.header) === measure &&
-				!column.mixed &&
-				column.arrowShare === 0 &&
-				column.dim === first.dim &&
-				column.unit === first.unit,
-		);
+	if (kind === undefined) return undefined;
+	const run = measures.every(
+		column =>
+			stepKind(column.header) === kind &&
+			stepMeasure(column.header) === measure &&
+			!column.mixed &&
+			column.arrowShare === 0 &&
+			column.dim === first.dim &&
+			column.unit === first.unit,
+	);
+	// Steps run forward in time: `Q1 2025 | Q1 2026 | Q2 2025` would join two years' quarters out of order. Months,
+	// quarters or halves that write no year may wrap once into the next (`Nov | Dec | Jan | Feb`).
+	const positions = measures.flatMap(column => stepPosition(column.header, kind) ?? []);
+	const backs = positions.filter((position, at) => at > 0 && position < positions[at - 1]!).length;
+	const yearless =
+		(kind === "month" || kind === "quarter" || kind === "half") &&
+		!measures.some(column => STEP_YEAR.test(column.header));
+	const forward = backs === 0 || (yearless && backs === 1 && positions.at(-1)! <= positions[0]!);
 	// Each row draws its whole line: a row with fewer than two numbers would drop out of the chart with its notes,
 	// and an `a–b` interval has no one point on it.
 	const whole = rows.every(row => {
@@ -568,7 +599,9 @@ function stepRun(measures: readonly TableColumn[], rows: readonly number[]): rea
 			cells.every(cell => !isNumber(cell) || (cell.upper === undefined && sameChartUnit(cell, first)))
 		);
 	});
-	return run && whole && pairSpread(positiveColumns(measures, rows)) < QUANTITY_SPREAD ? measures : undefined;
+	return run && forward && whole && pairSpread(positiveColumns(measures, rows)) < QUANTITY_SPREAD
+		? measures
+		: undefined;
 }
 
 /** Distinct series colors (`c1`…`c6`): the most segments a stacked bar tells apart. */
@@ -1109,9 +1142,11 @@ function guessShape(table: TableAnalysis): ChartPlan | undefined {
 	if (rows.length === 2 && measures.length === 1) return undefined;
 	// Ordered steps across the columns (`Q1 | Q2 | Q3 | Q4`, `Jan | Feb | …`, `2023 | 2024 | …`) of one quantity
 	// beside a few named rows that are not an axis themselves: each row is a line through them in a color of its
-	// own, where a heatmap's one hue or bars grouped by step hid each row's trend.
+	// own, where a heatmap's one hue or bars grouped by step hid each row's trend. Rows a status column badges
+	// (`PASS`/`FAIL`) keep a chart of the rows, where the badges have a place.
 	const steps = label && !order ? stepRun(measures, rows) : undefined;
-	if (steps) return plan("line", steps, true);
+	const line = steps && plan("line", steps, true);
+	if (line && guessStatus(table, line) === undefined) return line;
 	if (order === "temporal" && calendarRows(rows, label, measures)) return plan("calendar", measures);
 	if (order && rows.length >= MIN_LINE_ROWS) {
 		const lead = measures[0]!.dim;
