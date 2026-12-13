@@ -274,4 +274,40 @@ describe("blob packs", () => {
 			fs.rmSync(dir, { recursive: true, force: true });
 		}
 	});
+
+	it("heads an empty pack a stopped restore left behind before writing into it", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-blob-pack-"));
+		try {
+			const source = new BlobStore(path.join(dir, "source"));
+			const first = source.putPackedSync(Buffer.from("first record"))!;
+			const second = source.putPackedSync(Buffer.from("second record"))!;
+			const target = new BlobStore(path.join(dir, "target"));
+			const pack = blobPackPath(target.dir, parseBlobPackRef(first)!.pack);
+			fs.mkdirSync(path.dirname(pack), { recursive: true });
+			fs.writeFileSync(pack, "");
+			target.restorePackFrameSync(first, source.getPackFrameSync(first)!);
+			expect(fs.readFileSync(pack).subarray(0, 8).toString()).toBe("OMPPACK1");
+			target.restorePackFrameSync(second, source.getPackFrameSync(second)!);
+			expect(target.getPackedSync(second)?.toString()).toBe("second record");
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("reads a restored pack's sidecar once when its frames are restored again", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-blob-pack-"));
+		try {
+			const source = new BlobStore(path.join(dir, "source"));
+			const refs = Array.from({ length: 20 }, (_, i) => source.putPackedSync(Buffer.from(`record ${i}`))!);
+			const target = new BlobStore(path.join(dir, "target"));
+			for (const ref of refs) target.restorePackFrameSync(ref, source.getPackFrameSync(ref)!);
+			const reads = vi.spyOn(fs, "readFileSync");
+			for (const ref of refs) target.restorePackFrameSync(ref, source.getPackFrameSync(ref)!);
+			const sidecarReads = reads.mock.calls.filter(([file]) => String(file).endsWith(".restored")).length;
+			expect(sidecarReads).toBeLessThanOrEqual(1);
+		} finally {
+			vi.restoreAllMocks();
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });

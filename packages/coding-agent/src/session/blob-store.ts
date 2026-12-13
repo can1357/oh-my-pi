@@ -285,21 +285,39 @@ function restoredExtentsPath(pack: string): string {
 	return `${pack}.restored`;
 }
 
+interface RestoredExtents {
+	extents: { offset: number; length: number }[];
+	/** `<offset> <length>` of each extent, for an exact lookup. */
+	keys: Set<string>;
+}
+
+/** Parsed sidecars by path, with the size and mtime they were parsed at; a sidecar only grows by appends. */
+const restoredExtentsCache = new Map<string, RestoredExtents & { size: number; mtimeMs: number }>();
+
 /** The restored records of a pack that restores created; undefined for a pack a writer filled. */
-function readRestoredExtents(pack: string): { offset: number; length: number }[] | undefined {
-	let text: string;
-	try {
-		text = fs.readFileSync(restoredExtentsPath(pack), "utf8");
-	} catch (err) {
-		if (isEnoent(err)) return undefined;
-		throw err;
+function readRestoredExtents(pack: string): RestoredExtents | undefined {
+	const sidecar = restoredExtentsPath(pack);
+	const stat = fs.statSync(sidecar, { throwIfNoEntry: false });
+	if (!stat) {
+		restoredExtentsCache.delete(sidecar);
+		return undefined;
 	}
-	const extents: { offset: number; length: number }[] = [];
-	for (const line of text.split("\n")) {
+	const cached = restoredExtentsCache.get(sidecar);
+	if (cached && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) return cached;
+	const parsed = {
+		extents: [] as RestoredExtents["extents"],
+		keys: new Set<string>(),
+		size: stat.size,
+		mtimeMs: stat.mtimeMs,
+	};
+	for (const line of fs.readFileSync(sidecar, "utf8").split("\n")) {
 		const [offset, length] = line.split(" ").map(Number);
-		if (Number.isSafeInteger(offset) && Number.isSafeInteger(length)) extents.push({ offset, length });
+		if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length)) continue;
+		parsed.extents.push({ offset, length });
+		parsed.keys.add(`${offset} ${length}`);
 	}
-	return extents;
+	restoredExtentsCache.set(sidecar, parsed);
+	return parsed;
 }
 
 export class BlobStore {
@@ -525,8 +543,11 @@ export class BlobStore {
 			fs.closeSync(fd);
 		}
 		const end = parsed.offset + parsed.length;
-		const extents = readRestoredExtents(file);
-		return extents?.every(extent => extent.offset + extent.length <= parsed.offset || extent.offset >= end) ?? false;
+		const restored = readRestoredExtents(file);
+		return (
+			restored?.extents.every(extent => extent.offset + extent.length <= parsed.offset || extent.offset >= end) ??
+			false
+		);
 	}
 
 	/**
@@ -551,8 +572,8 @@ export class BlobStore {
 				}
 				if (this.#readPackFrame(parsed)?.equals(frame)) {
 					// A restore that stopped between its frame and its sidecar line is completed here.
-					const extents = readRestoredExtents(file);
-					if (extents && !extents.some(e => e.offset === parsed.offset && e.length === parsed.length)) {
+					const restored = readRestoredExtents(file);
+					if (restored && !restored.keys.has(`${parsed.offset} ${parsed.length}`)) {
 						fs.appendFileSync(restoredExtentsPath(file), `${parsed.offset} ${parsed.length}\n`);
 					}
 					const now = new Date();
@@ -569,7 +590,9 @@ export class BlobStore {
 					created = false;
 				}
 				try {
-					if (created) {
+					// A pack a stopped restore created but never headed holds no records yet: set it up as new.
+					if (created || fs.fstatSync(fd).size < BLOB_PACK_MAGIC.length) {
+						created = true;
 						fs.writeFileSync(restoredExtentsPath(file), "");
 						fs.writeSync(fd, BLOB_PACK_MAGIC, 0, BLOB_PACK_MAGIC.length, 0);
 					}
