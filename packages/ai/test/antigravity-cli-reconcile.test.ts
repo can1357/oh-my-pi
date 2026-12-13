@@ -909,6 +909,69 @@ describe("antigravity-cli replayPrompt", () => {
 		).toThrow(/required context.*prompt was not sent/);
 	});
 
+	it.each(["native", "single reply"] as const)(
+		"identifies the pending file without relabelling a completed sibling in a %s batch",
+		shape => {
+			const first = { type: "toolCall" as const, name: "read", id: "one", arguments: { path: "finished.txt" } };
+			const second = { ...first, id: "two", arguments: { path: "important-config.json" } };
+			const completed = toolResultMessage(first.id, "CI passed");
+			const step = (call: typeof first) =>
+				assistantMessage([call], {
+					api: "antigravity-acp",
+					providerPayload: {
+						type: "antigravityCli",
+						conversationId: "session",
+						digest: call.id,
+						toolBatch: first.id,
+					},
+				});
+			const batch =
+				shape === "native"
+					? [step(first), completed, step(second)]
+					: [assistantMessage([first, second]), completed];
+			const sent = texts(
+				replayPrompt([
+					user("Inspect"),
+					...oldRead("x".repeat(160_000)),
+					...batch,
+					user("Which file is being read?"),
+				]),
+			);
+			expect(sent).toContain("CI passed");
+			expect(sent.some(s => s.startsWith('<tool_call id="one"') && s.includes("finished.txt"))).toBe(true);
+			expect(sent.filter(s => s.startsWith("<pending_tool_call "))).toEqual([
+				expect.stringContaining("important-config.json"),
+			]);
+			expect(sent.some(s => s.startsWith('<tool_call id="two"') || s.startsWith('<tool_result id="two"'))).toBe(
+				false,
+			);
+		},
+	);
+
+	it.each(["aborted", "error", "length"] as const)(
+		"does not describe an unanswered call as pending after the reply ended with %s",
+		stopReason => {
+			const batch = assistantMessage(
+				[
+					{ type: "toolCall", id: "one", name: "read", arguments: {} },
+					{ type: "toolCall", id: "two", name: "read", arguments: { path: "never-started.txt" } },
+				],
+				{ stopReason },
+			);
+			const sent = texts(
+				replayPrompt([
+					user("Inspect."),
+					...oldRead("x".repeat(160_000)),
+					batch,
+					toolResultMessage("one", "CI passed"),
+					user("Status?"),
+				]),
+			);
+			expect(sent).toContain("CI passed");
+			expect(sent.some(text => text.includes("never-started.txt"))).toBe(false);
+		},
+	);
+
 	it("ignores a pending sibling's large arguments without dropping the completed result", () => {
 		const batch = assistantMessage([
 			{ type: "toolCall", id: "one", name: "read", arguments: {} },

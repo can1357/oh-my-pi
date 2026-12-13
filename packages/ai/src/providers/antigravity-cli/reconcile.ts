@@ -250,6 +250,9 @@ function replayGroups(messages: readonly Message[], split: number, hasRequest: b
 			if (key) batches.set(key, group);
 		}
 		group.indices.push(index);
+		// A side question can arrive after one native sibling has completed but before the next one returns.
+		if (message.stopReason === "toolUse" && index === split - 1 && split < messages.length && group.results)
+			group.required = true;
 		for (const call of message.content) {
 			if (call.type === "toolCall") calls.add(message.api, call.id, { group, call });
 		}
@@ -304,16 +307,20 @@ function selectReplay(
 					projected.add(index);
 				}
 				minimum = pinned?.size === answered?.size ? parts[index] : (projectReply(message, pinned) ?? parts[index]);
-				// A side question can refer to an in-flight call. Never describe it as executed.
-				if (index === split - 1 && split < replay.length && !answered) {
+				if (
+					full &&
+					message.stopReason === "toolUse" &&
+					group.indices.at(-1) === split - 1 &&
+					split < replay.length
+				) {
 					const content = message.content.filter(
 						part =>
 							part.type === "text" ||
 							part.type === "image" ||
 							(part.type === "toolCall" && typeof part.id === "string" && part.id),
 					);
-					if (content.some(part => part.type === "toolCall")) {
-						parts[index] = historyBlocks({ ...message, content }, "assistant", "pending_tool_call");
+					if (content.some(part => part.type === "toolCall" && !answered?.has(part.id))) {
+						parts[index] = historyBlocks({ ...message, content }, "assistant", answered ?? new Set());
 						if (content.length === message.content.length) projected.delete(index);
 					}
 				}
@@ -345,7 +352,7 @@ function selectReplay(
 	if (bare && (split === replay.length || requiresHistory)) throw oversizedActiveReplay(required);
 
 	function include(group: ReplayGroup): void {
-		if (group.required) return;
+		// Even a required batch can have optional arguments for calls still in flight.
 		let extra = 0;
 		let restored = 0;
 		for (const index of group.indices) {
@@ -471,7 +478,7 @@ function oversizedActiveReplay(bytes: number): Error {
 function historyBlocks(
 	message: Message,
 	tag: string = message.role === "toolResult" ? "tool_result" : message.role,
-	callTag = "tool_call",
+	answered?: ReadonlySet<string>,
 ): ContentBlock[] {
 	const attrs =
 		message.role === "toolResult"
@@ -491,12 +498,14 @@ function historyBlocks(
 				case "thinking":
 					blocks.push({ type: "text", text: `<thinking>${part.thinking}</thinking>` });
 					break;
-				case "toolCall":
+				case "toolCall": {
+					const callTag = answered && !answered.has(part.id) ? "pending_tool_call" : "tool_call";
 					blocks.push({
 						type: "text",
 						text: `<${callTag} id=${JSON.stringify(part.id)} name=${JSON.stringify(part.name)}>${stableStringifyJson(part.arguments)}</${callTag}>`,
 					});
 					break;
+				}
 			}
 		}
 	blocks.push({ type: "text", text: `</${tag}>` });
