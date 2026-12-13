@@ -412,6 +412,42 @@ describe("AgentSession advisor auto-resume suppression", () => {
 		expect(userTexts(session.agent.state.messages)).toContain("also rename the helper");
 	});
 
+	it("lets an advisor concern continue a run that the user's queued steer resumed after an interrupt", async () => {
+		const started = Promise.withResolvers<void>();
+		const { session, mock } = await createSession({
+			mock: {
+				responses: [
+					() => {
+						started.resolve();
+						return { content: ["working"], delayMs: 60_000 };
+					},
+					{ content: ["resumed on the steer"], stopReason: "stop" },
+					{ content: ["addressed the concern"], stopReason: "stop" },
+				],
+			},
+			advisor: {
+				responses: [{ content: [adviseCall("rename missed a call site", "concern")] }],
+				handler: () => SILENT,
+			},
+		});
+		const running = session.prompt("do the thing").catch(() => {});
+		await started.promise;
+		await session.prompt("also rename the helper", { streamingBehavior: "steer" });
+
+		// Interrupt-and-send: the interrupt restarts the run on the user's own input.
+		await session.resume();
+		await session.waitForIdle();
+		await running;
+		expect(mock.calls).toHaveLength(2);
+
+		expect(session.setAdvisorEnabled(true)).toBe(true);
+		await session.getAdvisorAgent()!.prompt("inspect the resumed turn");
+		await session.waitForIdle();
+
+		expect(mock.calls).toHaveLength(3);
+		expect(session.agent.state.messages.filter(isAdvisorCard)).toHaveLength(1);
+	});
+
 	it("keeps a queued user follow-up on hold after a deliberate user interrupt", async () => {
 		// Continuing from the preserved card (which converts to `developer`) would send an invalid tail.
 		const parked = await startParked({ content: ["must not run"] });

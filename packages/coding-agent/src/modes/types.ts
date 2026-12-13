@@ -85,7 +85,11 @@ import type {
 } from "../ui/shell";
 import type { StatusFacts, StatusLineSettings } from "../ui/status/facts";
 import type { ExecRun } from "../ui/transcript/exec-run";
-import type { AssistantMessageModel, ToolResultMedia } from "../ui/transcript/messages/assistant-message";
+import type {
+	AnswerReviewState,
+	AssistantMessageModel,
+	ToolResultMedia,
+} from "../ui/transcript/messages/assistant-message";
 import type { ReadGroup } from "../ui/transcript/read-group";
 import type { ToolCall, ToolCallResult } from "../ui/transcript/tool-block";
 import type { EventBus } from "../utils/event-bus";
@@ -292,6 +296,8 @@ export interface AssistantView {
 	readonly errorExpanded: Signal<boolean>;
 	/** The provider request the reply streams from, while the connection line follows it. */
 	readonly request: Signal<RequestTrace | undefined>;
+	/** `advisor.holdFinalAnswer`: hide the answer for review, or collapse a draft sent back for a rewrite. */
+	readonly answerReview: Signal<AnswerReviewState>;
 }
 
 /** A shown `!`/`$` run's presentation. */

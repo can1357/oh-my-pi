@@ -235,6 +235,7 @@ const unsubscribe = session.subscribe(event => {
 - `config_warnings_changed`
 - `advisor_cost_changed` / `advisor_yielded`
 - `advisor_catchup_start` / `advisor_catchup_end` (the run is parked at a turn boundary until the named `advisors` catch up on review)
+- `advisor_answer_review` (local to the main session with `tuiTranscript: true` and `advisor.holdFinalAnswer` enabled). `reviewing` starts a wait, if any. `released` shows the draft unchanged, including after `/advisor show` or a timeout. `revised` means the agent received the rewrite request. `completed` confirms a replacement; `restored` shows the original after interruption or failure.
 
 `agent_end` includes `messages` and optional telemetry fields. It fires exactly
 once per run, when the run is over: nothing is streaming, no continuation is

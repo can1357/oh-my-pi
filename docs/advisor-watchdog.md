@@ -104,6 +104,7 @@ Slash commands:
 | `/advisor on`        | Enable the configured/default advisor runtimes for this session. Session-scoped; not persisted to config.                             |
 | `/advisor off`       | Disable the advisor subsystem for this session and stop its runtimes. Session-scoped; not persisted to config.                        |
 | `/advisor status`    | Show each advisor's runtime state, model, context usage, token usage, and cost.                                                       |
+| `/advisor show`      | Show the answer that `advisor.holdFinalAnswer` holds, without stopping its review (interactive terminal only).                        |
 | `/advisor dump`      | In the TUI, copy the compact transcript (all active advisors when a roster is present) to the clipboard; other hosts return the text. |
 | `/advisor dump raw`  | Copy/return the full dump, including system prompt, tools, thinking, and calls.                                                       |
 | `/advisor configure` | Open the interactive TUI editor for project- or user-level `WATCHDOG.yml`. Non-TUI command hosts report that the editor is TUI-only.  |
@@ -241,6 +242,16 @@ advisors:
      reviewMode: agent-end
      syncBacklog: strict
 ```
+
+**Hold the final answer.** Set `advisor.holdFinalAnswer` to `true` to hide the draft in the interactive terminal while advisors review it. The default is `false`. RPC, ACP, print, SDK, subagents, and collab guests still see the original response as it streams.
+
+At least one scheduled advisor must be available and have `syncBacklog` other than `off`. Numeric policies wait for all queued reviews, including the draft's review, for up to 30 seconds. `strict` has no cap on the review itself. The terminal shows the draft after 30 seconds if its review still runs. Use `/advisor show` to see the draft sooner. In either case, review continues and later findings arrive separately.
+
+The setting applies when the response starts. Plan mode, a user stop, advisor-started continuations, and skipped reviews do not hold an answer. Only complete text answers qualify. Tool calls, errors, aborts, and partial replies remain visible.
+
+The usual severity and cooldown rules decide whether a finding warrants a rewrite. A note that an advisor sent to the agent while the draft was still streaming joins the same rewrite request. If other work is already queued, the terminal shows the draft and keeps the findings as a note. Otherwise, once the agent receives the rewrite request, the original collapses to one line and the replacement streams normally. A new user request or a run that ends without a complete replacement restores the original. Only advisors whose pending reviews the rewrite cancelled review it again.
+
+A native client can open the collapsed draft with its own fold. Expanding tool output does not reveal drafts.
 
 Advisor failures do not permanently stall the primary. The host first attempts its credential/fallback recovery. Retriable failures are attempted up to three times before that backlog is dropped; three dropped-backlog cycles halt the runtime until an explicit reset, and a permanent request rejection can halt it after one cycle.
 

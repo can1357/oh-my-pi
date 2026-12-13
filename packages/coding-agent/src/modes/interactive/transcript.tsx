@@ -72,6 +72,7 @@ import { SpotlightNotice } from "../../ui/transcript/figures/spotlight";
 import type { FigureCell } from "../../ui/transcript/figures/svg";
 import {
 	AssistantMessageBlock,
+	type AnswerReviewState,
 	type AssistantMessageModel,
 	thinkingTail,
 	type ToolResultMedia,
@@ -412,6 +413,7 @@ export class TranscriptPresenter {
 				const { view } = entry;
 				return (
 					view.finalized.peek() &&
+					view.answerReview.peek() === "none" &&
 					!view.transient.peek() &&
 					view.model.contentOffset === options?.contentOffset &&
 					view.model.spoken === options?.spoken &&
@@ -463,6 +465,7 @@ export class TranscriptPresenter {
 			errorPinned: signal(false),
 			errorExpanded: signal(false),
 			request: signal<RequestTrace | undefined>(undefined),
+			answerReview: signal<AnswerReviewState>("none"),
 		};
 		const thinkingRate = signal(0);
 		const sessionManager = this.#host.viewSession.sessionManager;
@@ -495,6 +498,7 @@ export class TranscriptPresenter {
 			rewound: signals.rewound,
 			request: signals.request,
 			requestExpanded: display.toolOutputExpanded,
+			answerReview: signals.answerReview,
 			thinkingRate,
 			...(this.#host.fleet ? { fleet: this.#host.fleet } : {}),
 			actions: this.#host.onAssistantAction !== undefined,

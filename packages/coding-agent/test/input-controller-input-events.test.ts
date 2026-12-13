@@ -66,6 +66,7 @@ async function createHarness(factory: ExtensionFactory) {
 			prompt,
 			buildUserSkillPrompt: buildSkillPromptMessage,
 			promptCustomMessage: vi.fn(async (_message: unknown, _options?: unknown) => {}),
+			getAdvisorAnswerHold: () => undefined,
 		},
 	});
 	const { ctx, editor, session } = t;

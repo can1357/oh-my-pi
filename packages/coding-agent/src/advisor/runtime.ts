@@ -632,10 +632,13 @@ export class AdvisorRuntime {
 	}
 
 	#parksCatchup(threshold: number, signal: AbortSignal | undefined, waitThroughRecovery: boolean): boolean {
+		return !signal?.aborted && this.#backlog >= threshold && this.canWaitForReview(waitThroughRecovery);
+	}
+
+	/** Whether a scheduled review can gate the primary, before it has added any backlog. */
+	canWaitForReview(waitThroughRecovery = false): boolean {
 		return !(
 			this.disposed ||
-			signal?.aborted ||
-			this.#backlog < threshold ||
 			this.#quotaExhausted ||
 			this.#halted ||
 			// A paused runtime cannot drain until the transition resumes; release

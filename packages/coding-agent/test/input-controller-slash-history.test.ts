@@ -79,7 +79,7 @@ describe("inline builtin actions", () => {
 		t.editor.setText("unrelated /session delete");
 		const picker = inlinePicker(t);
 		const complete = picker.command("advisor")!.getInlineArgumentCompletions!;
-		expect(complete("")?.map(row => row.value)).toEqual(["on", "off", "status", "dump", "configure"]);
+		expect(complete("")?.map(row => row.value)).toEqual(["on", "off", "status", "show", "dump", "configure"]);
 		const [status] = complete("sta")!;
 		expect(picker.dispatched()).toBeUndefined();
 		expect(status!.inlineAction!.accept).toBe("pick");
@@ -90,6 +90,19 @@ describe("inline builtin actions", () => {
 		await picker.dispatched();
 
 		expect(t.editor.text()).toBe("unrelated /session delete later");
+		expect(t.onInput).not.toHaveBeenCalled();
+		expect(t.session.prompt).not.toHaveBeenCalled();
+	});
+
+	it("reports an expired show action without queueing a prompt or consuming the editor draft", async () => {
+		const t = makeCtx(true, HISTORY, { showAdvisorDraft: () => false });
+		t.editor.setText("my next question");
+		const picker = inlinePicker(t);
+		const [show] = picker.command("advisor")!.getInlineArgumentCompletions!("show")!;
+		show!.inlineAction!.run();
+		await picker.dispatched();
+		expect(t.ctx.showStatus).toHaveBeenCalledTimes(1);
+		expect(t.editor.text()).toBe("my next question");
 		expect(t.onInput).not.toHaveBeenCalled();
 		expect(t.session.prompt).not.toHaveBeenCalled();
 	});

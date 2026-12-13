@@ -432,6 +432,8 @@ export interface AdvisorNote {
 /** Details payload on the batched `advisor` custom message rendered in the transcript. */
 export interface AdvisorMessageDetails {
 	notes: AdvisorNote[];
+	/** Persistence key of the held draft this card sends back for a rewrite (`advisor.holdFinalAnswer`). */
+	revisedHeldAnswer?: string;
 }
 
 /** Custom message type for supervised process completions. */

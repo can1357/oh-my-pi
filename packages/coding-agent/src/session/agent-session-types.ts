@@ -514,6 +514,13 @@ export interface AgentSessionConfig {
 	 * todo replan may name an untitled session. `autoTitle` implies it. Default: false.
 	 */
 	showsTitle?: boolean;
+	/**
+	 * Replies render in omp's interactive TUI transcript, the only presenter that
+	 * hides a draft answer, so `advisor.holdFinalAnswer` applies only then. Print,
+	 * RPC, ACP, SDK and subagent sessions stream every answer as it is written.
+	 * Default: false.
+	 */
+	tuiTranscript?: boolean;
 }
 
 /** Options for AgentSession.prompt(). */

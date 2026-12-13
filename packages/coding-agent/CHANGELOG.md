@@ -9,6 +9,7 @@
 - RPC hosts can switch plan mode with `/plan on`, `/plan off` and `/plan <task>`, read it as `planModeEnabled` in `get_state`, and approve plans through an approval select that names the plan file. ACP clients can also switch plan mode with `/plan` ([#23176](https://github.com/can1357/oh-my-pi/pull/23176) by [@pasquale95](https://github.com/pasquale95))
 - RPC `get_state` reports `fastModeSupported`: whether turning Fast on for the active model changes its requests ([#23207](https://github.com/can1357/oh-my-pi/pull/23207) by [@pasquale95](https://github.com/pasquale95))
 - RPC `get_state` reports whether extended context is on (`extendedContextEnabled`) and whether computer use is loaded (`computerActive`), so clients can show modes that settings turn on by default ([#22892](https://github.com/can1357/oh-my-pi/pull/22892) by [@pasquale95](https://github.com/pasquale95))
+- `advisor.holdFinalAnswer` (off by default) hides the final answer in the interactive terminal while waiting advisors review it, so a correction replaces the draft instead of following it; `/advisor show` or a 30-second timer shows the draft early ([#22798](https://github.com/can1357/oh-my-pi/pull/22798) by [@alnaggar-dev](https://github.com/alnaggar-dev))
 
 ### Changed
 
@@ -18,6 +19,7 @@
 
 ### Fixed
 
+- An advisor concern continues the run again after you interrupt the agent to send a queued message; before, it stayed as a card until your next prompt ([#22798](https://github.com/can1357/oh-my-pi/pull/22798) by [@alnaggar-dev](https://github.com/alnaggar-dev))
 - Edit headers (`@@:open`, `@@:find`, `@@:rep` …) that the model copies from a file, page or message into an edit are written as text instead of opening another file or starting another operation, with every model (reported by [@radkawar](https://github.com/radkawar)).
 - A collab guest no longer runs turns of its own: scheduled prompts in the host's transcript, `/btw` and continue/retry stay with the host, so the guest's credentials never reach the host's model endpoint.
 - Page data shaped like a serialized function (`{__omp_fn: …}`) passed back to a browser or computer helper is treated as data instead of being compiled in omp's process.

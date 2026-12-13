@@ -103,6 +103,9 @@ export type AgentSessionEvent =
 	// advisors are not listed.
 	| { type: "advisor_catchup_start"; advisors: string[] }
 	| { type: "advisor_catchup_end" }
+	// `advisor.holdFinalAnswer`: terminal-boundary review of a held final answer.
+	// `revised` starts a replacement. Only `completed` makes the collapse permanent.
+	| { type: "advisor_answer_review"; state: "reviewing" | "released" | "revised" | "completed" | "restored" }
 	| { type: "ttsr_triggered"; rules: Rule[] }
 	| { type: "todo_reminder"; todos: TodoItem[]; attempt: number; maxAttempts: number }
 	| { type: "todo_auto_clear" }

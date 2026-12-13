@@ -23,6 +23,7 @@ import type { AgentSession, AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/
 import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
 import type { SessionContext } from "@oh-my-pi/pi-coding-agent/session/session-context";
 import type { SessionInitEntry } from "@oh-my-pi/pi-coding-agent/session/session-entries";
+import { sessionMessagePersistenceKey } from "@oh-my-pi/pi-coding-agent/session/turn-persistence";
 import type { AgentProgress, TaskToolDetails } from "@oh-my-pi/pi-coding-agent/task/task-details";
 import { createInteractiveModeContext, renderTranscript } from "./helpers/interactive-mode-context";
 import { nativeShell } from "./helpers/native-shell";
@@ -169,6 +170,10 @@ interface SessionStub {
 	emit(event: AgentSessionEvent): Promise<void>;
 	setLiveAssistant(message: AssistantMessage | null, results: ToolResultMessage[]): void;
 	stagePersistedCompletion(): () => void;
+	/** `advisor.holdFinalAnswer` as the session reports it: the hold decision, and each draft's review state. */
+	hold: { active: boolean; drafts: Map<AgentMessage, "held" | "revised"> };
+	/** The model loop stopped; the run may still be open. */
+	stopStreaming(): void;
 }
 
 function makeSession(
@@ -183,6 +188,7 @@ function makeSession(
 	const activeToolUpdates = new Map<string, ToolUpdate>();
 	let liveMessage: AssistantMessage | null = null;
 	let bufferedResults: ToolResultMessage[] = [];
+	const hold: SessionStub["hold"] = { active: false, drafts: new Map() };
 
 	const stub = {
 		get isStreaming() {
@@ -223,10 +229,16 @@ function makeSession(
 			bodyRevision: 0,
 			getConversationTip: () => undefined,
 		},
+		isAdvisorAnswerHoldActive: () => hold.active,
+		getAdvisorAnswerHold: (message: AgentMessage) => hold.drafts.get(message),
 	};
 
 	return {
 		session: stub as unknown as AgentSession,
+		hold,
+		stopStreaming: () => {
+			streaming = false;
+		},
 		hasListener: () => listener !== undefined,
 		emitToolUpdate: async event => {
 			activeToolUpdates.set(event.toolCallId, event);
@@ -1259,5 +1271,82 @@ describe("a focused subagent's shared context", () => {
 
 		await focus.unfocus();
 		expect(rendered(ctx)).not.toContain("shared context");
+	});
+});
+
+// A parked view comes back without the hold controller's state, and a repair replay reuses
+// parked blocks, so an open hold refuses the park and a reviewed block is never reused.
+describe("advisor.holdFinalAnswer across a focus round trip", () => {
+	async function holdDraft(body: string) {
+		const messages = [user("QUESTION", 1)];
+		const main = makeSession(messages, true);
+		main.hold.active = true;
+		const { ctx, focus } = createFixture(main);
+		await ctx.renderInitialMessages();
+		const draft: AssistantMessage = {
+			role: "assistant",
+			content: [text(body)],
+			api: "anthropic-messages",
+			provider: "anthropic",
+			model: "claude-test",
+			stopReason: "stop",
+			usage,
+			timestamp: 2,
+		};
+		await main.emit({ type: "message_start", message: draft });
+		await main.emit({ type: "message_end", message: draft });
+		messages.push(draft);
+		return { ctx, focus, main, draft, messages };
+	}
+
+	it("keeps a held draft hidden on return and shows it when its review releases it", async () => {
+		const { ctx, focus, main, draft } = await holdDraft("HELD_DRAFT_TEXT");
+		main.hold.drafts.set(draft, "held");
+		expect(count(ctx, "HELD_DRAFT_TEXT")).toBe(0);
+
+		await focus.focusAgent("Worker");
+		await focus.unfocus();
+		expect(count(ctx, "HELD_DRAFT_TEXT")).toBe(0);
+
+		main.hold.drafts.delete(draft);
+		await main.emit({ type: "advisor_answer_review", state: "released" });
+		expect(count(ctx, "HELD_DRAFT_TEXT")).toBe(1);
+	});
+
+	it("keeps a draft sent back collapsed on return, and restores it when its rewrite never answers", async () => {
+		const { ctx, focus, main, draft } = await holdDraft("WAITING_DRAFT");
+		await main.emit({ type: "advisor_answer_review", state: "revised" });
+		main.hold.drafts.set(draft, "revised");
+
+		await focus.focusAgent("Worker");
+		main.stopStreaming();
+		await focus.unfocus();
+		expect(count(ctx, "WAITING_DRAFT")).toBe(0);
+
+		await main.emit({ type: "agent_end", messages: [] });
+		expect(count(ctx, "WAITING_DRAFT")).toBe(1);
+	});
+
+	it("shows a draft sent back in full when its rewrite ended without an answer while focus was away", async () => {
+		const { ctx, focus, main, draft, messages } = await holdDraft("SENT_BACK_DRAFT");
+		await main.emit({ type: "advisor_answer_review", state: "revised" });
+		messages.push({
+			role: "custom",
+			customType: "advisor",
+			content: "Advisor:\n- [blocker] fix the answer",
+			display: true,
+			attribution: "agent",
+			timestamp: 3,
+			details: {
+				notes: [{ note: "fix the answer", severity: "blocker" }],
+				revisedHeldAnswer: sessionMessagePersistenceKey(draft),
+			},
+		} as AgentMessage);
+		expect(count(ctx, "SENT_BACK_DRAFT")).toBe(0);
+
+		await focus.focusAgent("Worker");
+		main.stopStreaming();
+		await focus.unfocus();
+		expect(count(ctx, "SENT_BACK_DRAFT")).toBe(1);
 	});
 });

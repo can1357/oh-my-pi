@@ -39,6 +39,20 @@ export const cfgAdvisorSyncBacklog = register({
 	},
 });
 
+export const cfgAdvisorHoldFinalAnswer = register({
+	id: "advisor.holdFinalAnswer",
+	type: "boolean",
+	default: false,
+	ui: {
+		tab: "model",
+		group: "Advisor",
+		label: "Hold Answer for Review",
+		description:
+			"Hide the main agent's final answer in the interactive terminal while a scheduled advisor reviews it. Requires a sync backlog other than off. Numeric settings wait for the whole review, up to 30 seconds. The answer is shown after 30 seconds if its review still runs. The usual severity and cooldown rules apply to rewrites.",
+		condition: "advisorEnabled",
+	},
+});
+
 export const cfgAdvisorImmuneTurns = register({
 	id: "advisor.immuneTurns",
 	protocolDefault: ["rpc", "acp"],
