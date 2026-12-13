@@ -6855,7 +6855,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					cwd: sessionManager.getCwd(),
 					cwdResolver: () => sessionManager.getCwd(),
 					convertToLlm: convertToLlmFinal,
-					transformContext: async messages => wrapSteeringForModel(messages),
+					// The primary's context pipeline (extension `context` handlers included), so the replayed
+					// history reaches the provider in the bytes the primary sent.
+					transformContext,
 					// The primary's chain and reminder placements, so the capture matches its cached prompt.
 					transformProviderContext: createTransformProviderContext({
 						...createSessionDateCwdReminderJournal(sessionManager),
