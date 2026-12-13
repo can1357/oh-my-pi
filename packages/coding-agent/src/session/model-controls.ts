@@ -277,12 +277,35 @@ export class ModelControls {
 		);
 	}
 
+	/**
+	 * The denylist's catalog context: the full catalog plus the authenticated
+	 * available set, so a denied model can still be named in diagnostics and a
+	 * `!`-re-enabled synthesized variant can be resolved from its base row.
+	 */
+	#denyContext(): { all: Model[]; available: Model[] } {
+		const registry = this.#host.modelRegistry;
+		return { all: registry.getAll(), available: registry.getAvailable() };
+	}
+
 	resolveRoleModel(role: string): Model | undefined {
-		return resolveRoleModelFull(this.#host.settings, role, this.#availableModels(), this.#model).model;
+		return this.resolveRoleModelWithThinking(role).model;
 	}
 
 	resolveRoleModelWithThinking(role: string): ResolvedModelRoleValue {
-		return resolveRoleModelFull(this.#host.settings, role, this.#availableModels(), this.#model);
+		const settings = this.#host.settings;
+		const resolved = resolveModelRoleValue(settings.getModelRole(role), this.#availableModels(), {
+			settings,
+			matchPreferences: getModelMatchPreferences(settings),
+		});
+		if (resolved.model) return resolved;
+		// A `!`-re-enabled synthesized variant survives only the unfiltered
+		// resolution; accept it when the denylist itself allows it.
+		const unfiltered = resolveModelRoleValue(settings.getModelRole(role), this.#denyContext().all, {
+			settings,
+			matchPreferences: getModelMatchPreferences(settings),
+		});
+		if (unfiltered.model && !modelIsDisabled(unfiltered.model, settings)) return unfiltered;
+		return resolveRoleModelFull(settings, role, this.#availableModels(), this.#model);
 	}
 
 	async setModel(
@@ -573,9 +596,9 @@ export class ModelControls {
 	 * See {@link filterAvailableModelsByEnabledPatterns} for supported pattern forms and limitations.
 	 */
 	getAvailableModels(roleLookup?: ModelRoleLookup): Model[] {
-		const all = this.#host.modelRegistry.getAvailable();
+		const available = this.#host.modelRegistry.getAvailable();
 		const patterns = cfgEnabledModels.get(this.#host.settings);
-		return filterAvailableModelsByEnabledPatterns(all, patterns ?? [], this.#host.settings, roleLookup);
+		return filterAvailableModelsByEnabledPatterns(available, patterns ?? [], this.#host.settings, roleLookup);
 	}
 
 	/**
@@ -589,21 +612,36 @@ export class ModelControls {
 	 */
 	async adoptDefaultModel(preferredProvider?: string): Promise<Model | undefined> {
 		if (this.#model) return undefined;
-		const candidates = this.getAvailableModels();
+		const { all, available } = this.#denyContext();
+		const candidates = filterAvailableModelsByEnabledPatterns(
+			available,
+			cfgEnabledModels.get(this.#host.settings) ?? [],
+			this.#host.settings,
+		);
 		const role = resolveModelRoleValue(this.#host.settings.getModelRole("default"), candidates, {
 			settings: this.#host.settings,
 			matchPreferences: getModelMatchPreferences(this.#host.settings),
 		});
+		// A `!`-re-enabled synthesized variant survives only the unfiltered
+		// resolution; accept it when the denylist itself allows it.
+		const roleUnfiltered = role.model
+			? role
+			: resolveModelRoleValue(this.#host.settings.getModelRole("default"), all, {
+					settings: this.#host.settings,
+					matchPreferences: getModelMatchPreferences(this.#host.settings),
+				});
 		const preferred = preferredProvider
 			? candidates.filter(candidate => candidate.provider === preferredProvider)
 			: [];
 		const pool = preferred.length > 0 ? preferred : candidates;
 		const pick =
-			role.model ??
-			pickDefaultAvailableModel(
-				pool.filter(candidate => this.#host.modelRegistry.hasConfiguredAuth(candidate)),
-				provider => this.#host.modelRegistry.hasConcreteAuth(provider),
-			);
+			roleUnfiltered.model && !modelIsDisabled(roleUnfiltered.model, this.#host.settings)
+				? roleUnfiltered.model
+				: (role.model ??
+					pickDefaultAvailableModel(
+						pool.filter(candidate => this.#host.modelRegistry.hasConfiguredAuth(candidate)),
+						provider => this.#host.modelRegistry.hasConcreteAuth(provider),
+					));
 		if (!pick) return undefined;
 		try {
 			await this.setModel(pick, "default");
