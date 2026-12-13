@@ -4,6 +4,8 @@
  * `OMP_VIBE_NATIVE_CLIENT` is a process-routing marker, NOT a credential.
  * Authentication stays inside the official child chosen by OMP_VIBE_ACP_AGENT
  * or the PATH `vibe-acp`; no request headers are constructed here.
+ *
+ * Deployment (launcher selection, fallback overlay, tool boundary): README.md.
  */
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { streamVibeAcp } from "../../packages/ai/src/providers/vibe-acp";
