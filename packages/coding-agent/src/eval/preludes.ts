@@ -1,5 +1,5 @@
 import type { AgentToolContext, AgentToolResult, AgentToolUpdateCallback, ToolApproval } from "@oh-my-pi/pi-agent-core";
-import { authorizeBridgeSubject } from "../extensibility/extensions/wrapper";
+import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import type { ToolSession } from "../tools";
 import {
 	approvalRestrictions,

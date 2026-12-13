@@ -165,6 +165,7 @@ describe("windows native addon staging", () => {
 			output.releaseLock();
 		}
 		expect(nativeCacheHolders(versionDir).holders).not.toContain(holder.pid);
+	});
 	afterEach(() => {
 		vi.restoreAllMocks();
 	});

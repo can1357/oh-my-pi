@@ -9,6 +9,7 @@ use std::{
 		Arc,
 		atomic::{AtomicBool, Ordering},
 	},
+	time::{Duration, Instant},
 };
 
 use parking_lot::Mutex;
@@ -24,6 +25,16 @@ use crate::{
 
 const MAX_PENDING_BRIDGE_CALLS: usize = 64;
 const MAX_PENDING_CANCELS: usize = 64;
+const MAX_ACTIVE_TIMERS: usize = 1024;
+const MAX_TIMER_DELAY_MS: u64 = 86_400_000;
+
+pub(crate) struct TimerEntry {
+	id:       u32,
+	callback: v8::Global<v8::Function>,
+	args:     Vec<v8::Global<v8::Value>>,
+	deadline: Instant,
+	interval: Option<Duration>,
+}
 
 #[derive(Default)]
 struct RunControlState {
@@ -154,6 +165,9 @@ pub(crate) struct BridgeState {
 	max_heap_bytes: usize,
 	formatting_active: bool,
 	next_call_seq: u64,
+	next_timer_id: u32,
+	timers: Vec<TimerEntry>,
+	started_at: Instant,
 	should_close: bool,
 	control: Arc<RunControl>,
 	emit: Box<dyn FnMut(V8Outbound) -> io::Result<()>>,
@@ -186,10 +200,75 @@ impl BridgeState {
 			max_heap_bytes,
 			formatting_active: false,
 			next_call_seq: 0,
+			next_timer_id: 1,
+			timers: Vec::new(),
+			started_at: Instant::now(),
 			should_close: false,
 			control,
 			emit,
 		}
+	}
+
+	pub(crate) fn elapsed_ms(&self) -> f64 {
+		self.started_at.elapsed().as_secs_f64() * 1000.0
+	}
+
+	pub(crate) fn schedule_timer(
+		&mut self,
+		callback: v8::Global<v8::Function>,
+		args: Vec<v8::Global<v8::Value>>,
+		delay_ms: u64,
+		repeat: bool,
+	) -> Result<u32, &'static str> {
+		if self.timers.len() >= MAX_ACTIVE_TIMERS {
+			return Err("Too many concurrent timers in V8 sandbox");
+		}
+		let id = self.next_timer_id;
+		self.next_timer_id = self.next_timer_id.wrapping_add(1).max(1);
+		let clamped_ms = delay_ms.min(MAX_TIMER_DELAY_MS);
+		let delay = Duration::from_millis(clamped_ms);
+		let interval = repeat.then(|| Duration::from_millis(clamped_ms.max(1)));
+		self.timers.push(TimerEntry {
+			id,
+			callback,
+			args,
+			deadline: Instant::now() + delay,
+			interval,
+		});
+		Ok(id)
+	}
+
+	pub(crate) fn cancel_timer(&mut self, id: u32) {
+		self.timers.retain(|t| t.id != id);
+	}
+
+	pub(crate) fn next_timer_deadline(&self) -> Option<Instant> {
+		self.timers.iter().map(|t| t.deadline).min()
+	}
+
+	pub(crate) fn pop_due_timer(
+		&mut self,
+		now: Instant,
+	) -> Option<(v8::Global<v8::Function>, Vec<v8::Global<v8::Value>>)> {
+		let due_idx = self
+			.timers
+			.iter()
+			.enumerate()
+			.filter(|(_, t)| t.deadline <= now)
+			.min_by_key(|(_, t)| t.deadline)
+			.map(|(idx, _)| idx)?;
+		if let Some(interval) = self.timers[due_idx].interval {
+			let entry = &mut self.timers[due_idx];
+			entry.deadline = now + interval;
+			Some((entry.callback.clone(), entry.args.clone()))
+		} else {
+			let entry = self.timers.swap_remove(due_idx);
+			Some((entry.callback, entry.args))
+		}
+	}
+
+	pub(crate) fn clear_all_timers(&mut self) {
+		self.timers.clear();
 	}
 
 	pub(crate) fn control(&self) -> Arc<RunControl> {

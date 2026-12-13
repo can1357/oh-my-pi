@@ -371,11 +371,6 @@ async function dispatchSessionTool(
 		throw new ToolError(`Bridge ${name} is not enabled in this runtime.`);
 	}
 	if (name === "__prelude__") {
-		return runEvalPreludeCall(args, options, policy);
-		}
-		throw new ToolError(`Unknown eval bridge operation in V8 sandbox: ${name}`);
-	}
-	if (name === "__prelude__") {
 		return await runEvalPreludeCall(args, options, policy);
 	}
 	if (name === EVAL_COMPLETION_BRIDGE_NAME) {

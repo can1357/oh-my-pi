@@ -1,5 +1,6 @@
 mod allocator;
 mod bridge;
+mod crypto;
 mod format;
 mod icu_data;
 mod modules;

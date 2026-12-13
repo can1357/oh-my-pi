@@ -1199,7 +1199,7 @@ function attachSelectorToReadPath(
 	cwd?: string,
 ): string | undefined {
 	// Never silently attach a range to a multi-path `;` list (which entry would it apply to?).
-	if (readPath.includes(";") && splitTopLevelSemicolons(readPath).length > 1) return undefined;
+	if (readPath.includes(";") && (splitDelimitedPathEntrySync(readPath, cwd ?? ".")?.length ?? 0) > 1) return undefined;
 
 	// Preserve trailing `?q=...` image questions (external/local paths).
 	const { path: withoutQuestion, question } = splitImageQuestionTarget(readPath);

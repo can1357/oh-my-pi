@@ -509,7 +509,7 @@ describe("V8 sandbox eval mode", () => {
 	);
 
 	it.skipIf(!hasV8Binary)(
-		"rejects TS/Bun macro imports before transpilation, blocks WebAssembly and oversized ArrayBuffers, awaits trailing promises/early returns, and rejects nested v8 eval",
+		"rejects TS/Bun macro imports before transpilation, bounds WebAssembly and oversized ArrayBuffers, awaits trailing promises/early returns, and rejects nested v8 eval",
 		async () => {
 			const h = createHarness(
 				{
@@ -545,15 +545,21 @@ describe("V8 sandbox eval mode", () => {
 			expect(trailingPromise.isError).toBeFalsy();
 			expect(resultText(trailingPromise)).toContain("88");
 
-			// WebAssembly is disabled.
-			const wasmCheck = await h.run("typeof WebAssembly");
+			// WebAssembly is available and bounded by the isolate memory limit.
+			const wasmCheck = await h.run(
+				"const m = new WebAssembly.Memory({ initial: 1, maximum: 2 }); JSON.stringify({ pages: m.buffer.byteLength / 65536 })",
+			);
 			expect(wasmCheck.isError).toBeFalsy();
-			expect(resultText(wasmCheck).trim()).toBe("undefined");
+			expect(JSON.parse(resultText(wasmCheck).trim())).toEqual({ pages: 1 });
+
+			const wasmOom = await h.run("new WebAssembly.Memory({ initial: 2048 })");
+			expect(wasmOom.isError).toBe(true);
+			expect(resultText(wasmOom)).toMatch(/RangeError|heap limit/i);
 
 			// Oversized ArrayBuffer allocation hits the 32 MiB limit cleanly and the isolate recovers on the next cell.
 			const abOom = await h.run("new ArrayBuffer(128 * 1024 * 1024)");
 			expect(abOom.isError).toBe(true);
-			expect(resultText(abOom)).toMatch(/heap limit|allocation failed/i);
+			expect(resultText(abOom)).toMatch(/heap limit|allocation failed|Invalid array buffer length/i);
 
 			const postOom = await h.run("6 * 7");
 			expect(postOom.isError).toBeFalsy();
@@ -579,7 +585,7 @@ describe("V8 sandbox eval mode", () => {
 	);
 
 	it.skipIf(!hasV8Binary)(
-		"blocks resizable/growable ArrayBuffers, strips guest image URL metadata, rejects malformed views, settles dangling promises, rejects non-file %load, and aborts queued cells deterministically",
+		"bounds resizable/growable ArrayBuffers, strips guest image URL metadata, rejects malformed views, settles dangling promises, rejects non-file %load, and aborts queued cells deterministically",
 		async () => {
 			const h = createHarness({
 				"tools.approvalMode": "always-ask",
@@ -587,32 +593,26 @@ describe("V8 sandbox eval mode", () => {
 				"eval.v8MaxHeapMb": 32,
 			});
 
-			// Resizable ArrayBuffer, constructor bypass, and SharedArrayBuffer options are all blocked.
+			// Resizable ArrayBuffer and growable SharedArrayBuffer work within the budget and reject oversized maxByteLength.
 			const rabRes = await h.run(
 				[
 					"const errs = [];",
-					"let leakedCtor = null;",
-					"const origReflectConstruct = Reflect.construct;",
-					"Reflect.construct = function (target, args, newTarget) { leakedCtor = target; return origReflectConstruct(target, args, newTarget); };",
 					"try { new ArrayBuffer(0, { maxByteLength: 1 << 30 }); } catch (e) { errs.push(e.name); }",
-					"try { new ((new Uint8Array(1)).buffer.constructor)(0, { maxByteLength: 1 << 30 }); } catch (e) { errs.push(e.name); }",
 					"try { new SharedArrayBuffer(0, { maxByteLength: 1 << 30 }); } catch (e) { errs.push(e.name); }",
-					"new ArrayBuffer(8);",
-					"Reflect.construct = origReflectConstruct;",
-					"JSON.stringify({ errs, leakedNativeCtor: leakedCtor !== ArrayBuffer && leakedCtor !== null, resize: typeof ArrayBuffer.prototype.resize, grow: typeof SharedArrayBuffer.prototype.grow });",
+					"const ab = new ArrayBuffer(4096, { maxByteLength: 65536 }); ab.resize(16384);",
+					"const sab = new SharedArrayBuffer(4096, { maxByteLength: 65536 }); sab.grow(8192);",
+					"JSON.stringify({ errs, abLen: ab.byteLength, sabLen: sab.byteLength });",
 				].join("\n"),
 			);
 			expect(rabRes.isError).toBeFalsy();
 			const rab = JSON.parse(resultText(rabRes).trim()) as {
 				errs: string[];
-				leakedNativeCtor: boolean;
-				resize: string;
-				grow: string;
+				abLen: number;
+				sabLen: number;
 			};
-			expect(rab.errs).toEqual(["RangeError", "RangeError", "RangeError"]);
-			expect(rab.leakedNativeCtor).toBe(false);
-			expect(rab.resize).toBe("undefined");
-			expect(rab.grow).toBe("undefined");
+			expect(rab.errs).toEqual(["RangeError", "RangeError"]);
+			expect(rab.abLen).toBe(16384);
+			expect(rab.sabLen).toBe(8192);
 
 			// Guest Object.prototype.toJSON cannot spoof image metadata or corrupt display frames, and invalid PNGs are dropped.
 			const truncated256Png = Buffer.concat([
@@ -1374,4 +1374,116 @@ describe("V8 sandbox eval mode", () => {
 		// Concurrent writers serialize rather than interleaving truncate/write tails.
 		expect(content === big || content === small).toBe(true);
 	});
+
+	it.skipIf(!hasV8Binary)(
+		"supports async Wasm, timers cancelled after cell completion, Tier 1/2 Web globals, and virtual node:* modules end to end",
+		async () => {
+			const h = createHarness({
+				"tools.approvalMode": "always-ask",
+				"eval.v8": true,
+				"eval.v8MaxHeapMb": 64,
+			});
+
+			// 1. Virtual node:* modules (buffer, url, events, assert, assert/strict, crypto, zlib, util, string_decoder, querystring)
+			const modRes = await h.run(
+				[
+					'import { Buffer as NodeBuffer } from "node:buffer";',
+					'import { fileURLToPath, pathToFileURL } from "node:url";',
+					'import { EventEmitter } from "node:events";',
+					'import assert from "node:assert";',
+					'import strictAssert from "node:assert/strict";',
+					'import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";',
+					'import { gzipSync, gunzipSync, deflateRawSync, inflateRawSync } from "node:zlib";',
+					'import { format, promisify, isDeepStrictEqual } from "node:util";',
+					'import { StringDecoder } from "node:string_decoder";',
+					'import qs from "node:querystring";',
+					"assert.equal(1, '1');",
+					"let strictRejected = false;",
+					"try { strictAssert.equal(1, '1'); } catch (e) { strictRejected = e.name === 'AssertionError'; }",
+					"const ee = new EventEmitter(); let emitted = 0; ee.once('ping', n => { emitted += n; }); ee.emit('ping', 7); ee.emit('ping', 9);",
+					"const sha256 = createHash('sha256').update('abc').digest('hex');",
+					"const hmac = createHmac('sha256', 'key').update('The quick brown fox jumps over the lazy dog').digest('hex');",
+					"const rb = randomBytes(16);",
+					"const eq = timingSafeEqual(rb, NodeBuffer.from(rb));",
+					"const gz = gunzipSync(gzipSync('hello zlib world')).toString('utf8');",
+					"const raw = inflateRawSync(deflateRawSync('raw payload')).toString('utf8');",
+					"const asyncAdd = promisify((a, b, cb) => queueMicrotask(() => cb(null, a + b)));",
+					"const sum = await asyncAdd(19, 23);",
+					"const sd = new StringDecoder('utf8');",
+					"const emojiBytes = NodeBuffer.from('😀');",
+					"const decodedEmoji = sd.write(emojiBytes.subarray(0, 2)) + sd.end(emojiBytes.subarray(2));",
+					"const parsedQs = qs.parse('a=1&b=two&a=3');",
+					"const filePath = fileURLToPath(pathToFileURL('/tmp/hello world.txt'));",
+					"JSON.stringify({ sameBuffer: NodeBuffer === Buffer, strictRejected, emitted, sha256, hmac, eq, gz, raw, sum, fmt: format('%s=%d', 'k', 5), deep: isDeepStrictEqual({ a: [1] }, { a: [1] }), decodedEmoji, qsA: parsedQs.a, filePath });",
+				].join("\n"),
+			);
+			expect(modRes.isError).toBeFalsy();
+			const mod = JSON.parse(resultText(modRes).trim()) as Record<string, unknown>;
+			expect(mod.sameBuffer).toBe(true);
+			expect(mod.strictRejected).toBe(true);
+			expect(mod.emitted).toBe(7);
+			expect(mod.sha256).toBe("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+			expect(mod.hmac).toBe("f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8");
+			expect(mod.eq).toBe(true);
+			expect(mod.gz).toBe("hello zlib world");
+			expect(mod.raw).toBe("raw payload");
+			expect(mod.sum).toBe(42);
+			expect(mod.fmt).toBe("k=5");
+			expect(mod.deep).toBe(true);
+			expect(mod.decodedEmoji).toBe("😀");
+			expect(mod.qsA).toEqual(["1", "3"]);
+			expect(mod.filePath).toBe("/tmp/hello world.txt");
+
+			// 2. Async WebAssembly.compile/instantiate + Web globals (structuredClone transfer, CompressionStream, Blob, Headers, FormData, AbortSignal.any)
+			const webRes = await h.run(
+				[
+					"const wasmBytes = new Uint8Array([0x00,0x61,0x73,0x6d,0x01,0x00,0x00,0x00,0x01,0x07,0x01,0x60,0x02,0x7f,0x7f,0x01,0x7f,0x03,0x02,0x01,0x00,0x07,0x07,0x01,0x03,0x61,0x64,0x64,0x00,0x00,0x0a,0x09,0x01,0x07,0x00,0x20,0x00,0x20,0x01,0x6a,0x0b]);",
+					"const mod = await WebAssembly.compile(wasmBytes);",
+					"const inst = await WebAssembly.instantiate(mod);",
+					"const src = new Uint8Array([1, 2, 3, 4]).buffer;",
+					"const moved = structuredClone({ b: src }, { transfer: [src] });",
+					"const ac1 = new AbortController(); const ac2 = new AbortController();",
+					"const anySig = AbortSignal.any([ac1.signal, ac2.signal]); ac1.abort('stop');",
+					"const streamOut = [];",
+					"for await (const c of new Blob(['stream-gzip-test']).stream().pipeThrough(new CompressionStream('gzip')).pipeThrough(new DecompressionStream('gzip'))) streamOut.push(c);",
+					"const hdr = new Headers({ 'X-Foo': 'bar' });",
+					"const fd = new FormData(); fd.append('k', 'v');",
+					"JSON.stringify({ wasmAdd: inst.exports.add(11, 31), detached: src.byteLength === 0, movedByte: new Uint8Array(moved.b)[3], anyAborted: anySig.aborted && anySig.reason === 'stop', streamText: Buffer.concat(streamOut).toString('utf8'), hdr: hdr.get('x-foo'), fd: fd.get('k') });",
+				].join("\n"),
+			);
+			expect(webRes.isError).toBeFalsy();
+			expect(JSON.parse(resultText(webRes).trim())).toEqual({
+				wasmAdd: 42,
+				detached: true,
+				movedByte: 4,
+				anyAborted: true,
+				streamText: "stream-gzip-test",
+				hdr: "bar",
+				fd: "v",
+			});
+
+			// 3. Timers run during an async cell and all remaining timers are cancelled when the eval completes.
+			const timerRes1 = await h.run(
+				[
+					"globalThis.__tCount = 0; globalThis.__leaked = 0;",
+					"setInterval(() => { globalThis.__tCount++; }, 5);",
+					"setTimeout(() => { globalThis.__leaked++; }, 25);",
+					"const { promise, resolve } = Promise.withResolvers();",
+					"setTimeout(() => resolve(99), 18);",
+					"const val = await promise;",
+					"JSON.stringify({ val, count: globalThis.__tCount });",
+				].join("\n"),
+			);
+			expect(timerRes1.isError).toBeFalsy();
+			const t1 = JSON.parse(resultText(timerRes1).trim()) as { val: number; count: number };
+			expect(t1.val).toBe(99);
+			expect(t1.count).toBeGreaterThanOrEqual(1);
+
+			// Integration test against the real subprocess clock: wait past the cancelled 25ms timeout to verify it does not fire.
+			await Bun.sleep(40);
+			const timerRes2 = await h.run("JSON.stringify({ count: globalThis.__tCount, leaked: globalThis.__leaked })");
+			expect(timerRes2.isError).toBeFalsy();
+			expect(JSON.parse(resultText(timerRes2).trim())).toEqual({ count: t1.count, leaked: 0 });
+		},
+	);
 });

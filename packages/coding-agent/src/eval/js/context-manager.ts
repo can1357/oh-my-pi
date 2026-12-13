@@ -53,9 +53,7 @@ import type { FileChange } from "../../tools/file-changes";
 // hidden argv mode, so compiled/npm builds only need one JavaScript entry.
 import {
 	type EvalPreludeSource,
-	errorFromRunPayload,
 	type JsToolRequest,
-	type RunErrorPayload,
 	type RunTouchLog,
 	evalErrorPayload,
 	type SessionSnapshot,

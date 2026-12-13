@@ -4,6 +4,9 @@
 use std::{borrow::Cow, io};
 
 use crate::{
+	crypto::{
+		HashAlg, ZlibError, fill_os_random, hash_digest, hmac_digest, zlib_compress, zlib_decompress,
+	},
 	format::{ConsoleLevel, emit_console_args, emit_table},
 	protocol::{
 		BridgeOp, MAX_BRIDGE_PAYLOAD_BYTES, ReadOptions, V8ErrorPayload, V8Outbound, WriteEncoding,
@@ -48,6 +51,16 @@ pub fn install_prelude(scope: &mut v8::PinScope<'_, '_>) -> Result<(), String> {
 	bind_fn(scope, bridge, "utf8Decode", cb_utf8_decode)?;
 	bind_fn(scope, bridge, "yamlParse", cb_yaml_parse)?;
 	bind_fn(scope, bridge, "yamlStringify", cb_yaml_stringify)?;
+	bind_fn(scope, bridge, "queueMicrotask", cb_queue_microtask)?;
+	bind_fn(scope, bridge, "structuredClone", cb_structured_clone)?;
+	bind_fn(scope, bridge, "performanceNow", cb_performance_now)?;
+	bind_fn(scope, bridge, "randomBytes", cb_random_bytes)?;
+	bind_fn(scope, bridge, "hash", cb_hash)?;
+	bind_fn(scope, bridge, "hmac", cb_hmac)?;
+	bind_fn(scope, bridge, "zlibCompress", cb_zlib_compress)?;
+	bind_fn(scope, bridge, "zlibDecompress", cb_zlib_decompress)?;
+	bind_fn(scope, bridge, "setTimer", cb_set_timer)?;
+	bind_fn(scope, bridge, "clearTimer", cb_clear_timer)?;
 
 	let tc = std::pin::pin!(v8::TryCatch::new(scope));
 	let mut tc = tc.init();
@@ -639,4 +652,423 @@ fn cb_yaml_stringify(
 		return;
 	};
 	rv.set(out.into());
+}
+
+// ─── Web Platform & Timer Native Callbacks ───────────────────────────────────
+
+const MAX_RANDOM_BYTES: usize = 65_536;
+
+fn cb_queue_microtask(
+	scope: &mut v8::PinScope<'_, '_>,
+	args: v8::FunctionCallbackArguments,
+	_rv: v8::ReturnValue,
+) {
+	let Ok(func) = v8::Local::<v8::Function>::try_from(args.get(0)) else {
+		throw_type_error(scope, "queueMicrotask() expects a function");
+		return;
+	};
+	scope.enqueue_microtask(func);
+}
+
+fn cb_performance_now(
+	scope: &mut v8::PinScope<'_, '_>,
+	_args: v8::FunctionCallbackArguments,
+	mut rv: v8::ReturnValue,
+) {
+	let ms = bridge_state(scope).elapsed_ms();
+	rv.set_double(ms);
+}
+
+struct CloneDeserializer {
+	shared_buffers: Vec<v8::Global<v8::SharedArrayBuffer>>,
+}
+
+impl v8::ValueDeserializerImpl for CloneDeserializer {
+	fn get_shared_array_buffer_from_id<'s>(
+		&self,
+		scope: &mut v8::PinScope<'s, '_>,
+		transfer_id: u32,
+	) -> Option<v8::Local<'s, v8::SharedArrayBuffer>> {
+		self
+			.shared_buffers
+			.get(transfer_id as usize)
+			.map(|g| v8::Local::new(scope, g))
+	}
+}
+
+fn throw_data_clone_exception<'s>(
+	scope: &v8::PinScope<'s, '_>,
+	message: v8::Local<'s, v8::String>,
+) {
+	let global = scope.get_current_context().global(scope);
+	if let Some(key) = v8::String::new(scope, "DOMException")
+		&& let Some(ctor_val) = global.get(scope, key.into())
+		&& let Ok(ctor) = v8::Local::<v8::Function>::try_from(ctor_val)
+		&& let Some(name_str) = v8::String::new(scope, "DataCloneError")
+		&& let Some(dom_exc) = ctor.new_instance(scope, &[message.into(), name_str.into()])
+	{
+		scope.throw_exception(dom_exc.into());
+		return;
+	}
+	let err = v8::Exception::error(scope, message);
+	scope.throw_exception(err);
+}
+
+fn cb_structured_clone(
+	scope: &mut v8::PinScope<'_, '_>,
+	args: v8::FunctionCallbackArguments,
+	mut rv: v8::ReturnValue,
+) {
+	use v8::{ValueDeserializerHelper, ValueSerializerHelper};
+
+	let value = args.get(0);
+	let context = scope.get_current_context();
+
+	// Collect optional ArrayBuffer transfer list.
+	let mut transferred: Vec<v8::Local<'_, v8::ArrayBuffer>> = Vec::new();
+	if let Ok(arr) = v8::Local::<v8::Array>::try_from(args.get(1)) {
+		let len = arr.length();
+		transferred.reserve(len as usize);
+		for i in 0..len {
+			let Some(item) = arr.get_index(scope, i) else {
+				return;
+			};
+			let Ok(ab) = v8::Local::<v8::ArrayBuffer>::try_from(item) else {
+				if let Some(msg) =
+					v8::String::new(scope, "Transfer list items must be detachable ArrayBuffers")
+				{
+					throw_data_clone_exception(scope, msg);
+				}
+				return;
+			};
+			if ab.was_detached() || !ab.is_detachable() {
+				if let Some(msg) =
+					v8::String::new(scope, "ArrayBuffer in transfer list cannot be detached")
+				{
+					throw_data_clone_exception(scope, msg);
+				}
+				return;
+			}
+			if transferred
+				.iter()
+				.any(|existing| existing.same_value(ab.into()))
+			{
+				if let Some(msg) = v8::String::new(scope, "Duplicate ArrayBuffer in transfer list") {
+					throw_data_clone_exception(scope, msg);
+				}
+				return;
+			}
+			transferred.push(ab);
+		}
+	}
+
+	let shared_cell = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+	struct RcCloneSerializer(
+		std::rc::Rc<std::cell::RefCell<Vec<v8::Global<v8::SharedArrayBuffer>>>>,
+	);
+	impl v8::ValueSerializerImpl for RcCloneSerializer {
+		fn throw_data_clone_error<'s>(
+			&self,
+			scope: &mut v8::PinScope<'s, '_>,
+			message: v8::Local<'s, v8::String>,
+		) {
+			throw_data_clone_exception(scope, message);
+		}
+
+		fn get_shared_array_buffer_id<'s>(
+			&self,
+			scope: &mut v8::PinScope<'s, '_>,
+			shared_array_buffer: v8::Local<'s, v8::SharedArrayBuffer>,
+		) -> Option<u32> {
+			let mut list = self.0.borrow_mut();
+			let id = u32::try_from(list.len()).ok()?;
+			list.push(v8::Global::new(scope, shared_array_buffer));
+			Some(id)
+		}
+	}
+
+	let serializer = v8::ValueSerializer::new(
+		scope,
+		Box::new(RcCloneSerializer(std::rc::Rc::clone(&shared_cell))),
+	);
+	serializer.write_header();
+	for (idx, &ab) in transferred.iter().enumerate() {
+		if let Ok(id) = u32::try_from(idx) {
+			serializer.transfer_array_buffer(id, ab);
+		}
+	}
+	if serializer.write_value(context, value) != Some(true) {
+		return;
+	}
+	let bytes = serializer.release();
+	drop(serializer);
+	let max_bytes = utf8_codec_limit(scope);
+	if bytes.len() > max_bytes {
+		throw_range_error(scope, "structuredClone() payload exceeds V8 memory limit");
+		return;
+	}
+
+	// Move BackingStores from transferred ArrayBuffers and detach the originals.
+	let mut transferred_stores = Vec::with_capacity(transferred.len());
+	for ab in transferred {
+		let store = ab.get_backing_store();
+		let _ = ab.detach(None);
+		transferred_stores.push(store);
+	}
+
+	let shared_buffers = std::mem::take(&mut *shared_cell.borrow_mut());
+	let deserializer =
+		v8::ValueDeserializer::new(scope, Box::new(CloneDeserializer { shared_buffers }), &bytes);
+	if deserializer.read_header(context) != Some(true) {
+		throw_type_error(scope, "structuredClone() failed to read serialized header");
+		return;
+	}
+	for (idx, store) in transferred_stores.into_iter().enumerate() {
+		if let Ok(id) = u32::try_from(idx) {
+			let new_ab = v8::ArrayBuffer::with_backing_store(scope, &store);
+			deserializer.transfer_array_buffer(id, new_ab);
+		}
+	}
+	if let Some(cloned) = deserializer.read_value(context) {
+		rv.set(cloned);
+	}
+}
+
+fn cb_random_bytes(
+	scope: &mut v8::PinScope<'_, '_>,
+	args: v8::FunctionCallbackArguments,
+	mut rv: v8::ReturnValue,
+) {
+	let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(args.get(0)) else {
+		throw_type_error(scope, "crypto.getRandomValues() expects an integer TypedArray");
+		return;
+	};
+	let byte_len = view.byte_length();
+	if byte_len > MAX_RANDOM_BYTES {
+		throw_range_error(scope, "crypto.getRandomValues() quota exceeded (max 65536 bytes)");
+		return;
+	}
+	if byte_len > 0 {
+		let mut buf = vec![0u8; byte_len];
+		if let Err(msg) = fill_os_random(&mut buf) {
+			throw_type_error(scope, msg);
+			return;
+		}
+		let Some(ab) = view.buffer(scope) else {
+			throw_type_error(scope, "crypto.getRandomValues() buffer is detached");
+			return;
+		};
+		let offset = view.byte_offset();
+		let bs = ab.get_backing_store();
+		if offset.saturating_add(byte_len) > bs.len() {
+			throw_type_error(scope, "crypto.getRandomValues() view out of bounds");
+			return;
+		}
+		for (slot, &b) in bs[offset..offset + byte_len].iter().zip(&buf) {
+			slot.set(b);
+		}
+	}
+	rv.set(view.into());
+}
+
+fn bytes_to_array_buffer<'s>(
+	scope: &v8::PinScope<'s, '_>,
+	bytes: &[u8],
+) -> Option<v8::Local<'s, v8::ArrayBuffer>> {
+	if bytes.len() > bridge_state(scope).ab_remaining() {
+		throw_range_error(scope, "Output exceeds V8 ArrayBuffer memory limit");
+		return None;
+	}
+	let ab = v8::ArrayBuffer::new(scope, bytes.len());
+	if !bytes.is_empty() {
+		let bs = ab.get_backing_store();
+		for (slot, &b) in bs.iter().zip(bytes) {
+			slot.set(b);
+		}
+	}
+	Some(ab)
+}
+
+fn read_view_bytes(
+	scope: &v8::PinScope<'_, '_>,
+	val: v8::Local<'_, v8::Value>,
+	label: &str,
+) -> Option<Vec<u8>> {
+	let Ok(view) = v8::Local::<v8::ArrayBufferView>::try_from(val) else {
+		throw_type_error(scope, &format!("{label} expects an ArrayBuffer or ArrayBufferView"));
+		return None;
+	};
+	let byte_len = view.byte_length();
+	if byte_len > utf8_codec_limit(scope) {
+		throw_range_error(scope, &format!("{label} input exceeds V8 memory limit"));
+		return None;
+	}
+	let mut buf = vec![0u8; byte_len];
+	view.copy_contents(&mut buf);
+	Some(buf)
+}
+
+fn cb_hash(
+	scope: &mut v8::PinScope<'_, '_>,
+	args: v8::FunctionCallbackArguments,
+	mut rv: v8::ReturnValue,
+) {
+	let mut alg_buf = [0u8; 32];
+	let Some(alg_bytes) = read_short_v8_utf8(scope, args.get(0), &mut alg_buf) else {
+		throw_type_error(scope, "Unsupported hash algorithm");
+		return;
+	};
+	let Ok(alg_str) = std::str::from_utf8(alg_bytes) else {
+		throw_type_error(scope, "Unsupported hash algorithm");
+		return;
+	};
+	let Some(alg) = HashAlg::parse(alg_str) else {
+		throw_type_error(scope, &format!("Unsupported hash algorithm: {alg_str}"));
+		return;
+	};
+	let Some(buf) = read_view_bytes(scope, args.get(1), "hash()") else {
+		return;
+	};
+	let digest = hash_digest(alg, &buf);
+	if let Some(ab) = bytes_to_array_buffer(scope, &digest) {
+		rv.set(ab.into());
+	}
+}
+
+fn cb_hmac(
+	scope: &mut v8::PinScope<'_, '_>,
+	args: v8::FunctionCallbackArguments,
+	mut rv: v8::ReturnValue,
+) {
+	let mut alg_buf = [0u8; 32];
+	let Some(alg_bytes) = read_short_v8_utf8(scope, args.get(0), &mut alg_buf) else {
+		throw_type_error(scope, "Unsupported HMAC hash algorithm");
+		return;
+	};
+	let Ok(alg_str) = std::str::from_utf8(alg_bytes) else {
+		throw_type_error(scope, "Unsupported HMAC hash algorithm");
+		return;
+	};
+	let Some(alg) = HashAlg::parse(alg_str) else {
+		throw_type_error(scope, &format!("Unsupported HMAC hash algorithm: {alg_str}"));
+		return;
+	};
+	let Some(key) = read_view_bytes(scope, args.get(1), "hmac() key") else {
+		return;
+	};
+	let Some(data) = read_view_bytes(scope, args.get(2), "hmac() data") else {
+		return;
+	};
+	let mac = hmac_digest(alg, &key, &data);
+	if let Some(ab) = bytes_to_array_buffer(scope, &mac) {
+		rv.set(ab.into());
+	}
+}
+
+fn cb_zlib_compress(
+	scope: &mut v8::PinScope<'_, '_>,
+	args: v8::FunctionCallbackArguments,
+	mut rv: v8::ReturnValue,
+) {
+	let mut fmt_buf = [0u8; 32];
+	let Some(fmt_bytes) = read_short_v8_utf8(scope, args.get(0), &mut fmt_buf) else {
+		throw_type_error(scope, "Unsupported compression format");
+		return;
+	};
+	let Ok(fmt) = std::str::from_utf8(fmt_bytes) else {
+		throw_type_error(scope, "Unsupported compression format");
+		return;
+	};
+	let Some(data) = read_view_bytes(scope, args.get(1), "zlibCompress()") else {
+		return;
+	};
+	let max_out = utf8_codec_limit(scope).min(bridge_state(scope).ab_remaining());
+	match zlib_compress(fmt, &data, max_out) {
+		Ok(out) => {
+			if let Some(ab) = bytes_to_array_buffer(scope, &out) {
+				rv.set(ab.into());
+			}
+		},
+		Err(ZlibError::Range(msg)) => throw_range_error(scope, msg),
+		Err(ZlibError::Type(msg)) => throw_type_error(scope, &msg),
+	}
+}
+
+fn cb_zlib_decompress(
+	scope: &mut v8::PinScope<'_, '_>,
+	args: v8::FunctionCallbackArguments,
+	mut rv: v8::ReturnValue,
+) {
+	let mut fmt_buf = [0u8; 32];
+	let Some(fmt_bytes) = read_short_v8_utf8(scope, args.get(0), &mut fmt_buf) else {
+		throw_type_error(scope, "Unsupported decompression format");
+		return;
+	};
+	let Ok(fmt) = std::str::from_utf8(fmt_bytes) else {
+		throw_type_error(scope, "Unsupported decompression format");
+		return;
+	};
+	let Some(data) = read_view_bytes(scope, args.get(1), "zlibDecompress()") else {
+		return;
+	};
+	let max_out = utf8_codec_limit(scope).min(bridge_state(scope).ab_remaining());
+	match zlib_decompress(fmt, &data, max_out) {
+		Ok(out) => {
+			if let Some(ab) = bytes_to_array_buffer(scope, &out) {
+				rv.set(ab.into());
+			}
+		},
+		Err(ZlibError::Range(msg)) => throw_range_error(scope, msg),
+		Err(ZlibError::Type(msg)) => throw_type_error(scope, &msg),
+	}
+}
+
+fn cb_set_timer(
+	scope: &mut v8::PinScope<'_, '_>,
+	args: v8::FunctionCallbackArguments,
+	mut rv: v8::ReturnValue,
+) {
+	let Ok(func) = v8::Local::<v8::Function>::try_from(args.get(0)) else {
+		throw_type_error(scope, "Timer callback must be a function");
+		return;
+	};
+	let raw_delay = args.get(1).number_value(scope).unwrap_or(0.0);
+	let delay_ms = if raw_delay.is_finite() && raw_delay > 0.0 {
+		#[allow(
+			clippy::cast_possible_truncation,
+			clippy::cast_sign_loss,
+			reason = "clamped to finite non-negative integer range 0..=86_400_000"
+		)]
+		{
+			raw_delay.floor().min(86_400_000.0) as u64
+		}
+	} else {
+		0
+	};
+	let repeat = args.get(2).boolean_value(scope);
+	let mut cb_args = Vec::new();
+	if let Ok(arr) = v8::Local::<v8::Array>::try_from(args.get(3)) {
+		let len = arr.length().min(64);
+		cb_args.reserve(len as usize);
+		for i in 0..len {
+			if let Some(val) = arr.get_index(scope, i) {
+				cb_args.push(v8::Global::new(scope, val));
+			}
+		}
+	}
+	let cb_global = v8::Global::new(scope, func);
+	match bridge_state_mut(scope).schedule_timer(cb_global, cb_args, delay_ms, repeat) {
+		Ok(id) => rv.set_uint32(id),
+		Err(msg) => throw_range_error(scope, msg),
+	}
+}
+
+fn cb_clear_timer(
+	scope: &mut v8::PinScope<'_, '_>,
+	args: v8::FunctionCallbackArguments,
+	_rv: v8::ReturnValue,
+) {
+	if let Some(id) = args.get(0).uint32_value(scope) {
+		bridge_state_mut(scope).cancel_timer(id);
+	}
 }

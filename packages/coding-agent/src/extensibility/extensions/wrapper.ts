@@ -677,7 +677,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			// a runner exists.
 			result = await this.runner.runScoped(() =>
 				withFileMutationSession(this.runner.sessionId, () =>
-					this.tool.execute(toolCallId, privateParams, signal, onUpdate, context),
+					this.tool.execute(toolCallId, effectiveParams, signal, onUpdate, context),
 				),
 			);
 		} catch (err) {
@@ -688,11 +688,9 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 				isError: true,
 			};
 		}
-		if (secrets) result = secrets.transformResult(result, toolName) as typeof result;
 		if (!loopDispatchedToolCall) {
 			const postflight = await this.runner.runToolCallPreflightAfter?.(toolCallId, result, context);
 			if (postflight) result = postflight as AgentToolResult<TDetails, TParameters>;
-			if (secrets) result = secrets.transformResult(result, toolName) as typeof result;
 		}
 
 		// Emit tool_result event - extensions can modify the result and error status
@@ -718,8 +716,7 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 			// context: it is delivered even for a failed call (the handler saw
 			// `isError`), and precedes any pending `tool_call` context.
 			if (resultResult?.additionalContext !== undefined) {
-				const text = resultResult.additionalContext;
-				context?.addAdditionalContext?.(secrets?.sanitizeText(text) ?? text);
+				context?.addAdditionalContext?.(resultResult.additionalContext);
 			}
 
 			// `content` is present only when a handler modified the result.

@@ -1108,8 +1108,6 @@ export interface AgentToolContext {
 	noDelimitedSplit?: boolean;
 	/** Cap raw bytes returned by programmatic read calls. */
 	maxRawBytes?: number;
-	/** Present only while the matching outer tool owns its finalized stream session. */
-	[SPECULATIVE_STREAM_SESSION]?: ToolSpeculationStreamSession;
 }
 
 export type AgentToolExecFn<TParameters extends TSchema = TSchema, TDetails = any, TTheme = unknown> = (

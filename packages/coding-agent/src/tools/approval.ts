@@ -1331,8 +1331,8 @@ export async function authorizeDirectSubject(
 				`Set tools.approval.${subject.name}: allow or use an interactive UI to approve the call.`,
 		);
 	}
-	const answer = await untilAborted(options.signal, () =>
-		requestApproval(ui, subject, args, { reason: resolved.reason, signal: options.signal }),
+	const { answer } = await untilAborted(options.signal, () =>
+		requestApproval(ui, subject, args, { reason: resolved.reason, signal: options.signal, broker: null }),
 	);
 	if (answer === "deny") throw new Error(`${options.label} denied by user.`);
 }

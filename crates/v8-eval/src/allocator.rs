@@ -25,6 +25,14 @@ impl ArrayBufferBudget {
 		Self { allocated: AtomicUsize::new(0), limit }
 	}
 
+	pub const fn limit(&self) -> usize {
+		self.limit
+	}
+
+	pub fn allocated(&self) -> usize {
+		self.allocated.load(Ordering::Acquire)
+	}
+
 	pub fn remaining(&self) -> usize {
 		self
 			.limit
@@ -100,6 +108,10 @@ unsafe extern "C" fn ab_free(budget: &ArrayBufferBudget, data: *mut c_void, len:
 	}
 }
 
+const unsafe extern "C" fn ab_max_allocation_size(budget: &ArrayBufferBudget) -> usize {
+	budget.limit()
+}
+
 unsafe extern "C" fn ab_drop(budget: *const ArrayBufferBudget) {
 	if !budget.is_null() {
 		// SAFETY: Cannot avoid `unsafe`: `v8::new_rust_allocator` takes ownership
@@ -115,6 +127,7 @@ static AB_VTABLE: v8::RustAllocatorVtable<ArrayBufferBudget> = v8::RustAllocator
 	allocate_uninitialized: ab_allocate_uninitialized,
 	free:                   ab_free,
 	drop:                   ab_drop,
+	max_allocation_size:    Some(ab_max_allocation_size),
 };
 
 pub fn bounded_allocator(budget: Arc<ArrayBufferBudget>) -> v8::UniqueRef<v8::Allocator> {
