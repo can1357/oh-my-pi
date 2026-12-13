@@ -13,6 +13,7 @@
 
 ### Fixed
 
+- In SDK and ACP hosts, subagents on worker threads keep registering with the current session's agent lifecycle after an earlier session was disposed, so they are listed, parked and torn down with that session, and an agent adopted while a session's lifecycle is shutting down is still cleaned up ([#22720](https://github.com/can1357/oh-my-pi/pull/22720) by [@Dangerboi](https://github.com/Dangerboi))
 - Switching model presets in one omp instance no longer changes the role models (and subagent models) of sessions running elsewhere, and resuming a session restores the preset it was on ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - A bash command that prints binary data such as a PNG to stdout no longer attaches tiny bogus `omp-image-*.png` images to its result ([#22744](https://github.com/can1357/oh-my-pi/issues/22744))
 - `/precise` now checks for changes to running sessions, services, user data or version history before acting on a predicted follow-up.
@@ -52,7 +53,6 @@
 
 ### Fixed
 
-- In SDK and ACP hosts, subagents on worker threads keep registering with the current session's agent lifecycle after an earlier session was disposed, so they are listed, parked and torn down with that session, and an agent adopted while a session's lifecycle is shutting down is still cleaned up ([#22720](https://github.com/can1357/oh-my-pi/pull/22720) by [@Dangerboi](https://github.com/Dangerboi))
 - With `memory.backend: mnemopi`, `omp -p` and RPC prompts sent right after startup now carry auto-recalled memories, and `recall` in that first turn no longer reports an uninitialised backend ([#22729](https://github.com/can1357/oh-my-pi/issues/22729))
 - The Agent Hub transcript viewer shows a duration for turns started by a `/skill:` or collab prompt.
 - Codex request usage rows now count orchestration tokens, so their input, output and cache add up to the turn's totals and match its cost.
