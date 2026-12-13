@@ -8,9 +8,10 @@
  *   Bars of several series (entries with `values`) draw as horizontal rows,
  *   one per `labels` entry and series (grouped) or one per label (`stacked`),
  *   each value's written figure at its end.
- * - `line`/`area`: braille lines through each series over `labels`, `size`
- *   rows tall (`sm` 5, `md` 8, `lg` 12), with the value axis (log₁₀ under
- *   `yLog`) on the left and the first and last labels under the plot.
+ * - `line`/`area`: braille lines through each series over `labels` (at their
+ *   `xValues` where given, log₁₀ under `xLog`), `size` rows tall (`sm` 5,
+ *   `md` 8, `lg` 12), with the value axis (log₁₀ under `yLog`) on the left
+ *   and the first and last labels under the plot.
  * - `scatter`: braille dots over its x and y ranges (`xLog`), one color per
  *   `group`.
  * - `heatmap`: one shaded cell per intensity (`░▒▓█`), row labels on the left
@@ -20,11 +21,16 @@
  * mark); a value's `tone` colors its cell, else the chart's `token`. Series
  * of line, scatter and several-series bar charts take their `fg` or `token`,
  * else the theme's accent, success, warning, error, link and heading colors in
- * turn, and a marker each (`●` `■` `▲` `◆` `✚` `✱`) on their points and in the
- * legend, so they stay apart without color (stacked segments take `█▓▒░▚▞`
- * there). Rows never exceed the width. A `summary` follows as a muted line.
+ * turn, and a marker each (`●` `■` `▲` `◆` `✚` `✱`) on their points (every
+ * few points where they would crowd) and in the legend, so they stay apart
+ * without color (stacked segments take `█▓▒░▚▞` there). Labels, names, units
+ * and value texts print as plain text on one line (controls and escape
+ * sequences dropped). Values beyond what a domain can span draw nothing. Rows
+ * never exceed the width. A `summary` follows as a muted line.
  */
 import type { TspChartBar, TspChartPoint, TspChartProps, TspChartSeries, TspTone } from "@oh-my-pi/pi-wire";
+import { formatNumber } from "@oh-my-pi/pi-utils";
+import { singleLine, stripControl } from "../../text/sanitize";
 import { padTo, truncate, visibleWidth } from "../../text/width";
 import { fgSgr } from "../../theme/color";
 import type { Theme } from "../../theme/contract";
@@ -115,16 +121,21 @@ export function peakBuckets(
 
 type Series = readonly TspChartBar[];
 
+/** Whether `series` holds line, area or several-series bar entries ({@link TspChartSeries}), not bar values. */
+function isSeriesList(series: readonly TspChartBar[] | readonly TspChartSeries[]): series is readonly TspChartSeries[] {
+	return series.length > 0 && "values" in series[0]!;
+}
+
 /** A bars/spark chart's one series ({@link TspChartBar}s); empty when its entries are several series. */
 function barsOf(props: TspChartProps): Series {
 	const series = props.series ?? [];
-	return series.length > 0 && "values" in series[0]! ? [] : (series as Series);
+	return isSeriesList(series) ? [] : series;
 }
 
 /** The series of a line, area or several-series bar chart; empty when its entries are single values. */
 function seriesOf(props: TspChartProps): readonly TspChartSeries[] {
 	const series = props.series ?? [];
-	return series.length > 0 && "values" in series[0]! ? (series as readonly TspChartSeries[]) : [];
+	return isSeriesList(series) ? series : [];
 }
 
 /** The series squeezed into `width` cells: each cell the largest of its share, with that value's tone. */
@@ -263,14 +274,24 @@ function seriesPaint(theme: Theme, series: readonly { fg?: string; token?: strin
 	};
 }
 
-/** `value` in three significant digits, thousands as `k`, `M`, `B`, in `unit` (`$` leads, `%` `×` `°` attach, words follow a space). */
+/**
+ * `value` compact ({@link formatNumber}: three significant digits below a thousand, `K`, `M`, `B` above), in `unit`
+ * (`$` leads, `%` `×` `°` attach, words follow a space).
+ */
 function valueText(value: number, unit: string | undefined): string {
 	const size = Math.abs(value);
-	const [scale, suffix] = size >= 1e9 ? [1e9, "B"] : size >= 1e6 ? [1e6, "M"] : size >= 1e3 ? [1e3, "k"] : [1, ""];
-	const digits = `${Number((value / scale).toPrecision(3))}${suffix}`.replace("-", "−");
+	const figure =
+		size === 0 || size >= 1000 ? formatNumber(size) : formatNumber(size, 2 - Math.floor(Math.log10(size)));
+	const digits = value < 0 ? `−${figure}` : figure;
 	if (!unit) return digits;
-	if (/^[$€£¥]/.test(unit)) return digits.startsWith("−") ? `−${unit}${digits.slice(1)}` : `${unit}${digits}`;
-	return /^[%×°]/.test(unit) ? `${digits}${unit}` : `${digits} ${unit}`;
+	const shown = plain(unit);
+	if (/^[$€£¥]/.test(shown)) return digits.startsWith("−") ? `−${shown}${digits.slice(1)}` : `${shown}${digits}`;
+	return /^[%×°]/.test(shown) ? `${digits}${shown}` : `${digits} ${shown}`;
+}
+
+/** Table text (a name, label, unit or written value) as plain text on one row: controls and escapes dropped. */
+function plain(text: string): string {
+	return singleLine(stripControl(text));
 }
 
 /** A legend line: each series' marker and name, as many as fit `width`. */
@@ -280,7 +301,7 @@ function legendRow(names: readonly string[], paint: Paint, width: number, note?:
 	let used = 0;
 	if (names.length >= 2)
 		for (const [at, name] of names.entries()) {
-			const key = `${MARKERS[at % MARKERS.length]} ${name}`;
+			const key = `${MARKERS[at % MARKERS.length]} ${plain(name)}`;
 			const gap = used === 0 ? 0 : 2;
 			if (used + gap + visibleWidth(key) > width) break;
 			out += " ".repeat(gap) + paint(at, key);
@@ -309,12 +330,14 @@ class BrailleCanvas {
 		return this.rows * 4;
 	}
 	dot(x: number, y: number, series: number): void {
-		if (x < 0 || y < 0 || x >= this.width || y >= this.height) return;
+		if (!(x >= 0 && y >= 0 && x < this.width && y < this.height)) return;
 		const cell = (y >> 2) * this.cols + (x >> 1);
 		this.#bits[cell]! |= BRAILLE_BITS[x & 1]![y & 3]!;
 		this.#owner[cell] = series;
 	}
 	line(x0: number, y0: number, x1: number, y1: number, series: number): void {
+		// A non-finite endpoint would never be reached.
+		if (!(Number.isFinite(x0) && Number.isFinite(y0) && Number.isFinite(x1) && Number.isFinite(y1))) return;
 		const dx = Math.abs(x1 - x0);
 		const dy = -Math.abs(y1 - y0);
 		const sx = x0 < x1 ? 1 : -1;
@@ -336,7 +359,7 @@ class BrailleCanvas {
 	}
 	/** Stand `series`' marker in the cell holding dot (`x`, `y`). */
 	mark(x: number, y: number, series: number): void {
-		if (x < 0 || y < 0 || x >= this.width || y >= this.height) return;
+		if (!(x >= 0 && y >= 0 && x < this.width && y < this.height)) return;
 		this.#marks.set((y >> 2) * this.cols + (x >> 1), series);
 	}
 	row(row: number, paint: Paint): string {
@@ -373,14 +396,15 @@ function plotRows(
 
 /** `first` at the left of `width` cells, `last` at the right, and `middle` centered on cell `middle.at` where all three fit. */
 function spreadLabels(width: number, first: string, last: string, middle?: { text: string; at: number }): string {
-	const left = truncate(first, Math.max(0, Math.floor(width / 2) - 1));
-	const right = truncate(last, Math.max(0, width - visibleWidth(left) - 1));
+	const left = truncate(plain(first), Math.max(0, Math.floor(width / 2) - 1));
+	const right = truncate(plain(last), Math.max(0, width - visibleWidth(left) - 1));
 	let out = padTo(left, width - visibleWidth(right)) + right;
 	if (middle) {
-		const size = visibleWidth(middle.text);
+		const text = plain(middle.text);
+		const size = visibleWidth(text);
 		const at = middle.at - (size >> 1);
 		if (at > visibleWidth(left) + 1 && at + size < width - visibleWidth(right) - 1)
-			out = padTo(left, at) + middle.text + padTo("", width - visibleWidth(right) - at - size) + right;
+			out = padTo(left, at) + text + padTo("", width - visibleWidth(right) - at - size) + right;
 	}
 	return out;
 }
@@ -412,7 +436,8 @@ function scaleDomain(
 		if (max === undefined) high += room;
 	}
 	if (!(high > low)) high = low + 1;
-	return [low, high];
+	// Values spanning past the largest double (`-1e308` to `1e308`) leave no domain to place them in.
+	return Number.isFinite(high - low) ? [low, high] : undefined;
 }
 
 function paintLine(props: TspChartProps, theme: Theme, width: number): string[] {
@@ -439,20 +464,37 @@ function paintLine(props: TspChartProps, theme: Theme, width: number): string[] 
 	const cols = width - axisWidth - 2;
 	if (cols < 4) return [];
 	const canvas = new BrailleCanvas(cols, LINE_ROWS[props.size ?? "md"]);
-	const xOf = (at: number): number => (count === 1 ? 0 : Math.round((at * (canvas.width - 1)) / (count - 1)));
+	const xLog = props.xLog === true;
+	// Each point's x cell: at its `xValues` position where given (log₁₀ under `xLog`), else evenly by index.
+	const positions = Array.from({ length: count }, (_, at) => {
+		if (!props.xValues) return at;
+		const x = props.xValues[at];
+		return present(x) && !(xLog && x <= 0) ? (xLog ? Math.log10(x) : x) : Number.NaN;
+	});
+	const placed = positions.filter(Number.isFinite);
+	const xLow = Math.min(...placed);
+	const xHigh = Math.max(...placed);
+	const xAt = positions.map(position =>
+		!Number.isFinite(position)
+			? Number.NaN
+			: xHigh > xLow
+				? Math.round(((position - xLow) / (xHigh - xLow)) * (canvas.width - 1))
+				: 0,
+	);
 	const yOf = (value: number): number =>
 		Math.round(((high - (log ? Math.log10(value) : value)) / (high - low)) * (canvas.height - 1));
-	// Markers stand on each point while points sit at least two cells apart.
-	const marked = count <= cols / 2;
+	// A point draws where its value is present (above zero on a log axis) and its x is known.
+	const drawn = (value: number | null | undefined, at: number): value is number =>
+		present(value) && !(log && value <= 0) && Number.isFinite(xAt[at]);
 	for (const [index, entry] of series.entries()) {
 		let previous: [number, number] | undefined;
 		for (let at = 0; at < count; at++) {
 			const value = entry.values[at];
-			if (!present(value) || (log && value <= 0)) {
+			if (!drawn(value, at)) {
 				previous = undefined;
 				continue;
 			}
-			const point: [number, number] = [xOf(at), Math.min(canvas.height - 1, Math.max(0, yOf(value)))];
+			const point: [number, number] = [xAt[at]!, Math.min(canvas.height - 1, Math.max(0, yOf(value)))];
 			if (previous) canvas.line(previous[0], previous[1], point[0], point[1], index);
 			else canvas.dot(point[0], point[1], index);
 			if (props.kind === "area" && series.length === 1)
@@ -460,16 +502,22 @@ function paintLine(props: TspChartProps, theme: Theme, width: number): string[] 
 			previous = point;
 		}
 	}
-	if (marked)
-		for (const [index, entry] of series.entries())
-			for (let at = 0; at < count; at++) {
-				const value = entry.values[at];
-				if (present(value) && !(log && value <= 0))
-					canvas.mark(xOf(at), Math.min(canvas.height - 1, Math.max(0, yOf(value))), index);
-			}
+	// Markers stand on every point while points sit two cells apart, else on every few points and each series'
+	// last, so every trace stays identifiable without color.
+	const stride = Math.max(1, Math.ceil((2 * count) / cols));
+	for (const [index, entry] of series.entries()) {
+		let last = count - 1;
+		while (last >= 0 && !drawn(entry.values[last], last)) last--;
+		for (let at = 0; at <= last; at++) {
+			const value = entry.values[at];
+			if ((at % stride === 0 || at === last) && drawn(value, at))
+				canvas.mark(xAt[at]!, Math.min(canvas.height - 1, Math.max(0, yOf(value))), index);
+		}
+	}
 	const paint = seriesPaint(theme, series);
 	const rows: string[] = [];
-	const note = log ? theme.fg("muted", "log scale") : undefined;
+	const notes = [log && "log scale", xLog && "log x"].filter(Boolean).join(" · ");
+	const note = notes ? theme.fg("muted", notes) : undefined;
 	const legend = legendRow(
 		series.map((entry, at) => entry.label ?? `${at + 1}`),
 		paint,
@@ -481,7 +529,7 @@ function paintLine(props: TspChartProps, theme: Theme, width: number): string[] 
 	if (labels.length > 0) {
 		const center = (labels.length - 1) >> 1;
 		// The middle label stands under its own point, one cell in from the axis corner.
-		const middle = labels.length >= 3 ? { text: labels[center]!, at: (xOf(center) >> 1) + 1 } : undefined;
+		const middle = labels.length >= 3 ? { text: labels[center]!, at: (xAt[center]! >> 1) + 1 } : undefined;
 		const axis = spreadLabels(cols + 1, labels[0] ?? "", labels.at(-1) ?? "", middle);
 		rows.push(theme.fg("muted", " ".repeat(axisWidth + 1) + axis));
 	}
@@ -528,7 +576,7 @@ function paintScatter(props: TspChartProps, theme: Theme, width: number): string
 	}
 	const paint = seriesPaint(theme, []);
 	const names = groups.length >= 2 ? groups.map(name => name || "other") : [];
-	const axes = [props.xLabel && `x ${props.xLabel}`, props.yLabel && `y ${props.yLabel}`, log && "log x"]
+	const axes = [props.xLabel && `x ${plain(props.xLabel)}`, props.yLabel && `y ${plain(props.yLabel)}`, log && "log x"]
 		.filter(Boolean)
 		.join(" · ");
 	const rows: string[] = [];
@@ -556,24 +604,30 @@ function paintBarRows(props: TspChartProps, theme: Theme, width: number): string
 	const stacked = props.stacked === true && series.length > 1;
 	const colored = theme.has("accent");
 	const paint = seriesPaint(theme, series);
-	const value = (entry: TspChartSeries, at: number): number => Math.max(0, entry.values[at] ?? 0);
+	const value = (entry: TspChartSeries, at: number): number => {
+		const raw = entry.values[at];
+		return present(raw) ? Math.max(0, raw) : 0;
+	};
 	const totals = Array.from({ length: count }, (_, at) =>
 		stacked ? series.reduce((sum, entry) => sum + value(entry, at), 0) : Math.max(...series.map(e => value(e, at))),
 	);
 	const max = props.max ?? Math.max(...totals);
 	const text = (entry: TspChartSeries, at: number): string => {
 		const raw = entry.values[at];
-		return entry.texts?.[at] ?? (present(raw) ? valueText(raw, props.unit) : "");
+		const written = entry.texts?.[at];
+		if (written != null) return plain(written);
+		return present(raw) ? valueText(raw, props.unit) : "";
 	};
 	const figures = stacked
 		? totals.map(total => valueText(total, props.unit))
 		: series.flatMap(entry => Array.from({ length: count }, (_, at) => text(entry, at)));
 	const figureWidth = Math.max(0, ...figures.map(figure => visibleWidth(figure)));
-	const labels = Array.from({ length: count }, (_, at) => props.labels?.[at] ?? "");
+	const labels = Array.from({ length: count }, (_, at) => plain(props.labels?.[at] ?? ""));
 	const labelWidth = Math.min(Math.floor(width * 0.3), Math.max(0, ...labels.map(label => visibleWidth(label))));
 	const room = width - labelWidth - 1 - (figureWidth > 0 ? figureWidth + 1 : 0);
 	if (room < 4) return [];
-	const scale = max > 0 ? room / max : 0;
+	// No bar runs past the room, whatever a fixed `max` or a sum near the largest double makes of the scale.
+	const scale = max > 0 && Number.isFinite(max) ? room / max : 0;
 	const rows: string[] = [];
 	const legend = legendRow(
 		series.map((entry, at) =>
@@ -592,7 +646,7 @@ function paintBarRows(props: TspChartProps, theme: Theme, width: number): string
 			let drawn = 0;
 			let end = 0;
 			for (const [index, entry] of series.entries()) {
-				end += value(entry, at) * scale;
+				end = Math.min(room, end + value(entry, at) * scale);
 				const cells = Math.round(end) - drawn;
 				if (cells <= 0) continue;
 				bar += paint(index, (colored ? "█" : FILLS[index % FILLS.length]!).repeat(cells));
@@ -605,7 +659,7 @@ function paintBarRows(props: TspChartProps, theme: Theme, width: number): string
 			const raw = entry.values[at];
 			if (!present(raw)) continue;
 			const fill = colored || series.length === 1 ? undefined : FILLS[index % FILLS.length];
-			const bar = barCells(value(entry, at) * scale, fill);
+			const bar = barCells(Math.min(room, value(entry, at) * scale), fill);
 			const lead =
 				index === 0 || series.every((other, before) => before >= index || !present(other.values[at]))
 					? label

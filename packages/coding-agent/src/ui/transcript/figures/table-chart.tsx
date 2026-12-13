@@ -13,7 +13,7 @@ import { lexMarkdown, type Tokens } from "@oh-my-pi/pi-tui/text/markdown/lexer";
 import type { Theme } from "@oh-my-pi/pi-tui/theme/contract";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import type { TspChartProps } from "@oh-my-pi/pi-wire";
-import { buildChart, type ChartSeries, type ChartSpec, planChart } from "../../../auto-graph/chart-plan";
+import { buildChart, type ChartSeries, type ChartSpec, planChart, spreadOf } from "../../../auto-graph/chart-plan";
 import { renderChartSvg } from "../../../auto-graph/chart-svg";
 import { analyzeTable } from "../../../auto-graph/table-data";
 import { holdSettle } from "../../shell/transcript";
@@ -33,35 +33,46 @@ function textUnit(series: Pick<ChartSeries, "dim" | "unit"> | undefined): string
 	return series.dim === "duration" ? "s" : undefined;
 }
 
-/** Kinds whose text form would mislead: panels or columns on scales of their own, signed moves, single figures, days, flows. */
-const NO_TEXT_FORM: Partial<Record<ChartSpec["kind"], true>> = {
-	calendar: true,
-	sankey: true,
-	stat: true,
-	multiples: true,
-	scorecard: true,
-	diverging: true,
-	change: true,
-	waterfall: true,
+/**
+ * Kinds whose encoding survives text cells: lengths from zero (bars, grouped and stacked bars, histograms, parts of a
+ * whole, a heatmap's cells on one scale), lines through ordered steps and tradeoff dots. The rest (positions off
+ * zero, intervals, targets, signed moves, panels or columns on scales of their own, single figures, days, flows)
+ * keep the table alone.
+ */
+const TEXT_FORM: Partial<Record<ChartSpec["kind"], true>> = {
+	bar: true,
+	grouped: true,
+	stacked: true,
+	histogram: true,
+	share: true,
+	treemap: true,
+	heatmap: true,
+	line: true,
+	scatter: true,
 };
 
 /**
  * `spec` as the props of a `chart` node drawn in text cells: a line chart as
- * braille lines (on a log axis where values span {@link TEXT_LOG_SPREAD}×), a
- * scatter as dots, a stacked chart as stacked bars and the other kinds as
- * grouped horizontal bars, each series in its figure color (`theme`'s
- * {@link figurePalette}); undefined where text would not read: the
- * {@link NO_TEXT_FORM} kinds, series of unlike units (one bar scale would
- * flatten the small ones), negative bars, more than {@link TEXT_SERIES} series.
+ * braille lines (at its numeric x where it has one; on a log axis where every
+ * value is positive and they span {@link TEXT_LOG_SPREAD}×), a scatter as
+ * dots, a stacked chart as stacked bars and the other kinds as grouped
+ * horizontal bars, each series in its figure color (`theme`'s
+ * {@link figurePalette}); undefined where text would change what the table
+ * measures: kinds outside {@link TEXT_FORM}, shares of each bar's own total,
+ * heatmap columns or rows shaded on scales of their own, `a–b` intervals,
+ * series of unlike units (one bar scale would flatten the small ones),
+ * negative bars, more than {@link TEXT_SERIES} series.
  */
 export function textChartProps(spec: ChartSpec, theme: Theme): TspChartProps | undefined {
-	const { kind, series, categories } = spec;
-	if (NO_TEXT_FORM[kind] || series.length > TEXT_SERIES) return undefined;
+	const { kind, series, categories, x } = spec;
+	if (!TEXT_FORM[kind] || series.length > TEXT_SERIES) return undefined;
+	if (spec.normalized || (kind === "heatmap" && spec.shading !== undefined && spec.shading !== "shared"))
+		return undefined;
+	if (series.some(entry => entry.points.some(point => point?.upper !== undefined))) return undefined;
 	if (new Set(series.map(entry => `${entry.dim}:${entry.unit}`)).size > 1) return undefined;
 	const palette = figurePalette(theme);
 	const unit = textUnit(series[0]);
-	if (kind === "scatter" && spec.x) {
-		const { x } = spec;
+	if (kind === "scatter" && x) {
 		const points = categories.flatMap((label, at) => {
 			const y = series[0]?.points[at]?.value;
 			return y === undefined ? [] : [{ x: x.values[at]!, y, label }];
@@ -75,9 +86,16 @@ export function textChartProps(spec: ChartSpec, theme: Theme): TspChartProps | u
 		texts: entry.points.map(point => point?.text || null),
 	}));
 	if (kind === "line") {
-		const positive = entries.flatMap(entry => entry.values.filter((value): value is number => (value ?? 0) > 0));
-		const yLog = positive.length > 0 && Math.max(...positive) >= TEXT_LOG_SPREAD * Math.min(...positive);
-		return { kind: "line", labels: categories, series: entries, unit, yLog };
+		const measured = entries.flatMap(entry => entry.values.filter(value => value !== null));
+		return {
+			kind: "line",
+			labels: categories,
+			series: entries,
+			unit,
+			yLog: spreadOf(measured) >= TEXT_LOG_SPREAD,
+			xValues: x?.values,
+			xLog: x !== undefined && spreadOf(x.values) >= TEXT_LOG_SPREAD,
+		};
 	}
 	if (series.some(entry => entry.points.some(point => point && point.value < 0))) return undefined;
 	return { kind: "bars", labels: categories, series: entries, unit, stacked: kind === "stacked" };

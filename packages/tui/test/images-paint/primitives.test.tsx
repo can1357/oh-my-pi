@@ -4,7 +4,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { createRoot, isUiNode, signal, type UiNode } from "@oh-my-pi/pi-tui";
 import { registerBlob } from "@oh-my-pi/pi-tui/native/blobs";
-import { paintNode } from "@oh-my-pi/pi-tui/term/paint";
+import { paintNode, staticEnvironment } from "@oh-my-pi/pi-tui/term/paint";
 import { firstCellDiff } from "@oh-my-pi/pi-tui/testing/cells";
 import {
 	CORPUS_DIR,
@@ -15,6 +15,7 @@ import {
 } from "@oh-my-pi/pi-tui/testing/corpus";
 import { visibleWidth } from "@oh-my-pi/pi-tui/text/width";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
+import { PLAIN_THEME } from "@oh-my-pi/pi-tui/theme/plain";
 
 const theme = loadThemeSync("dark");
 
@@ -141,6 +142,114 @@ test("the chart painter fits a scatter's axes to its points instead of from zero
 		if (!isUiNode(node)) throw new Error("expected a node");
 		const marked = paintNode(env, node, 40).rows.filter(row => Bun.stripANSI(row).includes("●"));
 		expect(marked.length).toBeGreaterThanOrEqual(3);
+		dispose();
+	});
+});
+
+test("the chart painter draws nothing for values no domain can span, and no bar past the room", () => {
+	createRoot(dispose => {
+		const env = corpusEnvironment("dark");
+		const nodes = [
+			<chart kind="line" labels={["a", "b"]} series={[{ label: "x", values: [1e308, -1e308] }]} />,
+			<chart
+				kind="scatter"
+				points={[
+					{ x: -1e308, y: 1 },
+					{ x: 1e308, y: 2 },
+				]}
+			/>,
+			<chart
+				kind="bars"
+				labels={["a", "b"]}
+				max={1}
+				series={[
+					{ label: "x", values: [1e9, 2] },
+					{ label: "y", values: [1, 2] },
+				]}
+			/>,
+			<chart
+				kind="bars"
+				stacked
+				labels={["a"]}
+				max={1}
+				series={[
+					{ label: "x", values: [1e9] },
+					{ label: "y", values: [5] },
+				]}
+			/>,
+		] as UiNode[];
+		for (const node of nodes) {
+			if (!isUiNode(node)) throw new Error("expected a node");
+			for (const row of paintNode(env, node, 40).rows) expect(visibleWidth(row)).toBeLessThanOrEqual(40);
+		}
+		dispose();
+	});
+});
+
+test("the chart painter prints table text as plain text, never as terminal commands", () => {
+	createRoot(dispose => {
+		const env = corpusEnvironment("dark");
+		const hostile = "\x1b]0;owned\x07North\x1b[2J\nEast";
+		const series = [
+			{ label: hostile, values: [3, 4], texts: [hostile, null] },
+			{ label: "South", values: [1, 2] },
+		];
+		for (const node of [
+			<chart kind="bars" labels={[hostile, "b"]} unit={hostile} series={series} />,
+			<chart kind="line" labels={[hostile, "b"]} unit={hostile} series={series} />,
+		] as UiNode[]) {
+			if (!isUiNode(node)) throw new Error("expected a node");
+			const rows = paintNode(env, node, 60).rows;
+			for (const row of rows) {
+				expect(row).not.toContain("\x1b]0;");
+				expect(row).not.toContain("\x1b[2J");
+				expect(row).not.toContain("\n");
+			}
+			expect(Bun.stripANSI(rows[0]!)).toContain("North East");
+		}
+		dispose();
+	});
+});
+
+test("the chart painter keeps a marker on every trace without color, however many points it has", () => {
+	createRoot(dispose => {
+		const env = staticEnvironment(PLAIN_THEME, { now: 0 });
+		const values = (start: number) => Array.from({ length: 40 }, (_, at) => start + at);
+		const node = (
+			<chart
+				kind="line"
+				series={[
+					{ label: "North", values: values(0) },
+					{ label: "South", values: values(100) },
+				]}
+			/>
+		) as UiNode;
+		if (!isUiNode(node)) throw new Error("expected a node");
+		const [, ...plot] = paintNode(env, node, 40).rows;
+		expect(plot.join("\n")).toContain("●");
+		expect(plot.join("\n")).toContain("■");
+		dispose();
+	});
+});
+
+test("the chart painter places line points at their numeric x", () => {
+	createRoot(dispose => {
+		const env = corpusEnvironment("dark");
+		const node = (
+			<chart
+				kind="line"
+				labels={["1", "2", "3", "100"]}
+				xValues={[1, 2, 3, 100]}
+				series={[{ label: "t", values: [10, 20, 30, 40] }]}
+			/>
+		) as UiNode;
+		if (!isUiNode(node)) throw new Error("expected a node");
+		const rows = paintNode(env, node, 44).rows.map(row => [...Bun.stripANSI(row)]);
+		const plotStart = rows[0]!.indexOf("┤") + 1;
+		const quarter = (44 - plotStart) / 4;
+		const marks = rows.flatMap(row => row.flatMap((glyph, at) => (glyph === "●" ? [at - plotStart] : [])));
+		// Three of the four points sit in the first quarter (x 1, 2, 3 of 1…100), one at the right end.
+		expect(marks.filter(at => at < quarter).length).toBe(3);
 		dispose();
 	});
 });

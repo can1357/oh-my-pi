@@ -25,7 +25,7 @@ import { createAssistantMessage } from "../../../helpers/agent-session-setup";
 import { nativeShell } from "../../../helpers/native-shell";
 import { KITTY } from "../figures/harness";
 import "../../../../src/ui/styles/messages";
-import { buildChart, planChart } from "../../../../src/auto-graph/chart-plan";
+import { buildChart, type ChartPlan, planChart } from "../../../../src/auto-graph/chart-plan";
 import { analyzeTable } from "../../../../src/auto-graph/table-data";
 import { textChartProps } from "../../../../src/ui/transcript/figures/table-chart";
 
@@ -275,6 +275,53 @@ test("a text chart leaves out measures of unlike units and signed moves it canno
 				["mail", "-5"],
 			],
 		),
+	).toBeUndefined();
+});
+
+test("a text chart keeps what the table measures: zeros, numeric spacing, intervals and shares", () => {
+	const theme = loadThemeSync("dark");
+	const textChart = (header: string[], rows: string[][], change: Partial<ChartPlan> = {}) => {
+		const table = analyzeTable(header, rows);
+		return textChartProps(buildChart(table, { ...planChart(table)!, ...change })!, theme);
+	};
+	// A measured zero stays on a linear axis instead of turning into a gap on a log one.
+	const requests = textChart(
+		["Month", "Requests"],
+		[
+			["Jan 2026", "0"],
+			["Feb 2026", "1"],
+			["Mar 2026", "1000"],
+			["Apr 2026", "10"],
+			["May 2026", "20"],
+		],
+	);
+	expect(requests).toMatchObject({ kind: "line", yLog: false });
+	// Numeric x keeps its spacing (1, 2, 10, 50 threads), not one step per row.
+	expect(
+		textChart(
+			["Threads", "Throughput (ops/s)"],
+			[
+				["1", "100"],
+				["2", "190"],
+				["10", "800"],
+				["50", "2100"],
+			],
+		),
+	).toMatchObject({ kind: "line", xValues: [1, 2, 10, 50] });
+	// `a–b` intervals and shares of each bar's own total have no text form.
+	const latency = [
+		["alpha", "100–150"],
+		["beta", "80–120"],
+		["gamma", "200–260"],
+	];
+	expect(textChart(["Model", "Latency (ms)"], latency, { kind: "range" })).toBeUndefined();
+	const outcomes = [
+		["api", "40", "8", "2"],
+		["web", "12", "30", "8"],
+		["jobs", "5", "5", "40"],
+	];
+	expect(
+		textChart(["Suite", "Passed", "Failed", "Skipped"], outcomes, { kind: "stacked", normalize: true }),
 	).toBeUndefined();
 });
 

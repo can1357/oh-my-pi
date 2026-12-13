@@ -1462,6 +1462,11 @@ export interface TspChartProps {
 	/** line/area: log₁₀ value axis (values ≤ 0 are gaps). */
 	yLog?: boolean;
 	/**
+	 * line/area: each point's numeric x (`1, 2, 10, 50` input sizes), one per value, so points sit at their
+	 * spacing instead of evenly; read by omp's terminal painter.
+	 */
+	xValues?: readonly number[];
+	/**
 	 * bars/spark: fixed value domain. Without them the low end is 0 and the
 	 * high end the largest series or mark value.
 	 */
@@ -1481,7 +1486,7 @@ export interface TspChartProps {
 	 * and strictly better on one) is joined by a line in x order and the other points dim. Absent: no line.
 	 */
 	frontier?: "up-left" | "up-right" | "down-left" | "down-right";
-	/** scatter: log₁₀ x axis. */
+	/** scatter, and line/area with {@link xValues}: log₁₀ x axis. */
 	xLog?: boolean;
 	/** scatter: axis units, printed as `unit` prints values (`$` `€` `£` `¥` lead, `%` `×` `°` attach, words follow a space). */
 	xUnit?: string;

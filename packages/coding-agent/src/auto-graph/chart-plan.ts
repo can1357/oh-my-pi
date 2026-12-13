@@ -2994,7 +2994,7 @@ export function intervalMiddle(point: ChartPoint): number {
 }
 
 /** Largest over smallest of `values`; 1 when any is zero or negative (no log axis holds them). */
-function spreadOf(values: readonly number[]): number {
+export function spreadOf(values: readonly number[]): number {
 	if (values.length < 2 || values.some(value => value <= 0)) return 1;
 	return Math.max(...values) / Math.min(...values);
 }
