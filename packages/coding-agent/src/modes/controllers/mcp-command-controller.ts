@@ -61,7 +61,6 @@ import { copyToClipboard } from "../../utils/clipboard";
 import { openPath } from "../../utils/open";
 import { MCPAddWizard } from "../../ui/overlays/panels/mcp-add-wizard";
 import { MCPAddWizardModel } from "../../ui/overlays/panels/mcp-add-wizard-model";
-import { findNode } from "../../ui/node-tree";
 import { reportTextView } from "./command-views";
 import { parseNamedScopeArgs } from "../../slash-commands/helpers/parse";
 import { parseCommandArgs } from "../../utils/command-args";
@@ -352,11 +351,9 @@ export class MCPCommandController {
 			{ theme: currentTheme },
 			{ initialName },
 		);
-		// The wizard takes the composer's place until it completes or is cancelled.
 		this.#ctx.closeLinkBrowser();
-		const wizard = this.#ctx.showEditorAreaDialog(() => MCPAddWizard({ model }), {
-			focus: root => findNode(root, node => node.kind === "picker" || node.kind === "list") ?? root,
-		});
+		// Keep focus on the wizard root when a step replaces its choices with an input.
+		const wizard = this.#ctx.showEditorAreaDialog(() => MCPAddWizard({ model }));
 	}
 
 	/** Probe a quick-added remote server and run OAuth when it demands auth; undefined when the add must stop. */

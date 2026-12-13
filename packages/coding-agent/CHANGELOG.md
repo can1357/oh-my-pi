@@ -8,6 +8,7 @@
 
 ### Fixed
 
+- Fixed `/mcp add <name>` losing keyboard input after you select a transport ([#22758](https://github.com/can1357/oh-my-pi/issues/22758)).
 - A bash command that prints binary data such as a PNG to stdout no longer attaches tiny bogus `omp-image-*.png` images to its result ([#22744](https://github.com/can1357/oh-my-pi/issues/22744))
 - `/precise` now checks for changes to running sessions, services, user data or version history before acting on a predicted follow-up.
 - Viewing a `/tan` tangent no longer shows its own card at the end of its transcript
