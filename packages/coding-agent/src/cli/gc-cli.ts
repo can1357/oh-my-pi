@@ -24,6 +24,7 @@ import {
 	normalizePathForComparison,
 	pathExists,
 	readLines,
+	tryAcquireFileLock,
 } from "@oh-my-pi/pi-utils";
 import { Settings } from "../config/settings";
 import type { Setting } from "../config/registry";
@@ -602,34 +603,41 @@ async function collectPackCandidates(blobDir: string): Promise<{ packs: PackCand
 }
 
 /**
- * Delete an unreferenced pack unless a writer used it after the scan. A writer appends without
- * creating the file, and refreshes the mtime of a pack whose record it reuses, so the pack is moved
- * to a staging name first: a write that landed before the move shows on the moved file, which goes
- * back; one after it finds the path gone and starts a new pack. Returns whether the pack was deleted.
+ * Delete an unreferenced pack unless a writer used it after the scan. The sweep holds the pack's
+ * lock, the one appends and restores take, so no restore checks or writes the pack (or its
+ * restored-ranges sidecar) meanwhile; a pack whose lock is held is left for a later sweep. A writer
+ * appends without creating the file, and refreshes the mtime of a pack whose record it reuses, so
+ * the pack is moved to a staging name first: a write that landed before the move shows on the moved
+ * file, which goes back; one after it finds the path gone and starts a new pack. The lock file
+ * itself stays, since a waiting process may already hold it open. Returns whether the pack was deleted.
  */
 async function deletePackCandidate(
 	pack: PackCandidate,
 	deleteBeforeMs: number,
 	result: BlobGcResult,
 ): Promise<boolean> {
-	const moved = blobStagingPath(pack.path);
+	const lock = tryAcquireFileLock(pack.path);
+	if (!lock) return false;
 	try {
-		await fs.rename(pack.path, moved);
-	} catch (error) {
-		if (codeOf(error) !== "ENOENT") result.errors.push(`${pack.path}: ${errorMessage(error)}`);
-		return false;
+		const moved = blobStagingPath(pack.path);
+		try {
+			await fs.rename(pack.path, moved);
+		} catch (error) {
+			if (codeOf(error) !== "ENOENT") result.errors.push(`${pack.path}: ${errorMessage(error)}`);
+			return false;
+		}
+		const stat = await statIfPresent(moved);
+		if (stat && stat.mtimeMs > deleteBeforeMs) {
+			await restoreReusedBlob(moved, pack.path, result);
+			return false;
+		}
+		if (stat) await unlinkBlobFile(moved, result);
+		// The restored-ranges sidecar describes this pack only; a restore recreating it starts a new one.
+		await fs.rm(`${pack.path}.restored`, { force: true });
+		return true;
+	} finally {
+		lock.release();
 	}
-	const stat = await statIfPresent(moved);
-	if (stat && stat.mtimeMs > deleteBeforeMs) {
-		await restoreReusedBlob(moved, pack.path, result);
-		return false;
-	}
-	if (stat) await unlinkBlobFile(moved, result);
-	// The restored-extents sidecar and the lock file belong to the pack and go with it.
-	for (const companion of [`${pack.path}.restored`, `${pack.path}.lock`]) {
-		await fs.rm(companion, { force: true });
-	}
-	return true;
 }
 
 async function collectBlobCandidates(blobDir: string, track: ProgressTracker): Promise<BlobScan> {

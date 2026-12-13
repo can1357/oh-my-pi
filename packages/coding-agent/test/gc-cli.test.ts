@@ -32,6 +32,7 @@ import {
 	hashPath,
 	setAgentDir,
 	setProjectDir,
+	acquireFileLockSync,
 } from "@oh-my-pi/pi-utils";
 import { runCli } from "../src/cli";
 import { beginSettingsTest, restoreSettingsTestState, type SettingsTestState } from "./helpers/settings-test-state";
@@ -308,6 +309,22 @@ describe("runGcCommand blob sweep", () => {
 		expect(await exists(keptPack)).toBe(true);
 		expect(await exists(orphanPack)).toBe(false);
 		expect(new BlobStore(getBlobsDir(root)).getPackedSync(kept)?.toString()).toBe('{"script":"make"}');
+	});
+
+	test("--apply leaves an orphan pack, and its lock file, while another process holds its lock", async () => {
+		const ref = new BlobStore(getBlobsDir(root)).putPackedSync(Buffer.from("restoring"))!;
+		const packFile = blobPackPath(getBlobsDir(root), parseBlobPackRef(ref)!.pack);
+		await agePath(packFile);
+		const lock = acquireFileLockSync(packFile);
+		try {
+			await blobGc();
+			expect(await exists(packFile)).toBe(true);
+			expect(await exists(`${packFile}.lock`)).toBe(true);
+		} finally {
+			lock.release();
+		}
+		await blobGc();
+		expect(await exists(packFile)).toBe(false);
 	});
 
 	test.each([
