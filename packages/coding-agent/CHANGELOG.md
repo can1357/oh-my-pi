@@ -4,7 +4,7 @@
 
 ### Added
 
-- Added native PowerShell on Windows for opt-in model and `!` commands, hooks, skills, and managed services. Standalone `omp shell` prefers PowerShell in auto mode when no shell override is configured.
+- Added native PowerShell on Windows for opt-in model and `!` commands, hooks, skills, and managed services. Standalone `omp shell` prefers PowerShell in auto mode when no shell override is configured. ([#22749](https://github.com/can1357/oh-my-pi/pull/22749) by [@MikihinaSann](https://github.com/MikihinaSann))
 
 ## [19.6.0] - 2026-12-12
 
