@@ -137,6 +137,12 @@ function extractBranchTurns(entries: readonly SessionEntry[], start: number): Br
 	let currentTurn: BranchTurn | undefined;
 	for (let i = start; i < entries.length; i++) {
 		const entry = entries[i]!;
+		if (entry.type === "custom_message" && (entry.attribution ?? "user") === "user") {
+			// A user-initiated custom prompt (`/skill:<name>`, ...) starts its own exchange: the
+			// assistant text after it answers that prompt, not the preceding typed question.
+			currentTurn = undefined;
+			continue;
+		}
 		if (entry.type !== "message") continue;
 		const msg = entry.message;
 		if (msg.role === "user") {

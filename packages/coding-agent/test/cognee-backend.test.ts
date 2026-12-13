@@ -33,12 +33,15 @@ interface TranscriptEntry {
 }
 
 interface CustomEntryRecord {
-	type: "custom";
+	type: "custom" | "custom_message";
 	id: string;
 	parentId: string | null;
 	timestamp: string;
 	customType: string;
 	data: unknown;
+	content?: string;
+	display?: boolean;
+	attribution?: "user" | "agent";
 }
 
 type FakeTimelineItem =
@@ -1202,6 +1205,44 @@ describe("cogneeBackend", () => {
 		expect((entryCalls[0]!.json as { entry: { question: string; answer: string } }).entry).toMatchObject({
 			question: "New question after tree switch",
 			answer: "New answer after tree switch",
+		});
+	});
+
+	it("ends capture turns at user-initiated custom prompts so a skill's answer is not paired with an earlier question", async () => {
+		const session = await startSession(cogneeSettings(), { sessionId: "custom-boundary" });
+		const state = getCogneeSessionState(session as never)!;
+
+		session.entries.push(
+			{ id: "u1", role: "user", text: "Typed question before the skill" },
+			{ id: "a1", role: "assistant", text: "Answer to the typed question" },
+		);
+		session.emit({ type: "agent_end", messages: [] });
+		await state.flushCaptured();
+
+		// `/skill:<name>` persists as a user-attributed custom message between the typed turn and the answer.
+		session.timeline.push({
+			kind: "custom",
+			record: {
+				type: "custom_message",
+				id: "s1",
+				parentId: null,
+				timestamp: new Date().toISOString(),
+				customType: "skill-prompt",
+				data: undefined,
+				content: "Run the deploy skill",
+				display: true,
+				attribution: "user",
+			},
+		});
+		session.entries.push({ id: "a2", role: "assistant", text: "Answer produced by the skill" });
+		session.emit({ type: "agent_end", messages: [] });
+		await state.flushCaptured();
+
+		const entryCalls = server.requests.filter(req => req.path === "/api/v1/remember/entry");
+		expect(entryCalls).toHaveLength(1);
+		expect((entryCalls[0]!.json as { entry: { question: string; answer: string } }).entry).toMatchObject({
+			question: "Typed question before the skill",
+			answer: "Answer to the typed question",
 		});
 	});
 });
