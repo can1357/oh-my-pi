@@ -444,31 +444,50 @@ describe("AgentLifecycleManager", () => {
 		expect(onRelease).toHaveBeenCalledTimes(1);
 	});
 
-	// An isolation run that finishes while its agent is released asks `has()` whether the workspace cleanup is the
-	// release hook's; answering false before the hook ran let the run delete the workspace the hook captures.
-	it("keeps an agent adopted until its release hook settles, through its session's own unregister and a second release", async () => {
+	it("drops the adoption when a release starts, as a release that is not part of a dispose does", async () => {
 		const stub = gatedSessionStub();
-		const ref = registerIdleSub("Hooked-Sub", stub.session);
+		const ref = registerIdleSub("Plain-Sub", stub.session);
+		const onRelease = vi.fn(async () => {});
+		lifecycle.adopt("Plain-Sub", { idleTtlMs: 0, onRelease }, ref);
+
+		const releasing = lifecycle.release("Plain-Sub");
+		await stub.disposing.promise;
+		expect(lifecycle.has("Plain-Sub")).toBe(false);
+		stub.finish.resolve();
+		await releasing;
+		expect(onRelease).toHaveBeenCalledTimes(1);
+	});
+
+	// An isolation run that finishes while a dispose releases its agent asks `has()` whether the workspace cleanup is
+	// the release hook's; answering false before the hook ran let the run delete the workspace the hook captures.
+	it("keeps an agent a dispose releases adopted until its hook settles, without a second dispose or hook", async () => {
+		const stub = gatedSessionStub();
+		const ref = registerIdleSub("Swept-Sub", stub.session);
+		const hookStarted = Promise.withResolvers<void>();
+		const hookGate = Promise.withResolvers<void>();
 		let adoptedAtHook: boolean | undefined;
 		const onRelease = vi.fn(async () => {
-			adoptedAtHook = lifecycle.has("Hooked-Sub");
+			adoptedAtHook = lifecycle.has("Swept-Sub");
+			hookStarted.resolve();
+			await hookGate.promise;
 		});
-		lifecycle.adopt("Hooked-Sub", { idleTtlMs: 0, onRelease }, ref);
+		lifecycle.adopt("Swept-Sub", { idleTtlMs: 0, onRelease }, ref);
 
-		const first = lifecycle.release("Hooked-Sub");
+		const disposing = lifecycle.dispose(Date.now() + 30_000);
 		await stub.disposing.promise;
-		// The dying session unregisters itself while the release waits on its dispose.
-		registry.unregister("Hooked-Sub", ref);
-		const second = lifecycle.release("Hooked-Sub", ref);
-		expect(lifecycle.has("Hooked-Sub")).toBe(true);
-
+		expect(lifecycle.has("Swept-Sub")).toBe(true);
+		// A second dispose leaves the release to the first.
+		const again = lifecycle.dispose(Date.now() + 30_000);
 		stub.finish.resolve();
-		expect(await second).toBe(false);
-		await first;
+		await hookStarted.promise;
+		expect(lifecycle.has("Swept-Sub")).toBe(true);
+		hookGate.resolve();
+		await Promise.all([disposing, again]);
+
+		expect(adoptedAtHook).toBe(true);
 		expect(onRelease).toHaveBeenCalledTimes(1);
 		expect(stub.disposeCalls()).toBe(1);
-		expect(adoptedAtHook).toBe(true);
-		expect(lifecycle.has("Hooked-Sub")).toBe(false);
+		expect(lifecycle.has("Swept-Sub")).toBe(false);
 	});
 
 	it("a cold revive that fails while its agent is killed does not put the adoption back", async () => {
@@ -529,7 +548,8 @@ describe("AgentLifecycleManager", () => {
 		await hookStarted.promise;
 		expect(lifecycle.has("Late-Iso-Sub")).toBe(true);
 		hookGate.resolve();
-		await flushAsync();
+		// A dispose waits for the releases earlier disposes and adopts started.
+		await lifecycle.dispose(Date.now() + 30_000);
 		expect(lifecycle.has("Late-Iso-Sub")).toBe(false);
 	});
 
