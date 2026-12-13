@@ -394,3 +394,17 @@ test("the chart painter prints byte ticks between sizes in whole bytes", () => {
 		dispose();
 	});
 });
+
+test("the chart painter fills an area toward zero", () => {
+	createRoot(dispose => {
+		const env = corpusEnvironment("dark");
+		const node = (<chart kind="area" series={[{ label: "net", values: [-5, -3, -1] }]} />) as UiNode;
+		if (!isUiNode(node)) throw new Error("expected a node");
+		const rows = paintNode(env, node, 40).rows.map(row => [...Bun.stripANSI(row)]);
+		const plotStart = rows[0]!.indexOf("┤") + 1;
+		// The first sample, -5, sits at the bottom: its fill runs up toward zero at the top.
+		const filled = rows.filter(row => /[\u2801-\u28ff●]/u.test(row[plotStart] ?? ""));
+		expect(filled.length).toBeGreaterThan(2);
+		dispose();
+	});
+});

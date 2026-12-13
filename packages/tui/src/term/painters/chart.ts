@@ -509,8 +509,12 @@ function paintLine(props: TspChartProps, theme: Theme, width: number): string[] 
 			const point: [number, number] = [xAt[at]!, Math.min(canvas.height - 1, Math.max(0, yOf(value)))];
 			if (previous) canvas.line(previous[0], previous[1], point[0], point[1], index);
 			else canvas.dot(point[0], point[1], index);
-			if (props.kind === "area" && series.length === 1)
-				for (let y = point[1] + 2; y < canvas.height; y += 2) canvas.dot(point[0], y, index);
+			if (props.kind === "area" && series.length === 1) {
+				// The area fills toward zero (a log axis's floor), from above or below it.
+				const base = log ? canvas.height - 1 : Math.min(canvas.height - 1, Math.max(0, yOf(0)));
+				const step = base >= point[1] ? 2 : -2;
+				for (let y = point[1] + step; step > 0 ? y <= base : y >= base; y += step) canvas.dot(point[0], y, index);
+			}
 			previous = point;
 		}
 	}
