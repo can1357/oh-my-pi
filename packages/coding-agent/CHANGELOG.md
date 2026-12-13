@@ -4,10 +4,16 @@
 
 ### Added
 
+- Leave a model preset with `/modelpreset clear` (or the "no preset" entry of the `/modelpreset` picker): the session goes back to the configured role models and new sessions start on none ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - `/precise` now auto-continues to measure or diagnose an anomaly the assistant reported but only guessed at
+
+### Changed
+
+- Each session now remembers its model preset by name: edits to that preset reach it, and `/modelpreset switch` changes the preset new sessions start on (`modelPreset`) instead of rewriting `modelRoles`. A preset's roles override `modelRoles` rather than replacing them: roles it leaves out come from config, a `null` role unsets one, and a `--config` file still wins. Assigning a role in `/models`, or changing a role or `defaultThinkingLevel` the preset sets through `/settings` or `cfg://`, while on a preset changes only that session until `/modelpreset save` writes it back, and resuming, forking or rewinding such a session warns that its edits are unsaved ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 
 ### Fixed
 
+- Switching model presets in one omp instance no longer changes the role models (and subagent models) of sessions running elsewhere, and resuming a session restores the preset it was on ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - A bash command that prints binary data such as a PNG to stdout no longer attaches tiny bogus `omp-image-*.png` images to its result ([#22744](https://github.com/can1357/oh-my-pi/issues/22744))
 - `/precise` now checks for changes to running sessions, services, user data or version history before acting on a predicted follow-up.
 - Viewing a `/tan` tangent no longer shows its own card at the end of its transcript
@@ -25,7 +31,6 @@
 
 ### Changed
 
-- Each session now remembers its model preset by name: edits to that preset reach it, and `/modelpreset switch` changes the preset new sessions start on (`modelPreset`) instead of rewriting `modelRoles`. A preset's roles override `modelRoles` rather than replacing them: roles it leaves out come from config, a `null` role unsets one, and a `--config` file still wins. Assigning a role in `/models` while on a preset changes only that session until `/modelpreset save` writes it back, and resuming, forking or rewinding such a session warns that its edits are unsaved ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - `display.usage.items` replaces `display.showTokenUsage` and `display.showTurnTime`; your existing values carry over. Usage Items is hidden in settings while Usage Lines is off.
 - In Tern, `/tan` shows its card as soon as you send it, with animated dots until the tangent is named, instead of "Naming background tan…" and "Dispatched background tan …" lines in chat.
 - `omp usage` and `/usage` now show one Google AI Ultra monthly allowance and list each model's share below it. The status line shows the account total.
@@ -36,7 +41,6 @@
 
 ### Fixed
 
-- Switching model presets in one omp instance no longer changes the role models (and subagent models) of sessions running elsewhere, and resuming a session restores the preset it was on ([#22741](https://github.com/can1357/oh-my-pi/pull/22741) by [@JustasMasiulis](https://github.com/JustasMasiulis)).
 - With `memory.backend: mnemopi`, `omp -p` and RPC prompts sent right after startup now carry auto-recalled memories, and `recall` in that first turn no longer reports an uninitialised backend ([#22729](https://github.com/can1357/oh-my-pi/issues/22729))
 - The Agent Hub transcript viewer shows a duration for turns started by a `/skill:` or collab prompt.
 - Codex request usage rows now count orchestration tokens, so their input, output and cache add up to the turn's totals and match its cost.

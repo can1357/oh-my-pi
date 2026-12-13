@@ -218,8 +218,10 @@ function entryParts(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, Tree
 		case "thinking_level_change":
 			return [{ t: `[thinking: ${String(record.thinkingLevel ?? "off")}]`, s: "dim" }];
 		case "model_preset": {
+			if (record.preset === null) return [{ t: "[model preset: none]", s: "dim" }];
 			const name = sanitizeTreeField(String(record.preset));
-			return [{ t: `[model preset: ${name}${record.roles === undefined ? "" : " (modified)"}]`, s: "dim" }];
+			const modified = record.roles !== undefined || record.defaultThinkingLevel !== undefined;
+			return [{ t: `[model preset: ${name}${modified ? " (modified)" : ""}]`, s: "dim" }];
 		}
 		case "custom": {
 			const action = compactionEntryLabel(record, currentTheme().symbols);

@@ -1,5 +1,6 @@
 import type { SessionModelPreset } from "../config/model-settings";
 import type { Settings } from "../config/settings";
+import { cfgDefaultThinkingLevel } from "./settings";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import type {
@@ -22,6 +23,7 @@ import {
 	isEnotdir,
 	isEnotempty,
 	isFsError,
+	isRecord,
 	logger,
 	pathIsWithin,
 	spillIdOfFileName,
@@ -4676,17 +4678,38 @@ export class SessionManager {
 		return entry.id;
 	}
 
-	/** Append the session's model preset as a child of the current leaf, then advance the leaf. */
-	appendModelPreset(preset: SessionModelPreset): void {
-		this.#recordEntry({ type: "model_preset", ...this.#freshEntryFields(), ...preset });
+	/**
+	 * Append the session's model preset (`null`: it left its preset) as a child of the current leaf,
+	 * then advance the leaf.
+	 */
+	appendModelPreset(preset: SessionModelPreset | null): void {
+		this.#recordEntry({ type: "model_preset", ...this.#freshEntryFields(), ...(preset ?? { preset: null }) });
 	}
 
-	/** The model preset the active branch last recorded. */
-	getModelPreset(): SessionModelPreset | undefined {
-		const entry = this.getBranch().findLast(candidate => candidate.type === "model_preset");
-		if (!entry) return undefined;
-		const { preset, roles } = entry;
-		return { preset, roles };
+	/**
+	 * The model preset the active branch last recorded: `null` when it left its preset, undefined
+	 * when it never recorded one. A session file can hold anything: malformed entries are skipped,
+	 * malformed role selectors and thinking levels dropped.
+	 */
+	getModelPreset(): SessionModelPreset | null | undefined {
+		const entry = this.getBranch().findLast(
+			candidate =>
+				candidate.type === "model_preset" && (candidate.preset === null || typeof candidate.preset === "string"),
+		);
+		if (entry?.type !== "model_preset") return undefined;
+		if (entry.preset === null) return null;
+		const preset: SessionModelPreset = { preset: entry.preset };
+		if (isRecord(entry.roles)) {
+			const roles: Record<string, string | null> = {};
+			for (const [role, value] of Object.entries(entry.roles)) {
+				if (value === null || (typeof value === "string" && value.trim() !== "")) roles[role] = value;
+			}
+			preset.roles = roles;
+		}
+		if (cfgDefaultThinkingLevel.accepts(entry.defaultThinkingLevel)) {
+			preset.defaultThinkingLevel = entry.defaultThinkingLevel;
+		}
+		return preset;
 	}
 
 	/** Read the latest sampling snapshot, even after moving to another conversation branch. */

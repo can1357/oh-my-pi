@@ -32,12 +32,18 @@ export interface ModelPreset {
 
 /**
  * The model preset a session is on, recorded in its session file: `modelPresets.<preset>` as it is
- * now, under `roles`, the session's own role edits (`null` unsets a role) not yet saved back with
- * `/modelpreset save`.
+ * now, under the session's own edits not yet saved back with `/modelpreset save`: `roles` (`null`
+ * unsets a role) and `defaultThinkingLevel`.
  */
 export interface SessionModelPreset {
 	preset: string;
 	roles?: Record<string, string | null>;
+	defaultThinkingLevel?: SettingValueOf<typeof cfgDefaultThinkingLevel>;
+}
+
+/** Whether the session holds edits of its own over its preset (see {@link SessionModelPreset}). */
+export function hasSessionModelPresetEdits(preset: SessionModelPreset): boolean {
+	return preset.roles !== undefined || preset.defaultThinkingLevel !== undefined;
 }
 
 const EMPTY_STRING_ARRAY: string[] = [];

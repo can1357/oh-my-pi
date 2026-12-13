@@ -3814,6 +3814,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Re-evaluate append-only context mode when the setting changes at runtime.
 		cfgProviderAppendOnlyContext.listen(this, () => this.#syncAppendOnlyContext(this.model));
 		cfgModelRoles.listen(this, () => this.#advisors.reconcileModelRoles());
+		// A role or thinking edit `/settings` or `cfg://` made to this session's preset: record it for a resume.
+		this.addDisposer(this.settings.onSessionModelPresetEdit(() => this.#recordModelPreset()));
 		// Re-derive the active model's effective context window when the
 		// extended-context setting flips at runtime, or a per-model compaction
 		// point moves past (or back inside) a standard window or is switched on/off: the registry
@@ -14635,12 +14637,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		if (this.#agentKind === "main") recordSessionActivation(this.sessionManager);
 	}
 
-	/** Record the live model preset when the session file's active branch holds another one. */
+	/**
+	 * Record the live model preset when the session file's active branch holds another one. Being on
+	 * none is recorded only once the branch has recorded a preset, so a resume does not restore it.
+	 */
 	#recordModelPreset(): void {
+		if (this.#agentKind !== "main") return;
 		const preset = this.settings.sessionModelPreset;
-		if (this.#agentKind !== "main" || !preset) return;
-		if (sameSessionModelPreset(preset, this.sessionManager.getModelPreset())) return;
-		this.sessionManager.appendModelPreset(preset);
+		const recorded = this.sessionManager.getModelPreset();
+		if (sameSessionModelPreset(preset, recorded) || (!preset && recorded === undefined)) return;
+		this.sessionManager.appendModelPreset(preset ?? null);
 	}
 
 	/**
@@ -15223,7 +15229,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * Put this session on a model preset, with role edits of its own or none, and record it in the
 	 * session file, so a resume restores it.
 	 */
-	setModelPreset(preset: SessionModelPreset): void {
+	setModelPreset(preset: SessionModelPreset | undefined): void {
 		this.settings.setSessionModelPreset(preset);
 		this.#recordModelPreset();
 	}
@@ -16916,7 +16922,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			// The target's own model preset decides its roles; one recorded before presets keeps the live one.
 			if (this.#agentKind === "main") {
-				this.settings.setSessionModelPreset(this.sessionManager.getModelPreset() ?? previousModelPreset);
+				const recorded = this.sessionManager.getModelPreset();
+				this.settings.setSessionModelPreset(recorded === undefined ? previousModelPreset : (recorded ?? undefined));
 			}
 			let sessionContext = this.buildDisplaySessionContext();
 			// Resolve the target's model before announcing the switch, so an
