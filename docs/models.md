@@ -1018,9 +1018,9 @@ A model preset is a named set of role assignments plus `defaultThinkingLevel`, s
 /modelpreset save cheap      # save the current roles and thinking level
 /modelpreset switch deep     # apply a saved preset
 /modelpreset                 # pick one from a list (interactive)
-/modelpreset                 # pick one from a list (interactive)
 /modelpreset clear           # leave the preset for the configured roles
 /modelpreset list | delete <name>
+```
 
 Start a session on a preset with `omp --preset <name>`: the session (a resumed one too) is put on that preset without changing the preset new sessions start on, and `--model`, `--smol`, `--slow` and `--plan` still win for the roles they name. An explicit `--thinking` or selector level outranks the preset's `defaultThinkingLevel`; so does the saved model and effort of a resumed session, which `--preset` does not re-apply. A fresh session on a preset, from `--preset` or `modelPreset`, starts at the preset's `defaultThinkingLevel` over the model's own default, matching `/modelpreset switch`. A preset defined by a project config routes the run but never widens the per-call model grants only the operator can grant. `--preset` is a reserved built-in flag name, so an extension flag of the same name no longer takes effect. A missing or malformed preset stops the launch with an error, and a bare `--preset` is a usage error.
 

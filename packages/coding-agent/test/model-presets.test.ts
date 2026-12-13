@@ -707,6 +707,54 @@ describe("model presets", () => {
 			expect(settings.sessionModelPreset).toEqual({ preset: "p", roles: { default: SONNET_46 } });
 			expect({ ...settings.getModelRoles() }).toEqual({ default: SONNET_46, smol: SONNET_46 });
 		});
+
+		it("a whole modelRoles write that leaves a role out removes it from config, not from the session", async () => {
+			const settings = isolated({ default: SONNET });
+			await applyPreset(settings, { modelRoles: { default: OPUS } });
+
+			cfgModelRoles.set(settings, { smol: SONNET_46 });
+
+			expect(settings.getGlobalModelRole("default")).toBeUndefined();
+			expect(settings.sessionModelPreset).toEqual({ preset: "p" });
+			expect({ ...settings.getModelRoles() }).toEqual({ default: OPUS, smol: SONNET_46 });
+		});
+
+		it("entry and project role writes the preset hides become session edits too", async () => {
+			const settings = await projectSettings({ storage: "project" });
+			cfgModelPresets.setEntry(settings, "p", { modelRoles: { default: OPUS, smol: OPUS } });
+			settings.setSessionModelPreset({ preset: "p" });
+
+			cfgModelRoles.setEntry(settings, "default", SONNET_46);
+			settings.setProjectModelRole("smol", SONNET);
+
+			expect(settings.getGlobalModelRole("default")).toBeUndefined();
+			expect(settings.getProjectModelRole("smol")).toBeUndefined();
+			expect(settings.sessionModelPreset).toEqual({ preset: "p", roles: { default: SONNET_46, smol: SONNET } });
+		});
+
+		it("a write of the value the saved preset supplies keeps or puts the session back on the saved preset", async () => {
+			const settings = isolated({ default: SONNET });
+			await applyPreset(settings, { modelRoles: { default: OPUS }, defaultThinkingLevel: Effort.High });
+
+			cfgDefaultThinkingLevel.set(settings, Effort.High);
+			expect(settings.sessionModelPreset).toEqual({ preset: "p" });
+
+			settings.setModelRole("default", SONNET_46);
+			expect(findActiveModelPreset(settings)).toBeUndefined();
+			settings.setModelRole("default", OPUS);
+			expect(settings.sessionModelPreset).toEqual({ preset: "p" });
+			expect(findActiveModelPreset(settings)).toBe("p");
+		});
+	});
+
+	it("clearing a session that never recorded a preset records that it is on none", async () => {
+		const settings = isolated({ default: SONNET });
+		const session = createSession(settings);
+		expect(session.sessionManager.getModelPreset()).toBeUndefined();
+
+		expect((await applyModelPreset(settings, session, undefined)).kind).toBe("switched");
+
+		expect(session.sessionManager.getModelPreset()).toBeNull();
 	});
 
 	it("clearing leaves the preset for config roles, for this session, its resume and new sessions", async () => {

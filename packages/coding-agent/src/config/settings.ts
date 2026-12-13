@@ -383,7 +383,8 @@ export type SettingsMirrorWrite =
 	| { readonly op: "setProjectModelRole"; readonly role: string; readonly modelId: string }
 	| { readonly op: "clearProjectModelRole"; readonly role: string }
 	| { readonly op: "overrideModelRoles"; readonly roles: ReadOnlyDict<string> }
-	| { readonly op: "setSessionModelPreset"; readonly preset: SessionModelPreset | undefined };
+	| { readonly op: "setSessionModelPreset"; readonly preset: SessionModelPreset | undefined }
+	| { readonly op: "clearModelRoleOverride"; readonly role: string };
 
 /** A disk or scope operation a worker mirror runs on its main-thread instance. */
 export type SettingsMirrorRefresh =
@@ -2509,7 +2510,9 @@ export class Settings {
 	 * global config, below the `--config` overlay and runtime overrides (`--smol`): the preset's
 	 * roles, as `modelPresets.<name>` defines them now (a later edit reaches the session), then the
 	 * session's own role edits; a `null` role is unset. Roles neither sets come from `modelRoles`.
-	 * The preset's `defaultThinkingLevel`, when it has one, replaces the configured one.
+	 * The preset's `defaultThinkingLevel`, when it has one, replaces the configured one. Bind the
+	 * root instance: on an overlay the preset sits over the parent's merged view, runtime overrides
+	 * included.
 	 */
 	setSessionModelPreset(preset: SessionModelPreset | undefined): void {
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "setSessionModelPreset", preset });
@@ -2557,9 +2560,10 @@ export class Settings {
 	}
 
 	/**
-	 * Split a global `modelRoles` record write: the roles the bound session preset decides become
-	 * `edits`, and `rest` is the record to write with those roles kept at their global values
-	 * (undefined when nothing else changes). Undefined when the preset decides none of the changed roles.
+	 * Split a global `modelRoles` record write: the roles it assigns a new value that the bound session
+	 * preset decides become `edits`, and `rest` is the record to write with those roles kept at their
+	 * global values (undefined when nothing else changes). A role the write leaves out is removed from
+	 * config as before: the preset never hid that. Undefined when the write assigns no masked role.
 	 */
 	#divertMaskedModelRoles(
 		value: unknown,
@@ -2574,7 +2578,7 @@ export class Settings {
 		for (const role of new Set([...Object.keys(global), ...Object.keys(value)])) {
 			const next = modelRoleValueFromUnknown(value[role]);
 			if (next === modelRoleValueFromUnknown(global[role])) continue;
-			if (!Object.hasOwn(values.modelRoles, role)) {
+			if (!Object.hasOwn(value, role) || !Object.hasOwn(values.modelRoles, role)) {
 				restChanged = true;
 				continue;
 			}
@@ -2589,16 +2593,28 @@ export class Settings {
 	/**
 	 * A project or global write of a role or `defaultThinkingLevel` the bound session preset decides
 	 * would never reach the session: make it the session's own edit of its preset instead, as a
-	 * `/models` role edit is, until `/modelpreset save` writes it back.
+	 * `/models` role edit is, until `/modelpreset save` writes it back. A value the saved preset
+	 * itself supplies drops the edit rather than pinning it, so the session stays on the saved preset.
 	 */
 	#editSessionModelPreset(edit: Pick<SessionModelPreset, "roles" | "defaultThinkingLevel">): void {
 		const current = this.#sessionModelPreset;
 		if (!current) return;
+		const saved = this.#sessionPresetValues(this.#ownLayers(), { preset: current.preset }, false);
 		const next: SessionModelPreset = { preset: current.preset };
-		const roles = edit.roles ? { ...current.roles, ...edit.roles } : current.roles;
-		if (roles) next.roles = roles;
-		const level = edit.defaultThinkingLevel ?? current.defaultThinkingLevel;
+		const roles: Record<string, string | null> = { ...current.roles };
+		for (const [role, value] of Object.entries(edit.roles ?? {})) {
+			if (saved && Object.hasOwn(saved.modelRoles, role) && saved.modelRoles[role] === value) delete roles[role];
+			else roles[role] = value;
+		}
+		if (Object.keys(roles).length > 0) next.roles = roles;
+		let level = current.defaultThinkingLevel;
+		if (edit.defaultThinkingLevel !== undefined) {
+			level = edit.defaultThinkingLevel === saved?.defaultThinkingLevel ? undefined : edit.defaultThinkingLevel;
+		}
 		if (level !== undefined) next.defaultThinkingLevel = level;
+		if (next.defaultThinkingLevel === current.defaultThinkingLevel && settingValuesEqual(next.roles, current.roles)) {
+			return;
+		}
 		this.setSessionModelPreset(next);
 		for (const listener of Array.from(this.#sessionPresetEditListeners)) {
 			try {
@@ -2611,6 +2627,7 @@ export class Settings {
 
 	/** Drop the runtime override (a launch flag such as `--smol`) of `role`, so the layers below decide it. */
 	clearModelRoleOverride(role: string): void {
+		if (this.#mirror) return this.#forward(this.#mirror, { op: "clearModelRoleOverride", role });
 		this.#savedRuntimeModelRoleOverrides.delete(role);
 		this.#updateRuntimeModelRoleOverride(role, undefined);
 	}

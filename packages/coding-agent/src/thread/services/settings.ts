@@ -197,6 +197,8 @@ function replayWrite(target: Settings, write: SettingsMirrorWrite): void {
 			return target.overrideModelRoles(write.roles);
 		case "setSessionModelPreset":
 			return target.setSessionModelPreset(write.preset);
+		case "clearModelRoleOverride":
+			return target.clearModelRoleOverride(write.role);
 	}
 }
 

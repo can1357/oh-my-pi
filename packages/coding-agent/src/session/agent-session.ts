@@ -14639,13 +14639,16 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/**
 	 * Record the live model preset when the session file's active branch holds another one. Being on
-	 * none is recorded only once the branch has recorded a preset, so a resume does not restore it.
+	 * none is recorded once the branch has recorded a preset, or with `left` (the session left its
+	 * preset), so a resume does not put it on the configured default.
 	 */
-	#recordModelPreset(): void {
+	#recordModelPreset(left = false): void {
 		if (this.#agentKind !== "main") return;
 		const preset = this.settings.sessionModelPreset;
 		const recorded = this.sessionManager.getModelPreset();
-		if (sameSessionModelPreset(preset, recorded) || (!preset && recorded === undefined)) return;
+		// Never recording a preset and recording none differ: only the latter keeps a resume off the default.
+		const recordNone = left && recorded === undefined;
+		if (sameSessionModelPreset(preset, recorded) && !recordNone) return;
 		this.sessionManager.appendModelPreset(preset ?? null);
 	}
 
@@ -15231,7 +15234,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	setModelPreset(preset: SessionModelPreset | undefined): void {
 		this.settings.setSessionModelPreset(preset);
-		this.#recordModelPreset();
+		this.#recordModelPreset(preset === undefined);
 	}
 
 	/** Selects the session thinking level and optionally persists it as the default. */
