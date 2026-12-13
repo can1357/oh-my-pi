@@ -12,6 +12,16 @@ const TOUCHED = [
 ] as const;
 const saved = new Map(TOUCHED.map(name => [name, Bun.env[name]]));
 
+describe("loadHindsightConfig recallMinScores", () => {
+	it("rejects unknown or non-numeric score fields", () => {
+		expect(() => Settings.isolated({ "hindsight.recallMinScores": { not_a_score: 0.1 } })).toThrow(
+			"hindsight.recallMinScores has unknown field: not_a_score",
+		);
+		expect(() => Settings.isolated({ "hindsight.recallMinScores": { final: "high" } })).toThrow(
+			"hindsight.recallMinScores.final must be a finite number",
+		);
+	});
+});
 describe("loadHindsightConfig HINDSIGHT_* env parsing", () => {
 	afterEach(() => {
 		for (const [name, value] of saved) {

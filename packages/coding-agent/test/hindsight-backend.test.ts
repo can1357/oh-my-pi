@@ -25,6 +25,26 @@ import type { AgentSessionEventListener } from "@oh-my-pi/pi-coding-agent/sessio
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
 
+import { asGlobalFetch } from "./helpers/fetch-mock";
+
+/**
+ * Capture the recall request bodies the real client puts on the wire.
+ *
+ * This file otherwise spies on `HindsightApi.prototype`, but forwarding/mock-echo
+ * assertions are explicitly out of bounds, so the score-floor contract is checked
+ * on the request that is actually sent.
+ */
+function captureRecallBodies(): string[] {
+	const bodies: string[] = [];
+	vi.spyOn(globalThis, "fetch").mockImplementation(
+		asGlobalFetch((input, init) => {
+			if (String(input).includes("/memories/recall")) bodies.push(String(init?.body ?? ""));
+			return new Response("{}", { status: 200 });
+		}),
+	);
+	return bodies;
+}
+
 interface FakeSessionDeps {
 	sessionId: string;
 	cwd?: string;
@@ -240,6 +260,31 @@ describe("hindsightBackend first-turn injection", () => {
 		block?.commit();
 		expect(state(session).hasRecalledForFirstTurn).toBe(true);
 		expect(state(session).lastRecallSnippet).toBe(block?.context);
+	});
+
+	it("sends configured score floors (including explicit zero) on first-turn recall and omits empty {}", async () => {
+		const bodies = captureRecallBodies();
+		const configured = await startSession(
+			hsSettings({
+				"hindsight.mentalModelsEnabled": false,
+				"hindsight.recallMinScores": { final: 0, reranker: 0.2 },
+			}),
+			{ sessionId: "s-score-floors" },
+		);
+		await hindsightBackend.beforeAgentStartPrompt?.(configured as never, "What did we decide?");
+
+		const empty = await startSession(
+			hsSettings({ "hindsight.mentalModelsEnabled": false, "hindsight.recallMinScores": {} }),
+			{ sessionId: "s-empty-score-floors" },
+		);
+		await hindsightBackend.beforeAgentStartPrompt?.(empty as never, "What did we decide?");
+
+		expect(bodies).toHaveLength(2);
+		expect(JSON.parse(bodies[0] ?? "{}")).toMatchObject({
+			query: "What did we decide?",
+			min_scores: { final: 0, reranker: 0.2 },
+		});
+		expect(JSON.parse(bodies[1] ?? "{}")).not.toHaveProperty("min_scores");
 	});
 
 	it("does not let agent_start preempt first-turn recall injection (#7568)", async () => {

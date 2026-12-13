@@ -30,6 +30,7 @@ import { MemoryRetainTool } from "@oh-my-pi/pi-coding-agent/tools/memory-retain"
 import { resetMemoryForTests } from "@oh-my-pi/pi-mnemopi";
 import { currentLoopPhase, isEnoent, logger, TempDir } from "@oh-my-pi/pi-utils";
 import { getAgentDir, setAgentDir } from "@oh-my-pi/pi-utils/dirs";
+import { asGlobalFetch } from "./helpers/fetch-mock";
 
 // Mnemopi is lazy-loaded at runtime; preload it for synchronous state construction.
 await Promise.all([loadMnemopi(), loadMnemopiCore()]);
@@ -98,6 +99,18 @@ const GLOBAL_LESSON = {
 	skill: { action: "create", name: "global-lesson", description: "Shared lesson.", body: "# Shared lesson" },
 } as const;
 const skillMinted = () => Bun.file(path.join(getManagedSkillsDir(), "global-lesson", "SKILL.md")).exists();
+
+/** Capture recall request bodies the real client sends over `fetch`. */
+function captureRecallBodies(): string[] {
+	const bodies: string[] = [];
+	vi.spyOn(globalThis, "fetch").mockImplementation(
+		asGlobalFetch((input, init) => {
+			if (String(input).includes("/memories/recall")) bodies.push(String(init?.body ?? ""));
+			return new Response("{}", { status: 200 });
+		}),
+	);
+	return bodies;
+}
 
 interface RegisterStateOptions {
 	retainTags?: string[];
@@ -463,6 +476,24 @@ describe("Hindsight memory tools", () => {
 		);
 		reflect.mockResolvedValue({ text: "  " } as never);
 		expect(await reflectText(session, "anything")).toBe(NO_REFLECTION);
+	});
+
+	it("sends configured recall score floors (including explicit zero) on the HTTP request and omits when unset", async () => {
+		const bodies = captureRecallBodies();
+		const session = hindsightSession();
+
+		registerState({ config: { recallMinScores: { final: 0, reranker: 0.2 } } });
+		await recallText(session, "anything");
+
+		registerState();
+		await recallText(session, "anything");
+
+		expect(bodies).toHaveLength(2);
+		expect(JSON.parse(bodies[0] ?? "{}")).toMatchObject({
+			query: "anything",
+			min_scores: { final: 0, reranker: 0.2 },
+		});
+		expect(JSON.parse(bodies[1] ?? "{}")).not.toHaveProperty("min_scores");
 	});
 });
 
