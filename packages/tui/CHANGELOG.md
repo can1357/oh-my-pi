@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- Added highlighting for `.bsv` files and `bsv` / `bluespec` fences. Themes can set `syntaxConstant` to distinguish named constants from numbers ([#22745](https://github.com/can1357/oh-my-pi/pull/22745) by [@Joon515](https://github.com/Joon515)).
+
 ## [19.6.0] - 2026-12-12
 
 ### Changed

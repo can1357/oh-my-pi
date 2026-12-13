@@ -3212,6 +3212,8 @@ export interface HighlightColors {
   inserted?: string
   /** ANSI color for diff deleted lines. */
   deleted?: string
+  /** ANSI color for named language constants. Defaults to the number color. */
+  constant?: string
 }
 
 export interface HoldOptions {

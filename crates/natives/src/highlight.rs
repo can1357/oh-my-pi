@@ -1,9 +1,9 @@
 //! Syntax highlighting using syntect.
 //!
 //! Provides ANSI-colored output for code blocks. Takes theme colors as input
-//! and maps syntect scopes to 11 semantic categories:
+//! and maps syntect scopes to semantic categories:
 //! - comment, keyword, function, variable, string, number, type, operator,
-//!   punctuation, inserted, deleted
+//!   punctuation, inserted, deleted, language constant
 
 use std::{
 	cell::RefCell,
@@ -52,10 +52,11 @@ struct ScopeMatchers {
 	string:             Scope,
 	constant_character: Scope,
 
-	// Number (index 5)
-	constant_numeric: Scope,
-	constant_integer: Scope,
-	constant:         Scope,
+	// Numbers (index 5) and named language constants (index 11)
+	constant_numeric:  Scope,
+	constant_integer:  Scope,
+	constant_language: Scope,
+	constant:          Scope,
 
 	// Keyword (index 1)
 	keyword:          Scope,
@@ -105,6 +106,7 @@ impl ScopeMatchers {
 			constant_character:    Scope::new("constant.character").unwrap(),
 			constant_numeric:      Scope::new("constant.numeric").unwrap(),
 			constant_integer:      Scope::new("constant.integer").unwrap(),
+			constant_language:     Scope::new("constant.language").unwrap(),
 			constant:              Scope::new("constant").unwrap(),
 			keyword:               Scope::new("keyword").unwrap(),
 			storage_type:          Scope::new("storage.type").unwrap(),
@@ -173,6 +175,9 @@ pub struct HighlightColors {
 	/// ANSI color for diff deleted lines.
 	#[napi(ts_type = "string")]
 	pub deleted:     Option<Color>,
+	/// ANSI color for named language constants. Defaults to the number color.
+	#[napi(ts_type = "string")]
+	pub constant:    Option<Color>,
 }
 
 /// Language alias mappings: (aliases, target syntax name), checked before the
@@ -199,6 +204,7 @@ const LANG_ALIASES: &[(&[&str], &str)] = &[
 	(&["cpp", "cc", "cxx", "c++", "hpp", "hxx", "hh"], "C++"),
 	(&["cs", "csharp"], "C#"),
 	(&["php"], "PHP"),
+	(&["bsv", "bluespec"], "BSV"),
 	(&["sh", "bash", "zsh", "shell"], "Bash"),
 	(&["ps1", "powershell", "pwsh"], "PowerShell"),
 	(&["html", "htm"], "HTML"),
@@ -281,6 +287,11 @@ fn compute_scope_color(s: Scope) -> usize {
 		return 5;
 	}
 
+	// Operator (index 7): many grammars scope operators under `keyword`, too.
+	if m.keyword_operator.is_prefix_of(s) || m.punctuation_accessor.is_prefix_of(s) {
+		return 7;
+	}
+
 	// Keyword (index 1)
 	if m.keyword.is_prefix_of(s)
 		|| m.storage_type.is_prefix_of(s)
@@ -311,11 +322,6 @@ fn compute_scope_color(s: Scope) -> usize {
 		return 6;
 	}
 
-	// Operator (index 7)
-	if m.keyword_operator.is_prefix_of(s) || m.punctuation_accessor.is_prefix_of(s) {
-		return 7;
-	}
-
 	// Punctuation (index 8)
 	if m.punctuation.is_prefix_of(s) {
 		return 8;
@@ -326,7 +332,10 @@ fn compute_scope_color(s: Scope) -> usize {
 		return 3;
 	}
 
-	// Generic constant -> number (index 5)
+	// Match named language constants before the generic numeric fallback.
+	if m.constant_language.is_prefix_of(s) {
+		return 11;
+	}
 	if m.constant.is_prefix_of(s) {
 		return 5;
 	}
@@ -388,7 +397,8 @@ pub fn highlight_code(
 }
 
 /// Color palette as array for quick indexing.
-fn palette(colors: &HighlightColors) -> [&str; 11] {
+fn palette(colors: &HighlightColors) -> [&str; 12] {
+	let constant = colors.constant.as_deref().unwrap_or(&colors.number);
 	[
 		&*colors.comment,                         // 0
 		&*colors.keyword,                         // 1
@@ -401,6 +411,7 @@ fn palette(colors: &HighlightColors) -> [&str; 11] {
 		&*colors.punctuation,                     // 8
 		colors.inserted.as_deref().unwrap_or(""), // 9
 		colors.deleted.as_deref().unwrap_or(""),  // 10
+		constant,                                 // 11
 	]
 }
 
@@ -429,7 +440,7 @@ fn highlight_into(
 	ss: &SyntaxSet,
 	parse_state: &mut ParseState,
 	scope_stack: &mut ScopeStack,
-	palette: &[&str; 11],
+	palette: &[&str; 12],
 	result: &mut String,
 ) {
 	for line in syntect::util::LinesWithEndings::from(code) {
@@ -787,6 +798,7 @@ mod tests {
 			punctuation: Color::new("<p>").unwrap(),
 			inserted:    None,
 			deleted:     None,
+			constant:    None,
 		}
 	}
 
@@ -908,6 +920,86 @@ mod tests {
 		assert_eq!(chunked, whole);
 	}
 
+	#[test]
+	fn highlights_bsv_files_and_fences() {
+		assert!(get_supported_languages().contains(&"BSV".to_string()));
+		assert!(supports_language_impl("bsv"));
+		assert!(supports_language_impl("bluespec"));
+
+		let code = r#"package BsvSmoke;
+`define WIDTH 8
+typedef enum { ADD, Sub } Op deriving (Bits, Eq);
+interface Counter;
+  method Maybe#(Bit#(`WIDTH)) value;
+endinterface
+(* synthesize *)
+module mkBsvSmoke(Counter);
+  Reg#(Bit#(`WIDTH)) count <- mkReg(0);
+  rule tick (True);
+    let next = count + 8'd1;
+    count <= next;
+    $display("count", next); // ready
+  endrule
+  method value = tagged Valid count;
+endmodule
+endpackage
+"#;
+		let mut colors = test_colors();
+		colors.constant = Some(Color::new("<const>").unwrap());
+		let out = highlight_code_impl(code, Some("bsv"), &colors);
+		for token in [
+			"<k>package",
+			"<k>`define",
+			"<const>WIDTH",
+			"<const>`WIDTH",
+			"<k>enum",
+			"<const>ADD",
+			"<const>Sub",
+			"<t>Op",
+			"<k>synthesize",
+			"<t>mkBsvSmoke",
+			"<t>Maybe",
+			"<k>rule",
+			"<f>tick",
+			"<const>True",
+			"<k>let",
+			"<v>next",
+			"<o><-",
+			"<o><=",
+			"<n>8'd1",
+			"<f>$display",
+			"<s>\"count\"",
+			"<c>// ready",
+			"<k>endrule",
+			"<f>value",
+			"<const>Valid",
+		] {
+			assert!(out.contains(token), "missing BSV token {token}: {out}");
+		}
+
+		let markdown = r#"# BSV examples
+
+```bsv
+rule tick;
+  Bool active = True;
+endrule
+```
+
+```bluespec
+method Action alternate();
+endmethod
+```
+"#;
+		let fenced = highlight_code_impl(markdown, Some("markdown"), &test_colors());
+		assert!(fenced.contains("<k>rule"), "Markdown BSV fence lost keyword highlighting: {fenced}");
+		// Older native clients only supply a number color.
+		assert!(fenced.contains("<n>True"), "missing fallback for named constants: {fenced}");
+		assert!(
+			fenced.contains("<f>alternate"),
+			"Markdown Bluespec fence lost method styling: {fenced}"
+		);
+	}
+
 	/// Regression (#15008): `pwsh` fences resolve to PowerShell and keep their
 	/// colors across lines: a command continued after `|` is not painted as a
 	/// string, text after a `{0:N2}` placeholder stays string, and a
@@ -970,7 +1062,7 @@ mod tests {
 		);
 		assert!(out.contains("<k>graph"));
 		assert!(out.contains("<s>Start"));
-		assert!(out.contains("<k>-->"));
+		assert!(out.contains("<o>-->"));
 		assert!(out.contains("<c> note"));
 	}
 

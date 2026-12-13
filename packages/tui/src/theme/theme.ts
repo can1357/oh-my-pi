@@ -191,6 +191,7 @@ export class ResolvedTheme implements Theme {
 			};
 			colors.mdExtensionLink = mixHex(intended(colors.text), intended(colors.mdLink), EXTENSION_LINK_TINT);
 		}
+		colors.syntaxConstant ??= colors.syntaxNumber ?? "";
 		colors.thinkingMax ??= colors.thinkingXhigh ?? "";
 		colors.thinkingPersistent ??= colors.accent ?? "";
 		colors.btwMode ??= colors.accent ?? "";
