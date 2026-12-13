@@ -1475,9 +1475,15 @@ export interface ResolvedExternalSearchUrl {
 	immutable?: boolean;
 }
 
+/** Minimal stat result returned by {@link SearchScopeStatFs.stat}. */
+export interface SearchScopeStat {
+	type: "file" | "directory" | "other";
+	size: number;
+}
+
 /** Minimal stat contract needed by search scope resolution and path partitioning. */
 export interface SearchScopeStatFs {
-	stat(target: string): Promise<{ type: "file" | "directory" | "other"; size: number }>;
+	stat(target: string): Promise<SearchScopeStat>;
 }
 
 export interface ToolScopeOptions {

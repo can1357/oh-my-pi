@@ -11,7 +11,12 @@ import { ToolError } from "../tool-errors";
 import { buildPathTree, type PathTreeInput, walkPathTree } from "@oh-my-pi/pi-utils";
 import { InternalUrlRouter } from "../../internal-urls/router";
 import { UrlFsError } from "../../internal-urls/url-filesystem";
-import { resolveSearchBase, resolveSearchResultPath, type SearchScopeStatFs } from "../path-utils";
+import {
+	resolveSearchBase,
+	resolveSearchResultPath,
+	type SearchScopeStat,
+	type SearchScopeStatFs,
+} from "../path-utils";
 
 /** One eligible file under the search root. */
 export interface FileEntry {
@@ -46,7 +51,7 @@ export async function resolveSearchRoot(
 		throw new ToolError(`find searches whole files; line-range selectors are not supported: ${input}`);
 	}
 	const root = resolveSearchBase(input, cwd);
-	let stat: { type: "file" | "directory" | "other"; size: number };
+	let stat: SearchScopeStat;
 	try {
 		stat = await filesystem.stat(root);
 	} catch (error) {

@@ -6,7 +6,7 @@ import { InternalUrlRouter } from "../internal-urls";
 import { UrlFsError } from "../internal-urls/url-filesystem";
 import type { ToolSession } from ".";
 import { isReadableUrlPath } from "./details/read";
-import { resolveToCwd, type SearchScopeStatFs } from "./path-utils";
+import { resolveToCwd, type SearchScopeStat, type SearchScopeStatFs } from "./path-utils";
 import { ToolError } from "./tool-errors";
 
 export interface ResolvedGitRev {
@@ -93,7 +93,7 @@ export async function resolveGitRev(session: ToolSession, rev: string, signal?: 
 	}
 	const repoRoot = repo.info().repoRoot;
 	const scopeFs: SearchScopeStatFs = {
-		async stat(target: string): Promise<{ type: "file" | "directory" | "other"; size: number }> {
+		async stat(target: string): Promise<SearchScopeStat> {
 			const absTarget = path.resolve(cwd, target);
 			const rel = toRepoRelPath(repoRoot, absTarget);
 			const resolved = await repo.resolveTreePath(commitSha, rel, true, signal);

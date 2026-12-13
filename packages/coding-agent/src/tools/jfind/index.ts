@@ -35,7 +35,7 @@ import {
 import { searchApprovalCacheTargets, searchApprovalDetails } from "../search-approval-targets";
 import { cfgFindVerifyModel } from "../settings";
 import { toolResult } from "../tool-result";
-import { type CascadeResult, runCascade } from "./cascade";
+import { type CascadeResult, type CascadeSource, runCascade } from "./cascade";
 import { rankedHeat } from "./passages";
 import { resolveSearchRoot } from "./tree";
 
@@ -129,13 +129,19 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 		}
 		// Host paths stay native; internal URLs (`local://`, `omp://`, …) are
 		// listed, scanned, and read in place through the URL filesystem.
-		const filesystem = gitRev
-			? undefined
-			: new InternalUrlFilesystem({
-					context: sessionResolveContext(this.session, { signal, containSkillPaths: true }),
-					tier: resolveToolTier(this, params),
-				});
-		const root = await resolveSearchRoot(gitRev ? gitRev.scopeFs : filesystem!, rawScopeInput, cwd);
+		const source: CascadeSource = gitRev
+			? { gitRev }
+			: {
+					filesystem: new InternalUrlFilesystem({
+						context: sessionResolveContext(this.session, { signal, containSkillPaths: true }),
+						tier: resolveToolTier(this, params),
+					}),
+				};
+		const root = await resolveSearchRoot(
+			source.gitRev ? source.gitRev.scopeFs : source.filesystem,
+			rawScopeInput,
+			cwd,
+		);
 		const scopePath =
 			root.path === path.resolve(cwd)
 				? undefined
@@ -168,9 +174,8 @@ export class FindTool implements AgentTool<typeof findSchema, FindToolDetails> {
 		let result: CascadeResult | undefined;
 		try {
 			result = await runCascade({
+				...source,
 				root,
-				filesystem,
-				gitRev,
 				query,
 				extraKeywords: params.grep_keywords,
 				judge,
