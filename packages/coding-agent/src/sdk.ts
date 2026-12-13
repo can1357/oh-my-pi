@@ -42,6 +42,7 @@ import { withCredentialRedaction } from "@oh-my-pi/pi-ai/providers/transform-mes
 import { sendsImageInputOnWire } from "@oh-my-pi/pi-ai/providers/vision-guard";
 import { serviceTierFamily } from "@oh-my-pi/pi-ai/types";
 import { syncOpenAIResponsesHistoryTexts } from "@oh-my-pi/pi-ai/utils";
+import { markSideRequestStart } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import { FALLBACK_DIALECT, preferredDialect } from "@oh-my-pi/pi-catalog/identity";
 import { $env, isInteractiveHost } from "@oh-my-pi/pi-utils/env";
 import { getAgentDir, getHistoryDbPath, getModelDbPath, getProjectDir } from "@oh-my-pi/pi-utils/dirs";
@@ -179,7 +180,7 @@ import {
 } from "./extensibility/skills";
 import { type FileSlashCommand, loadSlashCommands as loadSlashCommandsInternal } from "./extensibility/slash-commands";
 import type { HindsightSessionStateApi } from "./hindsight/state";
-import { LocalProtocolHandler, type LocalProtocolOptions, outRepliesActive } from "./internal-urls";
+import { LocalProtocolHandler, type LocalProtocolOptions } from "./internal-urls";
 import { onJudgeRejection } from "./judgment";
 import { holdSharedLsp } from "./lsp/client";
 import { trackPerfSession } from "./perf/sampler";
@@ -376,7 +377,6 @@ import {
 	type ToolSession,
 } from "./tools/registry";
 import { SPECIAL_TOOL_NAMES, specialToolApplies } from "./tools/special-tools";
-import { supportsExternalThinking } from "./tools/think";
 import {
 	isMountableAsToolCommand,
 	listToolCommands,
@@ -448,7 +448,6 @@ import { cfgAutolearnEnabled, cfgAutolearnMaxTurns } from "./autolearn/settings"
 import { cfgBrowserEnabled } from "./tools/browser/settings";
 import {
 	cfgDefaultThinkingLevel,
-	cfgExternalThinking,
 	cfgIncludeModelInPrompt,
 	cfgIncludeWorkspaceTree,
 	cfgInlineToolDescriptors,
@@ -856,6 +855,11 @@ export interface CreateAgentSessionOptions {
 	providerSessionId?: string;
 	/** Optional provider-facing prompt cache key, distinct from request lineage. */
 	providerPromptCacheKey?: string;
+	/**
+	 * Persistent-mode controls of the session this one clones (`/tan`): its first requests resend them
+	 * where the copied transcript still anchors them, so they share the source's cached prefix.
+	 */
+	persistentThinkingSource?: PersistentThinking;
 	/** Task-derived cache candidate; applied only when the actual request model opts in. */
 	taskPromptCacheKey?: string;
 	/** Whether `providerPromptCacheKey` is caller-pinned or inherited from a full fork. */
@@ -1120,7 +1124,10 @@ export interface CreateAgentSessionOptions {
 	/** Override local:// protocol options for subagent local:// sharing. Default: uses the session's own artifacts dir and session ID. */
 	localProtocolOptions?: LocalProtocolOptions;
 
-	/** Settings instance. Default: Settings.init({ cwd, agentDir }) */
+	/**
+	 * Settings instance. Default: a {@link Settings.cloneForCwd} of `Settings.init({ cwd, agentDir })` per
+	 * session, so a session's model preset binding never reaches another session in the process.
+	 */
 	settings?: Settings;
 	/**
 	 * Legacy alias for `settings`. Older Pi extensions pass SettingsManager.create(...)
@@ -2011,6 +2018,8 @@ export function createAutoLearnCaptureRunner(
 			attribution: "agent",
 			timestamp: Date.now(),
 		};
+		// Everything before the nudge is the replayed source conversation.
+		markSideRequestStart(captureMessage);
 		const abortCapture = () => captureAgent.abort(signal?.reason);
 		signal?.addEventListener("abort", abortCapture, { once: true });
 		try {
@@ -2099,7 +2108,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 
 	const settings = await (options.settings ??
 		options.settingsManager ??
-		logger.time("settings", Settings.init, { cwd, agentDir }));
+		logger.time("settings", async () => (await Settings.init({ cwd, agentDir })).cloneForCwd(cwd)));
 	// Discovery provider toggles and process-wide setting effects (theme, request limits, …)
 	// follow the newest holder: each top-level session holds both on its settings until disposed,
 	// then hands them back to the previous holder. Subagents and helper sessions never take them,
@@ -3023,7 +3032,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				if (!session) return undefined;
 				const model = session.agent.state.model;
 				if (!model) return undefined;
-				return session.getPromptCacheKeyForModel(model) ?? session.agent.sessionId;
+				return session.sidePromptCacheKey(model);
 			},
 			getPromptCacheEntry: () => session?.promptCacheEntry,
 			hasWakeAfterTurn: () => session?.hasWakeAfterTurn() ?? false,
@@ -4300,12 +4309,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			args: Record<string, unknown>,
 			toolName: string,
 		): Record<string, unknown> {
-			if (
-				!obfuscator?.hasSecrets() ||
-				NON_DEOBFUSCATED_TOOLS.has(toolName) ||
-				(toolName === "write" && typeof args.path === "string" && args.path.startsWith("out://"))
-			)
-				return args;
+			if (!obfuscator?.hasSecrets() || NON_DEOBFUSCATED_TOOLS.has(toolName)) return args;
 			const prepared = deobfuscateToolArguments(obfuscator, args);
 			if (prepared !== args && toolName === "bash" && typeof args.name === "string") {
 				throw new Error(
@@ -5031,7 +5035,6 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 				memoryBackend: memoryBackend?.id,
 				securityEnabled: cfgSecurityEnabled.get(settings),
 				settingsApproval: toolSession.settingsApproval === true,
-				outReplies: outRepliesActive(settings, tuiTranscript),
 				crossInstanceAgents: cfgTaskCrossInstance.get(settings),
 				evalPreludes: toolSession.getAdvertisedEvalPreludes?.(),
 				model: getActiveModelString(),
@@ -5516,6 +5519,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			});
 		};
 		const persistentThinking = new PersistentThinking({ root: !isSubagentSession, deadline: options.deadline });
+		if (options.persistentThinkingSource)
+			persistentThinking.inherit(options.persistentThinkingSource, providerSessionId);
 		// Prompt-cache warmer for the main agent loop only: refreshes the last
 		// request through the same primary wrapper just before the entry would
 		// expire, so long tool calls and idle gaps do not force a full-prefix
@@ -5612,25 +5617,19 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 						});
 					}
 				}
-				const externalThinking =
-					cfgExternalThinking.get(settings) &&
-					agent.state.tools.some(tool => tool.name === "think") &&
-					supportsExternalThinking(streamModel);
 				const fallbackCreditRedemption = session?.consumeActiveFallbackCreditRedemption(streamModel);
-				if (streamOptions?.promptCacheKey === undefined) session?.promoteTaskSiblingCandidate(streamModel);
-				const merged: SimpleStreamOptions = {
-					...streamOptions,
-					promptCacheKey: streamOptions?.promptCacheKey ?? session?.getPromptCacheKeyForModel(streamModel),
-					forceReasoningOff: externalThinking || streamOptions?.forceReasoningOff,
-					omitDemotedReasoning: session?.omitsDemotedReasoning(streamModel) || streamOptions?.omitDemotedReasoning,
-				};
+				if (streamOptions?.promptCacheKey === undefined) session.promoteTaskSiblingCandidate(streamModel);
+				const { context: requestContext, options: merged } = session.prepareConversationRequest(
+					streamModel,
+					context,
+					streamOptions ?? {},
+				);
 				// The provider calls `onPayload` as it sends, past any wait for an in-flight
 				// slot: the prompt cache entry's lifetime starts there, not here.
 				const onPayload = merged.onPayload;
 				mainRequestProvider = streamModel.provider;
 				// The transcript's connection line follows the request from here to its reply's message_end.
 				const request = session.requests.begin(streamModel);
-				const requestContext = persistentThinking.transform(context, streamModel, merged, session.runStartedAt);
 				const stream = primaryStreamFn(streamModel, requestContext, {
 					...merged,
 					...request.instrument(merged),
@@ -6087,7 +6086,8 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 			imageDescriptions,
 			onPayload,
 			onResponse,
-			sideStreamFn: settingsAwareStreamFn,
+			// Side requests read the same per-request settings as main turns (thinking budgets, Kimi format).
+			sideStreamFn: primaryStreamFn,
 			advisorStreamFn: settingsAwareStreamFn,
 			convertToLlm: convertToLlmFinal,
 			rebuildSystemPrompt,
@@ -6853,7 +6853,7 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 		const runAutoLearnCapture = createAutoLearnCaptureRunner({
 			sourceAgent: agent,
 			settings,
-			primaryPromptCacheKey: model => session.getPromptCacheKeyForModel(model),
+			primaryPromptCacheKey: model => session.sidePromptCacheKey(model),
 			captureTools: () =>
 				(["manage_skill", "learn"] as const)
 					.map(name => session.getToolByName(name))
@@ -6888,7 +6888,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					cwd: sessionManager.getCwd(),
 					cwdResolver: () => sessionManager.getCwd(),
 					convertToLlm: convertToLlmFinal,
-					transformContext: async messages => wrapSteeringForModel(messages),
+					// The primary's context pipeline (extension `context` handlers included), so the replayed
+					// history reaches the provider in the bytes the primary sent.
+					transformContext,
 					// The primary's chain and reminder placements, so the capture matches its cached prompt.
 					transformProviderContext: createTransformProviderContext({
 						...createSessionDateCwdReminderJournal(sessionManager),
@@ -6904,7 +6906,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					hideThinkingSummary: agent.hideThinkingSummary,
 					maxRetryDelayMs: agent.maxRetryDelayMs,
 					getToolContext: toolCall => toolContextStore.getContext(toolCall),
-					streamFn: primaryStreamFn,
+					// A side request over the primary's prefix: the same request shaping, cache-routed to it.
+					streamFn: (streamModel, context, streamOptions) => {
+						const request = session.prepareConversationRequest(streamModel, context, {
+							...streamOptions,
+							parentSessionId: session.sessionId,
+							// The capture keeps its own provider state; the primary's effort updates live in the primary's.
+							parentProviderSessionState: session.providerSessionState,
+						});
+						return primaryStreamFn(streamModel, request.context, request.options);
+					},
 					transformToolCallArguments,
 					prepareToolExecutionArguments,
 					transformToolResult,

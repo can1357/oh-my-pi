@@ -6,9 +6,15 @@ User declined changing `{{path}}`; it stays {{previous}}. NEVER retry unless the
 {% endif %}
 {% if saved %}
 Saved `{{path}}` {% if patch %}entries{% else %}={% endif %} {{value}} to the global config (was {{previous}}).
+{% if presetEntries %}
+Except {{ presetEntries | join(", ") }}: the session's model preset `{{preset}}` decides them, so they became unsaved edits of that preset for the session, NOT the global config. Tell the user `/modelpreset save` keeps them in the preset.
+{% endif %}
 {% if effective %}
 Effective value is still {{effective}}: the {{provenance}} takes precedence over the global config, so the saved value does not take effect. Tell the user.
 {% endif %}
+{% endif %}
+{% if presetEdit %}
+Set `{{path}}` {% if patch %}entries{% else %}={% endif %} {{value}} as an unsaved edit of the session's model preset `{{preset}}` (was {{previous}}); NOT saved to the global config, which the preset overrides. Tell the user `/modelpreset save` keeps it in the preset.
 {% endif %}
 {% if applied %}
 Set `{{path}}` {% if patch %}entries{% else %}={% endif %} {{value}} for this session only (was {{previous}}); NOT saved.
