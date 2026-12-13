@@ -379,7 +379,9 @@ describe("persisted subagent revival", () => {
 		const sessionFile = await createPersistedSession(recorded);
 		const ref = createRef(sessionFile);
 		const created = stubCreate();
-		await (await reviverFor(rootCwd, ref))(ref);
+		await (
+			await reviverFor(rootCwd, ref)
+		)(ref);
 
 		const manager = created.options?.sessionManager;
 		expect(manager?.getCwd()).toBe(path.resolve(rootCwd));
