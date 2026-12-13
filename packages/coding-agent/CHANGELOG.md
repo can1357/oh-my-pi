@@ -24,6 +24,7 @@
 - Forking long sessions is faster: `/fork`, `--fork` and forks Tern opens in a new pane copy the saved history as it is instead of writing it out again, and forking from the turn menu trims the shown transcript instead of redrawing all of it.
 - Resuming long sessions is faster in the terminal UI, especially on Windows.
 - The `/review` and `/annotate code-review` PR/MR picker now searches all open PRs/MRs as you type, loads more with **Load more…**, and opens `#123` or a pasted PR/MR link directly ([#22760](https://github.com/can1357/oh-my-pi/issues/22760)).
+- `models.yml` `providers.<id>.apiKey` accepts a list of keys in priority order: the first is used while it works, and later ones only while an earlier key is rejected (401/403) or out of quota ([#18247](https://github.com/can1357/oh-my-pi/pull/18247) by [@VeigaPunk](https://github.com/VeigaPunk))
 
 ### Removed
 
