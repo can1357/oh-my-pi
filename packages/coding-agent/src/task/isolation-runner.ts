@@ -22,7 +22,7 @@ import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import type * as natives from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
-import { logger, postmortem, prompt } from "@oh-my-pi/pi-utils";
+import { postmortem, prompt } from "@oh-my-pi/pi-utils";
 import isolationErrorTemplate from "../prompts/tools/isolation-error.md" with { type: "text" };
 import isolationSummaryTemplate from "../prompts/tools/isolation-summary.md" with { type: "text" };
 import {
@@ -506,6 +506,8 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	let workspace: IsolationWorkspace | undefined;
 	let deferredCleanup: Promise<void> | undefined;
 	let retainWorkspace = false;
+	/** The launch was refused its id: it never held it, so it captures nothing under it. */
+	let refused = false;
 	let baseReleasePromise: Promise<void> | undefined;
 	let cleanupPromise: Promise<void> | undefined;
 	let releasePromise: Promise<void> | undefined;
@@ -622,6 +624,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 				releaseIrcWakes = release;
 			},
 		});
+		refused = result.refused === true;
 		opts.onSubprocessResult?.(result);
 		// A successful result cannot be captured while deferred owner jobs or
 		// shutdown hooks may still write the worktree. Failed runs skip capture,
@@ -736,6 +739,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		}
 		return rememberAgentArtifacts(result);
 	} catch (err) {
+		if (err instanceof AgentIdOwnedError) refused = true;
 		return rememberAgentArtifacts(opts.buildFailureResult(err));
 	} finally {
 		/** The workspace cleanup this `finally` hands on past the run's deferred executor cleanup. */
@@ -745,6 +749,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 			// may not have started yet (an adopt during a dispose releases at once) or
 			// the global manager may have changed, so a kept-alive run captures here
 			// first; a later hook joins the same memoised capture and loses nothing.
+			// A refused launch held nothing, so it never writes under the id's artifacts.
 			const keptAlive = opts.baseOptions.keepAlive !== false;
 			if (
 				workspace &&
@@ -752,24 +757,18 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 				!releasePromise &&
 				!(keptAlive && AgentLifecycleManager.global().has(opts.agentId))
 			) {
-				const finish = keptAlive ? releaseIsolation : cleanupHandle;
+				const finish = keptAlive && !refused ? releaseIsolation : cleanupHandle;
 				if (deferredCleanup) {
 					lateCleanup = deferredCleanup.then(finish);
-					trackLateCleanup(lateCleanup, {
-						agentId: opts.agentId,
-						resource: "isolation",
-					});
-				} else if (keptAlive) {
-					// A failed capture retains the workspace and rejects the memoised release; the run's result stands.
-					await releaseIsolation().catch(err => {
-						logger.warn("Isolated run capture failed", {
-							agentId: opts.agentId,
-							error: err instanceof Error ? err.message : String(err),
-						});
-					});
+				} else if (finish === releaseIsolation) {
+					// The capture runs behind the result; the id stays reserved until it settles.
+					lateCleanup = finish();
 				} else {
-					await cleanupHandle();
+					await finish();
 				}
+				// A capture can fail after the workspace is retained or after the patch is
+				// on disk; trackLateCleanup logs it rather than failing the run's result.
+				if (lateCleanup) trackLateCleanup(lateCleanup, { agentId: opts.agentId, resource: "isolation" });
 			}
 			// The worktree is captured: a held peer message may now wake a turn in it.
 			if (releaseIrcWakes && opts.baseOptions.deferIrcWakeRelease)
