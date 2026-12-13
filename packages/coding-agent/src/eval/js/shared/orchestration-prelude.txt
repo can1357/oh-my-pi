@@ -1,0 +1,625 @@
+if (!globalThis.__omp_orchestration_loaded__) {
+	globalThis.__omp_orchestration_loaded__ = true;
+
+	const isNil = value => value === undefined || value === null;
+	const isPlainObject = value => value !== null && typeof value === "object" && !Array.isArray(value);
+	const positionalOptions = (name, args, keys, example) => {
+		for (let index = keys.length; index < args.length; index++) {
+			if (!isNil(args[index])) {
+				throw new TypeError(
+					`${name}() accepts at most ${keys.length} positional optional args; got ${args.length}. Pass ${name}(..., ${example}) for named options.`,
+				);
+			}
+		}
+		const options = {};
+		for (let index = 0; index < keys.length && index < args.length; index++) {
+			const value = args[index];
+			if (!isNil(value)) options[keys[index]] = value;
+		}
+		return options;
+	};
+	const optionsArg = (name, value, rest, keys, example) => {
+		if (isNil(value)) return positionalOptions(name, [value, ...rest], keys, example);
+		if (isPlainObject(value)) {
+			if (rest.some(arg => !isNil(arg))) {
+				throw new TypeError(
+					`${name}() takes either a single trailing options object like ${example} or positional optional args; do not mix both forms.`,
+				);
+			}
+			return value;
+		}
+		if (typeof value === "object") {
+			const kind = Array.isArray(value) ? "an array" : value.constructor?.name ?? "object";
+			throw new TypeError(
+				`${name}() options must be a plain object like ${example}, null/undefined, or positional optional args, not ${kind}.`,
+			);
+		}
+		return positionalOptions(name, [value, ...rest], keys, example);
+	};
+
+	// `.key`, `[index]`, `["key"]` chains, as Python `output(query=)`: a missing key or index yields null.
+	const queryTokens = query => {
+		let text = String(query).trim();
+		if (text.startsWith(".")) text = text.slice(1);
+		const tokens = [];
+		let key = "";
+		for (let i = 0; i < text.length; i++) {
+			const ch = text[i];
+			if (ch !== "." && ch !== "[") {
+				key += ch;
+				continue;
+			}
+			if (key) tokens.push(key);
+			key = "";
+			if (ch === "[") {
+				const close = text.indexOf("]", i + 1);
+				const end = close === -1 ? text.length : close;
+				const inner = text.slice(i + 1, end);
+				if (inner.length >= 2 && inner.startsWith('"') && inner.endsWith('"')) tokens.push(inner.slice(1, -1));
+				else if (/^\s*-?\d+\s*$/.test(inner)) tokens.push(Number(inner));
+				else throw new TypeError(`output() query has an invalid index [${inner}] in ${JSON.stringify(query)}`);
+				i = end;
+			}
+		}
+		if (key) tokens.push(key);
+		return tokens;
+	};
+	const applyQuery = (data, query) => {
+		let current = data;
+		for (const token of queryTokens(query)) {
+			if (typeof token === "number") {
+				if (!Array.isArray(current) || token >= current.length || token < -current.length) return null;
+				current = current.at(token);
+			} else {
+				if (!isPlainObject(current) || !Object.hasOwn(current, token)) return null;
+				current = current[token];
+			}
+		}
+		return current;
+	};
+
+	const readHelper = globalThis.__omp_helpers__?.read;
+	// A bounded raw read locates a published `<id>.md`, which the host JS helper can read verbatim
+	// past the read tool's page limit. In V8 sandbox (no host `__omp_helpers__`), `read(agent://...)`
+	// reads directly through the safe internal-URL bridge.
+	const outputSource = async id => {
+		const path = `agent://${id}`;
+		if (typeof readHelper === "function") {
+			const located = await globalThis.__omp_call_tool__("read", { path: `${path}:raw:1-1` });
+			const filePath = located?.details?.resolvedPath;
+			const published = typeof filePath === "string" ? await readHelper(filePath) : undefined;
+			if (published !== undefined) {
+				const lineEnd = published.indexOf("\n");
+				const prefixLength = Math.min(lineEnd < 0 ? published.length : lineEnd, 100);
+				if (prefixLength > 0 ? located?.text?.startsWith(published.slice(0, prefixLength)) : located?.text === "") {
+					return { path: filePath, content: published, published };
+				}
+			}
+			const res = await globalThis.__omp_call_tool__("read", { path });
+			const content = res && typeof res === "object" && "text" in res ? res.text : res;
+			return { path, content, published };
+		}
+		return { path, content: await globalThis.read(path), published: undefined };
+	};
+	// Lines as Python's `splitlines()` counts them: a trailing newline adds no empty line.
+	const sourceLines = content => {
+		const lines = content.split(/\r?\n/);
+		if (lines.at(-1) === "") lines.pop();
+		return lines;
+	};
+	// One output's selection; options, results and errors match Python `output()` in `eval/py/prelude.py`.
+	const selectOutput = async (id, { format = "raw", query, offset, limit }) => {
+		const { path, content, published } = await outputSource(id);
+		let selected = content;
+		let range;
+		let lines;
+		if (query) {
+			let value;
+			try {
+				value = JSON.parse(published ?? content);
+			} catch (error) {
+				throw new Error(`Output ${id} is not valid JSON: ${error.message}`);
+			}
+			selected = JSON.stringify(applyQuery(value, query), null, 2) ?? "null";
+		} else if (!isNil(offset) || !isNil(limit)) {
+			lines = sourceLines(content);
+			const totalLines = lines.length;
+			const startLine = Math.max(1, offset ?? 1);
+			if (startLine > totalLines) {
+				throw new RangeError(`Offset ${startLine} is beyond end of output (${totalLines} lines) for ${id}`);
+			}
+			const endLine = Math.min(totalLines, startLine + (limit ?? totalLines - startLine + 1) - 1);
+			selected = lines.slice(startLine - 1, endLine).join("\n");
+			range = { start_line: startLine, end_line: endLine, total_lines: totalLines };
+		}
+		if (format === "stripped") selected = selected.replace(/\x1b\[[0-9;]*m/g, "");
+		if (format !== "json") return { id, content: selected };
+		const entry = {
+			id,
+			path,
+			line_count: (lines ?? sourceLines(query ? selected : content)).length,
+			char_count: query ? selected.length : content.length,
+			content: selected,
+		};
+		if (range) entry.range = range;
+		if (query) entry.query = query;
+		return entry;
+	};
+	const output = async (...args) => {
+		const last = args.at(-1);
+		const opts = isPlainObject(last) ? last : {};
+		const ids = isPlainObject(last) ? args.slice(0, -1) : args;
+		if (ids.length === 0) throw new TypeError("output() requires at least one output ID");
+		if (opts.query && (!isNil(opts.offset) || !isNil(opts.limit))) {
+			throw new TypeError("output() query cannot be combined with offset/limit");
+		}
+		const results = await Promise.all(ids.map(id => selectOutput(id, opts)));
+		if (results.length > 1) return results;
+		return opts.format === "json" ? results[0] : results[0].content;
+	};
+
+	const hasOwn = (object, key) => Object.prototype.hasOwnProperty.call(object, key);
+	const HANDLE_UNSET = Symbol("handle-unset");
+	const timeoutError = message => {
+		const error = new Error(message);
+		error.name = "TimeoutError";
+		return error;
+	};
+
+	class EvalHandle {
+		constructor(kind, id, schema) {
+			this.kind = kind;
+			this.id = id;
+			this._schema = schema;
+			this._result = HANDLE_UNSET;
+		}
+
+		async status() {
+			const snapshot = await globalThis.__omp_call_tool__("__status__", {
+				item: { kind: this.kind, id: this.id },
+			});
+			return snapshot?.status ?? "failed";
+		}
+
+		async done() {
+			return (await this.status()) !== "running";
+		}
+
+		async wait(opts, ...rest) {
+			if (this._result !== HANDLE_UNSET) return this._result;
+			const options = optionsArg("AgentHandle.wait", opts, rest, ["timeout"], "{ timeout }");
+			return (await wait([this], options))[0];
+		}
+
+		async cancel() {
+			const result = await globalThis.__omp_call_tool__("__cancel__", {
+				item: { kind: this.kind, id: this.id },
+			});
+			return Boolean(result?.cancelled);
+		}
+	}
+
+	class AgentHandle extends EvalHandle {
+		constructor(id, agentName, schema) {
+			super("agent", id, schema);
+			this.agent = agentName;
+			this.handle = `agent://${id}`;
+		}
+
+		toString() {
+			return `<agent ${this.id} (${this.agent})>`;
+		}
+
+		async send(message) {
+			if (typeof readHelper === "function") {
+				return await globalThis.__omp_call_tool__("write", {
+					path: this.handle,
+					content: String(message),
+					i: "Messaging agent",
+				});
+			}
+			return await globalThis.write(this.handle, String(message));
+		}
+
+		async output(opts = {}) {
+			return await output(this.id, opts);
+		}
+	}
+
+	class CompletionHandle extends EvalHandle {
+		constructor(id, schema) {
+			super("completion", id, schema);
+		}
+
+		async attempts() {
+			const snapshot = await globalThis.__omp_call_tool__("__status__", {
+				item: { kind: this.kind, id: this.id },
+			});
+			return snapshot?.attempts ?? [];
+		}
+
+		toString() {
+			return `<completion ${this.id}>`;
+		}
+	}
+
+	class PendingHandle {
+		constructor(promise) {
+			this._promise = promise;
+		}
+
+		then(onFulfilled, onRejected) {
+			return this._promise.then(onFulfilled, onRejected);
+		}
+
+		catch(onRejected) {
+			return this._promise.catch(onRejected);
+		}
+
+		finally(onFinally) {
+			return this._promise.finally(onFinally);
+		}
+
+		async status() {
+			return (await this._promise).status();
+		}
+
+		async attempts() {
+			return (await this._promise).attempts();
+		}
+
+		async done() {
+			return (await this._promise).done();
+		}
+
+		async wait(...args) {
+			return (await this._promise).wait(...args);
+		}
+
+		async cancel() {
+			return (await this._promise).cancel();
+		}
+
+		async send(message) {
+			return (await this._promise).send(message);
+		}
+
+		async output(options) {
+			return (await this._promise).output(options);
+		}
+	}
+
+	const resolveHandleSnapshot = (handle, snapshot) => {
+		const status = snapshot?.status ?? "failed";
+		if (status === "running") throw timeoutError(`${handle.kind} handle ${handle.id} is still running`);
+		if (status === "failed" || status === "cancelled") {
+			throw new Error(snapshot?.error || `${handle.kind} handle ${handle.id} failed`);
+		}
+		const value = hasOwn(snapshot ?? {}, "data")
+			? snapshot.data
+			: handle._schema !== undefined
+				? JSON.parse(snapshot?.text ?? "")
+				: (snapshot?.text ?? "");
+		handle._result = value;
+		return value;
+	};
+
+	const WAIT_NOT_A_SLEEP =
+		typeof Bun !== "undefined"
+			? "wait() takes agent or completion handles; it is not a sleep. Wait for page state with tab.waitFor*(…), or pause with await Bun.sleep(ms)."
+			: "wait() takes agent or completion handles; it is not a sleep. Wait for page state with tab.waitFor*(…).";
+	const wait = async (handles, opts, ...rest) => {
+		const { timeout, raiseErrors = true } = optionsArg(
+			"wait",
+			opts,
+			rest,
+			["timeout", "raiseErrors"],
+			"{ timeout, raiseErrors }",
+		);
+		const isHandleLike = value => value instanceof EvalHandle || value instanceof PendingHandle;
+		if (typeof handles === "number") throw new TypeError(WAIT_NOT_A_SLEEP);
+		const raw = isHandleLike(handles) || typeof handles === "string" ? [handles] : Array.from(handles ?? []);
+		const items = (await Promise.all(raw)).map(value =>
+			typeof value === "string" && value.length > 0
+				? new AgentHandle(value.startsWith("agent://") ? value.slice(8) : value, "task")
+				: value,
+		);
+		for (const handle of items) {
+			if (!(handle instanceof EvalHandle)) throw new TypeError("wait() expects agent or completion handles");
+		}
+		const results = new Array(items.length);
+		const pending = [];
+		const pendingIndexes = [];
+		for (let index = 0; index < items.length; index++) {
+			const handle = items[index];
+			if (handle._result === HANDLE_UNSET) {
+				pending.push({ kind: handle.kind, id: handle.id });
+				pendingIndexes.push(index);
+			} else {
+				results[index] = handle._result;
+			}
+		}
+		if (pending.length > 0) {
+			const args = { items: pending };
+			if (timeout !== undefined) args.timeoutMs = Math.max(0, Number(timeout) * 1000);
+			const response = await globalThis.__omp_call_tool__("__wait__", args);
+			const snapshots = Array.isArray(response?.items) ? response.items : [];
+			if (snapshots.length !== pending.length) throw new Error("wait() returned an incomplete handle result");
+			for (let offset = 0; offset < pendingIndexes.length; offset++) {
+				const index = pendingIndexes[offset];
+				try {
+					results[index] = resolveHandleSnapshot(items[index], snapshots[offset]);
+				} catch (error) {
+					if (error?.name === "TimeoutError") throw error;
+					results[index] = error instanceof Error ? error : new Error(String(error));
+				}
+			}
+		}
+		if (raiseErrors) {
+			const failure = results.find(value => value instanceof Error);
+			if (failure) throw failure;
+		}
+		return results;
+	};
+
+	const completion = (prompt, opts, ...rest) => {
+		const promise = (async () => {
+			const options = optionsArg("completion", opts, rest, ["model", "system", "schema"], "{ model, system, schema }");
+			const result = await globalThis.__omp_call_tool__("__completion__", { prompt, ...options });
+			if (!result || typeof result.id !== "string") throw new Error("completion() did not return a handle");
+			return new CompletionHandle(result.id, options.schema);
+		})();
+		return new PendingHandle(promise);
+	};
+
+	const checkQuestions = questions => {
+		if (questions === null || typeof questions !== "object" || Array.isArray(questions)) {
+			throw new TypeError("judge(state, questions) expects questions as an object keyed by id");
+		}
+	};
+
+	const judge = async (state, questions, opts) => {
+		checkQuestions(questions);
+		const { images } = optionsArg("judge", opts, [], ["images"], "{ images }");
+		const args = { state, questions };
+		if (images !== undefined) args.images = images;
+		const result = await globalThis.__omp_call_tool__("__judge__", args);
+		if (!result || !isPlainObject(result.answers)) throw new Error("judge() did not return answers");
+		return result.answers;
+	};
+
+	class JudgmentItem {
+		constructor(item) {
+			this.key = item.key;
+			this.answers = item.answers;
+			this.error = item.error;
+			this.model = item.model;
+		}
+
+		get ok() {
+			return this.error === undefined;
+		}
+
+		toString() {
+			return this.error === undefined
+				? `<judgment ${JSON.stringify(this.key)} ${JSON.stringify(this.answers)}>`
+				: `<judgment ${JSON.stringify(this.key)} error=${JSON.stringify(this.error)}>`;
+		}
+	}
+
+	class JudgmentBatch {
+		constructor(id, total, intent) {
+			this.id = id;
+			this.total = total;
+			this.intent = intent;
+		}
+
+		async _call(op, args = {}) {
+			return await globalThis.__omp_call_tool__("__judge_batch__", { op, id: this.id, ...args });
+		}
+
+		async status() {
+			return await this._call("status");
+		}
+
+		async drain(opts, ...rest) {
+			const { timeout } = optionsArg("JudgmentBatch.drain", opts, rest, ["timeout"], "{ timeout }");
+			const args = timeout === undefined ? {} : { timeoutMs: Math.max(0, Number(timeout) * 1000) };
+			const result = await this._call("drain", args);
+			const items = Array.isArray(result?.items) ? result.items : [];
+			return items.map(item => [item.key, new JudgmentItem(item)]);
+		}
+
+		async *drainIter(opts, ...rest) {
+			const { timeout } = optionsArg("JudgmentBatch.drainIter", opts, rest, ["timeout"], "{ timeout }");
+			const deadline = timeout === undefined ? undefined : Date.now() + Number(timeout) * 1000;
+			while (true) {
+				const remaining = deadline === undefined ? undefined : Math.max(0, (deadline - Date.now()) / 1000);
+				const items = await this.drain({ timeout: remaining });
+				if (items.length === 0) return;
+				yield* items;
+			}
+		}
+
+		async results() {
+			return (await this._call("results"))?.results ?? {};
+		}
+
+		async failed() {
+			return (await this._call("failed"))?.failed ?? {};
+		}
+
+		async cancel() {
+			return Boolean((await this._call("cancel"))?.cancelled);
+		}
+
+		async close() {
+			await this._call("close");
+		}
+
+		toString() {
+			return `<judgeBatch ${this.id} total=${this.total}>`;
+		}
+	}
+
+	const judgeBatchFrom = result => {
+		if (!result || typeof result.id !== "string") throw new Error("judgeBatch() did not return a batch");
+		return new JudgmentBatch(result.id, Number(result.total) || 0, result.intent ?? "Judging");
+	};
+
+	const judgeBatch = async (states, questions, opts, ...rest) => {
+		checkQuestions(questions);
+		const options = optionsArg(
+			"judgeBatch",
+			opts,
+			rest,
+			["concurrency", "retries", "minOk", "intent", "images"],
+			"{ intent, concurrency, retries, minOk, images }",
+		);
+		if (
+			options.intent !== undefined &&
+			(typeof options.intent !== "string" || options.intent.trim().length === 0)
+		) {
+			throw new TypeError("judgeBatch() intent must be a non-empty string");
+		}
+		let items;
+		if (Array.isArray(states)) items = states.map((state, key) => ({ key, state }));
+		else if (isPlainObject(states)) items = Object.entries(states).map(([key, state]) => ({ key, state }));
+		else throw new TypeError("judgeBatch(states, questions) expects states as an object or array");
+		const { images, ...batchOptions } = options;
+		if (images !== undefined) {
+			if (!isPlainObject(images)) throw new TypeError("judgeBatch() images must be an object keyed by state key");
+			const itemsByKey = new Map(items.map(item => [String(item.key), item]));
+			for (const key of Object.keys(images)) {
+				const item = itemsByKey.get(key);
+				if (!item) throw new TypeError(`images contains unknown input key ${JSON.stringify(key)}`);
+				item.images = images[key];
+			}
+		}
+		// `op` goes last so a caller-supplied `op` cannot turn `create` into `attach` or `cancel`.
+		return judgeBatchFrom(
+			await globalThis.__omp_call_tool__("__judge_batch__", {
+				...batchOptions,
+				items,
+				questions,
+				op: "create",
+			}),
+		);
+	};
+
+	judgeBatch.attach = async id =>
+		judgeBatchFrom(await globalThis.__omp_call_tool__("__judge_batch__", { op: "attach", id: String(id) }));
+
+	const agent = (prompt, opts, ...rest) => {
+		const promise = (async () => {
+			const options = optionsArg(
+				"agent",
+				opts,
+				rest,
+				["agent", "label", "schema", "isolated", "apply", "merge", "schemaMode", "tools", "model"],
+				"{ agent, label, schema, schemaMode, isolated, apply, merge, tools, model }",
+			);
+			const result = await globalThis.__omp_call_tool__("__agent__", { prompt, ...options });
+			if (!result || typeof result.id !== "string") throw new Error("agent() did not return a handle");
+			return new AgentHandle(result.id, result.agent, options.schema);
+		})();
+		return new PendingHandle(promise);
+	};
+
+	class WorkPool {
+		constructor(name, agentName, limit) {
+			this.name = name;
+			this.agent = agentName;
+			this.limit = limit;
+		}
+
+		async push(...items) {
+			if (!items.every(item => typeof item === "string")) {
+				throw new TypeError("WorkPool.push() expects string items");
+			}
+			const result = await globalThis.__omp_call_tool__("__workpool__", {
+				op: "push",
+				name: this.name,
+				items,
+			});
+			return result?.ids ?? [];
+		}
+
+		async status() {
+			return await globalThis.__omp_call_tool__("__workpool__", {
+				op: "status",
+				name: this.name,
+			});
+		}
+
+		async peek() {
+			return await globalThis.__omp_call_tool__("__workpool__", {
+				op: "peek",
+				name: this.name,
+			});
+		}
+
+		async close() {
+			return await globalThis.__omp_call_tool__("__workpool__", {
+				op: "close",
+				name: this.name,
+			});
+		}
+
+		toString() {
+			return `<workpool ${this.name} (${this.agent}) ${this.limit} agents>`;
+		}
+	}
+
+	const workpool = async (agentName, opts, ...rest) => {
+		if (isPlainObject(agentName) && isNil(opts) && rest.every(isNil)) {
+			opts = agentName;
+			agentName = undefined;
+		}
+		const options = optionsArg(
+			"workpool",
+			opts,
+			rest,
+			["name", "context", "tools", "model"],
+			"{ name, context, tools, model }",
+		);
+		// `op` goes last so a caller-supplied `op` cannot turn `create` into `close` or `push`.
+		const result = await globalThis.__omp_call_tool__("__workpool__", {
+			...(agentName === undefined ? {} : { agent: agentName }),
+			...options,
+			op: "create",
+		});
+		if (!result || typeof result.name !== "string") throw new Error("workpool() did not return a pool");
+		return new WorkPool(result.name, result.agent, result.limit);
+	};
+
+	const __budgetSnap = async () => {
+		const r = await globalThis.__omp_call_tool__("__budget__", {});
+		return r && typeof r === "object" ? r : {};
+	};
+	const budget = {
+		total: async () => (await __budgetSnap()).total ?? null,
+		spent: async () => Number((await __budgetSnap()).spent ?? 0),
+		remaining: async () => {
+			const s = await __budgetSnap();
+			return s.total == null ? Infinity : Math.max(0, Number(s.total) - Number(s.spent ?? 0));
+		},
+		hard: async () => Boolean((await __budgetSnap()).hard),
+	};
+
+	Object.assign(globalThis, {
+		output,
+		wait,
+		AgentHandle,
+		CompletionHandle,
+		completion,
+		judge,
+		judgeBatch,
+		JudgmentBatch,
+		JudgmentItem,
+		agent,
+		workpool,
+		WorkPool,
+		budget,
+	});
+}

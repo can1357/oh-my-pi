@@ -1,5 +1,5 @@
 import type { AgentToolContext, AgentToolResult, AgentToolUpdateCallback, ToolApproval } from "@oh-my-pi/pi-agent-core";
-import { untilAborted } from "@oh-my-pi/pi-utils";
+import { untilAborted } from "@oh-my-pi/pi-utils/abortable";
 import type { ToolSession } from "../tools";
 import {
 	approvalRestrictions,
@@ -10,6 +10,7 @@ import {
 	resolveApprovalFromContext,
 } from "../tools/approval";
 
+import type { ApprovalSubject } from "../tools/approval";
 /** Host context supplied when an eval prelude calls back out of its language VM. */
 export interface EvalPreludeContext {
 	/** Live owning session; authorization is always resolved against its current preludes. */
@@ -39,6 +40,8 @@ export interface EvalPreludeContext {
 	 * I/O), so a call that reads the change journal sees it. Absent when the cell has nothing deferred.
 	 */
 	syncFileChanges?: () => Promise<void>;
+	/** Optional post-authorization validator invoked immediately before `definition.invoke`. */
+	validateCall?: (name: string, parameters: unknown) => void;
 }
 
 /** One host call of a prelude, as {@link EvalPreludeDefinition.describeCall} names and bounds it. */
@@ -95,6 +98,12 @@ export interface EvalPreludeDefinition {
 	guidance?: string;
 	/** Approval tier or argument-dependent approval decision for host calls. */
 	approval?: ToolApproval;
+	/** Target paths keyed under `always-ask-cached` and checked against `tools.restrictedFolders`. */
+	approvalCacheTargets?: ApprovalSubject["approvalCacheTargets"];
+	/** Additional filesystem paths checked against `tools.restrictedFolders` when no cache targets apply. */
+	approvalRestrictionPaths?: ApprovalSubject["approvalRestrictionPaths"];
+	/** Whether this prelude touches the host filesystem (defaults to true for `restrictedFolders`). */
+	approvalTouchesFilesystem?: ApprovalSubject["approvalTouchesFilesystem"];
 	/** Live availability predicate. Omission means enabled. */
 	enabled?: () => boolean;
 	/**
@@ -186,7 +195,7 @@ async function approvePreludeInvocation(
 	definition: EvalPreludeDefinition,
 	parameters: unknown,
 	context: EvalPreludeContext,
-): Promise<void> {
+): Promise<unknown> {
 	context.signal?.throwIfAborted();
 	// Fourth execute-time site: same helper as wrapper/cursor/mcp so a missing
 	// context cannot silently yolo. Empty `context.context` fail-closes;
@@ -195,9 +204,17 @@ async function approvePreludeInvocation(
 	const { approvalMode: mode, userPolicies: policies } = resolveApprovalFromContext(
 		context.context ?? (settings ? { settings } : undefined),
 	);
-	const subject: { name: string; approval?: ToolApproval } = { name: definition.name };
-	if (definition.approval !== undefined) subject.approval = definition.approval;
-	// A prelude names no path of its own, so a restricted folder matches it by the session's directory.
+	const subject: ApprovalSubject = {
+		name: definition.name,
+		...(definition.approval !== undefined && { approval: definition.approval }),
+		...(definition.approvalCacheTargets !== undefined && { approvalCacheTargets: definition.approvalCacheTargets }),
+		...(definition.approvalRestrictionPaths !== undefined && {
+			approvalRestrictionPaths: definition.approvalRestrictionPaths,
+		}),
+		...(definition.approvalTouchesFilesystem !== undefined && {
+			approvalTouchesFilesystem: definition.approvalTouchesFilesystem,
+		}),
+	};
 	const resolved = resolveApproval(
 		subject,
 		parameters,
@@ -207,7 +224,7 @@ async function approvePreludeInvocation(
 		approvalRestrictions(settings, context.session.cwd),
 	);
 	if (resolved.policy === "deny") throw denyError(resolved, definition.name);
-	if (resolved.policy !== "prompt") return;
+	if (resolved.policy !== "prompt") return parameters;
 
 	const ui = context.context?.hasUI === false ? undefined : context.context?.ui;
 	// Through the session's broker the approval is reported like a tool's (events and journal) and an extension
@@ -244,6 +261,7 @@ async function approvePreludeInvocation(
 	if (answer === "deny") {
 		throw new Error(`Eval prelude call denied by ${by === "extension" ? "extension" : "user"}: ${definition.name}`);
 	}
+	return parameters;
 }
 
 /**
@@ -262,20 +280,21 @@ export async function invokeEvalPrelude(
 	if (!definition) throw new Error(`Eval prelude "${name}" is not enabled in the current session.`);
 	if (!definition.invoke) throw new Error(`Eval prelude "${name}" has no host calls.`);
 
-	await approvePreludeInvocation(definition, parameters, context);
+	let effectiveParameters = await approvePreludeInvocation(definition, parameters, context);
 	context.signal?.throwIfAborted();
 	const current = findEnabledEvalPrelude(context.session, name);
 	if (!current) throw new Error(`Eval prelude "${name}" is not enabled in the current session.`);
 	if (current !== definition) {
 		definition = current;
-		await approvePreludeInvocation(definition, parameters, context);
+		effectiveParameters = await approvePreludeInvocation(definition, parameters, context);
 		context.signal?.throwIfAborted();
 		if (findEnabledEvalPrelude(context.session, name) !== definition) {
 			throw new Error(`Eval prelude "${name}" changed while authorizing the call.`);
 		}
 	}
 	if (!definition.invoke) throw new Error(`Eval prelude "${name}" has no host calls.`);
+	context.validateCall?.(definition.name, effectiveParameters);
 	// Even a call that fails shows the model has reached for this prelude, so its guide is due.
 	if (hasEvalPreludeGuide(definition)) context.session.noteEvalPreludeCall?.(definition.name);
-	return definition.invoke(parameters, context);
+	return definition.invoke(effectiveParameters, context);
 }

@@ -1,9 +1,9 @@
 import { sanitizeDisplayWarnings } from "../utils/render-utils";
 import type { Args } from "../cli/args";
 import type { Settings } from "../config/settings";
+import { isV8EvalAvailable } from "../tools/eval-backends";
 import type * as PythonKernel from "./py/kernel";
 import { cfgEvalJs, cfgEvalPy, cfgPythonInterpreter } from "./settings";
-
 const PYTHON_FIX_HINT = "Install Python 3.8+ or set python.interpreter, then verify with `omp setup python --check`.";
 
 /**
@@ -27,9 +27,13 @@ export async function resolvePythonEvalWarning({
 	if (availability.ok || signal?.aborted) return undefined;
 	// The reason embeds interpreter paths and spawn errors: shorten home, strip controls, bound length.
 	const [reason] = sanitizeDisplayWarnings([availability.reason ?? "no working Python interpreter"]);
-	return cfgEvalJs.get(settings)
-		? `Python eval unavailable (${reason}); eval will run JavaScript only. ${PYTHON_FIX_HINT}`
-		: `Eval tool unavailable: ${reason}, and JavaScript eval is disabled. ${PYTHON_FIX_HINT}`;
+	const availableBackends = [
+		...(cfgEvalJs.get(settings) ? ["JavaScript"] : []),
+		...(isV8EvalAvailable(settings) ? ["V8 Sandbox"] : []),
+	];
+	return availableBackends.length > 0
+		? `Python eval unavailable (${reason}); eval will run ${availableBackends.join(" / ")} only. ${PYTHON_FIX_HINT}`
+		: `Eval tool unavailable: ${reason}, and JavaScript/V8 eval are disabled. ${PYTHON_FIX_HINT}`;
 }
 
 /**

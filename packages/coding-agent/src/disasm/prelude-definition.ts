@@ -6,6 +6,7 @@ import type { HostEvalPreludeDefinition } from "../eval/preludes";
 import dsmDocumentation from "../prompts/tools/dsm.md" with { type: "text" };
 import dsmGuidance from "../prompts/tools/dsm-guidance.md" with { type: "text" };
 import type { ToolSession } from "../tools";
+import { approvalTargetKey } from "../tools/approval-targets";
 import { resolveToCwd } from "../tools/path-utils";
 import { parseBinaryView } from "../tools/read-binary";
 import { cfgToolsMaxTimeout } from "../tools/settings";
@@ -277,6 +278,43 @@ export function createDsmPrelude(session: ToolSession): HostEvalPreludeDefinitio
 				return null;
 		}
 	};
+	const resolveDsmTargetPath = (parameters: unknown): string | undefined => {
+		const parsed = paramsSchema(parameters);
+		if (parsed instanceof type.errors) return undefined;
+		const toPath = (ref: string) => resolveToCwd(splitSliceRef(ref).path, session.cwd);
+		if (parsed.action === "open") {
+			const handle = parseDatabaseHandle(parsed.path);
+			if (handle) {
+				for (const entry of owner.references.values()) {
+					if (entry.db.handle === parsed.path || entry.db.id === handle.id) {
+						return toPath(entry.db.ref);
+					}
+				}
+				return undefined;
+			}
+			return toPath(parsed.path);
+		}
+		if (parsed.action === "get") {
+			if (parsed.ref) {
+				for (const entry of owner.references.values()) {
+					if (entry.db.id === parsed.ref || entry.db.name === parsed.ref || entry.db.handle === parsed.ref) {
+						return toPath(entry.db.ref);
+					}
+				}
+				return toPath(parsed.ref);
+			}
+			if (owner.references.size === 1) {
+				const only = owner.references.values().next().value;
+				if (only) return toPath(only.db.ref);
+			}
+			return undefined;
+		}
+		if ("lease" in parsed) {
+			const entry = owner.references.get(parsed.lease);
+			if (entry) return toPath(entry.db.ref);
+		}
+		return undefined;
+	};
 	return {
 		name: "dsm",
 		documentation: dsmDocumentation,
@@ -289,6 +327,12 @@ export function createDsmPrelude(session: ToolSession): HostEvalPreludeDefinitio
 			const parsed = paramsSchema(parameters);
 			if (parsed instanceof type.errors || parsed.action === "exec") return "exec";
 			return parsed.action === "list" || parsed.action === "get" || parsed.action === "view" ? "read" : "write";
+		},
+		approvalCacheTargets: parameters => {
+			const targetPath = resolveDsmTargetPath(parameters);
+			if (!targetPath) return undefined;
+			const key = approvalTargetKey(session.cwd, targetPath);
+			return key ? [key] : undefined;
 		},
 		invoke: async (parameters, context) => {
 			const parsed = paramsSchema(parameters);
