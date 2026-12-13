@@ -1,7 +1,7 @@
 import type { AssistantMessage } from "@oh-my-pi/pi-ai";
 import { logger, prompt, sanitizeText, truncate } from "@oh-my-pi/pi-utils";
 import { hasSubstantiveContent, stripMemoryTags } from "../hindsight/content";
-import { retentionStart } from "../hindsight/transcript";
+import { extractAssistantText, extractUserText, retentionStart } from "../hindsight/transcript";
 import type { MemoryWriteScope } from "../memory-backend/global-scope";
 import { memoryNoticeErrorText } from "../memory-backend/messages";
 import { clearPersistedRecall, findPersistedRecall, persistRecall } from "../memory-backend/recall-entry";
@@ -116,46 +116,31 @@ export function cogneeRecallScopeKey(config: CogneeConfig, scope: CogneeDatasetS
 	]);
 }
 
-function extractUserEntryText(msg: { content: unknown }): string {
-	const content = msg.content;
-	if (typeof content === "string") return content;
-	if (!Array.isArray(content)) return "";
-	const parts: string[] = [];
-	for (const block of content) {
-		if (block && typeof block === "object" && "type" in block && block.type === "text" && "text" in block) {
-			if (typeof block.text === "string" && block.text) parts.push(block.text);
-		}
-	}
-	return parts.join("\n");
-}
-
-function extractAssistantEntryText(msg: AssistantMessage): string {
-	const parts: string[] = [];
-	for (const block of msg.content) {
-		if (block.type === "text" && block.text) parts.push(block.text);
-	}
-	return parts.join("\n");
-}
-
 function extractBranchTurns(entries: readonly SessionEntry[], start: number): BranchTurn[] {
 	const turns: BranchTurn[] = [];
+	let currentTurn: BranchTurn | undefined;
 	for (let i = start; i < entries.length; i++) {
 		const entry = entries[i]!;
 		if (entry.type !== "message") continue;
 		const msg = entry.message;
 		if (msg.role === "user") {
-			const text = extractUserEntryText(msg);
-			if (!hasSubstantiveContent(text)) continue;
-			turns.push({
+			const text = extractUserText(msg);
+			if (!hasSubstantiveContent(text)) {
+				// Every user message terminates the preceding turn even when textless (e.g. image-only).
+				currentTurn = undefined;
+				continue;
+			}
+			currentTurn = {
 				userEntryId: entry.id,
 				question: text,
 				promptTime: entry.timestamp,
 				assistantParts: [],
-			});
-		} else if (msg.role === "assistant" && turns.length > 0) {
-			const text = extractAssistantEntryText(msg as AssistantMessage);
+			};
+			turns.push(currentTurn);
+		} else if (msg.role === "assistant" && currentTurn) {
+			const text = extractAssistantText(msg as AssistantMessage);
 			if (!hasSubstantiveContent(text)) continue;
-			turns[turns.length - 1]!.assistantParts.push({
+			currentTurn.assistantParts.push({
 				entryId: entry.id,
 				text,
 				timestamp: entry.timestamp,
@@ -195,6 +180,7 @@ export class CogneeSessionState {
 	#sessionsWithEntries = new Set<string>();
 	#unimprovedSessions = new Set<string>();
 	#workChain: Promise<void> = Promise.resolve();
+	#captureWorkAbort = new AbortController();
 	#unsubscribe: (() => void) | undefined;
 
 	constructor(options: CogneeSessionStateOptions) {
@@ -239,18 +225,21 @@ export class CogneeSessionState {
 
 	async flushCaptured(signal?: AbortSignal): Promise<void> {
 		return this.#enqueueWork(async () => {
+			const workSignal = signal
+				? AbortSignal.any([this.#captureWorkAbort.signal, signal])
+				: this.#captureWorkAbort.signal;
 			while (this.#pendingQueue.length > 0) {
-				if (signal?.aborted) return;
+				if (workSignal.aborted) return;
 				const item = this.#pendingQueue.shift()!;
 				this.#inFlightEntry = item;
 				try {
 					if (!this.#ensuredDatasets.has(item.datasetName)) {
-						await this.client.ensureDataset(item.datasetName, { signal });
+						await this.client.ensureDataset(item.datasetName, { signal: workSignal });
 						this.#ensuredDatasets.add(item.datasetName);
 					}
 					await this.client.rememberEntry(
 						{ datasetName: item.datasetName, sessionId: item.sessionId, entry: item.entry },
-						{ signal },
+						{ signal: workSignal },
 					);
 					this.#inFlightEntry = undefined;
 					if (this.pendingEntries < MAX_PENDING_ENTRIES) this.#overflowWarned = false;
@@ -259,7 +248,7 @@ export class CogneeSessionState {
 					this.#captureFailureStreak = false;
 				} catch (err) {
 					this.#inFlightEntry = undefined;
-					if (signal?.aborted) {
+					if (workSignal.aborted) {
 						this.#requeueInFlight(item);
 						return;
 					}
@@ -322,11 +311,15 @@ export class CogneeSessionState {
 		this.#generation++;
 		if (!this.isAlias && this.config.improveOnSessionEnd) {
 			void this.#enqueueWork(async () => {
-				if (!this.#unimprovedSessions.has(oldId)) return;
+				if (this.#captureWorkAbort.signal.aborted || !this.#unimprovedSessions.has(oldId)) return;
 				try {
-					await this.client.improve({ datasetName: this.scope.datasetName, sessionIds: [oldId] });
+					await this.client.improve(
+						{ datasetName: this.scope.datasetName, sessionIds: [oldId] },
+						{ signal: this.#captureWorkAbort.signal },
+					);
 					this.#unimprovedSessions.delete(oldId);
 				} catch (err) {
+					if (this.#captureWorkAbort.signal.aborted) return;
 					logger.warn("Cognee: improve on session switch failed", {
 						datasetName: this.scope.datasetName,
 						sessionId: oldId,
@@ -548,28 +541,37 @@ export class CogneeSessionState {
 	async close(options: { capture: boolean; improve: boolean; signal?: AbortSignal }): Promise<void> {
 		this.dispose();
 		if (this.isAlias) return;
-		if (options.capture) this.captureNow();
-		await this.flushCaptured(options.signal);
-		if (options.improve && this.config.improveOnSessionEnd) {
-			await this.#enqueueWork(async () => {
-				for (const id of this.#unimprovedSessions) {
-					if (options.signal?.aborted) return;
-					try {
-						await this.client.improve(
-							{ datasetName: this.scope.datasetName, sessionIds: [id] },
-							{ signal: options.signal },
-						);
-						this.#unimprovedSessions.delete(id);
-					} catch (err) {
-						if (options.signal?.aborted) return;
-						logger.warn("Cognee: improve on session close failed", {
-							datasetName: this.scope.datasetName,
-							sessionId: id,
-							error: String(err),
-						});
+		const onCloseAbort = () => this.#captureWorkAbort.abort(options.signal?.reason);
+		if (options.signal) {
+			if (options.signal.aborted) onCloseAbort();
+			else options.signal.addEventListener("abort", onCloseAbort, { once: true });
+		}
+		try {
+			if (options.capture) this.captureNow();
+			await this.flushCaptured(options.signal);
+			if (options.improve && this.config.improveOnSessionEnd) {
+				await this.#enqueueWork(async () => {
+					for (const id of this.#unimprovedSessions) {
+						if (options.signal?.aborted || this.#captureWorkAbort.signal.aborted) return;
+						try {
+							await this.client.improve(
+								{ datasetName: this.scope.datasetName, sessionIds: [id] },
+								{ signal: options.signal ?? this.#captureWorkAbort.signal },
+							);
+							this.#unimprovedSessions.delete(id);
+						} catch (err) {
+							if (options.signal?.aborted || this.#captureWorkAbort.signal.aborted) return;
+							logger.warn("Cognee: improve on session close failed", {
+								datasetName: this.scope.datasetName,
+								sessionId: id,
+								error: String(err),
+							});
+						}
 					}
-				}
-			});
+				});
+			}
+		} finally {
+			options.signal?.removeEventListener("abort", onCloseAbort);
 		}
 	}
 

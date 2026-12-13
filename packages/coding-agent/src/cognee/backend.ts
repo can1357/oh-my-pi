@@ -1,5 +1,6 @@
 import type { AgentMessage } from "@oh-my-pi/pi-agent-core";
 import { logger, prompt } from "@oh-my-pi/pi-utils";
+import { extractUserText } from "../hindsight/transcript";
 import type { Settings } from "../config/settings";
 import type {
 	MemoryBackend,
@@ -28,21 +29,8 @@ function extractLastUserQuery(messages: AgentMessage[]): string | undefined {
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const msg = messages[i];
 		if (!msg || msg.role !== "user") continue;
-		const content = msg.content;
-		if (typeof content === "string") {
-			return content.trim() ? content : undefined;
-		}
-		if (Array.isArray(content)) {
-			const parts: string[] = [];
-			for (const block of content) {
-				if (block && typeof block === "object" && "type" in block && block.type === "text" && "text" in block) {
-					if (typeof block.text === "string" && block.text) parts.push(block.text);
-				}
-			}
-			const joined = parts.join("\n");
-			return joined.trim() ? joined : undefined;
-		}
-		return undefined;
+		const text = extractUserText(msg);
+		return text.trim() ? text : undefined;
 	}
 	return undefined;
 }

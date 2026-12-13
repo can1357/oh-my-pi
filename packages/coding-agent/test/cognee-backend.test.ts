@@ -20,6 +20,7 @@ interface TranscriptEntry {
 	id?: string;
 	role: "user" | "assistant";
 	text: string;
+	content?: unknown;
 	timestamp?: string;
 }
 
@@ -107,7 +108,11 @@ function makeFakeSession(deps: { sessionId: string; cwd?: string; entries?: Tran
 				type: "message" as const,
 				message:
 					item.entry.role === "user"
-						? { role: "user" as const, content: item.entry.text, timestamp: 1_700_000_000_000 + index * 1000 }
+						? {
+								role: "user" as const,
+								content: item.entry.content ?? item.entry.text,
+								timestamp: 1_700_000_000_000 + index * 1000,
+							}
 						: {
 								role: "assistant" as const,
 								content: [{ type: "text" as const, text: item.entry.text }],
@@ -767,5 +772,68 @@ describe("cogneeBackend", () => {
 		expect(report).toContain("healthy");
 		expect(report).toContain("1.6.12-test");
 		expect(report).toContain(projectDataset);
+	});
+
+	it("terminates the preceding turn on textless user messages so their answers are never attached to an earlier question", async () => {
+		const session = await startSession(cogneeSettings(), { sessionId: "textless-user" });
+		const state = getCogneeSessionState(session as never)!;
+
+		session.entries.push(
+			{ id: "u1", role: "user", text: "What database do we use?" },
+			{ id: "a1", role: "assistant", text: "We use Postgres." },
+		);
+		session.emit({ type: "agent_end", messages: [] });
+		await state.flushCaptured();
+
+		// Image-only user turn has no substantive text; the assistant description must not be attached to u1.
+		session.entries.push(
+			{ id: "u2", role: "user", text: "", content: [{ type: "image", data: "abc", mimeType: "image/png" }] },
+			{ id: "a2", role: "assistant", text: "The screenshot shows a login dialog." },
+		);
+		session.emit({ type: "agent_end", messages: [] });
+		await state.flushCaptured();
+
+		const entryCalls = server.requests.filter(req => req.path === "/api/v1/remember/entry");
+		expect(entryCalls).toHaveLength(1);
+		expect((entryCalls[0]!.json as { entry: { question: string; answer: string } }).entry).toMatchObject({
+			question: "What database do we use?",
+			answer: "We use Postgres.",
+		});
+	});
+
+	it("cancels an already-running automatic flush when close() aborts", async () => {
+		const session = await startSession(cogneeSettings(), { sessionId: "close-cancel" });
+		const state = getCogneeSessionState(session as never)!;
+
+		const firstStarted = Promise.withResolvers<void>();
+		const capturedSignals: Array<AbortSignal | undefined> = [];
+		vi.spyOn(state.client, "ensureDataset").mockResolvedValue({ id: "ds-1", name: state.scope.datasetName });
+		vi.spyOn(state.client, "rememberEntry").mockImplementation((_req, opts) => {
+			capturedSignals.push(opts?.signal);
+			firstStarted.resolve();
+			const pending = Promise.withResolvers<void>();
+			opts?.signal?.addEventListener("abort", () => pending.reject(new Error("aborted")), { once: true });
+			return pending.promise;
+		});
+
+		session.entries.push(
+			{ role: "user", text: "Turn 1" },
+			{ role: "assistant", text: "Reply 1" },
+			{ role: "user", text: "Turn 2" },
+			{ role: "assistant", text: "Reply 2" },
+		);
+		// Automatic flush starts with no caller signal and blocks on Turn 1.
+		session.emit({ type: "agent_end", messages: [] });
+		await firstStarted.promise;
+
+		const closeAbort = new AbortController();
+		const closePromise = state.close({ capture: false, improve: true, signal: closeAbort.signal });
+		closeAbort.abort();
+		await closePromise;
+
+		expect(capturedSignals).toHaveLength(1);
+		expect(capturedSignals[0]?.aborted).toBe(true);
+		// Both turns stay queued because Turn 1 was interrupted and Turn 2 never started.
+		expect(state.pendingEntries).toBe(2);
 	});
 });
