@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Binary Ninja `dsm` comments now update one scope at a time. Pseudocode shows function documentation separately from inline address notes.
+
 ## [19.6.0] - 2026-12-12
 
 ### Added

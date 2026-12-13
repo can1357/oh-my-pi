@@ -341,8 +341,9 @@ missing`;
 			expect(worker.needsSave).toBe(false);
 			// No input file sits beside an in-place database: it reports the digests of the file it was created from.
 			expect(await view(worker, "overview")).toContain(`sha256 ${sha256}\n`);
-			expect((await view(worker, "pseudocode", "omp_kept")).split("\n").slice(0, 2)).toEqual([
+			expect((await view(worker, "pseudocode", "omp_kept")).split("\n").slice(0, 3)).toEqual([
 				expect.stringMatching(new RegExp(`^// omp_kept @ 0x${edited[0]}-0x[0-9a-f]+$`)),
+				"/// omp note",
 				"int32_t omp_kept(int32_t a, char* b)",
 			]);
 			const persisted = await exec(
@@ -364,6 +365,54 @@ missing`;
 			expect((await exec(worker, "bv.write(bv.start + 0x40, b'\\x90')")).error).toBeNull();
 			expect(await view(worker, "overview")).toContain(`sha256 ${sha256}\n`);
 			await finish(worker);
+		},
+		TEST_TIMEOUT_MS,
+	);
+
+	it(
+		"edits and clears only the selected comment scope, including at a function entry",
+		async () => {
+			const { worker, reopen } = await store();
+			expect(worker.info.scopedComments).toBe(true);
+			const target = "_start";
+			const readEntry = [
+				"f = func('_start')",
+				"f.comment, f.get_comment_at(f.start), bv.get_comment_at(f.start)",
+			].join("\n");
+			await worker.request("comment", { target, scope: "global", text: "view" });
+			await worker.request("comment", { target, scope: "local", text: "instruction" });
+			await worker.request("comment", { target, text: "documentation" });
+			expect((await exec(worker, readEntry)).value).toBe("('documentation', 'instruction', 'view')");
+			await worker.request("comment", { target, scope: "function", text: "first line\n\nsecond line" });
+			const text = await view(worker, "pseudocode", target);
+			expect(text.split("\n").slice(1, 4)).toEqual(["/// first line", "///", "/// second line"]);
+			await worker.request("comment", { target, scope: "function", text: "" });
+			expect(await view(worker, "pseudocode", target)).not.toContain("first line");
+			expect((await exec(worker, readEntry)).value).toBe("('', 'instruction', 'view')");
+			const changed = await exec(
+				worker,
+				[
+					"comment('_start', 'updated')",
+					"comment('_start', '', scope='local')",
+					"inside = f.start + bv.get_instruction_length(f.start)",
+					"comment(inside, 'second instruction')",
+					"data = bv.sections['.data'].start",
+					"comment(data, 'data note')",
+					"f.get_comment_at(inside), bv.get_comment_at(data)",
+				].join("\n"),
+			);
+			expect(changed.error).toBeNull();
+			expect(changed.value).toBe("('second instruction', 'data note')");
+			expect((await exec(worker, readEntry)).value).toBe("('updated', '', 'view')");
+			await worker.request("comment", { target, scope: "function", text: "final" });
+			await worker.request("comment", { target, scope: "global", text: "" });
+			await expect(worker.request("comment", { target, scope: "both", text: "bad" })).rejects.toThrow(/scope/);
+			expect((await exec(worker, "comment(inside, 'bad', scope='function')")).error).toContain("function entry");
+			expect((await exec(worker, "comment(data, 'bad', scope='local')")).error).toContain("containing");
+			await finish(worker, true);
+			const saved = await reopen();
+			expect((await exec(saved, readEntry)).value).toBe("('final', '', '')");
+			await finish(saved);
 		},
 		TEST_TIMEOUT_MS,
 	);
@@ -472,14 +521,16 @@ missing`;
 		async () => {
 			const { worker } = await store();
 			const skip = [
+				"comment('_start', 'startup documentation')",
 				"from binaryninja.enums import FunctionAnalysisSkipOverride",
 				"func('_start').analysis_skip_override = FunctionAnalysisSkipOverride.AlwaysSkipFunctionAnalysis",
 				"wait_analysis()",
 			].join("\n");
 			expect((await exec(worker, skip)).error).toBeNull();
 
-			const [header, reason, ...body] = (await view(worker, "pseudocode", "_start")).split("\n");
+			const [header, doc, reason, ...body] = (await view(worker, "pseudocode", "_start")).split("\n");
 			expect(header).toStartWith("// _start @ 0x");
+			expect(doc).toBe("/// startup documentation");
 			expect(reason).toContain("AlwaysSkipReason");
 			expect(body.join("\n")).toBe(await view(worker, "asm", "_start"));
 			await finish(worker);

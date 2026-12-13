@@ -50,7 +50,7 @@ Every call returns a promise. JavaScript and Python expose the same methods; Pyt
 | `db.view(view = "overview")`           | Rendered view using the `read` suffix grammar: `overview`, `<func\|0xaddr>` (pseudocode), `<func>:asm`, `imports`, `exports`, `strings`, `xrefs:<func\|0xaddr>`.       |
 | `db.exec(code, { timeout })`           | Run Python in the backend worker. Returns `{ output, value, error }`.                                                                                                 |
 | `db.rename(target, name)`              | Rename a symbol/address.                                                                                                                                              |
-| `db.comment(target, text, { repeatable })` | Set a comment.                                                                                                                                                    |
+| `db.comment(target, text, { repeatable, scope })` | Set a comment. Only Binary Ninja accepts `scope`; it ignores `repeatable`. |
 | `db.setType(target, decl)`             | Apply a C declaration (IDA) or prototype/type expression (Ghidra, Binary Ninja).                                                                                      |
 | `db.makeFunction(target)`              | Create a function at an address.                                                                                                                                      |
 | `db.save()`                            | Save now.                                                                                                                                                             |
@@ -58,6 +58,12 @@ Every call returns a promise. JavaScript and Python expose the same methods; Pyt
 | `db.handle()`                          | Portable string bound to this live database incarnation, for passing to subagents.                                                                                  |
 
 Handles expose `id`, `backend`, `ref`, `path`, and `info`. Targets accept a symbol name, `0x` string, or integer address. Reserved view names win over same-named symbols; use an address for those.
+
+Binary Ninja writes one comment at a time. By default a function entry selects function documentation, another address inside a function selects a function-local note, and other addresses select a global view note. To override this in `db.comment` or the worker's `comment` helper, use `scope` (`"function"` requires an entry, `"local"` requires a containing function, `"global"` selects the view even inside a function). For example, `await db.comment("main", "First instruction", { scope: "local" })` in JavaScript or `await db.comment("main", "First instruction", scope="local")` in Python preserves both the documentation and any global note. Empty text clears only the selected scope.
+
+Binary Ninja pseudocode shows function documentation as `///` lines above the prototype, separate from any inline address notes. Documentation also appears when the view falls back to disassembly.
+
+`db.comment` refuses older Binary Ninja workers that would silently write two scopes. Save your work, restart the daemon with the updated build, and reopen the database before using scoped comments. The Python helpers in `exec` come from the running worker, not the client.
 
 ## Read integration
 

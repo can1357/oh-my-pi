@@ -415,6 +415,7 @@ describe("dsm host capability", () => {
 			{ ...handle, action: "close" },
 			{ ...handle, action: "rename", target: 4096, name: "new" },
 			{ ...handle, action: "comment", target: "main", text: "" },
+			{ ...handle, backend: "binja", action: "comment", target: "main", text: "note", scope: "local" },
 			{ ...handle, action: "set_type", target: "main", decl: "int main()" },
 			{ ...handle, action: "make_function", target: "main" },
 		])
@@ -423,11 +424,25 @@ describe("dsm host capability", () => {
 		for (const parameters of [
 			{ action: "list", code: "hidden" },
 			{ ...handle, action: "view", timeout: 1 },
+			{ ...handle, action: "comment", target: "main", text: "note", scope: "both" },
 			{ action: "close" },
 		]) {
 			expect(approval(parameters)).toBe("exec");
 			await expect(f.invoke(parameters)).rejects.toThrow("invalid arguments");
 		}
+		await expect(
+			f.invoke({ ...handle, action: "comment", target: "main", text: "note", scope: "global" }),
+		).rejects.toThrow(/only supported by Binary Ninja/);
+	});
+
+	it("refuses entry comments on an older Binary Ninja worker that writes two scopes", async () => {
+		const f = await fixture();
+		f.setBackend("binja");
+		const db = await f.invoke({ action: "open", path: "sample" });
+		const args = { lease: field(db, "lease"), backend: "binja", action: "comment", target: "main", text: "note" };
+		await expect(f.invoke(args)).rejects.toThrow("cannot isolate comment scopes");
+		await expect(f.invoke({ ...args, scope: "global" })).rejects.toThrow("cannot isolate comment scopes");
+		expect(f.requests.some(r => r.op === "call" && r.method === "comment")).toBe(false);
 	});
 
 	it("caps exec deadlines and forwards cancellation to the real database connection", async () => {
