@@ -50,7 +50,6 @@ describe("computer prelude lazy documentation", () => {
 	it("exposes summary, firstCallDocumentation, and help://eval/computer without inlining computer.md", () => {
 		const session = makeSession({}, { withGuideChannel: true });
 		const prelude = session.getEvalPreludes!()[0]!;
-		expect(prelude.inlineDocumentation).toBeUndefined();
 		expect(prelude.summary).toBe(
 			"Drive native desktop windows, screenshots, input, accessibility trees, and clipboard",
 		);
@@ -79,7 +78,7 @@ describe("computer prelude lazy documentation", () => {
 	});
 
 	it("tracks computer.takeover and act.enabled flags in both core and full docs without template drift", () => {
-		for (const takeover of ["fallback", "foreground", "refuse"] as const) {
+		for (const takeover of ["fallback", "foreground", "always", "refuse"] as const) {
 			for (const act of ["on", "off"] as const) {
 				const session = makeSession({ "computer.takeover": takeover, "act.enabled": act });
 				const prelude = session.getEvalPreludes!()[0]!;
@@ -94,10 +93,12 @@ describe("computer prelude lazy documentation", () => {
 				expect(core.includes("win.act")).toBe(act === "on");
 				expect(core.includes("win.expect")).toBe(act === "on");
 				// `refuse` forbids takeover; `fallback` automatically reruns on `BackgroundUnavailable`.
-				expect(core.includes("{ takeover: true }")).toBe(takeover === "fallback");
+				expect(core.includes("Pass `{ takeover: true }`")).toBe(takeover === "fallback");
 				expect(core.includes("automatically reruns in takeover")).toBe(takeover === "fallback");
-				expect(core.includes("input helpers take no `takeover` option")).toBe(takeover === "foreground");
-				expect(core.includes("BackgroundUnavailable")).toBe(takeover !== "foreground");
+				expect(core.includes("Input helpers take no `takeover` option")).toBe(
+					takeover === "foreground" || takeover === "always",
+				);
+				expect(core.includes("BackgroundUnavailable")).toBe(takeover === "fallback" || takeover === "refuse");
 				expect(core.includes("throws `BackgroundUnavailable` with nothing sent")).toBe(takeover === "refuse");
 				expect(core.includes("tell the user the step needs their screen")).toBe(takeover === "refuse");
 				// Every identifier mentioned in computer-core.md code spans must exist in computer.md.

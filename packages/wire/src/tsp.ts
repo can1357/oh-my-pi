@@ -152,6 +152,8 @@ export interface TspSpan {
 	status?: TspTrayStatus;
 	/** A card shown while the pointer rests on an `md` mark (`marks.{i}`), as {@link TspCommonProps.hovercard}. */
 	hovercard?: TspPropNode;
+	/** On an `md` mark labeling a collapsed paste: its whole text, which a click on the mark shows (Tern: read-only in its draft editor). */
+	expansion?: string;
 }
 
 /** Text given either as one plain string or as styled spans. */
