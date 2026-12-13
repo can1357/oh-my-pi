@@ -15646,6 +15646,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.sessionManager.branchWithSummary(null, report, { startedAt: checkpointState.startedAt });
 			}
 		});
+		// The cut branch may hold the live preset's entry: record it where the session now continues.
+		this.#recordModelPreset();
 
 		const rewoundAt = new Date().toISOString();
 		const details = { report, startedAt: checkpointState.startedAt, rewoundAt };

@@ -615,6 +615,10 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 		// A long-running ACP server outlives rule and context-file edits; each session/new re-reads them.
 		resetCapabilities();
 		const nextSettings = await args.settings.cloneForCwd(cwd);
+		// The clone carries the launch cwd's preset: put it on this workspace's before its scope and default resolve.
+		nextSettings.setSessionModelPreset(
+			startupSessionModelPreset(nextSettings, undefined, args.baseOptions.modelPreset),
+		);
 		const hydrateStartupModelCaches = args.modelRegistry.createStartupModelCacheHydrator();
 		const nextOptions = { ...args.baseOptions, hydrateStartupModelCaches };
 		if (args.parsedArgs.models === undefined) {
