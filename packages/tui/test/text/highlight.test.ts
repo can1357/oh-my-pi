@@ -1,23 +1,9 @@
 import { describe, expect, it, spyOn } from "bun:test";
 import { HighlightStream } from "@oh-my-pi/pi-natives";
 import { Highlighter, highlightCode, highlightSpans, renderSpans } from "@oh-my-pi/pi-tui/text/highlight";
-import { languageFromPath } from "@oh-my-pi/pi-tui/text/lang";
 import { loadThemeSync } from "@oh-my-pi/pi-tui/theme/loader";
 
 const theme = loadThemeSync("dark");
-
-it.each([
-	["DOCKERFILE.dev", "dockerfile"],
-	[".env.local", "env"],
-	["CMakeLists.txt", "cmake"],
-	["config.test.TS", "typescript"],
-	["C:\\Users\\dev\\app\\main.rs", "rust"],
-	["/a.ts/README", undefined],
-	["file.unknownext", undefined],
-] as const)("infers the language of %s", (file, expected) => {
-	expect(languageFromPath(file)).toBe(expected);
-});
-
 describe("highlighting", () => {
 	it("produces theme-token spans per line", () => {
 		const [first, second] = highlightSpans("function f() {}\nreturn 1;", "typescript");

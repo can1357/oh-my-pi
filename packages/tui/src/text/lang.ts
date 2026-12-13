@@ -64,6 +64,7 @@ const LANGUAGES: Readonly<Record<string, readonly string[]>> = {
 	dart: ["dart"],
 	elm: ["elm"],
 	verilog: ["v", "sv", "svh", "vh"],
+	bsv: ["bsv"],
 	nim: ["nim"],
 	crystal: ["cr"],
 	d: ["d"],
