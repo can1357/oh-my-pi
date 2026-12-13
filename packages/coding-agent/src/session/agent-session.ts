@@ -154,7 +154,6 @@ import {
 	type AsyncJob,
 	AsyncJobManager,
 	type AsyncJobManagerApi,
-	holdsOwnerRun,
 	type JobNotify,
 	type NotifyBatch,
 } from "../async";
@@ -589,6 +588,7 @@ import {
 	promptTokensOf,
 	resolvePromptCacheTier,
 } from "./cache-warmer";
+import { computeOwnerWake, type OwnerWake, readsOwnerWakeOnMain } from "./owner-wake";
 import type { PersistentThinking } from "./persistent-thinking";
 import { type ObservedPromptCacheEntry, promptCacheStatus } from "./prompt-cache-status";
 import { PromptFollowUps } from "./prompt-follow-ups";
@@ -1537,6 +1537,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#idleYieldFlush: (() => Promise<void>) | undefined;
 	/** {@link subscribeWakeState} listeners. */
 	readonly #wakeStateListeners = new Set<() => void>();
+	/** Last main read of {@link #ownerWake} for a worker's {@link hasPendingWake}; see {@link #invalidateOwnerWake}. */
+	#ownerWakeCache: OwnerWake | undefined;
 	/** {@link onBeforeSessionSwitchHooks} listeners. */
 	readonly #beforeSessionSwitchListeners = new Set<() => SessionUiTeardown>();
 	/** Notices of agents left blocked on this one as its run settles; see {@link #continueForStalledWaiters}. */
@@ -4488,32 +4490,41 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		return this.#advisors.catchupAdvisors;
 	}
 
-	#wakeSources(): WakeSources | undefined {
-		if (this.#agentInitiatedTurnsSuppressed()) return undefined;
-		const jobs = new Set<string>();
-		// Clones running a `/tan`: neither the job nor its agent resumes this run.
-		let tangents: Set<string> | undefined;
+	/**
+	 * The job-manager and registry inputs of {@link wakeSources}. `cached` (the
+	 * {@link hasPendingWake} read a worker's publisher takes on every flush) reuses the
+	 * last read until {@link #invalidateOwnerWake}; everything else reads current state.
+	 */
+	#ownerWake(cached: boolean): OwnerWake {
 		const manager = this.#asyncJobManager;
-		if (manager) {
-			const ownerFilter = this.#agentId ? { ownerId: this.#agentId } : undefined;
-			for (const job of manager.getRunningJobs(ownerFilter)) {
-				if (job.request !== undefined && job.agentId !== undefined) (tangents ??= new Set()).add(job.agentId);
-				if (holdsOwnerRun(job) && !manager.isDeliverySuppressed(job.id)) jobs.add(job.id);
-			}
-			for (const jobId of manager.getDeliveryState(ownerFilter, true).pendingJobIds) jobs.add(jobId);
-		}
-		const agents: string[] = [];
 		const registry = this.#agentRegistry;
-		const agentId = this.#agentId;
+		if (!readsOwnerWakeOnMain(manager, registry)) return computeOwnerWake(manager, registry, this.#agentId);
+		if (cached && this.#ownerWakeCache) return this.#ownerWakeCache;
+		this.#ownerWakeCache = manager.ownerWake(registry, this.#agentId);
+		return this.#ownerWakeCache;
+	}
+
+	/**
+	 * Drop the cached main read of {@link #ownerWake}. Called on every wake-state notice
+	 * (main's job settle, delivery settle, child and awaits changes reach a worker
+	 * through it), session event and run-state change: what this session does itself
+	 * to the manager or registry (start a job or child, block, poll) happens inside a
+	 * turn whose events follow, so a cached read never outlives a change this session
+	 * caused or was told about.
+	 */
+	#invalidateOwnerWake(): void {
+		this.#ownerWakeCache = undefined;
+	}
+
+	#wakeSources(): WakeSources | undefined {
+		return this.#agentInitiatedTurnsSuppressed() ? undefined : this.#wakeSourcesOf(this.#ownerWake(false));
+	}
+
+	#wakeSourcesOf(wake: OwnerWake): WakeSources | undefined {
 		// A child wakes this run only with a message. Plan mode folds messages into context
 		// without a turn, and a driver holding wakes parks them for a later run of their own.
-		if (registry && agentId && !this.#planModeState?.enabled && this.#ircWakeHolds === 0) {
-			for (const ref of registry.list()) {
-				if (ref.parentId !== agentId || ref.kind !== "sub" || !registry.isRunning(ref)) continue;
-				if (tangents?.has(ref.id) || registry.awaits.blocksOn(ref.id, agentId, 0)) continue;
-				agents.push(ref.id);
-			}
-		}
+		const agents = !this.#planModeState?.enabled && this.#ircWakeHolds === 0 ? wake.agents : [];
+		const jobs = wake.jobs;
 		// Delivered but not injected yet: the sink queued the async-result follow-up and the
 		// manager no longer reports the job, or a peer message waits for its wake turn. Wakes
 		// parked under a wake hold or pooled contract belong to a later run, not this one:
@@ -4524,8 +4535,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.yieldQueue.hasDeliverable(LAUNCH_COMPLETION_MESSAGE_TYPE) ||
 			this.#irc.hasWakeable() ||
 			this.#ircWakesAwaitingCompaction > 0;
-		if (jobs.size === 0 && agents.length === 0 && !queued) return undefined;
-		return { jobs: [...jobs], agents, queued };
+		if (jobs.length === 0 && agents.length === 0 && !queued) return undefined;
+		return { jobs, agents, queued };
 	}
 
 	/**
@@ -4544,7 +4555,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * it through the registry to tell whether their answer can still come.
 	 */
 	get hasPendingWake(): boolean {
-		return this.isStreaming || this.#postPromptTasks.size > 0 || this.hasWakeAfterTurn();
+		return this.isStreaming || this.#postPromptTasks.size > 0 || this.#hasWakeAfterTurn(true);
 	}
 
 	/**
@@ -4554,18 +4565,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 * before this agent acts. Without one, the agent stays idle once its turn ends until messaged.
 	 */
 	hasWakeAfterTurn(): boolean {
+		return this.#hasWakeAfterTurn(false);
+	}
+
+	#hasWakeAfterTurn(cached: boolean): boolean {
 		if (this.agent.hasQueuedMessages() || this.#irc.hasPending()) return true;
 		if (this.#evalToolSession && hasLiveOwnedService(this.#evalToolSession)) return true;
-		const sources = this.#wakeSources();
+		if (this.#agentInitiatedTurnsSuppressed()) return false;
+		const wake = this.#ownerWake(cached);
+		const sources = this.#wakeSourcesOf(wake);
 		if (!sources) return false;
-		if (sources.queued || sources.agents.length > 0) return true;
-		const manager = this.#asyncJobManager;
-		const registry = this.#agentRegistry;
-		const agentId = this.#agentId;
-		return sources.jobs.some(id => {
-			const jobAgent = manager?.getJob(id)?.agentId;
-			return !jobAgent || !registry || !agentId || !registry.awaits.blocksOn(jobAgent, agentId, 0);
-		});
+		return sources.queued || sources.agents.length > 0 || wake.jobsWake;
 	}
 
 	/**
@@ -4926,6 +4936,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Emit an event to all listeners */
 	#emit(event: AgentSessionEvent): void {
+		this.#invalidateOwnerWake();
 		// Listener array is copy-on-write (see `subscribe`), so iterating the
 		// current array is safe against (un)subscribes made by a listener.
 		for (const l of this.#eventListeners) {
@@ -4949,6 +4960,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#emitRunState(state: "running" | "idle"): void {
+		this.#invalidateOwnerWake();
 		if (state === "idle") this.#runStartedAt = undefined;
 		else this.#runStartedAt ??= Date.now();
 		for (const listener of this.#runStateListeners) {
@@ -16411,6 +16423,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	#notifyWakeState(): void {
+		this.#invalidateOwnerWake();
 		for (const listener of this.#wakeStateListeners) listener();
 		this.#scheduleRunCheck();
 	}
