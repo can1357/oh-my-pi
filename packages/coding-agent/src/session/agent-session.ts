@@ -367,6 +367,7 @@ import {
 } from "../utils/title-card";
 import { generateSessionTitle, nerdGlyphsActive } from "../utils/title-generator";
 import { buildNamedToolChoice, isToolChoiceActive } from "../utils/tool-choice";
+import type { PreciseModeState } from "../precise/state";
 import type { VibeModeState } from "../vibe/state";
 import type { AgentSessionEvent, AgentSessionEventListener, WakeSources } from "./agent-session-events";
 import {
@@ -728,7 +729,8 @@ import {
 import { cfgInterruptMode } from "../modes/settings";
 import { cfgFollowUpMode } from "../modes/settings";
 import { cfgSteeringMode } from "../modes/settings";
-import { cfgDisabledProviders, cfgModelRoles } from "../config/model-settings";
+import { cfgDisabledProviders, cfgModelRoles, type SessionModelPreset } from "../config/model-settings";
+import { sameSessionModelPreset } from "../config/model-presets";
 import { cfgEvalJs, cfgEvalPy, cfgEvalToolsEnabled, cfgEvalWorkpoolFreshAgents } from "../eval/settings";
 import { cfgExtensions, type SkillsSettings } from "../extensibility/settings";
 import {
@@ -1416,6 +1418,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#experimentalContextNotesReminder: { prompt: string; generation: number } | undefined;
 	#planModeState: PlanModeState | undefined;
 	#vibeModeState: VibeModeState | undefined;
+	#preciseModeState: PreciseModeState | undefined;
 	#goalModeState: GoalModeState | undefined;
 	#goalRuntime: GoalRuntime;
 	readonly #advisors: SessionAdvisors;
@@ -2976,6 +2979,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#maintenance.runAutoCompaction(reason, willRetry, options),
 			shakeForRequestBodyReadTimeout: generation => this.#maintenance.shakeForRequestBodyReadTimeout(generation),
 			withBashBranchTransition: operation => this.#bash.withBranchTransition(operation),
+			preciseModeEnabled: () => this.#preciseModeState?.enabled === true,
+			agentKind: () => this.#agentKind,
+			hasQueuedMessages: () => this.agent.hasQueuedMessages() || this.#pendingNextTurnMessages.length > 0,
+			runEphemeralTurn: args => this.runEphemeralTurn(args),
+			ephemeralMaxTokensPreservesRequest: () => this.ephemeralMaxTokensPreservesRequest(),
+			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
 		};
 		this.#fallbackChainValidationDeferred = config.deferRetryFallbackValidation === true;
 		this.#recovery = new TurnRecovery(recoveryHost, {
@@ -3806,6 +3815,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// Re-evaluate append-only context mode when the setting changes at runtime.
 		cfgProviderAppendOnlyContext.listen(this, () => this.#syncAppendOnlyContext(this.model));
 		cfgModelRoles.listen(this, () => this.#advisors.reconcileModelRoles());
+		// A role or thinking edit `/settings` or `cfg://` made to this session's preset: record it for a resume.
+		this.addDisposer(this.settings.onSessionModelPresetEdit(() => this.#recordModelPreset()));
 		// Re-derive the active model's effective context window when the
 		// extended-context setting flips at runtime, or a per-model compaction
 		// point moves past (or back inside) a standard window or is switched on/off: the registry
@@ -6438,6 +6449,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// hidden retry while #ttsrAbortPending is still true.
 			if (msg.stopReason === "aborted") {
 				this.#recovery.resolveRetry();
+				this.#recovery.resetPreciseCorrectionCount();
 				this.#resetSessionStopContinuationState();
 				endLoop(ttsrAbortPendingAtAgentEnd ? { continuing: true } : undefined);
 				return;
@@ -6586,6 +6598,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// actually ends the run (the todo reminder above defers the same way).
 			if (this.#wakeSources()) {
 				endLoop();
+				return;
+			}
+			if (
+				msg.stopReason === "stop" &&
+				emptyOutputRecovery !== "terminal" &&
+				(await this.#recovery.handlePreciseModeStop(msg))
+			) {
+				maintenanceRoute("precise-mode-handled");
+				endLoop({ continuing: true });
 				return;
 			}
 			const sessionStopWillContinue = await this.#emitSessionStopEvent(activeMessages, msg);
@@ -9210,6 +9231,14 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#memory.endLocalMemoryStartup(signal);
 	}
 
+	/**
+	 * Runs the session's initial memory backend start, called once by `createAgentSession`.
+	 * Prompts and disposal wait for it, so a first prompt sent right away still gets recall.
+	 */
+	startMemoryBackend(start: () => Promise<void>): Promise<void> {
+		return this.#memory.start(start);
+	}
+
 	/** Apply the backend; cwd rebinding can skip Mnemopi auto-retention while still draining writes. */
 	applyMemoryBackend(options: { retainMnemopi?: boolean } = {}): Promise<void> {
 		if (!this.memoryEnabled) return Promise.resolve();
@@ -9850,6 +9879,17 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#vibeModeState = state;
 		if (state?.enabled) return;
 		this.#dropModeContext(VIBE_MODE_CONTEXT_MESSAGE_TYPE, "vibe-mode-exit");
+	}
+
+	/** Current `/precise` mode state for this session, when enabled. */
+	getPreciseModeState(): PreciseModeState | undefined {
+		return this.#preciseModeState;
+	}
+
+	/** Enable or disable `/precise` mode on this session, resetting any in-flight correction count on exit. */
+	setPreciseModeState(state: PreciseModeState | undefined): void {
+		this.#preciseModeState = state;
+		if (!state?.enabled) this.#recovery.resetPreciseCorrectionCount();
 	}
 
 	/**
@@ -14612,6 +14652,21 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	/**
+	 * Record the live model preset when the session file's active branch holds another one. Being on
+	 * none is recorded once the branch has recorded a preset, or with `left` (the session left its
+	 * preset), so a resume does not put it on the configured default.
+	 */
+	#recordModelPreset(left = false): void {
+		if (this.#agentKind !== "main") return;
+		const preset = this.settings.sessionModelPreset;
+		const recorded = this.sessionManager.getModelPreset();
+		// Never recording a preset and recording none differ: only the latter keeps a resume off the default.
+		const recordNone = left && recorded === undefined;
+		if (sameSessionModelPreset(preset, recorded) && !recordNone) return;
+		this.sessionManager.appendModelPreset(preset ?? null);
+	}
+
+	/**
 	 * Start a new session, optionally with initial messages and parent tracking.
 	 * Clears all messages and starts a new session.
 	 * Listeners are preserved and will continue receiving events.
@@ -14731,6 +14786,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 			this.sessionManager.appendThinkingLevelChange(this.thinkingLevel, this.configuredThinkingLevel());
 			this.sessionManager.appendServiceTierChange(this.#models.serviceTierEntry());
+			this.#recordModelPreset();
 
 			this.#todo.resetCycle();
 			this.#scheduledPrompts.reload();
@@ -15184,6 +15240,15 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	/** Lists available models after applying the configured enabled-model filter; see {@link ModelControls.getAvailableModels}. */
 	getAvailableModels(roleLookup?: ModelRoleLookup): Model[] {
 		return this.#models.getAvailableModels(roleLookup);
+	}
+
+	/**
+	 * Put this session on a model preset, with role edits of its own or none, and record it in the
+	 * session file, so a resume restores it.
+	 */
+	setModelPreset(preset: SessionModelPreset | undefined): void {
+		this.settings.setSessionModelPreset(preset);
+		this.#recordModelPreset(preset === undefined);
 	}
 
 	/** Selects the session thinking level and optionally persists it as the default. */
@@ -15641,6 +15706,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.sessionManager.branchWithSummary(null, report, { startedAt: checkpointState.startedAt });
 			}
 		});
+		// The cut branch may hold the live preset's entry: record it where the session now continues.
+		this.#recordModelPreset();
 
 		const rewoundAt = new Date().toISOString();
 		const details = { report, startedAt: checkpointState.startedAt, rewoundAt };
@@ -16785,6 +16852,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousAutoThinking = this.isAutoThinking;
 		const previousAutoResolvedLevel = this.autoResolvedThinkingLevel();
 		const previousServiceTierByFamily = this.serviceTierByFamily;
+		const previousModelPreset = this.settings.sessionModelPreset;
 		const previousTools = [...this.agent.state.tools];
 		const previousBaseSystemPrompt = this.#tools.baseSystemPrompt;
 		const previousSystemPromptSources = this.#tools.systemPromptSources;
@@ -16869,6 +16937,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			this.#syncAgentSessionId(undefined, false);
 			this.#memory.rekeyForCurrentSessionId();
 
+			// The target's own model preset decides its roles; one recorded before presets keeps the live one.
+			if (this.#agentKind === "main") {
+				const recorded = this.sessionManager.getModelPreset();
+				this.settings.setSessionModelPreset(recorded === undefined ? previousModelPreset : (recorded ?? undefined));
+			}
 			let sessionContext = this.buildDisplaySessionContext();
 			// Resolve the target's model before announcing the switch, so an
 			// unrestorable one rolls back before any hook sees the target session.
@@ -17063,6 +17136,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				this.#recordActivation();
 				this.#releasePersistedBrowserTabs();
 			}
+			this.#recordModelPreset();
 			// Last, after every step that can throw (`onModelFallback` included): a throw before this
 			// point rolls back in the catch below, which restores the outgoing claim.
 			if (claimTaken) this.sessionManager.commitSessionClaim(previousSessionClaim);
@@ -17128,6 +17202,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			}
 			this.#models.restoreThinkingSnapshot(previousThinkingLevel, previousAutoThinking, previousAutoResolvedLevel);
 			this.#models.restoreServiceTiers(previousServiceTierByFamily);
+			if (this.settings.sessionModelPreset !== previousModelPreset) {
+				this.settings.setSessionModelPreset(previousModelPreset);
+			}
 			if (modelRolledBack) {
 				this.#emit({ type: "model_changed" });
 			}
@@ -17332,6 +17409,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				}
 				await this.#secrets.load(this.sessionManager.getBranch(), this.#obfuscator?.getNamedSecrets());
 				this.#recordActivation();
+				this.#recordModelPreset();
 				this.#bash.markSessionTransition(bashTransition);
 				this.#advisors.clearCost();
 				sessionTransitioned = true;
@@ -17850,6 +17928,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} finally {
 			this.#bash.finishSessionTransition(bashTransition, branchTransitioned);
 		}
+		// The live preset stays across the move: record it where the branch now continues, so a resume restores it.
+		this.#recordModelPreset();
 
 		// Update agent state — build display context to populate agent messages.
 		const stateContext = this.sessionManager.buildSessionContext({

@@ -26,7 +26,7 @@ import {
 	pythonExecutionToText,
 } from "./messages";
 import { ANONYMIZED_REVIEW_NOTE } from "./session-anonymizer";
-import { compactionLabel, IDLE_COMPACTION_MARKER_MESSAGE_TYPE } from "./compaction/labels";
+import { compactionLabel, compactionSummaryLabel, IDLE_COMPACTION_MARKER_MESSAGE_TYPE } from "./compaction/labels";
 import { compactionMarkerLabel } from "./compaction/transcript-label";
 import { portableCompactionSymbols } from "./compaction/portable-symbols";
 
@@ -295,9 +295,7 @@ function appendMarkdownTranscript(lines: string[], messages: readonly AgentMessa
 			lines.push("\n");
 		} else if (msg.role === "compactionSummary") {
 			const compactMsg = msg as CompactionSummaryMessage;
-			lines.push(
-				`## ${compactionLabel(compactMsg.method, "done", portableCompactionSymbols)}${headingStamp(msg)}\n`,
-			);
+			lines.push(`## ${compactionSummaryLabel(compactMsg, portableCompactionSymbols)}${headingStamp(msg)}\n`);
 			lines.push(`(${compactMsg.tokensBefore} tokens before compaction)\n`);
 			lines.push(compactMsg.summary);
 			lines.push("\n");

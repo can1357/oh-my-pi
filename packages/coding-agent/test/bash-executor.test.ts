@@ -324,6 +324,30 @@ describe("executeBash", () => {
 		expect(result.output).not.toContain("\x1bP");
 	});
 
+	it("keeps binary output that contains graphics introducers as text, without phantom images", async () => {
+		// A binary dump (e.g. a PNG written to stdout) contains `ESC P … q` and `ESC _ G`
+		// with non-ASCII bytes before the next ST; the Sixel decoder turned such bodies into images.
+		const binPath = path.join(tempDir, "dump.bin");
+		const ascii = (text: string) => [...text].map(char => char.charCodeAt(0));
+		await Bun.write(
+			binPath,
+			new Uint8Array([
+				...ascii("before\x1bP1q"),
+				0xff,
+				0xfe,
+				...ascii("~~~~~~\x1b\\middle\x1b_Ga=T,f=100;"),
+				0x80,
+				...ascii("AAAA\x1b\\after"),
+			]),
+		);
+		const result = await run(`cat ${shellQuote(binPath)}`);
+		expect(result.images).toBeUndefined();
+		expect(savedImagePaths(result.output)).toEqual([]);
+		expect(result.output).toContain("before");
+		expect(result.output).toContain("middle");
+		expect(result.output).toContain("after");
+	});
+
 	it("keeps images emitted before a timeout", async () => {
 		const frame = await encodeTerminalImage(IMAGE);
 		// The deadline must land after the image is out, even when a loaded runner is slow to start the shell.
