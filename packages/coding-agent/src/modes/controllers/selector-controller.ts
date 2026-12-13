@@ -2409,6 +2409,8 @@ export class SelectorController {
 		await this.ctx.prepareSessionSwitch();
 		// AgentSession owns the transaction. It restores the complete source state
 		// if applying the target project's cwd fails, including in-memory sessions.
+		// The active persona is restored automatically via the resolvePersona
+		// callback configured in sdk.ts; no additional persona discovery needed here.
 		let modelFallbackWarning: string | undefined;
 		// The warning of the last cwd application, which names where the session ends up. Shown after the
 		// re-render below, which would clear it; a switch that does not commit renders nothing more, so a
@@ -2448,7 +2450,6 @@ export class SelectorController {
 		const directoryUnavailable =
 			recordedCwd !== undefined && normalizePathForComparison(recordedCwd) !== normalizePathForComparison(newCwd);
 		this.#refreshSessionTerminalTitle();
-		this.ctx.updateEditorBorderColor();
 
 		// Clear and re-render the chat
 		await this.ctx.renderInitialMessages({ clearTerminalHistory: true });

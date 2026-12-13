@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -13,6 +13,7 @@ import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-sessi
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { VIBE_MODE_CONTEXT_MESSAGE_TYPE } from "@oh-my-pi/pi-coding-agent/session/transcript/messages";
+import * as discovery from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { removeSyncWithRetries, Snowflake } from "@oh-my-pi/pi-utils";
 import { getTestModel } from "./helpers/model-fixtures";
 
@@ -254,7 +255,17 @@ describe("AgentSession OpenAI Responses replay boundaries", () => {
 		if (registryDir) removeSyncWithRetries(registryDir);
 	});
 
+	beforeEach(() => {
+		// createSessionHarness drives createAgentSession's real startup persona-loading
+		// path (added for the primary-persona-at-startup feature). Without stubbing
+		// discoverAgents, it reads the developer's real ~/.omp/agent/agents/*.md files
+		// and silently overrides the model these tests assert on. Force "no agents
+		// found" so startup never loads a persona.
+		vi.spyOn(discovery, "discoverAgents").mockResolvedValue({ agents: [], projectAgentsDir: null });
+	});
+
 	afterEach(async () => {
+		vi.restoreAllMocks();
 		for (const session of sessions.splice(0)) await session.dispose();
 		for (const dir of tempDirs.splice(0)) if (fs.existsSync(dir)) removeSyncWithRetries(dir);
 	});

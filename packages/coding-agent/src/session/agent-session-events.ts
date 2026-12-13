@@ -5,6 +5,7 @@ import type { Rule } from "../capability/rule";
 import type { RetryErrorUpdate } from "../extensibility/shared-events";
 import type { Goal } from "../tools/details/goal";
 import type { GoalModeState } from "../goals/state";
+import type { AgentSource } from "../task/task-details";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { TodoItem } from "../tools/details/todo";
 import type { CustomMessage } from "./messages";
@@ -117,6 +118,7 @@ export type AgentSessionEvent =
 			resolved?: Effort;
 	  }
 	| { type: "goal_updated"; goal: Goal | null; state?: GoalModeState }
+	| { type: "persona_changed"; personaName: string | null; source?: AgentSource }
 	// Coalesced snapshot of the displayable steering/follow-up queue: emitted
 	// whenever it differs from the last `queue_update` (enqueue, remove,
 	// clear/restore, the transcript recording delivered input, live-steering

@@ -97,6 +97,8 @@ export function hotkeyGroups(keybindings: KeybindingsManager): HotkeyGroup[] {
 				},
 				{ keys: [act("app.transcript.search")], action: "Find text in the fullscreen transcript" },
 				{ keys: [act("app.transcript.copySelection")], action: "Copy selected fullscreen transcript text" },
+				{ keys: [act("app.persona.cycleForward")], action: "Cycle persona forward" },
+				{ keys: [act("app.persona.cycleBackward")], action: "Cycle persona backward" },
 				{ keys: [act("app.thinking.cycle")], action: "Cycle thinking level" },
 				{ keys: [act("app.model.cycleForward")], action: "Cycle role models (slow/default/smol)" },
 				{ keys: [act("app.model.cycleBackward")], action: "Cycle role models (backward)" },

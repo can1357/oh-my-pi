@@ -24,7 +24,6 @@ import type { postmortem } from "@oh-my-pi/pi-utils";
 import type { AdvisorConfig } from "../advisor/advisor-config-types";
 import type { AsyncJob, AsyncJobDeliveryState, AsyncJobManager, AsyncJobManagerApi } from "../async";
 import type { EffectiveExtensionRoots } from "../capability/types";
-import type { AgentDefinition } from "../task/types";
 import type { AgentRegistryApi } from "../registry/agent-registry";
 import type { SessionAccountPoolScope } from "../config/account-pools";
 import type { ModelRegistry } from "../config/model-registry";
@@ -46,6 +45,7 @@ import type { MCPEvalNamespaceCatalog } from "../mcp/eval-namespaces";
 import type { Skill, SkillWarning } from "../extensibility/skills";
 import type { FileSlashCommand } from "../extensibility/slash-commands";
 import type { SecretObfuscator } from "../secrets/obfuscator";
+import type { AgentDefinition, PersonaStamp } from "../task/types";
 import type { SessionSecrets } from "../secrets/session-secrets";
 import type { ImageDescriptions } from "../utils/image-vision-fallback";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
@@ -483,6 +483,14 @@ export interface AgentSessionConfig {
 	advisorMemoryPrompt?: string;
 	/** Advisors discovered from WATCHDOG.yml. */
 	advisorConfigs?: AdvisorConfig[];
+	/**
+	 * Optional resolver called by switchSession() after loading a session to restore the
+	 * active persona. Receives the last persisted persona name (from getLastAgentName())
+	 * and the session's cwd; must return the AgentDefinition to apply (or null for none).
+	 * When absent, switchSession() leaves the active persona unchanged — callers must
+	 * handle restoration themselves or accept the stale persona.
+	 */
+	resolvePersona?: (name: PersonaStamp, cwd: string) => Promise<AgentDefinition | null>;
 	/** Config problems collected during WATCHDOG.yml discovery. */
 	advisorConfigWarnings?: string[];
 	/** User configuration directory used to rediscover the advisor roster. */

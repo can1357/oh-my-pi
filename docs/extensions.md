@@ -485,6 +485,7 @@ Handlers and tool `execute` receive `ctx` with:
    ```
 
 - `getSystemPrompt()`
+- `activePersonaName`: `string | null` — live getter; each access reads the session's current persona (the active `mode: primary` agent's name, or `null` when none is active) rather than a snapshot taken when `ctx` was created
 - `skills` — the session's skills, read-only and live (reflects skill reloads and re-pointing); skills hidden from the listing are included
 - `hideSkill(name)` / `unhideSkill(name)` — hide a skill (exact name) from the system prompt's `<skills>` listing and from the skill notices, for this session only (never persisted). A hidden skill stays loadable: `/skill:<name>` and `skill://<name>` keep working. Subagents spawned afterwards see it hidden too. Before the first message the system prompt is rebuilt at once; mid-session the prompt stays byte-stable (provider cache intact) until its next rebuild, and a skill shown again is announced by the skill notice
 - `isProjectTrusted()` — always `true`; OMP does not ask for per-directory trust before loading project inputs

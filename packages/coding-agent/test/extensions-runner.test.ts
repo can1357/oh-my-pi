@@ -74,6 +74,7 @@ interface RunnerOptions {
 	settings?: Settings;
 	sessionManager?: SessionManager;
 	memory?: () => MemoryRuntimeContext | undefined;
+	activePersona?: () => string | null;
 }
 
 const collectErrors = (runner: ExtensionRunner): ExtensionError[] => {
@@ -277,6 +278,7 @@ describe("ExtensionRunner", () => {
 			modelRegistry,
 			options.memory,
 			options.settings,
+			options.activePersona,
 		);
 
 	/** Writes `files` into the discovered extensions dir (loaded in name order) and builds a runner over them. */
@@ -286,6 +288,22 @@ describe("ExtensionRunner", () => {
 		const runner = makeRunner(loaded, options);
 		return { runner, loaded, errors: collectErrors(runner) };
 	};
+
+	it("createCommandContext().activePersonaName is a live getter, not a snapshot (switch-then-read)", async () => {
+		let currentPersona: string | null = "alpha";
+		const { runner } = await setup({}, { activePersona: () => currentPersona });
+
+		// Capture the context ONCE — mirroring a command handler that reads
+		// ctx.activePersonaName again after awaiting switchSession()/newSession()/
+		// branch()/navigateTree() on that SAME captured object, not a fresh call.
+		const ctx = runner.createCommandContext();
+		expect(ctx.activePersonaName).toBe("alpha");
+
+		// Simulate a persona switch happening during the handler's lifetime.
+		currentPersona = "beta";
+
+		expect(ctx.activePersonaName).toBe("beta");
+	});
 
 	const bareRunner = (extensions: Extension[] = []) =>
 		new ExtensionRunner(extensions, new ExtensionRuntime(), tempDir.path(), sessionManager, modelRegistry);

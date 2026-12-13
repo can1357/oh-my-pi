@@ -687,6 +687,10 @@ export class EventController {
 				if (this.ctx.streaming && this.ctx.streamingMessage) this.#streamingReveal.resyncVisibility();
 			},
 			goal_updated: async () => {},
+			persona_changed: async () => {
+				this.ctx.updateEditorBorderColor();
+				this.ctx.statusLine.refresh();
+			},
 			// The pending-messages bar mirrors the queue snapshot this event carries.
 			// Refreshing only at the TUI's own call sites left pills of messages the
 			// agent drained by itself (live steering, a queued batch it delivered)
@@ -1287,7 +1291,11 @@ export class EventController {
 		// Events already queued behind an in-flight handler when focus swaps the subscription
 		// away belong to the old view: the dead subscription drops them instead of drawing them.
 		const subscription = { live: true };
-		const unsubscribe = session.subscribe(event => this.dispatchSessionEvent(event, subscription));
+		// Startup notices (e.g. a persona model/--agent fallback) are emitted during
+		// session creation, before this subscriber exists; replay them so they render.
+		const unsubscribe = session.subscribe(event => this.dispatchSessionEvent(event, subscription), {
+			replayStartupNotices: true,
+		});
 		this.ctx.unsubscribe = () => {
 			subscription.live = false;
 			unsubscribe();

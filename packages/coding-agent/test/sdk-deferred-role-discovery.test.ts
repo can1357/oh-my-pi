@@ -1,8 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it } from "bun:test";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs";
 import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { CreateAgentSessionOptions, ExtensionFactory } from "@oh-my-pi/pi-coding-agent/sdk";
+import * as discovery from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 const ENV_KEYS = ["LM_STUDIO_BASE_URL", "OLLAMA_BASE_URL", "OLLAMA_HOST", "OLLAMA_CONTEXT_LENGTH"] as const;
@@ -94,8 +95,11 @@ describe("startup role resolution against providers outside the startup catalog"
 	let kit: LeanSessionKit | undefined;
 	beforeEach(() => {
 		for (const key of ENV_KEYS) delete Bun.env[key];
+		// Startup persona loading must not read the developer's real agent definitions.
+		vi.spyOn(discovery, "discoverAgents").mockResolvedValue({ agents: [], projectAgentsDir: null });
 	});
 	afterEach(async () => {
+		vi.restoreAllMocks();
 		for (const [key, value] of savedEnv) {
 			if (value === undefined) delete Bun.env[key];
 			else Bun.env[key] = value;

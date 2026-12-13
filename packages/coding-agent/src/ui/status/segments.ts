@@ -844,6 +844,11 @@ export function segmentView(
 		}
 		case "usage":
 			return usageSeg(input);
+		case "agent_persona": {
+			const name = facts.persona ? sanitizeStatusText(facts.persona) : "";
+			if (!name) return null;
+			return view(input, [span(name, "statusLineModel")], [{ t: `(${name})`, s: "statusLineModel" }]);
+		}
 		case "collab": {
 			const collab = facts.collab;
 			if (!collab) return null;

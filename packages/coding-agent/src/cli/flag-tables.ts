@@ -40,6 +40,7 @@ export interface OptionalFlagConfig {
 /** Plain string flags and the `Args` field each sets. */
 const STRING_FIELDS = {
 	"--cwd": "cwd",
+	"--agent": "agent",
 	"--fork": "fork",
 	"--provider": "provider",
 	"--model": "model",

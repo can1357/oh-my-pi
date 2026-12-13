@@ -135,24 +135,27 @@ async function loadAgentsFromDir(
  * installed npm/link plugins, Claude marketplace plugin agents (project scope
  * before user), then bundled.
  * @param cwd - Current working directory for project agent discovery
- * @param home - Home directory for user and marketplace discovery
+ * @param home - Home directory for marketplace/extension-root discovery
  * @param extensionRoots - Session-local extension roots (explicit + mode + configured)
  * @param sources - Provider switches captured by the caller when keying a shared scan
+ * @param agentDir - Effective agent config directory for user-level `agents/` discovery (default: getAgentDir())
  */
 export async function discoverAgents(
 	cwd: string,
 	home: string = os.homedir(),
 	extensionRoots?: EffectiveExtensionRoots,
 	sources = getAgentDiscoverySources(),
+	agentDir: string = getAgentDir(),
 ): Promise<DiscoveryResult> {
 	const resolvedCwd = path.resolve(cwd);
 
-	const agentDir = getAgentDir();
 	const cache = createAgentFileCache(isBunTestRuntime() ? undefined : getTaskAgentsCachePath(agentDir));
 
 	const project = findAllNearestProjectConfigDirs("agents", resolvedCwd)[0];
 	const nativeDirs: AgentDirectory[] = [];
 	if (project) nativeDirs.push({ dir: project.path, source: "project" });
+	// User-level agents dir is resolved directly from the caller's agentDir
+	// (default: getAgentDir()) so sessions configured with a custom agentDir stay isolated.
 	nativeDirs.push({ dir: path.resolve(agentDir, "agents"), source: "user" });
 	const load = (dir: AgentDirectory) => loadAgentsFromDir(dir, cache);
 

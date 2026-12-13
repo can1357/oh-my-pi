@@ -191,6 +191,7 @@ const sessionEventTypes: Record<WireSessionEvent["type"], true> = {
 	notice: true,
 	thinking_level_changed: true,
 	goal_updated: true,
+	persona_changed: true,
 	queue_update: true,
 };
 

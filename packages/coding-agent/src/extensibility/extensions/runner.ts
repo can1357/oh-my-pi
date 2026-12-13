@@ -694,6 +694,7 @@ export class ExtensionRunner {
 	#sessionModes?: ExtensionContextActions["sessionModes"];
 	#keybindings?: ExtensionContextActions["keybindings"];
 	#getMemoryFn?: () => MemoryRuntimeContext | undefined;
+	#getActivePersonaNameFn: () => string | null = () => null;
 	#createAnnotations?: ExtensionAnnotationsFactory;
 	#commandDiagnostics: Array<{ type: string; message: string; path: string }> = [];
 	/** Link schemes already reported as claimed by more than one extension. */
@@ -964,6 +965,7 @@ export class ExtensionRunner {
 		private readonly modelRegistry: ModelRegistry,
 		getMemory?: () => MemoryRuntimeContext | undefined,
 		private readonly settings?: Settings,
+		getActivePersonaName?: () => string | null,
 		private readonly localProtocolOptions?: LocalProtocolOptions,
 		/** The owning session's async jobs; absent outside a session. */
 		asyncJobs?: ExtensionAsyncJobAccess,
@@ -974,6 +976,7 @@ export class ExtensionRunner {
 	) {
 		this.#uiContext = noOpUIContext;
 		this.#getMemoryFn = getMemory;
+		this.#getActivePersonaNameFn = getActivePersonaName ?? (() => null);
 		this.#createAnnotations = createAnnotations;
 		this.#asyncJobs = asyncJobs;
 		this.runtime.getShortcutConflict = (shortcut, extensionPath) => this.getShortcutConflict(shortcut, extensionPath);
@@ -2168,6 +2171,7 @@ export class ExtensionRunner {
 		agent: ExtensionAgentIdentity = this.agent,
 	): ExtensionContext {
 		const getModel = model ? () => model : this.#getModel;
+		const getActivePersonaName = () => this.#getActivePersonaNameFn();
 		const runEphemeralTurn = this.#runEphemeralTurnFn;
 		const createAnnotations = this.#createAnnotations;
 		const sendUserMessage = (text: string, options?: SendUserMessageOptions): void => {
@@ -2218,6 +2222,9 @@ export class ExtensionRunner {
 				return agent.kind === "sub" ? undefined : getSessionModes();
 			},
 			getSystemPrompt: () => this.#getSystemPromptFn(),
+			get activePersonaName() {
+				return getActivePersonaName();
+			},
 			// Live: the session's list after a reload or re-point.
 			get skills() {
 				return getSkills();
@@ -2340,8 +2347,13 @@ export class ExtensionRunner {
 	/** Build the context for a command or shortcut, attributing widgets when it has an extension owner. */
 	createCommandContext(extensionPath?: string): ExtensionCommandContext {
 		const getSkills = () => this.#skillsView();
+		const getActivePersonaName = () => this.#getActivePersonaNameFn();
 		return {
 			...this.createContext(),
+			// The spread copied a snapshot; keep the persona live.
+			get activePersonaName() {
+				return getActivePersonaName();
+			},
 			// The spread copied a snapshot; keep the list live across `reload()`.
 			get skills() {
 				return getSkills();

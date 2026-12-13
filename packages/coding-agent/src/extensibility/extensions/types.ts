@@ -1102,6 +1102,8 @@ export interface ExtensionContext {
 	isProjectTrusted(): boolean;
 	/** Get the current effective system prompt. */
 	getSystemPrompt(): string[];
+	/** Name of the currently active primary persona, or null if no persona is loaded. Set via Tab-cycle or --agent flag. */
+	activePersonaName: string | null;
 	/**
 	 * The session's skills, read-only and live: reflects reloads and re-pointing. Skills hidden from
 	 * the listing (frontmatter `hide`, `skills.manualSkills`, {@link hideSkill}) are included.

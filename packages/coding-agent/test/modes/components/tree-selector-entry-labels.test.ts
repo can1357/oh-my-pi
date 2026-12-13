@@ -16,6 +16,7 @@ function bookkeepingChain(): { root: SessionTreeNode; leaf: SessionTreeNode } {
 		{ type: "title_change", title: "fork cleanup", source: "user" },
 		{ type: "credential_pin", provider: "anthropic", hash: "abc123" },
 		{ type: "mode_change", mode: "plan" },
+		{ type: "persona_change", personaName: "reviewer" },
 		{ type: "service_tier_change", serviceTier: { claude: "priority" } },
 		{ type: "service_tier_change", serviceTier: null },
 		{ type: "ttsr_injection", injectedRules: ["prefer-bun"] },
@@ -83,6 +84,7 @@ describe("tree selector entry labels", () => {
 			"[title: fork cleanup]",
 			"[credential pin: anthropic]",
 			"[mode: plan]",
+			"[persona: reviewer]",
 			"[service tier: claude:priority]",
 			// A cleared tier is a real transition, so it says so rather than "null".
 			"[service tier: (default)]",
@@ -100,6 +102,7 @@ describe("tree selector entry labels", () => {
 		["fork", "[title: fork cleanup]"],
 		["anthropic", "[credential pin: anthropic]"],
 		["priority", "[service tier: claude:priority]"],
+		["reviewer", "[persona: reviewer]"],
 	])("searches bookkeeping entries by their rendered content (%s)", (query, expected) => {
 		expect(visibleRows("alt+a", query)).toContain(expected);
 	});
@@ -111,6 +114,7 @@ describe("tree selector entry labels", () => {
 			"[title:",
 			"[credential pin:",
 			"[mode:",
+			"[persona:",
 			"[service tier:",
 			"[ttsr",
 			"[reset",

@@ -40,6 +40,7 @@ export interface Args extends TableFlagFields {
 	/** `--restore`: resume the session {@link resume} names, then go on with what its last process left unfinished. */
 	restore?: boolean;
 	mode?: Mode;
+	agent?: string;
 	/** Collab link to join at startup (set by the `join` subcommand; no CLI flag). */
 	join?: string;
 	models?: string[];

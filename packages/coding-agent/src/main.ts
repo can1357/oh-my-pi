@@ -1796,6 +1796,11 @@ export async function buildSessionOptions(
 		if (cliExtensionPaths.length > 0) options.additionalExtensionPaths = cliExtensionPaths;
 		if (parsed.noExtensions) options.disableExtensionDiscovery = true;
 	}
+
+	if (parsed.agent) {
+		options.initialAgentName = parsed.agent;
+	}
+
 	return options;
 }
 

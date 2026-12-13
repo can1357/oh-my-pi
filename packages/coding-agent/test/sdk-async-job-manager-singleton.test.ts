@@ -1,9 +1,10 @@
-import { afterAll, afterEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 import { type } from "@oh-my-pi/omptype";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionFactory } from "@oh-my-pi/pi-coding-agent/sdk";
 import type { AsyncJobSnapshot } from "@oh-my-pi/pi-coding-agent/session/agent-session";
+import * as discovery from "@oh-my-pi/pi-coding-agent/task/discovery";
 import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 describe("AsyncJobManager ownership across concurrent top-level sessions", () => {
@@ -11,7 +12,12 @@ describe("AsyncJobManager ownership across concurrent top-level sessions", () =>
 	const kit = new LeanSessionKit("pi-sdk-async-singleton-");
 	const spawn = (extensions: ExtensionFactory[] = []) => kit.start({ settings: Settings.isolated(), extensions });
 
+	beforeEach(() => {
+		vi.spyOn(discovery, "discoverAgents").mockResolvedValue({ agents: [], projectAgentsDir: null });
+	});
+
 	afterEach(async () => {
+		vi.restoreAllMocks();
 		await kit.disposeSessions();
 		AsyncJobManager.resetForTests();
 	});

@@ -776,6 +776,7 @@ export class SessionStatusLine implements StatusLineModel {
 			...(modes.pinned ? { pinned: true } : {}),
 			...(this.#focusedAgentId ? { focusedAgentId: this.#focusedAgentId } : {}),
 			...(getActiveProfile() ? { profile: getActiveProfile() } : {}),
+			...(session.activePersonaName ? { persona: session.activePersonaName } : {}),
 			usage: {
 				input: stats.input,
 				output: stats.output,

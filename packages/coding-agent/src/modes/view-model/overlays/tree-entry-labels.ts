@@ -302,6 +302,9 @@ export function entrySearchText(entry: { readonly type: string }, label: string 
 		case "mode_change":
 			parts.push("mode", String(record.mode));
 			break;
+		case "persona_change":
+			parts.push("persona", sanitizeTreeField(String(record.personaName ?? "")));
+			break;
 		case "credential_pin":
 			parts.push("credential pin", String(record.provider));
 			break;

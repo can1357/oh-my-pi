@@ -11,6 +11,8 @@ interface AppKeybindings {
 	"app.exit": true;
 	"app.suspend": true;
 	"app.display.reset": true;
+	"app.persona.cycleForward": true;
+	"app.persona.cycleBackward": true;
 	"app.thinking.cycle": true;
 	"app.thinking.toggle": true;
 	"app.model.cycleForward": true;
@@ -112,6 +114,14 @@ export const KEYBINDINGS = {
 	"app.display.reset": {
 		defaultKeys: "alt+l",
 		description: "Reset terminal display",
+	},
+	"app.persona.cycleForward": {
+		defaultKeys: "tab",
+		description: "Cycle to next primary agent persona",
+	},
+	"app.persona.cycleBackward": {
+		defaultKeys: "ctrl+tab",
+		description: "Cycle to previous primary agent persona",
 	},
 	"app.thinking.cycle": {
 		defaultKeys: "shift+tab",

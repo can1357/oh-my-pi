@@ -55,6 +55,7 @@ export type SessionTreeEntry = { id: string; parentId: string | null } & (
 	| { type: "label"; label?: string }
 	| { type: "title_change"; title: string }
 	| { type: "mode_change"; mode: string }
+	| { type: "persona_change"; personaName: string | null }
 	| { type: string }
 );
 
@@ -118,6 +119,7 @@ const SETTINGS_ENTRIES: Readonly<Record<string, true>> = {
 	session_init: true,
 	ttsr_injection: true,
 	mode_change: true,
+	persona_change: true,
 	reset_boundary: true,
 };
 
@@ -235,6 +237,8 @@ function entryParts(entry: SessionTreeEntry, toolCalls: ReadonlyMap<string, Tree
 			return [{ t: `[title: ${normalize(String(record.title))}]`, s: "dim" }];
 		case "mode_change":
 			return [{ t: `[mode: ${String(record.mode)}]`, s: "dim" }];
+		case "persona_change":
+			return [{ t: `[persona: ${sanitizeTreeField(String(record.personaName ?? ""))}]`, s: "dim" }];
 		case "service_tier_change":
 			return [{ t: serviceTierLabel(record.serviceTier), s: "dim" }];
 		case "credential_pin":

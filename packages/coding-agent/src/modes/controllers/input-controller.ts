@@ -7,6 +7,7 @@ import type { InputEvent } from "@oh-my-pi/pi-tui/driver/index";
 import { emergencyTerminalRestore } from "@oh-my-pi/pi-tui/driver/session";
 import { currentTheme } from "@oh-my-pi/pi-tui/theme/runtime";
 import { isEnoent, logger, postmortem, sanitizeText } from "@oh-my-pi/pi-utils";
+import { getPrimaryAgents } from "../../discovery/helpers";
 import { flattenRichText, type RichText, type RichTextAtom, type RichTextPart } from "@oh-my-pi/pi-wire";
 import {
 	compactAudioAtoms,
@@ -48,6 +49,8 @@ import {
 	lookupBuiltinSlashCommand,
 } from "../../slash-commands/builtin-registry";
 import { restoreDetachedDraft } from "../../slash-commands/helpers/draft";
+import { discoverAgents } from "../../task/discovery";
+import { cfgTaskDisabledAgents } from "../../task/settings";
 import { parseSlashCommand } from "../../slash-commands/helpers/parse";
 import { parseConfiguredThinkingLevel } from "../../thinking/levels";
 import { isTinyLocalModelKey } from "../../tiny/models";
@@ -78,6 +81,7 @@ import { blobExtensionForImageMimeType } from "../../utils/image-format";
 import { ensureSupportedImageInput, ImageInputTooLargeError } from "../../utils/image-input";
 import { loadImageInput } from "../../utils/image-loading";
 import { resizeImage } from "../../utils/image-resize";
+import { sanitizeStatusText } from "../view-model/chrome/shared";
 import { type ImageAttachmentSource, tagImageAttachmentSource } from "../../utils/image-source";
 import { shortenPath, TRUNCATE_LENGTHS } from "../../utils/render-utils";
 import { resendProgramStatus } from "../../utils/run-status";
@@ -347,6 +351,20 @@ export class InputController {
 	#keyHooks: (() => void)[] = [];
 	/** Extension shortcuts by canonical key id; the composer consults them after the app bindings. */
 	#extensionShortcuts = new Map<string, () => void>();
+	#personaCycleInFlight = false;
+	// Eagerly primed (fire-and-forget) so the FIRST Tab press after startup/persona
+	// discovery already knows whether any primary agents exist, instead of only
+	// learning it after a throwaway cyclePersona() call. `undefined` = discovery
+	// hasn't resolved yet (distinct from a known-empty project): while unknown,
+	// Tab presses fall through to cyclePersona() (which does its own fresh
+	// discovery) rather than being misrouted to autocomplete before the prime
+	// settles. Kept in sync by cyclePersona() and by #refreshHasPrimaryAgents()
+	// whenever the cache reads false (e.g. an /agents-created-while-running
+	// primary is invisible until this refreshes it).
+	#hasPrimaryAgents: boolean | undefined = undefined;
+	// Prevents #refreshHasPrimaryAgents() from stacking a fresh discoverAgents()
+	// call on every Tab press while a project genuinely has zero primary agents.
+	#hasPrimaryAgentsRefreshInFlight = false;
 	/**
 	 * Settles when the latest submission (Enter or the follow-up key) has passed its input hooks.
 	 * Each submission awaits the previous one's, so queue placement follows submission order.
@@ -750,6 +768,9 @@ export class InputController {
 			this.ctx.dictationSpaceHold(composer),
 		);
 		this.registerExtensionShortcuts();
+		// Eagerly discover whether any primary agents exist so the first Tab press
+		// works immediately instead of relying on a throwaway cyclePersona() call.
+		this.#refreshHasPrimaryAgents();
 		this.#setupEnhancedPaste();
 	}
 
@@ -815,6 +836,12 @@ export class InputController {
 		if (km.matches(key, "app.model.cycleForward")) {
 			void this.cycleRoleModel("forward");
 			return true;
+		}
+		// Tab / Ctrl+Tab cycle personas only on an empty composer with no completion popup (Tab
+		// otherwise completes). Without primary agents the key falls through to its other uses.
+		if (empty && !this.ctx.composer.completing()) {
+			if (km.matches(key, "app.persona.cycleForward") && this.#cyclePersonaFromKey(1)) return true;
+			if (km.matches(key, "app.persona.cycleBackward") && this.#cyclePersonaFromKey(-1)) return true;
 		}
 		if (km.matches(key, "app.thinking.cycle") && !this.ctx.composer.completing()) {
 			this.cycleThinkingFromComposer();
@@ -886,6 +913,19 @@ export class InputController {
 	/** Vim keeps Esc while it means "leave Insert/Visual mode"; a quiet Normal mode gives it back. */
 	#vimHoldsEscape(): boolean {
 		return this.ctx.composer.vimConsumesEscape();
+	}
+
+	/**
+	 * A persona-cycle key on an empty composer. Returns false (key falls through to its other
+	 * uses, e.g. completion) while no primary agent exists; true once the cycle is consumed.
+	 */
+	#cyclePersonaFromKey(dir: 1 | -1): boolean {
+		if (!this.#personaCycleInFlight && this.#hasPrimaryAgents === false) {
+			this.#refreshHasPrimaryAgents();
+			return false;
+		}
+		this.cyclePersona(dir).catch(err => logger.error(`cyclePersona(${dir}) failed`, { err: String(err) }));
+		return true;
 	}
 
 	/** Shift+Tab, Tab's way back: from the composer to the ask waiting above it, else the effort cycle. */
@@ -3995,6 +4035,83 @@ export class InputController {
 		} else {
 			this.ctx.statusLine.refresh();
 			this.ctx.updateEditorBorderColor();
+		}
+	}
+
+	/**
+	 * Fire-and-forget re-check of whether any primary agent exists, used to heal
+	 * a stale `#hasPrimaryAgents === false` cache — e.g. a project starts with
+	 * zero primary agents (cache correctly false), the user then creates or
+	 * enables the first `mode: primary` agent via `/agents` while OMP is still
+	 * running, and without this refresh the Tab guard keeps falling through to
+	 * tab-completion until restart, since nothing else re-runs discovery.
+	 * `#personaCycleInFlight`-gated callers already get a fresh list from
+	 * cyclePersona() itself; this only fires on the false-cache fallthrough path.
+	 */
+	#refreshHasPrimaryAgents(): void {
+		if (this.#hasPrimaryAgentsRefreshInFlight) return;
+		this.#hasPrimaryAgentsRefreshInFlight = true;
+		(async () => {
+			const { agents } = await discoverAgents(this.ctx.sessionManager.getCwd());
+			const disabledAgents = cfgTaskDisabledAgents.get(this.ctx.session.settings);
+			this.#hasPrimaryAgents = getPrimaryAgents(agents, disabledAgents).length > 0;
+		})()
+			.catch(err => logger.error("persona primary-agent discovery failed", { err: String(err) }))
+			.finally(() => {
+				this.#hasPrimaryAgentsRefreshInFlight = false;
+			});
+	}
+
+	async cyclePersona(dir: 1 | -1): Promise<void> {
+		// Guard against rapid Tab presses racing through the async discoverAgents call.
+		if (this.#personaCycleInFlight) return;
+		// Block cycling while the main session is streaming: stamp timing could
+		// attribute the in-flight turn's messages to the next persona instead of
+		// the one that generated them, corrupting /resume inference.
+		if (this.ctx.session.isStreaming) {
+			this.ctx.showStatus("Persona cycling is paused while the session is streaming");
+			return;
+		}
+		// Block cycling while a subagent is focused: persona applies to the main session,
+		// not the focused view. Matches the guard in cycleThinkingLevel.
+		if (this.ctx.focusedAgentId) {
+			this.ctx.showStatus("Persona cycling applies to the main session — press ←← to return first");
+			return;
+		}
+		this.#personaCycleInFlight = true;
+		try {
+			logger.debug("cyclePersona called", { dir });
+			const { agents } = await discoverAgents(this.ctx.sessionManager.getCwd());
+			const disabledAgents = cfgTaskDisabledAgents.get(this.ctx.session.settings);
+			const primary = getPrimaryAgents(agents, disabledAgents);
+			this.#hasPrimaryAgents = primary.length > 0;
+			logger.debug("cyclePersona agents found", {
+				total: agents.length,
+				primary: primary.length,
+				names: primary.map(a => a.name),
+				orders: primary.map(a => ({ name: a.name, order: a.order })),
+			});
+			if (primary.length === 0) return;
+			const currentName = this.ctx.session.activePersonaName;
+			const currentIdx = primary.findIndex(a => a.name === currentName);
+			const baseIdx = currentIdx === -1 && dir === -1 ? primary.length : currentIdx;
+			const nextIdx = (((baseIdx + dir) % primary.length) + primary.length) % primary.length;
+			const next = primary[nextIdx];
+			// Single-persona projects (or a no-op cycle back to the currently active
+			// persona) would otherwise still append a persona_change/model_change
+			// entry and re-run setModel(), resetting provider session state for
+			// zero actual change.
+			if (next.name === currentName) return;
+			const safeName = sanitizeStatusText(next.name);
+			logger.debug("cyclePersona switching", { from: currentName, to: next.name });
+			const { modelFailed } = await this.ctx.session.applyAgentPersona(next, { mode: "cycle" });
+			if (modelFailed) {
+				this.ctx.showStatus(`Persona: ${safeName} (model not available — using current)`);
+			} else {
+				this.ctx.showStatus(`Persona: ${safeName}`);
+			}
+		} finally {
+			this.#personaCycleInFlight = false;
 		}
 	}
 

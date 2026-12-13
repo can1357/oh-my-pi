@@ -160,6 +160,7 @@ export function createSessionStub(
 		},
 		modelRegistry: {},
 		getToolByName: () => undefined,
+		setReplicaPersonaName: () => {},
 		hasBuiltInTool: () => true,
 		getLastAssistantMessage: () => undefined,
 		agent: {

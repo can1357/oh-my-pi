@@ -389,6 +389,7 @@ describe("annotations API: open", () => {
 			undefined,
 			undefined,
 			undefined,
+			undefined,
 			createAnnotationsAPI,
 		);
 		const scopedCustom = vi.fn(async () => undefined);

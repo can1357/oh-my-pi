@@ -113,6 +113,7 @@ export function guestContext(over: object = {}): InteractiveModeContext {
 		session: {
 			messages: [],
 			switchSession: async () => true,
+			setReplicaPersonaName: noop,
 			newSession: resolved,
 			agent: { state: { model: undefined }, setModel: noop, setThinkingLevel: noop, setDisableReasoning: noop },
 		},

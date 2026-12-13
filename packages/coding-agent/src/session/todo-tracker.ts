@@ -106,6 +106,7 @@ export interface TodoTrackerHost {
 	/** Whether prewalk will hand off after its plan nudge owns todo creation. */
 	prewalkWillHandoff(): boolean;
 	consumeLastServedToolChoiceLabel(): string | undefined;
+	activePersonaName(): string | null;
 	/** Called after every write to the list. */
 	phasesChanged?(): void;
 }
@@ -342,7 +343,7 @@ export class TodoTracker {
 		this.#mutationsSinceLastTouch = 0;
 		this.#reminderAwaitingProgress = true;
 		this.#host.agent.appendMessage(reminderMessage);
-		this.#host.sessionManager.appendMessage(reminderMessage);
+		this.#host.sessionManager.appendMessage(reminderMessage, this.#host.activePersonaName() ?? undefined);
 		this.#host.scheduleAgentContinue({
 			source: "todo-reminder",
 			generation: this.#host.promptGeneration(),

@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { Effort } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
-import { parseAgentFields } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
+import { getPrimaryAgents, parseAgentFields } from "@oh-my-pi/pi-coding-agent/discovery/helpers";
+import type { AgentDefinition } from "@oh-my-pi/pi-coding-agent/task/types";
 import { AUTO_THINKING } from "@oh-my-pi/pi-coding-agent/thinking/levels";
 import { resolveBuiltinToolPlan } from "@oh-my-pi/pi-coding-agent/tools";
 
@@ -72,6 +73,16 @@ describe("parseAgentFields", () => {
 		["advisor", { advisor: "@smol:high" }, "@smol:high"],
 		["advisor", { advisor: "  " }, undefined],
 		["advisor", {}, undefined],
+		["mode", { mode: "primary" }, "primary"],
+		["mode", { mode: "subagent" }, "subagent"],
+		["mode", { mode: "primary2" }, undefined],
+		["mode", {}, undefined],
+		["order", { order: 1 }, 1],
+		["order", { order: 1.5 }, 1.5],
+		["order", { order: "1" }, undefined],
+		["order", { order: Number.NaN }, undefined],
+		["order", { order: Number.POSITIVE_INFINITY }, undefined],
+		["order", {}, undefined],
 	])("%s from %j → %j", (key, fields, expected) => {
 		const parsed = parse(fields);
 		if (!parsed) throw new Error("agent fields did not parse");
@@ -94,5 +105,18 @@ describe("parseAgentFields", () => {
 			parse({ tools: 42 })?.tools,
 		);
 		expect(plan.names).toEqual(["yield"]);
+	});
+
+	test("getPrimaryAgents admits only enabled agents with mode exactly primary", () => {
+		const base = { description: "desc", systemPrompt: "", source: "bundled" } as const;
+		const agents = [
+			{ ...base, name: "disabled-primary", mode: "primary" },
+			{ ...base, name: "no-mode" },
+			{ ...base, name: "enabled-primary", mode: "primary" },
+		] as unknown as AgentDefinition[];
+
+		const result = getPrimaryAgents(agents, ["disabled-primary"]);
+
+		expect(result.map(a => a.name)).toEqual(["enabled-primary"]);
 	});
 });
