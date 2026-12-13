@@ -1,4 +1,11 @@
-import type { AssistantMessage, ImageContent, MessageAttribution, TextContent } from "@oh-my-pi/pi-ai";
+import type {
+	AssistantMessage,
+	AudioContent,
+	ImageContent,
+	MessageAttribution,
+	TextContent,
+	VideoReferenceContent,
+} from "@oh-my-pi/pi-ai";
 import * as AIError from "@oh-my-pi/pi-ai/error";
 import { COLLAB_PROMPT_MESSAGE_TYPE, type RichTextPart } from "@oh-my-pi/pi-wire";
 import type { BranchSummaryMessage, CompactionSummaryMessage } from "@oh-my-pi/pi-agent-core/compaction/messages";
@@ -333,6 +340,8 @@ export interface FileMentionMessage {
 		/** Why the file contents were omitted from auto-read. */
 		skippedReason?: "tooLarge" | "binary";
 		image?: ImageContent;
+		audio?: AudioContent;
+		video?: VideoReferenceContent;
 	}>;
 	timestamp: number;
 }
@@ -381,13 +390,6 @@ export const LAUNCH_COMPLETION_MESSAGE_TYPE = "launch-completion";
 
 /** Custom message type for output a running background job or service was asked to report (`notify` on `bash`). */
 export const ASYNC_NOTIFY_MESSAGE_TYPE = "async-notify";
-
-/**
- * `customType` of the injected async-result follow-up message. The task
- * executor's run monitor matches on it to invalidate a previously recorded
- * yield: a result injected after the yield supersedes that yield's payload.
- */
-export const ASYNC_RESULT_MESSAGE_TYPE = "async-result";
 
 /** One background job's or service's share of an `async-notify` message. */
 export interface AsyncNotifyReport {

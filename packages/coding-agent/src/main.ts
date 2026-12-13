@@ -2,7 +2,7 @@ import * as fsSync from "node:fs";
 import * as os from "node:os";
 import * as tty from "node:tty";
 import type { ThinkingLevel } from "@oh-my-pi/pi-agent-core/thinking";
-import type { ImageContent, Model } from "@oh-my-pi/pi-ai";
+import type { AudioContent, ImageContent, Model } from "@oh-my-pi/pi-ai";
 import { getModelPricingStatus, modelsAreEqual, routedModelsAreEqual } from "@oh-my-pi/pi-catalog/models";
 import type { ModelKind } from "@oh-my-pi/pi-catalog/types";
 import { ensureSqliteLockShim, errorMessage, isEnoent, isEnotdir } from "@oh-my-pi/pi-utils";
@@ -48,10 +48,15 @@ import { isSourceCheckout, managedInstallName } from "./cli/managed-install";
 import { findConfigFile } from "./config";
 import { cfgNoJudge, cfgNoSpotlight, cfgOffline } from "./config/auxiliary-model-policy";
 import { type HydrateStartupModelCaches, ModelRegistry } from "./config/model-registry";
-import { applyModelPresetOverrides, applyPresetLaunchThinkingLevel } from "./config/model-presets";
+import {
+	getModelPreset,
+	sameSessionModelPreset,
+	startupSessionModelPreset,
+	unsavedModelPresetWarning,
+} from "./config/model-presets";
 import { formatModelSelectorValue, MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "./config/model-selector";
 import { registerDebugSignal } from "./debug/debug-request";
-import { type ConfiguredThinkingLevel, sanitizeDisplayWarnings } from "./utils/render-utils";
+import { sanitizeDisplayWarnings } from "./utils/render-utils";
 import {
 	disabledProviderIds,
 	expandRoleAlias,
@@ -501,6 +506,7 @@ export async function submitInteractiveInput(
 					submittedAt: input.submittedAt,
 					...(input.richText && { richText: input.richText }),
 					images: input.images,
+					audios: input.audios,
 					streamingBehavior,
 					followUps: input.followUps,
 				});
@@ -606,7 +612,13 @@ export function createAcpSessionFactory(args: AcpSessionFactoryOptions): AcpSess
 		apiKeyProvider = provider;
 	};
 	return async (cwd, factoryOptions) => {
+		// A long-running ACP server outlives rule and context-file edits; each session/new re-reads them.
+		resetCapabilities();
 		const nextSettings = await args.settings.cloneForCwd(cwd);
+		// The clone carries the launch cwd's preset: put it on this workspace's before its scope and default resolve.
+		nextSettings.setSessionModelPreset(
+			startupSessionModelPreset(nextSettings, undefined, args.baseOptions.modelPreset),
+		);
 		const hydrateStartupModelCaches = args.modelRegistry.createStartupModelCacheHydrator();
 		const nextOptions = { ...args.baseOptions, hydrateStartupModelCaches };
 		if (args.parsedArgs.models === undefined) {
@@ -726,6 +738,7 @@ async function runInteractiveMode(
 	startupGoal?: string,
 	startupRestore?: () => Promise<RestoreOutcome>,
 	modelFallbackMessage?: string,
+	initialAudios?: AudioContent[],
 ): Promise<void> {
 	// Captured before setup: the setup wizard may replace the model the fallback warning describes.
 	const modelBeforeSetup = session.model;
@@ -919,6 +932,7 @@ async function runInteractiveMode(
 		await reportErrors(() =>
 			submitCliPrompt(cliPromptHost, initialMessage, {
 				images: initialImages,
+				audios: initialAudios,
 				streamingBehavior: "steer",
 				commandStart: initialCommandStart,
 			}),
@@ -1534,6 +1548,7 @@ export async function buildSessionOptions(
 		cwd: parsed.cwd ?? getProjectDir(),
 		autoApprove: parsed.autoApprove ?? false,
 		scopedModelsFromSettings: parsed.models === undefined,
+		modelPreset: parsed.preset,
 	};
 	const restoringSession = Boolean(parsed.continue || parsed.resume || isForeignSessionImport(parsed));
 	if (parsed.serviceTier !== undefined) {
@@ -1948,10 +1963,9 @@ export async function runRootCommand(
 
 		logger.time("initializeWithSettings", initializeWithSettings, settingsInstance);
 
-		let presetThinkingLevel: ConfiguredThinkingLevel | undefined;
 		if (parsedArgs.preset !== undefined) {
-			const presetResult = applyModelPresetOverrides(settingsInstance, parsedArgs.preset);
-			if (presetResult.kind !== "applied") {
+			const presetResult = getModelPreset(settingsInstance, parsedArgs.preset);
+			if (presetResult.kind !== "found") {
 				const rawMessage =
 					presetResult.kind === "missing"
 						? `Model preset not found: ${parsedArgs.preset}`
@@ -1959,8 +1973,10 @@ export async function runRootCommand(
 				// The flag value and a malformed project role key reach the terminal verbatim: sanitize them.
 				exitWithError(sanitizeDisplayWarnings([rawMessage])[0] ?? rawMessage);
 			}
-			presetThinkingLevel = presetResult.defaultThinkingLevel;
 		}
+		// Startup resolves role aliases, scopes and the default model before the session exists: bind
+		// its preset first. A resumed session's own preset replaces this once its file is known.
+		settingsInstance.setSessionModelPreset(startupSessionModelPreset(settingsInstance, undefined, parsedArgs.preset));
 
 		const smolModel = parsedArgs.smol ?? $env.PI_SMOL_MODEL;
 		const slowModel = parsedArgs.slow ?? $env.PI_SLOW_MODEL;
@@ -2207,6 +2223,11 @@ export async function runRootCommand(
 			);
 		}
 		const buildStartupSessionOptions = async (manager: SessionManager | undefined) => {
+			const preset = startupSessionModelPreset(settingsInstance, manager?.getModelPreset(), parsedArgs.preset);
+			if (!sameSessionModelPreset(preset, settingsInstance.sessionModelPreset)) {
+				settingsInstance.setSessionModelPreset(preset);
+				scopedModels = await resolveStartupScopedModels();
+			}
 			const options = await logger.time(
 				"buildSessionOptions",
 				buildSessionOptions,
@@ -2404,11 +2425,13 @@ export async function runRootCommand(
 		const {
 			initialMessage,
 			initialImages,
+			initialAudios,
 			commandStart: initialCommandStart,
 		} = buildInitialMessage({
 			parsed: initialArgs,
 			fileText: processedFiles?.text,
 			fileImages: processedFiles?.images,
+			fileAudios: processedFiles?.audios,
 			stdinContent: pipedInput,
 		});
 
@@ -2504,10 +2527,6 @@ export async function runRootCommand(
 			session.addDisposer(bindAgentMesh(sessionOptions.cwd ?? getProjectDir(), settingsInstance, session));
 		}
 		if (!isInteractive) session.validateRetryFallbackChains();
-		// The preset's thinking level seeds only a fresh session; explicit levels already set `thinkingLevel`.
-		if (presetThinkingLevel !== undefined && !explicitSessionSelection && !autoResumed) {
-			applyPresetLaunchThinkingLevel(session, presetThinkingLevel, sessionOptions.thinkingLevel);
-		}
 
 		const sessionToolNames = session.getAllToolNames();
 		try {
@@ -2623,6 +2642,10 @@ export async function runRootCommand(
 		});
 		watchScopedModelSettings(session, parsedArgs, modelRegistry, settingsInstance);
 
+		// Only a resumed session can start with unsaved role edits to its preset.
+		const modelPresetWarning = unsavedModelPresetWarning(session.settings);
+		if (modelPresetWarning) notifs.push({ kind: "warn", message: modelPresetWarning });
+
 		if (modelFallbackMessage) {
 			notifs.push({ kind: "warn", message: modelFallbackMessage });
 			// Non-interactive runs report a substitute model on stderr; a run with no model reports below.
@@ -2734,6 +2757,7 @@ export async function runRootCommand(
 							}
 						: undefined,
 					modelFallbackMessage,
+					initialAudios,
 				);
 			} finally {
 				startupLease?.dispose();
@@ -2748,6 +2772,7 @@ export async function runRootCommand(
 				messages: initialArgs.messages,
 				initialMessage,
 				initialImages,
+				initialAudios,
 				initialCommandStart,
 				printThoughts: initialArgs.printThoughts,
 				planYolo: parsedArgs.planYolo,

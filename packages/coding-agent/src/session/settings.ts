@@ -288,7 +288,7 @@ export const cfgDefaultThinkingLevel = register({
 		tab: "model",
 		group: "Thinking",
 		label: "Thinking Level",
-		description: "Reasoning depth for thinking-capable models",
+		description: "Reasoning depth or mode for thinking-capable models",
 		options: [getConfiguredThinkingLevelMetadata(AUTO_THINKING), ...THINKING_EFFORTS.map(getThinkingLevelMetadata)],
 	},
 });

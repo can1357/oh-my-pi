@@ -1,0 +1,1 @@
+Images attached to {{ source }}{% if jobs %} ({{ jobs }}){% endif %}.

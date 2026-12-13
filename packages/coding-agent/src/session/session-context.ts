@@ -12,9 +12,11 @@ import {
 	coerceServiceTierByFamily,
 	type Model,
 	type TextContent,
+	type ToolCall,
 	type OpenAIResponsesHistoryPayload,
 	type ServiceTierByFamily,
 } from "@oh-my-pi/pi-ai";
+import { ToolCallIndex } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import * as snapcompact from "@oh-my-pi/snapcompact";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import * as prompt from "@oh-my-pi/pi-utils/prompt";
@@ -33,8 +35,9 @@ import {
 } from "./messages";
 import { CONTEXT_NOTES_ENTRY_TYPE, getContextNotes, renderContextNotes } from "./context-notes";
 import { projectShakeBranch, SHAKE_DELTA_TYPE } from "./shake-delta";
-import { isIdleCompactionMarkerInfo } from "./compaction/labels";
-import { createCompactionMarker } from "./transcript/idle-compaction-marker";
+import { IDLE_COMPACTION_MARKER_MESSAGE_TYPE, isIdleCompactionMarkerInfo } from "./compaction/labels";
+import { createCompactionMarker, pairedIdleCompaction } from "./transcript/idle-compaction-marker";
+import { isEvalStateContext } from "../eval/state";
 import retainedPromptsTemplate from "../prompts/system/retained-prompts.md" with { type: "text" };
 import {
 	type CompactionEntry,
@@ -665,6 +668,18 @@ export function buildBranchContext(
 			) {
 				return;
 			}
+			if (entry.customType === IDLE_COMPACTION_MARKER_MESSAGE_TYPE && isIdleCompactionMarkerInfo(entry.details)) {
+				// The compaction commit can append a hidden eval snapshot before the old marker.
+				const index = messages.length - (isEvalStateContext(messages.at(-1)) ? 2 : 1);
+				const summary = messages[index];
+				if (summary?.role === "compactionSummary") {
+					const idle = pairedIdleCompaction(summary, entry.details);
+					if (idle) {
+						messages[index] = { ...summary, idle };
+						return;
+					}
+				}
+			}
 			const message = customMessageEntryMessage(entry);
 			if (message) pushMessage(message);
 		} else if (
@@ -714,6 +729,7 @@ export function buildBranchContext(
 							warning: entry.warning,
 							method: entry.method,
 							tokensAfter: entry.tokensAfter,
+							idle: entry.idle,
 						},
 					),
 				);
@@ -818,6 +834,7 @@ export function buildBranchContext(
 				warning: compaction.warning,
 				method: compaction.method,
 				tokensAfter: compaction.tokensAfter,
+				idle: compaction.idle,
 				historyRewriteAt,
 			},
 		);
@@ -992,23 +1009,33 @@ export function buildBranchContext(
 	// Those callers pass `inFlightToolCallIds` so the in-flight call stays visible as
 	// a pending block instead of vanishing from the chat, while older abandoned calls
 	// are still stripped.)
-	const pairedToolResultIds = new Set<string>(options?.inFlightToolCallIds);
+	const calls = new ToolCallIndex<ToolCall>();
+	const paired = new Set<string>(options?.inFlightToolCallIds);
+	const resultOwner = options?.transcript ? undefined : new Map<AgentMessage, ToolCall>();
 	for (const message of messages) {
-		if (message.role === "toolResult") pairedToolResultIds.add(message.toolCallId);
+		if (message.role === "assistant") {
+			for (const block of message.content) {
+				if (block.type !== "toolCall") continue;
+				calls.add(message.api, block.id, block);
+			}
+		} else if (message.role === "toolResult") {
+			const owner = calls.claim(message.toolCallId);
+			if (owner) {
+				paired.add(owner.id);
+				resultOwner?.set(message, owner);
+			}
+		}
 	}
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const message = messages[i];
 		if (message.role !== "assistant") continue;
 		let strippedToolCalls = 0;
 		for (const block of message.content) {
-			if (block.type === "toolCall" && !pairedToolResultIds.has(block.id)) strippedToolCalls++;
+			if (block.type === "toolCall" && !paired.has(block.id)) strippedToolCalls++;
 		}
 		if (strippedToolCalls === 0) continue;
 		const normalized = message.content
-			.filter(
-				block =>
-					!(block.type === "toolCall" && !pairedToolResultIds.has(block.id)) && block.type !== "redactedThinking",
-			)
+			.filter(block => (block.type !== "toolCall" || paired.has(block.id)) && block.type !== "redactedThinking")
 			.map(block =>
 				block.type === "thinking" && block.thinkingSignature ? { ...block, thinkingSignature: undefined } : block,
 			);
@@ -1045,17 +1072,11 @@ export function buildBranchContext(
 			// tool_result placeholders after it. Dropping only the assistant would
 			// strand those results with no preceding tool_use — a shape providers
 			// reject — so remove the paired results alongside the turn.
-			const droppedToolCallIds = new Set<string>();
-			for (const block of message.content) {
-				if (block.type === "toolCall") droppedToolCallIds.add(block.id);
-			}
 			messages.splice(i, 1);
-			if (droppedToolCallIds.size > 0) {
+			if (message.content.some(block => block.type === "toolCall")) {
 				for (let j = messages.length - 1; j >= i; j--) {
-					const candidate = messages[j];
-					if (candidate?.role === "toolResult" && droppedToolCallIds.has(candidate.toolCallId)) {
-						messages.splice(j, 1);
-					}
+					const owner = resultOwner?.get(messages[j]!);
+					if (owner && message.content.includes(owner)) messages.splice(j, 1);
 				}
 			}
 		}

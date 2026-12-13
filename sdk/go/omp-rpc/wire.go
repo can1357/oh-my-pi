@@ -209,6 +209,47 @@ func (v *ImageContentDetail) UnmarshalJSON(data []byte) error {
 	return unknownValue("ImageContentDetail", s)
 }
 
+// Inline audio attachment carried in user or tool-result messages.
+type AudioContent struct {
+	// Base64-encoded audio bytes.
+	Data            string   `json:"data"`
+	MimeType        string   `json:"mimeType"`
+	Format          *string  `json:"format,omitempty"`
+	SampleRate      *float64 `json:"sampleRate,omitempty"`
+	DurationSeconds *float64 `json:"durationSeconds,omitempty"`
+	SourcePath      *string  `json:"sourcePath,omitempty"`
+	// Extra holds undeclared keys and declared keys whose value did not decode (that field stays zero).
+	// Encoding writes them back, over a declared field with the same key.
+	Extra map[string]json.RawMessage `json:"-"`
+}
+
+func (v *AudioContent) UnmarshalJSON(data []byte) error {
+	return decodeWith(data, "AudioContent", v.decodeFrom)
+}
+
+func (v *AudioContent) decodeFrom(raw map[string]json.RawMessage) error {
+	var out AudioContent
+	d := fieldDecoder{raw: raw, owner: "AudioContent", open: true}
+	d.constant("type", "audio")
+	d.required("data", &out.Data)
+	d.required("mimeType", &out.MimeType)
+	d.optional("format", &out.Format)
+	d.optional("sampleRate", &out.SampleRate)
+	d.optional("durationSeconds", &out.DurationSeconds)
+	d.optional("sourcePath", &out.SourcePath)
+	out.Extra = d.rest()
+	if d.err != nil {
+		return d.err
+	}
+	*v = out
+	return nil
+}
+
+func (v AudioContent) MarshalJSON() ([]byte, error) {
+	type plain AudioContent
+	return encodeObject(plain(v), `"type":"audio"`, v.Extra)
+}
+
 type ToolCall struct {
 	ID               string                     `json:"id"`
 	Name             string                     `json:"name"`
@@ -325,6 +366,7 @@ type UserContentVariant interface {
 
 func (TextContent) isUserContent()  {}
 func (ImageContent) isUserContent() {}
+func (AudioContent) isUserContent() {}
 
 func (v UserContent) MarshalJSON() ([]byte, error) {
 	return encodeVariant("UserContent", v.Value)
@@ -345,6 +387,8 @@ func (v *UserContent) decodeFrom(raw map[string]json.RawMessage) error {
 		value, err = decodeVariant[TextContent](raw)
 	case "image":
 		value, err = decodeVariant[ImageContent](raw)
+	case "audio":
+		value, err = decodeVariant[AudioContent](raw)
 	default:
 		return unknownValue("UserContent.type", tag)
 	}
@@ -1704,12 +1748,13 @@ func (v *AssistantMessageEvent) decodeFrom(raw map[string]json.RawMessage) error
 type Effort string
 
 const (
-	EffortMinimal Effort = "minimal"
-	EffortLow     Effort = "low"
-	EffortMedium  Effort = "medium"
-	EffortHigh    Effort = "high"
-	EffortXhigh   Effort = "xhigh"
-	EffortMax     Effort = "max"
+	EffortMinimal    Effort = "minimal"
+	EffortLow        Effort = "low"
+	EffortMedium     Effort = "medium"
+	EffortHigh       Effort = "high"
+	EffortXhigh      Effort = "xhigh"
+	EffortMax        Effort = "max"
+	EffortPersistent Effort = "persistent"
 )
 
 func (v *Effort) UnmarshalJSON(data []byte) error {
@@ -1718,7 +1763,7 @@ func (v *Effort) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch value := Effort(s); value {
-	case EffortMinimal, EffortLow, EffortMedium, EffortHigh, EffortXhigh, EffortMax:
+	case EffortMinimal, EffortLow, EffortMedium, EffortHigh, EffortXhigh, EffortMax, EffortPersistent:
 		*v = value
 		return nil
 	}
@@ -1729,14 +1774,15 @@ func (v *Effort) UnmarshalJSON(data []byte) error {
 type ThinkingLevel string
 
 const (
-	ThinkingLevelInherit ThinkingLevel = "inherit"
-	ThinkingLevelOff     ThinkingLevel = "off"
-	ThinkingLevelMinimal ThinkingLevel = "minimal"
-	ThinkingLevelLow     ThinkingLevel = "low"
-	ThinkingLevelMedium  ThinkingLevel = "medium"
-	ThinkingLevelHigh    ThinkingLevel = "high"
-	ThinkingLevelXhigh   ThinkingLevel = "xhigh"
-	ThinkingLevelMax     ThinkingLevel = "max"
+	ThinkingLevelInherit    ThinkingLevel = "inherit"
+	ThinkingLevelOff        ThinkingLevel = "off"
+	ThinkingLevelMinimal    ThinkingLevel = "minimal"
+	ThinkingLevelLow        ThinkingLevel = "low"
+	ThinkingLevelMedium     ThinkingLevel = "medium"
+	ThinkingLevelHigh       ThinkingLevel = "high"
+	ThinkingLevelXhigh      ThinkingLevel = "xhigh"
+	ThinkingLevelMax        ThinkingLevel = "max"
+	ThinkingLevelPersistent ThinkingLevel = "persistent"
 )
 
 func (v *ThinkingLevel) UnmarshalJSON(data []byte) error {
@@ -1745,7 +1791,7 @@ func (v *ThinkingLevel) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch value := ThinkingLevel(s); value {
-	case ThinkingLevelInherit, ThinkingLevelOff, ThinkingLevelMinimal, ThinkingLevelLow, ThinkingLevelMedium, ThinkingLevelHigh, ThinkingLevelXhigh, ThinkingLevelMax:
+	case ThinkingLevelInherit, ThinkingLevelOff, ThinkingLevelMinimal, ThinkingLevelLow, ThinkingLevelMedium, ThinkingLevelHigh, ThinkingLevelXhigh, ThinkingLevelMax, ThinkingLevelPersistent:
 		*v = value
 		return nil
 	}
@@ -1756,15 +1802,16 @@ func (v *ThinkingLevel) UnmarshalJSON(data []byte) error {
 type ConfiguredThinkingLevel string
 
 const (
-	ConfiguredThinkingLevelAuto    ConfiguredThinkingLevel = "auto"
-	ConfiguredThinkingLevelInherit ConfiguredThinkingLevel = "inherit"
-	ConfiguredThinkingLevelOff     ConfiguredThinkingLevel = "off"
-	ConfiguredThinkingLevelMinimal ConfiguredThinkingLevel = "minimal"
-	ConfiguredThinkingLevelLow     ConfiguredThinkingLevel = "low"
-	ConfiguredThinkingLevelMedium  ConfiguredThinkingLevel = "medium"
-	ConfiguredThinkingLevelHigh    ConfiguredThinkingLevel = "high"
-	ConfiguredThinkingLevelXhigh   ConfiguredThinkingLevel = "xhigh"
-	ConfiguredThinkingLevelMax     ConfiguredThinkingLevel = "max"
+	ConfiguredThinkingLevelAuto       ConfiguredThinkingLevel = "auto"
+	ConfiguredThinkingLevelInherit    ConfiguredThinkingLevel = "inherit"
+	ConfiguredThinkingLevelOff        ConfiguredThinkingLevel = "off"
+	ConfiguredThinkingLevelMinimal    ConfiguredThinkingLevel = "minimal"
+	ConfiguredThinkingLevelLow        ConfiguredThinkingLevel = "low"
+	ConfiguredThinkingLevelMedium     ConfiguredThinkingLevel = "medium"
+	ConfiguredThinkingLevelHigh       ConfiguredThinkingLevel = "high"
+	ConfiguredThinkingLevelXhigh      ConfiguredThinkingLevel = "xhigh"
+	ConfiguredThinkingLevelMax        ConfiguredThinkingLevel = "max"
+	ConfiguredThinkingLevelPersistent ConfiguredThinkingLevel = "persistent"
 )
 
 func (v *ConfiguredThinkingLevel) UnmarshalJSON(data []byte) error {
@@ -1773,7 +1820,7 @@ func (v *ConfiguredThinkingLevel) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	switch value := ConfiguredThinkingLevel(s); value {
-	case ConfiguredThinkingLevelAuto, ConfiguredThinkingLevelInherit, ConfiguredThinkingLevelOff, ConfiguredThinkingLevelMinimal, ConfiguredThinkingLevelLow, ConfiguredThinkingLevelMedium, ConfiguredThinkingLevelHigh, ConfiguredThinkingLevelXhigh, ConfiguredThinkingLevelMax:
+	case ConfiguredThinkingLevelAuto, ConfiguredThinkingLevelInherit, ConfiguredThinkingLevelOff, ConfiguredThinkingLevelMinimal, ConfiguredThinkingLevelLow, ConfiguredThinkingLevelMedium, ConfiguredThinkingLevelHigh, ConfiguredThinkingLevelXhigh, ConfiguredThinkingLevelMax, ConfiguredThinkingLevelPersistent:
 		*v = value
 		return nil
 	}
@@ -3075,6 +3122,7 @@ type RestoredQueuedMessage struct {
 	Text     string          `json:"text"`
 	RichText json.RawMessage `json:"richText,omitempty"`
 	Images   []ImageContent  `json:"images,omitempty"`
+	Audios   []AudioContent  `json:"audios,omitempty"`
 }
 
 func (v *RestoredQueuedMessage) UnmarshalJSON(data []byte) error {
@@ -3087,6 +3135,7 @@ func (v *RestoredQueuedMessage) decodeFrom(raw map[string]json.RawMessage) error
 	d.required("text", &out.Text)
 	d.optional("richText", &out.RichText)
 	d.optional("images", &out.Images)
+	d.optional("audios", &out.Audios)
 	if d.err != nil {
 		return d.err
 	}

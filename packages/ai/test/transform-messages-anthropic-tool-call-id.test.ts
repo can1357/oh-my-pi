@@ -40,3 +40,68 @@ it("sanitizes a foreign-origin tool-call id to a valid Anthropic id, keeping cal
 	expect(callId).toMatch(/^[a-zA-Z0-9_-]{1,64}$/);
 	expect(resultId).toBe(callId);
 });
+
+const claude = testModel("anthropic-messages", "anthropic", "claude-sonnet-4-5");
+const codex = { api: "openai-responses", provider: "openai", model: "gpt-5" } as const;
+
+function emittedResults(messages: Parameters<typeof transformMessages>[0]) {
+	const transformed = transformMessages(messages, claude);
+	const calls = transformed.flatMap(m => (m.role === "assistant" ? m.content : [])).filter(b => b.type === "toolCall");
+	return transformed.flatMap(m =>
+		m.role === "toolResult"
+			? [
+					{
+						call: calls.find(c => c.id === m.toolCallId)?.name,
+						text: m.content[0]?.type === "text" && m.content[0].text,
+					},
+				]
+			: [],
+	);
+}
+
+it("keeps a Codex answer whose result names only the call_id of a composite call", () => {
+	expect(
+		emittedResults([
+			{ role: "user", content: "Choose a database.", timestamp: 0 },
+			assistantMessage([{ type: "toolCall", id: "call_B|fc_1", name: "ask", arguments: {} }], codex),
+			toolResultMessage("call_B", "Local Only", { toolName: "ask" }),
+		]),
+	).toEqual([{ call: "ask", text: "Local Only" }]);
+});
+
+it.each(["openai-completions", "openai-responses"] as const)(
+	"does not send a new answer to a completed %s call",
+	api => {
+		expect(
+			emittedResults([
+				{ role: "user", content: "Choose a database.", timestamp: 0 },
+				assistantMessage([{ type: "toolCall", id: "call_A", name: "read", arguments: {} }], { ...codex, api }),
+				toolResultMessage("call_A", "old.txt"),
+				assistantMessage([{ type: "toolCall", id: "call_A|fc_new", name: "ask", arguments: {} }], codex),
+				toolResultMessage("call_A", "B", { toolName: "ask" }),
+			]),
+		).toEqual([
+			{ call: "read", text: "old.txt" },
+			{ call: "ask", text: "B" },
+		]);
+	},
+);
+
+it("pairs an opaque Chat Completions id exactly even when a Responses call shares its prefix", () => {
+	expect(
+		emittedResults([
+			{ role: "user", content: "Inspect.", timestamp: 0 },
+			assistantMessage([{ type: "toolCall", id: "call_A", name: "search", arguments: {} }], codex),
+			toolResultMessage("call_A", "found"),
+			assistantMessage([{ type: "toolCall", id: "call_A|opaque", name: "read", arguments: {} }], {
+				api: "openai-completions",
+				provider: "openai",
+				model: "gpt-4o",
+			}),
+			toolResultMessage("call_A|opaque", "contents"),
+		]),
+	).toEqual([
+		{ call: "search", text: "found" },
+		{ call: "read", text: "contents" },
+	]);
+});

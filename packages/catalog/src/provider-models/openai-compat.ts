@@ -24,7 +24,7 @@ import {
 	type OpenAICompatibleModelRecord,
 	withOpenAICompatibleDiscoveryTimeout,
 } from "../discovery/openai-compatible";
-import { Effort, THINKING_EFFORTS } from "../effort";
+import { Effort, STANDARD_EFFORTS, type StandardEffort } from "../effort";
 import { FIREWORKS_FAST_SUFFIX, toFireworksPublicModelId } from "../fireworks-model-id";
 import { getBundledModelReferenceIndex } from "../identity/bundled";
 import { bareModelId } from "../identity/id";
@@ -221,7 +221,7 @@ async function fetchCatalogPayload(
 /** The wire values (any array) that name omp effort tiers, in canonical order; `undefined` when none do. */
 function knownEffortLadder(values: unknown): Effort[] | undefined {
 	if (!Array.isArray(values)) return undefined;
-	const ladder = THINKING_EFFORTS.filter(effort => values.includes(effort));
+	const ladder = STANDARD_EFFORTS.filter(effort => values.includes(effort));
 	return ladder.length > 0 ? ladder : undefined;
 }
 
@@ -1282,7 +1282,7 @@ function mapCoralbricksModel(
 			compat = { ...compat, reasoningDisableMode: "none-effort" };
 		}
 	}
-	const input: ("text" | "image")[] =
+	const input: ("text" | "image" | "audio")[] =
 		entry.supports_image_input === true
 			? ["text", "image"]
 			: entry.supports_image_input === false
@@ -3822,7 +3822,7 @@ function getLiteLLMMetadataValue(entry: LiteLLMRichModelEntry, key: string): unk
 function getLiteLLMEffortLevels(entry: LiteLLMRichModelEntry): LiteLLMEffortLevels | undefined {
 	const levels = getLiteLLMMetadataValue(entry, "reasoning_effort_levels");
 	if (!Array.isArray(levels) || levels.length === 0) return undefined;
-	return { efforts: THINKING_EFFORTS.filter(effort => levels.includes(effort)), acceptsNone: levels.includes("none") };
+	return { efforts: STANDARD_EFFORTS.filter(effort => levels.includes(effort)), acceptsNone: levels.includes("none") };
 }
 
 /**
@@ -4522,13 +4522,16 @@ function copilotTierContextMax(tier: unknown): number | undefined {
 }
 
 /**
- * Only models the account can select: `policy.state: "disabled"` blocks (#16199), while
- * `model_picker_enabled: false` does not (opencode#57955); only `type: "chat"` rows are usable.
+ * What a Copilot `/models` row serves the account, or `undefined` when it is unusable:
+ * `policy.state: "disabled"` blocks (#16199), while `model_picker_enabled: false` does not
+ * (opencode#57955). `type: "chat"` (or untyped) rows are chat models and `type: "decisions"`
+ * rows judges; other types (embeddings) are skipped.
  */
-function isCopilotSelectableModel(entry: OpenAICompatibleModelRecord): boolean {
-	if (isRecord(entry.policy) && entry.policy.state === "disabled") return false;
+function copilotModelKind(entry: OpenAICompatibleModelRecord): "chat" | "judge" | undefined {
+	if (isRecord(entry.policy) && entry.policy.state === "disabled") return undefined;
 	const type = isRecord(entry.capabilities) ? entry.capabilities.type : undefined;
-	return typeof type !== "string" || type === "chat";
+	if (typeof type !== "string" || type === "chat") return "chat";
+	return type === "decisions" ? "judge" : undefined;
 }
 
 /** Round per-1M token USD costs to 9 decimal places to avoid binary-float drift and `-0`. */
@@ -4607,6 +4610,47 @@ function copilotEndpointApi(entry: OpenAICompatibleModelRecord): Api | undefined
 	if (supported.has("/responses")) return "openai-responses";
 	if (supported.has("/chat/completions")) return "openai-completions";
 	return undefined;
+}
+
+/** Judgment API a Copilot decision row's `supported_endpoints` array names, if any. */
+function copilotJudgmentApi(entry: OpenAICompatibleModelRecord): Api | undefined {
+	const endpoints = Array.isArray(entry.supported_endpoints) ? entry.supported_endpoints : undefined;
+	if (endpoints?.includes("/v1/decisions")) return "openai-decisions";
+	if (endpoints?.includes("/v1/systemone")) return "typesafe";
+	return undefined;
+}
+
+/**
+ * One Copilot decision row (`capabilities.type: "decisions"`) as a judge on the judgment API its
+ * `supported_endpoints` names, or `null` on a route no judgment wire speaks. The row keeps the
+ * path-less Copilot host discovery used, like chat rows, so provider overrides and per-credential plan hosts apply
+ * unchanged; the `judgment-base-path` rule supplies any route prefix below it.
+ */
+function mapCopilotDecisionModel(
+	entry: OpenAICompatibleModelRecord,
+	defaults: ModelSpec<Api>,
+	requestBaseUrl: string,
+): ModelSpec<Api> | null {
+	const api = copilotJudgmentApi(entry);
+	if (!api) return null;
+	const limits = nestedRecord(entry, "capabilities", "limits");
+	const supports = nestedRecord(entry, "capabilities", "supports");
+	const tokenPrices = nestedRecord(entry, "billing", "token_prices");
+	const listCost = copilotTierCost(tokenPrices.default, defaults.cost, false, toNumber(tokenPrices.batch_size));
+	const promo = isRecord(entry.billing) ? entry.billing.promo : undefined;
+	return {
+		...defaults,
+		name: typeof entry.name === "string" && entry.name.trim().length > 0 ? entry.name : defaults.name,
+		api,
+		baseUrl: requestBaseUrl,
+		headers: mergeCopilotApiHeaders(),
+		input: toBoolean(supports.vision) === true ? ["text", "image"] : ["text"],
+		contextWindow: toPositiveNumber(limits.max_context_window_tokens, defaults.contextWindow),
+		cost: listCost && promo ? applyCopilotPromo(listCost, promo) : (listCost ?? defaults.cost),
+		kind: "judge",
+		reasoning: false,
+		supportsTools: false,
+	};
 }
 
 function copilotLongContextLabel(tokens: number): string {
@@ -4845,17 +4889,23 @@ export function githubCopilotModelManagerOptions(config?: ProviderConfig): Model
 					baseUrl: requestBaseUrl,
 					apiKey,
 					headers: COPILOT_DISCOVERY_HEADERS,
-					mapModel: (entry, defaults) =>
-						isCopilotSelectableModel(entry)
-							? mapCopilotModel(
+					mapModel: (entry, defaults) => {
+						switch (copilotModelKind(entry)) {
+							case "chat":
+								return mapCopilotModel(
 									entry,
 									defaults,
 									resolveReference(defaults.id),
 									getProviderReferences().get(defaults.id),
 									requestBaseUrl,
 									longContextVariants,
-								)
-							: null,
+								);
+							case "judge":
+								return mapCopilotDecisionModel(entry, defaults, requestBaseUrl);
+							default:
+								return null;
+						}
+					},
 					fetch: fetchImpl,
 				});
 				if (models === null) return null;
@@ -5194,7 +5244,7 @@ function resolveGoogleVertexApi(modelId: string, raw: ModelsDevModel): { api: Ap
 	return { api: "google-vertex", baseUrl: GOOGLE_VERTEX_BASE_URL };
 }
 
-const CLINEPASS_REASONING_BUDGET_RATIOS: Readonly<Record<Effort, number>> = {
+const CLINEPASS_REASONING_BUDGET_RATIOS: Readonly<Record<StandardEffort, number>> = {
 	[Effort.Minimal]: 0.1,
 	[Effort.Low]: 0.2,
 	[Effort.Medium]: 0.5,
@@ -5218,9 +5268,9 @@ function buildClinePassThinking(raw: ModelsDevModel, model: ModelSpec<Api>): Thi
 	const scale = Math.min(modelMaxTokens, maximum);
 	return {
 		mode: "budget",
-		efforts: THINKING_EFFORTS,
+		efforts: STANDARD_EFFORTS,
 		effortBudgets: Object.fromEntries(
-			THINKING_EFFORTS.map(effort => [
+			STANDARD_EFFORTS.map(effort => [
 				effort,
 				Math.min(Math.max(Math.floor(scale * CLINEPASS_REASONING_BUDGET_RATIOS[effort]), minimum), maximum),
 			]),
@@ -5542,7 +5592,7 @@ export function charmHyperModelManagerOptions(config?: ProviderConfig): ModelMan
 				? reasoning.effort_levels.map(level => (isRecord(level) ? level.value : undefined))
 				: [];
 			// `none` is the disable state, not a rung, so it never joins the ladder.
-			const efforts = THINKING_EFFORTS.filter(effort => wireEfforts.includes(effort));
+			const efforts = STANDARD_EFFORTS.filter(effort => wireEfforts.includes(effort));
 			const defaultLevel = efforts.find(effort => effort === reasoning.default_effort_level);
 			const thinking: ThinkingConfig | undefined =
 				efforts.length > 0
@@ -5728,7 +5778,7 @@ function modalThinkingConfig(entry: OpenAICompatibleModelRecord): ThinkingConfig
 	for (const option of entry.reasoning_options) {
 		if (!isRecord(option) || option.type !== "effort" || !Array.isArray(option.values)) continue;
 		const efforts = option.values.filter((value): value is Effort =>
-			THINKING_EFFORTS.some(effort => effort === value),
+			STANDARD_EFFORTS.some(effort => effort === value),
 		);
 		if (efforts.length === 0) continue;
 		const thinking: ThinkingConfig = { mode: "effort", efforts };

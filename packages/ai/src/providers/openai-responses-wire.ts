@@ -2809,10 +2809,146 @@ export declare namespace ResponseInputAudio {
 		format: "mp3" | "wav";
 	}
 }
+export type ResponseInputAudioFormat =
+	| {
+			type: "audio/wav" | "audio/mpeg" | "audio/mp4" | "audio/webm" | "audio/ogg";
+	  }
+	| {
+			type: "audio/pcm";
+			sample_rate: number;
+	  };
+
 /**
- * A text input to the model.
+ * An inline audio data URL input in a Responses API user message.
  */
-export type ResponseInputContent = ResponseInputText | ResponseInputImage | ResponseInputFile;
+export interface ResponseInputAudioURL {
+	type: "input_audio";
+	audio_url: string;
+	format?: ResponseInputAudioFormat;
+	/** Explicit OpenAI prompt-cache breakpoint. */
+	prompt_cache_breakpoint?: { mode: "explicit"; ttl?: "30m" | "12h" } | null;
+}
+
+/**
+ * An uploaded audio file input in a Responses API user message.
+ */
+export interface ResponseInputAudioFile {
+	type: "input_audio";
+	file_id: string;
+	format?: ResponseInputAudioFormat;
+	/** Explicit OpenAI prompt-cache breakpoint. */
+	prompt_cache_breakpoint?: { mode: "explicit"; ttl?: "30m" | "12h" } | null;
+}
+
+/**
+ * A local video reference read client-side via `video_read`.
+ */
+export interface ResponseClientVideoReference {
+	type: "input_video_reference";
+	execution: "client";
+	video_id: string;
+}
+
+/**
+ * An uploaded video reference read server-side via `video_read`.
+ */
+export interface ResponseHostedVideoReference {
+	type: "input_video_reference";
+	execution: "server";
+	file_id: string;
+}
+
+export type ResponseInputVideoReference = ResponseClientVideoReference | ResponseHostedVideoReference;
+
+export interface ResponseVideoFrameOptions {
+	fps: number;
+	crop?: {
+		x: number;
+		y: number;
+		width: number;
+		height: number;
+	} | null;
+	size?: {
+		width: number;
+		height: number;
+	} | null;
+}
+
+export interface ResponseVideoMetadataInput {
+	duration_seconds: number;
+	width: number;
+	height: number;
+	source_fps?: number | null;
+	has_audio: boolean;
+}
+
+export interface ResponseVideoMediaInput {
+	frames?: Array<{
+		timestamp_seconds: number;
+		image_url: string;
+	}> | null;
+	audio?: {
+		start_seconds: number;
+		audio_url: string;
+	} | null;
+}
+
+export interface ResponseVideoMetadataCall {
+	id: string;
+	call_id: string;
+	execution: "client" | "server";
+	type: "video_metadata_call";
+	video_id?: string | null;
+	file_id?: string | null;
+}
+
+export interface ResponseVideoMetadataCallOutput {
+	id?: string | null;
+	call_id: string;
+	execution?: "client" | "server";
+	type: "video_metadata_call_output";
+	output: ResponseVideoMetadataInput | string;
+}
+
+export interface ResponseVideoReadCall {
+	id: string;
+	call_id: string;
+	execution?: "client" | "server";
+	status: "in_progress" | "completed" | "incomplete";
+	type: "video_read_call";
+	video_id?: string | null;
+	file_id?: string | null;
+	start_seconds?: number;
+	end_seconds?: number;
+	modalities?: Array<"frames" | "audio">;
+	frames?: ResponseVideoFrameOptions | null;
+	compression?: number | null;
+}
+
+export interface ResponseVideoReadCallOutput {
+	id?: string | null;
+	call_id: string;
+	execution: "client" | "server";
+	status: "in_progress" | "completed" | "incomplete";
+	type: "video_read_call_output";
+	output: ResponseVideoMediaInput | string;
+}
+
+export interface VideoReadTool {
+	type: "video_read";
+	execution: "client" | "server";
+}
+
+/**
+ * A text, image, file, audio, or video reference input to the model.
+ */
+export type ResponseInputContent =
+	| ResponseInputText
+	| ResponseInputImage
+	| ResponseInputFile
+	| ResponseInputAudioURL
+	| ResponseInputAudioFile
+	| ResponseInputVideoReference;
 /**
  * A file input to the model.
  */
@@ -2967,6 +3103,10 @@ export type ResponseInputItem =
 	| ResponseInputItem.McpCall
 	| ResponseCustomToolCallOutput
 	| ResponseCustomToolCall
+	| ResponseVideoMetadataCall
+	| ResponseVideoMetadataCallOutput
+	| ResponseVideoReadCall
+	| ResponseVideoReadCallOutput
 	| ResponseInputItem.CompactionTrigger
 	| ResponseInputItem.ConfigurationUpdate
 	| ResponseInputItem.ItemReference;
@@ -3876,7 +4016,11 @@ export type ResponseOutputItem =
 	| ResponseOutputItem.McpApprovalRequest
 	| ResponseOutputItem.McpApprovalResponse
 	| ResponseCustomToolCall
-	| ResponseCustomToolCallOutputItem;
+	| ResponseCustomToolCallOutputItem
+	| ResponseVideoMetadataCall
+	| ResponseVideoMetadataCallOutput
+	| ResponseVideoReadCall
+	| ResponseVideoReadCallOutput;
 export declare namespace ResponseOutputItem {
 	interface AdditionalTools {
 		/**
@@ -5212,7 +5356,8 @@ export type Tool =
 	| NamespaceTool
 	| ToolSearchTool
 	| WebSearchPreviewTool
-	| ApplyPatchTool;
+	| ApplyPatchTool
+	| VideoReadTool;
 export declare namespace Tool {
 	/**
 	 * Give the model access to additional tools via remote Model Context Protocol

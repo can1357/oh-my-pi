@@ -22,10 +22,16 @@ import {
 	type NormalizedCustomMessagePayload,
 	TAN_RESULT_MESSAGE_TYPE,
 	type TanResultDetails,
-} from "./messages";
-import { ASYNC_RESULT_MESSAGE_TYPE } from "./transcript/messages";
+} from "./transcript/messages";
 import type { OutputMeta } from "../tools/output-meta-format";
 import { truncateMiddle } from "../tools/streaming-output";
+
+/**
+ * `customType` of the injected async-result follow-up message. The task
+ * executor's run monitor matches on it to invalidate a previously recorded
+ * yield: a result injected after the yield supersedes that yield's payload.
+ */
+export const ASYNC_RESULT_MESSAGE_TYPE = "async-result";
 
 /** Result payloads longer than this spill to an artifact with an inline preview. */
 export const ASYNC_INLINE_RESULT_MAX_CHARS = 12_000;

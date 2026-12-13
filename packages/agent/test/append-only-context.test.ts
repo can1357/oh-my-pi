@@ -4,6 +4,7 @@ import { AppendOnlyContextManager, AppendOnlyLog, StablePrefix } from "@oh-my-pi
 import { invalidateMessageCache } from "@oh-my-pi/pi-agent-core/compaction/message-cache";
 import type { AgentContext, AgentTool } from "@oh-my-pi/pi-agent-core/types";
 import type { Message, Tool, ToolExample } from "@oh-my-pi/pi-ai";
+import { replayPrompt } from "@oh-my-pi/pi-ai/providers/antigravity-cli/reconcile";
 import { INTENT_FIELD } from "@oh-my-pi/pi-wire";
 
 const makeContext = (overrides?: Partial<AgentContext>): AgentContext => ({
@@ -384,7 +385,44 @@ describe("message sync", () => {
 		mgr.syncMessages([msg("developer", "note", { jobResult: true })]);
 		const required = msg("developer", "note");
 		mgr.syncMessages([required]);
-		expect(mgr.build(makeContext(), OPTS).messages[0]).toBe(required);
+		expect(mgr.build(makeContext(), OPTS).messages).toEqual([required]);
+	});
+
+	it.each([
+		["user attribution", "read", {}, { attribution: "user" }],
+		["settings approval", "config", {}, { details: { cfg: { outcome: "applied" } } }],
+		[
+			"a note-only form submission",
+			"ask",
+			{ details: { answers: [] } },
+			{ details: { answers: [], notes: ["Local storage only"] } },
+		],
+	] as const)("replays human decisions identified by %s without a text change", (_label, name, before, after) => {
+		const mgr = syncedManager();
+		const context = makeContext();
+		const answer = "Local storage only".padEnd(6000, ".");
+		const answerResult = { toolCallId: "old", toolName: name, isError: false };
+		const answerContent = [{ type: "text", text: answer }];
+		const history = [
+			msg("user", "Review storage options."),
+			msg("assistant", [{ type: "toolCall", id: "old", name, arguments: {} }], { stopReason: "toolUse" }),
+			msg("toolResult", answerContent, { ...answerResult, ...before }),
+			msg("assistant", [{ type: "toolCall", id: "new", name: "read", arguments: {} }], { stopReason: "toolUse" }),
+			msg("toolResult", [{ type: "text", text: "latest read".padEnd(146_000, ".") }], {
+				toolCallId: "new",
+				toolName: "read",
+				isError: false,
+			}),
+			msg("assistant", [{ type: "text", text: "Reviewed." }], { stopReason: "stop" }),
+			msg("user", "Proceed."),
+		];
+		const sendsAnswer = () =>
+			replayPrompt(mgr.build(context, OPTS).messages).some(block => block.type === "text" && block.text === answer);
+
+		mgr.syncMessages(history);
+		expect(sendsAnswer()).toBe(false);
+		mgr.syncMessages(history.with(2, msg("toolResult", answerContent, { ...answerResult, ...after })));
+		expect(sendsAnswer()).toBe(true);
 	});
 
 	it("treats fresh-object clones with identical bytes as stable and still detects real rewrites", () => {

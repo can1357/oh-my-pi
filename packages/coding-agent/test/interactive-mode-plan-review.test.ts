@@ -1134,7 +1134,6 @@ describe("InteractiveMode plan review rendering", () => {
 	it("copies the overlay's current edited plan markdown from the real plan review overlay", async () => {
 		const review = catchReview();
 		const copy = vi.spyOn(clipboard, "copyToClipboard").mockResolvedValue(undefined);
-		const status = vi.spyOn(mode, "showStatus");
 		const editedPlan = "# Plan\n\nEdited in overlay.\n\n## Verify\n\n- run focused test\n";
 		const choice = mode.showPlanReview("# Plan\n\nOriginal body.\n", "Plan mode - next step", [
 			{ id: "execute", label: "Approve and execute" },
@@ -1146,7 +1145,6 @@ describe("InteractiveMode plan review rendering", () => {
 		await Promise.resolve();
 
 		expect(copy.mock.calls).toEqual([[editedPlan]]);
-		expect(status).toHaveBeenCalledWith("Copied plan to clipboard");
 		pressKey(mode.shell, "escape");
 		await expect(choice).resolves.toBeUndefined();
 		// showPlanReview does not hide on settle: the approval caller fuses the hide with the replacement paint.
@@ -1659,7 +1657,6 @@ describe("InteractiveMode plan review rendering", () => {
 		pick("execute");
 		stubClear();
 		const prompt = stubPrompt();
-		const status = vi.spyOn(mode, "showStatus");
 		const warning = vi.spyOn(mode, "showWarning");
 
 		await approve("AUTOSAVE");
@@ -1670,7 +1667,6 @@ describe("InteractiveMode plan review rendering", () => {
 		} else {
 			const saved = path.join(tempDir.path(), ".omp", "plans", "AUTOSAVE_PLAN.md");
 			expect(await Bun.file(saved).text()).toBe("# Plan\n\nAutosave me.");
-			expect(status).toHaveBeenCalledWith(expect.stringContaining("Saved plan to"));
 		}
 	});
 

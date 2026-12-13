@@ -81,7 +81,10 @@ describe("resolveImageTokenization", () => {
 		["gpt-5.5", true],
 		["gpt-daybreak-blue-latest", true],
 		["gpt-5.3-codex", undefined],
-		["gpt-6.2-sol", undefined],
+		["gpt-6.2-sol", true],
+		["gpt-6.2-astra", true],
+		["gpt-6.3-astra", true],
+		["gpt-6.3-sol", undefined],
 		["gpt-7-luna", undefined],
 	])("prices Codex %s with 32px patches without claiming unmeasured models are verified", (id, verified) => {
 		const rule = ruleFor("openai-codex", id);

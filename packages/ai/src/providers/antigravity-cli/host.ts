@@ -12,6 +12,7 @@ import {
 	RequestError,
 	type SessionConfigOption,
 	type SessionNotification,
+	type Usage as AgyUsage,
 } from "@oh-my-pi/pi-utils/acp";
 import type {
 	AntigravityCliCheckpoint,
@@ -42,7 +43,6 @@ import {
 } from "./conversation-store";
 import { type McpCallHandler, McpBridge, type McpToolDefinition, type McpToolOutput } from "./mcp-bridge";
 import {
-	inputBlocks,
 	type Ledger,
 	lateToolResultPrompt,
 	ledgerEntries,
@@ -156,6 +156,7 @@ interface Conversation {
 interface ActiveStep {
 	writer: StepWriter;
 	messages: readonly Message[];
+	omitted?: ReadonlySet<number>;
 	done: PromiseWithResolvers<void>;
 	interrupted: PromiseWithResolvers<never>;
 	controller: AbortController;
@@ -164,6 +165,7 @@ interface ActiveStep {
 
 interface PendingCall {
 	call: ToolCall;
+	siblingOf?: string;
 	/** Meaningful once the call is the host's parked call; queued siblings stay `parked`. */
 	state: "parked" | "cancelling" | "detached";
 	settle(output: McpToolOutput): void;
@@ -176,6 +178,8 @@ interface PendingCall {
 
 interface Turn {
 	conversationId: string;
+	/** omp model id the prompt ran on. */
+	modelId: string;
 	response: PromiseWithResolvers<PromptResponse>;
 	stopped: PromiseWithResolvers<never>;
 	cancelling: boolean;
@@ -200,6 +204,12 @@ export class AgyHost implements ProviderSessionState {
 	#loading: object | undefined;
 	#idleStop: AgyTimer | undefined;
 	#contextTokens = 0;
+	/**
+	 * Token totals agy reported at the end of prompts that no step has published yet: a prompt
+	 * cancelled when its parked call detaches, or ended by a steering prompt, still bills its model calls.
+	 * Only a step of the same conversation and model publishes them.
+	 */
+	#unreportedUsage: UnreportedUsage | undefined;
 	/** Trailing line of streamed text withheld because it may still become a quota retry notice. */
 	#held: { kind: "text" | "thinking"; text: string } | undefined;
 	#announced = new Map<string, number>();
@@ -240,7 +250,9 @@ export class AgyHost implements ProviderSessionState {
 	replayedDigests(): ReadonlySet<string> | undefined {
 		if (!this.#conversation || !this.#ledger) return undefined;
 		const digests = new Set<string>();
-		for (const entry of this.#ledger.entries) digests.add(entry.turnDigest ?? entry.digest);
+		for (const [index, entry] of this.#ledger.entries.entries()) {
+			if (!this.#ledger.omitted?.has(index)) digests.add(entry.turnDigest ?? entry.digest);
+		}
 		return digests;
 	}
 
@@ -327,7 +339,25 @@ export class AgyHost implements ProviderSessionState {
 					plan = { kind: "fresh", replay: [...context.messages] };
 				}
 			}
-			const replay = plan.kind === "resume" ? undefined : replayPrompt(plan.replay);
+			const source = plan.kind === "resume" ? plan.input : plan.replay;
+			const inherited =
+				plan.kind === "resume"
+					? this.#ledger?.omitted
+					: plan.kind === "restore" && plan.omitted
+						? new Set(plan.omitted)
+						: undefined;
+			const offset = context.messages.length - source.length;
+			const buildPrompt = (prefix?: ContentBlock[]) => {
+				let omissions: Set<number> | undefined;
+				const blocks = replayPrompt(
+					source,
+					index => (omissions ??= new Set(inherited)).add(offset + index),
+					prefix,
+				);
+				step.omitted = omissions ?? inherited;
+				return blocks;
+			};
+			const replay = plan.kind === "resume" ? undefined : buildPrompt();
 			if (plan.kind === "fresh") {
 				await this.#setup(this.#unloadConversation());
 				const created = await this.#setup(
@@ -343,6 +373,7 @@ export class AgyHost implements ProviderSessionState {
 					defaultEffort: thoughtLevel(created.configOptions),
 				};
 				this.#contextTokens = 0;
+				this.#unreportedUsage = undefined;
 			}
 			await this.#setup(this.#configure(model, options.reasoning));
 			step.controller.signal.throwIfAborted();
@@ -350,15 +381,16 @@ export class AgyHost implements ProviderSessionState {
 				const pending = this.#pending;
 				if (pending?.drain) await this.#setup(pending.drain);
 				if (plan.toolResult && pending?.state === "detached") {
+					const late = buildPrompt(lateToolResultPrompt(plan.toolResult));
 					this.#releasePending();
-					this.#prompt([...lateToolResultPrompt(plan.toolResult), ...plan.input.flatMap(inputBlocks)]);
+					this.#prompt(model.id, late);
 				} else {
 					pending?.expiry.cancel();
 					const delivery = plan.toolResult && toolResultDelivery(plan.toolResult);
-					const steer = [...(delivery?.prompt ?? []), ...plan.input.flatMap(inputBlocks)];
+					const steer = buildPrompt(delivery?.prompt);
 					if (steer.length > 0) {
 						const previous = this.#turn;
-						this.#prompt(steer);
+						this.#prompt(model.id, steer);
 						// The old prompt settling proves agy accepted the steer before the held tool resumes.
 						if (previous)
 							await this.#setup(
@@ -382,7 +414,7 @@ export class AgyHost implements ProviderSessionState {
 				}
 			} else {
 				if (!replay?.length) throw new Error("Antigravity CLI has nothing new to send for this request");
-				this.#prompt(replay);
+				this.#prompt(model.id, replay);
 			}
 			await step.done.promise;
 		} catch (error) {
@@ -400,6 +432,7 @@ export class AgyHost implements ProviderSessionState {
 		this.#cancelIdleStop();
 		this.#fail(new Error("Antigravity CLI session closed"));
 		this.#conversation = undefined;
+		this.#unreportedUsage = undefined;
 	}
 
 	/** Stop first, await process exit, then remove only conversations this host created (never fork sources). */
@@ -616,11 +649,12 @@ export class AgyHost implements ProviderSessionState {
 		conversation.requestedEffort = effort;
 	}
 
-	#prompt(blocks: ContentBlock[]): void {
+	#prompt(modelId: string, blocks: ContentBlock[]): void {
 		const conversation = this.#conversation;
 		if (!conversation) throw new Error("Antigravity CLI conversation is unavailable");
 		const turn: Turn = {
 			conversationId: conversation.id,
+			modelId,
 			response: Promise.withResolvers<PromptResponse>(),
 			stopped: Promise.withResolvers<never>(),
 			cancelling: false,
@@ -633,6 +667,7 @@ export class AgyHost implements ProviderSessionState {
 			.then(
 				response => {
 					this.#turns.delete(turn);
+					this.#recordUsage(turn, response.usage);
 					this.#turnEnded(turn, response);
 				},
 				error => {
@@ -648,6 +683,27 @@ export class AgyHost implements ProviderSessionState {
 		} catch (error) {
 			turn.response.reject(error);
 		}
+	}
+
+	/** Add a prompt's totals to the unreported ones of the same conversation and model, or replace those. */
+	#recordUsage(turn: Turn, usage: AgyUsage | null | undefined): void {
+		if (!usage) return;
+		const unreported = this.#unreportedUsage;
+		const same = unreported?.conversationId === turn.conversationId && unreported.modelId === turn.modelId;
+		this.#unreportedUsage = {
+			conversationId: turn.conversationId,
+			modelId: turn.modelId,
+			usage: same ? addUsage(unreported.usage, usage) : usage,
+		};
+	}
+
+	/** Clear the unreported totals; return them only to a step of their own conversation and model. */
+	#takeUnreportedUsage(conversationId: string, modelId: string): AgyUsage | undefined {
+		const unreported = this.#unreportedUsage;
+		this.#unreportedUsage = undefined;
+		return unreported?.conversationId === conversationId && unreported.modelId === modelId
+			? unreported.usage
+			: undefined;
 	}
 
 	#releasePending(): PendingCall | undefined {
@@ -747,6 +803,7 @@ export class AgyHost implements ProviderSessionState {
 		const result = Promise.withResolvers<McpToolOutput>();
 		const pending: PendingCall = {
 			call: { type: "toolCall", id: `agy_${crypto.randomUUID().replaceAll("-", "")}`, name, arguments: args },
+			siblingOf: this.#pending?.siblingOf ?? this.#pending?.call.id,
 			state: "parked",
 			settle: result.resolve,
 			expiry: this.#options.schedule(this.#options.holdLimitMs, () => {
@@ -766,11 +823,16 @@ export class AgyHost implements ProviderSessionState {
 		this.#pending = pending;
 		this.#releaseHeld(step.writer);
 		step.writer.toolCall(pending.call);
-		step.writer.usage(this.#contextTokens);
+		step.writer.usage(this.#contextTokens, this.#takeUnreportedUsage(conversationId, step.writer.output.model));
 		const transcript = [...step.messages, step.writer.output];
 		const digest = transcriptDigest(transcript);
-		step.writer.finish("toolUse", { type: "antigravityCli", conversationId, digest });
-		this.#ledger = { entries: ledgerEntries(transcript), pendingToolCallId: pending.call.id };
+		step.writer.finish("toolUse", {
+			type: "antigravityCli",
+			conversationId,
+			digest,
+			toolBatch: pending.siblingOf ?? pending.call.id,
+		});
+		this.#ledger = { entries: ledgerEntries(transcript), pendingToolCallId: pending.call.id, omitted: step.omitted };
 		step.done.resolve();
 		// Its hold limit passed while queued; omp still runs it and agy receives the result in a new turn.
 		if (pending.expired) this.#detach(pending);
@@ -898,9 +960,9 @@ export class AgyHost implements ProviderSessionState {
 			this.#fail(new Error("Antigravity CLI ended the request without a usable response"));
 			return;
 		}
-		writer.usage(this.#contextTokens, response.usage);
+		writer.usage(this.#contextTokens, this.#takeUnreportedUsage(turn.conversationId, turn.modelId));
 		const transcript = [...step.messages, writer.output];
-		const digest = transcriptDigest(transcript);
+		const digest = transcriptDigest(transcript, step.omitted);
 		let checkpoint: AntigravityCliCheckpoint | undefined;
 		if (response.stopReason === "end_turn") {
 			try {
@@ -914,8 +976,10 @@ export class AgyHost implements ProviderSessionState {
 			conversationId: turn.conversationId,
 			digest,
 			checkpoint,
+			replayVersion: 2,
+			omitted: checkpoint && step.omitted ? [...step.omitted] : undefined,
 		});
-		this.#ledger = { entries: ledgerEntries(transcript) };
+		this.#ledger = { entries: ledgerEntries(transcript), omitted: step.omitted };
 		step.done.resolve();
 	}
 
@@ -929,6 +993,27 @@ export class AgyHost implements ProviderSessionState {
 		}
 		this.#stopProcess();
 	}
+}
+
+interface UnreportedUsage {
+	conversationId: string;
+	modelId: string;
+	usage: AgyUsage;
+}
+
+/** The sum of two of agy's per-prompt token totals; thought tokens stay absent until a prompt reports them. */
+function addUsage(total: AgyUsage, usage: AgyUsage): AgyUsage {
+	return {
+		inputTokens: total.inputTokens + usage.inputTokens,
+		outputTokens: total.outputTokens + usage.outputTokens,
+		cachedReadTokens: (total.cachedReadTokens ?? 0) + (usage.cachedReadTokens ?? 0),
+		cachedWriteTokens: (total.cachedWriteTokens ?? 0) + (usage.cachedWriteTokens ?? 0),
+		thoughtTokens:
+			total.thoughtTokens == null && usage.thoughtTokens == null
+				? undefined
+				: (total.thoughtTokens ?? 0) + (usage.thoughtTokens ?? 0),
+		totalTokens: total.totalTokens + usage.totalTokens,
+	};
 }
 
 /** Production ACP subprocess. Every resource is closed if spawning or setup throws. */

@@ -17,6 +17,7 @@
 import type { AgentTool } from "./types";
 import type { Context, Message, Tool } from "@oh-my-pi/pi-ai";
 import { toolWireSchema } from "@oh-my-pi/pi-ai";
+import { toolResultInteraction } from "@oh-my-pi/pi-ai/providers/transform-messages";
 import { normalizeTools } from "./agent-loop";
 import type { InheritedToolDescriptions } from "./inherited-tool-descriptions";
 import { messageEstimateVersion } from "./compaction/message-cache";
@@ -89,6 +90,8 @@ export interface BuildOptions {
 	pruneToolDescriptions?: boolean;
 	/** A fork's owner-worded descriptions (must match normalizeTools). */
 	inheritedToolDescriptions?: InheritedToolDescriptions;
+	/** Keep native `video_read` tools only when the active model supports them (must match normalizeTools). */
+	supportsVideoRead?: boolean;
 }
 
 /**
@@ -432,7 +435,7 @@ export class AppendOnlyContextManager {
 		this.prefix.build(context, options);
 	}
 
-	/** Index of the first message whose serialized bytes differ from the
+	/** Index of the first message whose wire content or replay semantics differ from the
 	 * previously-synced log; equals `min(lastSyncCount, normalizedMessages.length)`
 	 * when nothing diverged. */
 	#longestStablePrefix(normalizedMessages: readonly unknown[]): number {
@@ -445,17 +448,13 @@ export class AppendOnlyContextManager {
 		return bound;
 	}
 
-	/** Deterministic digest over every field the provider may serialize or replay by — role,
-	 * content, provider-native replay payloads, tool calls (both `toolCalls` and
-	 * OpenAI-wire `tool_calls`), tool-result ids/names/error flags (both internal
-	 * camelCase and wire snake_case), assistant `id` and the background job-result
-	 * marker — so an in-place rewrite of *any* of these fields is visible to {@link #longestStablePrefix}. */
 	#messageDigest(msg: unknown): number {
 		if (!msg || typeof msg !== "object") return 0;
 		const m = msg as Record<string, unknown>;
 		const version = messageEstimateVersion(msg as AgentMessage);
 		const cached = this.#digestMemo.get(m);
 		if (cached !== undefined && cached.version === version) return cached.digest;
+
 		const payload = JSON.stringify({
 			r: m.role ?? null,
 			c: m.content ?? null,
@@ -465,7 +464,14 @@ export class AppendOnlyContextManager {
 			tn: m.toolName ?? m.name ?? null,
 			err: m.isError ?? null,
 			id: m.id ?? null,
-			jr: m.jobResult ?? null,
+			jr: m.jobResult,
+			attribution: m.attribution,
+			steering: m.steering,
+			historyRewriteAt: m.historyRewriteAt,
+			api: m.api,
+			stopReason: m.stopReason,
+			prunedAt: m.prunedAt,
+			interaction: m.role === "toolResult" ? toolResultInteraction(m.details) : undefined,
 		});
 		let hash = 0;
 		for (let j = 0; j < payload.length; j++) {
@@ -498,6 +504,7 @@ function normalizeWireTools(tools: AgentContext["tools"], options: BuildOptions)
 			intentDescription: options.intentDescription,
 			pruneDescriptions: options.pruneToolDescriptions,
 			inheritedDescriptions: options.inheritedToolDescriptions,
+			supportsVideoRead: options.supportsVideoRead,
 		}) ?? []
 	);
 }

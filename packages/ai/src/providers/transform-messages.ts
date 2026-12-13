@@ -3,7 +3,8 @@ import { resolveCatalogPolicy } from "@oh-my-pi/pi-catalog/compat/catalog-policy
 import { carriesReasoning } from "@oh-my-pi/pi-catalog/compat/reasoning-carry";
 import { classifyModel } from "@oh-my-pi/pi-catalog/compat/taxonomy";
 import { preferredDialect } from "@oh-my-pi/pi-catalog/identity";
-import type { CatalogPolicyInputs, ResolvedOpenAICompat } from "@oh-my-pi/pi-catalog/types";
+import { isRecord } from "@oh-my-pi/pi-utils";
+import type { CatalogPolicyInputs, ResolvedOpenAICompat, ResolvedOpenAISharedCompat } from "@oh-my-pi/pi-catalog/types";
 import { renderDemotedThinking } from "../dialect/demotion";
 import { ThinkingInbandScanner } from "../dialect/thinking";
 import type {
@@ -78,6 +79,62 @@ export function isResponsesFamilyApi(api: Api | undefined): boolean {
 export function responsesCallComponent(id: string): string {
 	const pipe = id.indexOf("|");
 	return pipe <= 0 ? id : id.slice(0, pipe);
+}
+
+/** Keep replay and the append-only cache in agreement without hashing tool artifacts. */
+export function toolResultInteraction(details: unknown): "unexecuted" | "settings-decision" | "empty-form" | undefined {
+	if (!isRecord(details)) return undefined;
+	if (details.__synthetic === true && details.executed === false) return "unexecuted";
+	if (isRecord(details.cfg) && (details.cfg.outcome === "declined" || details.cfg.outcome === "applied"))
+		return "settings-decision";
+	if (
+		Array.isArray(details.answers) &&
+		!details.answers.length &&
+		!(Array.isArray(details.notes) && details.notes.length)
+	)
+		return "empty-form";
+	return undefined;
+}
+
+interface IndexedToolCall<T> {
+	owner: T;
+	responses: boolean;
+	answered: boolean;
+}
+
+/** Resolve in transcript order. A Responses retry can reuse the call ID under a different item ID. */
+export class ToolCallIndex<T> {
+	readonly #exact = new Map<string, IndexedToolCall<T>[]>();
+	readonly #components = new Map<string, IndexedToolCall<T>[]>();
+
+	add(api: Api, id: string, owner: T): void {
+		if (typeof id !== "string" || !id) return;
+		const call: IndexedToolCall<T> = { owner, responses: isResponsesFamilyApi(api), answered: false };
+		pushIndexed(this.#exact, id, call);
+		if (call.responses) pushIndexed(this.#components, responsesCallComponent(id), call);
+	}
+
+	claim(id: string): T | undefined {
+		if (typeof id !== "string" || !id) return undefined;
+		const exact = this.#exact.get(id);
+		const components = this.#components.get(responsesCallComponent(id));
+		const call =
+			exact?.findLast(call => !call.answered) ??
+			// A pipe in an opaque ID is literal. A completed bare ID, however, can be reused by a Responses retry.
+			(id.includes("|") ? exact?.findLast(call => !call.responses) : undefined) ??
+			components?.findLast(call => !call.answered) ??
+			exact?.at(-1) ??
+			components?.at(-1);
+		if (!call) return undefined;
+		call.answered = true;
+		return call.owner;
+	}
+}
+
+function pushIndexed<T>(index: Map<string, IndexedToolCall<T>[]>, key: string, call: IndexedToolCall<T>): void {
+	const calls = index.get(key);
+	if (calls) calls.push(call);
+	else index.set(key, [call]);
 }
 
 /**
@@ -582,7 +639,13 @@ export function isReplayTurnBoundary(msg: Message): boolean {
 	if (msg.role === "assistant" || msg.role === "toolResult") return false;
 	if (hasAnthropicMessageControls(msg)) return true;
 	if (typeof msg.content === "string") return msg.content.trim().length > 0;
-	return msg.content.some(block => (block.type === "text" && block.text.trim().length > 0) || block.type === "image");
+	return msg.content.some(
+		block =>
+			(block.type === "text" && block.text.trim().length > 0) ||
+			block.type === "image" ||
+			block.type === "audio" ||
+			block.type === "video",
+	);
 }
 
 function getLatestSurvivingAssistantIndex(
@@ -654,21 +717,33 @@ export function dropsForeignReasoningPayload(
 	return !isSameModelTurn(turn, model);
 }
 
-/**
- * Targets that have proven they read unsigned foreign thinking when replayed
- * natively. This is a semantic-carry allowlist only: OpenAI-compatible
- * `reasoning_content` schema requirements and llama.cpp cache-prefix replay are
- * handled by their encoders and MUST NOT make foreign thinking look meaningful.
- */
-function targetReadsForeignThinking(model: Model, compat: Model["compat"]): boolean {
-	if (compat === undefined) return false;
-	if (model.api === "anthropic-messages") {
-		return "replayUnsignedThinking" in compat && compat.replayUnsignedThinking === true;
+/** Filler the chat encoder may use on tool turns with no readable reasoning. Exact-replay hosts reject it. */
+export function toolReasoningPlaceholder(compat: ResolvedOpenAISharedCompat): string | undefined {
+	if (!compat.requiresReasoningContentForToolCalls || !compat.allowsSyntheticReasoningContentForToolCalls) {
+		return undefined;
 	}
-	if (model.api !== "openai-completions") return false;
-	if (!("thinkingFormat" in compat)) return false;
-	if (compat.requiresThinkingAsText) return false;
-	return model.reasoning && compat.thinkingFormat === "zai";
+	switch (compat.thinkingFormat) {
+		case "openai":
+		case "openrouter":
+		case "zai":
+			return ".";
+		default:
+			return undefined;
+	}
+}
+
+/** Which turns can replay another model's readable thinking without its wire signature. */
+function foreignThinkingReplay(model: Model, compat: Model["compat"]): "all" | "tools" | "none" {
+	if (compat === undefined) return "none";
+	if (model.api === "anthropic-messages") {
+		return "replayUnsignedThinking" in compat && compat.replayUnsignedThinking ? "all" : "none";
+	}
+	if (model.api !== "openai-completions" || !model.reasoning || !("thinkingFormat" in compat)) return "none";
+	if (compat.requiresThinkingAsText) return "none";
+	if (compat.thinkingFormat === "zai") return "all";
+	// Repeated synthetic dots can teach the model to emit just a dot. Fill only
+	// those required slots; other turns still need the visible-text fallback.
+	return toolReasoningPlaceholder(compat) && !compat.filterReasoningHistory ? "tools" : "none";
 }
 
 /**
@@ -709,7 +784,7 @@ export function completionsSendsOwnThinking(
  *   chat fallback shares the tool-call flag.
  * - Devin sends every turn's thinking in the prompt's `thinking` field.
  * Anthropic-format targets that accept unsigned thinking already read it via
- * `targetReadsForeignThinking`; Bedrock and Google reject or ignore unsigned
+ * `foreignThinkingReplay`; Bedrock and Google reject or ignore unsigned
  * reasoning, and Codex hosts no portable family.
  */
 function targetReplaysPlaintextReasoning(model: Model, compat: Model["compat"]): boolean {
@@ -1077,14 +1152,8 @@ export function transformMessages<TApi extends Api>(
 	// the history. Replaying them would 400 the target provider.
 	messages = sanitizeMalformedToolCalls(messages, model, declaredToolNames);
 
-	// Build a map of original tool call IDs to normalized IDs
-	const toolCallIdMap = new Map<string, string>();
-	// Responses-family assistant composite ids (`call_id|item_id`) normalized for
-	// a cross-provider target keyed by their `call_id` component, so a paired
-	// tool RESULT arriving with a DIFFERENT item half still resolves to the same
-	// normalized id. Only Responses-origin ids populate this (opaque Chat
-	// Completions ids pair by raw equality and must never be canonicalized).
-	const responsesCompositeIdMap = new Map<string, string>();
+	// A null entry shadows earlier normalization without rewriting a same-provider ID.
+	const emittedToolCallIds = new ToolCallIndex<string | null>();
 
 	const latestSurvivingAssistantIndex = getLatestSurvivingAssistantIndex(messages, model, declaredToolNames);
 	const invalidBoundThinkingAssistantIndexes = new Set<number>();
@@ -1111,6 +1180,7 @@ export function transformMessages<TApi extends Api>(
 	}
 	const targetHasReasoningSlot = targetReplaysPlaintextReasoning(model, targetCompat);
 	const stripsForeignReasoning = resolveCatalogPolicy(model).classifierCotExtraction === true;
+	const foreignReplay = foreignThinkingReplay(model, targetCompat);
 	// Inline <think> spans need the same omission policy as structured reasoning.
 	const splitsInbandThinking = stripsForeignReasoning || preferredDialect(model.id) === "anthropic";
 	const isClaudeTarget = classifyModel(model.provider, model.id, { lenient: true }).class === "anthropic";
@@ -1128,12 +1198,7 @@ export function transformMessages<TApi extends Api>(
 
 		// Handle toolResult messages - normalize toolCallId if we have a mapping
 		if (msg.role === "toolResult") {
-			const exactNormalizedId = toolCallIdMap.get(msg.toolCallId);
-			const normalizedId =
-				exactNormalizedId ??
-				(msg.toolCallId.includes("|")
-					? responsesCompositeIdMap.get(responsesCallComponent(msg.toolCallId))
-					: undefined);
+			const normalizedId = emittedToolCallIds.claim(msg.toolCallId);
 			if (normalizedId && normalizedId !== msg.toolCallId) {
 				return { ...msg, toolCallId: normalizedId };
 			}
@@ -1253,10 +1318,12 @@ export function transformMessages<TApi extends Api>(
 			// Latest abandoned turns are exempt because Anthropic requires thinking blocks
 			// from its most recent response to remain byte-for-byte unmodified.
 			const invalidStopReason = assistantMsg.stopReason === "aborted" || assistantMsg.stopReason === "error";
-			const abandonedToolUse =
-				!invalidStopReason &&
-				assistantMsg.stopReason !== "toolUse" &&
-				assistantMsg.content.some(b => b.type === "toolCall");
+			const mayHaveAbandonedCalls = !invalidStopReason && assistantMsg.stopReason !== "toolUse";
+			const fillToolReasoning = foreignReplay === "tools" && !stripsForeignReasoning && !isSameModel;
+			const hasToolCalls =
+				(mayHaveAbandonedCalls || fillToolReasoning) && assistantMsg.content.some(b => b.type === "toolCall");
+			const abandonedToolUse = mayHaveAbandonedCalls && hasToolCalls;
+			const replayForeignThinking = foreignReplay === "all" || (fillToolReasoning && hasToolCalls);
 			const lastBlockIndex = assistantMsg.content.length - 1;
 
 			const anthropicVisibleThinkingSurvivesReplay = (
@@ -1393,14 +1460,7 @@ export function transformMessages<TApi extends Api>(
 					) {
 						return sanitized.narration ? { type: "text" as const, text: sanitized.thinking } : [];
 					}
-					// Cross-model + cross-API: preserve native thinking only for
-					// targets proven to read unsigned foreign reasoning (Z.AI-format
-					// OpenAI-compatible targets, plus Anthropic-compatible
-					// `replayUnsignedThinking`). Tool-call schema requirements and
-					// llama.cpp cache-prefix replay are orthogonal encoder concerns;
-					// keeping inert foreign CoT native for those flags loses the
-					// canonical visible-text fallback without adding model context.
-					if (targetReadsForeignThinking(model, targetCompat)) {
+					if (replayForeignThinking) {
 						return sanitized.thinkingSignature ? { ...sanitized, thinkingSignature: undefined } : sanitized;
 					}
 					// Same model from another host: keep the full trace natively, minus
@@ -1522,22 +1582,10 @@ export function transformMessages<TApi extends Api>(
 						normalizedId = normalizeToolCallId(toolCall.id, model, assistantMsg);
 					}
 
-					if (normalizedId !== undefined) {
-						if (normalizedId !== toolCall.id) {
-							toolCallIdMap.set(toolCall.id, normalizedId);
-							normalizedToolCall = { ...normalizedToolCall, id: normalizedId };
-						}
-						// Record the Responses call-component → emitted-id mapping
-						// EVEN WHEN the assistant id is plain and normalization is
-						// identity. A composite RESULT (`call_A|fc_R`) for a plain
-						// Responses call `call_A` still needs this mapping to resolve
-						// onto the emitted id; without it the result stays composite
-						// and the target sees a call `call_A` beside a result
-						// `call_A|fc_R`, breaking call/result correspondence (and, on
-						// Anthropic, the id char rules).
-						if (isResponsesFamilyApi(assistantMsg.api)) {
-							responsesCompositeIdMap.set(responsesCallComponent(toolCall.id), normalizedId);
-						}
+					// Even an unchanged call ID can have a result with a different item suffix.
+					emittedToolCallIds.add(assistantMsg.api, toolCall.id, normalizedId ?? null);
+					if (normalizedId !== undefined && normalizedId !== toolCall.id) {
+						normalizedToolCall = { ...normalizedToolCall, id: normalizedId };
 					}
 
 					return normalizedToolCall;

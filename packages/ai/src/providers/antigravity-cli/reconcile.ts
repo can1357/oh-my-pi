@@ -5,14 +5,17 @@ import { matchesShakenText } from "@oh-my-pi/pi-utils/shake-text";
 import { PROVIDER_IMAGE_OMISSION_TEXT, parseProviderImageOmission } from "../../images/shared";
 import type {
 	AntigravityCliCheckpoint,
+	AssistantMessage,
 	DeveloperMessage,
 	ImageContent,
 	Message,
-	TextContent,
+	ToolCall,
 	ToolResultMessage,
+	UserContentBlock,
 	UserMessage,
 } from "../../types";
-import { isResponsesFamilyApi, responsesCallComponent } from "../transform-messages";
+import { ToolCallIndex, toolResultInteraction } from "../transform-messages";
+import { flattenFallbackMediaBlocks } from "../vision-guard";
 import type { McpContent, McpToolOutput } from "./mcp-bridge";
 import lateToolResultTemplate from "./late-tool-result.md" with { type: "text" };
 import resumeTurnTemplate from "./resume-turn.md" with { type: "text" };
@@ -40,6 +43,8 @@ export interface LedgerEntry {
 export interface Ledger {
 	entries: LedgerEntry[];
 	pendingToolCallId?: string;
+	/** Source positions not delivered in full, including projected assistant replies. */
+	omitted?: ReadonlySet<number>;
 }
 
 /** New user-side input for agy. */
@@ -52,6 +57,7 @@ export type TurnPlan =
 			conversationId: string;
 			digest: string;
 			checkpoint: AntigravityCliCheckpoint;
+			omitted?: readonly number[];
 			replay: Message[];
 	  }
 	| { kind: "fresh"; replay: Message[] };
@@ -61,7 +67,15 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 	if (
 		ledger &&
 		messages.length > ledger.entries.length &&
-		ledger.entries.every((entry, index) => holds(entry, messages[index]!))
+		ledger.entries.every((entry, index) => {
+			const message = messages[index]!;
+			// An elision can rely on a native copy only if the replay actually delivered it.
+			if (!ledger.omitted?.has(index)) return holds(entry, message);
+			if (requiresDelivery(message)) return false;
+			if (message.role === "assistant" || (message.role === "toolResult" && message.prunedAt !== undefined))
+				return holds(entry, message);
+			return entry.digest === transcriptDigest([message]);
+		})
 	) {
 		const tail = messages.slice(ledger.entries.length);
 		const first = tail[0];
@@ -81,12 +95,19 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 		if (message?.role !== "assistant") continue;
 		const payload = message.providerPayload;
 		if (payload?.type !== "antigravityCli" || !payload.checkpoint) continue;
-		if (transcriptDigest(messages.slice(0, index + 1)) !== payload.digest) continue;
+		if (payload.omitted?.some(i => i >= index || !messages[i] || requiresDelivery(messages[i]))) continue;
+		const prefix = messages.slice(0, index + 1);
+		const digest =
+			payload.replayVersion === 2
+				? transcriptDigest(prefix, payload.omitted && new Set(payload.omitted))
+				: transcriptDigest(prefix, undefined, true);
+		if (digest !== payload.digest) continue;
 		return {
 			kind: "restore",
 			conversationId: payload.conversationId,
 			digest: payload.digest,
 			checkpoint: payload.checkpoint,
+			omitted: payload.omitted,
 			replay: messages.slice(index + 1),
 		};
 	}
@@ -94,10 +115,14 @@ export function planTurn(messages: readonly Message[], ledger: Ledger | undefine
 }
 
 /** Fingerprint model-visible ordered content, excluding timestamps, usage and presentation metadata. */
-export function transcriptDigest(messages: readonly Message[]): string {
+export function transcriptDigest(
+	messages: readonly Message[],
+	omitted?: ReadonlySet<number>,
+	legacyMedia = false,
+): string {
 	const hash = new Bun.SHA256();
-	for (const message of messages) {
-		hash.update(stableStringifyJson(messageContent(message)));
+	for (const [index, message] of messages.entries()) {
+		hash.update(stableStringifyJson(messageContent(message, legacyMedia, omitted?.has(index))));
 		hash.update("\n");
 	}
 	return hash.digest("hex");
@@ -147,124 +172,271 @@ function holds(entry: LedgerEntry, message: Message): boolean {
 	return typeof prior.omitted === "number" && current.omitted === prior.omitted + dropped;
 }
 
-/**
- * Build the replay prompt for a new agy conversation. A replay without new input was rebuilt
- * mid-turn, so it ends by asking agy to resume that turn. When the replay is too large, it keeps
- * every user and developer message except background job results, the tool call whose result the
- * turn continues from, and the answer new input follows. It then adds the newest earlier replies,
- * tool calls and job results that fit, and tells the model how many messages were left out.
- * Reject when that required context alone is too large: dropping any of it could lose the request
- * or a constraint on it.
- */
-export function replayPrompt(replay: readonly Message[]): ContentBlock[] {
-	const split = trailingInputStart(replay);
-	const originalBlocks = replayBlocks(replay, split);
-	if (textBytes(originalBlocks) <= REPLAY_TEXT_LIMIT) {
-		return originalBlocks;
-	}
+interface ReplayGroup {
+	indices: number[];
+	required: boolean;
+	results?: Map<number, ToolCall>;
+}
 
-	const input = replay.slice(split).flatMap(message => (isInputMessage(message) ? inputBlocks(message) : []));
-	const inputBytes = textBytes(input);
-	if (inputBytes > REPLAY_TEXT_LIMIT) throw oversizedInput(inputBytes);
-	const history = replay.slice(0, split);
-	const open: ContentBlock = { type: "text", text: prompt.render(transcriptTemplate, {}) };
-	const close: ContentBlock = { type: "text", text: "</conversation-checkpoint>" };
-	const hasInput = split < replay.length;
-	const trailing = hasInput ? input : [resumeTurnBlock()];
+function isRequiredInput(message: Message): boolean {
+	return message.role === "user" || (message.role === "developer" && !message.jobResult);
+}
 
-	// Tasks, steering, continue directives, summaries, rules and system-frame carriers all constrain the work.
-	// Background job results are context, like tool results.
-	const pinned = new Set<number>();
-	for (let index = 0; index < split; index++) {
-		const message = history[index]!;
-		if (message.role === "user" || (message.role === "developer" && !message.jobResult)) pinned.add(index);
-	}
-	// Each tool-call message travels with the results it owns; a result without its call answers nothing.
-	const units = new Map<number, number[]>();
-	const unitOf = new Map<number, number>();
-	const callOwner = new Map<string, number>();
-	// Codex/Responses results may carry `call_id|item_id` while their call carries another form of the
-	// same `call_id`. Pair with the nearest earlier exact id, else an earlier Responses call's `call_id`.
-	const responsesCallOwner = new Map<string, number>();
-	for (let index = 0; index < split; index++) {
-		const message = history[index]!;
-		if (message.role === "assistant" && message.content.some(part => part.type === "toolCall")) {
-			units.set(index, [index]);
-			const responses = isResponsesFamilyApi(message.api);
-			for (const part of message.content) {
-				if (part.type !== "toolCall" || typeof part.id !== "string") continue;
-				callOwner.set(part.id, index);
-				if (responses) responsesCallOwner.set(responsesCallComponent(part.id), index);
+function requiresDelivery(message: Message): boolean {
+	return message.role === "toolResult" ? carriesAnswer(message) : isRequiredInput(message);
+}
+
+function carriesAnswer(result: ToolResultMessage, call?: ToolCall): boolean {
+	if (result.attribution === "user") return true;
+	const interaction = toolResultInteraction(result.details);
+	if (interaction === "unexecuted") return false;
+	if (interaction === "settings-decision") return true;
+	// Interrupted forms can carry an answer without structured details.
+	if (result.toolName === "ask" || call?.name === "ask") return interaction !== "empty-form";
+	// An approval denial is recorded as a tool error without separate decision metadata.
+	return result.isError;
+}
+
+/** Pair in transcript order. A future provider switch must not change the owner of an earlier result. */
+function replayGroups(messages: readonly Message[], split: number, hasRequest: boolean): ReplayGroup[] {
+	const calls = new ToolCallIndex<{ group: ReplayGroup; call: ToolCall }>();
+	const groups: ReplayGroup[] = [];
+	const batches = new Map<string, ReplayGroup>();
+	let afterSummary = false;
+	for (const [index, message] of messages.entries()) {
+		if (message.role === "toolResult") {
+			const match = calls.claim(message.toolCallId);
+			if (match) {
+				const { group, call } = match;
+				group.indices.push(index);
+				(group.results ??= new Map()).set(index, call);
+				const owner = messages[group.indices[0]!]!;
+				const continuing =
+					index === split - 1 &&
+					owner.role === "assistant" &&
+					owner.stopReason !== "error" &&
+					owner.stopReason !== "aborted";
+				if (continuing) group.required = true;
+			} else if (carriesAnswer(message) || afterSummary) {
+				// Handoff can fold a call into the summary before its result arrives.
+				groups.push({ indices: [index], required: carriesAnswer(message) || index === split - 1 });
 			}
-		} else if (message.role === "toolResult" && typeof message.toolCallId === "string") {
-			const owner =
-				callOwner.get(message.toolCallId) ?? responsesCallOwner.get(responsesCallComponent(message.toolCallId));
-			if (owner === undefined) continue;
-			units.get(owner)!.push(index);
-			unitOf.set(index, owner);
+			continue;
+		}
+		if (isInputMessage(message)) {
+			if (message.role === "user" && message.historyRewriteAt !== undefined) afterSummary = true;
+			groups.push({
+				indices: [index],
+				required: isRequiredInput(message) || (!hasRequest && index === messages.length - 1),
+			});
+			continue;
+		}
+		afterSummary = false;
+		const payload = message.providerPayload;
+		// A job preview can insert a user-role image between siblings. Only the native batch ID links them.
+		const key = payload?.type === "antigravityCli" ? payload.toolBatch : undefined;
+		let group = key ? batches.get(key) : undefined;
+		if (!group) {
+			group = { indices: [], required: false };
+			groups.push(group);
+			if (key) batches.set(key, group);
+		}
+		group.indices.push(index);
+		for (const call of message.content) {
+			if (call.type === "toolCall") calls.add(message.api, call.id, { group, call });
 		}
 	}
-	const last = history.at(-1);
-	const continuedFrom = last?.role === "toolResult" ? unitOf.get(split - 1) : undefined;
-	const continuedCall = continuedFrom === undefined ? undefined : history[continuedFrom];
-	if (
-		continuedCall?.role === "assistant" &&
-		continuedCall.stopReason !== "error" &&
-		continuedCall.stopReason !== "aborted"
-	) {
-		for (const member of units.get(continuedFrom!)!) pinned.add(member);
-	} else if (hasInput && last?.role === "assistant" && !units.has(split - 1)) {
-		// New input may refer to the answer it follows.
-		pinned.add(split - 1);
-	}
+	return groups;
+}
 
-	const historyBlocksByMessage = history.map(historyBlocks);
-	const historyBytes = historyBlocksByMessage.map(textBytes);
-	const fixedBytes = textBytes([open, close, ...trailing]);
-	const selected = new Set<number>(pinned);
-	let keptHistoryBytes = 0;
-	for (const index of selected) keptHistoryBytes += historyBytes[index]!;
-	const omittedCount = () => split - selected.size;
-	const omissionBytes = (count: number) => (count > 0 ? textBytes([omissionBlock(count)]) : 0);
-	const currentBytes = () => fixedBytes + keptHistoryBytes + omissionBytes(omittedCount());
-	if (currentBytes() > REPLAY_TEXT_LIMIT) {
-		// Only the checkpoint framing overflows, so no history could fit beside the input anyway.
-		if (pinned.size === 0 && hasInput) return input;
-		throw oversizedActiveReplay(currentBytes());
-	}
+function projectReply(message: AssistantMessage, calls?: ReadonlySet<string>): ContentBlock[] | undefined {
+	const content = message.content.filter(
+		part => part.type === "text" || part.type === "image" || (part.type === "toolCall" && calls?.has(part.id)),
+	);
+	if (content.length === message.content.length) return undefined;
+	return content.length ? historyBlocks({ ...message, content }) : [];
+}
 
-	for (let index = split - 1; index >= 0; index--) {
-		if (selected.has(index) || history[index]!.role === "toolResult") continue;
-		const unit = units.get(index) ?? [index];
-		// A call that has no result yet shows nothing agy can use.
-		if (units.has(index) && unit.length === 1) continue;
-		const additions = unit.filter(member => !selected.has(member));
-		const addedBytes = additions.reduce((sum, member) => sum + historyBytes[member]!, 0);
-		const candidateBytes =
-			fixedBytes + keptHistoryBytes + addedBytes + omissionBytes(omittedCount() - additions.length);
-		if (candidateBytes > REPLAY_TEXT_LIMIT) continue;
-		for (const member of additions) selected.add(member);
-		keptHistoryBytes += addedBytes;
-	}
-
-	const omitted = split - selected.size;
-	const note = omitted > 0 ? omissionBlock(omitted) : undefined;
-	const blocks: ContentBlock[] = [open];
-	let noteWritten = false;
-	for (let index = 0; index < split; index++) {
-		if (selected.has(index)) blocks.push(...historyBlocksByMessage[index]!);
-		else if (!noteWritten && note) {
-			blocks.push(note);
-			noteWritten = true;
+/** Keep visible dialogue independently of the tool calls that share an assistant message. */
+function selectReplay(
+	replay: readonly Message[],
+	parts: ContentBlock[][],
+	groups: ReplayGroup[],
+	split: number,
+	framing: number,
+	onOmit?: (index: number) => void,
+): { bare: boolean; note?: ContentBlock } {
+	const selected = new Map<number, ContentBlock[]>();
+	const projected = new Set<number>();
+	const splitDecisions: ReplayGroup[] = [];
+	let keptBytes = framing;
+	let fullBytes = framing;
+	let fullCount = 0;
+	let requiresHistory = false;
+	for (const group of groups) {
+		let answered: Set<string> | undefined;
+		let pinned: Set<string> | undefined;
+		if (group.results) {
+			answered = new Set();
+			pinned = group.required ? answered : new Set();
+			for (const [index, call] of group.results) {
+				answered.add(call.id);
+				const result = replay[index]!;
+				if (!group.required && result.role === "toolResult" && carriesAnswer(result, call)) pinned.add(call.id);
+			}
+			if (pinned.size && pinned.size < answered.size) splitDecisions.push(group);
+		}
+		for (const index of group.indices) {
+			const message = replay[index]!;
+			let minimum: ContentBlock[] | undefined;
+			if (message.role === "assistant") {
+				const full = projectReply(message, answered);
+				if (full) {
+					parts[index] = full;
+					projected.add(index);
+				}
+				minimum = pinned?.size === answered?.size ? parts[index] : (projectReply(message, pinned) ?? parts[index]);
+				// A side question can refer to an in-flight call. Never describe it as executed.
+				if (index === split - 1 && split < replay.length && !answered) {
+					const content = message.content.filter(
+						part =>
+							part.type === "text" ||
+							part.type === "image" ||
+							(part.type === "toolCall" && typeof part.id === "string" && part.id),
+					);
+					if (content.some(part => part.type === "toolCall")) {
+						parts[index] = historyBlocks({ ...message, content }, "assistant", "pending_tool_call");
+						if (content.length === message.content.length) projected.delete(index);
+					}
+				}
+			} else if (message.role === "toolResult") {
+				const call = group.results?.get(index);
+				if (!call) parts[index] = historyBlocks(message, "stale-tool-result");
+				if (group.required || (call && pinned?.has(call.id))) minimum = parts[index];
+			} else if (group.required) minimum = parts[index];
+			if (parts[index]!.length) {
+				fullCount++;
+				fullBytes += textBytes(parts[index]!);
+			}
+			if (!minimum?.length) continue;
+			selected.set(index, minimum);
+			keptBytes += textBytes(minimum);
+			if (index < split) requiresHistory = true;
 		}
 	}
-	blocks.push(close, ...trailing);
-	const finalBytes = textBytes(blocks);
-	if (finalBytes > REPLAY_TEXT_LIMIT) throw oversizedActiveReplay(finalBytes);
-	logger.debug("Antigravity CLI replay left out earlier messages to fit its size limit", {
-		omitted,
-		kept: selected.size,
+
+	// Only the decimal count varies. A full projection needs no omission notice.
+	const noteBytes = textBytes([omissionBlock(1)]) - 1;
+	const total = (size: number, count: number) => size + (count ? noteBytes + String(count).length : 0);
+	if (fullCount === replay.length && fullBytes <= REPLAY_TEXT_LIMIT) {
+		for (const index of projected) onOmit?.(index);
+		return { bare: false };
+	}
+	const required = total(keptBytes, replay.length - selected.size);
+	const bare = required > REPLAY_TEXT_LIMIT;
+	if (bare && (split === replay.length || requiresHistory)) throw oversizedActiveReplay(required);
+
+	function include(group: ReplayGroup): void {
+		if (group.required) return;
+		let extra = 0;
+		let restored = 0;
+		for (const index of group.indices) {
+			const blocks = parts[index]!;
+			if (!blocks.length) continue;
+			const prior = selected.get(index);
+			if (prior === blocks) continue;
+			extra += textBytes(blocks) - (prior ? textBytes(prior) : 0);
+			if (!prior) restored++;
+		}
+		if (
+			(!extra && !restored) ||
+			total(keptBytes + extra, replay.length - selected.size - restored) > REPLAY_TEXT_LIMIT
+		)
+			return;
+		for (const index of group.indices) if (parts[index]!.length) selected.set(index, parts[index]!);
+		keptBytes += extra;
+	}
+
+	if (!bare) {
+		// Prefer the evidence that accompanied a decision over unrelated output.
+		for (let i = splitDecisions.length - 1; i >= 0; i--) include(splitDecisions[i]!);
+		const activeStart = groups.findLastIndex(group => {
+			const index = group.indices[0]!;
+			const message = replay[index]!;
+			return index < split && message.role === "user" && !message.steering;
+		});
+		// A job delivered with the request can be the reason for the investigation.
+		let trigger: ReplayGroup | undefined;
+		for (let i = activeStart + 1; i < groups.length; i++) {
+			const group = groups[i]!;
+			const message = replay[group.indices[0]!]!;
+			if (!isInputMessage(message)) break;
+			if (message.role === "developer" && message.jobResult) trigger = group;
+		}
+		if (trigger) include(trigger);
+		for (let i = groups.length - 1; i > activeStart; i--) {
+			const group = groups[i]!;
+			if (group.results) include(group);
+		}
+		for (let i = groups.length - 1; i >= 0; i--) include(groups[i]!);
+	}
+	const omitted = replay.length - selected.size;
+	for (let index = 0; index < replay.length; index++) {
+		const kept = selected.get(index);
+		if (kept !== parts[index] || projected.has(index)) onOmit?.(index);
+		parts[index] = kept ?? [];
+	}
+	logger.debug("Antigravity CLI bounded replay", { omitted, kept: selected.size });
+	return { bare, note: !bare && omitted ? omissionBlock(omitted) : undefined };
+}
+
+/** Budget the whole ACP prompt, including any tool result delivered ahead of steering. Omission positions are relative to the replay. */
+export function replayPrompt(
+	replay: readonly Message[],
+	onOmit?: (index: number) => void,
+	prefix?: readonly ContentBlock[],
+): ContentBlock[] {
+	let split = replay.length;
+	while (split > 0 && isInputMessage(replay[split - 1]!)) split--;
+	const hasRequest = prefix !== undefined || (split < replay.length && replay.findLastIndex(isRequiredInput) >= split);
+	const open: ContentBlock | undefined = split
+		? { type: "text", text: prompt.render(transcriptTemplate, {}) }
+		: undefined;
+	const close: ContentBlock = { type: "text", text: "</conversation-checkpoint>" };
+	const resume = split > 0 && split === replay.length ? resumeTurnBlock() : undefined;
+	const reserved = prefix ? textBytes(prefix) : 0;
+	const framing = reserved + (open ? textBytes([open, close]) + (resume ? textBytes([resume]) : 0) : 0);
+	let bytes = framing;
+	let inputBytes = 0;
+	const parts = replay.map((message, index) => {
+		const direct = index >= split && isInputMessage(message);
+		const blocks = direct ? inputBlocks(message) : historyBlocks(message);
+		const size = textBytes(blocks);
+		bytes += size;
+		if (direct && (isRequiredInput(message) || (!hasRequest && index === replay.length - 1))) inputBytes += size;
+		return blocks;
 	});
+	if (inputBytes > REPLAY_TEXT_LIMIT) throw oversizedInput(inputBytes);
+	if (reserved + inputBytes > REPLAY_TEXT_LIMIT) throw oversizedActiveReplay(reserved + inputBytes);
+
+	const selection =
+		bytes > REPLAY_TEXT_LIMIT
+			? selectReplay(replay, parts, replayGroups(replay, split, hasRequest), split, framing, onOmit)
+			: undefined;
+	let note = selection?.note;
+	const blocks: ContentBlock[] = prefix ? [...prefix] : [];
+	if (open && !selection?.bare) blocks.push(open);
+	for (let i = 0; i < split; i++) {
+		if (!parts[i]!.length && note) {
+			blocks.push(note);
+			note = undefined;
+		}
+		blocks.push(...parts[i]!);
+	}
+	if (note) blocks.push(note);
+	if (open && !selection?.bare) blocks.push(close);
+	if (resume) blocks.push(resume);
+	for (let i = split; i < parts.length; i++) blocks.push(...parts[i]!);
 	return blocks;
 }
 
@@ -272,26 +444,6 @@ function oversizedInput(bytes: number): Error {
 	return new Error(
 		`Antigravity CLI input is ${bytes} bytes, over the ${REPLAY_TEXT_LIMIT}-byte replay limit. Shorten it or use another model; the prompt was not sent.`,
 	);
-}
-
-function trailingInputStart(replay: readonly Message[]): number {
-	let split = replay.length;
-	while (split > 0 && isInputMessage(replay[split - 1]!)) split--;
-	return split;
-}
-
-function replayBlocks(replay: readonly Message[], split: number): ContentBlock[] {
-	const blocks: ContentBlock[] = [];
-	if (split > 0) {
-		blocks.push({ type: "text", text: prompt.render(transcriptTemplate, {}) });
-		for (const message of replay.slice(0, split)) blocks.push(...historyBlocks(message));
-		blocks.push({ type: "text", text: "</conversation-checkpoint>" });
-		if (split === replay.length) blocks.push(resumeTurnBlock());
-	}
-	for (const message of replay.slice(split)) {
-		if (isInputMessage(message)) blocks.push(...inputBlocks(message));
-	}
-	return blocks;
 }
 
 function resumeTurnBlock(): ContentBlock {
@@ -304,13 +456,15 @@ function omissionBlock(count: number): ContentBlock {
 
 function oversizedActiveReplay(bytes: number): Error {
 	return new Error(
-		`Antigravity CLI required context is ${bytes} bytes, over the ${REPLAY_TEXT_LIMIT}-byte replay limit. Use another model; the prompt was not sent.`,
+		`Antigravity CLI required context is ${bytes} bytes, over the ${REPLAY_TEXT_LIMIT}-byte replay limit. Compact the conversation or shorten the request; the prompt was not sent.`,
 	);
 }
 
-/** One earlier message as labelled replay history. */
-function historyBlocks(message: Message): ContentBlock[] {
-	const tag = message.role === "toolResult" ? "tool_result" : message.role;
+function historyBlocks(
+	message: Message,
+	tag: string = message.role === "toolResult" ? "tool_result" : message.role,
+	callTag = "tool_call",
+): ContentBlock[] {
 	const attrs =
 		message.role === "toolResult"
 			? ` id=${JSON.stringify(message.toolCallId)} name=${JSON.stringify(message.toolName)} error=${message.isError}`
@@ -318,7 +472,7 @@ function historyBlocks(message: Message): ContentBlock[] {
 	const blocks: ContentBlock[] = [{ type: "text", text: `<${tag}${attrs}>` }];
 	if (typeof message.content === "string") blocks.push({ type: "text", text: message.content });
 	else
-		for (const part of message.content) {
+		for (const part of replayContent(message)) {
 			switch (part.type) {
 				case "text":
 					blocks.push({ type: "text", text: part.text });
@@ -332,7 +486,7 @@ function historyBlocks(message: Message): ContentBlock[] {
 				case "toolCall":
 					blocks.push({
 						type: "text",
-						text: `<tool_call id=${JSON.stringify(part.id)} name=${JSON.stringify(part.name)}>${stableStringifyJson(part.arguments)}</tool_call>`,
+						text: `<${callTag} id=${JSON.stringify(part.id)} name=${JSON.stringify(part.name)}>${stableStringifyJson(part.arguments)}</${callTag}>`,
 					});
 					break;
 			}
@@ -387,7 +541,7 @@ export function toolResultDelivery(result: ToolResultMessage): ToolResultDeliver
 	const texts: McpContent[] = [];
 	const images: ImageContent[] = [];
 	let textBytes = 0;
-	for (const part of result.content) {
+	for (const part of flattenFallbackMediaBlocks(result.content)) {
 		if (part.type === "image") {
 			images.push(part);
 		} else {
@@ -422,27 +576,33 @@ export function isInputMessage(message: Message): message is InputMessage {
 	return message.role === "user" || message.role === "developer";
 }
 
-function contentBlocks(content: string | readonly (TextContent | ImageContent)[]): ContentBlock[] {
+function contentBlocks(content: string | readonly UserContentBlock[]): ContentBlock[] {
 	if (typeof content === "string") return [{ type: "text", text: content }];
-	return content.map(part =>
+	return flattenFallbackMediaBlocks(content).map(part =>
 		part.type === "text"
 			? { type: "text", text: part.text }
 			: { type: "image", data: part.data, mimeType: part.mimeType },
 	);
 }
 
-function messageContent(message: Message): unknown {
+function replayContent(message: Message) {
+	if (message.role === "assistant") return message.content;
+	if (typeof message.content === "string") return [{ type: "text" as const, text: message.content }];
+	return flattenFallbackMediaBlocks(message.content);
+}
+
+function messageContent(message: Message, legacyMedia: boolean, omitThinking = false): unknown {
 	const content =
 		typeof message.content === "string"
 			? [{ type: "text", text: message.content }]
-			: message.content.flatMap((part): unknown[] => {
+			: (legacyMedia ? message.content : replayContent(message)).flatMap((part): unknown[] => {
 					switch (part.type) {
 						case "text":
 							return [{ type: part.type, text: part.text }];
 						case "image":
 							return [{ type: part.type, data: part.data, mimeType: part.mimeType }];
 						case "thinking":
-							return [{ type: part.type, thinking: part.thinking }];
+							return omitThinking ? [] : [{ type: part.type, thinking: part.thinking }];
 						case "toolCall":
 							return [{ type: part.type, id: part.id, name: part.name, arguments: part.arguments }];
 						// Opaque blocks from other providers are not sent to agy.
@@ -464,7 +624,7 @@ function messageContent(message: Message): unknown {
 function ledgerParts(message: Message): LedgerPart[] {
 	if (typeof message.content === "string") return [{ type: "text", text: message.content }];
 	const parts: LedgerPart[] = [];
-	for (const part of message.content) {
+	for (const part of replayContent(message)) {
 		switch (part.type) {
 			case "text":
 				parts.push({ type: "text", text: part.text });

@@ -95,7 +95,7 @@ test("compact automatic thinking distinguishes pending, low and high in the mode
 	});
 });
 
-test("compact pinned thinking keeps its icon separated from the model name", () => {
+test.each(["high", "persistent"])("compact pinned %s keeps its icon separated from the model name", level => {
 	const env = staticEnvironment(loadThemeSync("dark", { symbolPreset: "nerd" }));
 	const { symbols } = env.theme();
 	const settings: StatusLineSettings = {
@@ -108,11 +108,11 @@ test("compact pinned thinking keeps its icon separated from the model name", () 
 		try {
 			const { preview } = createStatusLine({
 				settings: () => settings,
-				facts: () => corpusStatusFacts(),
+				facts: () => ({ ...corpusStatusFacts(), thinkingLevel: level }),
 				placement: () => ({ bar: "full", gap: false, autocomplete: false }),
 			});
 			const bar = preview(undefined);
-			const effort = symbols.symbol("thinking.high").split(" ")[0];
+			const effort = symbols.symbol(`thinking.${level}`).split(" ")[0];
 			expect(Bun.stripANSI(paintNode(env, bar, 40).rows[0] ?? "").trim()).toBe(`${effort} Opus`);
 		} finally {
 			dispose();

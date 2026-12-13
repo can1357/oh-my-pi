@@ -764,6 +764,61 @@ describe("buildSessionContext", () => {
 			expect(roles(buildSessionContext(entries, "a1"))).toEqual(["user"]);
 		});
 
+		it("retains both calls in a legacy batch whose IDs were duplicated", () => {
+			const batch = [call("same", "read"), call("same", "grep")];
+			const { messages } = buildSessionContext(
+				[
+					asst("batch", null, batch, "toolUse"),
+					toolResult("a", "batch", "same", "read", "first"),
+					toolResult("b", "a", "same", "grep", "second"),
+				],
+				"b",
+			);
+			expect(messages[0]).toMatchObject({ role: "assistant", content: batch });
+		});
+
+		it("keeps the Codex question when the persisted result adds an item id", () => {
+			const choice = call("call_q", "ask", { html: "B means offline only" });
+			const entries = [
+				msg("task", null, "user", "Pick a channel"),
+				asst("ask", "task", [choice, call("unused")], "toolUse", { api: "openai-codex-responses" }),
+				toolResult("answer", "ask", "call_q|fc_answer", "ask", "B"),
+			];
+			const { messages } = buildSessionContext(entries, "answer");
+			expect(messages[1]).toMatchObject({ role: "assistant", content: [choice] });
+			expect(messages[2]).toMatchObject({ role: "toolResult", toolCallId: "call_q|fc_answer" });
+		});
+
+		it("discards an aborted composite result without removing a later call that reused its ID", () => {
+			const entries = [
+				msg("task", null, "user", "Try again"),
+				asst("abort", "task", [call("call_a")], "aborted", { api: "openai-responses" }),
+				toolResult("skipped", "abort", "call_a|fc_old", "bash", "skipped"),
+				asst("retry", "skipped", [call("call_a")], "toolUse"),
+				toolResult("ok", "retry", "call_a", "bash", "executed"),
+			];
+			const { messages } = buildSessionContext(entries, "ok");
+			expect(messages.map(message => message.role)).toEqual(["user", "assistant", "toolResult"]);
+			expect(messages[2]).toMatchObject({ role: "toolResult", content: [{ type: "text", text: "executed" }] });
+		});
+
+		it.each(["openai-completions", "openai-responses"] as const)(
+			"keeps the new question when its answer reuses a completed %s ID",
+			api => {
+				const question = call("call_A|fc_new", "ask", { html: "B means local only" });
+				const entries = [
+					msg("task", null, "user", "Choose a database"),
+					asst("read", "task", [call("call_A", "read")], "toolUse", { api }),
+					toolResult("contents", "read", "call_A", "read", "old.txt"),
+					asst("ask", "contents", [question], "toolUse", { api: "openai-responses" }),
+					toolResult("answer", "ask", "call_A", "ask", "B"),
+				];
+				const { messages } = buildSessionContext(entries, "answer");
+				expect(messages[3]).toMatchObject({ role: "assistant", content: [question] });
+				expect(messages[4]).toMatchObject({ role: "toolResult", toolCallId: "call_A", content: [{ text: "B" }] });
+			},
+		);
+
 		it("strips a dangling mid-path assistant turn while leaving a paired turn intact", () => {
 			// The dangling turn's results live on a sibling branch; the paired turn's result is on-path.
 			const ctx = buildSessionContext(
