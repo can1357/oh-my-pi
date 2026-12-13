@@ -90,6 +90,36 @@ export function SearchSelector<T>(props: SearchSelectorProps<T>): JSXNode {
 	const noun = source.noun ?? "results";
 	const windowed = (): boolean => props.windowed?.() === true;
 
+	/** Every item seen, in first-seen order; ids by identity (label and description, repeats numbered). */
+	const catalogue: TspPickerItem[] = [];
+	const ids = new Map<string, { id: string; plain: string }>();
+	const catalogueRevision = signal(0);
+	/** `items` as listed, appended to `before` (whose repeats they continue numbering). */
+	const register = (items: readonly ExtensionUISearchItem<T>[], before: readonly Entry<T>[] = []): Entry<T>[] => {
+		const seen = new Map<string, number>();
+		const identity = (item: ExtensionUISearchItem<T>): string => {
+			const base = `${item.label}\u0000${item.description ?? ""}`;
+			const occurrence = seen.get(base) ?? 0;
+			seen.set(base, occurrence + 1);
+			return occurrence === 0 ? base : `${base}\u0000${occurrence}`;
+		};
+		for (const entry of before) identity(entry.item);
+		const start = catalogue.length;
+		const out = items.map(item => {
+			const key = identity(item);
+			let known = ids.get(key);
+			if (!known) {
+				known = { id: `i${ids.size}`, plain: plainInlineMarkdown(item.label) };
+				ids.set(key, known);
+				const detail = item.description ? plainInlineMarkdown(item.description) : undefined;
+				catalogue.push({ id: known.id, label: known.plain, ...(detail ? { detail } : {}) });
+			}
+			return { id: known.id, item, plain: known.plain };
+		});
+		if (catalogue.length > start) catalogueRevision.set(catalogueRevision.peek() + 1);
+		return out;
+	};
+
 	const search = signal<LineState>({ text: "", cursor: 0 });
 	/** What the typed text resolves to on its own. */
 	const direct = signal<readonly Entry<T>[]>([]);
