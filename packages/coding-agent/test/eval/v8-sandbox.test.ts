@@ -902,7 +902,7 @@ describe("V8 sandbox eval mode", () => {
 
 		// 3. Unknown synthetic __* bridge fails closed via V8_ALLOWED_BRIDGES.
 		await expect(handleV8ToolCall("__future_js_only__", {}, { session: h1.toolSession })).rejects.toThrow(
-			/Unknown eval bridge operation in V8 sandbox/i,
+			/Bridge __future_js_only__ is not enabled in this runtime/i,
 		);
 
 		// 4. Extension tool_call hook rewriting a package probe path fails closed instead of probing the original target.
@@ -1017,7 +1017,8 @@ describe("V8 sandbox eval mode", () => {
 
 			// 6. Host prelude targeting a restrictedFolder requires approval (fails closed without UI).
 			const commitPrelude = createCommitPrelude(h.toolSession);
-			h.toolSession.getEvalPreludes = () => [{ ...commitPrelude, enabled: () => true }];
+			const enabledCommitPrelude = { ...commitPrelude, enabled: () => true };
+			h.toolSession.getEvalPreludes = () => [enabledCommitPrelude];
 			const preludeRes = await h.run(`
 				let err = "";
 				try {

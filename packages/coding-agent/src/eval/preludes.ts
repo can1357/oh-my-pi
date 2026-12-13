@@ -195,7 +195,7 @@ async function approvePreludeInvocation(
 	definition: EvalPreludeDefinition,
 	parameters: unknown,
 	context: EvalPreludeContext,
-): Promise<void> {
+): Promise<unknown> {
 	context.signal?.throwIfAborted();
 	// Fourth execute-time site: same helper as wrapper/cursor/mcp so a missing
 	// context cannot silently yolo. Empty `context.context` fail-closes;
@@ -204,9 +204,17 @@ async function approvePreludeInvocation(
 	const { approvalMode: mode, userPolicies: policies } = resolveApprovalFromContext(
 		context.context ?? (settings ? { settings } : undefined),
 	);
-	const subject: { name: string; approval?: ToolApproval } = { name: definition.name };
-	if (definition.approval !== undefined) subject.approval = definition.approval;
-	// A prelude names no path of its own, so a restricted folder matches it by the session's directory.
+	const subject: ApprovalSubject = {
+		name: definition.name,
+		...(definition.approval !== undefined && { approval: definition.approval }),
+		...(definition.approvalCacheTargets !== undefined && { approvalCacheTargets: definition.approvalCacheTargets }),
+		...(definition.approvalRestrictionPaths !== undefined && {
+			approvalRestrictionPaths: definition.approvalRestrictionPaths,
+		}),
+		...(definition.approvalTouchesFilesystem !== undefined && {
+			approvalTouchesFilesystem: definition.approvalTouchesFilesystem,
+		}),
+	};
 	const resolved = resolveApproval(
 		subject,
 		parameters,
@@ -216,7 +224,7 @@ async function approvePreludeInvocation(
 		approvalRestrictions(settings, context.session.cwd),
 	);
 	if (resolved.policy === "deny") throw denyError(resolved, definition.name);
-	if (resolved.policy !== "prompt") return;
+	if (resolved.policy !== "prompt") return parameters;
 
 	const ui = context.context?.hasUI === false ? undefined : context.context?.ui;
 	// Through the session's broker the approval is reported like a tool's (events and journal) and an extension
@@ -253,6 +261,7 @@ async function approvePreludeInvocation(
 	if (answer === "deny") {
 		throw new Error(`Eval prelude call denied by ${by === "extension" ? "extension" : "user"}: ${definition.name}`);
 	}
+	return parameters;
 }
 
 /**
