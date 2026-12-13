@@ -569,28 +569,33 @@ function stepMeasure(header: string, kind: string): string {
 }
 
 /**
- * Where a header of step `kind` ({@link stepKind}) falls: its month, quarter or half as a month of the year it
- * writes (`Q1 2026` after `Q4 2025`), its date and time, its year, its version (`19.6.2`, ordered by
- * {@link stepOrder}) or its run's number; undefined when it writes nothing to place it by.
+ * Where a header of step `kind` ({@link stepKind}) falls: its month as the calendar day it writes (the first of the
+ * month when it writes none) in the year it writes (`Jan 31 | Feb 1` one day apart, like `Jan 30 | Jan 31`), else
+ * in a leap year when `leap` and a common year otherwise; its quarter or half as a month of the year it writes
+ * (`Q1 2026` after `Q4 2025`); its date and time, its year, its version (`19.6.2`, ordered by {@link stepOrder}) or
+ * its run's number; undefined when it writes nothing to place it by.
  */
-function stepPosition(header: string, kind: string): number | string | undefined {
+function stepPosition(header: string, kind: string, leap: boolean): number | string | undefined {
 	if (kind === "date") {
 		const date = leadingDate(header);
 		return date === undefined ? undefined : Date.parse(date);
 	}
 	if (kind === "v" || kind === "version") return /\d+(?:\.\d+)*(?:-[0-9a-z.-]+)?/i.exec(header)?.[0];
-	const year = STEP_YEAR.exec(header);
-	const months = year ? 12 * Number(year[1] ?? `20${year[2]}`) : 0;
-	if (kind === "year") return year ? months : undefined;
+	const written = STEP_YEAR.exec(header);
+	const year = written ? Number(written[1] ?? `20${written[2]}`) : undefined;
+	if (kind === "year") return year;
 	const step = header.replace(YEAR_FIRST, "");
 	if (kind === "month")
 		return (
-			months +
-			"janfebmaraprmayjunjulaugsepoctnovdec".indexOf(step.slice(0, 3).toLowerCase()) / 3 +
-			Number(MONTH_DAY.exec(step)?.[1] ?? 0) / 32
+			Date.UTC(
+				year ?? (leap ? 2000 : 2001),
+				"janfebmaraprmayjunjulaugsepoctnovdec".indexOf(step.slice(0, 3).toLowerCase()) / 3,
+				Number(MONTH_DAY.exec(step)?.[1] ?? 1),
+			) / CALENDAR_DAY_MS
 		);
 	// Both read `Q3`/`H2` at the start of the step (`SEQUENCE_LABEL`, `PERIOD_HEADER`).
-	if (kind === "quarter" || kind === "half") return months + (kind === "quarter" ? 3 : 6) * (Number(step[1]) - 1);
+	if (kind === "quarter" || kind === "half")
+		return 12 * (year ?? 0) + (kind === "quarter" ? 3 : 6) * (Number(step[1]) - 1);
 	const run = /\d+(?:\.\d+)?/.exec(header);
 	return run ? Number(run[0]) : undefined;
 }
@@ -643,13 +648,16 @@ function stepRun(
 		);
 	// Steps run forward in time: `Q1 2025 | Q1 2026 | Q2 2025` would join two years' quarters out of order, and a step
 	// with no position cannot show it is in order. Months, quarters or halves that write no year may wrap once into
-	// the next (`Nov | Dec | Jan | Feb`).
-	const positions = measures.map(column => stepPosition(column.header, kind));
-	const placed = positions.filter(position => position !== undefined);
-	const backs = placed.filter((position, at) => at > 0 && stepOrder(position, placed[at - 1]!) < 0).length;
+	// the next (`Nov | Dec | Jan | Feb`), around a year of 12 months or of 365 days (366 when the run writes `Feb 29`,
+	// so `Feb 28 | Mar 1` is one day apart unless it leaves that day out).
 	const yearless =
 		(kind === "month" || kind === "quarter" || kind === "half") &&
 		!measures.some(column => STEP_YEAR.test(column.header));
+	const leap = kind === "month" && measures.some(column => /^feb(?:ruary)?\.?\s+29\b/i.test(column.header));
+	const cycle = kind !== "month" ? 12 : leap ? 366 : 365;
+	const positions = measures.map(column => stepPosition(column.header, kind, leap));
+	const placed = positions.filter(position => position !== undefined);
+	const backs = placed.filter((position, at) => at > 0 && stepOrder(position, placed[at - 1]!) < 0).length;
 	const forward =
 		placed.length === positions.length &&
 		(backs === 0 || (yearless && backs === 1 && stepOrder(placed.at(-1)!, placed[0]!) <= 0));
@@ -660,7 +668,8 @@ function stepRun(
 	for (let at = 1; at < placed.length; at++) {
 		const from = placed[at - 1];
 		const to = placed[at];
-		if (typeof from === "number" && typeof to === "number") gaps.push(yearless ? (to - from + 12) % 12 : to - from);
+		if (typeof from === "number" && typeof to === "number")
+			gaps.push(yearless ? (to - from + cycle) % cycle : to - from);
 	}
 	const even = gaps.length === 0 || Math.max(...gaps) <= 1.25 * Math.min(...gaps);
 	// Each row draws its whole line, and a line shows only its points: a row needs two numbers or more, none without

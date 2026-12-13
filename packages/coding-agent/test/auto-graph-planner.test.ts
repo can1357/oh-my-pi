@@ -179,6 +179,13 @@ describe("local guess", () => {
 		const days = ["Jan 1 2026", "Jan 2 2026", "Jan 3 2026", "Jan 4 2026"];
 		expect(lines(["Region", ...days], sales)).toBe(true);
 		expect(lines(["Region", days[0]!, days[2]!, days[1]!, days[3]!], sales)).toBe(false);
+		expect(lines(["Region", "Jan 30", "Jan 31", "Feb 1", "Feb 2"], sales)).toBe(true);
+		expect(lines(["Region", "Feb 19", "Feb 26", "Mar 5", "Mar 12"], sales)).toBe(true);
+		expect(lines(["Region", "Dec 30", "Dec 31", "Jan 1", "Jan 2"], sales)).toBe(true);
+		expect(lines(["Region", "Dec 30 2025", "Dec 31 2025", "Jan 1 2026", "Jan 2 2026"], sales)).toBe(true);
+		expect(lines(["Region", "Feb 27", "Feb 28", "Mar 1", "Mar 2"], sales)).toBe(true);
+		expect(lines(["Region", "Feb 27", "Feb 28", "Feb 29", "Mar 1"], sales)).toBe(true);
+		expect(lines(["Region", "Jan 30", "Jan 31", "Feb 2", "Feb 3"], sales)).toBe(false);
 		const iso = ["2026-01-01 Revenue", "2026-01-02 Revenue", "2026-01-03 Revenue", "2026-01-04 Revenue"];
 		expect(lines(["Region", ...iso], sales)).toBe(true);
 		expect(lines(["Region", iso[0]!, iso[2]!, iso[1]!, iso[3]!], sales)).toBe(false);
