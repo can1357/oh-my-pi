@@ -625,6 +625,10 @@ async function deletePackCandidate(
 		return false;
 	}
 	if (stat) await unlinkBlobFile(moved, result);
+	// The restored-extents sidecar and the lock file belong to the pack and go with it.
+	for (const companion of [`${pack.path}.restored`, `${pack.path}.lock`]) {
+		await fs.rm(companion, { force: true });
+	}
 	return true;
 }
 

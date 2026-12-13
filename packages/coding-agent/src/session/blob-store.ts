@@ -9,7 +9,7 @@ import {
 	isBlobRef,
 	parseBlobRef as parseCanonicalBlobRef,
 } from "@oh-my-pi/pi-ai/utils/blob-ref";
-import { isEexist, isEnoent, logger, Snowflake } from "@oh-my-pi/pi-utils";
+import { isEexist, isEnoent, logger, Snowflake, tryAcquireFileLock, withFileLockSync } from "@oh-my-pi/pi-utils";
 import type { LazyFrameData } from "@oh-my-pi/snapcompact";
 
 export { BLOB_HASH_RE, isBlobRef };
@@ -277,39 +277,29 @@ function appendPackFrame(pack: WritablePack, frame: Uint8Array): boolean {
 	}
 }
 
-/** How long a restore waits for another restore of the same pack. */
-const PACK_RESTORE_LOCK_WAIT_MS = 2_000;
-/** A restore lock older than this was left by a killed process; a restore takes seconds at most. */
-const PACK_RESTORE_LOCK_STALE_MS = 30_000;
+/** Bounded wait for a pack's lock: an append or a restore holds it for milliseconds. */
+const PACK_LOCK_OPTIONS = { retries: 20, retryDelayMs: 50 };
 
-/**
- * Run `restore` holding `<pack>.lock`, a directory whose creation is atomic, so restores of one pack
- * (in any process) check and write one at a time. Appending writers never touch a pack they did
- * not create, so they need no lock.
- */
-function withPackRestoreLockSync(pack: string, restore: () => void): void {
-	const lock = `${pack}.lock`;
-	const deadline = Date.now() + PACK_RESTORE_LOCK_WAIT_MS;
-	for (;;) {
-		try {
-			fs.mkdirSync(lock);
-			break;
-		} catch (err) {
-			if (!isEexist(err)) throw err;
-		}
-		const held = fs.statSync(lock, { throwIfNoEntry: false });
-		if (held && Date.now() - held.mtimeMs > PACK_RESTORE_LOCK_STALE_MS) {
-			fs.rmSync(lock, { recursive: true, force: true });
-			continue;
-		}
-		if (Date.now() >= deadline) throw new Error(`Blob pack ${pack} is being restored by another process`);
-		Bun.sleepSync(10);
-	}
+/** Sidecar of a pack recreated by restores: one `<offset> <length>` line per restored record. */
+function restoredExtentsPath(pack: string): string {
+	return `${pack}.restored`;
+}
+
+/** The restored records of a pack that restores created; undefined for a pack a writer filled. */
+function readRestoredExtents(pack: string): { offset: number; length: number }[] | undefined {
+	let text: string;
 	try {
-		restore();
-	} finally {
-		fs.rmSync(lock, { recursive: true, force: true });
+		text = fs.readFileSync(restoredExtentsPath(pack), "utf8");
+	} catch (err) {
+		if (isEnoent(err)) return undefined;
+		throw err;
 	}
+	const extents: { offset: number; length: number }[] = [];
+	for (const line of text.split("\n")) {
+		const [offset, length] = line.split(" ").map(Number);
+		if (Number.isSafeInteger(offset) && Number.isSafeInteger(length)) extents.push({ offset, length });
+	}
+	return extents;
 }
 
 export class BlobStore {
@@ -453,12 +443,21 @@ export class BlobStore {
 			frame ??= Bun.zstdCompressSync(data, { level: BLOB_PACK_ZSTD_LEVEL });
 			if (frame.length > BLOB_PACK_MAX_FRAME_BYTES) return undefined;
 			let landed: boolean;
+			// The pack's lock keeps a restore from checking or writing its tail while this frame lands; a
+			// pack a restore holds is left for a new one rather than waited on.
+			const lock = tryAcquireFileLock(pack.path);
+			if (!lock) {
+				this.#pack = undefined;
+				continue;
+			}
 			try {
 				landed = appendPackFrame(pack, frame);
 			} catch (err) {
 				// A partial append leaves the size unknown: later records go to a new pack.
 				this.#pack = undefined;
 				throw err;
+			} finally {
+				lock.release();
 			}
 			if (!landed) {
 				this.#pack = undefined;
@@ -494,75 +493,88 @@ export class BlobStore {
 
 	/**
 	 * Whether {@link restorePackFrameSync} may put `frame` back at its ref's offset: the local pack is
-	 * missing, or is a pack that already holds `frame` there or ends before the part of the range it
-	 * lacks. Bytes inside the file are never rewritten, zero or not: a zero byte may belong to a stored
-	 * record, so only an exact match counts as the same record.
+	 * missing, already holds `frame` there, or lacks the range. Inside a pack a writer filled, every
+	 * byte belongs to some record, zero or not, so only an exact match passes. A pack that restores
+	 * recreated lists its records in a sidecar, and a range overlapping none of them is a hole.
 	 */
 	canRestorePackFrameSync(ref: string, frame: Uint8Array): boolean {
 		const parsed = parseBlobPackRef(ref);
 		if (!parsed || frame.length !== parsed.length) return false;
+		const file = blobPackPath(this.dir, parsed.pack);
 		let fd: number;
 		try {
-			fd = fs.openSync(blobPackPath(this.dir, parsed.pack), "r");
+			fd = fs.openSync(file, "r");
 		} catch (err) {
 			if (isEnoent(err)) return true;
 			throw err;
 		}
+		let read: number;
 		try {
 			const header = Buffer.alloc(BLOB_PACK_MAGIC.length);
 			const headerBytes = fs.readSync(fd, header, 0, header.length, 0);
-			// A header still all zeros belongs to a pack another restore has created and not headed yet.
-			for (let i = 0; i < headerBytes; i++) {
-				if (header[i] !== 0 && header[i] !== BLOB_PACK_MAGIC[i]) return false;
-			}
+			if (!header.subarray(0, headerBytes).equals(BLOB_PACK_MAGIC.subarray(0, headerBytes))) return false;
 			const existing = Buffer.alloc(parsed.length);
-			const read = fs.readSync(fd, existing, 0, parsed.length, parsed.offset);
-			return existing.subarray(0, read).equals(frame.subarray(0, read));
+			read = fs.readSync(fd, existing, 0, parsed.length, parsed.offset);
+			if (existing.subarray(0, read).equals(frame.subarray(0, read))) return true;
 		} finally {
 			fs.closeSync(fd);
 		}
+		const end = parsed.offset + parsed.length;
+		const extents = readRestoredExtents(file);
+		return extents?.every(extent => extent.offset + extent.length <= parsed.offset || extent.offset >= end) ?? false;
 	}
 
 	/**
 	 * Put a frame copied from another machine back at its ref's offset, so the ref resolves here.
 	 * The caller verified it with {@link decodeBlobPackFrame}. The check against the local pack
-	 * ({@link canRestorePackFrameSync}) and the write run under the pack's restore lock, so two
-	 * unpacks naming the same range cannot both pass the check and overwrite each other. A pack
-	 * holding the same bytes there already only gets its mtime refreshed, as {@link putSync}
-	 * refreshes a reused blob, so `omp gc` keeps it until the unpacked journal references it; the
-	 * gap a frame past the end of a recreated pack leaves stays a hole.
+	 * ({@link canRestorePackFrameSync}) and the write run under the pack's file lock, which appending
+	 * writers take too, so no other restore or append lands in between. A pack holding the same bytes
+	 * there already only gets its mtime refreshed, as {@link putSync} refreshes a reused blob, so
+	 * `omp gc` keeps it until the unpacked journal references it. A pack this creates records each
+	 * restored range in its sidecar, so a later restore can fill the holes between them.
 	 */
 	restorePackFrameSync(ref: string, frame: Uint8Array): void {
 		const parsed = parseBlobPackRef(ref);
 		if (!parsed) throw new Error(`Invalid blob pack ref ${ref}`);
 		const file = blobPackPath(this.dir, parsed.pack);
 		fs.mkdirSync(path.dirname(file), { recursive: true });
-		withPackRestoreLockSync(file, () => {
-			if (!this.canRestorePackFrameSync(ref, frame)) {
-				throw new Error(`Blob pack frame for ${ref} is invalid or would overwrite other records`);
-			}
-			if (this.#readPackFrame(parsed)?.equals(frame)) {
-				const now = new Date();
-				fs.utimesSync(file, now, now);
-				return;
-			}
-			// Created exclusively: two restores into one new pack must not truncate each other's frames.
-			let fd: number;
-			try {
-				fd = fs.openSync(file, "wx");
-			} catch (err) {
-				if (!isEexist(err)) throw err;
-				fd = fs.openSync(file, "r+");
-			}
-			try {
-				fs.writeSync(fd, BLOB_PACK_MAGIC, 0, BLOB_PACK_MAGIC.length, 0);
-				for (let written = 0; written < frame.length;) {
-					written += fs.writeSync(fd, frame, written, frame.length - written, parsed.offset + written);
+		withFileLockSync(
+			file,
+			() => {
+				if (!this.canRestorePackFrameSync(ref, frame)) {
+					throw new Error(`Blob pack frame for ${ref} is invalid or would overwrite other records`);
 				}
-			} finally {
-				fs.closeSync(fd);
-			}
-		});
+				if (this.#readPackFrame(parsed)?.equals(frame)) {
+					const now = new Date();
+					fs.utimesSync(file, now, now);
+					return;
+				}
+				let fd: number;
+				let created = true;
+				try {
+					fd = fs.openSync(file, "wx");
+				} catch (err) {
+					if (!isEexist(err)) throw err;
+					fd = fs.openSync(file, "r+");
+					created = false;
+				}
+				try {
+					if (created) {
+						fs.writeFileSync(restoredExtentsPath(file), "");
+						fs.writeSync(fd, BLOB_PACK_MAGIC, 0, BLOB_PACK_MAGIC.length, 0);
+					}
+					for (let written = 0; written < frame.length;) {
+						written += fs.writeSync(fd, frame, written, frame.length - written, parsed.offset + written);
+					}
+				} finally {
+					fs.closeSync(fd);
+				}
+				if (created || fs.existsSync(restoredExtentsPath(file))) {
+					fs.appendFileSync(restoredExtentsPath(file), `${parsed.offset} ${parsed.length}\n`);
+				}
+			},
+			PACK_LOCK_OPTIONS,
+		);
 	}
 
 	#readPackFrame(parsed: BlobPackRef): Buffer | null {

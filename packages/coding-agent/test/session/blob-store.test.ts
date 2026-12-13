@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import * as blobs from "@oh-my-pi/pi-coding-agent/session/blob-store";
-import { TempDir } from "@oh-my-pi/pi-utils";
+import { acquireFileLockSync, TempDir } from "@oh-my-pi/pi-utils";
 
 const data = Buffer.from("image-bytes");
 const { BlobStore, blobPackPath, decodeBlobPackFrame, parseBlobPackRef } = blobs;
@@ -166,19 +166,62 @@ describe("blob packs", () => {
 		}
 	});
 
-	it("does not write a frame while another restore of the same pack holds its lock", () => {
+	it("does not write a frame while another process holds the pack's lock", () => {
 		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-blob-pack-"));
 		try {
 			const source = new BlobStore(path.join(dir, "source"));
 			const ref = source.putPackedSync(Buffer.from("record"))!;
 			const target = new BlobStore(path.join(dir, "target"));
 			const pack = blobPackPath(target.dir, parseBlobPackRef(ref)!.pack);
-			fs.mkdirSync(`${pack}.lock`, { recursive: true });
-			expect(() => target.restorePackFrameSync(ref, source.getPackFrameSync(ref)!)).toThrow(/another process/);
-			expect(fs.existsSync(pack)).toBe(false);
-			fs.rmdirSync(`${pack}.lock`);
+			fs.mkdirSync(path.dirname(pack), { recursive: true });
+			const lock = acquireFileLockSync(pack);
+			try {
+				expect(() => target.restorePackFrameSync(ref, source.getPackFrameSync(ref)!)).toThrow(/lock/);
+				expect(fs.existsSync(pack)).toBe(false);
+			} finally {
+				lock.release();
+			}
 			target.restorePackFrameSync(ref, source.getPackFrameSync(ref)!);
 			expect(target.getPackedSync(ref)?.toString()).toBe("record");
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("appends to a new pack while a restore holds the current one's lock", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-blob-pack-"));
+		try {
+			const store = new BlobStore(dir);
+			const first = parseBlobPackRef(store.putPackedSync(Buffer.from("first record")))!.pack;
+			const lock = acquireFileLockSync(blobPackPath(dir, first));
+			let next: string;
+			try {
+				next = store.putPackedSync(Buffer.from("second record"))!;
+			} finally {
+				lock.release();
+			}
+			expect(parseBlobPackRef(next)!.pack).not.toBe(first);
+			expect(store.getPackedSync(next)?.toString()).toBe("second record");
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("fills a hole an earlier restore left in a pack it recreated", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-blob-pack-"));
+		try {
+			// One writer put both sessions' traces in one pack; the later session is unpacked first.
+			const source = new BlobStore(path.join(dir, "source"));
+			const earlier = source.putPackedSync(Buffer.from("earlier session's trace"))!;
+			const later = source.putPackedSync(Buffer.from("later session's trace"))!;
+			const target = new BlobStore(path.join(dir, "target"));
+			target.restorePackFrameSync(later, source.getPackFrameSync(later)!);
+			target.restorePackFrameSync(earlier, source.getPackFrameSync(earlier)!);
+			expect(target.getPackedSync(earlier)?.toString()).toBe("earlier session's trace");
+			expect(target.getPackedSync(later)?.toString()).toBe("later session's trace");
+			// A record overlapping a restored one is still refused.
+			const overlapping = `blobpack:${parseBlobPackRef(later)!.pack}:${parseBlobPackRef(later)!.offset + 1}:4:${"0".repeat(64)}`;
+			expect(target.canRestorePackFrameSync(overlapping, Buffer.alloc(4, 1))).toBe(false);
 		} finally {
 			fs.rmSync(dir, { recursive: true, force: true });
 		}
