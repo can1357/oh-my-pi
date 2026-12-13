@@ -241,4 +241,37 @@ describe("blob packs", () => {
 			fs.rmSync(dir, { recursive: true, force: true });
 		}
 	});
+
+	it("does not append to a pack a restore recreated after its writer's copy was removed", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-blob-pack-"));
+		try {
+			const store = new BlobStore(dir);
+			const first = store.putPackedSync(Buffer.from("first record"))!;
+			const pack = blobPackPath(dir, parseBlobPackRef(first)!.pack);
+			const frame = store.getPackFrameSync(first)!;
+			fs.rmSync(pack);
+			store.restorePackFrameSync(first, frame);
+			const next = store.putPackedSync(Buffer.from("second record"))!;
+			expect(parseBlobPackRef(next)!.pack).not.toBe(parseBlobPackRef(first)!.pack);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
+	it("records a restored range that an interrupted restore left out when the same frame is restored again", () => {
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-blob-pack-"));
+		try {
+			const source = new BlobStore(path.join(dir, "source"));
+			const ref = source.putPackedSync(Buffer.from("record"))!;
+			const target = new BlobStore(path.join(dir, "target"));
+			target.restorePackFrameSync(ref, source.getPackFrameSync(ref)!);
+			const { pack, offset, length } = parseBlobPackRef(ref)!;
+			const sidecar = `${blobPackPath(target.dir, pack)}.restored`;
+			fs.writeFileSync(sidecar, "");
+			target.restorePackFrameSync(ref, source.getPackFrameSync(ref)!);
+			expect(fs.readFileSync(sidecar, "utf8")).toBe(`${offset} ${length}\n`);
+		} finally {
+			fs.rmSync(dir, { recursive: true, force: true });
+		}
+	});
 });

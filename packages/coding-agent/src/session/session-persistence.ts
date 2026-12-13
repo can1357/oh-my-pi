@@ -239,6 +239,11 @@ export function isUnreadShellTrace(holder: object, key: string): boolean {
 	return lazy !== undefined && Object.getOwnPropertyDescriptor(holder, key)?.get === lazy.get;
 }
 
+/** The `blobpack:` ref behind `holder.trace` while it is the unread accessor {@link installLazyShellTraces} put there. */
+export function lazyShellTraceRef(holder: object): string | undefined {
+	return isUnreadShellTrace(holder, "trace") ? lazyShellTraces.get(holder)?.ref : undefined;
+}
+
 /**
  * The `blobpack:` ref a tool result's shell trace persists as; undefined keeps the trace inline.
  * A trace the loader installed keeps its ref without being read.
@@ -285,61 +290,70 @@ function externalizeShellTrace(entry: FileEntry, blobStore: BlobStore): FileEntr
  */
 export function installLazyShellTraces(entries: readonly FileEntry[], blobStore: BlobStore): void {
 	for (const entry of entries) {
-		if (entry.type !== "message" || entry.message.role !== "toolResult") continue;
-		const details: unknown = entry.message.details;
-		if (!isRecord(details) || lazyShellTraces.has(details)) continue;
-		const ref = details.trace;
-		if (!isBlobPackRef(ref)) continue;
-		let gone = false;
-		let warned = false;
-		let held: WeakRef<object> | undefined;
-		const unavailable = (error?: unknown): undefined => {
-			if (!warned) {
-				warned = true;
-				logger.warn("Stored shell trace is unavailable; rendering without visualization", {
-					ref,
-					...(error === undefined ? {} : { error: String(error) }),
-				});
-			}
-			return undefined;
-		};
-		// A property read must not throw: a failed read (EMFILE, EIO) reads as no trace and is retried
-		// on the next access; only a record that is gone or unreadable is given up on.
-		const get = (): unknown => {
-			if (gone) return undefined;
-			const kept = held?.deref();
-			if (kept) return kept;
-			let data: Buffer | null;
-			try {
-				data = blobStore.getPackedSync(ref);
-			} catch (error) {
-				return unavailable(error);
-			}
-			let trace: unknown;
-			try {
-				trace = data && JSON.parse(data.toString("utf8"));
-			} catch (error) {
-				gone = true;
-				return unavailable(error);
-			}
-			if (!isRecord(trace)) {
-				gone = true;
-				return unavailable();
-			}
-			held = new WeakRef(trace);
-			rememberShellTraceRef(blobStore, trace, ref);
-			return trace;
-		};
-		Object.defineProperty(details, "trace", {
-			configurable: true,
-			enumerable: true,
-			get,
-			set(value: unknown) {
-				Object.defineProperty(details, "trace", { value, writable: true, enumerable: true, configurable: true });
-			},
-		});
-		lazyShellTraces.set(details, { ref, get });
+		if (entry.type === "message") installLazyShellTrace(entry.message, blobStore);
 	}
+}
+
+/** {@link installLazyShellTraces} for bare messages, as a session mirror receives them. */
+export function installLazyShellTracesInMessages(messages: readonly unknown[], blobStore: BlobStore): void {
+	for (const message of messages) installLazyShellTrace(message, blobStore);
+}
+
+function installLazyShellTrace(message: unknown, blobStore: BlobStore): void {
+	if (!isRecord(message) || message.role !== "toolResult") return;
+	const details: unknown = message.details;
+	if (!isRecord(details) || lazyShellTraces.has(details)) return;
+	const ref = details.trace;
+	if (!isBlobPackRef(ref)) return;
+	let gone = false;
+	let warned = false;
+	let held: WeakRef<object> | undefined;
+	const unavailable = (error?: unknown): undefined => {
+		if (!warned) {
+			warned = true;
+			logger.warn("Stored shell trace is unavailable; rendering without visualization", {
+				ref,
+				...(error === undefined ? {} : { error: String(error) }),
+			});
+		}
+		return undefined;
+	};
+	// A property read must not throw: a failed read (EMFILE, EIO) reads as no trace and is retried
+	// on the next access; only a record that is gone or unreadable is given up on.
+	const get = (): unknown => {
+		if (gone) return undefined;
+		const kept = held?.deref();
+		if (kept) return kept;
+		let data: Buffer | null;
+		try {
+			data = blobStore.getPackedSync(ref);
+		} catch (error) {
+			return unavailable(error);
+		}
+		let trace: unknown;
+		try {
+			trace = data && JSON.parse(data.toString("utf8"));
+		} catch (error) {
+			gone = true;
+			return unavailable(error);
+		}
+		if (!isRecord(trace)) {
+			gone = true;
+			return unavailable();
+		}
+		held = new WeakRef(trace);
+		rememberShellTraceRef(blobStore, trace, ref);
+		return trace;
+	};
+	Object.defineProperty(details, "trace", {
+		configurable: true,
+		enumerable: true,
+		get,
+		set(value: unknown) {
+			Object.defineProperty(details, "trace", { value, writable: true, enumerable: true, configurable: true });
+		},
+	});
+	lazyShellTraces.set(details, { ref, get });
 }
 
 /** True for the snapcompact archive slot, `preserveData[PRESERVE_KEY]`. */

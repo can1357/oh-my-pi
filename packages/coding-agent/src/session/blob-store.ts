@@ -436,7 +436,9 @@ export class BlobStore {
 				// A ref reused for a line written now must keep its pack past `omp gc`'s write grace,
 				// as {@link putSync} refreshes a reused blob; a pack gone or cut short starts over.
 				const stored = fs.statSync(pack.path, { throwIfNoEntry: false });
-				if (stored && stored.size >= pack.size && touchReusedBlobSync(pack.path, stored.mtimeMs)) return known;
+				// A pack a restore recreated after this one was removed has a sidecar; it is not this writer's.
+				const ours = stored && stored.size >= pack.size && !fs.existsSync(restoredExtentsPath(pack.path));
+				if (ours && touchReusedBlobSync(pack.path, stored.mtimeMs)) return known;
 				this.#pack = undefined;
 				continue;
 			}
@@ -446,7 +448,10 @@ export class BlobStore {
 			// The pack's lock keeps a restore from checking or writing its tail while this frame lands; a
 			// pack a restore holds is left for a new one rather than waited on.
 			const lock = tryAcquireFileLock(pack.path);
-			if (!lock) {
+			// A restore holds the lock, or recreated this pack after it was removed (its sidecar shows it):
+			// either way the frame goes to a new pack.
+			if (!lock || fs.existsSync(restoredExtentsPath(pack.path))) {
+				lock?.release();
 				this.#pack = undefined;
 				continue;
 			}
@@ -545,6 +550,11 @@ export class BlobStore {
 					throw new Error(`Blob pack frame for ${ref} is invalid or would overwrite other records`);
 				}
 				if (this.#readPackFrame(parsed)?.equals(frame)) {
+					// A restore that stopped between its frame and its sidecar line is completed here.
+					const extents = readRestoredExtents(file);
+					if (extents && !extents.some(e => e.offset === parsed.offset && e.length === parsed.length)) {
+						fs.appendFileSync(restoredExtentsPath(file), `${parsed.offset} ${parsed.length}\n`);
+					}
 					const now = new Date();
 					fs.utimesSync(file, now, now);
 					return;
