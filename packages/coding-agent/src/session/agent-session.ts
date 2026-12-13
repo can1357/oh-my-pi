@@ -3498,9 +3498,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#syncBranchRegistries();
 		this.#goalRuntime = new GoalRuntime({
 			getState: () => this.#goalModeState,
-			setState: state => {
-				this.#goalModeState = state;
-			},
+			setState: state => this.setGoalModeState(state),
 			getCurrentUsage: () => this.#goalUsage(),
 			emit: event => {
 				if (event.type === "goal_updated") {
@@ -9851,6 +9849,8 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	}
 
 	setGoalModeState(state: GoalModeState | undefined): void {
+		const paused = state?.goal.status === "paused";
+		if (paused !== (this.#goalModeState?.goal.status === "paused")) this.#todo.setGoalPaused(paused);
 		this.#goalModeState = state;
 	}
 
