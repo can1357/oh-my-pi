@@ -264,6 +264,7 @@ export interface SessionStorage {
 		sessionPath: string,
 		options?: { draftCwd?: string; draftDirectories?: readonly string[]; managed?: boolean },
 	): (() => void) | null;
+	hasSessionClaim?(sessionId: string): boolean;
 	/** Refresh a held writer's location (including a draft without a journal) in the move broker. */
 	updateSessionOwner?(
 		sessionId: string,
@@ -1112,6 +1113,10 @@ export class FileSessionStorage implements SessionStorage {
 		return lease?.release ?? null;
 	}
 
+	hasSessionClaim(sessionId: string): boolean {
+		return localLeaseHeld(this.profile ?? getSessionsDir(), `session:${sessionId}`);
+	}
+
 	updateSessionOwner(
 		sessionId: string,
 		sessionPath: string,
@@ -1128,8 +1133,8 @@ export class FileSessionStorage implements SessionStorage {
 	/** A session claimed by this realm is not owned elsewhere. */
 	isSessionOwnedElsewhere(sessionPath: string): boolean {
 		const sessionId = readSessionHeaderIdSync(sessionPath);
+		if (sessionId === undefined || this.hasSessionClaim(sessionId)) return false;
 		const profile = this.profile ?? getSessionsDir();
-		if (sessionId === undefined || localLeaseHeld(profile, `session:${sessionId}`)) return false;
 		const { held, unknown } = probeSessionLeases([sessionId], profile);
 		return held.length !== 0 || unknown.length !== 0;
 	}

@@ -1239,9 +1239,8 @@ export class SessionPersistenceIndeterminateError extends AggregateError {
  */
 export interface SessionPersistenceNotice {
 	/**
-	 * `"open-elsewhere"`: another live omp process wrote `from` first and still
-	 * has it open, so this process saves its entries elsewhere instead of mixing
-	 * them into that file. `"replaced"`: `from` changed on disk and no longer
+	 * `"open-elsewhere"`: this process could not obtain or retain exclusive
+	 * ownership of `from`, so it continues in a sibling instead. `"replaced"`: `from` changed on disk and no longer
 	 * reads as this session's journal, so it is left untouched. `"contested"`:
 	 * a writer without the ownership lease kept changing `from` through every
 	 * read-back-and-retry pass, so this session stops racing it.
@@ -1689,7 +1688,8 @@ export class SessionManager {
 		if (this.#released || this.#sessionFileRelocating) return false;
 		this.#claimSession();
 		const claim = this.#sessionClaim;
-		return claim !== undefined && claim.sessionId === this.#sessionId && claim.release === undefined;
+		if (!claim || claim.sessionId !== this.#sessionId) return false;
+		return !claim.release || this.#storage.hasSessionClaim?.(claim.sessionId) === false;
 	}
 
 	/**
@@ -2599,6 +2599,10 @@ export class SessionManager {
 		} catch (err) {
 			this.#fileIsCurrent = false;
 			this.#rewriteRequired = true;
+			if (this.#storage.hasSessionClaim?.(this.#sessionId) === false && !this.#sessionFileRelocating) {
+				this.#rewriteSynchronously();
+				return;
+			}
 			if (err instanceof SessionFileMissingError) {
 				// Deleted from outside while open. Republish every entry now: waiting
 				// for the next write would leave this one only in memory if the

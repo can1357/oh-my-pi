@@ -1,6 +1,7 @@
 import { describe, expect, it } from "bun:test";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import {
 	FileSessionStorage,
 	isSessionLeaseHeld,
@@ -8,7 +9,7 @@ import {
 	tryAcquireSessionLease,
 } from "@oh-my-pi/pi-coding-agent/session/session-storage";
 import { getSessionsDir, TempDir } from "@oh-my-pi/pi-utils";
-import { daemonClient } from "../../src/daemon/client";
+import { closeDaemonClient, daemonClient } from "../../src/daemon/client";
 import { SESSION_LEASES_KIND, type SessionOwnerInfo } from "../../src/session/move-control";
 import { IsolatedDaemon, waitFor } from "../fixtures/daemon-harness";
 
@@ -41,6 +42,18 @@ release?.();`,
 		throw new Error(`Could not claim draft: ${await new Response(child.stderr).text()}`);
 	}
 	return child;
+}
+
+async function stopLeaseDaemon(lease: { assertHeld(): void }): Promise<void> {
+	process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
+	await waitFor(() => {
+		try {
+			lease.assertHeld();
+			return false;
+		} catch (error) {
+			return error instanceof Error && error.message.includes("connection was lost");
+		}
+	}, "lease connection loss");
 }
 
 describe("session lease bridge", () => {
@@ -148,20 +161,71 @@ describe("session lease bridge", () => {
 		next!.release();
 	}, 30_000);
 
+	it.each(["append", "rewrite"])(
+		"continues in a separate journal on the first %s after losing ownership",
+		async operation => {
+			await using daemon = await IsolatedDaemon.running();
+			using dir = TempDir.createSync("omp-lease-continuation-");
+			const manager = SessionManager.create(dir.path(), dir.path(), new FileSessionStorage());
+			await manager.ensureOnDisk();
+			const original = manager.getSessionFile()!;
+			const id = manager.getSessionId();
+			manager.appendMessage({ role: "user", content: "before", timestamp: 1 });
+			const bytes = fs.readFileSync(original);
+			const witness = tryAcquireSessionLease(Bun.randomUUIDv7())!;
+			try {
+				await stopLeaseDaemon(witness);
+				await closeDaemonClient();
+				const peer = await daemonClient();
+				daemon.track(peer.welcome.daemon.pid);
+				const profile = getSessionsDir();
+				if (operation === "rewrite") {
+					const granted = await peer.call<boolean>(SESSION_LEASES_KIND, "claim", {
+						profile,
+						key: `session:${id}`,
+					});
+					expect(granted).toBe(true);
+					await manager.rewriteEntries();
+				}
+				manager.appendMessage({ role: "user", content: "after", timestamp: 2 });
+				manager.flushSync();
+				const continuation = manager.getSessionFile()!;
+				expect(continuation).not.toBe(original);
+				expect(manager.getHeader()?.continuationOf).toBe(id);
+				const ids = [manager.getSessionId()];
+				const held = await peer.call<boolean[]>(SESSION_LEASES_KIND, "probe", { profile, ids });
+				expect(held).toEqual([true]);
+				manager.appendMessage({ role: "user", content: "later", timestamp: 3 });
+				await manager.flush();
+				expect(manager.getSessionFile()).toBe(continuation);
+				expect(fs.readFileSync(original)).toEqual(bytes);
+				const saved = await SessionManager.open(continuation, dir.path(), new FileSessionStorage(), {
+					suppressBreadcrumb: true,
+				});
+				try {
+					const turns = saved
+						.getEntries()
+						.flatMap(entry =>
+							entry.type === "message" && entry.message.role === "user" ? [entry.message.content] : [],
+						);
+					expect(turns).toEqual(["before", "after", "later"]);
+				} finally {
+					await saved.close();
+				}
+			} finally {
+				witness.release();
+				await manager.close();
+			}
+		},
+		30_000,
+	);
+
 	it("releases a claim whose daemon died without asking it, while writes through it stay fenced", async () => {
 		await using daemon = await IsolatedDaemon.running();
 		const id = Bun.randomUUIDv7();
 		const lease = tryAcquireSessionLease(id);
 		expect(lease).not.toBeNull();
-		process.kill((await daemonClient()).welcome.daemon.pid, "SIGKILL");
-		await waitFor(() => {
-			try {
-				lease!.assertHeld();
-				return false;
-			} catch (error) {
-				return error instanceof Error && error.message.includes("connection was lost");
-			}
-		}, "lease connection loss");
+		await stopLeaseDaemon(lease!);
 		// The daemon dropped the claim with the connection; a session close must not fail on it (#22618).
 		lease!.release();
 		const next = tryAcquireSessionLease(id);

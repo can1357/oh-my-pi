@@ -125,7 +125,8 @@ function daemonTarget() {
 
 function bridge({ endpoint, socket, tcp } = daemonTarget()): LeaseBridge | undefined {
 	const existing = bridges.get(endpoint);
-	if (existing) return existing;
+	if (existing && !existing.lost) return existing;
+	existing?.close();
 	// The test runner must never reach the user's daemon, only one a test isolated via the env.
 	if (!tcp && isBunTestRuntime() && !process.env[DAEMON_DIR_ENV]) return undefined;
 	// No daemon to probe; avoid even creating a thread in an offline Unix process.
@@ -225,8 +226,7 @@ export function claimLease(
 	assertProfile(profile);
 	let held = heldKeys.get(key);
 	if (held) {
-		if (!share || !held.share || held.profile !== profile) return null;
-		held.client?.assertConnected();
+		if (!share || !held.share || held.profile !== profile || held.client?.lost) return null;
 		if (session && managed && held.refs === held.rawHolders) updateSessionOwner(profile, session);
 		held.refs++;
 		if (managed && !held.client && !offline.has(held)) watchOffline(held, daemonTarget().endpoint);
@@ -290,7 +290,7 @@ export function updateSessionOwner(profile: string, session: SessionOwnerInfo): 
 /** This realm owns the session as a writer, not as a GC reservation. */
 export function localLeaseHeld(profile: string, key: string): boolean {
 	const lease = heldKeys.get(key);
-	return lease?.profile === profile && lease.share;
+	return lease?.profile === profile && lease.share && !lease.client?.lost;
 }
 
 export function tryAcquireSessionLease(sessionId: string, profile = getSessionsDir()): LeaseHandle | null {
