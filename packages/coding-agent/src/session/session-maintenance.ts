@@ -636,6 +636,8 @@ export interface SessionMaintenanceHost {
 	obfuscatePreparationForProvider(preparation: CompactionPreparation): CompactionPreparation;
 	/** Gated cache identity: the agent's explicit key, else the Task family key when `model` opts in. */
 	getPromptCacheKeyForModel(model: CatalogPolicyInputs | undefined): string | undefined;
+	/** Reasoning switches the live turns send on `model`; native compaction re-issues the turn with them. */
+	conversationReasoningPolicy(model: Model): { forceReasoningOff: boolean; omitDemotedReasoning: boolean };
 	closeCodexProviderSessionsForHistoryRewrite(): void;
 	resetCodexProviderAfterCompaction(compaction: CodexCompactionContext): void;
 	resetPlanReference(): void;
@@ -4870,6 +4872,7 @@ export class SessionMaintenance {
 			// inside compact() via resolveCompactionEffort so unsupported-effort models
 			// (xai-oauth/grok-build) don't trip requireSupportedEffort.
 			thinkingLevel: this.#host.thinkingLevel(),
+			...this.#host.conversationReasoningPolicy(candidate),
 			tools: this.#host.agent.state.tools,
 			sessionId: this.#host.sessionId(),
 			// Explicit cache keys only (never a sessionId fallback): V2

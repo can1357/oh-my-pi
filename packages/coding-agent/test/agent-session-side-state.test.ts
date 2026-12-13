@@ -4,8 +4,10 @@ import { ThinkingLevel } from "@oh-my-pi/pi-agent-core";
 import type { FetchImpl, Message, Model, ProviderInputTransformation, ProviderSessionState } from "@oh-my-pi/pi-ai";
 import { streamOpenAIResponses } from "@oh-my-pi/pi-ai/providers/openai-responses";
 import { getBundledModel } from "@oh-my-pi/pi-catalog/models";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { logger } from "@oh-my-pi/pi-utils";
 import { userMessage, useSessionHarness } from "./helpers/agent-session-8";
+import { LeanSessionKit } from "./helpers/sdk-lean-session";
 
 /** A completed Responses stream that answers "Answer". */
 function response(id: string, inputTransformations?: ProviderInputTransformation[]): Response {
@@ -53,6 +55,86 @@ type ResponsesState = ProviderSessionState & { chains: Map<string, unknown> };
 
 /** Overrides the reply to the `n`th request (1-based); `undefined` answers with a completed stream. */
 type Respond = (n: number, init?: RequestInit) => Response | undefined | Promise<Response | undefined>;
+
+it.each([
+	[ThinkingLevel.Persistent, false],
+	// A `context` handler makes the extension runner clone the history it hands back.
+	[ThinkingLevel.Persistent, true],
+	[ThinkingLevel.Max, false],
+] as const)(
+	"keeps the Codex main input prefix on composer predictions at %s effort (context handler: %p)",
+	async (thinkingLevel, contextHandler) => {
+		const bodies: RequestBody[] = [];
+		using server = Bun.serve({
+			hostname: "127.0.0.1",
+			port: 0,
+			async fetch(request) {
+				if (new URL(request.url).pathname !== "/codex/responses") return new Response(null, { status: 404 });
+				bodies.push(requestBody.assert(await request.json()));
+				return response(`resp_${bodies.length}`);
+			},
+		});
+		await using kit = new LeanSessionKit("pi-codex-side-", { keys: ["openai-codex"] });
+		const session = await kit.start({
+			model: { ...getBundledModel("openai-codex", "gpt-6.3-astra"), baseUrl: server.url.href },
+			settings: Settings.isolated({ "providers.openaiWebsockets": "off" }),
+			thinkingLevel,
+			cacheWarming: "off",
+			extensions: contextHandler ? [api => api.on("context", () => undefined)] : [],
+		});
+		await session.agent.prompt("What is the first step?");
+		await session.agent.prompt("What is next?");
+		const promptText = "Predict the user's next message.";
+		await session.runEphemeralTurn({ promptText, minimizeEffort: true });
+		await session.agent.prompt("What is the last step?");
+
+		expect(bodies).toHaveLength(4);
+		const [, main, prediction, next] = bodies;
+		const prefix = main!.input!;
+		const text = (input: NonNullable<RequestBody["input"]>, role: string) =>
+			input
+				.filter(item => item.role === role)
+				.flatMap(item => userContent.assert(item.content).map(part => part.text));
+		const persistent = thinkingLevel === ThinkingLevel.Persistent;
+		expect(text(prefix, "developer").some(part => part.includes("Task deadline:"))).toBe(persistent);
+		const mismatch = prefix.findIndex((item, index) => !Bun.deepEquals(item, prediction!.input![index]));
+		expect(mismatch === -1 ? prefix.length : mismatch).toBe(prefix.length);
+		expect(next!.input!.slice(0, prefix.length)).toEqual(prefix);
+		const suffix = prediction!.input!.slice(prefix.length);
+		expect(text(suffix, "user")).toContain(promptText);
+		const disabled = /Persistent mode is disabled/;
+		expect(text(suffix, "developer").filter(part => disabled.test(part))).toHaveLength(persistent ? 1 : 0);
+		expect(text(next!.input!, "developer").some(part => disabled.test(part))).toBe(false);
+	},
+);
+
+it("sends composer predictions the main loop's forced-off reasoning under external thinking", async () => {
+	const bodies: RequestBody[] = [];
+	using server = Bun.serve({
+		hostname: "127.0.0.1",
+		port: 0,
+		async fetch(request) {
+			if (new URL(request.url).pathname !== "/codex/responses") return new Response(null, { status: 404 });
+			bodies.push(requestBody.assert(await request.json()));
+			return response(`resp_${bodies.length}`);
+		},
+	});
+	await using kit = new LeanSessionKit("pi-codex-side-think-", { keys: ["openai-codex"] });
+	const session = await kit.start({
+		model: { ...getBundledModel("openai-codex", "gpt-6.3-astra"), baseUrl: server.url.href },
+		settings: Settings.isolated({ "providers.openaiWebsockets": "off", externalThinking: true }),
+		thinkingLevel: ThinkingLevel.High,
+		cacheWarming: "off",
+	});
+	await session.agent.prompt("What is the first step?");
+	await session.runEphemeralTurn({ promptText: "Predict the user's next message.", minimizeEffort: true });
+
+	expect(bodies).toHaveLength(2);
+	const [main, prediction] = bodies;
+	expect(main!.reasoning?.effort).not.toBe("high");
+	expect(prediction!.reasoning).toEqual(main!.reasoning);
+	expect(prediction!.input!.slice(0, main!.input!.length)).toEqual(main!.input!);
+});
 
 describe("one-shot side request state", () => {
 	const harness = useSessionHarness();
