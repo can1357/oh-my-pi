@@ -111,11 +111,13 @@ import {
 import { demotedReasoningRefusals } from "./provider-refusal";
 import { getLatestCompactionEntry } from "./session-context";
 import {
+	type CustomEntry,
 	type CustomMessageEntry,
 	EPHEMERAL_MODEL_CHANGE_ROLE,
 	type ServiceTierChangeEntry,
 	type SessionEntry,
 } from "./session-entries";
+import { USER_TODO_EDIT_CUSTOM_TYPE } from "../tools/todo";
 import type { SessionManager } from "./session-manager";
 import { isUserQueuedMessage } from "./queued-messages";
 import { sameMessageContent, sessionMessagePersistenceKey } from "./turn-persistence";
@@ -373,6 +375,66 @@ function rejournalledTierIsStale(sessionManager: SessionManager, preserved: Serv
 	return false;
 }
 
+/** Type guard for the persisted user todo-edit entries a rollback must preserve. */
+function isUserTodoEditEntry(entry: SessionEntry): entry is CustomEntry {
+	return entry.type === "custom" && entry.customType === USER_TODO_EDIT_CUSTOM_TYPE;
+}
+
+/**
+ * `user_todo_edit` custom entries inside the doomed entry's subtree, in journal
+ * order. An RPC `set_todos` update landing while a rollback's
+ * `syncAfterModelChange()` awaited sits inside that subtree, and
+ * `discardEntryDurably()` reparents only direct metadata children, so the
+ * accepted edits would fall off the active branch and `TodoTracker` would
+ * reload the pre-rollback list, losing the user's changes on resume.
+ */
+function subtreeUserTodoEdits(sessionManager: SessionManager, entryId: string): CustomEntry[] {
+	if (typeof sessionManager.getEntries !== "function" || typeof sessionManager.getEntry !== "function") {
+		return [];
+	}
+	const root = sessionManager.getEntry(entryId);
+	if (!root) return [];
+	// Descendants of `entryId` via the parent chain, in journal order.
+	const descendantIds = new Set([entryId]);
+	let grew = true;
+	while (grew) {
+		grew = false;
+		for (const entry of sessionManager.getEntries()) {
+			if (!descendantIds.has(entry.id) && entry.parentId != null && descendantIds.has(entry.parentId)) {
+				descendantIds.add(entry.id);
+				grew = true;
+			}
+		}
+	}
+	const edits: CustomEntry[] = [];
+	for (const entry of sessionManager.getEntries()) {
+		if (entry.id !== entryId && descendantIds.has(entry.id) && isUserTodoEditEntry(entry)) {
+			edits.push(entry);
+		}
+	}
+	return edits;
+}
+
+/**
+ * Whether any `user_todo_edit` already survived the discard after the newest
+ * preserved one: a user edit landing while `discardEntryDurably()` awaited
+ * appends its own surviving entry, so replaying the preserved snapshot over it
+ * would restore an older list on resume.
+ */
+function preservedTodoEditsAreStale(sessionManager: SessionManager, preserved: CustomEntry[]): boolean {
+	if (preserved.length === 0 || typeof sessionManager.getEntries !== "function") return false;
+	const entries = sessionManager.getEntries();
+	const preservedSet = new Set(preserved.map(entry => entry.id));
+	let newestIndex = -1;
+	for (let i = 0; i < entries.length; i++) {
+		if (preservedSet.has(entries[i].id)) newestIndex = i;
+	}
+	for (let i = newestIndex + 1; i < entries.length; i++) {
+		if (!preservedSet.has(entries[i].id) && isUserTodoEditEntry(entries[i])) return true;
+	}
+	return false;
+}
+
 /** Result shape shared with automatic maintenance recovery. */
 export interface RecoveryCompactionResult {
 	continuationScheduled: boolean;
@@ -561,6 +623,8 @@ export class TurnRecovery {
 	#retryResolve: (() => void) | undefined;
 	#activeRetryFallback: ActiveRetryFallbackState | undefined;
 	#fallbackGeneration = 0;
+	/** Generation epoch produced by the latest effort-only external selection, when still current. */
+	#effortOnlyGeneration: number | undefined;
 	#activeFallbackCreditRedemption?: {
 		targetSelector: string;
 		handle: AnthropicFallbackCreditHandle;
@@ -2406,6 +2470,10 @@ export class TurnRecovery {
 	 */
 	noteExternalThinkingSelection(): void {
 		this.#fallbackGeneration += 1;
+		// Mark this epoch as effort-only: the generation advanced without a model
+		// change, so a restore guard may finish its transaction instead of treating
+		// the bump as a newer model choice taking over the session.
+		this.#effortOnlyGeneration = this.#fallbackGeneration;
 	}
 
 	/** Checks cooldowns against fresh usage evidence when the failure was quota-related. */
@@ -2955,6 +3023,11 @@ export class TurnRecovery {
 				// tier entry below the hop's `thinking_level_change` would fall off the
 				// active branch and a resume would restore the pre-rollback tier.
 				const preservedTier = newestSubtreeServiceTier(this.#host.sessionManager, appendedModelChangeId);
+				// Concurrent `set_todos` edits accepted during the rollback's
+				// synchronization are direct children of thinking/metadata entries in
+				// this subtree; capture them so they can be re-journaled after the
+				// discard instead of falling off the active branch.
+				const preservedTodoEdits = subtreeUserTodoEdits(this.#host.sessionManager, appendedModelChangeId);
 				// Durably discard the cancelled fallback `model_change`: moving only the
 				// in-memory leaf is lost on reload, because the loader selects the last
 				// physical journal entry and would resurrect the cancelled selection.
@@ -2973,6 +3046,20 @@ export class TurnRecovery {
 				// preserved snapshot over it would restore the older tier on resume.
 				if (preservedTier && !rejournalledTierIsStale(this.#host.sessionManager, preservedTier)) {
 					this.#host.sessionManager.appendServiceTierChange(preservedTier.serviceTier);
+				}
+				// Re-journal the preserved todo edits on the surviving branch (live
+				// state already holds the user's list; this only keeps replay
+				// faithful) — unless a newer todo edit already survived the discard:
+				// the user's selection landing while the discard awaited owns the
+				// journal, and replaying the preserved snapshot over it would restore
+				// an older list on resume.
+				if (
+					preservedTodoEdits.length > 0 &&
+					!preservedTodoEditsAreStale(this.#host.sessionManager, preservedTodoEdits)
+				) {
+					for (const edit of preservedTodoEdits) {
+						this.#host.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, edit.data);
+					}
 				}
 				// The pre-swap synchronization may already have committed the candidate's
 				// base prompt (edit-mode or inline-descriptor change) before cancellation
@@ -3380,7 +3467,19 @@ export class TurnRecovery {
 		this.clearActiveRetryFallback();
 		const generation = this.#fallbackGeneration;
 		await this.#host.setModelWithProviderSessionReset(primaryModel);
-		if (generation !== this.#fallbackGeneration || this.#host.model() !== primaryModel) return false;
+		const effortOnlyBump =
+			generation !== this.#fallbackGeneration && this.#effortOnlyGeneration === this.#fallbackGeneration;
+		// A generation bump that is not effort-only is a manual `setModel()` (which
+		// may even re-select the primary): its newer choice owns the session.
+		if ((generation !== this.#fallbackGeneration && !effortOnlyBump) || this.#host.model() !== primaryModel) {
+			return false;
+		}
+		// An effort-only external selection during the swap await advances
+		// `#fallbackGeneration` via `noteExternalThinkingSelection()` without
+		// replacing the just-installed primary. Returning here would leave the
+		// session with fallback ownership cleared, no journaled primary
+		// `model_change`, and the fallback's prompt surface; finish the restore
+		// transaction and keep the newer effort instead of overwriting it.
 		if (signal?.aborted) {
 			this.#activeRetryFallback = activeFallback;
 			this.#fallbackRoutedFor = routedBeforeSwap;
@@ -3392,7 +3491,7 @@ export class TurnRecovery {
 			EPHEMERAL_MODEL_CHANGE_ROLE,
 		);
 		this.#host.settings.getStorage()?.recordModelUsage(primarySelector);
-		this.#host.setThinkingLevel(thinkingToApply);
+		this.#host.setThinkingLevel(effortOnlyBump ? this.#host.configuredThinkingLevel() : thinkingToApply);
 		// The plain comparison: a hop kept the primary's prompt, so this is a no-op, unless a rebuild
 		// while on the fallback rendered the fallback's policy, which the primary must not keep.
 		await this.#host.syncAfterModelChange(previousEditMode);
@@ -3403,16 +3502,21 @@ export class TurnRecovery {
 			// `setModel()` completing while the synchronization awaited advances
 			// `#fallbackGeneration` and owns the session, so leave its newer
 			// selection in place instead of rolling it back to the stale fallback.
-			if (generation !== this.#fallbackGeneration) return false;
+			const stillEffortOnly = this.#effortOnlyGeneration === this.#fallbackGeneration;
+			if ((generation !== this.#fallbackGeneration && !stillEffortOnly) || this.#host.model() !== primaryModel) {
+				return false;
+			}
 			this.#activeRetryFallback = activeFallback;
 			this.#fallbackRoutedFor = routedBeforeSwap;
 			await this.#host.setModelWithProviderSessionReset(currentModel);
 			// The model restore's reconciliation awaited: this is a fresh ownership
-			// and liveness check. A manual change landing in that window advances
-			// `#fallbackGeneration` and installs the newer model and its configured
-			// effort. Only reapply the fallback's effort when this continuation
-			// still owns the session and the fallback model is active.
-			if (generation !== this.#fallbackGeneration || this.#host.model() !== currentModel) return false;
+			// and liveness check. A manual change landing in that window installs
+			// a different model and owns the session, so leave its newer
+			// selection in place instead of rolling it back to the stale fallback.
+			const discardEffortOnly = this.#effortOnlyGeneration === this.#fallbackGeneration;
+			if ((generation !== this.#fallbackGeneration && !discardEffortOnly) || this.#host.model() !== currentModel) {
+				return false;
+			}
 			// Reapply the fallback's effort before the durable discard: `setThinkingLevel`
 			// appends its journal entry on the primary-restore branch that the discard is
 			// about to remove. Writing it after the discard would leave a fresh ordinary
@@ -3427,6 +3531,10 @@ export class TurnRecovery {
 			// capture it so it can be re-journaled on the surviving branch after the
 			// discard, keeping replay faithful to the user's newer selection.
 			const preservedTier = newestSubtreeServiceTier(this.#host.sessionManager, primaryChangeEntryId);
+			// Concurrent `set_todos` edits accepted during the rollback's
+			// synchronization live inside this subtree; capture them for
+			// re-journaling on the surviving branch after the discard.
+			const preservedTodoEdits = subtreeUserTodoEdits(this.#host.sessionManager, primaryChangeEntryId);
 			// Durably discard the restore attempt's journal entries (the primary's
 			// ordinary `model_change`, the thinking-level writes under it, and the
 			// them on the branch cleared `preFallbackThinking` in
@@ -3439,11 +3547,11 @@ export class TurnRecovery {
 			// because the loader selects the last physical journal entry.
 			await this.#host.sessionManager.discardEntryDurably(primaryChangeEntryId);
 			// The durable discard awaited: a manual `setModel()` landing in that
-			// window advances `#fallbackGeneration` and installs the user's model.
-			// The ownership check ran before the await, so recheck the generation and
-			// the active model here; a newer explicit selection owns both the model
-			// and its effort, and the fallback's saved level must not overwrite it.
-			if (generation !== this.#fallbackGeneration || this.#host.model() !== currentModel) return false;
+			// window installs a different model and owns the session; an effort-only
+			// bump leaves the fallback reinstated, so this continuation still owns
+			// the rollback. A newer explicit selection owns both the model and its
+			// effort, and the fallback's saved level must not overwrite it.
+			if (this.#host.model() !== currentModel) return false;
 			// Re-journal the preserved tier choice on the surviving branch (live
 			// state already holds it; this only keeps replay faithful) — unless a
 			// newer tier entry already survived the discard: the user's selection
@@ -3451,6 +3559,17 @@ export class TurnRecovery {
 			// preserved snapshot over it would restore the older tier on resume.
 			if (preservedTier && !rejournalledTierIsStale(this.#host.sessionManager, preservedTier)) {
 				this.#host.sessionManager.appendServiceTierChange(preservedTier.serviceTier);
+			}
+			// Re-journal the preserved todo edits on the surviving branch (live
+			// state already holds the user's list; this only keeps replay
+			// faithful) — unless a newer todo edit already survived the discard.
+			if (
+				preservedTodoEdits.length > 0 &&
+				!preservedTodoEditsAreStale(this.#host.sessionManager, preservedTodoEdits)
+			) {
+				for (const edit of preservedTodoEdits) {
+					this.#host.sessionManager.appendCustomEntry(USER_TODO_EDIT_CUSTOM_TYPE, edit.data);
+				}
 			}
 			// The pre-cancellation synchronization may already have committed the
 			// primary's base prompt (edit-mode or inline-descriptor change). The

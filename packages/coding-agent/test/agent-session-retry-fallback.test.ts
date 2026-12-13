@@ -22,6 +22,7 @@ import { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensi
 import { PromptDroppedError } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { USER_INTERRUPT_LABEL, convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { USER_TODO_EDIT_CUSTOM_TYPE } from "@oh-my-pi/pi-coding-agent/tools/todo";
 import { cfgRetryUsageReservePolicy } from "@oh-my-pi/pi-coding-agent/session/settings";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { editVariantForModel } from "@oh-my-pi/pi-coding-agent/utils/edit-mode";
@@ -3242,6 +3243,148 @@ describe("AgentSession retry fallback", () => {
 			expect(session.model?.provider).toBe(fallbackModel.provider);
 			expect(session.model?.id).toBe(fallbackModel.id);
 			expect(modelRegistry.isSelectorSuppressed(primarySelector)).toBe(true);
+		});
+
+		it("completes the primary restore when an effort-only selection lands during the swap", async () => {
+			const primaryModel = bundled("anthropic/claude-sonnet-4-5");
+			const fallbackModel = bundled("openai/gpt-4o-mini");
+
+			const requestedModels: string[] = [];
+			const agent = createFallbackAgent(primaryModel, requestedModels, {
+				firstError: "usage limit exceeded retry-after-ms=60000",
+			});
+
+			const settings = Settings.isolated({
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 5,
+				"retry.fallbackChains": {
+					default: [`${fallbackModel.provider}/${fallbackModel.id}`],
+				},
+				"retry.fallbackRevertPolicy": "cooldown-expiry",
+			});
+			settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}`);
+			const sessionManager = SessionManager.inMemory();
+			session = new AgentSession({ agent, sessionManager, settings, modelRegistry });
+			const now = Date.now();
+			vi.spyOn(Date, "now").mockImplementation(() => now);
+
+			await session.prompt("First prompt triggers fallback");
+			await session.waitForIdle();
+			expect(session.model?.id).toBe(fallbackModel.id);
+
+			vi.spyOn(authStorage.health, "model").mockResolvedValue({ state: "healthy", accounts: [] });
+
+			const before = session.configuredThinkingLevel();
+			const newer = (before === Effort.High ? Effort.Low : Effort.High) as ConfiguredThinkingLevel;
+			expect(newer).toBeDefined();
+			let armed = false;
+			session.subscribe(event => {
+				// The restore's primary swap emits `model_changed` synchronously
+				// inside `setModelWithProviderSessionReset` while its
+				// reconciliation awaits are still pending: an effort-only selection
+				// here advances the fallback generation without replacing the
+				// just-installed primary.
+				if (armed && event.type === "model_changed") {
+					armed = false;
+					if (newer !== before) session?.setThinkingLevel(newer);
+				}
+			});
+
+			armed = true;
+			await session.prompt("Second prompt should complete the restore");
+			await session.waitForIdle();
+			armed = false;
+
+			expect(requestedModels).toEqual([
+				`${primaryModel.provider}/${primaryModel.id}`,
+				`${fallbackModel.provider}/${fallbackModel.id}`,
+				`${primaryModel.provider}/${primaryModel.id}`,
+			]);
+			expect(session.model?.id).toBe(primaryModel.id);
+			// The newer effort survives the restore instead of being overwritten
+			// with the fallback-era level.
+			expect(session.configuredThinkingLevel()).toBe(newer);
+			// The restore finished its transaction: the ephemeral primary
+			// `model_change` was journaled. The buggy early return left the primary
+			// active with fallback ownership cleared, no journal entry, and the
+			// fallback's prompt surface.
+			expect(
+				sessionManager
+					.getEntries()
+					.some(
+						entry =>
+							entry.type === "model_change" &&
+							entry.role === EPHEMERAL_MODEL_CHANGE_ROLE &&
+							String((entry as { model?: unknown }).model).includes(primaryModel.id),
+					),
+			).toBe(true);
+		});
+
+		it("re-journals todo edits accepted during a cancelled restore's synchronization", async () => {
+			const primaryModel = bundled("anthropic/claude-sonnet-4-5");
+			const fallbackModel = bundled("openai/gpt-4o-mini");
+
+			const requestedModels: string[] = [];
+			const agent = createFallbackAgent(primaryModel, requestedModels, {
+				firstError: "usage limit exceeded retry-after-ms=60000",
+			});
+
+			const settings = Settings.isolated({
+				"compaction.enabled": false,
+				"retry.baseDelayMs": 5,
+				"retry.fallbackChains": {
+					default: [`${fallbackModel.provider}/${fallbackModel.id}`],
+				},
+				"retry.fallbackRevertPolicy": "cooldown-expiry",
+			});
+			settings.setModelRole("default", `${primaryModel.provider}/${primaryModel.id}`);
+			const sessionManager = SessionManager.inMemory();
+			session = new AgentSession({ agent, sessionManager, settings, modelRegistry });
+			const now = Date.now();
+			vi.spyOn(Date, "now").mockImplementation(() => now);
+
+			await session.prompt("First prompt triggers fallback");
+			await session.waitForIdle();
+			expect(session.model?.id).toBe(fallbackModel.id);
+
+			vi.spyOn(authStorage.health, "model").mockResolvedValue({ state: "healthy", accounts: [] });
+
+			const phases = [{ name: "User edits", tasks: [{ content: "keep me", status: "pending" }] }];
+			// Hook the restore's journal write: the accepted RPC `set_todos` update
+			// appends its `user_todo_edit` entry as a child of the doomed restore
+			// subtree, and cancellation lands while the restore's synchronization
+			// awaits are still pending.
+			const sessionManagerAny = sessionManager as unknown as {
+				appendModelChange: (model: string, role: string) => string;
+			};
+			const originalAppend = sessionManagerAny.appendModelChange.bind(sessionManager);
+			let seeded = false;
+			vi.spyOn(sessionManagerAny, "appendModelChange").mockImplementation((model, role) => {
+				const id = originalAppend(model, role);
+				if (!seeded) return id;
+				seeded = false;
+				session?.abort();
+				session?.commitTodoPhases(phases as never);
+				return id;
+			});
+
+			seeded = true;
+			await session.prompt("Second prompt starts a cancelled restore");
+			await session.waitForIdle();
+
+			// The cancelled restore put the fallback back.
+			expect(session.model?.id).toBe(fallbackModel.id);
+			// The user's todo edit survived the rollback on the active branch; the
+			// pre-fix discard moved it off-branch and a resume reloaded the old list.
+			const branchIds = new Set(sessionManager.getBranch().map(entry => entry.id));
+			const branchTodoEdits = sessionManager
+				.getEntries()
+				.filter(
+					entry =>
+						entry.type === "custom" && entry.customType === USER_TODO_EDIT_CUSTOM_TYPE && branchIds.has(entry.id),
+				);
+			expect(branchTodoEdits).toHaveLength(1);
+			expect((branchTodoEdits[0] as { data?: { phases?: unknown[] } }).data?.phases).toHaveLength(1);
 		});
 
 		it.each(["usage", "credential"] as const)(
