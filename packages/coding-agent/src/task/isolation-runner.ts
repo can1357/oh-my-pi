@@ -508,6 +508,8 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	let retainWorkspace = false;
 	/** The launch was refused its id: it never held it, so it captures nothing under it. */
 	let refused = false;
+	/** What the release capture has written so far, merged into the result of a failed run captured before it returns. */
+	let releaseArtifacts: Partial<SingleResult> = {};
 	let baseReleasePromise: Promise<void> | undefined;
 	let cleanupPromise: Promise<void> | undefined;
 	let releasePromise: Promise<void> | undefined;
@@ -516,7 +518,6 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 	/** The launch reservation of the id this launch holds, from the registry on main. */
 	let reservation: string | undefined;
 	const refusal = (): SingleResult => {
-		refused = true;
 		return { ...opts.buildFailureResult(new AgentIdOwnedError(opts.agentId)), isolated: true, refused: true };
 	};
 	const releaseBase = (): Promise<void> => {
@@ -554,6 +555,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 					);
 				}
 				const patchResult = capture.artifacts;
+				releaseArtifacts = { ...patchResult };
 				AgentRegistry.global().setHistory(opts.agentId, {
 					patchPath: patchResult.patchPath,
 					nestedPatchPaths: patchResult.nestedPatchPaths,
@@ -561,14 +563,35 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 				// Nothing changed since the run-end capture the caller already
 				// merged or applied: a branch now would only duplicate that work.
 				if (capture.fingerprint === handedOff) return;
-				const commitResult = await commitToBranch(
-					workspace.dir,
-					await changes.baseline(),
-					opts.agentId,
-					opts.description,
-					undefined,
-					capture.delta,
-				);
+				let commitResult: CommitToBranchResult | null;
+				try {
+					commitResult = await commitToBranch(
+						workspace.dir,
+						await changes.baseline(),
+						opts.agentId,
+						opts.description,
+						undefined,
+						capture.delta,
+					);
+				} catch (commitErr) {
+					// The patch is on disk, but the caller may remove it with the run's artifacts; the
+					// workspace is the copy that stays until the user clears it.
+					retainWorkspace = true;
+					const retained = await workspace.retain();
+					throw new Error(
+						renderIsolationError({
+							kind: "merge-failed",
+							message: commitErr instanceof Error ? commitErr.message : String(commitErr),
+							retainedDir: retained.dir,
+							sidecarMissing: !retained.sidecarOk,
+						}),
+					);
+				}
+				releaseArtifacts = {
+					...patchResult,
+					branchName: commitResult?.branchName,
+					branchBaseSha: commitResult?.baseSha,
+				};
 				AgentRegistry.global().setHistory(opts.agentId, {
 					patchPath: patchResult.patchPath,
 					branchName: commitResult?.branchName,
@@ -588,6 +611,41 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		});
 		void releasePromise.then(unregister, unregister);
 		return releasePromise;
+	};
+	const keptAlive = opts.baseOptions.keepAlive !== false;
+	/**
+	 * A failed kept-alive run no lifecycle hook has taken yet is captured before its result is returned, so
+	 * the patch and branch reach the caller, which removes a temporary artifact directory when it is done with
+	 * the result. A later hook joins the same memoised capture. A capture that fails keeps the workspace and
+	 * names it in the result's error. A deferred cleanup still owns the worktree, so the `finally` captures
+	 * after it.
+	 */
+	const captureFailedRun = async (failed: SingleResult): Promise<SingleResult> => {
+		if (
+			!keptAlive ||
+			failed.refused ||
+			!workspace ||
+			!changes ||
+			retainWorkspace ||
+			releasePromise ||
+			deferredCleanup ||
+			AgentLifecycleManager.global().has(opts.agentId)
+		) {
+			return rememberAgentArtifacts(failed);
+		}
+		let captureError: string | undefined;
+		try {
+			await releaseIsolation();
+		} catch (err) {
+			captureError = err instanceof Error ? err.message : String(err);
+		}
+		return rememberAgentArtifacts({
+			...failed,
+			...releaseArtifacts,
+			...(captureError === undefined
+				? {}
+				: { error: failed.error ? `${failed.error}\n\n${captureError}` : captureError }),
+		});
 	};
 	try {
 		// The workspace slot is keyed by the id, and an agent holding the id owns the
@@ -737,9 +795,9 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 				});
 			}
 		}
-		return rememberAgentArtifacts(result);
+		return await captureFailedRun(result);
 	} catch (err) {
-		return rememberAgentArtifacts(opts.buildFailureResult(err));
+		return await captureFailedRun(opts.buildFailureResult(err));
 	} finally {
 		/** The workspace cleanup this `finally` hands on past the run's deferred executor cleanup. */
 		let lateCleanup: Promise<void> | undefined;
@@ -751,7 +809,6 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 			// A refused launch held nothing: it never captures under the id's artifacts,
 			// and `has()` then answers for the holder's adoption, not this launch's, so
 			// its own workspace is cleaned whatever the lifecycle says.
-			const keptAlive = opts.baseOptions.keepAlive !== false;
 			if (
 				workspace &&
 				!retainWorkspace &&
@@ -765,8 +822,9 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 					// on disk; trackLateCleanup logs it rather than failing the run's result.
 					trackLateCleanup(lateCleanup, { agentId: opts.agentId, resource: "isolation" });
 					// The caller removes the run's artifacts once the cleanup it was handed settles;
-					// the capture writes into them, so it must be part of that.
-					opts.baseOptions.onCleanupDeferred?.(lateCleanup.catch(() => {}));
+					// a capture writes into them, so it is part of that. A plain cleanup writes nothing,
+					// so it holds the removal no longer than the executor's own deferred cleanup does.
+					if (finish === releaseIsolation) opts.baseOptions.onCleanupDeferred?.(lateCleanup.catch(() => {}));
 				} else if (finish === releaseIsolation) {
 					// The capture writes into the caller's artifacts, which it removes as soon as this
 					// returns, so it is awaited. A failed capture retains the workspace and rejects the
@@ -781,8 +839,10 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 					await finish();
 				}
 			}
-			// On the direct path the worktree is captured here; on the deferred path the capture
-			// follows the executor's deferred session shutdown, so no turn is left to wake in it.
+			// On the direct path the worktree is captured before this point; on the deferred path the
+			// capture follows the executor's deferred cleanup (an owner-job reap, an active-session abort
+			// or the session's shutdown). The session is then disposed or being released, so no wake turn
+			// runs in the worktree being captured.
 			if (releaseIrcWakes && opts.baseOptions.deferIrcWakeRelease)
 				opts.baseOptions.deferIrcWakeRelease(releaseIrcWakes);
 			else releaseIrcWakes?.();

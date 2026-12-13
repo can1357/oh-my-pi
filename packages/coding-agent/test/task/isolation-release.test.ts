@@ -2,7 +2,12 @@ import { afterEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { Agent } from "@oh-my-pi/pi-agent-core";
+import { createMockModel } from "@oh-my-pi/pi-ai/providers/mock";
 import { postmortem } from "@oh-my-pi/pi-utils";
+import { ModelRegistry } from "@oh-my-pi/pi-coding-agent/config/model-registry";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import { AgentLifecycleManager } from "@oh-my-pi/pi-coding-agent/registry/agent-lifecycle";
 import { AgentRegistry } from "@oh-my-pi/pi-coding-agent/registry/agent-registry";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
@@ -11,6 +16,8 @@ import { nativeWorkspace, runIsolatedSubprocess } from "@oh-my-pi/pi-coding-agen
 import * as worktreeModule from "@oh-my-pi/pi-coding-agent/task/worktree";
 import * as natives from "@oh-my-pi/pi-natives";
 import type { ExecutorOptions } from "@oh-my-pi/pi-coding-agent/task/executor";
+import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import { createInMemoryAuthStorage } from "../helpers/agent-session-setup";
 import { executorOptions, taskResult } from "../helpers/Ucodingagen10";
 
 const tempRoots: string[] = [];
@@ -23,20 +30,24 @@ afterEach(async () => {
 	await Promise.all(tempRoots.splice(0).map(dir => fs.rm(dir, { recursive: true, force: true })));
 });
 
-type RunSubprocessOptions = Parameters<typeof executorModule.runSubprocess>[0];
-type RunSubprocessResult = ReturnType<typeof taskResult>;
-
-/** An `AgentSession` stand-in with the prototype's type and only the shutdown methods the lifecycle calls. */
-function lifecycleSession(dispose: () => Promise<void> = async () => {}): AgentSession {
-	return Object.assign(Object.create(AgentSession.prototype), {
-		prepareForHeadlessAdvisorDrain: () => {},
-		waitForAdvisorCatchup: async () => true,
-		dispose,
+/** A real in-memory session; `dispose` is the real one unless a test spies on it. */
+function lifecycleSession(): AgentSession {
+	const dir = path.join(os.tmpdir(), "omp-isolation-release-session");
+	const model = createMockModel({ provider: "anthropic" });
+	return new AgentSession({
+		agent: new Agent({
+			getApiKey: () => "test-key",
+			initialState: { model, systemPrompt: [], tools: [] },
+			streamFn: model.stream,
+		}),
+		sessionManager: SessionManager.inMemory(dir),
+		settings: Settings.isolated({ "compaction.enabled": false, "todo.enabled": false }),
+		modelRegistry: new ModelRegistry(createInMemoryAuthStorage(), path.join(dir, "models.yml")),
 	});
 }
 
 /** Registers `session` under the run's id and settles it into the kept-alive lifecycle, as a finished run does. */
-async function finishKeptAlive(options: RunSubprocessOptions, session: AgentSession): Promise<void> {
+async function finishKeptAlive(options: ExecutorOptions, session: AgentSession): Promise<void> {
 	AgentRegistry.global().register({
 		id: options.id,
 		displayName: options.id,
@@ -66,10 +77,12 @@ interface KeptAliveSetup {
 	cleanup?: () => Promise<void>;
 	/** `commitToBranch` waits for this before returning. */
 	commitGate?: Promise<void>;
+	/** `commitToBranch` rejects with this. */
+	commitError?: Error;
 	/** Extra options for the isolated run. */
 	base?: Partial<ExecutorOptions>;
 	/** The mocked `runSubprocess`; defaults to a finished, kept-alive agent. */
-	body?: (options: RunSubprocessOptions, result: RunSubprocessResult) => Promise<RunSubprocessResult>;
+	body?: (options: ExecutorOptions, result: SingleResult) => Promise<SingleResult>;
 }
 
 /**
@@ -85,10 +98,13 @@ async function setupKeptAlive(id: string, setup: KeptAliveSetup = {}) {
 		root: { repoRoot: "/repo", headCommit: "base", staged: "", unstaged: "", untracked: [], untrackedPatch: "" },
 		nested: [],
 	};
+	// A real directory, so retaining the workspace can move it.
+	const slot = path.join(artifactsDir, "slot");
+	const mergedDir = path.join(slot, "merged");
+	await fs.mkdir(mergedDir, { recursive: true });
 	const commitStarted = Promise.withResolvers<void>();
-	const cleaned = Promise.withResolvers<void>();
 	vi.spyOn(worktreeModule, "ensureIsolation").mockResolvedValue({
-		mergedDir: "/repo/isolated",
+		mergedDir,
 		backend: natives.IsoBackendKind.Rcopy,
 		fellBack: false,
 		fallbackReason: null,
@@ -97,7 +113,6 @@ async function setupKeptAlive(id: string, setup: KeptAliveSetup = {}) {
 	const cleanupSpy = vi.spyOn(worktreeModule, "cleanupIsolation").mockImplementation(async () => {
 		await setup.cleanup?.();
 		events.push("cleanup");
-		cleaned.resolve();
 	});
 	vi.spyOn(worktreeModule, "captureDeltaPatch").mockResolvedValue({
 		rootPatch: setup.releasePatch ?? patch,
@@ -106,6 +121,7 @@ async function setupKeptAlive(id: string, setup: KeptAliveSetup = {}) {
 	const commitSpy = vi.spyOn(worktreeModule, "commitToBranch").mockImplementation(async () => {
 		commitStarted.resolve();
 		await setup.commitGate;
+		if (setup.commitError) throw setup.commitError;
 		events.push("commit");
 		return {
 			branchName: `omp/task/${id}`,
@@ -136,11 +152,11 @@ async function setupKeptAlive(id: string, setup: KeptAliveSetup = {}) {
 	return {
 		run,
 		artifactsDir,
+		slot,
 		cleanupSpy,
 		commitSpy,
 		runSubprocessSpy,
 		commitStarted: commitStarted.promise,
-		cleaned: cleaned.promise,
 		hook: () => hook,
 	};
 }
@@ -223,17 +239,60 @@ describe("isolated agent release", () => {
 		expect(t.cleanupSpy).toHaveBeenCalledTimes(1);
 	});
 
+	it("returns a failed never-adopted run's patch and branch, and a later hook joins that capture", async () => {
+		const t = await setupKeptAlive("FailedReturnsCapture", {
+			body: async (_o, result) => ({ ...result, exitCode: 1, error: "boom" }),
+		});
+		const result = await t.run();
+		expect(result.error).toBe("boom");
+		expect(result.branchName).toBe("omp/task/FailedReturnsCapture");
+		expect(result.branchBaseSha).toBe("base");
+		expect(result.patchPath).toBe(path.join(t.artifactsDir, "FailedReturnsCapture.patch"));
+		expect(await fs.readFile(result.patchPath ?? "", "utf8")).toBe(patch);
+		await t.hook()?.();
+		expect(t.commitSpy).toHaveBeenCalledTimes(1);
+		expect(t.cleanupSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it("returns the capture of a run that threw", async () => {
+		const t = await setupKeptAlive("ThrewReturnsCapture", {
+			body: async () => {
+				throw new Error("crashed");
+			},
+		});
+		const result = await t.run();
+		expect(result.error).toContain("crashed");
+		expect(result.branchName).toBe("omp/task/ThrewReturnsCapture");
+		expect(await fs.readFile(result.patchPath ?? "", "utf8")).toBe(patch);
+		expect(t.cleanupSpy).toHaveBeenCalledTimes(1);
+	});
+
+	it("retains the workspace and names it when a failed run's branch commit throws, keeping the patch", async () => {
+		const t = await setupKeptAlive("FailedCommitThrows", {
+			commitError: new Error("commit exploded"),
+			body: async (_o, result) => ({ ...result, exitCode: 1, error: "boom" }),
+		});
+		const result = await t.run();
+		expect(t.cleanupSpy).not.toHaveBeenCalled();
+		expect(result.error).toContain("boom");
+		expect(result.error).toContain("commit exploded");
+		expect(result.error).toContain(`${t.slot}.retained-`);
+		expect(result.branchName).toBeUndefined();
+		expect(await fs.readFile(result.patchPath ?? "", "utf8")).toBe(patch);
+		await expect(t.hook()?.()).rejects.toThrow("commit exploded");
+		expect(t.commitSpy).toHaveBeenCalledTimes(1);
+	});
+
 	it("captures once when the agent's release has started but its hook is still pending", async () => {
 		const disposeGate = Promise.withResolvers<void>();
 		let releasing: Promise<boolean> | undefined;
 		const t = await setupKeptAlive("FailedWhileReleasing", {
 			body: async (options, result) => {
-				await finishKeptAlive(
-					options,
-					lifecycleSession(async () => {
-						await disposeGate.promise;
-					}),
-				);
+				const session = lifecycleSession();
+				vi.spyOn(session, "dispose").mockImplementation(async () => {
+					await disposeGate.promise;
+				});
+				await finishKeptAlive(options, session);
 				releasing = AgentLifecycleManager.global().release(options.id);
 				return { ...result, exitCode: 1 };
 			},
@@ -270,6 +329,22 @@ describe("isolated agent release", () => {
 		expect(events).toEqual(["commit", "cleanup"]);
 	});
 
+	it("does not hold the caller's artifact removal for a one-shot run's deferred cleanup", async () => {
+		const deferred = Promise.withResolvers<void>();
+		const handed: Promise<void>[] = [];
+		const t = await setupKeptAlive("OneShotDeferred", {
+			base: { keepAlive: false, onCleanupDeferred: completion => void handed.push(completion) },
+			body: async (options, result) => {
+				options.onCleanupDeferred?.(deferred.promise);
+				return { ...result, exitCode: 1 };
+			},
+		});
+		await t.run();
+		expect(handed).toEqual([deferred.promise]);
+		deferred.resolve();
+		expect(t.commitSpy).not.toHaveBeenCalled();
+	});
+
 	it("leaves the artifacts of the agent holding the id alone when the launch is refused", async () => {
 		const t = await setupKeptAlive("RefusedLaunch", {
 			body: async (_o, result) => ({ ...result, exitCode: 1, refused: true }),
@@ -287,7 +362,6 @@ describe("isolated agent release", () => {
 			body: async (_o, result) => ({ ...result, exitCode: 1, refused: true }),
 		});
 		await t.run();
-		await t.cleaned;
 		expect(t.cleanupSpy).toHaveBeenCalledTimes(1);
 		expect(t.commitSpy).not.toHaveBeenCalled();
 	});
