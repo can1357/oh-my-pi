@@ -91,7 +91,20 @@ function shortUrl(url: string): string {
 	return u;
 }
 
-function frameLabel(frame: CpuProfileCallFrame): string {
+/**
+ * What a RegExp frame is shown as. JSC names a RegExp frame by its source, and patterns can embed
+ * secrets (the redaction pattern holds every known one); the caller frame still says which ran.
+ */
+export const REGEXP_FRAME = "(regexp)";
+
+/** Whether `frame` is a RegExp that JSC named by its source: a native frame named like a regex literal. */
+export function isRegExpFrame(frame: CpuProfileCallFrame): boolean {
+	return !frame.url && frame.functionName.startsWith("/");
+}
+
+/** Display label of a call frame: `name (path:line)`, the bare name for native frames, {@link REGEXP_FRAME} for a RegExp. */
+export function frameLabel(frame: CpuProfileCallFrame): string {
+	if (isRegExpFrame(frame)) return REGEXP_FRAME;
 	const name = frame.functionName || "(anonymous)";
 	if (!frame.url) return name;
 	const line = typeof frame.lineNumber === "number" && frame.lineNumber >= 0 ? `:${frame.lineNumber + 1}` : "";
@@ -127,9 +140,10 @@ function selfMicros(profile: CpuProfile): Map<number, number> {
 	return self;
 }
 
-/** Meta-frames that represent time off the JS stack rather than user code. */
-const IDLE_FRAME = "(idle)";
-const ROOT_FRAME = "(root)";
+/** Meta-frame charged with time off the JS stack (see `markIdleGaps` in `debug/profiler.ts`). */
+export const IDLE_FRAME = "(idle)";
+/** Meta-frame at the top of every profile tree. */
+export const ROOT_FRAME = "(root)";
 
 function formatMs(micros: number): string {
 	return (micros / 1000).toFixed(1);

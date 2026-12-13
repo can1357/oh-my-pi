@@ -137,7 +137,7 @@ async function createHarness(
 	tools: AgentTool[] = directTools,
 	onAgentEnd?: (willContinue: boolean | undefined) => void,
 ) {
-	const tempDir = TempDir.createSync("@pi-checkpoint-rewind-branch-");
+	const tempDir = TempDir.createSync("pi-checkpoint-rewind-branch-");
 	const authStorage = await AuthStorage.create(":memory:");
 	authStorage.keys.setRuntime("mock", "test-key");
 	cleanups.push(() => {
@@ -405,6 +405,29 @@ describe("AgentSession checkpoint rewind branch context", () => {
 		await session.prompt("investigate the second checkpoint");
 
 		expect(session.getLastCompletedRewind()?.report).toBe("current findings");
+	});
+
+	it("keeps the live model preset recorded when a rewind cuts the branch that set it", async () => {
+		const target: { session?: AgentSession } = {};
+		const presetTool: AgentTool<typeof goalSchema, unknown> = {
+			name: "preset",
+			label: "Preset",
+			description: "Edit a role of the session's model preset",
+			parameters: goalSchema,
+			async execute(_toolCallId, params) {
+				target.session?.setModelPreset({ preset: "deep", roles: { smol: params.goal } });
+				return { content: [{ type: "text", text: "edited" }] };
+			},
+		};
+		const { session } = await createHarness(
+			[checkpoint(), call("call_preset", "preset", { goal: "mock/smol" }), rewind("findings"), DONE],
+			[...directTools, presetTool as AgentTool],
+		);
+		target.session = session;
+
+		await session.prompt("explore");
+
+		expect(session.sessionManager.getModelPreset()).toEqual({ preset: "deep", roles: { smol: "mock/smol" } });
 	});
 
 	it("does not start checkpoint tracking for tool command help output", async () => {

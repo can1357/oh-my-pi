@@ -1564,7 +1564,7 @@ function normalizeFlattenedArrayProperties(value: unknown): { value: unknown; ch
 // Validation issue → coercion bridge
 
 interface FlatIssue {
-	keyword: "type" | "unrecognized" | "other";
+	keyword: "type" | "unrecognized" | "required" | "other";
 	instancePath: string;
 	expectedTypes: string[];
 	unionBranch: boolean;
@@ -1724,7 +1724,7 @@ function flattenJsonSchemaIssues(
 			};
 		}
 		return {
-			keyword: issue.keyword === "type" ? "type" : "other",
+			keyword: issue.keyword === "type" || issue.keyword === "required" ? issue.keyword : "other",
 			instancePath: pathToPointer(issue.path),
 			expectedTypes: issue.expectedTypes ?? [],
 			unionBranch,
@@ -1774,6 +1774,9 @@ const SPILL_VALUE_CLOSE = "</arg_value>";
 const SPILL_TOOL_CLOSE = "</tool_call>";
 /** Plausible spilled argument names; anything else is ordinary content. */
 const SPILL_KEY_PATTERN = /^[\w.$-]{1,128}$/;
+/** One character of a {@link SPILL_KEY_PATTERN} name, and that pattern's length cap. */
+const SPILL_KEY_CHAR = /[\w.$-]/;
+const SPILL_KEY_MAX = 128;
 
 interface SpillSplit {
 	head: string;
@@ -1797,20 +1800,38 @@ function isSpillPairStart(text: string, at: number): boolean {
 }
 
 /**
+ * Start of a pair whose `<arg_key>` opener the model dropped: a plausible name
+ * opening a line (or the text) right before the `</arg_key>` at `close`, then
+ * `<arg_value>`, as in `…\n\ntasks</arg_key><arg_value>[…]`. The line start
+ * marks where the name begins; mid-line its extent is a guess
+ * (`concise intent</arg_key>`), so that shape is left alone. -1 when `close`
+ * closes no such name.
+ */
+function bareSpillKeyStart(text: string, close: number): number {
+	let start = close;
+	while (start > 0 && close - start < SPILL_KEY_MAX && SPILL_KEY_CHAR.test(text[start - 1]!)) start--;
+	if (start === close || (start > 0 && text[start - 1] !== "\n")) return -1;
+	const valueAt = skipSpillWhitespace(text, close + SPILL_KEY_CLOSE.length);
+	return text.startsWith(SPILL_VALUE_OPEN, valueAt) ? start : -1;
+}
+
+/**
  * Finds where a spilled `<arg_value>` body ends: the legit closer, a
  * mistyped `</arg_key>` closer (validated by its follow-up), the start of the
- * next pair when the closer is missing entirely, or end of input (the
- * provider's parser consumed the terminating closer).
+ * next pair when the closer is missing entirely (with or without that pair's
+ * `<arg_key>` opener), or end of input (the provider's parser consumed the
+ * terminating closer). `bare` marks a next pair that starts at a line-start
+ * name missing its opener ({@link bareSpillKeyStart}).
  */
-function findSpillValueEnd(text: string, from: number): { end: number; next: number } {
+function findSpillValueEnd(text: string, from: number): { end: number; next: number; bare: boolean } {
 	const close = text.indexOf(SPILL_VALUE_CLOSE, from);
 	let wrong = text.indexOf(SPILL_KEY_CLOSE, from);
 	let open = text.indexOf(SPILL_KEY_OPEN, from);
 	while (true) {
 		const candidates = [close, wrong, open].filter(index => index !== -1);
-		if (candidates.length === 0) return { end: text.length, next: text.length };
+		if (candidates.length === 0) return { end: text.length, next: text.length, bare: false };
 		const at = Math.min(...candidates);
-		if (at === close) return { end: at, next: at + SPILL_VALUE_CLOSE.length };
+		if (at === close) return { end: at, next: at + SPILL_VALUE_CLOSE.length, bare: false };
 		if (at === wrong) {
 			const follow = skipSpillWhitespace(text, at + SPILL_KEY_CLOSE.length);
 			if (
@@ -1818,35 +1839,45 @@ function findSpillValueEnd(text: string, from: number): { end: number; next: num
 				text.startsWith(SPILL_KEY_OPEN, follow) ||
 				text.startsWith(SPILL_TOOL_CLOSE, follow)
 			) {
-				return { end: at, next: at + SPILL_KEY_CLOSE.length };
+				return { end: at, next: at + SPILL_KEY_CLOSE.length, bare: false };
 			}
+			const keyStart = bareSpillKeyStart(text, at);
+			if (keyStart !== -1) return { end: trimSpillEnd(text, from, keyStart), next: keyStart, bare: true };
 			wrong = text.indexOf(SPILL_KEY_CLOSE, at + 1);
 			continue;
 		}
-		if (isSpillPairStart(text, at)) {
-			let end = at;
-			while (end > from && " \n\t\r".includes(text[end - 1]!)) end--;
-			return { end, next: at };
-		}
+		if (isSpillPairStart(text, at)) return { end: trimSpillEnd(text, from, at), next: at, bare: false };
 		open = text.indexOf(SPILL_KEY_OPEN, at + 1);
 	}
 }
 
+/** `end` moved back over the whitespace separating a value from the next pair, never before `from`. */
+function trimSpillEnd(text: string, from: number, end: number): number {
+	let at = end;
+	while (at > from && " \n\t\r".includes(text[at - 1]!)) at--;
+	return at;
+}
+
 /**
  * Strictly parses a spill tail as `<arg_key>…</arg_key><arg_value>…` pairs,
- * tolerating a trailing `</tool_call>`. Returns null on any shape that is not
- * pure pair syntax — the caller then treats the text as ordinary content.
+ * tolerating a trailing `</tool_call>`. A pair may lack its `<arg_key>` opener
+ * only where {@link bareSpillKeyStart} placed its name at a line start: `bare`
+ * for the first pair, {@link findSpillValueEnd} for the ones after it. Returns
+ * null on any shape that is not pure pair syntax — the caller then treats the
+ * text as ordinary content.
  */
-function parseSpilledPairs(text: string): [string, string][] | null {
+function parseSpilledPairs(text: string, bare = false): [string, string][] | null {
 	const pairs: [string, string][] = [];
 	let at = skipSpillWhitespace(text, 0);
+	let bareKey = bare;
 	while (at < text.length) {
 		if (text.startsWith(SPILL_TOOL_CLOSE, at)) {
 			at = skipSpillWhitespace(text, at + SPILL_TOOL_CLOSE.length);
 			return at >= text.length ? pairs : null;
 		}
-		if (!text.startsWith(SPILL_KEY_OPEN, at)) return null;
-		const keyStart = at + SPILL_KEY_OPEN.length;
+		let keyStart = at;
+		if (text.startsWith(SPILL_KEY_OPEN, at)) keyStart += SPILL_KEY_OPEN.length;
+		else if (!bareKey) return null;
 		const keyEnd = text.indexOf(SPILL_KEY_CLOSE, keyStart);
 		if (keyEnd === -1) return null;
 		const key = text.slice(keyStart, keyEnd);
@@ -1854,17 +1885,19 @@ function parseSpilledPairs(text: string): [string, string][] | null {
 		at = skipSpillWhitespace(text, keyEnd + SPILL_KEY_CLOSE.length);
 		if (!text.startsWith(SPILL_VALUE_OPEN, at)) return null;
 		at += SPILL_VALUE_OPEN.length;
-		const { end, next } = findSpillValueEnd(text, at);
+		const { end, next, bare: nextBare } = findSpillValueEnd(text, at);
 		pairs.push([key, text.slice(at, end)]);
 		at = skipSpillWhitespace(text, next);
+		bareKey = nextBare;
 	}
 	return pairs;
 }
 
 /**
  * Splits a contaminated string value at the earliest spill boundary: a
- * mistyped `</arg_key>` closer or an inlined next pair. Returns null when no
- * boundary yields a cleanly parseable tail.
+ * mistyped `</arg_key>` closer, an inlined next pair, or a next pair missing
+ * its `<arg_key>` opener. Returns null when no boundary yields a cleanly
+ * parseable tail.
  */
 function splitSpilledValue(text: string): SpillSplit | null {
 	let wrong = text.indexOf(SPILL_KEY_CLOSE);
@@ -1873,6 +1906,11 @@ function splitSpilledValue(text: string): SpillSplit | null {
 		if (wrong !== -1 && (open === -1 || wrong < open)) {
 			const pairs = parseSpilledPairs(text.slice(wrong + SPILL_KEY_CLOSE.length));
 			if (pairs) return { head: text.slice(0, wrong), pairs };
+			const keyStart = bareSpillKeyStart(text, wrong);
+			if (keyStart !== -1) {
+				const bare = parseSpilledPairs(text.slice(keyStart), true);
+				if (bare && bare.length > 0) return { head: text.slice(0, keyStart).trimEnd(), pairs: bare };
+			}
 			wrong = text.indexOf(SPILL_KEY_CLOSE, wrong + 1);
 			continue;
 		}
@@ -1890,9 +1928,11 @@ function splitSpilledValue(text: string): SpillSplit | null {
  * `<arg_key>`/`<arg_value>` syntax. Some providers parse owned tool-call
  * formats server-side; when the model mistypes or omits an `</arg_value>`
  * closer, every following pair is swallowed into one string argument, e.g.
- * `op: "done</arg_key>\n<arg_key>task</arg_key>\n<arg_value>…"`. Truncates
- * each contaminated top-level string at its spill boundary and restores the
- * swallowed pairs as sibling arguments (never overwriting existing keys).
+ * `op: "done</arg_key>\n<arg_key>task</arg_key>\n<arg_value>…"`, or
+ * `context: "…\n\ntasks</arg_key><arg_value>[…]"` when the model also dropped
+ * the next pair's `<arg_key>` opener. Truncates each contaminated top-level
+ * string at its spill boundary and restores the swallowed pairs as sibling
+ * arguments (never overwriting existing keys).
  *
  * Only invoked after validation and every coercion pass fail, so valid calls
  * whose string content legitimately contains tag-like text are never touched.
@@ -2102,11 +2142,48 @@ export function validateToolArguments(
 			}
 		: truncateArgsForError(originalArgs);
 
+	// A missing or unknown root argument usually means the model used another name for it: list every parameter so
+	// one retry can fix them all.
+	const argumentNameIssue = result.flatIssues.some(
+		issue =>
+			(issue.keyword === "required" || issue.keyword === "unrecognized") &&
+			decodeJsonPointer(issue.instancePath).length === 1,
+	);
+	const parameters = argumentNameIssue ? formatToolParameters(json) : undefined;
+	const expected = parameters === undefined ? "" : `\n\nExpected parameters: ${parameters}`;
 	const errorMessage = `Validation failed for tool "${
 		toolCall.name
-	}":\n${errors}\n\nReceived arguments:\n${JSON.stringify(receivedArgs, null, 2)}`;
+	}":\n${errors}${expected}\n\nReceived arguments:\n${JSON.stringify(receivedArgs, null, 2)}`;
 
 	throw new AIError.ValidationError(errorMessage);
+}
+
+/** Root keywords whose subschemas can require a property the root `required` list leaves out. */
+const REQUIREMENT_COMPOSING_KEYWORDS = [
+	"allOf",
+	"anyOf",
+	"oneOf",
+	"not",
+	"if",
+	"dependentRequired",
+	"dependentSchemas",
+	"dependencies",
+	"$ref",
+] as const;
+
+/**
+ * The parameters a root object schema declares, in schema order; undefined when the root declares none (e.g. a
+ * union). Names in the root `required` list are marked required. The rest are marked optional only when no composed
+ * keyword can require them, so the hint never contradicts a "required" error; otherwise they carry no label.
+ */
+function formatToolParameters(schema: Record<string, unknown>): string | undefined {
+	const { properties, required } = schema;
+	if (!isRecord(properties)) return undefined;
+	const names = Object.keys(properties);
+	if (names.length === 0) return undefined;
+	const requiredNames: unknown[] = Array.isArray(required) ? required : [];
+	const optional = REQUIREMENT_COMPOSING_KEYWORDS.some(keyword => schema[keyword] !== undefined) ? "" : " (optional)";
+	return names.map(name => (requiredNames.includes(name) ? `${name} (required)` : `${name}${optional}`)).join(", ");
 }
 
 /**

@@ -1,0 +1,208 @@
+---
+group: Tools & capabilities
+slug: github
+title: GitHub & GitLab
+lede: Let omp read issues, review and update pull requests, check out PR branches safely, and follow CI, using your own gh or glab sign-in.
+---
+
+omp works with GitHub through the GitHub CLI (`gh`) and with GitLab through the GitLab CLI (`glab`). It sees exactly what your signed-in account sees and stores no separate token of its own.
+
+There are two layers:
+
+- **References** such as `pr://482` and `issue://731` let omp read a pull request or issue. They work as soon as `gh` is signed in.
+- **The `github` and `gitlab` tools** add searching, pull request creation and updates, isolated PR checkouts, pushing, and CI watching. Both are off by default.
+
+## Set up GitHub
+
+```sh
+gh auth login
+gh auth status
+omp config set github.enabled true
+```
+
+You can also turn it on in `/settings` under **Tools → Available Tools → GitHub CLI**. If a running session does not pick up the tool, start a new one.
+
+Then ask for an outcome:
+
+```text
+Review PR #482. Summarize the behavior change, point out risky code paths, and list missing tests.
+Do not check it out or change anything.
+```
+
+Start omp inside a checkout whose remote points at GitHub and short numbers like `#482` mean that repository. Anywhere else, name the repository as `owner/repo`.
+
+## What omp can do on GitHub
+
+| Ask omp to | Needs the `github` tool | Approval |
+|---|---|---|
+| Read an issue or pull request with its discussion | No | Read |
+| Read a PR's changed files, one file's diff, or the full diff | No | Read |
+| List issues or PRs by state, author, or label | No | Read |
+| View a repository's summary | Yes | Read |
+| Read a file or list a folder in any repository and branch | Yes | Read |
+| Search issues, pull requests, code, commits, and repositories | Yes | Read |
+| Watch GitHub Actions runs | Yes | Read |
+| Create a pull request | Yes | Execute |
+| Update a pull request | Yes | Execute |
+| Check out a PR into its own worktree | Yes | Execute |
+| Push to a PR branch it checked out | Yes | Execute |
+
+"Approval" is the level your [approval mode](/docs/approvals) compares against: reads usually run freely, and execute-level actions ask first in stricter modes.
+
+The `github` tool has no operations for creating, editing, commenting on, or closing issues, or for merging a pull request. omp can still do those by running `gh` in the shell, which follows your shell approval rules.
+
+### Read issues and pull requests
+
+```text
+Read issue #731, trace the affected code in this checkout, and explain the most likely root cause.
+```
+
+In the prompt, type `#482` and omp offers to complete it as a pull request or an issue, because GitHub numbers them together. Type `pr #482` or `issue #482` to pick one. You can also write the reference yourself:
+
+| Reference | Meaning |
+|---|---|
+| `pr://482` | PR 482 in the current repository, with comments and reviews |
+| `pr://acme/widgets/482` | The same, for a named repository |
+| `pr://482/diff` | The list of changed files |
+| `pr://482/diff/3` | The diff of the third file in that list |
+| `pr://482/diff/all` | The full diff |
+| `issue://731` | Issue 731 with its comments |
+| `issue://731?comments=0` | The issue without its discussion |
+| `issue://?state=open&label=bug&limit=20` | A list of matching issues |
+| `pr://acme/widgets?state=merged&author=octocat` | A list of matching PRs in a named repository |
+
+Lists accept `state`, `author`, `label`, and `limit`. For a GitHub Enterprise repository outside your checkout, put the host first: `pr://ghe.example.com/acme/widgets/482`.
+
+For a full bug review of a pull request, use `/review #482`. See [Code review](/docs/review).
+
+### Search
+
+```text
+Search code across the acme organization for calls to legacyAuthenticate( and list the repositories and paths.
+```
+
+```text
+Find open PRs in this repository that mention token rotation, created in the last two weeks.
+```
+
+Searches default to the current repository. Name an organization, user, or repository to search elsewhere. Results are short and capped, so narrow the query instead of asking for everything.
+
+### Work on a pull request locally
+
+```text
+Check out PR 482 in its own worktree, run the targeted tests, fix the failing redirect test, and show me the diff.
+```
+
+omp never switches your current working tree to a PR. It creates a separate git worktree on a local branch named `pr-482` and reports the path. Checking out the same PR again reuses that worktree. Several PRs can be checked out in one request.
+
+When you approve the fix:
+
+```text
+Commit the change and push it back to PR 482's branch, then watch CI.
+```
+
+omp can push only a branch it checked out this way, because the checkout records where the PR's branch lives, including forks. A push still fails if the PR author has disabled maintainer edits or your account lacks permission.
+
+### Create and update pull requests
+
+```text
+Create a draft PR from the current branch into main. Fill the title and body from the commits,
+add the bug label, and request review from octocat.
+```
+
+After a PR exists, omp can update it:
+
+| Change | Example request |
+|---|---|
+| Title, description, or base branch | "Retitle PR 482 to 'Fix login redirect after SSO' and retarget it to `release`." |
+| Reviewers, assignees, labels | "Add octocat as reviewer and the `security` label to PR 482." |
+| Draft state | "Mark PR 482 ready for review." |
+| Open or closed | "Close PR 482." or "Reopen PR 482." |
+
+Updates add reviewers, assignees, and labels; they do not remove existing ones. An empty description never clears the existing one.
+
+### Watch CI
+
+```text
+Watch GitHub Actions for the current commit. If a job fails, summarize the failure.
+```
+
+omp follows every workflow run for the commit, updates the card while jobs run, and stops early when a job fails. The result shows the end of each failed job's log; the full logs are saved with the session so omp can read further. You can also paste a run URL to watch one run.
+
+To have omp fix failures and push until CI passes, use `/green`. See [Code review](/docs/review).
+
+## Set up GitLab
+
+GitLab support is a separate, opt-in tool with the same shape.
+
+```sh
+glab auth login
+omp config set gitlab.enabled true
+```
+
+Or turn on **Tools → Available Tools → GitLab CLI** in `/settings`.
+
+| Area | What omp can do |
+|---|---|
+| Projects and files | View a project, read a file, list a folder, read an issue |
+| Merge requests | Create, update, check out into its own worktree, push back |
+| Discussions | List discussions, reply, comment on a diff line, add a general note, resolve a discussion |
+| Search | Merge requests, issues, code, commits, and projects, within a project, a group, or everywhere |
+| CI | List and view pipelines, watch a pipeline, read a job log, retry a job, lint the CI config |
+
+Reading is read-level. Creating, updating, checking out, pushing, commenting, resolving, retrying a job, and linting are execute-level.
+
+Merge requests have references too:
+
+| Reference | Meaning |
+|---|---|
+| `mr://` | Open merge requests in the current project |
+| `mr://7` | Merge request 7: overview, approvals, head pipeline, discussions |
+| `mr://7?unresolved=1` | Only unresolved discussions |
+| `mr://7/diff` | Changed files; `mr://7/diff/2` for one file, `mr://7/diff/all` for everything |
+| `mr://gitlab.example.com/group/project/7` | A merge request in another project or host |
+
+Nested groups are supported: write the project as `group/subgroup/project`.
+
+> **Note:** When a GitLab token is set in your environment (`GITLAB_TOKEN`, `GITLAB_ACCESS_TOKEN`, or `OAUTH_TOKEN`), omp only contacts gitlab.com, the host named by `GITLAB_HOST`, hosts in your `glab` configuration, and the GitLab host of the current checkout. This keeps the token from being sent to an unexpected server.
+
+## Permissions and cached data
+
+- **Your account is the limit.** omp cannot get around organization SSO, repository permissions, branch protection, or fork restrictions.
+- **Checkouts are isolated.** PR and MR checkouts go to separate worktrees and never switch the branch you are on.
+- **Views are cached.** Issue, PR, and MR views and diffs are cached in `~/.omp/cache/github-cache.db`. The cache can hold private issue bodies, comments, reviews, and diffs, so treat it as sensitive. A cached view is reused for 5 minutes, and nothing is kept longer than 7 days. Diffs are checked against the latest revision on every read.
+
+## Settings
+
+| Setting | Default | What it does |
+|---|---|---|
+| `github.enabled` | `false` | Turns on the `github` tool. |
+| `gitlab.enabled` | `false` | Turns on the `gitlab` tool. |
+| `github.cache.enabled` | `true` | Caches issue, PR, and MR views and diffs on disk. |
+| `github.cache.softTtlSec` | `300` | Seconds a cached view is reused before it is checked again. |
+| `github.cache.hardTtlSec` | `604800` | Maximum age of cached data, in seconds. |
+| `worktree.base` | `~/.omp/wt` | Where PR and MR worktrees are created. `OMP_WORKTREE_DIR` overrides it. |
+| `worktree.clone` | `true` | Starts a PR worktree as a copy-on-write clone of your checkout, so ignored files such as `node_modules` and `.env` carry over. |
+
+See [Settings](/docs/settings) for where to change them.
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| omp says it has no GitHub tool | Check that `gh --version` works and that `omp config get github.enabled` prints `true`. Start a new session after enabling it. The tool is hidden when `gh` is not on `PATH`. |
+| **GitHub CLI is not authenticated. Run `gh auth login`.** | Run `gh auth login`. For an organization repository, make sure SSO is authorized for your token. |
+| **GitLab CLI is not authenticated. Run `glab auth login`.** | Run `glab auth login` for the right host. |
+| **GitHub repository context is unavailable.** | Start omp inside a GitHub checkout, or name the repository as `owner/repo`. |
+| A PR or issue looks out of date | Views are cached for up to 5 minutes. Ask again later, lower `github.cache.softTtlSec`, or turn off `github.cache.enabled`. |
+| Checkout fails because `pr-482` already exists | A local branch with that name points at a different commit. Ask omp what differs before you let it reset the branch. |
+| **branch … has no PR push metadata; check it out via op: pr_checkout first** | omp can push only PR branches it checked out itself. Ask it to check out the PR first. |
+| A push is rejected | The PR author disabled maintainer edits, or branch protection applies. Fix that on GitHub. |
+| No CI runs appear | Push the commit first. If you know the run, paste its URL. |
+
+## Related
+
+- [Code review](/docs/review): `/review` for pull and merge requests, and `/green` for CI
+- [Commits & git](/docs/commit): commit, the git view, and worktrees
+- [Tool approvals](/docs/approvals): what read-level and execute-level mean in each mode
+- [What leaves your machine](/docs/privacy): where repository data goes

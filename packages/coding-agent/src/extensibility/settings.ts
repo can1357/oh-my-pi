@@ -9,7 +9,30 @@ const EMPTY_STRING_ARRAY: string[] = [];
 
 export const cfgExtensions = register({ id: "extensions", type: "array", default: EMPTY_STRING_ARRAY });
 
-export const cfgDisabledExtensions = register({ id: "disabledExtensions", type: "array", default: EMPTY_STRING_ARRAY });
+/**
+ * `disabledExtensions` as configured: non-empty project and `--config` lists add to the global one.
+ * Read {@link cfgDisabledExtensions} for the ids actually disabled.
+ */
+export const cfgDisabledExtensionList = register({
+	id: "disabledExtensions",
+	type: "array",
+	default: EMPTY_STRING_ARRAY,
+	merge: "append",
+});
+
+/** Ids kept enabled although a `disabledExtensions` list names them (e.g. a project re-enabling a global disable). */
+export const cfgEnabledExtensions = register({
+	id: "enabledExtensions",
+	type: "array",
+	default: EMPTY_STRING_ARRAY,
+	merge: "append",
+});
+
+/** Extension ids in effect as disabled: `disabledExtensions` minus `enabledExtensions`. */
+export const cfgDisabledExtensions = combine(
+	{ disabled: cfgDisabledExtensionList, enabled: cfgEnabledExtensions },
+	({ disabled, enabled }) => (enabled.length === 0 ? disabled : disabled.filter(id => !enabled.includes(id))),
+);
 
 // Skill registry (omp skill)
 export const cfgSkillsRegistryUrl = register({
@@ -148,7 +171,7 @@ export const cfgExtensionHandlersModeControl = register({
 		group: "Extensions",
 		label: "Extension Mode Control",
 		description:
-			"Let extensions enter and exit plan, vibe, goal, and loop modes via ctx.sessionModes.set(); reading mode state stays available",
+			"Let extensions enter and exit plan, vibe, precise, goal, and loop modes via ctx.sessionModes.set(); reading mode state stays available",
 	},
 });
 

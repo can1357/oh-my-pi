@@ -236,6 +236,22 @@ provider "openrouter" {
 		// grammars; retry the turn without strict tools. Replaces the
 		// isOpenRouterAnthropicModel checks in the OpenAI request builders.
 		retry-without-strict-on-grammar-error #true
+		// Claude on OpenRouter does not require synthetic reasoning items on
+		// tool-call turns; injecting "reasoning unavailable" placeholders or
+		// duplicating demoted foreign reasoning as both `reasoning_text` and
+		// `output_text` trips Anthropic's `reasoning_extraction` classifier.
+		// Same-model Claude reasoning replays via native providerPayload /
+		// `reasoning_details` independently of this flag.
+		requires-reasoning-content-for-tool-calls #false
+	}
+	class "gemini" {
+		// OpenRouter translates raw string tool outputs (`function_call_output.output`
+		// and Chat Completions `tool.content`) into Gemini's `functionResponse.response`
+		// Struct using a loose parser that extracts `{…}`, `}…{`, JSONL, and `k: "v"`
+		// fragments and silently drops surrounding text. Pre-wrapping as a valid JSON
+		// object string (`{"output":…}` / `{"error":…}`) lets `JSON.parse` succeed
+		// directly with no double-escaping.
+		wrap-tool-result-json #true
 	}
 	class "meta" {
 		family "muse-spark" {

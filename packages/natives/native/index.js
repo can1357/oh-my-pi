@@ -72,6 +72,9 @@ export const astEdit = nativeBindings.astEdit ?? missingNativeExport("astEdit");
 export const astGrep = nativeBindings.astGrep ?? missingNativeExport("astGrep");
 export const astMatch = nativeBindings.astMatch ?? missingNativeExport("astMatch");
 export const blockRangeAt = nativeBindings.blockRangeAt ?? missingNativeExport("blockRangeAt");
+export const chromiumDeviceId = nativeBindings.chromiumDeviceId ?? missingNativeExport("chromiumDeviceId");
+export const chromiumExit = nativeBindings.chromiumExit ?? missingNativeExport("chromiumExit");
+export const chromiumProcesses = nativeBindings.chromiumProcesses ?? missingNativeExport("chromiumProcesses");
 export const closeDesktopEventTaps = nativeBindings.closeDesktopEventTaps ?? missingNativeExport("closeDesktopEventTaps");
 export const copyToClipboard = nativeBindings.copyToClipboard ?? missingNativeExport("copyToClipboard");
 export const cosineSimilarityPairs = nativeBindings.cosineSimilarityPairs ?? missingNativeExport("cosineSimilarityPairs");
@@ -384,5 +387,11 @@ export const TranscriptStatsKey = {
 	Version: "version",
 	Day: "day",
 	PerTranscript: "none",
+};
+export const VcsTreeNodeKind = {
+	Blob: "blob",
+	Tree: "tree",
+	Symlink: "symlink",
+	Submodule: "submodule",
 };
 // --- end generated native exports ---

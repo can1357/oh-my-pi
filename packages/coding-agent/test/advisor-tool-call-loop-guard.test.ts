@@ -90,7 +90,7 @@ describe("advisor tool-call loop guard", () => {
 	let primaryToolContext = (toolCall?: ToolCallContext) => ({ toolCall }) as AgentToolContext;
 
 	beforeAll(() => {
-		tempDir = TempDir.createSync("@pi-advisor-tool-call-loop-guard-");
+		tempDir = TempDir.createSync("pi-advisor-tool-call-loop-guard-");
 		authStorage = createInMemoryAuthStorage();
 		authStorage.keys.setRuntime("anthropic", "test-key");
 	});
@@ -759,6 +759,7 @@ describe("advisor tool-call loop guard", () => {
 			keepAlive: false,
 			isolated: false,
 			agentIdleTtlMs: 0,
+			maxIdleAgents: 0,
 			reviveSession: null,
 			cleanupDeadlineAt: Date.now() + 200,
 		});

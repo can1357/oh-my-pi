@@ -2,15 +2,14 @@ import * as path from "node:path";
 import { afterEach, beforeAll, describe, expect, it, vi } from "bun:test";
 import type { TextContent } from "@oh-my-pi/pi-ai";
 import { AsyncJobManager } from "@oh-my-pi/pi-coding-agent/async/job-manager";
-import type { UnitSnapshot } from "@oh-my-pi/pi-coding-agent/daemon/daemon-types";
 import { executeBash, heldShellProcesses } from "@oh-my-pi/pi-coding-agent/exec/bash-executor";
 import * as sessionProcessesModule from "@oh-my-pi/pi-coding-agent/exec/session-processes";
 import { BASH_SESSION_ENV, bashSessionTag } from "@oh-my-pi/pi-coding-agent/exec/session-processes";
-import { cfgBashReapBackground } from "@oh-my-pi/pi-coding-agent/exec/settings";
+import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import * as services from "@oh-my-pi/pi-coding-agent/launch/services";
 import type { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
-import type { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
 import { cfgLaunchEnabled } from "@oh-my-pi/pi-coding-agent/tools/settings";
 import * as natives from "@oh-my-pi/pi-natives";
@@ -60,24 +59,31 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		for (const [name, body] of Object.entries(scripts)) await Bun.write(path.join(harness.cwd, name), body);
 	});
 
-	/**
-	 * A main session whose agent never continues; `withServices` gives it the tool session service lookups use,
-	 * `extensionRunner` its extension hooks.
-	 */
+	/** A session whose agent never continues, with an initially empty service registry. */
 	function createSession(
 		options: {
 			agentKind?: "sub";
-			withServices?: boolean;
+			backgroundLifecycle?: ToolSession["backgroundLifecycle"];
 			extensionRunner?: ExtensionRunner;
 			asyncJobManager?: AsyncJobManager;
 		} = {},
 	) {
-		const toolSession = options.withServices
-			? ({ cwd: harness.cwd, getSessionId: () => sessionManager.getSessionId() } as ToolSession)
-			: undefined;
+		const manager = SessionManager.inMemory(harness.cwd);
+		const settings = Settings.isolated({ "todo.enabled": false });
+		const toolSession: ToolSession = {
+			cwd: harness.cwd,
+			settings,
+			hasUI: false,
+			backgroundLifecycle: options.backgroundLifecycle ?? "interactive",
+			getSessionId: () => manager.getSessionId(),
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+		};
+		vi.spyOn(services, "listRegisteredServicePids").mockResolvedValue([]);
 		const created = harness.create({
-			settings: { "todo.enabled": false },
+			sessionManager: manager,
 			config: {
+				settings,
 				agentKind: options.agentKind,
 				evalToolSession: toolSession,
 				extensionRunner: options.extensionRunner,
@@ -155,7 +161,7 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 			if (entry.type !== "message" || entry.message.role !== "developer") return [];
 			const content = Array.isArray(entry.message.content) ? (entry.message.content as TextContent[]) : [];
 			return content.flatMap(item =>
-				item.type === "text" && item.text.includes("Your bash calls left") ? [item.text] : [],
+				item.type === "text" && item.text.includes("unregistered background process") ? [item.text] : [],
 			);
 		});
 	}
@@ -169,7 +175,7 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		}
 	});
 
-	it("reminds the main agent once per leftover root, then kills `&` leftovers at session end, sparing nohup", async () => {
+	it("reminds once per leftover root and reaps owned families at session end, including nohup", async () => {
 		const session = createSession();
 		const { plain, sub, subChild, nohup, held, heldNohup } = await spawnLeftovers();
 
@@ -180,25 +186,28 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		// A root's descendants belong to it.
 		expect(first).not.toContain(`pid ${subChild} `);
 		expect(first).toContain("o2ctl services add <name> <pid>");
-		expect(first).toContain("killed when this session ends");
+		expect(first).toContain("survive turns, not session end, including `nohup`");
 		expect(first).toMatch(/NEVER adopt or kill\b.*self-managed daemon/);
-		expect(first).toMatch(/`nohup`.*survive session cleanup/);
 		expect(await stopTurn(session)).toHaveLength(1);
 
 		await session.dispose();
-		await waitFor(() => !alive(plain) && !alive(sub) && !alive(subChild) && !alive(held), "the `&` leftovers to die");
-		expect([alive(nohup), alive(heldNohup)]).toEqual([true, true]);
+		const pids = [plain, sub, subChild, held, nohup, heldNohup];
+		await waitFor(() => pids.every(pid => !alive(pid)), "all unregistered leftovers to die");
 	});
 
-	it("reaps and reminds nothing with bash.reapBackground forced off, as non-interactive runs do", async () => {
-		const session = createSession();
-		cfgBashReapBackground.override(session.settings, false);
-		const { plain, sub, subChild } = await spawnLeftovers();
+	it.each([undefined, "sub"] as const)(
+		"never scans, reminds or reaps under an external host (%s)",
+		async agentKind => {
+			const session = createSession({ backgroundLifecycle: "externalHost", agentKind });
+			const leftovers = await spawnLeftovers();
+			const scan = vi.spyOn(sessionProcessesModule, "listLeftoverProcesses");
 
-		expect(await stopTurn(session)).toEqual([]);
-		await session.dispose();
-		expect([alive(plain), alive(sub), alive(subChild)]).toEqual([true, true, true]);
-	});
+			expect(await stopTurn(session)).toEqual([]);
+			await session.dispose();
+			expect(scan).not.toHaveBeenCalled();
+			expect(Object.values(leftovers).every(alive)).toBe(true);
+		},
+	);
 
 	it("does not suggest adopting leftovers as services when service launch is disabled", async () => {
 		const session = createSession();
@@ -208,14 +217,14 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		const [reminder] = await stopTurn(session);
 		expect(reminder).toContain(`pid ${plain} (&,`);
 		expect(reminder).not.toContain("o2ctl services add");
-		expect(reminder).toContain("stop them if no longer needed");
+		expect(reminder).toContain("stop it if no longer needed");
 		await session.dispose();
 	});
 
 	it("leaves service processes out of the reminder and the session-end kill", async () => {
-		const session = createSession({ withServices: true });
+		const session = createSession();
 		const { plain, sub, subChild } = await spawnLeftovers();
-		vi.spyOn(services, "listServices").mockResolvedValue([{ pids: [sub] } as UnitSnapshot]);
+		vi.spyOn(services, "listRegisteredServicePids").mockResolvedValue([sub]);
 
 		const [reminder] = await stopTurn(session);
 		expect(reminder).not.toContain(`pid ${sub} `);
@@ -226,15 +235,29 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		expect([alive(sub), alive(subChild)]).toEqual([true, true]);
 	});
 
+	it("rechecks registrations on /new before reaping the outgoing session's leftovers", async () => {
+		const session = createSession();
+		await runTagged("nohup /bin/sleep 311 >/dev/null 2>&1 & /bin/sleep 312 >/dev/null 2>&1 &");
+		const unregistered = await pidOf("/bin/sleep 311");
+		const adopted = await pidOf("/bin/sleep 312");
+		const [reminder] = await stopTurn(session);
+		expect(reminder).toContain(`pid ${adopted} `);
+		vi.spyOn(services, "listRegisteredServicePids").mockResolvedValue([adopted]);
+
+		expect(await session.newSession()).toBe(true);
+		await waitFor(() => !alive(unregistered), "the previous session's nohup leftover to die");
+		expect(alive(adopted)).toBe(true);
+	});
+
 	it("leaves a tagged leaf under an untagged intermediate of a service alone", async () => {
-		const session = createSession({ withServices: true });
+		const session = createSession();
 		await runTagged(`'${process.execPath}' service-tree.ts >/dev/null 2>&1 &`);
 		const service = await pidOf("service-tree.ts");
 		const leaf = await pidOf("sleeper.ts svc-leaf");
 		const wrapper = natives.processInfo([leaf])[0]?.ppid ?? 0;
 		spawned.push(wrapper);
 		expect(wrapper).not.toBe(service);
-		vi.spyOn(services, "listServices").mockResolvedValue([{ pids: [service] } as UnitSnapshot]);
+		vi.spyOn(services, "listRegisteredServicePids").mockResolvedValue([service]);
 
 		expect(await stopTurn(session)).toEqual([]);
 		await session.dispose();
@@ -308,9 +331,37 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		}
 	}
 
+	it("holds back a daemon that escaped a running job's tree until the job ends", async () => {
+		const jobs = new AsyncJobManager({});
+		const session = createSession({ asyncJobManager: jobs });
+		const earlier = sentinel(1, 1, "sleep 306");
+		const endJob = registerJob(jobs, () => []);
+		// Double-forked out of the job (Chrome's crashpad handler): reparented to init.
+		const daemon = { ...sentinel(2, 1, "chrome_crashpad_handler"), startedAt: Date.now() + 1 };
+		await withStubbedTable(
+			jobs,
+			endJob,
+			session,
+			() => [earlier, daemon],
+			() => [],
+			async () => {
+				const [during] = await stopTurn(session);
+				expect(during).toContain(`pid ${earlier.pid} (&,`);
+				expect(during).not.toContain(`pid ${daemon.pid}`);
+
+				endJob();
+				await jobs.waitForAll();
+				const [, after, ...rest] = await stopTurn(session);
+				expect(rest).toEqual([]);
+				expect(after).toContain(`pid ${daemon.pid} (&,`);
+				expect(after).not.toContain(`pid ${earlier.pid}`);
+			},
+		);
+	});
+
 	it("leaves out the child a running async job starts while the services are listed", async () => {
 		const jobs = new AsyncJobManager({});
-		const session = createSession({ withServices: true, asyncJobManager: jobs });
+		const session = createSession({ asyncJobManager: jobs });
 		const shell = 2 ** 31 + 10;
 		const old = sentinel(1, shell, "sleep 20");
 		const replacement = sentinel(2, shell, "sleep 20");
@@ -319,7 +370,7 @@ describe.skipIf(process.platform === "win32")("AgentSession leftover background 
 		let jobPids = [old.pid];
 		const endJob = registerJob(jobs, () => jobPids);
 		// The watcher's child turns over while the daemon answers: the old one is gone and its replacement runs on.
-		const listing = vi.spyOn(services, "listServices").mockImplementation(async () => {
+		const listing = vi.spyOn(services, "listRegisteredServicePids").mockImplementation(async () => {
 			table = [replacement, leftover];
 			jobPids = [replacement.pid];
 			return [];

@@ -332,7 +332,7 @@ describe("RelayBridge tab grouping", () => {
 		// What holds the tab, and what to do about it.
 		[
 			"Another debugger is already attached to the tab with id: 9.",
-			/already attached to the tab with id: 9\. Something in this Chrome attaches a debugger .*app: "own"/,
+			/already attached to the tab with id: 9\. The omp extension already debugs this tab for another omp session.*Reload the omp extension.*app: "own"/,
 		],
 	])(
 		"fails Target.createTarget and closes the new tab when Chrome refuses its attach: %s",

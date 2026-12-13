@@ -15,13 +15,21 @@ import { AgentSession, type AgentSessionEvent } from "@oh-my-pi/pi-coding-agent/
 import type { AsyncJobSnapshot } from "@oh-my-pi/pi-coding-agent/session/agent-session-types";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import { USER_INTERRUPT_LABEL } from "@oh-my-pi/pi-coding-agent/session/messages";
+import { RequestMonitor } from "@oh-my-pi/pi-coding-agent/session/request-trace";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import * as runStatus from "@oh-my-pi/pi-coding-agent/utils/run-status";
 import * as titleGenerator from "@oh-my-pi/pi-coding-agent/utils/title-generator";
 import * as terminalSession from "@oh-my-pi/pi-tui/driver/session";
 import { TempDir } from "@oh-my-pi/pi-utils";
 import { createInteractiveModeContext } from "../../helpers/interactive-mode-context";
-import { AGENT_START, agentEnd, agentPause, assistantMessage, useControllerEnv } from "../../helpers/ucodingagen14";
+import {
+	AGENT_START,
+	agentEnd,
+	agentPause,
+	assistantMessage,
+	sessionEvents,
+	useControllerEnv,
+} from "../../helpers/ucodingagen14";
 
 useControllerEnv();
 beforeEach(() => {
@@ -36,9 +44,12 @@ function makeAwaitingContext(jobIds: string[], agentIds: string[] = []) {
 	let runActive = true;
 	let streaming = false;
 	const abort = vi.fn(async (_options?: { reason?: string }) => {});
+	const events = sessionEvents();
 	const ctx = createInteractiveModeContext({
 		sessionManager: { getSessionName: () => "test-session" },
 		session: {
+			subscribe: events.subscribe,
+			requests: new RequestMonitor(),
 			get isRunActive() {
 				return runActive;
 			},
@@ -63,12 +74,18 @@ function makeAwaitingContext(jobIds: string[], agentIds: string[] = []) {
 		const message = setWorkingMessage.mock.calls.at(-1)?.[0];
 		return typeof message === "function" ? message() : message;
 	};
+	const controller = new EventController(ctx);
 	return {
 		ctx,
 		abort,
 		setWorkingMessage,
 		rowLabel,
-		controller: new EventController(ctx),
+		controller,
+		/** Deliver `event` as the main session emits it to a subscribed UI, then let its handling settle. */
+		emit: async (event: AgentSessionEvent) => {
+			events.emit(event);
+			await controller.runSerialized(async () => {});
+		},
 		cancel: (id: string) => jobs.splice(jobs.indexOf(id), 1),
 		wake: () => (streaming = true),
 		end: () => {
@@ -80,14 +97,18 @@ function makeAwaitingContext(jobIds: string[], agentIds: string[] = []) {
 
 describe("EventController — run paused on outside work", () => {
 	it("keeps program status working and names the awaited jobs and agents, then hands the row back to a woken loop", async () => {
-		const { ctx, controller, wake, rowLabel, setWorkingMessage } = makeAwaitingContext(["bg_1", "bg_2"], ["Scout"]);
+		const { ctx, controller, emit, wake, rowLabel, setWorkingMessage } = makeAwaitingContext(
+			["bg_1", "bg_2"],
+			["Scout"],
+		);
 		const report = vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
 		const ensureWorkingRow = vi.spyOn(ctx, "ensureWorkingRow");
 		const markActivityEnd = vi.spyOn(ctx.statusLine, "markActivityEnd");
+		controller.subscribeToAgent();
 
-		await controller.handleEvent(AGENT_START);
+		await emit(AGENT_START);
 		report.mockClear();
-		await controller.handleEvent(yieldedPause());
+		await emit(yieldedPause());
 
 		expect(report).not.toHaveBeenCalled();
 		expect(markActivityEnd).not.toHaveBeenCalled();
@@ -96,7 +117,7 @@ describe("EventController — run paused on outside work", () => {
 		expect(controller.isAwaitingAsyncWork()).toBe(true);
 
 		wake();
-		await controller.handleEvent(AGENT_START);
+		await emit(AGENT_START);
 		expect(setWorkingMessage).toHaveBeenLastCalledWith();
 		expect(controller.isAwaitingAsyncWork()).toBe(false);
 	});
@@ -113,18 +134,19 @@ describe("EventController — run paused on outside work", () => {
 	});
 
 	it("ends the wait with a user interrupt; the run's agent_end tears down as interrupted while its jobs keep running", async () => {
-		const { ctx, controller, abort, end } = makeAwaitingContext(["bg_1"]);
+		const { ctx, controller, emit, abort, end } = makeAwaitingContext(["bg_1"]);
 		const report = vi.spyOn(runStatus, "setRunStatus").mockImplementation(() => {});
 		const markActivityEnd = vi.spyOn(ctx.statusLine, "markActivityEnd");
 		const notify = vi.spyOn(terminalSession, "notifyTerminal").mockImplementation(() => {});
 		const predict = vi.spyOn(controller.composerPrediction, "request");
-		await controller.handleEvent(yieldedPause());
+		controller.subscribeToAgent();
+		await emit(yieldedPause());
 		expect(markActivityEnd).not.toHaveBeenCalled();
 
 		await controller.stopAwaitingAsyncWork();
 		expect(abort).toHaveBeenCalledWith({ reason: USER_INTERRUPT_LABEL });
 		end();
-		await controller.handleEvent(agentEnd([assistantMessage()]));
+		await emit(agentEnd([assistantMessage()]));
 
 		expect(report).toHaveBeenLastCalledWith({ state: "idle" });
 		expect(markActivityEnd).toHaveBeenCalledTimes(1);
@@ -149,7 +171,7 @@ describe("EventController — ending the wait on a real session", () => {
 	});
 
 	it("folds a job result that lands after the wait was ended into context without starting a turn", async () => {
-		const tempDir = TempDir.createSync("@pi-async-wait-esc-");
+		const tempDir = TempDir.createSync("pi-async-wait-esc-");
 		cleanups.push(() => tempDir.remove());
 		const model = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		const mock = createMockModel({

@@ -41,7 +41,6 @@ const JEV_IMAGE: ImageContent = {
 
 function makeSession(opts: { typesafe?: boolean; vision?: boolean; cwd?: string } = {}): ToolSession {
 	const settings = Settings.isolated({
-		"async.enabled": false,
 		"task.isolation.enabled": false,
 		modelRoles: { judge: opts.typesafe ? "typesafe/jev-preview" : "p/smol" },
 		"retry.fallbackChains": { judge: ["p/smol"] },
@@ -219,7 +218,7 @@ describe("eval judge() bridge", () => {
 	});
 
 	it("passes local and embedded images to vision chat as real image blocks", async () => {
-		using tempDir = TempDir.createSync("@omp-eval-judge-image-");
+		using tempDir = TempDir.createSync("omp-eval-judge-image-");
 		await Bun.write(tempDir.join("local.png"), Buffer.from(IMAGE_ONE.data, "base64"));
 		const embeddedImage: ImageContent = { ...IMAGE_TWO, detail: "original" };
 		const { prompts } = captureCompletions("tests: yes");
@@ -249,7 +248,7 @@ describe("eval judge() bridge", () => {
 			error: "invalid judgment image source",
 		},
 	])("rejects without network calls when $name", async ({ vision, images, error }) => {
-		using tempDir = TempDir.createSync("@omp-eval-judge-bad-image-");
+		using tempDir = TempDir.createSync("omp-eval-judge-bad-image-");
 		await Bun.write(tempDir.join("broken.png"), "not an image");
 		const complete = vi.spyOn(ai, "completeSimple").mockResolvedValue(reply("tests: yes"));
 		const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected network request"));

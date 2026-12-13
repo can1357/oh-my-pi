@@ -7,7 +7,11 @@ import type { Dirent } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { isEnoent } from "@oh-my-pi/pi-utils";
-import { AgentRegistry } from "../registry/agent-registry";
+import { type AgentRef, AgentRegistry, agentTranscriptStorage } from "../registry/agent-registry";
+import { ensurePersistedRoster, isSessionTreeRef } from "../registry/persisted-agents";
+import { customSessionStorage, type SessionStorage } from "../session/session-storage";
+import { listSubSessionFiles } from "../session/sub-sessions";
+import type { ResolveContext } from "./types";
 
 const extraArtifactsDirs = new Set<string>();
 /** Deepest nesting `sessionFilesFromDisk` descends below an artifacts dir. */
@@ -43,7 +47,10 @@ export function resetRegisteredArtifactDirsForTests(): void {
  * registered at all). Absent a preferred dir, the pre-existing process-global
  * ordering is preserved unchanged.
  */
-export function artifactsDirsFromRegistry(options?: { preferredDir?: string }): string[] {
+export function artifactsDirsFromRegistry(options?: {
+	preferredDir?: string;
+	diskTranscriptsOnly?: boolean;
+}): string[] {
 	const dirs: string[] = [];
 	const addDir = (dir: string | null | undefined) => {
 		if (!dir) return;
@@ -51,6 +58,7 @@ export function artifactsDirsFromRegistry(options?: { preferredDir?: string }): 
 	};
 	if (options?.preferredDir) addDir(options.preferredDir);
 	for (const ref of AgentRegistry.global().list()) {
+		if (options?.diskTranscriptsOnly && agentTranscriptStorage(ref)) continue;
 		addDir(ref.session?.sessionManager?.getArtifactsDir());
 		if (ref.sessionFile) addDir(ref.sessionFile.slice(0, -6));
 	}
@@ -88,7 +96,7 @@ export async function sessionFilesFromDisk(
 	preferredDir?: string,
 	options?: { preserveDuplicates?: boolean },
 ): Promise<Map<string, string> | Map<string, string[]>> {
-	const dirs = artifactsDirsFromRegistry();
+	const dirs = artifactsDirsFromRegistry({ diskTranscriptsOnly: true });
 	if (preferredDir) dirs.unshift(preferredDir);
 	const listings = new Map<string, Promise<Dirent[] | null>>();
 	const list = (dir: string, depth: number): Promise<Dirent[] | null> => {
@@ -145,6 +153,41 @@ export async function sessionFilesFromDisk(
 	return found;
 }
 
+/** What a caller can read without a registry ref. Custom stores never fall back to disk. */
+export async function transcriptFiles(
+	root: string | undefined,
+	storage: SessionStorage | undefined,
+): Promise<Map<string, string>> {
+	if (!storage) return sessionFilesFromDisk(root?.slice(0, -6));
+	const files = new Map<string, string>();
+	if (root) {
+		for (const { agentId, file } of await listSubSessionFiles(root, { storage })) {
+			if (!files.has(agentId)) files.set(agentId, file);
+		}
+	}
+	return files;
+}
+
+/**
+ * Custom backend of the caller's saved transcript tree. An unsaved caller has no tree, so it reads like a
+ * disk-backed one; its in-memory store holds no child transcripts.
+ */
+export function callerTranscriptStorage(
+	context: Pick<ResolveContext, "sessionFile" | "sessionStorage" | "session"> | undefined,
+): SessionStorage | undefined {
+	if (!context?.sessionFile) return undefined;
+	return customSessionStorage(context.sessionStorage ?? context.session?.sessionManager?.getStorage?.());
+}
+
+/** A registry ref must use the caller's backend, and custom lookups are limited to the caller's tree. */
+export function isTranscriptRefInScope(
+	ref: AgentRef,
+	root: string | undefined,
+	storage: SessionStorage | undefined,
+): boolean {
+	return agentTranscriptStorage(ref) === storage && (!storage || (root !== undefined && isSessionTreeRef(ref, root)));
+}
+
 /** Directory entries of `dir`, or null when it is missing or not a directory. */
 async function readDirEntries(dir: string): Promise<Dirent[] | null> {
 	try {
@@ -158,25 +201,32 @@ async function readDirEntries(dir: string): Promise<Dirent[] | null> {
 /**
  * Availability half of the `history://` resolution semantics: true when a
  * transcript for `agentId` can be served from a registered ref's live session
- * or retained session file, or from an on-disk `.jsonl` under a known
- * artifacts dir. Hint surfaces use this so they only advertise
- * `history://<agentId>` links that `HistoryProtocolHandler` can actually
- * resolve. A retained sessionFile path is verified on disk before it counts,
- * and probing never throws: a stale path or unreadable artifacts subtree
- * reads as unavailable instead of disturbing the caller's delivery path.
+ * or a retained transcript in the caller's backend. Hint surfaces use this
+ * so they only advertise `history://<agentId>` links that can actually resolve.
+ * A retained key is checked in its own backend, and probing never throws.
  */
-export async function hasResolvableTranscript(agentId: string): Promise<boolean> {
+export async function hasResolvableTranscript(
+	agentId: string,
+	context?: Pick<ResolveContext, "sessionFile" | "sessionStorage" | "agentRegistry">,
+): Promise<boolean> {
 	try {
-		const registry = AgentRegistry.global();
+		const storage = callerTranscriptStorage(context);
+		const registry = context?.agentRegistry ?? AgentRegistry.global();
+		const root =
+			storage && context?.sessionFile
+				? await ensurePersistedRoster(registry, context.sessionFile, storage)
+				: undefined;
 		const lower = agentId.toLowerCase();
+		const visible = (ref: AgentRef) => ref.kind !== "advisor" && isTranscriptRefInScope(ref, root, storage);
 		let ref = registry.get(agentId);
-		if (ref?.kind === "advisor") ref = undefined;
-		ref ??= registry.list().find(candidate => candidate.kind !== "advisor" && candidate.id.toLowerCase() === lower);
+		if (ref && !visible(ref)) ref = undefined;
+		ref ??= registry.list().find(candidate => visible(candidate) && candidate.id.toLowerCase() === lower);
 		if (ref?.session) return true;
 		// A running worker resolves to a "no transcript yet" note, not an error.
 		if (ref?.status === "running") return true;
-		if (ref?.sessionFile && (await isReadableFile(ref.sessionFile))) return true;
-		const files = await sessionFilesFromDisk();
+		if (ref?.sessionFile && (await (storage?.exists(ref.sessionFile) ?? isReadableFile(ref.sessionFile))))
+			return true;
+		const files = await transcriptFiles(root, storage);
 		for (const id of files.keys()) {
 			if (id.toLowerCase() === lower) return true;
 		}

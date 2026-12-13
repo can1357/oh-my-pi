@@ -45,20 +45,20 @@ _STOP_REASON_VALUES: Final[frozenset[str]] = frozenset({"stop", "length", "toolU
 _decode_stop_reason = cast("Decoder[StopReason]", literal(_STOP_REASON_VALUES))
 
 
-Effort: TypeAlias = Literal["minimal", "low", "medium", "high", "xhigh", "max"]
-_EFFORT_VALUES: Final[frozenset[str]] = frozenset({"minimal", "low", "medium", "high", "xhigh", "max"})
+Effort: TypeAlias = Literal["minimal", "low", "medium", "high", "xhigh", "max", "persistent"]
+_EFFORT_VALUES: Final[frozenset[str]] = frozenset({"minimal", "low", "medium", "high", "xhigh", "max", "persistent"})
 _decode_effort = cast("Decoder[Effort]", literal(_EFFORT_VALUES))
 
 
-ThinkingLevel: TypeAlias = Literal["inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max"]
+ThinkingLevel: TypeAlias = Literal["inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"]
 """Thinking selector; `inherit` defers to a higher-level selector."""
-_THINKING_LEVEL_VALUES: Final[frozenset[str]] = frozenset({"inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max"})
+_THINKING_LEVEL_VALUES: Final[frozenset[str]] = frozenset({"inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"})
 _decode_thinking_level = cast("Decoder[ThinkingLevel]", literal(_THINKING_LEVEL_VALUES))
 
 
-ConfiguredThinkingLevel: TypeAlias = Literal["auto", "inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max"]
+ConfiguredThinkingLevel: TypeAlias = Literal["auto", "inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"]
 """User-configured thinking selector, including automatic selection."""
-_CONFIGURED_THINKING_LEVEL_VALUES: Final[frozenset[str]] = frozenset({"auto", "inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max"})
+_CONFIGURED_THINKING_LEVEL_VALUES: Final[frozenset[str]] = frozenset({"auto", "inherit", "off", "minimal", "low", "medium", "high", "xhigh", "max", "persistent"})
 _decode_configured_thinking_level = cast("Decoder[ConfiguredThinkingLevel]", literal(_CONFIGURED_THINKING_LEVEL_VALUES))
 
 
@@ -146,8 +146,8 @@ _AUTO_COMPACTION_REASON_VALUES: Final[frozenset[str]] = frozenset({"threshold", 
 _decode_auto_compaction_reason = cast("Decoder[AutoCompactionReason]", literal(_AUTO_COMPACTION_REASON_VALUES))
 
 
-AutoCompactionAction: TypeAlias = Literal["context-full", "remote", "handoff", "shake", "snapcompact"]
-_AUTO_COMPACTION_ACTION_VALUES: Final[frozenset[str]] = frozenset({"context-full", "remote", "handoff", "shake", "snapcompact"})
+AutoCompactionAction: TypeAlias = Literal["context-full", "remote", "handoff", "shake", "spotlight", "smolscan", "snapcompact"]
+_AUTO_COMPACTION_ACTION_VALUES: Final[frozenset[str]] = frozenset({"context-full", "remote", "handoff", "shake", "spotlight", "smolscan", "snapcompact"})
 _decode_auto_compaction_action = cast("Decoder[AutoCompactionAction]", literal(_AUTO_COMPACTION_ACTION_VALUES))
 
 
@@ -237,6 +237,18 @@ class ImageContent(TypedDict):
     providerFile: NotRequired[JsonObject]
 
 
+class AudioContent(TypedDict):
+    """Inline audio attachment carried in user or tool-result messages."""
+    type: Literal["audio"]
+    data: str
+    """Base64-encoded audio bytes."""
+    mimeType: str
+    format: NotRequired[str]
+    sampleRate: NotRequired[float]
+    durationSeconds: NotRequired[float]
+    sourcePath: NotRequired[str]
+
+
 class ToolCall(TypedDict):
     type: Literal["toolCall"]
     id: str
@@ -283,6 +295,8 @@ class Usage(TypedDict):
     aiu: NotRequired[JsonObject]
     aiuMissing: NotRequired[bool]
     """The model reports AI credits and this call's billing frame never arrived."""
+    tokensMissing: NotRequired[bool]
+    """The provider reported no token counts: they and `cost` are unknown, not zero."""
 
 
 ParentIrc = TypedDict("ParentIrc", {"from": "str", "body": "str"})
@@ -697,6 +711,17 @@ class SessionState:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class PublishedShellJob:
+    id: str
+    token: int
+    label: str
+    observe_only: bool
+    streams: bool
+    pid: int | None = None
+    deadline_at: float | None = None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class BashResult:
     output: str
     cancelled: bool
@@ -705,6 +730,8 @@ class BashResult:
     total_bytes: int
     output_lines: int
     output_bytes: int
+    background_jobs: tuple[PublishedShellJob, ...] | None = None
+    """Jobs the command left running, independent of its own exit code."""
     exit_code: int | None = None
     timed_out: bool | None = None
     output_incomplete: bool | None = None
@@ -855,6 +882,7 @@ class RestoredQueuedMessage:
     text: str
     rich_text: JsonValue | None = None
     images: tuple[ImageContent, ...] | None = None
+    audios: tuple[AudioContent, ...] | None = None
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
@@ -927,6 +955,8 @@ class SessionStats:
     cost: float
     session_file: str | None = None
     credits: SessionCredits | None = None
+    tokens_missing_calls: int | None = None
+    """Calls whose provider reported no token counts: `tokens` and `cost` undercount them."""
     aiu: SessionAiu | None = None
     """Server-reported AI credits of the session and its subagent tree."""
     routed_models: dict[str, float] | None = None
@@ -1302,6 +1332,20 @@ class AdvisorYieldedEvent:
 
 
 @dataclass(slots=True, frozen=True, kw_only=True)
+class AdvisorCatchupStartEvent:
+    """The primary loop is parked at a turn boundary until its advisors catch up on review."""
+    type: Literal["advisor_catchup_start"] = "advisor_catchup_start"
+    advisors: tuple[str, ...]
+    """Named advisors being waited on; the default advisor is not listed."""
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class AdvisorCatchupEndEvent:
+    """The wait announced by the matching `advisor_catchup_start` ended."""
+    type: Literal["advisor_catchup_end"] = "advisor_catchup_end"
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
 class TtsrTriggeredEvent:
     """Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`."""
     type: Literal["ttsr_triggered"] = "ttsr_triggered"
@@ -1616,6 +1660,8 @@ class SelectUiRequest:
     """For `checkbox`: indices into `options` currently checked. Authoritative; hosts render it per option."""
     markable_count: int | None = None
     """Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set."""
+    approval: bool | None = None
+    """The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise."""
     timeout: int | None = None
 
 
@@ -1751,6 +1797,8 @@ class ExtensionUiRequest(ExtensionUiRequestMixin):
     """For `checkbox`: indices into `options` currently checked. Authoritative; hosts render it per option."""
     markable_count: int | None = None
     """Leading options that get a marker; trailing ones are actions. Defaults to all options when `selectionMarker` is set."""
+    approval: bool | None = None
+    """The select asks for a permission (such as a tool approval), not an answer. Omitted otherwise."""
     timeout: int | None = None
     message: str | None = None
     placeholder: str | None = None
@@ -1833,7 +1881,7 @@ class LogoutResult:
     sign_out_error: str | None = None
 
 
-UserContent: TypeAlias = TextContent | ImageContent
+UserContent: TypeAlias = TextContent | ImageContent | AudioContent
 
 
 AssistantContent: TypeAlias = TextContent | ThinkingContent | RedactedThinkingContent | FallbackContent | AnthropicServerToolContent | ImageContent | ToolCall
@@ -1851,7 +1899,7 @@ UsageLimitState: TypeAlias = UsageLimitLowPriority | UsageLimitWrapUp
 """Provider-neutral state of an account past its usage limit, discriminated by `stage`."""
 
 
-RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
+RpcAgentEvent: TypeAlias = AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent | MessageStartEvent | MessageUpdateEvent | MessageEndEvent | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolStreamUpdateEvent | ToolExecutionEndEvent | AutoCompactionStartEvent | AutoCompactionEndEvent | ManualCompactionStartEvent | ManualCompactionEndEvent | AutoRetryStartEvent | AutoRetryEndEvent | CacheWarmingStartEvent | CacheWarmingEndEvent | RetryFallbackAppliedEvent | RetryFallbackSucceededEvent | ModelChangedEvent | ConfigWarningsChangedEvent | AdvisorCostChangedEvent | AdvisorYieldedEvent | AdvisorCatchupStartEvent | AdvisorCatchupEndEvent | TtsrTriggeredEvent | TodoReminderEvent | TodoAutoClearEvent | IrcMessageEvent | NoticeEvent | ThinkingLevelChangedEvent | GoalUpdatedEvent | QueueUpdateEvent
 """A session event, discriminated by `type`; `set_event_filter` selects which are sent."""
 
 
@@ -1877,6 +1925,10 @@ parse_redacted_thinking_content = cast("Decoder[RedactedThinkingContent]", open_
 
 parse_image_content = cast("Decoder[ImageContent]", open_record("type", frozenset({"image"})))
 """Decodes a `ImageContent` open record: checks the discriminator and keeps every key."""
+
+
+parse_audio_content = cast("Decoder[AudioContent]", open_record("type", frozenset({"audio"})))
+"""Decodes a `AudioContent` open record: checks the discriminator and keeps every key."""
 
 
 parse_tool_call = cast("Decoder[ToolCall]", open_record("type", frozenset({"toolCall"})))
@@ -2007,7 +2059,7 @@ parse_select_option_detail = cast("Decoder[SelectOptionDetail]", open_record(Non
 """Decodes a `SelectOptionDetail` open record: checks the discriminator and keeps every key."""
 
 
-parse_user_content = cast("Decoder[UserContent]", open_record("type", frozenset({"text", "image"})))
+parse_user_content = cast("Decoder[UserContent]", open_record("type", frozenset({"text", "image", "audio"})))
 """Decodes a `UserContent` open record: checks the discriminator and keeps every key."""
 
 
@@ -2205,6 +2257,19 @@ def parse_session_state(value: object, path: str = "SessionState") -> SessionSta
     )
 
 
+def parse_published_shell_job(value: object, path: str = "PublishedShellJob") -> PublishedShellJob:
+    payload = expect_object(value, path)
+    return PublishedShellJob(
+        id=required(payload, "id", decode_str, path),
+        token=required(payload, "token", decode_int, path),
+        label=required(payload, "label", decode_str, path),
+        observe_only=required(payload, "observeOnly", decode_bool, path),
+        streams=required(payload, "streams", decode_bool, path),
+        pid=optional(payload, "pid", decode_int, path),
+        deadline_at=optional(payload, "deadlineAt", decode_float, path),
+    )
+
+
 def parse_bash_result(value: object, path: str = "BashResult") -> BashResult:
     payload = expect_object(value, path)
     return BashResult(
@@ -2215,6 +2280,7 @@ def parse_bash_result(value: object, path: str = "BashResult") -> BashResult:
         total_bytes=required(payload, "totalBytes", decode_int, path),
         output_lines=required(payload, "outputLines", decode_int, path),
         output_bytes=required(payload, "outputBytes", decode_int, path),
+        background_jobs=optional(payload, "backgroundJobs", array(parse_published_shell_job), path),
         exit_code=optional(payload, "exitCode", decode_int, path),
         timed_out=optional(payload, "timedOut", decode_bool, path),
         output_incomplete=optional(payload, "outputIncomplete", decode_bool, path),
@@ -2363,6 +2429,7 @@ def parse_restored_queued_message(value: object, path: str = "RestoredQueuedMess
         text=required(payload, "text", decode_str, path),
         rich_text=optional(payload, "richText", decode_json, path),
         images=optional(payload, "images", array(parse_image_content), path),
+        audios=optional(payload, "audios", array(parse_audio_content), path),
     )
 
 
@@ -2444,6 +2511,7 @@ def parse_session_stats(value: object, path: str = "SessionStats") -> SessionSta
         cost=required(payload, "cost", decode_float, path),
         session_file=optional(payload, "sessionFile", decode_str, path),
         credits=optional(payload, "credits", parse_session_credits, path),
+        tokens_missing_calls=optional(payload, "tokensMissingCalls", decode_int, path),
         aiu=optional(payload, "aiu", parse_session_aiu, path),
         routed_models=optional(payload, "routedModels", record(decode_float), path),
         edit_rejections=optional(payload, "editRejections", record(decode_float), path),
@@ -2862,6 +2930,21 @@ def parse_advisor_yielded_event(value: object, path: str = "AdvisorYieldedEvent"
     )
 
 
+def parse_advisor_catchup_start_event(value: object, path: str = "AdvisorCatchupStartEvent") -> AdvisorCatchupStartEvent:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["advisor_catchup_start"]]', literal(frozenset({"advisor_catchup_start"}))), path)
+    return AdvisorCatchupStartEvent(
+        advisors=required(payload, "advisors", array(decode_str), path),
+    )
+
+
+def parse_advisor_catchup_end_event(value: object, path: str = "AdvisorCatchupEndEvent") -> AdvisorCatchupEndEvent:
+    payload = expect_object(value, path)
+    required(payload, "type", cast('Decoder[Literal["advisor_catchup_end"]]', literal(frozenset({"advisor_catchup_end"}))), path)
+    return AdvisorCatchupEndEvent(
+    )
+
+
 def parse_ttsr_triggered_event(value: object, path: str = "TtsrTriggeredEvent") -> TtsrTriggeredEvent:
     payload = expect_object(value, path)
     required(payload, "type", cast('Decoder[Literal["ttsr_triggered"]]', literal(frozenset({"ttsr_triggered"}))), path)
@@ -3208,6 +3291,7 @@ def parse_select_ui_request(value: object, path: str = "SelectUiRequest") -> Sel
         selection_marker=optional(payload, "selectionMarker", cast('Decoder[Literal["radio", "checkbox"]]', literal(frozenset({"radio", "checkbox"}))), path),
         checked_indices=optional(payload, "checkedIndices", array(decode_int), path),
         markable_count=optional(payload, "markableCount", decode_int, path),
+        approval=optional(payload, "approval", decode_bool, path),
         timeout=optional(payload, "timeout", decode_int, path),
     )
 
@@ -3360,6 +3444,7 @@ def parse_extension_ui_request(value: object, path: str = "ExtensionUiRequest") 
         selection_marker=optional(payload, "selectionMarker", cast('Decoder[Literal["radio", "checkbox"]]', literal(frozenset({"radio", "checkbox"}))), path),
         checked_indices=optional(payload, "checkedIndices", array(decode_int), path),
         markable_count=optional(payload, "markableCount", decode_int, path),
+        approval=optional(payload, "approval", decode_bool, path),
         timeout=optional(payload, "timeout", decode_int, path),
         message=optional(payload, "message", decode_str, path),
         placeholder=optional(payload, "placeholder", decode_str, path),
@@ -3508,6 +3593,8 @@ _RPC_AGENT_EVENT_CASES: Final[dict[str, Decoder[RpcAgentEvent]]] = {
         "config_warnings_changed": parse_config_warnings_changed_event,
         "advisor_cost_changed": parse_advisor_cost_changed_event,
         "advisor_yielded": parse_advisor_yielded_event,
+        "advisor_catchup_start": parse_advisor_catchup_start_event,
+        "advisor_catchup_end": parse_advisor_catchup_end_event,
         "ttsr_triggered": parse_ttsr_triggered_event,
         "todo_reminder": parse_todo_reminder_event,
         "todo_auto_clear": parse_todo_auto_clear_event,
@@ -3567,6 +3654,8 @@ _RPC_NOTIFICATION_CASES: Final[dict[str, Decoder[RpcNotification]]] = {
         "config_warnings_changed": parse_rpc_agent_event,
         "advisor_cost_changed": parse_rpc_agent_event,
         "advisor_yielded": parse_rpc_agent_event,
+        "advisor_catchup_start": parse_rpc_agent_event,
+        "advisor_catchup_end": parse_rpc_agent_event,
         "ttsr_triggered": parse_rpc_agent_event,
         "todo_reminder": parse_rpc_agent_event,
         "todo_auto_clear": parse_rpc_agent_event,
@@ -4257,6 +4346,14 @@ class WireClient:
         """Subscribe to `advisor_yielded` frames."""
         return self._listen("advisor_yielded", listener)
 
+    def on_advisor_catchup_start(self, listener: Callable[[AdvisorCatchupStartEvent], None]) -> Callable[[], None]:
+        """Subscribe to `advisor_catchup_start`: The primary loop is parked at a turn boundary until its advisors catch up on review."""
+        return self._listen("advisor_catchup_start", listener)
+
+    def on_advisor_catchup_end(self, listener: Callable[[AdvisorCatchupEndEvent], None]) -> Callable[[], None]:
+        """Subscribe to `advisor_catchup_end`: The wait announced by the matching `advisor_catchup_start` ended."""
+        return self._listen("advisor_catchup_end", listener)
+
     def on_ttsr_triggered(self, listener: Callable[[TtsrTriggeredEvent], None]) -> Callable[[], None]:
         """Subscribe to `ttsr_triggered`: Rule injection: a TTSR rule matched the stream and its text was injected. Each rule carries at least `name`, `path`, and `content`."""
         return self._listen("ttsr_triggered", listener)
@@ -4293,6 +4390,8 @@ class WireClient:
 __all__ = [
     "AbortAndDeliverQueueResult",
     "AbortAndRestoreQueueResult",
+    "AdvisorCatchupEndEvent",
+    "AdvisorCatchupStartEvent",
     "AdvisorCostChangedEvent",
     "AdvisorYieldedEvent",
     "AgentEndEvent",
@@ -4321,6 +4420,7 @@ __all__ = [
     "AssistantToolCallEndEvent",
     "AssistantToolCallStartEvent",
     "Attribution",
+    "AudioContent",
     "AutoCompactionAction",
     "AutoCompactionEndEvent",
     "AutoCompactionReason",
@@ -4427,6 +4527,7 @@ __all__ = [
     "PromptError",
     "PromptResultEvent",
     "PromptStatus",
+    "PublishedShellJob",
     "PythonExecutionMessage",
     "QueueMode",
     "QueueUpdateEvent",
@@ -4506,6 +4607,8 @@ __all__ = [
     "WidgetPlacement",
     "parse_abort_and_deliver_queue_result",
     "parse_abort_and_restore_queue_result",
+    "parse_advisor_catchup_end_event",
+    "parse_advisor_catchup_start_event",
     "parse_advisor_cost_changed_event",
     "parse_advisor_yielded_event",
     "parse_agent_end_event",
@@ -4532,6 +4635,7 @@ __all__ = [
     "parse_assistant_tool_call_delta_event",
     "parse_assistant_tool_call_end_event",
     "parse_assistant_tool_call_start_event",
+    "parse_audio_content",
     "parse_auto_compaction_end_event",
     "parse_auto_compaction_start_event",
     "parse_auto_retry_end_event",
@@ -4620,6 +4724,7 @@ __all__ = [
     "parse_prompt_ack",
     "parse_prompt_error",
     "parse_prompt_result_event",
+    "parse_published_shell_job",
     "parse_python_execution_message",
     "parse_queue_update_event",
     "parse_queued_messages_state",

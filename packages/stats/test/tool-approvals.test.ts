@@ -6,7 +6,7 @@ import { closeDb, initDb } from "@oh-my-pi/omp-stats/db";
 import { getSessionsDir } from "@oh-my-pi/pi-utils";
 import { installStatsTestIsolation } from "./helpers/temp-agent";
 
-installStatsTestIsolation("@pi-stats-tool-approvals-");
+installStatsTestIsolation("pi-stats-tool-approvals-");
 
 interface ToolApprovalRow {
 	session_file: string;
