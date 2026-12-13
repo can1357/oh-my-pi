@@ -24,7 +24,15 @@ import { getProjectDir, logger } from "@oh-my-pi/pi-utils";
 import chalk from "@oh-my-pi/pi-utils/chalk";
 import type { ApiKeyResolverModel } from "../config/api-key-resolver";
 import { ModelRegistry } from "../config/model-registry";
-import { formatModelString, getModelMatchPreferences, resolveCliModel } from "../config/model-resolver";
+import {
+	formatModelString,
+	formatModelStringWithRouting,
+	getModelMatchPreferences,
+	resolveCliModel,
+	resolveModelScope,
+} from "../config/model-resolver";
+import { formatModelSelectorValue } from "../config/model-selector";
+import { cfgEnabledModels } from "../config/model-settings";
 import { Settings } from "../config/settings";
 import type { LiveBoardOutput } from "../modes/view-model/chrome/live-board";
 import type { AuthStorage } from "../session/auth-storage";
@@ -354,4 +362,38 @@ export async function resolveBenchTargets(
 		throw new Error(`Could not resolve ${errors.length === 1 ? "model" : "models"}:\n${errors.join("\n")}`);
 	}
 	return outcomes as BenchTarget[];
+}
+
+/**
+ * Resolve the configured `enabledModels` scope to benchmark targets through the
+ * same {@link resolveModelScope} startup and Ctrl+P cycling use, so each
+ * entry's `:level` suffix carries over like a typed selector's. A scope that
+ * collapses gets one cache-aware discovery pass, as at startup.
+ *
+ * @throws when `enabledModels` is unset or matches no available model; never
+ * widens to the whole catalog.
+ */
+export async function resolveEnabledBenchTargets(
+	modelRegistry: BenchModelRegistry,
+	settings: Settings,
+): Promise<BenchTarget[]> {
+	const patterns = cfgEnabledModels.get(settings);
+	if (patterns.length === 0) {
+		throw new Error("--enabled needs an `enabledModels` scope, and none is configured");
+	}
+	const preferences = getModelMatchPreferences(settings);
+	let scope = await resolveModelScope(patterns, modelRegistry, preferences, settings);
+	if (scope.length === 0 && modelRegistry.refresh && (modelRegistry.getDiscoverableProviders?.().length ?? 0) > 0) {
+		await modelRegistry.refresh();
+		scope = await resolveModelScope(patterns, modelRegistry, preferences, settings);
+	}
+	if (scope.length === 0) {
+		throw new Error(
+			`No available model matches enabledModels (${patterns.join(", ")}); models without credentials are skipped`,
+		);
+	}
+	return scope.map(({ model, thinkingLevel }) => {
+		const thinking = resolveThinkingLevelForModel(model, thinkingLevel);
+		return { selector: formatModelSelectorValue(formatModelStringWithRouting(model), thinking), model, thinking };
+	});
 }

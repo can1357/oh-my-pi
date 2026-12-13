@@ -38,6 +38,7 @@ import {
 	normalizePositiveInteger,
 	resolveBenchOutput,
 	resolveBenchTargets,
+	resolveEnabledBenchTargets,
 	runWithConcurrency,
 	type StreamSimpleFn,
 } from "./bench-runtime";
@@ -149,6 +150,8 @@ export interface BenchCommandArgs {
 		cachePrefixBytes?: number;
 		cachePairs?: number;
 		cacheConcurrency?: number;
+		/** Benchmark the configured `enabledModels` scope instead of `models`. */
+		enabled?: boolean;
 	};
 }
 
@@ -1089,8 +1092,12 @@ export async function runBenchCommand(command: BenchCommandArgs, deps: BenchDepe
 	const baseStreamFn = deps.streamSimple ?? streamSimple;
 	const now = deps.now ?? (() => performance.now());
 	const interactive = deps.stdoutIsTTY ?? process.stdout.isTTY === true;
-	if (command.models.length === 0) {
-		throw new Error("Pass at least one model selector, e.g. `omp bench opus gpt-5.2`");
+	const enabledScope = command.flags.enabled === true;
+	if (enabledScope && command.models.length > 0) {
+		throw new Error("Pass model selectors or --enabled, not both");
+	}
+	if (!enabledScope && command.models.length === 0) {
+		throw new Error("Pass at least one model selector, e.g. `omp bench opus gpt-5.2`, or --enabled");
 	}
 	// One row per model, filled as runs finish. Outside cache mode the comparison
 	// table doubles as the live footer; cache mode shows a one-line status.
@@ -1133,7 +1140,9 @@ export async function runBenchCommand(command: BenchCommandArgs, deps: BenchDepe
 			preferWebsockets: resolveWebsocketPreference(settings, model, options?.preferWebsockets),
 		});
 	try {
-		const targets = await resolveBenchTargets(command.models, runtime.modelRegistry, runtime.settings, writeStderr);
+		const targets = enabledScope
+			? await resolveEnabledBenchTargets(runtime.modelRegistry, settings)
+			: await resolveBenchTargets(command.models, runtime.modelRegistry, runtime.settings, writeStderr);
 		if (cacheMode) assertCacheModeSupported(targets);
 		// Explicit `--service-tier` (a single value broadcast across families) wins;
 		// otherwise fall back to the configured per-family `tier.*` settings. Each
