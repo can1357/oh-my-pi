@@ -68,6 +68,7 @@ import type {
 	UsageFallbackConfirmer,
 } from "./agent-session-types";
 import {
+	assistantTurnDelivered,
 	assistantTurnProducedOutput,
 	isEmptyAssistantStop,
 	isEmptyErrorTurn,
@@ -743,28 +744,29 @@ export class TurnRecovery {
 	 * errors.
 	 */
 	async onAssistantSettledSuccessfully(message: AssistantMessage): Promise<void> {
-		if (!assistantTurnProducedOutput(message) || this.#settledAssistantResponses.has(message)) {
-			return;
-		}
+		if (this.#settledAssistantResponses.has(message)) return;
 		this.#settledAssistantResponses.add(message);
+		const producedOutput = assistantTurnProducedOutput(message);
+		const fallback = this.#activeRetryFallback;
+		if (fallback?.restoreAfterSuccess) {
+			// A paused response earns attribution, not permission to restore if its resample fails.
+			if (!producedOutput || message.stopDetails?.type === "pause_turn" || message.stopReason === "length") {
+				fallback.replacementStatus = undefined;
+			} else {
+				const mode = cfgFeaturesUnexpectedStopDetection.get(this.#host.settings);
+				const needsVerdict =
+					mode !== "none" &&
+					isUnexpectedStopCandidate(message) &&
+					(mode === "smart" || !assistantTurnDelivered(message));
+				fallback.replacementStatus = needsVerdict ? "awaiting-verdict" : "complete";
+			}
+		}
+		if (!producedOutput) return;
 		// A turn that produced output is forward progress: later history growth is
 		// new, so the next exact full-replay body-read timeout gets its own single
 		// shake-and-retry. Back-to-back timeouts never reach this point, so the
 		// one-shot bound on an unchanged-request loop is unaffected.
 		this.#requestBodyReadTimeoutRecoveryPromptSequence = undefined;
-		const fallback = this.#activeRetryFallback;
-		if (fallback?.restoreAfterSuccess) {
-			const mode = cfgFeaturesUnexpectedStopDetection.get(this.#host.settings);
-			fallback.awaitingUnexpectedStop = mode !== "none" && isUnexpectedStopCandidate(message);
-			if (fallback.awaitingUnexpectedStop && mode === "mechanical") {
-				for (const content of message.content) {
-					if (content.type === "text" && hasNonWhitespace(content.text)) {
-						fallback.awaitingUnexpectedStop = false;
-						break;
-					}
-				}
-			}
-		}
 		const model = this.#host.model();
 		if (model) {
 			const level = this.#host.thinkingLevel();
@@ -1513,12 +1515,12 @@ export class TurnRecovery {
 		const cachedVerdict = this.#unexpectedStopVerdict;
 		if (!beforeContinuation) this.#unexpectedStopVerdict = undefined;
 		const fallback = this.#activeRetryFallback;
-		if (beforeContinuation && !fallback?.awaitingUnexpectedStop) return false;
+		if (beforeContinuation && fallback?.replacementStatus !== "awaiting-verdict") return false;
 		const fallbackGeneration = this.#retryFallbackGeneration;
 		const promptGeneration = this.#host.promptGeneration();
 		const mode = cfgFeaturesUnexpectedStopDetection.get(this.#host.settings);
 		if (mode === "none") {
-			if (fallback?.awaitingUnexpectedStop && isUnexpectedStopCandidate(assistantMessage)) {
+			if (fallback?.replacementStatus === "awaiting-verdict" && isUnexpectedStopCandidate(assistantMessage)) {
 				this.#acceptUnexpectedStopCompletion(fallback, fallbackGeneration, promptGeneration);
 			}
 			return false;
@@ -1641,14 +1643,14 @@ export class TurnRecovery {
 		promptGeneration: number,
 	): void {
 		if (
-			fallback &&
+			fallback?.replacementStatus === "awaiting-verdict" &&
 			this.#activeRetryFallback === fallback &&
 			this.#retryFallbackGeneration === fallbackGeneration &&
 			this.#host.promptGeneration() === promptGeneration &&
 			!this.#host.abortInProgress() &&
 			!this.#host.isDisposed()
 		) {
-			fallback.awaitingUnexpectedStop = false;
+			fallback.replacementStatus = "complete";
 		}
 	}
 
@@ -2759,6 +2761,7 @@ export class TurnRecovery {
 					startRequestScopedFallback && routedBeforeSwap === this.#host.sessionManager.getSessionId(),
 			};
 		} else {
+			this.#activeRetryFallback.replacementStatus = undefined;
 			this.#activeRetryFallback.lastAppliedFallbackThinkingLevel = nextThinkingLevel;
 			this.#activeRetryFallback.pinned = this.#activeRetryFallback.pinned || options.pinFallback === true;
 		}
@@ -3088,7 +3091,7 @@ export class TurnRecovery {
 		const fallback = this.#activeRetryFallback;
 		if (!fallback) return false;
 		if (fallback.restoreAfterSuccess) {
-			if (!fallback.served || fallback.awaitingUnexpectedStop) return false;
+			if (fallback.replacementStatus !== "complete") return false;
 		} else {
 			if (options?.afterSuccessOnly || fallback.pinned) return false;
 			if (this.#getRetryFallbackRevertPolicy() !== "cooldown-expiry") return false;
@@ -3924,7 +3927,7 @@ export class TurnRecovery {
 		// The identity-keyed removal above can miss when a context rebuild
 		// recreated the failed turn's message object between settle and retry
 		// (fresh identity, same failed tail — issue #5382). Agent.continue()
-		// rejects any assistant tail, so a missed removal fails the scheduled
+		// rejects a failed assistant tail, so a missed removal fails the scheduled
 		// retry locally before a provider request is ever made. Re-check the
 		// tail after the backoff (covering rebuilds during the sleep too) and
 		// strip a still-failed assistant tail by position. Never when preserving

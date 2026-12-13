@@ -831,6 +831,23 @@ export function lastContextMessage(messages: readonly AgentMessage[]): AgentMess
 }
 
 /**
+ * A failed re-sample leaves the provider's `pause_turn` at the context tail.
+ * Count those pauses across retries so starting another loop cannot reset the
+ * bound. Zero means the tail isn't paused or has exhausted its continuations.
+ */
+export function resumablePauseDepth(messages: readonly AgentMessage[]): number {
+	let depth = 0;
+	for (let i = messages.length - 1; i >= 0; i--) {
+		const message = messages[i];
+		if (isExcludedFromContext(message)) continue;
+		if (message.role !== "assistant" || message.stopReason !== "stop" || message.stopDetails?.type !== "pause_turn")
+			break;
+		if (++depth > MAX_PAUSED_TURN_CONTINUATIONS) return 0;
+	}
+	return depth;
+}
+
+/**
  * Trailing assistant message whose runnable tool calls have no results yet.
  *
  * A harness that strips failed/aborted tool results in order to re-execute
@@ -856,9 +873,9 @@ export function unpairedToolCallTail(messages: readonly AgentMessage[]): Assista
  * Used for retries - context already has user message or tool results.
  *
  * **Important:** The last message in context must convert to a `user` or `toolResult` message
- * via `convertToLlm` — except for an assistant tail with unpaired runnable
- * tool calls (see {@link unpairedToolCallTail}), which resumes by executing
- * those calls first. Any other assistant tail is rejected here; other invalid
+ * via `convertToLlm` — except for a resumable `pause_turn` or an assistant
+ * tail with unpaired runnable tool calls (see {@link unpairedToolCallTail}),
+ * which resumes by executing those calls first. Other assistant tails are rejected here; invalid
  * tails cannot be validated since `convertToLlm` is only called once per turn.
  */
 export function agentLoopContinue(
@@ -871,7 +888,8 @@ export function agentLoopContinue(
 		throw new Error("Cannot continue: no messages in context");
 	}
 
-	if (context.messages[context.messages.length - 1].role === "assistant" && !unpairedToolCallTail(context.messages)) {
+	const resumeTail = unpairedToolCallTail(context.messages);
+	if (context.messages.at(-1)?.role === "assistant" && !resumeTail && !resumablePauseDepth(context.messages)) {
 		throw new Error("Cannot continue from message role: assistant");
 	}
 
@@ -882,7 +900,6 @@ export function agentLoopContinue(
 			const newMessages: AgentMessage[] = [];
 			const currentContext: AgentContext = { ...context, messages: [...context.messages] };
 
-			const resumeTail = unpairedToolCallTail(currentContext.messages);
 			stream.push(
 				resumeTail
 					? {
@@ -1492,7 +1509,6 @@ async function runLoopBody(
 		}
 		let harmonyRetryAttempt = 0;
 		let harmonyTruncateResumeCount = 0;
-		let pausedTurnContinuations = 0;
 		let dsmlLeakNudges = 0;
 
 		// Soft tool requirement lifecycle (reminder then escalation; see SoftToolRequirement).
@@ -1514,6 +1530,7 @@ async function runLoopBody(
 		// between the tool_use blocks and their results would break the
 		// provider's pairing invariant.
 		const resumeTail = unpairedToolCallTail(currentContext.messages);
+		let pausedTurnContinuations = resumeTail ? 0 : resumablePauseDepth(currentContext.messages);
 		if (resumeTail) {
 			stream.push({ type: "turn_start" });
 			emitInputMessages(stream, messagesToEmit);

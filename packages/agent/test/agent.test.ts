@@ -296,6 +296,21 @@ describe("Agent", () => {
 		for (const fragment of unexpected) expect(text).not.toContain(fragment);
 	});
 
+	it("continue() spends only the remaining pause_turn budget after a failed re-sample", async () => {
+		const paused = createAssistantMessage([{ type: "text", text: "Working" }], "stop");
+		paused.stopDetails = { type: "pause_turn" };
+		const { agent, mock } = mockAgent(
+			Array.from({ length: 9 }, () => ({ content: ["Still working"], stopDetails: { type: "pause_turn" } })),
+			{ messages: [createUserMessage("Start"), paused] },
+		);
+
+		await agent.continue();
+
+		// The initial pause is already in context; retrying it must not buy a ninth continuation.
+		expect(mock.calls).toHaveLength(8);
+		await expect(agent.continue()).rejects.toThrow("Cannot continue from message role: assistant");
+	});
+
 	it("continue() re-executes a trailing assistant's unpaired tool calls before the next model call", async () => {
 		const executed: string[] = [];
 		// One response only: the tool must run WITHOUT a model call re-issuing it,

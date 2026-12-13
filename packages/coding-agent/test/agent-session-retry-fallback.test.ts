@@ -2931,6 +2931,64 @@ describe("AgentSession retry fallback", () => {
 		expect(readSucceeded).toBe(true);
 	});
 
+	it.each([
+		["mechanical", 1],
+		["none", 0],
+	] as const)(
+		"keeps a failed pause_turn resample on the refusal fallback with %s detection",
+		async (mode, maxRetries) => {
+			const { session, requested, contexts, events } = h.fallback({
+				chains: [HAIKU],
+				settings: {
+					"retry.maxRetries": maxRetries,
+					"retry.refusalFallbackRevertPolicy": "after-success",
+					"features.unexpectedStopDetection": mode,
+				},
+				respond: {
+					[SONNET]: [cyberRefusal()],
+					[HAIKU]: [{ content: ["Still working"], stopDetails: { type: "pause_turn" } }, OVERLOADED_THROW],
+				},
+			});
+
+			await turn(session, "Finish the request");
+			expect(h.registry.isSelectorSuppressed(SONNET)).toBe(false);
+			expect(h.registry.isSelectorSuppressed(HAIKU)).toBe(true);
+			if (maxRetries === 0) {
+				expect(requested).toEqual([SONNET, HAIKU, HAIKU]);
+				expect(lastAssistant(session).stopReason).toBe("error");
+				expect(sel(session.model!)).toBe(HAIKU);
+				expect(session.servingModel).toEqual(servedBy(HAIKU, true));
+				await turn(session, "Resume the unfinished request");
+			} else {
+				expect(contexts.at(-1)?.messages.at(-1)).toMatchObject({
+					role: "assistant",
+					content: [{ type: "text", text: "Still working" }],
+				});
+			}
+
+			expect(requested).toEqual([SONNET, HAIKU, HAIKU, HAIKU]);
+			expect(events("retry_fallback_succeeded").map(event => event.model)).toEqual([HAIKU]);
+			expect(sel(session.model!)).toBe(SONNET);
+		},
+	);
+
+	it("keeps a truncated refusal fallback active until it completes a response", async () => {
+		const { session, requested } = h.fallback({
+			chains: [HAIKU],
+			settings: { "retry.refusalFallbackRevertPolicy": "after-success" },
+			respond: {
+				[SONNET]: [cyberRefusal()],
+				[HAIKU]: [{ content: ["Partial answer"], stopReason: "length" }],
+			},
+		});
+
+		await turn(session, "Start the answer");
+		expect(sel(session.model!)).toBe(HAIKU);
+		await turn(session, "Finish the answer");
+		expect(requested).toEqual([SONNET, HAIKU, HAIKU]);
+		expect(sel(session.model!)).toBe(SONNET);
+	});
+
 	it("does not restore after an aborted refusal fallback response", async () => {
 		const primaryModel = getBundledModel("anthropic", "claude-sonnet-4-5")!;
 		const fallbackModel = getBundledModel("openai", "gpt-4o-mini")!;

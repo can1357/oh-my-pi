@@ -4,6 +4,7 @@
 
 ### Added
 
+- `Agent.continue()` can retry a failed `pause_turn` continuation without resetting the pause limit ([#12239](https://github.com/can1357/oh-my-pi/pull/12239) by [@endophysics](https://github.com/endophysics)).
 - `ThinkingLevel.Persistent` selects long-running reasoning on models that offer it.
 
 ### Fixed

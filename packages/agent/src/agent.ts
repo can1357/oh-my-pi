@@ -42,6 +42,7 @@ import {
 	resolveOwnedDialectFromEnv,
 	steeringQueueState,
 	unpairedToolCallTail,
+	resumablePauseDepth,
 } from "./agent-loop";
 import type { AppendOnlyContextManager } from "./append-only-context";
 import { agentPauseGate } from "./pause";
@@ -1894,7 +1895,7 @@ export class Agent {
 			// model sees. A queued steer/follow-up is delivered as if they were absent; with nothing queued,
 			// continue from them as before and leave the tail to the caller's recovery.
 			const tail = lastContextMessage(messages);
-			if (options?.queuedOnly || !tail || tail.role === "assistant") {
+			if (options?.queuedOnly || !tail || (tail.role === "assistant" && !resumablePauseDepth(messages))) {
 				// Unanswered tool calls must run before queued messages to preserve tool/result pairing.
 				if (tail?.role === "assistant" && unpairedToolCallTail([tail])) {
 					await this.#runLoop(undefined, undefined, signal, true);

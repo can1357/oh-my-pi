@@ -72,8 +72,8 @@ export interface ActiveRetryFallbackState {
 	 * model, so no observer may report the run as having used it.
 	 */
 	served?: boolean;
-	/** Completion must pass unexpected-stop recovery before restoring the primary. */
-	awaitingUnexpectedStop?: boolean;
+	/** Only a completed replacement can restore the primary. Progress still counts toward `served`. */
+	replacementStatus?: "awaiting-verdict" | "complete";
 }
 
 /** Model a session's produced work is attributed to. */

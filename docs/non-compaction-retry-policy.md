@@ -230,8 +230,10 @@ Classifier-refusal walks visit each model at most once per retry saga, even afte
 the same-model retry budget is spent.
 Restoration happens after the first successful fallback response
 and its tool execution, before the next model invocation—even within the same user
-turn. Failed, aborted, and empty responses do not restore the model. Same-model
-retries remain budget-bounded. A request-scoped content block does not
+turn. Failed, aborted, empty, and truncated responses do not restore the model.
+A provider's `pause_turn` progress update counts toward attribution, not completion.
+If the continuation fails, retries and cooldowns apply to the fallback, not the
+primary. Same-model retries remain budget-bounded. A request-scoped content block does not
 create an availability cooldown for the model it restores.
 
 With unexpected-stop detection enabled, signed-thinking-only stops and Smart-mode
