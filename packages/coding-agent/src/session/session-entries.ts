@@ -13,6 +13,7 @@ import type {
 	Usage,
 } from "@oh-my-pi/pi-ai";
 import type { CacheRetentionSettingValue } from "../config/cache-retention";
+import type { SessionModelPreset } from "../config/model-settings";
 import type { AiuTotals } from "./aiu-billing";
 import type { StructuredSubagentSchemaMode } from "../task/task-details";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
@@ -348,6 +349,11 @@ export interface ServiceTierChangeEntry extends SessionEntryBase {
 	serviceTier: ServiceTierByFamily | null;
 }
 
+/** The session's model preset from here on: attached by name, or detached with its own roles. */
+export interface ModelPresetEntry extends SessionEntryBase, SessionModelPreset {
+	type: "model_preset";
+}
+
 export interface CompactionEntry<T = unknown> extends CoreCompactionEntry<T>, SessionEntryBase {
 	type: "compaction";
 	/** Estimated context tokens after the rewrite (display metadata). */
@@ -412,6 +418,7 @@ declare module "@oh-my-pi/pi-agent-core/compaction/entries" {
 		credentialPin: CredentialPinEntry;
 		modelUsage: ModelUsageEntry;
 		samplingChange: SamplingChangeEntry;
+		modelPreset: ModelPresetEntry;
 	}
 }
 
@@ -564,6 +571,7 @@ export type SessionEntry =
 	| ThinkingLevelChangeEntry
 	| ModelChangeEntry
 	| ServiceTierChangeEntry
+	| ModelPresetEntry
 	| SamplingChangeEntry
 	| CompactionEntry
 	| BranchSummaryEntry

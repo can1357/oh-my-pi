@@ -58,7 +58,8 @@ import {
 } from "./registry";
 // Registers every setting before any instance is read (definitions live next to their domains).
 import "./all-settings";
-import { cfgDisabledProviders, cfgModelRoles, cfgModelRoleStorage } from "./model-settings";
+import { cfgDisabledProviders, cfgModelRoles, cfgModelRoleStorage, type SessionModelPreset } from "./model-settings";
+import { cfgDefaultThinkingLevel } from "../session/settings";
 import { cfgShellPath } from "../exec/settings";
 import { isLightTheme } from "../ui/theme/service";
 
@@ -359,6 +360,7 @@ export interface SettingsMirrorState {
 	readonly derived: boolean;
 	readonly projectShellPathSource: string | undefined;
 	readonly overlayShellPathSource: string | undefined;
+	readonly sessionModelPreset: SessionModelPreset | undefined;
 }
 
 /** A write made on a worker mirror, replayed on its main-thread instance; settings travel by id. */
@@ -372,12 +374,7 @@ export type SettingsMirrorWrite =
 	| { readonly op: "setModelRole"; readonly role: string; readonly modelId: string | undefined }
 	| { readonly op: "setProjectModelRole"; readonly role: string; readonly modelId: string }
 	| { readonly op: "clearProjectModelRole"; readonly role: string }
-	| { readonly op: "overrideModelRoles"; readonly roles: ReadOnlyDict<string> }
-	| {
-			readonly op: "overrideModelRolesWhole";
-			readonly roles: ReadOnlyDict<string | null>;
-			readonly untrusted: boolean;
-	  };
+	| { readonly op: "overrideModelRoles"; readonly roles: ReadOnlyDict<string> };
 
 /** A disk or scope operation a worker mirror runs on its main-thread instance. */
 export type SettingsMirrorRefresh =
@@ -890,14 +887,8 @@ export class Settings {
 	 * when the role had no runtime override).
 	 */
 	#savedRuntimeModelRoleOverrides = new Map<string, string | null | undefined>();
-	/**
-	 * Runtime model-role overrides seeded by {@link overrideModelRolesWhole} from an
-	 * untrusted source (a project config's preset): they route this process's session
-	 * but are excluded from {@link grantAuthority}, so an untrusted preset never widens
-	 * operator-owned model grants. Any later write through a role mutator removes the
-	 * role from this set, re-owning it.
-	 */
-	#untrustedRuntimeModelRoles = new Set<string>();
+	/** The model preset of the session these settings serve ({@link setSessionModelPreset}). */
+	#sessionModelPreset: SessionModelPreset | undefined;
 
 	/** Legacy `lastChangelogVersion` captured from config.yml during migration (now a marker file). */
 	#legacyLastChangelogVersion?: string;
@@ -1048,22 +1039,12 @@ export class Settings {
 		return view;
 	}
 
-	/** Global, `--config` and runtime layers merged over an overlay parent's, skipping every project layer. */
+	/**
+	 * Global, `--config` and runtime layers merged over an overlay parent's, skipping every project layer.
+	 * A session preset only a project config defines resolves to nothing here, so it routes but never grants.
+	 */
 	#operatorLayers(): RawSettings {
-		const layers = { ...this.#ownLayers(), project: {} };
-		if (this.#untrustedRuntimeModelRoles.size > 0) {
-			const roles = getByPath(this.#overrides, ["modelRoles"]);
-			if (isRecord(roles)) {
-				// A project preset's values route the session but never grant: drop them so the
-				// operator's own layers resurface in the authority view.
-				const operatorRoles: Record<string, unknown> = {};
-				for (const [role, value] of Object.entries(roles)) {
-					if (!this.#untrustedRuntimeModelRoles.has(role)) operatorRoles[role] = value;
-				}
-				layers.overrides = { ...this.#overrides, modelRoles: operatorRoles };
-			}
-		}
-		const own = this.#mergeOwnLayers(layers);
+		const own = this.#mergeOwnLayers({ ...this.#ownLayers(), project: {} });
 		return this.#parent ? this.#deepMerge(this.#parent.#operatorLayers(), own) : own;
 	}
 
@@ -1210,6 +1191,7 @@ export class Settings {
 			derived: this.#derived,
 			projectShellPathSource: this.#projectShellPathSource,
 			overlayShellPathSource: this.#overlayShellPathSource,
+			sessionModelPreset: this.#sessionModelPreset,
 		};
 	}
 
@@ -1235,6 +1217,7 @@ export class Settings {
 		this.#derived = state.derived;
 		this.#projectShellPathSource = state.projectShellPathSource;
 		this.#overlayShellPathSource = state.overlayShellPathSource;
+		this.#sessionModelPreset = state.sessionModelPreset;
 		this.#rebuildMerged();
 		if (previous) this.#fireChangesSince(previous);
 	}
@@ -1493,10 +1476,7 @@ export class Settings {
 	/** Registry plumbing behind `Setting.clearOverride`: drops the runtime override of `setting`. */
 	clearOverrideValue(setting: AnySetting): void {
 		if (this.#mirror) return this.#forward(this.#mirror, { op: "clearOverrideValue", id: setting.id });
-		if (setting === cfgModelRoles) {
-			this.#savedRuntimeModelRoleOverrides.clear();
-			this.#untrustedRuntimeModelRoles.clear();
-		}
+		if (setting === cfgModelRoles) this.#savedRuntimeModelRoleOverrides.clear();
 		this.#softPins.delete(setting);
 		if (getByPath(this.#overrides, setting.segments) === undefined) return;
 		const prev = setting.get(this);
@@ -1740,7 +1720,7 @@ export class Settings {
 		const layers = { ...cloned.#ownLayers(), overrides: this.#buildOriginalOverrides() };
 		for (const setting of cloned.#settlePins(layers)) cloned.#softPins.delete(setting);
 		cloned.#overrides = layers.overrides;
-		cloned.#untrustedRuntimeModelRoles = new Set(this.#untrustedRuntimeModelRoles);
+		cloned.#sessionModelPreset = this.#sessionModelPreset;
 		cloned.#rebuildMerged();
 		inheritWarnings(cloned, this);
 		cloned.#validateAll();
@@ -2171,7 +2151,6 @@ export class Settings {
 			delete nextRuntimeOverride[role];
 		} else {
 			nextRuntimeOverride[role] = modelId;
-			this.#untrustedRuntimeModelRoles.delete(role);
 		}
 		this.#setRuntimeModelRoleOverrides(nextRuntimeOverride);
 	}
@@ -2307,48 +2286,6 @@ export class Settings {
 		this.#updateRuntimeModelRoleOverride(role, undefined);
 	}
 
-	/** Replace roles in the configured storage layer and synchronize runtime overrides. */
-	replaceModelRoles(modelRoles: ReadOnlyDict<string>): void {
-		const project = cfgModelRoleStorage.get(this) === "project";
-		const roles = new Set([...Object.keys(this.getModelRoles()), ...Object.keys(modelRoles)]);
-		for (const role of roles) {
-			const value = Object.hasOwn(modelRoles, role) ? modelRoles[role] : undefined;
-			if (project) {
-				if (value !== undefined) this.setProjectModelRole(role, value);
-				else if (this.getProjectModelRole(role) || this.getModelRoleProvenance(role) === "runtime") {
-					this.clearProjectModelRole(role);
-				}
-			} else if (
-				value !== undefined ||
-				this.getGlobalModelRole(role) !== undefined ||
-				this.getModelRoleProvenance(role) === "runtime"
-			) {
-				this.setModelRole(role, value);
-			}
-		}
-	}
-
-	/**
-	 * Detached in-memory copy with {@link replaceModelRoles} applied: same layer precedence, no saves,
-	 * no notifications. Read its roles and their provenance; never write through it.
-	 */
-	previewModelRoles(modelRoles: ReadOnlyDict<string>): Settings {
-		const preview = new Settings({ inMemory: true, cwd: this.#cwd, agentDir: this.#agentDir }, { projection: true });
-		preview.#parent = this.#parent;
-		// The role mutators replace their layer's modelRoles map instead of editing it in place.
-		preview.#global = { ...this.#global };
-		preview.#project = { ...this.#project };
-		preview.#configOverlay = this.#configOverlay;
-		preview.#configPath = this.#configPath;
-		preview.#overlayShellPathSource = this.#overlayShellPathSource;
-		preview.#writableOverlaySources = this.#writableOverlaySources;
-		preview.#overrides = { ...this.#overrides };
-		preview.#savedRuntimeModelRoleOverrides = new Map(this.#savedRuntimeModelRoleOverrides);
-		preview.#remerge();
-		preview.replaceModelRoles(modelRoles);
-		return preview;
-	}
-
 	/**
 	 * Get a model role (helper for modelRoles record).
 	 */
@@ -2379,13 +2316,15 @@ export class Settings {
 	 * global → default). Unlike {@link getModelRoleSource}, this accounts
 	 * for runtime and config-overlay layers and detects ownership by key
 	 * presence rather than normalized value, so a `null` tombstone in the
-	 * overlay or runtime layer correctly blocks lower layers. The project
+	 * overlay or runtime layer correctly blocks lower layers. A session
+	 * model preset decides every role below the runtime layer. The project
 	 * layer is checked through {@link projectLayerForMerge} because a
 	 * project null is a cleared value (falls back to global), not a
 	 * tombstone.
 	 */
 	getModelRoleProvenance(role: ModelRole | string): SettingProvenance {
 		if (this.#modelRoleLayerOwns(this.#overrides, role)) return "runtime";
+		if (this.#sessionPresetValues(this.#ownLayers())) return "runtime";
 		if (this.#modelRoleLayerOwns(this.#configOverlay, role)) return "overlay";
 		if (this.#modelRoleLayerOwns(projectLayerForMerge(this.#project), role)) return "project";
 		if (this.#modelRoleLayerOwns(this.#global, role)) return "global";
@@ -2412,13 +2351,21 @@ export class Settings {
 	getOwnedModelPreset(
 		name: string,
 	): { entry: unknown; source: "runtime" | "overlay" | "project" | "global" } | undefined {
-		const layers = [
-			{ layer: this.#overrides, source: "runtime", tombstone: true },
-			{ layer: this.#configOverlay, source: "overlay", tombstone: true },
-			{ layer: projectLayerForMerge(this.#project), source: "project", tombstone: false },
-			{ layer: this.#global, source: "global", tombstone: false },
+		return this.#ownedModelPresetIn(this.#ownLayers(), name);
+	}
+
+	/** {@link getOwnedModelPreset} over `layers` in place of this instance's own. */
+	#ownedModelPresetIn(
+		layers: OwnLayers,
+		name: string,
+	): { entry: unknown; source: "runtime" | "overlay" | "project" | "global" } | undefined {
+		const ordered = [
+			{ layer: layers.overrides, source: "runtime", tombstone: true },
+			{ layer: layers.configOverlay, source: "overlay", tombstone: true },
+			{ layer: projectLayerForMerge(layers.project), source: "project", tombstone: false },
+			{ layer: layers.global, source: "global", tombstone: false },
 		] as const;
-		for (const { layer, source, tombstone } of layers) {
+		for (const { layer, source, tombstone } of ordered) {
 			const presets = getByPath(layer, ["modelPresets"]);
 			if (!isRecord(presets) || !Object.hasOwn(presets, name)) continue;
 			const entry = presets[name];
@@ -2459,36 +2406,45 @@ export class Settings {
 			if (modelId) {
 				next[role] = modelId;
 				this.#savedRuntimeModelRoleOverrides.delete(role);
-				this.#untrustedRuntimeModelRoles.delete(role);
 			}
 		}
 		this.#setRuntimeModelRoleOverrides(next);
 	}
 
+	/** The model preset of the session these settings serve, if any. */
+	get sessionModelPreset(): SessionModelPreset | undefined {
+		return this.#sessionModelPreset;
+	}
+
 	/**
-	 * Replace the runtime model-role override record wholesale (the `--preset`
-	 * launch path). `null` tombstones unset the roles the map omits, and later
-	 * per-role {@link overrideModelRoles} writes keep those tombstones, so the
-	 * roles stay unset for the run. With `untrusted` (a project config's preset)
-	 * the values route this process's session but stay out of
-	 * {@link grantAuthority}, so an untrusted preset never widens
-	 * operator-owned model grants.
+	 * Bind these settings to the model preset of the session they serve. Above every config
+	 * layer, its roles replace `modelRoles` whole and its thinking level `defaultThinkingLevel`:
+	 * an attached preset's as `modelPresets.<name>` defines them now (a later edit reaches the
+	 * session), a detached one's from the snapshot it holds. Runtime overrides (`--smol`) still win.
 	 */
-	overrideModelRolesWhole(roles: ReadOnlyDict<string | null>, options: { untrusted?: boolean } = {}): void {
-		if (this.#mirror) {
-			return this.#forward(this.#mirror, {
-				op: "overrideModelRolesWhole",
-				roles: { ...roles },
-				untrusted: options.untrusted === true,
-			});
-		}
-		// Whole-map replacement supersedes any per-role capture, like `writeValue` on the override layer.
-		this.#savedRuntimeModelRoleOverrides.clear();
-		this.#untrustedRuntimeModelRoles = new Set(options.untrusted ? Object.keys(roles) : []);
-		const prev = cfgModelRoles.get(this);
-		setByPath(this.#overrides, ["modelRoles"], { ...roles });
+	setSessionModelPreset(preset: SessionModelPreset | undefined): void {
+		const previous = this.#snapshot();
+		this.#sessionModelPreset = preset;
 		this.#rebuildMerged();
-		this.#fireIfChanged(cfgModelRoles, prev);
+		this.#fireChangesSince(previous);
+	}
+
+	/** Roles and default thinking level the session model preset supplies over `layers`; none when unbound or gone. */
+	#sessionPresetValues(
+		layers: OwnLayers,
+	): { modelRoles: Record<string, string>; defaultThinkingLevel: unknown } | undefined {
+		const preset = this.#sessionModelPreset;
+		if (!preset) return undefined;
+		if (preset.roles) return { modelRoles: preset.roles, defaultThinkingLevel: preset.defaultThinkingLevel };
+		const entry = this.#ownedModelPresetIn(layers, preset.preset)?.entry;
+		if (!isRecord(entry) || !isRecord(entry.modelRoles)) return undefined;
+		const modelRoles: Record<string, string> = {};
+		for (const role in entry.modelRoles) {
+			if (!Object.hasOwn(entry.modelRoles, role)) continue;
+			const modelId = modelRoleValueFromUnknown(entry.modelRoles[role]);
+			if (modelId !== undefined) modelRoles[role] = modelId;
+		}
+		return { modelRoles, defaultThinkingLevel: entry.defaultThinkingLevel };
 	}
 
 	// ─────────────────────────────────────────────────────────────────────────
@@ -4616,6 +4572,14 @@ export class Settings {
 			arrays: "layer",
 		});
 		merged = this.#deepMerge(merged, layers.configOverlay, { arrays: "layer" });
+		const preset = this.#sessionPresetValues(layers);
+		if (preset) {
+			// `merged` is a fresh object: replacing its keys leaves the layers untouched.
+			merged.modelRoles = preset.modelRoles;
+			if (cfgDefaultThinkingLevel.accepts(preset.defaultThinkingLevel)) {
+				merged.defaultThinkingLevel = preset.defaultThinkingLevel;
+			}
+		}
 		return this.#deepMerge(merged, layers.overrides);
 	}
 

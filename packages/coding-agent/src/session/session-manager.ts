@@ -1,3 +1,4 @@
+import type { SessionModelPreset } from "../config/model-settings";
 import type { Settings } from "../config/settings";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -607,6 +608,7 @@ function isDraftOnlyMetadataEntry(entry: SessionEntry): boolean {
 		case "model_change":
 		case "thinking_level_change":
 		case "service_tier_change":
+		case "model_preset":
 		case "mode_change":
 		case "credential_pin":
 			return true;
@@ -4674,6 +4676,19 @@ export class SessionManager {
 		return entry.id;
 	}
 
+	/** Append the session's model preset as a child of the current leaf, then advance the leaf. */
+	appendModelPreset(preset: SessionModelPreset): void {
+		this.#recordEntry({ type: "model_preset", ...this.#freshEntryFields(), ...preset });
+	}
+
+	/** The model preset the active branch last recorded. */
+	getModelPreset(): SessionModelPreset | undefined {
+		const entry = this.getBranch().findLast(candidate => candidate.type === "model_preset");
+		if (!entry) return undefined;
+		const { preset, roles, defaultThinkingLevel } = entry;
+		return { preset, roles, defaultThinkingLevel };
+	}
+
 	/** Read the latest sampling snapshot, even after moving to another conversation branch. */
 	getSamplingOverrides(): SamplingOverrides | undefined {
 		return this.#latestSamplingChange()?.sampling;
@@ -5175,7 +5190,8 @@ export class SessionManager {
 		if (!entry) return;
 		const children = this.#index.childrenOf(entryId);
 		const canReparentChildren = children.every(
-			child => child.type === "service_tier_change" || child.type === "sampling_change",
+			child =>
+				child.type === "service_tier_change" || child.type === "model_preset" || child.type === "sampling_change",
 		);
 		let leafId = entry.parentId;
 		if (canReparentChildren) {

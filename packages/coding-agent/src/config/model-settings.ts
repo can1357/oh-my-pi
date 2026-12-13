@@ -29,6 +29,17 @@ export interface ModelPreset {
 	defaultThinkingLevel?: SettingValueOf<typeof cfgDefaultThinkingLevel>;
 }
 
+/**
+ * The model preset a session is on, recorded in its session file. Attached (`preset` alone), its roles
+ * and thinking level come from `modelPresets.<preset>` as it is now. Detached by a role edit not saved
+ * back, it holds its own `roles` and `defaultThinkingLevel`; `preset` then only names where they came from.
+ */
+export interface SessionModelPreset {
+	preset: string;
+	roles?: Record<string, string>;
+	defaultThinkingLevel?: ModelPreset["defaultThinkingLevel"];
+}
+
 const EMPTY_STRING_ARRAY: string[] = [];
 const EMPTY_STRING_RECORD: Record<string, string> = {};
 const DEFAULT_CYCLE_ORDER: string[] = ["smol", "default", "slow"];
@@ -193,6 +204,9 @@ export const cfgModelPresets = register({
 	type: "record",
 	default: EMPTY_MODEL_PRESETS_RECORD,
 });
+
+/** The preset new sessions start on: the last one `/modelpreset switch` applied. */
+export const cfgModelPreset = register({ id: "modelPreset", type: "string", default: undefined });
 
 export const cfgModelTags = register({ id: "modelTags", type: "record", default: EMPTY_MODEL_TAGS_RECORD });
 

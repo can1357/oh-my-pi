@@ -48,7 +48,7 @@ import { isSourceCheckout, managedInstallName } from "./cli/managed-install";
 import { findConfigFile } from "./config";
 import { cfgNoJudge, cfgNoSpotlight, cfgOffline } from "./config/auxiliary-model-policy";
 import { type HydrateStartupModelCaches, ModelRegistry } from "./config/model-registry";
-import { applyModelPresetOverrides, applyPresetLaunchThinkingLevel } from "./config/model-presets";
+import { applyPresetLaunchThinkingLevel, getModelPreset } from "./config/model-presets";
 import { formatModelSelectorValue, MAX_THINKING_SUFFIX_OPTIONS, splitThinkingSuffix } from "./config/model-selector";
 import { registerDebugSignal } from "./debug/debug-request";
 import { type ConfiguredThinkingLevel, sanitizeDisplayWarnings } from "./utils/render-utils";
@@ -1539,6 +1539,7 @@ export async function buildSessionOptions(
 		cwd: parsed.cwd ?? getProjectDir(),
 		autoApprove: parsed.autoApprove ?? false,
 		scopedModelsFromSettings: parsed.models === undefined,
+		modelPreset: parsed.preset,
 	};
 	const restoringSession = Boolean(parsed.continue || parsed.resume || isForeignSessionImport(parsed));
 	if (parsed.serviceTier !== undefined) {
@@ -1955,8 +1956,8 @@ export async function runRootCommand(
 
 		let presetThinkingLevel: ConfiguredThinkingLevel | undefined;
 		if (parsedArgs.preset !== undefined) {
-			const presetResult = applyModelPresetOverrides(settingsInstance, parsedArgs.preset);
-			if (presetResult.kind !== "applied") {
+			const presetResult = getModelPreset(settingsInstance, parsedArgs.preset);
+			if (presetResult.kind !== "found") {
 				const rawMessage =
 					presetResult.kind === "missing"
 						? `Model preset not found: ${parsedArgs.preset}`
@@ -1964,7 +1965,7 @@ export async function runRootCommand(
 				// The flag value and a malformed project role key reach the terminal verbatim: sanitize them.
 				exitWithError(sanitizeDisplayWarnings([rawMessage])[0] ?? rawMessage);
 			}
-			presetThinkingLevel = presetResult.defaultThinkingLevel;
+			presetThinkingLevel = presetResult.preset.defaultThinkingLevel;
 		}
 
 		const smolModel = parsedArgs.smol ?? $env.PI_SMOL_MODEL;

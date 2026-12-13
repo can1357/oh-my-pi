@@ -483,7 +483,13 @@ import {
 	type SkillsSettings,
 } from "./extensibility/settings";
 import { cfgTtsr } from "./export/ttsr-settings";
-import { cfgDisabledProviders, cfgEnabledModels, cfgModelRoles } from "./config/model-settings";
+import {
+	cfgDisabledProviders,
+	cfgEnabledModels,
+	cfgModelRoles,
+	type SessionModelPreset,
+} from "./config/model-settings";
+import { defaultSessionModelPreset, sameSessionModelPreset } from "./config/model-presets";
 import { cfgEditRecoverInlineEdits } from "./edit/settings";
 import { cfgGoalEnabled } from "./goals/settings";
 import {
@@ -723,6 +729,12 @@ export interface CreateAgentSessionOptions {
 	model?: Model;
 	/** Role whose alias selected {@link model} (CLI `--model pi/<role>`); retries walk that role's fallback chain. */
 	modelRole?: string;
+	/**
+	 * Saved model preset to put the host session on (`--preset`), over the one a resumed session
+	 * recorded and the configured `modelPreset` a new session starts on. Ignored for subagents and
+	 * helper sessions ({@link bindProcessState} off), which keep the host settings' preset.
+	 */
+	modelPreset?: string;
 	/**
 	 * Allow an explicit {@link model} to be rebound to its same-selector registry
 	 * entry after initial background discovery. The CLI enables this for models
@@ -2487,6 +2499,16 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 	let existingSession = logger.time("loadSessionContext", () => sessionManager.buildSessionContext());
 	await secrets.load(existingBranch, options.inheritedNamedSecrets);
 	const hasExistingSession = existingBranch.length > 0;
+	// The host session's model preset decides its role models before any of them resolve.
+	const recordedModelPreset = sessionManager.getModelPreset();
+	let sessionModelPreset: SessionModelPreset | undefined;
+	if (bindsProcessState) {
+		sessionModelPreset =
+			options.modelPreset !== undefined
+				? { preset: options.modelPreset }
+				: (recordedModelPreset ?? defaultSessionModelPreset(settings));
+		settings.setSessionModelPreset(sessionModelPreset);
+	}
 	const hasThinkingEntry = existingBranch.some(entry => entry.type === "thinking_level_change");
 	const hasServiceTierEntry = existingBranch.some(entry => entry.type === "service_tier_change");
 
@@ -5748,6 +5770,9 @@ async function createAgentSessionScoped(options: CreateAgentSessionOptions): Pro
 					Object.keys(initialServiceTierByFamily).length > 0 ? initialServiceTierByFamily : null,
 				);
 			}
+		}
+		if (sessionModelPreset && !sameSessionModelPreset(sessionModelPreset, recordedModelPreset)) {
+			sessionManager.appendModelPreset(sessionModelPreset);
 		}
 
 		// Advisors share this session's extension runner (for the approval gate

@@ -24,8 +24,8 @@ import { formatLoginIdentity, loginFollowUps } from "../../cli/oauth-terminal";
 import {
 	acquireModelRoleMutation,
 	applyModelPreset,
+	editSessionModelRole,
 	formatModelPresetSwitch,
-	isCleanModelPresetSwitch,
 	modelPresetSaveOutcome,
 	roleModelCandidates,
 	saveModelPreset,
@@ -1134,6 +1134,30 @@ export class SelectorController {
 					configuredStorage === "project" ? `${targetScope === "project" ? "Project" : "Global"} ` : "";
 				const defaultStatusLabel = configuredStorage === "project" ? `${scopeLabel}default` : "Default";
 				try {
+					if (this.ctx.settings.sessionModelPreset) {
+						// A session on a model preset keeps the edit to itself, detached from the
+						// preset until `/modelpreset save` writes its roles back.
+						let roleValue = formatModelSelectorValue(selectorValue, thinkingLevel);
+						if (role === "default") {
+							const isAuto = thinkingLevel === AUTO_THINKING;
+							const concreteThinking = isAuto || thinkingLevel === undefined ? undefined : thinkingLevel;
+							const { switched } = await this.ctx.session.setModel(model, role, {
+								selector,
+								thinkingLevel: isAuto ? ThinkingLevel.Inherit : concreteThinking,
+								persist: false,
+							});
+							if (!switched) return false;
+							roleValue = formatModelSelectorValue(selectorValue, concreteThinking);
+							this.#applyPickedThinking(isAuto, concreteThinking);
+						}
+						editSessionModelRole(this.ctx.settings, this.ctx.session, role, roleValue);
+						const roleInfo = getRoleInfo(role, settings);
+						this.ctx.showStatus(
+							`${roleInfo?.tag ?? roleInfo?.name ?? role} model: ${selector ?? model.id} (this session)`,
+							feedback.state,
+						);
+						return true;
+					}
 					if (role === "default") {
 						// `auto` on the default role configures the active session. Other roles
 						// persist an explicit `:auto` suffix and must not mutate the current model.
@@ -1211,6 +1235,14 @@ export class SelectorController {
 				const scopeLabel =
 					configuredStorage === "project" ? `${targetScope === "project" ? "Project" : "Global"} ` : "";
 				try {
+					if (editSessionModelRole(this.ctx.settings, this.ctx.session, role, undefined)) {
+						const roleInfo = getRoleInfo(role, settings);
+						this.ctx.showStatus(
+							`${roleInfo?.tag ?? roleInfo?.name ?? role} role cleared (this session)`,
+							feedback.state,
+						);
+						return;
+					}
 					const previousEffectiveRoleValue =
 						role === "default" ? this.ctx.settings.getModelRole("default") : undefined;
 					if (targetScope === "project") {
@@ -1353,6 +1385,7 @@ export class SelectorController {
 			onSavePreset: name => {
 				try {
 					saveModelPreset(this.ctx.settings, name);
+					this.ctx.session.setModelPreset({ preset: name });
 					const { message, shadowed } = modelPresetSaveOutcome(this.ctx.settings, name);
 					if (shadowed) this.ctx.showWarning(message);
 					else this.ctx.showStatus(message, feedback.state);
@@ -1367,9 +1400,10 @@ export class SelectorController {
 					if (result.kind === "switched") {
 						this.ctx.statusLine.refresh();
 						this.ctx.updateEditorBorderColor();
+						this.ctx.showStatus(message, feedback.state);
+					} else {
+						this.ctx.showWarning(message);
 					}
-					if (isCleanModelPresetSwitch(result)) this.ctx.showStatus(message, feedback.state);
-					else this.ctx.showWarning(message);
 				} catch (error) {
 					this.ctx.showError(error instanceof Error ? error.message : String(error));
 				} finally {

@@ -667,14 +667,15 @@ describe("ModelHub", () => {
 		});
 
 		test("ctrl+←/→ and p/P switch between saved model presets from the Roles view", () => {
-			const settings = Settings.isolated({ modelRoles: { default: "test/model-a" } });
+			const settings = Settings.isolated();
 			const presets: Record<string, string> = { alpha: "test/model-a", beta: "test/model-b", gamma: "test/model-c" };
 			for (const name in presets) {
 				cfgModelPresets.setEntry(settings, name, { modelRoles: { default: presets[name] } });
 			}
-			// Mirror the controller: applying a preset writes its roles; "beta" is refused and writes nothing.
+			settings.setSessionModelPreset({ preset: "alpha" });
+			// Mirror the controller: applying a preset puts the session on it; "beta" is refused and changes nothing.
 			const onSwitchPreset = vi.fn((name: string) => {
-				if (name !== "beta") settings.setModelRole("default", presets[name]);
+				if (name !== "beta") settings.setSessionModelPreset({ preset: name });
 			});
 			const { hub } = createHub([MODEL_A, MODEL_B, MODEL_C], {
 				scoped: true,
